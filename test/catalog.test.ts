@@ -22,7 +22,8 @@ import { Engine } from "../dogfood/engine.ts";
 import { model as probeModel, snapshot as probeSnapshot } from "../dogfood/uses.ts";
 import { discovery, orders, snapshot as discoverySnapshot, spec as discoverySpec, venues } from "../fixtures/discovery.ts";
 import { MAX_ENTRIES, specOf, versionOf } from "../src/catalog.ts";
-import { ChdfError, canonicalize, catalog, loadPlan, param, planHash, t, tableRef, type AnyFrame, type CatalogSnapshot, type ChDtype } from "../src/index.ts";
+import { ChdfError, canonicalize, catalog, law, loadPlan, param, planHash, t, tableRef, type AnyFrame, type CatalogSnapshot, type ChDtype } from "../src/index.ts";
+import { syncMockConnection } from "../src/connect.ts";
 import { MAX_SUGGESTIONS, constraintsOf, dtypeOf, recognise, snapshotOf as pulledSnapshot, typesOf } from "../src/pull.ts";
 import { seal } from "../src/seal.ts";
 import { pull } from "../tools/pull.ts";
@@ -1350,6 +1351,42 @@ test("§4.6, §6.1 [fixture]: pulled .d.ts types Tuple(...), JSON, Decimal64(4),
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("decision 0191 (#577) [fixture]: Catalog.table(\"db.table\") and Connection.table(\"db.table\") resolve tables with identical handles and clear E-NAME diagnostics", async () => {
+  const snap = shop();
+  const model = load(snap);
+  const direct = model.db["shop"]!["orders"]!;
+
+  // 1-arg "db.table" matches 2-arg (db, table) and db[database][table] by reference.
+  assert.equal((model.table as any)("shop.orders"), direct);
+  assert.equal(model.table("shop", "orders"), direct);
+
+  // Connection.table("db.table") resolves identically.
+  const conn = syncMockConnection(snap);
+  assert.equal((conn.table as any)("shop.orders"), conn.table("shop", "orders"));
+  assert.equal((conn.table as any)("shop.orders"), (conn.db as any).shop.orders);
+
+  // Missing table / missing database produce the same nearest suggestions as 2-arg form.
+  assert.match(refusal(() => (model.table as any)("shop.order"))!.message, /^E-NAME: Table "order" not found in database "shop"\. Did you mean "orders"\?$/);
+  assert.match(refusal(() => (model.table as any)("shpo.orders"))!.message, /^E-NAME: Database "shpo" not found in catalog\. Did you mean "shop"\?$/);
+
+  // Malformed qualified strings fail cleanly with E-NAME.
+  for (const bad of ["orders", ".orders", "shop.", "a.b.c", ""]) {
+    assert.equal(refusal(() => (model.table as any)(bad))?.code, "E-NAME", `Catalog.table(${JSON.stringify(bad)})`);
+    assert.equal(refusal(() => (conn.table as any)(bad))?.code, "E-NAME", `Connection.table(${JSON.stringify(bad)})`);
+  }
+  assert.equal(refusal(() => (model.table as any)("shop.orders", "extra", "more"))?.code, "E-TYPE");
+
+  // UnopenedTable traps multi-law expect() and ergonomic withRoles() with E-UNOPENED.
+  const { UnopenedTable } = await import("../src/frame.ts");
+  const unopened = new UnopenedTable("shop", "orders", async () => {
+    throw new Error("should not open");
+  }) as unknown as { expect(...args: unknown[]): unknown; withRoles(r: unknown): unknown };
+  assert.equal(refusal(() => unopened.expect(law.unique("id"), law.notNull("id")))?.code, "E-UNOPENED");
+  assert.equal(refusal(() => unopened.expect([law.unique("id")]))?.code, "E-UNOPENED");
+  assert.equal(refusal(() => unopened.withRoles({ eventTime: "ts", assumedLag: "5m" }))?.code, "E-UNOPENED");
+});
+
 
 
 

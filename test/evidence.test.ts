@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Ledger, Roles, TableRoles } from "../spec/contracts.ts";
-import { ChdfError, canonicalize, catalog, denseRank, law, loadPlan, rank, rowNumber, subquery, t, tableRef } from "../src/index.ts";
+import { ChdfError, canonicalize, catalog, denseRank, law, loadPlan, planHash, rank, rowNumber, subquery, t, tableRef, toSource } from "../src/index.ts";
 import { snapshot, tablesOf } from "./roles.ts";
 import { snapshotOf } from "./snapshots.ts";
 
@@ -711,4 +711,66 @@ test("L7, S10 [fixture]: extended law.between, law.in, filter-proved law.notNull
   assert.equal(seq.groupBy("sym").agg((r) => ({ p: r.px.argMax(r.ts.desc(), r.id.asc()) })).advise().some((a) => a.code === "A-NONUNIQUE-ORDER"), false);
   assert.equal(seq.groupBy("sym").agg((r) => ({ p: r.px.argMin([r.ts.asc({ nulls: "first" }), r.id.desc()]) })).advise().some((a) => a.code === "A-NONUNIQUE-ORDER"), false);
 });
+
+test("L11 [fixture]: (decision 0191, #577) multi-law expect() (array and variadic) and dynamic law.in() match chained expect() identically in IR, hash, source, ledger, and checks", () => {
+  const f = tableRef("ev", "t577", {
+    id: t.Int64,
+    sym: t.String,
+    qty: t.UInt32,
+    opt: t.Nullable(t.Int64),
+  });
+
+  // Dynamic string[] and number[] arrays work without `as const` or tuple casts.
+  const allowedSyms: string[] = ["AAPL", "MSFT"];
+  const allowedQtys: number[] = [1, 10, 100];
+  const filtered = f.filter((r) => [r.sym.isIn(allowedSyms), r.qty.isIn(allowedQtys), r.opt.notNull()]);
+
+  const lawA = law.in("sym", allowedSyms);
+  const lawB = law.in("qty", allowedQtys);
+  const lawC = law.notNull("opt");
+
+  const chained = filtered.expect(lawA).expect(lawB).expect(lawC);
+  const arrayForm = filtered.expect([lawA, lawB, lawC]);
+  const variadicForm = filtered.expect(lawA, lawB, lawC);
+
+  assert.equal(canonicalize(arrayForm.toIR()), canonicalize(chained.toIR()));
+  assert.equal(canonicalize(variadicForm.toIR()), canonicalize(chained.toIR()));
+  assert.equal(planHash(arrayForm.toIR()), planHash(chained.toIR()));
+  assert.equal(planHash(variadicForm.toIR()), planHash(chained.toIR()));
+  assert.equal(toSource(arrayForm.toIR()), toSource(chained.toIR()));
+  assert.equal(toSource(variadicForm.toIR()), toSource(chained.toIR()));
+  assert.deepEqual(arrayForm.ledger(), chained.ledger());
+  assert.deepEqual(variadicForm.ledger(), chained.ledger());
+  assert.equal(variadicForm.ledger().laws.length, 3);
+  assert.equal(variadicForm.ledger().laws.every((l) => l.verdict === "proved"), true);
+
+  // Shared trailing ExpectOptions (`{ check: true }` and `{ assume: true }`) match chained calls.
+  const checkChained = f.expect(law.unique("id"), { check: true }).expect(law.notNull("opt"), { check: true });
+  const checkArray = f.expect([law.unique("id"), law.notNull("opt")], { check: true });
+  const checkVar = f.expect(law.unique("id"), law.notNull("opt"), { check: true });
+  assert.equal(canonicalize(checkArray.toIR()), canonicalize(checkChained.toIR()));
+  assert.equal(canonicalize(checkVar.toIR()), canonicalize(checkChained.toIR()));
+  assert.deepEqual(checkArray.sql().checks, checkChained.sql().checks);
+  assert.deepEqual(checkVar.sql().checks, checkChained.sql().checks);
+  assert.equal(checkVar.sql().checks.length, 2);
+
+  const assumeChained = f.expect(law.unique("id"), { assume: true }).expect(law.notNull("opt"), { assume: true });
+  const assumeArray = f.expect([law.unique("id"), law.notNull("opt")], { assume: true });
+  const assumeVar = f.expect(law.unique("id"), law.notNull("opt"), { assume: true });
+  assert.equal(canonicalize(assumeArray.toIR()), canonicalize(assumeChained.toIR()));
+  assert.equal(canonicalize(assumeVar.toIR()), canonicalize(assumeChained.toIR()));
+  assert.deepEqual(assumeVar.ledger(), assumeChained.ledger());
+
+  // Runtime validation for empty law.in() arrays and malformed expect() calls.
+  const emptyList: string[] = [];
+  assert.equal(refusal(() => law.in("sym", emptyList))?.code, "E-TYPE");
+  assert.equal(refusal(() => (f.expect as any)())?.code, "E-TYPE");
+  assert.equal(refusal(() => f.expect([]))?.code, "E-TYPE");
+  assert.equal(refusal(() => (f.expect as any)([law.notNull("sym")], { assume: true }, "extra"))?.code, "E-TYPE");
+  assert.equal(refusal(() => (f.expect as any)(law.notNull("sym"), { unknownOpt: true }))?.code, "E-TYPE");
+  assert.equal(refusal(() => (f.expect as any)(law.notNull("sym"), law.unique("id"), { unknownOpt: true }))?.code, "E-TYPE");
+  assert.equal(refusal(() => (f.expect as any)(law.notNull("sym"), { check: true, assume: true }))?.code, "E-TYPE");
+  assert.equal(refusal(() => (f.expect as any)(law.notNull("sym"), { assume: true }, law.unique("id")))?.code, "E-TYPE");
+});
+
 

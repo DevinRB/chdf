@@ -37,7 +37,7 @@ import { t as tImpl } from "./types.ts";
 import { wireParams } from "./wire.ts";
 
 export const t = tImpl as unknown as C.TypeSpecs;
-export const tableRef = /* @__PURE__ */ takes("tableRef", 3, tableRefImpl) as unknown as typeof C.tableRef;
+export const tableRef = /* @__PURE__ */ takes("tableRef", "4 roles", tableRefImpl) as unknown as typeof C.tableRef;
 export const count = /* @__PURE__ */ takes("count", 0, countImpl) as unknown as typeof C.count;
 export const rowNumber = /* @__PURE__ */ takes("rowNumber", "1 orderBy", (options?: unknown) => ranking("rowNumber", options)) as unknown as typeof C.rowNumber;
 export const rank = /* @__PURE__ */ takes("rank", "1 orderBy", (options?: unknown) => ranking("rank", options)) as unknown as typeof C.rank;

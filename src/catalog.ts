@@ -541,7 +541,21 @@ function model(
   const builtObj = {
     db: Object.freeze(db),
     catalogVersion,
-    table: takes("table", 2, (database: unknown, table: unknown): Table => {
+    table: takes("table", 2, (...args: unknown[]): Table => {
+      let database: unknown;
+      let table: unknown;
+      if (args.length === 1 && typeof args[0] === "string") {
+        const dot = args[0].indexOf(".");
+        if (dot <= 0 || dot === args[0].length - 1 || args[0].indexOf(".", dot + 1) >= 0) {
+          return fail("E-NAME", `Table name ${shown(args[0])} must have "database.table" form (or pass database and table as two arguments).`, {
+            suggestion: 'Pass catalog.table("database.table") or catalog.table("database", "table").',
+          });
+        }
+        database = args[0].slice(0, dot);
+        table = args[0].slice(dot + 1);
+      } else {
+        [database, table] = args;
+      }
       const tables = typeof database === "string" && database in db ? db[database]! : undefined;
       if (tables && typeof table === "string" && table in tables) return tables[table]!;
       const near = typeof (tables ? table : database) === "string" ? nearest((tables ? table : database) as string, Object.keys(tables ?? db)) : undefined;

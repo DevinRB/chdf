@@ -17,11 +17,12 @@
 
 import type { CausalCertificate, Law, LawBound, LawMember, LawRequirement, LawResult, Ledger, LedgerEntry } from "../spec/contracts.ts";
 import { daysFromCivil } from "./dtype.ts";
-import { ChdfError } from "./errors.ts";
+import { ChdfError, fail } from "./errors.ts";
 import type { Node } from "./expr.ts";
 import type { Named, PlanNode, SortKey } from "./plan.ts";
 import type { Facts } from "./roles.ts";
 import type { Col } from "./sql.ts";
+import { atMost, given } from "./takes.ts";
 import type { RType } from "./types.ts";
 
 /** Plan node that first originated a deferred `E-ORDER` or `E-LAW` refusal (used to resolve exact `NodePath` at compile/throw time). */
@@ -1320,4 +1321,36 @@ export function ledgerOf(proof: Proof): Ledger {
     laws: Object.freeze(proof.laws.map(({ verb: _verb, ...law }) => Object.freeze(law))),
     entries: Object.freeze(proof.entries.map((entry) => Object.freeze({ ...entry }))),
   });
+}
+
+/**
+ * Parse single-law, array-of-laws, or variadic arguments to `Frame.expect()` / `LocalFrame.expect()`
+ * with optional trailing `ExpectOptions` (`{ check?, assume? }`, decision 0191).
+ */
+export function parseExpectArgs(args: readonly unknown[]): {
+  readonly specs: readonly unknown[];
+  readonly options: { readonly check?: unknown; readonly assume?: unknown } | undefined;
+} {
+  if (args.length === 0) {
+    fail("E-TYPE", "expect() requires at least one law.", {
+      suggestion: 'Pass a law (e.g. law.unique("id")), an array of laws, or variadic laws.',
+    });
+  }
+  const first = args[0];
+  if (Array.isArray(first)) {
+    atMost("expect", 2, args.length);
+    const options = args.length >= 2 && args[1] !== undefined ? given(args[1], "expect", "check", "assume") : undefined;
+    if (first.length === 0) {
+      fail("E-TYPE", "expect() requires at least one law.", {
+        suggestion: 'Pass a non-empty array of laws, e.g. expect([law.unique("id"), law.notNull("ts")]).',
+      });
+    }
+    return { specs: first, options };
+  }
+  if (args.length === 1) return { specs: [first], options: undefined };
+  const last = args[args.length - 1];
+  const isLawSpec = last !== null && typeof last === "object" && !Array.isArray(last) && "law" in last;
+  if (isLawSpec) return { specs: args, options: undefined };
+  const options = last === undefined ? undefined : given(last, "expect", "check", "assume");
+  return { specs: args.slice(0, -1), options };
 }

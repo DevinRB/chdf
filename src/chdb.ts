@@ -18,7 +18,7 @@ import type {
   Frame,
   InferredInlineSchema,
   InlineRowOf,
-  RoleOverlay,
+  RoleOverlayInput,
   Schema,
   SchemaOfSpec,
   SchemaSpec,
@@ -194,7 +194,7 @@ export interface LoadTableOptions<Spec extends SchemaSpec | undefined = undefine
 }
 
 export type LocalConnection<C extends CatalogTypes = DynamicCatalog> = {
-  annotate(overlays: readonly RoleOverlay[]): LocalConnection<C>;
+  annotate(overlays: readonly RoleOverlayInput[]): LocalConnection<C>;
   observe(
     tables: readonly TableName[],
     options?: ExecOptions & { readonly columns?: readonly string[] },
@@ -825,7 +825,7 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
     await transport.exec(statement as string, params as Readonly<Record<string, unknown>> | undefined);
   });
 
-  const wrapLocal = (initialConn: Connection<C>, activeRoles?: readonly RoleOverlay[]): LocalConnection<C> => {
+  const wrapLocal = (initialConn: Connection<C>, activeRoles?: readonly RoleOverlayInput[]): LocalConnection<C> => {
     let currentConn = initialConn;
 
     const refreshFn = takes("refresh", 0, async (): Promise<void> => {
@@ -1017,7 +1017,7 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
       },
       refresh: refreshFn,
       loadTable: loadTableFn,
-      annotate: takes("annotate", 1, (overlays: readonly RoleOverlay[]) =>
+      annotate: takes("annotate", 1, (overlays: readonly RoleOverlayInput[]) =>
         wrapLocal(currentConn.annotate(overlays), [...(activeRoles ?? []), ...overlays]),
       ),
       observe: takes("observe", "2 signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent cache retry params columns", async (

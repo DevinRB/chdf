@@ -35,7 +35,7 @@ import type {
   ResultColumn,
   ResultMeta,
   RetryOptions,
-  RoleOverlay,
+  RoleOverlayInput,
   SourceMapEntry,
   Table as ResultTable,
   TableName,
@@ -860,7 +860,7 @@ export function buildConnection(
   capabilities: Capabilities,
   transport: Transport,
   options: {
-    readonly roles?: readonly RoleOverlay[];
+    readonly roles?: readonly RoleOverlayInput[];
     readonly concurrency?: number;
     readonly databases?: readonly string[];
     readonly database?: string;
@@ -2684,7 +2684,7 @@ export function buildConnection(
   };
 
   // Build underlying offline Catalog and attach our executor to every table and derived frame.
-  const wrapCatalog = (curSnapshot: CatalogSnapshot, cat: Catalog, roles?: readonly RoleOverlay[]): Connection => {
+  const wrapCatalog = (curSnapshot: CatalogSnapshot, cat: Catalog, roles?: readonly RoleOverlayInput[]): Connection => {
     const db = Object.create(null) as Record<string, Record<string, Table | UnopenedTable>>;
     const baseDb = cat.db as unknown as Record<string, Record<string, Table>>;
     let catSources: ReadonlyMap<string, readonly Col[]> | undefined;
@@ -2711,7 +2711,21 @@ export function buildConnection(
       capabilities,
       cache: cacheHandle,
 
-      table: takes("table", 2, (database: unknown, tableName: unknown) => {
+      table: takes("table", 2, (...args: unknown[]) => {
+        let database: unknown;
+        let tableName: unknown;
+        if (args.length === 1 && typeof args[0] === "string") {
+          const dot = args[0].indexOf(".");
+          if (dot <= 0 || dot === args[0].length - 1 || args[0].indexOf(".", dot + 1) >= 0) {
+            return fail("E-NAME", `Table name ${JSON.stringify(args[0])} must have "database.table" form (or pass database and table as two arguments).`, {
+              suggestion: 'Pass connection.table("database.table") or connection.table("database", "table").',
+            });
+          }
+          database = args[0].slice(0, dot);
+          tableName = args[0].slice(dot + 1);
+        } else {
+          [database, tableName] = args;
+        }
         const dbStr = userName(database, "A database");
         const tblStr = userName(tableName, "A table");
         const existing = dbStr in frozenDb ? frozenDb[dbStr]![tblStr] : undefined;
@@ -2764,7 +2778,7 @@ export function buildConnection(
 
       annotate: takes("annotate", 1, (overlays: unknown) => {
         const nextCat = (cat.annotate as (o: unknown) => Catalog)(overlays);
-        return wrapCatalog(curSnapshot, nextCat, [...(roles ?? []), ...((overlays as readonly RoleOverlay[]) ?? [])]);
+        return wrapCatalog(curSnapshot, nextCat, [...(roles ?? []), ...((overlays as readonly RoleOverlayInput[]) ?? [])]);
       }),
 
       info: takes("info", 0, () => cat.info()),

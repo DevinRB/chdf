@@ -20,7 +20,7 @@ import { BINARY, BUILTINS, KERNELS, ROUNDINGS, SCALAR_LIT, TIME_DIFF_UNITS, UNAR
 import { IR_VERSION, canonicalText, type Plan } from "./plan.ts";
 import { userName } from "./sql.ts";
 import { enumOf, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
-import { canonical } from "./value.ts";
+import { canonical, duration, fixedDuration } from "./value.ts";
 
 /**
  * The limits of `LoadOptions` where the caller names none. The spec says that there are
@@ -816,24 +816,135 @@ export function reason(error: unknown): string {
   return typeof why === "string" ? why.slice(0, 200) : "unreadable input";
 }
 
-/** Roles declared for tables of a catalog (contracts: `RoleOverlay`), each read as `withRoles` reads its own. */
+const isPlainDataObj = (v: unknown): v is Record<string, unknown> => {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
+  const proto: unknown = Object.getPrototypeOf(v);
+  return proto === null || Object.getPrototypeOf(proto) === null;
+};
+
+const normFixedDur = (v: unknown): unknown => (typeof v === "string" || Array.isArray(v) ? fixedDuration(v) : v);
+const normDur = (v: unknown): unknown => (typeof v === "string" || Array.isArray(v) ? duration(v) : v);
+
+function normClock(v: unknown): unknown {
+  if (typeof v === "string") return { column: v };
+  if (!isPlainDataObj(v)) return v;
+  const out = Object.create(null) as Record<string, unknown>;
+  for (const key of Object.keys(v)) {
+    const val = own(v, key);
+    if (key === "offset") {
+      if (val !== undefined) out[key] = normDur(val);
+    } else if (key === "collapsed" && val === undefined) {
+      continue;
+    } else {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function normValidInterval(v: unknown): unknown {
+  if (!isPlainDataObj(v)) return v;
+  const out = Object.create(null) as Record<string, unknown>;
+  for (const key of Object.keys(v)) {
+    const val = own(v, key);
+    out[key] = key === "step" ? normDur(val) : val;
+  }
+  return out;
+}
+
+function normRecordPairs(v: unknown, mapVal?: (val: unknown) => unknown): unknown {
+  if (!isPlainDataObj(v)) return v;
+  const keys = Object.keys(v);
+  if (keys.length > MAX_NODES) refuse(`more than ${MAX_NODES} nodes`);
+  const pairs: [string, unknown][] = [];
+  for (const col of keys) {
+    const val = own(v, col);
+    if (val === undefined) continue;
+    pairs.push([col, mapVal ? mapVal(val) : val]);
+  }
+  return pairs;
+}
+
+function normIdentifiers(v: unknown): unknown {
+  const wrap = (val: unknown): unknown => (typeof val === "string" ? { scheme: val } : val);
+  if (isPlainDataObj(v)) return normRecordPairs(v, wrap);
+  if (!Array.isArray(v)) return v;
+  const len = own(v, "length") as number;
+  if (len > MAX_NODES) refuse(`more than ${MAX_NODES} nodes`);
+  const out: unknown[] = [];
+  for (let i = 0; i < len; i++) {
+    const entry = own(v, i);
+    if (Array.isArray(entry) && own(entry, "length") === 2) {
+      const col = own(entry, 0);
+      const spec = own(entry, 1);
+      out.push(typeof spec === "string" ? [col, { scheme: spec }] : entry);
+    } else {
+      out.push(entry);
+    }
+  }
+  return out;
+}
+
+/** Normalize ergonomic JS/TS role inputs into canonical IR `Roles` shape before strict `walk()` validation (decision 0191). */
+function normalizeRolesInput(raw: unknown): unknown {
+  if (!isPlainDataObj(raw)) return raw;
+  const out = Object.create(null) as Record<string, unknown>;
+  for (const key of Object.keys(raw)) {
+    const val = own(raw, key);
+    if (val === undefined && Object.hasOwn(ROLE, key)) continue;
+    if (key === "assumedLag" || key === "lateness") out[key] = normFixedDur(val);
+    else if (key === "knownAt" || key === "recordedAt") out[key] = normClock(val);
+    else if (key === "validInterval") out[key] = normValidInterval(val);
+    else if (key === "measures" || key === "dimensions") out[key] = normRecordPairs(val);
+    else if (key === "identifiers") out[key] = normIdentifiers(val);
+    else out[key] = val;
+  }
+  return out;
+}
+
+function normalizeOverlaysInput(raw: unknown): unknown {
+  if (!Array.isArray(raw)) return raw;
+  const len = own(raw, "length") as number;
+  if (len > MAX_NODES) refuse(`more than ${MAX_NODES} nodes`);
+  const out: unknown[] = [];
+  for (let i = 0; i < len; i++) {
+    const item = own(raw, i);
+    if (!isPlainDataObj(item)) {
+      out.push(item);
+      continue;
+    }
+    const copy = Object.create(null) as Record<string, unknown>;
+    for (const key of Object.keys(item)) {
+      const val = own(item, key);
+      copy[key] = key === "roles" ? normalizeRolesInput(val) : val;
+    }
+    out.push(copy);
+  }
+  return out;
+}
+
+const errDetail = (error: unknown): string =>
+  error instanceof ChdfError ? error.message.replace(/^E-[A-Z-]+:\s*/, "") : String(error);
+
+/** Roles declared for tables of a catalog (contracts: `RoleOverlayInput`), normalized and read as `withRoles` reads its own. */
 const OVERLAYS: Type = { l: shape({ database: name, table: name, roles: ROLES }) };
 export function readOverlays(overlays: unknown): readonly RoleOverlay[] {
   try {
-    return walk(overlays, OVERLAYS, MAX_NODES, MAX_DEPTH);
+    return walk(normalizeOverlaysInput(overlays), OVERLAYS, MAX_NODES, MAX_DEPTH);
   } catch (error) {
-    return fail("E-TYPE", `Invalid catalog role overlays: ${error instanceof ChdfError ? error.message : String(error)}.`, { suggestion: "Pass an array of { database, table, roles } objects." });
+    return fail("E-TYPE", `Invalid catalog role overlays: ${errDetail(error)}.`, { suggestion: "Pass an array of { database, table, roles } objects." });
   }
 }
 
 /**
- * Roles as a verb was handed them, read against the table `loadPlan` reads an `annotate` node
- * against: so what `withRoles` writes is, by construction, what loads. A new frozen copy, or `E-TYPE`.
+ * Roles as a verb was handed them, normalized to canonical IR and read against the table
+ * `loadPlan` reads an `annotate` node against: so what `withRoles` writes is, by construction,
+ * what loads. A new frozen copy, or `E-TYPE`.
  */
 export function readRoles(roles: unknown): Roles {
   try {
-    return walk(roles, ROLES, MAX_NODES, MAX_DEPTH);
+    return walk(normalizeRolesInput(roles), ROLES, MAX_NODES, MAX_DEPTH);
   } catch (error) {
-    return fail("E-TYPE", `Invalid roles declaration: ${error instanceof ChdfError ? error.message : String(error)}.`, { suggestion: "Pass a valid Roles object referencing columns present in the frame." });
+    return fail("E-TYPE", `Invalid roles declaration: ${errDetail(error)}.`, { suggestion: "Pass a valid Roles object referencing columns present in the frame." });
   }
 }

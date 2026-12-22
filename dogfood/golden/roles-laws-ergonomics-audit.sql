@@ -1,0 +1,18 @@
+-- roles-laws-ergonomics-audit: For completed workflow runs on PR commits, what are the total duration and run count per workflow using ergonomic roles, multi-law expect, dynamic law.in, tableRef shorthand, and Catalog.table("db.table")?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .withRoles(dimensions: [['status', { values: ['completed', 'in_progress', 'queued'] }]], eventTime: 'created_at', identifiers: [['head_sha', { scheme: 'git_sha' }]], knownAt: { column: 'created_at' }, lateness: 15m, measures: [['duration_s', { kind: 'additive', unit: 'seconds' }]])
+--     .filter(status.eq('completed':String))
+--     .expect(law.in('status', ['completed']), law.notNull('workflow'))
+--     .join(scan(chdf, pulls).withRoles(identifiers: [['head_sha', { scheme: 'git_sha' }]]), on: ['head_sha'], how: 'semi')
+--     .groupBy(workflow: workflow).agg(runs: count(), total_s: duration_s.sum())
+--     .expect(law.notNull('runs'), law.unique('workflow'))
+--     .sortBy(workflow.asc())
+-- plan c7e6f05f832285aa1836167651fecdc5
+SELECT _chdf_2.`_chdf_l0` AS `workflow`, count() AS `runs`, ifNull(sum(_chdf_2.`_chdf_l1`), 0) AS `total_s` FROM (SELECT _chdf_0.`workflow` AS `_chdf_l0`, _chdf_0.`duration_s` AS `_chdf_l1`, _chdf_0.`head_sha` AS `_chdf_l2` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String})) AS _chdf_2 ALL INNER JOIN (SELECT DISTINCT _chdf_1.`head_sha` AS `_chdf_r0` FROM `chdf`.`pulls` AS _chdf_1) AS _chdf_3 ON (_chdf_2.`_chdf_l2` = _chdf_3.`_chdf_r0`) GROUP BY _chdf_2.`_chdf_l0` ORDER BY _chdf_2.`_chdf_l0` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- on the fixture:
+--   workflow	runs	total_s
+--   ci	2	111

@@ -58,6 +58,7 @@ import {
   collectPredicateDomainProofs,
   compareBoundVals,
   lawText,
+  parseExpectArgs,
   unionDomainProof,
   type BoundVal,
   type ColumnDomainProof,
@@ -6348,7 +6349,17 @@ class LocalFrameImpl {
     return this.#derive(this.#cols, [...this.#steps, { kind: "latestBy", key: Object.freeze(keys), orderBy: Object.freeze(parsed) }], this.#atMostOneRow, nextProof);
   }
 
-  expect(spec: unknown, options?: { check?: unknown; assume?: unknown }): LocalFrame {
+  expect(...args: unknown[]): LocalFrame {
+    const { specs, options } = parseExpectArgs(args);
+    if (options?.check && options.assume) fail("E-TYPE", "expect takes check or assume, not both.");
+    let cur: LocalFrameImpl = this;
+    for (const spec of specs) {
+      cur = cur.#expectOne(spec, options);
+    }
+    return cur as unknown as LocalFrame;
+  }
+
+  #expectOne(spec: unknown, options?: { readonly check?: unknown; readonly assume?: unknown }): LocalFrameImpl {
     const givenLaw = (spec as { law?: Record<string, unknown> } | null | undefined)?.law;
     const kind = choice(givenLaw?.["kind"], "Law kind in expect()", "unique", "notNull", "causal", "between", "in", "matches");
     if (kind === "causal") {
@@ -6506,7 +6517,7 @@ class LocalFrameImpl {
         unique,
         laws: Object.freeze([...this.#proof.laws, Object.freeze({ law, verdict: "proved" as const })]),
       };
-      return this.#derive(this.#cols, this.#steps, this.#atMostOneRow, nextProof);
+      return this.#derive(this.#cols, this.#steps, this.#atMostOneRow, nextProof) as unknown as LocalFrameImpl;
     }
     if (!options?.check && !options?.assume) {
       return fail("E-LAW", `Law ${text} is not proved: ${why}.`, {
@@ -6521,7 +6532,7 @@ class LocalFrameImpl {
         laws: Object.freeze([...this.#proof.laws, Object.freeze({ law, verdict: "assumed" as const })]),
         entries: Object.freeze([...this.#proof.entries, Object.freeze({ verdict: "assumed" as const, source: "law" as const, what: text, verb })]),
       };
-      return this.#derive(this.#cols, this.#steps, this.#atMostOneRow, nextProof);
+      return this.#derive(this.#cols, this.#steps, this.#atMostOneRow, nextProof) as unknown as LocalFrameImpl;
     }
     const unique = law.kind === "unique" ? Object.freeze([...this.#proof.unique, law.keys]) : this.#proof.unique;
     const nextProof: LocalProof = {
@@ -6529,7 +6540,7 @@ class LocalFrameImpl {
       unique,
       laws: Object.freeze([...this.#proof.laws, Object.freeze({ law, verdict: "checked" as const, pending: true })]),
     };
-    return this.#derive(this.#cols, [...this.#steps, { kind: "expect", laws: Object.freeze([law]) }], this.#atMostOneRow, nextProof);
+    return this.#derive(this.#cols, [...this.#steps, { kind: "expect", laws: Object.freeze([law]) }], this.#atMostOneRow, nextProof) as unknown as LocalFrameImpl;
   }
 
   pipe(fn: unknown): unknown {
@@ -6924,7 +6935,6 @@ function sealLocalPrototypes(): void {
     asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix",
     dedup: 1,
     latestBy: "1 key orderBy",
-    expect: "2 check assume",
     pipe: 1,
     tap: 1,
     untyped: 0,

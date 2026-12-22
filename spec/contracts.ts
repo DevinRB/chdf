@@ -700,22 +700,44 @@ export interface Roles {
   readonly assumptions?: readonly string[];
 }
 
-/** Roles constrained to the columns of a known schema `S`, for `frame.withRoles` and `ModelOverlay` (decision 0182). */
+/** Ergonomic identifier role input: canonical `IdentifierRole` or bare scheme string (decision 0191). */
+export type IdentifierRoleInput = IdentifierRole | string;
+
+/** Ergonomic clock role input: bare column name or `{ column, offset?, collapsed? }` accepting `DurationInput` offsets (decision 0191). */
+export type ClockRoleInput<Col extends string = string> =
+  | Col
+  | { readonly column: Col; readonly offset?: Duration | DurationInput; readonly collapsed?: true };
+
+/** Ergonomic `validInterval` role input accepting `DurationInput` steps (decision 0191). */
+export type ValidIntervalInput<Col extends string = string> =
+  | readonly [start: Col, end: Col]
+  | { readonly column: Col; readonly step: Duration | DurationInput; readonly label: "left" | "right" };
+
+/**
+ * Roles constrained to the columns of a known schema `S`, for `frame.withRoles`,
+ * `tableRef(..., { roles })`, and `ModelOverlay` (decisions 0182, 0191).
+ * Accepts `FixedDurationInput`/`DurationInput` strings and tuples, bare `knownAt`/`recordedAt`
+ * column names, and plain record maps for `measures`, `dimensions`, and `identifiers`.
+ */
 export interface ScopedRoles<Col extends string = string> {
   readonly entityKeys?: readonly Col[];
   readonly eventTime?: Col;
   readonly tieBreakSeq?: Col;
-  readonly validInterval?:
-    | readonly [start: Col, end: Col]
-    | { readonly column: Col; readonly step: Duration; readonly label: "left" | "right" };
-  readonly knownAt?: { readonly column: Col; readonly offset?: Duration; readonly collapsed?: true };
-  readonly recordedAt?: { readonly column: Col; readonly offset?: Duration; readonly collapsed?: true };
-  readonly assumedLag?: FixedDuration;
-  readonly measures?: readonly (readonly [column: Col, measure: Measure<Col>])[];
-  readonly dimensions?: readonly (readonly [column: Col, dimension: Dimension])[];
-  readonly identifiers?: readonly (readonly [column: Col, identifier: IdentifierRole])[];
+  readonly validInterval?: ValidIntervalInput<Col>;
+  readonly knownAt?: ClockRoleInput<Col>;
+  readonly recordedAt?: ClockRoleInput<Col>;
+  readonly assumedLag?: FixedDuration | FixedDurationInput;
+  readonly measures?:
+    | readonly (readonly [column: Col, measure: Measure<Col>])[]
+    | { readonly [K in Col]?: Measure<Col> };
+  readonly dimensions?:
+    | readonly (readonly [column: Col, dimension: Dimension])[]
+    | { readonly [K in Col]?: Dimension };
+  readonly identifiers?:
+    | readonly (readonly [column: Col, identifier: IdentifierRoleInput])[]
+    | { readonly [K in Col]?: IdentifierRoleInput };
   readonly concordance?: boolean;
-  readonly lateness?: FixedDuration;
+  readonly lateness?: FixedDuration | FixedDurationInput;
   readonly appendOnly?: boolean;
   readonly uniqueOrder?: boolean;
   readonly uniqueKeys?: boolean;
@@ -732,6 +754,13 @@ export interface RoleOverlay {
   readonly database: string;
   readonly table: string;
   readonly roles: Roles;
+}
+
+/** Ergonomic role overlay input accepted by `catalog(..., { roles })`, `Catalog.annotate()`, and `connect(..., { roles })` (decision 0191). */
+export interface RoleOverlayInput {
+  readonly database: string;
+  readonly table: string;
+  readonly roles: ScopedRoles<string>;
 }
 
 /** A role a verb could not preserve (L12). */
@@ -793,6 +822,8 @@ export interface CausalCertificate {
   readonly violations: readonly CausalFinding[];
   /** Nodes the check could not see into: `fn.*`, `aggFn.*`, `sql`. */
   readonly opaque: readonly NodePath[];
+  /** Human-readable summary of the check, including violations, opaque nodes, assumptions, and inferred-`eventTime` hints (decision 0191). */
+  readonly text: string;
 }
 
 // ---- Laws on frames and the ledger (§8.3) -----------------------------------
@@ -2803,8 +2834,8 @@ export declare const law: {
           readonly maxExclusive?: boolean;
         },
   ): LawSpec<K>;
-  /** Every non-NULL value of `column` belongs to the closed literal set `values`. */
-  in<const K extends string>(column: K, values: readonly [LawInInput, ...LawInInput[]]): LawSpec<K>;
+  /** Every non-NULL value of `column` belongs to the closed literal set `values` (validated non-empty at runtime, decision 0191). */
+  in<const K extends string>(column: K, values: readonly LawInInput[]): LawSpec<K>;
   /** Every non-NULL value of `column` matches RE2 regex `pattern`. */
   matches<const K extends string>(column: K, pattern: string): LawSpec<K>;
 };
@@ -3232,18 +3263,38 @@ export type NanToNull<S extends Schema> = {
   readonly [K in keyof S]: S[K]["dtype"] extends TFloat ? ColType<TFloat, true> : S[K];
 };
 
-type ExtractDimValues<
-  Dims extends readonly (readonly [string, Dimension])[] | undefined,
-  K extends string,
-> = Dims extends readonly (infer Entry)[]
-  ? Entry extends readonly [K, { readonly values: readonly (infer V extends string)[] }]
-    ? [V] extends [never]
-      ? never
-      : string extends V
-        ? never
-        : V
-    : never
-  : never;
+type ExtractDimValues<Dims, K extends string> =
+  [Dims] extends [undefined]
+    ? never
+    : Dims extends readonly (infer Entry)[]
+      ? Entry extends readonly [K, { readonly values: readonly (infer V extends string)[] }]
+        ? [V] extends [never]
+          ? never
+          : string extends V
+            ? never
+            : V
+        : never
+      : K extends keyof Dims
+        ? Dims[K] extends { readonly values: readonly (infer V extends string)[] }
+          ? [V] extends [never]
+            ? never
+            : string extends V
+              ? never
+              : V
+          : never
+        : never;
+
+type CheckRoleMap<M, Col extends string> =
+  M extends readonly unknown[]
+    ? unknown
+    : [Exclude<keyof M & string, Col>] extends [never]
+      ? unknown
+      : { readonly [K in Exclude<keyof M & string, Col>]: never };
+
+type CheckScopedRoleKeys<R, Col extends string> =
+  ("measures" extends keyof R ? { readonly measures?: CheckRoleMap<NonNullable<R["measures"]>, Col> } : unknown) &
+  ("dimensions" extends keyof R ? { readonly dimensions?: CheckRoleMap<NonNullable<R["dimensions"]>, Col> } : unknown) &
+  ("identifiers" extends keyof R ? { readonly identifiers?: CheckRoleMap<NonNullable<R["identifiers"]>, Col> } : unknown);
 
 /**
  * Reflects inline declared dimension values and `concordance: true` bridge
@@ -4403,13 +4454,24 @@ export interface Frame<S extends Schema = DynamicSchema> {
    * afterwards build on it: an assumed uniqueness is evidence for a total
    * order (§8.4).
    */
-  expect(law: LawSpec<keyof S & string>, options?: ExpectOptions): Frame<S>;
+  expect(
+    law: LawSpec<keyof S & string> | readonly LawSpec<keyof S & string>[],
+    options?: ExpectOptions,
+  ): Frame<S>;
+  expect(
+    ...laws: readonly [LawSpec<keyof S & string>, LawSpec<keyof S & string>, ...LawSpec<keyof S & string>[]]
+  ): Frame<S>;
+  expect(
+    ...args: readonly [LawSpec<keyof S & string>, LawSpec<keyof S & string>, ...LawSpec<keyof S & string>[], ExpectOptions]
+  ): Frame<S>;
   /**
    * Declares roles for this frame from this point on, as an `annotate` node.
    * They count as annotated, and inline declared dimension `values` narrow
    * `TStr` columns to `TStr<Hint>` (§4.3).
    */
-  withRoles<const R extends ScopedRoles<keyof S & string>>(roles: R): Frame<WithRoleHints<S, R>>;
+  withRoles<const R extends ScopedRoles<keyof S & string> & CheckScopedRoleKeys<R, keyof S & string>>(
+    roles: R,
+  ): Frame<WithRoleHints<S, R>>;
 
   // ---- inspection, no network ----
   /**
@@ -4423,7 +4485,7 @@ export interface Frame<S extends Schema = DynamicSchema> {
    */
   insertInto(target: InsertIntoTarget, options?: InsertIntoOptions): CompiledQuery;
   toIR(): Plan;
-  advise(): readonly Advisory[];
+  advise(): AdvisoryList;
   checkCausal(options?: CausalCheckOptions<keyof S & string>): CausalCertificate;
   roles(): FrameRoles;
   /** Everything this plan relies on without proof (§8.3). */
@@ -4634,6 +4696,12 @@ export interface Advisory {
   readonly verb?: number;
   readonly suggestion?: string;
 }
+
+/** Result of `frame.advise()` (§13, decision 0191): a frozen array of advisories with a non-enumerable human-readable `.text` summary. */
+export type AdvisoryList = readonly Advisory[] & {
+  /** Human-readable summary of advisories (non-enumerable, preserving `Array.isArray`, JSON serialization, and `deepEqual` against `[]`). */
+  readonly text: string;
+};
 
 /** One cell of `reductions.json` (§5.3), established by running it against the reference servers. */
 export interface ReductionCell {
@@ -5064,7 +5132,7 @@ export interface ConnectUrlOptions {
     /** Explicit stable identity partition for persistent OPFS caching (required for `{ token }` auth to persist across reloads; decision 0141). */
     readonly identity?: string;
   };
-  readonly roles?: readonly RoleOverlay[];
+  readonly roles?: readonly RoleOverlayInput[];
   /**
    * How observed values get loaded (§4.5).
    *   "explicit"   the default: only `chdf.observe(tables)` or a profiled snapshot loads them
@@ -5178,6 +5246,25 @@ export type CatalogTable<S extends Schema = DynamicSchema> = Frame<S> & TableHan
 export type CatalogTypes = { readonly [database: string]: { readonly [table: string]: Schema } };
 export type DynamicCatalog = { readonly [database: string]: { readonly [table: string]: DynamicSchema } };
 
+type LookupCatalogTable<C extends CatalogTypes, D extends string, T extends string> =
+  string extends keyof C
+    ? TableHandle
+    : string extends D
+      ? TableHandle
+      : string extends T
+        ? TableHandle
+        : D extends keyof C
+          ? T extends keyof C[D]
+            ? CatalogTable<C[D][T]>
+            : TableHandle
+          : TableHandle;
+
+/** Qualified `"database.table"` shorthand name accepted by `tableRef()` and `Catalog.table()` (decision 0191). */
+export type QualifiedTableName = `${string}.${string}`;
+
+type LookupQualifiedTable<C extends CatalogTypes, Q extends string> =
+  Q extends `${infer D}.${infer T}` ? LookupCatalogTable<C, D, T> : TableHandle;
+
 /**
  * The offline half of a connection (§4.1, L10): the data model over a catalog
  * snapshot. Nothing here performs I/O. Frames built from it compile, check
@@ -5190,15 +5277,16 @@ export interface Catalog<C extends CatalogTypes = DynamicCatalog> {
     readonly [D in keyof C]: { readonly [Tbl in keyof C[D]]: CatalogTable<C[D][Tbl]> };
   };
   readonly catalogVersion: string;
-  /** A table by name, for names that are awkward as properties. */
-  table(database: string, table: string): TableHandle;
+  /** A table by `"database.table"` shorthand or `(database, table)`, preserving static table types for known catalog literals (decision 0191). */
+  table<const Q extends QualifiedTableName>(qualified: Q): LookupQualifiedTable<C, Q>;
+  table<const D extends string, const Tbl extends string>(database: D, table: Tbl): LookupCatalogTable<C, D, Tbl>;
   /**
    * A frame over a validated plan (L11, §12.3). Names resolve against this
    * catalog at compile.
    */
   frame<S extends Schema = DynamicSchema>(plan: Plan): Frame<S>;
   /** A view of this catalog with more roles declared. The original is unchanged. */
-  annotate(overlays: readonly RoleOverlay[]): this;
+  annotate(overlays: readonly RoleOverlayInput[]): this;
   /** Every table and dictionary the catalog knows. No request (§4.4). */
   info(): CatalogInfo;
 }
@@ -5206,7 +5294,7 @@ export interface Catalog<C extends CatalogTypes = DynamicCatalog> {
 /** The data model of a `chdf pull` snapshot, with no connection and no request (§4.1). */
 export declare function catalog<C extends CatalogTypes = DynamicCatalog>(
   snapshot: CatalogSnapshotInput,
-  options?: { readonly roles?: readonly RoleOverlay[] },
+  options?: { readonly roles?: readonly RoleOverlayInput[] },
 ): Catalog<C>;
 
 /** Cell value accepted by `Connection.inline()` for a declared column type spec `TS` (decision 0186). */
@@ -5285,14 +5373,57 @@ export declare function connect<C extends CatalogTypes = DynamicCatalog>(url: st
  */
 export declare function connectFromEnv<C extends CatalogTypes = DynamicCatalog>(options?: ConnectFromEnvOptions): Promise<Connection<C>>;
 
+/** Options accepted by `tableRef()` (decision 0191). */
+export interface TableRefOptions<Col extends string = string> {
+  /** Optional table-level roles applied immediately via `withRoles()`. */
+  readonly roles?: ScopedRoles<Col>;
+}
+
 /**
- * An offline frame (L10). With a column spec, lowerings that depend on types
- * work offline. Without one every column is `TAny`, and an operation whose
- * lowering needs a type is `E-TYPE` (§6.2). A terminal on it is `E-OFFLINE`
- * until it is attached with `chdf.attach(frame)` (§4.1).
+ * An offline frame (L10). Accepts either `(database, table, columns?, options?)`
+ * or single-string `"database.table"` shorthand (`tableRef("analytics.events", columns?, options?)`, decision 0191).
+ * With a column spec, lowerings that depend on types work offline; inline `{ roles }`
+ * applies `withRoles()` immediately. Without columns every column is `TAny`, and an
+ * operation whose lowering needs a type is `E-TYPE` (§6.2). A terminal on it is
+ * `E-OFFLINE` until it is attached with `chdf.attach(frame)` (§4.1).
  */
-export declare function tableRef<Spec extends SchemaSpec>(database: string, table: string, columns: Spec): Frame<SchemaOfSpec<Spec>>;
-export declare function tableRef(database: string, table: string): Frame<DynamicSchema>;
+export declare function tableRef<
+  Spec extends SchemaSpec,
+  const R extends ScopedRoles<keyof Spec & string> & CheckScopedRoleKeys<R, keyof Spec & string>,
+>(
+  database: string,
+  table: string,
+  columns: Spec,
+  options: { readonly roles: R },
+): Frame<WithRoleHints<SchemaOfSpec<Spec>, R>>;
+export declare function tableRef<Spec extends SchemaSpec>(
+  database: string,
+  table: string,
+  columns: Spec,
+  options?: TableRefOptions<keyof Spec & string>,
+): Frame<SchemaOfSpec<Spec>>;
+export declare function tableRef<
+  Spec extends SchemaSpec,
+  const R extends ScopedRoles<keyof Spec & string> & CheckScopedRoleKeys<R, keyof Spec & string>,
+>(
+  qualified: QualifiedTableName,
+  columns: Spec,
+  options: { readonly roles: R },
+): Frame<WithRoleHints<SchemaOfSpec<Spec>, R>>;
+export declare function tableRef<Spec extends SchemaSpec>(
+  qualified: QualifiedTableName,
+  columns: Spec,
+  options?: TableRefOptions<keyof Spec & string>,
+): Frame<SchemaOfSpec<Spec>>;
+export declare function tableRef(
+  database: string,
+  table: string,
+  options?: TableRefOptions<string>,
+): Frame<DynamicSchema>;
+export declare function tableRef(
+  qualified: QualifiedTableName,
+  options?: TableRefOptions<string>,
+): Frame<DynamicSchema>;
 
 // ============================================================================
 // 11. Sealing
@@ -6516,8 +6647,17 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   /** Deduplicate rows keeping one whole row per key group (`LIMIT 1 BY`, S10, decision 0178). */
   dedup<const K extends keyof S & string>(keys: K | readonly K[]): LocalFrame<S>;
   latestBy<const K extends keyof S & string>(options: { readonly key: K | readonly K[]; readonly orderBy: OrderSpec }): LocalFrame<S>;
-  /** Assert a structural or column domain law (`law.between`, `law.matches`, `law.unique`, `law.notNull`, `law.in`) on the local frame (§8.3). */
-  expect(law: LawSpec<keyof S & string>, options?: ExpectOptions): LocalFrame<S>;
+  /** Assert one or more structural or column domain laws (`law.between`, `law.matches`, `law.unique`, `law.notNull`, `law.in`) on the local frame (§8.3, decision 0191). */
+  expect(
+    law: LawSpec<keyof S & string> | readonly LawSpec<keyof S & string>[],
+    options?: ExpectOptions,
+  ): LocalFrame<S>;
+  expect(
+    ...laws: readonly [LawSpec<keyof S & string>, LawSpec<keyof S & string>, ...LawSpec<keyof S & string>[]]
+  ): LocalFrame<S>;
+  expect(
+    ...args: readonly [LawSpec<keyof S & string>, LawSpec<keyof S & string>, ...LawSpec<keyof S & string>[], ExpectOptions]
+  ): LocalFrame<S>;
   /** Pipe through a local transform or a compatible `FrameFn` pack transform (decision 0129). */
   pipe<Out>(fn: (frame: LocalFrame<S>) => Out): Out;
   pipe<Out extends Schema>(fn: FrameFn<S, Out>): LocalFrame<Out>;

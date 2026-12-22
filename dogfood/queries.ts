@@ -8,11 +8,11 @@
 // clock. The report passes one fixed timestamp to every query via `sql({ now })`
 // (either the fixture timestamp or the live run's timestamp).
 
-import { aggFn, ago, coalesce, count, cumeDist, desc, dictGet, expr, fromRequest, greatest, law, lit, now, nthValue, ntile, param, percentRank, rank, rollup, rowNumber, subquery, summarize, t, validateRequest, when, where, type AnyFrame, type TFloat } from "../src/index.ts";
+import { aggFn, ago, coalesce, count, cumeDist, desc, dictGet, expr, fromRequest, greatest, law, lit, now, nthValue, ntile, param, percentRank, rank, rollup, rowNumber, subquery, summarize, t, tableRef, validateRequest, when, where, type AnyFrame, type TFloat } from "../src/index.ts";
 import { analytics } from "../src/packs/analytics.ts";
 import { qf } from "../src/packs/qf.ts";
 import { ts } from "../src/packs/ts.ts";
-import { db, sdb, semantic } from "./model.ts";
+import { db, model, sdb, semantic } from "./model.ts";
 
 const { issues, members, needs, pulls, run_daily, runs } = db.chdf;
 
@@ -1171,6 +1171,39 @@ export const questions: readonly Question[] = [
         .sortBy("workflow", desc("runs"), "day");
     },
   },
+  {
+    id: "roles-laws-ergonomics-audit",
+    asks: "For completed workflow runs on PR commits, what are the total duration and run count per workflow using ergonomic roles, multi-law expect, dynamic law.in, tableRef shorthand, and Catalog.table(\"db.table\")?",
+    // Exercises ergonomic withRoles (string duration, bare knownAt, record maps for measures/dimensions/identifiers),
+    // variadic & array expect(), dynamic string[] in law.in(), tableRef("db.table", cols, { roles }),
+    // and statically typed Catalog.table("db.table") (#577, decision 0191).
+    frame: () => {
+      const allowedStatuses: string[] = ["completed"];
+      const prRefs = tableRef(
+        "chdf.pulls",
+        { number: t.UInt32, head_sha: t.String },
+        { roles: { identifiers: { head_sha: "git_sha" } } },
+      );
+      return model
+        .table("chdf.runs")
+        .withRoles({
+          eventTime: "created_at",
+          knownAt: "created_at",
+          lateness: "15m",
+          measures: { duration_s: { kind: "additive", unit: "seconds" } },
+          dimensions: { status: { values: ["completed", "in_progress", "queued"] } },
+          identifiers: { head_sha: "git_sha" },
+        })
+        .filter((r) => r.status.is.completed)
+        .expect(law.in("status", allowedStatuses), law.notNull("workflow"))
+        .semiJoin(prRefs, { on: "head_sha" })
+        .groupBy("workflow")
+        .agg((r) => ({ runs: count(), total_s: r.duration_s.sum() }))
+        .expect([law.unique("workflow"), law.notNull("runs")])
+        .sortBy("workflow");
+    },
+  },
 ];
+
 
 

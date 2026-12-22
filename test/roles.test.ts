@@ -10,8 +10,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import verbs from "../spec/data/verbs.json" with { type: "json" };
-import type { CatalogSnapshot, FrameRoles, Roles, TableRoles } from "../spec/contracts.ts";
-import { ChdfError, canonicalize, catalog, count, loadPlan, param, rolesOf, t, tableRef } from "../src/index.ts";
+import type { CatalogSnapshot, FrameRoles, RoleOverlayInput, Roles, TableRoles } from "../spec/contracts.ts";
+import { ChdfError, canonicalize, catalog, count, loadPlan, param, planHash, rolesOf, t, tableRef, toSource } from "../src/index.ts";
 import { parseOverlay } from "../src/pull.ts";
 import type { Fr } from "../src/frame.ts";
 import { hashOf } from "../src/plan.ts";
@@ -1339,3 +1339,173 @@ test("§8.1, L12 [fixture]: unbrand() explicitly drops identifier schemes in sel
   const selectedUnbrand = tbl.select((r: any) => ({ id: r.id.unbrand(), raw: r.raw }));
   assert.equal(selectedUnbrand.roles().roles.identifiers, undefined);
 });
+
+test("L11, L12 [fixture]: (decision 0191, #577) ergonomic Roles inputs normalize to canonical IR identically across withRoles, catalog({ roles }), annotate(), and parseOverlay()", () => {
+  const base = tableRef("m", "trades", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    ingested_at: t.DateTime64(3, "UTC"),
+    recorded_at: t.DateTime64(3, "UTC"),
+    qty: t.UInt32,
+    px: t.Float64,
+    venue: t.String,
+    cusip: t.String,
+  });
+
+  const verbose = base.withRoles({
+    entityKeys: ["sym"],
+    eventTime: "ts",
+    knownAt: { column: "ingested_at" },
+    recordedAt: { column: "recorded_at", offset: { kind: "fixed", ns: "60000000000" } },
+    assumedLag: { kind: "fixed", ns: "900000000000" },
+    lateness: { kind: "fixed", ns: "30000000000" },
+    validInterval: { column: "ts", step: { kind: "fixed", ns: "300000000000" }, label: "left" },
+    measures: [
+      ["qty", { kind: "additive", unit: "shares" }],
+      ["px", { kind: "nonAdditive", reason: "unit price" }],
+    ],
+    dimensions: [
+      ["venue", { values: ["NYSE", "NASDAQ"] }],
+    ],
+    identifiers: [
+      ["cusip", { scheme: "cusip" }],
+      ["sym", { scheme: "ticker" }],
+    ],
+  });
+
+  const ergonomic = base.withRoles({
+    entityKeys: ["sym"],
+    eventTime: "ts",
+    knownAt: "ingested_at",
+    recordedAt: { column: "recorded_at", offset: "1m" },
+    assumedLag: "15m",
+    lateness: [30, "second"],
+    validInterval: { column: "ts", step: "5m", label: "left" },
+    measures: {
+      qty: { kind: "additive", unit: "shares" },
+      px: { kind: "nonAdditive", reason: "unit price" },
+    },
+    dimensions: {
+      venue: { values: ["NYSE", "NASDAQ"] },
+    },
+    identifiers: {
+      cusip: "cusip",
+      sym: { scheme: "ticker" },
+    },
+  });
+
+  // Byte-for-byte identical canonical IR, planHash, toSource(), SQL, and propagated roles().
+  assert.equal(canonicalize(ergonomic.toIR()), canonicalize(verbose.toIR()));
+  assert.equal(planHash(ergonomic.toIR()), planHash(verbose.toIR()));
+  assert.equal(toSource(ergonomic.toIR()), toSource(verbose.toIR()));
+  assert.deepEqual(ergonomic.sql(), verbose.sql());
+  assert.deepEqual(ergonomic.roles(), verbose.roles());
+  // Bare scheme string also works in tuple-array form.
+  const tupleBareScheme = base.withRoles({ identifiers: [["cusip", "cusip"], ["sym", { scheme: "ticker" }]] });
+  const tupleVerboseScheme = base.withRoles({ identifiers: [["cusip", { scheme: "cusip" }], ["sym", { scheme: "ticker" }]] });
+  assert.equal(canonicalize(tupleBareScheme.toIR()), canonicalize(tupleVerboseScheme.toIR()));
+
+  // Bare string for recordedAt and calendar step for validInterval also normalize cleanly.
+  const calErg = base.withRoles({
+    eventTime: "ts",
+    recordedAt: "recorded_at",
+    validInterval: { column: "ts", step: "1mo", label: "right" },
+  });
+  const calVerb = base.withRoles({
+    eventTime: "ts",
+    recordedAt: { column: "recorded_at" },
+    validInterval: { column: "ts", step: { kind: "calendar", months: 1 }, label: "right" },
+  });
+  assert.equal(canonicalize(calErg.toIR()), canonicalize(calVerb.toIR()));
+
+  // catalog({ roles }), Catalog.annotate(), and parseOverlay() accept the same ergonomic forms.
+  const snap = snapshot(NONE, NONE);
+  const ergonomicOverlays: readonly RoleOverlayInput[] = [
+    {
+      database: "m",
+      table: "trades",
+      roles: {
+        eventTime: "ts",
+        knownAt: "t2",
+        recordedAt: { column: "t2", offset: "1m" },
+        assumedLag: "15m",
+        lateness: [1, "hour"],
+        measures: { qty: { kind: "additive" } },
+        dimensions: { sym: { values: ["AAPL", "MSFT"] } },
+        identifiers: { sym: "ticker" },
+      },
+    },
+  ];
+  const canonicalOverlays: readonly { database: string; table: string; roles: Roles }[] = [
+    {
+      database: "m",
+      table: "trades",
+      roles: {
+        eventTime: "ts",
+        knownAt: { column: "t2" },
+        recordedAt: { column: "t2", offset: { kind: "fixed", ns: "60000000000" } },
+        assumedLag: { kind: "fixed", ns: "900000000000" },
+        lateness: { kind: "fixed", ns: "3600000000000" },
+        measures: [["qty", { kind: "additive" }]],
+        dimensions: [["sym", { values: ["AAPL", "MSFT"] }]],
+        identifiers: [["sym", { scheme: "ticker" }]],
+      },
+    },
+  ];
+  const catErg = catalog(snap, { roles: ergonomicOverlays }) as any;
+  const catCan = catalog(snap, { roles: canonicalOverlays }) as any;
+  assert.deepEqual(catErg.db.m.trades.roles(), catCan.db.m.trades.roles());
+  const annErg = (catalog(snap) as any).annotate(ergonomicOverlays);
+  assert.deepEqual(annErg.db.m.trades.roles(), catCan.db.m.trades.roles());
+  assert.deepEqual(parseOverlay(JSON.stringify({ annotations: ergonomicOverlays })), { annotations: canonicalOverlays });
+
+  // loadPlan() stays strictly canonical IR (never silently accepts ergonomic shorthands over the wire).
+  const rawPlan = JSON.parse(canonicalize(verbose.toIR())) as { root: { roles: Record<string, unknown> } };
+  for (const [label, patch] of [
+    ["string assumedLag", { assumedLag: "15m" }],
+    ["bare string knownAt", { knownAt: "ingested_at" }],
+    ["record-map measures", { measures: { qty: { kind: "additive" } } }],
+    ["record-map dimensions", { dimensions: { venue: { values: ["NYSE"] } } }],
+    ["record-map identifiers", { identifiers: { cusip: "cusip" } }],
+    ["bare scheme string in tuple identifiers", { identifiers: [["cusip", "cusip"]] }],
+  ] as const) {
+    const mutated = structuredClone(rawPlan);
+    Object.assign(mutated.root.roles, patch);
+    assert.equal(refusal(() => loadPlan(JSON.stringify(mutated), { mode: "safe" }))?.code, "E-IR", `loadPlan must reject ${label}`);
+  }
+
+  // Invalid ergonomic inputs and hostile getters / prototype keys fail cleanly without executing getters.
+  assert.equal(refusal(() => base.withRoles({ eventTime: "ts", assumedLag: "1mo" as never }))?.code, "E-TYPE");
+  assert.equal(refusal(() => base.withRoles({ eventTime: "ts", lateness: "1y" as never }))?.code, "E-TYPE");
+  assert.equal(refusal(() => base.withRoles({ eventTime: "ts", assumedLag: "not-a-dur" as never }))?.code, "E-TYPE");
+  assert.equal(refusal(() => base.withRoles({ identifiers: { cusip: "" } }))?.code, "E-TYPE");
+  assert.equal(refusal(() => base.withRoles({ knownAt: "missing_col" as never }))?.code, "E-NAME");
+  assert.equal(refusal(() => base.withRoles({ measures: { missing_col: { kind: "additive" } } as never }))?.code, "E-NAME");
+
+  let getterRan = 0;
+  const hostileMeasures = {};
+  Object.defineProperty(hostileMeasures, "qty", { enumerable: true, get() { getterRan++; return { kind: "additive" }; } });
+  const hostileClock = {};
+  Object.defineProperty(hostileClock, "column", { enumerable: true, get() { getterRan++; return "ts"; } });
+  for (const badRoles of [
+    { measures: hostileMeasures },
+    { knownAt: hostileClock },
+    JSON.parse('{"__proto__":{"eventTime":"ts"}}'),
+    { measures: new Map([["qty", { kind: "additive" }]]) },
+  ]) {
+    assert.equal(refusal(() => base.withRoles(badRoles as never))?.code, "E-TYPE");
+  }
+  assert.equal(getterRan, 0, "hostile getters must never execute during role normalization");
+
+  // L2: own "__proto__" keys in JSON record maps never pollute Object.prototype: refused as missing column on `base`,
+  // and normalized identically to tuple form on a table that actually has a column named "__proto__".
+  assert.equal(refusal(() => base.withRoles({ measures: JSON.parse('{"__proto__":{"kind":"additive"}}') } as never))?.code, "E-NAME");
+  assert.equal(refusal(() => base.withRoles({ dimensions: JSON.parse('{"__proto__":{}}') } as never))?.code, "E-NAME");
+  assert.equal(refusal(() => base.withRoles({ identifiers: JSON.parse('{"__proto__":"cusip"}') } as never))?.code, "E-NAME");
+  const weirdCol = tableRef("m", "weird_proto", { ["__proto__"]: t.UInt32 });
+  assert.equal(
+    canonicalize(weirdCol.withRoles({ measures: JSON.parse('{"__proto__":{"kind":"additive"}}') } as never).toIR()),
+    canonicalize(weirdCol.withRoles({ measures: [["__proto__", { kind: "additive" }]] }).toIR()),
+  );
+});
+
