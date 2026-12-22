@@ -8,7 +8,7 @@
 // clock. The report passes one fixed timestamp to every query via `sql({ now })`
 // (either the fixture timestamp or the live run's timestamp).
 
-import { aggFn, ago, agoDate, all, any, coalesce, concat, concatWs, count, createModel, cumeDist, desc, dictGet, expr, fromRequest, greatest, law, lit, now, nthValue, ntile, param, percentRank, rank, rollup, rowNumber, safeValidateRequest, subquery, summarize, t, tableRef, validateRequest, when, where, type AnyFrame, type TFloat } from "../src/index.ts";
+import { aggFn, ago, agoDate, all, any, coalesce, concat, concatWs, count, createModel, desc, dictGet, expr, fromRequest, greatest, law, lit, now, ntile, param, rank, rollup, rowNumber, safeValidateRequest, subquery, summarize, t, tableRef, validateRequest, when, where, window, type AnyFrame, type TFloat } from "../src/index.ts";
 import { analytics } from "../src/packs/analytics.ts";
 import { qf } from "../src/packs/qf.ts";
 import { ts } from "../src/packs/ts.ts";
@@ -837,22 +837,24 @@ export const questions: readonly Question[] = [
   {
     id: "ci-duration-percentiles",
     asks: "Per completed CI run, what workflow quartile, percentile rank, cumulative distribution, second-fastest duration, and bounded log2 bucket does it fall in?",
-    // Exercises ntile, percentRank, cumeDist, nthValue, greatest, least, floor, ceil, sign, log2 (#459).
-    frame: () =>
-      completedRuns()
+    // Exercises window() reusable spec with ntile, percentRank, cumeDist, nthValue, greatest, least, floor, ceil, sign, log2 (#459, #571).
+    frame: () => {
+      const byWorkflow = window({ by: "workflow", orderBy: ["duration_s", "id"] });
+      return completedRuns()
         .select((r) => ({
           id: r.id,
           workflow: r.workflow,
           duration_s: r.duration_s,
-          quartile: ntile(4, { orderBy: ["duration_s", "id"] }).over({ by: "workflow" }),
-          pct_rank: percentRank({ orderBy: ["duration_s", "id"] }).over({ by: "workflow" }).round(4),
-          cum_dist: cumeDist({ orderBy: ["duration_s", "id"] }).over({ by: "workflow" }).round(4),
-          second_fastest: nthValue(r.duration_s, 2, { orderBy: ["duration_s", "id"] }).over({ by: "workflow" }),
+          quartile: byWorkflow.ntile(4),
+          pct_rank: byWorkflow.percentRank().round(4),
+          cum_dist: byWorkflow.cumeDist().round(4),
+          second_fastest: byWorkflow.nthValue(r.duration_s, 2),
           log2_ceil: r.duration_s.greatest(1).least(4096).log2().ceil(),
           log2_floor: r.duration_s.greatest(1).log2().floor(),
           has_duration: r.duration_s.sign(),
         }))
-        .sortBy("workflow", "id"),
+        .sortBy("workflow", "id");
+    },
   },
   {
     id: "open-pull-head-runs",
@@ -1352,6 +1354,55 @@ export const questions: readonly Question[] = [
           ci_mentions: count().where(r.mentions_ci),
         }))
         .sortBy("state_tag"),
+  },
+  {
+    id: "workflow-window-join-ergonomics",
+    asks: "Per workflow, how do lagged/leaded durations, single-call rank, role-defaulted mapped-key asofJoin push matches, crossJoin global totals, and fullJoin push-vs-PR run counts compare?",
+    // Exercises window() reusable specs, single-call rankings ({ by, orderBy }), lag/lead with out-of-bounds default,
+    // asofJoin mapped keys + role-defaulted tieBreak + inline select, crossJoin, and fullJoin + inline select (#571, decision 0189).
+    frame: () => {
+      const byWf = window({ by: "workflow", orderBy: ["created_at", "id"] });
+      const seq = completedRuns()
+        .assign((r) => ({
+          wf_seq: byWf.rowNumber(),
+          wf_mean_s: r.duration_s.mean().over(byWf).round(1),
+          prev_dur_s: r.duration_s.lag(1, { ...byWf, default: 0 }),
+          next_dur_s: r.duration_s.lead(1, { ...byWf, default: 0 }),
+          dur_rank: rank({ by: "workflow", orderBy: [desc("duration_s"), "id"] }),
+          dur_quartile: ntile(4, { by: "workflow", orderBy: ["duration_s", "id"] }),
+        }))
+        .groupBy("workflow")
+        .agg((r) => ({
+          max_seq: r.wf_seq.max(),
+          max_prev_s: r.prev_dur_s.max(),
+          max_next_s: r.next_dur_s.max(),
+          top_rank: r.dur_rank.min(),
+          top_quartile: r.dur_quartile.max(),
+        }));
+      const pushRuns = completedRuns()
+        .filter({ event: "push" })
+        .select("workflow", "created_at", "id", "duration_s");
+      const prRuns = completedRuns()
+        .filter({ event: "pull_request" })
+        .select({ wf: "workflow", created_at: "created_at", pr_id: "id" });
+      const asofSummary = prRuns
+        .asofJoin(pushRuns, {
+          on: { wf: "workflow" },
+          time: ["created_at", "created_at"],
+          select: { prev_push_dur: "duration_s" },
+        })
+        .groupBy({ workflow: (r) => r.wf })
+        .agg((r) => ({ matched_push_dur: coalesce(r.prev_push_dur.max(), 0) }));
+      const pushCounts = completedRuns().filter({ event: "push" }).countBy("workflow", { as: "push_runs", sort: false });
+      const prCounts = completedRuns().filter({ event: "pull_request" }).countBy("workflow", { as: "runs", sort: false });
+      const eventMix = pushCounts.fullJoin(prCounts, { on: "workflow", select: { pr_runs: "runs" } });
+      const globalTotals = completedRuns().agg(() => ({ global_runs: count() }));
+      return seq
+        .leftJoin(asofSummary, { on: "workflow", select: ["matched_push_dur"] })
+        .leftJoin(eventMix, { on: "workflow", select: ["push_runs", "pr_runs"] })
+        .crossJoin(globalTotals, { select: ["global_runs"] })
+        .sortBy("workflow");
+    },
   },
 ];
 

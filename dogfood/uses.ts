@@ -11,7 +11,7 @@
 // (tools/browsers.ts) and with the network, the clock, randomness, timers and
 // storage taken away (test/builders.ts, L10).
 
-import { aggFn, ago, agoDate, all, any, asc, build, catalog, coalesce, concat, concatWs, count, cumeDist, denseRank, desc, dictGet, expr, fn, greatest, law, least, lit, now, nthValue, ntile, param, percentRank, rank, rolesOf, rowNumber, sql, subquery, t, tableRef, when, where, type AnyFrame, type CatalogSnapshot, type ColType, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
+import { aggFn, ago, agoDate, all, any, asc, build, catalog, coalesce, concat, concatWs, count, cumeDist, denseRank, desc, dictGet, expr, fn, greatest, law, least, lit, now, nthValue, ntile, param, percentRank, rank, rolesOf, rowNumber, sql, subquery, t, tableRef, when, where, window, type AnyFrame, type CatalogSnapshot, type ColType, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
 
 export const probe = tableRef("probe", "probe", {
   n: t.UInt32,
@@ -92,6 +92,14 @@ const inOrderMeasure = (build: (r: R) => Typed<"agg">) => (): AnyFrame => sequen
 export const uses: Readonly<Record<string, () => AnyFrame>> = {
   // ---- constructors ---------------------------------------------------------
   tableRef: () => tableRef("probe", "third", { n: t.UInt8 }),
+  window: column((r) => r.n.sum().over(window({ by: "s" }))),
+  "WindowSpec.rowNumber": inOrder(() => window({ by: "s" }).rowNumber()),
+  "WindowSpec.rank": column(() => window({ by: "s", orderBy: desc("x") }).rank()),
+  "WindowSpec.denseRank": column(() => window({ by: "e", orderBy: ["s", "n"] }).denseRank()),
+  "WindowSpec.ntile": column(() => window({ by: "e", orderBy: ["s", "n"] }).ntile(4)),
+  "WindowSpec.percentRank": column(() => window({ by: "e", orderBy: "x" }).percentRank()),
+  "WindowSpec.cumeDist": column(() => window({ by: "e", orderBy: "x" }).cumeDist()),
+  "WindowSpec.nthValue": column((r) => window({ by: "e", orderBy: "ts" }).nthValue(r.n, 2)),
   // The ranks, under over: rowNumber in the probe's event time, which the projection writes, and the others in an order of their own.
   rowNumber: inOrder(() => rowNumber().over({ by: "s" })),
   rank: column(() => rank({ orderBy: [{ by: "x", dir: "desc", nulls: "first" }] }).over()),
@@ -189,6 +197,8 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "Resampled.agg": () => probe.resample("1mo", { on: "ts", by: ["s"], tz: "Europe/Paris", label: "right", fill: { policy: "locf", stalenessCap: "1d" } }).agg((r) => ({ total: r.n.sum() })),
   "Frame.join": () => probe.join(other, { on: "n", where: (l, r) => l.x.lt(r.x) }),
   "Frame.leftJoin": () => probe.leftJoin(other, { on: "n", expect: "m:1" }),
+  "Frame.fullJoin": () => probe.fullJoin(other, { on: "n" }),
+  "Frame.crossJoin": () => probe.crossJoin(other, { where: (l, r) => l.x.lt(r.x) }),
   "Frame.semiJoin": () => probe.semiJoin(other, { on: "n" }),
   "Frame.antiJoin": () => probe.antiJoin(other, { on: "n" }),
   "Frame.asofJoin": () => probe.asofJoin(other, { on: "n", time: ["ts", "ts"], tieBreak: "seq" }),
@@ -465,6 +475,8 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "CommonKernels.anyLast": measure((r) => r.s.anyLast()),
   "StringKernels.stringAgg": measure((r) => r.s.stringAgg(",")),
   "CommonKernels.shift": inOrder((r) => r.n.shift(1, { by: "s", orderBy: ["ts", { by: r.n, dir: "desc" }] })),
+  "CommonKernels.lag": inOrder((r) => r.n.lag(1, { by: "s", orderBy: ["ts", "n"], default: 0 })),
+  "CommonKernels.lead": inOrder((r) => r.n.lead(1, { by: "s", orderBy: ["ts", "n"] })),
   "OrderKernels.min": measure((r) => r.ts.min()),
   "OrderKernels.max": measure((r) => r.s.max()),
   "NumericKernels.sum": measure((r) => r.n.sum({ minCount: 2 })),

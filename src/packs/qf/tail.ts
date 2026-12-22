@@ -1045,7 +1045,6 @@ export const stressGrid: <
     if (volShockCol !== undefined) requireCol(scenarios, volShockCol, { numeric: true, caller: "qf.stressGrid", label: "volShockPts" });
     if (fxShockCol !== undefined) requireCol(scenarios, fxShockCol, { numeric: true, caller: "qf.stressGrid", label: "fxShockPct" });
 
-    const sKey = "__qf_sg_key";
     const sRate = "__qf_sg_rate";
     const sSpread = "__qf_sg_spread";
     const sEq = "__qf_sg_eq";
@@ -1059,42 +1058,42 @@ export const stressGrid: <
     const fxPnlCol = ident(`${prefix}fx_pnl`);
     const totalPnlCol = ident(`${prefix}total_pnl`);
 
-    const leftFrame = holdings
-      .untyped()
-      .assign(() => ({ [sKey]: lit(1, t.UInt8) }))
-      .untyped();
+    const hasShockCols =
+      rateShockCol !== undefined ||
+      spreadShockCol !== undefined ||
+      eqShockCol !== undefined ||
+      volShockCol !== undefined ||
+      fxShockCol !== undefined;
 
-    const rightFrame = scenarios
-      .untyped()
-      .assign((r) => {
-        const extra: Record<string, unknown> = { [sKey]: lit(1, t.UInt8) };
-        if (rateShockCol !== undefined) extra[sRate] = r[rateShockCol]!.cast(t.Float64).nanToNull().fillNull(0);
-        if (spreadShockCol !== undefined) extra[sSpread] = r[spreadShockCol]!.cast(t.Float64).nanToNull().fillNull(0);
-        if (eqShockCol !== undefined) extra[sEq] = r[eqShockCol]!.cast(t.Float64).nanToNull().fillNull(0);
-        if (volShockCol !== undefined) extra[sVol] = r[volShockCol]!.cast(t.Float64).nanToNull().fillNull(0);
-        if (fxShockCol !== undefined) extra[sFx] = r[fxShockCol]!.cast(t.Float64).nanToNull().fillNull(0);
-        return extra as never;
-      })
-      .untyped();
+    const rightFrame = hasShockCols
+      ? scenarios
+          .untyped()
+          .assign((r) => {
+            const extra: Record<string, unknown> = {};
+            if (rateShockCol !== undefined) extra[sRate] = r[rateShockCol]!.cast(t.Float64).nanToNull().fillNull(0);
+            if (spreadShockCol !== undefined) extra[sSpread] = r[spreadShockCol]!.cast(t.Float64).nanToNull().fillNull(0);
+            if (eqShockCol !== undefined) extra[sEq] = r[eqShockCol]!.cast(t.Float64).nanToNull().fillNull(0);
+            if (volShockCol !== undefined) extra[sVol] = r[volShockCol]!.cast(t.Float64).nanToNull().fillNull(0);
+            if (fxShockCol !== undefined) extra[sFx] = r[fxShockCol]!.cast(t.Float64).nanToNull().fillNull(0);
+            return extra as never;
+          })
+          .untyped()
+      : scenarios.untyped();
 
     const zero = (): QfFloatExpr => lit(0, t.Float64) as unknown as QfFloatExpr;
     const cleanNum = (r: Readonly<Record<string, any>>, col: string): QfFloatExpr =>
       r[col]!.cast(t.Float64).nanToNull().fillNull(0) as unknown as QfFloatExpr;
 
-    const dropScratch: string[] = [sKey];
+    const dropScratch: string[] = [];
     if (rateShockCol !== undefined) dropScratch.push(sRate);
     if (spreadShockCol !== undefined) dropScratch.push(sSpread);
     if (eqShockCol !== undefined) dropScratch.push(sEq);
     if (volShockCol !== undefined) dropScratch.push(sVol);
     if (fxShockCol !== undefined) dropScratch.push(sFx);
 
-    let grid = leftFrame
-      .join(rightFrame, {
-        on: [sKey] as never,
-        how: "inner",
-        ...(safeRoles(leftFrame) !== undefined ? { expect: "m:m" as const } : {}),
-        suffix,
-      })
+    let grid = holdings
+      .untyped()
+      .crossJoin(rightFrame, { suffix })
       .untyped()
       .assign((r) => {
         const mv = mvCol !== undefined ? cleanNum(r, mvCol) : zero();
@@ -1166,9 +1165,11 @@ export const stressGrid: <
           .add(r[volPnlCol]!.cast(t.Float64))
           .add(r[fxPnlCol]!.cast(t.Float64)),
       }))
-      .untyped()
-      .drop(...(dropScratch as never[]))
       .untyped();
+
+    if (dropScratch.length > 0) {
+      grid = grid.drop(...(dropScratch as never[])).untyped();
+    }
 
     if (groupByList.length > 0) {
       const grpLabel = opts.by !== undefined ? "by" : "groupBy";

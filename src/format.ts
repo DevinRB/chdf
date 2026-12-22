@@ -931,7 +931,7 @@ function planSteps(root: PlanNode): string[] {
       case "limit": steps.push(`limit(${cur.n}${cur.offset ? `, offset: ${cur.offset}` : ""})`); cur = cur.source; break;
       case "limitBy": steps.push(`limitBy(${cur.n}, by: ${cur.by.join(", ")})`); cur = cur.source; break;
       case "join":
-        steps.push(cur.how === "left" || cur.how === "semi" || cur.how === "anti" ? `${cur.how}Join(${cur.on.join(", ")})` : `join(${cur.how}${cur.on.length ? `, ${cur.on.join(", ")}` : ""})`);
+        steps.push(cur.how === "cross" ? "crossJoin()" : cur.how === "left" || cur.how === "full" || cur.how === "semi" || cur.how === "anti" ? `${cur.how}Join(${cur.on.join(", ")})` : `join(${cur.how}${cur.on.length ? `, ${cur.on.join(", ")}` : ""})`);
         cur = cur.left;
         break;
       case "asofJoin": steps.push(`asofJoin(${cur.time[0]})`); cur = cur.left; break;

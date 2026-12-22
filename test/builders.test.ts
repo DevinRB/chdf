@@ -370,6 +370,14 @@ test("issue #154: every built callable member rejects extra arguments and unknow
   const sampleReq = { from: "listed", by: ["s"], measures: ["rows"] };
   const calls: Record<string, readonly [Receiver, ...unknown[]]> = {
     count: [() => lib],
+    window: [() => lib, { by: "s", orderBy: "n" }],
+    "WindowSpec.rowNumber": [() => chdf.window({ by: "s", orderBy: "n" })],
+    "WindowSpec.rank": [() => chdf.window({ by: "s", orderBy: "n" })],
+    "WindowSpec.denseRank": [() => chdf.window({ by: "s", orderBy: "n" })],
+    "WindowSpec.ntile": [() => chdf.window({ by: "s", orderBy: "n" }), 4],
+    "WindowSpec.percentRank": [() => chdf.window({ by: "s", orderBy: "n" })],
+    "WindowSpec.cumeDist": [() => chdf.window({ by: "s", orderBy: "n" })],
+    "WindowSpec.nthValue": [() => chdf.window({ by: "s", orderBy: "n" }), r.s, 1],
     rowNumber: [() => lib, { orderBy: "n" }],
     rank: [() => lib, { orderBy: ["s"] }],
     denseRank: [() => lib, { orderBy: [{ by: "s", dir: "desc" }] }],
@@ -528,7 +536,9 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "CommonKernels.any": [() => r.s],
     "CommonKernels.anyLast": [() => r.s],
     "StringKernels.stringAgg": [() => r.s, ","],
-    "CommonKernels.shift": [() => r.n, 1, { by: "s", orderBy: "ts" }],
+    "CommonKernels.shift": [() => r.n, 1, { by: "s", orderBy: "ts", default: 0 }],
+    "CommonKernels.lag": [() => r.n, 1, { by: "s", orderBy: "ts", default: 0 }],
+    "CommonKernels.lead": [() => r.n, 1, { by: "s", orderBy: "ts", default: 0 }],
     "OrderKernels.min": [() => r.ts],
     "OrderKernels.max": [() => r.s],
     "NumericKernels.sum": [() => r.n, { minCount: 2 }],
@@ -713,6 +723,8 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "Frame.resample": [() => probe, "1mo", { on: "ts", by: ["s"], tz: "UTC", label: "right", fill: { policy: "locf", stalenessCap: "1d" } }],
     "Frame.join": [() => probe, other, { on: "n", how: "left", where: (left: typeof r, right: typeof r) => left.x.lt(right.x), suffix: "_o", nullsEqual: false, expect: "m:1", validate: false }],
     "Frame.leftJoin": [() => probe, other, { on: "n", where: (left: typeof r, right: typeof r) => left.x.lt(right.x), suffix: "_o", nullsEqual: false, expect: "m:1", validate: false }],
+    "Frame.fullJoin": [() => probe, other, { on: "n", where: (left: typeof r, right: typeof r) => left.x.lt(right.x), suffix: "_o", nullsEqual: false, expect: "m:1", validate: false }],
+    "Frame.crossJoin": [() => probe, other, { where: (left: typeof r, right: typeof r) => left.x.lt(right.x), suffix: "_o", select: ["y"] }],
     "Frame.semiJoin": [() => probe, other, { on: "n", where: (left: typeof r, right: typeof r) => left.x.lt(right.x), nullsEqual: false, expect: "m:1", validate: false }],
     "Frame.antiJoin": [() => probe, other, { on: "n", where: (left: typeof r, right: typeof r) => left.x.lt(right.x), nullsEqual: false, expect: "m:1", validate: false }],
     "Frame.asofJoin": [() => probe, other, { on: "n", time: ["ts", "ts"], how: "inner", direction: "backward", allowExact: true, tolerance: "1h", tieBreak: "seq", validateMatch: { valid: (right: typeof r) => right.x.gt(0), as: "status" }, suffix: "_o" }],
@@ -866,6 +878,8 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "LocalFrame.pivot": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), { by: "n", on: "m", values: [2], agg: () => count(), total: true }],
     "LocalFrame.join": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }), { on: "n", how: "full" }],
     "LocalFrame.leftJoin": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }), { on: "n" }],
+    "LocalFrame.fullJoin": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }), { on: "n" }],
+    "LocalFrame.crossJoin": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }), { suffix: "_r" }],
     "LocalFrame.semiJoin": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }), { on: "n" }],
     "LocalFrame.antiJoin": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }), { on: "n" }],
     "LocalFrame.asofJoin": [
@@ -2680,6 +2694,184 @@ test("L10, L11 [fixture]: (decision 0191, #577) tableRef() supports \"db.table\"
   assert.equal(code(() => (tableRef as any)("analytics", "events", spec, { badOpt: 1 })), "E-TYPE");
   assert.equal(code(() => (tableRef as any)("analytics", "events", spec, {}, "extra")), "E-TYPE");
   assert.equal(code(() => tableRef("analytics.events", spec, { roles: { eventTime: "missing_ts" as never } })), "E-NAME");
+});
+
+test("L1, L2, L8, L11, L15, S8, S9 [fixture]: (decision 0189, #571) window(), single-call rankings, lag/lead + default, mapped asofJoin, fullJoin, crossJoin, and inline join select", () => {
+  const bytes = (frame: AnyFrame): string => canonicalize(frame.toIR());
+  const code = (fn: () => unknown): string => {
+    try {
+      fn();
+    } catch (error) {
+      assert.ok(error instanceof ChdfError, `expected ChdfError, got ${String(error)}`);
+      return error.code;
+    }
+    assert.fail("expected ChdfError");
+  };
+
+  const ordered = probe.withRoles({ eventTime: "ts", tieBreakSeq: "n" });
+
+  // 1. Reusable window() spec: frozen, non-thenable, own-data-only spread, identical IR to manual .over()/.cum()/.roll()
+  const w = chdf.window({ by: "s", orderBy: ["ts", "n"] });
+  assert.ok(Object.isFrozen(w));
+  assert.equal("then" in w, false);
+  assert.deepEqual(Object.keys(w), ["by", "orderBy"]);
+  assert.deepEqual({ ...w, default: 0 }, { by: "s", orderBy: ["ts", "n"], default: 0 });
+  const wRoll = chdf.window({ by: "s", orderBy: ["ts", "n"], rows: 3, minPeriods: 2 });
+  assert.ok(Object.isFrozen(wRoll));
+  assert.equal(code(() => chdf.window({ rows: 3, window: "5m" } as never)), "E-TYPE");
+  assert.equal(code(() => chdf.window({ rows: 0 })), "E-TYPE");
+  assert.equal(code(() => chdf.window({ window: "1mo" } as never)), "E-TYPE");
+  assert.equal(code(() => chdf.window({ by: "s", minPeriods: 2 } as never)), "E-TYPE");
+
+  // .over(w), .cum(w), .roll(w), .over(wRoll)
+  assert.equal(
+    bytes(ordered.assign((r) => ({ v: r.n.sum().over(w) }))),
+    bytes(ordered.assign((r) => ({ v: r.n.sum().over({ by: "s" }) }))),
+  );
+  assert.equal(
+    bytes(ordered.assign((r) => ({ v: r.n.sum().cum(w) }))),
+    bytes(ordered.assign((r) => ({ v: r.n.sum().cum({ by: "s", orderBy: ["ts", "n"] }) }))),
+  );
+  assert.equal(
+    bytes(ordered.assign((r) => ({ v: r.x.mean().over(wRoll) }))),
+    bytes(ordered.assign((r) => ({ v: r.x.mean().roll({ by: "s", orderBy: ["ts", "n"], rows: 3, minPeriods: 2 }) }))),
+  );
+  assert.equal(
+    bytes(ordered.assign((r) => ({ v: r.x.mean().roll(wRoll) }))),
+    bytes(ordered.assign((r) => ({ v: r.x.mean().over(wRoll) }))),
+  );
+  assert.equal(code(() => probe.c.n.sum().roll(w as never)), "E-TYPE");
+  assert.equal(code(() => probe.c.n.sum().cum(wRoll as never)), "E-TYPE");
+  assert.equal(code(() => wRoll.rowNumber()), "E-COMBO");
+
+  // Bound w.* rankings & single-call rankings match .over() IR byte-for-byte
+  assert.equal(
+    bytes(ordered.assign(() => ({ rn: w.rowNumber(), rk: w.rank(), dr: w.denseRank(), nt: w.ntile(4), pr: w.percentRank(), cd: w.cumeDist() }))),
+    bytes(ordered.assign(() => ({
+      rn: chdf.rowNumber({ by: "s", orderBy: ["ts", "n"] }),
+      rk: chdf.rank({ by: "s", orderBy: ["ts", "n"] }),
+      dr: chdf.denseRank({ by: "s", orderBy: ["ts", "n"] }),
+      nt: chdf.ntile(4, { by: "s", orderBy: ["ts", "n"] }),
+      pr: chdf.percentRank({ by: "s", orderBy: ["ts", "n"] }),
+      cd: chdf.cumeDist({ by: "s", orderBy: ["ts", "n"] }),
+    }))),
+  );
+  assert.equal(
+    bytes(ordered.assign((r) => ({ nv: w.nthValue(r.n, 2) }))),
+    bytes(ordered.assign((r) => ({ nv: chdf.nthValue(r.n, 2, { by: "s", orderBy: ["ts", "n"] }) }))),
+  );
+  assert.equal(
+    bytes(ordered.assign((r) => ({ nv: chdf.nthValue(r.n, 2, w) }))),
+    bytes(ordered.assign((r) => ({ nv: chdf.nthValue(r.n, 2, { orderBy: ["ts", "n"] }).over({ by: "s" }) }))),
+  );
+  // Explicit orderBy on ranking takes precedence over w.orderBy
+  assert.equal(
+    bytes(ordered.assign(() => ({ rk: chdf.rank({ orderBy: "x" }).over(w) }))),
+    bytes(ordered.assign(() => ({ rk: chdf.rank({ orderBy: "x" }).over({ by: "s" }) }))),
+  );
+  // WindowSpec with orderBy only (no by) also produces unpartitioned single-call Expr
+  const wNoBy = chdf.window({ orderBy: ["ts", "n"] });
+  assert.equal(
+    bytes(ordered.assign(() => ({ rk: wNoBy.rank() }))),
+    bytes(ordered.assign(() => ({ rk: chdf.rank({ orderBy: ["ts", "n"] }).over() }))),
+  );
+
+  // 2. lag / lead + out-of-bounds default option
+  assert.equal(
+    bytes(ordered.assign((r) => ({ a: r.n.lag(), b: r.n.lag(2, w), c: r.n.lead(), d: r.n.lead(2, w) }))),
+    bytes(ordered.assign((r) => ({ a: r.n.shift(1), b: r.n.shift(2, { by: "s", orderBy: ["ts", "n"] }), c: r.n.shift(-1), d: r.n.shift(-2, { by: "s", orderBy: ["ts", "n"] }) }))),
+  );
+  assert.equal(code(() => probe.c.n.lag(-1)), "E-TYPE");
+  assert.equal(code(() => probe.c.n.lead(-1)), "E-TYPE");
+  assert.equal(code(() => probe.c.n.lag(1.5)), "E-TYPE");
+  assert.equal(code(() => probe.c.n.lead(1.5)), "E-TYPE");
+  assert.equal(code(() => probe.c.n.lag(1, wRoll as never)), "E-TYPE");
+  // Non-nullable receiver + non-nullable default compiles to non-nullable column; nullable receiver stays nullable
+  const withDefs = ordered.assign((r) => ({
+    n_def: r.n.lag(1, { ...w, default: 0 }),
+    q_def: r.q.lag(1, { ...w, default: 0 }),
+    n_null_def: r.n.lag(1, { ...w, default: null }),
+  }));
+  const defCols = withDefs.info().fields;
+  assert.equal(defCols.find((f) => f.name === "n_def")?.nullable, false);
+  assert.equal(defCols.find((f) => f.name === "q_def")?.nullable, true);
+  assert.equal(defCols.find((f) => f.name === "n_null_def")?.nullable, true);
+  // Zero-shift lag/lead equals shift(0) with matching default handling
+  assert.equal(
+    bytes(ordered.assign((r) => ({ same: r.n.lag(0, { ...w, default: 99 }) }))),
+    bytes(ordered.assign((r) => ({ same: r.n.shift(0, { by: "s", orderBy: ["ts", "n"], default: 99 }) }))),
+  );
+  assert.equal(
+    bytes(ordered.assign((r) => ({ same: r.n.lead(0, w) }))),
+    bytes(ordered.assign((r) => ({ same: r.n.shift(0, { by: "s", orderBy: ["ts", "n"] }) }))),
+  );
+
+  // 3. asofJoin mapped & mixed keys + role-defaulted tieBreak
+  const otherRenamed = tableRef("probe", "other_m", { rn_key: t.UInt32, ts2: t.DateTime64(3, "UTC"), seq: t.UInt64, y: t.String });
+  const asofMapped = probe.asofJoin(otherRenamed, { on: { n: "rn_key" }, time: ["ts", "ts2"], tieBreak: "seq" });
+  assert.ok(asofMapped.info().fields.some((f) => f.name === "n"));
+  assert.ok(!asofMapped.info().fields.some((f) => f.name === "rn_key"));
+  assert.ok(asofMapped.info().fields.some((f) => f.name === "y"));
+  // Mixed JoinOn array on both join() and asofJoin()
+  const otherMixed = tableRef("probe", "other_mix", { n: t.UInt32, s2: t.String, ts: t.DateTime64(3, "UTC"), seq: t.UInt64, y: t.String });
+  const jMixed = probe.leftJoin(otherMixed, { on: ["n", { s: "s2" }], select: ["y"] });
+  assert.ok(jMixed.info().fields.some((f) => f.name === "y"));
+  assert.ok(!jMixed.info().fields.some((f) => f.name === "s2"));
+  assert.ok(!jMixed.info().fields.some((f) => f.name === "seq"));
+  const asofMixed = probe.asofJoin(otherMixed, { on: ["n", { s: "s2" }], time: ["ts", "ts"], tieBreak: "seq", select: { ry: "y" } });
+  assert.ok(asofMixed.info().fields.some((f) => f.name === "ry"));
+  assert.ok(!asofMixed.info().fields.some((f) => f.name === "y"));
+  // Role-defaulted tieBreak: tieBreakSeq, uniqueOrder, uniqueKeys, and E-TYPE when unroled
+  const rTieSeq = other.withRoles({ eventTime: "ts", tieBreakSeq: "seq" });
+  assert.equal(
+    bytes(probe.asofJoin(rTieSeq, { on: "n", time: ["ts", "ts"] })),
+    bytes(probe.asofJoin(rTieSeq, { on: "n", time: ["ts", "ts"], tieBreak: "seq" })),
+  );
+  const rUniqOrd = other.withRoles({ entityKeys: ["n"], eventTime: "ts", uniqueOrder: true });
+  assert.equal(
+    bytes(probe.asofJoin(rUniqOrd, { on: "n", time: ["ts", "ts"] })),
+    bytes(probe.asofJoin(rUniqOrd, { on: "n", time: ["ts", "ts"], tieBreak: "unique" })),
+  );
+  const rUniqKeys = other.withRoles({ entityKeys: ["n"], uniqueKeys: true });
+  assert.equal(
+    bytes(probe.asofJoin(rUniqKeys, { on: "n", time: ["ts", "ts"] })),
+    bytes(probe.asofJoin(rUniqKeys, { on: "n", time: ["ts", "ts"], tieBreak: "unique" })),
+  );
+  // Role mismatch (entityKeys not covered by on) must still throw E-TYPE
+  assert.equal(code(() => probe.asofJoin(other.withRoles({ entityKeys: ["n", "y"], eventTime: "ts", uniqueOrder: true }), { on: "n", time: ["ts", "ts"] })), "E-TYPE");
+  assert.equal(code(() => probe.asofJoin(other, { on: "n", time: ["ts", "ts"] })), "E-TYPE");
+
+  // 4. fullJoin, crossJoin, and inline { select }
+  assert.equal(
+    bytes(probe.fullJoin(other, { on: "n", suffix: "_o" })),
+    bytes(probe.join(other, { on: "n", how: "full", suffix: "_o" })),
+  );
+  const cjBare = probe.crossJoin(other, { where: (l, r) => l.x.lt(r.x), suffix: "_r" });
+  const cjBarePlan = cjBare.toIR();
+  assert.equal(cjBarePlan.root.kind, "join");
+  assert.equal((cjBarePlan.root as { how: string }).how, "cross");
+  assert.deepEqual((cjBarePlan.root as { on: readonly string[] }).on, []);
+  const cj = probe.crossJoin(other, { where: (l, r) => l.x.lt(r.x), suffix: "_r", select: ["y"] });
+  const cjPlan = cj.toIR();
+  assert.equal(cjPlan.root.kind, "project");
+  assert.equal((cjPlan.root as { source: { kind: string; how: string } }).source.kind, "join");
+  assert.equal((cjPlan.root as { source: { kind: string; how: string } }).source.how, "cross");
+  assert.ok(cj.info().fields.some((f) => f.name === "y"));
+  assert.ok(!cj.info().fields.some((f) => f.name === "x_r"));
+  // Canonical bytes + toSource/parseSource round-trip for crossJoin
+  const cjSrc = chdf.toSource(cjBarePlan);
+  const cjParsed = chdf.parseSource(cjSrc, { mode: "safe" });
+  assert.equal(canonicalize(cjParsed), canonicalize(cjBarePlan));
+  assert.equal(canonicalize(loadPlan(canonicalize(cjBarePlan), { mode: "safe" })), canonicalize(cjBarePlan));
+  // Inline select validation errors
+  assert.equal(code(() => probe.leftJoin(other, { on: "n", select: ["missing"] as never })), "E-NAME");
+  assert.equal(code(() => probe.crossJoin(other, { select: [] })), "E-TYPE");
+  assert.equal(code(() => probe.crossJoin(other, { select: { dup: "y", dup2: "missing" } as never })), "E-NAME");
+  // loadPlan rejects cross join with non-empty on or forbidden options
+  assert.equal(
+    code(() => loadPlan(canonicalize(cjBarePlan).replace('"on":[]', '"on":["n"]'), { mode: "safe" })),
+    "E-IR",
+  );
 });
 
 

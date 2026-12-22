@@ -170,6 +170,19 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
   "names that are not identifiers": () => odd().assign((r) => ({ "2025": r["2024"].add(1) })).rename({ c: "see" } as never).nanToNull(),
   "an explicitly unbranded identifier": () => probe.assign((r) => ({ raw: r.s.unbrand() })),
   "bounded and matched laws": () => probe.expect(law.between("n", 0, 10, { minExclusive: true, maxExclusive: true }), { assume: true }).expect(law.matches("s", "^a"), { check: true }).expect(law.in("s", ["a", "b"]), { check: true }),
+  "a cross join with where and inline select": () => probe.crossJoin(other, { where: (l, r) => l.x.lt(r.x), select: { other_y: "y" } }),
+  "a full join with inline select": () => probe.fullJoin(other, { on: "n", select: ["y"] }),
+  "an as-of join with mapped keys and role-defaulted tieBreak": () =>
+    probe.asofJoin(other.withRoles({ eventTime: "ts", tieBreakSeq: "seq" }), { on: { n: "n" }, time: ["ts", "ts"], select: ["y"] }),
+  "window spec with rankings and lag/lead default": () => {
+    const w = chdf.window({ by: "s", orderBy: ["ts", "n"] });
+    return probe.withRoles({ eventTime: "ts", tieBreakSeq: "n" }).assign((r) => ({
+      rn: w.rowNumber(),
+      rk: chdf.rank({ by: "s", orderBy: "x" }),
+      prev: r.n.lag(1, { ...w, default: 0 }),
+      next: r.q.lead(1, { ...w, default: 0 }),
+    }));
+  },
 };
 
 /**
@@ -192,6 +205,7 @@ const stops = (): Record<string, unknown> => ({
   "a column": probe.c.n,
   "a reduction": probe.c.n.sum(),
   "a scoped reduction": probe.c.n.sum().over(),
+  "a window spec": chdf.window({ by: "s", orderBy: "ts" }),
   "a placeholder": param("p"),
   "a typed parameter": param("p", t.String),
   "a relative time": ago("1h"),

@@ -3,6 +3,7 @@ built     canonicalize
 built     planHash
 compiles  rolesOf
 compiles  count
+compiles  window
 compiles  rowNumber
 compiles  rank
 compiles  denseRank
@@ -121,6 +122,21 @@ built     TypeSpecs.Map
 built     TypeSpecs.JSON
 built     TypeSpecs.Tuple
 built     TypeSpecs.opaque
+built     WindowSpec.by
+built     WindowSpec.orderBy
+built     WindowSpec.rows
+built     WindowSpec.window
+built     WindowSpec.on
+built     WindowSpec.closed
+built     WindowSpec.minPeriods
+built     WindowSpec.support
+compiles  WindowSpec.rowNumber
+compiles  WindowSpec.rank
+compiles  WindowSpec.denseRank
+compiles  WindowSpec.ntile
+compiles  WindowSpec.percentRank
+compiles  WindowSpec.cumeDist
+compiles  WindowSpec.nthValue
 compiles  CoreOps.eq
 compiles  CoreOps.eqNullSafe
 compiles  CoreOps.ne
@@ -187,6 +203,8 @@ compiles  CommonKernels.groupUniqArray
 compiles  CommonKernels.any
 compiles  CommonKernels.anyLast
 compiles  CommonKernels.shift
+compiles  CommonKernels.lag
+compiles  CommonKernels.lead
 compiles  StringKernels.stringAgg
 compiles  OrderKernels.min
 compiles  OrderKernels.max
@@ -396,6 +414,8 @@ compiles  Frame.pivot
 compiles  Frame.resample
 compiles  Frame.join
 compiles  Frame.leftJoin
+compiles  Frame.fullJoin
+compiles  Frame.crossJoin
 compiles  Frame.semiJoin
 compiles  Frame.antiJoin
 compiles  Frame.asofJoin
@@ -551,6 +571,8 @@ built     LocalFrame.pivot
 built     LocalFrame.resample
 built     LocalFrame.join
 built     LocalFrame.leftJoin
+built     LocalFrame.fullJoin
+built     LocalFrame.crossJoin
 built     LocalFrame.semiJoin
 built     LocalFrame.antiJoin
 built     LocalFrame.asofJoin

@@ -1405,72 +1405,335 @@ export class Fr {
     return { other: right, on: Object.freeze(on), how, rightSuffix, cols: how === "full" || added.length ? [...leftCols, ...added] : this.cols };
   }
 
-  join(right: unknown, options: { on?: unknown; how?: unknown; where?: unknown; suffix?: unknown; nullsEqual?: unknown; expect?: unknown; validate?: unknown; knownAt?: unknown; recordedAt?: unknown }): Fr {
+  /** Parse single key, key array, `{ leftKey: rightKey }` map, or mixed array `["sym", { venue: "exchange" }]` (decision 0189). */
+  #parseJoinOn(right: Fr, rawOn: unknown, what: string, min: number): [string, string][] {
+    const mapped: [string, string][] = [];
+    const addPair = (lk: unknown, rk: unknown): void => {
+      mapped.push([this.#has(lk).name, right.#has(rk).name]);
+    };
+    if (rawOn === undefined) {
+      if (min > 0) fail("E-TYPE", `${what} needs at least one column.`);
+      return mapped;
+    }
+    if (typeof rawOn === "string") {
+      addPair(rawOn, rawOn);
+    } else if (Array.isArray(rawOn)) {
+      for (const item of rawOn) {
+        if (typeof item === "string") {
+          addPair(item, item);
+        } else if (item !== null && typeof item === "object" && !Array.isArray(item)) {
+          const pairs = entries(item, what).filter(([, rk]) => rk !== undefined);
+          if (pairs.length === 0) fail("E-TYPE", `${what} key map cannot be empty.`);
+          for (const [lk, rk] of pairs) addPair(lk, rk);
+        } else {
+          fail("E-TYPE", `${what} on keys must be column names or { leftKey: rightKey } maps.`);
+        }
+      }
+    } else if (rawOn !== null && typeof rawOn === "object") {
+      const pairs = entries(rawOn, what).filter(([, rk]) => rk !== undefined);
+      if (pairs.length === 0) fail("E-TYPE", `${what} needs at least one column.`);
+      for (const [lk, rk] of pairs) addPair(lk, rk);
+    } else {
+      fail("E-TYPE", `${what} needs at least one column.`);
+    }
+    if (mapped.length < min) fail("E-TYPE", `${what} needs at least one column.`);
+    unique(mapped.map(([lk]) => lk), what);
+    unique(mapped.map(([, rk]) => rk), what);
+    for (const [lk, rk] of mapped) {
+      const [mine, theirs] = [this.#has(lk).rt, right.#has(rk).rt];
+      if (!comparable(mine, theirs)) {
+        const fix = castOneSide(mine, theirs);
+        fail("E-TYPE", `Join key ${lk}${lk === rk ? "" : ` = ${rk}`} has incompatible types: ${mine.text} on the left and ${theirs.text} on the right${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
+      }
+    }
+    return mapped;
+  }
+
+  /** Parse inline join `{ select }` picker into `[outName, rightSrcCol]` pairs (decision 0189). */
+  #parseJoinSelect(right: Fr, rawSelect: unknown, what: string): readonly (readonly [string, string])[] {
+    if (typeof rawSelect === "string") {
+      const c = right.#has(rawSelect).name;
+      return [[c, c]];
+    }
+    if (Array.isArray(rawSelect)) {
+      const seen = new Set<string>();
+      const out: [string, string][] = [];
+      for (const item of rawSelect) {
+        if (typeof item !== "string") fail("E-TYPE", `${what}({ select }) list entries must be right-side column names.`);
+        const c = right.#has(item).name;
+        if (seen.has(c)) fail("E-DUPCOL", `Duplicate column ${JSON.stringify(c)} in ${what}({ select }).`);
+        seen.add(c);
+        out.push([c, c]);
+      }
+      if (out.length === 0) fail("E-TYPE", `${what}({ select }) must select at least one right-side column.`);
+      return out;
+    }
+    if (rawSelect !== null && typeof rawSelect === "object") {
+      const out: [string, string][] = [];
+      for (const [alias, src] of entries(rawSelect, `${what} select`)) {
+        if (src === undefined) continue;
+        const outName = userName(alias, `${what} select`);
+        if (typeof src !== "string") fail("E-TYPE", `${what}({ select }) map values must be right-side column names.`);
+        out.push([outName, right.#has(src).name]);
+      }
+      if (out.length === 0) fail("E-TYPE", `${what}({ select }) must select at least one right-side column.`);
+      return out;
+    }
+    return fail("E-TYPE", `${what}({ select }) must be a column name, list of column names, or { alias: "rightCol" } map.`);
+  }
+
+  /** Wrap a `(left, right) => pred` or `(right) => pred` callback when right columns were renamed before joining. */
+  #wrapRightCallback(
+    right: Fr,
+    rightNameToTarget: ReadonlyMap<string, string>,
+    fn: unknown,
+    what: string,
+    twoArg: boolean,
+  ): unknown {
+    if (fn === undefined || rightNameToTarget.size === 0) return fn;
+    const makeMappedRight = (renamedRightRow: Namespace): Namespace => {
+      const mappedRight = Object.create(null) as Record<string, Ex>;
+      const rightDicts = scopeDictionaries.get(renamedRightRow) ?? dictsOfSources(right.#sources, right.#dicts);
+      for (const col of right.cols) {
+        const targetName = rightNameToTarget.get(col.name) ?? col.name;
+        const ex = new Ex(Object.freeze({ kind: "col", name: targetName, side: "right" }), "row", col.rt);
+        if (rightDicts?.length) exprDictionaries.set(ex, rightDicts);
+        mappedRight[col.name] = ex;
+      }
+      if (rightDicts?.length) scopeDictionaries.set(mappedRight, rightDicts);
+      return Object.freeze(mappedRight);
+    };
+    return twoArg
+      ? (leftRow: Namespace, renamedRightRow: Namespace) => call(fn, what, leftRow, makeMappedRight(renamedRightRow))
+      : (renamedRightRow: Namespace) => call(fn, what, makeMappedRight(renamedRightRow));
+  }
+
+  /** Collect every right-side column referenced by a `where` or `validateMatch.valid` callback. */
+  #collectRightRefs(right: Fr, fn: unknown, what: string, twoArg: boolean, out: Set<string>): void {
+    if (fn === undefined) return;
+    const joinSources = new Map(this.#sources);
+    for (const [k, v] of right.#sources) joinSources.set(k, v);
+    const joinDicts = dictsOfSources(joinSources, this.#dicts, right.#dicts);
+    const rNs = namespace(right.cols, undefined, "right", joinDicts);
+    const nodes: Node[] = [];
+    if (twoArg) {
+      const lNs = namespace(this.cols, undefined, "left", joinDicts);
+      criteria(call(fn, what, lNs, rNs), nodes, JOINED);
+    } else {
+      criteria(call(fn, what, rNs), nodes);
+    }
+    const stack: unknown[] = [...nodes];
+    while (stack.length) {
+      const cur = stack.pop();
+      if (cur === null || typeof cur !== "object") continue;
+      if (Array.isArray(cur)) { for (const x of cur) stack.push(x); continue; }
+      const obj = cur as Record<string, unknown>;
+      if (obj["kind"] === "subquery") continue;
+      if (obj["kind"] === "col" && obj["side"] === "right" && typeof obj["name"] === "string") {
+        out.add(obj["name"]);
+        continue;
+      }
+      for (const v of Object.values(obj)) stack.push(v);
+    }
+  }
+
+  /** Pick a fresh column name not colliding with `taken` or `left + suffix`. */
+  #freshRightCol(base: string, taken: ReadonlySet<string>, rightSuffix: string): string {
+    const clean = base.startsWith("_chdf_") ? `r_${base.slice(6)}` : base;
+    let i = 0;
+    let cand = `__jsel_${clean}`;
+    while (taken.has(cand) || (cand in this.c) || (`${cand}${rightSuffix}` in this.c)) {
+      cand = `__jsel_${clean}_${++i}`;
+    }
+    return cand;
+  }
+
+  /**
+   * Apply inline `{ select }` right-column picking/aliasing around a join, crossJoin, or asofJoin (decision 0189).
+   * Prunes unused right columns before the join (avoiding false opaque/collision failures), copies aliased join keys
+   * before joining so outer-join NULL semantics hold (S8), and projects the final output columns cleanly.
+   */
+  #joinWithSelect(
+    right: Fr,
+    mapped: readonly (readonly [string, string])[],
+    rightSuffix: string,
+    rawSelect: unknown,
+    what: string,
+    extra: {
+      readonly where?: unknown;
+      readonly extraKeep?: readonly string[];
+      readonly validateMatch?: { valid?: unknown; as?: unknown };
+      readonly run: (workRight: Fr, preRename: ReadonlyMap<string, string>) => Fr;
+    },
+  ): Fr {
+    const selected = this.#parseJoinSelect(right, rawSelect, what);
+    const rightKeySet = new Set(mapped.map(([, rk]) => rk));
+    const targetLeftKeys = new Set(mapped.map(([lk]) => lk));
+    const emitted = selected.filter(([outName, srcCol]) => !(outName === srcCol && rightKeySet.has(srcCol)));
+    const leftNames = new Set(this.cols.map((c) => c.name));
+    const finalNames = new Set(leftNames);
+    const planned: { readonly finalName: string; readonly outName: string; readonly srcCol: string; joinSrc: string }[] = [];
+    for (const [outName, srcCol] of emitted) {
+      const finalName = leftNames.has(outName) ? `${outName}${rightSuffix}` : outName;
+      if (finalNames.has(finalName)) fail("E-DUPCOL", `Duplicate output column name ${JSON.stringify(finalName)}.`);
+      finalNames.add(finalName);
+      planned.push({ finalName, outName, srcCol, joinSrc: srcCol });
+    }
+    const statusAs = extra.validateMatch?.as;
+    if (typeof statusAs === "string" && finalNames.has(statusAs)) {
+      fail("E-DUPCOL", `Duplicate output column name ${JSON.stringify(statusAs)}.`);
+    }
+
+    const keepCols = new Set<string>();
+    for (const [, rk] of mapped) keepCols.add(rk);
+    for (const p of planned) keepCols.add(p.srcCol);
+    for (const c of extra.extraKeep ?? []) keepCols.add(c);
+    this.#collectRightRefs(right, extra.where, "where", true, keepCols);
+    if (extra.validateMatch?.valid !== undefined) {
+      this.#collectRightRefs(right, extra.validateMatch.valid, "valid", false, keepCols);
+    }
+
+    let workRight = right;
+    if (right.cols.length > 0 && keepCols.size < right.cols.length) {
+      const orderedKeep = keepCols.size > 0
+        ? right.cols.map((c) => c.name).filter((n) => keepCols.has(n))
+        : [(right.cols.find((c) => c.rt.kind !== "opaque") ?? right.cols[0]!).name];
+      if (orderedKeep.length > 0 && orderedKeep.length < right.cols.length) {
+        workRight = right.select(...orderedKeep);
+      }
+    }
+
+    const workTaken = new Set(workRight.cols.map((c) => c.name));
+    const assignCopies: Record<string, Ex> = {};
+    let hasCopies = false;
+    for (const p of planned) {
+      if (rightKeySet.has(p.srcCol)) {
+        const copyName = this.#freshRightCol(p.outName, workTaken, rightSuffix);
+        workTaken.add(copyName);
+        assignCopies[copyName] = workRight.col(p.srcCol);
+        p.joinSrc = copyName;
+        hasCopies = true;
+      }
+    }
+    if (hasCopies) workRight = workRight.assign(assignCopies);
+
+    // Rename any non-key column on workRight that would collide fatally (`col` and `col + suffix` both in left) during intermediate join.
+    const preRename = new Map<string, string>();
+    const preRenameObj: Record<string, string> = {};
+    for (const col of workRight.cols) {
+      if (rightKeySet.has(col.name)) continue;
+      const effectiveInLeft = (col.name in this.c) || targetLeftKeys.has(col.name);
+      if (effectiveInLeft && (`${col.name}${rightSuffix}` in this.c)) {
+        const fresh = this.#freshRightCol(col.name, workTaken, rightSuffix);
+        workTaken.add(fresh);
+        preRename.set(col.name, fresh);
+        preRenameObj[col.name] = fresh;
+      }
+    }
+    if (preRename.size > 0) {
+      workRight = workRight.rename(preRenameObj);
+      for (const p of planned) {
+        const moved = preRename.get(p.joinSrc);
+        if (moved !== undefined) p.joinSrc = moved;
+      }
+    }
+
+    const joined = extra.run(workRight, preRename);
+    const expectedNames = [
+      ...this.cols.map((c) => c.name),
+      ...planned.map((p) => p.finalName),
+      ...(typeof statusAs === "string" ? [statusAs] : []),
+    ];
+    if (
+      this.cols.length === 0 ||
+      (joined.cols.length === expectedNames.length && joined.cols.every((c, i) => c.name === expectedNames[i]))
+    ) {
+      return joined;
+    }
+
+    const selRecord: Record<string, string> = {};
+    for (const lc of this.cols) selRecord[lc.name] = lc.name;
+    for (const p of planned) {
+      const joinedName = (p.joinSrc in this.c) || targetLeftKeys.has(p.joinSrc) ? `${p.joinSrc}${rightSuffix}` : p.joinSrc;
+      selRecord[p.finalName] = joinedName;
+    }
+    if (typeof statusAs === "string") selRecord[statusAs] = statusAs;
+    return joined.select(selRecord);
+  }
+
+  /** Rename right-side mapped join keys to match left-side key names (S9, decisions 0080, 0189). */
+  #remapRightForOn(
+    right: Fr,
+    mapped: readonly (readonly [string, string])[],
+    rightSuffix: string,
+    filtering: boolean,
+  ): { readonly renamedRight: Fr; readonly rightNameToTarget: ReadonlyMap<string, string> } {
+    const rightKeySet = new Set(mapped.map(([, rk]) => rk));
+    const targetLeftKeys = new Set(mapped.map(([lk]) => lk));
+    const renameMap: Record<string, string> = {};
+    const rightNameToTarget = new Map<string, string>();
+    for (const [lk, rk] of mapped) {
+      if (rk !== lk) {
+        renameMap[rk] = lk;
+        rightNameToTarget.set(rk, lk);
+      }
+    }
+    for (const col of right.cols) {
+      if (!rightKeySet.has(col.name) && targetLeftKeys.has(col.name)) {
+        let moved = `${col.name}${rightSuffix}`;
+        if (filtering) {
+          const taken = new Set([...right.cols.map((c) => c.name), ...targetLeftKeys, ...Object.values(renameMap)]);
+          while (taken.has(moved)) moved += "_";
+        } else if (moved in this.c) {
+          fail("E-DUPCOL", `Duplicate output column name ${JSON.stringify(moved)}.`);
+        }
+        renameMap[col.name] = moved;
+        rightNameToTarget.set(col.name, moved);
+      }
+    }
+    const renamedRight = Object.keys(renameMap).length ? right.rename(renameMap) : right;
+    return { renamedRight, rightNameToTarget };
+  }
+
+  join(right: unknown, options: { on?: unknown; how?: unknown; where?: unknown; suffix?: unknown; nullsEqual?: unknown; expect?: unknown; validate?: unknown; knownAt?: unknown; recordedAt?: unknown; select?: unknown }): Fr {
     return this.#atVerb(() => {
       if (options?.knownAt !== undefined && options.knownAt !== "later") fail("E-TYPE", 'join({ knownAt }) only accepts "later".');
       if (options?.recordedAt !== undefined && options.recordedAt !== "later") fail("E-TYPE", 'join({ recordedAt }) only accepts "later".');
-      // Mapped-key join sugar: `{ leftKey: "rightKey" }` expands to right.rename(...) + core join (§3.1 rule 7, decision 0080).
-      if (options && typeof options === "object" && options.on !== null && typeof options.on === "object" && !Array.isArray(options.on)) {
-        if (!(right instanceof Fr)) return fail("E-TYPE", "join takes a frame.");
-        const pairs = entries(options.on, "join").filter(([, rk]) => rk !== undefined);
-        if (pairs.length === 0) fail("E-TYPE", "join needs at least one column.");
-        const mapped: [string, string][] = pairs.map(([lk, rk]) => [this.#has(lk).name, right.#has(rk).name]);
-        unique(mapped.map(([lk]) => lk), "join");
-        unique(mapped.map(([, rk]) => rk), "join");
-        const how = choice(options.how ?? JOINS[0], "how", ...JOINS);
-        const rightSuffix = options.suffix ?? "_right";
-        if (typeof rightSuffix !== "string" || illFormed(rightSuffix)) return fail("E-TYPE", "Join suffix must be a valid UTF-8 string.");
-        for (const [lk, rk] of mapped) {
-          const [mine, theirs] = [this.#has(lk).rt, right.#has(rk).rt];
-          if (!comparable(mine, theirs)) {
-            const fix = castOneSide(mine, theirs);
-            fail("E-TYPE", `Join key ${lk} = ${rk} has incompatible types: ${mine.text} on the left and ${theirs.text} on the right${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
-          }
+      if (!(right instanceof Fr)) return fail("E-TYPE", "join takes a frame.");
+      const how = choice(options?.how ?? JOINS[0], "how", ...JOINS);
+      const rightSuffix = options?.suffix ?? "_right";
+      if (typeof rightSuffix !== "string" || illFormed(rightSuffix)) return fail("E-TYPE", "Join suffix must be a valid UTF-8 string.");
+      if (options?.select !== undefined) {
+        if (how === "semi" || how === "anti") {
+          fail("E-TYPE", `join({ how: ${JSON.stringify(how)}, select }) is not supported: ${how} joins return only left-side columns.`);
         }
-        const rightKeySet = new Set(mapped.map(([, rk]) => rk));
-        const targetLeftKeys = new Set(mapped.map(([lk]) => lk));
-        const renameMap: Record<string, string> = {};
-        const rightNameToTarget = new Map<string, string>();
-        for (const [lk, rk] of mapped) {
-          if (rk !== lk) {
-            renameMap[rk] = lk;
-            rightNameToTarget.set(rk, lk);
-          }
-        }
+        const mapped = this.#parseJoinOn(right, options.on, "join", 1);
+        const extraKeep: string[] = [];
+        if (options.knownAt === "later" && right.#facts.roles.knownAt) extraKeep.push(right.#facts.roles.knownAt.column);
+        if (options.recordedAt === "later" && right.#facts.roles.recordedAt) extraKeep.push(right.#facts.roles.recordedAt.column);
+        return this.#joinWithSelect(right, mapped, rightSuffix, options.select, "join", {
+          where: options.where,
+          extraKeep,
+          run: (workRight, preRename) => {
+            const { select: _sel, ...rest } = options;
+            return this.join(workRight, { ...rest, where: this.#wrapRightCallback(right, preRename, options.where, "where", true) });
+          },
+        });
+      }
+      // Mapped-key or mixed-array join sugar: `{ leftKey: "rightKey" }` / `["sym", { venue: "exchange" }]` (§3.1 rule 7, decisions 0080, 0189).
+      const hasMappedOn =
+        options !== undefined &&
+        options.on !== null &&
+        typeof options.on === "object" &&
+        (!Array.isArray(options.on) || options.on.some((item) => typeof item !== "string"));
+      if (hasMappedOn) {
+        const mapped = this.#parseJoinOn(right, options.on, "join", 1);
         const filtering = how === "semi" || how === "anti";
-        for (const col of right.cols) {
-          if (!rightKeySet.has(col.name) && targetLeftKeys.has(col.name)) {
-            let moved = `${col.name}${rightSuffix}`;
-            if (filtering) {
-              const taken = new Set([...right.cols.map((c) => c.name), ...targetLeftKeys, ...Object.values(renameMap)]);
-              while (taken.has(moved)) moved += "_";
-            } else if (moved in this.c) {
-              fail("E-DUPCOL", `Duplicate output column name ${JSON.stringify(moved)}.`);
-            }
-            renameMap[col.name] = moved;
-            rightNameToTarget.set(col.name, moved);
-          }
-        }
-        const renamedRight = Object.keys(renameMap).length ? right.rename(renameMap) : right;
-        const origWhere = options.where;
-        const wrappedWhere = origWhere === undefined || rightNameToTarget.size === 0
-          ? origWhere
-          : (leftRow: Namespace, _renamedRightRow: Namespace) => {
-              const mappedRight = Object.create(null) as Record<string, Ex>;
-              const rightDicts = scopeDictionaries.get(_renamedRightRow) ?? dictsOfSources(right.#sources, right.#dicts);
-              for (const col of right.cols) {
-                const targetName = rightNameToTarget.get(col.name) ?? col.name;
-                const ex = new Ex(Object.freeze({ kind: "col", name: targetName, side: "right" }), "row", col.rt);
-                if (rightDicts?.length) exprDictionaries.set(ex, rightDicts);
-                mappedRight[col.name] = ex;
-              }
-              if (rightDicts?.length) scopeDictionaries.set(mappedRight, rightDicts);
-              Object.freeze(mappedRight);
-              return call(origWhere, "where", leftRow, mappedRight);
-            };
+        const { renamedRight, rightNameToTarget } = this.#remapRightForOn(right, mapped, rightSuffix, filtering);
+        const wrappedWhere = this.#wrapRightCallback(right, rightNameToTarget, options.where, "where", true);
         return this.join(renamedRight, { ...options, on: mapped.map(([lk]) => lk), where: wrappedWhere });
       }
-      const { other, on, how, rightSuffix, cols } = this.#pair(right, options, "join", 1, ...JOINS);
+      const { other, on, cols } = this.#pair(right, options, "join", 1, ...JOINS);
       const kaLater = options.knownAt === "later" ? this.#later(other, how, "knownAt") : undefined;
       const recLater = options.recordedAt === "later"
         ? this.#later(other, how, "recordedAt", kaLater && this.#facts.roles.knownAt!.column === this.#facts.roles.recordedAt?.column ? kaLater.rt : undefined)
@@ -1513,7 +1776,54 @@ export class Fr {
 
   /** Sugar for `join(right, { ...options, how: "left" })` (§3.1 rule 7, decision 0080). */
   leftJoin(right: unknown, options: Record<string, unknown>): Fr {
-    return this.#atVerb(() => this.join(right, { ...given(options, "leftJoin", "on", "where", "suffix", "nullsEqual", "expect", "validate", "knownAt", "recordedAt"), how: "left" }));
+    return this.#atVerb(() => this.join(right, { ...given(options, "leftJoin", "on", "where", "suffix", "nullsEqual", "expect", "validate", "knownAt", "recordedAt", "select"), how: "left" }));
+  }
+
+  /** Sugar for `join(right, { ...options, how: "full" })` (§3.1 rule 7, decision 0189). */
+  fullJoin(right: unknown, options: Record<string, unknown>): Fr {
+    return this.#atVerb(() => this.join(right, { ...given(options, "fullJoin", "on", "where", "suffix", "nullsEqual", "expect", "validate", "select"), how: "full" }));
+  }
+
+  /** Cartesian product (`CROSS JOIN`) with optional `where`, `suffix`, and inline right-column `select` (decision 0189). */
+  crossJoin(right: unknown, options?: { where?: unknown; suffix?: unknown; select?: unknown }): Fr {
+    return this.#atVerb(() => {
+      if (!(right instanceof Fr)) return fail("E-TYPE", "crossJoin takes a frame.");
+      const opts = options === undefined ? {} : given(options, "crossJoin", "where", "suffix", "select");
+      const rightSuffix = opts["suffix"] ?? "_right";
+      if (typeof rightSuffix !== "string" || illFormed(rightSuffix)) return fail("E-TYPE", "Join suffix must be a valid UTF-8 string.");
+      if (opts["select"] !== undefined) {
+        return this.#joinWithSelect(right, [], rightSuffix, opts["select"], "crossJoin", {
+          where: opts["where"],
+          run: (workRight, preRename) =>
+            this.crossJoin(workRight, {
+              ...(opts["where"] !== undefined ? { where: this.#wrapRightCallback(right, preRename, opts["where"], "where", true) } : {}),
+              suffix: rightSuffix,
+            }),
+        });
+      }
+      const added = right.cols.map((c) => ({ name: c.name in this.c ? c.name + rightSuffix : c.name, rt: c.rt }));
+      const outCols = added.length ? [...this.cols, ...added] : this.cols;
+      const where: Node[] = [];
+      if (opts["where"] !== undefined) {
+        const joinSources = new Map(this.#sources);
+        for (const [k, v] of right.#sources) joinSources.set(k, v);
+        const joinDicts = dictsOfSources(joinSources, this.#dicts, right.#dicts);
+        criteria(call(opts["where"], "where", namespace(this.cols, undefined, "left", joinDicts), namespace(right.cols, undefined, "right", joinDicts)), where, JOINED);
+      }
+      const node: PlanNode = {
+        kind: "join",
+        how: "cross",
+        left: this.node,
+        right: right.node,
+        on: Object.freeze([]),
+        where: Object.freeze(where),
+        nullsEqual: false,
+        expect: "m:m",
+        validate: false,
+        rightSuffix,
+      };
+      return this.#make(node, outCols, [right]);
+    });
   }
 
   /** Sugar for `join(right, { ...options, how: "semi" })` (§3.1 rule 7, decision 0080). */
@@ -1563,21 +1873,142 @@ export class Fr {
 
   asofJoin(
     right: unknown,
-    options: { on?: unknown; time?: unknown; how?: unknown; direction?: unknown; allowExact?: unknown; tolerance?: unknown; tieBreak?: unknown; validateMatch?: { valid?: unknown; as?: unknown }; recordedAt?: unknown; suffix?: unknown },
+    options: { on?: unknown; time?: unknown; how?: unknown; direction?: unknown; allowExact?: unknown; tolerance?: unknown; tieBreak?: unknown; validateMatch?: { valid?: unknown; as?: unknown }; recordedAt?: unknown; suffix?: unknown; select?: unknown },
   ): Fr {
     return this.#atVerb(() => {
-      const { other, on, how, rightSuffix, cols } = this.#pair(right, options, "asofJoin", 0, ...ASOF_JOINS);
-      const [mine, theirs] = list(options?.time).map((name, i) => (i ? other : this).#has(name));
-      if (!mine || !theirs || !/time|date|any/.test(mine.rt.kind) || !comparable(mine.rt, theirs.rt)) return fail("E-TYPE", "asofJoin() requires time: [leftCol, rightCol] with comparable date or time columns (S20).");
+      if (!(right instanceof Fr)) return fail("E-TYPE", "asofJoin takes a frame.");
+      const rightSuffix = options?.suffix ?? "_right";
+      if (typeof rightSuffix !== "string" || illFormed(rightSuffix)) return fail("E-TYPE", "Join suffix must be a valid UTF-8 string.");
+      const mapped = this.#parseJoinOn(right, options?.on, "asofJoin", 0);
+      const rawTime = list(options?.time);
+      const [minePre, theirsPre] = rawTime.map((name, i) => (i ? right : this).#has(name));
+      if (rawTime.length !== 2 || !minePre || !theirsPre || !/time|date|any/.test(minePre.rt.kind) || !comparable(minePre.rt, theirsPre.rt)) {
+        return fail("E-TYPE", "asofJoin() requires time: [leftCol, rightCol] with comparable date or time columns (S20).");
+      }
+      // Role-defaulted tieBreak when omitted (decision 0189): tieBreakSeq, or "unique" if right's uniqueOrder/uniqueKeys covers (on, rightTime).
+      let resolvedTieBreak: unknown = options?.tieBreak;
+      if (resolvedTieBreak === undefined) {
+        const rr = right.#facts.roles;
+        const rKeySet = new Set(mapped.map(([, rk]) => rk));
+        if (rr.tieBreakSeq !== undefined) {
+          resolvedTieBreak = rr.tieBreakSeq;
+        } else if (
+          rr.uniqueOrder === true &&
+          !right.#facts.inferred.has("uniqueOrder") &&
+          rr.eventTime === theirsPre.name &&
+          (rr.entityKeys ?? []).every((k) => rKeySet.has(k))
+        ) {
+          resolvedTieBreak = "unique";
+        } else if (
+          rr.uniqueKeys === true &&
+          !right.#facts.inferred.has("uniqueKeys") &&
+          (rr.entityKeys?.length ?? 0) > 0 &&
+          rr.entityKeys!.every((k) => rKeySet.has(k))
+        ) {
+          resolvedTieBreak = "unique";
+        } else {
+          fail("E-TYPE", "asofJoin() requires tieBreak (or a right frame with tieBreakSeq / matching uniqueOrder role).", {
+            suggestion: 'Pass tieBreak: "col" or "unique", or declare tieBreakSeq / uniqueOrder on the right frame.',
+          });
+        }
+      }
+
+      const remapTieBreak = (tb: unknown, map: ReadonlyMap<string, string>): unknown => {
+        if (tb === undefined || tb === "unique" || map.size === 0) return tb;
+        const remapOne = (item: unknown): unknown => {
+          if (typeof item === "string") return map.get(item) ?? item;
+          if (item !== null && typeof item === "object" && !isEx(item)) {
+            const obj = item as Record<string, unknown>;
+            if (typeof obj["by"] === "string") {
+              const mv = map.get(obj["by"]);
+              if (mv !== undefined) return { ...obj, by: mv };
+            }
+          }
+          return item;
+        };
+        return Array.isArray(tb) ? tb.map(remapOne) : remapOne(tb);
+      };
+      const remapRecordedAt = (rec: unknown, map: ReadonlyMap<string, string>): unknown => {
+        if (rec === undefined || map.size === 0) return rec;
+        if (Array.isArray(rec)) return rec.length === 2 && typeof rec[1] === "string" ? [rec[0], map.get(rec[1]) ?? rec[1]] : rec;
+        if (rec !== null && typeof rec === "object") {
+          const obj = rec as Record<string, unknown>;
+          if (typeof obj["right"] === "string") {
+            const mv = map.get(obj["right"]);
+            if (mv !== undefined) return { ...obj, right: mv };
+          }
+        }
+        return rec;
+      };
+
+      if (options?.select !== undefined) {
+        const extraKeep: string[] = [theirsPre.name];
+        if (resolvedTieBreak !== "unique") {
+          for (const item of list(resolvedTieBreak)) {
+            if (typeof item === "string") extraKeep.push(item);
+            else if (item !== null && typeof item === "object" && !isEx(item) && typeof (item as { by?: unknown }).by === "string") {
+              extraKeep.push((item as { by: string }).by);
+            }
+          }
+        }
+        if (options.recordedAt !== undefined) {
+          if (Array.isArray(options.recordedAt) && typeof options.recordedAt[1] === "string") extraKeep.push(options.recordedAt[1]);
+          else if (options.recordedAt !== null && typeof options.recordedAt === "object" && typeof (options.recordedAt as { right?: unknown }).right === "string") {
+            extraKeep.push((options.recordedAt as { right: string }).right);
+          }
+        }
+        return this.#joinWithSelect(right, mapped, rightSuffix, options.select, "asofJoin", {
+          extraKeep,
+          validateMatch: options.validateMatch,
+          run: (workRight, preRename) => {
+            const { select: _sel, ...rest } = options;
+            const nextTime: [string, string] = [minePre.name, preRename.get(theirsPre.name) ?? theirsPre.name];
+            const nextVm = options.validateMatch !== undefined
+              ? { ...options.validateMatch, valid: this.#wrapRightCallback(right, preRename, options.validateMatch.valid, "valid", false) }
+              : undefined;
+            return this.asofJoin(workRight, {
+              ...rest,
+              time: nextTime,
+              tieBreak: remapTieBreak(resolvedTieBreak, preRename),
+              ...(nextVm !== undefined ? { validateMatch: nextVm } : {}),
+              ...(options.recordedAt !== undefined ? { recordedAt: remapRecordedAt(options.recordedAt, preRename) } : {}),
+            });
+          },
+        });
+      }
+
+      const hasMappedOn =
+        options !== undefined &&
+        options.on !== null &&
+        typeof options.on === "object" &&
+        (!Array.isArray(options.on) || options.on.some((item) => typeof item !== "string"));
+      if (hasMappedOn) {
+        const { renamedRight, rightNameToTarget } = this.#remapRightForOn(right, mapped, rightSuffix, false);
+        const nextTime: [string, string] = [minePre.name, rightNameToTarget.get(theirsPre.name) ?? theirsPre.name];
+        const nextVm = options.validateMatch !== undefined
+          ? { ...options.validateMatch, valid: this.#wrapRightCallback(right, rightNameToTarget, options.validateMatch.valid, "valid", false) }
+          : undefined;
+        return this.asofJoin(renamedRight, {
+          ...options,
+          on: mapped.map(([lk]) => lk),
+          time: nextTime,
+          tieBreak: remapTieBreak(resolvedTieBreak, rightNameToTarget),
+          ...(nextVm !== undefined ? { validateMatch: nextVm } : {}),
+          ...(options.recordedAt !== undefined ? { recordedAt: remapRecordedAt(options.recordedAt, rightNameToTarget) } : {}),
+        });
+      }
+
+      const { other, on, how, cols } = this.#pair(right, options, "asofJoin", 0, ...ASOF_JOINS);
+      const [mine, theirs] = [minePre, theirsPre];
       // The right row as the join sees it: what orders it and what validates it are references to the right side.
       const asofSources = new Map(this.#sources);
       for (const [k, v] of other.#sources) asofSources.set(k, v);
       const sided = namespace(other.cols, undefined, "right", dictsOfSources(asofSources, this.#dicts, other.#dicts));
       let tieBreak: "unique" | readonly SortKey[];
-      if (options.tieBreak === "unique") {
+      if (resolvedTieBreak === "unique") {
         tieBreak = "unique";
       } else {
-        const rawTb = list(options.tieBreak);
+        const rawTb = list(resolvedTieBreak);
         if (!rawTb.length) fail("E-TYPE", "tieBreak needs at least one column.");
         const seenTb = new Set<string>();
         tieBreak = Object.freeze(
@@ -2340,7 +2771,7 @@ export class UnopenedTable {
 
 for (const name of [
   "col", "filter", "qualify", "select", "selectMatching", "drop", "dropMatching", "rename", "renameWith", "assign", "assignEach", "fillNull", "dropNull", "cast", "explode", "sortBy", "limit", "limitBy", "topN", "distinct", "distinctValues",
-  "valueCounts", "countBy", "nanToNull", "last", "groupBy", "agg", "withTotals", "pivot", "resample", "join", "leftJoin", "semiJoin", "antiJoin",
+  "valueCounts", "countBy", "nanToNull", "last", "groupBy", "agg", "withTotals", "pivot", "resample", "join", "leftJoin", "fullJoin", "crossJoin", "semiJoin", "antiJoin",
   "asofJoin", "union", "unionByName", "dedup", "latestBy", "pipe", "final", "tap", "untyped", "typed", "cached", "bind", "expect", "withRoles",
   "checkCausal", "sql", "insertInto", "toIR", "advise", "roles", "ledger", "info", "collect", "head", "show", "one", "maybeOne", "scalar", "exists", "count",
   "stream", "toArrow", "schema", "estimate", "explain", "values", "describe",
@@ -2495,11 +2926,13 @@ strict(Fr.prototype, {
   limit: "2 offset", limitBy: "2 by offset", topN: "3 by ties", distinct: 0, distinctValues: "2 search match ignoreCase dropNull",
   valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on tz", agg: 1, withTotals: 0,
   pivot: "1 by on values agg total",
-  resample: "2 on by tz label fill", join: "2 on how where suffix nullsEqual expect validate knownAt recordedAt",
-  leftJoin: "2 on where suffix nullsEqual expect validate knownAt recordedAt",
+  resample: "2 on by tz label fill", join: "2 on how where suffix nullsEqual expect validate knownAt recordedAt select",
+  leftJoin: "2 on where suffix nullsEqual expect validate knownAt recordedAt select",
+  fullJoin: "2 on where suffix nullsEqual expect validate select",
+  crossJoin: "2 where suffix select",
   semiJoin: "2 on where nullsEqual expect validate",
   antiJoin: "2 on where nullsEqual expect validate",
-  asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix", dedup: 1, latestBy: "1 key orderBy", explode: "2 as outer", pipe: 1, final: 0, tap: 1,
+  asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix select", dedup: 1, latestBy: "1 key orderBy", explode: "2 as outer", pipe: 1, final: 0, tap: 1,
   untyped: 0, typed: 0, cached: "2 quantize", bind: 1, withRoles: 1, checkCausal: "1 asOf recordedAsOf granularity vintagePolicy allowLookahead", sql: "1 codec now rewrites params", insertInto: "2 columns codec now rewrites settings", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
   collect: `1 ${EXEC_OPTS} maxRows`, head: `2 ${EXEC_OPTS}`, show: `2 ${EXEC_OPTS}`, one: `1 ${EXEC_OPTS}`, maybeOne: `1 ${EXEC_OPTS}`, scalar: `2 ${EXEC_OPTS} strict`,
   exists: `1 ${EXEC_OPTS}`, count: `1 ${EXEC_OPTS}`,

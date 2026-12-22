@@ -258,7 +258,7 @@ const FORMULA_BUILTIN_NAMES = Object.freeze(
 );
 const FRAME_VERB_METHODS = new Set([
   "filter", "qualify", "select", "selectMatching", "assign", "assignEach", "drop", "dropMatching", "rename", "renameWith", "sortBy", "groupBy", "agg", "count", "countBy", "withTotals", "pivot", "resample",
-  "join", "leftJoin", "semiJoin", "antiJoin", "asofJoin", "having", "distinct",
+  "join", "leftJoin", "fullJoin", "crossJoin", "semiJoin", "antiJoin", "asofJoin", "having", "distinct",
   "distinctValues", "valueCounts", "limitBy", "topN", "latestBy", "expect", "withRoles", "window", "union", "unionByName", "dedup",
   "tap", "pipe", "roll", "cum", "over", "limit", "nanToNull", "fillNull", "dropNull", "cast",
   "final", "explode", "last", "bind", "cached", "untyped", "typed", "insertInto",

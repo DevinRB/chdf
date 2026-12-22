@@ -108,6 +108,7 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
   AggOps: ["Reductions", () => probe.c.n.sum()],
   TypeSpecs: ["Types and constructors", () => lib["t"]],
   ParamBuilder: ["Types and constructors", () => lib["param"]],
+  WindowSpec: ["Types and constructors", () => chdf.window({ by: "s" })],
   law: ["Types and constructors", () => lib["law"]],
   Builders: ["Types and constructors", () => lib["build"]],
   ts: ["Types and constructors", () => lib["ts"]],
@@ -129,7 +130,7 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
 };
 
 /** What the caller supplies, so there is nothing of ours to probe. */
-const supplied = new Set(["AnyFrame", "AnyTable", "Transport", "FixtureLab", "FilterJoinOptions", "LeftJoinOptions", "JoinOptions", "LocalFilterJoinOptions", "LocalLeftJoinOptions", "LocalJoinOptions", "AsofOptions", "ExecOptions", "ConnectOptions", "ConnectUrlOptions", "ConnectFromEnvOptions", "RetryOptions", "SealedHandlerOptions"]);
+const supplied = new Set(["AnyFrame", "AnyTable", "Transport", "FixtureLab", "FilterJoinOptions", "LeftJoinOptions", "FullJoinOptions", "CrossJoinOptions", "JoinOptions", "LocalFilterJoinOptions", "LocalLeftJoinOptions", "LocalFullJoinOptions", "LocalCrossJoinOptions", "LocalJoinOptions", "AsofOptions", "ExecOptions", "ConnectOptions", "ConnectUrlOptions", "ConnectFromEnvOptions", "RetryOptions", "SealedHandlerOptions"]);
 /**
  * Values that belong to another entry point of the package (spec §3.2, decision 0097).
  * One that is built is probed in its own module and listed under its entry point,

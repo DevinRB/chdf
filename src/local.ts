@@ -2819,7 +2819,7 @@ function evalAggNode(
 
 // ---- Local step execution --------------------------------------------------
 
-type LocalJoinHow = "inner" | "left" | "full" | "semi" | "anti";
+type LocalJoinHow = "inner" | "left" | "full" | "semi" | "anti" | "cross";
 
 interface LocalJoinStep {
   readonly kind: "join";
@@ -2847,7 +2847,7 @@ interface LocalResampleStep {
 interface LocalAsofStep {
   readonly kind: "asofJoin";
   readonly right: LocalFrameImpl;
-  readonly on: readonly string[];
+  readonly pairs: readonly (readonly [left: string, right: string])[];
   readonly leftTime: string;
   readonly rightTime: string;
   readonly how: "left" | "inner";
@@ -4000,6 +4000,22 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
         };
       }
 
+      if (step.how === "cross") {
+        const outCols: LocalCol[] = [...step.leftOutCols, ...step.rightKeep.map((k) => k.col)];
+        const outData: unknown[][] = outCols.map(() => []);
+        const lCount = step.leftOutCols.length;
+        for (let l = 0; l < data.numRows; l++) {
+          for (let r = 0; r < rData.numRows; r++) {
+            if (whereMatches && !whereMatches(l, r)) continue;
+            for (let i = 0; i < lCount; i++) outData[i]!.push(data.colData[i]![l]!);
+            for (let j = 0; j < step.rightKeep.length; j++) {
+              outData[lCount + j]!.push(rData.colData[step.rightKeep[j]!.srcIdx]![r]!);
+            }
+          }
+        }
+        return { cols: outCols, colData: outData, numRows: outData[0]?.length ?? 0, order: "arbitrary" };
+      }
+
       if (step.how === "semi" || step.how === "anti") {
         const want = step.how === "semi";
         const kept: number[] = [];
@@ -4088,8 +4104,8 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
             ? (v as bigint) * 86_400_000_000_000n
             : (v as bigint) * 10n ** BigInt(9 - instantPrecision(base));
 
-      const lKeyIdxs = step.on.map((k) => colIndex.get(k)!);
-      const rKeyIdxs = step.on.map((k) => rColIndex.get(k)!);
+      const lKeyIdxs = step.pairs.map(([l]) => colIndex.get(l)!);
+      const rKeyIdxs = step.pairs.map(([, r]) => rColIndex.get(r)!);
       const fixedPairs = lKeyIdxs.map((li, i) => {
         const lb = data.cols[li]!.base;
         const rb = rData.cols[rKeyIdxs[i]!]!.base;
@@ -5865,20 +5881,91 @@ class LocalFrameImpl {
     );
   }
 
+  /** Build `rightKeep` and `nextCols` honoring optional inline `{ select }` right-column picker (decision 0189). */
+  #buildJoinRightKeep(
+    rightFrame: LocalFrameImpl,
+    leftNames: ReadonlySet<string>,
+    seenRight: ReadonlySet<string>,
+    suffix: string,
+    makeOuter: boolean,
+    rawSelect: unknown,
+    what: string,
+    nextCols: LocalCol[],
+  ): { readonly rightKeep: readonly { readonly srcIdx: number; readonly col: LocalCol }[]; readonly outNames: Set<string> } {
+    const rightKeep: { readonly srcIdx: number; readonly col: LocalCol }[] = [];
+    const outNames = new Set(leftNames);
+    const addKeep = (srcIdx: number, rc: LocalCol, baseName: string): void => {
+      const outName = leftNames.has(baseName) ? `${baseName}${suffix}` : baseName;
+      if (outNames.has(outName)) fail("E-DUPCOL", `Duplicate output column name ${JSON.stringify(outName)}.`);
+      outNames.add(outName);
+      const col = makeOuter
+        ? makeOuterLocalCol(rc, outName)
+        : outName === rc.info.name ? rc : toLocalCol(Object.freeze({ ...rc.info, name: outName }));
+      rightKeep.push(Object.freeze({ srcIdx, col }));
+      nextCols.push(col);
+    };
+    if (rawSelect === undefined) {
+      for (let i = 0; i < rightFrame._cols.length; i++) {
+        const rc = rightFrame._cols[i]!;
+        if (seenRight.has(rc.info.name)) continue;
+        addKeep(i, rc, rc.info.name);
+      }
+      return { rightKeep, outNames };
+    }
+    const rightIdxByName = new Map(rightFrame._cols.map((c, i) => [c.info.name, i]));
+    const selected: [string, string][] = [];
+    if (typeof rawSelect === "string") {
+      const c = rightFrame.#has(rawSelect).info.name;
+      selected.push([c, c]);
+    } else if (Array.isArray(rawSelect)) {
+      const seenSel = new Set<string>();
+      for (const item of rawSelect) {
+        if (typeof item !== "string") fail("E-TYPE", `${what}({ select }) list entries must be right-side column names.`);
+        const c = rightFrame.#has(item).info.name;
+        if (seenSel.has(c)) fail("E-DUPCOL", `Duplicate column ${JSON.stringify(c)} in ${what}({ select }).`);
+        seenSel.add(c);
+        selected.push([c, c]);
+      }
+    } else if (rawSelect !== null && typeof rawSelect === "object") {
+      for (const [alias, src] of plainEntries(rawSelect, `${what} select`)) {
+        if (src === undefined) continue;
+        const outName = userName(alias, `${what} select`);
+        if (typeof src !== "string") fail("E-TYPE", `${what}({ select }) map values must be right-side column names.`);
+        selected.push([outName, rightFrame.#has(src).info.name]);
+      }
+    } else {
+      fail("E-TYPE", `${what}({ select }) must be a column name, list of column names, or { alias: "rightCol" } map.`);
+    }
+    if (selected.length === 0) fail("E-TYPE", `${what}({ select }) must select at least one right-side column.`);
+    for (const [outName, srcCol] of selected) {
+      if (outName === srcCol && seenRight.has(srcCol)) continue;
+      const idx = rightIdxByName.get(srcCol)!;
+      addKeep(idx, rightFrame._cols[idx]!, outName);
+    }
+    return { rightKeep, outNames };
+  }
+
   #applyJoin(rightArg: unknown, options: unknown, forcedHow?: LocalJoinHow): LocalFrame {
     const rightFrame = rightArg instanceof LocalFrameImpl ? rightArg : (toLocal(rightArg as Table) as unknown as LocalFrameImpl);
-    const opts = forcedHow === "left"
-      ? given(options, "leftJoin", "on", "where", "nullsEqual", "suffix")
-      : forcedHow === "semi"
-        ? given(options, "semiJoin", "on", "where", "nullsEqual")
-        : forcedHow === "anti"
-          ? given(options, "antiJoin", "on", "where", "nullsEqual")
-          : given(options, "join", "on", "where", "how", "nullsEqual", "suffix");
+    const opts = forcedHow === "cross"
+      ? (options === undefined ? {} : given(options, "crossJoin", "where", "suffix", "select"))
+      : forcedHow === "left"
+        ? given(options, "leftJoin", "on", "where", "nullsEqual", "suffix", "select")
+        : forcedHow === "full"
+          ? given(options, "fullJoin", "on", "where", "nullsEqual", "suffix", "select")
+          : forcedHow === "semi"
+            ? given(options, "semiJoin", "on", "where", "nullsEqual")
+            : forcedHow === "anti"
+              ? given(options, "antiJoin", "on", "where", "nullsEqual")
+              : given(options, "join", "on", "where", "how", "nullsEqual", "suffix", "select");
     const rawHow = forcedHow ?? (opts["how"] === undefined ? "inner" : opts["how"]);
-    if (rawHow !== "inner" && rawHow !== "left" && rawHow !== "full" && rawHow !== "semi" && rawHow !== "anti") {
+    if (rawHow !== "inner" && rawHow !== "left" && rawHow !== "full" && rawHow !== "semi" && rawHow !== "anti" && rawHow !== "cross") {
       fail("E-TYPE", `join() how must be "inner", "left", "full", "semi", or "anti", got ${JSON.stringify(rawHow)}.`);
     }
     const how: LocalJoinHow = rawHow;
+    if ((how === "semi" || how === "anti") && opts["select"] !== undefined) {
+      fail("E-TYPE", `join({ how: ${JSON.stringify(how)}, select }) is not supported: ${how} joins return only left-side columns.`);
+    }
     const nullsEqual = opts["nullsEqual"] === true;
     if (opts["nullsEqual"] !== undefined && typeof opts["nullsEqual"] !== "boolean") {
       fail("E-TYPE", "join() nullsEqual must be a boolean.");
@@ -5886,56 +5973,68 @@ class LocalFrameImpl {
     const suffix = opts["suffix"] === undefined ? "_right" : opts["suffix"];
     if (typeof suffix !== "string") fail("E-TYPE", "join() suffix must be a string.");
 
-    const rawOn = opts["on"];
     const pairs: (readonly [string, string])[] = [];
     const seenLeft = new Set<string>();
     const seenRight = new Set<string>();
     const fullMergedByLeft = new Map<string, LocalCol>();
-    const addPair = (l: unknown, r: unknown): void => {
-      if (typeof l !== "string" || typeof r !== "string") fail("E-TYPE", "join() on keys must be column names.");
-      const lc = this.#has(l);
-      const rc = rightFrame.#has(r);
-      if (lc.base.kind === "array" || lc.base.kind === "map" || lc.base.kind === "tuple" || rc.base.kind === "array" || rc.base.kind === "map" || rc.base.kind === "tuple") {
-        fail("E-CAPABILITY", `Composite join key ${JSON.stringify(l)} is not supported (cast or join on scalar keys).`);
-      }
-      if (!comparable(lc.rt, rc.rt)) {
-        const fix = castOneSide(lc.rt, rc.rt);
-        fail(
-          "E-TYPE",
-          `Join key ${lc.info.name}${lc.info.name === rc.info.name ? "" : ` = ${rc.info.name}`} has incompatible types: ${lc.info.typeText} on the left and ${rc.info.typeText} on the right${fix ? " (S27)" : ""}.`,
-          fix ? { suggestion: fix } : {},
-        );
-      }
-      if (seenLeft.has(lc.info.name)) fail("E-DUPCOL", `join() names left key ${JSON.stringify(lc.info.name)} twice.`);
-      if (seenRight.has(rc.info.name)) fail("E-DUPCOL", `join() names right key ${JSON.stringify(rc.info.name)} twice.`);
-      if (how === "full") {
-        const merged = fullKeyType(lc.rt, rc.rt);
-        if (typeof merged === "string") fail("E-CAPABILITY", merged);
-        const typeText = merged.nullable ? `Nullable(${merged.text})` : merged.text;
-        fullMergedByLeft.set(lc.info.name, toLocalCol(Object.freeze({ name: lc.info.name, typeText, dtype: parseDtype(typeText) })));
-      }
-      seenLeft.add(lc.info.name);
-      seenRight.add(rc.info.name);
-      pairs.push(Object.freeze([lc.info.name, rc.info.name] as const));
-    };
+    if (how !== "cross") {
+      const rawOn = opts["on"];
+      const addPair = (l: unknown, r: unknown): void => {
+        if (typeof l !== "string" || typeof r !== "string") fail("E-TYPE", "join() on keys must be column names.");
+        const lc = this.#has(l);
+        const rc = rightFrame.#has(r);
+        if (lc.base.kind === "array" || lc.base.kind === "map" || lc.base.kind === "tuple" || rc.base.kind === "array" || rc.base.kind === "map" || rc.base.kind === "tuple") {
+          fail("E-CAPABILITY", `Composite join key ${JSON.stringify(l)} is not supported (cast or join on scalar keys).`);
+        }
+        if (!comparable(lc.rt, rc.rt)) {
+          const fix = castOneSide(lc.rt, rc.rt);
+          fail(
+            "E-TYPE",
+            `Join key ${lc.info.name}${lc.info.name === rc.info.name ? "" : ` = ${rc.info.name}`} has incompatible types: ${lc.info.typeText} on the left and ${rc.info.typeText} on the right${fix ? " (S27)" : ""}.`,
+            fix ? { suggestion: fix } : {},
+          );
+        }
+        if (seenLeft.has(lc.info.name)) fail("E-DUPCOL", `join() names left key ${JSON.stringify(lc.info.name)} twice.`);
+        if (seenRight.has(rc.info.name)) fail("E-DUPCOL", `join() names right key ${JSON.stringify(rc.info.name)} twice.`);
+        if (how === "full") {
+          const merged = fullKeyType(lc.rt, rc.rt);
+          if (typeof merged === "string") fail("E-CAPABILITY", merged);
+          const typeText = merged.nullable ? `Nullable(${merged.text})` : merged.text;
+          fullMergedByLeft.set(lc.info.name, toLocalCol(Object.freeze({ name: lc.info.name, typeText, dtype: parseDtype(typeText) })));
+        }
+        seenLeft.add(lc.info.name);
+        seenRight.add(rc.info.name);
+        pairs.push(Object.freeze([lc.info.name, rc.info.name] as const));
+      };
 
-    if (typeof rawOn === "string") {
-      addPair(rawOn, rawOn);
-    } else if (Array.isArray(rawOn)) {
-      for (const k of rawOn) addPair(k, k);
-    } else if (rawOn !== null && typeof rawOn === "object") {
-      for (const [l, r] of plainEntries(rawOn, "join on")) {
-        if (r !== undefined) addPair(l, r);
+      if (typeof rawOn === "string") {
+        addPair(rawOn, rawOn);
+      } else if (Array.isArray(rawOn)) {
+        for (const k of rawOn) {
+          if (typeof k === "string") {
+            addPair(k, k);
+          } else if (k !== null && typeof k === "object" && !Array.isArray(k)) {
+            const entries = plainEntries(k, "join on").filter(([, r]) => r !== undefined);
+            if (entries.length === 0) fail("E-TYPE", "join() key map cannot be empty.");
+            for (const [l, r] of entries) addPair(l, r);
+          } else {
+            fail("E-TYPE", "join() on keys must be column names or `{ leftKey: rightKey }` maps.");
+          }
+        }
+      } else if (rawOn !== null && typeof rawOn === "object") {
+        for (const [l, r] of plainEntries(rawOn, "join on")) {
+          if (r !== undefined) addPair(l, r);
+        }
+      } else {
+        fail("E-TYPE", "join() requires an `on` key column, list of keys, or `{ leftKey: rightKey }` map.");
       }
-    } else {
-      fail("E-TYPE", "join() requires an `on` key column, list of keys, or `{ leftKey: rightKey }` map.");
+      if (pairs.length === 0) fail("E-TYPE", "join() requires at least one key in `on`.");
     }
-    if (pairs.length === 0) fail("E-TYPE", "join() requires at least one key in `on`.");
 
     const whereNodes: Node[] = [];
     if (opts["where"] !== undefined) {
       if (typeof opts["where"] !== "function") {
-        fail("E-TYPE", "join({ where }) must be a function (left, right) => predicate.");
+        fail("E-TYPE", `${how === "cross" ? "crossJoin" : "join"}({ where }) must be a function (left, right) => predicate.`);
       }
       const lNs = makeNamespace(this.#cols, "left");
       const rNs = makeNamespace(rightFrame._cols, "right");
@@ -5947,24 +6046,19 @@ class LocalFrameImpl {
       ? this.#cols.map((lc) => fullMergedByLeft.get(lc.info.name) ?? makeOuterLocalCol(lc, lc.info.name))
       : [...this.#cols];
     const leftNames = new Set(leftOutCols.map((c) => c.info.name));
-    const rightKeep: { readonly srcIdx: number; readonly col: LocalCol }[] = [];
-    const outNames = new Set(leftNames);
     const nextCols: LocalCol[] = [...leftOutCols];
-
-    if (how === "inner" || how === "left" || how === "full") {
-      for (let i = 0; i < rightFrame._cols.length; i++) {
-        const rc = rightFrame._cols[i]!;
-        if (seenRight.has(rc.info.name)) continue;
-        const outName = leftNames.has(rc.info.name) ? `${rc.info.name}${suffix}` : rc.info.name;
-        if (outNames.has(outName)) fail("E-DUPCOL", `join() produces duplicate column ${JSON.stringify(outName)}.`);
-        outNames.add(outName);
-        const col = how === "left" || how === "full"
-          ? makeOuterLocalCol(rc, outName)
-          : outName === rc.info.name ? rc : toLocalCol(Object.freeze({ ...rc.info, name: outName }));
-        rightKeep.push(Object.freeze({ srcIdx: i, col }));
-        nextCols.push(col);
-      }
-    }
+    const rightKeep = (how === "inner" || how === "left" || how === "full" || how === "cross")
+      ? this.#buildJoinRightKeep(
+          rightFrame,
+          leftNames,
+          seenRight,
+          suffix,
+          how === "left" || how === "full",
+          opts["select"],
+          how === "cross" ? "crossJoin" : "join",
+          nextCols,
+        ).rightKeep
+      : [];
 
     const step: LocalJoinStep = Object.freeze({
       kind: "join",
@@ -6004,6 +6098,14 @@ class LocalFrameImpl {
     return this.#applyJoin(right, options, "left");
   }
 
+  fullJoin(right: unknown, options: unknown): LocalFrame {
+    return this.#applyJoin(right, options, "full");
+  }
+
+  crossJoin(right: unknown, options?: unknown): LocalFrame {
+    return this.#applyJoin(right, options, "cross");
+  }
+
   semiJoin(right: unknown, options: unknown): LocalFrame {
     return this.#applyJoin(right, options, "semi");
   }
@@ -6014,7 +6116,7 @@ class LocalFrameImpl {
 
   asofJoin(rightArg: unknown, options: unknown): LocalFrame {
     const rightFrame = rightArg instanceof LocalFrameImpl ? rightArg : (toLocal(rightArg as Table) as unknown as LocalFrameImpl);
-    const opts = given(options, "asofJoin", "on", "time", "how", "direction", "allowExact", "tolerance", "tieBreak", "validateMatch", "recordedAt", "suffix");
+    const opts = given(options, "asofJoin", "on", "time", "how", "direction", "allowExact", "tolerance", "tieBreak", "validateMatch", "recordedAt", "suffix", "select");
     const how = choice(opts["how"] ?? "left", "how", ...ASOF_JOINS) as "left" | "inner";
     const direction = choice(opts["direction"] ?? "backward", "direction", ...DIRECTIONS) as "backward" | "forward";
     const allowExact = choice(opts["allowExact"] ?? true, "allowExact", ...FLAGS) as boolean;
@@ -6022,23 +6124,49 @@ class LocalFrameImpl {
     const suffix = opts["suffix"] === undefined ? "_right" : opts["suffix"];
     if (typeof suffix !== "string") fail("E-TYPE", "asofJoin() suffix must be a string.");
 
-    const rawOn = list(opts["on"]);
-    const onKeys: string[] = [];
-    const seenOn = new Set<string>();
-    for (const rawKey of rawOn) {
-      if (typeof rawKey !== "string") fail("E-TYPE", "asofJoin() on keys must be column names.");
-      const lc = this.#has(rawKey);
-      const rc = rightFrame.#has(rawKey);
+    const pairs: (readonly [string, string])[] = [];
+    const seenLeft = new Set<string>();
+    const seenRight = new Set<string>();
+    const addPair = (l: unknown, r: unknown): void => {
+      if (typeof l !== "string" || typeof r !== "string") fail("E-TYPE", "asofJoin() on keys must be column names.");
+      const lc = this.#has(l);
+      const rc = rightFrame.#has(r);
       if (lc.base.kind === "array" || lc.base.kind === "map" || lc.base.kind === "tuple" || rc.base.kind === "array" || rc.base.kind === "map" || rc.base.kind === "tuple") {
-        fail("E-CAPABILITY", `Composite join key ${JSON.stringify(rawKey)} is not supported (cast or join on scalar keys).`);
+        fail("E-CAPABILITY", `Composite join key ${JSON.stringify(l)} is not supported (cast or join on scalar keys).`);
       }
       if (!comparable(lc.rt, rc.rt)) {
         const fix = castOneSide(lc.rt, rc.rt);
-        fail("E-TYPE", `Join key ${lc.info.name} has incompatible types: ${lc.info.typeText} on the left and ${rc.info.typeText} on the right${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
+        fail("E-TYPE", `Join key ${lc.info.name}${lc.info.name === rc.info.name ? "" : ` = ${rc.info.name}`} has incompatible types: ${lc.info.typeText} on the left and ${rc.info.typeText} on the right${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
       }
-      if (seenOn.has(lc.info.name)) fail("E-DUPCOL", `asofJoin() names key ${JSON.stringify(lc.info.name)} twice.`);
-      seenOn.add(lc.info.name);
-      onKeys.push(lc.info.name);
+      if (seenLeft.has(lc.info.name)) fail("E-DUPCOL", `asofJoin() names left key ${JSON.stringify(lc.info.name)} twice.`);
+      if (seenRight.has(rc.info.name)) fail("E-DUPCOL", `asofJoin() names right key ${JSON.stringify(rc.info.name)} twice.`);
+      seenLeft.add(lc.info.name);
+      seenRight.add(rc.info.name);
+      pairs.push(Object.freeze([lc.info.name, rc.info.name] as const));
+    };
+    const rawOn = opts["on"];
+    if (rawOn !== undefined) {
+      if (typeof rawOn === "string") {
+        addPair(rawOn, rawOn);
+      } else if (Array.isArray(rawOn)) {
+        for (const item of rawOn) {
+          if (typeof item === "string") {
+            addPair(item, item);
+          } else if (item !== null && typeof item === "object" && !Array.isArray(item)) {
+            const entries = plainEntries(item, "asofJoin on").filter(([, r]) => r !== undefined);
+            if (entries.length === 0) fail("E-TYPE", "asofJoin() key map cannot be empty.");
+            for (const [l, r] of entries) addPair(l, r);
+          } else {
+            fail("E-TYPE", "asofJoin() on keys must be column names or `{ leftKey: rightKey }` maps.");
+          }
+        }
+      } else if (rawOn !== null && typeof rawOn === "object") {
+        const entries = plainEntries(rawOn, "asofJoin on").filter(([, r]) => r !== undefined);
+        if (entries.length === 0) fail("E-TYPE", "asofJoin() key map cannot be empty.");
+        for (const [l, r] of entries) addPair(l, r);
+      } else {
+        fail("E-TYPE", "asofJoin() on keys must be column names or `{ leftKey: rightKey }` maps.");
+      }
     }
 
     const rawTime = list(opts["time"]);
@@ -6051,7 +6179,11 @@ class LocalFrameImpl {
     }
 
     let tieBreak: "unique" | readonly SortKey[];
-    if (opts["tieBreak"] === "unique") {
+    if (opts["tieBreak"] === undefined) {
+      fail("E-TYPE", "asofJoin() requires tieBreak (LocalFrame carries no roles).", {
+        suggestion: 'Pass tieBreak: "col" or "unique" explicitly.',
+      });
+    } else if (opts["tieBreak"] === "unique") {
       tieBreak = "unique";
     } else {
       const rawTb = list(opts["tieBreak"]);
@@ -6170,22 +6302,17 @@ class LocalFrameImpl {
 
     const leftOutCols: LocalCol[] = [...this.#cols];
     const leftNames = new Set(leftOutCols.map((c) => c.info.name));
-    const rightKeep: { readonly srcIdx: number; readonly col: LocalCol }[] = [];
-    const outNames = new Set(leftNames);
     const nextCols: LocalCol[] = [...leftOutCols];
-
-    for (let i = 0; i < rightFrame._cols.length; i++) {
-      const rc = rightFrame._cols[i]!;
-      if (seenOn.has(rc.info.name)) continue;
-      const outName = leftNames.has(rc.info.name) ? `${rc.info.name}${suffix}` : rc.info.name;
-      if (outNames.has(outName)) fail("E-DUPCOL", `Duplicate output column name ${JSON.stringify(outName)}.`);
-      outNames.add(outName);
-      const col = how === "left"
-        ? makeOuterLocalCol(rc, outName)
-        : outName === rc.info.name ? rc : toLocalCol(Object.freeze({ ...rc.info, name: outName }));
-      rightKeep.push(Object.freeze({ srcIdx: i, col }));
-      nextCols.push(col);
-    }
+    const { rightKeep, outNames } = this.#buildJoinRightKeep(
+      rightFrame,
+      leftNames,
+      seenRight,
+      suffix,
+      how === "left",
+      opts["select"],
+      "asofJoin",
+      nextCols,
+    );
 
     let statusCol: LocalCol | null = null;
     if (validate) {
@@ -6198,7 +6325,7 @@ class LocalFrameImpl {
     const step: LocalAsofStep = Object.freeze({
       kind: "asofJoin",
       right: rightFrame,
-      on: Object.freeze(onKeys),
+      pairs: Object.freeze(pairs),
       leftTime: lTimeCol.info.name,
       rightTime: rTimeCol.info.name,
       how,
@@ -6883,7 +7010,7 @@ class LocalFrameImpl {
         case "latestBy": return `latestBy(${s.key.join(", ")})`;
         case "agg": return s.keys.length ? `groupBy(${s.keys.map(([k]) => k).join(", ")}) -> agg` : "agg";
         case "resample": return `resample(${s.on}) -> agg`;
-        case "join": return s.how === "left" ? "leftJoin" : `join(${s.how})`;
+        case "join": return s.how === "cross" ? "crossJoin" : s.how === "full" ? "fullJoin" : s.how === "left" ? "leftJoin" : `join(${s.how})`;
         case "asofJoin": return `asofJoin(${s.how})`;
         case "expect": return "expect";
       }
@@ -6954,11 +7081,13 @@ function sealLocalPrototypes(): void {
     withTotals: 0,
     pivot: "1 by on values agg total",
     resample: "2 on by tz label fill",
-    join: "2 on where how nullsEqual suffix",
-    leftJoin: "2 on where nullsEqual suffix",
+    join: "2 on where how nullsEqual suffix select",
+    leftJoin: "2 on where nullsEqual suffix select",
+    fullJoin: "2 on where nullsEqual suffix select",
+    crossJoin: "2 where suffix select",
     semiJoin: "2 on where nullsEqual",
     antiJoin: "2 on where nullsEqual",
-    asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix",
+    asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix select",
     dedup: 1,
     latestBy: "1 key orderBy",
     pipe: 1,

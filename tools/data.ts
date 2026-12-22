@@ -785,7 +785,7 @@ export function signaturesTable(contracts: string, pkgText: string, surfaceText:
 
   // Top-level constructors & namespaces.
   const constructors: Record<string, string> = {};
-  const ctorNames = ["tableRef", "catalog", "connect", "connectFromEnv", "lit", "ago", "agoDate", "now", "count", "rowNumber", "rank", "denseRank", "ntile", "percentRank", "cumeDist", "nthValue", "asc", "desc", "when", "all", "any", "concat", "concatWs", "dictGet", "coalesce", "greatest", "least", "subquery", "expr", "where", "sql", "loadPlan", "canonicalize", "planHash", "rolesOf"];
+  const ctorNames = ["tableRef", "catalog", "connect", "connectFromEnv", "lit", "ago", "agoDate", "now", "count", "window", "rowNumber", "rank", "denseRank", "ntile", "percentRank", "cumeDist", "nthValue", "asc", "desc", "when", "all", "any", "concat", "concatWs", "dictGet", "coalesce", "greatest", "least", "subquery", "expr", "where", "sql", "loadPlan", "canonicalize", "planHash", "rolesOf"];
   for (const name of ctorNames) {
     const decls = funcs.get(name);
     if (!decls?.length) continue;
@@ -834,7 +834,7 @@ export function signaturesTable(contracts: string, pkgText: string, surfaceText:
   const verbNames = [
     "filter", "qualify", "select", "selectMatching", "drop", "dropMatching", "rename", "renameWith", "assign", "assignEach", "fillNull", "dropNull", "cast", "explode", "sortBy", "limit", "limitBy", "topN", "distinct",
     "distinctValues", "valueCounts", "countBy", "nanToNull", "last", "groupBy", "agg", "withTotals", "pivot", "resample",
-    "join", "leftJoin", "semiJoin", "antiJoin", "asofJoin", "union", "unionByName", "dedup", "latestBy", "pipe", "final", "tap", "untyped", "typed",
+    "join", "leftJoin", "fullJoin", "crossJoin", "semiJoin", "antiJoin", "asofJoin", "union", "unionByName", "dedup", "latestBy", "pipe", "final", "tap", "untyped", "typed",
     "bind", "cached", "expect", "withRoles",
   ];
   const verbs: Record<string, string> = {};

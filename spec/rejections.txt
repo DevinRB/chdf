@@ -11,7 +11,7 @@ TS2339  invalid value has no operators
 TS2345  verbs reject invalid values
 TS2339  nanToNull is float-only
 TS2769  a string is not a numeric literal
-TS2322  calendar duration rejected for rolling window
+TS2769  calendar duration rejected for rolling window
 TS2339  row expression has no roll()
 TS2345  reduction is not a predicate
 TS2345  row expression is not an aggregate measure
@@ -23,7 +23,7 @@ TS2339  L2: the column record has no methods of its own
 TS2339  string accessors are not on numbers
 TS2322  unknown by column in limitBy
 TS2322  the key must exist on both sides
-TS2741  a tie-break is required: name one or assert uniqueness
+TS2322  unknown right tieBreak column is rejected statically
 TS2339  the type of a formula is opaque until stated
 TS2322  symbol is not a numeric column
 TS2322  unbranded JSON is not a Plan
@@ -169,7 +169,7 @@ TS2345  cannot join differing nominal entity-ID brands
 TS2345  cannot semiJoin differing nominal entity-ID brands
 TS2345  cannot join branded entity ID directly to unbranded String column without concordance
 TS2345  cannot antiJoin branded entity ID to unbranded String column without concordance
-TS2353  cannot asofJoin differing nominal entity-ID brands
+TS2345  cannot asofJoin differing nominal entity-ID brands
 TS2345  LocalFrame.asofJoin rejects differing nominal entity-ID brands
 TS2345  law.between requires a string column name
 TS2345  law.matches requires a string regex pattern
@@ -247,6 +247,11 @@ TS2345  dt.toUnixTimestamp rejects invalid unit
 TS2769  concatWs rejects non-constant expression separator
 TS2345  arr.contains rejects incompatible element expression
 TS2554  DateAccessors.endOfWeek rejects tz option
+TS2769  calendar duration rejected in window({ window })
+TS2345  Agg cannot be assigned directly without .over()
+TS2769  wrong default type on numeric lag
+TS2322  inline join select rejects unknown right column
+TS2322  inline crossJoin select rejects unknown right column
 TS2322  frame-map inline createModel() rejects unknown measure names
 TS2339  derived measure callback catches misspelled sibling measure on layered model
 TS2339  derived measure callback catches misspelled sibling measure on explicit Sem model

@@ -880,7 +880,7 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
     }
     out.identifiers = Object.freeze(keptIds);
   }
-  const append = !asof && (node.how === "inner" || node.how === "semi") && left.roles.appendOnly === true && right.roles.appendOnly === true;
+  const append = !asof && (node.how === "inner" || node.how === "semi" || node.how === "cross") && left.roles.appendOnly === true && right.roles.appendOnly === true;
   if (!append && (left.roles.appendOnly || right.roles.appendOnly)) {
     delete out.appendOnly;
     const why = asof ? "Late-arriving right-side rows can change which row matches in an asofJoin." : node.how === "left" || node.how === "anti" ? `Late-arriving right-side rows can modify or remove rows in ${node.how === "anti" ? "an anti" : "a left"} join.` : "Both sides of the join must be append-only.";
@@ -908,14 +908,14 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
     (out as Record<string, unknown>)[key] = listOf(list);
   }
   const nextPinned = new Set(left.pinned);
-  if (node.how === "inner" && !asof) {
+  if ((node.how === "inner" || node.how === "cross") && !asof) {
     for (const c of right.pinned) {
       const mapped = there(c) ?? (node.on.includes(c) ? c : undefined);
       if (mapped !== undefined) nextPinned.add(mapped);
     }
   }
   const nextBounded = new Set<string>(left.boundedCols);
-  if (node.kind === "join" && node.how === "inner") {
+  if (node.kind === "join" && (node.how === "inner" || node.how === "cross")) {
     for (const c of right.boundedCols) {
       nextBounded.add(node.on.includes(c) ? c : taken(c) ? c + node.rightSuffix : c);
     }
