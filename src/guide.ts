@@ -451,6 +451,25 @@ const SEARCH_SYNONYMS: Readonly<Record<string, readonly string[]>> = {
   aggregations: ["agg", "aggregate"],
 };
 
+function unloadedPackNamespace(raw: string): (typeof PACK_NAMESPACES)[number] | undefined {
+  if (Object.keys(getPackDocs()).length > 0) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const subpathMatch = /packs\/(qf|macro|futures|otel|analytics|genai|ops)\b/i.exec(trimmed);
+  if (subpathMatch) return subpathMatch[1]!.toLowerCase() as (typeof PACK_NAMESPACES)[number];
+  for (const part of trimmed.split(/\s+/)) {
+    const cleaned = part.replace(/^\./, "").replace(/\(\)$/, "").replace(/\.\*$/, "");
+    const head = cleaned.split(".")[0]?.toLowerCase() ?? "";
+    const matched = PACK_NAMESPACES.find((ns) => ns === head);
+    if (matched) return matched;
+  }
+  return undefined;
+}
+
+function unloadedPackHintMessage(ns: (typeof PACK_NAMESPACES)[number]): string {
+  return `Optional pack docs for "${ns}.*" are not loaded. Import "@chdf/chdf/guide/packs" to register pack documentation into help() and searchDocs().`;
+}
+
 /** Case-insensitive search across function names, categories, summaries, and signatures. */
 export const searchDocs: typeof C.searchDocs = (query, extra) => {
   const tokens = query
@@ -460,16 +479,28 @@ export const searchDocs: typeof C.searchDocs = (query, extra) => {
     .filter(Boolean);
   const catalog = buildCatalog(extra);
   if (!tokens.length) return catalog;
-  return Object.freeze(
-    catalog.filter((entry) => {
-      const hay = `${entry.name} ${entry.category} ${entry.summary} ${entry.signature} ${entry.example ?? ""}`.toLowerCase();
-      return tokens.every((tok) => {
-        if (hay.includes(tok)) return true;
-        const alts = SEARCH_SYNONYMS[tok];
-        return alts ? alts.some((alt) => hay.includes(alt)) : false;
-      });
-    }),
-  );
+  const matches = catalog.filter((entry) => {
+    const hay = `${entry.name} ${entry.category} ${entry.summary} ${entry.signature} ${entry.example ?? ""}`.toLowerCase();
+    return tokens.every((tok) => {
+      if (hay.includes(tok)) return true;
+      const alts = SEARCH_SYNONYMS[tok];
+      return alts ? alts.some((alt) => hay.includes(alt)) : false;
+    });
+  });
+  if (matches.length) return Object.freeze(matches);
+  const matchedNs = unloadedPackNamespace(query);
+  if (matchedNs) {
+    return Object.freeze([
+      Object.freeze({
+        name: `${matchedNs}.*`,
+        category: "pack" as const,
+        summary: unloadedPackHintMessage(matchedNs),
+        signature: 'import "@chdf/chdf/guide/packs"',
+        example: `import "@chdf/chdf/guide/packs"; import { ${matchedNs} } from "@chdf/chdf/packs/${matchedNs}";`,
+      }),
+    ]);
+  }
+  return Object.freeze([]);
 };
 
 /** Formatted plain-English explanation for a named function (or the full guide when called without arguments). */
@@ -485,14 +516,8 @@ export const help: typeof C.help = (name, extra) => {
       })
       .join("\n\n");
   }
-  if (Object.keys(getPackDocs()).length === 0) {
-    const cleaned = name.trim().replace(/^\./, "").replace(/\(\)$/, "");
-    const head = cleaned.split(".")[0]?.toLowerCase() ?? "";
-    const matchedNs = PACK_NAMESPACES.find((ns) => ns === head);
-    if (matchedNs) {
-      return `Optional pack docs for "${matchedNs}.*" are not loaded. Import "@chdf/chdf/guide/packs" to register pack documentation into help() and searchDocs().`;
-    }
-  }
+  const matchedNs = unloadedPackNamespace(name);
+  if (matchedNs) return unloadedPackHintMessage(matchedNs);
   const near = searchDocs(name, extra).slice(0, 5);
   if (near.length) {
     return [

@@ -257,9 +257,9 @@ const FORMULA_BUILTIN_NAMES = Object.freeze(
   BUILTIN_NAMES.filter((b) => b !== "arr.map" && b !== "arr.filter" && b !== "arr.exists" && b !== "arr.all"),
 );
 const FRAME_VERB_METHODS = new Set([
-  "filter", "select", "assign", "drop", "rename", "sortBy", "groupBy", "agg", "resample",
+  "filter", "qualify", "select", "assign", "drop", "dropMatching", "rename", "renameWith", "sortBy", "groupBy", "agg", "resample",
   "join", "leftJoin", "semiJoin", "antiJoin", "asofJoin", "having", "distinct",
-  "distinctValues", "valueCounts", "limitBy", "latestBy", "expect", "withRoles", "window", "union",
+  "distinctValues", "valueCounts", "limitBy", "latestBy", "expect", "withRoles", "window", "union", "unionByName", "dedup",
   "tap", "pipe", "roll", "cum", "over", "limit", "nanToNull", "fillNull",
   "final", "explode", "last", "bind", "cached", "untyped", "typed", "insertInto",
   "summarize", "rollup", "values", "scalar", "describe", "head", "show", "collect",
@@ -524,12 +524,17 @@ export function simplifyChdfQuickInfo(
       ? `SemanticModel (${semanticInfo.tables.length} table${semanticInfo.tables.length === 1 ? "" : "s"})`
       : "SemanticModel",
   );
+  s = replaceBalancedGeneric(s, "SchemaOfSpec", () => "Schema");
   s = replaceBalancedGeneric(s, "CatalogOfFrames", () => "Catalog");
   s = replaceBalancedGeneric(s, "Catalog", () => "Catalog");
   s = replaceBalancedGeneric(s, "Connection", () => "Connection");
   s = replaceBalancedGeneric(s, "RowOf", () => "Row");
   s = stripMethodTypeParams(s);
-  if (s.length > 180) s = `${s.slice(0, 177)}…`;
+  if (s.length > 400) {
+    const cut = s.slice(0, 397);
+    const boundary = Math.max(cut.lastIndexOf(", "), cut.lastIndexOf(" | "), cut.lastIndexOf(" "));
+    s = `${(boundary >= 300 ? cut.slice(0, boundary) : cut).trimEnd()}…`;
+  }
 
   let docs = existingDocs.trim();
   if (isFrameValue && frameColumns && frameColumns.length > 0) {
@@ -556,10 +561,59 @@ export function simplifyChdfQuickInfo(
 
 // ---- Formula (`expr` / `where`) AST helpers ---------------------------------
 
-function templateTagKind(tsLib: typeof ts, node: ts.TaggedTemplateExpression): "expr" | "where" | null {
+function resolveFormulaImportAlias(tsLib: typeof ts, sf: ts.SourceFile, localName: string): "expr" | "where" | null {
+  for (const stmt of sf.statements) {
+    if (!tsLib.isImportDeclaration(stmt) || !stmt.importClause?.namedBindings) continue;
+    if (!tsLib.isNamedImports(stmt.importClause.namedBindings)) continue;
+    for (const spec of stmt.importClause.namedBindings.elements) {
+      if (spec.name.text === localName) {
+        const exported = spec.propertyName?.text ?? spec.name.text;
+        if (exported === "expr" || exported === "where") return exported;
+      }
+    }
+  }
+  return null;
+}
+
+function templateTagKind(
+  tsLib: typeof ts,
+  node: ts.TaggedTemplateExpression,
+  checker?: ts.TypeChecker,
+): "expr" | "where" | null {
   const tag = node.tag;
+  if (checker) {
+    const tagType = checker.getTypeAtLocation(tag);
+    const sigs = tagType.getCallSignatures();
+    if (sigs.length > 0) {
+      for (const sig of sigs) {
+        const p0 = sig.parameters[0];
+        if (!p0) continue;
+        const p0Type = checker.typeToString(checker.getTypeOfSymbolAtLocation(p0, tag));
+        if (p0Type !== "TemplateStringsArray") continue;
+        const ret = sig.getReturnType();
+        const props = ret.getProperties();
+        if (props.some((p) => p.name.includes("formulaTag"))) return "expr";
+        if (!props.some((p) => p.name === "raw") && props.some((p) => p.name === "eq")) {
+          const dtypeProp = props.find((p) => p.name.includes("dtypeTag"));
+          if (dtypeProp) {
+            const dtypeType = checker.getTypeOfSymbolAtLocation(dtypeProp, tag);
+            const tProp = dtypeType.getProperty("t");
+            const isBool =
+              (tProp !== undefined && checker.typeToString(checker.getTypeOfSymbolAtLocation(tProp, tag)) === '"bool"') ||
+              checker.typeToString(dtypeType) === "TBool";
+            if (isBool) return "where";
+          }
+        }
+      }
+      return null;
+    }
+  }
   if (tsLib.isIdentifier(tag)) {
     if (tag.text === "expr" || tag.text === "where") return tag.text;
+    const sf = node.getSourceFile();
+    if (sf) return resolveFormulaImportAlias(tsLib, sf, tag.text);
+  } else if (tsLib.isPropertyAccessExpression(tag)) {
+    if (tag.name.text === "expr" || tag.name.text === "where") return tag.name.text;
   }
   return null;
 }
@@ -1127,11 +1181,12 @@ function findEnclosingFormulaTemplate(
   tsLib: typeof ts,
   node: ts.Node | undefined,
   position: number,
+  checker?: ts.TypeChecker,
 ): { readonly tagged: ts.TaggedTemplateExpression; readonly tagKind: "expr" | "where" } | null {
   let cur = node;
   while (cur) {
     if (tsLib.isTaggedTemplateExpression(cur)) {
-      const tagKind = templateTagKind(tsLib, cur);
+      const tagKind = templateTagKind(tsLib, cur, checker);
       if (tagKind && position > cur.template.getStart() && position < cur.template.getEnd()) {
         return { tagged: cur, tagKind };
       }
@@ -1333,7 +1388,7 @@ export function createChdfLanguageServiceProxy(
 
     if (sf && checker) {
       const hit = findNodeAtPosition(tsLib, sf, position);
-      const formulaCtx = findEnclosingFormulaTemplate(tsLib, hit, position);
+      const formulaCtx = findEnclosingFormulaTemplate(tsLib, hit, position, checker);
       if (formulaCtx) {
         const tok = tokenAtFormulaPosition(sf.text, formulaCtx.tagged.template.getStart(), formulaCtx.tagged.template.getEnd(), position);
         if (tok) {
@@ -1416,7 +1471,7 @@ export function createChdfLanguageServiceProxy(
 
     if (sf && checker) {
       const hit = findNodeAtPosition(tsLib, sf, position);
-      const formulaCtx = findEnclosingFormulaTemplate(tsLib, hit, position);
+      const formulaCtx = findEnclosingFormulaTemplate(tsLib, hit, position, checker);
       if (formulaCtx) {
         const columns = extractActiveColumns(tsLib, checker, formulaCtx.tagged);
         let start = position;
@@ -1454,7 +1509,7 @@ export function createChdfLanguageServiceProxy(
     const checker = program?.getTypeChecker();
     if (sf && checker) {
       const hit = findNodeAtPosition(tsLib, sf, position);
-      const formulaCtx = findEnclosingFormulaTemplate(tsLib, hit, position);
+      const formulaCtx = findEnclosingFormulaTemplate(tsLib, hit, position, checker);
       if (formulaCtx) {
         const cols = extractActiveColumns(tsLib, checker, formulaCtx.tagged);
         const col = cols.find((c) => c.name === entryName);
@@ -1504,11 +1559,19 @@ export function createChdfLanguageServiceProxy(
     const out: FormulaDiagnostic[] = [];
     const visit = (node: ts.Node): void => {
       if (tsLib.isTaggedTemplateExpression(node)) {
-        const tagKind = templateTagKind(tsLib, node);
+        const tagKind = templateTagKind(tsLib, node, checker);
         if (tagKind) {
           const segments = extractTemplateSegments(tsLib, node.template);
           const ctx = extractActiveFormulaContext(tsLib, checker, node);
-          out.push(...analyzeFormulaTemplate(tagKind, segments, ctx.columns, node.tag.getStart(sf), ctx.joinSides));
+          const whereTagStart =
+            tagKind === "where"
+              ? tsLib.isIdentifier(node.tag) && node.tag.text === "where"
+                ? node.tag.getStart(sf)
+                : tsLib.isPropertyAccessExpression(node.tag) && node.tag.name.text === "where"
+                  ? node.tag.name.getStart(sf)
+                  : undefined
+              : undefined;
+          out.push(...analyzeFormulaTemplate(tagKind, segments, ctx.columns, whereTagStart, ctx.joinSides));
         }
       }
       tsLib.forEachChild(node, visit);
@@ -1578,7 +1641,7 @@ export function createChdfLanguageServiceProxy(
     const checker = program?.getTypeChecker();
     if (!sf || !checker) return null;
     const hit = findNodeAtPosition(tsLib, sf, position);
-    const formulaCtx = findEnclosingFormulaTemplate(tsLib, hit, position);
+    const formulaCtx = findEnclosingFormulaTemplate(tsLib, hit, position, checker);
     if (!formulaCtx) return null;
     const tok = tokenAtFormulaPosition(sf.text, formulaCtx.tagged.template.getStart(), formulaCtx.tagged.template.getEnd(), position);
     if (!tok) return null;
@@ -1630,7 +1693,7 @@ export function createChdfLanguageServiceProxy(
     const visit = (node: ts.Node): void => {
       if (node.getEnd() < span.start || node.getFullStart() > spanEnd) return;
       if (tsLib.isTaggedTemplateExpression(node)) {
-        const tagKind = templateTagKind(tsLib, node);
+        const tagKind = templateTagKind(tsLib, node, checker);
         if (tagKind) {
           const segments = extractTemplateSegments(tsLib, node.template);
           const cols = new Set(extractActiveColumns(tsLib, checker, node).map((c) => c.name));

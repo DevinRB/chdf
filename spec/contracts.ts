@@ -6005,7 +6005,7 @@ export interface TableSemanticDef<S extends Schema = Schema> {
   readonly roles?: ScopedRoles<keyof S & string>;
 }
 
-/** Inline semantic overlay keyed by database -> table (or table name for single-database models). */
+/** Inline semantic overlay keyed by two-level `database -> table` (`{ [db]: { [table]: TableSemanticDef } }`). */
 export type ModelOverlay<C extends CatalogTypes = CatalogTypes> = {
   readonly [DB in keyof C]?: {
     readonly [T in keyof C[DB]]?: TableSemanticDef<C[DB][T]>;

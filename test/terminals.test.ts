@@ -1158,3 +1158,46 @@ test("L1, L12 [fixture]: Frame.one(), maybeOne(), scalar({ strict }), UnopenedTa
   assert.throws(() => unopened.maybeOne(), (e: unknown) => e instanceof ChdfError && e.code === "E-UNOPENED");
 });
 
+test("L1, decision 0181 (#568) [fixture]: UnopenedTable traps every Frame method in spec/contracts.ts with E-UNOPENED", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { default: ts } = await import("ts-floor");
+  const { UnopenedTable } = await import("../src/frame.ts");
+
+  const contractsText = readFileSync(new URL("../spec/contracts.ts", import.meta.url), "utf8");
+  const sf = ts.createSourceFile("spec/contracts.ts", contractsText, ts.ScriptTarget.ES2022, true);
+  const frameMethods = new Set<string>();
+  for (const stmt of sf.statements) {
+    if (ts.isInterfaceDeclaration(stmt) && stmt.name.text === "Frame") {
+      for (const member of stmt.members) {
+        if (ts.isMethodSignature(member) && member.name && (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name))) {
+          frameMethods.add(member.name.text);
+        }
+      }
+    }
+  }
+  assert.ok(frameMethods.size >= 60, `expected at least 60 Frame methods in spec/contracts.ts, got ${frameMethods.size}`);
+  for (const verb of ["qualify", "unionByName", "dedup", "dropMatching", "renameWith"]) {
+    assert.ok(frameMethods.has(verb), `Frame interface should declare ${verb}`);
+  }
+
+  const unopened = new UnopenedTable("shop", "orders", async () => {
+    throw new Error("should never open");
+  }) as unknown as Record<string, (...args: unknown[]) => unknown>;
+
+  for (const name of frameMethods) {
+    assert.equal(typeof unopened[name], "function", `UnopenedTable is missing trap for Frame.${name}()`);
+    assert.throws(
+      () => unopened[name]!(),
+      (err: unknown) =>
+        err instanceof ChdfError &&
+        err.code === "E-UNOPENED" &&
+        err.message.includes(`before ${name}()`),
+      `UnopenedTable.${name}() must throw ChdfError("E-UNOPENED")`,
+    );
+  }
+
+  const protoTraps = Object.getOwnPropertyNames(UnopenedTable.prototype).filter((n) => n !== "constructor" && n !== "open");
+  assert.deepEqual(protoTraps.sort(), [...frameMethods].sort(), "UnopenedTable.prototype traps must match Frame methods exactly");
+});
+
+

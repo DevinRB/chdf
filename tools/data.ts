@@ -829,7 +829,7 @@ export function signaturesTable(contracts: string, pkgText: string, surfaceText:
     verbs[key] = list.map((s) => `${name}${s}${suffix}`).join(" | ");
   }
 
-  const terminalNames = ["sql", "insertInto", "toIR", "advise", "checkCausal", "roles", "ledger", "info", "schema", "estimate", "explain", "values", "describe", "collect", "head", "show", "scalar", "stream", "toArrow"];
+  const terminalNames = ["sql", "insertInto", "toIR", "advise", "checkCausal", "roles", "ledger", "info", "schema", "estimate", "explain", "values", "describe", "collect", "head", "show", "one", "maybeOne", "scalar", "stream", "toArrow"];
   const terminals: Record<string, string> = {};
   for (const name of terminalNames) {
     const list = frameSigs.get(name);
