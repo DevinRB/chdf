@@ -1158,7 +1158,7 @@ test("L1, L12 [fixture]: Frame.one(), maybeOne(), scalar({ strict }), UnopenedTa
   assert.throws(() => unopened.maybeOne(), (e: unknown) => e instanceof ChdfError && e.code === "E-UNOPENED");
 });
 
-test("L1, decision 0181 (#568) [fixture]: UnopenedTable traps every Frame method in spec/contracts.ts with E-UNOPENED", async () => {
+test("L1 [fixture]: (decision 0181, #568) UnopenedTable traps every Frame method in spec/contracts.ts with E-UNOPENED", async () => {
   const { readFileSync } = await import("node:fs");
   const { default: ts } = await import("ts-floor");
   const { UnopenedTable } = await import("../src/frame.ts");

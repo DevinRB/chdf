@@ -517,7 +517,7 @@ test("§3.2, #439 (H4) [fixture]: help() returns unloaded-pack guidance for pack
   assert.match(help("createSealedHandler"), /maxBodyBytes/);
 });
 
-test("L10, decision 0100, 0181 (#568) [fixture]: docs.json removes phantom defineModel, fixes summarize/fromRequest examples, documents missing terminals & helpers, and searchDocs/help hint on unloaded pack namespaces", async () => {
+test("L10 [fixture]: (decision 0100, 0181, #568) docs.json removes phantom defineModel, fixes summarize/fromRequest examples, documents missing terminals & helpers, and searchDocs/help hint on unloaded pack namespaces", async () => {
   setPackDocs(Object.freeze({}));
   const docsFile = file<DocsFile>("docs.json");
   const sigs = file<SignaturesFile>("signatures.json");
