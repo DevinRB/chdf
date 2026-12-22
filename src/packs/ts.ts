@@ -27,8 +27,10 @@ import type {
 } from "../../spec/contracts.ts";
 import { ident } from "../classify.ts";
 import { ChdfError, fail } from "../errors.ts";
-import { count } from "../expr.ts";
+import { count as countImpl } from "../expr.ts";
 import { takes } from "../takes.ts";
+
+const count = countImpl as unknown as typeof C.count;
 
 export type {
   LagFeaturesOptions,
@@ -86,17 +88,28 @@ function requirePrefix(prefix: unknown, fallback: string, what: string): string 
   return prefix;
 }
 
+function resolveOrderAlias(
+  on: unknown,
+  orderBy: unknown,
+  what: string,
+): unknown {
+  if (on !== undefined && orderBy !== undefined) {
+    fail("E-TYPE", `${what}() accepts at most one of \`on\` or \`orderBy\`.`);
+  }
+  return orderBy !== undefined ? orderBy : on !== undefined ? requireKey(on, `${what}({ on })`) : undefined;
+}
+
 // ---- ts.ohlcv ---------------------------------------------------------------
 
 function ohlcvImpl<
   S extends Schema,
-  const T extends TemporalKey<S>,
-  const P extends NumericKey<S>,
+  const T extends TemporalKey<S> = TemporalKey<S>,
+  const P extends NumericKey<S> = NumericKey<S>,
   const Q extends NumericKey<S> = never,
   const B extends keyof S & string = never,
 >(rawOptions: OhlcvOptions<S, T, P, Q, B>): FrameFn<S, OhlcvSchema<S, T, P, Q, B>> {
   const options = requireOptions<OhlcvOptions<S, T, P, Q, B>>(rawOptions, "ts.ohlcv");
-  const on = requireKey(options.on, "ts.ohlcv({ on })");
+  const on = options.on === undefined ? undefined : requireKey(options.on, "ts.ohlcv({ on })");
   const price = requireKey(options.price, "ts.ohlcv({ price })");
   const size = options.size === undefined ? undefined : requireKey(options.size, "ts.ohlcv({ size })");
   const by = asList(options.by as string | readonly string[] | undefined)?.map((k) => requireKey(k, "ts.ohlcv({ by })"));
@@ -104,7 +117,7 @@ function ohlcvImpl<
 
   return (frame) => {
     const resampled = requireFrame<S>(frame, "ts.ohlcv").untyped().resample(options.every, {
-      on,
+      ...(on !== undefined ? { on } : {}),
       ...(by ? { by } : {}),
       ...(options.tz !== undefined ? { tz: options.tz } : {}),
       ...(options.label !== undefined ? { label: options.label } : {}),
@@ -112,7 +125,7 @@ function ohlcvImpl<
     });
     const out = resampled.agg((r) => {
       const p = r[price]!;
-      const base: Record<string, unknown> = {
+      const base: Record<string, C.AggValue> = {
         open: ord ? p.first(ord) : p.first(),
         high: p.max(),
         low: p.min(),
@@ -124,7 +137,7 @@ function ohlcvImpl<
         base["vwap"] = p.wavg(q);
       }
       base["count"] = count();
-      return base as never;
+      return base;
     });
     return out.typed<OhlcvSchema<S, T, P, Q, B>>();
   };
@@ -156,6 +169,7 @@ function rollingStatsImpl<
   if (options.window === undefined && options.rows === undefined) {
     fail("E-TYPE", "ts.rollingStats() requires either `window` or `rows`.");
   }
+  const rowsOrder = options.window === undefined ? resolveOrderAlias(options.on, options.orderBy, "ts.rollingStats") : undefined;
   const rollOpts: Record<string, unknown> = options.window !== undefined
     ? {
         window: options.window,
@@ -164,7 +178,7 @@ function rollingStatsImpl<
       }
     : {
         rows: options.rows,
-        ...(options.orderBy !== undefined ? { orderBy: options.orderBy } : {}),
+        ...(rowsOrder !== undefined ? { orderBy: rowsOrder } : {}),
       };
   if (options.by !== undefined) rollOpts["by"] = options.by;
   if (options.minPeriods !== undefined) rollOpts["minPeriods"] = options.minPeriods;
@@ -207,9 +221,10 @@ function returnsImpl<
   if (kind !== "simple" && kind !== "diff") {
     fail("E-TYPE", `ts.returns({ kind }) must be "simple" or "diff", got ${JSON.stringify(kind)}.`);
   }
+  const orderBy = resolveOrderAlias(options.on, options.orderBy, "ts.returns");
   const shiftOpts: Record<string, unknown> = {};
   if (options.by !== undefined) shiftOpts["by"] = options.by;
-  if (options.orderBy !== undefined) shiftOpts["orderBy"] = options.orderBy;
+  if (orderBy !== undefined) shiftOpts["orderBy"] = orderBy;
 
   return (frame) =>
     requireFrame<S>(frame, "ts.returns")
@@ -223,7 +238,7 @@ function returnsImpl<
 /** Assign simple percentage returns (`pctChange`) or differences (`diff`) over a numeric series. */
 export const returns: typeof C.ts.returns = /* @__PURE__ */ takes(
   "ts.returns",
-  "1 value periods kind by orderBy as",
+  "1 value periods kind by on orderBy as",
   returnsImpl as (...args: never[]) => unknown,
 ) as unknown as typeof C.ts.returns;
 
@@ -243,6 +258,7 @@ function zscoreImpl<
   if (options.window === undefined && options.rows === undefined) {
     fail("E-TYPE", "ts.zscore() requires either `window` or `rows`.");
   }
+  const rowsOrder = options.window === undefined ? resolveOrderAlias(options.on, options.orderBy, "ts.zscore") : undefined;
   const rollOpts: Record<string, unknown> = options.window !== undefined
     ? {
         window: options.window,
@@ -251,7 +267,7 @@ function zscoreImpl<
       }
     : {
         rows: options.rows,
-        ...(options.orderBy !== undefined ? { orderBy: options.orderBy } : {}),
+        ...(rowsOrder !== undefined ? { orderBy: rowsOrder } : {}),
       };
   if (options.by !== undefined) rollOpts["by"] = options.by;
   if (options.minPeriods !== undefined) rollOpts["minPeriods"] = options.minPeriods;
@@ -290,6 +306,7 @@ function vwapImpl<
   if (options.window !== undefined && options.rows !== undefined) {
     fail("E-TYPE", "ts.vwap() accepts at most one of `window` or `rows`, not both.");
   }
+  const nonWindowOrder = options.window === undefined ? resolveOrderAlias(options.on, options.orderBy, "ts.vwap") : undefined;
 
   return (frame) =>
     requireFrame<S>(frame, "ts.vwap")
@@ -311,7 +328,7 @@ function vwapImpl<
           return {
             [as]: w.roll({
               rows: options.rows,
-              ...(options.orderBy !== undefined ? { orderBy: options.orderBy } : {}),
+              ...(nonWindowOrder !== undefined ? { orderBy: nonWindowOrder } : {}),
               ...(options.by !== undefined ? { by: options.by } : {}),
               ...(options.minPeriods !== undefined ? { minPeriods: options.minPeriods } : {}),
             } as never),
@@ -320,7 +337,7 @@ function vwapImpl<
         return {
           [as]: w.cum({
             ...(options.by !== undefined ? { by: options.by } : {}),
-            ...(options.orderBy !== undefined ? { orderBy: options.orderBy } : {}),
+            ...(nonWindowOrder !== undefined ? { orderBy: nonWindowOrder } : {}),
           } as never),
         };
       })
@@ -354,18 +371,19 @@ function lagFeaturesImpl<
     }
     return n;
   });
+  const orderBy = resolveOrderAlias(options.on, options.orderBy, "ts.lagFeatures");
   const shiftOpts: Record<string, unknown> = {};
   if (options.by !== undefined) shiftOpts["by"] = options.by;
-  if (options.orderBy !== undefined) shiftOpts["orderBy"] = options.orderBy;
+  if (orderBy !== undefined) shiftOpts["orderBy"] = orderBy;
 
   return (frame: Frame<S>) =>
     requireFrame<S>(frame, "ts.lagFeatures")
       .untyped()
       .assign((r) => {
-        const out: Record<string, unknown> = {};
+        const out: Record<string, C.RowValue> = {};
         const col = r[value]!;
         for (const n of lags) out[`${prefix}${n}`] = col.shift(n, shiftOpts as never);
-        return out as never;
+        return out;
       })
       .typed<LagFeaturesSchema<S, K, Lags, Prefix>>();
 }
@@ -373,7 +391,7 @@ function lagFeaturesImpl<
 /** Assign one lagged column `${prefix}${n}` per offset in `lags` via core `shift()`. */
 export const lagFeatures: typeof C.ts.lagFeatures = /* @__PURE__ */ takes(
   "ts.lagFeatures",
-  "1 value lags by orderBy prefix",
+  "1 value lags by on orderBy prefix",
   lagFeaturesImpl as (...args: never[]) => unknown,
 ) as unknown as typeof C.ts.lagFeatures;
 

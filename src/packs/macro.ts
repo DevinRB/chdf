@@ -54,11 +54,19 @@ import {
   additiveRole,
   asFloatExpr,
   byListOf,
+  byScopeOf,
+  frameColsOf,
+  hasColNamed,
+  isFrameLike,
   isPeriodEndExpr,
+  isPlainRecord,
   nonAdditiveRole,
+  nonInferredEntityKeys,
   periodEndDateExpr,
   requireTemporalCol,
   requireTz,
+  resolveByRole,
+  resolveTimeAlias,
   resolveTimeCol,
   safeRoles,
   sortBySpecs,
@@ -187,7 +195,9 @@ export interface VintageAsOfOptions<
   How extends "left" | "inner" = "left" | "inner",
   RS extends string = string,
 > {
-  /** Point-in-time decision timestamp column on `base` (default `"date"`). */
+  /** Point-in-time decision timestamp column on `base` (alias for `asOf`, default annotated `eventTime` or `"date"`). */
+  readonly on?: string;
+  /** Point-in-time decision timestamp column on `base` (default annotated `eventTime` or `"date"`). */
   readonly asOf?: string;
   /** Publication / release timestamp column on `macroSeries` (default `"published_at"`). */
   readonly publishedAt?: string;
@@ -303,6 +313,8 @@ export interface PeriodEndSnapshotOptions<
   S extends Schema = DynamicSchema,
   As extends string = "period_end",
 > {
+  /** Temporal column name (alias for `time`, default annotated `eventTime` or `"date"`). */
+  readonly on?: TemporalKey<S>;
   /** Temporal column name (default annotated `eventTime` or `"date"`). */
   readonly time?: TemporalKey<S>;
   /** Target calendar period boundary: `"month"` (default) or `"quarter"`. */
@@ -590,7 +602,9 @@ export interface ConvertCurrencyOptions<
   readonly currency?: string;
   /** Currency code column on `fxRates` when named differently from `currency`. */
   readonly fxCurrency?: string;
-  /** Point-in-time timestamp column on `base` (default `"date"`). */
+  /** Point-in-time timestamp column on `base` (alias for `asOf`, default annotated `eventTime` or `"date"`). */
+  readonly on?: string;
+  /** Point-in-time timestamp column on `base` (default annotated `eventTime` or `"date"`). */
   readonly asOf?: string;
   /** FX quote timestamp column on `fxRates` (defaults to `asOf`, or `"date"`). */
   readonly time?: string;
@@ -660,17 +674,332 @@ function clamp01(x: MacroFloatExpr): MacroFloatExpr {
 }
 
 function nullFloat(): MacroFloatExpr {
-  return when([[lit(false, t.Bool), lit(0, t.Float64)]], null) as unknown as MacroFloatExpr;
+  return lit(null, t.Float64) as unknown as MacroFloatExpr;
 }
 
 // ---------------------------------------------------------------------------
 // 1. Bitemporal Point-in-Time Alignment & Role Presets (spec/financial-packs.md §4.1)
 // ---------------------------------------------------------------------------
 
+const VINTAGE_ASOF_KEYS = [
+  "on",
+  "asOf",
+  "publishedAt",
+  "periodDate",
+  "latestPeriod",
+  "recordedAt",
+  "recordedAsOf",
+  "vintagePolicy",
+  "by",
+  "tolerance",
+  "allowExact",
+  "strictBefore",
+  "how",
+  "tieBreak",
+  "suffix",
+] as const;
+
+function parseVintageAsOfOptions(opts: VintageAsOfOptions) {
+  const explicitAsOf = resolveTimeAlias(opts.on, opts.asOf, "macro.vintageAsOf", "asOf");
+  const how = opts.how ?? "left";
+  if (how !== "left" && how !== "inner") {
+    fail("E-TYPE", `macro.vintageAsOf({ how }) must be "left" or "inner", got ${JSON.stringify(how)}.`);
+  }
+  if (opts.allowExact !== undefined && typeof opts.allowExact !== "boolean") {
+    fail("E-TYPE", `macro.vintageAsOf({ allowExact }) must be a boolean, got ${String(opts.allowExact)}.`);
+  }
+  const strictBefore = opts.strictBefore ?? false;
+  if (typeof strictBefore !== "boolean") {
+    fail("E-TYPE", `macro.vintageAsOf({ strictBefore }) must be a boolean, got ${String(strictBefore)}.`);
+  }
+  if (strictBefore && opts.allowExact === true) {
+    fail("E-TYPE", "macro.vintageAsOf() cannot combine strictBefore: true with allowExact: true.");
+  }
+  const allowExact = strictBefore ? false : (opts.allowExact ?? true);
+
+  if (opts.vintagePolicy !== undefined && opts.vintagePolicy !== "strict" && opts.vintagePolicy !== "allowBackfill") {
+    fail("E-TYPE", `macro.vintageAsOf({ vintagePolicy }) must be "strict" or "allowBackfill", got ${JSON.stringify(opts.vintagePolicy)}.`);
+  }
+  const vintagePolicy = opts.vintagePolicy ?? "strict";
+
+  if (opts.latestPeriod !== undefined && typeof opts.latestPeriod !== "boolean") {
+    fail("E-TYPE", `macro.vintageAsOf({ latestPeriod }) must be a boolean, got ${String(opts.latestPeriod)}.`);
+  }
+  const periodDateCol =
+    opts.periodDate === null
+      ? null
+      : opts.periodDate !== undefined
+        ? ident(opts.periodDate)
+        : opts.tieBreak !== undefined && opts.latestPeriod !== true
+          ? null
+          : ident("period_date");
+  if (opts.latestPeriod === true && periodDateCol === null) {
+    fail("E-TYPE", "macro.vintageAsOf({ latestPeriod: true }) requires a periodDate column (cannot combine with periodDate: null).");
+  }
+  const useLatestPeriod = opts.latestPeriod ?? (periodDateCol !== null);
+
+  const tieBreak =
+    opts.tieBreak !== undefined
+      ? opts.tieBreak === "unique"
+        ? "unique"
+        : Array.isArray(opts.tieBreak)
+          ? opts.tieBreak.map(ident)
+          : ident(opts.tieBreak as string)
+      : opts.periodDate === null
+        ? "unique"
+        : ident(opts.periodDate ?? "period_date");
+
+  const explicitBy = opts.by !== undefined ? byListOf(opts.by) : undefined;
+  return { explicitAsOf, explicitBy, how, allowExact, vintagePolicy, periodDateCol, useLatestPeriod, tieBreak };
+}
+
+function buildVintageAsOf<
+  L extends AnyFrame,
+  R extends AnyFrame,
+  const By extends string = never,
+  const How extends "left" | "inner" = "left",
+  const RS extends string = "_right",
+>(
+  base: L,
+  macroSeries: R,
+  opts: VintageAsOfOptions<By, How, RS>,
+): Frame<VintageAsOfSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, By, How, RS>> {
+  requireFrame(base, "macro.vintageAsOf", "base");
+  requireFrame(macroSeries, "macro.vintageAsOf", "macroSeries");
+  const { explicitAsOf, explicitBy, how, allowExact, vintagePolicy, periodDateCol, useLatestPeriod, tieBreak } =
+    parseVintageAsOfOptions(opts);
+
+  const asOfCol = resolveTimeCol(base, explicitAsOf, "date");
+  const rightRolesInit = safeRoles(macroSeries);
+  const rightAnnotatedKnownAtInit =
+    rightRolesInit?.roles.knownAt !== undefined && !rightRolesInit.inferred.includes("knownAt")
+      ? rightRolesInit.roles.knownAt.column
+      : undefined;
+  const publishedAtCol =
+    opts.publishedAt !== undefined
+      ? ident(opts.publishedAt)
+      : (rightAnnotatedKnownAtInit ?? resolveTimeCol(macroSeries, undefined, "published_at"));
+
+  const byList =
+    explicitBy !== undefined
+      ? explicitBy
+      : (() => {
+          const baseKeys = nonInferredEntityKeys(base);
+          const rightCols = frameColsOf(macroSeries);
+          if (baseKeys && (rightCols.length === 0 || baseKeys.every((k) => hasColNamed(macroSeries, k)))) {
+            return [...baseKeys];
+          }
+          const rightKeys = nonInferredEntityKeys(macroSeries);
+          const baseCols = frameColsOf(base);
+          if (rightKeys && (baseCols.length === 0 || rightKeys.every((k) => hasColNamed(base, k)))) {
+            return [...rightKeys];
+          }
+          return [];
+        })();
+
+  requireCol(base, asOfCol, { caller: "macro.vintageAsOf", label: "asOf" });
+  requireCol(macroSeries, publishedAtCol, { caller: "macro.vintageAsOf", label: "publishedAt" });
+  for (const c of byList) {
+    requireCol(base, c, { caller: "macro.vintageAsOf", label: "by" });
+    requireCol(macroSeries, c, { caller: "macro.vintageAsOf", label: "by" });
+  }
+  if (periodDateCol !== null) {
+    requireCol(macroSeries, periodDateCol, { caller: "macro.vintageAsOf", label: "periodDate" });
+  }
+  if (tieBreak !== "unique") {
+    const tbList = Array.isArray(tieBreak) ? tieBreak : [tieBreak];
+    const tbLabel = opts.tieBreak !== undefined ? "tieBreak" : "periodDate";
+    for (const c of tbList) requireCol(macroSeries, c, { caller: "macro.vintageAsOf", label: tbLabel });
+  }
+
+  let leftFrame = base.untyped();
+  const leftRoles = safeRoles(leftFrame);
+  if (leftRoles !== undefined) {
+    const leftHasAnnotatedTime =
+      (leftRoles.roles.eventTime !== undefined && !leftRoles.inferred.includes("eventTime")) ||
+      (leftRoles.roles.knownAt !== undefined && !leftRoles.inferred.includes("knownAt"));
+    if (!leftHasAnnotatedTime || leftRoles.roles.eventTime === asOfCol) {
+      leftFrame = withOptionalRoles(leftFrame, { eventTime: asOfCol });
+    }
+  }
+
+  let rightFrame = macroSeries.untyped();
+  const rightRoles = safeRoles(rightFrame);
+  const rightAnnotatedRec =
+    rightRoles?.roles.recordedAt !== undefined && !rightRoles.inferred.includes("recordedAt")
+      ? rightRoles.roles.recordedAt.column
+      : undefined;
+  const recRightCol =
+    opts.recordedAt !== undefined
+      ? ident(opts.recordedAt)
+      : rightAnnotatedRec;
+  if (opts.recordedAt !== undefined) {
+    requireCol(macroSeries, recRightCol!, { caller: "macro.vintageAsOf", label: "recordedAt" });
+  }
+  if (opts.recordedAsOf !== undefined && recRightCol === undefined) {
+    fail("E-TYPE", "macro.vintageAsOf({ recordedAsOf }) requires a recordedAt column on macroSeries (via option or annotated recordedAt role).");
+  }
+
+  if (rightRoles !== undefined) {
+    const rightHasAnnotatedKnownAt =
+      rightRoles.roles.knownAt !== undefined && !rightRoles.inferred.includes("knownAt");
+    const needRecRole = recRightCol !== undefined && rightAnnotatedRec !== recRightCol;
+    if (!rightHasAnnotatedKnownAt || needRecRole) {
+      rightFrame = withOptionalRoles(rightFrame, {
+        ...(!rightHasAnnotatedKnownAt
+          ? {
+              knownAt: Object.freeze({ column: publishedAtCol }),
+              ...(rightRoles.roles.eventTime === undefined || rightRoles.inferred.includes("eventTime")
+                ? { eventTime: publishedAtCol }
+                : {}),
+              assumptions: Object.freeze([
+                "macro.vintageAsOf: auto-annotated knownAt on unannotated macroSeries table",
+              ]),
+            }
+          : {}),
+        ...(needRecRole ? { recordedAt: Object.freeze({ column: recRightCol! }) } : {}),
+      });
+    }
+  }
+
+  let asofRecordedAt:
+    | { readonly left: string; readonly right: string; readonly allowExact: boolean }
+    | { readonly right: string; readonly cutoff: unknown; readonly allowExact: boolean }
+    | undefined;
+  let staticRecCutoff: unknown;
+
+  if (recRightCol !== undefined && vintagePolicy === "strict") {
+    if (opts.recordedAsOf !== undefined) {
+      if (typeof opts.recordedAsOf === "string") {
+        const recLeftCol = ident(opts.recordedAsOf);
+        requireCol(base, recLeftCol, { caller: "macro.vintageAsOf", label: "recordedAsOf" });
+        const leftAnnotatedRec =
+          leftRoles?.roles.recordedAt !== undefined && !leftRoles.inferred.includes("recordedAt")
+            ? leftRoles.roles.recordedAt.column
+            : undefined;
+        if (leftAnnotatedRec === undefined) {
+          leftFrame = withOptionalRoles(leftFrame, { recordedAt: Object.freeze({ column: recLeftCol }) });
+        }
+        asofRecordedAt = { left: recLeftCol, right: recRightCol, allowExact };
+      } else {
+        staticRecCutoff = opts.recordedAsOf;
+        asofRecordedAt = { right: recRightCol, cutoff: opts.recordedAsOf, allowExact };
+      }
+    } else if (opts.recordedAt !== undefined || leftRoles?.roles.recordedAt !== undefined) {
+      const recLeftCol =
+        leftRoles?.roles.recordedAt !== undefined && !leftRoles.inferred.includes("recordedAt")
+          ? leftRoles.roles.recordedAt.column
+          : asOfCol;
+      asofRecordedAt = { left: recLeftCol, right: recRightCol, allowExact };
+    }
+  }
+
+  if (useLatestPeriod && periodDateCol !== null) {
+    // When a static recordedAsOf cutoff is active, filter rightFrame before computing the latestPeriod frontier
+    // so post-cutoff backfilled vintages cannot distort cumMax(periodDate).
+    if (staticRecCutoff !== undefined && recRightCol !== undefined) {
+      rightFrame = rightFrame.filter((r) =>
+        allowExact
+          ? r[recRightCol]!.le(staticRecCutoff as never)
+          : r[recRightCol]!.lt(staticRecCutoff as never),
+      );
+    }
+    const rRolesNow = safeRoles(rightFrame);
+    if (rRolesNow !== undefined) {
+      const existingEntities = rRolesNow.roles.entityKeys;
+      const entitiesMatchBy =
+        existingEntities === undefined || existingEntities.every((k) => byList.includes(k));
+      const hasUniqueOnPub =
+        rRolesNow.roles.uniqueOrder === true &&
+        rRolesNow.roles.eventTime === publishedAtCol &&
+        entitiesMatchBy;
+      const frontierKeys = [...new Set([...byList, publishedAtCol, periodDateCol])];
+      if (!hasUniqueOnPub) {
+        if (entitiesMatchBy && periodDateCol !== publishedAtCol && rRolesNow.roles.eventTime === publishedAtCol) {
+          rightFrame = withOptionalRoles(rightFrame, {
+            ...(byList.length > 0 ? { entityKeys: Object.freeze([...byList]) } : {}),
+            eventTime: publishedAtCol,
+            tieBreakSeq: periodDateCol,
+          });
+        } else {
+          rightFrame = rightFrame.expect(law.unique(...(frontierKeys as [string, ...string[]])), { assume: true });
+        }
+      }
+    }
+
+    const sMaxPeriod = "__macro_va_max_period";
+    const orderKeys =
+      periodDateCol === publishedAtCol
+        ? [asc(publishedAtCol)]
+        : [asc(publishedAtCol), desc(periodDateCol)];
+    const cumScope = {
+      ...(byList.length > 0 ? { by: byList } : {}),
+      orderBy: orderKeys,
+    };
+    rightFrame = rightFrame
+      .assign((r) => ({
+        [sMaxPeriod]: (
+          r[periodDateCol]! as unknown as {
+            max(): { cum(scope: unknown): MacroFloatExpr };
+          }
+        )
+          .max()
+          .cum(cumScope),
+      }))
+      .filter((r) => r[periodDateCol!]!.ge(r[sMaxPeriod]!))
+      .drop(sMaxPeriod);
+  }
+
+  let joined = leftFrame.asofJoin(rightFrame, {
+    ...(byList.length > 0 ? { on: byList } : {}),
+    time: [asOfCol, publishedAtCol],
+    direction: "backward",
+    how,
+    allowExact,
+    tieBreak,
+    ...(asofRecordedAt !== undefined ? { recordedAt: asofRecordedAt as never } : {}),
+    ...(opts.tolerance !== undefined ? { tolerance: opts.tolerance } : {}),
+    ...(opts.suffix !== undefined ? { suffix: opts.suffix } : {}),
+  });
+
+  if (recRightCol !== undefined && vintagePolicy === "allowBackfill") {
+    joined = withOptionalRoles(joined, {
+      assumptions: Object.freeze([
+        "macro.vintageAsOf: vintagePolicy=allowBackfill permits historical backfills with later recordedAt",
+      ]),
+    });
+  }
+
+  return joined.typed<VintageAsOfSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, By, How, RS>>();
+}
+
+export interface VintageAsOfFn {
+  <
+    L extends AnyFrame,
+    R extends AnyFrame,
+    const By extends string = never,
+    const How extends "left" | "inner" = "left",
+    const RS extends string = "_right",
+  >(
+    base: L,
+    macroSeries: R,
+    opts?: VintageAsOfOptions<By, How, RS>,
+  ): Frame<VintageAsOfSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, By, How, RS>>;
+  <
+    R extends AnyFrame,
+    const By extends string = never,
+    const How extends "left" | "inner" = "left",
+    const RS extends string = "_right",
+  >(
+    macroSeries: R,
+    opts?: VintageAsOfOptions<By, How, RS>,
+  ): <S extends Schema>(base: Frame<S>) => Frame<VintageAsOfSchema<S, SchemaOfFrame<R>, By, How, RS>>;
+}
+
 /**
- * Point-in-time alignment of a market/panel frame `base` (ordered by `asOf`, default `"date"`) with a bitemporal
- * macro vintage table `macroSeries` carrying `publishedAt` (default `"published_at"`) and optional `periodDate`
- * (default `"period_date"`).
+ * Point-in-time alignment of a market/panel frame `base` (ordered by `asOf`/`on`, default annotated `eventTime` or `"date"`) with a bitemporal
+ * macro vintage table `macroSeries` carrying `publishedAt` (default annotated `knownAt`/`eventTime` or `"published_at"`) and optional `periodDate`
+ * (default `"period_date"`). Supports both direct `macro.vintageAsOf(base, macroSeries, opts?)` and curried `base.pipe(macro.vintageAsOf(macroSeries, opts?))` (decision 0190).
  *
  * When `latestPeriod` is enabled (default `true` whenever `periodDate` is active), filters `macroSeries` to its
  * causal monotone reference-period frontier (`periodDate >= cumMax(periodDate)` ordered by `publishedAt` ASC,
@@ -681,268 +1010,32 @@ function nullFloat(): MacroFloatExpr {
  * Pass `strictBefore: true` on daily `Date` panels to require `publishedAt < asOf` (`allowExact: false`) and
  * eliminate same-day intraday release lookahead. Guarantees zero revision lookahead and passes `checkCausal()`.
  */
-export const vintageAsOf: <
-  L extends AnyFrame,
-  R extends AnyFrame,
-  const By extends string = never,
-  const How extends "left" | "inner" = "left",
-  const RS extends string = "_right",
->(
-  base: L,
-  macroSeries: R,
-  opts?: VintageAsOfOptions<By, How, RS>,
-) => Frame<VintageAsOfSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, By, How, RS>> = /* @__PURE__ */ takes(
+export const vintageAsOf: VintageAsOfFn = /* @__PURE__ */ takes(
   "macro.vintageAsOf",
-  "3 asOf publishedAt periodDate latestPeriod recordedAt recordedAsOf vintagePolicy by tolerance allowExact strictBefore how tieBreak suffix",
-  <
-    L extends AnyFrame,
-    R extends AnyFrame,
-    const By extends string = never,
-    const How extends "left" | "inner" = "left",
-    const RS extends string = "_right",
-  >(
-    base: L,
-    macroSeries: R,
-    opts: VintageAsOfOptions<By, How, RS> = {},
-  ): Frame<VintageAsOfSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, By, How, RS>> => {
-    requireFrame(base, "macro.vintageAsOf", "base");
-    requireFrame(macroSeries, "macro.vintageAsOf", "macroSeries");
-    const asOfCol = ident(opts.asOf ?? "date");
-    const publishedAtCol = ident(opts.publishedAt ?? "published_at");
-    const byList = byListOf(opts.by);
-    const how = opts.how ?? "left";
-    if (how !== "left" && how !== "inner") {
-      fail("E-TYPE", `macro.vintageAsOf({ how }) must be "left" or "inner", got ${JSON.stringify(how)}.`);
+  `3 ${VINTAGE_ASOF_KEYS.join(" ")}`,
+  ((...args: unknown[]): unknown => {
+    if (args.length === 0) {
+      requireFrame(undefined, "macro.vintageAsOf", "base");
     }
-    if (opts.allowExact !== undefined && typeof opts.allowExact !== "boolean") {
-      fail("E-TYPE", `macro.vintageAsOf({ allowExact }) must be a boolean, got ${String(opts.allowExact)}.`);
+    if (args.length === 1) {
+      requireFrame(args[0], "macro.vintageAsOf", "macroSeries");
+      return (base: AnyFrame) => buildVintageAsOf(base, args[0] as AnyFrame, {});
     }
-    const strictBefore = opts.strictBefore ?? false;
-    if (typeof strictBefore !== "boolean") {
-      fail("E-TYPE", `macro.vintageAsOf({ strictBefore }) must be a boolean, got ${String(strictBefore)}.`);
-    }
-    if (strictBefore && opts.allowExact === true) {
-      fail("E-TYPE", "macro.vintageAsOf() cannot combine strictBefore: true with allowExact: true.");
-    }
-    const allowExact = strictBefore ? false : (opts.allowExact ?? true);
-
-    if (opts.vintagePolicy !== undefined && opts.vintagePolicy !== "strict" && opts.vintagePolicy !== "allowBackfill") {
-      fail("E-TYPE", `macro.vintageAsOf({ vintagePolicy }) must be "strict" or "allowBackfill", got ${JSON.stringify(opts.vintagePolicy)}.`);
-    }
-    const vintagePolicy = opts.vintagePolicy ?? "strict";
-
-    if (opts.latestPeriod !== undefined && typeof opts.latestPeriod !== "boolean") {
-      fail("E-TYPE", `macro.vintageAsOf({ latestPeriod }) must be a boolean, got ${String(opts.latestPeriod)}.`);
-    }
-    const periodDateCol =
-      opts.periodDate === null
-        ? null
-        : opts.periodDate !== undefined
-          ? ident(opts.periodDate)
-          : opts.tieBreak !== undefined && opts.latestPeriod !== true
-            ? null
-            : ident("period_date");
-    if (opts.latestPeriod === true && periodDateCol === null) {
-      fail("E-TYPE", "macro.vintageAsOf({ latestPeriod: true }) requires a periodDate column (cannot combine with periodDate: null).");
-    }
-    const useLatestPeriod = opts.latestPeriod ?? (periodDateCol !== null);
-
-    const tieBreak =
-      opts.tieBreak !== undefined
-        ? opts.tieBreak === "unique"
-          ? "unique"
-          : Array.isArray(opts.tieBreak)
-            ? opts.tieBreak.map(ident)
-            : ident(opts.tieBreak as string)
-        : opts.periodDate === null
-          ? "unique"
-          : ident(opts.periodDate ?? "period_date");
-
-    requireCol(base, asOfCol, { caller: "macro.vintageAsOf", label: "asOf" });
-    requireCol(macroSeries, publishedAtCol, { caller: "macro.vintageAsOf", label: "publishedAt" });
-    for (const c of byList) {
-      requireCol(base, c, { caller: "macro.vintageAsOf", label: "by" });
-      requireCol(macroSeries, c, { caller: "macro.vintageAsOf", label: "by" });
-    }
-    if (periodDateCol !== null) {
-      requireCol(macroSeries, periodDateCol, { caller: "macro.vintageAsOf", label: "periodDate" });
-    }
-    if (tieBreak !== "unique") {
-      const tbList = Array.isArray(tieBreak) ? tieBreak : [tieBreak];
-      const tbLabel = opts.tieBreak !== undefined ? "tieBreak" : "periodDate";
-      for (const c of tbList) requireCol(macroSeries, c, { caller: "macro.vintageAsOf", label: tbLabel });
-    }
-
-    let leftFrame = base.untyped();
-    const leftRoles = safeRoles(leftFrame);
-    if (leftRoles !== undefined) {
-      const leftHasAnnotatedTime =
-        (leftRoles.roles.eventTime !== undefined && !leftRoles.inferred.includes("eventTime")) ||
-        (leftRoles.roles.knownAt !== undefined && !leftRoles.inferred.includes("knownAt"));
-      if (!leftHasAnnotatedTime || leftRoles.roles.eventTime === asOfCol) {
-        leftFrame = withOptionalRoles(leftFrame, { eventTime: asOfCol }).untyped();
+    if (args.length === 2) {
+      if (isFrameLike(args[1])) {
+        return buildVintageAsOf(args[0] as AnyFrame, args[1], {});
       }
-    }
-
-    let rightFrame = macroSeries.untyped();
-    const rightRoles = safeRoles(rightFrame);
-    const rightAnnotatedRec =
-      rightRoles?.roles.recordedAt !== undefined && !rightRoles.inferred.includes("recordedAt")
-        ? rightRoles.roles.recordedAt.column
-        : undefined;
-    const recRightCol =
-      opts.recordedAt !== undefined
-        ? ident(opts.recordedAt)
-        : rightAnnotatedRec;
-    if (opts.recordedAt !== undefined) {
-      requireCol(macroSeries, recRightCol!, { caller: "macro.vintageAsOf", label: "recordedAt" });
-    }
-    if (opts.recordedAsOf !== undefined && recRightCol === undefined) {
-      fail("E-TYPE", "macro.vintageAsOf({ recordedAsOf }) requires a recordedAt column on macroSeries (via option or annotated recordedAt role).");
-    }
-
-    if (rightRoles !== undefined) {
-      const rightHasAnnotatedKnownAt =
-        rightRoles.roles.knownAt !== undefined && !rightRoles.inferred.includes("knownAt");
-      const needRecRole = recRightCol !== undefined && rightAnnotatedRec !== recRightCol;
-      if (!rightHasAnnotatedKnownAt || needRecRole) {
-        rightFrame = withOptionalRoles(rightFrame, {
-          ...(!rightHasAnnotatedKnownAt
-            ? {
-                knownAt: Object.freeze({ column: publishedAtCol }),
-                ...(rightRoles.roles.eventTime === undefined || rightRoles.inferred.includes("eventTime")
-                  ? { eventTime: publishedAtCol }
-                  : {}),
-                assumptions: Object.freeze([
-                  "macro.vintageAsOf: auto-annotated knownAt on unannotated macroSeries table",
-                ]),
-              }
-            : {}),
-          ...(needRecRole ? { recordedAt: Object.freeze({ column: recRightCol! }) } : {}),
-        }).untyped();
+      if (args[1] === undefined || isPlainRecord(args[1])) {
+        requireFrame(args[0], "macro.vintageAsOf", "macroSeries");
+        const opts = given(args[1], "macro.vintageAsOf", ...VINTAGE_ASOF_KEYS) as VintageAsOfOptions;
+        parseVintageAsOfOptions(opts);
+        return (base: AnyFrame) => buildVintageAsOf(base, args[0] as AnyFrame, opts);
       }
+      requireFrame(args[1], "macro.vintageAsOf", "macroSeries");
     }
-
-    let asofRecordedAt:
-      | { readonly left: string; readonly right: string; readonly allowExact: boolean }
-      | { readonly right: string; readonly cutoff: unknown; readonly allowExact: boolean }
-      | undefined;
-    let staticRecCutoff: unknown;
-
-    if (recRightCol !== undefined && vintagePolicy === "strict") {
-      if (opts.recordedAsOf !== undefined) {
-        if (typeof opts.recordedAsOf === "string") {
-          const recLeftCol = ident(opts.recordedAsOf);
-          requireCol(base, recLeftCol, { caller: "macro.vintageAsOf", label: "recordedAsOf" });
-          const leftAnnotatedRec =
-            leftRoles?.roles.recordedAt !== undefined && !leftRoles.inferred.includes("recordedAt")
-              ? leftRoles.roles.recordedAt.column
-              : undefined;
-          if (leftAnnotatedRec === undefined) {
-            leftFrame = withOptionalRoles(leftFrame, { recordedAt: Object.freeze({ column: recLeftCol }) }).untyped();
-          }
-          asofRecordedAt = { left: recLeftCol, right: recRightCol, allowExact };
-        } else {
-          staticRecCutoff = opts.recordedAsOf;
-          asofRecordedAt = { right: recRightCol, cutoff: opts.recordedAsOf, allowExact };
-        }
-      } else if (opts.recordedAt !== undefined || leftRoles?.roles.recordedAt !== undefined) {
-        const recLeftCol =
-          leftRoles?.roles.recordedAt !== undefined && !leftRoles.inferred.includes("recordedAt")
-            ? leftRoles.roles.recordedAt.column
-            : asOfCol;
-        asofRecordedAt = { left: recLeftCol, right: recRightCol, allowExact };
-      }
-    }
-
-    if (useLatestPeriod && periodDateCol !== null) {
-      // When a static recordedAsOf cutoff is active, filter rightFrame before computing the latestPeriod frontier
-      // so post-cutoff backfilled vintages cannot distort cumMax(periodDate).
-      if (staticRecCutoff !== undefined && recRightCol !== undefined) {
-        rightFrame = rightFrame
-          .filter((r) =>
-            allowExact
-              ? r[recRightCol]!.le(staticRecCutoff as never)
-              : r[recRightCol]!.lt(staticRecCutoff as never),
-          )
-          .untyped();
-      }
-      const rRolesNow = safeRoles(rightFrame);
-      if (rRolesNow !== undefined) {
-        const existingEntities = rRolesNow.roles.entityKeys;
-        const entitiesMatchBy =
-          existingEntities === undefined || existingEntities.every((k) => byList.includes(k));
-        const hasUniqueOnPub =
-          rRolesNow.roles.uniqueOrder === true &&
-          rRolesNow.roles.eventTime === publishedAtCol &&
-          entitiesMatchBy;
-        const frontierKeys = [...new Set([...byList, publishedAtCol, periodDateCol])];
-        if (!hasUniqueOnPub) {
-          if (entitiesMatchBy && periodDateCol !== publishedAtCol && rRolesNow.roles.eventTime === publishedAtCol) {
-            rightFrame = withOptionalRoles(rightFrame, {
-              ...(byList.length > 0 ? { entityKeys: Object.freeze([...byList]) } : {}),
-              eventTime: publishedAtCol,
-              tieBreakSeq: periodDateCol,
-            }).untyped();
-          } else {
-            rightFrame = rightFrame
-              .expect(law.unique(...(frontierKeys as [string, ...string[]])), { assume: true })
-              .untyped();
-          }
-        }
-      }
-
-      const sMaxPeriod = "__macro_va_max_period";
-      const orderKeys =
-        periodDateCol === publishedAtCol
-          ? [asc(publishedAtCol)]
-          : [asc(publishedAtCol), desc(periodDateCol)];
-      const cumScope = {
-        ...(byList.length > 0 ? { by: byList } : {}),
-        orderBy: orderKeys,
-      };
-      rightFrame = rightFrame
-        .assign((r) => ({
-          [sMaxPeriod]: (
-            r[periodDateCol]! as unknown as {
-              max(): { cum(scope: unknown): MacroFloatExpr };
-            }
-          )
-            .max()
-            .cum(cumScope),
-        }))
-        .untyped()
-        .filter((r) => r[periodDateCol!]!.ge(r[sMaxPeriod]! as never))
-        .untyped()
-        .drop(sMaxPeriod as never)
-        .untyped();
-    }
-
-    let joined = leftFrame
-      .asofJoin(rightFrame, {
-        ...(byList.length > 0 ? { on: byList as never } : {}),
-        time: [asOfCol, publishedAtCol] as never,
-        direction: "backward",
-        how,
-        allowExact,
-        tieBreak: tieBreak as never,
-        ...(asofRecordedAt !== undefined ? { recordedAt: asofRecordedAt as never } : {}),
-        ...(opts.tolerance !== undefined ? { tolerance: opts.tolerance } : {}),
-        ...(opts.suffix !== undefined ? { suffix: opts.suffix } : {}),
-      })
-      .untyped();
-
-    if (recRightCol !== undefined && vintagePolicy === "allowBackfill") {
-      joined = withOptionalRoles(joined, {
-        assumptions: Object.freeze([
-          "macro.vintageAsOf: vintagePolicy=allowBackfill permits historical backfills with later recordedAt",
-        ]),
-      }).untyped();
-    }
-
-    return joined.typed<VintageAsOfSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, By, How, RS>>();
-  },
-);
+    return buildVintageAsOf(args[0] as AnyFrame, args[1] as AnyFrame, (args[2] ?? {}) as VintageAsOfOptions);
+  }) as (...args: never[]) => unknown,
+) as unknown as VintageAsOfFn;
 
 /**
  * Role preset for FRED/ALFRED-style bitemporal vintage tables: sets `eventTime` and `knownAt` to `publishedAt`
@@ -1098,13 +1191,14 @@ export const periodEndSnapshot: <
   opts?: PeriodEndSnapshotOptions<S, As>,
 ) => FrameFn<S, PeriodEndSnapshotSchema<S, As>> = /* @__PURE__ */ takes(
   "macro.periodEndSnapshot",
-  "1 time period mode by tz as tieBreak",
+  "1 on time period mode by tz as tieBreak",
   <
     S extends Schema = DynamicSchema,
     const As extends string = "period_end",
   >(
     opts: PeriodEndSnapshotOptions<S, As> = {},
   ): FrameFn<S, PeriodEndSnapshotSchema<S, As>> => {
+    const explicitTime = resolveTimeAlias(opts.on as string | undefined, opts.time as string | undefined, "macro.periodEndSnapshot", "time");
     const period = opts.period ?? "month";
     if (period !== "month" && period !== "quarter") {
       fail("E-TYPE", `macro.periodEndSnapshot({ period }) must be "month" or "quarter", got ${JSON.stringify(period)}.`);
@@ -1115,48 +1209,42 @@ export const periodEndSnapshot: <
     }
     const tz = requireTz(opts.tz, "macro.periodEndSnapshot");
     const outCol = ident(opts.as ?? "period_end");
-    const byList = byListOf(opts.by);
+    if (opts.by !== undefined) byListOf(opts.by);
     const tieBreakList = byListOf(opts.tieBreak);
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "macro.periodEndSnapshot");
-      const timeCol = resolveTimeCol(frame, opts.time as string | undefined, "date");
+      const timeCol = resolveTimeCol(frame, explicitTime, "date");
       const timeRt = requireTemporalCol(frame, timeCol, "macro.periodEndSnapshot", "time");
+      const byList = resolveByRole(frame, opts.by as string | readonly string[] | undefined, [outCol]);
       for (const c of byList) requireCol(frame, c, { caller: "macro.periodEndSnapshot", label: "by" });
       for (const c of tieBreakList) requireCol(frame, c, { caller: "macro.periodEndSnapshot", label: "tieBreak" });
 
-      let cur = frame
-        .untyped()
-        .filter((r) => r[timeCol]!.notNull())
-        .untyped();
+      let cur = frame.untyped().filter((r) => r[timeCol]!.notNull());
 
       if (mode === "exact") {
         cur = cur
           .filter((r) => isPeriodEndExpr(r[timeCol]!, period, timeRt, tz))
-          .untyped()
           .assign((r) => ({
             [outCol]: periodEndDateExpr(r[timeCol]!, period, timeRt, tz),
-          }))
-          .untyped();
+          }));
         const sortCols = [...byList, outCol, ...(timeCol !== outCol ? [timeCol] : [])].map((c) => asc(c));
         return sortBySpecs(cur, sortCols).typed<PeriodEndSnapshotSchema<S, As>>();
       }
 
-      const withPeriod = cur
-        .assign((r) => ({
-          [outCol]: periodEndDateExpr(r[timeCol]!, period, timeRt, tz),
-        }))
-        .untyped();
+      const withPeriod = cur.assign((r) => ({
+        [outCol]: periodEndDateExpr(r[timeCol]!, period, timeRt, tz),
+      }));
 
       const keyCols = [...byList.filter((c) => c !== outCol), outCol];
       const orderCols = [asc(timeCol), ...tieBreakList.filter((c) => c !== timeCol).map((c) => asc(c))];
-      const picked = withPeriod.latestBy({ key: keyCols as never, orderBy: orderCols as never }).untyped();
+      const picked = withPeriod.latestBy({ key: keyCols, orderBy: orderCols });
 
       const roled = withOptionalRoles(picked, {
         eventTime: outCol,
         ...(byList.length > 0 ? { entityKeys: Object.freeze([...byList]) } : {}),
         uniqueKeys: true as const,
-      }).untyped();
+      });
 
       return sortBySpecs(roled, keyCols.map((c) => asc(c))).typed<PeriodEndSnapshotSchema<S, As>>();
     }) as FrameFn<S, PeriodEndSnapshotSchema<S, As>>;
@@ -1226,7 +1314,7 @@ export const macroSurprise: <
       if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "macro.macroSurprise", label: "on" });
       const u = frame.untyped();
       const baseScope = {
-        ...(byList.length > 0 ? { by: byList } : {}),
+        ...byScopeOf(opts.by as string | readonly string[] | undefined),
         ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
       };
       const rollOpts = {
@@ -1237,25 +1325,21 @@ export const macroSurprise: <
 
       let withSurprise: Frame<DynamicSchema>;
       if (expectedCol !== undefined) {
-        withSurprise = u
-          .assign((r) => {
-            const act = r[actualCol]!.cast(t.Float64).nanToNull();
-            const exp = r[expectedCol]!.cast(t.Float64).nanToNull();
-            return {
-              [surpriseCol]: act.sub(exp),
-            };
-          })
-          .untyped();
+        withSurprise = u.assign((r) => {
+          const act = r[actualCol]!.cast(t.Float64).nanToNull();
+          const exp = r[expectedCol]!.cast(t.Float64).nanToNull();
+          return {
+            [surpriseCol]: act.sub(exp),
+          };
+        });
       } else {
         withSurprise = u
           .assign((r) => ({
             [sLag]: r[actualCol]!.cast(t.Float64).nanToNull().shift(1, baseScope as never),
           }))
-          .untyped()
           .assign((r) => ({
             [sExp]: r[sLag]!.cast(t.Float64).mean().roll({ rows, ...baseScope, minPeriods: 1 } as never),
           }))
-          .untyped()
           .assign((r) => {
             const act = r[actualCol]!.cast(t.Float64).nanToNull();
             const exp = r[sExp]!.cast(t.Float64);
@@ -1263,9 +1347,7 @@ export const macroSurprise: <
               [surpriseCol]: when([[act.notNull().and(exp.notNull()), act.sub(exp)]], null),
             };
           })
-          .untyped()
-          .drop(sLag as never, sExp as never)
-          .untyped();
+          .drop(sLag, sExp);
       }
 
       const out = withSurprise
@@ -1273,7 +1355,6 @@ export const macroSurprise: <
           [sMean]: r[surpriseCol]!.cast(t.Float64).mean().roll(rollOpts as never),
           [sStd]: r[surpriseCol]!.cast(t.Float64).std({ ddof }).roll(rollOpts as never),
         }))
-        .untyped()
         .assign((r) => {
           const surp = r[surpriseCol]!.cast(t.Float64);
           const mean = r[sMean]!.cast(t.Float64);
@@ -1283,9 +1364,7 @@ export const macroSurprise: <
             [zCol]: when([[ok, surp.sub(mean).div(std)]], null),
           };
         })
-        .untyped()
-        .drop(sMean as never, sStd as never)
-        .untyped();
+        .drop(sMean, sStd);
 
       return withOptionalRoles(out, {
         measures: Object.freeze([
@@ -1365,7 +1444,7 @@ export const regimeAttribution: <
     }
     const regimeCol = ident(opts.regime);
     const retCol = ident(opts.returns);
-    const byList = byListOf(opts.by).filter((c) => c !== regimeCol);
+    if (opts.by !== undefined) byListOf(opts.by);
     const annualize = opts.annualize ?? 252;
     if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
       fail("E-TYPE", `macro.regimeAttribution({ annualize }) must be a positive finite number, got ${String(annualize)}.`);
@@ -1393,7 +1472,6 @@ export const regimeAttribution: <
     const sharpeCol = ident(`${prefix}sharpe`);
 
     const sqrtAnn = Math.sqrt(annualize);
-    const groupKeys = [regimeCol, ...byList];
 
     const sMean = "__macro_ra_mean";
     const sStd = "__macro_ra_std";
@@ -1405,13 +1483,15 @@ export const regimeAttribution: <
       requireFrame(frame, "macro.regimeAttribution");
       requireCol(frame, regimeCol, { caller: "macro.regimeAttribution", label: "regime" });
       requireCol(frame, retCol, { numeric: true, caller: "macro.regimeAttribution", label: "returns" });
+      const byList = resolveByRole(frame, opts.by as string | readonly string[] | undefined, [regimeCol]);
       for (const c of byList) requireCol(frame, c, { caller: "macro.regimeAttribution", label: "by" });
+      const groupKeys = [regimeCol, ...byList];
       let u = frame.untyped();
       if (dropNull) {
-        u = u.filter((r) => r[regimeCol]!.notNull().and(r[retCol]!.notNull())).untyped();
+        u = u.filter((r) => r[regimeCol]!.notNull().and(r[retCol]!.notNull()));
       }
       const out = u
-        .groupBy(groupKeys as never)
+        .groupBy(groupKeys)
         .agg((r) => {
           const ret = r[retCol]!.cast(t.Float64);
           const pos = when(
@@ -1434,7 +1514,6 @@ export const regimeAttribution: <
             [sBadLog]: badGross.sum(),
           };
         })
-        .untyped()
         .assign((r) => {
           const obs = r[obsCol]!.cast(t.Float64);
           const mean = r[sMean]!.cast(t.Float64);
@@ -1463,9 +1542,7 @@ export const regimeAttribution: <
             [sharpeCol]: when([[hasMin.and(sharpeBase), excess.div(std).mul(sqrtAnn)]], null),
           };
         })
-        .untyped()
-        .drop(sMean as never, sStd as never, sHit as never, sLogMean as never, sBadLog as never)
-        .untyped();
+        .drop(sMean, sStd, sHit, sLogMean, sBadLog);
 
       return withOptionalRoles(out, {
         measures: Object.freeze([
@@ -1607,7 +1684,7 @@ export const maturityWall: <
     const bucketCol = ident(opts.bucket);
     const principalCol = ident(opts.principal);
     const couponCol = ident(opts.coupon);
-    const byList = byListOf(opts.by).filter((c) => c !== bucketCol);
+    if (opts.by !== undefined) byListOf(opts.by);
 
     const hasRefi = opts.refiRate !== undefined;
     const refiConst = typeof opts.refiRate === "number" ? opts.refiRate : undefined;
@@ -1628,71 +1705,62 @@ export const maturityWall: <
       requireCol(frame, bucketCol, { caller: "macro.maturityWall", label: "bucket" });
       requireCol(frame, principalCol, { numeric: true, caller: "macro.maturityWall", label: "principal" });
       requireCol(frame, couponCol, { numeric: true, caller: "macro.maturityWall", label: "coupon" });
+      const byList = resolveByRole(frame, opts.by as string | readonly string[] | undefined, [bucketCol]);
       for (const c of byList) requireCol(frame, c, { caller: "macro.maturityWall", label: "by" });
       if (refiCol !== undefined) requireCol(frame, refiCol, { numeric: true, caller: "macro.maturityWall", label: "refiRate" });
 
       const u = frame.untyped();
       const groupKeys = [...byList, bucketCol];
-      const bucketed = u
-        .groupBy(groupKeys as never)
-        .agg((r) => {
-          const p = r[principalCol]!;
-          const pf = p.cast(t.Float64);
-          const c = r[couponCol]!.cast(t.Float64);
-          return {
-            maturing_principal: p.sum(),
-            [sPcSum]: pf.mul(c).sum(),
-            ...(refiCol !== undefined ? { [sRefiPc]: pf.mul(r[refiCol]!.cast(t.Float64)).sum() } : {}),
-          };
-        })
-        .untyped();
+      const bucketed = u.groupBy(groupKeys).agg((r) => {
+        const p = r[principalCol]!;
+        const pf = p.cast(t.Float64);
+        const c = r[couponCol]!.cast(t.Float64);
+        return {
+          maturing_principal: p.sum(),
+          [sPcSum]: pf.mul(c).sum(),
+          ...(refiCol !== undefined ? { [sRefiPc]: pf.mul(r[refiCol]!.cast(t.Float64)).sum() } : {}),
+        };
+      });
 
-      const withTotals = bucketed
-        .assign((r) => ({
-          [sTotal]:
-            byList.length > 0
-              ? r["maturing_principal"]!.cast(t.Float64).sum().over({ by: byList as never })
-              : r["maturing_principal"]!.cast(t.Float64).sum().over(),
-        }))
-        .untyped();
+      const withTotals = bucketed.assign((r) => ({
+        [sTotal]:
+          byList.length > 0
+            ? r["maturing_principal"]!.cast(t.Float64).sum().over({ by: byList })
+            : r["maturing_principal"]!.cast(t.Float64).sum().over(),
+      }));
 
       const withMetrics = hasRefi
-        ? withTotals
-            .assign((r) => {
-              const mp = r["maturing_principal"]!.cast(t.Float64);
-              const tot = r[sTotal]!.cast(t.Float64);
-              const pc = r[sPcSum]!.cast(t.Float64);
-              const wac = when([[mp.gt(0), pc.div(mp)]], null);
-              const share = when([[tot.gt(0), mp.div(tot)]], null);
-              const refi =
-                refiConst !== undefined
-                  ? (lit(refiConst, t.Float64) as unknown as MacroFloatExpr)
-                  : (when([[mp.gt(0), r[sRefiPc]!.cast(t.Float64).div(mp)]], null) as unknown as MacroFloatExpr);
-              const shock = when([[mp.gt(0).and(wac.notNull()).and(refi.notNull()), mp.mul(refi.sub(wac))]], null);
-              return {
-                share_of_total: share,
-                weighted_avg_coupon: wac,
-                rate_reset_shock: shock,
-              };
-            })
-            .untyped()
-        : withTotals
-            .assign((r) => {
-              const mp = r["maturing_principal"]!.cast(t.Float64);
-              const tot = r[sTotal]!.cast(t.Float64);
-              const pc = r[sPcSum]!.cast(t.Float64);
-              return {
-                share_of_total: when([[tot.gt(0), mp.div(tot)]], null),
-                weighted_avg_coupon: when([[mp.gt(0), pc.div(mp)]], null),
-              };
-            })
-            .untyped();
+        ? withTotals.assign((r) => {
+            const mp = r["maturing_principal"]!.cast(t.Float64);
+            const tot = r[sTotal]!.cast(t.Float64);
+            const pc = r[sPcSum]!.cast(t.Float64);
+            const wac = when([[mp.gt(0), pc.div(mp)]], null);
+            const share = when([[tot.gt(0), mp.div(tot)]], null);
+            const refi =
+              refiConst !== undefined
+                ? (lit(refiConst, t.Float64) as unknown as MacroFloatExpr)
+                : (when([[mp.gt(0), r[sRefiPc]!.cast(t.Float64).div(mp)]], null) as unknown as MacroFloatExpr);
+            const shock = when([[mp.gt(0).and(wac.notNull()).and(refi.notNull()), mp.mul(refi.sub(wac))]], null);
+            return {
+              share_of_total: share,
+              weighted_avg_coupon: wac,
+              rate_reset_shock: shock,
+            };
+          })
+        : withTotals.assign((r) => {
+            const mp = r["maturing_principal"]!.cast(t.Float64);
+            const tot = r[sTotal]!.cast(t.Float64);
+            const pc = r[sPcSum]!.cast(t.Float64);
+            return {
+              share_of_total: when([[tot.gt(0), mp.div(tot)]], null),
+              weighted_avg_coupon: when([[mp.gt(0), pc.div(mp)]], null),
+            };
+          });
 
-      const out = (
+      const out =
         refiCol !== undefined
-          ? withMetrics.drop(sPcSum as never, sTotal as never, sRefiPc as never)
-          : withMetrics.drop(sPcSum as never, sTotal as never)
-      ).untyped();
+          ? withMetrics.drop(sPcSum, sTotal, sRefiPc)
+          : withMetrics.drop(sPcSum, sTotal);
 
       const wallMeasures: (readonly [string, Measure])[] = [
         Object.freeze(["maturing_principal", additiveRole()] as const),
@@ -2016,7 +2084,7 @@ export const convertCurrency: <
   >
 > = /* @__PURE__ */ takes(
   "macro.convertCurrency",
-  "3 value baseCurrency currency fxCurrency asOf time spot forward carryRate localReturn by direction tolerance allowExact tieBreak as fxCol prefix",
+  "3 value baseCurrency currency fxCurrency on asOf time spot forward carryRate localReturn by direction tolerance allowExact tieBreak as fxCol prefix",
   <
     L extends AnyFrame,
     R extends AnyFrame,
@@ -2052,8 +2120,9 @@ export const convertCurrency: <
     const baseCurrency = opts.baseCurrency.trim();
     const currencyCol = ident(opts.currency ?? "currency");
     const fxCurrencyCol = ident(opts.fxCurrency ?? currencyCol);
-    const asOfCol = ident(opts.asOf ?? "date");
-    const fxTimeCol = ident(opts.time ?? opts.asOf ?? "date");
+    const explicitAsOf = resolveTimeAlias(opts.on, opts.asOf, "macro.convertCurrency", "asOf");
+    const asOfCol = resolveTimeCol(base, explicitAsOf, "date");
+    const fxTimeCol = resolveTimeCol(fxRates, opts.time, explicitAsOf ?? "date");
     const spotCol = ident(opts.spot ?? "spot");
     const forwardCol = opts.forward !== undefined ? ident(opts.forward) : undefined;
     const carryCol = opts.carryRate !== undefined ? ident(opts.carryRate) : undefined;
@@ -2127,7 +2196,7 @@ export const convertCurrency: <
         (baseRolesInfo.roles.eventTime !== undefined && !baseRolesInfo.inferred.includes("eventTime")) ||
         (baseRolesInfo.roles.knownAt !== undefined && !baseRolesInfo.inferred.includes("knownAt"));
       if (!leftHasAnnotatedTime || baseRolesInfo.roles.eventTime === asOfCol) {
-        leftFrame = withOptionalRoles(leftFrame, { eventTime: asOfCol }).untyped();
+        leftFrame = withOptionalRoles(leftFrame, { eventTime: asOfCol });
       }
     }
 
@@ -2152,19 +2221,16 @@ export const convertCurrency: <
       const uniqueKeys = [...new Set([fxCurrencyCol, fxTimeCol, ...tbCols])];
       rightFrame = rightFrame
         .expect(law.unique(...(uniqueKeys as [string, ...string[]])), { assume: true })
-        .untyped()
         .assign((r) => ({
           [sFxPrev]: r[spotCol]!.cast(t.Float64).nanToNull().shift(1, { by: [fxCurrencyCol], orderBy: fxOrderSpec } as never),
         }))
-        .untyped()
         .assign((r) => {
           const cur = r[spotCol]!.cast(t.Float64).nanToNull();
           const prev = r[sFxPrev]!.cast(t.Float64);
           return {
             [sFxRet]: when([[cur.notNull().and(cur.gt(0)).and(prev.notNull()).and(prev.gt(0)), cur.div(prev).sub(1)]], null),
           };
-        })
-        .untyped();
+        });
     }
 
     const rightAssignCols: string[] = [currencyCol, sFxTime, sFxSpot];
@@ -2175,7 +2241,7 @@ export const convertCurrency: <
     rightFrame = rightFrame
       .assign((r) => {
         const spotExpr = r[spotCol]!.cast(t.Float64).nanToNull();
-        const extra: Record<string, unknown> = {
+        const extra: Record<string, C.RowValue> = {
           ...(fxCurrencyCol !== currencyCol ? { [currencyCol]: r[fxCurrencyCol]! } : {}),
           [sFxTime]: r[fxTimeCol]!,
           [sFxSpot]: spotExpr,
@@ -2191,52 +2257,46 @@ export const convertCurrency: <
         for (let i = 0; i < tbCols.length; i++) {
           extra[tbScratch[i]!] = r[tbCols[i]!]!;
         }
-        return extra as never;
+        return extra;
       })
-      .untyped()
-      .select(...(rightAssignCols as [never, ...never[]]))
-      .untyped();
+      .select(...rightAssignCols);
 
     rightFrame = withOptionalRoles(rightFrame, {
       eventTime: sFxTime,
       entityKeys: Object.freeze([currencyCol]),
       ...(tieBreak === "unique" ? { uniqueOrder: true as const } : {}),
       ...(fxHasKnownAt ? { knownAt: Object.freeze({ column: sFxTime }) } : {}),
-    }).untyped();
+    });
 
     const mappedTieBreak =
       tieBreak === "unique" ? "unique" : tbScratch.length === 1 ? tbScratch[0]! : tbScratch;
 
-    let joined = leftFrame
-      .asofJoin(rightFrame, {
-        on: [currencyCol] as never,
-        time: [asOfCol, sFxTime] as never,
-        direction: "backward",
-        how: "left",
-        allowExact,
-        tieBreak: mappedTieBreak as never,
-        ...(opts.tolerance !== undefined ? { tolerance: opts.tolerance } : {}),
-      })
-      .untyped();
+    let joined = leftFrame.asofJoin(rightFrame, {
+      on: [currencyCol],
+      time: [asOfCol, sFxTime],
+      direction: "backward",
+      how: "left",
+      allowExact,
+      tieBreak: mappedTieBreak,
+      ...(opts.tolerance !== undefined ? { tolerance: opts.tolerance } : {}),
+    });
 
-    joined = joined
-      .assign((r) => {
-        const isBase = r[currencyCol]!.cast(t.String).eq(lit(baseCurrency, t.String));
-        const spotRaw = r[sFxSpot]!.cast(t.Float64).nanToNull();
-        const fxRate = when(
-          [
-            [isBase, lit(1, t.Float64)],
-            [spotRaw.notNull().and(spotRaw.gt(0)), spotRaw],
-          ],
-          null,
-        );
-        const val = r[valueCol]!.cast(t.Float64).nanToNull();
-        return {
-          [fxOutCol]: fxRate,
-          [outCol]: when([[val.notNull().and(fxRate.notNull()), val.mul(fxRate)]], null),
-        };
-      })
-      .untyped();
+    joined = joined.assign((r) => {
+      const isBase = r[currencyCol]!.cast(t.String).eq(lit(baseCurrency, t.String));
+      const spotRaw = r[sFxSpot]!.cast(t.Float64).nanToNull();
+      const fxRate = when(
+        [
+          [isBase, lit(1, t.Float64)],
+          [spotRaw.notNull().and(spotRaw.gt(0)), spotRaw],
+        ],
+        null,
+      );
+      const val = r[valueCol]!.cast(t.Float64).nanToNull();
+      return {
+        [fxOutCol]: fxRate,
+        [outCol]: when([[val.notNull().and(fxRate.notNull()), val.mul(fxRate)]], null),
+      };
+    });
 
     const dropCols: string[] = [sFxTime, sFxSpot, ...tbScratch];
     if (hasCarry) dropCols.push(sFxCarry);
@@ -2254,7 +2314,6 @@ export const convertCurrency: <
           .assign((r) => ({
             [sBaseFxPrev]: r[fxOutCol]!.cast(t.Float64).shift(1, { by: byList, orderBy: [asc(asOfCol)] } as never),
           }))
-          .untyped()
           .assign((r) => {
             const isBase = r[currencyCol]!.cast(t.String).eq(lit(baseCurrency, t.String));
             const curFx = r[fxOutCol]!.cast(t.Float64);
@@ -2274,28 +2333,25 @@ export const convertCurrency: <
             const carry = when([[isBase, lit(0, t.Float64)]], r[sFxCarry]!.cast(t.Float64));
             const hedged = when([[loc.notNull().and(carry.notNull()), loc.add(carry)]], null);
             return { [locOut]: loc, [fxRetOut]: fxRet, [unhedgedOut]: unhedged, [hedgedOut]: hedged };
-          })
-          .untyped();
+          });
         dropCols.push(sBaseFxPrev);
       } else {
-        joined = joined
-          .assign((r) => {
-            const isBase = r[currencyCol]!.cast(t.String).eq(lit(baseCurrency, t.String));
-            const loc = r[localRetCol]!.cast(t.Float64).nanToNull();
-            const fxRet = when([[isBase, lit(0, t.Float64)]], r[sFxRet]!.cast(t.Float64));
-            const unhedged = when([[loc.notNull().and(fxRet.notNull()), loc.add(1).mul(fxRet.add(1)).sub(1)]], null);
-            if (!hasCarry) {
-              return { [locOut]: loc, [fxRetOut]: fxRet, [unhedgedOut]: unhedged };
-            }
-            const carry = when([[isBase, lit(0, t.Float64)]], r[sFxCarry]!.cast(t.Float64));
-            const hedged = when([[loc.notNull().and(carry.notNull()), loc.add(carry)]], null);
-            return { [locOut]: loc, [fxRetOut]: fxRet, [unhedgedOut]: unhedged, [hedgedOut]: hedged };
-          })
-          .untyped();
+        joined = joined.assign((r) => {
+          const isBase = r[currencyCol]!.cast(t.String).eq(lit(baseCurrency, t.String));
+          const loc = r[localRetCol]!.cast(t.Float64).nanToNull();
+          const fxRet = when([[isBase, lit(0, t.Float64)]], r[sFxRet]!.cast(t.Float64));
+          const unhedged = when([[loc.notNull().and(fxRet.notNull()), loc.add(1).mul(fxRet.add(1)).sub(1)]], null);
+          if (!hasCarry) {
+            return { [locOut]: loc, [fxRetOut]: fxRet, [unhedgedOut]: unhedged };
+          }
+          const carry = when([[isBase, lit(0, t.Float64)]], r[sFxCarry]!.cast(t.Float64));
+          const hedged = when([[loc.notNull().and(carry.notNull()), loc.add(carry)]], null);
+          return { [locOut]: loc, [fxRetOut]: fxRet, [unhedgedOut]: unhedged, [hedgedOut]: hedged };
+        });
       }
     }
 
-    return withOptionalRoles(joined.drop(...(dropCols as never[])).untyped(), {
+    return withOptionalRoles(joined.drop(...dropCols), {
       measures: Object.freeze([
         Object.freeze([outCol, transitionedMeasure] as const),
         Object.freeze([fxOutCol, nonAdditiveRole("FX exchange rate cannot be summed or averaged across positions or periods.")] as const),

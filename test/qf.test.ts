@@ -2930,15 +2930,18 @@ test("§5.6 [fixture]: packs/qf validates Frame arguments across direct function
   });
   const badFrames: unknown[] = [undefined, null, 123, "frame", {}, []];
 
-  // 1. Direct Frame-taking functions reject non-Frame args with E-TYPE
+  // 1. Direct Frame-taking functions reject non-Frame args with E-TYPE (decision 0190)
   for (const bad of badFrames) {
     expectTypeErr(() => executionVsMid(bad as never, f), /Frame/);
     expectTypeErr(() => executionVsMid(f, bad as never), /Frame/);
     expectTypeErr(() => stressGrid(bad as never, f), /Frame/);
-    expectTypeErr(() => stressGrid(f, bad as never), /Frame/);
+    if (bad !== undefined && !(typeof bad === "object" && bad !== null && !Array.isArray(bad))) {
+      expectTypeErr(() => stressGrid(f, bad as never), /Frame/);
+    }
+    expectTypeErr(() => stressGrid(f, bad as never, {}), /Frame/);
   }
 
-  // 2. All 15 FrameFn closures (including all-constant solver configs) reject non-Frame args with E-TYPE
+  // 2. All FrameFn closures (including curried stressGrid & all-constant solver configs) reject non-Frame args with E-TYPE
   type ValS = {
     readonly sym: { readonly dtype: any; readonly nullable: false };
     readonly ts: { readonly dtype: any; readonly nullable: false };
@@ -2947,6 +2950,8 @@ test("§5.6 [fixture]: packs/qf validates Frame arguments across direct function
     readonly ask: { readonly dtype: any; readonly nullable: false };
   };
   const frameFns: readonly ((frame: unknown) => unknown)[] = [
+    stressGrid(f) as never,
+    stressGrid(f, {}) as never,
     withBsGreeks({ spot: 100, strike: 100, rate: 0.05, vol: 0.2, time: 1 }) as never,
     solveRoot({ f: (_r, x) => x.sub(2), initial: 1 }) as never,
     impliedVol({ price: 10, spot: 100, strike: 100, rate: 0.05, time: 1 }) as never,
@@ -3863,6 +3868,92 @@ test("§5.6, §5.7, L9, L11, L12 [fixture]: #537 qf.rollingSharpe, rollingSortin
   assert.equal(qf.portfolioExposure, portfolioExposure);
   assert.equal(qf.brinsonAttribution, brinsonAttribution);
   assert.equal(qf.periodReturns, periodReturns);
+});
+
+test("§5.6, L9, L11, L12 [fixture]: (decision 0190, #573) qf curried stressGrid, role defaults (entityKeys/eventTime/by:[]), and uniform on alias", async () => {
+  db.exec(`DROP TABLE IF EXISTS ${DB}.qf573_hold`);
+  db.exec(`DROP TABLE IF EXISTS ${DB}.qf573_scen`);
+  db.exec(`DROP TABLE IF EXISTS ${DB}.qf573_bars`);
+  db.exec(`CREATE TABLE ${DB}.qf573_hold (book String, mv Float64, dv01 Float64, delta Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.qf573_hold VALUES ('RATES', 1000000, 500, 0), ('EQ', 500000, 0, 1.0)`);
+  db.exec(`CREATE TABLE ${DB}.qf573_scen (scenario String, r_bps Float64, eq_pct Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.qf573_scen VALUES ('RiskOff', -50, -0.10), ('Rally', 25, 0.05)`);
+  db.exec(`CREATE TABLE ${DB}.qf573_bars (fund String, dt Date, ret Float64, nav Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.qf573_bars VALUES
+    ('A', '2025-01-02',  0.01, 101.0), ('A', '2025-01-03', -0.02, 98.98), ('A', '2025-01-06', 0.03, 101.95), ('A', '2025-01-07', -0.01, 100.93),
+    ('B', '2025-01-02', -0.03,  97.0), ('B', '2025-01-03',  0.02, 98.94), ('B', '2025-01-06', 0.01,  99.93), ('B', '2025-01-07', -0.04,  95.93)`);
+
+  try {
+    const holdTbl = tableRef(DB, "qf573_hold", { book: t.String, mv: t.Float64, dv01: t.Float64, delta: t.Float64 });
+    const scenTbl = tableRef(DB, "qf573_scen", { scenario: t.String, r_bps: t.Float64, eq_pct: t.Float64 });
+    const barsTbl = tableRef(DB, "qf573_bars", { fund: t.String, dt: t.Date, ret: t.Float64, nav: t.Float64 }).withRoles({
+      entityKeys: ["fund"],
+      eventTime: "dt",
+      uniqueOrder: true,
+    });
+
+    // 1. Curried stressGrid(scenarios, opts?) matches direct stressGrid(holdings, scenarios, opts?) on ClickHouse and LocalFrame
+    const sgOpts = {
+      marketValue: "mv",
+      dv01: "dv01",
+      delta: "delta",
+      rateShockBps: "r_bps",
+      equityShockPct: "eq_pct",
+      by: ["scenario"],
+    } as const;
+    const sgDirect = stressGrid(holdTbl, scenTbl, sgOpts).sortBy("scenario");
+    const sgPiped = holdTbl.pipe(stressGrid(scenTbl, sgOpts)).sortBy("scenario");
+    assert.equal(planHash(sgPiped.toIR()), planHash(sgDirect.toIR()));
+    assert.deepEqual(db.run(sgPiped), db.run(sgDirect));
+
+    // Eager option validation on curried stressGrid
+    assert.throws(
+      () => stressGrid(scenTbl, { bogus: 1 } as never),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+    );
+
+    // LocalFrame parity for curried stressGrid
+    const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+    try {
+      const [hData, sData] = await Promise.all([conn.attach(holdTbl).collect(), conn.attach(scenTbl).collect()]);
+      const locGrid = toLocal(hData)
+        .pipe(stressGrid(toLocal(sData) as never, sgOpts))
+        .sortBy("scenario")
+        .collect();
+      assertQfParity(await conn.attach(sgDirect).collect(), locGrid as unknown as Table, "qf.stressGrid(curried)");
+    } finally {
+      await conn.disconnect();
+    }
+
+    // 2. volTargetWeights defaults both `by` (entityKeys) and `on`/`orderBy` (eventTime)
+    const vtRole = barsTbl.pipe(volTargetWeights({ returns: "ret", rows: 3, minPeriods: 2, targetVol: 0.12 })).sortBy("fund", "dt");
+    const vtExplicit = barsTbl.pipe(volTargetWeights({ returns: "ret", by: "fund", on: "dt", rows: 3, minPeriods: 2, targetVol: 0.12 })).sortBy("fund", "dt");
+    assert.equal(planHash(vtRole.toIR()), planHash(vtExplicit.toIR()));
+    assert.equal(vtRole.checkCausal().ok, true);
+    assert.deepEqual(db.run(vtRole), db.run(vtExplicit));
+
+    // 3. cvar defaults `by` from `entityKeys` and respects explicit `by: []` ungrouped
+    const cvarRoleRows = db.run(barsTbl.pipe(cvar({ returns: "ret", confidence: 0.5 })));
+    assert.equal(cvarRoleRows.length, 2, "cvar defaults by from entityKeys ['fund']");
+    const cvarGlobalRows = db.run(barsTbl.pipe(cvar({ returns: "ret", confidence: 0.5, by: [] })));
+    assert.equal(cvarGlobalRows.length, 1, "cvar explicit by: [] aggregates globally");
+
+    // 4. periodReturns accepts `on` alias, defaults `on` and `by` from roles, respects `by: []`, rejects `on` + `time`
+    const prRole = barsTbl.pipe(periodReturns({ returns: "ret", period: "month" }));
+    const prExplicit = barsTbl.pipe(periodReturns({ time: "dt", returns: "ret", by: "fund", period: "month" }));
+    const prOn = barsTbl.pipe(periodReturns({ on: "dt", returns: "ret", by: "fund", period: "month" }));
+    assert.equal(planHash(prRole.toIR()), planHash(prExplicit.toIR()));
+    assert.equal(planHash(prOn.toIR()), planHash(prExplicit.toIR()));
+    assert.equal(db.run(barsTbl.pipe(periodReturns({ on: "dt", returns: "ret", by: [], period: "month" }))).length, 1);
+    assert.throws(
+      () => barsTbl.pipe(periodReturns({ on: "dt", time: "dt", returns: "ret", period: "month" } as never)),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+    );
+  } finally {
+    db.exec(`DROP TABLE IF EXISTS ${DB}.qf573_hold`);
+    db.exec(`DROP TABLE IF EXISTS ${DB}.qf573_scen`);
+    db.exec(`DROP TABLE IF EXISTS ${DB}.qf573_bars`);
+  }
 });
 
 

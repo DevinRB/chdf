@@ -1472,5 +1472,47 @@ test("§5.6, L9, L11, L12 [fixture]: #537 attribution eliminates self-joins with
   assert.ok(Number(tr.lift) > 0, "winner lift computed cleanly after general nonAdditive role retraction");
 });
 
+test("§5.6, L9, L11, L12 [fixture]: (decision 0190, #573) analytics uniform on alias, mutual exclusion with time, and abTest abs() parity", () => {
+  // 1. Uniform `on` alias matches `time` across eventRoles, funnel, retention, sessionize, and dauMau
+  assert.deepEqual(eventRoles({ on: "ts" }), eventRoles({ time: "ts" }));
+  assert.equal(
+    planHash(retEvents.pipe(funnel({ on: "timestamp", steps: [{ name: "a", match: "signup" }, { name: "b", match: "active" }], window: "1d" })).toIR()),
+    planHash(retEvents.pipe(funnel({ time: "timestamp", steps: [{ name: "a", match: "signup" }, { name: "b", match: "active" }], window: "1d" })).toIR()),
+  );
+  assert.equal(
+    planHash(retEvents.pipe(retention({ on: "timestamp", startEvent: "signup", returnEvent: "active", every: "1d", periods: 3 })).toIR()),
+    planHash(retEvents.pipe(retention({ time: "timestamp", startEvent: "signup", returnEvent: "active", every: "1d", periods: 3 })).toIR()),
+  );
+  assert.equal(
+    planHash(sessEvents.pipe(sessionize({ on: "timestamp", gap: "30m" })).toIR()),
+    planHash(sessEvents.pipe(sessionize({ time: "timestamp", gap: "30m" })).toIR()),
+  );
+  assert.equal(
+    planHash(activeEvents.pipe(dauMau({ on: "timestamp" })).toIR()),
+    planHash(activeEvents.pipe(dauMau({ time: "timestamp" })).toIR()),
+  );
+  assert.deepEqual(
+    db.run(activeEvents.pipe(dauMau({ on: "timestamp" }))),
+    db.run(activeEvents.pipe(dauMau({ time: "timestamp" }))),
+  );
+
+  // 2. Passing both `on` and `time` simultaneously throws E-TYPE
+  for (const call of [
+    () => eventRoles({ on: "timestamp", time: "timestamp" } as never),
+    () => funnel({ on: "timestamp", time: "timestamp", steps: [{ name: "a", match: "x" }, { name: "b", match: "y" }], window: "1h" } as never),
+    () => retention({ on: "timestamp", time: "timestamp", startEvent: "a", returnEvent: "b", every: "1d", periods: 2 } as never),
+    () => sessionize({ on: "timestamp", time: "timestamp", gap: "30m" } as never),
+    () => dauMau({ on: "timestamp", time: "timestamp" } as never),
+  ]) {
+    assert.throws(call, (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  }
+
+  // 3. abTest lowers two-sided p-value with abs(z) cleanly in safe mode and SQL
+  const qProp = abTbl.pipe(abTest({ variant: "variant" }));
+  assert.match(qProp.sql().sql, /\babs\(/i, "abTest must lower |z| via abs()");
+  assert.equal(planHash(loadPlan(canonicalize(qProp.toIR()), { mode: "safe" })), planHash(qProp.toIR()));
+  assert.equal(db.run(qProp).length, 3);
+});
+
 
 

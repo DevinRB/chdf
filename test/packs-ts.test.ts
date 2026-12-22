@@ -28,6 +28,8 @@ import { engine } from "./fixture.ts";
 
 type Exact<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
 const assertType = <_T extends true>(): void => {};
+let sharedDb: ReturnType<typeof engine> | undefined;
+const getDb = (): ReturnType<typeof engine> => (sharedDb ??= engine());
 
 function code(fn: () => unknown): string {
   try {
@@ -126,7 +128,7 @@ test("§5.6, §14 [fixture]: chdf/packs/ts functions derive exact static schemas
   assert.equal(ts.lagFeatures, lagFeatures);
 
   // Live ClickHouse execution + DESCRIBE schema verification across all 6 pack functions!
-  const db = engine();
+  const db = getDb();
   db.exec("CREATE DATABASE IF NOT EXISTS packs_ts");
   db.exec("DROP TABLE IF EXISTS packs_ts.ticks");
   db.exec("CREATE TABLE packs_ts.ticks (sym String, ts DateTime64(3, 'UTC'), seq UInt64, price Float64, qty UInt32) ENGINE = Memory");
@@ -226,5 +228,64 @@ test("§5.6 [fixture]: ts helpers validate Frame arguments (#412), returns kind,
   assert.equal(code(() => ts.zscore({ value: "price", window: "5m", rows: 2 } as never)), "E-TYPE");
   assert.equal(code(() => ts.zscore({ value: "price" } as never)), "E-TYPE");
   assert.equal(code(() => ts.vwap({ price: "price", size: "qty", window: "5m", rows: 2 } as never)), "E-TYPE");
+});
+
+test("§5.6, L9, L12 [fixture]: (decision 0190, #573) ts.ohlcv defaults on from eventTime role and ts helpers accept uniform on alias", () => {
+  const db = getDb();
+  db.exec(`DROP TABLE IF EXISTS ts573_ticks`);
+  db.exec(`CREATE TABLE ts573_ticks (ts DateTime('UTC'), sym String, price Float64, qty UInt32) ENGINE = Memory`);
+  db.exec(`INSERT INTO ts573_ticks VALUES
+    ('2026-01-01 10:00:00', 'A', 100, 10),
+    ('2026-01-01 10:02:00', 'A', 110, 20),
+    ('2026-01-01 10:00:00', 'B', 200,  5),
+    ('2026-01-01 10:02:00', 'B', 210, 15)`);
+
+  try {
+    const ticks = tableRef("default", "ts573_ticks", {
+      ts: t.DateTime("UTC"),
+      sym: t.String,
+      price: t.Float64,
+      qty: t.UInt32,
+    }).withRoles({ entityKeys: ["sym"], eventTime: "ts", uniqueOrder: true });
+
+    // 1. ts.ohlcv omits `on` (defaults to eventTime, matching Frame.resample); explicit `by: "sym"` groups per symbol while omitted `by` aggregates globally
+    const roleBars = ticks.pipe(ts.ohlcv({ every: "5m", price: "price", size: "qty", by: "sym" }));
+    const explicitBars = ticks.pipe(ts.ohlcv({ on: "ts", every: "5m", price: "price", size: "qty", by: "sym" }));
+    assert.equal(planHash(roleBars.toIR()), planHash(explicitBars.toIR()));
+    assert.equal(db.run(roleBars).length, 2);
+    const ungroupedBars = ticks.pipe(ts.ohlcv({ every: "5m", price: "price", orderBy: ["ts", "sym"] }));
+    assert.equal(db.run(ungroupedBars).length, 1);
+
+    // 2. Uniform `on` alias matches `orderBy` across rollingStats, returns, zscore, vwap, and lagFeatures (and omitted by/orderBy defaults from roles)
+    assert.equal(
+      planHash(ticks.pipe(ts.rollingStats({ value: "price", rows: 2, on: "ts", by: "sym" })).toIR()),
+      planHash(ticks.pipe(ts.rollingStats({ value: "price", rows: 2, orderBy: "ts", by: "sym" })).toIR()),
+    );
+    assert.equal(
+      planHash(ticks.pipe(ts.returns({ value: "price", on: "ts", by: "sym" })).toIR()),
+      planHash(ticks.pipe(ts.returns({ value: "price", orderBy: "ts", by: "sym" })).toIR()),
+    );
+    assert.equal(
+      planHash(ticks.pipe(ts.zscore({ value: "price", rows: 2, on: "ts", by: "sym" })).toIR()),
+      planHash(ticks.pipe(ts.zscore({ value: "price", rows: 2, orderBy: "ts", by: "sym" })).toIR()),
+    );
+    assert.equal(
+      planHash(ticks.pipe(ts.vwap({ price: "price", size: "qty", rows: 2, on: "ts", by: "sym" })).toIR()),
+      planHash(ticks.pipe(ts.vwap({ price: "price", size: "qty", rows: 2, orderBy: "ts", by: "sym" })).toIR()),
+    );
+    assert.equal(
+      planHash(ticks.pipe(ts.lagFeatures({ value: "price", lags: [1], on: "ts", by: "sym" })).toIR()),
+      planHash(ticks.pipe(ts.lagFeatures({ value: "price", lags: [1], orderBy: "ts", by: "sym" })).toIR()),
+    );
+
+    // 3. Passing both `on` and `orderBy` throws E-TYPE
+    assert.equal(code(() => ts.rollingStats({ value: "price", rows: 2, on: "ts", orderBy: "ts" } as never)), "E-TYPE");
+    assert.equal(code(() => ts.returns({ value: "price", on: "ts", orderBy: "ts" } as never)), "E-TYPE");
+    assert.equal(code(() => ts.zscore({ value: "price", rows: 2, on: "ts", orderBy: "ts" } as never)), "E-TYPE");
+    assert.equal(code(() => ts.vwap({ price: "price", size: "qty", rows: 2, on: "ts", orderBy: "ts" } as never)), "E-TYPE");
+    assert.equal(code(() => ts.lagFeatures({ value: "price", lags: [1], on: "ts", orderBy: "ts" } as never)), "E-TYPE");
+  } finally {
+    db.exec(`DROP TABLE IF EXISTS ts573_ticks`);
+  }
 });
 

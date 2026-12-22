@@ -1,5 +1,6 @@
 import type {
   Agg,
+  AnyFrame,
   DynamicSchema,
   Frame,
   FrameFn,
@@ -18,7 +19,7 @@ import { fail } from "../../errors.ts";
 import { ascSpec, count as countImpl, literal, when as whenImpl } from "../../expr.ts";
 import { t as tImpl } from "../../types.ts";
 import { requireColOrConst, requireFrame } from "../_cols.ts";
-import { asFloatExpr } from "../_shared.ts";
+import { asFloatExpr, safeRoles } from "../_shared.ts";
 
 // Internal shared utilities and staged bond Newton-Raphson helper for `@chdf/chdf/packs/qf`.
 
@@ -45,7 +46,12 @@ export function colOrConst(r: Readonly<Record<string, unknown>>, spec: string | 
   return asFloatExpr(typeof spec === "number" ? spec : (r[ident(spec)] as QfNumInput), label);
 }
 
-export function orderTimeCol(orderBy: OrderSpec | undefined, on: string | undefined, label: string): string {
+export function orderTimeCol(
+  orderBy: OrderSpec | undefined,
+  on: string | undefined,
+  label: string,
+  frame?: AnyFrame,
+): string {
   if (on !== undefined) return ident(on);
   if (orderBy !== undefined) {
     const first = Array.isArray(orderBy) ? orderBy[0] : orderBy;
@@ -54,7 +60,11 @@ export function orderTimeCol(orderBy: OrderSpec | undefined, on: string | undefi
       return ident((first as { by: string }).by);
     }
   }
-  return fail("E-TYPE", `${label} requires \`on\` or a column-named \`orderBy\` to identify the cross-sectional time column.`);
+  if (frame !== undefined) {
+    const r = safeRoles(frame);
+    if (r?.roles.eventTime !== undefined) return r.roles.eventTime;
+  }
+  return fail("E-TYPE", `${label} requires \`on\`, a column-named \`orderBy\`, or an annotated \`eventTime\` role to identify the cross-sectional time column.`);
 }
 
 /** Pure core Agg guard: returns `expr` when `cond` is true and the result is finite, or SQL `NULL` (never `±Inf`/`NaN`) otherwise. */
@@ -155,78 +165,72 @@ export function solveFixedBondYield<S extends Schema = DynamicSchema, Out extend
     const getHi = (rec: Readonly<Record<string, unknown>>): QfFloatExpr =>
       hiConst !== undefined ? (lit(hiConst, t.Float64) as unknown as QfFloatExpr) : fCol(rec, sHi);
 
-    cur = cur
-      .assign((r) => {
-        const rec = r as unknown as Readonly<Record<string, unknown>>;
-        const P = colOrConst(rec, cfg.price, "price");
-        const c = colOrConst(rec, cfg.couponRate, "couponRate");
-        const T = colOrConst(rec, cfg.maturity, "maturity");
-        const F = cfg.face !== undefined ? colOrConst(rec, cfg.face, "face") : (lit(100, t.Float64) as unknown as QfFloatExpr);
-        const m = cfg.frequency !== undefined ? colOrConst(rec, cfg.frequency, "frequency") : (lit(2, t.Float64) as unknown as QfFloatExpr);
-        const z0 = hasZ0 ? colOrConst(rec, cfg.zeroRate!, "zeroRate") : (lit(0, t.Float64) as unknown as QfFloatExpr);
-        const safeT = when([[T.gt(0), T]], lit(1, t.Float64)) as unknown as QfFloatExpr;
-        const safeF = faceConst !== undefined ? (lit(faceConst > 0 ? faceConst : 100, t.Float64) as unknown as QfFloatExpr) : (when([[F.gt(0), F]], lit(100, t.Float64)) as unknown as QfFloatExpr);
-        const safeM = freqConst !== undefined ? (lit(freqConst > 0 ? freqConst : 2, t.Float64) as unknown as QfFloatExpr) : (when([[m.gt(0), m]], lit(2, t.Float64)) as unknown as QfFloatExpr);
-        const N = safeM.mul(safeT) as unknown as QfFloatExpr;
-        const C = c.mul(safeF).div(safeM) as unknown as QfFloatExpr;
-        const avgPx = safeF.add(P).mul(0.5) as unknown as QfFloatExpr;
-        const ytmApprox = c.mul(safeF).add(safeF.sub(P).div(safeT)).div(avgPx) as unknown as QfFloatExpr;
-        const rawInitR =
-          initRConst !== undefined
-            ? (lit(initRConst, t.Float64) as unknown as QfFloatExpr)
-            : cfg.initial !== undefined
-              ? (hasZ0 ? z0.add(asFloatExpr(cfg.initial, "initial")).div(safeM) : asFloatExpr(cfg.initial, "initial").div(safeM)) as unknown as QfFloatExpr
-              : (when([[T.gt(0).and(avgPx.gt(0)), ytmApprox]], hasZ0 ? z0.add(0.01) : c).div(safeM) as unknown as QfFloatExpr);
-        const okNum = when([[T.gt(0).and(F.gt(0)).and(m.gt(0)), lit(1, t.Float64)]], lit(0, t.Float64));
-        return {
-          ...(faceConst === undefined ? { [sF]: safeF } : {}),
-          ...(freqConst === undefined ? { [sM]: safeM } : {}),
-          [sN]: N,
-          [sC]: C,
-          [sOk]: okNum,
-          [sZeroP]: safeF.mul(c.mul(safeT).add(1)).sub(P),
-          [sZeroDp]: N.mul(C.mul(N.add(1).mul(0.5)).add(safeF)).neg(),
-          ...(priceColName === undefined ? { [sMkt]: P } : {}),
-          ...(hasZ0 && z0Const === undefined ? { [sZ0]: z0 } : {}),
-          ...(!constBounds ? { [sLo]: (hasZ0 ? z0.add(cfg.min) : lit(cfg.min, t.Float64)).div(safeM), [sHi]: (hasZ0 ? z0.add(cfg.max) : lit(cfg.max, t.Float64)).div(safeM) } : {}),
-          [sX]: rawInitR,
-        };
-      })
-      .untyped();
+    cur = cur.assign((r) => {
+      const rec = r as unknown as Readonly<Record<string, unknown>>;
+      const P = colOrConst(rec, cfg.price, "price");
+      const c = colOrConst(rec, cfg.couponRate, "couponRate");
+      const T = colOrConst(rec, cfg.maturity, "maturity");
+      const F = cfg.face !== undefined ? colOrConst(rec, cfg.face, "face") : (lit(100, t.Float64) as unknown as QfFloatExpr);
+      const m = cfg.frequency !== undefined ? colOrConst(rec, cfg.frequency, "frequency") : (lit(2, t.Float64) as unknown as QfFloatExpr);
+      const z0 = hasZ0 ? colOrConst(rec, cfg.zeroRate!, "zeroRate") : (lit(0, t.Float64) as unknown as QfFloatExpr);
+      const safeT = when([[T.gt(0), T]], lit(1, t.Float64)) as unknown as QfFloatExpr;
+      const safeF = faceConst !== undefined ? (lit(faceConst > 0 ? faceConst : 100, t.Float64) as unknown as QfFloatExpr) : (when([[F.gt(0), F]], lit(100, t.Float64)) as unknown as QfFloatExpr);
+      const safeM = freqConst !== undefined ? (lit(freqConst > 0 ? freqConst : 2, t.Float64) as unknown as QfFloatExpr) : (when([[m.gt(0), m]], lit(2, t.Float64)) as unknown as QfFloatExpr);
+      const N = safeM.mul(safeT) as unknown as QfFloatExpr;
+      const C = c.mul(safeF).div(safeM) as unknown as QfFloatExpr;
+      const avgPx = safeF.add(P).mul(0.5) as unknown as QfFloatExpr;
+      const ytmApprox = c.mul(safeF).add(safeF.sub(P).div(safeT)).div(avgPx) as unknown as QfFloatExpr;
+      const rawInitR =
+        initRConst !== undefined
+          ? (lit(initRConst, t.Float64) as unknown as QfFloatExpr)
+          : cfg.initial !== undefined
+            ? (hasZ0 ? z0.add(asFloatExpr(cfg.initial, "initial")).div(safeM) : asFloatExpr(cfg.initial, "initial").div(safeM)) as unknown as QfFloatExpr
+            : (when([[T.gt(0).and(avgPx.gt(0)), ytmApprox]], hasZ0 ? z0.add(0.01) : c).div(safeM) as unknown as QfFloatExpr);
+      const okNum = when([[T.gt(0).and(F.gt(0)).and(m.gt(0)), lit(1, t.Float64)]], lit(0, t.Float64));
+      return {
+        ...(faceConst === undefined ? { [sF]: safeF } : {}),
+        ...(freqConst === undefined ? { [sM]: safeM } : {}),
+        [sN]: N,
+        [sC]: C,
+        [sOk]: okNum,
+        [sZeroP]: safeF.mul(c.mul(safeT).add(1)).sub(P),
+        [sZeroDp]: N.mul(C.mul(N.add(1).mul(0.5)).add(safeF)).neg(),
+        ...(priceColName === undefined ? { [sMkt]: P } : {}),
+        ...(hasZ0 && z0Const === undefined ? { [sZ0]: z0 } : {}),
+        ...(!constBounds ? { [sLo]: (hasZ0 ? z0.add(cfg.min) : lit(cfg.min, t.Float64)).div(safeM), [sHi]: (hasZ0 ? z0.add(cfg.max) : lit(cfg.max, t.Float64)).div(safeM) } : {}),
+        [sX]: rawInitR,
+      };
+    });
 
     if (initRConst === undefined) {
-      cur = cur
-        .assign((r) => {
-          const rec = r as unknown as Readonly<Record<string, unknown>>;
-          const x = fCol(rec, sX);
-          const lo = getLo(rec);
-          const hi = getHi(rec);
-          return {
-            [sX]: when(
-              [
-                [x.lt(lo), lo],
-                [x.gt(hi), hi],
-              ],
-              x,
-            ),
-          };
-        })
-        .untyped();
+      cur = cur.assign((r) => {
+        const rec = r as unknown as Readonly<Record<string, unknown>>;
+        const x = fCol(rec, sX);
+        const lo = getLo(rec);
+        const hi = getHi(rec);
+        return {
+          [sX]: when(
+            [
+              [x.lt(lo), lo],
+              [x.gt(hi), hi],
+            ],
+            x,
+          ),
+        };
+      });
     }
 
     const evalD = (c: Frame<DynamicSchema>): Frame<DynamicSchema> =>
-      c
-        .assign((r) => {
-          const rec = r as unknown as Readonly<Record<string, unknown>>;
-          const perR = fCol(rec, sX);
-          const N = fCol(rec, sN);
-          const v = perR.add(1) as unknown as QfFloatExpr;
-          const safeV = when([[v.gt(1e-12), v]], lit(1, t.Float64)) as unknown as QfFloatExpr;
-          return {
-            [sD]: safeV.pow(N.neg()),
-          };
-        })
-        .untyped();
+      c.assign((r) => {
+        const rec = r as unknown as Readonly<Record<string, unknown>>;
+        const perR = fCol(rec, sX);
+        const N = fCol(rec, sN);
+        const v = perR.add(1) as unknown as QfFloatExpr;
+        const safeV = when([[v.gt(1e-12), v]], lit(1, t.Float64)) as unknown as QfFloatExpr;
+        return {
+          [sD]: safeV.pow(N.neg()),
+        };
+      });
 
     for (let i = 0; i < cfg.iterations; i++) {
       cur = evalD(cur)
@@ -250,7 +254,6 @@ export function solveFixedBondYield<S extends Schema = DynamicSchema, Out extend
             [sDfx]: when([[nearZero, zeroDp]], C.mul(g1).sub(F.mul(posH1))),
           };
         })
-        .untyped()
         .assign((r) => {
           const rec = r as unknown as Readonly<Record<string, unknown>>;
           const perR = fCol(rec, sX);
@@ -271,8 +274,7 @@ export function solveFixedBondYield<S extends Schema = DynamicSchema, Out extend
               ),
             ),
           };
-        })
-        .untyped();
+        });
     }
 
     // Final residual evaluation (1 pow() call) with domain validity guard via Float64 flag.
@@ -294,7 +296,6 @@ export function solveFixedBondYield<S extends Schema = DynamicSchema, Out extend
           [sOk]: okV,
         };
       })
-      .untyped()
       .assign((r) => {
         const rec = r as unknown as Readonly<Record<string, unknown>>;
         const y = fCol(rec, sX).mul(getM(rec)) as unknown as QfFloatExpr;
@@ -309,8 +310,7 @@ export function solveFixedBondYield<S extends Schema = DynamicSchema, Out extend
           [residualName]: when([[ok, residual]], null),
           [convergedName]: conv,
         };
-      })
-      .untyped();
+      });
 
     const dropCols = [sN, sC, sOk, sZeroP, sZeroDp, sX, sD, sFx, sDfx];
     if (faceConst === undefined) dropCols.push(sF);
@@ -318,6 +318,6 @@ export function solveFixedBondYield<S extends Schema = DynamicSchema, Out extend
     if (priceColName === undefined) dropCols.push(sMkt);
     if (hasZ0 && z0Const === undefined) dropCols.push(sZ0);
     if (!constBounds) dropCols.push(sLo, sHi);
-    return cur.drop(...(dropCols as never[])).typed<Out>();
+    return cur.drop(...dropCols).typed<Out>();
   }) as FrameFn<S, Out>;
 }

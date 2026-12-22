@@ -299,8 +299,8 @@ db.default.uk_price_paid
     summary:
       "Before running an unindexed scan, chdf runs `EXPLAIN ESTIMATE` and refuses queries exceeding the scan budget — naming the leading sorting keys to prune granules.",
     prompt:
-      'Click Run Live first to see `E-BUDGET` block an 11.2B-row scan in ~20 ms. Then filter on `event_type.eq("WatchEvent")` and `repo_name.eq("ClickHouse/ClickHouse")` and resample `"1y"` with `{ on: "created_at", tz: "UTC" }`.',
-    hint: 'Filter on the leading sorting keys `event_type` and `repo_name`, then `.resample("1y", { on: "created_at", tz: "UTC" }).agg(() => ({ stars: count() })).sortBy("created_at")`.',
+      'Click Run Live first to see `E-BUDGET` block an 11.2B-row scan in ~20 ms. Then filter with `{ event_type: "WatchEvent", repo_name: "ClickHouse/ClickHouse" }` and resample `"1y"` with `{ on: "created_at", tz: "UTC" }`.',
+    hint: 'Filter on the leading sorting keys `{ event_type: "WatchEvent", repo_name: "ClickHouse/ClickHouse" }`, then `.resample("1y", { on: "created_at", tz: "UTC" }).agg({ stars: count() }).sortBy("created_at")`.',
     diagram: "pruning",
     aside:
       "`EXPLAIN ESTIMATE` inspects MergeTree primary-index marks rather than data parts, so it is fast (~20 ms) and conservative—it cannot predict selectivity on non-key filters like `actor_login`.",
@@ -310,15 +310,12 @@ db.default.uk_price_paid
 // 1) Click Run Live first — E-BUDGET stops this full scan before ClickHouse reads data.
 // 2) Then filter on leading keys event_type + repo_name to prune 11.2B -> ~165K rows.
 db.default.github_events
-  .filter((r) => r.actor_login.eq("torvalds"))
-  .agg(() => ({ events: count() }))`,
+  .filter({ actor_login: "torvalds" })
+  .agg({ events: count() })`,
     solutionCode: `db.default.github_events
-  .filter(
-    (r) => r.event_type.eq("WatchEvent"),
-    (r) => r.repo_name.eq("ClickHouse/ClickHouse"),
-  )
+  .filter({ event_type: "WatchEvent", repo_name: "ClickHouse/ClickHouse" })
   .resample("1y", { on: "created_at", tz: "UTC" })
-  .agg(() => ({ stars: count() }))
+  .agg({ stars: count() })
   .sortBy("created_at")`,
     quickActions: [
       {
@@ -326,20 +323,17 @@ db.default.github_events
         label: "Run unindexed (11.2B)",
         description: "Trigger E-BUDGET preflight guard",
         code: `db.default.github_events
-  .filter((r) => r.actor_login.eq("torvalds"))
-  .agg(() => ({ events: count() }))`,
+  .filter({ actor_login: "torvalds" })
+  .agg({ events: count() })`,
       },
       {
         id: "leading-key-prune",
         label: "Apply leading keys",
         description: "Prune 11.2B -> ~165K rows in ~15 ms",
         code: `db.default.github_events
-  .filter(
-    (r) => r.event_type.eq("WatchEvent"),
-    (r) => r.repo_name.eq("ClickHouse/ClickHouse"),
-  )
+  .filter({ event_type: "WatchEvent", repo_name: "ClickHouse/ClickHouse" })
   .resample("1y", { on: "created_at", tz: "UTC" })
-  .agg(() => ({ stars: count() }))
+  .agg({ stars: count() })
   .sortBy("created_at")`,
       },
     ],
@@ -372,18 +366,12 @@ db.default.github_events
 // \`ts.rollingStats\` expands to core window IR with exact Decimal(9, 3) precision (S13, S17).
 // Open the Provenance tab to inspect \`checkCausal()\`, or click "Introduce look-ahead" to test leakage detection.
 db.default.stock
-  .filter(
-    (r) => r.symbol.eq("AAPL"),
-    (r) => r.date.ge("2006-01-01"),
-  )
+  .filter({ symbol: "AAPL" }, (r) => r.date.ge("2006-01-01"))
   .pipe(ts.rollingStats({ on: "date", by: "symbol", value: "price", window: "30d" }))
   .sortBy(desc("date"))
   .limit(10)`,
     solutionCode: `db.default.stock
-  .filter(
-    (r) => r.symbol.eq("AAPL"),
-    (r) => r.date.ge("2006-01-01"),
-  )
+  .filter({ symbol: "AAPL" }, (r) => r.date.ge("2006-01-01"))
   .pipe(ts.rollingStats({ on: "date", by: "symbol", value: "price", window: "30d" }))
   .sortBy(desc("date"))
   .limit(10)`,
@@ -393,10 +381,7 @@ db.default.stock
         label: "AAPL 30d rolling",
         description: "Causal rolling mean/std/min/max over Decimal(9,3)",
         code: `db.default.stock
-  .filter(
-    (r) => r.symbol.eq("AAPL"),
-    (r) => r.date.ge("2006-01-01"),
-  )
+  .filter({ symbol: "AAPL" }, (r) => r.date.ge("2006-01-01"))
   .pipe(ts.rollingStats({ on: "date", by: "symbol", value: "price", window: "30d" }))
   .sortBy(desc("date"))
   .limit(10)`,
@@ -409,10 +394,7 @@ db.default.stock
 // Check Provenance -> checkCausal() flags: "shift(-1) reads 1 row(s) forward."
 db.default.stock
   .withRoles({ uniqueOrder: true })
-  .filter(
-    (r) => r.symbol.eq("AAPL"),
-    (r) => r.date.ge("2006-01-01"),
-  )
+  .filter({ symbol: "AAPL" }, (r) => r.date.ge("2006-01-01"))
   .assign((r) => ({
     nextPrice: r.price.shift(-1, { by: "symbol", orderBy: "date" }),
   }))
@@ -429,10 +411,7 @@ db.default.stock
 // and recorded in Provenance -> Ledger. Leaking \`nextPrice\` into \`ma5\` would still fail E-LAW.
 db.default.stock
   .withRoles({ uniqueOrder: true })
-  .filter(
-    (r) => r.symbol.eq("AAPL"),
-    (r) => r.date.ge("2006-01-01"),
-  )
+  .filter({ symbol: "AAPL" }, (r) => r.date.ge("2006-01-01"))
   .assign((r) => ({
     ma5: r.price.mean().roll({ rows: 5, by: "symbol", orderBy: "date" }),
     nextPrice: r.price.shift(-1, { by: "symbol", orderBy: "date" }),
@@ -501,24 +480,24 @@ const minDate = param.optional("minDate", t.DateTime("UTC"));
 
 db.default.github_events
   .filter(
-    (r) => r.event_type.eq("WatchEvent"),
+    { event_type: "WatchEvent" },
     (r) => r.repo_name.eq(repo),
     (r) => r.created_at.ge(minDate),
   )
   .resample("1y", { on: "created_at", tz: "UTC" })
-  .agg(() => ({ stars: count() }))
+  .agg({ stars: count() })
   .sortBy("created_at")`,
     solutionCode: `const repo = param("repo", t.String);
 const minDate = param.optional("minDate", t.DateTime("UTC"));
 
 db.default.github_events
   .filter(
-    (r) => r.event_type.eq("WatchEvent"),
+    { event_type: "WatchEvent" },
     (r) => r.repo_name.eq(repo),
     (r) => r.created_at.ge(minDate),
   )
   .resample("1y", { on: "created_at", tz: "UTC" })
-  .agg(() => ({ stars: count() }))
+  .agg({ stars: count() })
   .sortBy("created_at")`,
     quickActions: [
       {
@@ -1079,7 +1058,7 @@ const spans = conn.inline(
   },
 );
 
-otel.serviceDependencies(spans)`,
+spans.pipe(otel.serviceDependencies())`,
       },
       {
         id: "otel-slo-budget",
@@ -1211,22 +1190,18 @@ const contracts = conn.inline(
   { country: t.String, root: t.String, date: t.Date, contract: t.String, close: t.Float64, prev_close: t.Nullable(t.Float64) },
 );
 
-const stitched = contracts
+contracts
   .withRoles({ entityKeys: ["root"], eventTime: "date", uniqueOrder: true })
   .pipe(
     futures.continuousReturns({
       close: "close",
       contract: "contract",
       prevContractClose: "prev_close",
-      by: "root",
-      on: "date",
     }),
   )
   .pipe(
     qf.volTargetWeights({
       returns: "return",
-      by: "root",
-      on: "date",
       rows: 3,
       minPeriods: 2,
       targetVol: 0.12,
@@ -1237,15 +1212,14 @@ const stitched = contracts
   .tap((f) => {
     // Pure mid-chain inspection (returns exact f unchanged, L1 / L10)
     f.checkCausal();
-  });
-
-macro
-  .vintageAsOf(stitched, vintages, {
-    by: "country",
-    asOf: "date",
-    publishedAt: "published_at",
-    periodDate: "period_date",
   })
+  .pipe(
+    macro.vintageAsOf(vintages, {
+      by: "country",
+      publishedAt: "published_at",
+      periodDate: "period_date",
+    }),
+  )
   .assign((r) => ({
     regime: macro.macroQuadrant({ growth: r.growth_z, inflation: r.infl_z }),
     ret_pct: r.return.mul(100).round(2),
@@ -1284,22 +1258,18 @@ const contracts = conn.inline(
   { country: t.String, root: t.String, date: t.Date, contract: t.String, close: t.Float64, prev_close: t.Nullable(t.Float64) },
 );
 
-const stitched = contracts
+contracts
   .withRoles({ entityKeys: ["root"], eventTime: "date", uniqueOrder: true })
   .pipe(
     futures.continuousReturns({
       close: "close",
       contract: "contract",
       prevContractClose: "prev_close",
-      by: "root",
-      on: "date",
     }),
   )
   .pipe(
     qf.volTargetWeights({
       returns: "return",
-      by: "root",
-      on: "date",
       rows: 3,
       minPeriods: 2,
       targetVol: 0.12,
@@ -1309,15 +1279,14 @@ const stitched = contracts
   )
   .tap((f) => {
     f.checkCausal();
-  });
-
-macro
-  .vintageAsOf(stitched, vintages, {
-    by: "country",
-    asOf: "date",
-    publishedAt: "published_at",
-    periodDate: "period_date",
   })
+  .pipe(
+    macro.vintageAsOf(vintages, {
+      by: "country",
+      publishedAt: "published_at",
+      periodDate: "period_date",
+    }),
+  )
   .assign((r) => ({
     regime: macro.macroQuadrant({ growth: r.growth_z, inflation: r.infl_z }),
     ret_pct: r.return.mul(100).round(2),
@@ -1452,7 +1421,7 @@ const scenarios = conn.inline(
   { scenario: t.String, r_bps: t.Float64, s_bps: t.Float64, eq_pct: t.Float64, vol_pts: t.Float64, fx_pct: t.Float64 },
 );
 
-const usdHoldings = macro
+macro
   .convertCurrency(holdings, fxRates, {
     value: "mv",
     baseCurrency: "USD",
@@ -1462,30 +1431,27 @@ const usdHoldings = macro
   })
   .assign((r) => ({
     fx_usd: r.mv_usd.mul(r.fx_beta),
-  }));
-
-qf.stressGrid(usdHoldings, scenarios, {
-  marketValue: "mv_usd",
-  dv01: "dv01",
-  cs01: "cs01",
-  delta: "delta",
-  vega: "vega",
-  fxExposure: "fx_usd",
-  rateShockBps: "r_bps",
-  spreadShockBps: "s_bps",
-  equityShockPct: "eq_pct",
-  volShockPts: "vol_pts",
-  fxShockPct: "fx_pct",
-  groupBy: ["scenario"],
-})
-  .assign((r) => ({
-    rate_pnl: r.rate_pnl.round(0),
-    credit_pnl: r.credit_pnl.round(0),
-    equity_pnl: r.equity_pnl.round(0),
-    vol_pnl: r.vol_pnl.round(0),
-    fx_pnl: r.fx_pnl.round(0),
-    total_pnl: r.total_pnl.round(0),
   }))
+  .pipe(
+    qf.stressGrid(scenarios, {
+      marketValue: "mv_usd",
+      dv01: "dv01",
+      cs01: "cs01",
+      delta: "delta",
+      vega: "vega",
+      fxExposure: "fx_usd",
+      rateShockBps: "r_bps",
+      spreadShockBps: "s_bps",
+      equityShockPct: "eq_pct",
+      volShockPts: "vol_pts",
+      fxShockPct: "fx_pct",
+      by: ["scenario"],
+    }),
+  )
+  .assignEach(
+    ["rate_pnl", "credit_pnl", "equity_pnl", "vol_pnl", "fx_pnl", "total_pnl"],
+    (c) => c.round(0),
+  )
   .sortBy("total_pnl")`,
       },
       {
@@ -1554,22 +1520,18 @@ const contracts = conn.inline(
   { country: t.String, root: t.String, date: t.Date, contract: t.String, close: t.Float64, prev_close: t.Nullable(t.Float64) },
 );
 
-const stitched = contracts
+contracts
   .withRoles({ entityKeys: ["root"], eventTime: "date", uniqueOrder: true })
   .pipe(
     futures.continuousReturns({
       close: "close",
       contract: "contract",
       prevContractClose: "prev_close",
-      by: "root",
-      on: "date",
     }),
   )
   .pipe(
     qf.volTargetWeights({
       returns: "return",
-      by: "root",
-      on: "date",
       rows: 3,
       minPeriods: 2,
       targetVol: 0.12,
@@ -1579,15 +1541,14 @@ const stitched = contracts
   )
   .tap((f) => {
     f.checkCausal();
-  });
-
-macro
-  .vintageAsOf(stitched, vintages, {
-    by: "country",
-    asOf: "date",
-    publishedAt: "published_at",
-    periodDate: "period_date",
   })
+  .pipe(
+    macro.vintageAsOf(vintages, {
+      by: "country",
+      publishedAt: "published_at",
+      periodDate: "period_date",
+    }),
+  )
   .assign((r) => ({
     regime: macro.macroQuadrant({ growth: r.growth_z, inflation: r.infl_z }),
     ret_pct: r.return.mul(100).round(2),
@@ -1611,9 +1572,9 @@ export const RECIPES: readonly Recipe[] = [
     table: "finance.positions",
     badge: "Bitemporal",
     description:
-      "Combines subquery(), sort-key argMax/argMin, nullIf/clamp, lastDayOfMonth/addMonths, dual-clock recordedAt, t.Brand, law.between/law.in/law.matches, and str.replaceRegex.",
+      "Combines subquery(), sort-key argMax/argMin, divOrNull/clamp, lastDayOfMonth/addMonths, dual-clock recordedAt, t.Brand, law.between/law.in/law.matches, and str.replaceRegex.",
     code: `// Bitemporal Finance & Calendar Showcase (#540)
-// Combines subquery(), sort-key argMax/argMin, nullIf/clamp, calendar primitives,
+// Combines subquery(), sort-key argMax/argMin, divOrNull/clamp, calendar primitives,
 // dual-clock recordedAt, branded IDs, law.between/law.in/law.matches, and str.replaceRegex — 100% offline.
 const Cusip = t.Brand("CUSIP");
 
@@ -1643,7 +1604,7 @@ positions
     month_end: r.effective_date.lastDayOfMonth(),
     next_quarter: r.effective_date.addMonths(3),
     bounded_coupon: r.coupon_bps.clamp(0, 2500),
-    safe_ratio: r.coupon_bps.div(r.coupon_bps.nullIf(0)),
+    safe_ratio: r.coupon_bps.divOrNull(r.coupon_bps),
     ticker_clean: r.ticker_raw.str.replaceRegex("[^A-Z0-9]", ""),
   }))
   .filter((r) => r.notional.gt(avgNotional))
@@ -1797,11 +1758,11 @@ positions
     description: "Compare annual star growth across three repositories by pruning on (event_type, repo_name).",
     code: `db.default.github_events
   .filter(
-    (r) => r.event_type.eq("WatchEvent"),
+    { event_type: "WatchEvent" },
     (r) => r.repo_name.isIn(["ClickHouse/ClickHouse", "duckdb/duckdb", "apache/arrow"]),
   )
   .resample("1y", { on: "created_at", tz: "UTC", by: ["repo_name"] })
-  .agg(() => ({ stars: count() }))
+  .agg({ stars: count() })
   .sortBy("created_at", desc("stars"))`,
   },
   {
@@ -1811,10 +1772,7 @@ positions
     badge: "ts pack",
     description: "Causal 30-day rolling mean, std, min, and max over exact Decimal(9, 3) prices.",
     code: `db.default.stock
-  .filter(
-    (r) => r.symbol.eq("AAPL"),
-    (r) => r.date.ge("2006-01-01"),
-  )
+  .filter({ symbol: "AAPL" }, (r) => r.date.ge("2006-01-01"))
   .pipe(ts.rollingStats({ on: "date", by: "symbol", value: "price", window: "30d" }))
   .select("date", "price", "volume", "price_mean", "price_std", "price_min", "price_max")
   .sortBy(desc("date"))
@@ -1828,10 +1786,7 @@ positions
     description: "Monthly Open/High/Low/Close/Volume/VWAP bars with exact Decimal VWAP.",
     code: `db.default.stock
   .withRoles({ uniqueOrder: true })
-  .filter(
-    (r) => r.symbol.eq("AAPL"),
-    (r) => r.date.ge("2006-01-01"),
-  )
+  .filter({ symbol: "AAPL" }, (r) => r.date.ge("2006-01-01"))
   .pipe(
     ts.ohlcv({
       on: "date",
@@ -2107,7 +2062,7 @@ spans
   },
 );
 
-otel.serviceDependencies(spans)`,
+spans.pipe(otel.serviceDependencies())`,
   },
   {
     id: "analytics-funnel-conversion",
@@ -2208,7 +2163,7 @@ const pricing = conn.inline(
   },
 );
 
-genai.costAttribution(spans, pricing, { currency: "USD", summarize: true })`,
+spans.pipe(genai.costAttribution(pricing, { currency: "USD", summarize: true }))`,
   },
   {
     id: "ops-part-health",

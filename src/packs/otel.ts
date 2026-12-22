@@ -38,7 +38,7 @@ import type {
 import { ident } from "../classify.ts";
 import { fail } from "../errors.ts";
 import { ascSpec, count as countImpl, descSpec, literal, ranking, when as whenImpl } from "../expr.ts";
-import { takes } from "../takes.ts";
+import { given, takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
 import { fixedDuration } from "../value.ts";
 import { checkNumericExpr, requireCol, requireFrame } from "./_cols.ts";
@@ -47,6 +47,8 @@ import {
   byListOf,
   errorStatusPred,
   frameColsOf,
+  isFrameLike,
+  isPlainRecord,
   nonAdditiveRole,
   nonInferredEntityKeys,
   optionalCol,
@@ -55,6 +57,7 @@ import {
   requireErrorCode,
   requireStringList,
   resolveApproxQuantiles,
+  resolveTimeAlias,
   resolveTimeCol,
   scaledMsExpr,
   unitScale,
@@ -80,12 +83,14 @@ const lit = literal as unknown as typeof C.lit;
 const when = whenImpl as unknown as typeof C.when;
 const asc = ascSpec as unknown as typeof C.asc;
 const desc = descSpec as unknown as typeof C.desc;
-const rowNumber = (options?: unknown) => ranking("rowNumber", options);
+const rowNumber = ((options?: unknown) => ranking("rowNumber", options)) as unknown as typeof C.rowNumber;
 
 export type OtelDurationUnit = PackDurationUnit;
 export type OtelNumExpr = PackNumExpr;
 
 export interface OtelTraceColumns {
+  /** Timestamp column name (alias for `time`, default annotated `eventTime` or `"Timestamp"`). */
+  readonly on?: string;
   readonly time?: string;
   readonly traceId?: string;
   readonly spanId?: string;
@@ -99,6 +104,8 @@ export interface OtelTraceColumns {
 }
 
 export interface OtelLogColumns {
+  /** Timestamp column name (alias for `time`, default annotated `eventTime` or `"Timestamp"`). */
+  readonly on?: string;
   readonly time?: string;
   readonly traceId?: string;
   readonly spanId?: string;
@@ -417,8 +424,9 @@ function durationMsExpr(
   return scaledMsExpr(col, unit, "ns", label);
 }
 
-const TRACE_COLS = "time traceId spanId parentSpanId service spanName duration durationUnit status errorCode";
-const LOG_COLS = "time traceId spanId service severityText severityNumber";
+const TRACE_COLS = "on time traceId spanId parentSpanId service spanName duration durationUnit status errorCode";
+const LOG_COLS = "on time traceId spanId service severityText severityNumber";
+const SERVICE_DEP_KEYS: readonly string[] = `${TRACE_COLS} includeSelfCalls quantiles approx`.split(" ");
 
 function resolveTraceEntityCols(
   frame: AnyFrame,
@@ -478,15 +486,15 @@ function filterSpanKindsIfPresent<S extends Schema>(
   const kindCol = explicitKindCol ?? "SpanKind";
   if (explicitKindCol !== undefined) {
     requireCol(raw, kindCol, { caller, label: "spanKindCol" });
-    return u.filter((r) => spanKindPred(r as unknown as Readonly<Record<string, unknown>>, kindCol, spanKinds)).untyped();
+    return u.filter((r) => spanKindPred(r as unknown as Readonly<Record<string, unknown>>, kindCol, spanKinds));
   }
   const cols = frameColsOf(raw);
   if (cols.some((c) => c.name === kindCol)) {
-    return u.filter((r) => spanKindPred(r as unknown as Readonly<Record<string, unknown>>, kindCol, spanKinds)).untyped();
+    return u.filter((r) => spanKindPred(r as unknown as Readonly<Record<string, unknown>>, kindCol, spanKinds));
   }
   if (explicitSpanKind !== undefined) {
     if (cols.length > 0) requireCol(raw, kindCol, { caller, label: "spanKind" });
-    return u.filter((r) => spanKindPred(r as unknown as Readonly<Record<string, unknown>>, kindCol, spanKinds)).untyped();
+    return u.filter((r) => spanKindPred(r as unknown as Readonly<Record<string, unknown>>, kindCol, spanKinds));
   }
   return u;
 }
@@ -500,7 +508,7 @@ export const traceRoles: (opts?: OtelTraceColumns) => ScopedRoles<never> = /* @_
   "otel.traceRoles",
   `1 ${TRACE_COLS}`,
   (opts: OtelTraceColumns = {}): ScopedRoles<never> => {
-    const timeCol = ident(opts.time ?? "Timestamp");
+    const timeCol = ident(resolveTimeAlias(opts.on, opts.time, "otel.traceRoles", "time") ?? "Timestamp");
     const traceIdCol = ident(opts.traceId ?? "TraceId");
     const spanIdCol = ident(opts.spanId ?? "SpanId");
     const durationCol = ident(opts.duration ?? "Duration");
@@ -529,7 +537,7 @@ export const logRoles: (opts?: OtelLogColumns) => ScopedRoles<never> = /* @__PUR
   "otel.logRoles",
   `1 ${LOG_COLS}`,
   (opts: OtelLogColumns = {}): ScopedRoles<never> => {
-    const timeCol = ident(opts.time ?? "Timestamp");
+    const timeCol = ident(resolveTimeAlias(opts.on, opts.time, "otel.logRoles", "time") ?? "Timestamp");
     const serviceCol = ident(opts.service ?? "ServiceName");
     return Object.freeze({
       eventTime: timeCol,
@@ -562,8 +570,7 @@ export const withDurationMs: <
         .untyped()
         .assign((r) => ({
           [outCol]: durationMsExpr(r[durationCol]!, unit, "otel.withDurationMs"),
-        }))
-        .untyped();
+        }));
       return withOptionalRoles(assigned, {
         measures: Object.freeze([
           Object.freeze([
@@ -646,27 +653,16 @@ export const slowSpans: <S extends Schema = DynamicSchema>(
         .assign((r) => ({
           duration_ms: durationMsExpr(r[durationCol]!, unit, "otel.slowSpans"),
         }))
-        .untyped()
-        .filter((r) => r["duration_ms"]!.cast(t.Float64).ge(opts.thresholdMs))
-        .untyped();
+        .filter((r) => r["duration_ms"]!.cast(t.Float64).ge(opts.thresholdMs));
 
       if (opts.perService !== undefined) {
-        const rnCol = "__otel_rn";
-        cur = cur
-          .assign(() => ({
-            [rnCol]: (rowNumber({ orderBy: [desc("duration_ms"), asc(traceIdCol), asc(spanIdCol)] }) as unknown as {
-              over(o: { readonly by: readonly string[] }): Expr<TInt, false>;
-            }).over({ by: [serviceCol] }),
-          }))
-          .untyped()
-          .filter((r) => r[rnCol]!.le(opts.perService!))
-          .untyped()
-          .drop(rnCol as never)
-          .untyped();
+        cur = cur.qualify(
+          rowNumber({ by: [serviceCol], orderBy: [desc("duration_ms"), asc(traceIdCol), asc(spanIdCol)] }).le(opts.perService),
+        );
       }
 
-      cur = cur.sortBy(desc("duration_ms"), asc(traceIdCol), asc(spanIdCol)).untyped();
-      if (opts.limit !== undefined) cur = cur.limit(opts.limit).untyped();
+      cur = cur.sortBy(desc("duration_ms"), asc(traceIdCol), asc(spanIdCol));
+      if (opts.limit !== undefined) cur = cur.limit(opts.limit);
       return withOptionalRoles(cur, {
         measures: Object.freeze([
           Object.freeze([
@@ -707,6 +703,7 @@ export const redMetrics: <
   >(
     opts: RedMetricsOptions<By, BucketAs, Quantiles, Service> = {},
   ): FrameFn<S, RedMetricsSchema<S, By, BucketAs, Quantiles, Service>> => {
+    const explicitTime = resolveTimeAlias(opts.on, opts.time, "otel.redMetrics", "time");
     const durationCol = ident(opts.duration ?? "Duration");
     const statusCol = ident(opts.status ?? "StatusCode");
     const errorCodes = requireErrorCode(opts.errorCode, "otel.redMetrics");
@@ -724,42 +721,37 @@ export const redMetrics: <
 
     return ((frame: Frame<S>) => {
       const raw = requireFrame(frame, "otel.redMetrics") as Frame<S>;
-      const timeCol = resolveTimeCol(raw, opts.time, "Timestamp");
+      const timeCol = resolveTimeCol(raw, explicitTime, "Timestamp");
       const serviceCol = resolveServiceCol(raw, opts.service, "ServiceName");
       const byCols = byListOf(opts.by, [serviceCol]);
 
       const filtered = filterSpanKindsIfPresent(raw, spanKinds, explicitKindCol, opts.spanKind, "otel.redMetrics");
-      const prepared = filtered
-        .assign((r) => ({
-          [bucketCol]: floorOpts
-            ? r[timeCol]!.dt.floor(every as never, floorOpts as never)
-            : r[timeCol]!.dt.floor(every as never),
-          [durCol]: durationMsExpr(r[durationCol]!, unit, "otel.redMetrics"),
-        }))
-        .untyped();
+      const prepared = filtered.assign((r) => ({
+        [bucketCol]: floorOpts
+          ? r[timeCol]!.dt.floor(every as never, floorOpts as never)
+          : r[timeCol]!.dt.floor(every as never),
+        [durCol]: durationMsExpr(r[durationCol]!, unit, "otel.redMetrics"),
+      }));
 
       const groupKeys = [bucketCol, ...byCols];
-      const out = prepared
-        .groupBy(groupKeys as never)
-        .agg((r) => {
-          const isErr = errorStatusPred(r as unknown as Readonly<Record<string, unknown>>, statusCol, errorCodes);
-          const d = r[durCol]!.cast(t.Float64);
-          const reqs = count();
-          const errs = count().where(isErr);
-          const qObj: Record<string, unknown> = {};
-          for (const qc of quantiles) {
-            qObj[qc.label] = approx ? d.quantile(qc.q, { approx: true }) : d.quantile(qc.q);
-          }
-          return {
-            requests: reqs,
-            rps: reqs.cast(t.Float64).div(bucketSeconds),
-            errors: errs,
-            error_rate: errs.cast(t.Float64).div(reqs.cast(t.Float64)),
-            avg_ms: d.mean(),
-            ...qObj,
-          };
-        })
-        .untyped();
+      const out = prepared.groupBy(groupKeys).agg((r) => {
+        const isErr = errorStatusPred(r as unknown as Readonly<Record<string, unknown>>, statusCol, errorCodes);
+        const d = r[durCol]!.cast(t.Float64);
+        const reqs = count();
+        const errs = count().where(isErr);
+        const qObj: Record<string, C.AggValue> = {};
+        for (const qc of quantiles) {
+          qObj[qc.label] = approx ? d.quantile(qc.q, { approx: true }) : d.quantile(qc.q);
+        }
+        return {
+          requests: reqs,
+          rps: reqs.cast(t.Float64).div(bucketSeconds),
+          errors: errs,
+          error_rate: errs.cast(t.Float64).div(reqs.cast(t.Float64)),
+          avg_ms: d.mean(),
+          ...qObj,
+        };
+      });
 
       const measures: (readonly [string, Measure])[] = [
         ["requests", additiveRole()],
@@ -890,7 +882,7 @@ export const sloSummary: <
         const total = count();
         const good = count().where(goodPred);
         const bad = total.sub(good);
-        const qObj: Record<string, unknown> = {};
+        const qObj: Record<string, C.AggValue> = {};
         if (quantiles.length > 0) {
           const d = durExpr!.cast(t.Float64);
           for (const qc of quantiles) {
@@ -900,27 +892,24 @@ export const sloSummary: <
         return { total, good, bad, ...qObj };
       };
 
-      const grouped = u.groupBy(byCols as never).agg((r) =>
+      const grouped = u.groupBy(byCols).agg((r) =>
         buildMeasures(r as unknown as Readonly<Record<string, unknown>>),
       );
 
-      const out = grouped
-        .untyped()
-        .assign((r) => {
-          const total = r["total"]!.cast(t.Float64);
-          const good = r["good"]!.cast(t.Float64);
-          const bad = r["bad"]!.cast(t.Float64);
-          const sli = when([[total.gt(0), good.div(total)]], lit(1, t.Float64));
-          const badRatio = when([[total.gt(0), bad.div(total)]], lit(0, t.Float64));
-          const burnRate = badRatio.div(budget);
-          const remaining = lit(1, t.Float64).sub(burnRate);
-          return {
-            sli,
-            burn_rate: burnRate,
-            error_budget_remaining: remaining,
-          };
-        })
-        .untyped();
+      const out = grouped.assign((r) => {
+        const total = r["total"]!.cast(t.Float64);
+        const good = r["good"]!.cast(t.Float64);
+        const bad = r["bad"]!.cast(t.Float64);
+        const sli = when([[total.gt(0), good.div(total)]], lit(1, t.Float64));
+        const badRatio = when([[total.gt(0), bad.div(total)]], lit(0, t.Float64));
+        const burnRate = badRatio.div(budget);
+        const remaining = lit(1, t.Float64).sub(burnRate);
+        return {
+          sli,
+          burn_rate: burnRate,
+          error_budget_remaining: remaining,
+        };
+      });
 
       const measures: (readonly [string, Measure])[] = [
         ["total", additiveRole()],
@@ -963,6 +952,7 @@ export const traceSummary: <
   >(
     opts: TraceSummaryOptions<TraceId, SpanName> = {},
   ): FrameFn<S, TraceSummarySchema<S, TraceId, SpanName>> => {
+    const explicitTime = resolveTimeAlias(opts.on, opts.time, "otel.traceSummary", "time");
     const durationCol = ident(opts.duration ?? "Duration");
     const statusCol = ident(opts.status ?? "StatusCode");
     const errorCodes = requireErrorCode(opts.errorCode, "otel.traceSummary");
@@ -973,7 +963,7 @@ export const traceSummary: <
 
     return ((frame: Frame<S>) => {
       const raw = requireFrame(frame, "otel.traceSummary") as Frame<S>;
-      const timeCol = resolveTimeCol(raw, opts.time, "Timestamp");
+      const timeCol = resolveTimeCol(raw, explicitTime, "Timestamp");
       const { traceIdCol, spanIdCol: resolvedSpanId } = resolveTraceEntityCols(raw, opts.traceId, opts.spanId);
       const serviceCol = resolveServiceCol(raw, opts.service, "ServiceName");
       const parentSpanIdCol = optionalCol(raw, opts.parentSpanId, "ParentSpanId", {
@@ -989,47 +979,41 @@ export const traceSummary: <
         label: "spanName",
       });
 
-      const staged = raw
-        .untyped()
-        .assign((r) => {
-          const rec: Record<string, C.RowValue> = {
-            [durCol]: durationMsExpr(r[durationCol]!, unit, "otel.traceSummary"),
-          };
-          if (parentSpanIdCol !== undefined) {
-            const pStr = r[parentSpanIdCol]!.cast(t.String).fillNull("");
-            rec[nonRootCol] = when([[pStr.eq(""), lit(0, t.UInt8)]], lit(1, t.UInt8));
-          }
-          return rec;
-        })
-        .untyped();
+      const staged = raw.untyped().assign((r) => {
+        const rec: Record<string, C.RowValue> = {
+          [durCol]: durationMsExpr(r[durationCol]!, unit, "otel.traceSummary"),
+        };
+        if (parentSpanIdCol !== undefined) {
+          const pStr = r[parentSpanIdCol]!.cast(t.String).fillNull("");
+          rec[nonRootCol] = when([[pStr.eq(""), lit(0, t.UInt8)]], lit(1, t.UInt8));
+        }
+        return rec;
+      });
 
-      const out = staged
-        .groupBy(traceIdCol as never)
-        .agg((r) => {
-          const isErr = errorStatusPred(r as unknown as Readonly<Record<string, unknown>>, statusCol, errorCodes);
-          const d = r[durCol]!.cast(t.Float64);
-          const errs = count().where(isErr);
-          const tieKey = spanIdCol !== undefined ? r[spanIdCol]! : r[serviceCol]!;
-          const rootOrder =
-            parentSpanIdCol !== undefined
-              ? [r[nonRootCol]!, r[timeCol]!, tieKey]
-              : [r[timeCol]!, tieKey];
-          return {
-            span_count: count(),
-            error_spans: errs,
-            services: r[serviceCol]!.nunique(),
-            root_service: r[serviceCol]!.cast(t.String).argMin(rootOrder as never),
-            ...(spanNameCol !== undefined
-              ? { root_span_name: r[spanNameCol]!.cast(t.String).argMin(rootOrder as never) }
-              : {}),
-            trace_start: r[timeCol]!.min(),
-            trace_end: r[timeCol]!.max(),
-            max_span_ms: d.max(),
-            total_span_ms: d.sum(),
-            has_error: errs.gt(0),
-          };
-        })
-        .untyped();
+      const out = staged.groupBy(traceIdCol).agg((r) => {
+        const isErr = errorStatusPred(r as unknown as Readonly<Record<string, unknown>>, statusCol, errorCodes);
+        const d = r[durCol]!.cast(t.Float64);
+        const errs = count().where(isErr);
+        const tieKey = spanIdCol !== undefined ? r[spanIdCol]! : r[serviceCol]!;
+        const rootOrder =
+          parentSpanIdCol !== undefined
+            ? [r[nonRootCol]!, r[timeCol]!, tieKey]
+            : [r[timeCol]!, tieKey];
+        return {
+          span_count: count(),
+          error_spans: errs,
+          services: r[serviceCol]!.nunique(),
+          root_service: r[serviceCol]!.cast(t.String).argMin(rootOrder as never),
+          ...(spanNameCol !== undefined
+            ? { root_span_name: r[spanNameCol]!.cast(t.String).argMin(rootOrder as never) }
+            : {}),
+          trace_start: r[timeCol]!.min(),
+          trace_end: r[timeCol]!.max(),
+          max_span_ms: d.max(),
+          total_span_ms: d.sum(),
+          has_error: errs.gt(0),
+        };
+      });
 
       return withOptionalRoles(out, {
         measures: Object.freeze([
@@ -1044,97 +1028,117 @@ export const traceSummary: <
   },
 );
 
+function buildServiceDependencies<const Quantiles extends readonly number[] = readonly [0.95]>(
+  spans: AnyFrame,
+  opts: ServiceDependenciesOptions<Quantiles> = {},
+): Frame<ServiceDependenciesSchema<Quantiles>> {
+  requireFrame(spans, "otel.serviceDependencies", "spans");
+  const { traceIdCol, spanIdCol } = resolveTraceEntityCols(spans, opts.traceId, opts.spanId);
+  const parentSpanIdCol = ident(opts.parentSpanId ?? "ParentSpanId");
+  const serviceCol = resolveServiceCol(spans, opts.service, "ServiceName");
+  const durationCol = ident(opts.duration ?? "Duration");
+  const statusCol = ident(opts.status ?? "StatusCode");
+  const errorCodes = requireErrorCode(opts.errorCode, "otel.serviceDependencies");
+  const unit = opts.durationUnit ?? "ns";
+  unitScale(unit, "ns", "otel.serviceDependencies");
+  const includeSelfCalls = requireBool(opts.includeSelfCalls, false, "otel.serviceDependencies", "includeSelfCalls");
+  const { quantiles, approx } = resolveApproxQuantiles(opts.quantiles, opts.approx, [0.95], "otel.serviceDependencies", "_ms");
+
+  const base = (spans as Frame<DynamicSchema>).untyped();
+  const children = base
+    .filter((r) => r[parentSpanIdCol]!.notNull().and(r[parentSpanIdCol]!.cast(t.String).ne("")))
+    .select((r) => ({
+      __trace_id: r[traceIdCol]!,
+      __parent_id: r[parentSpanIdCol]!,
+      callee: r[serviceCol]!,
+      __status: r[statusCol]!,
+      __dur_ms: durationMsExpr(r[durationCol]!, unit, "otel.serviceDependencies"),
+    }));
+
+  const parents = base.select((r) => ({
+    __trace_id: r[traceIdCol]!,
+    __parent_id: r[spanIdCol]!,
+    caller: r[serviceCol]!,
+  }));
+
+  let edges = children.join(parents, {
+    on: ["__trace_id", "__parent_id"],
+    how: "inner",
+  });
+
+  if (!includeSelfCalls) {
+    edges = edges.filter((r) => r["caller"]!.ne(r["callee"]!));
+  }
+
+  const out = edges.groupBy(["caller", "callee"]).agg((r) => {
+    const isErr = errorStatusPred(r as unknown as Readonly<Record<string, unknown>>, "__status", errorCodes);
+    const calls = count();
+    const errs = count().where(isErr);
+    const d = r["__dur_ms"]!.cast(t.Float64);
+    const qObj: Record<string, C.AggValue> = {};
+    for (const qc of quantiles) {
+      qObj[qc.label] = approx ? d.quantile(qc.q, { approx: true }) : d.quantile(qc.q);
+    }
+    return {
+      calls,
+      errors: errs,
+      error_rate: errs.cast(t.Float64).div(calls.cast(t.Float64)),
+      avg_ms: d.mean(),
+      ...qObj,
+    };
+  });
+
+  const measures: (readonly [string, Measure])[] = [
+    ["calls", additiveRole()],
+    ["errors", additiveRole()],
+    ["error_rate", ratioRole("errors", "calls")],
+    ["avg_ms", nonAdditiveRole("Average edge latency cannot be summed or averaged unweighted across edges.", "ms")],
+    ...quantiles.map((qc) =>
+      [qc.label, nonAdditiveRole(`Edge latency quantile ${qc.label} cannot be summed or averaged across groups.`, "ms")] as const,
+    ),
+  ];
+  return withOptionalRoles(out, { measures: Object.freeze(measures) }) as unknown as Frame<ServiceDependenciesSchema<Quantiles>>;
+}
+
+export interface ServiceDependenciesFn {
+  <const Quantiles extends readonly number[] = readonly [0.95]>(
+    spans: AnyFrame,
+    opts?: ServiceDependenciesOptions<Quantiles>,
+  ): Frame<ServiceDependenciesSchema<Quantiles>>;
+  <const Quantiles extends readonly number[] = readonly [0.95]>(
+    opts?: ServiceDependenciesOptions<Quantiles>,
+  ): <S extends Schema>(spans: Frame<S>) => Frame<ServiceDependenciesSchema<Quantiles>>;
+}
+
 /**
  * Derive a service-to-service dependency graph (`caller`, `callee`, `calls`, `errors`, `error_rate`, `avg_ms`, `p95_ms`)
  * by joining child spans (`ParentSpanId != ''`) to parent spans on `(TraceId, ParentSpanId == SpanId)`.
+ * Supports both direct `otel.serviceDependencies(spans, opts?)` and curried `spans.pipe(otel.serviceDependencies(opts?))` (decision 0190).
  */
-export const serviceDependencies: <const Quantiles extends readonly number[] = readonly [0.95]>(
-  spans: AnyFrame,
-  opts?: ServiceDependenciesOptions<Quantiles>,
-) => Frame<ServiceDependenciesSchema<Quantiles>> = /* @__PURE__ */ takes(
+export const serviceDependencies: ServiceDependenciesFn = /* @__PURE__ */ takes(
   "otel.serviceDependencies",
   `2 ${TRACE_COLS} includeSelfCalls quantiles approx`,
-  <const Quantiles extends readonly number[] = readonly [0.95]>(
-    spans: AnyFrame,
-    opts: ServiceDependenciesOptions<Quantiles> = {},
-  ): Frame<ServiceDependenciesSchema<Quantiles>> => {
-    requireFrame(spans, "otel.serviceDependencies", "spans");
-    const { traceIdCol, spanIdCol } = resolveTraceEntityCols(spans, opts.traceId, opts.spanId);
-    const parentSpanIdCol = ident(opts.parentSpanId ?? "ParentSpanId");
-    const serviceCol = resolveServiceCol(spans, opts.service, "ServiceName");
-    const durationCol = ident(opts.duration ?? "Duration");
-    const statusCol = ident(opts.status ?? "StatusCode");
-    const errorCodes = requireErrorCode(opts.errorCode, "otel.serviceDependencies");
-    const unit = opts.durationUnit ?? "ns";
-    unitScale(unit, "ns", "otel.serviceDependencies");
-    const includeSelfCalls = requireBool(opts.includeSelfCalls, false, "otel.serviceDependencies", "includeSelfCalls");
-    const { quantiles, approx } = resolveApproxQuantiles(opts.quantiles, opts.approx, [0.95], "otel.serviceDependencies", "_ms");
-
-    const base = (spans as Frame<DynamicSchema>).untyped();
-    const children = base
-      .filter((r) => r[parentSpanIdCol]!.notNull().and(r[parentSpanIdCol]!.cast(t.String).ne("")))
-      .untyped()
-      .select((r) => ({
-        __trace_id: r[traceIdCol]!,
-        __parent_id: r[parentSpanIdCol]!,
-        callee: r[serviceCol]!,
-        __status: r[statusCol]!,
-        __dur_ms: durationMsExpr(r[durationCol]!, unit, "otel.serviceDependencies"),
-      }))
-      .untyped();
-
-    const parents = base
-      .select((r) => ({
-        __trace_id: r[traceIdCol]!,
-        __parent_id: r[spanIdCol]!,
-        caller: r[serviceCol]!,
-      }))
-      .untyped();
-
-    let edges = children
-      .join(parents, {
-        on: ["__trace_id", "__parent_id"] as never,
-        how: "inner",
-      })
-      .untyped();
-
-    if (!includeSelfCalls) {
-      edges = edges.filter((r) => r["caller"]!.ne(r["callee"]!)).untyped();
+  ((...args: unknown[]): unknown => {
+    if (args.length === 0) {
+      return (frame: AnyFrame) => buildServiceDependencies(frame, {});
     }
-
-    const out = edges
-      .groupBy(["caller", "callee"] as never)
-      .agg((r) => {
-        const isErr = errorStatusPred(r as unknown as Readonly<Record<string, unknown>>, "__status", errorCodes);
-        const calls = count();
-        const errs = count().where(isErr);
-        const d = r["__dur_ms"]!.cast(t.Float64);
-        const qObj: Record<string, unknown> = {};
-        for (const qc of quantiles) {
-          qObj[qc.label] = approx ? d.quantile(qc.q, { approx: true }) : d.quantile(qc.q);
-        }
-        return {
-          calls,
-          errors: errs,
-          error_rate: errs.cast(t.Float64).div(calls.cast(t.Float64)),
-          avg_ms: d.mean(),
-          ...qObj,
-        };
-      })
-      .untyped();
-
-    const measures: (readonly [string, Measure])[] = [
-      ["calls", additiveRole()],
-      ["errors", additiveRole()],
-      ["error_rate", ratioRole("errors", "calls")],
-      ["avg_ms", nonAdditiveRole("Average edge latency cannot be summed or averaged unweighted across edges.", "ms")],
-      ...quantiles.map((qc) =>
-        [qc.label, nonAdditiveRole(`Edge latency quantile ${qc.label} cannot be summed or averaged across groups.`, "ms")] as const,
-      ),
-    ];
-    return withOptionalRoles(out, { measures: Object.freeze(measures) }) as unknown as Frame<ServiceDependenciesSchema<Quantiles>>;
-  },
-);
+    if (args.length === 1) {
+      const first = args[0];
+      if (isFrameLike(first)) return buildServiceDependencies(first, {});
+      if (first === undefined || isPlainRecord(first)) {
+        const opts = given(first, "otel.serviceDependencies", ...SERVICE_DEP_KEYS) as ServiceDependenciesOptions;
+        // Eagerly validate option values on curried construction.
+        requireErrorCode(opts.errorCode, "otel.serviceDependencies");
+        unitScale(opts.durationUnit ?? "ns", "ns", "otel.serviceDependencies");
+        requireBool(opts.includeSelfCalls, false, "otel.serviceDependencies", "includeSelfCalls");
+        resolveApproxQuantiles(opts.quantiles, opts.approx, [0.95], "otel.serviceDependencies", "_ms");
+        return (frame: AnyFrame) => buildServiceDependencies(frame, opts);
+      }
+      requireFrame(first, "otel.serviceDependencies", "spans");
+    }
+    return buildServiceDependencies(args[0] as AnyFrame, (args[1] ?? {}) as ServiceDependenciesOptions);
+  }) as (...args: never[]) => unknown,
+) as unknown as ServiceDependenciesFn;
 
 // ---------------------------------------------------------------------------
 // 6. Log analytics & trace-log correlation
@@ -1177,6 +1181,7 @@ export const logSummary: <
   >(
     opts: LogSummaryOptions<By, BucketAs, Service> = {},
   ): FrameFn<S, LogSummarySchema<S, By, BucketAs, Service>> => {
+    const explicitTime = resolveTimeAlias(opts.on, opts.time, "otel.logSummary", "time");
     const sevNumCol = opts.severityText && !opts.severityNumber ? undefined : ident(opts.severityNumber ?? "SeverityNumber");
     const sevTextCol = opts.severityText ? ident(opts.severityText) : undefined;
     const every = opts.every ?? "1m";
@@ -1186,35 +1191,29 @@ export const logSummary: <
 
     return ((frame: Frame<S>) => {
       const raw = requireFrame(frame, "otel.logSummary") as Frame<S>;
-      const timeCol = resolveTimeCol(raw, opts.time, "Timestamp");
+      const timeCol = resolveTimeCol(raw, explicitTime, "Timestamp");
       const serviceCol = resolveServiceCol(raw, opts.service, "ServiceName");
       const byCols = byListOf(opts.by, [serviceCol]);
 
-      const prepared = raw
-        .untyped()
-        .assign((r) => ({
-          [bucketCol]: floorOpts
-            ? r[timeCol]!.dt.floor(every as never, floorOpts as never)
-            : r[timeCol]!.dt.floor(every as never),
-        }))
-        .untyped();
+      const prepared = raw.untyped().assign((r) => ({
+        [bucketCol]: floorOpts
+          ? r[timeCol]!.dt.floor(every as never, floorOpts as never)
+          : r[timeCol]!.dt.floor(every as never),
+      }));
 
       const groupKeys = [bucketCol, ...byCols];
-      const out = prepared
-        .groupBy(groupKeys as never)
-        .agg((r) => {
-          const { isErr, isWarn } = logSeverityPreds(r as unknown as Readonly<Record<string, unknown>>, sevNumCol, sevTextCol);
-          const total = count();
-          const errs = count().where(isErr);
-          const warns = count().where(isWarn);
-          return {
-            total_logs: total,
-            error_logs: errs,
-            warn_logs: warns,
-            error_rate: errs.cast(t.Float64).div(total.cast(t.Float64)),
-          };
-        })
-        .untyped();
+      const out = prepared.groupBy(groupKeys).agg((r) => {
+        const { isErr, isWarn } = logSeverityPreds(r as unknown as Readonly<Record<string, unknown>>, sevNumCol, sevTextCol);
+        const total = count();
+        const errs = count().where(isErr);
+        const warns = count().where(isWarn);
+        return {
+          total_logs: total,
+          error_logs: errs,
+          warn_logs: warns,
+          error_rate: errs.cast(t.Float64).div(total.cast(t.Float64)),
+        };
+      });
 
       return withOptionalRoles(out, {
         measures: Object.freeze([
@@ -1254,44 +1253,36 @@ export const correlateLogs: <F extends AnyFrame>(
     const sevTextCol = opts.severityText ? ident(opts.severityText) : undefined;
 
     const logsFrame = (logs as Frame<DynamicSchema>).untyped();
-    const renamedLogs = logsFrame
-      .select((r) => ({
-        [spanTraceCol]: r[logTraceCol]!,
-        ...(bySpan ? { [spanIdCol]: r[logSpanCol]! } : {}),
-        ...(sevNumCol ? { __sev_num: r[sevNumCol]! } : {}),
-        ...(sevTextCol ? { __sev_txt: r[sevTextCol]! } : {}),
-      }))
-      .untyped();
+    const renamedLogs = logsFrame.select((r) => ({
+      [spanTraceCol]: r[logTraceCol]!,
+      ...(bySpan ? { [spanIdCol]: r[logSpanCol]! } : {}),
+      ...(sevNumCol ? { __sev_num: r[sevNumCol]! } : {}),
+      ...(sevTextCol ? { __sev_txt: r[sevTextCol]! } : {}),
+    }));
 
     const joinKeys = bySpan ? [spanTraceCol, spanIdCol] : [spanTraceCol];
-    const logAgg = renamedLogs
-      .groupBy(joinKeys as never)
-      .agg((r) => {
-        const { isErr, isWarn } = logSeverityPreds(
-          r as unknown as Readonly<Record<string, unknown>>,
-          sevNumCol ? "__sev_num" : undefined,
-          sevTextCol ? "__sev_txt" : undefined,
-        );
-        return {
-          __log_count: count(),
-          __error_log_count: count().where(isErr),
-          __warn_log_count: count().where(isWarn),
-        };
-      })
-      .untyped();
+    const logAgg = renamedLogs.groupBy(joinKeys).agg((r) => {
+      const { isErr, isWarn } = logSeverityPreds(
+        r as unknown as Readonly<Record<string, unknown>>,
+        sevNumCol ? "__sev_num" : undefined,
+        sevTextCol ? "__sev_txt" : undefined,
+      );
+      return {
+        __log_count: count(),
+        __error_log_count: count().where(isErr),
+        __warn_log_count: count().where(isWarn),
+      };
+    });
 
     const joined = (spans as unknown as Frame<DynamicSchema>)
       .untyped()
-      .join(logAgg, { on: joinKeys as never, how: "left" })
-      .untyped()
+      .join(logAgg, { on: joinKeys, how: "left" })
       .assign((r) => ({
         log_count: r["__log_count"]!.fillNull(0),
         error_log_count: r["__error_log_count"]!.fillNull(0),
         warn_log_count: r["__warn_log_count"]!.fillNull(0),
       }))
-      .untyped()
-      .drop("__log_count" as never, "__error_log_count" as never, "__warn_log_count" as never)
-      .untyped();
+      .drop("__log_count", "__error_log_count", "__warn_log_count");
 
     const logCountMeasure = bySpan
       ? additiveRole()

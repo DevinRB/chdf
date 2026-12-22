@@ -62,11 +62,11 @@ export const issuesWithPull = () =>
     .leftJoin(latestOpenPull(), { on: "number" })
     .leftJoin(latestMergedPull(), { on: "number" })
     .assign((r) => ({
-      pull: when([[r.open_pull.notNull(), r.open_pull]], r.merged_pull),
+      pull: coalesce(r.open_pull, r.merged_pull),
       candidate_at: r.open_updated_at.fillNull(r.updated_at),
     }))
     .assign((r) => ({
-      active_at: when([[r.candidate_at.gt(r.updated_at), r.candidate_at]], r.updated_at),
+      active_at: r.candidate_at.greatest(r.updated_at),
     }));
 
 /** Latest workflow run per `(head_sha, workflow)` aggregated to commit CI status via `latestBy` + `when` (#80). */
@@ -826,10 +826,10 @@ export const questions: readonly Question[] = [
           norm_title: r.title.str.upper().str.replaceRegex("[^A-Z0-9]", ""),
           words: r.title.str.trim().str.split(" ").arr.len(),
           colon_pos: r.title.str.position(":"),
-          quarter: r.created_at.dt.quarter({ tz: "UTC" }),
-          iso_week: r.created_at.dt.week({ tz: "UTC" }),
-          dow: r.created_at.dt.dayOfWeek({ tz: "UTC" }),
-          created_day: r.created_at.dt.format("%Y-%m-%d", { tz: "UTC" }),
+          quarter: r.created_at.dt.quarter(),
+          iso_week: r.created_at.dt.week(),
+          dow: r.created_at.dt.dayOfWeek(),
+          created_day: r.created_at.dt.format("%Y-%m-%d"),
           resolved_at: coalesce(r.closed_at, r.updated_at),
         }))
         .sortBy("issue_code"),
@@ -869,7 +869,7 @@ export const questions: readonly Question[] = [
           { on: "head_sha", expect: "1:m" },
         )
         .groupBy(["number", "head_sha"])
-        .agg(() => ({ runs: count() }))
+        .agg({ runs: count() })
         .sortBy("number"),
   },
   {
@@ -891,14 +891,14 @@ export const questions: readonly Question[] = [
         .filter((r) => r.state.is.open)
         .select((r) => ({
           number: r.number,
-          created_month_end: r.created_at.lastDayOfMonth({ tz: "UTC" }),
-          created_is_eom: r.created_at.isEndOfMonth({ tz: "UTC" }),
-          created_quarter_start: r.created_at.startOfQuarter({ tz: "UTC" }),
+          created_month_end: r.created_at.lastDayOfMonth(),
+          created_is_eom: r.created_at.isEndOfMonth(),
+          created_quarter_start: r.created_at.startOfQuarter(),
           prev_month_at: r.created_at.addMonths(-1),
-          lookback_35d_date: r.created_at.lastDayOfMonth({ tz: "UTC" }).addDays(-35),
-          next_quarter_end: r.created_at.startOfQuarter({ tz: "UTC" }).addMonths(3).addDays(-1),
-          date_is_eom: r.created_at.lastDayOfMonth({ tz: "UTC" }).isEndOfMonth(),
-          date_soq: r.created_at.lastDayOfMonth({ tz: "UTC" }).startOfQuarter(),
+          lookback_35d_date: r.created_at.lastDayOfMonth().addDays(-35),
+          next_quarter_end: r.created_at.startOfQuarter().addMonths(3).addDays(-1),
+          date_is_eom: r.created_at.lastDayOfMonth().isEndOfMonth(),
+          date_soq: r.created_at.lastDayOfMonth().startOfQuarter(),
         }))
         .sortBy("number"),
   },
@@ -962,20 +962,20 @@ export const questions: readonly Question[] = [
         .filter((r) => r.state.is.open)
         .select((r) => ({
           number: r.number,
-          created_week_start: r.created_at.startOfWeek({ tz: "UTC" }),
-          created_month_start: r.created_at.startOfMonth({ tz: "UTC" }),
-          created_year_start: r.created_at.startOfYear({ tz: "UTC" }),
-          created_quarter_end: r.created_at.endOfQuarter({ tz: "UTC" }),
-          created_year_end: r.created_at.endOfYear({ tz: "UTC" }),
+          created_week_start: r.created_at.startOfWeek(),
+          created_month_start: r.created_at.startOfMonth(),
+          created_year_start: r.created_at.startOfYear(),
+          created_quarter_end: r.created_at.endOfQuarter(),
+          created_year_end: r.created_at.endOfYear(),
           ny_next_month_at: r.created_at.addMonths(1, { tz: "America/New_York" }),
           ny_prev_day_at: r.created_at.addDays(-1, { tz: "America/New_York" }),
-          next_year_date: r.created_at.startOfYear({ tz: "UTC" }).addYears(1),
-          two_weeks_later: r.created_at.startOfWeek({ tz: "UTC" }).addWeeks(2),
-          open_months: now().dt.diff(r.created_at, "mo", { tz: "UTC" }),
-          update_lag_quarters: r.updated_at.dt.diff(r.created_at, "q", { tz: "UTC" }),
+          next_year_date: r.created_at.startOfYear().addYears(1),
+          two_weeks_later: r.created_at.startOfWeek().addWeeks(2),
+          open_months: now().dt.diff(r.created_at, "mo"),
+          update_lag_quarters: r.updated_at.dt.diff(r.created_at, "q"),
           created_date32: r.created_at.cast(t.Date32),
           created_ms: r.created_at.cast(t.DateTime64(3, "UTC")),
-          month_end_ts: r.created_at.endOfYear({ tz: "UTC" }).cast(t.DateTime64(3, "UTC")),
+          month_end_ts: r.created_at.endOfYear().cast(t.DateTime64(3, "UTC")),
         }))
         .sortBy("number"),
   },
@@ -987,7 +987,7 @@ export const questions: readonly Question[] = [
       completedRuns()
         .filter((r) =>
           r.created_at
-            .startOfQuarter({ tz: "UTC" })
+            .startOfQuarter()
             .ge(lit("2026-01-01", t.Date32))
             .and(r.created_at.plus("1d").gt("2026-01-01T00:00:00Z")),
         )
@@ -1300,7 +1300,7 @@ export const questions: readonly Question[] = [
       issues
         .filter((r) =>
           all(
-            any(r.state.eq("open"), r.created_at.endOfWeek({ tz: "UTC" }).ge(agoDate("365d", { tz: "UTC" }))),
+            any(r.state.eq("open"), r.created_at.endOfWeek().ge(agoDate("365d", { tz: "UTC" }))),
             r.kind.notIn(["experiment"]),
             undefined,
           ),
@@ -1314,8 +1314,8 @@ export const questions: readonly Question[] = [
           title_mentions_kind: r.title.str.icontains(r.kind),
           closed_matches_updated: r.closed_at.eqNullSafe(r.updated_at),
           parsed_num: r.title.str.extract("#([0-9]+)").nullIf("").tryCast(t.Int64),
-          eom: r.created_at.dt.endOfMonth({ tz: "UTC" }),
-          eow: r.created_at.dt.endOfWeek({ tz: "UTC" }),
+          eom: r.created_at.dt.endOfMonth(),
+          eow: r.created_at.dt.endOfWeek(),
           created_ms: r.created_at.dt.toUnixTimestamp("ms"),
           inv_num: r.number.rdiv(1),
           remaining_to_1000: r.number.rsub(1000),
@@ -1396,7 +1396,7 @@ export const questions: readonly Question[] = [
       const pushCounts = completedRuns().filter({ event: "push" }).countBy("workflow", { as: "push_runs", sort: false });
       const prCounts = completedRuns().filter({ event: "pull_request" }).countBy("workflow", { as: "runs", sort: false });
       const eventMix = pushCounts.fullJoin(prCounts, { on: "workflow", select: { pr_runs: "runs" } });
-      const globalTotals = completedRuns().agg(() => ({ global_runs: count() }));
+      const globalTotals = completedRuns().agg({ global_runs: count() });
       return seq
         .leftJoin(asofSummary, { on: "workflow", select: ["matched_push_dur"] })
         .leftJoin(eventMix, { on: "workflow", select: ["push_runs", "pr_runs"] })
@@ -1466,5 +1466,25 @@ export const questions: readonly Question[] = [
         }))
         .unpivot({ columns: ["runs", "total_s"], nameAs: "metric", valueAs: "val" })
         .sortBy("workflow", "conclusion", "metric"),
+  },
+  {
+    id: "ci-pack-role-defaults",
+    asks: "Per workflow, what are its role-defaulted daily OHLCV bar count and 95% duration CVaR tail summary alongside daily active workflow coverage?",
+    // Exercises ADR 0190 (#573): role-defaulted `ts.ohlcv` (omitted `on` -> `eventTime`), role-defaulted `qf.cvar` (omitted `by` -> `entityKeys`), and `analytics.dauMau` uniform `on` alias.
+    frame: () => {
+      const bars = completedRuns()
+        .pipe(ts.ohlcv({ every: "1d", price: "duration_s", by: "workflow", orderBy: ["created_at", "id"] }))
+        .groupBy("workflow")
+        .agg((r) => ({ bar_days: count(), max_close_s: r.close.max() }));
+      // `workflow` group key is inherited at runtime from `completedRuns()`'s `entityKeys` role (decision 0190).
+      const tail = completedRuns().pipe(qf.cvar({ returns: "duration_s", confidence: 0.95 })).untyped();
+      const activeDays = completedRuns()
+        .pipe(analytics.dauMau({ on: "created_at" }))
+        .agg({ active_days: count() });
+      return bars
+        .leftJoin(tail, { on: "workflow" })
+        .crossJoin(activeDays, { select: ["active_days"] })
+        .sortBy("workflow");
+    },
   },
 ];

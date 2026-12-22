@@ -3736,7 +3736,31 @@ export type SchemaOf<R extends { readonly [name: string]: Typed }> = {
   readonly [K in keyof R]: R[K] extends Typed<Kind, infer T, infer N> ? ColType<T, N> : never;
 };
 
-export type Assigned<S extends Schema, R extends ExprRecord> = Simplify<Omit<S, keyof R> & SchemaOf<R>>;
+type IsDynamic<S extends Schema> =
+  0 extends 1 & S
+    ? false
+    : string extends keyof S
+      ? [S[string]["dtype"]] extends [TAny]
+        ? [TAny] extends [S[string]["dtype"]]
+          ? true
+          : false
+        : false
+      : false;
+
+type KeepDynamic<S extends Schema, Out extends Schema> =
+  IsDynamic<S> extends true ? DynamicSchema : Out;
+
+export type Assigned<S extends Schema, R extends ExprRecord> =
+  IsDynamic<S> extends true ? DynamicSchema : Simplify<Omit<S, keyof R> & SchemaOf<R>>;
+
+type DynamicPick<S extends Schema, K extends keyof S> =
+  IsDynamic<S> extends true ? DynamicSchema : Simplify<Pick<S, K>>;
+
+type DynamicOmit<S extends Schema, K extends keyof S> =
+  IsDynamic<S> extends true ? DynamicSchema : Simplify<Omit<S, K>>;
+
+type SelectNames<S extends Schema, K extends keyof S & string> =
+  IsDynamic<S> extends true ? readonly K[] : readonly [K, ...K[]];
 
 export type Renamed<S extends Schema, M extends { readonly [K in keyof S]?: string }> = {
   readonly [K in keyof S as K extends keyof M ? (M[K] extends string ? M[K] : K) : K]: S[K];
@@ -3787,15 +3811,17 @@ type CheckScopedRoleKeys<R, Col extends string> =
 export type WithRoleHints<
   S extends Schema,
   R extends ScopedRoles<keyof S & string>,
-> = Simplify<{
-  readonly [K in keyof S]: K extends string
-    ? S[K] extends ColType<TStr<infer H, infer B>, infer N>
-      ? [ExtractDimValues<R["dimensions"], K>] extends [never]
-        ? (R["concordance"] extends true ? ("" extends B ? ColType<TStr<H, "*">, N> : S[K]) : S[K])
-        : ColType<TStr<ExtractDimValues<R["dimensions"], K>, R["concordance"] extends true ? ("" extends B ? "*" : B) : B>, N>
-      : S[K]
-    : S[K];
-}>;
+> = IsDynamic<S> extends true
+  ? DynamicSchema
+  : Simplify<{
+      readonly [K in keyof S]: K extends string
+        ? S[K] extends ColType<TStr<infer H, infer B>, infer N>
+          ? [ExtractDimValues<R["dimensions"], K>] extends [never]
+            ? (R["concordance"] extends true ? ("" extends B ? ColType<TStr<H, "*">, N> : S[K]) : S[K])
+            : ColType<TStr<ExtractDimValues<R["dimensions"], K>, R["concordance"] extends true ? ("" extends B ? "*" : B) : B>, N>
+          : S[K]
+        : S[K];
+    }>;
 
 /**
  * Record-shorthand filter criteria (§5.2, decision 0080): each entry expands to
@@ -3870,14 +3896,20 @@ type FillNullCol<C extends ColType, V> =
       : ColType<C["dtype"], false>;
 
 /** Output schema of `fillNull(spec)`: narrows columns filled with non-null fallbacks to `nullable: false`. */
-export type FillNullSchema<S extends Schema, R> = Simplify<{
-  readonly [K in keyof S]: K extends keyof R ? FillNullCol<S[K], R[K]> : S[K];
-}>;
+export type FillNullSchema<S extends Schema, R> =
+  IsDynamic<S> extends true
+    ? DynamicSchema
+    : Simplify<{
+        readonly [K in keyof S]: K extends keyof R ? FillNullCol<S[K], R[K]> : S[K];
+      }>;
 
 /** Output schema of `dropNull(...cols)`: narrows dropped-null columns to `nullable: false`. */
-export type DropNull<S extends Schema, K extends keyof S = keyof S> = Simplify<{
-  readonly [P in keyof S]: P extends K ? ColType<S[P]["dtype"], false> : S[P];
-}>;
+export type DropNull<S extends Schema, K extends keyof S = keyof S> =
+  IsDynamic<S> extends true
+    ? DynamicSchema
+    : Simplify<{
+        readonly [P in keyof S]: P extends K ? ColType<S[P]["dtype"], false> : S[P];
+      }>;
 
 /** Per-column type conversion map for `Frame.cast(spec)` (decision 0188). */
 export type CastSpec<S extends Schema> = {
@@ -3888,18 +3920,24 @@ export type CastSpec<S extends Schema> = {
 };
 
 /** Output schema of `cast(spec)`: updates cast columns' dtypes and widens nullability per `CoreOps.cast`. */
-export type CastSchema<S extends Schema, R> = Simplify<{
-  readonly [K in keyof S]: K extends keyof R
-    ? R[K] extends TypeSpec<infer U, infer UN>
-      ? ColType<U, Or<S[K]["nullable"], UN>>
-      : S[K]
-    : S[K];
-}>;
+export type CastSchema<S extends Schema, R> =
+  IsDynamic<S> extends true
+    ? DynamicSchema
+    : Simplify<{
+        readonly [K in keyof S]: K extends keyof R
+          ? R[K] extends TypeSpec<infer U, infer UN>
+            ? ColType<U, Or<S[K]["nullable"], UN>>
+            : S[K]
+          : S[K];
+      }>;
 
 /** Output schema of `assignEach(cols, fn)` replacing each column in `K` with `fn`'s return type. */
-export type AssignEachSchema<S extends Schema, K extends keyof S, Out extends RowValue> = Simplify<{
-  readonly [P in keyof S]: P extends K ? ColType<Out[typeof dtypeTag], Out[typeof nullTag]> : S[P];
-}>;
+export type AssignEachSchema<S extends Schema, K extends keyof S, Out extends RowValue> =
+  IsDynamic<S> extends true
+    ? DynamicSchema
+    : Simplify<{
+        readonly [P in keyof S]: P extends K ? ColType<Out[typeof dtypeTag], Out[typeof nullTag]> : S[P];
+      }>;
 
 /** Options for `groupBy(..., options)`. */
 export interface GroupByOptions {
@@ -4026,13 +4064,15 @@ export type PivotSchema<
   Vals,
   A,
   Total,
-> = AsSchema<
-  Simplify<
-    Pick<S, By> &
-    { readonly [P in PivotKeys<S, On, Vals>]: PivotAggCol<A> } &
-    { readonly [P in PivotTotalName<Total>]: PivotAggCol<A> }
-  >
->;
+> = IsDynamic<S> extends true
+  ? DynamicSchema
+  : AsSchema<
+      Simplify<
+        Pick<S, By> &
+        { readonly [P in PivotKeys<S, On, Vals>]: PivotAggCol<A> } &
+        { readonly [P in PivotTotalName<Total>]: PivotAggCol<A> }
+      >
+    >;
 
 export type SortItem<S extends Schema> =
   | (keyof S & string)
@@ -4096,9 +4136,13 @@ type MismatchedJoinKey<L extends Schema, R extends Schema, On> =
     : On extends readonly (infer Item)[] ? MismatchedJoinItem<L, R, Item> : MismatchedJoinItem<L, R, On>;
 
 type CheckJoinBrands<L extends Schema, R extends Schema, On> =
-  [MismatchedJoinKey<L, R, NoInfer<On>>] extends [never]
+  string extends keyof L
     ? unknown
-    : { readonly [dtypeTag]: `Identifier brand mismatch on join key: ${MismatchedJoinKey<L, R, NoInfer<On>> & string}` };
+    : string extends keyof R
+      ? unknown
+      : [MismatchedJoinKey<L, R, NoInfer<On>>] extends [never]
+        ? unknown
+        : { readonly [dtypeTag]: `Identifier brand mismatch on join key: ${MismatchedJoinKey<L, R, NoInfer<On>> & string}` };
 
 type LeftKeysItem<Item> =
   Item extends string ? Item :
@@ -4276,7 +4320,7 @@ export interface AsofOptions<
   readonly select?: Sel;
 }
 
-type OuterCol<C extends ColType> = C["dtype"] extends { readonly t: "array" | "map" | "tuple" | "json" }
+type OuterCol<C extends ColType> = C["dtype"] extends { readonly t: "array" | "map" | "tuple" | "json" | "any" }
   ? C
   : ColType<C["dtype"], true>;
 
@@ -4297,11 +4341,17 @@ type UnionDType<A extends ValidType, B extends ValidType> =
       : FullKeyDType<A, B>;
 
 type UnionCol<A extends ColType, B extends ColType> =
-  A["dtype"] extends { readonly t: "array" | "map" | "tuple" | "json" }
-    ? ColType<UnionDType<A["dtype"], B["dtype"]>, false>
-    : ColType<UnionDType<A["dtype"], B["dtype"]>, Or<A["nullable"], B["nullable"]>>;
+  A["dtype"] extends TAny
+    ? ColType<TAny, boolean>
+    : B["dtype"] extends TAny
+      ? ColType<TAny, boolean>
+      : A["dtype"] extends { readonly t: "array" | "map" | "tuple" | "json" }
+        ? ColType<UnionDType<A["dtype"], B["dtype"]>, false>
+        : ColType<UnionDType<A["dtype"], B["dtype"]>, Or<A["nullable"], B["nullable"]>>;
 
-export type UnionByName<A extends Schema, B extends Schema, AllowMissing extends boolean = true> = Simplify<
+type SimplifySchema<T> = { readonly [K in keyof T]: T[K] } & {};
+
+export type UnionByName<A extends Schema, B extends Schema, AllowMissing extends boolean = true> = SimplifySchema<
   {
     readonly [K in keyof A & string]: K extends keyof B
       ? UnionCol<A[K], B[K]>
@@ -4351,6 +4401,13 @@ type JoinRightSide<L extends Schema, R extends Schema, On, How extends JoinHow, 
             }
           : unknown;
 
+type JoinRightOrDyn<L extends Schema, R extends Schema, On, How extends JoinHow, RS extends string, Sel> =
+  IsDynamic<L> extends true
+    ? {}
+    : IsDynamic<R> extends true
+      ? DynamicSchema
+      : JoinRightSide<L, R, On, How, RS, Sel>;
+
 export type Joined<
   L extends Schema,
   R extends Schema,
@@ -4361,16 +4418,31 @@ export type Joined<
 > = How extends "semi" | "anti"
   ? L
   : How extends "full"
-    ? Simplify<
+    ? SimplifySchema<
         {
-          readonly [K in keyof L & string]: K extends LeftKeys<On>
-            ? RightKeyOf<On, K> extends keyof R
-              ? ColType<FullKeyDType<L[K]["dtype"], R[RightKeyOf<On, K>]["dtype"]>, Or<L[K]["nullable"], R[RightKeyOf<On, K>]["nullable"]>>
-              : L[K]
-            : OuterCol<L[K]>;
-        } & JoinRightSide<L, R, On, "full", RS, Sel>
+          readonly [K in keyof L & string]: L[K]["dtype"] extends TAny
+            ? L[K]
+            : K extends LeftKeys<On>
+              ? RightKeyOf<On, K> extends keyof R
+                ? ColType<FullKeyDType<L[K]["dtype"], R[RightKeyOf<On, K>]["dtype"]>, Or<L[K]["nullable"], R[RightKeyOf<On, K>]["nullable"]>>
+                : L[K]
+              : OuterCol<L[K]>;
+        } & JoinRightOrDyn<L, R, On, "full", RS, Sel>
       >
-    : Simplify<L & JoinRightSide<L, R, On, How, RS, Sel>>;
+    : SimplifySchema<L & JoinRightOrDyn<L, R, On, How, RS, Sel>>;
+
+type AsofJoined<
+  L extends Schema,
+  R extends Schema,
+  On,
+  How extends "left" | "inner",
+  RS extends string,
+  Status extends string,
+  Sel = undefined,
+> = SimplifySchema<
+  Joined<L, R, On, How, RS, Sel> &
+    (IsDynamic<L> extends true ? {} : { readonly [P in Status]: ColType<MatchStatus, false> })
+>;
 
 export type ResampleFill =
   | "none"
@@ -4405,11 +4477,11 @@ export interface Grouped<S extends Schema, Keys extends Schema | keyof S = keyof
   agg<R extends AggRecord, const Totals extends boolean = false>(
     build: ((r: RowOf<S>) => R) | R,
     options?: { readonly totals?: Totals },
-  ): Frame<Simplify<(Totals extends true ? NullableKeys<GroupedKeys<S, Keys>> : GroupedKeys<S, Keys>) & SchemaOf<R>>>;
+  ): Frame<KeepDynamic<S, Simplify<(Totals extends true ? NullableKeys<GroupedKeys<S, Keys>> : GroupedKeys<S, Keys>) & SchemaOf<R>>>>;
   /** Sugar for `.agg({ [as]: count() })` (default `as = "count"`, decision 0188). */
   count<const As extends string = "count">(
     as?: As,
-  ): Frame<Simplify<GroupedKeys<S, Keys> & { readonly [P in As]: ColType<TInt<64, false>, false> }>>;
+  ): Frame<KeepDynamic<S, Simplify<GroupedKeys<S, Keys> & { readonly [P in As]: ColType<TInt<64, false>, false> }>>>;
   /** Append a ratio-safe grand-total row with NULL scalar group keys when aggregating (decision 0188). */
   withTotals(): Grouped<S, AsSchema<NullableKeys<GroupedKeys<S, Keys>>>>;
   /** Emit hierarchical prefix subtotals and grand total via ClickHouse `GROUP BY ... WITH ROLLUP` (subtotal keys are `Nullable`, decision 0193). */
@@ -4449,12 +4521,15 @@ export type UnpivotSchema<
   Cols extends readonly (keyof S & string)[],
   NameAs extends string = "name",
   ValueAs extends string = "value",
-> = Simplify<
-  Omit<S, Cols[number] | NameAs | ValueAs> & {
-    readonly [P in NameAs]: ColType<TStr, false>;
-  } & {
-    readonly [P in ValueAs]: UnpivotValueCol<S, Cols>;
-  }
+> = KeepDynamic<
+  S,
+  Simplify<
+    Omit<S, Cols[number] | NameAs | ValueAs> & {
+      readonly [P in NameAs]: ColType<TStr, false>;
+    } & {
+      readonly [P in ValueAs]: UnpivotValueCol<S, Cols>;
+    }
+  >
 >;
 
 /** Options for `Frame.sample()` / `LocalFrame.sample()` (decision 0193). */
@@ -4476,7 +4551,7 @@ export interface Resampled<S extends Schema, On extends keyof S, Keys extends ke
   /** One row per bucket and key. The bucket column keeps the name of `on` and is never NULL. */
   agg<R extends AggRecord>(
     build: ((r: RowOf<S>) => R) | R,
-  ): Frame<Simplify<Pick<S, Keys> & { readonly [P in On]: ColType<TTime, false> } & FilledSchema<R, Fill>>>;
+  ): Frame<KeepDynamic<S, Simplify<Pick<S, Keys> & { readonly [P in On]: ColType<TTime, false> } & FilledSchema<R, Fill>>>>;
 }
 
 export interface ExplodeOptions<As extends string = string, Outer extends boolean = false> {
@@ -4494,7 +4569,9 @@ type ExplodeElem<C extends ColType, Outer extends boolean> =
       : never;
 
 export type Exploded<S extends Schema, K extends keyof S & string, As extends string, Outer extends boolean> =
-  Simplify<Omit<S, As> & { readonly [P in As]: ExplodeElem<S[K], Outer> }>;
+  IsDynamic<S> extends true
+    ? DynamicSchema
+    : Simplify<Omit<S, As> & { readonly [P in As]: ExplodeElem<S[K], Outer> }>;
 
 /**
  * When to run a pre-flight `EXPLAIN ESTIMATE` round-trip (§11.1).
@@ -4816,24 +4893,26 @@ export interface Frame<S extends Schema = DynamicSchema> {
   /** Filter rows using window (or mixed row/window) predicates without manual `assign -> filter -> drop` staging (decisions 0139, 0178). */
   qualify(...predicates: readonly Predicate<S>[]): Frame<S>;
   /** Pick output columns, compute projected expressions, rename via `{ alias: "col" }`, or mix names and `{ alias: ... }` records. */
-  select<const K extends keyof S & string>(...names: readonly [K, ...K[]]): Frame<Simplify<Pick<S, K>>>;
-  select<R extends ExprRecord>(build: (r: RowOf<S>) => R): Frame<Simplify<SchemaOf<R>>>;
-  select<const R extends SelectRecord<S>>(spec: R): Frame<Simplify<SelectSchema<S, R>>>;
+  select<const K extends keyof S & string>(...names: SelectNames<S, K>): Frame<DynamicPick<S, K>>;
+  select<R extends ExprRecord>(build: (r: RowOf<S>) => R): Frame<KeepDynamic<S, Simplify<SchemaOf<R>>>>;
+  select<const R extends SelectRecord<S>>(spec: R): Frame<KeepDynamic<S, Simplify<SelectSchema<S, R>>>>;
   select<const Items extends readonly [SelectItem<S>, SelectItem<S>, ...SelectItem<S>[]]>(
     ...items: Items
-  ): Frame<AsSchema<Simplify<MergeSelectItems<S, Items>>>>;
+  ): Frame<KeepDynamic<S, AsSchema<Simplify<MergeSelectItems<S, Items>>>>>;
   /** Select every column whose name matches a regex or predicate; desugars to `select()` (throws `E-TYPE` if none match; requires a known schema, decision 0188). */
   selectMatching(pattern: RegExp | ((name: keyof S & string) => boolean)): Frame<DynamicSchema>;
   /** Remove one or more columns while keeping all remaining columns. */
-  drop<const K extends keyof S & string = never>(...names: readonly K[]): Frame<Simplify<Omit<S, K>>>;
+  drop<const K extends keyof S & string = never>(...names: readonly K[]): Frame<DynamicOmit<S, K>>;
   /** Drop every column whose name matches a regex or predicate; desugars to `drop()` (no-op if none match; requires a known schema). */
   dropMatching(pattern: RegExp | ((name: keyof S & string) => boolean)): Frame<DynamicSchema>;
   /** Rename columns in place without changing their values or order. */
-  rename<const M extends { readonly [K in keyof S]?: string }>(names: M): Frame<AsSchema<Simplify<Renamed<S, M>>>>;
+  rename<const M extends { readonly [K in keyof S]?: string }>(
+    names: M,
+  ): Frame<KeepDynamic<S, AsSchema<Simplify<Renamed<S, M>>>>>;
   /** Rename columns via callback, regex replacement, or `{ prefix?, suffix?, match? }`; desugars to `rename()` (no-op if unchanged; requires a known schema). */
   renameWith<const P extends string = "", const Suf extends string = "">(
     options: { readonly prefix?: P; readonly suffix?: Suf; readonly match?: never },
-  ): Frame<AsSchema<Simplify<{ readonly [K in keyof S & string as `${P}${K}${Suf}`]: S[K] }>>>;
+  ): Frame<KeepDynamic<S, AsSchema<Simplify<{ readonly [K in keyof S & string as `${P}${K}${Suf}`]: S[K] }>>>>;
   renameWith(
     options: { readonly prefix?: string; readonly suffix?: string; readonly match: RegExp | ((name: keyof S & string) => boolean) },
   ): Frame<DynamicSchema>;
@@ -4896,13 +4975,13 @@ export interface Frame<S extends Schema = DynamicSchema> {
   countBy<const K extends keyof S & string, const As extends string = "count">(
     keys: readonly [K, ...K[]],
     options?: CountByOptions<As>,
-  ): Frame<Simplify<Pick<S, K> & { readonly [P in As]: ColType<TInt<64, false>, false> }>>;
+  ): Frame<KeepDynamic<S, Simplify<Pick<S, K> & { readonly [P in As]: ColType<TInt<64, false>, false> }>>>;
   countBy<const K extends keyof S & string>(
     ...keys: readonly [K, ...K[]]
-  ): Frame<Simplify<Pick<S, K> & { readonly count: ColType<TInt<64, false>, false> }>>;
+  ): Frame<KeepDynamic<S, Simplify<Pick<S, K> & { readonly count: ColType<TInt<64, false>, false> }>>>;
   countBy<const K extends keyof S & string, const As extends string = "count">(
     ...args: readonly [K, ...K[], CountByOptions<As>]
-  ): Frame<Simplify<Pick<S, K> & { readonly [P in As]: ColType<TInt<64, false>, false> }>>;
+  ): Frame<KeepDynamic<S, Simplify<Pick<S, K> & { readonly [P in As]: ColType<TInt<64, false>, false> }>>>;
   /**
    * Converts NaN to NULL in every float column, for pandas-style missing
    * values in one call (S3). It expands to one assignment per float column,
@@ -4926,9 +5005,9 @@ export interface Frame<S extends Schema = DynamicSchema> {
     ...args: readonly [...Items, GroupByOptions]
   ): Grouped<S, AsSchema<Simplify<MergeGroupItems<S, Items>>>>;
   /** Reduces the whole frame to one row: `groupBy` with no keys (S4). */
-  agg<R extends AggRecord>(build: ((r: RowOf<S>) => R) | R): Frame<Simplify<SchemaOf<R>>>;
+  agg<R extends AggRecord>(build: ((r: RowOf<S>) => R) | R): Frame<KeepDynamic<S, Simplify<SchemaOf<R>>>>;
   /** Append a ratio-safe grand-total row with NULL scalar group keys to a grouped frame (re-evaluating reductions on the pre-agg input, decision 0188). */
-  withTotals(): Frame<AsSchema<Simplify<NullableKeys<S>>>>;
+  withTotals(): Frame<KeepDynamic<S, AsSchema<Simplify<NullableKeys<S>>>>>;
   /** Pivot rows into wide columns using conditional `.where(r[on].eq(val))` aggregations (auto-inferring `values` for `TEnum` columns; `agg` defaults to `count()`, decision 0188). */
   pivot<
     On extends keyof S & string,
@@ -5015,7 +5094,7 @@ export interface Frame<S extends Schema = DynamicSchema> {
   >(
     right: Frame<S2>,
     options: AsofOptions<S, S2, On, How, RS, Status, Sel> & CheckJoinBrands<S, S2, On>,
-  ): Frame<Simplify<Joined<S, S2, On, How, RS, Sel> & { readonly [P in Status]: ColType<MatchStatus, false> }>>;
+  ): Frame<AsofJoined<S, S2, On, How, RS, Status, Sel>>;
   /** Vertically concatenate frames with matching column names and types (`UNION ALL`). */
   union(...others: readonly Frame<S>[]): Frame<S>;
   /** Schema-widening `UNION ALL` aligning columns by name in first-seen order (`allowMissing` defaults to `true`, decision 0178). */
@@ -6788,15 +6867,17 @@ export declare const build: Builders;
 
 export interface OhlcvOptions<
   S extends Schema,
-  T extends TemporalKey<S>,
-  P extends NumericKey<S>,
+  T extends TemporalKey<S> = TemporalKey<S>,
+  P extends NumericKey<S> = NumericKey<S>,
   Q extends NumericKey<S> = never,
   B extends keyof S & string = never,
 > {
-  readonly on: T;
+  /** Date or timestamp column to bucket; defaults to the frame's declared `eventTime` role (decision 0190). */
+  readonly on?: T;
   readonly every: DurationInput;
   readonly price: P;
   readonly size?: Q;
+  /** Grouping key column(s); omitted aggregates all rows per bucket (matching `Frame.resample`). */
   readonly by?: B | readonly B[];
   readonly orderBy?: OrderSpec;
   readonly tz?: string;
@@ -6806,8 +6887,8 @@ export interface OhlcvOptions<
 
 export type OhlcvSchema<
   S extends Schema,
-  T extends TemporalKey<S>,
-  P extends NumericKey<S>,
+  T extends TemporalKey<S> = TemporalKey<S>,
+  P extends NumericKey<S> = NumericKey<S>,
   Q extends NumericKey<S> = never,
   B extends keyof S & string = never,
 > = AsSchema<
@@ -6843,8 +6924,9 @@ export type RollingStatsOptions<
   | {
       readonly rows: number;
       readonly orderBy?: OrderSpec;
+      /** Uniform time/order column alias for `orderBy` (defaults to `eventTime` role, decision 0190). */
+      readonly on?: TemporalKey<S>;
       readonly window?: never;
-      readonly on?: never;
       readonly closed?: never;
     }
 ) & {
@@ -6881,6 +6963,8 @@ export interface ReturnsOptions<
   readonly kind?: Kind;
   readonly by?: (keyof S & string) | readonly (keyof S & string)[];
   readonly orderBy?: OrderSpec;
+  /** Uniform time/order column alias for `orderBy` (defaults to `eventTime` role, decision 0190). */
+  readonly on?: TemporalKey<S>;
   readonly as?: As;
 }
 
@@ -6906,8 +6990,9 @@ export type ZScoreOptions<
   | {
       readonly rows: number;
       readonly orderBy?: OrderSpec;
+      /** Uniform time/order column alias for `orderBy` (defaults to `eventTime` role, decision 0190). */
+      readonly on?: TemporalKey<S>;
       readonly window?: never;
-      readonly on?: never;
       readonly closed?: never;
     }
 ) & {
@@ -6956,6 +7041,8 @@ export interface LagFeaturesOptions<
   readonly lags: Lags;
   readonly by?: (keyof S & string) | readonly (keyof S & string)[];
   readonly orderBy?: OrderSpec;
+  /** Uniform time/order column alias for `orderBy` (defaults to `eventTime` role, decision 0190). */
+  readonly on?: TemporalKey<S>;
   readonly prefix?: Prefix;
 }
 
@@ -6976,8 +7063,8 @@ export type LagFeaturesSchema<
 export declare const ts: {
   readonly ohlcv: <
     S extends Schema,
-    const T extends TemporalKey<S>,
-    const P extends NumericKey<S>,
+    const T extends TemporalKey<S> = TemporalKey<S>,
+    const P extends NumericKey<S> = NumericKey<S>,
     const Q extends NumericKey<S> = never,
     const B extends keyof S & string = never,
   >(options: OhlcvOptions<S, T, P, Q, B>) => FrameFn<S, OhlcvSchema<S, T, P, Q, B>>;
@@ -7116,11 +7203,11 @@ export interface LocalGrouped<S extends Schema, Keys extends Schema | keyof S = 
   agg<R extends AggRecord, const Totals extends boolean = false>(
     build: ((r: RowOf<S>) => R) | R,
     options?: { readonly totals?: Totals },
-  ): LocalFrame<Simplify<(Totals extends true ? NullableKeys<GroupedKeys<S, Keys>> : GroupedKeys<S, Keys>) & SchemaOf<R>>>;
+  ): LocalFrame<KeepDynamic<S, Simplify<(Totals extends true ? NullableKeys<GroupedKeys<S, Keys>> : GroupedKeys<S, Keys>) & SchemaOf<R>>>>;
   /** Sugar for `.agg({ [as]: count() })` (default `as = "count"`, decision 0188). */
   count<const As extends string = "count">(
     as?: As,
-  ): LocalFrame<Simplify<GroupedKeys<S, Keys> & { readonly [P in As]: ColType<TInt<64, false>, false> }>>;
+  ): LocalFrame<KeepDynamic<S, Simplify<GroupedKeys<S, Keys> & { readonly [P in As]: ColType<TInt<64, false>, false> }>>>;
   /** Append a ratio-safe grand-total row with NULL scalar group keys when aggregating (decision 0188). */
   withTotals(): LocalGrouped<S, AsSchema<NullableKeys<GroupedKeys<S, Keys>>>>;
   /** Emit hierarchical prefix subtotals and grand total with NULL subtotal keys (decision 0193). */
@@ -7149,22 +7236,24 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   filter(...predicates: readonly Predicate<S>[]): LocalFrame<S>;
   /** Filter rows using window (or mixed row/window) predicates without manual `assign -> filter -> drop` staging (decisions 0139, 0178). */
   qualify(...predicates: readonly Predicate<S>[]): LocalFrame<S>;
-  select<const K extends keyof S & string>(...names: readonly [K, ...K[]]): LocalFrame<Simplify<Pick<S, K>>>;
-  select<R extends ExprRecord>(build: (r: RowOf<S>) => R): LocalFrame<Simplify<SchemaOf<R>>>;
-  select<const R extends SelectRecord<S>>(spec: R): LocalFrame<Simplify<SelectSchema<S, R>>>;
+  select<const K extends keyof S & string>(...names: SelectNames<S, K>): LocalFrame<DynamicPick<S, K>>;
+  select<R extends ExprRecord>(build: (r: RowOf<S>) => R): LocalFrame<KeepDynamic<S, Simplify<SchemaOf<R>>>>;
+  select<const R extends SelectRecord<S>>(spec: R): LocalFrame<KeepDynamic<S, Simplify<SelectSchema<S, R>>>>;
   select<const Items extends readonly [SelectItem<S>, SelectItem<S>, ...SelectItem<S>[]]>(
     ...items: Items
-  ): LocalFrame<AsSchema<Simplify<MergeSelectItems<S, Items>>>>;
+  ): LocalFrame<KeepDynamic<S, AsSchema<Simplify<MergeSelectItems<S, Items>>>>>;
   /** Select every column whose name matches a regex or predicate; desugars to `select()` (throws `E-TYPE` if none match, decision 0188). */
   selectMatching(pattern: RegExp | ((name: keyof S & string) => boolean)): LocalFrame<DynamicSchema>;
-  drop<const K extends keyof S & string = never>(...names: readonly K[]): LocalFrame<Simplify<Omit<S, K>>>;
+  drop<const K extends keyof S & string = never>(...names: readonly K[]): LocalFrame<DynamicOmit<S, K>>;
   /** Drop every column whose name matches a regex or predicate; desugars to `drop()` (no-op if none match). */
   dropMatching(pattern: RegExp | ((name: keyof S & string) => boolean)): LocalFrame<DynamicSchema>;
-  rename<const M extends { readonly [K in keyof S]?: string }>(names: M): LocalFrame<AsSchema<Simplify<Renamed<S, M>>>>;
+  rename<const M extends { readonly [K in keyof S]?: string }>(
+    names: M,
+  ): LocalFrame<KeepDynamic<S, AsSchema<Simplify<Renamed<S, M>>>>>;
   /** Rename columns via callback, regex replacement, or `{ prefix?, suffix?, match? }`; desugars to `rename()` (no-op if unchanged). */
   renameWith<const P extends string = "", const Suf extends string = "">(
     options: { readonly prefix?: P; readonly suffix?: Suf; readonly match?: never },
-  ): LocalFrame<AsSchema<Simplify<{ readonly [K in keyof S & string as `${P}${K}${Suf}`]: S[K] }>>>;
+  ): LocalFrame<KeepDynamic<S, AsSchema<Simplify<{ readonly [K in keyof S & string as `${P}${K}${Suf}`]: S[K] }>>>>;
   renameWith(
     options: { readonly prefix?: string; readonly suffix?: string; readonly match: RegExp | ((name: keyof S & string) => boolean) },
   ): LocalFrame<DynamicSchema>;
@@ -7201,13 +7290,13 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   countBy<const K extends keyof S & string, const As extends string = "count">(
     keys: readonly [K, ...K[]],
     options?: CountByOptions<As>,
-  ): LocalFrame<Simplify<Pick<S, K> & { readonly [P in As]: ColType<TInt<64, false>, false> }>>;
+  ): LocalFrame<KeepDynamic<S, Simplify<Pick<S, K> & { readonly [P in As]: ColType<TInt<64, false>, false> }>>>;
   countBy<const K extends keyof S & string>(
     ...keys: readonly [K, ...K[]]
-  ): LocalFrame<Simplify<Pick<S, K> & { readonly count: ColType<TInt<64, false>, false> }>>;
+  ): LocalFrame<KeepDynamic<S, Simplify<Pick<S, K> & { readonly count: ColType<TInt<64, false>, false> }>>>;
   countBy<const K extends keyof S & string, const As extends string = "count">(
     ...args: readonly [K, ...K[], CountByOptions<As>]
-  ): LocalFrame<Simplify<Pick<S, K> & { readonly [P in As]: ColType<TInt<64, false>, false> }>>;
+  ): LocalFrame<KeepDynamic<S, Simplify<Pick<S, K> & { readonly [P in As]: ColType<TInt<64, false>, false> }>>>;
   nanToNull(): LocalFrame<NanToNull<S>>;
   last(back: FixedDurationInput, options?: { readonly on?: TemporalKey<S>; readonly tz?: string; readonly now?: string }): LocalFrame<S>;
   explode<const K extends keyof S & string, const As extends string = K, const Outer extends boolean = false>(
@@ -7244,9 +7333,9 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   groupBy<const Items extends readonly [GroupKeyItem<S>, GroupKeyItem<S>, ...GroupKeyItem<S>[]]>(
     ...args: readonly [...Items, GroupByOptions]
   ): LocalGrouped<S, AsSchema<Simplify<MergeGroupItems<S, Items>>>>;
-  agg<R extends AggRecord>(build: ((r: RowOf<S>) => R) | R): LocalFrame<Simplify<SchemaOf<R>>>;
+  agg<R extends AggRecord>(build: ((r: RowOf<S>) => R) | R): LocalFrame<KeepDynamic<S, Simplify<SchemaOf<R>>>>;
   /** Append a ratio-safe grand-total row with NULL scalar group keys to a grouped local frame (decision 0188). */
-  withTotals(): LocalFrame<AsSchema<Simplify<NullableKeys<S>>>>;
+  withTotals(): LocalFrame<KeepDynamic<S, AsSchema<Simplify<NullableKeys<S>>>>>;
   /** Pivot rows into wide columns using conditional `.where(r[on].eq(val))` aggregations (auto-inferring `values` for `TEnum` columns; `agg` defaults to `count()`, decision 0188). */
   pivot<
     On extends keyof S & string,
@@ -7267,7 +7356,7 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   ): {
     agg<R extends AggRecord>(
       build: ((r: RowOf<S>) => R) | R,
-    ): LocalFrame<Simplify<Pick<S, K> & { readonly [P in On]: ColType<TTime, false> } & FilledSchema<R, Fill>>>;
+    ): LocalFrame<KeepDynamic<S, Simplify<Pick<S, K> & { readonly [P in On]: ColType<TTime, false> } & FilledSchema<R, Fill>>>>;
   };
   join<
     S2 extends Schema,
@@ -7333,7 +7422,7 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   >(
     right: LocalFrame<S2> | Table<S2>,
     options: AsofOptions<S, S2, On, How, RS, Status, Sel> & CheckJoinBrands<S, S2, On>,
-  ): LocalFrame<Simplify<Joined<S, S2, On, How, RS, Sel> & { readonly [P in Status]: ColType<MatchStatus, false> }>>;
+  ): LocalFrame<AsofJoined<S, S2, On, How, RS, Status, Sel>>;
   union(...others: readonly (LocalFrame<S> | Table<S>)[]): LocalFrame<S>;
   /** Schema-widening `UNION ALL` aligning columns by name in first-seen order (`allowMissing` defaults to `true`, decision 0178). */
   unionByName<S2 extends Schema, const AllowMissing extends boolean = true>(
@@ -7363,9 +7452,9 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   expect(
     ...args: readonly [LawSpec<keyof S & string>, LawSpec<keyof S & string>, ...LawSpec<keyof S & string>[], ExpectOptions]
   ): LocalFrame<S>;
-  /** Pipe through a local transform or a compatible `FrameFn` pack transform (decision 0129). */
-  pipe<Out>(fn: (frame: LocalFrame<S>) => Out): Out;
+  /** Pipe through a compatible `FrameFn` pack transform or a local transform (decision 0129, 0190). */
   pipe<Out extends Schema>(fn: FrameFn<S, Out>): LocalFrame<Out>;
+  pipe<Out>(fn: (frame: LocalFrame<S>) => Out): Out;
   /** Invoke `fn(this)` synchronously for inspection (e.g. `info()`, `describe()`) and return `this` unchanged (L1, L10, decision 0133). */
   tap(fn: (frame: this) => void): this;
   /** Dynamic-schema view of the same `LocalFrame` for generic helpers and packs (decision 0129). */

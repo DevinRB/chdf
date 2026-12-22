@@ -24,7 +24,15 @@ import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
 import { takes } from "../../takes.ts";
 import { isDecimalCol, requireCol, requireFrame, requirePrefix } from "../_cols.ts";
-import { asFloatExpr, nonAdditiveRole, withOptionalRoles } from "../_shared.ts";
+import {
+  asFloatExpr,
+  frameColsOf,
+  hasColNamed,
+  nonAdditiveRole,
+  nonInferredEntityKeys,
+  resolveTimeCol,
+  withOptionalRoles,
+} from "../_shared.ts";
 import { aggGuard, asc, lit, t, when } from "./helpers.ts";
 
 // Microstructure & portfolio return transforms.
@@ -63,8 +71,21 @@ export const executionVsMid: <
   ): Frame<ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>> => {
     requireFrame(trades, "qf.executionVsMid", "trades");
     requireFrame(quotes, "qf.executionVsMid", "quotes");
-    const on = opts.on ?? "sym";
-    const time = opts.time ?? ["ts", "ts"];
+    const on =
+      opts.on !== undefined
+        ? opts.on
+        : (() => {
+            const tradeKeys = nonInferredEntityKeys(trades);
+            const quoteCols = frameColsOf(quotes);
+            if (tradeKeys && (quoteCols.length === 0 || tradeKeys.every((k) => hasColNamed(quotes, k)))) {
+              return tradeKeys;
+            }
+            return "sym";
+          })();
+    const time =
+      opts.time !== undefined
+        ? opts.time
+        : ([resolveTimeCol(trades, undefined, "ts"), resolveTimeCol(quotes, undefined, "ts")] as const);
     const priceCol = ident(opts.price ?? "px");
     const bidCol = ident(opts.bid ?? "bid");
     const askCol = ident(opts.ask ?? "ask");
@@ -99,59 +120,54 @@ export const executionVsMid: <
       priceInputs.every((c) => c !== undefined && (c.rt.kind === "decimal" || c.rt.kind === "int")) &&
       Math.max(...priceInputs.map((c) => c?.rt.scale ?? 0)) <= 36;
 
-    const joined = trades
-      .untyped()
-      .asofJoin(quotes.untyped(), {
-        on: on as never,
-        time: (typeof time === "string" ? [time, time] : time) as never,
-        direction: "backward",
-        how: "left",
-        tieBreak: tieBreak as never,
-        ...(opts.tolerance !== undefined ? { tolerance: opts.tolerance } : {}),
-        ...(opts.suffix !== undefined ? { suffix: opts.suffix } : {}),
-      })
-      .untyped();
+    const joined = trades.untyped().asofJoin(quotes.untyped(), {
+      on: onList,
+      time: [leftTime, rightTime],
+      direction: "backward",
+      how: "left",
+      tieBreak,
+      ...(opts.tolerance !== undefined ? { tolerance: opts.tolerance } : {}),
+      ...(opts.suffix !== undefined ? { suffix: opts.suffix } : {}),
+    });
 
-    const out = joined
-      .assign((r) => {
-        if (useDecimal) {
-          const bid = r[bidCol]!;
-          const ask = r[askCol]!;
-          const px = r[priceCol]!;
-          const mid = bid.add(ask).mul(lit("0.5", t.Decimal(2, 1)));
-          const spread = ask.sub(bid);
-          const rawSlip = px.sub(mid);
-          const slippage = sideCol
-            ? when([[r[sideCol]!.cast(t.String).str.lower().eq("sell"), rawSlip.neg()]], rawSlip)
-            : rawSlip;
-          const midF = mid.cast(t.Float64);
-          const slipF = slippage.cast(t.Float64);
-          const slippageBps = when([[midF.notNull().and(midF.gt(0)).and(slipF.notNull()), slipF.div(midF).mul(10_000)]], null);
-          return {
-            mid,
-            spread,
-            slippage,
-            slippage_bps: slippageBps,
-          };
-        }
-        const bid = r[bidCol]!.cast(t.Float64).nanToNull();
-        const ask = r[askCol]!.cast(t.Float64).nanToNull();
-        const px = r[priceCol]!.cast(t.Float64).nanToNull();
-        const mid = bid.add(ask).mul(0.5);
+    const out = joined.assign((r) => {
+      if (useDecimal) {
+        const bid = r[bidCol]!;
+        const ask = r[askCol]!;
+        const px = r[priceCol]!;
+        const mid = bid.add(ask).mul(lit("0.5", t.Decimal(2, 1)));
         const spread = ask.sub(bid);
         const rawSlip = px.sub(mid);
         const slippage = sideCol
           ? when([[r[sideCol]!.cast(t.String).str.lower().eq("sell"), rawSlip.neg()]], rawSlip)
           : rawSlip;
-        const slippageBps = when([[mid.notNull().and(mid.gt(0)).and(slippage.notNull()), slippage.div(mid).mul(10_000)]], null);
+        const midF = mid.cast(t.Float64);
+        const slipF = slippage.cast(t.Float64);
+        const slippageBps = when([[midF.notNull().and(midF.gt(0)).and(slipF.notNull()), slipF.div(midF).mul(10_000)]], null);
         return {
           mid,
           spread,
           slippage,
           slippage_bps: slippageBps,
         };
-      })
-      .untyped();
+      }
+      const bid = r[bidCol]!.cast(t.Float64).nanToNull();
+      const ask = r[askCol]!.cast(t.Float64).nanToNull();
+      const px = r[priceCol]!.cast(t.Float64).nanToNull();
+      const mid = bid.add(ask).mul(0.5);
+      const spread = ask.sub(bid);
+      const rawSlip = px.sub(mid);
+      const slippage = sideCol
+        ? when([[r[sideCol]!.cast(t.String).str.lower().eq("sell"), rawSlip.neg()]], rawSlip)
+        : rawSlip;
+      const slippageBps = when([[mid.notNull().and(mid.gt(0)).and(slippage.notNull()), slippage.div(mid).mul(10_000)]], null);
+      return {
+        mid,
+        spread,
+        slippage,
+        slippage_bps: slippageBps,
+      };
+    });
 
     return withOptionalRoles(out, {
       measures: Object.freeze([
@@ -205,7 +221,6 @@ export const drawdown: <
         .assign((r) => ({
           [peakName]: (keepDecimal ? r[valCol]! : r[valCol]!.cast(t.Float64).nanToNull()).max().cum(cumOpts),
         }))
-        .untyped()
         .assign((r) => {
           if (keepDecimal) {
             const v = r[valCol]!;
@@ -227,8 +242,7 @@ export const drawdown: <
             [ddName]: dd,
             [ddPctName]: ddPct,
           };
-        })
-        .untyped();
+        });
       return withOptionalRoles(out, {
         measures: Object.freeze([
           Object.freeze([peakName, nonAdditiveRole("Running high-water peak cannot be summed across bars.")] as const),
@@ -306,17 +320,15 @@ export const realizedVol: <
               ...(orderSpec ? { orderBy: orderSpec } : {}),
               minPeriods,
             };
-      const withRet = u
-        .assign((r) => {
-          const px = r[priceCol]!.cast(t.Float64).nanToNull();
-          const prev = px.shift(1, shiftOpts);
-          const retExpr =
-            method === "simple"
-              ? when([[prev.notNull().and(prev.gt(0)).and(px.notNull()), px.sub(prev).div(prev)]], null)
-              : when([[prev.notNull().and(prev.gt(0)).and(px.notNull()).and(px.gt(0)), px.div(prev).ln()]], null);
-          return { [scratchRet]: retExpr };
-        })
-        .untyped();
+      const withRet = u.assign((r) => {
+        const px = r[priceCol]!.cast(t.Float64).nanToNull();
+        const prev = px.shift(1, shiftOpts);
+        const retExpr =
+          method === "simple"
+            ? when([[prev.notNull().and(prev.gt(0)).and(px.notNull()), px.sub(prev).div(prev)]], null)
+            : when([[prev.notNull().and(prev.gt(0)).and(px.notNull()).and(px.gt(0)), px.div(prev).ln()]], null);
+        return { [scratchRet]: retExpr };
+      });
 
       const out = zeroMean
         ? withRet
@@ -324,27 +336,21 @@ export const realizedVol: <
               const ret = r[scratchRet]!.cast(t.Float64);
               return { [scratchRetSq]: ret.mul(ret) };
             })
-            .untyped()
             .assign((r) => ({
               [scratchMeanSq]: r[scratchRetSq]!.cast(t.Float64).mean().roll(rollOpts as never),
             }))
-            .untyped()
             .assign((r) => {
               const m = r[scratchMeanSq]!.cast(t.Float64);
               return {
                 [outCol]: when([[m.notNull().and(m.ge(0)), m.sqrt().mul(scale)]], null),
               };
             })
-            .untyped()
-            .drop(scratchRet as never, scratchRetSq as never, scratchMeanSq as never)
-            .untyped()
+            .drop(scratchRet, scratchRetSq, scratchMeanSq)
         : withRet
             .assign((r) => ({
               [outCol]: r[scratchRet]!.cast(t.Float64).std({ ddof: opts.ddof ?? 1 }).roll(rollOpts as never).mul(scale),
             }))
-            .untyped()
-            .drop(scratchRet as never)
-            .untyped();
+            .drop(scratchRet);
 
       return withOptionalRoles(out, {
         measures: Object.freeze([

@@ -36,7 +36,6 @@ import type {
   Schema,
   TBool,
   TFloat,
-  TInt,
   TStr,
   TemporalKey,
   TypeSpecs,
@@ -47,7 +46,17 @@ import { ascSpec, descSpec, literal, ranking, when as whenImpl } from "../expr.t
 import { takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
 import { requireCol, requireFrame, requirePrefix } from "./_cols.ts";
-import { INV_SQRT_2, asFloatExpr, byListOf, nonAdditiveRole, safeRoles, withOptionalRoles } from "./_shared.ts";
+import {
+  INV_SQRT_2,
+  asFloatExpr,
+  byListOf,
+  byScopeOf,
+  nonAdditiveRole,
+  resolveByRole,
+  resolveTimeAlias,
+  safeRoles,
+  withOptionalRoles,
+} from "./_shared.ts";
 import type {
   PackAssign,
   PackFloatExpr,
@@ -63,7 +72,7 @@ const lit = literal as unknown as typeof C.lit;
 const when = whenImpl as unknown as typeof C.when;
 const asc = ascSpec as unknown as typeof C.asc;
 const desc = descSpec as unknown as typeof C.desc;
-const rowNumber = (options?: unknown) => ranking("rowNumber", options);
+const rowNumber = ((options?: unknown) => ranking("rowNumber", options)) as unknown as typeof C.rowNumber;
 
 export type FuturesIntExpr = PackIntExpr;
 export type FuturesNumExpr = PackNumExpr;
@@ -443,8 +452,10 @@ export interface CheapestToDeliverOptions<
 > {
   /** Futures contract column name (e.g. `"TYH6"`). */
   readonly contract: FuturesColKey<S>;
-  /** Optional observation date column name (partitions delivery baskets by `(contract, date)` when provided). */
+  /** Optional observation date column name (alias `on`; defaults to annotated `eventTime` role when declared, partitioning delivery baskets by `(contract, date)`). */
   readonly date?: FuturesColKey<S>;
+  /** Alias for `date`: optional observation date / time column name (defaults to annotated `eventTime` role when declared). */
+  readonly on?: FuturesColKey<S>;
   /** Bond identifier column name (e.g. CUSIP or ISIN) used for deterministic tie-breaking. */
   readonly bondId: FuturesColKey<S>;
   /** Cash bond clean price column name. */
@@ -743,6 +754,9 @@ export const continuousReturns: <
       fail("E-TYPE", `futures.continuousReturns({ missingClose }) must be "carry" or "skip", got ${JSON.stringify(missingClose)}.`);
     }
     const byList = byListOf(opts.by);
+    if (opts.on !== undefined && opts.orderBy !== undefined) {
+      fail("E-TYPE", "futures.continuousReturns() cannot specify both `on` and `orderBy`; pass one or the other.");
+    }
     const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
     const prefix = requirePrefix(opts.prefix, "futures.continuousReturns");
     const rollFlagCol = ident(`${prefix}roll_flag`);
@@ -765,10 +779,10 @@ export const continuousReturns: <
       for (const c of byList) requireCol(frame, c, { caller: "futures.continuousReturns", label: "by" });
       if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "futures.continuousReturns", label: "on" });
       const scope = {
-        ...(byList.length > 0 ? { by: byList } : {}),
+        ...byScopeOf(opts.by),
         ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
       };
-      const inheritedBy = byList.length > 0 ? byList : (safeRoles(frame)?.roles.entityKeys ?? []);
+      const inheritedBy = opts.by !== undefined ? byList : (safeRoles(frame)?.roles.entityKeys ?? []);
       const carryBy = inheritedBy.includes(contractCol) ? inheritedBy : [...inheritedBy, contractCol];
       const lastOpts = orderSpec !== undefined ? { orderBy: orderSpec } : undefined;
       const carryScope = {
@@ -776,12 +790,9 @@ export const continuousReturns: <
         ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
       };
 
-      const withClean = frame
-        .untyped()
-        .assign((r) => ({
-          [sCleanClose]: r[closeCol]!.cast(t.Float64).nanToNull(),
-        }))
-        .untyped();
+      const withClean = frame.untyped().assign((r) => ({
+        [sCleanClose]: r[closeCol]!.cast(t.Float64).nanToNull(),
+      }));
 
       const withPrev =
         missingClose === "carry"
@@ -789,18 +800,14 @@ export const continuousReturns: <
               .assign((r) => ({
                 [sCarriedClose]: r[sCleanClose]!.cast(t.Float64).last(lastOpts as never).cum(carryScope as never),
               }))
-              .untyped()
               .assign((r) => ({
                 [sPrevClose]: r[sCarriedClose]!.cast(t.Float64).shift(1, scope as never),
                 [sPrevContract]: r[contractCol]!.shift(1, scope as never),
               }))
-              .untyped()
-          : withClean
-              .assign((r) => ({
-                [sPrevClose]: r[sCleanClose]!.cast(t.Float64).shift(1, scope as never),
-                [sPrevContract]: r[contractCol]!.shift(1, scope as never),
-              }))
-              .untyped();
+          : withClean.assign((r) => ({
+              [sPrevClose]: r[sCleanClose]!.cast(t.Float64).shift(1, scope as never),
+              [sPrevContract]: r[contractCol]!.shift(1, scope as never),
+            }));
 
       const withIndex = withPrev
         .assign((r) => {
@@ -833,7 +840,6 @@ export const continuousReturns: <
             ),
           };
         })
-        .untyped()
         .assign((r) => {
           const ret = r[returnCol]!.cast(t.Float64);
           const onePlusR = ret.add(1);
@@ -844,41 +850,22 @@ export const continuousReturns: <
             [sWipeout]: when([[ret.notNull().and(onePlusR.le(0)), lit(1, t.Int64)]], lit(0, t.Int64)),
           };
         })
-        .untyped()
         .assign((r) => ({
           [sCumLog]: r[sLogRet]!.cast(t.Float64).sum().cum(scope as never),
           [sWipeout]: r[sWipeout]!.cast(t.Int64).sum().cum(scope as never),
         }))
-        .untyped()
         .assign((r) => {
           const cumLog = r[sCumLog]!.cast(t.Float64);
           const wiped = r[sWipeout]!.cast(t.Int64).gt(0);
           return {
             [indexCol]: when([[wiped, lit(0, t.Float64)]], lit(baseLevel, t.Float64).mul(cumLog.exp())),
           };
-        })
-        .untyped();
+        });
 
-      const dropped = (
+      const dropped =
         missingClose === "carry"
-          ? withIndex.drop(
-              sCleanClose as never,
-              sCarriedClose as never,
-              sPrevClose as never,
-              sPrevContract as never,
-              sLogRet as never,
-              sCumLog as never,
-              sWipeout as never,
-            )
-          : withIndex.drop(
-              sCleanClose as never,
-              sPrevClose as never,
-              sPrevContract as never,
-              sLogRet as never,
-              sCumLog as never,
-              sWipeout as never,
-            )
-      ).untyped();
+          ? withIndex.drop(sCleanClose, sCarriedClose, sPrevClose, sPrevContract, sLogRet, sCumLog, sWipeout)
+          : withIndex.drop(sCleanClose, sPrevClose, sPrevContract, sLogRet, sCumLog, sWipeout);
 
       return withOptionalRoles(dropped, {
         measures: Object.freeze([
@@ -958,6 +945,9 @@ export const panamaAdjust: <
     const contractCol = ident(opts.contract);
     const prevContractCloseCol = ident(opts.prevContractClose);
     const byList = byListOf(opts.by);
+    if (opts.on !== undefined && opts.orderBy !== undefined) {
+      fail("E-TYPE", "futures.panamaAdjust() cannot specify both `on` and `orderBy`; pass one or the other.");
+    }
     const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
     const outCol = ident(opts.as ?? "panama_close");
 
@@ -977,17 +967,17 @@ export const panamaAdjust: <
       for (const c of byList) requireCol(frame, c, { caller: "futures.panamaAdjust", label: "by" });
       if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "futures.panamaAdjust", label: "on" });
       const scope = {
-        ...(byList.length > 0 ? { by: byList } : {}),
+        ...byScopeOf(opts.by),
         ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
       };
-      const overOpts = byList.length > 0 ? { by: byList } : {};
+      const overBy = opts.by !== undefined ? byList : (safeRoles(frame)?.roles.entityKeys ?? []);
+      const overOpts = overBy.length > 0 ? { by: overBy } : {};
 
       const out = frame
         .untyped()
         .assign((r) => ({
           [sPrevContract]: r[contractCol]!.shift(1, scope as never),
         }))
-        .untyped()
         .assign((r) => {
           const curClose = r[closeCol]!.cast(t.Float64).nanToNull();
           const outClose = r[prevContractCloseCol]!.cast(t.Float64).nanToNull();
@@ -1001,14 +991,12 @@ export const panamaAdjust: <
             [sMissingRoll]: when([[missingRoll, lit(1, t.Int32)]], lit(0, t.Int32)),
           };
         })
-        .untyped()
         .assign((r) => ({
           [sCumGap]: r[sRollGap]!.cast(t.Float64).sum().cum(scope as never),
           [sTotalGap]: r[sRollGap]!.cast(t.Float64).sum().over(overOpts as never),
           [sCumMissing]: r[sMissingRoll]!.cast(t.Int32).sum().cum(scope as never),
           [sTotalMissing]: r[sMissingRoll]!.cast(t.Int32).sum().over(overOpts as never),
         }))
-        .untyped()
         .assign((r) => {
           const curClose = r[closeCol]!.cast(t.Float64).nanToNull();
           const futureGap = r[sTotalGap]!.cast(t.Float64).sub(r[sCumGap]!.cast(t.Float64));
@@ -1017,17 +1005,7 @@ export const panamaAdjust: <
             [outCol]: when([[curClose.notNull().and(noFutureMissing), curClose.add(futureGap)]], null),
           };
         })
-        .untyped()
-        .drop(
-          sPrevContract as never,
-          sRollGap as never,
-          sMissingRoll as never,
-          sCumGap as never,
-          sTotalGap as never,
-          sCumMissing as never,
-          sTotalMissing as never,
-        )
-        .untyped();
+        .drop(sPrevContract, sRollGap, sMissingRoll, sCumGap, sTotalGap, sCumMissing, sTotalMissing);
       return withOptionalRoles(out, {
         assumptions: Object.freeze([
           "futures.panamaAdjust: backward additive roll shift uses future roll gaps (non-causal display series)",
@@ -1465,14 +1443,14 @@ export const cheapestToDeliver: <
   opts: CheapestToDeliverOptions<S, Dv01>,
 ) => FrameFn<S, CheapestToDeliverSchema<S, Dv01>> = /* @__PURE__ */ takes(
   "futures.cheapestToDeliver",
-  "1 contract date bondId cleanPrice futuresPrice conversionFactor accruedSettle accruedDelivery interimCoupon daysFromCouponToDelivery daysToDelivery repoRate bondDv01 dayCountBasis criterion",
+  "1 contract date on bondId cleanPrice futuresPrice conversionFactor accruedSettle accruedDelivery interimCoupon daysFromCouponToDelivery daysToDelivery repoRate bondDv01 dayCountBasis criterion",
   <
     S extends Schema = DynamicSchema,
     const Dv01 extends FuturesNumKey<S> | undefined = undefined,
   >(opts: CheapestToDeliverOptions<S, Dv01>): FrameFn<S, CheapestToDeliverSchema<S, Dv01>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.cheapestToDeliver() takes an options record.");
     const contractCol = ident(opts.contract);
-    const dateCol = opts.date !== undefined ? ident(opts.date) : undefined;
+    const explicitDate = resolveTimeAlias(opts.on as string | undefined, opts.date as string | undefined, "futures.cheapestToDeliver", "date");
     const bondIdCol = ident(opts.bondId);
     const cleanCol = ident(opts.cleanPrice);
     const futCol = ident(opts.futuresPrice);
@@ -1493,16 +1471,22 @@ export const cheapestToDeliver: <
       fail("E-TYPE", `futures.cheapestToDeliver({ criterion }) must be "max_irr" or "min_net_basis", got ${JSON.stringify(criterion)}.`);
     }
 
-    const partKeys = dateCol !== undefined && dateCol !== contractCol ? [contractCol, dateCol] : [contractCol];
     const metricCol = criterion === "max_irr" ? "implied_repo_rate" : "net_basis";
     const rankOrder =
       criterion === "max_irr"
         ? [desc("implied_repo_rate"), asc(bondIdCol)]
         : [asc("net_basis"), asc(bondIdCol)];
-    const sRank = "__fut_ctd_rank";
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "futures.cheapestToDeliver");
+      const curRoles = safeRoles(frame);
+      const dateCol =
+        explicitDate !== undefined
+          ? explicitDate
+          : curRoles?.roles.eventTime !== undefined && !curRoles.inferred.includes("eventTime")
+            ? curRoles.roles.eventTime
+            : undefined;
+      const partKeys = dateCol !== undefined && dateCol !== contractCol ? [contractCol, dateCol] : [contractCol];
       requireCol(frame, contractCol, { caller: "futures.cheapestToDeliver", label: "contract" });
       if (dateCol !== undefined) requireCol(frame, dateCol, { caller: "futures.cheapestToDeliver", label: "date" });
       requireCol(frame, bondIdCol, { caller: "futures.cheapestToDeliver", label: "bondId" });
@@ -1525,12 +1509,12 @@ export const cheapestToDeliver: <
         if (cur !== undefined) {
           const existingEt = cur.roles.eventTime;
           if (existingEt === undefined || (existingEt === dateCol && cur.inferred.includes("eventTime"))) {
-            u = withOptionalRoles(u, { eventTime: dateCol }).untyped();
+            u = withOptionalRoles(u, { eventTime: dateCol });
           }
         }
       }
       const rankKeys = [...new Set([...partKeys, bondIdCol])];
-      u = withOptionalRoles(u, { entityKeys: rankKeys, uniqueKeys: true }).untyped();
+      u = withOptionalRoles(u, { entityKeys: rankKeys, uniqueKeys: true });
 
       let out: Frame<DynamicSchema> = u
         .assign((r) => {
@@ -1557,19 +1541,8 @@ export const cheapestToDeliver: <
             ...(b.futuresDv01 !== undefined ? { futures_dv01: b.futuresDv01 } : {}),
           };
         })
-        .untyped()
         .filter((r) => r[metricCol]!.notNull())
-        .untyped()
-        .assign(() => ({
-          [sRank]: (rowNumber({ orderBy: rankOrder }) as unknown as {
-            over(o: { readonly by: readonly string[] }): Expr<TInt, false>;
-          }).over({ by: partKeys }),
-        }))
-        .untyped()
-        .filter((r) => r[sRank]!.eq(1))
-        .untyped()
-        .drop(sRank as never)
-        .untyped();
+        .qualify(rowNumber({ by: partKeys, orderBy: rankOrder }).eq(1));
 
       const ctdMeasures: (readonly [string, Measure])[] = [
         Object.freeze(["dirty_price", nonAdditiveRole("Bond dirty price cannot be summed across contracts or dates.")] as const),
@@ -1588,13 +1561,13 @@ export const cheapestToDeliver: <
           eventTime: dateCol,
           uniqueOrder: true,
           measures: Object.freeze(ctdMeasures),
-        }).untyped();
+        });
       } else {
         out = withOptionalRoles(out, {
           entityKeys: partKeys,
           uniqueKeys: true,
           measures: Object.freeze(ctdMeasures),
-        }).untyped();
+        });
       }
 
       return out.typed<CheapestToDeliverSchema<S, Dv01>>();
@@ -1666,8 +1639,10 @@ export const seasonalZScore: <
     if (ddof !== 0 && ddof !== 1) {
       fail("E-TYPE", `futures.seasonalZScore({ ddof }) must be 0 or 1, got ${String(ddof)}.`);
     }
-    const byList = byListOf(opts.by).filter((c) => c !== seasonKeyCol);
-    const partKeys = [...byList, seasonKeyCol];
+    const explicitBy = opts.by !== undefined ? byListOf(opts.by) : undefined;
+    if (opts.on !== undefined && opts.orderBy !== undefined) {
+      fail("E-TYPE", "futures.seasonalZScore() cannot specify both `on` and `orderBy`; pass one or the other.");
+    }
     const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
     const prefix = requirePrefix(opts.prefix, "futures.seasonalZScore");
     const meanCol = ident(`${prefix}seasonal_mean`);
@@ -1680,6 +1655,8 @@ export const seasonalZScore: <
       requireFrame(frame, "futures.seasonalZScore");
       requireCol(frame, valueCol, { numeric: true, caller: "futures.seasonalZScore", label: "value" });
       requireCol(frame, seasonKeyCol, { caller: "futures.seasonalZScore", label: "seasonKey" });
+      const byList = resolveByRole(frame, explicitBy, []).filter((c) => c !== seasonKeyCol);
+      const partKeys = [...byList, seasonKeyCol];
       for (const c of byList) requireCol(frame, c, { caller: "futures.seasonalZScore", label: "by" });
       if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "futures.seasonalZScore", label: "on" });
       const scope = {
@@ -1697,12 +1674,10 @@ export const seasonalZScore: <
         .assign((r) => ({
           [sLag]: r[valueCol]!.cast(t.Float64).nanToNull().shift(1, scope as never),
         }))
-        .untyped()
         .assign((r) => ({
           [meanCol]: r[sLag]!.cast(t.Float64).mean().roll(rollOpts as never),
           [stdCol]: r[sLag]!.cast(t.Float64).std({ ddof }).roll(rollOpts as never),
         }))
-        .untyped()
         .assign((r) => {
           const val = r[valueCol]!.cast(t.Float64).nanToNull();
           const mean = r[meanCol]!.cast(t.Float64);
@@ -1713,16 +1688,13 @@ export const seasonalZScore: <
             [zCol]: when([[ok, val.sub(mean).div(safeStd)]], null),
           };
         })
-        .untyped()
         .assign((r) => {
           const z = r[zCol]!.cast(t.Float64);
           return {
             [pctCol]: when([[z.notNull(), z.mul(-INV_SQRT_2).erfc().mul(0.5)]], null),
           };
         })
-        .untyped()
-        .drop(sLag as never)
-        .untyped();
+        .drop(sLag);
 
       return withOptionalRoles(out, {
         measures: Object.freeze([
@@ -1770,6 +1742,9 @@ export const cotIndex: <
       fail("E-TYPE", `futures.cotIndex({ minPeriods }) must be an integer >= 2, got ${String(minPeriods)}.`);
     }
     const byList = byListOf(opts.by);
+    if (opts.on !== undefined && opts.orderBy !== undefined) {
+      fail("E-TYPE", "futures.cotIndex() cannot specify both `on` and `orderBy`; pass one or the other.");
+    }
     const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
     const prefix = requirePrefix(opts.prefix, "futures.cotIndex");
     const netCol = ident(`${prefix}net_position`);
@@ -1786,7 +1761,7 @@ export const cotIndex: <
       for (const c of byList) requireCol(frame, c, { caller: "futures.cotIndex", label: "by" });
       if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "futures.cotIndex", label: "on" });
       const scope = {
-        ...(byList.length > 0 ? { by: byList } : {}),
+        ...byScopeOf(opts.by),
         ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
       };
       const rollOpts = {
@@ -1808,12 +1783,10 @@ export const cotIndex: <
             [netPctCol]: when([[oi.gt(0).and(long.notNull()).and(short.notNull()), net.div(safeOi)]], null),
           };
         })
-        .untyped()
         .assign((r) => ({
           [sMin]: r[netPctCol]!.cast(t.Float64).min().roll(rollOpts as never),
           [sMax]: r[netPctCol]!.cast(t.Float64).max().roll(rollOpts as never),
         }))
-        .untyped()
         .assign((r) => {
           const np = r[netPctCol]!.cast(t.Float64);
           const lo = r[sMin]!.cast(t.Float64);
@@ -1825,9 +1798,7 @@ export const cotIndex: <
             [idxCol]: when([[ok, np.sub(lo).div(safeRange)]], null),
           };
         })
-        .untyped()
-        .drop(sMin as never, sMax as never)
-        .untyped();
+        .drop(sMin, sMax);
 
       return withOptionalRoles(out, {
         measures: Object.freeze([

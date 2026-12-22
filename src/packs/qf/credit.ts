@@ -236,15 +236,13 @@ export const zSpread: <
           const getW = (rec: Readonly<Record<string, unknown>>): QfFloatArrExpr => (wLit ?? asFloatArr(rec[sW]!));
 
           if (allConst) {
-            cur = cur
-              .assign((r) => {
-                const rec = r as unknown as Readonly<Record<string, unknown>>;
-                return {
-                  ...(priceColName === undefined ? { [sMkt]: colOrConst(rec, opts.price, "price") } : {}),
-                  [sZ]: initZExpr,
-                };
-              })
-              .untyped();
+            cur = cur.assign((r) => {
+              const rec = r as unknown as Readonly<Record<string, unknown>>;
+              return {
+                ...(priceColName === undefined ? { [sMkt]: colOrConst(rec, opts.price, "price") } : {}),
+                [sZ]: initZExpr,
+              };
+            });
           } else {
             cur = cur
               .assign((r) => {
@@ -255,7 +253,6 @@ export const zSpread: <
                   [sZ]: initZExpr,
                 };
               })
-              .untyped()
               .assign((r) => {
                 const rec = r as unknown as Readonly<Record<string, unknown>>;
                 const idxExpr = asIntArr(r[sIdx]!);
@@ -265,7 +262,6 @@ export const zSpread: <
                   [sR]: buildFloatArr(rec, idxExpr, rateSpecs, "cashFlows.zeroRate"),
                 };
               })
-              .untyped()
               .assign((r) => {
                 const idxExpr = asIntArr(r[sIdx]!);
                 const negTs = asFloatArr(r[sT]!);
@@ -275,9 +271,7 @@ export const zSpread: <
                   [sW]: idxExpr.arr.map((i) => cfs.arr.at(i).mul(rs.arr.at(i).mul(negTs.arr.at(i)).exp())),
                 };
               })
-              .untyped()
-              .drop(sCf as never, sR as never)
-              .untyped();
+              .drop(sCf, sR);
           }
 
           for (let iter = 0; iter < iterations; iter++) {
@@ -292,7 +286,6 @@ export const zSpread: <
                   [sPv]: idxExpr.arr.map((i) => w.arr.at(i).mul(z.mul(negTs.arr.at(i)).exp())),
                 };
               })
-              .untyped()
               .assign((r) => {
                 const rec = r as unknown as Readonly<Record<string, unknown>>;
                 const idxExpr = getIdx(rec);
@@ -304,7 +297,6 @@ export const zSpread: <
                   [sDfx]: idxExpr.arr.map((i) => pv.arr.at(i).mul(negTs.arr.at(i))).arr.sum(),
                 };
               })
-              .untyped()
               .assign((r) => {
                 const rec = r as unknown as Readonly<Record<string, unknown>>;
                 const z = fCol(rec, sZ);
@@ -323,8 +315,7 @@ export const zSpread: <
                     ),
                   ),
                 };
-              })
-              .untyped();
+              });
           }
 
           cur = cur
@@ -339,7 +330,6 @@ export const zSpread: <
                 [sFx]: idxExpr.arr.map((i) => w.arr.at(i).mul(z.mul(negTs.arr.at(i)).exp())).arr.sum().sub(mkt),
               };
             })
-            .untyped()
             .assign((r) => {
               const rec = r as unknown as Readonly<Record<string, unknown>>;
               const z = fCol(rec, sZ);
@@ -350,13 +340,12 @@ export const zSpread: <
                 [residualName]: residual,
                 [convergedName]: conv,
               };
-            })
-            .untyped();
+            });
 
           const drops = [sZ, sPv, sFx, sDfx];
           if (!allConst) drops.push(sIdx, sT, sW);
           if (priceColName === undefined) drops.push(sMkt);
-          return withOptionalRoles(cur.drop(...(drops as never[])).untyped(), {
+          return withOptionalRoles(cur.drop(...drops), {
             measures: Object.freeze([
               Object.freeze([outName, nonAdditiveRole("Bond Z-spread cannot be summed or naively averaged without duration/notional weighting.")] as const),
             ]),
@@ -392,15 +381,13 @@ export const zSpread: <
         const getNPer = (rec: Readonly<Record<string, unknown>>): QfFloatArrExpr => (nPerLit ?? asFloatArr(rec[sNPer]!));
 
         if (allConst) {
-          cur = cur
-            .assign((r) => {
-              const rec = r as unknown as Readonly<Record<string, unknown>>;
-              return {
-                ...(priceColName === undefined ? { [sMkt]: colOrConst(rec, opts.price, "price") } : {}),
-                [sZ]: initUExpr,
-              };
-            })
-            .untyped();
+          cur = cur.assign((r) => {
+            const rec = r as unknown as Readonly<Record<string, unknown>>;
+            return {
+              ...(priceColName === undefined ? { [sMkt]: colOrConst(rec, opts.price, "price") } : {}),
+              [sZ]: initUExpr,
+            };
+          });
         } else {
           cur = cur
             .assign((r) => {
@@ -411,7 +398,6 @@ export const zSpread: <
                 [sZ]: initUExpr,
               };
             })
-            .untyped()
             .assign((r) => {
               const rec = r as unknown as Readonly<Record<string, unknown>>;
               const idxExpr = asIntArr(r[sIdx]!);
@@ -420,8 +406,7 @@ export const zSpread: <
                 [sCf]: buildFloatArr(rec, idxExpr, cfSpecs, "cashFlows.cashFlow"),
                 [sR]: buildFloatArr(rec, idxExpr, rateSpecs, "cashFlows.zeroRate").arr.map((ri) => lit(1, t.Float64).add(ri.div(freq))),
               };
-            })
-            .untyped();
+            });
         }
 
         const sBad = "__qf_zs_bad";
@@ -442,7 +427,6 @@ export const zSpread: <
                 }),
               };
             })
-            .untyped()
             .assign((r) => {
               const rec = r as unknown as Readonly<Record<string, unknown>>;
               const idxExpr = getIdx(rec);
@@ -462,7 +446,6 @@ export const zSpread: <
                   .arr.sum(),
               };
             })
-            .untyped()
             .assign((r) => {
               const rec = r as unknown as Readonly<Record<string, unknown>>;
               const u = fCol(rec, sZ);
@@ -481,8 +464,7 @@ export const zSpread: <
                   ),
                 ),
               };
-            })
-            .untyped();
+            });
         }
 
         cur = cur
@@ -506,7 +488,6 @@ export const zSpread: <
               ...(!allConst ? { [sBad]: b0.arr.filter((b) => b.add(u).le(0)).arr.len() } : {}),
             };
           })
-          .untyped()
           .assign((r) => {
             const rec = r as unknown as Readonly<Record<string, unknown>>;
             const u = fCol(rec, sZ);
@@ -519,13 +500,12 @@ export const zSpread: <
               [residualName]: when([[ok, residual]], null),
               [convergedName]: conv,
             };
-          })
-          .untyped();
+          });
 
         const drops = [sZ, sPv, sFx, sDfx];
         if (!allConst) drops.push(sIdx, sCf, sR, sNPer, sBad);
         if (priceColName === undefined) drops.push(sMkt);
-        return withOptionalRoles(cur.drop(...(drops as never[])).untyped(), {
+        return withOptionalRoles(cur.drop(...drops), {
           measures: Object.freeze([
             Object.freeze([outName, nonAdditiveRole("Bond Z-spread cannot be summed or naively averaged without duration/notional weighting.")] as const),
           ]),

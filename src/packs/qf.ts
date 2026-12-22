@@ -164,6 +164,7 @@ export type {
   MertonInvertOptions,
   StressGridOptions,
 } from "./qf/types.ts";
+export type { StressGridFn } from "./qf/tail.ts";
 
 export { diff, grad } from "./qf/diff.ts";
 export { normPdf, normCdf, bsPrice, bsGreeks, withBsGreeks } from "./qf/bs.ts";
