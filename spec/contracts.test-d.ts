@@ -3304,6 +3304,183 @@ const asofSortMulti570 = trades.asofJoin(quotes, {
 // @ts-expect-error asofJoin.tieBreak SortKeySpec rejects unknown right-side column
 trades.asofJoin(quotes, { on: "symbol", time: ["ts", "available_at"], tieBreak: desc("missing_col") });
 
+// ---- #569: Frame & LocalFrame composition sugar + role-defaulted resample.on (decision 0188) ----
+const tbl569 = tableRef("fin", "items569", {
+  id: t.UInt32,
+  code: t.String,
+  status: t.Enum("open", "closed"),
+  val: t.Float64,
+  opt_num: t.Nullable(t.Float64),
+  opt_str: t.Nullable(t.String),
+  ts: t.DateTime64(3, "UTC"),
+});
+declare const local569Tbl: Table<{
+  readonly id: ColType<TInt<32, false>, false>;
+  readonly code: ColType<TStr, false>;
+  readonly status: ColType<TEnum<"open" | "closed">, false>;
+  readonly val: ColType<TFloat, false>;
+  readonly opt_num: ColType<TFloat, true>;
+  readonly opt_str: ColType<TStr, true>;
+  readonly ts: ColType<TTime, false>;
+}>;
+const lf569 = toLocal(local569Tbl);
+
+// 1. fillNull narrows non-null fallbacks statically and preserves nullable fallbacks
+const f569Fill = tbl569.fillNull({ opt_num: 0, opt_str: "none" });
+type S569Fill = typeof f569Fill extends Frame<infer S> ? S : never;
+assert<Equal<S569Fill["opt_num"], ColType<TFloat, false>>>();
+assert<Equal<S569Fill["opt_str"], ColType<TStr, false>>>();
+assert<Equal<S569Fill["id"], ColType<TInt<32, false>, false>>>();
+const f569FillCb = tbl569.fillNull((r) => ({ opt_num: r.val, opt_str: r.opt_str }));
+type S569FillCb = typeof f569FillCb extends Frame<infer S> ? S : never;
+assert<Equal<S569FillCb["opt_num"], ColType<TFloat, false>>>();
+assert<Equal<S569FillCb["opt_str"], ColType<TStr, true>>>();
+const lf569Fill = lf569.fillNull({ opt_num: 0 });
+type LS569Fill = typeof lf569Fill extends LocalFrame<infer S> ? S : never;
+assert<Equal<LS569Fill["opt_num"], ColType<TFloat, false>>>();
+assert<Equal<LS569Fill["opt_str"], ColType<TStr, true>>>();
+// @ts-expect-error fillNull rejects mismatched fallback type
+tbl569.fillNull({ opt_num: "bad" });
+// @ts-expect-error fillNull rejects unknown column
+tbl569.fillNull({ missing: 0 });
+
+// 2. dropNull narrows specified columns or all nullable columns (0-arg)
+const f569DropNamed = tbl569.dropNull("opt_num");
+type S569DropNamed = typeof f569DropNamed extends Frame<infer S> ? S : never;
+assert<Equal<S569DropNamed["opt_num"], ColType<TFloat, false>>>();
+assert<Equal<S569DropNamed["opt_str"], ColType<TStr, true>>>();
+const f569DropAll = tbl569.dropNull();
+type S569DropAll = typeof f569DropAll extends Frame<infer S> ? S : never;
+assert<Equal<S569DropAll["opt_num"], ColType<TFloat, false>>>();
+assert<Equal<S569DropAll["opt_str"], ColType<TStr, false>>>();
+const lf569DropAll = lf569.dropNull();
+type LS569DropAll = typeof lf569DropAll extends LocalFrame<infer S> ? S : never;
+assert<Equal<LS569DropAll["opt_num"], ColType<TFloat, false>>>();
+assert<Equal<LS569DropAll["opt_str"], ColType<TStr, false>>>();
+// @ts-expect-error dropNull rejects unknown column
+tbl569.dropNull("missing");
+
+// 3. cast updates column types cleanly while preserving nullability
+const f569Cast = tbl569.cast({ id: t.Float64, opt_num: t.String, code: t.Nullable(t.String) });
+type S569Cast = typeof f569Cast extends Frame<infer S> ? S : never;
+assert<Equal<S569Cast["id"], ColType<TFloat, false>>>();
+assert<Equal<S569Cast["opt_num"], ColType<TStr, true>>>();
+assert<Equal<S569Cast["code"], ColType<TStr, true>>>();
+const lf569Cast = lf569.cast({ id: t.Int64 });
+type LS569Cast = typeof lf569Cast extends LocalFrame<infer S> ? S : never;
+assert<Equal<LS569Cast["id"], ColType<TInt<64, true>, false>>>();
+// @ts-expect-error cast rejects unknown column
+tbl569.cast({ nope: t.String });
+// @ts-expect-error cast rejects raw string instead of TypeSpec
+tbl569.cast({ id: "Float64" });
+
+// 4. assignEach preserves exact types on explicit column list and widens to DynamicSchema on RegExp/predicate
+const f569Each = tbl569.assignEach(["id", "val"], (c) => c.cast(t.Float64));
+type S569Each = typeof f569Each extends Frame<infer S> ? S : never;
+assert<Equal<S569Each["id"], ColType<TFloat, false>>>();
+assert<Equal<S569Each["val"], ColType<TFloat, false>>>();
+assert<Equal<S569Each["code"], ColType<TStr, false>>>();
+const f569EachRe = tbl569.assignEach(/^opt_/, (c) => c.cast(t.String));
+assert<Equal<typeof f569EachRe, typeof dm539>>();
+const lf569Each = lf569.assignEach(["id"], (c) => c.cast(t.Float64));
+type LS569Each = typeof lf569Each extends LocalFrame<infer S> ? S : never;
+assert<Equal<LS569Each["id"], ColType<TFloat, false>>>();
+// @ts-expect-error assignEach rejects unknown column in list
+tbl569.assignEach(["nope"], (c) => c);
+
+// 5. countBy, Grouped.count, and variadic/mixed groupBy
+const f569GbCount = tbl569.groupBy("code").count();
+type S569GbCount = typeof f569GbCount extends Frame<infer S> ? S : never;
+assert<Equal<S569GbCount["code"], ColType<TStr, false>>>();
+assert<Equal<S569GbCount["count"], ColType<TInt<64, false>, false>>>();
+const f569CountBy = tbl569.countBy("code", "status", { as: "rows", sort: true, dropNull: true });
+type S569CountBy = typeof f569CountBy extends Frame<infer S> ? S : never;
+assert<Equal<S569CountBy["code"], ColType<TStr, false>>>();
+assert<Equal<S569CountBy["status"], ColType<TEnum<"open" | "closed">, false>>>();
+assert<Equal<S569CountBy["rows"], ColType<TInt<64, false>, false>>>();
+const f569MixedGb = tbl569
+  .groupBy("code", { day: (r) => r.ts.dt.floor("1d") }, { dropNull: true })
+  .agg((r) => ({ total: r.val.sum() }));
+type S569MixedGb = typeof f569MixedGb extends Frame<infer S> ? S : never;
+assert<Equal<S569MixedGb["code"], ColType<TStr, false>>>();
+assert<Equal<S569MixedGb["day"], ColType<TTime, false>>>();
+assert<Equal<S569MixedGb["total"], ColType<TFloat, false>>>();
+const lf569MixedGb = lf569.groupBy("code", { day: (r) => r.ts.dt.floor("1d") }).count("n");
+type LS569MixedGb = typeof lf569MixedGb extends LocalFrame<infer S> ? S : never;
+assert<Equal<LS569MixedGb["day"], ColType<TTime, false>>>();
+assert<Equal<LS569MixedGb["n"], ColType<TInt<64, false>, false>>>();
+// @ts-expect-error variadic groupBy rejects unknown column
+tbl569.groupBy("code", "nope");
+// @ts-expect-error countBy rejects unknown column
+tbl569.countBy("nope");
+
+// 6. topN preserves schema
+const f569Top = tbl569.topN(3, [{ by: "val", dir: "desc" }, "id"], { by: "code", ties: true });
+assert<Equal<typeof f569Top, typeof tbl569>>();
+const lf569Top = lf569.topN(3, "val", { by: ["code"], ties: false });
+assert<Equal<typeof lf569Top, typeof lf569>>();
+// @ts-expect-error topN rejects unknown by column
+tbl569.topN(3, "val", { by: "nope" });
+
+// 7. Mixed select & selectMatching
+const f569MixSel = tbl569.select("id", "code", { doubled: (r) => r.val.mul(2), alias_s: "status", f: expr`val + 1` });
+type S569MixSel = typeof f569MixSel extends Frame<infer S> ? S : never;
+assert<Equal<S569MixSel["id"], ColType<TInt<32, false>, false>>>();
+assert<Equal<S569MixSel["code"], ColType<TStr, false>>>();
+assert<Equal<S569MixSel["doubled"], ColType<TFloat, false>>>();
+assert<Equal<S569MixSel["alias_s"], ColType<TEnum<"open" | "closed">, false>>>();
+const f569SelMatch = tbl569.selectMatching(/^opt_/);
+assert<Equal<typeof f569SelMatch, typeof dm539>>();
+const lf569MixSel = lf569.select("id", { doubled: (r) => r.val.mul(2) });
+type LS569MixSel = typeof lf569MixSel extends LocalFrame<infer S> ? S : never;
+assert<Equal<LS569MixSel["doubled"], ColType<TFloat, false>>>();
+const lf569SelMatch = lf569.selectMatching((name) => name.startsWith("opt_"));
+assert<Equal<typeof lf569SelMatch, ReturnType<typeof lf569.dropMatching>>>();
+// @ts-expect-error mixed select rejects unknown bare column
+tbl569.select("id", "nope", { x: (r) => r.val });
+// @ts-expect-error top-level select callback does not accept trailing args
+tbl569.select((r) => ({ id: r.id }), "code");
+
+// 8. withTotals & pivot (Enum auto-inferred + explicit values + total)
+const f569Tot1 = tbl569.groupBy("code").withTotals().agg((r) => ({ s: r.val.sum() }));
+type S569Tot1 = typeof f569Tot1 extends Frame<infer S> ? S : never;
+assert<Equal<S569Tot1["code"], ColType<TStr, true>>>();
+assert<Equal<S569Tot1["s"], ColType<TFloat, false>>>();
+const f569Tot2 = tbl569.groupBy("code").agg((r) => ({ s: r.val.sum() }), { totals: true });
+type S569Tot2 = typeof f569Tot2 extends Frame<infer S> ? S : never;
+assert<Equal<S569Tot2["code"], ColType<TStr, true>>>();
+assert<Equal<S569Tot2["s"], ColType<TFloat, false>>>();
+const f569Tot3 = tbl569.groupBy("code").agg((r) => ({ s: r.val.sum() })).withTotals();
+type S569Tot3 = typeof f569Tot3 extends Frame<infer S> ? S : never;
+assert<Equal<S569Tot3["code"], ColType<TStr, true>>>();
+const lf569Tot = lf569.groupBy("code").withTotals().count("rows");
+type LS569Tot = typeof lf569Tot extends LocalFrame<infer S> ? S : never;
+assert<Equal<LS569Tot["code"], ColType<TStr, true>>>();
+assert<Equal<LS569Tot["rows"], ColType<TInt<64, false>, false>>>();
+
+const f569PivEnum = tbl569.pivot({ by: "code", on: "status", total: "total" });
+type S569PivEnum = typeof f569PivEnum extends Frame<infer S> ? S : never;
+assert<Equal<S569PivEnum["code"], ColType<TStr, false>>>();
+assert<Equal<S569PivEnum["open"], ColType<TInt<64, false>, false>>>();
+assert<Equal<S569PivEnum["closed"], ColType<TInt<64, false>, false>>>();
+assert<Equal<S569PivEnum["total"], ColType<TInt<64, false>, false>>>();
+const f569PivExplicit = tbl569.pivot({ by: "status", on: "code", values: ["a", "b"], agg: (r) => r.val.sum(), total: true });
+type S569PivExplicit = typeof f569PivExplicit extends Frame<infer S> ? S : never;
+assert<Equal<S569PivExplicit["a"], ColType<TFloat, false>>>();
+assert<Equal<S569PivExplicit["b"], ColType<TFloat, false>>>();
+assert<Equal<S569PivExplicit["total"], ColType<TFloat, false>>>();
+const lf569Piv = lf569.pivot({ by: "code", on: "status", total: true });
+type LS569Piv = typeof lf569Piv extends LocalFrame<infer S> ? S : never;
+assert<Equal<LS569Piv["open"], ColType<TInt<64, false>, false>>>();
+assert<Equal<LS569Piv["closed"], ColType<TInt<64, false>, false>>>();
+// @ts-expect-error pivot on non-Enum requires explicit values
+tbl569.pivot({ by: "status", on: "code" });
+
+// 9. Role-defaulted resample.on (optional options and optional on)
+const f569ResDef = tbl569.withRoles({ eventTime: "ts" }).resample("1d").agg((r) => ({ s: r.val.sum() }));
+const f569ResBy = tbl569.withRoles({ eventTime: "ts" }).resample("1d", { by: "code" }).agg((r) => ({ s: r.val.sum() }));
+const lf569ResDef = lf569.resample("1d").agg((r) => ({ s: r.val.sum() }));
+
 export {
   c536Stats,
   c536InvCount,
@@ -3382,4 +3559,35 @@ export {
   peerAgg570,
   asofSort570,
   asofSortMulti570,
+  f569Fill,
+  f569FillCb,
+  lf569Fill,
+  f569DropNamed,
+  f569DropAll,
+  lf569DropAll,
+  f569Cast,
+  lf569Cast,
+  f569Each,
+  f569EachRe,
+  lf569Each,
+  f569GbCount,
+  f569CountBy,
+  f569MixedGb,
+  lf569MixedGb,
+  f569Top,
+  lf569Top,
+  f569MixSel,
+  f569SelMatch,
+  lf569MixSel,
+  lf569SelMatch,
+  f569Tot1,
+  f569Tot2,
+  f569Tot3,
+  lf569Tot,
+  f569PivEnum,
+  f569PivExplicit,
+  lf569Piv,
+  f569ResDef,
+  f569ResBy,
+  lf569ResDef,
 };

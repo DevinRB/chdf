@@ -125,6 +125,7 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
   InstantValue: ["Results", () => new InstantValueImpl(1_700_000_000_000n, 3, "UTC")],
   DateValue: ["Results", () => new DateValueImpl(20_000)],
   LocalFrame: ["Local frames", () => chdf.toLocal(sampleTable() as never)],
+  LocalGrouped: ["Local frames", () => chdf.toLocal(sampleTable() as never).groupBy("n")],
 };
 
 /** What the caller supplies, so there is nothing of ours to probe. */

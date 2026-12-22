@@ -71,20 +71,28 @@ const STEP_DURATION: Readonly<Record<BucketStep, Duration>> = {
 
 export type Step =
   | { readonly verb: "filter" | "qualify"; readonly on: string; readonly hold: Hold }
-  | { readonly verb: "select"; readonly names: readonly string[] }
+  | { readonly verb: "select" | "selectMatching"; readonly names: readonly string[] }
   | { readonly verb: "selectAs" | "assign"; readonly exprs: readonly (readonly [string, Value])[] }
+  | { readonly verb: "assignEach"; readonly names: readonly string[]; readonly op: "same" | "nan" | "twice" }
+  | { readonly verb: "fillNull"; readonly column: string }
+  | { readonly verb: "dropNull"; readonly names: readonly string[] }
+  | { readonly verb: "cast"; readonly column: string }
   | { readonly verb: "explode"; readonly column: string; readonly as?: string; readonly outer?: boolean }
   | { readonly verb: "drop" | "dropMatching"; readonly names: readonly string[] }
   | { readonly verb: "rename" | "renameWith"; readonly pairs: readonly (readonly [string, string])[] }
   | { readonly verb: "sortBy"; readonly by: string }
   | { readonly verb: "final" | "limit" | "distinct" | "nanToNull" | "tap" | "untyped" | "typed" | "cached" | "bind" }
   | { readonly verb: "limitBy" | "dedup"; readonly by: readonly string[] }
+  | { readonly verb: "topN"; readonly orderBy: string; readonly by?: readonly string[]; readonly ties: boolean }
   | { readonly verb: "last"; readonly on?: string }
   | { readonly verb: "distinctValues"; readonly column: string; readonly dropNull: boolean }
   | { readonly verb: "valueCounts"; readonly column: string }
+  | { readonly verb: "countBy"; readonly keys: readonly string[]; readonly as: string; readonly sort: boolean; readonly dropNull: boolean }
   | { readonly verb: "groupBy"; readonly keys: readonly string[]; readonly measures: readonly Reduction[] }
   | { readonly verb: "agg"; readonly measures: readonly Reduction[] }
-  | { readonly verb: "resample"; readonly on: string; readonly every: BucketStep; readonly label: "left" | "right"; readonly by: readonly string[]; readonly measures: readonly Reduction[] }
+  | { readonly verb: "withTotals"; readonly keys: readonly string[]; readonly measures: readonly Reduction[] }
+  | { readonly verb: "pivot"; readonly by: readonly string[]; readonly on: string; readonly values: readonly (string | number)[]; readonly measure: Reduction; readonly total?: string }
+  | { readonly verb: "resample"; readonly on?: string; readonly every: BucketStep; readonly label: "left" | "right"; readonly by: readonly string[]; readonly measures: readonly Reduction[] }
   | { readonly verb: "join"; readonly how: "inner" | "left" | "full" | "semi" | "anti"; readonly expect: "1:1" | "m:1" | "1:m" | "m:m"; readonly on: readonly string[]; readonly suffix: string; readonly knownAt?: true; readonly recordedAt?: true }
   | { readonly verb: "asofJoin"; readonly how: "left" | "inner"; readonly on: readonly string[]; readonly suffix: string; readonly time?: readonly [string, string]; readonly direction?: "backward" | "forward"; readonly recordedAt?: readonly [string, string] }
   | { readonly verb: "union" | "unionByName"; readonly others: readonly Roles[] }
@@ -150,8 +158,16 @@ export function apply(frame: Fr, step: Step, quotes: Fr, base: Fr): Fr {
     case "filter": return f.filter((r: Row) => criterion(r, step.on, step.hold));
     case "qualify": return f.qualify((r: Row) => criterion(r, step.on, step.hold));
     case "select": return f.select(...step.names);
+    case "selectMatching": return f.selectMatching((col: string) => step.names.includes(col));
     case "selectAs": return f.select((r: Row) => record(r, step.exprs));
     case "assign": return f.assign((r: Row) => record(r, step.exprs));
+    case "assignEach": return f.assignEach(step.names, (c: any) => (step.op === "same" ? c : step.op === "nan" ? c.nanToNull() : c.mul(2)));
+    case "fillNull": {
+      const [bound] = BOUND[f.c[step.column].rt.kind as string] ?? [5];
+      return f.fillNull({ [step.column]: bound });
+    }
+    case "dropNull": return f.dropNull(...step.names);
+    case "cast": return f.cast({ [step.column]: t.String });
     case "explode": return f.explode(step.column, { ...(step.as ? { as: step.as } : {}), ...(step.outer ? { outer: true } : {}) });
     case "drop": return f.drop(...step.names);
     case "dropMatching": return f.dropMatching((col: string) => step.names.includes(col));
@@ -162,6 +178,7 @@ export function apply(frame: Fr, step: Step, quotes: Fr, base: Fr): Fr {
     case "limit": return f.limit(3);
     case "limitBy": return f.limitBy(2, { by: step.by });
     case "dedup": return f.dedup(step.by);
+    case "topN": return f.topN(2, step.orderBy, { ...(step.by ? { by: step.by } : {}), ...(step.ties ? { ties: true } : {}) });
     case "distinct": return f.distinct();
     case "nanToNull": return f.nanToNull();
     case "tap": return f.tap(() => {});
@@ -172,9 +189,12 @@ export function apply(frame: Fr, step: Step, quotes: Fr, base: Fr): Fr {
     case "last": return step.on === undefined ? f.last("1h") : f.last("1h", { on: step.on });
     case "distinctValues": return f.distinctValues(step.column, { dropNull: step.dropNull });
     case "valueCounts": return f.valueCounts(step.column);
+    case "countBy": return f.countBy(...step.keys, { as: step.as, sort: step.sort, dropNull: step.dropNull });
     case "groupBy": return f.groupBy(step.keys).agg((r: Row) => Object.fromEntries(step.measures.map((m) => [m.name, reduction(r, m)])));
     case "agg": return f.agg((r: Row) => Object.fromEntries(step.measures.map((m) => [m.name, reduction(r, m)])));
-    case "resample": return f.resample(step.every, { on: step.on, ...(step.by.length ? { by: step.by } : {}), tz: "UTC", label: step.label }).agg((r: Row) => Object.fromEntries(step.measures.map((m) => [m.name, reduction(r, m)])));
+    case "withTotals": return f.groupBy(step.keys).withTotals().agg((r: Row) => Object.fromEntries(step.measures.map((m) => [m.name, reduction(r, m)])));
+    case "pivot": return f.pivot({ ...(step.by.length ? { by: step.by } : {}), on: step.on, values: step.values, agg: (r: Row) => reduction(r, step.measure), ...(step.total !== undefined ? { total: step.total } : {}) });
+    case "resample": return f.resample(step.every, { ...(step.on !== undefined ? { on: step.on } : {}), ...(step.by.length ? { by: step.by } : {}), tz: "UTC", label: step.label }).agg((r: Row) => Object.fromEntries(step.measures.map((m) => [m.name, reduction(r, m)])));
     case "join": return f.join(quotes, { on: step.on, how: step.how, expect: step.expect, suffix: step.suffix, ...(step.knownAt ? { knownAt: "later" as const } : {}), ...(step.recordedAt ? { recordedAt: "later" as const } : {}) });
     case "asofJoin": return f.asofJoin(quotes, { on: step.on, time: step.time ?? ["ts", "ts"], ...(step.direction ? { direction: step.direction } : {}), ...(step.recordedAt ? { recordedAt: step.recordedAt } : {}), how: step.how, tieBreak: "unique", suffix: step.suffix });
     // The other inputs are the first table again, with the columns this frame has, and roles of their own.
@@ -677,15 +697,15 @@ function declared(m: Model, roles: Roles): Outcome {
  * What a verb makes of a model, by the row of spec §8.1 for it. `kinds` are the frame's columns, each with the kind of
  * its type, `right` is the model of the quotes, and `base` that of the table the chain began from.
  */
-export function expected(m: Model, step: Step, kinds: ReadonlyMap<string, string>, right: Model, base: Model): Outcome {
+export function expected(m: Model, step: Step, kinds: ReadonlyMap<string, string>, right: Model, base: Model, nullableCols: ReadonlySet<string> = new Set()): Outcome {
   // `pipe(fn)` is `fn(frame)`.
-  if (step.verb === "pipe") return expected(m, step.inner, kinds, right, base);
+  if (step.verb === "pipe") return expected(m, step.inner, kinds, right, base, nullableCols);
   // A law stated of a frame that is an `expect` joins that node. Every other verb that makes a node makes one more.
   if (step.verb === "expect") return m.expects ? { model: m } : { model: { ...(same(m) as { model: Model }).model, expects: true } };
-  const made = rowOf(m, step, kinds, right, base);
+  const made = rowOf(m, step, kinds, right, base, nullableCols);
   return "model" in made && made.model !== m ? { model: { ...made.model, expects: false } } : made;
 }
-function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds: ReadonlyMap<string, string>, right: Model, base: Model): Outcome {
+function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds: ReadonlyMap<string, string>, right: Model, base: Model, nullableCols: ReadonlySet<string>): Outcome {
   const columns = [...kinds.keys()];
   const knownClaim = m.claims.find((claim) => claim.role === "knownAt");
   const known = knownClaim && !hasOffset(knownClaim) ? knownClaim.names[0] : undefined;
@@ -761,16 +781,29 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
     case "limitBy":
     case "dedup":
       return losing(m, (claim) => ARRIVING.includes(claim.role));
+    case "topN":
+      return step.ties
+        ? same(m)
+        : chain(m, [{ verb: "sortBy", by: step.orderBy }, step.by ? { verb: "limitBy", by: step.by } : { verb: "limit" }], kinds, right, base, nullableCols);
     // A row of the result stands for every row equal to it: a column that added up no longer does. A level and a ratio are what they were.
     case "distinct":
       return losing(m, (claim) => measureIn(claim)?.kind === "additive");
-    case "select": {
+    case "select":
+    case "selectMatching": {
       const { kept, lost } = through(m, (column) => (step.names.includes(column) ? column : undefined));
       const nextBounded = new Set([...m.boundedCols].filter((c) => step.names.includes(c)));
       return next(m, kept, lost, m.bounded, m.folded, m.boundedRecorded, m.foldedRecorded, nextBounded);
     }
     case "selectAs": return projected(m, step.exprs, true);
     case "assign": return projected(m, step.exprs, false);
+    case "assignEach":
+      return projected(m, step.names.map((name) => [name, step.op === "same" ? { c: name } : step.op === "nan" ? { nan: name } : { twice: name }] as const), false);
+    case "fillNull":
+      return projected(m, [[step.column, { twice: step.column }]], false);
+    case "dropNull":
+      return same(m);
+    case "cast":
+      return projected(m, [[step.column, { twice: step.column }]], false);
     case "explode": {
       const target = step.as ?? step.column;
       const { kept, lost } = through(m, (column) => (column === target ? undefined : column));
@@ -793,15 +826,57 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
     }
     case "groupBy": return aggregated(m, step.keys, step.measures);
     case "agg": return aggregated(m, [], step.measures);
-    case "resample": return aggregated(m, step.by, step.measures, { on: step.on, step: STEP_DURATION[step.every], label: step.label });
+    case "withTotals": {
+      const detail = aggregated(m, step.keys, step.measures);
+      if (!("model" in detail)) return detail;
+      const grand = aggregated(m, [], step.measures);
+      if (!("model" in grand)) return grand;
+      const detailExprs: [string, Value][] = [
+        ...step.keys.map((k): [string, Value] => [k, nullableCols.has(k) ? { c: k } : { twice: k }]),
+        ...step.measures.map((r): [string, Value] => [r.name, { c: r.name }]),
+      ];
+      const grandExprs: [string, Value][] = [
+        ...step.keys.map((k): [string, Value] => [k, { twice: k }]),
+        ...step.measures.map((r): [string, Value] => [r.name, { c: r.name }]),
+      ];
+      const detailSel = projected(detail.model, detailExprs, true);
+      if (!("model" in detailSel)) return detailSel;
+      const grandSel = projected(grand.model, grandExprs, true);
+      if (!("model" in grandSel)) return grandSel;
+      const un = united(detailSel.model, [grandSel.model]);
+      if (!("model" in un)) return un;
+      const sorted = same(un.model);
+      if (!("model" in sorted)) return sorted;
+      const outNames = [...step.keys, ...step.measures.map((r) => r.name)];
+      return expected(sorted.model, { verb: "select", names: outNames }, kinds, right, base, nullableCols);
+    }
+    case "pivot": {
+      const measures: Reduction[] = [
+        ...step.values.map((v): Reduction => ({ ...step.measure, name: String(v), where: true })),
+        ...(step.total !== undefined ? [{ ...step.measure, name: step.total }] : []),
+      ];
+      return aggregated(m, step.by, measures);
+    }
+    case "resample": {
+      const on = step.on ?? eventTime;
+      if (on === undefined) return { error: "E-ROLE" };
+      return aggregated(m, step.by, step.measures, { on, step: STEP_DURATION[step.every], label: step.label });
+    }
     // What they expand to (spec §3.1 rule 7): a filter where NULLs are dropped, the column selected as `value`, then `distinct` and a sort,
     // or an aggregation by it with a count, and a sort.
     case "distinctValues": {
       const steps: Step[] = [...(step.dropNull ? [{ verb: "filter", on: step.column, hold: "not" } as const] : []), { verb: "selectAs", exprs: [["value", { c: step.column }]] }, { verb: "distinct" }, { verb: "sortBy", by: "value" }];
-      return chain(m, steps, kinds, right, base);
+      return chain(m, steps, kinds, right, base, nullableCols);
     }
     case "valueCounts":
-      return chain(m, [{ verb: "selectAs", exprs: [["value", { c: step.column }]] }, { verb: "groupBy", keys: ["value"], measures: [{ name: "count", kernel: "count", of: { twice: "value" } }] }, { verb: "sortBy", by: "count" }], kinds, right, base);
+      return chain(m, [{ verb: "selectAs", exprs: [["value", { c: step.column }]] }, { verb: "groupBy", keys: ["value"], measures: [{ name: "count", kernel: "count", of: { twice: "value" } }] }, { verb: "sortBy", by: "count" }], kinds, right, base, nullableCols);
+    case "countBy": {
+      const steps: Step[] = [
+        { verb: "groupBy", keys: step.keys, measures: [{ name: step.as, kernel: "count", of: { twice: step.keys[0]! } }] },
+        ...(step.sort ? [{ verb: "sortBy", by: step.as } as const] : []),
+      ];
+      return chain(m, steps, kinds, right, base, nullableCols);
+    }
     case "join": case "asofJoin": return joined(m, right, step, columns);
     case "union":
     case "unionByName": {
@@ -827,9 +902,9 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
     case "withRoles": return declared(m, step.roles);
   }
 }
-function chain(m: Model, steps: readonly Step[], kinds: ReadonlyMap<string, string>, right: Model, base: Model): Outcome {
+function chain(m: Model, steps: readonly Step[], kinds: ReadonlyMap<string, string>, right: Model, base: Model, nullableCols: ReadonlySet<string> = new Set()): Outcome {
   let at: Outcome = { model: m };
-  for (const step of steps) if ("model" in at) at = expected(at.model, step, kinds, right, base);
+  for (const step of steps) if ("model" in at) at = expected(at.model, step, kinds, right, base, nullableCols);
   return at;
 }
 
@@ -931,9 +1006,9 @@ export function drawRoles(next: () => number, columns: Columns, plenty = 1): Tab
 
 /** The rows of spec/data/verbs.json a step of this file exercises, by the verb a step is. */
 export const ROW_OF: Readonly<Record<Step["verb"], string>> = {
-  filter: "filter", qualify: "qualify", select: "select", selectAs: "select", assign: "assign", explode: "explode", drop: "drop", dropMatching: "dropMatching", rename: "rename", renameWith: "renameWith", sortBy: "sortBy", final: "final", limit: "limit", limitBy: "limitBy", dedup: "dedup", distinct: "distinct",
-  nanToNull: "nanToNull", tap: "tap", untyped: "untyped", typed: "typed", cached: "cached", bind: "bind", last: "last", distinctValues: "distinctValues", valueCounts: "valueCounts",
-  groupBy: "groupBy().agg()", agg: "agg", resample: "resample().agg()", join: "join", asofJoin: "asofJoin", union: "union", unionByName: "unionByName", latestBy: "latestBy", pipe: "pipe(fn)", withRoles: "withRoles", expect: "expect",
+  filter: "filter", qualify: "qualify", select: "select", selectAs: "select", selectMatching: "selectMatching", assign: "assign", assignEach: "assignEach", fillNull: "fillNull", dropNull: "dropNull", cast: "cast", explode: "explode", drop: "drop", dropMatching: "dropMatching", rename: "rename", renameWith: "renameWith", sortBy: "sortBy", final: "final", limit: "limit", limitBy: "limitBy", dedup: "dedup", topN: "topN", distinct: "distinct",
+  nanToNull: "nanToNull", tap: "tap", untyped: "untyped", typed: "typed", cached: "cached", bind: "bind", last: "last", distinctValues: "distinctValues", valueCounts: "valueCounts", countBy: "countBy",
+  groupBy: "groupBy().agg()", agg: "agg", withTotals: "withTotals", pivot: "pivot", resample: "resample().agg()", join: "join", asofJoin: "asofJoin", union: "union", unionByName: "unionByName", latestBy: "latestBy", pipe: "pipe(fn)", withRoles: "withRoles", expect: "expect",
 };
 
 /**
@@ -948,6 +1023,7 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
   const of = (kind: string): string[] => names.filter((name) => kinds.get(name) === kind);
   const [times, numbers, floats, arrays] = [of("time"), [...of("int"), ...of("float")], of("float"), of("array")];
   const scalars = names.filter((name) => kinds.get(name) !== "array");
+  const pivotCols = [...of("string"), ...numbers];
   const some = (from: readonly string[], most: number): string[] => [...new Set(Array.from({ length: 1 + Math.floor(next() * most) }, () => pick(from)))];
   /** A column a role names, half the time where there is one: what a verb does to roles shows on the columns that have them. */
   const roled = model.claims.flatMap((claim) => claim.names).filter((name) => kinds.has(name));
@@ -980,11 +1056,11 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
     const roll = next();
     const two = (): readonly [string, string] => [column(numbers), column(numbers)];
     if (guesses.length && roll < 0.12) return guessed();
-    if (roll >= 0.83) return next() < 0.5 ? { fn: column() } : { raw: column() };
-    if (roll < 0.4 || !numbers.length) return { c: next() < 0.5 && names.includes(name) ? name : column() };
-    if (roll < 0.62) return { sum: two() };
-    if (roll < 0.75) return { diff: two() };
-    if (roll < 0.82 && floats.length) return { nan: names.includes(name) && floats.includes(name) ? name : pick(floats) };
+    if (roll >= 0.75) return next() < 0.5 ? { fn: column() } : { raw: column() };
+    if (roll < 0.36 || !numbers.length) return { c: next() < 0.5 && names.includes(name) ? name : column() };
+    if (roll < 0.56) return { sum: two() };
+    if (roll < 0.68) return { diff: two() };
+    if (roll < 0.73 && floats.length) return { nan: names.includes(name) && floats.includes(name) ? name : pick(floats) };
     return { twice: column(numbers) };
   };
   const reductions = (): Reduction[] =>
@@ -1023,8 +1099,9 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       if (gk === "argMax" || gk === "argMin") return { name, kernel: gk, of, by: column(scalars), ...(next() < 0.15 ? { where: true as const } : {}) };
       return { name, kernel: gk, of, ...extra };
     });
-  const verbs: Step["verb"][] = ["select", "selectAs", "assign", "drop", "dropMatching", "rename", "renameWith", "sortBy", "limit", "limitBy", "dedup", "distinct", "nanToNull", "untyped", "typed", "cached", "bind", "distinctValues", "valueCounts", "groupBy", "groupBy", "agg", "latestBy", "withRoles", "expect", "union", "unionByName", "tap"];
-  if (scalars.length) verbs.push("filter", "qualify");
+  const verbs: Step["verb"][] = ["select", "selectAs", "selectMatching", "assign", "assignEach", "dropNull", "drop", "dropMatching", "rename", "renameWith", "sortBy", "limit", "limitBy", "dedup", "distinct", "nanToNull", "untyped", "typed", "cached", "bind", "distinctValues", "valueCounts", "countBy", "groupBy", "groupBy", "agg", "latestBy", "withRoles", "expect", "union", "unionByName", "tap"];
+  if (scalars.length) verbs.push("filter", "qualify", "fillNull", "cast", "topN", "withTotals");
+  if (pivotCols.length) verbs.push("pivot");
   if (arrays.length) verbs.push("explode", "explode");
   if (times.length) verbs.push("last", "resample", "resample");
   // Where there is a `knownAt` or `recordedAt`, more filters: one may hold it.
@@ -1050,7 +1127,9 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
             : undefined;
       return { verb, on: clockTarget !== undefined && next() < 0.45 ? clockTarget : column(scalars), hold: pick(HOLDS) };
     }
-    case "select": return { verb, names: some(names, Math.min(names.length, 5)).map((name) => (next() < 0.5 ? column() : name)).filter((name, i, all) => all.indexOf(name) === i) };
+    case "select":
+    case "selectMatching":
+      return { verb, names: some(names, Math.min(names.length, 5)).map((name) => (next() < 0.5 ? column() : name)).filter((name, i, all) => all.indexOf(name) === i) };
     case "selectAs": {
       // A measure held by inference, or its sum with a declared one, and no other measure beside it: the list of
       // measures rests on inference only where each of them does, so only alone does the sum show how it stands.
@@ -1076,6 +1155,14 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       }
       return { verb, exprs: [...out] };
     }
+    case "assignEach": {
+      if (floats.length && next() < 0.3) return { verb, names: some(floats, Math.min(2, floats.length)), op: "nan" };
+      if (numbers.length && next() < 0.6) return { verb, names: some(numbers, Math.min(2, numbers.length)), op: "twice" };
+      return { verb, names: some(names, Math.min(2, names.length)), op: "same" };
+    }
+    case "fillNull": return { verb, column: column(scalars) };
+    case "dropNull": return { verb, names: some(names, Math.min(2, names.length)) };
+    case "cast": return { verb, column: column(scalars) };
     case "explode": return { verb, column: pick(arrays), ...(next() < 0.5 ? { as: next() < 0.5 ? column() : fresh() } : {}), ...(next() < 0.5 ? { outer: true } : {}) };
     case "drop":
     case "dropMatching": return names.length > 1 ? { verb, names: some(names, 2).map((name) => (next() < 0.6 ? column() : name)).filter((name, i, all) => all.indexOf(name) === i).slice(0, names.length - 1) } : { verb: "distinct" };
@@ -1085,10 +1172,15 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       return { verb, pairs: from.map((name) => [name, fresh()] as const) };
     }
     case "sortBy": return { verb, by: column() };
+    case "topN": return { verb, orderBy: column(scalars), ...(next() < 0.5 ? { by: some(names, 2) } : {}), ties: next() < 0.5 };
     // With no column given it takes the event time, and now and then it is asked that of a frame with none.
     case "last": return next() < (model.claims.some((claim) => claim.role === "eventTime") ? 0.6 : plain ? 0.08 : 0.2) ? { verb } : { verb, on: column(times) };
     case "distinctValues": return { verb, column: column(), dropNull: next() < 0.3 };
     case "valueCounts": return { verb, column: column() };
+    case "countBy": {
+      const keys = some(names, Math.min(2, names.length)).map((name) => (next() < 0.6 ? column() : name)).filter((name, i, all) => all.indexOf(name) === i);
+      return { verb, keys, as: keys.includes("count") ? fresh() : "count", sort: next() < 0.7, dropNull: next() < 0.3 };
+    }
     case "groupBy": {
       const keys = some(names, 3).map((name) => (next() < 0.6 ? column() : name));
       // The entity key of a level among them, now and then: only then is its mean, first or last a level still.
@@ -1096,14 +1188,41 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       return { verb, keys: keys.filter((name, i, all) => all.indexOf(name) === i), measures: reductions() };
     }
     case "agg": return { verb, measures: reductions() };
-    case "resample": {
-      const on = column(times);
-      const other = names.filter((name) => name !== on);
-      const by: string[] = other.length && next() < 0.65 ? some(other, Math.min(2, other.length)) : [];
-      if (levels.length && next() < 0.4) for (const k of (measureIn(pick(levels)) as Extract<Measure, { kind: "snapshot" }>).entityKey) if (k !== on) by.push(k);
+    case "withTotals": {
+      const keys = some(scalars, Math.min(2, scalars.length)).map((name) => (next() < 0.6 ? column(scalars) : name)).filter((name, i, all) => all.indexOf(name) === i);
+      return { verb, keys, measures: reductions() };
+    }
+    case "pivot": {
+      const on = column(pivotCols);
+      const values = kinds.get(on) === "string" ? (["v1", "v2"] as const) : ([1, 2] as const);
+      const byCandidates = names.filter((n) => n !== on && !values.some((v) => String(v) === n));
+      const by: string[] = byCandidates.length && next() < 0.7 ? some(byCandidates, Math.min(2, byCandidates.length)) : [];
+      if (levels.length && next() < 0.4) {
+        for (const k of (measureIn(pick(levels)) as Extract<Measure, { kind: "snapshot" }>).entityKey) {
+          if (k !== on && !values.some((v) => String(v) === k)) by.push(k);
+        }
+      }
+      const [measure] = reductions();
       return {
         verb,
+        by: by.filter((name, i, all) => all.indexOf(name) === i),
         on,
+        values,
+        measure: measure!,
+        ...(next() < 0.5 ? { total: fresh() } : {}),
+      };
+    }
+    case "resample": {
+      const eventTimeCol = model.claims.find((claim) => claim.role === "eventTime")?.names[0];
+      const omitOn = next() < (eventTimeCol !== undefined ? 0.35 : plain ? 0.05 : 0.15);
+      const on = omitOn ? undefined : column(times);
+      const resolvedOn = on ?? eventTimeCol;
+      const other = names.filter((name) => name !== resolvedOn);
+      const by: string[] = other.length && next() < 0.65 ? some(other, Math.min(2, other.length)) : [];
+      if (levels.length && next() < 0.4) for (const k of (measureIn(pick(levels)) as Extract<Measure, { kind: "snapshot" }>).entityKey) if (k !== resolvedOn) by.push(k);
+      return {
+        verb,
+        ...(on !== undefined ? { on } : {}),
         every: pick(["5m", "1h", "1d", "1mo"] as const),
         label: pick(["left", "right"] as const),
         by: by.filter((name, i, all) => all.indexOf(name) === i),
@@ -1272,7 +1391,7 @@ export function drawCase(next: () => number, plain = false): Case {
       steps.length === 0 && frame.node.kind === "scan" && !frame.node.final && hint < 0.04
         ? { verb: "final" }
         : drawStep(next, kinds, model, fresh, false, pending > 0 && !plain ? (hint < 0.5 ? "latestBy" : hint < 0.75 ? "filter" : undefined) : undefined, plain);
-    const want = expected(model, step, kinds, right, scanned(trades));
+    const want = expected(model, step, kinds, right, scanned(trades), new Set(frame.cols.filter((col) => col.rt.nullable).map((col) => col.name)));
     let after: Fr;
     try {
       after = apply(frame, step, tables.quotes, tables.trades);
@@ -1309,7 +1428,7 @@ export function violates(c: Case, observe?: (step: Step, before: FrameRoles, aft
   const scan = differs(frame.roles(), model);
   if (scan) return `the table: ${scan}`;
   for (const [i, step] of c.steps.entries()) {
-    const want = expected(model, step, new Map(frame.cols.map((col) => [col.name, col.rt.kind])), right, base);
+    const want = expected(model, step, new Map(frame.cols.map((col) => [col.name, col.rt.kind])), right, base, new Set(frame.cols.filter((col) => col.rt.nullable).map((col) => col.name)));
     let after: Fr | undefined;
     let refused: ChdfError | undefined;
     try {

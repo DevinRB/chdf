@@ -9273,4 +9273,190 @@ test("S10, S12, S20, L8, L9 [fixture]: asofJoin SortKeySpec tieBreak (backward/f
   }
 });
 
+test("L8, L9, S2, S4, S5, S8, S16 [fixture]: #569 composition sugar (fillNull, dropNull, cast, assignEach, countBy, groupBy, topN, mixed select, selectMatching, ratio-safe withTotals, pivot, role-defaulted resample) executes accurately on ClickHouse (decision 0188)", () => {
+  const dbName = `chdf_sugar_569_${Date.now().toString(36)}`;
+  db.exec(`CREATE DATABASE ${dbName}`);
+  try {
+    db.exec(`CREATE TABLE ${dbName}.items (
+      id UInt32,
+      grp String,
+      sub Nullable(String),
+      status Enum8('open' = 1, 'closed' = 2),
+      num Float64,
+      den Float64,
+      opt_val Nullable(Float64),
+      score Int32,
+      ts DateTime64(3, 'UTC'),
+      yr UInt16
+    ) ENGINE = Memory`);
+    db.exec(`INSERT INTO ${dbName}.items VALUES
+      (1, 'A', 'x',  'open',   10.0,  2.0,  1.5, 90, '2026-01-01 01:00:00.000', 2025),
+      (2, 'A', 'y',  'closed', 30.0, 10.0, NULL, 80, '2026-01-01 12:00:00.000', 2026),
+      (3, 'A', NULL, 'open',   20.0,  8.0,  2.5, 80, '2026-01-02 03:00:00.000', 2026),
+      (4, 'B', 'x',  'closed', 40.0,  4.0,  3.0, 90, '2026-01-01 05:00:00.000', 2025),
+      (5, 'B', 'z',  'closed', 60.0, 16.0, NULL, 70, '2026-01-02 06:00:00.000', 2026)`);
+
+    const items = tableRef(dbName, "items", {
+      id: t.UInt32,
+      grp: t.String,
+      sub: t.Nullable(t.String),
+      status: t.Enum("open", "closed"),
+      num: t.Float64,
+      den: t.Float64,
+      opt_val: t.Nullable(t.Float64),
+      score: t.Int32,
+      ts: t.DateTime64(3, "UTC"),
+      yr: t.UInt16,
+    });
+
+    // 1. fillNull, cast, assignEach, mixed select, selectMatching
+    const qClean = items
+      .fillNull({ opt_val: 0, sub: "none" })
+      .cast({ score: t.Float64, yr: t.String })
+      .assignEach(["num", "den"], (c) => c.mul(2))
+      .select("id", "grp", { sub_c: "sub", rate: (r) => r.num.div(r.den).round(2), yr_s: "yr", opt: "opt_val" })
+      .sortBy("id");
+    const qSelMatch = items.selectMatching(/^(id|grp|status)$/).sortBy("id");
+
+    // 2. dropNull + law.notNull proof
+    const qDropNamed = items.dropNull("opt_val").expect(law.notNull("opt_val")).select("id").sortBy("id");
+    assert.equal(qDropNamed.ledger().laws[0]?.verdict, "proved");
+    assert.equal(qDropNamed.sql().checks.length, 0);
+    const qDropAll = items.dropNull().select("id").sortBy("id");
+
+    // 3. countBy, Grouped.count, variadic & mixed groupBy
+    const qCountBy = items.countBy("grp");
+    const qCountByDrop = items.countBy("sub", { as: "rows", dropNull: true });
+    const qGbCount = items.groupBy("grp", "status").count("n").sortBy("grp", "status");
+    const qMixedGb = items
+      .groupBy("grp", { day: (r) => r.ts.dt.floor("1d") })
+      .agg((r) => ({ total_num: r.num.sum(), n: count() }))
+      .sortBy("grp", "day");
+
+    // 4. topN (global & grouped, with & without ties)
+    const qTopGlobal = items.topN(2, [desc("score"), "id"]).select("id", "score");
+    const qTopGlobalTies = items.topN(2, desc("score"), { ties: true }).select("id", "score").sortBy(desc("score"), "id");
+    const qTopBy = items.topN(2, [desc("score"), "id"], { by: "grp" }).select("grp", "id", "score").sortBy("grp", "id");
+    const qTopByTies = items.topN(2, desc("score"), { by: "grp", ties: true }).select("grp", "id", "score").sortBy("grp", "id");
+
+    // 5. Ratio-safe withTotals (ratio sum(num)/sum(den) + nunique + sortBy + dropNull + empty + collision)
+    // Group A: num=60, den=20 -> rate=3.0, uniq_sub=2 (x, y)
+    // Group B: num=100, den=20 -> rate=5.0, uniq_sub=2 (x, z)
+    // Grand total: num=160, den=40 -> rate=4.0 (ratio-safe!), uniq_sub=3 (x, y, z — NOT 2+2=4!)
+    const qTotals = items
+      .groupBy("grp")
+      .agg((r) => ({
+        total_num: r.num.sum(),
+        rate: r.num.sum().div(r.den.sum()).round(2),
+        uniq_sub: r.sub.nunique(),
+      }))
+      .sortBy(desc("total_num"))
+      .withTotals();
+    const qTotalsDrop = items.groupBy("sub", { dropNull: true }).withTotals().count("n");
+    const qTotalsEmpty = items.filter((r) => r.id.gt(999)).groupBy("grp").agg((r) => ({ n: count(), s: r.num.sum() }), { totals: true });
+    const qTotalsCollision = items.groupBy("grp").withTotals().agg(() => ({ __chdf_is_total: count() }));
+
+    // 6. pivot (Enum auto-inferred, explicit numeric values with composite ratio + total, pivot + withTotals, ungrouped)
+    const qPivotEnum = items.pivot({ by: "grp", on: "status", total: true }).sortBy("grp").withTotals();
+    const qPivotRatio = items
+      .pivot({
+        by: "grp",
+        on: "yr",
+        values: [2025, 2026],
+        agg: (r) => r.num.sum().div(r.den.sum().nullIf(0)).round(2),
+        total: "overall",
+      })
+      .sortBy("grp");
+    const qPivotUngrouped = items.pivot({ on: "status", total: true });
+
+    // 7. Role-defaulted resample.on
+    const qResDefault = items.withRoles({ eventTime: "ts" }).resample("1d", { by: "grp" }).agg((r) => ({ s: r.num.sum() })).sortBy("grp", "ts");
+    const qResExplicit = items.resample("1d", { on: "ts", by: "grp" }).agg((r) => ({ s: r.num.sum() })).sortBy("grp", "ts");
+
+    const profiles: readonly (Record<string, string | number> | undefined)[] = [undefined, { min_count_to_compile_expression: 0 }];
+    for (const settings of profiles) {
+      const tag = JSON.stringify(settings ?? {});
+
+      const cleanRows = db.run(qClean, settings);
+      assert.deepEqual(cleanRows, [
+        { id: "1", grp: "A", sub_c: "x", rate: "5", yr_s: "2025", opt: "1.5" },
+        { id: "2", grp: "A", sub_c: "y", rate: "3", yr_s: "2026", opt: "0" },
+        { id: "3", grp: "A", sub_c: "none", rate: "2.5", yr_s: "2026", opt: "2.5" },
+        { id: "4", grp: "B", sub_c: "x", rate: "10", yr_s: "2025", opt: "3" },
+        { id: "5", grp: "B", sub_c: "z", rate: "3.75", yr_s: "2026", opt: "0" },
+      ], tag);
+
+      const selMatchRows = db.run(qSelMatch, settings);
+      assert.deepEqual(Object.keys(selMatchRows[0]!), ["id", "grp", "status"], tag);
+      assert.equal(selMatchRows.length, 5, tag);
+
+      assert.deepEqual(db.run(qDropNamed, settings), [{ id: "1" }, { id: "3" }, { id: "4" }], tag);
+      assert.deepEqual(db.run(qDropAll, settings), [{ id: "1" }, { id: "4" }], tag);
+
+      assert.deepEqual(db.run(qCountBy, settings), [{ grp: "A", count: "3" }, { grp: "B", count: "2" }], tag);
+      assert.deepEqual(db.run(qCountByDrop, settings), [{ sub: "x", rows: "2" }, { sub: "y", rows: "1" }, { sub: "z", rows: "1" }], tag);
+      assert.deepEqual(db.run(qGbCount, settings), [
+        { grp: "A", status: "open", n: "2" },
+        { grp: "A", status: "closed", n: "1" },
+        { grp: "B", status: "closed", n: "2" },
+      ], tag);
+      assert.deepEqual(db.run(qMixedGb, settings), [
+        { grp: "A", day: "2026-01-01 00:00:00.000", total_num: "40", n: "2" },
+        { grp: "A", day: "2026-01-02 00:00:00.000", total_num: "20", n: "1" },
+        { grp: "B", day: "2026-01-01 00:00:00.000", total_num: "40", n: "1" },
+        { grp: "B", day: "2026-01-02 00:00:00.000", total_num: "60", n: "1" },
+      ], tag);
+
+      assert.deepEqual(db.run(qTopGlobal, settings), [{ id: "1", score: "90" }, { id: "4", score: "90" }], tag);
+      assert.deepEqual(db.run(qTopGlobalTies, settings), [{ id: "1", score: "90" }, { id: "4", score: "90" }], tag);
+      assert.deepEqual(db.run(qTopBy, settings), [
+        { grp: "A", id: "1", score: "90" },
+        { grp: "A", id: "2", score: "80" },
+        { grp: "B", id: "4", score: "90" },
+        { grp: "B", id: "5", score: "70" },
+      ], tag);
+      // Group A has scores 90, 80, 80 -> ties: true includes all 3 rows for rank <= 2!
+      assert.deepEqual(db.run(qTopByTies, settings), [
+        { grp: "A", id: "1", score: "90" },
+        { grp: "A", id: "2", score: "80" },
+        { grp: "A", id: "3", score: "80" },
+        { grp: "B", id: "4", score: "90" },
+        { grp: "B", id: "5", score: "70" },
+      ], tag);
+
+      // Detail rows sorted desc by total_num (B then A), grand total LAST with ratio-safe rate=4 & uniq_sub=3.
+      assert.deepEqual(db.run(qTotals, settings), [
+        { grp: "B", total_num: "100", rate: "5", uniq_sub: "2" },
+        { grp: "A", total_num: "60", rate: "3", uniq_sub: "2" },
+        { grp: null, total_num: "160", rate: "4", uniq_sub: "3" },
+      ], tag);
+      const totDropRows = db.run(qTotalsDrop, settings);
+      assert.equal(totDropRows[totDropRows.length - 1]!["sub"], null, tag);
+      assert.equal(totDropRows[totDropRows.length - 1]!["n"], "4", tag);
+      assert.deepEqual(db.run(qTotalsEmpty, settings), [{ grp: null, n: "0", s: "0" }], tag);
+      const totColRows = db.run(qTotalsCollision, settings);
+      assert.equal(totColRows.length, 3, tag);
+      assert.equal(totColRows[2]!["grp"], null, tag);
+      assert.equal(totColRows[2]!["__chdf_is_total"], "5", tag);
+
+      assert.deepEqual(db.run(qPivotEnum, settings), [
+        { grp: "A", open: "2", closed: "1", total: "3" },
+        { grp: "B", open: "0", closed: "2", total: "2" },
+        { grp: null, open: "2", closed: "3", total: "5" },
+      ], tag);
+      const pivRatioRows = db.run(qPivotRatio, settings);
+      assert.deepEqual(qPivotRatio.info().fields.map((f) => f.name), ["grp", "2025", "2026", "overall"], tag);
+      assert.deepEqual(pivRatioRows, [
+        { grp: "A", "2025": "5", "2026": "2.78", overall: "3" },
+        { grp: "B", "2025": "10", "2026": "3.75", overall: "5" },
+      ], tag);
+      assert.deepEqual(db.run(qPivotUngrouped, settings), [{ open: "2", closed: "3", total: "5" }], tag);
+
+      assert.deepEqual(db.run(qResDefault, settings), db.run(qResExplicit, settings), tag);
+    }
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+
 

@@ -1129,6 +1129,48 @@ export const questions: readonly Question[] = [
       return combined.unionByName(emptySame, emptySame, { allowMissing: false }).sortBy("workflow");
     },
   },
+  {
+    id: "milestone-state-pivot-totals",
+    asks: "For each milestone, how many issues are open vs closed, with a grand-total row?",
+    // Exercises Enum-inferred pivot({ by, on, total }) and ratio-safe withTotals() (#569, decision 0188).
+    frame: () =>
+      issues
+        .filter((r) => r.milestone.ne(""))
+        .pivot({ by: "milestone", on: "state", total: true })
+        .sortBy("milestone")
+        .withTotals(),
+  },
+  {
+    id: "workflow-composition-sugar",
+    asks: "For completed workflow runs joined to closing PRs, what are the top 2 workflow-day buckets per workflow (with ties), plus daily totals via role-defaulted resample?",
+    // Exercises dropNull + law.notNull proof, fillNull, cast, assignEach, mixed select, selectMatching,
+    // variadic/mixed groupBy + Grouped.count, topN({ by, ties }), countBy, and role-defaulted resample.on (#569, decision 0188).
+    frame: () => {
+      const closingPrs = pulls
+        .dropNull("closes")
+        .expect(law.notNull("closes"))
+        .fillNull({ merged_at: "2026-01-01T00:00:00Z" })
+        .select("head_sha", "closes");
+      const perDay = completedRuns()
+        .semiJoin(closingPrs, { on: "head_sha" })
+        .cast({ duration_s: t.Float64 })
+        .assignEach(["duration_s"], (c) => c.round(1))
+        .select("workflow", "created_at", { dur_s: "duration_s", dur_min: (r) => r.duration_s.div(60).round(2) })
+        .groupBy("workflow", { day: (r) => r.created_at.dt.floor("1d") })
+        .count("runs")
+        .topN(2, [desc("runs"), "day"], { by: "workflow", ties: true });
+      const workflowTotals = completedRuns().countBy("workflow", { as: "total_runs", sort: false });
+      const dailyBuckets = completedRuns()
+        .resample("1d", { by: "workflow" })
+        .agg((r) => ({ daily_mean_s: r.duration_s.mean().round(2) }))
+        .rename({ created_at: "day" });
+      return perDay
+        .leftJoin(workflowTotals, { on: "workflow" })
+        .leftJoin(dailyBuckets, { on: ["workflow", "day"] })
+        .selectMatching(/^(workflow|day|runs|total_runs|daily_mean_s)$/)
+        .sortBy("workflow", desc("runs"), "day");
+    },
+  },
 ];
 
 

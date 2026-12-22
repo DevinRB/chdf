@@ -109,9 +109,15 @@ test("SYN1: direct record overloads on select, assign, agg, groupBy().agg(), and
   const resCb = orders.resample("5m", { on: "ts", by: ["sym"] }).agg(() => ({ n: count() }));
   assert.equal(planHash(resShort.toIR()), planHash(resCb.toIR()));
 
-  // Refusals: empty select record, extra arg on record select, non-record / Ex / __proto__.
+  // Mixed record + column-name select (decision 0188) matches callback select.
+  const selMixed = orders.select({ id: "order_id" }, "sym");
+  const selMixedCb = orders.select((r) => ({ id: r.order_id, sym: r.sym }));
+  assert.equal(planHash(selMixed.toIR()), planHash(selMixedCb.toIR()));
+  assert.equal(canonicalize(selMixed.toIR()), canonicalize(selMixedCb.toIR()));
+
+  // Refusals: empty select record, extra arg on callback select, non-record / Ex / __proto__.
   assert.equal(codeOf(() => orders.select({} as never)), "E-TYPE");
-  assert.equal(codeOf(() => (orders as unknown as { select(...a: unknown[]): unknown }).select({ id: "order_id" }, "sym")), "E-TYPE");
+  assert.equal(codeOf(() => (orders as unknown as { select(...a: unknown[]): unknown }).select((r: { order_id: unknown }) => ({ id: r.order_id }), "sym")), "E-TYPE");
   assert.equal(codeOf(() => orders.select({ id: "nope" } as never)), "E-NAME");
   assert.equal(codeOf(() => orders.assign(orders.c.qty as never)), "E-TYPE");
   assert.equal(codeOf(() => orders.assign({ __proto__: orders.c.qty } as never)), "E-NAME");

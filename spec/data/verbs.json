@@ -39,6 +39,15 @@
       "staging": null
     },
     {
+      "name": "selectMatching",
+      "schema": "subset",
+      "order": "kept",
+      "notes": "Sugar for `select()` picking every column matching a `RegExp` or predicate `(name) => boolean` (`E-TYPE` if none match; requires a known schema, decision 0188).",
+      "clocks": "Kept for retained columns. Roles tied to `eventTime` are dropped if `eventTime` is dropped.",
+      "measures": "Kept for retained columns. `additive ± additive` stays additive, as in `assign`.",
+      "staging": null
+    },
+    {
       "name": "dropMatching",
       "schema": "subset",
       "order": "kept",
@@ -61,6 +70,42 @@
       "schema": "adds or replaces",
       "order": "kept",
       "notes": "Replacing an existing column drops that column's role.",
+      "clocks": "Kept. New columns have no role unless annotated. Replacing a role column drops its role, along with any roles tied to `eventTime` if `eventTime` is replaced.",
+      "measures": "`additive ± additive` stays additive. A ratio is recognized only when a `ratio` measure is explicitly annotated with its numerator and denominator columns.",
+      "staging": null
+    },
+    {
+      "name": "assignEach",
+      "schema": "replaces selected columns",
+      "order": "kept",
+      "notes": "Sugar for `assign()` applying `(col, name) => expr` across a column-name list, `RegExp`, or predicate (decision 0188).",
+      "clocks": "Kept. New columns have no role unless annotated. Replacing a role column drops its role, along with any roles tied to `eventTime` if `eventTime` is replaced.",
+      "measures": "`additive ± additive` stays additive. A ratio is recognized only when a `ratio` measure is explicitly annotated with its numerator and denominator columns.",
+      "staging": null
+    },
+    {
+      "name": "fillNull",
+      "schema": "narrows filled columns",
+      "order": "kept",
+      "notes": "Sugar for `assign()` replacing SQL `NULL`s across columns via `{ [col]: fallback }` or callback, narrowing non-null fallbacks statically (decision 0188).",
+      "clocks": "Kept. New columns have no role unless annotated. Replacing a role column drops its role, along with any roles tied to `eventTime` if `eventTime` is replaced.",
+      "measures": "`additive ± additive` stays additive. A ratio is recognized only when a `ratio` measure is explicitly annotated with its numerator and denominator columns.",
+      "staging": null
+    },
+    {
+      "name": "dropNull",
+      "schema": "narrows dropped-null columns",
+      "order": "kept",
+      "notes": "Sugar for `filter(col.notNull())` over named columns (or all nullable columns with 0 args on a known schema), proving `law.notNull` and narrowing nullability statically (decision 0188).",
+      "clocks": "Kept.",
+      "measures": "Kept.",
+      "staging": null
+    },
+    {
+      "name": "cast",
+      "schema": "updates cast column types",
+      "order": "kept",
+      "notes": "Sugar for `assign()` casting one or more columns via `{ [col]: TypeSpec }` (decision 0188).",
       "clocks": "Kept. New columns have no role unless annotated. Replacing a role column drops its role, along with any roles tied to `eventTime` if `eventTime` is replaced.",
       "measures": "`additive ± additive` stays additive. A ratio is recognized only when a `ratio` measure is explicitly annotated with its numerator and denominator columns.",
       "staging": null
@@ -102,6 +147,15 @@
       "staging": null
     },
     {
+      "name": "topN",
+      "schema": "same",
+      "order": "kept",
+      "notes": "Sugar for `sortBy().limit(n)` / `sortBy().limitBy(n, { by })`, or `qualify(rank({ orderBy }).over(...).le(n))` when `{ ties: true }` (decision 0188).",
+      "clocks": "Kept, except `appendOnly` and `lateness` when `ties` is false (matching `sortBy` + `limit`/`limitBy`); kept when `ties: true` (matching `qualify`).",
+      "measures": "Kept.",
+      "staging": null
+    },
+    {
       "name": "last",
       "schema": "same",
       "order": "kept",
@@ -138,6 +192,15 @@
       "staging": null
     },
     {
+      "name": "countBy",
+      "schema": "keys + count",
+      "order": "descending count, then scalar keys (when `sort: true`)",
+      "notes": "Sugar for `groupBy(keys, { dropNull }).count(as)` with optional descending sort (defaults `{ as: \"count\", sort: true, dropNull: false }`, decision 0188).",
+      "clocks": "Kept when every column the role names is a group key. `eventTime`, `knownAt`, and `recordedAt` are also preserved on an output computed as the `max` of that column. Roles tied to `eventTime` are kept only when `eventTime` is a group key; `appendOnly` is always dropped. All other clocks are dropped.",
+      "measures": "`sum` of an additive measure stays additive. A snapshot allows `first`, `last`, `argMax`, `argMin`, and `mean` (remaining a snapshot when its entity key is in the group keys) and allows `sum` only at a single instant when `eventTime` is a group key (producing an unroled output); summing a snapshot otherwise fails with `E-ROLE`. A ratio must aggregate its numerator and denominator separately: `sum`, `mean`, and `ewm` fail with `E-ROLE`, as does `wavg` unless weighted by its denominator.",
+      "staging": null
+    },
+    {
       "name": "nanToNull",
       "schema": "float columns become nullable",
       "order": "kept",
@@ -165,10 +228,28 @@
       "staging": null
     },
     {
+      "name": "withTotals",
+      "schema": "scalar keys become nullable",
+      "order": "detail rows, then grand total",
+      "notes": "Ratio-safe grand-total row via pure `union()` re-evaluating reductions ungrouped over pre-agg input (on `Grouped` or directly after a grouped frame, decision 0188).",
+      "clocks": "Group-key clocks are dropped (null-filled in the grand-total row); clocks agreed by both detail and grand-total branches (such as `max(eventTime)`/`max(knownAt)`/`max(recordedAt)`) are kept, matching `union`.",
+      "measures": "Kept where detail and grand-total branches agree, matching `union`.",
+      "staging": null
+    },
+    {
+      "name": "pivot",
+      "schema": "`by` keys + pivoted columns (+ optional `total`)",
+      "order": "none",
+      "notes": "Sugar for `groupBy(by).agg(...)` using conditional `.where(r[on].eq(val))` reductions (auto-inferring `values` for closed `Enum`; `agg` defaults to `count()`, decision 0188).",
+      "clocks": "Kept when every column the role names is a group key. `eventTime`, `knownAt`, and `recordedAt` are also preserved on an output computed as the `max` of that column. Roles tied to `eventTime` are kept only when `eventTime` is a group key; `appendOnly` is always dropped. All other clocks are dropped.",
+      "measures": "`sum` of an additive measure stays additive. A snapshot allows `first`, `last`, `argMax`, `argMin`, and `mean` (remaining a snapshot when its entity key is in the group keys) and allows `sum` only at a single instant when `eventTime` is a group key (producing an unroled output); summing a snapshot otherwise fails with `E-ROLE`. A ratio must aggregate its numerator and denominator separately: `sum`, `mean`, and `ewm` fail with `E-ROLE`, as does `wavg` unless weighted by its denominator.",
+      "staging": null
+    },
+    {
       "name": "resample().agg()",
       "schema": "bucket + keys + reductions",
       "order": "none",
-      "notes": "S16",
+      "notes": "S16. Omitting `{ on }` resolves from the frame's `eventTime` role (`E-ROLE` if absent, decision 0188).",
       "clocks": "`eventTime` becomes the bucket label, with `validInterval = [start, start + step)`. **`knownAt` becomes the maximum member `knownAt`, or the bucket end if none exists.** Existing `recordedAt` follows `groupBy().agg()`.",
       "measures": "Same as `groupBy().agg()`.",
       "staging": null

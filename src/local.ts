@@ -1,11 +1,12 @@
-// Local execution: listed subset of verbs over a fetched Table (§3.2, §5.7; M5 #49, decisions 0097, 0118, 0122, 0129, 0133, 0151, 0159, 0172, 0178, 0179, 0183).
+// Local execution: listed subset of verbs over a fetched Table (§3.2, §5.7; M5 #49, decisions 0097, 0118, 0122, 0129, 0133, 0151, 0159, 0172, 0178, 0179, 0183, 0188).
 //
-// Runs `.c`/`.col()`, `filter`, `qualify`, `select` (names, rename records, computed projections), `drop`,
-// `dropMatching`, `rename`, `renameWith`, `assign`, `explode`, `distinct`, `distinctValues`, `valueCounts`,
-// `nanToNull`, `last`, `sortBy`, `limit`, `limitBy`, `dedup`, `head`, `show`, `one`, `maybeOne`, `scalar`,
-// `toArrow`, `union`, `unionByName`, `latestBy`, `pipe`, `tap`, `untyped`, `typed`, `info`, `ledger`, `describe`,
-// `expect` (`unique`/`notNull`/`between`/`in`/`matches`), whole-frame `agg()`, `groupBy().agg()` (computed keys
-// & `{ dropNull }`), `resample().agg()` (`none`/`locf`/`zero`/`linear` + `stalenessCap`), `.over()`/`.cum()`/
+// Runs `.c`/`.col()`, `filter`, `qualify`, `select` (names, rename/callback records, mixed items, computed projections),
+// `selectMatching`, `drop`, `dropMatching`, `rename`, `renameWith`, `assign`, `assignEach`, `fillNull`, `dropNull`,
+// `cast`, `explode`, `distinct`, `distinctValues`, `valueCounts`, `countBy`, `nanToNull`, `last`, `sortBy`, `limit`,
+// `limitBy`, `topN`, `dedup`, `head`, `show`, `one`, `maybeOne`, `scalar`, `toArrow`, `union`, `unionByName`, `latestBy`,
+// `pipe`, `tap`, `untyped`, `typed`, `info`, `ledger`, `describe`, `expect` (`unique`/`notNull`/`between`/`in`/`matches`),
+// whole-frame `agg()`, `groupBy()` (variadic/mixed computed keys & `{ dropNull }`)`.agg()`/`.count()`/`.withTotals()`,
+// `withTotals()`, `pivot()`, `resample().agg()` (`none`/`locf`/`zero`/`linear` + `stalenessCap`), `.over()`/`.cum()`/
 // `.roll()`/`shift`/`diff`/`pctChange`, `ewm()`, all 96 core built-ins, `map.at()`, `relativeTime` (`ago()`/
 // `now()` with explicit `{ now }`), `join`/`leftJoin`/`semiJoin`/`antiJoin` (`inner`/`left`/`full`/`semi`/
 // `anti` + `where`), and `asofJoin` in memory over a `Table`, parity-tested against ClickHouse on the fixtures.
@@ -71,13 +72,16 @@ import {
   LABELS,
   NOW,
   Placeholder,
+  RANKED,
   SCALAR_LIT,
   ago,
   choice,
   closed,
+  count,
   isEx,
   list,
   lit,
+  literal,
   natural,
   relativeDate,
   resolveDeferred,
@@ -194,7 +198,7 @@ const RANKED_KERNELS = /* @__PURE__ */ new Set([
 const unsupported = (detail: string): never =>
   fail(
     "E-UNSUPPORTED-LOCAL",
-    `${detail} Local execution covers .c/.col(), filter, qualify, select, drop, dropMatching, rename, renameWith, assign, explode, distinct, distinctValues, valueCounts, nanToNull, last, sortBy, limit, limitBy, dedup, head, show, one, maybeOne, scalar, toArrow, union, unionByName, latestBy, pipe, tap, untyped, typed, info, ledger, describe, expect (unique/notNull/between/in/matches), agg, groupBy().agg(), resample().agg(), over/cum/roll/shift windows, ewm, all 96 core built-ins, map.at, relativeTime (with explicit { now }), join/leftJoin/semiJoin/antiJoin (inner, left, full, semi, anti, where), and asofJoin.`,
+    `${detail} Local execution covers .c/.col(), filter, qualify, select, selectMatching, drop, dropMatching, rename, renameWith, assign, assignEach, fillNull, dropNull, cast, explode, distinct, distinctValues, valueCounts, countBy, nanToNull, last, sortBy, limit, limitBy, topN, dedup, head, show, one, maybeOne, scalar, exists, count, toArrow, union, unionByName, latestBy, pipe, tap, untyped, typed, info, ledger, describe, expect (unique/notNull/between/in/matches), agg, groupBy().agg()/count()/withTotals(), withTotals, pivot, resample().agg(), over/cum/roll/shift windows, ewm, all 96 core built-ins, map.at, relativeTime (with explicit { now }), join/leftJoin/semiJoin/antiJoin (inner, left, full, semi, anti, where), and asofJoin.`,
     { suggestion: "Run this operation on the server instead of toLocal()." },
   );
 
@@ -4305,7 +4309,102 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
 
 // ---- LocalFrame & LocalGrouped classes (L1, L2, L10) -----------------------
 
+const LOCAL_LISTED = new WeakSet<object>();
+const localListed = <T extends object>(pairs: T): T => (LOCAL_LISTED.add(pairs), pairs);
+
+function localRestrictAgg(expr: Ex, pred: Ex): Ex {
+  if (!(expr instanceof Ex) || expr.grain !== "agg") {
+    fail("E-COMBO", "pivot() agg must be an aggregate reduction.");
+  }
+  const predNode = closed(assertRow(pred, "pivot() predicate").node, "pivot() predicate");
+  const walk = (node: Node): Node => {
+    switch (node.kind) {
+      case "agg": {
+        if (RANKED.test(node.kernel)) {
+          fail("E-COMBO", `${node.kernel}() is a ranking function and cannot be used inside pivot().`);
+        }
+        const where: Node = node.where
+          ? Object.freeze({ kind: "bin" as const, op: "AND" as const, lhs: node.where, rhs: predNode })
+          : predNode;
+        return Object.freeze({ ...node, where });
+      }
+      case "aggCall":
+        return fail("E-COMBO", `pivot() does not support raw aggFn.${node.fn}() reductions; use core reductions instead.`);
+      case "unary":
+        return Object.freeze({ ...node, arg: walk(node.arg) });
+      case "bin":
+        return Object.freeze({ ...node, lhs: walk(node.lhs), rhs: walk(node.rhs) });
+      case "decimalDiv":
+        return Object.freeze({ ...node, num: walk(node.num), den: walk(node.den) });
+      case "in":
+        return Object.freeze({ ...node, arg: walk(node.arg), values: Object.freeze(node.values.map(walk)) });
+      case "inSubquery":
+        return Object.freeze({ ...node, arg: walk(node.arg) });
+      case "case":
+        return Object.freeze({
+          ...node,
+          branches: Object.freeze(node.branches.map(([w, th]) => Object.freeze([walk(w), walk(th)] as const))),
+          ...(node.otherwise ? { otherwise: walk(node.otherwise) } : {}),
+        });
+      case "cast":
+      case "as":
+        return Object.freeze({ ...node, arg: walk(node.arg) });
+      case "builtin":
+        return Object.freeze({ ...node, args: Object.freeze(node.args.map(walk)) });
+      case "call":
+        return Object.freeze({ ...node, params: Object.freeze(node.params.map(walk)), args: Object.freeze(node.args.map(walk)) });
+      case "at":
+        return Object.freeze({ ...node, base: walk(node.base), key: walk(node.key) });
+      case "raw":
+        return fail("E-COMBO", "pivot() does not support raw sql fragments in agg.");
+      default:
+        return node;
+    }
+  };
+  return new Ex(walk(expr.node), "agg", expr.rt, false);
+}
+
+const localRtSpec = (rt: RType, asNullable: boolean): TypeSpecImpl =>
+  Object.freeze({ text: asNullable ? `Nullable(${rt.text})` : rt.text, rt: nullable(rt, asNullable) });
+
+function localHasWindowNode(node: Node): boolean {
+  const todo: unknown[] = [node];
+  while (todo.length) {
+    const cur = todo.pop();
+    if (cur === null || typeof cur !== "object") continue;
+    const k = (cur as { kind?: unknown }).kind;
+    if (k === "window" || k === "shift") return true;
+    if (Array.isArray(cur)) {
+      for (let i = 0; i < cur.length; i++) todo.push(cur[i]);
+    } else {
+      for (const v of Object.values(cur)) todo.push(v);
+    }
+  }
+  return false;
+}
+
+const localIsGroupByOptions = (v: unknown): boolean => {
+  if (v === null || typeof v !== "object" || Array.isArray(v) || isEx(v) || v instanceof Placeholder) return false;
+  const proto: unknown = Object.getPrototypeOf(v);
+  if (proto !== null && Object.getPrototypeOf(proto) !== null) return false;
+  const vals = Object.values(v);
+  return vals.length === 0 || vals.every((x) => !isEx(x) && typeof x !== "function");
+};
+
+interface LocalGroupOrigin {
+  readonly preAgg: LocalFrameImpl;
+  readonly detail?: LocalFrameImpl;
+  readonly keyNames: readonly string[];
+  readonly keyNodes: readonly Node[];
+  readonly measures: readonly (readonly [string, Ex])[];
+  readonly dropNullKeys: boolean;
+  readonly sortKeys?: readonly SortKey[];
+}
+
 function plainEntries(record: unknown, what: string): [string, unknown][] {
+  if (record !== null && typeof record === "object" && LOCAL_LISTED.has(record)) {
+    return record as [string, unknown][];
+  }
   if (record === null || typeof record !== "object" || Array.isArray(record)) {
     return fail("E-TYPE", `${what} takes a record.`);
   }
@@ -4320,16 +4419,35 @@ class LocalGroupedImpl {
   readonly #frame: LocalFrameImpl;
   readonly #keys: readonly (readonly [string, Node, LocalCol])[];
   readonly #dropNull: boolean;
+  readonly #totals: boolean;
 
-  constructor(frame: LocalFrameImpl, keys: readonly (readonly [string, Node, LocalCol])[], dropNull: boolean) {
+  constructor(frame: LocalFrameImpl, keys: readonly (readonly [string, Node, LocalCol])[], dropNull: boolean, totals = false) {
     this.#frame = frame;
     this.#keys = keys;
     this.#dropNull = dropNull;
+    this.#totals = totals;
     Object.freeze(this);
   }
 
-  agg(build: unknown): LocalFrame {
-    return this.#frame._applyAgg(this.#keys, build, this.#dropNull);
+  agg(build: unknown, options?: unknown): LocalFrame {
+    const opts = options === undefined ? {} : given(options, "agg", "totals");
+    if (opts["totals"] !== undefined && typeof opts["totals"] !== "boolean") {
+      fail("E-TYPE", "agg({ totals }) takes true or false.");
+    }
+    const withTot = opts["totals"] === undefined ? this.#totals : opts["totals"] === true;
+    const out = this.#frame._applyAgg(this.#keys, build, this.#dropNull);
+    return withTot ? (out as unknown as LocalFrameImpl).withTotals() : out;
+  }
+
+  count(as?: unknown): LocalFrame {
+    const colName = as === undefined ? "count" : localColName(as, "count");
+    const out = this.#frame._applyAgg(this.#keys, () => localListed([[colName, count()]]), this.#dropNull);
+    return this.#totals ? (out as unknown as LocalFrameImpl).withTotals() : out;
+  }
+
+  withTotals(): LocalGroupedImpl {
+    if (this.#keys.length === 0) fail("E-TYPE", "withTotals() requires at least one group key.");
+    return new LocalGroupedImpl(this.#frame, this.#keys, this.#dropNull, true);
   }
 }
 
@@ -4461,6 +4579,7 @@ class LocalFrameImpl {
   readonly #atMostOneRow: boolean;
   readonly #proof: LocalProof;
   readonly #nowNs: bigint | undefined;
+  readonly #groupOrigin: LocalGroupOrigin | undefined;
   /** Frozen, null-prototype column namespace (L2, decision 0183). */
   readonly c: Namespace;
   /** Schema columns matching `Frame.cols` so pack validators (`src/packs/_cols.ts`) work on `LocalFrame`. */
@@ -4474,6 +4593,7 @@ class LocalFrameImpl {
     proof: LocalProof = EMPTY_LOCAL_PROOF,
     nowNs?: bigint,
     reuseNs?: Namespace,
+    groupOrigin?: LocalGroupOrigin,
   ) {
     this.#source = source;
     this.#cols = Object.freeze(cols);
@@ -4483,6 +4603,7 @@ class LocalFrameImpl {
     this.#atMostOneRow = atMostOneRow;
     this.#proof = proof;
     this.#nowNs = nowNs;
+    this.#groupOrigin = groupOrigin;
     this.cols = Object.freeze(this.#cols.map((c) => Object.freeze({ name: c.info.name, rt: c.rt })));
     registerLocalFrameData(this, { cols: this.cols, atMostOneRow, run: () => this._run() });
     Object.freeze(this);
@@ -4540,9 +4661,10 @@ class LocalFrameImpl {
     steps: readonly LocalStep[],
     atMostOneRow = this.#atMostOneRow,
     proof = this.#proof,
+    groupOrigin?: LocalGroupOrigin,
   ): LocalFrame {
     const nextNs = cols === this.#cols ? this.#ns : makeNamespace(cols, undefined, this.#ns);
-    return new LocalFrameImpl(this.#source, cols, steps, atMostOneRow, proof, this.#nowNs, nextNs) as unknown as LocalFrame;
+    return new LocalFrameImpl(this.#source, cols, steps, atMostOneRow, proof, this.#nowNs, nextNs, groupOrigin) as unknown as LocalFrame;
   }
 
   #has(name: unknown): LocalCol {
@@ -4641,73 +4763,114 @@ class LocalFrameImpl {
   select(...names: readonly unknown[]): LocalFrame {
     if (names.length === 0) fail("E-TYPE", "select() needs at least one column name.");
     const first = names[0];
-    if (typeof first === "function" || (first !== null && typeof first === "object" && !Array.isArray(first) && !isEx(first))) {
-      let rawEntries: [string, unknown][];
-      let allowStrings = false;
-      if (typeof first === "function") {
-        atMost("select with a function", 1, names.length);
-        const made = within([this.#ns], () => (first as (r: Namespace) => unknown)(this.#ns));
-        if (isEx(made) || Array.isArray(made)) fail("E-TYPE", "select() takes a record or a function returning a record of expressions.");
-        rawEntries = plainEntries(made, "select");
-      } else {
-        atMost("select with a record", 1, names.length);
-        rawEntries = plainEntries(first, "select");
-        allowStrings = true;
+    if (typeof first === "function") {
+      atMost("select with a function", 1, names.length);
+      const made = within([this.#ns], () => (first as (r: Namespace) => unknown)(this.#ns));
+      if (isEx(made) || (Array.isArray(made) && !LOCAL_LISTED.has(made))) {
+        fail("E-TYPE", "select() takes a record or a function returning a record of expressions.");
       }
+      const rawEntries = plainEntries(made, "select");
       if (rawEntries.length === 0) fail("E-TYPE", "select() needs at least one column.");
+      return this.#selectEntries(rawEntries, false);
+    }
 
+    let hasRecord = false;
+    for (const item of names) {
+      if (typeof item !== "string") {
+        hasRecord = true;
+        break;
+      }
+    }
+    if (!hasRecord) {
       const seen = new Set<string>();
-      const projEntries: (readonly [string, Node, ResultColumn])[] = [];
       const nextCols: LocalCol[] = [];
-      const passMap = new Map<string, readonly string[]>();
-      for (const [rawName, val] of rawEntries) {
-        const name = localColName(rawName, "select");
-        if (seen.has(name)) fail("E-DUPCOL", `select() names ${JSON.stringify(name)} twice.`);
-        seen.add(name);
-        const [node, localCol] = this.#inferRowCol(name, val, allowStrings);
-        if (node.kind === "col") {
-          const prev = passMap.get(node.name);
-          passMap.set(node.name, prev ? [...prev, name] : [name]);
-        }
-        projEntries.push(Object.freeze([name, node, localCol.info] as const));
-        nextCols.push(localCol);
+      const nextNames: string[] = [];
+      for (const raw of names) {
+        const col = this.#has(raw);
+        if (seen.has(col.info.name)) fail("E-DUPCOL", `select() names ${JSON.stringify(col.info.name)} twice.`);
+        seen.add(col.info.name);
+        nextCols.push(col);
+        nextNames.push(col.info.name);
       }
-
-      const domainProofs = new Map<string, ColumnDomainProof>();
-      for (const [src, targets] of passMap) {
-        const p = this.#proof.domainProofs.get(src);
-        if (p) for (const target of targets) domainProofs.set(target, p);
-      }
-      const unique: (readonly string[])[] = [];
-      for (const u of this.#proof.unique) {
-        if (u.every((k) => passMap.has(k))) {
-          unique.push(Object.freeze(u.map((k) => passMap.get(k)![0]!)));
-        }
-      }
-      const nextProof: LocalProof = { ...this.#proof, domainProofs, unique: Object.freeze(unique) };
-      return this.#derive(
-        nextCols,
-        [...this.#steps, { kind: "project", entries: Object.freeze(projEntries) }],
-        this.#atMostOneRow,
-        nextProof,
-      );
+      const domainProofs = new Map([...this.#proof.domainProofs].filter(([k]) => seen.has(k)));
+      const unique = Object.freeze(this.#proof.unique.filter((u) => u.every((k) => seen.has(k))));
+      const nextProof: LocalProof = { ...this.#proof, domainProofs, unique };
+      return this.#derive(nextCols, [...this.#steps, { kind: "select", names: Object.freeze(nextNames) }], this.#atMostOneRow, nextProof);
     }
 
+    const rawEntries: [string, unknown][] = [];
+    for (const item of names) {
+      if (typeof item === "string") {
+        const col = this.#has(item);
+        rawEntries.push([col.info.name, col.info.name]);
+      } else if (item !== null && typeof item === "object" && !Array.isArray(item) && !isEx(item) && !(item instanceof Placeholder)) {
+        for (const [k, v] of plainEntries(item, "select")) {
+          const val = typeof v === "function" ? within([this.#ns], () => (v as (r: Namespace) => unknown)(this.#ns)) : v;
+          rawEntries.push([k, val]);
+        }
+      } else {
+        fail("E-TYPE", 'select() expects column names or { alias: "col" | expr | ((r) => expr) } records.');
+      }
+    }
+    if (rawEntries.length === 0) fail("E-TYPE", "select() needs at least one column.");
+    return this.#selectEntries(rawEntries, true);
+  }
+
+  #selectEntries(rawEntries: readonly [string, unknown][], allowStrings: boolean): LocalFrame {
     const seen = new Set<string>();
+    const projEntries: (readonly [string, Node, ResultColumn])[] = [];
     const nextCols: LocalCol[] = [];
-    const nextNames: string[] = [];
-    for (const raw of names) {
-      if (typeof raw !== "string") fail("E-TYPE", `select() takes column names, not ${typeof raw}.`);
-      const col = this.#has(raw);
-      if (seen.has(col.info.name)) fail("E-DUPCOL", `select() names ${JSON.stringify(col.info.name)} twice.`);
-      seen.add(col.info.name);
-      nextCols.push(col);
-      nextNames.push(col.info.name);
+    const passMap = new Map<string, readonly string[]>();
+    for (const [rawName, val] of rawEntries) {
+      const name = localColName(rawName, "select");
+      if (seen.has(name)) fail("E-DUPCOL", `select() names ${JSON.stringify(name)} twice.`);
+      seen.add(name);
+      const [node, localCol] = this.#inferRowCol(name, val, allowStrings);
+      if (node.kind === "col") {
+        const prev = passMap.get(node.name);
+        passMap.set(node.name, prev ? [...prev, name] : [name]);
+      }
+      projEntries.push(Object.freeze([name, node, localCol.info] as const));
+      nextCols.push(localCol);
     }
-    const domainProofs = new Map([...this.#proof.domainProofs].filter(([k]) => seen.has(k)));
-    const unique = Object.freeze(this.#proof.unique.filter((u) => u.every((k) => seen.has(k))));
-    const nextProof: LocalProof = { ...this.#proof, domainProofs, unique };
-    return this.#derive(nextCols, [...this.#steps, { kind: "select", names: Object.freeze(nextNames) }], this.#atMostOneRow, nextProof);
+
+    const domainProofs = new Map<string, ColumnDomainProof>();
+    for (const [src, targets] of passMap) {
+      const p = this.#proof.domainProofs.get(src);
+      if (p) for (const target of targets) domainProofs.set(target, p);
+    }
+    const unique: (readonly string[])[] = [];
+    for (const u of this.#proof.unique) {
+      if (u.every((k) => passMap.has(k))) {
+        unique.push(Object.freeze(u.map((k) => passMap.get(k)![0]!)));
+      }
+    }
+    const nextProof: LocalProof = { ...this.#proof, domainProofs, unique: Object.freeze(unique) };
+    return this.#derive(
+      nextCols,
+      [...this.#steps, { kind: "project", entries: Object.freeze(projEntries) }],
+      this.#atMostOneRow,
+      nextProof,
+    );
+  }
+
+  selectMatching(pattern: unknown): LocalFrame {
+    const matcher =
+      pattern instanceof RegExp
+        ? (() => {
+            const re = new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, ""));
+            return (name: string) => re.test(name);
+          })()
+        : typeof pattern === "function"
+          ? (name: string) => Boolean((pattern as (n: string) => unknown)(name))
+          : fail("E-TYPE", "selectMatching() expects a RegExp or predicate function (name) => boolean.");
+    const matched = this.#cols.filter((c) => matcher(c.info.name)).map((c) => c.info.name);
+    if (matched.length === 0) {
+      fail("E-TYPE", "selectMatching() matched no columns.", {
+        suggestion: "Adjust the regex or predicate so at least one column is selected.",
+      });
+    }
+    return this.select(...matched);
   }
 
   drop(...names: readonly unknown[]): LocalFrame {
@@ -4818,7 +4981,9 @@ class LocalFrameImpl {
     const raw = typeof build === "function"
       ? within([this.#ns], () => (build as (r: Namespace) => unknown)(this.#ns))
       : build;
-    if (isEx(raw) || Array.isArray(raw)) fail("E-TYPE", "assign() takes a record or a function returning a record of expressions.");
+    if (isEx(raw) || (Array.isArray(raw) && !LOCAL_LISTED.has(raw))) {
+      fail("E-TYPE", "assign() takes a record or a function returning a record of expressions.");
+    }
     const entries = plainEntries(raw, "assign");
     if (entries.length === 0) return this as unknown as LocalFrame;
 
@@ -4860,6 +5025,86 @@ class LocalFrameImpl {
     const unique = Object.freeze(this.#proof.unique.filter((u) => u.every((k) => !replaced.has(k))));
     const nextProof: LocalProof = { ...this.#proof, domainProofs, unique };
     return this.#derive(nextCols, [...this.#steps, { kind: "assign", entries: Object.freeze(assigned) }], this.#atMostOneRow, nextProof);
+  }
+
+  assignEach(cols: unknown, fn: unknown): LocalFrame {
+    if (typeof fn !== "function") fail("E-TYPE", "assignEach() requires a callback function (col, name) => expr.");
+    let names: string[];
+    if (Array.isArray(cols)) {
+      const seen = new Set<string>();
+      names = [];
+      for (const raw of cols) {
+        if (typeof raw !== "string") fail("E-TYPE", `assignEach() takes column names, not ${typeof raw}.`);
+        const col = this.#has(raw);
+        if (seen.has(col.info.name)) fail("E-DUPCOL", `assignEach() names ${JSON.stringify(col.info.name)} twice.`);
+        seen.add(col.info.name);
+        names.push(col.info.name);
+      }
+    } else if (cols instanceof RegExp || typeof cols === "function") {
+      const matcher = cols instanceof RegExp
+        ? (() => {
+            const re = new RegExp(cols.source, cols.flags.replace(/[gy]/g, ""));
+            return (name: string) => re.test(name);
+          })()
+        : (name: string) => Boolean((cols as (n: string) => unknown)(name));
+      names = this.#cols.filter((c) => matcher(c.info.name)).map((c) => c.info.name);
+    } else {
+      return fail("E-TYPE", "assignEach() expects an array of column names, a RegExp, or a predicate function (name) => boolean.");
+    }
+    if (names.length === 0) return this as unknown as LocalFrame;
+    const pairs: [string, unknown][] = names.map((name) => [
+      name,
+      within([this.#ns], () => (fn as (col: Ex, name: string) => unknown)(this.#ns[name]!, name)),
+    ]);
+    return this.assign(localListed(pairs));
+  }
+
+  fillNull(build: unknown): LocalFrame {
+    const raw = typeof build === "function"
+      ? within([this.#ns], () => (build as (r: Namespace) => unknown)(this.#ns))
+      : build;
+    if (isEx(raw) || (Array.isArray(raw) && !LOCAL_LISTED.has(raw))) {
+      fail("E-TYPE", "fillNull() expects a record object or a callback returning a record.");
+    }
+    const pairs: [string, Ex][] = [];
+    for (const [name, value] of plainEntries(raw, "fillNull")) {
+      if (value === undefined) continue;
+      const col = this.#has(name);
+      pairs.push([col.info.name, this.#ns[col.info.name]!.fillNull(resolveDeferred(value, this.#ns))]);
+    }
+    return pairs.length ? this.assign(localListed(pairs)) : (this as unknown as LocalFrame);
+  }
+
+  dropNull(...cols: readonly unknown[]): LocalFrame {
+    if (cols.length === 0) {
+      const nullableCols = this.#cols.filter((c) => c.rt.nullable).map((c) => c.info.name);
+      return nullableCols.length
+        ? this.filter(...nullableCols.map((name) => this.#ns[name]!.notNull()))
+        : (this as unknown as LocalFrame);
+    }
+    const seen = new Set<string>();
+    const names: string[] = [];
+    for (const raw of cols) {
+      if (typeof raw !== "string") fail("E-TYPE", `dropNull() takes column names, not ${typeof raw}.`);
+      const col = this.#has(raw);
+      if (seen.has(col.info.name)) fail("E-DUPCOL", `dropNull() names ${JSON.stringify(col.info.name)} twice.`);
+      seen.add(col.info.name);
+      names.push(col.info.name);
+    }
+    return this.filter(...names.map((name) => this.#ns[name]!.notNull()));
+  }
+
+  cast(spec: unknown): LocalFrame {
+    if (isEx(spec) || (Array.isArray(spec) && !LOCAL_LISTED.has(spec))) {
+      fail("E-TYPE", "cast() expects a record mapping column names to type specs from t.");
+    }
+    const pairs: [string, Ex][] = [];
+    for (const [name, to] of plainEntries(spec, "cast")) {
+      if (to === undefined) continue;
+      const col = this.#has(name);
+      pairs.push([col.info.name, this.#ns[col.info.name]!.cast(to)]);
+    }
+    return pairs.length ? this.assign(localListed(pairs)) : (this as unknown as LocalFrame);
   }
 
   #searched(column: string, options: Record<string, unknown>, what: string): LocalFrameImpl {
@@ -5050,7 +5295,10 @@ class LocalFrameImpl {
       return k;
     });
     if (parsed.length === 0) return this as unknown as LocalFrame;
-    return this.#derive(this.#cols, [...this.#steps, { kind: "sort", keys: Object.freeze(parsed) }]);
+    const nextOrigin = this.#groupOrigin && !parsed.some((k) => localHasWindowNode(k.expr))
+      ? Object.freeze({ ...this.#groupOrigin, detail: this.#groupOrigin.detail ?? this, sortKeys: Object.freeze(parsed) })
+      : undefined;
+    return this.#derive(this.#cols, [...this.#steps, { kind: "sort", keys: Object.freeze(parsed) }], this.#atMostOneRow, this.#proof, nextOrigin);
   }
 
   limit(n: unknown, options?: unknown): LocalFrame {
@@ -5081,50 +5329,321 @@ class LocalFrameImpl {
     return this.#derive(this.#cols, [...this.#steps, { kind: "limitBy", by: Object.freeze(by), count, offset }]);
   }
 
-  groupBy(keys: unknown, options?: unknown): { agg<R extends AggRecord>(build: ((r: RowOf<DynamicSchema>) => R) | R): LocalFrame } {
-    const opts = options === undefined ? {} : given(options, "groupBy", "dropNull");
-    if (opts["dropNull"] !== undefined && typeof opts["dropNull"] !== "boolean") {
-      fail("E-TYPE", "groupBy({ dropNull }) takes true or false.");
+  topN(n: unknown, orderBy: unknown, options?: unknown): LocalFrame {
+    const k = natural(n, "topN() count", 0);
+    const opts = options === undefined ? {} : given(options, "topN", "by", "ties");
+    const flat = typeof orderBy === "function"
+      ? (() => {
+          const made = within([this.#ns], () => (orderBy as (r: Namespace) => unknown)(this.#ns));
+          return Array.isArray(made) ? made : [made];
+        })()
+      : Array.isArray(orderBy)
+        ? orderBy
+        : orderBy === undefined
+          ? []
+          : [orderBy];
+    if (flat.length === 0) fail("E-TYPE", "topN() requires at least one orderBy key.");
+    const scope: FormulaScope = this.#ns;
+    const parsed: SortKey[] = flat.map((key) => {
+      const sk = sortKey(key, (by) =>
+        typeof by === "string"
+          ? this.#ns[this.#has(by).info.name]!.node
+          : closed(assertRow(resolveDeferred(by, scope), "A sort key").node, "A sort key"),
+      );
+      if (sk.collate !== undefined) unsupported(`Sort collation ${JSON.stringify(sk.collate)} is not supported in toLocal().`);
+      validateNode(sk.expr, false, true);
+      checkTemporalCasts(sk.expr, this.#cols);
+      return sk;
+    });
+    let byNames: string[] | undefined;
+    if (opts["by"] !== undefined) {
+      const rawBy = list(opts["by"]);
+      if (rawBy.length === 0) fail("E-TYPE", "topN() requires at least one column in `by`.");
+      const seen = new Set<string>();
+      byNames = [];
+      for (const bk of rawBy) {
+        if (typeof bk !== "string") fail("E-TYPE", `topN() by keys must be column names, not ${typeof bk}.`);
+        const col = this.#has(bk);
+        if (seen.has(col.info.name)) fail("E-DUPCOL", `topN() names ${JSON.stringify(col.info.name)} twice.`);
+        seen.add(col.info.name);
+        byNames.push(col.info.name);
+      }
     }
-    const dropNull = opts["dropNull"] === true;
+    const ties = opts["ties"] === undefined ? false : (choice(opts["ties"], "topN({ ties })", ...FLAGS) as boolean);
+    if (!ties) {
+      const sorted = this.sortBy(...flat) as unknown as LocalFrameImpl;
+      return byNames ? sorted.limitBy(k, { by: byNames }) : sorted.limit(k);
+    }
+    const rankEx = new Ex(
+      Object.freeze({ kind: "agg", kernel: "rank", args: Object.freeze([]), options: Object.freeze({ orderBy: Object.freeze(parsed) }), where: null, distinct: false }),
+      "agg",
+      t.UInt64.rt,
+      false,
+    );
+    const pred = (byNames ? rankEx.over({ by: byNames }) : rankEx.over()).le(k);
+    return this.qualify(pred);
+  }
+
+  countBy(...args: readonly unknown[]): LocalFrame {
+    if (args.length === 0) fail("E-TYPE", "countBy() needs at least one column.");
+    let rest = args;
+    let opts: Record<string, unknown> = {};
+    if (args.length >= 2) {
+      const last = args[args.length - 1];
+      if (last === undefined) {
+        rest = args.slice(0, -1);
+      } else if (last !== null && typeof last === "object" && !Array.isArray(last) && !isEx(last) && !(last instanceof Placeholder)) {
+        opts = given(last, "countBy", "as", "sort", "dropNull");
+        rest = args.slice(0, -1);
+      }
+    }
+    const rawNames = rest.length === 1 && Array.isArray(rest[0]) ? rest[0] : rest;
+    if (rawNames.length === 0) fail("E-TYPE", "countBy() needs at least one column.");
+    const seen = new Set<string>();
+    const names: string[] = [];
+    for (const raw of rawNames) {
+      if (typeof raw !== "string") fail("E-TYPE", "countBy() keys must be column names.");
+      const col = this.#has(raw);
+      if (seen.has(col.info.name)) fail("E-DUPCOL", `countBy() names ${JSON.stringify(col.info.name)} twice.`);
+      seen.add(col.info.name);
+      names.push(col.info.name);
+    }
+    const as = opts["as"] === undefined ? "count" : localColName(opts["as"], "countBy");
+    const sort = opts["sort"] === undefined ? true : (choice(opts["sort"], "countBy({ sort })", ...FLAGS) as boolean);
+    const dropNull = opts["dropNull"] === undefined ? false : (choice(opts["dropNull"], "countBy({ dropNull })", ...FLAGS) as boolean);
+    const counted = (this.groupBy(names, { dropNull }) as unknown as LocalGroupedImpl).count(as);
+    if (!sort) return counted;
+    const tieKeys = names.filter((n) => {
+      const rt = this.#has(n).rt;
+      return rt.kind === "any" || SCALAR_LIT.test(rt.kind);
+    });
+    return counted.sortBy({ by: as, dir: "desc" }, ...tieKeys);
+  }
+
+  #pushGroupRecord(raw: unknown, seen: Set<string>, into: (readonly [string, Node, LocalCol])[]): void {
+    if (isEx(raw) || (Array.isArray(raw) && !LOCAL_LISTED.has(raw)) || raw instanceof Placeholder) {
+      fail("E-TYPE", "groupBy() takes a record or a function returning a record of group keys.");
+    }
+    for (const [rawName, val] of plainEntries(raw, "groupBy")) {
+      const name = localColName(rawName, "groupBy");
+      if (seen.has(name)) fail("E-DUPCOL", `groupBy() names ${JSON.stringify(name)} twice.`);
+      seen.add(name);
+      const resolvedVal = typeof val === "function"
+        ? within([this.#ns], () => (val as (r: Namespace) => unknown)(this.#ns))
+        : val;
+      const [node, localCol] = this.#inferRowCol(name, resolvedVal, false, `The group key ${name}`);
+      into.push(Object.freeze([name, node, localCol] as const));
+    }
+  }
+
+  groupBy(...args: readonly unknown[]): LocalGroupedImpl {
+    let rest = args;
+    let dropNull = false;
+    if (args.length >= 2) {
+      const last = args[args.length - 1];
+      if (last === undefined) {
+        rest = args.slice(0, -1);
+      } else if (localIsGroupByOptions(last)) {
+        const opts = given(last, "groupBy", "dropNull");
+        if (opts["dropNull"] !== undefined && typeof opts["dropNull"] !== "boolean") {
+          fail("E-TYPE", "groupBy({ dropNull }) takes true or false.");
+        }
+        dropNull = opts["dropNull"] === true;
+        rest = args.slice(0, -1);
+      }
+    }
     const keySpecs: (readonly [string, Node, LocalCol])[] = [];
     const seen = new Set<string>();
-    if (typeof keys === "function" || (keys !== null && typeof keys === "object" && !Array.isArray(keys))) {
-      const raw = typeof keys === "function"
-        ? within([this.#ns], () => (keys as (r: Namespace) => unknown)(this.#ns))
-        : keys;
-      if (isEx(raw) || Array.isArray(raw)) fail("E-TYPE", "groupBy() takes a record or a function returning a record of group keys.");
-      const entries = plainEntries(raw, "groupBy");
-      for (const [rawName, val] of entries) {
-        const name = localColName(rawName, "groupBy");
-        if (seen.has(name)) fail("E-DUPCOL", `groupBy() names ${JSON.stringify(name)} twice.`);
-        seen.add(name);
-        const [node, localCol] = this.#inferRowCol(name, val, false, `The group key ${name}`);
-        keySpecs.push(Object.freeze([name, node, localCol] as const));
-      }
-    } else {
-      const rawKeys = list(keys);
-      for (const k of rawKeys) {
-        if (typeof k !== "string") fail("E-TYPE", `groupBy() keys must be column names, not ${typeof k}.`);
-        const col = this.#has(k);
-        if (seen.has(col.info.name)) fail("E-DUPCOL", `groupBy() names ${JSON.stringify(col.info.name)} twice.`);
+    if (rest.length === 0) {
+      // 0 group keys
+    } else if (rest.length === 1) {
+      const only = rest[0];
+      if (typeof only === "function") {
+        const raw = within([this.#ns], () => (only as (r: Namespace) => unknown)(this.#ns));
+        this.#pushGroupRecord(raw, seen, keySpecs);
+      } else if (Array.isArray(only)) {
+        for (const k of only) {
+          if (typeof k !== "string") fail("E-TYPE", `groupBy() keys must be column names, not ${typeof k}.`);
+          const col = this.#has(k);
+          if (seen.has(col.info.name)) fail("E-DUPCOL", `groupBy() names ${JSON.stringify(col.info.name)} twice.`);
+          seen.add(col.info.name);
+          const node = Object.freeze({ kind: "col" as const, name: col.info.name });
+          keySpecs.push(Object.freeze([col.info.name, node, col] as const));
+        }
+      } else if (typeof only === "string") {
+        const col = this.#has(only);
         seen.add(col.info.name);
         const node = Object.freeze({ kind: "col" as const, name: col.info.name });
         keySpecs.push(Object.freeze([col.info.name, node, col] as const));
+      } else if (only === undefined) {
+        // 0 group keys
+      } else if (only !== null && typeof only === "object") {
+        this.#pushGroupRecord(only, seen, keySpecs);
+      } else {
+        fail("E-TYPE", "groupBy() expects column names, a callback, or { name: expr | ((r) => expr) } records.");
+      }
+    } else {
+      for (const item of rest) {
+        if (typeof item === "string") {
+          const col = this.#has(item);
+          if (seen.has(col.info.name)) fail("E-DUPCOL", `groupBy() names ${JSON.stringify(col.info.name)} twice.`);
+          seen.add(col.info.name);
+          const node = Object.freeze({ kind: "col" as const, name: col.info.name });
+          keySpecs.push(Object.freeze([col.info.name, node, col] as const));
+        } else if (item !== null && typeof item === "object" && !Array.isArray(item) && !isEx(item) && !(item instanceof Placeholder)) {
+          this.#pushGroupRecord(item, seen, keySpecs);
+        } else {
+          fail("E-TYPE", "groupBy() arguments must be column names or { name: expr | ((r) => expr) } records (with an optional trailing { dropNull } object).");
+        }
       }
     }
-    return new LocalGroupedImpl(this, Object.freeze(keySpecs), dropNull) as unknown as {
-      agg<R extends AggRecord>(build: ((r: RowOf<DynamicSchema>) => R) | R): LocalFrame;
-    };
+    return new LocalGroupedImpl(this, Object.freeze(keySpecs), dropNull);
   }
 
   agg(build: unknown): LocalFrame {
     return this._applyAgg([], build, false);
   }
 
-  resample(every: unknown, options: unknown): { agg<R extends AggRecord>(build: ((r: RowOf<DynamicSchema>) => R) | R): LocalFrame } {
+  withTotals(): LocalFrame {
+    const origin = this.#groupOrigin;
+    if (!origin || origin.keyNames.length === 0) {
+      return fail("E-TYPE", "withTotals() can only be called on a grouped frame (after groupBy().agg(), countBy(), pivot({ by }), or sortBy() over one), or via groupBy().withTotals().agg().");
+    }
+    if (origin.measures.length === 0) {
+      return fail("E-TYPE", "withTotals() requires at least one aggregate measure.");
+    }
+    const detailFrame = origin.detail ?? this;
+    const grandSource = origin.dropNullKeys
+      ? (origin.preAgg.filter(
+          ...origin.keyNodes.map((n) => new Ex(Object.freeze({ kind: "unary", op: "NOT", arg: Object.freeze({ kind: "unary", op: "IS_NULL", arg: n }) }), "row", BOOL)),
+        ) as unknown as LocalFrameImpl)
+      : origin.preAgg;
+    const grandRaw = grandSource._applyAgg([], () => localListed(origin.measures), false) as unknown as LocalFrameImpl;
+    const finalColNames = detailFrame.#cols.map((c) => c.info.name);
+    const finalColSet = new Set(finalColNames);
+    const keySet = new Set(origin.keyNames);
+    const detailPairs: [string, Ex][] = [];
+    const totalPairs: [string, Ex][] = [];
+    for (const col of detailFrame.#cols) {
+      const name = col.info.name;
+      if (keySet.has(name)) {
+        const dCol = detailFrame.#ns[name]!;
+        if (!SCALAR_LIT.test(dCol.rt.kind) || !dCol.rt.text) {
+          fail("E-TYPE", `withTotals() cannot null-fill non-scalar group key ${JSON.stringify(name)} of type ${dCol.rt.text || dCol.rt.kind} (S8).`, {
+            suggestion: "Group by scalar columns when using withTotals() (ClickHouse cannot make Array, Map, Tuple, or JSON Nullable).",
+          });
+        }
+        detailPairs.push([name, dCol.rt.nullable ? dCol : dCol.cast(localRtSpec(dCol.rt, true))]);
+        totalPairs.push([name, literal(null, localRtSpec(dCol.rt, false))]);
+      } else {
+        const dCol = detailFrame.#ns[name]!;
+        const tCol = grandRaw.#ns[name]!;
+        if (dCol.rt.nullable === tCol.rt.nullable) {
+          detailPairs.push([name, dCol]);
+          totalPairs.push([name, tCol]);
+        } else if (dCol.rt.nullable) {
+          detailPairs.push([name, dCol]);
+          totalPairs.push([name, tCol.cast(localRtSpec(tCol.rt, true))]);
+        } else {
+          detailPairs.push([name, dCol.cast(localRtSpec(dCol.rt, true))]);
+          totalPairs.push([name, tCol]);
+        }
+      }
+    }
+    let flagName = "__chdf_is_total";
+    while (finalColSet.has(flagName)) flagName += "_";
+    detailPairs.push([flagName, literal(0, t.UInt8)]);
+    totalPairs.push([flagName, literal(1, t.UInt8)]);
+    const combined = (detailFrame.select(() => localListed(detailPairs)) as unknown as LocalFrameImpl)
+      .union(grandRaw.select(() => localListed(totalPairs))) as unknown as LocalFrameImpl;
+    const outerSort: unknown[] = [flagName];
+    if (origin.sortKeys) {
+      for (const k of origin.sortKeys) {
+        const by = k.expr.kind === "col" ? k.expr.name : new Ex(k.expr, "row", ANY);
+        outerSort.push({ by, dir: k.dir, nulls: k.nulls, ...(k.collate === undefined ? {} : { collate: k.collate }) });
+      }
+    }
+    return (combined.sortBy(...outerSort) as unknown as LocalFrameImpl).select(...finalColNames);
+  }
+
+  pivot(options: unknown): LocalFrame {
+    const opts = given(options, "pivot", "by", "on", "values", "agg", "total");
+    const onCol = this.#has(opts["on"]);
+    if (onCol.rt.kind !== "any" && !SCALAR_LIT.test(onCol.rt.kind)) {
+      fail("E-TYPE", `pivot() "on" column ${JSON.stringify(onCol.info.name)} must be a scalar column, not ${onCol.info.typeText || onCol.rt.kind}.`);
+    }
+    const rawBy = opts["by"] === undefined ? [] : list(opts["by"]);
+    const seenBy = new Set<string>();
+    const byCols: LocalCol[] = [];
+    for (const bk of rawBy) {
+      if (typeof bk !== "string") fail("E-TYPE", `pivot() by keys must be column names, not ${typeof bk}.`);
+      const col = this.#has(bk);
+      if (seenBy.has(col.info.name)) fail("E-DUPCOL", `pivot() names ${JSON.stringify(col.info.name)} twice.`);
+      seenBy.add(col.info.name);
+      byCols.push(col);
+    }
+    let pivotVals: readonly unknown[];
+    if (opts["values"] !== undefined) {
+      if (!Array.isArray(opts["values"]) || opts["values"].length === 0) {
+        fail("E-TYPE", "pivot() values must be a non-empty array.");
+      }
+      pivotVals = opts["values"];
+    } else if (onCol.rt.kind === "enum" && onCol.rt.labels && onCol.rt.labels.length > 0) {
+      pivotVals = onCol.rt.labels;
+    } else if (onCol.base.kind === "enum" && onCol.base.members.length > 0) {
+      pivotVals = onCol.base.members.map(([label]) => label);
+    } else {
+      return fail("E-TYPE", `pivot() requires explicit { values } when "on" column ${JSON.stringify(onCol.info.name)} is not a closed Enum (got ${onCol.info.typeText || onCol.rt.kind}).`, {
+        suggestion: "Pass { values: [...] } explicitly, or pivot on an Enum column.",
+      });
+    }
+    const rawAgg = opts["agg"];
+    const baseAgg = rawAgg === undefined
+      ? count()
+      : typeof rawAgg === "function"
+        ? resolveDeferred(within([this.#ns], () => (rawAgg as (r: Namespace) => unknown)(this.#ns)), this.#ns)
+        : resolveDeferred(rawAgg, this.#ns);
+    if (!(baseAgg instanceof Ex) || baseAgg.grain !== "agg") {
+      fail("E-COMBO", "pivot() agg must be an aggregate reduction.");
+    }
+    let totalName: string | undefined;
+    if (opts["total"] === true) totalName = "total";
+    else if (typeof opts["total"] === "string") totalName = localColName(opts["total"], "pivot total");
+    else if (opts["total"] !== undefined && opts["total"] !== false) fail("E-TYPE", "pivot({ total }) must be a boolean or column name string.");
+
+    const onExpr = this.#ns[onCol.info.name]!;
+    const seenOut = new Set<string>(byCols.map((c) => c.info.name));
+    const pairs: [string, Ex][] = [];
+    for (const val of pivotVals) {
+      if (val === null || val === undefined) fail("E-TYPE", "pivot() values cannot contain null or undefined.");
+      let rawName: string;
+      if (typeof val === "string") rawName = val;
+      else if (typeof val === "number" || typeof val === "bigint" || typeof val === "boolean") rawName = String(val);
+      else if (val instanceof Date) rawName = onCol.rt.kind === "date" ? val.toISOString().slice(0, 10) : val.toISOString();
+      else return fail("E-TYPE", "pivot() values must be scalar literals.");
+      const colName = localColName(rawName, "pivot");
+      if (seenOut.has(colName)) fail("E-DUPCOL", `pivot() produces duplicate output column ${JSON.stringify(colName)}.`);
+      seenOut.add(colName);
+      const pred = onExpr.eq(val);
+      pairs.push([colName, localRestrictAgg(baseAgg, pred)]);
+    }
+    if (totalName !== undefined) {
+      if (seenOut.has(totalName)) fail("E-DUPCOL", `pivot() total column ${JSON.stringify(totalName)} conflicts with another output column.`);
+      seenOut.add(totalName);
+      pairs.push([totalName, baseAgg]);
+    }
+    const keySpecs = byCols.map((c) => Object.freeze([c.info.name, Object.freeze({ kind: "col" as const, name: c.info.name }), c] as const));
+    return this._applyAgg(keySpecs, () => localListed(pairs), false);
+  }
+
+  resample(every: unknown, options?: unknown): { agg<R extends AggRecord>(build: ((r: RowOf<DynamicSchema>) => R) | R): LocalFrame } {
     const step = duration(every);
-    const opts = given(options, "resample", "on", "by", "tz", "label", "fill");
+    const opts = options === undefined ? {} : given(options, "resample", "on", "by", "tz", "label", "fill");
+    if (opts["on"] === undefined) {
+      return fail("E-ROLE", "resample() requires a time column, but no { on } option was passed and a LocalFrame has no eventTime role.", {
+        suggestion: "Pass { on } naming the Date or timestamp column.",
+      });
+    }
     const on = this.#has(opts["on"]);
     if (on.rt.kind !== "time" && on.rt.kind !== "date") {
       fail("E-TYPE", `resample() requires a date or time column, but ${on.info.name} has type ${on.info.typeText || "unknown"}.`);
@@ -5179,7 +5698,9 @@ class LocalFrameImpl {
     const raw = typeof build === "function"
       ? within([this.#ns], () => (build as (r: Namespace) => unknown)(this.#ns))
       : build;
-    if (isEx(raw) || Array.isArray(raw)) fail("E-TYPE", "agg() takes a record or a function returning a record of aggregates.");
+    if (isEx(raw) || (Array.isArray(raw) && !LOCAL_LISTED.has(raw))) {
+      fail("E-TYPE", "agg() takes a record or a function returning a record of aggregates.");
+    }
     const entries = plainEntries(raw, "agg");
 
     const seen = new Set<string>([on]);
@@ -5252,12 +5773,15 @@ class LocalFrameImpl {
     const raw = typeof build === "function"
       ? within([this.#ns], () => (build as (r: Namespace) => unknown)(this.#ns))
       : build;
-    if (isEx(raw) || Array.isArray(raw)) fail("E-TYPE", "agg() takes a record or a function returning a record of aggregates.");
+    if (isEx(raw) || (Array.isArray(raw) && !LOCAL_LISTED.has(raw))) {
+      fail("E-TYPE", "agg() takes a record or a function returning a record of aggregates.");
+    }
     const entries = plainEntries(raw, "agg");
     if (entries.length === 0 && keys.length === 0) fail("E-TYPE", "agg() needs at least one aggregate column.");
 
     const seen = new Set<string>(keys.map(([n]) => n));
     const measures: (readonly [string, Node, ResultColumn])[] = [];
+    const measureExs: (readonly [string, Ex])[] = [];
     const nextCols: LocalCol[] = keys.map(([, , col]) => col);
     const keyPassThrough = new Map<string, string>();
     for (const [kName, kNode] of keys) {
@@ -5281,6 +5805,7 @@ class LocalFrameImpl {
           ? Object.freeze({ name, typeText: text, dtype: base })
           : makeNullableCol(name, base, text);
       measures.push(Object.freeze([name, node, info] as const));
+      measureExs.push(Object.freeze([name, ex] as const));
       nextCols.push(toLocalCol(info));
     }
 
@@ -5295,11 +5820,21 @@ class LocalFrameImpl {
       unique: Object.freeze([Object.freeze(keys.map(([n]) => n))]),
     };
     const keySteps = Object.freeze(keys.map(([n, node, col]) => Object.freeze([n, node, col.info] as const)));
+    const groupOrigin: LocalGroupOrigin | undefined = keys.length > 0
+      ? Object.freeze({
+          preAgg: this,
+          keyNames: Object.freeze(keys.map(([n]) => n)),
+          keyNodes: Object.freeze(keys.map(([, node]) => node)),
+          measures: Object.freeze(measureExs),
+          dropNullKeys: dropNull,
+        })
+      : undefined;
     return this.#derive(
       nextCols,
       [...this.#steps, { kind: "agg", keys: keySteps, measures: Object.freeze(measures), dropNull }],
       keys.length === 0 ? true : this.#atMostOneRow,
       nextProof,
+      groupOrigin,
     );
   }
 
@@ -6348,16 +6883,20 @@ class LocalFrameImpl {
 let localPrototypesSealed = false;
 function sealLocalPrototypes(): void {
   if (localPrototypesSealed) return;
-  strict(LocalGroupedImpl.prototype, { agg: 1 });
+  strict(LocalGroupedImpl.prototype, { agg: "2 totals", count: 1, withTotals: 0 });
   Object.freeze(LocalGroupedImpl.prototype);
   strict(LocalResampledImpl.prototype, { agg: 1 });
   Object.freeze(LocalResampledImpl.prototype);
   strict(LocalFrameImpl.prototype, {
     col: 1,
+    selectMatching: 1,
     dropMatching: 1,
     rename: 1,
     renameWith: 2,
     assign: 1,
+    assignEach: 2,
+    fillNull: 1,
+    cast: 1,
     distinct: 0,
     distinctValues: "2 search match ignoreCase dropNull",
     valueCounts: "2 search match ignoreCase dropNull order",
@@ -6366,6 +6905,7 @@ function sealLocalPrototypes(): void {
     explode: "2 as outer",
     limit: "2 offset",
     limitBy: "2 by offset",
+    topN: "3 by ties",
     head: "2 now",
     show: "2 now",
     one: "1 now",
@@ -6373,8 +6913,9 @@ function sealLocalPrototypes(): void {
     scalar: "2 strict now",
     exists: "1 now",
     count: "1 now",
-    groupBy: "2 dropNull",
     agg: 1,
+    withTotals: 0,
+    pivot: "1 by on values agg total",
     resample: "2 on by tz label fill",
     join: "2 on where how nullsEqual suffix",
     leftJoin: "2 on where nullsEqual suffix",
@@ -6400,15 +6941,17 @@ function sealLocalPrototypes(): void {
 
 /**
  * Wrap a fetched `Table` in a `LocalFrame` for in-memory `.c`/`.col()`, `filter`, `qualify`,
- * `select` (names, rename records, computed expressions), `drop`, `dropMatching`, `rename`,
- * `renameWith`, `assign`, `explode`, `distinct`, `distinctValues`, `valueCounts`, `nanToNull`,
- * `last`, `sortBy`, `limit`, `limitBy`, `dedup`, `head`, `show`, `one`, `maybeOne`, `scalar`,
+ * `select` (names, rename/callback records, mixed items, computed expressions), `selectMatching`,
+ * `drop`, `dropMatching`, `rename`, `renameWith`, `assign`, `assignEach`, `fillNull`, `dropNull`,
+ * `cast`, `explode`, `distinct`, `distinctValues`, `valueCounts`, `countBy`, `nanToNull`,
+ * `last`, `sortBy`, `limit`, `limitBy`, `topN`, `dedup`, `head`, `show`, `one`, `maybeOne`, `scalar`,
  * `exists`, `count`, `toArrow`, `union`, `unionByName`, `latestBy`, `pipe`, `tap`, `untyped`, `typed`, `info`,
  * `ledger`, `describe`, `expect` (`unique`/`notNull`/`between`/`in`/`matches`), `agg`,
- * `groupBy().agg()` (computed keys & `{ dropNull }`), `resample().agg()`, `.over()`/`shift()`/`.cum()`/`.roll()`,
+ * `groupBy()` (variadic/mixed computed keys & `{ dropNull }`)`.agg()`/`.count()`/`.withTotals()`,
+ * `withTotals`, `pivot`, `resample().agg()`, `.over()`/`shift()`/`.cum()`/`.roll()`,
  * `ewm()`, all 96 core built-ins, `map.at()`, `relativeTime` (`ago()`/`now()` with explicit `{ now }`),
  * `join`/`leftJoin`/`semiJoin`/`antiJoin` (`inner`, `left`, `full`, `semi`, `anti`, `where`), and `asofJoin`
- * (§5.7, decisions 0118, 0122, 0129, 0133, 0151, 0159, 0172, 0178, 0179, 0183, 0186).
+ * (§5.7, decisions 0118, 0122, 0129, 0133, 0151, 0159, 0172, 0178, 0179, 0183, 0186, 0188).
  */
 export function toLocal<S extends Schema>(table: Table<S>, options?: LocalFrameOptions): LocalFrame<S>;
 export function toLocal(table: AnyTable, options?: LocalFrameOptions): LocalFrame<DynamicSchema>;

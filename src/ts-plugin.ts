@@ -257,10 +257,10 @@ const FORMULA_BUILTIN_NAMES = Object.freeze(
   BUILTIN_NAMES.filter((b) => b !== "arr.map" && b !== "arr.filter" && b !== "arr.exists" && b !== "arr.all"),
 );
 const FRAME_VERB_METHODS = new Set([
-  "filter", "qualify", "select", "assign", "drop", "dropMatching", "rename", "renameWith", "sortBy", "groupBy", "agg", "resample",
+  "filter", "qualify", "select", "selectMatching", "assign", "assignEach", "drop", "dropMatching", "rename", "renameWith", "sortBy", "groupBy", "agg", "count", "countBy", "withTotals", "pivot", "resample",
   "join", "leftJoin", "semiJoin", "antiJoin", "asofJoin", "having", "distinct",
-  "distinctValues", "valueCounts", "limitBy", "latestBy", "expect", "withRoles", "window", "union", "unionByName", "dedup",
-  "tap", "pipe", "roll", "cum", "over", "limit", "nanToNull", "fillNull",
+  "distinctValues", "valueCounts", "limitBy", "topN", "latestBy", "expect", "withRoles", "window", "union", "unionByName", "dedup",
+  "tap", "pipe", "roll", "cum", "over", "limit", "nanToNull", "fillNull", "dropNull", "cast",
   "final", "explode", "last", "bind", "cached", "untyped", "typed", "insertInto",
   "summarize", "rollup", "values", "scalar", "exists", "count", "describe", "head", "show", "collect",
 ]);
@@ -957,9 +957,11 @@ function extractActiveFormulaContext(
         // Handles `Grouped.agg({ ... })`, `Resampled.agg({ ... })`, etc. where receiver has no `.c` property.
         const viaSig = columnsFromMethodCallbackParam(checker, cur);
         if (viaSig.length) return { columns: viaSig };
-        // Fallback: walk chained call receiver (e.g. `trades.groupBy("sym").agg(...)` -> `trades`).
-        if (tsLib.isCallExpression(cur.expression.expression) && tsLib.isPropertyAccessExpression(cur.expression.expression.expression)) {
-          const parentRecv = checker.getTypeAtLocation(cur.expression.expression.expression.expression);
+        // Fallback: walk chained call receivers (e.g. `trades.groupBy("sym").withTotals().agg(...)` -> `trades`).
+        let chainExpr: ts.Expression = cur.expression.expression;
+        while (tsLib.isCallExpression(chainExpr) && tsLib.isPropertyAccessExpression(chainExpr.expression)) {
+          chainExpr = chainExpr.expression.expression;
+          const parentRecv = checker.getTypeAtLocation(chainExpr);
           const parentCols = columnsFromFrameType(checker, parentRecv, cur);
           if (parentCols.length) return { columns: parentCols };
         }

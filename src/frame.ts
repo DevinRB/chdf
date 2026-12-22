@@ -17,7 +17,7 @@ import { bind, compile, isDefaultCompiler } from "./bind.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { catalogDictionaries, exprDictionaries, illFormed, scopeDictionaries, type ResolvedDictionary } from "./classify.ts";
 import { ChdfError, attachErrorLocation, fail, nearest, notYet } from "./errors.ts";
-import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, SCALAR_LIT, ago, bucketRt, choice, relativeDate, closed, count, isEx, lit, list, natural, nodeType, resolveDeferred, row, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
+import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, RANKED, SCALAR_LIT, ago, bucketRt, choice, relativeDate, closed, count, isEx, lit, literal, list, natural, nodeType, resolveDeferred, row, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
 import { JOINED, within } from "./formula.ts";
 import { FRAME_META, INSPECT, formatCompiledSummary, formatFrameSummary } from "./format.ts";
 import { catalogSources, described, frameInfo } from "./info.ts";
@@ -123,6 +123,108 @@ function nameMatcher(pattern: unknown, what: string): (name: string) => boolean 
 export function resolveDropMatching(names: readonly string[], pattern: unknown): string[] {
   const pred = nameMatcher(pattern, "dropMatching()");
   return names.filter((n) => pred(n));
+}
+
+/** Resolve matched column names for `selectMatching(pattern)`, failing with `E-TYPE` if zero match. */
+export function resolveSelectMatching(names: readonly string[], pattern: unknown): string[] {
+  const pred = nameMatcher(pattern, "selectMatching()");
+  const matched = names.filter((n) => pred(n));
+  if (matched.length === 0) {
+    fail("E-TYPE", "selectMatching() matched no columns.", {
+      suggestion: "Adjust the regex or predicate so at least one column is selected.",
+    });
+  }
+  return matched;
+}
+
+/** Recursively restrict every leaf aggregate reduction inside `expr` with `.where(pred)` (used by `pivot()`, decision 0188). */
+export function restrictAgg(expr: Ex, pred: Ex): Ex {
+  if (!(expr instanceof Ex) || expr.grain !== "agg") {
+    fail("E-COMBO", "pivot() agg must be an aggregate reduction.");
+  }
+  const predNode = closed(row(pred, "pivot() predicate").node, "pivot() predicate");
+  const walk = (node: Node): Node => {
+    switch (node.kind) {
+      case "agg": {
+        if (RANKED.test(node.kernel)) {
+          fail("E-COMBO", `${node.kernel}() is a ranking function and cannot be used inside pivot().`);
+        }
+        const where: Node = node.where
+          ? Object.freeze({ kind: "bin" as const, op: "AND" as const, lhs: node.where, rhs: predNode })
+          : predNode;
+        return Object.freeze({ ...node, where });
+      }
+      case "aggCall":
+        return fail("E-COMBO", `pivot() does not support raw aggFn.${node.fn}() reductions; use core reductions instead.`);
+      case "unary":
+        return Object.freeze({ ...node, arg: walk(node.arg) });
+      case "bin":
+        return Object.freeze({ ...node, lhs: walk(node.lhs), rhs: walk(node.rhs) });
+      case "decimalDiv":
+        return Object.freeze({ ...node, num: walk(node.num), den: walk(node.den) });
+      case "in":
+        return Object.freeze({ ...node, arg: walk(node.arg), values: Object.freeze(node.values.map(walk)) });
+      case "inSubquery":
+        return Object.freeze({ ...node, arg: walk(node.arg) });
+      case "case":
+        return Object.freeze({
+          ...node,
+          branches: Object.freeze(node.branches.map(([w, th]) => Object.freeze([walk(w), walk(th)] as const))),
+          ...(node.otherwise ? { otherwise: walk(node.otherwise) } : {}),
+        });
+      case "cast":
+      case "as":
+        return Object.freeze({ ...node, arg: walk(node.arg) });
+      case "builtin":
+        return Object.freeze({ ...node, args: Object.freeze(node.args.map(walk)) });
+      case "call":
+        return Object.freeze({ ...node, params: Object.freeze(node.params.map(walk)), args: Object.freeze(node.args.map(walk)) });
+      case "at":
+        return Object.freeze({ ...node, base: walk(node.base), key: walk(node.key) });
+      case "raw":
+        return fail("E-COMBO", "pivot() does not support raw sql fragments in agg.");
+      default:
+        return node;
+    }
+  };
+  return new Ex(walk(expr.node), "agg", expr.rt, false);
+}
+
+const rtSpec = (rt: RType, asNullable: boolean): TypeSpecImpl =>
+  Object.freeze({ text: asNullable ? `Nullable(${rt.text})` : rt.text, rt: nullable(rt, asNullable) });
+
+function hasWindowNode(node: Node): boolean {
+  const todo: unknown[] = [node];
+  while (todo.length) {
+    const cur = todo.pop();
+    if (cur === null || typeof cur !== "object") continue;
+    const k = (cur as { kind?: unknown }).kind;
+    if (k === "window" || k === "shift") return true;
+    if (Array.isArray(cur)) {
+      for (let i = 0; i < cur.length; i++) todo.push(cur[i]);
+    } else {
+      for (const v of Object.values(cur)) todo.push(v);
+    }
+  }
+  return false;
+}
+
+const isGroupByOptions = (v: unknown): boolean => {
+  if (v === null || typeof v !== "object" || Array.isArray(v) || isEx(v) || v instanceof Placeholder) return false;
+  const proto: unknown = Object.getPrototypeOf(v);
+  if (proto !== null && Object.getPrototypeOf(proto) !== null) return false;
+  const vals = Object.values(v);
+  return vals.length === 0 || vals.every((x) => !isEx(x) && typeof x !== "function");
+};
+
+interface GroupOrigin {
+  readonly preAgg: Fr;
+  readonly detail?: Fr;
+  readonly keyNames: readonly string[];
+  readonly keyExprs: readonly Ex[];
+  readonly measures: readonly (readonly [string, Ex])[];
+  readonly dropNullKeys: boolean;
+  readonly sortKeys?: readonly SortKey[];
 }
 
 /** Resolve changed `[from, to]` pairs for `renameWith(fn | pattern, replacement | options)`. */
@@ -365,6 +467,7 @@ export class Fr {
   readonly #proof: Proof;
   readonly #exec: FrameExecutor | undefined;
   readonly #dicts: readonly ResolvedDictionary[] | undefined;
+  readonly #groupOrigin: GroupOrigin | undefined;
 
   static {
     Object.defineProperty(Fr.prototype, FRAME_BRAND, { value: true });
@@ -379,7 +482,14 @@ export class Fr {
     attachFrame = (frame, exec, dicts) => {
       const mergedDicts = dicts?.length ? dictsOfSources(frame.#sources, frame.#dicts, dicts) : frame.#dicts;
       const nextC = mergedDicts === scopeDictionaries.get(frame.c) ? frame.c : namespace(frame.cols, frame.c, undefined, mergedDicts);
-      return new Fr(frame.node, frame.cols, frame.#sources, frame.#bindings, nextC, frame.#cache, frame.#facts, frame.#proof, exec, mergedDicts);
+      const origin = frame.#groupOrigin
+        ? Object.freeze({
+            ...frame.#groupOrigin,
+            preAgg: attachFrame(frame.#groupOrigin.preAgg, exec, dicts),
+            ...(frame.#groupOrigin.detail ? { detail: attachFrame(frame.#groupOrigin.detail, exec, dicts) } : {}),
+          })
+        : undefined;
+      return new Fr(frame.node, frame.cols, frame.#sources, frame.#bindings, nextC, frame.#cache, frame.#facts, frame.#proof, exec, mergedDicts, origin);
     };
     execOf = (frame) => frame.#exec;
     cacheOf = (frame) => frame.#cache;
@@ -408,7 +518,7 @@ export class Fr {
   }
 
   /** Without `facts` the frame is a scan, and its roles are the ones a catalog declared for its columns, or none. */
-  constructor(node: PlanNode, cols: readonly Col[], sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, c?: Namespace, cache?: Cache, facts?: Facts, proof?: Proof, exec?: FrameExecutor, dicts?: readonly ResolvedDictionary[]) {
+  constructor(node: PlanNode, cols: readonly Col[], sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, c?: Namespace, cache?: Cache, facts?: Facts, proof?: Proof, exec?: FrameExecutor, dicts?: readonly ResolvedDictionary[], groupOrigin?: GroupOrigin) {
     this.node = node;
     this.cols = cols;
     const resolvedDicts = dicts ?? dictsOfSources(sources);
@@ -421,6 +531,7 @@ export class Fr {
     this.#proof = proof ?? NO_PROOF;
     this.#exec = exec;
     this.#dicts = resolvedDicts;
+    this.#groupOrigin = groupOrigin;
     registerFramePinned(this, this.#facts.pinned);
     registerFrameData(this, this.node, this.cols);
     // A table of a catalog has more to say of itself before it is frozen.
@@ -473,7 +584,7 @@ export class Fr {
    * union reads beside this one: their tables and their bindings come along. Its roles are what the node makes
    * of the roles it reads (spec §8.1), unless `facts` says the node stands where this frame's did.
    */
-  #make(node: PlanNode, cols: readonly Col[] = this.cols, others: readonly Fr[] = [], facts?: Facts, proofs?: readonly Proof[]): Fr {
+  #make(node: PlanNode, cols: readonly Col[] = this.cols, others: readonly Fr[] = [], facts?: Facts, proofs?: readonly Proof[], groupOrigin?: GroupOrigin): Fr {
     let sources = this.#sources;
     let bindings = this.#bindings;
     // The cache and executor travel as bindings do. Of two frames that meet, this one's, and else the first of the others that has one.
@@ -513,7 +624,7 @@ export class Fr {
     const proof = prove(node, allProofs, [this.#facts, ...others.map((other) => other.#facts)], cols, facts.verb, causalCheck);
     const nextDicts = contextOthers.length ? dictsOfSources(sources, extraDicts) : this.#dicts;
     const nextC = same && nextDicts === scopeDictionaries.get(this.c) ? this.c : namespace(cols, this.c, undefined, nextDicts);
-    return new Fr(Object.freeze(node), same ? cols : Object.freeze(cols), sources, bindings, nextC, cache, facts, proof, exec, nextDicts);
+    return new Fr(Object.freeze(node), same ? cols : Object.freeze(cols), sources, bindings, nextC, cache, facts, proof, exec, nextDicts, groupOrigin);
   }
 
   #has(name: unknown): Col {
@@ -607,29 +718,46 @@ export class Fr {
 
   select(...args: unknown[]): Fr {
     return this.#atVerb(() => {
+      if (args.length === 0) fail("E-TYPE", "select needs at least one name.");
       if (typeof args[0] === "function") {
-        // The form with a function takes it alone (contracts: `select(build)`); the form with names takes many.
+        // The form with a function takes it alone (contracts: `select(build)`); the form with names/records takes many.
         atMost("select with a function", 1, args.length);
         const made = this.#record(args[0], "select");
         const exprs: Named[] = made.map(([name, ex]) => [name, this.#ordered(closed(row(ex, `The column ${name}`).node, `The column ${name}`))]);
         return this.#make({ kind: "project", source: this.node, mode: "select", exprs: Object.freeze(exprs) }, made.map(([name, ex]) => ({ name, rt: ex.rt })));
       }
-      if (args.length > 0 && args[0] !== null && typeof args[0] === "object" && !Array.isArray(args[0]) && !isEx(args[0])) {
-        atMost("select with a record", 1, args.length);
-        const raw = entries(args[0], "select");
-        if (raw.length === 0) fail("E-TYPE", "select needs at least one column.");
-        const scope = this.#scope();
-        const made: [string, Ex][] = raw.map(([name, value]) => [
-          userName(name, "select"),
-          typeof value === "string" ? this.col(this.#has(value).name) : row(resolveDeferred(value, scope), `The column ${name}`),
-        ]);
-        const exprs: Named[] = made.map(([name, ex]) => [name, this.#ordered(closed(ex.node, `The column ${name}`))]);
-        return this.#make({ kind: "project", source: this.node, mode: "select", exprs: Object.freeze(exprs) }, made.map(([name, ex]) => ({ name, rt: ex.rt })));
+      const scope = this.#scope();
+      const made: [string, Ex][] = [];
+      for (const arg of args) {
+        if (typeof arg === "string") {
+          const col = this.#has(arg);
+          made.push([col.name, this.col(col.name)]);
+        } else if (arg !== null && typeof arg === "object" && !Array.isArray(arg) && !isEx(arg) && !(arg instanceof Placeholder)) {
+          const raw = entries(arg, "select");
+          for (const [rawName, value] of raw) {
+            const name = userName(rawName, "select");
+            const ex = typeof value === "string"
+              ? this.col(this.#has(value).name)
+              : typeof value === "function"
+                ? row(resolveDeferred(call(value, "select", this.c), scope), `The column ${name}`)
+                : row(resolveDeferred(value, scope), `The column ${name}`);
+            made.push([name, ex]);
+          }
+        } else {
+          fail("E-TYPE", 'select() expects column names or { alias: "col" | expr | ((r) => expr) } records.');
+        }
       }
-      if (args.length === 0) fail("E-TYPE", "select needs at least one name.");
-      const cols = args.map((name) => this.#has(name));
-      const exprs: Named[] = cols.map((c) => [c.name, this.col(c.name).node]);
-      return this.#make({ kind: "project", source: this.node, mode: "select", exprs: Object.freeze(exprs) }, cols);
+      if (made.length === 0) fail("E-TYPE", "select needs at least one column.");
+      const exprs: Named[] = made.map(([name, ex]) => [name, this.#ordered(closed(ex.node, `The column ${name}`))]);
+      return this.#make({ kind: "project", source: this.node, mode: "select", exprs: Object.freeze(exprs) }, made.map(([name, ex]) => ({ name, rt: ex.rt })));
+    });
+  }
+
+  selectMatching(pattern: unknown): Fr {
+    return this.#atVerb(() => {
+      if (this.cols.length === 0) fail("E-TYPE", "selectMatching() requires a known schema.");
+      const matched = resolveSelectMatching(this.cols.map((c) => c.name), pattern);
+      return this.select(...matched);
     });
   }
 
@@ -669,6 +797,69 @@ export class Fr {
 
   assign(build: unknown): Fr {
     return this.#atVerb(() => this.#assign(this.#record(build, "assign")));
+  }
+
+  assignEach(cols: unknown, fn: unknown): Fr {
+    return this.#atVerb(() => {
+      if (typeof fn !== "function") fail("E-TYPE", "assignEach() requires a callback function (col, name) => expr.");
+      let names: string[];
+      if (Array.isArray(cols)) {
+        names = this.#names(cols, "assignEach", 0);
+      } else if (cols instanceof RegExp || typeof cols === "function") {
+        if (this.cols.length === 0) fail("E-TYPE", "assignEach() with a regex or predicate requires a known schema.");
+        const pred = nameMatcher(cols, "assignEach()");
+        names = this.cols.map((c) => c.name).filter((n) => pred(n));
+      } else {
+        return fail("E-TYPE", "assignEach() expects an array of column names, a RegExp, or a predicate function (name) => boolean.");
+      }
+      if (names.length === 0) return this;
+      const scope = this.#scope();
+      const pairs: [string, Ex][] = names.map((name) => {
+        const out = (fn as (col: Ex, name: string) => unknown)(this.col(name), name);
+        return [name, row(resolveDeferred(out, scope), `The column ${name}`)];
+      });
+      return this.#assign(pairs);
+    });
+  }
+
+  fillNull(build: unknown): Fr {
+    return this.#atVerb(() => {
+      const raw = typeof build === "function" ? call(build, "fillNull", this.c) : build;
+      if (isEx(raw) || (Array.isArray(raw) && !LISTED.has(raw))) fail("E-TYPE", "fillNull() expects a record object or a callback returning a record.");
+      const scope = this.#scope();
+      const pairs: [string, Ex][] = [];
+      for (const [name, value] of entries(raw, "fillNull")) {
+        if (value === undefined) continue;
+        const col = this.#has(name);
+        pairs.push([col.name, this.col(col.name).fillNull(resolveDeferred(value, scope))]);
+      }
+      return pairs.length ? this.#assign(pairs) : this;
+    });
+  }
+
+  dropNull(...cols: unknown[]): Fr {
+    return this.#atVerb(() => {
+      if (cols.length === 0) {
+        if (this.cols.length === 0) fail("E-TYPE", "dropNull() with no arguments requires a known schema.");
+        const nullableCols = this.cols.filter((c) => c.rt.nullable).map((c) => c.name);
+        return nullableCols.length ? this.filter(...nullableCols.map((name) => this.col(name).notNull())) : this;
+      }
+      const names = this.#names(cols, "dropNull", 1);
+      return this.filter(...names.map((name) => this.col(name).notNull()));
+    });
+  }
+
+  cast(spec: unknown): Fr {
+    return this.#atVerb(() => {
+      if (isEx(spec) || (Array.isArray(spec) && !LISTED.has(spec))) fail("E-TYPE", "cast() expects a record mapping column names to type specs from t.");
+      const pairs: [string, Ex][] = [];
+      for (const [name, to] of entries(spec, "cast")) {
+        if (to === undefined) continue;
+        const col = this.#has(name);
+        pairs.push([col.name, this.col(col.name).cast(to)]);
+      }
+      return pairs.length ? this.#assign(pairs) : this;
+    });
   }
 
   #assign(made: readonly (readonly [string, Ex])[]): Fr {
@@ -729,7 +920,12 @@ export class Fr {
           flat.push(key);
         }
       }
-      return flat.length ? this.#make({ kind: "sort", source: this.node, keys: this.#order(flat) }) : this;
+      if (!flat.length) return this;
+      const ordered = this.#order(flat);
+      const nextOrigin = this.#groupOrigin && !ordered.some((k) => hasWindowNode(k.expr))
+        ? Object.freeze({ ...this.#groupOrigin, detail: this.#groupOrigin.detail ?? this, sortKeys: ordered })
+        : undefined;
+      return this.#make({ kind: "sort", source: this.node, keys: ordered }, this.cols, [], undefined, undefined, nextOrigin);
     });
   }
 
@@ -740,7 +936,39 @@ export class Fr {
   limitBy(n: number, options: { by?: unknown; offset?: number }): Fr {
     return this.#atVerb(() => {
       const by = this.#names(options?.by, "limitBy", 1);
-      return this.#make({ kind: "limitBy", source: this.node, n: natural(n, "A limit"), offset: natural(options?.offset ?? 0, "An offset"), by: Object.freeze(by) });
+      return this.#make({ kind: "limitBy", source: this.node, n: natural(n, "A limit"), offset: natural(options.offset ?? 0, "An offset"), by: Object.freeze(by) });
+    });
+  }
+
+  topN(n: unknown, orderBy: unknown, options: { by?: unknown; ties?: unknown } = {}): Fr {
+    return this.#atVerb(() => {
+      const k = natural(n as number, "A limit");
+      const flat = typeof orderBy === "function"
+        ? (() => {
+            const made = call(orderBy, "topN", this.c);
+            return Array.isArray(made) ? made : [made];
+          })()
+        : Array.isArray(orderBy)
+          ? orderBy
+          : orderBy === undefined
+            ? []
+            : [orderBy];
+      if (flat.length === 0) fail("E-TYPE", "topN() requires at least one orderBy key.");
+      const sortKeys = this.#order(flat);
+      const byNames = options.by === undefined ? undefined : this.#names(options.by, "topN", 1);
+      const ties = options.ties === undefined ? false : (choice(options.ties, "topN({ ties })", ...FLAGS) as boolean);
+      if (!ties) {
+        const sorted = this.sortBy(...flat);
+        return byNames ? sorted.limitBy(k, { by: byNames }) : sorted.limit(k);
+      }
+      const rankEx = new Ex(
+        Object.freeze({ kind: "agg", kernel: "rank", args: Object.freeze([]), options: Object.freeze({ orderBy: sortKeys }), where: null, distinct: false }),
+        "agg",
+        t.UInt64.rt,
+        false,
+      );
+      const pred = (byNames ? rankEx.over({ by: byNames }) : rankEx.over()).le(k);
+      return this.qualify(pred);
     });
   }
 
@@ -748,18 +976,127 @@ export class Fr {
     return this.#atVerb(() => this.#make({ kind: "distinct", source: this.node }));
   }
 
-  groupBy(keys: unknown, options: { dropNull?: boolean } = {}): { agg(build: unknown): Fr } {
+  countBy(...args: unknown[]): Fr {
     return this.#atVerb(() => {
-      let keyPairs: readonly (readonly [string, Ex])[];
-      if (typeof keys === "function" || (keys !== null && typeof keys === "object" && !Array.isArray(keys))) {
-        const made = this.#record(keys, "groupBy");
-        unique(made.map(([name]) => name), "groupBy");
-        keyPairs = made.map(([name, ex]) => [name, row(ex, `The group key ${name}`)] as const);
-      } else {
-        const names = this.#names(keys, "groupBy", 0);
-        keyPairs = names.map((name) => [name, this.col(name)] as const);
+      if (args.length === 0) fail("E-TYPE", "countBy() needs at least one column.");
+      let rest = args;
+      let opts: { as?: unknown; sort?: unknown; dropNull?: unknown } = {};
+      if (args.length >= 2) {
+        const last = args[args.length - 1];
+        if (last === undefined) {
+          rest = args.slice(0, -1);
+        } else if (last !== null && typeof last === "object" && !Array.isArray(last) && !isEx(last) && !(last instanceof Placeholder)) {
+          opts = given(last, "countBy", "as", "sort", "dropNull") as { as?: unknown; sort?: unknown; dropNull?: unknown };
+          rest = args.slice(0, -1);
+        }
       }
-      return Object.freeze({ agg: takes("agg", 1, (build: unknown) => this.#atVerb(() => this.#aggregate(keyPairs, build, options.dropNull === true))) });
+      let names: string[];
+      if (rest.length === 1 && Array.isArray(rest[0])) {
+        names = this.#names(rest[0], "countBy", 1);
+      } else {
+        for (const item of rest) {
+          if (typeof item !== "string") fail("E-TYPE", "countBy() keys must be column names.");
+        }
+        names = this.#names(rest, "countBy", 1);
+      }
+      const as = opts.as === undefined ? "count" : userName(opts.as, "countBy");
+      const sort = opts.sort === undefined ? true : (choice(opts.sort, "countBy({ sort })", ...FLAGS) as boolean);
+      const dropNull = opts.dropNull === undefined ? false : (choice(opts.dropNull, "countBy({ dropNull })", ...FLAGS) as boolean);
+      const counted = this.groupBy(names, { dropNull }).count(as);
+      if (!sort) return counted;
+      const tieKeys = names.filter((n) => {
+        const rt = this.#has(n).rt;
+        return rt.kind === "any" || SCALAR_LIT.test(rt.kind);
+      });
+      return counted.sortBy({ by: as, dir: "desc" }, ...tieKeys);
+    });
+  }
+
+  #groupRecordPairs(raw: unknown): [string, Ex][] {
+    if (isEx(raw) || (Array.isArray(raw) && !LISTED.has(raw)) || raw instanceof Placeholder) {
+      fail("E-TYPE", "groupBy() expects column names, a callback, or { name: expr | ((r) => expr) } records.");
+    }
+    const scope = this.#scope();
+    return entries(raw, "groupBy").map(([rawName, val]) => {
+      const name = userName(rawName, "groupBy");
+      const resolved = typeof val === "function" ? resolveDeferred(call(val, "groupBy", this.c), scope) : resolveDeferred(val, scope);
+      return [name, row(resolved, `The group key ${name}`)];
+    });
+  }
+
+  groupBy(...args: unknown[]): { agg(build: unknown, options?: { totals?: boolean }): Fr; count(as?: string): Fr; withTotals(): { agg(build: unknown, options?: { totals?: boolean }): Fr; count(as?: string): Fr; withTotals(): unknown } } {
+    return this.#atVerb(() => {
+      let rest = args;
+      let dropNull = false;
+      if (args.length >= 2) {
+        const last = args[args.length - 1];
+        if (last === undefined) {
+          rest = args.slice(0, -1);
+        } else if (isGroupByOptions(last)) {
+          const opts = given(last, "groupBy", "dropNull") as { dropNull?: unknown };
+          if (opts.dropNull !== undefined && typeof opts.dropNull !== "boolean") fail("E-TYPE", "groupBy({ dropNull }) takes true or false.");
+          dropNull = opts.dropNull === true;
+          rest = args.slice(0, -1);
+        }
+      }
+      let keyPairs: [string, Ex][] = [];
+      if (rest.length === 0) {
+        keyPairs = [];
+      } else if (rest.length === 1) {
+        const only = rest[0];
+        if (typeof only === "function") {
+          const made = this.#record(only, "groupBy");
+          keyPairs = made.map(([name, ex]) => [name, row(ex, `The group key ${name}`)]);
+        } else if (Array.isArray(only)) {
+          keyPairs = this.#names(only, "groupBy", 0).map((name) => [name, this.col(name)]);
+        } else if (typeof only === "string") {
+          const col = this.#has(only);
+          keyPairs = [[col.name, this.col(col.name)]];
+        } else if (only === undefined) {
+          keyPairs = [];
+        } else if (only !== null && typeof only === "object") {
+          keyPairs = this.#groupRecordPairs(only);
+        } else {
+          fail("E-TYPE", "groupBy() expects column names, a callback, or { name: expr | ((r) => expr) } records.");
+        }
+      } else {
+        for (const item of rest) {
+          if (typeof item === "string") {
+            const col = this.#has(item);
+            keyPairs.push([col.name, this.col(col.name)]);
+          } else if (item !== null && typeof item === "object" && !Array.isArray(item) && !isEx(item) && !(item instanceof Placeholder)) {
+            keyPairs.push(...this.#groupRecordPairs(item));
+          } else {
+            fail("E-TYPE", "groupBy() arguments must be column names or { name: expr | ((r) => expr) } records (with an optional trailing { dropNull } object).");
+          }
+        }
+      }
+      unique(keyPairs.map(([name]) => name), "groupBy");
+      const makeGrouped = (totals: boolean): { agg(build: unknown, options?: { totals?: boolean }): Fr; count(as?: string): Fr; withTotals(): any } =>
+        Object.freeze({
+          agg: takes("agg", "2 totals", (build: unknown, aggOpts?: { totals?: unknown }) =>
+            this.#atVerb(() => {
+              if (aggOpts?.totals !== undefined && typeof aggOpts.totals !== "boolean") fail("E-TYPE", "agg({ totals }) takes true or false.");
+              const withTot = aggOpts?.totals === undefined ? totals : aggOpts.totals === true;
+              const out = this.#aggregate(keyPairs, build, dropNull);
+              return withTot ? out.withTotals() : out;
+            }),
+          ),
+          count: takes("count", 1, (as?: unknown) =>
+            this.#atVerb(() => {
+              const colName = as === undefined ? "count" : userName(as, "count");
+              const out = this.#aggregate(keyPairs, () => listed([[colName, count()]]), dropNull);
+              return totals ? out.withTotals() : out;
+            }),
+          ),
+          withTotals: takes("withTotals", 0, () =>
+            this.#atVerb(() => {
+              if (keyPairs.length === 0) fail("E-TYPE", "withTotals() requires at least one group key.");
+              return makeGrouped(true);
+            }),
+          ),
+        });
+      return makeGrouped(false);
     });
   }
 
@@ -768,14 +1105,143 @@ export class Fr {
     return this.#atVerb(() => this.#aggregate([], build, false));
   }
 
+  /** Append a ratio-safe grand-total row with NULL scalar group keys via pure `union()` (decision 0188). */
+  withTotals(): Fr {
+    return this.#atVerb(() => {
+      const origin = this.#groupOrigin;
+      if (!origin || origin.keyNames.length === 0) {
+        return fail("E-TYPE", "withTotals() can only be called on a grouped frame (after groupBy().agg(), countBy(), pivot({ by }), or sortBy() over one), or via groupBy().withTotals().agg().");
+      }
+      if (origin.measures.length === 0) {
+        return fail("E-TYPE", "withTotals() requires at least one aggregate measure.");
+      }
+      const detailFrame = origin.detail ?? this;
+      const grandSource = origin.dropNullKeys
+        ? origin.preAgg.filter(...origin.keyExprs.map((k) => k.notNull()))
+        : origin.preAgg;
+      const grandRaw = grandSource.#aggregate([], () => listed(origin.measures), false);
+      const finalColNames = detailFrame.cols.map((c) => c.name);
+      const finalColSet = new Set(finalColNames);
+      const keySet = new Set(origin.keyNames);
+      const detailPairs: [string, Ex][] = [];
+      const totalPairs: [string, Ex][] = [];
+      for (const col of detailFrame.cols) {
+        const name = col.name;
+        if (keySet.has(name)) {
+          const dCol = detailFrame.col(name);
+          if (!SCALAR_LIT.test(dCol.rt.kind) || !dCol.rt.text) {
+            fail("E-TYPE", `withTotals() cannot null-fill non-scalar group key ${JSON.stringify(name)} of type ${dCol.rt.text || dCol.rt.kind} (S8).`, {
+              suggestion: "Group by scalar columns when using withTotals() (ClickHouse cannot make Array, Map, Tuple, or JSON Nullable).",
+            });
+          }
+          detailPairs.push([name, dCol.rt.nullable ? dCol : dCol.cast(rtSpec(dCol.rt, true))]);
+          totalPairs.push([name, literal(null, rtSpec(dCol.rt, false))]);
+        } else {
+          const dCol = detailFrame.col(name);
+          const tCol = grandRaw.col(name);
+          if (dCol.rt.nullable === tCol.rt.nullable) {
+            detailPairs.push([name, dCol]);
+            totalPairs.push([name, tCol]);
+          } else if (dCol.rt.nullable) {
+            detailPairs.push([name, dCol]);
+            totalPairs.push([name, tCol.cast(rtSpec(tCol.rt, true))]);
+          } else {
+            detailPairs.push([name, dCol.cast(rtSpec(dCol.rt, true))]);
+            totalPairs.push([name, tCol]);
+          }
+        }
+      }
+      let flagName = "__chdf_is_total";
+      while (finalColSet.has(flagName)) flagName += "_";
+      detailPairs.push([flagName, literal(0, t.UInt8)]);
+      totalPairs.push([flagName, literal(1, t.UInt8)]);
+      const combined = detailFrame.select(() => listed(detailPairs)).union(grandRaw.select(() => listed(totalPairs)));
+      const outerSort: unknown[] = [flagName];
+      if (origin.sortKeys) {
+        for (const k of origin.sortKeys) {
+          const by = k.expr.kind === "col" ? k.expr.name : new Ex(k.expr, "row", ANY);
+          outerSort.push({ by, dir: k.dir, nulls: k.nulls, ...(k.collate === undefined ? {} : { collate: k.collate }) });
+        }
+      }
+      return combined.sortBy(...outerSort).select(...finalColNames);
+    });
+  }
+
+  /** Pivot rows into wide columns using conditional `.where(r[on].eq(val))` aggregations (decision 0188). */
+  pivot(options: { by?: unknown; on?: unknown; values?: unknown; agg?: unknown; total?: unknown }): Fr {
+    return this.#atVerb(() => {
+      const onCol = this.#has(options?.on);
+      if (onCol.rt.kind !== "any" && !SCALAR_LIT.test(onCol.rt.kind)) {
+        fail("E-TYPE", `pivot() "on" column ${JSON.stringify(onCol.name)} must be a scalar column, not ${onCol.rt.text || onCol.rt.kind}.`);
+      }
+      const byNames = options.by === undefined ? [] : this.#names(options.by, "pivot", 0);
+      let pivotVals: readonly unknown[];
+      if (options.values !== undefined) {
+        if (!Array.isArray(options.values) || options.values.length === 0) {
+          fail("E-TYPE", "pivot() values must be a non-empty array.");
+        }
+        pivotVals = options.values;
+      } else if (onCol.rt.kind === "enum" && onCol.rt.labels && onCol.rt.labels.length > 0) {
+        pivotVals = onCol.rt.labels;
+      } else {
+        return fail("E-TYPE", `pivot() requires explicit { values } when "on" column ${JSON.stringify(onCol.name)} is not a closed Enum (got ${onCol.rt.text || onCol.rt.kind}).`, {
+          suggestion: "Pass { values: [...] } explicitly, or pivot on an Enum column.",
+        });
+      }
+      const scope = this.#scope();
+      const baseAgg = options.agg === undefined
+        ? count()
+        : typeof options.agg === "function"
+          ? resolveDeferred(call(options.agg, "pivot", this.c), scope)
+          : resolveDeferred(options.agg, scope);
+      if (!(baseAgg instanceof Ex) || baseAgg.grain !== "agg") {
+        fail("E-COMBO", "pivot() agg must be an aggregate reduction.");
+      }
+      let totalName: string | undefined;
+      if (options.total === true) totalName = "total";
+      else if (typeof options.total === "string") totalName = userName(options.total, "pivot total");
+      else if (options.total !== undefined && options.total !== false) fail("E-TYPE", "pivot({ total }) must be a boolean or column name string.");
+
+      const onExpr = this.col(onCol.name);
+      const seenOut = new Set<string>(byNames);
+      const pairs: [string, Ex][] = [];
+      for (const val of pivotVals) {
+        if (val === null || val === undefined) fail("E-TYPE", "pivot() values cannot contain null or undefined.");
+        let rawName: string;
+        if (typeof val === "string") rawName = val;
+        else if (typeof val === "number" || typeof val === "bigint" || typeof val === "boolean") rawName = String(val);
+        else if (val instanceof Date) rawName = onCol.rt.kind === "date" ? val.toISOString().slice(0, 10) : val.toISOString();
+        else return fail("E-TYPE", "pivot() values must be scalar literals.");
+        const colName = userName(rawName, "pivot");
+        if (seenOut.has(colName)) fail("E-DUPCOL", `pivot() produces duplicate output column ${JSON.stringify(colName)}.`);
+        seenOut.add(colName);
+        const pred = onExpr.eq(val);
+        pairs.push([colName, restrictAgg(baseAgg, pred)]);
+      }
+      if (totalName !== undefined) {
+        if (seenOut.has(totalName)) fail("E-DUPCOL", `pivot() total column ${JSON.stringify(totalName)} conflicts with another output column.`);
+        seenOut.add(totalName);
+        pairs.push([totalName, baseAgg]);
+      }
+      const keyPairs = byNames.map((name) => [name, this.col(name)] as const);
+      return this.#aggregate(keyPairs, () => listed(pairs), false);
+    });
+  }
+
   /**
    * One row per bucket of `every` on the date or time column `on`, and per key (S16). The bucket keeps the name
    * of `on`, is never NULL and comes first: bucket, keys, reductions (spec §5.2).
    */
-  resample(every: unknown, options: { on?: unknown; by?: unknown; tz?: unknown; label?: unknown; fill?: unknown }): { agg(build: unknown): Fr } {
+  resample(every: unknown, options: { on?: unknown; by?: unknown; tz?: unknown; label?: unknown; fill?: unknown } = {}): { agg(build: unknown): Fr } {
     return this.#atVerb(() => {
       const step = duration(every);
-      const on = this.#has(options?.on);
+      const onName = options.on ?? this.#facts.roles.eventTime;
+      if (onName === undefined) {
+        return fail("E-ROLE", "resample() requires a time column, but no { on } option was passed and the frame has no eventTime role.", {
+          suggestion: "Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).",
+        });
+      }
+      const on = this.#has(onName);
       if (on.rt.kind !== "time" && on.rt.kind !== "date") fail("E-TYPE", `resample() requires a date or time column, but ${on.name} has type ${on.rt.text || "unknown"}.`);
       if (options.tz === undefined && on.rt.kind === "time" && (step.kind === "calendar" || BigInt(step.ns) >= DAY) && !on.rt.text.includes("'")) {
         fail("E-TYPE", `A resample step of 1 day or longer requires a time zone, but ${on.name} has none (S15).`, { suggestion: 'Pass a time zone, such as { tz: "UTC" }.' });
@@ -841,7 +1307,16 @@ export class Fr {
       }
       return { name, rt };
     });
-    return this.#make(node, [...(on ? [on] : []), ...keys.map(([name, ex]) => ({ name, rt: ex.rt })), ...measureCols]);
+    const groupOrigin: GroupOrigin | undefined = bucket === null && keys.length > 0
+      ? Object.freeze({
+          preAgg: this,
+          keyNames: Object.freeze(keys.map(([name]) => name)),
+          keyExprs: Object.freeze(keys.map(([, ex]) => ex)),
+          measures: Object.freeze(made.map(([name, ex]) => Object.freeze([name, ex] as const))),
+          dropNullKeys,
+        })
+      : undefined;
+    return this.#make(node, [...(on ? [on] : []), ...keys.map(([name, ex]) => ({ name, rt: ex.rt })), ...measureCols], [], undefined, undefined, groupOrigin);
   }
 
   /**
@@ -1514,7 +1989,14 @@ export class Fr {
   bind(values: Record<string, unknown>): Fr {
     const next = new Map(this.#bindings);
     for (const [name, value] of entries(values, "bind")) next.set(name, value);
-    return new Fr(this.node, this.cols, this.#sources, next, this.c, this.#cache, this.#facts, this.#proof, this.#exec, this.#dicts);
+    const origin = this.#groupOrigin
+      ? Object.freeze({
+          ...this.#groupOrigin,
+          preAgg: this.#groupOrigin.preAgg.bind(values),
+          ...(this.#groupOrigin.detail ? { detail: this.#groupOrigin.detail.bind(values) } : {}),
+        })
+      : undefined;
+    return new Fr(this.node, this.cols, this.#sources, next, this.c, this.#cache, this.#facts, this.#proof, this.#exec, this.#dicts, origin);
   }
 
   /**
@@ -1524,7 +2006,13 @@ export class Fr {
   cached(ttl: unknown, options?: { quantize?: unknown }): Fr {
     const quantize = options?.quantize;
     const cache: Cache = Object.freeze({ ttl: fixedDuration(ttl), ...(quantize === undefined ? {} : { quantize: fixedDuration(quantize) }) });
-    return new Fr(this.node, this.cols, this.#sources, this.#bindings, this.c, cache, this.#facts, this.#proof, this.#exec, this.#dicts);
+    const origin = this.#groupOrigin
+      ? Object.freeze({
+          ...this.#groupOrigin,
+          ...(this.#groupOrigin.detail ? { detail: this.#groupOrigin.detail.cached(ttl, options) } : {}),
+        })
+      : undefined;
+    return new Fr(this.node, this.cols, this.#sources, this.#bindings, this.c, cache, this.#facts, this.#proof, this.#exec, this.#dicts, origin);
   }
 
   // ---- inspection, no network ------------------------------------------------
@@ -1843,8 +2331,8 @@ export class UnopenedTable {
 }
 
 for (const name of [
-  "col", "filter", "qualify", "select", "drop", "dropMatching", "rename", "renameWith", "assign", "explode", "sortBy", "limit", "limitBy", "distinct", "distinctValues",
-  "valueCounts", "nanToNull", "last", "groupBy", "agg", "resample", "join", "leftJoin", "semiJoin", "antiJoin",
+  "col", "filter", "qualify", "select", "selectMatching", "drop", "dropMatching", "rename", "renameWith", "assign", "assignEach", "fillNull", "dropNull", "cast", "explode", "sortBy", "limit", "limitBy", "topN", "distinct", "distinctValues",
+  "valueCounts", "countBy", "nanToNull", "last", "groupBy", "agg", "withTotals", "pivot", "resample", "join", "leftJoin", "semiJoin", "antiJoin",
   "asofJoin", "union", "unionByName", "dedup", "latestBy", "pipe", "final", "tap", "untyped", "typed", "cached", "bind", "expect", "withRoles",
   "checkCausal", "sql", "insertInto", "toIR", "advise", "roles", "ledger", "info", "collect", "head", "show", "one", "maybeOne", "scalar", "exists", "count",
   "stream", "toArrow", "schema", "estimate", "explain", "values", "describe",
@@ -1921,12 +2409,14 @@ for (const name of ["collect", "head", "show", "one", "maybeOne", "scalar", "exi
     configurable: true,
   });
 }
-// What each verb and built terminal takes, as the contracts give it (`Shape` in takes.ts). `filter`, `select` with names, `drop`,
-// `sortBy` and `union` take many: their contracts have a rest parameter.
+// What each verb and built terminal takes, as the contracts give it (`Shape` in takes.ts). `filter`, `select`, `drop`,
+// `dropNull`, `sortBy`, `countBy`, `groupBy`, `union`, and `unionByName` take many: their contracts have a rest parameter.
 const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent cache retry params";
 strict(Fr.prototype, {
-  col: 1, dropMatching: 1, rename: 1, renameWith: 2, assign: 1, limit: "2 offset", limitBy: "2 by offset", distinct: 0, distinctValues: "2 search match ignoreCase dropNull",
-  valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on tz", groupBy: "2 dropNull", agg: 1,
+  col: 1, selectMatching: 1, dropMatching: 1, rename: 1, renameWith: 2, assign: 1, assignEach: 2, fillNull: 1, cast: 1,
+  limit: "2 offset", limitBy: "2 by offset", topN: "3 by ties", distinct: 0, distinctValues: "2 search match ignoreCase dropNull",
+  valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on tz", agg: 1, withTotals: 0,
+  pivot: "1 by on values agg total",
   resample: "2 on by tz label fill", join: "2 on how where suffix nullsEqual expect validate knownAt recordedAt",
   leftJoin: "2 on where suffix nullsEqual expect validate knownAt recordedAt",
   semiJoin: "2 on where nullsEqual expect validate",
