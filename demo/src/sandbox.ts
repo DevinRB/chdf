@@ -30,6 +30,7 @@ import type {
   QueryProgress,
   ResultColumn,
   ResultMeta,
+  SchemaSpec,
   SealedDirectEntry,
   SealedRouteEntry,
   SealedViewEntry,
@@ -1510,8 +1511,11 @@ export function evaluateOffline(
       table: (database: string, tableName: string) => offlineCatalog.table(database, tableName),
       frame: (plan: Parameters<Catalog["frame"]>[0]) => attachFrame(offlineCatalog.frame(plan) as unknown as Fr, CAPTURE_EXEC),
       annotate: (overlays: Parameters<Catalog["annotate"]>[0]) => offlineCatalog.annotate(overlays),
-      inline: (rows: Parameters<Connection["inline"]>[0], columns: Parameters<Connection["inline"]>[1]) =>
-        attachFrame(OFFLINE_INLINE_CONN.inline(rows, columns) as unknown as Fr, CAPTURE_EXEC),
+      inline: (rows: readonly object[], columns?: SchemaSpec) =>
+        attachFrame(
+          (columns === undefined ? OFFLINE_INLINE_CONN.inline(rows) : OFFLINE_INLINE_CONN.inline(rows as never, columns)) as unknown as Fr,
+          CAPTURE_EXEC,
+        ),
       attach: (frame: unknown) => {
         if (!(frame instanceof Fr)) fail("E-TYPE", "attach() takes a Frame.");
         return attachFrame(frame, CAPTURE_EXEC);
@@ -1945,8 +1949,11 @@ export async function executeLiveCode(
     const proxiedConn = Object.freeze({
       ...liveConn,
       db: proxiedDb,
-      inline: (rows: Parameters<Connection["inline"]>[0], columns: Parameters<Connection["inline"]>[1]) =>
-        attachFrame(liveConn.inline(rows, columns) as unknown as Fr, liveProxyExec),
+      inline: (rows: readonly object[], columns?: SchemaSpec) =>
+        attachFrame(
+          (columns === undefined ? liveConn.inline(rows) : liveConn.inline(rows as never, columns)) as unknown as Fr,
+          liveProxyExec,
+        ),
       attach: (frame: unknown) => {
         if (!(frame instanceof Fr)) fail("E-TYPE", "attach() takes a Frame.");
         return attachFrame(frame, liveProxyExec);
@@ -2320,8 +2327,8 @@ export function createDevToolsRepl(
     attach: (frame: AnyFrame) => attachFrame(frame as unknown as Fr, lazyExec) as unknown as AnyFrame,
     doctor: () => ctx.getLiveConnection().then((live) => live.doctor()),
     query: (q: Parameters<Connection["query"]>[0]) => ctx.getLiveConnection().then((live) => live.query(q)),
-    inline: (rows: Parameters<Connection["inline"]>[0], schema: Parameters<Connection["inline"]>[1]) =>
-      ctx.getLiveConnection().then((live) => live.inline(rows, schema)),
+    inline: (rows: readonly object[], schema?: SchemaSpec) =>
+      ctx.getLiveConnection().then((live) => (schema === undefined ? live.inline(rows) : live.inline(rows as never, schema))),
     view: (name: string, params?: Record<string, unknown>) =>
       ctx.getLiveConnection().then((live) => live.view(name, params as never)),
   });

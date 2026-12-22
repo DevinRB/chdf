@@ -29,6 +29,7 @@ compiles  aggFn
 compiles  sql
 compiles  catalog
 built     connect
+built     connectFromEnv
 compiles  tableRef
 built     migrateManifest (chdf/sealed)
 built     verifyManifest (chdf/sealed)
@@ -391,6 +392,8 @@ built     Frame.show
 built     Frame.one
 built     Frame.maybeOne
 built     Frame.scalar
+built     Frame.exists
+built     Frame.count
 built     Frame.stream
 built     Frame.toArrow
 built     Column.info
@@ -402,10 +405,19 @@ built     Column.get
 built     Column.toFloat64Array
 built     Column.toArray
 built     Table.numRows
+built     Table.isEmpty
 built     Table.columns
 built     Table.meta
 built     Table.col
 built     Table.rows
+built     Table.at
+built     Table.first
+built     Table.last
+built     Table.one
+built     Table.maybeOne
+built     Table.map
+built     Table.filter
+built     Table.toLocal
 built     Table.toObjects
 built     Table.toArrays
 built     Table.toMarkdown
@@ -505,6 +517,8 @@ built     LocalFrame.describe
 built     LocalFrame.one
 built     LocalFrame.maybeOne
 built     LocalFrame.scalar
+built     LocalFrame.exists
+built     LocalFrame.count
 built     LocalFrame.collect
 built     LocalFrame.toArrow
 built     SemanticTable.database

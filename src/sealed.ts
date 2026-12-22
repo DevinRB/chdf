@@ -125,7 +125,7 @@ export type {
 export type SealedEntry = SealedRouteEntry | SealedViewEntry | SealedDirectEntry;
 
 const TARGETS: readonly SealTarget[] = ["endpoints", "handlers", "views", "direct"];
-const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent cache retry";
+const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent cache retry params";
 const HASH_RE = /^[0-9a-f]{64}$/;
 const B64URL_RE = /^[A-Za-z0-9_-]+$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -1406,7 +1406,7 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
         const totalTimeoutMs =
           request.timeout !== undefined ? parseOptionalTimeoutMs(request.timeout) : defaultTotalTimeoutMs;
         const reqRetryOpts = resolveRetryOptions(request.retry, retryOpts);
-        const isTokenAuth = Boolean(options.auth && "token" in options.auth);
+        const isTokenAuth = Boolean(options.auth && "token" in options.auth && typeof options.auth.token === "function");
 
         const buildAttemptRequest = async (attemptQueryId: string, forceRefresh = false): Promise<{
           readonly url: string;
@@ -1826,6 +1826,9 @@ function scopeAuthPart(auth: SealedClientOptions["auth"]): string {
   if ("basic" in auth) {
     return `basic:${hashStringHex(`${auth.basic.user}\0${auth.basic.password}`)}`;
   }
+  if ("user" in auth) {
+    return `basic:${hashStringHex(`${auth.user}\0${auth.password}`)}`;
+  }
   if ("token" in auth) {
     return typeof auth.token === "string" ? `token:${hashStringHex(auth.token)}` : "token:dynamic";
   }
@@ -2039,12 +2042,21 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
       }
     };
 
+    const mergeExecParams = (
+      params?: Readonly<Record<string, BindValue>>,
+      execOptions?: ExecOptions,
+    ): Readonly<Record<string, BindValue>> | undefined => {
+      if (execOptions?.params === undefined) return params;
+      if (!isPlain(execOptions.params)) fail("E-TYPE", "options.params must be a plain object.");
+      return params === undefined ? execOptions.params : { ...params, ...execOptions.params };
+    };
+
     const execSealed = async (entry: SealedEntry, params?: Readonly<Record<string, BindValue>>, execOptions?: ExecOptions): Promise<Table> => {
       const budget = execOptions?.budget !== undefined ? validateBudget(execOptions.budget) : undefined;
       const cacheMode = validateCacheMode(execOptions?.cache);
       const retryOverride = execOptions?.retry;
       if (retryOverride !== undefined) resolveRetryOptions(retryOverride, { maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0 });
-      const sealedCall = bindSealedParams(entry, params);
+      const sealedCall = bindSealedParams(entry, mergeExecParams(params, execOptions));
       const customQueryId = validateQueryId(execOptions?.queryId);
       const queryId = customQueryId ?? nextQueryId();
       const validatedTraceparent = validateTraceparent(execOptions?.traceparent);
@@ -2237,7 +2249,7 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
         validateCacheMode(execOptions?.cache);
         const retryOverride = execOptions?.retry;
         if (retryOverride !== undefined) resolveRetryOptions(retryOverride, { maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0 });
-        const sealedCall = bindSealedParams(entry, params);
+        const sealedCall = bindSealedParams(entry, mergeExecParams(params, execOptions));
         const customQueryId = validateQueryId(execOptions?.queryId);
         const validatedTraceparent = validateTraceparent(execOptions?.traceparent);
         const validatedReqHeaders = execOptions?.headers !== undefined ? validateHeaders(execOptions.headers) : undefined;
@@ -2366,7 +2378,26 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
       },
     );
 
-    return Object.freeze({ manifest, queries, call, run, one, maybeOne, scalar, stream, options: optionsQuery, cache: cacheHandle }) as unknown as SealedClient<M>;
+    const clientObj: Record<PropertyKey, unknown> = {
+      manifest,
+      queries,
+      call,
+      run,
+      one,
+      maybeOne,
+      scalar,
+      stream,
+      options: optionsQuery,
+      cache: cacheHandle,
+    };
+    if (typeof Symbol !== "undefined" && "asyncDispose" in Symbol) {
+      clientObj[Symbol.asyncDispose] = async (): Promise<void> => {
+        cacheHandle.clear();
+        const maybeClose = (transport as { readonly close?: () => Promise<void> | void }).close;
+        if (typeof maybeClose === "function") await maybeClose.call(transport);
+      };
+    }
+    return Object.freeze(clientObj) as unknown as SealedClient<M>;
   },
 );
 

@@ -36,6 +36,12 @@
  *     type, stated roles and stated laws are plan nodes (§3.1).
  */
 
+declare global {
+  interface SymbolConstructor {
+    readonly asyncDispose: unique symbol;
+  }
+}
+
 // ============================================================================
 // 1. Classified strings and exact values
 // ============================================================================
@@ -491,6 +497,62 @@ export interface CatalogSnapshot {
   /** From `chdf pull --profile`. Absent in any snapshot meant for a public build unless allow-listed. */
   readonly observations?: readonly Observations[];
 }
+
+/**
+ * Structural shape accepted from raw JSON imports (`import snapshot from "./catalog.json"`)
+ * without `as unknown as CatalogSnapshot`; `catalog()` validates every field at runtime (`E-IR`, §4.1, L11, decision 0186).
+ */
+export interface CatalogSnapshotLike {
+  readonly snapshotVersion: string;
+  readonly serverVersion: string;
+  readonly pulledAt: string;
+  readonly catalogVersion: string;
+  readonly tables: readonly {
+    readonly database: string;
+    readonly table: string;
+    readonly engine: string;
+    readonly sortingKey: readonly string[];
+    readonly primaryKey: readonly string[];
+    readonly columns: readonly {
+      readonly name: string;
+      readonly position: number;
+      readonly typeText: string;
+      readonly dtype: { readonly kind: string };
+      readonly keys: {
+        readonly sorting: boolean;
+        readonly primary: boolean;
+        readonly partition: boolean;
+        readonly sampling: boolean;
+      };
+      readonly domain: object;
+    }[];
+    readonly constraints: readonly {
+      readonly name: string;
+      readonly kind: string;
+      readonly expression: string;
+      readonly recognised: boolean;
+    }[];
+    readonly roles: {
+      readonly inferred: object;
+      readonly annotated: object;
+    };
+  }[];
+  readonly dictionaries: readonly {
+    readonly database: string;
+    readonly name: string;
+    readonly keys: readonly (readonly string[])[];
+    readonly attributes: readonly (readonly string[])[];
+  }[];
+  readonly functions?: {
+    readonly scalar: readonly string[];
+    readonly aggregate: readonly string[];
+    readonly combinators: readonly string[];
+  };
+  readonly observations?: readonly object[];
+}
+
+/** Either a strongly typed `CatalogSnapshot` or a raw JSON-imported `CatalogSnapshotLike` validated at runtime (decision 0186). */
+export type CatalogSnapshotInput = CatalogSnapshot | CatalogSnapshotLike;
 
 /** What `system.functions` and `system.aggregate_function_combinators` list, each in name order. */
 export interface ServerFunctions {
@@ -1317,7 +1379,7 @@ export declare function canonicalize(plan: Plan): string;
 export declare function planHash(plan: Plan): string;
 
 /** Roles of a plan's output, by the propagation rules of §8.1. */
-export declare function rolesOf(plan: Plan, catalog: CatalogSnapshot): FrameRoles;
+export declare function rolesOf(plan: Plan, catalog: CatalogSnapshotInput): FrameRoles;
 
 // ============================================================================
 // 5. Static types of the builder
@@ -3508,6 +3570,17 @@ export interface ExecOptions {
   readonly cache?: "default" | "bypass" | "refresh" | false;
   /** Per-query retry override (`false` disables retries; `RetryOptions` overrides retry bounds/predicate). */
   readonly retry?: boolean | RetryOptions;
+  /** Optional parameter bindings applied for this execution without mutating the frame (S26, decision 0186). */
+  readonly params?: { readonly [param: string]: BindValue };
+}
+
+/** Options accepted by `Frame.sql()` for offline SQL compilation (L10, decision 0186). */
+export interface SqlOptions {
+  readonly codec?: Codec;
+  readonly now?: string;
+  readonly rewrites?: boolean;
+  /** Optional parameter bindings applied for this compilation without mutating the frame (L10, S26, decision 0186). */
+  readonly params?: { readonly [param: string]: BindValue };
 }
 
 export interface Estimate {
@@ -3713,7 +3786,7 @@ export interface AnyFrame {
   untyped(): Frame<DynamicSchema>;
   cached(ttl: FixedDurationInput, options?: { readonly quantize?: FixedDurationInput }): AnyFrame;
   bind(values: { readonly [param: string]: BindValue }): AnyFrame;
-  sql(options?: { readonly codec?: Codec; readonly now?: string; readonly rewrites?: boolean }): CompiledQuery;
+  sql(options?: SqlOptions): CompiledQuery;
   /** Compiles a pure, L8-parameterized `INSERT INTO <target> (<columns>) SELECT ...` query without executing writes (L10). */
   insertInto(target: InsertIntoTarget, options?: InsertIntoOptions): CompiledQuery;
   toIR(): Plan;
@@ -3731,6 +3804,8 @@ export interface AnyFrame {
   one(options?: ExecOptions): Promise<Readonly<Record<string, unknown>>>;
   maybeOne(options?: ExecOptions): Promise<Readonly<Record<string, unknown>> | undefined>;
   scalar(column?: string, options?: ExecOptions & { readonly strict?: boolean }): Promise<unknown>;
+  exists(options?: ExecOptions): Promise<boolean>;
+  count(options?: ExecOptions): Promise<bigint>;
   stream(options?: ExecOptions): AsyncIterableIterator<AnyTable>;
   toArrow(options?: ExecOptions): Promise<Uint8Array>;
 }
@@ -3954,7 +4029,7 @@ export interface Frame<S extends Schema = DynamicSchema> {
    * Pure (L10): it never reads the clock. Without `now`, relative times stay
    * unresolved. `rewrites: false` skips pass 2, for differential testing.
    */
-  sql(options?: { readonly codec?: Codec; readonly now?: string; readonly rewrites?: boolean }): CompiledQuery;
+  sql(options?: SqlOptions): CompiledQuery;
   /**
    * Pure (L10): compiles a parameterized `INSERT INTO <target> (<columns>) SELECT ...` statement without executing any write.
    * When `target` is a `TableRef`, validates column existence and type/nullability compatibility against its schema (`E-NAME`/`E-TYPE`).
@@ -3999,6 +4074,10 @@ export interface Frame<S extends Schema = DynamicSchema> {
   maybeOne(options?: ExecOptions): Promise<RowJs<S> | undefined>;
   /** The first value of one column, or NULL when there are no rows (or throws `E-LAW` when `strict: true` and row count !== 1). */
   scalar<K extends keyof S & string>(column?: K, options?: ExecOptions & { readonly strict?: boolean }): Promise<Js<S[K]["dtype"]> | null>;
+  /** Returns `true` iff the frame yields at least one row (`SELECT 1 ... LIMIT 1`, decision 0186). */
+  exists(options?: ExecOptions): Promise<boolean>;
+  /** Returns the exact row count of the frame as a `bigint` (`agg({ n: count() }).scalar()`, decision 0186). */
+  count(options?: ExecOptions): Promise<bigint>;
   stream(options?: ExecOptions): AsyncIterableIterator<Table<S>>;
   toArrow(options?: ExecOptions): Promise<Uint8Array>;
 }
@@ -4280,12 +4359,22 @@ export type RowJs<S extends Schema> = {
  */
 export interface AnyTable {
   readonly numRows: number;
+  /** `true` when `numRows === 0` (decision 0186). */
+  readonly isEmpty: boolean;
   /** The schema that arrived with the data. Authoritative (§6.2). */
   readonly columns: readonly ResultColumn[];
   readonly meta: ResultMeta;
   col(name: string): Column<ColType<ValidType, boolean>>;
   rows(): IterableIterator<Readonly<Record<string, unknown>>>;
   [Symbol.iterator](): IterableIterator<Readonly<Record<string, unknown>>>;
+  at(index: number): Readonly<Record<string, unknown>> | undefined;
+  first(): Readonly<Record<string, unknown>> | undefined;
+  last(): Readonly<Record<string, unknown>> | undefined;
+  one(): Readonly<Record<string, unknown>>;
+  maybeOne(): Readonly<Record<string, unknown>> | undefined;
+  map<U>(fn: (row: Readonly<Record<string, unknown>>, index: number) => U): U[];
+  filter(fn: (row: Readonly<Record<string, unknown>>, index: number) => boolean): Readonly<Record<string, unknown>>[];
+  toLocal(options?: LocalFrameOptions): LocalFrame<any>;
   toObjects(): Record<string, unknown>[];
   toArrays(): unknown[][];
   toMarkdown(options?: { readonly maxRows?: number }): string;
@@ -4297,12 +4386,30 @@ export interface AnyTable {
 /** An immutable columnar result. Equal under every codec (L4). */
 export interface Table<S extends Schema = DynamicSchema> {
   readonly numRows: number;
+  /** `true` when `numRows === 0` (decision 0186). */
+  readonly isEmpty: boolean;
   /** The schema that arrived with the data. Authoritative (§6.2). */
   readonly columns: readonly ResultColumn[];
   readonly meta: ResultMeta;
   col<K extends keyof S & string>(name: K): Column<S[K]>;
   rows(): IterableIterator<RowJs<S>>;
   [Symbol.iterator](): IterableIterator<RowJs<S>>;
+  /** Return the row at `index` (supports negative indices like `Array.prototype.at`), or `undefined` if out of bounds (decision 0186). */
+  at(index: number): RowJs<S> | undefined;
+  /** Return the first row, or `undefined` if empty (decision 0186). */
+  first(): RowJs<S> | undefined;
+  /** Return the last row, or `undefined` if empty (decision 0186). */
+  last(): RowJs<S> | undefined;
+  /** Return the single row; throws `ChdfError` (`E-LAW`) if the table has 0 rows or more than 1 row (decision 0186). */
+  one(): RowJs<S>;
+  /** Return the single row, or `undefined` if empty; throws `ChdfError` (`E-LAW`) if more than 1 row (decision 0186). */
+  maybeOne(): RowJs<S> | undefined;
+  /** Project every row through `fn(row, index)` into an array (decision 0186). */
+  map<U>(fn: (row: RowJs<S>, index: number) => U): U[];
+  /** Return rows matching `fn(row, index)` as an array (decision 0186). */
+  filter(fn: (row: RowJs<S>, index: number) => boolean): RowJs<S>[];
+  /** Wrap this table in a synchronous in-memory `LocalFrame<S>` (throws `E-CAPABILITY` in compiler-free `chdf/sealed`, decision 0186). */
+  toLocal<R extends Schema = S>(this: Table<R>, options?: LocalFrameOptions): LocalFrame<R>;
   /** Plain `{}` row objects suitable for charting/table libraries (`hasOwnProperty` works). */
   toObjects(): RowJs<S>[];
   /** Row-major array-of-arrays in `columns` order. */
@@ -4387,13 +4494,15 @@ export interface DoctorReport {
 
 export type Auth =
   | { readonly basic: { readonly user: string; readonly password: string } }
+  /** Shorthand for `{ basic: { user, password } }` sending an HTTP `Authorization: Basic` header (§9.2, decision 0186). */
+  | { readonly user: string; readonly password: string }
   | { readonly headers: { readonly user: string; readonly key: string } }
   /**
-   * Bearer token provider, only where the deployment accepts bearer tokens **[OPEN O-7]** (§9.2, §12.3).
-   * Invoked with `{ forceRefresh: true }` at most once per request after HTTP `401` (decision 0146);
+   * Static bearer token string or bearer token provider, only where the deployment accepts bearer tokens **[OPEN O-7]** (§9.2, §12.3, decision 0186).
+   * Function providers are invoked with `{ forceRefresh: true }` at most once per request after HTTP `401` (decision 0146);
    * providers SHOULD coalesce concurrent refreshes via single-flight deduplication.
    */
-  | { readonly token: (options?: { readonly forceRefresh?: boolean }) => string | Promise<string> };
+  | { readonly token: string | ((options?: { readonly forceRefresh?: boolean }) => string | Promise<string>) };
 
 /** A sealed query invoked by its hash: parameters only, no SQL (§12.2). An optional parameter that is omitted is left out of `params` (S26). */
 export interface SealedCall {
@@ -4552,13 +4661,13 @@ export interface CacheKey {
   readonly compilerVersion: string;
 }
 
-export interface ConnectOptions {
-  readonly url: string;
+/** Options for `connect(url, options?)`, shared by `ConnectOptions` and `ConnectFromEnvOptions` (decision 0186). */
+export interface ConnectUrlOptions {
   readonly auth?: Auth;
   /** The eager scope: tables here get their columns at connect (§4). */
   readonly databases?: readonly string[];
-  /** A `chdf pull` snapshot. Every table in it is eager, with no introspection request. */
-  readonly snapshot?: CatalogSnapshot;
+  /** A `chdf pull` snapshot (or raw JSON import). Every table in it is eager, with no introspection request. */
+  readonly snapshot?: CatalogSnapshotInput;
   readonly transport?: Transport;
   readonly budget?: QueryBudget;
   readonly cache?: {
@@ -4610,6 +4719,16 @@ export interface ConnectOptions {
   readonly paramsInBody?: boolean;
   /** Default ClickHouse database for direct HTTP requests and introspection (§9.2, L8, decision 0169). */
   readonly database?: string;
+}
+
+export interface ConnectOptions extends ConnectUrlOptions {
+  readonly url: string;
+}
+
+/** Options accepted by `connectFromEnv(options?)` (decision 0186). Explicit fields override `CHDF_*` environment variables. */
+export interface ConnectFromEnvOptions extends ConnectUrlOptions {
+  /** Override `CHDF_URL` environment variable when provided. */
+  readonly url?: string;
 }
 
 /** One table in `chdf.info()`. */
@@ -4699,9 +4818,33 @@ export interface Catalog<C extends CatalogTypes = DynamicCatalog> {
 
 /** The data model of a `chdf pull` snapshot, with no connection and no request (§4.1). */
 export declare function catalog<C extends CatalogTypes = DynamicCatalog>(
-  snapshot: CatalogSnapshot,
+  snapshot: CatalogSnapshotInput,
   options?: { readonly roles?: readonly RoleOverlay[] },
 ): Catalog<C>;
+
+/** Cell value accepted by `Connection.inline()` for a declared column type spec `TS` (decision 0186). */
+export type InlineInputOf<TS extends TypeSpec<ValidType, boolean>> =
+  TS extends TypeSpec<infer T, infer N>
+    ? ([Lit<T>] extends [never] ? unknown : Lit<T>) | (N extends true ? null | undefined : never)
+    : unknown;
+
+/** Row object shape accepted by `Connection.inline(rows, columns)` (nullable columns may be `null` or omitted, decision 0186). */
+export type InlineRowOf<Spec extends SchemaSpec> =
+  { readonly [K in keyof Spec as Spec[K] extends TypeSpec<ValidType, true> ? never : K]: InlineInputOf<Spec[K]> } &
+  { readonly [K in keyof Spec as Spec[K] extends TypeSpec<ValidType, true> ? K : never]?: InlineInputOf<Spec[K]> };
+
+type InferredInlineCol<V> =
+  [NonNullable<V>] extends [boolean] ? ColType<TBool, null extends V ? true : undefined extends V ? true : false> :
+  [NonNullable<V>] extends [bigint] ? ColType<TInt<64, true>, null extends V ? true : undefined extends V ? true : false> :
+  [NonNullable<V>] extends [string] ? ColType<TStr, null extends V ? true : undefined extends V ? true : false> :
+  [NonNullable<V>] extends [Date] ? ColType<TTime, null extends V ? true : undefined extends V ? true : false> :
+  ColType<TAny, boolean>;
+
+/** Schema inferred statically by 1-argument `Connection.inline(rows)` from JS row objects (decision 0186). */
+export type InferredInlineSchema<Row extends object> =
+  [Row] extends [never]
+    ? DynamicSchema
+    : { readonly [K in keyof Row & string]: InferredInlineCol<Row[K]> };
 
 export interface Connection<C extends CatalogTypes = DynamicCatalog> extends Catalog<C> {
   readonly capabilities: Capabilities;
@@ -4719,11 +4862,14 @@ export interface Connection<C extends CatalogTypes = DynamicCatalog> extends Cat
   ): Frame<S>;
   /** A whole statement as a frame source. Opaque (§5.5). */
   query<S extends Schema = DynamicSchema>(statement: RawFragment): Frame<S>;
-  /** A small client-side table, bound as parameters. */
+  /** A small client-side table, bound as parameters; cell values are checked against `columns`, or basic types are inferred when `columns` is omitted (decision 0186). */
   inline<Spec extends SchemaSpec>(
-    rows: readonly { readonly [K in keyof Spec]: unknown }[],
+    rows: readonly InlineRowOf<Spec>[],
     columns: Spec,
   ): Frame<SchemaOfSpec<Spec>>;
+  inline<Row extends object>(
+    rows: readonly Row[],
+  ): Frame<InferredInlineSchema<Row>>;
   /**
    * Reads the dimension columns of the named tables, one bounded request per
    * table, and returns a connection whose catalog includes what it found
@@ -4736,12 +4882,21 @@ export interface Connection<C extends CatalogTypes = DynamicCatalog> extends Cat
   /** Prints the capability table, the reason for each fallback, and the statement that would close it. */
   doctor(): DoctorReport;
   disconnect(): Promise<void>;
+  /** Async disposal (`await using conn = await connect(...)`), delegating to `disconnect()` (decision 0186). */
+  [Symbol.asyncDispose](): Promise<void>;
 }
 
 /** Any connection, whatever its catalog types: what a console or a helper library accepts. */
 export type AnyConnection = Connection<any>;
 
 export declare function connect<C extends CatalogTypes = DynamicCatalog>(options: ConnectOptions): Promise<Connection<C>>;
+export declare function connect<C extends CatalogTypes = DynamicCatalog>(url: string, options?: ConnectUrlOptions): Promise<Connection<C>>;
+
+/**
+ * Connect to ClickHouse reading `CHDF_URL` (required unless `options.url` is given),
+ * `CHDF_USER`, `CHDF_PASSWORD`, `CHDF_KEY`, `CHDF_TOKEN`, and `CHDF_DATABASE` from the runtime environment (L10, decision 0186).
+ */
+export declare function connectFromEnv<C extends CatalogTypes = DynamicCatalog>(options?: ConnectFromEnvOptions): Promise<Connection<C>>;
 
 /**
  * An offline frame (L10). With a column spec, lowerings that depend on types
@@ -5256,6 +5411,8 @@ export interface SealedClient<M extends SealedQueriesMap = DynamicSealedQueries>
     params: SealedOptionParams<M[K], P>,
     options?: ExecOptions,
   ): Promise<Table<SealedOptionRow<M[K], P>>>;
+  /** Async disposal (`await using client = createSealedClient(...)`), clearing cache and closing any closable transport (decision 0186). */
+  [Symbol.asyncDispose](): Promise<void>;
 }
 
 export interface SealOptions {
@@ -5263,7 +5420,7 @@ export interface SealOptions {
   readonly target?: SealTarget | readonly SealTarget[];
   /** Multiple deployment targets to compile in one pass (alternative to `target: [...]`; decision 0170). */
   readonly targets?: readonly SealTarget[];
-  readonly snapshot?: CatalogSnapshot;
+  readonly snapshot?: CatalogSnapshotInput;
   readonly catalog?: Catalog<any>;
   readonly parameterOptions?: ParameterOptions;
   readonly viewDatabase?: string;
@@ -5920,6 +6077,10 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   maybeOne(options?: LocalFrameOptions): RowJs<S> | undefined;
   /** The first value of one column, or `null` when empty (or throws `E-LAW` when `strict: true` and count !== 1) (L10, decision 0183). */
   scalar<K extends keyof S & string>(column?: K, options?: LocalFrameOptions & { readonly strict?: boolean }): Js<S[K]["dtype"]> | null;
+  /** Returns `true` iff the local frame yields at least one row (L10, decision 0186). */
+  exists(options?: LocalFrameOptions): boolean;
+  /** Returns the exact row count of the local frame as a `bigint` (L10, decision 0186). */
+  count(options?: LocalFrameOptions): bigint;
   collect(options?: LocalFrameOptions): Table<S>;
   /** Materialize this local frame and encode the resulting `Table` as ArrowStream IPC bytes (`E-CAPABILITY` if `@chdf/chdf/arrow` is not registered, decision 0183). */
   toArrow(options?: LocalFrameOptions): Uint8Array;

@@ -9,12 +9,15 @@ import type {
   Capabilities,
   Catalog,
   CatalogSnapshot,
+  CatalogSnapshotInput,
   ChDtype,
   Codec,
   ColumnSummary,
   CompiledQuery,
   Completeness,
+  ConnectFromEnvOptions,
   ConnectOptions,
+  ConnectUrlOptions,
   Connection,
   DescribeOptions,
   DoctorReport,
@@ -78,7 +81,7 @@ import {
   validateTraceparentHook,
   type CacheEntryTags,
 } from "./http-wire.ts";
-import { Ex, Placeholder, dictGetImpl, lit, row, type Node } from "./expr.ts";
+import { Ex, Placeholder, count as countImpl, dictGetImpl, lit, row, type Node } from "./expr.ts";
 import { INSPECT, formatEstimate, formatProfile, formatTablePreview, formatValueList } from "./format.ts";
 import { catalogSources } from "./info.ts";
 import { Fr, Table, UnopenedTable, attachFrame, boundFrame, cacheOf, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
@@ -89,7 +92,7 @@ import { BYTE_SIZE, IS_DETACHED, SLICE, WITH_META, unwrapDtype, type TableImpl }
 import { walkExpr } from "./rewrite.ts";
 import { decodeRowBinary, decodeRowBinaryRaw, parseDtype } from "./rowbinary.ts";
 import { quote as quoteIdent, userName, type Col, type Compiled, type CompiledCheck } from "./sql.ts";
-import { takes } from "./takes.ts";
+import { given, takes } from "./takes.ts";
 import {
   HTTP_SESSION_PARAMS,
   Scheduler,
@@ -103,7 +106,7 @@ import {
 } from "./transport.ts";
 import { t, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical } from "./value.ts";
-import { civilDate, instantWire, validateDatabaseName, validateHeaders } from "./wire.ts";
+import { civilDate, instantWire, validateBaseUrl, validateDatabaseName, validateHeaders } from "./wire.ts";
 
 const F = Object.freeze;
 /** Fresh random `query_id` per execution (#452); called only on Promise-returning paths (L10). */
@@ -132,8 +135,32 @@ const ESC: Readonly<Record<string, string>> = { "\\": "\\\\", "\t": "\\t", "\n":
 /** Escape a single ClickHouse SQL string literal inside a Tuple parameter value. */
 const tupleString = (s: string): string => `'${s.replace(/[\\\t\n\r\0\b\f']/g, (c) => ESC[c]!)}'`;
 
-/** Format one cell of an `inline` table row inside `Array(Tuple(...))` using strict canonical validation (L8, S23). */
-function formatInlineCell(value: unknown, rt: RType, colName: string): string {
+const INLINE_INT32_MIN = -2_147_483_648n;
+const INLINE_INT32_MAX = 2_147_483_647n;
+const INLINE_INT64_MIN = -(1n << 63n);
+const INLINE_INT64_MAX = (1n << 63n) - 1n;
+const INLINE_INT128_MIN = -(1n << 127n);
+const INLINE_INT128_MAX = (1n << 127n) - 1n;
+
+const isDecimalLike = (v: unknown): v is { readonly unscaled: bigint; readonly scale: number } =>
+  v !== null && typeof v === "object" && typeof (v as { unscaled?: unknown }).unscaled === "bigint" && typeof (v as { scale?: unknown }).scale === "number";
+
+const isDateLike = (v: unknown): v is { readonly days: number; toISOString(): string } =>
+  v !== null &&
+  typeof v === "object" &&
+  typeof (v as { days?: unknown }).days === "number" &&
+  typeof (v as { toISOString?: unknown }).toISOString === "function" &&
+  !("ticks" in v);
+
+const isInstantLike = (v: unknown): v is { readonly ticks: bigint; readonly precision: number; readonly tz?: string; toISOString(): string } =>
+  v !== null &&
+  typeof v === "object" &&
+  typeof (v as { ticks?: unknown }).ticks === "bigint" &&
+  typeof (v as { precision?: unknown }).precision === "number" &&
+  typeof (v as { toISOString?: unknown }).toISOString === "function";
+
+/** Format one cell of an `inline` / `loadTable` row inside `Array(Tuple(...))` using strict canonical validation (L8, S23). */
+export function formatInlineCell(value: unknown, rt: RType, colName: string): string {
   if (value === null || value === undefined) {
     if (!rt.nullable) fail("E-TYPE", `Inline column ${JSON.stringify(colName)} (${rt.text}) is not Nullable.`);
     return "NULL";
@@ -142,6 +169,27 @@ function formatInlineCell(value: unknown, rt: RType, colName: string): string {
     if (!Array.isArray(value)) fail("E-TYPE", `Inline column ${JSON.stringify(colName)} is ${rt.text}, expected an array.`);
     return `[${value.map((el) => formatInlineCell(el, rt.item ?? t.String.rt, colName)).join(",")}]`;
   }
+  if (rt.kind === "map") {
+    const mapEntries = value instanceof Map
+      ? [...value.entries()]
+      : (typeof value === "object" && !Array.isArray(value) ? Object.entries(value as Record<string, unknown>) : null);
+    if (!mapEntries) fail("E-TYPE", `Inline column ${JSON.stringify(colName)} is ${rt.text}, expected a Map or record.`);
+    const kRt = rt.key ?? t.String.rt;
+    const vRt = rt.item ?? t.String.rt;
+    return `{${mapEntries.map(([k, v]) => `${formatInlineCell(k, kRt, colName)}:${formatInlineCell(v, vRt, colName)}`).join(",")}}`;
+  }
+  if (rt.kind === "float" && typeof value === "number" && !Number.isFinite(value)) {
+    return Number.isNaN(value) ? "nan" : value > 0 ? "inf" : "-inf";
+  }
+  if (rt.kind === "decimal" && isDecimalLike(value)) {
+    value = String(value);
+  } else if (rt.kind === "date" && isDateLike(value)) {
+    value = value.toISOString();
+  } else if (rt.kind === "time" && isInstantLike(value)) {
+    value = value.toISOString();
+  } else if (rt.kind === "string" && value instanceof Uint8Array) {
+    value = new TextDecoder().decode(value);
+  }
   const canon = canonical(value, rt, `inline column ${JSON.stringify(colName)}`);
   if (canon === null) return "NULL";
   if (typeof canon !== "string") return `[${canon.map((el) => (el === null ? "NULL" : String(el))).join(",")}]`;
@@ -149,6 +197,148 @@ function formatInlineCell(value: unknown, rt: RType, colName: string): string {
   if (rt.kind === "time") return tupleString(instantWire(BigInt(canon), rt.precision ?? 0));
   if (rt.kind === "date") return tupleString(civilDate(BigInt(canon)).text);
   return tupleString(canon);
+}
+
+function inferInlineColSpec(values: readonly unknown[], colName: string, what: string): TypeSpecImpl {
+  let hasNull = false;
+  let nonNull = 0;
+  let allBool = true;
+  let allInt = true;
+  let anyBigInt = false;
+  let allFloat = true;
+  let allString = true;
+  let allDate = true;
+  let allTime = true;
+  let allDecimal = true;
+  let allArray = true;
+  let minInt: bigint | undefined;
+  let maxInt: bigint | undefined;
+  let decScale: number | undefined;
+  let maxPrec = 0;
+  const arrElems: unknown[] = [];
+
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (v === null || v === undefined) {
+      hasNull = true;
+      continue;
+    }
+    nonNull++;
+    if (Array.isArray(v)) {
+      allBool = allInt = allFloat = allString = allDate = allTime = allDecimal = false;
+      for (const el of v) arrElems.push(el);
+      continue;
+    }
+    allArray = false;
+    if (typeof v === "boolean") {
+      allInt = allFloat = allString = allDate = allTime = allDecimal = false;
+    } else if (typeof v === "bigint") {
+      allBool = allString = allDate = allTime = allDecimal = false;
+      anyBigInt = true;
+      if (minInt === undefined || v < minInt) minInt = v;
+      if (maxInt === undefined || v > maxInt) maxInt = v;
+      if (v < -9_007_199_254_740_991n || v > 9_007_199_254_740_991n) allFloat = false;
+    } else if (typeof v === "number") {
+      allBool = allString = allDate = allTime = allDecimal = false;
+      if (Number.isInteger(v) && Number.isSafeInteger(v)) {
+        const bi = BigInt(v);
+        if (minInt === undefined || bi < minInt) minInt = bi;
+        if (maxInt === undefined || bi > maxInt) maxInt = bi;
+      } else {
+        allInt = false;
+      }
+    } else if (typeof v === "string") {
+      allBool = allInt = allFloat = allDate = allTime = allDecimal = false;
+    } else if (v instanceof Date) {
+      allBool = allInt = allFloat = allString = allDate = allDecimal = false;
+      if (3 > maxPrec) maxPrec = 3;
+    } else if (isDateLike(v)) {
+      allBool = allInt = allFloat = allString = allTime = allDecimal = false;
+    } else if (isInstantLike(v)) {
+      allBool = allInt = allFloat = allString = allDate = allDecimal = false;
+      if (v.precision > maxPrec) maxPrec = v.precision;
+    } else if (isDecimalLike(v)) {
+      allBool = allInt = allFloat = allString = allDate = allTime = false;
+      if (decScale === undefined) decScale = v.scale;
+      else if (decScale !== v.scale) allDecimal = false;
+    } else {
+      allBool = allInt = allFloat = allString = allDate = allTime = allDecimal = false;
+    }
+  }
+
+  let base: TypeSpecImpl;
+  if (nonNull === 0) {
+    return t.Nullable(t.String);
+  } else if (allArray) {
+    if (hasNull) {
+      fail("E-TYPE", `${what}: ClickHouse forbids Nullable(Array(...)) for column ${JSON.stringify(colName)}.`, {
+        suggestion: "Pass explicit column types or replace null array cells with [].",
+      });
+    }
+    const itemSpec = arrElems.length === 0 ? t.String : inferInlineColSpec(arrElems, colName, what);
+    return t.Array(itemSpec);
+  } else if (allBool) {
+    base = t.Bool;
+  } else if (allInt && minInt !== undefined && maxInt !== undefined) {
+    if (!anyBigInt && minInt >= INLINE_INT32_MIN && maxInt <= INLINE_INT32_MAX) base = t.Int32;
+    else if (minInt >= INLINE_INT64_MIN && maxInt <= INLINE_INT64_MAX) base = t.Int64;
+    else if (minInt >= INLINE_INT128_MIN && maxInt <= INLINE_INT128_MAX) base = t.Int128;
+    else fail("E-TYPE", `${what}: integer values in column ${JSON.stringify(colName)} exceed Int128 range; pass explicit columns.`);
+  } else if (allFloat) {
+    base = t.Float64;
+  } else if (allString) {
+    base = t.String;
+  } else if (allDate) {
+    base = t.Date32;
+  } else if (allTime) {
+    base = t.DateTime64(Math.min(9, Math.max(0, maxPrec)) as 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9, "UTC");
+  } else if (allDecimal && decScale !== undefined) {
+    base = t.Decimal(38, decScale);
+  } else {
+    fail("E-TYPE", `${what}: cannot infer a single ClickHouse type for column ${JSON.stringify(colName)} from mixed or unsupported JS values.`, {
+      suggestion: "Pass an explicit column schema using t.* specs.",
+    });
+  }
+  return hasNull ? t.Nullable(base) : base;
+}
+
+/** Infer `TypeSpecImpl` columns from JS row objects for 1-arg `Connection.inline(rows)` and `LocalConnection.loadTable()` (decision 0186). */
+export function inferInlineSpecs(rows: readonly unknown[], what = "inline()"): Record<string, TypeSpecImpl> {
+  if (!Array.isArray(rows)) fail("E-TYPE", `${what} takes an array of row objects.`);
+  if (rows.length === 0) {
+    fail("E-TYPE", `${what} requires a non-empty row array when columns are omitted.`, {
+      suggestion: `Pass an explicit column schema, e.g. ${what === "inline()" ? "conn.inline([], { id: t.Int32 })" : "conn.loadTable(name, [], { columns: { id: t.Int32 } })"}.`,
+    });
+  }
+  const colNames: string[] = [];
+  const seen = new Set<string>();
+  const objects: Record<string, unknown>[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (r === null || typeof r !== "object" || Array.isArray(r)) {
+      fail("E-TYPE", `${what} row ${i} must be an object.`);
+    }
+    const rec = r as Record<string, unknown>;
+    objects.push(rec);
+    for (const k of Object.keys(rec)) {
+      if (!seen.has(k)) {
+        seen.add(k);
+        colNames.push(userName(k, "A column"));
+      }
+    }
+  }
+  if (colNames.length === 0) {
+    fail("E-TYPE", `${what} requires at least one column.`);
+  }
+  const specs: Record<string, TypeSpecImpl> = Object.create(null) as Record<string, TypeSpecImpl>;
+  for (const name of colNames) {
+    specs[name] = inferInlineColSpec(objects.map((rowObj) => rowObj[name]), name, what);
+  }
+  return specs;
+}
+
+function bindExecParams(frame: Fr, execOptions?: ExecOptions): Fr {
+  return execOptions?.params === undefined ? frame : frame.bind(execOptions.params as Record<string, unknown>);
 }
 
 /** Infer a literal Node for one argument of `connection.view(name, args)`. */
@@ -430,7 +620,7 @@ const isTooManyRows = (err: unknown): boolean =>
     err.server?.code === 396 ||
     /TOO_MANY_ROWS/i.test(err.message));
 
-async function introspectSnapshot(
+export async function introspectSnapshot(
   transport: Transport,
   capabilities: Capabilities,
   databases?: readonly string[],
@@ -1245,6 +1435,7 @@ export function buildConnection(
     smallHint = false,
   ): Promise<ResultTable> {
     checkConnected();
+    frame = bindExecParams(frame, execOptions);
     const maxRows = execOptions?.maxRows !== undefined ? nonNeg(execOptions.maxRows, "maxRows must be a non-negative integer") : undefined;
     const budget = mergeBudget(execOptions?.budget);
     const cacheMode = validateCacheMode(execOptions?.cache);
@@ -1557,6 +1748,7 @@ export function buildConnection(
     execOptions?: ExecOptions & { readonly strict?: boolean },
   ): Promise<unknown> {
     checkConnected();
+    frame = bindExecParams(frame, execOptions);
     if (column !== undefined && typeof column !== "string") {
       fail("E-TYPE", `scalar() takes a column name string, not ${typeof column}.`);
     }
@@ -1580,7 +1772,7 @@ export function buildConnection(
     const customQueryId = validateQueryId(execOptions?.queryId);
     const compiled = compileForExec(frame.limit(strictMode ? 2 : 1), "row_binary", nowClock());
     const preflightOpts: ExecOptions | undefined = execOptions || resolvedTp !== undefined
-      ? { ...(execOptions ?? {}), queryId: undefined, ...(resolvedTp !== undefined ? { traceparent: resolvedTp } : {}) }
+      ? { ...(execOptions ?? {}), params: undefined, queryId: undefined, ...(resolvedTp !== undefined ? { traceparent: resolvedTp } : {}) }
       : undefined;
     await runPreflightGuard(frame, compiled, budget, preflightOpts);
     const execQuery: CompiledQuery = { ...compiled, settings: buildSettings(compiled, budget, false, undefined, false, execOptions?.settings) } as unknown as CompiledQuery;
@@ -1616,8 +1808,55 @@ export function buildConnection(
     return value;
   }
 
+  async function executeExists(frame: Fr, execOptions?: ExecOptions): Promise<boolean> {
+    checkConnected();
+    const bound = bindExecParams(frame, execOptions);
+    const budget = mergeBudget(execOptions?.budget);
+    const resolvedTp = resolveExecTraceparent(execOptions);
+    const reqExtras = transportExtras(execOptions, resolvedTp);
+    const customQueryId = validateQueryId(execOptions?.queryId);
+    const compiled = compileForExec(bound, "row_binary", nowClock());
+    const preflightOpts: ExecOptions | undefined = execOptions || resolvedTp !== undefined
+      ? { ...(execOptions ?? {}), params: undefined, queryId: undefined, ...(resolvedTp !== undefined ? { traceparent: resolvedTp } : {}) }
+      : undefined;
+    await runPreflightGuard(bound, compiled, budget, preflightOpts);
+    const settings = buildSettings(compiled, budget, false, undefined, false, execOptions?.settings);
+    const execQuery = wrappedCompiledQuery(compiled, "SELECT 1 AS `_chdf_exists` FROM (", ") AS `_chdf_e` LIMIT 1", settings);
+    const { value } = await scheduler.run(
+      async (signal) => {
+        const queryId = customQueryId ?? makeQueryId();
+        const tracker = startTracked(queryId, compiled.planHash, "collect", "none");
+        try {
+          await runChecks(transport, compiled.checks, signal, checkTrackHooks(queryId, compiled.planHash, reqExtras));
+          const { response, bytes } = await execAndRead(queryId, execQuery, true, bound, signal, reqExtras, budget, tracker);
+          const wireInfo = responseMeta.get(response);
+          const decStart = nowTimer();
+          const raw = decodeRowBinaryRaw(bytes);
+          tracker.decodeMs = Math.max(0, Math.round(nowTimer() - decStart));
+          verifyRowCount(response, raw.rows);
+          enforceDecodedRows(raw.rows, budget.maxResultRows);
+          finishTracked(tracker, wireInfo, bytes.byteLength, raw.rows, "none");
+          return raw.rows > 0;
+        } catch (err) {
+          throw failTracked(tracker, err);
+        }
+      },
+      { slot: execOptions?.slot, signal: execOptions?.signal },
+    );
+    return value;
+  }
+
+  async function executeCount(frame: Fr, execOptions?: ExecOptions): Promise<bigint> {
+    checkConnected();
+    const bound = bindExecParams(frame, execOptions);
+    const restOpts = execOptions?.params === undefined ? execOptions : { ...execOptions, params: undefined };
+    const val = await executeScalar(bound.agg({ n: countImpl() }), "n", restOpts);
+    return BigInt((val as bigint | number | null) ?? 0n);
+  }
+
   function executeStream(frame: Fr, execOptions?: ExecOptions): AsyncIterableIterator<ResultTable> {
     checkConnected();
+    frame = bindExecParams(frame, execOptions);
     const budget = mergeBudget(execOptions?.budget);
     const resolvedTp = resolveExecTraceparent(execOptions);
     const reqExtras = transportExtras(execOptions, resolvedTp);
@@ -1760,6 +1999,7 @@ export function buildConnection(
 
   async function executeSchema(frame: Fr, execOptions?: ExecOptions, silent = false): Promise<readonly ResultColumn[]> {
     checkConnected();
+    frame = bindExecParams(frame, execOptions);
     const cacheMode = validateCacheMode(execOptions?.cache);
     const reqExtras = transportExtras(execOptions);
     const customQueryId = validateQueryId(execOptions?.queryId);
@@ -1877,12 +2117,14 @@ export function buildConnection(
 
   async function executeEstimate(frame: Fr, execOptions?: ExecOptions): Promise<Estimate> {
     checkConnected();
+    frame = bindExecParams(frame, execOptions);
     const compiled = compileForExec(frame, "row_binary", nowClock());
     return executeEstimateCompiled(frame, compiled, execOptions);
   }
 
   async function executeExplain(frame: Fr, execOptions?: ExecOptions & { readonly indexes?: boolean }): Promise<string> {
     checkConnected();
+    frame = bindExecParams(frame, execOptions);
     const reqExtras = transportExtras(execOptions);
     const customQueryId = validateQueryId(execOptions?.queryId);
     const compiled = compileForExec(frame, "row_binary", nowClock());
@@ -2052,11 +2294,14 @@ export function buildConnection(
     const field = frame.info().fields.find((f) => f.name === column);
     const labels = field?.domain.labels;
     const baseQuery = (counts ? base.valueCounts(column, { ...searchOpts, order }) : base.distinctValues(column, searchOpts)).limit(limit + 1);
-    const queryFrame = labels
-      ? baseQuery.assign((r: Readonly<Record<string, unknown>>) => ({
-          label: dictGetImpl(labels.dictionary, labels.attribute, r["value"]!, { orNull: true }),
-        }))
-      : baseQuery;
+    const queryFrame = bindExecParams(
+      labels
+        ? baseQuery.assign((r: Readonly<Record<string, unknown>>) => ({
+            label: dictGetImpl(labels.dictionary, labels.attribute, r["value"]!, { orNull: true }),
+          }))
+        : baseQuery,
+      opts,
+    );
 
     const codec = activeCodec();
     const nowIso = nowClock();
@@ -2072,7 +2317,7 @@ export function buildConnection(
       { operation: "values", planHash: compiled.planHash, tags: entryTags, ...(customQueryId ? { queryId: customQueryId } : {}) },
       async (signal) => {
         if (!isBounded) {
-          await runPreflightGuard(queryFrame, compiled, budget, { ...opts, queryId: undefined, ...(resolvedTp !== undefined ? { traceparent: resolvedTp } : {}) });
+          await runPreflightGuard(queryFrame, compiled, budget, { ...opts, params: undefined, queryId: undefined, ...(resolvedTp !== undefined ? { traceparent: resolvedTp } : {}) });
         }
         const queryId = customQueryId ?? makeQueryId();
         const tracker = startTracked(queryId, compiled.planHash, "values", "none");
@@ -2118,6 +2363,7 @@ export function buildConnection(
   async function executeDescribe(frame: Fr, rawOptions?: DescribeOptions<Record<string, never>> & ExecOptions): Promise<Profile> {
     checkConnected();
     const opts = rawOptions ?? {};
+    frame = bindExecParams(frame, opts);
     const top = opts.top === undefined ? 5 : nonNeg(opts.top, "describe({ top }) must be a non-negative integer");
     const exact = optBool(opts.exact, false, "describe({ exact })");
     const scan = optScan(opts.scan, "describe");
@@ -2125,7 +2371,7 @@ export function buildConnection(
 
     const allCols: readonly ResultColumn[] = frame.cols.length > 0
       ? frame.cols.map((c) => { const typeText = c.rt.nullable ? `Nullable(${c.rt.text})` : c.rt.text; return { name: c.name, typeText, dtype: parseDtype(typeText) }; })
-      : await executeSchema(frame, { ...opts, queryId: undefined, ...(resolvedTp !== undefined ? { traceparent: resolvedTp } : {}) }, true);
+      : await executeSchema(frame, { ...opts, params: undefined, queryId: undefined, ...(resolvedTp !== undefined ? { traceparent: resolvedTp } : {}) }, true);
 
     let targetCols = allCols;
     if (opts.columns !== undefined) {
@@ -2175,7 +2421,7 @@ export function buildConnection(
       { operation: "describe", planHash: compiled.planHash, tags: entryTags, ...(customQueryId ? { queryId: customQueryId } : {}) },
       async (signal) => {
         if (!isBounded) {
-          await runPreflightGuard(base, compiled, budget, { ...opts, queryId: undefined, ...(resolvedTp !== undefined ? { traceparent: resolvedTp } : {}) });
+          await runPreflightGuard(base, compiled, budget, { ...opts, params: undefined, queryId: undefined, ...(resolvedTp !== undefined ? { traceparent: resolvedTp } : {}) });
         }
         const queryId = customQueryId ?? makeQueryId();
         const tracker = startTracked(queryId, compiled.planHash, "describe", "none");
@@ -2249,6 +2495,8 @@ export function buildConnection(
         case "one": return executeOne(frame, a0 as ExecOptions | undefined);
         case "maybeOne": return executeMaybeOne(frame, a0 as ExecOptions | undefined);
         case "scalar": return executeScalar(frame, a0, a1 as (ExecOptions & { readonly strict?: boolean }) | undefined);
+        case "exists": return executeExists(frame, a0 as ExecOptions | undefined);
+        case "count": return executeCount(frame, a0 as ExecOptions | undefined);
         case "stream": return executeStream(frame, a0 as ExecOptions | undefined);
         case "schema": return executeSchema(frame, a0 as ExecOptions | undefined);
         case "estimate": return executeEstimate(frame, a0 as ExecOptions | undefined);
@@ -2260,21 +2508,22 @@ export function buildConnection(
           const arrow = getArrowCodec();
           if (!arrow) notYet("Frame.toArrow()", 'Import "@chdf/chdf/arrow" to enable ArrowStream encoding and decoding.');
           const execOptions = a0 as ExecOptions | undefined, budget = mergeBudget(execOptions?.budget), codec = activeCodec();
+          const bound = bindExecParams(frame, execOptions);
           const resolvedTp = resolveExecTraceparent(execOptions);
           const reqExtras = transportExtras(execOptions, resolvedTp);
           const customQueryId = validateQueryId(execOptions?.queryId);
-          const compiled = compileForExec(frame, codec, nowClock());
+          const compiled = compileForExec(bound, codec, nowClock());
           const execQuery: CompiledQuery = { ...compiled, settings: buildSettings(compiled, budget, false, undefined, false, execOptions?.settings) } as unknown as CompiledQuery;
           const preflightOpts = execOptions || resolvedTp !== undefined
-            ? { ...(execOptions ?? {}), queryId: undefined, ...(resolvedTp !== undefined ? { traceparent: resolvedTp } : {}) }
+            ? { ...(execOptions ?? {}), params: undefined, queryId: undefined, ...(resolvedTp !== undefined ? { traceparent: resolvedTp } : {}) }
             : undefined;
-          return runPreflightGuard(frame, compiled, budget, preflightOpts).then(() =>
+          return runPreflightGuard(bound, compiled, budget, preflightOpts).then(() =>
             scheduler.run(async (signal) => {
               const queryId = customQueryId ?? makeQueryId();
               const tracker = startTracked(queryId, compiled.planHash, "exec", "none");
               try {
                 await runChecks(transport, compiled.checks, signal, checkTrackHooks(queryId, compiled.planHash, reqExtras));
-                const { response, bytes } = await execAndRead(queryId, execQuery, codec === "row_binary", frame, signal, reqExtras, budget, tracker);
+                const { response, bytes } = await execAndRead(queryId, execQuery, codec === "row_binary", bound, signal, reqExtras, budget, tracker);
                 const wireInfo = responseMeta.get(response);
                 if (response.codec !== "row_binary" && response.codec !== "json_compact") {
                   const bad = arrow.checkFraming(bytes);
@@ -2283,7 +2532,7 @@ export function buildConnection(
                   return bytes;
                 }
                 const decStart = nowTimer();
-                const tbl = decodeRowBinary(bytes, makeMetaShared(queryId, frame, compiled, wireInfo), undefined, budget.maxResultRows);
+                const tbl = decodeRowBinary(bytes, makeMetaShared(queryId, bound, compiled, wireInfo), undefined, budget.maxResultRows);
                 const encodedArrow = arrow.encode(tbl);
                 tracker.decodeMs = Math.max(0, Math.round(nowTimer() - decStart));
                 verifyRowCount(response, tbl.numRows);
@@ -2548,10 +2797,16 @@ export function buildConnection(
         return sourceFrame({ kind: "rawQuery", parts: statement.node.parts }, [], new Map(), exec, resolvedDicts);
       }),
 
-      inline: takes("inline", 2, (rows: unknown, columns: unknown) => {
+      inline: takes("inline", 2, (rows: unknown, columns?: unknown) => {
         if (!Array.isArray(rows)) fail("E-TYPE", "inline() takes an array of row objects.");
-        if (columns === null || typeof columns !== "object" || Array.isArray(columns)) fail("E-TYPE", "inline() takes a column spec record.");
-        const colEntries = Object.entries(columns as Record<string, TypeSpecImpl>);
+        let colSpecs: Record<string, TypeSpecImpl>;
+        if (columns === undefined) {
+          colSpecs = inferInlineSpecs(rows, "inline()");
+        } else {
+          if (columns === null || typeof columns !== "object" || Array.isArray(columns)) fail("E-TYPE", "inline() takes a column spec record.");
+          colSpecs = columns as Record<string, TypeSpecImpl>;
+        }
+        const colEntries = Object.entries(colSpecs);
         if (!colEntries.length) fail("E-TYPE", "inline() requires at least one column.");
         const cols: Col[] = [];
         const colPairs: (readonly [string, string])[] = [];
@@ -2577,7 +2832,7 @@ export function buildConnection(
         );
       }),
 
-      observe: takes("observe", "2 signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent cache retry columns", async (rawTables: unknown, rawOptions?: ExecOptions & { readonly columns?: readonly string[] }): Promise<Connection> => {
+      observe: takes("observe", "2 signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent cache retry params columns", async (rawTables: unknown, rawOptions?: ExecOptions & { readonly columns?: readonly string[] }): Promise<Connection> => {
         checkConnected();
         if (!Array.isArray(rawTables)) fail("E-TYPE", "observe() takes an array of { database, table } entries.");
         const targets: TableName[] = rawTables.map((entry, idx) => {
@@ -2621,6 +2876,11 @@ export function buildConnection(
       }),
     };
 
+    if (typeof Symbol !== "undefined" && "asyncDispose" in Symbol) {
+      Object.defineProperty(conn, Symbol.asyncDispose, {
+        value: (): Promise<void> => (conn["disconnect"] as () => Promise<void>)(),
+      });
+    }
     Object.defineProperty(conn, INSPECT, {
       value: () =>
         `Connection(ClickHouse ${capabilities.serverVersion} · ${curSnapshot.tables.length} table${curSnapshot.tables.length === 1 ? "" : "s"} · ${capabilities.codec}${disconnected ? " · disconnected" : ""})`,
@@ -2640,12 +2900,29 @@ export function connectionSnapshot(conn: Connection): CatalogSnapshot | undefine
   return connSnapshots.get(conn);
 }
 
+export const CONNECT_URL_OPTS =
+  "auth databases database snapshot transport budget cache roles observe concurrency idleTimeout retry headerTimeout timeout logComment headers settings fetch onEvent traceparent arrowCompression paramsInBody";
+const CONNECT_URL_OPT_KEYS = CONNECT_URL_OPTS.split(" ");
+
 /** Connect to a ClickHouse server, probe its capabilities, and return a `Connection` (§4.1, §9.1). */
-export function connectImpl(options: unknown): Promise<Connection> {
-  if (options === null || typeof options !== "object" || Array.isArray(options)) {
-    fail("E-TYPE", "connect() takes an options record with { url }.");
+export function connectImpl(urlOrOptions: unknown, maybeOptions?: unknown): Promise<Connection> {
+  let opts: ConnectOptions;
+  if (typeof urlOrOptions === "string") {
+    const rest = maybeOptions === undefined ? {} : (given(maybeOptions, "connect", ...CONNECT_URL_OPT_KEYS) as ConnectUrlOptions);
+    opts = { ...rest, url: urlOrOptions };
+  } else {
+    if (maybeOptions !== undefined) {
+      fail("E-TYPE", "connect() takes either (url, options?) or ({ url, ... }).");
+    }
+    if (urlOrOptions === null || typeof urlOrOptions !== "object" || Array.isArray(urlOrOptions)) {
+      fail("E-TYPE", "connect() takes a URL string or an options record with { url }.");
+    }
+    given(urlOrOptions, "connect", "url", ...CONNECT_URL_OPT_KEYS);
+    opts = urlOrOptions as ConnectOptions;
   }
-  const opts = options as ConnectOptions;
+  if (typeof opts.url === "string" && /^https?:/i.test(opts.url)) {
+    validateBaseUrl(opts.url);
+  }
   if (opts.observe !== undefined && opts.observe !== "explicit" && opts.observe !== "auto") {
     fail("E-TYPE", `connect({ observe }) must be "explicit" or "auto", not ${String(opts.observe)}.`);
   }
@@ -2733,10 +3010,11 @@ export function connectImpl(options: unknown): Promise<Connection> {
     const seqIntrospect =
       (isHttp && validatedSettings?.["session_id"] !== undefined) ||
       (opts.concurrency !== undefined && opts.concurrency <= 1);
-    const snapshot =
-      opts.snapshot ??
+    const snapshot = (
+      (opts.snapshot as CatalogSnapshotInput | undefined) ??
       probed.catalog ??
-      (await introspectSnapshot(transport, probed.capabilities, introspectDbs, undefined, true, seqIntrospect));
+      (await introspectSnapshot(transport, probed.capabilities, introspectDbs, undefined, true, seqIntrospect))
+    ) as CatalogSnapshot;
     const nowOpt = (opts as { readonly now?: () => string }).now;
     let conn = buildConnection(snapshot, probed.capabilities, transport, {
       ...(typeof nowOpt === "function" ? { now: nowOpt } : {}),
@@ -2774,6 +3052,58 @@ export function connectImpl(options: unknown): Promise<Connection> {
     }
     return conn;
   })();
+}
+
+function readAmbientEnv(name: string): string | undefined {
+  const g = globalThis as {
+    readonly process?: { readonly env?: Readonly<Record<string, string | undefined>> };
+    readonly Deno?: { readonly env?: { readonly get?: (key: string) => string | undefined } };
+  };
+  let raw: string | undefined;
+  if (g.process && typeof g.process === "object" && g.process.env && typeof g.process.env === "object") {
+    raw = g.process.env[name];
+  } else if (g.Deno?.env && typeof g.Deno.env.get === "function") {
+    raw = g.Deno.env.get(name);
+  }
+  return typeof raw === "string" ? raw : undefined;
+}
+
+/**
+ * Connect using `CHDF_*` environment variables (`CHDF_URL`, `CHDF_USER`, `CHDF_PASSWORD`,
+ * `CHDF_KEY`, `CHDF_TOKEN`, `CHDF_DATABASE`) with optional overrides (decision 0186).
+ * Async (L10) and runtime-neutral (zero `node:*` imports).
+ */
+export async function connectFromEnvImpl(options?: unknown): Promise<Connection> {
+  const opts = (options === undefined ? {} : given(options, "connectFromEnv", "url", ...CONNECT_URL_OPT_KEYS)) as ConnectFromEnvOptions;
+  const envUrl = readAmbientEnv("CHDF_URL")?.trim();
+  const url = opts.url !== undefined ? opts.url : envUrl && envUrl.length > 0 ? envUrl : undefined;
+  if (url === undefined || (typeof url === "string" && url.trim().length === 0)) {
+    fail("E-TYPE", "connectFromEnv() requires CHDF_URL or options.url.", {
+      suggestion: 'Set CHDF_URL (e.g. CHDF_URL="http://localhost:8123") or pass { url }.',
+    });
+  }
+  let auth: Auth | undefined = opts.auth;
+  if (auth === undefined) {
+    const envToken = readAmbientEnv("CHDF_TOKEN");
+    const envKey = readAmbientEnv("CHDF_KEY");
+    const envUser = readAmbientEnv("CHDF_USER");
+    const envPassword = readAmbientEnv("CHDF_PASSWORD");
+    if (envToken && envToken.length > 0) {
+      auth = { token: envToken };
+    } else if (envKey && envKey.length > 0) {
+      auth = { headers: { user: envUser && envUser.length > 0 ? envUser : "default", key: envKey } };
+    } else if ((envUser && envUser.length > 0) || (envPassword && envPassword.length > 0)) {
+      auth = { user: envUser && envUser.length > 0 ? envUser : "default", password: envPassword ?? "" };
+    }
+  }
+  const envDatabase = readAmbientEnv("CHDF_DATABASE")?.trim();
+  const database = opts.database !== undefined ? opts.database : envDatabase && envDatabase.length > 0 ? envDatabase : undefined;
+  return connectImpl({
+    ...opts,
+    url,
+    ...(auth !== undefined ? { auth } : {}),
+    ...(database !== undefined ? { database } : {}),
+  });
 }
 
 /** @internal Synchronous mock connection factory for coverage/builder probes (zero I/O, L10). */

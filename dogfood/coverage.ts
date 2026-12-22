@@ -128,7 +128,7 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
 };
 
 /** What the caller supplies, so there is nothing of ours to probe. */
-const supplied = new Set(["AnyFrame", "AnyTable", "Transport", "FixtureLab", "FilterJoinOptions", "LeftJoinOptions", "JoinOptions", "LocalFilterJoinOptions", "LocalLeftJoinOptions", "LocalJoinOptions", "AsofOptions", "ExecOptions", "ConnectOptions", "RetryOptions", "SealedHandlerOptions"]);
+const supplied = new Set(["AnyFrame", "AnyTable", "Transport", "FixtureLab", "FilterJoinOptions", "LeftJoinOptions", "JoinOptions", "LocalFilterJoinOptions", "LocalLeftJoinOptions", "LocalJoinOptions", "AsofOptions", "ExecOptions", "ConnectOptions", "ConnectUrlOptions", "ConnectFromEnvOptions", "RetryOptions", "SealedHandlerOptions"]);
 /**
  * Values that belong to another entry point of the package (spec §3.2, decision 0097).
  * One that is built is probed in its own module and listed under its entry point,
@@ -227,6 +227,8 @@ const TERMINALS = new Set([
   "Frame.one",
   "Frame.maybeOne",
   "Frame.scalar",
+  "Frame.exists",
+  "Frame.count",
   "Frame.stream",
   "Frame.toArrow",
   "Frame.schema",
@@ -296,7 +298,7 @@ export function coverage(): Coverage {
     const group =
       name === "toLocal"
         ? "Local frames"
-        : name === "catalog" || name === "connect" || MODEL_EXPORTS.has(name)
+        : name === "catalog" || name === "connect" || name === "connectFromEnv" || MODEL_EXPORTS.has(name)
           ? "Catalog and connection"
           : "Types and constructors";
     const value = lib[name];

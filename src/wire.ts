@@ -176,14 +176,26 @@ export async function authHeaders(auth?: Auth, forceRefresh = false): Promise<Re
       const user = checkAuthStr(auth.basic.user, "auth.basic.user");
       const password = checkAuthStr(auth.basic.password, "auth.basic.password");
       headers["authorization"] = `Basic ${base64Utf8(`${user}:${password}`)}`;
+    } else if ("user" in auth) {
+      const user = checkAuthStr(auth.user, "auth.user");
+      const password = checkAuthStr(auth.password, "auth.password");
+      headers["authorization"] = `Basic ${base64Utf8(`${user}:${password}`)}`;
     } else if ("headers" in auth) {
       headers["x-clickhouse-user"] = checkAuthStr(auth.headers.user, "auth.headers.user");
       headers["x-clickhouse-key"] = checkAuthStr(auth.headers.key, "auth.headers.key");
     } else if ("token" in auth) {
-      const rawTok = forceRefresh ? await auth.token({ forceRefresh: true }) : await auth.token();
-      const tok = checkAuthStr(rawTok, "auth.token()");
-      if (!tok) fail("E-TYPE", "auth.token() must return a non-empty string.");
-      headers["authorization"] = `Bearer ${tok}`;
+      if (typeof auth.token === "string") {
+        const tok = checkAuthStr(auth.token, "auth.token");
+        if (!tok) fail("E-TYPE", "auth.token must be a non-empty string.");
+        headers["authorization"] = `Bearer ${tok}`;
+      } else if (typeof auth.token === "function") {
+        const rawTok = forceRefresh ? await auth.token({ forceRefresh: true }) : await auth.token();
+        const tok = checkAuthStr(rawTok, "auth.token()");
+        if (!tok) fail("E-TYPE", "auth.token() must return a non-empty string.");
+        headers["authorization"] = `Bearer ${tok}`;
+      } else {
+        fail("E-TYPE", "auth.token must be a string or a function returning a string.");
+      }
     }
   }
   return headers;

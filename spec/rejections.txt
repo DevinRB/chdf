@@ -60,7 +60,7 @@ TS2322  dimension column must exist on the frame
 TS2741  a label source names a dictionary and one of its attributes
 TS2322  invalid guardMode
 TS2322  a table is named by database and table
-TS2322  the modes are "explicit" and "auto"
+TS2769  the modes are "explicit" and "auto"
 TS2345  union needs the same schema
 TS2555  select needs at least one name
 TS2555  a law names at least one column
@@ -191,3 +191,4 @@ TS2345  law.between requires at least one of min or max
 TS2353  LocalFrame.semiJoin does not accept suffix
 TS2345  LocalFrame.antiJoin rejects differing nominal entity-ID brands
 TS2345  LocalFrame.col rejects unknown column name
+TS2322  Connection.inline rejects wrong cell value type for declared column spec

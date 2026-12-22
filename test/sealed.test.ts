@@ -4218,7 +4218,108 @@ void checkTypes;
   }
 });
 
+test("L8, L10 [fixture]: SealedClient[Symbol.asyncDispose](), inline execOptions.params, static token & concise user/password auth, and compiler-free Table.toLocal() E-CAPABILITY isolation (#575, decision 0186)", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const tbl = tableRef("shop", "orders", { id: t.UInt32, tenant: t.String });
+  const q = tbl.filter((r) => r.tenant.eq(param("tenant"))).select("id").cached("60s");
+  const sealed = seal({ q }, { target: "endpoints" });
 
+  // Encode 1-row RowBinaryWithNamesAndTypes (id: UInt32 = 99)
+  const enc = new TextEncoder();
+  const strBytes = (s: string) => {
+    const b = enc.encode(s);
+    return [b.length, ...b];
+  };
+  const rb = new Uint8Array([1, ...strBytes("id"), ...strBytes("UInt32"), 99, 0, 0, 0]);
+
+  let closed = false;
+  let execCount = 0;
+  const mockTransport = {
+    kind: "endpoint" as const,
+    probe: async () => { throw new Error("unused"); },
+    execute: async (req: { readonly query: unknown }) => {
+      execCount++;
+      const call = req.query as { readonly params: readonly { readonly name: string; readonly value: unknown }[] };
+      assert.equal(call.params.find((p) => p.name === "tenant")?.value, "acme");
+      async function* batches() { yield rb; }
+      return Object.freeze({ codec: "row_binary" as const, batches: batches() });
+    },
+    close: async () => { closed = true; },
+  };
+
+  const client = createSealedClient(sealed.manifest, { transport: mockTransport });
+  // Inline execOptions.params works on run() and stream()
+  const r1 = await client.run("q", undefined, { params: { tenant: "acme" } });
+  assert.equal(r1.one().id, 99);
+  assert.equal(client.cache.stats().entries, 1);
+
+  const streamedIds: number[] = [];
+  for await (const b of client.stream("q", undefined, { params: { tenant: "acme" } })) {
+    streamedIds.push(b.first()!.id as number);
+  }
+  assert.deepEqual(streamedIds, [99]);
+  assert.equal(execCount, 2);
+
+  // Symbol.asyncDispose clears cache AND closes transport
+  await client[Symbol.asyncDispose]();
+  assert.equal(closed, true);
+  assert.equal(client.cache.stats().entries, 0);
+
+  // Static token & concise { user, password } auth work on createSealedClient
+  let authHeader: string | undefined;
+  let unauthAttempts = 0;
+  const tokClient = createSealedClient(sealed.manifest, {
+    url: "https://sealed-tok.example.invalid",
+    auth: { token: "sealed-static-jwt" },
+    retry: false,
+    fetch: (async (_input: unknown, init?: RequestInit) => {
+      authHeader = (init?.headers as Record<string, string>)["authorization"];
+      unauthAttempts++;
+      return new Response("unauthorized", { status: 401 });
+    }) as typeof globalThis.fetch,
+  });
+  await assert.rejects(() => tokClient.run("q", { tenant: "acme" }), (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER");
+  assert.equal(authHeader, "Bearer sealed-static-jwt");
+  assert.equal(unauthAttempts, 1, "static bearer token must not retry 401 on SealedClient");
+
+  let basicHeader: string | undefined;
+  const basicClient = createSealedClient(sealed.manifest, {
+    url: "https://sealed-basic.example.invalid",
+    auth: { user: "u1", password: "p1" },
+    retry: false,
+    fetch: (async (_input: unknown, init?: RequestInit) => {
+      basicHeader = (init?.headers as Record<string, string>)["authorization"];
+      return new Response(rb, { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+  const basicRes = await basicClient.run("q", { tenant: "acme" });
+  assert.equal(basicRes.one().id, 99);
+  assert.equal(basicHeader, `Basic ${Buffer.from("u1:p1", "utf8").toString("base64")}`);
+
+  // Isolated subprocess loading ONLY src/sealed.ts: Table.toLocal() must throw E-CAPABILITY (local.ts never pulled into sealed!)
+  const probeScript = `
+    import { createSealedClient } from "./src/sealed.ts";
+    const manifest = ${JSON.stringify(sealed.manifest)};
+    const rb = new Uint8Array(${JSON.stringify([...rb])});
+    const client = createSealedClient(manifest, {
+      url: "https://iso.example.invalid",
+      fetch: async () => new Response(rb, { status: 200 }),
+      retry: false,
+    });
+    const tbl = await client.run("q", { tenant: "acme" });
+    const row = tbl.one();
+    let errCode = "none";
+    try { tbl.toLocal(); } catch (e) { errCode = e?.code ?? "unknown"; }
+    console.log(JSON.stringify({ id: row.id, isEmpty: tbl.isEmpty, errCode }));
+  `;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", probeScript], {
+    cwd: new URL("../", import.meta.url),
+    encoding: "utf8",
+  });
+  assert.equal(child.status, 0, child.stderr);
+  const parsed = JSON.parse(child.stdout.trim()) as { id: number; isEmpty: boolean; errCode: string };
+  assert.deepEqual(parsed, { id: 99, isEmpty: false, errCode: "E-CAPABILITY" });
+});
 
 
 

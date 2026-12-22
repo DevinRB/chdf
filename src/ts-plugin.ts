@@ -262,7 +262,7 @@ const FRAME_VERB_METHODS = new Set([
   "distinctValues", "valueCounts", "limitBy", "latestBy", "expect", "withRoles", "window", "union", "unionByName", "dedup",
   "tap", "pipe", "roll", "cum", "over", "limit", "nanToNull", "fillNull",
   "final", "explode", "last", "bind", "cached", "untyped", "typed", "insertInto",
-  "summarize", "rollup", "values", "scalar", "describe", "head", "show", "collect",
+  "summarize", "rollup", "values", "scalar", "exists", "count", "describe", "head", "show", "collect",
 ]);
 
 // Semantic token encodings matching TypeScript classifier2020 (`((typeIdx + 1) << 8) | modifierSet`)

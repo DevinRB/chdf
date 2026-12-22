@@ -16,16 +16,20 @@ import type {
   DynamicSchema,
   ExecOptions,
   Frame,
+  InferredInlineSchema,
+  InlineRowOf,
   RoleOverlay,
   Schema,
   SchemaOfSpec,
   SchemaSpec,
+  Table as ResultTable,
   TableName,
   Transport,
   TransportRequest,
   TransportResponse,
 } from "../spec/contracts.ts";
-import { connectImpl } from "./connect.ts";
+import { specOf } from "./catalog.ts";
+import { buildConnection, connectImpl, inferInlineSpecs, introspectSnapshot } from "./connect.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { PROBE_SQL, buildCapabilities } from "./probe.ts";
 import {
@@ -37,9 +41,12 @@ import {
   type S3VirtualColumnsSpec,
   type SqliteSourceOptions,
 } from "./sources.ts";
-import { takes } from "./takes.ts";
+import { userName } from "./sql.ts";
+import { given, takes } from "./takes.ts";
 import { HTTP_SESSION_PARAMS, mapServerErrorLocation, parseServerException, responseMeta, validateUserSettings } from "./transport.ts";
-import { paramText as wireParamText, validateDatabaseName, wireParams } from "./wire.ts";
+import { t, type RType, type TypeSpecImpl } from "./types.ts";
+import { canonical } from "./value.ts";
+import { civilDate, instantWire, paramText as wireParamText, validateDatabaseName, wireParams } from "./wire.ts";
 
 export interface ChdbStreamChunkLike {
   raw(): Uint8Array;
@@ -102,6 +109,8 @@ export interface ChdbTransport extends Transport {
   exec(statement: string, params?: Readonly<Record<string, unknown>>): Promise<void>;
   /** Release the underlying session if owned exclusively by this transport. */
   close(): Promise<void>;
+  /** Async disposal (`await using tr = createChdbTransport(...)`), delegating to `close()` (decision 0186). */
+  [Symbol.asyncDispose](): Promise<void>;
 }
 
 const ARROW_EOS_BYTES = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
@@ -126,12 +135,26 @@ function stripTrailingArrowEos(chunk: Uint8Array): Uint8Array {
   return chunk;
 }
 
-function normalizeExecValue(value: unknown): unknown {
+/** Structural match for `chdb`'s `TupleParam` serializer (`constructor.name === "TupleParam"`). */
+class TupleParam {
+  readonly values: readonly unknown[];
+  constructor(values: readonly unknown[]) {
+    this.values = values;
+  }
+}
+
+function normalizeExecValue(value: unknown, nested = false): unknown {
   if (value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
     return value;
   }
-  if (typeof value === "bigint") return value.toString();
-  if (Array.isArray(value)) return value.map((item) => normalizeExecValue(item));
+  if (typeof value === "bigint") return nested ? value : value.toString();
+  if (Array.isArray(value)) return value.map((item) => normalizeExecValue(item, true));
+  if (value instanceof TupleParam) return new TupleParam(value.values.map((item) => normalizeExecValue(item, true)));
+  if (value instanceof Map) {
+    const out = new Map<unknown, unknown>();
+    for (const [k, v] of value.entries()) out.set(normalizeExecValue(k, true), normalizeExecValue(v, true));
+    return out;
+  }
   if (typeof value === "object") return wireParamText(value as never);
   fail("E-TYPE", `Unsupported exec() parameter value of type ${typeof value}.`);
 }
@@ -161,6 +184,15 @@ export interface ConnectLocalOptions extends Omit<ConnectOptions, "url" | "trans
   readonly chdbModule?: ChdbModuleLike;
 }
 
+export interface LoadTableOptions<Spec extends SchemaSpec | undefined = undefined> {
+  /** Target ClickHouse database (defaults to the session's current database). */
+  readonly database?: string;
+  /** Drop any existing table of the same name before creating it (defaults to `true`). */
+  readonly replace?: boolean;
+  /** Explicit column schema when loading JS row objects (required for an empty row array). */
+  readonly columns?: Spec;
+}
+
 export type LocalConnection<C extends CatalogTypes = DynamicCatalog> = {
   annotate(overlays: readonly RoleOverlay[]): LocalConnection<C>;
   observe(
@@ -182,6 +214,26 @@ export type LocalConnection<C extends CatalogTypes = DynamicCatalog> = {
   /** Open a local SQLite table as an attached `Frame` via `@chdf/chdf/sources`. */
   sqlite<S extends Schema = DynamicSchema>(path: string, table: string, options?: SqliteSourceOptions<undefined>): Promise<Frame<S>>;
   sqlite<Spec extends SchemaSpec>(path: string, table: string, options: SqliteSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  /** Re-introspect the embedded catalog so `conn.db`, `conn.catalogVersion`, and `conn.info()` reflect newly created or dropped tables (decision 0186). */
+  refresh(): Promise<void>;
+  /** Create (or replace) a `Memory` table in embedded `chdb` from a `Table` or JS row objects, refresh `conn.db`, and return its `Frame` (decision 0186). */
+  loadTable<S extends Schema>(
+    name: string,
+    table: ResultTable<S>,
+    options?: Omit<LoadTableOptions<undefined>, "columns">,
+  ): Promise<Frame<S>>;
+  loadTable<Spec extends SchemaSpec>(
+    name: string,
+    rows: readonly InlineRowOf<Spec>[],
+    options: LoadTableOptions<Spec> & { readonly columns: Spec },
+  ): Promise<Frame<SchemaOfSpec<Spec>>>;
+  loadTable<Row extends object>(
+    name: string,
+    rows: readonly Row[],
+    options?: Omit<LoadTableOptions<undefined>, "columns">,
+  ): Promise<Frame<InferredInlineSchema<Row>>>;
+  /** Async disposal (`await using conn = await connectLocal(...)`), delegating to `disconnect()` (decision 0186). */
+  [Symbol.asyncDispose](): Promise<void>;
 } & Connection<C>;
 
 /** HTTP-only settings that do not exist on embedded `chdb` sessions. */
@@ -198,6 +250,7 @@ const HTTP_ONLY_SETTINGS = new Set([
 
 const SETTING_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const quoteChdbIdent = (name: string): string => `\`${name.replace(/`/g, "``")}\``;
+const LOAD_TABLE_BATCH_SIZE = 1000;
 
 function formatSettingLiteral(value: string): string {
   if (/^-?\d+(?:\.\d+)?$/.test(value)) return value;
@@ -307,7 +360,7 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
     try {
       if (!initialized) {
         if (isolateMemory && baseDatabase === undefined) {
-          const isolatedDb = `_chdf_mem_${++activeMemSeq}`;
+          const isolatedDb = `chdf_mem_${++activeMemSeq}`;
           session.query(`CREATE DATABASE IF NOT EXISTS ${quoteChdbIdent(isolatedDb)} ENGINE = Atomic`, "Null");
           session.query(`USE ${quoteChdbIdent(isolatedDb)}`, "Null");
           memDb = isolatedDb;
@@ -372,7 +425,42 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
       }
     });
 
-  return Object.freeze({
+  const closeFn = async (): Promise<void> => {
+    if (closePromise) return closePromise;
+    closePromise = (async () => {
+      closed = true;
+      await chain;
+      const sess = ownedSession;
+      const dbToDrop = memDb;
+      const hadRef = countedMemRef;
+      ownedSession = undefined;
+      memDb = undefined;
+      countedMemRef = false;
+      if (sess) {
+        if (dbToDrop) {
+          try { sess.query(`DROP DATABASE IF EXISTS ${quoteChdbIdent(dbToDrop)}`, "Null"); } catch { /* ignore */ }
+        }
+        try {
+          if (typeof sess.close === "function") sess.close();
+          else sess.cleanup?.();
+        } catch { /* ignore */ }
+      }
+      if (hadRef) {
+        activeMemRefs = Math.max(0, activeMemRefs - 1);
+        if (activeMemRefs === 0 && activeMemDir) {
+          const dirToClean = activeMemDir;
+          activeMemDir = undefined;
+          try {
+            const { rmSync } = await import("node:fs");
+            rmSync(dirToClean, { recursive: true, force: true });
+          } catch { /* ignore */ }
+        }
+      }
+    })();
+    return closePromise;
+  };
+
+  const transportObj: Record<PropertyKey, unknown> = {
     kind: "direct" as const,
 
     async probe(signal?: AbortSignal): Promise<{ readonly capabilities: ReturnType<typeof buildCapabilities>; readonly catalog?: CatalogSnapshot }> {
@@ -551,52 +639,150 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
       });
     },
 
-    async close(): Promise<void> {
-      if (closePromise) return closePromise;
-      closePromise = (async () => {
-        closed = true;
-        await chain;
-        const sess = ownedSession;
-        const dbToDrop = memDb;
-        const hadRef = countedMemRef;
-        ownedSession = undefined;
-        memDb = undefined;
-        countedMemRef = false;
-        if (sess) {
-          if (dbToDrop) {
-            try { sess.query(`DROP DATABASE IF EXISTS ${quoteChdbIdent(dbToDrop)}`, "Null"); } catch { /* ignore */ }
-          }
-          try {
-            if (typeof sess.close === "function") sess.close();
-            else sess.cleanup?.();
-          } catch { /* ignore */ }
-        }
-        if (hadRef) {
-          activeMemRefs = Math.max(0, activeMemRefs - 1);
-          if (activeMemRefs === 0 && activeMemDir) {
-            const dirToClean = activeMemDir;
-            activeMemDir = undefined;
-            try {
-              const { rmSync } = await import("node:fs");
-              rmSync(dirToClean, { recursive: true, force: true });
-            } catch { /* ignore */ }
-          }
-        }
-      })();
-      return closePromise;
-    },
-  });
+    close: closeFn,
+  };
+  if (typeof Symbol !== "undefined" && "asyncDispose" in Symbol) {
+    transportObj[Symbol.asyncDispose] = closeFn;
+  }
+  return Object.freeze(transportObj) as unknown as ChdbTransport;
+}
+
+const isDecimalVal = (v: unknown): v is { readonly unscaled: bigint; readonly scale: number } =>
+  v !== null && typeof v === "object" && typeof (v as { unscaled?: unknown }).unscaled === "bigint" && typeof (v as { scale?: unknown }).scale === "number";
+
+const isDateVal = (v: unknown): v is { readonly days: number; toISOString(): string } =>
+  v !== null &&
+  typeof v === "object" &&
+  typeof (v as { days?: unknown }).days === "number" &&
+  typeof (v as { toISOString?: unknown }).toISOString === "function" &&
+  !("ticks" in v);
+
+const isInstantVal = (v: unknown): v is { readonly ticks: bigint; readonly precision: number; toISOString(): string } =>
+  v !== null &&
+  typeof v === "object" &&
+  typeof (v as { ticks?: unknown }).ticks === "bigint" &&
+  typeof (v as { precision?: unknown }).precision === "number" &&
+  typeof (v as { toISOString?: unknown }).toISOString === "function";
+
+/** Parameter wire type for `loadTable()` columnar binding (Decimal/Float pass as String then CAST for exact precision and NaN/Infinity). */
+function loadParamType(rt: RType): string {
+  const wrap = (inner: string): string => (rt.nullable ? `Nullable(${inner})` : inner);
+  if (rt.kind === "decimal" || rt.kind === "float") {
+    return wrap("String");
+  }
+  if (rt.kind === "array") {
+    return `Array(${loadParamType(rt.item ?? t.String.rt)})`;
+  }
+  if (rt.kind === "map") {
+    return `Map(${loadParamType(rt.key ?? t.String.rt)}, ${loadParamType(rt.item ?? t.String.rt)})`;
+  }
+  if (rt.kind === "tuple") {
+    return `Tuple(${(rt.elements ?? []).map((el: RType) => loadParamType(el)).join(", ")})`;
+  }
+  return wrap(rt.text);
+}
+
+/** Validate and convert one `loadTable()` cell into a native `chdb` parameter value (L8, exact types, zero double-escaping). */
+function bindLoadCell(value: unknown, rt: RType, colName: string): unknown {
+  if (value === null || value === undefined) {
+    if (!rt.nullable) fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} (${rt.text}) is not Nullable.`);
+    return null;
+  }
+  if (rt.kind === "array") {
+    if (!Array.isArray(value)) fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} is ${rt.text}, expected an array.`);
+    const itemRt = rt.item ?? t.String.rt;
+    return value.map((el) => bindLoadCell(el, itemRt, colName));
+  }
+  if (rt.kind === "map") {
+    const entries =
+      value instanceof Map
+        ? [...value.entries()]
+        : typeof value === "object" && !Array.isArray(value)
+          ? Object.entries(value as Record<string, unknown>)
+          : null;
+    if (!entries) fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} is ${rt.text}, expected a Map or record.`);
+    const kRt = rt.key ?? t.String.rt;
+    const vRt = rt.item ?? t.String.rt;
+    const out = new Map<unknown, unknown>();
+    for (const [k, v] of entries) out.set(bindLoadCell(k, kRt, colName), bindLoadCell(v, vRt, colName));
+    return out;
+  }
+  if (rt.kind === "tuple") {
+    const items = rt.elements ?? [];
+    if (!Array.isArray(value) || value.length !== items.length) {
+      fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} is ${rt.text}, expected a ${items.length}-element tuple.`);
+    }
+    const tup = value as readonly unknown[];
+    return new TupleParam(items.map((elRt: RType, i: number) => bindLoadCell(tup[i], elRt, colName)));
+  }
+  if (rt.kind === "float" && typeof value === "number" && !Number.isFinite(value)) {
+    return Number.isNaN(value) ? "nan" : value > 0 ? "inf" : "-inf";
+  }
+  if (rt.kind === "decimal" && isDecimalVal(value)) {
+    value = String(value);
+  } else if (rt.kind === "date" && isDateVal(value)) {
+    value = value.toISOString();
+  } else if (rt.kind === "time" && isInstantVal(value)) {
+    value = value.toISOString();
+  } else if (rt.kind === "string" && value instanceof Uint8Array) {
+    value = new TextDecoder().decode(value);
+  }
+  const canon = canonical(value, rt, `loadTable() column ${JSON.stringify(colName)}`);
+  if (canon === null) return null;
+  if (typeof canon !== "string") return canon;
+  if (rt.kind === "int") return BigInt(canon);
+  if (rt.kind === "bool") return canon === "true";
+  if (rt.kind === "decimal" || rt.kind === "float") return canon;
+  if (rt.kind === "date") return civilDate(BigInt(canon)).text;
+  if (rt.kind === "time") return instantWire(BigInt(canon), rt.precision ?? 0);
+  return canon;
+}
+
+function isResultTableLike(v: unknown): v is ResultTable<Schema> {
+  return (
+    v !== null &&
+    typeof v === "object" &&
+    !Array.isArray(v) &&
+    typeof (v as ResultTable).col === "function" &&
+    Array.isArray((v as ResultTable).columns) &&
+    typeof (v as ResultTable).numRows === "number"
+  );
 }
 
 /**
  * Connect to an embedded in-process ClickHouse engine (`chdb`) with zero server setup.
+ * Accepts either a path string shorthand (`connectLocal("./warehouse.chdb", options?)`) or an options record (`connectLocal({ path?, ... })`).
  * Pair with `@chdf/chdf/sources` (`file()`, `sqlite()`, `url()`, `s3()`, `postgres()`, `mysql()`, `iceberg()`, `deltaLake()`)
  * for instant local analytics and federated joins.
  */
 export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
-  options: ConnectLocalOptions = {},
+  path: string,
+  options?: Omit<ConnectLocalOptions, "path">,
+): Promise<LocalConnection<C>>;
+export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
+  options?: ConnectLocalOptions,
+): Promise<LocalConnection<C>>;
+export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
+  pathOrOptions?: string | ConnectLocalOptions,
+  maybeOptions?: Omit<ConnectLocalOptions, "path">,
 ): Promise<LocalConnection<C>> {
+  let options: ConnectLocalOptions;
+  if (typeof pathOrOptions === "string") {
+    if (maybeOptions !== undefined && (maybeOptions === null || typeof maybeOptions !== "object" || Array.isArray(maybeOptions))) {
+      fail("E-TYPE", "connectLocal(path, options?) expects an options object as the second argument.");
+    }
+    options = { ...(maybeOptions ?? {}), path: pathOrOptions };
+  } else {
+    if (maybeOptions !== undefined) {
+      fail("E-TYPE", "connectLocal() takes either (path, options?) or ({ path?, ... }).");
+    }
+    if (pathOrOptions !== undefined && (pathOrOptions === null || typeof pathOrOptions !== "object" || Array.isArray(pathOrOptions))) {
+      fail("E-TYPE", "connectLocal() takes a path string or an options record.");
+    }
+    options = pathOrOptions ?? {};
+  }
   const { path, settings, chdbModule, ...connectRest } = options;
+  const endpointUrl = path && path !== ":memory:" ? `chdb://${encodeURIComponent(path)}` : "chdb://memory";
   const transport = createChdbTransport({
     ...(path !== undefined ? { path } : {}),
     ...(settings !== undefined ? { settings } : {}),
@@ -606,7 +792,7 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
   let baseConn: Connection<C>;
   try {
     baseConn = (await connectImpl({
-      url: path && path !== ":memory:" ? `chdb://${encodeURIComponent(path)}` : "chdb://memory",
+      url: endpointUrl,
       transport,
       ...connectRest,
     })) as unknown as Connection<C>;
@@ -615,46 +801,236 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
     throw err;
   }
 
+  const introspectDbs = connectRest.databases ?? (connectRest.database !== undefined ? [connectRest.database] : undefined);
+  const rebuildBaseOpts = {
+    ...(connectRest.concurrency !== undefined ? { concurrency: connectRest.concurrency } : {}),
+    ...(connectRest.databases ? { databases: connectRest.databases } : {}),
+    ...(connectRest.database !== undefined ? { database: connectRest.database } : {}),
+    ...(connectRest.budget ? { budget: connectRest.budget } : {}),
+    ...(connectRest.cache !== undefined && typeof connectRest.cache === "object" ? { cache: connectRest.cache } : {}),
+    endpoint: endpointUrl,
+    ...(connectRest.observe ? { observe: connectRest.observe } : {}),
+    ...(connectRest.headerTimeout ? { headerTimeout: connectRest.headerTimeout } : {}),
+    ...(connectRest.timeout ? { timeout: connectRest.timeout } : {}),
+    ...(connectRest.logComment ? { logComment: connectRest.logComment } : {}),
+    ...(connectRest.headers ? { headers: connectRest.headers } : {}),
+    ...(settings ? { settings } : {}),
+    ...(connectRest.onEvent ? { onEvent: connectRest.onEvent } : {}),
+    ...(connectRest.traceparent !== undefined ? { traceparent: connectRest.traceparent } : {}),
+  };
+
   let disconnected = false;
   const execStmt = takes("exec", 2, async (statement: unknown, params?: unknown) => {
     if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
     await transport.exec(statement as string, params as Readonly<Record<string, unknown>> | undefined);
   });
 
-  const wrapLocal = (conn: Connection<C>): LocalConnection<C> => {
-    const connAny = conn as unknown as AnyConnection;
-    const out = {
-      ...conn,
+  const wrapLocal = (initialConn: Connection<C>, activeRoles?: readonly RoleOverlay[]): LocalConnection<C> => {
+    let currentConn = initialConn;
+
+    const refreshFn = takes("refresh", 0, async (): Promise<void> => {
+      if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+      const nextSnap = await introspectSnapshot(transport, currentConn.capabilities, introspectDbs, undefined, true, true);
+      currentConn.cache.clear();
+      currentConn = buildConnection(nextSnap, currentConn.capabilities, transport, {
+        ...rebuildBaseOpts,
+        ...(activeRoles ? { roles: activeRoles } : {}),
+      }) as unknown as Connection<C>;
+    });
+
+    const loadTableFn = takes("loadTable", "3 database replace columns", async (
+      rawName: unknown,
+      tableOrRows: unknown,
+      rawOptions?: unknown,
+    ): Promise<Frame<Schema>> => {
+      if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+      const tblName = userName(rawName, "loadTable() table name");
+      const opts = rawOptions === undefined ? {} : given(rawOptions, "loadTable", "database", "replace", "columns");
+      const replace =
+        opts["replace"] === undefined
+          ? true
+          : typeof opts["replace"] === "boolean"
+            ? opts["replace"]
+            : fail("E-TYPE", "loadTable({ replace }) must be a boolean.");
+      const targetDb =
+        opts["database"] === undefined
+          ? undefined
+          : validateDatabaseName(opts["database"], "loadTable({ database })");
+
+      const cols: { readonly name: string; readonly rt: RType; readonly typeText: string; readonly paramType: string }[] = [];
+      let numRows: number;
+      let batchParams: Record<string, readonly unknown[]>[];
+
+      if (isResultTableLike(tableOrRows)) {
+        if (opts["columns"] !== undefined) {
+          fail("E-TYPE", "loadTable() does not accept { columns } when loading a Table (the Table already has a schema).");
+        }
+        numRows = tableOrRows.numRows;
+        if (tableOrRows.columns.length === 0) {
+          fail("E-TYPE", "loadTable() requires a Table with at least one column.");
+        }
+        for (const colInfo of tableOrRows.columns) {
+          const clean = userName(colInfo.name, "A column");
+          const spec = specOf(colInfo.dtype);
+          if (!spec) {
+            fail("E-TYPE", `loadTable() cannot create a Memory table column for unsupported ClickHouse type ${JSON.stringify(colInfo.typeText)} on ${JSON.stringify(clean)}.`);
+          }
+          cols.push({ name: clean, rt: spec.rt, typeText: spec.text, paramType: loadParamType(spec.rt) });
+        }
+        const colHandles = cols.map((c) => tableOrRows.col(c.name as never));
+        batchParams = [];
+        for (let start = 0; start < numRows; start += LOAD_TABLE_BATCH_SIZE) {
+          const end = Math.min(numRows, start + LOAD_TABLE_BATCH_SIZE);
+          const rec: Record<string, unknown[]> = Object.create(null) as Record<string, unknown[]>;
+          for (let ci = 0; ci < cols.length; ci++) {
+            const c = cols[ci]!;
+            const handle = colHandles[ci]!;
+            const arr = new Array<unknown>(end - start);
+            for (let r = start; r < end; r++) {
+              arr[r - start] = bindLoadCell(handle.get(r), c.rt, c.name);
+            }
+            rec[`_chdf_c${ci}`] = arr;
+          }
+          batchParams.push(rec);
+        }
+      } else if (Array.isArray(tableOrRows)) {
+        let colSpecs: Record<string, TypeSpecImpl>;
+        if (opts["columns"] === undefined) {
+          colSpecs = inferInlineSpecs(tableOrRows, "loadTable()");
+        } else {
+          const rawCols = opts["columns"];
+          if (rawCols === null || typeof rawCols !== "object" || Array.isArray(rawCols)) {
+            fail("E-TYPE", "loadTable({ columns }) must be a column spec record.");
+          }
+          colSpecs = rawCols as Record<string, TypeSpecImpl>;
+        }
+        const specEntries = Object.entries(colSpecs);
+        if (!specEntries.length) fail("E-TYPE", "loadTable() requires at least one column.");
+        for (const [colName, spec] of specEntries) {
+          if (!spec || typeof spec !== "object" || !("rt" in spec)) {
+            fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} needs a type from t.`);
+          }
+          const clean = userName(colName, "A column");
+          cols.push({ name: clean, rt: spec.rt, typeText: spec.text, paramType: loadParamType(spec.rt) });
+        }
+        numRows = tableOrRows.length;
+        batchParams = [];
+        for (let start = 0; start < numRows; start += LOAD_TABLE_BATCH_SIZE) {
+          const end = Math.min(numRows, start + LOAD_TABLE_BATCH_SIZE);
+          const colArrays: unknown[][] = cols.map(() => new Array<unknown>(end - start));
+          for (let r = start; r < end; r++) {
+            const rowObj = tableOrRows[r];
+            if (rowObj === null || typeof rowObj !== "object" || Array.isArray(rowObj)) {
+              fail("E-TYPE", `loadTable() row ${r} must be an object.`);
+            }
+            const rec = rowObj as Record<string, unknown>;
+            for (let ci = 0; ci < cols.length; ci++) {
+              const c = cols[ci]!;
+              colArrays[ci]![r - start] = bindLoadCell(rec[c.name], c.rt, c.name);
+            }
+          }
+          const paramsRec: Record<string, unknown[]> = Object.create(null) as Record<string, unknown[]>;
+          for (let ci = 0; ci < cols.length; ci++) paramsRec[`_chdf_c${ci}`] = colArrays[ci]!;
+          batchParams.push(paramsRec);
+        }
+      } else {
+        fail("E-TYPE", "loadTable() takes a Table or an array of row objects.");
+      }
+
+      const targetSql =
+        targetDb !== undefined
+          ? `${quoteChdbIdent(targetDb)}.${quoteChdbIdent(tblName)}`
+          : quoteChdbIdent(tblName);
+
+      if (replace) {
+        await transport.exec(`DROP TABLE IF EXISTS ${targetSql}`);
+      }
+      const colDefs = cols.map((c) => `${quoteChdbIdent(c.name)} ${c.typeText}`).join(", ");
+      await transport.exec(`CREATE TABLE ${targetSql} (${colDefs}) ENGINE = Memory`);
+
+      if (batchParams.length > 0) {
+        const colList = cols.map((c) => quoteChdbIdent(c.name)).join(", ");
+        const paramDecls = cols.map((c, i) => `{_chdf_c${i}:Array(${c.paramType})}`).join(", ");
+        const selectCols = cols
+          .map((c, i) => (c.paramType === c.typeText ? `_t.${i + 1}` : `CAST(_t.${i + 1} AS ${c.typeText})`))
+          .join(", ");
+        const insertSql = `INSERT INTO ${targetSql} (${colList}) SELECT ${selectCols} FROM (SELECT arrayJoin(arrayZip(${paramDecls})) AS _t)`;
+        for (const batch of batchParams) {
+          await transport.exec(insertSql, batch);
+        }
+      }
+
+      await refreshFn();
+
+      const dbMap = currentConn.db as unknown as Record<string, Record<string, Frame<Schema>>>;
+      if (targetDb !== undefined) {
+        const existing = targetDb in dbMap ? dbMap[targetDb]![tblName] : undefined;
+        if (existing) return existing;
+        return (await currentConn.table(targetDb, tblName).open()) as unknown as Frame<Schema>;
+      }
+      const preferredDb = connectRest.database ?? Object.keys(dbMap)[0];
+      if (preferredDb && preferredDb in dbMap && tblName in dbMap[preferredDb]!) {
+        return dbMap[preferredDb]![tblName]!;
+      }
+      for (const dbName of Object.keys(dbMap)) {
+        if (tblName in dbMap[dbName]!) return dbMap[dbName]![tblName]!;
+      }
+      return (await currentConn.table(preferredDb ?? "default", tblName).open()) as unknown as Frame<Schema>;
+    });
+
+    const disconnectFn = takes("disconnect", 0, async () => {
+      disconnected = true;
+      await currentConn.disconnect();
+    });
+
+    const out: Record<PropertyKey, unknown> = {
+      get db() { return currentConn.db; },
+      get catalogVersion() { return currentConn.catalogVersion; },
+      get capabilities() { return currentConn.capabilities; },
+      get cache() { return currentConn.cache; },
+      table: (...args: unknown[]) => (currentConn.table as (...a: unknown[]) => unknown)(...args),
+      frame: (...args: unknown[]) => (currentConn.frame as (...a: unknown[]) => unknown)(...args),
+      info: () => currentConn.info(),
+      attach: (...args: unknown[]) => (currentConn.attach as (...a: unknown[]) => unknown)(...args),
+      view: (...args: unknown[]) => (currentConn.view as (...a: unknown[]) => unknown)(...args),
+      query: (...args: unknown[]) => (currentConn.query as (...a: unknown[]) => unknown)(...args),
+      inline: (...args: unknown[]) => (currentConn.inline as (...a: unknown[]) => unknown)(...args),
+      doctor: () => currentConn.doctor(),
       exec: execStmt,
       file: async (path: string, fileOpts?: FileSourceOptions<SchemaSpec | undefined>) => {
         if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
-        return openFile(connAny, path, fileOpts as never);
+        return openFile(currentConn as unknown as AnyConnection, path, fileOpts as never);
       },
       s3: async (
         urlOrOpts: string | S3SourceOptions<SchemaSpec | undefined>,
         s3Opts?: Omit<S3SourceOptions<SchemaSpec | undefined>, "url">,
       ) => {
         if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+        const connAny = currentConn as unknown as AnyConnection;
         return typeof urlOrOpts === "string"
           ? openS3(connAny, urlOrOpts, s3Opts as never)
           : openS3(connAny, urlOrOpts as never);
       },
       sqlite: async (path: string, table: string, sqliteOpts?: SqliteSourceOptions<SchemaSpec | undefined>) => {
         if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
-        return openSqlite(connAny, path, table, sqliteOpts as never);
+        return openSqlite(currentConn as unknown as AnyConnection, path, table, sqliteOpts as never);
       },
-      annotate: takes("annotate", 1, (overlays: readonly RoleOverlay[]) => wrapLocal(conn.annotate(overlays))),
-      observe: takes("observe", "2 signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent cache retry columns", async (
+      refresh: refreshFn,
+      loadTable: loadTableFn,
+      annotate: takes("annotate", 1, (overlays: readonly RoleOverlay[]) =>
+        wrapLocal(currentConn.annotate(overlays), [...(activeRoles ?? []), ...overlays]),
+      ),
+      observe: takes("observe", "2 signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent cache retry params columns", async (
         tables: readonly TableName[],
         obsOptions?: ExecOptions & { readonly columns?: readonly string[] },
-      ) => wrapLocal(await conn.observe(tables, obsOptions))),
-      disconnect: takes("disconnect", 0, async () => {
-        disconnected = true;
-        await conn.disconnect();
-      }),
+      ) => wrapLocal(await currentConn.observe(tables, obsOptions), activeRoles)),
+      disconnect: disconnectFn,
     };
-    return Object.freeze(out) as LocalConnection<C>;
+    if (typeof Symbol !== "undefined" && "asyncDispose" in Symbol) {
+      out[Symbol.asyncDispose] = disconnectFn;
+    }
+    return Object.freeze(out) as unknown as LocalConnection<C>;
   };
 
-  return wrapLocal(baseConn);
+  return wrapLocal(baseConn, connectRest.roles);
 }

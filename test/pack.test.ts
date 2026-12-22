@@ -824,7 +824,7 @@ export { walkArrowStream } from "@chdf/chdf/arrow";
     ]);
     const minimalText = minimalUnmin.outputFiles[0]!.text;
     assert.ok(minimalText.includes("registerArrowCodec"), "minimal consumer must retain automatic ArrowStream registration via sideEffects");
-    for (const folded of ["createModel", "semanticOverlay", "toLocal", "toSource", "parseSource", "ohlcvImpl", "exactVarImpl"]) {
+    for (const folded of ["createModel", "semanticOverlay", "LocalFrameImpl", "toSource", "parseSource", "ohlcvImpl", "exactVarImpl"]) {
       assert.equal(minimalText.includes(folded), false, `minimal { tableRef, t } consumer must tree-shake out ${folded}`);
     }
     const minimalGzip = gzipSync(minimalMin.outputFiles[0]!.contents).byteLength;

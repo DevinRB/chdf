@@ -46,6 +46,7 @@ import type {
 } from "../spec/contracts.ts";
 import { BUILTIN_INFER, BUILTIN_LOCAL } from "./builtins.ts";
 import { ident, userName } from "./classify.ts";
+import { registerToLocal, type ToLocalFactory } from "./codec.ts";
 import { daysFromCivil, parseDtype } from "./dtype.ts";
 import { fail, nearest, notYet } from "./errors.ts";
 import {
@@ -6272,6 +6273,16 @@ class LocalFrameImpl {
     return t.numRows === 0 ? null : target.get(0);
   }
 
+  exists(options?: unknown): boolean {
+    const nowNs = this.#nowOption(options, "exists");
+    return this._run(nowNs).numRows > 0;
+  }
+
+  count(options?: unknown): bigint {
+    const nowNs = this.#nowOption(options, "count");
+    return BigInt(this._run(nowNs).numRows);
+  }
+
   #formatSummary(): string {
     const stepLabels = this.#steps.map((s) => {
       switch (s.kind) {
@@ -6349,6 +6360,8 @@ function sealLocalPrototypes(): void {
     one: "1 now",
     maybeOne: "1 now",
     scalar: "2 strict now",
+    exists: "1 now",
+    count: "1 now",
     groupBy: "2 dropNull",
     agg: 1,
     resample: "2 on by tz label fill",
@@ -6379,12 +6392,12 @@ function sealLocalPrototypes(): void {
  * `select` (names, rename records, computed expressions), `drop`, `dropMatching`, `rename`,
  * `renameWith`, `assign`, `explode`, `distinct`, `distinctValues`, `valueCounts`, `nanToNull`,
  * `last`, `sortBy`, `limit`, `limitBy`, `dedup`, `head`, `show`, `one`, `maybeOne`, `scalar`,
- * `toArrow`, `union`, `unionByName`, `latestBy`, `pipe`, `tap`, `untyped`, `typed`, `info`,
+ * `exists`, `count`, `toArrow`, `union`, `unionByName`, `latestBy`, `pipe`, `tap`, `untyped`, `typed`, `info`,
  * `ledger`, `describe`, `expect` (`unique`/`notNull`/`between`/`in`/`matches`), `agg`,
  * `groupBy().agg()` (computed keys & `{ dropNull }`), `resample().agg()`, `.over()`/`shift()`/`.cum()`/`.roll()`,
  * `ewm()`, all 96 core built-ins, `map.at()`, `relativeTime` (`ago()`/`now()` with explicit `{ now }`),
  * `join`/`leftJoin`/`semiJoin`/`antiJoin` (`inner`, `left`, `full`, `semi`, `anti`, `where`), and `asofJoin`
- * (§5.7, decisions 0118, 0122, 0129, 0133, 0151, 0159, 0172, 0178, 0179, 0183).
+ * (§5.7, decisions 0118, 0122, 0129, 0133, 0151, 0159, 0172, 0178, 0179, 0183, 0186).
  */
 export function toLocal<S extends Schema>(table: Table<S>, options?: LocalFrameOptions): LocalFrame<S> {
   sealLocalPrototypes();
@@ -6394,12 +6407,13 @@ export function toLocal<S extends Schema>(table: Table<S>, options?: LocalFrameO
     const opts = given(options, "toLocal", "now");
     if (opts["now"] !== undefined) nowNs = parseNowOption(opts["now"], "toLocal");
   }
+  const tbl = table as unknown as Partial<Table>;
   if (
-    !table ||
-    typeof table !== "object" ||
-    typeof (table as Table).col !== "function" ||
-    !Array.isArray((table as Table).columns) ||
-    typeof (table as Table).numRows !== "number"
+    !tbl ||
+    typeof tbl !== "object" ||
+    typeof tbl.col !== "function" ||
+    !Array.isArray(tbl.columns) ||
+    typeof tbl.numRows !== "number"
   ) {
     fail("E-TYPE", "toLocal() takes a fetched Table.");
   }
@@ -6408,3 +6422,5 @@ export function toLocal<S extends Schema>(table: Table<S>, options?: LocalFrameO
   const cols = table.columns.map(toLocalCol);
   return new LocalFrameImpl(table as unknown as Table, cols, [], false, EMPTY_LOCAL_PROOF, nowNs) as unknown as LocalFrame<S>;
 }
+
+registerToLocal(toLocal as unknown as ToLocalFactory);

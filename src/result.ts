@@ -13,13 +13,15 @@ import type {
   DynamicSchema,
   InstantValue,
   JsOf,
+  LocalFrame,
+  LocalFrameOptions,
   ResultColumn,
   ResultMeta,
   RowJs,
   Schema,
   Table,
 } from "../spec/contracts.ts";
-import { getArrowCodec } from "./codec.ts";
+import { getArrowCodec, getToLocal } from "./codec.ts";
 import { fail, notYet } from "./errors.ts";
 import { strict } from "./takes.ts";
 import { civilDate, instantISO } from "./dtype.ts";
@@ -577,8 +579,23 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
   }
 
   get numRows(): number { checkDetached(this.#state); return this.#numRows; }
+  get isEmpty(): boolean { checkDetached(this.#state); return this.#numRows === 0; }
   get columns(): readonly ResultColumn[] { checkDetached(this.#state); return this.#columns; }
   get meta(): ResultMeta { checkDetached(this.#state); return this.#meta; }
+
+  #rowAt(r: number): RowJs<S> {
+    const cols = this.#cols;
+    const row: Record<string, unknown> = {};
+    for (let c = 0; c < cols.length; c++) {
+      Object.defineProperty(row, cols[c]!.info.name, {
+        value: cols[c]!.get(r),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return row as RowJs<S>;
+  }
 
   col<K extends keyof S & string>(name: K): ColumnImpl<S[K]> {
     checkDetached(this.#state);
@@ -603,6 +620,76 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
 
   *[Symbol.iterator](): IterableIterator<RowJs<S>> {
     yield* this.rows();
+  }
+
+  at(index: number): RowJs<S> | undefined {
+    checkDetached(this.#state);
+    if (typeof index !== "number" || !Number.isSafeInteger(index)) {
+      fail("E-TYPE", `at() takes an integer row index, got ${String(index)}.`);
+    }
+    const r = index < 0 ? this.#numRows + index : index;
+    if (r < 0 || r >= this.#numRows) return undefined;
+    return this.#rowAt(r);
+  }
+
+  first(): RowJs<S> | undefined {
+    checkDetached(this.#state);
+    return this.#numRows === 0 ? undefined : this.#rowAt(0);
+  }
+
+  last(): RowJs<S> | undefined {
+    checkDetached(this.#state);
+    return this.#numRows === 0 ? undefined : this.#rowAt(this.#numRows - 1);
+  }
+
+  one(): RowJs<S> {
+    checkDetached(this.#state);
+    if (this.#numRows === 0) fail("E-LAW", "one() expected exactly 1 row, got 0 rows.");
+    if (this.#numRows > 1) fail("E-LAW", `one() expected 1 row, got ${this.#numRows} rows.`);
+    return this.#rowAt(0);
+  }
+
+  maybeOne(): RowJs<S> | undefined {
+    checkDetached(this.#state);
+    if (this.#numRows === 0) return undefined;
+    if (this.#numRows > 1) fail("E-LAW", `maybeOne() expected at most 1 row, got ${this.#numRows} rows.`);
+    return this.#rowAt(0);
+  }
+
+  map<U>(fn: (row: RowJs<S>, index: number) => U): U[] {
+    checkDetached(this.#state);
+    if (typeof fn !== "function") fail("E-TYPE", `map() takes a callback function, not ${typeof fn}.`);
+    const n = this.#numRows;
+    const out = new Array<U>(n);
+    for (let r = 0; r < n; r++) {
+      checkDetached(this.#state);
+      out[r] = fn(this.#rowAt(r), r);
+    }
+    return out;
+  }
+
+  filter(fn: (row: RowJs<S>, index: number) => boolean): RowJs<S>[] {
+    checkDetached(this.#state);
+    if (typeof fn !== "function") fail("E-TYPE", `filter() takes a callback function, not ${typeof fn}.`);
+    const n = this.#numRows;
+    const out: RowJs<S>[] = [];
+    for (let r = 0; r < n; r++) {
+      checkDetached(this.#state);
+      const row = this.#rowAt(r);
+      if (fn(row, r)) out.push(row);
+    }
+    return out;
+  }
+
+  toLocal<R extends Schema = S>(this: TableImpl<R>, options?: LocalFrameOptions): LocalFrame<R> {
+    checkDetached(this.#state);
+    const factory = getToLocal();
+    if (!factory) {
+      fail("E-CAPABILITY", "Table.toLocal() requires the core @chdf/chdf runtime (not available in compiler-free @chdf/chdf/sealed).", {
+        suggestion: 'Import "@chdf/chdf" (or call toLocal(table) directly in tree-shaken bundles) to enable Table.toLocal().',
+      });
+    }
+    return options === undefined ? factory(this as unknown as Table<R>) : factory(this as unknown as Table<R>, options);
   }
 
   toObjects(): RowJs<S>[] {
@@ -698,6 +785,14 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
 strict(TableImpl.prototype, {
   col: 1,
   rows: 0,
+  at: 1,
+  first: 0,
+  last: 0,
+  one: 0,
+  maybeOne: 0,
+  map: 1,
+  filter: 1,
+  toLocal: "1 now",
   toObjects: 0,
   toArrays: 0,
   toMarkdown: "1 maxRows",
