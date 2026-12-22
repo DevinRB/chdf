@@ -17,7 +17,7 @@
 // the text knows the plan node that asked for it, which is the source map.
 
 import type { Builtin, Codec, Duration, FixedDuration, Law, Ledger, NodePath, SourceMapEntry } from "../spec/contracts.ts";
-import { BUILTIN_SQL, isExpensiveBuiltin, rtFromTypeText } from "./builtins.ts";
+import { BUILTIN_SQL, commonBuiltInType, isExpensiveBuiltin, rtFromTypeText } from "./builtins.ts";
 import { fnName, ident, paramName, typeText, userName } from "./classify.ts";
 import { attachErrorLocation, fail, notYet } from "./errors.ts";
 import { INSTANT, UNKNOWN, absoluteType, arithmeticType, bucketRt, magnitude, negatedType, nodeType, powerType, quotientType, stepPrecision, sumType, widenedType, zoneOf, type Node, type SortKey } from "./expr.ts";
@@ -2840,6 +2840,15 @@ class Printer {
             );
             return { sql, rt: nullable(arg.rt) };
           }
+          case "IS_FINITE": return { sql: ["isFinite(", arg.sql, ")"], rt: nullable(BOOL, arg.rt.nullable), uint8Bool: true };
+          case "IS_INFINITE": return { sql: ["isInfinite(", arg.sql, ")"], rt: nullable(BOOL, arg.rt.nullable), uint8Bool: true };
+          case "FINITE_OR_NULL": {
+            const sql: Frag = let1(
+              (x) => (arg.rt.nullable ? ["if(isFinite(", x, "), ", x, ", NULL)"] : ["if(isFinite(", x, "), toNullable(", x, "), NULL)"]),
+              arg.sql,
+            );
+            return { sql, rt: nullable(arg.rt) };
+          }
           default: return defect(node.op);
         }
       }
@@ -2847,6 +2856,13 @@ class Printer {
         if (isFillNull(node)) {
           const base = this.expr(node.otherwise!, below(at, "otherwise"), stage);
           const fill = this.expr(node.branches[0]![1], below(at, "branches", 0, 1), stage);
+          const common = commonBuiltInType([base.rt, fill.rt], UNKNOWN);
+          const unknownCommon = common.kind === "any" || common.text === "";
+          if (!unknownCommon && nullable(base.rt, false).text !== nullable(fill.rt, false).text) {
+            const baseSql = this.#castFullKey(base.sql, base.rt, nullable(common, base.rt.nullable), base.uint8Bool);
+            const fillSql = this.#castFullKey(fill.sql, fill.rt, nullable(common, fill.rt.nullable), fill.uint8Bool);
+            return { sql: ["ifNull(", baseSql, ", ", fillSql, ")"], rt: nullable(common, fill.rt.nullable) };
+          }
           return { sql: ["ifNull(", base.sql, ", ", fill.sql, ")"], rt: nullable(base.rt, fill.rt.nullable), ...(base.uint8Bool || fill.uint8Bool ? { uint8Bool: true as const } : {}) };
         }
         if (isClamp(node)) {
@@ -3485,11 +3501,11 @@ class Printer {
         uint8Bool: true,
       };
     }
-    const compared = /^(EQ|NEQ|[LG]TE?)$/.test(node.op);
-    const enumEq = node.op === "EQ" || node.op === "NEQ";
+    const compared = /^(EQ|EQ_NULL_SAFE|NEQ|[LG]TE?)$/.test(node.op);
+    const enumEq = node.op === "EQ" || node.op === "EQ_NULL_SAFE" || node.op === "NEQ";
     const left = this.expr(node.lhs, this.#child(node, at, "lhs"), stage, compared, enumEq);
     const rhs = this.expr(node.rhs, this.#child(node, at, "rhs"), stage, compared, enumEq);
-    const symbol = { ADD: "+", SUB: "-", MUL: "*", EQ: "=", NEQ: "!=", LT: "<", LTE: "<=", GT: ">", GTE: ">=", AND: "AND", OR: "OR", DIV: "", POW: "", INT_DIV_OR_NULL: "", MOD_OR_NULL: "" } as const;
+    const symbol = { ADD: "+", SUB: "-", MUL: "*", EQ: "=", EQ_NULL_SAFE: "=", NEQ: "!=", LT: "<", LTE: "<=", GT: ">", GTE: ">=", AND: "AND", OR: "OR", DIV: "", POW: "", INT_DIV_OR_NULL: "", MOD_OR_NULL: "" } as const;
     if (node.op === "DIV") return { sql: ["(toFloat64(", left.sql, ") / toFloat64(", rhs.sql, "))"], rt: quotientType(left.rt, rhs.rt) };
     if (node.op === "POW") return { sql: ["pow(", asFloat(left), ", ", asFloat(rhs), ")"], rt: powerType(left.rt, rhs.rt) };
     if (node.op === "INT_DIV_OR_NULL" || node.op === "MOD_OR_NULL") return { sql: whole(node.op === "MOD_OR_NULL", left, rhs), rt: nullable(left.rt) };
@@ -3499,21 +3515,44 @@ class Printer {
       if (rt.kind === "decimal") return { sql: exact(symbol[node.op], left, rhs, rt), rt };
       return { sql: ["(", float ? asFloat(left) : left.sql, ` ${symbol[node.op]} `, float ? asFloat(rhs) : rhs.sql, ")"], rt };
     }
+    const eqSql = (a: Typed, b: Typed, op: "EQ" | "NEQ"): Frag => {
+      const beside = decimalCompared(op, a, b);
+      if (beside) return beside;
+      // Two Enums with different labels compare by label text (#222, decision 0094).
+      if (a.rt.kind === "enum" && b.rt.kind === "enum" && nullable(a.rt, false).text !== nullable(b.rt, false).text) {
+        return ["(toString(", a.sql, `) ${symbol[op]} toString(`, b.sql, "))"];
+      }
+      // Enum beside FixedString compares stripped label text with trailing-zero-stripped FixedString (decisions 0063, 0094).
+      if ((a.rt.kind === "enum" && b.rt.text.startsWith("FixedString")) || (b.rt.kind === "enum" && a.rt.text.startsWith("FixedString"))) {
+        const lSql: Frag = a.rt.kind === "enum" ? ["trimRight(toString(", a.sql, "), char(0))"] : ["toString(", a.sql, ")"];
+        const rSql: Frag = b.rt.kind === "enum" ? ["trimRight(toString(", b.sql, "), char(0))"] : ["toString(", b.sql, ")"];
+        return ["(", lSql, ` ${symbol[op]} `, rSql, ")"];
+      }
+      return ["(", a.sql, ` ${symbol[op]} `, b.sql, ")"];
+    };
+    if (node.op === "EQ_NULL_SAFE") {
+      if (!left.rt.nullable && !rhs.rt.nullable) return { sql: eqSql(left, rhs, "EQ"), rt: BOOL, uint8Bool: true };
+      if (left.rt.nullable !== rhs.rt.nullable) return { sql: ["ifNull(", eqSql(left, rhs, "EQ"), ", 0)"], rt: BOOL, uint8Bool: true };
+      return {
+        sql: let2(
+          (x, y) => {
+            const lx: Typed = { sql: x, rt: left.rt, ...(left.uint8Bool ? { uint8Bool: true as const } : {}) };
+            const ry: Typed = { sql: y, rt: rhs.rt, ...(rhs.uint8Bool ? { uint8Bool: true as const } : {}) };
+            return ["if((isNull(", x, ") AND isNull(", y, ")), 1, ifNull(", eqSql(lx, ry, "EQ"), ", 0))"];
+          },
+          left.sql,
+          rhs.sql,
+        ),
+        rt: BOOL,
+        uint8Bool: true,
+      };
+    }
+    if (node.op === "EQ" || node.op === "NEQ") {
+      return { sql: eqSql(left, rhs, node.op), rt: nullable(BOOL, left.rt.nullable || rhs.rt.nullable), uint8Bool: true };
+    }
     // A decimal beside an integer, or beside a decimal of other places, is compared so that nothing is rescaled past its width (S27).
     const beside = compared ? decimalCompared(node.op as Comparison, left, rhs) : undefined;
     if (beside) return { sql: beside, rt: nullable(BOOL, left.rt.nullable || rhs.rt.nullable), uint8Bool: true };
-    if (node.op === "EQ" || node.op === "NEQ") {
-      // Two Enums with different labels compare by label text (#222, decision 0094).
-      if (left.rt.kind === "enum" && rhs.rt.kind === "enum" && nullable(left.rt, false).text !== nullable(rhs.rt, false).text) {
-        return { sql: ["(toString(", left.sql, `) ${symbol[node.op]} toString(`, rhs.sql, "))"], rt: nullable(BOOL, left.rt.nullable || rhs.rt.nullable), uint8Bool: true };
-      }
-      // Enum beside FixedString compares stripped label text with trailing-zero-stripped FixedString (decisions 0063, 0094).
-      if ((left.rt.kind === "enum" && rhs.rt.text.startsWith("FixedString")) || (rhs.rt.kind === "enum" && left.rt.text.startsWith("FixedString"))) {
-        const lSql: Frag = left.rt.kind === "enum" ? ["trimRight(toString(", left.sql, "), char(0))"] : ["toString(", left.sql, ")"];
-        const rSql: Frag = rhs.rt.kind === "enum" ? ["trimRight(toString(", rhs.sql, "), char(0))"] : ["toString(", rhs.sql, ")"];
-        return { sql: ["(", lSql, ` ${symbol[node.op]} `, rSql, ")"], rt: nullable(BOOL, left.rt.nullable || rhs.rt.nullable), uint8Bool: true };
-      }
-    }
     return { sql: ["(", left.sql, ` ${symbol[node.op]} `, rhs.sql, ")"], rt: nullable(BOOL, left.rt.nullable || rhs.rt.nullable), uint8Bool: true };
   }
 

@@ -757,3 +757,60 @@ test("L11, L15 [fixture]: readable toSource() DSL for withRoles, expect, window 
   assert.equal(planHash(parseSource(printedLegacy, SAFE)), planHash(parsedLegacy));
 });
 
+test("L11, L15, S8 [fixture]: (decision 0184, #574) canonical source round-trips eqNullSafe, isFinite/isInfinite/finiteOrNull, tryCast, str.icontains, str.concatWs, dt.toUnixTimestamp, endOfWeek, and agoDate", () => {
+  const tbl = tableRef("erg", "src574", {
+    id: t.Int32,
+    opt_i32: t.Nullable(t.Int32),
+    px: t.Float64,
+    opt_px: t.Nullable(t.Float64),
+    s: t.String,
+    opt_s: t.Nullable(t.String),
+    d: t.Date,
+    ts: t.DateTime64(3, "UTC"),
+    tags: t.Array(t.String),
+  });
+  const q = tbl
+    .filter((r) =>
+      core.all(
+        r.d.ge(core.agoDate("7d", { tz: "UTC" })),
+        r.opt_px.eqNullSafe(r.px),
+        r.s.notIn(["bad"]),
+        r.tags.arr.contains(r.s),
+        r.s.str.icontains(r.opt_s),
+        undefined,
+      ),
+    )
+    .assign((r) => ({
+      tc: r.s.tryCast(t.Float64),
+      fin: r.px.isFinite(),
+      inf: r.px.isInfinite(),
+      fin_null: r.px.finiteOrNull(),
+      div_n: r.px.divOrNull(r.id),
+      div_z: r.px.divOrZero(r.id),
+      r_sub: r.id.rsub(100),
+      r_div: r.id.rdiv(1),
+      c_all: core.concat("#", r.id, r.s),
+      c_ws: core.concatWs("-", r.opt_s, r.s, r.id),
+      eow_d: r.d.endOfWeek(),
+      eow_ts: r.ts.dt.endOfWeek({ tz: "UTC" }),
+      eom_ts: r.ts.endOfMonth({ tz: "UTC" }),
+      ux: r.ts.dt.toUnixTimestamp("ms"),
+      w3: core.when(r.px.gt(0), "pos", "nonpos"),
+      widened: r.opt_i32.fillNull(r.px),
+    }));
+  const src = toSource(q.toIR());
+  assert.ok(src.includes(".eqNullSafe("), src);
+  assert.ok(src.includes(".isFinite()"), src);
+  assert.ok(src.includes(".isInfinite()"), src);
+  assert.ok(src.includes(".finiteOrNull()"), src);
+  assert.ok(src.includes(".tryCast("), src);
+  assert.ok(src.includes(".endOfWeek("), src);
+  assert.ok(src.includes(".dt.toUnixTimestamp("), src);
+  assert.ok(src.includes(".str.icontains("), src);
+  assert.ok(src.includes(".str.concatWs("), src);
+  assert.ok(grammarReads(src), `spec/source.ebnf rejected:\n${src}`);
+  assert.equal(roundTrip(q.toIR(), SAFE), undefined);
+  assert.equal(toSource(parseSource(src, SAFE)), src);
+});
+
+

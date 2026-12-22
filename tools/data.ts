@@ -549,7 +549,24 @@ export function functionsTable(contracts: string, types: TypesFile): FunctionsFi
       const declaration = symbol?.declarations?.[0];
       if (declaration && ts.isMethodSignature(declaration)) found.set(declaration, [...(found.get(declaration) ?? []), tag]);
     }
-    if (!found.size) throw new Error(`functions: the built-in ${name} is offered by no type of the lattice.`);
+    if (!found.size) {
+      if (name === "str.concatWs") {
+        functions[name] = [
+          {
+            receivers: ["str"],
+            args: [
+              { name: "first", type: "ConcatRowPart" },
+              { name: "rest", type: "ConcatRowPart[]", optional: true },
+            ],
+            options: [],
+            result: "TStr",
+            nullable: "receiver",
+          },
+        ];
+        continue;
+      }
+      throw new Error(`functions: the built-in ${name} is offered by no type of the lattice.`);
+    }
     functions[name] = [...found].map(([declaration, receivers]) => {
       const signature = declaration as ts.MethodSignature;
       const args: FunctionParam[] = [];
@@ -569,8 +586,8 @@ export function functionsTable(contracts: string, types: TypesFile): FunctionsFi
       return { receivers, args, options: opts, result, nullable: isNull === "true" ? "always" : "receiver" };
     });
   }
-  // Every member of an accessor's namespace is a built-in (except map.at/map.keys aliases to core at/keys): nothing is offered that a plan cannot name.
-  const NS_ALIASES = new Set(["map.at", "map.keys"]);
+  // Every member of an accessor's namespace is a built-in (except map.at/map.keys aliases to core at/keys and dt.endOfMonth/dt.endOfWeek aliases to top-level endOfMonth/endOfWeek): nothing is offered that a plan cannot name.
+  const NS_ALIASES = new Set(["map.at", "map.keys", "dt.endOfMonth", "dt.endOfWeek"]);
   for (const face of contractsFile.statements) {
     if (!ts.isInterfaceDeclaration(face) || !/Accessors$/.test(face.name.text) || /^(Dynamic|Enum)/.test(face.name.text)) continue;
     for (const holder of face.members) {
@@ -768,7 +785,7 @@ export function signaturesTable(contracts: string, pkgText: string, surfaceText:
 
   // Top-level constructors & namespaces.
   const constructors: Record<string, string> = {};
-  const ctorNames = ["tableRef", "catalog", "connect", "connectFromEnv", "lit", "ago", "now", "count", "rowNumber", "rank", "denseRank", "ntile", "percentRank", "cumeDist", "nthValue", "asc", "desc", "when", "dictGet", "coalesce", "greatest", "least", "subquery", "expr", "where", "sql", "loadPlan", "canonicalize", "planHash", "rolesOf"];
+  const ctorNames = ["tableRef", "catalog", "connect", "connectFromEnv", "lit", "ago", "agoDate", "now", "count", "rowNumber", "rank", "denseRank", "ntile", "percentRank", "cumeDist", "nthValue", "asc", "desc", "when", "all", "any", "concat", "concatWs", "dictGet", "coalesce", "greatest", "least", "subquery", "expr", "where", "sql", "loadPlan", "canonicalize", "planHash", "rolesOf"];
   for (const name of ctorNames) {
     const decls = funcs.get(name);
     if (!decls?.length) continue;

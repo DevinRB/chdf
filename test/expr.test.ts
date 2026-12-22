@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { ChdfError, ago, coalesce, count, cumeDist, denseRank, desc, dictGet, expr as typedExpr, fn, greatest, least, lit, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, subquery, t, tableRef, when, where, type TFloat, type TStr } from "../src/index.ts";
+import { ChdfError, ago, agoDate, all, any, coalesce, concat, concatWs, count, cumeDist, denseRank, desc, dictGet, expr as typedExpr, fn, greatest, least, lit, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, subquery, t, tableRef, when, where, type TFloat, type TStr } from "../src/index.ts";
 import { REDUCTIONS, parseFormula } from "../src/formula.ts";
 import { Engine } from "../dogfood/engine.ts";
 import functions from "../spec/data/functions.json" with { type: "json" };
@@ -970,6 +970,142 @@ test("S12, S23 [fixture]: (§5.2, §5.4, decision 0182, #570) deferred formulas 
   assert.ok(compiledArr.sql.includes("{off:Int64}"));
   assert.ok(compiledArr.sql.includes("{len:Int64}"));
 });
+
+test("L8, L10, L11, S3, S8, S14, S27 [fixture]: (decision 0184, #574) 3-arg when, divOrNull/divOrZero/rsub/rdiv, finiteness, tryCast, notIn, eqNullSafe, all/any, concat/concatWs, agoDate, accessors, and formula parity", () => {
+  const tbl = tableRef("sugar", "t574", {
+    id: t.Int32,
+    opt_i32: t.Nullable(t.Int32),
+    big: t.Int64,
+    px: t.Float64,
+    opt_px: t.Nullable(t.Float64),
+    dec: t.Decimal(18, 4),
+    s: t.String,
+    opt_s: t.Nullable(t.String),
+    side: t.Enum("BUY", "SELL"),
+    d: t.Date,
+    ts: t.DateTime64(3, "UTC"),
+    flag: t.Bool,
+    tags: t.Array(t.String),
+  });
+
+  // 1. 3-arg when() produces identical IR hash to pairs when([[c, t]], e) at both Expr and Agg grains
+  const w3Row = tbl.select((r) => ({
+    a: when(r.flag, "yes", "no"),
+    b: when(r.flag, "yes"),
+    c: when(r.flag, r.px, null),
+  }));
+  const wPairRow = tbl.select((r) => ({
+    a: when([[r.flag, "yes"]], "no"),
+    b: when([[r.flag, "yes"]]),
+    c: when([[r.flag, r.px]], null),
+  }));
+  assert.equal(planHash(w3Row.toIR()), planHash(wPairRow.toIR()));
+  const rowInfo = new Map(w3Row.info().fields.map((f) => [f.name, f]));
+  assert.equal(rowInfo.get("a")!.nullable, false);
+  assert.equal(rowInfo.get("b")!.nullable, true);
+  assert.equal(rowInfo.get("c")!.nullable, true);
+
+  const w3Agg = tbl.groupBy("side").agg((r) => ({
+    a: when(count().gt(0), "some", "none"),
+    b: when(count().gt(0), r.px.mean(), null),
+  }));
+  const wPairAgg = tbl.groupBy("side").agg((r) => ({
+    a: when([[count().gt(0), "some"]], "none"),
+    b: when([[count().gt(0), r.px.mean()]], null),
+  }));
+  assert.equal(planHash(w3Agg.toIR()), planHash(wPairAgg.toIR()));
+  assert.equal(w3Agg.info().fields.find((f) => f.name === "a")!.nullable, false);
+  assert.equal(w3Agg.info().fields.find((f) => f.name === "b")!.nullable, true);
+
+  // 2. rsub/rdiv desugar identically to lit(lhs).sub/div(x); notIn desugars to isIn().not()
+  const sugarEq = tbl.select((r) => ({
+    rs: r.id.rsub(100),
+    rd: r.id.rdiv(1),
+    ni: r.side.notIn(["SELL"]),
+  }));
+  const canonicalEq = tbl.select((r) => ({
+    rs: lit(100, t.Int32).sub(r.id),
+    rd: lit(1, t.Int32).div(r.id),
+    ni: r.side.isIn(["SELL"]).not(),
+  }));
+  assert.equal(planHash(sugarEq.toIR()), planHash(canonicalEq.toIR()));
+
+  // 3. all() / any() skip undefined and emit true/false identity on empty
+  const comb = tbl.select((r) => ({
+    a0: all(),
+    aUndef: all(undefined, undefined),
+    aOne: all(undefined, r.flag, undefined),
+    aTwo: all(r.flag, undefined, r.id.gt(0)),
+    o0: any(),
+    oUndef: any(undefined),
+    oTwo: any(undefined, r.flag, r.id.gt(0)),
+  }));
+  const combExp = tbl.select((r) => ({
+    a0: lit(true, t.Bool),
+    aUndef: lit(true, t.Bool),
+    aOne: r.flag,
+    aTwo: r.flag.and(r.id.gt(0)),
+    o0: lit(false, t.Bool),
+    oUndef: lit(false, t.Bool),
+    oTwo: r.flag.or(r.id.gt(0)),
+  }));
+  assert.equal(planHash(comb.toIR()), planHash(combExp.toIR()));
+
+  // 4. Formula surface supports str.icontains, str.concatWs, dt.toUnixTimestamp, endOfWeek, tryCast
+  const formFrame = tbl.select((r) => ({
+    ic: expr`str.icontains(s, 'foo')`,
+    cw: expr`str.concatWs('-', s, opt_s)`,
+    ux: expr`dt.toUnixTimestamp(ts, 'ms')`,
+    ew: expr`endOfWeek(ts, 'UTC')`,
+    tc: expr`tryCast(s, ${t.Float64})`,
+  }));
+  const fluentFrame = tbl.select((r) => ({
+    ic: r.s.str.icontains("foo"),
+    cw: concatWs("-", r.s, r.opt_s),
+    ux: r.ts.dt.toUnixTimestamp("ms"),
+    ew: r.ts.endOfWeek({ tz: "UTC" }),
+    tc: r.s.tryCast(t.Float64),
+  }));
+  assert.equal(planHash(formFrame.toIR()), planHash(fluentFrame.toIR()));
+
+  // 5. Runtime error checks: tryCast rejects composite types (S8); concatWs rejects expression sep; arr.contains rejects bad type; agoDate rejects zero/calendar duration
+  assert.throws(() => tbl.select((r) => ({ bad: r.s.tryCast(t.Array(t.String) as never) })), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => tbl.select((r) => ({ bad: concatWs(r.s as never, r.s) })), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (concat as (...a: unknown[]) => unknown)(), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => tbl.select((r) => ({ bad: r.ts.dt.toUnixTimestamp("d" as never) })), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => tbl.filter((r) => r.d.ge(agoDate("0d"))), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => tbl.select((r) => ({ bad: r.s.str.split(r.s as never) })), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => tbl.select((r) => ({ bad: r.s.str.extract(r.s as never) })), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => tbl.select((r) => ({ bad: r.opt_px.fillNull(r.dec as never) })), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+  // 6. agoDate stays symbolic until sql({ now }) (L10) and honors tz
+  const agoFrame = tbl.filter((r) => r.d.ge(agoDate("7d", { tz: "America/New_York" })));
+  const rel = agoFrame.sql();
+  assert.equal(rel.relative.length, 1);
+  const resolved = agoFrame.sql({ now: "2026-01-10T02:00:00Z" });
+  // 2026-01-10T02:00:00Z minus 7d = 2026-01-03T02:00:00Z (1767405600000000000 ns) converted in America/New_York (decision 0069)
+  assert.equal(resolved.params.find((p) => p.name === "_chdf_ago0")?.value, "1767405600000000000");
+  assert.equal(resolved.params.find((p) => p.name === "_chdf_p0")?.value, "America/New_York");
+  assert.match(resolved.sql, /toDate32\(subtractNanoseconds\(\{_chdf_ago0:DateTime64\(9, 'UTC'\)\}, 1\), \{_chdf_p0:String\}\)/);
+
+  // 7. Placeholder inference in fillNull, coalesce, greatest, least, arr.contains, concatWs
+  const paramFrame = tbl.select((r) => ({
+    f: r.opt_i32.fillNull(param("p_fill")),
+    c: coalesce(r.opt_px, param("p_coal")),
+    g: greatest(r.px, param("p_great")),
+    l: least(r.px, param("p_least")),
+    ac: r.tags.arr.contains(param("p_tag")),
+    cw: concatWs(param("p_sep"), r.s, r.id),
+  }));
+  const unbound = new Map<string, string>(paramFrame.sql().unbound.map((u) => [u.name as string, u.type]));
+  assert.equal(unbound.get("p_fill"), "Int32");
+  assert.equal(unbound.get("p_coal"), "Float64");
+  assert.equal(unbound.get("p_great"), "Float64");
+  assert.equal(unbound.get("p_least"), "Float64");
+  assert.equal(unbound.get("p_tag"), "String");
+  assert.equal(unbound.get("p_sep"), "String");
+});
+
 
 
 

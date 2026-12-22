@@ -13,12 +13,17 @@
 import {
   aggFn,
   ago,
+  agoDate,
+  all,
+  any,
   asc,
   build,
   canonicalize,
   canonicalManifestPayload,
   catalog,
   coalesce,
+  concat,
+  concatWs,
   connect,
   connectFromEnv,
   count,
@@ -1243,8 +1248,11 @@ trades.c.fee.eq(null);
 trades.c.qty.eq(trades.c.symbol);
 // @ts-expect-error a placeholder is not a predicate
 trades.filter(param("p"));
-// @ts-expect-error fillNull takes a value, not an untyped placeholder
-trades.c.fee.fillNull(param("p"));
+// Decision 0184: fillNull accepts untyped Placeholder (inferred from receiver type), still rejects incompatible types
+const fillParamOk = trades.c.fee.fillNull(param("p"));
+assert<Equal<typeof fillParamOk, Expr<TFloat, false>>>();
+// @ts-expect-error fillNull rejects incompatible string literal on float column
+trades.c.fee.fillNull("bad");
 // @ts-expect-error there is no outer join
 trades.join(quotes, { on: "symbol", how: "outer" });
 // @ts-expect-error a bucket runs over a time column
@@ -1776,8 +1784,11 @@ const m3StrParams = orders.filter((r) => [
 assert<Equal<typeof m3StrParams, typeof orders>>();
 // @ts-expect-error numeric literal rejected by str.contains
 orders.filter((r) => r.symbol.str.contains(123));
-// @ts-expect-error column expression rejected by str.like
-orders.filter((r) => r.symbol.str.like(r.symbol));
+// Decision 0184: str.like accepts Expr<TStr>, while str.split stays constant-only
+const m3LikeExpr = orders.filter((r) => r.symbol.str.like(r.symbol));
+assert<Equal<typeof m3LikeExpr, typeof orders>>();
+// @ts-expect-error column expression rejected by str.split (ClickHouse splitByString requires constant separator)
+orders.select((r) => ({ parts: r.symbol.str.split(r.symbol) }));
 const m3SafDtype: ChDtype = { kind: "simpleAggregateFunction", fn: "sum", inner: { kind: "int", bits: 64, signed: false } };
 
 // M3 owner rulings (decision 0111): core typed dictGet (O-20) and values/describe opt-in window (O-22).
@@ -2229,8 +2240,11 @@ hTbl.c.d.addDays(hTbl.c.f);
 hTbl.c.s.floor();
 // @ts-expect-error coalesce rejects incompatible fallback type
 hTbl.c.i.coalesce("wrong");
-// @ts-expect-error replaceRegex rejects column expression as pattern
-hTbl.c.s.str.replaceRegex(hTbl.c.s, "");
+// Decision 0184: replaceRegex accepts Expr<TStr> pattern, while str.extract stays constant-only
+const hReplaceRegexExpr = hTbl.c.s.str.replaceRegex(hTbl.c.s, "");
+assert<Equal<typeof hReplaceRegexExpr, Expr<TStr, false>>>();
+// @ts-expect-error str.extract rejects column expression as pattern
+hTbl.c.s.str.extract(hTbl.c.s);
 // @ts-expect-error replaceRegex rejects numeric replacement
 hTbl.c.s.str.replaceRegex("a", 1);
 
@@ -3670,6 +3684,211 @@ const causal577 = trades.checkCausal();
 assert<Equal<typeof causal577, CausalCertificate>>();
 assert<Equal<typeof causal577.text, string>>();
 
+// ---- #574 (decision 0184): Expression sugar, safe division, finiteness, tryCast, combinators, and accessors ----
+const tbl574 = tableRef("sugar", "t574", {
+  id: t.Int32,
+  opt_i32: t.Nullable(t.Int32),
+  big: t.Int64,
+  u64: t.UInt64,
+  px: t.Float64,
+  opt_px: t.Nullable(t.Float64),
+  dec: t.Decimal(18, 4),
+  s: t.String,
+  opt_s: t.Nullable(t.String),
+  side: t.Enum("BUY", "SELL"),
+  ts: t.DateTime64(3, "UTC"),
+  d: t.Date,
+  flag: t.Bool,
+  tags: t.Array(t.String),
+  nums: t.Array(t.Int32),
+});
+
+// 1. 3-arg when(cond, thenVal, elseVal?) on Expr and Agg with exact non-nullability
+const when3Expr574 = tbl574.select((r) => ({
+  litBoth: when(r.flag, "yes", "no"),
+  litOmit: when(r.flag, "yes"),
+  litNull: when(r.flag, "yes", null),
+  exprNonNull: when(r.flag, r.px, r.id.cast(t.Float64)),
+  exprNullBranch: when(r.flag, r.opt_px, r.px),
+  exprNullElse: when(r.flag, r.px, null),
+  exprOmitElse: when(r.flag, r.px),
+}));
+type When3Expr574 = typeof when3Expr574 extends Frame<infer S> ? S : never;
+assert<Equal<When3Expr574["litBoth"], ColType<TStr, false>>>();
+assert<Equal<When3Expr574["litOmit"], ColType<TStr, true>>>();
+assert<Equal<When3Expr574["litNull"], ColType<TStr, true>>>();
+assert<Equal<When3Expr574["exprNonNull"], ColType<TFloat, false>>>();
+assert<Equal<When3Expr574["exprNullBranch"], ColType<TFloat, true>>>();
+assert<Equal<When3Expr574["exprNullElse"], ColType<TFloat, true>>>();
+assert<Equal<When3Expr574["exprOmitElse"], ColType<TFloat, true>>>();
+
+const when3Agg574 = tbl574.groupBy("side").agg((r) => ({
+  litBoth: when(count().gt(0), "some", "none"),
+  litOmit: when(count().gt(0), "some"),
+  exprNonNull: when(count().gt(0), count(), 0n),
+  exprNullElse: when(count().gt(0), r.px.mean(), null),
+  exprOmitElse: when(count().gt(0), r.px.mean()),
+}));
+type When3Agg574 = typeof when3Agg574 extends Frame<infer S> ? S : never;
+assert<Equal<When3Agg574["litBoth"], ColType<TStr, false>>>();
+assert<Equal<When3Agg574["litOmit"], ColType<TStr, true>>>();
+assert<Equal<When3Agg574["exprNonNull"], ColType<TInt<64, false>, false>>>();
+assert<Equal<When3Agg574["exprNullElse"], ColType<TFloat, true>>>();
+assert<Equal<When3Agg574["exprOmitElse"], ColType<TFloat, true>>>();
+
+// @ts-expect-error 3-arg when rejects mixing row condition with Agg outcome
+tbl574.groupBy("side").agg((r) => ({ bad: when(r.flag, count(), 0) }));
+// @ts-expect-error 3-arg when rejects mixing Agg condition with row outcome
+tbl574.groupBy("side").agg((r) => ({ bad: when(count().gt(0), r.px, 0) }));
+
+// 2. NumericOps: divOrNull, divOrZero, rsub, rdiv + FloatOps: isFinite, isInfinite, finiteOrNull (Expr & Agg)
+const numFloat574 = tbl574.select((r) => ({
+  dNullF: r.px.divOrNull(r.id),
+  dNullD: r.dec.divOrNull(2),
+  dZeroF: r.opt_px.divOrZero(r.id),
+  dZeroD: r.dec.divOrZero(2),
+  rs: r.id.rsub(100),
+  rd: r.id.rdiv(1),
+  fin: r.px.isFinite(),
+  finOpt: r.opt_px.isFinite(),
+  inf: r.px.isInfinite(),
+  finOrNull: r.px.finiteOrNull(),
+}));
+type NumFloat574 = typeof numFloat574 extends Frame<infer S> ? S : never;
+assert<Equal<NumFloat574["dNullF"], ColType<TFloat, true>>>();
+assert<Equal<NumFloat574["dNullD"], ColType<TDecimal, true>>>();
+assert<Equal<NumFloat574["dZeroF"], ColType<TFloat, false>>>();
+assert<Equal<NumFloat574["dZeroD"], ColType<TDecimal, false>>>();
+assert<Equal<NumFloat574["rd"], ColType<TFloat, false>>>();
+assert<Equal<NumFloat574["fin"], ColType<TBool, false>>>();
+assert<Equal<NumFloat574["finOpt"], ColType<TBool, true>>>();
+assert<Equal<NumFloat574["inf"], ColType<TBool, false>>>();
+assert<Equal<NumFloat574["finOrNull"], ColType<TFloat, true>>>();
+
+const numFloatAgg574 = tbl574.groupBy("side").agg((r) => ({
+  dNull: r.px.sum().divOrNull(count()),
+  dZero: r.px.sum().divOrZero(count()),
+  rs: r.px.mean().rsub(1),
+  rd: r.px.mean().rdiv(1),
+  fin: r.px.mean().isFinite(),
+  inf: r.px.mean().isInfinite(),
+  finOrNull: r.px.mean().finiteOrNull(),
+}));
+type NumFloatAgg574 = typeof numFloatAgg574 extends Frame<infer S> ? S : never;
+assert<Equal<NumFloatAgg574["dNull"], ColType<TFloat, true>>>();
+assert<Equal<NumFloatAgg574["dZero"], ColType<TFloat, false>>>();
+assert<Equal<NumFloatAgg574["fin"], ColType<TBool, true>>>();
+assert<Equal<NumFloatAgg574["inf"], ColType<TBool, true>>>();
+assert<Equal<NumFloatAgg574["finOrNull"], ColType<TFloat, true>>>();
+
+// @ts-expect-error FloatOps.isFinite is not offered on Int32
+tbl574.c.id.isFinite();
+// @ts-expect-error FloatOps.finiteOrNull is not offered on String
+tbl574.c.s.finiteOrNull();
+
+// 3. CoreOps: tryCast, notIn, eqNullSafe + Enum-constrained mapValues + widened fillNull + Placeholder
+const core574 = tbl574.select((r) => ({
+  tcF: r.s.tryCast(t.Float64),
+  tcI: r.s.tryCast(t.Int64),
+  tcE: r.s.tryCast(t.Enum("A", "B")),
+  niArr: r.side.notIn(["SELL"]),
+  niParam: r.side.notIn(param("excluded")),
+  niFrame: r.s.notIn(tbl574.select("s")),
+  eqNS: r.opt_s.eqNullSafe(r.s),
+  eqNSLit: r.opt_px.eqNullSafe(0),
+  enumMap: r.side.mapValues({ BUY: 1, SELL: -1 }, 0),
+  enumBig: r.side.mapValues({ BUY: 1n, SELL: -1n }, 0n),
+  enumPartial: r.side.mapValues({ BUY: "buy" }),
+  widenF: r.opt_i32.fillNull(r.px),
+  widenI64: r.opt_i32.fillNull(r.big),
+  widenI128: r.opt_i32.cast(t.Nullable(t.Int64)).fillNull(r.u64),
+  fillParam: r.opt_i32.fillNull(param("def")),
+  coalParam: coalesce(r.opt_px, param("p1"), 0),
+  greatParam: greatest(r.px, param("p2")),
+  leastParam: least(r.px, param("p3")),
+}));
+type Core574 = typeof core574 extends Frame<infer S> ? S : never;
+assert<Equal<Core574["tcF"], ColType<TFloat, true>>>();
+assert<Equal<Core574["tcI"], ColType<TInt<64, true>, true>>>();
+assert<Equal<Core574["tcE"], ColType<TEnum<"A" | "B">, true>>>();
+assert<Equal<Core574["niArr"], ColType<TBool, false>>>();
+assert<Equal<Core574["eqNS"], ColType<TBool, false>>>();
+assert<Equal<Core574["eqNSLit"], ColType<TBool, false>>>();
+assert<Equal<Core574["enumMap"], ColType<TFloat, false>>>();
+assert<Equal<Core574["enumBig"], ColType<TInt<64, true>, false>>>();
+assert<Equal<Core574["enumPartial"], ColType<TStr, true>>>();
+assert<Equal<Core574["widenF"], ColType<TFloat, false>>>();
+assert<Equal<Core574["widenI64"], ColType<TInt<64, true>, false>>>();
+assert<Equal<Core574["widenI128"], ColType<TInt<128, true>, false>>>();
+assert<Equal<Core574["fillParam"], ColType<TInt<32, true>, false>>>();
+assert<Equal<Core574["coalParam"], ColType<TFloat, false>>>();
+
+// @ts-expect-error tryCast rejects non-scalar Array target (S8)
+tbl574.c.s.tryCast(t.Array(t.String));
+// @ts-expect-error tryCast rejects non-scalar Map target (S8)
+tbl574.c.s.tryCast(t.Map(t.String, t.Int64));
+// @ts-expect-error tryCast rejects non-scalar JSON target (S8)
+tbl574.c.s.tryCast(t.JSON);
+// @ts-expect-error Enum mapValues rejects unknown enum label key
+tbl574.c.side.mapValues({ BUY: 1, HOLD: 0 }, 0);
+// @ts-expect-error fillNull rejects lossy Float64 beside Int64
+tbl574.c.opt_px.fillNull(tbl574.c.big);
+// @ts-expect-error fillNull rejects Float64 beside Decimal (S13)
+tbl574.c.opt_px.fillNull(tbl574.c.dec);
+
+// 4. Top-level helpers (all, any, concat, concatWs, agoDate) & accessors (arr.contains, str.icontains/Expr, dt.*)
+const helpers574 = tbl574
+  .filter((r) =>
+    all(
+      any(r.flag, r.d.ge(agoDate("7d", { tz: "UTC" })), undefined),
+      r.tags.arr.contains(param("tag")),
+      r.tags.arr.contains(r.s),
+      r.s.str.icontains("abc"),
+      r.s.str.contains(r.opt_s),
+      r.s.str.icontains(r.s),
+      r.s.str.startsWith(r.s),
+      r.s.str.endsWith(r.s),
+      r.s.str.ilike(r.s),
+      r.s.str.match(r.s),
+      undefined,
+    ),
+  )
+  .select((r) => ({
+    c1: concat("#", r.id, r.s),
+    cNull: concat(r.opt_s, "-", r.id),
+    cw: concatWs("-", r.opt_s, r.s, r.id),
+    cwParam: concatWs(param("sep"), r.s, r.id),
+    eomD: r.d.endOfMonth(),
+    eomDt: r.d.dt.endOfMonth(),
+    eowD: r.d.endOfWeek(),
+    eowDt: r.d.dt.endOfWeek(),
+    eomTs: r.ts.endOfMonth({ tz: "UTC" }),
+    eowTs: r.ts.dt.endOfWeek({ tz: "UTC" }),
+    uxS: r.ts.dt.toUnixTimestamp(),
+    uxMs: r.ts.dt.toUnixTimestamp("ms"),
+    uxNs: r.ts.dt.toUnixTimestamp("ns"),
+    allEmpty: all(undefined),
+    anyEmpty: any(undefined),
+  }));
+type Helpers574 = typeof helpers574 extends Frame<infer S> ? S : never;
+assert<Equal<Helpers574["c1"], ColType<TStr, false>>>();
+assert<Equal<Helpers574["cNull"], ColType<TStr, true>>>();
+assert<Equal<Helpers574["cw"], ColType<TStr, false>>>();
+assert<Equal<Helpers574["eowD"], ColType<TDate, false>>>();
+assert<Equal<Helpers574["eomTs"], ColType<TDate, false>>>();
+assert<Equal<Helpers574["uxMs"], ColType<TInt<64, true>, false>>>();
+assert<Equal<Helpers574["allEmpty"], ColType<TBool, false>>>();
+assert<Equal<Helpers574["anyEmpty"], ColType<TBool, false>>>();
+
+// @ts-expect-error dt.toUnixTimestamp rejects invalid unit
+tbl574.c.ts.dt.toUnixTimestamp("d");
+// @ts-expect-error concatWs rejects non-constant expression separator
+concatWs(tbl574.c.s, tbl574.c.s);
+// @ts-expect-error arr.contains rejects incompatible element expression
+tbl574.c.tags.arr.contains(tbl574.c.id);
+// @ts-expect-error DateAccessors.endOfWeek rejects tz option
+tbl574.c.d.endOfWeek({ tz: "UTC" });
+
 export {
   c536Stats,
   c536InvCount,
@@ -3799,6 +4018,12 @@ export {
   connRoles577,
   advAsArr577,
   causal577,
+  when3Expr574,
+  when3Agg574,
+  numFloat574,
+  numFloatAgg574,
+  core574,
+  helpers574,
 };
 
 // ---------------------------------------------------------------------------

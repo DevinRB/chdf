@@ -16,7 +16,7 @@ import type { Advisory, Builtin, Codec, ColumnOrigin, Domain, Duration, FixedDur
 import { BUILTIN_BIND, builtinKeyEffect, hasBuiltin } from "./builtins.ts";
 import { attachErrorLocation, ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, catalogDictionaries, checkFunction, ident, resolveDictionary, serverFunctions, type Functions, type ResolvedDictionary } from "./classify.ts";
-import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, count, noNaN, nodeType, nthValue, ranking, rawFrom, serverCall, stringTest, when, widenedType, type Grain, type Node } from "./expr.ts";
+import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, concat, concatWs, count, noNaN, nodeType, nthValue, ranking, rawFrom, serverCall, stringTest, when, widenedType, type Grain, type Node } from "./expr.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { argByNonUnique, asofPicksUnique, atMostOneRow, ledgerOf, limitByTotal, limitTotal, meets, picksUnique, type Proof } from "./evidence.ts";
 import { DECLARED, Fr, after, factsOf, listed, proofOf, runWithBinderLocation } from "./frame.ts";
@@ -468,7 +468,7 @@ function expressionsOf(node: Node): unknown[] {
 }
 
 /** The method of an expression that makes each operator. */
-const METHOD: Readonly<Record<string, string>> = { NOT: "not", IS_NULL: "isNull", NEG: "neg", ABS: "abs", IS_NAN: "isNaN", NAN_TO_NULL: "nanToNull", ADD: "add", SUB: "sub", MUL: "mul", DIV: "div", INT_DIV_OR_NULL: "floordiv", MOD_OR_NULL: "mod", POW: "pow", EQ: "eq", NEQ: "ne", LT: "lt", LTE: "le", GT: "gt", GTE: "ge", AND: "and", OR: "or" };
+const METHOD: Readonly<Record<string, string>> = { NOT: "not", IS_NULL: "isNull", NEG: "neg", ABS: "abs", IS_NAN: "isNaN", NAN_TO_NULL: "nanToNull", IS_FINITE: "isFinite", IS_INFINITE: "isInfinite", FINITE_OR_NULL: "finiteOrNull", ADD: "add", SUB: "sub", MUL: "mul", DIV: "div", INT_DIV_OR_NULL: "floordiv", MOD_OR_NULL: "mod", POW: "pow", EQ: "eq", EQ_NULL_SAFE: "eqNullSafe", NEQ: "ne", LT: "lt", LTE: "le", GT: "gt", GTE: "ge", AND: "and", OR: "or" };
 const SCALAR_KIND = /^(bool|int|float|decimal|string|enum|date|time|uuid|ip)$/;
 /** Returns undefined when a cast from `from` to `to` has a verified ClickHouse lowering (A18), or a refusal reason. */
 function castRefusal(from: RType, to: RType, rawTo: string): string | undefined {
@@ -655,7 +655,7 @@ class Binder {
     domainOnly = false,
   ): void {
     if (!this.#advice) return;
-    const eqOrIn = op === undefined || op === "EQ" || op === "NEQ" || op === "IN";
+    const eqOrIn = op === undefined || op === "EQ" || op === "EQ_NULL_SAFE" || op === "NEQ" || op === "IN";
     const items = typeof value === "string" ? [value] : (value ?? []);
     if (!domainOnly && eqOrIn) {
       const isDeclared = Boolean(rt?.hint);
@@ -900,7 +900,8 @@ class Binder {
           (node.branches[0]![0].arg === node.otherwise || canonicalText(node.branches[0]![0].arg) === canonicalText(node.otherwise))
         ) {
           const base = this.#at(["otherwise"], () => ex(node.otherwise!));
-          const fill = this.#at(["branches", 0, 1], () => ex(node.branches[0]![1], base));
+          const fillNode = node.branches[0]![1];
+          const fill = this.#at(["branches", 0, 1], () => (untyped(fillNode) ? this.#use(fillNode, base.rt, criterion, false) : ex(fillNode, base)));
           return base.fillNull(fill);
         }
         const branches = node.branches.map(([cond, val], i) => [
@@ -1021,7 +1022,34 @@ class Binder {
       case "builtin": {
         const bindFn = BUILTIN_BIND[node.name as Builtin];
         if (!bindFn) return notYet(`Compiling ${node.name}()`);
-        const hay = this.#at(["args", 0], () => ex(node.args[0]!));
+        let hay: Ex;
+        const firstArg = node.args[0]!;
+        if (untyped(firstArg) && node.name === "str.concatWs") {
+          this.#at(["args", 0], () => this.#use(firstArg, t.String.rt, criterion, false));
+          hay = new Ex(firstArg, "row", t.String.rt, false);
+        } else if (untyped(firstArg) && (node.name === "coalesce" || node.name === "greatest" || node.name === "least")) {
+          let peer: RType | undefined;
+          for (let i = 1; i < node.args.length; i++) {
+            const candidate = node.args[i]!;
+            if (untyped(candidate)) continue;
+            const bound = this.#at(["args", i], () => ex(candidate));
+            if (bound.rt.kind !== "any" && bound.rt.text !== "") {
+              if (!peer) peer = nullable(bound.rt, false);
+              else {
+                const merged = fullKeyType(peer, nullable(bound.rt, false));
+                if (typeof merged !== "string") peer = nullable(merged, false);
+              }
+            }
+          }
+          this.#at(["args", 0], () => this.#use(firstArg, peer, criterion, false));
+          const pRt = peer ?? ANY;
+          const { types } = this.seen;
+          if (!types.has(firstArg)) types.set(firstArg, pRt);
+          else if (types.get(firstArg)?.text !== pRt.text) types.set(firstArg, null);
+          hay = new Ex(firstArg, "row", pRt, false);
+        } else {
+          hay = this.#at(["args", 0], () => ex(firstArg));
+        }
         return bindFn(hay, node, {
           at: (segments, fn) => this.#at(segments, fn),
           bindExpr: (sub, expected, preserveCriterion) => this.ex(sub, c, preserveCriterion ? criterion : false, expected),
@@ -1039,6 +1067,8 @@ class Binder {
           durationText,
           typeOf,
           stringTest,
+          concat,
+          concatWs,
           boolEx: (n, grain) => new Ex(n, grain, t.Bool.rt, false),
           isUntyped: (n): n is Extract<Node, { kind: "param" }> => untyped(n),
           isScalarKind: (k) => SCALAR_KIND.test(k),
@@ -1075,8 +1105,8 @@ class Binder {
           return side(lhsBin, "lhs").and(side(rhsBin, "rhs"));
         }
         // An untyped parameter takes the type of what it is compared with (S25). Only a plan that arrived as data has one on the left.
-        const compared = /^(EQ|NEQ|[LG]TE?)$/.test(node.op);
-        const eqOp = node.op === "EQ" || node.op === "NEQ";
+        const compared = /^(EQ|EQ_NULL_SAFE|NEQ|[LG]TE?)$/.test(node.op);
+        const eqOp = node.op === "EQ" || node.op === "EQ_NULL_SAFE" || node.op === "NEQ";
         if (compared) for (const side of [node.lhs, node.rhs]) if (side.kind === "param") this.compared.add(side.name);
         if (compared && untyped(node.lhs)) {
           const lhsParam = node.lhs;
@@ -1107,7 +1137,7 @@ class Binder {
             this.#advice.push(
               Object.freeze({
                 code: "A-SCHEME-MISMATCH",
-                message: `Comparison (${node.op === "EQ" ? "eq" : "ne"}) pairs ${detail} (§8.1).`,
+                message: `Comparison (${node.op === "EQ" ? "eq" : node.op === "EQ_NULL_SAFE" ? "eqNullSafe" : "ne"}) pairs ${detail} (§8.1).`,
                 suggestion: fixFor("A-SCHEME-MISMATCH"),
               }),
             );
@@ -3359,7 +3389,7 @@ function failable(root: Node, typeOf: (part: Node) => RType | null | undefined):
     if (node.kind === "decimalDiv") return true;
     // A sum, a difference or a product with a decimal on either side and no float is a decimal (S13).
     if (node.kind === "bin" && /^(ADD|SUB|MUL)$/.test(node.op!) && (typeOf(node)?.kind ?? "decimal") === "decimal") return true;
-    if (node.kind === "bin" && /^(EQ|NEQ|LT|LTE|GT|GTE)$/.test(node.op!)) {
+    if (node.kind === "bin" && /^(EQ|EQ_NULL_SAFE|NEQ|LT|LTE|GT|GTE)$/.test(node.op!)) {
       const [a, b] = [typeOf(node.lhs!), typeOf(node.rhs!)];
       if (!a || !b || (a.kind === "decimal" && b.kind === "decimal" && Math.max(a.bits ?? 0, b.bits ?? 0) > 38 && a.scale !== b.scale)) return true;
     }

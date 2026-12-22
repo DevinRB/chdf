@@ -22,7 +22,7 @@ import { catalog as catalogImpl } from "./catalog.ts";
 import { fnName, ident } from "./classify.ts";
 import { CONNECT_URL_OPTS, connectFromEnvImpl, connectImpl } from "./connect.ts";
 import { ChdfError, fail } from "./errors.ts";
-import { Ex, ago as agoImpl, ascSpec, coalesce as coalesceImpl, count as countImpl, descSpec, dictGetImpl, greatest as greatestImpl, isDeferred, law as lawImpl, least as leastImpl, literal, now as nowImpl, nthValue as nthValueImpl, param as paramImpl, ranking, rawSql, serverCall, subqueryImpl, typeSpec, when as whenImpl } from "./expr.ts";
+import { Ex, ago as agoImpl, agoDate as agoDateImpl, all as allImpl, any as anyImpl, ascSpec, coalesce as coalesceImpl, concat as concatImpl, concatWs as concatWsImpl, count as countImpl, descSpec, dictGetImpl, greatest as greatestImpl, isDeferred, law as lawImpl, least as leastImpl, literal, now as nowImpl, nthValue as nthValueImpl, param as paramImpl, ranking, rawSql, serverCall, subqueryImpl, typeSpec, when as whenImpl } from "./expr.ts";
 import { formula, whereFormula } from "./formula.ts";
 import { Fr, frameFromNode, tableRef as tableRefImpl } from "./frame.ts";
 import { loadExpr, loadPlan as loadPlanImpl } from "./load.ts";
@@ -60,8 +60,13 @@ export const catalog = /* @__PURE__ */ takes("catalog", "2 roles", catalogImpl) 
 
 export const lit = /* @__PURE__ */ takes("lit", 2, literal) as unknown as typeof C.lit;
 export const ago = /* @__PURE__ */ takes("ago", 1, agoImpl) as unknown as typeof C.ago;
+export const agoDate = /* @__PURE__ */ takes("agoDate", "2 tz", agoDateImpl) as unknown as typeof C.agoDate;
 export const now = /* @__PURE__ */ takes("now", 0, nowImpl) as unknown as typeof C.now;
-export const when = /* @__PURE__ */ takes("when", 2, whenImpl) as unknown as typeof C.when;
+export const all = allImpl as unknown as typeof C.all;
+export const any = anyImpl as unknown as typeof C.any;
+export const concat = concatImpl as unknown as typeof C.concat;
+export const concatWs = concatWsImpl as unknown as typeof C.concatWs;
+export const when = /* @__PURE__ */ takes("when", 3, whenImpl) as unknown as typeof C.when;
 export const dictGet = /* @__PURE__ */ takes("dictGet", "4 orNull default", dictGetImpl) as unknown as typeof C.dictGet;
 export const law = lawImpl as unknown as typeof C.law;
 

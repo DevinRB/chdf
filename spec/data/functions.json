@@ -14,6 +14,7 @@
       }
     ],
     "str.contains": [{"receivers": ["string"], "args": [{"name": "needle", "type": "string | Placeholder<string>"}], "options": [], "result": "TBool", "nullable": "receiver"}],
+    "str.icontains": [{"receivers": ["string"], "args": [{"name": "needle", "type": "string | Placeholder<string>"}], "options": [], "result": "TBool", "nullable": "receiver"}],
     "str.startsWith": [{"receivers": ["string"], "args": [{"name": "prefix", "type": "string | Placeholder<string>"}], "options": [], "result": "TBool", "nullable": "receiver"}],
     "str.endsWith": [{"receivers": ["string"], "args": [{"name": "suffix", "type": "string | Placeholder<string>"}], "options": [], "result": "TBool", "nullable": "receiver"}],
     "str.like": [{"receivers": ["string"], "args": [{"name": "pattern", "type": "string | Placeholder<string>"}], "options": [], "result": "TBool", "nullable": "receiver"}],
@@ -27,8 +28,33 @@
         "nullable": "receiver"
       }
     ],
-    "str.replace": [{"receivers": ["string"], "args": [{"name": "find", "type": "Find"}, {"name": "replacement", "type": "Rep"}], "options": [], "result": "TStr", "nullable": "receiver"}],
-    "str.replaceOne": [{"receivers": ["string"], "args": [{"name": "find", "type": "Find"}, {"name": "replacement", "type": "Rep"}], "options": [], "result": "TStr", "nullable": "receiver"}],
+    "str.concatWs": [
+      {
+        "receivers": ["str"],
+        "args": [{"name": "first", "type": "ConcatRowPart"}, {"name": "rest", "type": "ConcatRowPart[]", "optional": true}],
+        "options": [],
+        "result": "TStr",
+        "nullable": "receiver"
+      }
+    ],
+    "str.replace": [
+      {
+        "receivers": ["string"],
+        "args": [{"name": "find", "type": "string | Placeholder<string>"}, {"name": "replacement", "type": "string | Placeholder<string>"}],
+        "options": [],
+        "result": "TStr",
+        "nullable": "receiver"
+      }
+    ],
+    "str.replaceOne": [
+      {
+        "receivers": ["string"],
+        "args": [{"name": "find", "type": "string | Placeholder<string>"}, {"name": "replacement", "type": "string | Placeholder<string>"}],
+        "options": [],
+        "result": "TStr",
+        "nullable": "receiver"
+      }
+    ],
     "str.trim": [{"receivers": ["string"], "args": [], "options": [], "result": "TStr", "nullable": "receiver"}],
     "str.trimLeft": [{"receivers": ["string"], "args": [], "options": [], "result": "TStr", "nullable": "receiver"}],
     "str.trimRight": [{"receivers": ["string"], "args": [], "options": [], "result": "TStr", "nullable": "receiver"}],
@@ -63,7 +89,7 @@
         "nullable": "receiver"
       }
     ],
-    "str.position": [{"receivers": ["string"], "args": [{"name": "needle", "type": "Needle"}], "options": [], "result": "TInt<64, false>", "nullable": "receiver"}],
+    "str.position": [{"receivers": ["string"], "args": [{"name": "needle", "type": "string | Placeholder<string>"}], "options": [], "result": "TInt<64, false>", "nullable": "receiver"}],
     "bytes.len": [{"receivers": ["string"], "args": [], "options": [], "result": "TInt<64, false>", "nullable": "receiver"}],
     "bytes.slice": [
       {
@@ -153,6 +179,10 @@
         "nullable": "always"
       }
     ],
+    "dt.toUnixTimestamp": [
+      {"receivers": ["date"], "args": [], "options": [{"name": "unit", "type": "UnixTimestampUnit", "optional": true}], "result": "TInt<64, true>", "nullable": "receiver"},
+      {"receivers": ["time"], "args": [], "options": [{"name": "unit", "type": "UnixTimestampUnit", "optional": true}], "result": "TInt<64, true>", "nullable": "receiver"}
+    ],
     "arr.len": [{"receivers": ["array"], "args": [], "options": [], "result": "TInt<64, false>", "nullable": "receiver"}],
     "arr.at": [
       {
@@ -163,7 +193,15 @@
         "nullable": "always"
       }
     ],
-    "arr.contains": [{"receivers": ["array"], "args": [{"name": "value", "type": "Lit<E>"}], "options": [], "result": "TBool", "nullable": "receiver"}],
+    "arr.contains": [
+      {
+        "receivers": ["array"],
+        "args": [{"name": "value", "type": "Lit<E> | Placeholder<string> | Typed<\"row\", Peer<E>, boolean>"}],
+        "options": [],
+        "result": "TBool",
+        "nullable": "receiver"
+      }
+    ],
     "arr.map": [
       {"receivers": ["array"], "args": [{"name": "fn", "type": "(item: Expr<E, EN>) => Typed<\"row\", U, UN>"}], "options": [], "result": "TArray<U, UN>", "nullable": "receiver"}
     ],
@@ -272,6 +310,10 @@
       {"receivers": ["date"], "args": [], "options": [], "result": "TDate", "nullable": "receiver"},
       {"receivers": ["time"], "args": [], "options": [{"name": "tz", "type": "string", "optional": true}], "result": "TDate", "nullable": "receiver"}
     ],
+    "endOfWeek": [
+      {"receivers": ["date"], "args": [], "options": [], "result": "TDate", "nullable": "receiver"},
+      {"receivers": ["time"], "args": [], "options": [{"name": "tz", "type": "string", "optional": true}], "result": "TDate", "nullable": "receiver"}
+    ],
     "endOfQuarter": [
       {"receivers": ["date"], "args": [], "options": [], "result": "TDate", "nullable": "receiver"},
       {"receivers": ["time"], "args": [], "options": [{"name": "tz", "type": "string", "optional": true}], "result": "TDate", "nullable": "receiver"}
@@ -342,6 +384,15 @@
         "options": [],
         "result": "T",
         "nullable": "receiver"
+      }
+    ],
+    "tryCast": [
+      {
+        "receivers": ["bool", "int", "float", "decimal", "string", "enum", "date", "time", "uuid", "ip", "array", "map", "json", "tuple", "opaque"],
+        "args": [],
+        "options": [{"name": "type", "type": "TypeSpec<U, boolean>"}],
+        "result": "U",
+        "nullable": "always"
       }
     ],
     "unbrand": [{"receivers": ["string"], "args": [], "options": [], "result": "TStr", "nullable": "receiver"}]

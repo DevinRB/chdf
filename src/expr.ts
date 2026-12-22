@@ -10,7 +10,7 @@ import { INSPECT, formatExprSummary } from "./format.ts";
 import type { PlanNode } from "./plan.ts";
 import { frameData, localFrameData, registerLocalSubquery, registerSubqueryFrame } from "./semantics.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
-import { ANY, BOOL, DATE_DIFF_UNITS, DAY, FLOAT, SCALAR_LIT, TIME_DIFF_UNITS, UINT64, absoluteType, arithmeticType, arrayOf, bucketRt, castOneSide, comparable, isBool, isCalendarDiffUnit, isNumeric, magnitude, negatedType, nullable, numbers, powerType, quotientType, sumType, t, tzName, zoneOf, widenedType, type RType, type TimeDiffUnit, type TypeSpecImpl } from "./types.ts";
+import { ANY, BOOL, DATE_DIFF_UNITS, DAY, FLOAT, SCALAR_LIT, TIME_DIFF_UNITS, UINT64, UNIX_TIMESTAMP_UNITS, absoluteType, arithmeticType, arrayOf, bucketRt, castOneSide, comparable, fullKeyType, isBool, isCalendarDiffUnit, isNumeric, magnitude, negatedType, nullable, numbers, powerType, quotientType, sumType, t, tzName, zoneOf, widenedType, type RType, type TimeDiffUnit, type TypeSpecImpl, type UnixTimestampUnit } from "./types.ts";
 import { canonical, duration, fixedDuration, type Canonical } from "./value.ts";
 
 export type Grain = "row" | "agg";
@@ -24,8 +24,8 @@ const aggRt = (rt: RType): RType => (rt.kind === "array" || rt.kind === "map" ? 
 // and not load, or load and not be buildable. test/builders.test.ts holds both
 // directions for the node kinds as well.
 
-export const UNARY = ["NOT", "IS_NULL", "NEG", "ABS", "IS_NAN", "NAN_TO_NULL"] as const;
-export const BINARY = ["ADD", "SUB", "MUL", "DIV", "INT_DIV_OR_NULL", "MOD_OR_NULL", "POW", "EQ", "NEQ", "LT", "LTE", "GT", "GTE", "AND", "OR"] as const;
+export const UNARY = ["NOT", "IS_NULL", "NEG", "ABS", "IS_NAN", "NAN_TO_NULL", "IS_FINITE", "IS_INFINITE", "FINITE_OR_NULL"] as const;
+export const BINARY = ["ADD", "SUB", "MUL", "DIV", "INT_DIV_OR_NULL", "MOD_OR_NULL", "POW", "EQ", "EQ_NULL_SAFE", "NEQ", "LT", "LTE", "GT", "GTE", "AND", "OR"] as const;
 /** How a decimal quotient is rounded at its scale (contracts: `DecimalRounding`). The builders write the first. */
 export const ROUNDINGS = ["half_away_from_zero", "truncate"] as const;
 /** Each kernel: how many arguments it takes, then the options it may carry. `!` marks an option it always carries. */
@@ -45,7 +45,9 @@ export {
 export {
   DATE_DIFF_UNITS,
   TIME_DIFF_UNITS,
+  UNIX_TIMESTAMP_UNITS,
   type TimeDiffUnit,
+  type UnixTimestampUnit,
 } from "./types.ts";
 
 /** The literal a built-in holds as its argument `index` (from 1), of the type its shape fixes, or of `element`'s for `lit`. */
@@ -690,6 +692,11 @@ export class Ex {
     if (isDeferred(this) || isDeferred(other)) return defer((s) => resolveDeferred(this, s).eq(resolveDeferred(other, s)), mergedGrain(this, other), BOOL);
     return this.#compare("EQ", other);
   }
+  eqNullSafe(other: unknown): Ex {
+    if (isDeferred(this) || isDeferred(other)) return defer((s) => resolveDeferred(this, s).eqNullSafe(resolveDeferred(other, s)), mergedGrain(this, other), BOOL);
+    if (other === null) return this.isNull();
+    return this.#compare("EQ_NULL_SAFE", other);
+  }
   ne(other: unknown): Ex {
     if (isDeferred(this) || isDeferred(other)) return defer((s) => resolveDeferred(this, s).ne(resolveDeferred(other, s)), mergedGrain(this, other), BOOL);
     return this.#compare("NEQ", other);
@@ -837,6 +844,12 @@ export class Ex {
     return this.#derive(freeze({ kind: "in", arg: this.node, values: freeze(list) }), nullable(BOOL, this.rt.nullable));
   }
 
+  /** Negated membership test (`NOT IN`), matching `isIn(values).not()` (S27, decision 0184). */
+  notIn(values: unknown): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).notIn(values), this.grain, BOOL);
+    return this.isIn(values).not();
+  }
+
   /** Tests NULL only. NaN is a value (S3). */
   isNull(): Ex {
     if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).isNull(), this.grain, BOOL);
@@ -847,16 +860,44 @@ export class Ex {
     return this.isNull().not();
   }
 
-  /** The value where this is NULL: a `case` on `IS_NULL`, since a plan holds core nodes only (spec §3.1 rule 7). */
+  /** The value where this is NULL: a `case` on `IS_NULL`, since a plan holds core nodes only (spec §3.1 rule 7). Accepts untyped `Placeholder` and lossless numeric width widening (decision 0184). */
   fillNull(value: unknown): Ex {
     if (isDeferred(this) || isDeferred(value)) {
       return defer((s) => resolveDeferred(this, s).fillNull(resolveDeferred(value, s)), mergedGrain(this, value), this.rt);
     }
+    if (value instanceof Placeholder) {
+      checkBound(this);
+      if (this.rt === UNKNOWN) {
+        fail("E-TYPE", "The result of a server function or raw SQL fragment has an unknown type until declared with .as(type) (§5.5, §6.2).", {
+          suggestion: "Declare its return type with .as(type).",
+        });
+      }
+      const pNode: Node = freeze({ kind: "param", name: value.name, ...(value.required ? {} : { optional: true }) });
+      const isNull: Node = freeze({ kind: "unary", op: "IS_NULL", arg: this.node });
+      return this.#derive(freeze({ kind: "case", branches: freeze([freeze([isNull, pNode] as const)]), otherwise: this.node }), nullable(this.rt, false), this.grain);
+    }
     const rhs = this.#operand(value);
-    if (rhs.rt.text !== this.rt.text) fail("E-TYPE", `fillNull() requires a replacement of type ${name(this.rt)}, not ${name(rhs.rt)}.`);
+    let outRt: RType;
+    if (rhs.rt.text === this.rt.text) {
+      outRt = nullable(this.rt, rhs.rt.nullable);
+    } else if (this.rt.kind === "any") {
+      outRt = rhs.rt;
+    } else if (rhs.rt.kind === "any") {
+      outRt = nullable(this.rt, rhs.rt.nullable);
+    } else if (isNumeric(this.rt) && isNumeric(rhs.rt)) {
+      const merged = fullKeyType(this.rt, rhs.rt);
+      if (typeof merged === "string") {
+        return fail("E-TYPE", `fillNull() requires a replacement of type ${name(this.rt)}, not ${name(rhs.rt)}.`, {
+          suggestion: merged,
+        });
+      }
+      outRt = nullable(merged, rhs.rt.nullable);
+    } else {
+      return fail("E-TYPE", `fillNull() requires a replacement of type ${name(this.rt)}, not ${name(rhs.rt)}.`);
+    }
     const isNull: Node = freeze({ kind: "unary", op: "IS_NULL", arg: this.node });
     const outGrain: Grain = this.grain === "agg" || rhs.grain === "agg" ? "agg" : "row";
-    return this.#derive(freeze({ kind: "case", branches: freeze([freeze([isNull, rhs.node] as const)]), otherwise: this.node }), nullable(this.rt, rhs.rt.nullable), outGrain);
+    return this.#derive(freeze({ kind: "case", branches: freeze([freeze([isNull, rhs.node] as const)]), otherwise: this.node }), outRt, outGrain);
   }
   coalesce(...others: readonly unknown[]): Ex { return multiBuiltin("coalesce", [this, ...others]); }
 
@@ -941,6 +982,25 @@ export class Ex {
     return this.#derive(freeze({ kind: "cast", arg: this.node, to: type.text }), nullable(type.rt, this.rt.nullable || type.rt.nullable));
   }
 
+  /** Safe conversion on the server returning `Nullable(U)` (`NULL` when input is `NULL`, malformed, or out of range; S8, decision 0184). */
+  tryCast(to: unknown): Ex {
+    const type = typeSpec(to, "tryCast");
+    const base = nullable(type.rt, false);
+    if (!SCALAR_LIT.test(base.kind) || !base.text) {
+      fail("E-TYPE", `tryCast() requires a scalar target type, not ${type.text} (S8).`, {
+        suggestion: "ClickHouse only allows Nullable() over scalar types (not Array, Map, Tuple, or JSON).",
+      });
+    }
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).tryCast(to), this.grain, nullable(base, true));
+    checkBound(this);
+    if (this.rt === UNKNOWN) {
+      fail("E-TYPE", "The result of a server function or raw SQL fragment has an unknown type until declared with .as(type) (§5.5, §6.2).", {
+        suggestion: "Declare its return type with .as(type).",
+      });
+    }
+    return this.#derive(freeze({ kind: "builtin", name: "tryCast", args: freeze([this.node]), options: freeze({ type: base.text }) }), nullable(base, true));
+  }
+
   /** States a type without converting. A node of the plan, and a ledger entry (spec §5.5). */
   as(type: unknown): Ex {
     const stated = typeSpec(type, "as");
@@ -974,6 +1034,11 @@ export class Ex {
     if (isDeferred(this) || isDeferred(other)) return defer((s) => resolveDeferred(this, s).sub(resolveDeferred(other, s)), mergedGrain(this, other), ANY);
     return this.#arith("SUB", other);
   }
+  /** Reversed subtraction (`lhs - x`; decision 0184). */
+  rsub(lhs: unknown): Ex {
+    if (isDeferred(this) || isDeferred(lhs)) return defer((s) => resolveDeferred(this, s).rsub(resolveDeferred(lhs, s)), mergedGrain(this, lhs), ANY);
+    return this.#operand(lhs).sub(this);
+  }
   mul(other: unknown): Ex {
     if (isDeferred(this) || isDeferred(other)) return defer((s) => resolveDeferred(this, s).mul(resolveDeferred(other, s)), mergedGrain(this, other), ANY);
     return this.#arith("MUL", other);
@@ -991,6 +1056,28 @@ export class Ex {
     const outGrain: Grain = this.grain === "agg" || rhs.grain === "agg" ? "agg" : "row";
     if (rt.kind === "decimal") return this.#derive(freeze({ kind: "decimalDiv", num: this.node, den: rhs.node, scale: rt.scale ?? 0, rounding: ROUNDINGS[0] }), rt, outGrain);
     return this.#derive(freeze({ kind: "bin", op: "DIV", lhs: this.node, rhs: rhs.node }), rt, outGrain);
+  }
+
+  /** Reversed true division (`lhs / x`; decision 0184). */
+  rdiv(lhs: unknown): Ex {
+    if (isDeferred(this) || isDeferred(lhs)) return defer((s) => resolveDeferred(this, s).rdiv(resolveDeferred(lhs, s)), mergedGrain(this, lhs), ANY);
+    return this.#operand(lhs).div(this);
+  }
+
+  /** Safe division returning `NULL` when `den = 0`, either operand is `NULL`, or the float quotient is non-finite (`±Inf`/`NaN`; decision 0184). */
+  divOrNull(den: unknown): Ex {
+    if (isDeferred(this) || isDeferred(den)) return defer((s) => resolveDeferred(this, s).divOrNull(resolveDeferred(den, s)), mergedGrain(this, den), ANY);
+    const q = this.div(den);
+    if (q.rt.kind === "decimal") return q;
+    return q.finiteOrNull();
+  }
+
+  /** Safe division returning `0` whenever `divOrNull(den)` would return `NULL` (zero divisor, `NULL` operand, or non-finite float quotient); always non-nullable (decision 0184). */
+  divOrZero(den: unknown): Ex {
+    if (isDeferred(this) || isDeferred(den)) return defer((s) => resolveDeferred(this, s).divOrZero(resolveDeferred(den, s)), mergedGrain(this, den), ANY);
+    const q = this.divOrNull(den);
+    if (q.rt.kind === "any") return q.fillNull(new Ex(lit(0, FLOAT), q.grain, FLOAT, false));
+    return q.fillNull(0);
   }
 
   /** `Float64`. A JavaScript number is a `Float64` exponent. */
@@ -1102,6 +1189,18 @@ export class Ex {
     if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).nanToNull(), this.grain, nullable(this.rt));
     return this.#derive(this.#float("NAN_TO_NULL", "nanToNull"), nullable(this.rt));
   }
+  isFinite(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).isFinite(), this.grain, BOOL);
+    return this.#derive(this.#float("IS_FINITE", "isFinite"), nullable(BOOL, this.rt.nullable));
+  }
+  isInfinite(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).isInfinite(), this.grain, BOOL);
+    return this.#derive(this.#float("IS_INFINITE", "isInfinite"), nullable(BOOL, this.rt.nullable));
+  }
+  finiteOrNull(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).finiteOrNull(), this.grain, nullable(this.rt));
+    return this.#derive(this.#float("FINITE_OR_NULL", "finiteOrNull"), nullable(this.rt));
+  }
 
   /** NULL when the key is absent or NULL. Accepts literals, parameters, or key-typed row expressions. */
   at(key: unknown): Ex {
@@ -1141,7 +1240,7 @@ export class Ex {
   }
   /** Shorthand for `str.match(pattern)` on string expressions (contracts: `StringAccessors.matches`). */
   matches(pattern: unknown): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).matches(pattern), "row", BOOL);
+    if (isDeferred(this) || isDeferred(pattern)) return defer((s) => resolveDeferred(this, s).matches(resolveDeferred(pattern, s)), "row", BOOL);
     return (this.str["match"] as (p: unknown) => Ex)(pattern);
   }
 
@@ -1168,7 +1267,6 @@ export class Ex {
       }
       return argument(name, index, value);
     };
-    const text = (name: Builtin, value: unknown): Ex => of(name, BOOL, paramOrLit(name, value));
     const strExpr = (fnName: Builtin, value: unknown): { node: Node; nullable: boolean } => {
       if (typeof value === "string") return { node: lit(value, t.String.rt), nullable: false };
       if (value instanceof Placeholder) {
@@ -1179,10 +1277,22 @@ export class Ex {
       if (value instanceof Ex) {
         checkBound(value);
         if (value.grain !== "row") fail("E-COMBO", `${fnName}() applies to row expressions.`);
-        if (value.rt.kind !== "string" && value.rt.kind !== "any") fail("E-TYPE", `${fnName}() expects string arguments, not ${name(value.rt)}.`);
+        if (value.rt.kind !== "string" && value.rt.kind !== "any") {
+          if (value.node.kind === "param") {
+            const got = value.rt.nullable ? `Nullable(${value.rt.text})` : value.rt.text || value.rt.kind;
+            return fail("E-TYPE", `${fnName} expects a string, String parameter, or String expression, not param(${JSON.stringify(value.node.name)}, ${got}).`, {
+              suggestion: `Pass a string literal, an untyped param(${JSON.stringify(value.node.name)}), or a String expression (S25).`,
+            });
+          }
+          fail("E-TYPE", `${fnName}() expects string arguments, not ${name(value.rt)}.`);
+        }
         return { node: value.node, nullable: value.rt.nullable };
       }
       return fail("E-TYPE", `${fnName}() expects a string literal, String parameter, or string expression, not ${typeof value}.`);
+    };
+    const strPred = (fnName: Builtin, value: unknown): Ex => {
+      const a = strExpr(fnName, value);
+      return this.#builtin(fnName, "string", "a string", nullable(BOOL, a.nullable), [a.node]);
     };
     const padFn = (name: "str.padLeft" | "str.padRight") => takes(name, 2, (length: unknown, pad?: unknown): Ex => {
       if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0) {
@@ -1198,11 +1308,12 @@ export class Ex {
       lower: takes("str.lower", 0, () => of("str.lower", t.String.rt)),
       upper: takes("str.upper", 0, () => of("str.upper", t.String.rt)),
       slice: takes("str.slice", 2, (start: unknown, length?: unknown) => of("str.slice", t.String.rt, ...slice("str.slice", start, length))),
-      contains: takes("str.contains", 1, (needle: unknown) => text("str.contains", needle)),
-      startsWith: takes("str.startsWith", 1, (prefix: unknown) => text("str.startsWith", prefix)),
-      endsWith: takes("str.endsWith", 1, (suffix: unknown) => text("str.endsWith", suffix)),
-      like: takes("str.like", 1, (pattern: unknown) => text("str.like", pattern)),
-      ilike: takes("str.ilike", 1, (pattern: unknown) => text("str.ilike", pattern)),
+      contains: takes("str.contains", 1, (needle: unknown) => strPred("str.contains", needle)),
+      icontains: takes("str.icontains", 1, (needle: unknown) => strPred("str.icontains", needle)),
+      startsWith: takes("str.startsWith", 1, (prefix: unknown) => strPred("str.startsWith", prefix)),
+      endsWith: takes("str.endsWith", 1, (suffix: unknown) => strPred("str.endsWith", suffix)),
+      like: takes("str.like", 1, (pattern: unknown) => strPred("str.like", pattern)),
+      ilike: takes("str.ilike", 1, (pattern: unknown) => strPred("str.ilike", pattern)),
       concat: (...parts: unknown[]): Ex => {
         if (parts.length === 0) fail("E-TYPE", "str.concat() requires at least one string argument.");
         const nodes: Node[] = [];
@@ -1232,16 +1343,18 @@ export class Ex {
         if (this.rt.kind !== "string" && this.rt.kind !== "any") fail("E-TYPE", `str.split needs a string, not ${this.rt.text || this.rt.kind}.`);
         return this.#derive(freeze({ kind: "builtin", name: "str.split", args: freeze([this.node, paramOrLit("str.split", separator)]), options: freeze({}) }), arrayOf(t.String.rt));
       }),
-      match: takes("str.match", 1, (pattern: unknown) => text("str.match", pattern)),
+      match: takes("str.match", 1, (pattern: unknown) => strPred("str.match", pattern)),
       extract: takes("str.extract", 1, (pattern: unknown) => of("str.extract", t.String.rt, paramOrLit("str.extract", pattern))),
       extractAll: takes("str.extractAll", 1, (pattern: unknown): Ex => {
         if (this.grain !== "row") fail("E-COMBO", "str.extractAll applies to a row expression.");
         if (this.rt.kind !== "string" && this.rt.kind !== "any") fail("E-TYPE", `str.extractAll needs a string, not ${this.rt.text || this.rt.kind}.`);
         return this.#derive(freeze({ kind: "builtin", name: "str.extractAll", args: freeze([this.node, paramOrLit("str.extractAll", pattern)]), options: freeze({}) }), arrayOf(t.String.rt));
       }),
-      replaceRegex: takes("str.replaceRegex", 2, (pattern: unknown, replacement: unknown) =>
-        of("str.replaceRegex", t.String.rt, paramOrLit("str.replaceRegex", pattern, 1), paramOrLit("str.replaceRegex", replacement, 2)),
-      ),
+      replaceRegex: takes("str.replaceRegex", 2, (pattern: unknown, replacement: unknown): Ex => {
+        const a = strExpr("str.replaceRegex", pattern);
+        const b = strExpr("str.replaceRegex", replacement);
+        return this.#builtin("str.replaceRegex", "string", "a string", nullable(t.String.rt, a.nullable || b.nullable), [a.node, b.node]);
+      }),
       padLeft: padFn("str.padLeft"),
       padRight: padFn("str.padRight"),
       position: takes("str.position", 1, (needle: unknown): Ex => {
@@ -1411,6 +1524,16 @@ export class Ex {
         });
         return this.#derive(freeze({ kind: "builtin", name: "dt.parse", args: freeze([this.node]), options: nodeOpts }), nullable(target.rt, true));
       }),
+      toUnixTimestamp: takes("dt.toUnixTimestamp", 1, (unit?: unknown): Ex => {
+        const u = unit === undefined ? "s" : choice(unit, "dt.toUnixTimestamp unit", ...UNIX_TIMESTAMP_UNITS);
+        return this.#builtin("dt.toUnixTimestamp", "time", "a date or a time", t.Int64.rt, [], u === "s" ? {} : { unit: u as UnixTimestampUnit });
+      }),
+      endOfMonth: takes("dt.endOfMonth", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown): Ex =>
+        this.#calendar("lastDayOfMonth", "preserveDate", o),
+      ),
+      endOfWeek: takes("dt.endOfWeek", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown): Ex =>
+        this.#calendar("endOfWeek", "date32", o),
+      ),
     });
   }
 
@@ -1443,7 +1566,27 @@ export class Ex {
     return freeze({
       len: takes("arr.len", 0, () => this.#builtin("arr.len", "array", "an array", UINT64)),
       at: takes("arr.at", 1, (index: unknown) => this.#builtin("arr.at", "array", "an array", nullable(item), [intArg("arr.at", index, "index")])),
-      contains: takes("arr.contains", 1, (value: unknown) => this.#builtin("arr.contains", "array", "an array", BOOL, [argument("arr.contains", 1, value, item)])),
+      contains: takes("arr.contains", 1, (value: unknown) => {
+        if (this.grain !== "row") fail("E-COMBO", "arr.contains applies to a row expression.");
+        if (this.rt.kind !== "array" && this.rt.kind !== "any") fail("E-TYPE", `arr.contains needs an array, not ${this.rt.text || this.rt.kind}.`);
+        let valNode: Node;
+        if (value instanceof Placeholder) {
+          valNode = freeze({ kind: "param", name: value.name, ...(value.required ? {} : { optional: true as const }) });
+        } else if (value instanceof Ex) {
+          checkBound(value);
+          if (value.grain !== "row") fail("E-COMBO", "arr.contains() value must be a row expression.");
+          if (this.rt.kind === "array" && !comparable(item, value.rt)) {
+            fail("E-TYPE", `arr.contains() value must be comparable with ${name(item)}, not ${name(value.rt)}.`);
+          }
+          valNode = value.node;
+        } else if (value === null) {
+          if (item.kind === "any" || !item.text) fail("E-TYPE", "arr.contains(null) requires a known scalar array element type.");
+          valNode = nullLit(item, "arr.contains").node;
+        } else {
+          valNode = lit(value, item);
+        }
+        return this.#builtin("arr.contains", "array", "an array", BOOL, [valNode]);
+      }),
       map: takes("arr.map", 1, (fn: unknown) => {
         const { lambda, body } = this.#lambda("arr.map", fn);
         return this.#builtin("arr.map", "array", "an array", arrayOf(body.rt), [lambda]);
@@ -1691,6 +1834,14 @@ export class Ex {
   /** ISO Monday start of the calendar week (`Date32`). */
   startOfWeek(options?: unknown): Ex {
     return takes("startOfWeek", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("startOfWeek", "date32", o))(...(arguments as unknown as never[]));
+  }
+  /** Last day of the calendar month (alias of `lastDayOfMonth`; `Date` for `Date`, `Date32` for `Date32` or zoned timestamp). */
+  endOfMonth(options?: unknown): Ex {
+    return takes("endOfMonth", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("lastDayOfMonth", "preserveDate", o))(...(arguments as unknown as never[]));
+  }
+  /** ISO Sunday end of the calendar week (`Date32`). */
+  endOfWeek(options?: unknown): Ex {
+    return takes("endOfWeek", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("endOfWeek", "date32", o))(...(arguments as unknown as never[]));
   }
   /** Last day of the calendar quarter (`Date32`). */
   endOfQuarter(options?: unknown): Ex {
@@ -1977,9 +2128,10 @@ export class Ex {
   }
 
   #compare(op: BinOp, other: unknown): Ex {
+    const nullSafe = op === "EQ_NULL_SAFE";
     if (other instanceof Placeholder) {
       const node: Node = freeze({ kind: "param", name: other.name, ...(other.required ? {} : { optional: true }) });
-      return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: node }), nullable(BOOL, this.rt.nullable));
+      return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: node }), nullSafe ? BOOL : nullable(BOOL, this.rt.nullable));
     }
     const rhs = this.#operand(other);
     if (!comparable(this.rt, rhs.rt)) {
@@ -1992,7 +2144,7 @@ export class Ex {
     // A literal of another type beside a closed domain is still a value the domain must hold (S25).
     for (const [closed, { node }] of [[this, rhs], [rhs, this]] as const) if (closed.rt.kind === "enum" && node.kind === "lit" && node.value !== null && node.type !== closed.rt.text) canonical(node.value, closed.rt);
     const outGrain: Grain = this.grain === "agg" || rhs.grain === "agg" ? "agg" : "row";
-    return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: rhs.node }), nullable(BOOL, this.rt.nullable || rhs.rt.nullable), outGrain);
+    return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: rhs.node }), nullSafe ? BOOL : nullable(BOOL, this.rt.nullable || rhs.rt.nullable), outGrain);
   }
 
   #ordered(op: BinOp, other: unknown): Ex {
@@ -2094,7 +2246,7 @@ export class Ex {
     return this.#reduce(kernel, numbers(kernel, this.rt, ...more.map((ex) => ex.rt)) ? nullable(FLOAT) : ANY, options, ...more.map((ex) => ex.node));
   }
 
-  #float(op: "IS_NAN" | "NAN_TO_NULL", what: string): Node {
+  #float(op: "IS_NAN" | "NAN_TO_NULL" | "IS_FINITE" | "IS_INFINITE" | "FINITE_OR_NULL", what: string): Node {
     if (this.rt.kind !== "float" && this.rt.kind !== "any") fail("E-TYPE", `${what} needs a float, not ${name(this.rt)}.`);
     return freeze({ kind: "unary", op, arg: this.node });
   }
@@ -2169,9 +2321,9 @@ export class Ex {
     return this.#builtin(name, "time", "a date or a time", rt, [], { length: by });
   }
 
-  /** Calendar period-boundary helpers (`lastDayOfMonth`, `isEndOfMonth`, `startOfQuarter`, `startOfMonth`, `startOfYear`, `startOfWeek`, `endOfQuarter`, `endOfYear`). */
+  /** Calendar period-boundary helpers (`lastDayOfMonth`, `isEndOfMonth`, `startOfQuarter`, `startOfMonth`, `startOfYear`, `startOfWeek`, `endOfWeek`, `endOfQuarter`, `endOfYear`). */
   #calendar(
-    name: "lastDayOfMonth" | "isEndOfMonth" | "startOfQuarter" | "startOfMonth" | "startOfYear" | "startOfWeek" | "endOfQuarter" | "endOfYear",
+    name: "lastDayOfMonth" | "isEndOfMonth" | "startOfQuarter" | "startOfMonth" | "startOfYear" | "startOfWeek" | "endOfWeek" | "endOfQuarter" | "endOfYear",
     mode: "bool" | "preserveDate" | "date32",
     options?: unknown,
   ): Ex {
@@ -2448,11 +2600,153 @@ export function relativeDate(back: FixedDuration, zone: string): Ex {
   return new Ex(freeze({ kind: "relativeTime", back, date: tzName(zone) }), "row", t.Date32.rt, false);
 }
 
+/** "Now" minus `back` as a `Date32` calendar date in `tz` (default `"UTC"`), bound at execution (spec §11.3, L10, decisions 0069, 0184). */
+export function agoDate(back: unknown, options?: unknown): Ex {
+  const opts = options === undefined ? {} : given(options, "agoDate", "tz");
+  const zone = opts["tz"] === undefined ? "UTC" : tzName(opts["tz"]);
+  return relativeDate(fixedDuration(back), zone);
+}
+
 /** Now: a relative time of no length, the upper bound `last` writes (decisions/0037). `ago()` refuses a length of zero, as every length a user writes. */
 export const NOW = new Ex(freeze({ kind: "relativeTime", back: freeze({ kind: "fixed", ns: "0" }) }), "row", INSTANT, false);
 
 /** The relative current instant ("now", zero offset). Stays relative in permalinks and sealed queries (§11.3, decision 0107). */
 export const now = takes("now", 0, (): Ex => NOW);
+
+function combinePreds(kind: "all" | "any", preds: readonly unknown[]): Ex {
+  const active: unknown[] = [];
+  for (const p of preds) {
+    if (p !== undefined) active.push(p);
+  }
+  if (active.length === 0) return new Ex(lit(kind === "all", t.Bool.rt), "row", BOOL, false);
+  if (active.some((p) => isDeferred(p))) {
+    const frozen = freeze([...active]);
+    const dGrain: Grain = frozen.some((p) => p instanceof Ex && p.grain === "agg") ? "agg" : "row";
+    return defer((scope) => combinePreds(kind, frozen.map((p) => resolveDeferred(p, scope))), dGrain, BOOL);
+  }
+  const exs: Ex[] = [];
+  for (const p of active) {
+    if (!(p instanceof Ex)) fail("E-TYPE", `${kind}() expects boolean expressions or undefined, not ${p === null ? "null" : typeof p}.`);
+    checkBound(p);
+    if (!isBool(p.rt)) fail("E-TYPE", `${kind}() requires boolean expressions, not ${name(p.rt)}.`);
+    exs.push(p);
+  }
+  let acc = exs[0]!;
+  for (let i = 1; i < exs.length; i++) {
+    acc = kind === "all" ? acc.and(exs[i]!) : acc.or(exs[i]!);
+  }
+  return acc;
+}
+
+/** Variadic logical conjunction (`AND`) over predicates, skipping `undefined`; empty or all-`undefined` yields `lit(true, t.Bool)` (decision 0184). */
+export function all(...preds: readonly unknown[]): Ex { return combinePreds("all", preds); }
+
+/** Variadic logical disjunction (`OR`) over predicates, skipping `undefined`; empty or all-`undefined` yields `lit(false, t.Bool)` (decision 0184). */
+export function any(...preds: readonly unknown[]): Ex { return combinePreds("any", preds); }
+
+function coerceConcatPart(what: "concat" | "concatWs", part: unknown, outGrain: Grain): { readonly node: Node; readonly nullable: boolean; readonly ex?: Ex } {
+  if (typeof part === "string") {
+    if (illFormed(part)) fail("E-TYPE", `${what}() string literal contains unpaired surrogates.`);
+    return { node: lit(part, t.String.rt), nullable: false };
+  }
+  if (typeof part === "number") {
+    const text = Number.isNaN(part) ? "nan" : part === Infinity ? "inf" : part === -Infinity ? "-inf" : Object.is(part, -0) ? "-0" : String(part);
+    return { node: lit(text, t.String.rt), nullable: false };
+  }
+  if (typeof part === "bigint" || typeof part === "boolean") {
+    return { node: lit(String(part), t.String.rt), nullable: false };
+  }
+  if (part === null) {
+    return { node: nullLit(t.String.rt, what).node, nullable: true };
+  }
+  if (part instanceof Placeholder) {
+    const node: Node = freeze({ kind: "param", name: part.name, type: "String", ...(part.required ? {} : { optional: true as const }) });
+    nodeType.set(node, t.String.rt);
+    return { node, nullable: false };
+  }
+  if (part instanceof Ex) {
+    checkBound(part);
+    if (part.rt === UNKNOWN) {
+      fail("E-TYPE", "The result of a server function or raw SQL fragment has an unknown type until declared with .as(type) (§5.5, §6.2).", {
+        suggestion: "Declare its return type with .as(type).",
+      });
+    }
+    if (outGrain === "agg" && part.grain !== "agg" && part.node.kind !== "lit" && !isAggNeutral(part.node)) {
+      fail("E-COMBO", `Cannot mix an aggregate reduction with a row expression in ${what}().`);
+    }
+    if (part.rt.kind === "string" || part.rt.kind === "any") {
+      return { node: part.node, nullable: part.rt.nullable, ex: part };
+    }
+    if (!SCALAR_LIT.test(part.rt.kind)) {
+      fail("E-TYPE", `${what}() expects scalar literals or expressions, not ${name(part.rt)}.`);
+    }
+    const castEx = part.cast(t.String);
+    return { node: castEx.node, nullable: part.rt.nullable, ex: part };
+  }
+  return fail("E-TYPE", `${what}() expects string/scalar literals, parameters, null, or scalar expressions, not ${typeof part}.`);
+}
+
+/** Concatenates strings and auto-coerced scalar literals/expressions (`concat`); returns `NULL` if any part is `NULL` (decision 0184). */
+export function concat(...parts: readonly unknown[]): Ex {
+  if (parts.length === 0) fail("E-TYPE", "concat() requires at least 1 argument.");
+  if (parts.some((p) => isDeferred(p))) {
+    const frozen = freeze([...parts]);
+    const dGrain: Grain = frozen.some((p) => p instanceof Ex && p.grain === "agg") ? "agg" : "row";
+    return defer((scope) => concat(...frozen.map((p) => resolveDeferred(p, scope))), dGrain, t.String.rt);
+  }
+  const outGrain: Grain = parts.some((p) => p instanceof Ex && p.grain === "agg") ? "agg" : "row";
+  const coerced = parts.map((p) => coerceConcatPart("concat", p, outGrain));
+  const outNull = coerced.some((c) => c.nullable);
+  const made = coerced.length === 1
+    ? new Ex(coerced[0]!.node, outGrain, nullable(t.String.rt, outNull), false)
+    : new Ex(freeze({ kind: "builtin", name: "str.concat", args: freeze(coerced.map((c) => c.node)), options: freeze({}) }), outGrain, nullable(t.String.rt, outNull), false);
+  for (const c of coerced) {
+    if (c.ex) {
+      const dicts = exprDictionaries.get(c.ex);
+      if (dicts) { exprDictionaries.set(made, dicts); break; }
+    }
+  }
+  return made;
+}
+
+/** Concatenates non-NULL strings and auto-coerced scalars separated by constant `sep` (`arrayStringConcat`), skipping `NULL` parts (decision 0184). */
+export function concatWs(sep: unknown, ...parts: readonly unknown[]): Ex {
+  if (parts.length === 0) fail("E-TYPE", "concatWs() requires a separator and at least 1 part.");
+  if (isDeferred(sep) || parts.some((p) => isDeferred(p))) {
+    const frozen = freeze([...parts]);
+    const dGrain: Grain = frozen.some((p) => p instanceof Ex && p.grain === "agg") ? "agg" : "row";
+    return defer((scope) => concatWs(resolveDeferred(sep, scope), ...frozen.map((p) => resolveDeferred(p, scope))), dGrain, t.String.rt);
+  }
+  let sepNode: Node;
+  if (typeof sep === "string") {
+    if (illFormed(sep)) fail("E-TYPE", "concatWs() separator contains unpaired surrogates.");
+    sepNode = lit(sep, t.String.rt);
+  } else if (sep instanceof Placeholder) {
+    sepNode = freeze({ kind: "param", name: sep.name, type: "String", ...(sep.required ? {} : { optional: true as const }) });
+    nodeType.set(sepNode, t.String.rt);
+  } else if (sep instanceof Ex && sep.node.kind === "param" && sep.rt.text === "String" && !sep.rt.nullable) {
+    sepNode = sep.node;
+  } else {
+    return fail("E-TYPE", "concatWs() separator must be a string literal or String parameter (ClickHouse arrayStringConcat requires a constant separator).", {
+      suggestion: "Pass a plain JavaScript string or param(name).",
+    });
+  }
+  const outGrain: Grain = parts.some((p) => p instanceof Ex && p.grain === "agg") ? "agg" : "row";
+  const coerced = parts.map((p) => coerceConcatPart("concatWs", p, outGrain));
+  const made = new Ex(
+    freeze({ kind: "builtin", name: "str.concatWs", args: freeze([sepNode, ...coerced.map((c) => c.node)]), options: freeze({}) }),
+    outGrain,
+    t.String.rt,
+    false,
+  );
+  for (const c of coerced) {
+    if (c.ex) {
+      const dicts = exprDictionaries.get(c.ex);
+      if (dicts) { exprDictionaries.set(made, dicts); break; }
+    }
+  }
+  return made;
+}
 
 /** Infer the default ClickHouse runtime type for a bare JS literal in `when()` (decision 0118). */
 function whenLiteralType(value: unknown): RType | undefined {
@@ -2497,8 +2791,18 @@ function compareCanonicalOrder(a: Canonical, b: Canonical, rt: RType): number | 
   return undefined;
 }
 
-/** `if / else if / else` over row or aggregate expressions or bare JavaScript literals of one type (decisions 0118, 0179). With no `otherwise`, NULL where no branch holds. */
-export function when(branches: unknown, otherwise?: unknown): Ex {
+/** `if / else if / else` over row or aggregate expressions or bare JavaScript literals of one type, supporting both `when([[c, v], ...], otherwise?)` and 3-arg `when(cond, thenVal, elseVal?)` (decisions 0118, 0179, 0182, 0184). */
+export function when(branches: unknown, otherwise?: unknown, elseValue?: unknown): Ex {
+  if (branches instanceof Ex) {
+    if (arguments.length < 2) fail("E-TYPE", "when(condition, thenValue, elseValue?) requires a thenValue.");
+    return when([[branches, otherwise]], arguments.length >= 3 ? elseValue : undefined);
+  }
+  if (Array.isArray(branches) && arguments.length > 2) {
+    fail("E-TYPE", `when() takes at most 2 arguments with a branches array, got ${arguments.length}.`);
+  }
+  if (!Array.isArray(branches) && arguments.length >= 3) {
+    return when([[branches, otherwise]], elseValue);
+  }
   const pairs = list(Array.isArray(branches) ? branches : null);
   for (const pair of pairs) {
     // A pair, and not a longer list whose rest would be dropped.
@@ -2995,7 +3299,7 @@ export function nthValue(expr: unknown, n: unknown, options?: unknown): Ex {
   );
 }
 
-/** Shared builder for `coalesce`, `greatest`, and `least` (decision 0150). */
+/** Shared builder for `coalesce`, `greatest`, and `least` (decisions 0150, 0184). */
 export function multiBuiltin(op: "coalesce" | "greatest" | "least", rawArgs: readonly unknown[]): Ex {
   if (rawArgs.length < 2) fail("E-TYPE", `${op}() requires at least 2 arguments.`);
   if (rawArgs.some((a) => isDeferred(a))) {
@@ -3014,7 +3318,7 @@ export function multiBuiltin(op: "coalesce" | "greatest" | "least", rawArgs: rea
       }
       exs.push(a);
     } else if (a instanceof Placeholder) {
-      fail("E-PARAM", `Parameter ${JSON.stringify(a.name)} requires an explicit type outside comparisons: param(name, type).`);
+      // Untyped placeholder adopts the common expression type at bind time (S25, decision 0184).
     } else if (a === undefined || (op !== "coalesce" && a === null)) {
       fail("E-TYPE", op === "coalesce" ? "coalesce() arguments cannot be undefined." : `${op}() cannot take null or undefined directly (use nullable expressions instead).`);
     }
@@ -3043,6 +3347,9 @@ export function multiBuiltin(op: "coalesce" | "greatest" | "least", rawArgs: rea
         nodes.push(a.node);
         if (!a.rt.nullable && a.rt.kind !== "any") outNullable = false;
         else if (a.rt.kind === "any" && !a.rt.nullable) outNullable = false;
+      } else if (a instanceof Placeholder) {
+        nodes.push(freeze({ kind: "param", name: a.name, ...(a.required ? {} : { optional: true }) }));
+        outNullable = false;
       } else if (a === null) {
         if (!common.text) {
           fail("E-TYPE", "Cannot type NULL literal beside column of type unknown (S23).", {
@@ -3058,7 +3365,9 @@ export function multiBuiltin(op: "coalesce" | "greatest" | "least", rawArgs: rea
   } else {
     outNullable = exs.some((e) => e.rt.nullable);
     for (const a of rawArgs) {
-      nodes.push(a instanceof Ex ? a.node : lit(a, common));
+      if (a instanceof Ex) nodes.push(a.node);
+      else if (a instanceof Placeholder) nodes.push(freeze({ kind: "param", name: a.name, ...(a.required ? {} : { optional: true }) }));
+      else nodes.push(lit(a, common));
     }
   }
   const made = new Ex(freeze({ kind: "builtin", name: op, args: freeze(nodes), options: freeze({}) }), grain, nullable(common, outNullable), false);
@@ -3164,14 +3473,13 @@ function makeParam(required: boolean) {
 }
 
 /**
- * `str.startsWith`, `str.contains`, `str.endsWith`, `str.like`, or `str.ilike` with an expression for its needle (spec §4.4, §5.1, decision 0110):
- * a literal, a parameter of `String`, or the lower case of either.
+ * `str.startsWith`, `str.contains`, `str.icontains`, `str.endsWith`, `str.like`, or `str.ilike` with an expression for its needle (spec §4.4, §5.1, decisions 0110, 0184).
  */
-export function stringTest(name: "str.startsWith" | "str.contains" | "str.endsWith" | "str.like" | "str.ilike", hay: Ex, needle: Ex): Ex {
+export function stringTest(name: "str.startsWith" | "str.contains" | "str.icontains" | "str.endsWith" | "str.like" | "str.ilike", hay: Ex, needle: Ex): Ex {
   if (hay.grain !== "row") fail("E-COMBO", `${name} applies to a row expression.`);
   if (hay.rt.kind !== "string" && hay.rt.kind !== "any") fail("E-TYPE", `${name} needs a string, not ${hay.rt.text || hay.rt.kind}.`);
-  if (needle.rt.kind !== "string") fail("E-TYPE", `Search argument for ${name}() must be a String, not ${needle.rt.text || needle.rt.kind}.`);
-  return new Ex(freeze({ kind: "builtin", name, args: freeze([hay.node, needle.node]), options: freeze({}) }), "row", nullable(BOOL, hay.rt.nullable), false);
+  if (needle.rt.kind !== "string" && needle.rt.kind !== "any") fail("E-TYPE", `Search argument for ${name}() must be a String, not ${needle.rt.text || needle.rt.kind}.`);
+  return new Ex(freeze({ kind: "builtin", name, args: freeze([hay.node, needle.node]), options: freeze({}) }), "row", nullable(BOOL, hay.rt.nullable || needle.rt.nullable), false);
 }
 
 /** A placeholder bound later with `frame.bind` (S25, S26). */
@@ -3181,10 +3489,10 @@ export const param = Object.assign(takes("param", 2, makeParam(true)), { optiona
 // record of options with those keys. A member whose contract has a rest parameter is not here. The built-ins take
 // theirs where they are made (`str`, `bytes`, `dt`, `arr`, `map`).
 strict(Ex.prototype, {
-  eq: 1, ne: 1, lt: 1, le: 1, gt: 1, ge: 1, between: "3 minExclusive maxExclusive", clamp: 2, inRange: 2, isIn: 1, isNull: 0, notNull: 0, fillNull: 1, nullIf: 1, mapValues: 2, cast: 1, as: 1,
+  eq: 1, eqNullSafe: 1, ne: 1, lt: 1, le: 1, gt: 1, ge: 1, between: "3 minExclusive maxExclusive", clamp: 2, inRange: 2, isIn: 1, notIn: 1, isNull: 0, notNull: 0, fillNull: 1, nullIf: 1, mapValues: 2, cast: 1, tryCast: 1, as: 1,
   asc: "1 nulls collate", desc: "1 nulls collate",
-  and: 1, or: 1, not: 0, add: 1, sub: 1, mul: 1, div: 1, pow: 1, floordiv: 1, mod: 1, neg: 0, abs: 0, widen: 0, round: 1,
-  floor: 0, ceil: 0, sign: 0, ln: 0, log2: 0, log10: 0, exp: 0, sqrt: 0, erf: 0, erfc: 0, isNaN: 0, nanToNull: 0,
+  and: 1, or: 1, not: 0, add: 1, sub: 1, rsub: 1, mul: 1, div: 1, rdiv: 1, divOrNull: 1, divOrZero: 1, pow: 1, floordiv: 1, mod: 1, neg: 0, abs: 0, widen: 0, round: 1,
+  floor: 0, ceil: 0, sign: 0, ln: 0, log2: 0, log10: 0, exp: 0, sqrt: 0, erf: 0, erfc: 0, isNaN: 0, nanToNull: 0, isFinite: 0, isInfinite: 0, finiteOrNull: 0,
   at: 1, keys: 0, jsonPath: 2, jsonHas: 1, jsonKeys: 1, tupleAt: 1, tupleField: 1, plus: 1, minus: 1, matches: 1, unbrand: 0,
   count: 0, nunique: "1 approx", sum: 1, sumOrNull: 0, first: "1 orderBy", last: "1 orderBy",
   groupArray: 0, groupUniqArray: 0, stringAgg: 1, any: 0, anyLast: 0,

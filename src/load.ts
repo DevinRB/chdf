@@ -16,7 +16,7 @@
 import type { RoleOverlay, LoadOptions, Roles } from "../spec/contracts.ts";
 import { allowedCalls, collationName, dictName, fnName, ident, illFormed, jsonPathName } from "./classify.ts";
 import { ChdfError, fail } from "./errors.ts";
-import { BINARY, BUILTINS, KERNELS, ROUNDINGS, SCALAR_LIT, TIME_DIFF_UNITS, UNARY, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NULLS, SUPPORTS, checkParamName, isParamConst, misplaced, nodeType, type Node } from "./expr.ts";
+import { BINARY, BUILTINS, KERNELS, ROUNDINGS, SCALAR_LIT, TIME_DIFF_UNITS, UNARY, UNIX_TIMESTAMP_UNITS, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NULLS, SUPPORTS, checkParamName, isParamConst, misplaced, nodeType, type Node } from "./expr.ts";
 import { IR_VERSION, canonicalText, type Plan } from "./plan.ts";
 import { userName } from "./sql.ts";
 import { enumOf, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
@@ -425,17 +425,15 @@ export const TABLES: readonly Record<string, Shape>[] = [
         ),
       },
       undefined,
-      (made: { name: keyof typeof BUILTINS; args: Written[]; options: object }) => {
+      (made: { name: keyof typeof BUILTINS; args: Written[]; options: { unit?: string } }) => {
         // Each entry of `args` after the receiver is what the builder's table says it writes there: a literal, of the type
         // the table fixes where it fixes one, a lambda of one variable, or an expression (`expr` / `expr...`). What depends
-        // on the receiver or the value (the element's type, a start of 1 or more) is a plan-compile check (spec §5.1). The
-        // text a string matcher (`str.contains`, `str.startsWith`, `str.endsWith`, `str.like`, `str.ilike`, and `search`) looks for may
-        // also be a `String` parameter, or the `str.lower` of one or of a literal (decision 0110).
+        // on the receiver or the value (the element's type, a start of 1 or more) is a plan-compile check (spec §5.1).
+        // Constant-only string built-ins (`str.split`, `str.extract`, `str.extractAll`, `dt.format`, `arr.join`) accept
+        // either a `String` literal or a `String`/untyped parameter (decisions 0110, 0184).
         const { args, options } = BUILTINS[made.name];
         const given = made.args.slice(1);
-        const text = (arg: Written): boolean => (arg.kind === "lit" || arg.kind === "param") && (arg.type === "String" || arg.type === undefined);
-        const sought = made.name === "str.startsWith" || made.name === "str.contains" || made.name === "str.endsWith" || made.name === "str.like" || made.name === "str.ilike";
-        const strParam = sought || made.name === "str.split" || made.name === "str.match" || made.name === "str.extract" || made.name === "str.extractAll" || made.name === "str.replaceRegex" || made.name === "dt.format" || made.name === "arr.join";
+        const strParam = made.name === "str.split" || made.name === "str.extract" || made.name === "str.extractAll" || made.name === "dt.format" || made.name === "arr.join";
         const variadic = args.length >= 1 && args[args.length - 1]!.startsWith("expr...");
         const fits = (arg: Written, token: string): boolean =>
           token === "expr"
@@ -443,16 +441,22 @@ export const TABLES: readonly Record<string, Shape>[] = [
             : token === "fn"
               ? arg.kind === "lambda" && arg.params?.length === 1
               : (arg.kind === "lit" && (token === "lit" || arg.type === token)) ||
-                (strParam && (arg.kind === "param" && (arg.type === undefined || arg.type === "String"))) ||
-                (sought && (text(arg) || (arg.kind === "builtin" && arg.name === "str.lower" && arg.args?.length === 1 && text(arg.args[0]!))));
+                (strParam && arg.kind === "param" && (arg.type === undefined || arg.type === "String"));
         const argsOk = variadic
           ? given.length >= 1
           : given.length >= args.filter((token) => !token.endsWith("?")).length &&
             given.length <= args.length &&
             given.every((arg, i) => fits(arg, args[i]!.replace("?", "")));
+        const concatWsOk = made.name !== "str.concatWs" || (made.args.length >= 2 && (
+          (made.args[0]!.kind === "lit" && made.args[0]!.type === "String" && (made.args[0] as { value?: unknown }).value !== null) ||
+          (made.args[0]!.kind === "param" && (made.args[0]!.type === undefined || made.args[0]!.type === "String"))
+        ));
+        const unixUnitOk = made.name !== "dt.toUnixTimestamp" || made.options.unit === undefined || (UNIX_TIMESTAMP_UNITS as readonly string[]).includes(made.options.unit);
         if (
           made.args.length === 0 ||
           !argsOk ||
+          !concatWsOk ||
+          !unixUnitOk ||
           Object.keys(made.options).some((option) => !options.includes(option) && !options.includes(`${option}!`)) ||
           options.some((option) => option.endsWith("!") && !Object.hasOwn(made.options, option.slice(0, -1)))
         ) {

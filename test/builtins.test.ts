@@ -19,7 +19,7 @@ import {
   isExpensiveBuiltin,
 } from "../src/builtins.ts";
 import { fromRows } from "../src/io.ts";
-import { ChdfError, canonicalize, catalog, lit, loadPlan, param, parseSource, t, tableRef, toLocal, toSource } from "../src/index.ts";
+import { ChdfError, canonicalize, catalog, concatWs, lit, loadPlan, param, parseSource, t, tableRef, toLocal, toSource } from "../src/index.ts";
 import type { Plan } from "../src/plan.ts";
 import { t as tImpl, type RType } from "../src/types.ts";
 import { interpret } from "./reference.ts";
@@ -41,11 +41,13 @@ const CASES: Record<Builtin, BuiltinCase> = {
   "str.upper": { build: (r) => r.s.str.upper(), refSupported: true },
   "str.slice": { build: (r) => r.s.str.slice(1, 2), refSupported: true },
   "str.contains": { build: (r) => r.s.str.contains("a"), keyCol: "s", expectedKeyEffect: "wrapped", refSupported: true },
+  "str.icontains": { build: (r) => r.s.str.icontains("A"), keyCol: "s", expectedKeyEffect: "wrapped", refSupported: true },
   "str.startsWith": { build: (r) => r.s.str.startsWith("a"), keyCol: "s", expectedKeyEffect: "prefix", refSupported: true },
   "str.endsWith": { build: (r) => r.s.str.endsWith("a"), keyCol: "s", expectedKeyEffect: "wrapped", refSupported: true },
   "str.like": { build: (r) => r.s.str.like("a%"), keyCol: "s", expectedKeyEffect: "wrapped", refSupported: true },
   "str.ilike": { build: (r) => r.s.str.ilike("A%"), keyCol: "s", expectedKeyEffect: "wrapped", refSupported: true },
   "str.concat": { build: (r) => r.s.str.concat("-", r.s2), refSupported: true },
+  "str.concatWs": { build: (r) => concatWs("-", r.s, r.s2), refSupported: true },
   "str.replace": { build: (r) => r.s.str.replace("a", "z"), refSupported: true },
   "str.replaceOne": { build: (r) => r.s.str.replaceOne("a", "z"), refSupported: true },
   "str.trim": { build: (r) => r.s.str.trim(), refSupported: true },
@@ -75,6 +77,7 @@ const CASES: Record<Builtin, BuiltinCase> = {
   "dt.quarter": { build: (r) => r.ts.dt.quarter(), refSupported: true },
   "dt.format": { build: (r) => r.ts.dt.format("%Y-%m-%d"), refSupported: true },
   "dt.parse": { build: (r) => r.s.dt.parse({ tz: "UTC" }), refSupported: true },
+  "dt.toUnixTimestamp": { build: (r) => r.ts.dt.toUnixTimestamp("ms"), refSupported: true },
   "arr.len": { build: (r) => r.arr.arr.len(), refSupported: true },
   "arr.at": { build: (r) => r.arr.arr.at(1), refSupported: true },
   "arr.contains": { build: (r) => r.arr.arr.contains(2), refSupported: true },
@@ -111,6 +114,7 @@ const CASES: Record<Builtin, BuiltinCase> = {
   startOfMonth: { build: (r) => r.ts.startOfMonth({ tz: "UTC" }), refSupported: true },
   startOfYear: { build: (r) => r.ts.startOfYear({ tz: "UTC" }), refSupported: true },
   startOfWeek: { build: (r) => r.ts.startOfWeek({ tz: "UTC" }), refSupported: true },
+  endOfWeek: { build: (r) => r.ts.endOfWeek({ tz: "UTC" }), refSupported: true },
   endOfQuarter: { build: (r) => r.ts.endOfQuarter({ tz: "UTC" }), refSupported: true },
   endOfYear: { build: (r) => r.ts.endOfYear({ tz: "UTC" }), refSupported: true },
   addYears: { build: (r) => r.ts.addYears(1, { tz: "UTC" }), refSupported: true },
@@ -131,6 +135,7 @@ const CASES: Record<Builtin, BuiltinCase> = {
   least: { build: (r) => r.x.least(1.5, 0), refSupported: true },
   nullIf: { build: (r) => r.x.nullIf(0), refSupported: true },
   clamp: { build: (r) => r.x.clamp(0, 1), refSupported: true },
+  tryCast: { build: (r) => r.s.tryCast(t.Float64), refSupported: true },
   unbrand: { build: (r) => r.s.unbrand(), keyCol: "s", expectedKeyEffect: "monotonic", refSupported: true },
 };
 
@@ -274,7 +279,7 @@ test("L8, L11, L13, L15 [fixture]: every built-in compiles through expr, canonic
   }
 });
 
-test("L5, S19 [fixture]: every built-in matches its registry local support in toLocal() (all 96 supported)", () => {
+test("L5, S19 [fixture]: every built-in matches its registry local support in toLocal() (all 101 supported)", () => {
   const registry = buildBuiltinRegistry();
   const tbl = fromRows(
     [
@@ -344,11 +349,11 @@ test("L5, S19 [fixture]: every built-in matches its registry local support in to
       );
     }
   }
-  assert.equal(supportedCount, 96);
+  assert.equal(supportedCount, 101);
   assert.equal(unsupportedCount, 0);
 });
 
-test("L3, S3 [fixture]: reference interpreter handles all 94 modeled built-ins and cleanly refuses jsonPath/tupleAt", () => {
+test("L3, S3 [fixture]: reference interpreter handles all 99 modeled built-ins and cleanly refuses jsonPath/tupleAt", () => {
   const registry = buildBuiltinRegistry();
   const modeledCols = [
     { name: "s", type: "String" },
@@ -414,7 +419,7 @@ test("L3, S3 [fixture]: reference interpreter handles all 94 modeled built-ins a
       assert.throws(() => interpret(plan, tables), /does not (?:know|model)/, `${name} expected reference interpreter refusal`);
     }
   }
-  assert.equal(refSupported, 94);
+  assert.equal(refSupported, 99);
   assert.equal(refUnsupported, 2);
 });
 
@@ -545,10 +550,11 @@ test("S19, S25, L3 [fixture]: str.replaceRegex matches ClickHouse across backref
     assert.equal(badRef.failure?.code, 36);
   }
 
-  // Builder-time type refusals: expression or non-String parameter arguments fail with E-TYPE.
-  assert.throws(() => frame.select((r) => ({ bad: r.s.str.replaceRegex(r.s as never, "") })), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
-  assert.throws(() => frame.select((r) => ({ bad: r.s.str.replaceRegex("a", r.s as never) })), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  // Builder-time type checks (decision 0184): String expressions are accepted; non-String expressions/parameters fail with E-TYPE.
+  assert.doesNotThrow(() => frame.select((r) => ({ ok: r.s.str.replaceRegex(r.s, r.ns) })));
+  assert.throws(() => frame.select((r) => ({ bad: r.s.str.replaceRegex(r.id as never, "") })), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => frame.select((r) => ({ bad: r.s.str.replaceRegex("a", r.id as never) })), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
   assert.throws(() => frame.select((r) => ({ bad: r.s.str.replaceRegex(param("n", t.Int64) as never, "") })), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
-  assert.throws(() => frame.select((r) => ({ bad: r.s.str.replaceRegex("a", param("n", t.Nullable(t.String)) as never) })), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => frame.select((r) => ({ bad: r.s.str.replaceRegex("a", param("n", t.Int64) as never) })), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
 });
 

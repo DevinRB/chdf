@@ -749,19 +749,24 @@ class Machine {
           node.branches[0]![0].kind === "unary" &&
           node.branches[0]![0].op === "IS_NULL" &&
           JSON.stringify(node.branches[0]![0].arg) === JSON.stringify(node.otherwise);
-        const pairs = node.branches.map(([c, v]) => [this.prepare(c, cols), this.prepare(v, cols)] as const);
         const otherwise = node.otherwise !== null ? this.prepare(node.otherwise, cols) : null;
-        const baseTy = pairs[0]![1].ty;
+        const pairs = node.branches.map(([c, v], i) => [
+          this.prepare(c, cols),
+          this.prepare(v, cols, fillNull && i === 0 && otherwise ? otherwise.ty : undefined),
+        ] as const);
+        const rawBaseTy = pairs[0]![1].ty;
+        const baseTy = fillNull && otherwise ? commonBuiltInTyRef([otherwise.ty, rawBaseTy]) : rawBaseTy;
         const resNull = fillNull ? pairs[0]![1].ty.nullable : otherwise === null || otherwise.ty.nullable || pairs.some(([, v]) => v.ty.nullable);
         const reduced = pairs.some(([c, v]) => c.reduced || v.reduced) || otherwise?.reduced === true;
         const approx = pairs.some(([c, v]) => c.approx || v.approx) || otherwise?.approx === true;
+        const coerce = (v: Value, from: Ty): Value => (v === null || from.text === baseTy.text ? v : castValue(v, from, baseTy));
         return {
           ty: orNull(baseTy, resNull),
           reduced,
           approx,
           at: (row, group) => {
-            for (const [cond, val] of pairs) if (cond.at(row, group) === true) return val.at(row, group);
-            return otherwise ? otherwise.at(row, group) : null;
+            for (const [cond, val] of pairs) if (cond.at(row, group) === true) return coerce(val.at(row, group), val.ty);
+            return otherwise ? coerce(otherwise.at(row, group), otherwise.ty) : null;
           },
         };
       }
@@ -933,6 +938,24 @@ class Machine {
         },
       };
     }
+    if (node.name === "str.concatWs") {
+      const sepP = this.prepare(node.args[0]!, cols, STRING);
+      const parts = node.args.slice(1).map((a) => this.prepare(a, cols, STRING));
+      const reduced = sepP.reduced === true || parts.some((p) => p.reduced === true);
+      return {
+        ty: STRING,
+        reduced,
+        at: (row, group) => {
+          const sep = String(sepP.at(row, group) ?? "");
+          const out: string[] = [];
+          for (const p of parts) {
+            const v = p.at(row, group);
+            if (v !== null) out.push(String(v));
+          }
+          return out.join(sep);
+        },
+      };
+    }
     const hay = this.prepare(node.args[0]!, cols);
     switch (node.name) {
       case "str.len":
@@ -942,12 +965,13 @@ class Machine {
       case "str.startsWith":
       case "str.endsWith":
       case "str.contains":
+      case "str.icontains":
       case "str.like":
       case "str.ilike":
       case "bytes.len":
       case "bytes.slice": {
         if (hay.ty.kind !== "string") return refuse(`${node.name} of ${hay.ty.text}`);
-        const rest = node.args.slice(1).map((a) => this.prepare(a, cols));
+        const rest = node.args.slice(1).map((a) => this.prepare(a, cols, STRING));
         const reduced = hay.reduced === true || rest.some((r) => r.reduced === true);
         const both = (f: (a: string, b: string) => boolean): Prepared => ({
           ty: orNull(BOOL, hay.ty.nullable || rest[0]!.ty.nullable),
@@ -975,6 +999,7 @@ class Machine {
           case "str.startsWith": return both((a, b) => a.startsWith(b));
           case "str.endsWith": return both((a, b) => a.endsWith(b));
           case "str.contains": return both((a, b) => a.includes(b));
+          case "str.icontains": return both((a, b) => a.toLowerCase().includes(b.toLowerCase()));
           case "str.like": return both((a, b) => likeRegex(b, false).test(a));
           case "str.ilike": return both((a, b) => likeRegex(b, true).test(a));
           case "bytes.len": return { ty: orNull(UINT64, hay.ty.nullable), reduced, at: (row, group) => ((v) => (v === null ? null : BigInt(utf8.encode(v as string).length)))(hay.at(row, group)) };
@@ -1304,10 +1329,11 @@ class Machine {
       case "startOfMonth":
       case "startOfYear":
       case "startOfWeek":
+      case "endOfWeek":
       case "endOfQuarter":
       case "endOfYear": {
         const isBool = node.name === "isEndOfMonth";
-        const forceDate32 = node.name === "startOfWeek" || node.name === "endOfQuarter" || node.name === "endOfYear";
+        const forceDate32 = node.name === "startOfWeek" || node.name === "endOfWeek" || node.name === "endOfQuarter" || node.name === "endOfYear";
         const dateOutTy = !forceDate32 && hay.ty.kind === "date" && hay.ty.text === "Date" ? parseType("Date") : parseType("Date32");
         const outTy = orNull(isBool ? BOOL : dateOutTy, hay.ty.nullable);
         const daysInMonthRef = (y: number, m: number): number =>
@@ -1315,9 +1341,11 @@ class Machine {
         const evalYmd = (ymd: { readonly y: number; readonly m: number; readonly d: number }): boolean | bigint => {
           if (isBool) return ymd.d === daysInMonthRef(ymd.y, ymd.m);
           let out: bigint;
-          if (node.name === "startOfWeek") {
+          if (node.name === "startOfWeek" || node.name === "endOfWeek") {
             const { isoDow } = isoWeekInfo(ymd.y, ymd.m, ymd.d);
-            out = BigInt(daysFromYMD(ymd.y, ymd.m, ymd.d)) - BigInt(isoDow - 1);
+            out = node.name === "startOfWeek"
+              ? BigInt(daysFromYMD(ymd.y, ymd.m, ymd.d)) - BigInt(isoDow - 1)
+              : BigInt(daysFromYMD(ymd.y, ymd.m, ymd.d)) + BigInt(7 - isoDow);
           } else {
             let targetMonth = ymd.m;
             let targetDay = 1;
@@ -1835,6 +1863,22 @@ class Machine {
           },
         };
       }
+      case "dt.toUnixTimestamp": {
+        if (hay.ty.kind !== "date" && hay.ty.kind !== "time") return refuse(`dt.toUnixTimestamp of ${hay.ty.text}`);
+        const unit = (node.options.unit ?? "s") as "s" | "ms" | "us" | "ns";
+        const targetScale = unit === "s" ? 0 : unit === "ms" ? 3 : unit === "us" ? 6 : 9;
+        return {
+          ty: orNull(INT(64, true), hay.ty.nullable),
+          reduced: hay.reduced === true,
+          at: (row, group) => {
+            const v = hay.at(row, group);
+            if (v === null) return null;
+            if (hay.ty.kind === "date") return (v as bigint) * 86_400n * 10n ** BigInt(targetScale);
+            const prec = hay.ty.scale;
+            return targetScale >= prec ? (v as bigint) * 10n ** BigInt(targetScale - prec) : (v as bigint) / 10n ** BigInt(prec - targetScale);
+          },
+        };
+      }
       case "floor":
       case "ceil": {
         if (!numeric(hay.ty)) return refuse(`${node.name} of ${hay.ty.text}`);
@@ -2158,6 +2202,70 @@ class Machine {
           },
         };
       }
+      case "tryCast": {
+        const innerType = node.options.type!.replace(/^Nullable\((.*)\)$/, "$1");
+        const target = orNull(parseType(innerType), false);
+        return {
+          ty: orNull(target, true),
+          reduced: hay.reduced === true,
+          approx: hay.approx === true,
+          at: (row, group) => {
+            const v = hay.at(row, group);
+            if (v === null) return null;
+            if (hay.ty.text === target.text) return v;
+            if (target.kind === "enum") {
+              if (typeof v === "string") return target.labels.includes(v) ? v : null;
+              if (typeof v === "bigint") {
+                const pairs = [...target.text.matchAll(/'((?:\\.|[^'\\])*)'\s*=\s*(-?\d+)/g)];
+                const found = pairs.find((m) => BigInt(m[2]!) === v);
+                return found ? found[1]!.replace(/\\'/g, "'") : null;
+              }
+              return null;
+            }
+            if (target.kind === "date") {
+              if (typeof v === "string") {
+                if (v.trim() !== v) return null;
+                return parseDateTimeRef(v, target, "UTC");
+              }
+              if (hay.ty.kind === "date") return inTimeRange(v as bigint, target) ? v : null;
+              if (hay.ty.kind === "int") return inTimeRange(v as bigint, target) ? v : null;
+              if (hay.ty.kind === "time") {
+                const secs = floorDiv(v as bigint, 10n ** BigInt(hay.ty.scale));
+                const w = wallParts(secs, zoneOfTy(hay.ty) ?? "UTC");
+                const days = BigInt(daysFromYMD(w.y, w.m, w.d));
+                return inTimeRange(days, target) ? days : null;
+              }
+              return null;
+            }
+            if (target.kind === "time") {
+              const tz = zoneOfTy(target) ?? "UTC";
+              if (typeof v === "string") {
+                if (v.trim() !== v) return null;
+                return parseDateTimeRef(v, target, tz);
+              }
+              if (hay.ty.kind === "int") {
+                const ticks = (v as bigint) * 10n ** BigInt(target.scale);
+                return inTimeRange(ticks, target) ? ticks : null;
+              }
+            }
+            if (target.kind === "bool") {
+              if (typeof v === "bigint") return v === 0n ? false : v === 1n ? true : null;
+              if (typeof v === "number") return v === 0 ? false : v === 1 ? true : null;
+              if (typeof v === "string") {
+                const s = v.toLowerCase();
+                if (s === "true" || s === "1" || s === "t" || s === "y" || s === "yes" || s === "on" || s === "enable" || s === "enabled") return true;
+                if (s === "false" || s === "0" || s === "f" || s === "n" || s === "no" || s === "off" || s === "disable" || s === "disabled") return false;
+                return null;
+              }
+            }
+            try {
+              return castValue(v, hay.ty, target);
+            } catch {
+              return null;
+            }
+          },
+        };
+      }
       case "unbrand": {
         if (hay.ty.kind !== "string") return refuse(`unbrand of ${hay.ty.text}`);
         return hay;
@@ -2177,6 +2285,9 @@ class Machine {
       case "IS_NULL": return { ty: BOOL, at: (row, group) => arg.at(row, group) === null };
       case "IS_NAN": return { ty: orNull(BOOL, arg.ty.nullable), at: (row, group) => ((v) => (v === null ? null : Number.isNaN(v as number)))(arg.at(row, group)) };
       case "NAN_TO_NULL": return { ty: orNull(arg.ty, true), at: (row, group) => ((v) => (v === null || (typeof v === "number" && Number.isNaN(v)) ? null : v))(arg.at(row, group)) };
+      case "IS_FINITE": return { ty: orNull(BOOL, arg.ty.nullable), at: (row, group) => ((v) => (v === null ? null : Number.isFinite(v as number)))(arg.at(row, group)) };
+      case "IS_INFINITE": return { ty: orNull(BOOL, arg.ty.nullable), at: (row, group) => ((v) => (v === null ? null : typeof v === "number" && !Number.isFinite(v) && !Number.isNaN(v)))(arg.at(row, group)) };
+      case "FINITE_OR_NULL": return { ty: orNull(arg.ty, true), at: (row, group) => ((v) => (v === null || (typeof v === "number" && !Number.isFinite(v)) ? null : v))(arg.at(row, group)) };
       case "NEG": case "ABS": {
         const op = node.op === "NEG" ? "neg" : "abs";
         const ty = orNull(resultType((table.unary[op] as Record<string, string>)[typeKey(arg.ty)], `${op} of ${arg.ty.text}`, arg.ty), arg.ty.nullable);
@@ -2316,6 +2427,26 @@ class Machine {
           if (Math.abs(q) >= 2 ** 53 && Number.isFinite(q)) this.indeterminate.add("float-mod-range");
           return back(a - b * q);
         });
+      }
+      case "EQ_NULL_SAFE": {
+        for (const side of [node.lhs, node.rhs]) if (side.kind === "lit" && side.value === "NaN" && parseType(side.type).kind === "float") refuse("NaN written in a comparison, which does not compile (S27)");
+        const [ta, tb] = [lhs.ty, rhs.ty];
+        const wide = (ta.kind === "decimal" || tb.kind === "decimal") && past128(...[ta, tb].filter((ty) => ty.kind === "decimal"));
+        const places = ta.kind === "decimal" && tb.kind === "decimal" ? tb.scale - ta.scale : 0;
+        return {
+          ty: BOOL,
+          at: (row, group) => {
+            const a = lhs.at(row, group);
+            const b = rhs.at(row, group);
+            if (a === null && b === null) return true;
+            if (a === null || b === null) return false;
+            if (wide && ta.kind === "decimal" && tb.kind === "decimal" && places !== 0 && !fitsBits((places > 0 ? (a as bigint) : (b as bigint)) * 10n ** BigInt(Math.abs(places)), 256)) this.indeterminate.add("decimal-past-256");
+            if (wide && (ta.kind === "int" || tb.kind === "int") && past76((ta.kind === "decimal" ? a : b) as bigint)) this.indeterminate.add("decimal-past-256");
+            if ((typeof a === "number" && Number.isNaN(a)) || (typeof b === "number" && Number.isNaN(b))) return false;
+            if (this.#nearStatistic(a, lhs.ty, lhsLoose, b, rhs.ty, rhsLoose)) this.indeterminate.add("float-statistic-step");
+            return this.#compare(a, lhs.ty, b, rhs.ty, false) === 0;
+          },
+        };
       }
       case "EQ": case "NEQ": case "LT": case "LTE": case "GT": case "GTE": {
         const op = node.op;

@@ -100,14 +100,14 @@ method         = binary, ws, one
                | ( "decimalDiv" | "shift" ), ws, "(", ws, value, { ws, ",", ws, option }, ws, ")"
                | ( "cast" | "as" ), ws, "(", ws, type, ws, ")"
                | builtin, ws, arguments ;
-binary         = "add" | "sub" | "mul" | "div" | "floordiv" | "mod" | "pow" | "eq" | "ne" | "lt" | "le" | "gt" | "ge"
+binary         = "add" | "sub" | "mul" | "div" | "floordiv" | "mod" | "pow" | "eq" | "eqNullSafe" | "ne" | "lt" | "le" | "gt" | "ge"
                | "and" | "or" ;
-unary          = "not" | "isNull" | "neg" | "abs" | "isNaN" | "nanToNull" ;
+unary          = "not" | "isNull" | "neg" | "abs" | "isNaN" | "nanToNull" | "isFinite" | "isInfinite" | "finiteOrNull" ;
 reduction      = "count" | "sum" | "mean" | "min" | "max" | "nunique" | "quantile" | "std" | "var" | "cov" | "corr"
                | "wavg" | "first" | "last" | "argMax" | "argMin" | "ewm" | "groupArray" | "groupUniqArray" | "stringAgg" | "any" | "anyLast" ;
 (* A reduction, and only a reduction, takes the rows it reads and whether it reads each value once. *)
 reduced        = { ws, ".", ws, ( "where", ws, one | "distinct", ws, none ) } ;
-builtin        = ( "str" | "dt" | "arr" | "bytes" | "map" ), ws, ".", ws, word | "jsonPath" | "jsonHas" | "jsonKeys" | "tupleAt" | "tupleField" | "keys" | "plus" | "minus" | "lastDayOfMonth" | "isEndOfMonth" | "addMonths" | "addDays" | "startOfQuarter" | "startOfMonth" | "startOfYear" | "startOfWeek" | "endOfQuarter" | "endOfYear" | "addYears" | "addWeeks" | "round" | "floor" | "ceil" | "sign" | "ln" | "log2" | "log10" | "exp" | "sqrt" | "erf" | "erfc" | "coalesce" | "greatest" | "least" | "nullIf" | "clamp" | "unbrand" ;
+builtin        = ( "str" | "dt" | "arr" | "bytes" | "map" ), ws, ".", ws, word | "jsonPath" | "jsonHas" | "jsonKeys" | "tupleAt" | "tupleField" | "keys" | "plus" | "minus" | "lastDayOfMonth" | "isEndOfMonth" | "addMonths" | "addDays" | "startOfQuarter" | "startOfMonth" | "startOfYear" | "startOfWeek" | "endOfWeek" | "endOfQuarter" | "endOfYear" | "addYears" | "addWeeks" | "round" | "floor" | "ceil" | "sign" | "ln" | "log2" | "log10" | "exp" | "sqrt" | "erf" | "erfc" | "coalesce" | "greatest" | "least" | "nullIf" | "clamp" | "tryCast" | "unbrand" ;
 one            = "(", ws, value, ws, ")" ;
 none           = "(", ws, ")" ;
 

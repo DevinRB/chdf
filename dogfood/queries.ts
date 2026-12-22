@@ -8,7 +8,7 @@
 // clock. The report passes one fixed timestamp to every query via `sql({ now })`
 // (either the fixture timestamp or the live run's timestamp).
 
-import { aggFn, ago, coalesce, count, createModel, cumeDist, desc, dictGet, expr, fromRequest, greatest, law, lit, now, nthValue, ntile, param, percentRank, rank, rollup, rowNumber, safeValidateRequest, subquery, summarize, t, tableRef, validateRequest, when, where, type AnyFrame, type TFloat } from "../src/index.ts";
+import { aggFn, ago, agoDate, all, any, coalesce, concat, concatWs, count, createModel, cumeDist, desc, dictGet, expr, fromRequest, greatest, law, lit, now, nthValue, ntile, param, percentRank, rank, rollup, rowNumber, safeValidateRequest, subquery, summarize, t, tableRef, validateRequest, when, where, type AnyFrame, type TFloat } from "../src/index.ts";
 import { analytics } from "../src/packs/analytics.ts";
 import { qf } from "../src/packs/qf.ts";
 import { ts } from "../src/packs/ts.ts";
@@ -1287,6 +1287,71 @@ export const questions: readonly Question[] = [
         })
         .sortBy("milestone");
     },
+  },
+  {
+    id: "issue-expr-sugar-audit",
+    asks: "For open or recent milestone issues not dropped, how do 3-arg when(), safe division, finiteness guards, tryCast, null-safe equality, all/any combinators, concat/concatWs, agoDate, str.icontains, arr.contains(expr), and temporal end-of-period/epoch accessors summarize them?",
+    // Exercises 3-arg when() (Expr & Agg), divOrNull/divOrZero/rsub/rdiv, isFinite/isInfinite/finiteOrNull (Expr & Agg),
+    // tryCast, notIn, eqNullSafe, all/any (with undefined skipped), concat/concatWs, agoDate, arr.contains(expr),
+    // str.icontains, dt.toUnixTimestamp, endOfMonth/endOfWeek (and dt.* aliases), Enum-keyed mapValues, and widened fillNull (#574, decision 0184).
+    frame: () =>
+      issues
+        .filter((r) =>
+          all(
+            any(r.state.eq("open"), r.created_at.endOfWeek({ tz: "UTC" }).ge(agoDate("365d", { tz: "UTC" }))),
+            r.kind.notIn(["experiment"]),
+            undefined,
+          ),
+        )
+        .assign((r) => ({
+          tag_line: concat("#", r.number, ": ", r.title),
+          meta_summary: concatWs(" | ", r.milestone.nullIf(""), r.assignee.nullIf(""), r.kind.nullIf("")),
+          state_tag: r.state.mapValues({ open: "OPEN", closed: "CLOSED" }, "OTHER"),
+          has_kind_label: r.labels.arr.contains(concat("kind:", r.kind)),
+          mentions_ci: r.title.str.icontains("ci"),
+          title_mentions_kind: r.title.str.icontains(r.kind),
+          closed_matches_updated: r.closed_at.eqNullSafe(r.updated_at),
+          parsed_num: r.title.str.extract("#([0-9]+)").nullIf("").tryCast(t.Int64),
+          eom: r.created_at.dt.endOfMonth({ tz: "UTC" }),
+          eow: r.created_at.dt.endOfWeek({ tz: "UTC" }),
+          created_ms: r.created_at.dt.toUnixTimestamp("ms"),
+          inv_num: r.number.rdiv(1),
+          remaining_to_1000: r.number.rsub(1000),
+          safe_ratio: r.number.divOrNull(r.number.sub(r.number)),
+          zero_ratio: r.number.divOrZero(r.number.sub(r.number)),
+          inv_finite: r.number.rdiv(1).isFinite(),
+          inv_infinite: r.number.rdiv(1).isInfinite(),
+          inv_clean: r.number.rdiv(1).finiteOrNull(),
+          label_flag: when(r.labels.arr.len().gt(0), "labeled", "bare"),
+          widened_num: r.title.str.extract("#([0-9]+)").nullIf("").tryCast(t.Int32).fillNull(r.number.cast(t.Int64)),
+        }))
+        .groupBy("state_tag")
+        .agg((r) => ({
+          n: count(),
+          sample_tag: r.tag_line.min(),
+          sample_meta: r.meta_summary.min(),
+          kind_labeled: count().where(r.has_kind_label),
+          kind_in_title: count().where(r.title_mentions_kind),
+          same_ts: count().where(r.closed_matches_updated),
+          max_parsed: r.parsed_num.max(),
+          max_eom: r.eom.max(),
+          max_eow: r.eow.max(),
+          max_created_ms: r.created_ms.max(),
+          min_remaining: r.remaining_to_1000.min(),
+          max_safe_ratio: r.safe_ratio.max(),
+          max_zero_ratio: r.zero_ratio.max(),
+          finite_invs: count().where(r.inv_finite),
+          infinite_invs: count().where(r.inv_infinite),
+          max_widened: r.widened_num.max(),
+          finite_max_inv: r.inv_clean.max().finiteOrNull(),
+          max_inv_is_finite: r.inv_clean.max().isFinite(),
+          safe_per_issue: r.number.sum().divOrNull(count()),
+          zero_per_issue: r.number.sum().divOrZero(count().sub(count())),
+          tier: when(count().gt(5), "large", "small"),
+          labeled_count: count().where(r.label_flag.eq("labeled")),
+          ci_mentions: count().where(r.mentions_ci),
+        }))
+        .sortBy("state_tag"),
   },
 ];
 

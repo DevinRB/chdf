@@ -789,24 +789,13 @@ export const withGenAiAttrs: <
             if (spec.type === "string") {
               rec[spec.outCol] = raw;
             } else {
-              const lower = raw.str.lower();
-              const safeStr = raw
-                .notNull()
-                .and(raw.ne(""))
-                .and(lower.str.contains("t").not())
-                .and(lower.str.contains("f").not())
-                .and(raw.str.contains("\"").not())
-                .and(raw.str.contains(",").not())
-                .and(raw.str.contains("{").not())
-                .and(raw.str.contains("}").not())
-                .and(raw.str.contains("[").not())
-                .and(raw.str.contains("]").not());
-              const wrapped = lit('{"v":', t.String).str.concat(when([[safeStr, raw]], ""), "}");
+              const trimmed = raw.str.trim();
               if (spec.type === "int") {
-                rec[spec.outCol] = wrapped.jsonPath("v", t.Int64);
+                const flt = trimmed.tryCast(t.Float64).finiteOrNull();
+                const trunc = when(flt.ge(0), flt.floor(), flt.ceil());
+                rec[spec.outCol] = trimmed.tryCast(t.Int64).fillNull(trunc.tryCast(t.Int64));
               } else {
-                const fltRaw = wrapped.jsonPath("v", t.Float64);
-                const flt = when([[fltRaw.notNull().and(fltRaw.sub(fltRaw).eq(0)), fltRaw]], lit(null, t.Float64));
+                const flt = trimmed.tryCast(t.Float64).finiteOrNull();
                 rec[spec.outCol] = spec.scale === 1 ? flt : flt.mul(spec.scale);
               }
             }

@@ -49,6 +49,8 @@ import {
   SCALAR_LIT,
   ago,
   bucketRt,
+  concat,
+  concatWs,
   count,
   dictGetImpl,
   isEx,
@@ -124,6 +126,7 @@ const BIN_METHOD: Readonly<Record<string, string>> = {
   AND: "and",
   OR: "or",
   EQ: "eq",
+  EQ_NULL_SAFE: "eqNullSafe",
   NEQ: "ne",
   LT: "lt",
   LTE: "le",
@@ -138,6 +141,9 @@ const UNARY_METHOD: Readonly<Record<string, string>> = {
   IS_NULL: "isNull",
   IS_NAN: "isNaN",
   NAN_TO_NULL: "nanToNull",
+  IS_FINITE: "isFinite",
+  IS_INFINITE: "isInfinite",
+  FINITE_OR_NULL: "finiteOrNull",
 };
 
 type DynMethods = Record<string, (...args: unknown[]) => Ex>;
@@ -245,6 +251,7 @@ function replayNode(
       let rhs = ex(node.rhs);
       if (!isEx(lhs) && isEx(rhs)) {
         if (node.op === "EQ") return rhs.eq(lhs);
+        if (node.op === "EQ_NULL_SAFE") return rhs.eqNullSafe(lhs);
         if (node.op === "NEQ") return rhs.ne(lhs);
         if (node.op === "LT") return rhs.gt(lhs);
         if (node.op === "LTE") return rhs.ge(lhs);
@@ -323,6 +330,16 @@ function replayNode(
           : argsEx;
         return multiBuiltin(bName, aligned);
       }
+      if (bName === "str.concatWs") {
+        const sepNode = node.args[0]!;
+        const sepVal = sepNode.kind === "lit" ? litToJs(sepNode) : ex(sepNode);
+        const partsEx = node.args.slice(1).map((a) => ex(a));
+        const agg = partsEx.some((a) => a.grain === "agg");
+        const aligned = agg
+          ? partsEx.map((a, i) => (a.grain === "row" && node.args[i + 1]!.kind === "lit" ? new Ex(a.node, "agg", a.rt, false) : a))
+          : partsEx;
+        return concatWs(sepVal, ...aligned);
+      }
       const [recv, ...rest] = node.args;
       const recvEx = ex(recv!);
       const opt = node.options;
@@ -344,6 +361,7 @@ function replayNode(
             ? str["slice"]!(litToInt(rest[0]!))
             : str["slice"]!(litToInt(rest[0]!), litToInt(rest[1]!));
         case "str.contains":
+        case "str.icontains":
         case "str.startsWith":
         case "str.endsWith":
         case "str.like":
@@ -354,8 +372,14 @@ function replayNode(
           }
           return stringTest(bName, recvEx, ex(needle));
         }
-        case "str.concat":
+        case "str.concat": {
+          const allEx = [recvEx, ...rest.map((a) => ex(a))];
+          if (allEx.some((a) => a.grain === "agg")) {
+            const aligned = allEx.map((a, i) => (a.grain === "row" && node.args[i]!.kind === "lit" ? new Ex(a.node, "agg", a.rt, false) : a));
+            return concat(...aligned);
+          }
           return str["concat"]!(...rest.map((a) => (a.kind === "lit" ? litToJs(a) : ex(a))));
+        }
         case "str.replace":
         case "str.replaceOne":
           return str[bName.slice(4)]!(
@@ -419,6 +443,8 @@ function replayNode(
           if (opt.type !== undefined) parseOpts["type"] = asTypeSpec(opt.type);
           return Object.keys(parseOpts).length ? dt["parse"]!(parseOpts) : dt["parse"]!();
         }
+        case "dt.toUnixTimestamp":
+          return opt.unit !== undefined ? dt["toUnixTimestamp"]!(opt.unit) : dt["toUnixTimestamp"]!();
         case "arr.len":
         case "arr.distinct":
         case "arr.flatten":
@@ -497,6 +523,8 @@ function replayNode(
           return opt.tz !== undefined ? recvEx.startOfYear({ tz: opt.tz }) : recvEx.startOfYear();
         case "startOfWeek":
           return opt.tz !== undefined ? recvEx.startOfWeek({ tz: opt.tz }) : recvEx.startOfWeek();
+        case "endOfWeek":
+          return opt.tz !== undefined ? recvEx.endOfWeek({ tz: opt.tz }) : recvEx.endOfWeek();
         case "endOfQuarter":
           return opt.tz !== undefined ? recvEx.endOfQuarter({ tz: opt.tz }) : recvEx.endOfQuarter();
         case "endOfYear":
@@ -519,6 +547,8 @@ function replayNode(
         }
         case "round":
           return opt.decimals !== undefined ? recvEx.round(opt.decimals) : recvEx.round();
+        case "tryCast":
+          return recvEx.tryCast(asTypeSpec(opt.type!));
         case "floor":
         case "ceil":
         case "sign":
