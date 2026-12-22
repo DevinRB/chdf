@@ -13,8 +13,13 @@ import {
   ChdfError,
   aggFn,
   ago,
+  agoDate,
+  all,
+  any,
   asc,
   coalesce,
+  concat,
+  concatWs,
   connect,
   count,
   cumeDist,
@@ -5111,7 +5116,7 @@ test("S5, S6, S9, L10 [fixture]: (decision 0183, #572) LocalFrame parity for sem
     assert.equal(codeOf(() => lf.groupBy("k").agg((r) => ({ bad: r.px.add(1) as never }))), "E-COMBO");
     assert.equal(codeOf(() => lf.resample("1d", { on: "ts", tz: "UTC" }).agg((r) => ({ bad: r.px as never }))), "E-COMBO");
 
-    // 6. E-UNSUPPORTED-LOCAL diagnostic reports all 96 core built-ins and newly supported methods (no stale "78").
+    // 6. E-UNSUPPORTED-LOCAL diagnostic reports all 101 core built-ins and newly supported methods (no stale "78").
     const unsupportedTbl = fromRows([{ id: 1 }], { columns: { id: t.Int32 } });
     try {
       toLocal(unsupportedTbl).assign((r) => ({ x: fn.abs!(r.id) }));
@@ -5119,7 +5124,7 @@ test("S5, S6, S9, L10 [fixture]: (decision 0183, #572) LocalFrame parity for sem
     } catch (err) {
       assert.ok(err instanceof ChdfError && err.code === "E-UNSUPPORTED-LOCAL");
       assert.ok(!err.message.includes("78"), `stale 78 count in message: ${err.message}`);
-      for (const token of ["all 96 core built-ins", "dropMatching", "renameWith", "dedup", "qualify", "unionByName", "semiJoin", "antiJoin", "ledger", "toArrow", "between/in/matches"]) {
+      for (const token of ["all 101 core built-ins", "dropMatching", "renameWith", "dedup", "qualify", "unionByName", "semiJoin", "antiJoin", "ledger", "toArrow", "between/in/matches"]) {
         assert.ok(err.message.includes(token), `expected ${token} in E-UNSUPPORTED-LOCAL message: ${err.message}`);
       }
     }
@@ -5401,5 +5406,207 @@ test("L1, L10 [fixture]: (decision 0191, #577) LocalFrame.expect() supports arra
   assert.equal(codeOf(() => lf.expect([])), "E-TYPE");
   assert.equal(codeOf(() => (lf.expect as any)([law.notNull("id")], { assume: true }, "extra")), "E-TYPE");
   assert.equal(codeOf(() => (lf.expect as any)(law.notNull("id"), law.unique("id"), { bad: true })), "E-TYPE");
+});
+
+test("L9, L10, S3, S8, S14, S27 [fixture]: (decision 0184, #574) toLocal() parity for 3-arg when, divOrNull/divOrZero/rsub/rdiv, finiteness, tryCast, notIn, eqNullSafe, all/any, concat/concatWs, agoDate, str.icontains/Expr, arr.contains, dt.toUnixTimestamp, endOfMonth/endOfWeek, and widened fillNull", () => {
+  const tbl = fromRows(
+    [
+      {
+        id: 1,
+        opt_i32: 10,
+        big: 100n,
+        num: 10.0,
+        den: 2.0,
+        opt_f: 1.5,
+        raw: "42.5",
+        s: "Hello World",
+        needle: "WORLD",
+        opt_s: "a",
+        tags: ["alpha", "beta"],
+        d: "2026-01-07", // Wednesday
+        ts: "2026-01-07T15:30:00.123Z",
+      },
+      {
+        id: 2,
+        opt_i32: null,
+        big: 200n,
+        num: 1.0,
+        den: 0.0,
+        opt_f: null,
+        raw: "NaN",
+        s: "ClickHouse",
+        needle: "house",
+        opt_s: null,
+        tags: ["ClickHouse", "sql"],
+        d: "1969-12-31", // pre-1970 Wednesday
+        ts: "1969-12-31T23:59:59.500Z",
+      },
+      {
+        id: 3,
+        opt_i32: null,
+        big: 300n,
+        num: 0.0,
+        den: 0.0,
+        opt_f: Number.NaN,
+        raw: "bad",
+        s: "Alpha",
+        needle: "zzz",
+        opt_s: "",
+        tags: [],
+        d: "2024-02-15", // leap year Thursday
+        ts: "2024-02-15T00:00:00.000Z",
+      },
+    ],
+    {
+      columns: {
+        id: t.Int32,
+        opt_i32: t.Nullable(t.Int32),
+        big: t.Int64,
+        num: t.Float64,
+        den: t.Float64,
+        opt_f: t.Nullable(t.Float64),
+        raw: t.String,
+        s: t.String,
+        needle: t.String,
+        opt_s: t.Nullable(t.String),
+        tags: t.Array(t.String),
+        d: t.Date32,
+        ts: t.DateTime64(3, "UTC"),
+      },
+    },
+  );
+
+  const res = tbl
+    .toLocal({ now: "2026-01-10T00:00:00Z" })
+    .assign((r) => ({
+      w3: when(r.id.eq(1), "one", "other"),
+      w3_omit: when(r.id.eq(1), "one"),
+      d_null: r.num.divOrNull(r.den),
+      d_zero: r.num.divOrZero(r.den),
+      r_sub: r.id.rsub(10),
+      r_div: r.den.rdiv(10),
+      fin: r.num.div(r.den).isFinite(),
+      inf: r.num.div(r.den).isInfinite(),
+      fin_null: r.num.div(r.den).finiteOrNull(),
+      opt_fin: r.opt_f.isFinite(),
+      tc_f: r.raw.tryCast(t.Float64),
+      tc_f_clean: r.raw.tryCast(t.Float64).finiteOrNull(),
+      tc_i: r.raw.tryCast(t.Int64),
+      tc_b: when(r.id.eq(1), "true", "bad").tryCast(t.Bool),
+      eq_ns_null: r.opt_f.eqNullSafe(lit(null, t.Float64)),
+      eq_ns_self: r.opt_f.eqNullSafe(r.opt_f),
+      not_in: r.id.notIn([2]),
+      all_ok: all(r.id.ge(1), undefined, r.id.le(2)),
+      any_ok: any(undefined, r.id.eq(2), r.id.eq(3)),
+      c_all: concat("#", r.id, ":", r.opt_s),
+      c_ws: concatWs("-", r.opt_s, r.s, r.id),
+      ic_lit: r.s.str.icontains("WORLD"),
+      ic_col: r.s.str.icontains(r.needle),
+      has_col: r.tags.arr.contains(r.s),
+      eom: r.d.endOfMonth(),
+      eow: r.d.endOfWeek(),
+      eow_ts: r.ts.dt.endOfWeek({ tz: "UTC" }),
+      ux_s: r.ts.dt.toUnixTimestamp(),
+      ux_ms: r.ts.dt.toUnixTimestamp("ms"),
+      ux_d: r.d.dt.toUnixTimestamp("s"),
+      recent: r.d.ge(agoDate("7d", { tz: "UTC" })),
+      widen_f: r.opt_i32.fillNull(r.num),
+      widen_i64: r.opt_i32.fillNull(r.big),
+    }))
+    .sortBy("id")
+    .collect();
+
+  const rows = [...res.rows()];
+  assert.equal(rows.length, 3);
+  // Row 1
+  assert.equal(rows[0]!["w3"], "one");
+  assert.equal(rows[0]!["w3_omit"], "one");
+  assert.equal(rows[0]!["d_null"], 5);
+  assert.equal(rows[0]!["d_zero"], 5);
+  assert.equal(rows[0]!["r_sub"], 9n);
+  assert.equal(rows[0]!["r_div"], 5);
+  assert.equal(rows[0]!["fin"], true);
+  assert.equal(rows[0]!["inf"], false);
+  assert.equal(rows[0]!["fin_null"], 5);
+  assert.equal(rows[0]!["opt_fin"], true);
+  assert.equal(rows[0]!["tc_f"], 42.5);
+  assert.equal(rows[0]!["tc_f_clean"], 42.5);
+  assert.equal(rows[0]!["tc_i"], null); // 42.5 is not an exact integer
+  assert.equal(rows[0]!["tc_b"], true);
+  assert.equal(rows[0]!["eq_ns_null"], false);
+  assert.equal(rows[0]!["eq_ns_self"], true);
+  assert.equal(rows[0]!["not_in"], true);
+  assert.equal(rows[0]!["all_ok"], true);
+  assert.equal(rows[0]!["any_ok"], false);
+  assert.equal(rows[0]!["c_all"], "#1:a");
+  assert.equal(rows[0]!["c_ws"], "a-Hello World-1");
+  assert.equal(rows[0]!["ic_lit"], true);
+  assert.equal(rows[0]!["ic_col"], true);
+  assert.equal(rows[0]!["has_col"], false);
+  assert.equal(String(rows[0]!["eom"]), "2026-01-31");
+  assert.equal(String(rows[0]!["eow"]), "2026-01-11");
+  assert.equal(String(rows[0]!["eow_ts"]), "2026-01-11");
+  assert.equal(rows[0]!["ux_s"], 1767799800n);
+  assert.equal(rows[0]!["ux_ms"], 1767799800123n);
+  assert.equal(rows[0]!["ux_d"], 1767744000n);
+  assert.equal(rows[0]!["recent"], true);
+  assert.equal(rows[0]!["widen_f"], 10);
+  assert.equal(rows[0]!["widen_i64"], 10n);
+
+  // Row 2: 1/0 = +Inf, opt_f = null, raw = "NaN", pre-1970 date
+  assert.equal(rows[1]!["w3"], "other");
+  assert.equal(rows[1]!["w3_omit"], null);
+  assert.equal(rows[1]!["d_null"], null);
+  assert.equal(rows[1]!["d_zero"], 0);
+  assert.equal(rows[1]!["fin"], false);
+  assert.equal(rows[1]!["inf"], true);
+  assert.equal(rows[1]!["fin_null"], null);
+  assert.equal(rows[1]!["opt_fin"], null);
+  assert.ok(Number.isNaN(rows[1]!["tc_f"] as number));
+  assert.equal(rows[1]!["tc_f_clean"], null);
+  assert.equal(rows[1]!["tc_b"], null);
+  assert.equal(rows[1]!["eq_ns_null"], true);
+  assert.equal(rows[1]!["eq_ns_self"], true); // NULL <=> NULL is true
+  assert.equal(rows[1]!["not_in"], false);
+  assert.equal(rows[1]!["c_all"], null); // concat propagates NULL
+  assert.equal(rows[1]!["c_ws"], "ClickHouse-2"); // concatWs skips NULL
+  assert.equal(rows[1]!["ic_col"], true);
+  assert.equal(rows[1]!["has_col"], true);
+  assert.equal(String(rows[1]!["eom"]), "1969-12-31");
+  assert.equal(String(rows[1]!["eow"]), "1970-01-04");
+  assert.equal(rows[1]!["ux_ms"], -500n);
+  assert.equal(rows[1]!["ux_d"], -86400n);
+  assert.equal(rows[1]!["recent"], false);
+  assert.equal(rows[1]!["widen_f"], 1);
+  assert.equal(rows[1]!["widen_i64"], 200n);
+
+  // Row 3: 0/0 = NaN, opt_f = NaN (NaN <=> NaN is false per S27!), opt_s = "" (preserved by concatWs!)
+  assert.equal(rows[2]!["d_null"], null);
+  assert.equal(rows[2]!["d_zero"], 0);
+  assert.equal(rows[2]!["fin"], false);
+  assert.equal(rows[2]!["inf"], false); // NaN is not infinite
+  assert.equal(rows[2]!["fin_null"], null);
+  assert.equal(rows[2]!["opt_fin"], false);
+  assert.equal(rows[2]!["tc_f"], null);
+  assert.equal(rows[2]!["eq_ns_null"], false);
+  assert.equal(rows[2]!["eq_ns_self"], false); // NaN <=> NaN is false per S27
+  assert.equal(rows[2]!["c_ws"], "-Alpha-3"); // empty string "" is kept!
+  assert.equal(String(rows[2]!["eom"]), "2024-02-29"); // leap year!
+  assert.equal(String(rows[2]!["eow"]), "2024-02-18");
+
+  // Agg-grain 3-arg when(), divOrNull, divOrZero, finiteOrNull in toLocal()
+  const aggRes = tbl
+    .toLocal()
+    .agg((r) => ({
+      w: when(count().gt(2), "many", "few"),
+      fin: r.num.sum().div(0).finiteOrNull(),
+      d_null: r.num.sum().divOrNull(0),
+      d_zero: r.num.sum().divOrZero(0),
+    }))
+    .one();
+  assert.equal(aggRes["w"], "many");
+  assert.equal(aggRes["fin"], null);
+  assert.equal(aggRes["d_null"], null);
+  assert.equal(aggRes["d_zero"], 0);
 });
 

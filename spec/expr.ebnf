@@ -35,21 +35,21 @@ call           = reduction, ws, "(", ws, [ disjunction, { ws, ",", ws, disjuncti
                | other-fn, ws, "(", ws, [ disjunction, { ws, ",", ws, disjunction }, ws ], ")" ;
 combinator     = { ws, ".", ws, ( "where", ws, "(", ws, disjunction, ws, ")" | "distinct", ws, "(", ws, ")" ) } ;
 other-fn       = builtin | "map.at" | "map.keys" | "now" | "ago" | "dictGet" | "subquery" | "if" | "when" | "isNull" | "notNull" | "fillNull" | "fn.", name ;
-builtin        = "str.len" | "str.lower" | "str.upper" | "str.slice" | "str.contains" | "str.startsWith"
-               | "str.endsWith" | "str.like" | "str.ilike" | "str.concat" | "str.replace" | "str.replaceOne"
+builtin        = "str.len" | "str.lower" | "str.upper" | "str.slice" | "str.contains" | "str.icontains" | "str.startsWith"
+               | "str.endsWith" | "str.like" | "str.ilike" | "str.concat" | "str.concatWs" | "str.replace" | "str.replaceOne"
                | "str.trim" | "str.trimLeft" | "str.trimRight" | "str.split" | "str.match" | "str.extract"
                | "str.extractAll" | "str.replaceRegex" | "str.padLeft" | "str.padRight" | "str.position"
                | "bytes.len" | "bytes.slice" | "dt.floor" | "dt.floorDate" | "dt.diff"
                | "dt.year" | "dt.month" | "dt.day" | "dt.hour" | "dt.minute" | "dt.second" | "dt.dayOfWeek"
-               | "dt.week" | "dt.quarter" | "dt.format" | "dt.parse" | "arr.len" | "arr.at"
+               | "dt.week" | "dt.quarter" | "dt.format" | "dt.parse" | "dt.toUnixTimestamp" | "arr.len" | "arr.at"
                | "arr.contains" | "arr.map" | "arr.filter" | "arr.exists" | "arr.all" | "arr.distinct" | "arr.sort"
                | "arr.flatten" | "arr.sum" | "arr.join" | "arr.reverse" | "arr.slice" | "arr.indexOf" | "arr.min" | "arr.max"
                | "map.values" | "map.contains" | "map.len"
                | "jsonPath" | "jsonHas" | "jsonKeys" | "tupleAt" | "tupleField" | "keys" | "plus" | "minus"
                | "lastDayOfMonth" | "isEndOfMonth" | "addMonths" | "addDays" | "startOfQuarter"
-               | "startOfMonth" | "startOfYear" | "startOfWeek" | "endOfQuarter" | "endOfYear" | "addYears" | "addWeeks" | "round"
+               | "startOfMonth" | "startOfYear" | "startOfWeek" | "endOfWeek" | "endOfQuarter" | "endOfYear" | "addYears" | "addWeeks" | "round"
                | "floor" | "ceil" | "sign" | "ln" | "log2" | "log10" | "exp" | "sqrt" | "erf" | "erfc"
-               | "coalesce" | "greatest" | "least" | "nullIf" | "clamp" | "unbrand" ;
+               | "coalesce" | "greatest" | "least" | "nullIf" | "clamp" | "tryCast" | "unbrand" ;
 reduction      = "count" | "sum" | "sumOrNull" | "mean" | "min" | "max" | "nunique" | "quantile" | "median"
                | "std" | "var" | "cov" | "corr" | "wavg" | "first" | "last" | "argMax" | "argMin" | "ewm"
                | "rowNumber" | "rank" | "denseRank" | "ntile" | "percentRank" | "cumeDist" | "nthValue"

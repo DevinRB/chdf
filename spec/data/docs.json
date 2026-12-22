@@ -25,6 +25,10 @@
       "summary": "Represent a relative point in time back from query execution (`now - back`).",
       "example": "r.ts.ge(ago(\"7d\"))"
     },
+    "agoDate": {
+      "summary": "Represent a relative calendar `Date32` (`now - back` in `tz`, default `\"UTC\"`) resolved at compile or execution time.",
+      "example": "r.date.ge(agoDate(\"7d\", { tz: \"UTC\" }))"
+    },
     "now": {
       "summary": "Represent the relative current instant (`now`) resolved to a bound parameter at compile or execution time.",
       "example": "now().dt.diff(r.created_at, \"h\")"
@@ -86,8 +90,24 @@
       "example": ".sortBy(desc(\"price\"))"
     },
     "when": {
-      "summary": "Build a typed conditional `CASE WHEN ... ELSE ... END` expression using bare JS literals or typed row expressions.",
-      "example": "when([[r.price.ge(1000000), \"luxury\"]], \"standard\")"
+      "summary": "Build a typed conditional `CASE WHEN ... ELSE ... END` expression using pairs `when([[c, v]], else?)` or 3-arg `when(c, thenVal, elseVal?)` at row or aggregate grain.",
+      "example": "when(r.price.ge(1000000), \"luxury\", \"standard\")"
+    },
+    "all": {
+      "summary": "Combine boolean expressions with logical `AND`, skipping omitted entries (`true` when empty).",
+      "example": "all(r.active, r.price.ge(100))"
+    },
+    "any": {
+      "summary": "Combine boolean expressions with logical `OR`, skipping omitted entries (`false` when empty).",
+      "example": "any(r.state.eq(\"open\"), r.owner)"
+    },
+    "concat": {
+      "summary": "Concatenate strings and auto-coerced scalar literals/expressions (`NULL` if any operand is `NULL`).",
+      "example": "concat(\"#\", r.number, \" \", r.title)"
+    },
+    "concatWs": {
+      "summary": "Concatenate non-`NULL` strings and auto-coerced scalars separated by constant `sep`, skipping `NULL` parts.",
+      "example": "concatWs(\" / \", r.region, r.city)"
     },
     "dictGet": {
       "summary": "Look up a ClickHouse dictionary attribute as a typed, safe-mode core AST node validated offline against the catalog snapshot.",
@@ -431,13 +451,21 @@
       "summary": "Test equality against a literal, parameter, or peer column (closed Enum domains checked at compile time).",
       "example": "r.type.eq(\"detached\")"
     },
+    "eqNullSafe": {
+      "summary": "Null-safe equality (`IS NOT DISTINCT FROM`): returns non-nullable `Bool` (`true` when both are `NULL`, `false` when one is `NULL`, S27 equality otherwise).",
+      "example": "r.owner_a.eqNullSafe(r.owner_b)"
+    },
     "ne": {
       "summary": "Test inequality against a literal, parameter, or peer column.",
       "example": "r.type.ne(\"other\")"
     },
     "isIn": {
-      "summary": "Test membership in a list of allowed values or a list parameter.",
+      "summary": "Test membership in a list of allowed values, a single-column frame, or a list parameter.",
       "example": "r.type.isIn([\"detached\", \"flat\"])"
+    },
+    "notIn": {
+      "summary": "Negated membership test (`isIn(values).not()`), accepting a literal list, single-column frame, or list parameter.",
+      "example": "r.status.notIn([\"cancelled\", \"skipped\"])"
     },
     "isNull": {
       "summary": "Return true when the value is SQL `NULL` (does not match `NaN`; use `.isNaN()` for floats).",
@@ -448,7 +476,7 @@
       "example": "r.town.notNull()"
     },
     "fillNull": {
-      "summary": "Replace `NULL` values with a fallback literal or expression of matching type.",
+      "summary": "Replace `NULL` values with a fallback literal, parameter, or expression (supporting lossless numeric widening).",
       "example": "r.town.fillNull(\"UNKNOWN\")"
     },
     "nullIf": {
@@ -456,7 +484,7 @@
       "example": "r.num.div(r.den.nullIf(0))"
     },
     "mapValues": {
-      "summary": "Map discrete scalar keys in a plain record to replacement values with an optional fallback (desugars to `when` / `multiIf`).",
+      "summary": "Map discrete scalar keys in a plain record (constrained to closed `TEnum` labels when called on an Enum) to replacement values with an optional fallback.",
       "example": "r.code.mapValues({ D: \"Detached\", F: \"Flat\" }, \"Other\")"
     },
     "coalesce": {
@@ -466,6 +494,10 @@
     "cast": {
       "summary": "Explicitly convert the expression to another ClickHouse type on the server.",
       "example": "r.price.cast(t.Float64)"
+    },
+    "tryCast": {
+      "summary": "Safely convert the expression to a scalar ClickHouse type returning `Nullable(T)` (`NULL` on malformed or out-of-range input; S8).",
+      "example": "r.raw_score.tryCast(t.Float64)"
     },
     "as": {
       "summary": "Assert the static ClickHouse type without emitting a conversion (checked against server schema).",
@@ -519,6 +551,10 @@
       "summary": "Subtract a numeric expression (`-`).",
       "example": "r.high.sub(r.low)"
     },
+    "rsub": {
+      "summary": "Reversed subtraction (`lhs - x`), useful for subtracting an expression from a constant.",
+      "example": "r.pct.rsub(100)"
+    },
     "mul": {
       "summary": "Multiply two numeric expressions (`*`).",
       "example": "r.price.mul(r.qty)"
@@ -526,6 +562,18 @@
     "div": {
       "summary": "True division (`/`) returning `Float64` (or exact `Decimal` with NULL on zero divisor).",
       "example": "r.volume.div(r.sales)"
+    },
+    "rdiv": {
+      "summary": "Reversed true division (`lhs / x`), useful for reciprocals such as `1 / x`.",
+      "example": "r.rate.rdiv(1)"
+    },
+    "divOrNull": {
+      "summary": "Safe division returning `NULL` when the divisor is `0`, either operand is `NULL`, or a float quotient is non-finite (`±Inf`/`NaN`).",
+      "example": "r.revenue.divOrNull(r.orders)"
+    },
+    "divOrZero": {
+      "summary": "Safe division returning non-nullable `0` whenever `divOrNull(den)` would return `NULL` (zero divisor, `NULL`, or non-finite quotient).",
+      "example": "r.revenue.divOrZero(r.orders)"
     },
     "floordiv": {
       "summary": "Floor integer/numeric division rounding toward negative infinity (NULL on zero divisor).",
@@ -602,6 +650,18 @@
     "nanToNull": {
       "summary": "Convert IEEE `NaN` in this float expression to SQL `NULL`.",
       "example": "r.ratio.nanToNull()"
+    },
+    "isFinite": {
+      "summary": "Return true when a floating-point value is finite (neither `NaN` nor `±Infinity`), preserving `NULL`.",
+      "example": "r.ratio.isFinite()"
+    },
+    "isInfinite": {
+      "summary": "Return true when a floating-point value is `+Infinity` or `-Infinity` (false for `NaN`), preserving `NULL`.",
+      "example": "r.ratio.isInfinite()"
+    },
+    "finiteOrNull": {
+      "summary": "Convert non-finite floating-point values (`NaN`, `±Infinity`) to SQL `NULL` while keeping finite values.",
+      "example": "r.ratio.finiteOrNull()"
     },
     "and": {
       "summary": "Logical conjunction (`AND`) of two boolean expressions.",
@@ -766,8 +826,12 @@
       "example": "r.postcode1.str.slice(1, 2)"
     },
     "str.contains": {
-      "summary": "Return true when the string contains `needle` as a substring.",
+      "summary": "Return true when the string contains `needle` as a substring (literal, parameter, or string expression).",
       "example": "r.title.str.contains(\"ClickHouse\")"
+    },
+    "str.icontains": {
+      "summary": "Return true when the string contains `needle` as a case-insensitive UTF-8 substring (`positionCaseInsensitiveUTF8`).",
+      "example": "r.title.str.icontains(\"clickhouse\")"
     },
     "str.startsWith": {
       "summary": "Return true when the string begins with `prefix`.",
@@ -788,6 +852,10 @@
     "str.concat": {
       "summary": "Concatenate the string with one or more string literals, parameters, or string expressions, returning NULL if any operand is NULL.",
       "example": "lit(\"#\", t.String).str.concat(r.number.cast(t.String))"
+    },
+    "str.concatWs": {
+      "summary": "Concatenate non-`NULL` strings with constant separator `sep` (`arrayStringConcat`), skipping `NULL` parts.",
+      "example": "concatWs(\" / \", r.region, r.city)"
     },
     "str.replace": {
       "summary": "Replace all occurrences of `find` with `replacement` (`replaceAll`).",
@@ -905,6 +973,10 @@
       "summary": "Parse strings safely into `Nullable(DateTime64(3, tz))` (`NULL` on malformed input).",
       "example": "r.ts_str.dt.parse({ format: \"%Y-%m-%d %H:%M:%S\", tz: \"UTC\" })"
     },
+    "dt.toUnixTimestamp": {
+      "summary": "Convert a timestamp to signed `Int64` Unix epoch ticks in `\"s\"` (default), `\"ms\"`, `\"us\"`, or `\"ns\"`.",
+      "example": "r.created_at.dt.toUnixTimestamp(\"ms\")"
+    },
     "arr.len": {
       "summary": "Return the number of elements in an array.",
       "example": "r.tags.arr.len()"
@@ -914,7 +986,7 @@
       "example": "r.tags.arr.at(1)"
     },
     "arr.contains": {
-      "summary": "Return true when the array contains `value`.",
+      "summary": "Return true when the array contains `value` (literal, parameter, or element expression).",
       "example": "r.tags.arr.contains(\"sql\")"
     },
     "arr.map": {
@@ -1009,6 +1081,10 @@
       "summary": "ISO Monday start of the calendar week (`Date32`).",
       "example": "r.date.startOfWeek()"
     },
+    "endOfWeek": {
+      "summary": "ISO Sunday end of the calendar week (`Date32`).",
+      "example": "r.date.endOfWeek()"
+    },
     "endOfQuarter": {
       "summary": "Last calendar day of the quarter (`Date32`).",
       "example": "r.date.endOfQuarter()"
@@ -1088,6 +1164,10 @@
     "clamp": {
       "summary": "Clamp an ordered value between `lo` and `hi` (`greatest(lo, least(x, hi))`).",
       "example": "r.score.clamp(0, 100)"
+    },
+    "tryCast": {
+      "summary": "Safely convert a value to a scalar ClickHouse type returning `Nullable(T)` (`NULL` on malformed or out-of-range input; S8).",
+      "example": "r.raw_score.tryCast(t.Float64)"
     },
     "arr.exists": {
       "summary": "Return true when at least one element of the array satisfies the boolean callback (`arrayExists`).",
@@ -1171,7 +1251,7 @@
       "example": "semanticOverlay(conn, overlay)"
     },
     "toLocal": {
-      "summary": "Wrap a materialized `Table` for zero-network client-side execution: `.c`/`.col()`, `filter`, `qualify`, `select` (names, alias/callback records, mixed, computed), `selectMatching`, `drop`, `dropMatching`, `rename`, `renameWith`, `assign`, `assignEach`, `fillNull`, `dropNull`, `cast`, `explode`, `distinct`, `distinctValues`, `valueCounts`, `countBy`, `nanToNull`, `sortBy`, `limit`, `limitBy`, `topN`, `dedup`, `last`, `head`, `show`, `one`, `maybeOne`, `scalar`, `toArrow`, `union`, `unionByName`, `latestBy`, `ledger`, `expect` (`unique`/`notNull`/`between`/`in`/`matches`), `agg`/`groupBy` (variadic/mixed/computed/`dropNull`)`.agg()`/`.count()`/`.withTotals()`, `withTotals`, `pivot`, `resample`, `ewm`, windows (`over`, `shift`, `cum`, `roll`), all `96` core built-ins, `Map.at`, `relativeTime` (via explicit `{ now }`), `join`/`leftJoin`/`semiJoin`/`antiJoin` (`inner`/`left`/`full`/`semi`/`anti`, `where`), and `asofJoin`.",
+      "summary": "Wrap a materialized `Table` for zero-network client-side execution: `.c`/`.col()`, `filter`, `qualify`, `select` (names, alias/callback records, mixed, computed), `selectMatching`, `drop`, `dropMatching`, `rename`, `renameWith`, `assign`, `assignEach`, `fillNull`, `dropNull`, `cast`, `explode`, `distinct`, `distinctValues`, `valueCounts`, `countBy`, `nanToNull`, `sortBy`, `limit`, `limitBy`, `topN`, `dedup`, `last`, `head`, `show`, `one`, `maybeOne`, `scalar`, `toArrow`, `union`, `unionByName`, `latestBy`, `ledger`, `expect` (`unique`/`notNull`/`between`/`in`/`matches`), `agg`/`groupBy` (variadic/mixed/computed/`dropNull`)`.agg()`/`.count()`/`.withTotals()`, `withTotals`, `pivot`, `resample`, `ewm`, windows (`over`, `shift`, `cum`, `roll`), all `101` core built-ins, `Map.at`, `relativeTime` (via explicit `{ now }`), `join`/`leftJoin`/`semiJoin`/`antiJoin` (`inner`/`left`/`full`/`semi`/`anti`, `where`), and `asofJoin`.",
       "signature": "toLocal(table, { now? })",
       "example": "toLocal(tbl).filter((r) => r.price.gt(500000)).show(5)"
     },

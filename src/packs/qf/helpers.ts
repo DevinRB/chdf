@@ -59,9 +59,7 @@ export function orderTimeCol(orderBy: OrderSpec | undefined, on: string | undefi
 
 /** Pure core Agg guard: returns `expr` when `cond` is true and the result is finite, or SQL `NULL` (never `±Inf`/`NaN`) otherwise. */
 export function aggGuard(cond: unknown, expr: unknown): Agg<TFloat, true> {
-  const c = cond as { cast(type: unknown): { sub(n: number): { sqrt(): { mul(n: number): { add(v: unknown): { add(v: unknown): { nanToNull(): Agg<TFloat, true> } } } } } } };
-  const e = expr as { mul(n: number): unknown };
-  return c.cast(t.Float64).sub(0.5).sqrt().mul(0).add(e).add(e.mul(0)).nanToNull();
+  return (when(cond as C.Agg<C.TBool, boolean>, expr as C.Agg<TFloat, boolean>, null) as unknown as Agg<TFloat, true>).finiteOrNull();
 }
 
 export interface FixedBondSolveConfig {

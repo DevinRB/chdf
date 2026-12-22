@@ -244,25 +244,22 @@ test("loadPlan schema tables match the exact node kinds, fields, operators, kern
       const plain = token.replace("?", "");
       return `${i + 1}: ${plain === "fn" ? "lambda" : plain === "expr" || plain === "expr..." ? "expr" : plain === "lit" ? "lit" : `lit ${plain}`}`;
     });
-    // Collapse element-typed literals to "lit" and arbitrary expression slots to "expr".
+    // Collapse element-typed literals to "lit" and arbitrary/variadic expression slots to "expr".
+    const variadic = row.args[row.args.length - 1]?.replace("?", "") === "expr...";
     const seenHere = new Set(
-      [...(seen.builtins.get(name) ?? [])].map((entry) =>
-        entry.replace(/^(\d+): .*$/, (whole, at: string) => {
-          const tok = row.args[Number(at) - 1]?.replace("?", "");
-          if (tok === "expr" || tok === "expr...") return `${at}: expr`;
+      [...(seen.builtins.get(name) ?? [])].map((entry) => {
+        const after = /^(\d+) after the receiver$/.exec(entry);
+        if (variadic && after && Number(after[1]) > row.args.length) return `${row.args.length} after the receiver`;
+        return entry.replace(/^(\d+): .*$/, (whole, at: string) => {
+          const idx = Number(at) - 1;
+          const tok = (variadic && idx >= row.args.length ? "expr..." : row.args[idx])?.replace("?", "");
+          if (tok === "expr" || tok === "expr...") return `${variadic && idx >= row.args.length ? row.args.length : at}: expr`;
           if (tok === "lit" && /^\d+: lit /.test(whole)) return `${at}: lit`;
           return whole;
-        }),
-      ),
+        });
+      }),
     );
-    // search patterns can also be parameters or lower() builtins (spec §5.1, decision 0110).
-    const searched =
-      name === "str.startsWith" || name === "str.contains"
-        ? ["1: param", "1: builtin"]
-        : name === "str.endsWith" || name === "str.like"
-          ? ["1: param"]
-          : [];
-    const expected = new Set([`${least} after the receiver`, `${row.args.length} after the receiver`, ...kinds, ...searched, ...row.options.map((option) => option.replace("!", ""))]);
+    const expected = new Set([`${least} after the receiver`, `${row.args.length} after the receiver`, ...kinds, ...row.options.map((option) => option.replace("!", ""))]);
     assert.deepEqual(sorted(seenHere), sorted(expected), `builtin ${name} args and options`);
   }
   assert.deepEqual(sorted(seen.builtins.keys()), sorted(Object.keys(BUILTINS)));
@@ -388,7 +385,12 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     lit: [() => lib, 1.5, t.Float64],
     param: [() => lib, "n", t.UInt32],
     ago: [() => lib, "1h"],
+    agoDate: [() => lib, "7d", { tz: "UTC" }],
     now: [() => lib],
+    all: [() => lib, r.b, r.n.gt(1)],
+    any: [() => lib, r.b, r.n.gt(1)],
+    concat: [() => lib, r.s, "-", r.n],
+    concatWs: [() => lib, "-", r.s, r.n],
     when: [() => lib, [[r.n.gt(1), r.s]], "few"],
     subquery: [() => lib, probe.agg((row) => ({ m: row.n.max() }))],
     dictGet: [() => lib, "probe.labels", "label", model.db.probe.listed.c.n, { orNull: true }],
@@ -459,8 +461,10 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "TypeSpecs.Tuple": [() => t, t.UInt32, t.String],
     "TypeSpecs.opaque": [() => t, "Point"],
     "CoreOps.eq": [() => r.n, 1],
+    "CoreOps.eqNullSafe": [() => r.q, null],
     "CoreOps.ne": [() => r.s, "x"],
     "CoreOps.isIn": [() => r.e, ["up"]],
+    "CoreOps.notIn": [() => r.e, ["up"]],
     "CoreOps.isNull": [() => r.q],
     "CoreOps.notNull": [() => r.q],
     "CoreOps.fillNull": [() => r.q, 0],
@@ -468,6 +472,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "CoreOps.mapValues": [() => r.s, { a: "alpha" }, "other"],
     "CoreOps.coalesce": [() => r.q, 0, 1],
     "CoreOps.cast": [() => r.n, t.Float64],
+    "CoreOps.tryCast": [() => r.s, t.Float64],
     "CoreOps.as": [() => r.s, t.UUID],
     "OrderOps.lt": [() => r.n, 1],
     "OrderOps.le": [() => r.n, 1],
@@ -481,8 +486,12 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "SortOps.desc": [() => r.n, { nulls: "last" }],
     "NumericOps.add": [() => r.n, 1],
     "NumericOps.sub": [() => r.n, 1],
+    "NumericOps.rsub": [() => r.n, 1],
     "NumericOps.mul": [() => r.n, r.n],
     "NumericOps.div": [() => r.n, 2],
+    "NumericOps.rdiv": [() => r.n, 2],
+    "NumericOps.divOrNull": [() => r.n, 2],
+    "NumericOps.divOrZero": [() => r.n, 2],
     "NumericOps.floordiv": [() => r.n, 2],
     "NumericOps.mod": [() => r.n, 3],
     "NumericOps.pow": [() => r.n, 2],
@@ -502,6 +511,9 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "NumericOps.erfc": [() => r.x],
     "FloatOps.isNaN": [() => r.x],
     "FloatOps.nanToNull": [() => r.x],
+    "FloatOps.isFinite": [() => r.x],
+    "FloatOps.isInfinite": [() => r.x],
+    "FloatOps.finiteOrNull": [() => r.x],
     "BoolOps.and": [() => r.b, r.n.gt(1)],
     "BoolOps.or": [() => r.b, r.n.gt(1)],
     "BoolOps.not": [() => r.b],
@@ -546,6 +558,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "StringAccessors.str.upper": [() => r.s],
     "StringAccessors.str.slice": [() => r.s, 2, 3],
     "StringAccessors.str.contains": [() => r.s, "ab"],
+    "StringAccessors.str.icontains": [() => r.s, "ab"],
     "StringAccessors.str.startsWith": [() => r.s, "a"],
     "StringAccessors.str.endsWith": [() => r.s, "z"],
     "StringAccessors.str.like": [() => r.s, "a_%"],
@@ -580,6 +593,8 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "TimeAccessors.startOfMonth": [() => r.ts, { tz: "UTC" }],
     "TimeAccessors.startOfQuarter": [() => r.ts, { tz: "UTC" }],
     "TimeAccessors.startOfYear": [() => r.ts, { tz: "UTC" }],
+    "TimeAccessors.endOfMonth": [() => r.ts, { tz: "UTC" }],
+    "TimeAccessors.endOfWeek": [() => r.ts, { tz: "UTC" }],
     "TimeAccessors.endOfQuarter": [() => r.ts, { tz: "UTC" }],
     "TimeAccessors.endOfYear": [() => r.ts, { tz: "UTC" }],
     "TimeAccessors.dt.floor": [() => r.ts, "1d", { tz: "Europe/Paris" }],
@@ -594,6 +609,9 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "TimeAccessors.dt.minute": [() => r.ts],
     "TimeAccessors.dt.second": [() => r.ts],
     "TimeAccessors.dt.format": [() => r.ts, "%Y-%m-%d", { tz: "UTC" }],
+    "TimeAccessors.dt.toUnixTimestamp": [() => r.ts, "ms"],
+    "TimeAccessors.dt.endOfMonth": [() => r.ts, { tz: "UTC" }],
+    "TimeAccessors.dt.endOfWeek": [() => r.ts, { tz: "UTC" }],
     "DateAccessors.plus": [() => r.d, "3d"],
     "DateAccessors.minus": [() => r.d, "1mo"],
     "DateAccessors.lastDayOfMonth": [() => r.d],
@@ -606,6 +624,8 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "DateAccessors.startOfMonth": [() => r.d],
     "DateAccessors.startOfQuarter": [() => r.d],
     "DateAccessors.startOfYear": [() => r.d],
+    "DateAccessors.endOfMonth": [() => r.d],
+    "DateAccessors.endOfWeek": [() => r.d],
     "DateAccessors.endOfQuarter": [() => r.d],
     "DateAccessors.endOfYear": [() => r.d],
     "DateAccessors.dt.year": [() => r.d],
@@ -615,6 +635,9 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "DateAccessors.dt.week": [() => r.d],
     "DateAccessors.dt.quarter": [() => r.d],
     "DateAccessors.dt.format": [() => r.d, "%Y-%m-%d"],
+    "DateAccessors.dt.toUnixTimestamp": [() => r.d, "s"],
+    "DateAccessors.dt.endOfMonth": [() => r.d],
+    "DateAccessors.dt.endOfWeek": [() => r.d],
     "DateAccessors.dt.floor": [() => r.d, "1w", { tz: "Europe/Paris" }],
     "DateAccessors.dt.floorDate": [() => r.d, "1w"],
     "DateAccessors.dt.diff": [() => r.d, "2026-01-01", "d"],
@@ -789,6 +812,8 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "DynamicAccessors.startOfWeek": [() => tableRef("probe", "dynamic").col("d"), { tz: "UTC" }],
     "DynamicAccessors.startOfMonth": [() => tableRef("probe", "dynamic").col("d"), { tz: "UTC" }],
     "DynamicAccessors.startOfYear": [() => tableRef("probe", "dynamic").col("d"), { tz: "UTC" }],
+    "DynamicAccessors.endOfMonth": [() => tableRef("probe", "dynamic").col("d"), { tz: "UTC" }],
+    "DynamicAccessors.endOfWeek": [() => tableRef("probe", "dynamic").col("d"), { tz: "UTC" }],
     "DynamicAccessors.endOfQuarter": [() => tableRef("probe", "dynamic").col("d"), { tz: "UTC" }],
     "DynamicAccessors.endOfYear": [() => tableRef("probe", "dynamic").col("d"), { tz: "UTC" }],
     "Builders.planOf": [() => chdf.build, probe],
@@ -1075,7 +1100,7 @@ test("issue #114: floordiv arity, unknown array element types, and receiver-spec
     }
     return "no error";
   };
-  assert.match(message(() => r.a.arr.contains(r.n as never)), /^E-TYPE: arr\.contains requires a literal JavaScript value here, not an expression\./);
+  assert.match(message(() => r.a.arr.contains(r.s as never)), /^E-TYPE: arr\.contains\(\) value must be comparable with UInt8, not String\./);
   assert.match(message(() => r.a.arr.map((x) => r.m.at(x as never))), /^E-TYPE: at\(\) key must be comparable with String, not UInt8\./);
   assert.match(message(() => (r.d.dt as unknown as { year(options: object): unknown }).year({ foo: 1 })), /^E-TYPE: dt\.year takes no argument, and was given 1\./);
   assert.doesNotMatch(message(() => (r.d.dt as unknown as { year(options: object): unknown }).year({ foo: 1 })), /it takes tz/);
@@ -1524,7 +1549,7 @@ test("builder argument and option validation rejects invalid inputs immediately 
     "withRoles: non-canonical assumedLag": ["E-TYPE", () => probe.withRoles({ assumedLag: "1h" as never })],
     "nanToNull: integer receiver": ["E-TYPE", () => (r.n as unknown as { nanToNull(): unknown }).nanToNull()],
     "isNaN: string receiver": ["E-TYPE", () => (r.s as unknown as { isNaN(): unknown }).isNaN()],
-    "fillNull: mismatched fallback type": ["E-TYPE", () => r.q.fillNull(r.n as never)],
+    "fillNull: mismatched fallback type": ["E-TYPE", () => r.q.fillNull(r.s as never)],
     "fillNull: out-of-range fallback literal": ["E-TYPE", () => r.n.fillNull(-1)],
     "fillNull: null fallback": ["E-TYPE", () => r.q.fillNull(null as never)],
     "cast: string instead of TypeSpec": ["E-TYPE", () => r.n.cast("Float64" as never)],
@@ -1889,13 +1914,13 @@ test("L11 [fixture]: lambda parameters use deterministic depth-indexed names, re
     ["str.slice with Int8 start", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "Int8", value: "1" }], options: {} }],
     ["str.slice with String start", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "String", value: "1" }], options: {} }],
     ["str.slice with column length", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "Int64", value: "1" }, { kind: "col", name: "n" }], options: {} }],
-    ["str.contains with column needle", { kind: "builtin", name: "str.contains", args: [{ kind: "col", name: "s" }, { kind: "col", name: "s" }], options: {} }],
-    ["str.contains with Int64 needle", { kind: "builtin", name: "str.contains", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "Int64", value: "1" }], options: {} }],
-    ["str.like with Int64 parameter pattern", { kind: "builtin", name: "str.like", args: [{ kind: "col", name: "s" }, { kind: "param", name: "p", type: "Int64" }], options: {} }],
-    ["str.endsWith with Int64 parameter suffix", { kind: "builtin", name: "str.endsWith", args: [{ kind: "col", name: "s" }, { kind: "param", name: "p", type: "Int64" }], options: {} }],
+    ["str.split with column separator", { kind: "builtin", name: "str.split", args: [{ kind: "col", name: "s" }, { kind: "col", name: "s" }], options: {} }],
+    ["str.split with Int64 separator", { kind: "builtin", name: "str.split", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "Int64", value: "1" }], options: {} }],
+    ["str.extract with Int64 parameter pattern", { kind: "builtin", name: "str.extract", args: [{ kind: "col", name: "s" }, { kind: "param", name: "p", type: "Int64" }], options: {} }],
+    ["str.extractAll with Int64 parameter pattern", { kind: "builtin", name: "str.extractAll", args: [{ kind: "col", name: "s" }, { kind: "param", name: "p", type: "Int64" }], options: {} }],
     ["arr.at missing index", { kind: "builtin", name: "arr.at", args: [{ kind: "col", name: "a" }], options: {} }],
     ["arr.sum with extra argument", { kind: "builtin", name: "arr.sum", args: [{ kind: "col", name: "a" }, { kind: "lit", type: "Int64", value: "1" }], options: {} }],
-    ["arr.contains with column needle", { kind: "builtin", name: "arr.contains", args: [{ kind: "col", name: "a" }, { kind: "col", name: "n" }], options: {} }],
+    ["str.concatWs with column separator", { kind: "builtin", name: "str.concatWs", args: [{ kind: "col", name: "s" }, { kind: "col", name: "s" }], options: {} }],
     ["arr.map with two-parameter lambda", { kind: "builtin", name: "arr.map", args: [{ kind: "col", name: "a" }, { kind: "lambda", params: ["v0", "v1"], body: { kind: "var", name: "v0" } }], options: {} }],
   ] as const) {
     plain.root.exprs[0]![1] = expr as Json;
@@ -2053,10 +2078,12 @@ test("S25, S26, L8 [fixture]: str.contains, str.startsWith, str.endsWith, and st
   const allOmitted = opt.bind({ q: undefined, pre: undefined, suf: undefined, pat: undefined }).sql();
   assert.doesNotMatch(allOmitted.sql, /\bWHERE\b/);
 
-  // Typed String parameter works at runtime; non-String typed params, column exprs, and objects fail clearly without [object Object].
+  // Typed String parameter works at runtime; non-String typed params, non-String exprs, const-only split exprs, and objects fail clearly without [object Object].
   assert.equal(planHash(probe.filter((r) => r.s.str.like(param("p", t.String) as never)).toIR()), planHash(probe.filter((r) => r.s.str.like(param("p"))).toIR()));
-  assert.throws(() => probe.filter((r) => r.s.str.contains(param("n", t.Int64) as never)), /E-TYPE: str\.contains expects a string or String parameter, not param\("n", Int64\)/);
-  assert.throws(() => probe.filter((r) => r.s.str.like(r.s as never)), /E-TYPE: str\.like requires a string literal or String parameter here, not an expression/);
+  assert.throws(() => probe.filter((r) => r.s.str.contains(param("n", t.Int64) as never)), /E-TYPE: str\.contains expects a string, String parameter, or String expression, not param\("n", Int64\)/);
+  assert.doesNotThrow(() => probe.filter((r) => r.s.str.like(r.s)));
+  assert.throws(() => probe.filter((r) => r.s.str.like(r.n as never)), /E-TYPE: str\.like\(\) expects string arguments, not UInt32/);
+  assert.throws(() => probe.select((r) => ({ parts: r.s.str.split(r.s as never) })), /E-TYPE: str\.split requires a string literal or String parameter here, not an expression/);
   assert.throws(() => probe.filter((r) => r.s.str.endsWith({} as never)), (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE" && !err.message.includes("[object Object]"));
   // Placeholder.toString() avoids [object Object] even in literal-only positions like str.slice().
   assert.throws(() => probe.select((r) => ({ x: r.s.str.slice(param("k") as never) })), (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE" && err.message.includes('param("k")') && !err.message.includes("[object Object]"));

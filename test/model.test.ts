@@ -13,6 +13,7 @@ import {
   canonicalize,
   catalog,
   coalesce,
+  concatWs,
   connect,
   count,
   cumeDist,
@@ -2011,9 +2012,9 @@ test("§4.3, §8.1, L8, L11, S8, S15, S19 [fixture]: H2 Semantic Layer v2 RLS po
   );
 });
 
-// ---- #522: Exhaustive replayNode() coverage (96 builtins, 29 kernels, subquery) ------------
+// ---- #522: Exhaustive replayNode() coverage (101 builtins, 29 kernels, subquery) ------------
 
-test("L8, L11, S1, S4, S11, S15, S19 [fixture]: replayNode exhaustively round-trips all 96 builtins, all 29 kernels, and subquery across snapshotOf -> catalog -> createModel -> summarize/fromRequest -> SQL (#522)", () => {
+test("L8, L11, S1, S4, S11, S15, S19 [fixture]: replayNode exhaustively round-trips all 101 builtins, all 29 kernels, and subquery across snapshotOf -> catalog -> createModel -> summarize/fromRequest -> SQL (#522)", () => {
   const eventsCols = {
     id: t.UInt32,
     ts: t.DateTime("UTC"),
@@ -2055,7 +2056,7 @@ test("L8, L11, S1, S4, S11, S15, S19 [fixture]: replayNode exhaustively round-tr
           },
           unique: [["id"]],
           dimensions: (r) => ({
-            // String (23)
+            // String (25)
             s_len: r.name.str.len(),
             s_lower: r.name.str.lower(),
             s_upper: r.name.str.upper(),
@@ -2063,11 +2064,13 @@ test("L8, L11, S1, S4, S11, S15, S19 [fixture]: replayNode exhaustively round-tr
             s_slice2: r.name.str.slice(1, 3),
             s_contains_lit: r.name.str.contains("foo"),
             s_contains_param: r.name.str.contains(param("p_sub")),
+            s_icontains: r.name.str.icontains("FOO"),
             s_starts: r.name.str.startsWith("a"),
             s_ends: r.name.str.endsWith("z"),
             s_like: r.name.str.like("%x%"),
             s_ilike: r.name.str.ilike("%X%"),
             s_concat: r.name.str.concat("-", r.date_str),
+            s_concat_ws: concatWs("-", r.name, r.date_str),
             s_replace: r.name.str.replace("a", "b"),
             s_replace1: r.name.str.replaceOne("a", "b"),
             s_trim: r.name.str.trim(),
@@ -2088,7 +2091,7 @@ test("L8, L11, S1, S4, S11, S15, S19 [fixture]: replayNode exhaustively round-tr
             b_len: r.name.bytes.len(),
             b_slice1: r.name.bytes.slice(1),
             b_slice2: r.name.bytes.slice(1, 2),
-            // DateTime (14)
+            // DateTime (15)
             d_floor_fixed: r.ts.dt.floor("1h"),
             d_floor_tz: r.ts.dt.floor("1d", { tz: "America/New_York" }),
             d_floor_date: r.day.dt.floorDate("1mo"),
@@ -2107,6 +2110,7 @@ test("L8, L11, S1, S4, S11, S15, S19 [fixture]: replayNode exhaustively round-tr
             d_fmt_tz: r.ts.dt.format(param("p_fmt"), { tz: "America/New_York" }),
             d_parse_default: r.date_str.dt.parse(),
             d_parse_opts: r.date_str.dt.parse({ format: "%Y-%m-%d %H:%M:%S", tz: "America/New_York", type: t.DateTime("America/New_York") }),
+            d_unix_ts: r.ts.dt.toUnixTimestamp("ms"),
             // Array (17)
             a_len: r.tags.arr.len(),
             a_at: r.tags.arr.at(1),
@@ -2130,7 +2134,7 @@ test("L8, L11, S1, S4, S11, S15, S19 [fixture]: replayNode exhaustively round-tr
             a_index_of: r.nums.arr.indexOf(1),
             a_min: r.nums.arr.min(),
             a_max: r.nums.arr.max(),
-            // Bare / collection / temporal / math / multi-arg (31)
+            // Bare / collection / temporal / math / multi-arg (33)
             j_path: r.doc.jsonPath("k", t.String),
             j_has: r.doc.jsonHas("k"),
             j_keys0: r.doc.jsonKeys(),
@@ -2146,6 +2150,11 @@ test("L8, L11, S1, S4, S11, S15, S19 [fixture]: replayNode exhaustively round-tr
             m_at_i64: r.map_i.at(9007199254740993n),
             s_null_if: r.qty.nullIf(0),
             s_clamp: r.amount.clamp(0, 100),
+            s_try_cast: r.name.tryCast(t.Float64),
+            s_eq_null_safe: r.opt_name.eqNullSafe("a"),
+            s_is_finite: r.amount.isFinite(),
+            s_is_inf: r.amount.isInfinite(),
+            s_fin_null: r.amount.finiteOrNull(),
             t_plus: r.ts.plus("1h"),
             t_minus: r.day.minus("1mo"),
             t_ldom_date: r.day.lastDayOfMonth(),
@@ -2162,6 +2171,8 @@ test("L8, L11, S1, S4, S11, S15, S19 [fixture]: replayNode exhaustively round-tr
             t_add_wk_tz: r.ts.addWeeks(2, { tz: "America/New_York" }),
             t_sow_date: r.day.startOfWeek(),
             t_sow_tz: r.ts.startOfWeek({ tz: "America/New_York" }),
+            t_eow_date: r.day.endOfWeek(),
+            t_eow_tz: r.ts.endOfWeek({ tz: "America/New_York" }),
             t_som_date: r.day.startOfMonth(),
             t_som_tz: r.ts.startOfMonth({ tz: "America/New_York" }),
             t_soq_date: r.day.startOfQuarter(),

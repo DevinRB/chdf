@@ -75,7 +75,7 @@ TS2339  an Enum has no order
 TS2769  NULL is tested with isNull(), never compared
 TS2769  a number is not comparable with a string
 TS2345  a placeholder is not a predicate
-TS2769  fillNull takes a value, not an untyped placeholder
+TS2769  fillNull rejects incompatible string literal on float column
 TS2322  there is no outer join
 TS2322  a bucket runs over a time column
 TS2769  a decimal does not compare with a float
@@ -123,8 +123,8 @@ TS2554  Date endOfYear rejects tz option
 TS2769  numbered Enum still closes its domain against unknown labels
 TS2769  Enum record values must be numbers
 TS2322  uniqueKeys must be a boolean
-TS2345  numeric literal rejected by str.contains
-TS2345  column expression rejected by str.like
+TS2769  numeric literal rejected by str.contains
+TS2345  column expression rejected by str.split (ClickHouse splitByString requires constant separator)
 TS2769  dictGet rejects combining orNull and default
 TS2769  dictGet requires at least one key in a composite tuple
 TS2322  values({ window }) requires a fixed duration, not a calendar duration
@@ -144,8 +144,8 @@ TS2769  addMonths rejects string offset
 TS2769  addDays rejects Float64 expression offset
 TS2339  String does not offer numeric floor()
 TS2345  coalesce rejects incompatible fallback type
-TS2345  replaceRegex rejects column expression as pattern
-TS2345  replaceRegex rejects numeric replacement
+TS2345  str.extract rejects column expression as pattern
+TS2769  replaceRegex rejects numeric replacement
 TS2769  ntile must be scoped with .over() before projection
 TS2769  nthValue must be scoped with .over() before projection
 TS2345  insertInto requires a TableRef/Frame or { database?, table }, never a raw string
@@ -233,6 +233,20 @@ TS2769  unknown column inside LocalFrame variadic expect()
 TS2345  single-string tableRef requires a dot ("db.table")
 TS2769  unknown column in inline tableRef("db.table", cols, { roles })
 TS2769  unknown column in inline tableRef("db", "table", cols, { roles })
+TS2345  3-arg when rejects mixing row condition with Agg outcome
+TS2345  3-arg when rejects mixing Agg condition with row outcome
+TS2339  FloatOps.isFinite is not offered on Int32
+TS2339  FloatOps.finiteOrNull is not offered on String
+TS2345  tryCast rejects non-scalar Array target (S8)
+TS2345  tryCast rejects non-scalar Map target (S8)
+TS2345  tryCast rejects non-scalar JSON target (S8)
+TS2353  Enum mapValues rejects unknown enum label key
+TS2769  fillNull rejects lossy Float64 beside Int64
+TS2769  fillNull rejects Float64 beside Decimal (S13)
+TS2345  dt.toUnixTimestamp rejects invalid unit
+TS2769  concatWs rejects non-constant expression separator
+TS2345  arr.contains rejects incompatible element expression
+TS2554  DateAccessors.endOfWeek rejects tz option
 TS2322  frame-map inline createModel() rejects unknown measure names
 TS2339  derived measure callback catches misspelled sibling measure on layered model
 TS2339  derived measure callback catches misspelled sibling measure on explicit Sem model

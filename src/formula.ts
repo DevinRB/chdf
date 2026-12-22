@@ -12,7 +12,7 @@
 
 import { ident } from "./classify.ts";
 import { ChdfError, fail, nearest } from "./errors.ts";
-import { BUILTINS, Ex, NOW, Placeholder, ago, attachDeferred, count, defer, dictGetImpl, interpolated, isBool, isDeferred, lit, multiBuiltin, nthValue, nullLit, ranking, resolveDeferred, serverCall, subqueryImpl, when, type FormulaScope, type Grain } from "./expr.ts";
+import { BUILTINS, Ex, NOW, Placeholder, ago, attachDeferred, concatWs, count, defer, dictGetImpl, interpolated, isBool, isDeferred, lit, multiBuiltin, nthValue, nullLit, ranking, resolveDeferred, serverCall, subqueryImpl, when, type FormulaScope, type Grain } from "./expr.ts";
 import { MAX_DEPTH } from "./load.ts";
 import { ANY, BOOL, nullable, t } from "./types.ts";
 
@@ -566,6 +566,14 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
         }
         const name = node.name as keyof typeof BUILTINS;
         if (name === "arr.map" || name === "arr.filter" || name === "arr.exists" || name === "arr.all") return fail("E-TYPE", `${name} requires a callback function, which cannot be written inside a formula (spec §5.4).`, { suggestion: `Call it on the expression instead: expr\`xs\`.${name}((x) => ...).` });
+        if (name === "str.concatWs") {
+          const [sepPart, ...parts] = args;
+          if (sepPart === undefined || parts.length === 0) return fail("E-TYPE", "str.concatWs requires a separator and at least one part in a formula: str.concatWs('-', a, b).");
+          if (sepPart instanceof Ex) return fail("E-TYPE", "str.concatWs separator must be a string literal or param, not an expression.");
+          const sep = valueOf(sepPart);
+          const mapped = parts.map((arg) => (arg instanceof Ex ? arg : isNullPart(arg) ? null : valueOf(arg)));
+          return concatWs(sep as never, ...(mapped as never[]));
+        }
         const [receiver, ...rest] = args;
         if (receiver === undefined) return fail("E-TYPE", `${name} requires its receiver as the first argument in a formula: ${name}(x${BUILTINS[name].args.length ? ", ..." : ""}).`);
         const recvVal = name === "str.concat" && !(receiver instanceof Ex) ? valueOf(receiver) : undefined;

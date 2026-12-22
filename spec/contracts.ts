@@ -1000,11 +1000,13 @@ export type Builtin =
   | "str.upper"
   | "str.slice"
   | "str.contains"
+  | "str.icontains"
   | "str.startsWith"
   | "str.endsWith"
   | "str.like"
   | "str.ilike"
   | "str.concat"
+  | "str.concatWs"
   | "str.replace"
   | "str.replaceOne"
   | "str.trim"
@@ -1034,6 +1036,7 @@ export type Builtin =
   | "dt.quarter"
   | "dt.format"
   | "dt.parse"
+  | "dt.toUnixTimestamp"
   | "arr.len"
   | "arr.at"
   | "arr.contains"
@@ -1070,6 +1073,7 @@ export type Builtin =
   | "startOfMonth"
   | "startOfYear"
   | "startOfWeek"
+  | "endOfWeek"
   | "endOfQuarter"
   | "endOfYear"
   | "addYears"
@@ -1090,10 +1094,14 @@ export type Builtin =
   | "least"
   | "nullIf"
   | "clamp"
+  | "tryCast"
   | "unbrand";
 
 /** Fixed elapsed-time or calendar unit for `dt.diff`. */
 export type TimeDiffUnit = "ns" | "us" | "ms" | "s" | "m" | "h" | "d" | "w" | "mo" | "q" | "y";
+
+/** Epoch timestamp precision unit for `dt.toUnixTimestamp`. */
+export type UnixTimestampUnit = "s" | "ms" | "us" | "ns";
 
 /** What a built-in takes that is not an expression. Each is written only where it is given. */
 export interface BuiltinOptions {
@@ -1103,13 +1111,13 @@ export interface BuiltinOptions {
   readonly tz?: TzName;
   /** `plus` and `minus`. */
   readonly length?: Duration;
-  /** `dt.diff`: elapsed-time or calendar unit. */
+  /** `dt.diff`: elapsed-time or calendar unit; `dt.toUnixTimestamp`: `"s" | "ms" | "us" | "ns"`. */
   readonly unit?: TimeDiffUnit;
   /** `round`: decimal places (integer in [-30, 30]; omitted when 0). */
   readonly decimals?: number;
   /** `jsonPath`, `jsonHas`, `jsonKeys`: dot-separated identifier path (L8-validated). */
   readonly path?: string;
-  /** `jsonPath`, `dt.parse`: target ClickHouse type string (L8-validated). */
+  /** `jsonPath`, `dt.parse`, `tryCast`: target ClickHouse type string (L8-validated). */
   readonly type?: TypeText;
   /** `tupleAt`: 1-based positional element index. */
   readonly index?: number;
@@ -1149,6 +1157,7 @@ export type BinaryOp =
   | "MOD_OR_NULL"
   | "POW"
   | "EQ"
+  | "EQ_NULL_SAFE"
   | "NEQ"
   | "LT"
   | "LTE"
@@ -1157,7 +1166,7 @@ export type BinaryOp =
   | "AND"
   | "OR";
 
-export type UnaryOp = "NOT" | "NEG" | "ABS" | "IS_NULL" | "IS_NAN" | "NAN_TO_NULL";
+export type UnaryOp = "NOT" | "NEG" | "ABS" | "IS_NULL" | "IS_NAN" | "NAN_TO_NULL" | "IS_FINITE" | "IS_INFINITE" | "FINITE_OR_NULL";
 
 /**
  * Half-even and floor are absent on purpose: the guard-digit lowering cannot
@@ -2018,44 +2027,93 @@ type MapValType<V> =
 type MapValNull<V> =
   [V] extends [Typed<Kind, ValidType, infer VN>] ? VN : false;
 
+type MapValuesRecord<T extends ValidType, V> =
+  T extends TEnum<infer L> ? Readonly<Partial<Record<L, V>>> : Readonly<Record<string, V>>;
+
+/** Scalar target types accepted by `tryCast()` (S8: ClickHouse `Nullable(...)` wraps scalar types only). */
+export type ScalarCastType =
+  | TBool
+  | TInt
+  | TFloat
+  | TDecimal
+  | TStr<string, string>
+  | TEnum
+  | TDate
+  | TTime
+  | TUuid
+  | TIp
+  | TAny;
+
+type FillNullNumPeer<T extends NumT> =
+  T extends TInt<8 | 16 | 32, boolean> ? NumLike :
+  T extends TInt ? TInt | TDecimal | TAny :
+  T extends TFloat ? TFloat | TInt<8 | 16 | 32, boolean> | TAny :
+  TDecimal | TInt | TAny;
+
+type FillNullPeer<T extends ValidType> =
+  T extends NumT ? FillNullNumPeer<T> :
+  [T] extends [TAny] ? ValidType :
+  T | TAny;
+
+type FillNullNumDType<A extends NumT, B extends ValidType> =
+  A extends TInt ? (B extends TInt ? FullInt<A, B> : B extends TFloat ? TFloat : B extends TDecimal ? TDecimal : A) :
+  A extends TFloat ? (B extends TInt ? TFloat : A) :
+  A extends TDecimal ? (B extends TInt ? TDecimal : A) :
+  A;
+
+type FillNullDType<A extends ValidType, B extends ValidType> =
+  A extends NumT ? ([B] extends [TAny] ? A : FillNullNumDType<A, B>) :
+  [A] extends [TAny] ? B :
+  A;
+
 export interface CoreOps<K extends Kind, T extends ValidType, N extends boolean> extends Typed<K, T, N> {
   /** Equality comparison (`=`); checks closed Enum domains at compile time. */
   eq(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
   eq<K2 extends PeerKind<K>, N2 extends boolean>(other: Typed<K2, Peer<T>, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
+  /** Null-safe equality (`IS NOT DISTINCT FROM`): `NULL` equals `NULL`, `NULL` does not equal any non-NULL value; always non-nullable `Bool` (decision 0184). */
+  eqNullSafe(other: Lit<T> | Placeholder<string> | null): Val<K, TBool, false>;
+  eqNullSafe<K2 extends PeerKind<K>>(other: Typed<K2, Peer<T>, boolean>): Val<CombineKind<K, K2>, TBool, false>;
   /** Inequality comparison (`!=`). */
   ne(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
   ne<K2 extends PeerKind<K>, N2 extends boolean>(other: Typed<K2, Peer<T>, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
   /** Membership test (`IN`). A placeholder here stands for a list: a multi-select control. A single-column frame emits a semi-subquery over its non-NULL values (decision 0177). */
   isIn(values: readonly Lit<T>[] | Placeholder<string>): Val<K, TBool, N>;
   isIn<S extends Schema>(frame: SingleColFrame<S>): Val<K, TBool, N>;
+  /** Negated membership test (`NOT IN`), matching `isIn(values).not()` under S27 3-valued logic (decision 0184). */
+  notIn(values: readonly Lit<T>[] | Placeholder<string>): Val<K, TBool, N>;
+  notIn<S extends Schema>(frame: SingleColFrame<S>): Val<K, TBool, N>;
   /** Tests NULL only. NaN is a value (S3). */
   isNull(): Val<K, TBool, false>;
   /** True when the value is not SQL NULL. */
   notNull(): Val<K, TBool, false>;
-  /** Replaces SQL NULL with a fallback literal or expression. */
-  fillNull(value: Lit<T>): Val<K, T, false>;
-  fillNull<K2 extends PeerKind<K>, N2 extends boolean>(value: Typed<K2, T, N2>): Val<CombineKind<K, K2>, T, N2>;
+  /** Replaces SQL NULL with a fallback literal, untyped parameter, or compatible expression (allowing lossless numeric width widening; decision 0184). */
+  fillNull(value: Lit<T> | Placeholder<string>): Val<K, T, false>;
+  fillNull<K2 extends PeerKind<K>, T2 extends FillNullPeer<T>, N2 extends boolean>(
+    value: Typed<K2, T2, N2>,
+  ): Val<CombineKind<K, K2>, FillNullDType<T, T2>, N2>;
   /** First non-NULL value across this expression and fallbacks (`coalesce`). */
   coalesce<
-    const First extends Lit<T> | Typed<PeerKind<K>, Peer<T>, boolean> | null,
-    const Rest extends readonly (Lit<T> | Typed<PeerKind<K>, Peer<T>, boolean> | null)[],
+    const First extends Lit<T> | Placeholder<string> | Typed<PeerKind<K>, Peer<T>, boolean> | null,
+    const Rest extends readonly (Lit<T> | Placeholder<string> | Typed<PeerKind<K>, Peer<T>, boolean> | null)[],
   >(first: First, ...rest: Rest): Val<CombinePartsKind<K, readonly [First, ...Rest]>, T, AndBool<N, AllNull<readonly [First, ...Rest]>>>;
   /** Returns NULL when equal to `sentinel`, otherwise this value (`nullIf`; safe division: `num.div(den.nullIf(0))`). */
   nullIf(sentinel: Lit<T> | Placeholder<string>): Val<K, T, true>;
   nullIf<K2 extends PeerKind<K>>(sentinel: Typed<K2, Peer<T>, boolean>): Val<CombineKind<K, K2>, T, true>;
-  /** Maps scalar values via a lookup record (`multiIf`), returning `fallback` (or NULL when omitted) for unmatched and NULL inputs. */
+  /** Maps scalar values via a lookup record (`multiIf`), returning `fallback` (or NULL when omitted) for unmatched and NULL inputs. Keys are constrained to declared labels on closed `Enum` columns (decision 0184). */
   mapValues<V extends MapValScalar | Typed<PeerKind<K>, ValidType, boolean>>(
-    record: Readonly<Record<string, V>>,
+    record: MapValuesRecord<T, V>,
   ): Val<K, MapValType<V>, true>;
   mapValues<
     V extends MapValScalar | Typed<PeerKind<K>, ValidType, boolean>,
     F extends MapValScalar | Typed<PeerKind<K>, ValidType, boolean> | null,
   >(
-    record: Readonly<Record<string, V>>,
+    record: MapValuesRecord<T, V>,
     fallback: F,
   ): Val<K, MapValType<V>, [null] extends [F] ? true : Or<MapValNull<V>, MapValNull<F>>>;
   /** Converts on the server. */
   cast<U extends ValidType, UN extends boolean>(to: TypeSpec<U, UN>): Val<K, U, Or<N, UN>>;
+  /** Safe conversion on the server returning `Nullable(U)` (`NULL` when input is `NULL`, malformed, or out of range; S8, decision 0184). */
+  tryCast<U extends ScalarCastType>(type: TypeSpec<U, boolean>): Val<K, U, true>;
   /** Asserts a type without converting. Checked against the server's schema when one arrives (`schemaDrift`). */
   as<U extends ValidType, UN extends boolean>(type: TypeSpec<U, UN>): Val<K, U, UN>;
 }
@@ -2094,13 +2152,13 @@ export interface OrderOps<K extends Kind, T extends ValidType, N extends boolean
   ): Val<CombineKind<CombineKind<K, K1>, K2>, T, Or<N, Or<N1, N2>>>;
   /** Maximum value across this expression and one or more peers (propagates NULL and float NaN). */
   greatest<
-    const First extends Lit<T> | Typed<PeerKind<K>, OrderPeer<T>, boolean>,
-    const Rest extends readonly (Lit<T> | Typed<PeerKind<K>, OrderPeer<T>, boolean>)[],
+    const First extends Lit<T> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<T>, boolean>,
+    const Rest extends readonly (Lit<T> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<T>, boolean>)[],
   >(first: First, ...rest: Rest): Val<CombinePartsKind<K, readonly [First, ...Rest]>, T, Or<N, AnyPartNull<readonly [First, ...Rest]>>>;
   /** Minimum value across this expression and one or more peers (propagates NULL and float NaN). */
   least<
-    const First extends Lit<T> | Typed<PeerKind<K>, OrderPeer<T>, boolean>,
-    const Rest extends readonly (Lit<T> | Typed<PeerKind<K>, OrderPeer<T>, boolean>)[],
+    const First extends Lit<T> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<T>, boolean>,
+    const Rest extends readonly (Lit<T> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<T>, boolean>)[],
   >(first: First, ...rest: Rest): Val<CombinePartsKind<K, readonly [First, ...Rest]>, T, Or<N, AnyPartNull<readonly [First, ...Rest]>>>;
 }
 
@@ -2111,6 +2169,9 @@ export interface NumericOps<K extends Kind, T extends NumLike, N extends boolean
   /** Subtraction (`-`). */
   sub(other: Lit<T>): Val<K, Arith<"sub", T, T>, N>;
   sub<K2 extends PeerKind<K>, T2 extends NumLike, N2 extends boolean>(other: Typed<K2, T2, N2>): Val<CombineKind<K, K2>, Arith<"sub", T, T2>, Or<N, N2>>;
+  /** Reversed subtraction (`lhs - x`; decision 0184). */
+  rsub(lhs: Lit<T>): Val<K, Arith<"sub", T, T>, N>;
+  rsub<K2 extends PeerKind<K>, T2 extends NumLike, N2 extends boolean>(lhs: Typed<K2, T2, N2>): Val<CombineKind<K, K2>, Arith<"sub", T2, T>, Or<N, N2>>;
   /** Multiplication (`*`). */
   mul(other: Lit<T>): Val<K, Arith<"mul", T, T>, N>;
   mul<K2 extends PeerKind<K>, T2 extends NumLike, N2 extends boolean>(other: Typed<K2, T2, N2>): Val<CombineKind<K, K2>, Arith<"mul", T, T2>, Or<N, N2>>;
@@ -2119,8 +2180,17 @@ export interface NumericOps<K extends Kind, T extends NumLike, N extends boolean
    * float it is a decimal, rounded half away from zero at the places of the dividend, or of the divisor where the dividend is
    * an integer, and NULL on a zero divisor (S13).
    */
-  div(other: Lit<T>): Val<K, Quotient<T, T>, QuotientNull<Quotient<T, T>, N>>;
+  div(other: Lit<T>): Val<K, MeanOf<T>, QuotientNull<MeanOf<T>, N>>;
   div<K2 extends PeerKind<K>, T2 extends NumLike, N2 extends boolean>(other: Typed<K2, T2, N2>): Val<CombineKind<K, K2>, Quotient<T, T2>, QuotientNull<Quotient<T, T2>, Or<N, N2>>>;
+  /** Reversed true division (`lhs / x`; decision 0184). */
+  rdiv(lhs: Lit<T>): Val<K, MeanOf<T>, QuotientNull<MeanOf<T>, N>>;
+  rdiv<K2 extends PeerKind<K>, T2 extends NumLike, N2 extends boolean>(lhs: Typed<K2, T2, N2>): Val<CombineKind<K, K2>, Quotient<T2, T>, QuotientNull<Quotient<T2, T>, Or<N, N2>>>;
+  /** Safe division returning `NULL` whenever `den = 0`, either operand is `NULL`, or the float quotient is non-finite (`±Inf`/`NaN`; decision 0184). */
+  divOrNull(den: Lit<T>): Val<K, MeanOf<T>, true>;
+  divOrNull<K2 extends PeerKind<K>, T2 extends NumLike>(den: Typed<K2, T2, boolean>): Val<CombineKind<K, K2>, Quotient<T, T2>, true>;
+  /** Safe division returning `0` whenever `divOrNull(den)` would return `NULL` (zero divisor, `NULL` operand, or non-finite float quotient); always non-nullable (decision 0184). */
+  divOrZero(den: Lit<T>): Val<K, MeanOf<T>, false>;
+  divOrZero<K2 extends PeerKind<K>, T2 extends NumLike>(den: Typed<K2, T2, boolean>): Val<CombineKind<K, K2>, Quotient<T, T2>, false>;
   /**
    * Rounds toward minus infinity. NULL on a zero divisor, never an exception,
    * and where the quotient leaves the type (S14). An integer takes a divisor
@@ -2169,10 +2239,16 @@ export interface NumericOps<K extends Kind, T extends NumLike, N extends boolean
 }
 
 export interface FloatOps<K extends Kind, N extends boolean> {
-  /** True when the float value is IEEE `NaN`. */
+  /** True when the float value is IEEE `NaN`; preserves `NULL`. */
   isNaN(): Val<K, TBool, N>;
   /** Converts NaN to NULL, for pandas-style handling at the boundary (S3). */
   nanToNull(): Val<K, TFloat, true>;
+  /** True when the float value is finite (neither `NaN` nor `±Inf`); preserves `NULL` (decision 0184). */
+  isFinite(): Val<K, TBool, N>;
+  /** True when the float value is `+Inf` or `-Inf` (false for finite values and `NaN`); preserves `NULL` (decision 0184). */
+  isInfinite(): Val<K, TBool, N>;
+  /** Keeps finite float values and converts `NaN` and `±Inf` to `NULL` (S3, decision 0184). */
+  finiteOrNull(): Val<K, TFloat, true>;
 }
 
 export interface BoolOps<K extends Kind, N extends boolean> {
@@ -2303,11 +2379,14 @@ export interface AggOps<T extends ValidType, N extends boolean> {
 
 // ---- Accessors: hang off expressions, never off column namespaces (L2) ------
 
+type StrOperand = string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, boolean>;
+
 export interface StringAccessors<N extends boolean> {
   /** Explicitly erase any declared identifier scheme brand for intentional unbranded comparisons/unions (§8.1). */
   unbrand(): Expr<TStr, N>;
   /** True when string matches RE2 regex `pattern` (`match`, alias of `str.match`). */
   matches(pattern: string | Placeholder<string>): Expr<TBool, N>;
+  matches<N2 extends boolean>(pattern: Typed<"row", TStr<string, string> | TAny, N2>): Expr<TBool, Or<N, N2>>;
   /** UTF-8 aware (S19). */
   readonly str: {
     /** UTF-8 character count. */
@@ -2318,55 +2397,69 @@ export interface StringAccessors<N extends boolean> {
     upper(): Expr<TStr, N>;
     /** By character. `start` counts from 1, as `arr.at` does, and is 1 or more; `length` is 0 or more. */
     slice(start: number, length?: number): Expr<TStr, N>;
-    /** True when the string contains `needle` (string literal or `String` parameter, decision 0110). */
+    /** True when the string contains `needle` (string literal, `String` parameter, or string expression; decisions 0110, 0184). */
     contains(needle: string | Placeholder<string>): Expr<TBool, N>;
-    /** True when the string starts with `prefix` (string literal or `String` parameter, decision 0110). */
+    contains<N2 extends boolean>(needle: Typed<"row", TStr<string, string> | TAny, N2>): Expr<TBool, Or<N, N2>>;
+    /** Case-insensitive UTF-8 substring test (`positionCaseInsensitiveUTF8(s, needle) > 0`; decision 0184). */
+    icontains(needle: string | Placeholder<string>): Expr<TBool, N>;
+    icontains<N2 extends boolean>(needle: Typed<"row", TStr<string, string> | TAny, N2>): Expr<TBool, Or<N, N2>>;
+    /** True when the string starts with `prefix` (string literal, `String` parameter, or string expression; decisions 0110, 0184). */
     startsWith(prefix: string | Placeholder<string>): Expr<TBool, N>;
-    /** True when the string ends with `suffix` (string literal or `String` parameter, decision 0110). */
+    startsWith<N2 extends boolean>(prefix: Typed<"row", TStr<string, string> | TAny, N2>): Expr<TBool, Or<N, N2>>;
+    /** True when the string ends with `suffix` (string literal, `String` parameter, or string expression; decisions 0110, 0184). */
     endsWith(suffix: string | Placeholder<string>): Expr<TBool, N>;
-    /** SQL `LIKE` pattern match (`%` and `_` wildcards; string literal or `String` parameter, decision 0110). */
+    endsWith<N2 extends boolean>(suffix: Typed<"row", TStr<string, string> | TAny, N2>): Expr<TBool, Or<N, N2>>;
+    /** SQL `LIKE` pattern match (`%` and `_` wildcards; string literal, `String` parameter, or string expression; decisions 0110, 0184). */
     like(pattern: string | Placeholder<string>): Expr<TBool, N>;
-    /** Case-insensitive Unicode SQL `ILIKE` pattern match (`%` and `_` wildcards; string literal or `String` parameter). */
+    like<N2 extends boolean>(pattern: Typed<"row", TStr<string, string> | TAny, N2>): Expr<TBool, Or<N, N2>>;
+    /** Case-insensitive Unicode SQL `ILIKE` pattern match (`%` and `_` wildcards; string literal, `String` parameter, or string expression; decision 0184). */
     ilike(pattern: string | Placeholder<string>): Expr<TBool, N>;
+    ilike<N2 extends boolean>(pattern: Typed<"row", TStr<string, string> | TAny, N2>): Expr<TBool, Or<N, N2>>;
     /** Concatenates this string with one or more string literals, `String` parameters, or string expressions. NULL if any operand is NULL (decisions 0107, 0179). */
     concat<
-      const First extends string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, boolean>,
-      const Rest extends readonly (string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, boolean>)[],
+      const First extends StrOperand,
+      const Rest extends readonly StrOperand[],
     >(first: First, ...rest: Rest): Expr<TStr, Or<N, AnyPartNull<readonly [First, ...Rest]>>>;
     /** Replaces every occurrence of `find` with `replacement` (`replaceAll`). */
-    replace<
-      const Find extends string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, boolean>,
-      const Rep extends string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, boolean>,
-    >(find: Find, replacement: Rep): Expr<TStr, Or<N, AnyPartNull<readonly [Find, Rep]>>>;
+    replace(find: string | Placeholder<string>, replacement: string | Placeholder<string>): Expr<TStr, N>;
+    replace<N1 extends boolean = false, N2 extends boolean = false>(
+      find: string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, N1>,
+      replacement: string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, N2>,
+    ): Expr<TStr, Or<N, Or<N1, N2>>>;
     /** Replaces only the first occurrence of `find` with `replacement` (`replaceOne`). */
-    replaceOne<
-      const Find extends string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, boolean>,
-      const Rep extends string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, boolean>,
-    >(find: Find, replacement: Rep): Expr<TStr, Or<N, AnyPartNull<readonly [Find, Rep]>>>;
+    replaceOne(find: string | Placeholder<string>, replacement: string | Placeholder<string>): Expr<TStr, N>;
+    replaceOne<N1 extends boolean = false, N2 extends boolean = false>(
+      find: string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, N1>,
+      replacement: string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, N2>,
+    ): Expr<TStr, Or<N, Or<N1, N2>>>;
     /** Strips leading and trailing ASCII space (`trimBoth`). */
     trim(): Expr<TStr, N>;
     /** Strips leading ASCII space (`trimLeft`). */
     trimLeft(): Expr<TStr, N>;
     /** Strips trailing ASCII space (`trimRight`). */
     trimRight(): Expr<TStr, N>;
-    /** Splits string by constant separator (`splitByString`); `NULL` input yields `[]`. */
+    /** Splits string by constant separator (`splitByString` requires const `String` in ClickHouse); `NULL` input yields `[]`. */
     split(separator: string | Placeholder<string>): Expr<TArray<TStr, false>, false>;
-    /** True when string matches RE2 regex `pattern` (`match`). */
+    /** True when string matches RE2 regex `pattern` (`match`; accepts string literal, `String` parameter, or string expression; decision 0184). */
     match(pattern: string | Placeholder<string>): Expr<TBool, N>;
-    /** Extracts first RE2 regex match or capture group `pattern` (`""` when unmatched). */
+    match<N2 extends boolean>(pattern: Typed<"row", TStr<string, string> | TAny, N2>): Expr<TBool, Or<N, N2>>;
+    /** Extracts first RE2 regex match or capture group `pattern` (`extract` requires const `String` in ClickHouse; `""` when unmatched). */
     extract(pattern: string | Placeholder<string>): Expr<TStr, N>;
-    /** Extracts all non-overlapping RE2 regex matches (or first capture group) as `Array(String)` (`[]` on `NULL`). */
+    /** Extracts all non-overlapping RE2 regex matches (or first capture group) as `Array(String)` (`extractAll` requires const `String` in ClickHouse; `[]` on `NULL`). */
     extractAll(pattern: string | Placeholder<string>): Expr<TArray<TStr, false>, false>;
-    /** Replaces every RE2 regex match of `pattern` with `replacement` (`replaceRegexpAll`). */
+    /** Replaces every RE2 regex match of `pattern` with `replacement` (`replaceRegexpAll`; accepts string literals, parameters, or expressions; decision 0184). */
     replaceRegex(pattern: string | Placeholder<string>, replacement: string | Placeholder<string>): Expr<TStr, N>;
+    replaceRegex<N1 extends boolean = false, N2 extends boolean = false>(
+      pattern: string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, N1>,
+      replacement: string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, N2>,
+    ): Expr<TStr, Or<N, Or<N1, N2>>>;
     /** Pads left with `pad` (default `" "`) to UTF-8 length `length`, truncating if longer (`leftPadUTF8`). */
     padLeft(length: number, pad?: string): Expr<TStr, N>;
     /** Pads right with `pad` (default `" "`) to UTF-8 length `length`, truncating if longer (`rightPadUTF8`). */
     padRight(length: number, pad?: string): Expr<TStr, N>;
     /** 1-based UTF-8 character index of `needle`, or `0` when absent (`positionUTF8`). */
-    position<const Needle extends string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, boolean>>(
-      needle: Needle,
-    ): Expr<TInt<64, false>, Or<N, AnyPartNull<readonly [Needle]>>>;
+    position(needle: string | Placeholder<string>): Expr<TInt<64, false>, N>;
+    position<N2 extends boolean>(needle: Typed<"row", TStr<string, string> | TAny, N2>): Expr<TInt<64, false>, Or<N, N2>>;
   };
   /** Byte-wise. */
   readonly bytes: {
@@ -2446,6 +2539,10 @@ export interface TimeAccessors<T extends TDate | TTime, N extends boolean> {
   startOfYear(options?: { readonly tz?: string }): Expr<TDate, N>;
   /** ISO Monday start of the calendar week in `tz` or the column's zone (`Date32`; requires a zone per S15). */
   startOfWeek(options?: { readonly tz?: string }): Expr<TDate, N>;
+  /** Last day of the calendar month in `tz` or the column's zone (alias of `lastDayOfMonth`, `Date32`; requires a zone per S15; decision 0184). */
+  endOfMonth(options?: { readonly tz?: string }): Expr<TDate, N>;
+  /** ISO Sunday end of the calendar week in `tz` or the column's zone (`Date32`; requires a zone per S15; decision 0184). */
+  endOfWeek(options?: { readonly tz?: string }): Expr<TDate, N>;
   /** Last day of the calendar quarter in `tz` or the column's zone (`Date32`; requires a zone per S15). */
   endOfQuarter(options?: { readonly tz?: string }): Expr<TDate, N>;
   /** Last day of the calendar year (Dec 31) in `tz` or the column's zone (`Date32`; requires a zone per S15). */
@@ -2491,6 +2588,12 @@ export interface TimeAccessors<T extends TDate | TTime, N extends boolean> {
     second(): Expr<TInt<8, false>, N>;
     /** Formats using ClickHouse `formatDateTime` tokens (`%Y-%m-%d`, `%H:%i:%S`, ...). */
     format(pattern: string | Placeholder<string>, options?: { readonly tz?: string }): Expr<TStr, N>;
+    /** Signed `Int64` Unix epoch timestamp in `"s"` (default), `"ms"`, `"us"`, or `"ns"` (decision 0184). */
+    toUnixTimestamp(unit?: UnixTimestampUnit): Expr<TInt<64, true>, N>;
+    /** Last day of the calendar month in `tz` or the column's zone (alias of `endOfMonth`, `Date32`; S15, decision 0184). */
+    endOfMonth(options?: { readonly tz?: string }): Expr<TDate, N>;
+    /** ISO Sunday end of the calendar week in `tz` or the column's zone (alias of `endOfWeek`, `Date32`; S15, decision 0184). */
+    endOfWeek(options?: { readonly tz?: string }): Expr<TDate, N>;
   };
 }
 
@@ -2522,6 +2625,10 @@ export interface DateAccessors<N extends boolean> extends Pick<TimeAccessors<TDa
   startOfYear(): Expr<TDate, N>;
   /** ISO Monday start of the calendar week (`Date32`). */
   startOfWeek(): Expr<TDate, N>;
+  /** Last day of the calendar month (alias of `lastDayOfMonth`; `Date` for `Date`, `Date32` for `Date32`; decision 0184). */
+  endOfMonth(): Expr<TDate, N>;
+  /** ISO Sunday end of the calendar week (`Date32`; decision 0184). */
+  endOfWeek(): Expr<TDate, N>;
   /** Last day of the calendar quarter (`Date32`). */
   endOfQuarter(): Expr<TDate, N>;
   /** Last day of the calendar year (`Date32`). */
@@ -2554,6 +2661,12 @@ export interface DateAccessors<N extends boolean> extends Pick<TimeAccessors<TDa
     quarter(): Expr<TInt<8, false>, N>;
     /** Formats using ClickHouse `formatDateTime` tokens (`%Y-%m-%d`, ...). */
     format(pattern: string | Placeholder<string>): Expr<TStr, N>;
+    /** Signed `Int64` Unix epoch timestamp at UTC midnight in `"s"` (default), `"ms"`, `"us"`, or `"ns"` (decision 0184). */
+    toUnixTimestamp(unit?: UnixTimestampUnit): Expr<TInt<64, true>, N>;
+    /** Last day of the calendar month (alias of `endOfMonth`; `Date` for `Date`, `Date32` for `Date32`; decision 0184). */
+    endOfMonth(): Expr<TDate, N>;
+    /** ISO Sunday end of the calendar week (alias of `endOfWeek`, `Date32`; decision 0184). */
+    endOfWeek(): Expr<TDate, N>;
   };
 }
 
@@ -2605,8 +2718,8 @@ export interface ArrayAccessors<E extends ValidType, EN extends boolean, N exten
     len(): Expr<TInt<64, false>, N>;
     /** One-based, as on the server, and from the end below 0. NULL when out of range, 0 included. */
     at(index: number | bigint | Placeholder<string> | Expr<TInt | TAny, boolean>): Expr<E, true>;
-    /** True when the array contains `value`. */
-    contains(value: Lit<E>): Expr<TBool, N>;
+    /** True when the array contains `value` (`has`; accepts literals, untyped parameters, or element-typed row expressions; decision 0184). */
+    contains(value: Lit<E> | Placeholder<string> | Typed<"row", Peer<E>, boolean>): Expr<TBool, N>;
     /** Maps each array element through a typed row callback. */
     map<U extends ValidType, UN extends boolean>(fn: (item: Expr<E, EN>) => Typed<"row", U, UN>): Expr<TArray<U, UN>, N>;
     /** Keeps array elements matching a typed boolean callback. */
@@ -2728,6 +2841,8 @@ export interface DynamicAccessors extends Omit<StringAccessors<boolean>, "dt">, 
   startOfMonth(options?: { readonly tz?: string }): Expr<TDate, boolean>;
   startOfYear(options?: { readonly tz?: string }): Expr<TDate, boolean>;
   startOfWeek(options?: { readonly tz?: string }): Expr<TDate, boolean>;
+  endOfMonth(options?: { readonly tz?: string }): Expr<TDate, boolean>;
+  endOfWeek(options?: { readonly tz?: string }): Expr<TDate, boolean>;
   endOfQuarter(options?: { readonly tz?: string }): Expr<TDate, boolean>;
   endOfYear(options?: { readonly tz?: string }): Expr<TDate, boolean>;
   addYears(n: IntOffset<boolean>, options?: { readonly tz?: string }): Expr<TAny, boolean>;
@@ -2873,22 +2988,22 @@ export declare function nthValue<T extends ValidType>(
 /** Types that support inequality ordering (`greatest` / `least`). */
 export type OrderableType = TInt | TFloat | TDecimal | TStr<string, string> | TDate | TTime | TAny;
 
-/** First non-NULL value across two or more expressions or literals (`coalesce`). Nullable only when every argument can be NULL. */
+/** First non-NULL value across two or more expressions, literals, or untyped parameters (`coalesce`). Nullable only when every argument can be NULL. */
 export declare function coalesce<
   K extends Kind,
   T extends ValidType,
   N1 extends boolean,
   const Rest extends readonly [
-    Lit<NoInfer<T>> | Typed<PeerKind<K>, Peer<NoInfer<T>>, boolean> | null,
-    ...(Lit<NoInfer<T>> | Typed<PeerKind<K>, Peer<NoInfer<T>>, boolean> | null)[],
+    Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, Peer<NoInfer<T>>, boolean> | null,
+    ...(Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, Peer<NoInfer<T>>, boolean> | null)[],
   ],
 >(first: Typed<K, T, N1>, ...rest: Rest): Val<CombinePartsKind<K, Rest>, T, AndBool<N1, AllNull<Rest>>>;
 export declare function coalesce<
   K extends Kind,
   T extends ValidType,
-  const Rest extends readonly (Lit<NoInfer<T>> | Typed<PeerKind<K>, Peer<NoInfer<T>>, boolean> | null)[],
+  const Rest extends readonly (Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, Peer<NoInfer<T>>, boolean> | null)[],
 >(
-  first: Lit<NoInfer<T>>,
+  first: Lit<NoInfer<T>> | Placeholder<string>,
   second: Typed<K, T, boolean>,
   ...rest: Rest
 ): Val<CombinePartsKind<K, Rest>, T, false>;
@@ -2896,8 +3011,8 @@ export declare function coalesce<
   K extends Kind,
   T extends ValidType,
   N2 extends boolean,
-  const Rest extends readonly (Lit<NoInfer<T>> | Typed<PeerKind<K>, Peer<NoInfer<T>>, boolean> | null)[],
->(first: Lit<NoInfer<T>> | null, second: Typed<K, T, N2>, ...rest: Rest): Val<CombinePartsKind<K, Rest>, T, AndBool<N2, AllNull<Rest>>>;
+  const Rest extends readonly (Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, Peer<NoInfer<T>>, boolean> | null)[],
+>(first: Lit<NoInfer<T>> | Placeholder<string> | null, second: Typed<K, T, N2>, ...rest: Rest): Val<CombinePartsKind<K, Rest>, T, AndBool<N2, AllNull<Rest>>>;
 
 type IsSingleCol<S extends Schema> =
   [keyof S & string] extends [never]
@@ -2916,39 +3031,39 @@ export type SingleColType<S extends Schema> = S[keyof S & string]["dtype"];
 /** Embed an uncorrelated single-column scalar subquery proved to return at most one row (NULL when empty). */
 export declare function subquery<S extends Schema>(frame: SingleColFrame<S>): Val<"scalar", SingleColType<S>, true>;
 
-/** Maximum value across two or more ordered expressions or literals; propagates NULL and float NaN. */
+/** Maximum value across two or more ordered expressions, literals, or untyped parameters; propagates NULL and float NaN. */
 export declare function greatest<
   K extends Kind,
   T extends OrderableType,
   N1 extends boolean,
   const Rest extends readonly [
-    Lit<NoInfer<T>> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>,
-    ...(Lit<NoInfer<T>> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>)[],
+    Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>,
+    ...(Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>)[],
   ],
 >(first: Typed<K, T, N1>, ...rest: Rest): Val<CombinePartsKind<K, Rest>, T, Or<N1, AnyPartNull<Rest>>>;
 export declare function greatest<
   K extends Kind,
   T extends OrderableType,
   N2 extends boolean,
-  const Rest extends readonly (Lit<NoInfer<T>> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>)[],
->(first: Lit<NoInfer<T>>, second: Typed<K, T, N2>, ...rest: Rest): Val<CombinePartsKind<K, Rest>, T, Or<N2, AnyPartNull<Rest>>>;
+  const Rest extends readonly (Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>)[],
+>(first: Lit<NoInfer<T>> | Placeholder<string>, second: Typed<K, T, N2>, ...rest: Rest): Val<CombinePartsKind<K, Rest>, T, Or<N2, AnyPartNull<Rest>>>;
 
-/** Minimum value across two or more ordered expressions or literals; propagates NULL and float NaN. */
+/** Minimum value across two or more ordered expressions, literals, or untyped parameters; propagates NULL and float NaN. */
 export declare function least<
   K extends Kind,
   T extends OrderableType,
   N1 extends boolean,
   const Rest extends readonly [
-    Lit<NoInfer<T>> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>,
-    ...(Lit<NoInfer<T>> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>)[],
+    Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>,
+    ...(Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>)[],
   ],
 >(first: Typed<K, T, N1>, ...rest: Rest): Val<CombinePartsKind<K, Rest>, T, Or<N1, AnyPartNull<Rest>>>;
 export declare function least<
   K extends Kind,
   T extends OrderableType,
   N2 extends boolean,
-  const Rest extends readonly (Lit<NoInfer<T>> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>)[],
->(first: Lit<NoInfer<T>>, second: Typed<K, T, N2>, ...rest: Rest): Val<CombinePartsKind<K, Rest>, T, Or<N2, AnyPartNull<Rest>>>;
+  const Rest extends readonly (Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>)[],
+>(first: Lit<NoInfer<T>> | Placeholder<string>, second: Typed<K, T, N2>, ...rest: Rest): Val<CombinePartsKind<K, Rest>, T, Or<N2, AnyPartNull<Rest>>>;
 
 /** Ascending sort key for `sortBy` and `orderBy`: `asc("col")`, `asc(r.x, { nulls: "first" })` (§5.2, decision 0080). */
 export declare function asc<const K extends ColumnRef>(by: K, options?: SortKeyOptions): SortKeySpec<K>;
@@ -2983,8 +3098,55 @@ export declare const param: ParamBuilder;
 /** "Now" minus `back`. Stays relative in permalinks and sealed queries (§11.3). */
 export declare function ago(back: FixedDurationInput): Expr<TTime, false>;
 
+/** "Now" minus `back` as a `Date32` calendar date in `tz` (default `"UTC"`). Stays relative in permalinks and sealed queries (§11.3, decisions 0069, 0184). */
+export declare function agoDate(back: FixedDurationInput, options?: { readonly tz?: string }): Expr<TDate, false>;
+
 /** The relative current instant ("now", zero offset). Stays relative in permalinks and sealed queries (§11.3, decision 0107). */
 export declare function now(): Expr<TTime, false>;
+
+/** Omitted entry skipped by `all()` and `any()` (decision 0184). */
+export type OmittedPred = undefined;
+
+/** Variadic logical conjunction (`AND`) over row or aggregate predicates, skipping omitted entries; empty yields `lit(true, t.Bool)` (decision 0184). */
+export declare function all(...preds: readonly OmittedPred[]): Expr<TBool, false>;
+export declare function all<const P extends readonly (BoolValue | OmittedPred)[]>(...preds: P): Expr<TBool, AnyPartNull<P>>;
+export declare function all<const P extends readonly (BoolAggValue | OmittedPred)[]>(...preds: P): Agg<TBool, AnyPartNull<P>>;
+
+/** Variadic logical disjunction (`OR`) over row or aggregate predicates, skipping omitted entries; empty yields `lit(false, t.Bool)` (decision 0184). */
+export declare function any(...preds: readonly OmittedPred[]): Expr<TBool, false>;
+export declare function any<const P extends readonly (BoolValue | OmittedPred)[]>(...preds: P): Expr<TBool, AnyPartNull<P>>;
+export declare function any<const P extends readonly (BoolAggValue | OmittedPred)[]>(...preds: P): Agg<TBool, AnyPartNull<P>>;
+
+/** Bare scalar literal accepted by `concat()` and `concatWs()`. */
+export type ConcatScalar = string | number | bigint | boolean;
+/** Row or scalar operand accepted by `concat()` and `concatWs()` (non-string scalars auto-cast to `String`). */
+export type ConcatRowPart = ConcatScalar | Placeholder<string> | Typed<"row" | "scalar", ScalarCastType, boolean> | null;
+/** Aggregate or scalar operand accepted by `concat()` and `concatWs()` (non-string scalars auto-cast to `String`). */
+export type ConcatAggPart = ConcatScalar | Placeholder<string> | Typed<"agg" | "scalar", ScalarCastType, boolean> | null;
+
+type ConcatNull<P extends readonly unknown[]> = P extends readonly [infer H, ...infer T]
+  ? [H] extends [null]
+    ? true
+    : Or<H extends Typed<Kind, ValidType, infer HN> ? HN : false, ConcatNull<T>>
+  : false;
+
+/** Concatenates strings and auto-coerced scalar literals/expressions (`concat`); returns `NULL` if any part is `NULL` (decision 0184). */
+export declare function concat<const Parts extends readonly [ConcatRowPart, ...ConcatRowPart[]]>(
+  ...parts: Parts
+): Expr<TStr, ConcatNull<Parts>>;
+export declare function concat<const Parts extends readonly [ConcatAggPart, ...ConcatAggPart[]]>(
+  ...parts: Parts
+): Agg<TStr, ConcatNull<Parts>>;
+
+/** Concatenates non-NULL parts separated by constant `sep` (`arrayStringConcat`), skipping `NULL` parts while keeping `""`; returns `""` when all parts are `NULL` (decision 0184). */
+export declare function concatWs(
+  sep: string | Placeholder<string>,
+  ...parts: readonly [ConcatRowPart, ...ConcatRowPart[]]
+): Expr<TStr, false>;
+export declare function concatWs(
+  sep: string | Placeholder<string>,
+  ...parts: readonly [ConcatAggPart, ...ConcatAggPart[]]
+): Agg<TStr, false>;
 
 type WhenLitNull<O> = null extends O ? true : undefined extends O ? true : false;
 type WhenValNull<V> =
@@ -2992,7 +3154,7 @@ type WhenValNull<V> =
   : V extends Typed<Kind, ValidType, infer N> ? N
   : false;
 
-/** `if / else if / else` over row or aggregate expressions or homogeneous bare JavaScript literals (decisions 0118, 0182). */
+/** `if / else if / else` over row or aggregate expressions or homogeneous bare JavaScript literals, supporting both `when([[cond, val], ...], otherwise?)` and 3-arg `when(cond, thenVal, elseVal?)` (decisions 0118, 0182, 0184). */
 export declare function when<O extends string | null | undefined = undefined>(
   branches: readonly (readonly [condition: BoolValue, value: string])[],
   otherwise?: O,
@@ -3041,6 +3203,44 @@ export declare function when<
   branches: readonly (readonly [condition: BoolValue, value: Typed<"row" | "scalar", T, N>])[],
   otherwise?: O,
 ): Expr<T, true extends N | WhenValNull<O> ? true : false>;
+type WhenLitScalar = string | boolean | bigint | number | Date;
+type WhenLitPeer<V extends WhenLitScalar> =
+  [V] extends [string] ? string :
+  [V] extends [boolean] ? boolean :
+  [V] extends [bigint] ? bigint :
+  [V] extends [number] ? number :
+  [V] extends [Date] ? Date :
+  never;
+type WhenLitDType<V extends WhenLitScalar> =
+  [V] extends [string] ? TStr :
+  [V] extends [boolean] ? TBool :
+  [V] extends [bigint] ? TInt<64, true> :
+  [V] extends [number] ? TFloat :
+  [V] extends [Date] ? TTime :
+  never;
+
+export declare function when<T extends ValidType, NO extends boolean>(
+  condition: BoolValue,
+  thenValue: Lit<NoInfer<T>>,
+  elseValue: Typed<"row" | "scalar", T, NO>,
+): Expr<T, NO>;
+export declare function when<
+  V extends WhenLitScalar,
+  O extends WhenLitPeer<V> | null | undefined = undefined,
+>(
+  condition: BoolValue,
+  thenValue: V,
+  elseValue?: O,
+): Expr<WhenLitDType<V>, WhenLitNull<O>>;
+export declare function when<
+  T extends ValidType,
+  N1 extends boolean,
+  O extends Typed<"row" | "scalar", NoInfer<T>, boolean> | Lit<NoInfer<T>> | null | undefined = undefined,
+>(
+  condition: BoolValue,
+  thenValue: Typed<"row" | "scalar", T, N1>,
+  elseValue?: O,
+): Expr<T, true extends N1 | WhenValNull<O> ? true : false>;
 export declare function when<O extends string | null | undefined = undefined>(
   branches: readonly (readonly [condition: BoolAggValue, value: string])[],
   otherwise?: O,
@@ -3089,6 +3289,28 @@ export declare function when<
   branches: readonly (readonly [condition: BoolAggValue, value: Typed<"agg" | "scalar", T, N>])[],
   otherwise?: O,
 ): Agg<T, true extends N | WhenValNull<O> ? true : false>;
+export declare function when<T extends ValidType, NO extends boolean>(
+  condition: BoolAggValue,
+  thenValue: Lit<NoInfer<T>>,
+  elseValue: Typed<"agg" | "scalar", T, NO>,
+): Agg<T, NO>;
+export declare function when<
+  V extends WhenLitScalar,
+  O extends WhenLitPeer<V> | null | undefined = undefined,
+>(
+  condition: BoolAggValue,
+  thenValue: V,
+  elseValue?: O,
+): Agg<WhenLitDType<V>, WhenLitNull<O>>;
+export declare function when<
+  T extends ValidType,
+  N1 extends boolean,
+  O extends Typed<"agg" | "scalar", NoInfer<T>, boolean> | Lit<NoInfer<T>> | null | undefined = undefined,
+>(
+  condition: BoolAggValue,
+  thenValue: Typed<"agg" | "scalar", T, N1>,
+  elseValue?: O,
+): Agg<T, true extends N1 | WhenValNull<O> ? true : false>;
 
 /** Value accepted as a dictionary lookup key or default expression (O-20, decision 0111). */
 export type DictKeyInput = RowValue | number | bigint | string | boolean | Date | Placeholder<string, boolean>;

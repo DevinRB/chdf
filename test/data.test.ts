@@ -165,7 +165,7 @@ test("§6.1: types.json matches contract-generated operator/promotion tables (S1
 
   // Verify spec §6.1 opaque-column operator list matches contracts (decision 0027).
   assert.deepEqual(opaqueProblems(spec, generated), []);
-  assert.match(opaqueProblems(spec.replace("`notNull`, `fillNull`", "`fillNull`"), generated).join("\n"), /spec §6\.1 gives an opaque column the operators any, anyLast, argMax, argMin, as, asc, cast, coalesce, count, desc, eq, fillNull, first, groupArray, groupUniqArray, isIn, isNull, jsonHas, jsonKeys, jsonPath, last, mapValues, ne, nullIf, nunique, shift, and the contracts any, anyLast, argMax, argMin, as, asc, cast, coalesce, count, desc, eq, fillNull, first, groupArray, groupUniqArray, isIn, isNull, jsonHas, jsonKeys, jsonPath, last, mapValues, ne, notNull, nullIf, nunique, shift/);
+  assert.match(opaqueProblems(spec.replace("`notNull`, `fillNull`", "`fillNull`"), generated).join("\n"), /spec §6\.1 gives an opaque column the operators any, anyLast, argMax, argMin, as, asc, cast, coalesce, count, desc, eq, eqNullSafe, fillNull, first, groupArray, groupUniqArray, isIn, isNull, jsonHas, jsonKeys, jsonPath, last, mapValues, ne, notIn, nullIf, nunique, shift, tryCast, and the contracts any, anyLast, argMax, argMin, as, asc, cast, coalesce, count, desc, eq, eqNullSafe, fillNull, first, groupArray, groupUniqArray, isIn, isNull, jsonHas, jsonKeys, jsonPath, last, mapValues, ne, notIn, notNull, nullIf, nunique, shift, tryCast/);
   assert.match(opaqueProblems(spec.replace(/ Its client-side operators are those every type has:.*/, " It has no client-side operators."), generated).join("\n"), /gives an opaque column the operators \(none\), and the contracts any, anyLast, argMax, argMin, as, asc, cast/);
 });
 

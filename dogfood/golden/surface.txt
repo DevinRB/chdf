@@ -19,7 +19,12 @@ compiles  desc
 compiles  lit
 compiles  param
 compiles  ago
+compiles  agoDate
 compiles  now
+compiles  all
+compiles  any
+compiles  concat
+compiles  concatWs
 compiles  when
 compiles  dictGet
 compiles  expr
@@ -117,8 +122,10 @@ built     TypeSpecs.JSON
 built     TypeSpecs.Tuple
 built     TypeSpecs.opaque
 compiles  CoreOps.eq
+compiles  CoreOps.eqNullSafe
 compiles  CoreOps.ne
 compiles  CoreOps.isIn
+compiles  CoreOps.notIn
 compiles  CoreOps.isNull
 compiles  CoreOps.notNull
 compiles  CoreOps.fillNull
@@ -126,6 +133,7 @@ compiles  CoreOps.coalesce
 compiles  CoreOps.nullIf
 compiles  CoreOps.mapValues
 compiles  CoreOps.cast
+compiles  CoreOps.tryCast
 compiles  CoreOps.as
 compiles  OrderOps.lt
 compiles  OrderOps.le
@@ -137,8 +145,12 @@ compiles  OrderOps.greatest
 compiles  OrderOps.least
 compiles  NumericOps.add
 compiles  NumericOps.sub
+compiles  NumericOps.rsub
 compiles  NumericOps.mul
 compiles  NumericOps.div
+compiles  NumericOps.rdiv
+compiles  NumericOps.divOrNull
+compiles  NumericOps.divOrZero
 compiles  NumericOps.floordiv
 compiles  NumericOps.mod
 compiles  NumericOps.pow
@@ -158,6 +170,9 @@ compiles  NumericOps.erf
 compiles  NumericOps.erfc
 compiles  FloatOps.isNaN
 compiles  FloatOps.nanToNull
+compiles  FloatOps.isFinite
+compiles  FloatOps.isInfinite
+compiles  FloatOps.finiteOrNull
 compiles  BoolOps.and
 compiles  BoolOps.or
 compiles  BoolOps.not
@@ -202,6 +217,7 @@ compiles  StringAccessors.str.lower
 compiles  StringAccessors.str.upper
 compiles  StringAccessors.str.slice
 compiles  StringAccessors.str.contains
+compiles  StringAccessors.str.icontains
 compiles  StringAccessors.str.startsWith
 compiles  StringAccessors.str.endsWith
 compiles  StringAccessors.str.like
@@ -234,6 +250,8 @@ compiles  TimeAccessors.startOfQuarter
 compiles  TimeAccessors.startOfMonth
 compiles  TimeAccessors.startOfYear
 compiles  TimeAccessors.startOfWeek
+compiles  TimeAccessors.endOfMonth
+compiles  TimeAccessors.endOfWeek
 compiles  TimeAccessors.endOfQuarter
 compiles  TimeAccessors.endOfYear
 compiles  TimeAccessors.addYears
@@ -250,6 +268,9 @@ compiles  TimeAccessors.dt.hour
 compiles  TimeAccessors.dt.minute
 compiles  TimeAccessors.dt.second
 compiles  TimeAccessors.dt.format
+compiles  TimeAccessors.dt.toUnixTimestamp
+compiles  TimeAccessors.dt.endOfMonth
+compiles  TimeAccessors.dt.endOfWeek
 compiles  DateAccessors.plus
 compiles  DateAccessors.minus
 compiles  DateAccessors.lastDayOfMonth
@@ -260,6 +281,8 @@ compiles  DateAccessors.startOfQuarter
 compiles  DateAccessors.startOfMonth
 compiles  DateAccessors.startOfYear
 compiles  DateAccessors.startOfWeek
+compiles  DateAccessors.endOfMonth
+compiles  DateAccessors.endOfWeek
 compiles  DateAccessors.endOfQuarter
 compiles  DateAccessors.endOfYear
 compiles  DateAccessors.addYears
@@ -274,6 +297,9 @@ compiles  DateAccessors.dt.dayOfWeek
 compiles  DateAccessors.dt.week
 compiles  DateAccessors.dt.quarter
 compiles  DateAccessors.dt.format
+compiles  DateAccessors.dt.toUnixTimestamp
+compiles  DateAccessors.dt.endOfMonth
+compiles  DateAccessors.dt.endOfWeek
 compiles  MapAccessors.at
 compiles  MapAccessors.keys
 compiles  MapAccessors.map.at
@@ -318,6 +344,8 @@ compiles  DynamicAccessors.startOfQuarter
 compiles  DynamicAccessors.startOfMonth
 compiles  DynamicAccessors.startOfYear
 compiles  DynamicAccessors.startOfWeek
+compiles  DynamicAccessors.endOfMonth
+compiles  DynamicAccessors.endOfWeek
 compiles  DynamicAccessors.endOfQuarter
 compiles  DynamicAccessors.endOfYear
 compiles  DynamicAccessors.addYears

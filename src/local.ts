@@ -7,7 +7,7 @@
 // `pipe`, `tap`, `untyped`, `typed`, `info`, `ledger`, `describe`, `expect` (`unique`/`notNull`/`between`/`in`/`matches`),
 // whole-frame `agg()`, `groupBy()` (variadic/mixed computed keys & `{ dropNull }`)`.agg()`/`.count()`/`.withTotals()`,
 // `withTotals()`, `pivot()`, `resample().agg()` (`none`/`locf`/`zero`/`linear` + `stalenessCap`), `.over()`/`.cum()`/
-// `.roll()`/`shift`/`diff`/`pctChange`, `ewm()`, all 96 core built-ins, `map.at()`, `relativeTime` (`ago()`/
+// `.roll()`/`shift`/`diff`/`pctChange`, `ewm()`, all 101 core built-ins, `map.at()`, `relativeTime` (`ago()`/
 // `now()` with explicit `{ now }`), `join`/`leftJoin`/`semiJoin`/`antiJoin` (`inner`/`left`/`full`/`semi`/
 // `anti` + `where`), and `asofJoin` in memory over a `Table`, parity-tested against ClickHouse on the fixtures.
 // Anything outside the listed subset throws `ChdfError("E-UNSUPPORTED-LOCAL", ...)`.
@@ -46,7 +46,7 @@ import type {
   Schema,
   Table,
 } from "../spec/contracts.ts";
-import { BUILTIN_INFER, BUILTIN_LOCAL } from "./builtins.ts";
+import { BUILTIN_INFER, BUILTIN_LOCAL, commonBuiltInType } from "./builtins.ts";
 import { ident, userName } from "./classify.ts";
 import { registerToLocal, type ToLocalFactory } from "./codec.ts";
 import { daysFromCivil, parseDtype } from "./dtype.ts";
@@ -199,7 +199,7 @@ const RANKED_KERNELS = /* @__PURE__ */ new Set([
 const unsupported = (detail: string): never =>
   fail(
     "E-UNSUPPORTED-LOCAL",
-    `${detail} Local execution covers .c/.col(), filter, qualify, select, selectMatching, drop, dropMatching, rename, renameWith, assign, assignEach, fillNull, dropNull, cast, explode, distinct, distinctValues, valueCounts, countBy, nanToNull, last, sortBy, limit, limitBy, topN, dedup, head, show, one, maybeOne, scalar, exists, count, toArrow, union, unionByName, latestBy, pipe, tap, untyped, typed, info, ledger, describe, expect (unique/notNull/between/in/matches), agg, groupBy().agg()/count()/withTotals(), withTotals, pivot, resample().agg(), over/cum/roll/shift windows, ewm, all 96 core built-ins, map.at, relativeTime (with explicit { now }), join/leftJoin/semiJoin/antiJoin (inner, left, full, semi, anti, where), and asofJoin.`,
+    `${detail} Local execution covers .c/.col(), filter, qualify, select, selectMatching, drop, dropMatching, rename, renameWith, assign, assignEach, fillNull, dropNull, cast, explode, distinct, distinctValues, valueCounts, countBy, nanToNull, last, sortBy, limit, limitBy, topN, dedup, head, show, one, maybeOne, scalar, exists, count, toArrow, union, unionByName, latestBy, pipe, tap, untyped, typed, info, ledger, describe, expect (unique/notNull/between/in/matches), agg, groupBy().agg()/count()/withTotals(), withTotals, pivot, resample().agg(), over/cum/roll/shift windows, ewm, all 101 core built-ins, map.at, relativeTime (with explicit { now }), join/leftJoin/semiJoin/antiJoin (inner, left, full, semi, anti, where), and asofJoin.`,
     { suggestion: "Run this operation on the server instead of toLocal()." },
   );
 
@@ -1190,7 +1190,7 @@ function binaryArithBase(
 }
 
 function binaryResultBase(op: Extract<Node, { kind: "bin" }>["op"], l: ChDtype, r: ChDtype): ChDtype {
-  if (op === "EQ" || op === "NEQ" || op === "LT" || op === "LTE" || op === "GT" || op === "GTE" || op === "AND" || op === "OR") {
+  if (op === "EQ" || op === "EQ_NULL_SAFE" || op === "NEQ" || op === "LT" || op === "LTE" || op === "GT" || op === "GTE" || op === "AND" || op === "OR") {
     return BOOL_DTYPE;
   }
   if (op === "DIV" || op === "POW") return FLOAT64_DTYPE;
@@ -1208,14 +1208,17 @@ function inferNodeRt(node: Node, cols: readonly LocalCol[], varRts?: ReadonlyMap
     case "lit":
       return rtOfTypeText(node.type);
     case "unary": {
-      if (node.op === "NOT" || node.op === "IS_NULL" || node.op === "IS_NAN") return BOOL;
+      if (node.op === "IS_NULL") return BOOL;
       const a = inferNodeRt(node.arg, cols, varRts);
+      if (node.op === "NOT" || node.op === "IS_NAN" || node.op === "IS_FINITE" || node.op === "IS_INFINITE") return nullable(BOOL, a.nullable);
       if (a.kind === "opaque" || a.kind === "any") return a;
       if (node.op === "NEG") return negatedType(a);
       if (node.op === "ABS") return absoluteType(a);
+      if (node.op === "NAN_TO_NULL" || node.op === "FINITE_OR_NULL") return nullable(a, true);
       return a;
     }
     case "bin": {
+      if (node.op === "EQ_NULL_SAFE") return BOOL;
       if (node.op === "EQ" || node.op === "NEQ" || node.op === "LT" || node.op === "LTE" || node.op === "GT" || node.op === "GTE" || node.op === "AND" || node.op === "OR") {
         return BOOL;
       }
@@ -1254,12 +1257,20 @@ function inferNodeRt(node: Node, cols: readonly LocalCol[], varRts?: ReadonlyMap
       const item = base.item ?? ANY;
       return isCompositeBase(rtToBase(item)) ? item : nullable(item, true);
     }
-    case "case":
-      return node.branches.length
-        ? inferNodeRt(node.branches[0]![1], cols, varRts)
-        : node.otherwise
-          ? inferNodeRt(node.otherwise, cols, varRts)
-          : FLOAT;
+    case "case": {
+      const rts: RType[] = node.branches.map(([, th]) => inferNodeRt(th, cols, varRts));
+      if (node.otherwise) rts.push(inferNodeRt(node.otherwise, cols, varRts));
+      if (!rts.length) return FLOAT;
+      const common = commonBuiltInType(rts, rts[0]!);
+      const base = common.kind === "any" || common.text === "" ? rts[0]! : common;
+      const isFill =
+        node.branches.length === 1 &&
+        node.otherwise !== null &&
+        node.branches[0]![0].kind === "unary" &&
+        node.branches[0]![0].op === "IS_NULL";
+      const isNull = isFill ? rts[0]!.nullable : node.otherwise === null || rts.some((r) => r.nullable);
+      return nullable(base, isNull);
+    }
     case "builtin": {
       const inferFn = BUILTIN_INFER[node.name as Builtin];
       if (!inferFn) return t.String.rt;
@@ -1975,6 +1986,9 @@ function evalRowExpr(
         case "IS_NULL": return { v: a.v === null, base: BOOL_DTYPE };
         case "IS_NAN": return { v: a.v === null ? null : typeof a.v === "number" && Number.isNaN(a.v), base: BOOL_DTYPE };
         case "NAN_TO_NULL": return { v: typeof a.v === "number" && Number.isNaN(a.v) ? null : a.v, base: a.base };
+        case "IS_FINITE": return { v: a.v === null ? null : typeof a.v === "number" && Number.isFinite(a.v), base: BOOL_DTYPE };
+        case "IS_INFINITE": return { v: a.v === null ? null : typeof a.v === "number" && !Number.isFinite(a.v) && !Number.isNaN(a.v), base: BOOL_DTYPE };
+        case "FINITE_OR_NULL": return { v: a.v === null || (typeof a.v === "number" && !Number.isFinite(a.v)) ? null : a.v, base: a.base };
         case "NOT": return { v: a.v === null ? null : !(a.v as boolean), base: BOOL_DTYPE };
         case "NEG": {
           const outBase: ChDtype = a.base.kind === "int" && !a.base.signed
@@ -2009,6 +2023,14 @@ function evalRowExpr(
         if (l.v === true || r.v === true) return { v: true, base: BOOL_DTYPE };
         if (l.v === null || r.v === null) return { v: null, base: BOOL_DTYPE };
         return { v: Boolean(l.v) || Boolean(r.v), base: BOOL_DTYPE };
+      }
+      if (node.op === "EQ_NULL_SAFE") {
+        if (l.v === null && r.v === null) return { v: true, base: BOOL_DTYPE };
+        if (l.v === null || r.v === null) return { v: false, base: BOOL_DTYPE };
+        if ((typeof l.v === "number" && Number.isNaN(l.v)) || (typeof r.v === "number" && Number.isNaN(r.v))) {
+          return { v: false, base: BOOL_DTYPE };
+        }
+        return { v: compareNonNull(l.v, l.base, r.v, r.base, false) === 0, base: BOOL_DTYPE };
       }
       if (l.v === null || r.v === null) {
         return { v: null, base: binaryResultBase(node.op, l.base, r.base) };
@@ -2094,11 +2116,15 @@ function evalRowExpr(
       return { v: sawNull ? null : false, base: BOOL_DTYPE };
     }
     case "case": {
+      const coerceCase = (res: TypedVal): TypedVal => {
+        const target = inferNodeBase(node, data.cols);
+        return dtypeToText(res.base) === dtypeToText(target) ? res : evalCast(res, target);
+      };
       for (const [w, th] of node.branches) {
         const cond = evalRowExpr(w, rowIdx, data, colIndex, env, winCache);
-        if (cond.v === true) return evalRowExpr(th, rowIdx, data, colIndex, env, winCache);
+        if (cond.v === true) return coerceCase(evalRowExpr(th, rowIdx, data, colIndex, env, winCache));
       }
-      if (node.otherwise) return evalRowExpr(node.otherwise, rowIdx, data, colIndex, env, winCache);
+      if (node.otherwise) return coerceCase(evalRowExpr(node.otherwise, rowIdx, data, colIndex, env, winCache));
       return { v: null, base: inferNodeBase(node, data.cols) };
     }
     case "cast":
@@ -6959,7 +6985,7 @@ function sealLocalPrototypes(): void {
  * `ledger`, `describe`, `expect` (`unique`/`notNull`/`between`/`in`/`matches`), `agg`,
  * `groupBy()` (variadic/mixed computed keys & `{ dropNull }`)`.agg()`/`.count()`/`.withTotals()`,
  * `withTotals`, `pivot`, `resample().agg()`, `.over()`/`shift()`/`.cum()`/`.roll()`,
- * `ewm()`, all 96 core built-ins, `map.at()`, `relativeTime` (`ago()`/`now()` with explicit `{ now }`),
+ * `ewm()`, all 101 core built-ins, `map.at()`, `relativeTime` (`ago()`/`agoDate()`/`now()` with explicit `{ now }`),
  * `join`/`leftJoin`/`semiJoin`/`antiJoin` (`inner`, `left`, `full`, `semi`, `anti`, `where`), and `asofJoin`
  * (§5.7, decisions 0118, 0122, 0129, 0133, 0151, 0159, 0172, 0178, 0179, 0183, 0186, 0188).
  */

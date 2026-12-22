@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inspect } from "node:util";
-import { ChdfError, ago, aggFn, asc, canonicalize, catalog, coalesce, connect, count, cumeDist, denseRank, desc, dictGet, expr, fn, greatest, law, least, lit, loadPlan, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, sql, subquery, t, tableRef, when, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
+import { ChdfError, ago, agoDate, all, any, aggFn, asc, canonicalize, catalog, coalesce, concat, concatWs, connect, count, cumeDist, denseRank, desc, dictGet, expr, fn, greatest, law, least, lit, loadPlan, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, sql, subquery, t, tableRef, when, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
 import { STATEMENTS, snapshotOf as pullSnapshotOf, typesOf as pullTypesOf } from "../src/pull.ts";
 import { pull } from "../tools/pull.ts";
 import { corpus } from "./corpus.ts";
@@ -9459,4 +9459,239 @@ test("L8, L9, S2, S4, S5, S8, S16 [fixture]: #569 composition sugar (fillNull, d
   }
 });
 
+test("L8, L9, L10, S1, S3, S8, S14, S27 [fixture]: (decision 0184, #574) ClickHouse verification of 3-arg when, safe division, finiteness guards, tryCast, notIn, eqNullSafe, all/any, concat/concatWs, agoDate, str.icontains/Expr, arr.contains, dt.toUnixTimestamp, endOfMonth/endOfWeek, and widened fillNull", async () => {
+  const dbName = "chdf_574_test";
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  try {
+    db.exec(`CREATE TABLE ${dbName}.items (
+      id Int32,
+      opt_i32 Nullable(Int32),
+      big Int64,
+      num Float64,
+      den Float64,
+      opt_f Nullable(Float64),
+      dec Decimal(18, 4),
+      raw String,
+      s String,
+      needle String,
+      opt_s Nullable(String),
+      side Enum8('BUY' = 1, 'SELL' = 2),
+      tags Array(String),
+      d Date,
+      d32 Date32,
+      ts DateTime('UTC'),
+      ts3 DateTime64(3, 'UTC')
+    ) ENGINE = Memory`);
+    db.exec(`INSERT INTO ${dbName}.items VALUES
+      (1, 10,   100, 10.0, 2.0, 1.5,  10.0000, '42.5', 'Hello World', 'WORLD', 'a',  'BUY',  ['alpha', 'beta'],     '2026-01-07', '2026-01-07', '2026-01-07 15:30:00', '2026-01-07 15:30:00.123'),
+      (2, NULL, 200, 1.0,  0.0, NULL, 10.0000, 'NaN',  'ClickHouse',  'house', NULL, 'SELL', ['ClickHouse', 'sql'], '1970-01-01', '1969-12-31', '1970-01-01 00:00:00', '1969-12-31 23:59:59.500'),
+      (3, NULL, 300, 0.0,  0.0, nan,  0.0000,  'bad',  'Alpha',       'zzz',   '',   'BUY',  [],                    '2024-02-15', '2024-02-15', '2024-02-15 00:00:00', '2024-02-15 00:00:00.000'),
+      (4, 20,   400, -5.0, 0.0, -inf, 5.0000,  '1960-01-01 00:00:00', 'Beta', 'et', 'x', 'SELL', ['Beta'],          '2026-03-31', '2026-03-31', '2026-03-31 23:00:00', '2026-03-31 23:00:00.000')`);
+
+    const T = tableRef(dbName, "items", {
+      id: t.Int32,
+      opt_i32: t.Nullable(t.Int32),
+      big: t.Int64,
+      num: t.Float64,
+      den: t.Float64,
+      opt_f: t.Nullable(t.Float64),
+      dec: t.Decimal(18, 4),
+      raw: t.String,
+      s: t.String,
+      needle: t.String,
+      opt_s: t.Nullable(t.String),
+      side: t.Enum("BUY", "SELL"),
+      tags: t.Array(t.String),
+      d: t.Date,
+      d32: t.Date32,
+      ts: t.DateTime("UTC"),
+      ts3: t.DateTime64(3, "UTC"),
+    });
+
+    const snap = snapshotOf([
+      table(dbName, "items", [
+        ["id", "Int32"], ["opt_i32", "Nullable(Int32)"], ["big", "Int64"],
+        ["num", "Float64"], ["den", "Float64"], ["opt_f", "Nullable(Float64)"], ["dec", "Decimal(18, 4)"],
+        ["raw", "String"], ["s", "String"], ["needle", "String"], ["opt_s", "Nullable(String)"],
+        ["side", "Enum8('BUY' = 1, 'SELL' = 2)"], ["tags", "Array(String)"],
+        ["d", "Date"], ["d32", "Date32"], ["ts", "DateTime('UTC')"], ["ts3", "DateTime64(3, 'UTC')"],
+      ]),
+    ]);
+    const conn = await connect({ url: "http://engine.invalid", transport: db.transport(), snapshot: snap });
+
+    // 1. Safe division, finiteness, rsub/rdiv, eqNullSafe, 3-arg when, widened fillNull, concat/concatWs, str.icontains/Expr, arr.contains(expr/param), temporal accessors
+    const qRow = T.select((r) => ({
+      id: r.id,
+      w3_nn: when(r.id.eq(1), "one", "other"),
+      w3_null: when(r.id.eq(1), "one"),
+      d_null: r.num.divOrNull(r.den),
+      d_zero: r.num.divOrZero(r.den),
+      dec_null: r.dec.divOrNull(r.id.sub(2)),
+      dec_zero: r.dec.divOrZero(r.id.sub(2)),
+      r_sub: r.id.rsub(10),
+      r_div: r.den.rdiv(10),
+      fin: r.num.div(r.den).isFinite(),
+      inf: r.num.div(r.den).isInfinite(),
+      fin_null: r.num.div(r.den).finiteOrNull(),
+      opt_fin: r.opt_f.isFinite(),
+      opt_inf: r.opt_f.isInfinite(),
+      eq_ns_null: r.opt_f.eqNullSafe(lit(null, t.Float64)),
+      eq_ns_self: r.opt_f.eqNullSafe(r.opt_f),
+      not_in: r.side.notIn(["SELL"]),
+      c_all: concat("#", r.id, ":", r.opt_s),
+      c_ws: concatWs("-", r.opt_s, r.s, r.id),
+      ic_lit: r.s.str.icontains("WORLD"),
+      ic_col: r.s.str.icontains(r.needle),
+      has_col: r.tags.arr.contains(r.s),
+      has_param: r.tags.arr.contains(param("tag")),
+      eom_d: r.d.endOfMonth(),
+      eow_d: r.d.endOfWeek(),
+      eow_d32: r.d32.dt.endOfWeek(),
+      eom_ts: r.ts3.dt.endOfMonth({ tz: "UTC" }),
+      eow_ts: r.ts3.endOfWeek({ tz: "UTC" }),
+      ux_s: r.ts3.dt.toUnixTimestamp(),
+      ux_ms: r.ts3.dt.toUnixTimestamp("ms"),
+      ux_d: r.d32.dt.toUnixTimestamp("s"),
+      widen_f: r.opt_i32.fillNull(r.num),
+      widen_i64: r.opt_i32.fillNull(r.big),
+      fill_p: r.opt_i32.fillNull(param("def_i32")),
+      side_lbl: r.side.mapValues({ BUY: "B", SELL: "S" }, "?"),
+    }))
+      .bind({ tag: "alpha", def_i32: -1 })
+      .sortBy("id");
+
+    const rowCompiled = qRow.sql();
+    const rowTypes = db.query(
+      `SELECT toTypeName(w3_nn) AS t1, toTypeName(w3_null) AS t2, toTypeName(d_zero) AS t3, toTypeName(eq_ns_self) AS t4 FROM (${rowCompiled.sql}) LIMIT 1`,
+      wireParams(rowCompiled),
+    )[0]!;
+    assert.equal(stripLowCardinality(String(rowTypes["t1"])), "String");
+    assert.equal(stripLowCardinality(String(rowTypes["t2"])), "Nullable(String)");
+    assert.equal(String(rowTypes["t3"]), "Float64");
+    assert.equal(String(rowTypes["t4"]), "Bool");
+
+    const rows = db.run(qRow);
+    assert.equal(rows.length, 4);
+    assert.equal(rows[0]!["w3_nn"], "one");
+    assert.equal(rows[0]!["w3_null"], "one");
+    assert.equal(rows[0]!["d_null"], "5");
+    assert.equal(rows[0]!["d_zero"], "5");
+    assert.equal(rows[0]!["fin"], "true");
+    assert.equal(rows[0]!["inf"], "false");
+    assert.equal(rows[0]!["fin_null"], "5");
+    assert.equal(rows[0]!["eq_ns_null"], "false");
+    assert.equal(rows[0]!["eq_ns_self"], "true");
+    assert.equal(rows[0]!["not_in"], "true");
+    assert.equal(rows[0]!["c_all"], "#1:a");
+    assert.equal(rows[0]!["c_ws"], "a-Hello World-1");
+    assert.equal(rows[0]!["ic_lit"], "true");
+    assert.equal(rows[0]!["ic_col"], "true");
+    assert.equal(rows[0]!["has_col"], "false");
+    assert.equal(rows[0]!["has_param"], "true");
+    assert.equal(rows[0]!["eom_d"], "2026-01-31");
+    assert.equal(rows[0]!["eow_d"], "2026-01-11");
+    assert.equal(rows[0]!["ux_s"], "1767799800");
+    assert.equal(rows[0]!["ux_ms"], "1767799800123");
+    assert.equal(rows[0]!["ux_d"], "1767744000");
+    assert.equal(rows[0]!["widen_f"], "10");
+    assert.equal(rows[0]!["widen_i64"], "10");
+    assert.equal(rows[0]!["fill_p"], "10");
+    assert.equal(rows[0]!["side_lbl"], "B");
+
+    // Row 2: 1/0 = +Inf, dec/0 = NULL, opt_f = NULL, pre-1970 Date32/DateTime64
+    assert.equal(rows[1]!["w3_null"], null);
+    assert.equal(rows[1]!["d_null"], null);
+    assert.equal(rows[1]!["d_zero"], "0");
+    assert.equal(rows[1]!["dec_null"], null);
+    assert.equal(rows[1]!["dec_zero"], "0");
+    assert.equal(rows[1]!["fin"], "false");
+    assert.equal(rows[1]!["inf"], "true");
+    assert.equal(rows[1]!["fin_null"], null);
+    assert.equal(rows[1]!["opt_fin"], null);
+    assert.equal(rows[1]!["eq_ns_null"], "true");
+    assert.equal(rows[1]!["eq_ns_self"], "true");
+    assert.equal(rows[1]!["not_in"], "false");
+    assert.equal(rows[1]!["c_all"], null);
+    assert.equal(rows[1]!["c_ws"], "ClickHouse-2");
+    assert.equal(rows[1]!["ic_col"], "true");
+    assert.equal(rows[1]!["has_col"], "true");
+    assert.equal(rows[1]!["eow_d"], "1970-01-04");
+    assert.equal(rows[1]!["eow_d32"], "1970-01-04");
+    assert.equal(rows[1]!["ux_ms"], "-500");
+    assert.equal(rows[1]!["ux_d"], "-86400");
+    assert.equal(rows[1]!["widen_f"], "1");
+    assert.equal(rows[1]!["widen_i64"], "200");
+    assert.equal(rows[1]!["fill_p"], "-1");
+
+    // Row 3: 0/0 = NaN, opt_f = NaN (NaN <=> NaN is false per S27), opt_s = "" preserved by concatWs
+    assert.equal(rows[2]!["d_null"], null);
+    assert.equal(rows[2]!["d_zero"], "0");
+    assert.equal(rows[2]!["fin"], "false");
+    assert.equal(rows[2]!["inf"], "false");
+    assert.equal(rows[2]!["opt_fin"], "false");
+    assert.equal(rows[2]!["opt_inf"], "false");
+    assert.equal(rows[2]!["eq_ns_self"], "false");
+    assert.equal(rows[2]!["c_ws"], "-Alpha-3");
+    assert.equal(rows[2]!["eom_d"], "2024-02-29");
+    assert.equal(rows[2]!["eow_d"], "2024-02-18");
+
+    // Row 4: opt_f = -Inf
+    assert.equal(rows[3]!["opt_fin"], "false");
+    assert.equal(rows[3]!["opt_inf"], "true");
+    assert.equal(rows[3]!["eq_ns_self"], "true"); // -Inf == -Inf
+
+    assert.equal((await conn.attach(qRow).collect()).meta.schemaDrift, undefined);
+
+    // 2. tryCast() across scalar types, malformed strings, NaN/Inf, pre-1970 dates, Enum8, Bool
+    const qCast = T.select((r) => ({
+      id: r.id,
+      f: r.raw.tryCast(t.Float64),
+      f_clean: r.raw.tryCast(t.Float64).finiteOrNull(),
+      i: r.raw.tryCast(t.Int64),
+      dt_pre: r.raw.tryCast(t.DateTime("UTC")),
+      dt64_pre: r.raw.tryCast(t.DateTime64(3, "UTC")),
+      en: r.s.tryCast(t.Enum("Alpha", "Beta")),
+      b: when(r.id.eq(1), "true", "bad").tryCast(t.Bool),
+      d_oob: lit(70000, t.Int64).tryCast(t.Date),
+      d_ok: lit(0, t.Int64).tryCast(t.Date),
+    })).sortBy("id");
+    const castRows = db.run(qCast);
+    assert.equal(castRows[0]!["f"], "42.5");
+    assert.equal(castRows[0]!["f_clean"], "42.5");
+    assert.equal(castRows[0]!["i"], null);
+    assert.equal(castRows[0]!["b"], "true");
+    assert.equal(castRows[0]!["d_oob"], null);
+    assert.equal(castRows[0]!["d_ok"], "1970-01-01");
+    assert.equal(castRows[1]!["f"], "nan");
+    assert.equal(castRows[1]!["f_clean"], null);
+    assert.equal(castRows[2]!["f"], null);
+    assert.equal(castRows[2]!["en"], "Alpha");
+    assert.equal(castRows[3]!["dt_pre"], null); // 1960-01-01 out of DateTime range -> NULL (never clamped!)
+    assert.equal(castRows[3]!["dt64_pre"], "1960-01-01 00:00:00.000");
+    assert.equal(castRows[3]!["en"], "Beta");
+    assert.equal((await conn.attach(qCast).collect()).meta.schemaDrift, undefined);
+
+    // 3. Agg-grain 3-arg when(), divOrNull, divOrZero, isFinite/isInfinite/finiteOrNull + all/any + agoDate
+    const qAgg = T.filter((r) => all(any(r.d32.ge(agoDate("7d", { tz: "UTC" })), r.id.eq(4)), undefined))
+      .groupBy("side")
+      .agg((r) => ({
+        tier: when(count().gt(0), "present", "empty"),
+        d_null: r.num.sum().divOrNull(count().sub(count())),
+        d_zero: r.num.sum().divOrZero(count().sub(count())),
+        fin: r.num.sum().div(count().sub(count())).isFinite(),
+        inf: r.num.sum().div(count().sub(count())).isInfinite(),
+        fin_null: r.num.sum().div(count().sub(count())).finiteOrNull(),
+      }))
+      .sortBy("side");
+    const aggCompiled = qAgg.sql({ now: "2026-01-10T00:00:00Z" });
+    const aggRows = db.query(aggCompiled.sql, wireParams(aggCompiled));
+    assert.deepEqual(aggRows, [
+      { side: "BUY", tier: "present", d_null: null, d_zero: "0", fin: "false", inf: "true", fin_null: null },
+      { side: "SELL", tier: "present", d_null: null, d_zero: "0", fin: "false", inf: "true", fin_null: null },
+    ]);
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
 

@@ -423,15 +423,15 @@ export const rollingBeta: <
             .and(cov.notNull())
             .and(mx.notNull())
             .and(my.notNull())
-            .and(vx.mul(0).eq(0))
-            .and(cov.mul(0).eq(0))
-            .and(mx.mul(0).eq(0))
-            .and(my.mul(0).eq(0))
+            .and(vx.isFinite())
+            .and(cov.isFinite())
+            .and(mx.isFinite())
+            .and(my.isFinite())
             .and(vx.gt(0))
             .and(vx.sqrt().gt(mx.abs().mul(1e-14)))
-            .and(rawBeta.mul(0).eq(0));
+            .and(rawBeta.isFinite());
           return {
-            [betaCol]: when([[ok, rawBeta]], null),
+            [betaCol]: when(ok, rawBeta, null),
           };
         })
         .untyped()
@@ -499,7 +499,7 @@ export const sortino: (opts: SortinoOptions) => Agg<TFloat, true> = /* @__PURE__
       null,
     ) as unknown as QfFloatExpr;
     const downsideDev = downside.mul(downside).mean().pow(0.5);
-    return aggGuard(downsideDev.gt(0).and(downsideDev.mul(0).eq(0)), excessMean.div(downsideDev).mul(scale));
+    return aggGuard(downsideDev.gt(0).and(downsideDev.isFinite()), excessMean.div(downsideDev).mul(scale));
   },
 );
 
@@ -528,15 +528,15 @@ export const calmar: (opts: CalmarOptions) => Agg<TFloat, true> = /* @__PURE__ *
     const maxDdMag = dd.min().where(dd.lt(0)).neg();
     if (method === "arithmetic") {
       const annReturn = ret.mean().mul(annualize);
-      return aggGuard(maxDdMag.gt(0).and(maxDdMag.mul(0).eq(0)), annReturn.div(maxDdMag));
+      return aggGuard(maxDdMag.gt(0).and(maxDdMag.isFinite()), annReturn.div(maxDdMag));
     }
     const onePlus = ret.add(1) as unknown as QfFloatExpr;
     const validRow = ret.notNull().and(onePlus.gt(0));
-    const safeGross = when([[validRow, onePlus]], lit(1, t.Float64)) as unknown as QfFloatExpr;
-    const logGross = when([[validRow, safeGross.ln()]], null) as unknown as QfFloatExpr;
+    const safeGross = when(validRow, onePlus, lit(1, t.Float64)) as unknown as QfFloatExpr;
+    const logGross = when(validRow, safeGross.ln(), null) as unknown as QfFloatExpr;
     const bad = count().where(ret.notNull().and(onePlus.le(0)));
     const annReturn = logGross.mean().mul(annualize).exp().sub(1);
-    return aggGuard(maxDdMag.gt(0).and(maxDdMag.mul(0).eq(0)).and(bad.eq(0)), annReturn.div(maxDdMag));
+    return aggGuard(maxDdMag.gt(0).and(maxDdMag.isFinite()).and(bad.eq(0)), annReturn.div(maxDdMag));
   },
 );
 
@@ -645,8 +645,8 @@ export const rollingSharpe: <
           const s = r[sStd]!.cast(t.Float64);
           const excess = rf === 0 ? m : m.sub(rf);
           const raw = excess.div(s).mul(scale);
-          const ok = m.notNull().and(s.notNull()).and(s.gt(0)).and(s.mul(0).eq(0)).and(raw.mul(0).eq(0));
-          return { [outCol]: when([[ok, raw]], null) };
+          const ok = m.notNull().and(s.notNull()).and(s.gt(0)).and(s.isFinite()).and(raw.isFinite());
+          return { [outCol]: when(ok, raw, null) };
         })
         .untyped()
         .drop(sRet as never, sMean as never, sStd as never)
@@ -757,11 +757,11 @@ export const rollingSortino: <
         .assign((r) => {
           const m = r[sMean]!.cast(t.Float64);
           const mdsq = r[sMeanDownSq]!.cast(t.Float64);
-          const dd = when([[mdsq.notNull().and(mdsq.gt(0)), mdsq.sqrt()]], null);
+          const dd = when(mdsq.notNull().and(mdsq.gt(0)), mdsq.sqrt(), null);
           const excess = rf === 0 ? m : m.sub(rf);
           const raw = excess.div(dd).mul(scale);
-          const ok = m.notNull().and(dd.notNull()).and(dd.gt(0)).and(dd.mul(0).eq(0)).and(raw.mul(0).eq(0));
-          return { [outCol]: when([[ok, raw]], null) };
+          const ok = m.notNull().and(dd.notNull()).and(dd.gt(0)).and(dd.isFinite()).and(raw.isFinite());
+          return { [outCol]: when(ok, raw, null) };
         })
         .untyped()
         .drop(sRet as never, sDownSq as never, sMean as never, sMeanDownSq as never)
