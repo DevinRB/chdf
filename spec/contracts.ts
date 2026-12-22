@@ -3473,15 +3473,31 @@ export declare function dictGet<T extends ValidType, N extends boolean = boolean
 /** Something a template may interpolate: an expression splices in, anything else binds as a parameter. */
 export type Interpolation = RowValue | number | bigint | string | boolean | Date | null;
 
-/** Values a `where` formula may interpolate: row expressions, placeholders, value lists, single-column frames (for `in`), or bound literals. */
+/** Plain key-value or options record accepted in formula interpolations (excluding typed expressions and placeholders). */
+type FormulaRecordInterpolation = {
+  readonly [kindTag]?: never;
+  readonly [placeholderTag]?: never;
+} & (
+  | OverOptions
+  | CumOptions
+  | RollOptions
+  | PartitionOrder
+  | DictGetOptions
+  | { readonly [key: string]: Interpolation | Placeholder<string, boolean> }
+);
+
+/** Values a `where` formula may interpolate: row expressions, placeholders, value lists, type specs, sort keys, options/mapping records, single-column frames (for `in`), or bound literals. */
 export type WhereInterpolation =
   | Interpolation
   | Placeholder<string, boolean>
+  | TypeSpec<ValidType, boolean>
+  | SortKeySpec<any>
+  | FormulaRecordInterpolation
   | readonly (string | number | bigint | boolean | Date)[]
   | AnyFrame
   | LocalFrame<any>;
 
-/** Values an `expr` formula may interpolate: row expressions, reductions, placeholders, frames (for `in`/`subquery`), composite keys, or bound literals. */
+/** Values an `expr` formula may interpolate: row expressions, reductions, placeholders, type specs, sort keys, options/mapping records, frames (for `in`/`subquery`), composite keys, or bound literals. */
 export type FormulaInterpolation =
   | WhereInterpolation
   | AggValue
@@ -3490,24 +3506,25 @@ export type FormulaInterpolation =
 declare const formulaTag: unique symbol;
 
 /**
- * A parsed `expr` formula (§5.4, decision 0081). Statically typed as `Expr<T, N>`
- * (defaulting to `TOpaque` unless `T` is given), accepted in `.agg()` where
- * reductions inside the formula are verified at build time, and (when untyped)
- * accepted in `filter()` predicates.
+ * A parsed `expr` formula (§5.4, decisions 0081, 0187). Statically typed as `Expr<T, N>`
+ * (defaulting to `TAny` unless `T` is given, so fluent operators chain cleanly while Pass 1
+ * still type-checks strictly offline), accepted in `.agg()` where reductions inside the
+ * formula are verified at build time, and (when untyped) accepted in `filter()` predicates.
  */
-export type FormulaExpr<T extends ValidType = TOpaque, N extends boolean = boolean> =
+export type FormulaExpr<T extends ValidType = TAny, N extends boolean = boolean> =
   Expr<T, N> & Pick<AggOps<T, N>, "over" | "cum" | "roll"> & { readonly [formulaTag]: true };
 
 /**
  * The formula surface (§5.4). Bare identifiers are column references by
- * name. Reductions (`sum`, `mean`, `count`, ...) are allowed inside `.agg()`.
- * The result type is unknown statically unless given:
- *   expr<TDecimal>`price * qty`, expr<TFloat>`sum(price * qty) / sum(qty)`.
+ * name. Reductions (`sum`, `mean`, `count`, ...) are allowed inside `.agg()` or
+ * with in-formula window scopes (`.over()`, `.cum()`, `.roll()`).
+ * The result type defaults to `TAny` unless given:
+ *   expr<TDecimal>`price * qty / ${100}`, expr<TFloat>`sum(price * qty) / sum(qty)`.
  */
 export declare function expr(
   strings: TemplateStringsArray,
   ...values: readonly FormulaInterpolation[]
-): FormulaExpr<TOpaque, boolean>;
+): FormulaExpr<TAny, boolean>;
 export declare function expr<T extends ValidType, N extends boolean = boolean>(
   strings: TemplateStringsArray,
   ...values: readonly FormulaInterpolation[]
@@ -3670,7 +3687,7 @@ export type FilterRecord<S extends Schema> = {
   readonly [K in keyof S]?: Lit<S[K]["dtype"]> | readonly Lit<S[K]["dtype"]>[] | Placeholder<string>;
 };
 
-export type PredicateValue = BoolValue | FormulaExpr<TOpaque, boolean>;
+export type PredicateValue = BoolValue | FormulaExpr<TAny, boolean>;
 
 export type Predicate<S extends Schema> =
   | PredicateValue

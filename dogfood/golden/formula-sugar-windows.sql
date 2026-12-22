@@ -1,0 +1,39 @@
+-- formula-sugar-windows: For the two slowest completed runs per workflow, what are their partition shares, cumulative/rolling durations, lags, and formula-formatted labels?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .filter(workflow.str.like('status%':String).not().and(workflow.str.ilike('%ci%':String).or(workflow.isNull().not())))
+--     .assign(share: case([duration_s.div(duration_s.sum().over(by: [workflow])).finiteOrNull().isNull(), 0:Float64], else: duration_s.div(duration_s.sum().over(by: [workflow])).finiteOrNull()).round(decimals: 4), cum_s: duration_s.sum().cum(by: [workflow], orderBy: [created_at.asc(), id.asc()]), roll3_s: duration_s.mean().roll(rows: 3, orderBy: [created_at.asc(), id.asc()], by: [workflow]).round(decimals: 2), delta_s: duration_s.sub(duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()])).coalesce(0:Int64), off_min_s: duration_s.cast(Int64).sub(60:Int64).abs(), whole_min: duration_s.floordiv(60:UInt32), label: ' | ':String.str.concatWs(workflow, case([conclusion.eq('success':String), 'OK':String], [conclusion.eq('failure':String), 'FAIL':String], else: 'OTHER':String)), eom: created_at.lastDayOfMonth(tz: 'UTC'), eow: created_at.endOfWeek(tz: 'UTC'), ts_s: created_at.dt.toUnixTimestamp(), is_recent: created_at.lastDayOfMonth(tz: 'UTC').ge(ago(365d, date: 'UTC')), finite_share: duration_s.div(duration_s.sum().over(by: [workflow])).finiteOrNull().isFinite())
+--     .filter(rowNumber(orderBy: [duration_s.desc(), created_at.asc(), id.asc()]).over(by: [workflow]).le(2:UInt64))
+--     .select(workflow: workflow, id: id, duration_s: duration_s, whole_min: whole_min, off_min_s: off_min_s, share: share, cum_s: cum_s, roll3_s: roll3_s, delta_s: delta_s, label: label, eom: eom, eow: eow, ts_s: ts_s, is_recent: is_recent, finite_share: finite_share)
+--     .sortBy(workflow.asc(), duration_s.desc(), id.asc())
+-- plan 147ade08bd3c8af51678cc22359c0477
+SELECT _chdf_2.`_chdf_b1` AS `workflow`, _chdf_2.`_chdf_b0` AS `id`, _chdf_2.`_chdf_b3` AS `duration_s`, _chdf_2.`_chdf_b9` AS `whole_min`, _chdf_2.`_chdf_b8` AS `off_min_s`, _chdf_2.`_chdf_b4` AS `share`, _chdf_2.`_chdf_b5` AS `cum_s`, _chdf_2.`_chdf_b6` AS `roll3_s`, _chdf_2.`_chdf_b7` AS `delta_s`, _chdf_2.`_chdf_b10` AS `label`, _chdf_2.`_chdf_b11` AS `eom`, _chdf_2.`_chdf_b12` AS `eow`, _chdf_2.`_chdf_b13` AS `ts_s`, toBool(_chdf_2.`_chdf_b14`) AS `is_recent`, toBool(_chdf_2.`_chdf_b15`) AS `finite_share` FROM (SELECT _chdf_1.`_chdf_a0` AS `_chdf_b0`, _chdf_1.`_chdf_a1` AS `_chdf_b1`, _chdf_1.`_chdf_a2` AS `_chdf_b2`, _chdf_1.`_chdf_a3` AS `_chdf_b3`, _chdf_1.`_chdf_a4` AS `_chdf_b4`, _chdf_1.`_chdf_a5` AS `_chdf_b5`, _chdf_1.`_chdf_a6` AS `_chdf_b6`, _chdf_1.`_chdf_a7` AS `_chdf_b7`, _chdf_1.`_chdf_a8` AS `_chdf_b8`, _chdf_1.`_chdf_a9` AS `_chdf_b9`, _chdf_1.`_chdf_a10` AS `_chdf_b10`, _chdf_1.`_chdf_a11` AS `_chdf_b11`, _chdf_1.`_chdf_a12` AS `_chdf_b12`, _chdf_1.`_chdf_a13` AS `_chdf_b13`, _chdf_1.`_chdf_a14` AS `_chdf_b14`, _chdf_1.`_chdf_a15` AS `_chdf_b15`, toUInt8(ifNull((row_number() OVER (PARTITION BY _chdf_1.`_chdf_a1` ORDER BY _chdf_1.`_chdf_a3` DESC NULLS LAST, _chdf_1.`_chdf_a2` ASC NULLS LAST, _chdf_1.`_chdf_a0` ASC NULLS LAST) <= {_chdf_p16:UInt64}), 0)) AS `_chdf_b16` FROM (SELECT _chdf_0.`id` AS `_chdf_a0`, _chdf_0.`workflow` AS `_chdf_a1`, _chdf_0.`created_at` AS `_chdf_a2`, _chdf_0.`duration_s` AS `_chdf_a3`, roundBankers(ifNull(arrayMap(_chdf_x -> if(isFinite(_chdf_x), toNullable(_chdf_x), NULL), [(toFloat64(_chdf_0.`duration_s`) / toFloat64(ifNull(sum(_chdf_0.`duration_s`) OVER (PARTITION BY _chdf_0.`workflow`), 0)))])[1], {_chdf_p3:Float64}), {_chdf_p4:Int8}) AS `_chdf_a4`, ifNull(sum(_chdf_0.`duration_s`) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 0) AS `_chdf_a5`, roundBankers(avgOrNull(toUInt128(_chdf_0.`duration_s`)) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), {_chdf_p5:Int8}) AS `_chdf_a6`, coalesce((_chdf_0.`duration_s` - lagInFrame(toNullable(_chdf_0.`duration_s`), 1, NULL) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)), {_chdf_p6:Int64}) AS `_chdf_a7`, abs((accurateCast(_chdf_0.`duration_s`, 'Int64') - {_chdf_p7:Int64})) AS `_chdf_a8`, intDivOrNull(_chdf_0.`duration_s`, {_chdf_p8:UInt32}) AS `_chdf_a9`, arrayStringConcat([_chdf_0.`workflow`, multiIf((_chdf_0.`conclusion` = {_chdf_p10:String}), {_chdf_p11:String}, (_chdf_0.`conclusion` = {_chdf_p12:String}), {_chdf_p13:String}, {_chdf_p14:String})], {_chdf_p9:String}) AS `_chdf_a10`, addDays(addMonths(toDate32(toInt32(0)), (toInt64(toYear((toDate32(_chdf_0.`created_at`, {_chdf_p15:String})))) - 1970) * 12 + toInt64(toMonth((toDate32(_chdf_0.`created_at`, {_chdf_p15:String}))))), -1) AS `_chdf_a11`, addDays((toDate32(_chdf_0.`created_at`, {_chdf_p15:String})), 7 - toInt32(toDayOfWeek((toDate32(_chdf_0.`created_at`, {_chdf_p15:String}))))) AS `_chdf_a12`, toInt64(_chdf_0.`created_at`) AS `_chdf_a13`, (addDays(addMonths(toDate32(toInt32(0)), (toInt64(toYear((toDate32(_chdf_0.`created_at`, {_chdf_p15:String})))) - 1970) * 12 + toInt64(toMonth((toDate32(_chdf_0.`created_at`, {_chdf_p15:String}))))), -1) >= addDays(toDate32(subtractNanoseconds({_chdf_ago0:DateTime64(9, 'UTC')}, 1), {_chdf_p15:String}), 1)) AS `_chdf_a14`, isFinite(arrayMap(_chdf_x -> if(isFinite(_chdf_x), toNullable(_chdf_x), NULL), [(toFloat64(_chdf_0.`duration_s`) / toFloat64(ifNull(sum(_chdf_0.`duration_s`) OVER (PARTITION BY _chdf_0.`workflow`), 0)))])[1]) AS `_chdf_a15` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) AND ((NOT like(_chdf_0.`workflow`, {_chdf_p1:String})) AND (ilike(_chdf_0.`workflow`, {_chdf_p2:String}) OR (NOT (toNullable(_chdf_0.`workflow`) IS NULL))))) AS _chdf_1) AS _chdf_2 WHERE (_chdf_2.`_chdf_b16` = 1) ORDER BY _chdf_2.`_chdf_b1` ASC NULLS LAST, _chdf_2.`_chdf_b3` DESC NULLS LAST, _chdf_2.`_chdf_b0` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 String = "status%"
+-- _chdf_p2 String = "%ci%"
+-- _chdf_p3 Float64 = "0"
+-- _chdf_p4 Int8 = "4"
+-- _chdf_p5 Int8 = "2"
+-- _chdf_p6 Int64 = "0"
+-- _chdf_p7 Int64 = "60"
+-- _chdf_p8 UInt32 = "60"
+-- _chdf_p9 String = " | "
+-- _chdf_p10 String = "success"
+-- _chdf_p11 String = "OK"
+-- _chdf_p12 String = "failure"
+-- _chdf_p13 String = "FAIL"
+-- _chdf_p14 String = "OTHER"
+-- _chdf_p15 String = "UTC"
+-- _chdf_p16 UInt64 = "2"
+-- _chdf_ago0 DateTime64(9, 'UTC') = "1764072000000000000"
+-- on the fixture:
+--   workflow	id	duration_s	whole_min	off_min_s	share	cum_s	roll3_s	delta_s	label	eom	eow	ts_s	is_recent	finite_share
+--   ci	103	70	1	10	0.2115	170	56.67	18	ci | FAIL	2026-11-30	2026-11-22	1795334400	true	true
+--   ci	110	62	1	2	0.1873	282	60.67	12	ci | FAIL	2026-11-30	2026-11-29	1795428000	true	true
+--   dependabot-updates	108	55	0	5	0.5093	55	55	0	dependabot-updates | OK	2026-11-30	2026-11-29	1795503600	true	true
+--   dependabot-updates	109	53	0	7	0.4907	108	54	-2	dependabot-updates | OK	2026-11-30	2026-11-29	1795503600	true	true
+--   dogfood	106	34	0	26	0.5312	64	32	4	dogfood | OK	2026-11-30	2026-11-29	1795500000	true	true
+--   dogfood	105	30	0	30	0.4688	30	30	0	dogfood | OK	2026-11-30	2026-11-29	1795413600	true	true

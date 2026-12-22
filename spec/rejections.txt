@@ -24,7 +24,6 @@ TS2339  string accessors are not on numbers
 TS2322  unknown by column in limitBy
 TS2322  the key must exist on both sides
 TS2322  unknown right tieBreak column is rejected statically
-TS2339  the type of a formula is opaque until stated
 TS2322  symbol is not a numeric column
 TS2322  unbranded JSON is not a Plan
 TS2339  a plan has no hash to trust
@@ -260,3 +259,4 @@ TS2322  inline createModel() catches misspelled measure name on summarize()
 TS2769  curried summarize() output rejects unknown columns
 TS2769  curried rollup() output rejects unlisted columns
 TS2345  SemanticTable.select() rejects unknown column/dimension/relation path
+TS2345  AggValue is still rejected in where templates after widening WhereInterpolation

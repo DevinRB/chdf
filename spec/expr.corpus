@@ -132,6 +132,13 @@
 + not\ta
 + a  and  b
 + x > 1 and y < 2 or not z
++ not(a)
++ not(a = 1)
++ not(a and b)
++ not(not(a))
++ not not(a)
++ not(a) and b
++ not(a) or not(b)
 + ${} and ${}
 - a or
 - or a
@@ -139,7 +146,9 @@
 - a and(b)
 - (a)and b
 - a or(b)
-- not(a)
+- not()
+- not(a) = true
+- not(a) + 1
 - nota and
 - a andb
 - a anD b
@@ -332,7 +341,91 @@
 + jsonKeys(j)
 + jsonKeys(j, 'a')
 + count + sum
-- abs(x)
++ abs(x)
++ floordiv(x, 60)
++ divOrNull(a, b)
++ divOrZero(a, b)
++ isNaN(x)
++ nanToNull(x)
++ isFinite(x)
++ isInfinite(x)
++ finiteOrNull(x)
++ cast(x, ${})
++ cast(x, 'Float64')
++ tryCast(s, ${})
++ tryCast(s, 'Int64')
++ concat('#', id, ':', name)
++ concatWs('-', a, b)
++ str.concatWs('-', a, b)
++ agoDate('7d')
++ agoDate('7d', 'UTC')
++ endOfMonth(d)
++ endOfMonth(ts, 'UTC')
++ endOfWeek(d)
++ endOfWeek(ts, 'UTC')
++ dt.endOfMonth(ts, 'UTC')
++ dt.endOfWeek(ts, 'UTC')
++ dt.toUnixTimestamp(ts)
++ dt.toUnixTimestamp(ts, 'ms')
++ str.icontains(s, 'foo')
++ str.icontains(s, needle)
++ mapValues(side, ${})
++ mapValues(side, ${}, 0)
++ x is null
++ x is not null
++ not x is null
++ not(x is null)
++ a + b is not null
++ is + like + ilike
++ is is null
++ title like 'spec:%'
++ title ilike '%bug%'
++ title not like 'wip:%'
++ title not ilike '%draft%'
++ title like ${}
++ title ilike pat
++ like like '%a%'
++ a ?? b
++ a??b
++ a ?? b ?? 0
++ price * qty ?? 0
++ score ?? 0 >= 50
++ title ?? '' ilike '%bug%'
++ a ?? b is not null
++ x between lo ?? 0 and hi ?? 100
++ rev / sum(rev).over(region)
++ sum(rev).over()
++ sum(rev).over(region, product)
++ sum(rev).over(by: region)
++ sum(rev).over(by: [region, product], support: 'perLeaf')
++ sum(rev).over(by: [])
++ sum(rev).over(${})
++ sum(rev).where(active).over(region)
++ sum(rev).distinct().over(region)
++ (sum(price * qty) / sum(qty)).over(region)
++ ${}.over(region)
++ rowNumber(score).over(team) <= 3
++ rowNumber(orderBy: score).over(team) <= 3
++ rowNumber(desc(score), id).over(team) <= 3
++ rowNumber().over(by: team, orderBy: [desc(score), id]) <= 3
++ sum(rev).cum()
++ sum(rev).cum(ts)
++ sum(rev).cum(by: region, orderBy: [ts, id])
++ mean(px).roll(3)
++ mean(px).roll(3, ts)
++ mean(px).roll('7d', ts)
++ mean(px).roll(rows: 3, by: sym, orderBy: ts, minPeriods: 3)
++ mean(px).roll(window: '7d', on: ts, by: sym, closed: 'both', minPeriods: 1)
++ mean(px).roll(${})
++ shift(px)
++ shift(px, 1)
++ shift(px, -1, by: sym, orderBy: ts)
++ diff(px, 1, by: sym, orderBy: [ts, id])
++ pctChange(px, 1, by: sym, orderBy: ts)
++ shift(px, 1, ${})
++ asc(score)
++ desc(score, 'first')
+- bogus(x)
 - lower(name)
 - x(1)
 - str.lower
@@ -349,7 +442,6 @@
 - str.lower(,s)
 - str.lower(s t)
 - "str.lower"(s)
-- not(x)
 - (x)(y)
 - x in${}
 - x between(1) and 2
@@ -359,4 +451,34 @@
 - a in (1) = true
 - a between 1 and 2 = true
 - str.lower(s).where(x > 0)
+- str.lower(s).over(a)
+- a is foo
+- a is not foo
+- a is not(null)
+- (a)is null
+- a is null = true
+- a is null is null
+- a like'x'
+- a not like'x'
+- a like 'x' = true
+- a ilike 'x' like 'y'
+- a ? b
+- a ??
+- ?? b
+- sum(x).over(a).where(b > 0)
+- sum(x).over(a).over(b)
+- sum(x).cum(a).roll(3)
+- (a).where(b)
+- ${}.where(b)
+- sum(x).over(and: a)
+- sum(x).over("by": a)
+- sum(x).over(by:)
+- sum(x).over(by: [a,])
+- [a, b]
+- a : b
+- sum([a, b])
+- not(a).over(b)
+- a.over(b)
+- a <> b
+
 

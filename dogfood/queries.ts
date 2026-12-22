@@ -364,12 +364,12 @@ export const questions: readonly Question[] = [
   {
     id: "slowest",
     asks: "How long was each workflow's slowest run, split into whole minutes and remaining seconds?",
-    // Integer `floordiv` and `mod` (S14, decision 0045, #32): 60 inherits UInt32 in both fluent and `expr` form (§5.4).
+    // Integer `floordiv` and `mod` (S14, decisions 0045, 0187, #32, #576): 60 inherits UInt32 in `expr` form (§5.4).
     frame: () =>
       completedRuns()
         .groupBy("workflow")
         .agg((r) => ({ slowest_s: r.duration_s.max() }))
-        .select((r) => ({ workflow: r.workflow, minutes: r.slowest_s.floordiv(60), seconds: expr`slowest_s % 60` }))
+        .select("workflow", { minutes: expr`floordiv(slowest_s, 60)`, seconds: expr`slowest_s % 60` })
         .sortBy("workflow"),
   },
   {
@@ -1404,7 +1404,31 @@ export const questions: readonly Question[] = [
         .sortBy("workflow");
     },
   },
+  {
+    id: "formula-sugar-windows",
+    asks: "For the two slowest completed runs per workflow, what are their partition shares, cumulative/rolling durations, lags, and formula-formatted labels?",
+    // Exercises #576 (decision 0187): is not null, [not] like/ilike, ??, not(...), abs/floordiv/divOrNull/divOrZero/isFinite,
+    // cast/tryCast, concatWs, agoDate, endOfMonth/endOfWeek/dt.endOfMonth/dt.toUnixTimestamp, mapValues,
+    // in-formula .over()/.cum()/.roll(), rowNumber(desc(...)).over(...) in qualify(where`...`), diff(), and TAny fluent chaining.
+    frame: () =>
+      completedRuns()
+        .filter(where`not(workflow like 'status%') and (workflow ilike '%ci%' or workflow is not null)`)
+        .assign({
+          share: expr`divOrZero(duration_s, sum(duration_s).over(workflow))`.round(4),
+          cum_s: expr`sum(duration_s).cum(by: workflow, orderBy: [created_at, id])`,
+          roll3_s: expr`mean(duration_s).roll(3, created_at, id, by: workflow)`.round(2),
+          delta_s: expr`diff(duration_s, 1, by: workflow, orderBy: [created_at, id]) ?? 0`,
+          off_min_s: expr`abs(cast(duration_s, 'Int64') - 60)`,
+          whole_min: expr`floordiv(duration_s, 60)`,
+          label: expr`concatWs(' | ', workflow, mapValues(conclusion, ${{ success: "OK", failure: "FAIL" }}, 'OTHER'))`,
+          eom: expr`dt.endOfMonth(created_at, 'UTC')`,
+          eow: expr`endOfWeek(created_at, 'UTC')`,
+          ts_s: expr`dt.toUnixTimestamp(created_at)`,
+          is_recent: expr`endOfMonth(created_at, 'UTC') >= agoDate('365d', 'UTC')`,
+          finite_share: expr`isFinite(divOrNull(duration_s, sum(duration_s).over(workflow)))`,
+        })
+        .qualify(where`rowNumber(desc(duration_s), created_at, id).over(workflow) <= 2`)
+        .select("workflow", "id", "duration_s", "whole_min", "off_min_s", "share", "cum_s", "roll3_s", "delta_s", "label", "eom", "eow", "ts_s", "is_recent", "finite_share")
+        .sortBy("workflow", desc("duration_s"), "id"),
+  },
 ];
-
-
-
