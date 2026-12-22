@@ -17,6 +17,7 @@ import type { CausalCertificate, CausalFinding, Duration, FixedDuration, NodePat
 import type { Node } from "./expr.ts";
 import type { PlanNode } from "./plan.ts";
 import { NO_PROOF, meets, prove, type Proof } from "./evidence.ts";
+import { INSPECT, formatCausalCertificate } from "./format.ts";
 import { NONE, bounds, finalized, peelTemporal, step, type Facts } from "./roles.ts";
 import { sourceKey, type Col } from "./sql.ts";
 import { resolveUnionSchema } from "./types.ts";
@@ -309,6 +310,16 @@ export function checkCausalPlan(
   }
   if (allowedList.length > 0) assume(`allowLookahead: [${allowedList.map(quote).join(", ")}]`);
 
+  const inferredEventTimes = new Set<string>();
+  const noteInferredEventTime = (state: NodeState): string | undefined => {
+    const et = state.facts.roles.eventTime;
+    if (et !== undefined && state.facts.inferred.has("eventTime")) {
+      if (explicitAsOf === undefined || explicitAsOf !== et) inferredEventTimes.add(et);
+      return et;
+    }
+    return undefined;
+  };
+
   /** Timeline columns on a frame (explicit asOf if present, plus annotated eventTime & knownAt). */
   const timelineOf = (state: NodeState): ReadonlySet<string> => {
     const out = new Set<string>();
@@ -316,6 +327,7 @@ export function checkCausalPlan(
     if (explicitAsOf !== undefined && colNames.has(explicitAsOf)) out.add(explicitAsOf);
     const et = annotated(state.facts, "eventTime");
     if (et !== undefined) out.add(et);
+    else noteInferredEventTime(state);
     const ka = annotated(state.facts, "knownAt");
     if (ka !== undefined) out.add(ka.column);
     return out;
@@ -335,6 +347,7 @@ export function checkCausalPlan(
       assume(`eventTime: ${quote(et)}`);
       return et;
     }
+    noteInferredEventTime(state);
     return undefined;
   };
 
@@ -863,6 +876,7 @@ export function checkCausalPlan(
           isBounded = true;
         }
         if (!isBounded) {
+          noteInferredEventTime(src);
           violate(
             path,
             facts.verb,
@@ -1044,10 +1058,14 @@ export function checkCausalPlan(
             joinReport(path, facts.verb, `Joined right input's knownAt ${quote(rKnownAt.column)} has collapsed revisions (unbounded deduplication).`, true);
           }
           if (!lAsOf) {
+            const inferredLeft = noteInferredEventTime(left);
+            const hint = inferredLeft
+              ? ` (note: ${quote(inferredLeft)} is inferred only; declare .withRoles({ eventTime: ${quote(inferredLeft)} }) or pass { asOf: ${quote(inferredLeft)} })`
+              : "";
             joinReport(
               path,
               facts.verb,
-              `Joined right input declares knownAt ${quote(rKnownAt.column)}, but left input has no annotated eventTime/knownAt or asOf column to bound it against.`,
+              `Joined right input declares knownAt ${quote(rKnownAt.column)}, but left input has no annotated eventTime/knownAt or asOf column to bound it against${hint}.`,
               true,
             );
           } else if (node.kind === "asofJoin") {
@@ -1079,14 +1097,22 @@ export function checkCausalPlan(
           recordLag(rLag);
           const lagNs = BigInt(rLag.ns);
           if (!lAsOf) {
+            const inferredLeft = noteInferredEventTime(left);
+            const hint = inferredLeft
+              ? ` (note: ${quote(inferredLeft)} is inferred only; declare .withRoles({ eventTime: ${quote(inferredLeft)} }) or pass { asOf: ${quote(inferredLeft)} })`
+              : "";
             joinReport(
               path,
               facts.verb,
-              `Joined right input declares assumedLag ${durationText(rLag)}, but left input has no annotated eventTime/knownAt or asOf column to bound it against.`,
+              `Joined right input declares assumedLag ${durationText(rLag)}, but left input has no annotated eventTime/knownAt or asOf column to bound it against${hint}.`,
               true,
             );
           } else if (!rEventTime) {
-            joinReport(path, facts.verb, `Joined right input declares assumedLag ${durationText(rLag)} without an annotated eventTime.`, true);
+            const inferredRight = noteInferredEventTime(right);
+            const hint = inferredRight
+              ? ` (note: ${quote(inferredRight)} is inferred only; declare .withRoles({ eventTime: ${quote(inferredRight)} }))`
+              : "";
+            joinReport(path, facts.verb, `Joined right input declares assumedLag ${durationText(rLag)} without an annotated eventTime${hint}.`, true);
           } else if (node.kind === "asofJoin") {
             const ok = node.direction === "backward" && lagNs === 0n && node.time[0] === lAsOf && node.time[1] === rEventTime;
             if (!ok && node.direction !== "forward") {
@@ -1383,13 +1409,18 @@ export function checkCausalPlan(
     );
   }
 
-  const certificate: CausalCertificate = Object.freeze({
+  noteInferredEventTime(rootState);
+  const baseCert = {
     ok: violations.length === 0 && opaque.length === 0,
     granularity,
     assumptions: Object.freeze([...assumptionSet]),
     violations: Object.freeze(violations),
     opaque: Object.freeze(opaque),
-  });
+  };
+  const text = formatCausalCertificate(baseCert, [...inferredEventTimes].sort());
+  const certificate: CausalCertificate = { ...baseCert, text };
+  Object.defineProperty(certificate, INSPECT, { value: () => certificate.text });
+  Object.freeze(certificate);
   return { certificate, assumedLags: Object.freeze(assumedLags) };
 }
 

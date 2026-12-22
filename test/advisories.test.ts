@@ -3,6 +3,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { inspect } from "node:util";
 import {
   canonicalize,
   catalog,
@@ -927,4 +928,40 @@ test("§13 [fixture]: keyColOf() ignores non-monotonic hash/modulo sorting keys 
   assert.deepEqual(codesOf(dateKeyed.filter((r: Row) => r.d.plus("1d").ge(lit("2026-01-01", t.Date32)))), []);
   assert.deepEqual(codesOf(dateKeyed.filter((r: Row) => r.d.minus("1d").ge(lit("2026-01-01", t.Date32)))), []);
 });
+
+test("decision 0191 (#577) [fixture]: advise().text formats clean human-readable summaries while staying non-enumerable on the frozen AdvisoryList", () => {
+  const nums = tableRef("mkt", "adv_text_577", {
+    a64: t.Int64,
+    b64: t.Int64,
+    x: t.Float64,
+  });
+
+  // Empty advisory list: clean text, deepEqual [], JSON [], non-enumerable .text, util.inspect matches .text.
+  const empty = nums.select("x").advise();
+  assert.equal(Array.isArray(empty), true);
+  assert.equal(Object.isFrozen(empty), true);
+  assert.deepEqual(empty, []);
+  assert.equal(JSON.stringify(empty), "[]");
+  assert.deepEqual(Object.keys(empty), []);
+  const desc = Object.getOwnPropertyDescriptor(empty, "text");
+  assert.ok(desc);
+  assert.equal(desc.enumerable, false);
+  assert.equal(desc.writable, false);
+  assert.equal(desc.configurable, false);
+  assert.equal(empty.text, "No advisories.");
+  assert.equal(inspect(empty), empty.text);
+
+  // Non-empty advisory list includes count, code, message, and suggestion, while staying non-enumerable.
+  const wrapped = nums.select((r) => ({ s: r.a64.add(r.b64) })).advise();
+  assert.ok(wrapped.length >= 1);
+  assert.equal(Array.isArray(wrapped), true);
+  assert.equal(Object.isFrozen(wrapped), true);
+  assert.ok(!Object.keys(wrapped).includes("text"));
+  assert.equal(JSON.parse(JSON.stringify(wrapped)).length, wrapped.length);
+  assert.match(wrapped.text, new RegExp(`^Advisories \\(${wrapped.length}\\):`));
+  assert.ok(wrapped.text.includes("[A-INT-WRAP]"), wrapped.text);
+  assert.ok(wrapped.text.includes("suggestion: "), wrapped.text);
+  assert.equal(inspect(wrapped), wrapped.text);
+});
+
 

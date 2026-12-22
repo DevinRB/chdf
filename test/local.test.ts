@@ -5356,3 +5356,50 @@ test("L2, L8, L10, S2, S4, S5, S8, S16 [fixture]: #569 LocalFrame composition su
   }
 });
 
+test("L1, L10 [fixture]: (decision 0191, #577) LocalFrame.expect() supports array and variadic laws with shared options and dynamic law.in()", () => {
+  const tbl = fromRows(
+    [
+      { id: 1, sym: "AAPL", qty: 10 },
+      { id: 2, sym: "MSFT", qty: 20 },
+      { id: 3, sym: "NVDA", qty: 30 },
+    ],
+    { columns: { id: t.Int32, sym: t.String, qty: t.Int32 } },
+  );
+  const lf = tbl.toLocal();
+  const allowedSyms: string[] = ["AAPL", "MSFT", "NVDA"];
+
+  // Array and variadic expect() with { check: true } pass when all laws hold and match chained ledger.
+  const chained = lf
+    .expect(law.unique("id"), { check: true })
+    .expect(law.notNull("sym"), { check: true })
+    .expect(law.in("sym", allowedSyms), { check: true });
+  const arrChecked = lf.expect([law.unique("id"), law.notNull("sym"), law.in("sym", allowedSyms)], { check: true });
+  const varChecked = lf.expect(law.unique("id"), law.notNull("sym"), law.in("sym", allowedSyms), { check: true });
+
+  assert.equal(arrChecked.count(), 3n);
+  assert.equal(varChecked.count(), 3n);
+  assert.deepEqual(arrChecked.ledger(), chained.ledger());
+  assert.deepEqual(varChecked.ledger(), chained.ledger());
+
+  // Variadic without options (proved laws) and with { assume: true }.
+  const proved = lf.expect(law.notNull("id"), law.notNull("sym"));
+  assert.equal(proved.ledger().laws.length, 2);
+  assert.equal(proved.ledger().laws.every((l) => l.verdict === "proved"), true);
+
+  const assumed = lf.expect(law.unique("sym"), law.between("qty", 1, 100), { assume: true });
+  assert.equal(assumed.ledger().laws.length, 2);
+  assert.equal(assumed.ledger().laws.every((l) => l.verdict === "assumed"), true);
+  assert.equal(assumed.collect().numRows, 3);
+
+  // Runtime check failure on second law in array / variadic form raises E-LAW.
+  const narrowed: string[] = ["AAPL", "MSFT"];
+  assert.equal(codeOf(() => lf.expect([law.unique("id"), law.in("sym", narrowed)], { check: true }).collect()), "E-LAW");
+  assert.equal(codeOf(() => lf.expect(law.unique("id"), law.in("sym", narrowed), { check: true }).collect()), "E-LAW");
+
+  // Malformed LocalFrame.expect() calls fail with E-TYPE.
+  assert.equal(codeOf(() => (lf.expect as any)()), "E-TYPE");
+  assert.equal(codeOf(() => lf.expect([])), "E-TYPE");
+  assert.equal(codeOf(() => (lf.expect as any)([law.notNull("id")], { assume: true }, "extra")), "E-TYPE");
+  assert.equal(codeOf(() => (lf.expect as any)(law.notNull("id"), law.unique("id"), { bad: true })), "E-TYPE");
+});
+

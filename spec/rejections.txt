@@ -64,7 +64,7 @@ TS2769  the modes are "explicit" and "auto"
 TS2345  union needs the same schema
 TS2555  select needs at least one name
 TS2555  a law names at least one column
-TS2322  a law is checked or assumed, not both
+TS2769  a law is checked or assumed, not both
 TS2322  without counts there is nothing to order by but the value
 TS2345  the server has no Nullable(Nullable(T))
 TS2769  a reduction and a row expression do not mix
@@ -216,3 +216,19 @@ TS2322  topN rejects unknown by column
 TS2769  mixed select rejects unknown bare column
 TS2769  top-level select callback does not accept trailing args
 TS2322  pivot on non-Enum requires explicit values
+TS2339  record-map dimension hints reject undeclared `.is` labels
+TS2322  typo in single-key measures record map
+TS2322  typo in mixed valid + invalid measures record map
+TS2322  typo in dimensions record map
+TS2322  typo in identifiers record map
+TS2322  typo in bare knownAt column string
+TS2322  typo in bare recordedAt column string
+TS2322  calendar duration rejected for assumedLag (must be fixed)
+TS2322  calendar duration rejected for lateness (must be fixed)
+TS2322  unknown column inside array expect()
+TS2769  unknown column inside variadic expect()
+TS2322  invalid element type in law.in()
+TS2769  unknown column inside LocalFrame variadic expect()
+TS2345  single-string tableRef requires a dot ("db.table")
+TS2769  unknown column in inline tableRef("db.table", cols, { roles })
+TS2769  unknown column in inline tableRef("db", "table", cols, { roles })

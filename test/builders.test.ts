@@ -2561,6 +2561,96 @@ test("L1, L2, L8, L11, L12, S5, S8, S16 [fixture]: #569 composition sugar desuga
   assert.equal(code(() => probe.resample("1d").agg(() => ({ rows: count() }))), "E-ROLE");
 });
 
+test("L10, L11 [fixture]: (decision 0191, #577) tableRef() supports \"db.table\" shorthand and inline { roles } matching .withRoles() identically", () => {
+  const code = (fn: () => unknown): string => {
+    try {
+      fn();
+      return "ok";
+    } catch (e) {
+      return e instanceof ChdfError ? e.code : String(e);
+    }
+  };
+  const spec = {
+    ts: t.DateTime64(3, "UTC"),
+    ingested_at: t.DateTime64(3, "UTC"),
+    sym: t.String,
+    amount: t.Float64,
+    venue: t.String,
+  };
+  const inlineRoles = {
+    eventTime: "ts" as const,
+    knownAt: "ingested_at" as const,
+    assumedLag: "15m" as const,
+    measures: { amount: { kind: "additive" as const, currency: "USD" } },
+    dimensions: { venue: { values: ["NYSE", "NASDAQ"] as const } },
+    identifiers: { sym: "ticker" as const },
+  };
+
+  // Shorthand without roles matches 3-arg tableRef identically.
+  const shortPlain = tableRef("analytics.events", spec);
+  const longPlain = tableRef("analytics", "events", spec);
+  assert.equal(bytes(shortPlain), bytes(longPlain));
+  assert.equal(planHash(shortPlain.toIR()), planHash(longPlain.toIR()));
+  assert.deepEqual(shortPlain.sql(), longPlain.sql());
+
+  // Inline { roles } on both shorthand and 4-arg overloads matches .withRoles(roles) identically.
+  const chained = longPlain.withRoles(inlineRoles);
+  const shortWithRoles = tableRef("analytics.events", spec, { roles: inlineRoles });
+  const longWithRoles = tableRef("analytics", "events", spec, { roles: inlineRoles });
+  assert.equal(bytes(shortWithRoles), bytes(chained));
+  assert.equal(bytes(longWithRoles), bytes(chained));
+  assert.equal(planHash(shortWithRoles.toIR()), planHash(chained.toIR()));
+  assert.equal(planHash(longWithRoles.toIR()), planHash(chained.toIR()));
+  assert.equal(chdf.toSource(shortWithRoles.toIR()), chdf.toSource(chained.toIR()));
+  assert.deepEqual(shortWithRoles.roles(), chained.roles());
+  assert.deepEqual(longWithRoles.roles(), chained.roles());
+
+  // Untyped (dynamic) shorthand with and without inline { roles }.
+  const dynShort = tableRef("analytics.events");
+  const dynLong = tableRef("analytics", "events");
+  assert.equal(bytes(dynShort), bytes(dynLong));
+  const dynShortRoles = tableRef("analytics.events", { roles: { appendOnly: true } });
+  const dynLongRoles = tableRef("analytics", "events", { roles: { appendOnly: true } });
+  const dynChained = dynLong.withRoles({ appendOnly: true });
+  assert.equal(bytes(dynShortRoles), bytes(dynChained));
+  assert.equal(bytes(dynLongRoles), bytes(dynChained));
+
+  // Column literally named "roles" is recognized as a column spec, not TableRefOptions.
+  const hasRolesCol = tableRef("analytics.users", { roles: t.String });
+  assert.deepEqual(schema(hasRolesCol), ["roles: String"]);
+  assert.deepEqual(hasRolesCol.roles().roles, {});
+  const hasRolesColWithOpts = tableRef("analytics.users", { roles: t.String }, { roles: { dimensions: { roles: { values: ["admin", "viewer"] } } } });
+  assert.deepEqual(schema(hasRolesColWithOpts), ["roles: String"]);
+  assert.deepEqual(hasRolesColWithOpts.roles().roles.dimensions, [["roles", { values: ["admin", "viewer"] }]]);
+
+  // t.Brand() columns compose with inline { roles } cleanly.
+  const branded = tableRef(
+    "analytics.orders",
+    { cusip: t.Brand("cusip"), ts: t.DateTime64(3, "UTC") },
+    { roles: { eventTime: "ts", knownAt: "ts" } },
+  );
+  const brandedChained = tableRef("analytics", "orders", { cusip: t.Brand("cusip"), ts: t.DateTime64(3, "UTC") })
+    .withRoles({ eventTime: "ts", knownAt: "ts" });
+  assert.equal(bytes(branded), bytes(brandedChained));
+  assert.deepEqual(branded.roles().roles.identifiers, [["cusip", { scheme: "cusip" }]]);
+  assert.equal(branded.roles().roles.eventTime, "ts");
+
+  // Undefined / empty options match omitting options.
+  assert.equal(bytes(tableRef("analytics.events", spec, undefined)), bytes(shortPlain));
+  assert.equal(bytes(tableRef("analytics.events", spec, {})), bytes(shortPlain));
+  assert.equal(bytes(tableRef("analytics", "events", spec, {})), bytes(longPlain));
+
+  // Malformed qualified names, unknown option keys, extra args, and invalid inline roles fail clearly.
+  for (const bad of ["events", ".events", "analytics.", "a.b.c", ""]) {
+    assert.equal(code(() => (tableRef as any)(bad)), "E-NAME", `tableRef(${JSON.stringify(bad)})`);
+    assert.equal(code(() => (tableRef as any)(bad, spec)), "E-NAME", `tableRef(${JSON.stringify(bad)}, spec)`);
+  }
+  assert.equal(code(() => (tableRef as any)("analytics.events", spec, { badOpt: 1 })), "E-TYPE");
+  assert.equal(code(() => (tableRef as any)("analytics", "events", spec, { badOpt: 1 })), "E-TYPE");
+  assert.equal(code(() => (tableRef as any)("analytics", "events", spec, {}, "extra")), "E-TYPE");
+  assert.equal(code(() => tableRef("analytics.events", spec, { roles: { eventTime: "missing_ts" as never } })), "E-NAME");
+});
+
 
 
 

@@ -69,6 +69,8 @@ import {
   type MvSynthesisOptions,
   type MvSynthesisResult,
   type Roles,
+  type Advisory,
+  type AdvisoryList,
   type AnyConnection,
   type AnyFrame,
   type AnyTable,
@@ -77,9 +79,13 @@ import {
   type CacheInvalidationFilter,
   type CacheStats,
   type CatalogSnapshot,
+  type CatalogTable,
   type CausalCertificate,
   type CausalCheckOptions,
   type ChdfError,
+  type RoleOverlayInput,
+  type ScopedRoles,
+  type TableHandle,
   type ChDtype,
   type ColType,
   type Column,
@@ -3481,6 +3487,177 @@ const f569ResDef = tbl569.withRoles({ eventTime: "ts" }).resample("1d").agg((r) 
 const f569ResBy = tbl569.withRoles({ eventTime: "ts" }).resample("1d", { by: "code" }).agg((r) => ({ s: r.val.sum() }));
 const lf569ResDef = lf569.resample("1d").agg((r) => ({ s: r.val.sum() }));
 
+// ---------------------------------------------------------------------------
+// Issue #577 (decision 0191): Ergonomic roles, multi-law expect, dynamic
+// law.in, tableRef/Catalog.table shorthand, and .text summaries
+// ---------------------------------------------------------------------------
+
+// 1. Ergonomic withRoles: string/tuple durations, bare clock strings, record maps, and WithRoleHints narrowing.
+const roles577 = trades.withRoles({
+  eventTime: "ts",
+  knownAt: "ts",
+  recordedAt: { column: "ts", offset: "1m" },
+  assumedLag: "15m",
+  lateness: [30, "second"],
+  validInterval: { column: "ts", step: "5m", label: "left" },
+  measures: {
+    qty: { kind: "additive", unit: "shares" },
+    price: { kind: "nonAdditive", reason: "unit price" },
+  },
+  dimensions: {
+    venue: { values: ["NYSE", "NASDAQ", "ARCA"] },
+    symbol: { labels: { dictionary: "ref.symbols", attribute: "name" } },
+  },
+  identifiers: {
+    symbol: "ticker",
+    venue: { scheme: "mic" },
+  },
+});
+type Roles577Schema = typeof roles577 extends Frame<infer S> ? S : never;
+assert<Equal<Roles577Schema["venue"], ColType<TStr<"NYSE" | "NASDAQ" | "ARCA">, false>>>();
+assert<Equal<Roles577Schema["symbol"], ColType<TStr, false>>>();
+roles577.c.venue.is.NYSE;
+// @ts-expect-error record-map dimension hints reject undeclared `.is` labels
+roles577.c.venue.is.BATS;
+
+// ScopedRoles<never> remains assignable for domain-pack presets.
+const preset577: ScopedRoles<never> = { appendOnly: true, concordance: true };
+const rolesPreset577 = trades.withRoles(preset577);
+
+// Strict ScopedRoles key checking on record maps, bare clocks, and durations.
+// @ts-expect-error typo in single-key measures record map
+trades.withRoles({ measures: { missing_col: { kind: "additive" } } });
+// @ts-expect-error typo in mixed valid + invalid measures record map
+trades.withRoles({ measures: { qty: { kind: "additive" }, missing_col: { kind: "additive" } } });
+// @ts-expect-error typo in dimensions record map
+trades.withRoles({ dimensions: { venue: { values: ["NYSE"] }, missing_dim: {} } });
+// @ts-expect-error typo in identifiers record map
+trades.withRoles({ identifiers: { symbol: "ticker", missing_id: "cusip" } });
+// @ts-expect-error typo in bare knownAt column string
+trades.withRoles({ knownAt: "missing_ts" });
+// @ts-expect-error typo in bare recordedAt column string
+trades.withRoles({ recordedAt: "missing_ts" });
+// @ts-expect-error calendar duration rejected for assumedLag (must be fixed)
+trades.withRoles({ assumedLag: "1mo" });
+// @ts-expect-error calendar duration rejected for lateness (must be fixed)
+trades.withRoles({ lateness: "1y" });
+
+// 2. Multi-law expect() (array + variadic + trailing ExpectOptions) on Frame and LocalFrame.
+const allowedVenues577: string[] = ["NYSE", "NASDAQ"];
+const allowedQtys577: number[] = [1, 10, 100];
+const expectArr577 = trades.expect([law.unique("symbol", "ts"), law.notNull("qty")]);
+const expectArrOpts577 = trades.expect([law.in("venue", allowedVenues577), law.in("qty", allowedQtys577)], { check: true });
+const expectVar577 = trades.expect(law.unique("symbol", "ts"), law.notNull("qty"), law.in("venue", allowedVenues577));
+const expectVarOpts577 = trades.expect(law.unique("symbol", "ts"), law.notNull("qty"), { assume: true });
+assert<Equal<typeof expectArr577, typeof trades>>();
+assert<Equal<typeof expectArrOpts577, typeof trades>>();
+assert<Equal<typeof expectVar577, typeof trades>>();
+assert<Equal<typeof expectVarOpts577, typeof trades>>();
+
+// @ts-expect-error unknown column inside array expect()
+trades.expect([law.unique("symbol"), law.notNull("missing_col")]);
+// @ts-expect-error unknown column inside variadic expect()
+trades.expect(law.unique("symbol"), law.notNull("missing_col"));
+// @ts-expect-error invalid element type in law.in()
+law.in("venue", [null]);
+
+const localTrades577 = null as unknown as LocalFrame<typeof trades extends Frame<infer S> ? S : never>;
+const lfExpectArr577 = localTrades577.expect([law.unique("symbol", "ts"), law.notNull("qty")], { check: true });
+const lfExpectVar577 = localTrades577.expect(law.unique("symbol", "ts"), law.in("venue", allowedVenues577), { assume: true });
+assert<Equal<typeof lfExpectArr577, typeof localTrades577>>();
+assert<Equal<typeof lfExpectVar577, typeof localTrades577>>();
+// @ts-expect-error unknown column inside LocalFrame variadic expect()
+localTrades577.expect(law.unique("symbol"), law.notNull("missing_col"));
+
+// 3. tableRef("db.table", cols?, opts?) & inline { roles } + Catalog.table("db.table") static typing.
+const refShort577 = tableRef(
+  "market.trades",
+  {
+    symbol: t.LowCardinality(t.String),
+    ts: t.DateTime64(3, "UTC"),
+    venue: t.String,
+    qty: t.UInt32,
+  },
+  {
+    roles: {
+      eventTime: "ts",
+      knownAt: "ts",
+      assumedLag: "5m",
+      dimensions: { venue: { values: ["NYSE", "ARCA"] } },
+      identifiers: { symbol: "ticker" },
+    },
+  },
+);
+type RefShort577Schema = typeof refShort577 extends Frame<infer S> ? S : never;
+assert<Equal<RefShort577Schema["venue"], ColType<TStr<"NYSE" | "ARCA">, false>>>();
+refShort577.c.venue.is.NYSE;
+
+const refLong577 = tableRef(
+  "market",
+  "trades",
+  { ts: t.DateTime64(3, "UTC"), venue: t.String },
+  { roles: { eventTime: "ts", dimensions: { venue: { values: ["NYSE"] } } } },
+);
+type RefLong577Schema = typeof refLong577 extends Frame<infer S> ? S : never;
+assert<Equal<RefLong577Schema["venue"], ColType<TStr<"NYSE">, false>>>();
+
+const refDyn577 = tableRef("market.trades");
+const refDynRoles577 = tableRef("market.trades", { roles: { appendOnly: true } });
+assert<Equal<typeof refDyn577, Frame<DynamicSchema>>>();
+assert<Equal<typeof refDynRoles577, Frame<DynamicSchema>>>();
+
+// @ts-expect-error single-string tableRef requires a dot ("db.table")
+tableRef("trades");
+// @ts-expect-error unknown column in inline tableRef("db.table", cols, { roles })
+tableRef("market.trades", { ts: t.DateTime64(3, "UTC") }, { roles: { eventTime: "missing_ts" } });
+// @ts-expect-error unknown column in inline tableRef("db", "table", cols, { roles })
+tableRef("market", "trades", { ts: t.DateTime64(3, "UTC") }, { roles: { knownAt: "missing_ts" } });
+
+type TradesSchema577 = typeof trades extends Frame<infer S> ? S : never;
+type QuotesSchema577 = typeof quotes extends Frame<infer S> ? S : never;
+type CatSchema577 = { readonly market: { readonly trades: TradesSchema577; readonly quotes: QuotesSchema577 } };
+declare const snap577: CatalogSnapshot;
+const overlay577: readonly RoleOverlayInput[] = [
+  {
+    database: "market",
+    table: "trades",
+    roles: {
+      eventTime: "ts",
+      knownAt: "ts",
+      assumedLag: "10m",
+      measures: { qty: { kind: "additive" } },
+      identifiers: { symbol: "ticker" },
+    },
+  },
+];
+const cat577 = catalog<CatSchema577>(snap577, { roles: overlay577 }).annotate(overlay577);
+const catTableShort577 = cat577.table("market.trades");
+const catTableTwoArg577 = cat577.table("market", "quotes");
+const catTableUnknown577 = cat577.table("market.unknown");
+const dynName577: string = "market.trades";
+const catTableDyn577 = cat577.table(dynName577 as `${string}.${string}`);
+assert<Equal<typeof catTableShort577, CatalogTable<TradesSchema577>>>();
+assert<Equal<typeof catTableTwoArg577, CatalogTable<QuotesSchema577>>>();
+assert<Equal<typeof catTableUnknown577, TableHandle>>();
+assert<Equal<typeof catTableDyn577, TableHandle>>();
+catTableShort577.c.side.is.BUY;
+catTableTwoArg577.c.bid;
+
+declare const conn577: Connection<CatSchema577>;
+const connTableShort577 = conn577.table("market.trades");
+assert<Equal<typeof connTableShort577, CatalogTable<TradesSchema577>>>();
+
+const connRoles577 = connect<CatSchema577>("http://localhost:8123", { roles: overlay577 });
+
+// 4. .text summaries on advise() and checkCausal().
+const adv577 = trades.advise();
+const advAsArr577: readonly Advisory[] = adv577;
+assert<Equal<typeof adv577, AdvisoryList>>();
+assert<Equal<typeof adv577.text, string>>();
+const causal577 = trades.checkCausal();
+assert<Equal<typeof causal577, CausalCertificate>>();
+assert<Equal<typeof causal577.text, string>>();
+
 export {
   c536Stats,
   c536InvCount,
@@ -3590,4 +3767,24 @@ export {
   f569ResDef,
   f569ResBy,
   lf569ResDef,
+  roles577,
+  rolesPreset577,
+  expectArr577,
+  expectArrOpts577,
+  expectVar577,
+  expectVarOpts577,
+  lfExpectArr577,
+  lfExpectVar577,
+  refShort577,
+  refLong577,
+  refDyn577,
+  refDynRoles577,
+  catTableShort577,
+  catTableTwoArg577,
+  catTableUnknown577,
+  catTableDyn577,
+  connTableShort577,
+  connRoles577,
+  advAsArr577,
+  causal577,
 };

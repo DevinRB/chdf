@@ -6,6 +6,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { inspect } from "node:util";
 import {
   aggFn,
   catalog,
@@ -994,3 +995,63 @@ test("L11, L12, L15, S20 [fixture]: filter-before-withRoles, multi-hop bitempora
     .latestBy({ key: "sym", orderBy: ["ts", "seq"] });
   assert.equal(narrowedAssign.checkCausal().ok, false);
 });
+
+test("decision 0191 (#577) [fixture]: checkCausal().text renders readable summaries and surfaces inferred-eventTime hints without treating inferred roles as assumptions", () => {
+  // 1. Passing causal check includes OK header, assumptions, and matches util.inspect().
+  const okCert = trades.assign((r) => ({ prev: r.px.shift(1, { by: "sym", orderBy: ["ts", "seq"] }) })).checkCausal();
+  assert.equal(okCert.ok, true);
+  assert.equal(typeof okCert.text, "string");
+  assert.match(okCert.text, /^Causal: OK \(granularity: /);
+  assert.ok(okCert.text.includes("Assumptions:"), okCert.text);
+  assert.equal(inspect(okCert), okCert.text);
+
+  // 2. Failing causal check with both violations and opaque nodes formats both sections cleanly.
+  const badCert = trades
+    .assign((r) => ({
+      next_px: r.px.shift(-1, { by: "sym", orderBy: ["ts", "seq"] }),
+      raw_px: fn.abs!(r.px),
+    }))
+    .checkCausal();
+  assert.equal(badCert.ok, false);
+  assert.match(badCert.text, /^Causal: FAILED \(granularity: /);
+  assert.ok(badCert.text.includes("Violations:"), badCert.text);
+  assert.ok(badCert.text.includes("Opaque ("), badCert.text);
+  assert.equal(inspect(badCert), badCert.text);
+
+  // 3. Inferred eventTime emits an actionable Hint in .text (and in Check 2 violations) without counting as an assumption (§8.5).
+  const snap: CatalogSnapshot = snapshotOf([
+    {
+      ...table("m", "inf_l", [["sym", "String"], ["ts", "DateTime64(3, 'UTC')"], ["px", "Float64"]]),
+      roles: { inferred: { eventTime: "ts", entityKeys: ["sym"] }, annotated: {} },
+    },
+    {
+      ...table("m", "inf_r", [["sym", "String"], ["ts", "DateTime64(3, 'UTC')"], ["known_at", "DateTime64(3, 'UTC')"], ["bid", "Float64"]]),
+      roles: { inferred: {}, annotated: { eventTime: "ts", knownAt: { column: "known_at" } } },
+    },
+  ]);
+  const cat = catalog(snap);
+  const infLeft = cat.db["m"]!["inf_l"]!;
+  const annRight = cat.db["m"]!["inf_r"]!;
+
+  // Bare scan with inferred eventTime: ok stays true, assumptions stay empty (§8.5), .text surfaces the hint.
+  const scanCert = infLeft.checkCausal();
+  assert.equal(scanCert.ok, true);
+  assert.deepEqual(scanCert.assumptions, []);
+  assert.ok(scanCert.text.includes("Hint:") && scanCert.text.includes('withRoles({ eventTime: "ts" })'), scanCert.text);
+
+  // Join against annotated right side: fails Check 2, preserves /no annotated eventTime/, and mentions inferred "ts".
+  const joinCert = infLeft.asofJoin(annRight, { on: "sym", time: ["ts", "known_at"], tieBreak: "unique" }).checkCausal();
+  assert.equal(joinCert.ok, false);
+  assert.ok(joinCert.violations.some((v) => /no annotated eventTime/.test(v.reason) && v.reason.includes("inferred")));
+  assert.ok(joinCert.text.includes("Hint:") && joinCert.text.includes('withRoles({ eventTime: "ts" })'), joinCert.text);
+
+  // Annotating eventTime or passing { asOf } clears the inferred-eventTime hint.
+  const annotatedScanCert = infLeft.withRoles({ eventTime: "ts" }).checkCausal();
+  assert.equal(annotatedScanCert.ok, true);
+  assert.equal(annotatedScanCert.text.includes("Hint:"), false, annotatedScanCert.text);
+
+  const explicitAsOfCert = infLeft.checkCausal({ asOf: "ts" });
+  assert.equal(explicitAsOfCert.ok, true);
+  assert.equal(explicitAsOfCert.text.includes("Hint:"), false, explicitAsOfCert.text);
+});
+

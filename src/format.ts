@@ -1,7 +1,7 @@
 // Human-legible console printers, table preview, and offset-preserving ClickHouse SQL pretty-printer.
 // Pure TypeScript with zero runtime or `node:*` imports (browser-safe, L10).
 
-import type { ChDtype, Duration, ResultColumn, ResultMeta } from "../spec/contracts.ts";
+import type { Advisory, CausalCertificate, ChDtype, Duration, ResultColumn, ResultMeta } from "../spec/contracts.ts";
 import { civilDate, instantISO } from "./dtype.ts";
 import type { Grain, Node } from "./expr.ts";
 import type { PlanNode } from "./plan.ts";
@@ -1142,4 +1142,50 @@ export function formatProfile(profile: ProfileLike): string {
     ...body.map(renderRow),
     footer.join(" · "),
   ].join("\n");
+}
+
+// ---- Advisories and causal certificate console summaries --------------------
+
+/** Render a human-readable summary of `frame.advise()` (decision 0191). */
+export function formatAdvisories(advisories: readonly Advisory[]): string {
+  if (advisories.length === 0) return "No advisories.";
+  const lines: string[] = [`Advisories (${advisories.length}):`];
+  for (const adv of advisories) {
+    lines.push(`  [${adv.code}]${adv.verb !== undefined ? ` (verb ${adv.verb})` : ""} ${adv.message}`);
+    if (adv.suggestion) lines.push(`    suggestion: ${adv.suggestion}`);
+  }
+  return lines.join("\n");
+}
+
+/** Render a human-readable summary of `frame.checkCausal()` including inferred-`eventTime` hints (decision 0191). */
+export function formatCausalCertificate(
+  cert: Omit<CausalCertificate, "text">,
+  inferredEventTimes: readonly string[] = [],
+): string {
+  const lines: string[] = [];
+  if (cert.ok) {
+    lines.push(`Causal: OK (granularity: ${cert.granularity})`);
+  } else {
+    const parts: string[] = [];
+    if (cert.violations.length > 0) parts.push(`${cert.violations.length} violation${cert.violations.length === 1 ? "" : "s"}`);
+    if (cert.opaque.length > 0) parts.push(`${cert.opaque.length} opaque node${cert.opaque.length === 1 ? "" : "s"}`);
+    lines.push(`Causal: FAILED (granularity: ${cert.granularity}${parts.length ? `; ${parts.join(", ")}` : ""})`);
+  }
+  if (cert.violations.length > 0) {
+    lines.push("Violations:");
+    for (const v of cert.violations) lines.push(`  - [verb ${v.verb}] ${v.reason}`);
+  }
+  if (cert.opaque.length > 0) {
+    lines.push(`Opaque (${cert.opaque.length}):`);
+    for (const p of cert.opaque) lines.push(`  - ${p.length ? p.join(".") : "<root>"}`);
+  }
+  if (cert.assumptions.length > 0) {
+    lines.push("Assumptions:");
+    for (const a of cert.assumptions) lines.push(`  - ${a}`);
+  }
+  for (const col of inferredEventTimes) {
+    const q = JSON.stringify(col);
+    lines.push(`Hint: eventTime ${q} is inferred only (not annotated) and is ignored by checkCausal() (§8.5); declare .withRoles({ eventTime: ${q} }) or pass { asOf: ${q} } to enforce causality checks.`);
+  }
+  return lines.join("\n");
 }

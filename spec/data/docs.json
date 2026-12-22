@@ -2,8 +2,8 @@
   "source": "Plain-English explanations for every chdf function, verb, terminal, operator, built-in, and helper (decision 0100), checked by tools/data.ts",
   "constructors": {
     "tableRef": {
-      "summary": "Create a typed table frame reference without connecting to a server.",
-      "example": "tableRef(\"default\", \"orders\", { ts: t.DateTime(\"UTC\"), price: t.Float64 })"
+      "summary": "Create a typed offline table reference from `\"db.table\"` or `(db, table)` with optional inline `{ roles }`.",
+      "example": "tableRef(\"default.orders\", { ts: t.DateTime(\"UTC\"), price: t.Float64 }, { roles: { eventTime: \"ts\" } })"
     },
     "catalog": {
       "summary": "Build an offline typed catalog and `db` namespace from a pulled `CatalogSnapshot`.",
@@ -320,12 +320,12 @@
       "example": ".cached(\"5m\")"
     },
     "expect": {
-      "summary": "Assert or prove a structural law (`law.unique`, `law.notNull`, `law.causal`, `law.between`, `law.in`, `law.matches`) and record it in the ledger.",
-      "example": ".expect(law.causal())"
+      "summary": "Assert or prove one or more laws (`law.unique`, `law.notNull`, `law.causal`, `law.between`, `law.in`, `law.matches`) as one law, array, or variadic args.",
+      "example": ".expect(law.unique(\"id\"), law.notNull(\"ts\"))"
     },
     "withRoles": {
-      "summary": "Declare or retract semantic clock, dimension, identifier, concordance, assumption, and measure additivity roles (`additive`, `nonAdditive`, `ratio`, `snapshot`, `none`).",
-      "example": ".withRoles({ measures: [[\"avgPrice\", { kind: \"ratio\", numerator: \"sales\", denominator: \"volume\" }]] })"
+      "summary": "Declare or retract clock, dimension, identifier, concordance, assumption, and measure roles (`additive`, `nonAdditive`, `ratio`, `snapshot`, `none`) via strings, maps, or tuples.",
+      "example": ".withRoles({ measures: { avgPrice: { kind: \"ratio\", numerator: \"sales\", denominator: \"volume\" } } })"
     },
     "explode": {
       "summary": "Unnest an Array column into one row per element (`ARRAY JOIN`, or `LEFT ARRAY JOIN` with `{ outer: true }` preserving empty arrays as `NULL` for scalar elements).",
@@ -346,12 +346,12 @@
       "example": "frame.toIR()"
     },
     "advise": {
-      "summary": "Run static plan advisories (sorting-key pruning, int wrap, non-unique order) without touching the server.",
-      "example": "frame.advise()"
+      "summary": "Run static plan advisories (sorting-key pruning, int wrap, non-unique order) offline; `.text` summarizes.",
+      "example": "frame.advise().text"
     },
     "checkCausal": {
-      "summary": "Audit look-ahead leakage across event/knowable/recording clocks (supports `vintagePolicy`, `recordedAsOf`, `allowLookahead`).",
-      "example": "frame.checkCausal({ allowLookahead: [\"nextClose\"] })"
+      "summary": "Audit look-ahead leakage across event/knowable/recording clocks (`vintagePolicy`, `recordedAsOf`, `allowLookahead`); `.text` summarizes.",
+      "example": "frame.checkCausal({ allowLookahead: [\"nextClose\"] }).text"
     },
     "roles": {
       "summary": "Inspect active clock, dimension, and measure additivity roles on the frame along with any dropped roles (no I/O).",
