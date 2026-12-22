@@ -486,6 +486,7 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
   neg: [{ from: "f", nest: (e) => e.neg() }],
   add: [{ from: "f", nest: (e, r) => e.add(r.f) }, { from: "d", nest: (e, r) => e.add(r.d) }, argument("f", (e, r) => r.f.add(e)), argument("d", (e, r) => r.d.add(e))],
   sub: [{ from: "f", nest: (e, r) => e.sub(r.f) }, { from: "d", nest: (e, r) => e.sub(r.d) }, argument("f", (e, r) => r.f.sub(e)), argument("d", (e, r) => r.d.sub(e))],
+  rsub: [{ from: "f", nest: (e, r) => e.rsub(r.f) }, { from: "d", nest: (e, r) => e.rsub(r.d) }, argument("f", (e, r) => r.f.rsub(e)), argument("d", (e, r) => r.d.rsub(e))],
   // A product has the places of both operands (S13): by a decimal of none, and by an integer, it keeps its own at any depth.
   mul: [{ from: "f", nest: (e, r) => e.mul(r.f) }, { from: "d", nest: (e, r) => e.mul(r.z) }, { from: "d", nest: (e, r) => e.mul(r.i) }, argument("f", (e, r) => r.f.mul(e)), argument("d", (e, r) => r.z.mul(e)), argument("d", (e, r) => r.i.mul(e))],
   // S13 masks a divisor that is zero: a doubling there shows only on the argument side. A decimal quotient is written one of three
@@ -493,6 +494,18 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
   div: [
     { from: "f", nest: (e, r) => e.div(r.f) }, { from: "d", nest: (e, r) => e.div(r.d) }, { from: "d", nest: (e, r) => e.div(r.i) }, { from: "w", nest: (e, r) => e.div(r.w) },
     argument("f", (e, r) => r.f.div(e)), argument("d", (e, r) => r.d.div(e)), argument("d", (e, r) => r.i.div(e)), argument("w", (e, r) => r.w.div(e)),
+  ],
+  rdiv: [
+    { from: "f", nest: (e, r) => e.rdiv(r.f) }, { from: "d", nest: (e, r) => e.rdiv(r.d) },
+    argument("f", (e, r) => r.f.rdiv(e)), argument("d", (e, r) => r.d.rdiv(e)),
+  ],
+  divOrNull: [
+    { from: "nf", nest: (e, r) => e.divOrNull(r.f) }, { from: "d", nest: (e, r) => e.divOrNull(r.d) },
+    argument("nf", (e, r) => r.f.divOrNull(e)), argument("d", (e, r) => r.d.divOrNull(e)),
+  ],
+  divOrZero: [
+    { from: "f", nest: (e, r) => e.divOrZero(r.f) }, { from: "d", nest: (e, r) => e.divOrZero(r.d) },
+    argument("f", (e, r) => r.f.divOrZero(e)), argument("d", (e, r) => r.d.divOrZero(e)),
   ],
   mod: [{ from: "f", nest: (e, r) => e.mod(r.f) }, { from: "n", nest: (e, r) => e.mod(r.i) }, argument("f", (e, r) => r.f.mod(e)), argument("n", (e, r) => r.i.mod(e))],
   floordiv: [{ from: "f", nest: (e, r) => e.floordiv(r.f) }, { from: "n", nest: (e, r) => e.floordiv(r.i) }, argument("f", (e, r) => r.f.floordiv(e)), argument("n", (e, r) => r.i.floordiv(e))],
@@ -511,11 +524,22 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
   erf: [{ from: "f", nest: (e) => e.erf() }],
   erfc: [{ from: "f", nest: (e) => e.erfc() }],
   cast: [{ from: "i", nest: (e) => e.cast(t.Int64).cast(t.Int32) }],
+  tryCast: [
+    { from: "s", nest: (e) => e.tryCast(t.Int64).tryCast(t.String) },
+    { from: "i", nest: (e) => e.tryCast(t.Int64).tryCast(t.Int32) },
+    { from: "s", nest: (e) => e.tryCast(t.Date).tryCast(t.String) },
+  ],
   as: [{ from: "f", nest: (e) => e.as(t.Float64) }],
   and: [{ from: "nb", nest: (e, r) => e.and(r.b) }, argument("nb", (e, r) => r.b.and(e))],
   or: [{ from: "nb", nest: (e, r) => e.or(r.b) }, argument("nb", (e, r) => r.b.or(e))],
   not: [{ from: "nb", nest: (e) => e.not() }],
   eq: [{ from: "nb", nest: (e, r) => e.eq(r.b) }, argument("nb", (e, r) => r.b.eq(e))],
+  eqNullSafe: [
+    { from: "b", nest: (e, r) => e.eqNullSafe(r.b) },
+    { from: "nb", nest: (e, r) => e.eqNullSafe(r.nb).nullIf(false) },
+    argument("b", (e, r) => r.b.eqNullSafe(e)),
+    argument("nb", (e, r) => r.nb.eqNullSafe(e).nullIf(false)),
+  ],
   ne: [{ from: "nb", nest: (e, r) => e.ne(r.b) }, argument("nb", (e, r) => r.b.ne(e))],
   isIn: [
     { from: "nb", nest: (e) => e.isIn([]) },
@@ -525,6 +549,12 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
     // Beside a float a value that is not a literal is written as an equality with the argument (S27): the argument once more for each.
     // The builders refuse a parameter inside a written list (E-TYPE); a plan that arrived as data may hold one.
     ...["f", "nf"].map((from) => asData(from, (node, level) => ({ kind: "cast", to: "Float64", arg: { kind: "in", arg: node, values: [{ kind: "param", name: `v${level}`, type: "Float64" }] } }))),
+  ],
+  notIn: [
+    { from: "nb", nest: (e) => e.notIn([]) },
+    { from: "nb", nest: (e, _, level) => e.notIn(param(`l${level}`)) },
+    { from: "nb", nest: (e) => e.notIn([true]) },
+    { from: "b", nest: (e) => e.notIn([]) },
   ],
   isNull: [{ from: "nb", nest: (e) => e.isNull() }, { from: "nb", nest: (e) => e.isNull().isIn([]) }],
   notNull: [{ from: "nb", nest: (e) => e.notNull() }],
@@ -536,8 +566,11 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
   ],
   coalesce: [{ from: "nf", nest: (e, r) => e.coalesce(r.nf, 0).nanToNull() }, argument("nf", (e, r) => r.nf.coalesce(e, r.nf))],
   nanToNull: [{ from: "nf", nest: (e) => e.nanToNull().fillNull(0) }],
+  finiteOrNull: [{ from: "nf", nest: (e) => e.finiteOrNull() }, { from: "f", nest: (e) => e.finiteOrNull().fillNull(0) }],
   // A test of a number is a Bool, which a cast brings back to a number.
   isNaN: [{ from: "f", nest: (e) => e.isNaN().cast(t.Float64) }],
+  isFinite: [{ from: "f", nest: (e) => e.isFinite().cast(t.Float64) }, { from: "nf", nest: (e) => e.isFinite().cast(t.Float64) }],
+  isInfinite: [{ from: "f", nest: (e) => e.isInfinite().cast(t.Float64) }, { from: "nf", nest: (e) => e.isInfinite().cast(t.Float64) }],
   ge: [{ from: "f", nest: (e, r) => e.ge(r.f).cast(t.Float64) }, argument("f", (e, r) => r.f.ge(e).cast(t.Float64))],
   gt: [{ from: "f", nest: (e, r) => e.gt(r.f).cast(t.Float64) }, argument("f", (e, r) => r.f.gt(e).cast(t.Float64))],
   le: [{ from: "f", nest: (e, r) => e.le(r.f).cast(t.Float64) }, argument("f", (e, r) => r.f.le(e).cast(t.Float64))],
@@ -578,7 +611,9 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
   addYears: [{ from: "day", nest: (e, r) => e.addYears(r.i) }, { from: "at", nest: (e, r) => e.addYears(r.i) }, argument("i", (e, r) => r.day.addYears(e).dt.diff(r.day, "y").cast(t.Int64))],
   addWeeks: [{ from: "day", nest: (e, r) => e.addWeeks(r.i) }, { from: "at", nest: (e, r) => e.addWeeks(r.i) }, argument("i", (e, r) => r.day.addWeeks(e).dt.diff(r.day, "w").cast(t.Int64))],
   startOfWeek: [{ from: "day", nest: (e) => e.startOfWeek() }, { from: "d32", nest: (e) => e.startOfWeek() }],
+  endOfWeek: [{ from: "day", nest: (e) => e.endOfWeek() }, { from: "d32", nest: (e) => e.endOfWeek() }],
   startOfMonth: [{ from: "day", nest: (e) => e.startOfMonth() }, { from: "d32", nest: (e) => e.startOfMonth() }],
+  endOfMonth: [{ from: "day", nest: (e) => e.endOfMonth() }, { from: "d32", nest: (e) => e.endOfMonth() }],
   startOfQuarter: [{ from: "day", nest: (e) => e.startOfQuarter() }, { from: "d32", nest: (e) => e.startOfQuarter() }],
   startOfYear: [{ from: "day", nest: (e) => e.startOfYear() }, { from: "d32", nest: (e) => e.startOfYear() }],
   endOfQuarter: [{ from: "day", nest: (e) => e.endOfQuarter() }, { from: "d32", nest: (e) => e.endOfQuarter() }],
@@ -586,12 +621,16 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
   dt: [
     { from: "at", nest: (e) => e.dt.floor("1h") },
     { from: "at", nest: (e, r) => e.dt.format("%Y-%m-%dT%H:%M:%SZ", { tz: "UTC" }).dt.parse({ format: "%Y-%m-%dT%H:%M:%SZ", type: t.DateTime("UTC"), tz: "UTC" }).fillNull(r.at) },
+    { from: "day", nest: (e) => e.dt.endOfWeek().dt.endOfMonth() },
   ],
   str: [
     { from: "s", nest: (e) => e.str.lower() },
     { from: "s", nest: (e) => e.str.slice(1, 3) },
     { from: "s", nest: (e) => e.str.concat("-") },
     { from: "s", nest: (e) => e.str.replace("a", "b").str.replaceOne("b", "c").str.trim().str.padLeft(5, "0") },
+    { from: "s", nest: (e, r) => e.str.replaceRegex(r.s, r.s) },
+    { from: "s", nest: (e, r) => r.s.str.replaceRegex(e, r.s) },
+    { from: "s", nest: (e, r) => r.s.str.replaceRegex(r.s, e) },
   ],
   bytes: [{ from: "s", nest: (e) => e.bytes.slice(1, 3) }],
   unbrand: [{ from: "s", nest: (e) => e.unbrand() }],
@@ -615,7 +654,7 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
  * masked, a fallback guarded): each has a recipe on the argument side as well, or the reason it cannot. The guide's data does not say
  * which operators these are, so they are named here, and checked against its names.
  */
-const TAKES_EXPRESSION = ["add", "sub", "mul", "div", "mod", "floordiv", "pow", "and", "or", "eq", "ne", "ge", "gt", "le", "lt", "fillNull", "nullIf", "mapValues", "coalesce", "between", "clamp", "greatest", "least", "inRange", "addMonths", "addDays", "addYears", "addWeeks"] as const;
+const TAKES_EXPRESSION = ["add", "sub", "rsub", "mul", "div", "rdiv", "divOrNull", "divOrZero", "mod", "floordiv", "pow", "and", "or", "eq", "eqNullSafe", "ne", "ge", "gt", "le", "lt", "fillNull", "nullIf", "mapValues", "coalesce", "between", "clamp", "greatest", "least", "inRange", "addMonths", "addDays", "addYears", "addWeeks"] as const;
 const ARGUMENT_NOT_NESTED: Readonly<Record<string, string>> = {
   inRange: "an expression bound is a date or a time, and the result is a Bool, which no operator turns back into either",
 };
@@ -902,23 +941,47 @@ test("L13, L11 [fixture]: compiler bounds deep built expressions, rejects unknow
   );
 });
 
-test("L11, S25 [fixture]: loadPlan safe mode accepts str.replaceRegex with String literals or String params and rejects expression arguments (#459)", () => {
+test("L11, S25 [fixture]: loadPlan safe mode accepts str.replaceRegex with String literals, params, or expressions (decision 0184, #459) and keeps constant-only str.extract/str.split strict", () => {
   const litPlan = JSON.parse(canonicalize(trades.select((r) => ({ s: r.symbol.str.upper().str.replaceRegex("[^A-Z0-9]", "") })).toIR()));
   const paramPlan = JSON.parse(canonicalize(trades.select((r) => ({ s: r.symbol.str.replaceRegex(param("pat"), param("rep")) })).toIR()));
   assert.equal(outcome(litPlan, SAFE), "loaded");
   assert.equal(outcome(paramPlan, SAFE), "loaded");
 
-  const badColArg = JSON.parse(JSON.stringify(litPlan));
-  badColArg.root.exprs[0][1].args[1] = { kind: "col", name: "symbol" };
-  assert.equal(outcome(badColArg, SAFE), "E-IR");
+  // Decision 0184: str.replaceRegex accepts String expressions for both pattern and replacement (verified on ClickHouse 26.8 & 26.12).
+  const dynPat = JSON.parse(JSON.stringify(litPlan));
+  dynPat.root.exprs[0][1].args[1] = { kind: "col", name: "symbol" };
+  assert.equal(outcome(dynPat, SAFE), "loaded");
+  assert.doesNotThrow(() => compile(loadPlan(dynPat, SAFE).root as never, tradeSources, new Map()));
 
-  const badRepColArg = JSON.parse(JSON.stringify(litPlan));
-  badRepColArg.root.exprs[0][1].args[2] = { kind: "col", name: "symbol" };
-  assert.equal(outcome(badRepColArg, SAFE), "E-IR");
+  const dynRep = JSON.parse(JSON.stringify(litPlan));
+  dynRep.root.exprs[0][1].args[2] = { kind: "col", name: "symbol" };
+  assert.equal(outcome(dynRep, SAFE), "loaded");
+  assert.doesNotThrow(() => compile(loadPlan(dynRep, SAFE).root as never, tradeSources, new Map()));
 
+  // Non-String parameters or columns in str.replaceRegex fail with E-TYPE on compile; wrong arity fails loadPlan with E-IR.
   const badIntParam = JSON.parse(JSON.stringify(litPlan));
   badIntParam.root.exprs[0][1].args[1] = { kind: "param", name: "p", type: "Int64" };
-  assert.equal(outcome(badIntParam, SAFE), "E-IR");
+  assert.throws(() => compile(loadPlan(badIntParam, SAFE).root as never, tradeSources, new Map([["p", 1n]])), (e: ChdfError) => e.code === "E-TYPE");
+
+  const badIntRepCol = JSON.parse(JSON.stringify(litPlan));
+  badIntRepCol.root.exprs[0][1].args[2] = { kind: "col", name: "qty" };
+  assert.throws(() => compile(loadPlan(badIntRepCol, SAFE).root as never, tradeSources, new Map()), (e: ChdfError) => e.code === "E-TYPE");
+
+  const badArity = JSON.parse(JSON.stringify(litPlan));
+  badArity.root.exprs[0][1].args.pop();
+  assert.equal(outcome(badArity, SAFE), "E-IR");
+
+  // Constant-only regex/split built-ins (str.extract, str.extractAll, str.split) still reject column expressions and non-String params in loadPlan.
+  for (const name of ["str.extract", "str.extractAll", "str.split"] as const) {
+    const base = JSON.parse(canonicalize(trades.select((r) => ({ s: (r.symbol.str as any)[name.slice(4)]("a") })).toIR()));
+    assert.equal(outcome(base, SAFE), "loaded");
+    const colArg = JSON.parse(JSON.stringify(base));
+    colArg.root.exprs[0][1].args[1] = { kind: "col", name: "symbol" };
+    assert.equal(outcome(colArg, SAFE), "E-IR");
+    const intParam = JSON.parse(JSON.stringify(base));
+    intParam.root.exprs[0][1].args[1] = { kind: "param", name: "p", type: "Int64" };
+    assert.equal(outcome(intParam, SAFE), "E-IR");
+  }
 });
 
 test("L11, L13 [fixture]: loadPlan validates subquery() in safe mode and enforces MAX_NODES/MAX_DEPTH across nested subplans (#495)", () => {
