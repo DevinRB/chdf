@@ -40,7 +40,7 @@
     },
     "E-UNSUPPORTED-LOCAL": {
       "when": "Operation outside the supported local execution subset (§5.7)",
-      "fix": "Run this query on the server: local execution covers filter, select (names, alias records, computed), drop, dropMatching, rename, renameWith, assign, explode, distinct, distinctValues, valueCounts, nanToNull, sortBy, limit, limitBy, last, head, show, union, latestBy, pipe, tap, untyped, typed, info, describe, expect (unique/notNull/between/in/matches), agg, groupBy (names/computed/dropNull).agg(), resample().agg(), ewm, over/cum/roll/shift windows, all 96 core built-ins, map.at, relativeTime (with explicit { now }), join/leftJoin (inner, left, full, semi, anti, where), and asofJoin."
+      "fix": "Run this query on the server: local execution covers .c/.col(), filter, qualify, select (names, alias records, computed), drop, dropMatching, rename, renameWith, assign, explode, distinct, distinctValues, valueCounts, nanToNull, sortBy, limit, limitBy, dedup, last, head, show, one, maybeOne, scalar, toArrow, union, unionByName, latestBy, pipe, tap, untyped, typed, info, ledger, describe, expect (unique/notNull/between/in/matches), agg, groupBy (names/computed/dropNull).agg(), resample().agg(), ewm, over/cum/roll/shift windows, all 96 core built-ins, map.at, relativeTime (with explicit { now }), join/leftJoin/semiJoin/antiJoin (inner, left, full, semi, anti, where), and asofJoin."
     },
     "E-UNBOUND": {
       "when": "A required parameter has no bound value at execution (S26)",

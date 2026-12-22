@@ -1118,7 +1118,7 @@
       "example": "semanticOverlay(conn, overlay)"
     },
     "toLocal": {
-      "summary": "Wrap a materialized `Table` for zero-network client-side execution: `filter`, `select` (names, alias records, computed), `drop`, `dropMatching`, `rename`, `renameWith`, `assign`, `explode`, `distinct`, `distinctValues`, `valueCounts`, `nanToNull`, `sortBy`, `limit`, `limitBy`, `last`, `head`, `show`, `union`, `latestBy`, `expect` (`unique`/`notNull`/`between`/`in`/`matches`), `agg`/`groupBy` (`dropNull`, computed keys), `resample`, `ewm`, windows (`over`, `shift`, `cum`, `roll`), all `96` core built-ins, `Map.at`, `relativeTime` (via explicit `{ now }`), `join` (`inner`/`left`/`full`/`semi`/`anti`, `where`), and `asofJoin`.",
+      "summary": "Wrap a materialized `Table` for zero-network client-side execution: `.c`/`.col()`, `filter`, `qualify`, `select` (names, alias records, computed), `drop`, `dropMatching`, `rename`, `renameWith`, `assign`, `explode`, `distinct`, `distinctValues`, `valueCounts`, `nanToNull`, `sortBy`, `limit`, `limitBy`, `dedup`, `last`, `head`, `show`, `one`, `maybeOne`, `scalar`, `toArrow`, `union`, `unionByName`, `latestBy`, `ledger`, `expect` (`unique`/`notNull`/`between`/`in`/`matches`), `agg`/`groupBy` (`dropNull`, computed keys), `resample`, `ewm`, windows (`over`, `shift`, `cum`, `roll`), all `96` core built-ins, `Map.at`, `relativeTime` (via explicit `{ now }`), `join`/`leftJoin`/`semiJoin`/`antiJoin` (`inner`/`left`/`full`/`semi`/`anti`, `where`), and `asofJoin`.",
       "signature": "toLocal(table, { now? })",
       "example": "toLocal(tbl).filter((r) => r.price.gt(500000)).show(5)"
     },

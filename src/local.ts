@@ -1,12 +1,14 @@
-// Local execution: listed subset of verbs over a fetched Table (§3.2, §5.7; M5 #49, decisions 0097, 0118, 0122, 0129, 0133, 0151, 0159, 0172).
+// Local execution: listed subset of verbs over a fetched Table (§3.2, §5.7; M5 #49, decisions 0097, 0118, 0122, 0129, 0133, 0151, 0159, 0172, 0178, 0179, 0183).
 //
-// Runs `filter`, `select` (names, rename records, computed projections), `drop`, `rename`, `assign`, `explode`,
-// `distinct`, `distinctValues`, `valueCounts`, `nanToNull`, `last`, `sortBy`, `limit`, `limitBy`, `head`, `show`,
-// `union`, `latestBy`, `pipe`, `tap`, `untyped`, `typed`, `info`, `describe`, `expect`, whole-frame `agg()`,
-// `groupBy().agg()` (computed keys & `{ dropNull }`), `resample().agg()` (`none`/`locf`/`zero`/`linear` +
-// `stalenessCap`), `.over()`/`.cum()`/`.roll()`/`shift`/`diff`/`pctChange`, `ewm()`, all 78 core built-ins,
-// `map.at()`, `relativeTime` (`ago()`/`now()` with explicit `{ now }`), `join`/`leftJoin` (`inner`/`left`/`full`/
-// `semi`/`anti` + `where`), and `asofJoin` in memory over a `Table`, parity-tested against ClickHouse on the fixtures.
+// Runs `.c`/`.col()`, `filter`, `qualify`, `select` (names, rename records, computed projections), `drop`,
+// `dropMatching`, `rename`, `renameWith`, `assign`, `explode`, `distinct`, `distinctValues`, `valueCounts`,
+// `nanToNull`, `last`, `sortBy`, `limit`, `limitBy`, `dedup`, `head`, `show`, `one`, `maybeOne`, `scalar`,
+// `toArrow`, `union`, `unionByName`, `latestBy`, `pipe`, `tap`, `untyped`, `typed`, `info`, `ledger`, `describe`,
+// `expect` (`unique`/`notNull`/`between`/`in`/`matches`), whole-frame `agg()`, `groupBy().agg()` (computed keys
+// & `{ dropNull }`), `resample().agg()` (`none`/`locf`/`zero`/`linear` + `stalenessCap`), `.over()`/`.cum()`/
+// `.roll()`/`shift`/`diff`/`pctChange`, `ewm()`, all 96 core built-ins, `map.at()`, `relativeTime` (`ago()`/
+// `now()` with explicit `{ now }`), `join`/`leftJoin`/`semiJoin`/`antiJoin` (`inner`/`left`/`full`/`semi`/
+// `anti` + `where`), and `asofJoin` in memory over a `Table`, parity-tested against ClickHouse on the fixtures.
 // Anything outside the listed subset throws `ChdfError("E-UNSUPPORTED-LOCAL", ...)`.
 //
 // Pure & synchronous (L10), immutable & non-thenable (L1, L2), zero runtime dependencies,
@@ -130,7 +132,7 @@ export type { LocalFrame };
 
 function assertAgg(value: unknown, what: string): Ex {
   if (!(value instanceof Ex) || value.grain !== "agg") {
-    fail("E-TYPE", `${what} must be an aggregate expression.`);
+    fail("E-COMBO", `${what} must be an aggregate expression.`);
   }
   return value;
 }
@@ -190,7 +192,7 @@ const RANKED_KERNELS = /* @__PURE__ */ new Set([
 const unsupported = (detail: string): never =>
   fail(
     "E-UNSUPPORTED-LOCAL",
-    `${detail} Local execution covers filter, qualify, select, drop, rename, assign, explode, distinct, distinctValues, valueCounts, nanToNull, last, sortBy, limit, limitBy, dedup, head, show, union, unionByName, latestBy, pipe, tap, untyped, typed, info, describe, expect (unique/notNull/between/matches), agg, groupBy().agg(), resample().agg(), over/cum/roll/shift windows, ewm, all 78 core built-ins, map.at, relativeTime (with explicit { now }), join/leftJoin (inner, left, full, semi, anti, where), and asofJoin.`,
+    `${detail} Local execution covers .c/.col(), filter, qualify, select, drop, dropMatching, rename, renameWith, assign, explode, distinct, distinctValues, valueCounts, nanToNull, last, sortBy, limit, limitBy, dedup, head, show, one, maybeOne, scalar, toArrow, union, unionByName, latestBy, pipe, tap, untyped, typed, info, ledger, describe, expect (unique/notNull/between/in/matches), agg, groupBy().agg(), resample().agg(), over/cum/roll/shift windows, ewm, all 96 core built-ins, map.at, relativeTime (with explicit { now }), join/leftJoin/semiJoin/antiJoin (inner, left, full, semi, anti, where), and asofJoin.`,
     { suggestion: "Run this operation on the server instead of toLocal()." },
   );
 
@@ -525,16 +527,21 @@ function toLocalCol(info: ResultColumn): LocalCol {
 
 type Namespace = Readonly<Record<string, Ex>>;
 
-function makeNamespace(cols: readonly LocalCol[], side?: "left" | "right"): Namespace {
+function makeNamespace(cols: readonly LocalCol[], side?: "left" | "right", reuse?: Namespace): Namespace {
   const ns = Object.create(null) as Record<string, Ex>;
   const names: string[] = new Array(cols.length);
   for (let i = 0; i < cols.length; i++) {
     const col = cols[i]!;
     if (col.info.name in ns) fail("E-DUPCOL", `The result names ${JSON.stringify(col.info.name)} twice.`);
-    const colNode = side
-      ? Object.freeze({ kind: "col" as const, name: col.info.name, side })
-      : Object.freeze({ kind: "col" as const, name: col.info.name });
-    ns[col.info.name] = new Ex(colNode, "row", col.rt);
+    const before = !side && reuse && col.info.name in reuse ? reuse[col.info.name] : undefined;
+    if (before && before.rt === col.rt && before.node.kind === "col") {
+      ns[col.info.name] = before;
+    } else {
+      const colNode = side
+        ? Object.freeze({ kind: "col" as const, name: col.info.name, side })
+        : Object.freeze({ kind: "col" as const, name: col.info.name });
+      ns[col.info.name] = new Ex(colNode, "row", col.rt);
+    }
     names[i] = col.info.name;
   }
   const frozen = Object.freeze(ns);
@@ -4452,6 +4459,8 @@ class LocalFrameImpl {
   readonly #atMostOneRow: boolean;
   readonly #proof: LocalProof;
   readonly #nowNs: bigint | undefined;
+  /** Frozen, null-prototype column namespace (L2, decision 0183). */
+  readonly c: Namespace;
   /** Schema columns matching `Frame.cols` so pack validators (`src/packs/_cols.ts`) work on `LocalFrame`. */
   readonly cols: readonly Col[];
 
@@ -4462,10 +4471,12 @@ class LocalFrameImpl {
     atMostOneRow = false,
     proof: LocalProof = EMPTY_LOCAL_PROOF,
     nowNs?: bigint,
+    reuseNs?: Namespace,
   ) {
     this.#source = source;
     this.#cols = Object.freeze(cols);
-    this.#ns = makeNamespace(this.#cols);
+    this.#ns = reuseNs ?? makeNamespace(this.#cols);
+    this.c = this.#ns;
     this.#steps = Object.freeze(steps);
     this.#atMostOneRow = atMostOneRow;
     this.#proof = proof;
@@ -4528,7 +4539,8 @@ class LocalFrameImpl {
     atMostOneRow = this.#atMostOneRow,
     proof = this.#proof,
   ): LocalFrame {
-    return new LocalFrameImpl(this.#source, cols, steps, atMostOneRow, proof, this.#nowNs) as unknown as LocalFrame;
+    const nextNs = cols === this.#cols ? this.#ns : makeNamespace(cols, undefined, this.#ns);
+    return new LocalFrameImpl(this.#source, cols, steps, atMostOneRow, proof, this.#nowNs, nextNs) as unknown as LocalFrame;
   }
 
   #has(name: unknown): LocalCol {
@@ -4538,6 +4550,12 @@ class LocalFrameImpl {
       return fail("E-NAME", `There is no column ${JSON.stringify(name)}.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
     }
     return found;
+  }
+
+  /** For names that are not identifiers: `local.col("http.route")` (decision 0183). */
+  col(name: unknown): Ex {
+    const col = this.#has(name);
+    return this.c[col.info.name]!;
   }
 
   #inferRowCol(name: string, val: unknown, allowStringName = false, what = `The column ${name}`): readonly [Node, LocalCol] {
@@ -4691,7 +4709,7 @@ class LocalFrameImpl {
   }
 
   drop(...names: readonly unknown[]): LocalFrame {
-    if (names.length === 0) fail("E-TYPE", "drop() needs at least one column name.");
+    if (names.length === 0) return this as unknown as LocalFrame;
     const dropped = new Set<string>();
     for (const raw of names) {
       if (typeof raw !== "string") fail("E-TYPE", `drop() takes column names, not ${typeof raw}.`);
@@ -5234,7 +5252,7 @@ class LocalFrameImpl {
       : build;
     if (isEx(raw) || Array.isArray(raw)) fail("E-TYPE", "agg() takes a record or a function returning a record of aggregates.");
     const entries = plainEntries(raw, "agg");
-    if (entries.length === 0) fail("E-TYPE", "agg() needs at least one aggregate column.");
+    if (entries.length === 0 && keys.length === 0) fail("E-TYPE", "agg() needs at least one aggregate column.");
 
     const seen = new Set<string>(keys.map(([n]) => n));
     const measures: (readonly [string, Node, ResultColumn])[] = [];
@@ -5285,9 +5303,13 @@ class LocalFrameImpl {
 
   #applyJoin(rightArg: unknown, options: unknown, forcedHow?: LocalJoinHow): LocalFrame {
     const rightFrame = rightArg instanceof LocalFrameImpl ? rightArg : (toLocal(rightArg as Table) as unknown as LocalFrameImpl);
-    const opts = forcedHow
+    const opts = forcedHow === "left"
       ? given(options, "leftJoin", "on", "where", "nullsEqual", "suffix")
-      : given(options, "join", "on", "where", "how", "nullsEqual", "suffix");
+      : forcedHow === "semi"
+        ? given(options, "semiJoin", "on", "where", "nullsEqual")
+        : forcedHow === "anti"
+          ? given(options, "antiJoin", "on", "where", "nullsEqual")
+          : given(options, "join", "on", "where", "how", "nullsEqual", "suffix");
     const rawHow = forcedHow ?? (opts["how"] === undefined ? "inner" : opts["how"]);
     if (rawHow !== "inner" && rawHow !== "left" && rawHow !== "full" && rawHow !== "semi" && rawHow !== "anti") {
       fail("E-TYPE", `join() how must be "inner", "left", "full", "semi", or "anti", got ${JSON.stringify(rawHow)}.`);
@@ -5390,18 +5412,24 @@ class LocalFrameImpl {
       leftOutCols: Object.freeze(leftOutCols),
       rightKeep: Object.freeze(rightKeep),
     });
+    const filtering = how === "semi" || how === "anti";
     const joinDomainProofs =
-      how === "semi" || how === "anti"
-        ? this.#proof.domainProofs
-        : how === "full"
-          ? new Map<string, ColumnDomainProof>()
-          : this.#proof.domainProofs;
+      how === "full"
+        ? new Map<string, ColumnDomainProof>()
+        : this.#proof.domainProofs;
+    const laws = rightFrame._proof.laws.length
+      ? Object.freeze([...this.#proof.laws, ...rightFrame._proof.laws])
+      : this.#proof.laws;
+    const entries = rightFrame._proof.entries.length
+      ? Object.freeze([...this.#proof.entries, ...rightFrame._proof.entries])
+      : this.#proof.entries;
     const joinProof: LocalProof = {
-      ...this.#proof,
-      unique: how === "semi" || how === "anti" ? this.#proof.unique : Object.freeze([]),
+      unique: filtering ? this.#proof.unique : Object.freeze([]),
       domainProofs: joinDomainProofs,
+      laws,
+      entries,
     };
-    return this.#derive(nextCols, [...this.#steps, step], how === "semi" || how === "anti" ? this.#atMostOneRow : false, joinProof);
+    return this.#derive(filtering ? this.#cols : nextCols, [...this.#steps, step], filtering ? this.#atMostOneRow : false, joinProof);
   }
 
   join(right: unknown, options: unknown): LocalFrame {
@@ -5410,6 +5438,14 @@ class LocalFrameImpl {
 
   leftJoin(right: unknown, options: unknown): LocalFrame {
     return this.#applyJoin(right, options, "left");
+  }
+
+  semiJoin(right: unknown, options: unknown): LocalFrame {
+    return this.#applyJoin(right, options, "semi");
+  }
+
+  antiJoin(right: unknown, options: unknown): LocalFrame {
+    return this.#applyJoin(right, options, "anti");
   }
 
   asofJoin(rightArg: unknown, options: unknown): LocalFrame {
@@ -5602,7 +5638,15 @@ class LocalFrameImpl {
       rightKeep: Object.freeze(rightKeep),
       statusCol,
     });
-    return this.#derive(nextCols, [...this.#steps, step]);
+    const asofProof: LocalProof =
+      rightFrame._proof.laws.length || rightFrame._proof.entries.length
+        ? {
+            ...this.#proof,
+            laws: rightFrame._proof.laws.length ? Object.freeze([...this.#proof.laws, ...rightFrame._proof.laws]) : this.#proof.laws,
+            entries: rightFrame._proof.entries.length ? Object.freeze([...this.#proof.entries, ...rightFrame._proof.entries]) : this.#proof.entries,
+          }
+        : this.#proof;
+    return this.#derive(nextCols, [...this.#steps, step], this.#atMostOneRow, asofProof);
   }
 
   union(...others: readonly unknown[]): LocalFrame {
@@ -5630,11 +5674,17 @@ class LocalFrameImpl {
       }
       if (merged) unionDomains.set(col, merged);
     }
+    const allLaws = frames.some((f) => f._proof.laws.length)
+      ? Object.freeze([...this.#proof.laws, ...frames.flatMap((f) => f._proof.laws)])
+      : this.#proof.laws;
+    const allEntries = frames.some((f) => f._proof.entries.length)
+      ? Object.freeze([...this.#proof.entries, ...frames.flatMap((f) => f._proof.entries)])
+      : this.#proof.entries;
     const unionProof: LocalProof = {
       unique: Object.freeze([]),
       domainProofs: unionDomains,
-      laws: this.#proof.laws,
-      entries: this.#proof.entries,
+      laws: allLaws,
+      entries: allEntries,
     };
     return this.#derive(this.#cols, [...this.#steps, { kind: "union", others: Object.freeze(frames) }], false, unionProof);
   }
@@ -5680,11 +5730,17 @@ class LocalFrameImpl {
       }
       if (merged) unionDomains.set(col, merged);
     }
+    const allLaws = frames.some((f) => f._proof.laws.length)
+      ? Object.freeze([...this.#proof.laws, ...frames.flatMap((f) => f._proof.laws)])
+      : this.#proof.laws;
+    const allEntries = frames.some((f) => f._proof.entries.length)
+      ? Object.freeze([...this.#proof.entries, ...frames.flatMap((f) => f._proof.entries)])
+      : this.#proof.entries;
     const unionProof: LocalProof = {
       unique: Object.freeze([]),
       domainProofs: unionDomains,
-      laws: this.#proof.laws,
-      entries: this.#proof.entries,
+      laws: allLaws,
+      entries: allEntries,
     };
     return this.#derive(
       outCols,
@@ -5901,7 +5957,7 @@ class LocalFrameImpl {
       const nextProof: LocalProof = {
         ...this.#proof,
         unique,
-        laws: Object.freeze([...this.#proof.laws, Object.freeze({ law, verdict: "proved" as const, verb })]),
+        laws: Object.freeze([...this.#proof.laws, Object.freeze({ law, verdict: "proved" as const })]),
       };
       return this.#derive(this.#cols, this.#steps, this.#atMostOneRow, nextProof);
     }
@@ -5915,7 +5971,7 @@ class LocalFrameImpl {
       const nextProof: LocalProof = {
         ...this.#proof,
         unique,
-        laws: Object.freeze([...this.#proof.laws, Object.freeze({ law, verdict: "assumed" as const, verb })]),
+        laws: Object.freeze([...this.#proof.laws, Object.freeze({ law, verdict: "assumed" as const })]),
         entries: Object.freeze([...this.#proof.entries, Object.freeze({ verdict: "assumed" as const, source: "law" as const, what: text, verb })]),
       };
       return this.#derive(this.#cols, this.#steps, this.#atMostOneRow, nextProof);
@@ -5924,7 +5980,7 @@ class LocalFrameImpl {
     const nextProof: LocalProof = {
       ...this.#proof,
       unique,
-      laws: Object.freeze([...this.#proof.laws, Object.freeze({ law, verdict: "checked" as const, pending: true, verb })]),
+      laws: Object.freeze([...this.#proof.laws, Object.freeze({ law, verdict: "checked" as const, pending: true })]),
     };
     return this.#derive(this.#cols, [...this.#steps, { kind: "expect", laws: Object.freeze([law]) }], this.#atMostOneRow, nextProof);
   }
@@ -6100,6 +6156,14 @@ class LocalFrameImpl {
     return Object.freeze(profile);
   }
 
+  ledger(): Ledger {
+    if (!this.#proof.laws.length && !this.#proof.entries.length) return EMPTY_LEDGER;
+    return Object.freeze({
+      laws: this.#proof.laws,
+      entries: this.#proof.entries,
+    });
+  }
+
   #resolvedLedger(): Ledger {
     if (!this.#proof.laws.length && !this.#proof.entries.length) return EMPTY_LEDGER;
     return Object.freeze({
@@ -6110,14 +6174,22 @@ class LocalFrameImpl {
     });
   }
 
+  #nowOption(options: unknown, what: string): bigint | undefined {
+    if (options === undefined) return undefined;
+    const opts = given(options, what, "now");
+    return opts["now"] === undefined ? undefined : parseNowOption(opts["now"], what);
+  }
+
   collect(options?: unknown): Table {
-    let nowNs: bigint | undefined;
-    if (options !== undefined) {
-      const opts = given(options, "collect", "now");
-      if (opts["now"] !== undefined) nowNs = parseNowOption(opts["now"], "collect");
-    }
+    const nowNs = this.#nowOption(options, "collect");
     const data = this._run(nowNs);
     return buildTable(data, this.#source.meta, this.#resolvedLedger());
+  }
+
+  toArrow(options?: unknown): Uint8Array {
+    const nowNs = this.#nowOption(options, "toArrow");
+    const data = this._run(nowNs);
+    return buildTable(data, this.#source.meta, this.#resolvedLedger()).toArrow();
   }
 
   #head(limit: number, nowNs: bigint | undefined): Table {
@@ -6134,47 +6206,49 @@ class LocalFrameImpl {
 
   head(n?: number, options?: unknown): Table {
     const limit = n === undefined ? 10 : natural(n, "head() count", 0);
-    let nowNs: bigint | undefined;
-    if (options !== undefined) {
-      const opts = given(options, "head", "now");
-      if (opts["now"] !== undefined) nowNs = parseNowOption(opts["now"], "head");
-    }
+    const nowNs = this.#nowOption(options, "head");
     return this.#head(limit, nowNs);
   }
 
   show(n?: number, options?: unknown): Table {
     const limit = n === undefined ? 20 : natural(n, "show() count", 0);
-    let nowNs: bigint | undefined;
-    if (options !== undefined) {
-      const opts = given(options, "show", "now");
-      if (opts["now"] !== undefined) nowNs = parseNowOption(opts["now"], "show");
-    }
+    const nowNs = this.#nowOption(options, "show");
     const tbl = this.#head(limit, nowNs);
     console.log(formatTablePreview(tbl as never, { maxRows: tbl.numRows }));
     return tbl;
   }
 
-  one(): Record<string, unknown> {
-    const data = this._run();
+  one(options?: unknown): Record<string, unknown> {
+    const nowNs = this.#nowOption(options, "one");
+    const data = this._run(nowNs);
     if (data.numRows === 0) fail("E-LAW", "one() expected exactly 1 row, got 0 rows.");
     if (data.numRows > 1) fail("E-LAW", `one() expected 1 row, got ${data.numRows} rows.`);
     return buildTable(data, this.#source.meta, this.#resolvedLedger()).toObjects()[0]!;
   }
 
-  maybeOne(): Record<string, unknown> | undefined {
-    const data = this._run();
+  maybeOne(options?: unknown): Record<string, unknown> | undefined {
+    const nowNs = this.#nowOption(options, "maybeOne");
+    const data = this._run(nowNs);
     if (data.numRows === 0) return undefined;
     if (data.numRows > 1) fail("E-LAW", `maybeOne() expected at most 1 row, got ${data.numRows} rows.`);
     return buildTable(data, this.#source.meta, this.#resolvedLedger()).toObjects()[0]!;
   }
 
-  scalar(column?: unknown, options?: { readonly strict?: boolean }): unknown {
+  scalar(column?: unknown, options?: unknown): unknown {
     if (column !== undefined && typeof column !== "string") {
       fail("E-TYPE", `scalar() takes a column name string, not ${typeof column}.`);
     }
-    const strictMode = options?.strict;
-    if (strictMode !== undefined && typeof strictMode !== "boolean") {
-      fail("E-TYPE", `scalar() strict option must be a boolean, not ${typeof strictMode}.`);
+    let strictMode: boolean | undefined;
+    let nowNs: bigint | undefined;
+    if (options !== undefined) {
+      const opts = given(options, "scalar", "strict", "now");
+      if (opts["strict"] !== undefined) {
+        if (typeof opts["strict"] !== "boolean") {
+          fail("E-TYPE", `scalar() strict option must be a boolean, not ${typeof opts["strict"]}.`);
+        }
+        strictMode = opts["strict"];
+      }
+      if (opts["now"] !== undefined) nowNs = parseNowOption(opts["now"], "scalar");
     }
     if (this.cols.length > 0) {
       if (column === undefined && this.cols.length !== 1) {
@@ -6186,7 +6260,7 @@ class LocalFrameImpl {
         });
       }
     }
-    const t = this.head(strictMode ? 2 : 1);
+    const t = this.#head(strictMode ? 2 : 1, nowNs);
     if (column === undefined && t.columns.length !== 1) {
       fail("E-TYPE", `scalar() requires a single-column result or an explicit column name (result has ${t.columns.length} columns).`);
     }
@@ -6257,6 +6331,7 @@ function sealLocalPrototypes(): void {
   strict(LocalResampledImpl.prototype, { agg: 1 });
   Object.freeze(LocalResampledImpl.prototype);
   strict(LocalFrameImpl.prototype, {
+    col: 1,
     dropMatching: 1,
     rename: 1,
     renameWith: 2,
@@ -6271,14 +6346,16 @@ function sealLocalPrototypes(): void {
     limitBy: "2 by offset",
     head: "2 now",
     show: "2 now",
-    one: 0,
-    maybeOne: 0,
-    scalar: "2 strict",
+    one: "1 now",
+    maybeOne: "1 now",
+    scalar: "2 strict now",
     groupBy: "2 dropNull",
     agg: 1,
     resample: "2 on by tz label fill",
     join: "2 on where how nullsEqual suffix",
     leftJoin: "2 on where nullsEqual suffix",
+    semiJoin: "2 on where nullsEqual",
+    antiJoin: "2 on where nullsEqual",
     asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix",
     dedup: 1,
     latestBy: "1 key orderBy",
@@ -6288,22 +6365,26 @@ function sealLocalPrototypes(): void {
     untyped: 0,
     typed: 0,
     info: 0,
+    ledger: 0,
     describe: "1 columns top now",
     collect: "1 now",
+    toArrow: "1 now",
   });
   Object.freeze(LocalFrameImpl.prototype);
   localPrototypesSealed = true;
 }
 
 /**
- * Wrap a fetched `Table` in a `LocalFrame` for in-memory `filter`, `select` (names, rename records,
- * computed expressions), `drop`, `rename`, `assign`, `explode`, `distinct`, `distinctValues`,
- * `valueCounts`, `nanToNull`, `last`, `sortBy`, `limit`, `limitBy`, `head`, `show`, `union`,
- * `latestBy`, `pipe`, `tap`, `untyped`, `typed`, `info`, `describe`, `expect`, `agg`,
+ * Wrap a fetched `Table` in a `LocalFrame` for in-memory `.c`/`.col()`, `filter`, `qualify`,
+ * `select` (names, rename records, computed expressions), `drop`, `dropMatching`, `rename`,
+ * `renameWith`, `assign`, `explode`, `distinct`, `distinctValues`, `valueCounts`, `nanToNull`,
+ * `last`, `sortBy`, `limit`, `limitBy`, `dedup`, `head`, `show`, `one`, `maybeOne`, `scalar`,
+ * `toArrow`, `union`, `unionByName`, `latestBy`, `pipe`, `tap`, `untyped`, `typed`, `info`,
+ * `ledger`, `describe`, `expect` (`unique`/`notNull`/`between`/`in`/`matches`), `agg`,
  * `groupBy().agg()` (computed keys & `{ dropNull }`), `resample().agg()`, `.over()`/`shift()`/`.cum()`/`.roll()`,
- * `ewm()`, built-ins, `map.at()`, `relativeTime` (`ago()`/`now()` with explicit `{ now }`),
- * `join`/`leftJoin` (`inner`, `left`, `full`, `semi`, `anti`, `where`), and `asofJoin`
- * (§5.7, decisions 0118, 0122, 0129, 0133, 0151, 0159, 0172).
+ * `ewm()`, all 96 core built-ins, `map.at()`, `relativeTime` (`ago()`/`now()` with explicit `{ now }`),
+ * `join`/`leftJoin`/`semiJoin`/`antiJoin` (`inner`, `left`, `full`, `semi`, `anti`, `where`), and `asofJoin`
+ * (§5.7, decisions 0118, 0122, 0129, 0133, 0151, 0159, 0172, 0178, 0179, 0183).
  */
 export function toLocal<S extends Schema>(table: Table<S>, options?: LocalFrameOptions): LocalFrame<S> {
   sealLocalPrototypes();

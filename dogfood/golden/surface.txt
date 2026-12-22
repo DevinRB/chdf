@@ -458,6 +458,8 @@ built     exact.wavg
 built     exact.var
 built     exact.std
 built     exact.cov
+built     LocalFrame.c
+built     LocalFrame.col
 built     LocalFrame.filter
 built     LocalFrame.qualify
 built     LocalFrame.select
@@ -482,6 +484,8 @@ built     LocalFrame.agg
 built     LocalFrame.resample
 built     LocalFrame.join
 built     LocalFrame.leftJoin
+built     LocalFrame.semiJoin
+built     LocalFrame.antiJoin
 built     LocalFrame.asofJoin
 built     LocalFrame.union
 built     LocalFrame.unionByName
@@ -493,11 +497,13 @@ built     LocalFrame.tap
 built     LocalFrame.untyped
 built     LocalFrame.typed
 built     LocalFrame.info
+built     LocalFrame.ledger
 built     LocalFrame.describe
 built     LocalFrame.one
 built     LocalFrame.maybeOne
 built     LocalFrame.scalar
 built     LocalFrame.collect
+built     LocalFrame.toArrow
 built     SemanticTable.database
 built     SemanticTable.table
 built     SemanticTable.frame
