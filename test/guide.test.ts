@@ -35,7 +35,7 @@ const under = (heading: string): string[] => {
  * Tracks both the standalone `chdf/guide` bundle and its incremental cost when imported alongside core `chdf`.
  * Re-measure with `npm run guide -- --size` when intentional DSL growth exceeds TOLERANCE.
  */
-const MEASURED = { chars: 83_439, gzip: 26_778, entry: 36_429, besideCore: 36_241 };
+const MEASURED = { chars: 92_172, gzip: 28_864, entry: 39_523, besideCore: 39_193 };
 const TOLERANCE = 0.1;
 
 test("§3.2: guide() documents every verb in verbs.json with schema, order, explanation, and role effects", () => {
@@ -516,4 +516,91 @@ test("§3.2, #439 (H4) [fixture]: help() returns unloaded-pack guidance for pack
   assert.match(help("createSealedHandler"), /authorize\(\)/);
   assert.match(help("createSealedHandler"), /maxBodyBytes/);
 });
+
+test("L10 [fixture]: (decision 0100, 0181, #568) docs.json removes phantom defineModel, fixes summarize/fromRequest examples, documents missing terminals & helpers, and searchDocs/help hint on unloaded pack namespaces", async () => {
+  setPackDocs(Object.freeze({}));
+  const docsFile = file<DocsFile>("docs.json");
+  const sigs = file<SignaturesFile>("signatures.json");
+
+  // 1. Phantom defineModel removed
+  assert.equal("defineModel" in docsFile.helpers, false, "phantom defineModel must not be in docs.json");
+  assert.equal(lookupDoc("defineModel").length, 0);
+
+  // 2. Fixed summarize & fromRequest examples
+  assert.equal(
+    docsFile.helpers["summarize"]!.example,
+    'housing.db.default.uk_price_paid.summarize({ by: ["saleYear"], measures: ["sales", "avgPrice"] })',
+  );
+  assert.equal(
+    docsFile.helpers["fromRequest"]!.example,
+    'fromRequest(housing, { from: "default.uk_price_paid", by: ["type"], measures: ["sales"] }, policy)',
+  );
+
+  // 3. Missing terminals one & maybeOne documented in signatures.json & docs.json
+  for (const name of ["one", "maybeOne"] as const) {
+    assert.ok(name in sigs.terminals, `signatures.json missing terminal ${name}`);
+    assert.ok(name in docsFile.terminals, `docs.json missing terminal ${name}`);
+    const hits = lookupDoc(name);
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0]!.category, "terminal");
+    assert.ok(help(name).includes(`${name} (terminal)`));
+  }
+
+  // 4. Missing helpers documented in docs.json
+  const addedHelpers = [
+    "toMarkdown",
+    "toSerializableRows",
+    "toJsonSchema",
+    "r2",
+    "s3Tables",
+    "icebergS3",
+    "catalogTable",
+    "frameFromSource",
+    "createChdbTransport",
+    "sealedTypesOf",
+  ] as const;
+  for (const name of addedHelpers) {
+    assert.ok(name in docsFile.helpers, `docs.json missing helper ${name}`);
+    const hits = lookupDoc(name);
+    assert.equal(hits.length, 1, `expected lookupDoc(${name}) hit`);
+    assert.equal(hits[0]!.category, "helper");
+    assert.ok(help(name).includes(`${name} (helper)`));
+  }
+
+  // 5. searchDocs() & help() return unloaded-pack hints when pack docs are not loaded
+  for (const [query, ns] of [
+    ["qf", "qf"],
+    ["qf.bsGreeks", "qf"],
+    ["macro", "macro"],
+    ["macro.vintageAsOf", "macro"],
+    ["futures", "futures"],
+    ["futures.crackSpread", "futures"],
+    ["otel", "otel"],
+    ["otel.redMetrics", "otel"],
+    ["analytics.funnel", "analytics"],
+    ["genai", "genai"],
+    ["genai.tokenUsage", "genai"],
+    ["ops.partHealth", "ops"],
+    ["qf greeks", "qf"],
+  ] as const) {
+    const hits = searchDocs(query);
+    assert.equal(hits.length, 1, `expected unloaded-pack hint from searchDocs(${JSON.stringify(query)})`);
+    assert.equal(hits[0]!.name, `${ns}.*`);
+    assert.equal(hits[0]!.category, "pack");
+    assert.match(hits[0]!.summary, /@chdf\/chdf\/guide\/packs/);
+    assert.match(help(query), /@chdf\/chdf\/guide\/packs/);
+  }
+  assert.deepEqual(searchDocs("zzz_nonexistent_xyz"), []);
+
+  // When pack docs ARE loaded, searchDocs returns real matches and [] for unknown pack names.
+  const packGuideMod = await import("../src/guide-packs.ts");
+  packGuideMod.registerPackDocs();
+  try {
+    assert.ok(searchDocs("qf.bsGreeks").some((d) => d.name === "qf.bsGreeks"));
+    assert.deepEqual(searchDocs("qf.zzz_nonexistent_xyz"), []);
+  } finally {
+    setPackDocs(Object.freeze({}));
+  }
+});
+
 

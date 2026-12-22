@@ -357,6 +357,14 @@
       "summary": "Fetch up to `n` rows, print an aligned ASCII table to the console, and return the `Table`.",
       "example": "await frame.show(10)"
     },
+    "one": {
+      "summary": "Execute the query and return its single row object; throws `E-LAW` if the result has 0 or more than 1 row.",
+      "example": "await frame.filter((r) => r.id.eq(42)).one()"
+    },
+    "maybeOne": {
+      "summary": "Execute the query and return its single row object, or nothing if empty; throws `E-LAW` if more than 1 row.",
+      "example": "await frame.filter((r) => r.id.eq(42)).maybeOne()"
+    },
     "scalar": {
       "summary": "Execute a single-row, single-column query and return its typed scalar value directly.",
       "example": "await frame.agg(() => ({ n: count() })).scalar()"
@@ -1084,15 +1092,10 @@
       "signature": "createModel(source, overlay?)",
       "example": "createModel(conn, { default: { uk_price_paid: { measures: { sales: count() } } } })"
     },
-    "defineModel": {
-      "summary": "Alias for `createModel`: define a reusable semantic model over a catalog or frame map.",
-      "signature": "defineModel(source, overlay?)",
-      "example": "defineModel(conn, overlay)"
-    },
     "summarize": {
       "summary": "Query a semantic table or frame by named dimensions and measures (with optional `having`, keyset `cursor`, `totals`, and period `compare`), automatically stamping measure additivity roles.",
       "signature": "summarize(tableOrFrame, { by?, where?, having?, measures, orderBy?, limit?, cursor?, totals?, compare? })",
-      "example": "summarize(housing.default.uk_price_paid, { by: [\"saleYear\"], measures: [\"sales\", \"avgPrice\"] })"
+      "example": "housing.db.default.uk_price_paid.summarize({ by: [\"saleYear\"], measures: [\"sales\", \"avgPrice\"] })"
     },
     "rollup": {
       "summary": "Re-aggregate a summarized frame safely by measure additivity roles (summing `additive`, recomputing `ratio` as Σnum / Σden, keeping `snapshot` via `last()`, and refusing `nonAdditive`).",
@@ -1107,7 +1110,7 @@
     "fromRequest": {
       "summary": "Validate and compile a governed JSON analytical request into a safe core chdf Frame (injecting non-overridable `requiredFilters` RLS and enforcing policy caps).",
       "signature": "fromRequest(model, request, policy?)",
-      "example": "fromRequest(housing, { table: \"default.uk_price_paid\", by: [\"type\"], measures: [\"sales\"] }, policy)"
+      "example": "fromRequest(housing, { from: \"default.uk_price_paid\", by: [\"type\"], measures: [\"sales\"] }, policy)"
     },
     "semanticOverlay": {
       "summary": "Export TypeScript semantic model definitions as a portable `core-chdf-overlay/v1` JSON payload for `chdf pull --overlay`.",
@@ -1143,6 +1146,11 @@
       "summary": "Synthesize offline ClickHouse `AggregatingMergeTree` + `MATERIALIZED VIEW` DDL and L9-normalized `...Merge()` rollup read SQL from an aggregation frame (`chdf/seal`).",
       "signature": "synthesizeMv(frame, { database?, tableName?, viewName?, partitionBy?, orderBy?, catalog?, onCluster? }?)",
       "example": "const mv = synthesizeMv(frame, { database: \"rollups\", partitionBy: \"toYYYYMM(ts)\" })"
+    },
+    "sealedTypesOf": {
+      "summary": "Generate a TypeScript `.d.ts` declaration mapping sealed query aliases to parameter, row, and option contracts (`@chdf/chdf/seal`).",
+      "signature": "sealedTypesOf(manifest, typeName?, contracts?, { docs? }?)",
+      "example": "sealedTypesOf(manifest, \"SealedQueries\", \"@chdf/chdf\", { docs: true })"
     },
     "migrateManifest": {
       "summary": "Validate and migrate a legacy `0.5` or frozen `1.0` sealed manifest to canonical v1.0 shape (`@chdf/chdf/sealed`).",
@@ -1204,6 +1212,11 @@
       "signature": "connectLocal({ path?, databases?, budget?, cache?, roles? }?)",
       "example": "const ch = await connectLocal()"
     },
+    "createChdbTransport": {
+      "summary": "Create a `Transport` backed by in-process ClickHouse (`chdb`) with optional persistent path, default database, and session settings (`@chdf/chdf/chdb`).",
+      "signature": "createChdbTransport({ path?, database?, settings?, chdbModule? }?)",
+      "example": "const transport = createChdbTransport({ path: \"./analytics.chdb\" })"
+    },
     "file": {
       "summary": "Open a local Parquet, CSV, TSV, JSON/NDJSON, Arrow, ORC, or Avro file as a typed Frame via ClickHouse `file()` (`@chdf/chdf/sources`).",
       "signature": "file(conn, path, { format?, compression?, structure?, columns? }?)",
@@ -1224,6 +1237,21 @@
       "signature": "s3(conn, { url?, namedCollection?, format?, compression?, columns? })",
       "example": "const df = await s3(ch, { namedCollection: \"analytics_s3\", format: \"Parquet\" })"
     },
+    "r2": {
+      "summary": "Build an offline typed Frame (1-arg, pure L10) or open a connected Frame (2-arg async) over Cloudflare R2 objects via ClickHouse `s3()` (`@chdf/chdf/sources`).",
+      "signature": "r2(conn?, { accountId, bucket, key, jurisdiction?, auth?, namedCollection?, format?, compression?, hivePartitioning?, includeVirtualColumns?, columns? })",
+      "example": "r2({ accountId: \"acct123\", bucket: \"lake\", key: \"events/*.parquet\", auth: { kind: \"namedCollection\", name: \"r2_creds\" } })"
+    },
+    "s3Tables": {
+      "summary": "Build a pure offline typed Frame referencing an Amazon S3 Tables Iceberg table mounted via `DataLakeCatalog` (`@chdf/chdf/sources`).",
+      "signature": "s3Tables({ database, namespace, table, columns?, enableTableNamespaces? })",
+      "example": "s3Tables({ database: \"retail_s3tables\", namespace: \"sales\", table: \"orders\" })"
+    },
+    "catalogTable": {
+      "summary": "Build a pure offline typed Frame for AWS Glue, Iceberg REST, or Cloudflare R2 Data Catalog tables mounted via `DataLakeCatalog` (`@chdf/chdf/sources`).",
+      "signature": "catalogTable({ database, namespace, table, columns?, enableTableNamespaces? })",
+      "example": "catalogTable({ database: \"glue_cat\", namespace: \"analytics\", table: \"events\" })"
+    },
     "postgres": {
       "summary": "Open a federated PostgreSQL table as a typed Frame via ClickHouse `postgresql()` (`@chdf/chdf/sources`).",
       "signature": "postgres(conn, { namedCollection?, host?, database?, table?, schema?, columns? })",
@@ -1239,10 +1267,20 @@
       "signature": "iceberg(conn, { url?, namedCollection?, columns? })",
       "example": "const df = await iceberg(ch, { namedCollection: \"lake_iceberg\" })"
     },
+    "icebergS3": {
+      "summary": "Build an offline typed Frame (1-arg, pure L10) or open a connected Frame (2-arg async) over an Apache Iceberg table on S3 with partition pruning and time travel (`@chdf/chdf/sources`).",
+      "signature": "icebergS3(conn?, { url?, auth?, namedCollection?, format?, partitionPruning?, timeTravel?, columns? })",
+      "example": "icebergS3({ namedCollection: \"lake_iceberg\", timeTravel: { snapshotId: \"123456\" } })"
+    },
     "deltaLake": {
       "summary": "Open a Delta Lake table as a typed Frame via ClickHouse `deltaLake()` (`@chdf/chdf/sources`).",
       "signature": "deltaLake(conn, { url?, namedCollection?, columns? })",
       "example": "const df = await deltaLake(ch, { namedCollection: \"lake_delta\" })"
+    },
+    "frameFromSource": {
+      "summary": "Build a pure offline typed Frame (L10) from any `SourceDescriptor` without a live connection, hoisting source settings into `Compiled.settings` (`@chdf/chdf/sources`).",
+      "signature": "frameFromSource(source, { columns?, includeVirtualColumns? }?)",
+      "example": "frameFromSource(s3Expr({ namedCollection: \"lake_s3\" }), { columns: { id: t.Int64 } })"
     },
     "snapshotFromSource": {
       "summary": "Introspect an external file or federated source descriptor into a valid `CatalogSnapshot` for `typesOf()` `.d.ts` generation (`@chdf/chdf/sources`).",
@@ -1289,6 +1327,16 @@
       "signature": "toTsv(table, { header?, nullText?, lineEnding? }?)",
       "example": "toTsv(table)"
     },
+    "toMarkdown": {
+      "summary": "Format an immutable `Table` as a GitHub-Flavored Markdown table (`@chdf/chdf/io`).",
+      "signature": "toMarkdown(table, { maxRows? }?)",
+      "example": "toMarkdown(table, { maxRows: 20 })"
+    },
+    "toSerializableRows": {
+      "summary": "Convert an immutable `Table` into plain JSON-safe row objects suitable for `Response.json()` or `JSON.stringify()` (`@chdf/chdf/io`).",
+      "signature": "toSerializableRows(table, { bigintAsString? }?)",
+      "example": "Response.json(toSerializableRows(table))"
+    },
     "toJson": {
       "summary": "Serialize an immutable `Table` to a lossless JSON array string (`@chdf/chdf/io`).",
       "signature": "toJson(table, { pretty?, bigintAsString? }?)",
@@ -1298,6 +1346,11 @@
       "summary": "Serialize an immutable `Table` to lossless newline-delimited JSON (`@chdf/chdf/io`).",
       "signature": "toNdjson(table, { bigintAsString? }?)",
       "example": "toNdjson(table)"
+    },
+    "toJsonSchema": {
+      "summary": "Derive deterministic, frozen JSON Schemas (`parameters` and `row`) from a `CompiledQuery`, `SealedEntry`, `EndpointSpec`, `Frame`, `Table`, or `SemanticModel` (`@chdf/chdf/io`).",
+      "signature": "toJsonSchema(input, { draft?, bigintAsString?, additionalProperties?, policy?, table? }?)",
+      "example": "toJsonSchema(frame, { draft: \"2020-12\" })"
     },
     "ts.rollingStats": {
       "summary": "Add causal trailing rolling mean, standard deviation, min, and max columns over a time or row window.",

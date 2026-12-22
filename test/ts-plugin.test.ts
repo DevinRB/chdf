@@ -651,3 +651,141 @@ const semOrders = sem.db.shop.orders;
   }
 });
 
+test("decision 0119, 0181 (#568) [fixture]: ts-plugin handles 0.4.0 verbs, aliased/namespace expr & where tags, and preserves full multi-argument hover signatures", () => {
+  // 1. Multi-argument signatures over 180 chars are preserved intact (no mid-parameter truncation).
+  const longSig =
+    "(method) Frame.asofJoin(right: Frame, options: { readonly on?: string | readonly string[]; readonly time: string | readonly [string, string]; readonly direction?: \"backward\" | \"forward\" | \"nearest\"; readonly tolerance?: FixedDurationInput; readonly tieBreak: \"unique\" | string; }): Frame";
+  assert.ok(longSig.length > 220 && longSig.length < 400);
+  const longHover = simplifyChdfQuickInfo(longSig, "asofJoin", "");
+  assert.ok(longHover);
+  assert.equal(longHover.display, longSig, "signatures under 400 chars should not be truncated");
+  assert.ok(!longHover.display.endsWith("…"));
+
+  // Over-400-char hover truncates cleanly at a boundary rather than mid-identifier.
+  const hugeSig =
+    "(method) Frame.join(right: Frame, options: { " +
+    Array.from({ length: 20 }, (_, i) => `readonly optionName${i}: string`).join(", ") +
+    " }): Frame";
+  assert.ok(hugeSig.length > 400);
+  const hugeHover = simplifyChdfQuickInfo(hugeSig, "join", "");
+  assert.ok(hugeHover);
+  assert.ok(hugeHover.display.length <= 400 && hugeHover.display.endsWith("…"));
+  assert.ok(!/optionName\d?…$/.test(hugeHover.display), `expected boundary truncation, got: ${hugeHover.display.slice(-30)}`);
+
+  // 2. Live LanguageService: 0.4.0 verbs (qualify, unionByName, dedup, dropMatching, renameWith) + aliased & namespace expr/where tags.
+  const code = `
+import { dictGet, expr as e, sql, t, tableRef, where as w } from "./src/index.ts";
+import * as chdf from "./src/index.ts";
+
+const trades = tableRef("market", "trades", {
+  symbol: t.String,
+  price: t.Float64,
+  qty: t.UInt32,
+  tmp_flag: t.Bool,
+});
+const extra = tableRef("market", "extra", {
+  symbol: t.String,
+  price: t.Float64,
+  venue: t.String,
+});
+
+const qQualify = trades.qualify(w\`price > 10\`);
+const qQualifyBad = trades.qualify(w\`pric > 10\`);
+const qAliasExpr = trades.assign({ gross: e\`price * qty\`, aliasTypo: e\`pric + 1\` });
+const qAliasRedInWhere = trades.filter(w\`sum(price) > 10\`);
+const qNsWhere = trades.filter(chdf.where\`price > 10 and str.lower(symbol) = 'aapl'\`);
+const qNsExpr = trades.assign({ net: chdf.expr\`price * qty\`, nsTypo: chdf.expr\`pric * 2\` });
+const qNsRedInWhere = trades.filter(chdf.where\`sum(price) > 10\`);
+
+const qChain = trades
+  .renameWith({ prefix: "t_" })
+  .dedup("t_symbol")
+  .unionByName(extra)
+  .filter(chdf.where\`t_pr\`);
+const qDrop = trades.dropMatching(/^tmp_/).filter(chdf.where\`price > 10\`);
+
+const customTag = (strings: TemplateStringsArray) => strings[0] ?? "";
+const nonChdf = customTag\`not_a_column == 1\`;
+const rawSql = sql\`not_a_column == 1\`;
+const dictCall = dictGet("market.venues", "name", trades.c.symbol);
+`;
+
+  const { fileName, service } = createWrappedService(code);
+
+  // 2a. Completions work inside aliased `w`...``, aliased `e`...``, namespace `chdf.where`...``, and chained 0.4.0 verbs.
+  const qualifyCursor = code.indexOf("w`price > 10`") + "w`pr".length;
+  const qualifyComps = service.getCompletionsAtPosition(fileName, qualifyCursor, undefined);
+  assert.ok(qualifyComps?.entries.some((x) => x.name === "price"), "aliased w`...` inside .qualify() should complete active columns");
+  assert.ok(!qualifyComps?.entries.some((x) => x.name === "sum"), "aliased w`...` must not suggest reductions");
+
+  const aliasExprCursor = code.indexOf("e`price * qty`") + "e`pr".length;
+  const aliasExprComps = service.getCompletionsAtPosition(fileName, aliasExprCursor, undefined);
+  assert.ok(aliasExprComps?.entries.some((x) => x.name === "price") && aliasExprComps?.entries.some((x) => x.name === "sum"), "aliased e`...` should complete columns and reductions");
+
+  const nsWhereCursor = code.indexOf("chdf.where`price > 10") + "chdf.where`pr".length;
+  const nsWhereComps = service.getCompletionsAtPosition(fileName, nsWhereCursor, undefined);
+  assert.ok(nsWhereComps?.entries.some((x) => x.name === "price") && !nsWhereComps?.entries.some((x) => x.name === "sum"), "namespace chdf.where`...` should complete columns without reductions");
+
+  const chainCursor = code.indexOf("chdf.where`t_pr`") + "chdf.where`t_pr".length;
+  const chainComps = service.getCompletionsAtPosition(fileName, chainCursor, undefined);
+  const chainNames = new Set((chainComps?.entries ?? []).map((x) => x.name));
+  assert.ok(chainNames.has("t_price") && chainNames.has("venue"), "renameWith -> dedup -> unionByName chain should expose merged columns");
+
+  // 2b. Hover docs work inside aliased and namespace tags.
+  const aliasHoverPos = code.indexOf("e`price * qty`") + "e`".length + 2;
+  const aliasHover = service.getQuickInfoAtPosition(fileName, aliasHoverPos);
+  assert.equal((aliasHover?.displayParts ?? []).map((p) => p.text).join(""), "(column) price: Float64");
+
+  const nsBuiltinPos = code.indexOf("chdf.where`price > 10 and str.lower") + "chdf.where`price > 10 and str.".length + 2;
+  const nsBuiltinHover = service.getQuickInfoAtPosition(fileName, nsBuiltinPos);
+  assert.match((nsBuiltinHover?.documentation ?? []).map((p) => p.text).join(""), /lowercase/i);
+
+  // Live hover on multi-argument dictGet preserves full signature (previously truncated at 180 chars).
+  const dictPos = code.lastIndexOf("dictGet(") + 2;
+  const dictHover = service.getQuickInfoAtPosition(fileName, dictPos);
+  const dictDisp = (dictHover?.displayParts ?? []).map((p) => p.text).join("");
+  assert.ok(dictDisp.length > 180, `expected full dictGet signature > 180 chars, got (${dictDisp.length}): ${dictDisp}`);
+  assert.ok(!dictDisp.endsWith("…"), `dictGet hover should not be truncated: ${dictDisp}`);
+
+  // 2c. Diagnostics fire on aliased & namespace tags (and NOT on customTag or sql`...`).
+  const chdfDiags = service.getSemanticDiagnostics(fileName).filter((d) => d.source === "chdf");
+  const posOf = (needle: string) => code.indexOf(needle);
+
+  assert.ok(chdfDiags.some((d) => d.code === CHDF_DIAG_FORMULA_UNKNOWN_COLUMN && d.start === posOf("w`pric > 10`") + 2), "unknown column inside .qualify(w`...`)");
+  assert.ok(chdfDiags.some((d) => d.code === CHDF_DIAG_FORMULA_UNKNOWN_COLUMN && d.start === posOf("e`pric + 1`") + 2), "unknown column inside aliased e`...`");
+  assert.ok(chdfDiags.some((d) => d.code === CHDF_DIAG_FORMULA_UNKNOWN_COLUMN && d.start === posOf("chdf.expr`pric * 2`") + "chdf.expr`".length), "unknown column inside namespace chdf.expr`...`");
+
+  const aliasRedDiag = chdfDiags.find((d) => d.code === CHDF_DIAG_FORMULA_REDUCTION_IN_WHERE && d.start === posOf("w`sum(price) > 10`") + 2);
+  assert.ok(aliasRedDiag, "reduction-in-where diagnostic for aliased w`...`");
+  // Aliased `w` must not emit a corrupt 5-char replacement over `w` + template chars.
+  const aliasFixes = service.getCodeFixesAtPosition(fileName, aliasRedDiag.start!, aliasRedDiag.start! + aliasRedDiag.length!, [CHDF_DIAG_FORMULA_REDUCTION_IN_WHERE], {}, {});
+  assert.equal(aliasFixes.filter((f) => f.fixName.startsWith("chdf-")).length, 0, "aliased w`...` should not emit broken where->expr span replacement");
+
+  const nsRedDiag = chdfDiags.find((d) => d.code === CHDF_DIAG_FORMULA_REDUCTION_IN_WHERE && d.start === posOf("chdf.where`sum(price) > 10`") + "chdf.where`".length);
+  assert.ok(nsRedDiag, "reduction-in-where diagnostic for namespace chdf.where`...`");
+  const nsFixes = service.getCodeFixesAtPosition(fileName, nsRedDiag.start!, nsRedDiag.start! + nsRedDiag.length!, [CHDF_DIAG_FORMULA_REDUCTION_IN_WHERE], {}, {});
+  const nsFix = nsFixes.find((f) => f.fixName.startsWith("chdf-"));
+  assert.ok(nsFix, "namespace chdf.where`...` should offer where->expr quick fix");
+  const nsChange = nsFix.changes[0]!.textChanges[0]!;
+  assert.equal(code.slice(nsChange.span.start, nsChange.span.start + nsChange.span.length), "where", "quick fix must target only the .where property name");
+  assert.equal(nsChange.newText, "expr");
+
+  // Non-chdf customTag and sql`...` produce zero chdf formula diagnostics.
+  const nonChdfStart = posOf("const nonChdf");
+  assert.ok(!chdfDiags.some((d) => (d.start ?? 0) >= nonChdfStart), "customTag and sql`...` must not trigger chdf formula diagnostics");
+
+  // 2d. Semantic tokens are emitted inside aliased and namespace tags.
+  const sem = service.getEncodedSemanticClassifications(fileName, { start: 0, length: code.length }, ts.SemanticClassificationFormat.TwentyTwenty);
+  const hasToken = (idx: number, len: number): boolean => {
+    for (let i = 0; i < sem.spans.length; i += 3) {
+      if (sem.spans[i] === idx && sem.spans[i + 1] === len) return true;
+    }
+    return false;
+  };
+  assert.ok(hasToken(posOf("w`price > 10`") + 2, "price".length), "semantic token in aliased w`...`");
+  assert.ok(hasToken(posOf("e`price * qty`") + 2, "price".length), "semantic token in aliased e`...`");
+  assert.ok(hasToken(posOf("chdf.expr`price * qty`") + "chdf.expr`".length, "price".length), "semantic token in namespace chdf.expr`...`");
+  assert.ok(hasToken(posOf("chdf.where`price > 10") + "chdf.where`".length, "price".length), "semantic token in namespace chdf.where`...`");
+});
+
+
