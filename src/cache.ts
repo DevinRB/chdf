@@ -56,8 +56,10 @@ export function identityOfAuth(auth: Auth | undefined, explicit?: string): strin
   if (explicit !== undefined) return explicit;
   if (!auth) return "anonymous";
   if ("basic" in auth) return `basic:${auth.basic.user}`;
+  if ("user" in auth) return `basic:${auth.user}`;
   if ("headers" in auth) return `headers:${auth.headers.user}`;
   if ("token" in auth) {
+    if (typeof auth.token === "string") return `token:${hash128(new TextEncoder().encode(auth.token))}`;
     let id = tokenIds.get(auth.token);
     if (id === undefined) tokenIds.set(auth.token, (id = ephemeralTokenNonce()));
     return `token:${id}`;

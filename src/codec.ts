@@ -2,7 +2,7 @@
 // to register ArrowStream automatically; `chdf/sealed` stays Arrow-free by default and
 // uses RowBinaryWithNamesAndTypes unless the app opts into `chdf/arrow`.
 
-import type { ResultColumn, ResultMeta, Table } from "../spec/contracts.ts";
+import type { LocalFrame, LocalFrameOptions, ResultColumn, ResultMeta, Schema, Table } from "../spec/contracts.ts";
 
 export interface ArrowBatchDecoder {
   push(chunk: Uint8Array): readonly Table[];
@@ -31,4 +31,16 @@ export function registerArrowCodec(codec: ArrowCodec): void {
 
 export function getArrowCodec(): ArrowCodec | undefined {
   return arrowCodec;
+}
+
+export type ToLocalFactory = <S extends Schema>(table: Table<S>, options?: LocalFrameOptions) => LocalFrame<S>;
+
+let toLocalFactory: ToLocalFactory | undefined;
+
+export function registerToLocal(factory: ToLocalFactory): void {
+  toLocalFactory = factory;
+}
+
+export function getToLocal(): ToLocalFactory | undefined {
+  return toLocalFactory;
 }

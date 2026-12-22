@@ -534,7 +534,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
   const probeSessionSettings = probeSessionEntries.length > 0 ? Object.freeze(Object.fromEntries(probeSessionEntries)) : undefined;
   const probeSql = probeSettingNames.length > 0 ? buildProbeSql(probeSettingNames) : buildProbeSql();
   const doFetch = options.fetch ?? ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init));
-  const isTokenAuth = Boolean(options.auth && "token" in options.auth);
+  const isTokenAuth = Boolean(options.auth && "token" in options.auth && typeof options.auth.token === "function");
   let probedCaps: Capabilities | undefined;
   const killedIds = new Set<string>();
   const sessionTails = new Map<string, Promise<void>>();

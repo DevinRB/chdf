@@ -20,6 +20,7 @@ import {
   catalog,
   coalesce,
   connect,
+  connectFromEnv,
   count,
   createModel,
   createSealedClient,
@@ -3079,6 +3080,52 @@ const lf572One = lpBase.one({ now: "2026-01-10T00:00:00Z" });
 const lf572MaybeOne = lpBase.maybeOne({ now: "2026-01-10T00:00:00Z" });
 const lf572ScalarNow: bigint | null = lpBase.scalar("id", { strict: true, now: "2026-01-10T00:00:00Z" });
 
+// ---- Issue #575 / decision 0186: asyncDispose, inline params, connect/Auth/connectFromEnv, exists/count, Table accessors & toLocal, CatalogSnapshotInput, inline typing ----
+const dx575Exists: Promise<boolean> = trades.exists({ params: { sym: "AAPL" } });
+const dx575Count: Promise<bigint> = trades.count({ params: { sym: "AAPL" } });
+const dx575SqlParams = trades.sql({ params: { sym: "AAPL" } });
+const dx575LfExists: boolean = lpBase.exists({ now: "2026-01-10T00:00:00Z" });
+const dx575LfCount: bigint = lpBase.count({ now: "2026-01-10T00:00:00Z" });
+const dx575Empty: boolean = localParityTbl.isEmpty;
+const dx575At = localParityTbl.at(-1);
+const dx575First = localParityTbl.first();
+const dx575Last = localParityTbl.last();
+const dx575One = localParityTbl.one();
+const dx575MaybeOne = localParityTbl.maybeOne();
+const dx575Mapped: string[] = localParityTbl.map((r, i) => `${i}:${r.sym}`);
+const dx575Filtered = localParityTbl.filter((r) => r.sym === "AAPL");
+const dx575Local: LocalFrame<{
+  readonly id: ColType<TInt<64, true>, false>;
+  readonly sym: ColType<TStr, false>;
+  readonly px: ColType<TFloat, true>;
+  readonly ts: ColType<TTime, false>;
+}> = localParityTbl.toLocal({ now: "2026-01-10T00:00:00Z" });
+const dx575TableUpcast: Table<Schema> = localParityTbl;
+const dx575AnyTableUpcast: AnyTable = localParityTbl;
+const dx575ConnShort = connect("https://ch.example", { auth: { user: "u", password: "p" } });
+const dx575ConnStaticTok = connect("https://ch.example", { auth: { token: "static-jwt" } });
+const dx575ConnEnv = connectFromEnv({ database: "analytics" });
+const dx575ConnDispose: Promise<void> = c536Conn[Symbol.asyncDispose]();
+const dx575SealedDispose: Promise<void> = (null as unknown as SealedClient)[Symbol.asyncDispose]();
+const dx575JsonSnap = {
+  snapshotVersion: "0.5",
+  serverVersion: "26.8.1",
+  pulledAt: "2026-01-01T00:00:00Z",
+  catalogVersion: "abc",
+  tables: [],
+  dictionaries: [],
+};
+const dx575CatFromJson = catalog(dx575JsonSnap);
+const dx575ConnFromJson = connect("https://ch.example", { snapshot: dx575JsonSnap });
+const dx575InlineTyped = c536Conn.inline(
+  [{ id: 1, sym: "AAPL", note: null }, { id: 2, sym: "MSFT" }],
+  { id: t.Int32, sym: t.String, note: t.Nullable(t.String) },
+);
+const dx575InlineInferred = c536Conn.inline([{ sym: "AAPL", ok: true, id: 1n }]);
+assert<Equal<typeof dx575InlineInferred extends Frame<infer S> ? keyof S : never, "sym" | "ok" | "id">>();
+// @ts-expect-error Connection.inline rejects wrong cell value type for declared column spec
+c536Conn.inline([{ id: "not-a-number", sym: "AAPL" }], { id: t.Int32, sym: t.String });
+
 export {
   c536Stats,
   c536InvCount,
@@ -3116,4 +3163,29 @@ export {
   lf572One,
   lf572MaybeOne,
   lf572ScalarNow,
+  dx575Exists,
+  dx575Count,
+  dx575SqlParams,
+  dx575LfExists,
+  dx575LfCount,
+  dx575Empty,
+  dx575At,
+  dx575First,
+  dx575Last,
+  dx575One,
+  dx575MaybeOne,
+  dx575Mapped,
+  dx575Filtered,
+  dx575Local,
+  dx575TableUpcast,
+  dx575AnyTableUpcast,
+  dx575ConnShort,
+  dx575ConnStaticTok,
+  dx575ConnEnv,
+  dx575ConnDispose,
+  dx575SealedDispose,
+  dx575CatFromJson,
+  dx575ConnFromJson,
+  dx575InlineTyped,
+  dx575InlineInferred,
 };

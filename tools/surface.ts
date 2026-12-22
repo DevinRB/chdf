@@ -102,7 +102,7 @@ export function takes(path = "spec/contracts.ts"): ReadonlyMap<string, Takes> {
         : [];
   const found = new Map<string, Takes>();
   const add = (name: string, signature: ts.SignatureDeclarationBase): void => {
-    const params = signature.parameters;
+    const params = signature.parameters.filter((p) => !(ts.isIdentifier(p.name) && p.name.text === "this"));
     const most = params.some((p) => p.dotDotDotToken) ? Infinity : params.length;
     const last = params[params.length - 1];
     const options = last && ts.isIdentifier(last.name) && last.name.text === "options" ? { keys: keysOf(last.type), optional: last.questionToken !== undefined } : undefined;

@@ -14,6 +14,7 @@ import type {
   AnyFrame,
   AnyTable,
   ChDtype,
+  ColType,
   CompiledQuery,
   DateTimePrecision,
   DateValue,
@@ -32,6 +33,7 @@ import type {
   SchemaSpec,
   SealedEntry,
   SemanticModel,
+  TAny,
   Table,
 } from "../spec/contracts.ts";
 import "./arrow.ts";
@@ -859,15 +861,27 @@ export function fromArrow<S extends Schema = DynamicSchema>(bytes: Uint8Array | 
 
 /** Build an immutable `chdf` `Table` from JavaScript row objects with automatic or explicit schema. */
 export function fromRows<Spec extends SchemaSpec>(
-  rows: readonly Record<string, unknown>[],
+  rows: readonly object[],
   options: RowsReadOptions<Spec> & { readonly columns: Spec },
 ): Table<SchemaOfSpec<Spec>>;
+export function fromRows<Row extends object>(
+  rows: readonly Row[],
+  options?: RowsReadOptions<undefined>,
+): Table<
+  [Row] extends [never]
+    ? DynamicSchema
+    : Row extends Schema
+      ? Row
+      : string extends keyof Row
+        ? DynamicSchema
+        : { readonly [K in keyof Row & string]: ColType<TAny, boolean> }
+>;
 export function fromRows<S extends Schema = DynamicSchema>(
-  rows: readonly Record<string, unknown>[],
+  rows: readonly object[],
   options?: RowsReadOptions<undefined>,
 ): Table<S>;
 export function fromRows(
-  rows: readonly Record<string, unknown>[],
+  rows: readonly object[],
   options: RowsReadOptions<SchemaSpec | undefined> = {},
 ): unknown {
   if (!Array.isArray(rows)) fail("E-TYPE", "fromRows() expects an array of row objects.");
@@ -891,7 +905,7 @@ export function fromRows(
   }
   const rawCols: unknown[][] = names.map(() => new Array<unknown>(n));
   for (let r = 0; r < n; r++) {
-    const rowObj = rows[r]!;
+    const rowObj = rows[r] as Record<string, unknown>;
     for (let c = 0; c < names.length; c++) {
       const k = names[c]!;
       const v = rowObj[k];

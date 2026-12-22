@@ -23,6 +23,7 @@ import { buildConnection } from "../src/connect.ts";
 import { decodeRowBinary } from "../src/rowbinary.ts";
 import {
   ChdfError,
+  catalog,
   connect,
   count,
   law,
@@ -35,6 +36,7 @@ import {
 import { PROBE_SQL, buildCapabilities, defaultCapabilities } from "../src/probe.ts";
 import { SLICE, type TableImpl } from "../src/result.ts";
 import { createDirectTransport, createMockTransport } from "../src/transport.ts";
+import { paramText } from "../src/wire.ts";
 import { asked, built, fixtures } from "../fixtures/index.ts";
 import { ddl } from "../fixtures/shape.ts";
 import { toEngine } from "./fixtures.ts";
@@ -84,7 +86,11 @@ function createChdbTransport(codec: Codec = "row_binary", capOverrides: Partial<
       const settings: Record<string, string> = {};
       for (const [k, v] of q.settings) settings[k] = v;
       if (format === "ArrowStream") settings["output_format_arrow_compression_method"] = "none";
-      const params = wireParams({ params: q.params, unbound: q.unbound });
+      const rawParams = wireParams({ params: q.params, unbound: q.unbound });
+      const params: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(rawParams)) {
+        params[k] = typeof v === "object" && v !== null && !Array.isArray(v) ? paramText(v) : v;
+      }
       const bytes = await chdbBytes(q.wireSql, format, params, settings);
       async function* one() {
         yield bytes;
@@ -1198,6 +1204,171 @@ test("L1 [fixture]: (decision 0181, #568) UnopenedTable traps every Frame method
 
   const protoTraps = Object.getOwnPropertyNames(UnopenedTable.prototype).filter((n) => n !== "constructor" && n !== "open");
   assert.deepEqual(protoTraps.sort(), [...frameMethods].sort(), "UnopenedTable.prototype traps must match Frame methods exactly");
+});
+
+test("L1, L8, L10 [fixture]: Frame.exists()/count(), inline params on sql() and terminals, Table accessors & toLocal(), Connection[Symbol.asyncDispose](), 1-arg inline(), and CatalogSnapshotInput (#575, decision 0186)", async () => {
+  session.query("DROP TABLE IF EXISTS default.dx575_trades", "Null");
+  session.query(
+    "CREATE TABLE default.dx575_trades (id Int32, sym String, px Float64, note Nullable(String)) ENGINE = Memory",
+    "Null",
+  );
+  session.query(
+    "INSERT INTO default.dx575_trades VALUES (1, 'AAPL', 180.5, 'open'), (2, 'MSFT', 410.0, NULL), (3, 'AAPL', 192.25, 'close')",
+    "Null",
+  );
+
+  try {
+    const { transport } = createChdbTransport("row_binary");
+    const conn = await connect("http://127.0.0.1:8123", { transport, database: "default" });
+    const trades = conn.attach(
+      tableRef("default", "dx575_trades", {
+        id: t.Int32,
+        sym: t.String,
+        px: t.Float64,
+        note: t.Nullable(t.String),
+      }),
+    );
+
+    // 1. Frame.exists() & Frame.count()
+    assert.equal(await trades.exists(), true);
+    assert.equal(await trades.filter((r) => r.sym.eq("AAPL")).exists(), true);
+    assert.equal(await trades.filter((r) => r.sym.eq("NVDA")).exists(), false);
+    assert.equal(await trades.limit(0).exists(), false);
+
+    assert.equal(await trades.count(), 3n);
+    assert.equal(await trades.filter((r) => r.sym.eq("AAPL")).count(), 2n);
+    assert.equal(await trades.filter((r) => r.sym.eq("NVDA")).count(), 0n);
+    assert.equal(await trades.limit(2).count(), 2n);
+    assert.equal(await trades.groupBy("sym").agg((r) => ({ n: count(), avgPx: r.px.mean() })).count(), 2n);
+
+    // 2. Inline params on sql() (pure, non-mutating, L10) & all Frame terminals
+    const bySym = trades
+      .filter((r) => [r.sym.eq(param("sym")), r.px.ge(param.optional("minPx"))])
+      .sortBy("id");
+    assert.deepEqual(
+      bySym.sql().unbound.map((p) => p.name),
+      ["sym", "minPx"],
+    );
+    const compiledInline = bySym.sql({ params: { sym: "AAPL", minPx: 185 } });
+    assert.equal(compiledInline.unbound.length, 0);
+    // Original frame must remain completely unmodified (L10).
+    assert.deepEqual(
+      bySym.sql().unbound.map((p) => p.name),
+      ["sym", "minPx"],
+    );
+    // Merging over prior .bind() lets inline params override cleanly.
+    const prebound = bySym.bind({ sym: "MSFT" });
+    assert.equal(prebound.sql({ params: { sym: "AAPL" } }).params.find((p) => p.name === "sym")?.value, "AAPL");
+    assert.equal(prebound.sql().params.find((p) => p.name === "sym")?.value, "MSFT");
+
+    assert.equal((await bySym.collect({ params: { sym: "AAPL" } })).numRows, 2);
+    assert.equal((await bySym.head(1, { params: { sym: "AAPL" } })).numRows, 1);
+    assert.equal((await bySym.one({ params: { sym: "MSFT" } })).id, 2);
+    assert.equal((await bySym.maybeOne({ params: { sym: "NVDA" } })), undefined);
+    assert.equal(await bySym.select("id").scalar("id", { params: { sym: "MSFT" } }), 2);
+    assert.equal(await bySym.exists({ params: { sym: "AAPL", minPx: 190 } }), true);
+    assert.equal(await bySym.exists({ params: { sym: "AAPL", minPx: 500 } }), false);
+    assert.equal(await bySym.count({ params: { sym: "AAPL", minPx: 185 } }), 1n);
+    const streamedRows: number[] = [];
+    for await (const batch of bySym.stream({ params: { sym: "AAPL" } })) {
+      for (const row of batch) streamedRows.push(row.id);
+    }
+    assert.deepEqual(streamedRows, [1, 3]);
+    assert.equal((await bySym.schema({ params: { sym: "AAPL" } })).length, 4);
+    assert.equal(typeof (await bySym.explain({ params: { sym: "AAPL" } })), "string");
+    assert.equal((await bySym.describe({ params: { sym: "AAPL" } })).rows, 2n);
+    assert.equal((await bySym.values("sym", { params: { sym: "AAPL" } })).values.length, 1);
+    const arrowBytes = await bySym.toArrow({ params: { sym: "AAPL" } });
+    assert.ok(arrowBytes.byteLength > 0);
+    // values() with parameterized search + inline params
+    const valSearch = await trades.values("sym", { search: param("q"), params: { q: "MS" } });
+    assert.deepEqual(valSearch.values.map((v) => v.value), ["MSFT"]);
+    // Invalid / missing params throw expected codes
+    await assert.rejects(() => bySym.exists(), (e: unknown) => e instanceof ChdfError && e.code === "E-UNBOUND");
+    await assert.rejects(() => bySym.exists({ params: { sym: "AAPL", bogus: 1 } }), (e: unknown) => e instanceof ChdfError && e.code === "E-PARAM");
+    await assert.rejects(() => bySym.count({ params: "bad" as never }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+    // 3. Table accessors (isEmpty, at, first, last, one, maybeOne, map, filter) & toLocal()
+    const tbl = await trades.sortBy("id").collect();
+    const emptyTbl = await trades.filter((r) => r.id.lt(0)).collect();
+    const oneTbl = await trades.filter((r) => r.id.eq(2)).collect();
+
+    assert.equal(tbl.isEmpty, false);
+    assert.equal(emptyTbl.isEmpty, true);
+    assert.deepEqual(tbl.first(), { id: 1, sym: "AAPL", px: 180.5, note: "open" });
+    assert.deepEqual(tbl.last(), { id: 3, sym: "AAPL", px: 192.25, note: "close" });
+    assert.deepEqual(tbl.at(0), { id: 1, sym: "AAPL", px: 180.5, note: "open" });
+    assert.deepEqual(tbl.at(1), { id: 2, sym: "MSFT", px: 410.0, note: null });
+    assert.deepEqual(tbl.at(-1), { id: 3, sym: "AAPL", px: 192.25, note: "close" });
+    assert.deepEqual(tbl.at(-3), { id: 1, sym: "AAPL", px: 180.5, note: "open" });
+    assert.equal(tbl.at(3), undefined);
+    assert.equal(tbl.at(-4), undefined);
+    assert.throws(() => tbl.at(1.5), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+    assert.throws(() => tbl.at(Number.NaN), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+    assert.equal(emptyTbl.first(), undefined);
+    assert.equal(emptyTbl.last(), undefined);
+    assert.equal(emptyTbl.maybeOne(), undefined);
+    assert.deepEqual(oneTbl.one(), { id: 2, sym: "MSFT", px: 410.0, note: null });
+    assert.deepEqual(oneTbl.maybeOne(), { id: 2, sym: "MSFT", px: 410.0, note: null });
+    assert.throws(() => emptyTbl.one(), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+    assert.throws(() => tbl.one(), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+    assert.throws(() => tbl.maybeOne(), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+    assert.deepEqual(
+      tbl.map((r, i) => `${i}:${r.sym}`),
+      ["0:AAPL", "1:MSFT", "2:AAPL"],
+    );
+    assert.deepEqual(
+      tbl.filter((r) => r.sym === "AAPL").map((r) => r.id),
+      [1, 3],
+    );
+    assert.throws(() => tbl.map(123 as never), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+    assert.throws(() => tbl.filter(null as never), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+    // Table.toLocal() works directly and returns a LocalFrame<S>
+    const localFromTbl = tbl.toLocal();
+    assert.equal(localFromTbl.count(), 3n);
+    assert.equal(localFromTbl.filter((r) => r.sym.eq("AAPL")).exists(), true);
+    assert.equal(localFromTbl.filter((r) => r.sym.eq("AAPL")).count(), 2n);
+
+    // Detached table refuses every new accessor and toLocal() with E-DETACHED
+    tbl.detach();
+    assert.throws(() => tbl.isEmpty, (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+    assert.throws(() => tbl.at(0), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+    assert.throws(() => tbl.first(), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+    assert.throws(() => tbl.last(), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+    assert.throws(() => tbl.one(), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+    assert.throws(() => tbl.maybeOne(), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+    assert.throws(() => tbl.map((r) => r), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+    assert.throws(() => tbl.filter(() => true), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+    assert.throws(() => tbl.toLocal(), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+
+    // 4. Connection.inline(rows) 1-arg schema inference & typed 2-arg inline()
+    const inferredInline = conn.inline([
+      { id: 1, sym: "AAPL", px: 180.5, active: true, tag: null, big: 10n },
+      { id: 2, sym: "MSFT", px: 410.0, active: false, tag: "core", big: 20n },
+    ]);
+    const inlineTbl = await inferredInline.sortBy("id").collect();
+    assert.equal(inlineTbl.numRows, 2);
+    assert.deepEqual(inlineTbl.first(), { id: 1, sym: "AAPL", px: 180.5, active: true, tag: null, big: 10n });
+    assert.deepEqual(inlineTbl.last(), { id: 2, sym: "MSFT", px: 410.0, active: false, tag: "core", big: 20n });
+    assert.throws(() => conn.inline([]), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+    assert.throws(() => conn.inline([{ a: 1 }, { a: "two" }]), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+    // 5. CatalogSnapshotInput accepts raw JSON import without casts & rejects malformed snapshots with E-IR
+    const { default: dogfoodJson } = await import("../dogfood/catalog.json", { with: { type: "json" } });
+    const offlineCat = catalog(dogfoodJson);
+    assert.ok(offlineCat.info().tables.length > 0);
+    const snapConn = await connect("http://127.0.0.1:8123", { transport, snapshot: dogfoodJson });
+    assert.equal(snapConn.info().tables.length, offlineCat.info().tables.length);
+    await snapConn[Symbol.asyncDispose]();
+    assert.throws(() => catalog({ snapshotVersion: "0.5", serverVersion: "26.8", pulledAt: "bad", catalogVersion: "x", tables: [], dictionaries: [] }), (e: unknown) => e instanceof ChdfError && e.code === "E-IR");
+
+    // 6. Connection[Symbol.asyncDispose]() disconnects cleanly
+    await conn[Symbol.asyncDispose]();
+    await assert.rejects(() => trades.exists(), (e: unknown) => e instanceof ChdfError && e.code === "E-OFFLINE");
+  } finally {
+    session.query("DROP TABLE IF EXISTS default.dx575_trades", "Null");
+  }
 });
 
 

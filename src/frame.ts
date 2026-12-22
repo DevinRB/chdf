@@ -1505,7 +1505,11 @@ export class Fr {
 
   // ---- inspection, no network ------------------------------------------------
   /** Pure: the same plan, schema and bindings always give the same bytes (L10, L15). */
-  sql(options?: { readonly codec?: unknown; readonly now?: unknown; readonly rewrites?: boolean }): Compiled {
+  sql(options?: { readonly codec?: unknown; readonly now?: unknown; readonly rewrites?: boolean; readonly params?: Record<string, unknown> }): Compiled {
+    if (options?.params !== undefined) {
+      const { params, ...rest } = options;
+      return this.bind(params).sql(rest);
+    }
     // Pass 1 gives the plan to the verbs again, and refuses what they refuse: an order that is not total, a law that is not proved.
     // `rewrites: false` skips pass 2 and nothing else, so that the two forms can be compared (L3).
     if (options?.rewrites !== undefined && typeof options.rewrites !== "boolean") fail("E-TYPE", "sql({ rewrites }) takes true or false.");
@@ -1818,7 +1822,7 @@ for (const name of [
   "col", "filter", "qualify", "select", "drop", "dropMatching", "rename", "renameWith", "assign", "explode", "sortBy", "limit", "limitBy", "distinct", "distinctValues",
   "valueCounts", "nanToNull", "last", "groupBy", "agg", "resample", "join", "leftJoin", "semiJoin", "antiJoin",
   "asofJoin", "union", "unionByName", "dedup", "latestBy", "pipe", "final", "tap", "untyped", "typed", "cached", "bind", "expect", "withRoles",
-  "checkCausal", "sql", "insertInto", "toIR", "advise", "roles", "ledger", "info", "collect", "head", "show", "one", "maybeOne", "scalar",
+  "checkCausal", "sql", "insertInto", "toIR", "advise", "roles", "ledger", "info", "collect", "head", "show", "one", "maybeOne", "scalar", "exists", "count",
   "stream", "toArrow", "schema", "estimate", "explain", "values", "describe",
 ]) {
   Object.defineProperty(UnopenedTable.prototype, name, {
@@ -1878,7 +1882,7 @@ export function sourceFrame(node: PlanNode, cols: readonly Col[], bindings: Read
 
 // A terminal on a frame with no connection is E-OFFLINE (spec §4.1).
 // On an attached frame, built terminals delegate to the connection's FrameExecutor; M3 discovery terminals wait.
-for (const name of ["collect", "head", "show", "one", "maybeOne", "scalar", "stream", "toArrow", "schema", "estimate", "explain", "values", "describe"]) {
+for (const name of ["collect", "head", "show", "one", "maybeOne", "scalar", "exists", "count", "stream", "toArrow", "schema", "estimate", "explain", "values", "describe"]) {
   Object.defineProperty(Fr.prototype, name, {
     value(this: Fr, ...args: unknown[]) {
       const exec = execOf(this);
@@ -1895,7 +1899,7 @@ for (const name of ["collect", "head", "show", "one", "maybeOne", "scalar", "str
 }
 // What each verb and built terminal takes, as the contracts give it (`Shape` in takes.ts). `filter`, `select` with names, `drop`,
 // `sortBy` and `union` take many: their contracts have a rest parameter.
-const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent cache retry";
+const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent cache retry params";
 strict(Fr.prototype, {
   col: 1, dropMatching: 1, rename: 1, renameWith: 2, assign: 1, limit: "2 offset", limitBy: "2 by offset", distinct: 0, distinctValues: "2 search match ignoreCase dropNull",
   valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on tz", groupBy: "2 dropNull", agg: 1,
@@ -1904,8 +1908,9 @@ strict(Fr.prototype, {
   semiJoin: "2 on where nullsEqual expect validate",
   antiJoin: "2 on where nullsEqual expect validate",
   asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix", dedup: 1, latestBy: "1 key orderBy", explode: "2 as outer", pipe: 1, final: 0, tap: 1,
-  untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, checkCausal: "1 asOf recordedAsOf granularity vintagePolicy allowLookahead", sql: "1 codec now rewrites", insertInto: "2 columns codec now rewrites settings", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
+  untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, checkCausal: "1 asOf recordedAsOf granularity vintagePolicy allowLookahead", sql: "1 codec now rewrites params", insertInto: "2 columns codec now rewrites settings", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
   collect: `1 ${EXEC_OPTS} maxRows`, head: `2 ${EXEC_OPTS}`, show: `2 ${EXEC_OPTS}`, one: `1 ${EXEC_OPTS}`, maybeOne: `1 ${EXEC_OPTS}`, scalar: `2 ${EXEC_OPTS} strict`,
+  exists: `1 ${EXEC_OPTS}`, count: `1 ${EXEC_OPTS}`,
   stream: `1 ${EXEC_OPTS}`, toArrow: `1 ${EXEC_OPTS}`, schema: `1 ${EXEC_OPTS}`, estimate: `1 ${EXEC_OPTS}`,
   explain: `1 ${EXEC_OPTS} indexes`,
   values: `2 search match ignoreCase dropNull limit scan window counts order ${EXEC_OPTS}`,

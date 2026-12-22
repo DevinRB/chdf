@@ -8,6 +8,7 @@ import {
   BUILTIN_LOCAL,
 } from "../src/builtins.ts";
 import { nodeType } from "../src/expr.ts";
+import { fromRows } from "../src/io.ts";
 import {
   ChdfError,
   aggFn,
@@ -5092,6 +5093,49 @@ test("S5, S6, S9, L10 [fixture]: (decision 0183, #572) LocalFrame parity for sem
     db.exec(`DROP TABLE IF EXISTS default.${leftName}`);
     db.exec(`DROP TABLE IF EXISTS default.${rightName}`);
   }
+});
+
+test("L1, L10 [fixture]: LocalFrame.exists()/count() (with { now } and expect() checks) and Table.toLocal() parity (#575, decision 0186)", () => {
+  const tbl = fromRows(
+    [
+      { id: 1, sym: "AAPL", ts: "2026-01-08T00:00:00Z" },
+      { id: 2, sym: "MSFT", ts: "2026-01-09T18:00:00Z" },
+      { id: 3, sym: "AAPL", ts: "2026-01-09T23:00:00Z" },
+    ],
+    { columns: { id: t.Int32, sym: t.String, ts: t.DateTime64(3, "UTC") } },
+  );
+
+  // Table.toLocal() matches toLocal(table)
+  const lf = tbl.toLocal();
+  assert.equal(lf.exists(), true);
+  assert.equal(lf.count(), 3n);
+  assert.equal(lf.filter((r) => r.sym.eq("AAPL")).exists(), true);
+  assert.equal(lf.filter((r) => r.sym.eq("AAPL")).count(), 2n);
+  assert.equal(lf.filter((r) => r.sym.eq("NVDA")).exists(), false);
+  assert.equal(lf.filter((r) => r.sym.eq("NVDA")).count(), 0n);
+  assert.equal(lf.limit(0).exists(), false);
+  assert.equal(lf.limit(0).count(), 0n);
+
+  // Relative-time { now } support on exists() and count()
+  const recent = lf.filter((r) => r.ts.ge(ago("12h")));
+  assert.equal(codeOf(() => recent.exists()), "E-PARAM");
+  assert.equal(codeOf(() => recent.count()), "E-PARAM");
+  assert.equal(recent.exists({ now: "2026-01-10T00:00:00Z" }), true);
+  assert.equal(recent.count({ now: "2026-01-10T00:00:00Z" }), 2n);
+  assert.equal(recent.exists({ now: "2026-01-12T00:00:00Z" }), false);
+  assert.equal(recent.count({ now: "2026-01-12T00:00:00Z" }), 0n);
+
+  // toLocal({ now }) default anchor can be overridden on terminal
+  const anchored = tbl.toLocal({ now: "2026-01-12T00:00:00Z" }).filter((r) => r.ts.ge(ago("12h")));
+  assert.equal(anchored.exists(), false);
+  assert.equal(anchored.count(), 0n);
+  assert.equal(anchored.exists({ now: "2026-01-10T00:00:00Z" }), true);
+  assert.equal(anchored.count({ now: "2026-01-10T00:00:00Z" }), 2n);
+
+  // expect() law checks execute on exists() and count()
+  const violated = lf.expect(law.unique("sym"), { check: true });
+  assert.equal(codeOf(() => violated.exists()), "E-LAW");
+  assert.equal(codeOf(() => violated.count()), "E-LAW");
 });
 
 

@@ -1044,4 +1044,35 @@ test("L5, L10 [fixture]: (§4.3) toJsonSchema accepts Frame, Table, and Semantic
   assert.throws(() => toJsonSchema(model, { table: "shop.missing" }), (e) => e instanceof ChdfError && e.code === "E-NAME");
 });
 
+test("L5, L10 [fixture]: fromRows() infers static keyof Row column names without explicit columns and works with Table accessors & toLocal() (#575, decision 0186)", () => {
+  interface TradeRow {
+    readonly sym: string;
+    readonly qty: number;
+    readonly px: number;
+  }
+  const rows: readonly TradeRow[] = [
+    { sym: "AAPL", qty: 100, px: 185.5 },
+    { sym: "MSFT", qty: 50, px: 420.0 },
+  ];
+  const tbl = fromRows(rows);
+  // Compile-time key inference lets tbl.col("sym") and tbl.toLocal().select("sym", "px") type-check directly.
+  assert.deepEqual(tbl.col("sym").toArray(), ["AAPL", "MSFT"]);
+  assert.deepEqual(tbl.col("qty").toArray(), [100, 50]);
+  assert.equal(tbl.isEmpty, false);
+  assert.deepEqual(tbl.first(), { sym: "AAPL", qty: 100, px: 185.5 });
+  assert.deepEqual(tbl.at(-1), { sym: "MSFT", qty: 50, px: 420.0 });
+  assert.deepEqual(tbl.map((r) => r.sym), ["AAPL", "MSFT"]);
+  assert.deepEqual(
+    tbl.toLocal().select("sym", "px").collect().toObjects(),
+    [
+      { sym: "AAPL", px: 185.5 },
+      { sym: "MSFT", px: 420.0 },
+    ],
+  );
+  // Empty rows still produce a valid empty DynamicSchema table.
+  const empty = fromRows([]);
+  assert.equal(empty.isEmpty, true);
+  assert.equal(empty.first(), undefined);
+});
+
 

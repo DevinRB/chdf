@@ -10,8 +10,12 @@
       "example": "const cat = catalog(snapshot)"
     },
     "connect": {
-      "summary": "Open a ClickHouse connection with typed `db` tables, capability probing, and scan budgets.",
-      "example": "const conn = await connect({ url: \"http://localhost:8123\", snapshot })"
+      "summary": "Open a ClickHouse connection with typed `db` tables, capability probing, and scan budgets (accepts `(url, options?)` or `{ url, ... }`).",
+      "example": "await using conn = await connect(\"http://localhost:8123\", { snapshot })"
+    },
+    "connectFromEnv": {
+      "summary": "Open a ClickHouse connection from `CHDF_URL`, `CHDF_USER`, `CHDF_PASSWORD`, `CHDF_KEY`, `CHDF_TOKEN`, and `CHDF_DATABASE` environment variables.",
+      "example": "await using conn = await connectFromEnv()"
     },
     "lit": {
       "summary": "Create a typed literal expression bound as a safe query parameter, or a typed scalar NULL via `lit(null, type)`.",
@@ -368,6 +372,14 @@
     "scalar": {
       "summary": "Execute a single-row, single-column query and return its typed scalar value directly.",
       "example": "await frame.agg(() => ({ n: count() })).scalar()"
+    },
+    "exists": {
+      "summary": "Execute a `LIMIT 1` existence probe and return `true` if at least one row matches.",
+      "example": "await frame.filter((r) => r.id.eq(42)).exists()"
+    },
+    "count": {
+      "summary": "Execute `agg({ n: count() }).scalar()` and return the total matching row count as a `bigint`.",
+      "example": "await frame.filter((r) => r.price.gt(100)).count()"
     },
     "stream": {
       "summary": "Execute the query and yield columnar `Table` batches as an async iterable for large results.",

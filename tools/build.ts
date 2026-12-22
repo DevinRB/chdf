@@ -334,6 +334,7 @@ export declare const where: typeof C.where;
 export declare const sql: typeof C.sql;
 export declare const subquery: typeof C.subquery;
 export declare const connect: typeof C.connect;
+export declare const connectFromEnv: typeof C.connectFromEnv;
 export declare const fn: C.FnNamespace;
 export declare const aggFn: C.AggFnNamespace;
 export declare const build: C.Builders;
@@ -593,10 +594,13 @@ export default init;
   DynamicSchema,
   ExecOptions,
   Frame,
+  InferredInlineSchema,
+  InlineRowOf,
   RoleOverlay,
   Schema,
   SchemaOfSpec,
   SchemaSpec,
+  Table,
   TableName,
   Transport,
 } from "./contracts.js";
@@ -644,11 +648,18 @@ export interface ChdbTransportOptions {
 export interface ChdbTransport extends Transport {
   exec(statement: string, params?: Readonly<Record<string, unknown>>): Promise<void>;
   close(): Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
 }
 
 export interface ConnectLocalOptions extends Omit<ConnectOptions, "url" | "transport" | "auth"> {
   readonly path?: string;
   readonly chdbModule?: ChdbModuleLike;
+}
+
+export interface LoadTableOptions<Spec extends SchemaSpec | undefined = undefined> {
+  readonly database?: string;
+  readonly replace?: boolean;
+  readonly columns?: Spec;
 }
 
 export type LocalConnection<C extends CatalogTypes = DynamicCatalog> = {
@@ -668,10 +679,33 @@ export type LocalConnection<C extends CatalogTypes = DynamicCatalog> = {
   s3<Spec extends SchemaSpec>(url: string, options: Omit<S3SourceOptions<Spec>, "url"> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
   sqlite<S extends Schema = DynamicSchema>(path: string, table: string, options?: SqliteSourceOptions<undefined>): Promise<Frame<S>>;
   sqlite<Spec extends SchemaSpec>(path: string, table: string, options: SqliteSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  refresh(): Promise<void>;
+  loadTable<S extends Schema>(
+    name: string,
+    table: Table<S>,
+    options?: Omit<LoadTableOptions<undefined>, "columns">,
+  ): Promise<Frame<S>>;
+  loadTable<Spec extends SchemaSpec>(
+    name: string,
+    rows: readonly InlineRowOf<Spec>[],
+    options: LoadTableOptions<Spec> & { readonly columns: Spec },
+  ): Promise<Frame<SchemaOfSpec<Spec>>>;
+  loadTable<Row extends object>(
+    name: string,
+    rows: readonly Row[],
+    options?: Omit<LoadTableOptions<undefined>, "columns">,
+  ): Promise<Frame<InferredInlineSchema<Row>>>;
+  [Symbol.asyncDispose](): Promise<void>;
 } & Connection<C>;
 
 export declare function createChdbTransport(options?: ChdbTransportOptions): ChdbTransport;
-export declare function connectLocal<C extends CatalogTypes = DynamicCatalog>(options?: ConnectLocalOptions): Promise<LocalConnection<C>>;
+export declare function connectLocal<C extends CatalogTypes = DynamicCatalog>(
+  path: string,
+  options?: Omit<ConnectLocalOptions, "path">,
+): Promise<LocalConnection<C>>;
+export declare function connectLocal<C extends CatalogTypes = DynamicCatalog>(
+  options?: ConnectLocalOptions,
+): Promise<LocalConnection<C>>;
 `,
   );
 
@@ -940,6 +974,7 @@ export declare function snapshotFromSource(
     `import type {
   AnyFrame,
   AnyTable,
+  ColType,
   CompiledQuery,
   DynamicSchema,
   EndpointSpec,
@@ -949,6 +984,7 @@ export declare function snapshotFromSource(
   SchemaSpec,
   SealedEntry,
   SemanticModel,
+  TAny,
   Table,
 } from "./contracts.js";
 
@@ -1030,11 +1066,23 @@ export interface QueryJsonSchema {
 export declare function fromArrow<S extends Schema = DynamicSchema>(bytes: Uint8Array | ArrayBuffer): Table<S>;
 
 export declare function fromRows<Spec extends SchemaSpec>(
-  rows: readonly Record<string, unknown>[],
+  rows: readonly object[],
   options: RowsReadOptions<Spec> & { readonly columns: Spec },
 ): Table<SchemaOfSpec<Spec>>;
+export declare function fromRows<Row extends object>(
+  rows: readonly Row[],
+  options?: RowsReadOptions<undefined>,
+): Table<
+  [Row] extends [never]
+    ? DynamicSchema
+    : Row extends Schema
+      ? Row
+      : string extends keyof Row
+        ? DynamicSchema
+        : { readonly [K in keyof Row & string]: ColType<TAny, boolean> }
+>;
 export declare function fromRows<S extends Schema = DynamicSchema>(
-  rows: readonly Record<string, unknown>[],
+  rows: readonly object[],
   options?: RowsReadOptions<undefined>,
 ): Table<S>;
 

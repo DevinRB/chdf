@@ -7,7 +7,7 @@ import { Engine } from "../dogfood/engine.ts";
 import { encodeArrowStream } from "../src/arrow.ts";
 import { versionOf } from "../src/catalog.ts";
 import { buildConnection } from "../src/connect.ts";
-import { ChdfError, connect, fn, law, param, t, tableRef } from "../src/index.ts";
+import { ChdfError, connect, connectFromEnv, fn, law, param, t, tableRef } from "../src/index.ts";
 import { readChunkWithIdleTimeout, randomQueryId } from "../src/http-wire.ts";
 import { PROBE_SQL, buildCapabilities, buildDoctorReport, defaultCapabilities } from "../src/probe.ts";
 import { decodeRowBinary } from "../src/rowbinary.ts";
@@ -2695,8 +2695,142 @@ test("L4, L9 [fixture]: live ClickHouse ArrowStream zstd and lz4_frame wire comp
       assert.ok((endEv?.headersMs ?? -1) >= 0);
       assert.ok((endEv?.bodyMs ?? -1) >= 0);
       assert.ok((endEv?.decodeMs ?? -1) >= 0);
-    } finally {
-      await conn.disconnect();
+  } finally {
+    await conn.disconnect();
+  }
+  }
+});
+
+test("L8, L10 [fixture]: connect() URL shorthand, concise { user, password } & static { token } Auth, and connectFromEnv() (#575, decision 0186)", async () => {
+  const settings: readonly (readonly [string, string, 0 | 1])[] = [
+    ["framing_output_format", "none", 1],
+    ["enable_http_compression", "0", 0],
+    ["http_wait_end_of_query", "1", 0],
+  ];
+  const baseMock = createMockClickHouseFetch(settings);
+  const seenHeaders: Record<string, string>[] = [];
+  const seenUrls: string[] = [];
+
+  const recordingFetch: typeof globalThis.fetch = async (input, init) => {
+    seenUrls.push(String(input));
+    seenHeaders.push({ ...((init?.headers as Record<string, string>) ?? {}) });
+    return baseMock.mockFetch(input, init);
+  };
+
+  // 1. connect(url, options?) string shorthand with concise { user, password } auth
+  const c1 = await connect("https://ch.example.invalid:8443", {
+    auth: { user: "alice", password: "s3cret" },
+    retry: false,
+    fetch: recordingFetch,
+  });
+  const expectedBasic = `Basic ${Buffer.from("alice:s3cret", "utf8").toString("base64")}`;
+  assert.ok(seenHeaders.length > 0 && seenHeaders.every((h) => h["authorization"] === expectedBasic));
+  await c1[Symbol.asyncDispose]();
+
+  // 2. Embedded credentials in URL string shorthand are still rejected (L8, §9.2), even with custom transport
+  assert.throws(
+    () => connect("https://alice:secret@ch.example.invalid:8443"),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && /Credentials must travel in auth headers/.test(e.message),
+  );
+  assert.throws(
+    () => connect("https://alice:secret@ch.example.invalid:8443", { transport: createDirectTransport({ url: "https://ch.example.invalid:8443" }) }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && /Credentials must travel in auth headers/.test(e.message),
+  );
+  assert.throws(
+    () => connect("https://ch.example.invalid:8443?readonly=1"),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  assert.throws(
+    () => (connect as (...args: unknown[]) => unknown)({ url: "https://ch.example.invalid:8443" }, { retry: false }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+
+  // 3. Static { token: string } sends Bearer header and does NOT trigger 401 refresh retry
+  seenHeaders.length = 0;
+  let unauthCalls = 0;
+  const staticTokenConn = await connect("https://ch.example.invalid:8443", {
+    auth: { token: "static-tok-xyz" },
+    retry: false,
+    fetch: async (input, init) => {
+      const body = typeof init?.body === "string" ? init.body : "";
+      seenHeaders.push({ ...((init?.headers as Record<string, string>) ?? {}) });
+      if (!body.includes("system.") && !body.includes("currentDatabase()")) {
+        unauthCalls++;
+        return new Response("Authentication failed", { status: 401 });
+      }
+      return baseMock.mockFetch(input, init);
+    },
+  });
+  assert.ok(seenHeaders.every((h) => h["authorization"] === "Bearer static-tok-xyz"));
+  await assert.rejects(
+    () => staticTokenConn.attach(tableRef("default", "nums", { n: t.UInt32 })).collect(),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER",
+  );
+  assert.equal(unauthCalls, 1, "static string token must not retry 401 with forceRefresh");
+  await staticTokenConn.disconnect();
+
+  // 4. connectFromEnv() reads CHDF_URL, CHDF_DATABASE, CHDF_TOKEN > CHDF_KEY > CHDF_USER/CHDF_PASSWORD and allows overrides
+  const envKeys = ["CHDF_URL", "CHDF_USER", "CHDF_PASSWORD", "CHDF_KEY", "CHDF_TOKEN", "CHDF_DATABASE"] as const;
+  const savedEnv: Record<string, string | undefined> = {};
+  for (const k of envKeys) savedEnv[k] = process.env[k];
+  const clearEnv = () => {
+    for (const k of envKeys) delete process.env[k];
+  };
+
+  try {
+    clearEnv();
+    await assert.rejects(
+      () => connectFromEnv({ fetch: recordingFetch, retry: false }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && /CHDF_URL/.test(e.message),
+    );
+
+    // Basic auth via CHDF_USER + CHDF_PASSWORD + CHDF_DATABASE
+    process.env["CHDF_URL"] = "https://env.example.invalid:8443";
+    process.env["CHDF_USER"] = "analyst";
+    process.env["CHDF_PASSWORD"] = "pw123";
+    process.env["CHDF_DATABASE"] = "analytics";
+    seenHeaders.length = 0;
+    seenUrls.length = 0;
+    const envBasic = await connectFromEnv({ fetch: recordingFetch, retry: false });
+    assert.ok(seenUrls[0]!.startsWith("https://env.example.invalid:8443/"));
+    assert.ok(seenUrls[0]!.includes("database=analytics"));
+    assert.equal(seenHeaders[0]!["authorization"], `Basic ${Buffer.from("analyst:pw123", "utf8").toString("base64")}`);
+    await envBasic.disconnect();
+
+    // CHDF_KEY takes precedence over CHDF_PASSWORD (sends X-ClickHouse-User + X-ClickHouse-Key)
+    process.env["CHDF_KEY"] = "key-secret";
+    seenHeaders.length = 0;
+    const envKey = await connectFromEnv({ fetch: recordingFetch, retry: false });
+    assert.equal(seenHeaders[0]!["x-clickhouse-user"], "analyst");
+    assert.equal(seenHeaders[0]!["x-clickhouse-key"], "key-secret");
+    assert.equal(seenHeaders[0]!["authorization"], undefined);
+    await envKey.disconnect();
+
+    // CHDF_TOKEN takes precedence over CHDF_KEY and CHDF_USER/CHDF_PASSWORD
+    process.env["CHDF_TOKEN"] = "env-bearer-tok";
+    seenHeaders.length = 0;
+    const envTok = await connectFromEnv({ fetch: recordingFetch, retry: false });
+    assert.equal(seenHeaders[0]!["authorization"], "Bearer env-bearer-tok");
+    await envTok.disconnect();
+
+    // Explicit options override env vars
+    seenHeaders.length = 0;
+    seenUrls.length = 0;
+    const overridden = await connectFromEnv({
+      url: "https://override.example.invalid:8443",
+      auth: { user: "override_u", password: "" },
+      database: "custom_db",
+      fetch: recordingFetch,
+      retry: false,
+    });
+    assert.ok(seenUrls[0]!.startsWith("https://override.example.invalid:8443/"));
+    assert.ok(seenUrls[0]!.includes("database=custom_db"));
+    assert.equal(seenHeaders[0]!["authorization"], `Basic ${Buffer.from("override_u:", "utf8").toString("base64")}`);
+    await overridden.disconnect();
+  } finally {
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
     }
   }
 });

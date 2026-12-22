@@ -12,6 +12,7 @@ import { gzipSync } from "node:zlib";
 import { connectLocal, createChdbTransport } from "../src/chdb.ts";
 import { runCli } from "../src/cli.ts";
 import { ChdfError, count, sql, t } from "../src/index.ts";
+import { fromRows } from "../src/io.ts";
 import { typesOf } from "../src/pull.ts";
 import {
   deltaLake,
@@ -144,12 +145,16 @@ test("decision 0120 (#360, #361) [fixture]: connectLocal + file() + sqlite() rea
 
     // 1. Connect to embedded local ClickHouse via @chdf/chdf/chdb and generate real Parquet & Arrow files.
     const transport = createChdbTransport();
-    await transport.exec(
-      `INSERT INTO FUNCTION file('${parquetPath.replace(/'/g, "\\'")}', 'Parquet') SELECT * FROM file('${csvPath.replace(/'/g, "\\'")}', 'CSVWithNames')`,
-    );
-    await transport.exec(
-      `INSERT INTO FUNCTION file('${arrowPath.replace(/'/g, "\\'")}', 'Arrow') SELECT * FROM file('${csvPath.replace(/'/g, "\\'")}', 'CSVWithNames')`,
-    );
+    try {
+      await transport.exec(
+        `INSERT INTO FUNCTION file('${parquetPath.replace(/'/g, "\\'")}', 'Parquet') SELECT * FROM file('${csvPath.replace(/'/g, "\\'")}', 'CSVWithNames')`,
+      );
+      await transport.exec(
+        `INSERT INTO FUNCTION file('${arrowPath.replace(/'/g, "\\'")}', 'Arrow') SELECT * FROM file('${csvPath.replace(/'/g, "\\'")}', 'CSVWithNames')`,
+      );
+    } finally {
+      await transport.close();
+    }
 
     const conn = await connectLocal();
     try {
@@ -330,8 +335,12 @@ test("decision 0120, L8 (#417) [fixture]: urlExpr/s3Expr preserve structure & co
   // 3. Concurrent queries across two shared :memory: transports serialize cleanly through sharedMemoryChain
   const t1 = createChdbTransport();
   const t2 = createChdbTransport();
-  const [p1, p2] = await Promise.all([t1.probe(), t2.probe()]);
-  assert.equal(p1.capabilities.serverVersion, p2.capabilities.serverVersion);
+  try {
+    const [p1, p2] = await Promise.all([t1.probe(), t2.probe()]);
+    assert.equal(p1.capabilities.serverVersion, p2.capabilities.serverVersion);
+  } finally {
+    await Promise.all([t1.close(), t2.close()]);
+  }
 
   // 4. Non-Node runtime detection in loadChdb() fails with clear E-CAPABILITY message
   const origDesc = Object.getOwnPropertyDescriptor(process, "versions");
@@ -655,5 +664,162 @@ test("L8, L10 [fixture]: (decision 0185, #579) symmetric offline source overload
   }
 });
 
+test("L2, L8, L10 [fixture]: connectLocal(path) shorthand, Symbol.asyncDispose, LocalConnection.refresh(), and LocalConnection.loadTable() (#575, decision 0186)", async () => {
+  // 1. ChdbTransport[Symbol.asyncDispose]() closes the transport cleanly.
+  const tr = createChdbTransport();
+  await tr.exec("CREATE TABLE tmp_dispose_probe (id Int32) ENGINE = Memory");
+  await tr[Symbol.asyncDispose]();
+  await assert.rejects(
+    () => tr.exec("SELECT 1"),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-CAPABILITY",
+  );
 
+  // 2. connectLocal(":memory:") shorthand + refresh() + loadTable() + Symbol.asyncDispose
+  const conn = await connectLocal(":memory:");
+  try {
+    const verBefore = conn.catalogVersion;
+    assert.equal(Object.getPrototypeOf(conn.db), null);
+    assert.equal(Object.isFrozen(conn.db), true);
+    assert.equal(conn.info().tables.some((tb) => tb.table === "raw_events"), false);
+
+    // exec() creates a table; before refresh() it is not in conn.db; after refresh() it is live and L2-frozen!
+    await conn.exec("CREATE TABLE raw_events (id Int32, label String) ENGINE = Memory");
+    await conn.exec("INSERT INTO raw_events VALUES (1, 'a'), (2, 'b')");
+    assert.equal(conn.info().tables.some((tb) => tb.table === "raw_events"), false);
+
+    await conn.refresh();
+    const dbName = Object.keys(conn.db)[0]!;
+    assert.ok(dbName, "expected database key in conn.db after refresh()");
+    assert.notEqual(conn.catalogVersion, verBefore);
+    assert.equal(Object.getPrototypeOf(conn.db), null);
+    assert.equal(Object.isFrozen(conn.db), true);
+    assert.equal("raw_events" in (conn.db as Record<string, Record<string, unknown>>)[dbName]!, true);
+    assert.equal(conn.info().tables.some((tb) => tb.table === "raw_events"), true);
+    const rawFrame = (conn.db as unknown as Record<string, Record<string, import("../spec/contracts.ts").AnyFrame>>)[dbName]!["raw_events"]!;
+    assert.equal(await rawFrame.count(), 2n);
+
+    // Dropping a table + refresh() removes it from conn.db
+    await conn.exec("DROP TABLE raw_events");
+    await conn.refresh();
+    const afterDropDb = (conn.db as Record<string, Record<string, unknown>>)[dbName];
+    assert.equal(afterDropDb !== undefined && "raw_events" in afterDropDb, false);
+    assert.equal(conn.info().tables.some((tb) => tb.table === "raw_events"), false);
+
+    // 3. loadTable() from JS rows with inferred schema
+    const tradesFrame = await conn.loadTable("trades", [
+      { id: 1, sym: "AAPL", px: 185.5, active: true, note: "open" },
+      { id: 2, sym: "MSFT", px: 420.0, active: false, note: null },
+    ]);
+    assert.equal(await tradesFrame.exists(), true);
+    assert.equal(await tradesFrame.count(), 2n);
+    const loadedRows = (await tradesFrame.sortBy("id").collect()).toObjects();
+    assert.deepEqual(loadedRows, [
+      { id: 1, sym: "AAPL", px: 185.5, active: true, note: "open" },
+      { id: 2, sym: "MSFT", px: 420.0, active: false, note: null },
+    ]);
+    // Also exposed via conn.db after automatic refresh()
+    assert.equal("trades" in (conn.db as Record<string, Record<string, unknown>>)[dbName]!, true);
+
+    // replace: false rejects existing table; replace: true replaces it
+    await assert.rejects(
+      () => conn.loadTable("trades", [{ id: 9, sym: "X", px: 1.0, active: true, note: null }], { replace: false }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER",
+    );
+    // Bad row fails BEFORE dropping existing table!
+    await assert.rejects(
+      () => conn.loadTable("trades", [{ id: "not-an-int" as never }], { columns: { id: t.Int32 }, replace: true }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+    );
+    assert.equal(await tradesFrame.count(), 2n, "failed loadTable() must not drop existing table");
+
+    const replaced = await conn.loadTable(
+      "trades",
+      [{ id: 10, sym: "NVDA", px: 900.0, active: true, note: "replaced" }],
+      { replace: true },
+    );
+    assert.equal(await replaced.count(), 1n);
+
+    // 4. loadTable() from a fetched/in-memory Table with exact Decimal/Date/DateTime64/Nullable/Array/Map & hostile strings (L8)
+    const srcTbl = fromRows(
+      [
+        {
+          id: 1n,
+          amt: "123.45",
+          day: "2025-06-15",
+          ts: "2025-06-15T12:34:56.789Z",
+          txt: "O'Brien'; DROP TABLE trades; --\n\t\\",
+          tags: ["alpha", "beta"],
+          opt: null,
+        },
+        {
+          id: 2n,
+          amt: "-0.50",
+          day: "2025-06-16",
+          ts: "2025-06-16T00:00:00.000Z",
+          txt: "plain",
+          tags: [],
+          opt: "present",
+        },
+      ],
+      {
+        columns: {
+          id: t.Int64,
+          amt: t.Decimal(18, 2),
+          day: t.Date32,
+          ts: t.DateTime64(3, "UTC"),
+          txt: t.String,
+          tags: t.Array(t.String),
+          opt: t.Nullable(t.String),
+        },
+      },
+    );
+    const hostileName = "dx`575; DROP TABLE trades";
+    const copiedFrame = await conn.loadTable(hostileName, srcTbl);
+    const roundTripped = await copiedFrame.sortBy("id").collect();
+    assert.equal(roundTripped.numRows, 2);
+    assert.equal(roundTripped.first()!.id, 1n);
+    assert.equal(String(roundTripped.first()!.amt), "123.45");
+    assert.equal(String(roundTripped.first()!.day), "2025-06-15");
+    assert.equal(String(roundTripped.first()!.ts), "2025-06-15T12:34:56.789Z");
+    assert.equal(roundTripped.first()!.txt, "O'Brien'; DROP TABLE trades; --\n\t\\");
+    assert.deepEqual(roundTripped.first()!.tags, ["alpha", "beta"]);
+    assert.equal(roundTripped.first()!.opt, null);
+    // Original trades table was NOT touched by SQL injection attempts in table name or string values!
+    assert.equal(await replaced.count(), 1n);
+
+    // 5. Batching (>1000 rows) inserts every row cleanly
+    const manyRows = Array.from({ length: 1250 }, (_, i) => ({ idx: i, tag: `row_${i}` }));
+    const bigFrame = await conn.loadTable("many_rows", manyRows);
+    assert.equal(await bigFrame.count(), 1250n);
+    assert.equal((await bigFrame.filter((r) => r.idx.eq(1249)).one()).tag, "row_1249");
+
+    // Empty rows with explicit columns creates empty table
+    const emptyLoaded = await conn.loadTable("empty_tbl", [], { columns: { k: t.Int32, v: t.String } });
+    assert.equal(await emptyLoaded.exists(), false);
+    assert.equal(await emptyLoaded.count(), 0n);
+  } finally {
+    await conn[Symbol.asyncDispose]();
+  }
+  await assert.rejects(() => conn.refresh(), (e: unknown) => e instanceof ChdfError && e.code === "E-OFFLINE");
+
+  // 6. Persistent path shorthand connectLocal(dir) persists across sessions
+  const persistDir = mkdtempSync(join(tmpdir(), "chdf-local-shorthand-"));
+  try {
+    const cWrite = await connectLocal(persistDir);
+    await cWrite.exec("CREATE TABLE persisted_t (n Int32) ENGINE = MergeTree ORDER BY n");
+    await cWrite.exec("INSERT INTO persisted_t VALUES (7), (11)");
+    await cWrite[Symbol.asyncDispose]();
+
+    const cRead = await connectLocal(persistDir);
+    try {
+      const db0 = Object.keys(cRead.db)[0]!;
+      const f = (cRead.db as unknown as Record<string, Record<string, import("../spec/contracts.ts").AnyFrame>>)[db0]!["persisted_t"]!;
+      assert.equal(await f.count(), 2n);
+    } finally {
+      await cRead[Symbol.asyncDispose]();
+    }
+  } finally {
+    rmSync(persistDir, { recursive: true, force: true });
+  }
+});
 
