@@ -4039,7 +4039,7 @@ test("S16, L9 [fixture]: toLocal() resample() matches ClickHouse across sub-day 
     const remoteD = conn.attach(dRef);
     const localD = toLocal(await remoteD.collect());
 
-    const fills: readonly Parameters<typeof tsRef.resample>[1]["fill"][] = [
+    const fills: readonly NonNullable<Parameters<typeof tsRef.resample>[1]>["fill"][] = [
       "none",
       "locf",
       "zero",
@@ -5173,4 +5173,186 @@ test("L1, L10 [fixture]: LocalFrame.exists()/count() (with { now } and expect() 
   assert.equal(codeOf(() => violated.count()), "E-LAW");
 });
 
+test("L2, L8, L10, S2, S4, S5, S8, S16 [fixture]: #569 LocalFrame composition sugar matches ClickHouse across fillNull, dropNull, cast, assignEach, countBy, groupBy, topN, mixed select, selectMatching, ratio-safe withTotals, pivot, and resample E-ROLE (decision 0188)", async () => {
+  const tblName = `chdf_local_569_${Date.now().toString(36)}`;
+  db.exec(`CREATE TABLE default.${tblName} (
+    id UInt32,
+    grp String,
+    sub Nullable(String),
+    status Enum8('open' = 1, 'closed' = 2),
+    num Float64,
+    den Float64,
+    opt_val Nullable(Float64),
+    score Int32,
+    ts DateTime64(3, 'UTC'),
+    yr UInt16
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO default.${tblName} VALUES
+    (1, 'A', 'x',  'open',   10.0,  2.0,  1.5, 90, '2026-01-01 01:00:00.000', 2025),
+    (2, 'A', 'y',  'closed', 30.0, 10.0, NULL, 80, '2026-01-01 12:00:00.000', 2026),
+    (3, 'A', NULL, 'open',   20.0,  8.0,  2.5, 80, '2026-01-02 03:00:00.000', 2026),
+    (4, 'B', 'x',  'closed', 40.0,  4.0,  3.0, 90, '2026-01-01 05:00:00.000', 2025),
+    (5, 'B', 'z',  'closed', 60.0, 16.0, NULL, 70, '2026-01-02 06:00:00.000', 2026)`);
+
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const remote = conn.attach(
+      tableRef("default", tblName, {
+        id: t.UInt32,
+        grp: t.String,
+        sub: t.Nullable(t.String),
+        status: t.Enum("open", "closed"),
+        num: t.Float64,
+        den: t.Float64,
+        opt_val: t.Nullable(t.Float64),
+        score: t.Int32,
+        ts: t.DateTime64(3, "UTC"),
+        yr: t.UInt16,
+      }),
+    );
+    const fetched = await remote.sortBy("id").collect();
+    const lf = toLocal(fetched);
+
+    const pairs = [
+      [
+        "fillNull record",
+        remote.fillNull({ opt_val: 0, sub: "none" }).sortBy("id"),
+        lf.fillNull({ opt_val: 0, sub: "none" }).sortBy("id"),
+      ],
+      [
+        "fillNull callback",
+        remote.fillNull((r) => ({ opt_val: r.num })).sortBy("id"),
+        lf.fillNull((r) => ({ opt_val: r.num })).sortBy("id"),
+      ],
+      [
+        "dropNull named",
+        remote.dropNull("opt_val").sortBy("id"),
+        lf.dropNull("opt_val").sortBy("id"),
+      ],
+      [
+        "dropNull 0-arg",
+        remote.dropNull().sortBy("id"),
+        lf.dropNull().sortBy("id"),
+      ],
+      [
+        "cast",
+        remote.cast({ score: t.Float64, yr: t.String }).sortBy("id"),
+        lf.cast({ score: t.Float64, yr: t.String }).sortBy("id"),
+      ],
+      [
+        "assignEach explicit array",
+        remote.assignEach(["num", "den"], (c) => c.mul(2)).sortBy("id"),
+        lf.assignEach(["num", "den"], (c) => c.mul(2)).sortBy("id"),
+      ],
+      [
+        "assignEach regex",
+        remote.assignEach(/^opt_/, (c) => c.fillNull(-1)).sortBy("id"),
+        lf.assignEach(/^opt_/, (c) => c.fillNull(-1)).sortBy("id"),
+      ],
+      [
+        "countBy default",
+        remote.countBy("grp"),
+        lf.countBy("grp"),
+      ],
+      [
+        "countBy dropNull + custom as",
+        remote.countBy("sub", { as: "rows", dropNull: true }),
+        lf.countBy("sub", { as: "rows", dropNull: true }),
+      ],
+      [
+        "variadic groupBy + count()",
+        remote.groupBy("grp", "status").count("n").sortBy("grp", "status"),
+        lf.groupBy("grp", "status").count("n").sortBy("grp", "status"),
+      ],
+      [
+        "mixed groupBy (existing + computed)",
+        remote.groupBy("grp", { day: (r) => r.ts.dt.floor("1d") }).agg((r) => ({ s: r.num.sum(), n: count() })).sortBy("grp", "day"),
+        lf.groupBy("grp", { day: (r) => r.ts.dt.floor("1d") }).agg((r) => ({ s: r.num.sum(), n: count() })).sortBy("grp", "day"),
+      ],
+      [
+        "topN global no ties",
+        remote.topN(2, [desc("score"), "id"]).select("id", "score"),
+        lf.topN(2, [desc("score"), "id"]).select("id", "score"),
+      ],
+      [
+        "topN grouped no ties",
+        remote.topN(2, [desc("score"), "id"], { by: "grp" }).select("grp", "id", "score").sortBy("grp", "id"),
+        lf.topN(2, [desc("score"), "id"], { by: "grp" }).select("grp", "id", "score").sortBy("grp", "id"),
+      ],
+      [
+        "topN grouped with ties",
+        remote.topN(2, desc("score"), { by: "grp", ties: true }).select("grp", "id", "score").sortBy("grp", "id"),
+        lf.topN(2, desc("score"), { by: "grp", ties: true }).select("grp", "id", "score").sortBy("grp", "id"),
+      ],
+      [
+        "mixed select",
+        remote.select("id", "grp", { rate: (r) => r.num.div(r.den).round(2), alias_s: "status", bonus: expr`score + 10` }).sortBy("id"),
+        lf.select("id", "grp", { rate: (r) => r.num.div(r.den).round(2), alias_s: "status", bonus: expr`score + 10` }).sortBy("id"),
+      ],
+      [
+        "selectMatching",
+        remote.selectMatching(/^(id|grp|status)$/).sortBy("id"),
+        lf.selectMatching(/^(id|grp|status)$/).sortBy("id"),
+      ],
+      [
+        "ratio-safe withTotals() after sortBy",
+        remote.groupBy("grp").agg((r) => ({ total_num: r.num.sum(), rate: r.num.sum().div(r.den.sum()).round(2), uniq_sub: r.sub.nunique() })).sortBy(desc("total_num")).withTotals(),
+        lf.groupBy("grp").agg((r) => ({ total_num: r.num.sum(), rate: r.num.sum().div(r.den.sum()).round(2), uniq_sub: r.sub.nunique() })).sortBy(desc("total_num")).withTotals(),
+      ],
+      [
+        "groupBy().withTotals().count() with dropNull",
+        remote.groupBy("sub", { dropNull: true }).count("n").sortBy("sub").withTotals(),
+        lf.groupBy("sub", { dropNull: true }).count("n").sortBy("sub").withTotals(),
+      ],
+      [
+        "withTotals() on empty input",
+        remote.filter((r) => r.id.gt(999)).groupBy("grp").agg((r) => ({ n: count(), s: r.num.sum() }), { totals: true }),
+        lf.filter((r) => r.id.gt(999)).groupBy("grp").agg((r) => ({ n: count(), s: r.num.sum() }), { totals: true }),
+      ],
+      [
+        "withTotals() with __chdf_is_total measure collision",
+        remote.groupBy("grp").agg(() => ({ __chdf_is_total: count() })).sortBy("grp").withTotals(),
+        lf.groupBy("grp").agg(() => ({ __chdf_is_total: count() })).sortBy("grp").withTotals(),
+      ],
+      [
+        "pivot Enum auto-inferred + sortBy + withTotals",
+        remote.pivot({ by: "grp", on: "status", total: true }).sortBy("grp").withTotals(),
+        lf.pivot({ by: "grp", on: "status", total: true }).sortBy("grp").withTotals(),
+      ],
+      [
+        "pivot numeric values + composite ratio agg + total",
+        remote.pivot({ by: "grp", on: "yr", values: [2025, 2026], agg: (r) => r.num.sum().div(r.den.sum().nullIf(0)).round(2), total: "overall" }).sortBy("grp"),
+        lf.pivot({ by: "grp", on: "yr", values: [2025, 2026], agg: (r) => r.num.sum().div(r.den.sum().nullIf(0)).round(2), total: "overall" }).sortBy("grp"),
+      ],
+      [
+        "pivot ungrouped",
+        remote.pivot({ on: "status", total: true }),
+        lf.pivot({ on: "status", total: true }),
+      ],
+    ] as const;
+
+    for (const [label, rem, loc] of pairs) {
+      assertCloseTables(await rem.collect(), loc.collect(), label);
+    }
+
+    // dropNull proves law.notNull in LocalFrame ledger too!
+    const provedLocal = lf.dropNull("opt_val").expect(law.notNull("opt_val"));
+    assert.equal(provedLocal.ledger().laws[0]?.verdict, "proved");
+
+    // LocalFrame.resample() without { on } throws E-ROLE (local frames carry no eventTime role).
+    assert.equal(codeOf(() => lf.resample("1d")), "E-ROLE");
+    assert.equal(codeOf(() => lf.resample("1d", { by: "grp" })), "E-ROLE");
+
+    // Error parity on LocalFrame
+    assert.equal(codeOf(() => lf.selectMatching(/^zz_nothing$/)), "E-TYPE");
+    assert.equal(codeOf(() => lf.withTotals()), "E-TYPE");
+    assert.equal(codeOf(() => lf.agg(() => ({ n: count() })).withTotals()), "E-TYPE");
+    assert.equal(codeOf(() => lf.pivot({ by: "grp", on: "grp" } as never)), "E-TYPE");
+    assert.equal(codeOf(() => lf.pivot({ on: "status", agg: (r) => r.num as never })), "E-COMBO");
+    assert.equal(codeOf(() => lf.pivot({ by: "grp", on: "status", total: "open" })), "E-DUPCOL");
+  } finally {
+    await conn.disconnect();
+    db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  }
+});
 

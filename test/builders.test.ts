@@ -650,28 +650,39 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "law.matches": [() => law, "s", "^a"],
     "law.causal": [() => law, { granularity: "sequence" }],
     "ParamBuilder.optional": [() => param, "n", t.UInt32],
-    "Grouped.agg": [() => probe.groupBy("s"), () => ({ rows: count() })],
+    "Grouped.agg": [() => probe.groupBy("s"), () => ({ rows: count() }), { totals: true }],
+    "Grouped.count": [() => probe.groupBy("s"), "rows"],
+    "Grouped.withTotals": [() => probe.groupBy("s")],
     "Resampled.agg": [() => probe.resample("5m", { on: "ts" }), () => ({ rows: count() })],
     "Frame.col": [() => probe, "n"],
     "Frame.filter": [() => probe, r.b, (row: typeof r) => row.n.gt(1), [r.x.gt(0)]],
     "Frame.qualify": [() => probe, (row: typeof r) => row.n.gt(1), r.b],
     "Frame.select": [() => probe, "n", "s", "x"],
+    "Frame.selectMatching": [() => probe, /^s/],
     "Frame.drop": [() => probe, "a", "m"],
     "Frame.dropMatching": [() => probe, /^a/],
     "Frame.rename": [() => probe, { n: "count" }],
     "Frame.renameWith": [() => probe, { prefix: "p_" }],
     "Frame.assign": [() => probe, (row: typeof r) => ({ twice: row.n.mul(2) })],
+    "Frame.assignEach": [() => probe, ["n"], (col: typeof r.n) => col.add(1)],
+    "Frame.fillNull": [() => probe, { q: 0 }],
+    "Frame.dropNull": [() => probe, "q", "s"],
+    "Frame.cast": [() => probe, { n: t.Int64 }],
     "Frame.explode": [() => probe, "a", { as: "el", outer: true }],
     "Frame.sortBy": [() => probe, "s", { by: "n", dir: "desc", nulls: "first" }, r.x],
     "Frame.limit": [() => probe, 10, { offset: 5 }],
     "Frame.limitBy": [() => probe, 10, { by: "n", offset: 5 }],
+    "Frame.topN": [() => probe, 5, "n", { by: "s", ties: false }],
     "Frame.distinct": [() => probe],
     "Frame.distinctValues": [() => probe, "s", { dropNull: true }],
     "Frame.valueCounts": [() => probe, "s", { order: "value", dropNull: true }],
+    "Frame.countBy": [() => probe, "s", "e"],
     "Frame.nanToNull": [() => probe],
     "Frame.last": [() => probe, "7d", { on: "ts" }],
     "Frame.groupBy": [() => probe, ["s", "e"], { dropNull: true }],
     "Frame.agg": [() => probe, (row: typeof r) => ({ total: row.n.sum() })],
+    "Frame.withTotals": [() => probe.groupBy("s").agg(() => ({ rows: count() }))],
+    "Frame.pivot": [() => probe, { by: "s", on: "e", values: ["up", "down"], agg: () => count(), total: true }],
     "Frame.resample": [() => probe, "1mo", { on: "ts", by: ["s"], tz: "UTC", label: "right", fill: { policy: "locf", stalenessCap: "1d" } }],
     "Frame.join": [() => probe, other, { on: "n", how: "left", where: (left: typeof r, right: typeof r) => left.x.lt(right.x), suffix: "_o", nullsEqual: false, expect: "m:1", validate: false }],
     "Frame.leftJoin": [() => probe, other, { on: "n", where: (left: typeof r, right: typeof r) => left.x.lt(right.x), suffix: "_o", nullsEqual: false, expect: "m:1", validate: false }],
@@ -798,20 +809,32 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "LocalFrame.filter": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), { n: 1 }, { m: 2 }],
     "LocalFrame.qualify": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), (row: any) => row.n.gt(0), { n: 1 }],
     "LocalFrame.select": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "n", "m"],
+    "LocalFrame.selectMatching": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), /^n/],
     "LocalFrame.drop": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }, { info: { name: "k", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([3]) }, readValue: () => 3 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "m", "k"],
     "LocalFrame.dropMatching": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), /^m/],
     "LocalFrame.rename": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), { n: "n2" }],
     "LocalFrame.renameWith": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), { prefix: "p_" }],
     "LocalFrame.assign": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), (row: any) => ({ doubled: row.n.mul(2) })],
+    "LocalFrame.assignEach": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), ["n"], (col: any) => col.add(1)],
+    "LocalFrame.fillNull": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Nullable(Int32)", dtype: { kind: "nullable", inner: { kind: "int", bits: 32, signed: true } } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), { n: 0 }],
+    "LocalFrame.dropNull": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "n", "m"],
+    "LocalFrame.cast": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), { n: t.Int64 }],
     "LocalFrame.explode": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "a", typeText: "Array(Int32)", dtype: { kind: "array", item: { kind: "int", bits: 32, signed: true } } }, length: 1, nullCount: 0, storage: { kind: "nested" }, readValue: () => [1, 2] }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "a", { as: "el", outer: true }],
     "LocalFrame.distinct": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never)],
     "LocalFrame.sortBy": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "n", "m"],
     "LocalFrame.limit": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), 1, { offset: 0 }],
     "LocalFrame.limitBy": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), 1, { by: "n", offset: 0 }],
+    "LocalFrame.topN": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), 1, "n", { by: "m", ties: false }],
     "LocalFrame.head": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), 1],
     "LocalFrame.show": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), 1],
-    "LocalFrame.groupBy": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "n"],
+    "LocalFrame.countBy": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "n", "m"],
+    "LocalFrame.groupBy": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "n", "m"],
+    "LocalGrouped.agg": [() => (chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never) as any).groupBy("n"), () => ({ rows: count() }), { totals: true }],
+    "LocalGrouped.count": [() => (chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never) as any).groupBy("n"), "rows"],
+    "LocalGrouped.withTotals": [() => (chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never) as any).groupBy("n")],
     "LocalFrame.agg": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), { total: chdf.count() }],
+    "LocalFrame.withTotals": [() => (chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never) as any).groupBy("n").agg(() => ({ rows: count() }))],
+    "LocalFrame.pivot": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), { by: "n", on: "m", values: [2], agg: () => count(), total: true }],
     "LocalFrame.join": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }), { on: "n", how: "full" }],
     "LocalFrame.leftJoin": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }), { on: "n" }],
     "LocalFrame.semiJoin": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }), { on: "n" }],
@@ -2418,6 +2441,126 @@ test("S15, S27 [fixture]: (#529) calendar primitives, { tz } on addMonths/addDay
   assert.equal(code(() => cal.select((r) => ({ x: r.unz.cast(t.Date32) })).sql()), "E-CAPABILITY");
   assert.equal(code(() => cal.select((r) => ({ x: r.d.cast(t.DateTime()) })).sql()), "E-CAPABILITY");
 });
+
+test("L1, L2, L8, L11, L12, S5, S8, S16 [fixture]: #569 composition sugar desugars with zero new IR, preserves proofs/roles, and rejects invalid inputs (decision 0188)", () => {
+  // 1. fillNull
+  assert.equal(bytes(probe.fillNull({ q: 0 })), bytes(probe.assign((r) => ({ q: r.q.fillNull(0) }))));
+  assert.equal(bytes(probe.fillNull((r) => ({ q: r.x }))), bytes(probe.assign((r) => ({ q: r.q.fillNull(r.x) }))));
+  assert.equal(probe.fillNull({}), probe);
+  assert.equal(cols(probe.fillNull({ q: 0 })).find((c) => c.name === "q")?.rt.nullable, false);
+  assert.equal(cols(probe.fillNull((r) => ({ q: r.q }))).find((c) => c.name === "q")?.rt.nullable, true);
+  assert.equal(code(() => probe.fillNull({ missing: 0 } as never)), "E-NAME");
+  assert.equal(code(() => probe.fillNull({ q: "bad" } as never)), "E-TYPE");
+  assert.equal(code(() => probe.fillNull([1] as never)), "E-TYPE");
+
+  // 2. dropNull + law.notNull proof
+  assert.equal(bytes(probe.dropNull("q")), bytes(probe.filter((r) => r.q.notNull())));
+  assert.equal(bytes(probe.dropNull()), bytes(probe.filter((r) => r.q.notNull())));
+  const noNulls = probe.select("n", "s");
+  assert.equal(noNulls.dropNull(), noNulls);
+  const provedNotNull = probe.dropNull("q").expect(law.notNull("q"));
+  assert.equal(provedNotNull.ledger().laws[0]?.verdict, "proved");
+  assert.equal(code(() => tableRef("probe", "dynamic").dropNull()), "E-TYPE");
+  assert.equal(code(() => probe.dropNull("missing" as never)), "E-NAME");
+
+  // 3. cast
+  assert.equal(
+    bytes(probe.cast({ n: t.Float64, q: t.String })),
+    bytes(probe.assign((r) => ({ n: r.n.cast(t.Float64), q: r.q.cast(t.String) }))),
+  );
+  assert.equal(probe.cast({}), probe);
+  assert.equal(code(() => probe.cast({ n: "Float64" } as never)), "E-TYPE");
+  assert.equal(code(() => probe.cast({ missing: t.String } as never)), "E-NAME");
+
+  // 4. assignEach
+  const seenNames: string[] = [];
+  const eachArr = probe.assignEach(["n", "x"], (c, name) => {
+    seenNames.push(name);
+    return c.cast(t.Float64);
+  });
+  assert.deepEqual(seenNames, ["n", "x"]);
+  assert.equal(bytes(eachArr), bytes(probe.assign((r) => ({ n: r.n.cast(t.Float64), x: r.x.cast(t.Float64) }))));
+  assert.equal(bytes(probe.assignEach(/^q$/, (c) => c.fillNull(0))), bytes(probe.fillNull({ q: 0 })));
+  assert.equal(probe.assignEach(/^zz_none$/, (c) => c), probe);
+  assert.equal(code(() => tableRef("probe", "dynamic").assignEach(/^a/, (c) => c)), "E-TYPE");
+  assert.equal(code(() => probe.assignEach(["missing"] as never, (c) => c)), "E-NAME");
+  assert.equal(code(() => probe.assignEach(["n"], 123 as never)), "E-TYPE");
+
+  // 5. countBy, Grouped.count, variadic/mixed groupBy
+  assert.equal(bytes(probe.groupBy("s").count()), bytes(probe.groupBy("s").agg(() => ({ count: count() }))));
+  assert.equal(bytes(probe.groupBy("s").count("n_rows")), bytes(probe.groupBy("s").agg(() => ({ n_rows: count() }))));
+  assert.equal(bytes(probe.groupBy("s", "e").count()), bytes(probe.groupBy(["s", "e"]).count()));
+  assert.equal(
+    bytes(probe.groupBy("s", { day: (r) => r.ts.dt.floor("1d") }, { dropNull: true }).count("rows")),
+    bytes(probe.groupBy((r) => ({ s: r.s, day: r.ts.dt.floor("1d") }), { dropNull: true }).agg(() => ({ rows: count() }))),
+  );
+  assert.equal(
+    bytes(probe.countBy("s", "e", { as: "rows", sort: false, dropNull: true })),
+    bytes(probe.groupBy(["s", "e"], { dropNull: true }).agg(() => ({ rows: count() }))),
+  );
+  assert.equal(
+    bytes(probe.countBy("s")),
+    bytes(probe.groupBy("s").agg(() => ({ count: count() })).sortBy({ by: "count", dir: "desc" }, "s")),
+  );
+  assert.equal(code(() => (probe as any).countBy()), "E-TYPE");
+  assert.equal(code(() => probe.countBy("s", { sort: "yes" } as never)), "E-TYPE");
+  assert.equal(code(() => probe.groupBy("s", "s" as never).count()), "E-DUPCOL");
+
+  // 6. topN
+  assert.equal(bytes(probe.topN(3, "n")), bytes(probe.sortBy("n").limit(3)));
+  assert.equal(bytes(probe.topN(3, [{ by: "n", dir: "desc" }, "s"], { by: "e" })), bytes(probe.sortBy({ by: "n", dir: "desc" }, "s").limitBy(3, { by: "e" })));
+  const topTies = probe.topN(2, { by: "n", dir: "desc" }, { by: "s", ties: true });
+  assert.equal((topTies.toIR().root as { kind: string }).kind, "filter");
+  assert.equal(code(() => probe.topN(-1, "n")), "E-TYPE");
+  assert.equal(code(() => probe.topN(2, [] as never)), "E-TYPE");
+  assert.equal(code(() => probe.topN(2, "n", { ties: "yes" } as never)), "E-TYPE");
+
+  // 7. Mixed select & selectMatching
+  const mixSel = probe.select("s", { doubled: (r) => r.n.mul(2), alias_x: "x" }, "e");
+  assert.deepEqual(cols(mixSel).map((c) => c.name), ["s", "doubled", "alias_x", "e"]);
+  assert.equal(
+    bytes(mixSel),
+    bytes(probe.select((r) => ({ s: r.s, doubled: r.n.mul(2), alias_x: r.x, e: r.e }))),
+  );
+  assert.equal(code(() => (probe as any).select((r: typeof probe.c) => ({ n: r.n }), "s")), "E-TYPE");
+  const sm = probe.selectMatching(/^(s|e)$/);
+  assert.deepEqual(cols(sm).map((c) => c.name), ["s", "e"]);
+  assert.equal(bytes(sm), bytes(probe.select("s", "e")));
+  assert.equal(code(() => probe.selectMatching(/^zz_nothing$/)), "E-TYPE");
+  assert.equal(code(() => tableRef("probe", "dynamic").selectMatching(/^a/)), "E-TYPE");
+  assert.equal(code(() => probe.selectMatching("s" as never)), "E-TYPE");
+
+  // 8. withTotals & pivot
+  const wt1 = probe.groupBy("s").withTotals().agg((r) => ({ total: r.n.sum() }));
+  const wt2 = probe.groupBy("s").agg((r) => ({ total: r.n.sum() }), { totals: true });
+  const wt3 = probe.groupBy("s").agg((r) => ({ total: r.n.sum() })).withTotals();
+  assert.equal(bytes(wt1), bytes(wt2));
+  assert.equal(bytes(wt2), bytes(wt3));
+  assert.equal(code(() => probe.withTotals()), "E-TYPE");
+  assert.equal(code(() => probe.agg(() => ({ rows: count() })).withTotals()), "E-TYPE");
+  assert.equal(code(() => probe.groupBy("s").agg({}).withTotals()), "E-TYPE");
+  assert.equal(code(() => probe.groupBy("a").withTotals().count()), "E-TYPE");
+  assert.equal(code(() => probe.groupBy("s").agg(() => ({ rows: count() })).sortBy((r) => r.rows.sum().over()).withTotals()), "E-TYPE");
+
+  const pivAuto = probe.pivot({ by: "s", on: "e", total: true });
+  assert.deepEqual(cols(pivAuto).map((c) => c.name), ["s", "up", "down", "total"]);
+  assert.equal(code(() => probe.pivot({ by: "s", on: "s" } as never)), "E-TYPE");
+  assert.equal(code(() => probe.pivot({ on: "e", values: [] })), "E-TYPE");
+  assert.equal(code(() => probe.pivot({ on: "a" as never, values: ["x"] })), "E-TYPE");
+  assert.equal(code(() => probe.pivot({ on: "e", agg: (r) => r.n as never })), "E-COMBO");
+  assert.equal(code(() => probe.pivot({ on: "e", agg: () => sql`count()`.as(t.UInt64) as never })), "E-COMBO");
+  assert.equal(code(() => probe.pivot({ on: "e", agg: () => chdf.rank({ orderBy: "n" }) as never })), "E-COMBO");
+  assert.equal(code(() => probe.pivot({ by: "s", on: "e", total: "up" })), "E-DUPCOL");
+
+  // 9. Role-defaulted resample.on
+  const timed = probe.withRoles({ eventTime: "ts" });
+  assert.equal(
+    bytes(timed.resample("1d").agg(() => ({ rows: count() }))),
+    bytes(timed.resample("1d", { on: "ts" }).agg(() => ({ rows: count() }))),
+  );
+  assert.equal(code(() => probe.resample("1d").agg(() => ({ rows: count() }))), "E-ROLE");
+});
+
 
 
 

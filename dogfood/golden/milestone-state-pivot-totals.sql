@@ -1,0 +1,23 @@
+-- milestone-state-pivot-totals: For each milestone, how many issues are open vs closed, with a grand-total row?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, issues)
+--     .filter(milestone.ne('':String))
+--     .groupBy(milestone: milestone).agg(open: count().where(state.eq('open':Enum8('open' = 1, 'closed' = 2))), closed: count().where(state.eq('closed':Enum8('open' = 1, 'closed' = 2))), total: count())
+--     .select(milestone: milestone.cast(Nullable(String)), open: open, closed: closed, total: total, __chdf_is_total: 0:UInt8)
+--     .union(scan(chdf, issues).filter(milestone.ne('':String)).agg(open: count().where(state.eq('open':Enum8('open' = 1, 'closed' = 2))), closed: count().where(state.eq('closed':Enum8('open' = 1, 'closed' = 2))), total: count()).select(milestone: null:Nullable(String), open: open, closed: closed, total: total, __chdf_is_total: 1:UInt8))
+--     .sortBy(__chdf_is_total.asc(), milestone.asc())
+--     .select(milestone: milestone, open: open, closed: closed, total: total)
+-- plan 7b8619a3cf9ccb1160f399e89d478458
+SELECT _chdf_3.`_chdf_u0` AS `milestone`, _chdf_3.`_chdf_u1` AS `open`, _chdf_3.`_chdf_u2` AS `closed`, _chdf_3.`_chdf_u3` AS `total` FROM ((SELECT toNullable(toString(_chdf_0.`milestone`)) AS `_chdf_u0`, countIf((_chdf_0.`state` = {_chdf_p1:String})) AS `_chdf_u1`, countIf((_chdf_0.`state` = {_chdf_p2:String})) AS `_chdf_u2`, count() AS `_chdf_u3`, {_chdf_p3:UInt8} AS `_chdf_u4` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`milestone` != {_chdf_p0:String}) GROUP BY _chdf_0.`milestone`) UNION ALL (SELECT CAST(NULL AS Nullable(String)) AS `_chdf_u0`, _chdf_2.`_chdf_b0` AS `_chdf_u1`, _chdf_2.`_chdf_b1` AS `_chdf_u2`, _chdf_2.`_chdf_b2` AS `_chdf_u3`, {_chdf_p4:UInt8} AS `_chdf_u4` FROM (SELECT countIf((_chdf_1.`state` = {_chdf_p1:String})) AS `_chdf_b0`, countIf((_chdf_1.`state` = {_chdf_p2:String})) AS `_chdf_b1`, count() AS `_chdf_b2` FROM `chdf`.`issues` AS _chdf_1 WHERE (_chdf_1.`milestone` != {_chdf_p0:String})) AS _chdf_2)) AS _chdf_3 ORDER BY _chdf_3.`_chdf_u4` ASC NULLS LAST, _chdf_3.`_chdf_u0` ASC NULLS LAST
+-- _chdf_p0 String = ""
+-- _chdf_p1 String = "open"
+-- _chdf_p2 String = "closed"
+-- _chdf_p3 UInt8 = "0"
+-- _chdf_p4 UInt8 = "1"
+-- on the fixture:
+--   milestone	open	closed	total
+--   M0	6	4	10
+--   M1A	4	0	4
+--   \N	10	4	14

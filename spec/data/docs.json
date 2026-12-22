@@ -148,8 +148,12 @@
       "example": ".filter((r) => r.price.ge(500000))"
     },
     "select": {
-      "summary": "Choose output columns, compute projected expressions, or rename columns via `{ alias: \"col\" }`.",
-      "example": ".select(\"date\", \"town\", \"price\")"
+      "summary": "Choose output columns, compute projected expressions, rename via `{ alias: \"col\" }`, or mix names and `{ alias: ... }` records.",
+      "example": ".select(\"date\", \"town\", { kPrice: (r) => r.price.div(1000).round(1) })"
+    },
+    "selectMatching": {
+      "summary": "Select every column matching a `RegExp` or name predicate, desugaring to `.select(...)` (throws `E-TYPE` if none match).",
+      "example": ".selectMatching(/^pnl_/)"
     },
     "drop": {
       "summary": "Remove one or more columns while keeping all remaining columns.",
@@ -171,6 +175,22 @@
       "summary": "Add new computed columns or replace existing columns while keeping all other columns.",
       "example": ".assign((r) => ({ year: r.date.dt.year() }))"
     },
+    "assignEach": {
+      "summary": "Apply a transform `(col, name) => expr` across a column list, `RegExp`, or predicate in one call, desugaring to `.assign(...)`.",
+      "example": ".assignEach([\"rate_pnl\", \"credit_pnl\"], (c) => c.round(0))"
+    },
+    "fillNull": {
+      "summary": "Replace SQL `NULL`s across one or more columns via `{ [col]: fallback }` or a callback, narrowing non-null fallbacks statically.",
+      "example": ".fillNull({ blocked_by: 0, ci: \"none\" })"
+    },
+    "dropNull": {
+      "summary": "Drop rows where any named column (or any nullable column with 0 args on a known schema) is `NULL`, proving `law.notNull` and narrowing nullability.",
+      "example": ".dropNull(\"closes\", \"merged_at\")"
+    },
+    "cast": {
+      "summary": "Cast one or more columns via `{ [col]: TypeSpec }`, desugaring to `.assign(...)`.",
+      "example": ".cast({ price: t.Float64, id: t.String })"
+    },
     "sortBy": {
       "summary": "Order rows explicitly by one or more columns or sort specs (`asc`/`desc`) with deterministic NULL placement.",
       "example": ".sortBy(desc(\"price\"), asc(\"date\"))"
@@ -182,6 +202,10 @@
     "limitBy": {
       "summary": "Keep the first `n` rows per group key in the frame's current order (`LIMIT n BY`).",
       "example": ".limitBy(3, { by: \"town\" })"
+    },
+    "topN": {
+      "summary": "Keep the top `n` rows globally or per `{ by }` group (with optional `{ ties: true }` via `qualify(rank(...).over(...).le(n))`).",
+      "example": ".topN(5, desc(\"price\"), { by: \"town\", ties: true })"
     },
     "last": {
       "summary": "Filter the event-time column to the most recent time window (`now - back <= t < now`).",
@@ -199,20 +223,32 @@
       "summary": "Count rows per distinct value of a column (pandas `value_counts` equivalent).",
       "example": ".valueCounts(\"type\")"
     },
+    "countBy": {
+      "summary": "Count rows per key group (`groupBy(keys, { dropNull }).count(as)`), sorted descending by count with ascending key tie-breakers by default.",
+      "example": ".countBy(\"milestone\", \"status\")"
+    },
     "nanToNull": {
       "summary": "Convert IEEE `NaN` values to SQL `NULL` across every float column in the frame.",
       "example": ".nanToNull()"
     },
     "groupBy().agg()": {
-      "summary": "Group rows by key columns or expressions and compute aggregate summaries per group.",
-      "example": ".groupBy(\"type\").agg((r) => ({ n: count(), avg: r.price.mean() }))"
+      "summary": "Group rows by variadic/mixed key columns or computed expressions and aggregate per group (also supports `.count(as?)` and `.withTotals()`).",
+      "example": ".groupBy(\"type\", { day: (r) => r.ts.dt.floor(\"1d\") }).agg((r) => ({ n: count(), avg: r.price.mean() }))"
     },
     "agg": {
       "summary": "Aggregate the entire frame into a single summary row (no group keys).",
       "example": ".agg((r) => ({ total: count(), sum: r.price.sum() }))"
     },
+    "withTotals": {
+      "summary": "Append a ratio-safe grand-total row with NULL scalar group keys via pure `union()` (re-evaluating reductions ungrouped over the pre-agg input).",
+      "example": ".groupBy(\"town\").agg((r) => ({ avg: r.price.mean() })).withTotals()"
+    },
+    "pivot": {
+      "summary": "Pivot rows into wide columns using conditional `.where(r[on].eq(val))` aggregations (auto-inferring `values` on `Enum` columns; `agg` defaults to `count()`).",
+      "example": ".pivot({ by: \"milestone\", on: \"status\", values: [\"done\", \"ready\"], total: true })"
+    },
     "resample().agg()": {
-      "summary": "Bucket timestamps into fixed or calendar intervals and aggregate each bucket (with optional gap fill).",
+      "summary": "Bucket timestamps into fixed or calendar intervals (`on` defaults to the frame's `eventTime` role) and aggregate each bucket with optional gap fill.",
       "example": ".resample(\"1y\", { on: \"created_at\", tz: \"UTC\" }).agg(() => ({ n: count() }))"
     },
     "join": {
@@ -1130,7 +1166,7 @@
       "example": "semanticOverlay(conn, overlay)"
     },
     "toLocal": {
-      "summary": "Wrap a materialized `Table` for zero-network client-side execution: `.c`/`.col()`, `filter`, `qualify`, `select` (names, alias records, computed), `drop`, `dropMatching`, `rename`, `renameWith`, `assign`, `explode`, `distinct`, `distinctValues`, `valueCounts`, `nanToNull`, `sortBy`, `limit`, `limitBy`, `dedup`, `last`, `head`, `show`, `one`, `maybeOne`, `scalar`, `toArrow`, `union`, `unionByName`, `latestBy`, `ledger`, `expect` (`unique`/`notNull`/`between`/`in`/`matches`), `agg`/`groupBy` (`dropNull`, computed keys), `resample`, `ewm`, windows (`over`, `shift`, `cum`, `roll`), all `96` core built-ins, `Map.at`, `relativeTime` (via explicit `{ now }`), `join`/`leftJoin`/`semiJoin`/`antiJoin` (`inner`/`left`/`full`/`semi`/`anti`, `where`), and `asofJoin`.",
+      "summary": "Wrap a materialized `Table` for zero-network client-side execution: `.c`/`.col()`, `filter`, `qualify`, `select` (names, alias/callback records, mixed, computed), `selectMatching`, `drop`, `dropMatching`, `rename`, `renameWith`, `assign`, `assignEach`, `fillNull`, `dropNull`, `cast`, `explode`, `distinct`, `distinctValues`, `valueCounts`, `countBy`, `nanToNull`, `sortBy`, `limit`, `limitBy`, `topN`, `dedup`, `last`, `head`, `show`, `one`, `maybeOne`, `scalar`, `toArrow`, `union`, `unionByName`, `latestBy`, `ledger`, `expect` (`unique`/`notNull`/`between`/`in`/`matches`), `agg`/`groupBy` (variadic/mixed/computed/`dropNull`)`.agg()`/`.count()`/`.withTotals()`, `withTotals`, `pivot`, `resample`, `ewm`, windows (`over`, `shift`, `cum`, `roll`), all `96` core built-ins, `Map.at`, `relativeTime` (via explicit `{ now }`), `join`/`leftJoin`/`semiJoin`/`antiJoin` (`inner`/`left`/`full`/`semi`/`anti`, `where`), and `asofJoin`.",
       "signature": "toLocal(table, { now? })",
       "example": "toLocal(tbl).filter((r) => r.price.gt(500000)).show(5)"
     },

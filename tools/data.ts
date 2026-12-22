@@ -815,8 +815,8 @@ export function signaturesTable(contracts: string, pkgText: string, surfaceText:
   const resampledAgg = interfaceSigs(faces.get("Resampled")!, file, taken).get("agg")?.[0] ?? "(build)";
 
   const verbNames = [
-    "filter", "qualify", "select", "drop", "dropMatching", "rename", "renameWith", "assign", "explode", "sortBy", "limit", "limitBy", "distinct",
-    "distinctValues", "valueCounts", "nanToNull", "last", "groupBy", "agg", "resample",
+    "filter", "qualify", "select", "selectMatching", "drop", "dropMatching", "rename", "renameWith", "assign", "assignEach", "fillNull", "dropNull", "cast", "explode", "sortBy", "limit", "limitBy", "topN", "distinct",
+    "distinctValues", "valueCounts", "countBy", "nanToNull", "last", "groupBy", "agg", "withTotals", "pivot", "resample",
     "join", "leftJoin", "semiJoin", "antiJoin", "asofJoin", "union", "unionByName", "dedup", "latestBy", "pipe", "final", "tap", "untyped", "typed",
     "bind", "cached", "expect", "withRoles",
   ];

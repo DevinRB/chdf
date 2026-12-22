@@ -788,4 +788,40 @@ const dictCall = dictGet("market.venues", "name", trades.c.symbol);
   assert.ok(hasToken(posOf("chdf.where`price > 10") + "chdf.where`".length, "price".length), "semantic token in namespace chdf.where`...`");
 });
 
+test("L2 [fixture]: ts-plugin resolves active formula columns across #569 verbs including groupBy().withTotals().agg(), pivot(), and mixed select()", () => {
+  const code = `
+import { expr, t, tableRef } from "./src/index.ts";
+
+const trades = tableRef("fin", "trades", {
+  sym: t.String,
+  side: t.Enum("buy", "sell"),
+  price: t.Nullable(t.Float64),
+  qty: t.Float64,
+});
+
+const qTot = trades.dropNull("price").groupBy("sym").withTotals().agg({ vwap: expr\`sum(pr)\` });
+const qPiv = trades.fillNull({ price: 0 }).pivot({ by: "sym", on: "side", agg: expr\`sum(qt)\` });
+const qMix = trades.cast({ qty: t.Float64 }).select("sym", { notional: expr\`pr\` });
+const qGb = trades.groupBy("sym", { bucket: expr\`pr\` }).count("n");
+`;
+  const { fileName, service } = createWrappedService(code);
+
+  const totCursor = code.indexOf("expr`sum(pr)`") + "expr`sum(pr".length;
+  const totComps = service.getCompletionsAtPosition(fileName, totCursor, undefined);
+  assert.ok(totComps?.entries.some((e) => e.name === "price"), "groupBy().withTotals().agg() must expose active frame columns");
+
+  const pivCursor = code.indexOf("expr`sum(qt)`") + "expr`sum(qt".length;
+  const pivComps = service.getCompletionsAtPosition(fileName, pivCursor, undefined);
+  assert.ok(pivComps?.entries.some((e) => e.name === "qty"), "pivot() must expose active frame columns");
+
+  const mixCursor = code.indexOf("notional: expr`pr`") + "notional: expr`pr".length;
+  const mixComps = service.getCompletionsAtPosition(fileName, mixCursor, undefined);
+  assert.ok(mixComps?.entries.some((e) => e.name === "price"), "mixed select() must expose active frame columns");
+
+  const gbCursor = code.indexOf("bucket: expr`pr`") + "bucket: expr`pr".length;
+  const gbComps = service.getCompletionsAtPosition(fileName, gbCursor, undefined);
+  assert.ok(gbComps?.entries.some((e) => e.name === "price"), "mixed groupBy() must expose active frame columns");
+});
+
+
 

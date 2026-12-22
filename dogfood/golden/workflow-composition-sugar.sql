@@ -1,0 +1,25 @@
+-- workflow-composition-sugar: For completed workflow runs joined to closing PRs, what are the top 2 workflow-day buckets per workflow (with ties), plus daily totals via role-defaulted resample?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .join(scan(chdf, pulls).filter(closes.isNull().not()).expect(law.notNull('closes')).assign(merged_at: case([merged_at.isNull(), 1767225600:DateTime('UTC')], else: merged_at)).select(head_sha: head_sha, closes: closes), on: ['head_sha'], how: 'semi')
+--     .assign(duration_s: duration_s.cast(Float64))
+--     .assign(duration_s: duration_s.round(decimals: 1))
+--     .select(workflow: workflow, created_at: created_at, dur_s: duration_s, dur_min: duration_s.div(60:Float64).round(decimals: 2))
+--     .groupBy(workflow: workflow, day: created_at.dt.floor(every: 1d)).agg(runs: count())
+--     .filter(rank(orderBy: [runs.desc(), day.asc()]).over(by: [workflow]).le(2:UInt64))
+--     .join(scan(chdf, runs).filter(status.eq('completed':String)).groupBy(workflow: workflow).agg(total_runs: count()), on: ['workflow'], how: 'left')
+--     .join(scan(chdf, runs).filter(status.eq('completed':String)).resample(every: 1d, fill: { policy: 'none' }, label: 'left', on: created_at).groupBy(workflow: workflow).agg(daily_mean_s: duration_s.mean().round(decimals: 2)).rename(created_at: day), on: ['workflow', 'day'], how: 'left')
+--     .select(workflow: workflow, day: day, runs: runs, total_runs: total_runs, daily_mean_s: daily_mean_s)
+--     .sortBy(workflow.asc(), runs.desc(), day.asc())
+-- plan 9e7b26a271107b5bd8f02c66a0b4d2f5
+SELECT _chdf_13.`_chdf_l0` AS `workflow`, _chdf_13.`_chdf_l1` AS `day`, _chdf_13.`_chdf_l2` AS `runs`, _chdf_13.`_chdf_l3` AS `total_runs`, if(_chdf_14.`_chdf_seen` = 1, _chdf_14.`_chdf_r2`, NULL) AS `daily_mean_s` FROM (SELECT _chdf_12.`_chdf_a0` AS `_chdf_l0`, _chdf_12.`_chdf_a1` AS `_chdf_l1`, _chdf_12.`_chdf_a2` AS `_chdf_l2`, _chdf_12.`_chdf_a3` AS `_chdf_l3` FROM (SELECT _chdf_8.`_chdf_l0` AS `_chdf_a0`, _chdf_8.`_chdf_l1` AS `_chdf_a1`, _chdf_8.`_chdf_l2` AS `_chdf_a2`, if(_chdf_9.`_chdf_seen` = 1, _chdf_9.`_chdf_r1`, NULL) AS `_chdf_a3` FROM (SELECT _chdf_6.`_chdf_b0` AS `_chdf_l0`, _chdf_6.`_chdf_b1` AS `_chdf_l1`, _chdf_6.`_chdf_b2` AS `_chdf_l2` FROM (SELECT _chdf_5.`_chdf_a0` AS `_chdf_b0`, _chdf_5.`_chdf_a1` AS `_chdf_b1`, _chdf_5.`_chdf_a2` AS `_chdf_b2`, toUInt8(ifNull((rank() OVER (PARTITION BY _chdf_5.`_chdf_a0` ORDER BY _chdf_5.`_chdf_a2` DESC NULLS LAST, _chdf_5.`_chdf_a1` ASC NULLS LAST) <= {_chdf_p2:UInt64}), 0)) AS `_chdf_b3` FROM (SELECT _chdf_2.`_chdf_l0` AS `_chdf_a0`, toDateTime(toDate32(_chdf_2.`_chdf_l1`, {_chdf_p1:String}), {_chdf_p1:String}) AS `_chdf_a1`, count() AS `_chdf_a2` FROM (SELECT _chdf_0.`workflow` AS `_chdf_l0`, _chdf_0.`created_at` AS `_chdf_l1`, _chdf_0.`head_sha` AS `_chdf_l2` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String})) AS _chdf_2 ALL INNER JOIN (SELECT DISTINCT _chdf_1.`head_sha` AS `_chdf_r0` FROM `chdf`.`pulls` AS _chdf_1 WHERE (NOT (_chdf_1.`closes` IS NULL))) AS _chdf_3 ON (_chdf_2.`_chdf_l2` = _chdf_3.`_chdf_r0`) GROUP BY _chdf_2.`_chdf_l0`, toDateTime(toDate32(_chdf_2.`_chdf_l1`, {_chdf_p1:String}), {_chdf_p1:String})) AS _chdf_5) AS _chdf_6 WHERE (_chdf_6.`_chdf_b3` = 1)) AS _chdf_8 ALL LEFT JOIN (SELECT _chdf_7.`workflow` AS `_chdf_r0`, count() AS `_chdf_r1`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`runs` AS _chdf_7 WHERE (_chdf_7.`status` = {_chdf_p0:String}) GROUP BY _chdf_7.`workflow`) AS _chdf_9 ON (_chdf_8.`_chdf_l0` = _chdf_9.`_chdf_r0`)) AS _chdf_12) AS _chdf_13 ALL LEFT JOIN (SELECT toDateTime(toDate32(_chdf_11.`created_at`, {_chdf_p1:String}), {_chdf_p1:String}) AS `_chdf_r0`, _chdf_11.`workflow` AS `_chdf_r1`, roundBankers(avgOrNull(toUInt128(_chdf_11.`duration_s`)), {_chdf_p3:Int8}) AS `_chdf_r2`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`runs` AS _chdf_11 WHERE (_chdf_11.`status` = {_chdf_p0:String}) GROUP BY toDateTime(toDate32(_chdf_11.`created_at`, {_chdf_p1:String}), {_chdf_p1:String}), _chdf_11.`workflow`) AS _chdf_14 ON (_chdf_13.`_chdf_l0` = _chdf_14.`_chdf_r1`) AND (_chdf_13.`_chdf_l1` = _chdf_14.`_chdf_r0`) ORDER BY _chdf_13.`_chdf_l0` ASC NULLS LAST, _chdf_13.`_chdf_l2` DESC NULLS LAST, _chdf_13.`_chdf_l1` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 String = "UTC"
+-- _chdf_p2 UInt64 = "2"
+-- _chdf_p3 Int8 = "2"
+-- on the fixture:
+--   workflow	day	runs	total_runs	daily_mean_s
+--   ci	2026-11-25 00:00:00	1	6	49

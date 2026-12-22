@@ -18,7 +18,7 @@ TS2345  row expression is not an aggregate measure
 TS2345  a number is not a predicate
 TS2339  not a declared label
 TS2769  not a declared label
-TS2345  unknown column
+TS2769  unknown column
 TS2339  L2: the column record has no methods of its own
 TS2339  string accessors are not on numbers
 TS2322  unknown by column in limitBy
@@ -204,3 +204,15 @@ TS2322  ScopedRoles rejects unknown measures column
 TS2322  ScopedRoles rejects unknown ratio denominator column
 TS2322  ResampleOptions.by rejects unknown single column key
 TS2322  asofJoin.tieBreak SortKeySpec rejects unknown right-side column
+TS2769  fillNull rejects mismatched fallback type
+TS2769  fillNull rejects unknown column
+TS2345  dropNull rejects unknown column
+TS2353  cast rejects unknown column
+TS2322  cast rejects raw string instead of TypeSpec
+TS2769  assignEach rejects unknown column in list
+TS2769  variadic groupBy rejects unknown column
+TS2769  countBy rejects unknown column
+TS2322  topN rejects unknown by column
+TS2769  mixed select rejects unknown bare column
+TS2769  top-level select callback does not accept trailing args
+TS2322  pivot on non-Enum requires explicit values
