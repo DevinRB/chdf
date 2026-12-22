@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inspect } from "node:util";
-import { ChdfError, ago, agoDate, all, any, aggFn, asc, canonicalize, catalog, coalesce, concat, concatWs, connect, count, cumeDist, denseRank, desc, dictGet, expr, fn, greatest, law, least, lit, loadPlan, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, sql, subquery, t, tableRef, when, window, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
+import { ChdfError, ago, agoDate, all, any, aggFn, asc, canonicalize, catalog, coalesce, concat, concatWs, connect, count, cumeDist, denseRank, desc, dictGet, expr, fn, greatest, law, least, lit, loadPlan, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, sql, subquery, t, tableRef, toLocal, when, window, windowFunnel, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
 import { STATEMENTS, snapshotOf as pullSnapshotOf, typesOf as pullTypesOf } from "../src/pull.ts";
 import { pull } from "../tools/pull.ts";
 import { corpus } from "./corpus.ts";
@@ -9905,3 +9905,304 @@ test("L8, L9, S6, S8, S9, S17, S20 [fixture]: (decision 0189, #571) window(), si
     db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
   }
 });
+
+test("L8, L9, S3, S4, S5 [fixture]: (decision 0193, #580) centered/forward roll, MergeTree SAMPLE BY, quantiles, topK, windowFunnel, unpivot, and withRollup/withCube match ClickHouse with zero schemaDrift and toLocal() parity", async () => {
+  const dbName = "wave4_580_db";
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  try {
+    // 1. Real MergeTree WITH SAMPLE BY + ReplacingMergeTree WITH SAMPLE BY + plain MergeTree WITHOUT SAMPLE BY
+    db.exec(`
+      CREATE TABLE ${dbName}.sampled (
+        k String,
+        id UInt32,
+        v Float64
+      ) ENGINE = MergeTree
+      ORDER BY (k, intHash32(id))
+      SAMPLE BY intHash32(id)
+    `);
+    db.exec(`INSERT INTO ${dbName}.sampled SELECT if(number % 2 = 0, 'A', 'B'), toUInt32(number + 1), toFloat64(number) FROM numbers(500)`);
+
+    db.exec(`
+      CREATE TABLE ${dbName}.sampled_repl (
+        id UInt32,
+        ver UInt32,
+        v Int32
+      ) ENGINE = ReplacingMergeTree(ver)
+      ORDER BY id
+      SAMPLE BY id
+    `);
+    db.exec(`INSERT INTO ${dbName}.sampled_repl SELECT toUInt32(number + 1), 1, toInt32(number) FROM numbers(200)`);
+    db.exec(`INSERT INTO ${dbName}.sampled_repl SELECT toUInt32(number + 1), 2, toInt32(number * 10) FROM numbers(200)`);
+
+    db.exec(`CREATE TABLE ${dbName}.unsampled (id UInt32, v Int32) ENGINE = MergeTree ORDER BY id`);
+    db.exec(`INSERT INTO ${dbName}.unsampled VALUES (1, 10), (2, 20)`);
+
+    // 2. Analytical events table covering all types & edge cases
+    db.exec(`
+      CREATE TABLE ${dbName}.events (
+        grp String,
+        sub LowCardinality(String),
+        flag Bool,
+        seq UInt32,
+        d Date,
+        d32 Date32,
+        dt DateTime('UTC'),
+        ts Nullable(DateTime64(3, 'UTC')),
+        t_i64 Int64,
+        t_u64 UInt64,
+        px Nullable(Float64),
+        i128 Int128,
+        dec Decimal(18, 2),
+        tag Nullable(String),
+        c1 Bool,
+        c2 Nullable(Bool),
+        c3 Bool
+      ) ENGINE = Memory
+    `);
+    db.exec(`
+      INSERT INTO ${dbName}.events VALUES
+        ('A', 'x', true,  1, '2026-01-01', '2026-01-01', '2026-01-01 00:00:00', '2026-01-01 00:00:00.000', -10, 10, 10.0, 100, 10.50, 'red',   true,  false, false),
+        ('A', 'x', true,  2, '2026-01-02', '2026-01-02', '2026-01-01 00:30:00', '2026-01-01 00:30:00.000',   0, 20, 20.0, 200, 20.50, 'red',   false, true,  false),
+        ('A', 'y', false, 3, '2026-01-03', '2026-01-03', '2026-01-01 01:00:00', '2026-01-01 01:00:00.000',   5, 25, 30.0, 200, 20.50, 'blue',  true,  true,  false),
+        ('A', 'y', false, 4, '2026-01-04', '2026-01-04', '2026-01-01 02:00:00', '2026-01-01 02:00:00.000',  15, 35, 40.0, 400, 40.50, NULL,    false, false, true),
+        ('A', 'y', true,  5, '2026-01-05', '2026-01-05', '2026-01-01 05:00:00', NULL,                       30, 50, 50.0, 500, 50.50, 'red',   true,  true,  true),
+        ('B', 'x', true,  1, '2026-01-01', '2026-01-01', '2026-01-01 00:00:00', '2026-01-01 00:00:00.000',   5,  5, nan,  100, 10.00, 'green', true,  NULL,  false),
+        ('B', 'x', false, 2, '2026-01-01', '2026-01-01', '2026-01-01 00:10:00', '2026-01-01 00:10:00.000',   7,  7, nan,  100, 10.00, 'green', false, true,  true),
+        ('B', 'y', false, 3, '2026-01-01', '2026-01-01', '2026-01-01 00:10:00', '2026-01-01 00:10:00.000',   7,  7, nan,  300, 30.00, NULL,    true,  false, true),
+        ('C', 'z', false, 1, '2026-01-01', '2026-01-01', '2026-01-01 00:00:00', '2026-01-01 00:00:00.000',   1,  1, NULL, 100,  5.00, NULL,    false, false, false)
+    `);
+
+    // 3. Wide table for unpivot
+    db.exec(`
+      CREATE TABLE ${dbName}.wide (
+        id Int32,
+        sym LowCardinality(String),
+        a Int32,
+        b Float64,
+        c Nullable(Float64),
+        s1 String,
+        s2 LowCardinality(String)
+      ) ENGINE = Memory
+    `);
+    db.exec(`
+      INSERT INTO ${dbName}.wide VALUES
+        (1, 'AAPL', 10, 10.5, 11.25, 'foo', 'bar'),
+        (2, 'MSFT', 20, 20.5, NULL,  'baz', 'qux')
+    `);
+
+    const snap = pull(db, [dbName], { pulledAt: "2026-12-22T00:00:00Z", stats: false });
+    const conn = buildConnection(snap, defaultCapabilities({ codec: "row_binary" }), db.transport());
+    try {
+      const sampledTbl = (conn.db as any)[dbName].sampled;
+      const replTbl = (conn.db as any)[dbName].sampled_repl;
+      const unsampledTbl = (conn.db as any)[dbName].unsampled;
+      const evTbl = (conn.db as any)[dbName].events;
+      const wideTbl = (conn.db as any)[dbName].wide;
+
+      // A. SAMPLE BY introspection + advisory + live ClickHouse execution
+      assert.equal(sampledTbl.sample(0.5).advise().some((a: { code: string }) => a.code === "A-SAMPLE-NO-KEY"), false);
+      assert.equal(unsampledTbl.sample(0.5).advise().some((a: { code: string }) => a.code === "A-SAMPLE-NO-KEY"), true);
+
+      const sHalf1 = await sampledTbl.sample(0.5).select("id").collect();
+      const sHalf2 = await sampledTbl.sample(0.5, { offset: 0.5 }).select("id").collect();
+      assert.equal(sHalf1.meta.schemaDrift, undefined, "sample(0.5) zero schemaDrift");
+      assert.equal(sHalf2.meta.schemaDrift, undefined, "sample(0.5, offset) zero schemaDrift");
+      const set1 = new Set(sHalf1.toObjects().map((r: any) => r.id));
+      const set2 = new Set(sHalf2.toObjects().map((r: any) => r.id));
+      assert.equal(set1.size + set2.size, 500, "SAMPLE 0.5 + SAMPLE 0.5 OFFSET 0.5 partition all 500 MergeTree rows");
+      for (const id of set1) assert.equal(set2.has(id), false, `SAMPLE halves disjoint for id=${id}`);
+
+      const sFull = await sampledTbl.sample(1).count();
+      assert.equal(sFull, 500n);
+      const sRows = await sampledTbl.sample(100).select("id").collect();
+      assert.ok(sRows.numRows > 0 && sRows.numRows <= 500);
+      assert.equal(sRows.meta.schemaDrift, undefined);
+
+      // FINAL + SAMPLE combined on ReplacingMergeTree
+      const sFinal = await replTbl.final().sample(0.5).select("id", "ver", "v").collect();
+      assert.equal(sFinal.meta.schemaDrift, undefined);
+      assert.ok(sFinal.numRows > 0);
+      assert.ok(sFinal.toObjects().every((r: any) => r.ver === 2), "FINAL deduplicated every sampled row to ver=2");
+
+      // B. Centered & forward roll() under default + JIT, zero schemaDrift + toLocal() parity
+      const evBase = await evTbl.collect();
+      const evLocal = toLocal(evBase);
+      const qRoll = (f: any) =>
+        f
+          .expect(law.unique("grp", "seq"), { check: true })
+          .select((r: any) => ({
+            grp: r.grp,
+            seq: r.seq,
+            c_row: r.px.mean().roll({ preceding: 1, following: 1, by: "grp", orderBy: "seq" }),
+            f_row: r.px.sum().roll({ preceding: 0, following: 2, by: "grp", orderBy: "seq", minPeriods: 2 }),
+            c_time_r: r.px.mean().roll({ preceding: "1h", following: "30m", on: "ts", by: "grp", closed: "right" }),
+            c_time_b: r.px.mean().roll({ preceding: "1h", following: "30m", on: "ts", by: "grp", closed: "both", minPeriods: 2 }),
+            f_time: r.px.sum().roll({ preceding: "0ns", following: "1h", on: "ts", by: "grp", closed: "both" }),
+          }))
+          .sortBy("grp", "seq");
+
+      const rollRes = await qRoll(evTbl).collect();
+      assert.equal(rollRes.meta.schemaDrift, undefined, "centered/forward roll zero schemaDrift");
+      assert.deepEqual(rollRes.toObjects(), qRoll(evLocal).collect().toObjects(), "centered/forward roll matches toLocal()");
+      for (const settings of [{}, { min_count_to_compile_expression: 0 }] as readonly Record<string, string | number>[]) {
+        assert.deepEqual(db.run(qRoll(evTbl), settings), db.run(qRoll(evTbl), {}), `roll JIT ${JSON.stringify(settings)}`);
+      }
+
+      // C. quantiles(), topK(), windowFunnel() across types, modes, empty groups, and aggregate_functions_null_for_empty=0/1
+      const qReds = (f: any) =>
+        f
+          .groupBy("grp")
+          .agg((r: any) => ({
+            qs: r.px.quantiles([0.25, 0.5, 0.75]),
+            qs_dist_i128: r.i128.quantiles([0.5]).distinct(),
+            qs_dist_dec: r.dec.quantiles([0, 1]).distinct(),
+            tk_tag: r.tag.topK(1),
+            tk_sub: r.sub.topK(1, { loadFactor: 4 }),
+            tk_bool: r.flag.topK(2),
+            wf_def: windowFunnel("2h", r.ts, r.c1, r.c2, r.c3),
+            wf_dedup: windowFunnel({ window: "2h", on: r.ts, conditions: [r.c1, r.c2, r.c3], mode: "strict_deduplication" }),
+            wf_ord: windowFunnel({ window: "2h", on: r.ts, conditions: [r.c1, r.c2, r.c3], mode: "strict_order" }),
+            wf_inc: windowFunnel({ window: "2h", on: r.ts, conditions: [r.c1, r.c2, r.c3], mode: "strict_increase" }),
+            wf_once: windowFunnel({ window: "2h", on: r.ts, conditions: [r.c1, r.c2, r.c3], mode: "strict_once" }),
+            wf_d: windowFunnel("3d", r.d, r.c1, r.c2, r.c3),
+            wf_d32: windowFunnel("3d", r.d32, r.c1, r.c2, r.c3),
+            wf_dt: windowFunnel("2h", r.dt, r.c1, r.c2, r.c3),
+            wf_i64: windowFunnel({ window: 20, on: r.t_i64, conditions: [r.c1, r.c2, r.c3], mode: "strict_once" }),
+            wf_u64: windowFunnel({ window: 20, on: r.t_u64, conditions: [r.c1, r.c2, r.c3], mode: "strict_once" }),
+          }))
+          .sortBy("grp");
+
+      const serRow = (r: unknown): string =>
+        JSON.stringify(r, (_k, v) => (typeof v === "bigint" ? `${v}n` : typeof v === "number" && Number.isNaN(v) ? "NaN" : v));
+
+      const redRes = await qReds(evTbl).collect();
+      assert.equal(redRes.meta.schemaDrift, undefined, "quantiles/topK/windowFunnel zero schemaDrift");
+      assert.deepEqual(
+        redRes.toObjects().map(serRow),
+        qReds(evLocal).collect().toObjects().map(serRow),
+        "quantiles/topK/windowFunnel match toLocal()",
+      );
+
+      // Approx quantiles also executes with zero schemaDrift
+      const qApprox = await evTbl.agg((r: any) => ({ qs: r.px.quantiles([0.5, 0.9], { approx: true }) })).collect();
+      assert.equal(qApprox.meta.schemaDrift, undefined);
+      assert.equal((qApprox.col("qs").get(0) as readonly number[]).length, 2);
+
+      // Empty-table L9 invariance under aggregate_functions_null_for_empty=0 and 1!
+      const qEmptyReds = evTbl.filter((r: any) => r.seq.gt(9999)).agg((r: any) => ({
+        qs: r.px.quantiles([0.5, 0.9]),
+        tk: r.tag.topK(2),
+        wf: windowFunnel("2h", r.ts, r.c1, r.c2),
+      }));
+      const emptyCollect = await qEmptyReds.collect();
+      assert.equal(emptyCollect.meta.schemaDrift, undefined, "empty quantiles/topK/windowFunnel zero schemaDrift");
+      assert.deepEqual(emptyCollect.toObjects(), [{ qs: [], tk: [], wf: 0 }]);
+      for (const nfe of both) {
+        for (const jit of [1000, 0] as const) {
+          assert.deepEqual(
+            db.run(qEmptyReds, { aggregate_functions_null_for_empty: nfe, min_count_to_compile_expression: jit }),
+            [{ qs: "[]", tk: "[]", wf: "0" }],
+            `empty reds nfe=${nfe} jit=${jit}`,
+          );
+        }
+      }
+
+      // Windowed quantiles, topK, windowFunnel (over, cum, roll)
+      const qWinReds = evTbl
+        .expect(law.unique("grp", "seq"), { check: true })
+        .select((r: any) => ({
+          grp: r.grp,
+          seq: r.seq,
+          qs_ov: r.px.quantiles([0.5]).over({ by: "grp" }),
+          tk_cum: r.sub.topK(1).cum({ by: "grp", orderBy: "seq" }),
+          wf_roll: windowFunnel("2h", r.ts, r.c1, r.c2).roll({ rows: 3, by: "grp", orderBy: "seq", minPeriods: 2 }),
+        }))
+        .sortBy("grp", "seq");
+      const winRedRes = await qWinReds.collect();
+      assert.equal(winRedRes.meta.schemaDrift, undefined, "windowed quantiles/topK/windowFunnel zero schemaDrift");
+
+      // D. unpivot() across join_use_nulls=0/1 & JIT, zero schemaDrift + toLocal() parity
+      const wideBase = await wideTbl.collect();
+      const wideLocal = toLocal(wideBase);
+      const qUnpNum = (f: any) => f.unpivot({ columns: ["a", "b"] }).sortBy("id", "name");
+      const qUnpNull = (f: any) => f.unpivot({ columns: ["a", "c"], nameAs: "metric", valueAs: "val" }).filter((r: any) => r.val.notNull()).sortBy("id", "metric");
+      const qUnpStr = (f: any) => f.unpivot({ columns: ["s1", "s2"], nameAs: "k", valueAs: "v" }).sortBy("id", "k");
+      for (const [label, buildQ] of [["unpivot int+float", qUnpNum], ["unpivot nullable+filter", qUnpNull], ["unpivot str+lc", qUnpStr]] as const) {
+        const res = await buildQ(wideTbl).collect();
+        assert.equal(res.meta.schemaDrift, undefined, `${label} zero schemaDrift`);
+        assert.deepEqual(res.toObjects(), buildQ(wideLocal).collect().toObjects(), `${label} matches toLocal()`);
+        for (const jun of both) {
+          for (const jit of [1000, 0] as const) {
+            assert.deepEqual(
+              db.run(buildQ(wideTbl), { join_use_nulls: jun, min_count_to_compile_expression: jit }),
+              db.run(buildQ(wideTbl), {}),
+              `${label} jun=${jun} jit=${jit}`,
+            );
+          }
+        }
+      }
+
+      // E. withRollup() & withCube() across LowCardinality, Bool, Float64, DateTime64, empty table, downstream verbs, aggregate_functions_null_for_empty=0/1, JIT
+      const qRollup = (f: any) =>
+        f
+          .groupBy("grp", "sub", "flag")
+          .withRollup()
+          .agg((r: any) => ({ n: count(), sum_seq: r.seq.sum() }))
+          .sortBy({ by: "grp", nulls: "last" }, { by: "sub", nulls: "last" }, { by: "flag", nulls: "last" });
+      const qCube = (f: any) =>
+        f
+          .groupBy("grp", "sub")
+          .withCube()
+          .agg((r: any) => ({ n: count(), max_seq: r.seq.max() }))
+          .filter((r: any) => r.n.ge(2))
+          .sortBy({ by: "grp", nulls: "last" }, { by: "sub", nulls: "last" });
+      const qRollupDt = (f: any) =>
+        f
+          .groupBy("dt", "grp")
+          .withRollup()
+          .count("rows")
+          .sortBy({ by: "dt", nulls: "last" }, { by: "grp", nulls: "last" });
+
+      for (const [label, buildQ] of [["withRollup 3-key", qRollup], ["withCube + filter", qCube], ["withRollup dt+count", qRollupDt]] as const) {
+        const res = await buildQ(evTbl).collect();
+        assert.equal(res.meta.schemaDrift, undefined, `${label} zero schemaDrift`);
+        assert.deepEqual(
+          res.toObjects().map(serRow),
+          buildQ(evLocal).collect().toObjects().map(serRow),
+          `${label} matches toLocal()`,
+        );
+        for (const nfe of both) {
+          for (const jit of [1000, 0] as const) {
+            assert.deepEqual(
+              db.run(buildQ(evTbl), { aggregate_functions_null_for_empty: nfe, min_count_to_compile_expression: jit }),
+              db.run(buildQ(evTbl), {}),
+              `${label} nfe=${nfe} jit=${jit}`,
+            );
+          }
+        }
+      }
+
+      // Empty table withRollup/withCube emits 0 rows (matching ClickHouse & toLocal()) with zero schemaDrift
+      const emptyRoll = await evTbl.filter((r: any) => r.seq.gt(9999)).groupBy("grp", "sub").withRollup().agg(() => ({ n: count() })).collect();
+      assert.equal(emptyRoll.meta.schemaDrift, undefined);
+      assert.equal(emptyRoll.numRows, 0);
+
+      // Downstream union of withRollup frames does not fuse stages
+      const uRoll = await evTbl
+        .groupBy("grp")
+        .withRollup()
+        .count("n")
+        .union(evTbl.groupBy("grp").withCube().count("n"))
+        .sortBy({ by: "grp", nulls: "last" })
+        .collect();
+      assert.equal(uRoll.meta.schemaDrift, undefined);
+      assert.equal(uRoll.numRows, 8);
+    } finally {
+      await conn.disconnect();
+    }
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+

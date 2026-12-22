@@ -26,6 +26,7 @@ import { coverage, isBuilt } from "../dogfood/coverage.ts";
 import { model, other, probe, snapshot, uses } from "../dogfood/uses.ts";
 import { surface, takes as takesOf } from "../tools/surface.ts";
 import { checkL1, checkL2, checkL10, controls, frames, more, odd, withoutEffects } from "./builders.ts";
+import { snapshotOf } from "./snapshots.ts";
 
 const canonicalize = chdf.canonicalize as unknown as (plan: unknown) => string;
 const planHash = chdf.planHash as unknown as (plan: unknown) => string;
@@ -216,8 +217,8 @@ test("loadPlan schema tables match the exact node kinds, fields, operators, kern
   assert.deepEqual(sorted(seen.fields.keys()), sorted([...Object.keys(rows), "fixed", "calendar", "time", "rows"]));
   assert.deepEqual(sorted(seen.fields.get("fixed")!), ["kind", "ns"]);
   assert.deepEqual(sorted(seen.fields.get("calendar")!), ["kind", "months"]);
-  assert.deepEqual(sorted(seen.fields.get("time")!), ["closed", "kind", "length", "on"]);
-  assert.deepEqual(sorted(seen.fields.get("rows")!), ["kind", "n", "orderBy"]);
+  assert.deepEqual(sorted(seen.fields.get("time")!), ["closed", "following", "kind", "length", "on"]);
+  assert.deepEqual(sorted(seen.fields.get("rows")!), ["following", "kind", "n", "orderBy"]);
   // Operators and kernels match expr.ts tables in both directions.
   assert.deepEqual(sorted(seen.ops), sorted([...UNARY, ...BINARY]));
   for (const [kernel, row] of Object.entries(KERNELS)) {
@@ -370,6 +371,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
   const sampleReq = { from: "listed", by: ["s"], measures: ["rows"] };
   const calls: Record<string, readonly [Receiver, ...unknown[]]> = {
     count: [() => lib],
+    windowFunnel: [() => lib, "1h", r.ts, r.b, r.n.gt(1)],
     window: [() => lib, { by: "s", orderBy: "n" }],
     "WindowSpec.rowNumber": [() => chdf.window({ by: "s", orderBy: "n" })],
     "WindowSpec.rank": [() => chdf.window({ by: "s", orderBy: "n" })],
@@ -533,6 +535,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "CommonKernels.argMin": [() => r.s, r.b.asc(), r.n.desc()],
     "CommonKernels.groupArray": [() => r.s],
     "CommonKernels.groupUniqArray": [() => r.s],
+    "CommonKernels.topK": [() => r.s, 3, { loadFactor: 4 }],
     "CommonKernels.any": [() => r.s],
     "CommonKernels.anyLast": [() => r.s],
     "StringKernels.stringAgg": [() => r.s, ","],
@@ -546,6 +549,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "NumericKernels.mean": [() => r.n],
     "NumericKernels.median": [() => r.x, { approx: true }],
     "NumericKernels.quantile": [() => r.x, 0.95, { approx: true }],
+    "NumericKernels.quantiles": [() => r.x, [0.5, 0.9], { approx: true }],
     "NumericKernels.std": [() => r.x, { ddof: 0 }],
     "NumericKernels.var": [() => r.x, { ddof: 1 }],
     "NumericKernels.cov": [() => r.x, r.n, { ddof: 0 }],
@@ -690,6 +694,8 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "Grouped.agg": [() => probe.groupBy("s"), () => ({ rows: count() }), { totals: true }],
     "Grouped.count": [() => probe.groupBy("s"), "rows"],
     "Grouped.withTotals": [() => probe.groupBy("s")],
+    "Grouped.withRollup": [() => probe.groupBy("s")],
+    "Grouped.withCube": [() => probe.groupBy("s")],
     "Resampled.agg": [() => probe.resample("5m", { on: "ts" }), () => ({ rows: count() })],
     "Frame.col": [() => probe, "n"],
     "Frame.filter": [() => probe, r.b, (row: typeof r) => row.n.gt(1), [r.x.gt(0)]],
@@ -706,6 +712,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "Frame.dropNull": [() => probe, "q", "s"],
     "Frame.cast": [() => probe, { n: t.Int64 }],
     "Frame.explode": [() => probe, "a", { as: "el", outer: true }],
+    "Frame.unpivot": [() => probe, { columns: ["x", "q"], nameAs: "metric", valueAs: "val" }],
     "Frame.sortBy": [() => probe, "s", { by: "n", dir: "desc", nulls: "first" }, r.x],
     "Frame.limit": [() => probe, 10, { offset: 5 }],
     "Frame.limitBy": [() => probe, 10, { by: "n", offset: 5 }],
@@ -734,6 +741,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "Frame.latestBy": [() => probe, { key: "s", orderBy: "ts" }],
     "Frame.pipe": [() => probe, (frame: AnyFrame) => frame],
     "Frame.final": [() => probe],
+    "Frame.sample": [() => probe, 0.25, { offset: 0.5 }],
     "Frame.tap": [() => probe, (_frame: AnyFrame) => {}],
     "Frame.untyped": [() => probe],
     "Frame.typed": [() => probe],
@@ -861,6 +869,8 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "LocalFrame.dropNull": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "n", "m"],
     "LocalFrame.cast": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), { n: t.Int64 }],
     "LocalFrame.explode": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "a", typeText: "Array(Int32)", dtype: { kind: "array", item: { kind: "int", bits: 32, signed: true } } }, length: 1, nullCount: 0, storage: { kind: "nested" }, readValue: () => [1, 2] }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "a", { as: "el", outer: true }],
+    "LocalFrame.unpivot": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), { columns: ["n", "m"], nameAs: "metric", valueAs: "val" }],
+    "LocalFrame.sample": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), 0.5, { offset: 0.25 }],
     "LocalFrame.distinct": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never)],
     "LocalFrame.sortBy": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "n", "m"],
     "LocalFrame.limit": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), 1, { offset: 0 }],
@@ -873,6 +883,8 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "LocalGrouped.agg": [() => (chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never) as any).groupBy("n"), () => ({ rows: count() }), { totals: true }],
     "LocalGrouped.count": [() => (chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never) as any).groupBy("n"), "rows"],
     "LocalGrouped.withTotals": [() => (chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never) as any).groupBy("n")],
+    "LocalGrouped.withRollup": [() => (chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never) as any).groupBy("n")],
+    "LocalGrouped.withCube": [() => (chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never) as any).groupBy("n")],
     "LocalFrame.agg": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), { total: chdf.count() }],
     "LocalFrame.withTotals": [() => (chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never) as any).groupBy("n").agg(() => ({ rows: count() }))],
     "LocalFrame.pivot": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), { by: "n", on: "m", values: [2], agg: () => count(), total: true }],
@@ -1224,6 +1236,8 @@ test("L11 [fixture]: forged plans with extra fields, missing required fields, or
         // law.between min/max validly accept both numbers and strings; law.in values validly accept booleans, numbers, or strings.
         if (path.at(-2) === "law" && (path.at(-1) === "min" || path.at(-1) === "max") && (typeof wrong === "number" || typeof wrong === "string")) continue;
         if (path.at(-3) === "law" && path.at(-2) === "values" && (typeof wrong === "boolean" || typeof wrong === "number" || typeof wrong === "string")) continue;
+        // windowFunnel options.window validly accepts both FixedDuration objects and positive integers.
+        if (path.at(-2) === "options" && path.at(-1) === "window" && typeof wrong === "number") continue;
         expect(`${JSON.stringify(wrong)} at ${where}`, forged(path, (parent, key) => (parent[key] = wrong)));
       }
     }
@@ -2873,6 +2887,137 @@ test("L1, L2, L8, L11, L15, S8, S9 [fixture]: (decision 0189, #571) window(), si
     "E-IR",
   );
 });
+
+test("L1, L2, L10, L11 [fixture]: (decision 0193, #580) builders validate centered/forward roll, sample, quantiles, topK, windowFunnel, unpivot, withRollup, and withCube", () => {
+  const tbl = tableRef("probe", "w580_b", {
+    sym: t.String,
+    venue: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    id: t.UInt64,
+    px: t.Float64,
+    bid: t.Int32,
+    ask: t.Nullable(t.Float64),
+    tags: t.Array(t.String),
+    flag: t.Bool,
+  });
+
+  // 1. Centered & forward roll() canonicalization & validations
+  // roll({ preceding: 2, following: 0 }) canonicalizes identically to roll({ rows: 3 })!
+  const rTrailing = tbl.assign((r) => ({ ma: r.px.mean().roll({ rows: 3, by: "sym", orderBy: ["ts", "id"] }) }));
+  const rPrecZero = tbl.assign((r) => ({ ma: r.px.mean().roll({ preceding: 2, following: 0, by: "sym", orderBy: ["ts", "id"] }) }));
+  assert.equal(bytes(rTrailing), bytes(rPrecZero));
+  assert.equal(planHash(rTrailing.toIR()), planHash(rPrecZero.toIR()));
+
+  // Time roll({ preceding: "1h", following: "0ns" }) canonicalizes identically to roll({ window: "1h" })!
+  const tTrailing = tbl.assign((r) => ({ ma: r.px.mean().roll({ window: "1h", on: "ts", by: "sym" }) }));
+  const tPrecZero = tbl.assign((r) => ({ ma: r.px.mean().roll({ preceding: "1h", following: "0ns", on: "ts", by: "sym" }) }));
+  assert.equal(bytes(tTrailing), bytes(tPrecZero));
+
+  // Reusable window({ preceding, following }) works through .roll(w) and .over(w)
+  const wCentered = chdf.window({ preceding: 1, following: 2, by: "sym", orderBy: ["ts", "id"] });
+  assert.equal(wCentered.preceding, 1);
+  assert.equal(wCentered.following, 2);
+  const byRoll = tbl.assign((r) => ({ ma: r.px.mean().roll(wCentered) }));
+  const byOver = tbl.assign((r) => ({ ma: r.px.mean().over(wCentered) }));
+  assert.equal(bytes(byRoll), bytes(byOver));
+
+  // Row-based roll({ preceding: 0, following: 0 }) is a 1-row window identical to roll({ rows: 1 }); zero-span time roll rejects with E-TYPE
+  assert.equal(
+    bytes(tbl.assign((r) => ({ ma: r.px.mean().roll({ preceding: 0, following: 0, orderBy: ["ts", "id"] }) }))),
+    bytes(tbl.assign((r) => ({ ma: r.px.mean().roll({ rows: 1, orderBy: ["ts", "id"] }) }))),
+  );
+  assert.equal(code(() => tbl.c.px.mean().roll({ preceding: "0ns", following: "0ns", on: "ts" })), "E-TYPE");
+  assert.equal(code(() => tbl.c.px.mean().roll({ rows: 3, preceding: 2, orderBy: "ts" } as never)), "E-TYPE");
+  assert.equal(code(() => tbl.c.px.mean().roll({ rows: 3, following: 1, orderBy: "ts" } as never)), "E-TYPE");
+  assert.equal(code(() => tbl.c.px.mean().roll({ preceding: -1, following: 1, orderBy: "ts" })), "E-TYPE");
+  assert.equal(code(() => tbl.c.px.mean().roll({ preceding: "1h", following: 2, on: "ts" } as never)), "E-TYPE");
+  assert.equal(code(() => tbl.c.px.mean().roll({ preceding: "1mo" as never, following: "1h", on: "ts" })), "E-TYPE");
+  assert.equal(code(() => tbl.c.px.mean().roll({ window: "1h", following: "30m", on: "ts" } as never)), "E-TYPE");
+
+  // 2. Frame.sample() validations + A-SAMPLE-NO-KEY advisory + View refusal
+  assert.equal(bytes(tbl.sample(0.1)), bytes(tbl.sample(0.1, {})));
+  assert.equal(code(() => tbl.sample(0)), "E-TYPE");
+  assert.equal(code(() => tbl.sample(-0.5)), "E-TYPE");
+  assert.equal(code(() => tbl.sample(1.5)), "E-TYPE");
+  assert.equal(code(() => tbl.sample(0.5, { offset: 1 })), "E-TYPE");
+  assert.equal(code(() => tbl.sample(0.5, { offset: -0.1 })), "E-TYPE");
+  assert.equal(code(() => tbl.sample(100, { offset: -1 })), "E-TYPE");
+  assert.equal(code(() => tbl.filter((r) => r.flag).sample(0.5)), "E-TYPE");
+  assert.equal(code(() => tbl.sample(0.5).sample(0.5)), "E-TYPE");
+  // final().sample(), sample().final(), and withRoles().sample() / sample().withRoles() produce identical canonical IR!
+  assert.equal(bytes(tbl.final().sample(0.25)), bytes(tbl.sample(0.25).final()));
+  assert.equal(bytes(tbl.withRoles({ eventTime: "ts" }).sample(0.25)), bytes(tbl.sample(0.25).withRoles({ eventTime: "ts" })));
+
+  // Snapshot with no samplingKey emits A-SAMPLE-NO-KEY; snapshot with samplingKey does not
+  const noKeyAdvice = model.db.probe.listed.sample(0.1).advise();
+  assert.ok(noKeyAdvice.some((a) => a.code === "A-SAMPLE-NO-KEY"), noKeyAdvice.text);
+
+  const sampledMt = chdf.catalog(
+    snapshotOf([{ ...snapshot.tables[0]!, engine: "MergeTree", sortingKey: ["n"], primaryKey: ["n"], samplingKey: "n" }]),
+  );
+  assert.ok(!(sampledMt.db as any).probe.listed.sample(0.1).advise().some((a: { code: string }) => a.code === "A-SAMPLE-NO-KEY"));
+  const viewCat = chdf.catalog(snapshotOf([{ ...snapshot.tables[0]!, engine: "View", isView: true, viewKind: "view" }]));
+  assert.equal(code(() => (viewCat.db as any).probe.listed.sample(0.1)), "E-TYPE");
+
+  // 3. quantiles(), topK(), windowFunnel() validations & types
+  const aggFrame = tbl.groupBy("sym").agg((r) => ({
+    qs: r.px.quantiles([0.5, 0.9]),
+    tk: r.ask.topK(3, { loadFactor: 4 }),
+    wf: chdf.windowFunnel("1h", r.ts, r.flag, r.px.gt(0)),
+  }));
+  assert.deepEqual(schema(aggFrame), ["sym: String", "qs: Array(Float64)", "tk: Array(Float64)", "wf: UInt8"]);
+  // Event-time default on windowFunnel({ window, conditions })
+  const wfRole = tbl.withRoles({ eventTime: "ts" }).agg((r) => ({
+    wf: chdf.windowFunnel({ window: "1h", conditions: [r.flag] }),
+  }));
+  assert.deepEqual(schema(wfRole), ["wf: UInt8"]);
+  assert.equal(code(() => tbl.agg((r) => ({ wf: chdf.windowFunnel({ window: "1h", conditions: [r.flag] }) }))), "E-TYPE");
+
+  assert.equal(code(() => tbl.c.px.quantiles([])), "E-TYPE");
+  assert.equal(code(() => tbl.c.px.quantiles([1.5])), "E-TYPE");
+  assert.equal(code(() => tbl.c.px.quantiles([-0.1])), "E-TYPE");
+  assert.equal(code(() => (tbl.c.sym as any).quantiles([0.5])), "E-TYPE");
+  assert.equal(code(() => tbl.c.sym.topK(0)), "E-TYPE");
+  assert.equal(code(() => tbl.c.sym.topK(2.5)), "E-TYPE");
+  assert.equal(code(() => tbl.c.sym.topK(2, { loadFactor: 0 })), "E-TYPE");
+  assert.equal(code(() => tbl.agg((r) => ({ bad: r.sym.topK(2).distinct() })).sql()), "E-COMBO");
+  assert.equal(code(() => tbl.agg((r) => ({ bad: chdf.windowFunnel("1h", r.ts, r.flag).distinct() })).sql()), "E-COMBO");
+  assert.equal(code(() => tbl.agg((r) => ({ bad: (chdf.windowFunnel as any)("1h", r.ts) }))), "E-TYPE");
+  assert.equal(code(() => tbl.agg((r) => ({ bad: chdf.windowFunnel("1h", r.id, r.flag) }))), "E-TYPE");
+  assert.equal(code(() => tbl.agg((r) => ({ bad: chdf.windowFunnel(10, r.ts, r.flag) }))), "E-TYPE");
+  assert.equal(code(() => tbl.agg((r) => ({ bad: chdf.windowFunnel({ window: "1h", on: r.ts, conditions: [r.flag], mode: "bad" as never }) }))), "E-TYPE");
+  assert.equal(code(() => tbl.select((r) => ({ bad: r.px.quantiles([0.5]).roll({ rows: 2, orderBy: "id" }) })).sql()), "E-CAPABILITY");
+  assert.equal(code(() => tbl.select((r) => ({ bad: r.sym.topK(2).roll({ rows: 2, orderBy: "id" }) })).sql()), "E-CAPABILITY");
+
+  // 4. Frame.unpivot() schema widening & validations
+  assert.deepEqual(
+    schema(tbl.unpivot({ columns: ["px", "bid"] })),
+    ["sym: String", "venue: String", "ts: DateTime64(3, 'UTC')", "id: UInt64", "ask: Nullable(Float64)", "tags: Array(String)", "flag: Bool", "name: String", "value: Float64"],
+  );
+  assert.deepEqual(
+    schema(tbl.unpivot({ columns: ["px", "ask"], nameAs: "metric", valueAs: "val" })),
+    ["sym: String", "venue: String", "ts: DateTime64(3, 'UTC')", "id: UInt64", "bid: Int32", "tags: Array(String)", "flag: Bool", "metric: String", "val: Nullable(Float64)"],
+  );
+  assert.equal(code(() => tbl.unpivot({ columns: [] })), "E-TYPE");
+  assert.equal(code(() => tbl.unpivot({ columns: ["px", "px"] })), "E-DUPCOL");
+  assert.equal(code(() => tbl.unpivot({ columns: ["px", "sym"] })), "E-TYPE");
+  assert.equal(code(() => tbl.unpivot({ columns: ["px", "bid"], nameAs: "sym" })), "E-DUPCOL");
+  assert.equal(code(() => tbl.unpivot({ columns: ["px", "bid"], nameAs: "x", valueAs: "x" })), "E-DUPCOL");
+  assert.equal(code(() => tbl.unpivot({ columns: ["px", "bid"], nameAs: "_chdf_x" })), "E-NAME");
+
+  // 5. Grouped.withRollup() & Grouped.withCube() schema & validations
+  const rollF = tbl.groupBy("sym", "venue").withRollup().agg((r) => ({ n: count(), total: r.px.sum() }));
+  assert.deepEqual(schema(rollF), ["sym: Nullable(String)", "venue: Nullable(String)", "n: UInt64", "total: Float64"]);
+  const cubeF = tbl.groupBy("sym", "venue").withCube().count("rows");
+  assert.deepEqual(schema(cubeF), ["sym: Nullable(String)", "venue: Nullable(String)", "rows: UInt64"]);
+  assert.equal(code(() => tbl.groupBy("sym").withRollup().withCube()), "E-TYPE");
+  assert.equal(code(() => tbl.groupBy("sym").withRollup().withTotals()), "E-TYPE");
+  assert.equal(code(() => tbl.groupBy("sym").withTotals().withCube()), "E-TYPE");
+  assert.equal(code(() => tbl.groupBy("sym").withRollup().agg(() => ({ n: count() }), { totals: true })), "E-TYPE");
+  assert.equal(code(() => tbl.groupBy("tags").withRollup()), "E-TYPE");
+  assert.equal(code(() => tbl.groupBy("tags").withCube()), "E-TYPE");
+});
+
 
 
 

@@ -11,6 +11,7 @@ compiles  ntile
 compiles  percentRank
 compiles  cumeDist
 compiles  nthValue
+compiles  windowFunnel
 compiles  coalesce
 compiles  subquery
 compiles  greatest
@@ -126,6 +127,8 @@ built     WindowSpec.by
 built     WindowSpec.orderBy
 built     WindowSpec.rows
 built     WindowSpec.window
+built     WindowSpec.preceding
+built     WindowSpec.following
 built     WindowSpec.on
 built     WindowSpec.closed
 built     WindowSpec.minPeriods
@@ -200,6 +203,7 @@ compiles  CommonKernels.argMax
 compiles  CommonKernels.argMin
 compiles  CommonKernels.groupArray
 compiles  CommonKernels.groupUniqArray
+compiles  CommonKernels.topK
 compiles  CommonKernels.any
 compiles  CommonKernels.anyLast
 compiles  CommonKernels.shift
@@ -213,6 +217,7 @@ compiles  NumericKernels.sumOrNull
 compiles  NumericKernels.mean
 compiles  NumericKernels.median
 compiles  NumericKernels.quantile
+compiles  NumericKernels.quantiles
 compiles  NumericKernels.std
 compiles  NumericKernels.var
 compiles  NumericKernels.cov
@@ -381,6 +386,8 @@ compiles  ParamBuilder.optional
 compiles  Grouped.agg
 compiles  Grouped.count
 compiles  Grouped.withTotals
+compiles  Grouped.withRollup
+compiles  Grouped.withCube
 compiles  Resampled.agg
 compiles  Frame.c
 compiles  Frame.col
@@ -424,8 +431,10 @@ compiles  Frame.unionByName
 compiles  Frame.dedup
 compiles  Frame.latestBy
 compiles  Frame.explode
+compiles  Frame.unpivot
 compiles  Frame.pipe
 compiles  Frame.final
+compiles  Frame.sample
 compiles  Frame.tap
 compiles  Frame.untyped
 compiles  Frame.typed
@@ -536,6 +545,8 @@ built     exact.cov
 built     LocalGrouped.agg
 built     LocalGrouped.count
 built     LocalGrouped.withTotals
+built     LocalGrouped.withRollup
+built     LocalGrouped.withCube
 built     LocalFrame.c
 built     LocalFrame.col
 built     LocalFrame.filter
@@ -558,6 +569,8 @@ built     LocalFrame.countBy
 built     LocalFrame.nanToNull
 built     LocalFrame.last
 built     LocalFrame.explode
+built     LocalFrame.unpivot
+built     LocalFrame.sample
 built     LocalFrame.sortBy
 built     LocalFrame.limit
 built     LocalFrame.limitBy

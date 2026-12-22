@@ -987,7 +987,10 @@ export type Kernel =
   | "groupUniqArray"
   | "stringAgg"
   | "any"
-  | "anyLast";
+  | "anyLast"
+  | "quantiles"
+  | "topK"
+  | "windowFunnel";
 
 /**
  * The closed set of built-in functions (§5.1): chdf's own names, as a user
@@ -1129,6 +1132,9 @@ export interface BuiltinOptions {
   readonly format?: string;
 }
 
+/** ClickHouse `windowFunnel` matching mode (decision 0193). */
+export type WindowFunnelMode = "strict_deduplication" | "strict_order" | "strict_increase" | "strict_once";
+
 export interface KernelOptions {
   /** Opt into the approximate variant (S11). */
   readonly approx?: true;
@@ -1136,14 +1142,22 @@ export interface KernelOptions {
   readonly ddof?: 0 | 1;
   /** `quantile`: the level, in [0, 1]. */
   readonly p?: CanonicalText;
+  /** `quantiles`: non-empty list of quantile levels, each in [0, 1] (decision 0193). */
+  readonly ps?: readonly CanonicalText[];
   /** `sum`: NULL below this many values (S4). */
   readonly minCount?: number;
   /** `ewm`. */
   readonly halflife?: FixedDuration | { readonly rows: number };
-  /** `ntile`, `nthValue`: positive integer bucket count or 1-based position. */
+  /** `ntile`, `nthValue`, `topK`: positive integer bucket count, 1-based position, or k. */
   readonly n?: number;
+  /** `topK`: optional ClickHouse Space-Saving load factor (>= 1, decision 0193). */
+  readonly loadFactor?: number;
   /** `stringAgg`: separator string placed between non-NULL elements. */
   readonly sep?: string;
+  /** `windowFunnel`: sliding funnel window (fixed duration for temporal timestamps or non-negative integer units, decision 0193). */
+  readonly window?: FixedDuration | number;
+  /** `windowFunnel`: optional ClickHouse matching mode (omitted for default mode, decision 0193). */
+  readonly mode?: WindowFunnelMode;
   /** `first`, `last`, `ewm`, `rowNumber`, `ntile`, `nthValue`: must be total within the group (L7). `rank`, `denseRank`, `percentRank`, `cumeDist`: rank tie order. */
   readonly orderBy?: readonly SortKey[];
 }
@@ -1183,13 +1197,22 @@ export type WindowScope =
       readonly by: readonly ExprNode[];
       readonly frame:
         | {
-            /** Covers (t − length, t] when `closed` is "right" (S17). Includes same-time peers. */
+            /** Covers `(t - length, t + following]` when `closed` is `"right"` or `[t - length, t + following]` when `"both"` (`[t, t + following]` when `length` is 0, S17, decision 0193). Includes same-time peers. */
             readonly kind: "time";
             readonly on: ExprNode;
             readonly length: FixedDuration;
+            /** Optional forward-looking window extension (> 0; flagged as lookahead by `checkCausal`, decision 0193). */
+            readonly following?: FixedDuration;
             readonly closed: "right" | "both";
           }
-        | { readonly kind: "rows"; readonly orderBy: readonly SortKey[]; readonly n: number };
+        | {
+            readonly kind: "rows";
+            readonly orderBy: readonly SortKey[];
+            /** Preceding row count plus current row (`n - 1` rows preceding; `n >= 1`). */
+            readonly n: number;
+            /** Optional forward-looking row count (`>= 1`; flagged as lookahead by `checkCausal`, decision 0193). */
+            readonly following?: number;
+          };
       readonly minPeriods: number;
       readonly support: Support;
     }
@@ -1314,8 +1337,16 @@ export interface Bucket {
 
 export type JoinCardinality = "1:1" | "m:1" | "1:m" | "m:m";
 
+/** ClickHouse table-scan `SAMPLE k [OFFSET offset]` specification (decision 0193). */
+export interface SampleSpec {
+  /** Fractional sample rate in `(0, 1]` or approximate row count (safe integer `> 1`). */
+  readonly k: number;
+  /** Optional deterministic offset (`(0, 1)` for fractional `k <= 1`; `(0, 1)` or positive safe integer for `k > 1`; omitted when 0). */
+  readonly offset?: number;
+}
+
 export type PlanNode =
-  | { readonly kind: "scan"; readonly database: Ident; readonly table: Ident; readonly final: boolean }
+  | { readonly kind: "scan"; readonly database: Ident; readonly table: Ident; readonly final: boolean; readonly sample?: SampleSpec }
   | { readonly kind: "view"; readonly database: Ident; readonly name: Ident; readonly args: readonly (readonly [ParamName, ExprNode])[] }
   /** A client-side table. Its rows are a parameter, so the plan hash alone is never a cache key (§11.2). */
   | { readonly kind: "inline"; readonly param: ParamName; readonly columns: readonly (readonly [Ident, TypeText])[] }
@@ -1334,6 +1365,8 @@ export type PlanNode =
       readonly measures: readonly Named<ExprNode>[];
       /** NULL keys form a group unless this is set (S5). */
       readonly dropNullKeys: boolean;
+      /** Optional ClickHouse `WITH ROLLUP` or `WITH CUBE` grouping modifier (absent for standard GROUP BY, decision 0193). */
+      readonly modifier?: "rollup" | "cube";
     }
   | { readonly kind: "distinct"; readonly source: PlanNode }
   | { readonly kind: "sort"; readonly source: PlanNode; readonly keys: readonly SortKey[] }
@@ -1387,6 +1420,8 @@ export type PlanNode =
   | { readonly kind: "latestBy"; readonly source: PlanNode; readonly key: readonly ExprNode[]; readonly orderBy: readonly SortKey[] }
   /** Expands an `Array(T)` column into one row per element (`ARRAY JOIN`; `outer: true` keeps empty-array rows, decision 0139). */
   | { readonly kind: "explode"; readonly source: PlanNode; readonly column: Ident; readonly as: Ident; readonly outer: boolean }
+  /** Unpivots wide columns into long `(nameAs, valueAs)` rows via parallel `ARRAY JOIN` (decision 0193). */
+  | { readonly kind: "unpivot"; readonly source: PlanNode; readonly columns: readonly Ident[]; readonly nameAs: Ident; readonly valueAs: Ident }
   /** Roles declared for the frame from this point on: `withRoles` (§4.3, §8). `loadPlan` checks every column name in them. */
   | { readonly kind: "annotate"; readonly source: PlanNode; readonly roles: Roles }
   /** Laws stated about the frame at this point: `expect` (§8.3). Sorted in canonical form; adjacent `expect` nodes merge. */
@@ -1943,18 +1978,69 @@ export interface PartitionOrder {
   readonly orderBy?: OrderSpec;
 }
 
+/** Non-negative fixed duration input (including `0` for zero-width preceding/following bounds in `roll()`, decision 0193). */
+export type NonNegativeFixedDurationInput = FixedDurationInput | 0;
+
 export type RollOptions = (
   | {
-      /** Elapsed time. The window covers (t − window, t] and includes same-time peers (S17). */
+      /** Elapsed time. The window covers (t - window, t] and includes same-time peers (S17). */
       readonly window: FixedDurationInput;
       /** The single time column the window runs over. Defaults to the event-time role. */
       readonly on?: ColumnRef;
       readonly closed?: "right" | "both";
+      readonly rows?: never;
+      readonly preceding?: never;
+      readonly following?: never;
     }
   | {
-      /** A row-exact window. Needs a total order. */
+      /** Centered or forward-looking time window `(t - preceding, t + following]` (or `[t - preceding, t + following]` when `closed: "both"`; flagged as lookahead by `checkCausal` when `following > 0`, decision 0193). */
+      readonly preceding: FixedDurationInput;
+      readonly following?: NonNegativeFixedDurationInput;
+      /** The single time column the window runs over. Defaults to the event-time role. */
+      readonly on?: ColumnRef;
+      readonly closed?: "right" | "both";
+      readonly window?: never;
+      readonly rows?: never;
+      readonly orderBy?: never;
+    }
+  | {
+      /** Forward-looking time window `[t, t + following]` or centered `(t - preceding, t + following]` (flagged as lookahead by `checkCausal` when `following > 0`, decision 0193). */
+      readonly preceding?: NonNegativeFixedDurationInput;
+      readonly following: FixedDurationInput;
+      /** The single time column the window runs over. Defaults to the event-time role. */
+      readonly on?: ColumnRef;
+      readonly closed?: "right" | "both";
+      readonly window?: never;
+      readonly rows?: never;
+      readonly orderBy?: never;
+    }
+  | {
+      /** A row-exact trailing window. Needs a total order. */
       readonly rows: number;
       readonly orderBy?: OrderSpec;
+      readonly window?: never;
+      readonly preceding?: never;
+      readonly following?: never;
+    }
+  | {
+      /** Centered or forward-looking row window `ROWS BETWEEN preceding PRECEDING AND following FOLLOWING` (non-negative integers; flagged as lookahead by `checkCausal` when `following > 0`, decision 0193). */
+      readonly preceding: number;
+      readonly following?: number;
+      readonly orderBy?: OrderSpec;
+      readonly window?: never;
+      readonly rows?: never;
+      readonly on?: never;
+      readonly closed?: never;
+    }
+  | {
+      /** Forward-looking row window `ROWS BETWEEN preceding PRECEDING AND following FOLLOWING` (non-negative integers; flagged as lookahead by `checkCausal` when `following > 0`, decision 0193). */
+      readonly preceding?: number;
+      readonly following: number;
+      readonly orderBy?: OrderSpec;
+      readonly window?: never;
+      readonly rows?: never;
+      readonly on?: never;
+      readonly closed?: never;
     }
 ) & {
   readonly by?: ColumnRef | readonly ColumnRef[];
@@ -1984,6 +2070,8 @@ export interface WindowPartitionOptions {
   readonly support?: Support;
   readonly rows?: never;
   readonly window?: never;
+  readonly preceding?: never;
+  readonly following?: never;
   readonly on?: never;
   readonly closed?: never;
   readonly minPeriods?: never;
@@ -2001,6 +2089,8 @@ export interface WindowSpec<K extends WindowKind = WindowKind> {
   readonly orderBy?: OrderSpec;
   readonly rows?: number;
   readonly window?: FixedDurationInput;
+  readonly preceding?: number | FixedDurationInput;
+  readonly following?: number | FixedDurationInput;
   readonly on?: ColumnRef;
   readonly closed?: "right" | "both";
   readonly minPeriods?: number;
@@ -2365,6 +2455,8 @@ export interface CommonKernels<T extends ValidType, N extends boolean> {
   groupArray(): Agg<TArray<T, false>, false>;
   /** Collects distinct non-NULL values into a non-nullable `Array(T)` under S5 equality (decision 0177). */
   groupUniqArray(): Agg<TArray<T, false>, false>;
+  /** Top `k` most frequent non-NULL values as `Array(T)` (ClickHouse `topK(k[, loadFactor])`; `[]` on empty/all-NULL groups, decision 0193). */
+  topK(k: number, options?: { readonly loadFactor?: number }): Agg<TArray<T, false>, false>;
   /** Arbitrary non-NULL value from the group or window (ClickHouse `anyOrNull`; decision 0177). */
   any(): Agg<T, AggNull<T>>;
   /** Arbitrary last non-NULL value from the group or window (ClickHouse `anyLastOrNull`; decision 0177). */
@@ -2414,6 +2506,8 @@ export interface NumericKernels<T extends NumLike> {
   median(options?: { readonly approx?: boolean }): Agg<FloatOf<T>, true>;
   /** R-7 interpolation, exact unless `approx` (S11). */
   quantile(p: number, options?: { readonly approx?: boolean }): Agg<FloatOf<T>, true>;
+  /** Multiple quantiles in one pass (R-7 interpolation, exact unless `approx`; returns `[]` on empty/all-NULL groups, S11, decision 0193). */
+  quantiles(levels: readonly [number, ...number[]] | readonly number[], options?: { readonly approx?: boolean }): Agg<TArray<FloatOf<T>, false>, false>;
   /** Standard deviation; sample by default, NULL for fewer than ddof + 1 values (S12). */
   std(options?: { readonly ddof?: 0 | 1 }): Agg<FloatOf<T>, true>;
   /** Variance; sample by default, NULL for fewer than ddof + 1 values (S12). */
@@ -3107,6 +3201,34 @@ export declare function nthValue<T extends ValidType>(
   n: number,
   spec: WindowSpec<"partition">,
 ): Expr<T, true>;
+
+/** Timestamp expression accepted by `windowFunnel()` (`DateTime`, `DateTime64`, `Date`, `Date32`, or integer timestamp, decision 0193). */
+export type WindowFunnelTimestamp = Typed<"row", TTime | TDate | TInt | TAny, boolean>;
+
+/** Options record accepted by `windowFunnel({ window, on?, conditions, mode? })` (decision 0193). */
+export interface WindowFunnelOptions {
+  /** Sliding funnel window: fixed duration (e.g. `"1h"`, `"30m"`) for temporal timestamps, or non-negative integer units. */
+  readonly window: FixedDurationInput | number;
+  /** Event timestamp expression or column name. Defaults to the frame's `eventTime` role when omitted. */
+  readonly on?: WindowFunnelTimestamp | ColumnRef;
+  /** Ordered sequence of 1 to 32 boolean step conditions. */
+  readonly conditions: readonly [BoolValue, ...BoolValue[]] | readonly BoolValue[];
+  /** Optional ClickHouse matching mode (`"default"`, `"strict_deduplication"`, `"strict_order"`, `"strict_increase"`, or `"strict_once"`). */
+  readonly mode?: "default" | WindowFunnelMode;
+}
+
+/**
+ * Typed ClickHouse `windowFunnel` conversion funnel reduction (`UInt8` max step reached, `0` on empty groups, decision 0193).
+ * Accepts either positional `windowFunnel(window, ts, cond1, ...conds)` or an options record `{ window, on?, conditions, mode? }`
+ * (defaulting `on` to the frame's `eventTime` role when omitted). Compiles without opaque `aggFn` escapes and loads in safe mode (L11).
+ */
+export declare function windowFunnel(
+  window: FixedDurationInput | number,
+  ts: WindowFunnelTimestamp,
+  cond1: BoolValue,
+  ...rest: readonly BoolValue[]
+): Agg<TInt<8, false>, false>;
+export declare function windowFunnel(options: WindowFunnelOptions): Agg<TInt<8, false>, false>;
 
 /** Types that support inequality ordering (`greatest` / `least`). */
 export type OrderableType = TInt | TFloat | TDecimal | TStr<string, string> | TDate | TTime | TAny;
@@ -4290,6 +4412,55 @@ export interface Grouped<S extends Schema, Keys extends Schema | keyof S = keyof
   ): Frame<Simplify<GroupedKeys<S, Keys> & { readonly [P in As]: ColType<TInt<64, false>, false> }>>;
   /** Append a ratio-safe grand-total row with NULL scalar group keys when aggregating (decision 0188). */
   withTotals(): Grouped<S, AsSchema<NullableKeys<GroupedKeys<S, Keys>>>>;
+  /** Emit hierarchical prefix subtotals and grand total via ClickHouse `GROUP BY ... WITH ROLLUP` (subtotal keys are `Nullable`, decision 0193). */
+  withRollup(): Grouped<S, AsSchema<NullableKeys<GroupedKeys<S, Keys>>>>;
+  /** Emit all 2^k grouping-set combinations via ClickHouse `GROUP BY ... WITH CUBE` (subtotal keys are `Nullable`, decision 0193). */
+  withCube(): Grouped<S, AsSchema<NullableKeys<GroupedKeys<S, Keys>>>>;
+}
+
+/** Unified column type across unpivoted columns using `UnionCol` (decision 0193). */
+type UnpivotValueCol<S extends Schema, Cols extends readonly (keyof S & string)[]> =
+  string extends Cols[number]
+    ? ColType<TAny, boolean>
+    : Cols extends readonly [infer Head extends keyof S & string, ...infer Tail extends readonly (keyof S & string)[]]
+      ? Tail extends readonly []
+        ? S[Head]
+        : UnionCol<S[Head], UnpivotValueCol<S, Tail>>
+      : ColType<TAny, boolean>;
+
+/** Options for `Frame.unpivot()` / `LocalFrame.unpivot()` (decision 0193). */
+export interface UnpivotOptions<
+  S extends Schema,
+  Cols extends readonly (keyof S & string)[] = readonly (keyof S & string)[],
+  NameAs extends string = "name",
+  ValueAs extends string = "value",
+> {
+  /** Non-empty list of columns to melt from wide to long format. */
+  readonly columns: Cols;
+  /** Output column name holding the original column name (`String`, non-nullable). Defaults to `"name"`. */
+  readonly nameAs?: NameAs;
+  /** Output column name holding the unified column value. Defaults to `"value"`. */
+  readonly valueAs?: ValueAs;
+}
+
+/** Output schema of `Frame.unpivot()` / `LocalFrame.unpivot()` (decision 0193). */
+export type UnpivotSchema<
+  S extends Schema,
+  Cols extends readonly (keyof S & string)[],
+  NameAs extends string = "name",
+  ValueAs extends string = "value",
+> = Simplify<
+  Omit<S, Cols[number] | NameAs | ValueAs> & {
+    readonly [P in NameAs]: ColType<TStr, false>;
+  } & {
+    readonly [P in ValueAs]: UnpivotValueCol<S, Cols>;
+  }
+>;
+
+/** Options for `Frame.sample()` / `LocalFrame.sample()` (decision 0193). */
+export interface SampleOptions {
+  /** Optional deterministic offset (`[0, 1)` for fractional rates; `[0, 1)` or non-negative integer for row counts). */
+  readonly offset?: number;
 }
 
 type FilledSchema<R extends AggRecord, Fill extends ResampleFill> = {
@@ -4874,10 +5045,20 @@ export interface Frame<S extends Schema = DynamicSchema> {
     column: K,
     options?: ExplodeOptions<As, Outer>,
   ): Frame<Exploded<S, K, As, Outer>>;
+  /** Unpivot wide columns into long `(nameAs, valueAs)` rows via parallel ClickHouse `ARRAY JOIN`, unifying compatible column types (decision 0193). */
+  unpivot<
+    const Cols extends readonly [keyof S & string, ...(keyof S & string)[]] | readonly (keyof S & string)[],
+    const NameAs extends string = "name",
+    const ValueAs extends string = "value",
+  >(
+    options: UnpivotOptions<S, Cols, NameAs, ValueAs>,
+  ): Frame<UnpivotSchema<S, Cols, NameAs, ValueAs>>;
   /** The extension point (§5.6): `frame.pipe(ts.ohlcv({ ... }))`. */
   pipe<Out>(fn: (frame: Frame<S>) => Out): Out;
   /** Apply ClickHouse `FINAL` to a direct table scan (ReplacingMergeTree/CollapsingMergeTree deduplication; fails with `E-TYPE` after other verbs, decision 0136). */
   final(): Frame<S>;
+  /** Apply ClickHouse `SAMPLE rateOrRows [OFFSET offset]` to a direct table scan (fails with `E-TYPE` after other verbs or on views; emits `A-SAMPLE-NO-KEY` when a catalog snapshot lacks `samplingKey`, decision 0193). */
+  sample(rateOrRows: number, options?: SampleOptions): Frame<S>;
   /** Invoke `fn(this)` synchronously for inspection (e.g. `info()`, `roles()`, `checkCausal()`, `sql()`) and return `this` unchanged (L1, L10, decision 0133). */
   tap(fn: (frame: this) => void): this;
   /**
@@ -5145,7 +5326,8 @@ export type AdvisoryCode =
   | "A-MODEL-ASSUMPTION" // financial pack or plan annotation recorded a modeling assumption (§8.3, decision 0131)
   | "A-NONCAUSAL"        // explicit non-causal display adjustment or assumed causality violation (§8.2, decision 0131)
   | "A-SCHEME-MISMATCH" // join key, comparison (eq/ne/isIn), or union lines up conflicting or branded/unbranded columns (§8.1)
-  | "A-VIEW-SCAN"; // query scans a plain or stacked View instead of a materialized/MergeTree table (§13)
+  | "A-VIEW-SCAN" // query scans a plain or stacked View instead of a materialized/MergeTree table (§13)
+  | "A-SAMPLE-NO-KEY"; // sample() scans a catalog table whose snapshot records no SAMPLE BY key (§5.2, §13, decision 0193)
 
 /** Advisories never throw. */
 export interface Advisory {
@@ -6941,6 +7123,10 @@ export interface LocalGrouped<S extends Schema, Keys extends Schema | keyof S = 
   ): LocalFrame<Simplify<GroupedKeys<S, Keys> & { readonly [P in As]: ColType<TInt<64, false>, false> }>>;
   /** Append a ratio-safe grand-total row with NULL scalar group keys when aggregating (decision 0188). */
   withTotals(): LocalGrouped<S, AsSchema<NullableKeys<GroupedKeys<S, Keys>>>>;
+  /** Emit hierarchical prefix subtotals and grand total with NULL subtotal keys (decision 0193). */
+  withRollup(): LocalGrouped<S, AsSchema<NullableKeys<GroupedKeys<S, Keys>>>>;
+  /** Emit all 2^k grouping-set combinations with NULL subtotal keys (decision 0193). */
+  withCube(): LocalGrouped<S, AsSchema<NullableKeys<GroupedKeys<S, Keys>>>>;
 }
 
 /**
@@ -7028,6 +7214,16 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
     column: K,
     options?: ExplodeOptions<As, Outer>,
   ): LocalFrame<Exploded<S, K, As, Outer>>;
+  /** Unpivot wide columns into long `(nameAs, valueAs)` rows, unifying compatible column types (decision 0193). */
+  unpivot<
+    const Cols extends readonly [keyof S & string, ...(keyof S & string)[]] | readonly (keyof S & string)[],
+    const NameAs extends string = "name",
+    const ValueAs extends string = "value",
+  >(
+    options: UnpivotOptions<S, Cols, NameAs, ValueAs>,
+  ): LocalFrame<UnpivotSchema<S, Cols, NameAs, ValueAs>>;
+  /** Pure deterministic row-hash sampling matching `Frame.sample()` options without randomness (L10, decision 0193). */
+  sample(rateOrRows: number, options?: SampleOptions): LocalFrame<S>;
   sortBy(...keys: readonly SortSpec<S>[]): LocalFrame<S>;
   limit(n: number, options?: { readonly offset?: number }): LocalFrame<S>;
   limitBy<const K extends keyof S & string>(n: number, options: { readonly by: K | readonly K[]; readonly offset?: number }): LocalFrame<S>;

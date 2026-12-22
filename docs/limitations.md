@@ -50,6 +50,11 @@ For architectural rationale and milestone decisions, see [`decisions/`](../decis
   - **Site:** <code>src/expr.ts :: ewm() with a halflife in time over a Date</code>
   - **Site:** <code>src/local.ts :: ewm() with a halflife in time over a Date</code>
 
+### Conversion funnels (`windowFunnel`)
+- **`windowFunnel()` over 128-bit or 256-bit integer timestamps** — ClickHouse `windowFunnel()` supports `Date`, `Date32`, `DateTime`, `DateTime64`, and up to 64-bit integer timestamps.
+  - **Workaround:** Cast the timestamp column to `Int64`, `UInt64`, or `DateTime64` before passing it to `windowFunnel()`.
+  - **Site:** <code>src/sql.ts :: Compiling windowFunnel() on ${tsRt.text || tsRt.kind}</code>
+
 ---
 
 ## Windows, Shifts, Rolling Frames, and Ordering

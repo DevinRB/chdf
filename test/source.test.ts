@@ -207,9 +207,9 @@ test("§5.4 [fixture]: spec/source.ebnf and parseSource agree on every corpus ca
   // The operators and reductions the grammar lists are the ones the reader knows, which are the plan's.
   const listed = (rule: string): string[] => new RegExp(`\\n${rule}\\s*=([^;]*);`).exec(GRAMMAR)![1]!.match(/"[^"]+"/g)!.map((name) => name.slice(1, -1));
   assert.deepEqual([listed("binary").length, listed("unary").length], [BINARY.length, UNARY.length]);
-  // A rank is a call, as count() is (decision 0073), and every other kernel a method.
-  assert.deepEqual(listed("reduction"), Object.keys(KERNELS).filter((kernel) => !RANKED.test(kernel)));
-  assert.deepEqual(listed("call").filter((name) => name.endsWith("(")).slice(0, 8), ["count(", ...Object.keys(KERNELS).filter((kernel) => RANKED.test(kernel)).map((kernel) => `${kernel}(`)]);
+  // A rank or windowFunnel is a call, as count() is (decisions 0073, 0193), and every other kernel a method.
+  assert.deepEqual(listed("reduction"), Object.keys(KERNELS).filter((kernel) => !RANKED.test(kernel) && kernel !== "windowFunnel"));
+  assert.deepEqual(listed("call").filter((name) => name.endsWith("(")).slice(0, 9), ["count(", ...Object.keys(KERNELS).filter((kernel) => RANKED.test(kernel)).map((kernel) => `${kernel}(`), "windowFunnel("]);
   for (const [rule, read] of [["binary", "bin"], ["unary", "unary"]] as const) {
     for (const op of listed(rule)) {
       const plan = parseSource(`chdf 0.5.0\nscan(a, b).select(v: x.${op}(${rule === "binary" ? "y" : ""}))`, TRUSTED) as unknown as { root: { exprs: [string, { kind: string }][] } };
@@ -812,5 +812,67 @@ test("L11, L15, S8 [fixture]: (decision 0184, #574) canonical source round-trips
   assert.equal(roundTrip(q.toIR(), SAFE), undefined);
   assert.equal(toSource(parseSource(src, SAFE)), src);
 });
+
+test("L11, L15 [fixture]: (decision 0193, #580) canonical source & spec/source.ebnf round-trip centered/forward roll, sample, quantiles, topK, windowFunnel, unpivot, withRollup, and withCube", () => {
+  const tbl = tableRef("erg", "src580", {
+    sym: t.String,
+    venue: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    id: t.UInt64,
+    px: t.Float64,
+    bid: t.Float64,
+    step1: t.Bool,
+    step2: t.Bool,
+  });
+
+  // 1. scan sample + centered/forward row & time roll + quantiles + topK + windowFunnel + withRollup
+  const q1 = tbl
+    .sample(0.25, { offset: 0.5 })
+    .assign((r) => ({
+      c_rows: r.px.mean().roll({ preceding: 2, following: 2, by: "sym", orderBy: ["ts", "id"] }),
+      f_rows: r.px.mean().roll({ preceding: 0, following: 3, by: "sym", orderBy: ["ts", "id"] }),
+      c_time: r.px.mean().roll({ preceding: "1h", following: "30m", on: "ts", by: "sym" }),
+      f_time: r.px.mean().roll({ preceding: "0ns", following: "1h", on: "ts", by: "sym", closed: "both" }),
+    }))
+    .groupBy("sym", "venue")
+    .withRollup()
+    .agg((r) => ({
+      qs: r.px.quantiles([0.5, 0.9, 0.99]),
+      qsa: r.px.quantiles([0.5], { approx: true }),
+      top: r.venue.topK(3, { loadFactor: 5 }),
+      wf1: core.windowFunnel("1h", r.ts, r.step1, r.step2),
+      wf2: core.windowFunnel({ window: 100, on: r.id, conditions: [r.step1, r.step2], mode: "strict_once" }),
+    }));
+  const src1 = toSource(q1.toIR());
+  assert.ok(src1.includes("sample: { k: 0.25, offset: 0.5 }"), src1);
+  assert.ok(src1.includes("preceding: 2, following: 2"), src1);
+  assert.ok(src1.includes("preceding: 0, following: 3"), src1);
+  assert.ok(src1.includes("preceding: 1h, following: 30m"), src1);
+  assert.ok(src1.includes("preceding: 0ns, following: 1h"), src1);
+  assert.ok(src1.includes(".withRollup().agg("), src1);
+  assert.ok(src1.includes(".quantiles("), src1);
+  assert.ok(src1.includes(".topK("), src1);
+  assert.ok(src1.includes("windowFunnel("), src1);
+  assert.ok(grammarReads(src1), `spec/source.ebnf rejected:\n${src1}`);
+  assert.equal(roundTrip(q1.toIR(), SAFE), undefined);
+  assert.equal(toSource(parseSource(src1, SAFE)), src1);
+
+  // 2. scan integer sample + final + withCube + unpivot
+  const q2 = tbl
+    .final()
+    .sample(10000)
+    .unpivot({ columns: ["px", "bid"], nameAs: "quote_side", valueAs: "val" })
+    .groupBy("sym", "quote_side")
+    .withCube()
+    .agg((r) => ({ total: r.val.sum() }));
+  const src2 = toSource(q2.toIR());
+  assert.ok(src2.includes("final: true, sample: { k: 10000 }"), src2);
+  assert.ok(src2.includes(".unpivot(columns: ['px', 'bid'], nameAs: 'quote_side', valueAs: 'val')"), src2);
+  assert.ok(src2.includes(".withCube().agg("), src2);
+  assert.ok(grammarReads(src2), `spec/source.ebnf rejected:\n${src2}`);
+  assert.equal(roundTrip(q2.toIR(), SAFE), undefined);
+  assert.equal(toSource(parseSource(src2, SAFE)), src2);
+});
+
 
 

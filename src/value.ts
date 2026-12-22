@@ -352,3 +352,47 @@ export function fixedDuration(input: unknown): FixedDuration {
   if (made.kind !== "fixed") return fail("E-TYPE", `${show(input)} is a calendar duration, but a fixed-length duration is required here.`, { suggestion: 'Use a fixed unit (ns, us, ms, s, m, h, d, or w), such as "30d".' });
   return made;
 }
+
+export const ZERO_FIXED_DURATION: FixedDuration = /* @__PURE__ */ Object.freeze({ kind: "fixed", ns: "0" });
+
+/** Non-negative fixed duration (`0`, `"0s"`, `[0, "second"]`, or any positive fixed duration; decision 0193). */
+export function nonNegativeFixedDuration(input: unknown): FixedDuration {
+  if (input === 0) return ZERO_FIXED_DURATION;
+  if (typeof input === "string" && /^0+(?:\.0+)?(ns|us|ms|s|m|h|d|w)$/.test(input)) return ZERO_FIXED_DURATION;
+  if (Array.isArray(input) && input.length === 2 && input[0] === 0 && typeof input[1] === "string" && Object.hasOwn(SUFFIX, input[1]) && !(SUFFIX[input[1]]! in MONTHS)) {
+    return ZERO_FIXED_DURATION;
+  }
+  return fixedDuration(input);
+}
+
+/** Validate `sample(rateOrRows, { offset? })` arguments into a canonical `SampleSpec` (decision 0193). */
+export function parseSample(rateOrRows: unknown, options?: unknown): { readonly k: number; readonly offset?: number } {
+  if (typeof rateOrRows !== "number" || !Number.isFinite(rateOrRows)) {
+    fail("E-TYPE", `sample() rate or row count must be a finite number, got ${show(rateOrRows)}.`);
+  }
+  const k = (rateOrRows as number) + 0;
+  if (!((k > 0 && k <= 1) || (Number.isSafeInteger(k) && k > 1))) {
+    fail("E-TYPE", `sample() expects a fractional rate in (0, 1] or a positive integer row count > 1, got ${k}.`);
+  }
+  if (options === undefined) return Object.freeze({ k });
+  if (options === null || typeof options !== "object" || Array.isArray(options)) {
+    fail("E-TYPE", "sample() options must be an object ({ offset? }).");
+  }
+  const rec = options as Record<string, unknown>;
+  for (const key of Object.keys(rec)) {
+    if (key !== "offset") fail("E-TYPE", `sample() does not accept option ${JSON.stringify(key)}.`);
+  }
+  const rawOff = rec["offset"];
+  if (rawOff === undefined) return Object.freeze({ k });
+  if (typeof rawOff !== "number" || !Number.isFinite(rawOff) || rawOff < 0) {
+    fail("E-TYPE", `sample({ offset }) must be a non-negative finite number, got ${show(rawOff)}.`);
+  }
+  const off = rawOff + 0;
+  if (k <= 1 && off >= 1) {
+    fail("E-TYPE", `sample() fractional offset must be in [0, 1), got ${off}.`);
+  }
+  if (k > 1 && off >= 1 && !Number.isSafeInteger(off)) {
+    fail("E-TYPE", `sample() row-count offset must be in [0, 1) or a non-negative integer, got ${off}.`);
+  }
+  return off === 0 ? Object.freeze({ k }) : Object.freeze({ k, offset: off });
+}

@@ -31,17 +31,17 @@ const under = (heading: string): string[] => {
 };
 
 /**
- * Measured guide size baselines for open question O-19 (decisions 0012, 0022, 0037, 0047, 0091, 0100, 0192).
+ * Measured guide size baselines for open question O-19 (decisions 0012, 0022, 0037, 0047, 0091, 0100, 0192, 0193).
  * Tracks both the standalone `chdf/guide` bundle and its incremental cost when imported alongside core `chdf`.
  * Re-measure with `npm run guide -- --size` when intentional DSL growth exceeds TOLERANCE.
  */
-const MEASURED = { chars: 110_906, gzip: 32_982, entry: 45_052, besideCore: 44_936 };
+const MEASURED = { chars: 114_690, gzip: 34_067, entry: 46_503, besideCore: 46_270 };
 const TOLERANCE = 0.1;
 
 test("§3.2: guide() documents every verb in verbs.json with schema, order, explanation, and role effects", () => {
   const { verbs, propagation } = file<VerbsFile>("verbs.json");
   const docsFile = file<DocsFile>("docs.json");
-  assert.equal(verbs.length, 40);
+  assert.equal(verbs.length, 44);
   const section = under("Verbs");
   for (const verb of verbs) {
     const line = section.find((l) => l.startsWith(`${verb.name}: `));
@@ -106,7 +106,7 @@ test("§3.2: guide() lists every law and semantic rule verbatim from LAWS.md", (
 
 test("§3.2: guide() documents every error and advisory code in errors.json with trigger and fix", () => {
   const { codes } = file<ErrorsFile>("errors.json");
-  assert.equal(Object.keys(codes).length, 44);
+  assert.equal(Object.keys(codes).length, 45);
   for (const [code, entry] of Object.entries(codes)) {
     const line = under("Codes").find((l) => l.startsWith(`${code}. `));
     assert.ok(line?.includes(entry.when) && line.endsWith(` Fix: ${entry.fix}`), `${code}: ${line}`);

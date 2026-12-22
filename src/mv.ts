@@ -112,6 +112,7 @@ const UNSUPPORTED_PLAN_KINDS = new Set([
   "asofJoin",
   "union",
   "explode",
+  "unpivot",
   "distinct",
   "limitBy",
   "latestBy",
@@ -220,12 +221,18 @@ function extractSpine(root: PlanNode): ExtractedSpine {
       if (cur.final) {
         fail("E-CAPABILITY", "synthesizeMv() does not support final() scans in a materialized view definition.");
       }
+      if (cur.sample) {
+        fail("E-CAPABILITY", "synthesizeMv() does not support sample() scans in a materialized view definition.");
+      }
       scan = cur;
       break;
     }
     if (cur.kind === "aggregate") {
       if (agg !== null) {
         fail("E-CAPABILITY", "synthesizeMv() supports a single aggregation stage, not nested aggregations.");
+      }
+      if (cur.modifier !== undefined) {
+        fail("E-CAPABILITY", `synthesizeMv() does not support ${cur.modifier === "rollup" ? "withRollup()" : "withCube()"} in a materialized view definition.`);
       }
       if (cur.bucket && cur.bucket.fill.policy !== "none") {
         fail(

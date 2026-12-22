@@ -28,8 +28,8 @@ import { NO_PROOF, boundValFromLaw, compareBoundVals, ledgerOf, meets, parseExpe
 import { FRAME_BRAND, isFrame as isFrameBrand, localSubquery, registerFrameData, registerFramePinned, subqueryFrame } from "./semantics.ts";
 import { ROOT_PLACE, placePath, quote, rawQuerySourceKey, sourceKey, stepPlace, userName, type Col, type Compiled, type Place } from "./sql.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
-import { ANY, castOneSide, comparable, fullKeyType, isNumeric, laterClockType, nullable, outerRt, resolveUnionSchema, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
-import { canonical, duration, fixedDuration } from "./value.ts";
+import { ANY, castOneSide, comparable, fullKeyType, isNumeric, laterClockType, nullable, outerRt, resolveUnionSchema, t, tzName, unionColType, type RType, type TypeSpecImpl } from "./types.ts";
+import { canonical, duration, fixedDuration, parseSample } from "./value.ts";
 
 /** Cross-realm Frame brand guard using `Symbol.for("chdf.frame")` alongside `instanceof Fr`. */
 export const isFrame = (value: unknown): value is Fr => value instanceof Fr || isFrameBrand(value);
@@ -1024,7 +1024,13 @@ export class Fr {
     });
   }
 
-  groupBy(...args: unknown[]): { agg(build: unknown, options?: { totals?: boolean }): Fr; count(as?: string): Fr; withTotals(): { agg(build: unknown, options?: { totals?: boolean }): Fr; count(as?: string): Fr; withTotals(): unknown } } {
+  groupBy(...args: unknown[]): {
+    agg(build: unknown, options?: { totals?: boolean }): Fr;
+    count(as?: string): Fr;
+    withTotals(): { agg(build: unknown, options?: { totals?: boolean }): Fr; count(as?: string): Fr; withTotals(): unknown; withRollup(): unknown; withCube(): unknown };
+    withRollup(): { agg(build: unknown, options?: { totals?: boolean }): Fr; count(as?: string): Fr; withTotals(): unknown; withRollup(): unknown; withCube(): unknown };
+    withCube(): { agg(build: unknown, options?: { totals?: boolean }): Fr; count(as?: string): Fr; withTotals(): unknown; withRollup(): unknown; withCube(): unknown };
+  } {
     return this.#atVerb(() => {
       let rest = args;
       let dropNull = false;
@@ -1072,31 +1078,66 @@ export class Fr {
         }
       }
       unique(keyPairs.map(([name]) => name), "groupBy");
-      const makeGrouped = (totals: boolean): { agg(build: unknown, options?: { totals?: boolean }): Fr; count(as?: string): Fr; withTotals(): any } =>
+      const checkScalarKeys = (what: "withRollup" | "withCube"): void => {
+        for (const [kName, ex] of keyPairs) {
+          if (ex.rt.kind !== "any" && (!SCALAR_LIT.test(ex.rt.kind) || !ex.rt.text)) {
+            fail("E-TYPE", `${what}() cannot null-fill non-scalar group key ${JSON.stringify(kName)} of type ${ex.rt.text || ex.rt.kind} (S8).`, {
+              suggestion: `Group by scalar columns when using ${what}() (ClickHouse cannot make Array, Map, Tuple, or JSON Nullable).`,
+            });
+          }
+        }
+      };
+      const makeGrouped = (mode: "none" | "totals" | "rollup" | "cube"): { agg(build: unknown, options?: { totals?: boolean }): Fr; count(as?: string): Fr; withTotals(): any; withRollup(): any; withCube(): any } =>
         Object.freeze({
           agg: takes("agg", "2 totals", (build: unknown, aggOpts?: { totals?: unknown }) =>
             this.#atVerb(() => {
               if (aggOpts?.totals !== undefined && typeof aggOpts.totals !== "boolean") fail("E-TYPE", "agg({ totals }) takes true or false.");
-              const withTot = aggOpts?.totals === undefined ? totals : aggOpts.totals === true;
-              const out = this.#aggregate(keyPairs, build, dropNull);
+              if ((mode === "rollup" || mode === "cube") && aggOpts?.totals === true) {
+                fail("E-TYPE", `Cannot combine ${mode === "rollup" ? "withRollup" : "withCube"}() with agg({ totals: true }); ${mode === "rollup" ? "withRollup" : "withCube"}() already emits the grand-total row.`);
+              }
+              const mod = mode === "rollup" || mode === "cube" ? mode : undefined;
+              const withTot = aggOpts?.totals === undefined ? mode === "totals" : aggOpts.totals === true;
+              const out = this.#aggregate(keyPairs, build, dropNull, null, undefined, mod);
               return withTot ? out.withTotals() : out;
             }),
           ),
           count: takes("count", 1, (as?: unknown) =>
             this.#atVerb(() => {
               const colName = as === undefined ? "count" : userName(as, "count");
-              const out = this.#aggregate(keyPairs, () => listed([[colName, count()]]), dropNull);
-              return totals ? out.withTotals() : out;
+              const mod = mode === "rollup" || mode === "cube" ? mode : undefined;
+              const out = this.#aggregate(keyPairs, () => listed([[colName, count()]]), dropNull, null, undefined, mod);
+              return mode === "totals" ? out.withTotals() : out;
             }),
           ),
           withTotals: takes("withTotals", 0, () =>
             this.#atVerb(() => {
               if (keyPairs.length === 0) fail("E-TYPE", "withTotals() requires at least one group key.");
-              return makeGrouped(true);
+              if (mode === "rollup" || mode === "cube") {
+                fail("E-TYPE", `Cannot combine withTotals() with ${mode === "rollup" ? "withRollup" : "withCube"}(); ${mode === "rollup" ? "withRollup" : "withCube"}() already emits the grand-total row.`);
+              }
+              return makeGrouped("totals");
+            }),
+          ),
+          withRollup: takes("withRollup", 0, () =>
+            this.#atVerb(() => {
+              if (keyPairs.length === 0) fail("E-TYPE", "withRollup() requires at least one group key.");
+              if (mode === "totals") fail("E-TYPE", "Cannot combine withRollup() with withTotals(); withRollup() already emits the grand-total row.");
+              if (mode === "cube") fail("E-TYPE", "Cannot combine withRollup() with withCube().");
+              checkScalarKeys("withRollup");
+              return makeGrouped("rollup");
+            }),
+          ),
+          withCube: takes("withCube", 0, () =>
+            this.#atVerb(() => {
+              if (keyPairs.length === 0) fail("E-TYPE", "withCube() requires at least one group key.");
+              if (mode === "totals") fail("E-TYPE", "Cannot combine withCube() with withTotals(); withCube() already emits the grand-total row.");
+              if (mode === "rollup") fail("E-TYPE", "Cannot combine withCube() with withRollup().");
+              checkScalarKeys("withCube");
+              return makeGrouped("cube");
             }),
           ),
         });
-      return makeGrouped(false);
+      return makeGrouped("none");
     });
   }
 
@@ -1274,16 +1315,28 @@ export class Fr {
     return withOrder(node, order, by, eventNode);
   }
 
-  #aggregate(keys: readonly (readonly [string, Ex])[], build: unknown, dropNullKeys: boolean, bucket: Bucket | null = null, on?: Col): Fr {
+  #aggregate(keys: readonly (readonly [string, Ex])[], build: unknown, dropNullKeys: boolean, bucket: Bucket | null = null, on?: Col, modifier?: "rollup" | "cube"): Fr {
     const made = this.#record(build, "agg");
     if (made.length === 0 && keys.length === 0 && !on) fail("E-TYPE", "agg needs at least one measure.");
     for (const [name, ex] of made) {
       if (!(ex instanceof Ex) || ex.grain !== "agg") fail("E-COMBO", `Measure ${name} must be an aggregate reduction.`);
     }
+    if (modifier !== undefined) {
+      for (const [kName, ex] of keys) {
+        if (ex.rt.kind !== "any" && (!SCALAR_LIT.test(ex.rt.kind) || !ex.rt.text)) {
+          const what = modifier === "rollup" ? "withRollup" : "withCube";
+          fail("E-TYPE", `${what}() cannot null-fill non-scalar group key ${JSON.stringify(kName)} of type ${ex.rt.text || ex.rt.kind} (S8).`, {
+            suggestion: `Group by scalar columns when using ${what}() (ClickHouse cannot make Array, Map, Tuple, or JSON Nullable).`,
+          });
+        }
+      }
+    }
     // A first, last or ewm given no order takes the frame's event time and tie-break, written into the plan here (spec §8.5).
-    // With no event time it has none, which is E-ORDER where the plan compiles (S1).
+    // A windowFunnel with omitted { on } takes the frame's event time role (decision 0193).
     const { eventTime, tieBreakSeq } = this.#facts.roles;
+    const eventNode = eventTime === undefined ? undefined : this.c[eventTime]!.node;
     const order = eventTime === undefined ? [] : [eventTime, ...(tieBreakSeq === undefined ? [] : [tieBreakSeq])].map((name): SortKey => Object.freeze({ expr: this.c[name]!.node, dir: "asc", nulls: "last" }));
+    const frozenOrder = Object.freeze(order);
     const node: PlanNode = {
       kind: "aggregate",
       source: this.node,
@@ -1291,9 +1344,10 @@ export class Fr {
       bucket,
       measures: Object.freeze(made.map(([name, ex]): Named => {
         const measure = closed(ex.node, `The measure ${name}`);
-        return [name, order.length ? withOrder(measure, Object.freeze(order)) : measure];
+        return [name, withOrder(measure, frozenOrder, [], eventNode)];
       })),
       dropNullKeys,
+      ...(modifier !== undefined ? { modifier } : {}),
     };
     const fill = bucket?.fill;
     const measureCols = made.map(([name, ex]): Col => {
@@ -1307,7 +1361,7 @@ export class Fr {
       }
       return { name, rt };
     });
-    const groupOrigin: GroupOrigin | undefined = bucket === null && keys.length > 0
+    const groupOrigin: GroupOrigin | undefined = bucket === null && keys.length > 0 && modifier === undefined
       ? Object.freeze({
           preAgg: this,
           keyNames: Object.freeze(keys.map(([name]) => name)),
@@ -1316,7 +1370,11 @@ export class Fr {
           dropNullKeys,
         })
       : undefined;
-    return this.#make(node, [...(on ? [on] : []), ...keys.map(([name, ex]) => ({ name, rt: ex.rt })), ...measureCols], [], undefined, undefined, groupOrigin);
+    const keyCols: Col[] = keys.map(([name, ex]) => ({
+      name,
+      rt: modifier !== undefined ? nullable(ex.rt, true) : ex.rt,
+    }));
+    return this.#make(node, [...(on ? [on] : []), ...keyCols, ...measureCols], [], undefined, undefined, groupOrigin);
   }
 
   /**
@@ -2208,6 +2266,50 @@ export class Fr {
     });
   }
 
+  /** Unpivots wide columns into long `(nameAs, valueAs)` rows via parallel ClickHouse `ARRAY JOIN` (decision 0193). */
+  unpivot(options: { columns?: unknown; nameAs?: unknown; valueAs?: unknown }): Fr {
+    return this.#atVerb(() => {
+      const opts = given(options, "unpivot", "columns", "nameAs", "valueAs") as { columns?: unknown; nameAs?: unknown; valueAs?: unknown };
+      if (!Array.isArray(opts.columns) || opts.columns.length === 0) {
+        fail("E-TYPE", "unpivot({ columns }) requires a non-empty array of column names.");
+      }
+      const colNames = this.#names(opts.columns, "unpivot");
+      const colSet = new Set(colNames);
+      const nameAs = opts.nameAs === undefined ? "name" : userName(opts.nameAs, "unpivot nameAs");
+      const valueAs = opts.valueAs === undefined ? "value" : userName(opts.valueAs, "unpivot valueAs");
+      if (nameAs === valueAs) fail("E-DUPCOL", `unpivot() nameAs and valueAs cannot both be ${JSON.stringify(nameAs)}.`);
+      const preserved = this.cols.filter((c) => !colSet.has(c.name));
+      for (const c of preserved) {
+        if (c.name === nameAs) fail("E-DUPCOL", `unpivot() output column nameAs (${JSON.stringify(nameAs)}) collides with preserved column ${JSON.stringify(c.name)}.`);
+        if (c.name === valueAs) fail("E-DUPCOL", `unpivot() output column valueAs (${JSON.stringify(valueAs)}) collides with preserved column ${JSON.stringify(c.name)}.`);
+      }
+      let unified: RType | undefined;
+      for (const name of colNames) {
+        const col = this.#has(name);
+        if (unified === undefined) {
+          unified = col.rt;
+        } else {
+          const merged = unionColType(unified, col.rt);
+          if (typeof merged === "string") {
+            fail("E-TYPE", `unpivot() cannot unify columns of incompatible types (${unified.text || unified.kind} vs ${col.rt.text || col.rt.kind}): ${merged.replaceAll("unionByName()", "unpivot()")}`, {
+              suggestion: "Cast the unpivoted columns to a common type with cast() before calling unpivot().",
+            });
+          }
+          unified = merged;
+        }
+      }
+      const outCols: Col[] = [
+        ...preserved,
+        { name: nameAs, rt: t.String.rt },
+        { name: valueAs, rt: unified ?? ANY },
+      ];
+      return this.#make(
+        { kind: "unpivot", source: this.node, columns: Object.freeze(colNames), nameAs, valueAs },
+        outCols,
+      );
+    });
+  }
+
   pipe<Out>(fn: (frame: Fr) => Out): Out {
     return fn(this);
   }
@@ -2232,8 +2334,59 @@ export class Fr {
         });
       }
       if (this.node.final) return this;
-      const next = Object.freeze({ kind: "scan" as const, database: this.node.database, table: this.node.table, final: true });
+      const next = Object.freeze({
+        kind: "scan" as const,
+        database: this.node.database,
+        table: this.node.table,
+        final: true,
+        ...(this.node.sample !== undefined ? { sample: this.node.sample } : {}),
+      });
       return new Fr(next, this.cols, this.#sources, this.#bindings, this.c, this.#cache, finalized(this.#facts), this.#proof, this.#exec, this.#dicts);
+    }, this.node.kind === "scan" ? 0 : this.#facts.verb + 1);
+  }
+
+  /** Apply ClickHouse `SAMPLE rateOrRows [OFFSET offset]` to a direct table scan (decision 0193). */
+  sample(rateOrRows: unknown, options?: unknown): Fr {
+    return this.#atVerb(() => {
+      // Unwrap leading metadata-only annotate (withRoles) wrappers so tableRef(..., { roles }).sample() works cleanly.
+      const annots: Extract<PlanNode, { kind: "annotate" }>[] = [];
+      let cur: PlanNode = this.node;
+      while (cur.kind === "annotate") {
+        annots.push(cur);
+        cur = cur.source;
+      }
+      if (cur.kind !== "scan") {
+        fail("E-TYPE", `sample() can only be called directly on a table scan, not after ${cur.kind}().`, {
+          suggestion: "Call .sample() immediately on the table handle (or right after .final()) before filter(), select(), join(), etc.",
+        });
+      }
+      if (cur.sample !== undefined) {
+        fail("E-TYPE", "sample() was already called on this table scan.");
+      }
+      const desc = described.get(this.cols) ?? described.get(this.#sources.get(sourceKey(cur.database, cur.table)) ?? this.cols);
+      if (desc?.isView) {
+        const kindLabel = desc.viewKind === "refreshable" ? "a refreshable materialized view"
+          : desc.viewKind === "materialized" ? "a materialized view"
+          : desc.viewKind ? `a ${desc.viewKind} view`
+          : "a view";
+        fail("E-TYPE", `sample() cannot be called on ${desc.database}.${desc.table} because it is ${kindLabel} (${desc.engine}), not a MergeTree-family table with SAMPLE BY.`, {
+          suggestion: desc.viewMeta?.target
+            ? `Call .sample() on the underlying target table ${desc.viewMeta.target.database}.${desc.viewMeta.target.table} instead.`
+            : "Remove .sample() when querying a view, or query the underlying MergeTree table directly.",
+        });
+      }
+      const spec = parseSample(rateOrRows, options);
+      let next: PlanNode = Object.freeze({
+        kind: "scan" as const,
+        database: cur.database,
+        table: cur.table,
+        final: cur.final,
+        sample: spec,
+      });
+      for (let i = annots.length - 1; i >= 0; i--) {
+        next = Object.freeze({ kind: "annotate" as const, source: next, roles: annots[i]!.roles });
+      }
+      return new Fr(next, this.cols, this.#sources, this.#bindings, this.c, this.#cache, this.#facts, this.#proof, this.#exec, this.#dicts);
     }, this.node.kind === "scan" ? 0 : this.#facts.verb + 1);
   }
 
@@ -2770,9 +2923,9 @@ export class UnopenedTable {
 }
 
 for (const name of [
-  "col", "filter", "qualify", "select", "selectMatching", "drop", "dropMatching", "rename", "renameWith", "assign", "assignEach", "fillNull", "dropNull", "cast", "explode", "sortBy", "limit", "limitBy", "topN", "distinct", "distinctValues",
+  "col", "filter", "qualify", "select", "selectMatching", "drop", "dropMatching", "rename", "renameWith", "assign", "assignEach", "fillNull", "dropNull", "cast", "explode", "unpivot", "sortBy", "limit", "limitBy", "topN", "distinct", "distinctValues",
   "valueCounts", "countBy", "nanToNull", "last", "groupBy", "agg", "withTotals", "pivot", "resample", "join", "leftJoin", "fullJoin", "crossJoin", "semiJoin", "antiJoin",
-  "asofJoin", "union", "unionByName", "dedup", "latestBy", "pipe", "final", "tap", "untyped", "typed", "cached", "bind", "expect", "withRoles",
+  "asofJoin", "union", "unionByName", "dedup", "latestBy", "pipe", "final", "sample", "tap", "untyped", "typed", "cached", "bind", "expect", "withRoles",
   "checkCausal", "sql", "insertInto", "toIR", "advise", "roles", "ledger", "info", "collect", "head", "show", "one", "maybeOne", "scalar", "exists", "count",
   "stream", "toArrow", "schema", "estimate", "explain", "values", "describe",
 ]) {
@@ -2932,7 +3085,7 @@ strict(Fr.prototype, {
   crossJoin: "2 where suffix select",
   semiJoin: "2 on where nullsEqual expect validate",
   antiJoin: "2 on where nullsEqual expect validate",
-  asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix select", dedup: 1, latestBy: "1 key orderBy", explode: "2 as outer", pipe: 1, final: 0, tap: 1,
+  asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix select", dedup: 1, latestBy: "1 key orderBy", explode: "2 as outer", unpivot: "1 columns nameAs valueAs", pipe: 1, final: 0, sample: "2 offset", tap: 1,
   untyped: 0, typed: 0, cached: "2 quantize", bind: 1, withRoles: 1, checkCausal: "1 asOf recordedAsOf granularity vintagePolicy allowLookahead", sql: "1 codec now rewrites params", insertInto: "2 columns codec now rewrites settings", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
   collect: `1 ${EXEC_OPTS} maxRows`, head: `2 ${EXEC_OPTS}`, show: `2 ${EXEC_OPTS}`, one: `1 ${EXEC_OPTS}`, maybeOne: `1 ${EXEC_OPTS}`, scalar: `2 ${EXEC_OPTS} strict`,
   exists: `1 ${EXEC_OPTS}`, count: `1 ${EXEC_OPTS}`,

@@ -511,6 +511,9 @@ export function checkCausalPlan(
         } else if (scope.kind === "cum") {
           checkOrder(scope.orderBy[0], at, "cum()", "cum() over a descending order extends into future rows.", "can read", true);
         } else if (scope.frame.kind === "time") {
+          if (scope.frame.following !== undefined) {
+            report(at, verb, `roll({ following: ${durationText(scope.frame.following)} }) reads ${durationText(scope.frame.following)} forward in time.`);
+          }
           const onCol = colOf(scope.frame.on, rtOf)?.name;
           if (granularity === "sequence") {
             report(at, verb, 'roll({ window }) is a time-range frame that includes same-timestamp peers (S17); with granularity "sequence", use a row frame roll({ rows }) on a total order.');
@@ -521,6 +524,9 @@ export function checkCausalPlan(
             if (et === onCol) assume(`eventTime: ${quote(et)}`);
           }
         } else {
+          if (scope.frame.following !== undefined) {
+            report(at, verb, `roll({ following: ${scope.frame.following} }) reads ${scope.frame.following} row(s) forward.`);
+          }
           checkOrder(scope.frame.orderBy[0], at, "roll({ rows })", "roll({ rows }) over a descending order extends into future rows.", "can read", true);
         }
         visit(node.body, [...at, "body"]);
@@ -808,15 +814,18 @@ export function checkCausalPlan(
         const srcEt = annotated(src.facts, "eventTime");
         const srcKa = annotated(src.facts, "knownAt");
         const keepsTimeKey =
-          node.bucket !== null ||
-          (srcEt !== undefined && keyCols.has(srcEt)) ||
-          (srcKa !== undefined && keyCols.has(srcKa.column)) ||
-          (explicitAsOf !== undefined && keyCols.has(explicitAsOf));
+          node.modifier === undefined &&
+          (node.bucket !== null ||
+            (srcEt !== undefined && keyCols.has(srcEt)) ||
+            (srcKa !== undefined && keyCols.has(srcKa.column)) ||
+            (explicitAsOf !== undefined && keyCols.has(explicitAsOf)));
         const wholeSample = !keepsTimeKey;
         const boundedCols = new Set<string>();
-        for (const [name, e] of node.keys) {
-          const inner = colOf(e, srcRtOf)?.name;
-          if (inner !== undefined && src.boundedCols.has(inner)) boundedCols.add(name);
+        if (node.modifier === undefined) {
+          for (const [name, e] of node.keys) {
+            const inner = colOf(e, srcRtOf)?.name;
+            if (inner !== undefined && src.boundedCols.has(inner)) boundedCols.add(name);
+          }
         }
         for (const [name, e] of node.measures) {
           if (e.kind === "agg" && e.kernel === "max" && !e.where) {
@@ -1332,6 +1341,29 @@ export function checkCausalPlan(
         }
         const boundedCols = new Set(src.boundedCols);
         if (node.as === node.column) boundedCols.delete(node.column);
+        return { facts, proof, cols: outCols, boundedCols, wholeSample: src.wholeSample, colTaint, sortTaint: NO_SORT_TAINT };
+      }
+      case "unpivot": {
+        const src = analyze(node.source, [...path, "source"]);
+        const facts = step(node, [src.facts]);
+        const unpivoted = new Set(node.columns);
+        const keptCols = src.cols.filter((c) => !unpivoted.has(c.name));
+        const outCols: Col[] = [
+          ...keptCols,
+          { name: node.nameAs, rt: { kind: "string", text: "String", nullable: false } },
+          { name: node.valueAs, rt: { kind: "any", text: "", nullable: true } },
+        ];
+        const proof = prove(node, [src.proof], [src.facts], outCols, facts.verb);
+        const colTaint = new Map<string, ColTaint>();
+        for (const [col, taint] of src.colTaint) {
+          if (!unpivoted.has(col) && col !== node.nameAs && col !== node.valueAs) colTaint.set(col, taint);
+        }
+        let valTaint: ColTaint | undefined;
+        for (const col of node.columns) {
+          valTaint = mergeTaint(valTaint, src.colTaint.get(col));
+        }
+        if (valTaint) colTaint.set(node.valueAs, valTaint);
+        const boundedCols = new Set([...src.boundedCols].filter((c) => !unpivoted.has(c) && c !== node.nameAs && c !== node.valueAs));
         return { facts, proof, cols: outCols, boundedCols, wholeSample: src.wholeSample, colTaint, sortTaint: NO_SORT_TAINT };
       }
       case "limit":

@@ -30,7 +30,7 @@ const BIN: Readonly<Record<string, string>> = { ADD: "add", SUB: "sub", MUL: "mu
 const UN: Readonly<Record<string, string>> = { NOT: "not", IS_NULL: "isNull", NEG: "neg", ABS: "abs", IS_NAN: "isNaN", NAN_TO_NULL: "nanToNull", IS_FINITE: "isFinite", IS_INFINITE: "isInfinite", FINITE_OR_NULL: "finiteOrNull" };
 const OP = /* @__PURE__ */ (() => Object.fromEntries([...BINARY.map((op) => [BIN[op], ["bin", op]]), ...UNARY.map((op) => [UN[op], ["unary", op]])]) as Record<string, ["bin" | "unary", string]>)();
 const NAMESPACES = /* @__PURE__ */ new Set(["str", "dt", "arr", "bytes", "map"]);
-const PLAN_KINDS = /* @__PURE__ */ new Set(["scan", "view", "inline", "rawQuery", "filter", "project", "drop", "rename", "aggregate", "distinct", "sort", "limit", "limitBy", "join", "asofJoin", "union", "latestBy", "explode", "annotate", "expect"]);
+const PLAN_KINDS = /* @__PURE__ */ new Set(["scan", "view", "inline", "rawQuery", "filter", "project", "drop", "rename", "aggregate", "distinct", "sort", "limit", "limitBy", "join", "asofJoin", "union", "latestBy", "explode", "unpivot", "annotate", "expect"]);
 const FIXED: readonly (readonly [string, bigint])[] = [["w", 604_800_000_000_000n], ["d", 86_400_000_000_000n], ["h", 3_600_000_000_000n], ["m", 60_000_000_000n], ["s", 1_000_000_000n], ["ms", 1_000_000n], ["us", 1000n], ["ns", 1n]];
 const NUMBER_LIKE = /^-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
 /** Deeper than this the printer stops rather than run out of stack; no plan the loader reads is near it. */
@@ -84,7 +84,7 @@ function chain(root: Obj, top: boolean, depth: number): string {
   }
   const leaf =
     node["kind"] === "scan"
-      ? `scan(${name(node["database"] as string)}, ${name(node["table"] as string)}${node["final"] ? ", final: true" : ""})`
+      ? `scan(${args(name(node["database"] as string), name(node["table"] as string), node["final"] ? "final: true" : undefined, node["sample"] !== undefined ? `sample: ${val(node["sample"]!, depth)}` : undefined)})`
       : node["kind"] === "view"
         ? `view(${args(name(node["database"] as string), name(node["name"] as string), named(node["args"] as readonly Json[], depth))})`
         : node["kind"] === "inline"
@@ -156,7 +156,8 @@ function verb(node: Obj, depth: number): string {
     case "aggregate": {
       const bucket = node["bucket"] as Obj | null;
       const keys = node["keys"] as Json[];
-      return `${bucket ? `.resample(${options(bucket, d)})` : ""}${keys.length ? `.groupBy(${named(keys, d)})` : ""}${node["dropNullKeys"] ? ".dropNull()" : ""}.agg(${named(node["measures"] as Json[], d)})`;
+      const mod = node["modifier"] === "rollup" ? ".withRollup()" : node["modifier"] === "cube" ? ".withCube()" : "";
+      return `${bucket ? `.resample(${options(bucket, d)})` : ""}${keys.length ? `.groupBy(${named(keys, d)})` : ""}${node["dropNullKeys"] ? ".dropNull()" : ""}${mod}.agg(${named(node["measures"] as Json[], d)})`;
     }
     case "distinct": return ".distinct()";
     case "sort": return `.sortBy(${(node["keys"] as Json[]).map((k) => val(k, d)).join(", ")})`;
@@ -164,6 +165,7 @@ function verb(node: Obj, depth: number): string {
     case "limitBy": return `.limitBy(${args(String(node["n"]), `by: ${val(node["by"]!, d)}`, node["offset"] ? `offset: ${node["offset"]}` : undefined)})`;
     case "latestBy": return `.latestBy(key: ${val(node["key"]!, d)}, orderBy: ${val(node["orderBy"]!, d)})`;
     case "explode": return `.explode(${args(name(node["column"] as string), node["as"] !== node["column"] ? `as: ${quote(node["as"] as string)}` : undefined, node["outer"] ? "outer: true" : undefined)})`;
+    case "unpivot": return `.unpivot(${args(`columns: ${val(node["columns"]!, d)}`, node["nameAs"] !== "name" ? `nameAs: ${quote(node["nameAs"] as string)}` : undefined, node["valueAs"] !== "value" ? `valueAs: ${quote(node["valueAs"] as string)}` : undefined)})`;
     case "annotate": {
       const roles = node["roles"] as Obj;
       return Object.keys(roles).length ? `.withRoles(${options(roles, d)})` : ".withRoles({})";
@@ -253,8 +255,8 @@ function val(value: Json, depth: number, scope: ReadonlySet<string> = new Set())
       const [receiver, ...rest] = node["args"] as Json[];
       const tupleBy = (node["kernel"] === "argMax" || node["kernel"] === "argMin") && rest.length > 1;
       const made =
-        node["kernel"] === "nthValue"
-          ? `nthValue(${args(...(node["args"] as Json[]).map((part) => ex(part)), options(node["options"] as Obj, d))})`
+        node["kernel"] === "nthValue" || node["kernel"] === "windowFunnel"
+          ? `${node["kernel"]}(${args(...(node["args"] as Json[]).map((part) => ex(part)), options(node["options"] as Obj, d))})`
           : receiver === undefined
             ? `${node["kernel"]}(${options(node["options"] as Obj, d)})`
             : `${ex(receiver)}.${node["kernel"]}(${args(...(tupleBy ? [`[${rest.map((part) => ex(part)).join(", ")}]`] : rest.map((part) => ex(part))), options(node["options"] as Obj, d))})`;
@@ -277,10 +279,16 @@ function val(value: Json, depth: number, scope: ReadonlySet<string> = new Set())
         const mpArg = mp !== undefined && mp !== 0 ? `minPeriods: ${mp}` : undefined;
         if (frame["kind"] === "time") {
           const closedArg = frame["closed"] !== undefined && frame["closed"] !== "right" ? `closed: ${quote(frame["closed"] as string)}` : undefined;
+          if (frame["following"] !== undefined) {
+            return `${ex(node["body"]!)}.roll(${args(`preceding: ${ex(frame["length"]!)}`, `following: ${ex(frame["following"]!)}`, `on: ${ex(frame["on"]!)}`, closedArg, byArg, mpArg, supArg)})`;
+          }
           return `${ex(node["body"]!)}.roll(${args(`window: ${ex(frame["length"]!)}`, `on: ${ex(frame["on"]!)}`, closedArg, byArg, mpArg, supArg)})`;
         }
         if (frame["kind"] === "rows") {
           const orderBy = (frame["orderBy"] as Json[] | undefined) ?? [];
+          if (frame["following"] !== undefined) {
+            return `${ex(node["body"]!)}.roll(${args(`preceding: ${(frame["n"] as number) - 1}`, `following: ${frame["following"]}`, orderBy.length ? `orderBy: ${ex(orderBy)}` : undefined, byArg, mpArg, supArg)})`;
+          }
           return `${ex(node["body"]!)}.roll(${args(`rows: ${frame["n"]}`, orderBy.length ? `orderBy: ${ex(orderBy)}` : undefined, byArg, mpArg, supArg)})`;
         }
       }
@@ -293,13 +301,14 @@ function val(value: Json, depth: number, scope: ReadonlySet<string> = new Set())
 
 // ---- reading ---------------------------------------------------------------------------------------------------------
 
-/** A grouping not yet finished: `.resample()`, `.groupBy()` and `.dropNull()` wait for `.agg()`. */
+/** A grouping not yet finished: `.resample()`, `.groupBy()`, `.dropNull()`, `.withRollup()`, `.withCube()` wait for `.agg()`. */
 interface Grouping {
   readonly grouping: true;
   readonly source: Obj;
   readonly bucket: Json;
   readonly keys: readonly Json[];
   readonly dropNullKeys: boolean;
+  readonly modifier?: "rollup" | "cube";
 }
 type Read = Json | Grouping;
 type Arg = { readonly name?: string; readonly value: Read };
@@ -563,11 +572,31 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
       const given = list(")");
       switch (text) {
         case "scan": {
-          const finalOpt = given.length === 3 && given[2]!.name === "final" ? given[2] : undefined;
-          const names = positional(finalOpt ? given.slice(0, 2) : given, "scan").map(columnName);
-          if (names.length !== 2) return refuse("scan() requires two arguments: database and table");
-          if (finalOpt && typeof finalOpt.value !== "boolean") return refuse("scan() final option must be true or false");
-          return { kind: "scan", database: names[0]!, table: names[1]!, final: finalOpt ? (finalOpt.value as boolean) : false };
+          if (given.length < 2 || given[0]!.name !== undefined || given[1]!.name !== undefined) {
+            return refuse("scan() requires two positional arguments: database and table");
+          }
+          const db = columnName(given[0]!.value);
+          const tbl = columnName(given[1]!.value);
+          let idx = 2;
+          let final = false;
+          if (idx < given.length && given[idx]!.name === "final") {
+            if (typeof given[idx]!.value !== "boolean") return refuse("scan() final option must be true or false");
+            final = given[idx]!.value as boolean;
+            idx++;
+          }
+          let sampleVal: Json | undefined;
+          if (idx < given.length && given[idx]!.name === "sample") {
+            sampleVal = json(given[idx]!.value);
+            idx++;
+          }
+          if (idx !== given.length) return refuse("scan() accepts only optional final: and sample: options in order");
+          return {
+            kind: "scan",
+            database: db,
+            table: tbl,
+            final,
+            ...(sampleVal !== undefined ? { sample: sampleVal } : {}),
+          };
         }
         case "view": {
           if (given.length < 2 || given[0]!.name !== undefined || given[1]!.name !== undefined) return refuse("view() requires positional database and name arguments");
@@ -595,6 +624,14 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
             return refuse("nthValue() requires a positional expression followed by named options");
           }
           return { kind: "agg", kernel: "nthValue", args: [json(target.value)], options: record(rest, text), where: null, distinct: false };
+        }
+        case "windowFunnel": {
+          let split = 0;
+          while (split < given.length && given[split]!.name === undefined) split++;
+          if (split < 2) return refuse("windowFunnel() requires a timestamp expression and at least one boolean condition");
+          const namedArgs = given.slice(split);
+          if (namedArgs.some((a) => a.name === undefined)) return refuse("windowFunnel() positional arguments must precede named options");
+          return { kind: "agg", kernel: "windowFunnel", args: given.slice(0, split).map((a) => json(a.value)), options: record(namedArgs, text), where: null, distinct: false };
         }
         case "ago": {
           // A date in a zone, where it says: the first that begins at or after the instant (decision 0069).
@@ -654,9 +691,24 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
     const leading = (): readonly [Json, Obj] => (given[0] !== undefined && given[0].name === undefined ? [json(given[0].value), record(given.slice(1), method)] : refuse(`${method}() requires a leading value followed by named options`));
     if (isObj(on) && (on as { grouping?: true }).grouping) {
       const g = on as unknown as Grouping;
-      if (method === "groupBy") return { ...g, keys: pairs(given, method) };
-      if (method === "dropNull") return none(), { ...g, dropNullKeys: true };
-      if (method === "agg") return { kind: "aggregate", source: g.source, keys: g.keys, bucket: g.bucket, measures: pairs(given, method), dropNullKeys: g.dropNullKeys };
+      if (method === "groupBy") return g.modifier !== undefined ? refuse("unexpected .groupBy() after .withRollup()/.withCube()") : { ...g, keys: pairs(given, method) };
+      if (method === "dropNull") return g.modifier !== undefined ? refuse("unexpected .dropNull() after .withRollup()/.withCube()") : (none(), { ...g, dropNullKeys: true });
+      if (method === "withRollup" || method === "withCube") {
+        none();
+        if (g.modifier !== undefined) refuse(`cannot combine .${method}() with existing .with${g.modifier === "rollup" ? "Rollup" : "Cube"}()`);
+        return { ...g, modifier: method === "withRollup" ? "rollup" : "cube" };
+      }
+      if (method === "agg") {
+        return {
+          kind: "aggregate",
+          source: g.source,
+          keys: g.keys,
+          bucket: g.bucket,
+          measures: pairs(given, method),
+          dropNullKeys: g.dropNullKeys,
+          ...(g.modifier !== undefined ? { modifier: g.modifier } : {}),
+        };
+      }
       return refuse(`unexpected .${method}() on incomplete grouping (call .agg() first)`);
     }
     if (isObj(on) && PLAN_KINDS.has(on["kind"] as string)) {
@@ -690,6 +742,16 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
           const col = columnName(colArg!.value);
           const opts = record(rest, method);
           return { kind: "explode", source, column: col, as: opts["as"] === undefined ? col : opts["as"], outer: opts["outer"] === undefined ? false : opts["outer"] } as Obj;
+        }
+        case "unpivot": {
+          const opts = record(given, method);
+          return {
+            kind: "unpivot",
+            source,
+            ...opts,
+            nameAs: opts["nameAs"] === undefined ? "name" : opts["nameAs"],
+            valueAs: opts["valueAs"] === undefined ? "value" : opts["valueAs"],
+          } as Obj;
         }
         case "withRoles": {
           if (given.length === 1 && given[0]!.name === undefined) return { kind: "annotate", source, roles: json(given[0]!.value) };
@@ -728,8 +790,8 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
       const [kind, op] = OP[method]!;
       return kind === "bin" ? { kind, op, lhs: node, rhs: one() } : (positional(given, method).length ? refuse(`${method}() takes no arguments`) : { kind, op, arg: node });
     }
-    // A rank is a call of its own, not a method (decision 0073).
-    if (Object.hasOwn(KERNELS, method) && !RANKED.test(method)) {
+    // A rank or windowFunnel is a call of its own, not a method (decisions 0073, 0193).
+    if (Object.hasOwn(KERNELS, method) && !RANKED.test(method) && method !== "windowFunnel") {
       const positionals = given.filter((arg) => arg.name === undefined);
       const rawArgs = positionals.map((arg) => json(arg.value));
       const parsedArgs =
@@ -746,7 +808,7 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
       case "as": return { kind: "as", arg: node, type: one() };
       case "isIn": {
         const vals = positional(given, method).map(json);
-        if (vals.length === 1 && isObj(vals[0]) && typeof vals[0]["kind"] === "string" && /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|limitBy|join|asofJoin|union|latestBy|explode|annotate|expect)$/.test(vals[0]["kind"])) {
+        if (vals.length === 1 && isObj(vals[0]) && typeof vals[0]["kind"] === "string" && PLAN_KINDS.has(vals[0]["kind"])) {
           return { kind: "inSubquery", arg: node, plan: plan(vals[0]) };
         }
         return { kind: "in", arg: node, values: vals };
@@ -771,14 +833,33 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
         const opts = record(given, method);
         const hasWin = "window" in opts;
         const hasRows = "rows" in opts;
-        if (hasWin === hasRows) refuse("roll() requires exactly one of window: or rows:");
+        const hasPrec = "preceding" in opts;
+        const hasFoll = "following" in opts;
+        if ((hasWin || hasRows) && (hasPrec || hasFoll)) refuse("roll() cannot combine window:/rows: with preceding:/following:");
+        if (hasWin && hasRows) refuse("roll() requires exactly one of window: or rows:");
+        if (!hasWin && !hasRows && !hasPrec && !hasFoll) refuse("roll() requires window:, rows:, or preceding:/following:");
         let frame: Obj;
         if (hasWin) {
           for (const k of Object.keys(opts)) if (!/^(window|on|closed|by|minPeriods|support)$/.test(k)) refuse(`roll(window:) does not accept ${k}:`);
           frame = { kind: "time", on: opts["on"] ?? { kind: "col", name: "" }, length: opts["window"]!, closed: opts["closed"] ?? "right" };
-        } else {
+        } else if (hasRows) {
           for (const k of Object.keys(opts)) if (!/^(rows|orderBy|by|minPeriods|support)$/.test(k)) refuse(`roll(rows:) does not accept ${k}:`);
           frame = { kind: "rows", orderBy: opts["orderBy"] ?? [], n: opts["rows"]! };
+        } else {
+          const prec = opts["preceding"];
+          const foll = opts["following"];
+          const timed = (isObj(prec) && isDuration(prec)) || (isObj(foll) && isDuration(foll));
+          if (timed) {
+            for (const k of Object.keys(opts)) if (!/^(preceding|following|on|closed|by|minPeriods|support)$/.test(k)) refuse(`roll(preceding:/following:) over time does not accept ${k}:`);
+            const len = prec === undefined || prec === 0 ? { kind: "fixed", ns: "0" } : prec;
+            const fwd = foll === undefined || foll === 0 || (isObj(foll) && foll["ns"] === "0") ? undefined : foll;
+            frame = { kind: "time", on: opts["on"] ?? { kind: "col", name: "" }, length: len, ...(fwd !== undefined ? { following: fwd } : {}), closed: opts["closed"] ?? "right" };
+          } else {
+            for (const k of Object.keys(opts)) if (!/^(preceding|following|orderBy|by|minPeriods|support)$/.test(k)) refuse(`roll(preceding:/following:) over rows does not accept ${k}:`);
+            const p = prec === undefined ? 0 : typeof prec === "number" ? prec : refuse("roll() preceding must be a non-negative integer");
+            const f = foll === undefined ? 0 : typeof foll === "number" ? foll : refuse("roll() following must be a non-negative integer");
+            frame = { kind: "rows", orderBy: opts["orderBy"] ?? [], n: p + 1, ...(f > 0 ? { following: f } : {}) };
+          }
         }
         return { kind: "window", body: node, scope: { kind: "roll", by: opts["by"] ?? [], frame, minPeriods: opts["minPeriods"] ?? 0, support: opts["support"] ?? "joint" } };
       }

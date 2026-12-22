@@ -47,6 +47,7 @@ import {
   when,
   where,
   window,
+  windowFunnel,
   type DateValue,
   type DecimalValue,
   type InstantValue,
@@ -5864,4 +5865,174 @@ test("L8, L9, S6, S8, S9, S17, S20 [fixture]: (decision 0189, #571) toLocal() ma
     db.exec(`DROP TABLE IF EXISTS default.${tEmpty}`);
   }
 });
+
+test("L9, L10, S3, S4, S5 [fixture]: (decision 0193, #580) toLocal() matches ClickHouse for centered/forward roll, quantiles, topK, windowFunnel (all 5 modes), unpivot, withRollup/withCube, and pure deterministic sample()", async () => {
+  const tEv = "local_580_ev";
+  const tUnp = "local_580_unp";
+  db.exec(`DROP TABLE IF EXISTS default.${tEv}`);
+  db.exec(`DROP TABLE IF EXISTS default.${tUnp}`);
+  db.exec(`
+    CREATE TABLE default.${tEv} (
+      grp String,
+      sub String,
+      seq UInt32,
+      ts Nullable(DateTime64(3, 'UTC')),
+      t_int Int64,
+      px Nullable(Float64),
+      tag Nullable(String),
+      c1 Bool,
+      c2 Nullable(Bool),
+      c3 Bool
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.${tEv} VALUES
+      ('A', 'x', 1, '2026-01-01 00:00:00.000', 10, 10.0, 'red',  true,  false, false),
+      ('A', 'x', 2, '2026-01-01 00:30:00.000', 20, 20.0, 'red',  false, true,  false),
+      ('A', 'y', 3, '2026-01-01 01:00:00.000', 20, 30.0, 'blue', true,  true,  false),
+      ('A', 'y', 4, '2026-01-01 02:00:00.000', 30, 40.0, NULL,   false, false, true),
+      ('A', 'y', 5, NULL,                      40, 50.0, 'red',  true,  true,  true),
+      ('B', 'x', 1, '2026-01-01 00:00:00.000',  5, nan,  'green', true,  NULL,  false),
+      ('B', 'x', 2, '2026-01-01 00:10:00.000',  7, nan,  'green', false, true,  true),
+      ('B', 'y', 3, '2026-01-01 00:10:00.000',  7, nan,  NULL,    true,  false, true),
+      ('C', 'z', 1, '2026-01-01 00:00:00.000',  1, NULL, NULL,    false, false, false)
+  `);
+  db.exec(`
+    CREATE TABLE default.${tUnp} (
+      id Int32,
+      sym String,
+      a Int32,
+      b Float64,
+      c Nullable(Float64)
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.${tUnp} VALUES
+      (1, 'AAPL', 10, 10.5, 11.25),
+      (2, 'MSFT', 20, 20.5, NULL)
+  `);
+
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const evSchema = {
+      grp: t.String,
+      sub: t.String,
+      seq: t.UInt32,
+      ts: t.Nullable(t.DateTime64(3, "UTC")),
+      t_int: t.Int64,
+      px: t.Nullable(t.Float64),
+      tag: t.Nullable(t.String),
+      c1: t.Bool,
+      c2: t.Nullable(t.Bool),
+      c3: t.Bool,
+    };
+    const unpSchema = {
+      id: t.Int32,
+      sym: t.String,
+      a: t.Int32,
+      b: t.Float64,
+      c: t.Nullable(t.Float64),
+    };
+    const remEv = conn.attach(tableRef("default", tEv, evSchema)).expect(law.unique("grp", "seq"), { check: true });
+    const locEv = toLocal(await remEv.collect()).expect(law.unique("grp", "seq"), { check: true });
+    const remUnp = conn.attach(tableRef("default", tUnp, unpSchema));
+    const locUnp = toLocal(await remUnp.collect());
+
+    // 1. Centered & forward roll (rows & time, with & without minPeriods, closed: right & both)
+    const buildRoll = (f: typeof remEv | typeof locEv) =>
+      (f as typeof remEv)
+        .select((r) => ({
+          grp: r.grp,
+          seq: r.seq,
+          c_row: r.px.mean().roll({ preceding: 1, following: 1, by: "grp", orderBy: "seq" }),
+          f_row: r.px.sum().roll({ preceding: 0, following: 2, by: "grp", orderBy: "seq", minPeriods: 2 }),
+          c_time_r: r.px.mean().roll({ preceding: "1h", following: "30m", on: "ts", by: "grp", closed: "right" }),
+          c_time_b: r.px.mean().roll({ preceding: "1h", following: "30m", on: "ts", by: "grp", closed: "both", minPeriods: 2 }),
+          f_time: r.px.sum().roll({ preceding: "0ns", following: "1h", on: "ts", by: "grp", closed: "both" }),
+        }))
+        .sortBy("grp", "seq");
+    assertCloseTables(await buildRoll(remEv).collect(), buildRoll(locEv).collect() as unknown as Table, "centered/forward roll");
+
+    // 2. quantiles(), topK(), windowFunnel() (all 5 modes + int timestamps + nullable conds + empty/all-NaN)
+    const buildAgg = (f: typeof remEv | typeof locEv) =>
+      (f as typeof remEv)
+        .groupBy("grp")
+        .agg((r) => ({
+          qs: r.px.quantiles([0.25, 0.5, 0.75]),
+          qs_w: r.px.quantiles([0.5]).where(r.seq.gt(1)),
+          tk: r.tag.topK(1),
+          tk_bool: r.c1.topK(2),
+          wf_def: windowFunnel("2h", r.ts, r.c1, r.c2, r.c3),
+          wf_dedup: windowFunnel({ window: "2h", on: r.ts, conditions: [r.c1, r.c2, r.c3], mode: "strict_deduplication" }),
+          wf_ord: windowFunnel({ window: "2h", on: r.ts, conditions: [r.c1, r.c2, r.c3], mode: "strict_order" }),
+          wf_inc: windowFunnel({ window: "2h", on: r.ts, conditions: [r.c1, r.c2, r.c3], mode: "strict_increase" }),
+          wf_once: windowFunnel({ window: "2h", on: r.ts, conditions: [r.c1, r.c2, r.c3], mode: "strict_once" }),
+          wf_int: windowFunnel({ window: 15, on: r.t_int, conditions: [r.c1, r.c2, r.c3], mode: "strict_once" }),
+        }))
+        .sortBy("grp");
+    assert.deepEqual(
+      canonicalRows(buildAgg(locEv).collect() as unknown as Table),
+      canonicalRows(await buildAgg(remEv).collect()),
+    );
+
+    // 3. unpivot() widening & Nullable parity
+    const buildUnp1 = (f: typeof remUnp | typeof locUnp) =>
+      (f as typeof remUnp).unpivot({ columns: ["a", "b"] }).sortBy("id", "name");
+    assertCloseTables(await buildUnp1(remUnp).collect(), buildUnp1(locUnp).collect() as unknown as Table, "unpivot default");
+
+    const buildUnp2 = (f: typeof remUnp | typeof locUnp) =>
+      (f as typeof remUnp).unpivot({ columns: ["a", "c"], nameAs: "metric", valueAs: "val" }).sortBy("id", "metric");
+    assertCloseTables(await buildUnp2(remUnp).collect(), buildUnp2(locUnp).collect() as unknown as Table, "unpivot nullable");
+
+    // 4. withRollup() & withCube() (agg + count + empty table)
+    const buildRollup = (f: typeof remEv | typeof locEv) =>
+      (f as typeof remEv)
+        .groupBy("grp", "sub")
+        .withRollup()
+        .agg((r) => ({ n: count(), sum_seq: r.seq.sum() }))
+        .sortBy({ by: "grp", nulls: "last" }, { by: "sub", nulls: "last" });
+    assertCloseTables(await buildRollup(remEv).collect(), buildRollup(locEv).collect() as unknown as Table, "withRollup");
+
+    const buildCube = (f: typeof remEv | typeof locEv) =>
+      (f as typeof remEv)
+        .groupBy("grp", "sub")
+        .withCube()
+        .count("rows")
+        .sortBy({ by: "grp", nulls: "last" }, { by: "sub", nulls: "last" });
+    assertCloseTables(await buildCube(remEv).collect(), buildCube(locEv).collect() as unknown as Table, "withCube count");
+
+    const emptyLoc = locEv.filter((r) => r.seq.gt(9999));
+    const emptyRem = remEv.filter((r) => r.seq.gt(9999));
+    assertCloseTables(
+      await emptyRem.groupBy("grp", "sub").withRollup().count().collect(),
+      emptyLoc.groupBy("grp", "sub").withRollup().count().collect(),
+      "empty withRollup",
+    );
+
+    // 5. LocalFrame.sample(): pure (L10), deterministic, complementary offset partition, row-count target
+    const sampleSrc = fromRows(
+      Array.from({ length: 200 }, (_, i) => ({ id: i + 1, grp: i % 2 === 0 ? "even" : "odd" })),
+      { columns: { id: t.UInt32, grp: t.String } },
+    );
+    const lf = toLocal(sampleSrc);
+    const s1 = lf.sample(0.5).collect();
+    const s1Again = lf.sample(0.5).collect();
+    assert.deepEqual(s1.toObjects(), s1Again.toObjects(), "LocalFrame.sample() is deterministic and pure (L10)");
+    const s2 = lf.sample(0.5, { offset: 0.5 }).collect();
+    const ids1 = new Set(s1.toObjects().map((r) => r.id));
+    const ids2 = new Set(s2.toObjects().map((r) => r.id));
+    assert.equal(ids1.size + ids2.size, 200, "sample(0.5) + sample(0.5, { offset: 0.5 }) partition all 200 rows");
+    for (const id of ids1) assert.equal(ids2.has(id), false, `disjoint partition id ${id}`);
+    assert.equal(lf.sample(1).count(), 200n);
+    assert.equal(lf.sample(25).count(), 25n);
+    assert.equal(lf.sample(500).count(), 200n);
+    assert.equal(codeOf(() => lf.sample(0)), "E-TYPE");
+    assert.equal(codeOf(() => lf.sample(0.5, { offset: 1 })), "E-TYPE");
+  } finally {
+    await conn.disconnect();
+    db.exec(`DROP TABLE IF EXISTS default.${tEv}`);
+    db.exec(`DROP TABLE IF EXISTS default.${tUnp}`);
+  }
+});
+
 

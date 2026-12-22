@@ -40,7 +40,7 @@
     },
     "E-UNSUPPORTED-LOCAL": {
       "when": "Operation outside the supported local execution subset (§5.7)",
-      "fix": "Run this query on the server: local execution covers .c/.col(), filter, qualify, select (names, alias/callback records, mixed, computed), selectMatching, drop, dropMatching, rename, renameWith, assign, assignEach, fillNull, dropNull, cast, explode, distinct, distinctValues, valueCounts, countBy, nanToNull, sortBy, limit, limitBy, topN, dedup, last, head, show, one, maybeOne, scalar, exists, count, toArrow, union, unionByName, latestBy, pipe, tap, untyped, typed, info, ledger, describe, expect (unique/notNull/between/in/matches), agg, groupBy (variadic/mixed/computed/dropNull).agg()/count()/withTotals(), withTotals, pivot, resample().agg(), ewm, window()/over/cum/roll/shift/lag/lead windows, all 101 core built-ins, map.at, relativeTime (with explicit { now }), join/leftJoin/fullJoin/crossJoin/semiJoin/antiJoin (inner, left, full, semi, anti, cross, where, inline select), and asofJoin."
+      "fix": "Run this query on the server: local execution covers .c/.col(), filter, qualify, select (names, alias/callback records, mixed, computed), selectMatching, drop, dropMatching, rename, renameWith, assign, assignEach, fillNull, dropNull, cast, explode, unpivot, sample, distinct, distinctValues, valueCounts, countBy, nanToNull, sortBy, limit, limitBy, topN, dedup, last, head, show, one, maybeOne, scalar, exists, count, toArrow, union, unionByName, latestBy, pipe, tap, untyped, typed, info, ledger, describe, expect (unique/notNull/between/in/matches), agg, groupBy (variadic/mixed/computed/dropNull).agg()/count()/withTotals()/withRollup()/withCube(), withTotals, pivot, resample().agg(), ewm, quantiles, topK, windowFunnel, window()/over/cum/roll/shift/lag/lead windows, all 101 core built-ins, map.at, relativeTime (with explicit { now }), join/leftJoin/fullJoin/crossJoin/semiJoin/antiJoin (inner, left, full, semi, anti, cross, where, inline select), and asofJoin."
     },
     "E-UNBOUND": {
       "when": "A required parameter has no bound value at execution (S26)",
@@ -129,6 +129,10 @@
     "A-FINAL-LARGE": {
       "when": "`FINAL` on a large table",
       "fix": "Filter on the sorting key first so FINAL reads fewer rows."
+    },
+    "A-SAMPLE-NO-KEY": {
+      "when": "`sample()` on a table whose catalog snapshot records no `SAMPLE BY` key (§13)",
+      "fix": "Add a SAMPLE BY clause to the MergeTree table definition (or remove sample()) so ClickHouse does not reject the query with SAMPLING_NOT_SUPPORTED."
     },
     "A-FANOUT": {
       "when": "An inner, left, or full join whose right side lacks uniqueness evidence for its join keys (S7, §8.4)",

@@ -577,18 +577,26 @@ function checkWindowRoles(name: string, root: Node, measures: ReadonlyMap<string
 
 function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, verb: number): Facts {
   const { roles } = from;
+  const hasModifier = node.modifier !== undefined;
+  const modLabel = node.modifier === "rollup" ? "withRollup()" : "withCube()";
   // A key that is a column and nothing else is that column, under the key's name.
   const kept = new Map<string, string>();
   for (const [name, key] of node.keys) {
     const column = columnOf(key);
     if (column !== undefined && (!kept.has(column) || name === column)) kept.set(column, name);
   }
+  const carriedKeys = hasModifier ? new Map<string, string>() : kept;
   const bucket = node.bucket?.on.kind === "col" ? node.bucket.on.name : undefined;
   const { out, inferred, drops } = carry(
     from,
     verb,
-    (column, role) => (role === "eventTime" && bucket !== undefined ? bucket : kept.get(column) ?? (role === "eventTime" || role === "knownAt" || role === "recordedAt" ? latest(node.measures, column) : undefined)),
-    (column, role) => (role === "eventTime" || role === "knownAt" || role === "recordedAt" ? `${quote(column)} is neither a group key nor aggregated with max().` : `${quote(column)} is not a group key.`),
+    (column, role) => (role === "eventTime" && bucket !== undefined ? bucket : carriedKeys.get(column) ?? (role === "eventTime" || role === "knownAt" || role === "recordedAt" ? latest(node.measures, column) : undefined)),
+    (column, role) =>
+      hasModifier && kept.has(column)
+        ? `${modLabel} null-fills group key ${quote(column)} in subtotal and grand-total rows.`
+        : role === "eventTime" || role === "knownAt" || role === "recordedAt"
+          ? `${quote(column)} is neither a group key nor aggregated with max().`
+          : `${quote(column)} is not a group key.`,
     bucket !== undefined ? ["measures", "validInterval"] : ["measures"],
   );
   // A resample makes its bucket the event time and validInterval, and the bucket end its knownAt where the input had none (decision 0085, §8.1).
@@ -607,8 +615,8 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
       inferred.delete("knownAt");
     }
   }
-  // Only as a key is the event time the time of every row of the group: what is about it holds of the group then, and not else.
-  const asKey = bucket === undefined && roles.eventTime !== undefined && kept.has(roles.eventTime);
+  // Only as a key (without rollup/cube subtotals) is the event time the time of every row of the group.
+  const asKey = !hasModifier && bucket === undefined && roles.eventTime !== undefined && kept.has(roles.eventTime);
   const singleInstant = asKey || (bucket === undefined && roles.eventTime !== undefined && from.pinned.has(roles.eventTime));
   for (const key of TIMED) {
     if (out[key] === undefined || asKey) continue;
@@ -624,12 +632,12 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
     drops.push(lost("concordance", verb, "Aggregated rows do not preserve table-level concordance."));
   }
   const before = new Map(roles.measures ?? []);
-  const allowedCols = new Set<string>([...kept.keys(), ...from.pinned]);
+  const allowedCols = new Set<string>([...(hasModifier ? [] : kept.keys()), ...from.pinned]);
   const carried = new Set<string>();
   const measures: (readonly [string, Measure])[] = [];
   for (const [name, m] of node.measures) {
     checkAggs(name, m, before, singleInstant, allowedCols);
-    if (m.kind !== "agg") continue;
+    if (hasModifier || m.kind !== "agg") continue;
     const [arg] = m.args;
     const column = columnOf(arg, "numeric");
     const of = column === undefined ? undefined : before.get(column);
@@ -644,21 +652,26 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
     if (leaves.every((leaf) => from.inferred.has(mark("measures", leaf)))) inferred.add(mark("measures", name));
     for (const leaf of leaves) carried.add(leaf);
   }
-  for (const [column] of roles.measures ?? []) if (!carried.has(column)) drops.push(lost("measures", verb, "Not preserved by any output measure (additive measures require sum(); snapshots require mean(), first(), last(), argMax(), or argMin() grouped by their entityKey).", column));
+  const dropMeasureReason = hasModifier
+    ? `${modLabel} emits overlapping subtotal and grand-total rows, invalidating downstream measure aggregation.`
+    : "Not preserved by any output measure (additive measures require sum(); snapshots require mean(), first(), last(), argMax(), or argMin() grouped by their entityKey).";
+  for (const [column] of roles.measures ?? []) if (!carried.has(column)) drops.push(lost("measures", verb, dropMeasureReason, column));
   out.measures = Object.freeze(measures);
   const nextPinned = new Set<string>();
   for (const c of from.pinned) {
-    const mapped = kept.get(c);
+    const mapped = carriedKeys.get(c);
     if (mapped !== undefined) nextPinned.add(mapped);
   }
   const nextBounded = new Set<string>();
   for (const c of from.boundedCols) {
-    const mapped = kept.get(c);
+    const mapped = carriedKeys.get(c);
     if (mapped !== undefined) nextBounded.add(mapped);
   }
-  for (const [name, key] of node.keys) {
-    const srcCol = columnOf(key, "temporal");
-    if (srcCol !== undefined && from.boundedCols.has(srcCol)) nextBounded.add(name);
+  if (!hasModifier) {
+    for (const [name, key] of node.keys) {
+      const srcCol = columnOf(key, "temporal");
+      if (srcCol !== undefined && from.boundedCols.has(srcCol)) nextBounded.add(name);
+    }
   }
   return after(from, verb, out, inferred, drops, from.bounded, from.folded, nextPinned, from.boundedRecorded, from.foldedRecorded, nextBounded);
 }
@@ -1111,6 +1124,36 @@ export function step(node: PlanNode, inputs: readonly Facts[], taken: (name: str
       if (replaced) pinned.delete(node.column);
       const boundedCols = new Set(from.boundedCols);
       boundedCols.delete(node.as);
+      return after(from, verb, out, inferred, drops, from.bounded, from.folded, pinned, from.boundedRecorded, from.foldedRecorded, boundedCols);
+    }
+    case "unpivot": {
+      const removed = new Set<string>([...node.columns, node.nameAs, node.valueAs]);
+      const made = carry(
+        from,
+        verb,
+        (column) => (removed.has(column) ? undefined : column),
+        (column) => `${quote(column)} is unpivoted by unpivot().`,
+      );
+      const out = made.out;
+      const inferred = new Set(made.inferred);
+      const drops: RoleDrop[] = [...made.drops];
+      for (const key of IDENTIFY) {
+        if (out[key] === undefined) continue;
+        drops.push(lost(key, verb, "unpivot() duplicates input rows across unpivoted columns.", key === "tieBreakSeq" ? out.tieBreakSeq : undefined));
+        delete out[key];
+        inferred.delete(key);
+      }
+      const measures = out.measures ?? [];
+      const sums = measures.filter(([, measure]) => measure.kind === "additive");
+      if (sums.length) {
+        for (const [column] of sums) {
+          inferred.delete(mark("measures", column));
+          drops.push(lost("measures", verb, "unpivot() duplicates input rows across unpivoted columns, invalidating additive aggregation.", column));
+        }
+        out.measures = Object.freeze(measures.filter(([, measure]) => measure.kind !== "additive"));
+      }
+      const pinned = new Set([...from.pinned].filter((c) => !removed.has(c)));
+      const boundedCols = new Set([...from.boundedCols].filter((c) => !removed.has(c)));
       return after(from, verb, out, inferred, drops, from.bounded, from.folded, pinned, from.boundedRecorded, from.foldedRecorded, boundedCols);
     }
     case "join":

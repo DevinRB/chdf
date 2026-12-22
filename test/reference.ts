@@ -17,7 +17,7 @@
 // is held to failing in the same way.
 
 import table from "../spec/data/types.json" with { type: "json" };
-import type { Duration } from "../spec/contracts.ts";
+import type { Duration, FixedDuration, WindowFunnelMode } from "../spec/contracts.ts";
 import type { Node } from "../src/expr.ts";
 import type { Plan, PlanNode, SortKey } from "../src/plan.ts";
 
@@ -208,11 +208,113 @@ export function parseType(text: string): Ty {
 const INT = (bits: number, signed: boolean): Ty => parseType(`${signed ? "" : "U"}Int${bits}`);
 const FLOAT64 = parseType("Float64");
 const BOOL = parseType("Bool");
+const UINT8 = INT(8, false);
 const UINT64 = INT(64, false);
 const STRING = parseType("String");
 const orNull = (ty: Ty, nullable = true): Ty => (ty.nullable === nullable ? ty : { ...ty, nullable });
 const isNonScalarOuterTy = (ty: Ty): boolean => ty.kind === "array" || ty.kind === "map" || ty.kind === "tuple" || ty.kind === "json";
 const orOuterNull = (ty: Ty): Ty => (isNonScalarOuterTy(ty) ? ty : orNull(ty));
+
+function evalWindowFunnelRef(
+  rows: readonly { readonly t: bigint; readonly conds: readonly boolean[] }[],
+  windowTicks: bigint,
+  mode?: WindowFunnelMode,
+): number {
+  const M = rows.length > 0 ? rows[0]!.conds.length : 0;
+  if (M === 0 || rows.length === 0) return 0;
+  if (mode === "strict_once") {
+    const byTs = new Map<bigint, number[]>();
+    for (const r of rows) {
+      let mask = 0;
+      for (let i = 0; i < M; i++) if (r.conds[i]) mask |= 1 << i;
+      if (mask === 0) continue;
+      let list = byTs.get(r.t);
+      if (!list) {
+        list = [];
+        byTs.set(r.t, list);
+      }
+      list.push(mask);
+    }
+    const times = [...byTs.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    let eventsTs: (bigint | null)[] = new Array<bigint | null>(M).fill(null);
+    for (const ts of times) {
+      const masks = byTs.get(ts)!;
+      const nextTs = eventsTs.slice();
+      const starts: (readonly [number, bigint])[] = [[0, ts]];
+      for (let b = 1; b < M; b++) {
+        if (eventsTs[b - 1] !== null && ts - eventsTs[b - 1]! <= windowTicks) {
+          starts.push([b, eventsTs[b - 1]!]);
+        }
+      }
+      for (const [base, startTs] of starts) {
+        const matchRow = new Array<number>(masks.length).fill(-1);
+        const tryAugment = (step: number, visited: boolean[]): boolean => {
+          for (let ri = 0; ri < masks.length; ri++) {
+            if ((masks[ri]! & (1 << step)) === 0 || visited[ri]) continue;
+            visited[ri] = true;
+            if (matchRow[ri] === -1 || tryAugment(matchRow[ri]!, visited)) {
+              matchRow[ri] = step;
+              return true;
+            }
+          }
+          return false;
+        };
+        for (let step = base; step < M; step++) {
+          const visited = new Array<boolean>(masks.length).fill(false);
+          if (!tryAugment(step, visited)) break;
+          if (nextTs[step] === null || startTs > nextTs[step]!) nextTs[step] = startTs;
+          if (step + 1 === M) return M;
+        }
+      }
+      eventsTs = nextTs;
+    }
+    for (let i = M - 1; i >= 0; i--) if (eventsTs[i] !== null) return i + 1;
+    return 0;
+  }
+  const strictOrder = mode === "strict_order";
+  const strictDedup = mode === "strict_deduplication";
+  const strictIncrease = mode === "strict_increase";
+  const events: (readonly [bigint, number])[] = [];
+  for (const r of rows) {
+    let any = false;
+    for (let i = 0; i < M; i++) {
+      if (r.conds[i]) {
+        events.push([r.t, i + 1]);
+        any = true;
+      }
+    }
+    if (!any && strictOrder) events.push([r.t, 0]);
+  }
+  if (events.length === 0) return 0;
+  events.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] - b[1]));
+  const eventsTs: ({ readonly first: bigint; readonly prev: bigint } | null)[] = new Array(M).fill(null);
+  let firstEvent = false;
+  for (const [ts, ev] of events) {
+    if (ev === 0) {
+      if (strictOrder && firstEvent) break;
+      continue;
+    }
+    const eIdx = ev - 1;
+    if (eIdx === 0) {
+      eventsTs[0] = { first: ts, prev: ts };
+      firstEvent = true;
+    } else if (strictDedup && firstEvent && eventsTs[eIdx] !== null) {
+      for (let i = M - 1; i >= 0; i--) if (eventsTs[i] !== null) return i + 1;
+      return 0;
+    } else if (strictOrder && firstEvent && eventsTs[eIdx - 1] === null) {
+      break;
+    } else if (eventsTs[eIdx - 1] !== null) {
+      const prev = eventsTs[eIdx - 1]!;
+      const okTime = strictIncrease ? ts > prev.prev : ts >= prev.prev;
+      if (okTime && ts - prev.first <= windowTicks) {
+        eventsTs[eIdx] = { first: prev.first, prev: ts };
+        if (eIdx + 1 === M) return M;
+      }
+    }
+  }
+  for (let i = M - 1; i >= 0; i--) if (eventsTs[i] !== null) return i + 1;
+  return 0;
+}
 function outerDefaultVal(ty: Ty): Value {
   if (ty.nullable) return null;
   switch (ty.kind) {
@@ -2618,11 +2720,12 @@ class Machine {
       const { frame } = scope;
       const on = this.prepare(frame.on, cols);
       const tickNs = on.ty.kind === "date" ? 86_400_000_000_000n : 10n ** BigInt(9 - on.ty.scale);
-      const wNs = BigInt(frame.length.ns);
-      const both = frame.closed === "both";
+      const backNs = BigInt(frame.length.ns);
+      const backOffset = backNs === 0n ? 0n : frame.closed === "both" ? backNs / tickNs : (backNs - 1n) / tickNs;
+      const fwdOffset = frame.following ? BigInt(frame.following.ns) / tickNs : 0n;
       const least = scope.minPeriods;
       const sampled = least > 0 ? leaves.flatMap((leaf) => leaf.args.map((arg) => this.prepare(arg, cols))) : [];
-      const partitions = new Map<string, { row: Row; ns: bigint | null }[]>();
+      const partitions = new Map<string, { row: Row; t: bigint | null }[]>();
       const rolling = new Map<Row, Value>();
       return {
         ty: orNull(body.ty),
@@ -2634,7 +2737,7 @@ class Machine {
             rolling.set(row!, null);
             return null;
           }
-          const tNs = (tv as bigint) * tickNs;
+          const t = tv as bigint;
           const key = id(row!);
           let part = partitions.get(key);
           if (!part) {
@@ -2642,13 +2745,14 @@ class Machine {
               .filter((other) => id(other) === key)
               .map((other) => {
                 const v = on.at(other, null);
-                return { row: other, ns: v === null ? null : (v as bigint) * tickNs };
+                return { row: other, t: v === null ? null : (v as bigint) };
               });
             partitions.set(key, part);
           }
-          const lo = tNs - wNs;
+          const lo = t - backOffset;
+          const hi = t + fwdOffset;
           const rows = part
-            .filter((entry) => entry.ns !== null && entry.ns <= tNs && (both ? entry.ns >= lo : entry.ns > lo))
+            .filter((entry) => entry.t !== null && entry.t >= lo && entry.t <= hi)
             .map((entry) => entry.row);
           const sample = joint.length ? rows.filter((other) => joint.every((arg) => arg.at(other, null) !== null)) : rows;
           const value = least > 0 && rows.filter((other) => sampled.every((arg) => arg.at(other, null) !== null)).length < least ? null : body.at(row, sample);
@@ -2659,6 +2763,7 @@ class Machine {
     }
     if (scope.kind === "cum" || scope.kind === "roll") {
       const frame = scope.kind === "roll" && scope.frame.kind === "rows" ? scope.frame : null;
+      const fwd = frame?.following ?? 0;
       const order = (scope.kind === "cum" ? scope.orderBy : frame!.orderBy).map((key) => ({ key, by: this.prepare(key.expr, cols) }));
       // A rolling window is NULL below minPeriods rows of its joint sample in the frame, whatever the support (S21).
       const least = scope.kind === "roll" ? scope.minPeriods : 0;
@@ -2688,9 +2793,10 @@ class Machine {
           if (at < 0) return refuse("a running reduction over a row its relation does not hold");
           // Rows that tie with this one in the order: which of them the frame holds is the server's to say (S1).
           if ([at - 1, at + 1].some((other) => other >= 0 && other < sorted.length && compare(sorted[other]!.keys, sorted[at]!.keys) === 0)) this.indeterminate.add("order-ties");
-          const rows = sorted.slice(frame ? Math.max(0, at - frame.n + 1) : 0, at + 1).map((entry) => entry.row);
-          // Where the frame starts n − 1 rows back, a tie at its other edge decides which rows it holds too.
+          const rows = sorted.slice(frame ? Math.max(0, at - frame.n + 1) : 0, Math.min(sorted.length, at + fwd + 1)).map((entry) => entry.row);
+          // Where the frame starts n − 1 rows back or ends fwd rows ahead, a tie at either edge decides which rows it holds too.
           if (frame && at - frame.n >= 0 && compare(sorted[at - frame.n]!.keys, sorted[at - frame.n + 1]!.keys) === 0) this.indeterminate.add("order-ties");
+          if (frame && fwd > 0 && at + fwd + 1 < sorted.length && compare(sorted[at + fwd]!.keys, sorted[at + fwd + 1]!.keys) === 0) this.indeterminate.add("order-ties");
           const sample = joint.length ? rows.filter((other) => joint.every((arg) => arg.at(other, null) !== null)) : rows;
           const value = least > 0 && rows.filter((other) => sampled.every((arg) => arg.at(other, null) !== null)).length < least ? null : body.at(row, sample);
           running.set(row!, value);
@@ -2949,6 +3055,82 @@ class Machine {
             const h = (seen.length - 1) * p;
             const low = Math.floor(h);
             return low + 1 >= seen.length ? seen[seen.length - 1]! : seen[low]! + (h - low) * (seen[low + 1]! - seen[low]!);
+          },
+        };
+      }
+      case "quantiles": {
+        if (!numeric(ty)) return refuse(`quantiles of ${ty.text}`);
+        const ps = (node.options.ps ?? ["0.5"]).map(Number);
+        return {
+          ty: arrayTy(FLOAT64),
+          approx: node.options.approx === true,
+          at: (_, group) => {
+            const seen = ranked(group).map((v) => toFloat(v, ty)!).sort((a, b) => this.#order(a, b, FLOAT64));
+            if (seen.length === 0) return [];
+            if (Number.isNaN(seen[0]!)) return ps.map(() => NaN);
+            return ps.map((p) => {
+              const h = (seen.length - 1) * p;
+              const low = Math.floor(h);
+              return low + 1 >= seen.length ? seen[seen.length - 1]! : seen[low]! + (h - low) * (seen[low + 1]! - seen[low]!);
+            });
+          },
+        };
+      }
+      case "topK": {
+        if (node.distinct) return refuse("topK with distinct, which does not compile (spec §5.3)");
+        const k = node.options.n ?? 1;
+        const itemTy = orNull(ty, false);
+        const arrTy = arrayTy(itemTy);
+        return {
+          ty: arrTy,
+          at: (_, group) => {
+            const rows = matching(group);
+            const counts = new Map<string, { val: Value; count: number; first: number }>();
+            let seq = 0;
+            for (const row of rows) {
+              const v = arg.at(row, null);
+              if (v === null) continue;
+              const id = this.#identity(v);
+              const entry = counts.get(id);
+              if (entry) entry.count++;
+              else counts.set(id, { val: ty.kind === "float" && Object.is(v, -0) ? 0 : v, count: 1, first: seq++ });
+            }
+            const sorted = [...counts.values()].sort((a, b) => (b.count !== a.count ? b.count - a.count : a.first - b.first));
+            const top = sorted.slice(0, k);
+            for (let i = 1; i < top.length; i++) {
+              if (top[i - 1]!.count === top[i]!.count) this.indeterminate.add("order-ties");
+            }
+            if (sorted.length > k && top.length > 0 && top[top.length - 1]!.count === sorted[k]!.count) {
+              this.indeterminate.add("order-ties");
+            }
+            return top.map((e) => e.val);
+          },
+        };
+      }
+      case "windowFunnel": {
+        if (node.distinct) return refuse("windowFunnel with distinct, which does not compile (spec §5.3)");
+        const winOpt = node.options.window;
+        if (winOpt === undefined) return refuse("windowFunnel without window");
+        const conds = node.args.slice(1).map((c) => this.prepare(c, cols));
+        const windowTicks =
+          ty.kind === "date"
+            ? BigInt((winOpt as FixedDuration).ns) / 86_400_000_000_000n
+            : ty.kind === "time"
+              ? BigInt((winOpt as FixedDuration).ns) / (10n ** BigInt(9 - ty.scale))
+              : BigInt(winOpt as number);
+        return {
+          ty: UINT8,
+          at: (_, group) => {
+            const wfRows: { readonly t: bigint; readonly conds: readonly boolean[] }[] = [];
+            for (const row of matching(group)) {
+              const tv = arg.at(row, null);
+              if (tv === null) continue;
+              wfRows.push({
+                t: tv as bigint,
+                conds: conds.map((c) => c.at(row, null) === true),
+              });
+            }
+            return BigInt(evalWindowFunnelRef(wfRows, windowTicks, node.options.mode));
           },
         };
       }
@@ -3311,6 +3493,7 @@ class Machine {
       case "scan": {
         const found = this.#tables.get(`${node.database}.${node.table}`);
         if (!found) return refuse(`there is no table ${node.database}.${node.table}`);
+        if (node.sample !== undefined) return refuse("sample() requires a MergeTree table with SAMPLE BY (verified directly in engine.test.ts)");
         const cols = found.columns.map(({ name, type }) => ({ name, ty: parseType(type) }));
         return { cols, rows: found.rows.map((row) => row.map((cell, i) => fromCanonical(cell, cols[i]!.ty))), ranks: null };
       }
@@ -3384,6 +3567,97 @@ class Machine {
           for (const el of arr) {
             const outRow = replaceIdx >= 0 ? row.map((v, i) => (i === replaceIdx ? el : v)) : [...row, el];
             rows.push(outRow);
+          }
+        }
+        return { cols, rows, ranks: null };
+      }
+      case "unpivot": {
+        const source = this.run(node.source);
+        const srcIdxs = node.columns.map((name) => {
+          const i = source.cols.findIndex((c) => c.name === name);
+          if (i < 0) return refuse(`unpivot missing column ${name}`);
+          return i;
+        });
+        const unionTy = (a: Ty, b: Ty): Ty => {
+          const nulls = a.nullable || b.nullable;
+          if (isNonScalarOuterTy(a) && a.text === b.text) return a;
+          if (a.text === b.text) return orNull(a, nulls);
+          if (a.kind === "array" && b.kind === "array" && a.item && b.item) return arrayTy(unionTy(a.item, b.item));
+          if (a.kind === "map" && b.kind === "map" && a.key && b.key && a.item && b.item) {
+            const k = unionTy(a.key, b.key);
+            const v = unionTy(a.item, b.item);
+            return parseType(`Map(${k.text}, ${v.nullable ? `Nullable(${v.text})` : v.text})`);
+          }
+          const kinds = `${a.kind} ${b.kind}`;
+          if (kinds === "float float") return parseType(nulls ? "Nullable(Float64)" : "Float64");
+          if (kinds === "int int") {
+            const bits = Math.max(a.bits, b.bits);
+            const to = a.signed === b.signed ? `${a.signed ? "Int" : "UInt"}${bits}` : (() => { const w = Math.max(bits, (a.signed ? b : a).bits * 2); return w <= 256 ? `Int${w}` : undefined; })();
+            if (!to) return refuse("no common int type");
+            return parseType(nulls ? `Nullable(${to})` : to);
+          }
+          if (kinds === "int float" || kinds === "float int") {
+            const intSide = a.kind === "int" ? a : b;
+            if (intSide.bits > 32) return refuse("no lossless int+float unpivot type");
+            return parseType(nulls ? "Nullable(Float64)" : "Float64");
+          }
+          if (kinds === "decimal decimal") {
+            const s = Math.max(a.scale, b.scale);
+            const p = Math.max(a.bits - a.scale, b.bits - b.scale) + s;
+            const w = p <= 9 ? 9 : p <= 18 ? 18 : p <= 38 ? 38 : p <= 76 ? 76 : 0;
+            if (!w) return refuse("no common decimal type");
+            return parseType(nulls ? `Nullable(Decimal(${w}, ${s}))` : `Decimal(${w}, ${s})`);
+          }
+          if (kinds === "decimal int" || kinds === "int decimal") {
+            const [d, n] = a.kind === "decimal" ? [a, b] : [b, a];
+            const digits = n.bits <= 8 ? 3 : n.bits <= 16 ? 5 : n.bits <= 32 ? 10 : n.bits <= 64 ? 20 : n.bits <= 128 ? 39 : 78;
+            const p = Math.max(d.bits - d.scale, digits) + d.scale;
+            const w = p <= 9 ? 9 : p <= 18 ? 18 : p <= 38 ? 38 : p <= 76 ? 76 : 0;
+            if (!w) return refuse("no common decimal+int type");
+            return parseType(nulls ? `Nullable(Decimal(${w}, ${d.scale}))` : `Decimal(${w}, ${d.scale})`);
+          }
+          if (kinds === "string string" || kinds === "enum string" || kinds === "string enum" || kinds === "enum enum") return parseType(nulls ? "Nullable(String)" : "String");
+          if (kinds === "ip ip") return parseType(nulls ? "Nullable(IPv6)" : "IPv6");
+          if (kinds === "date date") return parseType(nulls ? "Nullable(Date32)" : "Date32");
+          if (kinds === "time time") {
+            const tzA = /'([^']*)'/.exec(a.text)?.[1];
+            const tzB = /'([^']*)'/.exec(b.text)?.[1];
+            if (tzA !== tzB) return refuse(`incompatible unpivot timezones ${a.text} and ${b.text}`);
+            const p = Math.max(a.scale, b.scale);
+            const base = tzA ? `DateTime64(${p}, '${tzA}')` : `DateTime64(${p})`;
+            return parseType(nulls ? `Nullable(${base})` : base);
+          }
+          return refuse(`no unpivot type for ${a.text} and ${b.text}`);
+        };
+        const castUnion = (v: Value, fromTy: Ty, toTy: Ty): Value => {
+          if (v === null) return null;
+          if (fromTy.text === toTy.text) return v;
+          if (fromTy.text.startsWith("FixedString") && toTy.text === "String") return (v as string).replace(/\0+$/, "");
+          if (fromTy.text === "IPv4" && toTy.text === "IPv6") return `::ffff:${v as string}`;
+          if (fromTy.kind === "array" && toTy.kind === "array") return (v as readonly Value[]).map((el) => castUnion(el, fromTy.item!, toTy.item!));
+          if (fromTy.kind === "map" && toTy.kind === "map") {
+            return (v as readonly (readonly [Value, Value])[]).map(([k, mv]) => [castUnion(k, fromTy.key!, toTy.key!), castUnion(mv, fromTy.item!, toTy.item!)] as const);
+          }
+          return castValue(v, fromTy, toTy);
+        };
+        let valTy = source.cols[srcIdxs[0]!]!.ty;
+        for (let i = 1; i < srcIdxs.length; i++) valTy = unionTy(valTy, source.cols[srcIdxs[i]!]!.ty);
+        const unpivoted = new Set(node.columns);
+        const keepIdxs: number[] = [];
+        const keepCols: Col[] = [];
+        source.cols.forEach((c, i) => {
+          if (!unpivoted.has(c.name)) {
+            keepIdxs.push(i);
+            keepCols.push(c);
+          }
+        });
+        const cols: Col[] = [...keepCols, { name: node.nameAs, ty: STRING }, { name: node.valueAs, ty: valTy }];
+        const rows: Row[] = [];
+        for (const row of source.rows) {
+          const base = keepIdxs.map((i) => row[i]!);
+          for (let k = 0; k < node.columns.length; k++) {
+            const sIdx = srcIdxs[k]!;
+            rows.push([...base, node.columns[k]!, castUnion(row[sIdx]!, source.cols[sIdx]!.ty, valTy)]);
           }
         }
         return { cols, rows, ranks: null };
@@ -3492,6 +3766,51 @@ class Machine {
           return { cols: outCols, rows, ranks: null };
         }
         // NULL is a key value and forms a group (S5). With no keys the whole frame is one group, rows or no rows (S4).
+        if (node.modifier !== undefined) {
+          const keptRows = source.rows.filter((row) => !node.dropNullKeys || keys.every((k) => k.at(row, null) !== null));
+          const outCols = [
+            ...keys.map(({ name, ty, loose, approx, fastMath }) => ({ name, ty: orNull(ty, true), loose, approx: approx === true, fastMath: fastMath === true })),
+            ...measures.map(({ name, ty, reduced, loose, approx, fastMath }) => ({ name, ty, reduced: reduced === true, loose, approx: approx === true, fastMath: fastMath === true })),
+          ];
+          if (keptRows.length === 0) return { cols: outCols, rows: [], ranks: null };
+          const K = keys.length;
+          const masks: number[] = [];
+          if (node.modifier === "rollup") {
+            for (let len = K; len >= 0; len--) {
+              let m = 0;
+              for (let bit = 0; bit < len; bit++) m |= 1 << bit;
+              masks.push(m);
+            }
+          } else {
+            for (let m = (1 << K) - 1; m >= 0; m--) masks.push(m);
+          }
+          const outRows: Row[] = [];
+          for (const mask of masks) {
+            const groups = new Map<string, { key: Value[]; rows: Row[] }>();
+            for (const row of keptRows) {
+              const key: Value[] = [];
+              const idParts: string[] = [];
+              for (let k = 0; k < K; k++) {
+                if ((mask & (1 << k)) !== 0) {
+                  const v = keys[k]!.at(row, null);
+                  key.push(canonicalKey(v));
+                  idParts.push(this.#identity(v));
+                } else {
+                  key.push(null);
+                  idParts.push("\u0002G");
+                }
+              }
+              const id = idParts.join("\u0000");
+              const g = groups.get(id) ?? { key, rows: [] };
+              g.rows.push(row);
+              groups.set(id, g);
+            }
+            for (const g of groups.values()) {
+              outRows.push([...g.key, ...measures.map((m) => m.at(null, g.rows))]);
+            }
+          }
+          return { cols: outCols, rows: outRows, ranks: null };
+        }
         const groups = new Map<string, { key: Value[]; rows: Row[] }>();
         if (keys.length === 0) groups.set("", { key: [], rows: [] });
         for (const row of source.rows) {

@@ -78,10 +78,11 @@ export type Step =
   | { readonly verb: "dropNull"; readonly names: readonly string[] }
   | { readonly verb: "cast"; readonly column: string }
   | { readonly verb: "explode"; readonly column: string; readonly as?: string; readonly outer?: boolean }
+  | { readonly verb: "unpivot"; readonly columns: readonly string[]; readonly nameAs: string; readonly valueAs: string }
   | { readonly verb: "drop" | "dropMatching"; readonly names: readonly string[] }
   | { readonly verb: "rename" | "renameWith"; readonly pairs: readonly (readonly [string, string])[] }
   | { readonly verb: "sortBy"; readonly by: string }
-  | { readonly verb: "final" | "limit" | "distinct" | "nanToNull" | "tap" | "untyped" | "typed" | "cached" | "bind" }
+  | { readonly verb: "final" | "sample" | "limit" | "distinct" | "nanToNull" | "tap" | "untyped" | "typed" | "cached" | "bind" }
   | { readonly verb: "limitBy" | "dedup"; readonly by: readonly string[] }
   | { readonly verb: "topN"; readonly orderBy: string; readonly by?: readonly string[]; readonly ties: boolean }
   | { readonly verb: "last"; readonly on?: string }
@@ -90,7 +91,7 @@ export type Step =
   | { readonly verb: "countBy"; readonly keys: readonly string[]; readonly as: string; readonly sort: boolean; readonly dropNull: boolean }
   | { readonly verb: "groupBy"; readonly keys: readonly string[]; readonly measures: readonly Reduction[] }
   | { readonly verb: "agg"; readonly measures: readonly Reduction[] }
-  | { readonly verb: "withTotals"; readonly keys: readonly string[]; readonly measures: readonly Reduction[] }
+  | { readonly verb: "withTotals" | "withRollup" | "withCube"; readonly keys: readonly string[]; readonly measures: readonly Reduction[] }
   | { readonly verb: "pivot"; readonly by: readonly string[]; readonly on: string; readonly values: readonly (string | number)[]; readonly measure: Reduction; readonly total?: string }
   | { readonly verb: "resample"; readonly on?: string; readonly every: BucketStep; readonly label: "left" | "right"; readonly by: readonly string[]; readonly measures: readonly Reduction[] }
   | { readonly verb: "join"; readonly how: "inner" | "left" | "full" | "semi" | "anti"; readonly expect: "1:1" | "m:1" | "1:m" | "m:m"; readonly on: readonly string[]; readonly suffix: string; readonly knownAt?: true; readonly recordedAt?: true }
@@ -169,12 +170,14 @@ export function apply(frame: Fr, step: Step, quotes: Fr, base: Fr): Fr {
     case "dropNull": return f.dropNull(...step.names);
     case "cast": return f.cast({ [step.column]: t.String });
     case "explode": return f.explode(step.column, { ...(step.as ? { as: step.as } : {}), ...(step.outer ? { outer: true } : {}) });
+    case "unpivot": return f.unpivot({ columns: step.columns, nameAs: step.nameAs, valueAs: step.valueAs });
     case "drop": return f.drop(...step.names);
     case "dropMatching": return f.dropMatching((col: string) => step.names.includes(col));
     case "rename": return f.rename(Object.fromEntries(step.pairs));
     case "renameWith": return f.renameWith((col: string) => step.pairs.find(([from]) => from === col)?.[1] ?? col);
     case "sortBy": return f.sortBy(step.by);
     case "final": return f.final();
+    case "sample": return f.sample(0.5);
     case "limit": return f.limit(3);
     case "limitBy": return f.limitBy(2, { by: step.by });
     case "dedup": return f.dedup(step.by);
@@ -193,6 +196,8 @@ export function apply(frame: Fr, step: Step, quotes: Fr, base: Fr): Fr {
     case "groupBy": return f.groupBy(step.keys).agg((r: Row) => Object.fromEntries(step.measures.map((m) => [m.name, reduction(r, m)])));
     case "agg": return f.agg((r: Row) => Object.fromEntries(step.measures.map((m) => [m.name, reduction(r, m)])));
     case "withTotals": return f.groupBy(step.keys).withTotals().agg((r: Row) => Object.fromEntries(step.measures.map((m) => [m.name, reduction(r, m)])));
+    case "withRollup": return f.groupBy(step.keys).withRollup().agg((r: Row) => Object.fromEntries(step.measures.map((m) => [m.name, reduction(r, m)])));
+    case "withCube": return f.groupBy(step.keys).withCube().agg((r: Row) => Object.fromEntries(step.measures.map((m) => [m.name, reduction(r, m)])));
     case "pivot": return f.pivot({ ...(step.by.length ? { by: step.by } : {}), on: step.on, values: step.values, agg: (r: Row) => reduction(r, step.measure), ...(step.total !== undefined ? { total: step.total } : {}) });
     case "resample": return f.resample(step.every, { ...(step.on !== undefined ? { on: step.on } : {}), ...(step.by.length ? { by: step.by } : {}), tz: "UTC", label: step.label }).agg((r: Row) => Object.fromEntries(step.measures.map((m) => [m.name, reduction(r, m)])));
     case "join": return f.join(quotes, { on: step.on, how: step.how, expect: step.expect, suffix: step.suffix, ...(step.knownAt ? { knownAt: "later" as const } : {}), ...(step.recordedAt ? { recordedAt: "later" as const } : {}) });
@@ -420,33 +425,37 @@ function projected(m: Model, exprs: readonly (readonly [string, Value])[], selec
   return next(m, over(kept, sums), lost.filter((claim) => !again(claim)), m.bounded, m.folded, m.boundedRecorded, m.foldedRecorded, nextBounded);
 }
 
-/** An aggregation by `keys`, each a column of the frame: `groupBy().agg()`, `agg`, and `resample().agg()` (spec §8.1, decision 0085). */
-function aggregated(m: Model, keys: readonly string[], measures: readonly Reduction[], bucket?: { readonly on: string; readonly step: Duration; readonly label: "left" | "right" }): Outcome {
-  const key = (column: string): boolean => keys.includes(column);
+/** An aggregation by `keys`, each a column of the frame: `groupBy().agg()`, `agg`, `withRollup`, `withCube`, and `resample().agg()` (spec §8.1, decision 0085, 0193). */
+function aggregated(m: Model, keys: readonly string[], measures: readonly Reduction[], bucket?: { readonly on: string; readonly step: Duration; readonly label: "left" | "right" }, modifier?: "rollup" | "cube"): Outcome {
+  const hasModifier = modifier !== undefined;
+  const key = (column: string): boolean => !hasModifier && keys.includes(column);
   const maxOf = (column: string): string | undefined => measures.find((r) => r.kernel === "max" && plain(r.of) === column && !r.where)?.name;
   // A measure rolled up against its kind: the sum of a level, and the sum, mean or ewm of a ratio, or its wavg by anything but its denominator.
   const clock = m.claims.find((claim) => claim.role === "eventTime")?.names[0];
-  const timeIsKey = bucket === undefined && clock !== undefined && key(clock);
+  const timeIsKey = !hasModifier && bucket === undefined && clock !== undefined && key(clock);
   for (const r of measures) {
     const column = plain(r.of);
     const of = column === undefined ? undefined : measureOf(m, column)?.m;
-    // A level is summed only at one instant: with the event time a group key (decision 0057). Never under resample, which spans instants.
+    // A level is summed only at one instant: with the event time a group key (decision 0057). Never under resample or rollup/cube.
     if (of?.kind === "snapshot" && r.kernel === "sum" && !timeIsKey) return { error: "E-ROLE" };
     if (of?.kind === "ratio" && (/^(sum|mean|ewm)$/.test(r.kernel) || (r.kernel === "wavg" && r.weight !== of.denominator))) return { error: "E-ROLE" };
   }
   // What the outputs carry: the sum of an additive measure, and the mean, first or last of a snapshot whose entity key is among the keys.
+  // Under withRollup/withCube, overlapping subtotal rows drop all output measures (spec §8.1, decision 0193).
   const carried: Claim[] = [];
   const carriers = new Set<string>();
-  for (const r of measures) {
-    if (r.distinct) continue;
-    const columns = plain(r.of) !== undefined ? [plain(r.of)!] : pair(r.of) ? [...pair(r.of)!] : [];
-    const first = columns[0] === undefined ? undefined : measureOf(m, columns[0]);
-    let made: Claim | undefined;
-    if (r.kernel === "sum") made = columns.length === 2 ? summed(m, r.name, columns as [string, string]) : first?.m.kind === "additive" ? measureClaim(r.name, first.m, first.inferred) : undefined;
-    else if (/^(mean|first|last|argMax|argMin)$/.test(r.kernel) && columns.length === 1 && first?.m.kind === "snapshot" && first.m.entityKey.every(key)) made = measureClaim(r.name, first.m, first.inferred);
-    if (!made) continue;
-    carried.push(made);
-    for (const column of columns) carriers.add(column);
+  if (!hasModifier) {
+    for (const r of measures) {
+      if (r.distinct) continue;
+      const columns = plain(r.of) !== undefined ? [plain(r.of)!] : pair(r.of) ? [...pair(r.of)!] : [];
+      const first = columns[0] === undefined ? undefined : measureOf(m, columns[0]);
+      let made: Claim | undefined;
+      if (r.kernel === "sum") made = columns.length === 2 ? summed(m, r.name, columns as [string, string]) : first?.m.kind === "additive" ? measureClaim(r.name, first.m, first.inferred) : undefined;
+      else if (/^(mean|first|last|argMax|argMin)$/.test(r.kernel) && columns.length === 1 && first?.m.kind === "snapshot" && first.m.entityKey.every(key)) made = measureClaim(r.name, first.m, first.inferred);
+      if (!made) continue;
+      carried.push(made);
+      for (const column of columns) carriers.add(column);
+    }
   }
   // A measure follows no key: it is carried by an output, or it is lost. Under resample, eventTime and validInterval are set by the bucket.
   const { kept, lost } = through(
@@ -768,6 +777,8 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
         },
       };
     }
+    // `sample` modifies the scan node in place (verb 0) and preserves all roles.
+    case "sample":
     // `tap`, `untyped`, `typed`, `cached` and `bind` add no node, so the frame is where it was on its chain.
     case "tap": case "untyped": case "typed": case "cached": case "bind":
       return { model: m };
@@ -812,6 +823,13 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
       nextBounded.delete(target);
       return next(m, kept.filter((claim) => !goes(claim)), [...lost, ...kept.filter(goes)], m.bounded, m.folded, m.boundedRecorded, m.foldedRecorded, nextBounded);
     }
+    case "unpivot": {
+      const removed = new Set<string>([...step.columns, step.nameAs, step.valueAs]);
+      const { kept, lost } = through(m, (column) => (removed.has(column) ? undefined : column));
+      const goes = (claim: Claim): boolean => TELL_APART.includes(claim.role) || measureIn(claim)?.kind === "additive";
+      const nextBounded = new Set([...m.boundedCols].filter((c) => !removed.has(c)));
+      return next(m, kept.filter((claim) => !goes(claim)), [...lost, ...kept.filter(goes)], m.bounded, m.folded, m.boundedRecorded, m.foldedRecorded, nextBounded);
+    }
     case "drop":
     case "dropMatching": {
       const { kept, lost } = through(m, (column) => (step.names.includes(column) ? undefined : column));
@@ -826,6 +844,8 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
     }
     case "groupBy": return aggregated(m, step.keys, step.measures);
     case "agg": return aggregated(m, [], step.measures);
+    case "withRollup": return aggregated(m, step.keys, step.measures, undefined, "rollup");
+    case "withCube": return aggregated(m, step.keys, step.measures, undefined, "cube");
     case "withTotals": {
       const detail = aggregated(m, step.keys, step.measures);
       if (!("model" in detail)) return detail;
@@ -1006,9 +1026,9 @@ export function drawRoles(next: () => number, columns: Columns, plenty = 1): Tab
 
 /** The rows of spec/data/verbs.json a step of this file exercises, by the verb a step is. */
 export const ROW_OF: Readonly<Record<Step["verb"], string>> = {
-  filter: "filter", qualify: "qualify", select: "select", selectAs: "select", selectMatching: "selectMatching", assign: "assign", assignEach: "assignEach", fillNull: "fillNull", dropNull: "dropNull", cast: "cast", explode: "explode", drop: "drop", dropMatching: "dropMatching", rename: "rename", renameWith: "renameWith", sortBy: "sortBy", final: "final", limit: "limit", limitBy: "limitBy", dedup: "dedup", topN: "topN", distinct: "distinct",
+  filter: "filter", qualify: "qualify", select: "select", selectAs: "select", selectMatching: "selectMatching", assign: "assign", assignEach: "assignEach", fillNull: "fillNull", dropNull: "dropNull", cast: "cast", explode: "explode", unpivot: "unpivot", drop: "drop", dropMatching: "dropMatching", rename: "rename", renameWith: "renameWith", sortBy: "sortBy", final: "final", sample: "sample", limit: "limit", limitBy: "limitBy", dedup: "dedup", topN: "topN", distinct: "distinct",
   nanToNull: "nanToNull", tap: "tap", untyped: "untyped", typed: "typed", cached: "cached", bind: "bind", last: "last", distinctValues: "distinctValues", valueCounts: "valueCounts", countBy: "countBy",
-  groupBy: "groupBy().agg()", agg: "agg", withTotals: "withTotals", pivot: "pivot", resample: "resample().agg()", join: "join", asofJoin: "asofJoin", union: "union", unionByName: "unionByName", latestBy: "latestBy", pipe: "pipe(fn)", withRoles: "withRoles", expect: "expect",
+  groupBy: "groupBy().agg()", agg: "agg", withTotals: "withTotals", withRollup: "withRollup", withCube: "withCube", pivot: "pivot", resample: "resample().agg()", join: "join", asofJoin: "asofJoin", union: "union", unionByName: "unionByName", latestBy: "latestBy", pipe: "pipe(fn)", withRoles: "withRoles", expect: "expect",
 };
 
 /**
@@ -1100,7 +1120,8 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       return { name, kernel: gk, of, ...extra };
     });
   const verbs: Step["verb"][] = ["select", "selectAs", "selectMatching", "assign", "assignEach", "dropNull", "drop", "dropMatching", "rename", "renameWith", "sortBy", "limit", "limitBy", "dedup", "distinct", "nanToNull", "untyped", "typed", "cached", "bind", "distinctValues", "valueCounts", "countBy", "groupBy", "groupBy", "agg", "latestBy", "withRoles", "expect", "union", "unionByName", "tap"];
-  if (scalars.length) verbs.push("filter", "qualify", "fillNull", "cast", "topN", "withTotals");
+  if (scalars.length) verbs.push("filter", "qualify", "fillNull", "cast", "topN", "withTotals", "withRollup", "withCube");
+  if (numbers.length || of("string").length) verbs.push("unpivot", "unpivot");
   if (pivotCols.length) verbs.push("pivot");
   if (arrays.length) verbs.push("explode", "explode");
   if (times.length) verbs.push("last", "resample", "resample");
@@ -1164,6 +1185,12 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
     case "dropNull": return { verb, names: some(names, Math.min(2, names.length)) };
     case "cast": return { verb, column: column(scalars) };
     case "explode": return { verb, column: pick(arrays), ...(next() < 0.5 ? { as: next() < 0.5 ? column() : fresh() } : {}), ...(next() < 0.5 ? { outer: true } : {}) };
+    case "unpivot": {
+      const strs = of("string");
+      const pool = numbers.length && (!strs.length || next() < 0.6) ? numbers : strs;
+      const cols = some(pool, Math.min(2, pool.length));
+      return { verb, columns: cols, nameAs: fresh(), valueAs: fresh() };
+    }
     case "drop":
     case "dropMatching": return names.length > 1 ? { verb, names: some(names, 2).map((name) => (next() < 0.6 ? column() : name)).filter((name, i, all) => all.indexOf(name) === i).slice(0, names.length - 1) } : { verb: "distinct" };
     case "rename":
@@ -1188,7 +1215,9 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       return { verb, keys: keys.filter((name, i, all) => all.indexOf(name) === i), measures: reductions() };
     }
     case "agg": return { verb, measures: reductions() };
-    case "withTotals": {
+    case "withTotals":
+    case "withRollup":
+    case "withCube": {
       const keys = some(scalars, Math.min(2, scalars.length)).map((name) => (next() < 0.6 ? column(scalars) : name)).filter((name, i, all) => all.indexOf(name) === i);
       return { verb, keys, measures: reductions() };
     }
@@ -1390,7 +1419,9 @@ export function drawCase(next: () => number, plain = false): Case {
     const step: Step =
       steps.length === 0 && frame.node.kind === "scan" && !frame.node.final && hint < 0.04
         ? { verb: "final" }
-        : drawStep(next, kinds, model, fresh, false, pending > 0 && !plain ? (hint < 0.5 ? "latestBy" : hint < 0.75 ? "filter" : undefined) : undefined, plain);
+        : steps.length === 0 && frame.node.kind === "scan" && !frame.node.sample && hint >= 0.04 && hint < 0.08
+          ? { verb: "sample" }
+          : drawStep(next, kinds, model, fresh, false, pending > 0 && !plain ? (hint < 0.5 ? "latestBy" : hint < 0.75 ? "filter" : undefined) : undefined, plain);
     const want = expected(model, step, kinds, right, scanned(trades), new Set(frame.cols.filter((col) => col.rt.nullable).map((col) => col.name)));
     let after: Fr;
     try {

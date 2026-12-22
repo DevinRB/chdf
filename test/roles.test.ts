@@ -54,7 +54,7 @@ const NOT_BUILT: Readonly<Record<string, () => unknown>> = {};
 test("L12, L12/time [property]: generated role propagations match spec/data/verbs.json and report every dropped role once at the dropping verb", () => {
   const rows = [...verbs.verbs.map((row) => row.name), ...verbs.propagation.map((row) => row.name)];
   // The oracle was written against these words. When a cell of the table changes, update test/roles.ts first, then re-pin this hash.
-  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "fce10fe759b95f92d242f94df1e57a1a", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
+  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "eaf012df4593329f458c6d6b1a8ceea4", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
 
   const reached: Record<string, number> = {};
   // What the cases held. Each is a way a rule can show, and a generator that stops reaching one fails below.
@@ -1567,3 +1567,62 @@ test("L12 [fixture]: (decision 0189, #571) crossJoin role propagation and role-d
   assert.deepEqual(mappedAsof.roles().roles.knownAt, { column: "ts" });
   assert.deepEqual(mappedAsof.info().fields.map((f) => f.name), ["sym", "ts", "val"]);
 });
+
+test("L12 [fixture]: (decision 0193, #580) sample preserves all roles; unpivot drops unpivoted roles, uniqueness, and additive measures; withRollup/withCube validate input measures and drop group-key clocks & output measures", () => {
+  const base = tableRef("m", "w580_roles", {
+    sym: t.String,
+    ccy: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    seq: t.UInt64,
+    qty: t.Float64,
+    bid: t.Float64,
+    ask: t.Float64,
+    bal: t.Float64,
+    amt: t.Float64,
+  }).withRoles({
+    entityKeys: ["sym"],
+    eventTime: "ts",
+    tieBreakSeq: "seq",
+    uniqueOrder: true,
+    knownAt: { column: "ts" },
+    appendOnly: true,
+    measures: [
+      ["qty", { kind: "additive" }],
+      ["bid", { kind: "nonAdditive" }],
+      ["bal", { kind: "snapshot", entityKey: ["sym"] }],
+      ["amt", { kind: "additive", currencyColumn: "ccy" }],
+    ],
+    identifiers: [["sym", { scheme: "ticker" }]],
+  });
+
+  // 1. sample() keeps every role unchanged
+  assert.deepEqual(base.sample(0.25).roles(), base.roles());
+
+  // 2. unpivot() drops roles on unpivoted columns, drops uniqueness & additive measures, preserves non-additive & other clocks
+  const melted = base.unpivot({ columns: ["bid", "ask"], nameAs: "side", valueAs: "px" });
+  const mRoles = melted.roles().roles;
+  assert.equal(mRoles.eventTime, "ts");
+  assert.deepEqual(mRoles.entityKeys, ["sym"]);
+  assert.equal(mRoles.tieBreakSeq, undefined);
+  assert.equal(mRoles.uniqueOrder, undefined);
+  assert.equal(mRoles.measures?.find(([c]) => c === "qty"), undefined);
+  assert.equal(mRoles.measures?.find(([c]) => c === "bid"), undefined);
+  assert.deepEqual(mRoles.measures?.find(([c]) => c === "bal")?.[1], { kind: "snapshot", entityKey: ["sym"] });
+  assert.deepEqual(mRoles.identifiers, [["sym", { scheme: "ticker" }]]);
+
+  // 3. withRollup() / withCube() reject unpinned snapshot sum and unpinned companion-currency sum even when eventTime/ccy is a group key
+  assert.equal(refusal(() => base.groupBy("sym", "ts").withRollup().agg((r) => ({ s: r.bal.sum() })))?.code, "E-ROLE");
+  assert.equal(refusal(() => base.groupBy("sym", "ccy").withCube().agg((r) => ({ s: r.amt.sum() })))?.code, "E-ROLE");
+  // Upstream single-value pinning satisfies the check cleanly, while output measures & group-key clocks are dropped and max(knownAt) survives
+  const pinnedRollup = base
+    .filter((r) => [r.ccy.eq("USD"), r.ts.eq("2026-01-01T00:00:00Z")])
+    .groupBy("sym", "ccy")
+    .withRollup()
+    .agg((r) => ({ total_amt: r.amt.sum(), total_bal: r.bal.sum(), latest_ts: r.ts.max() }));
+  const pr = pinnedRollup.roles().roles;
+  assert.equal(pr.entityKeys, undefined);
+  assert.equal(pr.measures, undefined);
+  assert.equal(pr.eventTime, "latest_ts");
+  assert.deepEqual(pr.knownAt, { column: "latest_ts" });
+});
+

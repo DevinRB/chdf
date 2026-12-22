@@ -2,10 +2,10 @@
 // with the same shapes as `PlanNode` in the contracts. `view`, `inline` and
 // `rawQuery` have no builder yet, so they are not here and `loadPlan` refuses them.
 
-import type { Duration, FixedDuration, JoinCardinality, LawRequirement, Roles } from "../spec/contracts.ts";
+import type { Duration, FixedDuration, JoinCardinality, LawRequirement, Roles, SampleSpec } from "../spec/contracts.ts";
 import type { Node, SortKey } from "./expr.ts";
 
-export type { SortKey };
+export type { SampleSpec, SortKey };
 
 export type Named = readonly [name: string, value: Node];
 
@@ -18,7 +18,7 @@ export interface Bucket {
 }
 
 export type PlanNode =
-  | { readonly kind: "scan"; readonly database: string; readonly table: string; readonly final: boolean }
+  | { readonly kind: "scan"; readonly database: string; readonly table: string; readonly final: boolean; readonly sample?: SampleSpec }
   | { readonly kind: "view"; readonly database: string; readonly name: string; readonly args: readonly (readonly [string, Node])[] }
   | { readonly kind: "inline"; readonly param: string; readonly columns: readonly (readonly [string, string])[] }
   | { readonly kind: "rawQuery"; readonly parts: readonly (string | Node)[] }
@@ -33,6 +33,7 @@ export type PlanNode =
       readonly bucket: Bucket | null;
       readonly measures: readonly Named[];
       readonly dropNullKeys: boolean;
+      readonly modifier?: "rollup" | "cube";
     }
   | { readonly kind: "distinct"; readonly source: PlanNode }
   | { readonly kind: "sort"; readonly source: PlanNode; readonly keys: readonly SortKey[] }
@@ -74,6 +75,7 @@ export type PlanNode =
   | { readonly kind: "union"; readonly inputs: readonly PlanNode[]; readonly byName?: true; readonly allowMissing?: boolean }
   | { readonly kind: "latestBy"; readonly source: PlanNode; readonly key: readonly Node[]; readonly orderBy: readonly SortKey[] }
   | { readonly kind: "explode"; readonly source: PlanNode; readonly column: string; readonly as: string; readonly outer: boolean }
+  | { readonly kind: "unpivot"; readonly source: PlanNode; readonly columns: readonly string[]; readonly nameAs: string; readonly valueAs: string }
   | { readonly kind: "annotate"; readonly source: PlanNode; readonly roles: Roles }
   | { readonly kind: "expect"; readonly source: PlanNode; readonly laws: readonly LawRequirement[] };
 

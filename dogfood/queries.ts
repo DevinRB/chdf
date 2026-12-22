@@ -8,7 +8,7 @@
 // clock. The report passes one fixed timestamp to every query via `sql({ now })`
 // (either the fixture timestamp or the live run's timestamp).
 
-import { aggFn, ago, agoDate, all, any, coalesce, concat, concatWs, count, createModel, desc, dictGet, expr, fromRequest, greatest, law, lit, now, ntile, param, rank, rollup, rowNumber, safeValidateRequest, subquery, summarize, t, tableRef, validateRequest, when, where, window, type AnyFrame, type TFloat } from "../src/index.ts";
+import { aggFn, ago, agoDate, all, any, coalesce, concat, concatWs, count, createModel, desc, dictGet, expr, fromRequest, greatest, law, lit, now, ntile, param, rank, rollup, rowNumber, safeValidateRequest, subquery, summarize, t, tableRef, validateRequest, when, where, window, windowFunnel, type AnyFrame, type TFloat } from "../src/index.ts";
 import { analytics } from "../src/packs/analytics.ts";
 import { qf } from "../src/packs/qf.ts";
 import { ts } from "../src/packs/ts.ts";
@@ -1430,5 +1430,41 @@ export const questions: readonly Question[] = [
         .qualify(where`rowNumber(desc(duration_s), created_at, id).over(workflow) <= 2`)
         .select("workflow", "id", "duration_s", "whole_min", "off_min_s", "share", "cum_s", "roll3_s", "delta_s", "label", "eom", "eow", "ts_s", "is_recent", "finite_share")
         .sortBy("workflow", desc("duration_s"), "id"),
+  },
+  {
+    id: "workflow-wave4-analytics",
+    asks: "Across workflows and trigger events (with hierarchical rollups), what are centered 3-run duration averages, multi-quantile distributions, top conclusions, and PR-to-success funnel depths?",
+    // Exercises centered roll({ preceding, following }), quantiles(), topK(), windowFunnel(), and withRollup() (#580, decision 0193).
+    frame: () =>
+      completedRuns()
+        .assign((r) => ({
+          centered_s: r.duration_s.mean().roll({ preceding: 1, following: 1, by: "workflow", orderBy: ["created_at", "id"] }),
+        }))
+        .groupBy("workflow", "event")
+        .withRollup()
+        .agg((r) => ({
+          runs: count(),
+          dur_qs: r.duration_s.quantiles([0.5, 0.9]),
+          top_conclusions: r.conclusion.topK(2),
+          pr_to_pass: windowFunnel("24h", r.created_at, r.event.eq("pull_request"), r.conclusion.eq("success")),
+          max_centered_s: r.centered_s.max().round(1),
+        }))
+        .sortBy("workflow", "event")
+        .expect(law.causal({ allowLookahead: ["max_centered_s"] })),
+  },
+  {
+    id: "workflow-cube-unpivot",
+    asks: "Across every workflow and conclusion grouping set (with CUBE), what are the melted run-count and total-duration metrics?",
+    // Exercises withCube() and unpivot() (#580, decision 0193).
+    frame: () =>
+      completedRuns()
+        .groupBy("workflow", "conclusion")
+        .withCube()
+        .agg((r) => ({
+          runs: count(),
+          total_s: r.duration_s.sum(),
+        }))
+        .unpivot({ columns: ["runs", "total_s"], nameAs: "metric", valueAs: "val" })
+        .sortBy("workflow", "conclusion", "metric"),
   },
 ];

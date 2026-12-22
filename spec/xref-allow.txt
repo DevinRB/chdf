@@ -173,4 +173,6 @@ toIntervalDay
 startsWithUTF8
 lengthUTF8
 char_length
+# ClickHouse lowering functions cited in spec/spec.md §5.3 (decision 0193).
+quantilesExactInclusive
 

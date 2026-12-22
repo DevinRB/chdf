@@ -74,6 +74,7 @@ import {
   when,
   where,
   window,
+  windowFunnel,
   type Agg,
   type WindowSpec,
   type AnalyticalRequest,
@@ -4337,6 +4338,94 @@ assert<Equal<typeof f576Agg.c.m, Expr<TAny, true>>>();
 // @ts-expect-error AggValue is still rejected in where templates after widening WhereInterpolation
 where`px > ${orders.c.px.mean()}`;
 
+// ---------------------------------------------------------------------------
+// Wave 4 (#580, decision 0193): centered/forward roll, sample, quantiles, topK, windowFunnel, unpivot, withRollup/withCube
+// ---------------------------------------------------------------------------
+const w580Tbl = tableRef("fin", "w580", {
+  sym: t.String,
+  venue: t.String,
+  ts: t.DateTime64(3, "UTC"),
+  id: t.UInt64,
+  px: t.Float64,
+  bid: t.Int32,
+  ask: t.Nullable(t.Float64),
+  flag: t.Bool,
+});
+
+// 1. Centered & forward roll() + reusable window() specs
+const w580CenteredRows = w580Tbl.assign((r) => ({
+  ma_c: r.px.mean().roll({ preceding: 2, following: 2, by: "sym", orderBy: ["ts", "id"] }),
+  ma_f: r.px.mean().roll({ preceding: 0, following: 3, by: "sym", orderBy: ["ts", "id"] }),
+  ma_t: r.px.mean().roll({ preceding: "1h", following: "30m", on: "ts", by: "sym" }),
+  ma_w: r.px.mean().roll(window({ preceding: 1, following: 1, by: "sym", orderBy: ["ts", "id"] })),
+}));
+assert<Equal<typeof w580CenteredRows.c.ma_c, Expr<TFloat, true>>>();
+assert<Equal<typeof w580CenteredRows.c.ma_t, Expr<TFloat, true>>>();
+
+// 2. Frame.sample()
+const w580Sampled = w580Tbl.sample(0.1, { offset: 0.2 });
+assert<Equal<typeof w580Sampled, typeof w580Tbl>>();
+const w580SampleRows = w580Tbl.sample(10000);
+assert<Equal<typeof w580SampleRows, typeof w580Tbl>>();
+
+// 3. quantiles(), topK(), windowFunnel()
+const w580Agg = w580Tbl.groupBy("sym").agg((r) => ({
+  qs: r.px.quantiles([0.5, 0.9, 0.99]),
+  qsa: r.px.quantiles([0.5], { approx: true }),
+  tk: r.venue.topK(3, { loadFactor: 5 }),
+  tkNull: r.ask.topK(2),
+  wf1: windowFunnel("1h", r.ts, r.flag, r.px.gt(0)),
+  wf2: windowFunnel({ window: 100, on: r.id, conditions: [r.flag, r.px.gt(0)], mode: "strict_once" }),
+  wf3: windowFunnel({ window: "1h", conditions: [r.flag] }),
+}));
+assert<Equal<typeof w580Agg.c.qs, Expr<TArray<TFloat, false>, false>>>();
+assert<Equal<typeof w580Agg.c.tk, Expr<TArray<TStr, false>, false>>>();
+assert<Equal<typeof w580Agg.c.tkNull, Expr<TArray<TFloat, false>, false>>>();
+assert<Equal<typeof w580Agg.c.wf1, Expr<TInt<8, false>, false>>>();
+assert<Equal<typeof w580Agg.c.wf2, Expr<TInt<8, false>, false>>>();
+
+// @ts-expect-error quantiles is numeric-only
+w580Tbl.c.sym.quantiles([0.5]);
+
+// 4. Frame.unpivot() static output schema + defaults
+const w580UnpivDefault = w580Tbl.unpivot({ columns: ["px", "bid"] });
+assert<Equal<typeof w580UnpivDefault.c.name, Expr<TStr, false>>>();
+assert<Equal<typeof w580UnpivDefault.c.value, Expr<TFloat, false>>>();
+assert<Equal<typeof w580UnpivDefault.c.sym, Expr<TStr, false>>>();
+// @ts-expect-error unpivoted column is removed from output schema
+w580UnpivDefault.c.px;
+
+const w580UnpivCustom = w580Tbl.unpivot({ columns: ["px", "ask"], nameAs: "field", valueAs: "val" });
+assert<Equal<typeof w580UnpivCustom.c.field, Expr<TStr, false>>>();
+assert<Equal<typeof w580UnpivCustom.c.val, Expr<TFloat, true>>>();
+// @ts-expect-error unknown column in unpivot columns rejected
+w580Tbl.unpivot({ columns: ["px", "nope"] });
+
+// 5. Grouped.withRollup() & Grouped.withCube() null-fill group keys statically
+const w580Rollup = w580Tbl.groupBy("sym", "venue").withRollup().agg((r) => ({ n: count(), total: r.px.sum() }));
+assert<Equal<typeof w580Rollup.c.sym, Expr<TStr, true>>>();
+assert<Equal<typeof w580Rollup.c.venue, Expr<TStr, true>>>();
+assert<Equal<typeof w580Rollup.c.n, Expr<TInt<64, false>, false>>>();
+assert<Equal<typeof w580Rollup.c.total, Expr<TFloat, false>>>();
+
+const w580CubeCount = w580Tbl.groupBy("sym", "venue").withCube().count("rows");
+assert<Equal<typeof w580CubeCount.c.sym, Expr<TStr, true>>>();
+assert<Equal<typeof w580CubeCount.c.venue, Expr<TStr, true>>>();
+assert<Equal<typeof w580CubeCount.c.rows, Expr<TInt<64, false>, false>>>();
+
+// 6. LocalFrame / LocalGrouped Wave 4 parity
+declare const w580LocalTbl: Table<typeof w580Tbl extends Frame<infer S> ? S : never>;
+const w580Local = toLocal(w580LocalTbl);
+const w580LocalSample = w580Local.sample(0.5, { offset: 0.25 });
+assert<Equal<typeof w580LocalSample, typeof w580Local>>();
+const w580LocalUnpiv = w580Local.unpivot({ columns: ["px", "ask"], nameAs: "metric", valueAs: "val" });
+assert<Equal<typeof w580LocalUnpiv.c.metric, Expr<TStr, false>>>();
+assert<Equal<typeof w580LocalUnpiv.c.val, Expr<TFloat, true>>>();
+const w580LocalRollup = w580Local.groupBy("sym", "venue").withRollup().agg((r) => ({ n: count() }));
+assert<Equal<typeof w580LocalRollup.c.sym, Expr<TStr, true>>>();
+const w580LocalCube = w580Local.groupBy("sym", "venue").withCube().count();
+assert<Equal<typeof w580LocalCube.c.venue, Expr<TStr, true>>>();
+
 export {
   syn3NoOverlay,
   syn3CallbackFreeSum,
@@ -4352,4 +4441,16 @@ export {
   dx578Safe2,
   f576Chained,
   f576Agg,
+  w580CenteredRows,
+  w580Sampled,
+  w580SampleRows,
+  w580Agg,
+  w580UnpivDefault,
+  w580UnpivCustom,
+  w580Rollup,
+  w580CubeCount,
+  w580LocalSample,
+  w580LocalUnpiv,
+  w580LocalRollup,
+  w580LocalCube,
 };
