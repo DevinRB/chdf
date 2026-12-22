@@ -686,7 +686,7 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
     const factory = getToLocal();
     if (!factory) {
       fail("E-CAPABILITY", "Table.toLocal() requires the core @chdf/chdf runtime (not available in compiler-free @chdf/chdf/sealed).", {
-        suggestion: 'Import "@chdf/chdf" to enable Table.toLocal().',
+        suggestion: 'Import "@chdf/chdf" (or call toLocal(table) directly in tree-shaken bundles) to enable Table.toLocal().',
       });
     }
     return options === undefined ? factory(this as unknown as Table<R>) : factory(this as unknown as Table<R>, options);

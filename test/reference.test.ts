@@ -368,6 +368,20 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "LocalFrame.ledger": "pure synchronous pre-execution Ledger inspection on LocalFrame (§8.3, L10, #572, decision 0183): test/local.test.ts holds it",
   "LocalFrame.toArrow": "in-memory local ArrowStream IPC encoder via Table.toArrow() (§5.7, #572, decision 0183): test/local.test.ts holds it",
   "law.in": "declarative membership law checked or proved via expect() (§8.3, #539, decision 0179): test/evidence.test.ts, test/engine.test.ts, and test/local.test.ts hold it",
+  connectFromEnv: "async runtime-neutral environment connection helper (§9.2, #575, decision 0186): test/transport.test.ts holds it",
+  "Frame.exists": "async existence terminal executing LIMIT 1 (§5.2, #575, decision 0186): test/terminals.test.ts holds it",
+  "Frame.count": "async row-count terminal returning exact bigint (§5.2, #575, decision 0186): test/terminals.test.ts holds it",
+  "LocalFrame.exists": "synchronous local existence terminal over a fetched Table (§5.7, #575, decision 0186): test/local.test.ts holds it",
+  "LocalFrame.count": "synchronous local row-count terminal over a fetched Table (§5.7, #575, decision 0186): test/local.test.ts holds it",
+  "Table.isEmpty": "result table emptiness property, not a part of a plan (#575, decision 0186): test/terminals.test.ts holds it",
+  "Table.at": "result table index accessor supporting negative indices (#575, decision 0186): test/terminals.test.ts holds it",
+  "Table.first": "result table first-row accessor (#575, decision 0186): test/terminals.test.ts holds it",
+  "Table.last": "result table last-row accessor (#575, decision 0186): test/terminals.test.ts holds it",
+  "Table.one": "result table single-row accessor enforcing count === 1 with E-LAW (#575, decision 0186): test/terminals.test.ts holds it",
+  "Table.maybeOne": "result table optional-row accessor enforcing count <= 1 with E-LAW (#575, decision 0186): test/terminals.test.ts holds it",
+  "Table.map": "result table row projection helper (#575, decision 0186): test/terminals.test.ts holds it",
+  "Table.filter": "result table row filter helper (#575, decision 0186): test/terminals.test.ts holds it",
+  "Table.toLocal": "result table bridge into LocalFrame via registered toLocal hook (#575, decision 0186): test/terminals.test.ts, test/local.test.ts, and test/sealed.test.ts hold it",
 };
 
 /**
