@@ -3923,6 +3923,302 @@ test("§12.2, L8, L9, L10 [fixture]: SealedClient.cache stats/invalidate/clear, 
   assert.equal(attemptInMode, 1, "SealedClient.stream() must not retry after mid-body chunk error");
 });
 
+test("L10 [fixture]: (decision 0185, #579) SealedClient.one/maybeOne/scalar, SealOutput.endpoints, and unified FixedDurationInput timeouts", async () => {
+  const orders = tableRef("shop", "orders", {
+    id: t.UInt32,
+    side: t.Enum("buy", "sell"),
+    qty: t.Float64,
+  });
+  const byId = orders.filter((r) => r.id.eq(param("id"))).select("id", "qty").cached("1m");
+  const totalCount = orders.agg(() => ({ total: count() })).cached("1m");
+
+  // 1. SealOutput.endpoints exposed on single-target and multi-target endpoints builds, omitted otherwise
+  const singleEp = seal({ byId, totalCount }, { target: "endpoints" });
+  assert.ok(Array.isArray(singleEp.endpoints));
+  assert.ok(Object.isFrozen(singleEp.endpoints));
+  assert.deepEqual(singleEp.endpoints, JSON.parse(singleEp.serverArtifact));
+  assert.equal(singleEp.endpoints.length, 2);
+
+  const multiEp = seal({ byId, totalCount }, { targets: ["handlers", "endpoints"] });
+  assert.ok(Array.isArray(multiEp.endpoints));
+  assert.deepEqual(multiEp.endpoints, multiEp.outputs?.endpoints?.endpoints);
+  assert.deepEqual(multiEp.endpoints, JSON.parse(multiEp.outputs!.endpoints!.serverArtifact));
+
+  const handlersOnly = seal({ byId }, { target: "handlers" });
+  assert.equal(handlersOnly.endpoints, undefined);
+
+  // sealed.endpoints directly accepted by createSealedHandler() and signManifest() without JSON.parse
+  const endpoints = singleEp.endpoints!;
+  const epSig = signManifest(endpoints, { key: "ep-secret" });
+  const handler = createSealedHandler(endpoints, {
+    url: "https://ch.invalid",
+    timeout: "5s",
+    headerTimeout: "2s",
+    idleTimeout: "3s",
+    signature: epSig,
+    verifyKey: "ep-secret",
+    fetch: (async () =>
+      new Response(
+        fromRows([{ id: 7, qty: 12.5 }], { columns: { id: t.UInt32, qty: t.Float64 } }).toArrow() as BodyInit,
+        { status: 200, headers: { "x-clickhouse-format": "ArrowStream" } },
+      )) as typeof globalThis.fetch,
+  });
+  const byIdRoute = endpoints.find((e) => e.alias === "byId")!.route;
+  const gwRes = await handler(new Request(`https://gw.example${byIdRoute}?id=7`, { method: "GET" }));
+  assert.equal(gwRes.status, 200);
+
+  // 2. Unified FixedDurationInput timeouts and conflict refusals across client, transport, and handler
+  const epTransport = createEndpointTransport({
+    manifest: singleEp.manifest,
+    url: "https://gw.example",
+    timeout: "10s",
+    headerTimeout: "3s",
+    idleTimeout: "5s",
+  });
+  assert.equal(typeof epTransport.execute, "function");
+
+  assert.equal(
+    refusal(() =>
+      createEndpointTransport({
+        manifest: singleEp.manifest,
+        url: "https://gw.example",
+        idleTimeout: "5s",
+        idleTimeoutMs: 5000,
+      }),
+    ).code,
+    "E-TYPE",
+  );
+  assert.equal(
+    refusal(() =>
+      createSealedClient(singleEp.manifest, {
+        url: "https://gw.example",
+        idleTimeout: "5s",
+        idleTimeoutMs: 5000,
+      }),
+    ).code,
+    "E-TYPE",
+  );
+  assert.equal(
+    refusal(() =>
+      createSealedHandler(endpoints, {
+        url: "https://ch.invalid",
+        timeout: "5s",
+        timeoutMs: 5000,
+      }),
+    ).code,
+    "E-TYPE",
+  );
+  assert.equal(
+    refusal(() =>
+      createSealedHandler(endpoints, {
+        url: "https://ch.invalid",
+        headerTimeout: "2s",
+        headerTimeoutMs: 2000,
+      }),
+    ).code,
+    "E-TYPE",
+  );
+  assert.equal(
+    refusal(() =>
+      createSealedHandler(endpoints, {
+        url: "https://ch.invalid",
+        idleTimeout: "2s",
+        idleTimeoutMs: 2000,
+      }),
+    ).code,
+    "E-TYPE",
+  );
+  // Invalid duration string fails synchronously with E-TYPE
+  assert.equal(
+    refusal(() =>
+      createSealedHandler(endpoints, {
+        url: "https://ch.invalid",
+        timeout: "not-a-duration" as never,
+      }),
+    ).code,
+    "E-TYPE",
+  );
+  // Deprecated *Ms aliases still work cleanly for backward compatibility
+  const legacyHandler = createSealedHandler(endpoints, {
+    url: "https://ch.invalid",
+    timeoutMs: 5000,
+    headerTimeoutMs: 2000,
+    idleTimeoutMs: 3000,
+  });
+  assert.equal(typeof legacyHandler, "function");
+
+  // 3. SealedClient.one(), .maybeOne(), and .scalar() semantics + caching + early manifest validation
+  const encodeRows = (rows: readonly Record<string, unknown>[], cols: Record<string, unknown>): Uint8Array =>
+    fromRows(rows, { columns: cols as never }).toArrow();
+
+  let rowMode: "zero" | "one" | "two" = "one";
+  let fetchCount = 0;
+  const client = createSealedClient(singleEp.manifest, {
+    url: "https://gw.example",
+    timeout: "10s",
+    headerTimeout: "3s",
+    idleTimeout: "5s",
+    cache: { maxBytes: 1024 * 1024 },
+    fetch: (async (input) => {
+      fetchCount++;
+      const urlStr = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const isTotal = urlStr.includes(endpoints.find((e) => e.alias === "totalCount")!.route);
+      const bytes = isTotal
+        ? rowMode === "zero"
+          ? encodeRows([], { total: t.UInt64 })
+          : rowMode === "one"
+            ? encodeRows([{ total: 42n }], { total: t.UInt64 })
+            : encodeRows([{ total: 42n }, { total: 43n }], { total: t.UInt64 })
+        : rowMode === "zero"
+          ? encodeRows([], { id: t.UInt32, qty: t.Float64 })
+          : rowMode === "one"
+            ? encodeRows([{ id: 7, qty: 12.5 }], { id: t.UInt32, qty: t.Float64 })
+            : encodeRows(
+                [
+                  { id: 7, qty: 12.5 },
+                  { id: 8, qty: 9.0 },
+                ],
+                { id: t.UInt32, qty: t.Float64 },
+              );
+      return new Response(bytes as BodyInit, {
+        status: 200,
+        headers: { "content-type": "application/vnd.apache.arrow.stream", "x-clickhouse-format": "ArrowStream" },
+      });
+    }) as typeof globalThis.fetch,
+  });
+
+  // Single-row happy path + cache reuse across .one(), .maybeOne(), and .scalar()
+  rowMode = "one";
+  const r1 = await client.one("byId", { id: 7 });
+  assert.deepEqual({ ...r1 }, { id: 7, qty: 12.5 });
+  assert.equal(fetchCount, 1);
+
+  const r1Maybe = await client.maybeOne("byId", { id: 7 });
+  assert.deepEqual(r1Maybe ? { ...r1Maybe } : undefined, { id: 7, qty: 12.5 });
+  assert.equal(fetchCount, 1, "maybeOne() must reuse cached result from one()");
+
+  const qtyVal = await client.scalar("byId", { id: 7 }, { column: "qty" });
+  assert.equal(qtyVal, 12.5);
+  assert.equal(fetchCount, 1, "scalar() must reuse cached result");
+
+  const totVal = await client.scalar("totalCount");
+  assert.equal(totVal, 42n);
+  assert.equal(fetchCount, 2);
+
+  // Manifest-level column errors reject BEFORE making a network call
+  const callsBeforeErr = fetchCount;
+  assert.equal((await refusalAsync(() => client.scalar("byId", { id: 99 }))).code, "E-TYPE");
+  assert.equal((await refusalAsync(() => client.scalar("byId", { id: 99 }, { column: "missing" }))).code, "E-NAME");
+  assert.equal(fetchCount, callsBeforeErr, "invalid scalar column must fail before fetching");
+
+  // 0 rows: one() -> E-LAW, maybeOne() -> undefined, scalar() -> null, scalar(strict) -> E-LAW
+  rowMode = "zero";
+  client.cache.clear();
+  assert.equal((await refusalAsync(() => client.one("byId", { id: 7 }))).code, "E-LAW");
+  assert.equal(await client.maybeOne("byId", { id: 7 }), undefined);
+  assert.equal(await client.scalar("totalCount"), null);
+  assert.equal((await refusalAsync(() => client.scalar("totalCount", undefined, { strict: true }))).code, "E-LAW");
+
+  // 2 rows: one() -> E-LAW, maybeOne() -> E-LAW, scalar() -> first row, scalar(strict) -> E-LAW
+  rowMode = "two";
+  client.cache.clear();
+  assert.equal((await refusalAsync(() => client.one("byId", { id: 7 }))).code, "E-LAW");
+  assert.equal((await refusalAsync(() => client.maybeOne("byId", { id: 7 }))).code, "E-LAW");
+  assert.equal(await client.scalar("totalCount"), 42n);
+  assert.equal((await refusalAsync(() => client.scalar("totalCount", undefined, { strict: true }))).code, "E-LAW");
+});
+
+test("L10 [fixture]: (decision 0185, #579) sealedTypesOf() + SealedClient.one/maybeOne/scalar compile under exactOptionalPropertyTypes on TS 5.0 and TS 7.0", async () => {
+  const orders = tableRef("shop", "orders", {
+    side: t.Enum("buy", "sell"),
+    qty: t.Float64,
+    price: t.Float64,
+  });
+  const bySide = orders
+    .filter((r) => [r.side.eq(param("side")), r.qty.ge(param.optional("minQty"))])
+    .select("side", "qty", "price");
+  const totalCount = orders.agg(() => ({ total: count() }));
+  const sealed = seal({ bySide, totalCount }, { target: "endpoints" });
+  const dts = sealedTypesOf(sealed.manifest, "MySealed", join(process.cwd(), "spec/contracts.ts"));
+
+  const tmp = mkdtempSync(join(tmpdir(), "chdf-sealed-exactopt-"));
+  try {
+    writeFileSync(join(tmp, "package.json"), JSON.stringify({ type: "module" }), "utf8");
+    writeFileSync(join(tmp, "queries.d.ts"), dts, "utf8");
+    writeFileSync(
+      join(tmp, "check.ts"),
+      `import type { createSealedClient } from ${JSON.stringify(join(process.cwd(), "spec/contracts.ts"))};
+import type { MySealed } from "./queries.d.ts";
+
+declare const makeClient: typeof createSealedClient;
+const client = makeClient<MySealed>(
+  null as never,
+  { url: "/api/chdf", timeout: "10s", headerTimeout: "3s", idleTimeout: "5s" },
+);
+
+// Passing explicitly-typed T | undefined optional param works under exactOptionalPropertyTypes: true
+const maybeMinQty: number | undefined = undefined;
+const pRun = client.run("bySide", { side: "buy", minQty: maybeMinQty });
+const pOne = client.one("bySide", { side: "buy", minQty: maybeMinQty });
+const pMaybe = client.maybeOne("bySide", { side: "sell" });
+const pScalarCol = client.scalar("bySide", { side: "buy" }, { column: "qty" });
+const pScalarColStrict = client.scalar("bySide", { side: "buy" }, { column: "price", strict: true });
+const pScalarSingle = client.scalar("totalCount");
+const pScalarSingleStrict = client.scalar("totalCount", undefined, { strict: true });
+
+async function checkTypes() {
+  const row: { readonly side: "buy" | "sell"; readonly qty: number; readonly price: number } = await pOne;
+  const maybeRow: { readonly side: "buy" | "sell"; readonly qty: number; readonly price: number } | undefined = await pMaybe;
+  const qty: number | null = await pScalarCol;
+  const priceStrict: number | null = await pScalarColStrict;
+  const total: bigint | null = await pScalarSingle;
+  const totalStrict: bigint | null = await pScalarSingleStrict;
+  return [row, maybeRow, qty, priceStrict, total, totalStrict, pRun];
+}
+
+// @ts-expect-error unknown column name rejected statically in scalar()
+client.scalar("bySide", { side: "buy" }, { column: "nope" });
+// @ts-expect-error missing required param rejected statically in one()
+client.one("bySide", { minQty: 5 });
+// @ts-expect-error unknown param rejected statically in maybeOne()
+client.maybeOne("totalCount", { extra: 1 });
+
+void checkTypes;
+`,
+      "utf8",
+    );
+    writeFileSync(
+      join(tmp, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          target: "es2022",
+          module: "nodenext",
+          moduleResolution: "nodenext",
+          lib: ["es2022", "dom"],
+          strict: true,
+          exactOptionalPropertyTypes: true,
+          noEmit: true,
+          skipLibCheck: true,
+          allowImportingTsExtensions: true,
+          noUnusedLocals: true,
+        },
+        files: ["check.ts", "queries.d.ts"],
+      }),
+      "utf8",
+    );
+    const { execFileSync } = await import("node:child_process");
+    for (const tscBin of [
+      join(process.cwd(), "node_modules/typescript/bin/tsc"),
+      join(process.cwd(), "node_modules/ts-floor/bin/tsc"),
+    ]) {
+      execFileSync(process.execPath, [tscBin, "-p", join(tmp, "tsconfig.json")], { stdio: "pipe" });
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+
 
 
 

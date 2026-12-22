@@ -731,17 +731,37 @@ type SampleSealedManifest = {
 const typedClient = createSealedClient<SampleSealedManifest>(manifest, {
   url: "https://gw.example.com",
   method: "auto",
+  idleTimeout: "15s",
+  headerTimeout: "3s",
+  timeout: "10s",
   publicKey: "BASE64PUBKEY",
   signature: hmacSig,
 });
 const typedRun = typedClient.run("bySymbol", { side: "buy" });
 assert<Equal<typeof typedRun, Promise<Table<{ readonly symbol: ColType<TStr, false>; readonly qty: ColType<TInt<64, true>, true> }>>>>();
+const typedOne = typedClient.one("bySymbol", { side: "buy", minVol: undefined });
+assert<Equal<typeof typedOne, Promise<{ readonly symbol: string; readonly qty: bigint | null }>>>();
+const typedMaybeOne = typedClient.maybeOne("totals");
+assert<Equal<typeof typedMaybeOne, Promise<{ readonly n: bigint } | undefined>>>();
+const typedScalarSingle = typedClient.scalar("totals");
+assert<Equal<typeof typedScalarSingle, Promise<bigint | null>>>();
+const typedScalarCol = typedClient.scalar("bySymbol", { side: "sell" }, { column: "symbol", strict: true });
+assert<Equal<typeof typedScalarCol, Promise<string | null>>>();
+const typedScalarNullable = typedClient.scalar("bySymbol", { side: "sell" }, { column: "qty" });
+assert<Equal<typeof typedScalarNullable, Promise<bigint | null>>>();
+const typedHandlerUnifiedTimeouts = createSealedHandler(mvSeal.endpoints ?? [], {
+  url: "https://ch.internal.invalid",
+  timeout: "10s",
+  headerTimeout: "3s",
+  idleTimeout: "15s",
+});
+assert<Equal<typeof mvSeal.endpoints, readonly import("./contracts").EndpointSpec[] | undefined>>();
 const typedStream = typedClient.stream("totals");
 assert<Equal<typeof typedStream, AsyncIterable<Table<{ readonly n: ColType<TInt<64, false>, false> }>>>>();
 const typedOpts = typedClient.options("bySymbol", "side", { search: "b" });
 assert<Equal<typeof typedOpts, Promise<Table<{ readonly value: ColType<TStr, false> }>>>>();
 const typedOptsNoParams = typedClient.options("bySymbol", "side");
-void [payloadStr, syncVerified, verifiedWithSig, sealedClientFromLegacy, asyncSig, asyncOk, mvOut, mvSeal, mvFromMulti, generatedDts, corsHandler, typedRun, typedStream, typedOpts, typedOptsNoParams];
+void [payloadStr, syncVerified, verifiedWithSig, sealedClientFromLegacy, asyncSig, asyncOk, mvOut, mvSeal, mvFromMulti, generatedDts, corsHandler, typedRun, typedOne, typedMaybeOne, typedScalarSingle, typedScalarCol, typedScalarNullable, typedHandlerUnifiedTimeouts, typedStream, typedOpts, typedOptsNoParams];
 
 // @ts-expect-error wrong sealed query alias on typed SealedClient
 typedClient.run("missingAlias", {});
@@ -751,6 +771,12 @@ typedClient.run("bySymbol", { minVol: 10 });
 
 // @ts-expect-error required params cannot be omitted on typed SealedClient.run
 typedClient.run("bySymbol");
+
+// @ts-expect-error required params cannot be omitted on typed SealedClient.one
+typedClient.one("bySymbol");
+
+// @ts-expect-error unknown column name on typed SealedClient.scalar
+typedClient.scalar("bySymbol", { side: "buy" }, { column: "nope" });
 
 // @ts-expect-error invalid Enum literal on typed SealedClient.stream
 typedClient.stream("bySymbol", { side: "hold" });

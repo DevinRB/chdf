@@ -31,6 +31,8 @@ TS2339  a plan has no hash to trust
 TS2769  wrong sealed query alias on typed SealedClient
 TS2769  missing required parameter `side` on typed SealedClient.run
 TS2345  required params cannot be omitted on typed SealedClient.run
+TS2345  required params cannot be omitted on typed SealedClient.one
+TS2769  unknown column name on typed SealedClient.scalar
 TS2769  invalid Enum literal on typed SealedClient.stream
 TS2345  unknown parameter name on typed SealedClient.options
 TS2345  query without declared options rejected by typed SealedClient.options

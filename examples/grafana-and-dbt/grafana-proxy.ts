@@ -42,7 +42,7 @@ export function createGrafanaJsonRoute(config: GrafanaAdapterConfig) {
       tenant_id: "resolved-server-side",
       fromTs: body.fromTs,
       toTs: body.toTs,
-      ...(body.country ? { country: body.country } : {}),
+      country: body.country || undefined,
     });
 
     return Response.json({

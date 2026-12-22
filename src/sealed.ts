@@ -18,6 +18,7 @@ import type {
   EndpointSpecInput,
   EndpointTransportOptions,
   ExecOptions,
+  FixedDurationInput,
   LegacyEndpointSpec,
   LegacySealManifest,
   ManifestSignature,
@@ -1317,7 +1318,7 @@ function responseCodecOf(res: Response, fallback: Codec): Codec {
 /** Create a compiler-free `Transport` (`kind: "endpoint"`) that executes only manifest-approved `SealedCall`s (§12.2). */
 export const createEndpointTransport: (options: EndpointTransportOptions) => Transport = /* @__PURE__ */ takes(
   "createEndpointTransport",
-  "1 manifest url auth fetch idleTimeoutMs headerTimeout timeout retry headers waitEndOfQuery arrow signature verifyKey publicKey keyId paramsInBody method",
+  "1 manifest url auth fetch idleTimeout idleTimeoutMs headerTimeout timeout retry headers waitEndOfQuery arrow signature verifyKey publicKey keyId paramsInBody method",
   (options: EndpointTransportOptions): Transport => {
     const sigPrep = prepareRuntimeSigVerifier(options.manifest, options, "createEndpointTransport()");
     const manifest = sigPrep.hmacOptions
@@ -1338,10 +1339,18 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
     if (reqMethod === "GET" && paramsInBody) {
       fail("E-TYPE", 'createEndpointTransport({ method: "GET" }) cannot be combined with { paramsInBody: true }.');
     }
-    if (options.idleTimeoutMs !== undefined && (typeof options.idleTimeoutMs !== "number" || !Number.isFinite(options.idleTimeoutMs) || options.idleTimeoutMs < 0)) {
-      fail("E-TYPE", `idleTimeoutMs must be a non-negative finite number, got ${String(options.idleTimeoutMs)}.`);
+    if (options.idleTimeout !== undefined && options.idleTimeoutMs !== undefined) {
+      fail("E-TYPE", "createEndpointTransport() cannot specify both idleTimeout and deprecated idleTimeoutMs.");
     }
-    const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    let idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS;
+    if (options.idleTimeout !== undefined) {
+      idleTimeoutMs = parseOptionalTimeoutMs(options.idleTimeout)!;
+    } else if (options.idleTimeoutMs !== undefined) {
+      if (typeof options.idleTimeoutMs !== "number" || !Number.isFinite(options.idleTimeoutMs) || options.idleTimeoutMs < 0) {
+        fail("E-TYPE", `idleTimeoutMs must be a non-negative finite number, got ${String(options.idleTimeoutMs)}.`);
+      }
+      idleTimeoutMs = options.idleTimeoutMs;
+    }
     const defaultHeaderTimeoutMs = parseOptionalTimeoutMs(options.headerTimeout);
     const defaultTotalTimeoutMs = parseOptionalTimeoutMs(options.timeout);
     const retryOpts = validateRetryOptions(options.retry);
@@ -1863,7 +1872,7 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
   options: SealedClientOptions,
 ) => SealedClient<M> = /* @__PURE__ */ takes(
   "createSealedClient",
-  "2 transport url auth fetch idleTimeoutMs headerTimeout timeout retry headers waitEndOfQuery arrow cache signature verifyKey publicKey keyId paramsInBody method",
+  "2 transport url auth fetch idleTimeout idleTimeoutMs headerTimeout timeout retry headers waitEndOfQuery arrow cache signature verifyKey publicKey keyId paramsInBody method",
   <M extends SealedQueriesMap = DynamicSealedQueries>(
     rawManifest: SealManifestInput,
     options: SealedClientOptions,
@@ -1877,6 +1886,9 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
     if (options.method === "GET" && options.paramsInBody === true) {
       fail("E-TYPE", 'createSealedClient({ method: "GET" }) cannot be combined with { paramsInBody: true }.');
     }
+    if (options.idleTimeout !== undefined && options.idleTimeoutMs !== undefined) {
+      fail("E-TYPE", "createSealedClient() cannot specify both idleTimeout and deprecated idleTimeoutMs.");
+    }
     const cacheCfg = resolveCacheConfig(options.cache);
     const allowArrow = options.arrow !== false;
     const transport =
@@ -1887,6 +1899,7 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
             url: options.url,
             ...(options.auth !== undefined ? { auth: options.auth } : {}),
             ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
+            ...(options.idleTimeout !== undefined ? { idleTimeout: options.idleTimeout } : {}),
             ...(options.idleTimeoutMs !== undefined ? { idleTimeoutMs: options.idleTimeoutMs } : {}),
             ...(options.headerTimeout !== undefined ? { headerTimeout: options.headerTimeout } : {}),
             ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
@@ -2145,6 +2158,76 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
         execSealed(resolve(aliasOrHash), params, execOptions),
     );
 
+    const one = takes(
+      "one",
+      `3 ${EXEC_OPTS}`,
+      async (
+        aliasOrHash: string,
+        params?: Readonly<Record<string, BindValue>>,
+        execOptions?: ExecOptions,
+      ): Promise<Readonly<Record<string, unknown>>> => {
+        const table = await execSealed(resolve(aliasOrHash), params, execOptions);
+        if (table.numRows === 0) fail("E-LAW", "one() expected exactly 1 row, got 0 rows.");
+        if (table.numRows > 1) fail("E-LAW", "one() expected 1 row, got multiple rows.");
+        return table.toObjects()[0]!;
+      },
+    );
+
+    const maybeOne = takes(
+      "maybeOne",
+      `3 ${EXEC_OPTS}`,
+      async (
+        aliasOrHash: string,
+        params?: Readonly<Record<string, BindValue>>,
+        execOptions?: ExecOptions,
+      ): Promise<Readonly<Record<string, unknown>> | undefined> => {
+        const table = await execSealed(resolve(aliasOrHash), params, execOptions);
+        if (table.numRows === 0) return undefined;
+        if (table.numRows > 1) fail("E-LAW", "maybeOne() expected at most 1 row, got multiple rows.");
+        return table.toObjects()[0]!;
+      },
+    );
+
+    const scalar = takes(
+      "scalar",
+      `3 ${EXEC_OPTS} column strict`,
+      async (
+        aliasOrHash: string,
+        params?: Readonly<Record<string, BindValue>>,
+        execOptions?: ExecOptions & { readonly column?: string; readonly strict?: boolean },
+      ): Promise<unknown> => {
+        const entry = resolve(aliasOrHash);
+        const column = execOptions?.column;
+        if (column !== undefined && typeof column !== "string") {
+          fail("E-TYPE", `scalar() column option must be a string, not ${typeof column}.`);
+        }
+        const strictMode = execOptions?.strict;
+        if (strictMode !== undefined && typeof strictMode !== "boolean") {
+          fail("E-TYPE", `scalar() strict option must be a boolean, not ${typeof strictMode}.`);
+        }
+        if (entry.columns.length > 0) {
+          if (column === undefined && entry.columns.length !== 1) {
+            fail("E-TYPE", `scalar() requires a single-column query or an explicit column name (query ${JSON.stringify(entry.alias)} has ${entry.columns.length} columns).`);
+          }
+          if (column !== undefined && !entry.columns.some((c) => c.name === column)) {
+            fail("E-NAME", `Sealed query ${JSON.stringify(entry.alias)} has no column ${JSON.stringify(column)}.`, {
+              suggestion: `Available columns: ${entry.columns.map((c) => c.name).join(", ")}.`,
+            });
+          }
+        }
+        const table = await execSealed(entry, params, execOptions);
+        if (column === undefined && table.columns.length !== 1) {
+          fail("E-TYPE", `scalar() requires a single-column result or an explicit column name (result has ${table.columns.length} columns).`);
+        }
+        const target = column !== undefined ? table.col(column as never) : table.col(table.columns[0]!.name as never);
+        if (strictMode) {
+          if (table.numRows === 0) fail("E-LAW", "scalar({ strict: true }) expected exactly 1 row, got 0 rows.");
+          if (table.numRows > 1) fail("E-LAW", "scalar({ strict: true }) expected 1 row, got multiple rows.");
+        }
+        return table.numRows === 0 ? null : target.get(0);
+      },
+    );
+
     const stream = takes(
       "stream",
       `3 ${EXEC_OPTS}`,
@@ -2283,7 +2366,7 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
       },
     );
 
-    return Object.freeze({ manifest, queries, call, run, stream, options: optionsQuery, cache: cacheHandle }) as unknown as SealedClient<M>;
+    return Object.freeze({ manifest, queries, call, run, one, maybeOne, scalar, stream, options: optionsQuery, cache: cacheHandle }) as unknown as SealedClient<M>;
   },
 );
 
@@ -2718,7 +2801,7 @@ export const createSealedHandler: (
   options: SealedHandlerOptions,
 ) => (request: Request) => Promise<Response> = /* @__PURE__ */ takes(
   "createSealedHandler",
-  "2 url auth basePath fetch headers waitEndOfQuery arrow authorize maxBodyBytes exposeUpstreamErrors signature verifyKey publicKey keyId timeoutMs headerTimeoutMs idleTimeoutMs logComment onRequest onResponse onError readonlyProfile cors cacheableGet",
+  "2 url auth basePath fetch headers waitEndOfQuery arrow authorize maxBodyBytes exposeUpstreamErrors signature verifyKey publicKey keyId timeout headerTimeout idleTimeout timeoutMs headerTimeoutMs idleTimeoutMs logComment onRequest onResponse onError readonlyProfile cors cacheableGet",
   (endpoints: readonly EndpointSpecInput[] | string, options: SealedHandlerOptions): ((request: Request) => Promise<Response>) => {
     const rawSpecs = parseEndpointSpecsRaw(endpoints);
     const sigPrep = prepareRuntimeSigVerifier(rawSpecs, options, "createSealedHandler()");
@@ -2765,9 +2848,21 @@ export const createSealedHandler: (
       }
       return val;
     };
-    const timeoutMs = checkPosMs(options.timeoutMs, "timeoutMs");
-    const headerTimeoutMs = checkPosMs(options.headerTimeoutMs, "headerTimeoutMs");
-    const idleTimeoutMs = checkPosMs(options.idleTimeoutMs, "idleTimeoutMs");
+    const resolveHandlerTimeout = (
+      dur: FixedDurationInput | undefined,
+      ms: number | undefined,
+      name: string,
+      msName: string,
+    ): number | undefined => {
+      if (dur !== undefined && ms !== undefined) {
+        fail("E-TYPE", `createSealedHandler() cannot specify both ${name} and deprecated ${msName}.`);
+      }
+      if (dur !== undefined) return parseOptionalTimeoutMs(dur);
+      return checkPosMs(ms, msName);
+    };
+    const timeoutMs = resolveHandlerTimeout(options.timeout, options.timeoutMs, "timeout", "timeoutMs");
+    const headerTimeoutMs = resolveHandlerTimeout(options.headerTimeout, options.headerTimeoutMs, "headerTimeout", "headerTimeoutMs");
+    const idleTimeoutMs = resolveHandlerTimeout(options.idleTimeout, options.idleTimeoutMs, "idleTimeout", "idleTimeoutMs");
     if (options.logComment !== undefined && typeof options.logComment !== "string" && typeof options.logComment !== "function") {
       fail("E-TYPE", "createSealedHandler({ logComment }) must be a string or function.");
     }

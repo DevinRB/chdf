@@ -30,6 +30,6 @@ export async function fetchDailyRevenue(req: DailyRevenueRequest): ReturnType<Se
     tenant_id: req.tenantId,
     fromTs: req.fromTs,
     toTs: req.toTs,
-    ...(req.country !== undefined ? { country: req.country } : {}),
+    country: req.country,
   });
 }

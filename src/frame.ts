@@ -1859,6 +1859,8 @@ export function sourceFrame(node: PlanNode, cols: readonly Col[], bindings: Read
   let sources: Map<string, readonly Col[]>;
   if (node.kind === "rawQuery" && frozenCols.length > 0) {
     sources = new Map<string, readonly Col[]>([[rawQuerySourceKey(node.parts), frozenCols]]);
+  } else if (node.kind === "scan" && frozenCols.length > 0) {
+    sources = new Map<string, readonly Col[]>([[sourceKey(node.database, node.table), frozenCols]]);
   } else if (node.kind === "view" && catSources) {
     const vk = sourceKey(node.database, node.name);
     const viewCols = catSources.get(vk);

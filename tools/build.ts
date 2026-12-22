@@ -590,11 +590,22 @@ export default init;
   ConnectOptions,
   Connection,
   DynamicCatalog,
+  DynamicSchema,
   ExecOptions,
+  Frame,
   RoleOverlay,
+  Schema,
+  SchemaOfSpec,
+  SchemaSpec,
   TableName,
   Transport,
 } from "./contracts.js";
+import type {
+  FileSourceOptions,
+  S3SourceOptions,
+  S3VirtualColumnsSpec,
+  SqliteSourceOptions,
+} from "./sources.js";
 
 export interface ChdbSessionLike {
   query(sql: string, format?: string): string;
@@ -647,6 +658,16 @@ export type LocalConnection<C extends CatalogTypes = DynamicCatalog> = {
     options?: ExecOptions & { readonly columns?: readonly string[] },
   ): Promise<LocalConnection<C>>;
   exec(statement: string, params?: Readonly<Record<string, unknown>>): Promise<void>;
+  file<S extends Schema = DynamicSchema>(path: string, options?: FileSourceOptions<undefined>): Promise<Frame<S>>;
+  file<Spec extends SchemaSpec>(path: string, options: FileSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  s3<S extends Schema = DynamicSchema>(options: S3SourceOptions<undefined>): Promise<Frame<S>>;
+  s3<Spec extends SchemaSpec>(options: S3SourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  s3<Spec extends SchemaSpec>(options: S3SourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
+  s3<S extends Schema = DynamicSchema>(url: string, options?: Omit<S3SourceOptions<undefined>, "url">): Promise<Frame<S>>;
+  s3<Spec extends SchemaSpec>(url: string, options: Omit<S3SourceOptions<Spec>, "url"> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  s3<Spec extends SchemaSpec>(url: string, options: Omit<S3SourceOptions<Spec>, "url"> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
+  sqlite<S extends Schema = DynamicSchema>(path: string, table: string, options?: SqliteSourceOptions<undefined>): Promise<Frame<S>>;
+  sqlite<Spec extends SchemaSpec>(path: string, table: string, options: SqliteSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
 } & Connection<C>;
 
 export declare function createChdbTransport(options?: ChdbTransportOptions): ChdbTransport;
@@ -753,11 +774,10 @@ export interface R2SourceOptions<Spec extends SchemaSpec | undefined = undefined
   readonly jurisdiction?: R2Jurisdiction;
 }
 
-export interface S3TablesOptions<Spec extends SchemaSpec | undefined = undefined> {
+export interface S3TablesOptions<Spec extends SchemaSpec | undefined = undefined> extends OpenSourceOptions<Spec> {
   readonly database: string;
   readonly namespace: string;
   readonly table: string;
-  readonly columns?: Spec;
   readonly enableTableNamespaces?: boolean;
 }
 
@@ -812,6 +832,7 @@ export declare function redactSourceSql(sqlText: string, secrets?: readonly (str
 export declare function fileExpr(path: string, options?: FileSourceOptions<SchemaSpec | undefined>): SourceDescriptor;
 export declare function urlExpr(url: string, options?: UrlSourceOptions<SchemaSpec | undefined>): SourceDescriptor;
 export declare function s3Expr(options: S3SourceOptions<SchemaSpec | undefined>): SourceDescriptor;
+export declare function s3Expr(url: string, options?: Omit<S3SourceOptions<SchemaSpec | undefined>, "url">): SourceDescriptor;
 export declare function r2Expr(options: R2SourceOptions<SchemaSpec | undefined>): SourceDescriptor;
 export declare function sqliteExpr(path: string, table: string): SourceDescriptor;
 export declare function postgresExpr(options: PostgresSourceOptions<SchemaSpec | undefined>): SourceDescriptor;
@@ -832,9 +853,13 @@ export declare function openSource<S extends Schema = DynamicSchema>(conn: AnyCo
 export declare function openSource<Spec extends SchemaSpec>(conn: AnyConnection, source: SourceDescriptor, options: OpenSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
 export declare function openSource<Spec extends SchemaSpec>(conn: AnyConnection, source: SourceDescriptor, options: OpenSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
 
+export declare function file<S extends Schema = DynamicSchema>(path: string, options?: FileSourceOptions<undefined>): Frame<S>;
+export declare function file<Spec extends SchemaSpec>(path: string, options: FileSourceOptions<Spec> & { readonly columns: Spec }): Frame<SchemaOfSpec<Spec>>;
 export declare function file<S extends Schema = DynamicSchema>(conn: AnyConnection, path: string, options?: FileSourceOptions<undefined>): Promise<Frame<S>>;
 export declare function file<Spec extends SchemaSpec>(conn: AnyConnection, path: string, options: FileSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
 
+export declare function url<S extends Schema = DynamicSchema>(targetUrl: string, options?: UrlSourceOptions<undefined>): Frame<S>;
+export declare function url<Spec extends SchemaSpec>(targetUrl: string, options: UrlSourceOptions<Spec> & { readonly columns: Spec }): Frame<SchemaOfSpec<Spec>>;
 export declare function url<S extends Schema = DynamicSchema>(conn: AnyConnection, targetUrl: string, options?: UrlSourceOptions<undefined>): Promise<Frame<S>>;
 export declare function url<Spec extends SchemaSpec>(conn: AnyConnection, targetUrl: string, options: UrlSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
 
@@ -842,9 +867,16 @@ export declare function s3<S extends Schema = DynamicSchema>(options: S3SourceOp
 export declare function s3<Spec extends SchemaSpec>(options: S3SourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Frame<SchemaOfSpec<Spec>>;
 export declare function s3<Spec extends SchemaSpec>(options: S3SourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>;
 export declare function s3(options: S3SourceOptions<undefined> & { readonly includeVirtualColumns: true }): Frame<SchemaOfSpec<S3VirtualColumnsSpec>>;
+export declare function s3<S extends Schema = DynamicSchema>(url: string, options?: Omit<S3SourceOptions<undefined>, "url"> & { readonly includeVirtualColumns?: false }): Frame<S>;
+export declare function s3<Spec extends SchemaSpec>(url: string, options: Omit<S3SourceOptions<Spec>, "url"> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Frame<SchemaOfSpec<Spec>>;
+export declare function s3<Spec extends SchemaSpec>(url: string, options: Omit<S3SourceOptions<Spec>, "url"> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>;
+export declare function s3(url: string, options: Omit<S3SourceOptions<undefined>, "url"> & { readonly includeVirtualColumns: true }): Frame<SchemaOfSpec<S3VirtualColumnsSpec>>;
 export declare function s3<S extends Schema = DynamicSchema>(conn: AnyConnection, options: S3SourceOptions<undefined>): Promise<Frame<S>>;
 export declare function s3<Spec extends SchemaSpec>(conn: AnyConnection, options: S3SourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
 export declare function s3<Spec extends SchemaSpec>(conn: AnyConnection, options: S3SourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
+export declare function s3<S extends Schema = DynamicSchema>(conn: AnyConnection, url: string, options?: Omit<S3SourceOptions<undefined>, "url">): Promise<Frame<S>>;
+export declare function s3<Spec extends SchemaSpec>(conn: AnyConnection, url: string, options: Omit<S3SourceOptions<Spec>, "url"> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
+export declare function s3<Spec extends SchemaSpec>(conn: AnyConnection, url: string, options: Omit<S3SourceOptions<Spec>, "url"> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
 
 export declare function r2<S extends Schema = DynamicSchema>(options: R2SourceOptions<undefined> & { readonly includeVirtualColumns?: false }): Frame<S>;
 export declare function r2<Spec extends SchemaSpec>(options: R2SourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Frame<SchemaOfSpec<Spec>>;
@@ -856,27 +888,41 @@ export declare function r2<Spec extends SchemaSpec>(conn: AnyConnection, options
 
 export declare function s3Tables<S extends Schema = DynamicSchema>(options: S3TablesOptions<undefined>): Frame<S>;
 export declare function s3Tables<Spec extends SchemaSpec>(options: S3TablesOptions<Spec> & { readonly columns: Spec }): Frame<SchemaOfSpec<Spec>>;
+export declare function s3Tables<S extends Schema = DynamicSchema>(conn: AnyConnection, options: S3TablesOptions<undefined>): Promise<Frame<S>>;
+export declare function s3Tables<Spec extends SchemaSpec>(conn: AnyConnection, options: S3TablesOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
 
 export declare function catalogTable<S extends Schema = DynamicSchema>(options: CatalogTableOptions<undefined>): Frame<S>;
 export declare function catalogTable<Spec extends SchemaSpec>(options: CatalogTableOptions<Spec> & { readonly columns: Spec }): Frame<SchemaOfSpec<Spec>>;
+export declare function catalogTable<S extends Schema = DynamicSchema>(conn: AnyConnection, options: CatalogTableOptions<undefined>): Promise<Frame<S>>;
+export declare function catalogTable<Spec extends SchemaSpec>(conn: AnyConnection, options: CatalogTableOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
 
 export declare function icebergS3<S extends Schema = DynamicSchema>(options: IcebergS3SourceOptions<undefined>): Frame<S>;
 export declare function icebergS3<Spec extends SchemaSpec>(options: IcebergS3SourceOptions<Spec> & { readonly columns: Spec }): Frame<SchemaOfSpec<Spec>>;
 export declare function icebergS3<S extends Schema = DynamicSchema>(conn: AnyConnection, options: IcebergS3SourceOptions<undefined>): Promise<Frame<S>>;
 export declare function icebergS3<Spec extends SchemaSpec>(conn: AnyConnection, options: IcebergS3SourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
 
+export declare function sqlite<S extends Schema = DynamicSchema>(path: string, table: string, options?: SqliteSourceOptions<undefined>): Frame<S>;
+export declare function sqlite<Spec extends SchemaSpec>(path: string, table: string, options: SqliteSourceOptions<Spec> & { readonly columns: Spec }): Frame<SchemaOfSpec<Spec>>;
 export declare function sqlite<S extends Schema = DynamicSchema>(conn: AnyConnection, path: string, table: string, options?: SqliteSourceOptions<undefined>): Promise<Frame<S>>;
 export declare function sqlite<Spec extends SchemaSpec>(conn: AnyConnection, path: string, table: string, options: SqliteSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
 
+export declare function postgres<S extends Schema = DynamicSchema>(options: PostgresSourceOptions<undefined>): Frame<S>;
+export declare function postgres<Spec extends SchemaSpec>(options: PostgresSourceOptions<Spec> & { readonly columns: Spec }): Frame<SchemaOfSpec<Spec>>;
 export declare function postgres<S extends Schema = DynamicSchema>(conn: AnyConnection, options: PostgresSourceOptions<undefined>): Promise<Frame<S>>;
 export declare function postgres<Spec extends SchemaSpec>(conn: AnyConnection, options: PostgresSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
 
+export declare function mysql<S extends Schema = DynamicSchema>(options: MysqlSourceOptions<undefined>): Frame<S>;
+export declare function mysql<Spec extends SchemaSpec>(options: MysqlSourceOptions<Spec> & { readonly columns: Spec }): Frame<SchemaOfSpec<Spec>>;
 export declare function mysql<S extends Schema = DynamicSchema>(conn: AnyConnection, options: MysqlSourceOptions<undefined>): Promise<Frame<S>>;
 export declare function mysql<Spec extends SchemaSpec>(conn: AnyConnection, options: MysqlSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
 
+export declare function iceberg<S extends Schema = DynamicSchema>(options: LakeSourceOptions<undefined>): Frame<S>;
+export declare function iceberg<Spec extends SchemaSpec>(options: LakeSourceOptions<Spec> & { readonly columns: Spec }): Frame<SchemaOfSpec<Spec>>;
 export declare function iceberg<S extends Schema = DynamicSchema>(conn: AnyConnection, options: LakeSourceOptions<undefined>): Promise<Frame<S>>;
 export declare function iceberg<Spec extends SchemaSpec>(conn: AnyConnection, options: LakeSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
 
+export declare function deltaLake<S extends Schema = DynamicSchema>(options: LakeSourceOptions<undefined>): Frame<S>;
+export declare function deltaLake<Spec extends SchemaSpec>(options: LakeSourceOptions<Spec> & { readonly columns: Spec }): Frame<SchemaOfSpec<Spec>>;
 export declare function deltaLake<S extends Schema = DynamicSchema>(conn: AnyConnection, options: LakeSourceOptions<undefined>): Promise<Frame<S>>;
 export declare function deltaLake<Spec extends SchemaSpec>(conn: AnyConnection, options: LakeSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
 
@@ -1344,6 +1390,7 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
     const chdbSpecifier = resolve(DIST, "chdb.js").replace(/\\/g, "/");
     const sealedSpecifier = resolve(DIST, "sealed.js").replace(/\\/g, "/");
     const sealSpecifier = resolve(DIST, "seal.js").replace(/\\/g, "/");
+    const sourcesSpecifier = resolve(DIST, "sources.js").replace(/\\/g, "/");
     const ioSpecifier = resolve(DIST, "io.js").replace(/\\/g, "/");
     const qfSpecifier = resolve(DIST, "packs/qf.js").replace(/\\/g, "/");
     writeFileSync(
@@ -1365,6 +1412,19 @@ import {
   type SealedHandlerOptions,
 } from ${JSON.stringify(sealedSpecifier)};
 import { seal, sealedTypesOf, synthesizeMv, type MvSynthesisOptions, type MvSynthesisResult, type SealTargetOutput } from ${JSON.stringify(sealSpecifier)};
+import {
+  catalogTable,
+  deltaLake,
+  file,
+  iceberg,
+  mysql,
+  postgres,
+  s3,
+  s3Expr,
+  s3Tables,
+  sqlite,
+  url,
+} from ${JSON.stringify(sourcesSpecifier)};
 import {
   toJsonSchema,
   toMarkdown,
@@ -1399,8 +1459,26 @@ const mod: ChdbModuleLike | undefined = undefined;
 const sess: ChdbSessionLike | undefined = undefined;
 const tOpts: ChdbTransportOptions = { chdbModule: mod, database: "analytics", settings: { max_threads: 2, enable_analyzer: true } };
 const cOpts: ConnectLocalOptions = { chdbModule: mod, database: "analytics", settings: { max_threads: 2 } };
-const localConnCheck: ((c: LocalConnection) => Promise<void>) | undefined = undefined;
-void localConnCheck;
+const localConnCheck = async (c: LocalConnection): Promise<void> => {
+  const f1 = await c.file("trades.parquet");
+  const f2 = await c.s3("https://bucket.s3.amazonaws.com/a.parquet", { auth: { kind: "nosign" } });
+  const f3 = await c.sqlite("app.db", "users");
+  const f4 = await s3Tables(c, { database: "cat", namespace: "ns", table: "t" });
+  const f5 = await catalogTable(c, { database: "cat", namespace: "ns", table: "t", columns: { id: t.UInt64 } });
+  void [f1, f2, f3, f4, f5];
+};
+const offlineSourcesCheck = () => [
+  file("trades.parquet", { columns: { id: t.UInt64 } }),
+  url("https://example.com/a.parquet"),
+  sqlite("app.db", "users"),
+  s3("https://bucket.s3.amazonaws.com/a.parquet", { auth: { kind: "nosign" } }),
+  s3Expr("https://bucket.s3.amazonaws.com/a.parquet"),
+  postgres({ namedCollection: "pg", table: "orders" }),
+  mysql({ namedCollection: "my", table: "events" }),
+  iceberg({ namedCollection: "ic" }),
+  deltaLake({ namedCollection: "dl" }),
+];
+void [localConnCheck, offlineSourcesCheck];
 const srOpts: SerializableRowsOptions = { bigintAsString: "always" };
 const mdOpts: TableMarkdownOptions = { maxRows: 20 };
 const ioCheck: [typeof toSerializableRows, typeof toMarkdown] = [toSerializableRows, toMarkdown];
@@ -1409,15 +1487,31 @@ void mdOpts;
 void ioCheck;
 const eps: readonly EndpointSpecInput[] = [];
 const corsCfg: CorsOptions = { origin: "https://app.example.com", credentials: true };
-const hOpts: SealedHandlerOptions = { url: "https://ch.example.invalid", waitEndOfQuery: false, arrow: true, cors: corsCfg, cacheableGet: "buffer", publicKey: "deadbeef".repeat(8) };
+const hOpts: SealedHandlerOptions = {
+  url: "https://ch.example.invalid",
+  waitEndOfQuery: false,
+  arrow: true,
+  timeout: "15s",
+  headerTimeout: "5s",
+  idleTimeout: "10s",
+  cors: corsCfg,
+  cacheableGet: "buffer",
+  publicKey: "deadbeef".repeat(8),
+};
 const handler: (req: Request) => Promise<Response> = createSealedHandler(eps, hOpts);
 const sigCheck: (m: unknown) => { readonly migrated: ReturnType<typeof migrateManifest>; readonly sig: ManifestSignature; readonly ok: boolean } = (m) => {
   const migrated = migrateManifest(m);
   const sig = signManifest(migrated, { key: "k", keyId: "prod" });
   const ok = verifyManifestSignature(migrated, sig, { key: "k", keyId: "prod" });
   verifyManifest(migrated, { signature: sig, verifyKey: "k", keyId: "prod" });
-  const client: SealedClient = createSealedClient(migrated, { url: "https://gw.example.invalid", method: "auto" });
-  void [client.stream, eps as readonly EndpointSpec[]];
+  const client: SealedClient = createSealedClient(migrated, {
+    url: "https://gw.example.invalid",
+    method: "auto",
+    timeout: "10s",
+    headerTimeout: "3s",
+    idleTimeout: "5s",
+  });
+  void [client.one, client.maybeOne, client.scalar, client.stream, eps as readonly EndpointSpec[]];
   return { migrated, sig, ok };
 };
 const mvCheck: () => MvSynthesisResult = () => {
@@ -1426,8 +1520,9 @@ const mvCheck: () => MvSynthesisResult = () => {
   const mv = synthesizeMv(f, opts);
   const sealedMv = seal({ q: f }, { targets: ["endpoints", "mv"], mvDatabase: "rollups", signKey: "secret" });
   const mvOut: SealTargetOutput | undefined = sealedMv.outputs?.mv;
+  const parsedEps: readonly EndpointSpec[] | undefined = sealedMv.endpoints;
   const typesStr: string = sealedTypesOf(sealedMv.manifest, "SealedQueries");
-  void [sealedMv.artifacts, mvOut, typesStr];
+  void [sealedMv.artifacts, mvOut, parsedEps, typesStr];
   return mv;
 };
 const qfCheck = () => {

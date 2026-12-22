@@ -439,6 +439,9 @@ built     SealedClient.queries
 built     SealedClient.cache
 built     SealedClient.call
 built     SealedClient.run
+built     SealedClient.one
+built     SealedClient.maybeOne
+built     SealedClient.scalar
 built     SealedClient.stream
 built     SealedClient.options
 compiles  Builders.planOf

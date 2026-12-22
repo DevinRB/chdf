@@ -10,7 +10,7 @@ import ts from "ts-floor";
 import { createChdbTransport } from "../src/chdb.ts";
 import { formatCatalogInfoText, parseParamEntries, runCli, type CliIo } from "../src/cli.ts";
 import { catalog } from "../src/index.ts";
-import { buildPullQueries, compileTableFilter, globToLikePattern, parseTablePatterns } from "../src/pull.ts";
+import { buildPullQueries, compileTableFilter, globToLikePattern, parseTablePatterns, snapshotOf } from "../src/pull.ts";
 import type { CatalogSnapshot } from "../spec/contracts.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -860,5 +860,217 @@ test("L8, L10 [fixture]: (§3.2, §4.6) CLI diff, pull --check/--types-dir, expl
     rmSync(work, { recursive: true, force: true });
   }
 });
+
+test("decision 0185 (#579) [fixture]: CLI auto-discovers ./catalog.json, honors CHDF_SNAPSHOT & CHDF_DATABASE, unifies pull --type-name to Chdf, exempts run --json from 20-row limit, and supports short flags", async () => {
+  const work = mkdtempSync(join(tmpdir(), "chdf-cli-579-"));
+  const origCwd = process.cwd();
+  const prevSnap = process.env["CHDF_SNAPSHOT"];
+  const prevDb = process.env["CHDF_DATABASE"];
+  const prevUrl = process.env["CHDF_URL"];
+  try {
+    delete process.env["CHDF_SNAPSHOT"];
+    delete process.env["CHDF_DATABASE"];
+    delete process.env["CHDF_URL"];
+
+    // 1. 25-row CSV fixture for --json no-truncation + short flags + unified pull --type-name
+    const bigCsv = join(work, "big.csv");
+    const rows = ["id,zip"];
+    for (let i = 1; i <= 25; i++) rows.push(`${i},02139`);
+    writeFileSync(bigCsv, `${rows.join("\n")}\n`, "utf8");
+
+    const indexPath = join(ROOT, "src/index.ts");
+    const qMod = join(work, "q579.mjs");
+    writeFileSync(
+      qMod,
+      [
+        `import { param, t, tableRef } from ${JSON.stringify(indexPath)};`,
+        `export const allRows = (f) => f;`,
+        `export const byParams = tableRef("shop", "orders", { id: t.Int64, zip: t.String }).filter((r) => r.id.eq(param("id")).and(r.zip.eq(param("zip"))));`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    // chdf run --json / -j returns ALL 25 rows when --limit is omitted, and respects --limit / -n when given
+    const runJsonAll = captureIo();
+    assert.equal(await runCli(["run", qMod, "allRows", "-f", bigCsv, "-j"], runJsonAll.io), 0, runJsonAll.err.join("\n"));
+    assert.equal(JSON.parse(runJsonAll.out.join("\n")).length, 25, "chdf run --json without --limit must return all 25 rows");
+
+    const runJsonLim = captureIo();
+    assert.equal(await runCli(["run", qMod, "allRows", "-f", bigCsv, "-j", "-n", "5"], runJsonLim.io), 0, runJsonLim.err.join("\n"));
+    assert.equal(JSON.parse(runJsonLim.out.join("\n")).length, 5, "chdf run -j -n 5 must cap at 5 rows");
+
+    // Short flags -p (repeatable), -j, -f, -n, -o work across subcommands
+    const runShortParam = captureIo();
+    assert.equal(
+      await runCli(["run", qMod, "byParams", "--sql", "-j", "-p", "id=9007199254740993", "-p", "zip=02139"], runShortParam.io),
+      0,
+      runShortParam.err.join("\n"),
+    );
+    const paramPayload = JSON.parse(runShortParam.out.join("\n"));
+    assert.equal(paramPayload.params.find((p: any) => p.name === "id")?.value, "9007199254740993");
+    assert.equal(paramPayload.params.find((p: any) => p.name === "zip")?.value, "02139");
+
+    const headShort = captureIo();
+    assert.equal(await runCli(["head", "-f", bigCsv, "-n", "3", "-j"], headShort.io), 0, headShort.err.join("\n"));
+    assert.equal(JSON.parse(headShort.out.join("\n")).length, 3);
+
+    // Unknown short flags, clustered short flags, disallowed short flags, and missing short flag values are rejected strictly
+    const badShort = captureIo();
+    assert.equal(await runCli(["run", qMod, "-z", "-j"], badShort.io), 1);
+    assert.equal(JSON.parse(badShort.err.join("\n")).error.code, "E-TYPE", "-j must emit JSON error envelope for unknown short flag");
+
+    const badCluster = captureIo();
+    assert.equal(await runCli(["run", qMod, "-jf", bigCsv], badCluster.io), 1);
+    assert.match(badCluster.err.join("\n"), /E-TYPE.*-jf/);
+
+    const badMissingVal = captureIo();
+    assert.equal(await runCli(["run", qMod, "-n", "-j"], badMissingVal.io), 1);
+    assert.match(badMissingVal.err.join("\n"), /E-TYPE.*--limit requires a value/);
+
+    const badSubcmdFlag = captureIo();
+    assert.equal(await runCli(["check", qMod, "-f", bigCsv], badSubcmdFlag.io), 1);
+    assert.match(badSubcmdFlag.err.join("\n"), /E-TYPE.*--file/);
+
+    // 2. Unified default --type-name "Chdf" on chdf pull + identifier validation + CHDF_DATABASE on pull --file
+    const pulledSnap = join(work, "pulled.json");
+    const pulledDts = join(work, "pulled.d.ts");
+    process.env["CHDF_DATABASE"] = "warehouse";
+    const pullIo = captureIo();
+    assert.equal(
+      await runCli(["pull", "-f", bigCsv, "-o", pulledSnap, "--types", pulledDts, "-j"], pullIo.io),
+      0,
+      pullIo.err.join("\n"),
+    );
+    delete process.env["CHDF_DATABASE"];
+    assert.match(readFileSync(pulledDts, "utf8"), /export type Chdf =/, "chdf pull --types must default to type name Chdf");
+    const pulledObj = JSON.parse(readFileSync(pulledSnap, "utf8")) as CatalogSnapshot;
+    assert.equal(pulledObj.tables[0]?.database, "warehouse", "chdf pull --file must honor CHDF_DATABASE");
+
+    const badPullType = captureIo();
+    assert.equal(
+      await runCli(["pull", "-f", bigCsv, "-o", join(work, "bad.json"), "--type-name", "bad-name"], badPullType.io),
+      1,
+    );
+    assert.match(badPullType.err.join("\n"), /E-TYPE.*--type-name/);
+
+    // 3. Auto-discover ./catalog.json + CHDF_SNAPSHOT + CHDF_DATABASE across info, check, seal, and run --sql
+    const projectDir = join(work, "proj");
+    const otherDir = join(work, "other");
+    const multiDbSnap = snapshotOf({
+      serverVersion: "26.8.1",
+      pulledAt: "2026-10-05T00:00:00Z",
+      tables: [
+        {
+          database: "analytics",
+          name: "metrics",
+          engine: "MergeTree",
+          sorting_key: "ts",
+          primary_key: "ts",
+          partition_key: "",
+          sampling_key: "",
+          definition: "",
+        },
+        {
+          database: "warehouse",
+          name: "metrics",
+          engine: "MergeTree",
+          sorting_key: "id",
+          primary_key: "id",
+          partition_key: "",
+          sampling_key: "",
+          definition: "",
+        },
+      ],
+      columns: [
+        { database: "analytics", table: "metrics", name: "ts", ordinal: "1", type: "DateTime('UTC')", default_kind: "", sorting: "1", primary: "1", partition: "0", sampling: "0" },
+        { database: "analytics", table: "metrics", name: "val", ordinal: "2", type: "Float64", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0" },
+        { database: "warehouse", table: "metrics", name: "id", ordinal: "1", type: "UInt64", default_kind: "", sorting: "1", primary: "1", partition: "0", sampling: "0" },
+        { database: "warehouse", table: "metrics", name: "score", ordinal: "2", type: "Int32", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0" },
+      ],
+      stats: false,
+    });
+    mkdirSync(projectDir, { recursive: true });
+    mkdirSync(otherDir, { recursive: true });
+    const autoSnapPath = join(projectDir, "catalog.json");
+    writeFileSync(autoSnapPath, `${JSON.stringify(multiDbSnap, null, 2)}\n`, "utf8");
+
+    const factoryMod = join(projectDir, "factory.mjs");
+    writeFileSync(
+      factoryMod,
+      `export const topMetrics = (c) => c.db.analytics.metrics.select("ts", "val").limit(5);\n`,
+      "utf8",
+    );
+
+    process.chdir(projectDir);
+
+    // Zero-flag info auto-discovers ./catalog.json
+    const autoInfo = captureIo();
+    assert.equal(await runCli(["info", "-j"], autoInfo.io), 0, autoInfo.err.join("\n"));
+    assert.equal(JSON.parse(autoInfo.out.join("\n")).tables.length, 2);
+
+    // CHDF_DATABASE disambiguates unqualified table lookup in info
+    process.env["CHDF_DATABASE"] = "warehouse";
+    const dbInfo = captureIo();
+    assert.equal(await runCli(["info", "metrics", "-j"], dbInfo.io), 0, dbInfo.err.join("\n"));
+    const dbInfoJson = JSON.parse(dbInfo.out.join("\n"));
+    assert.deepEqual(
+      dbInfoJson.fields.map((c: any) => c.name),
+      ["id", "score"],
+    );
+    delete process.env["CHDF_DATABASE"];
+
+    // Explicit -f is NOT hijacked by ./catalog.json
+    const fileInfo = captureIo();
+    assert.equal(await runCli(["info", "-f", bigCsv, "-j"], fileInfo.io), 0, fileInfo.err.join("\n"));
+    assert.deepEqual(
+      JSON.parse(fileInfo.out.join("\n")).fields.map((c: any) => c.name),
+      ["id", "zip"],
+    );
+
+    // check, seal, and run --sql auto-discover ./catalog.json for factory query modules
+    const autoCheck = captureIo();
+    assert.equal(await runCli(["check", factoryMod, "-j"], autoCheck.io), 0, autoCheck.err.join("\n"));
+    assert.equal(JSON.parse(autoCheck.out.join("\n")).ok, 1);
+
+    const autoSealOut = join(work, "sealed-auto");
+    const autoSeal = captureIo();
+    assert.equal(
+      await runCli(["seal", factoryMod, "--target", "endpoints", "-o", autoSealOut, "-j"], autoSeal.io),
+      0,
+      autoSeal.err.join("\n"),
+    );
+    assert.equal(JSON.parse(autoSeal.out.join("\n")).catalogVersion, multiDbSnap.catalogVersion);
+
+    const autoRunSql = captureIo();
+    assert.equal(await runCli(["run", factoryMod, "--sql"], autoRunSql.io), 0, autoRunSql.err.join("\n"));
+    assert.match(autoRunSql.out.join("\n"), /FROM `analytics`\.`metrics`/);
+
+    // CHDF_SNAPSHOT works from a directory with NO ./catalog.json
+    process.chdir(otherDir);
+    process.env["CHDF_SNAPSHOT"] = autoSnapPath;
+
+    const envInfo = captureIo();
+    assert.equal(await runCli(["info", "-j"], envInfo.io), 0, envInfo.err.join("\n"));
+    assert.equal(JSON.parse(envInfo.out.join("\n")).tables.length, 2);
+
+    const envCheck = captureIo();
+    assert.equal(await runCli(["check", factoryMod, "-j"], envCheck.io), 0, envCheck.err.join("\n"));
+    assert.equal(JSON.parse(envCheck.out.join("\n")).ok, 1);
+
+    const envRunSql = captureIo();
+    assert.equal(await runCli(["run", factoryMod, "--sql"], envRunSql.io), 0, envRunSql.err.join("\n"));
+    assert.match(envRunSql.out.join("\n"), /FROM `analytics`\.`metrics`/);
+  } finally {
+    process.chdir(origCwd);
+    if (prevSnap === undefined) delete process.env["CHDF_SNAPSHOT"];
+    else process.env["CHDF_SNAPSHOT"] = prevSnap;
+    if (prevDb === undefined) delete process.env["CHDF_DATABASE"];
+    else process.env["CHDF_DATABASE"] = prevDb;
+    if (prevUrl === undefined) delete process.env["CHDF_URL"];
+    else process.env["CHDF_URL"] = prevUrl;
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
 
 
