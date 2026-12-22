@@ -1509,3 +1509,61 @@ test("L11, L12 [fixture]: (decision 0191, #577) ergonomic Roles inputs normalize
   );
 });
 
+test("L12 [fixture]: (decision 0189, #571) crossJoin role propagation and role-defaulted mapped asofJoin", () => {
+  const left = tableRef("m", "l571", {
+    sym: t.String,
+    ts: t.DateTime("UTC"),
+    qty: t.Float64,
+    px: t.Float64,
+  }).withRoles({
+    entityKeys: ["sym"],
+    eventTime: "ts",
+    uniqueOrder: true,
+    appendOnly: true,
+    measures: [["qty", { kind: "additive" }], ["px", { kind: "nonAdditive" }]],
+    identifiers: [["sym", { scheme: "ticker" }]],
+  });
+  const right = tableRef("m", "r571", {
+    scen: t.String,
+    shock: t.Float64,
+    r_add: t.Float64,
+  }).withRoles({
+    entityKeys: ["scen"],
+    uniqueKeys: true,
+    appendOnly: true,
+    measures: [["r_add", { kind: "additive" }], ["shock", { kind: "nonAdditive" }]],
+    identifiers: [["scen", { scheme: "scenario_id" }]],
+  });
+
+  // crossJoin duplicates both sides -> drops uniqueOrder/uniqueKeys and additive measures from both sides,
+  // keeps appendOnly when both sides are appendOnly, preserves nonAdditive measures and identifier schemes.
+  const crossed = left.crossJoin(right);
+  const cRoles = crossed.roles().roles;
+  assert.equal(cRoles.appendOnly, true);
+  assert.equal(cRoles.uniqueOrder, undefined);
+  assert.equal(cRoles.uniqueKeys, undefined);
+  assert.equal(cRoles.eventTime, "ts");
+  assert.deepEqual(cRoles.measures, [["px", { kind: "nonAdditive" }], ["shock", { kind: "nonAdditive" }]]);
+  assert.deepEqual(cRoles.identifiers, [["sym", { scheme: "ticker" }], ["scen", { scheme: "scenario_id" }]]);
+
+  // crossJoin with non-appendOnly right drops appendOnly.
+  const notAppend = left.crossJoin(tableRef("m", "r571b", { scen: t.String }));
+  assert.equal(notAppend.roles().roles.appendOnly, undefined);
+
+  // crossJoin against a proved atMostOneRow right side (keyless agg) does NOT duplicate left rows -> keeps uniqueOrder & left additive measures!
+  const scalarRight = right.agg((r) => ({ total_shock: r.shock.max() }));
+  const crossedScalar = left.crossJoin(scalarRight);
+  assert.equal(crossedScalar.roles().roles.uniqueOrder, true);
+  assert.ok(crossedScalar.roles().roles.measures?.some(([c, m]) => c === "qty" && m.kind === "additive"));
+
+  // mapped-key asofJoin with role-defaulted tieBreak preserves left knownAt when time compares both knownAt columns
+  const lKa = tableRef("m", "lka571", { sym: t.String, ts: t.DateTime("UTC") }).withRoles({ eventTime: "ts", knownAt: { column: "ts" } });
+  const rKa = tableRef("m", "rka571", { ticker: t.String, eff: t.DateTime("UTC"), seq: t.UInt64, val: t.Float64 }).withRoles({
+    eventTime: "eff",
+    knownAt: { column: "eff" },
+    tieBreakSeq: "seq",
+  });
+  const mappedAsof = lKa.asofJoin(rKa, { on: { sym: "ticker" }, time: ["ts", "eff"], select: ["val"] });
+  assert.deepEqual(mappedAsof.roles().roles.knownAt, { column: "ts" });
+  assert.deepEqual(mappedAsof.info().fields.map((f) => f.name), ["sym", "ts", "val"]);
+});

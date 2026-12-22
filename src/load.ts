@@ -16,7 +16,7 @@
 import type { RoleOverlay, LoadOptions, Roles } from "../spec/contracts.ts";
 import { allowedCalls, collationName, dictName, fnName, ident, illFormed, jsonPathName } from "./classify.ts";
 import { ChdfError, fail } from "./errors.ts";
-import { BINARY, BUILTINS, KERNELS, ROUNDINGS, SCALAR_LIT, TIME_DIFF_UNITS, UNARY, UNIX_TIMESTAMP_UNITS, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NULLS, SUPPORTS, checkParamName, isParamConst, misplaced, nodeType, type Node } from "./expr.ts";
+import { BINARY, BUILTINS, KERNELS, ROUNDINGS, SCALAR_LIT, TIME_DIFF_UNITS, UNARY, UNIX_TIMESTAMP_UNITS, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, IR_JOINS, LABELS, NULLS, SUPPORTS, checkParamName, isParamConst, misplaced, nodeType, type Node } from "./expr.ts";
 import { IR_VERSION, canonicalText, type Plan } from "./plan.ts";
 import { userName } from "./sql.ts";
 import { enumOf, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
@@ -314,7 +314,21 @@ export const TABLES: readonly Record<string, Shape>[] = [
     sort: shape({ source: 0, keys: order }),
     limit: shape({ source: 0, n: natural, offset: natural }),
     limitBy: shape({ source: 0, n: natural, offset: natural, by: { l: id, c: true } }, undefined, (made: { by: string[] }) => void some(made.by, "limitBy 'by' list")),
-    join: shape({ how: among(...JOINS), left: 0, right: 0, on: { l: id, c: true }, where: { l: 1 }, nullsEqual: flag, expect: among(...CARDINALITIES), validate: flag, rightSuffix: text }, { knownAt: { p: [id, id] }, recordedAt: { p: [id, id] } }, (made: { on: string[] }) => void some(made.on, "join 'on' keys")),
+    join: shape(
+      { how: among(...IR_JOINS), left: 0, right: 0, on: { l: id, c: true }, where: { l: 1 }, nullsEqual: flag, expect: among(...CARDINALITIES), validate: flag, rightSuffix: text },
+      { knownAt: { p: [id, id] }, recordedAt: { p: [id, id] } },
+      (made: { how: string; on: string[]; nullsEqual: boolean; validate: boolean; knownAt?: unknown; recordedAt?: unknown }) => {
+        if (made.how === "cross") {
+          if (made.on.length > 0) refuse("cross join cannot specify 'on' keys");
+          if (made.nullsEqual) refuse("cross join cannot set nullsEqual");
+          if (made.validate) refuse("cross join cannot set validate");
+          if (made.knownAt !== undefined) refuse("cross join cannot set knownAt");
+          if (made.recordedAt !== undefined) refuse("cross join cannot set recordedAt");
+        } else {
+          some(made.on, "join 'on' keys");
+        }
+      },
+    ),
     asofJoin: shape({
       how: among(...ASOF_JOINS),
       left: 0,

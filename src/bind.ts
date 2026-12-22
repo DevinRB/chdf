@@ -904,11 +904,11 @@ class Binder {
           const fill = this.#at(["branches", 0, 1], () => (untyped(fillNode) ? this.#use(fillNode, base.rt, criterion, false) : ex(fillNode, base)));
           return base.fillNull(fill);
         }
+        const otherwise = node.otherwise !== null ? this.#at(["otherwise"], () => ex(node.otherwise!)) : undefined;
         const branches = node.branches.map(([cond, val], i) => [
           this.#at(["branches", i, 0], () => this.ex(cond, c, false)),
-          this.#at(["branches", i, 1], () => ex(val)),
+          this.#at(["branches", i, 1], () => ex(val, untyped(val) ? otherwise : undefined)),
         ] as const);
-        const otherwise = node.otherwise !== null ? this.#at(["otherwise"], () => ex(node.otherwise!)) : undefined;
         const made = when(branches, otherwise);
         if (node.otherwise === null && !SCALAR_KIND.test(made.rt.kind)) {
           return notYet(`Compiling when() without otherwise for ${made.rt.text || made.rt.kind}`);
@@ -1611,6 +1611,9 @@ class Binder {
             this.#sideFacts = prevSideFacts;
           }
         };
+        if (node.how === "cross") {
+          return frame.crossJoin(right, { where, suffix: node.rightSuffix });
+        }
         const joined = frame.join(right, {
           on: node.on,
           how: node.how,

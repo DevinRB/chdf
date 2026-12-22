@@ -1215,7 +1215,7 @@ export function checkCausalPlan(
           boundedCols = new Set();
         } else {
           boundedCols = new Set(left.boundedCols);
-          if (node.kind === "join" && node.how === "inner") {
+          if (node.kind === "join" && (node.how === "inner" || node.how === "cross")) {
             for (const c of right.boundedCols) {
               boundedCols.add(onSet.has(c) ? c : taken(c) ? c + node.rightSuffix : c);
             }

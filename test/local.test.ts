@@ -46,6 +46,7 @@ import {
   toLocal,
   when,
   where,
+  window,
   type DateValue,
   type DecimalValue,
   type InstantValue,
@@ -5608,5 +5609,259 @@ test("L9, L10, S3, S8, S14, S27 [fixture]: (decision 0184, #574) toLocal() parit
   assert.equal(aggRes["fin"], null);
   assert.equal(aggRes["d_null"], null);
   assert.equal(aggRes["d_zero"], 0);
+});
+
+test("L8, L9, S6, S8, S9, S17, S20 [fixture]: (decision 0189, #571) toLocal() matches ClickHouse for window(), single-call rankings, lag/lead + default, mapped asofJoin, crossJoin, fullJoin, and inline join select", async () => {
+  const tSeries = "local_571_series";
+  const tQuotes = "local_571_quotes";
+  const tScen = "local_571_scen";
+  const tEmpty = "local_571_empty";
+  db.exec(`DROP TABLE IF EXISTS default.${tSeries}`);
+  db.exec(`DROP TABLE IF EXISTS default.${tQuotes}`);
+  db.exec(`DROP TABLE IF EXISTS default.${tScen}`);
+  db.exec(`DROP TABLE IF EXISTS default.${tEmpty}`);
+  db.exec(`
+    CREATE TABLE default.${tSeries} (
+      sym String,
+      venue String,
+      ts DateTime('UTC'),
+      seq UInt32,
+      px Int32,
+      opt_px Nullable(Int32)
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.${tSeries} VALUES
+      ('A', 'X', '2026-01-01 00:00:01', 1, 10, 10),
+      ('A', 'X', '2026-01-01 00:00:02', 2, 20, NULL),
+      ('A', 'X', '2026-01-01 00:00:03', 3, 30, 30),
+      ('B', 'Y', '2026-01-01 00:00:01', 1, 50, NULL),
+      ('B', 'Y', '2026-01-01 00:00:02', 2, 50, 60)
+  `);
+  db.exec(`
+    CREATE TABLE default.${tQuotes} (
+      ticker String,
+      exchange String,
+      q_ts DateTime('UTC'),
+      q_seq UInt32,
+      bid Int32,
+      ask Int32
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.${tQuotes} VALUES
+      ('A', 'X', '2026-01-01 00:00:01', 1, 9,  11),
+      ('A', 'X', '2026-01-01 00:00:01', 2, 10, 12),
+      ('A', 'X', '2026-01-01 00:00:03', 1, 29, 31),
+      ('B', 'Y', '2026-01-01 00:00:02', 1, 49, 51)
+  `);
+  db.exec(`
+    CREATE TABLE default.${tScen} (
+      scen String,
+      sym String,
+      mult Int32,
+      note String
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.${tScen} VALUES
+      ('base', 'A', 1, 'n1'),
+      ('stress', 'C', 2, 'n2')
+  `);
+  db.exec(`
+    CREATE TABLE default.${tEmpty} (
+      scen String,
+      mult Int32
+    ) ENGINE = Memory
+  `);
+
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const sSchema = {
+      sym: t.String,
+      venue: t.String,
+      ts: t.DateTime("UTC"),
+      seq: t.UInt32,
+      px: t.Int32,
+      opt_px: t.Nullable(t.Int32),
+    };
+    const qSchema = {
+      ticker: t.String,
+      exchange: t.String,
+      q_ts: t.DateTime("UTC"),
+      q_seq: t.UInt32,
+      bid: t.Int32,
+      ask: t.Int32,
+    };
+    const scSchema = {
+      scen: t.String,
+      sym: t.String,
+      mult: t.Int32,
+      note: t.String,
+    };
+    const eSchema = {
+      scen: t.String,
+      mult: t.Int32,
+    };
+
+    const remSeries = conn.attach(tableRef("default", tSeries, sSchema).withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq" }));
+    const remQuotes = conn.attach(tableRef("default", tQuotes, qSchema).withRoles({ entityKeys: ["ticker", "exchange"], eventTime: "q_ts", tieBreakSeq: "q_seq" }));
+    const remScen = conn.attach(tableRef("default", tScen, scSchema));
+    const remEmpty = conn.attach(tableRef("default", tEmpty, eSchema));
+
+    const locSeries = toLocal(await remSeries.collect());
+    const locQuotes = toLocal(await remQuotes.collect());
+    const locScen = toLocal(await remScen.collect());
+    const locEmpty = toLocal(await remEmpty.collect());
+
+    const wSym = window({ by: "sym", orderBy: ["ts", "seq"] });
+    const wRoll2 = window({ by: "sym", orderBy: ["ts", "seq"], rows: 2, minPeriods: 1 });
+
+    const pairs = [
+      [
+        "window() + bound/single-call rankings + lag/lead with out-of-bounds default",
+        remSeries
+          .select((r) => ({
+            sym: r.sym,
+            seq: r.seq,
+            rn: wSym.rowNumber(),
+            rk: rank({ by: "sym", orderBy: desc("px") }),
+            dr: denseRank({ by: "sym", orderBy: desc("px") }),
+            nt: ntile(2, wSym),
+            pr: wSym.percentRank().round(4),
+            cd: wSym.cumeDist().round(4),
+            nv2: nthValue(r.px, 2, wSym),
+            sum_over: r.px.sum().over(wSym),
+            sum_cum: r.px.sum().cum(wSym),
+            sum_roll2: r.px.sum().over(wRoll2),
+            lag_px: r.px.lag(1, { ...wSym, default: 99 }),
+            lead_px: r.px.lead(1, { ...wSym, default: -1 }),
+            lag_opt: r.opt_px.lag(1, { ...wSym, default: 99 }),
+            lead_opt: r.opt_px.lead(1, { ...wSym, default: -1 }),
+          }))
+          .sortBy("sym", "seq"),
+        locSeries
+          .select((r) => ({
+            sym: r.sym,
+            seq: r.seq,
+            rn: wSym.rowNumber(),
+            rk: rank({ by: "sym", orderBy: desc("px") }),
+            dr: denseRank({ by: "sym", orderBy: desc("px") }),
+            nt: ntile(2, wSym),
+            pr: wSym.percentRank().round(4),
+            cd: wSym.cumeDist().round(4),
+            nv2: nthValue(r.px, 2, wSym),
+            sum_over: r.px.sum().over(wSym),
+            sum_cum: r.px.sum().cum(wSym),
+            sum_roll2: r.px.sum().over(wRoll2),
+            lag_px: r.px.lag(1, { ...wSym, default: 99 }),
+            lead_px: r.px.lead(1, { ...wSym, default: -1 }),
+            lag_opt: r.opt_px.lag(1, { ...wSym, default: 99 }),
+            lead_opt: r.opt_px.lead(1, { ...wSym, default: -1 }),
+          }))
+          .sortBy("sym", "seq"),
+      ],
+      [
+        "asofJoin mapped/mixed keys + inline select",
+        remSeries
+          .asofJoin(remQuotes, {
+            on: [{ sym: "ticker" }, { venue: "exchange" }],
+            time: ["ts", "q_ts"],
+            tieBreak: "q_seq",
+            select: { best_bid: "bid" },
+          })
+          .select("sym", "seq", "best_bid")
+          .sortBy("sym", "seq"),
+        locSeries
+          .asofJoin(locQuotes, {
+            on: [{ sym: "ticker" }, { venue: "exchange" }],
+            time: ["ts", "q_ts"],
+            tieBreak: "q_seq",
+            select: { best_bid: "bid" },
+          })
+          .select("sym", "seq", "best_bid")
+          .sortBy("sym", "seq"),
+      ],
+      [
+        "crossJoin with where + suffix + inline select",
+        remSeries
+          .filter((r) => r.seq.eq(1))
+          .crossJoin(remScen, {
+            where: (l, r) => l.sym.ne(r.sym).and(r.note.ne("")),
+            suffix: "_sc",
+            select: { scenario: "scen", factor: "mult" },
+          })
+          .select("sym", "scenario", "factor")
+          .sortBy("sym", "scenario"),
+        locSeries
+          .filter((r) => r.seq.eq(1))
+          .crossJoin(locScen, {
+            where: (l, r) => l.sym.ne(r.sym).and(r.note.ne("")),
+            suffix: "_sc",
+            select: { scenario: "scen", factor: "mult" },
+          })
+          .select("sym", "scenario", "factor")
+          .sortBy("sym", "scenario"),
+      ],
+      [
+        "crossJoin against empty right table",
+        remSeries.crossJoin(remEmpty, { select: ["scen"] }),
+        locSeries.crossJoin(locEmpty, { select: ["scen"] }),
+      ],
+      [
+        "fullJoin with inline select",
+        remSeries
+          .groupBy("sym")
+          .agg((r) => ({ max_px: r.px.max() }))
+          .fullJoin(remScen, { on: "sym", select: { scenario: "scen" } })
+          .sortBy("sym"),
+        locSeries
+          .groupBy("sym")
+          .agg((r) => ({ max_px: r.px.max() }))
+          .fullJoin(locScen, { on: "sym", select: { scenario: "scen" } })
+          .sortBy("sym"),
+      ],
+      [
+        "leftJoin with inline select + where on non-selected right col",
+        remSeries
+          .groupBy("sym")
+          .agg((r) => ({ max_px: r.px.max() }))
+          .leftJoin(remScen, { on: "sym", where: (_l, r) => r.note.eq("n1"), select: ["mult"] })
+          .sortBy("sym"),
+        locSeries
+          .groupBy("sym")
+          .agg((r) => ({ max_px: r.px.max() }))
+          .leftJoin(locScen, { on: "sym", where: (_l, r) => r.note.eq("n1"), select: ["mult"] })
+          .sortBy("sym"),
+      ],
+    ] as const;
+
+    for (const [label, rem, loc] of pairs) {
+      assertCloseTables(await rem.collect(), loc.collect(), label);
+    }
+
+    // Verify in-partition NULL preservation explicitly on LocalFrame
+    const lagCheck = locSeries
+      .filter({ sym: "A" })
+      .select((r) => ({ seq: r.seq, lag_opt: r.opt_px.lag(1, { ...wSym, default: 99 }) }))
+      .sortBy("seq")
+      .collect()
+      .toObjects();
+    assert.deepEqual(lagCheck, [
+      { seq: 1, lag_opt: 99 },
+      { seq: 2, lag_opt: 10 },
+      { seq: 3, lag_opt: null },
+    ]);
+
+    // Error parity on LocalFrame
+    assert.equal(codeOf(() => locSeries.crossJoin(locScen, { select: [] })), "E-TYPE");
+    assert.equal(codeOf(() => locSeries.leftJoin(locScen, { on: "sym", select: ["nope"] as never })), "E-NAME");
+  } finally {
+    await conn.disconnect();
+    db.exec(`DROP TABLE IF EXISTS default.${tSeries}`);
+    db.exec(`DROP TABLE IF EXISTS default.${tQuotes}`);
+    db.exec(`DROP TABLE IF EXISTS default.${tScen}`);
+    db.exec(`DROP TABLE IF EXISTS default.${tEmpty}`);
+  }
 });
 

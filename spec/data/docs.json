@@ -37,33 +37,37 @@
       "summary": "Count all rows in the frame or current group (including rows with NULLs).",
       "example": ".agg(() => ({ rows: count() }))"
     },
+    "window": {
+      "summary": "Create a frozen reusable window specification (`by`, `orderBy`, or rolling `rows`/`window`/`on`/`minPeriods`) for `.over(w)`, `.cum(w)`, `.roll(w)`, `.shift`/`.lag`/`.lead`, and bound ranking helpers `w.rowNumber()`/`w.rank()`/`w.ntile(n)`.",
+      "example": "const w = window({ by: \"sym\", orderBy: \"ts\" }); r.px.sum().over(w)"
+    },
     "rowNumber": {
-      "summary": "Assign a 1-based sequential row number within each window partition.",
-      "example": "rowNumber({ orderBy: desc(\"price\") })"
+      "summary": "Assign a 1-based sequential row number within each window partition (pass `{ by, orderBy }` or a `window()` spec for a single-call row expression, or chain `.over(...)`).",
+      "example": "rowNumber({ by: \"team\", orderBy: desc(\"price\") })"
     },
     "rank": {
-      "summary": "Assign a 1-based competition rank with gaps after ties (1, 1, 3).",
-      "example": "rank({ orderBy: desc(\"score\") })"
+      "summary": "Assign a 1-based competition rank with gaps after ties (1, 1, 3); pass `{ by, orderBy }` or a `window()` spec directly, or chain `.over(...)`.",
+      "example": "rank({ by: \"team\", orderBy: desc(\"score\") })"
     },
     "denseRank": {
-      "summary": "Assign a 1-based rank without gaps after ties (1, 1, 2).",
-      "example": "denseRank({ orderBy: desc(\"score\") })"
+      "summary": "Assign a 1-based rank without gaps after ties (1, 1, 2); pass `{ by, orderBy }` or a `window()` spec directly, or chain `.over(...)`.",
+      "example": "denseRank({ by: \"team\", orderBy: desc(\"score\") })"
     },
     "ntile": {
-      "summary": "Divide ordered partition rows into `n` roughly equal 1-based buckets (`1..n`).",
-      "example": "ntile(4, { orderBy: desc(\"score\") }).over({ by: \"team\" })"
+      "summary": "Divide ordered partition rows into `n` roughly equal 1-based buckets (`1..n`); pass `{ by, orderBy }` or a `window()` spec directly, or chain `.over(...)`.",
+      "example": "ntile(4, { by: \"team\", orderBy: desc(\"score\") })"
     },
     "percentRank": {
-      "summary": "Compute relative partition rank `(rank - 1) / (N - 1)` in `[0, 1]`.",
-      "example": "percentRank({ orderBy: \"score\" }).over({ by: \"team\" })"
+      "summary": "Compute relative partition rank `(rank - 1) / (N - 1)` in `[0, 1]`; pass `{ by, orderBy }` or a `window()` spec directly, or chain `.over(...)`.",
+      "example": "percentRank({ by: \"team\", orderBy: \"score\" })"
     },
     "cumeDist": {
-      "summary": "Compute cumulative distribution `(# rows <= current) / N` in `(0, 1]`.",
-      "example": "cumeDist({ orderBy: \"score\" }).over({ by: \"team\" })"
+      "summary": "Compute cumulative distribution `(# rows <= current) / N` in `(0, 1]`; pass `{ by, orderBy }` or a `window()` spec directly, or chain `.over(...)`.",
+      "example": "cumeDist({ by: \"team\", orderBy: \"score\" })"
     },
     "nthValue": {
-      "summary": "Return the 1-based `n`-th value in the partition frame (`NULL` if out of range).",
-      "example": "nthValue(r.price, 2, { orderBy: \"ts\" }).over({ by: \"sym\" })"
+      "summary": "Return the 1-based `n`-th value in the partition frame (`NULL` if out of range); pass `{ by, orderBy }` or a `window()` spec directly, or chain `.over(...)`.",
+      "example": "nthValue(r.price, 2, { by: \"sym\", orderBy: \"ts\" })"
     },
     "coalesce": {
       "summary": "Return the first non-NULL expression or literal across two or more operands.",
@@ -272,12 +276,20 @@
       "example": ".resample(\"1y\", { on: \"created_at\", tz: \"UTC\" }).agg(() => ({ n: count() }))"
     },
     "join": {
-      "summary": "Combine two frames on matching keys with cardinality validation and optional `knownAt`/`recordedAt` point-in-time rules.",
-      "example": ".join(right, { on: \"id\", expect: \"m:1\" })"
+      "summary": "Combine two frames on matching keys (including mapped `{ left: \"right\" }` keys and optional inline `{ select }`) with cardinality validation and optional `knownAt`/`recordedAt` point-in-time rules.",
+      "example": ".join(right, { on: \"id\", expect: \"m:1\", select: [\"name\"] })"
     },
     "leftJoin": {
-      "summary": "Left outer join keeping every left row and attaching matching right columns (NULL when unmatched).",
-      "example": ".leftJoin(dim, { on: \"symbol\", expect: \"m:1\" })"
+      "summary": "Left outer join keeping every left row and attaching matching right columns (NULL when unmatched; supports mapped keys and inline `{ select }`).",
+      "example": ".leftJoin(dim, { on: \"symbol\", expect: \"m:1\", select: [\"sector\"] })"
+    },
+    "fullJoin": {
+      "summary": "Full outer join keeping every row from both sides, coalescing shared keys and NULL-filling unmatched columns (supports mapped keys and inline `{ select }`).",
+      "example": ".fullJoin(other, { on: \"symbol\", select: { other_px: \"price\" } })"
+    },
+    "crossJoin": {
+      "summary": "Cartesian product (`CROSS JOIN`) pairing every left row with every right row, with optional `where` filter, `suffix`, and inline `{ select }`.",
+      "example": "days.crossJoin(scenarios, { where: (l, r) => l.day.ge(r.start_day) })"
     },
     "semiJoin": {
       "summary": "Keep left rows matching at least one right row (including multi-column key filters) without adding right columns.",
@@ -288,8 +300,8 @@
       "example": ".antiJoin(exclusions, { on: \"symbol\" })"
     },
     "asofJoin": {
-      "summary": "Join each left row to the nearest right row in time (backward by default; optional `recordedAt` guard).",
-      "example": ".asofJoin(quotes, { on: \"symbol\", time: \"ts\", direction: \"backward\" })"
+      "summary": "Join each left row to the nearest right row in time (supports mapped `on` keys, role-defaulted `tieBreak` from `tieBreakSeq`/`uniqueOrder`/`uniqueKeys`, inline `{ select }`, and optional `recordedAt` guard).",
+      "example": ".asofJoin(quotes, { on: { sym: \"ticker\" }, time: \"ts\", select: [\"bid\", \"ask\"] })"
     },
     "union": {
       "summary": "Vertically concatenate two or more frames that share matching column names, types, and nullability (`UNION ALL`).",
@@ -720,8 +732,16 @@
       "example": "r.tag.stringAgg(\", \")"
     },
     "shift": {
-      "summary": "Read the value `n` rows earlier in the partition (`shift(1)` is previous row; `shift(-1)` looks ahead).",
-      "example": "r.close.shift(1, { by: \"symbol\", orderBy: asc(\"date\") })"
+      "summary": "Read the value `n` rows earlier in the partition (`shift(1)` is previous row; `shift(-1)` looks ahead); accepts a `window()` spec and optional out-of-bounds `default` fill value.",
+      "example": "r.close.shift(1, { by: \"symbol\", orderBy: asc(\"date\"), default: 0 })"
+    },
+    "lag": {
+      "summary": "Causal backward shift reading `n` rows earlier (default `n = 1`, `n >= 0`; alias for `shift(n, opts)` with optional `window()` spec and out-of-bounds `default` fill).",
+      "example": "r.close.lag(1, { by: \"symbol\", orderBy: asc(\"date\"), default: 0 })"
+    },
+    "lead": {
+      "summary": "Forward lookahead shift reading `n` rows later (default `n = 1`, `n >= 0`; alias for `shift(-n, opts)` with optional `window()` spec and out-of-bounds `default` fill; flagged by `checkCausal()`).",
+      "example": "r.close.lead(1, { by: \"symbol\", orderBy: asc(\"date\") })"
     },
     "min": {
       "summary": "Minimum non-NULL, non-NaN value across the group or window.",

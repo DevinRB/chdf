@@ -64,8 +64,10 @@ export const DIRS = ["asc", "desc"] as const;
 export const NULLS = ["first", "last"] as const;
 export const SUPPORTS = ["joint", "perLeaf"] as const;
 export const GRANULARITIES = ["time", "sequence"] as const;
-/** The kinds of join. The first is the default. */
+/** The kinds of join accepted by `Frame.join`. The first is the default. */
 export const JOINS = ["inner", "left", "full", "semi", "anti"] as const;
+/** The kinds of join permitted in plan IR (including `"cross"` from `crossJoin`, decision 0189). */
+export const IR_JOINS = ["inner", "left", "full", "semi", "anti", "cross"] as const;
 export const ASOF_JOINS = ["left", "inner"] as const;
 export const CARDINALITIES = ["1:1", "m:1", "1:m", "m:m"] as const;
 export const DIRECTIONS = ["backward", "forward"] as const;
@@ -1935,17 +1937,95 @@ export class Ex {
     if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).anyLast(), "agg", aggRt(this.rt));
     return this.#reduce("anyLast", aggRt(this.rt));
   }
-  /** The value `n` rows earlier in the partition's order; a negative `n` looks ahead. */
-  shift(n: unknown = 1, options?: { by?: unknown; orderBy?: unknown }): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).shift(n, options), "row", nullable(this.rt));
+  /** The value `n` rows earlier in the partition's order; a negative `n` looks ahead. Optional `default` fills only out-of-bounds edges (decision 0189). */
+  shift(n: unknown = 1, options?: unknown): Ex {
+    const opt = extractPartitionOptions(options, "shift", true);
+    if (isDeferred(this) || (opt.hasDefault && isDeferred(opt.defaultVal))) {
+      return defer(
+        (s) =>
+          resolveDeferred(this, s).shift(
+            n,
+            opt.hasDefault
+              ? { ...(opt.hasBy ? { by: opt.by } : {}), ...(opt.orderBy !== undefined ? { orderBy: opt.orderBy } : {}), default: resolveDeferred(opt.defaultVal, s) }
+              : options,
+          ),
+        "row",
+        nullable(this.rt),
+      );
+    }
     if (this.grain !== "row") fail("E-COMBO", "shift() can only be called on a row expression.");
     if (!Number.isSafeInteger(n)) fail("E-TYPE", `shift() requires an integer row offset, got ${String(n)}.`);
-    const node: Node = freeze({ kind: "shift", arg: this.node, n: (n as number) + 0, by: keys(options?.by), orderBy: order(options?.orderBy) });
-    if (options?.by === undefined) OMITTED_BY.add(node);
-    return this.#derive(node, nullable(this.rt));
+    const offset = (n as number) + 0;
+    const byNodes = keys(opt.by);
+    const orderNodes = order(opt.orderBy);
+    const node: Node = freeze({ kind: "shift", arg: this.node, n: offset, by: byNodes, orderBy: orderNodes });
+    if (!opt.hasBy) OMITTED_BY.add(node);
+    const shifted = this.#derive(node, nullable(this.rt));
+    if (!opt.hasDefault || opt.defaultVal === null) return shifted;
+    const rhs = this.#operand(opt.defaultVal);
+    if (this.rt.kind !== "any" && rhs.rt.kind !== "any" && rhs.rt.text !== this.rt.text) {
+      fail("E-TYPE", `shift({ default }) requires a value of type ${name(this.rt)}, not ${name(rhs.rt)}.`);
+    }
+    if (!this.rt.nullable && this.rt.kind !== "any") {
+      return shifted.fillNull(rhs);
+    }
+    const markerNode: Node = freeze({ kind: "shift", arg: lit(1, t.UInt8.rt), n: offset, by: byNodes, orderBy: orderNodes });
+    if (!opt.hasBy) OMITTED_BY.add(markerNode);
+    const isOob: Node = freeze({ kind: "unary", op: "IS_NULL", arg: markerNode });
+    const outRt = this.rt.kind === "any" ? nullable(rhs.rt, true) : nullable(this.rt, this.rt.nullable || rhs.rt.nullable);
+    return this.#derive(freeze({ kind: "case", branches: freeze([freeze([isOob, rhs.node] as const)]), otherwise: shifted.node }), outRt);
+  }
+  /** Causal backward alias for `shift(n, options)` (`n >= 0`, default `1`, decision 0189). */
+  lag(n: unknown = 1, options?: unknown): Ex {
+    const opt = extractPartitionOptions(options, "lag", true);
+    if (isDeferred(this) || (opt.hasDefault && isDeferred(opt.defaultVal))) {
+      return defer(
+        (s) =>
+          resolveDeferred(this, s).lag(
+            n,
+            opt.hasDefault
+              ? { ...(opt.hasBy ? { by: opt.by } : {}), ...(opt.orderBy !== undefined ? { orderBy: opt.orderBy } : {}), default: resolveDeferred(opt.defaultVal, s) }
+              : options,
+          ),
+        "row",
+        nullable(this.rt),
+      );
+    }
+    if (this.grain !== "row") fail("E-COMBO", "lag() can only be called on a row expression.");
+    if (!Number.isSafeInteger(n) || (n as number) < 0) {
+      fail("E-TYPE", `lag() requires a non-negative integer row offset >= 0, got ${String(n)}.`, {
+        ...(typeof n === "number" && Number.isSafeInteger(n) && n < 0 ? { suggestion: `Use lead(${-n}) to look forward.` } : {}),
+      });
+    }
+    return this.shift(n, options);
+  }
+  /** Forward look-ahead alias for `shift(-n, options)` (`n >= 0`, default `1`; flagged by `checkCausal`, decision 0189). */
+  lead(n: unknown = 1, options?: unknown): Ex {
+    const opt = extractPartitionOptions(options, "lead", true);
+    if (isDeferred(this) || (opt.hasDefault && isDeferred(opt.defaultVal))) {
+      return defer(
+        (s) =>
+          resolveDeferred(this, s).lead(
+            n,
+            opt.hasDefault
+              ? { ...(opt.hasBy ? { by: opt.by } : {}), ...(opt.orderBy !== undefined ? { orderBy: opt.orderBy } : {}), default: resolveDeferred(opt.defaultVal, s) }
+              : options,
+          ),
+        "row",
+        nullable(this.rt),
+      );
+    }
+    if (this.grain !== "row") fail("E-COMBO", "lead() can only be called on a row expression.");
+    if (!Number.isSafeInteger(n) || (n as number) < 0) {
+      fail("E-TYPE", `lead() requires a non-negative integer row offset >= 0, got ${String(n)}.`, {
+        ...(typeof n === "number" && Number.isSafeInteger(n) && n < 0 ? { suggestion: `Use lag(${-n}) to look backward.` } : {}),
+      });
+    }
+    return this.shift(-(n as number), options);
   }
   /** This row less the one `n` rows earlier. */
-  diff(n?: unknown, options?: { by?: unknown; orderBy?: unknown }): Ex {
+  diff(n?: unknown, options?: unknown): Ex {
+    extractPartitionOptions(options, "diff", false);
     if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).diff(n, options), "row", ANY);
     return this.sub(this.shift(n, options));
   }
@@ -1954,7 +2034,8 @@ export class Ex {
    * `x − prev` is, so the quotient rounds once. A decimal quotient would be a decimal (S13), so for a decimal each
    * side of the division is a `Float64` first.
    */
-  pctChange(n?: unknown, options?: { by?: unknown; orderBy?: unknown }): Ex {
+  pctChange(n?: unknown, options?: unknown): Ex {
+    extractPartitionOptions(options, "pctChange", false);
     if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).pctChange(n, options), "row", nullable(FLOAT));
     if (!isNumeric(this.rt)) fail("E-TYPE", `pctChange() requires a numeric expression, not ${name(this.rt)}.`);
     const prev = this.shift(n, options);
@@ -2067,9 +2148,11 @@ export class Ex {
    * A sliding window, over elapsed time on one column or over a count of rows. `minPeriods` is 0 unless given, and
    * always written: a window is a set of rows, and a reduction over it gives what S4 gives over those rows.
    */
-  roll(options: { window?: unknown; on?: unknown; closed?: unknown; rows?: unknown; orderBy?: unknown; by?: unknown; minPeriods?: unknown; support?: unknown }): Ex {
+  roll(options: unknown): Ex {
     if (isDeferred(this)) return defer((scope) => resolveDeferred(this, scope).roll(options), "row", aggRt(this.rt));
-    const all = given(options, "roll", "window", "on", "closed", "rows", "orderBy", "by", "minPeriods", "support");
+    const all = isWindowSpec(options)
+      ? ({ ...options } as Record<string, unknown>)
+      : given(options, "roll", "window", "on", "closed", "rows", "orderBy", "by", "minPeriods", "support");
     const timed = all["window"] !== undefined;
     if (timed === (all["rows"] !== undefined)) fail("E-TYPE", "roll() requires exactly one of { window } (time-based) or { rows } (row-based).");
     // What one form takes and the other does not is refused, never dropped: `closed` with rows, `orderBy` with a window.
@@ -2084,15 +2167,27 @@ export class Ex {
     if (all["by"] === undefined) OMITTED_BY.add(scope);
     return this.#scope(scope, nullable(this.rt));
   }
-  cum(options?: { by?: unknown; orderBy?: unknown; support?: unknown }): Ex {
+  cum(options?: unknown): Ex {
+    const opt = extractPartitionOptions(options, "cum", false);
     if (isDeferred(this)) return defer((scope) => resolveDeferred(this, scope).cum(options), "row", this.rt);
-    const scope: Scope = { kind: "cum", by: keys(options?.by), orderBy: order(options?.orderBy), support: support(options) };
-    if (options?.by === undefined) OMITTED_BY.add(scope);
+    const scope: Scope = { kind: "cum", by: keys(opt.by), orderBy: order(opt.orderBy), support: support(opt) };
+    if (!opt.hasBy) OMITTED_BY.add(scope);
     return this.#scope(scope);
   }
-  over(options?: { by?: unknown; support?: unknown }): Ex {
-    if (isDeferred(this)) return defer((scope) => resolveDeferred(this, scope).over(options), "row", this.rt);
-    return this.#scope({ kind: "over", by: keys(options?.by), support: support(options) });
+  over(options?: unknown): Ex {
+    if (isDeferred(this)) {
+      const outRt = isWindowSpec(options) && (options.rows !== undefined || options.window !== undefined) ? aggRt(this.rt) : this.rt;
+      return defer((scope) => resolveDeferred(this, scope).over(options), "row", outRt);
+    }
+    if (isWindowSpec(options)) {
+      if (options.rows !== undefined || options.window !== undefined) return this.roll(options);
+      if (this.grain !== "agg") fail("E-COMBO", "over() can only be applied to an aggregate reduction.");
+      const wOrder = options.orderBy !== undefined ? order(options.orderBy) : [];
+      const body = wOrder.length ? this.#derive(withOrder(this.node, wOrder), this.rt) : this;
+      return body.#scope({ kind: "over", by: keys(options.by), support: support(options) });
+    }
+    const opt = options === undefined ? {} : given(options, "over", "by", "support");
+    return this.#scope({ kind: "over", by: keys(opt["by"]), support: support(opt) });
   }
 
   // ---- helpers ---------------------------------------------------------------
@@ -3240,9 +3335,128 @@ export function count(): Ex {
   return new Ex(freeze({ kind: "agg", kernel: "count", args: freeze([]), options: freeze({}), where: null, distinct: false }), "agg", UINT64, false);
 }
 
+/** Frozen reusable window specification built by `window(...)` (decision 0189). */
+class WindowSpecImpl {
+  declare readonly by?: unknown;
+  declare readonly orderBy?: unknown;
+  declare readonly rows?: number;
+  declare readonly window?: unknown;
+  declare readonly on?: unknown;
+  declare readonly closed?: "right" | "both";
+  declare readonly minPeriods?: number;
+  declare readonly support?: Support;
+
+  constructor(fields: Readonly<Record<string, unknown>>) {
+    for (const [key, value] of Object.entries(fields)) {
+      Object.defineProperty(this, key, { value, enumerable: true, writable: false, configurable: false });
+    }
+    Object.freeze(this);
+  }
+
+  rowNumber(): Ex { return ranking("rowNumber").over(this); }
+  rank(): Ex { return ranking("rank").over(this); }
+  denseRank(): Ex { return ranking("denseRank").over(this); }
+  ntile(n: unknown): Ex { return ranking("ntile", undefined, n).over(this); }
+  percentRank(): Ex { return ranking("percentRank").over(this); }
+  cumeDist(): Ex { return ranking("cumeDist").over(this); }
+  nthValue(expr: unknown, n: unknown): Ex { return nthValue(expr, n).over(this); }
+
+  [INSPECT](): string {
+    const parts = Object.keys(this).map((k) => `${k}: ${JSON.stringify((this as unknown as Record<string, unknown>)[k])}`);
+    return `WindowSpec(${parts.join(", ")})`;
+  }
+}
+
+for (const prop of ["by", "orderBy", "rows", "window", "on", "closed", "minPeriods", "support"] as const) {
+  Object.defineProperty(WindowSpecImpl.prototype, prop, { value: undefined, enumerable: false, writable: false, configurable: false });
+}
+strict(WindowSpecImpl.prototype, { rowNumber: 0, rank: 0, denseRank: 0, ntile: 1, percentRank: 0, cumeDist: 0, nthValue: 2 });
+Object.freeze(WindowSpecImpl.prototype);
+
+/** True only for genuine `WindowSpecImpl` instances built by `window(...)` (decision 0189). */
+export function isWindowSpec(value: unknown): value is WindowSpecImpl {
+  return value !== null && typeof value === "object" && Object.getPrototypeOf(value) === WindowSpecImpl.prototype;
+}
+
+/** Validate and unpack `{ by?, orderBy?, default?, support? }` or a partition `WindowSpec` (decision 0189). */
+function extractPartitionOptions(
+  options: unknown,
+  what: "shift" | "lag" | "lead" | "diff" | "pctChange" | "cum",
+  allowDefault: boolean,
+): {
+  readonly by: unknown;
+  readonly orderBy: unknown;
+  readonly hasBy: boolean;
+  readonly support: unknown;
+  readonly hasDefault: boolean;
+  readonly defaultVal: unknown;
+} {
+  if (isWindowSpec(options)) {
+    if (options.rows !== undefined || options.window !== undefined || options.on !== undefined || options.closed !== undefined || options.minPeriods !== undefined) {
+      fail("E-TYPE", `${what}() cannot use a rolling window spec ({ rows } / { window } / { minPeriods }); pass a partition/order window without rolling bounds.`);
+    }
+    return {
+      by: options.by,
+      orderBy: options.orderBy,
+      hasBy: Object.prototype.hasOwnProperty.call(options, "by") && options.by !== undefined,
+      support: options.support,
+      hasDefault: false,
+      defaultVal: undefined,
+    };
+  }
+  const allowed = allowDefault ? ["by", "orderBy", "default"] : what === "cum" ? ["by", "orderBy", "support"] : ["by", "orderBy"];
+  const opt = options === undefined ? {} : given(options, what, ...allowed);
+  return {
+    by: opt["by"],
+    orderBy: opt["orderBy"],
+    hasBy: opt["by"] !== undefined,
+    support: opt["support"],
+    hasDefault: allowDefault && opt["default"] !== undefined,
+    defaultVal: allowDefault ? opt["default"] : undefined,
+  };
+}
+
+/** Build a frozen reusable `WindowSpec` object validated eagerly at creation time (decision 0189). */
+export function windowSpec(options?: unknown): WindowSpecImpl {
+  const all = options === undefined ? {} : given(options, "window", "by", "orderBy", "rows", "window", "on", "closed", "minPeriods", "support");
+  const hasRows = all["rows"] !== undefined;
+  const hasWindow = all["window"] !== undefined;
+  if (hasRows && hasWindow) fail("E-TYPE", "window() cannot specify both { rows } and { window }.");
+  if (!hasWindow && all["on"] !== undefined) fail("E-TYPE", "window({ on }) requires { window }.");
+  if (!hasWindow && all["closed"] !== undefined) fail("E-TYPE", "window({ closed }) requires { window }.");
+  if (!hasRows && !hasWindow && all["minPeriods"] !== undefined) fail("E-TYPE", "window({ minPeriods }) requires { rows } or { window }.");
+  if (hasWindow && all["orderBy"] !== undefined) fail("E-TYPE", "window() with time-based { window } cannot specify { orderBy }; use { on } instead.");
+
+  const out: Record<string, unknown> = {};
+  if (all["by"] !== undefined) {
+    keys(all["by"]);
+    out["by"] = Array.isArray(all["by"]) ? freeze([...all["by"]]) : all["by"];
+  }
+  if (all["orderBy"] !== undefined) {
+    order(all["orderBy"]);
+    out["orderBy"] = Array.isArray(all["orderBy"]) ? freeze([...all["orderBy"]]) : all["orderBy"];
+  }
+  if (hasRows) out["rows"] = natural(all["rows"], "A window of rows", 1);
+  if (hasWindow) {
+    fixedDuration(all["window"]);
+    out["window"] = Array.isArray(all["window"]) ? freeze([...all["window"]]) : all["window"];
+    if (all["on"] !== undefined) {
+      timeColumn(all["on"]);
+      out["on"] = all["on"];
+    }
+    if (all["closed"] !== undefined) {
+      out["closed"] = choice<"right" | "both">(all["closed"], "closed", "right", "both");
+    }
+  }
+  if (all["minPeriods"] !== undefined) out["minPeriods"] = natural(all["minPeriods"], "minPeriods");
+  if (all["support"] !== undefined) out["support"] = choice<Support>(all["support"], "support", ...SUPPORTS);
+  return new WindowSpecImpl(out);
+}
+
 /**
- * `rowNumber`, `rank`, `denseRank`, `ntile`, `percentRank`, and `cumeDist` (decisions 0073, 0150): with no order given,
- * the verb writes the frame's event time and tie-break into the plan (`withOrder`, spec §8.5), as for first.
+ * `rowNumber`, `rank`, `denseRank`, `ntile`, `percentRank`, and `cumeDist` (decisions 0073, 0150, 0189): with no order given,
+ * the verb writes the frame's event time and tie-break into the plan (`withOrder`, spec §8.5), as for first. Passing `{ by }`
+ * or a `WindowSpec` scopes the ranking immediately with `.over(...)`, returning a row-grain `Ex`.
  */
 export function ranking(
   kernel: "rowNumber" | "rank" | "denseRank" | "ntile" | "percentRank" | "cumeDist",
@@ -3256,16 +3470,19 @@ export function ranking(
     }
     buckets = n + 0;
   }
-  const spec = (options === undefined ? {} : given(options, kernel, "orderBy")) as { orderBy?: unknown };
+  if (isWindowSpec(options)) {
+    return ranking(kernel, undefined, n).over(options);
+  }
+  const spec = (options === undefined ? {} : given(options, kernel, "by", "orderBy")) as { by?: unknown; orderBy?: unknown };
   // Written as a sort writes its keys, each in its own direction: no key need be turned over, as one of first's is (#210).
-  const keys = spec.orderBy === undefined ? [] : order(spec.orderBy);
+  const orderKeys = spec.orderBy === undefined ? [] : order(spec.orderBy);
   const rt = kernel === "percentRank" || kernel === "cumeDist" ? FLOAT : UINT64;
-  return new Ex(
+  const agg = new Ex(
     freeze({
       kind: "agg",
       kernel,
       args: freeze([]),
-      options: freeze({ ...(buckets === undefined ? {} : { n: buckets }), ...(keys.length ? { orderBy: keys } : {}) }),
+      options: freeze({ ...(buckets === undefined ? {} : { n: buckets }), ...(orderKeys.length ? { orderBy: orderKeys } : {}) }),
       where: null,
       distinct: false,
     }),
@@ -3273,18 +3490,24 @@ export function ranking(
     rt,
     false,
   );
+  return spec.by !== undefined ? agg.over({ by: spec.by }) : agg;
 }
 
-/** `nthValue(expr, n, options?)`: the 1-based `n`-th value in the partition window frame (decision 0150). */
+/** `nthValue(expr, n, options?)`: the 1-based `n`-th value in the partition window frame (decisions 0150, 0189). */
 export function nthValue(expr: unknown, n: unknown, options?: unknown): Ex {
   if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1) {
     fail("E-TYPE", `nthValue() requires a positive integer position >= 1, got ${String(n)}.`);
   }
-  if (isDeferred(expr)) return defer((scope) => nthValue(resolveDeferred(expr, scope), n, options), "agg", ANY);
+  if (isWindowSpec(options)) {
+    if (isDeferred(expr)) return defer((scope) => nthValue(resolveDeferred(expr, scope), n, options), "row", ANY);
+    return nthValue(expr, n).over(options);
+  }
+  const spec = (options === undefined ? {} : given(options, "nthValue", "by", "orderBy")) as { by?: unknown; orderBy?: unknown };
+  const hasBy = spec.by !== undefined;
+  if (isDeferred(expr)) return defer((scope) => nthValue(resolveDeferred(expr, scope), n, options), hasBy ? "row" : "agg", ANY);
   const target = row(expr, "The expression of nthValue");
-  const spec = (options === undefined ? {} : given(options, "nthValue", "orderBy")) as { orderBy?: unknown };
   const ord = ordered(spec, "nthValue");
-  return new Ex(
+  const agg = new Ex(
     freeze({
       kind: "agg",
       kernel: "nthValue",
@@ -3297,6 +3520,7 @@ export function nthValue(expr: unknown, n: unknown, options?: unknown): Ex {
     nullable(target.rt, true),
     false,
   );
+  return hasBy ? agg.over({ by: spec.by }) : agg;
 }
 
 /** Shared builder for `coalesce`, `greatest`, and `least` (decisions 0150, 0184). */
@@ -3496,9 +3720,9 @@ strict(Ex.prototype, {
   at: 1, keys: 0, jsonPath: 2, jsonHas: 1, jsonKeys: 1, tupleAt: 1, tupleField: 1, plus: 1, minus: 1, matches: 1, unbrand: 0,
   count: 0, nunique: "1 approx", sum: 1, sumOrNull: 0, first: "1 orderBy", last: "1 orderBy",
   groupArray: 0, groupUniqArray: 0, stringAgg: 1, any: 0, anyLast: 0,
-  shift: "2 by orderBy", diff: "2 by orderBy",
-  pctChange: "2 by orderBy", mean: 0, min: 0, max: 0, quantile: "2 approx", median: "1 approx", std: "1 ddof", var: "1 ddof", cov: "2 ddof", corr: 1,
+  shift: 2, lag: 2, lead: 2, diff: 2,
+  pctChange: 2, mean: 0, min: 0, max: 0, quantile: "2 approx", median: "1 approx", std: "1 ddof", var: "1 ddof", cov: "2 ddof", corr: 1,
   wavg: 1, ewm: "1 halflife orderBy", where: 1, distinct: 0,
-  roll: "1 window on closed rows orderBy by minPeriods support", cum: "1 by orderBy support", over: "1 by support",
+  roll: 1, cum: 1, over: 1,
 });
 Object.freeze(Ex.prototype);

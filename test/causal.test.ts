@@ -1055,3 +1055,49 @@ test("decision 0191 (#577) [fixture]: checkCausal().text renders readable summar
   assert.equal(explicitAsOfCert.text.includes("Hint:"), false, explicitAsOfCert.text);
 });
 
+test("L12 [fixture]: (decision 0189, #571) checkCausal() accepts lag (with default), flags lead (with default) as lookahead, and checks crossJoin clock bounds", () => {
+  const trades = tableRef("m", "t571", {
+    sym: t.String,
+    ts: t.DateTime("UTC"),
+    seq: t.UInt64,
+    px: t.Float64,
+    opt_px: t.Nullable(t.Float64),
+  }).withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq", knownAt: { column: "ts" } });
+
+  // lag() is causal (both without default and with out-of-bounds default on non-nullable & nullable columns)
+  const causalLag = trades.assign((r) => ({
+    prev_px: r.px.lag(1, { by: "sym", orderBy: ["ts", "seq"], default: 0 }),
+    prev_opt: r.opt_px.lag(1, { by: "sym", orderBy: ["ts", "seq"], default: 0 }),
+  }));
+  assert.equal(causalLag.checkCausal().ok, true);
+
+  // lead() is non-causal lookahead (with and without default, on non-nullable & nullable columns)
+  const lookaheadLead = trades.assign((r) => ({
+    next_px: r.px.lead(1, { by: "sym", orderBy: ["ts", "seq"] }),
+  }));
+  assert.equal(lookaheadLead.checkCausal().ok, false);
+  assert.ok(lookaheadLead.checkCausal().violations.length >= 1);
+
+  const lookaheadLeadDef = trades.assign((r) => ({
+    next_opt: r.opt_px.lead(1, { by: "sym", orderBy: ["ts", "seq"], default: 0 }),
+  }));
+  assert.equal(lookaheadLeadDef.checkCausal().ok, false);
+  assert.ok(lookaheadLeadDef.checkCausal().violations.length >= 1);
+
+  // crossJoin against a table with knownAt: causal when where proves right.knownAt <= left.knownAt, violation when unbounded!
+  const events = tableRef("m", "e571", {
+    ev_ts: t.DateTime("UTC"),
+    val: t.Float64,
+  }).withRoles({ eventTime: "ev_ts", knownAt: { column: "ev_ts" } });
+
+  const boundedCross = trades.crossJoin(events, { where: (l, r) => r.ev_ts.le(l.ts) });
+  assert.equal(boundedCross.checkCausal().ok, true);
+
+  const unboundedCross = trades.crossJoin(events);
+  assert.equal(unboundedCross.checkCausal().ok, false);
+  assert.ok(unboundedCross.checkCausal().violations.length >= 1);
+
+  // crossJoin against a static unclocked scenario table is causal
+  const scenarios = tableRef("m", "sc571", { scen: t.String, shock: t.Float64 });
+  assert.equal(trades.crossJoin(scenarios).checkCausal().ok, true);
+});

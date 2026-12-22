@@ -1341,7 +1341,7 @@ export type PlanNode =
   | { readonly kind: "limitBy"; readonly source: PlanNode; readonly n: number; readonly offset: number; readonly by: readonly Ident[] }
   | {
       readonly kind: "join";
-      readonly how: "inner" | "left" | "full" | "semi" | "anti";
+      readonly how: "inner" | "left" | "full" | "semi" | "anti" | "cross";
       readonly left: PlanNode;
       readonly right: PlanNode;
       /** Equality on same-named columns; keys merge in the output (S9). */
@@ -1972,6 +1972,76 @@ export interface OverOptions {
   readonly support?: Support;
 }
 
+export declare const windowSpecTag: unique symbol;
+
+/** Whether a reusable `WindowSpec` defines a partition/order window or a sliding rolling frame (decision 0189). */
+export type WindowKind = "partition" | "roll";
+
+/** Partition/order options for `window(...)` without a sliding frame (decision 0189). */
+export interface WindowPartitionOptions {
+  readonly by?: ColumnRef | readonly ColumnRef[];
+  readonly orderBy?: OrderSpec;
+  readonly support?: Support;
+  readonly rows?: never;
+  readonly window?: never;
+  readonly on?: never;
+  readonly closed?: never;
+  readonly minPeriods?: never;
+}
+
+/**
+ * Frozen reusable window specification built by `window(...)` (decision 0189).
+ * Pass directly to `.over(w)`, `.cum(w)`, `.roll(w)`, `.shift(n, w)`, `.lag(n, w)`, `.lead(n, w)`,
+ * `.diff(n, w)`, `.pctChange(n, w)`, spread `{ ...w, default }`, or call bound ranking helpers directly on `w`.
+ */
+export interface WindowSpec<K extends WindowKind = WindowKind> {
+  readonly [windowSpecTag]: K;
+  readonly then?: never;
+  readonly by?: ColumnRef | readonly ColumnRef[];
+  readonly orderBy?: OrderSpec;
+  readonly rows?: number;
+  readonly window?: FixedDurationInput;
+  readonly on?: ColumnRef;
+  readonly closed?: "right" | "both";
+  readonly minPeriods?: number;
+  readonly support?: Support;
+  /** 1-based row number within this window's partition and order (`rowNumber().over(this)`). */
+  rowNumber(): Expr<TInt<64, false>, false>;
+  /** Competition rank (1, 1, 3) within this window's partition and order (`rank().over(this)`). */
+  rank(): Expr<TInt<64, false>, false>;
+  /** Dense rank (1, 1, 2) within this window's partition and order (`denseRank().over(this)`). */
+  denseRank(): Expr<TInt<64, false>, false>;
+  /** Assigns ordered partition rows into `n` roughly equal 1-based buckets (`ntile(n).over(this)`). */
+  ntile(n: number): Expr<TInt<64, false>, false>;
+  /** Relative rank `(rank - 1) / (partitionRows - 1)` in `[0, 1]` as `Float64` (`percentRank().over(this)`). */
+  percentRank(): Expr<TFloat, false>;
+  /** Cumulative distribution `peersOrBefore / partitionRows` in `(0, 1]` as `Float64` (`cumeDist().over(this)`). */
+  cumeDist(): Expr<TFloat, false>;
+  /** Value of `expr` at the 1-based `n`-th row of this window's partition (`nthValue(expr, n).over(this)`). */
+  nthValue<T extends ValidType>(expr: Typed<"row", T, boolean>, n: number): Expr<T, true>;
+}
+
+/** Out-of-bounds fallback value accepted by `shift` / `lag` / `lead` `{ default }` (decision 0189). */
+export type ShiftDefault<T extends ValidType, N2 extends boolean = boolean> =
+  | Lit<T>
+  | Typed<"row" | "scalar", T, N2>
+  | null;
+
+/** Result nullability for `shift` / `lag` / `lead`: narrows to receiver/default nullability when a non-null `default` fills partition edges (decision 0189). */
+export type ShiftNull<N extends boolean, D> =
+  [D] extends [undefined] ? true :
+  [D] extends [null] ? true :
+  [D] extends [Typed<"row" | "scalar", ValidType, infer N2>] ? Or<N, N2> :
+  null extends D ? true :
+  undefined extends D ? true :
+  N;
+
+/** Options for `shift`, `lag`, and `lead`, including out-of-bounds `default` fill (decision 0189). */
+export interface ShiftOptions<T extends ValidType = ValidType, D = ShiftDefault<T> | undefined> extends PartitionOrder {
+  /** Fallback value used only when the shifted position falls past the partition edge (preserves actual in-partition NULLs). */
+  readonly default?: D;
+}
+
 export declare const placeholderTag: unique symbol;
 export declare const requiredTag: unique symbol;
 
@@ -2299,8 +2369,24 @@ export interface CommonKernels<T extends ValidType, N extends boolean> {
   any(): Agg<T, AggNull<T>>;
   /** Arbitrary last non-NULL value from the group or window (ClickHouse `anyLastOrNull`; decision 0177). */
   anyLast(): Agg<T, AggNull<T>>;
-  /** The value `n` rows earlier in the partition's order. A negative `n` looks ahead. */
-  shift(n?: number, options?: PartitionOrder): Expr<T, true>;
+  /** The value `n` rows earlier in the partition's order. A negative `n` looks ahead. Optional `default` fills only out-of-bounds edges (decision 0189). */
+  shift<D extends ShiftDefault<T> | undefined = undefined>(
+    n?: number,
+    options?: PartitionOrder & { readonly default?: D },
+  ): Expr<T, ShiftNull<N, D>>;
+  shift(n: number, spec: WindowSpec<"partition">): Expr<T, true>;
+  /** Causal backward alias for `shift(n, options)` (`n >= 0`, default `1`, decision 0189). */
+  lag<D extends ShiftDefault<T> | undefined = undefined>(
+    n?: number,
+    options?: PartitionOrder & { readonly default?: D },
+  ): Expr<T, ShiftNull<N, D>>;
+  lag(n: number, spec: WindowSpec<"partition">): Expr<T, true>;
+  /** Forward look-ahead alias for `shift(-n, options)` (`n >= 0`, default `1`; flagged by `checkCausal`, decision 0189). */
+  lead<D extends ShiftDefault<T> | undefined = undefined>(
+    n?: number,
+    options?: PartitionOrder & { readonly default?: D },
+  ): Expr<T, ShiftNull<N, D>>;
+  lead(n: number, spec: WindowSpec<"partition">): Expr<T, true>;
 }
 
 export interface StringKernels {
@@ -2348,8 +2434,10 @@ export interface NumericKernels<T extends NumLike> {
   ewm(options: { readonly halflife: FixedDurationInput | { readonly rows: number }; readonly orderBy?: OrderSpec }): Agg<FloatOf<T>, true>;
   /** Difference from the value `n` rows earlier (`x - x.shift(n)`). */
   diff(n?: number, options?: PartitionOrder): Expr<Arith<"sub", T, T> extends ValidType ? Arith<"sub", T, T> : TAny, true>;
+  diff(n: number, spec: WindowSpec<"partition">): Expr<Arith<"sub", T, T> extends ValidType ? Arith<"sub", T, T> : TAny, true>;
   /** `(x − prev) / prev`, where `prev` is `shift(n)`, as a `Float64`. */
   pctChange(n?: number, options?: PartitionOrder): Expr<FloatOf<T>, true>;
+  pctChange(n: number, spec: WindowSpec<"partition">): Expr<FloatOf<T>, true>;
 }
 
 export interface BoolKernels {
@@ -2371,10 +2459,15 @@ export interface AggOps<T extends ValidType, N extends boolean> {
    * one shared window and defines one sample (S21).
    */
   roll(options: RollOptions): Expr<T, true>;
+  roll(spec: WindowSpec<"roll">): Expr<T, true>;
   /** Running cumulative reduction from partition start through the current row. */
   cum(options?: CumOptions): Expr<T, N>;
-  /** Partition-wide window broadcast without collapsing rows. */
+  cum(spec: WindowSpec<"partition">): Expr<T, N>;
+  /** Partition-wide window broadcast without collapsing rows (or rolling window when passed a rolling `WindowSpec`, decision 0189). */
   over(options?: OverOptions): Expr<T, N>;
+  over(spec: WindowSpec<"partition">): Expr<T, N>;
+  over(spec: WindowSpec<"roll">): Expr<T, true>;
+  over(spec: WindowSpec): Expr<T, boolean>;
 }
 
 // ---- Accessors: hang off expressions, never off column namespaces (L2) ------
@@ -2963,27 +3056,57 @@ export declare const law: {
 export declare function count(): Agg<TInt<64, false>, false>;
 
 /**
+ * Build a frozen reusable window specification (`WindowSpec`) shared across `.over(w)`, `.cum(w)`, `.roll(w)`,
+ * `.shift`/`.lag`/`.lead`/`.diff`/`.pctChange`, and bound ranking helpers `w.rowNumber()` / `w.rank()` / `w.ntile(n)` / … (decision 0189).
+ */
+export declare function window(options?: WindowPartitionOptions): WindowSpec<"partition">;
+export declare function window(options: RollOptions): WindowSpec<"roll">;
+
+/**
  * A row's place in the order of its partition, from 1: window kernels under `over` (decision 0065), free functions for the reason
  * `count()` is one. `rowNumber` numbers every row, so its order must be total within the partition (S1). `rank` gives the rows
  * that tie in the order one rank, the place of the first of them, and `denseRank` the number of distinct places before them and 1:
- * neither depends on how tied rows are taken. The order is the one given, or the frame's event time and tie-break (§8.5). Under any
- * other scope, without one, and with a combinator, `E-COMBO` (decision 0073).
+ * neither depends on how tied rows are taken. The order is the one given, or the frame's event time and tie-break (§8.5). Passing
+ * `{ by }` or a `WindowSpec` scopes the ranking in a single call, returning a row `Expr` directly (decision 0189). Under any other
+ * scope, without one, and with a combinator, `E-COMBO` (decision 0073).
  */
-export declare function rowNumber(options?: { readonly orderBy?: OrderSpec }): Agg<TInt<64, false>, false>;
-export declare function rank(options?: { readonly orderBy?: OrderSpec }): Agg<TInt<64, false>, false>;
-export declare function denseRank(options?: { readonly orderBy?: OrderSpec }): Agg<TInt<64, false>, false>;
+export declare function rowNumber(options?: { readonly by?: never; readonly orderBy?: OrderSpec }): Agg<TInt<64, false>, false>;
+export declare function rowNumber(options: { readonly by: ColumnRef | readonly ColumnRef[]; readonly orderBy?: OrderSpec }): Expr<TInt<64, false>, false>;
+export declare function rowNumber(spec: WindowSpec<"partition">): Expr<TInt<64, false>, false>;
+export declare function rank(options?: { readonly by?: never; readonly orderBy?: OrderSpec }): Agg<TInt<64, false>, false>;
+export declare function rank(options: { readonly by: ColumnRef | readonly ColumnRef[]; readonly orderBy?: OrderSpec }): Expr<TInt<64, false>, false>;
+export declare function rank(spec: WindowSpec<"partition">): Expr<TInt<64, false>, false>;
+export declare function denseRank(options?: { readonly by?: never; readonly orderBy?: OrderSpec }): Agg<TInt<64, false>, false>;
+export declare function denseRank(options: { readonly by: ColumnRef | readonly ColumnRef[]; readonly orderBy?: OrderSpec }): Expr<TInt<64, false>, false>;
+export declare function denseRank(spec: WindowSpec<"partition">): Expr<TInt<64, false>, false>;
 /** Assigns ordered partition rows into `n` roughly equal 1-based buckets (`ntile(n) OVER (...)`); requires positive integer `n >= 1` and total order. */
-export declare function ntile(n: number, options?: { readonly orderBy?: OrderSpec }): Agg<TInt<64, false>, false>;
+export declare function ntile(n: number, options?: { readonly by?: never; readonly orderBy?: OrderSpec }): Agg<TInt<64, false>, false>;
+export declare function ntile(n: number, options: { readonly by: ColumnRef | readonly ColumnRef[]; readonly orderBy?: OrderSpec }): Expr<TInt<64, false>, false>;
+export declare function ntile(n: number, spec: WindowSpec<"partition">): Expr<TInt<64, false>, false>;
 /** Relative rank `(rank - 1) / (partitionRows - 1)` in `[0, 1]` as `Float64` (`0` for 1-row partitions). */
-export declare function percentRank(options?: { readonly orderBy?: OrderSpec }): Agg<TFloat, false>;
+export declare function percentRank(options?: { readonly by?: never; readonly orderBy?: OrderSpec }): Agg<TFloat, false>;
+export declare function percentRank(options: { readonly by: ColumnRef | readonly ColumnRef[]; readonly orderBy?: OrderSpec }): Expr<TFloat, false>;
+export declare function percentRank(spec: WindowSpec<"partition">): Expr<TFloat, false>;
 /** Cumulative distribution `peersOrBefore / partitionRows` in `(0, 1]` as `Float64`. */
-export declare function cumeDist(options?: { readonly orderBy?: OrderSpec }): Agg<TFloat, false>;
+export declare function cumeDist(options?: { readonly by?: never; readonly orderBy?: OrderSpec }): Agg<TFloat, false>;
+export declare function cumeDist(options: { readonly by: ColumnRef | readonly ColumnRef[]; readonly orderBy?: OrderSpec }): Expr<TFloat, false>;
+export declare function cumeDist(spec: WindowSpec<"partition">): Expr<TFloat, false>;
 /** Value of `expr` at the 1-based `n`-th row of the full partition window (`NULL` if `n > partitionRows` or that row is `NULL`). */
 export declare function nthValue<T extends ValidType>(
   expr: Typed<"row", T, boolean>,
   n: number,
-  options?: { readonly orderBy?: OrderSpec },
+  options?: { readonly by?: never; readonly orderBy?: OrderSpec },
 ): Agg<T, true>;
+export declare function nthValue<T extends ValidType>(
+  expr: Typed<"row", T, boolean>,
+  n: number,
+  options: { readonly by: ColumnRef | readonly ColumnRef[]; readonly orderBy?: OrderSpec },
+): Expr<T, true>;
+export declare function nthValue<T extends ValidType>(
+  expr: Typed<"row", T, boolean>,
+  n: number,
+  spec: WindowSpec<"partition">,
+): Expr<T, true>;
 
 /** Types that support inequality ordering (`greatest` / `least`). */
 export type OrderableType = TInt | TFloat | TDecimal | TStr<string, string> | TDate | TTime | TAny;
@@ -3798,11 +3921,21 @@ export type JoinOnMap<L extends Schema, R extends Schema> = {
   readonly [K in keyof L & string]?: keyof R & string;
 };
 
-/** Join key specification: one same-named key, a list of same-named keys, or a `{ leftKey: "rightKey" }` map (§5.2). */
-export type JoinOn<L extends Schema, R extends Schema> =
+/** Single join key entry: one same-named key or a `{ leftKey: "rightKey" }` map (decision 0189). */
+export type JoinOnItem<L extends Schema, R extends Schema> =
   | (keyof L & keyof R & string)
-  | readonly (keyof L & keyof R & string)[]
   | JoinOnMap<L, R>;
+
+/** Join key specification: one key, a list of keys, a `{ leftKey: "rightKey" }` map, or a mixed list `["sym", { venue: "exchange" }]` (§5.2, decision 0189). */
+export type JoinOn<L extends Schema, R extends Schema> =
+  | JoinOnItem<L, R>
+  | readonly JoinOnItem<L, R>[];
+
+/** Inline right-side column picker for joins: one column name, a list of column names, or an `{ alias: "rightCol" }` map (decision 0189). */
+export type JoinSelect<R extends Schema> =
+  | (keyof R & string)
+  | readonly (keyof R & string)[]
+  | { readonly [Alias: string]: (keyof R & string) | undefined };
 
 type PairBrandOk<A extends ValidType, B extends ValidType> =
   A extends TStr<string, infer BA>
@@ -3811,37 +3944,48 @@ type PairBrandOk<A extends ValidType, B extends ValidType> =
       : true
     : true;
 
+type MismatchedJoinItem<L extends Schema, R extends Schema, Item> =
+  Item extends string
+    ? (Item extends keyof L & keyof R ? (PairBrandOk<L[Item]["dtype"], R[Item]["dtype"]> extends true ? never : Item) : never)
+    : Item extends Record<string, unknown>
+      ? { [K in keyof Item & keyof L & string]: Exclude<Item[K], undefined> extends keyof R ? (PairBrandOk<L[K]["dtype"], R[Exclude<Item[K], undefined>]["dtype"]> extends true ? never : K) : never }[keyof Item & keyof L & string]
+      : never;
+
 type MismatchedJoinKey<L extends Schema, R extends Schema, On> =
   On extends string
     ? (On extends keyof L & keyof R ? (PairBrandOk<L[On]["dtype"], R[On]["dtype"]> extends true ? never : On) : never)
-    : On extends readonly (infer K extends string)[]
-      ? { [P in K]: P extends keyof L & keyof R ? (PairBrandOk<L[P]["dtype"], R[P]["dtype"]> extends true ? never : P) : never }[K]
-      : On extends Record<string, unknown>
-        ? { [K in keyof On & keyof L & string]: Exclude<On[K], undefined> extends keyof R ? (PairBrandOk<L[K]["dtype"], R[Exclude<On[K], undefined>]["dtype"]> extends true ? never : K) : never }[keyof On & keyof L & string]
-        : never;
+    : On extends readonly (infer Item)[] ? MismatchedJoinItem<L, R, Item> : MismatchedJoinItem<L, R, On>;
 
 type CheckJoinBrands<L extends Schema, R extends Schema, On> =
   [MismatchedJoinKey<L, R, NoInfer<On>>] extends [never]
     ? unknown
     : { readonly [dtypeTag]: `Identifier brand mismatch on join key: ${MismatchedJoinKey<L, R, NoInfer<On>> & string}` };
 
+type LeftKeysItem<Item> =
+  Item extends string ? Item :
+  Item extends Record<string, unknown> ? { [K in keyof Item & string]: Exclude<Item[K], undefined> extends never ? never : K }[keyof Item & string] :
+  never;
+
 type LeftKeys<On> =
-  On extends string ? On :
-  On extends readonly (infer K extends string)[] ? K :
-  On extends Record<string, unknown> ? keyof On & string :
+  On extends string ? On : On extends readonly (infer Item)[] ? LeftKeysItem<Item> : LeftKeysItem<On>;
+
+type RightKeysItem<Item> =
+  Item extends string ? Item :
+  Item extends Record<string, infer RK> ? Exclude<RK, undefined> & string :
   never;
 
 type RightKeys<On> =
-  On extends string ? On :
-  On extends readonly (infer K extends string)[] ? K :
-  On extends Record<string, infer RK> ? Exclude<RK, undefined> & string :
+  On extends string ? On : On extends readonly (infer Item)[] ? RightKeysItem<Item> : RightKeysItem<On>;
+
+type RightKeyInItem<Item, K extends string> =
+  Item extends string ? (K extends Item ? K : never) :
+  Item extends Record<string, unknown> ? (K extends keyof Item ? Exclude<Item[K], undefined> & string : never) :
   never;
 
 type RightKeyOf<On, K extends string> =
-  On extends string ? K :
-  On extends readonly string[] ? K :
-  On extends Record<string, unknown> ? (K extends keyof On ? Exclude<On[K], undefined> & string : K) :
-  K;
+  (On extends readonly (infer Item)[] ? RightKeyInItem<Item, K> : RightKeyInItem<On, K>) extends infer R
+    ? [R] extends [never] ? K : R & string
+    : K;
 
 type NextSignedBits<B extends IntWidth> = B extends 8 ? 16 : B extends 16 ? 32 : B extends 32 ? 64 : B extends 64 ? 128 : 256;
 type MaxIntBits<A extends IntWidth, B extends IntWidth> =
@@ -3878,7 +4022,7 @@ export interface FilterJoinOptions<
   R extends Schema,
   On extends JoinOn<L, R>,
 > {
-  /** Same-named key column(s), or a `{ leftKey: "rightKey" }` map. Left key names are kept in the output (S9). */
+  /** Same-named key column(s), `{ leftKey: "rightKey" }` map, or mixed list. Left key names are kept in the output (S9). */
   readonly on: On;
   /** Extra conditions beyond key equality. */
   readonly where?: (left: RowOf<L>, right: RowOf<R>) => BoolValue | readonly BoolValue[];
@@ -3890,15 +4034,28 @@ export interface FilterJoinOptions<
   readonly validate?: boolean;
 }
 
+/** Options for `fullJoin` (decision 0189). */
+export interface FullJoinOptions<
+  L extends Schema,
+  R extends Schema,
+  On extends JoinOn<L, R>,
+  RS extends string = "_right",
+  Sel extends JoinSelect<R> | undefined = undefined,
+> extends FilterJoinOptions<L, R, On> {
+  /** Appended to right-side names that collide. Default "_right". What still collides is `E-DUPCOL` (S9). */
+  readonly suffix?: RS;
+  /** Pick or alias right-side columns inline without wrapping `right.select(...)` (join keys preserved transparently, decision 0189). */
+  readonly select?: Sel;
+}
+
 /** Options for `leftJoin` (and base for `JoinOptions`). */
 export interface LeftJoinOptions<
   L extends Schema,
   R extends Schema,
   On extends JoinOn<L, R>,
   RS extends string = "_right",
-> extends FilterJoinOptions<L, R, On> {
-  /** Appended to right-side names that collide. Default "_right". What still collides is `E-DUPCOL` (S9). */
-  readonly suffix?: RS;
+  Sel extends JoinSelect<R> | undefined = undefined,
+> extends FullJoinOptions<L, R, On, RS, Sel> {
   /**
    * Where both sides have `knownAt`, an inner or a left join writes the later of the two into the left side's column, and keeps the
    * role (§8.1): NULL where either is NULL, and the left side's own where the row met nothing. Without it the role is dropped and
@@ -3919,8 +4076,24 @@ export interface JoinOptions<
   On extends JoinOn<L, R>,
   How extends JoinHow = "inner",
   RS extends string = "_right",
-> extends LeftJoinOptions<L, R, On, RS> {
+  Sel extends JoinSelect<R> | undefined = undefined,
+> extends LeftJoinOptions<L, R, On, RS, Sel> {
   readonly how?: How;
+}
+
+/** Options for `crossJoin` (Cartesian product with optional `where`, `suffix`, and inline right-column `select`, decision 0189). */
+export interface CrossJoinOptions<
+  L extends Schema,
+  R extends Schema,
+  RS extends string = "_right",
+  Sel extends JoinSelect<R> | undefined = undefined,
+> {
+  /** Filter predicate evaluated over left and right rows. */
+  readonly where?: (left: RowOf<L>, right: RowOf<R>) => BoolValue | readonly BoolValue[];
+  /** Appended to right-side names that collide. Default "_right". What still collides is `E-DUPCOL` (S9). */
+  readonly suffix?: RS;
+  /** Pick or alias right-side columns inline without wrapping `right.select(...)` (decision 0189). */
+  readonly select?: Sel;
 }
 
 export type MatchStatus = TEnum<"valid" | "invalid" | "unmatched">;
@@ -3931,12 +4104,13 @@ export type AsofTieBreakKey<R extends Schema> = (keyof R & string) | SortKeySpec
 export interface AsofOptions<
   L extends Schema,
   R extends Schema,
-  On extends keyof L & keyof R & string = never,
+  On extends JoinOn<L, R> = never,
   How extends "left" | "inner" = "left",
   RS extends string = "_right",
   Status extends string = never,
+  Sel extends JoinSelect<R> | undefined = undefined,
 > {
-  readonly on?: On | readonly On[];
+  readonly on?: On;
   /** The one inequality: left time against right time (S20). Both columns stay in the output, so age and audit remain possible. */
   readonly time: readonly [left: TemporalKey<L>, right: TemporalKey<R>];
   readonly how?: How;
@@ -3946,8 +4120,8 @@ export interface AsofOptions<
   readonly allowExact?: boolean;
   /** Applied after the latest right row is chosen, and pushed into the right scan. */
   readonly tolerance?: FixedDurationInput;
-  /** Orders right rows sharing keys and time. Required: pass "unique" to assert there are none. */
-  readonly tieBreak: AsofTieBreakKey<R> | readonly AsofTieBreakKey<R>[] | "unique";
+  /** Orders right rows sharing keys and time. Defaults from right frame's `tieBreakSeq` or matching `uniqueOrder`/`uniqueKeys` role; pass `"unique"` to assert uniqueness (decision 0189). */
+  readonly tieBreak?: AsofTieBreakKey<R> | readonly AsofTieBreakKey<R>[] | "unique";
   /** Adds a status column. A matched row that fails `valid` keeps its right-side values for audit. */
   readonly validateMatch?: {
     readonly valid: (right: RowOf<R>) => BoolValue;
@@ -3959,6 +4133,8 @@ export interface AsofOptions<
     | { readonly left: TemporalKey<L>; readonly right: TemporalKey<R>; readonly allowExact?: boolean }
     | { readonly right: TemporalKey<R>; readonly cutoff: Lit<TTime | TDate> | Placeholder<string> | Expr<TTime | TDate, false>; readonly allowExact?: boolean };
   readonly suffix?: RS;
+  /** Pick or alias right-side columns inline without wrapping `right.select(...)` (keys/time/tieBreak preserved transparently, decision 0189). */
+  readonly select?: Sel;
 }
 
 type OuterCol<C extends ColType> = C["dtype"] extends { readonly t: "array" | "map" | "tuple" | "json" }
@@ -4007,12 +4183,42 @@ type LocalUnionByNameMany<S extends Schema, Others extends readonly (LocalFrame<
     ? LocalUnionByNameMany<UnionByName<S, Head extends Schema ? Head : Schema, AllowMissing>, Tail, AllowMissing>
     : S;
 
+type JoinRightSide<L extends Schema, R extends Schema, On, How extends JoinHow, RS extends string, Sel> =
+  [Sel] extends [undefined]
+    ? {
+        readonly [K in Exclude<keyof R & string, RightKeys<On>> as K extends keyof L ? `${K}${RS}` : K]:
+          How extends "left" | "full" ? OuterCol<R[K]> : R[K];
+      }
+    : Sel extends keyof R & string
+      ? {
+          readonly [K in Exclude<Sel, RightKeys<On>> as K extends keyof L ? `${K}${RS}` : K]:
+            How extends "left" | "full" ? OuterCol<R[K]> : R[K];
+        }
+      : Sel extends readonly (infer K extends keyof R & string)[]
+        ? {
+            readonly [P in Exclude<K, RightKeys<On>> as P extends keyof L ? `${P}${RS}` : P]:
+              How extends "left" | "full" ? OuterCol<R[P]> : R[P];
+          }
+        : Sel extends Record<string, (keyof R & string) | undefined>
+          ? {
+              readonly [Alias in keyof Sel & string as Exclude<Sel[Alias], undefined> extends never
+                ? never
+                : Alias extends RightKeys<On>
+                  ? Exclude<Sel[Alias], undefined> extends Alias
+                    ? never
+                    : Alias extends keyof L ? `${Alias}${RS}` : Alias
+                  : Alias extends keyof L ? `${Alias}${RS}` : Alias]:
+                How extends "left" | "full" ? OuterCol<R[Exclude<Sel[Alias], undefined>]> : R[Exclude<Sel[Alias], undefined>];
+            }
+          : unknown;
+
 export type Joined<
   L extends Schema,
   R extends Schema,
   On,
   How extends JoinHow,
   RS extends string,
+  Sel = undefined,
 > = How extends "semi" | "anti"
   ? L
   : How extends "full"
@@ -4023,17 +4229,9 @@ export type Joined<
               ? ColType<FullKeyDType<L[K]["dtype"], R[RightKeyOf<On, K>]["dtype"]>, Or<L[K]["nullable"], R[RightKeyOf<On, K>]["nullable"]>>
               : L[K]
             : OuterCol<L[K]>;
-        } & {
-          readonly [K in Exclude<keyof R & string, RightKeys<On>> as K extends keyof L ? `${K}${RS}` : K]:
-            OuterCol<R[K]>;
-        }
+        } & JoinRightSide<L, R, On, "full", RS, Sel>
       >
-    : Simplify<
-        L & {
-          readonly [K in Exclude<keyof R & string, RightKeys<On>> as K extends keyof L ? `${K}${RS}` : K]:
-            How extends "left" ? OuterCol<R[K]> : R[K];
-        }
-      >;
+    : Simplify<L & JoinRightSide<L, R, On, How, RS, Sel>>;
 
 export type ResampleFill =
   | "none"
@@ -4568,19 +4766,40 @@ export interface Frame<S extends Schema = DynamicSchema> {
     const On extends JoinOn<S, S2>,
     How extends JoinHow = "inner",
     RS extends string = "_right",
+    const Sel extends JoinSelect<S2> | undefined = undefined,
   >(
     right: Frame<S2>,
-    options: JoinOptions<S, S2, On, How, RS> & CheckJoinBrands<S, S2, On>,
-  ): Frame<Joined<S, S2, On, How, RS>>;
+    options: JoinOptions<S, S2, On, How, RS, Sel> & CheckJoinBrands<S, S2, On>,
+  ): Frame<Joined<S, S2, On, How, RS, Sel>>;
   /** Sugar for `join(right, { ...options, how: "left" })` (§3.1 rule 7, decision 0080). */
   leftJoin<
     S2 extends Schema,
     const On extends JoinOn<S, S2>,
     RS extends string = "_right",
+    const Sel extends JoinSelect<S2> | undefined = undefined,
   >(
     right: Frame<S2>,
-    options: LeftJoinOptions<S, S2, On, RS> & CheckJoinBrands<S, S2, On>,
-  ): Frame<Joined<S, S2, On, "left", RS>>;
+    options: LeftJoinOptions<S, S2, On, RS, Sel> & CheckJoinBrands<S, S2, On>,
+  ): Frame<Joined<S, S2, On, "left", RS, Sel>>;
+  /** Sugar for `join(right, { ...options, how: "full" })` (§3.1 rule 7, decision 0189). */
+  fullJoin<
+    S2 extends Schema,
+    const On extends JoinOn<S, S2>,
+    RS extends string = "_right",
+    const Sel extends JoinSelect<S2> | undefined = undefined,
+  >(
+    right: Frame<S2>,
+    options: FullJoinOptions<S, S2, On, RS, Sel> & CheckJoinBrands<S, S2, On>,
+  ): Frame<Joined<S, S2, On, "full", RS, Sel>>;
+  /** Cartesian product (`CROSS JOIN`) with optional `where` filter, `suffix`, and inline right-column `select` (decision 0189). */
+  crossJoin<
+    S2 extends Schema,
+    RS extends string = "_right",
+    const Sel extends JoinSelect<S2> | undefined = undefined,
+  >(
+    right: Frame<S2>,
+    options?: CrossJoinOptions<S, S2, RS, Sel>,
+  ): Frame<Joined<S, S2, never, "inner", RS, Sel>>;
   /** Sugar for `join(right, { ...options, how: "semi" })` (§3.1 rule 7, decision 0080). */
   semiJoin<
     S2 extends Schema,
@@ -4597,17 +4816,18 @@ export interface Frame<S extends Schema = DynamicSchema> {
     right: Frame<S2>,
     options: FilterJoinOptions<S, S2, On> & CheckJoinBrands<S, S2, On>,
   ): Frame<S>;
-  /** Join each left row to the nearest right row in time (backward by default to prevent look-ahead, S20). */
+  /** Join each left row to the nearest right row in time (backward by default to prevent look-ahead, S20, decision 0189). */
   asofJoin<
     S2 extends Schema,
-    On extends keyof S & keyof S2 & string = never,
+    const On extends JoinOn<S, S2> = never,
     How extends "left" | "inner" = "left",
     RS extends string = "_right",
     Status extends string = never,
+    const Sel extends JoinSelect<S2> | undefined = undefined,
   >(
     right: Frame<S2>,
-    options: AsofOptions<S, S2, On, How, RS, Status> & CheckJoinBrands<S, S2, On>,
-  ): Frame<Simplify<Joined<S, S2, On, How, RS> & { readonly [P in Status]: ColType<MatchStatus, false> }>>;
+    options: AsofOptions<S, S2, On, How, RS, Status, Sel> & CheckJoinBrands<S, S2, On>,
+  ): Frame<Simplify<Joined<S, S2, On, How, RS, Sel> & { readonly [P in Status]: ColType<MatchStatus, false> }>>;
   /** Vertically concatenate frames with matching column names and types (`UNION ALL`). */
   union(...others: readonly Frame<S>[]): Frame<S>;
   /** Schema-widening `UNION ALL` aligning columns by name in first-seen order (`allowMissing` defaults to `true`, decision 0178). */
@@ -6643,26 +6863,54 @@ export interface LocalFilterJoinOptions<
   readonly nullsEqual?: boolean;
 }
 
-/** Join options for `LocalFrame.leftJoin` (decisions 0118, 0183). */
+/** Join options for `LocalFrame.leftJoin` and `LocalFrame.fullJoin` (decisions 0118, 0183, 0189). */
 export interface LocalLeftJoinOptions<
   L extends Schema,
   R extends Schema,
   On extends JoinOn<L, R>,
   RS extends string = "_right",
+  Sel extends JoinSelect<R> | undefined = undefined,
 > extends LocalFilterJoinOptions<L, R, On> {
   /** Appended to colliding right-side column names. Default `"_right"` (S9). */
   readonly suffix?: RS;
+  /** Pick or alias right-side columns inline without wrapping `right.select(...)` (decision 0189). */
+  readonly select?: Sel;
 }
 
-/** Join options for `LocalFrame.join` (decisions 0118, 0151). */
+/** Join options for `LocalFrame.fullJoin` (decision 0189). */
+export interface LocalFullJoinOptions<
+  L extends Schema,
+  R extends Schema,
+  On extends JoinOn<L, R>,
+  RS extends string = "_right",
+  Sel extends JoinSelect<R> | undefined = undefined,
+> extends LocalLeftJoinOptions<L, R, On, RS, Sel> {}
+
+/** Join options for `LocalFrame.join` (decisions 0118, 0151, 0189). */
 export interface LocalJoinOptions<
   L extends Schema,
   R extends Schema,
   On extends JoinOn<L, R>,
   How extends "inner" | "left" | "full" | "semi" | "anti" = "inner",
   RS extends string = "_right",
-> extends LocalLeftJoinOptions<L, R, On, RS> {
+  Sel extends JoinSelect<R> | undefined = undefined,
+> extends LocalLeftJoinOptions<L, R, On, RS, Sel> {
   readonly how?: How;
+}
+
+/** Join options for `LocalFrame.crossJoin` (decision 0189). */
+export interface LocalCrossJoinOptions<
+  L extends Schema,
+  R extends Schema,
+  RS extends string = "_right",
+  Sel extends JoinSelect<R> | undefined = undefined,
+> {
+  /** Filter predicate evaluated over left and right rows. */
+  readonly where?: (left: RowOf<L>, right: RowOf<R>) => BoolValue | readonly BoolValue[];
+  /** Appended to colliding right-side column names. Default `"_right"` (S9). */
+  readonly suffix?: RS;
+  /** Pick or alias right-side columns inline without wrapping `right.select(...)` (decision 0189). */
+  readonly select?: Sel;
 }
 
 export interface LocalGrouped<S extends Schema, Keys extends Schema | keyof S = keyof S> {
@@ -6813,18 +7061,39 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
     const On extends JoinOn<S, S2>,
     How extends "inner" | "left" | "full" | "semi" | "anti" = "inner",
     RS extends string = "_right",
+    const Sel extends JoinSelect<S2> | undefined = undefined,
   >(
     right: LocalFrame<S2> | Table<S2>,
-    options: LocalJoinOptions<S, S2, On, How, RS> & CheckJoinBrands<S, S2, On>,
-  ): LocalFrame<Joined<S, S2, On, How, RS>>;
+    options: LocalJoinOptions<S, S2, On, How, RS, Sel> & CheckJoinBrands<S, S2, On>,
+  ): LocalFrame<Joined<S, S2, On, How, RS, Sel>>;
   leftJoin<
     S2 extends Schema,
     const On extends JoinOn<S, S2>,
     RS extends string = "_right",
+    const Sel extends JoinSelect<S2> | undefined = undefined,
   >(
     right: LocalFrame<S2> | Table<S2>,
-    options: LocalLeftJoinOptions<S, S2, On, RS> & CheckJoinBrands<S, S2, On>,
-  ): LocalFrame<Joined<S, S2, On, "left", RS>>;
+    options: LocalLeftJoinOptions<S, S2, On, RS, Sel> & CheckJoinBrands<S, S2, On>,
+  ): LocalFrame<Joined<S, S2, On, "left", RS, Sel>>;
+  /** Sugar for `join(right, { ...options, how: "full" })` (§3.1 rule 7, decision 0189). */
+  fullJoin<
+    S2 extends Schema,
+    const On extends JoinOn<S, S2>,
+    RS extends string = "_right",
+    const Sel extends JoinSelect<S2> | undefined = undefined,
+  >(
+    right: LocalFrame<S2> | Table<S2>,
+    options: LocalFullJoinOptions<S, S2, On, RS, Sel> & CheckJoinBrands<S, S2, On>,
+  ): LocalFrame<Joined<S, S2, On, "full", RS, Sel>>;
+  /** Cartesian product (`CROSS JOIN`) with optional `where` filter, `suffix`, and inline right-column `select` (decision 0189). */
+  crossJoin<
+    S2 extends Schema,
+    RS extends string = "_right",
+    const Sel extends JoinSelect<S2> | undefined = undefined,
+  >(
+    right: LocalFrame<S2> | Table<S2>,
+    options?: LocalCrossJoinOptions<S, S2, RS, Sel>,
+  ): LocalFrame<Joined<S, S2, never, "inner", RS, Sel>>;
   /** Sugar for `join(right, { ...options, how: "semi" })` (§3.1 rule 7, decision 0183). */
   semiJoin<
     S2 extends Schema,
@@ -6843,14 +7112,15 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   ): LocalFrame<S>;
   asofJoin<
     S2 extends Schema,
-    On extends keyof S & keyof S2 & string = never,
+    const On extends JoinOn<S, S2> = never,
     How extends "left" | "inner" = "left",
     RS extends string = "_right",
     Status extends string = never,
+    const Sel extends JoinSelect<S2> | undefined = undefined,
   >(
     right: LocalFrame<S2> | Table<S2>,
-    options: AsofOptions<S, S2, On, How, RS, Status> & CheckJoinBrands<S, S2, On>,
-  ): LocalFrame<Simplify<Joined<S, S2, On, How, RS> & { readonly [P in Status]: ColType<MatchStatus, false> }>>;
+    options: AsofOptions<S, S2, On, How, RS, Status, Sel> & CheckJoinBrands<S, S2, On>,
+  ): LocalFrame<Simplify<Joined<S, S2, On, How, RS, Sel> & { readonly [P in Status]: ColType<MatchStatus, false> }>>;
   union(...others: readonly (LocalFrame<S> | Table<S>)[]): LocalFrame<S>;
   /** Schema-widening `UNION ALL` aligning columns by name in first-seen order (`allowMissing` defaults to `true`, decision 0178). */
   unionByName<S2 extends Schema, const AllowMissing extends boolean = true>(

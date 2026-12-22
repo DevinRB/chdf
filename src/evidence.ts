@@ -415,6 +415,13 @@ function unique(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[], 
         const noNullDup = node.nullsEqual || node.on.every((k) => cols.find((c) => c.name === k)?.rt.nullable === false);
         return noNullDup ? [{ keys: [...node.on], verdict: weakest(lVerdict, rVerdict) }] : [];
       }
+      if (node.how === "cross") {
+        const rightOne = Boolean(inputs[1] && facts[1] && atMostOneRow(inputs[1], facts[1]));
+        const out = rightOne ? from.map((one) => ({ keys: one.keys, verdict: one.verdict })) : [];
+        return oneRow && rightOne && !out.some((u) => u.verdict === "proved" && u.keys.length === 0)
+          ? [...out, { keys: [], verdict: "proved" }]
+          : out;
+      }
       const verdict = once(node, inputs, facts);
       const out = verdict ? from.map((one) => ({ keys: one.keys, verdict: weakest(one.verdict, verdict) })) : [];
       const rightOne = Boolean(inputs[1] && facts[1] && atMostOneRow(inputs[1], facts[1]));

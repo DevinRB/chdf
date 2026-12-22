@@ -645,7 +645,9 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
   ],
   jsonPath: [{ from: "s", nest: (e) => e.jsonPath("a", t.String) }],
   // Windows over windows.
-  shift: [{ from: "f", nest: (e) => e.shift(1) }],
+  shift: [{ from: "f", nest: (e) => e.shift(1) }, { from: "f", nest: (e) => e.shift(1, { default: 0 }) }],
+  lag: [{ from: "f", nest: (e) => e.lag(1) }, { from: "f", nest: (e) => e.lag(1, { default: 0 }) }],
+  lead: [{ from: "f", nest: (e) => e.lead(1) }, { from: "f", nest: (e) => e.lead(1, { default: 0 }) }],
   diff: [{ from: "f", nest: (e) => e.diff(1) }],
   pctChange: [{ from: "f", nest: (e) => e.pctChange(1) }],
 };

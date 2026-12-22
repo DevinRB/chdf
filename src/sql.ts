@@ -2144,9 +2144,11 @@ class Printer {
   }
 
   /** Build a raw join Stage over two prepared `Side`s. */
-  #mkJoinStage(joinKind: "ALL INNER JOIN" | "ALL LEFT JOIN" | "ASOF INNER JOIN" | "ASOF LEFT JOIN", a: Side, b: Side, ons: readonly Frag[], cols: Column[], where: Clause[], at: At, swap = false): Stage {
+  #mkJoinStage(joinKind: "ALL INNER JOIN" | "ALL LEFT JOIN" | "ASOF INNER JOIN" | "ASOF LEFT JOIN" | "CROSS JOIN", a: Side, b: Side, ons: readonly Frag[], cols: Column[], where: Clause[], at: At, swap = false): Stage {
     return {
-      source: span(at, a.sql, " AS ", a.alias, " ", joinKind, " ", b.sql, " AS ", b.alias, " ON ", ...joined(ons, " AND ")),
+      source: joinKind === "CROSS JOIN"
+        ? span(at, a.sql, " AS ", a.alias, " CROSS JOIN ", b.sql, " AS ", b.alias)
+        : span(at, a.sql, " AS ", a.alias, " ", joinKind, " ", b.sql, " AS ", b.alias, " ON ", ...joined(ons, " AND ")),
       alias: `${RESERVED}${this.#stages++}`, last: at, inputs: new Set([...a.names, ...b.names]),
       sides: swap ? { left: b.cols, right: a.cols } : { left: a.cols, right: b.cols },
       cols, where, group: null, having: [], distinct: null, order: null, limitBy: null, limit: null, verbs: 1,
@@ -2356,6 +2358,21 @@ class Printer {
     const keys = new Set(node.on);
     const onLeft = (one: Node): boolean => sidesOf(one).has("left");
     let right = this.#stage(node.right, this.#down(node, at, "right", node.right));
+    if (node.how === "cross") {
+      const leftSchema = this.#live ? new Set((this.bound.seen.frames.get(node.left) ?? []).map((c) => c.name)) : undefined;
+      const l = this.#side(left, "l", false, at);
+      const r = this.#side(right, "r", false, at);
+      const cols: Column[] = [...l.cols.values()];
+      for (const c of r.cols.values()) {
+        const name = (leftSchema?.size ? leftSchema.has(c.name) : l.cols.has(c.name)) ? c.name + node.rightSuffix : c.name;
+        cols.push({ ...c, name, named: at });
+      }
+      const stage = this.#mkJoinStage("CROSS JOIN", l, r, [], cols, [], at);
+      for (const criterion of node.where.map((one, i) => this.#kept(one, below(at, "where", i)))) {
+        if (criterion) stage.where.push({ at, sql: this.#restrict(criterion, stage) });
+      }
+      return stage;
+    }
     const forms = node.on.map((key) => {
       const [mine, theirs] = [this.#col(left, key).rt, this.#col(right, key).rt];
       const made = joinKeys(mine, theirs);

@@ -31,6 +31,7 @@ import {
   createSealedClient,
   createSealedHandler,
   cumeDist,
+  denseRank,
   desc,
   dictGet,
   expr,
@@ -49,7 +50,9 @@ import {
   parseSource,
   percentRank,
   planHash,
+  rank,
   rollup,
+  rowNumber,
   safeValidateRequest,
   seal,
   sealedTypesOf,
@@ -70,7 +73,9 @@ import {
   verifyManifestSignatureAsync,
   when,
   where,
+  window,
   type Agg,
+  type WindowSpec,
   type AnalyticalRequest,
   type MvSynthesisOptions,
   type MvSynthesisResult,
@@ -571,8 +576,10 @@ assert<Equal<Matched["quote_status"], ColType<TEnum<"valid" | "invalid" | "unmat
 assert<Equal<Matched["bid"], ColType<TDecimal, true>>>();
 assert<Equal<Matched["available_at"], ColType<TTime, true>>>(); // the right-hand time stays, for age and audit
 
-// @ts-expect-error a tie-break is required: name one or assert uniqueness
+// ADR 0189 (#571): tieBreak may be omitted to default from right frame's tieBreakSeq/uniqueOrder/uniqueKeys roles (E-TYPE at runtime if absent).
 trades.asofJoin(quotes, { on: "symbol", time: ["ts", "available_at"] });
+// @ts-expect-error unknown right tieBreak column is rejected statically
+trades.asofJoin(quotes, { on: "symbol", time: ["ts", "available_at"], tieBreak: "no_such_col" });
 
 // ---------------------------------------------------------------------------
 // Dynamic schemas, escape hatches, relative time, parameters
@@ -3889,6 +3896,147 @@ tbl574.c.tags.arr.contains(tbl574.c.id);
 // @ts-expect-error DateAccessors.endOfWeek rejects tz option
 tbl574.c.d.endOfWeek({ tz: "UTC" });
 
+// ---------------------------------------------------------------------------
+// Issue #571 (decision 0189): Window & Join Ergonomics
+// ---------------------------------------------------------------------------
+
+// 1. Reusable window() spec helper + bound rankings + single-call rankings
+const w571Part = window({ by: "symbol", orderBy: ["ts", "seq"] });
+const w571RollRows = window({ by: "symbol", orderBy: ["ts", "seq"], rows: 5, minPeriods: 2 });
+const w571RollTime = window({ by: "symbol", window: "5m", on: "ts" });
+assert<Equal<typeof w571Part, WindowSpec<"partition">>>();
+assert<Equal<typeof w571RollRows, WindowSpec<"roll">>>();
+assert<Equal<typeof w571RollTime, WindowSpec<"roll">>>();
+// @ts-expect-error calendar duration rejected in window({ window })
+window({ window: "1mo" });
+
+const f571Win = trades.assign((r) => ({
+  sumOver: r.qty.sum().over(w571Part),
+  sumCum: r.qty.sum().cum(w571Part),
+  meanRoll1: r.qty.mean().roll(w571RollRows),
+  meanRoll2: r.qty.mean().over(w571RollRows),
+  meanTime: r.qty.mean().over(w571RollTime),
+  wRn: w571Part.rowNumber(),
+  wRk: w571Part.rank(),
+  wDr: w571Part.denseRank(),
+  wNt: w571Part.ntile(4),
+  wPr: w571Part.percentRank(),
+  wCd: w571Part.cumeDist(),
+  wNv: w571Part.nthValue(r.price, 2),
+  // Single-call rankings with { by, orderBy } or WindowSpec directly return Expr
+  scRn: rowNumber({ by: "symbol", orderBy: ["ts", "seq"] }),
+  scRk: rank({ by: "symbol", orderBy: desc("qty") }),
+  scDr: denseRank({ by: "symbol", orderBy: "qty" }),
+  scNt: ntile(4, { by: "symbol", orderBy: "qty" }),
+  scPr: percentRank({ by: "symbol", orderBy: "qty" }),
+  scCd: cumeDist({ by: "symbol", orderBy: "qty" }),
+  scNv: nthValue(r.price, 2, { by: "symbol", orderBy: "ts" }),
+  scSpecRk: rank(w571Part),
+  scSpecNt: ntile(4, w571Part),
+  scSpecNv: nthValue(r.price, 1, w571Part),
+  // Zero-by rankings still return Agg and compose with .over(...)
+  aggRkOver: rank({ orderBy: "qty" }).over(w571Part),
+}));
+type S571Win = typeof f571Win extends Frame<infer S> ? S : never;
+assert<Equal<S571Win["wRn"], ColType<TInt<64, false>, false>>>();
+assert<Equal<S571Win["scRn"], ColType<TInt<64, false>, false>>>();
+assert<Equal<S571Win["scPr"], ColType<TFloat, false>>>();
+assert<Equal<S571Win["scNv"], ColType<TDecimal, true>>>();
+// Zero-by ranking without .over() is still an Agg, rejected directly in assign()
+// @ts-expect-error Agg cannot be assigned directly without .over()
+trades.assign(() => ({ bad: rank({ orderBy: "qty" }) }));
+
+// 2. lag / lead aliases + out-of-bounds default option + WindowSpec spread
+const f571Shift = trades.assign((r) => ({
+  lagNoDef: r.qty.lag(1, w571Part),
+  lagWithDef: r.qty.lag(1, { ...w571Part, default: 0 }),
+  leadWithDef: r.qty.lead(1, { by: "symbol", orderBy: "ts", default: 0 }),
+  shiftWithDef: r.qty.shift(1, { by: "symbol", orderBy: "ts", default: 0 }),
+  lagNullCol: r.fee.lag(1, { ...w571Part, default: 0 }),
+  lagNullDef: r.qty.lag(1, { by: "symbol", orderBy: "ts", default: null }),
+  lagDefault1: r.qty.lag(),
+  leadDefault1: r.qty.lead(),
+  diffWithSpec: r.qty.diff(1, w571Part),
+  pctWithSpec: r.price.pctChange(1, w571Part),
+}));
+type S571Shift = typeof f571Shift extends Frame<infer S> ? S : never;
+assert<Equal<S571Shift["lagNoDef"], ColType<TInt<32, false>, true>>>();
+assert<Equal<S571Shift["lagWithDef"], ColType<TInt<32, false>, false>>>();
+assert<Equal<S571Shift["leadWithDef"], ColType<TInt<32, false>, false>>>();
+assert<Equal<S571Shift["shiftWithDef"], ColType<TInt<32, false>, false>>>();
+assert<Equal<S571Shift["lagNullCol"], ColType<TFloat, true>>>();
+assert<Equal<S571Shift["lagNullDef"], ColType<TInt<32, false>, true>>>();
+// @ts-expect-error wrong default type on numeric lag
+trades.c.qty.lag(1, { default: "bad" });
+
+// 3. asofJoin mapped & mixed keys + role-defaulted tieBreak + inline { select }
+const quotes571 = tableRef("market", "quotes_571", {
+  ticker: t.String,
+  exchange: t.String,
+  available_at: t.DateTime64(3, "UTC"),
+  bid: t.Decimal(18, 4),
+  ask: t.Decimal(18, 4),
+  seq_q: t.UInt64,
+});
+const f571AsofMapped = trades.asofJoin(quotes571, {
+  on: { symbol: "ticker" },
+  time: ["ts", "available_at"],
+  select: ["bid"],
+});
+type S571AsofMapped = typeof f571AsofMapped extends Frame<infer S> ? S : never;
+assert<Equal<S571AsofMapped["symbol"], ColType<TStr, false>>>();
+assert<Equal<S571AsofMapped["bid"], ColType<TDecimal, true>>>();
+assert<Equal<"ask" extends keyof S571AsofMapped ? true : false, false>>();
+assert<Equal<"ticker" extends keyof S571AsofMapped ? true : false, false>>();
+
+const f571AsofMixed = trades.asofJoin(quotes571, {
+  on: [{ symbol: "ticker" }, { venue: "exchange" }],
+  time: ["ts", "available_at"],
+  tieBreak: "seq_q",
+  select: { best_bid: "bid" },
+});
+type S571AsofMixed = typeof f571AsofMixed extends Frame<infer S> ? S : never;
+assert<Equal<S571AsofMixed["best_bid"], ColType<TDecimal, true>>>();
+assert<Equal<"bid" extends keyof S571AsofMixed ? true : false, false>>();
+
+// 4. fullJoin, crossJoin, and inline { select } across Frame & LocalFrame
+const f571LeftSel = trades.leftJoin(refs, { on: "symbol", select: ["lot"] });
+type S571LeftSel = typeof f571LeftSel extends Frame<infer S> ? S : never;
+assert<Equal<S571LeftSel["lot"], ColType<TInt<16, false>, true>>>();
+assert<Equal<"venue_right" extends keyof S571LeftSel ? true : false, false>>();
+
+const f571Full = trades.fullJoin(refs, { on: "symbol", select: { ref_lot: "lot" } });
+type S571Full = typeof f571Full extends Frame<infer S> ? S : never;
+assert<Equal<S571Full["symbol"], ColType<TStr, false>>>();
+assert<Equal<S571Full["venue"], ColType<TStr, true>>>();
+assert<Equal<S571Full["ref_lot"], ColType<TInt<16, false>, true>>>();
+assert<Equal<"venue_right" extends keyof S571Full ? true : false, false>>();
+
+const f571Cross = trades.crossJoin(refs, {
+  where: (l, r) => l.symbol.ne(r.symbol),
+  suffix: "_r",
+  select: { ref_venue: "venue" },
+});
+type S571Cross = typeof f571Cross extends Frame<infer S> ? S : never;
+assert<Equal<S571Cross["symbol"], ColType<TStr, false>>>();
+assert<Equal<S571Cross["ref_venue"], ColType<TStr, false>>>();
+assert<Equal<"lot" extends keyof S571Cross ? true : false, false>>();
+
+// @ts-expect-error inline join select rejects unknown right column
+trades.leftJoin(refs, { on: "symbol", select: ["nope"] });
+// @ts-expect-error inline crossJoin select rejects unknown right column
+trades.crossJoin(refs, { select: { bad: "nope" } });
+
+const lf571Right = toLocal(null as unknown as Table<{ readonly code: ColType<TStr, false>; readonly label: ColType<TStr, false>; readonly weight: ColType<TFloat, false> }>);
+const lf571Full = lf569.fullJoin(lf571Right, { on: "code", select: { lbl: "label" } });
+type LS571Full = typeof lf571Full extends LocalFrame<infer S> ? S : never;
+assert<Equal<LS571Full["lbl"], ColType<TStr, true>>>();
+assert<Equal<"weight" extends keyof LS571Full ? true : false, false>>();
+const lf571Cross = lf569.crossJoin(lf571Right, { where: (l, r) => l.code.ne(r.code), select: ["weight"] });
+type LS571Cross = typeof lf571Cross extends LocalFrame<infer S> ? S : never;
+assert<Equal<LS571Cross["weight"], ColType<TFloat, false>>>();
+assert<Equal<"label" extends keyof LS571Cross ? true : false, false>>();
+
 export {
   c536Stats,
   c536InvCount,
@@ -4024,6 +4172,15 @@ export {
   numFloatAgg574,
   core574,
   helpers574,
+  f571Win,
+  f571Shift,
+  f571AsofMapped,
+  f571AsofMixed,
+  f571LeftSel,
+  f571Full,
+  f571Cross,
+  lf571Full,
+  lf571Cross,
 };
 
 // ---------------------------------------------------------------------------

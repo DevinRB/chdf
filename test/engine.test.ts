@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inspect } from "node:util";
-import { ChdfError, ago, agoDate, all, any, aggFn, asc, canonicalize, catalog, coalesce, concat, concatWs, connect, count, cumeDist, denseRank, desc, dictGet, expr, fn, greatest, law, least, lit, loadPlan, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, sql, subquery, t, tableRef, when, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
+import { ChdfError, ago, agoDate, all, any, aggFn, asc, canonicalize, catalog, coalesce, concat, concatWs, connect, count, cumeDist, denseRank, desc, dictGet, expr, fn, greatest, law, least, lit, loadPlan, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, sql, subquery, t, tableRef, when, window, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
 import { STATEMENTS, snapshotOf as pullSnapshotOf, typesOf as pullTypesOf } from "../src/pull.ts";
 import { pull } from "../tools/pull.ts";
 import { corpus } from "./corpus.ts";
@@ -9695,3 +9695,213 @@ test("L8, L9, L10, S1, S3, S8, S14, S27 [fixture]: (decision 0184, #574) ClickHo
   }
 });
 
+test("L8, L9, S6, S8, S9, S17, S20 [fixture]: (decision 0189, #571) window(), single-call rankings, lag/lead + default, mapped/role-defaulted asofJoin, crossJoin, fullJoin, and inline join select on ClickHouse", () => {
+  const dbName = "chdf_571_ergo";
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  try {
+    db.exec(`
+      CREATE TABLE ${dbName}.series (
+        sym String,
+        venue String,
+        ts DateTime('UTC'),
+        seq UInt32,
+        px Int32,
+        opt_px Nullable(Int32)
+      ) ENGINE = Memory
+    `);
+    db.exec(`
+      INSERT INTO ${dbName}.series VALUES
+        ('A', 'X', '2026-01-01 00:00:01', 1, 10, 10),
+        ('A', 'X', '2026-01-01 00:00:02', 2, 20, NULL),
+        ('A', 'X', '2026-01-01 00:00:03', 3, 30, 30),
+        ('B', 'Y', '2026-01-01 00:00:01', 1, 50, NULL),
+        ('B', 'Y', '2026-01-01 00:00:02', 2, 50, 60)
+    `);
+    db.exec(`
+      CREATE TABLE ${dbName}.quotes (
+        ticker String,
+        exchange String,
+        q_ts DateTime('UTC'),
+        q_seq UInt32,
+        bid Int32,
+        ask Int32,
+        extra String
+      ) ENGINE = Memory
+    `);
+    db.exec(`
+      INSERT INTO ${dbName}.quotes VALUES
+        ('A', 'X', '2026-01-01 00:00:01', 1, 9,  11, 'q1'),
+        ('A', 'X', '2026-01-01 00:00:01', 2, 10, 12, 'q2'),
+        ('A', 'X', '2026-01-01 00:00:03', 1, 29, 31, 'q3'),
+        ('B', 'Y', '2026-01-01 00:00:02', 1, 49, 51, 'q4')
+    `);
+    db.exec(`
+      CREATE TABLE ${dbName}.scenarios (
+        scen String,
+        sym String,
+        mult Int32,
+        note String
+      ) ENGINE = Memory
+    `);
+    db.exec(`
+      INSERT INTO ${dbName}.scenarios VALUES
+        ('base', 'A', 1, 'n1'),
+        ('stress', 'C', 2, 'n2')
+    `);
+    db.exec(`
+      CREATE TABLE ${dbName}.empty_right (
+        scen String,
+        mult Int32
+      ) ENGINE = Memory
+    `);
+
+    const series = tableRef(dbName, "series", {
+      sym: t.String,
+      venue: t.String,
+      ts: t.DateTime("UTC"),
+      seq: t.UInt32,
+      px: t.Int32,
+      opt_px: t.Nullable(t.Int32),
+    }).withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq" });
+
+    const quotes = tableRef(dbName, "quotes", {
+      ticker: t.String,
+      exchange: t.String,
+      q_ts: t.DateTime("UTC"),
+      q_seq: t.UInt32,
+      bid: t.Int32,
+      ask: t.Int32,
+      extra: t.String,
+    }).withRoles({ entityKeys: ["ticker", "exchange"], eventTime: "q_ts", tieBreakSeq: "q_seq" });
+
+    const scenarios = tableRef(dbName, "scenarios", {
+      scen: t.String,
+      sym: t.String,
+      mult: t.Int32,
+      note: t.String,
+    });
+    const emptyRight = tableRef(dbName, "empty_right", {
+      scen: t.String,
+      mult: t.Int32,
+    });
+
+    // 1. window() reusable spec + bound rankings + single-call rankings + lag/lead + out-of-bounds default
+    const wSym = window({ by: "sym", orderBy: ["ts", "seq"] });
+    const wRoll2 = window({ by: "sym", orderBy: ["ts", "seq"], rows: 2, minPeriods: 1 });
+    const qWin = series
+      .select((r) => ({
+        sym: r.sym,
+        seq: r.seq,
+        rn: wSym.rowNumber(),
+        rk_px: rank({ by: "sym", orderBy: desc("px") }),
+        dr_px: denseRank({ by: "sym", orderBy: desc("px") }),
+        nt: wSym.ntile(2),
+        nv2: wSym.nthValue(r.px, 2),
+        sum_over: r.px.sum().over(wSym),
+        sum_cum: r.px.sum().cum(wSym),
+        sum_roll2: r.px.sum().over(wRoll2),
+        lag_px: r.px.lag(1, { ...wSym, default: 99 }),
+        lead_px: r.px.lead(1, { ...wSym, default: -1 }),
+        lag_opt: r.opt_px.lag(1, { ...wSym, default: 99 }),
+        lead_opt: r.opt_px.lead(1, { ...wSym, default: -1 }),
+      }))
+      .sortBy("sym", "seq");
+
+    // Dynamic untyped frame lag with default preserves in-partition NULLs too!
+    const qDynLag = series
+      .untyped()
+      .select((r) => ({
+        sym: r.sym!,
+        seq: r.seq!,
+        lag_opt: r.opt_px!.lag(1, { ...wSym, default: 99 }),
+      }))
+      .sortBy("sym", "seq");
+
+    // 2. asofJoin with mapped/mixed keys, role-defaulted tieBreak (q_seq), and inline { select }
+    const qAsof = series
+      .asofJoin(quotes, {
+        on: [{ sym: "ticker" }, { venue: "exchange" }],
+        time: ["ts", "q_ts"],
+        select: { best_bid: "bid" },
+      })
+      .select("sym", "seq", "best_bid")
+      .sortBy("sym", "seq");
+
+    // 3. crossJoin with where (reading non-selected right col 'note'!), suffix, inline { select }, and empty right
+    const qCross = series
+      .filter((r) => r.seq.eq(1))
+      .crossJoin(scenarios, {
+        where: (l, r) => l.sym.ne(r.sym).and(r.note.ne("")),
+        suffix: "_sc",
+        select: { scenario: "scen", factor: "mult" },
+      })
+      .select("sym", "scenario", "factor")
+      .sortBy("sym", "scenario");
+
+    const qCrossEmpty = series.crossJoin(emptyRight, { select: ["scen"] });
+
+    // 4. fullJoin with inline { select } + leftJoin with inline { select } & where reading non-selected right col
+    const leftSyms = series.groupBy("sym").agg((r) => ({ max_px: r.px.max() }));
+    const qFull = leftSyms
+      .fullJoin(scenarios, { on: "sym", select: { scenario: "scen" } })
+      .sortBy("sym");
+    const qLeftSel = leftSyms
+      .leftJoin(scenarios, {
+        on: "sym",
+        where: (_l, r) => r.note.eq("n1"),
+        select: ["mult"],
+      })
+      .sortBy("sym");
+
+    for (const jun of both) {
+      const settings = { join_use_nulls: jun };
+      const tag = `join_use_nulls=${jun}`;
+
+      assert.deepEqual(db.run(qWin, settings), [
+        { sym: "A", seq: "1", rn: "1", rk_px: "3", dr_px: "3", nt: "1", nv2: "20", sum_over: "60", sum_cum: "10", sum_roll2: "10", lag_px: "99", lead_px: "20", lag_opt: "99", lead_opt: null },
+        { sym: "A", seq: "2", rn: "2", rk_px: "2", dr_px: "2", nt: "1", nv2: "20", sum_over: "60", sum_cum: "30", sum_roll2: "30", lag_px: "10", lead_px: "30", lag_opt: "10", lead_opt: "30" },
+        { sym: "A", seq: "3", rn: "3", rk_px: "1", dr_px: "1", nt: "2", nv2: "20", sum_over: "60", sum_cum: "60", sum_roll2: "50", lag_px: "20", lead_px: "-1", lag_opt: null, lead_opt: "-1" },
+        { sym: "B", seq: "1", rn: "1", rk_px: "1", dr_px: "1", nt: "1", nv2: "50", sum_over: "100", sum_cum: "50", sum_roll2: "50", lag_px: "99", lead_px: "50", lag_opt: "99", lead_opt: "60" },
+        { sym: "B", seq: "2", rn: "2", rk_px: "1", dr_px: "1", nt: "2", nv2: "50", sum_over: "100", sum_cum: "100", sum_roll2: "100", lag_px: "50", lead_px: "-1", lag_opt: null, lead_opt: "-1" },
+      ], tag);
+
+      assert.deepEqual(db.run(qDynLag, settings), [
+        { sym: "A", seq: "1", lag_opt: "99" },
+        { sym: "A", seq: "2", lag_opt: "10" },
+        { sym: "A", seq: "3", lag_opt: null },
+        { sym: "B", seq: "1", lag_opt: "99" },
+        { sym: "B", seq: "2", lag_opt: null },
+      ], tag);
+
+      // Role-defaulted tieBreak q_seq picks q_seq=2 (bid=10) on tie at 00:00:01!
+      assert.deepEqual(db.run(qAsof, settings), [
+        { sym: "A", seq: "1", best_bid: "10" },
+        { sym: "A", seq: "2", best_bid: "10" },
+        { sym: "A", seq: "3", best_bid: "29" },
+        { sym: "B", seq: "1", best_bid: null },
+        { sym: "B", seq: "2", best_bid: "49" },
+      ], tag);
+
+      assert.deepEqual(db.run(qCross, settings), [
+        { sym: "A", scenario: "stress", factor: "2" },
+        { sym: "B", scenario: "base", factor: "1" },
+        { sym: "B", scenario: "stress", factor: "2" },
+      ], tag);
+      assert.deepEqual(db.run(qCrossEmpty, settings), [], tag);
+
+      assert.deepEqual(db.run(qFull, settings), [
+        { sym: "A", max_px: "30", scenario: "base" },
+        { sym: "B", max_px: "50", scenario: null },
+        { sym: "C", max_px: null, scenario: "stress" },
+      ], tag);
+
+      assert.deepEqual(db.run(qLeftSel, settings), [
+        { sym: "A", max_px: "30", mult: "1" },
+        { sym: "B", max_px: "50", mult: null },
+      ], tag);
+    }
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});

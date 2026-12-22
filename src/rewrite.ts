@@ -120,7 +120,7 @@ export const pushIntoJoin: Rule = (filter, join, context) => {
   if (join.how === "full") return undefined;
   const left = new Set(context.names(join.left));
   const outOfRight = new Map<string, string>();
-  if (join.how === "inner" || join.how === "left") {
+  if (join.how === "inner" || join.how === "left" || join.how === "cross") {
     for (const name of context.names(join.right)) if (!join.on.includes(name)) outOfRight.set(left.has(name) ? name + join.rightSuffix : name, name);
   }
   if (join.knownAt) left.delete(join.knownAt[0]);
@@ -131,7 +131,7 @@ export const pushIntoJoin: Rule = (filter, join, context) => {
     if (!names) return;
     if ([...names].every((name) => left.has(name))) {
       if (join.how === "left" || !context.failable(predicate)) push.left.push(i);
-    } else if (join.how === "inner" && names.size && [...names].every((name) => outOfRight.has(name))) {
+    } else if ((join.how === "inner" || join.how === "cross") && names.size && [...names].every((name) => outOfRight.has(name))) {
       if (!context.failable(predicate)) push.right.push([i, renamed(predicate, outOfRight)]);
     }
   });
@@ -611,7 +611,7 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
         needed = nextN;
         mustExist = nextM;
       } else if (node.kind === "join") {
-        const takesRight = node.how === "inner" || node.how === "left" || node.how === "full";
+        const takesRight = node.how === "inner" || node.how === "left" || node.how === "full" || node.how === "cross";
         const lNames = takesRight ? ask.names(node.left) : all;
         const lSet = takesRight ? new Set(lNames) : allSet;
         const rNames = takesRight ? ask.names(node.right) : undefined;
@@ -628,7 +628,7 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
         for (const w of node.where) { addCols(w, [lN, lM], "left"); addCols(w, [rN, rM], "right"); }
         for (const c of own) if (lSet.has(c)) lN.add(c);
         for (const c of mustExist) if (lSet.has(c)) lM.add(c);
-        if (how === "inner" || how === "left" || how === "full") {
+        if (how === "inner" || how === "left" || how === "full" || how === "cross") {
           for (const c of rNames!) if (!onSet.has(c)) {
             const o = outName(c);
             if (own.has(o)) rN.add(c);

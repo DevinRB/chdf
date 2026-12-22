@@ -1370,14 +1370,11 @@ export const dauMau: <
       for (const c of byCols) requireCol(frame, c, { caller: "analytics.dauMau", label: "by" });
 
       const base = (frame as Frame<S>).untyped();
-      const useDummyKey = byCols.length === 0;
-      const joinKeys = useDummyKey ? ["__ana_k"] : byCols;
       const evDayCol = "__ana_ev_day";
 
       const dailyEntities = base
         .select((r) => {
           const rec: Record<string, C.RowValue> = {};
-          if (useDummyKey) rec["__ana_k"] = lit(1, t.UInt8);
           for (const c of byCols) rec[c] = r[c]!;
           rec[evDayCol] = floorExpr(r[timeCol]!, "1d", DAY_NS, timeRt, tz);
           rec[entityCol] = r[entityCol]!;
@@ -1390,7 +1387,6 @@ export const dauMau: <
       const days = dailyEntities
         .select((r) => {
           const rec: Record<string, C.RowValue> = {};
-          if (useDummyKey) rec["__ana_k"] = r["__ana_k"]!;
           for (const c of byCols) rec[c] = r[c]!;
           rec["day"] = r[evDayCol]!;
           return rec;
@@ -1399,19 +1395,23 @@ export const dauMau: <
         .distinct()
         .untyped();
 
-      const joined = days
-        .join(dailyEntities, {
-          on: joinKeys as never,
-          how: "inner",
-          nullsEqual: true,
-          where: (l, r) => {
-            const diffDays = (l["day"]! as unknown as { dt: { diff(o: unknown, u: "d"): Expr<TFloat, boolean> } }).dt
-              .diff(r[evDayCol]!, "d")
-              .round(0);
-            return [r[evDayCol]!.le(l["day"]! as never), diffDays.ge(0), diffDays.lt(30)];
-          },
-        })
-        .untyped();
+      const dayWindowWhere = (l: Readonly<Record<string, any>>, r: Readonly<Record<string, any>>) => {
+        const diffDays = (l["day"]! as unknown as { dt: { diff(o: unknown, u: "d"): Expr<TFloat, boolean> } }).dt
+          .diff(r[evDayCol]!, "d")
+          .round(0);
+        return [r[evDayCol]!.le(l["day"]! as never), diffDays.ge(0), diffDays.lt(30)];
+      };
+
+      const joined = (
+        byCols.length === 0
+          ? days.crossJoin(dailyEntities, { where: dayWindowWhere as never })
+          : days.join(dailyEntities, {
+              on: byCols as never,
+              how: "inner",
+              nullsEqual: true,
+              where: dayWindowWhere as never,
+            })
+      ).untyped();
 
       const groupKeys = [...byCols, "day"];
       const nuniqueOpt = approx ? { approx: true as const } : undefined;
