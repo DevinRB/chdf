@@ -105,6 +105,7 @@ import {
   type InsertIntoTarget,
   type InstantValue,
   type InvalidVal,
+  type Ledger,
   type LedgerSource,
   type LegacyEndpointSpec,
   type LegacySealManifest,
@@ -3025,6 +3026,33 @@ const law539 = tbl539
 // @ts-expect-error law.between requires at least one of min or max
 law.between("val", {});
 
+// ---- #572: LocalFrame parity closure (semiJoin, antiJoin, .c/.col(), .ledger(), then?: never, .toArrow(), 0-arg drop, groupBy().agg({}), { now } on one/maybeOne/scalar; decision 0183) ----
+const lf572Semi = lpBase.semiJoin(localParityRightTbl, { on: "sym", where: (l, r) => l.px.gt(r.bid), nullsEqual: false });
+const lf572Anti = lpBase.antiJoin(localParityRightTbl, { on: "sym" });
+assert<Equal<typeof lf572Semi extends LocalFrame<infer S> ? keyof S : never, "id" | "sym" | "px" | "ts">>();
+assert<Equal<typeof lf572Anti extends LocalFrame<infer S> ? keyof S : never, "id" | "sym" | "px" | "ts">>();
+// @ts-expect-error LocalFrame.semiJoin does not accept suffix
+lpBase.semiJoin(localParityRightTbl, { on: "sym", suffix: "_r" });
+// @ts-expect-error LocalFrame.antiJoin rejects differing nominal entity-ID brands
+(null as unknown as LocalFrame<{ readonly fund_pretium_id: ColType<TStr<string, "fund_pretium_id">, false> }>).antiJoin(brandEntityTbl, { on: { fund_pretium_id: "entity_pretium_id" } });
+
+const lf572ColProp = lpBase.c.sym;
+const lf572ColFn = lpBase.col("sym");
+assert<Equal<typeof lf572ColProp, typeof lf572ColFn>>();
+// @ts-expect-error LocalFrame.col rejects unknown column name
+lpBase.col("nope");
+
+const lf572Ledger: Ledger = lpBase.ledger();
+const lf572Then: undefined = lpBase.then;
+const lf572Arrow: Uint8Array = lpBase.toArrow({ now: "2026-01-10T00:00:00Z" });
+const lf572Drop0 = lpBase.drop();
+assert<Equal<typeof lf572Drop0 extends LocalFrame<infer S> ? keyof S : never, "id" | "sym" | "px" | "ts">>();
+const lf572GbEmpty = lpBase.groupBy("sym").agg({});
+assert<Equal<typeof lf572GbEmpty extends LocalFrame<infer S> ? keyof S : never, "sym">>();
+const lf572One = lpBase.one({ now: "2026-01-10T00:00:00Z" });
+const lf572MaybeOne = lpBase.maybeOne({ now: "2026-01-10T00:00:00Z" });
+const lf572ScalarNow: bigint | null = lpBase.scalar("id", { strict: true, now: "2026-01-10T00:00:00Z" });
+
 export {
   c536Stats,
   c536InvCount,
@@ -3050,4 +3078,16 @@ export {
   suf539,
   dm539,
   law539,
+  lf572Semi,
+  lf572Anti,
+  lf572ColProp,
+  lf572ColFn,
+  lf572Ledger,
+  lf572Then,
+  lf572Arrow,
+  lf572Drop0,
+  lf572GbEmpty,
+  lf572One,
+  lf572MaybeOne,
+  lf572ScalarNow,
 };

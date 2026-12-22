@@ -4696,3 +4696,402 @@ test("L5, L7, S19 [fixture]: toLocal() executes #539 scalar ergonomics, typed ac
   assert.equal(codeOf(() => toLocal(tbl).expect(law.between("d", { min: "2026-01-10" }), { check: true }).collect()), "E-LAW");
 });
 
+test("L1 [fixture]: LocalFrame is non-thenable (even with a column named 'then') and groupBy()/resample() stops are non-thenable (decision 0183, #572)", async () => {
+  const { fromRows } = await import("../src/io.ts");
+  const tbl = fromRows(
+    [{ then: 7, ts: new Date("2026-01-05T00:00:00Z"), v: 10 }],
+    { columns: { then: t.Int32, ts: t.DateTime64(3, "UTC"), v: t.Int32 } },
+  );
+  const lf = toLocal(tbl);
+  const grouped = lf.groupBy("then");
+  const resampled = lf.resample("1d", { on: "ts", tz: "UTC" });
+  const derived = lf.filter(lf.c.v.gt(0));
+
+  for (const [label, target] of [
+    ["LocalFrame", lf],
+    ["derived LocalFrame", derived],
+    ["LocalFrame.groupBy", grouped],
+    ["LocalFrame.resample", resampled],
+  ] as const) {
+    assert.equal("then" in target, false, `${label}: 'then' must not exist on frame`);
+    assert.equal((target as { then?: unknown }).then, undefined, `${label}: .then must be undefined`);
+    assert.equal(await target, target, `${label}: await resolves to itself`);
+  }
+
+  // A column genuinely named "then" stays accessible via .c.then and .col("then").
+  assert.equal(typeof lf.c.then.mul, "function");
+  assert.equal(lf.col("then"), lf.c.then);
+  assert.equal(lf.assign({ doubled: lf.c.then.mul(2) }).scalar("doubled", { strict: true }), 14n);
+});
+
+test("L2 [fixture]: LocalFrame.c and .col() match Frame.c/.col() with frozen null-prototype namespace, verb reuse, non-identifier names, and E-NAME diagnostics (decision 0183, #572)", async () => {
+  const { fromRows } = await import("../src/io.ts");
+  const oddRow: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  oddRow["then"] = "t1";
+  oddRow["constructor"] = "c1";
+  oddRow["__proto__"] = "p1";
+  oddRow["c"] = "col_c";
+  oddRow["filter"] = 2.5;
+  oddRow["join"] = "j1";
+  oddRow["http.route"] = "/health";
+  oddRow["2024"] = 9;
+  const tbl = fromRows([oddRow as never], {
+    columns: {
+      then: t.String,
+      constructor: t.String,
+      ["__proto__"]: t.String,
+      c: t.String,
+      filter: t.Float64,
+      join: t.String,
+      "http.route": t.String,
+      "2024": t.UInt8,
+    },
+  });
+  const lf = toLocal(tbl);
+
+  // L2 invariants on .c: null prototype, frozen, own frozen data properties only, zero symbols, no leaked verbs.
+  assert.equal(Object.getPrototypeOf(lf.c), null);
+  assert.equal(Object.isFrozen(lf.c), true);
+  assert.deepEqual(Object.getOwnPropertySymbols(lf.c), []);
+  const descs = Object.getOwnPropertyDescriptors(lf.c);
+  for (const [k, d] of Object.entries(descs)) {
+    assert.ok("value" in d && !d.get && !d.set && !d.writable && !d.configurable, `L2 data property check for ${k}`);
+    assert.ok(Object.isFrozen(d.value), `L2 frozen expression check for ${k}`);
+  }
+  for (const verb of ["select", "drop", "assign", "semiJoin", "antiJoin", "ledger", "toArrow", "collect", "one", "col"]) {
+    assert.equal(verb in lf.c, false, `verb ${verb} must not appear in .c`);
+  }
+
+  // Non-identifier & reserved names work via .c and .col() directly outside callbacks.
+  assert.equal(lf.col("http.route"), lf.c["http.route"]);
+  assert.equal(lf.col("2024"), lf.c["2024"]);
+  assert.equal(lf.col("__proto__"), lf.c["__proto__"]);
+  assert.equal(lf.filter(lf.col("http.route").eq("/health"), lf.c.filter.gt(1)).scalar("2024", { strict: true }), 9);
+
+  // Missing column throws E-NAME with nearest suggestion on both .col() and .c.
+  assert.equal(codeOf(() => lf.col("http.rout" as never)), "E-NAME");
+  assert.equal(codeOf(() => (lf.c as unknown as Record<string, unknown>)["http.rout"]), "E-NAME");
+
+  // Schema-preserving verbs reuse the exact same .c object; schema-changing verbs reuse unchanged Ex instances.
+  const rightTbl = fromRows([{ c: "col_c" }], { columns: { c: t.String } });
+  assert.equal(lf.filter(lf.c.filter.gt(0)).c, lf.c, "filter reuses .c");
+  assert.equal(lf.drop().c, lf.c, "0-arg drop reuses .c");
+  assert.equal(lf.sortBy("2024").c, lf.c, "sortBy reuses .c");
+  assert.equal(lf.limit(1).c, lf.c, "limit reuses .c");
+  assert.equal(lf.distinct().c, lf.c, "distinct reuses .c");
+  assert.equal(lf.semiJoin(rightTbl, { on: "c" }).c, lf.c, "semiJoin reuses .c");
+  assert.equal(lf.antiJoin(rightTbl, { on: "c" }).c, lf.c, "antiJoin reuses .c");
+
+  const assigned = lf.assign({ extra: lf.c["2024"].add(1) });
+  assert.notEqual(assigned.c, lf.c, "assign creates new .c");
+  assert.equal(assigned.c["http.route"], lf.c["http.route"], "assign shares unchanged Ex");
+  assert.equal(lf.drop("join").c["http.route"], lf.c["http.route"], "drop shares unchanged Ex");
+});
+
+test("L10 [fixture]: (decision 0183, #572) LocalFrame.ledger() exposes pure pre-execution proved/checked/assumed laws and propagates across joins/unions", async () => {
+  const { fromRows } = await import("../src/io.ts");
+  const base = toLocal(
+    fromRows(
+      [
+        { id: 1, v: 5, note: null as string | null },
+        { id: 2, v: 999, note: "bad" as string | null },
+      ],
+      { columns: { id: t.Int32, v: t.Int32, note: t.Nullable(t.String) } },
+    ),
+  );
+  const right = toLocal(
+    fromRows([{ id: 1, tag: "ok" }], { columns: { id: t.Int32, tag: t.String } }),
+  );
+
+  // Empty ledger initially.
+  assert.deepEqual(base.ledger(), { laws: [], entries: [] });
+  assert.ok(Object.isFrozen(base.ledger()));
+
+  // Pure pre-execution inspection: even a failing { check: true } law does NOT throw in .ledger(), and retains pending: true!
+  const checkedViolating = base.expect(law.between("v", 0, 10), { check: true });
+  const preLedger = checkedViolating.ledger();
+  assert.equal(preLedger.laws.length, 1);
+  assert.equal(preLedger.laws[0]!.verdict, "checked");
+  assert.equal(preLedger.laws[0]!.pending, true);
+  assert.equal("verb" in preLedger.laws[0]!, false, "LawResult must not leak internal verb field");
+  assert.deepEqual(preLedger.entries, []);
+  // Calling collect() executes the check and throws E-LAW.
+  assert.equal(codeOf(() => checkedViolating.collect()), "E-LAW");
+
+  // Clean proved + assumed + checked chain: pre-execution pending: true vs post-execution pending removed.
+  const chained = base
+    .filter((r) => r.v.ge(0).and(r.v.le(10)))
+    .expect(law.between("v", 0, 10))
+    .expect(law.notNull("note"), { assume: true })
+    .expect(law.between("id", 1, 10), { check: true });
+  const before = chained.ledger();
+  assert.deepEqual(before.laws.map((l) => [l.verdict, l.pending ?? false]), [
+    ["proved", false],
+    ["assumed", false],
+    ["checked", true],
+  ]);
+  assert.equal(before.entries.length, 1);
+  assert.equal(before.entries[0]!.verdict, "assumed");
+  assert.equal(before.entries[0]!.source, "law");
+
+  const collected = chained.collect();
+  assert.deepEqual(collected.meta.ledger.laws.map((l) => [l.verdict, l.pending ?? false]), [
+    ["proved", false],
+    ["assumed", false],
+    ["checked", false],
+  ]);
+  assert.deepEqual(collected.meta.ledger.entries, before.entries);
+
+  // Join / semiJoin / union propagate assumptions from right/other LocalFrames.
+  const rightAssumed = right.expect(law.unique("id"), { assume: true });
+  const joinedLedger = chained.semiJoin(rightAssumed, { on: "id" }).ledger();
+  assert.equal(joinedLedger.entries.length, 2);
+  assert.equal(joinedLedger.laws.length, 4);
+  const unionedLedger = base.union(base.expect(law.between("v", 0, 10), { assume: true })).ledger();
+  assert.equal(unionedLedger.entries.length, 1);
+});
+
+test("L4, L10 [fixture]: (decision 0183, #572) LocalFrame.toArrow(options?) encodes ArrowStream IPC matching Frame.toArrow(), honors { now }, and throws E-CAPABILITY without @chdf/chdf/arrow", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { fromArrow } = await import("../src/io.ts");
+  const tblName = "local_572_arrow";
+  db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  db.exec(`
+    CREATE TABLE default.${tblName} (
+      id Int32,
+      sym String,
+      px Nullable(Float64),
+      ts DateTime64(3, 'UTC')
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.${tblName} VALUES
+      (1, 'AAPL', 190.5, '2026-01-09 12:00:00.000'),
+      (2, 'MSFT', NULL,  '2026-01-01 00:00:00.000'),
+      (3, 'GOOG', 175.25,'2026-01-09 23:00:00.000')
+  `);
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const remote = conn.attach(
+      tableRef("default", tblName, {
+        id: t.Int32,
+        sym: t.String,
+        px: t.Nullable(t.Float64),
+        ts: t.DateTime64(3, "UTC"),
+      }),
+    );
+    const fetched = await remote.collect();
+    const localSorted = toLocal(fetched).filter((r) => r.id.ne(2)).sortBy("id");
+    const remoteSorted = remote.filter((r) => r.id.ne(2)).sortBy("id");
+
+    const localBytes = localSorted.toArrow();
+    const remoteBytes = await remoteSorted.toArrow();
+    assert.ok(localBytes instanceof Uint8Array && localBytes.byteLength > 0);
+    assertCloseTables(fromArrow(remoteBytes), fromArrow(localBytes), "toArrow parity with Frame.toArrow()");
+
+    // { now } option evaluates relative time predicates inside toArrow().
+    const recent = toLocal(fetched).filter((r) => r.ts.ge(ago("2d"))).sortBy("id");
+    assert.equal(codeOf(() => recent.toArrow()), "E-PARAM");
+    const recentTbl = fromArrow(recent.toArrow({ now: "2026-01-10T00:00:00Z" }));
+    assert.deepEqual(recentTbl.col("id").toArray(), [1, 3]);
+
+    // Unregistered Arrow codec throws E-CAPABILITY cleanly (verified in isolated Node subprocess without src/arrow.ts).
+    const probeOut = execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        [
+          'import { toLocal } from "./src/local.ts";',
+          'import { TableImpl } from "./src/result.ts";',
+          'import { ChdfError } from "./src/errors.ts";',
+          'const tbl = new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } });',
+          'try { toLocal(tbl).toArrow(); process.exit(1); } catch (e) {',
+          '  if (!(e instanceof ChdfError) || e.code !== "E-CAPABILITY") { console.error(e); process.exit(2); }',
+          '  console.log("NO_ARROW_E_CAPABILITY_OK");',
+          '}',
+        ].join(" "),
+      ],
+      { encoding: "utf8" },
+    );
+    assert.match(probeOut, /NO_ARROW_E_CAPABILITY_OK/);
+  } finally {
+    await conn.disconnect();
+    db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  }
+});
+
+test("S5, S6, S9, L10 [fixture]: (decision 0183, #572) LocalFrame parity for semiJoin(), antiJoin(), 0-arg drop(), groupBy().agg({}), { now } on one()/maybeOne()/scalar(), E-COMBO in agg(), and E-UNSUPPORTED-LOCAL message", async () => {
+  const { fromRows } = await import("../src/io.ts");
+  const leftName = "local_572_left";
+  const rightName = "local_572_right";
+  db.exec(`DROP TABLE IF EXISTS default.${leftName}`);
+  db.exec(`DROP TABLE IF EXISTS default.${rightName}`);
+  db.exec(`
+    CREATE TABLE default.${leftName} (
+      id Int32,
+      k Nullable(String),
+      k2 Int32,
+      px Float64,
+      ts DateTime64(3, 'UTC')
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    CREATE TABLE default.${rightName} (
+      rk Nullable(String),
+      k2 Int32,
+      min_px Float64
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.${leftName} VALUES
+      (1, 'A', 10, 100.0, '2026-01-09 10:00:00.000'),
+      (2, 'A', 20, 50.0,  '2026-01-08 10:00:00.000'),
+      (3, 'B', 10, 200.0, '2026-01-05 10:00:00.000'),
+      (4, NULL, 10, 10.0, '2026-01-09 18:00:00.000'),
+      (5, 'C', 30, 75.0,  '2026-01-01 00:00:00.000')
+  `);
+  db.exec(`
+    INSERT INTO default.${rightName} VALUES
+      ('A', 10, 80.0),
+      ('A', 10, 90.0),
+      ('B', 99, 10.0),
+      (NULL, 10, 5.0)
+  `);
+
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const leftRemote = conn.attach(
+      tableRef("default", leftName, {
+        id: t.Int32,
+        k: t.Nullable(t.String),
+        k2: t.Int32,
+        px: t.Float64,
+        ts: t.DateTime64(3, "UTC"),
+      }),
+    );
+    const rightRemote = conn.attach(
+      tableRef("default", rightName, {
+        rk: t.Nullable(t.String),
+        k2: t.Int32,
+        min_px: t.Float64,
+      }),
+    );
+    const leftTbl = await leftRemote.collect();
+    const rightTbl = await rightRemote.collect();
+    const lf = toLocal(leftTbl);
+    const rf = toLocal(rightTbl);
+
+    // 1. semiJoin & antiJoin: mapped keys, composite keys, where, nullsEqual, Table & LocalFrame right inputs, strict options.
+    for (const [label, rem, loc] of [
+      [
+        "semiJoin mapped key + where",
+        leftRemote.semiJoin(rightRemote, { on: { k: "rk", k2: "k2" }, where: (l, r) => l.px.gt(r.min_px) }).sortBy("id"),
+        lf.semiJoin(rf, { on: { k: "rk", k2: "k2" }, where: (l, r) => l.px.gt(r.min_px) }).sortBy("id"),
+      ],
+      [
+        "antiJoin mapped key + where",
+        leftRemote.antiJoin(rightRemote, { on: { k: "rk", k2: "k2" }, where: (l, r) => l.px.gt(r.min_px) }).sortBy("id"),
+        lf.antiJoin(rf, { on: { k: "rk", k2: "k2" }, where: (l, r) => l.px.gt(r.min_px) }).sortBy("id"),
+      ],
+      [
+        "semiJoin nullsEqual: true (Table right)",
+        leftRemote.semiJoin(rightRemote, { on: { k: "rk" }, nullsEqual: true }).sortBy("id"),
+        lf.semiJoin(rightTbl, { on: { k: "rk" }, nullsEqual: true }).sortBy("id"),
+      ],
+      [
+        "antiJoin nullsEqual: false (Table right)",
+        leftRemote.antiJoin(rightRemote, { on: { k: "rk" }, nullsEqual: false }).sortBy("id"),
+        lf.antiJoin(rightTbl, { on: { k: "rk" }, nullsEqual: false }).sortBy("id"),
+      ],
+    ] as const) {
+      assertCloseTables(await rem.collect(), loc.collect(), label);
+    }
+    assert.equal(codeOf(() => lf.semiJoin(rf, { on: { k: "rk" }, suffix: "_r" } as never)), "E-TYPE");
+    assert.equal(codeOf(() => lf.antiJoin(rf, { on: { k: "rk" }, how: "anti" } as never)), "E-TYPE");
+
+    // 2. 0-arg drop() is a no-op returning this (matching Frame.drop()).
+    assert.equal(lf.drop(), lf);
+    assertCloseTables(await leftRemote.drop().sortBy("id").collect(), lf.drop().sortBy("id").collect(), "0-arg drop()");
+
+    // 3. groupBy(...).agg({}) returns distinct group keys (matching Frame), while ungrouped agg({}) / groupBy([]).agg({}) throw E-TYPE.
+    for (const [label, rem, loc] of [
+      [
+        "groupBy('k').agg({})",
+        leftRemote.groupBy("k").agg({}).sortBy("k"),
+        lf.groupBy("k").agg({}).sortBy("k"),
+      ],
+      [
+        "groupBy('k', { dropNull: true }).agg({})",
+        leftRemote.groupBy("k", { dropNull: true }).agg({}).sortBy("k"),
+        lf.groupBy("k", { dropNull: true }).agg({}).sortBy("k"),
+      ],
+      [
+        "groupBy(['k', 'k2']).agg(() => ({}))",
+        leftRemote.groupBy(["k", "k2"]).agg(() => ({})).sortBy("k", "k2"),
+        lf.groupBy(["k", "k2"]).agg(() => ({})).sortBy("k", "k2"),
+      ],
+      [
+        "computed groupBy().agg({})",
+        leftRemote.groupBy((r) => ({ bucket: r.k2.add(1) })).agg({}).sortBy("bucket"),
+        lf.groupBy((r) => ({ bucket: r.k2.add(1) })).agg({}).sortBy("bucket"),
+      ],
+      [
+        "empty input groupBy('k').agg({})",
+        leftRemote.filter((r) => r.id.gt(999)).groupBy("k").agg({}).sortBy("k"),
+        lf.filter((r) => r.id.gt(999)).groupBy("k").agg({}).sortBy("k"),
+      ],
+    ] as const) {
+      assertCloseTables(await rem.collect(), loc.collect(), label);
+    }
+    assert.equal(codeOf(() => lf.agg({})), "E-TYPE");
+    assert.equal(codeOf(() => lf.groupBy([]).agg({})), "E-TYPE");
+
+    // 4. one({ now }), maybeOne({ now }), and scalar(col?, { now, strict }) support LocalFrameOptions.
+    const recentOne = lf.filter((r) => r.ts.ge(ago("12h")));
+    assert.equal(codeOf(() => recentOne.one()), "E-PARAM");
+    assert.equal(codeOf(() => recentOne.maybeOne()), "E-PARAM");
+    assert.equal(codeOf(() => recentOne.scalar("id")), "E-PARAM");
+    assert.equal(codeOf(() => recentOne.one({ now: "not-a-timestamp" })), "E-TYPE");
+    assert.equal(codeOf(() => recentOne.maybeOne({ now: "not-a-timestamp" })), "E-TYPE");
+    assert.equal(codeOf(() => recentOne.scalar("id", { now: "not-a-timestamp" })), "E-TYPE");
+
+    assert.equal(recentOne.one({ now: "2026-01-10T00:00:00Z" }).id, 4);
+    assert.equal(recentOne.maybeOne({ now: "2026-01-10T00:00:00Z" })?.id, 4);
+    assert.equal(recentOne.maybeOne({ now: "2026-01-12T00:00:00Z" }), undefined);
+    assert.equal(recentOne.scalar("id", { now: "2026-01-10T00:00:00Z", strict: true }), 4);
+    assert.equal(recentOne.select("id").scalar(undefined, { now: "2026-01-10T00:00:00Z", strict: true }), 4);
+    assert.equal(recentOne.select("id").scalar(undefined, { now: "2026-01-12T00:00:00Z" }), null);
+    assert.equal(codeOf(() => recentOne.scalar("id", { now: "2026-01-12T00:00:00Z", strict: true })), "E-LAW");
+    // Terminal { now } overrides toLocal(..., { now }).
+    const overridden = toLocal(leftTbl, { now: "2026-01-12T00:00:00Z" }).filter((r) => r.ts.ge(ago("12h")));
+    assert.equal(overridden.maybeOne(), undefined);
+    assert.equal(overridden.one({ now: "2026-01-10T00:00:00Z" }).id, 4);
+    assert.equal(overridden.scalar("id", { now: "2026-01-10T00:00:00Z", strict: true }), 4);
+
+    // 5. Non-aggregate expression in agg(), groupBy().agg(), and resample().agg() throws E-COMBO (matching Frame).
+    assert.equal(codeOf(() => leftRemote.agg((r) => ({ bad: r.px as never }))), "E-COMBO");
+    assert.equal(codeOf(() => lf.agg((r) => ({ bad: r.px as never }))), "E-COMBO");
+    assert.equal(codeOf(() => lf.groupBy("k").agg((r) => ({ bad: r.px.add(1) as never }))), "E-COMBO");
+    assert.equal(codeOf(() => lf.resample("1d", { on: "ts", tz: "UTC" }).agg((r) => ({ bad: r.px as never }))), "E-COMBO");
+
+    // 6. E-UNSUPPORTED-LOCAL diagnostic reports all 96 core built-ins and newly supported methods (no stale "78").
+    const unsupportedTbl = fromRows([{ id: 1 }], { columns: { id: t.Int32 } });
+    try {
+      toLocal(unsupportedTbl).assign((r) => ({ x: fn.abs!(r.id) }));
+      assert.fail("expected E-UNSUPPORTED-LOCAL");
+    } catch (err) {
+      assert.ok(err instanceof ChdfError && err.code === "E-UNSUPPORTED-LOCAL");
+      assert.ok(!err.message.includes("78"), `stale 78 count in message: ${err.message}`);
+      for (const token of ["all 96 core built-ins", "dropMatching", "renameWith", "dedup", "qualify", "unionByName", "semiJoin", "antiJoin", "ledger", "toArrow", "between/in/matches"]) {
+        assert.ok(err.message.includes(token), `expected ${token} in E-UNSUPPORTED-LOCAL message: ${err.message}`);
+      }
+    }
+  } finally {
+    await conn.disconnect();
+    db.exec(`DROP TABLE IF EXISTS default.${leftName}`);
+    db.exec(`DROP TABLE IF EXISTS default.${rightName}`);
+  }
+});
+
+

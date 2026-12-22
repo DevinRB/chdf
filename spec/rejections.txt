@@ -186,3 +186,6 @@ TS2345  tupleField rejects unknown field name on named Tuple
 TS2769  tupleField unavailable on positional Tuple
 TS2741  variadic argMax requires sort-key specs, not bare expressions
 TS2345  law.between requires at least one of min or max
+TS2353  LocalFrame.semiJoin does not accept suffix
+TS2345  LocalFrame.antiJoin rejects differing nominal entity-ID brands
+TS2345  LocalFrame.col rejects unknown column name

@@ -358,6 +358,12 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "Frame.renameWith": "compile-time sugar desugaring to rename() (§5.2, #539, decision 0179): test/builders.test.ts and test/engine.test.ts hold it",
   "LocalFrame.dropMatching": "in-memory local dropMatching sugar over a fetched Table (§5.7, #539, decision 0179): test/local.test.ts holds it",
   "LocalFrame.renameWith": "in-memory local renameWith sugar over a fetched Table (§5.7, #539, decision 0179): test/local.test.ts holds it",
+  "LocalFrame.c": "frozen null-prototype column namespace on LocalFrame (L2, #572, decision 0183): test/local.test.ts holds it",
+  "LocalFrame.col": "column accessor by name on LocalFrame (L2, #572, decision 0183): test/local.test.ts holds it",
+  "LocalFrame.semiJoin": "in-memory local semi-join sugar over a fetched Table (§5.7, #572, decision 0183): test/local.test.ts holds it",
+  "LocalFrame.antiJoin": "in-memory local anti-join sugar over a fetched Table (§5.7, #572, decision 0183): test/local.test.ts holds it",
+  "LocalFrame.ledger": "pure synchronous pre-execution Ledger inspection on LocalFrame (§8.3, L10, #572, decision 0183): test/local.test.ts holds it",
+  "LocalFrame.toArrow": "in-memory local ArrowStream IPC encoder via Table.toArrow() (§5.7, #572, decision 0183): test/local.test.ts holds it",
   "law.in": "declarative membership law checked or proved via expect() (§8.3, #539, decision 0179): test/evidence.test.ts, test/engine.test.ts, and test/local.test.ts hold it",
 };
 

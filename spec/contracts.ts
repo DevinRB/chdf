@@ -3767,7 +3767,7 @@ export interface Frame<S extends Schema = DynamicSchema> {
   select<R extends ExprRecord>(build: (r: RowOf<S>) => R): Frame<Simplify<SchemaOf<R>>>;
   select<const R extends SelectRecord<S>>(spec: R): Frame<Simplify<SelectSchema<S, R>>>;
   /** Remove one or more columns while keeping all remaining columns. */
-  drop<const K extends keyof S & string>(...names: readonly K[]): Frame<Simplify<Omit<S, K>>>;
+  drop<const K extends keyof S & string = never>(...names: readonly K[]): Frame<Simplify<Omit<S, K>>>;
   /** Drop every column whose name matches a regex or predicate; desugars to `drop()` (no-op if none match; requires a known schema). */
   dropMatching(pattern: RegExp | ((name: keyof S & string) => boolean)): Frame<DynamicSchema>;
   /** Rename columns in place without changing their values or order. */
@@ -5699,12 +5699,11 @@ export interface LocalFrameOptions {
   readonly now?: string;
 }
 
-/** Join options for `LocalFrame.leftJoin` (decision 0118). */
-export interface LocalLeftJoinOptions<
+/** Join options for `LocalFrame.semiJoin` and `LocalFrame.antiJoin` (decision 0183). */
+export interface LocalFilterJoinOptions<
   L extends Schema,
   R extends Schema,
   On extends JoinOn<L, R>,
-  RS extends string = "_right",
 > {
   /** Same-named key column(s), or a `{ leftKey: "rightKey" }` map. Left key names stay in the output (S9). */
   readonly on: On;
@@ -5712,6 +5711,15 @@ export interface LocalLeftJoinOptions<
   readonly where?: (left: RowOf<L>, right: RowOf<R>) => BoolValue | readonly BoolValue[];
   /** Makes NULL keys match each other (S6). */
   readonly nullsEqual?: boolean;
+}
+
+/** Join options for `LocalFrame.leftJoin` (decisions 0118, 0183). */
+export interface LocalLeftJoinOptions<
+  L extends Schema,
+  R extends Schema,
+  On extends JoinOn<L, R>,
+  RS extends string = "_right",
+> extends LocalFilterJoinOptions<L, R, On> {
   /** Appended to colliding right-side column names. Default `"_right"` (S9). */
   readonly suffix?: RS;
 }
@@ -5728,18 +5736,29 @@ export interface LocalJoinOptions<
 }
 
 /**
- * Local execution (§3.2, §5.7; exported from `chdf`, decisions 0097, 0118, 0122, 0129, 0133, 0139, 0151, 0172):
+ * Local execution (§3.2, §5.7; exported from `chdf`, decisions 0097, 0118, 0122, 0129, 0133, 0139, 0151, 0172, 0183):
  * a listed subset over a fetched table, each verb parity-tested against the server. Anything outside the listed
  * subset throws `E-UNSUPPORTED-LOCAL`.
+ *
+ * L1: a local frame is not thenable.
+ * L2: columns live under `c`; no verb shares a namespace with them.
  */
 export interface LocalFrame<S extends Schema = DynamicSchema> {
+  readonly then?: never;
+  /**
+   * Frozen, null-prototype column namespace of own data properties (L2, decision 0183).
+   * Reused across schema-preserving verbs, and schema-changing verbs share unchanged column expressions.
+   */
+  readonly c: RowOf<S>;
+  /** For names that are not identifiers: `local.col("http.route")` (decision 0183). */
+  col<K extends keyof S & string>(name: K): RowOf<S>[K];
   filter(...predicates: readonly Predicate<S>[]): LocalFrame<S>;
   /** Filter rows using window (or mixed row/window) predicates without manual `assign -> filter -> drop` staging (decisions 0139, 0178). */
   qualify(...predicates: readonly Predicate<S>[]): LocalFrame<S>;
   select<const K extends keyof S & string>(...names: readonly [K, ...K[]]): LocalFrame<Simplify<Pick<S, K>>>;
   select<R extends ExprRecord>(build: (r: RowOf<S>) => R): LocalFrame<Simplify<SchemaOf<R>>>;
   select<const R extends SelectRecord<S>>(spec: R): LocalFrame<Simplify<SelectSchema<S, R>>>;
-  drop<const K extends keyof S & string>(...names: readonly [K, ...K[]]): LocalFrame<Simplify<Omit<S, K>>>;
+  drop<const K extends keyof S & string = never>(...names: readonly K[]): LocalFrame<Simplify<Omit<S, K>>>;
   /** Drop every column whose name matches a regex or predicate; desugars to `drop()` (no-op if none match). */
   dropMatching(pattern: RegExp | ((name: keyof S & string) => boolean)): LocalFrame<DynamicSchema>;
   rename<const M extends { readonly [K in keyof S]?: string }>(names: M): LocalFrame<AsSchema<Simplify<Renamed<S, M>>>>;
@@ -5805,6 +5824,22 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
     right: LocalFrame<S2> | Table<S2>,
     options: LocalLeftJoinOptions<S, S2, On, RS> & CheckJoinBrands<S, S2, On>,
   ): LocalFrame<Joined<S, S2, On, "left", RS>>;
+  /** Sugar for `join(right, { ...options, how: "semi" })` (§3.1 rule 7, decision 0183). */
+  semiJoin<
+    S2 extends Schema,
+    const On extends JoinOn<S, S2>,
+  >(
+    right: LocalFrame<S2> | Table<S2>,
+    options: LocalFilterJoinOptions<S, S2, On> & CheckJoinBrands<S, S2, On>,
+  ): LocalFrame<S>;
+  /** Sugar for `join(right, { ...options, how: "anti" })` (§3.1 rule 7, decision 0183). */
+  antiJoin<
+    S2 extends Schema,
+    const On extends JoinOn<S, S2>,
+  >(
+    right: LocalFrame<S2> | Table<S2>,
+    options: LocalFilterJoinOptions<S, S2, On> & CheckJoinBrands<S, S2, On>,
+  ): LocalFrame<S>;
   asofJoin<
     S2 extends Schema,
     On extends keyof S & keyof S2 & string = never,
@@ -5827,7 +5862,7 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   /** Deduplicate rows keeping one whole row per key group (`LIMIT 1 BY`, S10, decision 0178). */
   dedup<const K extends keyof S & string>(keys: K | readonly K[]): LocalFrame<S>;
   latestBy<const K extends keyof S & string>(options: { readonly key: K | readonly K[]; readonly orderBy: OrderSpec }): LocalFrame<S>;
-  /** Assert a structural or column domain law (`law.between`, `law.matches`, `law.unique`, `law.notNull`) on the local frame (§8.3). */
+  /** Assert a structural or column domain law (`law.between`, `law.matches`, `law.unique`, `law.notNull`, `law.in`) on the local frame (§8.3). */
   expect(law: LawSpec<keyof S & string>, options?: ExpectOptions): LocalFrame<S>;
   /** Pipe through a local transform or a compatible `FrameFn` pack transform (decision 0129). */
   pipe<Out>(fn: (frame: LocalFrame<S>) => Out): Out;
@@ -5840,17 +5875,21 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   typed<S2 extends Schema>(): LocalFrame<S2>;
   /** Pure synchronous schema summary for this `LocalFrame` (L10, decision 0129). */
   info(): FrameInfo;
+  /** Everything this local pipeline relies on without proof (§8.3, L10, decision 0183). */
+  ledger(): Ledger;
   /** Pure synchronous per-column summary statistics (`nulls`, `nans`, `distinct`, `min`, `max`, `mean`, `top`) over the local rows (L10, decision 0129). */
   describe<const K extends keyof S & string = keyof S & string>(
     options?: { readonly columns?: readonly K[]; readonly top?: number; readonly now?: string },
   ): Profile<K>;
-  /** Returns the single row; throws `ChdfError` (`E-LAW`) if the result has 0 rows or more than 1 row (L10). */
-  one(): RowJs<S>;
-  /** Returns the single row, or `undefined` if empty; throws `ChdfError` (`E-LAW`) if more than 1 row (L10). */
-  maybeOne(): RowJs<S> | undefined;
-  /** The first value of one column, or `null` when empty (or throws `E-LAW` when `strict: true` and count !== 1) (L10). */
-  scalar<K extends keyof S & string>(column?: K, options?: { readonly strict?: boolean }): Js<S[K]["dtype"]> | null;
+  /** Returns the single row; throws `ChdfError` (`E-LAW`) if the result has 0 rows or more than 1 row (L10, decision 0183). */
+  one(options?: LocalFrameOptions): RowJs<S>;
+  /** Returns the single row, or `undefined` if empty; throws `ChdfError` (`E-LAW`) if more than 1 row (L10, decision 0183). */
+  maybeOne(options?: LocalFrameOptions): RowJs<S> | undefined;
+  /** The first value of one column, or `null` when empty (or throws `E-LAW` when `strict: true` and count !== 1) (L10, decision 0183). */
+  scalar<K extends keyof S & string>(column?: K, options?: LocalFrameOptions & { readonly strict?: boolean }): Js<S[K]["dtype"]> | null;
   collect(options?: LocalFrameOptions): Table<S>;
+  /** Materialize this local frame and encode the resulting `Table` as ArrowStream IPC bytes (`E-CAPABILITY` if `@chdf/chdf/arrow` is not registered, decision 0183). */
+  toArrow(options?: LocalFrameOptions): Uint8Array;
 }
 export declare function toLocal<S extends Schema>(table: Table<S>, options?: LocalFrameOptions): LocalFrame<S>;
 
