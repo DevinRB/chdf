@@ -1,0 +1,29 @@
+-- semantic-dx-ergonomics: Across merged pull requests with closing issues and completed CI workflows, how do inline-inferred semantic models, relation drill-through select(), curried summarize(), and equality-map safeValidateRequest() align?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, pulls)
+--     .expect(law.unique('number').assume())
+--     .join(scan(chdf, issues).expect(law.unique('number').assume()).select(number: number, milestone: milestone).rename(number: closes), on: ['closes'], expect: 'm:1', how: 'left', suffix: '__issue')
+--     .filter(state.eq('merged':Enum8('open' = 1, 'merged' = 2, 'closed' = 3)))
+--     .groupBy(`issue.milestone`: milestone).agg(prs: count(), total_title_len: title.str.len().sum())
+--     .assign(mean_title_len: total_title_len.cast(Float64).div(prs.cast(Float64)))
+--     .select(`issue.milestone`: `issue.milestone`, prs: prs, mean_title_len: mean_title_len)
+--     .withRoles(measures: [['mean_title_len', { kind: 'nonAdditive', reason: 'derived measure' }]])
+--     .sortBy(`issue.milestone`.asc())
+--     .select(milestone: case([`issue.milestone`.isNull(), 'none':String], else: `issue.milestone`), prs: prs, mean_title_len: mean_title_len.round(decimals: 1))
+--     .join(scan(chdf, pulls).expect(law.unique('number').assume()).join(scan(chdf, issues).expect(law.unique('number').assume()).select(number: number, milestone: milestone).rename(number: closes), on: ['closes'], expect: 'm:1', how: 'left', suffix: '__issue').select(number: number, state: state, title_len: title.str.len(), `issue.milestone`: milestone).filter(state.eq('merged':Enum8('open' = 1, 'merged' = 2, 'closed' = 3)), `issue.milestone`.isNull().not()).groupBy(`issue.milestone`: `issue.milestone`).agg(drilled_prs: count(), max_title_len: title_len.max()).select(milestone: case([`issue.milestone`.isNull(), 'none':String], else: `issue.milestone`), drilled_prs: drilled_prs, max_title_len: max_title_len), on: ['milestone'], how: 'left')
+--     .assign(schema_params: 19:UInt16, total_runs: subquery(scan(chdf, runs).filter(status.eq('completed':String)).groupBy(workflow: workflow).agg(runs: count()).sortBy(workflow.asc()).agg(total_runs: runs.sum()).select(total_runs: total_runs)), decided_workflows: subquery(scan(chdf, runs).filter(status.eq('completed':String), conclusion.isIn('success':String, 'failure':String)).groupBy(workflow: workflow).agg(runs: count()).sortBy(workflow.asc()).agg(decided_workflows: count()).select(decided_workflows: decided_workflows)))
+--     .sortBy(milestone.asc())
+-- plan db00d5eb66e3da97517d9fda85660e11
+SELECT _chdf_11.`_chdf_l0` AS `milestone`, _chdf_11.`_chdf_l1` AS `prs`, _chdf_11.`_chdf_l2` AS `mean_title_len`, if(_chdf_13.`_chdf_seen` = 1, _chdf_13.`_chdf_r1`, NULL) AS `drilled_prs`, if(_chdf_13.`_chdf_seen` = 1, _chdf_13.`_chdf_r2`, NULL) AS `max_title_len`, {_chdf_p3:UInt16} AS `schema_params`, (SELECT ifNull(sum(_chdf_16.`_chdf_b1`), 0) AS `_chdf_a0` FROM (SELECT _chdf_15.`workflow` AS `_chdf_b0`, count() AS `_chdf_b1` FROM `chdf`.`runs` AS _chdf_15 WHERE (_chdf_15.`status` = {_chdf_p4:String}) GROUP BY _chdf_15.`workflow` ORDER BY _chdf_15.`workflow` ASC NULLS LAST) AS _chdf_16) AS `total_runs`, (SELECT count() AS `_chdf_a0` FROM (SELECT _chdf_17.`workflow` AS `_chdf_b0`, count() AS `_chdf_b1` FROM `chdf`.`runs` AS _chdf_17 WHERE (_chdf_17.`status` = {_chdf_p4:String}) AND (_chdf_17.`conclusion` IN ({_chdf_p5:String}, {_chdf_p6:String})) GROUP BY _chdf_17.`workflow` ORDER BY _chdf_17.`workflow` ASC NULLS LAST) AS _chdf_18) AS `decided_workflows` FROM (SELECT _chdf_10.`_chdf_a0` AS `_chdf_l0`, _chdf_10.`_chdf_a1` AS `_chdf_l1`, _chdf_10.`_chdf_a2` AS `_chdf_l2` FROM (SELECT ifNull(if(_chdf_3.`_chdf_seen` = 1, _chdf_3.`_chdf_r1`, NULL), {_chdf_p1:String}) AS `_chdf_a0`, count() AS `_chdf_a1`, roundBankers((toFloat64(toFloat64(ifNull(sum(lengthUTF8(_chdf_2.`_chdf_l0`)), 0))) / toFloat64(toFloat64(count()))), {_chdf_p2:Int8}) AS `_chdf_a2` FROM (SELECT _chdf_0.`title` AS `_chdf_l0`, _chdf_0.`closes` AS `_chdf_l1` FROM `chdf`.`pulls` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String})) AS _chdf_2 ALL LEFT JOIN (SELECT _chdf_1.`number` AS `_chdf_r0`, _chdf_1.`milestone` AS `_chdf_r1`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`issues` AS _chdf_1) AS _chdf_3 ON (_chdf_2.`_chdf_l1` = _chdf_3.`_chdf_r0`) GROUP BY if(_chdf_3.`_chdf_seen` = 1, _chdf_3.`_chdf_r1`, NULL) ORDER BY if(_chdf_3.`_chdf_seen` = 1, _chdf_3.`_chdf_r1`, NULL) ASC NULLS LAST) AS _chdf_10) AS _chdf_11 ALL LEFT JOIN (SELECT _chdf_12.`_chdf_b0` AS `_chdf_r0`, _chdf_12.`_chdf_b1` AS `_chdf_r1`, _chdf_12.`_chdf_b2` AS `_chdf_r2`, toUInt8(1) AS `_chdf_seen` FROM (SELECT ifNull(if(_chdf_8.`_chdf_seen` = 1, _chdf_8.`_chdf_r1`, NULL), {_chdf_p1:String}) AS `_chdf_b0`, count() AS `_chdf_b1`, maxOrNull(lengthUTF8(_chdf_7.`_chdf_l0`)) AS `_chdf_b2` FROM (SELECT _chdf_5.`title` AS `_chdf_l0`, _chdf_5.`closes` AS `_chdf_l1` FROM `chdf`.`pulls` AS _chdf_5 WHERE (_chdf_5.`state` = {_chdf_p0:String})) AS _chdf_7 ALL LEFT JOIN (SELECT _chdf_6.`number` AS `_chdf_r0`, _chdf_6.`milestone` AS `_chdf_r1`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`issues` AS _chdf_6) AS _chdf_8 ON (_chdf_7.`_chdf_l1` = _chdf_8.`_chdf_r0`) WHERE (NOT (if(_chdf_8.`_chdf_seen` = 1, _chdf_8.`_chdf_r1`, NULL) IS NULL)) GROUP BY if(_chdf_8.`_chdf_seen` = 1, _chdf_8.`_chdf_r1`, NULL)) AS _chdf_12) AS _chdf_13 ON (_chdf_11.`_chdf_l0` = _chdf_13.`_chdf_r0`) ORDER BY _chdf_11.`_chdf_l0` ASC NULLS LAST
+-- _chdf_p0 String = "merged"
+-- _chdf_p1 String = "none"
+-- _chdf_p2 Int8 = "1"
+-- _chdf_p3 UInt16 = "19"
+-- _chdf_p4 String = "completed"
+-- _chdf_p5 String = "success"
+-- _chdf_p6 String = "failure"
+-- on the fixture:
+--   milestone	prs	mean_title_len	drilled_prs	max_title_len	schema_params	total_runs	decided_workflows
+--   M0	2	11.5	2	12	19	10	3

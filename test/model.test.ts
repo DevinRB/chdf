@@ -42,8 +42,9 @@ import {
 import { BUILTINS } from "../src/builtins.ts";
 import { KERNELS } from "../src/expr.ts";
 import * as modelEntry from "../src/model.ts";
-import { createModel, fromRequest, rollup, semanticOverlay, summarize, validateRequest } from "../src/model.ts";
-import { snapshotOf, typesOf } from "../src/pull.ts";
+import { createModel, fromRequest, rollup, safeValidateRequest, semanticOverlay, summarize, validateRequest } from "../src/model.ts";
+import { toJsonSchema } from "../src/io.ts";
+import { snapshotOf, typesDirOf, typesOf } from "../src/pull.ts";
 import { balanceSheetRoles, vintageRoles } from "../src/packs/macro.ts";
 import { Engine } from "../dogfood/engine.ts";
 import { db as dogfoodDb, sdb as dogfoodSdb, semantic as dogfoodSemantic } from "../dogfood/model.ts";
@@ -64,12 +65,13 @@ const codeOf = (fn: () => unknown): string => {
 test("§3.2: semantic model functions are exported from core chdf, ./model subpath is removed, and chdf/sealed carries zero bytes of src/model.ts", async () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { exports: Record<string, { types: string; import: string }> };
   assert.equal(pkg.exports["./model"], undefined, "./model subpath was folded into core chdf (decision 0097)");
-  assert.deepEqual(Object.keys(modelEntry).sort(), ["createModel", "fromRequest", "rollup", "semanticOverlay", "summarize", "validateRequest"]);
+  assert.deepEqual(Object.keys(modelEntry).sort(), ["createModel", "fromRequest", "rollup", "safeValidateRequest", "semanticOverlay", "summarize", "validateRequest"]);
   for (const name of Object.keys(modelEntry)) {
     assert.equal((core as Record<string, unknown>)[name], (modelEntry as Record<string, unknown>)[name], `${name} must be exported from core chdf`);
   }
   const { metafile: sealedMeta } = await bundleEntry("sealed");
   assert.ok(!Object.keys(sealedMeta.inputs).some((path) => path.endsWith("src/model.ts")), "chdf/sealed bundle must not include src/model.ts");
+  assert.ok(!Object.keys(sealedMeta.inputs).some((path) => path.endsWith("src/jsonschema.ts")), "chdf/sealed bundle must not include src/jsonschema.ts");
 });
 
 // ---- 2. Snapshot serialization, pull, typesOf & validation (L8, L11, L14) -----------------
@@ -2947,3 +2949,453 @@ test("decision 0182 (§4.3, #570) [fixture]: standalone summarize() and rollup()
   const m2 = core.createModel({ shop: { ledger } });
   assert.equal(core.planHash(core.rollup(m2.db.shop.ledger).toIR()), core.planHash(m2.db.shop.ledger.rollup().toIR()));
 });
+
+// ---- 12. Issue #578 (decision 0192): Semantic Model Authoring & Request Ergonomics --------
+
+test("L1, L2, L10 [fixture]: (decision 0192, #578) createModel(baseModel, overlay), inline { expr, description } dimensions, string/callback dimensions, per-measure callbacks, and pull measureTypes/dimensionTypes", () => {
+  const dbName = "m578_layer";
+  eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  eng.exec(`CREATE DATABASE ${dbName}`);
+  eng.exec(`CREATE TABLE ${dbName}.customers (cid UInt32, region String) ENGINE = Memory`);
+  eng.exec(`INSERT INTO ${dbName}.customers VALUES (1, 'US'), (2, 'EU')`);
+  eng.exec(`CREATE TABLE ${dbName}.orders (id UInt32, cid UInt32, status String, amount Float64) ENGINE = Memory`);
+  eng.exec(`INSERT INTO ${dbName}.orders VALUES (10, 1, 'paid', 100), (11, 1, 'paid', 200), (12, 2, 'refunded', 50)`);
+
+  const customers = tableRef(dbName, "customers", { cid: t.UInt32, region: t.String });
+  const orders = tableRef(dbName, "orders", { id: t.UInt32, cid: t.UInt32, status: t.String, amount: t.Float64 });
+
+  const base = createModel(
+    { [dbName]: { orders, customers } },
+    {
+      [dbName]: {
+        customers: { unique: ["cid"] },
+        orders: {
+          unique: ["id"],
+          relations: { cust: { to: `${dbName}.customers`, on: "cid", expect: "m:1" } },
+          dimensions: {
+            status_alias: "status",
+            cust_region: { expr: "cust.region", description: "Customer geographic region" },
+            upper_status: { expr: (r) => r.status.str.upper(), description: "Uppercase order status" },
+            raw_cb: (r) => r.status.str.lower(),
+          },
+          measures: {
+            orders: count(),
+            revenue: (r) => r.amount.sum(),
+          },
+        },
+      },
+    },
+  );
+
+  // Extending a base model layers derived measures without mutating base (L1, L2).
+  const extended = createModel(base, {
+    [dbName]: {
+      orders: {
+        measures: {
+          aov: {
+            kind: "derived",
+            expr: (m) => m.revenue.div(m.orders.cast(t.Float64)),
+            description: "Average order value",
+          },
+        },
+      },
+    },
+  });
+
+  assert.deepEqual([...base.db[dbName]!.orders!.measures].sort(), ["orders", "revenue"]);
+  assert.deepEqual([...extended.db[dbName]!.orders!.measures].sort(), ["aov", "orders", "revenue"]);
+
+  // describe() preserves inline dimension descriptions, and toOverlay() round-trips them.
+  const desc = extended.describe();
+  const orderDesc = desc.tables.find((tb) => tb.table === "orders")!;
+  assert.equal(orderDesc.dimensions.find((d) => d.name === "cust_region")?.description, "Customer geographic region");
+  assert.equal(orderDesc.dimensions.find((d) => d.name === "upper_status")?.description, "Uppercase order status");
+  const overlays = extended.toOverlay();
+  const orderOv = overlays.find((ov) => ov.table === "orders")!;
+  assert.equal(orderOv.dimensions?.find((d) => d.name === "upper_status")?.description, "Uppercase order status");
+
+  // Live ClickHouse execution of layered model + inline dimensions + derived measure.
+  const q = extended.db[dbName]!.orders!
+    .summarize({ by: ["cust_region", "upper_status"], measures: ["orders", "revenue", "aov"] })
+    .sortBy("cust_region", "upper_status");
+  const rows = eng.run(q);
+  assert.deepEqual(rows, [
+    { cust_region: "EU", upper_status: "REFUNDED", orders: "1", revenue: "50", aov: "50" },
+    { cust_region: "US", upper_status: "PAID", orders: "2", revenue: "300", aov: "150" },
+  ]);
+
+  // typesOf() and typesDirOf() emit static measureTypes and dimensionTypes in <Name>Semantics.
+  const snap = snapshotOf({
+    serverVersion: "26.8.1.1",
+    pulledAt: "2026-12-22T00:00:00Z",
+    tables: [
+      { database: dbName, name: "customers", engine: "Memory", comment: "", sorting_key: "", primary_key: "", partition_key: "", sampling_key: "", rows: "", bytes: "", definition: `CREATE TABLE ${dbName}.customers (cid UInt32, region String) ENGINE = Memory` },
+      { database: dbName, name: "orders", engine: "Memory", comment: "", sorting_key: "", primary_key: "", partition_key: "", sampling_key: "", rows: "", bytes: "", definition: `CREATE TABLE ${dbName}.orders (id UInt32, cid UInt32, status String, amount Float64) ENGINE = Memory` },
+    ],
+    columns: [
+      { database: dbName, table: "customers", name: "cid", ordinal: "1", type: "UInt32", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+      { database: dbName, table: "customers", name: "region", ordinal: "2", type: "String", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+      { database: dbName, table: "orders", name: "id", ordinal: "1", type: "UInt32", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+      { database: dbName, table: "orders", name: "cid", ordinal: "2", type: "UInt32", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+      { database: dbName, table: "orders", name: "status", ordinal: "3", type: "String", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+      { database: dbName, table: "orders", name: "amount", ordinal: "4", type: "Float64", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+    ],
+    semantics: overlays,
+  });
+  const dts = typesOf(snap, "Shop", "@chdf/chdf");
+  assert.match(dts, /readonly measureTypes: \{[^}]*readonly orders: ColType<TInt<64, false>, false>/);
+  assert.match(dts, /readonly revenue: ColType<TFloat, false>/);
+  assert.match(dts, /readonly aov: ColType<TFloat, false>/);
+  assert.match(dts, /readonly dimensionTypes: \{[^}]*readonly upper_status: ColType<TStr, false>/);
+  assert.match(dts, /readonly cust_region: ColType<TStr, true>/);
+
+  const dirFiles = typesDirOf(snap, "Shop", "@chdf/chdf");
+  const dbFile = dirFiles[`${dbName}.d.ts`]!;
+  assert.match(dbFile, /readonly measureTypes: \{[^}]*readonly aov: ColType<TFloat, false>/);
+  assert.match(dbFile, /readonly dimensionTypes: \{[^}]*readonly upper_status: ColType<TStr, false>/);
+
+  eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+});
+
+test("L1, L2, L8, L10 [fixture]: (decision 0192, #578) SemanticTable.select() typed drill-through with relation expansion, §8.4 E-LAW fan-out refusal, and core plan execution", () => {
+  const dbName = "m578_select";
+  eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  eng.exec(`CREATE DATABASE ${dbName}`);
+  eng.exec(`CREATE TABLE ${dbName}.countries (code String, bloc String) ENGINE = Memory`);
+  eng.exec(`INSERT INTO ${dbName}.countries VALUES ('US', 'NA'), ('DE', 'EU')`);
+  eng.exec(`CREATE TABLE ${dbName}.customers (cid UInt32, country String, tier String) ENGINE = Memory`);
+  eng.exec(`INSERT INTO ${dbName}.customers VALUES (1, 'US', 'gold'), (2, 'DE', 'silver')`);
+  eng.exec(`CREATE TABLE ${dbName}.dup_tags (cid UInt32, tag String) ENGINE = Memory`);
+  eng.exec(`INSERT INTO ${dbName}.dup_tags VALUES (1, 'vip'), (1, 'early')`);
+  eng.exec(`CREATE TABLE ${dbName}.orders (id UInt32, cid UInt32, amount Float64) ENGINE = Memory`);
+  eng.exec(`INSERT INTO ${dbName}.orders VALUES (10, 1, 120), (11, 2, 80), (12, 99, 50)`);
+
+  const countries = tableRef(dbName, "countries", { code: t.String, bloc: t.String });
+  const customers = tableRef(dbName, "customers", { cid: t.UInt32, country: t.String, tier: t.String });
+  const dupTags = tableRef(dbName, "dup_tags", { cid: t.UInt32, tag: t.String });
+  const orders = tableRef(dbName, "orders", { id: t.UInt32, cid: t.UInt32, amount: t.Float64 });
+
+  const model = createModel(
+    { [dbName]: { orders, customers, countries, dup_tags: dupTags } },
+    {
+      [dbName]: {
+        countries: { unique: ["code"] },
+        customers: {
+          unique: ["cid"],
+          relations: { geo: { to: "countries", on: { country: "code" }, expect: "m:1" } },
+        },
+        orders: {
+          unique: ["id"],
+          dimensions: {
+            doubled: { expr: (r) => r.amount.mul(2), description: "2x amount" },
+          },
+          relations: {
+            cust: { to: "customers", on: "cid", expect: "m:1" },
+            unsafe_tags: { to: "dup_tags", on: "cid", expect: "m:1" },
+          },
+        },
+      },
+    },
+  );
+
+  const st = model.db[dbName]!.orders!;
+
+  // 1. Variadic form (base col + derived dim + 1-hop & 2-hop relation path)
+  const varFrame = st.select("id", "doubled", "cust.tier", "cust.geo.bloc").sortBy("id");
+  assert.deepEqual(eng.run(varFrame), [
+    { id: "10", doubled: "240", "cust.tier": "gold", "cust.geo.bloc": "NA" },
+    { id: "11", doubled: "160", "cust.tier": "silver", "cust.geo.bloc": "EU" },
+    { id: "12", doubled: "100", "cust.tier": null, "cust.geo.bloc": null },
+  ]);
+
+  // 2. Alias record form (string col/dim/rel path + Expr)
+  const recFrame = st
+    .select({
+      oid: "id",
+      tier: "cust.tier",
+      bloc: "cust.geo.bloc",
+      half: orders.c.amount.div(2),
+    })
+    .sortBy("oid");
+  assert.deepEqual(eng.run(recFrame), [
+    { oid: "10", tier: "gold", bloc: "NA", half: "60" },
+    { oid: "11", tier: "silver", bloc: "EU", half: "40" },
+    { oid: "12", tier: null, bloc: null, half: "25" },
+  ]);
+
+  // 3. Callback form (r exposes base cols, derived dims, and relation paths)
+  const cbFrame = st
+    .select((r) => ({
+      oid: r.id,
+      doubled: r.doubled,
+      tier: r["cust.tier"].fillNull("guest"),
+    }))
+    .sortBy("oid");
+  assert.deepEqual(eng.run(cbFrame), [
+    { oid: "10", doubled: "240", tier: "gold" },
+    { oid: "11", doubled: "160", tier: "silver" },
+    { oid: "12", doubled: "100", tier: "guest" },
+  ]);
+
+  // 4. §3.1 rule 7: expands strictly to core plan nodes (round-trips through canonicalize + loadPlan).
+  const loaded = loadPlan(canonicalize(varFrame.toIR()), { mode: "safe" });
+  assert.equal(planHash(loaded), planHash(varFrame.toIR()));
+
+  // 5. §8.4 fan-out safety: target without unique key throws E-LAW.
+  assert.equal(codeOf(() => st.select("id", "unsafe_tags.tag")), "E-LAW");
+
+  // 6. Error handling: empty selection, duplicate name, unknown column/relation.
+  assert.equal(codeOf(() => (st.select as (...a: unknown[]) => unknown)()), "E-TYPE");
+  assert.equal(codeOf(() => st.select({} as never)), "E-TYPE");
+  assert.equal(codeOf(() => st.select("id", "id" as never)), "E-DUPCOL");
+  assert.equal(codeOf(() => st.select("does_not_exist" as never)), "E-NAME");
+  assert.equal(codeOf(() => st.select("no_rel.col" as never)), "E-NAME");
+
+  eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+});
+
+test("L8, L11 [fixture]: (decision 0192, #578) safeValidateRequest() collects all independent validation errors in one pass and matches validateRequest()", () => {
+  const orders = tableRef("shop", "orders", {
+    id: t.UInt32,
+    region: t.String,
+    status: t.String,
+    amount: t.Float64,
+    ts: t.DateTime("UTC"),
+  }).withRoles({ eventTime: "ts" });
+
+  const model = createModel(
+    { shop: { orders } },
+    {
+      shop: {
+        orders: {
+          measures: (r) => ({
+            revenue: r.amount.sum(),
+            orders: count(),
+          }),
+          dimensions: {
+            reg_lo: { expr: (r) => r.region.str.lower(), description: "Lowercase region" },
+          },
+        },
+      },
+    },
+  );
+
+  // 1. Valid request matches validateRequest() identically and is frozen.
+  const okRaw = { from: "shop.orders", by: ["region"], measures: ["revenue"], limit: 10 };
+  const safeOk = safeValidateRequest(model, okRaw);
+  const methodOk = model.safeValidateRequest(okRaw);
+  const directOk = validateRequest(model, okRaw);
+  assert.equal(safeOk.ok, true);
+  assert.equal(methodOk.ok, true);
+  if (safeOk.ok && methodOk.ok) {
+    assert.deepEqual(safeOk.value, directOk);
+    assert.deepEqual(methodOk.value, directOk);
+    assert.ok(Object.isFrozen(safeOk));
+    assert.ok(Object.isFrozen(safeOk.value));
+  }
+
+  // 2. Non-object payloads return structured E-IR issue without throwing.
+  for (const bad of [null, undefined, "str", 42, []]) {
+    const res = safeValidateRequest(model, bad);
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(res.errors.length, 1);
+      assert.equal(res.errors[0]!.code, "E-IR");
+      assert.equal(res.errors[0]!.path, "");
+      assert.ok(Object.isFrozen(res.errors));
+    }
+  }
+
+  // 3. Multiple simultaneous issues across fields + policy are ALL collected in a single pass.
+  const policy: RequestPolicy = {
+    allowTables: ["shop.orders"],
+    allowMeasures: ["revenue"],
+    allowGroupDimensions: ["region"],
+    allowFilterDimensions: ["status"],
+    requireTimeRange: true,
+    maxLimit: 50,
+    maxGroupBy: 1,
+    maxWhereClauses: 1,
+  };
+  const badReq = {
+    from: "shop.orders",
+    bogusKey: 123,
+    by: ["region", "status", "not_a_dim"],
+    measures: ["revnue_typo", "orders"],
+    where: { region: "US", status: 999 },
+    having: [{ col: "missing_measure", op: "gt", value: 10 }],
+    orderBy: ["not_selected"],
+    limit: 500,
+    offset: -5,
+  };
+  const res = safeValidateRequest(model, badReq, policy);
+  assert.equal(res.ok, false);
+  assert.throws(() => validateRequest(model, badReq, policy), ChdfError);
+  if (!res.ok) {
+    assert.ok(Object.isFrozen(res));
+    assert.ok(Object.isFrozen(res.errors));
+    const paths = res.errors.map((e) => e.path);
+    assert.ok(paths.includes("bogusKey"), `expected bogusKey error in ${JSON.stringify(paths)}`);
+    assert.ok(paths.includes("by"), `expected by maxGroupBy error in ${JSON.stringify(paths)}`);
+    assert.ok(paths.includes("by[1]"), `expected disallowed group dimension by[1] in ${JSON.stringify(paths)}`);
+    assert.ok(paths.includes("by[2]"), `expected unknown dimension by[2] in ${JSON.stringify(paths)}`);
+    assert.ok(paths.includes("measures[0]"), `expected unknown measure measures[0] in ${JSON.stringify(paths)}`);
+    assert.ok(paths.includes("measures[1]"), `expected disallowed measure measures[1] in ${JSON.stringify(paths)}`);
+    assert.ok(paths.includes("where"), `expected maxWhereClauses error in ${JSON.stringify(paths)}`);
+    assert.ok(paths.includes("where.region"), `expected disallowed filter where.region in ${JSON.stringify(paths)}`);
+    assert.ok(paths.includes("where.status"), `expected bad dtype where.status in ${JSON.stringify(paths)}`);
+    assert.ok(paths.includes("having[0]"), `expected invalid having[0] in ${JSON.stringify(paths)}`);
+    assert.ok(paths.includes("orderBy[0]"), `expected invalid orderBy[0] in ${JSON.stringify(paths)}`);
+    assert.ok(paths.includes("limit"), `expected maxLimit error in ${JSON.stringify(paths)}`);
+    assert.ok(paths.includes("offset"), `expected invalid offset error in ${JSON.stringify(paths)}`);
+    assert.ok(paths.includes("timeRange"), `expected requireTimeRange error in ${JSON.stringify(paths)}`);
+    const typoIssue = res.errors.find((e) => e.path === "measures[0]");
+    assert.equal(typoIssue?.code, "E-NAME");
+    assert.match(typoIssue?.message ?? "", /revnue_typo/);
+  }
+});
+
+test("L8, L11 [fixture]: (decision 0192, #578) AnalyticalRequest.where equality-map shorthand normalization, bare-clause guard, RLS policy, and ClickHouse execution", () => {
+  const dbName = "m578_wheremap";
+  eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  eng.exec(`CREATE DATABASE ${dbName}`);
+  eng.exec(`CREATE TABLE ${dbName}.orders (id UInt32, region String, status String, note Nullable(String), amount Float64) ENGINE = Memory`);
+  eng.exec(`INSERT INTO ${dbName}.orders VALUES (1, 'US', 'paid', NULL, 100), (2, 'US', 'shipped', NULL, 150), (3, 'US', 'paid', 'rush', 200), (4, 'EU', 'paid', NULL, 90)`);
+
+  const orders = tableRef(dbName, "orders", {
+    id: t.UInt32,
+    region: t.String,
+    status: t.String,
+    note: t.Nullable(t.String),
+    amount: t.Float64,
+  });
+  const model = createModel(
+    { [dbName]: { orders } },
+    {
+      [dbName]: {
+        orders: {
+          measures: (r) => ({ n: count(), total: r.amount.sum() }),
+        },
+      },
+    },
+  );
+
+  // 1. Equality map normalizes scalar -> eq, array -> in, null -> isNull, undefined -> skipped.
+  const mapReq = {
+    from: `${dbName}.orders`,
+    where: {
+      region: "US",
+      status: ["paid", "shipped"],
+      note: null,
+      ignored: undefined,
+    },
+    by: ["status"],
+    measures: ["n", "total"],
+    orderBy: ["status"],
+  };
+  const arrayReq = {
+    from: `${dbName}.orders`,
+    where: [
+      { col: "region", op: "eq", value: "US" },
+      { col: "status", op: "in", values: ["paid", "shipped"] },
+      { col: "note", op: "isNull" },
+    ],
+    by: ["status"],
+    measures: ["n", "total"],
+    orderBy: ["status"],
+  };
+
+  const vMap = validateRequest(model, mapReq);
+  const vArr = validateRequest(model, arrayReq);
+  assert.deepEqual(vMap.where, vArr.where);
+
+  // Plans and ClickHouse results are byte-for-byte identical.
+  const fMap = fromRequest(model, mapReq);
+  const fArr = fromRequest(model, arrayReq);
+  assert.equal(planHash(fMap.toIR()), planHash(fArr.toIR()));
+  assert.deepEqual(eng.run(fMap), [
+    { status: "paid", n: "1", total: "100" },
+    { status: "shipped", n: "1", total: "150" },
+  ]);
+
+  // 2. Policy governance applies identically to equality maps (allowFilterDimensions, maxWhereClauses, requiredFilters RLS).
+  const rlsPolicy: RequestPolicy = {
+    allowTables: [`${dbName}.orders`],
+    allowFilterDimensions: ["region", "status", "note"],
+    maxWhereClauses: 3,
+    requiredFilters: [{ col: "status", op: "eq", value: "paid" }],
+  };
+  assert.deepEqual(eng.run(fromRequest(model, mapReq, rlsPolicy)), [
+    { status: "paid", n: "1", total: "100" },
+  ]);
+  assert.equal(
+    codeOf(() => validateRequest(model, { from: `${dbName}.orders`, where: { region: "US", status: "paid" }, measures: ["n"] }, { maxWhereClauses: 1 })),
+    "E-BUDGET",
+  );
+  assert.equal(
+    codeOf(() => validateRequest(model, { from: `${dbName}.orders`, where: { region: "US" }, measures: ["n"] }, { allowFilterDimensions: ["status"] })),
+    "E-IR",
+  );
+
+  // 3. Bare WhereExpr objects without array wrapper are rejected with E-IR + suggestion.
+  for (const bare of [
+    { col: "region", op: "eq", value: "US" },
+    { and: [{ col: "region", op: "eq", value: "US" }] },
+    { or: [{ col: "region", op: "eq", value: "US" }] },
+    { not: { col: "region", op: "eq", value: "US" } },
+  ]) {
+    const r = safeValidateRequest(model, { from: `${dbName}.orders`, where: bare, measures: ["n"] });
+    assert.equal(r.ok, false);
+    if (!r.ok) {
+      assert.equal(r.errors[0]!.code, "E-IR");
+      assert.match(r.errors[0]!.suggestion ?? "", /Wrap clause objects/);
+    }
+  }
+
+  // 4. Edge case: if a table genuinely has a column named `col`, `{ col: "x" }` is treated as an equality map.
+  const colTbl = tableRef(dbName, "col_named", { col: t.String });
+  const colModel = createModel({ [dbName]: { col_named: colTbl } }, { [dbName]: { col_named: { measures: { n: count() } } } });
+  const colVal = validateRequest(colModel, { from: `${dbName}.col_named`, where: { col: "x" }, measures: ["n"] });
+  assert.deepEqual(colVal.where, [{ col: "col", op: "eq", value: "x" }]);
+
+  eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+});
+
+test("L2, L5, L10 [fixture]: (decision 0192, #578) SemanticModel.toJsonSchema() matches toJsonSchema(model, opts), is deeply frozen, and deterministic", () => {
+  const orders = tableRef("shop", "orders", {
+    id: t.UInt32,
+    region: t.String,
+    amount: t.Float64,
+  });
+  const model = createModel(
+    { shop: { orders } },
+    {
+      shop: {
+        orders: {
+          measures: (r) => ({ n: count(), total: r.amount.sum() }),
+          dimensions: { reg_up: { expr: (r) => r.region.str.upper(), description: "Uppercase region" } },
+        },
+      },
+    },
+  );
+  const opts = {
+    draft: "draft-07" as const,
+    table: "shop.orders",
+    policy: {
+      allowTables: ["shop.orders"],
+      allowMeasures: ["n", "total"],
+      allowFilterDimensions: ["region", "reg_up"],
+      maxWhereClauses: 3,
+      maxLimit: 100,
+    },
+  };
+  const a = model.toJsonSchema(opts);
+  const b = model.toJsonSchema(opts);
+  const c = toJsonSchema(model, opts);
+  assert.deepEqual(a, b);
+  assert.deepEqual(a, c);
+  assert.ok(Object.isFrozen(a));
+  assert.ok(Object.isFrozen(a.parameters));
+  assert.ok(Object.isFrozen(a.row));
+});
+

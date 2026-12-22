@@ -1042,6 +1042,28 @@ test("L5, L10 [fixture]: (§4.3) toJsonSchema accepts Frame, Table, and Semantic
 
   // Unknown table option rejects cleanly
   assert.throws(() => toJsonSchema(model, { table: "shop.missing" }), (e) => e instanceof ChdfError && e.code === "E-NAME");
+
+  // 4. ADR 0192 (#578): model.toJsonSchema() parity with toJsonSchema(model) & equality-map where shorthand schema
+  assert.deepEqual(model.toJsonSchema(), unrestricted);
+  const policyWithWhereCap = {
+    allowTables: ["shop.orders"],
+    allowMeasures: ["revenue"],
+    allowFilterDimensions: ["status", "reg_lo"],
+    maxWhereClauses: 4,
+  } as const;
+  const scopedMethod = model.toJsonSchema({ table: "shop.orders", policy: policyWithWhereCap });
+  const scopedStandalone = toJsonSchema(model, { table: "shop.orders", policy: policyWithWhereCap });
+  assert.deepEqual(scopedMethod, scopedStandalone);
+  assertDeepFrozen(scopedMethod);
+  const whereProp = (scopedMethod.parameters.properties as Record<string, JsonSchema>)["where"]!;
+  assert.ok(Array.isArray(whereProp.anyOf) && whereProp.anyOf.length === 2, "where schema should accept array OR equality map via anyOf");
+  const [arrBranch, mapBranch] = whereProp.anyOf as readonly JsonSchema[];
+  assert.equal(arrBranch!.type, "array");
+  assert.equal(arrBranch!.maxItems, 4);
+  assert.equal(mapBranch!.type, "object");
+  assert.equal(mapBranch!.additionalProperties, false);
+  assert.equal(mapBranch!.maxProperties, 4);
+  assert.deepEqual(Object.keys((mapBranch!.properties as Record<string, JsonSchema>) ?? {}).sort(), ["reg_lo", "status"]);
 });
 
 test("L5, L10 [fixture]: fromRows() infers static keyof Row column names without explicit columns and works with Table accessors & toLocal() (#575, decision 0186)", () => {

@@ -6769,8 +6769,66 @@ export declare function searchDocs(query: string, extra?: CustomDocs): readonly 
 export declare function help(name?: string, extra?: CustomDocs): string;
 
 // ============================================================================
-// 13. Declarative semantic model (exported from `chdf`, decisions 0082, 0097)
+// 13. Declarative semantic model (exported from `chdf`, decisions 0082, 0097, 0192)
 // ============================================================================
+
+/** A single JSON Schema object node emitted by `toJsonSchema()` / `SemanticModel.toJsonSchema()` (decisions 0121, 0176, 0192). */
+export interface JsonSchemaObject {
+  readonly $schema?: string;
+  readonly description?: string;
+  readonly type?: string | readonly string[];
+  readonly properties?: Readonly<Record<string, JsonSchema>>;
+  readonly required?: readonly string[];
+  readonly additionalProperties?: boolean | JsonSchema;
+  readonly maxProperties?: number;
+  readonly items?: boolean | JsonSchema | readonly JsonSchema[];
+  readonly prefixItems?: readonly JsonSchema[];
+  readonly additionalItems?: boolean | JsonSchema;
+  readonly minItems?: number;
+  readonly maxItems?: number;
+  readonly minimum?: number;
+  readonly maximum?: number;
+  readonly minLength?: number;
+  readonly maxLength?: number;
+  readonly pattern?: string;
+  readonly format?: string;
+  readonly enum?: readonly unknown[];
+  readonly examples?: readonly unknown[];
+  readonly anyOf?: readonly JsonSchema[];
+}
+
+/** JSON Schema node returned for query parameters and result row columns. */
+export type JsonSchema = JsonSchemaObject;
+
+/** Query compilation, sealing, frame, table, or semantic model accepted by `toJsonSchema()` (decision 0176). */
+export type JsonSchemaInput =
+  | CompiledQuery
+  | SealedEntry
+  | EndpointSpec
+  | AnyFrame
+  | AnyTable
+  | SemanticModel<any, any>;
+
+/** Options controlling JSON Schema draft, 64-bit integer row encoding, strictness, and `SemanticModel` policy scoping. */
+export interface JsonSchemaOptions {
+  /** Target JSON Schema dialect (`"2020-12"` default, or `"draft-07"`). */
+  readonly draft?: "2020-12" | "draft-07";
+  /** Match `toJson(..., { bigintAsString })` for 64/128/256-bit integer row columns (default `"unsafe"`). */
+  readonly bigintAsString?: "unsafe" | "always";
+  /** Whether object schemas for known parameter/column shapes allow extra properties (default `false`). */
+  readonly additionalProperties?: boolean;
+  /** Optional `RequestPolicy` constraining `SemanticModel` `AnalyticalRequest` JSON Schemas (decision 0176). */
+  readonly policy?: RequestPolicy;
+  /** Optional table name (`"db.table"` or `"table"`) to scope a `SemanticModel` JSON Schema to one table (decision 0176). */
+  readonly table?: string;
+}
+
+/** Deterministic, deeply frozen JSON Schema pair for a query's parameters and result rows. */
+export interface QueryJsonSchema {
+  readonly $schema: string;
+  readonly parameters: JsonSchemaObject;
+  readonly row: JsonSchemaObject;
+}
 
 /** TypeScript-level equi-join relation declaration for `createModel` / `semanticOverlay`. */
 export interface EquiRelationDef {
@@ -6812,52 +6870,109 @@ export type RelationDef = EquiRelationDef | AsofRelationDef;
 /** Row namespace inside `createModel()` callbacks: own typed columns plus dotted relation paths (e.g. `r["fx.usd_per_ccy"]`). */
 export type ModelRowOf<S extends Schema> = RowOf<S> & { readonly [dotted: `${string}.${string}`]: any };
 
-/** Structured measure declaration in `createModel()` (base aggregate with metadata/role, or post-aggregation derived measure-over-measure, decision 0137). */
-export type MeasureDef =
+/** Row namespace inside derived measure callbacks `expr: (m) => ...`, statically typed with sibling measure names & dtypes when known (decision 0192). */
+export type DerivedMeasureRow<M extends string = string, MT extends Schema = {}> =
+  [M] extends [never]
+    ? Readonly<Record<string, any>>
+    : string extends M
+      ? Readonly<Record<string, any>>
+      : { readonly [K in M]: K extends keyof MT ? Expr<MT[K]["dtype"], MT[K]["nullable"]> : Expr<TAny, boolean> };
+
+/** Base aggregate expression accepted in `TableSemanticDef.measures` (decision 0192). */
+export type BaseMeasureExpr<S extends Schema = Schema> =
+  | AggValue
+  | FormulaValue
+  | ((r: ModelRowOf<S>) => AggValue | FormulaValue);
+
+/** Structured measure declaration in `createModel()` (base aggregate with metadata/role, or post-aggregation derived measure-over-measure, decisions 0137, 0192). */
+export type MeasureDef<S extends Schema = Schema, M extends string = string, MT extends Schema = {}> =
   | {
       readonly kind?: "base";
-      readonly expr: AggValue | FormulaValue;
+      readonly expr: BaseMeasureExpr<S>;
       readonly description?: string;
       readonly unit?: string;
       readonly role?: Measure;
     }
   | {
       readonly kind: "derived";
-      readonly expr: ((m: Readonly<Record<string, any>>) => RowValue) | FormulaValue;
+      readonly expr: ((m: DerivedMeasureRow<M, MT>) => RowValue) | FormulaValue;
       readonly description?: string;
       readonly unit?: string;
       readonly role?: Measure;
     };
 
-/** Record of bare aggregate expressions and/or structured `MeasureDef` declarations. */
-export type MeasureDefRecord = { readonly [name: string]: AggValue | FormulaValue | MeasureDef };
+/** Record of bare aggregate expressions, per-measure callbacks, and/or structured `MeasureDef` declarations. */
+export type MeasureDefRecord<S extends Schema = Schema, M extends string = string, MT extends Schema = {}> = {
+  readonly [name: string]: BaseMeasureExpr<S> | MeasureDef<S, M, MT>;
+};
 
-/** Per-table semantic declarations supplied inline in TypeScript. */
-export interface TableSemanticDef<S extends Schema = Schema> {
-  readonly measures?: ((r: ModelRowOf<S>) => MeasureDefRecord) | MeasureDefRecord;
-  readonly dimensions?: ((r: ModelRowOf<S>) => ExprRecord) | ExprRecord;
+/** Bare row expression, column/relation path name, or per-dimension callback accepted in `TableSemanticDef.dimensions` (decision 0192). */
+export type DimensionExpr<S extends Schema = Schema> =
+  | RowValue
+  | (keyof S & string)
+  | `${string}.${string}`
+  | ((r: ModelRowOf<S>) => RowValue);
+
+/** Dimension declaration: bare `DimensionExpr` or structured `{ expr, description }` object (decision 0192). */
+export type DimensionDef<S extends Schema = Schema> =
+  | DimensionExpr<S>
+  | { readonly expr: DimensionExpr<S>; readonly description?: string };
+
+/** Record of dimension expressions, column names, callbacks, and/or `{ expr, description }` definitions. */
+export type DimensionDefRecord<S extends Schema = Schema> = { readonly [name: string]: DimensionDef<S> };
+
+/** Per-table semantic declarations supplied inline in TypeScript (decisions 0082, 0131, 0192). */
+export interface TableSemanticDef<S extends Schema = Schema, M extends string = string, MT extends Schema = {}> {
+  readonly measures?: ((r: ModelRowOf<S>) => MeasureDefRecord<S, M, MT>) | MeasureDefRecord<S, M, MT>;
+  readonly dimensions?: ((r: ModelRowOf<S>) => DimensionDefRecord<S>) | DimensionDefRecord<S>;
   readonly relations?: Readonly<Record<string, RelationDef>>;
-  /** Columns known unique on this table, establishing §8.4 uniqueness for m:1 relation joins. */
-  readonly unique?: readonly (string | readonly string[])[];
+  /** Columns known unique on this table, constrained to `keyof S & string`, establishing §8.4 uniqueness for m:1 relation joins. */
+  readonly unique?: readonly ((keyof S & string) | readonly (keyof S & string)[])[];
   /** Optional table-level roles (e.g. `macro.balanceSheetRoles(...)`, `macro.vintageRoles(...)`), applied via `withRoles()` and serialized in `toOverlay()` (decision 0131). */
   readonly roles?: ScopedRoles<keyof S & string>;
 }
 
-/** Inline semantic overlay keyed by two-level `database -> table` (`{ [db]: { [table]: TableSemanticDef } }`). */
-export type ModelOverlay<C extends CatalogTypes = CatalogTypes> = {
-  readonly [DB in keyof C]?: {
-    readonly [T in keyof C[DB]]?: TableSemanticDef<C[DB][T]>;
-  };
-};
-
-/** Static shape emitted by `chdf pull` (`typesOf`) for autocomplete of declared measures, dimensions, and relations. */
+/** Static shape emitted by `chdf pull` (`typesOf`) or inferred from inline `createModel()` overlays (decisions 0082, 0192). */
 export type SemanticCatalogTypes = {
   readonly [database: string]: {
     readonly [table: string]: {
       readonly measures?: string;
       readonly dimensions?: string;
       readonly relations?: Readonly<Record<string, string>>;
+      readonly measureTypes?: Schema;
+      readonly dimensionTypes?: Schema;
     };
+  };
+};
+
+type ExactSchemaField<T, K extends string> =
+  K extends keyof T
+    ? (NonNullable<T[K]> extends infer S extends Schema ? (string extends keyof S ? {} : S) : {})
+    : {};
+type ExactRelField<T> =
+  "relations" extends keyof T
+    ? (NonNullable<T["relations"]> extends infer R extends Readonly<Record<string, string>> ? (string extends keyof R ? {} : R) : {})
+    : {};
+
+type TableMeasures<Sem, DB extends PropertyKey, T extends PropertyKey> =
+  DB extends keyof Sem ? (T extends keyof Sem[DB] ? ("measures" extends keyof Sem[DB][T] ? (NonNullable<Sem[DB][T]["measures"]> extends infer M extends string ? M : string) : string) : string) : string;
+type TableDimensions<Sem, DB extends PropertyKey, T extends PropertyKey> =
+  DB extends keyof Sem ? (T extends keyof Sem[DB] ? ("dimensions" extends keyof Sem[DB][T] ? (NonNullable<Sem[DB][T]["dimensions"]> extends infer D extends string ? D : string) : string) : string) : string;
+type TableMeasureTypes<Sem, DB extends PropertyKey, T extends PropertyKey> =
+  DB extends keyof Sem ? (T extends keyof Sem[DB] ? ExactSchemaField<Sem[DB][T], "measureTypes"> : {}) : {};
+type TableDimensionTypes<Sem, DB extends PropertyKey, T extends PropertyKey> =
+  DB extends keyof Sem ? (T extends keyof Sem[DB] ? ExactSchemaField<Sem[DB][T], "dimensionTypes"> : {}) : {};
+type TableRelations<Sem, DB extends PropertyKey, T extends PropertyKey> =
+  [SemanticCatalogTypes] extends [Sem]
+    ? string
+    : DB extends keyof Sem
+      ? (T extends keyof Sem[DB] ? keyof ExactRelField<Sem[DB][T]> & string : string)
+      : string;
+
+/** Inline semantic overlay keyed by two-level `database -> table` (`{ [db]: { [table]: TableSemanticDef } }`). */
+export type ModelOverlay<C extends CatalogTypes = CatalogTypes, Sem = SemanticCatalogTypes> = {
+  readonly [DB in keyof C]?: {
+    readonly [T in keyof C[DB]]?: TableSemanticDef<C[DB][T], TableMeasures<Sem, DB, T>, TableMeasureTypes<Sem, DB, T>>;
   };
 };
 
@@ -6912,28 +7027,38 @@ export type WhereExpr =
   | { readonly or: readonly WhereExpr[] }
   | { readonly not: WhereExpr };
 
+/** Shorthand equality-map filter for `AnalyticalRequest.where`: scalar -> `eq`, array -> `in`, `null` -> `isNull` (decision 0192). */
+export type WhereEqualityMap = Readonly<Record<string, unknown>>;
+
 export type RequestFilter = WhereClause;
 export type RequestFilterExpr = WhereExpr;
 
-/** Row namespace inside `having` callbacks: declared measure names (when known) plus arbitrary post-aggregation measure names. */
-export type HavingRow<M extends string = string> =
-  string extends M
+/** Row namespace inside `having` callbacks: declared measure names (with static dtypes when known) plus arbitrary post-aggregation measure names. */
+export type HavingRow<M extends string = string, MT extends Schema = {}> =
+  [M] extends [never]
     ? Readonly<Record<string, any>>
-    : { readonly [K in M]: Expr<TAny, boolean> } & Readonly<Record<string, any>>;
+    : string extends M
+      ? Readonly<Record<string, any>>
+      : { readonly [K in M]: K extends keyof MT ? Expr<MT[K]["dtype"], MT[K]["nullable"]> : Expr<TAny, boolean> } & Readonly<Record<string, any>>;
 
 /** System-recording cutoff value for dual-clock `summarize()` / `rollup()` as-of joins (decision 0176). */
 export type RecordedAtCutoff = string | Lit<TTime | TDate> | Placeholder<string> | Expr<TTime | TDate, false>;
 
-/** Declarative summary specification (§4.3, decisions 0082, 0137, 0176). Expands to core plan nodes (§3.1 rule 7). */
-export interface SummarizeSpec<S extends Schema = Schema, M extends string = string, D extends string = string> {
+/** Declarative summary specification (§4.3, decisions 0082, 0137, 0176, 0192). Expands to core plan nodes (§3.1 rule 7). */
+export interface SummarizeSpec<
+  S extends Schema = Schema,
+  M extends string = string,
+  D extends string = string,
+  MT extends Schema = {},
+> {
   readonly by?: (keyof S & string) | D | (string & {}) | readonly ((keyof S & string) | D | (string & {}) | Readonly<Record<string, RowValue>>)[];
   readonly measures: readonly (M | AggRecord)[] | AggRecord;
   readonly where?: Predicate<S> | WhereExpr | Readonly<Record<string, unknown>> | readonly (Predicate<S> | WhereExpr | Readonly<Record<string, unknown>>)[];
   readonly having?:
-    | ((r: HavingRow<M>) => PredicateValue | readonly PredicateValue[])
+    | ((r: HavingRow<M, MT>) => PredicateValue | readonly PredicateValue[])
     | PredicateValue
     | WhereExpr
-    | readonly (((r: HavingRow<M>) => PredicateValue | readonly PredicateValue[]) | PredicateValue | WhereExpr)[];
+    | readonly (((r: HavingRow<M, MT>) => PredicateValue | readonly PredicateValue[]) | PredicateValue | WhereExpr)[];
   readonly last?: FixedDurationInput;
   readonly timeRange?: TimeRange;
   readonly every?: DurationInput;
@@ -6949,9 +7074,9 @@ export interface SummarizeSpec<S extends Schema = Schema, M extends string = str
   readonly compare?: CompareSpec;
 }
 
-/** Role-driven roll-up specification (§4.3, §8.1, decisions 0082, 0137, 0176). */
-export interface RollupSpec<S extends Schema = Schema> {
-  readonly by?: string | readonly string[];
+/** Role-driven roll-up specification (§4.3, §8.1, decisions 0082, 0137, 0176, 0192). */
+export interface RollupSpec<S extends Schema = Schema, D extends string = string> {
+  readonly by?: (keyof S & string) | D | (string & {}) | readonly ((keyof S & string) | D | (string & {}))[];
   readonly every?: DurationInput;
   readonly on?: string;
   readonly tz?: string;
@@ -6975,7 +7100,7 @@ export interface RollupSpec<S extends Schema = Schema> {
   readonly compare?: CompareSpec;
 }
 
-/** Validated JSON analytical request for UI controls, AI agents, and M4 sealing (L8, L11; decisions 0137, 0176). */
+/** JSON analytical request for UI controls, AI agents, and M4 sealing (L8, L11; decisions 0137, 0176, 0192). Accepts `WhereExpr[]` or equality-map shorthand in `where`. */
 export interface AnalyticalRequest {
   readonly from: string;
   /** Governed drill-through / detail projection columns (mutually exclusive with `measures` and `rollup`, decision 0176). */
@@ -6983,7 +7108,7 @@ export interface AnalyticalRequest {
   readonly by?: readonly string[];
   readonly measures?: readonly string[];
   readonly rollup?: boolean | readonly string[];
-  readonly where?: readonly WhereExpr[];
+  readonly where?: readonly WhereExpr[] | WhereEqualityMap;
   readonly having?: readonly WhereExpr[];
   readonly last?: string;
   readonly timeRange?: TimeRange;
@@ -7003,7 +7128,29 @@ export interface AnalyticalRequest {
   readonly compare?: { readonly shift: string; readonly suffix?: string };
 }
 
-/** Least-authority allow-list, tenant RLS, and complexity caps for `validateRequest` / `fromRequest` (L11; decision 0137). */
+/** Canonical validated `AnalyticalRequest` returned by `validateRequest()` / `safeValidateRequest()`, with `where` normalized to `readonly WhereExpr[]` (decision 0192). */
+export type ValidatedAnalyticalRequest = AnalyticalRequest & {
+  readonly where?: readonly WhereExpr[];
+};
+
+/** One structured validation issue returned by `safeValidateRequest()` (L8, L11; decision 0192). */
+export interface ValidationIssue {
+  /** Dot/bracket path locating the failing field (e.g. `"from"`, `"measures[1]"`, `"where.region"`, `"limit"`). */
+  readonly path: string;
+  /** chdf error code (`"E-IR"`, `"E-NAME"`, `"E-TYPE"`, `"E-BUDGET"`, `"E-ROLE"`, etc.). */
+  readonly code: ErrorCode;
+  /** Human-readable diagnostic message (matching `validateRequest()`). */
+  readonly message: string;
+  /** Optional corrective suggestion (e.g. near-match column or measure name). */
+  readonly suggestion?: string;
+}
+
+/** Non-throwing discriminated result of `safeValidateRequest()` (L8, L11; decision 0192). */
+export type SafeValidateResult =
+  | { readonly ok: true; readonly value: ValidatedAnalyticalRequest }
+  | { readonly ok: false; readonly errors: readonly ValidationIssue[] };
+
+/** Least-authority allow-list, tenant RLS, and complexity caps for `validateRequest` / `safeValidateRequest` / `fromRequest` (L11; decision 0137). */
 export interface RequestPolicy {
   readonly allowTables?: readonly string[];
   readonly allowMeasures?: readonly string[];
@@ -7069,6 +7216,11 @@ type SumByKey<B> =
     ? (I extends string ? I : I extends Readonly<Record<string, RowValue>> ? keyof I & string : never)
     : never;
 
+type SumByRec<B> =
+  B extends readonly (infer I)[]
+    ? ([Extract<I, Readonly<Record<string, RowValue>>>] extends [never] ? {} : Extract<I, Readonly<Record<string, RowValue>>>)
+    : {};
+
 type SumMeasureStrKeys<Ms> = Ms extends readonly (infer I)[] ? Extract<I, string> : never;
 type SumMeasureRec<Ms> = Ms extends AggRecord ? Ms : Ms extends readonly (infer I)[] ? Extract<I, AggRecord> : never;
 type SumRecKeys<R> = [R] extends [never] ? never : keyof R & string;
@@ -7080,50 +7232,213 @@ type SumHasDynamic<Spec> =
     ? (Spec extends { readonly on: infer On extends string } ? (string extends On ? true : false) : true)
     : false;
 
-type SumKnownCols<S extends Schema, ByK extends string, StrK extends string, Rec, RecK extends string, OnK extends string, Tot extends boolean> = {
+type SumDimCol<S extends Schema, DT extends Schema, RCols extends Schema, ByRec, K extends string, Tot extends boolean> =
+  K extends keyof ByRec
+    ? (ByRec[K] extends Typed<Kind, infer T, infer N> ? ColType<T, Tot extends true ? true : N> : ColType<TAny, boolean>)
+    : K extends keyof S
+      ? (Tot extends true ? ColType<S[K]["dtype"], true> : S[K])
+      : K extends keyof DT
+        ? (Tot extends true ? ColType<DT[K]["dtype"], true> : DT[K])
+        : K extends keyof RCols
+          ? (Tot extends true ? ColType<RCols[K]["dtype"], true> : RCols[K])
+          : ColType<TAny, boolean>;
+
+type SumKnownCols<
+  S extends Schema,
+  ByK extends string,
+  ByRec,
+  StrK extends string,
+  Rec,
+  RecK extends string,
+  OnK extends string,
+  Tot extends boolean,
+  MT extends Schema,
+  DT extends Schema,
+  RCols extends Schema,
+> = {
   readonly [K in ByK | StrK | RecK | OnK]: K extends RecK
     ? (Rec[K & keyof Rec] extends Typed<Kind, infer T, infer N> ? ColType<T, N> : ColType<TAny, boolean>)
-    : K extends ByK | OnK
-      ? (K extends keyof S ? (Tot extends true ? ColType<S[K]["dtype"], true> : S[K]) : ColType<TAny, boolean>)
-      : ColType<TAny, boolean>;
+    : K extends StrK
+      ? (K extends keyof MT ? MT[K] : ColType<TAny, boolean>)
+      : K extends ByK | OnK
+        ? SumDimCol<S, DT, RCols, ByRec, K, Tot>
+        : ColType<TAny, boolean>;
 };
 
-/** Static output schema preserved by `summarize()` when `by` and `measures` are literal keys/records; falls back to `Schema` for dynamic string arrays (decision 0137). */
-export type SummarizedSchema<S extends Schema, Spec extends SummarizeSpec<any, any, any>> =
+/** Static output schema preserved by `summarize()` when `by` and `measures` are literal keys/records; preserves declared measure & dimension dtypes (decisions 0137, 0192). */
+export type SummarizedSchema<
+  S extends Schema,
+  Spec extends SummarizeSpec<any, any, any, any>,
+  MT extends Schema = {},
+  DT extends Schema = {},
+  RCols extends Schema = {},
+> =
   string extends SumByKey<Spec["by"]> | SumMeasureStrKeys<Spec["measures"]> | SumOnKey<Spec> | SumRecKeys<SumMeasureRec<Spec["measures"]>>
     ? Schema
     : SumHasDynamic<Spec> extends true
-      ? SumKnownCols<S, SumByKey<Spec["by"]>, SumMeasureStrKeys<Spec["measures"]>, SumMeasureRec<Spec["measures"]>, SumRecKeys<SumMeasureRec<Spec["measures"]>>, SumOnKey<Spec>, Spec["totals"] extends true ? true : false> & DynamicSchema
-      : SumKnownCols<S, SumByKey<Spec["by"]>, SumMeasureStrKeys<Spec["measures"]>, SumMeasureRec<Spec["measures"]>, SumRecKeys<SumMeasureRec<Spec["measures"]>>, SumOnKey<Spec>, Spec["totals"] extends true ? true : false>;
+      ? SumKnownCols<S, SumByKey<Spec["by"]>, SumByRec<Spec["by"]>, SumMeasureStrKeys<Spec["measures"]>, SumMeasureRec<Spec["measures"]>, SumRecKeys<SumMeasureRec<Spec["measures"]>>, SumOnKey<Spec>, Spec["totals"] extends true ? true : false, MT, DT, RCols> & DynamicSchema
+      : SumKnownCols<S, SumByKey<Spec["by"]>, SumByRec<Spec["by"]>, SumMeasureStrKeys<Spec["measures"]>, SumMeasureRec<Spec["measures"]>, SumRecKeys<SumMeasureRec<Spec["measures"]>>, SumOnKey<Spec>, Spec["totals"] extends true ? true : false, MT, DT, RCols>;
 
-/** One table on a `SemanticModel`, carrying its underlying `Frame` and declarative verbs. */
-export interface SemanticTable<S extends Schema = Schema, M extends string = string, D extends string = string> {
+type RollupColsKey<Spec> =
+  Spec extends { readonly columns: readonly (infer C extends string)[] } ? C : never;
+
+type RollupHasExactCols<Spec> =
+  Spec extends { readonly columns: readonly (infer C extends string)[] }
+    ? (string extends C ? false : [C] extends [never] ? false : true)
+    : false;
+
+type RollupKnownCols<
+  S extends Schema,
+  ByK extends string,
+  ColK extends string,
+  OnK extends string,
+  Tot extends boolean,
+  DT extends Schema,
+  RCols extends Schema,
+> = {
+  readonly [K in ByK | ColK | OnK]: K extends ColK
+    ? ColType<TAny, boolean>
+    : SumDimCol<S, DT, RCols, {}, K, Tot>;
+};
+
+/** Static output schema preserved by `rollup()` (decision 0192): preserves `by`/`on` dtypes and literal `columns`, widening with `DynamicSchema` when roles pick columns at runtime. */
+export type RollupSchema<
+  S extends Schema,
+  Spec extends RollupSpec<any, any> | undefined = undefined,
+  DT extends Schema = {},
+  RCols extends Schema = {},
+> =
+  Spec extends RollupSpec<any, any>
+    ? (string extends SumByKey<Spec["by"]> | RollupColsKey<Spec> | SumOnKey<Spec>
+        ? Schema
+        : [SumByKey<Spec["by"]> | RollupColsKey<Spec> | SumOnKey<Spec>] extends [never]
+          ? Schema
+          : RollupHasExactCols<Spec> extends true
+            ? (SumHasDynamic<Spec> extends true
+                ? RollupKnownCols<S, SumByKey<Spec["by"]>, RollupColsKey<Spec>, SumOnKey<Spec>, Spec["totals"] extends true ? true : false, DT, RCols> & DynamicSchema
+                : RollupKnownCols<S, SumByKey<Spec["by"]>, RollupColsKey<Spec>, SumOnKey<Spec>, Spec["totals"] extends true ? true : false, DT, RCols>)
+            : RollupKnownCols<S, SumByKey<Spec["by"]>, RollupColsKey<Spec>, SumOnKey<Spec>, Spec["totals"] extends true ? true : false, DT, RCols> & DynamicSchema)
+    : Schema;
+
+type SemanticDottedKey<RCols extends Schema, Rel extends string> =
+  string extends Rel
+    ? `${string}.${string}`
+    : (keyof RCols & string) | ([Rel] extends [never] ? never : `${Rel}.${string}.${string}`);
+
+/** Column, declared dimension, or dotted relation path accepted by `SemanticTable.select()` (decision 0192). */
+export type SemanticSelectKey<S extends Schema, D extends string = string, RCols extends Schema = {}, Rel extends string = string> =
+  | (keyof S & string)
+  | D
+  | SemanticDottedKey<RCols, Rel>;
+
+type SemanticColType<S extends Schema, DT extends Schema, RCols extends Schema, K extends string> =
+  K extends keyof S ? S[K]
+  : K extends keyof DT ? DT[K]
+  : K extends keyof RCols ? RCols[K]
+  : ColType<TAny, boolean>;
+
+/** Record-shorthand projection/rename for `SemanticTable.select({ alias: "col" | "rel.col" | expr })` (decision 0192). */
+export type SemanticSelectRecord<S extends Schema, D extends string = string, RCols extends Schema = {}, Rel extends string = string> = {
+  readonly [name: string]: SemanticSelectKey<S, D, RCols, Rel> | RowValue;
+};
+
+/** Output schema of record-shorthand `SemanticTable.select(spec)`. */
+export type SemanticSelectRecordSchema<
+  S extends Schema,
+  DT extends Schema,
+  RCols extends Schema,
+  R extends SemanticSelectRecord<S, any, RCols, any>,
+> = {
+  readonly [K in keyof R]: R[K] extends string
+    ? SemanticColType<S, DT, RCols, R[K]>
+    : R[K] extends Typed<Kind, infer T, infer N>
+      ? ColType<T, N>
+      : never;
+};
+
+/** Row namespace inside `SemanticTable.select((r) => ...)` callbacks: own columns, declared dimensions, 1-hop relation columns, and multi-hop dotted paths (decision 0192). */
+export type SemanticRowOf<S extends Schema, DT extends Schema = {}, RCols extends Schema = {}> =
+  RowOf<S & DT & RCols> & { readonly [dotted: `${string}.${string}`]: any };
+
+/** One table on a `SemanticModel`, carrying its underlying `Frame` and declarative verbs (decisions 0082, 0192). */
+export interface SemanticTable<
+  S extends Schema = Schema,
+  M extends string = string,
+  D extends string = string,
+  MT extends Schema = {},
+  DT extends Schema = {},
+  RCols extends Schema = {},
+  Rel extends string = string,
+> {
   readonly database: string;
   readonly table: string;
   readonly frame: Frame<S>;
   readonly measures: readonly M[];
   readonly dimensions: readonly D[];
-  readonly relations: readonly string[];
-  summarize<const Spec extends SummarizeSpec<S, M, D>>(spec: Spec): Frame<SummarizedSchema<S, Spec>>;
-  rollup(spec?: RollupSpec<S>): Frame<Schema>;
+  readonly relations: readonly Rel[];
+  /** Typed drill-through projection with automatic relation expansion (§4.3, §8.4, decision 0192). */
+  select<const K extends SemanticSelectKey<S, D, RCols, Rel>>(...names: readonly [K, ...K[]]): Frame<{
+    readonly [P in K]: SemanticColType<S, DT, RCols, P>;
+  }>;
+  select<R extends SemanticSelectRecord<S, D, RCols, Rel>>(spec: R): Frame<SemanticSelectRecordSchema<S, DT, RCols, R>>;
+  select<R extends ExprRecord>(fn: (r: SemanticRowOf<S, DT, RCols>) => R): Frame<SchemaOf<R>>;
+  summarize<const Spec extends SummarizeSpec<S, M, D, MT>>(spec: Spec): Frame<SummarizedSchema<S, Spec, MT, DT, RCols>>;
+  rollup<const Spec extends RollupSpec<S, D> | undefined = undefined>(spec?: Spec): Frame<RollupSchema<S, Spec, DT, RCols>>;
 }
 
-type TableMeasures<Sem extends SemanticCatalogTypes, DB extends PropertyKey, T extends PropertyKey> =
-  DB extends keyof Sem ? (T extends keyof Sem[DB] ? (Sem[DB][T] extends { readonly measures?: infer M extends string } ? M : string) : string) : string;
-type TableDimensions<Sem extends SemanticCatalogTypes, DB extends PropertyKey, T extends PropertyKey> =
-  DB extends keyof Sem ? (T extends keyof Sem[DB] ? (Sem[DB][T] extends { readonly dimensions?: infer D extends string } ? D : string) : string) : string;
+type RelTargetSchema<C extends CatalogTypes, Target extends string, DefaultDB extends PropertyKey> =
+  Target extends `${infer TDB}.${infer TT}`
+    ? (TDB extends keyof C ? (TT extends keyof C[TDB] ? C[TDB][TT] : {}) : {})
+    : (DefaultDB extends keyof C ? (Target extends keyof C[DefaultDB] ? C[DefaultDB][Target] : {}) : {});
 
-/** A semantic model over a `Catalog` (exported from `chdf`, decisions 0082, 0097). */
-export interface SemanticModel<C extends CatalogTypes = CatalogTypes, Sem extends SemanticCatalogTypes = SemanticCatalogTypes> {
+type RelTargetDims<Sem, Target extends string, DefaultDB extends PropertyKey> =
+  Target extends `${infer TDB}.${infer TT}`
+    ? TableDimensionTypes<Sem, TDB, TT>
+    : TableDimensionTypes<Sem, DefaultDB, Target>;
+
+type RelColsForOne<C extends CatalogTypes, Sem, DefaultDB extends PropertyKey, RelName extends string, Target extends string> =
+  (RelTargetSchema<C, Target, DefaultDB> & RelTargetDims<Sem, Target, DefaultDB>) extends infer TS extends Schema
+    ? { readonly [K in keyof TS & string as `${RelName}.${K}`]: OuterCol<TS[K]> }
+    : {};
+
+type SemUnionToIntersection<U> = (U extends any ? (k: U) => void : never) extends (k: infer I extends Schema) => void ? I : {};
+
+type RelColsOf<C extends CatalogTypes, Sem, DB extends PropertyKey, T extends PropertyKey> =
+  [SemanticCatalogTypes] extends [Sem]
+    ? {}
+    : DB extends keyof Sem
+      ? T extends keyof Sem[DB]
+        ? ExactRelField<Sem[DB][T]> extends infer Rels extends Readonly<Record<string, string>>
+          ? ([keyof Rels & string] extends [never]
+              ? {}
+              : SemUnionToIntersection<{
+                  [RN in keyof Rels & string]: RelColsForOne<C, Sem, DB, RN, Rels[RN]>;
+                }[keyof Rels & string]>)
+          : {}
+        : {}
+      : {};
+
+/** A semantic model over a `Catalog` (exported from `chdf`, decisions 0082, 0097, 0192). */
+export interface SemanticModel<C extends CatalogTypes = CatalogTypes, Sem = SemanticCatalogTypes> {
   readonly db: {
     readonly [DB in keyof C]: {
-      readonly [T in keyof C[DB]]: SemanticTable<C[DB][T], TableMeasures<Sem, DB, T>, TableDimensions<Sem, DB, T>>;
+      readonly [T in keyof C[DB]]: SemanticTable<
+        C[DB][T],
+        TableMeasures<Sem, DB, T>,
+        TableDimensions<Sem, DB, T>,
+        TableMeasureTypes<Sem, DB, T>,
+        TableDimensionTypes<Sem, DB, T>,
+        RelColsOf<C, Sem, DB, T>,
+        TableRelations<Sem, DB, T>
+      >;
     };
   };
   summarize(table: string, spec: SummarizeSpec<Schema, string, string>): Frame<Schema>;
   rollup(table: string, spec?: RollupSpec<Schema>): Frame<Schema>;
   request(raw: unknown, policy?: RequestPolicy): Frame<Schema>;
-  validateRequest(raw: unknown, policy?: RequestPolicy): AnalyticalRequest;
+  validateRequest(raw: unknown, policy?: RequestPolicy): ValidatedAnalyticalRequest;
+  safeValidateRequest(raw: unknown, policy?: RequestPolicy): SafeValidateResult;
+  toJsonSchema(options?: JsonSchemaOptions): QueryJsonSchema;
   describe(): ModelDescription;
   toOverlay(): readonly TableSemanticsOverlay[];
 }
@@ -7138,43 +7453,192 @@ export type CatalogOfFrames<M extends Readonly<Record<string, Readonly<Record<st
 /** TS 5.0-compatible inference barrier so `overlay` does not compete with `source` when inferring `C` or `M` (decision 0098). */
 type NoInfer<T> = [T][T extends any ? 0 : never];
 
-/** Declarative semantic model (§3.2, §4.3; exported from `chdf`, decisions 0082, 0097, 0098): build a semantic model over a catalog or table map. */
-export declare function createModel<C extends CatalogTypes = CatalogTypes, Sem extends SemanticCatalogTypes = SemanticCatalogTypes>(
-  source: Catalog<C>,
-  overlay?: ModelOverlay<NoInfer<C>>,
-): SemanticModel<C, Sem>;
+type SemIsAny<T> = 0 extends (1 & T) ? true : false;
+
+type InferTypedCol<V> =
+  SemIsAny<V> extends true
+    ? ColType<TAny, boolean>
+    : V extends (...args: any[]) => infer Ret
+      ? (SemIsAny<Ret> extends true ? ColType<TAny, boolean> : Ret extends Typed<Kind, infer T, infer N> ? ColType<T, N> : ColType<TAny, boolean>)
+      : V extends Typed<Kind, infer T, infer N>
+        ? ColType<T, N>
+        : ColType<TAny, boolean>;
+
+type InferMeasureEntryCol<V> =
+  V extends { readonly expr: infer E } ? InferTypedCol<E> : InferTypedCol<V>;
+
+type InferDimExprCol<S extends Schema, E> =
+  E extends keyof S & string
+    ? S[E]
+    : E extends string
+      ? ColType<TAny, boolean>
+      : InferTypedCol<E>;
+
+type InferDimEntryCol<S extends Schema, V> =
+  V extends { readonly expr: infer E } ? InferDimExprCol<S, E> : InferDimExprCol<S, V>;
+
+type ExtractOverlayRecord<F> = F extends (...args: any[]) => infer R ? R : F;
+
+type InferRelTarget<DB extends PropertyKey, Def> =
+  Def extends { readonly to: infer To }
+    ? (To extends `${string}.${string}`
+        ? To
+        : To extends string
+          ? `${DB & string}.${To}`
+          : To extends { readonly database: infer TDB extends string; readonly table: infer TT extends string }
+            ? `${TDB}.${TT}`
+            : To extends { readonly table: infer TT extends string }
+              ? `${DB & string}.${TT}`
+              : string)
+    : string;
+
+type InferTableSemantics<DB extends PropertyKey, S extends Schema, TDef> = {
+  readonly measures: TDef extends { readonly measures: infer Ms }
+    ? (ExtractOverlayRecord<Ms> extends infer R ? (string extends keyof R ? string : keyof R & string) : never)
+    : never;
+  readonly measureTypes: TDef extends { readonly measures: infer Ms }
+    ? (ExtractOverlayRecord<Ms> extends infer R
+        ? (string extends keyof R ? {} : { readonly [K in keyof R & string]: InferMeasureEntryCol<R[K]> })
+        : {})
+    : {};
+  readonly dimensions: TDef extends { readonly dimensions: infer Ds }
+    ? (ExtractOverlayRecord<Ds> extends infer R ? (string extends keyof R ? string : keyof R & string) : never)
+    : never;
+  readonly dimensionTypes: TDef extends { readonly dimensions: infer Ds }
+    ? (ExtractOverlayRecord<Ds> extends infer R
+        ? (string extends keyof R ? {} : { readonly [K in keyof R & string]: InferDimEntryCol<S, R[K]> })
+        : {})
+    : {};
+  readonly relations: TDef extends { readonly relations: infer Rels }
+    ? (string extends keyof Rels ? Readonly<Record<string, string>> : { readonly [K in keyof Rels & string]: InferRelTarget<DB, Rels[K]> })
+    : {};
+};
+
+/** Static `SemanticCatalogTypes` inferred directly from an inline `ModelOverlay` literal (decision 0192). */
+export type InferOverlaySemantics<C extends CatalogTypes, O> = {
+  readonly [DB in keyof O & keyof C]: {
+    readonly [T in keyof O[DB] & keyof C[DB]]: InferTableSemantics<DB, C[DB][T], O[DB][T]>;
+  };
+};
+
+type ResolveModelSemantics<C extends CatalogTypes, Sem, O> =
+  [SemanticCatalogTypes] extends [Sem]
+    ? ([ModelOverlay<C, Sem>] extends [O] ? SemanticCatalogTypes : InferOverlaySemantics<C, O>)
+    : Sem;
+
+type ExactNameField<T, K extends string> =
+  K extends keyof T
+    ? (NonNullable<T[K]> extends infer U extends string ? (string extends U ? never : U) : never)
+    : never;
+
+type MergeObj<B, O> =
+  [keyof O] extends [never] ? B : [keyof B] extends [never] ? O : Omit<B, keyof O> & O;
+
+type MergeTableSem<B, O> = {
+  readonly measures: (ExactNameField<B, "measures"> | ExactNameField<O, "measures">) extends infer U extends string
+    ? ([U] extends [never] ? string : U)
+    : string;
+  readonly measureTypes: MergeObj<ExactSchemaField<B, "measureTypes">, ExactSchemaField<O, "measureTypes">>;
+  readonly dimensions: (ExactNameField<B, "dimensions"> | ExactNameField<O, "dimensions">) extends infer U extends string
+    ? ([U] extends [never] ? string : U)
+    : string;
+  readonly dimensionTypes: MergeObj<ExactSchemaField<B, "dimensionTypes">, ExactSchemaField<O, "dimensionTypes">>;
+  readonly relations: MergeObj<ExactRelField<B>, ExactRelField<O>>;
+};
+
+type MergeSemantics<Base, Over> = {
+  readonly [DB in keyof Base | keyof Over]: {
+    readonly [T in
+      | (DB extends keyof Base ? keyof Base[DB] : never)
+      | (DB extends keyof Over ? keyof Over[DB] : never)]:
+      MergeTableSem<
+        DB extends keyof Base ? (T extends keyof Base[DB] ? Base[DB][T] : {}) : {},
+        DB extends keyof Over ? (T extends keyof Over[DB] ? Over[DB][T] : {}) : {}
+      >;
+  };
+};
+
+/** Declarative semantic model (§3.2, §4.3; exported from `chdf`, decisions 0082, 0097, 0098, 0192): build or extend a semantic model over a catalog, table map, or base `SemanticModel`, inferring `Sem` from inline overlays. */
+export declare function createModel<
+  C extends CatalogTypes = CatalogTypes,
+  Sem extends SemanticCatalogTypes = SemanticCatalogTypes,
+  const O extends ModelOverlay<NoInfer<C>, Sem> = ModelOverlay<NoInfer<C>, Sem>,
+>(source: Catalog<C>, overlay?: O): SemanticModel<C, ResolveModelSemantics<C, Sem, O>>;
+export declare function createModel<
+  C extends CatalogTypes,
+  Sem,
+  const O extends ModelOverlay<NoInfer<C>, NoInfer<Sem>> = ModelOverlay<NoInfer<C>, NoInfer<Sem>>,
+>(
+  source: SemanticModel<C, Sem>,
+  overlay?: O,
+): SemanticModel<C, [ModelOverlay<C, Sem>] extends [O] ? Sem : MergeSemantics<Sem, InferOverlaySemantics<C, O>>>;
 export declare function createModel<
   M extends Readonly<Record<string, Readonly<Record<string, AnyFrame>>>>,
   Sem extends SemanticCatalogTypes = SemanticCatalogTypes,
->(source: M, overlay?: ModelOverlay<NoInfer<CatalogOfFrames<M>>>): SemanticModel<CatalogOfFrames<M>, Sem>;
+  const O extends ModelOverlay<NoInfer<CatalogOfFrames<M>>, Sem> = ModelOverlay<NoInfer<CatalogOfFrames<M>>, Sem>,
+>(source: M, overlay?: O): SemanticModel<CatalogOfFrames<M>, ResolveModelSemantics<CatalogOfFrames<M>, Sem, O>>;
 
-/** Declarative summary (§4.3; exported from `chdf`, decisions 0082, 0097, 0137, 0182): expand a declarative summary directly or as a pipeable pack function. */
+/** Declarative summary (§4.3; exported from `chdf`, decisions 0082, 0097, 0137, 0182, 0192): expand a declarative summary directly or as a pipeable pack function. */
 export declare function summarize<S extends Schema, const Spec extends SummarizeSpec<S>>(frame: Frame<S>, spec: Spec): Frame<SummarizedSchema<S, Spec>>;
-export declare function summarize<S extends Schema, M extends string, D extends string, const Spec extends SummarizeSpec<S, M, D>>(
-  table: SemanticTable<S, M, D>,
+export declare function summarize<
+  S extends Schema,
+  M extends string,
+  D extends string,
+  MT extends Schema,
+  DT extends Schema,
+  RCols extends Schema,
+  Rel extends string,
+  const Spec extends SummarizeSpec<S, M, D, MT>,
+>(
+  table: SemanticTable<S, M, D, MT, DT, RCols, Rel>,
   spec: Spec,
-): Frame<SummarizedSchema<S, Spec>>;
-export declare function summarize<S extends Schema>(spec: SummarizeSpec<S>): (frame: Frame<S>) => Frame<Schema>;
+): Frame<SummarizedSchema<S, Spec, MT, DT, RCols>>;
+export declare function summarize<S extends Schema, const Spec extends SummarizeSpec<S>>(
+  spec: Spec,
+): (frame: Frame<S>) => Frame<SummarizedSchema<S, Spec>>;
 
-/** Role-driven roll-up (§4.3, §8.1; exported from `chdf`, decisions 0082, 0097, 0182): role-driven safe roll-up directly or as a pipeable pack function. */
-export declare function rollup<S extends Schema>(frame: Frame<S>, spec?: RollupSpec<S>): Frame<Schema>;
-export declare function rollup<S extends Schema, M extends string = string, D extends string = string>(
-  table: SemanticTable<S, M, D>,
-  spec?: RollupSpec<S>,
-): Frame<Schema>;
-export declare function rollup<S extends Schema>(spec?: RollupSpec<S>): (frame: Frame<S>) => Frame<Schema>;
+/** Role-driven roll-up (§4.3, §8.1; exported from `chdf`, decisions 0082, 0097, 0182, 0192): role-driven safe roll-up directly or as a pipeable pack function. */
+export declare function rollup<S extends Schema, const Spec extends RollupSpec<S> | undefined = undefined>(
+  frame: Frame<S>,
+  spec?: Spec,
+): Frame<RollupSchema<S, Spec>>;
+export declare function rollup<
+  S extends Schema,
+  M extends string = string,
+  D extends string = string,
+  MT extends Schema = {},
+  DT extends Schema = {},
+  RCols extends Schema = {},
+  Rel extends string = string,
+  const Spec extends RollupSpec<S, D> | undefined = undefined,
+>(
+  table: SemanticTable<S, M, D, MT, DT, RCols, Rel>,
+  spec?: Spec,
+): Frame<RollupSchema<S, Spec, DT, RCols>>;
+export declare function rollup<S extends Schema, const Spec extends RollupSpec<S> | undefined = undefined>(
+  spec?: Spec,
+): (frame: Frame<S>) => Frame<RollupSchema<S, Spec>>;
 
-/** Validated analytical request (§4.3, L8, L11; exported from `chdf`, decisions 0082, 0097): validate an untrusted JSON analytical request against a model. */
-export declare function validateRequest(model: SemanticModel<any, any>, raw: unknown, policy?: RequestPolicy): AnalyticalRequest;
+/** Validated analytical request (§4.3, L8, L11; exported from `chdf`, decisions 0082, 0097, 0192): validate an untrusted JSON analytical request against a model. */
+export declare function validateRequest(model: SemanticModel<any, any>, raw: unknown, policy?: RequestPolicy): ValidatedAnalyticalRequest;
+
+/** Non-throwing analytical request validator (§4.3, L8, L11; exported from `chdf`, decision 0192): validate an untrusted JSON analytical request and collect all validation issues at once. */
+export declare function safeValidateRequest(model: SemanticModel<any, any>, raw: unknown, policy?: RequestPolicy): SafeValidateResult;
 
 /** Validated analytical request (§4.3, L8, L11; exported from `chdf`, decisions 0082, 0097): validate and expand an untrusted JSON analytical request into a core `Frame`. */
 export declare function fromRequest(model: SemanticModel<any, any>, raw: unknown, policy?: RequestPolicy): Frame<Schema>;
 
 /** Semantic overlay (§4.3; exported from `chdf`, decisions 0082, 0097, 0098): serialize a TypeScript semantic overlay into snapshot-ready `TableSemanticsOverlay[]`. */
-export declare function semanticOverlay<C extends CatalogTypes>(source: Catalog<C>, overlay: ModelOverlay<NoInfer<C>>): readonly TableSemanticsOverlay[];
-export declare function semanticOverlay<M extends Readonly<Record<string, Readonly<Record<string, AnyFrame>>>>>(
+export declare function semanticOverlay<C extends CatalogTypes, Sem extends SemanticCatalogTypes = SemanticCatalogTypes>(
+  source: Catalog<C>,
+  overlay: ModelOverlay<NoInfer<C>, Sem>,
+): readonly TableSemanticsOverlay[];
+export declare function semanticOverlay<
+  M extends Readonly<Record<string, Readonly<Record<string, AnyFrame>>>>,
+  Sem extends SemanticCatalogTypes = SemanticCatalogTypes,
+>(
   source: M,
-  overlay: ModelOverlay<NoInfer<CatalogOfFrames<M>>>,
+  overlay: ModelOverlay<NoInfer<CatalogOfFrames<M>>, Sem>,
 ): readonly TableSemanticsOverlay[];
 
 /** Strength of the evidence behind one of chdf's own laws (§2, §14). */
