@@ -342,6 +342,7 @@ export declare const createModel: typeof C.createModel;
 export declare const summarize: typeof C.summarize;
 export declare const rollup: typeof C.rollup;
 export declare const validateRequest: typeof C.validateRequest;
+export declare const safeValidateRequest: typeof C.safeValidateRequest;
 export declare const fromRequest: typeof C.fromRequest;
 export declare const semanticOverlay: typeof C.semanticOverlay;
 export declare const toLocal: typeof C.toLocal;
@@ -972,21 +973,22 @@ export declare function snapshotFromSource(
   writeFileSync(
     resolve(DIST, "io.d.ts"),
     `import type {
-  AnyFrame,
   AnyTable,
   ColType,
-  CompiledQuery,
   DynamicSchema,
-  EndpointSpec,
-  RequestPolicy,
+  JsonSchema,
+  JsonSchemaInput,
+  JsonSchemaObject,
+  JsonSchemaOptions,
+  QueryJsonSchema,
   Schema,
   SchemaOfSpec,
   SchemaSpec,
-  SealedEntry,
-  SemanticModel,
   TAny,
   Table,
 } from "./contracts.js";
+
+export type { JsonSchema, JsonSchemaInput, JsonSchemaObject, JsonSchemaOptions, QueryJsonSchema };
 
 export interface DelimitedReadOptions<Spec extends SchemaSpec | undefined = undefined> {
   readonly delimiter?: string;
@@ -1011,56 +1013,6 @@ export interface DelimitedWriteOptions {
 export interface JsonWriteOptions {
   readonly pretty?: boolean | number;
   readonly bigintAsString?: "unsafe" | "always";
-}
-
-/** A single JSON Schema object node emitted by \`toJsonSchema()\`. */
-export interface JsonSchemaObject {
-  readonly $schema?: string;
-  readonly description?: string;
-  readonly type?: string | readonly string[];
-  readonly properties?: Readonly<Record<string, JsonSchema>>;
-  readonly required?: readonly string[];
-  readonly additionalProperties?: boolean | JsonSchema;
-  readonly items?: boolean | JsonSchema | readonly JsonSchema[];
-  readonly prefixItems?: readonly JsonSchema[];
-  readonly additionalItems?: boolean | JsonSchema;
-  readonly minItems?: number;
-  readonly maxItems?: number;
-  readonly minimum?: number;
-  readonly maximum?: number;
-  readonly pattern?: string;
-  readonly format?: string;
-  readonly enum?: readonly unknown[];
-  readonly examples?: readonly unknown[];
-  readonly anyOf?: readonly JsonSchema[];
-}
-
-/** JSON Schema node returned for query parameters and result row columns. */
-export type JsonSchema = JsonSchemaObject;
-
-/** Query compilation, sealing, frame, table, or semantic model accepted by \`toJsonSchema()\`. */
-export type JsonSchemaInput =
-  | CompiledQuery
-  | SealedEntry
-  | EndpointSpec
-  | AnyFrame
-  | AnyTable
-  | SemanticModel<any, any>;
-
-/** Options controlling JSON Schema draft, 64-bit integer row encoding, strictness, and SemanticModel policy scoping. */
-export interface JsonSchemaOptions {
-  readonly draft?: "2020-12" | "draft-07";
-  readonly bigintAsString?: "unsafe" | "always";
-  readonly additionalProperties?: boolean;
-  readonly policy?: RequestPolicy;
-  readonly table?: string;
-}
-
-/** Deterministic, deeply frozen JSON Schema pair for a query's parameters and result rows. */
-export interface QueryJsonSchema {
-  readonly $schema: string;
-  readonly parameters: JsonSchemaObject;
-  readonly row: JsonSchemaObject;
 }
 
 export declare function fromArrow<S extends Schema = DynamicSchema>(bytes: Uint8Array | ArrayBuffer): Table<S>;

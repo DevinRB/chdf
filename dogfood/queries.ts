@@ -8,7 +8,7 @@
 // clock. The report passes one fixed timestamp to every query via `sql({ now })`
 // (either the fixture timestamp or the live run's timestamp).
 
-import { aggFn, ago, coalesce, count, cumeDist, desc, dictGet, expr, fromRequest, greatest, law, lit, now, nthValue, ntile, param, percentRank, rank, rollup, rowNumber, subquery, summarize, t, tableRef, validateRequest, when, where, type AnyFrame, type TFloat } from "../src/index.ts";
+import { aggFn, ago, coalesce, count, createModel, cumeDist, desc, dictGet, expr, fromRequest, greatest, law, lit, now, nthValue, ntile, param, percentRank, rank, rollup, rowNumber, safeValidateRequest, subquery, summarize, t, tableRef, validateRequest, when, where, type AnyFrame, type TFloat } from "../src/index.ts";
 import { analytics } from "../src/packs/analytics.ts";
 import { qf } from "../src/packs/qf.ts";
 import { ts } from "../src/packs/ts.ts";
@@ -391,11 +391,11 @@ export const questions: readonly Question[] = [
     frame: () => {
       const byMilestone = sdb.chdf.laws
         .summarize({ by: "due", measures: ["checked", "rows"] })
-        .select((r) => ({ ord: lit(0, t.UInt8), due: r.due!.cast(t.String), checked: r.checked!, rows: r.rows! }));
+        .select((r) => ({ ord: lit(0, t.UInt8), due: r.due.cast(t.String), checked: r.checked, rows: r.rows }));
       const total = sdb.chdf.laws
         .summarize({ measures: ["checked", "rows"] })
-        .select((r) => ({ ord: lit(1, t.UInt8), due: lit("Total", t.String), checked: r.checked!, rows: r.rows! }));
-      return byMilestone.untyped().union(total.untyped()).sortBy("ord", "due").select("due", "checked", "rows");
+        .select((r) => ({ ord: lit(1, t.UInt8), due: lit("Total", t.String), checked: r.checked, rows: r.rows }));
+      return byMilestone.union(total).sortBy("ord", "due").select("due", "checked", "rows");
     },
   },
 
@@ -1201,6 +1201,91 @@ export const questions: readonly Question[] = [
         .agg((r) => ({ runs: count(), total_s: r.duration_s.sum() }))
         .expect([law.unique("workflow"), law.notNull("runs")])
         .sortBy("workflow");
+    },
+  },
+  {
+    id: "semantic-dx-ergonomics",
+    asks: "Across merged pull requests with closing issues and completed CI workflows, how do inline-inferred semantic models, relation drill-through select(), curried summarize(), and equality-map safeValidateRequest() align?",
+    // Exercises ADR 0192 (#578): inline createModel() Sem inference, createModel(base, overlay) typed derived measures,
+    // inline { expr, description } dimensions, constrained unique, SemanticTable.select() relation drill-through,
+    // curried summarize() static schemas, model.toJsonSchema(), safeValidateRequest(), and where equality-map shorthand.
+    frame: () => {
+      const baseInline = createModel(
+        { chdf: { pulls, issues } },
+        {
+          chdf: {
+            issues: { unique: ["number"] },
+            pulls: {
+              unique: ["number"],
+              dimensions: {
+                title_len: { expr: (r) => r.title.str.len(), description: "Pull title character length" },
+              },
+              relations: {
+                issue: { to: "chdf.issues", on: { closes: "number" }, expect: "m:1" },
+              },
+              measures: (r) => ({
+                prs: count(),
+                total_title_len: r.title.str.len().sum(),
+              }),
+            },
+          },
+        },
+      );
+      const extendedInline = createModel(baseInline, {
+        chdf: {
+          pulls: {
+            measures: {
+              mean_title_len: {
+                kind: "derived",
+                expr: (m) => m.total_title_len.cast(t.Float64).div(m.prs.cast(t.Float64)),
+              },
+            },
+          },
+        },
+      });
+      const schema = extendedInline.toJsonSchema({ table: "chdf.pulls" });
+      const drilled = extendedInline.db.chdf.pulls
+        .select("number", "state", "title_len", "issue.milestone")
+        .filter((r) => [r.state.is.merged, r["issue.milestone"].notNull()]);
+      const byMilestone = extendedInline.db.chdf.pulls
+        .summarize({
+          where: { state: "merged" },
+          by: "issue.milestone",
+          measures: ["prs", "mean_title_len"],
+        })
+        .select((r) => ({
+          milestone: r["issue.milestone"].fillNull("none"),
+          prs: r.prs,
+          mean_title_len: r.mean_title_len.round(1),
+        }));
+      const drilledCounts = drilled
+        .groupBy("issue.milestone")
+        .agg((r) => ({ drilled_prs: count(), max_title_len: r.title_len.max() }))
+        .select((r) => ({
+          milestone: r["issue.milestone"].fillNull("none"),
+          drilled_prs: r.drilled_prs,
+          max_title_len: r.max_title_len,
+        }));
+      const curriedRuns = completedRuns()
+        .pipe(summarize({ by: "workflow", measures: { runs: count() } }))
+        .agg((r) => ({ total_runs: r.runs.sum() }));
+      const parsed = safeValidateRequest(semantic, {
+        from: "chdf.runs",
+        where: { status: "completed", conclusion: ["success", "failure"] },
+        by: ["workflow"],
+        measures: ["runs"],
+        orderBy: ["workflow"],
+      });
+      if (!parsed.ok) throw new Error(`unexpected validation failure: ${parsed.errors.map((e) => e.message).join("; ")}`);
+      const reqRuns = fromRequest(semantic, parsed.value).agg({ decided_workflows: count() });
+      return byMilestone
+        .leftJoin(drilledCounts, { on: "milestone" })
+        .assign({
+          schema_params: lit(Object.keys(schema.parameters.properties ?? {}).length, t.UInt16),
+          total_runs: subquery(curriedRuns.select("total_runs")),
+          decided_workflows: subquery(reqRuns.select("decided_workflows")),
+        })
+        .sortBy("milestone");
     },
   },
 ];

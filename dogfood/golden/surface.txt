@@ -58,6 +58,7 @@ built     createModel
 built     summarize
 built     rollup
 built     validateRequest
+built     safeValidateRequest
 built     fromRequest
 built     semanticOverlay
 built     DecimalValue.unscaled
@@ -550,6 +551,7 @@ built     SemanticTable.frame
 built     SemanticTable.measures
 built     SemanticTable.dimensions
 built     SemanticTable.relations
+built     SemanticTable.select
 built     SemanticTable.summarize
 built     SemanticTable.rollup
 built     SemanticModel.db
@@ -557,5 +559,7 @@ built     SemanticModel.summarize
 built     SemanticModel.rollup
 built     SemanticModel.request
 built     SemanticModel.validateRequest
+built     SemanticModel.safeValidateRequest
+built     SemanticModel.toJsonSchema
 built     SemanticModel.describe
 built     SemanticModel.toOverlay

@@ -1136,27 +1136,32 @@
   },
   "helpers": {
     "createModel": {
-      "summary": "Define a declarative semantic model with reusable measures (`additive`, `nonAdditive`, `ratio`, `snapshot`), derived dimensions, and m:1 relations.",
-      "signature": "createModel(source, overlay?)",
+      "summary": "Define or extend a declarative semantic model with reusable measures (`additive`, `nonAdditive`, `ratio`, `snapshot`), derived dimensions (`expr`, column names, or `{ expr, description }`), `m:1`/`1:1`/`asof` relations, constrained `unique` keys, inline static `Sem` inference, `SemanticTable.select()` drill-through, and `model.toJsonSchema()`.",
+      "signature": "createModel(sourceOrBaseModel, overlay?)",
       "example": "createModel(conn, { default: { uk_price_paid: { measures: { sales: count() } } } })"
     },
     "summarize": {
-      "summary": "Query a semantic table or frame by named dimensions and measures (with optional `having`, keyset `cursor`, `totals`, and period `compare`), automatically stamping measure additivity roles.",
+      "summary": "Query a semantic table or frame (directly or as a typed pipeable pack function) by named dimensions and measures with static measure/dimension return types, `having`, keyset `cursor`, `totals`, and period `compare`, automatically stamping measure additivity roles.",
       "signature": "summarize(tableOrFrame, { by?, where?, having?, measures, orderBy?, limit?, cursor?, totals?, compare? })",
       "example": "housing.db.default.uk_price_paid.summarize({ by: [\"saleYear\"], measures: [\"sales\", \"avgPrice\"] })"
     },
     "rollup": {
-      "summary": "Re-aggregate a summarized frame safely by measure additivity roles (summing `additive`, recomputing `ratio` as Σnum / Σden, keeping `snapshot` via `last()`, and refusing `nonAdditive`).",
-      "signature": "rollup(frame, { by?, orderBy?, limit? })",
+      "summary": "Re-aggregate a summarized frame or semantic table (directly or as a typed pipeable pack function) safely by measure additivity roles (summing `additive`, recomputing `ratio` as Σnum / Σden, keeping `snapshot` via `last()`, and refusing `nonAdditive`).",
+      "signature": "rollup(frameOrTable, { by?, columns?, orderBy?, limit? })",
       "example": "rollup(byYearAndType, { by: [\"type\"] })"
     },
     "validateRequest": {
-      "summary": "Validate an untrusted JSON analytical request against a semantic model and closed allow-list policy (enforcing `requiredFilters` RLS, dimension allow-lists, time windows, and complexity caps).",
+      "summary": "Validate an untrusted JSON analytical request (supporting both `WhereExpr[]` and `{ col: value | values | null }` equality-map `where` shorthand) against a semantic model and closed allow-list policy (enforcing `requiredFilters` RLS, dimension allow-lists, time windows, and complexity caps).",
       "signature": "validateRequest(model, request, policy?)",
       "example": "validateRequest(housing, req, policy)"
     },
+    "safeValidateRequest": {
+      "summary": "Validate an untrusted JSON analytical request without throwing, returning `{ ok: true, value }` or `{ ok: false, errors }` with every validation issue collected at once (path, code, message, suggestion).",
+      "signature": "safeValidateRequest(model, request, policy?)",
+      "example": "safeValidateRequest(housing, { from: \"default.uk_price_paid\", where: { type: [\"D\", \"S\"] }, measures: [\"sales\"] }, policy)"
+    },
     "fromRequest": {
-      "summary": "Validate and compile a governed JSON analytical request into a safe core chdf Frame (injecting non-overridable `requiredFilters` RLS and enforcing policy caps).",
+      "summary": "Validate and compile a governed JSON analytical request (with `WhereExpr[]` or equality-map `where` shorthand) into a safe core chdf Frame (injecting non-overridable `requiredFilters` RLS and enforcing policy caps).",
       "signature": "fromRequest(model, request, policy?)",
       "example": "fromRequest(housing, { from: \"default.uk_price_paid\", by: [\"type\"], measures: [\"sales\"] }, policy)"
     },

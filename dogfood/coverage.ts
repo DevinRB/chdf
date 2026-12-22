@@ -281,7 +281,7 @@ function proven(group: string, name: string): Status {
 /** One member as a line of `dogfood/golden/surface.txt`: what it is, and for one that is not built, who builds it. */
 export const line = (m: Member): string => (m.waits ? `${m.status.padEnd(9)} ${m.name.padEnd(28)} ${m.waits.package} #${m.waits.issue}` : `${m.status.padEnd(9)} ${m.name}`);
 
-const MODEL_EXPORTS = new Set(["createModel", "summarize", "rollup", "validateRequest", "fromRequest", "semanticOverlay"]);
+const MODEL_EXPORTS = new Set(["createModel", "summarize", "rollup", "validateRequest", "safeValidateRequest", "fromRequest", "semanticOverlay"]);
 
 export function coverage(): Coverage {
   const specified = surface();

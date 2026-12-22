@@ -99,6 +99,7 @@ TS2353  suffix is not an option of semiJoin
 TS2345  explicitly numeric expr formula rejected in filter
 TS2345  fn opaque call rejected in filter
 TS2345  reduction cannot be interpolated into where formula
+TS2322  inline createModel() infers measure names and rejects typos without explicit Sem (#578, decision 0192)
 TS2322  unknown declared measure rejected on typed SemanticTable
 TS2769  relation expect cannot be fan-out m:m
 TS2322  unknown column rejected in rollup() columns
@@ -232,3 +233,11 @@ TS2769  unknown column inside LocalFrame variadic expect()
 TS2345  single-string tableRef requires a dot ("db.table")
 TS2769  unknown column in inline tableRef("db.table", cols, { roles })
 TS2769  unknown column in inline tableRef("db", "table", cols, { roles })
+TS2322  frame-map inline createModel() rejects unknown measure names
+TS2339  derived measure callback catches misspelled sibling measure on layered model
+TS2339  derived measure callback catches misspelled sibling measure on explicit Sem model
+TS2769  TableSemanticDef.unique constrains column names to keyof S & string
+TS2322  inline createModel() catches misspelled measure name on summarize()
+TS2769  curried summarize() output rejects unknown columns
+TS2769  curried rollup() output rejects unlisted columns
+TS2345  SemanticTable.select() rejects unknown column/dimension/relation path

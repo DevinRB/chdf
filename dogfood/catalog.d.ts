@@ -1,6 +1,6 @@
 // Written by chdf pull: the static types of a catalog snapshot (catalogVersion 12ceeb58ff03403725f41cec7cd4ea61). Do not edit: pull again.
 
-import type { ColType, TArray, TBool, TEnum, TInt, TStr, TTime } from "../src/index.ts";
+import type { ColType, TArray, TBool, TDate, TEnum, TFloat, TInt, TStr, TTime } from "../src/index.ts";
 
 export type Chdf = {
   chdf: {
@@ -232,18 +232,24 @@ export type ChdfSemantics = {
   chdf: {
     issues: {
       readonly measures: "open" | "closed" | "opened";
+      readonly measureTypes: { readonly open: ColType<TInt<64, false>, false>; readonly closed: ColType<TInt<64, false>, false>; readonly opened: ColType<TInt<64, false>, false> };
       readonly dimensions: "week";
+      readonly dimensionTypes: { readonly week: ColType<TDate, false> };
     };
     laws: {
       readonly measures: "checked" | "rows";
+      readonly measureTypes: { readonly checked: ColType<TInt<64, false>, false>; readonly rows: ColType<TInt<64, false>, false> };
     };
     pulls: {
       readonly measures: "merged" | "median_hours" | "slowest_hours";
+      readonly measureTypes: { readonly merged: ColType<TInt<64, false>, false>; readonly median_hours: ColType<TFloat, true>; readonly slowest_hours: ColType<TFloat, true> };
       readonly relations: { readonly issue: "chdf.issues"; readonly latest_run: "chdf.runs" };
     };
     runs: {
       readonly measures: "runs" | "failed" | "fail_rate" | "mean_s" | "p95_s" | "slowest_s" | "range_ratio";
+      readonly measureTypes: { readonly runs: ColType<TInt<64, false>, false>; readonly failed: ColType<TInt<64, false>, false>; readonly fail_rate: ColType<TFloat, false>; readonly mean_s: ColType<TFloat, true>; readonly p95_s: ColType<TFloat, true>; readonly slowest_s: ColType<TInt<32, false>, true>; readonly range_ratio: ColType<TFloat, true> };
       readonly dimensions: "hour";
+      readonly dimensionTypes: { readonly hour: ColType<TInt<8, false>, false> };
     };
   };
 };

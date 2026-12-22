@@ -45,6 +45,7 @@ import {
   percentRank,
   planHash,
   rollup,
+  safeValidateRequest,
   seal,
   sealedTypesOf,
   semanticOverlay,
@@ -132,11 +133,13 @@ import {
   type ProjectionInfo,
   type QueryEvent,
   type QueryEventType,
+  type QueryJsonSchema,
   type QueryOperation,
   type QuerySummary,
   type RefreshMeta,
   type RequestPolicy,
   type RmvSourceInfo,
+  type SafeValidateResult,
   type SkipIndexInfo,
   type TableInfo,
   type TableName,
@@ -156,6 +159,7 @@ import {
   type Simplify,
   type SumCol,
   type Table,
+  type TAny,
   type TArray,
   type TBool,
   type TDate,
@@ -174,8 +178,11 @@ import {
   type TTuple,
   type TypeText,
   type Val,
+  type ValidatedAnalyticalRequest,
+  type ValidationIssue,
   type ViewKind,
   type ViewMeta,
+  type WhereEqualityMap,
 } from "./contracts";
 
 type Equal<A, B> =
@@ -1495,10 +1502,15 @@ const syn3Desc: ModelDescription = syn3Model.describe();
 const syn3Overlay: readonly TableSemanticsOverlay[] = semanticOverlay(syn3Cat, {
   market: { orders: { measures: { trades: count() } } },
 });
+const syn3NoOverlay = createModel(syn3Cat);
+assert<Equal<typeof syn3NoOverlay, SemanticModel<Syn3Catalog>>>();
 const syn3CallbackFree = createModel(syn3Cat, {
   market: { orders: { measures: { n: count() }, dimensions: { s: orders.c.side } } },
 });
-assert<Equal<typeof syn3CallbackFree, SemanticModel<Syn3Catalog>>>();
+const syn3CallbackFreeSum = syn3CallbackFree.db.market.orders.summarize({ by: "s", measures: ["n"] });
+assert<Equal<typeof syn3CallbackFreeSum, Frame<{ readonly s: ColType<TEnum<"BUY" | "SELL">, false>; readonly n: ColType<TInt<64, false>, false> }>>>();
+// @ts-expect-error inline createModel() infers measure names and rejects typos without explicit Sem (#578, decision 0192)
+syn3CallbackFree.db.market.orders.summarize({ measures: ["n_typo"] });
 
 // @ts-expect-error unknown declared measure rejected on typed SemanticTable
 syn3Model.db.market.orders.summarize({ measures: ["nope"] });
@@ -3788,3 +3800,142 @@ export {
   advAsArr577,
   causal577,
 };
+
+// ---------------------------------------------------------------------------
+// Issue #578 (decision 0192): Semantic Model Authoring & Request Ergonomics
+// ---------------------------------------------------------------------------
+
+// 1. Inline createModel(source, overlay) infers Sem, measureTypes, dimensionTypes, and relations directly
+const dx578Base = createModel(syn3Cat, {
+  market: {
+    ref_map: { unique: ["ticker"] },
+    orders: {
+      unique: ["symbol", "ts"],
+      dimensions: {
+        day: { expr: (r) => r.ts.dt.floor("1d", { tz: "UTC" }), description: "UTC order day" },
+        side_col: "side",
+      },
+      relations: {
+        ref: { to: "market.ref_map", on: { symbol: "ticker" }, expect: "m:1" },
+      },
+      measures: (r) => ({
+        trades: count(),
+        total_px: r.px.sum(),
+      }),
+    },
+  },
+});
+
+// 1b. Inline createModel(frameMap, overlay) also infers Sem without explicit type parameters
+const dx578FrameMap = createModel(
+  { market: { orders, ref_map: refMap } },
+  {
+    market: {
+      orders: {
+        measures: { trades: count() },
+      },
+    },
+  },
+);
+const dx578FrameMapSum = dx578FrameMap.db.market.orders.summarize({ measures: ["trades"] });
+assert<Equal<typeof dx578FrameMapSum, Frame<{ readonly trades: ColType<TInt<64, false>, false> }>>>();
+// @ts-expect-error frame-map inline createModel() rejects unknown measure names
+dx578FrameMap.db.market.orders.summarize({ measures: ["trades_typo"] });
+
+// 2. Layered createModel(baseModel, overlay) preserves base Sem and statically types derived measure callbacks `m`
+const dx578Model = createModel(dx578Base, {
+  market: {
+    orders: {
+      measures: {
+        avg_px: {
+          kind: "derived",
+          expr: (m) => m.total_px.cast(t.Float64).div(m.trades.cast(t.Float64)),
+        },
+      },
+    },
+  },
+});
+
+// @ts-expect-error derived measure callback catches misspelled sibling measure on layered model
+createModel(dx578Base, { market: { orders: { measures: { bad: { kind: "derived", expr: (m) => m.trades_typo.div(1) } } } } });
+// @ts-expect-error derived measure callback catches misspelled sibling measure on explicit Sem model
+createModel<Syn3Catalog, Syn3Semantics>(syn3Cat, { market: { orders: { measures: { bad: { kind: "derived", expr: (m) => m.trades_typo.div(1) } } } } });
+// @ts-expect-error TableSemanticDef.unique constrains column names to keyof S & string
+createModel(syn3Cat, { market: { ref_map: { unique: ["not_a_col"] } } });
+// @ts-expect-error inline createModel() catches misspelled measure name on summarize()
+dx578Model.db.market.orders.summarize({ measures: ["avg_px_typo"] });
+
+// 3. Static SummarizedSchema preserves measureTypes, dimensionTypes, and OuterCol relation types
+const dx578Sum = dx578Model.db.market.orders.summarize({
+  by: ["day", "side_col", "ref.sector"],
+  measures: ["trades", "avg_px"],
+});
+assert<Equal<typeof dx578Sum.c.trades, Expr<TInt<64, false>, false>>>();
+assert<Equal<typeof dx578Sum.c.avg_px, Expr<TFloat, false>>>();
+assert<Equal<typeof dx578Sum.c.day, Expr<TTime, false>>>();
+assert<Equal<typeof dx578Sum.c.side_col, Expr<TEnum<"BUY" | "SELL">, false>>>();
+assert<Equal<typeof dx578Sum.c["ref.sector"], Expr<TStr, true>>>();
+const dx578SumFill = dx578Sum.select((r) => ({ sec: r["ref.sector"].fillNull("unknown"), trades: r.trades }));
+
+// 4. Curried summarize(spec) and rollup(spec) preserve static Frame schemas inside .pipe()
+const dx578CurriedSum = orders.pipe(summarize({ by: "symbol", measures: { n: count() } }));
+assert<Equal<typeof dx578CurriedSum, Frame<{ readonly symbol: ColType<TStr<"AAPL" | "MSFT">, false>; readonly n: ColType<TInt<64, false>, false> }>>>();
+// @ts-expect-error curried summarize() output rejects unknown columns
+dx578CurriedSum.select("nonexistent");
+
+const dx578CurriedRoll = orders.pipe(rollup({ by: "symbol", columns: ["px"] }));
+assert<Equal<typeof dx578CurriedRoll, Frame<{ readonly symbol: ColType<TStr<"AAPL" | "MSFT">, false>; readonly px: ColType<TAny, boolean> }>>>();
+// @ts-expect-error curried rollup() output rejects unlisted columns
+dx578CurriedRoll.select("qty");
+
+// 5. SemanticTable.select() typed drill-through (variadic, alias record, row callback) with relation expansion
+const dx578SelVar = dx578Model.db.market.orders.select("symbol", "day", "ref.sector");
+assert<Equal<typeof dx578SelVar.c.symbol, Expr<TStr<"AAPL" | "MSFT">, false>>>();
+assert<Equal<typeof dx578SelVar.c.day, Expr<TTime, false>>>();
+assert<Equal<typeof dx578SelVar.c["ref.sector"], Expr<TStr, true>>>();
+const dx578SelRec = dx578Model.db.market.orders.select({ sym: "symbol", sector: "ref.sector", d: "day" });
+assert<Equal<typeof dx578SelRec.c.sym, Expr<TStr<"AAPL" | "MSFT">, false>>>();
+assert<Equal<typeof dx578SelRec.c.sector, Expr<TStr, true>>>();
+const dx578SelCb = dx578Model.db.market.orders.select((r) => ({
+  sym: r.symbol,
+  sec: r["ref.sector"].fillNull("none"),
+  day: r.day,
+}));
+assert<Equal<typeof dx578SelCb.c.sec, Expr<TStr, false>>>();
+// @ts-expect-error SemanticTable.select() rejects unknown column/dimension/relation path
+dx578Model.db.market.orders.select("symbol", "ref.bogus");
+
+// 6. model.toJsonSchema(), safeValidateRequest(), and AnalyticalRequest.where equality-map shorthand
+const dx578Schema: QueryJsonSchema = dx578Model.toJsonSchema({ table: "market.orders" });
+const dx578WhereMap: WhereEqualityMap = { symbol: "AAPL", side: ["buy", "sell"], "ref.sector": null };
+const dx578Req: AnalyticalRequest = {
+  from: "market.orders",
+  where: dx578WhereMap,
+  by: ["symbol"],
+  measures: ["trades"],
+};
+const dx578Safe1: SafeValidateResult = safeValidateRequest(dx578Model, dx578Req);
+const dx578Safe2: SafeValidateResult = dx578Model.safeValidateRequest(dx578Req);
+if (dx578Safe1.ok) {
+  const _v: ValidatedAnalyticalRequest = dx578Safe1.value;
+  void _v;
+} else {
+  const _e: readonly ValidationIssue[] = dx578Safe1.errors;
+  void _e;
+}
+
+export {
+  syn3NoOverlay,
+  syn3CallbackFreeSum,
+  dx578FrameMapSum,
+  dx578SumFill,
+  dx578CurriedSum,
+  dx578CurriedRoll,
+  dx578SelVar,
+  dx578SelRec,
+  dx578SelCb,
+  dx578Schema,
+  dx578Safe1,
+  dx578Safe2,
+};
+

@@ -16,13 +16,14 @@
 // constraint that names a column the pulling identity cannot read is dropped,
 // and so is the domain it would declare: `shownConstraints`.
 
-import type { CatalogSnapshot, ChDtype, ColumnInfo, ConstraintInfo, DictionaryInfo, Domain, DomainSource, ProjectionInfo, RoleOverlay, Roles, SkipIndexInfo, TableInfo, TableSemanticsOverlay } from "../spec/contracts.ts";
-import { specOf, versionOf } from "./catalog.ts";
+import type { Catalog, CatalogSnapshot, CatalogTypes, ChDtype, ColumnInfo, ConstraintInfo, DictionaryInfo, Domain, DomainSource, Field, ProjectionInfo, RoleOverlay, Roles, SemanticTable, SkipIndexInfo, TableInfo, TableSemanticsOverlay } from "../spec/contracts.ts";
+import { catalog, specOf, versionOf } from "./catalog.ts";
 import { typeText } from "./classify.ts";
 import { parseDtype } from "./dtype.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { inferRoles } from "./infer.ts";
 import { ANY_ROLES, FIXED, MAX_DEPTH, MAX_NODES, TABLES, among, flag, name, readOverlays, readRoles, shape, text, walk, type Type } from "./load.ts";
+import { createModel } from "./model.ts";
 import type { RType } from "./types.ts";
 import { canonical, compareCanonical } from "./value.ts";
 import { OPEN, after, closing, collectRmvTargets, isPunct, isViewEngine, isWord, parseViewMeta, parts, tokens, viewKindOf, type Token } from "./viewmeta.ts";
@@ -1714,13 +1715,91 @@ function effectiveIdBrands(table: TableInfo): ReadonlyMap<string, string> {
   return out;
 }
 
+function staticFieldType(field: Field | undefined, used: Set<string>): string {
+  if (!field) {
+    used.add("ColType");
+    used.add("TAny");
+    return "ColType<TAny, boolean>";
+  }
+  const rawDtype = field.dtype ?? (field.typeText ? dtypeOf(field.typeText) : undefined);
+  if (!rawDtype) {
+    used.add("ColType");
+    used.add("TAny");
+    return `ColType<TAny, ${field.nullable ?? true}>`;
+  }
+  const effectiveDtype: ChDtype =
+    field.nullable === true && rawDtype.kind !== "nullable" && rawDtype.kind !== "lowCardinality"
+      ? { kind: "nullable", inner: rawDtype }
+      : rawDtype;
+  return staticType(effectiveDtype, field.domain, used, undefined, field.identifierScheme);
+}
+
+interface TableSemanticFields {
+  readonly measures: ReadonlyMap<string, Field>;
+  readonly dimensions: ReadonlyMap<string, Field>;
+}
+
+/**
+ * Derive offline `Field` types for each snapshot-declared measure and derived dimension so
+ * `typesOf()` and `typesDirOf()` can emit static `measureTypes` and `dimensionTypes` (ADR 0192).
+ */
+function semanticFieldMap(snapshot: CatalogSnapshot): ReadonlyMap<string, TableSemanticFields> {
+  const out = new Map<string, TableSemanticFields>();
+  if (!snapshot.tables.some((t) => t.measures?.length || t.dimensions?.length)) return out;
+  let modelDb: Readonly<Record<string, Readonly<Record<string, SemanticTable>>>>;
+  try {
+    modelDb = createModel(catalog(snapshot) as Catalog<CatalogTypes>).db as unknown as Readonly<Record<string, Readonly<Record<string, SemanticTable>>>>;
+  } catch {
+    return out;
+  }
+  for (const table of snapshot.tables) {
+    if (!table.measures?.length && !table.dimensions?.length) continue;
+    const st = modelDb[table.database]?.[table.table];
+    if (!st) continue;
+    const measures = new Map<string, Field>();
+    if (table.measures?.length) {
+      const names = table.measures.map((m) => m.name);
+      try {
+        for (const f of st.summarize({ measures: names as never }).info().fields) measures.set(f.name, f);
+      } catch {
+        for (const name of names) {
+          try {
+            const f = st.summarize({ measures: [name] as never }).info().fields.find((one) => one.name === name);
+            if (f) measures.set(name, f);
+          } catch {
+            // Companion-roled or incomplete synthetic measure: falls back to ColType<TAny, boolean>.
+          }
+        }
+      }
+    }
+    const dimensions = new Map<string, Field>();
+    if (table.dimensions?.length) {
+      const names = table.dimensions.map((d) => d.name);
+      try {
+        for (const f of st.select(names[0] as never, ...(names.slice(1) as never[])).info().fields) dimensions.set(f.name, f);
+      } catch {
+        for (const name of names) {
+          try {
+            const f = st.select(name as never).info().fields.find((one) => one.name === name);
+            if (f) dimensions.set(name, f);
+          } catch {
+            // Unresolvable synthetic dimension: falls back to ColType<TAny, boolean>.
+          }
+        }
+      }
+    }
+    out.set(`${table.database}\0${table.table}`, { measures, dimensions });
+  }
+  return out;
+}
+
 /**
  * The static types of a snapshot (contracts: `CatalogTypes`), as the text of a module that exports
  * the type `name`: what `catalog<name>(snapshot)` is given. `contracts` is where the contracts'
  * types are imported from. A closed domain is a union the compiler enforces; a declared or observed
  * list is a union that suggests (spec §4.4, decision 0119). When any table carries named measures,
  * derived dimensions, or declared relations, also emits `<name>Semantics` for `createModel<name, nameSemantics>`
- * (decision 0082). Pass `{ functions: true }` to also emit `<name>Functions` from `snapshot.functions`.
+ * (decision 0082, 0192). Pass `{ functions: true }` to also emit `<name>Functions` from `snapshot.functions`.
  */
 export function typesOf(
   snapshot: CatalogSnapshot,
@@ -1739,6 +1818,7 @@ export function typesOf(
       if (vals.length) obsByCol.set(`${obs.database}\0${obs.table}\0${obs.column}`, vals);
     }
   }
+  const semFieldTypes = semanticFieldMap(snapshot);
   let hasSemantics = false;
   for (const table of snapshot.tables) {
     const idBrands = effectiveIdBrands(table);
@@ -1755,9 +1835,18 @@ export function typesOf(
     lines.push(docs ? `${tableJsDoc(table)}\n${tableBlock}` : tableBlock);
     if (table.measures?.length || table.dimensions?.length || table.relations?.length) {
       hasSemantics = true;
+      const semFields = semFieldTypes.get(`${table.database}\0${table.table}`);
       const entries: string[] = [];
-      if (table.measures?.length) entries.push(`      readonly measures: ${union(table.measures.map((m) => m.name))};`);
-      if (table.dimensions?.length) entries.push(`      readonly dimensions: ${union(table.dimensions.map((d) => d.name))};`);
+      if (table.measures?.length) {
+        entries.push(`      readonly measures: ${union(table.measures.map((m) => m.name))};`);
+        const mTypes = table.measures.map((m) => `readonly ${property(m.name)}: ${staticFieldType(semFields?.measures.get(m.name), used)}`);
+        entries.push(`      readonly measureTypes: { ${mTypes.join("; ")} };`);
+      }
+      if (table.dimensions?.length) {
+        entries.push(`      readonly dimensions: ${union(table.dimensions.map((d) => d.name))};`);
+        const dTypes = table.dimensions.map((d) => `readonly ${property(d.name)}: ${staticFieldType(semFields?.dimensions.get(d.name), used)}`);
+        entries.push(`      readonly dimensionTypes: { ${dTypes.join("; ")} };`);
+      }
       if (table.relations?.length) {
         const rels = table.relations.map((r) => `readonly ${property(r.name)}: ${JSON.stringify(`${r.to.database ?? table.database}.${r.to.table}`)}`);
         entries.push(`      readonly relations: { ${rels.join("; ")} };`);
@@ -1837,6 +1926,7 @@ export function typesDirOf(
       if (vals.length) obsByCol.set(`${obs.database}\0${obs.table}\0${obs.column}`, vals);
     }
   }
+  const semFieldTypes = semanticFieldMap(snapshot);
 
   const tablesByDb = new Map<string, TableInfo[]>();
   for (const table of snapshot.tables) {
@@ -1875,9 +1965,18 @@ export function typesDirOf(
       tableBlocks.push(docs ? `${tableJsDoc(table).replace(/^ {2}/gm, "")}\n${tableBlock}` : tableBlock);
 
       if (table.measures?.length || table.dimensions?.length || table.relations?.length) {
+        const semFields = semFieldTypes.get(`${table.database}\0${table.table}`);
         const entries: string[] = [];
-        if (table.measures?.length) entries.push(`    readonly measures: ${union(table.measures.map((m) => m.name))};`);
-        if (table.dimensions?.length) entries.push(`    readonly dimensions: ${union(table.dimensions.map((d) => d.name))};`);
+        if (table.measures?.length) {
+          entries.push(`    readonly measures: ${union(table.measures.map((m) => m.name))};`);
+          const mTypes = table.measures.map((m) => `readonly ${property(m.name)}: ${staticFieldType(semFields?.measures.get(m.name), used)}`);
+          entries.push(`    readonly measureTypes: { ${mTypes.join("; ")} };`);
+        }
+        if (table.dimensions?.length) {
+          entries.push(`    readonly dimensions: ${union(table.dimensions.map((d) => d.name))};`);
+          const dTypes = table.dimensions.map((d) => `readonly ${property(d.name)}: ${staticFieldType(semFields?.dimensions.get(d.name), used)}`);
+          entries.push(`    readonly dimensionTypes: { ${dTypes.join("; ")} };`);
+        }
         if (table.relations?.length) {
           const rels = table.relations.map((r) => `readonly ${property(r.name)}: ${JSON.stringify(`${r.to.database ?? table.database}.${r.to.table}`)}`);
           entries.push(`    readonly relations: { ${rels.join("; ")} };`);
