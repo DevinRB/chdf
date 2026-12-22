@@ -3312,10 +3312,45 @@ test("S20, S10, L8 [fixture]: (§5.7, decision 0159) toLocal().asofJoin() matche
     }).select("id", "ver", "bid").sortBy("id"),
   );
 
-  // 5. Rejections in LocalFrame.asofJoin(): param() in cutoff -> E-UNSUPPORTED-LOCAL; missing { now } on relative cutoff -> E-PARAM; missing column -> E-NAME
+  // 5. SortKeySpec tieBreak (desc, nulls: "first", multi-key mixed direction, and dual-clock pair recordedAt, #570, decision 0182)
+  await checkParity("backward tieBreak desc(seq)", (l, r) =>
+    l.asofJoin(r, {
+      on: "sym",
+      time: ["ts", "ts"],
+      tolerance: "4s",
+      tieBreak: desc("seq"),
+      suffix: "_r",
+    }).select("id", "seq", "ver", "bid").sortBy("id"),
+  );
+
+  await checkParity("backward tieBreak { by: seq, dir: desc, nulls: first } + asc(ver)", (l, r) =>
+    l.asofJoin(r, {
+      on: "sym",
+      time: ["ts", "ts"],
+      tolerance: "4s",
+      tieBreak: [{ by: "seq", dir: "desc", nulls: "first" }, asc("ver")],
+      suffix: "_r",
+    }).select("id", "seq", "ver", "bid").sortBy("id"),
+  );
+
+  await checkParity("pair recordedAt + tieBreak desc(seq)", (l, r) =>
+    l.asofJoin(r, {
+      on: "sym",
+      time: ["ts", "ts"],
+      tieBreak: desc("seq"),
+      recordedAt: ["l_rec", "r_rec"],
+      suffix: "_r",
+    }).select("id", "seq", "ver", "bid").sortBy("id"),
+  );
+
+  // 6. Rejections in LocalFrame.asofJoin(): param() in cutoff -> E-UNSUPPORTED-LOCAL; missing column -> E-NAME; collate -> E-UNSUPPORTED-LOCAL; dup tieBreak -> E-DUPCOL
   const loc = toLocal(lTbl);
   assert.equal(codeOf(() => loc.asofJoin(rTbl, { on: "sym", time: ["ts", "ts"], tieBreak: "seq", recordedAt: { right: "r_rec", cutoff: param("c") } })), "E-UNSUPPORTED-LOCAL");
   assert.equal(codeOf(() => loc.asofJoin(rTbl, { on: "sym", time: ["ts", "ts"], tieBreak: "seq", recordedAt: ["missing" as never, "r_rec"] })), "E-NAME");
+  assert.equal(codeOf(() => loc.asofJoin(rTbl, { on: "sym", time: ["ts", "ts"], tieBreak: [desc("seq"), "seq"] })), "E-DUPCOL");
+  assert.equal(codeOf(() => loc.asofJoin(rTbl, { on: "sym", time: ["ts", "ts"], tieBreak: desc("missing" as never) })), "E-NAME");
+  assert.equal(codeOf(() => loc.asofJoin(rTbl, { on: "sym", time: ["ts", "ts"], tieBreak: { by: "sym", dir: "desc", collate: "en" } })), "E-UNSUPPORTED-LOCAL");
+  assert.equal(codeOf(() => loc.asofJoin(rTbl, { on: "sym", time: ["ts", "ts"], tieBreak: { by: "seq", dir: "desc", collate: "en" } })), "E-TYPE");
 });
 
 test("§5.7, §8.3, L7 [fixture]: LocalFrame.expect proves filtered domain/regex laws, checks violations at runtime (Float/NaN/Decimal/Int/RE2), ignores NULLs, and tracks ledger (#513)", async () => {

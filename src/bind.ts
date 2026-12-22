@@ -1640,7 +1640,7 @@ class Binder {
             this.#sideFacts = prevSideFacts;
           }
         };
-        let tieBreakCols: string[] | undefined;
+        let tieBreakSpecs: readonly (string | { readonly by: string; readonly dir: "asc" | "desc"; readonly nulls: "first" | "last" })[] | undefined;
         if (Array.isArray(node.tieBreak)) {
           if (!node.tieBreak.length) fail("E-TYPE", "asofJoin tieBreak needs at least one column.");
           const boundKeys = rightOnly(() =>
@@ -1669,8 +1669,11 @@ class Binder {
               );
             }
           }
-          if (node.tieBreak.every((k) => k.expr.kind === "col" && k.dir === "asc" && k.nulls === "last")) {
-            tieBreakCols = node.tieBreak.map((k) => (k.expr as Extract<Node, { kind: "col" }>).name);
+          if (node.tieBreak.every((k) => k.expr.kind === "col")) {
+            tieBreakSpecs = node.tieBreak.map((k) => {
+              const name = (k.expr as Extract<Node, { kind: "col" }>).name;
+              return k.dir === "asc" && k.nulls === "last" ? name : { by: name, dir: k.dir, nulls: k.nulls };
+            });
           }
         }
         const validateMatch = node.validate
@@ -1715,12 +1718,12 @@ class Binder {
           direction: node.direction,
           allowExact: node.allowExact,
           ...(node.tolerance ? { tolerance: durationText(node.tolerance) } : {}),
-          tieBreak: node.tieBreak === "unique" ? "unique" : (tieBreakCols ?? "unique"),
+          tieBreak: node.tieBreak === "unique" ? "unique" : (tieBreakSpecs ?? "unique"),
           ...(validateMatch ? { validateMatch } : {}),
           ...(boundRecordedAt ? { recordedAt: boundRecordedAt } : {}),
           suffix: node.rightSuffix,
         });
-        const joined = node.tieBreak === "unique" || tieBreakCols ? builtAsof : after(frame, node, builtAsof.cols, [right]);
+        const joined = node.tieBreak === "unique" || tieBreakSpecs ? builtAsof : after(frame, node, builtAsof.cols, [right]);
         for (const key of node.on) {
           const [mine, theirs] = [frame.cols.find((col) => col.name === key)!.rt, right.cols.find((col) => col.name === key)!.rt];
           const meanwhile = joinKeys(mine, theirs);

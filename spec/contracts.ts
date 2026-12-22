@@ -579,14 +579,14 @@ export interface ColumnOrigin {
 // 3. Roles, laws and the ledger
 // ============================================================================
 
-export type Measure =
+export type Measure<Col extends string = string> =
   | {
       readonly kind: "additive";
       readonly unit?: string;
       readonly currency?: string;
-      readonly currencyColumn?: string;
-      readonly unitColumn?: string;
-      readonly qualifiedBy?: readonly string[];
+      readonly currencyColumn?: Col;
+      readonly unitColumn?: Col;
+      readonly qualifiedBy?: readonly Col[];
       readonly unitMultiplier?: number;
     }
   | {
@@ -595,24 +595,24 @@ export type Measure =
        * its `wavg` unless weighted by its denominator. What picks a value or counts them is not a roll-up (§8.1).
        */
       readonly kind: "ratio";
-      readonly numerator: string;
-      readonly denominator: string;
+      readonly numerator: Col;
+      readonly denominator: Col;
       /** For example 10 000 for basis points. */
       readonly scale?: number;
-      readonly currencyColumn?: string;
-      readonly unitColumn?: string;
-      readonly qualifiedBy?: readonly string[];
+      readonly currencyColumn?: Col;
+      readonly unitColumn?: Col;
+      readonly qualifiedBy?: readonly Col[];
       readonly unitMultiplier?: number;
     }
   | {
       /** A level, such as a balance. `first`, `last` and `mean` are allowed across time; `sum` is `E-ROLE`. */
       readonly kind: "snapshot";
-      readonly entityKey: readonly string[];
+      readonly entityKey: readonly Col[];
       readonly unit?: string;
       readonly currency?: string;
-      readonly currencyColumn?: string;
-      readonly unitColumn?: string;
-      readonly qualifiedBy?: readonly string[];
+      readonly currencyColumn?: Col;
+      readonly unitColumn?: Col;
+      readonly qualifiedBy?: readonly Col[];
       readonly unitMultiplier?: number;
     }
   | {
@@ -624,9 +624,9 @@ export type Measure =
       readonly reason?: string;
       readonly unit?: string;
       readonly currency?: string;
-      readonly currencyColumn?: string;
-      readonly unitColumn?: string;
-      readonly qualifiedBy?: readonly string[];
+      readonly currencyColumn?: Col;
+      readonly unitColumn?: Col;
+      readonly qualifiedBy?: readonly Col[];
       readonly unitMultiplier?: number;
     }
   | {
@@ -700,10 +700,26 @@ export interface Roles {
   readonly assumptions?: readonly string[];
 }
 
-/** Roles constrained to the columns of a known schema `S`, for `frame.withRoles`. */
-export interface ScopedRoles<Col extends string = string> extends Omit<Roles, "dimensions" | "identifiers"> {
+/** Roles constrained to the columns of a known schema `S`, for `frame.withRoles` and `ModelOverlay` (decision 0182). */
+export interface ScopedRoles<Col extends string = string> {
+  readonly entityKeys?: readonly Col[];
+  readonly eventTime?: Col;
+  readonly tieBreakSeq?: Col;
+  readonly validInterval?:
+    | readonly [start: Col, end: Col]
+    | { readonly column: Col; readonly step: Duration; readonly label: "left" | "right" };
+  readonly knownAt?: { readonly column: Col; readonly offset?: Duration; readonly collapsed?: true };
+  readonly recordedAt?: { readonly column: Col; readonly offset?: Duration; readonly collapsed?: true };
+  readonly assumedLag?: FixedDuration;
+  readonly measures?: readonly (readonly [column: Col, measure: Measure<Col>])[];
   readonly dimensions?: readonly (readonly [column: Col, dimension: Dimension])[];
   readonly identifiers?: readonly (readonly [column: Col, identifier: IdentifierRole])[];
+  readonly concordance?: boolean;
+  readonly lateness?: FixedDuration;
+  readonly appendOnly?: boolean;
+  readonly uniqueOrder?: boolean;
+  readonly uniqueKeys?: boolean;
+  readonly assumptions?: readonly string[];
 }
 
 /** Roles of a catalog table. Only `annotated` roles count as assumptions in `checkCausal`. */
@@ -1858,6 +1874,7 @@ export interface InvalidVal<Message extends string = string> {
 export type RowValue = Typed<"row" | "scalar", ValidType, boolean>;
 export type AggValue = Typed<"agg" | "scalar", ValidType, boolean>;
 export type BoolValue = Typed<"row" | "scalar", TBool | TAny, boolean>;
+export type BoolAggValue = Typed<"agg" | "scalar", TBool | TAny, boolean>;
 
 /** A column named by string, or any row expression. Names are checked at compile (`E-NAME`). */
 export type ColumnRef = string | RowValue;
@@ -1937,6 +1954,14 @@ type AnyPartNull<P extends readonly unknown[]> = P extends readonly [infer H, ..
   ? Or<H extends Typed<Kind, ValidType, infer HN> ? HN : false, AnyPartNull<T>>
   : false;
 
+/** Combines receiver kind with every `Typed` operand in a rest argument list (short-circuiting when receiver is already `"row"` or `"agg"`). */
+type CombinePartsKind<K extends Kind, P extends readonly unknown[]> =
+  K extends "scalar"
+    ? P extends readonly [infer H, ...infer T]
+      ? CombinePartsKind<H extends Typed<infer HK, ValidType, boolean> ? CombineKind<K, HK> : K, T>
+      : K
+    : K;
+
 /** Boolean conjunction preserving covariance over `boolean` unions. */
 type AndBool<A extends boolean, B extends boolean> = A extends false ? false : B extends false ? false : B;
 
@@ -1981,9 +2006,9 @@ export interface CoreOps<K extends Kind, T extends ValidType, N extends boolean>
   fillNull<K2 extends PeerKind<K>, N2 extends boolean>(value: Typed<K2, T, N2>): Val<CombineKind<K, K2>, T, N2>;
   /** First non-NULL value across this expression and fallbacks (`coalesce`). */
   coalesce<
-    const First extends Lit<T> | Typed<K, Peer<T>, boolean> | null,
-    const Rest extends readonly (Lit<T> | Typed<K, Peer<T>, boolean> | null)[],
-  >(first: First, ...rest: Rest): Val<K, T, AndBool<N, AllNull<readonly [First, ...Rest]>>>;
+    const First extends Lit<T> | Typed<PeerKind<K>, Peer<T>, boolean> | null,
+    const Rest extends readonly (Lit<T> | Typed<PeerKind<K>, Peer<T>, boolean> | null)[],
+  >(first: First, ...rest: Rest): Val<CombinePartsKind<K, readonly [First, ...Rest]>, T, AndBool<N, AllNull<readonly [First, ...Rest]>>>;
   /** Returns NULL when equal to `sentinel`, otherwise this value (`nullIf`; safe division: `num.div(den.nullIf(0))`). */
   nullIf(sentinel: Lit<T> | Placeholder<string>): Val<K, T, true>;
   nullIf<K2 extends PeerKind<K>>(sentinel: Typed<K2, Peer<T>, boolean>): Val<CombineKind<K, K2>, T, true>;
@@ -2038,14 +2063,14 @@ export interface OrderOps<K extends Kind, T extends ValidType, N extends boolean
   ): Val<CombineKind<CombineKind<K, K1>, K2>, T, Or<N, Or<N1, N2>>>;
   /** Maximum value across this expression and one or more peers (propagates NULL and float NaN). */
   greatest<
-    const First extends Lit<T> | Typed<K, OrderPeer<T>, boolean>,
-    const Rest extends readonly (Lit<T> | Typed<K, OrderPeer<T>, boolean>)[],
-  >(first: First, ...rest: Rest): Val<K, T, Or<N, AnyPartNull<readonly [First, ...Rest]>>>;
+    const First extends Lit<T> | Typed<PeerKind<K>, OrderPeer<T>, boolean>,
+    const Rest extends readonly (Lit<T> | Typed<PeerKind<K>, OrderPeer<T>, boolean>)[],
+  >(first: First, ...rest: Rest): Val<CombinePartsKind<K, readonly [First, ...Rest]>, T, Or<N, AnyPartNull<readonly [First, ...Rest]>>>;
   /** Minimum value across this expression and one or more peers (propagates NULL and float NaN). */
   least<
-    const First extends Lit<T> | Typed<K, OrderPeer<T>, boolean>,
-    const Rest extends readonly (Lit<T> | Typed<K, OrderPeer<T>, boolean>)[],
-  >(first: First, ...rest: Rest): Val<K, T, Or<N, AnyPartNull<readonly [First, ...Rest]>>>;
+    const First extends Lit<T> | Typed<PeerKind<K>, OrderPeer<T>, boolean>,
+    const Rest extends readonly (Lit<T> | Typed<PeerKind<K>, OrderPeer<T>, boolean>)[],
+  >(first: First, ...rest: Rest): Val<CombinePartsKind<K, readonly [First, ...Rest]>, T, Or<N, AnyPartNull<readonly [First, ...Rest]>>>;
 }
 
 export interface NumericOps<K extends Kind, T extends NumLike, N extends boolean> {
@@ -2548,7 +2573,7 @@ export interface ArrayAccessors<E extends ValidType, EN extends boolean, N exten
     /** Number of elements in the array. */
     len(): Expr<TInt<64, false>, N>;
     /** One-based, as on the server, and from the end below 0. NULL when out of range, 0 included. */
-    at(index: number | bigint | Expr<TInt | TAny, boolean>): Expr<E, true>;
+    at(index: number | bigint | Placeholder<string> | Expr<TInt | TAny, boolean>): Expr<E, true>;
     /** True when the array contains `value`. */
     contains(value: Lit<E>): Expr<TBool, N>;
     /** Maps each array element through a typed row callback. */
@@ -2572,7 +2597,10 @@ export interface ArrayAccessors<E extends ValidType, EN extends boolean, N exten
     /** Reverses element order (`arrayReverse`). */
     reverse(): Expr<TArray<E, EN>, N>;
     /** 1-based slice (negative `offset` counts from the end; optional `length`; `arraySlice`). */
-    slice(offset: number | bigint | Expr<TInt | TAny, boolean>, length?: number | bigint | Expr<TInt | TAny, boolean>): Expr<TArray<E, EN>, N>;
+    slice(
+      offset: number | bigint | Placeholder<string> | Expr<TInt | TAny, boolean>,
+      length?: number | bigint | Placeholder<string> | Expr<TInt | TAny, boolean>,
+    ): Expr<TArray<E, EN>, N>;
     /** 1-based index of the first element matching `value`, or `0` when absent (`indexOf`). */
     indexOf(value: Lit<E> | Placeholder<string> | Typed<"row", Peer<E>, boolean>): Expr<TInt<64, false>, N>;
     /** Minimum non-NULL, non-NaN element (`NULL` on empty or all-NULL arrays; S3, S4). */
@@ -2820,21 +2848,25 @@ export declare function coalesce<
   T extends ValidType,
   N1 extends boolean,
   const Rest extends readonly [
-    Lit<NoInfer<T>> | Typed<K, Peer<NoInfer<T>>, boolean> | null,
-    ...(Lit<NoInfer<T>> | Typed<K, Peer<NoInfer<T>>, boolean> | null)[],
+    Lit<NoInfer<T>> | Typed<PeerKind<K>, Peer<NoInfer<T>>, boolean> | null,
+    ...(Lit<NoInfer<T>> | Typed<PeerKind<K>, Peer<NoInfer<T>>, boolean> | null)[],
   ],
->(first: Typed<K, T, N1>, ...rest: Rest): Val<K, T, AndBool<N1, AllNull<Rest>>>;
-export declare function coalesce<K extends Kind, T extends ValidType>(
+>(first: Typed<K, T, N1>, ...rest: Rest): Val<CombinePartsKind<K, Rest>, T, AndBool<N1, AllNull<Rest>>>;
+export declare function coalesce<
+  K extends Kind,
+  T extends ValidType,
+  const Rest extends readonly (Lit<NoInfer<T>> | Typed<PeerKind<K>, Peer<NoInfer<T>>, boolean> | null)[],
+>(
   first: Lit<NoInfer<T>>,
   second: Typed<K, T, boolean>,
-  ...rest: readonly (Lit<NoInfer<T>> | Typed<K, Peer<NoInfer<T>>, boolean> | null)[]
-): Val<K, T, false>;
+  ...rest: Rest
+): Val<CombinePartsKind<K, Rest>, T, false>;
 export declare function coalesce<
   K extends Kind,
   T extends ValidType,
   N2 extends boolean,
-  const Rest extends readonly (Lit<NoInfer<T>> | Typed<K, Peer<NoInfer<T>>, boolean> | null)[],
->(first: Lit<NoInfer<T>> | null, second: Typed<K, T, N2>, ...rest: Rest): Val<K, T, AndBool<N2, AllNull<Rest>>>;
+  const Rest extends readonly (Lit<NoInfer<T>> | Typed<PeerKind<K>, Peer<NoInfer<T>>, boolean> | null)[],
+>(first: Lit<NoInfer<T>> | null, second: Typed<K, T, N2>, ...rest: Rest): Val<CombinePartsKind<K, Rest>, T, AndBool<N2, AllNull<Rest>>>;
 
 type IsSingleCol<S extends Schema> =
   [keyof S & string] extends [never]
@@ -2859,16 +2891,16 @@ export declare function greatest<
   T extends OrderableType,
   N1 extends boolean,
   const Rest extends readonly [
-    Lit<NoInfer<T>> | Typed<K, OrderPeer<NoInfer<T>>, boolean>,
-    ...(Lit<NoInfer<T>> | Typed<K, OrderPeer<NoInfer<T>>, boolean>)[],
+    Lit<NoInfer<T>> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>,
+    ...(Lit<NoInfer<T>> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>)[],
   ],
->(first: Typed<K, T, N1>, ...rest: Rest): Val<K, T, Or<N1, AnyPartNull<Rest>>>;
+>(first: Typed<K, T, N1>, ...rest: Rest): Val<CombinePartsKind<K, Rest>, T, Or<N1, AnyPartNull<Rest>>>;
 export declare function greatest<
   K extends Kind,
   T extends OrderableType,
   N2 extends boolean,
-  const Rest extends readonly (Lit<NoInfer<T>> | Typed<K, OrderPeer<NoInfer<T>>, boolean>)[],
->(first: Lit<NoInfer<T>>, second: Typed<K, T, N2>, ...rest: Rest): Val<K, T, Or<N2, AnyPartNull<Rest>>>;
+  const Rest extends readonly (Lit<NoInfer<T>> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>)[],
+>(first: Lit<NoInfer<T>>, second: Typed<K, T, N2>, ...rest: Rest): Val<CombinePartsKind<K, Rest>, T, Or<N2, AnyPartNull<Rest>>>;
 
 /** Minimum value across two or more ordered expressions or literals; propagates NULL and float NaN. */
 export declare function least<
@@ -2876,16 +2908,16 @@ export declare function least<
   T extends OrderableType,
   N1 extends boolean,
   const Rest extends readonly [
-    Lit<NoInfer<T>> | Typed<K, OrderPeer<NoInfer<T>>, boolean>,
-    ...(Lit<NoInfer<T>> | Typed<K, OrderPeer<NoInfer<T>>, boolean>)[],
+    Lit<NoInfer<T>> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>,
+    ...(Lit<NoInfer<T>> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>)[],
   ],
->(first: Typed<K, T, N1>, ...rest: Rest): Val<K, T, Or<N1, AnyPartNull<Rest>>>;
+>(first: Typed<K, T, N1>, ...rest: Rest): Val<CombinePartsKind<K, Rest>, T, Or<N1, AnyPartNull<Rest>>>;
 export declare function least<
   K extends Kind,
   T extends OrderableType,
   N2 extends boolean,
-  const Rest extends readonly (Lit<NoInfer<T>> | Typed<K, OrderPeer<NoInfer<T>>, boolean>)[],
->(first: Lit<NoInfer<T>>, second: Typed<K, T, N2>, ...rest: Rest): Val<K, T, Or<N2, AnyPartNull<Rest>>>;
+  const Rest extends readonly (Lit<NoInfer<T>> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>)[],
+>(first: Lit<NoInfer<T>>, second: Typed<K, T, N2>, ...rest: Rest): Val<CombinePartsKind<K, Rest>, T, Or<N2, AnyPartNull<Rest>>>;
 
 /** Ascending sort key for `sortBy` and `orderBy`: `asc("col")`, `asc(r.x, { nulls: "first" })` (§5.2, decision 0080). */
 export declare function asc<const K extends ColumnRef>(by: K, options?: SortKeyOptions): SortKeySpec<K>;
@@ -2923,42 +2955,109 @@ export declare function ago(back: FixedDurationInput): Expr<TTime, false>;
 /** The relative current instant ("now", zero offset). Stays relative in permalinks and sealed queries (§11.3, decision 0107). */
 export declare function now(): Expr<TTime, false>;
 
-/** `if / else if / else` over expressions or homogeneous bare JavaScript literals (decision 0118). */
-export declare function when(
+type WhenLitNull<O> = null extends O ? true : undefined extends O ? true : false;
+type WhenValNull<V> =
+  V extends null | undefined ? true
+  : V extends Typed<Kind, ValidType, infer N> ? N
+  : false;
+
+/** `if / else if / else` over row or aggregate expressions or homogeneous bare JavaScript literals (decisions 0118, 0182). */
+export declare function when<O extends string | null | undefined = undefined>(
   branches: readonly (readonly [condition: BoolValue, value: string])[],
-  otherwise?: string | null,
-): Expr<TStr, boolean>;
-export declare function when(
+  otherwise?: O,
+): Expr<TStr, WhenLitNull<O>>;
+export declare function when<O extends boolean | null | undefined = undefined>(
   branches: readonly (readonly [condition: BoolValue, value: boolean])[],
-  otherwise?: boolean | null,
-): Expr<TBool, boolean>;
-export declare function when(
+  otherwise?: O,
+): Expr<TBool, WhenLitNull<O>>;
+export declare function when<O extends bigint | null | undefined = undefined>(
   branches: readonly (readonly [condition: BoolValue, value: bigint])[],
-  otherwise?: bigint | null,
-): Expr<TInt<64, true>, boolean>;
-export declare function when(
+  otherwise?: O,
+): Expr<TInt<64, true>, WhenLitNull<O>>;
+export declare function when<O extends number | null | undefined = undefined>(
   branches: readonly (readonly [condition: BoolValue, value: number])[],
-  otherwise?: number | null,
-): Expr<TFloat, boolean>;
-export declare function when(
+  otherwise?: O,
+): Expr<TFloat, WhenLitNull<O>>;
+export declare function when<O extends Date | null | undefined = undefined>(
   branches: readonly (readonly [condition: BoolValue, value: Date])[],
-  otherwise?: Date | null,
-): Expr<TTime, boolean>;
-export declare function when<T extends ValidType>(
+  otherwise?: O,
+): Expr<TTime, WhenLitNull<O>>;
+export declare function when<
+  T extends ValidType,
+  NO extends boolean,
+  N1 extends boolean = false,
+>(
+  branches: readonly (readonly [condition: BoolValue, value: Typed<"row" | "scalar", T, N1> | Lit<NoInfer<T>>])[],
+  otherwise: Typed<"row" | "scalar", T, NO>,
+): Expr<T, true extends N1 | NO ? true : false>;
+export declare function when<
+  T extends ValidType,
+  N1 extends boolean,
+  N2 extends boolean = false,
+  O extends Typed<"row" | "scalar", NoInfer<T>, boolean> | Lit<NoInfer<T>> | null | undefined = undefined,
+>(
   branches: readonly [
-    readonly [condition: BoolValue, value: Typed<"row", T, boolean>],
-    ...(readonly [condition: BoolValue, value: Typed<"row", T, boolean> | Lit<NoInfer<T>>])[],
+    readonly [condition: BoolValue, value: Typed<"row" | "scalar", T, N1>],
+    ...(readonly [condition: BoolValue, value: Typed<"row" | "scalar", NoInfer<T>, N2> | Lit<NoInfer<T>>])[],
   ],
-  otherwise?: Typed<"row", T, boolean> | Lit<NoInfer<T>> | null,
-): Expr<T, boolean>;
-export declare function when<T extends ValidType>(
-  branches: readonly (readonly [condition: BoolValue, value: Typed<"row", T, boolean>])[],
-  otherwise?: Typed<"row", T, boolean> | Lit<NoInfer<T>> | null,
-): Expr<T, boolean>;
-export declare function when<T extends ValidType>(
-  branches: readonly (readonly [condition: BoolValue, value: Typed<"row", T, boolean> | Lit<NoInfer<T>>])[],
-  otherwise: Typed<"row", T, boolean>,
-): Expr<T, boolean>;
+  otherwise?: O,
+): Expr<T, true extends N1 | N2 | WhenValNull<O> ? true : false>;
+export declare function when<
+  T extends ValidType,
+  N extends boolean,
+  O extends Typed<"row" | "scalar", NoInfer<T>, boolean> | Lit<NoInfer<T>> | null | undefined = undefined,
+>(
+  branches: readonly (readonly [condition: BoolValue, value: Typed<"row" | "scalar", T, N>])[],
+  otherwise?: O,
+): Expr<T, true extends N | WhenValNull<O> ? true : false>;
+export declare function when<O extends string | null | undefined = undefined>(
+  branches: readonly (readonly [condition: BoolAggValue, value: string])[],
+  otherwise?: O,
+): Agg<TStr, WhenLitNull<O>>;
+export declare function when<O extends boolean | null | undefined = undefined>(
+  branches: readonly (readonly [condition: BoolAggValue, value: boolean])[],
+  otherwise?: O,
+): Agg<TBool, WhenLitNull<O>>;
+export declare function when<O extends bigint | null | undefined = undefined>(
+  branches: readonly (readonly [condition: BoolAggValue, value: bigint])[],
+  otherwise?: O,
+): Agg<TInt<64, true>, WhenLitNull<O>>;
+export declare function when<O extends number | null | undefined = undefined>(
+  branches: readonly (readonly [condition: BoolAggValue, value: number])[],
+  otherwise?: O,
+): Agg<TFloat, WhenLitNull<O>>;
+export declare function when<O extends Date | null | undefined = undefined>(
+  branches: readonly (readonly [condition: BoolAggValue, value: Date])[],
+  otherwise?: O,
+): Agg<TTime, WhenLitNull<O>>;
+export declare function when<
+  T extends ValidType,
+  NO extends boolean,
+  N1 extends boolean = false,
+>(
+  branches: readonly (readonly [condition: BoolAggValue, value: Typed<"agg" | "scalar", T, N1> | Lit<NoInfer<T>>])[],
+  otherwise: Typed<"agg" | "scalar", T, NO>,
+): Agg<T, true extends N1 | NO ? true : false>;
+export declare function when<
+  T extends ValidType,
+  N1 extends boolean,
+  N2 extends boolean = false,
+  O extends Typed<"agg" | "scalar", NoInfer<T>, boolean> | Lit<NoInfer<T>> | null | undefined = undefined,
+>(
+  branches: readonly [
+    readonly [condition: BoolAggValue, value: Typed<"agg" | "scalar", T, N1>],
+    ...(readonly [condition: BoolAggValue, value: Typed<"agg" | "scalar", NoInfer<T>, N2> | Lit<NoInfer<T>>])[],
+  ],
+  otherwise?: O,
+): Agg<T, true extends N1 | N2 | WhenValNull<O> ? true : false>;
+export declare function when<
+  T extends ValidType,
+  N extends boolean,
+  O extends Typed<"agg" | "scalar", NoInfer<T>, boolean> | Lit<NoInfer<T>> | null | undefined = undefined,
+>(
+  branches: readonly (readonly [condition: BoolAggValue, value: Typed<"agg" | "scalar", T, N>])[],
+  otherwise?: O,
+): Agg<T, true extends N | WhenValNull<O> ? true : false>;
 
 /** Value accepted as a dictionary lookup key or default expression (O-20, decision 0111). */
 export type DictKeyInput = RowValue | number | bigint | string | boolean | Date | Placeholder<string, boolean>;
@@ -3353,6 +3452,9 @@ export interface JoinOptions<
 
 export type MatchStatus = TEnum<"valid" | "invalid" | "unmatched">;
 
+/** One right-side column name or explicit sort-key spec (`asc("col")`, `desc("col")`, `{ by, dir, nulls, collate }`) for `asofJoin.tieBreak` (decision 0182). */
+export type AsofTieBreakKey<R extends Schema> = (keyof R & string) | SortKeySpec<keyof R & string>;
+
 export interface AsofOptions<
   L extends Schema,
   R extends Schema,
@@ -3372,7 +3474,7 @@ export interface AsofOptions<
   /** Applied after the latest right row is chosen, and pushed into the right scan. */
   readonly tolerance?: FixedDurationInput;
   /** Orders right rows sharing keys and time. Required: pass "unique" to assert there are none. */
-  readonly tieBreak: (keyof R & string) | readonly (keyof R & string)[] | "unique";
+  readonly tieBreak: AsofTieBreakKey<R> | readonly AsofTieBreakKey<R>[] | "unique";
   /** Adds a status column. A matched row that fails `valid` keeps its right-side values for audit. */
   readonly validateMatch?: {
     readonly valid: (right: RowOf<R>) => BoolValue;
@@ -3422,14 +3524,14 @@ export type UnionByName<A extends Schema, B extends Schema, AllowMissing extends
   }
 >;
 
-type UnionByNameMany<S extends Schema, Others extends readonly Frame<any>[]> =
+type UnionByNameMany<S extends Schema, Others extends readonly Frame<any>[], AllowMissing extends boolean = true> =
   Others extends readonly [Frame<infer Head>, ...infer Tail extends readonly Frame<any>[]]
-    ? UnionByNameMany<UnionByName<S, Head extends Schema ? Head : Schema, true>, Tail>
+    ? UnionByNameMany<UnionByName<S, Head extends Schema ? Head : Schema, AllowMissing>, Tail, AllowMissing>
     : S;
 
-type LocalUnionByNameMany<S extends Schema, Others extends readonly (LocalFrame<any> | Table<any>)[]> =
+type LocalUnionByNameMany<S extends Schema, Others extends readonly (LocalFrame<any> | Table<any>)[], AllowMissing extends boolean = true> =
   Others extends readonly [LocalFrame<infer Head> | Table<infer Head>, ...infer Tail extends readonly (LocalFrame<any> | Table<any>)[]]
-    ? LocalUnionByNameMany<UnionByName<S, Head extends Schema ? Head : Schema, true>, Tail>
+    ? LocalUnionByNameMany<UnionByName<S, Head extends Schema ? Head : Schema, AllowMissing>, Tail, AllowMissing>
     : S;
 
 export type Joined<
@@ -3474,7 +3576,7 @@ export interface ResampleOptions<
   Fill extends ResampleFill = ResampleFill,
 > {
   readonly on: On;
-  readonly by?: readonly K[];
+  readonly by?: K | readonly K[];
   readonly tz?: string;
   /** Default "left" at every grain (S16). */
   readonly label?: "left" | "right";
@@ -3961,9 +4063,15 @@ export interface Frame<S extends Schema = DynamicSchema> {
     other: Frame<S2>,
     options?: UnionByNameOptions<AllowMissing>,
   ): Frame<UnionByName<S, S2, AllowMissing>>;
+  unionByName<
+    const Others extends readonly [Frame<any>, Frame<any>, ...Frame<any>[]],
+    const AllowMissing extends boolean = true,
+  >(
+    ...args: readonly [...Others, UnionByNameOptions<AllowMissing>]
+  ): Frame<UnionByNameMany<S, Others, AllowMissing>>;
   unionByName<const Others extends readonly [Frame<any>, Frame<any>, ...Frame<any>[]]>(
     ...others: Others
-  ): Frame<UnionByNameMany<S, Others>>;
+  ): Frame<UnionByNameMany<S, Others, true>>;
   /** Deduplicate rows keeping one whole row per key group (`LIMIT 1 BY`, S10, decision 0178). */
   dedup<const K extends keyof S & string>(keys: K | readonly K[]): Frame<S>;
   /** One row per key: the last by `orderBy`, with every column taken from that row (S10). */
@@ -6046,9 +6154,15 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
     other: LocalFrame<S2> | Table<S2>,
     options?: UnionByNameOptions<AllowMissing>,
   ): LocalFrame<UnionByName<S, S2, AllowMissing>>;
+  unionByName<
+    const Others extends readonly [LocalFrame<any> | Table<any>, LocalFrame<any> | Table<any>, ...(LocalFrame<any> | Table<any>)[]],
+    const AllowMissing extends boolean = true,
+  >(
+    ...args: readonly [...Others, UnionByNameOptions<AllowMissing>]
+  ): LocalFrame<LocalUnionByNameMany<S, Others, AllowMissing>>;
   unionByName<const Others extends readonly [LocalFrame<any> | Table<any>, LocalFrame<any> | Table<any>, ...(LocalFrame<any> | Table<any>)[]]>(
     ...others: Others
-  ): LocalFrame<LocalUnionByNameMany<S, Others>>;
+  ): LocalFrame<LocalUnionByNameMany<S, Others, true>>;
   /** Deduplicate rows keeping one whole row per key group (`LIMIT 1 BY`, S10, decision 0178). */
   dedup<const K extends keyof S & string>(keys: K | readonly K[]): LocalFrame<S>;
   latestBy<const K extends keyof S & string>(options: { readonly key: K | readonly K[]; readonly orderBy: OrderSpec }): LocalFrame<S>;
@@ -6086,6 +6200,7 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   toArrow(options?: LocalFrameOptions): Uint8Array;
 }
 export declare function toLocal<S extends Schema>(table: Table<S>, options?: LocalFrameOptions): LocalFrame<S>;
+export declare function toLocal(table: AnyTable, options?: LocalFrameOptions): LocalFrame<DynamicSchema>;
 
 /**
  * Canonical source (§3.2, §5.4; exported from `chdf`, decisions 0060, 0066,
@@ -6543,12 +6658,20 @@ export declare function createModel<
   Sem extends SemanticCatalogTypes = SemanticCatalogTypes,
 >(source: M, overlay?: ModelOverlay<NoInfer<CatalogOfFrames<M>>>): SemanticModel<CatalogOfFrames<M>, Sem>;
 
-/** Declarative summary (§4.3; exported from `chdf`, decisions 0082, 0097, 0137): expand a declarative summary directly or as a pipeable pack function. */
+/** Declarative summary (§4.3; exported from `chdf`, decisions 0082, 0097, 0137, 0182): expand a declarative summary directly or as a pipeable pack function. */
 export declare function summarize<S extends Schema, const Spec extends SummarizeSpec<S>>(frame: Frame<S>, spec: Spec): Frame<SummarizedSchema<S, Spec>>;
+export declare function summarize<S extends Schema, M extends string, D extends string, const Spec extends SummarizeSpec<S, M, D>>(
+  table: SemanticTable<S, M, D>,
+  spec: Spec,
+): Frame<SummarizedSchema<S, Spec>>;
 export declare function summarize<S extends Schema>(spec: SummarizeSpec<S>): (frame: Frame<S>) => Frame<Schema>;
 
-/** Role-driven roll-up (§4.3, §8.1; exported from `chdf`, decisions 0082, 0097): role-driven safe roll-up directly or as a pipeable pack function. */
+/** Role-driven roll-up (§4.3, §8.1; exported from `chdf`, decisions 0082, 0097, 0182): role-driven safe roll-up directly or as a pipeable pack function. */
 export declare function rollup<S extends Schema>(frame: Frame<S>, spec?: RollupSpec<S>): Frame<Schema>;
+export declare function rollup<S extends Schema, M extends string = string, D extends string = string>(
+  table: SemanticTable<S, M, D>,
+  spec?: RollupSpec<S>,
+): Frame<Schema>;
 export declare function rollup<S extends Schema>(spec?: RollupSpec<S>): (frame: Frame<S>) => Frame<Schema>;
 
 /** Validated analytical request (§4.3, L8, L11; exported from `chdf`, decisions 0082, 0097): validate an untrusted JSON analytical request against a model. */

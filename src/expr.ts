@@ -226,6 +226,9 @@ export function resolveDeferred<T>(value: T, scope: FormulaScope): T {
   return (bind ? bind(scope) : value) as unknown as T;
 }
 
+const mergedGrain = (self: Ex, ...others: readonly unknown[]): Grain =>
+  self.grain === "agg" || others.some((o) => o instanceof Ex && o.grain === "agg") ? "agg" : "row";
+
 /** Refuse a sentinel deferred expression that has not been bound to a frame (S23). */
 export function checkBound(ex: Ex): Ex {
   if (UNBOUND.has(ex)) {
@@ -683,12 +686,30 @@ export class Ex {
   }
 
   // ---- comparisons -----------------------------------------------------------
-  eq(other: unknown): Ex { return this.#compare("EQ", other); }
-  ne(other: unknown): Ex { return this.#compare("NEQ", other); }
-  lt(other: unknown): Ex { return this.#ordered("LT", other); }
-  le(other: unknown): Ex { return this.#ordered("LTE", other); }
-  gt(other: unknown): Ex { return this.#ordered("GT", other); }
-  ge(other: unknown): Ex { return this.#ordered("GTE", other); }
+  eq(other: unknown): Ex {
+    if (isDeferred(this) || isDeferred(other)) return defer((s) => resolveDeferred(this, s).eq(resolveDeferred(other, s)), mergedGrain(this, other), BOOL);
+    return this.#compare("EQ", other);
+  }
+  ne(other: unknown): Ex {
+    if (isDeferred(this) || isDeferred(other)) return defer((s) => resolveDeferred(this, s).ne(resolveDeferred(other, s)), mergedGrain(this, other), BOOL);
+    return this.#compare("NEQ", other);
+  }
+  lt(other: unknown): Ex {
+    if (isDeferred(this) || isDeferred(other)) return defer((s) => resolveDeferred(this, s).lt(resolveDeferred(other, s)), mergedGrain(this, other), BOOL);
+    return this.#ordered("LT", other);
+  }
+  le(other: unknown): Ex {
+    if (isDeferred(this) || isDeferred(other)) return defer((s) => resolveDeferred(this, s).le(resolveDeferred(other, s)), mergedGrain(this, other), BOOL);
+    return this.#ordered("LTE", other);
+  }
+  gt(other: unknown): Ex {
+    if (isDeferred(this) || isDeferred(other)) return defer((s) => resolveDeferred(this, s).gt(resolveDeferred(other, s)), mergedGrain(this, other), BOOL);
+    return this.#ordered("GT", other);
+  }
+  ge(other: unknown): Ex {
+    if (isDeferred(this) || isDeferred(other)) return defer((s) => resolveDeferred(this, s).ge(resolveDeferred(other, s)), mergedGrain(this, other), BOOL);
+    return this.#ordered("GTE", other);
+  }
   greatest(...others: readonly unknown[]): Ex { return multiBuiltin("greatest", [this, ...others]); }
   least(...others: readonly unknown[]): Ex { return multiBuiltin("least", [this, ...others]); }
 
@@ -706,7 +727,7 @@ export class Ex {
         ? opts["maxExclusive"]
         : fail("E-TYPE", "between() maxExclusive must be a boolean.");
     if (isDeferred(this) || isDeferred(low) || isDeferred(high)) {
-      return defer((s) => resolveDeferred(this, s).between(resolveDeferred(low, s), resolveDeferred(high, s), options), this.grain, BOOL);
+      return defer((s) => resolveDeferred(this, s).between(resolveDeferred(low, s), resolveDeferred(high, s), options), mergedGrain(this, low, high), BOOL);
     }
     return (minEx ? this.gt(low) : this.ge(low)).and(maxEx ? this.lt(high) : this.le(high));
   }
@@ -714,7 +735,7 @@ export class Ex {
   /** Clamps values into `[lo, hi]`, propagating NULL and float NaN, and rejecting inverted literal bounds. */
   clamp(lo: unknown, hi: unknown): Ex {
     if (isDeferred(this) || isDeferred(lo) || isDeferred(hi)) {
-      return defer((s) => resolveDeferred(this, s).clamp(resolveDeferred(lo, s), resolveDeferred(hi, s)), this.grain, this.rt);
+      return defer((s) => resolveDeferred(this, s).clamp(resolveDeferred(lo, s), resolveDeferred(hi, s)), mergedGrain(this, lo, hi), this.rt);
     }
     checkBound(this);
     if (this.rt === UNKNOWN) {
@@ -761,6 +782,9 @@ export class Ex {
 
   /** Half-open: from <= t < to. Two criteria joined by `and` (S15, S26). */
   inRange(from: unknown, to: unknown): Ex {
+    if (isDeferred(this) || isDeferred(from) || isDeferred(to)) {
+      return defer((s) => resolveDeferred(this, s).inRange(resolveDeferred(from, s), resolveDeferred(to, s)), this.grain, BOOL);
+    }
     if (this.rt.kind !== "time" && this.rt.kind !== "date" && this.rt.kind !== "any") fail("E-TYPE", `inRange() requires a date or time column, not ${this.rt.text}.`);
     const bound = (v: unknown): unknown =>
       this.rt.kind === "any" && (typeof v === "string" || v instanceof Date) ? new Ex(lit(v, INSTANT), "row", INSTANT) : v;
@@ -769,6 +793,7 @@ export class Ex {
 
   /** The `or` of `eq` over the list: the empty list holds nothing, NULL included, and a zero in it is both zeros (S27). A single-column frame emits a semi-subquery over its non-NULL values (decision 0177). */
   isIn(values: unknown): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).isIn(values), this.grain, BOOL);
     if (values instanceof Placeholder) {
       const node: Node = freeze({ kind: "param", name: values.name, many: true, ...(values.required ? {} : { optional: true }) });
       return this.#derive(freeze({ kind: "in", arg: this.node, values: freeze([node]) }), nullable(BOOL, this.rt.nullable));
@@ -813,11 +838,20 @@ export class Ex {
   }
 
   /** Tests NULL only. NaN is a value (S3). */
-  isNull(): Ex { return this.#derive(freeze({ kind: "unary", op: "IS_NULL", arg: this.node }), BOOL); }
-  notNull(): Ex { return this.isNull().not(); }
+  isNull(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).isNull(), this.grain, BOOL);
+    return this.#derive(freeze({ kind: "unary", op: "IS_NULL", arg: this.node }), BOOL);
+  }
+  notNull(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).notNull(), this.grain, BOOL);
+    return this.isNull().not();
+  }
 
   /** The value where this is NULL: a `case` on `IS_NULL`, since a plan holds core nodes only (spec §3.1 rule 7). */
   fillNull(value: unknown): Ex {
+    if (isDeferred(this) || isDeferred(value)) {
+      return defer((s) => resolveDeferred(this, s).fillNull(resolveDeferred(value, s)), mergedGrain(this, value), this.rt);
+    }
     const rhs = this.#operand(value);
     if (rhs.rt.text !== this.rt.text) fail("E-TYPE", `fillNull() requires a replacement of type ${name(this.rt)}, not ${name(rhs.rt)}.`);
     const isNull: Node = freeze({ kind: "unary", op: "IS_NULL", arg: this.node });
@@ -829,7 +863,7 @@ export class Ex {
   /** Returns NULL when equal to `sentinel`, otherwise this value (`nullIf`; safe division: `num.div(den.nullIf(0))`). */
   nullIf(sentinel: unknown): Ex {
     if (isDeferred(this) || isDeferred(sentinel)) {
-      return defer((s) => resolveDeferred(this, s).nullIf(resolveDeferred(sentinel, s)), this.grain, nullable(this.rt, true));
+      return defer((s) => resolveDeferred(this, s).nullIf(resolveDeferred(sentinel, s)), mergedGrain(this, sentinel), nullable(this.rt, true));
     }
     checkBound(this);
     if (this.rt === UNKNOWN) {
@@ -871,7 +905,7 @@ export class Ex {
       const frozen = freeze(entries.map(([k, v]) => freeze([k, v] as const)));
       return defer(
         (s) => resolveDeferred(this, s).mapValues(Object.fromEntries(frozen.map(([k, v]) => [k, resolveDeferred(v, s)])), resolveDeferred(fallback, s)),
-        this.grain,
+        mergedGrain(this, fallback, ...entries.map(([, v]) => v)),
         ANY,
       );
     }
@@ -903,6 +937,7 @@ export class Ex {
   /** Converts on the server. */
   cast(to: unknown): Ex {
     const type = typeSpec(to, "cast");
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).cast(to), this.grain, nullable(type.rt, this.rt.nullable || type.rt.nullable));
     return this.#derive(freeze({ kind: "cast", arg: this.node, to: type.text }), nullable(type.rt, this.rt.nullable || type.rt.nullable));
   }
 
@@ -917,11 +952,11 @@ export class Ex {
 
   // ---- booleans --------------------------------------------------------------
   and(other: unknown): Ex {
-    if (isDeferred(this) || isDeferred(other)) return defer((scope) => resolveDeferred(this, scope).and(resolveDeferred(other, scope)), this.grain, BOOL);
+    if (isDeferred(this) || isDeferred(other)) return defer((scope) => resolveDeferred(this, scope).and(resolveDeferred(other, scope)), mergedGrain(this, other), BOOL);
     return this.#logic("AND", other);
   }
   or(other: unknown): Ex {
-    if (isDeferred(this) || isDeferred(other)) return defer((scope) => resolveDeferred(this, scope).or(resolveDeferred(other, scope)), this.grain, BOOL);
+    if (isDeferred(this) || isDeferred(other)) return defer((scope) => resolveDeferred(this, scope).or(resolveDeferred(other, scope)), mergedGrain(this, other), BOOL);
     return this.#logic("OR", other);
   }
   not(): Ex {
@@ -931,9 +966,18 @@ export class Ex {
   }
 
   // ---- arithmetic ------------------------------------------------------------
-  add(other: unknown): Ex { return this.#arith("ADD", other); }
-  sub(other: unknown): Ex { return this.#arith("SUB", other); }
-  mul(other: unknown): Ex { return this.#arith("MUL", other); }
+  add(other: unknown): Ex {
+    if (isDeferred(this) || isDeferred(other)) return defer((s) => resolveDeferred(this, s).add(resolveDeferred(other, s)), mergedGrain(this, other), ANY);
+    return this.#arith("ADD", other);
+  }
+  sub(other: unknown): Ex {
+    if (isDeferred(this) || isDeferred(other)) return defer((s) => resolveDeferred(this, s).sub(resolveDeferred(other, s)), mergedGrain(this, other), ANY);
+    return this.#arith("SUB", other);
+  }
+  mul(other: unknown): Ex {
+    if (isDeferred(this) || isDeferred(other)) return defer((s) => resolveDeferred(this, s).mul(resolveDeferred(other, s)), mergedGrain(this, other), ANY);
+    return this.#arith("MUL", other);
+  }
 
   /**
    * True division: `Float64`, whatever the session says about integer division (S14). With a decimal on either side and no float
@@ -941,6 +985,7 @@ export class Ex {
    * states the scale and the rounding.
    */
   div(other: unknown): Ex {
+    if (isDeferred(this) || isDeferred(other)) return defer((s) => resolveDeferred(this, s).div(resolveDeferred(other, s)), mergedGrain(this, other), ANY);
     const rhs = this.#operand(other);
     const rt = quotientType(this.rt, rhs.rt);
     const outGrain: Grain = this.grain === "agg" || rhs.grain === "agg" ? "agg" : "row";
@@ -951,6 +996,7 @@ export class Ex {
   /** `Float64`. A JavaScript number is a `Float64` exponent. */
   pow(exponent: unknown): Ex {
     if (exponent === undefined) fail("E-TYPE", "pow() requires an exponent (a number or expression).");
+    if (isDeferred(this) || isDeferred(exponent)) return defer((s) => resolveDeferred(this, s).pow(resolveDeferred(exponent, s)), mergedGrain(this, exponent), FLOAT);
     const rhs = typeof exponent === "number" ? new Ex(lit(exponent, FLOAT), this.grain, FLOAT, false) : this.#operand(exponent);
     const outGrain: Grain = this.grain === "agg" || rhs.grain === "agg" ? "agg" : "row";
     return this.#derive(freeze({ kind: "bin", op: "POW", lhs: this.node, rhs: rhs.node }), powerType(this.rt, rhs.rt), outGrain);
@@ -960,16 +1006,25 @@ export class Ex {
    * (S14). The dividend's type, and an integer takes a divisor of its own type (decisions/0037).
    */
   floordiv(other: unknown): Ex {
+    if (isDeferred(this) || isDeferred(other)) return defer((s) => resolveDeferred(this, s).floordiv(resolveDeferred(other, s)), mergedGrain(this, other), ANY);
     return this.#division("INT_DIV_OR_NULL", "floordiv", other);
   }
   /** What `floordiv` leaves: `a − b · floordiv(a, b)`, with the sign of the divisor. The dividend's type (S14). */
   mod(other: unknown): Ex {
+    if (isDeferred(this) || isDeferred(other)) return defer((s) => resolveDeferred(this, s).mod(resolveDeferred(other, s)), mergedGrain(this, other), ANY);
     return this.#division("MOD_OR_NULL", "mod", other);
   }
-  neg(): Ex { return this.#derive(freeze({ kind: "unary", op: "NEG", arg: this.node }), negatedType(this.rt)); }
-  abs(): Ex { return this.#derive(freeze({ kind: "unary", op: "ABS", arg: this.node }), absoluteType(this.rt)); }
+  neg(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).neg(), this.grain, ANY);
+    return this.#derive(freeze({ kind: "unary", op: "NEG", arg: this.node }), negatedType(this.rt));
+  }
+  abs(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).abs(), this.grain, ANY);
+    return this.#derive(freeze({ kind: "unary", op: "ABS", arg: this.node }), absoluteType(this.rt));
+  }
   /** The next wider type, for arithmetic that could wrap (S14). A conversion, so it needs to know the type (§6.2). */
   widen(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).widen(), this.grain, ANY);
     const rt = widenedType(this.rt);
     if (rt.kind === "any") fail("E-TYPE", "widen() requires a known numeric type.");
     return this.#derive(freeze({ kind: "cast", arg: this.node, to: rt.text }), rt);
@@ -980,7 +1035,6 @@ export class Ex {
    * Preserves numeric type, nullability, and grain (`row` or `agg`).
    */
   round(decimals?: unknown): Ex {
-    if (this.rt.kind !== "any" && !isNumeric(this.rt)) fail("E-TYPE", `round() requires a numeric expression, not ${name(this.rt)}.`);
     let d = 0;
     if (decimals !== undefined) {
       if (typeof decimals !== "number" || !Number.isInteger(decimals) || decimals < -30 || decimals > 30) {
@@ -988,10 +1042,13 @@ export class Ex {
       }
       d = decimals + 0;
     }
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).round(decimals), this.grain, this.rt);
+    if (this.rt.kind !== "any" && !isNumeric(this.rt)) fail("E-TYPE", `round() requires a numeric expression, not ${name(this.rt)}.`);
     return this.#derive(freeze({ kind: "builtin", name: "round", args: freeze([this.node]), options: freeze(d === 0 ? {} : { decimals: d }) }), this.rt);
   }
 
   #math(op: "ln" | "log2" | "log10" | "exp" | "sqrt" | "erf" | "erfc"): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s)[op](), this.grain, nullable(FLOAT, this.rt.nullable));
     return this.#derive(
       freeze({ kind: "builtin", name: op, args: freeze([this.node]), options: freeze({}) }),
       numbers(op, this.rt) ? nullable(FLOAT, this.rt.nullable) : ANY,
@@ -999,6 +1056,7 @@ export class Ex {
   }
   /** Largest integer <= x, preserving numeric type and nullability. */
   floor(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).floor(), this.grain, this.rt);
     return this.#derive(
       freeze({ kind: "builtin", name: "floor", args: freeze([this.node]), options: freeze({}) }),
       numbers("floor", this.rt) ? this.rt : ANY,
@@ -1006,6 +1064,7 @@ export class Ex {
   }
   /** Smallest integer >= x, preserving numeric type and nullability. */
   ceil(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).ceil(), this.grain, this.rt);
     return this.#derive(
       freeze({ kind: "builtin", name: "ceil", args: freeze([this.node]), options: freeze({}) }),
       numbers("ceil", this.rt) ? this.rt : ANY,
@@ -1013,6 +1072,7 @@ export class Ex {
   }
   /** Sign of x (`-1`, `0`, or `1` as `Int8`; preserves nullability). */
   sign(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).sign(), this.grain, nullable(t.Int8.rt, this.rt.nullable));
     return this.#derive(
       freeze({ kind: "builtin", name: "sign", args: freeze([this.node]), options: freeze({}) }),
       numbers("sign", this.rt) ? nullable(t.Int8.rt, this.rt.nullable) : ANY,
@@ -1034,11 +1094,18 @@ export class Ex {
   erfc(): Ex { return this.#math("erfc"); }
 
   // ---- floats: NaN is a value, and NULL the only missing marker (S3) ------------
-  isNaN(): Ex { return this.#derive(this.#float("IS_NAN", "isNaN"), nullable(BOOL, this.rt.nullable)); }
-  nanToNull(): Ex { return this.#derive(this.#float("NAN_TO_NULL", "nanToNull"), nullable(this.rt)); }
+  isNaN(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).isNaN(), this.grain, BOOL);
+    return this.#derive(this.#float("IS_NAN", "isNaN"), nullable(BOOL, this.rt.nullable));
+  }
+  nanToNull(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).nanToNull(), this.grain, nullable(this.rt));
+    return this.#derive(this.#float("NAN_TO_NULL", "nanToNull"), nullable(this.rt));
+  }
 
   /** NULL when the key is absent or NULL. Accepts literals, parameters, or key-typed row expressions. */
   at(key: unknown): Ex {
+    if (isDeferred(this) || isDeferred(key)) return defer((s) => resolveDeferred(this, s).at(resolveDeferred(key, s)), "row", ANY);
     if (this.grain !== "row") fail("E-COMBO", "at() applies to a row expression.");
     if (this.rt.kind !== "map" && this.rt.kind !== "any") {
       return fail("E-TYPE", `at needs a Map, not ${name(this.rt)}.`);
@@ -1069,10 +1136,12 @@ export class Ex {
   // ---- built-ins: one node each, named by chdf's name (spec §5.1) --------------
   /** Explicitly erase any declared identifier scheme brand (zero-cost SQL identity, §8.1). */
   unbrand(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).unbrand(), this.grain, this.rt);
     return this.#builtin("unbrand", "string", "a string", this.rt);
   }
   /** Shorthand for `str.match(pattern)` on string expressions (contracts: `StringAccessors.matches`). */
   matches(pattern: unknown): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).matches(pattern), "row", BOOL);
     return (this.str["match"] as (p: unknown) => Ex)(pattern);
   }
 
@@ -1578,12 +1647,19 @@ export class Ex {
 
   /** The keys of a map, in its order. */
   keys(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).keys(), "row", arrayOf(ANY));
     return this.#builtin("keys", "map", "a Map", arrayOf(nullable(this.rt.key ?? ANY, false)));
   }
 
   /** A time moved by a length: a fixed length, or a calendar length counted in the column's zone (S15). */
-  plus(length: unknown): Ex { return this.#moved("plus", length); }
-  minus(length: unknown): Ex { return this.#moved("minus", length); }
+  plus(length: unknown): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).plus(length), "row", ANY);
+    return this.#moved("plus", length);
+  }
+  minus(length: unknown): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).minus(length), "row", ANY);
+    return this.#moved("minus", length);
+  }
   /** Last day of the calendar month (`Date` for `Date`, `Date32` for `Date32` or zoned timestamp). */
   lastDayOfMonth(options?: unknown): Ex {
     return takes("lastDayOfMonth", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("lastDayOfMonth", "preserveDate", o))(...(arguments as unknown as never[]));
@@ -1635,11 +1711,21 @@ export class Ex {
 
   // ---- reductions: offered on row expressions --------------------------------
   /** Counts non-NULL values. The free function `count()` counts rows (S3). */
-  count(): Ex { return this.#reduce("count", UINT64); }
+  count(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).count(), "agg", UINT64);
+    return this.#reduce("count", UINT64);
+  }
   /** Exact unless `approx` (S11). */
-  nunique(options?: { approx?: unknown }): Ex { return this.#reduce("nunique", UINT64, approx(options)); }
+  nunique(options?: { approx?: unknown }): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).nunique(options), "agg", UINT64);
+    return this.#reduce("nunique", UINT64, approx(options));
+  }
   /** 0 for no rows; with `minCount`, NULL below that many values (S4). */
   sum(options?: { minCount?: unknown }): Ex {
+    if (isDeferred(this)) {
+      const hasOpt = arguments.length > 0;
+      return defer((s) => (hasOpt ? resolveDeferred(this, s).sum(options) : resolveDeferred(this, s).sum()), "agg", ANY);
+    }
     if (this.rt.kind === "bool") {
       atMost("sum", 0, arguments.length);
       return this.#reduce("sum", sumType(this.rt));
@@ -1650,22 +1736,36 @@ export class Ex {
   }
   /** NULL for no values. */
   sumOrNull(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).sumOrNull(), "agg", ANY);
     if (this.rt.kind === "bool") fail("E-TYPE", "sumOrNull() requires a numeric column, not Bool.");
     return this.sum({ minCount: 1 });
   }
   /** The first and the last value in the order given, or in the frame's own (S1). */
-  first(options?: { orderBy?: unknown }): Ex { return this.#reduce("first", aggRt(this.rt), ordered(options, "first")); }
-  last(options?: { orderBy?: unknown }): Ex { return this.#reduce("last", aggRt(this.rt), ordered(options, "last")); }
+  first(options?: { orderBy?: unknown }): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).first(options), "agg", aggRt(this.rt));
+    return this.#reduce("first", aggRt(this.rt), ordered(options, "first"));
+  }
+  last(options?: { orderBy?: unknown }): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).last(options), "agg", aggRt(this.rt));
+    return this.#reduce("last", aggRt(this.rt), ordered(options, "last"));
+  }
   /** Value at the row maximizing `by` (single comparable key, priority tuple, or sort-key specs). */
   argMax(...by: readonly unknown[]): Ex { return this.#argBy("argMax", by); }
   /** Value at the row minimizing `by` (single comparable key, priority tuple, or sort-key specs). */
   argMin(...by: readonly unknown[]): Ex { return this.#argBy("argMin", by); }
   /** Collects non-NULL values into a non-nullable `Array(T)` (`[]` on empty/all-NULL; decision 0177). */
-  groupArray(): Ex { return this.#reduce("groupArray", arrayOf(nullable(this.rt, false))); }
+  groupArray(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).groupArray(), "agg", arrayOf(nullable(this.rt, false)));
+    return this.#reduce("groupArray", arrayOf(nullable(this.rt, false)));
+  }
   /** Collects distinct non-NULL values into a non-nullable `Array(T)` under S5 equality (decision 0177). */
-  groupUniqArray(): Ex { return this.#reduce("groupUniqArray", arrayOf(nullable(this.rt, false))); }
+  groupUniqArray(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).groupUniqArray(), "agg", arrayOf(nullable(this.rt, false)));
+    return this.#reduce("groupUniqArray", arrayOf(nullable(this.rt, false)));
+  }
   /** Concatenates non-NULL string or Enum values with `sep`; NULL on empty or all-NULL groups (S3, S4, decision 0177). */
   stringAgg(sep: unknown): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).stringAgg(sep), "agg", nullable(t.String.rt));
     if (this.rt.kind !== "string" && this.rt.kind !== "enum" && this.rt.kind !== "any") {
       fail("E-TYPE", `stringAgg() requires a String or Enum expression, not ${name(this.rt)}.`);
     }
@@ -1675,11 +1775,18 @@ export class Ex {
     return this.#reduce("stringAgg", nullable(t.String.rt), { sep });
   }
   /** Arbitrary non-NULL value from the group or window (ClickHouse `anyOrNull`; decision 0177). */
-  any(): Ex { return this.#reduce("any", aggRt(this.rt)); }
+  any(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).any(), "agg", aggRt(this.rt));
+    return this.#reduce("any", aggRt(this.rt));
+  }
   /** Arbitrary last non-NULL value from the group or window (ClickHouse `anyLastOrNull`; decision 0177). */
-  anyLast(): Ex { return this.#reduce("anyLast", aggRt(this.rt)); }
+  anyLast(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).anyLast(), "agg", aggRt(this.rt));
+    return this.#reduce("anyLast", aggRt(this.rt));
+  }
   /** The value `n` rows earlier in the partition's order; a negative `n` looks ahead. */
   shift(n: unknown = 1, options?: { by?: unknown; orderBy?: unknown }): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).shift(n, options), "row", nullable(this.rt));
     if (this.grain !== "row") fail("E-COMBO", "shift() can only be called on a row expression.");
     if (!Number.isSafeInteger(n)) fail("E-TYPE", `shift() requires an integer row offset, got ${String(n)}.`);
     const node: Node = freeze({ kind: "shift", arg: this.node, n: (n as number) + 0, by: keys(options?.by), orderBy: order(options?.orderBy) });
@@ -1687,13 +1794,17 @@ export class Ex {
     return this.#derive(node, nullable(this.rt));
   }
   /** This row less the one `n` rows earlier. */
-  diff(n?: unknown, options?: { by?: unknown; orderBy?: unknown }): Ex { return this.sub(this.shift(n, options)); }
+  diff(n?: unknown, options?: { by?: unknown; orderBy?: unknown }): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).diff(n, options), "row", ANY);
+    return this.sub(this.shift(n, options));
+  }
   /**
    * `(x − prev) / prev`, where `prev` is the value `n` rows earlier, as a `Float64`. The difference is exact where
    * `x − prev` is, so the quotient rounds once. A decimal quotient would be a decimal (S13), so for a decimal each
    * side of the division is a `Float64` first.
    */
   pctChange(n?: unknown, options?: { by?: unknown; orderBy?: unknown }): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).pctChange(n, options), "row", nullable(FLOAT));
     if (!isNumeric(this.rt)) fail("E-TYPE", `pctChange() requires a numeric expression, not ${name(this.rt)}.`);
     const prev = this.shift(n, options);
     const change = this.sub(prev);
@@ -1701,25 +1812,48 @@ export class Ex {
   }
   /** NULL for no rows (S4). The mean of a decimal is a decimal, at the widest precision of its size, with the places of its input (S13). */
   mean(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).mean(), "agg", nullable(FLOAT));
     if (!isNumeric(this.rt) && this.rt.kind !== "bool") fail("E-TYPE", `mean() requires a numeric or Bool expression, not ${this.rt.text}.`);
     return this.#reduce("mean", nullable(this.rt.kind === "decimal" ? sumType(this.rt) : FLOAT));
   }
   /** Over the values that are not NaN, and NaN when there is nothing else (S3). A type with no order has neither (contracts: types.json). */
-  min(): Ex { return this.#reduce("min", rankedType(this.rt, "min")); }
-  max(): Ex { return this.#reduce("max", rankedType(this.rt, "max")); }
+  min(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).min(), "agg", nullable(this.rt));
+    return this.#reduce("min", rankedType(this.rt, "min"));
+  }
+  max(): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).max(), "agg", nullable(this.rt));
+    return this.#reduce("max", rankedType(this.rt, "max"));
+  }
   /** R-7 interpolation, exact unless `approx` (S11, O-5). */
   quantile(p: number, options?: { approx?: unknown }): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).quantile(p, options), "agg", nullable(FLOAT));
     const opt = approx(options);
     if (!isNumeric(this.rt)) fail("E-TYPE", `quantile() requires a numeric expression, not ${this.rt.text}.`);
     if (typeof p !== "number" || !(p >= 0 && p <= 1)) fail("E-TYPE", `Quantile level p must be between 0 and 1, got ${String(p)}.`);
     return this.#reduce("quantile", nullable(FLOAT), { p: String(p), ...opt });
   }
-  median(options?: { approx?: unknown }): Ex { return this.quantile(0.5, options); }
+  median(options?: { approx?: unknown }): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).median(options), "agg", nullable(FLOAT));
+    return this.quantile(0.5, options);
+  }
   /** Sample statistics unless `ddof: 0`; NULL for fewer than ddof + 1 values (S12). */
-  std(options?: { ddof?: unknown }): Ex { return this.#stat("std", ddof(options)); }
-  var(options?: { ddof?: unknown }): Ex { return this.#stat("var", ddof(options)); }
-  cov(other: unknown, options?: { ddof?: unknown }): Ex { return this.#stat("cov", ddof(options), other); }
-  corr(other: unknown): Ex { return this.#stat("corr", {}, other); }
+  std(options?: { ddof?: unknown }): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).std(options), "agg", nullable(FLOAT));
+    return this.#stat("std", ddof(options));
+  }
+  var(options?: { ddof?: unknown }): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).var(options), "agg", nullable(FLOAT));
+    return this.#stat("var", ddof(options));
+  }
+  cov(other: unknown, options?: { ddof?: unknown }): Ex {
+    if (isDeferred(this) || isDeferred(other)) return defer((s) => resolveDeferred(this, s).cov(resolveDeferred(other, s), options), "agg", nullable(FLOAT));
+    return this.#stat("cov", ddof(options), other);
+  }
+  corr(other: unknown): Ex {
+    if (isDeferred(this) || isDeferred(other)) return defer((s) => resolveDeferred(this, s).corr(resolveDeferred(other, s)), "agg", nullable(FLOAT));
+    return this.#stat("corr", {}, other);
+  }
   /**
    * Σ(x·w) / Σw in `Float64` from the values as `Float64` (S11, §17): the owner's ruling, decision 0041. Exact sums of integers
    * are written out, `x.widen().mul(w.widen()).sum().div(w.widen().sum())`. Of a decimal it stays a decimal (S13): the exact sum
@@ -1727,6 +1861,7 @@ export class Ex {
    * decimal or an integer; a float beside a decimal is one side to cast, as in a comparison (S27).
    */
   wavg(weight: unknown): Ex {
+    if (isDeferred(this) || isDeferred(weight)) return defer((s) => resolveDeferred(this, s).wavg(resolveDeferred(weight, s)), "agg", nullable(FLOAT));
     const by = row(weight, "The second argument of wavg");
     if (this.rt.kind !== "decimal" || !numbers("wavg", this.rt, by.rt)) return this.#stat("wavg", {}, by);
     if (by.rt.kind === "float") fail("E-TYPE", `wavg() on Decimal (${name(this.rt)}) requires a Decimal or integer weight, not ${name(by.rt)} (S13).`, { suggestion: castOneSide(this.rt, by.rt)! });
@@ -1735,6 +1870,7 @@ export class Ex {
     return this.#reduce("wavg", nullable(decimalResult(this.rt.scale ?? 0, "wavg", this.rt, by.rt)), {}, by.node);
   }
   ewm(options: { halflife?: unknown; orderBy?: unknown }): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).ewm(options), "agg", nullable(FLOAT));
     const half = options?.halflife as { rows?: unknown } | undefined;
     const halflife = half !== null && typeof half === "object" && !Array.isArray(half) ? freeze({ rows: natural(given(half, "A halflife in rows", "rows")["rows"], "A halflife in rows", 1) }) : fixedDuration(half);
     // A halflife in time is measured on the first key of the order, which is a time (decision 0058). A key given by name has its
@@ -2373,7 +2509,12 @@ export function when(branches: unknown, otherwise?: unknown): Ex {
     return isDeferred(condition) || isDeferred(value);
   }))) {
     const frozen = freeze(pairs.map((pair) => freeze([...list(pair)])));
-    return defer((scope) => when(frozen.map(([condition, value]) => [resolveDeferred(condition, scope), resolveDeferred(value, scope)]), resolveDeferred(otherwise, scope)));
+    const dGrain: Grain =
+      (otherwise instanceof Ex && otherwise.grain === "agg") ||
+      frozen.some(([c, v]) => (c instanceof Ex && c.grain === "agg") || (v instanceof Ex && v.grain === "agg"))
+        ? "agg"
+        : "row";
+    return defer((scope) => when(frozen.map(([condition, value]) => [resolveDeferred(condition, scope), resolveDeferred(value, scope)]), resolveDeferred(otherwise, scope)), dGrain, ANY);
   }
   if (pairs.length === 0) return fail("E-TYPE", "when() requires at least one [condition, value] branch.");
 
@@ -2859,7 +3000,8 @@ export function multiBuiltin(op: "coalesce" | "greatest" | "least", rawArgs: rea
   if (rawArgs.length < 2) fail("E-TYPE", `${op}() requires at least 2 arguments.`);
   if (rawArgs.some((a) => isDeferred(a))) {
     const frozen = freeze([...rawArgs]);
-    return defer((scope) => multiBuiltin(op, frozen.map((a) => resolveDeferred(a, scope))), "row", ANY);
+    const dGrain: Grain = frozen.some((a) => a instanceof Ex && a.grain === "agg") ? "agg" : "row";
+    return defer((scope) => multiBuiltin(op, frozen.map((a) => resolveDeferred(a, scope))), dGrain, ANY);
   }
   const exs: Ex[] = [];
   for (const a of rawArgs) {
@@ -2881,7 +3023,7 @@ export function multiBuiltin(op: "coalesce" | "greatest" | "least", rawArgs: rea
   const aggCount = exs.filter((e) => e.grain === "agg").length;
   const grain: Grain = aggCount > 0 ? "agg" : "row";
   for (const e of exs) {
-    if (e.grain !== grain && !(grain === "agg" && isAggNeutral(e.node))) {
+    if (e.grain !== grain && !(grain === "agg" && (e.node.kind === "lit" || isAggNeutral(e.node)))) {
       fail("E-COMBO", `Cannot mix an aggregate reduction with a row expression in ${op}().`);
     }
     if (op !== "coalesce" && /^(bool|array|map|json|tuple|opaque|uuid|ip|enum)$/.test(e.rt.kind)) {

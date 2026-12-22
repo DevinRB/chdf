@@ -978,7 +978,7 @@ export const vintageRoles: (opts?: VintageRolesOptions) => ScopedRoles<never> = 
       entityKeys: Object.freeze(entityKeys),
       ...(uniqueOrder ? { uniqueOrder: true as const } : {}),
       ...(measures.length > 0 ? { measures: Object.freeze(measures) } : {}),
-    });
+    }) as unknown as ScopedRoles<never>;
   },
 );
 
@@ -1080,7 +1080,7 @@ export const balanceSheetRoles: (opts: BalanceSheetRolesOptions) => ScopedRoles<
       entityKeys: Object.freeze(entityKeys),
       ...(uniqueOrder ? { uniqueOrder: true as const } : {}),
       ...(measures.length > 0 ? { measures: Object.freeze(measures) } : {}),
-    });
+    }) as unknown as ScopedRoles<never>;
   },
 );
 

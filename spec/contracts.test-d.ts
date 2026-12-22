@@ -84,6 +84,7 @@ import {
   type ColType,
   type Column,
   type CompiledQuery,
+  type DynamicSchema,
   type Connection,
   type ConnectOptions,
   type CountCol,
@@ -1202,7 +1203,7 @@ const tiered = trades.assign((r) => ({
   raw: sql`${r.price} * ${2}`,
 }));
 type Tiered = typeof tiered extends Frame<infer S> ? S : never;
-assert<Equal<Tiered["rate"], ColType<TDecimal, boolean>>>();
+assert<Equal<Tiered["rate"], ColType<TDecimal, false>>>();
 assert<Equal<Tiered["raw"], ColType<TOpaque, boolean>>>(); // opaque until `.as(type)`
 
 const sketches = trades.groupBy("symbol").agg((r) => ({ u: aggFn.uniqCombined(r.symbol) }));
@@ -1425,7 +1426,7 @@ assert<Equal<typeof syn2Agg.c.bigShare, Expr<TFloat, boolean>>>();
 const syn2When = orders.assign({
   tier: when([[where`px > 100`, lit("hi", t.String)]], "lo"),
 });
-assert<Equal<typeof syn2When.c.tier, Expr<TStr, boolean>>>();
+assert<Equal<typeof syn2When.c.tier, Expr<TStr, false>>>();
 
 const syn2 = [syn2Pred, syn2Filtered, syn2Agg, syn2When];
 
@@ -1798,12 +1799,12 @@ const whenBare = trades.assign((r) => ({
   mixedFirstLit: when([[r.qty.eq(0), 0]], r.qty),
 }));
 type WhenBareS = typeof whenBare extends Frame<infer S> ? S : never;
-assert<Equal<WhenBareS["tier"], ColType<TStr, boolean>>>();
-assert<Equal<WhenBareS["flag"], ColType<TBool, boolean>>>();
-assert<Equal<WhenBareS["score"], ColType<TFloat, boolean>>>();
-assert<Equal<WhenBareS["big"], ColType<TInt<64, true>, boolean>>>();
-assert<Equal<WhenBareS["mixed"], ColType<TInt<32, false>, boolean>>>();
-assert<Equal<WhenBareS["mixedFirstLit"], ColType<TInt<32, false>, boolean>>>();
+assert<Equal<WhenBareS["tier"], ColType<TStr, false>>>();
+assert<Equal<WhenBareS["flag"], ColType<TBool, false>>>();
+assert<Equal<WhenBareS["score"], ColType<TFloat, false>>>();
+assert<Equal<WhenBareS["big"], ColType<TInt<64, true>, false>>>();
+assert<Equal<WhenBareS["mixed"], ColType<TInt<32, false>, false>>>();
+assert<Equal<WhenBareS["mixedFirstLit"], ColType<TInt<32, false>, false>>>();
 // @ts-expect-error when() rejects mixed incompatible bare JS literals
 when([[trades.c.qty.gt(0), "yes"], [trades.c.qty.eq(0), 42]]);
 
@@ -3126,6 +3127,183 @@ assert<Equal<typeof dx575InlineInferred extends Frame<infer S> ? keyof S : never
 // @ts-expect-error Connection.inline rejects wrong cell value type for declared column spec
 c536Conn.inline([{ id: "not-a-number", sym: "AAPL" }], { id: t.Int32, sym: t.String });
 
+// ---------------------------------------------------------------------------
+// Issue #570 (decision 0182): when() Agg-grain & exact non-nullability,
+// AnyTable in toLocal, SemanticTable in summarize/rollup, strict ScopedRoles,
+// and builder/contract parity (ResampleOptions.by, unionByName, arr.at/slice,
+// coalesce/greatest/least PeerKind, asofJoin.tieBreak SortKeySpec).
+// ---------------------------------------------------------------------------
+
+// 1. when() exact nullability at row and Agg grain
+const scalarNum570 = subquery(trades.agg((r) => ({ m: r.price.mean() })));
+const scalarFlag570 = subquery(trades.agg((r) => ({ ok: r.qty.sum().gt(0) })));
+const whenRow570 = trades.assign((r) => ({
+  litNonNull: when([[r.qty.gt(10), "hi"]], "lo"),
+  litOmitted: when([[r.qty.gt(10), "hi"]]),
+  litNullElse: when([[r.qty.gt(10), "hi"]], null),
+  exprNonNull: when([[r.qty.gt(10), r.qty]], 0),
+  exprOmitted: when([[r.qty.gt(10), r.qty]]),
+  exprNullBranch: when([[r.qty.gt(10), r.fee]], 0),
+  exprNullElse: when([[r.qty.gt(10), lit(1, t.Float64)]], r.fee),
+  exprBothNonNull: when([[r.qty.gt(10), r.qty]], r.qty),
+  litFirstNonNull: when([[r.qty.gt(10), 0]], r.qty),
+  litFirstNullElse: when([[r.qty.gt(10), 0]], r.fee),
+  scalarOutcome: when([[r.qty.gt(10), scalarNum570]], 0),
+}));
+type WhenRow570 = typeof whenRow570 extends Frame<infer S> ? S : never;
+assert<Equal<WhenRow570["litNonNull"], ColType<TStr, false>>>();
+assert<Equal<WhenRow570["litOmitted"], ColType<TStr, true>>>();
+assert<Equal<WhenRow570["litNullElse"], ColType<TStr, true>>>();
+assert<Equal<WhenRow570["exprNonNull"], ColType<TInt<32, false>, false>>>();
+assert<Equal<WhenRow570["exprOmitted"], ColType<TInt<32, false>, true>>>();
+assert<Equal<WhenRow570["exprNullBranch"], ColType<TFloat, true>>>();
+assert<Equal<WhenRow570["exprNullElse"], ColType<TFloat, true>>>();
+assert<Equal<WhenRow570["exprBothNonNull"], ColType<TInt<32, false>, false>>>();
+assert<Equal<WhenRow570["litFirstNonNull"], ColType<TInt<32, false>, false>>>();
+assert<Equal<WhenRow570["litFirstNullElse"], ColType<TFloat, true>>>();
+assert<Equal<WhenRow570["scalarOutcome"], ColType<TDecimal, true>>>();
+
+const whenAgg570 = trades.groupBy("symbol").agg((r) => ({
+  aggLitNonNull: when([[r.qty.sum().gt(100), "heavy"], [r.qty.sum().gt(10), "mid"]], "light"),
+  aggLitOmitted: when([[r.qty.sum().gt(100), "heavy"]]),
+  aggLitNull: when([[r.qty.sum().gt(100), true]], null),
+  aggLitNum: when([[r.qty.sum().gt(100), 1.5]], 0),
+  aggLitBig: when([[r.qty.sum().gt(100), 10n]], 0n),
+  aggExprNonNull: when([[r.qty.sum().gt(100), r.qty.sum()]], 0),
+  aggExprOmitted: when([[r.qty.sum().gt(100), r.qty.sum()]]),
+  aggExprNullable: when([[r.qty.sum().gt(100), r.fee.mean()]], 0),
+  aggLitFirstNonNull: when([[r.qty.sum().eq(0), 0]], r.qty.sum()),
+  aggScalarCond: when([[scalarFlag570, r.qty.sum()]], 0),
+  aggScalarVal: when([[r.qty.sum().gt(0), scalarNum570]], r.price.mean()),
+}));
+type WhenAgg570 = typeof whenAgg570 extends Frame<infer S> ? S : never;
+assert<Equal<WhenAgg570["aggLitNonNull"], ColType<TStr, false>>>();
+assert<Equal<WhenAgg570["aggLitOmitted"], ColType<TStr, true>>>();
+assert<Equal<WhenAgg570["aggLitNull"], ColType<TBool, true>>>();
+assert<Equal<WhenAgg570["aggLitNum"], ColType<TFloat, false>>>();
+assert<Equal<WhenAgg570["aggLitBig"], ColType<TInt<64, true>, false>>>();
+assert<Equal<WhenAgg570["aggExprNonNull"], ColType<TInt<64, false>, false>>>();
+assert<Equal<WhenAgg570["aggExprOmitted"], ColType<TInt<64, false>, true>>>();
+assert<Equal<WhenAgg570["aggExprNullable"], ColType<TFloat, true>>>();
+assert<Equal<WhenAgg570["aggLitFirstNonNull"], ColType<TInt<64, false>, false>>>();
+assert<Equal<WhenAgg570["aggScalarCond"], ColType<TInt<64, false>, false>>>();
+assert<Equal<WhenAgg570["aggScalarVal"], ColType<TDecimal, true>>>();
+
+// @ts-expect-error when() rejects mixing row condition with aggregate outcome
+when([[trades.c.qty.gt(0), trades.c.qty.sum()]], 0);
+// @ts-expect-error when() rejects mixing aggregate condition with row outcome
+when([[trades.c.qty.sum().gt(0), trades.c.qty]], 0);
+
+// 2. toLocal() accepts AnyTable alongside Table<S>
+declare const anyTbl570: AnyTable;
+const localAny570 = toLocal(anyTbl570);
+assert<Equal<typeof localAny570, LocalFrame<DynamicSchema>>>();
+
+// 3. summarize() and rollup() accept SemanticTable directly
+const sumSem570 = summarize(syn3Model.db.market.orders, { by: "symbol", measures: ["trades"] });
+assert<Equal<typeof sumSem570.c.symbol, Expr<TStr<"AAPL" | "MSFT">, false>>>();
+const rollSem570 = rollup(syn3Model.db.market.orders, { by: "symbol", columns: ["px"] });
+const rollSem570Default = rollup(syn3Model.db.market.orders);
+// @ts-expect-error summarize(semanticTable, spec) rejects unknown declared measure
+summarize(syn3Model.db.market.orders, { measures: ["nope"] });
+// @ts-expect-error rollup(semanticTable, spec) rejects unknown column
+rollup(syn3Model.db.market.orders, { columns: ["nope"] });
+
+// 4. Strict ScopedRoles<Col> constrains all column references to Col
+const strictRoles570 = trades.withRoles({
+  eventTime: "ts",
+  entityKeys: ["symbol"],
+  tieBreakSeq: "seq",
+  validInterval: ["ts", "ts"],
+  knownAt: { column: "ts" },
+  recordedAt: { column: "ts" },
+  measures: [
+    ["qty", { kind: "additive", currencyColumn: "venue", qualifiedBy: ["symbol"] }],
+    ["price", { kind: "ratio", numerator: "fee", denominator: "qty" }],
+    ["fee", { kind: "snapshot", entityKey: ["symbol"] }],
+  ],
+  dimensions: [["venue", { values: ["XNAS"] }]],
+  identifiers: [["symbol", { scheme: "ticker" }]],
+});
+// @ts-expect-error ScopedRoles rejects unknown eventTime column
+trades.withRoles({ eventTime: "missing_ts" });
+// @ts-expect-error ScopedRoles rejects unknown entityKeys column
+trades.withRoles({ entityKeys: ["missing_key"] });
+// @ts-expect-error ScopedRoles rejects unknown knownAt column
+trades.withRoles({ knownAt: { column: "missing_ka" } });
+// @ts-expect-error ScopedRoles rejects unknown recordedAt column
+trades.withRoles({ recordedAt: { column: "missing_rec" } });
+// @ts-expect-error ScopedRoles rejects unknown measures column
+trades.withRoles({ measures: [["missing_col", { kind: "additive" }]] });
+// @ts-expect-error ScopedRoles rejects unknown ratio denominator column
+trades.withRoles({ measures: [["price", { kind: "ratio", numerator: "fee", denominator: "missing_den" }]] });
+
+// 5. Builder / contract parity fixes
+// 5a. ResampleOptions.by single column key on Frame and LocalFrame
+const resampleSingle570 = trades.resample("5m", { on: "ts", by: "symbol", tz: "UTC" }).agg((r) => ({ n: count(), v: r.qty.sum() }));
+type ResampleSingle570 = typeof resampleSingle570 extends Frame<infer S> ? S : never;
+assert<Equal<ResampleSingle570["symbol"], ColType<TStr, false>>>();
+const localResampleSingle570 = lpBase.resample("1h", { on: "ts", by: "sym" }).agg((r) => ({ v: r.px.mean() }));
+// @ts-expect-error ResampleOptions.by rejects unknown single column key
+trades.resample("5m", { on: "ts", by: "missing_by", tz: "UTC" });
+
+// 5b. unionByName variadic overload with trailing UnionByNameOptions
+const u570Frame = (null as unknown as Frame<U533A>).unionByName(
+  null as unknown as Frame<U533B>,
+  null as unknown as Frame<U533A>,
+  { allowMissing: false },
+);
+const u570Local = (null as unknown as LocalFrame<U533A>).unionByName(
+  null as unknown as LocalFrame<U533B>,
+  null as unknown as Table<U533A>,
+  { allowMissing: false },
+);
+
+// 5c. arr.at and arr.slice accept Placeholder<string>
+const arrParam570 = tbl539.select((r) => ({
+  el: r.nums.arr.at(param("idx")),
+  sl: r.nums.arr.slice(param("off"), param("len")),
+}));
+type ArrParam570 = typeof arrParam570 extends Frame<infer S> ? S : never;
+assert<Equal<ArrParam570["el"], ColType<TInt<32, true>, true>>>();
+assert<Equal<ArrParam570["sl"], ColType<TArray<TInt<32, true>, false>, false>>>();
+
+// 5d. CoreOps.coalesce and OrderOps.greatest/least (and free forms) accept scalar subquery()
+const subF570 = subquery(tbl539.agg((r) => ({ m: r.val.mean() })));
+const peer570 = tbl539.select((r) => ({
+  cMethod: r.opt_val.coalesce(subF570, 0),
+  cScalarRecv: subF570.coalesce(r.val),
+  gMethod: r.val.greatest(subF570),
+  lMethod: r.val.least(subF570),
+  cFree: coalesce(r.opt_val, subF570, 0),
+  gFree: greatest(r.val, subF570),
+  lFree: least(r.val, subF570),
+}));
+const peerAgg570 = tbl539.groupBy("code").agg((r) => ({
+  cAgg: r.val.mean().coalesce(subF570, 0),
+  gAgg: r.val.mean().greatest(subF570),
+  lAgg: r.val.mean().least(subF570),
+}));
+type Peer570 = typeof peer570 extends Frame<infer S> ? S : never;
+assert<Equal<Peer570["cMethod"], ColType<TFloat, false>>>();
+assert<Equal<Peer570["cScalarRecv"], ColType<TFloat, false>>>();
+assert<Equal<Peer570["gMethod"], ColType<TFloat, true>>>();
+assert<Equal<Peer570["lMethod"], ColType<TFloat, true>>>();
+
+// 5e. asofJoin.tieBreak accepts SortKeySpec<keyof R & string>
+const asofSort570 = trades.asofJoin(quotes, {
+  on: "symbol",
+  time: ["ts", "available_at"],
+  tieBreak: desc("sequence"),
+});
+const asofSortMulti570 = trades.asofJoin(quotes, {
+  on: "symbol",
+  time: ["ts", "available_at"],
+  tieBreak: [{ by: "sequence", dir: "desc", nulls: "first" }, asc("quote_id")],
+});
+// @ts-expect-error asofJoin.tieBreak SortKeySpec rejects unknown right-side column
+trades.asofJoin(quotes, { on: "symbol", time: ["ts", "available_at"], tieBreak: desc("missing_col") });
+
 export {
   c536Stats,
   c536InvCount,
@@ -3188,4 +3366,20 @@ export {
   dx575ConnFromJson,
   dx575InlineTyped,
   dx575InlineInferred,
+  whenRow570,
+  whenAgg570,
+  localAny570,
+  sumSem570,
+  rollSem570,
+  rollSem570Default,
+  strictRoles570,
+  resampleSingle570,
+  localResampleSingle570,
+  u570Frame,
+  u570Local,
+  arrParam570,
+  peer570,
+  peerAgg570,
+  asofSort570,
+  asofSortMulti570,
 };

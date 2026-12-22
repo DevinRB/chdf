@@ -8,7 +8,7 @@
 // clock. The report passes one fixed timestamp to every query via `sql({ now })`
 // (either the fixture timestamp or the live run's timestamp).
 
-import { aggFn, ago, coalesce, count, cumeDist, desc, dictGet, expr, fromRequest, law, lit, now, nthValue, ntile, param, percentRank, rank, rollup, rowNumber, subquery, t, validateRequest, when, where, type AnyFrame } from "../src/index.ts";
+import { aggFn, ago, coalesce, count, cumeDist, desc, dictGet, expr, fromRequest, greatest, law, lit, now, nthValue, ntile, param, percentRank, rank, rollup, rowNumber, subquery, summarize, t, validateRequest, when, where, type AnyFrame, type TFloat } from "../src/index.ts";
 import { analytics } from "../src/packs/analytics.ts";
 import { qf } from "../src/packs/qf.ts";
 import { ts } from "../src/packs/ts.ts";
@@ -1090,5 +1090,45 @@ export const questions: readonly Question[] = [
         .assign({ rn: expr`rowNumber(workflow)`.over() })
         .sortBy("workflow"),
   },
+  {
+    id: "workflow-parity-ergonomics",
+    asks: "Per workflow, how do semantic summary metrics, Agg-grain when() duration tiers, single-key daily resampled peaks vs the global slowest run, and latest push-matched pull runs with desc tie-breaking compare?",
+    // Exercises Agg-grain when() with exact non-nullability, summarize(SemanticTable), single-key resample({ by }),
+    // asofJoin({ tieBreak: desc("id") }), greatest/coalesce with subquery(), variadic unionByName(..., { allowMissing: false }),
+    // and deferred formula chaining outside callbacks (#570, decision 0182).
+    frame: () => {
+      const globalPeak = completedRuns().agg((r) => ({ peak: r.duration_s.max() }));
+      const semSummary = summarize(sdb.chdf.runs, {
+        where: { status: "completed" },
+        by: "workflow",
+        measures: ["runs", "slowest_s"],
+      });
+      const dailyPeaks = completedRuns()
+        .resample("1d", { on: "created_at", by: "workflow" })
+        .agg((r) => ({
+          peak_s: r.duration_s.max(),
+          tier: when([[r.duration_s.max().gt(120), "slow"], [r.duration_s.max().gt(30), "moderate"]], "fast"),
+        }))
+        .groupBy("workflow")
+        .agg((r) => ({
+          peak_vs_global: greatest(r.peak_s.max(), subquery(globalPeak)),
+          tier_label: when([[r.peak_s.max().gt(120), "slow"]], "ok"),
+        }));
+      const pushRuns = completedRuns().filter({ event: "push" }).select("workflow", "created_at", "id");
+      const prRuns = completedRuns().filter({ event: "pull_request" }).select("workflow", "created_at", "id");
+      const matched = prRuns
+        .asofJoin(pushRuns, { on: "workflow", time: ["created_at", "created_at"], tieBreak: desc("id"), suffix: "_push" })
+        .groupBy("workflow")
+        .agg((r) => ({ matched_push_id: coalesce(r.id_push.max(), 0n) }));
+      const combined = semSummary
+        .leftJoin(dailyPeaks, { on: "workflow" })
+        .leftJoin(matched, { on: "workflow" })
+        .assign({ slowest_rounded: expr<TFloat>`slowest_s * 1.0`.round(1) })
+        .select("workflow", "runs", "slowest_rounded", "tier_label", "peak_vs_global", "matched_push_id");
+      const emptySame = combined.filter(() => lit(false, t.Bool));
+      return combined.unionByName(emptySame, emptySame, { allowMissing: false }).sortBy("workflow");
+    },
+  },
 ];
+
 

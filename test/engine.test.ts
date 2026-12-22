@@ -15,6 +15,7 @@ import { rng } from "./generate.ts";
 import { apart } from "../src/sql.ts";
 import { buildConnection } from "../src/connect.ts";
 import { defaultCapabilities } from "../src/probe.ts";
+import { stripLowCardinality } from "../src/result.ts";
 import { snapshotOf, table } from "./snapshots.ts";
 
 const db = engine();
@@ -9010,4 +9011,266 @@ test("L7, L8, L9, S19 [fixture]: #539 scalar ergonomics, typed accessors, sort-k
     db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
   }
 });
+
+test("S10, S12, S20, L8, L9 [fixture]: asofJoin SortKeySpec tieBreak (backward/forward & dual-clock), Agg-grain when() exact nullability, coalesce/greatest/least with subquery(), arr.at/slice params, single-key resample, and variadic unionByName options execute with zero schemaDrift (#570, decision 0182)", async () => {
+  type RefTable = import("./reference.ts").Table;
+  const { interpret } = await import("./reference.ts");
+  const { compare } = await import("./differential.ts");
+
+  const dbName = "ch570";
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  try {
+    db.exec(`CREATE TABLE ${dbName}.l (id UInt8, sym String, ts DateTime64(3, 'UTC'), l_rec DateTime64(3, 'UTC')) ENGINE = Memory`);
+    db.exec(`INSERT INTO ${dbName}.l VALUES
+      (1, 'SPY', '2026-01-01 10:00:00.000', '2026-01-01 10:05:00.000'),
+      (2, 'SPY', '2026-01-01 10:02:00.000', '2026-01-01 10:15:00.000'),
+      (3, 'SPY', '2026-01-01 09:59:00.000', '2026-01-01 10:15:00.000')`);
+
+    db.exec(`CREATE TABLE ${dbName}.r (sym String, ts DateTime64(3, 'UTC'), r_rec DateTime64(3, 'UTC'), seq Nullable(UInt32), ver UInt8, px Float64, opt_px Nullable(Float64), tags Array(String)) ENGINE = Memory`);
+    db.exec(`INSERT INTO ${dbName}.r VALUES
+      ('SPY', '2026-01-01 10:00:00.000', '2026-01-01 10:05:00.000', 1,    10, 101.0, NULL,  ['a', 'b', 'c']),
+      ('SPY', '2026-01-01 10:00:00.000', '2026-01-01 10:05:00.000', 1,    20, 102.0, 50.0,  ['d', 'e']),
+      ('SPY', '2026-01-01 10:00:00.000', '2026-01-01 10:05:00.000', 2,    10, 103.0, 60.0,  ['f']),
+      ('SPY', '2026-01-01 10:00:00.000', '2026-01-01 10:05:00.000', NULL, 30, 104.0, NULL,  ['g', 'h']),
+      ('SPY', '2026-01-01 10:02:00.000', '2026-01-01 10:15:00.000', 5,     1, 201.0, 70.0,  ['x', 'y', 'z']),
+      ('SPY', '2026-01-01 10:02:00.000', '2026-01-01 10:15:00.000', 1,     2, 202.0, NULL,  ['u', 'v']),
+      ('SPY', '2026-01-01 10:02:00.000', '2026-01-01 10:20:00.000', 0,    99, 999.0, 999.0, ['future'])`);
+
+    const L = tableRef(dbName, "l", {
+      id: t.UInt8,
+      sym: t.String,
+      ts: t.DateTime64(3, "UTC"),
+      l_rec: t.DateTime64(3, "UTC"),
+    });
+    const R = tableRef(dbName, "r", {
+      sym: t.String,
+      ts: t.DateTime64(3, "UTC"),
+      r_rec: t.DateTime64(3, "UTC"),
+      seq: t.Nullable(t.UInt32),
+      ver: t.UInt8,
+      px: t.Float64,
+      opt_px: t.Nullable(t.Float64),
+      tags: t.Array(t.String),
+    });
+
+    const ms = (iso: string): string => String(Date.parse(iso));
+    const lRef: RefTable = {
+      columns: [
+        { name: "id", type: "UInt8" },
+        { name: "sym", type: "String" },
+        { name: "ts", type: "DateTime64(3, 'UTC')" },
+        { name: "l_rec", type: "DateTime64(3, 'UTC')" },
+      ],
+      rows: [
+        ["1", "SPY", ms("2026-01-01T10:00:00.000Z"), ms("2026-01-01T10:05:00.000Z")],
+        ["2", "SPY", ms("2026-01-01T10:02:00.000Z"), ms("2026-01-01T10:15:00.000Z")],
+        ["3", "SPY", ms("2026-01-01T09:59:00.000Z"), ms("2026-01-01T10:15:00.000Z")],
+      ],
+    };
+    const rRef: RefTable = {
+      columns: [
+        { name: "sym", type: "String" },
+        { name: "ts", type: "DateTime64(3, 'UTC')" },
+        { name: "r_rec", type: "DateTime64(3, 'UTC')" },
+        { name: "seq", type: "Nullable(UInt32)" },
+        { name: "ver", type: "UInt8" },
+        { name: "px", type: "Float64" },
+        { name: "opt_px", type: "Nullable(Float64)" },
+        { name: "tags", type: "Array(String)" },
+      ],
+      rows: [
+        ["SPY", ms("2026-01-01T10:00:00.000Z"), ms("2026-01-01T10:05:00.000Z"), "1", "10", "101", null, '["a","b","c"]'],
+        ["SPY", ms("2026-01-01T10:00:00.000Z"), ms("2026-01-01T10:05:00.000Z"), "1", "20", "102", "50", '["d","e"]'],
+        ["SPY", ms("2026-01-01T10:00:00.000Z"), ms("2026-01-01T10:05:00.000Z"), "2", "10", "103", "60", '["f"]'],
+        ["SPY", ms("2026-01-01T10:00:00.000Z"), ms("2026-01-01T10:05:00.000Z"), null, "30", "104", null, '["g","h"]'],
+        ["SPY", ms("2026-01-01T10:02:00.000Z"), ms("2026-01-01T10:15:00.000Z"), "5", "1", "201", "70", '["x","y","z"]'],
+        ["SPY", ms("2026-01-01T10:02:00.000Z"), ms("2026-01-01T10:15:00.000Z"), "1", "2", "202", null, '["u","v"]'],
+        ["SPY", ms("2026-01-01T10:02:00.000Z"), ms("2026-01-01T10:20:00.000Z"), "0", "99", "999", "999", '["future"]'],
+      ],
+    };
+    const refTables = new Map<string, RefTable>([[`${dbName}.l`, lRef], [`${dbName}.r`, rRef]]);
+
+    const snap = snapshotOf([
+      table(dbName, "l", [["id", "UInt8"], ["sym", "String"], ["ts", "DateTime64(3, 'UTC')"], ["l_rec", "DateTime64(3, 'UTC')"]]),
+      table(dbName, "r", [
+        ["sym", "String"], ["ts", "DateTime64(3, 'UTC')"], ["r_rec", "DateTime64(3, 'UTC')"],
+        ["seq", "Nullable(UInt32)"], ["ver", "UInt8"], ["px", "Float64"], ["opt_px", "Nullable(Float64)"], ["tags", "Array(String)"],
+      ]),
+    ]);
+    const conn = await connect({ url: "http://engine.invalid", transport: db.transport(), snapshot: snap });
+
+    const matrix: readonly Record<string, string | number>[] = [
+      { join_use_nulls: 0, aggregate_functions_null_for_empty: 0 },
+      { join_use_nulls: 1, aggregate_functions_null_for_empty: 0 },
+      { join_use_nulls: 0, aggregate_functions_null_for_empty: 1 },
+      { join_use_nulls: 1, aggregate_functions_null_for_empty: 1 },
+    ];
+
+    const verifyAsof = async (label: string, frame: any, due: Record<string, string | null>[]) => {
+      for (const settings of matrix) {
+        assert.deepEqual(db.run(frame, settings), due, `${label} (${JSON.stringify(settings)})`);
+      }
+      const ans = interpret(JSON.parse(canonicalize(frame.toIR())), refTables, new Map());
+      assert.equal(compare(due, ans), undefined, `${label}: reference interpreter mismatch`);
+      const res = await conn.attach(frame).collect();
+      assert.equal(res.meta.schemaDrift, undefined, `${label}: schemaDrift`);
+    };
+
+    // 1a. Backward tieBreak: desc("seq") (nulls: "last" -> NULL wins at 10:00; seq=0 wins at 10:02)
+    await verifyAsof(
+      "backward desc(seq)",
+      L.asofJoin(R, { on: "sym", time: ["ts", "ts"], tieBreak: desc("seq"), suffix: "_r" })
+        .select("id", "seq", "ver", "px")
+        .sortBy("id"),
+      [
+        { id: "1", seq: null, ver: "30", px: "104" },
+        { id: "2", seq: "0", ver: "99", px: "999" },
+        { id: "3", seq: null, ver: null, px: null },
+      ],
+    );
+
+    // 1b. Backward multi-key mixed direction: [{ by: "seq", dir: "desc", nulls: "first" }, asc("ver")]
+    await verifyAsof(
+      "backward desc(seq) nulls first + asc(ver)",
+      L.asofJoin(R, { on: "sym", time: ["ts", "ts"], tieBreak: [{ by: "seq", dir: "desc", nulls: "first" }, asc("ver")], suffix: "_r" })
+        .select("id", "seq", "ver", "px")
+        .sortBy("id"),
+      [
+        { id: "1", seq: "1", ver: "20", px: "102" },
+        { id: "2", seq: "0", ver: "99", px: "999" },
+        { id: "3", seq: null, ver: null, px: null },
+      ],
+    );
+
+    // 1c. Backward multi-key same direction: [{ by: "seq", dir: "desc", nulls: "first" }, desc("ver")]
+    await verifyAsof(
+      "backward desc(seq) nulls first + desc(ver)",
+      L.asofJoin(R, { on: "sym", time: ["ts", "ts"], tieBreak: [{ by: "seq", dir: "desc", nulls: "first" }, desc("ver")], suffix: "_r" })
+        .select("id", "seq", "ver", "px")
+        .sortBy("id"),
+      [
+        { id: "1", seq: "1", ver: "10", px: "101" },
+        { id: "2", seq: "0", ver: "99", px: "999" },
+        { id: "3", seq: null, ver: null, px: null },
+      ],
+    );
+
+    // 1d. Dual-clock backward + mixed-direction tieBreak (excludes future r_rec=10:20 row G)
+    await verifyAsof(
+      "dual-clock backward desc(seq) nulls first + asc(ver)",
+      L.asofJoin(R, {
+        on: "sym",
+        time: ["ts", "ts"],
+        recordedAt: ["l_rec", "r_rec"],
+        tieBreak: [{ by: "seq", dir: "desc", nulls: "first" }, asc("ver")],
+        suffix: "_r",
+      })
+        .select("id", "seq", "ver", "px")
+        .sortBy("id"),
+      [
+        { id: "1", seq: "1", ver: "20", px: "102" },
+        { id: "2", seq: "1", ver: "2", px: "202" },
+        { id: "3", seq: null, ver: null, px: null },
+      ],
+    );
+
+    // 1e. Dual-clock forward + mixed-direction tieBreak (row 3 at 09:59 matches earliest ts=10:00 -> row B)
+    await verifyAsof(
+      "dual-clock forward desc(seq) nulls first + asc(ver)",
+      L.asofJoin(R, {
+        on: "sym",
+        time: ["ts", "ts"],
+        direction: "forward",
+        recordedAt: ["l_rec", "r_rec"],
+        tieBreak: [{ by: "seq", dir: "desc", nulls: "first" }, asc("ver")],
+        suffix: "_r",
+      })
+        .select("id", "seq", "ver", "px")
+        .sortBy("id"),
+      [
+        { id: "1", seq: "1", ver: "20", px: "102" },
+        { id: "2", seq: "1", ver: "2", px: "202" },
+        { id: "3", seq: "1", ver: "20", px: "102" },
+      ],
+    );
+
+    // 2. Agg-grain when() exact ClickHouse nullability + coalesce/greatest/least with subquery()
+    const globalMax = R.filter((r) => r.ver.lt(99)).agg((r) => ({ m: r.px.max() }));
+    const qWhenAgg = R.filter((r) => r.ver.lt(99))
+      .groupBy("sym")
+      .agg((r) => ({
+        tier_nonnull: when([[r.px.sum().gt(500), "hi"], [r.px.sum().gt(100), "mid"]], "lo"),
+        tier_omit: when([[r.px.sum().gt(10_000), "huge"]]),
+        tier_null: when([[r.px.sum().gt(10_000), "huge"]], null),
+        sum_or_subq: when([[count().gt(0), r.px.sum()]], subquery(globalMax)),
+        opt_or_subq: r.opt_px.min().coalesce(subquery(globalMax)),
+        hi_vs_subq: greatest(r.px.min(), subquery(globalMax)),
+        lo_vs_subq: least(r.px.max(), subquery(globalMax)),
+      }));
+    const whenCompiled = qWhenAgg.sql();
+    const whenTypes = db.query(
+      `SELECT toTypeName(tier_nonnull) AS t1, toTypeName(tier_omit) AS t2, toTypeName(tier_null) AS t3 FROM (${whenCompiled.sql}) LIMIT 1`,
+      wireParams(whenCompiled),
+    )[0]!;
+    assert.equal(stripLowCardinality(String(whenTypes["t1"])), "String");
+    assert.equal(stripLowCardinality(String(whenTypes["t2"])), "Nullable(String)");
+    assert.equal(stripLowCardinality(String(whenTypes["t3"])), "Nullable(String)");
+    assert.deepEqual(db.run(qWhenAgg), [
+      {
+        sym: "SPY",
+        tier_nonnull: "hi",
+        tier_omit: null,
+        tier_null: null,
+        sum_or_subq: "813",
+        opt_or_subq: "50",
+        hi_vs_subq: "202",
+        lo_vs_subq: "202",
+      },
+    ]);
+    assert.equal((await conn.attach(qWhenAgg).collect()).meta.schemaDrift, undefined);
+
+    // Row-level coalesce/greatest/least with subquery()
+    const qRowSubq = R.filter((r) => r.ver.eq(10).and(r.seq.eq(1)))
+      .select((r) => ({
+        coal_m: r.opt_px.coalesce(subquery(globalMax)),
+        coal_f: coalesce(r.opt_px, subquery(globalMax)),
+        gr_m: r.px.greatest(subquery(globalMax)),
+        lt_f: least(r.px, subquery(globalMax)),
+      }));
+    assert.deepEqual(db.run(qRowSubq), [{ coal_m: "202", coal_f: "202", gr_m: "202", lt_f: "101" }]);
+    assert.equal((await conn.attach(qRowSubq).collect()).meta.schemaDrift, undefined);
+
+    // 3. arr.at() and arr.slice() with bound Placeholder<string>
+    const qArrParam = R.filter((r) => r.ver.eq(10).and(r.seq.eq(1))).select((r) => ({
+      elem: r.tags.arr.at(param("idx")),
+      sub: r.tags.arr.slice(param("off"), param("len")),
+    }));
+    const arrCompiled = qArrParam.bind({ idx: 2, off: 2, len: 2 }).sql();
+    assert.deepEqual(db.query(arrCompiled.sql, wireParams(arrCompiled)), [{ elem: "b", sub: "['b','c']" }]);
+
+    // 4. resample() with single string `by` and variadic unionByName(..., { allowMissing: false })
+    const qResample = R.filter((r) => r.ver.lt(99))
+      .resample("1m", { on: "ts", by: "sym" })
+      .agg((r) => ({ max_px: r.px.max() }))
+      .sortBy("ts");
+    assert.deepEqual(db.run(qResample), [
+      { sym: "SPY", ts: "2026-01-01 10:00:00.000", max_px: "104" },
+      { sym: "SPY", ts: "2026-01-01 10:02:00.000", max_px: "202" },
+    ]);
+
+    const u1 = R.filter((r) => r.ver.eq(10).and(r.seq.eq(1))).select("sym", "ver");
+    const u2 = R.filter((r) => r.ver.eq(20)).select("ver", "sym");
+    const u3 = R.filter((r) => r.ver.eq(30)).select("sym", "ver");
+    const qUnion = u1.unionByName(u2, u3, { allowMissing: false }).sortBy("ver");
+    assert.deepEqual(db.run(qUnion), [
+      { sym: "SPY", ver: "10" },
+      { sym: "SPY", ver: "20" },
+      { sym: "SPY", ver: "30" },
+    ]);
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+
 

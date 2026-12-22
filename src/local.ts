@@ -16,6 +16,7 @@
 
 import type {
   AggRecord,
+  AnyTable,
   Builtin,
   CanonicalText,
   ChDtype,
@@ -5496,11 +5497,21 @@ class LocalFrameImpl {
       const tbSeen = new Set<string>();
       tieBreak = Object.freeze(
         rawTb.map((item) => {
-          if (typeof item !== "string") fail("E-TYPE", "tieBreak entries must be column names.");
-          const col = rightFrame.#has(item);
-          if (tbSeen.has(col.info.name)) fail("E-DUPCOL", `tieBreak names ${JSON.stringify(col.info.name)} twice.`);
-          tbSeen.add(col.info.name);
-          return sortKey(col.info.name, () => rightFrame.#ns[col.info.name]!.node);
+          const spec = item !== null && typeof item === "object" && !isEx(item) ? (item as { by?: unknown; collate?: unknown }) : undefined;
+          const k = sortKey(item, (by) => {
+            if (typeof by !== "string") {
+              fail("E-TYPE", "asofJoin() tieBreak entries must be right-side column names or sort-key specs.");
+            }
+            const col = rightFrame.#has(by);
+            if (tbSeen.has(col.info.name)) fail("E-DUPCOL", `tieBreak names ${JSON.stringify(col.info.name)} twice.`);
+            tbSeen.add(col.info.name);
+            if (spec?.collate !== undefined && col.rt.kind !== "string" && col.rt.kind !== "any") {
+              fail("E-TYPE", `collate (${JSON.stringify(spec.collate)}) requires a String sort key, not ${col.rt.text || col.rt.kind} (S19).`);
+            }
+            return rightFrame.#ns[col.info.name]!.node;
+          });
+          if (k.collate !== undefined) unsupported(`Sort collation ${JSON.stringify(k.collate)} is not supported in toLocal().`);
+          return k;
         }),
       );
     }
@@ -6399,7 +6410,9 @@ function sealLocalPrototypes(): void {
  * `join`/`leftJoin`/`semiJoin`/`antiJoin` (`inner`, `left`, `full`, `semi`, `anti`, `where`), and `asofJoin`
  * (§5.7, decisions 0118, 0122, 0129, 0133, 0151, 0159, 0172, 0178, 0179, 0183, 0186).
  */
-export function toLocal<S extends Schema>(table: Table<S>, options?: LocalFrameOptions): LocalFrame<S> {
+export function toLocal<S extends Schema>(table: Table<S>, options?: LocalFrameOptions): LocalFrame<S>;
+export function toLocal(table: AnyTable, options?: LocalFrameOptions): LocalFrame<DynamicSchema>;
+export function toLocal(table: AnyTable, options?: LocalFrameOptions): LocalFrame<any> {
   sealLocalPrototypes();
   atMost("toLocal", 2, arguments.length);
   let nowNs: bigint | undefined;
@@ -6420,7 +6433,7 @@ export function toLocal<S extends Schema>(table: Table<S>, options?: LocalFrameO
   // Eagerly check detached state and read columns so errors surface immediately.
   void table.numRows;
   const cols = table.columns.map(toLocalCol);
-  return new LocalFrameImpl(table as unknown as Table, cols, [], false, EMPTY_LOCAL_PROOF, nowNs) as unknown as LocalFrame<S>;
+  return new LocalFrameImpl(table as unknown as Table, cols, [], false, EMPTY_LOCAL_PROOF, nowNs) as unknown as LocalFrame<any>;
 }
 
 registerToLocal(toLocal as unknown as ToLocalFactory);

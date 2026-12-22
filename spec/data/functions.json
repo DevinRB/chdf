@@ -154,7 +154,15 @@
       }
     ],
     "arr.len": [{"receivers": ["array"], "args": [], "options": [], "result": "TInt<64, false>", "nullable": "receiver"}],
-    "arr.at": [{"receivers": ["array"], "args": [{"name": "index", "type": "number | bigint | Expr<TInt | TAny, boolean>"}], "options": [], "result": "E", "nullable": "always"}],
+    "arr.at": [
+      {
+        "receivers": ["array"],
+        "args": [{"name": "index", "type": "number | bigint | Placeholder<string> | Expr<TInt | TAny, boolean>"}],
+        "options": [],
+        "result": "E",
+        "nullable": "always"
+      }
+    ],
     "arr.contains": [{"receivers": ["array"], "args": [{"name": "value", "type": "Lit<E>"}], "options": [], "result": "TBool", "nullable": "receiver"}],
     "arr.map": [
       {"receivers": ["array"], "args": [{"name": "fn", "type": "(item: Expr<E, EN>) => Typed<\"row\", U, UN>"}], "options": [], "result": "TArray<U, UN>", "nullable": "receiver"}
@@ -180,8 +188,8 @@
       {
         "receivers": ["array"],
         "args": [
-          {"name": "offset", "type": "number | bigint | Expr<TInt | TAny, boolean>"},
-          {"name": "length", "type": "number | bigint | Expr<TInt | TAny, boolean>", "optional": true}
+          {"name": "offset", "type": "number | bigint | Placeholder<string> | Expr<TInt | TAny, boolean>"},
+          {"name": "length", "type": "number | bigint | Placeholder<string> | Expr<TInt | TAny, boolean>", "optional": true}
         ],
         "options": [],
         "result": "TArray<E, EN>",
