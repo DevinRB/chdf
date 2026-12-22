@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { ChdfError, cumeDist, denseRank, nthValue, ntile, percentRank, rank, rowNumber, t, tableRef } from "../src/index.ts";
+import { ChdfError, cumeDist, denseRank, nthValue, ntile, percentRank, rank, rowNumber, t, tableRef, windowFunnel } from "../src/index.ts";
 import { derive, DATABASE } from "../tools/reductions.ts";
 import type { ReductionsFile } from "../tools/data.ts";
 
@@ -17,8 +17,8 @@ test("§5.3 [property]: every cell in reductions.json matches engine SQL executi
   assert.deepEqual(derived.problems, [], `on ${derived.server}`);
   assert.deepEqual(derived.cells.map((cell) => [id(cell), cell.result]), file.cells.map((cell) => [id(cell), cell.result]), `on ${derived.server}: derived cells differ from reductions.json`);
   assert.deepEqual(derived.unknown.map((cell) => [id(cell), cell.waits]), file.unknown.map((cell) => [id(cell), cell.waits]));
-  // All 5 scopes (none, over, cum, roll.rows, roll.time) across all 29 kernels (568 established, 12 rolling groupArray/groupUniqArray cells unknown; #531).
-  assert.equal(file.cells.length, 568);
+  // All 5 scopes (none, over, cum, roll.rows, roll.time) across all 32 kernels (616 established, 24 rolling array-returning cells unknown; #531, #580).
+  assert.equal(file.cells.length, 616);
   assert.ok(file.servers.length >= 3, `established on ${file.servers.join(", ")}`);
 });
 
@@ -29,6 +29,9 @@ test("§5.3 [fixture]: pass 1 compiles unscoped reductions where reductions.json
     switch (name) {
       case "cov": case "corr": case "wavg": case "argMax": case "argMin": return r.x[name](r.y);
       case "quantile": return r.x.quantile(0.5);
+      case "quantiles": return r.x.quantiles([0.25, 0.75]);
+      case "topK": return r.g.topK(2);
+      case "windowFunnel": return windowFunnel("1h", r.ts, r.k.eq(1), r.y.gt(0));
       case "stringAgg": return r.g.stringAgg(",");
       case "ewm": return r.x.ewm({ halflife: { rows: 2 } });
       case "ntile": return ntile(3);
@@ -63,5 +66,5 @@ test("§5.3 [fixture]: pass 1 compiles unscoped reductions where reductions.json
     else if (result === "unknown") assert.equal(refused?.code, "E-CAPABILITY", `${cell} is unestablished, but pass 1 ${refused ? `rejected it with ${refused.code}` : "compiled it"}`);
     else assert.equal(refused?.code, (result as { error: string }).error, cell);
   }
-  assert.equal(asked, 116);
+  assert.equal(asked, 128);
 });

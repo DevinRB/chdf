@@ -37,7 +37,9 @@ export function stepOrigins(
   switch (next.kind) {
     case "project": return of(next.exprs, next.mode === "assign" ? new Map(was) : undefined);
     case "aggregate": {
-      const at = of(next.keys);
+      const at = next.modifier !== undefined
+        ? new Map<string, ColumnOrigin | undefined>(next.keys.map(([name]) => [name, undefined]))
+        : of(next.keys);
       for (const [name] of next.measures) at.set(name, undefined);
       return at;
     }
@@ -93,6 +95,13 @@ export function stepOrigins(
     case "explode": {
       const nextMap = new Map(was);
       nextMap.set(next.as, undefined);
+      return nextMap;
+    }
+    case "unpivot": {
+      const nextMap = new Map(was);
+      for (const col of next.columns) nextMap.delete(col);
+      nextMap.set(next.nameAs, undefined);
+      nextMap.set(next.valueAs, undefined);
       return nextMap;
     }
     case "filter": case "sort": case "limit": case "limitBy": case "distinct": case "latestBy": case "annotate": case "expect":

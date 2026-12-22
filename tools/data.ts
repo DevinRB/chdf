@@ -785,7 +785,7 @@ export function signaturesTable(contracts: string, pkgText: string, surfaceText:
 
   // Top-level constructors & namespaces.
   const constructors: Record<string, string> = {};
-  const ctorNames = ["tableRef", "catalog", "connect", "connectFromEnv", "lit", "ago", "agoDate", "now", "count", "window", "rowNumber", "rank", "denseRank", "ntile", "percentRank", "cumeDist", "nthValue", "asc", "desc", "when", "all", "any", "concat", "concatWs", "dictGet", "coalesce", "greatest", "least", "subquery", "expr", "where", "sql", "loadPlan", "canonicalize", "planHash", "rolesOf"];
+  const ctorNames = ["tableRef", "catalog", "connect", "connectFromEnv", "lit", "ago", "agoDate", "now", "count", "windowFunnel", "window", "rowNumber", "rank", "denseRank", "ntile", "percentRank", "cumeDist", "nthValue", "asc", "desc", "when", "all", "any", "concat", "concatWs", "dictGet", "coalesce", "greatest", "least", "subquery", "expr", "where", "sql", "loadPlan", "canonicalize", "planHash", "rolesOf"];
   for (const name of ctorNames) {
     const decls = funcs.get(name);
     if (!decls?.length) continue;
@@ -828,18 +828,19 @@ export function signaturesTable(contracts: string, pkgText: string, surfaceText:
   // Frame verbs, options, inspection & terminals.
   const frameFace = faces.get("Frame")!;
   const frameSigs = interfaceSigs(frameFace, file, taken);
-  const groupedAgg = interfaceSigs(faces.get("Grouped")!, file, taken).get("agg")?.[0] ?? "(build)";
+  const groupedSigs = interfaceSigs(faces.get("Grouped")!, file, taken);
+  const groupedAgg = groupedSigs.get("agg")?.[0] ?? "(build)";
   const resampledAgg = interfaceSigs(faces.get("Resampled")!, file, taken).get("agg")?.[0] ?? "(build)";
 
   const verbNames = [
-    "filter", "qualify", "select", "selectMatching", "drop", "dropMatching", "rename", "renameWith", "assign", "assignEach", "fillNull", "dropNull", "cast", "explode", "sortBy", "limit", "limitBy", "topN", "distinct",
-    "distinctValues", "valueCounts", "countBy", "nanToNull", "last", "groupBy", "agg", "withTotals", "pivot", "resample",
-    "join", "leftJoin", "fullJoin", "crossJoin", "semiJoin", "antiJoin", "asofJoin", "union", "unionByName", "dedup", "latestBy", "pipe", "final", "tap", "untyped", "typed",
+    "filter", "qualify", "select", "selectMatching", "drop", "dropMatching", "rename", "renameWith", "assign", "assignEach", "fillNull", "dropNull", "cast", "explode", "unpivot", "sortBy", "limit", "limitBy", "topN", "distinct",
+    "distinctValues", "valueCounts", "countBy", "nanToNull", "last", "groupBy", "agg", "withTotals", "withRollup", "withCube", "pivot", "resample",
+    "join", "leftJoin", "fullJoin", "crossJoin", "semiJoin", "antiJoin", "asofJoin", "union", "unionByName", "dedup", "latestBy", "pipe", "final", "sample", "tap", "untyped", "typed",
     "bind", "cached", "expect", "withRoles",
   ];
   const verbs: Record<string, string> = {};
   for (const name of verbNames) {
-    const list = frameSigs.get(name);
+    const list = frameSigs.get(name) ?? groupedSigs.get(name);
     if (!list?.length) continue;
     const suffix = name === "groupBy" ? `.agg${groupedAgg}` : name === "resample" ? `.agg${resampledAgg}` : "";
     const key = name === "groupBy" ? "groupBy().agg()" : name === "resample" ? "resample().agg()" : name === "pipe" ? "pipe(fn)" : name;

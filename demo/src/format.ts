@@ -1051,7 +1051,7 @@ export function annotateCanonicalSource(source: string): string {
 export function labelForPlanNode(node: PlanNode): string {
   switch (node.kind) {
     case "scan":
-      return `scan(${node.table})`;
+      return node.sample ? `scan(${node.table}, sample)` : `scan(${node.table})`;
     case "view":
       return `view(${node.database}.${node.name})`;
     case "inline":
@@ -1064,6 +1064,8 @@ export function labelForPlanNode(node: PlanNode): string {
       return node.mode === "select" ? "select" : "assign";
     case "aggregate":
       if (node.bucket) return "resample + agg";
+      if (node.modifier === "rollup") return "groupBy + withRollup + agg";
+      if (node.modifier === "cube") return "groupBy + withCube + agg";
       if (node.keys.length > 0) return "groupBy + agg";
       return "agg";
     case "sort":
@@ -1088,6 +1090,8 @@ export function labelForPlanNode(node: PlanNode): string {
       return "union";
     case "explode":
       return node.outer ? `explode(${node.column}, outer)` : `explode(${node.column})`;
+    case "unpivot":
+      return `unpivot(${node.columns.join(", ")})`;
     case "annotate":
       return "withRoles";
     case "expect":

@@ -22,14 +22,27 @@ import { fnName, ident, paramName, typeText, userName } from "./classify.ts";
 import { attachErrorLocation, fail, notYet } from "./errors.ts";
 import { INSTANT, UNKNOWN, absoluteType, arithmeticType, bucketRt, magnitude, negatedType, nodeType, powerType, quotientType, stepPrecision, sumType, widenedType, zoneOf, type Node, type SortKey } from "./expr.ts";
 import { INSPECT, formatCompiledSummary } from "./format.ts";
-import { IR_VERSION, canonicalText, planHash, type PlanNode } from "./plan.ts";
+import { IR_VERSION, canonicalText, planHash, type PlanNode, type SampleSpec } from "./plan.ts";
 import type { Origin } from "./rewrite.ts";
 import type { Facts } from "./roles.ts";
 import { ledgerOf, type Proof } from "./evidence.ts";
-import { ANY, BOOL, FLOAT, UINT64, arrayOf, fullKeyType, isNonScalarOuter, joinKeys, laterClockType, meetsNothing, nullable, quoteLabel, resolveUnionSchema, t, type KeyForm, type RType } from "./types.ts";
+import { ANY, BOOL, FLOAT, UINT64, arrayOf, fullKeyType, isNonScalarOuter, joinKeys, laterClockType, meetsNothing, nullable, quoteLabel, resolveUnionSchema, t, unionColType, type KeyForm, type RType } from "./types.ts";
 import type { Canonical } from "./value.ts";
 
 const escapeType = (s: string): string => s.replaceAll("\\", "\\\\").replaceAll("'", "\\'");
+const sampleNum = (n: number): string => {
+  const s = String(n);
+  if (!/[eE]/.test(s)) return s;
+  const m = /^(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/.exec(s);
+  if (!m) return s;
+  const [, whole = "0", frac = "", expStr = "0"] = m;
+  const exp = Number(expStr);
+  const digits = whole + frac;
+  const pos = whole.length + exp;
+  if (pos <= 0) return `0.${"0".repeat(-pos)}${digits}`;
+  if (pos >= digits.length) return `${digits}${"0".repeat(pos - digits.length)}`;
+  return `${digits.slice(0, pos)}.${digits.slice(pos)}`;
+};
 const outerDefault = (rt: RType): Frag => `defaultValueOfTypeName('${escapeType(typeText(nullable(rt, false).text))}')`;
 /** Project a column from a possibly unmatched outer-join side under S8 (decision 0178). */
 const outerExpr = (matchedCond: Frag, val: Frag, rt: RType, guardCond = false, wrapNullable = false): Frag =>
@@ -580,8 +593,10 @@ interface Stage {
   dynamic?: true;
   /** ClickHouse `FINAL` table scan modifier (emitted after `AS alias`, decision 0136). */
   final?: true;
-  /** ClickHouse `[LEFT] ARRAY JOIN expr AS alias` clause for `explode()` (decision 0139). */
-  arrayJoin?: { readonly at: At; readonly left: boolean; readonly expr: Frag; readonly alias: string };
+  /** ClickHouse `SAMPLE <k> [OFFSET <m>]` table scan modifier (emitted after `FINAL`, decision 0193). */
+  sample?: SampleSpec;
+  /** ClickHouse `[LEFT] ARRAY JOIN expr AS alias, ...` clause for `explode()` and `unpivot()` (decisions 0139, 0193). */
+  arrayJoin?: { readonly at: At; readonly left: boolean; readonly items: readonly { readonly expr: Frag; readonly alias: string }[] };
   /**
    * A join (S6 to S9): `source` is its whole FROM, both sides and what they are joined on, and `alias` names nothing in it. Its
    * columns are each a side's, read by the names that side was given, and a condition of the join reads them by side (`sides`).
@@ -589,7 +604,7 @@ interface Stage {
   sides?: { readonly left: ReadonlyMap<string, Column>; readonly right: ReadonlyMap<string, Column> };
   cols: readonly Column[];
   readonly where: Clause[];
-  group: { readonly at: At; readonly keys: readonly Frag[] } | null;
+  group: { readonly at: At; readonly keys: readonly Frag[]; readonly modifier?: "rollup" | "cube" } | null;
   readonly having: Clause[];
   distinct: At | null;
   order: { readonly at: At; readonly keys: readonly Frag[]; readonly parts?: readonly { readonly sql: Frag; readonly rt: RType; readonly suffix: string }[] } | null;
@@ -968,7 +983,7 @@ class Printer {
     // A window is evaluated after WHERE, GROUP BY and HAVING, and may not stand inside another window or a reduction: a verb that
     // uses a column holding one inside an expression or a clause reads it by name from the next stage (S17, S18).
     const windowed = inside && [...inside.keys()].some((name) => this.#col(stage, name).windowed);
-    if (fits && !stage.sealed && !large && !flagged && !windowed && !(this.#apart && stage.verbs > 0)) {
+    if (fits && !stage.sealed && !stage.group?.modifier && !large && !flagged && !windowed && !(this.#apart && stage.verbs > 0)) {
       stage.verbs++;
       stage.last = at;
       return stage;
@@ -1080,6 +1095,7 @@ class Printer {
       const allCols = this.bound.sources.get(name) ?? [];
       const opened = this.#open(span(at, name), keepCols(allCols), at);
       if (node.final) opened.final = true;
+      if (node.sample) opened.sample = node.sample;
       if (allCols.length === 0) opened.dynamic = true;
       // On 26.8 without the analyzer, a filter that folds to a constant is named by its text (`0`, `false`, `_CAST(0, 'UInt8')`),
       // and a column of the table with that name is taken for it: wrong rows (experiment E16). A table with a column named as an
@@ -1267,8 +1283,34 @@ class Printer {
             return expr.kind === "agg" || expr.kind === "aggCall" ? { ...made, measure: true } : made;
           });
           const grouped = keys.map((key, i) => this.#keyed(key, s, below(at, "keys", i, 1)));
-          s.group = { at, keys: grouped.map((key) => this.#value(key, s)) };
-          s.cols = [...grouped, ...measures];
+          const groupKeys = grouped.map((key) => this.#value(key, s));
+          const outKeys = node.modifier !== undefined
+            ? grouped.map((key, i): Column => {
+                const kSql = groupKeys[i]!;
+                const outRt = nullable(key.rt, true);
+                if (key.rt.kind === "any") {
+                  return {
+                    name: key.name,
+                    rt: outRt,
+                    sql: span(key.named, "if(grouping(", kSql, ") = 1, NULL, toNullable(", kSql, "))"),
+                    size: key.size + 1,
+                    named: key.named,
+                  };
+                }
+                const innerType = typeText(nullable(key.rt, false).text);
+                const nullType = `Nullable(${innerType})`;
+                const kVal: Frag = key.rt.kind === "bool" && key.uint8Bool ? ["toBool(", kSql, ")"] : kSql;
+                return {
+                  name: key.name,
+                  rt: outRt,
+                  sql: span(key.named, "if(grouping(", kSql, `) = 1, CAST(NULL AS ${nullType}), CAST(`, kVal, ` AS ${nullType}))`),
+                  size: key.size + 1,
+                  named: key.named,
+                };
+              })
+            : grouped;
+          s.group = { at, keys: groupKeys, ...(node.modifier !== undefined ? { modifier: node.modifier } : {}) };
+          s.cols = [...outKeys, ...measures];
           delete s.dynamic;
         });
       }
@@ -1329,16 +1371,56 @@ class Printer {
           const expr: Frag = item.nullable
             ? ["if(empty(", arrRef, `), [CAST(NULL AS Nullable(${innerType}))], `, arrRef, ")"]
             : ["if(empty(", arrRef, `), [CAST(NULL AS Nullable(${innerType}))], arrayMap(${X} -> CAST(${X} AS Nullable(${innerType})), `, arrRef, "))"];
-          stage.arrayJoin = { at, left: false, expr, alias: elemAlias };
+          stage.arrayJoin = { at, left: false, items: [{ expr, alias: elemAlias }] };
         } else {
           outRt = item;
-          stage.arrayJoin = { at, left: node.outer, expr: arrRef, alias: elemAlias };
+          stage.arrayJoin = { at, left: node.outer, items: [{ expr: arrRef, alias: elemAlias }] };
         }
         const elemCol: Column = { name: node.as, rt: outRt, sql: elemAlias, size: 1, named: at };
         stage.cols = node.as === node.column
           ? stage.cols.map((c) => (c.name === node.column ? elemCol : c))
           : [...stage.cols, elemCol];
         return stage;
+      }
+      case "unpivot": {
+        const srcCols0 = node.columns.map((name) => this.#col(stage!, name));
+        const fits = !stage.where.length && !stage.group && !stage.distinct && !stage.limit && !stage.limitBy && !stage.order && !stage.windowed && !stage.sealed && !stage.arrayJoin && srcCols0.every((c) => c.sql === undefined);
+        stage = this.#join(stage, at, fits);
+        const s = stage;
+        const srcCols = node.columns.map((name) => this.#col(s, name));
+        let valRt = srcCols[0]!.rt;
+        for (let i = 1; i < srcCols.length; i++) {
+          const merged = unionColType(valRt, srcCols[i]!.rt);
+          if (typeof merged === "string") return defect(`unpivot incompatible types: ${merged}`);
+          valRt = merged;
+        }
+        const namesParam = this.#litParam("Array(String)", [...node.columns] as unknown as Canonical);
+        const castVals: Frag[] = srcCols.map((c): Frag => {
+          const ref = this.#value(c, s);
+          if (valRt.kind === "any") return c.rt.kind === "bool" && c.uint8Bool ? ["toBool(", ref, ")"] : ref;
+          if (c.rt.text === valRt.text && c.rt.nullable === valRt.nullable) {
+            const base = c.rt.kind === "bool" && c.uint8Bool ? ["toBool(", ref, ")"] : ref;
+            return hasFloat(valRt) ? ["materialize(", base, ")"] : base;
+          }
+          return this.#castFullKey(ref, c.rt, valRt, c.uint8Bool);
+        });
+        const nameAlias = `${RESERVED}u0`;
+        const valAlias = `${RESERVED}u1`;
+        const valsArr: Frag = ["[", ...joined(castVals, ", "), "]"];
+        s.arrayJoin = {
+          at,
+          left: false,
+          items: [
+            { expr: namesParam, alias: nameAlias },
+            { expr: valsArr, alias: valAlias },
+          ],
+        };
+        const unpivoted = new Set(node.columns);
+        const preserved = s.cols.filter((c) => !unpivoted.has(c.name));
+        const nameCol: Column = { name: node.nameAs, rt: t.String.rt, sql: nameAlias, size: 1, named: at };
+        const valCol: Column = { name: node.valueAs, rt: valRt, sql: valAlias, size: 1, named: at };
+        s.cols = [...preserved, nameCol, valCol];
+        return s;
       }
       case "limit": {
         stage = this.#join(stage, at, !stage.limit, undefined, undefined, undefined, true);
@@ -1980,7 +2062,7 @@ class Printer {
       const uNames = target.map((_, i) => `${RESERVED}${tag}${i}`);
       const floatTarget = target.some((c) => hasFloat(c.rt));
       const branchFrag = (raw: Stage): Frag => {
-        const s = raw.sealed || raw.distinct || raw.cols.length !== target.length || (raw.group && raw.group.keys.length === 0 && floatTarget) || raw.cols.some((c, i) => c.name !== target[i]?.name || c.rt.text !== target[i]?.rt.text || c.rt.nullable !== target[i]?.rt.nullable)
+        const s = raw.sealed || raw.distinct || Boolean(raw.group?.modifier) || raw.cols.length !== target.length || (raw.group && raw.group.keys.length === 0 && floatTarget) || raw.cols.some((c, i) => c.name !== target[i]?.name || c.rt.text !== target[i]?.rt.text || c.rt.nullable !== target[i]?.rt.nullable)
           ? this.#close(raw, at)
           : raw;
         const byName = new Map(s.cols.map((c) => [c.name, c]));
@@ -2018,7 +2100,7 @@ class Printer {
     const uNames = target.map((_, i) => `${RESERVED}${tag}${i}`);
     const floatTarget = target.some((c) => hasFloat(c.rt));
     const branchFrag = (raw: Stage): Frag => {
-      const s = raw.sealed || raw.cols.length !== target.length || (raw.group && raw.group.keys.length === 0 && floatTarget)
+      const s = raw.sealed || Boolean(raw.group?.modifier) || raw.cols.length !== target.length || (raw.group && raw.group.keys.length === 0 && floatTarget)
         ? this.#close(raw, at)
         : raw;
       const aligned: Column[] = target.map((tCol) => {
@@ -2664,11 +2746,26 @@ class Printer {
         parts.push(i ? ", " : "", span(c.named, out, " AS ", quote(names ? names(i) : within ? inner(s, i) : c.name)));
       });
     }
-    parts.push(" FROM ", ...(s.sides ? [s.source] : [s.source, " AS ", s.alias, ...(s.final ? [" FINAL"] : [])]));
-    if (s.arrayJoin) parts.push(" ", span(s.arrayJoin.at, s.arrayJoin.left ? "LEFT ARRAY JOIN " : "ARRAY JOIN ", s.arrayJoin.expr, " AS ", s.arrayJoin.alias));
+    const sampleFrag: Frag[] = s.sample
+      ? [` SAMPLE ${sampleNum(s.sample.k)}${s.sample.offset !== undefined ? ` OFFSET ${sampleNum(s.sample.offset)}` : ""}`]
+      : [];
+    parts.push(" FROM ", ...(s.sides ? [s.source] : [s.source, " AS ", s.alias, ...(s.final ? [" FINAL"] : []), ...sampleFrag]));
+    if (s.arrayJoin) {
+      parts.push(
+        " ",
+        span(
+          s.arrayJoin.at,
+          s.arrayJoin.left ? "LEFT ARRAY JOIN " : "ARRAY JOIN ",
+          ...joined(s.arrayJoin.items.map((item): Frag => [item.expr, " AS ", item.alias]), ", "),
+        ),
+      );
+    }
     const clause = (at: At, word: string, items: readonly Frag[], between: string): void => void parts.push(" ", span(at, word, ...joined(items, between)));
     if (s.where.length) clause(s.where.at(-1)!.at, "WHERE ", s.where.map((w) => w.sql), " AND ");
-    if (s.group?.keys.length) clause(s.group.at, "GROUP BY ", s.group.keys, ", ");
+    if (s.group?.keys.length) {
+      const mod = s.group.modifier === "rollup" ? " WITH ROLLUP" : s.group.modifier === "cube" ? " WITH CUBE" : "";
+      parts.push(" ", span(s.group.at, "GROUP BY ", ...joined(s.group.keys, ", "), mod));
+    }
     if (s.having.length) clause(s.having.at(-1)!.at, "HAVING ", s.having.map((h) => h.sql), " AND ");
     if (s.order) clause(s.order.at, "ORDER BY ", s.order.keys, ", ");
     if (s.limitBy) parts.push(" ", span(s.limitBy.at, `LIMIT ${s.limitBy.n}${s.limitBy.offset ? ` OFFSET ${s.limitBy.offset}` : ""} BY `, ...joined(s.limitBy.by, ", ")));
@@ -3305,23 +3402,28 @@ class Printer {
           const onRt = on!.rt;
           const isDate = onRt.kind === "date";
           const tickNs = isDate ? 86_400_000_000_000n : 10n ** BigInt(9 - (onRt.precision ?? 0));
-          const wNs = BigInt(scope.frame.length.ns);
-          const offset = scope.frame.closed === "both" ? wNs / tickNs : (wNs - 1n) / tickNs;
+          const backNs = BigInt(scope.frame.length.ns);
+          const backOffset = backNs === 0n ? 0n : scope.frame.closed === "both" ? backNs / tickNs : (backNs - 1n) / tickNs;
+          const fwdNs = scope.frame.following ? BigInt(scope.frame.following.ns) : 0n;
+          const fwdOffset = fwdNs / tickNs;
           const rawTicks: Frag = isDate
             ? ["toInt32(", on!.sql, ")"]
             : onRt.text.startsWith("DateTime64")
               ? ["reinterpretAsInt64(", on!.sql, ")"]
               : ["toInt64(toUInt32(", on!.sql, "))"];
           const tickExpr: Frag = onRt.nullable ? ["ifNull(", rawTicks, isDate ? ", toInt32(0))" : ", toInt64(0))"] : rawTicks;
-          ordered = [partKeys.length ? " " : "", "ORDER BY ", tickExpr, ` ASC NULLS LAST RANGE BETWEEN ${offset} PRECEDING AND CURRENT ROW`];
+          const lowerBound = backNs === 0n ? "CURRENT ROW" : `${backOffset} PRECEDING`;
+          const upperBound = scope.frame.following !== undefined ? `${fwdOffset} FOLLOWING` : "CURRENT ROW";
+          ordered = [partKeys.length ? " " : "", "ORDER BY ", tickExpr, ` ASC NULLS LAST RANGE BETWEEN ${lowerBound} AND ${upperBound}`];
         } else {
           // `cum` and a window of rows: the rows of the partition in its order, which pass 1 held to be total (S1), from the first or
-          // from n − 1 rows back, to the row itself (#254, #255). A frame of rows is the frame of values: no row has a peer.
+          // from n − 1 rows back, to the row itself or `following` rows ahead (#254, #255, decision 0193). A frame of rows is the frame of values: no row has a peer.
           const order = scope.kind === "cum" ? scope.orderBy : scope.kind === "roll" && scope.frame.kind === "rows" ? scope.frame.orderBy : null;
           const path = scope.kind === "cum" ? ["scope", "orderBy"] : ["scope", "frame", "orderBy"];
           const back = scope.kind === "roll" && scope.frame.kind === "rows" ? `${scope.frame.n - 1} PRECEDING` : "UNBOUNDED PRECEDING";
+          const fwd = scope.kind === "roll" && scope.frame.kind === "rows" && scope.frame.following !== undefined ? `${scope.frame.following} FOLLOWING` : "CURRENT ROW";
           ordered = order
-            ? [partKeys.length ? " " : "", "ORDER BY ", ...joined(order.map((key, i): Frag => [this.expr(key.expr, below(at, ...path, i, "expr"), stage).sql, sortSuffix(key)]), ", "), ` ROWS BETWEEN ${back} AND CURRENT ROW`]
+            ? [partKeys.length ? " " : "", "ORDER BY ", ...joined(order.map((key, i): Frag => [this.expr(key.expr, below(at, ...path, i, "expr"), stage).sql, sortSuffix(key)]), ", "), ` ROWS BETWEEN ${back} AND ${fwd}`]
             : [];
         }
         const clause: Frag = [...partition, ...ordered];
@@ -3669,6 +3771,107 @@ class Printer {
         const qfn = node.options.approx ? "quantile" : "quantileExactInclusive";
         const qarg = wideInt || isDec ? float(keyed[0]!, input.rt) : keyed[0]!;
         return { sql: [CALL, `${fn(qfn)}OrNull(${pSlot})(`, qarg, ")", OVER], rt: nullable(FLOAT) };
+      }
+      case "quantiles": {
+        const ps = node.options.ps ?? ["0.5"];
+        const pSlots = ps.map((p) => this.#litParam("Float64", p));
+        const wideInt = input.rt.kind === "int" && (input.rt.bits ?? 0) >= 128;
+        const isDec = input.rt.kind === "decimal";
+        if ((wideInt || isDec) && distinct && !node.options.approx) {
+          const arr: Frag = [`arraySort(arrayMap(${Y} -> toFloat64(${Y}), `, CALL, "groupUniqArray(", arg, ")", OVER, "))"];
+          const pArr: Frag = ["[", ...joined(pSlots, ", "), "]"];
+          return {
+            sql: let1(
+              (x) => [
+                "if(empty(", x, "), CAST([] AS Array(Float64)), ",
+                `arrayMap(${Y} -> if(toUInt64(floor(${Y})) + 1 >= length(`, x, "), ", x, "[length(", x, ")], ", x, `[toUInt64(floor(${Y})) + 1] + (${Y} - floor(${Y})) * (`, x, `[toUInt64(floor(${Y})) + 2] - `, x, `[toUInt64(floor(${Y})) + 1])), arrayMap(_chdf_p -> (length(`, x, ") - 1) * _chdf_p, ", pArr, ")))",
+              ],
+              arr,
+            ),
+            rt: arrayOf(FLOAT),
+          };
+        }
+        const qfn = node.options.approx ? "quantiles" : "quantilesExactInclusive";
+        const qarg = wideInt || isDec ? float(keyed[0]!, input.rt) : keyed[0]!;
+        return {
+          sql: [
+            "if(", counted(), " = 0, CAST([] AS Array(Float64)), ",
+            CALL, `${fn(qfn)}(`, ...joined(pSlots, ", "), ")(", qarg, ")", OVER,
+            ")",
+          ],
+          rt: arrayOf(FLOAT),
+        };
+      }
+      case "topK": {
+        const kSlot = this.#litParam("UInt64", String(node.options.n ?? 1));
+        const lfArgs: Frag[] = node.options.loadFactor !== undefined ? [", ", this.#litParam("UInt64", String(node.options.loadFactor))] : [];
+        const rawVal: Frag = input.rt.kind === "bool" && input.uint8Bool ? ["toBool(", input.sql, ")"] : input.sql;
+        const val = identity(rawVal, input.rt);
+        const chFn = `topK${condition ? "If" : ""}`;
+        return {
+          sql: [CALL, `${chFn}(`, kSlot, ...lfArgs, ")(", val, ...(condition ? [", ", condition] : []), ")", OVER],
+          rt: arrayOf(nullable(input.rt, false)),
+        };
+      }
+      case "windowFunnel": {
+        const tsInput = inputs[0]!;
+        const tsRt = tsInput.rt;
+        const winOpt = node.options.window;
+        if (winOpt === undefined) return defect("windowFunnel missing window");
+        const tsRaw: Frag = tsRt.nullable ? ["assumeNotNull(", tsInput.sql, ")"] : tsInput.sql;
+        let tsExpr: Frag;
+        let wTicks: bigint;
+        if (tsRt.kind === "time") {
+          const wNs = BigInt((winOpt as FixedDuration).ns);
+          if (tsRt.text.startsWith("DateTime64")) {
+            const tickNs = 10n ** BigInt(9 - (tsRt.precision ?? 0));
+            wTicks = wNs / tickNs;
+            tsExpr = ["bitXor(reinterpretAsUInt64(reinterpretAsInt64(", tsRaw, ")), toUInt64(9223372036854775808))"];
+          } else {
+            wTicks = wNs / 1_000_000_000n;
+            tsExpr = tsRaw;
+          }
+        } else if (tsRt.kind === "date") {
+          wTicks = BigInt((winOpt as FixedDuration).ns) / 86_400_000_000_000n;
+          tsExpr = tsRt.text === "Date32"
+            ? ["bitXor(reinterpretAsUInt64(toInt64(toInt32(", tsRaw, "))), toUInt64(9223372036854775808))"]
+            : ["toUInt64(toUInt16(", tsRaw, "))"];
+        } else if (tsRt.kind === "int") {
+          if ((tsRt.bits ?? 64) > 64) {
+            return notYet(`Compiling windowFunnel() on ${tsRt.text || tsRt.kind}`, "ClickHouse windowFunnel() accepts Date, DateTime, and 64-bit integer timestamps.");
+          }
+          wTicks = BigInt(winOpt as number);
+          tsExpr = tsRt.signed === false
+            ? tsRaw
+            : ["bitXor(reinterpretAsUInt64(toInt64(", tsRaw, ")), toUInt64(9223372036854775808))"];
+        } else {
+          wTicks = typeof winOpt === "number" ? BigInt(winOpt) : BigInt(winOpt.ns) / 1_000_000_000n;
+          tsExpr = tsRaw;
+        }
+        const condExprs: Frag[] = inputs.slice(1).map((c): Frag =>
+          c.rt.nullable ? ["ifNull(", c.sql, c.uint8Bool ? ", 0)" : ", false)"] : c.sql,
+        );
+        const rowConds: Frag[] = [];
+        if (condition) rowConds.push(condition);
+        if (tsRt.nullable) rowConds.push(["isNotNull(", tsInput.sql, ")"]);
+        const wfCond: Frag | undefined =
+          rowConds.length === 2 ? ["(", rowConds[0]!, " AND ", rowConds[1]!, ")"] : rowConds[0];
+        const wSlot = this.#litParam("UInt64", wTicks.toString());
+        const modeArgs: Frag[] = node.options.mode ? [", ", this.#litParam("String", node.options.mode)] : [];
+        const chFn = wfCond ? "windowFunnelIf" : "windowFunnel";
+        const callSql: Frag = [
+          CALL,
+          `${chFn}(`,
+          wSlot,
+          ...modeArgs,
+          ")(",
+          tsExpr,
+          ...condExprs.flatMap((ce): Frag[] => [", ", ce]),
+          ...(wfCond ? [", ", wfCond] : []),
+          ")",
+          OVER,
+        ];
+        return { sql: ["ifNull(", callSql, ", toUInt8(0))"], rt: t.UInt8.rt };
       }
       // NULL below ddof + 1 values (S12); the thresholds are the printer's own constants, written as they are (decision 0041).
       case "var": case "std": {

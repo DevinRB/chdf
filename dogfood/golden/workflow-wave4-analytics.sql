@@ -1,0 +1,30 @@
+-- workflow-wave4-analytics: Across workflows and trigger events (with hierarchical rollups), what are centered 3-run duration averages, multi-quantile distributions, top conclusions, and PR-to-success funnel depths?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .assign(centered_s: duration_s.mean().roll(preceding: 1, following: 1, orderBy: [created_at.asc(), id.asc()], by: [workflow]))
+--     .groupBy(workflow: workflow, event: event).withRollup().agg(runs: count(), dur_qs: duration_s.quantiles(ps: ['0.5', '0.9']), top_conclusions: conclusion.topK(n: 2), pr_to_pass: windowFunnel(created_at, event.eq('pull_request':String), conclusion.eq('success':String), window: 1d), max_centered_s: centered_s.max().round(decimals: 1))
+--     .sortBy(workflow.asc(), event.asc())
+--     .expect(law.causal('time', allowLookahead: ['max_centered_s']))
+-- plan c3c5f67a36d5633013cffa680e5db875
+SELECT _chdf_2.`_chdf_b0` AS `workflow`, _chdf_2.`_chdf_b1` AS `event`, _chdf_2.`_chdf_b2` AS `runs`, _chdf_2.`_chdf_b3` AS `dur_qs`, _chdf_2.`_chdf_b4` AS `top_conclusions`, _chdf_2.`_chdf_b5` AS `pr_to_pass`, _chdf_2.`_chdf_b6` AS `max_centered_s` FROM (SELECT if(grouping(_chdf_1.`_chdf_a0`) = 1, CAST(NULL AS Nullable(String)), CAST(_chdf_1.`_chdf_a0` AS Nullable(String))) AS `_chdf_b0`, if(grouping(_chdf_1.`_chdf_a1`) = 1, CAST(NULL AS Nullable(String)), CAST(_chdf_1.`_chdf_a1` AS Nullable(String))) AS `_chdf_b1`, count() AS `_chdf_b2`, if(count(_chdf_1.`_chdf_a4`) = 0, CAST([] AS Array(Float64)), quantilesExactInclusive({_chdf_p1:Float64}, {_chdf_p2:Float64})(_chdf_1.`_chdf_a4`)) AS `_chdf_b3`, topK({_chdf_p3:UInt64})(_chdf_1.`_chdf_a2`) AS `_chdf_b4`, ifNull(windowFunnel({_chdf_p6:UInt64})(_chdf_1.`_chdf_a3`, (_chdf_1.`_chdf_a1` = {_chdf_p4:String}), (_chdf_1.`_chdf_a2` = {_chdf_p5:String})), toUInt8(0)) AS `_chdf_b5`, roundBankers(maxOrNull(_chdf_1.`_chdf_a5`), {_chdf_p7:Int8}) AS `_chdf_b6` FROM (SELECT _chdf_0.`workflow` AS `_chdf_a0`, _chdf_0.`event` AS `_chdf_a1`, _chdf_0.`conclusion` AS `_chdf_a2`, _chdf_0.`created_at` AS `_chdf_a3`, _chdf_0.`duration_s` AS `_chdf_a4`, avgOrNull(toUInt128(_chdf_0.`duration_s`)) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS `_chdf_a5` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String})) AS _chdf_1 GROUP BY _chdf_1.`_chdf_a0`, _chdf_1.`_chdf_a1` WITH ROLLUP) AS _chdf_2 ORDER BY _chdf_2.`_chdf_b0` ASC NULLS LAST, _chdf_2.`_chdf_b1` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 Float64 = "0.5"
+-- _chdf_p2 Float64 = "0.9"
+-- _chdf_p3 UInt64 = "2"
+-- _chdf_p4 String = "pull_request"
+-- _chdf_p5 String = "success"
+-- _chdf_p6 UInt64 = "86400"
+-- _chdf_p7 Int8 = "1"
+-- on the fixture:
+--   workflow	event	runs	dur_qs	top_conclusions	pr_to_pass	max_centered_s
+--   ci	pull_request	5	[50,66.8]	['success','failure']	2	60.7
+--   ci	push	1	[52,52]	['success']	0	56.7
+--   ci	\N	6	[51,66]	['success','failure']	2	60.7
+--   dependabot-updates	dynamic	2	[54,54.8]	['success']	0	54
+--   dependabot-updates	\N	2	[54,54.8]	['success']	0	54
+--   dogfood	schedule	2	[32,33.6]	['success']	0	32
+--   dogfood	\N	2	[32,33.6]	['success']	0	32
+--   \N	\N	10	[51,62.8]	['success','failure']	2	60.7

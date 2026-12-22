@@ -16,7 +16,7 @@ import type { Advisory, Builtin, Codec, ColumnOrigin, Domain, Duration, FixedDur
 import { BUILTIN_BIND, builtinKeyEffect, hasBuiltin } from "./builtins.ts";
 import { attachErrorLocation, ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, catalogDictionaries, checkFunction, ident, resolveDictionary, serverFunctions, type Functions, type ResolvedDictionary } from "./classify.ts";
-import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, concat, concatWs, count, noNaN, nodeType, nthValue, ranking, rawFrom, serverCall, stringTest, when, widenedType, type Grain, type Node } from "./expr.ts";
+import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, concat, concatWs, count, noNaN, nodeType, nthValue, ranking, rawFrom, serverCall, stringTest, when, widenedType, windowFunnel, type Grain, type Node } from "./expr.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { argByNonUnique, asofPicksUnique, atMostOneRow, ledgerOf, limitByTotal, limitTotal, meets, picksUnique, type Proof } from "./evidence.ts";
 import { DECLARED, Fr, after, factsOf, listed, proofOf, runWithBinderLocation } from "./frame.ts";
@@ -41,15 +41,15 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 // and never half of it.
 
 /** The node kinds with a lowering. */
-const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|limitBy|annotate|expect|join|asofJoin|union|latestBy|explode|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|inSubquery|case|at|dictGet|subquery|lambda|var|agg|shift|call|aggCall|raw)$/;
+const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|limitBy|annotate|expect|join|asofJoin|union|latestBy|explode|unpivot|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|inSubquery|case|at|dictGet|subquery|lambda|var|agg|shift|call|aggCall|raw)$/;
 const DAY = 86_400_000_000_000n;
 const INT64_MAX = 9_223_372_036_854_775_807n;
 const INT128_MAX = (1n << 127n) - 1n;
 const durationText = (d: Duration): string => (d.kind === "calendar" ? `${d.months}mo` : `${d.ns}ns`);
 /** The kernels the printer lowers (`#agg` in sql.ts). Which of their combinations compile is data: the cells below. */
-const KERNELS = /^(count|sum|mean|min|max|nunique|std|var|cov|corr|quantile|wavg|first|last|argMax|argMin|groupArray|groupUniqArray|stringAgg|any|anyLast|ewm|rowNumber|rank|denseRank|ntile|percentRank|cumeDist|nthValue)$/;
-/** The options a lowered kernel may carry (including `approx` on nunique and quantile, S11, and `sep` on stringAgg). */
-const OPTIONS = /^(p|ddof|minCount|n|sep|orderBy|halflife|approx)$/;
+const KERNELS = /^(count|sum|mean|min|max|nunique|std|var|cov|corr|quantile|quantiles|topK|windowFunnel|wavg|first|last|argMax|argMin|groupArray|groupUniqArray|stringAgg|any|anyLast|ewm|rowNumber|rank|denseRank|ntile|percentRank|cumeDist|nthValue)$/;
+/** The options a lowered kernel may carry (including `approx` on nunique/quantile/quantiles, S11, `sep` on stringAgg, `ps`/`loadFactor`/`window`/`mode`). */
+const OPTIONS = /^(p|ps|ddof|minCount|n|loadFactor|window|mode|sep|orderBy|halflife|approx)$/;
 /**
  * The established cells of scope `none` (spec §5.3): `ok`, or an error with its code, from spec/data/cells.json, which is generated
  * from reductions.json. A reduction whose cell is not established refuses by name, whatever the printer could write, until a run of
@@ -255,7 +255,7 @@ function compiles(root: PlanNode, first = false, uniqueOrdered?: ReadonlySet<Nod
 /** The plan nodes, which hold expressions and other plans: an expression in one of them stands in what it says here. */
 const PLAN_KINDS: Readonly<Record<string, string>> = {
   scan: "a scan", view: "a view", inline: "an inline table", rawQuery: "a raw query", filter: "a filter", project: "a projection", drop: "a drop", rename: "a rename", aggregate: "an aggregation", distinct: "a distinct",
-  sort: "a sort key", limit: "a limit", limitBy: "a limitBy", join: "a join's condition", asofJoin: "an as-of join", union: "a union", latestBy: "latestBy", explode: "an explode", annotate: "roles", expect: "a law",
+  sort: "a sort key", limit: "a limit", limitBy: "a limitBy", join: "a join's condition", asofJoin: "an as-of join", union: "a union", latestBy: "latestBy", explode: "an explode", unpivot: "an unpivot", annotate: "roles", expect: "a law",
 };
 
 const WINDOW_PLACES = new Set(["a projection", "a filter", "a sort key"]);
@@ -418,7 +418,7 @@ export function missingLowerings(input: PlanNode | { readonly root: PlanNode }):
     }
     if (!LOWERED.test(node.kind)) record(`Compiling ${written(node.kind)}`);
     const where = PLAN_KINDS[node.kind] ?? "a plan";
-    if (node.kind === "scan" || node.kind === "inline" || node.kind === "drop" || node.kind === "rename" || node.kind === "distinct" || node.kind === "limit" || node.kind === "limitBy" || node.kind === "annotate" || node.kind === "expect") continue;
+    if (node.kind === "scan" || node.kind === "inline" || node.kind === "drop" || node.kind === "rename" || node.kind === "distinct" || node.kind === "limit" || node.kind === "limitBy" || node.kind === "explode" || node.kind === "unpivot" || node.kind === "annotate" || node.kind === "expect") continue;
     if (node.kind === "aggregate") {
       const a = node as Extract<PlanNode, { kind: "aggregate" }>;
       checkExpr(a.keys, where);
@@ -1218,7 +1218,7 @@ class Binder {
         const where = node.where && this.#at(["where"], () => this.ex(node.where!, c, true));
         const boundArgs = node.args.map((part, i) => this.#at(["args", i], () => ex(part)));
         const [arg, other] = boundArgs;
-        const { p, ddof, minCount, n, sep, orderBy, halflife, approx } = node.options;
+        const { p, ps, ddof, minCount, n, loadFactor, window: winOpt, mode, sep, orderBy, halflife, approx } = node.options;
         // An order, where one was written: it is held to the frame's uniqueness evidence before any lowering is (S1).
         const order = orderBy && { orderBy: orderBy.map((key, i) => ({ by: this.#at(["options", "orderBy", i, "expr"], () => ex(key.expr)), dir: key.dir, nulls: key.nulls, ...(key.collate === undefined ? {} : { collate: key.collate }) })) };
         const made =
@@ -1240,6 +1240,14 @@ class Binder {
           : node.kernel === "stringAgg" ? arg.stringAgg(sep)
           : node.kernel === "ewm" ? arg.ewm({ halflife: halflife && "rows" in halflife ? { rows: halflife.rows } : `${halflife!.ns}ns`, ...order })
           : node.kernel === "quantile" ? arg.quantile(Number(p), approx ? { approx } : undefined)
+          : node.kernel === "quantiles" ? arg.quantiles(ps!.map(Number), approx ? { approx } : undefined)
+          : node.kernel === "topK" ? arg.topK(n!, loadFactor !== undefined ? { loadFactor } : undefined)
+          : node.kernel === "windowFunnel" ? windowFunnel({
+              window: typeof winOpt === "number" ? winOpt : `${winOpt!.ns}ns`,
+              on: arg,
+              conditions: boundArgs.slice(1),
+              ...(mode !== undefined ? { mode } : {}),
+            })
           : node.kernel === "nunique" ? arg.nunique(approx ? { approx } : undefined)
           : node.kernel === "sum" && minCount !== undefined ? arg.sum({ minCount })
           : node.kernel === "std" || node.kernel === "var" ? arg[node.kernel]({ ddof })
@@ -1302,16 +1310,39 @@ class Binder {
           }
           if (on.rt.kind === "time" || on.rt.kind === "date") {
             const tickNs = on.rt.kind === "date" ? DAY : 10n ** BigInt(9 - (on.rt.precision ?? 0));
-            const wNs = BigInt(frame.length.ns);
-            const offset = frame.closed === "both" ? wNs / tickNs : (wNs - 1n) / tickNs;
-            if (offset > 2_147_483_646n) {
+            const backNs = BigInt(frame.length.ns);
+            const fwdNs = frame.following ? BigInt(frame.following.ns) : 0n;
+            const backOffset = backNs === 0n ? 0n : frame.closed === "both" ? backNs / tickNs : (backNs - 1n) / tickNs;
+            const fwdOffset = fwdNs / tickNs;
+            if (backOffset > 2_147_483_646n || fwdOffset > 2_147_483_646n) {
               return notYet(
                 `Compiling roll() over time with a window wider than 2,147,483,646 ticks of ${on.rt.text || on.rt.kind}`,
                 "ClickHouse RANGE frames cap numeric offsets at 2,147,483,646 ticks (INT32_MAX - 1). Use a shorter window or a coarser timestamp precision.",
               );
             }
           }
+          if (frame.following !== undefined) {
+            return body.roll({
+              preceding: `${frame.length.ns}ns`,
+              following: `${frame.following.ns}ns`,
+              on,
+              closed: frame.closed,
+              by,
+              minPeriods: scope.minPeriods,
+              support: scope.support,
+            });
+          }
           return body.roll({ window: `${frame.length.ns}ns`, on, closed: frame.closed, by, minPeriods: scope.minPeriods, support: scope.support });
+        }
+        if (frame.following !== undefined) {
+          return body.roll({
+            preceding: frame.n - 1,
+            following: frame.following,
+            orderBy: sorted(frame.orderBy, ["scope", "frame", "orderBy"]),
+            by,
+            minPeriods: scope.minPeriods,
+            support: scope.support,
+          });
         }
         return body.roll({ rows: frame.n, orderBy: sorted(frame.orderBy, ["scope", "frame", "orderBy"]), by, minPeriods: scope.minPeriods, support: scope.support });
       }
@@ -1364,6 +1395,17 @@ class Binder {
               suggestion: desc.viewMeta?.target
                 ? `Call .final() on the underlying target table ${desc.viewMeta.target.database}.${desc.viewMeta.target.table} instead.`
                 : "Remove .final() when querying a view, or query the underlying Replacing/CollapsingMergeTree table directly.",
+            });
+          }
+          if (node.sample && desc?.isView) {
+            const kindLabel = desc.viewKind === "refreshable" ? "a refreshable materialized view"
+              : desc.viewKind === "materialized" ? "a materialized view"
+              : desc.viewKind ? `a ${desc.viewKind} view`
+              : "a view";
+            fail("E-TYPE", `sample() cannot be called on ${desc.database}.${desc.table} because it is ${kindLabel} (${desc.engine}), not a table with a SAMPLE BY clause.`, {
+              suggestion: desc.viewMeta?.target
+                ? `Call .sample() on the underlying target table ${desc.viewMeta.target.database}.${desc.viewMeta.target.table} instead.`
+                : "Remove .sample() when querying a view, or query the underlying MergeTree-family table with a SAMPLE BY clause directly.",
             });
           }
           cols = found;
@@ -1511,6 +1553,26 @@ class Binder {
         // Typed in their groups where there is no bucket: what a measure may be rests on the keys, a level
         // summed at one instant among them (decision 0057). The roles of the result are `after`'s.
         const grouped = node.keys.length > 0;
+        if (node.modifier !== undefined) {
+          const modName = node.modifier === "rollup" ? "withRollup" : "withCube";
+          const g = frame.groupBy(record(node.keys, "keys"));
+          const mod = node.modifier === "rollup" ? g.withRollup() : g.withCube();
+          if (!node.measures.length) {
+            const nullKeys = keys.map((col) => {
+              if (col.rt.kind !== "any" && !SCALAR_KIND.test(col.rt.kind)) {
+                fail("E-TYPE", `${modName}() cannot null-fill non-scalar group key ${JSON.stringify(col.name)} of type ${col.rt.text || col.rt.kind} (S8).`, {
+                  suggestion: `Group by scalar columns when using ${modName}() (ClickHouse cannot make Array, Map, Tuple, or JSON Nullable).`,
+                });
+              }
+              return Object.freeze({ name: col.name, rt: nullable(col.rt, true) });
+            });
+            return after(frame, node, nullKeys);
+          }
+          const built = mod.agg(record(node.measures, "measures"));
+          const out = after(frame, node, built.cols);
+          auditArg(built.node);
+          return out;
+        }
         const built = !node.measures.length && keys.length ? undefined : grouped ? frame.groupBy(record(node.keys, "keys")).agg(record(node.measures, "measures")) : frame.agg(record(node.measures, "measures"));
         const measures = built ? built.cols.slice(grouped ? node.keys.length : 0) : [];
         const out = after(frame, node, [...keys, ...measures]);
@@ -1823,6 +1885,8 @@ class Binder {
       }
       case "explode":
         return frame.explode(node.column, { as: node.as, outer: node.outer });
+      case "unpivot":
+        return frame.unpivot({ columns: node.columns, nameAs: node.nameAs, valueAs: node.valueAs });
       case "union": {
         const inputsPlace = stepPlace(nodePlace, "inputs");
         const others = node.inputs.slice(1).map((inp, i) => this.frame(inp, stepPlace(inputsPlace, i + 1)));
@@ -2016,15 +2080,15 @@ function exprHasKind(root: Node, predicate: (obj: Record<string, unknown>) => bo
 const exprHasEwm = (root: Node): boolean => exprHasKind(root, (obj) => obj["kind"] === "agg" && obj["kernel"] === "ewm");
 const exprHasWindowOrShift = (root: Node): boolean => exprHasKind(root, (obj) => obj["kind"] === "window" || obj["kind"] === "shift");
 
-function exactLargeKernel(root: Node): "nunique" | "quantile" | undefined {
-  let found: "nunique" | "quantile" | undefined;
+function exactLargeKernel(root: Node): "nunique" | "quantile" | "quantiles" | undefined {
+  let found: "nunique" | "quantile" | "quantiles" | undefined;
   exprHasKind(root, (obj) => {
     if (
       obj["kind"] === "agg" &&
-      (obj["kernel"] === "nunique" || obj["kernel"] === "quantile") &&
+      (obj["kernel"] === "nunique" || obj["kernel"] === "quantile" || obj["kernel"] === "quantiles") &&
       (obj["options"] as { approx?: boolean } | undefined)?.approx !== true
     ) {
-      found = obj["kernel"] as "nunique" | "quantile";
+      found = obj["kernel"] as "nunique" | "quantile" | "quantiles";
       return true;
     }
     return false;
@@ -2276,7 +2340,7 @@ function advisePlan(
     }
     if (!reportedExact.has(id)) {
       let srcRows: bigint | undefined;
-      let kernel: "nunique" | "quantile" | undefined;
+      let kernel: "nunique" | "quantile" | "quantiles" | undefined;
       if (node.kind === "aggregate") {
         srcRows = maxRows.get(node.source);
         for (const [, expr] of node.measures) {
@@ -2310,7 +2374,7 @@ function advisePlan(
     if (node.kind !== "scan") return false;
     const cols = sources.get(sourceKey(node.database, node.table));
     const desc = cols && described.get(cols);
-    return Boolean(desc && (desc.sortingKey.length > 0 || desc.rows !== undefined || desc.isView));
+    return Boolean(desc && (desc.sortingKey.length > 0 || desc.rows !== undefined || desc.isView || node.sample !== undefined));
   });
   if (needsPass2Advice) adviseScansAndJoins(root, sources, advice, omitted, flagged, seen);
 
@@ -2821,6 +2885,19 @@ function adviseScansAndJoins(
           );
         }
       }
+      if (node.sample && !desc.samplingKey) {
+        const dedup = `${desc.database}\0${desc.table}\0SAMPLE`;
+        if (!reported.has(dedup)) {
+          reported.add(dedup);
+          advice.push(
+            Object.freeze({
+              code: "A-SAMPLE-NO-KEY",
+              message: `Scan of ${desc.database}.${desc.table} uses sample(), but the catalog snapshot records no SAMPLE BY key on this table (§13).`,
+              suggestion: fixFor("A-SAMPLE-NO-KEY"),
+            }),
+          );
+        }
+      }
       const known = new Set(desc.columns.map((c) => c.name));
       const leadCol = desc.sortingKey.length ? keyColOf(desc.sortingKey[0]!, known) : undefined;
       const keyCols: string[] = [];
@@ -2978,6 +3055,24 @@ function adviseScansAndJoins(
       nextNeeded.add(node.column);
       if (needed.has(node.as) || nonGroup.has(node.as)) nextNG.add(node.column);
       if (filterSort.has(node.as)) nextFS.add(node.column);
+      stack.push({ node: node.source, filters: [], capped, needed: nextNeeded, filterSort: nextFS, nonGroup: nextNG });
+      continue;
+    }
+    if (node.kind === "unpivot") {
+      const nextNeeded = new Set(needed);
+      const nextFS = new Set(filterSort);
+      const nextNG = new Set(nonGroup);
+      nextNeeded.delete(node.nameAs);
+      nextNeeded.delete(node.valueAs);
+      nextFS.delete(node.nameAs);
+      nextFS.delete(node.valueAs);
+      nextNG.delete(node.nameAs);
+      nextNG.delete(node.valueAs);
+      for (const col of node.columns) {
+        nextNeeded.add(col);
+        if (needed.has(node.valueAs) || nonGroup.has(node.valueAs)) nextNG.add(col);
+        if (filterSort.has(node.valueAs)) nextFS.add(col);
+      }
       stack.push({ node: node.source, filters: [], capped, needed: nextNeeded, filterSort: nextFS, nonGroup: nextNG });
       continue;
     }

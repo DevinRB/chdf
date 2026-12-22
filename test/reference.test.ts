@@ -459,6 +459,19 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "Frame.crossJoin": "Cartesian product CROSS JOIN verb (§5.2, #571, decision 0189): test/builders.test.ts, test/roles.test.ts, test/causal.test.ts, test/local.test.ts, and test/engine.test.ts hold it",
   "LocalFrame.fullJoin": "in-memory local full outer join sugar over a fetched Table (§5.7, #571, decision 0189): test/local.test.ts holds it",
   "LocalFrame.crossJoin": "in-memory local Cartesian crossJoin over a fetched Table (§5.7, #571, decision 0189): test/local.test.ts holds it",
+  "WindowSpec.preceding": "window specification property, not a part of a plan (#580, decision 0193)",
+  "WindowSpec.following": "window specification property, not a part of a plan (#580, decision 0193)",
+  windowFunnel: "typed conversion-funnel reduction (§5.3, #580, decision 0193): tools/reductions.ts, test/engine.test.ts, test/local.test.ts, and test/reference.test.ts hold it",
+  "CommonKernels.topK": "typed top-K most frequent values reduction (§5.3, #580, decision 0193): tools/reductions.ts, test/engine.test.ts, test/local.test.ts, and test/reference.test.ts hold it",
+  "NumericKernels.quantiles": "typed multi-level R-7 quantiles reduction (§5.3, #580, decision 0193): tools/reductions.ts, test/engine.test.ts, test/local.test.ts, and test/reference.test.ts hold it",
+  "Frame.unpivot": "wide-to-long unpivot verb lowering to parallel ARRAY JOIN (§5.2, #580, decision 0193): test/engine.test.ts, test/roles.test.ts, test/local.test.ts, and test/reference.test.ts hold it",
+  "Frame.sample": "ClickHouse MergeTree SAMPLE/OFFSET scan modifier (§5.2, #580, decision 0193): test/engine.test.ts, test/roles.test.ts, and test/local.test.ts hold it",
+  "Grouped.withRollup": "GROUP BY ... WITH ROLLUP subtotal modifier (§5.2, #580, decision 0193): test/engine.test.ts, test/roles.test.ts, test/local.test.ts, and test/reference.test.ts hold it",
+  "Grouped.withCube": "GROUP BY ... WITH CUBE subtotal modifier (§5.2, #580, decision 0193): test/engine.test.ts, test/roles.test.ts, test/local.test.ts, and test/reference.test.ts hold it",
+  "LocalFrame.unpivot": "in-memory local wide-to-long unpivot over a fetched Table (§5.7, #580, decision 0193): test/local.test.ts holds it",
+  "LocalFrame.sample": "in-memory local deterministic row-hash sampling over a fetched Table (§5.7, L10, #580, decision 0193): test/local.test.ts holds it",
+  "LocalGrouped.withRollup": "in-memory local grouped WITH ROLLUP over a fetched Table (§5.7, #580, decision 0193): test/local.test.ts holds it",
+  "LocalGrouped.withCube": "in-memory local grouped WITH CUBE over a fetched Table (§5.7, #580, decision 0193): test/local.test.ts holds it",
 };
 
 /**

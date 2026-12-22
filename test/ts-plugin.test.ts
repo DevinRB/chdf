@@ -910,6 +910,40 @@ const qSugar = trades.assign({
   assert.match(tm.repository["keywords"]!.patterns![0]!.match!, /\bis\|like\|ilike\b/);
 });
 
+test("L2 [fixture]: (decision 0193, #580) ts-plugin resolves active formula columns across sample(), unpivot(), groupBy().withRollup().agg(), and groupBy().withCube().agg()", () => {
+  const code = `
+import { expr, t, tableRef, where } from "./src/index.ts";
+
+const trades = tableRef("fin", "trades", {
+  sym: t.String,
+  venue: t.String,
+  price: t.Float64,
+  bid: t.Float64,
+});
+
+const qSample = trades.sample(0.1).filter(where\`pr > 0\`);
+const qRoll = trades.groupBy("sym", "venue").withRollup().agg({ tot: expr\`sum(pr)\` });
+const qCube = trades.groupBy("sym", "venue").withCube().agg({ tot: expr\`sum(bi)\` });
+const qUnpiv = trades.unpivot({ columns: ["price", "bid"], nameAs: "side", valueAs: "val" }).filter(where\`va > 0\`);
+`;
+  const { fileName, service } = createWrappedService(code);
+
+  const sCursor = code.indexOf("where`pr > 0`") + "where`pr".length;
+  assert.ok(service.getCompletionsAtPosition(fileName, sCursor, undefined)?.entries.some((e) => e.name === "price"), "sample() must expose active columns");
+
+  const rCursor = code.indexOf("expr`sum(pr)`") + "expr`sum(pr".length;
+  assert.ok(service.getCompletionsAtPosition(fileName, rCursor, undefined)?.entries.some((e) => e.name === "price"), "groupBy().withRollup().agg() must expose active columns");
+
+  const cCursor = code.indexOf("expr`sum(bi)`") + "expr`sum(bi".length;
+  assert.ok(service.getCompletionsAtPosition(fileName, cCursor, undefined)?.entries.some((e) => e.name === "bid"), "groupBy().withCube().agg() must expose active columns");
+
+  const uCursor = code.indexOf("where`va > 0`") + "where`va".length;
+  const uEntries = service.getCompletionsAtPosition(fileName, uCursor, undefined)?.entries ?? [];
+  assert.ok(uEntries.some((e) => e.name === "val"), "unpivot() must expose valueAs column");
+  assert.ok(uEntries.some((e) => e.name === "side"), "unpivot() must expose nameAs column");
+  assert.ok(!uEntries.some((e) => e.name === "price"), "unpivot() must drop unpivoted source columns");
+});
+
 
 
 

@@ -2,7 +2,7 @@
 // lives at ("row" or "agg") and what is known of its type. Its public type is
 // `Expr` / `Agg` in spec/contracts.ts; this is the part of it that is built.
 
-import type { Duration, FixedDuration } from "../spec/contracts.ts";
+import type { Duration, FixedDuration, WindowFunnelMode } from "../spec/contracts.ts";
 import { BUILTINS, LAMBDAS, commonBuiltInType, resolveDtParseTargetRt } from "./builtins.ts";
 import { collationName, dictName, exprDictionaries, fnName, ident, illFormed, jsonPathName, paramName, resolveDictionary, scopeDictionaries, type ResolvedDictionary } from "./classify.ts";
 import { fail, nearest, notYet } from "./errors.ts";
@@ -11,7 +11,7 @@ import type { PlanNode } from "./plan.ts";
 import { frameData, localFrameData, registerLocalSubquery, registerSubqueryFrame } from "./semantics.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
 import { ANY, BOOL, DATE_DIFF_UNITS, DAY, FLOAT, SCALAR_LIT, TIME_DIFF_UNITS, UINT64, UNIX_TIMESTAMP_UNITS, absoluteType, arithmeticType, arrayOf, bucketRt, castOneSide, comparable, fullKeyType, isBool, isCalendarDiffUnit, isNumeric, magnitude, negatedType, nullable, numbers, powerType, quotientType, sumType, t, tzName, zoneOf, widenedType, type RType, type TimeDiffUnit, type TypeSpecImpl, type UnixTimestampUnit } from "./types.ts";
-import { canonical, duration, fixedDuration, type Canonical } from "./value.ts";
+import { ZERO_FIXED_DURATION, canonical, duration, fixedDuration, nonNegativeFixedDuration, type Canonical } from "./value.ts";
 
 export type Grain = "row" | "agg";
 /** ClickHouse anyOrNull/argMaxOrNull/argMinOrNull keep Array and Map non-nullable; Tuple, JSON, and scalars become Nullable. */
@@ -28,6 +28,8 @@ export const UNARY = ["NOT", "IS_NULL", "NEG", "ABS", "IS_NAN", "NAN_TO_NULL", "
 export const BINARY = ["ADD", "SUB", "MUL", "DIV", "INT_DIV_OR_NULL", "MOD_OR_NULL", "POW", "EQ", "EQ_NULL_SAFE", "NEQ", "LT", "LTE", "GT", "GTE", "AND", "OR"] as const;
 /** How a decimal quotient is rounded at its scale (contracts: `DecimalRounding`). The builders write the first. */
 export const ROUNDINGS = ["half_away_from_zero", "truncate"] as const;
+/** ClickHouse `windowFunnel` non-default modes (decision 0193). */
+export const WINDOW_FUNNEL_MODES = ["strict_deduplication", "strict_order", "strict_increase", "strict_once"] as const;
 /** Each kernel: how many arguments it takes, then the options it may carry. `!` marks an option it always carries. */
 export const KERNELS = {
   count: "1", sum: "1 minCount", mean: "1", min: "1", max: "1", nunique: "1 approx", quantile: "1 p! approx",
@@ -35,6 +37,7 @@ export const KERNELS = {
   rowNumber: "0 orderBy", rank: "0 orderBy", denseRank: "0 orderBy",
   ntile: "0 n! orderBy", percentRank: "0 orderBy", cumeDist: "0 orderBy", nthValue: "1 n! orderBy",
   groupArray: "1", groupUniqArray: "1", stringAgg: "1 sep!", any: "1", anyLast: "1",
+  quantiles: "1 ps! approx", topK: "1 n! loadFactor", windowFunnel: "2+ window! mode",
 } as const;
 
 export {
@@ -108,9 +111,13 @@ export interface Options {
   readonly approx?: true;
   readonly ddof?: 0 | 1;
   readonly p?: string;
+  readonly ps?: readonly string[];
   readonly minCount?: number;
   readonly n?: number;
+  readonly loadFactor?: number;
   readonly sep?: string;
+  readonly window?: FixedDuration | number;
+  readonly mode?: WindowFunnelMode;
   readonly halflife?: FixedDuration | { readonly rows: number };
   readonly orderBy?: readonly SortKey[];
 }
@@ -121,8 +128,8 @@ export type Scope =
       readonly kind: "roll";
       readonly by: readonly Node[];
       readonly frame:
-        | { readonly kind: "time"; readonly on: Node; readonly length: FixedDuration; readonly closed: "right" | "both" }
-        | { readonly kind: "rows"; readonly orderBy: readonly SortKey[]; readonly n: number };
+        | { readonly kind: "time"; readonly on: Node; readonly length: FixedDuration; readonly following?: FixedDuration; readonly closed: "right" | "both" }
+        | { readonly kind: "rows"; readonly orderBy: readonly SortKey[]; readonly n: number; readonly following?: number };
       readonly minPeriods: number;
       readonly support: Support;
     }
@@ -368,7 +375,18 @@ export function withOrder(root: Node, keys: readonly SortKey[], defaultBy: reado
       const sub = value as Extract<Node, { kind: "inSubquery" }>;
       return enter(sub.arg, (nextArg) => set(nextArg === sub.arg ? sub : freeze({ ...sub, arg: nextArg as Node })));
     }
-    if (node.kind === "agg") return set(keys.length && (ORDERED.test(node.kernel!) || RANKED.test(node.kernel!)) && node.options!.orderBy === undefined ? freeze({ ...node, options: freeze({ ...node.options, orderBy: keys }) }) : value);
+    if (node.kind === "agg") {
+      const aggNode = value as Extract<Node, { kind: "agg" }>;
+      if (aggNode.kernel === "windowFunnel" && OMITTED_ON.has(aggNode)) {
+        if (eventTime === undefined) {
+          fail("E-TYPE", "windowFunnel() requires a timestamp expression, but no { on } option was passed and the frame has no eventTime role.", {
+            suggestion: "Pass { on }, or declare the eventTime role.",
+          });
+        }
+        return set(freeze({ ...aggNode, args: freeze([eventTime, ...aggNode.args.slice(1)]) }));
+      }
+      return set(keys.length && (ORDERED.test(node.kernel!) || RANKED.test(node.kernel!)) && node.options!.orderBy === undefined ? freeze({ ...node, options: freeze({ ...node.options, orderBy: keys }) }) : value);
+    }
     // Ordered windows (`cum`, `roll`) take default orderBy/on from eventTime/tieBreakSeq and default by from entityKeys when omitted (§8.5, decision 0090).
     const scope = (node as { scope?: Scope }).scope;
     if (node.kind === "window" && scope) {
@@ -1975,6 +1993,14 @@ export class Ex {
     if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).groupUniqArray(), "agg", arrayOf(nullable(this.rt, false)));
     return this.#reduce("groupUniqArray", arrayOf(nullable(this.rt, false)));
   }
+  /** Top `k` most frequent non-NULL values as `Array(T)` (ClickHouse `topK(k[, loadFactor])`; `[]` on empty/all-NULL groups, decision 0193). */
+  topK(k: unknown, options?: { loadFactor?: unknown }): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).topK(k, options), "agg", arrayOf(nullable(this.rt, false)));
+    const n = natural(k, "topK() k", 1);
+    const opt = options === undefined ? {} : given(options, "topK", "loadFactor");
+    const lf = opt["loadFactor"] === undefined ? undefined : natural(opt["loadFactor"], "topK() loadFactor", 1);
+    return this.#reduce("topK", arrayOf(nullable(this.rt, false)), { n, ...(lf !== undefined ? { loadFactor: lf } : {}) });
+  }
   /** Concatenates non-NULL string or Enum values with `sep`; NULL on empty or all-NULL groups (S3, S4, decision 0177). */
   stringAgg(sep: unknown): Ex {
     if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).stringAgg(sep), "agg", nullable(t.String.rt));
@@ -2124,6 +2150,18 @@ export class Ex {
     if (typeof p !== "number" || !(p >= 0 && p <= 1)) fail("E-TYPE", `Quantile level p must be between 0 and 1, got ${String(p)}.`);
     return this.#reduce("quantile", nullable(FLOAT), { p: String(p), ...opt });
   }
+  /** Multiple quantiles in one pass (R-7 interpolation, exact unless `approx`; `[]` on empty/all-NULL groups, S11, decision 0193). */
+  quantiles(levels: unknown, options?: { approx?: unknown }): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).quantiles(levels, options), "agg", arrayOf(FLOAT));
+    const opt = approx(options);
+    if (!isNumeric(this.rt)) fail("E-TYPE", `quantiles() requires a numeric expression, not ${this.rt.text}.`);
+    if (!Array.isArray(levels) || levels.length === 0) fail("E-TYPE", "quantiles() requires a non-empty array of quantile levels in [0, 1].");
+    const ps = levels.map((lv) => {
+      if (typeof lv !== "number" || !(lv >= 0 && lv <= 1)) fail("E-TYPE", `Quantile level must be between 0 and 1, got ${String(lv)}.`);
+      return String(lv + 0);
+    });
+    return this.#reduce("quantiles", arrayOf(FLOAT), { ps: freeze(ps), ...opt });
+  }
   median(options?: { approx?: unknown }): Ex {
     if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).median(options), "agg", nullable(FLOAT));
     return this.quantile(0.5, options);
@@ -2195,8 +2233,9 @@ export class Ex {
     // The reduction over the distinct values of its argument, or the distinct tuples of its arguments, under S5's equality (decision 0041).
     if (this.node.args.length === 0) return fail("E-COMBO", "count() with no argument counts rows and cannot use distinct().", { suggestion: "Count distinct values of a column with r.x.nunique() or r.x.count().distinct()." });
     // A distinct value stands in many rows, so it has no one place in an order (decision 0058).
-    if (ORDERED.test(this.node.kernel) || /^(argMax|argMin|any|anyLast)$/.test(this.node.kernel)) return fail("E-COMBO", `${this.node.kernel}() depends on row order and cannot be combined with distinct() (spec §5.3).`, { suggestion: `Call ${this.node.kernel}() without distinct(), or deduplicate rows with frame.distinct() before aggregating.` });
+    if (ORDERED.test(this.node.kernel) || /^(argMax|argMin|any|anyLast|windowFunnel)$/.test(this.node.kernel)) return fail("E-COMBO", `${this.node.kernel}() depends on row order and cannot be combined with distinct() (spec §5.3).`, { suggestion: `Call ${this.node.kernel}() without distinct(), or deduplicate rows with frame.distinct() before aggregating.` });
     if (this.node.kernel === "groupUniqArray") return fail("E-COMBO", "groupUniqArray() already deduplicates values and cannot be combined with distinct() (spec §5.3).", { suggestion: "Call groupUniqArray() without distinct()." });
+    if (this.node.kernel === "topK") return fail("E-COMBO", "topK() ranks values by frequency and cannot be combined with distinct() (spec §5.3).", { suggestion: "Call topK() without distinct(), or use groupUniqArray() for distinct values." });
     // Over distinct pairs the exact sums have no lowering yet: the server's sums take distinct values, not distinct pairs.
     if (this.node.kernel === "wavg" && this.rt.kind === "decimal") notYet("wavg of a Decimal under distinct (S13)");
     return this.#derive(freeze({ ...this.node, distinct: true }), this.rt);
@@ -2204,24 +2243,16 @@ export class Ex {
 
   // ---- scopes: a reduction, or a composite of them, becomes a row expression (S21) ----
   /**
-   * A sliding window, over elapsed time on one column or over a count of rows. `minPeriods` is 0 unless given, and
-   * always written: a window is a set of rows, and a reduction over it gives what S4 gives over those rows.
+   * A sliding window, over elapsed time on one column or over a count of rows (trailing, centered, or forward-looking;
+   * decision 0193). `minPeriods` is 0 unless given, and always written: a window is a set of rows, and a reduction over it
+   * gives what S4 gives over those rows.
    */
   roll(options: unknown): Ex {
     if (isDeferred(this)) return defer((scope) => resolveDeferred(this, scope).roll(options), "row", aggRt(this.rt));
     const all = isWindowSpec(options)
       ? ({ ...options } as Record<string, unknown>)
-      : given(options, "roll", "window", "on", "closed", "rows", "orderBy", "by", "minPeriods", "support");
-    const timed = all["window"] !== undefined;
-    if (timed === (all["rows"] !== undefined)) fail("E-TYPE", "roll() requires exactly one of { window } (time-based) or { rows } (row-based).");
-    // What one form takes and the other does not is refused, never dropped: `closed` with rows, `orderBy` with a window.
-    given(all, timed ? "roll over a window of time" : "roll over rows", ...(timed ? ["window", "on", "closed"] : ["rows", "orderBy"]), "by", "minPeriods", "support");
-    // A time window's default column is the event-time role, written into the plan at the verb (spec §8.5, decision 0087).
-    const omitOn = timed && all["on"] === undefined;
-    const frame = timed
-      ? freeze({ kind: "time" as const, on: omitOn ? freeze({ kind: "col" as const, name: "" }) : timeColumn(all["on"]), length: fixedDuration(all["window"]), closed: choice<"right" | "both">(all["closed"] ?? "right", "closed", "right", "both") })
-      : freeze({ kind: "rows" as const, orderBy: order(all["orderBy"]), n: natural(all["rows"], "A window of rows", 1) });
-    if (omitOn) OMITTED_ON.add(frame);
+      : given(options, "roll", "window", "on", "closed", "rows", "orderBy", "preceding", "following", "by", "minPeriods", "support");
+    const frame = buildRollFrame(all, "roll");
     const scope: Scope = { kind: "roll", by: keys(all["by"]), frame, minPeriods: natural(all["minPeriods"] ?? 0, "minPeriods"), support: support(all) };
     if (all["by"] === undefined) OMITTED_BY.add(scope);
     return this.#scope(scope, nullable(this.rt));
@@ -2235,11 +2266,11 @@ export class Ex {
   }
   over(options?: unknown): Ex {
     if (isDeferred(this)) {
-      const outRt = isWindowSpec(options) && (options.rows !== undefined || options.window !== undefined) ? aggRt(this.rt) : this.rt;
+      const outRt = isWindowSpec(options) && isRollingSpec(options) ? aggRt(this.rt) : this.rt;
       return defer((scope) => resolveDeferred(this, scope).over(options), "row", outRt);
     }
     if (isWindowSpec(options)) {
-      if (options.rows !== undefined || options.window !== undefined) return this.roll(options);
+      if (isRollingSpec(options)) return this.roll(options);
       if (this.grain !== "agg") fail("E-COMBO", "over() can only be applied to an aggregate reduction.");
       const wOrder = options.orderBy !== undefined ? order(options.orderBy) : [];
       const body = wOrder.length ? this.#derive(withOrder(this.node, wOrder), this.rt) : this;
@@ -3416,11 +3447,79 @@ export function count(): Ex {
 }
 
 /** Frozen reusable window specification built by `window(...)` (decision 0189). */
+const isDurationVal = (v: unknown): boolean => typeof v === "string" || Array.isArray(v);
+
+/** Build a canonical `roll` frame from `{ window }`, `{ rows }`, or `{ preceding, following }` (decision 0193). */
+function buildRollFrame(
+  all: Record<string, unknown>,
+  what: string,
+): Extract<Scope, { kind: "roll" }>["frame"] {
+  const hasWindow = all["window"] !== undefined;
+  const hasRows = all["rows"] !== undefined;
+  const hasPrec = all["preceding"] !== undefined;
+  const hasFoll = all["following"] !== undefined;
+  if (hasWindow && hasRows) fail("E-TYPE", `${what}() cannot specify both { window } and { rows }.`);
+  if ((hasWindow || hasRows) && (hasPrec || hasFoll)) {
+    fail("E-TYPE", `${what}() cannot combine { window } / { rows } with { preceding } / { following }.`);
+  }
+  if (!hasWindow && !hasRows && !hasPrec && !hasFoll) {
+    fail("E-TYPE", `${what}() requires exactly one of { window } (time-based), { rows } (row-based), or { preceding } / { following }.`);
+  }
+  if (hasWindow) {
+    given(all, `${what} over a window of time`, "window", "on", "closed", "by", "minPeriods", "support");
+    const omitOn = all["on"] === undefined;
+    const frame = freeze({
+      kind: "time" as const,
+      on: omitOn ? freeze({ kind: "col" as const, name: "" }) : timeColumn(all["on"]),
+      length: fixedDuration(all["window"]),
+      closed: choice<"right" | "both">(all["closed"] ?? "right", "closed", "right", "both"),
+    });
+    if (omitOn) OMITTED_ON.add(frame);
+    return frame;
+  }
+  if (hasRows) {
+    given(all, `${what} over rows`, "rows", "orderBy", "by", "minPeriods", "support");
+    return freeze({ kind: "rows" as const, orderBy: order(all["orderBy"]), n: natural(all["rows"], "A window of rows", 1) });
+  }
+  const prec = all["preceding"];
+  const foll = all["following"];
+  const timed = isDurationVal(prec) || isDurationVal(foll);
+  if (timed) {
+    given(all, `${what} over a window of time`, "preceding", "following", "on", "closed", "by", "minPeriods", "support");
+    const precDur = prec === undefined ? ZERO_FIXED_DURATION : nonNegativeFixedDuration(prec);
+    const follDur = foll === undefined ? ZERO_FIXED_DURATION : nonNegativeFixedDuration(foll);
+    if (precDur.ns === "0" && follDur.ns === "0") {
+      fail("E-TYPE", `${what}() over time requires preceding or following to be greater than zero.`);
+    }
+    const omitOn = all["on"] === undefined;
+    const frame = freeze({
+      kind: "time" as const,
+      on: omitOn ? freeze({ kind: "col" as const, name: "" }) : timeColumn(all["on"]),
+      length: precDur,
+      ...(follDur.ns !== "0" ? { following: follDur } : {}),
+      closed: choice<"right" | "both">(all["closed"] ?? "right", "closed", "right", "both"),
+    });
+    if (omitOn) OMITTED_ON.add(frame);
+    return frame;
+  }
+  given(all, `${what} over rows`, "preceding", "following", "orderBy", "by", "minPeriods", "support");
+  const precN = prec === undefined ? 0 : natural(prec, `${what}() preceding`, 0);
+  const follN = foll === undefined ? 0 : natural(foll, `${what}() following`, 0);
+  return freeze({
+    kind: "rows" as const,
+    orderBy: order(all["orderBy"]),
+    n: precN + 1,
+    ...(follN > 0 ? { following: follN } : {}),
+  });
+}
+
 class WindowSpecImpl {
   declare readonly by?: unknown;
   declare readonly orderBy?: unknown;
   declare readonly rows?: number;
   declare readonly window?: unknown;
+  declare readonly preceding?: unknown;
+  declare readonly following?: unknown;
   declare readonly on?: unknown;
   declare readonly closed?: "right" | "both";
   declare readonly minPeriods?: number;
@@ -3447,7 +3546,7 @@ class WindowSpecImpl {
   }
 }
 
-for (const prop of ["by", "orderBy", "rows", "window", "on", "closed", "minPeriods", "support"] as const) {
+for (const prop of ["by", "orderBy", "rows", "window", "preceding", "following", "on", "closed", "minPeriods", "support"] as const) {
   Object.defineProperty(WindowSpecImpl.prototype, prop, { value: undefined, enumerable: false, writable: false, configurable: false });
 }
 strict(WindowSpecImpl.prototype, { rowNumber: 0, rank: 0, denseRank: 0, ntile: 1, percentRank: 0, cumeDist: 0, nthValue: 2 });
@@ -3456,6 +3555,10 @@ Object.freeze(WindowSpecImpl.prototype);
 /** True only for genuine `WindowSpecImpl` instances built by `window(...)` (decision 0189). */
 export function isWindowSpec(value: unknown): value is WindowSpecImpl {
   return value !== null && typeof value === "object" && Object.getPrototypeOf(value) === WindowSpecImpl.prototype;
+}
+
+function isRollingSpec(spec: WindowSpecImpl): boolean {
+  return spec.rows !== undefined || spec.window !== undefined || spec.preceding !== undefined || spec.following !== undefined;
 }
 
 /** Validate and unpack `{ by?, orderBy?, default?, support? }` or a partition `WindowSpec` (decision 0189). */
@@ -3472,8 +3575,8 @@ function extractPartitionOptions(
   readonly defaultVal: unknown;
 } {
   if (isWindowSpec(options)) {
-    if (options.rows !== undefined || options.window !== undefined || options.on !== undefined || options.closed !== undefined || options.minPeriods !== undefined) {
-      fail("E-TYPE", `${what}() cannot use a rolling window spec ({ rows } / { window } / { minPeriods }); pass a partition/order window without rolling bounds.`);
+    if (isRollingSpec(options) || options.on !== undefined || options.closed !== undefined || options.minPeriods !== undefined) {
+      fail("E-TYPE", `${what}() cannot use a rolling window spec ({ rows } / { window } / { preceding } / { following } / { minPeriods }); pass a partition/order window without rolling bounds.`);
     }
     return {
       by: options.by,
@@ -3496,16 +3599,21 @@ function extractPartitionOptions(
   };
 }
 
-/** Build a frozen reusable `WindowSpec` object validated eagerly at creation time (decision 0189). */
+/** Build a frozen reusable `WindowSpec` object validated eagerly at creation time (decisions 0189, 0193). */
 export function windowSpec(options?: unknown): WindowSpecImpl {
-  const all = options === undefined ? {} : given(options, "window", "by", "orderBy", "rows", "window", "on", "closed", "minPeriods", "support");
+  const all = options === undefined ? {} : given(options, "window", "by", "orderBy", "rows", "window", "preceding", "following", "on", "closed", "minPeriods", "support");
   const hasRows = all["rows"] !== undefined;
   const hasWindow = all["window"] !== undefined;
+  const hasPrec = all["preceding"] !== undefined;
+  const hasFoll = all["following"] !== undefined;
+  const hasRoll = hasRows || hasWindow || hasPrec || hasFoll;
+  const timed = hasWindow || ((hasPrec || hasFoll) && (isDurationVal(all["preceding"]) || isDurationVal(all["following"])));
   if (hasRows && hasWindow) fail("E-TYPE", "window() cannot specify both { rows } and { window }.");
-  if (!hasWindow && all["on"] !== undefined) fail("E-TYPE", "window({ on }) requires { window }.");
-  if (!hasWindow && all["closed"] !== undefined) fail("E-TYPE", "window({ closed }) requires { window }.");
-  if (!hasRows && !hasWindow && all["minPeriods"] !== undefined) fail("E-TYPE", "window({ minPeriods }) requires { rows } or { window }.");
-  if (hasWindow && all["orderBy"] !== undefined) fail("E-TYPE", "window() with time-based { window } cannot specify { orderBy }; use { on } instead.");
+  if ((hasRows || hasWindow) && (hasPrec || hasFoll)) fail("E-TYPE", "window() cannot combine { rows } / { window } with { preceding } / { following }.");
+  if (!timed && all["on"] !== undefined) fail("E-TYPE", "window({ on }) requires time-based { window } or duration { preceding } / { following }.");
+  if (!timed && all["closed"] !== undefined) fail("E-TYPE", "window({ closed }) requires time-based { window } or duration { preceding } / { following }.");
+  if (!hasRoll && all["minPeriods"] !== undefined) fail("E-TYPE", "window({ minPeriods }) requires { rows }, { window }, or { preceding } / { following }.");
+  if (timed && all["orderBy"] !== undefined) fail("E-TYPE", "window() with a time-based rolling frame cannot specify { orderBy }; use { on } instead.");
 
   const out: Record<string, unknown> = {};
   if (all["by"] !== undefined) {
@@ -3516,16 +3624,15 @@ export function windowSpec(options?: unknown): WindowSpecImpl {
     order(all["orderBy"]);
     out["orderBy"] = Array.isArray(all["orderBy"]) ? freeze([...all["orderBy"]]) : all["orderBy"];
   }
-  if (hasRows) out["rows"] = natural(all["rows"], "A window of rows", 1);
-  if (hasWindow) {
-    fixedDuration(all["window"]);
-    out["window"] = Array.isArray(all["window"]) ? freeze([...all["window"]]) : all["window"];
-    if (all["on"] !== undefined) {
-      timeColumn(all["on"]);
-      out["on"] = all["on"];
-    }
-    if (all["closed"] !== undefined) {
-      out["closed"] = choice<"right" | "both">(all["closed"], "closed", "right", "both");
+  if (hasRoll) {
+    buildRollFrame(all, "window");
+    if (hasRows) out["rows"] = natural(all["rows"], "A window of rows", 1);
+    if (hasWindow) out["window"] = Array.isArray(all["window"]) ? freeze([...all["window"]]) : all["window"];
+    if (hasPrec) out["preceding"] = Array.isArray(all["preceding"]) ? freeze([...all["preceding"]]) : all["preceding"];
+    if (hasFoll) out["following"] = Array.isArray(all["following"]) ? freeze([...all["following"]]) : all["following"];
+    if (timed) {
+      if (all["on"] !== undefined) out["on"] = all["on"];
+      if (all["closed"] !== undefined) out["closed"] = choice<"right" | "both">(all["closed"], "closed", "right", "both");
     }
   }
   if (all["minPeriods"] !== undefined) out["minPeriods"] = natural(all["minPeriods"], "minPeriods");
@@ -3601,6 +3708,123 @@ export function nthValue(expr: unknown, n: unknown, options?: unknown): Ex {
     false,
   );
   return hasBy ? agg.over({ by: spec.by }) : agg;
+}
+
+const MAX_WINDOW_FUNNEL_CONDS = 32;
+
+/**
+ * Typed ClickHouse `windowFunnel` conversion funnel reduction (decision 0193):
+ * - Positional: `windowFunnel(window, ts, cond1, ...rest)`
+ * - Options: `windowFunnel({ window, on?, conditions, mode? })` (defaults `on` to `eventTime` role)
+ */
+export function windowFunnel(...rawArgs: readonly unknown[]): Ex {
+  let rawWindow: unknown;
+  let rawOn: unknown;
+  let hasOn: boolean;
+  let rawConds: readonly unknown[];
+  let rawMode: unknown;
+
+  if (
+    rawArgs.length === 1 &&
+    rawArgs[0] !== null &&
+    typeof rawArgs[0] === "object" &&
+    !Array.isArray(rawArgs[0]) &&
+    !(rawArgs[0] instanceof Ex)
+  ) {
+    const opt = given(rawArgs[0], "windowFunnel", "window", "on", "conditions", "mode");
+    rawWindow = opt["window"];
+    hasOn = opt["on"] !== undefined;
+    rawOn = opt["on"];
+    if (!Array.isArray(opt["conditions"])) fail("E-TYPE", "windowFunnel({ conditions }) must be a non-empty array of boolean expressions.");
+    rawConds = opt["conditions"] as readonly unknown[];
+    rawMode = opt["mode"];
+  } else {
+    if (rawArgs.length < 3) {
+      fail("E-TYPE", "windowFunnel() requires (window, ts, cond1, ...conds) or an options object { window, on?, conditions, mode? }.");
+    }
+    rawWindow = rawArgs[0];
+    hasOn = true;
+    rawOn = rawArgs[1];
+    rawConds = rawArgs.slice(2);
+    rawMode = undefined;
+  }
+
+  if (rawConds.length === 0) fail("E-TYPE", "windowFunnel() requires at least 1 boolean step condition.");
+  if (rawConds.length > MAX_WINDOW_FUNNEL_CONDS) {
+    fail("E-TYPE", `windowFunnel() supports at most ${MAX_WINDOW_FUNNEL_CONDS} step conditions (ClickHouse limit), got ${rawConds.length}.`);
+  }
+
+  const win: FixedDuration | number =
+    typeof rawWindow === "number"
+      ? natural(rawWindow, "windowFunnel() window", 0)
+      : fixedDuration(rawWindow);
+
+  let mode: WindowFunnelMode | undefined;
+  if (rawMode !== undefined && rawMode !== "default") {
+    mode = choice<WindowFunnelMode>(rawMode, "windowFunnel() mode", ...WINDOW_FUNNEL_MODES);
+  }
+
+  if ((hasOn && isDeferred(rawOn)) || rawConds.some((c) => isDeferred(c))) {
+    const frozenConds = freeze([...rawConds]);
+    return defer(
+      (scope) => {
+        const resolvedConds = frozenConds.map((c) => resolveDeferred(c, scope));
+        if (!hasOn) {
+          return windowFunnel({ window: rawWindow, conditions: resolvedConds, ...(mode !== undefined ? { mode } : {}) });
+        }
+        const resolvedOn = resolveDeferred(rawOn, scope);
+        return mode !== undefined
+          ? windowFunnel({ window: rawWindow, on: resolvedOn, conditions: resolvedConds, mode })
+          : windowFunnel(rawWindow, resolvedOn, ...resolvedConds);
+      },
+      "agg",
+      t.UInt8.rt,
+    );
+  }
+
+  let tsNode: Node;
+  if (!hasOn) {
+    tsNode = freeze({ kind: "col" as const, name: "" });
+  } else if (typeof rawOn === "string") {
+    tsNode = freeze({ kind: "col" as const, name: ident(rawOn) });
+  } else {
+    const tsEx = row(rawOn, "The timestamp argument of windowFunnel");
+    if (tsEx.rt.kind !== "time" && tsEx.rt.kind !== "date" && tsEx.rt.kind !== "int" && tsEx.rt.kind !== "any") {
+      fail("E-TYPE", `windowFunnel() requires a Date, DateTime, or integer timestamp expression, not ${name(tsEx.rt)}.`);
+    }
+    if (tsEx.rt.kind === "int") {
+      if ((tsEx.rt.bits ?? 64) > 64) {
+        fail("E-TYPE", `windowFunnel() does not support ${name(tsEx.rt)} timestamps (ClickHouse supports up to 64-bit integers).`);
+      }
+      if (typeof win !== "number") {
+        fail("E-TYPE", `windowFunnel() with a duration window requires a Date or DateTime timestamp, not ${name(tsEx.rt)}.`, {
+          suggestion: "Pass a non-negative integer window for integer timestamps, or use a Date/DateTime column.",
+        });
+      }
+    } else if ((tsEx.rt.kind === "time" || tsEx.rt.kind === "date") && typeof win === "number") {
+      fail("E-TYPE", `windowFunnel() with a numeric window requires an integer timestamp, not ${name(tsEx.rt)}.`, {
+        suggestion: "Pass a fixed duration string or tuple (for example \"1h\" or [30, \"minute\"]) for Date/DateTime timestamps.",
+      });
+    }
+    tsNode = tsEx.node;
+  }
+
+  const condNodes = rawConds.map((c, idx) => {
+    const ex = row(c, `windowFunnel() condition #${idx + 1}`);
+    if (!isBool(ex.rt)) fail("E-TYPE", `windowFunnel() condition #${idx + 1} must be a boolean expression, not ${name(ex.rt)}.`);
+    return ex.node;
+  });
+
+  const aggNode: Node = freeze({
+    kind: "agg" as const,
+    kernel: "windowFunnel" as const,
+    args: freeze([tsNode, ...condNodes]),
+    options: freeze({ window: win, ...(mode !== undefined ? { mode } : {}) }),
+    where: null,
+    distinct: false,
+  });
+  if (!hasOn) OMITTED_ON.add(aggNode);
+  return new Ex(aggNode, "agg", t.UInt8.rt, false);
 }
 
 /** Shared builder for `coalesce`, `greatest`, and `least` (decisions 0150, 0184). */
@@ -3799,9 +4023,9 @@ strict(Ex.prototype, {
   floor: 0, ceil: 0, sign: 0, ln: 0, log2: 0, log10: 0, exp: 0, sqrt: 0, erf: 0, erfc: 0, isNaN: 0, nanToNull: 0, isFinite: 0, isInfinite: 0, finiteOrNull: 0,
   at: 1, keys: 0, jsonPath: 2, jsonHas: 1, jsonKeys: 1, tupleAt: 1, tupleField: 1, plus: 1, minus: 1, matches: 1, unbrand: 0,
   count: 0, nunique: "1 approx", sum: 1, sumOrNull: 0, first: "1 orderBy", last: "1 orderBy",
-  groupArray: 0, groupUniqArray: 0, stringAgg: 1, any: 0, anyLast: 0,
+  groupArray: 0, groupUniqArray: 0, topK: "2 loadFactor", stringAgg: 1, any: 0, anyLast: 0,
   shift: 2, lag: 2, lead: 2, diff: 2,
-  pctChange: 2, mean: 0, min: 0, max: 0, quantile: "2 approx", median: "1 approx", std: "1 ddof", var: "1 ddof", cov: "2 ddof", corr: 1,
+  pctChange: 2, mean: 0, min: 0, max: 0, quantile: "2 approx", quantiles: "2 approx", median: "1 approx", std: "1 ddof", var: "1 ddof", cov: "2 ddof", corr: 1,
   wavg: 1, ewm: "1 halflife orderBy", where: 1, distinct: 0,
   roll: 1, cum: 1, over: 1,
 });

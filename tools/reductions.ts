@@ -18,7 +18,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { Engine } from "../dogfood/engine.ts";
 import { establish } from "../src/bind.ts";
-import { ChdfError, count, cumeDist, denseRank, law, nthValue, ntile, percentRank, rank, rowNumber, t, tableRef } from "../src/index.ts";
+import { ChdfError, count, cumeDist, denseRank, law, lit, nthValue, ntile, percentRank, rank, rowNumber, t, tableRef, when, windowFunnel } from "../src/index.ts";
 import { canonicalize, type Plan } from "../src/plan.ts";
 import { wireParams } from "../src/wire.ts";
 import { cellSql, compare, serverText, tableData } from "../test/differential.ts";
@@ -58,6 +58,16 @@ const MEASURES: Readonly<Record<string, (r: Row) => readonly any[]>> = {
   max: (r) => [r.x.max(), r.w.max()],
   nunique: (r) => [r.x.nunique(), r.w.nunique()],
   quantile: (r) => [r.x.quantile(0.25), r.i.median()],
+  quantiles: (r) => [r.x.quantiles([0.25, 0.75]), r.i.quantiles([0, 0.5, 1])],
+  topK: (r) => [r.k.topK(2), r.k.topK(1, { loadFactor: 4 }), r.k.eq(1).topK(2), when(r.x.isNull(), lit(null, t.UInt8), r.k).topK(2)],
+  windowFunnel: (r) => [
+    windowFunnel("2h", r.ts, r.k.eq(1), r.i.gt(0)),
+    windowFunnel({ window: "2h", on: r.ts, conditions: [r.k.eq(1), r.i.gt(0), r.y.notNull()], mode: "strict_deduplication" }),
+    windowFunnel({ window: "2h", on: r.ts, conditions: [r.k.eq(1), r.i.gt(0)], mode: "strict_order" }),
+    windowFunnel({ window: "2h", on: r.ts, conditions: [r.k.eq(1), r.i.gt(0)], mode: "strict_increase" }),
+    windowFunnel({ window: "2h", on: r.ts, conditions: [r.k.eq(1), r.i.gt(0)], mode: "strict_once" }),
+    windowFunnel(5, r.n, r.k.eq(1), r.i.gt(0)),
+  ],
   var: (r) => [r.x.var(), r.x.var({ ddof: 0 }), r.i.var(), r.w.var({ ddof: 0 })],
   std: (r) => [r.x.std(), r.x.std({ ddof: 0 }), r.i.std(), r.w.std({ ddof: 0 })],
   cov: (r) => [r.x.cov(r.y), r.x.cov(r.y, { ddof: 0 }), r.i.cov(r.w), r.w.cov(r.x, { ddof: 0 })],

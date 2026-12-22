@@ -1,0 +1,35 @@
+-- workflow-cube-unpivot: Across every workflow and conclusion grouping set (with CUBE), what are the melted run-count and total-duration metrics?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .groupBy(workflow: workflow, conclusion: conclusion).withCube().agg(runs: count(), total_s: duration_s.sum())
+--     .unpivot(columns: ['runs', 'total_s'], nameAs: 'metric', valueAs: 'val')
+--     .sortBy(workflow.asc(), conclusion.asc(), metric.asc())
+-- plan dc196f20f245eaf411a5095332c6fa84
+SELECT _chdf_1.`_chdf_a0` AS `workflow`, _chdf_1.`_chdf_a1` AS `conclusion`, _chdf_u0 AS `metric`, _chdf_u1 AS `val` FROM (SELECT if(grouping(_chdf_0.`workflow`) = 1, CAST(NULL AS Nullable(String)), CAST(_chdf_0.`workflow` AS Nullable(String))) AS `_chdf_a0`, if(grouping(_chdf_0.`conclusion`) = 1, CAST(NULL AS Nullable(String)), CAST(_chdf_0.`conclusion` AS Nullable(String))) AS `_chdf_a1`, count() AS `_chdf_a2`, ifNull(sum(_chdf_0.`duration_s`), 0) AS `_chdf_a3` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) GROUP BY _chdf_0.`workflow`, _chdf_0.`conclusion` WITH CUBE) AS _chdf_1 ARRAY JOIN {_chdf_p1:Array(String)} AS _chdf_u0, [_chdf_1.`_chdf_a2`, _chdf_1.`_chdf_a3`] AS _chdf_u1 ORDER BY _chdf_1.`_chdf_a0` ASC NULLS LAST, _chdf_1.`_chdf_a1` ASC NULLS LAST, _chdf_u0 ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 Array(String) = ["runs","total_s"]
+-- on the fixture:
+--   workflow	conclusion	metric	val
+--   ci	failure	runs	2
+--   ci	failure	total_s	132
+--   ci	success	runs	4
+--   ci	success	total_s	199
+--   ci	\N	runs	6
+--   ci	\N	total_s	331
+--   dependabot-updates	success	runs	2
+--   dependabot-updates	success	total_s	108
+--   dependabot-updates	\N	runs	2
+--   dependabot-updates	\N	total_s	108
+--   dogfood	success	runs	2
+--   dogfood	success	total_s	64
+--   dogfood	\N	runs	2
+--   dogfood	\N	total_s	64
+--   \N	failure	runs	2
+--   \N	failure	total_s	132
+--   \N	success	runs	8
+--   \N	success	total_s	371
+--   \N	\N	runs	10
+--   \N	\N	total_s	503

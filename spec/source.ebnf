@@ -16,7 +16,7 @@ version        = digits, ".", digits, ".", digits ;
 
 (* ---- a plan: a table, then one verb a step *)
 
-plan           = ( "scan(", ws, name, ws, ",", ws, name, [ ws, ",", ws, "final", ws, ":", ws, ( "true" | "false" ) ], ws, ")"
+plan           = ( "scan(", ws, name, ws, ",", ws, name, [ ws, ",", ws, "final", ws, ":", ws, ( "true" | "false" ) ], [ ws, ",", ws, "sample", ws, ":", ws, value ], ws, ")"
                  | "view(", ws, name, ws, ",", ws, name, { ws, ",", ws, option }, ws, ")"
                  | "inline(", ws, name, { ws, ",", ws, option }, ws, ")"
                  | "rawQuery", ws, values ), { ws, ".", ws, step } ;
@@ -29,7 +29,7 @@ step           = "filter", ws, values
                | "sortBy", ws, values
                | "limit", ws, "(", ws, value, [ ws, ",", ws, "offset", ws, ":", ws, value ], ws, ")"
                | "limitBy", ws, "(", ws, value, ws, ",", ws, "by", ws, ":", ws, value, [ ws, ",", ws, "offset", ws, ":", ws, value ], ws, ")"
-               | "latestBy", ws, named
+               | ( "latestBy" | "unpivot" ), ws, named
                | "explode", ws, "(", ws, name, { ws, ",", ws, option }, ws, ")"
                | "withRoles", ws, "(", ws, ( option, { ws, ",", ws, option } | value ), ws, ")"
                | "expect", ws, "(", ws, ( lawcall, { ws, ",", ws, lawcall } | list ), ws, ")"
@@ -37,9 +37,11 @@ step           = "filter", ws, values
                | "unionByName", ws, "(", ws, plan, { ws, ",", ws, plan }, [ ws, ",", ws, "allowMissing", ws, ":", ws, ( "true" | "false" ) ], ws, ")"
                | ( "join" | "asofJoin" ), ws, "(", ws, plan, { ws, ",", ws, option }, ws, ")" ;
 lawcall        = "law", ws, ".", ws, ( "unique" | "notNull" | "causal" | "between" | "matches" | "in" ), ws, arguments, [ ws, ".", ws, ( "check" | "assume" ), ws, none ] ;
-(* A grouping is finished by agg: a bucket, keys, and dropping the NULL keys, in that order as toSource writes them. *)
+(* A grouping is finished by agg: a bucket, keys, dropping NULL keys, and optional ROLLUP/CUBE modifier, in that order as toSource writes them. *)
 grouping       = ( "resample", ws, named | "groupBy", ws, named | dropnull ),
-                 { ws, ".", ws, ( "groupBy", ws, named | dropnull ) }, ws, ".", ws, "agg", ws, named ;
+                 { ws, ".", ws, ( "groupBy", ws, named | dropnull ) },
+                 [ ws, ".", ws, ( "withRollup" | "withCube" ), ws, none ],
+                 ws, ".", ws, "agg", ws, named ;
 dropnull       = "dropNull", ws, none ;
 renamed        = key, ws, ":", ws, name ;
 
@@ -74,6 +76,7 @@ lambda         = "(", ws, [ word, { ws, ",", ws, word } ], ws, ")", ws, "=>", ws
 
 call           = ( "count(" | "rowNumber(" | "rank(" | "denseRank(" | "ntile(" | "percentRank(" | "cumeDist(" ), ws, [ option, { ws, ",", ws, option } ], ws, ")", reduced
                | "nthValue(", ws, value, { ws, ",", ws, option }, ws, ")", reduced
+               | "windowFunnel(", ws, value, ws, ",", ws, value, { ws, ",", ws, value }, { ws, ",", ws, option }, ws, ")", reduced
                | "ago(", ws, value, [ ws, ",", ws, "date", ws, ":", ws, string ], ws, ")"
                | "now(", ws, [ "date", ws, ":", ws, string, ws ], ")"
                | "case(", ws, [ value, { ws, ",", ws, value }, [ ws, ",", ws, otherwise ] | otherwise ], ws, ")"
@@ -104,7 +107,7 @@ binary         = "add" | "sub" | "mul" | "div" | "floordiv" | "mod" | "pow" | "e
                | "and" | "or" ;
 unary          = "not" | "isNull" | "neg" | "abs" | "isNaN" | "nanToNull" | "isFinite" | "isInfinite" | "finiteOrNull" ;
 reduction      = "count" | "sum" | "mean" | "min" | "max" | "nunique" | "quantile" | "std" | "var" | "cov" | "corr"
-               | "wavg" | "first" | "last" | "argMax" | "argMin" | "ewm" | "groupArray" | "groupUniqArray" | "stringAgg" | "any" | "anyLast" ;
+               | "wavg" | "first" | "last" | "argMax" | "argMin" | "ewm" | "groupArray" | "groupUniqArray" | "stringAgg" | "any" | "anyLast" | "quantiles" | "topK" ;
 (* A reduction, and only a reduction, takes the rows it reads and whether it reads each value once. *)
 reduced        = { ws, ".", ws, ( "where", ws, one | "distinct", ws, none ) } ;
 builtin        = ( "str" | "dt" | "arr" | "bytes" | "map" ), ws, ".", ws, word | "jsonPath" | "jsonHas" | "jsonKeys" | "tupleAt" | "tupleField" | "keys" | "plus" | "minus" | "lastDayOfMonth" | "isEndOfMonth" | "addMonths" | "addDays" | "startOfQuarter" | "startOfMonth" | "startOfYear" | "startOfWeek" | "endOfWeek" | "endOfQuarter" | "endOfYear" | "addYears" | "addWeeks" | "round" | "floor" | "ceil" | "sign" | "ln" | "log2" | "log10" | "exp" | "sqrt" | "erf" | "erfc" | "coalesce" | "greatest" | "least" | "nullIf" | "clamp" | "tryCast" | "unbrand" ;

@@ -1101,3 +1101,67 @@ test("L12 [fixture]: (decision 0189, #571) checkCausal() accepts lag (with defau
   const scenarios = tableRef("m", "sc571", { scen: t.String, shock: t.Float64 });
   assert.equal(trades.crossJoin(scenarios).checkCausal().ok, true);
 });
+
+test("L11, L12 [fixture]: (decision 0193, #580) checkCausal() flags centered/forward roll({ following }) unless allowLookahead, propagates unpivot taint, and treats withRollup/withCube as wholeSample", () => {
+  const trades = tableRef("m", "t580", {
+    sym: t.String,
+    ts: t.DateTime("UTC"),
+    seq: t.UInt64,
+    px: t.Float64,
+    bid: t.Float64,
+  }).withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq", knownAt: { column: "ts" } });
+
+  // Trailing roll({ preceding: 2, following: 0 }) is causal (rows & time)
+  const trailingRows = trades.assign((r) => ({
+    ma: r.px.mean().roll({ preceding: 2, following: 0, by: "sym", orderBy: ["ts", "seq"] }),
+  }));
+  assert.equal(trailingRows.checkCausal().ok, true);
+
+  const trailingTime = trades.assign((r) => ({
+    ma: r.px.mean().roll({ preceding: "1h", following: "0ns", on: "ts", by: "sym" }),
+  }));
+  assert.equal(trailingTime.checkCausal().ok, true);
+
+  // Centered and forward-looking roll({ following > 0 }) are flagged as non-causal lookahead (rows & time)
+  const centeredRows = trades.assign((r) => ({
+    ma: r.px.mean().roll({ preceding: 2, following: 2, by: "sym", orderBy: ["ts", "seq"] }),
+  }));
+  const c1 = centeredRows.checkCausal();
+  assert.equal(c1.ok, false);
+  assert.ok(c1.violations.some((v) => v.reason.includes("following") || v.reason.includes("look")));
+  assert.equal(centeredRows.checkCausal({ allowLookahead: ["ma"] }).ok, true);
+
+  const forwardRows = trades.assign((r) => ({
+    fwd: r.px.mean().roll({ preceding: 0, following: 3, by: "sym", orderBy: ["ts", "seq"] }),
+  }));
+  assert.equal(forwardRows.checkCausal().ok, false);
+  assert.equal(forwardRows.checkCausal({ allowLookahead: ["fwd"] }).ok, true);
+
+  const centeredTime = trades.assign((r) => ({
+    tma: r.px.mean().roll({ preceding: "1h", following: "30m", on: "ts", by: "sym" }),
+  }));
+  assert.equal(centeredTime.checkCausal().ok, false);
+  assert.equal(centeredTime.checkCausal({ allowLookahead: ["tma"] }).ok, true);
+
+  // unpivot propagates lookahead taint from any unpivoted column to valueAs (and preserves causal when inputs are clean)
+  const cleanUnpivot = trades.unpivot({ columns: ["px", "bid"], nameAs: "side", valueAs: "val" });
+  assert.equal(cleanUnpivot.checkCausal().ok, true);
+
+  const taintedUnpivot = centeredRows
+    .assign((r) => ({ ma_clean: r.ma.fillNull(0) }))
+    .unpivot({ columns: ["px", "ma_clean"], nameAs: "metric", valueAs: "val" });
+  assert.equal(taintedUnpivot.checkCausal().ok, false);
+  assert.equal(taintedUnpivot.checkCausal({ allowLookahead: ["ma", "val"] }).ok, true);
+
+  // withRollup / withCube summarize across the whole sample (wholeSample semantics, matching aggregate)
+  const rollAgg = trades.groupBy("sym", "ts").withRollup().agg((r) => ({ total: r.px.sum() }));
+  assert.equal(rollAgg.checkCausal().ok, true);
+  const cubeAgg = trades.groupBy("sym", "ts").withCube().agg((r) => ({ total: r.px.sum() }));
+  assert.equal(cubeAgg.checkCausal().ok, true);
+  const badRollAgg = centeredRows.groupBy("sym").withRollup().agg((r) => ({ mx: r.ma.max() }));
+  assert.equal(badRollAgg.checkCausal().ok, false);
+
+  // sample() preserves causal validity on a clean table
+  assert.equal(trades.sample(0.5).checkCausal().ok, true);
+});
+

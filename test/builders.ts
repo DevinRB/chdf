@@ -183,6 +183,28 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
       next: r.q.lead(1, { ...w, default: 0 }),
     }));
   },
+  "Wave 4 sample, centered roll, quantiles, topK, windowFunnel, unpivot, rollup and cube": () =>
+    probe
+      .sample(0.25, { offset: 0.5 })
+      .withRoles({ eventTime: "ts", tieBreakSeq: "n" })
+      .assign((r) => ({
+        c_row: r.x.mean().roll({ preceding: 1, following: 2, by: "s", orderBy: ["ts", "n"] }),
+        c_time: r.x.mean().roll({ preceding: "1h", following: "30m", on: "ts", by: "s" }),
+      }))
+      .groupBy("s", "e")
+      .withRollup()
+      .agg((r) => ({
+        qs: r.x.quantiles([0.5, 0.9], { approx: true }),
+        tk: r.s.topK(3, { loadFactor: 4 }),
+        wf: chdf.windowFunnel({ window: "1h", on: r.ts, conditions: [r.b, r.x.gt(0)], mode: "strict_once" }),
+        wf2: chdf.windowFunnel("1h", r.ts, r.b),
+      })),
+  "Wave 4 unpivot and cube": () =>
+    probe
+      .unpivot({ columns: ["x", "q"], nameAs: "metric", valueAs: "val" })
+      .groupBy("s", "metric")
+      .withCube()
+      .agg((r) => ({ total: r.val.sum() })),
 };
 
 /**

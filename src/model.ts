@@ -68,6 +68,7 @@ import {
   stringTest,
   subqueryImpl,
   when,
+  windowFunnel,
   zoneOf,
   type Builtin,
   type Kernel,
@@ -568,7 +569,7 @@ function replayNode(
     case "agg": {
       const whereEx = node.where ? ex(node.where) : undefined;
       const args = node.args.map((a) => ex(a));
-      const { p, ddof, minCount, orderBy, halflife, approx, n } = node.options;
+      const { p, ps, ddof, minCount, orderBy, halflife, approx, n, loadFactor, window: winOpt, mode } = node.options;
       const orderOpt = orderBy ? { orderBy: sortKeys(orderBy) } : undefined;
       const kernel = node.kernel;
       let made: Ex;
@@ -598,6 +599,20 @@ function replayNode(
           break;
         case "quantile":
           made = approx !== undefined ? args[0]!.quantile(Number(p), { approx }) : args[0]!.quantile(Number(p));
+          break;
+        case "quantiles":
+          made = approx !== undefined ? args[0]!.quantiles(ps!.map(Number), { approx }) : args[0]!.quantiles(ps!.map(Number));
+          break;
+        case "topK":
+          made = loadFactor !== undefined ? args[0]!.topK(n!, { loadFactor }) : args[0]!.topK(n!);
+          break;
+        case "windowFunnel":
+          made = windowFunnel({
+            window: typeof winOpt === "number" ? winOpt : `${winOpt!.ns}ns`,
+            on: args[0]!,
+            conditions: args.slice(1),
+            ...(mode !== undefined ? { mode } : {}),
+          });
           break;
         case "sum":
           made = minCount !== undefined ? args[0]!.sum({ minCount }) : args[0]!.sum();
@@ -658,8 +673,12 @@ function replayNode(
       if (scope.kind === "cum") return body.cum({ by, orderBy: sortKeys(scope.orderBy), support: scope.support });
       const shape =
         scope.frame.kind === "rows"
-          ? { rows: scope.frame.n, orderBy: sortKeys(scope.frame.orderBy) }
-          : { window: `${scope.frame.length.ns}ns`, on: ex(scope.frame.on), closed: scope.frame.closed };
+          ? scope.frame.following !== undefined
+            ? { preceding: scope.frame.n - 1, following: scope.frame.following, orderBy: sortKeys(scope.frame.orderBy) }
+            : { rows: scope.frame.n, orderBy: sortKeys(scope.frame.orderBy) }
+          : scope.frame.following !== undefined
+            ? { preceding: `${scope.frame.length.ns}ns`, following: `${scope.frame.following.ns}ns`, on: ex(scope.frame.on), closed: scope.frame.closed }
+            : { window: `${scope.frame.length.ns}ns`, on: ex(scope.frame.on), closed: scope.frame.closed };
       return body.roll({ ...shape, by, minPeriods: scope.minPeriods, support: scope.support });
     }
     case "subquery": {

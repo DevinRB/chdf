@@ -16,7 +16,7 @@
 import type { RoleOverlay, LoadOptions, Roles } from "../spec/contracts.ts";
 import { allowedCalls, collationName, dictName, fnName, ident, illFormed, jsonPathName } from "./classify.ts";
 import { ChdfError, fail } from "./errors.ts";
-import { BINARY, BUILTINS, KERNELS, ROUNDINGS, SCALAR_LIT, TIME_DIFF_UNITS, UNARY, UNIX_TIMESTAMP_UNITS, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, IR_JOINS, LABELS, NULLS, SUPPORTS, checkParamName, isParamConst, misplaced, nodeType, type Node } from "./expr.ts";
+import { BINARY, BUILTINS, KERNELS, ROUNDINGS, SCALAR_LIT, TIME_DIFF_UNITS, UNARY, UNIX_TIMESTAMP_UNITS, WINDOW_FUNNEL_MODES, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, IR_JOINS, LABELS, NULLS, SUPPORTS, checkParamName, isParamConst, misplaced, nodeType, type Node } from "./expr.ts";
 import { IR_VERSION, canonicalText, type Plan } from "./plan.ts";
 import { userName } from "./sql.ts";
 import { enumOf, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
@@ -329,9 +329,43 @@ const AGG_CALL = shape({ fn: fnName, params: { l: 1 }, args: { l: 1 } }, undefin
   }
 });
 
+const SAMPLE_SPEC = shape(
+  {
+    k: (value) => {
+      const n = number(value) as number;
+      return (n > 0 && n <= 1) || (Number.isSafeInteger(n) && n > 1) ? n + 0 : wrong(value, "a sample rate in (0, 1] or integer row count > 1");
+    },
+  },
+  {
+    offset: (value) => {
+      const n = number(value) as number;
+      return n > 0 ? n + 0 : wrong(value, "a positive sample offset");
+    },
+  },
+  (made: { k: number; offset?: number }) => {
+    if (made.offset !== undefined) {
+      if (made.k <= 1 && !(made.offset > 0 && made.offset < 1)) refuse("fractional sample offset must be in (0, 1)");
+      if (made.k > 1 && !(made.offset < 1 || Number.isSafeInteger(made.offset))) refuse("row-count sample offset must be in (0, 1) or a positive integer");
+    }
+  },
+);
+
+/** Read and freeze a canonical positive `FixedDuration` object safely without triggering getters (L11, L13). */
+function readFixedDurationLeaf(value: unknown): { readonly kind: "fixed"; readonly ns: string } {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return wrong(value, "a fixed duration");
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (proto !== null && Object.getPrototypeOf(proto) !== null) return wrong(value, "a plain object");
+  const keys = Object.keys(value).sort();
+  if (keys.length !== 2 || keys[0] !== "kind" || keys[1] !== "ns") return refuse("duration is not in canonical form");
+  const kind = own(value, "kind");
+  const ns = own(value, "ns");
+  if (kind !== "fixed" || typeof ns !== "string" || !/^[1-9]\d*$/.test(ns)) return refuse("duration is not in canonical form");
+  return Object.freeze({ kind: "fixed" as const, ns });
+}
+
 export const TABLES: readonly Record<string, Shape>[] = [
   nodes({
-    scan: shape({ database: name, table: name, final: flag }),
+    scan: shape({ database: name, table: name, final: flag }, { sample: SAMPLE_SPEC }),
     view: shape({ database: name, name: name, args: { l: { p: [(value) => checkParamName(string(value)), 1] } } }),
     inline: shape({ param: (value) => checkParamName(string(value)), columns: { l: { p: [name, (value) => (typeOf(string(value) as string), value)] }, c: true } }, undefined, (made: { columns: unknown[] }) => void some(made.columns, "inline table columns")),
     rawQuery: shape({ parts: { l: { q: TEXT, t: 1 } } }, undefined, (made: { parts: unknown[] }) => void some(made.parts, "rawQuery parts")),
@@ -339,7 +373,16 @@ export const TABLES: readonly Record<string, Shape>[] = [
     project: shape({ source: 0, mode: among("select", "assign"), exprs: { l: named } }),
     drop: shape({ source: 0, names: { l: id, c: true } }),
     rename: shape({ source: 0, pairs: { l: { p: [id, name] }, c: true } }),
-    aggregate: shape({ source: 0, keys: { l: named }, bucket: orNull(BUCKET), measures: { l: named }, dropNullKeys: flag }),
+    aggregate: shape(
+      { source: 0, keys: { l: named }, bucket: orNull(BUCKET), measures: { l: named }, dropNullKeys: flag },
+      { modifier: among("rollup", "cube") },
+      (made: { keys: unknown[]; bucket: unknown; modifier?: "rollup" | "cube" }) => {
+        if (made.modifier !== undefined) {
+          if (made.keys.length === 0) refuse(`aggregate modifier ${made.modifier} requires at least one group key`);
+          if (made.bucket !== null) refuse(`aggregate modifier ${made.modifier} cannot be combined with resample bucket`);
+        }
+      },
+    ),
     distinct: shape({ source: 0 }),
     sort: shape({ source: 0, keys: order }),
     limit: shape({ source: 0, n: natural, offset: natural }),
@@ -389,6 +432,15 @@ export const TABLES: readonly Record<string, Shape>[] = [
     ),
     latestBy: shape({ source: 0, key: { l: 1 }, orderBy: order }, undefined, (made: { key: unknown[]; orderBy: unknown[] }) => void (some(made.key, "latestBy key"), some(made.orderBy, "latestBy orderBy"))),
     explode: shape({ source: 0, column: id, as: name, outer: flag }),
+    unpivot: shape(
+      { source: 0, columns: { l: id, c: true }, nameAs: name, valueAs: name },
+      undefined,
+      (made: { columns: string[]; nameAs: string; valueAs: string }) => {
+        some(made.columns, "unpivot columns");
+        if (new Set(made.columns).size !== made.columns.length) refuse("unpivot columns must not contain duplicates");
+        if (made.nameAs === made.valueAs) refuse("unpivot nameAs and valueAs must differ");
+      },
+    ),
     annotate: shape({ source: 0, roles: ROLES }),
     // The laws are in their one order, and two `expect` nodes in a row are one (contracts: `PlanNode`).
     expect: shape({ source: 0, laws: { l: shape({ law: 3, atLeast: among("proved", "checked", "assumed") }) } }, undefined, (made: { source: { kind: string }; laws: unknown[] }) => {
@@ -526,14 +578,38 @@ export const TABLES: readonly Record<string, Shape>[] = [
     lambda: shape({ params: { l: (value) => checkParamName(string(value)) }, body: 1 }, undefined, (made: { params: unknown[] }) => void (some(made.params, "lambda params"), (scoped = true))),
     var: shape({ name: (value) => checkParamName(string(value)) }, undefined, () => void (scoped = true)),
     agg: shape(
-      { kernel: among(...Object.keys(KERNELS)), args: { l: 1 }, options: shape({}, { approx: among(true), ddof: among(0, 1), p: string, minCount: natural, n: positive, sep: string, halflife: length("kind,ns", "rows"), orderBy: order }), where: orNull(1), distinct: flag },
+      {
+        kernel: among(...Object.keys(KERNELS)),
+        args: { l: 1 },
+        options: shape({}, {
+          approx: among(true),
+          ddof: among(0, 1),
+          p: string,
+          ps: { l: string, c: true },
+          minCount: natural,
+          n: positive,
+          loadFactor: positive,
+          sep: string,
+          window: (value) => (typeof value === "number" ? natural(value) : readFixedDurationLeaf(value)),
+          mode: among(...WINDOW_FUNNEL_MODES),
+          halflife: length("kind,ns", "rows"),
+          orderBy: order,
+        }),
+        where: orNull(1),
+        distinct: flag,
+      },
       undefined,
-      (made: { kernel: keyof typeof KERNELS; args: unknown[]; options: { p?: string; orderBy?: unknown[] } }) => {
+      (made: { kernel: keyof typeof KERNELS; args: unknown[]; options: { p?: string; ps?: string[]; orderBy?: unknown[] } }) => {
         // What the builder's table says of this kernel: how many arguments, the options it may carry, and those it always does.
         // `count()` with none counts rows. A quantile's level is written as the builder writes it.
         const [args, ...options] = KERNELS[made.kernel].split(" ");
         const p = made.options.p;
         const level = Number(p);
+        const ps = made.options.ps;
+        const psOk = ps === undefined || (ps.length > 0 && ps.every((s) => {
+          const lv = Number(s);
+          return String(lv) === s && lv >= 0 && lv <= 1;
+        }));
         const minArgs = args!.endsWith("+") ? Number(args!.slice(0, -1)) : undefined;
         const isArgBy = made.kernel === "argMax" || made.kernel === "argMin";
         const argByOk = !isArgBy || (
@@ -541,8 +617,11 @@ export const TABLES: readonly Record<string, Shape>[] = [
             ? made.args.length === 1 && made.options.orderBy.length >= 1
             : made.args.length >= 2
         );
+        const wfOk = made.kernel !== "windowFunnel" || (made.args.length >= 2 && made.args.length <= 33);
         if (
           !argByOk ||
+          !psOk ||
+          !wfOk ||
           (minArgs !== undefined ? made.args.length < minArgs : made.args.length !== Number(args) && (made.kernel !== "count" || made.args.length)) ||
           Object.keys(made.options).some((option) => !options.includes(option) && !options.includes(`${option}!`)) ||
           options.some((option) => option.endsWith("!") && !Object.hasOwn(made.options, option.slice(0, -1))) ||
@@ -604,12 +683,38 @@ export const TABLES: readonly Record<string, Shape>[] = [
     matches: shape({ column: id, pattern: text }),
   }),
   nodes({
-    // A window over elapsed time on one column, or over a count of rows: the fields of the one, or of the other.
+    // A window over elapsed time on one column, or over a count of rows (trailing, centered, or forward-looking; decision 0193).
     roll: shape({
       by: { l: 1 },
-      frame: shape({ kind: among("time", "rows") }, { on: 1, length: FIXED, closed: among("right", "both"), orderBy: order, n: positive }, (made: Record<string, unknown>) => {
-        if (Object.keys(made).sort().join() !== (made["kind"] === "time" ? "closed,kind,length,on" : "kind,n,orderBy")) refuse("roll frame fields must match either a time window or a row window");
-      }),
+      frame: shape(
+        { kind: among("time", "rows") },
+        {
+          on: 1,
+          length: length("now", "kind,ns"),
+          following: (value) => (typeof value === "number" ? positive(value) : readFixedDurationLeaf(value)),
+          closed: among("right", "both"),
+          orderBy: order,
+          n: positive,
+        },
+        (made: Record<string, unknown>) => {
+          const keys = Object.keys(made).sort().join();
+          if (made["kind"] === "time") {
+            const hasFoll = made["following"] !== undefined;
+            if (keys !== (hasFoll ? "closed,following,kind,length,on" : "closed,kind,length,on")) {
+              refuse("roll frame fields must match either a time window or a row window");
+            }
+            const len = made["length"] as { readonly ns: string };
+            if (!hasFoll && len.ns === "0") refuse("roll time frame length must be greater than zero when following is absent");
+            if (hasFoll && typeof made["following"] === "number") refuse("roll time frame following must be a fixed duration");
+          } else {
+            const hasFoll = made["following"] !== undefined;
+            if (keys !== (hasFoll ? "following,kind,n,orderBy" : "kind,n,orderBy")) {
+              refuse("roll frame fields must match either a time window or a row window");
+            }
+            if (hasFoll && typeof made["following"] !== "number") refuse("roll row frame following must be a positive integer");
+          }
+        },
+      ),
       minPeriods: natural,
       support: SUPPORT,
     }),

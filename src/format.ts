@@ -906,7 +906,11 @@ function planSteps(root: PlanNode): string[] {
   let cur: PlanNode | undefined = root;
   while (cur) {
     switch (cur.kind) {
-      case "scan": steps.push(`${cur.database}.${cur.table}`); cur = undefined; break;
+      case "scan":
+        if (cur.sample) steps.push(`sample(${cur.sample.k}${cur.sample.offset !== undefined ? `, offset: ${cur.sample.offset}` : ""})`);
+        steps.push(`${cur.database}.${cur.table}`);
+        cur = undefined;
+        break;
       case "view": steps.push(`view(${cur.database}.${cur.name})`); cur = undefined; break;
       case "inline": steps.push(`inline(${cur.columns.length} cols)`); cur = undefined; break;
       case "rawQuery": steps.push("query(...)"); cur = undefined; break;
@@ -922,6 +926,8 @@ function planSteps(root: PlanNode): string[] {
       case "rename": steps.push(`rename(${cur.pairs.length})`); cur = cur.source; break;
       case "aggregate":
         steps.push("agg");
+        if (cur.modifier === "rollup") steps.push("withRollup");
+        else if (cur.modifier === "cube") steps.push("withCube");
         if (cur.bucket) steps.push(`resample(${formatDurationShort(cur.bucket.every)})`);
         else if (cur.keys.length > 0) steps.push(`groupBy(${cur.keys.map(([n]) => n).join(", ")})`);
         cur = cur.source;
@@ -931,13 +937,14 @@ function planSteps(root: PlanNode): string[] {
       case "limit": steps.push(`limit(${cur.n}${cur.offset ? `, offset: ${cur.offset}` : ""})`); cur = cur.source; break;
       case "limitBy": steps.push(`limitBy(${cur.n}, by: ${cur.by.join(", ")})`); cur = cur.source; break;
       case "join":
-        steps.push(cur.how === "cross" ? "crossJoin()" : cur.how === "left" || cur.how === "full" || cur.how === "semi" || cur.how === "anti" ? `${cur.how}Join(${cur.on.join(", ")})` : `join(${cur.how}${cur.on.length ? `, ${cur.on.join(", ")}` : ""})`);
+        steps.push(cur.how === "cross" ? "crossJoin()" : cur.how === "left" || cur.how === "full" || cur.how === "semi" || cur.how === "anti" ? `${cur.how}Join(${cur.on.join(", ")})` : `join(${cur.how}${cur.on.length ? `, ${cur.on.join(", ")})` : ""})`);
         cur = cur.left;
         break;
       case "asofJoin": steps.push(`asofJoin(${cur.time[0]})`); cur = cur.left; break;
       case "union": steps.push(`${cur.byName ? "unionByName" : "union"}(${cur.inputs.length})`); cur = cur.inputs[0]; break;
       case "latestBy": steps.push("latestBy"); cur = cur.source; break;
       case "explode": steps.push(cur.outer ? `explode(${cur.column}, outer)` : `explode(${cur.column})`); cur = cur.source; break;
+      case "unpivot": steps.push(`unpivot(${cur.columns.length <= 3 ? cur.columns.join(", ") : `${cur.columns.length} cols`})`); cur = cur.source; break;
       case "annotate": steps.push("withRoles"); cur = cur.source; break;
       case "expect": steps.push(`expect(${cur.laws.length})`); cur = cur.source; break;
       default: {

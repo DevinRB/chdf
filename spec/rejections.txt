@@ -260,3 +260,6 @@ TS2769  curried summarize() output rejects unknown columns
 TS2769  curried rollup() output rejects unlisted columns
 TS2345  SemanticTable.select() rejects unknown column/dimension/relation path
 TS2345  AggValue is still rejected in where templates after widening WhereInterpolation
+TS2339  quantiles is numeric-only
+TS2339  unpivoted column is removed from output schema
+TS2322  unknown column in unpivot columns rejected

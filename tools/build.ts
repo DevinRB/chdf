@@ -305,6 +305,7 @@ export declare class ChdfError extends Error {
 export declare const t: C.TypeSpecs;
 export declare const tableRef: typeof C.tableRef;
 export declare const count: typeof C.count;
+export declare const windowFunnel: typeof C.windowFunnel;
 export declare const window: typeof C.window;
 export declare const rowNumber: typeof C.rowNumber;
 export declare const rank: typeof C.rank;

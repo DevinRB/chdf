@@ -30,6 +30,7 @@ import type {
   Duration,
   DynamicSchema,
   Field,
+  FixedDuration,
   FrameInfo,
   Ident,
   InstantValue,
@@ -43,8 +44,10 @@ import type {
   ResultColumn,
   ResultMeta,
   RowOf,
+  SampleSpec,
   Schema,
   Table,
+  WindowFunnelMode,
 } from "../spec/contracts.ts";
 import { BUILTIN_INFER, BUILTIN_LOCAL, commonBuiltInType } from "./builtins.ts";
 import { ident, userName } from "./classify.ts";
@@ -59,6 +62,7 @@ import {
   compareBoundVals,
   lawText,
   parseExpectArgs,
+  stripNotNull,
   unionDomainProof,
   type BoundVal,
   type ColumnDomainProof,
@@ -93,7 +97,7 @@ import {
   type Node,
   type SortKey,
 } from "./expr.ts";
-import { canonical, duration, fixedDuration } from "./value.ts";
+import { canonical, duration, fixedDuration, parseSample } from "./value.ts";
 import { INSPECT, formatProfile, formatTablePreview } from "./format.ts";
 import { within } from "./formula.ts";
 import { said, tabled } from "./info.ts";
@@ -131,6 +135,7 @@ import {
   t,
   temporalCastRefusal,
   tzName,
+  unionColType,
   type RType,
   type TypeSpecImpl,
 } from "./types.ts";
@@ -162,6 +167,9 @@ const ALLOWED_KERNELS = /* @__PURE__ */ new Set([
   "nunique",
   "median",
   "quantile",
+  "quantiles",
+  "topK",
+  "windowFunnel",
   "first",
   "last",
   "argMax",
@@ -199,7 +207,7 @@ const RANKED_KERNELS = /* @__PURE__ */ new Set([
 const unsupported = (detail: string): never =>
   fail(
     "E-UNSUPPORTED-LOCAL",
-    `${detail} Local execution covers .c/.col(), filter, qualify, select, selectMatching, drop, dropMatching, rename, renameWith, assign, assignEach, fillNull, dropNull, cast, explode, distinct, distinctValues, valueCounts, countBy, nanToNull, last, sortBy, limit, limitBy, topN, dedup, head, show, one, maybeOne, scalar, exists, count, toArrow, union, unionByName, latestBy, pipe, tap, untyped, typed, info, ledger, describe, expect (unique/notNull/between/in/matches), agg, groupBy().agg()/count()/withTotals(), withTotals, pivot, resample().agg(), over/cum/roll/shift windows, ewm, all 101 core built-ins, map.at, relativeTime (with explicit { now }), join/leftJoin/semiJoin/antiJoin (inner, left, full, semi, anti, where), and asofJoin.`,
+    `${detail} Local execution covers .c/.col(), filter, qualify, select, selectMatching, drop, dropMatching, rename, renameWith, assign, assignEach, fillNull, dropNull, cast, explode, unpivot, sample, distinct, distinctValues, valueCounts, countBy, nanToNull, last, sortBy, limit, limitBy, topN, dedup, head, show, one, maybeOne, scalar, exists, count, toArrow, union, unionByName, latestBy, pipe, tap, untyped, typed, info, ledger, describe, expect (unique/notNull/between/in/matches), agg, groupBy().agg()/count()/withTotals()/withRollup()/withCube(), withTotals, pivot, resample().agg(), over/cum/roll/shift windows, ewm, quantiles, topK, windowFunnel, all 101 core built-ins, map.at, relativeTime (with explicit { now }), join/leftJoin/semiJoin/antiJoin (inner, left, full, semi, anti, where), and asofJoin.`,
     { suggestion: "Run this operation on the server instead of toLocal()." },
   );
 
@@ -394,6 +402,10 @@ function validateNode(
         for (const k of node.options.orderBy) {
           if (k.collate !== undefined) unsupported(`Sort collation ${JSON.stringify(k.collate)} is not supported in toLocal().`);
           validateNode(k.expr, false, false);
+        }
+      } else if (node.kernel === "windowFunnel") {
+        if (node.args[0]?.kind === "col" && node.args[0].name === "") {
+          fail("E-TYPE", "windowFunnel() without { on } requires an annotated eventTime column; pass { on } explicitly.");
         }
       } else if ((node.kernel === "argMax" || node.kernel === "argMin") && node.options.orderBy?.length) {
         for (const k of node.options.orderBy) {
@@ -1148,6 +1160,7 @@ function buildTable<S extends Schema>(data: LocalData, sourceMeta: ResultMeta, l
 const FLOAT64_DTYPE: ChDtype = { kind: "float", bits: 64 };
 const BOOL_DTYPE: ChDtype = { kind: "bool" };
 const STRING_DTYPE: ChDtype = { kind: "string" };
+const UINT8_DTYPE: ChDtype = { kind: "int", bits: 8, signed: false };
 const UINT64_DTYPE: ChDtype = { kind: "int", bits: 64, signed: false };
 
 function rtToBase(rt: RType): ChDtype {
@@ -1349,7 +1362,8 @@ function inferAggResultCol(name: string, node: Extract<Node, { kind: "agg" }>, c
         : makeNullableCol(name, argBase, argText);
     }
     case "groupArray":
-    case "groupUniqArray": {
+    case "groupUniqArray":
+    case "topK": {
       const argCol = node.args[0]?.kind === "col" ? cols.find((c) => c.info.name === (node.args[0] as { name: string }).name) : undefined;
       const rawBase = argCol ? argCol.base : inferNodeBase(node.args[0]!, cols);
       const itemBase = unwrapDtype(rawBase);
@@ -1357,6 +1371,10 @@ function inferAggResultCol(name: string, node: Extract<Node, { kind: "agg" }>, c
       const arrText = `Array(${dtypeToText(itemBase)})`;
       return Object.freeze({ name, typeText: arrText, dtype: arrDtype });
     }
+    case "quantiles":
+      return Object.freeze({ name, typeText: "Array(Float64)", dtype: { kind: "array" as const, item: FLOAT64_DTYPE } });
+    case "windowFunnel":
+      return Object.freeze({ name, typeText: "UInt8", dtype: UINT8_DTYPE });
     case "stringAgg":
       return makeNullableCol(name, STRING_DTYPE, "String");
     case "sum": {
@@ -2379,6 +2397,74 @@ function evalAggNode(
         const q = low + 1 >= xs.length ? xs[xs.length - 1]! : xs[low]! + (h - low) * (xs[low + 1]! - xs[low]!);
         return { v: q, base: FLOAT64_DTYPE };
       }
+      case "quantiles": {
+        const argBase = inferNodeBase(node.args[0]!, data.cols);
+        const ps = (node.options.ps ?? ["0.5"]).map(Number);
+        const arrBase: ChDtype = { kind: "array", item: FLOAT64_DTYPE };
+        const xs: number[] = [];
+        let sawNaN = false;
+        for (const r of matching) {
+          const v = evalRowExpr(node.args[0]!, r, data, colIndex, undefined, winCache).v;
+          if (v === null) continue;
+          if (typeof v === "number" && Number.isNaN(v)) {
+            sawNaN = true;
+            continue;
+          }
+          xs.push(toFloatValue(v, argBase));
+        }
+        if (xs.length === 0) return { v: sawNaN ? ps.map(() => Number.NaN) : [], base: arrBase };
+        xs.sort((a, b) => compareNonNull(a, FLOAT64_DTYPE, b, FLOAT64_DTYPE, true));
+        const out = ps.map((p) => {
+          const h = (xs.length - 1) * p;
+          const low = Math.floor(h);
+          return low + 1 >= xs.length ? xs[xs.length - 1]! : xs[low]! + (h - low) * (xs[low + 1]! - xs[low]!);
+        });
+        return { v: out, base: arrBase };
+      }
+      case "topK": {
+        const rawBase = inferNodeBase(node.args[0]!, data.cols);
+        const itemBase = unwrapDtype(rawBase);
+        const arrBase: ChDtype = { kind: "array", item: itemBase };
+        const k = node.options.n ?? 1;
+        const counts = new Map<string, { val: unknown; count: number; first: number }>();
+        let seq = 0;
+        for (const r of matching) {
+          const tv = evalRowExpr(node.args[0]!, r, data, colIndex, undefined, winCache);
+          if (tv.v === null) continue;
+          const key = groupKeyIdentity(tv.v, tv.base);
+          const entry = counts.get(key);
+          if (entry) {
+            entry.count++;
+          } else {
+            const val = tv.base.kind === "float" && Object.is(tv.v, -0) ? 0 : tv.v;
+            counts.set(key, { val, count: 1, first: seq++ });
+          }
+        }
+        const sorted = [...counts.values()].sort((a, b) => (b.count !== a.count ? b.count - a.count : a.first - b.first));
+        return { v: sorted.slice(0, k).map((e) => e.val), base: arrBase };
+      }
+      case "windowFunnel": {
+        const tsBase = inferNodeBase(node.args[0]!, data.cols);
+        const winOpt = node.options.window!;
+        const windowTicks =
+          tsBase.kind === "date"
+            ? BigInt((winOpt as FixedDuration).ns) / 86_400_000_000_000n
+            : tsBase.kind === "datetime"
+              ? BigInt((winOpt as FixedDuration).ns) / 1_000_000_000n
+              : tsBase.kind === "datetime64"
+                ? BigInt((winOpt as FixedDuration).ns) / (10n ** BigInt(9 - tsBase.precision))
+                : BigInt(winOpt as number);
+        const condNodes = node.args.slice(1);
+        const wfRows: { readonly t: bigint; readonly conds: readonly boolean[] }[] = [];
+        for (const r of matching) {
+          const tsVal = evalRowExpr(node.args[0]!, r, data, colIndex, undefined, winCache).v;
+          if (tsVal === null) continue;
+          const t = typeof tsVal === "bigint" ? tsVal : BigInt(tsVal as number);
+          const conds = condNodes.map((c) => evalRowExpr(c, r, data, colIndex, undefined, winCache).v === true);
+          wfRows.push({ t, conds });
+        }
+        return { v: BigInt(evalWindowFunnel(wfRows, windowTicks, node.options.mode)), base: UINT8_DTYPE };
+      }
       case "first":
       case "last": {
         const argBase = inferNodeBase(node.args[0]!, data.cols);
@@ -2880,6 +2966,116 @@ const EMPTY_LOCAL_PROOF: LocalProof = /* @__PURE__ */ Object.freeze({
   entries: /* @__PURE__ */ Object.freeze([]),
 });
 
+/** Pure ClickHouse-exact windowFunnel evaluator (verified across all 5 modes on 26.8 & latest; decision 0193). */
+function evalWindowFunnel(
+  rows: readonly { readonly t: bigint; readonly conds: readonly boolean[] }[],
+  windowTicks: bigint,
+  mode?: WindowFunnelMode,
+): number {
+  const M = rows.length > 0 ? rows[0]!.conds.length : 0;
+  if (M === 0 || rows.length === 0) return 0;
+  if (mode === "strict_once") {
+    const byTs = new Map<bigint, number[]>();
+    for (const r of rows) {
+      let mask = 0;
+      for (let i = 0; i < M; i++) if (r.conds[i]) mask |= 1 << i;
+      if (mask === 0) continue;
+      let list = byTs.get(r.t);
+      if (!list) {
+        list = [];
+        byTs.set(r.t, list);
+      }
+      list.push(mask);
+    }
+    const times = [...byTs.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    let eventsTs: (bigint | null)[] = new Array<bigint | null>(M).fill(null);
+    for (const ts of times) {
+      const masks = byTs.get(ts)!;
+      const nextTs = eventsTs.slice();
+      const starts: (readonly [number, bigint])[] = [[0, ts]];
+      for (let b = 1; b < M; b++) {
+        if (eventsTs[b - 1] !== null && ts - eventsTs[b - 1]! <= windowTicks) {
+          starts.push([b, eventsTs[b - 1]!]);
+        }
+      }
+      for (const [base, startTs] of starts) {
+        const matchRow = new Array<number>(masks.length).fill(-1);
+        const tryAugment = (step: number, visited: boolean[]): boolean => {
+          for (let ri = 0; ri < masks.length; ri++) {
+            if ((masks[ri]! & (1 << step)) === 0 || visited[ri]) continue;
+            visited[ri] = true;
+            if (matchRow[ri] === -1 || tryAugment(matchRow[ri]!, visited)) {
+              matchRow[ri] = step;
+              return true;
+            }
+          }
+          return false;
+        };
+        for (let step = base; step < M; step++) {
+          const visited = new Array<boolean>(masks.length).fill(false);
+          if (!tryAugment(step, visited)) break;
+          if (nextTs[step] === null || startTs > nextTs[step]!) nextTs[step] = startTs;
+          if (step + 1 === M) return M;
+        }
+      }
+      eventsTs = nextTs;
+    }
+    for (let i = M - 1; i >= 0; i--) if (eventsTs[i] !== null) return i + 1;
+    return 0;
+  }
+  const strictOrder = mode === "strict_order";
+  const strictDedup = mode === "strict_deduplication";
+  const strictIncrease = mode === "strict_increase";
+  const events: (readonly [bigint, number])[] = [];
+  for (const r of rows) {
+    let any = false;
+    for (let i = 0; i < M; i++) {
+      if (r.conds[i]) {
+        events.push([r.t, i + 1]);
+        any = true;
+      }
+    }
+    if (!any && strictOrder) events.push([r.t, 0]);
+  }
+  if (events.length === 0) return 0;
+  events.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] - b[1]));
+  const eventsTs: ({ readonly first: bigint; readonly prev: bigint } | null)[] = new Array(M).fill(null);
+  let firstEvent = false;
+  for (const [ts, ev] of events) {
+    if (ev === 0) {
+      if (strictOrder && firstEvent) break;
+      continue;
+    }
+    const eIdx = ev - 1;
+    if (eIdx === 0) {
+      eventsTs[0] = { first: ts, prev: ts };
+      firstEvent = true;
+    } else if (strictDedup && firstEvent && eventsTs[eIdx] !== null) {
+      for (let i = M - 1; i >= 0; i--) if (eventsTs[i] !== null) return i + 1;
+      return 0;
+    } else if (strictOrder && firstEvent && eventsTs[eIdx - 1] === null) {
+      break;
+    } else if (eventsTs[eIdx - 1] !== null) {
+      const prev = eventsTs[eIdx - 1]!;
+      const okTime = strictIncrease ? ts > prev.prev : ts >= prev.prev;
+      if (okTime && ts - prev.first <= windowTicks) {
+        eventsTs[eIdx] = { first: prev.first, prev: ts };
+        if (eIdx + 1 === M) return M;
+      }
+    }
+  }
+  for (let i = M - 1; i >= 0; i--) if (eventsTs[i] !== null) return i + 1;
+  return 0;
+}
+
+/** Pure deterministic 32-bit hash for `LocalFrame.sample()` (L10). */
+function rowHash32(n: number): number {
+  let x = (n + 0x9e3779b9) | 0;
+  x = Math.imul(x ^ (x >>> 16), 0x85ebca6b);
+  x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35);
+  return (x ^ (x >>> 16)) >>> 0;
+}
+
 type LocalStep =
   | { readonly kind: "filter"; readonly predicates: readonly Node[]; readonly nowNs?: bigint }
   | { readonly kind: "select"; readonly names: readonly string[] }
@@ -2887,6 +3083,8 @@ type LocalStep =
   | { readonly kind: "rename"; readonly mapping: ReadonlyMap<string, string> }
   | { readonly kind: "assign"; readonly entries: readonly (readonly [string, Node, ResultColumn])[] }
   | { readonly kind: "explode"; readonly col: string; readonly as: string; readonly outer: boolean; readonly outCol: LocalCol }
+  | { readonly kind: "unpivot"; readonly columns: readonly string[]; readonly nameCol: LocalCol; readonly valueCol: LocalCol }
+  | { readonly kind: "sample"; readonly spec: SampleSpec }
   | { readonly kind: "distinct" }
   | { readonly kind: "sort"; readonly keys: readonly SortKey[] }
   | { readonly kind: "limit"; readonly count: number; readonly offset: number }
@@ -2898,6 +3096,7 @@ type LocalStep =
       readonly keys: readonly (readonly [string, Node, ResultColumn])[];
       readonly measures: readonly (readonly [string, Node, ResultColumn])[];
       readonly dropNull: boolean;
+      readonly modifier?: "rollup" | "cube";
     }
   | LocalResampleStep
   | { readonly kind: "expect"; readonly laws: readonly Law[] }
@@ -3306,10 +3505,11 @@ function evalWindowsForExpr(
       if (scope.frame.kind === "rows") {
         const frame = scope.frame;
         if (!frame.orderBy.length) fail("E-ORDER", "roll({ rows }) requires orderBy in toLocal().");
+        const fwd = frame.following ?? 0;
         for (const rows of partitions) {
           const sorted = sortPartitionRows(rows, frame.orderBy, data, colIndex, cache);
           for (let at = 0; at < sorted.length; at++) {
-            const winRows = sorted.slice(Math.max(0, at - frame.n + 1), at + 1).map((e) => e.row);
+            const winRows = sorted.slice(Math.max(0, at - frame.n + 1), Math.min(sorted.length, at + fwd + 1)).map((e) => e.row);
             perRow[sorted[at]!.row] = meetsMin(winRows)
               ? evalAggNode(wNode.body, sampleRows(winRows), data, colIndex, cache)
               : nullVal;
@@ -3322,21 +3522,23 @@ function evalWindowsForExpr(
           fail("E-TYPE", `roll() time window requires a date or timestamp column, not ${onBase.kind}.`);
         }
         const tickNs = onBase.kind === "date" ? 86_400_000_000_000n : 10n ** BigInt(9 - instantPrecision(onBase));
-        const wNs = BigInt(frame.length.ns);
-        const both = frame.closed === "both";
+        const backNs = BigInt(frame.length.ns);
+        const backOffset = backNs === 0n ? 0n : frame.closed === "both" ? backNs / tickNs : (backNs - 1n) / tickNs;
+        const fwdOffset = frame.following ? BigInt(frame.following.ns) / tickNs : 0n;
         for (const rows of partitions) {
           const entries = rows.map((r) => {
             const tv = evalRowExpr(frame.on, r, data, colIndex, undefined, cache).v;
-            return { row: r, ns: tv === null ? null : (tv as bigint) * tickNs };
+            return { row: r, t: tv === null ? null : (tv as bigint) };
           });
           for (const entry of entries) {
-            if (entry.ns === null) {
+            if (entry.t === null) {
               perRow[entry.row] = nullVal;
               continue;
             }
-            const lo = entry.ns - wNs;
+            const lo = entry.t - backOffset;
+            const hi = entry.t + fwdOffset;
             const winRows = entries
-              .filter((e) => e.ns !== null && e.ns <= entry.ns! && (both ? e.ns >= lo : e.ns > lo))
+              .filter((e) => e.t !== null && e.t >= lo && e.t <= hi)
               .map((e) => e.row);
             perRow[entry.row] = meetsMin(winRows)
               ? evalAggNode(wNode.body, sampleRows(winRows), data, colIndex, cache)
@@ -3574,6 +3776,58 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
       }
       return { cols: nextCols, colData: nextData, numRows: nextData[0]?.length ?? 0, order: "arbitrary" };
     }
+    case "unpivot": {
+      const unpivoted = new Set(step.columns);
+      const keepIdxs: number[] = [];
+      const nextCols: LocalCol[] = [];
+      for (let c = 0; c < data.cols.length; c++) {
+        if (!unpivoted.has(data.cols[c]!.info.name)) {
+          keepIdxs.push(c);
+          nextCols.push(data.cols[c]!);
+        }
+      }
+      nextCols.push(step.nameCol, step.valueCol);
+      const srcIdxs = step.columns.map((name) => colIndex.get(name)!);
+      const nextData: unknown[][] = nextCols.map(() => []);
+      const namePos = keepIdxs.length;
+      const valPos = keepIdxs.length + 1;
+      for (let r = 0; r < data.numRows; r++) {
+        for (let k = 0; k < step.columns.length; k++) {
+          for (let j = 0; j < keepIdxs.length; j++) {
+            nextData[j]!.push(data.colData[keepIdxs[j]!]![r]!);
+          }
+          nextData[namePos]!.push(step.columns[k]!);
+          const sIdx = srcIdxs[k]!;
+          nextData[valPos]!.push(castUnionVal(data.colData[sIdx]![r]!, data.cols[sIdx]!.base, step.valueCol.base));
+        }
+      }
+      return { cols: nextCols, colData: nextData, numRows: data.numRows * step.columns.length, order: "arbitrary" };
+    }
+    case "sample": {
+      const { k, offset } = step.spec;
+      const kept: number[] = [];
+      if (k <= 1) {
+        const off = offset === undefined ? 0 : offset < 1 ? offset : data.numRows > 0 ? Math.min(1, offset / data.numRows) : 0;
+        const hi = off + k;
+        for (let r = 0; r < data.numRows; r++) {
+          const u = rowHash32(r) / 4294967296;
+          if (u >= off && u < hi) kept.push(r);
+        }
+      } else {
+        const offsetRows = offset === undefined ? 0 : offset < 1 ? Math.floor(offset * data.numRows) : offset;
+        if (data.numRows <= k && offsetRows === 0) {
+          for (let r = 0; r < data.numRows; r++) kept.push(r);
+        } else {
+          const order = Array.from({ length: data.numRows }, (_, r) => ({ r, h: rowHash32(r) }));
+          order.sort((a, b) => (a.h !== b.h ? a.h - b.h : a.r - b.r));
+          const chosen = order.slice(offsetRows, offsetRows + k).map((e) => e.r);
+          chosen.sort((a, b) => a - b);
+          for (const r of chosen) kept.push(r);
+        }
+      }
+      const colData = data.colData.map((col) => kept.map((r) => col[r]!));
+      return { cols: data.cols, colData, numRows: kept.length, order: data.order };
+    }
     case "distinct": {
       const seen = new Set<string>();
       const kept: number[] = [];
@@ -3705,7 +3959,12 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
         if (kNode.kind === "col") {
           const idx = colIndex.get(kNode.name)!;
           const srcCol = data.cols[idx]!;
-          keyColsOut.push(kName === srcCol.info.name ? srcCol : toLocalCol(Object.freeze({ ...srcCol.info, name: kName })));
+          const baseCol = kName === srcCol.info.name ? srcCol : toLocalCol(Object.freeze({ ...srcCol.info, name: kName }));
+          keyColsOut.push(
+            step.modifier !== undefined && baseCol.info.dtype.kind !== "nullable"
+              ? toLocalCol(makeNullableCol(kName, baseCol.base, baseCol.info.typeText))
+              : baseCol,
+          );
           keyColVals.push(data.colData[idx]!);
           continue;
         }
@@ -3718,7 +3977,7 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
           vals[r] = v;
         }
         const unwrapped = unwrapDtype(kInfo.dtype);
-        const finalInfo = sawNull && kInfo.dtype.kind !== "nullable" && unwrapped.kind !== "array" && unwrapped.kind !== "map"
+        const finalInfo = (sawNull || step.modifier !== undefined) && kInfo.dtype.kind !== "nullable" && unwrapped.kind !== "array" && unwrapped.kind !== "map"
           ? makeNullableCol(kName, unwrapped, kInfo.typeText)
           : kInfo;
         keyColsOut.push(toLocalCol(finalInfo));
@@ -3728,6 +3987,63 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
         ...keyColsOut,
         ...step.measures.map(([, , info]) => toLocalCol(info)),
       ];
+      if (step.modifier !== undefined) {
+        const keptRows: number[] = [];
+        for (let r = 0; r < data.numRows; r++) {
+          if (step.dropNull && keyColVals.some((vals) => vals[r] === null)) continue;
+          keptRows.push(r);
+        }
+        const outData: unknown[][] = outCols.map(() => []);
+        if (keptRows.length === 0) {
+          return { cols: outCols, colData: outData, numRows: 0, order: "arbitrary" };
+        }
+        const K = keyColsOut.length;
+        const masks: number[] = [];
+        if (step.modifier === "rollup") {
+          for (let len = K; len >= 0; len--) {
+            let m = 0;
+            for (let bit = 0; bit < len; bit++) m |= 1 << bit;
+            masks.push(m);
+          }
+        } else {
+          const total = 1 << K;
+          for (let m = total - 1; m >= 0; m--) masks.push(m);
+        }
+        let numRows = 0;
+        for (const mask of masks) {
+          const groups = new Map<string, { readonly keyVals: unknown[]; readonly rows: number[] }>();
+          for (const r of keptRows) {
+            const keyVals = new Array<unknown>(K);
+            const idParts: string[] = [];
+            for (let k = 0; k < K; k++) {
+              if ((mask & (1 << k)) !== 0) {
+                const raw = keyColVals[k]![r]!;
+                keyVals[k] = typeof raw === "number" && Object.is(raw, -0) ? 0 : raw;
+                idParts.push(groupKeyIdentity(raw, keyColsOut[k]!.base));
+              } else {
+                keyVals[k] = null;
+                idParts.push("\u0002G");
+              }
+            }
+            const id = idParts.join("\u0000");
+            let g = groups.get(id);
+            if (!g) {
+              g = { keyVals, rows: [] };
+              groups.set(id, g);
+            }
+            g.rows.push(r);
+          }
+          for (const g of groups.values()) {
+            for (let k = 0; k < K; k++) outData[k]!.push(g.keyVals[k]!);
+            for (let m = 0; m < step.measures.length; m++) {
+              const [, exprNode] = step.measures[m]!;
+              outData[K + m]!.push(evalAggNode(exprNode, g.rows, data, colIndex).v);
+            }
+            numRows++;
+          }
+        }
+        return { cols: outCols, colData: outData, numRows, order: "arbitrary" };
+      }
       const groups = new Map<string, { readonly keyVals: unknown[]; readonly rows: number[] }>();
       for (let r = 0; r < data.numRows; r++) {
         const keyVals = keyColVals.map((vals) => vals[r]!);
@@ -4462,13 +4778,18 @@ class LocalGroupedImpl {
   readonly #frame: LocalFrameImpl;
   readonly #keys: readonly (readonly [string, Node, LocalCol])[];
   readonly #dropNull: boolean;
-  readonly #totals: boolean;
+  readonly #mode: "none" | "totals" | "rollup" | "cube";
 
-  constructor(frame: LocalFrameImpl, keys: readonly (readonly [string, Node, LocalCol])[], dropNull: boolean, totals = false) {
+  constructor(
+    frame: LocalFrameImpl,
+    keys: readonly (readonly [string, Node, LocalCol])[],
+    dropNull: boolean,
+    mode: "none" | "totals" | "rollup" | "cube" = "none",
+  ) {
     this.#frame = frame;
     this.#keys = keys;
     this.#dropNull = dropNull;
-    this.#totals = totals;
+    this.#mode = mode;
     Object.freeze(this);
   }
 
@@ -4477,20 +4798,43 @@ class LocalGroupedImpl {
     if (opts["totals"] !== undefined && typeof opts["totals"] !== "boolean") {
       fail("E-TYPE", "agg({ totals }) takes true or false.");
     }
-    const withTot = opts["totals"] === undefined ? this.#totals : opts["totals"] === true;
-    const out = this.#frame._applyAgg(this.#keys, build, this.#dropNull);
+    const mode = this.#mode;
+    if (opts["totals"] === true && (mode === "rollup" || mode === "cube")) {
+      fail("E-TYPE", `Cannot combine ${mode === "rollup" ? "withRollup" : "withCube"}() with { totals: true }; ${mode === "rollup" ? "withRollup" : "withCube"}() already emits the grand-total row.`);
+    }
+    const withTot = opts["totals"] === undefined ? mode === "totals" : opts["totals"] === true;
+    const modifier = mode === "rollup" || mode === "cube" ? mode : undefined;
+    const out = this.#frame._applyAgg(this.#keys, build, this.#dropNull, modifier);
     return withTot ? (out as unknown as LocalFrameImpl).withTotals() : out;
   }
 
   count(as?: unknown): LocalFrame {
     const colName = as === undefined ? "count" : localColName(as, "count");
-    const out = this.#frame._applyAgg(this.#keys, () => localListed([[colName, count()]]), this.#dropNull);
-    return this.#totals ? (out as unknown as LocalFrameImpl).withTotals() : out;
+    const modifier = this.#mode === "rollup" || this.#mode === "cube" ? this.#mode : undefined;
+    const out = this.#frame._applyAgg(this.#keys, () => localListed([[colName, count()]]), this.#dropNull, modifier);
+    return this.#mode === "totals" ? (out as unknown as LocalFrameImpl).withTotals() : out;
   }
 
   withTotals(): LocalGroupedImpl {
     if (this.#keys.length === 0) fail("E-TYPE", "withTotals() requires at least one group key.");
-    return new LocalGroupedImpl(this.#frame, this.#keys, this.#dropNull, true);
+    if (this.#mode === "rollup" || this.#mode === "cube") {
+      fail("E-TYPE", `Cannot combine withTotals() with ${this.#mode === "rollup" ? "withRollup" : "withCube"}(); ${this.#mode === "rollup" ? "withRollup" : "withCube"}() already emits the grand-total row.`);
+    }
+    return new LocalGroupedImpl(this.#frame, this.#keys, this.#dropNull, "totals");
+  }
+
+  withRollup(): LocalGroupedImpl {
+    if (this.#keys.length === 0) fail("E-TYPE", "withRollup() requires at least one group key.");
+    if (this.#mode === "totals") fail("E-TYPE", "Cannot combine withRollup() with withTotals(); withRollup() already emits the grand-total row.");
+    if (this.#mode === "cube") fail("E-TYPE", "Cannot combine withRollup() with withCube().");
+    return new LocalGroupedImpl(this.#frame, this.#keys, this.#dropNull, "rollup");
+  }
+
+  withCube(): LocalGroupedImpl {
+    if (this.#keys.length === 0) fail("E-TYPE", "withCube() requires at least one group key.");
+    if (this.#mode === "totals") fail("E-TYPE", "Cannot combine withCube() with withTotals(); withCube() already emits the grand-total row.");
+    if (this.#mode === "rollup") fail("E-TYPE", "Cannot combine withCube() with withRollup().");
+    return new LocalGroupedImpl(this.#frame, this.#keys, this.#dropNull, "cube");
   }
 }
 
@@ -5306,6 +5650,62 @@ class LocalFrameImpl {
     return this.#derive(nextCols, [...this.#steps, { kind: "explode", col: col.info.name, as: asName, outer, outCol }], false, nextProof);
   }
 
+  unpivot(options: unknown): LocalFrame {
+    const opts = given(options, "unpivot", "columns", "nameAs", "valueAs");
+    if (!Array.isArray(opts["columns"]) || opts["columns"].length === 0) {
+      fail("E-TYPE", "unpivot() requires a non-empty array of column names for 'columns'.");
+    }
+    const cols: LocalCol[] = [];
+    const seen = new Set<string>();
+    for (const raw of opts["columns"]) {
+      if (typeof raw !== "string") fail("E-TYPE", `unpivot() columns must be column names, not ${typeof raw}.`);
+      const c = this.#has(raw);
+      if (seen.has(c.info.name)) fail("E-DUPCOL", `unpivot() lists column ${JSON.stringify(c.info.name)} more than once.`);
+      seen.add(c.info.name);
+      cols.push(c);
+    }
+    const nameAs = opts["nameAs"] === undefined ? "name" : localColName(opts["nameAs"], "unpivot");
+    const valueAs = opts["valueAs"] === undefined ? "value" : localColName(opts["valueAs"], "unpivot");
+    if (nameAs === valueAs) {
+      fail("E-DUPCOL", `unpivot() nameAs and valueAs cannot both be ${JSON.stringify(nameAs)}.`);
+    }
+    const preserved = this.#cols.filter((c) => !seen.has(c.info.name));
+    for (const p of preserved) {
+      if (p.info.name === nameAs || p.info.name === valueAs) {
+        fail("E-DUPCOL", `unpivot() output column ${JSON.stringify(p.info.name)} conflicts with a preserved column.`);
+      }
+    }
+    let valRt = cols[0]!.rt;
+    for (let i = 1; i < cols.length; i++) {
+      const merged = unionColType(valRt, cols[i]!.rt);
+      if (typeof merged === "string") {
+        fail("E-TYPE", `unpivot() columns have incompatible types: ${merged}.`, {
+          suggestion: "Cast the unpivoted columns to a common type with assign() or cast() before calling unpivot().",
+        });
+      }
+      valRt = merged;
+    }
+    const nameCol = toLocalCol(Object.freeze({ name: nameAs, typeText: "String", dtype: STRING_DTYPE }));
+    const valText = valRt.nullable ? `Nullable(${valRt.text})` : valRt.text;
+    const valueCol = toLocalCol(Object.freeze({ name: valueAs, typeText: valText, dtype: parseDtype(valText) }));
+    const domainProofs = new Map(this.#proof.domainProofs);
+    for (const col of cols) domainProofs.delete(col.info.name);
+    domainProofs.delete(nameAs);
+    domainProofs.delete(valueAs);
+    const nextProof: LocalProof = { ...this.#proof, domainProofs, unique: Object.freeze([]) };
+    return this.#derive(
+      [...preserved, nameCol, valueCol],
+      [...this.#steps, { kind: "unpivot", columns: Object.freeze(cols.map((c) => c.info.name)), nameCol, valueCol }],
+      false,
+      nextProof,
+    );
+  }
+
+  sample(rateOrRows: unknown, options?: unknown): LocalFrame {
+    const spec = parseSample(rateOrRows, options);
+    return this.#derive(this.#cols, [...this.#steps, { kind: "sample", spec }], this.#atMostOneRow, this.#proof);
+  }
+
   distinct(): LocalFrame {
     const nextProof: LocalProof = {
       ...this.#proof,
@@ -5812,7 +6212,12 @@ class LocalFrameImpl {
   }
 
   /** @internal */
-  _applyAgg(keys: readonly (readonly [string, Node, LocalCol])[], build: unknown, dropNull = false): LocalFrame {
+  _applyAgg(
+    keys: readonly (readonly [string, Node, LocalCol])[],
+    build: unknown,
+    dropNull = false,
+    modifier?: "rollup" | "cube",
+  ): LocalFrame {
     const raw = typeof build === "function"
       ? within([this.#ns], () => (build as (r: Namespace) => unknown)(this.#ns))
       : build;
@@ -5822,10 +6227,25 @@ class LocalFrameImpl {
     const entries = plainEntries(raw, "agg");
     if (entries.length === 0 && keys.length === 0) fail("E-TYPE", "agg() needs at least one aggregate column.");
 
+    const modName = modifier === "rollup" ? "withRollup" : "withCube";
+    const keyOutCols: LocalCol[] = keys.map(([name, , col]) => {
+      if (modifier !== undefined) {
+        if (isCompositeBase(col.base)) {
+          fail("E-TYPE", `${modName}() cannot null-fill non-scalar group key ${JSON.stringify(name)} of type ${col.info.typeText} (S8).`, {
+            suggestion: `Group by scalar columns when using ${modName}() (ClickHouse cannot make Array, Map, Tuple, or JSON Nullable).`,
+          });
+        }
+        if (col.info.dtype.kind !== "nullable") {
+          return toLocalCol(makeNullableCol(name, col.base, col.info.typeText));
+        }
+      }
+      return col;
+    });
+
     const seen = new Set<string>(keys.map(([n]) => n));
     const measures: (readonly [string, Node, ResultColumn])[] = [];
     const measureExs: (readonly [string, Ex])[] = [];
-    const nextCols: LocalCol[] = keys.map(([, , col]) => col);
+    const nextCols: LocalCol[] = [...keyOutCols];
     const keyPassThrough = new Map<string, string>();
     for (const [kName, kNode] of keys) {
       if (kNode.kind === "col") keyPassThrough.set(kNode.name, kName);
@@ -5855,15 +6275,16 @@ class LocalFrameImpl {
     const aggDomains = new Map<string, ColumnDomainProof>();
     for (const [src, target] of keyPassThrough) {
       const p = this.#proof.domainProofs.get(src);
-      if (p) aggDomains.set(target, p);
+      const kept = p ? (modifier !== undefined ? stripNotNull(p) : p) : undefined;
+      if (kept) aggDomains.set(target, kept);
     }
     const nextProof: LocalProof = {
       ...this.#proof,
       domainProofs: aggDomains,
-      unique: Object.freeze([Object.freeze(keys.map(([n]) => n))]),
+      unique: modifier !== undefined ? Object.freeze([]) : Object.freeze([Object.freeze(keys.map(([n]) => n))]),
     };
-    const keySteps = Object.freeze(keys.map(([n, node, col]) => Object.freeze([n, node, col.info] as const)));
-    const groupOrigin: LocalGroupOrigin | undefined = keys.length > 0
+    const keySteps = Object.freeze(keys.map(([n, node], i) => Object.freeze([n, node, keyOutCols[i]!.info] as const)));
+    const groupOrigin: LocalGroupOrigin | undefined = keys.length > 0 && modifier === undefined
       ? Object.freeze({
           preAgg: this,
           keyNames: Object.freeze(keys.map(([n]) => n)),
@@ -5874,8 +6295,8 @@ class LocalFrameImpl {
       : undefined;
     return this.#derive(
       nextCols,
-      [...this.#steps, { kind: "agg", keys: keySteps, measures: Object.freeze(measures), dropNull }],
-      keys.length === 0 ? true : this.#atMostOneRow,
+      [...this.#steps, { kind: "agg", keys: keySteps, measures: Object.freeze(measures), dropNull, ...(modifier !== undefined ? { modifier } : {}) }],
+      keys.length === 0 ? true : modifier !== undefined ? false : this.#atMostOneRow,
       nextProof,
       groupOrigin,
     );
@@ -7002,13 +7423,15 @@ class LocalFrameImpl {
         case "rename": return `rename(${s.mapping.size})`;
         case "assign": return `assign(${s.entries.length <= 3 ? s.entries.map(([n]) => n).join(", ") : `${s.entries.length} cols`})`;
         case "explode": return `explode(${s.col}${s.as !== s.col ? ` as ${s.as}` : ""}${s.outer ? ", outer" : ""})`;
+        case "unpivot": return `unpivot(${s.columns.length <= 3 ? s.columns.join(", ") : `${s.columns.length} cols`})`;
+        case "sample": return `sample(${s.spec.k}${s.spec.offset !== undefined ? `, offset: ${s.spec.offset}` : ""})`;
         case "distinct": return "distinct";
         case "sort": return "sortBy";
         case "limit": return `limit(${s.count}${s.offset ? `, offset: ${s.offset}` : ""})`;
         case "limitBy": return `limitBy(${s.count}, by: ${s.by.join(", ")}${s.offset ? `, offset: ${s.offset}` : ""})`;
         case "union": return `${s.byName ? "unionByName" : "union"}(+${s.others.length})`;
         case "latestBy": return `latestBy(${s.key.join(", ")})`;
-        case "agg": return s.keys.length ? `groupBy(${s.keys.map(([k]) => k).join(", ")}) -> agg` : "agg";
+        case "agg": return s.keys.length ? `groupBy(${s.keys.map(([k]) => k).join(", ")})${s.modifier === "rollup" ? " -> withRollup" : s.modifier === "cube" ? " -> withCube" : ""} -> agg` : "agg";
         case "resample": return `resample(${s.on}) -> agg`;
         case "join": return s.how === "cross" ? "crossJoin" : s.how === "full" ? "fullJoin" : s.how === "left" ? "leftJoin" : `join(${s.how})`;
         case "asofJoin": return `asofJoin(${s.how})`;
@@ -7047,7 +7470,7 @@ class LocalFrameImpl {
 let localPrototypesSealed = false;
 function sealLocalPrototypes(): void {
   if (localPrototypesSealed) return;
-  strict(LocalGroupedImpl.prototype, { agg: "2 totals", count: 1, withTotals: 0 });
+  strict(LocalGroupedImpl.prototype, { agg: "2 totals", count: 1, withTotals: 0, withRollup: 0, withCube: 0 });
   Object.freeze(LocalGroupedImpl.prototype);
   strict(LocalResampledImpl.prototype, { agg: 1 });
   Object.freeze(LocalResampledImpl.prototype);
@@ -7067,6 +7490,8 @@ function sealLocalPrototypes(): void {
     nanToNull: 0,
     last: "2 on tz now",
     explode: "2 as outer",
+    unpivot: "1 columns nameAs valueAs",
+    sample: "2 offset",
     limit: "2 offset",
     limitBy: "2 by offset",
     topN: "3 by ties",

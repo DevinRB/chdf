@@ -120,6 +120,15 @@
       "staging": null
     },
     {
+      "name": "unpivot",
+      "schema": "drops unpivoted columns, adds `nameAs` + `valueAs`",
+      "order": "none",
+      "notes": "Melts wide compatible columns into long `(nameAs, valueAs)` rows (`ARRAY JOIN` over parameterized column names and widened values, L8/L9, decision 0193).",
+      "clocks": "Kept on preserved columns, except `tieBreakSeq`, `uniqueOrder`, and `uniqueKeys` (dropped because unpivoting duplicates rows); roles on unpivoted columns are dropped.",
+      "measures": "Kept on preserved columns, except additive measures (dropped because unpivoting duplicates rows); measures on unpivoted columns are dropped.",
+      "staging": null
+    },
+    {
       "name": "sortBy",
       "schema": "same",
       "order": "total if keys are unique",
@@ -237,6 +246,24 @@
       "staging": null
     },
     {
+      "name": "withRollup",
+      "schema": "scalar keys become nullable",
+      "order": "none",
+      "notes": "Hierarchical prefix subtotals and grand total via ClickHouse `GROUP BY ... WITH ROLLUP`, emitting `NULL` for subtotal keys via `grouping(k)` (decision 0193).",
+      "clocks": "Group-key clocks and uniqueness roles are dropped (null-filled in subtotal and grand-total rows); `max(eventTime)`/`max(knownAt)`/`max(recordedAt)` measures are kept.",
+      "measures": "Input measures are validated across subtotal/grand-total rows (snapshot `sum` and companion qualifiers require upstream pinning); output measures are dropped because subtotal rows overlap across grouping levels.",
+      "staging": null
+    },
+    {
+      "name": "withCube",
+      "schema": "scalar keys become nullable",
+      "order": "none",
+      "notes": "All grouping-set subtotals and grand total via ClickHouse `GROUP BY ... WITH CUBE`, emitting `NULL` for subtotal keys via `grouping(k)` (decision 0193).",
+      "clocks": "Group-key clocks and uniqueness roles are dropped (null-filled in subtotal and grand-total rows); `max(eventTime)`/`max(knownAt)`/`max(recordedAt)` measures are kept.",
+      "measures": "Input measures are validated across subtotal/grand-total rows (snapshot `sum` and companion qualifiers require upstream pinning); output measures are dropped because subtotal rows overlap across grouping levels.",
+      "staging": null
+    },
+    {
       "name": "pivot",
       "schema": "`by` keys + pivoted columns (+ optional `total`)",
       "order": "none",
@@ -332,6 +359,15 @@
       "order": "none",
       "notes": "Applies ClickHouse `FINAL` to a direct table scan (ReplacingMergeTree deduplication; `E-TYPE` after other verbs, decision 0136).",
       "clocks": "Kept, except `appendOnly` and `lateness`. `knownAt` and `recordedAt` are marked `collapsed` unless preceded by an upper-bound filter on that clock.",
+      "measures": "Kept.",
+      "staging": null
+    },
+    {
+      "name": "sample",
+      "schema": "same",
+      "order": "none",
+      "notes": "Applies ClickHouse `SAMPLE <k> [OFFSET <m>]` to a direct table scan (emits `A-SAMPLE-NO-KEY` if snapshot lacks `samplingKey`; `E-TYPE` on views or after other verbs, decision 0193).",
+      "clocks": "Kept.",
       "measures": "Kept.",
       "staging": null
     },

@@ -11,7 +11,7 @@
 // (tools/browsers.ts) and with the network, the clock, randomness, timers and
 // storage taken away (test/builders.ts, L10).
 
-import { aggFn, ago, agoDate, all, any, asc, build, catalog, coalesce, concat, concatWs, count, cumeDist, denseRank, desc, dictGet, expr, fn, greatest, law, least, lit, now, nthValue, ntile, param, percentRank, rank, rolesOf, rowNumber, sql, subquery, t, tableRef, when, where, window, type AnyFrame, type CatalogSnapshot, type ColType, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
+import { aggFn, ago, agoDate, all, any, asc, build, catalog, coalesce, concat, concatWs, count, cumeDist, denseRank, desc, dictGet, expr, fn, greatest, law, least, lit, now, nthValue, ntile, param, percentRank, rank, rolesOf, rowNumber, sql, subquery, t, tableRef, when, where, window, windowFunnel, type AnyFrame, type CatalogSnapshot, type ColType, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
 
 export const probe = tableRef("probe", "probe", {
   n: t.UInt32,
@@ -128,6 +128,7 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   },
   "Catalog.annotate": () => model.annotate([{ database: "probe", table: "listed", roles: { measures: [["n", { kind: "additive", unit: "items" }]] } }]).db.probe.listed.groupBy("e").agg((r) => ({ total: r.n.sum() })),
   count: measure(() => count()),
+  windowFunnel: measure((r) => windowFunnel("1h", r.ts, r.b, r.n.gt(0))),
   lit: criterion((r) => r.x.lt(lit(1.5, t.Float64))),
   param: criterion((r) => r.n.eq(param("n"))),
   "ParamBuilder.optional": criterion((r) => r.n.eq(param.optional("n"))),
@@ -176,6 +177,7 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "Frame.dropNull": () => probe.dropNull("q"),
   "Frame.cast": () => probe.cast({ n: t.Float64 }),
   "Frame.explode": () => probe.explode("a", { as: "el", outer: true }),
+  "Frame.unpivot": () => probe.unpivot({ columns: ["x", "q"], nameAs: "metric", valueAs: "val" }),
   "Frame.sortBy": () => probe.sortBy("s", { by: "n", dir: "desc", nulls: "first" }),
   "Frame.limit": () => probe.limit(10, { offset: 5 }),
   "Frame.limitBy": () => probe.sortBy("ts", "n").limitBy(2, { by: "s", offset: 1 }),
@@ -190,6 +192,8 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "Grouped.agg": () => probe.groupBy("s").agg((r) => ({ total: r.n.sum() })),
   "Grouped.count": () => probe.groupBy("s").count("rows"),
   "Grouped.withTotals": () => probe.groupBy("s").withTotals().agg((r) => ({ total: r.n.sum() })),
+  "Grouped.withRollup": () => probe.groupBy("s", "e").withRollup().agg((r) => ({ total: r.n.sum() })),
+  "Grouped.withCube": () => probe.groupBy("s", "e").withCube().agg((r) => ({ total: r.n.sum() })),
   "Frame.agg": () => probe.agg((r) => ({ total: r.n.sum() })),
   "Frame.withTotals": () => probe.groupBy("s").agg((r) => ({ total: r.n.sum() })).withTotals(),
   "Frame.pivot": () => probe.pivot({ by: "s", on: "e", total: true }),
@@ -207,6 +211,7 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "Frame.latestBy": () => probe.latestBy({ key: ["s", "e"], orderBy: ["ts", { by: "n", dir: "desc" }] }),
   "Frame.pipe": () => probe.pipe((frame) => frame.limit(1)),
   "Frame.final": () => probe.final(),
+  "Frame.sample": () => probe.sample(0.1, { offset: 0.2 }),
   "Frame.tap": () => probe.tap((frame) => { frame.info(); }),
   "Frame.untyped": () => probe.untyped(),
   "Frame.typed": () => probe.typed<{ n: { dtype: { t: "any" }; nullable: boolean } }>(),
@@ -471,6 +476,7 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "CommonKernels.argMin": measure((r) => r.s.argMin([r.b, r.ts])),
   "CommonKernels.groupArray": measure((r) => r.s.groupArray()),
   "CommonKernels.groupUniqArray": measure((r) => r.s.groupUniqArray()),
+  "CommonKernels.topK": measure((r) => r.s.topK(3)),
   "CommonKernels.any": measure((r) => r.s.any()),
   "CommonKernels.anyLast": measure((r) => r.s.anyLast()),
   "StringKernels.stringAgg": measure((r) => r.s.stringAgg(",")),
@@ -484,6 +490,7 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "NumericKernels.mean": measure((r) => r.n.mean()),
   "NumericKernels.median": measure((r) => r.x.median({ approx: true })),
   "NumericKernels.quantile": measure((r) => r.x.quantile(0.95)),
+  "NumericKernels.quantiles": measure((r) => r.x.quantiles([0.5, 0.95])),
   "NumericKernels.std": measure((r) => r.x.std()),
   "NumericKernels.var": measure((r) => r.x.var({ ddof: 0 })),
   "NumericKernels.cov": measure((r) => r.x.cov(r.n)),

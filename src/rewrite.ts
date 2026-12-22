@@ -695,6 +695,18 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
           needed.add(node.column);
           mustExist.add(node.column);
           deduped = false;
+        } else if (node.kind === "unpivot") {
+          needed = new Set(own);
+          mustExist = new Set(mustExist);
+          needed.delete(node.nameAs);
+          needed.delete(node.valueAs);
+          mustExist.delete(node.nameAs);
+          mustExist.delete(node.valueAs);
+          for (const col of node.columns) {
+            needed.add(col);
+            mustExist.add(col);
+          }
+          deduped = false;
         } else if (node.kind === "limitBy") {
           needed = new Set([...own, ...node.by]);
           mustExist = new Set([...mustExist, ...node.by]);
@@ -731,6 +743,8 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
           forced = new Set([...forced].map((c) => fwd.get(c) ?? c));
         } else if (node.kind === "drop") {
           for (const d of node.names) forced.delete(d);
+        } else if (node.kind === "unpivot") {
+          for (const col of node.columns) forced.delete(col);
         }
       }
       if (perForced[i]) {

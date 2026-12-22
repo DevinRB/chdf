@@ -676,7 +676,7 @@ const NOT_NESTED: Readonly<Record<string, string>> = {
   keys: "an array of a map's keys, and an array has no keys",
   asc: "a sort key spec for sortBy/orderBy, not an expression",
   desc: "a sort key spec for sortBy/orderBy, not an expression",
-  ...Object.fromEntries(["any", "anyLast", "argMax", "argMin", "corr", "count", "cov", "ewm", "first", "groupArray", "groupUniqArray", "last", "max", "mean", "median", "min", "nunique", "quantile", "std", "stringAgg", "sum", "sumOrNull", "var", "wavg"].map((name) => [name, "a reduction, whose argument is a row expression and not a reduction (S4)"])),
+  ...Object.fromEntries(["any", "anyLast", "argMax", "argMin", "corr", "count", "cov", "ewm", "first", "groupArray", "groupUniqArray", "last", "max", "mean", "median", "min", "nunique", "quantile", "quantiles", "std", "stringAgg", "sum", "sumOrNull", "topK", "var", "wavg"].map((name) => [name, "a reduction, whose argument is a row expression and not a reduction (S4)"])),
 };
 
 test("L13 [fixture]: nested row operators grow generated SQL linearly in nesting depth", async () => {
@@ -1247,5 +1247,135 @@ test("L11, S15, S27 [fixture]: (#529) loadPlan/canonicalize/compile validates ca
   const loadedBadDiff = loadPlan(badTzOnFixed, SAFE);
   assert.throws(() => compile(loadedBadDiff.root as never, srcMap, new Map()), (e: ChdfError) => e.code === "E-TYPE");
 });
+
+test("L11, L13, L15 [fixture]: (decision 0193, #580) loadPlan safe mode validates and rejects malformed sample, unpivot, rollup/cube, centered roll, quantiles, topK, and windowFunnel IR", () => {
+  const tbl = chdf.tableRef("market", "wave4_580", {
+    sym: t.String,
+    venue: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    id: t.UInt64,
+    px: t.Float64,
+    bid: t.Float64,
+    ok: t.Bool,
+  });
+  const srcMap = new Map([[sourceKey("market", "wave4_580"), (tbl as unknown as { cols: readonly Col[] }).cols]]);
+
+  const q1 = tbl
+    .sample(0.2, { offset: 0.4 })
+    .expect(chdf.law.unique("sym", "ts", "id"), { assume: true })
+    .assign((r) => ({
+      c_row: r.px.mean().roll({ preceding: 1, following: 2, by: "sym", orderBy: ["ts", "id"] }),
+      c_time: r.px.mean().roll({ preceding: "1h", following: "30m", on: "ts", by: "sym" }),
+    }))
+    .groupBy("sym", "venue")
+    .withRollup()
+    .agg((r) => ({
+      qs: r.px.quantiles([0.25, 0.75]),
+      tk: r.venue.topK(3, { loadFactor: 4 }),
+      wf: chdf.windowFunnel({ window: "1h", on: r.ts, conditions: [r.ok, r.px.gt(0)], mode: "strict_once" }),
+    }));
+  const bytes1 = canonicalize(q1.toIR());
+  const loaded1 = loadPlan(bytes1, SAFE);
+  assert.equal(canonicalize(loaded1), bytes1);
+  assert.equal(planHash(loaded1), planHash(q1.toIR()));
+  assert.deepEqual(compile(loaded1.root as never, srcMap, new Map()), q1.sql() as unknown);
+
+  const q2 = tbl
+    .unpivot({ columns: ["px", "bid"], nameAs: "metric", valueAs: "val" })
+    .groupBy("sym", "metric")
+    .withCube()
+    .agg((r) => ({ s: r.val.sum() }));
+  const bytes2 = canonicalize(q2.toIR());
+  const loaded2 = loadPlan(bytes2, SAFE);
+  assert.equal(canonicalize(loaded2), bytes2);
+  assert.deepEqual(compile(loaded2.root as never, srcMap, new Map()), q2.sql() as unknown);
+
+  // Negative scan.sample validations
+  const base1 = JSON.parse(bytes1);
+  for (const badSample of [
+    { kind: "fraction", value: "0" },
+    { kind: "fraction", value: "1.5" },
+    { kind: "fraction", value: "0.5", offset: "1" },
+    { kind: "fraction", value: "0.5", offset: "-0.1" },
+    { kind: "rows", value: "0" },
+    { kind: "rows", value: "100", offset: "-1" },
+    { kind: "bogus", value: "0.5" },
+  ]) {
+    const m = JSON.parse(JSON.stringify(base1));
+    m.root.source.source.source.sample = badSample;
+    assert.equal(outcome(m, SAFE), "E-IR", JSON.stringify(badSample));
+  }
+
+  // Negative aggregate.modifier validations
+  const badMod = JSON.parse(JSON.stringify(base1));
+  badMod.root.modifier = "groupingSets";
+  assert.equal(outcome(badMod, SAFE), "E-IR");
+
+  const modNoKeys = JSON.parse(JSON.stringify(base1));
+  modNoKeys.root.keys = [];
+  assert.equal(outcome(modNoKeys, SAFE), "E-IR");
+
+  // Negative roll.following validations
+  const badRowFol = JSON.parse(JSON.stringify(base1));
+  badRowFol.root.source.exprs[0][1].scope.frame.following = -1;
+  assert.equal(outcome(badRowFol, SAFE), "E-IR");
+
+  const zeroRowRoll = JSON.parse(JSON.stringify(base1));
+  zeroRowRoll.root.source.exprs[0][1].scope.frame.rows = 0;
+  zeroRowRoll.root.source.exprs[0][1].scope.frame.following = 0;
+  assert.equal(outcome(zeroRowRoll, SAFE), "E-IR");
+
+  const badTimeFol = JSON.parse(JSON.stringify(base1));
+  badTimeFol.root.source.exprs[1][1].scope.frame.following = { kind: "fixed", ns: "0" };
+  assert.equal(outcome(badTimeFol, SAFE), "E-IR");
+
+  // Negative quantiles, topK, windowFunnel validations
+  const emptyPs = JSON.parse(JSON.stringify(base1));
+  emptyPs.root.measures[0][1].options.ps = [];
+  assert.equal(outcome(emptyPs, SAFE), "E-IR");
+
+  const oobPs = JSON.parse(JSON.stringify(base1));
+  oobPs.root.measures[0][1].options.ps = ["1.1"];
+  assert.equal(outcome(oobPs, SAFE), "E-IR");
+
+  const badTopK = JSON.parse(JSON.stringify(base1));
+  badTopK.root.measures[1][1].options.n = 0;
+  assert.equal(outcome(badTopK, SAFE), "E-IR");
+
+  const badLoadFactor = JSON.parse(JSON.stringify(base1));
+  badLoadFactor.root.measures[1][1].options.loadFactor = 0;
+  assert.equal(outcome(badLoadFactor, SAFE), "E-IR");
+
+  const badWfMode = JSON.parse(JSON.stringify(base1));
+  badWfMode.root.measures[2][1].options.mode = "invalid_mode";
+  assert.equal(outcome(badWfMode, SAFE), "E-IR");
+
+  const badWfArity = JSON.parse(JSON.stringify(base1));
+  badWfArity.root.measures[2][1].args = [{ kind: "col", name: "ts" }];
+  assert.equal(outcome(badWfArity, SAFE), "E-IR");
+
+  const badWfWin = JSON.parse(JSON.stringify(base1));
+  badWfWin.root.measures[2][1].options.window = -5;
+  assert.equal(outcome(badWfWin, SAFE), "E-IR");
+
+  // Negative unpivot validations
+  const base2 = JSON.parse(bytes2);
+  const emptyUnpiv = JSON.parse(JSON.stringify(base2));
+  emptyUnpiv.root.source.columns = [];
+  assert.equal(outcome(emptyUnpiv, SAFE), "E-IR");
+
+  const dupUnpiv = JSON.parse(JSON.stringify(base2));
+  dupUnpiv.root.source.columns = ["px", "px"];
+  assert.equal(outcome(dupUnpiv, SAFE), "E-IR");
+
+  const sameOut = JSON.parse(JSON.stringify(base2));
+  sameOut.root.source.valueAs = "metric";
+  assert.equal(outcome(sameOut, SAFE), "E-IR");
+
+  const reservedOut = JSON.parse(JSON.stringify(base2));
+  reservedOut.root.source.nameAs = "_chdf_bad";
+  assert.equal(outcome(reservedOut, SAFE), "E-IR");
+});
+
 
 

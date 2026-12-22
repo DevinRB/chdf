@@ -37,8 +37,12 @@
       "summary": "Count all rows in the frame or current group (including rows with NULLs).",
       "example": ".agg(() => ({ rows: count() }))"
     },
+    "windowFunnel": {
+      "summary": "Compute the furthest consecutive conversion step (`UInt8`, 0..N) reached within `window` across 1–32 boolean conditions (`windowFunnel(window, ts, ...conds)` or `{ window, on?, conditions, mode? }`).",
+      "example": "windowFunnel(\"1h\", r.ts, r.step.eq(\"view\"), r.step.eq(\"cart\"), r.step.eq(\"buy\"))"
+    },
     "window": {
-      "summary": "Create a frozen reusable window specification (`by`, `orderBy`, or rolling `rows`/`window`/`on`/`minPeriods`) for `.over(w)`, `.cum(w)`, `.roll(w)`, `.shift`/`.lag`/`.lead`, and bound ranking helpers `w.rowNumber()`/`w.rank()`/`w.ntile(n)`.",
+      "summary": "Create a frozen reusable window specification (`by`, `orderBy`, or rolling `rows`/`window`/`preceding`/`following`/`on`/`minPeriods`) for `.over(w)`, `.cum(w)`, `.roll(w)`, `.shift`/`.lag`/`.lead`, and bound ranking helpers `w.rowNumber()`/`w.rank()`/`w.ntile(n)`.",
       "example": "const w = window({ by: \"sym\", orderBy: \"ts\" }); r.px.sum().over(w)"
     },
     "rowNumber": {
@@ -256,7 +260,7 @@
       "example": ".nanToNull()"
     },
     "groupBy().agg()": {
-      "summary": "Group rows by variadic/mixed key columns or computed expressions and aggregate per group (also supports `.count(as?)` and `.withTotals()`).",
+      "summary": "Group rows by variadic/mixed key columns or computed expressions and aggregate per group (also supports `.count(as?)`, `.withTotals()`, `.withRollup()`, and `.withCube()`).",
       "example": ".groupBy(\"type\", { day: (r) => r.ts.dt.floor(\"1d\") }).agg((r) => ({ n: count(), avg: r.price.mean() }))"
     },
     "agg": {
@@ -266,6 +270,14 @@
     "withTotals": {
       "summary": "Append a ratio-safe grand-total row with NULL scalar group keys via pure `union()` (re-evaluating reductions ungrouped over the pre-agg input).",
       "example": ".groupBy(\"town\").agg((r) => ({ avg: r.price.mean() })).withTotals()"
+    },
+    "withRollup": {
+      "summary": "Emit hierarchical prefix subtotals and a grand total (`GROUP BY ... WITH ROLLUP`) with `NULL`-filled subtotal keys via `grouping(k)`.",
+      "example": ".groupBy(\"region\", \"town\").withRollup().agg((r) => ({ n: count(), total: r.price.sum() }))"
+    },
+    "withCube": {
+      "summary": "Emit every grouping-set subtotal combination and a grand total (`GROUP BY ... WITH CUBE`) with `NULL`-filled subtotal keys via `grouping(k)`.",
+      "example": ".groupBy(\"region\", \"type\").withCube().agg((r) => ({ n: count(), total: r.price.sum() }))"
     },
     "pivot": {
       "summary": "Pivot rows into wide columns using conditional `.where(r[on].eq(val))` aggregations (auto-inferring `values` on `Enum` columns; `agg` defaults to `count()`).",
@@ -331,6 +343,10 @@
       "summary": "Apply ClickHouse `FINAL` to a direct table scan (ReplacingMergeTree deduplication).",
       "example": "db.analytics.orders.final().filter({ active: true })"
     },
+    "sample": {
+      "summary": "Apply ClickHouse `SAMPLE <k> [OFFSET <m>]` to a direct table scan (or deterministic row-hash sampling in `toLocal()`).",
+      "example": "db.analytics.events.sample(0.1, { offset: 0.2 })"
+    },
     "tap": {
       "summary": "Run `fn(frame)` synchronously for inspection and return the same frame unchanged.",
       "example": ".tap((f) => console.log(f.info()))"
@@ -362,6 +378,10 @@
     "explode": {
       "summary": "Unnest an Array column into one row per element (`ARRAY JOIN`, or `LEFT ARRAY JOIN` with `{ outer: true }` preserving empty arrays as `NULL` for scalar elements).",
       "example": "events.explode(\"tags\", { as: \"tag\", outer: true })"
+    },
+    "unpivot": {
+      "summary": "Melt wide compatible columns into long `(nameAs, valueAs)` rows (`ARRAY JOIN` over parameterized names and widened values; defaults `nameAs: \"name\"`, `valueAs: \"value\"`).",
+      "example": "metrics.unpivot({ columns: [\"open\", \"high\", \"low\", \"close\"], nameAs: \"field\", valueAs: \"px\" })"
     }
   },
   "terminals": {
@@ -719,6 +739,10 @@
       "summary": "Collect distinct non-NULL values into an `Array(T)` (returns `[]` on empty input; order is unspecified).",
       "example": "r.tag.groupUniqArray()"
     },
+    "topK": {
+      "summary": "Return up to `k` most frequent non-NULL values as `Array(T)` (optional `{ loadFactor }`; returns `[]` on empty or all-NULL input).",
+      "example": "r.town.topK(5)"
+    },
     "any": {
       "summary": "Pick an arbitrary non-NULL value in the group or window (returns `NULL` on empty input; non-deterministic unless the group has a single distinct value).",
       "example": "r.region.any()"
@@ -771,6 +795,10 @@
       "summary": "R-7 quantile at probability `p` in `[0, 1]` (exact by default, or `{ approx: true }`).",
       "example": "r.price.quantile(0.95)"
     },
+    "quantiles": {
+      "summary": "Multiple R-7 quantiles at probabilities `levels` in `[0, 1]` returned as `Array(Float64)` (`[]` on empty/all-NULL; exact by default, or `{ approx: true }`).",
+      "example": "r.price.quantiles([0.5, 0.9, 0.99])"
+    },
     "std": {
       "summary": "Standard deviation (`ddof: 1` sample by default; `ddof: 0` for population).",
       "example": "r.close.std()"
@@ -812,8 +840,8 @@
       "example": "r.price.sum().distinct()"
     },
     "roll": {
-      "summary": "Evaluate an aggregate over a trailing row-count or time-range rolling/sliding window.",
-      "example": "r.close.mean().roll({ window: \"30d\", on: \"date\", by: \"symbol\" })"
+      "summary": "Evaluate an aggregate over a trailing (`rows`/`window`), centered, or forward-looking (`preceding`/`following`) row-count or time-range rolling window (`following > 0` flagged by `checkCausal()`).",
+      "example": "r.close.mean().roll({ preceding: 2, following: 2, orderBy: \"date\", by: \"symbol\" })"
     },
     "cum": {
       "summary": "Evaluate a running cumulative aggregate from the start of each partition up to the current row.",
@@ -1271,7 +1299,7 @@
       "example": "semanticOverlay(conn, overlay)"
     },
     "toLocal": {
-      "summary": "Wrap a materialized `Table` for zero-network client-side execution: `.c`/`.col()`, `filter`, `qualify`, `select` (names, alias/callback records, mixed, computed), `selectMatching`, `drop`, `dropMatching`, `rename`, `renameWith`, `assign`, `assignEach`, `fillNull`, `dropNull`, `cast`, `explode`, `distinct`, `distinctValues`, `valueCounts`, `countBy`, `nanToNull`, `sortBy`, `limit`, `limitBy`, `topN`, `dedup`, `last`, `head`, `show`, `one`, `maybeOne`, `scalar`, `toArrow`, `union`, `unionByName`, `latestBy`, `ledger`, `expect` (`unique`/`notNull`/`between`/`in`/`matches`), `agg`/`groupBy` (variadic/mixed/computed/`dropNull`)`.agg()`/`.count()`/`.withTotals()`, `withTotals`, `pivot`, `resample`, `ewm`, windows (`over`, `shift`, `cum`, `roll`), all `101` core built-ins, `Map.at`, `relativeTime` (via explicit `{ now }`), `join`/`leftJoin`/`semiJoin`/`antiJoin` (`inner`/`left`/`full`/`semi`/`anti`, `where`), and `asofJoin`.",
+      "summary": "Wrap a materialized `Table` for zero-network client-side execution: `.c`/`.col()`, `filter`, `qualify`, `select` (names, alias/callback records, mixed, computed), `selectMatching`, `drop`, `dropMatching`, `rename`, `renameWith`, `assign`, `assignEach`, `fillNull`, `dropNull`, `cast`, `explode`, `unpivot`, `sample`, `distinct`, `distinctValues`, `valueCounts`, `countBy`, `nanToNull`, `sortBy`, `limit`, `limitBy`, `topN`, `dedup`, `last`, `head`, `show`, `one`, `maybeOne`, `scalar`, `toArrow`, `union`, `unionByName`, `latestBy`, `ledger`, `expect` (`unique`/`notNull`/`between`/`in`/`matches`), `agg`/`groupBy` (variadic/mixed/computed/`dropNull`)`.agg()`/`.count()`/`.withTotals()`/`.withRollup()`/`.withCube()`, `withTotals`, `pivot`, `resample`, `ewm`, `quantiles`, `topK`, `windowFunnel`, windows (`over`, `shift`, `cum`, `roll`), all `101` core built-ins, `Map.at`, `relativeTime` (via explicit `{ now }`), `join`/`leftJoin`/`semiJoin`/`antiJoin` (`inner`/`left`/`full`/`semi`/`anti`, `where`), and `asofJoin`.",
       "signature": "toLocal(table, { now? })",
       "example": "toLocal(tbl).filter((r) => r.price.gt(500000)).show(5)"
     },

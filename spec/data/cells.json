@@ -202,5 +202,25 @@
   },
   "anyLast [where, distinct]": {
     "error": "E-COMBO"
+  },
+  "quantiles []": "ok",
+  "quantiles [where]": "ok",
+  "quantiles [distinct]": "ok",
+  "quantiles [where, distinct]": "ok",
+  "topK []": "ok",
+  "topK [where]": "ok",
+  "topK [distinct]": {
+    "error": "E-COMBO"
+  },
+  "topK [where, distinct]": {
+    "error": "E-COMBO"
+  },
+  "windowFunnel []": "ok",
+  "windowFunnel [where]": "ok",
+  "windowFunnel [distinct]": {
+    "error": "E-COMBO"
+  },
+  "windowFunnel [where, distinct]": {
+    "error": "E-COMBO"
   }
 }

@@ -231,7 +231,8 @@ function expressions(node: PlanNode): (readonly [Node, readonly string[]])[] {
     case "aggregate": {
       // A reduction is evaluated in its group: the rows that share the keys and the bucket. A bucket is a column's values
       // rounded down, coarser than the column, so it bounds no partition by any column of the input.
-      const group = node.keys.map(([, key]) => columnOf(key)).filter((name): name is string => name !== undefined);
+      // With ROLLUP/CUBE, subtotal and grand-total rows collapse across keys, so no key column bounds all partitions.
+      const group = node.modifier !== undefined ? [] : node.keys.map(([, key]) => columnOf(key)).filter((name): name is string => name !== undefined);
       return [...node.keys.map(([, key]) => [key, []] as const), ...node.measures.map(([, one]) => [one, group] as const)];
     }
     default: return [];
@@ -383,6 +384,7 @@ function unique(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[], 
     // A group is one row: its keys, and its bucket, tell the rows apart. With no key there is one row.
     // Non-bucketed groupBy also preserves upstream unique sets whose columns remain as bare group keys.
     case "aggregate": {
+      if (node.modifier !== undefined) return [];
       const groupKeys = [...(node.bucket ? [columnOf(node.bucket.on)!] : []), ...node.keys.map(([name]) => name)];
       const base: Unique = { keys: groupKeys, verdict: "proved" };
       if (node.bucket !== null) return [base];
@@ -663,7 +665,7 @@ function unionAllowed(a: readonly BoundVal[] | undefined, b: readonly BoundVal[]
   return dedupeBoundVals([...a, ...b]);
 }
 
-function stripNotNull(p: ColumnDomainProof): ColumnDomainProof | undefined {
+export function stripNotNull(p: ColumnDomainProof): ColumnDomainProof | undefined {
   if (!p.notNull) return p;
   if (!p.bounds && !p.patterns?.size && !p.allowed) return undefined;
   return {
@@ -916,7 +918,8 @@ function nextDomainProofs(node: PlanNode, inputs: readonly Proof[], cols: readon
       for (const [name, key] of node.keys) {
         const src = columnOf(key);
         const p = src !== undefined ? from.get(src) : undefined;
-        if (p) next.set(name, p);
+        const kept = p ? (node.modifier !== undefined ? stripNotNull(p) : p) : undefined;
+        if (kept) next.set(name, kept);
       }
       return next.size ? next : undefined;
     }
@@ -924,6 +927,14 @@ function nextDomainProofs(node: PlanNode, inputs: readonly Proof[], cols: readon
       if (!from?.size) return undefined;
       const next = copy(from);
       next.delete(node.as);
+      return next.size ? next : undefined;
+    }
+    case "unpivot": {
+      if (!from?.size) return undefined;
+      const next = copy(from);
+      for (const col of node.columns) next.delete(col);
+      next.delete(node.nameAs);
+      next.delete(node.valueAs);
       return next.size ? next : undefined;
     }
     case "distinct": case "sort": case "limit": case "limitBy": case "latestBy": case "annotate": case "expect":
