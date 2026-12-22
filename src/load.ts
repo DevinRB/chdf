@@ -78,6 +78,36 @@ export function typeOf(text: unknown): RType {
   return made?.text === text ? made.rt : t.opaque(text).rt;
 }
 
+/** Parse a ClickHouse type name (e.g. `'Float64'`, `'Decimal(18, 4)'`) into a `TypeSpecImpl`, or `undefined` if invalid. */
+export function parseTypeSpec(text: string): TypeSpecImpl | undefined {
+  if (typeof text !== "string" || illFormed(text)) return undefined;
+  const trimmed = text.trim();
+  const isSpec = (x: unknown): x is TypeSpecImpl =>
+    x !== null && typeof x === "object" && "rt" in x && typeof (x as TypeSpecImpl).text === "string";
+  const direct = specOfText(trimmed);
+  if (isSpec(direct) && direct.text === trimmed) return direct;
+  // Tolerate missing space after commas outside single quotes (e.g. 'Decimal(18,4)' or 'DateTime64(3,\'UTC\')').
+  let normalized = "";
+  let inQuote = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (ch === "\\" && inQuote && i + 1 < trimmed.length) {
+      normalized += ch + trimmed[++i]!;
+    } else if (ch === "'") {
+      inQuote = !inQuote;
+      normalized += ch;
+    } else if (!inQuote && ch === ",") {
+      normalized += ", ";
+      while (trimmed[i + 1] === " ") i++;
+    } else {
+      normalized += ch;
+    }
+  }
+  if (normalized === trimmed) return undefined;
+  const retry = specOfText(normalized);
+  return isSpec(retry) && retry.text === normalized ? retry : undefined;
+}
+
 /** The type `t` builds with exactly this text, wrappers and all: `Nullable`, `LowCardinality`, `Array`, `Map`, and `Tuple` around the rest. */
 function specOfText(text: string): TypeSpecImpl | undefined {
   const m = /^(\w+)(?:\((.+)\))?$/s.exec(text);

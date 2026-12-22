@@ -94,8 +94,10 @@ test("decision 0119 (#368) [fixture]: VS Code extension manifest and TextMate fo
   }
   const aggRe = new RegExp(grammar.repository["reduction-call"]!.match!);
   assert.ok(aggRe.test("quantile(price, 0.95)"));
+  assert.ok(aggRe.test("ewm(price, 0.5)"), "ewm is a valid formula reduction since #539");
+  assert.ok(aggRe.test("rowNumber(score)"));
   assert.ok(!aggRe.test("price_sum"));
-  assert.ok(!aggRe.test("ewm(price, 0.5)"), "ewm is not a valid formula reduction");
+  assert.ok(!aggRe.test("bogusAgg(price, 0.5)"), "bogusAgg is not a valid formula reduction");
 });
 
 test("decision 0119 (#368) [fixture]: VS Code extension core helpers inspect catalogs, detect chdf chains, render SQL preview HTML, and compile queries in an isolated subprocess", async () => {

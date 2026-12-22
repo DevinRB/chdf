@@ -115,6 +115,7 @@ import {
   type RetryOptions,
   type ExprNode,
   type FloatCol,
+  type FormulaExpr,
   type Frame,
   type FrameFn,
   type FrameInfo,
@@ -599,8 +600,12 @@ assert<Equal<typeof sealed, typeof trades>>();
 const formula = expr<TDecimal>`price * qty / ${100}`;
 formula.sum();
 const unknownFormula = expr`price * qty`;
-// @ts-expect-error the type of a formula is opaque until stated
+// Untyped expr defaults to TAny (decision 0187) so fluent operators chain cleanly while Pass 1 type-checks strictly offline.
 unknownFormula.sum();
+unknownFormula.gt(0);
+unknownFormula.round(2);
+unknownFormula.add(1);
+unknownFormula.cast(t.Float64);
 
 // ---------------------------------------------------------------------------
 // Packs are functions (§5.6) + v0.4 pack schema helpers
@@ -1446,7 +1451,7 @@ const syn2Agg = orders
     big: count().where(where`px > 100`),
     bigShare: expr<TFloat>`${count().where(where`px > 100`)} / count()`,
   });
-assert<Equal<typeof syn2Agg.c.vwap, Expr<TOpaque, boolean>>>();
+assert<Equal<typeof syn2Agg.c.vwap, Expr<TAny, boolean>>>();
 assert<Equal<typeof syn2Agg.c.capRate, Expr<TFloat, boolean>>>();
 assert<Equal<typeof syn2Agg.c.big, Expr<TInt<64, false>, false>>>();
 assert<Equal<typeof syn2Agg.c.bigShare, Expr<TFloat, boolean>>>();
@@ -4306,6 +4311,32 @@ if (dx578Safe1.ok) {
   void _e;
 }
 
+// ---- #576: Formula DSL parity, SQL sugar, in-formula windows, and TAny default typing (decision 0187) ----
+const f576Untyped = expr`price * qty`;
+assert<Equal<typeof f576Untyped, FormulaExpr<TAny, boolean>>>();
+const f576Chained = orders
+  .filter(f576Untyped.gt(100))
+  .assign({
+    rounded: expr`px * 2`.round(2),
+    shifted: expr`px * 2`.add(1).cast(t.Float64),
+    tried: expr`tryCast(symbol, ${t.Float64})`,
+    casted: expr`cast(px, ${t.Int64})`,
+    mapped: expr`mapValues(side, ${{ BUY: 1, SELL: -1 }}, 0)`,
+    share: expr`px / sum(px).over(symbol)`.round(4),
+    ranked: expr`rowNumber(${desc("px")}).over(${{ by: "symbol" }})`,
+    rolling: expr`mean(px).roll(${{ rows: 3, orderBy: "ts" }})`,
+    lowered: expr`symbol`.str.lower(),
+  })
+  .qualify(where`rowNumber(${desc("px")}).over(symbol) <= 3 and title not ilike '%draft%'`);
+const f576Agg = orders.groupBy("symbol").agg({
+  s: expr`px * 2`.sum(),
+  m: expr`px ?? 0`.mean(),
+});
+assert<Equal<typeof f576Agg.c.s, Expr<TAny, false>>>();
+assert<Equal<typeof f576Agg.c.m, Expr<TAny, true>>>();
+// @ts-expect-error AggValue is still rejected in where templates after widening WhereInterpolation
+where`px > ${orders.c.px.mean()}`;
+
 export {
   syn3NoOverlay,
   syn3CallbackFreeSum,
@@ -4319,5 +4350,6 @@ export {
   dx578Schema,
   dx578Safe1,
   dx578Safe2,
+  f576Chained,
+  f576Agg,
 };
-

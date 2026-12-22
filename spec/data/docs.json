@@ -118,12 +118,12 @@
       "example": "dictGet(\"market.venues\", \"name\", r.venue_id, { orNull: true })"
     },
     "expr": {
-      "summary": "Parse a typed arithmetic or aggregate formula template into a safe expression AST.",
-      "example": "expr`sum(price) / count()`"
+      "summary": "Parse an arithmetic, SQL-sugar (is [not] null, [not] like/ilike, ??, not(...)), aggregate, or windowed (.over/.cum/.roll, shift/diff/pctChange) formula template into a safe canonical AST (defaulting to TAny for fluent chaining).",
+      "example": "expr`rev / sum(rev).over(region)`"
     },
     "where": {
-      "summary": "Parse a boolean filter predicate template into a safe row filter.",
-      "example": ".filter(where`price > ${100000} and type = 'detached'`)"
+      "summary": "Parse a boolean row or windowed predicate template (supporting is [not] null, [not] like/ilike, ??, not(...), and .over/.cum/.roll) into a safe filter or qualify predicate.",
+      "example": ".qualify(where`title ilike '%bug%' and rowNumber(desc(score)).over(team) <= 3`)"
     },
     "sql": {
       "summary": "Embed an explicitly marked raw ClickHouse SQL snippet with bound parameter interpolations.",

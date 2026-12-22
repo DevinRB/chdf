@@ -23,10 +23,13 @@
       "patterns": [
         { "include": "#interpolation" },
         { "include": "#string-single" },
+        { "include": "#quoted-ident" },
         { "include": "#number" },
+        { "include": "#combinator-scope" },
         { "include": "#builtin-dotted" },
         { "include": "#builtin-bare" },
         { "include": "#reduction-call" },
+        { "include": "#named-arg" },
         { "include": "#keywords" },
         { "include": "#operators" },
         { "include": "#column-ident" }
@@ -49,11 +52,22 @@
     "string-single": {
       "name": "string.quoted.single.chdf",
       "begin": "'",
-      "end": "'",
+      "end": "'(?!')",
       "patterns": [
         {
           "name": "constant.character.escape.chdf",
-          "match": "\\\\."
+          "match": "''"
+        }
+      ]
+    },
+    "quoted-ident": {
+      "name": "variable.other.property.quoted.chdf",
+      "begin": "\"",
+      "end": "\"(?!\")",
+      "patterns": [
+        {
+          "name": "constant.character.escape.chdf",
+          "match": "\"\""
         }
       ]
     },
@@ -61,8 +75,15 @@
       "name": "constant.numeric.chdf",
       "match": "\\b\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\b"
     },
+    "combinator-scope": {
+      "match": "(\\.)\\s*(where|distinct|over|cum|roll)(?=\\s*\\()",
+      "captures": {
+        "1": { "name": "punctuation.accessor.chdf" },
+        "2": { "name": "support.function.combinator.chdf" }
+      }
+    },
     "builtin-dotted": {
-      "match": "\\b(str|dt|arr|bytes|fn)(\\.)([A-Za-z_][A-Za-z0-9_]*)\\b",
+      "match": "\\b(str|dt|arr|bytes|map|fn)(\\.)([A-Za-z_][A-Za-z0-9_]*)\\b",
       "captures": {
         "1": { "name": "support.class.namespace.chdf" },
         "2": { "name": "punctuation.accessor.chdf" },
@@ -70,22 +91,29 @@
       }
     },
     "builtin-bare": {
-      "match": "\\b(ln|exp|sqrt|erf|erfc|round|floor|ceil|sign|log2|log10|coalesce|greatest|least|keys|plus|minus|lastDayOfMonth|isEndOfMonth|addDays|addWeeks|addMonths|addYears|startOfWeek|startOfMonth|startOfQuarter|startOfYear|endOfQuarter|endOfYear|isNull|notNull|fillNull|jsonPath|tupleAt)(?=\\s*\\()",
+      "match": "\\b(abs|floordiv|divOrNull|divOrZero|isNaN|nanToNull|isFinite|isInfinite|finiteOrNull|cast|tryCast|concat|concatWs|ago|agoDate|dictGet|subquery|if|when|mapValues|shift|diff|pctChange|asc|desc|unbrand|nullIf|clamp|ln|exp|sqrt|erf|erfc|round|floor|ceil|sign|log2|log10|coalesce|greatest|least|keys|plus|minus|lastDayOfMonth|isEndOfMonth|addDays|addWeeks|addMonths|addYears|startOfWeek|startOfMonth|startOfQuarter|startOfYear|endOfWeek|endOfMonth|endOfQuarter|endOfYear|isNull|notNull|fillNull|jsonPath|jsonHas|jsonKeys|tupleAt|tupleField)(?=\\s*\\()",
       "captures": {
         "1": { "name": "support.function.builtin.chdf" }
       }
     },
     "reduction-call": {
-      "match": "\\b(count|sum|sumOrNull|mean|median|min|max|argMax|argMin|nunique|std|var|cov|corr|quantile|wavg|first|last|now)(?=\\s*\\()",
+      "match": "\\b(count|sum|sumOrNull|mean|median|min|max|argMax|argMin|nunique|std|var|cov|corr|quantile|wavg|first|last|ewm|rowNumber|rank|denseRank|ntile|percentRank|cumeDist|nthValue|groupArray|groupUniqArray|stringAgg|any|anyLast|now)(?=\\s*\\()",
       "captures": {
         "1": { "name": "support.function.aggregate.chdf" }
+      }
+    },
+    "named-arg": {
+      "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(:)",
+      "captures": {
+        "1": { "name": "variable.parameter.chdf" },
+        "2": { "name": "punctuation.separator.key-value.chdf" }
       }
     },
     "keywords": {
       "patterns": [
         {
           "name": "keyword.operator.logical.chdf",
-          "match": "\\b(and|or|not)\\b"
+          "match": "\\b(and|or|not|in|between|is|like|ilike)\\b"
         },
         {
           "name": "constant.language.boolean.chdf",
@@ -99,7 +127,7 @@
     },
     "operators": {
       "name": "keyword.operator.chdf",
-      "match": "(<=|>=|!=|=|<|>|\\+|-|\\*|/|%|\\^)"
+      "match": "(\\?\\?|<=|>=|!=|=|<|>|\\+|-|\\*|/|%|\\^)"
     },
     "column-ident": {
       "name": "variable.other.property.chdf",

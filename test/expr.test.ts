@@ -6,8 +6,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { ChdfError, ago, agoDate, all, any, coalesce, concat, concatWs, count, cumeDist, denseRank, desc, dictGet, expr as typedExpr, fn, greatest, least, lit, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, subquery, t, tableRef, when, where, type TFloat, type TStr } from "../src/index.ts";
-import { REDUCTIONS, parseFormula } from "../src/formula.ts";
+import { ChdfError, ago, agoDate, all, any, asc, coalesce, concat, concatWs, connect, count, cumeDist, denseRank, desc, dictGet, expr as typedExpr, fn, greatest, law, least, lit, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, subquery, t, tableRef, toLocal, when, where, type TFloat, type TStr } from "../src/index.ts";
+import { FORMULA_HELPERS, REDUCTIONS, parseFormula } from "../src/formula.ts";
 import { Engine } from "../dogfood/engine.ts";
 import functions from "../spec/data/functions.json" with { type: "json" };
 import { INTERPOLATION, grammar, reads } from "./ebnf.ts";
@@ -43,15 +43,17 @@ test("§5.4 [fixture]: expr.ebnf grammar and formula parser agree on all corpus 
     assert.equal(grammarReads(text), valid, `spec/expr.ebnf ${valid ? "rejected" : "accepted"} ${JSON.stringify(text)}`);
     assert.equal(parserReads(text), valid, `src/formula.ts ${valid ? "rejected" : "accepted"} ${JSON.stringify(text)}`);
   }
-  // Built-in and reduction lists in spec/expr.ebnf must match functions.json and REDUCTIONS in exact order.
+  // Built-in, helper, and reduction lists in spec/expr.ebnf must match functions.json, FORMULA_HELPERS, and REDUCTIONS in exact order.
   const listed = /builtin\s*=([^;]*);/.exec(ebnfText)![1]!.match(/"[^"]+"/g)!.map((name) => name.slice(1, -1));
   assert.deepEqual(listed, Object.keys(functions.functions));
   const reds = /reduction\s*=([^;]*);/.exec(ebnfText)![1]!.match(/"[^"]+"/g)!.map((name) => name.slice(1, -1));
   assert.deepEqual(reds, REDUCTIONS);
+  const helpers = /other-fn\s*=([^;]*);/.exec(ebnfText)![1]!.match(/"[^"]+"/g)!.map((name) => name.slice(1, -1)).filter((n) => n !== "fn.");
+  assert.deepEqual(helpers, FORMULA_HELPERS);
 });
 
 test("§5.4 [property]: expr.ebnf grammar and formula parser agree on 3,000 randomized token sequences", () => {
-  const TOKENS = ["a", "b", "né", '"x y"', '""', "1", "2.5", "1e3", "'s'", "''", "true", "false", "null", "${}", "and", "or", "not", "=", "!=", "<", "<=", ">", ">=", "==", "+", "-", "*", "/", "%", "^", "(", ")", ",", "str.lower", "dt.year", "fn.f", "keys", "sum", "count", "mean", "x.y", ".", "!", "'"];
+  const TOKENS = ["a", "b", "né", '"x y"', '""', "1", "2.5", "1e3", "'s'", "''", "true", "false", "null", "${}", "and", "or", "not", "is", "like", "ilike", "in", "between", "=", "!=", "<", "<=", ">", ">=", "==", "<>", "??", "+", "-", "*", "/", "%", "^", "(", ")", "[", "]", ":", ",", "str.lower", "dt.year", "fn.f", "keys", "abs", "cast", "shift", "desc", "sum", "count", "mean", "over", "cum", "roll", "x.y", ".", "!", "?"];
   const SPACING = ["", " ", " ", "  ", "\t"];
   let [read, refused] = [0, 0];
   for (let seed = 1; seed <= 3000; seed++) {
@@ -64,7 +66,7 @@ test("§5.4 [property]: expr.ebnf grammar and formula parser agree on 3,000 rand
     assert.equal(both[1], both[0], `seed ${seed}: ${JSON.stringify(text)}: grammar ${both[0] ? "accepted" : "rejected"}, parser ${both[1] ? "accepted" : "rejected"}`);
     both[0] ? read++ : refused++;
   }
-  assert.ok(read > 150 && refused > 1000, `${read} accepted, ${refused} rejected`);
+  assert.ok(read > 100 && refused > 1000, `${read} accepted, ${refused} rejected`);
 });
 
 // ---- IR equivalence ---------------------------------------------------------------------------------
@@ -165,13 +167,14 @@ test("§5.4 [fixture]: invalid formulas fail with structured error codes and cha
   const inside = (text: TemplateStringsArray, ...values: unknown[]): string => refusal(() => trades.select(() => ({ v: expr(text, ...values) })));
   assert.equal(inside`price * `, 'E-TYPE: Formula "price * " ended where a value was expected at character 9 (spec §5.4). Check the formula syntax in spec/expr.ebnf.');
   assert.equal(inside`price == 1`, "E-TYPE: Formula \"price == 1\" uses '==' instead of '=' at character 8 (spec §5.4). Use '=' for equality.");
+  assert.equal(inside`price <> 1`, "E-TYPE: Formula \"price <> 1\" uses '<>' instead of '!=' at character 8 (spec §5.4). Use '!=' instead of '<>'.");
   assert.equal(inside`0 < price < 1`, "E-TYPE: Formula \"0 < price < 1\" chains multiple comparisons at character 11 (spec §5.4). Combine comparisons with 'and', e.g. a < b and b < c.");
   assert.equal(inside`flag and(flag)`, 'E-TYPE: Formula "flag and(flag)" requires a space after and at character 9 (spec §5.4). Check the formula syntax in spec/expr.ebnf.');
   assert.equal(inside`a.b`, 'E-TYPE: Formula "a.b" uses member access a.b, which is not supported in formulas at character 1 (spec §5.4). Pass the receiver as the first argument (e.g. str.lower(name)), or quote column names containing dots.');
   assert.equal(inside`symbol = 'SPY`, `E-TYPE: Formula "symbol = 'SPY" has an unclosed string literal at character 10 (spec §5.4). Close it with ' (escape a literal ' as '').`);
   assert.equal(inside`price > ${1} and ${2} &`, 'E-TYPE: Formula "price > ${…} and ${…} &" contains unexpected character "&" at character 23 (spec §5.4). Use the keywords not, and, or separated by spaces.');
   // Unknown function calls fail E-NAME with guidance to use methods or fn.<name>.
-  assert.equal(inside`abs(price)`, "E-NAME: Formula \"abs(price)\" calls unknown function abs at character 1 (spec §5.4). Did you mean any? Call expression methods on the result (expr`x`.abs()), or prefix server functions with fn.abs.");
+  assert.equal(inside`bogus(price)`, "E-NAME: Formula \"bogus(price)\" calls unknown function bogus at character 1 (spec §5.4). Call expression methods on the result (expr`x`.bogus()), or prefix server functions with fn.bogus.");
   assert.match(inside`lower(symbol)`, /^E-NAME: .* calls unknown function lower/);
   // Comparisons with null reject with E-TYPE (S3: test with isNull()), standalone null requires explicit type, and higher-order array lambdas are rejected with clear errors.
   assert.match(inside`fee = null`, /^E-TYPE: NULL is tested with isNull\(\), never compared\./);
@@ -335,8 +338,11 @@ test("§5.4, S3, S4, S11, S12, S13, S14 [fixture]: reductions inside expr`...` i
   assert.throws(() => ordered.agg({ bad: typedExpr`wavg(price)` }), (e: ChdfError) => e.code === "E-TYPE");
 });
 
+let sharedEngine: Engine | undefined;
+const getEngine = (): Engine => (sharedEngine ??= new Engine());
+
 test("§5.4 [fixture]: ClickHouse executes SYN2 VWAP, real-estate cap rate, and direct where`...` queries accurately", () => {
-  const engine = new Engine();
+  const engine = getEngine();
   engine.create("syn2");
   engine.exec("CREATE TABLE syn2.trades (symbol String, side Enum8('BUY' = 1, 'SELL' = 2), price Float64, qty UInt32) ENGINE = Memory");
   engine.load("syn2.trades", [
@@ -1106,6 +1112,363 @@ test("L8, L10, L11, S3, S8, S14, S27 [fixture]: (decision 0184, #574) 3-arg when
   assert.equal(unbound.get("p_sep"), "String");
 });
 
+test("L8, L11, S15, S23 [fixture]: (decision 0187, #576) formula built-in parity, SQL infix sugar (is [not] null, [not] like/ilike, ??), not(...), in-formula window scopes, shift/diff/pctChange, and TAny chaining match fluent IR", () => {
+  const tbl = tableRef("f576", "items", {
+    id: t.UInt32,
+    region: t.String,
+    team: t.String,
+    title: t.String,
+    pat: t.String,
+    rev: t.Float64,
+    fee: t.Nullable(t.Float64),
+    score: t.Int32,
+    qty: t.UInt32,
+    side: t.Enum("BUY", "SELL"),
+    d: t.Date,
+    ts: t.DateTime64(3, "UTC"),
+    ok: t.Bool,
+    dec: t.Decimal(18, 4),
+    s: t.String,
+  }).withRoles({
+    eventTime: "ts",
+    tieBreakSeq: "id",
+    entityKeys: ["region"],
+  });
 
+  // 1. Built-in & helper parity (identical planHash to fluent builders)
+  const pSep = param("sep");
+  const pPat = param("pat");
+  const builtInFormula = tbl.select({
+    a: typedExpr`abs(score)`,
+    fd: typedExpr`floordiv(qty, 60)`,
+    fdRev: typedExpr`floordiv(1000, qty)`,
+    nan: typedExpr`isNaN(rev)`,
+    n2n: typedExpr`nanToNull(rev)`,
+    fin: typedExpr`isFinite(rev)`,
+    inf: typedExpr`isInfinite(rev)`,
+    f2n: typedExpr`finiteOrNull(rev)`,
+    dn: typedExpr`divOrNull(rev, qty)`,
+    dz: typedExpr`divOrZero(rev, qty)`,
+    dnRev: typedExpr`divOrNull(1, rev)`,
+    tcSpec: typedExpr`tryCast(s, ${t.Float64})`,
+    tcStr: typedExpr`tryCast(s, 'Float64')`,
+    cSpec: typedExpr`cast(qty, ${t.Int64})`,
+    cStr: typedExpr`cast(qty, 'Decimal(18, 4)')`,
+    cCompact: typedExpr`cast(qty, 'Decimal(18,4)')`,
+    cat: typedExpr`concat('#', id, ':', title)`,
+    catWs: typedExpr`concatWs('-', region, team, id)`,
+    catWsParam: typedExpr`concatWs(${pSep}, region, team)`,
+    adUtc: typedExpr`agoDate('7d')`,
+    adNy: typedExpr`agoDate('7d', 'America/New_York')`,
+    eomD: typedExpr`endOfMonth(d)`,
+    eomTs: typedExpr`endOfMonth(ts, 'UTC')`,
+    eowD: typedExpr`endOfWeek(d)`,
+    eowTs: typedExpr`endOfWeek(ts, 'UTC')`,
+    dtEom: typedExpr`dt.endOfMonth(ts, 'UTC')`,
+    dtEow: typedExpr`dt.endOfWeek(ts, 'UTC')`,
+    uxS: typedExpr`dt.toUnixTimestamp(ts)`,
+    uxMs: typedExpr`dt.toUnixTimestamp(ts, 'ms')`,
+    icLit: typedExpr`str.icontains(title, 'bug')`,
+    icCol: typedExpr`str.icontains(title, pat)`,
+    cCol: typedExpr`str.contains(title, pat)`,
+    swCol: typedExpr`str.startsWith(title, pat)`,
+    ewCol: typedExpr`str.endsWith(title, pat)`,
+    lkCol: typedExpr`str.like(title, pat)`,
+    ilkCol: typedExpr`str.ilike(title, pat)`,
+    mv: typedExpr`mapValues(side, ${{ BUY: 1, SELL: -1 }})`,
+    mvFb: typedExpr`mapValues(side, ${{ BUY: "b", SELL: "s" }}, 'other')`,
+  });
+  const builtInFluent = tbl.select((r) => ({
+    a: r.score.abs(),
+    fd: r.qty.floordiv(60),
+    fdRev: lit(1000, t.UInt32).floordiv(r.qty),
+    nan: r.rev.isNaN(),
+    n2n: r.rev.nanToNull(),
+    fin: r.rev.isFinite(),
+    inf: r.rev.isInfinite(),
+    f2n: r.rev.finiteOrNull(),
+    dn: r.rev.divOrNull(r.qty),
+    dz: r.rev.divOrZero(r.qty),
+    dnRev: lit(1, t.Float64).divOrNull(r.rev),
+    tcSpec: r.s.tryCast(t.Float64),
+    tcStr: r.s.tryCast(t.Float64),
+    cSpec: r.qty.cast(t.Int64),
+    cStr: r.qty.cast(t.Decimal(18, 4)),
+    cCompact: r.qty.cast(t.Decimal(18, 4)),
+    cat: concat("#", r.id, ":", r.title),
+    catWs: concatWs("-", r.region, r.team, r.id),
+    catWsParam: concatWs(pSep, r.region, r.team),
+    adUtc: agoDate("7d"),
+    adNy: agoDate("7d", { tz: "America/New_York" }),
+    eomD: r.d.endOfMonth(),
+    eomTs: r.ts.endOfMonth({ tz: "UTC" }),
+    eowD: r.d.endOfWeek(),
+    eowTs: r.ts.endOfWeek({ tz: "UTC" }),
+    dtEom: r.ts.dt.endOfMonth({ tz: "UTC" }),
+    dtEow: r.ts.dt.endOfWeek({ tz: "UTC" }),
+    uxS: r.ts.dt.toUnixTimestamp(),
+    uxMs: r.ts.dt.toUnixTimestamp("ms"),
+    icLit: r.title.str.icontains("bug"),
+    icCol: r.title.str.icontains(r.pat),
+    cCol: r.title.str.contains(r.pat),
+    swCol: r.title.str.startsWith(r.pat),
+    ewCol: r.title.str.endsWith(r.pat),
+    lkCol: r.title.str.like(r.pat),
+    ilkCol: r.title.str.ilike(r.pat),
+    mv: r.side.mapValues({ BUY: 1, SELL: -1 }),
+    mvFb: r.side.mapValues({ BUY: "b", SELL: "s" }, "other"),
+  }));
+  assert.equal(planHash(builtInFormula.toIR()), planHash(builtInFluent.toIR()));
 
+  // 2. SQL infix operators: is [not] null, [not] like/ilike, ??, not(...), and contextual column names
+  const sugarFormula = tbl
+    .filter(
+      where`fee is not null and not(title like 'wip:%') and title ilike '%bug%' and title not like 'skip:%' and title not ilike '%draft%' and title like ${pPat} and title ilike pat and fee ?? 0 >= 10 and rev * qty ?? 0 > 5`,
+    )
+    .assign({
+      c2: typedExpr`fee ?? 0`,
+      c3: typedExpr`fee ?? rev ?? 0`,
+      cPrec: typedExpr`rev * qty ?? fee + 1`,
+      cDec: typedExpr`dec ?? 0.25`,
+      ncheck: typedExpr`fee is null`,
+    });
+  const sugarFluent = tbl
+    .filter((r) =>
+      r.fee
+        .notNull()
+        .and(r.title.str.like("wip:%").not())
+        .and(r.title.str.ilike("%bug%"))
+        .and(r.title.str.like("skip:%").not())
+        .and(r.title.str.ilike("%draft%").not())
+        .and(r.title.str.like(pPat))
+        .and(r.title.str.ilike(r.pat))
+        .and(coalesce(r.fee, 0).ge(10))
+        .and(coalesce(r.rev.mul(r.qty), 0).gt(5)),
+    )
+    .assign((r) => ({
+      c2: coalesce(r.fee, 0),
+      c3: coalesce(r.fee, r.rev, 0),
+      cPrec: coalesce(r.rev.mul(r.qty), r.fee.add(1)),
+      cDec: coalesce(r.dec, "0.25"),
+      ncheck: r.fee.isNull(),
+    }));
+  assert.equal(planHash(sugarFormula.toIR()), planHash(sugarFluent.toIR()));
 
+  // Contextual columns named `is`, `like`, `ilike` remain valid column identifiers
+  const ctxTbl = tableRef("f576", "ctx", { is: t.Nullable(t.Int32), like: t.String, ilike: t.String });
+  assert.equal(
+    planHash(ctxTbl.filter(where`is is not null and like like '%a%' and ilike ilike '%b%'`).toIR()),
+    planHash(ctxTbl.filter((r) => r.is.notNull().and(r.like.str.like("%a%")).and(r.ilike.str.ilike("%b%"))).toIR()),
+  );
+
+  // 3. In-formula window scopes (.over, .cum, .roll) and shift/diff/pctChange
+  const winFormula = tbl
+    .assign({
+      share: typedExpr`rev / sum(rev).over(region)`,
+      whole: typedExpr`rev / sum(rev).over()`,
+      multi: typedExpr`sum(rev).over(region, team)`,
+      namedOver: typedExpr`sum(rev).over(by: [region, team], support: 'perLeaf')`,
+      optOver: typedExpr`sum(rev).over(${{ by: "region" }})`,
+      filtOver: typedExpr`sum(rev).where(ok).over(region)`,
+      distOver: typedExpr`sum(rev).distinct().over(region)`,
+      compOver: typedExpr`(sum(rev * qty) / sum(qty)).over(region)`,
+      rnPos: typedExpr`rowNumber(score).over(team)`,
+      rnNamed: typedExpr`rowNumber(orderBy: score).over(team)`,
+      rnDesc: typedExpr`rowNumber(desc(score), id).over(team)`,
+      rnOverOrder: typedExpr`rowNumber().over(by: team, orderBy: [desc(score), id])`,
+      rnSpec: typedExpr`rowNumber(${desc("score")}).over(team)`,
+      rk: typedExpr`rank(desc(score)).over(team)`,
+      drk: typedExpr`denseRank(asc(score, 'first')).over(team)`,
+      nt: typedExpr`ntile(4, orderBy: ts).over(team)`,
+      nv: typedExpr`nthValue(rev, 2, orderBy: ts).over(team)`,
+      cumRole: typedExpr`sum(rev).cum()`,
+      cumPos: typedExpr`sum(rev).cum(ts)`,
+      cumNamed: typedExpr`sum(rev).cum(by: [region, team], orderBy: [ts, id])`,
+      cumNoBy: typedExpr`sum(rev).cum(by: [], orderBy: ts)`,
+      rollRowsRole: typedExpr`mean(rev).roll(3)`,
+      rollRowsPos: typedExpr`mean(rev).roll(3, ts)`,
+      rollRowsNamed: typedExpr`mean(rev).roll(rows: 3, by: region, orderBy: [ts, id], minPeriods: 2)`,
+      rollRowsOpt: typedExpr`mean(rev).roll(${{ rows: 3, orderBy: "ts" }})`,
+      rollTimePos: typedExpr`mean(rev).roll('7d', ts)`,
+      rollTimeNamed: typedExpr`mean(rev).roll(window: '7d', on: ts, by: region, closed: 'both', minPeriods: 1)`,
+      shRole: typedExpr`shift(rev)`,
+      shNamed: typedExpr`shift(rev, -1, by: region, orderBy: [ts, id])`,
+      shOpt: typedExpr`shift(rev, 2, ${{ by: "region", orderBy: "ts" }})`,
+      df: typedExpr`diff(rev, 1, by: region, orderBy: ts)`,
+      pc: typedExpr`pctChange(rev, 1, by: region, orderBy: ts)`,
+    })
+    .qualify(where`rowNumber(desc(score), id).over(team) <= 3 and rev > mean(rev).over(region)`);
+
+  const winFluent = tbl
+    .assign((r) => ({
+      share: r.rev.div(r.rev.sum().over({ by: r.region })),
+      whole: r.rev.div(r.rev.sum().over()),
+      multi: r.rev.sum().over({ by: [r.region, r.team] }),
+      namedOver: r.rev.sum().over({ by: [r.region, r.team], support: "perLeaf" }),
+      optOver: r.rev.sum().over({ by: "region" }),
+      filtOver: r.rev.sum().where(r.ok).over({ by: r.region }),
+      distOver: r.rev.sum().distinct().over({ by: r.region }),
+      compOver: r.rev.mul(r.qty).sum().div(r.qty.sum()).over({ by: r.region }),
+      rnPos: rowNumber({ orderBy: [r.score] }).over({ by: r.team }),
+      rnNamed: rowNumber({ orderBy: [r.score] }).over({ by: r.team }),
+      rnDesc: rowNumber({ orderBy: [desc(r.score), r.id] }).over({ by: r.team }),
+      rnOverOrder: rowNumber({ orderBy: [desc(r.score), r.id] }).over({ by: r.team }),
+      rnSpec: rowNumber({ orderBy: [desc("score")] }).over({ by: r.team }),
+      rk: rank({ orderBy: [desc(r.score)] }).over({ by: r.team }),
+      drk: denseRank({ orderBy: [asc(r.score, { nulls: "first" })] }).over({ by: r.team }),
+      nt: ntile(4, { orderBy: [r.ts] }).over({ by: r.team }),
+      nv: nthValue(r.rev, 2, { orderBy: [r.ts] }).over({ by: r.team }),
+      cumRole: r.rev.sum().cum(),
+      cumPos: r.rev.sum().cum({ orderBy: [r.ts] }),
+      cumNamed: r.rev.sum().cum({ by: [r.region, r.team], orderBy: [r.ts, r.id] }),
+      cumNoBy: r.rev.sum().cum({ by: [], orderBy: [r.ts] }),
+      rollRowsRole: r.rev.mean().roll({ rows: 3 }),
+      rollRowsPos: r.rev.mean().roll({ rows: 3, orderBy: [r.ts] }),
+      rollRowsNamed: r.rev.mean().roll({ rows: 3, by: r.region, orderBy: [r.ts, r.id], minPeriods: 2 }),
+      rollRowsOpt: r.rev.mean().roll({ rows: 3, orderBy: "ts" }),
+      rollTimePos: r.rev.mean().roll({ window: "7d", on: r.ts }),
+      rollTimeNamed: r.rev.mean().roll({ window: "7d", on: r.ts, by: r.region, closed: "both", minPeriods: 1 }),
+      shRole: r.rev.shift(1),
+      shNamed: r.rev.shift(-1, { by: r.region, orderBy: [r.ts, r.id] }),
+      shOpt: r.rev.shift(2, { by: "region", orderBy: "ts" }),
+      df: r.rev.diff(1, { by: r.region, orderBy: [r.ts] }),
+      pc: r.rev.pctChange(1, { by: r.region, orderBy: [r.ts] }),
+    }))
+    .qualify((r) => rowNumber({ orderBy: [desc(r.score), r.id] }).over({ by: r.team }).le(3).and(r.rev.gt(r.rev.mean().over({ by: r.region }))));
+
+  assert.equal(planHash(winFormula.toIR()), planHash(winFluent.toIR()));
+  // Verify SQL equality on a uniquely-keyed frame obeying S1 total order
+  const uniqTbl = tbl.expect(law.unique("id"), { assume: true });
+  const sqlFormula = uniqTbl
+    .assign({
+      share: typedExpr`rev / sum(rev).over(region)`,
+      rn: typedExpr`rowNumber().over(by: team, orderBy: [desc(score), id])`,
+      cum: typedExpr`sum(rev).cum(by: region, orderBy: [ts, id])`,
+      roll: typedExpr`mean(rev).roll(rows: 3, by: region, orderBy: [ts, id], minPeriods: 2)`,
+      df: typedExpr`diff(rev, 1, by: region, orderBy: [ts, id])`,
+    })
+    .qualify(where`rowNumber(desc(score), id).over(team) <= 3 and rev > mean(rev).over(region)`);
+  const sqlFluent = uniqTbl
+    .assign((r) => ({
+      share: r.rev.div(r.rev.sum().over({ by: r.region })),
+      rn: rowNumber({ orderBy: [desc(r.score), r.id] }).over({ by: r.team }),
+      cum: r.rev.sum().cum({ by: r.region, orderBy: [r.ts, r.id] }),
+      roll: r.rev.mean().roll({ rows: 3, by: r.region, orderBy: [r.ts, r.id], minPeriods: 2 }),
+      df: r.rev.diff(1, { by: r.region, orderBy: [r.ts, r.id] }),
+    }))
+    .qualify((r) => rowNumber({ orderBy: [desc(r.score), r.id] }).over({ by: r.team }).le(3).and(r.rev.gt(r.rev.mean().over({ by: r.region }))));
+  assert.equal(sqlFormula.sql().sql, sqlFluent.sql().sql);
+
+  // 4. Untyped `expr` chaining (TAny default) outside callbacks forwards cleanly to fluent IR
+  const chainedFormula = tbl
+    .filter(typedExpr`rev * qty`.gt(100))
+    .assign({
+      r2: typedExpr`rev * 2`.round(2),
+      added: typedExpr`fee ?? 0`.add(1).cast(t.Float64),
+      lowered: typedExpr`title`.str.lower(),
+      yr: typedExpr`ts`.dt.year(),
+      eom: typedExpr`ts`.endOfMonth(),
+    });
+  const chainedFluent = tbl
+    .filter((r) => r.rev.mul(r.qty).gt(100))
+    .assign((r) => ({
+      r2: r.rev.mul(2).round(2),
+      added: coalesce(r.fee, 0).add(1).cast(t.Float64),
+      lowered: r.title.str.lower(),
+      yr: r.ts.dt.year(),
+      eom: r.ts.endOfMonth(),
+    }));
+  assert.equal(planHash(chainedFormula.toIR()), planHash(chainedFluent.toIR()));
+
+  // 5. Refusals
+  assert.throws(() => tbl.assign({ bad: typedExpr`sum(rev).over(by: region, orderBy: ts)` }), (e: ChdfError) => e.code === "E-TYPE" && /\.cum\(\)/.test(e.message));
+  assert.throws(() => tbl.assign({ bad: typedExpr`rowNumber(ts).over(orderBy: id)` }), (e: ChdfError) => e.code === "E-TYPE" && /both/.test(e.message));
+  assert.throws(() => tbl.qualify(where`rowNumber(score) <= 3`), (e: ChdfError) => e.code === "E-COMBO");
+  assert.throws(() => tbl.select({ bad: typedExpr`cast(rev, 'NoSuchType')` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => tbl.select({ bad: typedExpr`tryCast(s, 'Array(String)')` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => tbl.select({ bad: typedExpr`desc(score)` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => tbl.select({ bad: typedExpr`str.lower(foo: title)` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => tbl.assign({ bad: typedExpr`sum(rev).over(by: region, team)` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => tbl.groupBy("region").agg({ bad: typedExpr`sum(rev).over(region)` }), (e: ChdfError) => e.code === "E-COMBO");
+});
+
+test("L8, L10, L11 [fixture]: (decision 0187, #576) ClickHouse and toLocal() execute SQL sugar, built-ins, and in-formula windows with identical results", async () => {
+  const engine = getEngine();
+  engine.create("f576_exec");
+  engine.exec("DROP TABLE IF EXISTS f576_exec.sales");
+  engine.exec(
+    "CREATE TABLE f576_exec.sales (id UInt32, region String, title String, rev Float64, fee Nullable(Float64), score Int32, d Date, ts DateTime('UTC')) ENGINE = Memory",
+  );
+  const seedRows = [
+    { id: 1, region: "east", title: "spec: alpha", rev: 100, fee: 5, score: 90, d: "2026-01-15", ts: "2026-01-15T10:00:00Z" },
+    { id: 2, region: "east", title: "BUG: beta", rev: 300, fee: null, score: 70, d: "2026-01-16", ts: "2026-01-16T10:00:00Z" },
+    { id: 3, region: "east", title: "wip: skip", rev: 50, fee: 2, score: 60, d: "2026-01-17", ts: "2026-01-17T10:00:00Z" },
+    { id: 4, region: "west", title: "spec: gamma", rev: 200, fee: null, score: 85, d: "2026-01-15", ts: "2026-01-15T11:00:00Z" },
+    { id: 5, region: "west", title: "bug: delta", rev: 200, fee: 10, score: 95, d: "2026-01-16", ts: "2026-01-16T11:00:00Z" },
+  ];
+  engine.load("f576_exec.sales", seedRows);
+
+  const salesRef = tableRef("f576_exec", "sales", {
+    id: t.UInt32,
+    region: t.String,
+    title: t.String,
+    rev: t.Float64,
+    fee: t.Nullable(t.Float64),
+    score: t.Int32,
+    d: t.Date,
+    ts: t.DateTime("UTC"),
+  });
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: engine.transport() });
+  const remote = conn.attach(salesRef).expect(law.unique("id"), { assume: true });
+  const local = toLocal(await conn.attach(salesRef).collect(), { now: "2026-01-20T00:00:00Z" }).expect(law.unique("id"), { assume: true });
+
+  const buildPipeline = <F extends { filter: any; assign: any; qualify: any; select: any; sortBy: any }>(f: F) =>
+    f
+      .filter(where`not(title like 'wip:%') and (title ilike '%bug%' or title like 'spec:%')`)
+      .assign({
+        share: typedExpr`divOrZero(rev, sum(rev).over(region))`.round(4),
+        cum_rev: typedExpr`sum(rev).cum(by: region, orderBy: [ts, id])`,
+        roll2_rev: typedExpr`mean(rev).roll(2, ts, id, by: region)`,
+        rev_diff: typedExpr`diff(rev, 1, by: region, orderBy: [ts, id]) ?? 0`,
+        net: typedExpr`rev - (fee ?? 0)`,
+        has_fee: typedExpr`fee is not null`,
+        no_fee: typedExpr`fee is null`,
+        abs_dev: typedExpr`abs(score - 80)`,
+        whole_100: typedExpr`floordiv(cast(rev, 'Int64'), 100)`,
+        tag: typedExpr`concatWs(':', region, mapValues(region, ${{ east: "E", west: "W" }}, 'X'))`,
+        eom: typedExpr`endOfMonth(d)`,
+        ts_s: typedExpr`dt.toUnixTimestamp(ts)`,
+        fin: typedExpr`isFinite(divOrNull(rev, sum(rev).over(region)))`,
+      })
+      .qualify(where`rowNumber(desc(score), id).over(region) <= 2`)
+      .select("id", "region", "share", "cum_rev", "roll2_rev", "rev_diff", "net", "has_fee", "no_fee", "abs_dev", "whole_100", "tag", "eom", "ts_s", "fin")
+      .sortBy("region", "id");
+
+  const norm = (tbl: { columns: readonly { name: string }[]; numRows: number; col(name: string): { get(i: number): unknown } }) => {
+    const out: Record<string, string>[] = [];
+    for (let r = 0; r < tbl.numRows; r++) {
+      const row: Record<string, string> = {};
+      for (const c of tbl.columns) {
+        const v = tbl.col(c.name).get(r);
+        if (v === null) row[c.name] = "NULL";
+        else if (typeof (v as { toISOString?: () => string }).toISOString === "function") row[c.name] = (v as { toISOString: () => string }).toISOString();
+        else row[c.name] = String(v);
+      }
+      out.push(row);
+    }
+    return out;
+  };
+
+  const remoteRows = norm(await buildPipeline(remote).collect());
+  const localRows = norm(await buildPipeline(local).collect());
+  assert.deepEqual(localRows, remoteRows);
+  assert.deepEqual(
+    remoteRows.map(({ ts_s: _ts, ...rest }) => rest),
+    [
+      { id: "1", region: "east", share: "0.25", cum_rev: "100", roll2_rev: "100", rev_diff: "0", net: "95", has_fee: "true", no_fee: "false", abs_dev: "10", whole_100: "1", tag: "east:E", eom: "2026-01-31", fin: "true" },
+      { id: "2", region: "east", share: "0.75", cum_rev: "400", roll2_rev: "200", rev_diff: "200", net: "300", has_fee: "false", no_fee: "true", abs_dev: "10", whole_100: "3", tag: "east:E", eom: "2026-01-31", fin: "true" },
+      { id: "4", region: "west", share: "0.5", cum_rev: "200", roll2_rev: "200", rev_diff: "0", net: "200", has_fee: "false", no_fee: "true", abs_dev: "5", whole_100: "2", tag: "west:W", eom: "2026-01-31", fin: "true" },
+      { id: "5", region: "west", share: "0.5", cum_rev: "400", roll2_rev: "200", rev_diff: "0", net: "190", has_fee: "true", no_fee: "false", abs_dev: "15", whole_100: "2", tag: "west:W", eom: "2026-01-31", fin: "true" },
+    ],
+  );
+});

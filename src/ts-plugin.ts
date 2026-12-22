@@ -26,7 +26,7 @@ import type ts from "ts-floor";
 import type { CatalogSnapshot } from "../spec/contracts.ts";
 import { ChdfError, nearest } from "./errors.ts";
 import { BUILTINS } from "./expr.ts";
-import { REDUCTIONS, parseFormula, type Formula } from "./formula.ts";
+import { FORMULA_HELPERS, REDUCTIONS, parseFormula, type Formula } from "./formula.ts";
 import "./guide-packs.ts";
 import { lookupDoc, type FunctionDoc } from "./guide.ts";
 
@@ -246,10 +246,11 @@ export const KNOWN_AGG_FN_DOCS: Readonly<Record<string, string>> = Object.freeze
   exponentialTimeDecayedAvg: "Time-decayed weighted average.",
 });
 
-const FORMULA_KEYWORDS = ["and", "or", "not", "true", "false", "null"] as const;
-const FORMULA_KEYWORD_SET = new Set<string>(FORMULA_KEYWORDS);
-const FORMULA_NULL_HELPERS = ["isNull", "notNull", "fillNull"] as const;
-const FORMULA_NULL_HELPER_SET = new Set<string>(FORMULA_NULL_HELPERS);
+const FORMULA_KEYWORDS = ["and", "or", "not", "true", "false", "null", "in", "between", "is", "like", "ilike"] as const;
+const FORMULA_STRICT_KEYWORD_SET = new Set<string>(["and", "or", "not", "true", "false", "null"]);
+const FORMULA_CONTEXT_KEYWORD_SET = new Set<string>(["in", "between", "is", "like", "ilike"]);
+const FORMULA_HELPER_SET = new Set<string>(FORMULA_HELPERS);
+const FORMULA_SCOPE_METHODS = new Set<string>(["where", "distinct", "over", "cum", "roll"]);
 const REDUCTION_SET = new Set<string>(REDUCTIONS);
 const BUILTIN_NAMES = Object.freeze(Object.keys(BUILTINS));
 const BUILTIN_SET = new Set<string>(BUILTIN_NAMES);
@@ -655,13 +656,26 @@ function mapFormulaOffsetToSource(segments: TemplateSegments, formulaOffset: num
   return segments.segmentStarts[last]! + segments.strings[last]!.length;
 }
 
-function collectFormulaNodes(tree: Formula, names: { text: string; at: number }[], calls: { name: string; at: number }[]): void {
+function collectFormulaNodes(
+  tree: Formula,
+  names: { text: string; at: number }[],
+  calls: { name: string; at: number; windowed: boolean }[],
+  windowed = false,
+): void {
   if (tree.kind === "name") names.push({ text: tree.text, at: tree.at });
-  else if (tree.kind === "call") {
-    calls.push({ name: tree.name, at: tree.at });
-    for (const arg of tree.args) collectFormulaNodes(arg, names, calls);
+  else if (tree.kind === "named") collectFormulaNodes(tree.value, names, calls, windowed);
+  else if (tree.kind === "list") {
+    for (const item of tree.items) collectFormulaNodes(item, names, calls, windowed);
+  } else if (tree.kind === "call") {
+    calls.push({ name: tree.name, at: tree.at, windowed });
+    for (const arg of tree.args) collectFormulaNodes(arg, names, calls, windowed);
   } else if (tree.kind === "op") {
-    for (const arg of tree.args) collectFormulaNodes(arg, names, calls);
+    if (tree.name === ".over" || tree.name === ".cum" || tree.name === ".roll") {
+      if (tree.args[0]) collectFormulaNodes(tree.args[0], names, calls, true);
+      for (let i = 1; i < tree.args.length; i++) collectFormulaNodes(tree.args[i]!, names, calls, false);
+    } else {
+      for (const arg of tree.args) collectFormulaNodes(arg, names, calls, windowed);
+    }
   }
 }
 
@@ -710,6 +724,15 @@ export function analyzeFormulaTemplate(
         diags.push({ code: CHDF_DIAG_FORMULA_SYNTAX, message: detail, start: eqStart, length, replacement });
         return diags;
       }
+      if (/uses '<>' instead of '!='/.test(err.message)) {
+        const neIdx = joined.slice(Math.max(0, offset - 1), offset + 2).indexOf("<>");
+        const neOffset = neIdx >= 0 ? Math.max(0, offset - 1) + neIdx : offset;
+        const neStart = mapFormulaOffsetToSource(segments, neOffset);
+        length = 2;
+        replacement = { title: "Replace '<>' with '!='", newText: "!=", spanStart: neStart, spanLength: 2 };
+        diags.push({ code: CHDF_DIAG_FORMULA_SYNTAX, message: detail, start: neStart, length, replacement });
+        return diags;
+      }
       diags.push({ code: CHDF_DIAG_FORMULA_SYNTAX, message: detail, start, length, ...(replacement ? { replacement } : {}) });
       return diags;
     }
@@ -717,15 +740,15 @@ export function analyzeFormulaTemplate(
   }
 
   const names: { text: string; at: number }[] = [];
-  const calls: { name: string; at: number }[] = [];
+  const calls: { name: string; at: number; windowed: boolean }[] = [];
   collectFormulaNodes(tree, names, calls);
 
   if (tagKind === "where") {
     for (const call of calls) {
-      if (REDUCTION_SET.has(call.name)) {
+      if (REDUCTION_SET.has(call.name) && !call.windowed) {
         diags.push({
           code: CHDF_DIAG_FORMULA_REDUCTION_IN_WHERE,
-          message: `Reduction ${call.name}() cannot be used inside where\`...\` (use expr\`...\` inside .agg() instead).`,
+          message: `Reduction ${call.name}() cannot be used inside where\`...\` (use expr\`...\` inside .agg() instead, or attach .over()/.cum()/.roll() for a window predicate).`,
           start: mapFormulaOffsetToSource(segments, call.at),
           length: call.name.length,
           ...(tagStart !== undefined
@@ -1005,7 +1028,7 @@ export function getFormulaCompletions(
       ...(replacementSpan ? { replacementSpan } : {}),
     });
   }
-  for (const h of FORMULA_NULL_HELPERS) {
+  for (const h of FORMULA_HELPERS) {
     entries.push({
       name: h,
       kind: tsLib.ScriptElementKind.functionElement,
@@ -1023,12 +1046,6 @@ export function getFormulaCompletions(
       });
     }
   }
-  entries.push({
-    name: "now",
-    kind: tsLib.ScriptElementKind.functionElement,
-    sortText: "2_now",
-    ...(replacementSpan ? { replacementSpan } : {}),
-  });
   for (const kw of FORMULA_KEYWORDS) {
     entries.push({
       name: kw,
@@ -1234,15 +1251,33 @@ function collectFormulaSemanticTokens(
     let i = 0;
     while (i < text.length) {
       const ch = text[i]!;
-      // Skip single-quoted string literals inside formulas.
+      // Skip single-quoted string literals (`''` escapes `'`).
       if (ch === "'") {
         i++;
         while (i < text.length) {
-          if (text[i] === "\\" && i + 1 < text.length) i += 2;
-          else if (text[i] === "'") {
+          if (text[i] === "'" && text[i + 1] === "'") i += 2;
+          else if (text[i] === "'" ) {
             i++;
             break;
           } else i++;
+        }
+        continue;
+      }
+      // Double-quoted column identifiers (`""` escapes `"`).
+      if (ch === '"') {
+        const start = i;
+        i++;
+        while (i < text.length) {
+          if (text[i] === '"' && text[i + 1] === '"') i += 2;
+          else if (text[i] === '"') {
+            i++;
+            break;
+          } else i++;
+        }
+        const absStart = base + start;
+        const absEnd = base + i;
+        if (absEnd >= spanStart && absStart <= spanEnd) {
+          out.push(absStart, i - start, SEM_TOKEN_COLUMN);
         }
         continue;
       }
@@ -1255,16 +1290,22 @@ function collectFormulaSemanticTokens(
         if (absEnd < spanStart || absStart > spanEnd) continue;
 
         const followedByParen = /^\s*\(/.test(text.slice(i));
-        if (word.includes(".") && (BUILTIN_SET.has(word) || /^fn\.[A-Za-z_][A-Za-z0-9_]*$/.test(word))) {
+        const followedByColon = /^\s*:/.test(text.slice(i));
+        const precededByDot = /\.\s*$/.test(text.slice(0, start));
+        if (precededByDot && FORMULA_SCOPE_METHODS.has(word) && followedByParen) {
+          out.push(absStart, word.length, SEM_TOKEN_FUNCTION);
+        } else if (word.includes(".") && (BUILTIN_SET.has(word) || FORMULA_HELPER_SET.has(word) || /^fn\.[A-Za-z_][A-Za-z0-9_]*$/.test(word))) {
           const dot = word.indexOf(".");
           out.push(absStart, dot, SEM_TOKEN_NAMESPACE);
           out.push(absStart + dot + 1, word.length - dot - 1, SEM_TOKEN_FUNCTION);
+        } else if (followedByColon && !FORMULA_STRICT_KEYWORD_SET.has(word)) {
+          out.push(absStart, word.length, SEM_TOKEN_KEYWORD);
         } else if (
-          (BUILTIN_SET.has(word) || REDUCTION_SET.has(word) || FORMULA_NULL_HELPER_SET.has(word) || word === "now") &&
+          (BUILTIN_SET.has(word) || REDUCTION_SET.has(word) || FORMULA_HELPER_SET.has(word)) &&
           (followedByParen || !colNames.has(word))
         ) {
           out.push(absStart, word.length, SEM_TOKEN_FUNCTION);
-        } else if (FORMULA_KEYWORD_SET.has(word)) {
+        } else if (FORMULA_STRICT_KEYWORD_SET.has(word) || (FORMULA_CONTEXT_KEYWORD_SET.has(word) && !colNames.has(word))) {
           out.push(absStart, word.length, SEM_TOKEN_KEYWORD);
         } else if (colNames.size === 0 || colNames.has(word)) {
           out.push(absStart, word.length, SEM_TOKEN_COLUMN);

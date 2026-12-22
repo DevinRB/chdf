@@ -12,29 +12,44 @@
 
 formula        = ws, disjunction, ws ;
 
-(* Low to high: or, and, not, comparisons, + -, * / %, a minus, ^. A keyword stands between spaces. *)
+(* Low to high: or, and, not, comparisons (including is [not] null, [not] like/ilike, [not] in, [not] between), ??, + -, * / %, a minus, ^. A keyword stands between spaces (except not(...)). *)
 disjunction    = conjunction, { sep, "or", sep, conjunction } ;
 conjunction    = negation, { sep, "and", sep, negation } ;
-negation       = "not", sep, negation | comparison ;
+negation       = "not", ( sep, negation | "(", ws, disjunction, ws, ")" ) | comparison ;
 (* Comparisons do not chain. *)
-comparison     = sum, [ ws, comparator, ws, sum
-                      | sep, [ "not", sep ], "in", ( ws, "(", ws, [ disjunction, { ws, ",", ws, disjunction }, ws ], ")" | sep, interpolation )
-                      | sep, [ "not", sep ], "between", sep, sum, sep, "and", sep, sum ] ;
+comparison     = coalescing, [ ws, comparator, ws, coalescing
+                             | sep, "is", sep, [ "not", sep ], "null"
+                             | sep, [ "not", sep ], ( "like" | "ilike" ), sep, coalescing
+                             | sep, [ "not", sep ], "in", ( ws, "(", ws, [ disjunction, { ws, ",", ws, disjunction }, ws ], ")" | sep, interpolation )
+                             | sep, [ "not", sep ], "between", sep, coalescing, sep, "and", sep, coalescing ] ;
 comparator     = "<=" | ">=" | "!=" | "=" | "<" | ">" ;
+coalescing     = sum, { ws, "??", ws, sum } ;
 sum            = product, { ws, ( "+" | "-" ), ws, product } ;
 product        = unary, { ws, ( "*" | "/" | "%" ), ws, unary } ;
 unary          = "-", ws, unary | power ;
 (* ^ is right-associative, and binds more tightly than a minus before it: -x ^ 2 is -(x ^ 2). *)
 power          = primary, [ ws, "^", ws, unary ] ;
 
-primary        = number | string | boolean | "null" | interpolation | call | identifier
-               | "(", ws, disjunction, ws, ")" ;
+primary        = number | string | boolean | "null" | interpolation, [ window-scope ] | call | identifier
+               | "(", ws, disjunction, ws, ")", [ window-scope ] ;
 
-(* A call is a reduction (with optional .where()/.distinct() combinators), a built-in (its receiver first), a helper, or a server function. Anything else is E-NAME. *)
-call           = reduction, ws, "(", ws, [ disjunction, { ws, ",", ws, disjunction }, ws ], ")", combinator
-               | other-fn, ws, "(", ws, [ disjunction, { ws, ",", ws, disjunction }, ws ], ")" ;
+(* A call is a reduction (with optional .where()/.distinct() combinators and optional window scope), a built-in (its receiver first), a helper, or a server function. Anything else is E-NAME. *)
+call           = reduction, ws, "(", arg-list, ")", combinator, [ window-scope ]
+               | other-fn, ws, "(", arg-list, ")" ;
 combinator     = { ws, ".", ws, ( "where", ws, "(", ws, disjunction, ws, ")" | "distinct", ws, "(", ws, ")" ) } ;
-other-fn       = builtin | "map.at" | "map.keys" | "now" | "ago" | "dictGet" | "subquery" | "if" | "when" | "isNull" | "notNull" | "fillNull" | "fn.", name ;
+window-scope   = ws, ".", ws, ( "over" | "cum" | "roll" ), ws, "(", arg-list, ")" ;
+arg-list       = ws, [ arg, { ws, ",", ws, arg }, ws ] ;
+arg-key        = name - keyword ;
+arg            = arg-key, ws, ":", ws, ( disjunction | "[", ws, [ disjunction, { ws, ",", ws, disjunction }, ws ], "]" )
+               | disjunction ;
+other-fn       = builtin | "map.at" | "map.keys" | "dt.endOfMonth" | "dt.endOfWeek" | "endOfMonth"
+               | "now" | "ago" | "agoDate" | "dictGet" | "subquery" | "if" | "when"
+               | "isNull" | "notNull" | "fillNull"
+               | "abs" | "floordiv" | "divOrNull" | "divOrZero"
+               | "isNaN" | "nanToNull" | "isFinite" | "isInfinite" | "finiteOrNull"
+               | "cast" | "concat" | "concatWs" | "mapValues"
+               | "shift" | "diff" | "pctChange" | "asc" | "desc"
+               | "fn.", name ;
 builtin        = "str.len" | "str.lower" | "str.upper" | "str.slice" | "str.contains" | "str.icontains" | "str.startsWith"
                | "str.endsWith" | "str.like" | "str.ilike" | "str.concat" | "str.concatWs" | "str.replace" | "str.replaceOne"
                | "str.trim" | "str.trimLeft" | "str.trimRight" | "str.split" | "str.match" | "str.extract"

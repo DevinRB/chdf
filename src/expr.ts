@@ -293,7 +293,7 @@ const ordered = (options: { orderBy?: unknown } | undefined, kernel: string): Op
   const given = keys.length ? list(options!.orderBy) : [];
   keys.forEach((key, i) => {
     const by = given[i] instanceof Ex ? given[i] : given[i] !== null && typeof given[i] === "object" ? (given[i] as { by?: unknown }).by : undefined;
-    if (key.dir === keys[0]!.dir || !(by instanceof Ex) || TURNS.test(by.rt.kind) || by.rt.text === "IPv4") return;
+    if (key.dir === keys[0]!.dir || !(by instanceof Ex) || by.rt.kind === "any" || TURNS.test(by.rt.kind) || by.rt.text === "IPv4") return;
     notYet(`Compiling ${kernel}() with mixed sort directions (column of type ${by.rt.text || "unknown"} opposes the first key's direction)`, "Use the same sort direction for that key as the first key, or reverse all keys (first in ascending order equals last in descending order).");
   });
   return keys.length ? { orderBy: keys } : {};
@@ -304,6 +304,38 @@ const TURNS = /^(int|float|decimal|bool|date|time|enum)$/;
 export const ORDERED = /^(first|last|ewm)$/;
 /** The ranks: a row's place in the order of its partition, kernels only under `over` (decision 0065, decision 0073). */
 export const RANKED = /^(rowNumber|rank|denseRank|ntile|percentRank|cumeDist|nthValue)$/;
+
+/** Attach `orderBy` to an ordered or ranking aggregate kernel (used by in-formula `.over(orderBy: ...)`). */
+export function withKernelOrder(target: Ex, orderBy: unknown): Ex {
+  if (isDeferred(target)) return defer((scope) => withKernelOrder(resolveDeferred(target, scope), orderBy), target.grain, target.rt);
+  checkBound(target);
+  if (target.node.kind !== "agg" || (!ORDERED.test(target.node.kernel) && !RANKED.test(target.node.kernel))) {
+    fail(
+      "E-TYPE",
+      ".over() only accepts orderBy on ordered/ranking kernels (rowNumber, rank, denseRank, ntile, percentRank, cumeDist, nthValue, first, last, ewm); use .cum() for running aggregates.",
+      { suggestion: "Use .cum(by: ..., orderBy: ...) for a cumulative window, or omit orderBy on whole-partition .over()." },
+    );
+  }
+  if (target.node.options.orderBy !== undefined) {
+    fail("E-TYPE", `orderBy was specified on both ${target.node.kernel}() and .over(); specify it in one place.`);
+  }
+  const ord = ordered({ orderBy }, target.node.kernel);
+  if (!ord.orderBy) return target;
+  if (target.node.kernel === "ewm" && target.node.options.halflife && !("rows" in target.node.options.halflife)) {
+    const key = list(orderBy)[0];
+    const by = key instanceof Ex ? key : key !== null && typeof key === "object" && (key as { by?: unknown }).by instanceof Ex ? (key as { by: Ex }).by : undefined;
+    if (by && by.rt.kind !== "time" && by.rt.kind !== "date" && by.rt.kind !== "any") {
+      fail("E-TYPE", `ewm() with a time-based halflife requires the first orderBy key to be a timestamp, not ${name(by.rt)}.`, {
+        suggestion: "Order by a timestamp column first, or specify a row-based halflife: { rows: n }.",
+      });
+    }
+  }
+  const node: Node = freeze({ ...target.node, options: freeze({ ...target.node.options, orderBy: ord.orderBy }) });
+  const made = new Ex(node, target.grain, target.rt, false);
+  const dicts = exprDictionaries.get(target);
+  if (dicts) exprDictionaries.set(made, dicts);
+  return made;
+}
 
 /** Shift nodes and ordered window scopes (`cum`, `roll`) built with `by` omitted so the projection verb can fill `entityKeys` without overwriting explicit `by: []` (§8.5, decision 0090). */
 const OMITTED_BY = new WeakSet<object>();
@@ -1246,8 +1278,26 @@ export class Ex {
     return (this.str["match"] as (p: unknown) => Ex)(pattern);
   }
 
+  #deferNs(ns: "str" | "bytes" | "dt" | "arr" | "map"): Readonly<Record<string, (...args: never[]) => Ex>> {
+    return new Proxy(freeze(Object.create(null) as Record<string, (...args: never[]) => Ex>), {
+      get: (_, method) =>
+        typeof method === "symbol" || method === "then"
+          ? undefined
+          : (...args: unknown[]) =>
+              defer(
+                (s) =>
+                  (resolveDeferred(this, s) as unknown as Record<string, Record<string, (...a: unknown[]) => Ex>>)[ns]![method]!(
+                    ...args.map((a) => resolveDeferred(a, s)),
+                  ),
+                "row",
+                ANY,
+              ),
+    });
+  }
+
   /** UTF-8 aware (S19): by character. */
   get str(): Readonly<Record<string, (...args: never[]) => Ex>> {
+    if (isDeferred(this)) return this.#deferNs("str");
     const of = (name: Builtin, rt: RType, ...args: readonly Node[]): Ex => this.#builtin(name, "string", "a string", rt, args);
     const paramOrLit = (name: Builtin, value: unknown, index = 1): Node => {
       if (value instanceof Placeholder) {
@@ -1368,6 +1418,7 @@ export class Ex {
 
   /** Byte-wise. A slice can cut a character. */
   get bytes(): Readonly<Record<string, (...args: never[]) => Ex>> {
+    if (isDeferred(this)) return this.#deferNs("bytes");
     return freeze({
       len: takes("bytes.len", 0, () => this.#builtin("bytes.len", "string", "a string", UINT64)),
       slice: takes("bytes.slice", 2, (start: unknown, length?: unknown) => this.#builtin("bytes.slice", "string", "a string", t.String.rt, slice("bytes.slice", start, length))),
@@ -1380,6 +1431,7 @@ export class Ex {
    * begins at, as `resample` on a `Date` does. On a `String`, `parse` parses date/time strings safely.
    */
   get dt(): Readonly<Record<string, (...args: never[]) => Ex>> {
+    if (isDeferred(this)) return this.#deferNs("dt");
     const part = (name: Builtin, rt: RType, zoned: boolean) => takes(name, zoned && this.rt.kind !== "date" ? 1 : 0, (options?: unknown): Ex => {
       if (this.rt.kind === "date") {
         if (!zoned || name === "dt.hour") {
@@ -1541,6 +1593,7 @@ export class Ex {
 
   /** The array functions. A position counts from 1, and from the end below 0. */
   get arr(): Readonly<Record<string, (...args: never[]) => Ex>> {
+    if (isDeferred(this)) return this.#deferNs("arr");
     const item = this.rt.item ?? ANY;
     const intArg = (op: string, value: unknown, what: string): Node => {
       if (value instanceof Placeholder) {
@@ -1677,6 +1730,7 @@ export class Ex {
 
   /** Map accessors namespace (`map.at`, `map.keys`, `map.values`, `map.contains`, `map.len`). */
   get map(): Readonly<Record<string, (...args: never[]) => Ex>> {
+    if (isDeferred(this)) return this.#deferNs("map");
     return freeze({
       at: takes("map.at", 1, (key: unknown) => this.at(key)),
       keys: takes("map.keys", 0, () => this.keys()),
@@ -1713,6 +1767,7 @@ export class Ex {
 
   /** Extracts a typed subcolumn along a dot-separated JSON path (L8-validated). */
   jsonPath(path: unknown, type: unknown): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).jsonPath(path, type), "row", ANY);
     if (this.grain !== "row") fail("E-COMBO", "jsonPath applies to a row expression.");
     if (this.rt.kind !== "json" && this.rt.kind !== "string" && this.rt.kind !== "opaque" && this.rt.kind !== "any") {
       fail("E-TYPE", `jsonPath() requires a JSON, String, or opaque column, not ${this.rt.text || this.rt.kind}.`);
@@ -1725,6 +1780,7 @@ export class Ex {
 
   /** True when the dot-separated identifier path exists in the JSON document (`JSONHas`, L8-validated). */
   jsonHas(path: unknown): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).jsonHas(path), "row", BOOL);
     if (this.grain !== "row") fail("E-COMBO", "jsonHas applies to a row expression.");
     if (this.rt.kind !== "json" && this.rt.kind !== "string" && this.rt.kind !== "opaque" && this.rt.kind !== "any") {
       fail("E-TYPE", `jsonHas() requires a JSON, String, or opaque column, not ${this.rt.text || this.rt.kind}.`);
@@ -1735,6 +1791,7 @@ export class Ex {
 
   /** Keys of the JSON object at root or at dot-separated `path` (`JSONExtractKeys`, L8-validated; `[]` when absent or NULL). */
   jsonKeys(path?: unknown): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).jsonKeys(path), "row", arrayOf(t.String.rt));
     if (this.grain !== "row") fail("E-COMBO", "jsonKeys applies to a row expression.");
     if (this.rt.kind !== "json" && this.rt.kind !== "string" && this.rt.kind !== "opaque" && this.rt.kind !== "any") {
       fail("E-TYPE", `jsonKeys() requires a JSON, String, or opaque column, not ${this.rt.text || this.rt.kind}.`);
@@ -1745,6 +1802,7 @@ export class Ex {
 
   /** 1-based positional element lookup on a ClickHouse `Tuple(...)` column (`tupleElement(col, index)`). */
   tupleAt(index: unknown): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).tupleAt(index), "row", ANY);
     if (this.grain !== "row") fail("E-COMBO", "tupleAt applies to a row expression.");
     if (this.rt.kind !== "tuple" && this.rt.kind !== "any") {
       fail("E-TYPE", `tupleAt() requires a Tuple column, not ${this.rt.text || this.rt.kind}.`);
@@ -1764,6 +1822,7 @@ export class Ex {
 
   /** Named field lookup on a named ClickHouse `Tuple(a T1, b T2)` column (`tupleElement(col, 'field')`). */
   tupleField(field: unknown): Ex {
+    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).tupleField(field), "row", ANY);
     if (this.grain !== "row") fail("E-COMBO", "tupleField applies to a row expression.");
     if (this.rt.kind !== "tuple" && this.rt.kind !== "any") {
       fail("E-TYPE", `tupleField() requires a Tuple column, not ${this.rt.text || this.rt.kind}.`);
@@ -2422,6 +2481,16 @@ export class Ex {
     mode: "bool" | "preserveDate" | "date32",
     options?: unknown,
   ): Ex {
+    if (isDeferred(this)) {
+      return defer(
+        (s) => {
+          const resolved = resolveDeferred(this, s) as unknown as Record<string, (...a: unknown[]) => Ex>;
+          return options === undefined ? resolved[name]!() : resolved[name]!(options);
+        },
+        "row",
+        mode === "bool" ? BOOL : t.Date32.rt,
+      );
+    }
     if (this.grain !== "row") fail("E-COMBO", `${name} applies to a row expression.`);
     if (this.rt.kind !== "date" && this.rt.kind !== "time" && this.rt.kind !== "any") {
       fail("E-TYPE", `${name} needs a date or a time, not ${this.rt.text || this.rt.kind}.`);
@@ -2449,6 +2518,17 @@ export class Ex {
 
   /** Integer calendar shifts (`addMonths`, `addDays`, `addYears`, `addWeeks`) accepting literals, parameters, or <=64-bit integer row expressions. */
   #shiftCalendar(method: "addMonths" | "addDays" | "addYears" | "addWeeks", offset: unknown, options?: unknown): Ex {
+    if (isDeferred(this) || isDeferred(offset)) {
+      return defer(
+        (s) => {
+          const resolved = resolveDeferred(this, s) as unknown as Record<string, (...a: unknown[]) => Ex>;
+          const off = resolveDeferred(offset, s);
+          return options === undefined ? resolved[method]!(off) : resolved[method]!(off, options);
+        },
+        "row",
+        ANY,
+      );
+    }
     if (this.grain !== "row") fail("E-COMBO", `${method} applies to a row expression.`);
     if (this.rt.kind !== "date" && this.rt.kind !== "time" && this.rt.kind !== "any") {
       fail("E-TYPE", `${method} needs a date or a time, not ${this.rt.text || this.rt.kind}.`);

@@ -823,5 +823,93 @@ const qGb = trades.groupBy("sym", { bucket: expr\`pr\` }).count("n");
   assert.ok(gbComps?.entries.some((e) => e.name === "price"), "mixed groupBy() must expose active frame columns");
 });
 
+test("L8 [fixture]: (decision 0187, #576) ts-plugin supports <> Quick Fix, windowed reductions in where, named-arg column checks, #576 completions/tokens, and VSCode grammar sync", async () => {
+  const { readFileSync } = await import("node:fs");
+  const code = `
+import { expr, t, tableRef, where } from "./src/index.ts";
+
+const trades = tableRef("fin", "trades", {
+  sym: t.String,
+  title: t.String,
+  price: t.Nullable(t.Float64),
+  score: t.Int32,
+});
+
+const qNe = trades.filter(where\`score <> 10\`);
+const qWinOk = trades.qualify(where\`rowNumber(desc(score)).over(sym) <= 3 and title ilike '%bug%' and price is not null\`);
+const qWinBad = trades.qualify(where\`rowNumber(desc(score)) <= 3\`);
+const qNamedTypo = trades.assign({ s: expr\`sum(price).over(by: symbl)\` });
+const qSugar = trades.assign({
+  a: expr\`abs(score) + (price ?? 0)\`,
+  share: expr\`price / sum(price).over(sym)\`,
+  comp: expr\`ab\`,
+});
+`;
+  const { fileName, service } = createWrappedService(code);
+  const diags = service.getSemanticDiagnostics(fileName).filter((d) => d.source === "chdf");
+
+  // 1. `<>` triggers syntax diagnostic + Replace '<>' with '!=' Quick Fix
+  const neStart = code.indexOf("score <> 10") + "score ".length;
+  const neDiag = diags.find((d) => d.code === CHDF_DIAG_FORMULA_SYNTAX && d.start === neStart);
+  assert.ok(neDiag, `expected <> syntax diagnostic at ${neStart}`);
+  const neFixes = service.getCodeFixesAtPosition(fileName, neDiag.start!, neDiag.start! + neDiag.length!, [CHDF_DIAG_FORMULA_SYNTAX], {}, {});
+  assert.ok(neFixes.some((f) => f.description === "Replace '<>' with '!='" && f.changes[0]?.textChanges[0]?.newText === "!="));
+
+  // 2. Windowed reduction inside where`...` produces zero diagnostics; unwindowed reduction still fails
+  const qWinOkStart = code.indexOf("const qWinOk");
+  const qWinBadStart = code.indexOf("const qWinBad");
+  const qNamedStart = code.indexOf("const qNamedTypo");
+  assert.ok(!diags.some((d) => (d.start ?? 0) >= qWinOkStart && (d.start ?? 0) < qWinBadStart), "windowed where`rowNumber(...).over(...)` should have zero diagnostics");
+  assert.ok(
+    diags.some((d) => d.code === CHDF_DIAG_FORMULA_REDUCTION_IN_WHERE && (d.start ?? 0) >= qWinBadStart && (d.start ?? 0) < qNamedStart),
+    "unwindowed rowNumber() in where`...` must still emit CHDF_DIAG_FORMULA_REDUCTION_IN_WHERE",
+  );
+
+  // 3. Column typo inside named arg `by: symbl` is caught with Quick Fix (and `by` is NOT flagged as unknown column)
+  const typoDiag = diags.find((d) => d.code === CHDF_DIAG_FORMULA_UNKNOWN_COLUMN && String(d.messageText).includes('"symbl"'));
+  assert.ok(typoDiag, "expected unknown column diagnostic for typo inside named arg by: symbl");
+  assert.ok(!diags.some((d) => String(d.messageText).includes('"by"')), "named argument key 'by' must not be flagged as an unknown column");
+  const typoFixes = service.getCodeFixesAtPosition(fileName, typoDiag.start!, typoDiag.start! + typoDiag.length!, [CHDF_DIAG_FORMULA_UNKNOWN_COLUMN], {}, {});
+  assert.ok(typoFixes.some((f) => f.changes[0]?.textChanges[0]?.newText === "sym"));
+
+  // 4. Completions include #576 helpers and SQL keywords
+  const compCursor = code.indexOf("expr`ab`") + "expr`ab".length;
+  const comps = service.getCompletionsAtPosition(fileName, compCursor, undefined);
+  const compNames = new Set((comps?.entries ?? []).map((e) => e.name));
+  for (const want of ["abs", "floordiv", "divOrNull", "divOrZero", "cast", "concat", "concatWs", "agoDate", "endOfMonth", "mapValues", "shift", "diff", "pctChange", "is", "like", "ilike"]) {
+    assert.ok(compNames.has(want), `formula completions missing ${want}`);
+  }
+
+  // 5. Semantic tokens classify abs, .over, is, ilike, and named arg key `by:`
+  const sem = service.getEncodedSemanticClassifications(fileName, { start: 0, length: code.length }, ts.SemanticClassificationFormat.TwentyTwenty);
+  const SEM_TOKEN_FUNCTION = ((10 + 1) << 8) | (1 << 4);
+  const SEM_TOKEN_KEYWORD = ((8 + 1) << 8) | (1 << 3);
+  const tokenAt = (needle: string, offset = 0, len = needle.length): number | undefined => {
+    const idx = code.indexOf(needle) + offset;
+    for (let i = 0; i < sem.spans.length; i += 3) {
+      if (sem.spans[i] === idx && sem.spans[i + 1] === len) return sem.spans[i + 2];
+    }
+    return undefined;
+  };
+  assert.equal(tokenAt("abs(score)", 0, 3), SEM_TOKEN_FUNCTION);
+  assert.equal(tokenAt(".over(sym)", 1, 4), SEM_TOKEN_FUNCTION);
+  assert.equal(tokenAt("ilike '%bug%'", 0, 5), SEM_TOKEN_KEYWORD);
+  assert.equal(tokenAt("is not null", 0, 2), SEM_TOKEN_KEYWORD);
+  assert.equal(tokenAt("by: symbl", 0, 2), SEM_TOKEN_KEYWORD);
+
+  // 6. VSCode TextMate grammar is valid JSON and includes new operators, scopes, and helpers
+  const tm = JSON.parse(readFileSync(resolve(ROOT, "editors/vscode/syntaxes/chdf-formula.tmLanguage.json"), "utf8")) as {
+    repository: Record<string, { match?: string; patterns?: { match?: string }[] }>;
+  };
+  assert.match(tm.repository["builtin-bare"]!.match!, /\babs\b/);
+  assert.match(tm.repository["builtin-bare"]!.match!, /\bfloordiv\b/);
+  assert.match(tm.repository["builtin-bare"]!.match!, /\bmapValues\b/);
+  assert.match(tm.repository["builtin-bare"]!.match!, /\bshift\b/);
+  assert.match(tm.repository["combinator-scope"]!.match!, /over\|cum\|roll/);
+  assert.match(tm.repository["operators"]!.match!, /\\\?\\\?/);
+  assert.match(tm.repository["keywords"]!.patterns![0]!.match!, /\bis\|like\|ilike\b/);
+});
+
+
 
 
