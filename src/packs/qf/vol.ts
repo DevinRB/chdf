@@ -405,7 +405,6 @@ export const volRegime: <
             [sRk]: when([[pk.notNull().and(pk.gt(0)).and(px.notNull()).and(px.gt(0)), px.div(pk).ln()]], null),
           };
         })
-        .untyped()
         .assign((r) => {
           const r1 = r[sR1]!.cast(t.Float64);
           const rk = r[sRk]!.cast(t.Float64);
@@ -414,7 +413,6 @@ export const volRegime: <
             [sRkSq]: rk.mul(rk),
           };
         })
-        .untyped()
         .assign((r) => {
           const r1sq = r[sR1Sq]!.cast(t.Float64);
           const rksq = r[sRkSq]!.cast(t.Float64);
@@ -425,7 +423,6 @@ export const volRegime: <
             [sSum1]: r1sq.sum().roll(rollOpts as never),
           };
         })
-        .untyped()
         .assign((r) => {
           const m1 = r[sMean1]!.cast(t.Float64);
           const mk = r[sMeanK]!.cast(t.Float64);
@@ -437,7 +434,6 @@ export const volRegime: <
             [vcrName]: when([[sum1.notNull().and(sum1.gt(0)).and(max1.notNull()), max1.div(sum1)]], null),
           };
         })
-        .untyped()
         .assign((r) => {
           const rvD = r[rvDailyName]!.cast(t.Float64);
           const rvS = r[rvSlowName]!.cast(t.Float64);
@@ -445,25 +441,13 @@ export const volRegime: <
             [trName]: when([[rvD.notNull().and(rvD.gt(0)).and(rvS.notNull()), rvS.div(rvD)]], null),
           };
         })
-        .untyped()
         .assign((r) => {
           const tr = r[trName]!.cast(t.Float64);
           return {
             [vrName]: when([[tr.notNull(), tr.mul(tr)]], null),
           };
         })
-        .untyped()
-        .drop(
-          sR1 as never,
-          sRk as never,
-          sR1Sq as never,
-          sRkSq as never,
-          sMean1 as never,
-          sMeanK as never,
-          sMax1 as never,
-          sSum1 as never,
-        )
-        .untyped();
+        .drop(sR1, sRk, sR1Sq, sRkSq, sMean1, sMeanK, sMax1, sSum1);
 
       return withOptionalRoles(out, {
         measures: Object.freeze([
@@ -546,25 +530,20 @@ export const parkinsonVol: <
             [sHl]: when([[h.notNull().and(l.notNull()).and(h.gt(0)).and(l.gt(0)).and(h.ge(l)), h.div(l).ln()]], null),
           };
         })
-        .untyped()
         .assign((r) => {
           const hl = r[sHl]!.cast(t.Float64);
           return { [sHlSq]: hl.mul(hl) };
         })
-        .untyped()
         .assign((r) => ({
           [sMean]: r[sHlSq]!.cast(t.Float64).mean().roll(rollOpts as never),
         }))
-        .untyped()
         .assign((r) => {
           const m = r[sMean]!.cast(t.Float64);
           return {
             [outCol]: when([[m.notNull().and(m.ge(0)), m.mul(annualize / PARKINSON_DENOM).sqrt()]], null),
           };
         })
-        .untyped()
-        .drop(sHl as never, sHlSq as never, sMean as never)
-        .untyped();
+        .drop(sHl, sHlSq, sMean);
 
       return withOptionalRoles(out, {
         measures: Object.freeze([

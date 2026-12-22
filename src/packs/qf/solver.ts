@@ -71,14 +71,12 @@ export const solveRoot: <
     return ((frame: Frame<S>) => {
       let cur: Frame<DynamicSchema> = (requireFrame(frame, "qf.solveRoot") as Frame<S>).untyped();
 
-      cur = cur
-        .assign((r) => {
-          const rs = r as unknown as RowOf<S>;
-          const initRaw = typeof opts.initial === "function" ? opts.initial(rs) : opts.initial;
-          const initEx = clampExpr(asFloatExpr(initRaw, "initial"), opts.min, opts.max);
-          return { [scratchX]: initEx };
-        })
-        .untyped();
+      cur = cur.assign((r) => {
+        const rs = r as unknown as RowOf<S>;
+        const initRaw = typeof opts.initial === "function" ? opts.initial(rs) : opts.initial;
+        const initEx = clampExpr(asFloatExpr(initRaw, "initial"), opts.min, opts.max);
+        return { [scratchX]: initEx };
+      });
 
       for (let i = 0; i < iterations; i++) {
         // Stage A: materialize f(x) - target and df(x) once so downstream step/clamp never duplicate ASTs.
@@ -93,10 +91,7 @@ export const solveRoot: <
             const dfx = opts.df ? asFloatExpr(opts.df(rs, x), "df(r, x)") : diff(fx, scratchX);
             return { [scratchFx]: fx, [scratchDfx]: dfx };
           })
-          .untyped();
-
-        // Stage B: compute safeguarded Newton candidate once, then clamp/freeze in Stage C.
-        cur = cur
+          // Stage B: compute safeguarded Newton candidate once, then clamp/freeze in Stage C.
           .assign((r) => {
             const x = r[scratchX]!.cast(t.Float64) as unknown as QfFloatExpr;
             const fx = r[scratchFx]!.cast(t.Float64) as unknown as QfFloatExpr;
@@ -104,17 +99,13 @@ export const solveRoot: <
             const step = when([[dfx.abs().gt(minDeriv), x.sub(fx.div(dfx))]], x) as unknown as QfFloatExpr;
             return { [scratchStep]: step };
           })
-          .untyped();
-
-        cur = cur
           .assign((r) => {
             const x = r[scratchX]!.cast(t.Float64) as unknown as QfFloatExpr;
             const fx = r[scratchFx]!.cast(t.Float64) as unknown as QfFloatExpr;
             const step = r[scratchStep]!.cast(t.Float64) as unknown as QfFloatExpr;
             const nextX = when([[fx.abs().le(tolerance), x]], clampExpr(step, opts.min, opts.max)) as unknown as QfFloatExpr;
             return { [scratchX]: nextX };
-          })
-          .untyped();
+          });
       }
 
       // Final residual & convergence diagnostics (materialize residual once).
@@ -128,9 +119,6 @@ export const solveRoot: <
           const residual = asFloatExpr(opts.f(rs, x), "f(r, x)").sub(target) as unknown as QfFloatExpr;
           return { [scratchFx]: residual };
         })
-        .untyped();
-
-      cur = cur
         .assign((r) => {
           const x = r[scratchX]!.cast(t.Float64) as unknown as QfFloatExpr;
           const residual = r[scratchFx]!.cast(t.Float64) as unknown as QfFloatExpr;
@@ -140,10 +128,9 @@ export const solveRoot: <
             [residualName]: residual,
             [convergedName]: conv,
           };
-        })
-        .untyped();
+        });
 
-      return cur.drop(scratchX as never, scratchFx as never, scratchDfx as never, scratchStep as never).typed<SolveRootSchema<S, As>>();
+      return cur.drop(scratchX, scratchFx, scratchDfx, scratchStep).typed<SolveRootSchema<S, As>>();
     }) as FrameFn<S, SolveRootSchema<S, As>>;
   },
 );
@@ -221,28 +208,26 @@ export const impliedVol: <
       let cur: Frame<DynamicSchema> = frame.untyped();
 
       // Precompute loop-invariant Black-Scholes terms once per row.
-      cur = cur
-        .assign((r) => {
-          const rec = r as unknown as Readonly<Record<string, unknown>>;
-          const S = colOf(rec, opts.spot, "spot");
-          const K = colOf(rec, opts.strike, "strike");
-          const rate = colOf(rec, opts.rate, "rate");
-          const div = opts.dividend !== undefined ? colOf(rec, opts.dividend, "dividend") : (lit(0, t.Float64) as unknown as QfFloatExpr);
-          const T = colOf(rec, opts.time, "time");
-          const mkt = colOf(rec, opts.price, "price");
-          const discR = rate.mul(T).neg().exp() as unknown as QfFloatExpr;
-          const discQ = opts.dividend !== undefined ? (div.mul(T).neg().exp() as unknown as QfFloatExpr) : (lit(1, t.Float64) as unknown as QfFloatExpr);
-          return {
-            [sSDq]: S.mul(discQ),
-            [sKDr]: K.mul(discR),
-            [sSqrtT]: T.sqrt(),
-            [sLogDrift]: S.div(K).ln().add(rate.sub(div).mul(T)),
-            [sHalfT]: T.mul(0.5),
-            [sMkt]: mkt,
-            [sX]: clampExpr(asFloatExpr(initVol, "initial"), minVol, maxVol),
-          };
-        })
-        .untyped();
+      cur = cur.assign((r) => {
+        const rec = r as unknown as Readonly<Record<string, unknown>>;
+        const S = colOf(rec, opts.spot, "spot");
+        const K = colOf(rec, opts.strike, "strike");
+        const rate = colOf(rec, opts.rate, "rate");
+        const div = opts.dividend !== undefined ? colOf(rec, opts.dividend, "dividend") : (lit(0, t.Float64) as unknown as QfFloatExpr);
+        const T = colOf(rec, opts.time, "time");
+        const mkt = colOf(rec, opts.price, "price");
+        const discR = rate.mul(T).neg().exp() as unknown as QfFloatExpr;
+        const discQ = opts.dividend !== undefined ? (div.mul(T).neg().exp() as unknown as QfFloatExpr) : (lit(1, t.Float64) as unknown as QfFloatExpr);
+        return {
+          [sSDq]: S.mul(discQ),
+          [sKDr]: K.mul(discR),
+          [sSqrtT]: T.sqrt(),
+          [sLogDrift]: S.div(K).ln().add(rate.sub(div).mul(T)),
+          [sHalfT]: T.mul(0.5),
+          [sMkt]: mkt,
+          [sX]: clampExpr(asFloatExpr(initVol, "initial"), minVol, maxVol),
+        };
+      });
 
       const evalD1D2 = (c: Frame<DynamicSchema>): Frame<DynamicSchema> =>
         c
@@ -254,18 +239,15 @@ export const impliedVol: <
             const d1 = ld.add(x.mul(x).mul(ht)).div(x.mul(st)) as unknown as QfFloatExpr;
             return { [sD1]: d1 };
           })
-          .untyped()
           .assign((r) => {
             const x = r[sX]!.cast(t.Float64) as unknown as QfFloatExpr;
             const st = r[sSqrtT]!.cast(t.Float64) as unknown as QfFloatExpr;
             const d1 = r[sD1]!.cast(t.Float64) as unknown as QfFloatExpr;
             return { [sD2]: d1.sub(x.mul(st)) };
-          })
-          .untyped();
+          });
 
       for (let i = 0; i < iterations; i++) {
-        cur = evalD1D2(cur);
-        cur = cur
+        cur = evalD1D2(cur)
           .assign((r) => {
             const rec = r as unknown as Readonly<Record<string, unknown>>;
             const sdq = r[sSDq]!.cast(t.Float64) as unknown as QfFloatExpr;
@@ -280,25 +262,21 @@ export const impliedVol: <
             const vega = sdq.mul(normPdf(d1)).mul(st) as unknown as QfFloatExpr;
             return { [sFx]: fx, [sVega]: vega };
           })
-          .untyped()
           .assign((r) => {
             const x = r[sX]!.cast(t.Float64) as unknown as QfFloatExpr;
             const fx = r[sFx]!.cast(t.Float64) as unknown as QfFloatExpr;
             const vega = r[sVega]!.cast(t.Float64) as unknown as QfFloatExpr;
             return { [sStep]: when([[vega.abs().gt(minDeriv), x.sub(fx.div(vega))]], x) };
           })
-          .untyped()
           .assign((r) => {
             const x = r[sX]!.cast(t.Float64) as unknown as QfFloatExpr;
             const fx = r[sFx]!.cast(t.Float64) as unknown as QfFloatExpr;
             const step = r[sStep]!.cast(t.Float64) as unknown as QfFloatExpr;
             return { [sX]: when([[fx.abs().le(tolerance), x]], clampExpr(step, minVol, maxVol)) };
-          })
-          .untyped();
+          });
       }
 
-      cur = evalD1D2(cur);
-      cur = cur
+      const out = evalD1D2(cur)
         .assign((r) => {
           const rec = r as unknown as Readonly<Record<string, unknown>>;
           const sdq = r[sSDq]!.cast(t.Float64) as unknown as QfFloatExpr;
@@ -310,7 +288,6 @@ export const impliedVol: <
           const putPx = kdr.mul(normCdf(d2.neg() as unknown as QfFloatExpr)).sub(sdq.mul(normCdf(d1.neg() as unknown as QfFloatExpr))) as unknown as QfFloatExpr;
           return { [sFx]: pickPrice(rec, callPx, putPx).sub(mkt) };
         })
-        .untyped()
         .assign((r) => {
           const x = r[sX]!.cast(t.Float64) as unknown as QfFloatExpr;
           const residual = r[sFx]!.cast(t.Float64) as unknown as QfFloatExpr;
@@ -321,24 +298,7 @@ export const impliedVol: <
             [convergedName]: conv,
           };
         })
-        .untyped();
-
-      const out = cur
-        .drop(
-          sX as never,
-          sSDq as never,
-          sKDr as never,
-          sSqrtT as never,
-          sLogDrift as never,
-          sHalfT as never,
-          sMkt as never,
-          sD1 as never,
-          sD2 as never,
-          sFx as never,
-          sVega as never,
-          sStep as never,
-        )
-        .untyped();
+        .drop(sX, sSDq, sKDr, sSqrtT, sLogDrift, sHalfT, sMkt, sD1, sD2, sFx, sVega, sStep);
 
       return withOptionalRoles(out, {
         measures: Object.freeze([

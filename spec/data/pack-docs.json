@@ -197,9 +197,9 @@
       "example": "firms.pipe(qf.mertonInvert({ equityValue: \"eq\", equityVol: \"ev\", debt: \"d\", rate: 0.04, time: 1 }))"
     },
     "qf.volTargetWeights": {
-      "summary": "Causal rolling inverse-volatility target portfolio weights (price or returns).",
-      "signature": "({ price?, returns?, by, on?, orderBy?, rows?, targetVol?, lagWeights?, prefix?, ... })",
-      "example": "px.pipe(qf.volTargetWeights({ price: \"close\", by: \"asset\", orderBy: \"dt\", rows: 20, targetVol: 0.1 }))"
+      "summary": "Causal rolling inverse-volatility target portfolio weights (price or returns; by/on default from roles).",
+      "signature": "({ price?, returns?, by?, on?, orderBy?, rows?, targetVol?, lagWeights?, prefix?, ... })",
+      "example": "px.pipe(qf.volTargetWeights({ price: \"close\", rows: 20, targetVol: 0.1 }))"
     },
     "qf.portfolioReturns": {
       "summary": "Causal lagged portfolio returns, turnover, cost, NAV, vol, div ratio.",
@@ -257,9 +257,9 @@
       "example": "nav.pipe(qf.maxDrawdownDuration({ value: \"nav\", by: \"fund\", orderBy: \"dt\" }))"
     },
     "qf.stressGrid": {
-      "summary": "Cross-join holdings and shock scenarios for Taylor P&L decomposition (optional by grouping).",
-      "signature": "(holdings, scenarios, { marketValue?, dv01?, convexity?, cs01?, delta?, by?, groupBy?, ... })",
-      "example": "qf.stressGrid(holdings, scenarios, { marketValue: \"mv\", dv01: \"dv01\", by: \"book\" })"
+      "summary": "Cross-join holdings and shock scenarios for Taylor P&L decomposition (direct or curried .pipe(); optional by grouping).",
+      "signature": "(holdings, scenarios, opts?) | (scenarios, { marketValue?, dv01?, convexity?, cs01?, delta?, by?, groupBy?, ... }?) => FrameFn",
+      "example": "holdings.pipe(qf.stressGrid(scenarios, { marketValue: \"mv\", dv01: \"dv01\", by: \"book\" }))"
     },
     "qf.rollingSharpe": {
       "summary": "Causal rolling annualized Sharpe ratio over periodic returns (NULL when std <= 0 or < minPeriods).",
@@ -283,13 +283,13 @@
     },
     "qf.periodReturns": {
       "summary": "Calendar month-end or quarter-end compounded returns (returns mode) or end-of-period NAV returns (price mode) via #510 calendar primitives.",
-      "signature": "({ time?, price?, returns?, by?, period?, tz?, periodCol?, as?, tieBreak? })",
-      "example": "bars.pipe(qf.periodReturns({ time: \"dt\", price: \"nav\", by: \"fund\", period: \"month\" }))"
+      "signature": "({ time?, on?, price?, returns?, by?, period?, tz?, periodCol?, as?, tieBreak? })",
+      "example": "bars.pipe(qf.periodReturns({ on: \"dt\", price: \"nav\", by: \"fund\", period: \"month\" }))"
     },
     "macro.vintageAsOf": {
-      "summary": "Bitemporal point-in-time alignment to latest macro vintage published <= asOf, with optional dual-clock recordedAt / recordedAsOf / vintagePolicy.",
-      "signature": "(observations, vintages, { asOf?, publishedAt?, periodDate?, latestPeriod?, recordedAt?, recordedAsOf?, vintagePolicy?, strictBefore?, ... })",
-      "example": "macro.vintageAsOf(obs, vintages, { asOf: \"dt\", publishedAt: \"pub_at\", recordedAt: \"rec_at\", by: \"series\" })"
+      "summary": "Bitemporal point-in-time alignment to latest macro vintage published <= asOf (direct or curried .pipe(); asOf/publishedAt/by default from roles).",
+      "signature": "(observations, vintages, opts?) | (vintages, { asOf?, on?, publishedAt?, periodDate?, latestPeriod?, recordedAt?, recordedAsOf?, vintagePolicy?, strictBefore?, ... }?) => FrameFn",
+      "example": "obs.pipe(macro.vintageAsOf(vintages, { publishedAt: \"pub_at\", recordedAt: \"rec_at\", by: \"series\" }))"
     },
     "macro.vintageRoles": {
       "summary": "Role preset declaring publishedAt as eventTime/knownAt and optional dual-clock recordedAt for macro vintages.",
@@ -303,8 +303,8 @@
     },
     "macro.periodEndSnapshot": {
       "summary": "Align daily or irregular observations to month-end or quarter-end calendar snapshots (last trading bar or exact calendar period-end).",
-      "signature": "({ time?, period?, mode?, by?, tz?, as?, tieBreak? }?)",
-      "example": "df.pipe(macro.periodEndSnapshot({ time: \"dt\", period: \"quarter\", by: \"country\" }))"
+      "signature": "({ time?, on?, period?, mode?, by?, tz?, as?, tieBreak? }?)",
+      "example": "df.pipe(macro.periodEndSnapshot({ on: \"dt\", period: \"quarter\", by: \"country\" }))"
     },
     "macro.macroSurprise": {
       "summary": "Causal macro release surprise (actual - expected) and standardized z-score.",
@@ -457,8 +457,8 @@
       "example": "tb.assign((r) => futures.treasuryBasis({ cleanPrice: r.px, futuresPrice: r.f, conversionFactor: r.cf, daysToDelivery: 45, repoRate: 0.05 }))"
     },
     "futures.cheapestToDeliver": {
-      "summary": "Deterministic Cheapest-to-Deliver (CTD) Treasury bond selection (1 row/key).",
-      "signature": "({ contract, date?, bondId, cleanPrice, futuresPrice, conversionFactor, daysToDelivery, repoRate, ... })",
+      "summary": "Deterministic Cheapest-to-Deliver (CTD) Treasury bond selection (1 row/key; date/on default from eventTime).",
+      "signature": "({ contract, date?, on?, bondId, cleanPrice, futuresPrice, conversionFactor, daysToDelivery, repoRate, ... })",
       "example": "tb.pipe(futures.cheapestToDeliver({ contract: \"ty\", bondId: \"cusip\", cleanPrice: \"px\", futuresPrice: \"f\", conversionFactor: \"cf\", daysToDelivery: 45, repoRate: 0.05 }))"
     },
     "futures.physicalBasis": {
@@ -478,12 +478,12 @@
     },
     "otel.traceRoles": {
       "summary": "Role preset for ClickHouse otel_traces (Timestamp, ServiceName, TraceId, SpanId).",
-      "signature": "({ time?, traceId?, spanId?, parentSpanId?, service?, duration?, status?, ... }?)",
+      "signature": "({ time?, on?, traceId?, spanId?, parentSpanId?, service?, duration?, status?, ... }?)",
       "example": "spans.withRoles(otel.traceRoles())"
     },
     "otel.logRoles": {
       "summary": "Role preset for ClickHouse otel_logs (Timestamp, ServiceName, TraceId, severity).",
-      "signature": "({ time?, traceId?, spanId?, service?, severityText?, severityNumber? }?)",
+      "signature": "({ time?, on?, traceId?, spanId?, service?, severityText?, severityNumber? }?)",
       "example": "logs.withRoles(otel.logRoles())"
     },
     "otel.withDurationMs": {
@@ -523,13 +523,13 @@
     },
     "otel.traceSummary": {
       "summary": "Roll up spans by TraceId into span/error/service counts and duration ms.",
-      "signature": "({ time?, traceId?, service?, duration?, status?, ... }?)",
+      "signature": "({ time?, on?, traceId?, service?, duration?, status?, ... }?)",
       "example": "spans.pipe(otel.traceSummary())"
     },
     "otel.serviceDependencies": {
-      "summary": "Build caller-to-callee service call graph via parent span self-join with error_rate and latency quantiles.",
-      "signature": "(spans, { includeSelfCalls?, quantiles?, approx?, ... }?)",
-      "example": "otel.serviceDependencies(spans, { quantiles: [0.95] })"
+      "summary": "Build caller-to-callee service call graph via parent span self-join with error_rate and latency quantiles (direct or curried .pipe()).",
+      "signature": "(spans, opts?) | ({ includeSelfCalls?, quantiles?, approx?, ... }?) => FrameFn",
+      "example": "spans.pipe(otel.serviceDependencies({ quantiles: [0.95] }))"
     },
     "otel.logSummary": {
       "summary": "Time-bucketed OpenTelemetry log severity counts (warn/error/fatal) per service.",
@@ -543,27 +543,27 @@
     },
     "analytics.eventRoles": {
       "summary": "Semantic role overlay for event tables (eventTime, entityKeys, dimensions, measures).",
-      "signature": "({ time?, entity?, event?, channel?, variant?, dimensions?, measure?, measures?, ... }?)",
-      "example": "events.withRoles(analytics.eventRoles({ time: \"ts\", entity: \"uid\", event: \"ev\" }))"
+      "signature": "({ time?, on?, entity?, event?, channel?, variant?, dimensions?, measure?, measures?, ... }?)",
+      "example": "events.withRoles(analytics.eventRoles({ on: \"ts\", entity: \"uid\", event: \"ev\" }))"
     },
     "analytics.funnel": {
       "summary": "Multi-step conversion funnel via ClickHouse windowFunnel with rates and drop-off.",
-      "signature": "({ steps, window, entity?, time?, event?, by?, mode? })",
+      "signature": "({ steps, window, entity?, time?, on?, event?, by?, mode? })",
       "example": "events.pipe(analytics.funnel({ steps: [\"visit\", \"signup\", \"pay\"], window: \"7d\" }))"
     },
     "analytics.retention": {
       "summary": "N-period cohort retention matrix (fixed, week-aligned, or calendar 1mo/1q/1y buckets) with unique entity counts and guarded rates.",
-      "signature": "({ periods, every?, weekStart?, tz?, entity?, time?, event?, startEvent?, returnEvent?, by? })",
+      "signature": "({ periods, every?, weekStart?, tz?, entity?, time?, on?, event?, startEvent?, returnEvent?, by? })",
       "example": "events.pipe(analytics.retention({ every: \"1w\", periods: 4, startEvent: \"signup\" }))"
     },
     "analytics.sessionize": {
       "summary": "Causal inactivity-gap sessionization via shift() and cum() with optional summaries.",
-      "signature": "({ gap?, entity?, time?, sessionIdCol?, sessionNumCol?, summarize?, by? }?)",
+      "signature": "({ gap?, entity?, time?, on?, sessionIdCol?, sessionNumCol?, summarize?, by? }?)",
       "example": "events.pipe(analytics.sessionize({ gap: \"30m\", summarize: true }))"
     },
     "analytics.dauMau": {
       "summary": "Daily, trailing 7-day (WAU), and 30-day (MAU) active users and stickiness ratios.",
-      "signature": "({ entity?, time?, by?, approx?, tz? }?)",
+      "signature": "({ entity?, time?, on?, by?, approx?, tz? }?)",
       "example": "events.pipe(analytics.dauMau({ by: \"platform\" }))"
     },
     "analytics.attribution": {
@@ -578,7 +578,7 @@
     },
     "genai.genaiRoles": {
       "summary": "Semantic role preset for OTel GenAI/LLM span tables (eventTime, entityKeys, dimensions, tokens, cost, TTFT/TPS/eval).",
-      "signature": "({ time?, traceId?, spanId?, entity?, model?, inputTokens?, outputTokens?, cost?, currency?, ttft?, tps?, evalScore?, ... }?)",
+      "signature": "({ time?, on?, traceId?, spanId?, entity?, model?, inputTokens?, outputTokens?, cost?, currency?, ttft?, tps?, evalScore?, ... }?)",
       "example": "spans.withRoles(genai.genaiRoles({ model: \"model\", inputTokens: \"in_tok\", cost: \"usd\", currency: \"USD\" }))"
     },
     "genai.withGenAiAttrs": {
@@ -592,9 +592,9 @@
       "example": "spans.pipe(genai.tokenUsage({ every: \"1h\" }))"
     },
     "genai.costAttribution": {
-      "summary": "Causal backward asofJoin linking LLM spans to versioned pricing (subset or Anthropic disjoint cache semantics, cache writes) for cost and savings.",
-      "signature": "(spans, pricing, { model?, time?, effectiveAt?, cacheSemantics?, cacheWriteTokens?, cacheWritePer1m?, currency?, summarize?, by?, ... }?)",
-      "example": "genai.costAttribution(spans, pricing, { cacheSemantics: \"disjoint\", currency: \"USD\", summarize: true })"
+      "summary": "Causal backward asofJoin linking LLM spans to versioned pricing (direct or curried .pipe(); subset or Anthropic disjoint cache semantics, cache writes) for cost and savings.",
+      "signature": "(spans, pricing, opts?) | (pricing, { model?, time?, on?, effectiveAt?, cacheSemantics?, cacheWriteTokens?, cacheWritePer1m?, currency?, summarize?, by?, ... }?) => FrameFn",
+      "example": "spans.pipe(genai.costAttribution(pricing, { cacheSemantics: \"disjoint\", currency: \"USD\", summarize: true }))"
     },
     "genai.latencyMetrics": {
       "summary": "Compute LLM duration quantiles, optional TTFT quantiles (exact or approx), and zero-guarded tokens_per_sec throughput.",
@@ -608,7 +608,7 @@
     },
     "genai.agentTraceTree": {
       "summary": "Roll up multi-step agent/tool-call spans per TraceId into span/LLM/tool counts, max_depth, root_operation, tokens, and duration.",
-      "signature": "({ traceId?, spanId?, parentSpanId?, time?, duration?, operation?, depth?, llmOperations?, toolOperations?, ... }?)",
+      "signature": "({ traceId?, spanId?, parentSpanId?, time?, on?, duration?, operation?, depth?, llmOperations?, toolOperations?, ... }?)",
       "example": "spans.pipe(genai.agentTraceTree())"
     },
     "ops.queryLogSummary": {

@@ -266,13 +266,11 @@ export const withBsGreeks: <
             [sLogSK]: safeS.div(safeK).ln(),
           };
         })
-        .untyped()
         .assign((r) => {
           const sig = r[sSig]!.cast(t.Float64) as unknown as QfFloatExpr;
           const st = r[sSqrtT]!.cast(t.Float64) as unknown as QfFloatExpr;
           return { [sVolSqrtT]: sig.mul(st) };
         })
-        .untyped()
         .assign((r) => {
           const rate = r[sR]!.cast(t.Float64) as unknown as QfFloatExpr;
           const q = r[sQ]!.cast(t.Float64) as unknown as QfFloatExpr;
@@ -282,13 +280,11 @@ export const withBsGreeks: <
           const vst = r[sVolSqrtT]!.cast(t.Float64) as unknown as QfFloatExpr;
           return { [sD1]: lsk.add(rate.sub(q).add(sig.mul(sig).mul(0.5)).mul(T)).div(vst) };
         })
-        .untyped()
         .assign((r) => {
           const d1 = r[sD1]!.cast(t.Float64) as unknown as QfFloatExpr;
           const vst = r[sVolSqrtT]!.cast(t.Float64) as unknown as QfFloatExpr;
           return { [sD2]: d1.sub(vst) };
         })
-        .untyped()
         .assign((r) => {
           const d1 = r[sD1]!.cast(t.Float64) as unknown as QfFloatExpr;
           const d2 = r[sD2]!.cast(t.Float64) as unknown as QfFloatExpr;
@@ -298,7 +294,6 @@ export const withBsGreeks: <
             [sNd2]: normCdf(d2),
           };
         })
-        .untyped()
         .assign((r) => {
           const rec = r as unknown as Readonly<Record<string, unknown>>;
           const ok = r[sValid]!.cast(t.Float64).gt(0.5);
@@ -356,7 +351,6 @@ export const withBsGreeks: <
             [outCharm]: guard(desk ? (charmRaw.div(365) as unknown as QfFloatExpr) : charmRaw),
           };
         })
-        .untyped()
         .assign((r) => {
           const ok = r[sValid]!.cast(t.Float64).gt(0.5);
           const S = r[sS]!.cast(t.Float64) as unknown as QfFloatExpr;
@@ -375,26 +369,7 @@ export const withBsGreeks: <
             [outSpeed]: when([[ok, speed]], null),
           };
         })
-        .untyped()
-        .drop(
-          sValid as never,
-          sS as never,
-          sK as never,
-          sR as never,
-          sQ as never,
-          sSig as never,
-          sT as never,
-          sSqrtT as never,
-          sDiscR as never,
-          sDiscQ as never,
-          sLogSK as never,
-          sVolSqrtT as never,
-          sD1 as never,
-          sD2 as never,
-          sPdfD1 as never,
-          sNd1 as never,
-          sNd2 as never,
-        )
+        .drop(sValid, sS, sK, sR, sQ, sSig, sT, sSqrtT, sDiscR, sDiscQ, sLogSK, sVolSqrtT, sD1, sD2, sPdfD1, sNd1, sNd2)
         .typed<WithBsGreeksSchema<S, Prefix>>();
     }) as FrameFn<S, WithBsGreeksSchema<S, Prefix>>;
   },

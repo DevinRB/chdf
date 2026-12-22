@@ -108,6 +108,53 @@ export function nonInferredEntityKeys(frame: AnyFrame): readonly string[] | unde
   return undefined;
 }
 
+/** True when `v` looks like a chdf `Frame` or `LocalFrame` (duck-typed without importing `Fr`). */
+export function isFrameLike(v: unknown): v is AnyFrame {
+  return Boolean(
+    v &&
+      typeof v === "object" &&
+      typeof (v as { untyped?: unknown }).untyped === "function" &&
+      typeof (v as { assign?: unknown }).assign === "function",
+  );
+}
+
+/** True when `v` is a plain JS options record (cross-realm safe, matching `src/takes.ts`). */
+export function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  if (!v || typeof v !== "object") return false;
+  const proto: unknown = Object.getPrototypeOf(v);
+  return proto === null || Object.getPrototypeOf(proto) === null;
+}
+
+/** Resolve unified `on` time-column alias alongside a legacy option name (`time`, `asOf`, `date`, `createTimeCol`), rejecting both together. */
+export function resolveTimeAlias(
+  on: string | undefined,
+  legacy: string | undefined,
+  caller: string,
+  legacyName: string,
+): string | undefined {
+  if (on !== undefined && legacy !== undefined) {
+    fail("E-TYPE", `${caller}() accepts at most one of \`on\` or \`${legacyName}\`.`);
+  }
+  return on ?? legacy;
+}
+
+/** Resolve grouping/partition `by` keys: explicit `by` (preserving explicit `[]` as ungrouped) -> non-inferred `entityKeys` role -> `[]`, excluding `exclude`. */
+export function resolveByRole(
+  frame: AnyFrame,
+  explicitBy: string | readonly string[] | undefined,
+  exclude?: readonly string[],
+): readonly string[] {
+  const raw = explicitBy !== undefined ? byListOf(explicitBy) : (nonInferredEntityKeys(frame) ?? []);
+  if (!exclude || exclude.length === 0) return raw;
+  const skip = new Set(exclude);
+  return raw.filter((c) => !skip.has(c));
+}
+
+/** Build window/shift `by` scope: omit `by` when `explicitBy === undefined` (so core inherits `entityKeys`), else pass `{ by }` (preserving explicit `by: []` as ungrouped). */
+export function byScopeOf(explicitBy: string | readonly string[] | undefined): { readonly by?: readonly string[] } {
+  return explicitBy === undefined ? {} : { by: byListOf(explicitBy) };
+}
+
 /** Resolve timestamp column: explicit option -> non-inferred `eventTime` role (or inferred if `fallback` absent) -> `fallback`. */
 export function resolveTimeCol(frame: AnyFrame, explicit: string | undefined, fallback: string): string {
   if (explicit !== undefined) return ident(explicit);
@@ -145,10 +192,10 @@ export function dedupeCols(items: readonly string[]): readonly string[] {
   return out;
 }
 
-/** Invoke `.sortBy(...specs)` and `.untyped()` on dynamic pack frames. */
+/** Invoke `.sortBy(...specs)` on dynamic pack frames. */
 export function sortBySpecs<S extends Schema>(frame: Frame<S>, specs: readonly unknown[]): Frame<S> {
   if (specs.length === 0) return frame;
-  return (frame as unknown as { sortBy(...s: unknown[]): { untyped(): Frame<S> } }).sortBy(...specs).untyped();
+  return (frame as unknown as { sortBy(...s: unknown[]): Frame<S> }).sortBy(...specs);
 }
 
 /** Validate a `string | readonly string[]` column option through `ident()`, returning `[]` on `undefined`. */

@@ -563,8 +563,16 @@ test("§5.6, L1 [fixture]: packs/genai enforces strict takes() allowlists, frame
     assert.throws(fn, (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE");
   }
 
-  // Non-Frame inputs rejected with E-TYPE (zero raw TypeErrors)
-  const frameFns = [withGenAiAttrs(), tokenUsage(), latencyMetrics(), evalSummary(), agentTraceTree()];
+  // Non-Frame inputs rejected with E-TYPE (zero raw TypeErrors, decision 0190)
+  const frameFns = [
+    withGenAiAttrs(),
+    tokenUsage(),
+    costAttribution(pricingFrame()),
+    costAttribution(pricingFrame(), {}),
+    latencyMetrics(),
+    evalSummary(),
+    agentTraceTree(),
+  ];
   for (const fn of frameFns) {
     for (const bad of badValues) {
       assert.throws(
@@ -578,8 +586,14 @@ test("§5.6, L1 [fixture]: packs/genai enforces strict takes() allowlists, frame
       () => costAttribution(bad as never, pricingFrame()),
       (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE",
     );
+    if (bad !== undefined && !(typeof bad === "object" && bad !== null && !Array.isArray(bad))) {
+      assert.throws(
+        () => costAttribution(llmFrame(), bad as never),
+        (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE",
+      );
+    }
     assert.throws(
-      () => costAttribution(llmFrame(), bad as never),
+      () => costAttribution(llmFrame(), bad as never, {}),
       (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE",
     );
   }
@@ -1190,6 +1204,64 @@ test("§5.6, L9, L11, L12 [fixture]: #537 agentTraceTree picks earliest root spa
   } finally {
     await conn.disconnect();
     db.exec(`DROP TABLE IF EXISTS ${DB}.genai_multi_root`);
+  }
+});
+
+test("§5.6, L9, L11, L12 [fixture]: (decision 0190, #573) genai curried costAttribution and uniform on alias across ClickHouse and LocalFrame", async () => {
+  // 1. Curried costAttribution(pricing, opts?) matches direct costAttribution(spans, pricing, opts?)
+  const spans = llmFrame();
+  const pricing = pricingFrame();
+  const opts = { currency: "USD", summarize: true, by: ["model"] } as const;
+  const direct = costAttribution(spans, pricing, opts);
+  const piped = spans.pipe(costAttribution(pricing, opts));
+  const savedFn = costAttribution(pricing, opts);
+  assert.equal(planHash(piped.toIR()), planHash(direct.toIR()));
+  assert.equal(planHash(spans.pipe(savedFn).toIR()), planHash(direct.toIR()));
+  assert.deepEqual(db.run(piped), db.run(direct));
+  assert.equal(planHash(spans.pipe(costAttribution(pricing)).toIR()), planHash(costAttribution(spans, pricing).toIR()));
+
+  // Eager option validation on curried costAttribution
+  assert.throws(
+    () => costAttribution(pricing, { bogusOpt: true } as never),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+
+  // LocalFrame parity for curried costAttribution
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const [sData, pData] = await Promise.all([conn.attach(spans).collect(), conn.attach(pricing).collect()]);
+    const locPiped = toLocal(sData).pipe(costAttribution(toLocal(pData) as never, opts)).collect();
+    assertGenaiParity(await conn.attach(direct).collect(), locPiped as unknown as Table, "genai.costAttribution(curried)");
+  } finally {
+    await conn.disconnect();
+  }
+
+  // 2. Uniform `on` alias matches `time` and rejects simultaneous `on` + `time`
+  assert.deepEqual(genaiRoles({ on: "ts" }), genaiRoles({ time: "ts" }));
+  assert.equal(
+    planHash(spans.pipe(tokenUsage({ on: "Timestamp", every: "1h" })).toIR()),
+    planHash(spans.pipe(tokenUsage({ time: "Timestamp", every: "1h" })).toIR()),
+  );
+  assert.equal(
+    planHash(spans.pipe(costAttribution(pricing, { on: "Timestamp" })).toIR()),
+    planHash(spans.pipe(costAttribution(pricing, { time: "Timestamp" })).toIR()),
+  );
+  assert.equal(
+    planHash(spans.pipe(latencyMetrics({ on: "Timestamp", every: "1h" })).toIR()),
+    planHash(spans.pipe(latencyMetrics({ time: "Timestamp", every: "1h" })).toIR()),
+  );
+  assert.equal(
+    planHash(spans.pipe(agentTraceTree({ on: "Timestamp" })).toIR()),
+    planHash(spans.pipe(agentTraceTree({ time: "Timestamp" })).toIR()),
+  );
+  for (const call of [
+    () => genaiRoles({ on: "Timestamp", time: "Timestamp" } as never),
+    () => tokenUsage({ on: "Timestamp", time: "Timestamp" } as never),
+    () => costAttribution(pricing, { on: "Timestamp", time: "Timestamp" } as never),
+    () => latencyMetrics({ on: "Timestamp", time: "Timestamp" } as never),
+    () => agentTraceTree({ on: "Timestamp", time: "Timestamp" } as never),
+  ]) {
+    assert.throws(call, (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
   }
 });
 

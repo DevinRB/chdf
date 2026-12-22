@@ -1731,6 +1731,110 @@ test("§5.6, L12 [fixture]: #537 futures transforms tag derived levels, basis, z
   assert.throws(() => cot.agg((r) => ({ bad: r.net_position.sum() })), /E-ROLE/);
 });
 
+test("§5.6, L9, L11, L12 [fixture]: (decision 0190, #573) futures role defaults (entityKeys/eventTime/by:[]), on alias, and cheapestToDeliver qualify() parity", async () => {
+  db.exec(`DROP TABLE IF EXISTS ${DB}.fut573_bars`);
+  db.exec(`DROP TABLE IF EXISTS ${DB}.fut573_ctd`);
+  db.exec(`CREATE TABLE ${DB}.fut573_bars (root String, dt Date, contract String, close Float64, prev_close Nullable(Float64)) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.fut573_bars VALUES
+    ('CL', '2025-01-13', 'CLG5', 76.5, NULL), ('CL', '2025-01-14', 'CLG5', 77.8, NULL), ('CL', '2025-01-15', 'CLH5', 77.2, 78.0),
+    ('ZN', '2025-01-13', 'ZNH5', 108.5, NULL), ('ZN', '2025-01-14', 'ZNH5', 108.8, NULL), ('ZN', '2025-01-15', 'ZNM5', 108.4, 109.0)`);
+  db.exec(`CREATE TABLE ${DB}.fut573_ctd (contract String, dt Date, bond_id String, clean Float64, fut Float64, cf Float64, days UInt16, repo Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.fut573_ctd VALUES
+    ('TYH6', '2026-06-01', 'B1', 99.50, 93.25, 1.0382, 30, 0.04),
+    ('TYH6', '2026-06-01', 'B2', 143.50, 93.25, 1.5188, 30, 0.04),
+    ('TYH6', '2026-06-02', 'B1', 99.60, 93.30, 1.0382, 29, 0.04),
+    ('TYH6', '2026-06-02', 'B2', 143.40, 93.30, 1.5188, 29, 0.04)`);
+
+  try {
+    const barsTbl = tableRef(DB, "fut573_bars", {
+      root: t.String,
+      dt: t.Date,
+      contract: t.String,
+      close: t.Float64,
+      prev_close: t.Nullable(t.Float64),
+    }).withRoles({ entityKeys: ["root"], eventTime: "dt", uniqueOrder: true });
+
+    // 1. continuousReturns & panamaAdjust inherit entityKeys + eventTime, respect by: [], and reject on + orderBy
+    const crRole = barsTbl.pipe(continuousReturns({ close: "close", contract: "contract", prevContractClose: "prev_close" })).sortBy("root", "dt");
+    const crExp = barsTbl.pipe(continuousReturns({ close: "close", contract: "contract", prevContractClose: "prev_close", by: "root", on: "dt" })).sortBy("root", "dt");
+    assert.deepEqual(db.run(crRole), db.run(crExp));
+    assert.equal(crRole.checkCausal().ok, true);
+
+    const panRole = barsTbl.pipe(panamaAdjust({ close: "close", contract: "contract", prevContractClose: "prev_close" })).sortBy("root", "dt");
+    const panExp = barsTbl.pipe(panamaAdjust({ close: "close", contract: "contract", prevContractClose: "prev_close", by: "root", on: "dt" })).sortBy("root", "dt");
+    assert.deepEqual(db.run(panRole), db.run(panExp));
+
+    // Reject simultaneous `on` + `orderBy`
+    assert.throws(
+      () => barsTbl.pipe(continuousReturns({ close: "close", contract: "contract", on: "dt", orderBy: "dt" } as never)),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+    );
+    assert.throws(
+      () => barsTbl.pipe(panamaAdjust({ close: "close", contract: "contract", prevContractClose: "prev_close", on: "dt", orderBy: "dt" } as never)),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+    );
+
+    // 2. cheapestToDeliver: `on` alias, `eventTime` role default, qualify(rowNumber), causality, and LocalFrame parity
+    const ctdTbl = tableRef(DB, "fut573_ctd", {
+      contract: t.String,
+      dt: t.Date,
+      bond_id: t.String,
+      clean: t.Float64,
+      fut: t.Float64,
+      cf: t.Float64,
+      days: t.UInt16,
+      repo: t.Float64,
+    }).withRoles({ eventTime: "dt" });
+    const baseOpts = {
+      contract: "contract",
+      bondId: "bond_id",
+      cleanPrice: "clean",
+      futuresPrice: "fut",
+      conversionFactor: "cf",
+      daysToDelivery: "days",
+      repoRate: "repo",
+      criterion: "min_net_basis",
+    } as const;
+    const ctdRole = ctdTbl.pipe(cheapestToDeliver(baseOpts)).sortBy("contract", "dt");
+    const ctdOn = ctdTbl.pipe(cheapestToDeliver({ ...baseOpts, on: "dt" })).sortBy("contract", "dt");
+    const ctdDate = ctdTbl.pipe(cheapestToDeliver({ ...baseOpts, date: "dt" })).sortBy("contract", "dt");
+    assert.equal(planHash(ctdRole.toIR()), planHash(ctdDate.toIR()));
+    assert.equal(planHash(ctdOn.toIR()), planHash(ctdDate.toIR()));
+    assert.equal(planHash(loadPlan(canonicalize(ctdRole.toIR()), { mode: "safe" })), planHash(ctdRole.toIR()));
+    assert.equal(ctdRole.checkCausal().ok, true);
+    const ctdRows = db.run(ctdRole);
+    assert.equal(ctdRows.length, 2);
+    assert.equal(ctdRows[0]!.bond_id, "B2");
+    assert.equal(ctdRows[1]!.bond_id, "B2");
+
+    assert.throws(
+      () => ctdTbl.pipe(cheapestToDeliver({ ...baseOpts, on: "dt", date: "dt" } as never)),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+    );
+
+    // LocalFrame parity for panamaAdjust + cheapestToDeliver
+    const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+    try {
+      const [bData, cData] = await Promise.all([conn.attach(barsTbl).collect(), conn.attach(ctdTbl).collect()]);
+      assertFutParity(
+        await conn.attach(panExp).collect(),
+        toLocal(bData).pipe(panamaAdjust({ close: "close", contract: "contract", prevContractClose: "prev_close", by: "root", on: "dt" })).sortBy("root", "dt").collect() as unknown as Table,
+        "futures.panamaAdjust(on)",
+      );
+      assertFutParity(
+        await conn.attach(ctdOn).collect(),
+        toLocal(cData).pipe(cheapestToDeliver({ ...baseOpts, on: "dt" })).sortBy("contract", "dt").collect() as unknown as Table,
+        "futures.cheapestToDeliver(qualify+on)",
+      );
+    } finally {
+      await conn.disconnect();
+    }
+  } finally {
+    db.exec(`DROP TABLE IF EXISTS ${DB}.fut573_bars`);
+    db.exec(`DROP TABLE IF EXISTS ${DB}.fut573_ctd`);
+  }
+});
+
 
 
 

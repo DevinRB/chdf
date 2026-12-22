@@ -354,15 +354,18 @@ test("§5.6, L1 [fixture]: packs/otel rejects unknown/null options (#413), non-F
     expectErr(call, "E-TYPE");
   }
 
-  // 2. Direct Frame-taking exports reject non-Frame args with E-TYPE (#412)
+  // 2. Direct Frame-taking exports reject non-Frame args with E-TYPE (#412, decision 0190)
   const badFrames: unknown[] = [undefined, null, 123, "traces", {}, []];
   for (const bad of badFrames) {
-    expectErr(() => serviceDependencies(bad as never), "E-TYPE", /Frame/);
+    if (bad !== undefined && !(typeof bad === "object" && bad !== null && !Array.isArray(bad))) {
+      expectErr(() => serviceDependencies(bad as never), "E-TYPE", /Frame/);
+    }
+    expectErr(() => serviceDependencies(bad as never, {}), "E-TYPE", /Frame/);
     expectErr(() => correlateLogs(bad as never, logs), "E-TYPE", /Frame/);
     expectErr(() => correlateLogs(traces, bad as never), "E-TYPE", /Frame/);
   }
 
-  // 3. All 8 returned FrameFn closures reject non-Frame args with E-TYPE (#412)
+  // 3. All 9 returned FrameFn closures (including curried serviceDependencies()) reject non-Frame args with E-TYPE (#412, decision 0190)
   const frameFns = [
     withDurationMs(),
     rootSpans(),
@@ -371,6 +374,8 @@ test("§5.6, L1 [fixture]: packs/otel rejects unknown/null options (#413), non-F
     redMetrics({ every: "1m" }),
     sloSummary({ objective: 0.99 }),
     traceSummary(),
+    serviceDependencies(),
+    serviceDependencies({}),
     logSummary({ every: "1m" }),
   ];
   for (const fn of frameFns) {
@@ -639,6 +644,77 @@ test("§5.6, L9, L11 [fixture]: #537 otel.traceSummary deterministically selects
   assert.equal(locRows[0]!["root_span_name"], "POST /entry");
   assert.equal(locRows[1]!["root_service"], "z-first", "earliest span wins when trace has no root span");
   assert.equal(locRows[1]!["root_span_name"], "rpc.call");
+});
+
+test("§5.6, L9, L11, L12 [fixture]: (decision 0190, #573) otel curried serviceDependencies, uniform on alias, and slowSpans qualify parity", () => {
+  // 1. Curried serviceDependencies(opts?) matches direct serviceDependencies(traces, opts?) on ClickHouse and LocalFrame
+  const direct = serviceDependencies(traces);
+  const piped = traces.pipe(serviceDependencies());
+  assert.equal(planHash(piped.toIR()), planHash(direct.toIR()));
+  const savedFn = serviceDependencies({ quantiles: [0.5, 0.99] });
+  const pipedOpts = traces.pipe(savedFn);
+  assert.equal(planHash(pipedOpts.toIR()), planHash(serviceDependencies(traces, { quantiles: [0.5, 0.99] }).toIR()));
+  assert.deepEqual(db.run(piped), db.run(direct));
+  assert.deepEqual(db.run(pipedOpts), db.run(serviceDependencies(traces, { quantiles: [0.5, 0.99] })));
+
+  // Eager unknown-option validation on curried serviceDependencies
+  assert.throws(
+    () => serviceDependencies({ unknownOpt: true } as never),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+
+  // LocalFrame parity for curried serviceDependencies
+  const localSpans = toLocal(
+    fromRows([
+      { Timestamp: new Date("2026-10-05T10:00:00Z"), TraceId: "t1", SpanId: "s1", ParentSpanId: "", ServiceName: "gateway", SpanName: "GET /", Duration: 80_000_000n, StatusCode: "STATUS_CODE_OK" },
+      { Timestamp: new Date("2026-10-05T10:00:00.010Z"), TraceId: "t1", SpanId: "s2", ParentSpanId: "s1", ServiceName: "payments", SpanName: "POST /pay", Duration: 40_000_000n, StatusCode: "STATUS_CODE_OK" },
+      { Timestamp: new Date("2026-10-05T10:00:01Z"), TraceId: "t2", SpanId: "s3", ParentSpanId: "", ServiceName: "gateway", SpanName: "GET /", Duration: 120_000_000n, StatusCode: "STATUS_CODE_ERROR" },
+      { Timestamp: new Date("2026-10-05T10:00:01.010Z"), TraceId: "t2", SpanId: "s4", ParentSpanId: "s3", ServiceName: "payments", SpanName: "POST /pay", Duration: 90_000_000n, StatusCode: "STATUS_CODE_ERROR" },
+    ]),
+  );
+  const locPiped = [...localSpans.pipe(serviceDependencies()).collect()] as readonly Record<string, unknown>[];
+  assert.equal(locPiped.length, 1);
+  assert.equal(locPiped[0]!["caller"], "gateway");
+  assert.equal(locPiped[0]!["callee"], "payments");
+  assert.equal(Number(locPiped[0]!["calls"]), 2);
+  assert.equal(Number(locPiped[0]!["errors"]), 1);
+
+  // 2. Uniform `on` time-column alias matches `time` and rejects simultaneous `on` + `time`
+  assert.deepEqual(traceRoles({ on: "ts" }), traceRoles({ time: "ts" }));
+  assert.deepEqual(logRoles({ on: "ts" }), logRoles({ time: "ts" }));
+  assert.equal(
+    planHash(traces.pipe(redMetrics({ on: "Timestamp", every: "1m", by: ["ServiceName"] })).toIR()),
+    planHash(traces.pipe(redMetrics({ time: "Timestamp", every: "1m", by: ["ServiceName"] })).toIR()),
+  );
+  assert.equal(
+    planHash(traces.pipe(traceSummary({ on: "Timestamp" })).toIR()),
+    planHash(traces.pipe(traceSummary({ time: "Timestamp" })).toIR()),
+  );
+  assert.equal(
+    planHash(logs.pipe(logSummary({ on: "Timestamp", every: "1m" })).toIR()),
+    planHash(logs.pipe(logSummary({ time: "Timestamp", every: "1m" })).toIR()),
+  );
+  for (const call of [
+    () => traceRoles({ on: "Timestamp", time: "Timestamp" } as never),
+    () => logRoles({ on: "Timestamp", time: "Timestamp" } as never),
+    () => redMetrics({ on: "Timestamp", time: "Timestamp" } as never),
+    () => traceSummary({ on: "Timestamp", time: "Timestamp" } as never),
+    () => logSummary({ on: "Timestamp", time: "Timestamp" } as never),
+  ]) {
+    assert.throws(call, (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  }
+
+  // 3. slowSpans per-service limit lowers via qualify(rowNumber) cleanly on ClickHouse and LocalFrame
+  const qSlow = traces.withRoles(traceRoles()).pipe(slowSpans({ thresholdMs: 1, perService: 1 })).sortBy("ServiceName");
+  assert.equal(planHash(loadPlan(canonicalize(qSlow.toIR()), { mode: "safe" })), planHash(qSlow.toIR()));
+  const slowRows = db.run(qSlow);
+  assert.ok(slowRows.length >= 1);
+  const locSlow = [...localSpans.pipe(slowSpans({ thresholdMs: 1, perService: 1 })).sortBy("ServiceName").collect()] as readonly Record<string, unknown>[];
+  assert.equal(locSlow.length, 2);
+  assert.equal(locSlow[0]!["ServiceName"], "gateway");
+  assert.equal(Number(locSlow[0]!["duration_ms"]), 120);
+  assert.equal(locSlow[1]!["ServiceName"], "payments");
+  assert.equal(Number(locSlow[1]!["duration_ms"]), 90);
 });
 
 

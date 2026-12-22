@@ -839,8 +839,8 @@ export interface VolTargetWeightsOptions<
   readonly price?: K;
   /** Periodic return column used directly for trailing volatility without synthetic price indices (mutually exclusive with `price`). */
   readonly returns?: K;
-  /** Asset / entity partition column(s) for trailing volatility. */
-  readonly by: (keyof S & string) | readonly (keyof S & string)[];
+  /** Asset / entity partition column(s) for trailing volatility (defaults to annotated `entityKeys` role when omitted). */
+  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
   /** Time column for temporal windowing and cross-sectional date partitioning. */
   readonly on?: TemporalKey<S>;
   /** Order column / specification (when `on` is omitted, its leading column name partitions cross-sectional dates). */
@@ -1298,6 +1298,8 @@ export interface PeriodReturnsOptions<
   PeriodCol extends string = "period_end",
   As extends string = "period_return",
 > {
+  /** Temporal column name (alias for `time`, default annotated `eventTime` or `"date"`). */
+  readonly on?: TemporalKey<S>;
   /** Temporal column name (default annotated `eventTime` or `"date"`). */
   readonly time?: TemporalKey<S>;
   /** Price / NAV column name for end-of-period NAV returns (mutually exclusive with `returns`). */

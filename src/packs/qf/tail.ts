@@ -1,3 +1,4 @@
+import type * as C from "../../../spec/contracts.ts";
 import type {
   Agg,
   AnyFrame,
@@ -37,9 +38,19 @@ import type {
 } from "./types.ts";
 import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
-import { takes } from "../../takes.ts";
+import { given, takes } from "../../takes.ts";
 import { requireCol, requireColOrConst, requireFrame, requirePrefix } from "../_cols.ts";
-import { additiveRole, asFloatExpr, byListOf, nonAdditiveRole, safeRoles, withOptionalRoles } from "../_shared.ts";
+import {
+  additiveRole,
+  asFloatExpr,
+  byListOf,
+  isFrameLike,
+  isPlainRecord,
+  nonAdditiveRole,
+  resolveByRole,
+  safeRoles,
+  withOptionalRoles,
+} from "../_shared.ts";
 import { normCdf, normPdf } from "./bs.ts";
 import { aggGuard, asc, count, lit, orderTimeCol, t, when } from "./helpers.ts";
 
@@ -79,9 +90,9 @@ export const varHistorical: (opts: VarHistoricalOptions) => Agg<TFloat, true> = 
 
 /**
  * Historical Expected Shortfall / Conditional Value-at-Risk (`CVaR`) `FrameFn`:
- * computes empirical VaR threshold `quantile(1 - confidence)` per group (or globally when `by` is omitted) via a
- * single-scan window pass, then aggregates `<prefix>var`, `<prefix>cvar` (conditional mean of returns `<= threshold`),
- * and `<prefix>tail_obs` in 100% pure ClickHouse SQL (zero nested aggregates, zero CTE rescans).
+ * computes empirical VaR threshold `quantile(1 - confidence)` per group (defaulting `by` from declared `entityKeys`,
+ * or pass `by: []` for ungrouped) via a single-scan window pass, then aggregates `<prefix>var`, `<prefix>cvar`
+ * (conditional mean of returns `<= threshold`), and `<prefix>tail_obs` in 100% pure ClickHouse SQL (zero nested aggregates, zero CTE rescans).
  */
 export const cvar: <
   S extends Schema = DynamicSchema,
@@ -115,7 +126,7 @@ export const cvar: <
     if (opts.approx !== undefined && typeof opts.approx !== "boolean") {
       fail("E-TYPE", `qf.cvar({ approx }) must be a boolean, got ${String(opts.approx)}.`);
     }
-    const byList = opts.by === undefined ? [] : Array.isArray(opts.by) ? opts.by.map(ident) : [ident(opts.by as string)];
+    if (opts.by !== undefined) byListOf(opts.by as string | readonly string[]);
     const prefix = requirePrefix(opts.prefix, "qf.cvar");
     const varOut = ident(`${prefix}var`);
     const cvarOut = ident(`${prefix}cvar`);
@@ -127,14 +138,12 @@ export const cvar: <
     return ((frame: Frame<S>) => {
       requireFrame(frame, "qf.cvar");
       requireCol(frame, retCol, { numeric: true, caller: "qf.cvar", label: "returns" });
+      const byList = resolveByRole(frame, opts.by as string | readonly string[] | undefined);
       for (const c of byList) requireCol(frame, c, { caller: "qf.cvar", label: "by" });
 
-      let staged = frame
-        .untyped()
-        .assign((r) => ({
-          [sRet]: r[retCol]!.cast(t.Float64).nanToNull(),
-        }))
-        .untyped();
+      let staged = frame.untyped().assign((r) => ({
+        [sRet]: r[retCol]!.cast(t.Float64).nanToNull(),
+      }));
 
       const cvarMeasures = Object.freeze([
         Object.freeze([varOut, nonAdditiveRole("Value-at-Risk (VaR) is sub-additive and cannot be summed or averaged across groups.")] as const),
@@ -156,19 +165,17 @@ export const cvar: <
             [tailObsOut]: count().where(inTail),
           };
         };
-        const out = byList.length > 0 ? staged.groupBy(byList as never).agg(aggBuilder) : staged.agg(aggBuilder);
-        return withOptionalRoles(out.untyped(), { measures: cvarMeasures }).typed<CvarSchema<S, By, Prefix>>();
+        const out = staged.groupBy(byList).agg(aggBuilder);
+        return withOptionalRoles(out, { measures: cvarMeasures }).typed<CvarSchema<S, By, Prefix>>();
       }
 
-      staged = staged
-        .assign((r) => {
-          const x = r[sRet]!.cast(t.Float64);
-          const qAgg = opts.approx !== undefined ? x.quantile(p, { approx: opts.approx }) : x.quantile(p);
-          return {
-            [sQ]: byList.length > 0 ? qAgg.over({ by: byList as never }) : qAgg.over(),
-          };
-        })
-        .untyped();
+      staged = staged.assign((r) => {
+        const x = r[sRet]!.cast(t.Float64);
+        const qAgg = opts.approx !== undefined ? x.quantile(p, { approx: opts.approx }) : x.quantile(p);
+        return {
+          [sQ]: byList.length > 0 ? qAgg.over({ by: byList }) : qAgg.over(),
+        };
+      });
 
       const aggBuilder = (r: Readonly<Record<string, any>>) => {
         const x = r[sRet]!.cast(t.Float64);
@@ -182,8 +189,8 @@ export const cvar: <
           [tailObsOut]: count().where(inTail),
         };
       };
-      const out = byList.length > 0 ? staged.groupBy(byList as never).agg(aggBuilder) : staged.agg(aggBuilder);
-      return withOptionalRoles(out.untyped(), { measures: cvarMeasures }).typed<CvarSchema<S, By, Prefix>>();
+      const out = staged.groupBy(byList).agg(aggBuilder);
+      return withOptionalRoles(out, { measures: cvarMeasures }).typed<CvarSchema<S, By, Prefix>>();
     }) as FrameFn<S, CvarSchema<S, By, Prefix>>;
   },
 );
@@ -336,11 +343,9 @@ export const maxDrawdownDuration: <
           [sV]: r[valCol]!.cast(t.Float64).nanToNull(),
           [sIdx]: lit(1, t.Int64).sum().cum(cumOpts as never),
         }))
-        .untyped()
         .assign((r) => ({
           [sPk]: r[sV]!.cast(t.Float64).max().cum(cumOpts as never),
         }))
-        .untyped()
         .assign((r) => {
           const v = r[sV]!.cast(t.Float64);
           const pk = r[sPk]!.cast(t.Float64);
@@ -349,7 +354,6 @@ export const maxDrawdownDuration: <
             [sPkIdx]: when([[v.notNull().and(pk.notNull()).and(v.ge(pk)), idx]], null).max().cum(cumOpts as never),
           };
         })
-        .untyped()
         .assign((r) => {
           const v = r[sV]!.cast(t.Float64);
           const idx = r[sIdx]!.cast(t.Int64);
@@ -358,13 +362,10 @@ export const maxDrawdownDuration: <
             [uwCol]: when([[v.notNull().and(pkIdx.notNull()), idx.sub(pkIdx)]], null),
           };
         })
-        .untyped()
         .assign((r) => ({
           [maxUwCol]: r[uwCol]!.cast(t.Int64).max().cum(cumOpts as never),
         }))
-        .untyped()
-        .drop(sV as never, sIdx as never, sPk as never, sPkIdx as never)
-        .untyped();
+        .drop(sV, sIdx, sPk, sPkIdx);
 
       return withOptionalRoles(out, {
         measures: Object.freeze([
@@ -424,9 +425,7 @@ export const portfolioReturns: <
     const weightCol = ident(opts.weight);
     const assetList = Array.isArray(opts.asset) ? opts.asset.map(ident) : [ident(opts.asset as string)];
     if (assetList.length === 0) fail("E-TYPE", "qf.portfolioReturns({ asset }) requires at least one asset key column.");
-    const byList = opts.by === undefined ? [] : Array.isArray(opts.by) ? opts.by.map(ident) : [ident(opts.by as string)];
-    const timeCol = orderTimeCol(opts.orderBy, opts.on as string | undefined, "qf.portfolioReturns()");
-    const orderSpec = opts.orderBy ?? (opts.on !== undefined ? [asc(ident(opts.on as string))] : [asc(timeCol)]);
+    if (opts.by !== undefined) byListOf(opts.by as string | readonly string[]);
 
     const lagWeights = opts.lagWeights ?? 1;
     if (!Number.isSafeInteger(lagWeights) || lagWeights < 0) {
@@ -483,13 +482,17 @@ export const portfolioReturns: <
     const sCumLog = "__qf_pr_cumlog";
     const sCumWiped = "__qf_pr_cumwiped";
 
-    const panelBy = [...new Set([...byList, ...assetList])];
-    const groupKeys = [...byList, timeCol];
     const sqrtAnn = Math.sqrt(annualize);
     const costFactor = costBps / 10_000;
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "qf.portfolioReturns");
+      const timeCol = orderTimeCol(opts.orderBy, opts.on as string | undefined, "qf.portfolioReturns()", frame);
+      const orderSpec = opts.orderBy ?? (opts.on !== undefined ? [asc(ident(opts.on as string))] : [asc(timeCol)]);
+      const byList = resolveByRole(frame, opts.by as string | readonly string[] | undefined, assetList);
+      const panelBy = [...new Set([...byList, ...assetList])];
+      const groupKeys = [...byList, timeCol];
+
       requireCol(frame, retCol, { numeric: true, caller: "qf.portfolioReturns", label: "returns" });
       requireCol(frame, weightCol, { numeric: true, caller: "qf.portfolioReturns", label: "weight" });
       for (const c of assetList) requireCol(frame, c, { caller: "qf.portfolioReturns", label: "asset" });
@@ -500,7 +503,7 @@ export const portfolioReturns: <
       const curRoles = safeRoles(u);
       const existingEt = curRoles?.roles.eventTime;
       if (existingEt === undefined || (existingEt === timeCol && curRoles?.inferred.includes("eventTime"))) {
-        u = withOptionalRoles(u, { eventTime: timeCol }).untyped();
+        u = withOptionalRoles(u, { eventTime: timeCol });
       }
 
       const panelScope = { by: panelBy, orderBy: orderSpec };
@@ -513,7 +516,6 @@ export const portfolioReturns: <
             [sWExec]: lagWeights > 0 ? w.shift(lagWeights, panelScope as never) : w,
           };
         })
-        .untyped()
         .assign((r) => ({
           [sWPrev]: r[sWExec]!.cast(t.Float64).shift(1, panelScope as never),
           ...(volRows !== undefined
@@ -526,7 +528,6 @@ export const portfolioReturns: <
               }
             : {}),
         }))
-        .untyped()
         .assign((r) => {
           const ret = r[sRet]!.cast(t.Float64);
           const w = r[sWExec]!.cast(t.Float64);
@@ -540,21 +541,20 @@ export const portfolioReturns: <
             null,
           );
           const contrib = when([[w.notNull().and(ret.notNull()), w.mul(ret)]], null);
-          const out: Record<string, unknown> = { [sTurn]: turn, [sContrib]: contrib, [sAbsW]: absW };
+          const out: Record<string, C.RowValue> = { [sTurn]: turn, [sContrib]: contrib, [sAbsW]: absW };
           if (volRows !== undefined) {
             const av = r[sAssetVol]!.cast(t.Float64);
             out[sWVol] = when([[absW.notNull().and(av.notNull()), absW.mul(av)]], null);
             out[sMissVol] = when([[absW.notNull().and(av.isNull()), lit(1, t.Int64)]], lit(0, t.Int64));
           }
-          return out as never;
-        })
-        .untyped();
+          return out;
+        });
 
       const portOrder = [asc(timeCol)];
       const portScope = { ...(byList.length > 0 ? { by: byList } : {}), orderBy: portOrder };
 
-      let port = u
-        .groupBy(groupKeys as never)
+      const port = u
+        .groupBy(groupKeys)
         .agg((r) => ({
           [grossCol]: r[sContrib]!.cast(t.Float64).sumOrNull(),
           [turnCol]: r[sTurn]!.cast(t.Float64).sumOrNull(),
@@ -566,7 +566,6 @@ export const portfolioReturns: <
               }
             : {}),
         }))
-        .untyped()
         .assign((r) => {
           const g = r[grossCol]!.cast(t.Float64);
           const turn = r[turnCol]!.cast(t.Float64);
@@ -576,7 +575,6 @@ export const portfolioReturns: <
             [netCol]: when([[g.notNull().and(cost.notNull()), g.sub(cost)]], null),
           };
         })
-        .untyped()
         .assign((r) => {
           const net = r[netCol]!.cast(t.Float64);
           const onePlus = net.add(1);
@@ -587,7 +585,6 @@ export const portfolioReturns: <
             [sWiped]: when([[net.notNull().and(onePlus.le(0)), lit(1, t.Int64)]], lit(0, t.Int64)),
           };
         })
-        .untyped()
         .assign((r) => ({
           [sCumLog]: r[sLogNet]!.cast(t.Float64).sum().cum(portScope as never),
           [sCumWiped]: r[sWiped]!.cast(t.Int64).sum().cum(portScope as never),
@@ -601,21 +598,19 @@ export const portfolioReturns: <
               }
             : {}),
         }))
-        .untyped()
         .assign((r) => {
           const cl = r[sCumLog]!.cast(t.Float64);
           const cw = r[sCumWiped]!.cast(t.Int64);
           const navExpr = when([[cw.eq(0), cl.exp().mul(baseNav)]], null);
-          const out: Record<string, unknown> = { [navCol]: navExpr };
+          const out: Record<string, C.RowValue> = { [navCol]: navExpr };
           if (volRows !== undefined) {
             const wvs = r[sWVolSum]!.cast(t.Float64);
             const mvs = r[sMissVolSum]!.cast(t.Int64);
             const rv = r[rVolCol]!.cast(t.Float64);
             out[divRatioCol] = when([[mvs.eq(0).and(wvs.notNull()).and(rv.notNull()).and(rv.gt(0)), wvs.div(rv)]], null);
           }
-          return out as never;
-        })
-        .untyped();
+          return out;
+        });
 
       const dropCols = [sLogNet, sWiped, sCumLog, sCumWiped];
       if (volRows !== undefined) dropCols.push(sWVolSum, sMissVolSum);
@@ -642,11 +637,7 @@ export const portfolioReturns: <
       }
 
       return withOptionalRoles(
-        port
-          .drop(...(dropCols as never[]))
-          .untyped()
-          .select(...(selectOrder as [never, ...never[]]))
-          .untyped(),
+        port.drop(...dropCols).select(...selectOrder),
         {
           eventTime: timeCol,
           ...(byList.length > 0 ? { entityKeys: Object.freeze([...byList]) } : {}),
@@ -765,34 +756,31 @@ export const mertonInvert: <
 
       // Keep loop state plain non-null Float64 with zero multiIf/AND short-circuit nodes inside iterations
       // so ClickHouse's New Analyzer never blows up its ActionsDAG across nested subqueries.
-      let cur: Frame<DynamicSchema> = frame
-        .untyped()
-        .assign((r) => {
-          const rec = r as unknown as Readonly<Record<string, unknown>>;
-          const E = colOf(rec, opts.equityValue, "equityValue").fillNull(0) as unknown as QfFloatExpr;
-          const sigE = colOf(rec, opts.equityVol, "equityVol").fillNull(0) as unknown as QfFloatExpr;
-          const D = colOf(rec, opts.debt, "debt").fillNull(0) as unknown as QfFloatExpr;
-          const rate = colOf(rec, opts.rate, "rate").fillNull(0) as unknown as QfFloatExpr;
-          const T = colOf(rec, opts.time, "time").fillNull(0) as unknown as QfFloatExpr;
-          const mu = opts.drift !== undefined ? (colOf(rec, opts.drift, "drift").fillNull(0) as unknown as QfFloatExpr) : rate;
-          const discD = D.mul(rate.mul(T).neg().exp()) as unknown as QfFloatExpr;
-          const v0 = E.add(discD) as unknown as QfFloatExpr;
-          const tgt = sigE.mul(E) as unknown as QfFloatExpr;
-          return {
-            [sE]: E,
-            [sSigE]: sigE,
-            [sD]: D,
-            [sR]: rate,
-            [sMu]: mu,
-            [sT]: T,
-            [sSqrtT]: T.sqrt(),
-            [sDiscD]: discD,
-            [sTarget]: tgt,
-            [sV]: v0,
-            [sSig]: tgt.div(v0),
-          };
-        })
-        .untyped();
+      let cur: Frame<DynamicSchema> = frame.untyped().assign((r) => {
+        const rec = r as unknown as Readonly<Record<string, unknown>>;
+        const E = colOf(rec, opts.equityValue, "equityValue").fillNull(0) as unknown as QfFloatExpr;
+        const sigE = colOf(rec, opts.equityVol, "equityVol").fillNull(0) as unknown as QfFloatExpr;
+        const D = colOf(rec, opts.debt, "debt").fillNull(0) as unknown as QfFloatExpr;
+        const rate = colOf(rec, opts.rate, "rate").fillNull(0) as unknown as QfFloatExpr;
+        const T = colOf(rec, opts.time, "time").fillNull(0) as unknown as QfFloatExpr;
+        const mu = opts.drift !== undefined ? (colOf(rec, opts.drift, "drift").fillNull(0) as unknown as QfFloatExpr) : rate;
+        const discD = D.mul(rate.mul(T).neg().exp()) as unknown as QfFloatExpr;
+        const v0 = E.add(discD) as unknown as QfFloatExpr;
+        const tgt = sigE.mul(E) as unknown as QfFloatExpr;
+        return {
+          [sE]: E,
+          [sSigE]: sigE,
+          [sD]: D,
+          [sR]: rate,
+          [sMu]: mu,
+          [sT]: T,
+          [sSqrtT]: T.sqrt(),
+          [sDiscD]: discD,
+          [sTarget]: tgt,
+          [sV]: v0,
+          [sSig]: tgt.div(v0),
+        };
+      });
 
       for (let iter = 0; iter < iterations; iter++) {
         cur = cur
@@ -807,7 +795,6 @@ export const mertonInvert: <
             const d1 = V.div(D).ln().add(rate.add(sig.mul(sig).mul(0.5)).mul(T)).div(vst) as unknown as QfFloatExpr;
             return { [sD1]: d1, [sD2]: d1.sub(vst) };
           })
-          .untyped()
           .assign((r) => {
             const d1 = r[sD1]!.cast(t.Float64) as unknown as QfFloatExpr;
             const d2 = r[sD2]!.cast(t.Float64) as unknown as QfFloatExpr;
@@ -817,7 +804,6 @@ export const mertonInvert: <
               [sPdf]: normPdf(d1),
             };
           })
-          .untyped()
           .assign((r) => {
             const E = r[sE]!.cast(t.Float64) as unknown as QfFloatExpr;
             const discD = r[sDiscD]!.cast(t.Float64) as unknown as QfFloatExpr;
@@ -838,8 +824,7 @@ export const mertonInvert: <
             const dV = V.mul(nd1.sub(pdf.mul(d2))).mul(f1).sub(V.mul(pdf).mul(st).mul(f2)).div(det) as unknown as QfFloatExpr;
             const dSig = nd1.mul(f2).sub(sig.mul(nd1).add(pdf.div(st)).mul(f1)).div(det) as unknown as QfFloatExpr;
             return { [sV]: V.sub(dV), [sSig]: sig.sub(dSig) };
-          })
-          .untyped();
+          });
       }
 
       const out = cur
@@ -854,13 +839,11 @@ export const mertonInvert: <
           const d1 = V.div(D).ln().add(rate.add(sig.mul(sig).mul(0.5)).mul(T)).div(vst) as unknown as QfFloatExpr;
           return { [sD1]: d1, [sD2]: d1.sub(vst) };
         })
-        .untyped()
         .assign((r) => {
           const d1 = r[sD1]!.cast(t.Float64) as unknown as QfFloatExpr;
           const d2 = r[sD2]!.cast(t.Float64) as unknown as QfFloatExpr;
           return { [sNd1]: normCdf(d1), [sNd2]: normCdf(d2) };
         })
-        .untyped()
         .assign((r) => {
           const rec = r as unknown as Readonly<Record<string, unknown>>;
           const E = r[sE]!.cast(t.Float64) as unknown as QfFloatExpr;
@@ -900,7 +883,6 @@ export const mertonInvert: <
             [outConv]: convSum.eq(13).fillNull(false),
           };
         })
-        .untyped()
         .assign((r) => {
           const D = r[sD]!.cast(t.Float64) as unknown as QfFloatExpr;
           const mu = r[sMu]!.cast(t.Float64) as unknown as QfFloatExpr;
@@ -919,27 +901,7 @@ export const mertonInvert: <
             [outPd]: when([[emitFlag, rnPd]], null),
           };
         })
-        .untyped()
-        .drop(
-          sValid as never,
-          sE as never,
-          sSigE as never,
-          sD as never,
-          sR as never,
-          sMu as never,
-          sT as never,
-          sSqrtT as never,
-          sDiscD as never,
-          sTarget as never,
-          sV as never,
-          sSig as never,
-          sD1 as never,
-          sD2 as never,
-          sNd1 as never,
-          sNd2 as never,
-          sPdf as never,
-        )
-        .untyped();
+        .drop(sValid, sE, sSigE, sD, sR, sMu, sT, sSqrtT, sDiscD, sTarget, sV, sSig, sD1, sD2, sNd1, sNd2, sPdf);
 
       return withOptionalRoles(out, {
         measures: Object.freeze([
@@ -953,18 +915,90 @@ export const mertonInvert: <
   },
 );
 
-/**
- * Declarative multi-asset scenario stress harness (`spec/financial-packs.md §3.3`, decision 0132):
- * cross-joins a `holdings` frame against a `scenarios` frame in one ClickHouse pass and computes per-holding
- * (or `by`-aggregated, deprecated alias `groupBy`) Taylor P&L decomposition:
- * - `<prefix>rate_pnl = -dv01 * rateShockBps + 0.5 * convexity * marketValue * (rateShockBps / 10000)^2`
- * - `<prefix>credit_pnl = -cs01 * spreadShockBps` (or `-spreadDuration * marketValue * (spreadShockBps / 10000)`)
- * - `<prefix>equity_pnl = delta * marketValue * equityShockPct + 0.5 * gamma * marketValue * equityShockPct^2`
- * - `<prefix>vol_pnl = vega * volShockPts`
- * - `<prefix>fx_pnl = fxExposure * fxShockPct`
- * - `<prefix>total_pnl = rate_pnl + credit_pnl + equity_pnl + vol_pnl + fx_pnl`.
- */
-export const stressGrid: <
+const STRESS_GRID_KEYS = [
+  "scenario",
+  "marketValue",
+  "notional",
+  "dv01",
+  "convexity",
+  "cs01",
+  "spreadDuration",
+  "delta",
+  "gamma",
+  "vega",
+  "fxExposure",
+  "rateShockBps",
+  "spreadShockBps",
+  "equityShockPct",
+  "volShockPts",
+  "fxShockPct",
+  "by",
+  "groupBy",
+  "prefix",
+  "suffix",
+] as const;
+
+function parseStressGridOptions(opts: StressGridOptions) {
+  if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.stressGrid() takes an options record.");
+  if (opts.by !== undefined && opts.groupBy !== undefined) {
+    fail("E-TYPE", "qf.stressGrid() accepts at most one of `by` or `groupBy`.");
+  }
+  if (opts.marketValue !== undefined && opts.notional !== undefined) {
+    fail("E-TYPE", "qf.stressGrid() accepts at most one of `marketValue` or `notional`.");
+  }
+  if (opts.cs01 !== undefined && opts.spreadDuration !== undefined) {
+    fail("E-TYPE", "qf.stressGrid() accepts at most one of `cs01` or `spreadDuration`.");
+  }
+  const scenarioCol = opts.scenario !== undefined ? ident(opts.scenario) : "scenario";
+  const mvCol = opts.marketValue !== undefined ? ident(opts.marketValue) : opts.notional !== undefined ? ident(opts.notional) : undefined;
+  const dv01Col = opts.dv01 !== undefined ? ident(opts.dv01) : undefined;
+  const convCol = opts.convexity !== undefined ? ident(opts.convexity) : undefined;
+  const cs01Col = opts.cs01 !== undefined ? ident(opts.cs01) : undefined;
+  const sdCol = opts.spreadDuration !== undefined ? ident(opts.spreadDuration) : undefined;
+  const deltaCol = opts.delta !== undefined ? ident(opts.delta) : undefined;
+  const gammaCol = opts.gamma !== undefined ? ident(opts.gamma) : undefined;
+  const vegaCol = opts.vega !== undefined ? ident(opts.vega) : undefined;
+  const fxExpCol = opts.fxExposure !== undefined ? ident(opts.fxExposure) : undefined;
+
+  const rateShockCol = opts.rateShockBps !== undefined ? ident(opts.rateShockBps) : undefined;
+  const spreadShockCol = opts.spreadShockBps !== undefined ? ident(opts.spreadShockBps) : undefined;
+  const eqShockCol = opts.equityShockPct !== undefined ? ident(opts.equityShockPct) : undefined;
+  const volShockCol = opts.volShockPts !== undefined ? ident(opts.volShockPts) : undefined;
+  const fxShockCol = opts.fxShockPct !== undefined ? ident(opts.fxShockPct) : undefined;
+
+  if (mvCol === undefined && (convCol !== undefined || sdCol !== undefined || deltaCol !== undefined || gammaCol !== undefined)) {
+    fail(
+      "E-TYPE",
+      "qf.stressGrid() requires `marketValue` (or `notional`) when using `convexity`, `spreadDuration`, `delta`, or `gamma`.",
+    );
+  }
+
+  const groupByList = byListOf((opts.by ?? opts.groupBy) as string | readonly string[] | undefined);
+  const prefix = requirePrefix(opts.prefix, "qf.stressGrid");
+  const suffix = opts.suffix ?? "_scenario";
+  return {
+    scenarioCol,
+    mvCol,
+    dv01Col,
+    convCol,
+    cs01Col,
+    sdCol,
+    deltaCol,
+    gammaCol,
+    vegaCol,
+    fxExpCol,
+    rateShockCol,
+    spreadShockCol,
+    eqShockCol,
+    volShockCol,
+    fxShockCol,
+    groupByList,
+    prefix,
+    suffix,
+  };
+}
+
+function buildStressGrid<
   L extends AnyFrame,
   R extends AnyFrame,
   const GroupBy extends string | undefined = undefined,
@@ -973,10 +1007,185 @@ export const stressGrid: <
 >(
   holdings: L,
   scenarios: R,
-  opts?: StressGridOptions<GroupBy, Prefix, RS>,
-) => Frame<StressGridSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, GroupBy, Prefix, RS>> = /* @__PURE__ */ takes(
-  "qf.stressGrid",
-  "3 scenario marketValue notional dv01 convexity cs01 spreadDuration delta gamma vega fxExposure rateShockBps spreadShockBps equityShockPct volShockPts fxShockPct by groupBy prefix suffix",
+  opts: StressGridOptions<GroupBy, Prefix, RS>,
+): Frame<StressGridSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, GroupBy, Prefix, RS>> {
+  requireFrame(holdings, "qf.stressGrid", "holdings");
+  requireFrame(scenarios, "qf.stressGrid", "scenarios");
+  const {
+    scenarioCol,
+    mvCol,
+    dv01Col,
+    convCol,
+    cs01Col,
+    sdCol,
+    deltaCol,
+    gammaCol,
+    vegaCol,
+    fxExpCol,
+    rateShockCol,
+    spreadShockCol,
+    eqShockCol,
+    volShockCol,
+    fxShockCol,
+    groupByList,
+    prefix,
+    suffix,
+  } = parseStressGridOptions(opts);
+
+  requireCol(scenarios, scenarioCol, { caller: "qf.stressGrid", label: "scenario" });
+  if (mvCol !== undefined) requireCol(holdings, mvCol, { numeric: true, caller: "qf.stressGrid", label: opts.marketValue ? "marketValue" : "notional" });
+  if (dv01Col !== undefined) requireCol(holdings, dv01Col, { numeric: true, caller: "qf.stressGrid", label: "dv01" });
+  if (convCol !== undefined) requireCol(holdings, convCol, { numeric: true, caller: "qf.stressGrid", label: "convexity" });
+  if (cs01Col !== undefined) requireCol(holdings, cs01Col, { numeric: true, caller: "qf.stressGrid", label: "cs01" });
+  if (sdCol !== undefined) requireCol(holdings, sdCol, { numeric: true, caller: "qf.stressGrid", label: "spreadDuration" });
+  if (deltaCol !== undefined) requireCol(holdings, deltaCol, { numeric: true, caller: "qf.stressGrid", label: "delta" });
+  if (gammaCol !== undefined) requireCol(holdings, gammaCol, { numeric: true, caller: "qf.stressGrid", label: "gamma" });
+  if (vegaCol !== undefined) requireCol(holdings, vegaCol, { numeric: true, caller: "qf.stressGrid", label: "vega" });
+  if (fxExpCol !== undefined) requireCol(holdings, fxExpCol, { numeric: true, caller: "qf.stressGrid", label: "fxExposure" });
+
+  if (rateShockCol !== undefined) requireCol(scenarios, rateShockCol, { numeric: true, caller: "qf.stressGrid", label: "rateShockBps" });
+  if (spreadShockCol !== undefined) requireCol(scenarios, spreadShockCol, { numeric: true, caller: "qf.stressGrid", label: "spreadShockBps" });
+  if (eqShockCol !== undefined) requireCol(scenarios, eqShockCol, { numeric: true, caller: "qf.stressGrid", label: "equityShockPct" });
+  if (volShockCol !== undefined) requireCol(scenarios, volShockCol, { numeric: true, caller: "qf.stressGrid", label: "volShockPts" });
+  if (fxShockCol !== undefined) requireCol(scenarios, fxShockCol, { numeric: true, caller: "qf.stressGrid", label: "fxShockPct" });
+
+  const sRate = "__qf_sg_rate";
+  const sSpread = "__qf_sg_spread";
+  const sEq = "__qf_sg_eq";
+  const sVol = "__qf_sg_vol";
+  const sFx = "__qf_sg_fx";
+
+  const ratePnlCol = ident(`${prefix}rate_pnl`);
+  const creditPnlCol = ident(`${prefix}credit_pnl`);
+  const equityPnlCol = ident(`${prefix}equity_pnl`);
+  const volPnlCol = ident(`${prefix}vol_pnl`);
+  const fxPnlCol = ident(`${prefix}fx_pnl`);
+  const totalPnlCol = ident(`${prefix}total_pnl`);
+
+  const hasShockCols =
+    rateShockCol !== undefined ||
+    spreadShockCol !== undefined ||
+    eqShockCol !== undefined ||
+    volShockCol !== undefined ||
+    fxShockCol !== undefined;
+
+  const rightFrame = hasShockCols
+    ? scenarios.untyped().assign((r) => {
+        const extra: Record<string, C.RowValue> = {};
+        if (rateShockCol !== undefined) extra[sRate] = r[rateShockCol]!.cast(t.Float64).nanToNull().fillNull(0);
+        if (spreadShockCol !== undefined) extra[sSpread] = r[spreadShockCol]!.cast(t.Float64).nanToNull().fillNull(0);
+        if (eqShockCol !== undefined) extra[sEq] = r[eqShockCol]!.cast(t.Float64).nanToNull().fillNull(0);
+        if (volShockCol !== undefined) extra[sVol] = r[volShockCol]!.cast(t.Float64).nanToNull().fillNull(0);
+        if (fxShockCol !== undefined) extra[sFx] = r[fxShockCol]!.cast(t.Float64).nanToNull().fillNull(0);
+        return extra;
+      })
+    : scenarios.untyped();
+
+  const zero = (): QfFloatExpr => lit(0, t.Float64) as unknown as QfFloatExpr;
+  const cleanNum = (r: Readonly<Record<string, any>>, col: string): QfFloatExpr =>
+    r[col]!.cast(t.Float64).nanToNull().fillNull(0) as unknown as QfFloatExpr;
+
+  const dropScratch: string[] = [];
+  if (rateShockCol !== undefined) dropScratch.push(sRate);
+  if (spreadShockCol !== undefined) dropScratch.push(sSpread);
+  if (eqShockCol !== undefined) dropScratch.push(sEq);
+  if (volShockCol !== undefined) dropScratch.push(sVol);
+  if (fxShockCol !== undefined) dropScratch.push(sFx);
+
+  let grid = holdings
+    .untyped()
+    .crossJoin(rightFrame, { suffix })
+    .assign((r) => {
+      const mv = mvCol !== undefined ? cleanNum(r, mvCol) : zero();
+
+      // 1. Rates P&L: -dv01 * dBps + 0.5 * convexity * MV * (dBps / 10000)^2
+      let ratePnl = zero();
+      if (rateShockCol !== undefined && (dv01Col !== undefined || convCol !== undefined)) {
+        const dBps = r[sRate]!.cast(t.Float64) as unknown as QfFloatExpr;
+        const lin = dv01Col !== undefined ? (cleanNum(r, dv01Col).mul(dBps).neg() as unknown as QfFloatExpr) : zero();
+        if (convCol !== undefined) {
+          const dy = dBps.div(10_000) as unknown as QfFloatExpr;
+          const quad = cleanNum(r, convCol).mul(mv).mul(dy).mul(dy).mul(0.5) as unknown as QfFloatExpr;
+          ratePnl = dv01Col !== undefined ? (lin.add(quad) as unknown as QfFloatExpr) : quad;
+        } else {
+          ratePnl = lin;
+        }
+      }
+
+      // 2. Credit P&L: -cs01 * dSpreadBps OR -spreadDuration * MV * (dSpreadBps / 10000)
+      let creditPnl = zero();
+      if (spreadShockCol !== undefined) {
+        const dSpd = r[sSpread]!.cast(t.Float64) as unknown as QfFloatExpr;
+        if (cs01Col !== undefined) {
+          creditPnl = cleanNum(r, cs01Col).mul(dSpd).neg() as unknown as QfFloatExpr;
+        } else if (sdCol !== undefined) {
+          creditPnl = cleanNum(r, sdCol).mul(mv).mul(dSpd.div(10_000)).neg() as unknown as QfFloatExpr;
+        }
+      }
+
+      // 3. Equity P&L: delta * MV * eqShock + 0.5 * gamma * MV * eqShock^2
+      let equityPnl = zero();
+      if (eqShockCol !== undefined && (deltaCol !== undefined || gammaCol !== undefined)) {
+        const eq = r[sEq]!.cast(t.Float64) as unknown as QfFloatExpr;
+        const lin = deltaCol !== undefined ? (cleanNum(r, deltaCol).mul(mv).mul(eq) as unknown as QfFloatExpr) : zero();
+        if (gammaCol !== undefined) {
+          const quad = cleanNum(r, gammaCol).mul(mv).mul(eq).mul(eq).mul(0.5) as unknown as QfFloatExpr;
+          equityPnl = deltaCol !== undefined ? (lin.add(quad) as unknown as QfFloatExpr) : quad;
+        } else {
+          equityPnl = lin;
+        }
+      }
+
+      // 4. Volatility P&L: vega * volShockPts
+      const volPnl =
+        volShockCol !== undefined && vegaCol !== undefined
+          ? (cleanNum(r, vegaCol).mul(r[sVol]!.cast(t.Float64)) as unknown as QfFloatExpr)
+          : zero();
+
+      // 5. FX P&L: fxExposure * fxShockPct
+      const fxPnl =
+        fxShockCol !== undefined && fxExpCol !== undefined
+          ? (cleanNum(r, fxExpCol).mul(r[sFx]!.cast(t.Float64)) as unknown as QfFloatExpr)
+          : zero();
+
+      return {
+        [ratePnlCol]: ratePnl,
+        [creditPnlCol]: creditPnl,
+        [equityPnlCol]: equityPnl,
+        [volPnlCol]: volPnl,
+        [fxPnlCol]: fxPnl,
+      };
+    })
+    .assign((r) => ({
+      [totalPnlCol]: r[ratePnlCol]!
+        .cast(t.Float64)
+        .add(r[creditPnlCol]!.cast(t.Float64))
+        .add(r[equityPnlCol]!.cast(t.Float64))
+        .add(r[volPnlCol]!.cast(t.Float64))
+        .add(r[fxPnlCol]!.cast(t.Float64)),
+    }));
+
+  if (dropScratch.length > 0) {
+    grid = grid.drop(...dropScratch);
+  }
+
+  if (groupByList.length > 0) {
+    const grpLabel = opts.by !== undefined ? "by" : "groupBy";
+    for (const c of groupByList) requireCol(grid, c, { caller: "qf.stressGrid", label: grpLabel });
+    grid = grid.groupBy(groupByList).agg((r) => ({
+      [ratePnlCol]: r[ratePnlCol]!.cast(t.Float64).sum(),
+      [creditPnlCol]: r[creditPnlCol]!.cast(t.Float64).sum(),
+      [equityPnlCol]: r[equityPnlCol]!.cast(t.Float64).sum(),
+      [volPnlCol]: r[volPnlCol]!.cast(t.Float64).sum(),
+      [fxPnlCol]: r[fxPnlCol]!.cast(t.Float64).sum(),
+      [totalPnlCol]: r[totalPnlCol]!.cast(t.Float64).sum(),
+    }));
+  }
+
+  return grid.typed<StressGridSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, GroupBy, Prefix, RS>>();
+}
+
+export interface StressGridFn {
   <
     L extends AnyFrame,
     R extends AnyFrame,
@@ -986,207 +1195,54 @@ export const stressGrid: <
   >(
     holdings: L,
     scenarios: R,
-    opts: StressGridOptions<GroupBy, Prefix, RS> = {},
-  ): Frame<StressGridSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, GroupBy, Prefix, RS>> => {
-    requireFrame(holdings, "qf.stressGrid", "holdings");
-    requireFrame(scenarios, "qf.stressGrid", "scenarios");
-    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.stressGrid() takes an options record.");
-    if (opts.by !== undefined && opts.groupBy !== undefined) {
-      fail("E-TYPE", "qf.stressGrid() accepts at most one of `by` or `groupBy`.");
+    opts?: StressGridOptions<GroupBy, Prefix, RS>,
+  ): Frame<StressGridSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, GroupBy, Prefix, RS>>;
+  <
+    R extends AnyFrame,
+    const GroupBy extends string | undefined = undefined,
+    const Prefix extends string = "",
+    const RS extends string = "_scenario",
+  >(
+    scenarios: R,
+    opts?: StressGridOptions<GroupBy, Prefix, RS>,
+  ): <S extends Schema>(holdings: Frame<S>) => Frame<StressGridSchema<S, SchemaOfFrame<R>, GroupBy, Prefix, RS>>;
+}
+
+/**
+ * Declarative multi-asset scenario stress harness (`spec/financial-packs.md §3.3`, decision 0132):
+ * cross-joins a `holdings` frame against a `scenarios` frame in one ClickHouse pass and computes per-holding
+ * (or `by`-aggregated, deprecated alias `groupBy`) Taylor P&L decomposition.
+ * Supports both direct `qf.stressGrid(holdings, scenarios, opts?)` and curried `holdings.pipe(qf.stressGrid(scenarios, opts?))` (decision 0190).
+ * - `<prefix>rate_pnl = -dv01 * rateShockBps + 0.5 * convexity * marketValue * (rateShockBps / 10000)^2`
+ * - `<prefix>credit_pnl = -cs01 * spreadShockBps` (or `-spreadDuration * marketValue * (spreadShockBps / 10000)`)
+ * - `<prefix>equity_pnl = delta * marketValue * equityShockPct + 0.5 * gamma * marketValue * equityShockPct^2`
+ * - `<prefix>vol_pnl = vega * volShockPts`
+ * - `<prefix>fx_pnl = fxExposure * fxShockPct`
+ * - `<prefix>total_pnl = rate_pnl + credit_pnl + equity_pnl + vol_pnl + fx_pnl`.
+ */
+export const stressGrid: StressGridFn = /* @__PURE__ */ takes(
+  "qf.stressGrid",
+  `3 ${STRESS_GRID_KEYS.join(" ")}`,
+  ((...args: unknown[]): unknown => {
+    if (args.length === 0) {
+      requireFrame(undefined, "qf.stressGrid", "holdings");
     }
-    if (opts.marketValue !== undefined && opts.notional !== undefined) {
-      fail("E-TYPE", "qf.stressGrid() accepts at most one of `marketValue` or `notional`.");
+    if (args.length === 1) {
+      requireFrame(args[0], "qf.stressGrid", "scenarios");
+      return (holdings: AnyFrame) => buildStressGrid(holdings, args[0] as AnyFrame, {});
     }
-    if (opts.cs01 !== undefined && opts.spreadDuration !== undefined) {
-      fail("E-TYPE", "qf.stressGrid() accepts at most one of `cs01` or `spreadDuration`.");
+    if (args.length === 2) {
+      if (isFrameLike(args[1])) {
+        return buildStressGrid(args[0] as AnyFrame, args[1], {});
+      }
+      if (args[1] === undefined || isPlainRecord(args[1])) {
+        requireFrame(args[0], "qf.stressGrid", "scenarios");
+        const opts = given(args[1], "qf.stressGrid", ...STRESS_GRID_KEYS) as StressGridOptions;
+        parseStressGridOptions(opts);
+        return (holdings: AnyFrame) => buildStressGrid(holdings, args[0] as AnyFrame, opts);
+      }
+      requireFrame(args[1], "qf.stressGrid", "scenarios");
     }
-    const scenarioCol = opts.scenario !== undefined ? ident(opts.scenario) : "scenario";
-    const mvCol = opts.marketValue !== undefined ? ident(opts.marketValue) : opts.notional !== undefined ? ident(opts.notional) : undefined;
-    const dv01Col = opts.dv01 !== undefined ? ident(opts.dv01) : undefined;
-    const convCol = opts.convexity !== undefined ? ident(opts.convexity) : undefined;
-    const cs01Col = opts.cs01 !== undefined ? ident(opts.cs01) : undefined;
-    const sdCol = opts.spreadDuration !== undefined ? ident(opts.spreadDuration) : undefined;
-    const deltaCol = opts.delta !== undefined ? ident(opts.delta) : undefined;
-    const gammaCol = opts.gamma !== undefined ? ident(opts.gamma) : undefined;
-    const vegaCol = opts.vega !== undefined ? ident(opts.vega) : undefined;
-    const fxExpCol = opts.fxExposure !== undefined ? ident(opts.fxExposure) : undefined;
-
-    const rateShockCol = opts.rateShockBps !== undefined ? ident(opts.rateShockBps) : undefined;
-    const spreadShockCol = opts.spreadShockBps !== undefined ? ident(opts.spreadShockBps) : undefined;
-    const eqShockCol = opts.equityShockPct !== undefined ? ident(opts.equityShockPct) : undefined;
-    const volShockCol = opts.volShockPts !== undefined ? ident(opts.volShockPts) : undefined;
-    const fxShockCol = opts.fxShockPct !== undefined ? ident(opts.fxShockPct) : undefined;
-
-    if (mvCol === undefined && (convCol !== undefined || sdCol !== undefined || deltaCol !== undefined || gammaCol !== undefined)) {
-      fail(
-        "E-TYPE",
-        "qf.stressGrid() requires `marketValue` (or `notional`) when using `convexity`, `spreadDuration`, `delta`, or `gamma`.",
-      );
-    }
-
-    const groupByList = byListOf((opts.by ?? opts.groupBy) as string | readonly string[] | undefined);
-    const prefix = requirePrefix(opts.prefix, "qf.stressGrid");
-    const suffix = opts.suffix ?? "_scenario";
-
-    requireCol(scenarios, scenarioCol, { caller: "qf.stressGrid", label: "scenario" });
-    if (mvCol !== undefined) requireCol(holdings, mvCol, { numeric: true, caller: "qf.stressGrid", label: opts.marketValue ? "marketValue" : "notional" });
-    if (dv01Col !== undefined) requireCol(holdings, dv01Col, { numeric: true, caller: "qf.stressGrid", label: "dv01" });
-    if (convCol !== undefined) requireCol(holdings, convCol, { numeric: true, caller: "qf.stressGrid", label: "convexity" });
-    if (cs01Col !== undefined) requireCol(holdings, cs01Col, { numeric: true, caller: "qf.stressGrid", label: "cs01" });
-    if (sdCol !== undefined) requireCol(holdings, sdCol, { numeric: true, caller: "qf.stressGrid", label: "spreadDuration" });
-    if (deltaCol !== undefined) requireCol(holdings, deltaCol, { numeric: true, caller: "qf.stressGrid", label: "delta" });
-    if (gammaCol !== undefined) requireCol(holdings, gammaCol, { numeric: true, caller: "qf.stressGrid", label: "gamma" });
-    if (vegaCol !== undefined) requireCol(holdings, vegaCol, { numeric: true, caller: "qf.stressGrid", label: "vega" });
-    if (fxExpCol !== undefined) requireCol(holdings, fxExpCol, { numeric: true, caller: "qf.stressGrid", label: "fxExposure" });
-
-    if (rateShockCol !== undefined) requireCol(scenarios, rateShockCol, { numeric: true, caller: "qf.stressGrid", label: "rateShockBps" });
-    if (spreadShockCol !== undefined) requireCol(scenarios, spreadShockCol, { numeric: true, caller: "qf.stressGrid", label: "spreadShockBps" });
-    if (eqShockCol !== undefined) requireCol(scenarios, eqShockCol, { numeric: true, caller: "qf.stressGrid", label: "equityShockPct" });
-    if (volShockCol !== undefined) requireCol(scenarios, volShockCol, { numeric: true, caller: "qf.stressGrid", label: "volShockPts" });
-    if (fxShockCol !== undefined) requireCol(scenarios, fxShockCol, { numeric: true, caller: "qf.stressGrid", label: "fxShockPct" });
-
-    const sRate = "__qf_sg_rate";
-    const sSpread = "__qf_sg_spread";
-    const sEq = "__qf_sg_eq";
-    const sVol = "__qf_sg_vol";
-    const sFx = "__qf_sg_fx";
-
-    const ratePnlCol = ident(`${prefix}rate_pnl`);
-    const creditPnlCol = ident(`${prefix}credit_pnl`);
-    const equityPnlCol = ident(`${prefix}equity_pnl`);
-    const volPnlCol = ident(`${prefix}vol_pnl`);
-    const fxPnlCol = ident(`${prefix}fx_pnl`);
-    const totalPnlCol = ident(`${prefix}total_pnl`);
-
-    const hasShockCols =
-      rateShockCol !== undefined ||
-      spreadShockCol !== undefined ||
-      eqShockCol !== undefined ||
-      volShockCol !== undefined ||
-      fxShockCol !== undefined;
-
-    const rightFrame = hasShockCols
-      ? scenarios
-          .untyped()
-          .assign((r) => {
-            const extra: Record<string, unknown> = {};
-            if (rateShockCol !== undefined) extra[sRate] = r[rateShockCol]!.cast(t.Float64).nanToNull().fillNull(0);
-            if (spreadShockCol !== undefined) extra[sSpread] = r[spreadShockCol]!.cast(t.Float64).nanToNull().fillNull(0);
-            if (eqShockCol !== undefined) extra[sEq] = r[eqShockCol]!.cast(t.Float64).nanToNull().fillNull(0);
-            if (volShockCol !== undefined) extra[sVol] = r[volShockCol]!.cast(t.Float64).nanToNull().fillNull(0);
-            if (fxShockCol !== undefined) extra[sFx] = r[fxShockCol]!.cast(t.Float64).nanToNull().fillNull(0);
-            return extra as never;
-          })
-          .untyped()
-      : scenarios.untyped();
-
-    const zero = (): QfFloatExpr => lit(0, t.Float64) as unknown as QfFloatExpr;
-    const cleanNum = (r: Readonly<Record<string, any>>, col: string): QfFloatExpr =>
-      r[col]!.cast(t.Float64).nanToNull().fillNull(0) as unknown as QfFloatExpr;
-
-    const dropScratch: string[] = [];
-    if (rateShockCol !== undefined) dropScratch.push(sRate);
-    if (spreadShockCol !== undefined) dropScratch.push(sSpread);
-    if (eqShockCol !== undefined) dropScratch.push(sEq);
-    if (volShockCol !== undefined) dropScratch.push(sVol);
-    if (fxShockCol !== undefined) dropScratch.push(sFx);
-
-    let grid = holdings
-      .untyped()
-      .crossJoin(rightFrame, { suffix })
-      .untyped()
-      .assign((r) => {
-        const mv = mvCol !== undefined ? cleanNum(r, mvCol) : zero();
-
-        // 1. Rates P&L: -dv01 * dBps + 0.5 * convexity * MV * (dBps / 10000)^2
-        let ratePnl = zero();
-        if (rateShockCol !== undefined && (dv01Col !== undefined || convCol !== undefined)) {
-          const dBps = r[sRate]!.cast(t.Float64) as unknown as QfFloatExpr;
-          const lin = dv01Col !== undefined ? (cleanNum(r, dv01Col).mul(dBps).neg() as unknown as QfFloatExpr) : zero();
-          if (convCol !== undefined) {
-            const dy = dBps.div(10_000) as unknown as QfFloatExpr;
-            const quad = cleanNum(r, convCol).mul(mv).mul(dy).mul(dy).mul(0.5) as unknown as QfFloatExpr;
-            ratePnl = dv01Col !== undefined ? (lin.add(quad) as unknown as QfFloatExpr) : quad;
-          } else {
-            ratePnl = lin;
-          }
-        }
-
-        // 2. Credit P&L: -cs01 * dSpreadBps OR -spreadDuration * MV * (dSpreadBps / 10000)
-        let creditPnl = zero();
-        if (spreadShockCol !== undefined) {
-          const dSpd = r[sSpread]!.cast(t.Float64) as unknown as QfFloatExpr;
-          if (cs01Col !== undefined) {
-            creditPnl = cleanNum(r, cs01Col).mul(dSpd).neg() as unknown as QfFloatExpr;
-          } else if (sdCol !== undefined) {
-            creditPnl = cleanNum(r, sdCol).mul(mv).mul(dSpd.div(10_000)).neg() as unknown as QfFloatExpr;
-          }
-        }
-
-        // 3. Equity P&L: delta * MV * eqShock + 0.5 * gamma * MV * eqShock^2
-        let equityPnl = zero();
-        if (eqShockCol !== undefined && (deltaCol !== undefined || gammaCol !== undefined)) {
-          const eq = r[sEq]!.cast(t.Float64) as unknown as QfFloatExpr;
-          const lin = deltaCol !== undefined ? (cleanNum(r, deltaCol).mul(mv).mul(eq) as unknown as QfFloatExpr) : zero();
-          if (gammaCol !== undefined) {
-            const quad = cleanNum(r, gammaCol).mul(mv).mul(eq).mul(eq).mul(0.5) as unknown as QfFloatExpr;
-            equityPnl = deltaCol !== undefined ? (lin.add(quad) as unknown as QfFloatExpr) : quad;
-          } else {
-            equityPnl = lin;
-          }
-        }
-
-        // 4. Volatility P&L: vega * volShockPts
-        const volPnl =
-          volShockCol !== undefined && vegaCol !== undefined
-            ? (cleanNum(r, vegaCol).mul(r[sVol]!.cast(t.Float64)) as unknown as QfFloatExpr)
-            : zero();
-
-        // 5. FX P&L: fxExposure * fxShockPct
-        const fxPnl =
-          fxShockCol !== undefined && fxExpCol !== undefined
-            ? (cleanNum(r, fxExpCol).mul(r[sFx]!.cast(t.Float64)) as unknown as QfFloatExpr)
-            : zero();
-
-        return {
-          [ratePnlCol]: ratePnl,
-          [creditPnlCol]: creditPnl,
-          [equityPnlCol]: equityPnl,
-          [volPnlCol]: volPnl,
-          [fxPnlCol]: fxPnl,
-        };
-      })
-      .untyped()
-      .assign((r) => ({
-        [totalPnlCol]: r[ratePnlCol]!
-          .cast(t.Float64)
-          .add(r[creditPnlCol]!.cast(t.Float64))
-          .add(r[equityPnlCol]!.cast(t.Float64))
-          .add(r[volPnlCol]!.cast(t.Float64))
-          .add(r[fxPnlCol]!.cast(t.Float64)),
-      }))
-      .untyped();
-
-    if (dropScratch.length > 0) {
-      grid = grid.drop(...(dropScratch as never[])).untyped();
-    }
-
-    if (groupByList.length > 0) {
-      const grpLabel = opts.by !== undefined ? "by" : "groupBy";
-      for (const c of groupByList) requireCol(grid, c, { caller: "qf.stressGrid", label: grpLabel });
-      grid = grid
-        .groupBy(groupByList as never)
-        .agg((r) => ({
-          [ratePnlCol]: r[ratePnlCol]!.cast(t.Float64).sum(),
-          [creditPnlCol]: r[creditPnlCol]!.cast(t.Float64).sum(),
-          [equityPnlCol]: r[equityPnlCol]!.cast(t.Float64).sum(),
-          [volPnlCol]: r[volPnlCol]!.cast(t.Float64).sum(),
-          [fxPnlCol]: r[fxPnlCol]!.cast(t.Float64).sum(),
-          [totalPnlCol]: r[totalPnlCol]!.cast(t.Float64).sum(),
-        }))
-        .untyped();
-    }
-
-    return grid.typed<StressGridSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, GroupBy, Prefix, RS>>();
-  },
-);
+    return buildStressGrid(args[0] as AnyFrame, args[1] as AnyFrame, (args[2] ?? {}) as StressGridOptions);
+  }) as (...args: never[]) => unknown,
+) as unknown as StressGridFn;

@@ -67,6 +67,7 @@ import {
   tableRef,
   toLocal,
   toSource,
+  ts,
   validateRequest,
   verifyManifest,
   verifyManifestSignature,
@@ -4426,6 +4427,85 @@ assert<Equal<typeof w580LocalRollup.c.sym, Expr<TStr, true>>>();
 const w580LocalCube = w580Local.groupBy("sym", "venue").withCube().count();
 assert<Equal<typeof w580LocalCube.c.venue, Expr<TStr, true>>>();
 
+// ---------------------------------------------------------------------------
+// ADR 0190 (#573): DynamicSchema preservation across verbs, dynamic string[] args, and ts pack `on` aliases
+// ---------------------------------------------------------------------------
+
+declare const dyn573: Frame<DynamicSchema>;
+declare const dyn573Right: Frame<DynamicSchema>;
+declare const dyn573Local: LocalFrame<DynamicSchema>;
+declare const dyn573Cols: readonly string[];
+
+const d573Assign = dyn573.assign((r) => ({ x: r["a"]!.add(1) }));
+assert<Equal<typeof d573Assign, Frame<DynamicSchema>>>();
+const d573Drop = dyn573.drop(...dyn573Cols);
+assert<Equal<typeof d573Drop, Frame<DynamicSchema>>>();
+const d573Select = dyn573.select(...dyn573Cols);
+assert<Equal<typeof d573Select, Frame<DynamicSchema>>>();
+const d573SelectCb = dyn573.select((r) => ({ x: r["a"]! }));
+assert<Equal<typeof d573SelectCb, Frame<DynamicSchema>>>();
+const d573Rename = dyn573.rename({ a: "b" });
+assert<Equal<typeof d573Rename, Frame<DynamicSchema>>>();
+const d573RenameWith = dyn573.renameWith({ prefix: "p_" });
+assert<Equal<typeof d573RenameWith, Frame<DynamicSchema>>>();
+const d573Roles = dyn573.withRoles({ eventTime: "ts", entityKeys: ["sym"] });
+assert<Equal<typeof d573Roles, Frame<DynamicSchema>>>();
+const d573Fill = dyn573.fillNull({ a: 0 });
+assert<Equal<typeof d573Fill, Frame<DynamicSchema>>>();
+const d573DropNull = dyn573.dropNull("a");
+assert<Equal<typeof d573DropNull, Frame<DynamicSchema>>>();
+const d573Cast = dyn573.cast({ a: t.Float64 });
+assert<Equal<typeof d573Cast, Frame<DynamicSchema>>>();
+const d573AssignEach = dyn573.assignEach(dyn573Cols, (c) => c.cast(t.Float64));
+assert<Equal<typeof d573AssignEach, Frame<DynamicSchema>>>();
+const d573GroupAgg = dyn573.groupBy(dyn573Cols).agg({ n: count() });
+assert<Equal<typeof d573GroupAgg, Frame<DynamicSchema>>>();
+const d573GroupCnt = dyn573.groupBy(dyn573Cols).count();
+assert<Equal<typeof d573GroupCnt, Frame<DynamicSchema>>>();
+const d573GroupRollup = dyn573.groupBy(dyn573Cols).withRollup().agg({ n: count() });
+assert<Equal<typeof d573GroupRollup, Frame<DynamicSchema>>>();
+const d573GroupCube = dyn573.groupBy(dyn573Cols).withCube().count();
+assert<Equal<typeof d573GroupCube, Frame<DynamicSchema>>>();
+const d573Agg = dyn573.agg({ n: count() });
+assert<Equal<typeof d573Agg, Frame<DynamicSchema>>>();
+const d573WithTotals = d573GroupAgg.withTotals();
+assert<Equal<typeof d573WithTotals, Frame<DynamicSchema>>>();
+const d573Resample = dyn573.resample("1h", { on: "ts" }).agg({ n: count() });
+assert<Equal<typeof d573Resample, Frame<DynamicSchema>>>();
+const d573Explode = dyn573.explode("arr", { outer: true });
+assert<Equal<typeof d573Explode, Frame<DynamicSchema>>>();
+const d573Unpivot = dyn573.unpivot({ columns: dyn573Cols, nameAs: "metric", valueAs: "val" });
+assert<Equal<typeof d573Unpivot, Frame<DynamicSchema>>>();
+const d573Join = dyn573.join(dyn573Right, { on: "id" });
+assert<Equal<typeof d573Join, Frame<DynamicSchema>>>();
+const d573LeftJoinConcrete = dyn573.leftJoin(orders, { on: "symbol" });
+assert<Equal<typeof d573LeftJoinConcrete, Frame<DynamicSchema>>>();
+const d573FullJoin = dyn573.fullJoin(dyn573Right, { on: "id" });
+assert<Equal<typeof d573FullJoin, Frame<DynamicSchema>>>();
+const d573CrossJoin = dyn573.crossJoin(dyn573Right);
+assert<Equal<typeof d573CrossJoin, Frame<DynamicSchema>>>();
+const d573Asof = dyn573.asofJoin(dyn573Right, { on: "id", time: ["ts", "ts"] });
+assert<Equal<typeof d573Asof, Frame<DynamicSchema>>>();
+const d573Union = dyn573.unionByName(orders);
+assert<Equal<typeof d573Union, Frame<DynamicSchema>>>();
+
+const l573Chain = dyn573Local
+  .assign((r) => ({ x: r["a"]!.add(1) }))
+  .drop(...dyn573Cols)
+  .select(...dyn573Cols)
+  .unpivot({ columns: dyn573Cols })
+  .groupBy(dyn573Cols)
+  .withRollup()
+  .agg({ n: count() });
+assert<Equal<typeof l573Chain, LocalFrame<DynamicSchema>>>();
+
+// ts pack: optional `on` on ts.ohlcv (role-defaulted) and `on` alias on rolling/returns/zscore/lagFeatures
+const ts573Ohlcv = orders.pipe(ts.ohlcv({ every: "1h", price: "px" }));
+const ts573Ret = orders.pipe(ts.returns({ value: "px", on: "ts", by: "symbol" }));
+const ts573Roll = orders.pipe(ts.rollingStats({ value: "px", rows: 5, on: "ts", by: "symbol" }));
+const ts573Z = orders.pipe(ts.zscore({ value: "px", rows: 5, on: "ts", by: "symbol" }));
+const ts573Lag = orders.pipe(ts.lagFeatures({ value: "px", lags: [1, 2], on: "ts", by: "symbol" }));
+
 export {
   syn3NoOverlay,
   syn3CallbackFreeSum,
@@ -4453,4 +4533,36 @@ export {
   w580LocalUnpiv,
   w580LocalRollup,
   w580LocalCube,
+  d573Assign,
+  d573Drop,
+  d573Select,
+  d573SelectCb,
+  d573Rename,
+  d573RenameWith,
+  d573Roles,
+  d573Fill,
+  d573DropNull,
+  d573Cast,
+  d573AssignEach,
+  d573GroupAgg,
+  d573GroupCnt,
+  d573GroupRollup,
+  d573GroupCube,
+  d573Agg,
+  d573WithTotals,
+  d573Resample,
+  d573Explode,
+  d573Unpivot,
+  d573Join,
+  d573LeftJoinConcrete,
+  d573FullJoin,
+  d573CrossJoin,
+  d573Asof,
+  d573Union,
+  l573Chain,
+  ts573Ohlcv,
+  ts573Ret,
+  ts573Roll,
+  ts573Z,
+  ts573Lag,
 };

@@ -61,6 +61,7 @@ import {
   requireTemporalCol,
   resolveApproxQuantiles,
   resolveSingleEntityCol,
+  resolveTimeAlias,
   resolveTimeCol,
   sortBySpecs,
   withOptionalRoles,
@@ -120,8 +121,10 @@ export interface QueryLogSummaryOptions<
   readonly approx?: boolean;
   /** Query log event type column name (default `"type"`). */
   readonly type?: string;
-  /** Query timestamp column name (default `"event_time"`, or annotated `eventTime` role). */
+  /** Query timestamp column name (alias `on`; default `"event_time"`, or annotated `eventTime` role). */
   readonly time?: string;
+  /** Alias for `time`: query timestamp column name (default `"event_time"`, or annotated `eventTime` role). */
+  readonly on?: string;
   /** Normalized query hash column name (default `"normalized_query_hash"`). */
   readonly hash?: Hash;
   /** Query duration in milliseconds column name (default `"query_duration_ms"`). */
@@ -173,6 +176,8 @@ export interface SlowQueriesOptions<
   readonly limit?: number;
   readonly type?: string;
   readonly time?: Time;
+  /** Alias for `time`: query timestamp column name (default `"event_time"`, or annotated `eventTime` role). */
+  readonly on?: Time;
   readonly queryId?: QueryId;
   readonly user?: User;
   readonly durationMs?: DurationMs;
@@ -214,6 +219,8 @@ export interface FullScanQueriesOptions<
   readonly limit?: number;
   readonly type?: string;
   readonly time?: Time;
+  /** Alias for `time`: query timestamp column name (default `"event_time"`, or annotated `eventTime` role). */
+  readonly on?: Time;
   readonly queryId?: QueryId;
   readonly user?: User;
   readonly durationMs?: DurationMs;
@@ -289,6 +296,8 @@ export interface StuckMutationsOptions<
   readonly mutationIdCol?: MutId;
   readonly commandCol?: Cmd;
   readonly createTimeCol?: CreateTime;
+  /** Alias for `createTimeCol`: mutation creation timestamp column name (default `"create_time"`, or annotated `eventTime` role). */
+  readonly on?: CreateTime;
   readonly partsToDoCol?: PartsToDo;
   readonly isDoneCol?: string;
   readonly latestFailReasonCol?: FailReason;
@@ -738,7 +747,7 @@ export const queryLogSummary: <
   opts?: QueryLogSummaryOptions<By, Quantiles, Hash, User>,
 ) => FrameFn<S, QueryLogSummarySchema<S, By, Quantiles, Hash, User>> = /* @__PURE__ */ takes(
   "ops.queryLogSummary",
-  "1 window chdfOnly by sortBy limit includeErrors initialOnly initialQuery eventDate quantiles approx type time hash durationMs readRows readBytes memoryUsage user logComment exceptionCode",
+  "1 window chdfOnly by sortBy limit includeErrors initialOnly initialQuery eventDate quantiles approx type time on hash durationMs readRows readBytes memoryUsage user logComment exceptionCode",
   <
     S extends Schema = DynamicSchema,
     const By extends "hash" | "chdf" | "user" | string | readonly string[] = "hash",
@@ -765,6 +774,7 @@ export const queryLogSummary: <
     }
     const limit = requirePositiveInt(opts.limit, "ops.queryLogSummary", "limit");
 
+    const explicitTime = resolveTimeAlias(opts.on, opts.time, "ops.queryLogSummary", "time");
     const typeCol = ident(opts.type ?? "type");
     const hashCol = ident(opts.hash ?? "normalized_query_hash");
     const durCol = ident(opts.durationMs ?? "query_duration_ms");
@@ -810,7 +820,7 @@ export const queryLogSummary: <
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "ops.queryLogSummary");
-      const timeCol = resolveTimeCol(frame, opts.time, "event_time");
+      const timeCol = resolveTimeCol(frame, explicitTime, "event_time");
       const userCol = resolveSingleEntityCol(frame, opts.user, "user");
       const groupCols = groupColsKind === "user" ? [userCol] : customGroupCols;
 
@@ -835,69 +845,59 @@ export const queryLogSummary: <
       const initialCol = resolveInitialQueryCol(frame, initialOnly, explicitInitialCol, opts.initialOnly, "ops.queryLogSummary");
       const dateCol = resolveEventDateCol(frame, windowDur, explicitDateCol, "ops.queryLogSummary");
 
-      let cur = (frame as Frame<S>)
-        .untyped()
-        .filter((r) => {
-          const preds: Expr<TBool, boolean>[] = [queryTypePred(r[typeCol]!, includeErrors)];
-          if (initialCol !== undefined) preds.push(r[initialCol]!.cast(t.Int64).eq(1));
-          if (windowDur !== undefined) {
-            if (dateCol !== undefined) preds.push(eventDatePrunePred(r[dateCol]!, windowDur, timeRt));
-            preds.push(r[timeCol]!.ge(ago(windowDur) as never));
-          }
-          if (chdfOnly) preds.push(chdfCommentPred(r[logCommentCol]!));
-          return preds.reduce((acc, p) => acc.and(p));
-        })
-        .untyped();
+      let cur: Frame<DynamicSchema> = (frame as Frame<S>).untyped().filter((r) => {
+        const preds: Expr<TBool, boolean>[] = [queryTypePred(r[typeCol]!, includeErrors)];
+        if (initialCol !== undefined) preds.push(r[initialCol]!.cast(t.Int64).eq(1));
+        if (windowDur !== undefined) {
+          if (dateCol !== undefined) preds.push(eventDatePrunePred(r[dateCol]!, windowDur, timeRt));
+          preds.push(r[timeCol]!.ge(ago(windowDur) as never));
+        }
+        if (chdfOnly) preds.push(chdfCommentPred(r[logCommentCol]!));
+        return preds.reduce((acc, p) => acc.and(p));
+      });
 
       if (extractChdfHash) {
-        cur = cur
-          .assign((r) => {
-            const cmt = r[logCommentCol]!.cast(t.String);
-            const extracted = cmt.str.extract("^chdf:([^\\s]+)");
-            return {
-              chdf_plan_hash: when([[extracted.notNull().and(extracted.ne("")), extracted]], lit(null, t.String)),
-            };
-          })
-          .untyped();
+        cur = cur.assign((r) => {
+          const cmt = r[logCommentCol]!.cast(t.String);
+          const extracted = cmt.str.extract("^chdf:([^\\s]+)");
+          return {
+            chdf_plan_hash: when([[extracted.notNull().and(extracted.ne("")), extracted]], lit(null, t.String)),
+          };
+        });
       }
 
-      const grouped = cur
-        .groupBy(groupCols as never)
-        .agg((r) => {
-          const d = r[durCol]!.cast(t.Float64);
-          const rr = r[readRowsCol]!.cast(t.Float64);
-          const rb = r[readBytesCol]!.cast(t.Float64);
-          const mem = r[memCol]!.cast(t.Float64);
-          const typeNotFinish = r[typeCol]!.cast(t.String).ne("QueryFinish");
-          const isErr = excCol ? typeNotFinish.or(r[excCol]!.cast(t.Int64).ne(0)) : typeNotFinish;
-          const qObj: Record<string, unknown> = {};
-          for (const qc of quantiles) {
-            qObj[qc.label] = approx ? d.quantile(qc.q, { approx: true }) : d.quantile(qc.q);
-          }
-          return {
-            executions: count(),
-            total_duration_ms: d.sum(),
-            ...qObj,
-            total_read_rows: rr.sum(),
-            total_read_bytes: rb.sum(),
-            peak_memory_bytes: mem.max(),
-            error_count: count().where(isErr),
-          };
-        })
-        .untyped();
+      const grouped = cur.groupBy(groupCols).agg((r) => {
+        const d = r[durCol]!.cast(t.Float64);
+        const rr = r[readRowsCol]!.cast(t.Float64);
+        const rb = r[readBytesCol]!.cast(t.Float64);
+        const mem = r[memCol]!.cast(t.Float64);
+        const typeNotFinish = r[typeCol]!.cast(t.String).ne("QueryFinish");
+        const isErr = excCol ? typeNotFinish.or(r[excCol]!.cast(t.Int64).ne(0)) : typeNotFinish;
+        const qObj: Record<string, C.AggValue> = {};
+        for (const qc of quantiles) {
+          qObj[qc.label] = approx ? d.quantile(qc.q, { approx: true }) : d.quantile(qc.q);
+        }
+        return {
+          executions: count(),
+          total_duration_ms: d.sum(),
+          ...qObj,
+          total_read_rows: rr.sum(),
+          total_read_bytes: rb.sum(),
+          peak_memory_bytes: mem.max(),
+          error_count: count().where(isErr),
+        };
+      });
 
       let out = withOptionalRoles(
-        grouped
-          .assign((r) => {
-            const execs = r["executions"]!.cast(t.Float64);
-            const totRows = r["total_read_rows"]!.cast(t.Float64);
-            const errs = r["error_count"]!.cast(t.Float64);
-            return {
-              avg_read_rows: when([[execs.gt(0), totRows.div(execs)]], lit(0, t.Float64)),
-              error_rate: when([[execs.gt(0), errs.div(execs)]], lit(0, t.Float64)),
-            };
-          })
-          .untyped(),
+        grouped.assign((r) => {
+          const execs = r["executions"]!.cast(t.Float64);
+          const totRows = r["total_read_rows"]!.cast(t.Float64);
+          const errs = r["error_count"]!.cast(t.Float64);
+          return {
+            avg_read_rows: when([[execs.gt(0), totRows.div(execs)]], lit(0, t.Float64)),
+            error_rate: when([[execs.gt(0), errs.div(execs)]], lit(0, t.Float64)),
+          };
+        }),
         {
           measures: Object.freeze([
             Object.freeze(["executions", additiveRole()] as const),
@@ -913,10 +913,10 @@ export const queryLogSummary: <
             Object.freeze(["error_rate", ratioRole("error_count", "executions")] as const),
           ]),
         },
-      ).untyped();
+      );
 
       out = sortBySpecs(out, [desc(sortMetric), ...groupCols.map((c) => asc(c))]);
-      if (limit !== undefined) out = out.limit(limit).untyped();
+      if (limit !== undefined) out = out.limit(limit);
       return out;
     }) as unknown as FrameFn<S, QueryLogSummarySchema<S, By, Quantiles, Hash, User>>;
   },
@@ -945,7 +945,7 @@ export const slowQueries: <
   opts?: SlowQueriesOptions<Time, QueryId, User, DurationMs, ReadRows, ReadBytes, MemoryUsage, LogComment, Query>,
 ) => FrameFn<S, SlowQueriesSchema<S, Time, QueryId, User, DurationMs, ReadRows, ReadBytes, MemoryUsage, LogComment, Query>> = /* @__PURE__ */ takes(
   "ops.slowQueries",
-  "1 thresholdMs minReadRows minMemoryBytes window chdfOnly includeErrors initialOnly initialQuery eventDate limit type time queryId user durationMs readRows readBytes memoryUsage logComment query",
+  "1 thresholdMs minReadRows minMemoryBytes window chdfOnly includeErrors initialOnly initialQuery eventDate limit type time on queryId user durationMs readRows readBytes memoryUsage logComment query",
   <
     S extends Schema = DynamicSchema,
     const Time extends string | undefined = undefined,
@@ -976,6 +976,7 @@ export const slowQueries: <
     const initialOnly = requireBool(opts.initialOnly, true, "ops.slowQueries", "initialOnly");
     const limit = requirePositiveInt(opts.limit, "ops.slowQueries", "limit");
 
+    const explicitTime = resolveTimeAlias(opts.on, opts.time, "ops.slowQueries", "time");
     const typeCol = ident(opts.type ?? "type");
     const queryIdCol = ident(opts.queryId ?? "query_id");
     const durCol = ident(opts.durationMs ?? "query_duration_ms");
@@ -989,7 +990,7 @@ export const slowQueries: <
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "ops.slowQueries");
-      const timeCol = resolveTimeCol(frame, opts.time, "event_time");
+      const timeCol = resolveTimeCol(frame, explicitTime, "event_time");
       const userCol = resolveSingleEntityCol(frame, opts.user, "user");
 
       requireCol(frame, typeCol, { caller: "ops.slowQueries", label: "type" });
@@ -1006,7 +1007,7 @@ export const slowQueries: <
       const initialCol = resolveInitialQueryCol(frame, initialOnly, explicitInitialCol, opts.initialOnly, "ops.slowQueries");
       const dateCol = resolveEventDateCol(frame, windowDur, explicitDateCol, "ops.slowQueries");
 
-      let out = (frame as Frame<S>)
+      let out: Frame<DynamicSchema> = (frame as Frame<S>)
         .untyped()
         .filter((r) => {
           const preds: Expr<TBool, boolean>[] = [queryTypePred(r[typeCol]!, includeErrors)];
@@ -1023,7 +1024,6 @@ export const slowQueries: <
           if (triggers.length > 0) preds.push(triggers.reduce((acc, p) => acc.or(p)));
           return preds.reduce((acc, p) => acc.and(p));
         })
-        .untyped()
         .select((r) => ({
           event_time: r[timeCol]!,
           query_id: r[queryIdCol]!,
@@ -1034,11 +1034,10 @@ export const slowQueries: <
           memory_usage: r[memCol]!,
           log_comment: r[logCommentCol]!,
           query: r[queryCol]!,
-        }))
-        .untyped();
+        }));
 
       out = sortBySpecs(out, [desc("query_duration_ms"), desc("event_time"), asc("query_id")]);
-      if (limit !== undefined) out = out.limit(limit).untyped();
+      if (limit !== undefined) out = out.limit(limit);
       return out;
     }) as unknown as FrameFn<S, SlowQueriesSchema<S, Time, QueryId, User, DurationMs, ReadRows, ReadBytes, MemoryUsage, LogComment, Query>>;
   },
@@ -1068,7 +1067,7 @@ export const fullScanQueries: <
   opts?: FullScanQueriesOptions<Time, QueryId, User, DurationMs, ReadRows, ResultRows, ReadBytes, LogComment, Query>,
 ) => FrameFn<S, FullScanQueriesSchema<S, Time, QueryId, User, DurationMs, ReadRows, ResultRows, ReadBytes, LogComment, Query>> = /* @__PURE__ */ takes(
   "ops.fullScanQueries",
-  "1 minReadRows maxSelectivity window chdfOnly includeErrors initialOnly initialQuery eventDate limit type time queryId user durationMs readRows readBytes resultRows logComment query",
+  "1 minReadRows maxSelectivity window chdfOnly includeErrors initialOnly initialQuery eventDate limit type time on queryId user durationMs readRows readBytes resultRows logComment query",
   <
     S extends Schema = DynamicSchema,
     const Time extends string | undefined = undefined,
@@ -1097,6 +1096,7 @@ export const fullScanQueries: <
     const initialOnly = requireBool(opts.initialOnly, true, "ops.fullScanQueries", "initialOnly");
     const limit = requirePositiveInt(opts.limit, "ops.fullScanQueries", "limit");
 
+    const explicitTime = resolveTimeAlias(opts.on, opts.time, "ops.fullScanQueries", "time");
     const typeCol = ident(opts.type ?? "type");
     const queryIdCol = ident(opts.queryId ?? "query_id");
     const durCol = ident(opts.durationMs ?? "query_duration_ms");
@@ -1110,7 +1110,7 @@ export const fullScanQueries: <
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "ops.fullScanQueries");
-      const timeCol = resolveTimeCol(frame, opts.time, "event_time");
+      const timeCol = resolveTimeCol(frame, explicitTime, "event_time");
       const userCol = resolveSingleEntityCol(frame, opts.user, "user");
 
       requireCol(frame, typeCol, { caller: "ops.fullScanQueries", label: "type" });
@@ -1127,7 +1127,7 @@ export const fullScanQueries: <
       const initialCol = resolveInitialQueryCol(frame, initialOnly, explicitInitialCol, opts.initialOnly, "ops.fullScanQueries");
       const dateCol = resolveEventDateCol(frame, windowDur, explicitDateCol, "ops.fullScanQueries");
 
-      let out = (frame as Frame<S>)
+      let out: Frame<DynamicSchema> = (frame as Frame<S>)
         .untyped()
         .filter((r) => {
           const preds: Expr<TBool, boolean>[] = [
@@ -1142,7 +1142,6 @@ export const fullScanQueries: <
           if (chdfOnly) preds.push(chdfCommentPred(r[logCommentCol]!));
           return preds.reduce((acc, p) => acc.and(p));
         })
-        .untyped()
         .select((r) => {
           const readRows = r[readRowsCol]!.cast(t.Float64);
           const resRows = r[resultRowsCol]!.cast(t.Float64);
@@ -1160,19 +1159,17 @@ export const fullScanQueries: <
             query: r[queryCol]!,
           };
         })
-        .untyped()
-        .filter((r) => r["selectivity"]!.cast(t.Float64).le(maxSelectivity))
-        .untyped();
+        .filter((r) => r["selectivity"]!.cast(t.Float64).le(maxSelectivity));
 
       out = withOptionalRoles(out, {
         measures: Object.freeze([
           Object.freeze(["selectivity", nonAdditiveRole("Query selectivity ratio cannot be summed or averaged.")] as const),
           Object.freeze(["scan_ratio", nonAdditiveRole("Query scan amplification ratio cannot be summed or averaged.")] as const),
         ]),
-      }).untyped();
+      });
 
       out = sortBySpecs(out, [desc("read_rows"), desc("query_duration_ms"), asc("query_id")]);
-      if (limit !== undefined) out = out.limit(limit).untyped();
+      if (limit !== undefined) out = out.limit(limit);
       return out;
     }) as unknown as FrameFn<S, FullScanQueriesSchema<S, Time, QueryId, User, DurationMs, ReadRows, ResultRows, ReadBytes, LogComment, Query>>;
   },
@@ -1230,14 +1227,13 @@ export const partHealth: <
       requireCol(frame, uncompCol, { numeric: true, caller: "ops.partHealth", label: "uncompressedBytesCol" });
       requireCol(frame, partTypeCol, { caller: "ops.partHealth", label: "partTypeCol" });
 
-      let cur = (frame as Frame<S>)
+      let cur: Frame<DynamicSchema> = (frame as Frame<S>)
         .untyped()
         .filter((r) => {
           const activePred = r[activeCol]!.cast(t.Int64).eq(1);
           return database !== undefined ? activePred.and(r[dbCol]!.cast(t.String).eq(database)) : activePred;
         })
-        .untyped()
-        .groupBy([dbCol, tblCol] as never)
+        .groupBy([dbCol, tblCol])
         .agg((r) => {
           const pType = r[partTypeCol]!.cast(t.String);
           return {
@@ -1249,7 +1245,6 @@ export const partHealth: <
             wide_parts: count().where(pType.eq("Wide")),
           };
         })
-        .untyped()
         .assign((r) => {
           const parts = r["active_parts"]!.cast(t.Float64);
           const totalRows = r["total_rows"]!.cast(t.Float64);
@@ -1260,11 +1255,10 @@ export const partHealth: <
             avg_rows_per_part: when([[parts.gt(0), totalRows.div(parts)]], lit(0, t.Float64)),
             part_explosion_warning: r["active_parts"]!.cast(t.Int64).ge(warnParts),
           };
-        })
-        .untyped();
+        });
 
       if (onlyWarnings) {
-        cur = cur.filter((r) => r["part_explosion_warning"]!).untyped();
+        cur = cur.filter((r) => r["part_explosion_warning"]!);
       }
 
       let out = withOptionalRoles(cur, {
@@ -1278,10 +1272,10 @@ export const partHealth: <
           Object.freeze(["compression_ratio", nonAdditiveRole("Compression ratio cannot be summed or averaged across tables.")] as const),
           Object.freeze(["avg_rows_per_part", ratioRole("total_rows", "active_parts")] as const),
         ]),
-      }).untyped();
+      });
 
       out = sortBySpecs(out, [desc("active_parts"), desc("bytes_on_disk"), asc(dbCol), asc(tblCol)]);
-      if (limit !== undefined) out = out.limit(limit).untyped();
+      if (limit !== undefined) out = out.limit(limit);
       return out;
     }) as unknown as FrameFn<S, PartHealthSchema<S, Db, Tbl>>;
   },
@@ -1351,31 +1345,27 @@ export const columnCompression: <
         requireCol(frame, "active", { caller: "ops.columnCompression", label: "active" });
       }
 
-      let cur = (frame as Frame<S>).untyped();
+      let cur: Frame<DynamicSchema> = (frame as Frame<S>).untyped();
       if (isPartsColumns || database !== undefined || table !== undefined) {
-        cur = cur
-          .filter((r) => {
-            const preds: Expr<TBool, boolean>[] = [];
-            if (isPartsColumns) preds.push(r["active"]!.cast(t.Int64).eq(1));
-            if (database !== undefined) preds.push(r[dbCol]!.cast(t.String).eq(database));
-            if (table !== undefined) preds.push(r[tblCol]!.cast(t.String).eq(table));
-            return preds.reduce((acc, p) => acc.and(p));
-          })
-          .untyped();
+        cur = cur.filter((r) => {
+          const preds: Expr<TBool, boolean>[] = [];
+          if (isPartsColumns) preds.push(r["active"]!.cast(t.Int64).eq(1));
+          if (database !== undefined) preds.push(r[dbCol]!.cast(t.String).eq(database));
+          if (table !== undefined) preds.push(r[tblCol]!.cast(t.String).eq(table));
+          return preds.reduce((acc, p) => acc.and(p));
+        });
       }
 
       const tableBytesTmp = "__ops_table_bytes";
-      let out = cur
-        .groupBy([dbCol, tblCol, nameCol, typeCol] as never)
+      let out: Frame<DynamicSchema> = cur
+        .groupBy([dbCol, tblCol, nameCol, typeCol])
         .agg((r) => ({
           data_compressed_bytes: r[compCol]!.sum(),
           data_uncompressed_bytes: r[uncompCol]!.sum(),
         }))
-        .untyped()
         .assign((r) => ({
-          [tableBytesTmp]: r["data_compressed_bytes"]!.cast(t.Float64).sum().over({ by: [dbCol, tblCol] as never }),
+          [tableBytesTmp]: r["data_compressed_bytes"]!.cast(t.Float64).sum().over({ by: [dbCol, tblCol] }),
         }))
-        .untyped()
         .assign((r) => {
           const comp = r["data_compressed_bytes"]!.cast(t.Float64);
           const uncomp = r["data_uncompressed_bytes"]!.cast(t.Float64);
@@ -1385,12 +1375,10 @@ export const columnCompression: <
             pct_of_table_bytes: when([[tblBytes.gt(0), comp.div(tblBytes)]], lit(0, t.Float64)),
           };
         })
-        .untyped()
-        .drop(tableBytesTmp as never)
-        .untyped();
+        .drop(tableBytesTmp);
 
       if (minBytes > 0) {
-        out = out.filter((r) => r["data_compressed_bytes"]!.cast(t.Float64).ge(minBytes)).untyped();
+        out = out.filter((r) => r["data_compressed_bytes"]!.cast(t.Float64).ge(minBytes));
       }
 
       out = withOptionalRoles(out, {
@@ -1400,10 +1388,10 @@ export const columnCompression: <
           Object.freeze(["compression_ratio", nonAdditiveRole("Column compression ratio cannot be summed or averaged.")] as const),
           Object.freeze(["pct_of_table_bytes", nonAdditiveRole("Table storage share cannot be summed across tables.")] as const),
         ]),
-      }).untyped();
+      });
 
       out = sortBySpecs(out, [desc("data_compressed_bytes"), asc(dbCol), asc(tblCol), asc(nameCol)]);
-      if (limit !== undefined) out = out.limit(limit).untyped();
+      if (limit !== undefined) out = out.limit(limit);
       return out;
     }) as unknown as FrameFn<S, ColumnCompressionSchema<S, Db, Tbl, Name, Type>>;
   },
@@ -1430,7 +1418,7 @@ export const stuckMutations: <
   opts?: StuckMutationsOptions<Db, Tbl, MutId, CreateTime, PartsToDo, FailReason, Cmd>,
 ) => FrameFn<S, StuckMutationsSchema<S, Db, Tbl, MutId, CreateTime, PartsToDo, FailReason, Cmd>> = /* @__PURE__ */ takes(
   "ops.stuckMutations",
-  "1 database onlyFailed minAgeSeconds limit databaseCol tableCol mutationIdCol commandCol createTimeCol partsToDoCol isDoneCol latestFailReasonCol",
+  "1 database onlyFailed minAgeSeconds limit databaseCol tableCol mutationIdCol commandCol createTimeCol on partsToDoCol isDoneCol latestFailReasonCol",
   <
     S extends Schema = DynamicSchema,
     const Db extends string = "database",
@@ -1449,6 +1437,7 @@ export const stuckMutations: <
       opts.minAgeSeconds !== undefined ? requireNonNegNumber(opts.minAgeSeconds, "ops.stuckMutations", "minAgeSeconds") : undefined;
     const limit = requirePositiveInt(opts.limit, "ops.stuckMutations", "limit");
 
+    const explicitCreateTime = resolveTimeAlias(opts.on, opts.createTimeCol, "ops.stuckMutations", "createTimeCol");
     const dbCol = ident(opts.databaseCol ?? "database");
     const tblCol = ident(opts.tableCol ?? "table");
     const mutIdCol = ident(opts.mutationIdCol ?? "mutation_id");
@@ -1459,7 +1448,7 @@ export const stuckMutations: <
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "ops.stuckMutations");
-      const createCol = resolveTimeCol(frame, opts.createTimeCol, "create_time");
+      const createCol = resolveTimeCol(frame, explicitCreateTime, "create_time");
       requireCol(frame, dbCol, { caller: "ops.stuckMutations", label: "databaseCol" });
       requireCol(frame, tblCol, { caller: "ops.stuckMutations", label: "tableCol" });
       requireCol(frame, mutIdCol, { caller: "ops.stuckMutations", label: "mutationIdCol" });
@@ -1469,7 +1458,7 @@ export const stuckMutations: <
       requireCol(frame, doneCol, { caller: "ops.stuckMutations", label: "isDoneCol" });
       requireCol(frame, failCol, { caller: "ops.stuckMutations", label: "latestFailReasonCol" });
 
-      let out = (frame as Frame<S>)
+      let out: Frame<DynamicSchema> = (frame as Frame<S>)
         .untyped()
         .filter((r) => {
           const preds: Expr<TBool, boolean>[] = [r[doneCol]!.cast(t.Int64).eq(0)];
@@ -1477,7 +1466,6 @@ export const stuckMutations: <
           if (onlyFailed) preds.push(r[failCol]!.cast(t.String).ne(""));
           return preds.reduce((acc, p) => acc.and(p));
         })
-        .untyped()
         .select((r) => ({
           database: r[dbCol]!,
           table: r[tblCol]!,
@@ -1487,21 +1475,20 @@ export const stuckMutations: <
           age_seconds: now().dt.diff(r[createCol]! as never, "s"),
           latest_fail_reason: r[failCol]!,
           command: r[cmdCol]!,
-        }))
-        .untyped();
+        }));
 
       if (minAgeSeconds !== undefined) {
-        out = out.filter((r) => r["age_seconds"]!.cast(t.Float64).ge(minAgeSeconds)).untyped();
+        out = out.filter((r) => r["age_seconds"]!.cast(t.Float64).ge(minAgeSeconds));
       }
 
       out = withOptionalRoles(out, {
         measures: Object.freeze([
           Object.freeze(["age_seconds", nonAdditiveRole("Mutation elapsed age cannot be summed across mutations.")] as const),
         ]),
-      }).untyped();
+      });
 
       out = sortBySpecs(out, [desc("parts_to_do"), desc("age_seconds"), asc("database"), asc("table"), asc("mutation_id")]);
-      if (limit !== undefined) out = out.limit(limit).untyped();
+      if (limit !== undefined) out = out.limit(limit);
       return out;
     }) as unknown as FrameFn<S, StuckMutationsSchema<S, Db, Tbl, MutId, CreateTime, PartsToDo, FailReason, Cmd>>;
   },
@@ -1570,42 +1557,38 @@ export const activeMerges: <
       requireCol(frame, memCol, { numeric: true, caller: "ops.activeMerges", label: "memoryUsageCol" });
       requireCol(frame, isMutCol, { caller: "ops.activeMerges", label: "isMutationCol" });
 
-      let cur = (frame as Frame<S>).untyped();
+      let cur: Frame<DynamicSchema> = (frame as Frame<S>).untyped();
       if (database !== undefined || table !== undefined || onlyMutations || minElapsed !== undefined) {
-        cur = cur
-          .filter((r) => {
-            const preds: Expr<TBool, boolean>[] = [];
-            if (database !== undefined) preds.push(r[dbCol]!.cast(t.String).eq(database));
-            if (table !== undefined) preds.push(r[tblCol]!.cast(t.String).eq(table));
-            if (onlyMutations) preds.push(r[isMutCol]!.cast(t.Int64).eq(1));
-            if (minElapsed !== undefined) preds.push(r[elapsedCol]!.cast(t.Float64).ge(minElapsed));
-            return preds.reduce((acc, p) => acc.and(p));
-          })
-          .untyped();
+        cur = cur.filter((r) => {
+          const preds: Expr<TBool, boolean>[] = [];
+          if (database !== undefined) preds.push(r[dbCol]!.cast(t.String).eq(database));
+          if (table !== undefined) preds.push(r[tblCol]!.cast(t.String).eq(table));
+          if (onlyMutations) preds.push(r[isMutCol]!.cast(t.Int64).eq(1));
+          if (minElapsed !== undefined) preds.push(r[elapsedCol]!.cast(t.Float64).ge(minElapsed));
+          return preds.reduce((acc, p) => acc.and(p));
+        });
       }
 
-      let out = cur
-        .select((r) => ({
-          database: r[dbCol]!,
-          table: r[tblCol]!,
-          elapsed: r[elapsedCol]!,
-          progress: r[progressCol]!,
-          num_parts: r[numPartsCol]!,
-          total_size_bytes_compressed: r[sizeCol]!,
-          memory_usage: r[memCol]!,
-          is_mutation: r[isMutCol]!,
-        }))
-        .untyped();
+      let out: Frame<DynamicSchema> = cur.select((r) => ({
+        database: r[dbCol]!,
+        table: r[tblCol]!,
+        elapsed: r[elapsedCol]!,
+        progress: r[progressCol]!,
+        num_parts: r[numPartsCol]!,
+        total_size_bytes_compressed: r[sizeCol]!,
+        memory_usage: r[memCol]!,
+        is_mutation: r[isMutCol]!,
+      }));
 
       out = withOptionalRoles(out, {
         measures: Object.freeze([
           Object.freeze(["elapsed", nonAdditiveRole("Merge elapsed wall-clock seconds cannot be summed.")] as const),
           Object.freeze(["progress", nonAdditiveRole("Merge completion fraction cannot be summed or averaged.")] as const),
         ]),
-      }).untyped();
+      });
 
       out = sortBySpecs(out, [desc("elapsed"), desc("total_size_bytes_compressed"), asc("database"), asc("table")]);
-      if (limit !== undefined) out = out.limit(limit).untyped();
+      if (limit !== undefined) out = out.limit(limit);
       return out;
     }) as unknown as FrameFn<S, ActiveMergesSchema<S, Db, Tbl, Elapsed, Progress, NumParts, CompBytes, Mem, IsMut>>;
   },
@@ -1698,20 +1681,18 @@ export const refreshableViewHealth: <
           label: "retryCol",
         });
 
-        let cur = (frame as Frame<S>).untyped();
+        let cur: Frame<DynamicSchema> = (frame as Frame<S>).untyped();
         if (database !== undefined || view !== undefined) {
-          cur = cur
-            .filter((r) => {
-              const preds: Expr<TBool, boolean>[] = [];
-              if (database !== undefined) preds.push(r[dbCol]!.cast(t.String).eq(database));
-              if (view !== undefined) preds.push(r[viewCol]!.cast(t.String).eq(view));
-              return preds.reduce((acc, p) => acc.and(p));
-            })
-            .untyped();
+          cur = cur.filter((r) => {
+            const preds: Expr<TBool, boolean>[] = [];
+            if (database !== undefined) preds.push(r[dbCol]!.cast(t.String).eq(database));
+            if (view !== undefined) preds.push(r[viewCol]!.cast(t.String).eq(view));
+            return preds.reduce((acc, p) => acc.and(p));
+          });
         }
 
         const sRawOverdue = "__ops_rmv_raw_overdue";
-        let out = cur
+        let out: Frame<DynamicSchema> = cur
           .select((r) => {
             const exc = r[excCol]!.cast(t.String).fillNull("");
             const lastSuc = r[lastSuccessCol]!;
@@ -1748,7 +1729,6 @@ export const refreshableViewHealth: <
               progress: r[progressCol]!,
             };
           })
-          .untyped()
           .assign((r) => {
             const st = r["status"]!.cast(t.String).fillNull("");
             const rawOv = r[sRawOverdue]!.cast(t.Float64);
@@ -1778,27 +1758,23 @@ export const refreshableViewHealth: <
               is_unhealthy: isUnhealthy,
             };
           })
-          .untyped()
-          .drop(sRawOverdue as never)
-          .untyped();
+          .drop(sRawOverdue);
 
         if (onlyFailed || onlyUnhealthy || maxAgeSeconds !== undefined) {
-          out = out
-            .filter((r) => {
-              const preds: Expr<TBool, boolean>[] = [];
-              if (onlyFailed) {
-                preds.push(
-                  r["exception"]!.cast(t.String).fillNull("").ne("").or(r["last_refresh_result"]!.cast(t.String).eq("Error")),
-                );
-              }
-              if (onlyUnhealthy) preds.push(r["is_unhealthy"]!.eq(true));
-              if (maxAgeSeconds !== undefined) {
-                const age = r["last_success_age_s"]!.cast(t.Float64);
-                preds.push(age.isNull().or(age.ge(maxAgeSeconds)));
-              }
-              return preds.reduce((acc, p) => acc.and(p));
-            })
-            .untyped();
+          out = out.filter((r) => {
+            const preds: Expr<TBool, boolean>[] = [];
+            if (onlyFailed) {
+              preds.push(
+                r["exception"]!.cast(t.String).fillNull("").ne("").or(r["last_refresh_result"]!.cast(t.String).eq("Error")),
+              );
+            }
+            if (onlyUnhealthy) preds.push(r["is_unhealthy"]!.eq(true));
+            if (maxAgeSeconds !== undefined) {
+              const age = r["last_success_age_s"]!.cast(t.Float64);
+              preds.push(age.isNull().or(age.ge(maxAgeSeconds)));
+            }
+            return preds.reduce((acc, p) => acc.and(p));
+          });
         }
 
         out = withOptionalRoles(out, {
@@ -1809,10 +1785,10 @@ export const refreshableViewHealth: <
             Object.freeze(["progress", nonAdditiveRole("Refresh completion fraction cannot be summed or averaged.")] as const),
             Object.freeze(["retry", nonAdditiveRole("Current refresh retry count cannot be summed across views.")] as const),
           ]),
-        }).untyped();
+        });
 
         out = sortBySpecs(out, [desc("is_unhealthy"), desc("is_overdue"), desc("last_success_age_s"), asc("database"), asc("view")]);
-        if (limit !== undefined) out = out.limit(limit).untyped();
+        if (limit !== undefined) out = out.limit(limit);
         return out;
       }) as unknown as FrameFn<
         S,

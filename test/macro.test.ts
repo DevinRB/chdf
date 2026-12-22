@@ -1537,16 +1537,21 @@ test("§5.6 [fixture]: packs/macro validates Frame arguments (#412), balanceShee
   });
   const badFrames: unknown[] = [undefined, null, 123, "base", {}, []];
 
-  // 1. Direct Frame-taking exports reject non-Frame args with E-TYPE (#412)
+  // 1. Direct Frame-taking exports reject non-Frame args with E-TYPE (#412, decision 0190)
   for (const bad of badFrames) {
     expectTypeErr(() => vintageAsOf(bad as never, base), /Frame/);
-    expectTypeErr(() => vintageAsOf(base, bad as never), /Frame/);
+    if (bad !== undefined && !(typeof bad === "object" && bad !== null && !Array.isArray(bad))) {
+      expectTypeErr(() => vintageAsOf(base, bad as never), /Frame/);
+    }
+    expectTypeErr(() => vintageAsOf(base, bad as never, {}), /Frame/);
     expectTypeErr(() => convertCurrency(bad as never, base, { value: "value", baseCurrency: "USD" }), /Frame/);
     expectTypeErr(() => convertCurrency(base, bad as never, { value: "value", baseCurrency: "USD" }), /Frame/);
   }
 
-  // 2. All 3 FrameFn closures reject non-Frame args with E-TYPE (#412)
+  // 2. FrameFn closures (including curried vintageAsOf) reject non-Frame args with E-TYPE (#412, decision 0190)
   const frameFns: readonly ((frame: unknown) => unknown)[] = [
+    vintageAsOf(base) as never,
+    vintageAsOf(base, {}) as never,
     macroSurprise({ actual: "value", orderBy: "date" } as never) as never,
     regimeAttribution({ regime: "currency", returns: "value" } as never) as never,
     maturityWall({ bucket: "currency", principal: "value", coupon: "spot" } as never) as never,
@@ -1867,6 +1872,130 @@ test("§5.6, §8.2, L9, L11, L12 [fixture]: #537 macro dual-clock recordedAt/rec
     .pipe(macroSurprise({ actual: "act", expected: "cons", on: "dt", rows: 4 }));
   assert.throws(() => surpFrame.agg((r) => ({ bad: r.surprise_z.mean() })), /E-ROLE/);
   assert.equal(macro.periodEndSnapshot, periodEndSnapshot);
+});
+
+test("§5.6, L9, L11, L12 [fixture]: (decision 0190, #573) macro curried vintageAsOf, role defaults (entityKeys/eventTime/by:[]), and uniform on alias", async () => {
+  db.exec(`DROP TABLE IF EXISTS ${DB}.m573_base`);
+  db.exec(`DROP TABLE IF EXISTS ${DB}.m573_vint`);
+  db.exec(`DROP TABLE IF EXISTS ${DB}.m573_reg`);
+  db.exec(`DROP TABLE IF EXISTS ${DB}.m573_mw`);
+  db.exec(`CREATE TABLE ${DB}.m573_base (country String, dt Date, px Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.m573_base VALUES
+    ('US', '2025-01-15', 100.0), ('US', '2025-01-31', 102.0), ('US', '2025-02-28', 105.0),
+    ('EU', '2025-01-15', 200.0), ('EU', '2025-01-31', 204.0)`);
+  db.exec(`CREATE TABLE ${DB}.m573_vint (country String, period_date Date, pub Date, val Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.m573_vint VALUES
+    ('US', '2024-12-31', '2025-01-10', 2.5), ('US', '2024-12-31', '2025-01-25', 2.8),
+    ('EU', '2024-12-31', '2025-01-12', 1.4)`);
+  db.exec(`CREATE TABLE ${DB}.m573_reg (desk String, regime String, ret Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.m573_reg VALUES
+    ('D1', 'Goldilocks', 0.01), ('D1', 'Goldilocks', 0.02),
+    ('D2', 'Goldilocks', -0.01), ('D2', 'Goldilocks', -0.02)`);
+  db.exec(`CREATE TABLE ${DB}.m573_mw (issuer String, bucket String, principal Float64, coupon Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.m573_mw VALUES
+    ('A', '2026', 100, 0.04), ('A', '2027', 300, 0.05),
+    ('B', '2026', 200, 0.06)`);
+
+  try {
+    const baseTbl = tableRef(DB, "m573_base", { country: t.String, dt: t.Date, px: t.Float64 }).withRoles({
+      entityKeys: ["country"],
+      eventTime: "dt",
+      uniqueOrder: true,
+    });
+    const vintTbl = tableRef(DB, "m573_vint", { country: t.String, period_date: t.Date, pub: t.Date, val: t.Float64 }).withRoles({
+      entityKeys: ["country"],
+      knownAt: { column: "pub" },
+    });
+
+    // 1. Curried vintageAsOf(vintTbl, opts?) + role defaults (asOf <- eventTime, publishedAt <- knownAt, by <- shared entityKeys)
+    const directExplicit = vintageAsOf(baseTbl, vintTbl, {
+      by: "country",
+      asOf: "dt",
+      publishedAt: "pub",
+      periodDate: "period_date",
+    }).sortBy("country", "dt");
+    const pipedRoles = baseTbl.pipe(vintageAsOf(vintTbl)).sortBy("country", "dt");
+    const pipedOn = baseTbl
+      .pipe(vintageAsOf(vintTbl, { on: "dt", publishedAt: "pub", by: "country" }))
+      .sortBy("country", "dt");
+    assert.equal(planHash(pipedRoles.toIR()), planHash(directExplicit.toIR()));
+    assert.equal(planHash(pipedOn.toIR()), planHash(directExplicit.toIR()));
+    assert.equal(pipedRoles.checkCausal().ok, true);
+    const rowsVint = db.run(pipedRoles);
+    assert.equal(rowsVint.length, 5);
+    const usJan15 = rowsVint.find((r) => r.country === "US" && r.dt === "2025-01-15")!;
+    const usJan31 = rowsVint.find((r) => r.country === "US" && r.dt === "2025-01-31")!;
+    closeTo(usJan15.val, 2.5);
+    closeTo(usJan31.val, 2.8);
+
+    // Eager validation on curried vintageAsOf + mutual exclusion of on/asOf
+    assert.throws(
+      () => vintageAsOf(vintTbl, { bogus: 1 } as never),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+    );
+    assert.throws(
+      () => vintageAsOf(baseTbl, vintTbl, { on: "dt", asOf: "dt" } as never),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+    );
+    assert.throws(
+      () => vintageAsOf(vintTbl, { on: "dt", asOf: "dt" } as Record<string, unknown>),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+    );
+
+    // LocalFrame parity for curried vintageAsOf
+    const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+    try {
+      const [bData, vData] = await Promise.all([conn.attach(baseTbl).collect(), conn.attach(vintTbl).collect()]);
+      const bLoc = toLocal(bData);
+      const vLoc = toLocal(vData);
+      const locRes = bLoc
+        .pipe(vintageAsOf(vLoc as never, { by: "country", on: "dt", publishedAt: "pub", periodDate: "period_date" }))
+        .sortBy("country", "dt")
+        .collect();
+      assert.equal(locRes.numRows, 5);
+    } finally {
+      await conn.disconnect();
+    }
+
+    // 2. periodEndSnapshot: `on` alias + `entityKeys` role default + explicit `by: []` ungrouped
+    const peRole = baseTbl.pipe(periodEndSnapshot({ period: "month" }));
+    const peExplicit = baseTbl.pipe(periodEndSnapshot({ time: "dt", by: "country", period: "month" }));
+    const peOn = baseTbl.pipe(periodEndSnapshot({ on: "dt", by: "country", period: "month" }));
+    assert.equal(planHash(peRole.toIR()), planHash(peExplicit.toIR()));
+    assert.equal(planHash(peOn.toIR()), planHash(peExplicit.toIR()));
+    const peUngrouped = db.run(baseTbl.pipe(periodEndSnapshot({ on: "dt", by: [], period: "month" })));
+    assert.equal(peUngrouped.length, 2, "explicit by: [] collapses across countries to 1 row per month");
+    assert.throws(
+      () => baseTbl.pipe(periodEndSnapshot({ on: "dt", time: "dt", period: "month" } as never)),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+    );
+
+    // 3. regimeAttribution & maturityWall: `entityKeys` default vs explicit `by: []`
+    const regTbl = tableRef(DB, "m573_reg", { desk: t.String, regime: t.String, ret: t.Float64 }).withRoles({
+      entityKeys: ["desk"],
+    });
+    assert.equal(db.run(regTbl.pipe(regimeAttribution({ regime: "regime", returns: "ret" }))).length, 2);
+    assert.equal(db.run(regTbl.pipe(regimeAttribution({ regime: "regime", returns: "ret", by: [] }))).length, 1);
+
+    const mwTbl = tableRef(DB, "m573_mw", { issuer: t.String, bucket: t.String, principal: t.Float64, coupon: t.Float64 }).withRoles({
+      entityKeys: ["issuer"],
+    });
+    const mwRoleRows = db.run(mwTbl.pipe(maturityWall({ bucket: "bucket", principal: "principal", coupon: "coupon" })));
+    assert.equal(mwRoleRows.length, 3, "defaults by from entityKeys ['issuer'] -> (A,2026), (A,2027), (B,2026)");
+    const mwGlobalRows = db.run(mwTbl.pipe(maturityWall({ bucket: "bucket", principal: "principal", coupon: "coupon", by: [] })));
+    assert.equal(mwGlobalRows.length, 2, "explicit by: [] aggregates across issuers -> 2026, 2027");
+
+    // 4. convertCurrency rejects simultaneous `on` + `asOf`
+    assert.throws(
+      () => convertCurrency(baseTbl, vintTbl, { value: "px", baseCurrency: "USD", on: "dt", asOf: "dt" } as never),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+    );
+  } finally {
+    db.exec(`DROP TABLE IF EXISTS ${DB}.m573_base`);
+    db.exec(`DROP TABLE IF EXISTS ${DB}.m573_vint`);
+    db.exec(`DROP TABLE IF EXISTS ${DB}.m573_reg`);
+    db.exec(`DROP TABLE IF EXISTS ${DB}.m573_mw`);
+  }
 });
 
 

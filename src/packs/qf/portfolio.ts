@@ -36,9 +36,12 @@ import {
   asFloatExpr,
   byListOf,
   nonAdditiveRole,
+  nonInferredEntityKeys,
   periodEndDateExpr,
   requireTemporalCol,
   requireTz,
+  resolveByRole,
+  resolveTimeAlias,
   resolveTimeCol,
   safeRoles,
   sortBySpecs,
@@ -86,9 +89,10 @@ export const volTargetWeights: <
     if (hasReturns && opts.method !== undefined) {
       fail("E-TYPE", "qf.volTargetWeights({ method }) only applies with `price`, not `returns`.");
     }
-    const byList = Array.isArray(opts.by) ? opts.by.map(ident) : [ident(opts.by as string)];
-    if (byList.length === 0) fail("E-TYPE", "qf.volTargetWeights({ by }) requires at least one asset partition column.");
-    const timeCol = orderTimeCol(opts.orderBy, opts.on as string | undefined, "qf.volTargetWeights()");
+    const explicitBy = opts.by !== undefined ? byListOf(opts.by as string | readonly string[]) : undefined;
+    if (explicitBy !== undefined && explicitBy.length === 0) {
+      fail("E-TYPE", "qf.volTargetWeights({ by }) requires at least one asset partition column.");
+    }
     const budgetCol = opts.budget !== undefined ? ident(opts.budget) : undefined;
     const annualize = opts.annualize ?? 252;
     if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
@@ -125,10 +129,15 @@ export const volTargetWeights: <
     const sRetClean = "__qf_vt_ret";
     const sRetSq = "__qf_vt_retsq";
     const sMeanSq = "__qf_vt_msq";
-    const orderSpec = opts.orderBy ?? (opts.on !== undefined ? [asc(ident(opts.on as string))] : [asc(timeCol)]);
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "qf.volTargetWeights");
+      const byList = explicitBy ?? nonInferredEntityKeys(frame) ?? [];
+      if (byList.length === 0) {
+        fail("E-TYPE", "qf.volTargetWeights({ by }) requires at least one asset partition column (or declared entityKeys role).");
+      }
+      const timeCol = orderTimeCol(opts.orderBy, opts.on as string | undefined, "qf.volTargetWeights()", frame);
+      const orderSpec = opts.orderBy ?? (opts.on !== undefined ? [asc(ident(opts.on as string))] : [asc(timeCol)]);
       if (priceCol !== undefined) {
         requireCol(frame, priceCol, { numeric: true, caller: "qf.volTargetWeights", label: "price" });
       } else {
@@ -141,28 +150,26 @@ export const volTargetWeights: <
       const curRoles = safeRoles(u);
       const existingEt = curRoles?.roles.eventTime;
       if (existingEt === undefined || (existingEt === timeCol && curRoles?.inferred.includes("eventTime"))) {
-        u = withOptionalRoles(u, { eventTime: timeCol }).untyped();
+        u = withOptionalRoles(u, { eventTime: timeCol });
       }
 
       let withVol: Frame<DynamicSchema>;
       if (priceCol !== undefined) {
-        withVol = u
-          .pipe(
-            realizedVol({
-              price: priceCol as never,
-              by: byList as never,
-              ...(opts.on !== undefined ? { on: opts.on as never } : {}),
-              ...(opts.orderBy !== undefined ? { orderBy: opts.orderBy } : {}),
-              ...(opts.window !== undefined ? { window: opts.window } : { rows: opts.rows ?? 20 }),
-              ...(opts.minPeriods !== undefined ? { minPeriods: opts.minPeriods } : {}),
-              ...(opts.annualize !== undefined ? { annualize: opts.annualize } : {}),
-              ...(opts.ddof !== undefined ? { ddof: opts.ddof } : {}),
-              ...(opts.method !== undefined ? { method: opts.method } : {}),
-              ...(opts.zeroMean !== undefined ? { zeroMean: opts.zeroMean } : {}),
-              as: volCol as never,
-            }),
-          )
-          .untyped();
+        withVol = u.pipe(
+          realizedVol({
+            price: priceCol,
+            by: byList,
+            ...(opts.on !== undefined ? { on: opts.on as string } : {}),
+            ...(opts.orderBy !== undefined ? { orderBy: opts.orderBy } : {}),
+            ...(opts.window !== undefined ? { window: opts.window } : { rows: opts.rows ?? 20 }),
+            ...(opts.minPeriods !== undefined ? { minPeriods: opts.minPeriods } : {}),
+            ...(opts.annualize !== undefined ? { annualize: opts.annualize } : {}),
+            ...(opts.ddof !== undefined ? { ddof: opts.ddof } : {}),
+            ...(opts.method !== undefined ? { method: opts.method } : {}),
+            ...(opts.zeroMean !== undefined ? { zeroMean: opts.zeroMean } : {}),
+            as: volCol,
+          }),
+        );
       } else {
         const scale = Math.sqrt(annualize);
         const rows = opts.window === undefined ? (opts.rows ?? 20) : undefined;
@@ -181,59 +188,47 @@ export const volTargetWeights: <
                 orderBy: orderSpec,
                 minPeriods,
               };
-        const withRet = u
-          .assign((r) => ({
-            [sRetClean]: r[returnsCol!]!.cast(t.Float64).nanToNull(),
-          }))
-          .untyped();
+        const withRet = u.assign((r) => ({
+          [sRetClean]: r[returnsCol!]!.cast(t.Float64).nanToNull(),
+        }));
         withVol = zeroMean
           ? withRet
               .assign((r) => {
                 const ret = r[sRetClean]!.cast(t.Float64);
                 return { [sRetSq]: ret.mul(ret) };
               })
-              .untyped()
               .assign((r) => ({
                 [sMeanSq]: r[sRetSq]!.cast(t.Float64).mean().roll(rollOpts as never),
               }))
-              .untyped()
               .assign((r) => {
                 const m = r[sMeanSq]!.cast(t.Float64);
                 return {
                   [volCol]: when([[m.notNull().and(m.ge(0)), m.sqrt().mul(scale)]], null),
                 };
               })
-              .untyped()
-              .drop(sRetClean as never, sRetSq as never, sMeanSq as never)
-              .untyped()
+              .drop(sRetClean, sRetSq, sMeanSq)
           : withRet
               .assign((r) => ({
                 [volCol]: r[sRetClean]!.cast(t.Float64).std({ ddof: opts.ddof ?? 1 }).roll(rollOpts as never).mul(scale),
               }))
-              .untyped()
-              .drop(sRetClean as never)
-              .untyped();
+              .drop(sRetClean);
       }
 
-      const withRaw = withVol
-        .assign((r) => {
-          const v = r[volCol]!.cast(t.Float64);
-          const b = budgetCol !== undefined ? r[budgetCol]!.cast(t.Float64).nanToNull() : (lit(1, t.Float64) as unknown as QfFloatExpr);
-          const valid = v.notNull().and(v.gt(0)).and(b.notNull()).and(b.gt(0));
-          const raw = when([[valid, b.div(v)]], null);
-          return targetVol !== undefined
-            ? { [rawCol]: raw, [sBudgetSq]: when([[valid, b.mul(b)]], null) }
-            : { [rawCol]: raw };
-        })
-        .untyped();
+      const withRaw = withVol.assign((r) => {
+        const v = r[volCol]!.cast(t.Float64);
+        const b = budgetCol !== undefined ? r[budgetCol]!.cast(t.Float64).nanToNull() : (lit(1, t.Float64) as unknown as QfFloatExpr);
+        const valid = v.notNull().and(v.gt(0)).and(b.notNull()).and(b.gt(0));
+        const raw = when([[valid, b.div(v)]], null);
+        return targetVol !== undefined
+          ? { [rawCol]: raw, [sBudgetSq]: when([[valid, b.mul(b)]], null) }
+          : { [rawCol]: raw };
+      });
 
       // Single-scan same-timestamp cross-sectional normalization: partitioned on `eventTime` (`timeCol`) so `checkCausal()` certifies zero lookahead and zero `A-CTE-RESCAN`.
-      const withSums = withRaw
-        .assign((r) => ({
-          [sSumRaw]: r[rawCol]!.cast(t.Float64).sum().over({ by: [timeCol] }),
-          ...(targetVol !== undefined ? { [sSumBudgetSq]: r[sBudgetSq]!.cast(t.Float64).sum().over({ by: [timeCol] }) } : {}),
-        }))
-        .untyped();
+      const withSums = withRaw.assign((r) => ({
+        [sSumRaw]: r[rawCol]!.cast(t.Float64).sum().over({ by: [timeCol] }),
+        ...(targetVol !== undefined ? { [sSumBudgetSq]: r[sBudgetSq]!.cast(t.Float64).sum().over({ by: [timeCol] }) } : {}),
+      }));
 
       const shiftScope = { by: byList, orderBy: orderSpec };
 
@@ -246,15 +241,11 @@ export const volTargetWeights: <
               [weightCol]: when([[raw.notNull().and(sumRaw.notNull()).and(sumRaw.gt(0)), raw.div(sumRaw)]], null),
             };
           })
-          .untyped()
-          .drop(sSumRaw as never)
-          .untyped();
+          .drop(sSumRaw);
         if (lagWeights > 0) {
-          out = out
-            .assign((r) => ({
-              [weightCol]: r[weightCol]!.cast(t.Float64).shift(lagWeights, shiftScope as never),
-            }))
-            .untyped();
+          out = out.assign((r) => ({
+            [weightCol]: r[weightCol]!.cast(t.Float64).shift(lagWeights, shiftScope as never),
+          }));
         }
         return withOptionalRoles(out, {
           measures: Object.freeze([
@@ -278,7 +269,6 @@ export const volTargetWeights: <
             [portVolCol]: portVol,
           };
         })
-        .untyped()
         .assign((r) => {
           const pv = r[portVolCol]!.cast(t.Float64);
           const rawLev = lit(targetVol, t.Float64).div(pv) as unknown as QfFloatExpr;
@@ -290,7 +280,6 @@ export const volTargetWeights: <
             [levCol]: when([[pv.notNull().and(pv.gt(0)), levInner]], null),
           };
         })
-        .untyped()
         .assign((r) => {
           const w = r[weightCol]!.cast(t.Float64);
           const lev = r[levCol]!.cast(t.Float64);
@@ -298,18 +287,14 @@ export const volTargetWeights: <
             [scaledCol]: when([[w.notNull().and(lev.notNull()), w.mul(lev)]], null),
           };
         })
-        .untyped()
-        .drop(sSumRaw as never, sBudgetSq as never, sSumBudgetSq as never)
-        .untyped();
+        .drop(sSumRaw, sBudgetSq, sSumBudgetSq);
 
       if (lagWeights > 0) {
-        out = out
-          .assign((r) => ({
-            [weightCol]: r[weightCol]!.cast(t.Float64).shift(lagWeights, shiftScope as never),
-            [levCol]: r[levCol]!.cast(t.Float64).shift(lagWeights, shiftScope as never),
-            [scaledCol]: r[scaledCol]!.cast(t.Float64).shift(lagWeights, shiftScope as never),
-          }))
-          .untyped();
+        out = out.assign((r) => ({
+          [weightCol]: r[weightCol]!.cast(t.Float64).shift(lagWeights, shiftScope as never),
+          [levCol]: r[levCol]!.cast(t.Float64).shift(lagWeights, shiftScope as never),
+          [scaledCol]: r[scaledCol]!.cast(t.Float64).shift(lagWeights, shiftScope as never),
+        }));
       }
       return withOptionalRoles(out, {
         assumptions: Object.freeze([
@@ -404,14 +389,12 @@ export const rollingBeta: <
             [sY]: when([[valid, y]], null),
           };
         })
-        .untyped()
         .assign((r) => ({
           [sMeanX]: r[sX]!.cast(t.Float64).mean().roll(rollOpts as never),
           [sMeanY]: r[sY]!.cast(t.Float64).mean().roll(rollOpts as never),
           [sCov]: r[sY]!.cast(t.Float64).cov(r[sX]!.cast(t.Float64), { ddof: 0 }).roll(rollOpts as never),
           [sVarX]: r[sX]!.cast(t.Float64).var({ ddof: 0 }).roll(rollOpts as never),
         }))
-        .untyped()
         .assign((r) => {
           const mx = r[sMeanX]!.cast(t.Float64);
           const my = r[sMeanY]!.cast(t.Float64);
@@ -434,7 +417,6 @@ export const rollingBeta: <
             [betaCol]: when(ok, rawBeta, null),
           };
         })
-        .untyped()
         .assign((r) => {
           const mx = r[sMeanX]!.cast(t.Float64);
           const my = r[sMeanY]!.cast(t.Float64);
@@ -446,16 +428,7 @@ export const rollingBeta: <
             [residCol]: when([[beta.notNull().and(x.notNull()).and(y.notNull()), y.sub(beta.mul(x))]], null),
           };
         })
-        .untyped()
-        .drop(
-          sX as never,
-          sY as never,
-          sMeanX as never,
-          sMeanY as never,
-          sCov as never,
-          sVarX as never,
-        )
-        .untyped();
+        .drop(sX, sY, sMeanX, sMeanY, sCov, sVarX);
 
       return withOptionalRoles(out, {
         measures: Object.freeze([
@@ -634,12 +607,10 @@ export const rollingSharpe: <
       const out = frame
         .untyped()
         .assign((r) => ({ [sRet]: r[retCol]!.cast(t.Float64).nanToNull() }))
-        .untyped()
         .assign((r) => ({
           [sMean]: r[sRet]!.cast(t.Float64).mean().roll(rollOpts as never),
           [sStd]: r[sRet]!.cast(t.Float64).std({ ddof }).roll(rollOpts as never),
         }))
-        .untyped()
         .assign((r) => {
           const m = r[sMean]!.cast(t.Float64);
           const s = r[sStd]!.cast(t.Float64);
@@ -648,9 +619,7 @@ export const rollingSharpe: <
           const ok = m.notNull().and(s.notNull()).and(s.gt(0)).and(s.isFinite()).and(raw.isFinite());
           return { [outCol]: when(ok, raw, null) };
         })
-        .untyped()
-        .drop(sRet as never, sMean as never, sStd as never)
-        .untyped();
+        .drop(sRet, sMean, sStd);
 
       return withOptionalRoles(out, {
         measures: Object.freeze([
@@ -748,12 +717,10 @@ export const rollingSortino: <
             [sDownSq]: down,
           };
         })
-        .untyped()
         .assign((r) => ({
           [sMean]: r[sRet]!.cast(t.Float64).mean().roll(rollOpts as never),
           [sMeanDownSq]: r[sDownSq]!.cast(t.Float64).mean().roll(rollOpts as never),
         }))
-        .untyped()
         .assign((r) => {
           const m = r[sMean]!.cast(t.Float64);
           const mdsq = r[sMeanDownSq]!.cast(t.Float64);
@@ -763,9 +730,7 @@ export const rollingSortino: <
           const ok = m.notNull().and(dd.notNull()).and(dd.gt(0)).and(dd.isFinite()).and(raw.isFinite());
           return { [outCol]: when(ok, raw, null) };
         })
-        .untyped()
-        .drop(sRet as never, sDownSq as never, sMean as never, sMeanDownSq as never)
-        .untyped();
+        .drop(sRet, sDownSq, sMean, sMeanDownSq);
 
       return withOptionalRoles(out, {
         measures: Object.freeze([
@@ -822,32 +787,27 @@ export const portfolioExposure: <
       requireCol(frame, weightCol, { numeric: true, caller: "qf.portfolioExposure", label: "weight" });
       for (const c of byList) requireCol(frame, c, { caller: "qf.portfolioExposure", label: "by" });
 
-      const aggFn = (r: Readonly<Record<string, any>>) => {
-        const w = r[weightCol]!.cast(t.Float64).nanToNull();
-        const absW = w.abs();
-        const isLong = w.notNull().and(w.gt(0));
-        const isShort = w.notNull().and(w.lt(0));
-        const isActive = w.notNull().and(w.ne(0));
-        return {
-          [netCol]: w.sum(),
-          [grossCol]: absW.sum(),
-          [longCol]: when([[isLong, w]], lit(0, t.Float64)).sum(),
-          [shortCol]: when([[isShort, absW]], lit(0, t.Float64)).sum(),
-          [longCntCol]: count().where(isLong),
-          [shortCntCol]: count().where(isShort),
-          [posCntCol]: count().where(isActive),
-          [sSumSq]: w.mul(w).sum(),
-          [maxAbsCol]: absW.max(),
-        };
-      };
-
-      const base = frame.untyped();
-      const grouped =
-        byList.length > 0
-          ? base.groupBy(byList as never).agg(aggFn as never).untyped()
-          : base.agg(aggFn as never).untyped();
-
-      const out = grouped
+      const out = frame
+        .untyped()
+        .groupBy(byList)
+        .agg((r) => {
+          const w = r[weightCol]!.cast(t.Float64).nanToNull();
+          const absW = w.abs();
+          const isLong = w.notNull().and(w.gt(0));
+          const isShort = w.notNull().and(w.lt(0));
+          const isActive = w.notNull().and(w.ne(0));
+          return {
+            [netCol]: w.sum(),
+            [grossCol]: absW.sum(),
+            [longCol]: when([[isLong, w]], lit(0, t.Float64)).sum(),
+            [shortCol]: when([[isShort, absW]], lit(0, t.Float64)).sum(),
+            [longCntCol]: count().where(isLong),
+            [shortCntCol]: count().where(isShort),
+            [posCntCol]: count().where(isActive),
+            [sSumSq]: w.mul(w).sum(),
+            [maxAbsCol]: absW.max(),
+          };
+        })
         .assign((r) => {
           const gross = r[grossCol]!.cast(t.Float64);
           const sumSq = r[sSumSq]!.cast(t.Float64);
@@ -858,9 +818,7 @@ export const portfolioExposure: <
             [effNCol]: when([[hasGross, gSq.div(sumSq)]], null),
           };
         })
-        .untyped()
-        .drop(sSumSq as never)
-        .untyped();
+        .drop(sSumSq);
 
       const roled = withOptionalRoles(out, {
         measures: Object.freeze([
@@ -875,7 +833,7 @@ export const portfolioExposure: <
           Object.freeze([effNCol, nonAdditiveRole("Effective position count (1/HHI) cannot be summed or averaged.")] as const),
           Object.freeze([maxAbsCol, nonAdditiveRole("Maximum absolute position weight cannot be summed or averaged.")] as const),
         ]),
-      }).untyped();
+      });
 
       return (byList.length > 0 ? sortBySpecs(roled, byList.map((c) => asc(c))) : roled).typed<
         PortfolioExposureSchema<S, By, Prefix>
@@ -915,7 +873,7 @@ export const brinsonAttribution: <
     const wbCol = ident(opts.benchmarkWeight);
     const rpCol = ident(opts.portfolioReturn);
     const rbCol = ident(opts.benchmarkReturn);
-    const byList = byListOf(opts.by as string | readonly string[] | undefined).filter((c) => c !== sectorCol);
+    if (opts.by !== undefined) byListOf(opts.by as string | readonly string[]);
     const model = opts.model ?? "bf";
     if (model !== "bf" && model !== "bhb") {
       fail("E-TYPE", `qf.brinsonAttribution({ model }) must be "bf" or "bhb", got ${JSON.stringify(model)}.`);
@@ -946,12 +904,13 @@ export const brinsonAttribution: <
       requireCol(frame, wbCol, { numeric: true, caller: "qf.brinsonAttribution", label: "benchmarkWeight" });
       requireCol(frame, rpCol, { numeric: true, caller: "qf.brinsonAttribution", label: "portfolioReturn" });
       requireCol(frame, rbCol, { numeric: true, caller: "qf.brinsonAttribution", label: "benchmarkReturn" });
+      const byList = resolveByRole(frame, opts.by as string | readonly string[] | undefined, [sectorCol]);
       for (const c of byList) requireCol(frame, c, { caller: "qf.brinsonAttribution", label: "by" });
 
       const groupKeys = [...byList, sectorCol];
       const sectorAgg = frame
         .untyped()
-        .groupBy(groupKeys as never)
+        .groupBy(groupKeys)
         .agg((r) => {
           const wp = r[wpCol]!.cast(t.Float64).nanToNull().fillNull(0);
           const wb = r[wbCol]!.cast(t.Float64).nanToNull().fillNull(0);
@@ -966,7 +925,6 @@ export const brinsonAttribution: <
             [sRbMean]: rb.mean(),
           };
         })
-        .untyped()
         .assign((r) => {
           const wp = r[outWp]!.cast(t.Float64);
           const wb = r[outWb]!.cast(t.Float64);
@@ -981,13 +939,12 @@ export const brinsonAttribution: <
               ? {
                   [sTotalRb]:
                     byList.length > 0
-                      ? r[sWbRb]!.cast(t.Float64).sum().over({ by: byList as never })
+                      ? r[sWbRb]!.cast(t.Float64).sum().over({ by: byList })
                       : r[sWbRb]!.cast(t.Float64).sum().over(),
                 }
               : {}),
           };
         })
-        .untyped()
         .assign((r) => {
           const aw = r[outAw]!.cast(t.Float64);
           const wb = r[outWb]!.cast(t.Float64);
@@ -1002,11 +959,10 @@ export const brinsonAttribution: <
             [outInter]: inter,
             [outTot]: alloc.add(sel).add(inter),
           };
-        })
-        .untyped();
+        });
 
       const dropCols = [sWpRp, sWbRb, sRpMean, sRbMean, ...(model === "bf" ? [sTotalRb] : [])];
-      const cleaned = sectorAgg.drop(...(dropCols as never[])).untyped();
+      const cleaned = sectorAgg.drop(...dropCols);
       const roled = withOptionalRoles(cleaned, {
         measures: Object.freeze([
           Object.freeze([outWp, nonAdditiveRole("Portfolio sector weight cannot be summed across periods.")] as const),
@@ -1020,7 +976,7 @@ export const brinsonAttribution: <
           Object.freeze([outInter, additiveRole()] as const),
           Object.freeze([outTot, additiveRole()] as const),
         ]),
-      }).untyped();
+      });
 
       return sortBySpecs(roled, groupKeys.map((c) => asc(c))).typed<BrinsonAttributionSchema<S, Sector, By, Prefix>>();
     }) as FrameFn<S, BrinsonAttributionSchema<S, Sector, By, Prefix>>;
@@ -1041,7 +997,7 @@ export const periodReturns: <
   opts: PeriodReturnsOptions<S, By, PeriodCol, As>,
 ) => FrameFn<S, PeriodReturnsSchema<S, By, PeriodCol, As>> = /* @__PURE__ */ takes(
   "qf.periodReturns",
-  "1 time price returns by period tz periodCol as tieBreak",
+  "1 on time price returns by period tz periodCol as tieBreak",
   <
     S extends Schema = DynamicSchema,
     const By extends keyof S & string = never,
@@ -1051,6 +1007,7 @@ export const periodReturns: <
     opts: PeriodReturnsOptions<S, By, PeriodCol, As>,
   ): FrameFn<S, PeriodReturnsSchema<S, By, PeriodCol, As>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.periodReturns() takes an options record.");
+    const explicitTime = resolveTimeAlias(opts.on as string | undefined, opts.time as string | undefined, "qf.periodReturns", "time");
     const hasPrice = opts.price !== undefined;
     const hasReturns = opts.returns !== undefined;
     if (hasPrice === hasReturns) {
@@ -1065,7 +1022,7 @@ export const periodReturns: <
     const tz = requireTz(opts.tz, "qf.periodReturns");
     const periodCol = ident(opts.periodCol ?? "period_end");
     const outCol = ident(opts.as ?? "period_return");
-    const byList = byListOf(opts.by as string | readonly string[] | undefined).filter((c) => c !== periodCol);
+    if (opts.by !== undefined) byListOf(opts.by as string | readonly string[]);
     const tieBreakList = byListOf(opts.tieBreak);
 
     const sLogSum = "__qf_pr_log_sum";
@@ -1076,10 +1033,11 @@ export const periodReturns: <
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "qf.periodReturns");
-      const timeCol = resolveTimeCol(frame, opts.time as string | undefined, "date");
+      const timeCol = resolveTimeCol(frame, explicitTime, "date");
       const timeRt = requireTemporalCol(frame, timeCol, "qf.periodReturns", "time");
       if (priceCol !== undefined) requireCol(frame, priceCol, { numeric: true, caller: "qf.periodReturns", label: "price" });
       if (retCol !== undefined) requireCol(frame, retCol, { numeric: true, caller: "qf.periodReturns", label: "returns" });
+      const byList = resolveByRole(frame, opts.by as string | readonly string[] | undefined, [periodCol]);
       for (const c of byList) requireCol(frame, c, { caller: "qf.periodReturns", label: "by" });
       for (const c of tieBreakList) requireCol(frame, c, { caller: "qf.periodReturns", label: "tieBreak" });
 
@@ -1087,16 +1045,14 @@ export const periodReturns: <
       const withPeriod = frame
         .untyped()
         .filter((r) => r[timeCol]!.notNull())
-        .untyped()
         .assign((r) => ({
           [periodCol]: periodEndDateExpr(r[timeCol]!, period, timeRt, tz),
-        }))
-        .untyped();
+        }));
 
       let out: Frame<DynamicSchema>;
       if (retCol !== undefined) {
         out = withPeriod
-          .groupBy(groupKeys as never)
+          .groupBy(groupKeys)
           .agg((r) => {
             const ret = r[retCol]!.cast(t.Float64).nanToNull();
             const gross = ret.add(1);
@@ -1109,7 +1065,6 @@ export const periodReturns: <
               [sZeroCnt]: count().where(ret.notNull().and(gross.eq(0))),
             };
           })
-          .untyped()
           .assign((r) => {
             const obs = r["obs"]!.cast(t.Int64);
             const neg = r[sNegCnt]!.cast(t.Int64);
@@ -1125,27 +1080,20 @@ export const periodReturns: <
               ),
             };
           })
-          .untyped()
-          .drop(sLogSum as never, sNegCnt as never, sZeroCnt as never)
-          .untyped();
+          .drop(sLogSum, sNegCnt, sZeroCnt);
       } else {
-        const cleanPx = withPeriod
-          .assign((r) => ({ [sEndPx]: r[priceCol!]!.cast(t.Float64).nanToNull() }))
-          .untyped();
-        const perPeriod = cleanPx
-          .groupBy(groupKeys as never)
-          .agg((r) => {
-            const px = r[sEndPx]!.cast(t.Float64);
-            const argKey =
-              tieBreakList.length > 0
-                ? [r[timeCol]!, ...tieBreakList.map((c) => r[c]!)]
-                : r[timeCol]!;
-            return {
-              obs: count().where(px.notNull()),
-              [sEndPx]: px.argMax(argKey as never).where(px.notNull()),
-            };
-          })
-          .untyped();
+        const cleanPx = withPeriod.assign((r) => ({ [sEndPx]: r[priceCol!]!.cast(t.Float64).nanToNull() }));
+        const perPeriod = cleanPx.groupBy(groupKeys).agg((r) => {
+          const px = r[sEndPx]!.cast(t.Float64);
+          const argKey =
+            tieBreakList.length > 0
+              ? [r[timeCol]!, ...tieBreakList.map((c) => r[c]!)]
+              : r[timeCol]!;
+          return {
+            obs: count().where(px.notNull()),
+            [sEndPx]: px.argMax(argKey as never).where(px.notNull()),
+          };
+        });
         const shiftScope = {
           ...(byList.length > 0 ? { by: byList } : {}),
           orderBy: [asc(periodCol)],
@@ -1154,7 +1102,6 @@ export const periodReturns: <
           .assign((r) => ({
             [sPrevPx]: r[sEndPx]!.cast(t.Float64).shift(1, shiftScope as never),
           }))
-          .untyped()
           .assign((r) => {
             const cur = r[sEndPx]!.cast(t.Float64);
             const prev = r[sPrevPx]!.cast(t.Float64);
@@ -1162,9 +1109,7 @@ export const periodReturns: <
               [outCol]: when([[cur.notNull().and(prev.notNull()).and(prev.gt(0)), cur.div(prev).sub(1)]], null),
             };
           })
-          .untyped()
-          .drop(sEndPx as never, sPrevPx as never)
-          .untyped();
+          .drop(sEndPx, sPrevPx);
       }
 
       const roled = withOptionalRoles(out, {
@@ -1172,7 +1117,7 @@ export const periodReturns: <
         ...(byList.length > 0 ? { entityKeys: Object.freeze([...byList]) } : {}),
         uniqueOrder: true as const,
         measures: Object.freeze([Object.freeze(["obs", additiveRole()] as const)]),
-      }).untyped();
+      });
 
       return sortBySpecs(roled, groupKeys.map((c) => asc(c))).typed<PeriodReturnsSchema<S, By, PeriodCol, As>>();
     }) as FrameFn<S, PeriodReturnsSchema<S, By, PeriodCol, As>>;

@@ -4,13 +4,13 @@
 --   chdf 0.5.0
 --   scan(chdf, runs)
 --     .filter(status.eq('completed':String))
---     .filter(created_at.startOfQuarter(tz: 'UTC').ge(20454:Date32).and(created_at.plus(length: 1d).gt(1767225600:DateTime('UTC'))))
+--     .filter(created_at.startOfQuarter().ge(20454:Date32).and(created_at.plus(length: 1d).gt(1767225600:DateTime('UTC'))))
 --     .withRoles(identifiers: [['head_sha', { scheme: 'git_sha' }]])
 --     .assign(head_sha_raw: head_sha.unbrand())
 --     .join(scan(chdf, pulls).select(number: number, head_sha: head_sha).rename(head_sha: head_sha_raw), on: ['head_sha_raw'], expect: 'm:1')
 --     .select(id: id, number: number, workflow: workflow, head_sha_raw: head_sha_raw, created_at: created_at)
 --     .sortBy(id.asc())
--- plan 14c81e9c6cb278a0a02cf11a90a277e9
+-- plan bd662f22683eeb30005c7c16b9b90a0f
 SELECT _chdf_2.`_chdf_l0` AS `id`, _chdf_3.`_chdf_r0` AS `number`, _chdf_2.`_chdf_l1` AS `workflow`, _chdf_2.`_chdf_l3` AS `head_sha_raw`, _chdf_2.`_chdf_l2` AS `created_at` FROM (SELECT _chdf_0.`id` AS `_chdf_l0`, _chdf_0.`workflow` AS `_chdf_l1`, _chdf_0.`created_at` AS `_chdf_l2`, _chdf_0.`head_sha` AS `_chdf_l3` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) AND ((dateTrunc('quarter', toDate32(_chdf_0.`created_at`, {_chdf_p1:String})) >= {_chdf_p2:Date32}) AND (plus(_chdf_0.`created_at`, toIntervalSecond({_chdf_p3:Int64})) > {_chdf_p4:DateTime('UTC')}))) AS _chdf_2 ALL INNER JOIN (SELECT _chdf_1.`number` AS `_chdf_r0`, _chdf_1.`head_sha` AS `_chdf_r1` FROM `chdf`.`pulls` AS _chdf_1) AS _chdf_3 ON (_chdf_2.`_chdf_l3` = _chdf_3.`_chdf_r1`) ORDER BY _chdf_2.`_chdf_l0` ASC NULLS LAST
 -- _chdf_p0 String = "completed"
 -- _chdf_p1 String = "UTC"

@@ -1082,5 +1082,41 @@ test("§5.6, L8, L9, L10, L11, L12 [fixture]: #537 queryLogSummary uses str.extr
   assert.equal(ops.refreshableViewHealth, refreshableViewHealth);
 });
 
+test("§5.6, L9, L11 [fixture]: (decision 0190, #573) ops uniform on time-column alias matches time/createTimeCol and rejects passing both", () => {
+  assert.equal(
+    planHash(qlogFrame().pipe(queryLogSummary({ on: "event_time", window: "2h" })).toIR()),
+    planHash(qlogFrame().pipe(queryLogSummary({ time: "event_time", window: "2h" })).toIR()),
+  );
+  assert.equal(
+    planHash(qlogFrame().pipe(slowQueries({ on: "event_time", window: "2h" })).toIR()),
+    planHash(qlogFrame().pipe(slowQueries({ time: "event_time", window: "2h" })).toIR()),
+  );
+  assert.equal(
+    planHash(qlogFrame().pipe(fullScanQueries({ on: "event_time", window: "2h" })).toIR()),
+    planHash(qlogFrame().pipe(fullScanQueries({ time: "event_time", window: "2h" })).toIR()),
+  );
+  assert.equal(
+    planHash(mutsFrame().pipe(stuckMutations({ on: "create_time" })).toIR()),
+    planHash(mutsFrame().pipe(stuckMutations({ createTimeCol: "create_time" })).toIR()),
+  );
+  assert.deepEqual(
+    db.run(qlogFrame().pipe(queryLogSummary({ on: "event_time", window: "2h" })), {}, {}, {}, FIXED_NOW),
+    db.run(qlogFrame().pipe(queryLogSummary({ time: "event_time", window: "2h" })), {}, {}, {}, FIXED_NOW),
+  );
+  assert.deepEqual(
+    db.run(mutsFrame().pipe(stuckMutations({ on: "create_time" })), {}, {}, {}, FIXED_NOW),
+    db.run(mutsFrame().pipe(stuckMutations({ createTimeCol: "create_time" })), {}, {}, {}, FIXED_NOW),
+  );
+
+  for (const call of [
+    () => queryLogSummary({ on: "event_time", time: "event_time" } as never),
+    () => slowQueries({ on: "event_time", time: "event_time" } as never),
+    () => fullScanQueries({ on: "event_time", time: "event_time" } as never),
+    () => stuckMutations({ on: "create_time", createTimeCol: "create_time" } as never),
+  ]) {
+    assert.throws(call, (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  }
+});
+
 
 
