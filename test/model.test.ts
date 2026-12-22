@@ -2903,3 +2903,47 @@ test("L11 [fixture]: createModel replays groupArray, groupUniqArray, stringAgg, 
   assert.equal(rows[1]!["a2"], "z");
   eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
 });
+
+test("decision 0182 (§4.3, #570) [fixture]: standalone summarize() and rollup() accept SemanticTable directly with identical plans", () => {
+  const orders = core
+    .tableRef("shop", "orders", {
+      sym: t.String,
+      qty: t.UInt32,
+      px: t.Float64,
+    })
+    .withRoles({
+      measures: [
+        ["qty", { kind: "additive" }],
+        ["px", { kind: "nonAdditive", reason: "unit price" }],
+      ],
+    });
+  const m = core.createModel(
+    { shop: { orders } },
+    {
+      shop: {
+        orders: {
+          measures: (r) => ({
+            total_qty: r.qty.sum(),
+            n: count(),
+          }),
+        },
+      },
+    },
+  );
+  const sDirect = core.summarize(m.db.shop.orders, { by: "sym", measures: ["total_qty", "n"] });
+  const sMethod = m.db.shop.orders.summarize({ by: "sym", measures: ["total_qty", "n"] });
+  assert.equal(core.planHash(sDirect.toIR()), core.planHash(sMethod.toIR()));
+
+  const rDirect = core.rollup(m.db.shop.orders, { by: "sym", columns: ["qty"] });
+  const rMethod = m.db.shop.orders.rollup({ by: "sym", columns: ["qty"] });
+  assert.equal(core.planHash(rDirect.toIR()), core.planHash(rMethod.toIR()));
+
+  assert.throws(() => core.rollup(m.db.shop.orders), /E-ROLE/);
+  assert.throws(() => m.db.shop.orders.rollup(), /E-ROLE/);
+
+  const ledger = core
+    .tableRef("shop", "ledger", { sym: t.String, qty: t.UInt32 })
+    .withRoles({ measures: [["qty", { kind: "additive" }]] });
+  const m2 = core.createModel({ shop: { ledger } });
+  assert.equal(core.planHash(core.rollup(m2.db.shop.ledger).toIR()), core.planHash(m2.db.shop.ledger.rollup().toIR()));
+});

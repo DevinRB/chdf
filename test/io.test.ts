@@ -1075,4 +1075,21 @@ test("L5, L10 [fixture]: fromRows() infers static keyof Row column names without
   assert.equal(empty.first(), undefined);
 });
 
+test("L5, L10 [fixture]: (decision 0182, #570) toCsv, toTsv, and toNdjson accept AnyTable alongside Table<S>", () => {
+  const typedTbl = fromRows(
+    [
+      { id: 1n, tag: "alpha", note: null },
+      { id: 9_007_199_254_740_993n, tag: "beta", note: "ok" },
+    ],
+    { columns: { id: t.Int64, tag: t.String, note: t.Nullable(t.String) } },
+  );
+  const anyTbl: import("../spec/contracts.ts").AnyTable = typedTbl;
+  assert.equal(toCsv(anyTbl), toCsv(typedTbl));
+  assert.equal(toTsv(anyTbl), toTsv(typedTbl));
+  assert.equal(toNdjson(anyTbl), toNdjson(typedTbl));
+  assert.equal(toJson(anyTbl), toJson(typedTbl));
+  assert.equal(toMarkdown(anyTbl), toMarkdown(typedTbl));
+  assert.equal(toLocal(anyTbl).filter((r) => r["tag"]!.eq("beta")).collect().numRows, 1);
+});
+
 

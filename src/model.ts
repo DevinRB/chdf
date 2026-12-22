@@ -3465,6 +3465,10 @@ export const summarize = /* @__PURE__ */ takes("summarize", 2, (first: unknown, 
   };
 }) as {
   <S extends Schema, const Spec extends SummarizeSpec<S>>(frame: Frame<S>, spec: Spec): Frame<SummarizedSchema<S, Spec>>;
+  <S extends Schema, M extends string, D extends string, const Spec extends SummarizeSpec<S, M, D>>(
+    table: SemanticTable<S, M, D>,
+    spec: Spec,
+  ): Frame<SummarizedSchema<S, Spec>>;
   <S extends Schema>(spec: SummarizeSpec<S>): (frame: Frame<S>) => Frame<Schema>;
 };
 
@@ -3481,6 +3485,10 @@ export const rollup = /* @__PURE__ */ takes("rollup", 2, (first?: unknown, secon
   };
 }) as {
   <S extends Schema>(frame: Frame<S>, spec?: RollupSpec<S>): Frame<Schema>;
+  <S extends Schema, M extends string = string, D extends string = string>(
+    table: SemanticTable<S, M, D>,
+    spec?: RollupSpec<S>,
+  ): Frame<Schema>;
   <S extends Schema>(spec?: RollupSpec<S>): (frame: Frame<S>) => Frame<Schema>;
 };
 

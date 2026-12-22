@@ -1139,7 +1139,7 @@ function quoteDelimitedField(text: string, delimiter: string): string {
   return text;
 }
 
-function writeDelimited(table: Table<Schema>, defaultDelimiter: string, options: DelimitedWriteOptions = {}): string {
+function writeDelimited(table: AnyTable, defaultDelimiter: string, options: DelimitedWriteOptions = {}): string {
   const delimiter = options.delimiter ?? defaultDelimiter;
   if (delimiter.length !== 1 || delimiter === '"' || delimiter === "\r" || delimiter === "\n") {
     fail("E-TYPE", `Delimiter must be a single character other than quote or newline, got ${JSON.stringify(delimiter)}.`);
@@ -1177,13 +1177,13 @@ function writeDelimited(table: Table<Schema>, defaultDelimiter: string, options:
   return out;
 }
 
-/** Serialize an immutable `chdf` `Table` to RFC-4180 CSV text without float precision loss (L5, L10). */
-export function toCsv(table: Table<Schema>, options?: DelimitedWriteOptions): string {
+/** Serialize an immutable `chdf` `Table` or `AnyTable` to RFC-4180 CSV text without float precision loss (L5, L10). */
+export function toCsv(table: AnyTable, options?: DelimitedWriteOptions): string {
   return writeDelimited(table, ",", options);
 }
 
-/** Serialize an immutable `chdf` `Table` to TSV text without float precision loss (L5, L10). */
-export function toTsv(table: Table<Schema>, options?: DelimitedWriteOptions): string {
+/** Serialize an immutable `chdf` `Table` or `AnyTable` to TSV text without float precision loss (L5, L10). */
+export function toTsv(table: AnyTable, options?: DelimitedWriteOptions): string {
   return writeDelimited(table, "\t", options);
 }
 
@@ -1238,8 +1238,8 @@ export function toJson(table: AnyTable, options: JsonWriteOptions = {}): string 
   return JSON.stringify(toSerializableRows(table, options), null, indent);
 }
 
-/** Serialize an immutable `chdf` `Table` to newline-delimited JSON (NDJSON / JSONEachRow) (L5, L10). */
-export function toNdjson(table: Table<Schema>, options: Omit<JsonWriteOptions, "pretty"> = {}): string {
+/** Serialize an immutable `chdf` `Table` or `AnyTable` to newline-delimited JSON (NDJSON / JSONEachRow) (L5, L10). */
+export function toNdjson(table: AnyTable, options: Omit<JsonWriteOptions, "pretty"> = {}): string {
   const mode = options.bigintAsString ?? "unsafe";
   const names = table.columns.map((c) => c.name);
   const cols = names.map((name) => table.col(name));

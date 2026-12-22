@@ -520,7 +520,7 @@ export const traceRoles: (opts?: OtelTraceColumns) => ScopedRoles<never> = /* @_
           }),
         ] as const),
       ]),
-    });
+    }) as unknown as ScopedRoles<never>;
   },
 );
 
@@ -534,7 +534,7 @@ export const logRoles: (opts?: OtelLogColumns) => ScopedRoles<never> = /* @__PUR
     return Object.freeze({
       eventTime: timeCol,
       entityKeys: Object.freeze([serviceCol]),
-    });
+    }) as unknown as ScopedRoles<never>;
   },
 );
 

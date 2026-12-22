@@ -1098,7 +1098,31 @@ export class Fr {
       const asofSources = new Map(this.#sources);
       for (const [k, v] of other.#sources) asofSources.set(k, v);
       const sided = namespace(other.cols, undefined, "right", dictsOfSources(asofSources, this.#dicts, other.#dicts));
-      const tieBreak = options.tieBreak === "unique" ? "unique" : Object.freeze(other.#names(options.tieBreak, "tieBreak").map((name) => sortKey(name, () => sided[name]!.node)));
+      let tieBreak: "unique" | readonly SortKey[];
+      if (options.tieBreak === "unique") {
+        tieBreak = "unique";
+      } else {
+        const rawTb = list(options.tieBreak);
+        if (!rawTb.length) fail("E-TYPE", "tieBreak needs at least one column.");
+        const seenTb = new Set<string>();
+        tieBreak = Object.freeze(
+          rawTb.map((item) => {
+            const spec = item !== null && typeof item === "object" && !isEx(item) ? (item as { by?: unknown; collate?: unknown }) : undefined;
+            return sortKey(item, (by) => {
+              if (typeof by !== "string") {
+                fail("E-TYPE", "asofJoin() tieBreak entries must be right-side column names or sort-key specs.");
+              }
+              const col = other.#has(by);
+              if (seenTb.has(col.name)) fail("E-DUPCOL", `tieBreak names ${JSON.stringify(col.name)} twice.`);
+              seenTb.add(col.name);
+              if (spec?.collate !== undefined && col.rt.kind !== "string" && col.rt.kind !== "any") {
+                fail("E-TYPE", `collate (${JSON.stringify(spec.collate)}) requires a String sort key, not ${col.rt.text || col.rt.kind} (S19).`);
+              }
+              return sided[col.name]?.node ?? Object.freeze({ kind: "col", name: col.name, side: "right" });
+            });
+          }),
+        );
+      }
       const status: Col[] = [];
       let validate: { valid: Node; statusAs: string } | null = null;
       if (options.validateMatch !== undefined) {

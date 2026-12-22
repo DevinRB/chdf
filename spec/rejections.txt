@@ -192,3 +192,15 @@ TS2353  LocalFrame.semiJoin does not accept suffix
 TS2345  LocalFrame.antiJoin rejects differing nominal entity-ID brands
 TS2345  LocalFrame.col rejects unknown column name
 TS2322  Connection.inline rejects wrong cell value type for declared column spec
+TS2769  when() rejects mixing row condition with aggregate outcome
+TS2769  when() rejects mixing aggregate condition with row outcome
+TS2769  summarize(semanticTable, spec) rejects unknown declared measure
+TS2769  rollup(semanticTable, spec) rejects unknown column
+TS2322  ScopedRoles rejects unknown eventTime column
+TS2322  ScopedRoles rejects unknown entityKeys column
+TS2322  ScopedRoles rejects unknown knownAt column
+TS2322  ScopedRoles rejects unknown recordedAt column
+TS2322  ScopedRoles rejects unknown measures column
+TS2322  ScopedRoles rejects unknown ratio denominator column
+TS2322  ResampleOptions.by rejects unknown single column key
+TS2322  asofJoin.tieBreak SortKeySpec rejects unknown right-side column

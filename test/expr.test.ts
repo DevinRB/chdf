@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { ChdfError, ago, count, cumeDist, denseRank, desc, dictGet, expr as typedExpr, fn, lit, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, subquery, t, tableRef, when, where, type TFloat } from "../src/index.ts";
+import { ChdfError, ago, coalesce, count, cumeDist, denseRank, desc, dictGet, expr as typedExpr, fn, greatest, least, lit, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, subquery, t, tableRef, when, where, type TFloat, type TStr } from "../src/index.ts";
 import { REDUCTIONS, parseFormula } from "../src/formula.ts";
 import { Engine } from "../dogfood/engine.ts";
 import functions from "../spec/data/functions.json" with { type: "json" };
@@ -130,13 +130,15 @@ test("§5.4, S23 [fixture]: top-level formulas defer binding to frame verbs and 
   const loose = expr`price * qty > fee`;
   assert.equal(trades.filter(loose as never).sql().sql, trades.filter((r: Row) => r.price.mul(r.qty).gt(r.fee)).sql().sql);
   assert.deepEqual((loose as unknown as { node: unknown }).node, { kind: "bin", op: "GT", lhs: { kind: "bin", op: "MUL", lhs: { kind: "col", name: "price" }, rhs: { kind: "col", name: "qty" } }, rhs: { kind: "col", name: "fee" } });
-  // Top-level formula with literals defers literal typing until bound to a typed frame verb (decision 0081).
+  // Top-level formula with literals defers literal typing until bound to a typed frame verb (decisions 0081, 0182).
   const doubled = expr`price * 2`;
   assert.equal(planHash(trades.assign({ p2: doubled }).toIR()), planHash(trades.assign((r: Row) => ({ p2: r.price.mul(2) })).toIR()));
-  // Schemaless frames or unbound fluent calls reject literals beside unknown types (S23).
+  assert.equal(planHash(trades.assign({ p3: doubled.add(1) }).toIR()), planHash(trades.assign((r: Row) => ({ p3: r.price.mul(2).add(1) })).toIR()));
+  // Schemaless frames still reject literals beside unknown types (S23).
   const schemaless: any = tableRef("market", "trades");
   assert.throws(() => schemaless.assign({ p2: doubled }), (error: ChdfError) => error.code === "E-TYPE" && /type unknown/.test(error.message));
-  assert.throws(() => doubled.add(1), (error: ChdfError) => error.code === "E-TYPE" && /type unknown/.test(error.message));
+  assert.throws(() => schemaless.assign({ p3: doubled.add(1) }), (error: ChdfError) => error.code === "E-TYPE" && /type unknown/.test(error.message));
+  assert.throws(() => schemaless.col("price").add(1), (error: ChdfError) => error.code === "E-TYPE" && /type unknown/.test(error.message));
   // Unknown column names fail E-NAME with nearest-match suggestion.
   assert.throws(() => trades.select(() => ({ v: expr`prise * 2` })), (error: ChdfError) => error.code === "E-NAME" && error.message === 'E-NAME: Formula "prise * 2" references unknown column "prise". Did you mean "price"?');
   assert.throws(() => trades.select({ v: expr`prise * 2` }), (error: ChdfError) => error.code === "E-NAME" && error.message === 'E-NAME: Formula "prise * 2" references unknown column "prise". Did you mean "price"?');
@@ -849,6 +851,124 @@ test("L8, L11 [fixture]: formula parity covers ranking/ewm kernels, .where()/.di
   assert.throws(() => tbl.select({ bad: expr`if(ok)` }), (e: ChdfError) => e.code === "E-TYPE");
   assert.throws(() => tbl.select({ bad: expr`if(ok, 1, 2, 3)` }), (e: ChdfError) => e.code === "E-TYPE");
   assert.throws(() => tbl.select({ bad: expr`when(ok)` }), (e: ChdfError) => e.code === "E-TYPE");
+});
+
+test("S12, S23 [fixture]: (§5.2, §5.4, decision 0182, #570) deferred formulas forward chained methods outside callbacks, Agg-grain when() preserves exact nullability, and arr.at/slice accept Placeholder", () => {
+  // 1. Deferred formula chained row methods outside callbacks match fluent callbacks identically
+  const p2 = typedExpr<TFloat>`price * 2`;
+  const fee0 = typedExpr<TFloat>`fee + 1`;
+  const deferredRow = trades.select({
+    rounded: p2.round(2),
+    casted: typedExpr`price * 2`.cast(t.Int64),
+    filled: fee0.fillNull(0),
+    is_null: typedExpr`fee + 1`.isNull(),
+    not_null: typedExpr`fee + 1`.notNull(),
+    abs_neg: p2.neg().abs(),
+    flr: p2.floor(),
+    cl: p2.ceil(),
+    arith: p2.add(1).sub(0.5).mul(3).div(2),
+    cmps: p2.gt(10).and(p2.ge(10)).and(p2.lt(500)).and(p2.le(500)).and(p2.ne(0)).or(p2.eq(1)),
+    isin_sym: typedExpr<TStr>`symbol`.isIn(["SPY", "QQQ"]),
+    btw: p2.between(1, 100),
+    neg_where: where`price > 5`.not(),
+    comb_where: where`price > 5`.and(where`qty >= 1`).or(where`flag = true`),
+  });
+  const fluentRow = trades.select((r: Row) => ({
+    rounded: r.price.mul(2).round(2),
+    casted: r.price.mul(2).cast(t.Int64),
+    filled: r.fee.add(1).fillNull(0),
+    is_null: r.fee.add(1).isNull(),
+    not_null: r.fee.add(1).notNull(),
+    abs_neg: r.price.mul(2).neg().abs(),
+    flr: r.price.mul(2).floor(),
+    cl: r.price.mul(2).ceil(),
+    arith: r.price.mul(2).add(1).sub(0.5).mul(3).div(2),
+    cmps: r.price.mul(2).gt(10).and(r.price.mul(2).ge(10)).and(r.price.mul(2).lt(500)).and(r.price.mul(2).le(500)).and(r.price.mul(2).ne(0)).or(r.price.mul(2).eq(1)),
+    isin_sym: r.symbol.isIn(["SPY", "QQQ"]),
+    btw: r.price.mul(2).between(1, 100),
+    neg_where: r.price.gt(5).not(),
+    comb_where: r.price.gt(5).and(r.qty.ge(1)).or(r.flag.eq(true)),
+  }));
+  assert.equal(planHash(deferredRow.toIR()), planHash(fluentRow.toIR()));
+
+  // 2. Deferred formula chained reductions, conditional reductions, windows, and Agg-grain when()/coalesce()
+  const deferredAgg = trades.groupBy("symbol").agg({
+    s: p2.sum(),
+    m: p2.mean(),
+    lo: p2.min(),
+    hi: p2.max(),
+    c: p2.count(),
+    nu: p2.nunique(),
+    sd: p2.std(),
+    vr: p2.var(),
+    cond_s: p2.sum().where(where`qty > 1`),
+    tier: when([[p2.sum().gt(100), "big"], [p2.sum().gt(10), "mid"]], "small"),
+    best: coalesce(fee0.sum(), 0),
+    best_lit: coalesce(fee0.sum(), lit(0, t.Float64) as never),
+  });
+  const fluentAgg = trades.groupBy("symbol").agg((r: Row) => ({
+    s: r.price.mul(2).sum(),
+    m: r.price.mul(2).mean(),
+    lo: r.price.mul(2).min(),
+    hi: r.price.mul(2).max(),
+    c: r.price.mul(2).count(),
+    nu: r.price.mul(2).nunique(),
+    sd: r.price.mul(2).std(),
+    vr: r.price.mul(2).var(),
+    cond_s: r.price.mul(2).sum().where(r.qty.gt(1)),
+    tier: when([[r.price.mul(2).sum().gt(100), "big"], [r.price.mul(2).sum().gt(10), "mid"]], "small"),
+    best: coalesce(r.fee.add(1).sum(), 0),
+    best_lit: coalesce(r.fee.add(1).sum(), lit(0, t.Float64) as never),
+  }));
+  assert.equal(planHash(deferredAgg.toIR()), planHash(fluentAgg.toIR()));
+
+  const deferredWin = trades.assign({
+    win_sum: p2.sum().over({ by: "symbol" }),
+  });
+  const fluentWin = trades.assign((r: Row) => ({
+    win_sum: r.price.mul(2).sum().over({ by: r.symbol }),
+  }));
+  assert.equal(planHash(deferredWin.toIR()), planHash(fluentWin.toIR()));
+
+  // 3. Agg-grain when() exact nullability & scalar subquery() outcomes + coalesce/greatest/least with subquery()
+  const typedTrades = tableRef("market", "trades", {
+    price: t.Float64,
+    qty: t.UInt32,
+    fee: t.Nullable(t.Float64),
+    symbol: t.String,
+    tags: t.Array(t.String),
+  });
+  const globalMaxPrice = typedTrades.agg((r) => ({ m: r.price.max() }));
+  const aggChecked = typedTrades.groupBy("symbol").agg((r) => ({
+    tier_nonnull: when([[r.price.sum().gt(100), "hi"], [r.price.sum().gt(10), "mid"]], "lo"),
+    tier_omit: when([[r.price.sum().gt(100), "hi"]]),
+    tier_null: when([[r.price.sum().gt(100), "hi"]], null),
+    sum_or_zero: when([[count().gt(0), r.price.sum()]], 0),
+    sum_or_subq: when([[count().gt(0), r.price.sum()]], subquery(globalMaxPrice)),
+    fee_or_subq: coalesce(r.fee.mean(), subquery(globalMaxPrice)),
+    hi_vs_subq: greatest(r.price.max(), subquery(globalMaxPrice)),
+    lo_vs_subq: least(r.price.min(), subquery(globalMaxPrice)),
+  }));
+  const infoMap = new Map(aggChecked.info().fields.map((f) => [f.name, f]));
+  assert.equal(infoMap.get("tier_nonnull")!.nullable, false);
+  assert.equal(infoMap.get("tier_omit")!.nullable, true);
+  assert.equal(infoMap.get("tier_null")!.nullable, true);
+  assert.equal(infoMap.get("sum_or_zero")!.nullable, false);
+  assert.equal(infoMap.get("sum_or_subq")!.nullable, true);
+  assert.equal(infoMap.get("fee_or_subq")!.nullable, true);
+  assert.equal(infoMap.get("hi_vs_subq")!.nullable, true);
+  assert.equal(infoMap.get("lo_vs_subq")!.nullable, true);
+
+  // 4. arr.at() and arr.slice() accept Placeholder<string>
+  const arrParamFrame = typedTrades.select((r) => ({
+    elem: r.tags.arr.at(param("idx")),
+    sub1: r.tags.arr.slice(param("off")),
+    sub2: r.tags.arr.slice(param("off"), param("len")),
+  }));
+  const compiledArr = arrParamFrame.bind({ idx: 1, off: 2, len: 3 }).sql();
+  assert.ok(compiledArr.sql.includes("{idx:Int64}"));
+  assert.ok(compiledArr.sql.includes("{off:Int64}"));
+  assert.ok(compiledArr.sql.includes("{len:Int64}"));
 });
 
 
