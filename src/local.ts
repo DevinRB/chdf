@@ -47,11 +47,14 @@ import type {
   LocalFrame,
   LocalFrameOptions,
   Profile,
+  InferredInlineSchema,
   ResultColumn,
   ResultMeta,
   RowOf,
   SampleSpec,
   Schema,
+  SchemaOfSpec,
+  SchemaSpec,
   Table,
   ValueItem,
   ValueList,
@@ -135,6 +138,7 @@ import {
 } from "./result.ts";
 import { walkExpr } from "./rewrite.ts";
 import { NONE, derivedRoleAdvisories, incoherent, named, report, step, type Facts } from "./roles.ts";
+import { isTypeSpec, resolveSchemaSpec, rowsToTable } from "./rows.ts";
 import {
   localFrameData,
   localSubquery,
@@ -146,7 +150,7 @@ import {
   tableSemantics,
 } from "./semantics.ts";
 import { keep, slotType, sourceKey, type Col } from "./sql.ts";
-import { atMost, given, strict } from "./takes.ts";
+import { atMost, given, isPlainObject, strict } from "./takes.ts";
 import {
   ANY,
   BOOL,
@@ -9706,9 +9710,23 @@ class LocalFrameImpl {
     return buildTable(data, this.#resultMetaInfo(), this.#resolvedLedger()).toObjects()[0]!;
   }
 
-  scalar(column?: unknown, options?: unknown): unknown {
-    if (column !== undefined && typeof column !== "string") {
-      fail("E-TYPE", `scalar() takes a column name string, not ${typeof column}.`);
+  scalar(columnOrOptions?: unknown, maybeOptions?: unknown): unknown {
+    let column: string | undefined;
+    let options: unknown;
+    if (isPlainObject(columnOrOptions)) {
+      if (maybeOptions !== undefined) {
+        fail("E-TYPE", "scalar() cannot take both an options object as the first argument and a second options argument.", {
+          suggestion: "Pass scalar(options) for a single-column frame or scalar(column, options).",
+        });
+      }
+      column = undefined;
+      options = columnOrOptions;
+    } else {
+      if (columnOrOptions !== undefined && typeof columnOrOptions !== "string") {
+        fail("E-TYPE", `scalar() takes a column name string or an options object, not ${columnOrOptions === null ? "null" : Array.isArray(columnOrOptions) ? "array" : typeof columnOrOptions}.`);
+      }
+      column = columnOrOptions;
+      options = maybeOptions;
     }
     let strictMode: boolean | undefined;
     let nowNs: bigint | undefined;
@@ -9892,15 +9910,78 @@ function sealLocalPrototypes(): void {
  */
 export function toLocal<S extends Schema>(table: Table<S>, options?: LocalFrameOptions): LocalFrame<S>;
 export function toLocal(table: AnyTable, options?: LocalFrameOptions): LocalFrame<DynamicSchema>;
-export function toLocal(table: AnyTable, options?: LocalFrameOptions): LocalFrame<any> {
+export function toLocal<Row extends object>(rows: readonly Row[], options?: LocalFrameOptions): LocalFrame<InferredInlineSchema<Row>>;
+export function toLocal<Spec extends SchemaSpec>(
+  rows: readonly object[],
+  schema: Spec,
+  options?: LocalFrameOptions,
+): LocalFrame<SchemaOfSpec<Spec>>;
+export function toLocal(tableOrRows: unknown, schemaOrOptions?: unknown, maybeOptions?: unknown): LocalFrame<any> {
   sealLocalPrototypes();
-  atMost("toLocal", 2, arguments.length);
-  let nowNs: bigint | undefined;
-  if (options !== undefined) {
-    const opts = given(options, "toLocal", "now");
-    if (opts["now"] !== undefined) nowNs = parseNowOption(opts["now"], "toLocal");
+  atMost("toLocal", 3, arguments.length);
+
+  let table: AnyTable;
+  let optionsArg: unknown;
+
+  if (Array.isArray(tableOrRows)) {
+    let schema: SchemaSpec | undefined;
+    if (maybeOptions !== undefined) {
+      optionsArg = maybeOptions;
+      if (schemaOrOptions !== undefined) {
+        if (!isPlainObject(schemaOrOptions)) {
+          fail("E-TYPE", "toLocal() schema must be a plain object mapping column names to type specs from t.");
+        }
+        schema = schemaOrOptions as SchemaSpec;
+      }
+    } else if (schemaOrOptions !== undefined) {
+      if (!isPlainObject(schemaOrOptions)) {
+        fail("E-TYPE", "toLocal() second argument must be a schema spec (using t.*) or a LocalFrameOptions record ({ now }).");
+      }
+      const keys = Object.keys(schemaOrOptions);
+      if (keys.length === 0) {
+        optionsArg = schemaOrOptions;
+      } else if (keys.every((k) => isTypeSpec(schemaOrOptions[k]))) {
+        schema = schemaOrOptions as SchemaSpec;
+      } else if (keys.some((k) => isTypeSpec(schemaOrOptions[k]))) {
+        if ("now" in schemaOrOptions && !isTypeSpec(schemaOrOptions["now"])) {
+          fail("E-TYPE", "toLocal() cannot mix schema columns and LocalFrameOptions ({ now }) in the same object.", {
+            suggestion: "Pass options as the 3rd argument: toLocal(rows, schema, { now }).",
+          });
+        }
+        resolveSchemaSpec(schemaOrOptions as SchemaSpec);
+      } else {
+        optionsArg = schemaOrOptions;
+      }
+    }
+    let nowNs: bigint | undefined;
+    if (optionsArg !== undefined) {
+      const opts = given(optionsArg, "toLocal", "now");
+      if (opts["now"] !== undefined) nowNs = parseNowOption(opts["now"], "toLocal");
+    }
+    table = rowsToTable(tableOrRows, buildColumn, {
+      ...(schema ? { columns: schema } : {}),
+      what: "toLocal()",
+      requireColumnsWhenInferred: true,
+    }) as unknown as AnyTable;
+    const rawCols = table.columns.map(toLocalCol);
+    const cols = applyLocalHints(rawCols, undefined);
+    const scanPlan: PlanNode = Object.freeze({ kind: "scan", database: "local", table: "local", final: false });
+    const initColSpecs: readonly Col[] = Object.freeze(cols.map((c) => Object.freeze({ name: c.info.name, rt: c.rt })));
+    LOCAL_SCAN_META.set(scanPlan, { cols: initColSpecs, facts: NONE });
+    return new LocalFrameImpl(
+      table as unknown as Table,
+      cols,
+      [],
+      scanPlan,
+      NONE,
+      NO_PROOF,
+      EMPTY_BINDINGS,
+      false,
+      nowNs,
+    ) as unknown as LocalFrame<any>;
   }
-  const tbl = table as unknown as Partial<Table>;
+
+  const tbl = tableOrRows as unknown as Partial<Table>;
   if (
     !tbl ||
     typeof tbl !== "object" ||
@@ -9908,8 +9989,19 @@ export function toLocal(table: AnyTable, options?: LocalFrameOptions): LocalFram
     !Array.isArray(tbl.columns) ||
     typeof tbl.numRows !== "number"
   ) {
-    fail("E-TYPE", "toLocal() takes a fetched Table.");
+    fail("E-TYPE", "toLocal() takes a fetched Table or an array of row objects.");
   }
+  if (maybeOptions !== undefined) {
+    fail("E-TYPE", "toLocal() with a Table takes at most 2 arguments (table, options?); a Table already has a schema.", {
+      suggestion: "Pass toLocal(table) or toLocal(table, { now }).",
+    });
+  }
+  let nowNs: bigint | undefined;
+  if (schemaOrOptions !== undefined) {
+    const opts = given(schemaOrOptions, "toLocal", "now");
+    if (opts["now"] !== undefined) nowNs = parseNowOption(opts["now"], "toLocal");
+  }
+  table = tableOrRows as AnyTable;
   // Eagerly check detached state and read columns so errors surface immediately.
   void table.numRows;
   const rawCols = table.columns.map(toLocalCol);

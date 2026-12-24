@@ -301,3 +301,13 @@ TS2769  LocalFrame.dedup rejects unknown variadic key column
 TS2322  direct ts.ohlcv rejects unknown price column
 TS2741  direct ts.returns rejects missing required options
 TS2322  direct ts.vwap on LocalFrame rejects unknown size column
+TS2769  scalar() rejects two options objects
+TS2769  LocalFrame.scalar() rejects two options objects
+TS2769  unknown column name rejected in scalar(col, { strict: true })
+TS2345  rolling WindowSpec rejected in 3-arg shift()
+TS2769  rolling WindowSpec rejected in { window, default }
+TS2769  combining { window } with { by } rejected statically
+TS2353  3rd argument accepts only { default }, not { by }
+TS2322  lossy Int64 + Float64 widening rejected in shift default
+TS2322  lossy Decimal + Float64 widening rejected in shift default
+TS2322  string default rejected on numeric column in 3-arg lag

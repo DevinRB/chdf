@@ -20,6 +20,13 @@ export function atMost(what: string, most: number, given: number): void {
   }
 }
 
+/** True for plain record objects across realms (`Object.prototype` or `null` prototype; excludes arrays, Dates, Maps, instances). */
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object") return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === null || Object.getPrototypeOf(proto) === null;
+}
+
 /**
  * The options record a member takes, each key one it knows, or `E-TYPE` naming those it has. Undefined is no options,
  * and so is a record with no keys. A record is a plain object: not an array, an expression, a frame or a placeholder.
@@ -28,8 +35,7 @@ export function atMost(what: string, most: number, given: number): void {
  */
 export function given(options: unknown, what: string, ...known: readonly string[]): Record<string, unknown> {
   if (options === undefined) return {};
-  const proto: unknown = options !== null && typeof options === "object" ? Object.getPrototypeOf(options) : undefined;
-  if (proto === undefined || (proto !== null && Object.getPrototypeOf(proto) !== null)) {
+  if (!isPlainObject(options)) {
     return fail("E-TYPE", `${what} takes a record of options.`, {
       suggestion: known.length ? `Pass a plain object with keys from: ${known.join(", ")}.` : `Pass a plain options object or omit it.`,
     });

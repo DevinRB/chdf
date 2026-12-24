@@ -1,0 +1,27 @@
+-- ergonomic-shift-local-scalar: Using a locally-computed baseline scalar, what are each workflow run's edge-parameterized prior duration, widened look-ahead duration, and formula-lagged prior duration?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .assign(prev_param_s: case([duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()]).isNull(), $edge_s], else: duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()])), next_wide_s: case([duration_s.shift(-1, by: [workflow], orderBy: [created_at.asc(), id.asc()]).isNull(), 0:Int64], else: duration_s.shift(-1, by: [workflow], orderBy: [created_at.asc(), id.asc()])), prev_id_wide: case([duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()]).isNull(), id], else: duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()])), prev_formula_s: case([duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()]).isNull(), $edge_s], else: duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()])))
+--     .select(workflow: workflow, id: id, duration_s: duration_s, prev_param_s: prev_param_s, next_wide_s: next_wide_s, prev_id_wide: prev_id_wide, prev_formula_s: prev_formula_s)
+--     .sortBy(workflow.asc(), id.asc())
+--     .expect(law.causal('time', allowLookahead: ['next_wide_s']))
+-- plan 9775ccecf58a07fed1d662fbdbd33021
+SELECT _chdf_1.`_chdf_a0` AS `workflow`, _chdf_1.`_chdf_a1` AS `id`, _chdf_1.`_chdf_a2` AS `duration_s`, _chdf_1.`_chdf_a3` AS `prev_param_s`, _chdf_1.`_chdf_a4` AS `next_wide_s`, _chdf_1.`_chdf_a5` AS `prev_id_wide`, _chdf_1.`_chdf_a6` AS `prev_formula_s` FROM (SELECT _chdf_0.`workflow` AS `_chdf_a0`, _chdf_0.`id` AS `_chdf_a1`, _chdf_0.`duration_s` AS `_chdf_a2`, ifNull(lagInFrame(toNullable(_chdf_0.`duration_s`), 1, NULL) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), {edge_s:UInt32}) AS `_chdf_a3`, ifNull(CAST(leadInFrame(toNullable(_chdf_0.`duration_s`), 1, NULL) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS Nullable(Int64)), {_chdf_p1:Int64}) AS `_chdf_a4`, ifNull(CAST(lagInFrame(toNullable(_chdf_0.`duration_s`), 1, NULL) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS Nullable(UInt64)), _chdf_0.`id`) AS `_chdf_a5`, ifNull(lagInFrame(toNullable(_chdf_0.`duration_s`), 1, NULL) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), {edge_s:UInt32}) AS `_chdf_a6` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String})) AS _chdf_1 ORDER BY _chdf_1.`_chdf_a0` ASC NULLS LAST, _chdf_1.`_chdf_a1` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 Int64 = "0"
+-- edge_s UInt32 = "0"
+-- on the fixture:
+--   workflow	id	duration_s	prev_param_s	next_wide_s	prev_id_wide	prev_formula_s
+--   ci	101	48	0	52	101	0
+--   ci	102	52	48	70	48	48
+--   ci	103	70	52	50	52	52
+--   ci	104	50	70	62	70	70
+--   ci	110	62	50	49	50	50
+--   ci	111	49	62	0	62	62
+--   dependabot-updates	108	55	0	53	108	0
+--   dependabot-updates	109	53	55	0	55	55
+--   dogfood	105	30	0	34	105	0
+--   dogfood	106	34	30	0	30	30

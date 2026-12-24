@@ -10964,3 +10964,184 @@ test("L8, L9, L10, S8, S9, S15 [fixture]: (#613) live ClickHouse verification of
   }
 });
 
+test("L5, L8, L9, L10, S1, S23, S25 [fixture]: live ClickHouse & toLocal() parity for scalar({ strict }), shift/lag/lead WindowSpec + { default } + untyped param() + lossless numeric widening (#629, decision 0219)", async () => {
+  const dbName = `chdf_t629_${process.pid}`;
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  try {
+    db.exec(`
+      CREATE TABLE ${dbName}.panel (
+        grp String,
+        seq Int32,
+        i32 Int32,
+        opt_i32 Nullable(Int32),
+        i64 Int64,
+        u64 UInt64,
+        f64 Float64,
+        opt_f64 Nullable(Float64),
+        dec Decimal(18, 2),
+        lc LowCardinality(String),
+        opt_lc LowCardinality(Nullable(String))
+      ) ENGINE = Memory
+    `);
+    db.exec(`
+      INSERT INTO ${dbName}.panel VALUES
+        ('a', 1, 10,  100,  1000, 5, 1.5, 10.5, 10.25, 'x', 'nx'),
+        ('a', 2, 20,  NULL, 2000, 6, 2.5, NULL, 20.50, 'y', NULL),
+        ('a', 3, 30,  300,  3000, 7, 3.5, 30.5, 30.75, 'z', 'nz'),
+        ('b', 1, 40,  400,  4000, 8, 4.5, 40.5, 40.00, 'w', 'nw')
+    `);
+
+    const panelRef = tableRef(dbName, "panel", {
+      grp: t.String,
+      seq: t.Int32,
+      i32: t.Int32,
+      opt_i32: t.Nullable(t.Int32),
+      i64: t.Int64,
+      u64: t.UInt64,
+      f64: t.Float64,
+      opt_f64: t.Nullable(t.Float64),
+      dec: t.Decimal(18, 2),
+      lc: t.LowCardinality(t.String),
+      opt_lc: t.LowCardinality(t.Nullable(t.String)),
+    }).expect(law.unique("grp", "seq"), { assume: true });
+
+    const w = window({ by: "grp", orderBy: "seq" });
+    const q = panelRef
+      .assign((r) => ({
+        lag_3arg: r.i32.lag(1, w, { default: -1 }),
+        lead_win_opt: r.i32.lead(1, { window: w, default: 999 }),
+        lag_param: r.i32.lag(1, w, { default: param("p_i32") }),
+        lag_opt_param: r.opt_i32.lag(1, w, { default: param("p_opt") }),
+        lead_lc_param: r.lc.lead(1, w, { default: param("p_lc") }),
+        lag_opt_lc_param: r.opt_lc.lag(1, w, { default: param("p_lc") }),
+        widen_i32_i64: r.i32.lag(1, w, { default: r.i64 }),
+        widen_i32_f64: r.i32.shift(1, w, { default: r.f64 }),
+        widen_f64_i32: r.f64.lead(1, w, { default: r.i32 }),
+        widen_opt_i32_i64: r.opt_i32.lag(1, w, { default: r.i64 }),
+        widen_i32_opt_f64: r.i32.lag(1, w, { default: r.opt_f64 }),
+        widen_dec_i32: r.dec.lag(1, w, { default: r.i32 }),
+        widen_i64_u64: r.i64.lag(1, w, { default: r.u64 }),
+        formula_3arg: expr`lag(i32, 1, ${w}, ${{ default: param("p_i32") }})`,
+        formula_win_opt: expr`lead(i32, 1, ${{ window: w, default: 999 }})`,
+      }))
+      .bind({ p_i32: -7, p_opt: -99, p_lc: "END" })
+      .sortBy("grp", "seq");
+
+    const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: [dbName] });
+    try {
+      const livePanel = conn.attach(panelRef);
+      const liveQ = conn.attach(q);
+      const remoteTbl = await liveQ.collect();
+      assert.equal(remoteTbl.meta.schemaDrift, undefined);
+
+      // Verify exact values returned by ClickHouse
+      assert.deepEqual(remoteTbl.col("lag_3arg").toArray(), [-1, 10, 20, -1]);
+      assert.deepEqual(remoteTbl.col("lead_win_opt").toArray(), [20, 30, 999, 999]);
+      assert.deepEqual(remoteTbl.col("lag_param").toArray(), [-7, 10, 20, -7]);
+      assert.deepEqual(remoteTbl.col("lag_opt_param").toArray(), [-99, 100, null, -99]);
+      assert.deepEqual(remoteTbl.col("lead_lc_param").toArray(), ["y", "z", "END", "END"]);
+      assert.deepEqual(remoteTbl.col("lag_opt_lc_param").toArray(), ["END", "nx", null, "END"]);
+      assert.deepEqual(remoteTbl.col("widen_i32_i64").toArray(), [1000n, 10n, 20n, 4000n]);
+      assert.deepEqual(remoteTbl.col("widen_i32_f64").toArray(), [1.5, 10, 20, 4.5]);
+      assert.deepEqual(remoteTbl.col("widen_f64_i32").toArray(), [2.5, 3.5, 30, 40]);
+      assert.deepEqual(remoteTbl.col("widen_opt_i32_i64").toArray(), [1000n, 100n, null, 4000n]);
+      assert.deepEqual(remoteTbl.col("widen_i32_opt_f64").toArray(), [10.5, 10, 20, 40.5]);
+      assert.deepEqual(remoteTbl.col("widen_dec_i32").toArray().map(String), ["10.00", "10.25", "20.50", "40.00"]);
+      assert.deepEqual(remoteTbl.col("widen_i64_u64").toArray(), [5n, 1000n, 2000n, 8n]);
+      assert.deepEqual(remoteTbl.col("formula_3arg").toArray(), [-7, 10, 20, -7]);
+      assert.deepEqual(remoteTbl.col("formula_win_opt").toArray(), [20, 30, 999, 999]);
+
+      // Verify ClickHouse result column types (stripping LowCardinality on 26.12 multiIf strings)
+      const colTypes = Object.fromEntries(remoteTbl.columns.map((c) => [c.name, stripLowCardinality(c.typeText)]));
+      assert.equal(colTypes["lag_param"], "Int32");
+      assert.equal(colTypes["lag_opt_param"], "Nullable(Int32)");
+      assert.equal(colTypes["lead_lc_param"], "String");
+      assert.equal(colTypes["lag_opt_lc_param"], "Nullable(String)");
+      assert.equal(colTypes["widen_i32_i64"], "Int64");
+      assert.equal(colTypes["widen_i32_f64"], "Float64");
+      assert.equal(colTypes["widen_f64_i32"], "Float64");
+      assert.equal(colTypes["widen_opt_i32_i64"], "Nullable(Int64)");
+      assert.equal(colTypes["widen_i32_opt_f64"], "Nullable(Float64)");
+      assert.equal(colTypes["widen_dec_i32"], "Decimal(18, 2)");
+      assert.equal(colTypes["widen_i64_u64"], "Int128");
+
+      // Verify Frame.scalar({ strict: true }) without undefined against live ClickHouse
+      const totalRows = await livePanel.agg(() => ({ n: count() })).scalar({ strict: true });
+      assert.equal(totalRows, 4n);
+      const singleVal = await livePanel.filter({ grp: "b" }).select("i32").scalar({ strict: true });
+      assert.equal(singleVal, 40);
+      await assert.rejects(
+        () => livePanel.filter({ grp: "missing" }).select("i32").scalar({ strict: true }),
+        (e: unknown) => e instanceof ChdfError && e.code === "E-LAW",
+      );
+      await assert.rejects(
+        () => livePanel.filter({ grp: "a" }).select("i32").scalar({ strict: true }),
+        (e: unknown) => e instanceof ChdfError && e.code === "E-LAW",
+      );
+
+      // Verify 100% parity with direct toLocal(rows, schema) + LocalFrame.scalar({ strict: true })
+      const localPanel = toLocal(
+        [
+          { grp: "a", seq: 1, i32: 10, opt_i32: 100 as number | null, i64: 1000n, u64: 5n, f64: 1.5, opt_f64: 10.5 as number | null, dec: "10.25", lc: "x", opt_lc: "nx" as string | null },
+          { grp: "a", seq: 2, i32: 20, opt_i32: null as number | null, i64: 2000n, u64: 6n, f64: 2.5, opt_f64: null as number | null, dec: "20.50", lc: "y", opt_lc: null as string | null },
+          { grp: "a", seq: 3, i32: 30, opt_i32: 300 as number | null, i64: 3000n, u64: 7n, f64: 3.5, opt_f64: 30.5 as number | null, dec: "30.75", lc: "z", opt_lc: "nz" as string | null },
+          { grp: "b", seq: 1, i32: 40, opt_i32: 400 as number | null, i64: 4000n, u64: 8n, f64: 4.5, opt_f64: 40.5 as number | null, dec: "40.00", lc: "w", opt_lc: "nw" as string | null },
+        ],
+        {
+          grp: t.String,
+          seq: t.Int32,
+          i32: t.Int32,
+          opt_i32: t.Nullable(t.Int32),
+          i64: t.Int64,
+          u64: t.UInt64,
+          f64: t.Float64,
+          opt_f64: t.Nullable(t.Float64),
+          dec: t.Decimal(18, 2),
+          lc: t.LowCardinality(t.String),
+          opt_lc: t.LowCardinality(t.Nullable(t.String)),
+        },
+      ).expect(law.unique("grp", "seq"), { check: true });
+      assert.equal(localPanel.agg(() => ({ n: count() })).scalar({ strict: true }), totalRows);
+      assert.equal(localPanel.filter({ grp: "b" }).select("i32").scalar({ strict: true }), singleVal);
+
+      const localTbl = localPanel
+        .assign((r) => ({
+          lag_3arg: r.i32.lag(1, w, { default: -1 }),
+          lead_win_opt: r.i32.lead(1, { window: w, default: 999 }),
+          lag_param: r.i32.lag(1, w, { default: param("p_i32") }),
+          lag_opt_param: r.opt_i32.lag(1, w, { default: param("p_opt") }),
+          lead_lc_param: r.lc.lead(1, w, { default: param("p_lc") }),
+          lag_opt_lc_param: r.opt_lc.lag(1, w, { default: param("p_lc") }),
+          widen_i32_i64: r.i32.lag(1, w, { default: r.i64 }),
+          widen_i32_f64: r.i32.shift(1, w, { default: r.f64 }),
+          widen_f64_i32: r.f64.lead(1, w, { default: r.i32 }),
+          widen_opt_i32_i64: r.opt_i32.lag(1, w, { default: r.i64 }),
+          widen_i32_opt_f64: r.i32.lag(1, w, { default: r.opt_f64 }),
+          widen_dec_i32: r.dec.lag(1, w, { default: r.i32 }),
+          widen_i64_u64: r.i64.lag(1, w, { default: r.u64 }),
+          formula_3arg: expr`lag(i32, 1, ${w}, ${{ default: param("p_i32") }})`,
+          formula_win_opt: expr`lead(i32, 1, ${{ window: w, default: 999 }})`,
+        }))
+        .bind({ p_i32: -7, p_opt: -99, p_lc: "END" })
+        .sortBy("grp", "seq")
+        .collect();
+
+      for (const colName of [
+        "lag_3arg", "lead_win_opt", "lag_param", "lag_opt_param", "lead_lc_param", "lag_opt_lc_param",
+        "widen_i32_i64", "widen_i32_f64", "widen_f64_i32", "widen_opt_i32_i64", "widen_i32_opt_f64",
+        "widen_dec_i32", "widen_i64_u64", "formula_3arg", "formula_win_opt",
+      ] as const) {
+        const rv = remoteTbl.col(colName).toArray().map((v) => (v === null ? null : String(v)));
+        const lv = localTbl.col(colName).toArray().map((v) => (v === null ? null : String(v)));
+        assert.deepEqual(lv, rv, `ClickHouse vs toLocal() parity mismatch on ${colName}`);
+      }
+    } finally {
+      await conn.disconnect();
+    }
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+
+

@@ -1310,8 +1310,58 @@ test("L1, L12 [fixture]: Frame.one(), maybeOne(), scalar({ strict }), UnopenedTa
     );
   assert.equal(await f2.scalar("v", { strict: true }), 42);
   await assert.rejects(() => f2.scalar(undefined, { strict: true }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  await assert.rejects(() => f2.scalar({ strict: true }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
 
-  // 5. UnopenedTable.one() / maybeOne() throw E-UNOPENED.
+  // 5. Options-first scalar({ strict: true }) without undefined first argument (decision 0219, #629).
+  nextPayload = () => mkTable([{ name: "v", type: "Nullable(UInt32)" }], [[99]]);
+  assert.equal(await f1.scalar({ strict: true }), 99);
+  assert.equal(await f1.scalar({ strict: true, timeout: "5s" }), 99);
+  assert.equal(await f1.scalar({}), 99);
+  assert.equal(await anyF1.scalar({ strict: true }), 99);
+
+  // 0 rows & >1 rows with options-first scalar({ strict: true }) -> E-LAW, strict: false -> null / row 0
+  nextPayload = () => mkTable([{ name: "v", type: "Nullable(UInt32)" }], [[]]);
+  await assert.rejects(() => f1.scalar({ strict: true }), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+  assert.equal(await f1.scalar({ strict: false }), null);
+
+  nextPayload = () => mkTable([{ name: "v", type: "Nullable(UInt32)" }], [[7], [8]]);
+  await assert.rejects(() => f1.scalar({ strict: true }), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+  assert.equal(await f1.scalar({ strict: false }), 7);
+
+  // Parameterized single-column frame with options-first scalar({ strict: true, params })
+  nextPayload = () => mkTable([{ name: "v", type: "Nullable(UInt32)" }], [[55]]);
+  const paramF1 = tbl.filter((r) => r.s.eq(param("tag"))).select("v");
+  assert.equal(await paramF1.scalar({ strict: true, params: { tag: "hit" } }), 55);
+
+  // Invalid options-first calls: two options objects, unknown option key, non-string/non-plain-object arg 0
+  assert.throws(
+    () => (f1 as unknown as { scalar(...args: unknown[]): unknown }).scalar({ strict: true }, { strict: false }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  assert.throws(
+    () => (f1 as unknown as { scalar(...args: unknown[]): unknown }).scalar({ bogus: 1 }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  await assert.rejects(
+    () => (f1 as unknown as { scalar(...args: unknown[]): Promise<unknown> }).scalar(null),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  await assert.rejects(
+    () => (f1 as unknown as { scalar(...args: unknown[]): Promise<unknown> }).scalar(["v"]),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  // Offline frame: unknown option fails E-TYPE eagerly, valid options fail E-OFFLINE
+  const offlineF1 = tableRef("app", "events", { v: t.UInt32 }).select("v");
+  assert.throws(
+    () => (offlineF1 as unknown as { scalar(...args: unknown[]): unknown }).scalar({ bogus: 1 }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  assert.throws(
+    () => offlineF1.scalar({ strict: true }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-OFFLINE",
+  );
+
+  // 6. UnopenedTable.one() / maybeOne() throw E-UNOPENED.
   const unopened = conn.table("app", "events") as unknown as import("../spec/contracts.ts").CatalogTable;
   assert.throws(() => unopened.one(), (e: unknown) => e instanceof ChdfError && e.code === "E-UNOPENED");
   assert.throws(() => unopened.maybeOne(), (e: unknown) => e instanceof ChdfError && e.code === "E-UNOPENED");

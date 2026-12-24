@@ -9,6 +9,7 @@ import {
 } from "../src/builtins.ts";
 import { nodeType } from "../src/expr.ts";
 import { fromRows } from "../src/io.ts";
+import { DateValueImpl, DecimalValueImpl, InstantValueImpl } from "../src/result.ts";
 import {
   ChdfError,
   aggFn,
@@ -7841,3 +7842,200 @@ test("S10, S20 [fixture]: LocalFrame parity and rejections for role-defaulted as
   assert.equal(codeOf(() => orders.dedup("missing" as never)), "E-NAME");
   assert.equal(codeOf(() => orders.dedup("sym", { orderBy: "missing" as never })), "E-NAME");
 });
+
+test("L1, L2, L5, L10, S1, S23, S25 [fixture]: direct toLocal(rows, schema?, options?), LocalFrame.scalar({ strict }), and shift/lag/lead WindowSpec + { default } + untyped param() + lossless widening (#629, decision 0219)", () => {
+  // 1. Direct toLocal(rows) with automatic schema inference across JS primitive, exact, temporal, null, and array values
+  const dec1 = new DecimalValueImpl(12345n, 2);
+  const dec2 = new DecimalValueImpl(67890n, 2);
+  const d1 = new DateValueImpl(20089); // 2025-01-01
+  const d2 = new DateValueImpl(20090); // 2025-01-02
+  const inst1 = new InstantValueImpl(1_735_689_600_123n, 3, "UTC");
+  const inst2 = new InstantValueImpl(1_735_776_000_456n, 3, "UTC");
+
+  const inferred = toLocal([
+    {
+      i32: 10,
+      big: 9_007_199_254_740_993n,
+      flt: 1.5,
+      str: "alpha",
+      ok: true,
+      dt: new Date("2025-01-01T00:00:00.000Z"),
+      day: d1,
+      inst: inst1,
+      dec: dec1,
+      tags: ["a", "b"],
+      opt: null as number | null,
+      allNull: null,
+    },
+    {
+      i32: 20,
+      big: 9_007_199_254_740_994n,
+      flt: 2,
+      str: "beta",
+      ok: false,
+      dt: new Date("2025-01-02T00:00:00.000Z"),
+      day: d2,
+      inst: inst2,
+      dec: dec2,
+      tags: ["c"],
+      opt: 42,
+      allNull: null,
+    },
+  ]);
+
+  const infoMap = Object.fromEntries(inferred.info().fields.map((c) => [c.name, c.typeText]));
+  assert.equal(infoMap["i32"], "Int32");
+  assert.equal(infoMap["big"], "Int64");
+  assert.equal(infoMap["flt"], "Float64");
+  assert.equal(infoMap["str"], "String");
+  assert.equal(infoMap["ok"], "Bool");
+  assert.equal(infoMap["dt"], "DateTime64(3, 'UTC')");
+  assert.equal(infoMap["day"], "Date32");
+  assert.equal(infoMap["inst"], "DateTime64(3, 'UTC')");
+  assert.equal(infoMap["dec"], "Decimal(38, 2)");
+  assert.equal(infoMap["tags"], "Array(String)");
+  assert.equal(infoMap["opt"], "Nullable(Int32)");
+  assert.equal(infoMap["allNull"], "Nullable(String)");
+
+  // Exact BigInt & Decimal preserved without float precision loss (L5)
+  const collected = inferred.sortBy("i32").collect();
+  assert.equal(collected.col("big").get(0), 9_007_199_254_740_993n);
+  assert.equal(String(collected.col("dec").get(0)), "123.45");
+  assert.equal(String(collected.col("day").get(1)), "2025-01-02");
+  assert.equal(String(collected.col("inst").get(1)), "2025-01-02T00:00:00.456Z");
+  assert.deepEqual(collected.col("tags").get(0), ["a", "b"]);
+  assert.equal(collected.col("opt").get(0), null);
+  assert.equal(collected.col("opt").get(1), 42);
+
+  // Missing keys on sparse rows become NULL -> Nullable column
+  const sparse = toLocal([{ a: 1 }, { a: 2, b: "x" }]);
+  assert.equal(sparse.info().fields.find((c) => c.name === "b")?.typeText, "Nullable(String)");
+  assert.deepEqual(sparse.sortBy("a").collect().col("b").toArray(), [null, "x"]);
+
+  // 2. Explicit schema, options disambiguation, column literally named "now", and empty-array rules
+  const typed = toLocal(
+    [
+      { id: 1, sym: "AAPL", px: 100, ts: "2026-01-09T12:00:00Z" },
+      { id: 2, sym: "MSFT", px: 200.5, ts: "2026-01-01T00:00:00Z" },
+    ],
+    { id: t.UInt64, sym: t.String, px: t.Float64, ts: t.DateTime64(3, "UTC") },
+    { now: "2026-01-10T00:00:00Z" },
+  );
+  assert.equal(typed.info().fields.find((c) => c.name === "id")?.typeText, "UInt64");
+  assert.deepEqual(
+    typed.filter((r) => r.ts.ge(ago("2d"))).select("id").collect().col("id").toArray(),
+    [1n],
+  );
+
+  // toLocal(rows, { now }) (2-arg options) and toLocal(rows, {}) (empty options)
+  const inferredWithNow = toLocal(
+    [
+      { id: 1, ts: new Date("2026-01-09T12:00:00Z") },
+      { id: 2, ts: new Date("2026-01-01T00:00:00Z") },
+    ],
+    { now: "2026-01-10T00:00:00Z" },
+  );
+  assert.deepEqual(
+    inferredWithNow.filter((r) => r.ts.ge(ago("2d"))).select("id").collect().col("id").toArray(),
+    [1],
+  );
+  assert.equal(toLocal([{ x: 7 }], {}).select("x").scalar({ strict: true }), 7);
+
+  // Schema with a column literally named "now" disambiguates cleanly from LocalFrameOptions
+  const colNamedNow = toLocal(
+    [{ now: "2026-01-05T00:00:00Z", v: 1 }],
+    { now: t.DateTime64(3, "UTC"), v: t.Int32 },
+  );
+  assert.equal(colNamedNow.info().fields.find((c) => c.name === "now")?.typeText, "DateTime64(3, 'UTC')");
+  assert.equal(colNamedNow.select("v").scalar({ strict: true }), 1);
+
+  // Empty array: allowed with explicit schema, rejected without schema (E-TYPE)
+  const emptyTyped = toLocal([], { id: t.Int32, note: t.Nullable(t.String) });
+  assert.equal(emptyTyped.count(), 0n);
+  assert.equal(emptyTyped.exists(), false);
+  assert.equal(emptyTyped.select("id").scalar(), null);
+  assert.equal(codeOf(() => toLocal([])), "E-TYPE");
+  assert.equal(codeOf(() => toLocal([{}])), "E-TYPE");
+
+  // Error cases for toLocal(rows, ...) disambiguation & Table 3-arg guard
+  assert.equal(codeOf(() => toLocal([{ id: 1 }], { id: t.Int32, now: "2026-01-10T00:00:00Z" } as never)), "E-TYPE");
+  assert.equal(codeOf(() => toLocal([{ id: 1 }], { id: t.Int32, bad: "not-a-type" } as never)), "E-TYPE");
+  assert.equal(codeOf(() => toLocal([{ id: 1 }], { bogus: 1 } as never)), "E-TYPE");
+  assert.equal(codeOf(() => toLocal([{ id: 1 }], 123 as never)), "E-TYPE");
+  assert.equal(codeOf(() => toLocal([{ id: 1 }], {} as never, { now: "2026-01-10T00:00:00Z" })), "E-TYPE");
+  assert.equal(codeOf(() => toLocal([null as never])), "E-TYPE");
+  assert.equal(codeOf(() => (toLocal as (...args: unknown[]) => unknown)(collected, { i32: t.Int32 }, { now: "2026-01-10T00:00:00Z" })), "E-TYPE");
+  assert.equal(codeOf(() => (toLocal as (...args: unknown[]) => unknown)(123)), "E-TYPE");
+
+  // 3. LocalFrame.scalar({ strict: true }) without undefined first argument
+  const oneRow = toLocal([{ v: 42, lbl: "hit", ts: "2026-01-09T12:00:00Z" }], { v: t.Int32, lbl: t.String, ts: t.DateTime64(3, "UTC") });
+  assert.equal(oneRow.select("v").scalar({ strict: true }), 42);
+  assert.equal(oneRow.select("v").scalar({ strict: false }), 42);
+  assert.equal(oneRow.select("v").scalar({}), 42);
+  assert.equal(oneRow.filter((r) => r.ts.ge(ago("2d"))).select("v").scalar({ strict: true, now: "2026-01-10T00:00:00Z" }), 42);
+  assert.equal(codeOf(() => oneRow.filter((r) => r.ts.ge(ago("1h"))).select("v").scalar({ strict: true, now: "2026-01-10T00:00:00Z" })), "E-LAW");
+  assert.equal(oneRow.filter((r) => r.ts.ge(ago("1h"))).select("v").scalar({ now: "2026-01-10T00:00:00Z" }), null);
+  assert.equal(codeOf(() => oneRow.scalar({ strict: true })), "E-TYPE"); // multi-column frame
+  assert.equal(codeOf(() => emptyTyped.select("id").scalar({ strict: true })), "E-LAW"); // 0 rows
+  assert.equal(codeOf(() => typed.select("id").scalar({ strict: true })), "E-LAW"); // 2 rows
+  assert.equal(codeOf(() => (oneRow.select("v") as unknown as { scalar(...args: unknown[]): unknown }).scalar({ strict: true }, { strict: false })), "E-TYPE");
+  assert.equal(codeOf(() => (oneRow.select("v") as unknown as { scalar(...args: unknown[]): unknown }).scalar({ bogus: 1 })), "E-TYPE");
+  assert.equal(codeOf(() => (oneRow.select("v") as unknown as { scalar(...args: unknown[]): unknown }).scalar(null)), "E-TYPE");
+  assert.equal(codeOf(() => (oneRow.select("v") as unknown as { scalar(...args: unknown[]): unknown }).scalar(["v"])), "E-TYPE");
+
+  // 4. LocalFrame shift/lag/lead with WindowSpec + { default }, { window, default }, untyped param(), and lossless numeric widening
+  const panel = toLocal(
+    [
+      { grp: "a", seq: 1, i32: 10, opt_i32: 100 as number | null, i64: 1000n, u64: 5n, f64: 1.5, dec: "10.25" },
+      { grp: "a", seq: 2, i32: 20, opt_i32: null as number | null, i64: 2000n, u64: 6n, f64: 2.5, dec: "20.50" },
+      { grp: "a", seq: 3, i32: 30, opt_i32: 300 as number | null, i64: 3000n, u64: 7n, f64: 3.5, dec: "30.75" },
+      { grp: "b", seq: 1, i32: 40, opt_i32: 400 as number | null, i64: 4000n, u64: 8n, f64: 4.5, dec: "40.00" },
+    ],
+    {
+      grp: t.String,
+      seq: t.Int32,
+      i32: t.Int32,
+      opt_i32: t.Nullable(t.Int32),
+      i64: t.Int64,
+      u64: t.UInt64,
+      f64: t.Float64,
+      dec: t.Decimal(18, 2),
+    },
+  ).expect(law.unique("grp", "seq"), { check: true });
+  const wGrp = window({ by: "grp", orderBy: "seq" });
+  const shifted = panel
+    .assign((r) => ({
+      lag_3arg: r.i32.lag(1, wGrp, { default: -1 }),
+      lead_win_opt: r.i32.lead(1, { window: wGrp, default: 999 }),
+      lag_param: r.i32.lag(1, wGrp, { default: param("p_i32") }),
+      lag_opt_param: r.opt_i32.lag(1, wGrp, { default: param("p_opt") }),
+      widen_i32_i64: r.i32.lag(1, wGrp, { default: r.i64 }),
+      widen_i32_f64: r.i32.shift(1, wGrp, { default: r.f64 }),
+      widen_f64_i32: r.f64.lead(1, wGrp, { default: r.i32 }),
+      widen_opt_i32_i64: r.opt_i32.lag(1, wGrp, { default: r.i64 }),
+      widen_dec_i32: r.dec.lag(1, wGrp, { default: r.i32 }),
+      widen_i64_u64: r.i64.lag(1, wGrp, { default: r.u64 }),
+    }))
+    .bind({ p_i32: -7, p_opt: -99 })
+    .sortBy("grp", "seq")
+    .collect();
+
+  assert.deepEqual(shifted.col("lag_3arg").toArray(), [-1, 10, 20, -1]);
+  assert.deepEqual(shifted.col("lead_win_opt").toArray(), [20, 30, 999, 999]);
+  assert.deepEqual(shifted.col("lag_param").toArray(), [-7, 10, 20, -7]);
+  // Nullable column preserves in-partition NULL at seq=3 (lag of seq=2's NULL) while filling out-of-bounds edges with -99!
+  assert.deepEqual(shifted.col("lag_opt_param").toArray(), [-99, 100, null, -99]);
+  assert.deepEqual(shifted.col("widen_i32_i64").toArray(), [1000n, 10n, 20n, 4000n]);
+  assert.deepEqual(shifted.col("widen_i32_f64").toArray(), [1.5, 10, 20, 4.5]);
+  assert.deepEqual(shifted.col("widen_f64_i32").toArray(), [2.5, 3.5, 30, 40]);
+  assert.deepEqual(shifted.col("widen_opt_i32_i64").toArray(), [1000n, 100n, null, 4000n]);
+  assert.deepEqual(shifted.col("widen_dec_i32").toArray().map(String), ["10.00", "10.25", "20.50", "40.00"]);
+  assert.deepEqual(shifted.col("widen_i64_u64").toArray(), [5n, 1000n, 2000n, 8n]);
+
+  // Unbound required param in shift default throws E-UNBOUND on collect()
+  assert.equal(
+    codeOf(() => panel.assign((r) => ({ p: r.i32.lag(1, wGrp, { default: param("missing_p") }) })).collect()),
+    "E-UNBOUND",
+  );
+});
+

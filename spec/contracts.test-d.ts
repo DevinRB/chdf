@@ -5341,3 +5341,170 @@ export {
   d220Vwap, d220VwapLoc,
   d220Lag, d220LagLoc,
 };
+
+// ---------------------------------------------------------------------------
+// Decision 0219 (#629): Direct toLocal(rows), scalar({ strict: true }), and
+// shift/lag/lead WindowSpec + { default } + untyped param() + lossless widening
+// ---------------------------------------------------------------------------
+const d219Inferred = toLocal([
+  {
+    sym: "AAPL",
+    ok: true,
+    id: 1n,
+    px: 190.5,
+    ts: new Date("2026-01-01T00:00:00Z"),
+    day: null as DateValue | null,
+    inst: null as InstantValue | null,
+    amt: null as DecimalValue | null,
+    empty: null,
+  },
+]);
+type D219InferredSchema = typeof d219Inferred extends LocalFrame<infer S> ? S : never;
+assert<Equal<D219InferredSchema["sym"], ColType<TStr, false>>>();
+assert<Equal<D219InferredSchema["ok"], ColType<TBool, false>>>();
+assert<Equal<D219InferredSchema["id"], ColType<TInt<64, true>, false>>>();
+assert<Equal<D219InferredSchema["ts"], ColType<TTime, false>>>();
+assert<Equal<D219InferredSchema["day"], ColType<TDate, true>>>();
+assert<Equal<D219InferredSchema["inst"], ColType<TTime, true>>>();
+assert<Equal<D219InferredSchema["amt"], ColType<TDecimal, true>>>();
+assert<Equal<D219InferredSchema["empty"], ColType<TStr, true>>>();
+
+const d219RowsWithOpts = toLocal([{ sym: "AAPL", px: 100 }], { now: "2026-01-10T00:00:00Z" });
+const d219RowsWithEmptyOpts = toLocal([{ sym: "AAPL", px: 100 }], {});
+type D219EmptyOptsSchema = typeof d219RowsWithEmptyOpts extends LocalFrame<infer S> ? S : never;
+assert<Equal<D219EmptyOptsSchema["sym"], ColType<TStr, false>>>();
+
+const d219Typed = toLocal(
+  [{ id: 1, sym: "AAPL", px: 190.5, now: "2026-01-01T00:00:00Z" }],
+  { id: t.Int32, sym: t.String, px: t.Float64, now: t.DateTime64(3, "UTC") },
+  { now: "2026-01-10T00:00:00Z" },
+);
+type D219TypedSchema = typeof d219Typed extends LocalFrame<infer S> ? S : never;
+assert<Equal<D219TypedSchema["id"], ColType<TInt<32, true>, false>>>();
+assert<Equal<D219TypedSchema["px"], ColType<TFloat, false>>>();
+assert<Equal<D219TypedSchema["now"], ColType<TTime, false>>>();
+
+const d219ColNamedNow = toLocal(
+  [{ now: "2026-01-01T00:00:00Z" }],
+  { now: t.DateTime64(3, "UTC") },
+);
+type D219ColNamedNowSchema = typeof d219ColNamedNow extends LocalFrame<infer S> ? S : never;
+assert<Equal<D219ColNamedNowSchema["now"], ColType<TTime, false>>>();
+
+const d219EmptyTyped = toLocal([], { id: t.Int64, note: t.Nullable(t.String) });
+type D219EmptyTypedSchema = typeof d219EmptyTyped extends LocalFrame<infer S> ? S : never;
+assert<Equal<D219EmptyTypedSchema["id"], ColType<TInt<64, true>, false>>>();
+assert<Equal<D219EmptyTypedSchema["note"], ColType<TStr, true>>>();
+
+const d219DynRows: readonly Record<string, unknown>[] = [{ a: 1 }];
+const d219Dyn = toLocal(d219DynRows);
+const d219DynTyped = toLocal(d219DynRows, { a: t.Int32 });
+type D219DynTypedSchema = typeof d219DynTyped extends LocalFrame<infer S> ? S : never;
+assert<Equal<D219DynTypedSchema["a"], ColType<TInt<32, true>, false>>>();
+
+// 2. Options-first scalar({ strict: true }) on Frame, AnyFrame, and LocalFrame
+const d219OneCol = trades.agg(() => ({ n: count() }));
+const d219OneColNull = trades.agg((r) => ({ avg: r.price.mean() }));
+const d219StrictN: Promise<bigint> = d219OneCol.scalar({ strict: true });
+assert<Equal<typeof d219StrictN, Promise<bigint>>>();
+const d219LooseN: Promise<bigint | null> = d219OneCol.scalar({ strict: false });
+assert<Equal<typeof d219LooseN, Promise<bigint | null>>>();
+const d219TimeoutN: Promise<bigint | null> = d219OneCol.scalar({ timeout: "5s" });
+const d219StrictTimeoutN: Promise<bigint> = d219OneCol.scalar({ strict: true, timeout: "5s" });
+const d219StrictNullCol: Promise<DecimalValue | null> = d219OneColNull.scalar({ strict: true });
+assert<Equal<typeof d219StrictNullCol, Promise<DecimalValue | null>>>();
+const d219ColStrict: Promise<bigint> = d219OneCol.scalar("n", { strict: true });
+assert<Equal<typeof d219ColStrict, Promise<bigint>>>();
+const d219UndefStrict: Promise<bigint> = d219OneCol.scalar(undefined, { strict: true });
+assert<Equal<typeof d219UndefStrict, Promise<bigint>>>();
+const d219AnyFrame: AnyFrame = d219OneCol;
+const d219AnyStrict: Promise<unknown> = d219AnyFrame.scalar({ strict: true });
+
+const d219LocalOne = d219Typed.select("id");
+const d219LocalNull = d219EmptyTyped.select("note");
+const d219LfStrict: number = d219LocalOne.scalar({ strict: true });
+assert<Equal<typeof d219LfStrict, number>>();
+const d219LfStrictNow: number = d219LocalOne.scalar({ strict: true, now: "2026-01-10T00:00:00Z" });
+const d219LfLoose: number | null = d219LocalOne.scalar({ strict: false });
+assert<Equal<typeof d219LfLoose, number | null>>();
+const d219LfNullStrict: string | null = d219LocalNull.scalar({ strict: true });
+assert<Equal<typeof d219LfNullStrict, string | null>>();
+// @ts-expect-error scalar() rejects two options objects
+d219OneCol.scalar({ strict: true }, { strict: true });
+// @ts-expect-error LocalFrame.scalar() rejects two options objects
+d219LocalOne.scalar({ strict: true }, { now: "2026-01-10T00:00:00Z" });
+// @ts-expect-error unknown column name rejected in scalar(col, { strict: true })
+d219OneCol.scalar("missing", { strict: true });
+
+// 3. shift/lag/lead with WindowSpec + { default }, { window, default }, untyped param(), and lossless numeric widening
+const d219NumTbl = tableRef("d219.nums", {
+  sym: t.String,
+  ts: t.DateTime64(3, "UTC"),
+  seq: t.UInt64,
+  i32: t.Int32,
+  opt_i32: t.Nullable(t.Int32),
+  i64: t.Int64,
+  u64: t.UInt64,
+  f64: t.Float64,
+  opt_f64: t.Nullable(t.Float64),
+  dec: t.Decimal(18, 4),
+});
+const d219WPart = window({ by: "sym", orderBy: ["ts", "seq"] });
+const d219WRoll = window({ by: "sym", orderBy: ["ts", "seq"], rows: 3 });
+
+const d219Shifted = d219NumTbl.assign((r) => ({
+  s3Arg: r.i32.shift(1, d219WPart, { default: 0 }),
+  lag3Arg: r.i32.lag(1, d219WPart, { default: 0 }),
+  lead3Arg: r.i32.lead(1, d219WPart, { default: 0 }),
+  lagWinOpt: r.i32.lag(1, { window: d219WPart, default: 0 }),
+  leadWinOpt: r.i32.lead(1, { window: d219WPart, default: 0 }),
+  shiftParam: r.i32.shift(1, d219WPart, { default: param("d_i32") }),
+  lagNullParam: r.opt_i32.lag(1, d219WPart, { default: param("d_opt") }),
+  widenI32I64: r.i32.lag(1, d219WPart, { default: r.i64 }),
+  widenI32F64: r.i32.shift(1, d219WPart, { default: r.f64 }),
+  widenF64I32: r.f64.lead(1, d219WPart, { default: r.i32 }),
+  widenI64U64: r.i64.lag(1, d219WPart, { default: r.u64 }),
+  widenDecI32: r.dec.lag(1, d219WPart, { default: r.i32 }),
+  widenOptI32I64: r.opt_i32.lag(1, d219WPart, { default: r.i64 }),
+  widenI32OptF64: r.i32.lag(1, d219WPart, { default: r.opt_f64 }),
+  formula3Arg: expr`lag(i32, 1, ${d219WPart}, ${{ default: param("f_p") }})`,
+  formulaWinOpt: expr`lead(f64, 1, ${{ window: d219WPart, default: 0 }})`,
+}));
+type S219Shift = typeof d219Shifted extends Frame<infer S> ? S : never;
+assert<Equal<S219Shift["s3Arg"], ColType<TInt<32, true>, false>>>();
+assert<Equal<S219Shift["lag3Arg"], ColType<TInt<32, true>, false>>>();
+assert<Equal<S219Shift["lead3Arg"], ColType<TInt<32, true>, false>>>();
+assert<Equal<S219Shift["lagWinOpt"], ColType<TInt<32, true>, false>>>();
+assert<Equal<S219Shift["shiftParam"], ColType<TInt<32, true>, false>>>();
+assert<Equal<S219Shift["lagNullParam"], ColType<TInt<32, true>, true>>>();
+assert<Equal<S219Shift["widenI32I64"], ColType<TInt<64, true>, false>>>();
+assert<Equal<S219Shift["widenI32F64"], ColType<TFloat, false>>>();
+assert<Equal<S219Shift["widenF64I32"], ColType<TFloat, false>>>();
+assert<Equal<S219Shift["widenI64U64"], ColType<TInt<128, true>, false>>>();
+assert<Equal<S219Shift["widenDecI32"], ColType<TDecimal, false>>>();
+assert<Equal<S219Shift["widenOptI32I64"], ColType<TInt<64, true>, true>>>();
+assert<Equal<S219Shift["widenI32OptF64"], ColType<TFloat, true>>>();
+
+// Negative static checks for decision 0219 shift/lag/lead
+// @ts-expect-error rolling WindowSpec rejected in 3-arg shift()
+d219NumTbl.c.i32.shift(1, d219WRoll, { default: 0 });
+// @ts-expect-error rolling WindowSpec rejected in { window, default }
+d219NumTbl.c.i32.lag(1, { window: d219WRoll, default: 0 });
+// @ts-expect-error combining { window } with { by } rejected statically
+d219NumTbl.c.i32.lag(1, { window: d219WPart, by: "sym", default: 0 });
+// @ts-expect-error 3rd argument accepts only { default }, not { by }
+d219NumTbl.c.i32.lag(1, d219WPart, { by: "sym" });
+// @ts-expect-error lossy Int64 + Float64 widening rejected in shift default
+d219NumTbl.c.i64.lag(1, d219WPart, { default: d219NumTbl.c.f64 });
+// @ts-expect-error lossy Decimal + Float64 widening rejected in shift default
+d219NumTbl.c.dec.lag(1, d219WPart, { default: d219NumTbl.c.f64 });
+// @ts-expect-error string default rejected on numeric column in 3-arg lag
+d219NumTbl.c.i32.lag(1, d219WPart, { default: "bad" });
+
+export {
+  d219Inferred, d219RowsWithOpts, d219RowsWithEmptyOpts, d219Typed, d219ColNamedNow,
+  d219EmptyTyped, d219Dyn, d219DynTyped, d219StrictN, d219LooseN, d219TimeoutN,
+  d219StrictTimeoutN, d219StrictNullCol, d219ColStrict, d219UndefStrict, d219AnyStrict,
+  d219LfStrict, d219LfStrictNow, d219LfLoose, d219LfNullStrict, d219Shifted,
+};
+
