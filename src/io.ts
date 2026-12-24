@@ -849,7 +849,7 @@ export function fromRows(
     const rowObj = rows[r] as Record<string, unknown>;
     for (let c = 0; c < names.length; c++) {
       const k = names[c]!;
-      const v = rowObj[k];
+      const v = Object.hasOwn(rowObj, k) ? rowObj[k] : undefined;
       rawCols[c]![r] = v === undefined ? null : v;
     }
   }
@@ -1055,7 +1055,14 @@ function toJsonFriendly(value: unknown, bigintMode: "unsafe" | "always"): unknow
   if (Array.isArray(value)) return value.map((item) => toJsonFriendly(item, bigintMode));
   if (value instanceof Map) {
     const obj: Record<string, unknown> = {};
-    for (const [k, v] of value) obj[String(k)] = toJsonFriendly(v, bigintMode);
+    for (const [k, v] of value) {
+      Object.defineProperty(obj, String(k), {
+        value: toJsonFriendly(v, bigintMode),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
     return obj;
   }
   return value;
@@ -1184,11 +1191,17 @@ export function toNdjson(table: AnyTable, options: Omit<JsonWriteOptions, "prett
   const mode = options.bigintAsString ?? "unsafe";
   const names = table.columns.map((c) => c.name);
   const cols = names.map((name) => table.col(name));
+  if (cols.length > 0) void cols[0]!.length;
   const lines: string[] = new Array(table.numRows);
   for (let r = 0; r < table.numRows; r++) {
     const obj: Record<string, unknown> = {};
     for (let c = 0; c < names.length; c++) {
-      obj[names[c]!] = toJsonFriendly(cols[c]!.get(r), mode);
+      Object.defineProperty(obj, names[c]!, {
+        value: toJsonFriendly(cols[c]!.get(r), mode),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     lines[r] = JSON.stringify(obj);
   }

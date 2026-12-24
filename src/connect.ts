@@ -84,7 +84,7 @@ import {
 import { Ex, Placeholder, count as countImpl, dictGetImpl, lit, row } from "./expr.ts";
 import { INSPECT, formatEstimate, formatProfile, formatTablePreview, formatValueList } from "./format.ts";
 import { catalogSources } from "./info.ts";
-import { Fr, Table, UnopenedTable, attachFrame, boundFrame, cacheOf, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
+import { Fr, Table, UnopenedTable, attachFrame, boundFrame, cacheOf, execOf, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
 import type { PlanNode } from "./plan.ts";
 import { OVERFLOW_SETTING_NAME, buildDoctorReport, defaultCapabilities, type DoctorDiagnostic } from "./probe.ts";
 import { STATEMENTS, snapshotOf, type Row as PullRow } from "./pull.ts";
@@ -1004,8 +1004,9 @@ export function buildConnection(
   let disconnected = false;
   let inlineSeq = 0;
 
+  let activeSnapshot: CatalogSnapshot = snapshot;
   const baseCat = buildCatalog(snapshot, options.roles ? { roles: options.roles } : undefined) as Catalog;
-  const catalogVersion = baseCat.catalogVersion;
+  let activeCatalogVersion = baseCat.catalogVersion;
 
   const checkConnected = (): void => {
     if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
@@ -1243,7 +1244,7 @@ export function buildConnection(
       params: compiled.params as unknown as CacheKey["params"],
       endpoint,
       identity,
-      catalogVersion,
+      catalogVersion: activeCatalogVersion,
       settings,
       compilerVersion: compiled.compilerVersion,
     };
@@ -1311,7 +1312,7 @@ export function buildConnection(
     if (budget.maxScanRows !== undefined && est.rows > BigInt(budget.maxScanRows)) {
       fail("E-BUDGET", `Estimated scan of ${est.rows} rows exceeds budget.maxScanRows (${budget.maxScanRows}).`, {
         estimate: est,
-        suggestion: sortingKeyHint(frame, snapshot),
+        suggestion: sortingKeyHint(frame, activeSnapshot),
       });
     }
   }
@@ -1439,7 +1440,7 @@ export function buildConnection(
       );
       return { response, bytes };
     } catch (err) {
-      enrichBudgetError(err, frame, snapshot, query);
+      enrichBudgetError(err, frame, activeSnapshot, query);
     }
   };
 
@@ -1450,7 +1451,7 @@ export function buildConnection(
   };
 
   const discoveryComplete = (baseMeta: ResultMeta, isBounded: boolean, incomplete: boolean, frame: Fr, wireInfo: ReturnType<typeof responseMeta.get>, discoveryRows: number): Completeness =>
-    incomplete ? false : baseMeta.complete === "unknown" || (isBounded && wireInfo?.summary?.rowsRead === undefined && !allLeafTablesKnownUnder(frame.node, snapshot, discoveryRows)) ? "unknown" : true;
+    incomplete ? false : baseMeta.complete === "unknown" || (isBounded && wireInfo?.summary?.rowsRead === undefined && !allLeafTablesKnownUnder(frame.node, activeSnapshot, discoveryRows)) ? "unknown" : true;
 
   interface PersistedTableMeta {
     readonly codec: Codec;
@@ -1665,7 +1666,7 @@ export function buildConnection(
         try {
           response = await transport.execute(req);
         } catch (err) {
-          enrichBudgetError(err, frame, snapshot, query);
+          enrichBudgetError(err, frame, activeSnapshot, query);
         }
         tracker.codec = tracker.codec ?? response.codec;
 
@@ -1709,7 +1710,7 @@ export function buildConnection(
           if (progressTask) await progressTask;
           if (hasProgressErr) throw progressErr;
         } catch (err) {
-          enrichBudgetError(err, frame, snapshot, query);
+          enrichBudgetError(err, frame, activeSnapshot, query);
         }
 
         const wireInfo = responseMeta.get(response);
@@ -1741,7 +1742,7 @@ export function buildConnection(
         return result;
       } catch (err) {
         try {
-          enrichBudgetError(err, frame, snapshot, query);
+          enrichBudgetError(err, frame, activeSnapshot, query);
         } catch (enriched) {
           throw failTracked(tracker, enriched);
         }
@@ -2110,7 +2111,7 @@ export function buildConnection(
         try {
           response = await transport.execute(req);
         } catch (err) {
-          enrichBudgetError(err, frame, snapshot, execQuery);
+          enrichBudgetError(err, frame, activeSnapshot, execQuery);
         }
         tracker.codec = tracker.codec ?? response.codec;
         const meta = makeMetaShared(queryId, frame, compiled, responseMeta.get(response));
@@ -2169,7 +2170,7 @@ export function buildConnection(
             }
           } catch (err) {
             tracker.decodeMs = Math.max(0, Math.round(decodeMsTotal));
-            enrichBudgetError(err, frame, snapshot, execQuery);
+            enrichBudgetError(err, frame, activeSnapshot, execQuery);
           }
           const finStart = nowTimer();
           decoder.finish();
@@ -2197,7 +2198,7 @@ export function buildConnection(
           if (progressTask) await progressTask;
           if (hasProgressErr) throw progressErr;
         } catch (err) {
-          enrichBudgetError(err, frame, snapshot, execQuery);
+          enrichBudgetError(err, frame, activeSnapshot, execQuery);
         }
         const table = decodeVerified(response, bytes, meta, expectedCols, budget.maxResultRows, tracker);
         tableWireStats.set(table, { wireBytes: bytes.byteLength, rawRows: table.numRows });
@@ -2933,6 +2934,7 @@ export function buildConnection(
       }
     },
   };
+  execTransports.set(exec, transport);
 
   const OBSERVE_LIMIT = 1000;
 
@@ -3286,6 +3288,14 @@ export function buildConnection(
     });
     const frozenConn = Object.freeze(conn) as unknown as Connection;
     connSnapshots.set(frozenConn, curSnapshot);
+    connTransports.set(frozenConn, transport);
+    connRebuilders.set(frozenConn, (nextSnap: CatalogSnapshot, nextRoles?: readonly RoleOverlayInput[]): Connection => {
+      activeSnapshot = nextSnap;
+      const effectiveRoles = nextRoles ?? roles;
+      const nextCat = buildCatalog(nextSnap, effectiveRoles ? { roles: effectiveRoles } : undefined) as Catalog;
+      activeCatalogVersion = nextCat.catalogVersion;
+      return wrapCatalog(nextSnap, nextCat, effectiveRoles);
+    });
     return frozenConn;
   };
 
@@ -3293,10 +3303,41 @@ export function buildConnection(
 }
 
 const connSnapshots = new WeakMap<object, CatalogSnapshot>();
+const connTransports = new WeakMap<object, Transport>();
+const execTransports = new WeakMap<FrameExecutor, Transport>();
+const connRebuilders = new WeakMap<object, (nextSnapshot: CatalogSnapshot, nextRoles?: readonly RoleOverlayInput[]) => Connection>();
 
-/** @internal Read the underlying `CatalogSnapshot` for a `Connection` (used by `chdf pull --profile`). */
+/** @internal Read the underlying `CatalogSnapshot` for a `Connection` (used by `chdf pull --profile` and `connectLocal().refresh()`). */
 export function connectionSnapshot(conn: Connection): CatalogSnapshot | undefined {
   return connSnapshots.get(conn);
+}
+
+/** @internal Rebuild a `Connection`'s catalog snapshot while preserving shared cache, persistentCache, clock, scheduler, and options. */
+export function rebuildConnectionCatalog(
+  conn: Connection,
+  nextSnapshot: CatalogSnapshot,
+  nextRoles?: readonly RoleOverlayInput[],
+): Connection {
+  const rebuild = connRebuilders.get(conn);
+  if (!rebuild) fail("E-CAPABILITY", "This connection does not support in-place catalog refresh.");
+  return rebuild(nextSnapshot, nextRoles);
+}
+
+/** @internal Associate a wrapper connection object (e.g. `LocalConnection`) with its underlying `Transport`. */
+export function registerConnectionTransport(conn: object, transport: Transport): void {
+  connTransports.set(conn, transport);
+}
+
+/** @internal Read the underlying `Transport` for a `Connection` or `LocalConnection` (used by `chdf explain`). */
+export function connectionTransport(conn: object): Transport | undefined {
+  return connTransports.get(conn);
+}
+
+/** @internal Read the underlying `Transport` for an attached `Frame` (used by `chdf explain`). */
+export function frameTransport(frame: unknown): Transport | undefined {
+  if (!(frame instanceof Fr)) return undefined;
+  const ex = execOf(frame);
+  return ex ? execTransports.get(ex) : undefined;
 }
 
 export const CONNECT_URL_OPTS =
@@ -3304,7 +3345,14 @@ export const CONNECT_URL_OPTS =
 const CONNECT_URL_OPT_KEYS = CONNECT_URL_OPTS.split(" ");
 
 /** Connect to a ClickHouse server, probe its capabilities, and return a `Connection` (§4.1, §9.1). */
-export function connectImpl(urlOrOptions: unknown, maybeOptions?: unknown): Promise<Connection> {
+export function connectImpl(
+  urlOrOptions: unknown,
+  maybeOptions?: unknown,
+  internal?: { readonly now?: () => string },
+): Promise<Connection> {
+  if (internal?.now !== undefined && typeof internal.now !== "function") {
+    fail("E-TYPE", "connect({ now }) must be a function.");
+  }
   let opts: ConnectOptions;
   if (typeof urlOrOptions === "string") {
     const rest = maybeOptions === undefined ? {} : (given(maybeOptions, "connect", ...CONNECT_URL_OPT_KEYS) as ConnectUrlOptions);
@@ -3414,7 +3462,7 @@ export function connectImpl(urlOrOptions: unknown, maybeOptions?: unknown): Prom
       probed.catalog ??
       (await introspectSnapshot(transport, probed.capabilities, introspectDbs, undefined, true, seqIntrospect))
     ) as CatalogSnapshot;
-    const nowOpt = (opts as { readonly now?: () => string }).now;
+    const nowOpt = internal?.now ?? (opts as { readonly now?: () => string }).now;
     let conn = buildConnection(snapshot, probed.capabilities, transport, {
       ...(typeof nowOpt === "function" ? { now: nowOpt } : {}),
       ...(opts.roles ? { roles: opts.roles } : {}),

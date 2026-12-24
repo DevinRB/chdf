@@ -5,10 +5,10 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { Auth, Capabilities, Catalog, CatalogInfo, CatalogSnapshot, CompiledQuery, FixedDurationInput, FrameInfo, Observations, ParameterOptions, ParamInfo, Profile, SealTarget, Table, Transport } from "../spec/contracts.ts";
+import type { Auth, Capabilities, Catalog, CatalogInfo, CatalogSnapshot, CompiledQuery, Connection, FixedDurationInput, FrameInfo, Observations, ParameterOptions, ParamInfo, Profile, SealTarget, Table, Transport } from "../spec/contracts.ts";
 import { catalog } from "./catalog.ts";
 import { connectLocal, createChdbTransport } from "./chdb.ts";
-import { buildConnection, connectImpl as connect, connectionSnapshot } from "./connect.ts";
+import { buildConnection, connectImpl as connect, connectionSnapshot, connectionTransport, frameTransport } from "./connect.ts";
 import { ChdfError, fail, nearest } from "./errors.ts";
 import { formatHumanCount, formatTablePreview } from "./format.ts";
 import { Fr, frameFromNode, isFrame } from "./frame.ts";
@@ -700,6 +700,7 @@ async function queryTextRows(
   transport: Transport,
   sql: string,
   params: readonly { readonly name: string; readonly type: string; readonly value: unknown }[] = [],
+  settings: readonly (readonly [string, string])[] = [],
 ): Promise<Row[]> {
   const query: CompiledQuery = {
     planHash: "cli",
@@ -710,7 +711,7 @@ async function queryTextRows(
     codec: "row_binary",
     params: params as CompiledQuery["params"],
     unbound: [],
-    settings: [],
+    settings: settings as CompiledQuery["settings"],
     opaque: [],
     map: [],
     relative: [],
@@ -732,6 +733,32 @@ async function queryTextRows(
     out.push(row);
   }
   return out;
+}
+
+async function openSnapshotConnection(
+  snap: CatalogSnapshot,
+  local: boolean,
+  chdbPath: string | undefined,
+  url: string | undefined,
+  auth: Auth | undefined,
+  nowClock: { readonly now?: () => string } = {},
+): Promise<Connection> {
+  const transport = local
+    ? createChdbTransport({ path: chdbPath })
+    : createDirectTransport({ url: url!, ...(auth ? { auth } : {}) });
+  try {
+    const { capabilities } = await transport.probe();
+    return buildConnection(snap, capabilities, transport, {
+      endpoint: url ?? "chdb://memory",
+      ...(auth ? { auth } : {}),
+      ...nowClock,
+    });
+  } catch (err) {
+    if ("close" in transport && typeof transport.close === "function") {
+      await transport.close().catch(() => {});
+    }
+    throw err;
+  }
 }
 
 async function importUserModule(entryPath: string): Promise<Record<string, unknown>> {
@@ -1676,11 +1703,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           : undefined;
       let conn;
       if (snap) {
-        const transport = local
-          ? createChdbTransport({ path: chdbPathFromFlags(flags, url) })
-          : createDirectTransport({ url: url!, ...(auth ? { auth } : {}) });
-        const { capabilities } = await transport.probe();
-        conn = buildConnection(snap, capabilities, transport, { endpoint: url ?? "chdb://memory", ...(auth ? { auth } : {}) });
+        conn = await openSnapshotConnection(snap, local, chdbPathFromFlags(flags, url), url, auth);
       } else if (local) {
         conn = await connectLocal({ path: chdbPathFromFlags(flags, url), ...(databases?.length ? { databases } : {}) });
       } else {
@@ -2127,6 +2150,12 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
               ...(causalLaw?.kind === "causal" && causalLaw.allowLookahead?.length
                 ? { allowLookahead: causalLaw.allowLookahead }
                 : {}),
+              ...(causalLaw?.kind === "causal" && causalLaw.recordedAsOf !== undefined
+                ? { recordedAsOf: causalLaw.recordedAsOf }
+                : {}),
+              ...(causalLaw?.kind === "causal" && causalLaw.vintagePolicy !== undefined
+                ? { vintagePolicy: causalLaw.vintagePolicy }
+                : {}),
             });
             if (!cert.ok) {
               const why = cert.violations[0]?.reason ?? `plan contains ${cert.opaque.length} opaque node(s)`;
@@ -2206,11 +2235,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           : undefined;
       let conn;
       if (snap) {
-        const transport = local
-          ? createChdbTransport({ path: chdbPathFromFlags(flags, url) })
-          : createDirectTransport({ url: url!, ...(auth ? { auth } : {}) });
-        const { capabilities } = await transport.probe();
-        conn = buildConnection(snap, capabilities, transport, { endpoint: url ?? "chdb://memory", ...(auth ? { auth } : {}) });
+        conn = await openSnapshotConnection(snap, local, chdbPathFromFlags(flags, url), url, auth);
       } else if (local) {
         conn = await connectLocal({ path: chdbPathFromFlags(flags, url), ...(databases?.length ? { databases } : {}) });
       } else {
@@ -2318,15 +2343,11 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           });
         }
         if (connSnap) {
-          const transport = useLocal
-            ? createChdbTransport({ path: chdbPathFromFlags(flags, url) })
-            : createDirectTransport({ url: url!, ...(auth ? { auth } : {}) });
-          const { capabilities } = await transport.probe();
-          return buildConnection(connSnap, capabilities, transport, { endpoint: url ?? "chdb://memory", ...(auth ? { auth } : {}), ...nowClock });
+          return openSnapshotConnection(connSnap, useLocal, chdbPathFromFlags(flags, url), url, auth, nowClock);
         }
         return useLocal
           ? connectLocal({ path: chdbPathFromFlags(flags, url), ...(databases?.length ? { databases } : {}), ...nowClock } as never)
-          : connect({ url: url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}), ...nowClock } as never);
+          : connect({ url: url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) }, undefined, nowClock);
       };
 
       let conn: Awaited<ReturnType<typeof openConn>> | undefined;
@@ -2518,15 +2539,11 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           });
         }
         if (connSnap) {
-          const transport = useLocal
-            ? createChdbTransport({ path: chdbPathFromFlags(flags, url) })
-            : createDirectTransport({ url: url!, ...(auth ? { auth } : {}) });
-          const { capabilities } = await transport.probe();
-          return buildConnection(connSnap, capabilities, transport, { endpoint: url ?? "chdb://memory", ...(auth ? { auth } : {}), ...nowClock });
+          return openSnapshotConnection(connSnap, useLocal, chdbPathFromFlags(flags, url), url, auth, nowClock);
         }
         return useLocal
           ? connectLocal({ path: chdbPathFromFlags(flags, url), ...(databases?.length ? { databases } : {}), ...nowClock } as never)
-          : connect({ url: url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}), ...nowClock } as never);
+          : connect({ url: url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) }, undefined, nowClock);
       };
 
       let conn: Awaited<ReturnType<typeof openConn>> | undefined;
@@ -2557,21 +2574,47 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         };
         const boundParams = params.length ? parseParamEntries(params, explainable.sql(nowFlag ? { now: nowFlag } : {}).unbound) : undefined;
         if (boundParams) explainable = explainable.bind(boundParams) as typeof explainable;
-        const compiled = explainable.sql(nowFlag ? { now: nowFlag } : {});
+        let compiled = explainable.sql(nowFlag ? { now: nowFlag } : {});
+        const missingReq = compiled.unbound.filter((p) => p.required);
+        if (missingReq.length) {
+          fail(
+            "E-UNBOUND",
+            `Required parameter${missingReq.length > 1 ? "s" : ""} not bound: ${missingReq.map((p) => p.name).join(", ")} (S26).`,
+          );
+        }
+        let allBoundParams = boundParams;
+        const unboundOpt = compiled.unbound.filter((p) => !p.required);
+        if (unboundOpt.length) {
+          const omit: Record<string, undefined> = {};
+          for (const p of unboundOpt) omit[p.name] = undefined;
+          explainable = explainable.bind(omit) as typeof explainable;
+          allBoundParams = boundParams ? { ...boundParams, ...omit } : omit;
+          compiled = explainable.sql(nowFlag ? { now: nowFlag } : {});
+        }
 
         if (mode === "pipeline" || mode === "ast" || mode === "syntax") {
-          const useLocal = explicitLocal || isLocalTarget(flags, url);
-          if (!useLocal && !url) {
-            fail("E-OFFLINE", `chdf explain --mode ${mode} needs a ClickHouse connection.`, {
-              suggestion: "Pass --url <url> (or set CHDF_URL), --local, or --file <path>.",
-            });
+          const existingTransport =
+            (conn ? connectionTransport(conn) : undefined) ??
+            (!explicitUrl && !explicitLocal ? frameTransport(explainable) : undefined);
+          let ownedTransport: Transport | undefined;
+          let transport: Transport;
+          if (existingTransport) {
+            transport = existingTransport;
+          } else {
+            const useLocal = explicitLocal || isLocalTarget(flags, url);
+            if (!useLocal && !url) {
+              fail("E-OFFLINE", `chdf explain --mode ${mode} needs a ClickHouse connection.`, {
+                suggestion: "Pass --url <url> (or set CHDF_URL), --local, or --file <path>.",
+              });
+            }
+            ownedTransport = useLocal
+              ? createChdbTransport({ path: chdbPathFromFlags(flags, url) })
+              : createDirectTransport({ url: url!, ...(auth ? { auth } : {}) });
+            transport = ownedTransport;
           }
-          const transport = useLocal
-            ? createChdbTransport({ path: chdbPathFromFlags(flags, url) })
-            : createDirectTransport({ url: url!, ...(auth ? { auth } : {}) });
           try {
             const explainSql = `EXPLAIN ${mode.toUpperCase()} ${compiled.sql}`;
-            const rows = await queryTextRows(transport, explainSql, compiled.params);
+            const rows = await queryTextRows(transport, explainSql, compiled.params, compiled.settings);
             const lines = rows.map((row) => {
               const firstKey = Object.keys(row)[0];
               return firstKey !== undefined ? (row[firstKey] ?? "") : "";
@@ -2584,7 +2627,9 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
             }
             return 0;
           } finally {
-            if ("close" in transport && typeof transport.close === "function") await transport.close();
+            if (ownedTransport && "close" in ownedTransport && typeof ownedTransport.close === "function") {
+              await ownedTransport.close();
+            }
           }
         }
 
@@ -2593,7 +2638,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           const rebuilt = (activeConn as unknown as { frame(plan: unknown): typeof explainable }).frame(
             (explainable as unknown as { toIR(): unknown }).toIR(),
           );
-          return boundParams ? (rebuilt.bind(boundParams) as typeof explainable) : rebuilt;
+          return allBoundParams ? (rebuilt.bind(allBoundParams) as typeof explainable) : rebuilt;
         };
 
         const runExplainTarget = async <R>(fn: (f: typeof explainable) => Promise<R>): Promise<R> => {

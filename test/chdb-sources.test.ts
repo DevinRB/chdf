@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { connectLocal, createChdbTransport } from "../src/chdb.ts";
 import { runCli } from "../src/cli.ts";
-import { ChdfError, count, sql, t } from "../src/index.ts";
+import { ago, ChdfError, count, sql, t } from "../src/index.ts";
 import { fromRows } from "../src/io.ts";
 import { typesOf } from "../src/pull.ts";
 import {
@@ -822,4 +822,154 @@ test("L2, L8, L10 [fixture]: connectLocal(path) shorthand, Symbol.asyncDispose, 
     rmSync(persistDir, { recursive: true, force: true });
   }
 });
+
+test("L2, L8, L10 [fixture]: (#618) connectLocal ensures requested databases, loadTable targets configured DB, and refresh/loadTable preserve cache, observations, persistentCache, and now", async () => {
+  // 1. connectLocal({ database }) auto-creates non-existent database (including L8 backtick-containing names)
+  const dbConn = await connectLocal({ database: "analytics_618" });
+  try {
+    assert.equal(
+      await dbConn.query(sql`SELECT currentDatabase() AS db`).scalar("db", { strict: true }),
+      "analytics_618",
+    );
+    const loaded = await dbConn.loadTable("events", [
+      { id: 1, tag: "a" },
+      { id: 2, tag: "b" },
+    ]);
+    assert.equal(await loaded.count(), 2n);
+    assert.ok("analytics_618" in (dbConn.db as Record<string, unknown>));
+    assert.ok("events" in (dbConn.db as Record<string, Record<string, unknown>>)["analytics_618"]!);
+  } finally {
+    await dbConn.disconnect();
+  }
+
+  const trickyDb = "an`alytics_618";
+  const trickyConn = await connectLocal({ database: trickyDb });
+  try {
+    assert.equal(
+      await trickyConn.query(sql`SELECT currentDatabase() AS db`).scalar("db", { strict: true }),
+      trickyDb,
+    );
+    const loaded = await trickyConn.loadTable("items", [{ k: 42 }]);
+    assert.equal(await loaded.count(), 1n);
+  } finally {
+    await trickyConn.disconnect();
+  }
+
+  // 2. connectLocal({ databases: ["db_a_618", "db_b_618"] }) ensures both exist and loadTable targets databases[0] (not "default")
+  const dbsConn = await connectLocal({ databases: ["db_a_618", "db_b_618"] });
+  try {
+    const f1 = await dbsConn.loadTable("metrics", [{ id: 1, v: 10 }, { id: 2, v: 20 }]);
+    assert.equal(await f1.count(), 2n);
+    assert.ok("metrics" in (dbsConn.db as Record<string, Record<string, unknown>>)["db_a_618"]!);
+    assert.equal("default" in (dbsConn.db as Record<string, unknown>), false);
+
+    // Explicit loadTable({ database }) overrides databases[0]
+    const f2 = await dbsConn.loadTable("staging_tbl", [{ id: 9 }], { database: "db_b_618" });
+    assert.equal(await f2.count(), 1n);
+    assert.ok("staging_tbl" in (dbsConn.db as Record<string, Record<string, unknown>>)["db_b_618"]!);
+
+    // Explicit loadTable({ database }) on an uncreated database creates it cleanly
+    const f3 = await dbsConn.loadTable("extra_tbl", [{ id: 7 }], { database: "on_demand_618" });
+    assert.equal(await f3.count(), 1n);
+  } finally {
+    await dbsConn.disconnect();
+  }
+
+  // 3. When both { database } and { databases } are passed, loadTable prefers { database } over databases[0]
+  const bothConn = await connectLocal({ database: "pri_618", databases: ["sec_618", "pri_618"] });
+  try {
+    const fPri = await bothConn.loadTable("orders", [{ id: 1 }]);
+    assert.equal(await fPri.count(), 1n);
+    assert.ok("orders" in (bothConn.db as Record<string, Record<string, unknown>>)["pri_618"]!);
+  } finally {
+    await bothConn.disconnect();
+  }
+
+  // 4. refresh() and loadTable() preserve shared conn.cache handle, persistentCache, observations, now clock, budget, and onEvent
+  const seenEvents: string[] = [];
+  const fixedNow = "2026-06-15T12:00:00.000Z";
+  const richConn = await connectLocal({
+    database: "refresh_618",
+    cache: { memoryBytes: 1024 * 1024, persistent: true, identity: "test-618" },
+    budget: { maxResultRows: 100 },
+    onEvent: (ev: import("../spec/contracts.ts").QueryEvent) => seenEvents.push(ev.type),
+    now: () => fixedNow,
+  } as never);
+  try {
+    const savedCache = richConn.cache;
+    assert.equal(savedCache.stats().persistentEnabled, true);
+
+    await richConn.loadTable("t1", [
+      { id: 1, kind: "alpha", ts: "2026-06-15T11:30:00.000Z" },
+      { id: 2, kind: "beta", ts: "2026-06-15T09:00:00.000Z" },
+    ], {
+      columns: { id: t.Int32, kind: t.String, ts: t.DateTime64(3, "UTC") },
+    });
+    assert.equal(richConn.cache, savedCache, "loadTable() must preserve the exact conn.cache handle");
+    assert.equal(savedCache.stats().persistentEnabled, true);
+
+    // Custom now clock works before and after refresh() / loadTable()
+    const getT1 = (c: typeof richConn) =>
+      (c.db as unknown as Record<string, Record<string, import("../spec/contracts.ts").Frame>>)["refresh_618"]!["t1"]!;
+
+    const recentBefore = await getT1(richConn).filter((r: any) => r.ts.ge(ago("1h"))).collect();
+    assert.deepEqual(recentBefore.col("id").toArray(), [1]);
+
+    // Populate cache entry and verify hit tracking on savedCache
+    const c1 = await getT1(richConn).cached("5m").collect();
+    assert.equal(c1.numRows, 2);
+    const c2 = await getT1(richConn).cached("5m").collect();
+    assert.equal(c2.meta.cache, "memory");
+    assert.equal(savedCache.stats().hits, 1);
+    assert.equal(savedCache.stats().entries, 1);
+
+    // Observe t1, then load a second table t2 and call refresh()
+    const observed = await richConn.observe([{ database: "refresh_618", table: "t1" }]);
+    assert.equal(observed.cache, savedCache);
+    assert.ok(observed.info().tables.find((tb) => tb.table === "t1")?.observedAt);
+
+    await observed.loadTable("t2", [{ id: 10, label: "new" }]);
+    assert.equal(observed.cache, savedCache, "loadTable() on observed LocalConnection must preserve savedCache");
+    assert.equal(savedCache.stats().entries, 0, "loadTable() must clear stale cache entries on the shared cache");
+    assert.equal(savedCache.stats().persistentEnabled, true);
+    // t1 observation survives adding t2
+    assert.ok(observed.info().tables.find((tb) => tb.table === "t1")?.observedAt);
+    assert.equal(
+      getT1(observed).info().fields.find((f) => f.name === "kind")?.domain.list?.standing,
+      "observed",
+    );
+
+    // Subsequent refresh() preserves t1 observation, now clock, cache handle, and onEvent
+    const eventsBefore = seenEvents.length;
+    await observed.refresh();
+    assert.equal(observed.cache, savedCache, "refresh() must preserve the exact conn.cache handle");
+    assert.ok(observed.info().tables.find((tb) => tb.table === "t1")?.observedAt);
+
+    const recentAfter = await getT1(observed).filter((r: any) => r.ts.ge(ago("1h"))).cached("5m").collect();
+    assert.deepEqual(recentAfter.col("id").toArray(), [1], "now clock must survive refresh() and loadTable()");
+    assert.ok(seenEvents.length > eventsBefore, "onEvent hook must survive refresh()");
+    assert.equal(savedCache.stats().entries, 1, "post-refresh queries must populate the original savedCache");
+
+    const recentHit = await getT1(observed).filter((r: any) => r.ts.ge(ago("1h"))).cached("5m").collect();
+    assert.equal(recentHit.meta.cache, "memory");
+    assert.equal(savedCache.stats().hits, 2);
+
+    // Clearing the savedCache handle clears the active connection's cache
+    savedCache.clear();
+    assert.equal(observed.cache.stats().entries, 0);
+
+    // Replacing t1 via loadTable({ replace: true }) drops stale observations for t1 and returns updated rows (not cached old data)
+    await observed.loadTable("t1", [{ id: 99, kind: "gamma", ts: "2026-06-15T11:45:00.000Z" }], {
+      columns: { id: t.Int32, kind: t.String, ts: t.DateTime64(3, "UTC") },
+      replace: true,
+    });
+    assert.equal(observed.cache, savedCache);
+    assert.equal(observed.info().tables.find((tb) => tb.table === "t1")?.observedAt, undefined);
+    const updatedRows = await getT1(observed).filter((r: any) => r.ts.ge(ago("1h"))).collect();
+    assert.deepEqual(updatedRows.col("id").toArray(), [99]);
+  } finally {
+    await richConn.disconnect();
+  }
+});
+
 
