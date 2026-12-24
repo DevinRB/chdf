@@ -2293,14 +2293,14 @@ export class Ex {
     if (!isBool(this.rt)) fail("E-TYPE", `${what}() requires a boolean expression, not ${this.rt.text || this.rt.kind}.`);
   }
 
-  /** An expression of the same grain, an agg-neutral scalar subquery beside an agg, or a literal of this expression's type. */
+  /** An expression of the same grain, a literal or agg-neutral scalar subquery beside an agg, or a literal of this expression's type. */
   #operand(other: unknown): Ex {
     checkBound(this);
     if (this.rt === UNKNOWN) fail("E-TYPE", "The result of a server function or raw SQL fragment has an unknown type until declared with .as(type) (§5.5, §6.2).", { suggestion: "Declare its return type with .as(type)." });
     if (other instanceof Ex) {
       checkBound(other);
       if (other.grain !== this.grain) {
-        if ((this.grain === "agg" && isAggNeutral(other.node)) || (other.grain === "agg" && isAggNeutral(this.node))) {
+        if ((this.grain === "agg" && isAggCompatible(other.node)) || (other.grain === "agg" && isAggCompatible(this.node))) {
           return other;
         }
         fail("E-COMBO", "Cannot mix an aggregate reduction with a row expression; attach a window scope (.over(), .cum(), or .roll()) to the reduction first.");
@@ -2347,12 +2347,13 @@ export class Ex {
 
   #logic(op: "AND" | "OR", other: unknown): Ex {
     this.#needBool(op.toLowerCase());
-    if (!(other instanceof Ex) || !isBool(other.rt)) return fail("E-TYPE", `${op.toLowerCase()}() requires a boolean expression.`);
-    if (other.grain !== this.grain && !((this.grain === "agg" && isAggNeutral(other.node)) || (other.grain === "agg" && isAggNeutral(this.node)))) {
+    const rhs = typeof other === "boolean" ? new Ex(lit(other, BOOL), this.grain, BOOL, false) : other;
+    if (!(rhs instanceof Ex) || !isBool(rhs.rt)) return fail("E-TYPE", `${op.toLowerCase()}() requires a boolean expression.`);
+    if (rhs.grain !== this.grain && !((this.grain === "agg" && isAggCompatible(rhs.node)) || (rhs.grain === "agg" && isAggCompatible(this.node)))) {
       fail("E-COMBO", "Cannot mix an aggregate reduction with a row expression.");
     }
-    const outGrain: Grain = this.grain === "agg" || other.grain === "agg" ? "agg" : "row";
-    return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: other.node }), nullable(BOOL, this.rt.nullable || other.rt.nullable), outGrain);
+    const outGrain: Grain = this.grain === "agg" || rhs.grain === "agg" ? "agg" : "row";
+    return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: rhs.node }), nullable(BOOL, this.rt.nullable || rhs.rt.nullable), outGrain);
   }
 
   #arith(op: Arith, other: unknown): Ex {
@@ -2877,7 +2878,7 @@ function coerceConcatPart(what: "concat" | "concatWs", part: unknown, outGrain: 
         suggestion: "Declare its return type with .as(type).",
       });
     }
-    if (outGrain === "agg" && part.grain !== "agg" && part.node.kind !== "lit" && !isAggNeutral(part.node)) {
+    if (outGrain === "agg" && part.grain !== "agg" && !isAggCompatible(part.node)) {
       fail("E-COMBO", `Cannot mix an aggregate reduction with a row expression in ${what}().`);
     }
     if (part.rt.kind === "string" || part.rt.kind === "any") {
@@ -3060,7 +3061,7 @@ export function when(branches: unknown, otherwise?: unknown, elseValue?: unknown
   const outGrain: Grain = allExs.some((e) => e.grain === "agg") ? "agg" : "row";
   if (outGrain === "agg") {
     for (const e of allExs) {
-      if (e.grain !== "agg" && e.node.kind !== "lit" && !isAggNeutral(e.node)) {
+      if (e.grain !== "agg" && !isAggCompatible(e.node)) {
         fail("E-COMBO", "Cannot mix an aggregate reduction with a row expression in when(); attach a window scope (.over(), .cum(), or .roll()) to the reduction first.");
       }
     }
@@ -3855,7 +3856,7 @@ export function multiBuiltin(op: "coalesce" | "greatest" | "least", rawArgs: rea
   const aggCount = exs.filter((e) => e.grain === "agg").length;
   const grain: Grain = aggCount > 0 ? "agg" : "row";
   for (const e of exs) {
-    if (e.grain !== grain && !(grain === "agg" && (e.node.kind === "lit" || isAggNeutral(e.node)))) {
+    if (e.grain !== grain && !(grain === "agg" && isAggCompatible(e.node))) {
       fail("E-COMBO", `Cannot mix an aggregate reduction with a row expression in ${op}().`);
     }
     if (op !== "coalesce" && /^(bool|array|map|json|tuple|opaque|uuid|ip|enum)$/.test(e.rt.kind)) {
@@ -3963,6 +3964,11 @@ export function isAggNeutral(root: Node): boolean {
     for (const part of Array.isArray(val) ? val : Object.values(val)) todo.push(part);
   }
   return sawSubquery;
+}
+
+/** True when `node` is a literal or an aggregate-neutral scalar subquery expression. */
+export function isAggCompatible(root: Node): boolean {
+  return root.kind === "lit" || isAggNeutral(root);
 }
 
 /** The first rank in an expression, or nothing. A loop, so depth costs no stack (L13). */

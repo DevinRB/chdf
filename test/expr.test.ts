@@ -1472,3 +1472,137 @@ test("L8, L10, L11 [fixture]: (decision 0187, #576) ClickHouse and toLocal() exe
     ],
   );
 });
+
+test("S23, S25 [fixture]: (#596) literal beside aggregate reduction and bare boolean in and()/or()", () => {
+  const orders = tableRef("demo", "orders", {
+    region: t.String,
+    late: t.Float64,
+    amount: t.Float64,
+    qty: t.UInt32,
+  });
+
+  const errorCode = (fn: () => unknown): string => {
+    try {
+      fn();
+      return "OK";
+    } catch (e) {
+      return e instanceof ChdfError ? e.code : String(e);
+    }
+  };
+
+  // Literal on the left of reductions compiles in expr and fluent builders
+  // (lit() is typed "row" and BoolOps.and/or() require Typed<..., TBool> in spec/contracts.ts;
+  //  runtime acceptance is tested with casts without modifying locked spec/contracts.ts)
+  const aggFrame = orders.groupBy("region").agg((r) => ({
+    onTimeShare: expr`1 - sum(late) / sum(amount)`,
+    latePct: expr`100 * sum(late) / sum(amount)`,
+    negPlusSum: expr`-1 + sum(late)`,
+    doubleCount: expr`2 * count()`,
+    oneLtSum: expr`1 < sum(late)`,
+    fluentSub: (lit(1, t.Float64) as any).sub(r.late.sum().div(r.amount.sum())),
+    rsubAgg: r.late.sum().div(r.amount.sum()).rsub(1),
+    rdivAgg: r.late.sum().rdiv(1),
+    rsubPlain: r.late.sum().rsub(1),
+    gtAndTrue: expr`sum(late) > 0 and true`,
+    trueAndGt: expr`true and sum(late) > 0`,
+    gtOrFalse: expr`sum(late) > 0 or false`,
+    fluentAndTrue: (r.late.sum().gt(0) as any).and(true),
+    fluentOrFalse: (r.late.sum().gt(0) as any).or(false),
+  }));
+  const compiledAgg = aggFrame.sql();
+  assert.match(compiledAgg.sql, /\(\{_chdf_p\d+:Float64\} - \(toFloat64\(ifNull\(sum\(/);
+  assert.match(compiledAgg.sql, /\(\{_chdf_p\d+:Float64\} \* ifNull\(sum\(/);
+  assert.match(compiledAgg.sql, /\(\{_chdf_p\d+:UInt64\} \* count\(\)\)/);
+  assert.match(compiledAgg.sql, /AND \{_chdf_p\d+:Bool\}/);
+  assert.match(compiledAgg.sql, /OR \{_chdf_p\d+:Bool\}/);
+  assert.equal(compiledAgg.params.find((p) => p.name === "_chdf_p0")?.value, "1");
+  // where formula remains strictly row-only per §5.4 / decision 0081
+  assert.equal(errorCode(() => where`sum(late) > 0 and true`), "E-COMBO");
+
+  // Bare boolean RHS in where and fluent and()/or()
+  const f1 = orders.filter(where`qty > 1 and true`).sql().sql;
+  const f2 = orders.filter(where`qty > 1 or false`).sql().sql;
+  const f3 = orders.filter((r) => (r.qty.gt(1) as any).and(true)).sql().sql;
+  const f4 = orders.filter((r) => (r.qty.gt(1) as any).or(false)).sql().sql;
+  assert.match(f1, /AND/i);
+  assert.match(f2, /OR/i);
+  assert.equal(f3, f1);
+  assert.equal(f4, f2);
+
+  // Row column beside reduction is still refused with E-COMBO
+  assert.equal(errorCode(() => orders.groupBy("region").agg({ bad: expr`amount * sum(late)` }).sql()), "E-COMBO");
+  assert.equal(errorCode(() => orders.groupBy("region").agg({ bad: expr`amount + sum(late)` }).sql()), "E-COMBO");
+  assert.equal(errorCode(() => orders.groupBy("region").agg((r) => ({ bad: (r.qty.gt(1) as any).and(r.late.sum().gt(0)) })).sql()), "E-COMBO");
+
+  // Literal-left-of-agg keeps grain="agg" and MUST NOT leak grain="row" into assign() or ungrouped filter()
+  assert.equal(errorCode(() => orders.assign({ bad: expr`100 * sum(late)` }).sql()), "E-COMBO");
+  assert.equal(errorCode(() => orders.assign({ bad: expr`1 / sum(late)` }).sql()), "E-COMBO");
+  assert.equal(errorCode(() => orders.assign((r) => ({ bad: (lit(1, t.Float64) as any).sub(r.late.sum()) })).sql()), "E-COMBO");
+  assert.equal(errorCode(() => orders.assign((r) => ({ bad: (r.late.sum().rsub(1) as any) })).sql()), "E-COMBO");
+  assert.equal(errorCode(() => orders.assign((r) => ({ bad: (r.late.sum().rdiv(1) as any) })).sql()), "E-COMBO");
+  assert.equal(errorCode(() => orders.assign((r) => ({ bad: (lit(1, t.Float64) as any).lt(r.late.sum()) })).sql()), "E-COMBO");
+  assert.equal(errorCode(() => orders.filter(where`100 * sum(late) > 5`).sql()), "E-COMBO");
+  assert.equal(errorCode(() => orders.filter(where`1 < sum(late) and true`).sql()), "E-COMBO");
+  assert.equal(errorCode(() => orders.filter(where`true and 1 < sum(late)`).sql()), "E-COMBO");
+  assert.equal(errorCode(() => orders.groupBy("region").agg((r) => ({ bad: (concat as any)(r.region, r.late.sum()) })).sql()), "E-COMBO");
+
+  // Non-boolean RHS in and()/or() is still refused with E-TYPE
+  assert.equal(errorCode(() => orders.filter((r) => r.qty.gt(1).and(1 as never)).sql()), "E-TYPE");
+  assert.equal(errorCode(() => orders.filter((r) => r.qty.gt(1).and("true" as never)).sql()), "E-TYPE");
+  assert.equal(errorCode(() => orders.filter((r) => r.qty.gt(1).or(0 as never)).sql()), "E-TYPE");
+  assert.equal(errorCode(() => orders.filter((r) => r.qty.gt(1).or("false" as never)).sql()), "E-TYPE");
+  assert.equal(errorCode(() => orders.filter((r) => r.qty.gt(1).and(null as never)).sql()), "E-TYPE");
+});
+
+test("S23 [fixture]: (#596) toLocal() matches ClickHouse for literal-left-of-agg and bare boolean formulas", async () => {
+  const engine = getEngine();
+  engine.create("f596_local");
+  try {
+    engine.exec("CREATE TABLE f596_local.orders (region String, late Float64, amount Float64, qty UInt32) ENGINE = MergeTree ORDER BY (region, qty)");
+    engine.exec("INSERT INTO f596_local.orders VALUES ('east', 25, 100, 2), ('east', 15, 100, 1), ('west', 0, 50, 3)");
+    const ordersRef = tableRef("f596_local", "orders", { region: t.String, late: t.Float64, amount: t.Float64, qty: t.UInt32 });
+    const conn = await connect({ url: "http://127.0.0.1:8123", transport: engine.transport() });
+    const remote = conn.attach(ordersRef);
+    const local = toLocal(await remote.collect());
+
+    const runAgg = async (f: any) =>
+      f
+        .groupBy("region")
+        .agg((r: any) => ({
+          onTimeShare: expr`1 - sum(late) / sum(amount)`,
+          latePct: expr`100 * sum(late) / sum(amount)`,
+          negPlusSum: expr`-1 + sum(late)`,
+          doubleCount: expr`2 * count()`,
+          oneLtSum: expr`1 < sum(late)`,
+          rsubAgg: r.late.sum().div(r.amount.sum()).rsub(1),
+          gtAndTrue: expr`sum(late) > 0 and true`,
+          gtOrFalse: expr`sum(late) > 0 or false`,
+        }))
+        .sortBy("region")
+        .collect();
+
+    const remoteAgg = await runAgg(remote);
+    const localAgg = await runAgg(local);
+    assert.equal(localAgg.numRows, 2);
+    for (const col of ["region", "onTimeShare", "latePct", "negPlusSum", "doubleCount", "oneLtSum", "rsubAgg"]) {
+      assert.deepEqual(
+        Array.from({ length: localAgg.numRows }, (_, i) => localAgg.col(col).get(i)),
+        Array.from({ length: remoteAgg.numRows }, (_, i) => remoteAgg.col(col).get(i)),
+        `column ${col} mismatch between toLocal() and ClickHouse`,
+      );
+    }
+
+    const rAnd = await remote.filter(where`qty > 1 and true`).sortBy("region").collect();
+    const lAnd = await local.filter(where`qty > 1 and true`).sortBy("region").collect();
+    assert.equal(rAnd.numRows, 2);
+    assert.equal(lAnd.numRows, 2);
+
+    const rOr = await remote.filter(where`qty > 1 or false`).sortBy("region").collect();
+    const lOr = await local.filter(where`qty > 1 or false`).sortBy("region").collect();
+    assert.equal(rOr.numRows, 2);
+    assert.equal(lOr.numRows, 2);
+  } finally {
+    engine.exec("DROP DATABASE IF EXISTS f596_local");
+  }
+});
+
