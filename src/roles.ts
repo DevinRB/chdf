@@ -553,6 +553,156 @@ function checkAggs(name: string, root: Node, measures: ReadonlyMap<string, Measu
   }
 }
 
+/** True when `node` is a single-measure expression transformed only by constants, casts, sign/abs, rounding, or fillNull (decision 0201). */
+function derivedMeasureCol(root: Node | undefined): string | undefined {
+  if (!root || columnOf(root, "any") !== undefined) return undefined;
+  const unwrap = (node: Node | undefined): string | undefined => {
+    let cur = node;
+    while (cur) {
+      if (cur.kind === "col") return cur.name;
+      if (cur.kind === "cast") {
+        cur = cur.arg;
+        continue;
+      }
+      if (cur.kind === "unary" && /^(NAN_TO_NULL|FINITE_OR_NULL|NEG|ABS)$/.test(cur.op)) {
+        cur = cur.arg;
+        continue;
+      }
+      if (cur.kind === "builtin" && /^(round|floor|ceil)$/.test(cur.name) && cur.args.length === 1) {
+        cur = cur.args[0];
+        continue;
+      }
+      if (
+        cur.kind === "case" &&
+        cur.branches.length === 1 &&
+        cur.otherwise !== null &&
+        cur.branches[0]![0].kind === "unary" &&
+        cur.branches[0]![0].op === "IS_NULL" &&
+        fixed(cur.branches[0]![1])
+      ) {
+        const tested = cur.branches[0]![0].arg;
+        if (canonicalText(tested) === canonicalText(cur.otherwise)) {
+          cur = cur.otherwise;
+          continue;
+        }
+      }
+      if (cur.kind === "bin" && /^(ADD|SUB|MUL|DIV|DIV_OR_NULL|DIV_OR_ZERO|INT_DIV_OR_NULL|MOD_OR_NULL|POW)$/.test(cur.op)) {
+        const lFixed = fixed(cur.lhs);
+        const rFixed = fixed(cur.rhs);
+        if (lFixed && !rFixed) {
+          cur = cur.rhs;
+          continue;
+        }
+        if (rFixed && !lFixed) {
+          cur = cur.lhs;
+          continue;
+        }
+        return undefined;
+      }
+      if (cur.kind === "decimalDiv") {
+        const lFixed = fixed(cur.num);
+        const rFixed = fixed(cur.den);
+        if (lFixed && !rFixed) {
+          cur = cur.den;
+          continue;
+        }
+        if (rFixed && !lFixed) {
+          cur = cur.num;
+          continue;
+        }
+        return undefined;
+      }
+      return undefined;
+    }
+    return undefined;
+  };
+  return unwrap(root);
+}
+
+/** Human-readable reason when aggregating bare `column` with `measure` under `kernel` would violate `E-ROLE` (decision 0201). */
+function roleViolationReason(name: string, kernel: string, weight: Node | undefined, column: string, measure: Measure, instant: boolean, allowedCols: ReadonlySet<string>): string | undefined {
+  if (measure.kind === "nonAdditive" && /^(sum|mean|ewm|wavg)$/.test(kernel)) {
+    return `Measure ${quote(name)} applies ${kernel}() to a derived expression over non-additive column ${quote(column)}${measure.reason ? ` (${measure.reason})` : ""} (§8.1).`;
+  }
+  if (measure.kind === "snapshot" && kernel === "sum" && !instant) {
+    return `Measure ${quote(name)} sums a derived expression over snapshot column ${quote(column)} without eventTime in the group keys (§8.1).`;
+  }
+  if (measure.kind === "ratio" && /^(sum|mean|ewm|wavg)$/.test(kernel) && !(kernel === "wavg" && columnOf(weight, "numeric") === measure.denominator)) {
+    return `Measure ${quote(name)} applies ${kernel}() to a derived expression over ratio column ${quote(column)} (${quote(measure.numerator)} / ${quote(measure.denominator)}) (§8.1).`;
+  }
+  if (!/^(count|nunique)$/.test(kernel)) {
+    for (const companion of companionCols(measure)) {
+      if (!allowedCols.has(companion)) {
+        return `Measure ${quote(name)} applies ${kernel}() to a derived expression over ${measure.kind} column ${quote(column)}, whose companion column ${quote(companion)} is neither a group key nor pinned to a single value (§8.1).`;
+      }
+    }
+  }
+  return undefined;
+}
+
+function collectDerivedAggs(name: string, root: Node, measures: ReadonlyMap<string, Measure>, instant: boolean, allowedCols: ReadonlySet<string>, out: string[]): void {
+  const todo: unknown[] = [root];
+  const seen = new WeakSet<object>();
+  while (todo.length) {
+    const part = todo.pop();
+    if (part === null || typeof part !== "object" || seen.has(part)) continue;
+    seen.add(part);
+    const n = part as Node;
+    if (n.kind === "lambda" || n.kind === "window") continue;
+    if (n.kind === "agg") {
+      const [arg, weight] = n.args;
+      const column = derivedMeasureCol(arg);
+      const of = column === undefined ? undefined : measures.get(column);
+      if (of) {
+        const msg = roleViolationReason(name, n.kernel, weight, column!, of, instant, allowedCols);
+        if (msg) out.push(msg);
+      }
+      continue;
+    }
+    for (const inner of Array.isArray(part) ? part : Object.values(part)) todo.push(inner);
+  }
+}
+
+/** Collect `A-ROLE-DERIVED` advisory messages for an `aggregate` or `project` (window) node (decision 0201, #597). */
+export function derivedRoleAdvisories(node: PlanNode, from: Facts): readonly string[] {
+  const { roles } = from;
+  if (!roles.measures?.length) return [];
+  const measures = new Map<string, Measure>(roles.measures);
+  const out: string[] = [];
+  if (node.kind === "aggregate") {
+    const hasModifier = node.modifier !== undefined;
+    const kept = new Set<string>();
+    for (const [, key] of node.keys) {
+      const col = columnOf(key);
+      if (col !== undefined) kept.add(col);
+    }
+    const asKey = !hasModifier && !node.bucket && roles.eventTime !== undefined && kept.has(roles.eventTime);
+    const singleInstant = asKey || (!node.bucket && roles.eventTime !== undefined && from.pinned.has(roles.eventTime));
+    const allowedCols = new Set<string>([...(hasModifier ? [] : kept), ...from.pinned]);
+    for (const [name, m] of node.measures) collectDerivedAggs(name, m, measures, singleInstant, allowedCols, out);
+  } else if (node.kind === "project") {
+    for (const [name, expr] of node.exprs) {
+      const todo: unknown[] = [expr];
+      const seen = new WeakSet<object>();
+      while (todo.length) {
+        const part = todo.pop();
+        if (part === null || typeof part !== "object" || seen.has(part)) continue;
+        seen.add(part);
+        const n = part as Node;
+        if (n.kind === "lambda") continue;
+        if (n.kind === "window") {
+          const byCols = n.scope.kind === "over" ? n.scope.by.map((b) => columnOf(b)).filter((c): c is string => c !== undefined) : [];
+          const instant = n.scope.kind === "over" && roles.eventTime !== undefined && (byCols.includes(roles.eventTime) || from.pinned.has(roles.eventTime));
+          collectDerivedAggs(name, n.body, measures, instant, new Set<string>([...from.pinned, ...byCols]), out);
+          continue;
+        }
+        for (const inner of Array.isArray(part) ? part : Object.values(part)) todo.push(inner);
+      }
+    }
+  }
+  return out;
+}
+
 /** Check every `window` expression inside a projection for `E-ROLE` (§8.1, decision 0090). */
 function checkWindowRoles(name: string, root: Node, measures: ReadonlyMap<string, Measure>, eventTime: string | undefined, pinned: ReadonlySet<string>): void {
   if (!measures.size) return;

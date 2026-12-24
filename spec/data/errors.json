@@ -189,6 +189,10 @@
     "A-DECIMAL-SCALE": {
       "when": "Dividing a `Decimal` or integer by a non-literal `Decimal` where the result keeps fewer than 4 decimal places (S13)",
       "fix": "Cast the dividend to Float64 or a wider Decimal such as .cast(t.Decimal(18, 6)) before calling div()."
+    },
+    "A-ROLE-DERIVED": {
+      "when": "Reduction over a single-measure expression transformed with constants, negation, abs, rounding, or fillNull whose bare column would violate `E-ROLE` (§8.1)",
+      "fix": "Aggregate the bare column according to its measure role and group or pin companion columns (such as currencyColumn), or transform after aggregating; clear the role with withRoles({ measures: [[col, { kind: \"none\" }]] }) if intended."
     }
   }
 }

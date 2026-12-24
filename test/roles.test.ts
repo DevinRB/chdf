@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import verbs from "../spec/data/verbs.json" with { type: "json" };
 import type { CatalogSnapshot, FrameRoles, RoleOverlayInput, Roles, TableRoles } from "../spec/contracts.ts";
-import { ChdfError, canonicalize, catalog, count, loadPlan, param, planHash, rolesOf, t, tableRef, toSource } from "../src/index.ts";
+import { ChdfError, canonicalize, catalog, count, expr, loadPlan, param, planHash, rolesOf, t, tableRef, toSource } from "../src/index.ts";
 import { parseOverlay } from "../src/pull.ts";
 import type { Fr } from "../src/frame.ts";
 import { hashOf } from "../src/plan.ts";
@@ -1626,3 +1626,76 @@ test("L12 [fixture]: (decision 0193, #580) sample preserves all roles; unpivot d
   assert.deepEqual(pr.knownAt, { column: "latest_ts" });
 });
 
+test("L12 [fixture]: (decision 0201, #597) A-ROLE-DERIVED advises on single-measure derived expressions without breaking existing chains", () => {
+  const balances = tableRef("demo", "balances", {
+    acct: t.String,
+    ccy: t.String,
+    day: t.Date,
+    bal: t.Float64,
+    price: t.Float64,
+    size: t.Float64,
+  }).withRoles({
+    measures: [
+      ["bal", { kind: "snapshot", entityKey: ["acct"], currencyColumn: "ccy" }],
+      ["price", { kind: "nonAdditive", reason: "unit price" }],
+    ],
+    eventTime: "day",
+  });
+
+  // Bare column still throws E-ROLE.
+  assert.equal(refusal(() => balances.agg((r) => ({ x: r.bal.sum() })))?.code, "E-ROLE");
+  assert.equal(refusal(() => balances.agg((r) => ({ x: r.price.sum() })))?.code, "E-ROLE");
+
+  // bal.div(1000).sum() compiles (ruling preserved) and emits A-ROLE-DERIVED naming bal, snapshot, and/or currencyColumn.
+  const balDiv = balances.agg((r) => ({ x: r.bal.div(1000).sum() }));
+  const balDivAdv = balDiv.advise().filter((a) => a.code === "A-ROLE-DERIVED");
+  assert.ok(balDivAdv.length >= 1, "expected A-ROLE-DERIVED on bal.div(1000).sum()");
+  assert.match(balDivAdv[0]!.message, /"bal"/);
+  assert.match(balDivAdv[0]!.message, /snapshot/);
+
+  // Grouping by day removes snapshot-instant violation, leaving currencyColumn violation.
+  const balByDayAdv = balances.groupBy("day").agg((r) => ({ x: r.bal.div(1000).sum() })).advise().filter((a) => a.code === "A-ROLE-DERIVED");
+  assert.equal(balByDayAdv.length, 1);
+  assert.match(balByDayAdv[0]!.message, /"ccy"/);
+
+  // Grouping by both day and ccy satisfies all role guards -> silent.
+  assert.equal(
+    balances.groupBy("day", "ccy").agg((r) => ({ x: r.bal.div(1000).sum() })).advise().filter((a) => a.code === "A-ROLE-DERIVED").length,
+    0,
+  );
+
+  // max(bal * 1000) without grouping/pinning ccy emits A-ROLE-DERIVED for companion column.
+  const maxAdv = balances.agg((r) => ({ x: r.bal.mul(1000).max() })).advise().filter((a) => a.code === "A-ROLE-DERIVED");
+  assert.equal(maxAdv.length, 1);
+  assert.match(maxAdv[0]!.message, /"ccy"/);
+
+  // Windowed sum(bal / 1000) emits A-ROLE-DERIVED.
+  const winAdv = balances.assign((r) => ({ x: r.bal.div(1000).sum().over({ by: "acct" }) })).advise().filter((a) => a.code === "A-ROLE-DERIVED");
+  assert.ok(winAdv.length >= 1, "expected A-ROLE-DERIVED on windowed bal.div(1000).sum()");
+  assert.match(winAdv[0]!.message, /"bal"/);
+
+  // All nonAdditive derived forms from #597 compile and emit A-ROLE-DERIVED.
+  for (const [label, frame] of [
+    ["mul", balances.agg((r) => ({ x: r.price.mul(100).sum() }))],
+    ["neg", balances.agg((r) => ({ x: r.price.neg().sum() }))],
+    ["abs", balances.agg((r) => ({ x: r.price.abs().sum() }))],
+    ["round", balances.agg((r) => ({ x: r.price.round().sum() }))],
+    ["fillNull", balances.agg((r) => ({ x: r.price.fillNull(0).sum() }))],
+    ["formula", balances.agg({ x: expr`sum(price * 100)` })],
+  ] as const) {
+    const found = frame.advise().filter((a) => a.code === "A-ROLE-DERIVED");
+    assert.equal(found.length, 1, `expected A-ROLE-DERIVED for ${label}`);
+    assert.match(found[0]!.message, /"price"/);
+    assert.match(found[0]!.message, /non-additive/);
+  }
+
+  // Multi-column expression (price * size) and post-assign() derived column stay silent.
+  assert.equal(
+    balances.agg((r) => ({ notional: r.price.mul(r.size).sum() })).advise().filter((a) => a.code === "A-ROLE-DERIVED").length,
+    0,
+  );
+  assert.equal(
+    balances.assign((r) => ({ cents: r.price.mul(100) })).agg((r) => ({ x: r.cents.sum() })).advise().filter((a) => a.code === "A-ROLE-DERIVED").length,
+    0,
+  );
+});

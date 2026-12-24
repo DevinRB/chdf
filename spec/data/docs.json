@@ -372,7 +372,7 @@
       "example": ".expect(law.unique(\"id\"), law.notNull(\"ts\"))"
     },
     "withRoles": {
-      "summary": "Declare or retract clock, dimension, identifier, concordance, assumption, and measure roles (`additive`, `nonAdditive`, `ratio`, `snapshot`, `none`) via strings, maps, or tuples.",
+      "summary": "Declare or retract clock, dimension, identifier, concordance, assumption, and measure roles (`additive`, `nonAdditive`, `ratio`, `snapshot`, `none`) via strings, maps, or tuples. Measure-role `E-ROLE` checks cover the bare column, `nanToNull()`, and casts; single-measure constant-only transforms (such as `bal.div(1000).sum()`) emit `A-ROLE-DERIVED` instead of failing, while `assign()` drops the role before downstream reductions.",
       "example": ".withRoles({ measures: { avgPrice: { kind: \"ratio\", numerator: \"sales\", denominator: \"volume\" } } })"
     },
     "explode": {

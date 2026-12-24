@@ -106,7 +106,7 @@ test("§3.2: guide() lists every law and semantic rule verbatim from LAWS.md", (
 
 test("§3.2: guide() documents every error and advisory code in errors.json with trigger and fix", () => {
   const { codes } = file<ErrorsFile>("errors.json");
-  assert.equal(Object.keys(codes).length, 47);
+  assert.equal(Object.keys(codes).length, 48);
   for (const [code, entry] of Object.entries(codes)) {
     const line = under("Codes").find((l) => l.startsWith(`${code}. `));
     assert.ok(line?.includes(entry.when) && line.endsWith(` Fix: ${entry.fix}`), `${code}: ${line}`);
@@ -864,3 +864,15 @@ test("§3.2 [fixture]: (decision 0199, #600) guide() / lookupDoc() explain decim
   assert.ok(under("Codes").some((l) => l.startsWith("A-DECIMAL-SCALE. ")), "guide() must list A-DECIMAL-SCALE");
 });
 
+test("§3.2: (decision 0201, #597) withRoles docs explain measure-role scope and guide() lists A-ROLE-DERIVED", () => {
+  const withRolesSummary = lookupDoc("withRoles")[0]?.summary ?? "";
+  assert.match(withRolesSummary, /bare column/);
+  assert.match(withRolesSummary, /nanToNull/);
+  assert.match(withRolesSummary, /cast/);
+  assert.match(withRolesSummary, /A-ROLE-DERIVED/);
+  assert.match(withRolesSummary, /assign\(\)/);
+
+  const codeEntry = file<ErrorsFile>("errors.json").codes["A-ROLE-DERIVED"];
+  assert.ok(codeEntry, "A-ROLE-DERIVED must exist in errors.json");
+  assert.ok(under("Codes").some((l) => l.startsWith("A-ROLE-DERIVED. ")), "guide() must list A-ROLE-DERIVED");
+});

@@ -25,7 +25,7 @@ import { catalogSources, described, observed, scanOrigins, stepOrigins } from ".
 import { typeOf } from "./load.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
 import { RULES, rewrite, testing } from "./rewrite.ts";
-import { report, type Facts } from "./roles.ts";
+import { derivedRoleAdvisories, report, type Facts } from "./roles.ts";
 import { ROOT_PLACE, isApart, keep, mentions, placePath, print, quote, rawQuerySourceKey, rollupOmittedOf, sidesOf, slotType, sourceKey, stepPlace, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Place, type ResolvedDict, type Seen, type UserParam } from "./sql.ts";
 import { ANY, BOOL, castOneSide, comparable, fullKeyType, joinKeys, nullable, t, temporalCastRefusal, type RType } from "./types.ts";
 import { canonical, compareCanonical, compileSafeRegex, type Canonical } from "./value.ts";
@@ -1521,6 +1521,9 @@ class Binder {
           for (const message of argByNonUnique(made.node, proofOf(frame), factsOf(frame))) {
             this.#advice.push(Object.freeze({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }));
           }
+          for (const message of derivedRoleAdvisories(made.node, factsOf(frame))) {
+            this.#advice.push(Object.freeze({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") }));
+          }
         }
         return out;
       }
@@ -1531,6 +1534,9 @@ class Binder {
           if (!this.#advice) return;
           for (const message of argByNonUnique(target, proofOf(frame), factsOf(frame))) {
             this.#advice.push(Object.freeze({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }));
+          }
+          for (const message of derivedRoleAdvisories(target, factsOf(frame))) {
+            this.#advice.push(Object.freeze({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") }));
           }
         };
         if (node.bucket) {
