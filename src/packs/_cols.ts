@@ -21,7 +21,7 @@ export interface RequireColOptions {
 }
 
 export interface RequireFrameOptions {
-  /** Require a server ClickHouse `Frame` (with `.roles()`), rejecting `LocalFrame` with `E-UNSUPPORTED-LOCAL`. */
+  /** Require a server ClickHouse `Frame` (with `.sql()`), rejecting `LocalFrame` with `E-UNSUPPORTED-LOCAL`. */
   readonly serverOnly?: boolean;
 }
 
@@ -51,7 +51,7 @@ export function requireFrame(
       suggestion: "Pass a chdf Frame (from tableRef(), catalog().table(), or toLocal()) or compose via frame.pipe(...).",
     });
   }
-  if (opts?.serverOnly && typeof (frame as { roles?: unknown }).roles !== "function") {
+  if (opts?.serverOnly && typeof (frame as { sql?: unknown }).sql !== "function") {
     const where = argName ? `${caller}(${argName})` : `${caller}()`;
     fail("E-UNSUPPORTED-LOCAL", `${where} requires a server Frame and is not supported on LocalFrame.`, {
       suggestion: "Run this operation on a ClickHouse Frame (tableRef() / catalog().table()) instead of toLocal().",

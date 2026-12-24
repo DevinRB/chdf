@@ -906,5 +906,22 @@ test("S1, L7 [fixture]: (decision 0203, #611) ntile/nthValue require total order
   }
 });
 
+test("L7 [fixture]: (decision 0214, #620) inner join preserves right-side uniqueness when left is unique on join keys, and 1:1 join derives join-key uniqueness", () => {
+  const left = tableRef("ev", "jl", { lid: t.Int32, k: t.String }).sortBy("lid").dedup("k");
+  const right = tableRef("ev", "jr", { rid: t.Int32, k: t.String }).sortBy("rid").dedup("rid");
+  const rightUniqK = tableRef("ev", "jrk", { rid: t.Int32, k: t.String }).sortBy("rid").dedup("k");
+
+  // 1:m inner join (left proved unique on k, right proved unique on rid) preserves right's unique(rid)
+  const oneToMany = left.join(right, { on: "k", expect: "1:m" });
+  assert.equal(oneToMany.expect(law.unique("rid")).ledger().laws[0]?.verdict, "proved");
+  // leftJoin does NOT preserve right's unique(rid) because unmatched left rows emit duplicate NULL/default right keys
+  assert.equal(refusal(() => left.leftJoin(right, { on: "k", expect: "1:m" }).expect(law.unique("rid")).sql())?.code, "E-LAW");
+
+  // 1:1 inner/left join derives unique(k) when both sides are proved unique on k (and k is non-nullable)
+  const oneToOne = left.join(rightUniqK, { on: "k", expect: "1:1" });
+  assert.equal(oneToOne.expect(law.unique("k")).ledger().laws[0]?.verdict, "proved");
+});
+
+
 
 

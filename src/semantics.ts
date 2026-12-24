@@ -77,3 +77,18 @@ export function registerLocalSubquery(node: object, frame: object): void {
 export function localSubquery(node: unknown): object | undefined {
   return node !== null && typeof node === "object" ? LOCAL_SUBQUERY.get(node) : undefined;
 }
+
+export interface TableSemantics {
+  readonly facts: unknown;
+  readonly proof: unknown;
+}
+
+const TABLE_SEMANTICS = new WeakMap<object, TableSemantics>();
+
+export function registerTableSemantics(table: object, sem: TableSemantics): void {
+  TABLE_SEMANTICS.set(table, sem);
+}
+
+export function tableSemantics(table: unknown): TableSemantics | undefined {
+  return table !== null && typeof table === "object" ? TABLE_SEMANTICS.get(table) : undefined;
+}

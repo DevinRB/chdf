@@ -437,10 +437,40 @@ function unique(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[], 
           ? [...out, { keys: [], verdict: "proved" }]
           : out;
       }
-      const verdict = once(node, inputs, facts);
-      const out = verdict ? from.map((one) => ({ keys: one.keys, verdict: weakest(one.verdict, verdict) })) : [];
+      const rVerdict = once(node, inputs, facts);
+      const out: Unique[] = rVerdict ? from.map((one) => ({ keys: one.keys, verdict: weakest(one.verdict, rVerdict) })) : [];
+      const addUnique = (keys: readonly string[], verdict: Strength): void => {
+        if (!out.some((u) => RANK[u.verdict] <= RANK[verdict] && u.keys.every((k) => keys.includes(k)))) {
+          out.push({ keys, verdict });
+        }
+      };
+      const lStated: Strength | undefined = node.expect === "1:1" || node.expect === "1:m" ? (node.validate ? "checked" : "assumed") : undefined;
+      const lFound = inputs[0] && facts[0] ? meets(node, inputs[0], facts[0])?.verdict : undefined;
+      const lVerdict = !lStated ? lFound : !lFound ? lStated : RANK[lFound] < RANK[lStated] ? lFound : lStated;
+      if (node.how === "inner" && lVerdict) {
+        const rightUnique = inputs[1]?.unique ?? [];
+        const onSet = new Set(node.on);
+        const colNames = new Set(cols.map((c) => c.name));
+        const mapRight = (col: string): string | undefined => {
+          if (onSet.has(col)) return col;
+          const idxBase = cols.findIndex((c) => c.name === col);
+          const idxSuf = cols.findIndex((c) => c.name === col + node.rightSuffix);
+          if (idxBase >= 0 && idxSuf > idxBase) return col + node.rightSuffix;
+          return colNames.has(col) ? col : undefined;
+        };
+        for (const one of through(rightUnique, mapRight)) {
+          addUnique(one.keys, weakest(one.verdict, lVerdict));
+        }
+      }
+      if (lVerdict && rVerdict && node.on.length > 0) {
+        const noNullDup =
+          node.how === "inner" ||
+          node.nullsEqual ||
+          node.on.every((k) => cols.find((c) => c.name === k)?.rt.nullable === false);
+        if (noNullDup) addUnique([...node.on], weakest(lVerdict, rVerdict));
+      }
       const rightOne = Boolean(inputs[1] && facts[1] && atMostOneRow(inputs[1], facts[1]));
-      return oneRow && (verdict === "proved" || rightOne) && !out.some((u) => u.verdict === "proved" && u.keys.length === 0)
+      return oneRow && (rVerdict === "proved" || rightOne) && !out.some((u) => u.verdict === "proved" && u.keys.length === 0)
         ? [...out, { keys: [], verdict: "proved" }]
         : out;
     }

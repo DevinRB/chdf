@@ -125,6 +125,7 @@ import {
   type Frame,
   type FrameFn,
   type FrameInfo,
+  type FrameRoles,
   type FrameSourceInfo,
   type GuardMode,
   type InsertIntoOptions,
@@ -138,6 +139,7 @@ import {
   type Lit,
   type LitExpr,
   type LocalFrame,
+  type LocalValuesOptions,
   type ManifestSignature,
   type MeanCol,
   type ModelDescription,
@@ -199,6 +201,7 @@ import {
   type Val,
   type ValidatedAnalyticalRequest,
   type ValidationIssue,
+  type ValueList,
   type ViewKind,
   type ViewMeta,
   type WhereEqualityMap,
@@ -5041,6 +5044,74 @@ export {
   serRows621,
   serRowsReadonly621,
 };
+
+// ---- #620 / decision 0214: LocalFrame parity (join expect/validate/clocks, withRoles/roles, bind, advise, checkCausal, values) ----
+const d214Left = toLocal(null as unknown as Table<{
+  readonly id: ColType<TInt<32, false>, false>;
+  readonly sym: ColType<TStr, false>;
+  readonly ts: ColType<TTime, false>;
+  readonly ka: ColType<TTime, false>;
+  readonly side: ColType<TStr, false>;
+}>);
+const d214Right = toLocal(null as unknown as Table<{
+  readonly id: ColType<TInt<32, false>, false>;
+  readonly sym: ColType<TStr, false>;
+  readonly rka: ColType<TTime, false>;
+  readonly score: ColType<TFloat, false>;
+}>);
+
+// Join expect / validate / knownAt / recordedAt on LocalFrame
+const d214Inner = d214Left.join(d214Right, { on: "id", expect: "1:1", validate: true, knownAt: "later", recordedAt: "later" });
+const d214LeftJ = d214Left.leftJoin(d214Right, { on: "id", expect: "m:1", validate: true, knownAt: "later", recordedAt: "later" });
+const d214FullJ = d214Left.fullJoin(d214Right, { on: "id", expect: "1:1", validate: true });
+const d214SemiJ = d214Left.semiJoin(d214Right, { on: "id", expect: "m:1", validate: true });
+const d214AntiJ = d214Left.antiJoin(d214Right, { on: "id", expect: "m:1", validate: true });
+// @ts-expect-error fullJoin does not accept knownAt: "later"
+d214Left.fullJoin(d214Right, { on: "id", knownAt: "later" });
+// @ts-expect-error semiJoin does not accept knownAt: "later"
+d214Left.semiJoin(d214Right, { on: "id", knownAt: "later" });
+// @ts-expect-error antiJoin does not accept recordedAt: "later"
+d214Left.antiJoin(d214Right, { on: "id", recordedAt: "later" });
+
+// withRoles() narrows dimension string hints; unknown column rejected
+const d214Roled = d214Left.withRoles({
+  eventTime: "ts",
+  knownAt: "ka",
+  entityKeys: ["sym"],
+  dimensions: { side: { values: ["buy", "sell"] } },
+});
+type D214RoledS = typeof d214Roled extends LocalFrame<infer S> ? S : never;
+assert<Equal<D214RoledS["side"], ColType<TStr<"buy" | "sell">, false>>>();
+// @ts-expect-error withRoles rejects unknown column name
+d214Left.withRoles({ eventTime: "missing_col" });
+
+// roles(), bind(), advise(), checkCausal(), values()
+const d214Roles: FrameRoles = d214Roled.roles();
+const d214Bound = d214Roled.bind({ p: 1, q: "x" });
+assert<Equal<typeof d214Bound, typeof d214Roled>>();
+const d214Adv: AdvisoryList = d214Roled.advise();
+const d214Cert: CausalCertificate = d214Roled.checkCausal({ asOf: "ka", granularity: "time", allowLookahead: ["side"] });
+// @ts-expect-error checkCausal rejects unknown asOf column
+d214Roled.checkCausal({ asOf: "missing_col" });
+
+const d214ValOpts: LocalValuesOptions = { counts: true, order: "count", limit: 20, window: "7d", now: "2026-01-01T00:00:00Z" };
+const d214Vals = d214Roled.values("sym", d214ValOpts);
+assert<Equal<typeof d214Vals, ValueList<string>>>();
+const d214ValsHint = d214Roled.values("side", d214ValOpts);
+assert<Equal<typeof d214ValsHint, ValueList<"buy" | "sell" | (string & {})>>>();
+const d214ValsNoCounts = d214Roled.values("id", { counts: false, order: "value" });
+assert<Equal<typeof d214ValsNoCounts, ValueList<number>>>();
+// @ts-expect-error values({ counts: false }) rejects order: "count"
+d214Roled.values("side", { counts: false, order: "count" });
+// @ts-expect-error values rejects unknown column name
+d214Roled.values("missing_col");
+
+export {
+  d214Inner, d214LeftJ, d214FullJ, d214SemiJ, d214AntiJ,
+  d214Roled, d214Roles, d214Bound, d214Adv, d214Cert,
+  d214Vals, d214ValsHint, d214ValsNoCounts,
+};
+
 
 
 

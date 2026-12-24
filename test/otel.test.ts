@@ -709,7 +709,7 @@ test("§5.6, L9, L11, L12 [fixture]: (decision 0190, #573) otel curried serviceD
   assert.equal(planHash(loadPlan(canonicalize(qSlow.toIR()), { mode: "safe" })), planHash(qSlow.toIR()));
   const slowRows = db.run(qSlow);
   assert.ok(slowRows.length >= 1);
-  const locSlow = [...localSpans.pipe(slowSpans({ thresholdMs: 1, perService: 1 })).sortBy("ServiceName").collect()] as readonly Record<string, unknown>[];
+  const locSlow = [...localSpans.withRoles(traceRoles()).pipe(slowSpans({ thresholdMs: 1, perService: 1 })).sortBy("ServiceName").collect()] as readonly Record<string, unknown>[];
   assert.equal(locSlow.length, 2);
   assert.equal(locSlow[0]!["ServiceName"], "gateway");
   assert.equal(Number(locSlow[0]!["duration_ms"]), 120);

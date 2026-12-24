@@ -187,7 +187,7 @@ test("S2, S3, S4, L9 [fixture]: (§5.3, §5.7) toLocal() executes argMax/argMin 
     w_mx: r.amt.argMax([r.as_of, r.seq]).over({ by: r.grp }),
     w_cum: r.amt.argMin(r.seq).cum({ by: r.grp, orderBy: ["seq"] }),
   });
-  const winLocal = local.assign(addWin).select("seq", "w_mx", "w_cum").sortBy("seq");
+  const winLocal = local.expect(law.unique("grp", "seq"), { assume: true }).assign(addWin).select("seq", "w_mx", "w_cum").sortBy("seq");
   const winRemote = remote.expect(law.unique("grp", "seq"), { assume: true }).assign(addWin).select("seq", "w_mx", "w_cum").sortBy("seq");
   assert.deepEqual(canonicalRows(await winLocal.collect()), canonicalRows(await winRemote.collect()));
 });
@@ -474,11 +474,12 @@ test("M5 (#49) §5.7 [fixture]: operations outside the listed subset throw E-UNS
   assert.equal(out.col("id").toFloat64Array()[0], 1);
   assert.ok(out.toArrow().byteLength > 0);
 
-  // E-UNSUPPORTED-LOCAL on operations remaining outside the local subset (aggFn, dictGet, collate, param, sql, fn).
+  // E-UNSUPPORTED-LOCAL on operations remaining outside the local subset (aggFn, dictGet, collate, sql, fn).
   assert.equal(codeOf(() => lf.groupBy("grp").agg((r) => ({ u: aggFn.uniqExact(r.label) }))), "E-UNSUPPORTED-LOCAL");
   assert.equal(codeOf(() => lf.assign((r) => ({ d: dictGet("d", "a", r.id) }))), "E-UNSUPPORTED-LOCAL");
   assert.equal(codeOf(() => lf.sortBy({ by: "label", collate: "en" } as never)), "E-UNSUPPORTED-LOCAL");
-  assert.equal(codeOf(() => lf.filter((r) => r.id.eq(param("p", t.Int32)))), "E-UNSUPPORTED-LOCAL");
+  assert.equal(codeOf(() => lf.filter((r) => r.id.eq(param("p", t.Int32))).collect()), "E-UNBOUND");
+  assert.equal(lf.filter((r) => r.id.eq(param("p", t.Int32))).bind({ p: 1 }).collect().numRows, 1);
   assert.equal(codeOf(() => lf.filter(() => sql`1 = 1` as never)), "E-UNSUPPORTED-LOCAL");
   assert.equal(codeOf(() => lf.filter((r) => fn.abs!(r.id).as(t.Int32).gt(0))), "E-UNSUPPORTED-LOCAL");
 
@@ -2627,6 +2628,7 @@ test("S2, S3, S4, S5, S8, S10, S11, S15 [fixture]: toLocal expanded built-ins, m
   assert.deepEqual([...localBuiltins.rows()].map((r) => ({ ...r })), [...serverBuiltins.rows()].map((r) => ({ ...r })));
 
   const LOrd = L.expect(law.unique("id"), { assume: true });
+  const localOrd = toLocal(leftTbl).expect(law.unique("id"), { assume: true });
 
   // 2. Window ranking kernels, shift/diff/pctChange, cum, roll(rows), roll(time) parity
   const qWindows = (f: any) =>
@@ -2650,7 +2652,7 @@ test("S2, S3, S4, S5, S8, S10, S11, S15 [fixture]: toLocal expanded built-ins, m
       .select("id", "rn", "rk", "drk", "nt", "pr", "cd", "nv2", "sh1", "shNeg", "df", "pc", "cm", "rlRows", "rlTime")
       .sortBy("id");
   const serverWin = await conn.attach(qWindows(LOrd)).collect();
-  const localWin = qWindows(toLocal(leftTbl)).collect();
+  const localWin = qWindows(localOrd).collect();
   assert.deepEqual([...localWin.rows()].map((r) => ({ ...r })), [...serverWin.rows()].map((r) => ({ ...r })));
 
   // 3. Whole-frame agg(), groupBy().agg() with nunique, median, quantile, first, last, distinct() parity
@@ -2665,7 +2667,7 @@ test("S2, S3, S4, S5, S8, S10, S11, S15 [fixture]: toLocal expanded built-ins, m
       lst: r.s.last({ orderBy: ["ts", "id"] }),
     }));
   const serverWhole = await conn.attach(qWhole(LOrd)).collect();
-  const localWhole = qWhole(toLocal(leftTbl)).collect();
+  const localWhole = qWhole(localOrd).collect();
   assert.deepEqual([...localWhole.rows()].map((r) => ({ ...r })), [...serverWhole.rows()].map((r) => ({ ...r })));
 
   // 4. limitBy, latestBy, union, composite join, full join (incl. #485 Decimal+UInt128, IPv4+IPv6, FixedString+String)
@@ -2893,6 +2895,7 @@ test("S3, S4, S5, S27 [fixture]: toLocal() matches ClickHouse for groupArray, gr
   assert.deepEqual([...emptyRows.rows()].map((r) => ({ ...r })), [{ ga: [], gua: [], sa: null, a1: null, a2: null }]);
 
   const winLocal = L
+    .expect(law.unique("id"), { assume: true })
     .filter((r: any) => r.grp.eq("A"))
     .select((r: any) => ({
       id: r.id,
@@ -3153,7 +3156,12 @@ test("S15, S16, S25 [fixture]: toLocal() matches ClickHouse for lastDayOfMonth, 
       .select("id", "d32")
       .sortBy("id"),
   );
-  assert.equal(codeOf(() => localT.filter((r: any) => r.d32.addMonths(param("m")).ge(lit("1950-01-01", t.Date32)))), "E-UNSUPPORTED-LOCAL");
+  const paramShift = localT.filter((r: any) => r.d32.addMonths(param("m")).ge(lit("1950-01-01", t.Date32)));
+  assert.equal(codeOf(() => paramShift.collect()), "E-UNBOUND");
+  assert.deepEqual(
+    [...paramShift.bind({ m: -1 }).select("id").sortBy("id").collect().rows()].map((r) => ({ ...r })),
+    [...localT.filter((r: any) => r.d32.addMonths(-1).ge(lit("1950-01-01", t.Date32))).select("id").sortBy("id").collect().rows()].map((r) => ({ ...r })),
+  );
 
   // Row 3 has Date('2149-06-06'); check valid-range Date projections match without overflow.
   await runBoth((f) =>
@@ -3350,9 +3358,14 @@ test("S20, S10, L8 [fixture]: (§5.7, decision 0159) toLocal().asofJoin() matche
     }).select("id", "seq", "ver", "bid").sortBy("id"),
   );
 
-  // 6. Rejections in LocalFrame.asofJoin(): param() in cutoff -> E-UNSUPPORTED-LOCAL; missing column -> E-NAME; collate -> E-UNSUPPORTED-LOCAL; dup tieBreak -> E-DUPCOL
+  // 6. LocalFrame.asofJoin() param() cutoff + rejections: missing column -> E-NAME; collate -> E-UNSUPPORTED-LOCAL; dup tieBreak -> E-DUPCOL
   const loc = toLocal(lTbl);
-  assert.equal(codeOf(() => loc.asofJoin(rTbl, { on: "sym", time: ["ts", "ts"], tieBreak: "seq", recordedAt: { right: "r_rec", cutoff: param("c") } })), "E-UNSUPPORTED-LOCAL");
+  const paramCutoff = loc.asofJoin(rTbl, { on: "sym", time: ["ts", "ts"], tieBreak: "seq", recordedAt: { right: "r_rec", cutoff: param("c") }, suffix: "_r" }).select("id", "ver", "bid").sortBy("id");
+  assert.equal(codeOf(() => paramCutoff.collect()), "E-UNBOUND");
+  assert.deepEqual(
+    [...paramCutoff.bind({ c: "2026-01-01T00:10:00Z" }).collect().rows()].map((r) => ({ ...r })),
+    [...loc.asofJoin(rTbl, { on: "sym", time: ["ts", "ts"], tieBreak: "seq", recordedAt: { right: "r_rec", cutoff: lit("2026-01-01T00:10:00Z", t.DateTime64(3, "UTC")), allowExact: true }, suffix: "_r" }).select("id", "ver", "bid").sortBy("id").collect().rows()].map((r) => ({ ...r })),
+  );
   assert.equal(codeOf(() => loc.asofJoin(rTbl, { on: "sym", time: ["ts", "ts"], tieBreak: "seq", recordedAt: ["missing" as never, "r_rec"] })), "E-NAME");
   assert.equal(codeOf(() => loc.asofJoin(rTbl, { on: "sym", time: ["ts", "ts"], tieBreak: [desc("seq"), "seq"] })), "E-DUPCOL");
   assert.equal(codeOf(() => loc.asofJoin(rTbl, { on: "sym", time: ["ts", "ts"], tieBreak: desc("missing" as never) })), "E-NAME");
@@ -3384,8 +3397,9 @@ test("§5.7, §8.3, L7 [fixture]: LocalFrame.expect proves filtered domain/regex
     const rawTbl = await (conn.db as any).default[tblName].collect();
     const lf = toLocal(rawTbl) as any;
 
-    // Causal fails E-UNSUPPORTED-LOCAL; unproved without check/assume fails E-LAW; check+assume fails E-TYPE:
-    assert.equal(codeOf(() => lf.expect(law.causal())), "E-UNSUPPORTED-LOCAL");
+    // Causal proves cleanly on non-lookahead local frames and rejects forward lookahead with E-LAW; unproved domain laws fail E-LAW; check+assume fails E-TYPE:
+    assert.equal(lf.expect(law.causal()).ledger().laws[0]?.verdict, "proved");
+    assert.equal(codeOf(() => lf.expect(law.unique("id"), { assume: true }).assign((r: any) => ({ nxt: r.id.shift(-1, { orderBy: "id" }) })).expect(law.causal())), "E-LAW");
     assert.equal(codeOf(() => lf.expect(law.between("rate_d", 0, 0.25, { minExclusive: true }))), "E-LAW");
     assert.equal(codeOf(() => lf.expect(law.matches("fund_id", "^fund:[a-z0-9_.-]+$"))), "E-LAW");
     assert.equal(codeOf(() => lf.expect(law.between("rate_d", 0, 0.25), { check: true, assume: true })), "E-TYPE");
@@ -4537,6 +4551,7 @@ test("S8, S10 [fixture]: toLocal() matches ClickHouse for non-scalar JSON/Array/
 
     // 3. qualify() window predicate without leaked columns
     const ql = toLocal(rTbl)
+      .expect(law.unique("k", "seq"), { assume: true })
       .qualify((r) => rowNumber({ orderBy: [desc("seq")] }).over({ by: r.k }).eq(1))
       .select("k", "seq", "rx")
       .sortBy("k")
@@ -6803,4 +6818,727 @@ test("L5, L10 [fixture]: LocalFrame collected Table supports BigInt-safe toSeria
   assert.equal(summary.toJson({ bigintAsString: "always" }), '[{"grp":"A","n":"2","total":"30"},{"grp":"B","n":"1","total":"5"}]');
   assert.equal(summary.toCsv(), "grp,n,total\nA,2,30\nB,1,5");
   assert.equal(summary.toNdjson(), '{"grp":"A","n":2,"total":30}\n{"grp":"B","n":1,"total":5}');
+});
+
+test("S6, S7, L7, L10 [fixture]: (decision 0214, #620) LocalFrame joins support expect, validate (runtime checks + sample keys + static proof skip), and knownAt/recordedAt later clocks", () => {
+  const leftDup = fromRows(
+    [
+      { id: 1, k: "a", lv: 10 },
+      { id: 2, k: "a", lv: 20 },
+      { id: 3, k: "b", lv: 30 },
+    ],
+    { columns: { id: t.Int32, k: t.String, lv: t.Int32 } },
+  );
+  const leftUniq = fromRows(
+    [
+      { id: 1, k: "a", lv: 10 },
+      { id: 2, k: "b", lv: 20 },
+      { id: 3, k: "c", lv: 30 },
+    ],
+    { columns: { id: t.Int32, k: t.String, lv: t.Int32 } },
+  );
+  const rightDup = fromRows(
+    [
+      { k: "a", rid: 100, rv: 1 },
+      { k: "a", rid: 101, rv: 2 },
+      { k: "b", rid: 102, rv: 3 },
+    ],
+    { columns: { k: t.String, rid: t.Int32, rv: t.Int32 } },
+  );
+  const rightUniq = fromRows(
+    [
+      { k: "a", rid: 100, rv: 1 },
+      { k: "b", rid: 102, rv: 3 },
+    ],
+    { columns: { k: t.String, rid: t.Int32, rv: t.Int32 } },
+  );
+
+  // 1. Validated joins succeed when unique side holds, and throw E-LAW with Decision 0200 message + sample key + suggestion on violation.
+  const okM1 = toLocal(leftDup).leftJoin(rightUniq, { on: "k", expect: "m:1", validate: true }).sortBy("id").collect();
+  assert.equal(okM1.numRows, 3);
+  assert.equal(okM1.col("rv").get(0), 1);
+
+  const ok11 = toLocal(leftUniq).join(rightUniq, { on: "k", expect: "1:1", validate: true }).sortBy("id").collect();
+  assert.equal(ok11.numRows, 2);
+
+  // 1:m validates ONLY left side (right duplicates are allowed).
+  const ok1m = toLocal(leftUniq).join(rightDup, { on: "k", expect: "1:m", validate: true }).sortBy("id", "rid").collect();
+  assert.equal(ok1m.numRows, 3);
+
+  // Right-side duplicate failure across join / leftJoin / fullJoin / semiJoin / antiJoin and default expect:"m:m".
+  const checkJoinErr = (fnCall: () => unknown, side: "left" | "right", sampleFrag: string) => {
+    let caught: unknown;
+    try {
+      fnCall();
+    } catch (e) {
+      caught = e;
+    }
+    assert.ok(caught instanceof ChdfError, "expected ChdfError");
+    assert.equal(caught.code, "E-LAW");
+    assert.match(caught.message, new RegExp(`the ${side} side of the join`));
+    assert.ok(caught.message.includes(`Sample duplicate key: ${sampleFrag}`), caught.message);
+    assert.equal(caught.suggestion, "Deduplicate or filter the violating side before joining, or relax the join expect/validate claim.");
+  };
+
+  checkJoinErr(() => toLocal(leftDup).join(rightDup, { on: "k", expect: "m:1", validate: true }).collect(), "right", '"a"');
+  checkJoinErr(() => toLocal(leftDup).join(rightDup, { on: "k", validate: true }).collect(), "right", '"a"');
+  checkJoinErr(() => toLocal(leftDup).leftJoin(rightDup, { on: "k", expect: "m:1", validate: true }).collect(), "right", '"a"');
+  checkJoinErr(() => toLocal(leftDup).fullJoin(rightDup, { on: "k", expect: "m:1", validate: true }).collect(), "right", '"a"');
+  checkJoinErr(() => toLocal(leftDup).semiJoin(rightDup, { on: "k", expect: "m:1", validate: true }).collect(), "right", '"a"');
+  checkJoinErr(() => toLocal(leftDup).antiJoin(rightDup, { on: "k", expect: "m:1", validate: true }).collect(), "right", '"a"');
+
+  // Left-side duplicate failure for 1:m and 1:1.
+  checkJoinErr(() => toLocal(leftDup).join(rightDup, { on: "k", expect: "1:m", validate: true }).collect(), "left", '"a"');
+  checkJoinErr(() => toLocal(leftDup).join(rightUniq, { on: "k", expect: "1:1", validate: true }).collect(), "left", '"a"');
+
+  // Assumed uniqueness (not proved) STILL runs validation at runtime when validate: true!
+  checkJoinErr(
+    () => toLocal(leftDup).join(toLocal(rightDup).expect(law.unique("k"), { assume: true }), { on: "k", expect: "m:1", validate: true }).collect(),
+    "right",
+    '"a"',
+  );
+
+  // Statically proved uniqueness (dedup / groupBy / limitBy(1)) satisfies validate: true cleanly without false failures.
+  const dedupedRight = toLocal(rightDup).sortBy("rid").dedup("k");
+  assert.equal(toLocal(leftDup).join(dedupedRight, { on: "k", expect: "m:1", validate: true }).collect().numRows, 3);
+  const groupedRight = toLocal(rightDup).groupBy("k").agg((r) => ({ max_rv: r.rv.max() }));
+  assert.equal(toLocal(leftDup).join(groupedRight, { on: "k", expect: "m:1", validate: true }).collect().numRows, 3);
+  const limRight = toLocal(rightDup).sortBy("rid").limitBy(1, { by: "k" });
+  assert.equal(toLocal(leftDup).join(limRight, { on: "k", expect: "m:1", validate: true }).collect().numRows, 3);
+
+  // Composite & mapped keys + nullsEqual: false vs true.
+  const compL = fromRows(
+    [
+      { a: 1, b: "x" },
+      { a: 1, b: "x" },
+    ],
+    { columns: { a: t.Int32, b: t.String } },
+  );
+  const compR = fromRows([{ ra: 1, rb: "x", v: 9 }], { columns: { ra: t.Int32, rb: t.String, v: t.Int32 } });
+  checkJoinErr(
+    () => toLocal(compL).join(compR, { on: { a: "ra", b: "rb" }, expect: "1:1", validate: true }).collect(),
+    "left",
+    '(1, "x")',
+  );
+
+  const nullR = fromRows(
+    [
+      { k: null, rv: 1 },
+      { k: null, rv: 2 },
+      { k: "a", rv: 3 },
+    ],
+    { columns: { k: t.Nullable(t.String), rv: t.Int32 } },
+  );
+  const nullL = fromRows(
+    [
+      { id: 1, k: "a" },
+      { id: 2, k: null },
+    ],
+    { columns: { id: t.Int32, k: t.Nullable(t.String) } },
+  );
+  // nullsEqual: false (default) ignores NULL keys during validation, so duplicate NULLs pass.
+  assert.equal(toLocal(nullL).leftJoin(nullR, { on: "k", expect: "m:1", validate: true }).collect().numRows, 2);
+  // nullsEqual: true counts NULLs as equal keys, so duplicate NULLs fail with Sample duplicate key: NULL.
+  checkJoinErr(
+    () => toLocal(nullL).leftJoin(nullR, { on: "k", expect: "m:1", validate: true, nullsEqual: true }).collect(),
+    "right",
+    "NULL",
+  );
+
+  // Ledger & advise() behavior for expect/validate:
+  const unvalidatedM1 = toLocal(leftDup).leftJoin(rightUniq, { on: "k", expect: "m:1" });
+  assert.ok(unvalidatedM1.ledger().entries.some((e) => e.source === "joinExpect"), "unvalidated m:1 records joinExpect ledger entry");
+  assert.equal(unvalidatedM1.advise().some((a) => a.code === "A-FANOUT"), false, "expect m:1 suppresses A-FANOUT");
+  const defaultMM = toLocal(leftDup).leftJoin(rightUniq, { on: "k" });
+  assert.equal(defaultMM.advise().some((a) => a.code === "A-FANOUT"), true, "default m:m without right uniqueness emits A-FANOUT");
+  assert.equal(toLocal(leftDup).leftJoin(rightUniq, { on: "k", validate: true }).advise().some((a) => a.code === "A-FANOUT"), false, "validate: true suppresses A-FANOUT");
+  assert.equal(toLocal(leftDup).leftJoin(dedupedRight, { on: "k" }).advise().some((a) => a.code === "A-FANOUT"), false, "proved right dedup suppresses A-FANOUT");
+
+  // 2. knownAt: "later" and recordedAt: "later" on join / leftJoin.
+  const clkL = toLocal(
+    fromRows(
+      [
+        { k: "a", lka: "2026-01-01T00:00:00.000Z", lrec: "2026-01-02T00:00:00.000Z" },
+        { k: "b", lka: "2026-01-05T00:00:00.000Z", lrec: "2026-01-05T00:00:00.000Z" },
+        { k: "c", lka: "2026-01-03T00:00:00.000Z", lrec: "2026-01-03T00:00:00.000Z" },
+      ],
+      { columns: { k: t.String, lka: t.DateTime64(3, "UTC"), lrec: t.DateTime64(3, "UTC") } },
+    ),
+  ).withRoles({ knownAt: "lka", recordedAt: "lrec" });
+  const clkR = toLocal(
+    fromRows(
+      [
+        { k: "a", rka: "2026-01-04T00:00:00.000Z", rrec: "2026-01-01T00:00:00.000Z", v: 1 },
+        { k: "b", rka: "2026-01-02T00:00:00.000Z", rrec: "2026-01-06T00:00:00.000Z", v: 2 },
+      ],
+      { columns: { k: t.String, rka: t.DateTime64(3, "UTC"), rrec: t.DateTime64(3, "UTC"), v: t.Int32 } },
+    ),
+  ).withRoles({ knownAt: "rka", recordedAt: "rrec" });
+
+  const laterJoined = clkL.leftJoin(clkR, { on: "k", expect: "1:1", validate: true, knownAt: "later", recordedAt: "later" }).sortBy("k");
+  assert.deepEqual(laterJoined.roles().roles.knownAt, { column: "lka" });
+  assert.deepEqual(laterJoined.roles().roles.recordedAt, { column: "lrec" });
+  const laterRows = laterJoined.collect().toObjects();
+  // k="a": max(Jan 1, Jan 4) = Jan 4 for lka; max(Jan 2, Jan 1) = Jan 2 for lrec
+  assert.equal((laterRows[0]!.lka as InstantValue).toISOString(), "2026-01-04T00:00:00.000Z");
+  assert.equal((laterRows[0]!.lrec as InstantValue).toISOString(), "2026-01-02T00:00:00.000Z");
+  // k="b": max(Jan 5, Jan 2) = Jan 5 for lka; max(Jan 5, Jan 6) = Jan 6 for lrec
+  assert.equal((laterRows[1]!.lka as InstantValue).toISOString(), "2026-01-05T00:00:00.000Z");
+  assert.equal((laterRows[1]!.lrec as InstantValue).toISOString(), "2026-01-06T00:00:00.000Z");
+  // k="c" (unmatched left row): keeps left lka/lrec (Jan 3)
+  assert.equal((laterRows[2]!.lka as InstantValue).toISOString(), "2026-01-03T00:00:00.000Z");
+  assert.equal((laterRows[2]!.lrec as InstantValue).toISOString(), "2026-01-03T00:00:00.000Z");
+
+  // Missing clock role -> E-ROLE; fullJoin rejects knownAt/recordedAt -> E-TYPE.
+  assert.equal(codeOf(() => clkL.join(rightUniq, { on: "k", knownAt: "later" })), "E-ROLE");
+  assert.equal(codeOf(() => clkL.fullJoin(clkR, { on: "k", knownAt: "later" } as never)), "E-TYPE");
+});
+
+test("L10, L12, S1, S17 [fixture]: (decision 0214, #620) LocalFrame.withRoles(), roles(), info(), role defaults, and Table semantic hand-off match Frame", async () => {
+  const rowsTbl = fromRows(
+    [
+      { sym: "AAPL", ts: "2026-01-01T10:00:00.000Z", seq: 1, px: 100.0, qty: 10, side: "buy" },
+      { sym: "AAPL", ts: "2026-01-01T10:00:00.000Z", seq: 2, px: 102.0, qty: 20, side: "sell" },
+      { sym: "AAPL", ts: "2026-01-01T11:30:00.000Z", seq: 3, px: 105.0, qty: 15, side: "buy" },
+      { sym: "MSFT", ts: "2026-01-01T09:00:00.000Z", seq: 1, px: 200.0, qty: 5, side: "buy" },
+      { sym: "MSFT", ts: "2026-01-01T11:45:00.000Z", seq: 2, px: 210.0, qty: 8, side: "sell" },
+    ],
+    {
+      columns: {
+        sym: t.String,
+        ts: t.DateTime64(3, "UTC"),
+        seq: t.UInt32,
+        px: t.Float64,
+        qty: t.Int32,
+        side: t.String,
+      },
+    },
+  );
+
+  // Validation errors on withRoles
+  assert.equal(codeOf(() => toLocal(rowsTbl).withRoles({ eventTime: "missing" as never })), "E-NAME");
+  assert.equal(codeOf(() => toLocal(rowsTbl).withRoles({ tieBreakSeq: "seq" })), "E-TYPE");
+
+  const roled = toLocal(rowsTbl).withRoles({
+    eventTime: "ts",
+    tieBreakSeq: "seq",
+    entityKeys: ["sym"],
+    measures: {
+      qty: { kind: "additive", unit: "shares" },
+      px: { kind: "nonAdditive", reason: "Prices cannot be summed" },
+    },
+    dimensions: {
+      side: { values: ["buy", "sell"] },
+    },
+    identifiers: {
+      sym: "ticker",
+    },
+  });
+
+  // roles() and info() surface declared metadata
+  const rReport = roled.roles();
+  assert.equal(rReport.roles.eventTime, "ts");
+  assert.equal(rReport.roles.tieBreakSeq, "seq");
+  assert.deepEqual(rReport.roles.entityKeys, ["sym"]);
+  assert.deepEqual(rReport.dropped, []);
+
+  const info = roled.info();
+  const symField = info.fields.find((f) => f.name === "sym")!;
+  const sideField = info.fields.find((f) => f.name === "side")!;
+  const tsField = info.fields.find((f) => f.name === "ts")!;
+  assert.equal(symField.identifierScheme, "ticker");
+  assert.ok(tsField.roles.includes("eventTime"));
+  assert.equal(sideField.domain.list?.standing, "declared");
+  assert.deepEqual(sideField.domain.list?.values.map((v) => v.value), ["buy", "sell"]);
+
+  // Role propagation across rename / select / drop + dropped reporting
+  const renamed = roled.rename({ ts: "event_ts", sym: "ticker" });
+  assert.equal(renamed.roles().roles.eventTime, "event_ts");
+  assert.deepEqual(renamed.roles().roles.entityKeys, ["ticker"]);
+  const dropped = roled.select("sym", "qty");
+  assert.equal(dropped.roles().roles.eventTime, undefined);
+  assert.ok(dropped.roles().dropped.some((d) => d.role === "eventTime"), "dropping eventTime records roles().dropped");
+
+  // Non-additive measure protection (E-ROLE) in both agg() and rolling windows
+  assert.equal(codeOf(() => roled.groupBy("sym").agg((r) => ({ bad: r.px.sum() }))), "E-ROLE");
+  assert.equal(codeOf(() => roled.assign((r) => ({ bad_roll: r.px.mean().roll({ rows: 2 }) }))), "E-ROLE");
+  // Additive measure sums cleanly
+  assert.equal(roled.groupBy("sym").agg((r) => ({ total_qty: r.qty.sum() })).sortBy("sym").collect().col("total_qty").get(0), 45n);
+
+  // Role defaults: last(), resample(), shift()/lag()/lead()/diff()/pctChange(), cum(), roll(), first()/last()/ewm(), ranking windows
+  const recent = roled.last("1h", { now: "2026-01-01T12:00:00Z" }).sortBy("sym", "seq").collect();
+  assert.equal(recent.numRows, 2);
+
+  const resampled = roled.resample("1h", { by: "sym" }).agg((r) => ({ qty_sum: r.qty.sum() })).sortBy("sym", "ts").collect();
+  assert.ok(resampled.numRows >= 3);
+
+  const defaulted = roled
+    .assign((r) => ({
+      prev_px: r.px.shift(1),
+      next_px: r.px.lead(1),
+      d_px: r.px.diff(1),
+      cum_qty: r.qty.sum().cum(),
+      roll_qty: r.qty.mean().roll({ rows: 2 }),
+      rn: rowNumber().over({ by: "sym" }),
+      ewm_qty: r.qty.ewm({ halflife: { rows: 2 } }).over({ by: "sym" }),
+    }))
+    .sortBy("sym", "seq")
+    .collect();
+  // AAPL rows: 100, 102, 105 -> prev_px: [null, 100, 102], rn: [1, 2, 3], cum_qty: [10, 30, 45]
+  assert.deepEqual(defaulted.col("prev_px").toArray().slice(0, 3), [null, 100, 102]);
+  assert.deepEqual(defaulted.col("rn").toArray().slice(0, 3), [1n, 2n, 3n]);
+  assert.deepEqual(defaulted.col("cum_qty").toArray().slice(0, 3), [10n, 30n, 45n]);
+
+  // Role-defaulted first/last in groupBy().agg()
+  const grpFirstLast = roled
+    .groupBy("sym")
+    .agg((r) => ({ first_px: r.px.first(), last_px: r.px.last() }))
+    .sortBy("sym")
+    .collect();
+  assert.equal(grpFirstLast.col("first_px").get(0), 100);
+  assert.equal(grpFirstLast.col("last_px").get(0), 105);
+
+  // Role-defaulted asofJoin tieBreak from right's tieBreakSeq
+  const quotes = toLocal(
+    fromRows(
+      [
+        { sym: "AAPL", ts: "2026-01-01T10:00:00.000Z", seq: 1, bid: 99.0 },
+        { sym: "AAPL", ts: "2026-01-01T10:00:00.000Z", seq: 2, bid: 101.5 },
+      ],
+      { columns: { sym: t.String, ts: t.DateTime64(3, "UTC"), seq: t.UInt32, bid: t.Float64 } },
+    ),
+  ).withRoles({ eventTime: "ts", tieBreakSeq: "seq", entityKeys: ["sym"] });
+  const asofDefault = roled
+    .filter({ sym: "AAPL", seq: 1 })
+    .asofJoin(quotes, { on: "sym", time: ["ts", "ts"], select: ["bid"] })
+    .collect();
+  assert.equal(asofDefault.col("bid").get(0), 101.5);
+
+  // Table semantic hand-off: LocalFrame.collect() -> toLocal() AND Frame.collect() -> toLocal() inherit roles & proofs
+  const localOut = roled.filter((r) => r.qty.ge(5).and(r.qty.le(100))).collect();
+  const reLocal = toLocal(localOut);
+  assert.equal(reLocal.roles().roles.eventTime, "ts");
+  assert.equal(reLocal.roles().roles.tieBreakSeq, "seq");
+  assert.equal(reLocal.expect(law.between("qty", 5, 100)).ledger().laws[0]?.verdict, "proved");
+  // Order-sensitive window works immediately on reLocal because eventTime + tieBreakSeq + entityKeys were inherited!
+  assert.equal(reLocal.assign(() => ({ rn: rowNumber().over({ by: "sym" }) })).collect().numRows, 5);
+
+  // Server Frame.collect() -> toLocal() hand-off
+  const tblName = "local_620_handoff";
+  db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  db.exec(`CREATE TABLE default.${tblName} (sym String, ts DateTime64(3, 'UTC'), seq UInt32, qty Int32) ENGINE = Memory`);
+  db.exec(`INSERT INTO default.${tblName} VALUES ('AAPL', '2026-01-01 10:00:00.000', 1, 10), ('AAPL', '2026-01-01 10:01:00.000', 2, 20)`);
+  const ch = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: ["default"] });
+  try {
+    const remoteRoled = tableRef("default", tblName, {
+      sym: t.String,
+      ts: t.DateTime64(3, "UTC"),
+      seq: t.UInt32,
+      qty: t.Int32,
+    })
+      .withRoles({ eventTime: "ts", tieBreakSeq: "seq", entityKeys: ["sym"] })
+      .filter((r) => r.qty.ge(1));
+    const remoteTbl = await ch.attach(remoteRoled).collect();
+    const inherited = toLocal(remoteTbl);
+    assert.equal(inherited.roles().roles.eventTime, "ts");
+    assert.equal(inherited.roles().roles.tieBreakSeq, "seq");
+    assert.equal(inherited.expect(law.between("qty", { min: 1 })).ledger().laws[0]?.verdict, "proved");
+    assert.deepEqual(inherited.assign(() => ({ rn: rowNumber().over({ by: "sym" }) })).sortBy("seq").collect().col("rn").toArray(), [1n, 2n]);
+  } finally {
+    await ch.disconnect();
+    db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  }
+});
+
+test("S25, S26, L8, L10 [fixture]: (decision 0214, #620) LocalFrame.bind() and param()/param.optional() match ClickHouse across filters, select, assign, agg, joins, subqueries, and errors", async () => {
+  const tblName = "local_620_params";
+  db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  db.exec(`CREATE TABLE default.${tblName} (id Int32, grp String, name String, amt Float64, status Enum8('open' = 1, 'closed' = 2)) ENGINE = Memory`);
+  db.exec(`
+    INSERT INTO default.${tblName} VALUES
+      (1, 'A', 'alpha_ci',  10.0, 'open'),
+      (2, 'A', 'beta_doc',  25.0, 'closed'),
+      (3, 'B', 'gamma_ci',  40.0, 'open'),
+      (4, 'B', 'delta_ops', 15.0, 'open')
+  `);
+  const ch = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: ["default"] });
+  try {
+    const ref = tableRef("default", tblName, {
+      id: t.Int32,
+      grp: t.String,
+      name: t.String,
+      amt: t.Float64,
+      status: t.Enum8("open", "closed"),
+    });
+    const raw = await ch.attach(ref).collect();
+    const lf = toLocal(raw);
+
+    // 1. Parity with ClickHouse for scalar params, list isIn params, optional AND/OR/NOT, str.contains/like optional, agg.where + const param
+    const buildQuery = (f: any) =>
+      f
+        .filter((r: any) => [
+          r.amt.ge(param("minAmt")),
+          r.grp.isIn(param("grps")),
+          r.name.str.contains(param.optional("q")),
+          r.status.eq(param.optional("st")).or(r.id.eq(param("forceId"))),
+          r.name.str.like(param.optional("pat")).not(),
+        ])
+        .groupBy("grp")
+        .agg((r: any) => ({
+          n: count(),
+          hi_n: count().where(r.amt.ge(param("hiCut"))),
+          scaled: r.amt.sum().mul(param("scale", t.Float64)),
+        }))
+        .sortBy("grp");
+
+    // Case A: optional params omitted
+    const bA = { minAmt: 10, grps: ["A", "B"], forceId: 2, hiCut: 20, scale: 2.0 };
+    const srvA = await ch.attach(buildQuery(ref).bind(bA)).collect();
+    const locA = buildQuery(lf).bind(bA).collect();
+    assert.deepEqual(locA.toObjects(), srvA.toObjects());
+
+    // Case B: optional params supplied (including bind BEFORE filter!)
+    const bB = { minAmt: 10, grps: ["A", "B"], q: "ci", st: "open", forceId: 99, pat: "%delta%", hiCut: 20, scale: 1.5 };
+    const srvB = await ch.attach(buildQuery(ref).bind(bB)).collect();
+    const locB = buildQuery(lf.bind(bB)).collect();
+    assert.deepEqual(locB.toObjects(), srvB.toObjects());
+
+    // Later bind overrides earlier bind
+    const overridden = lf.filter((r) => r.id.eq(param("id"))).bind({ id: 1 }).bind({ id: 3 }).collect();
+    assert.deepEqual(overridden.col("id").toArray(), [3]);
+
+    // Join where + subquery + withTotals parameter propagation
+    const rightTbl = fromRows([{ grp: "A", cap: 15.0 }, { grp: "B", cap: 35.0 }], { columns: { grp: t.String, cap: t.Float64 } });
+    const joinP = lf
+      .join(rightTbl, { on: "grp", where: (l, r) => l.amt.ge(r.cap.add(param("pad", t.Float64))) })
+      .select("id", "grp")
+      .sortBy("id");
+    assert.equal(codeOf(() => joinP.collect()), "E-UNBOUND");
+    assert.deepEqual(joinP.bind({ pad: 5.0 }).collect().col("id").toArray(), [2, 3]);
+
+    const subP = lf
+      .filter((r) => r.amt.gt(subquery(lf.filter((x) => x.grp.eq(param("subGrp"))).agg((x) => ({ m: x.amt.mean() })))))
+      .select("id")
+      .sortBy("id");
+    assert.equal(codeOf(() => subP.collect()), "E-UNBOUND");
+    assert.deepEqual(subP.bind({ subGrp: "A" }).collect().col("id").toArray(), [2, 3]);
+
+    const totP = lf
+      .filter((r) => r.amt.ge(param("minAmt")))
+      .groupBy("grp")
+      .agg((r) => ({ total: r.amt.sum() }))
+      .withTotals()
+      .bind({ minAmt: 20 })
+      .collect();
+    assert.equal(totP.numRows, 3); // A, B, grand total
+
+    // Error diagnostics: E-UNBOUND, E-PARAM (unknown / optional outside filter), E-TYPE (null / type conflict), E-VALUE (Enum), A-VALUE-OUTSIDE
+    assert.equal(codeOf(() => lf.filter((r) => r.id.eq(param("missing"))).collect()), "E-UNBOUND");
+    assert.equal(codeOf(() => lf.filter((r) => r.id.eq(param("id"))).bind({ id: 1, extra: 2 }).collect()), "E-PARAM");
+    assert.equal(codeOf(() => lf.assign((r) => ({ x: r.id.add(param.optional("bad") as never) })).collect()), "E-PARAM");
+    assert.equal(codeOf(() => lf.filter((r) => r.id.eq(param("p"))).bind({ p: null as never }).collect()), "E-TYPE");
+    assert.equal(codeOf(() => lf.filter((r) => r.id.eq(param("p")).and(r.name.eq(param("p")))).bind({ p: "x" }).collect()), "E-TYPE");
+    assert.equal(codeOf(() => lf.filter((r) => r.status.eq(param("st"))).bind({ st: "invalid_status" }).collect()), "E-VALUE");
+
+    const dimRoled = lf.withRoles({ dimensions: { grp: { values: ["A", "B"] } } });
+    const outsideParam = dimRoled.filter((r) => r.grp.eq(param("g"))).bind({ g: "Z" });
+    assert.ok(outsideParam.advise().some((a) => a.code === "A-VALUE-OUTSIDE"));
+  } finally {
+    await ch.disconnect();
+    db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  }
+});
+
+test("L6, L10, S25, S26 [fixture]: (decision 0214, #620) LocalFrame.values() matches Frame.values() synchronously across counts, order, limit, search, optional param, window, and domains", async () => {
+  const tblName = "local_620_values";
+  db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  db.exec(`CREATE TABLE default.${tblName} (ts DateTime64(3, 'UTC'), tag Nullable(String), state Enum8('open' = 1, 'closed' = 2)) ENGINE = Memory`);
+  db.exec(`
+    INSERT INTO default.${tblName} VALUES
+      ('2026-01-01 00:00:00.000', 'alpha', 'open'),
+      ('2026-01-05 00:00:00.000', 'Beta',  'open'),
+      ('2026-01-09 00:00:00.000', 'beta',  'closed'),
+      ('2026-01-10 00:00:00.000', 'gamma', 'open'),
+      ('2026-01-10 00:00:00.000', 'alpha', 'open'),
+      ('2026-01-10 00:00:00.000', NULL,    'closed')
+  `);
+  const ch = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: ["default"] });
+  try {
+    const ref = tableRef("default", tblName, {
+      ts: t.DateTime64(3, "UTC"),
+      tag: t.Nullable(t.String),
+      state: t.Enum8("open", "closed"),
+    }).withRoles({ eventTime: "ts", dimensions: { tag: { values: ["alpha", "Beta", "beta", "gamma"] } } });
+    const raw = await ch.attach(ref).collect();
+    const lf = toLocal(raw);
+
+    // 1. Default counts:true, order:"count" matches ClickHouse Frame.values()
+    const srvVals = await ch.attach(ref).values("tag", { scan: "full", dropNull: true });
+    const locVals = lf.values("tag", { dropNull: true });
+    assert.deepEqual(locVals.values, srvVals.values);
+    assert.equal(locVals.complete, true);
+    assert.equal(locVals.column, "tag");
+    assert.equal(locVals.domain.list?.standing, "declared");
+    assert.ok(Object.isFrozen(locVals));
+    // Custom inspect works cleanly
+    const inspected = (locVals as unknown as Record<symbol, () => string>)[Symbol.for("nodejs.util.inspect.custom")]!();
+    assert.ok(inspected.includes("tag"), inspected);
+
+    // 2. Closed Enum domain & order:"value" & counts:false
+    const stVals = lf.values("state", { counts: false, order: "value" });
+    assert.equal(stVals.domain.list?.standing, "closed");
+    assert.deepEqual(stVals.values.map((v) => v.value), ["open", "closed"]);
+    assert.equal("count" in stVals.values[0]!, false);
+    assert.equal(codeOf(() => lf.values("state", { counts: false, order: "count" } as never)), "E-TYPE");
+
+    // 3. Truncation via limit marks complete: false + meta.incomplete.reason = "limit"
+    const cut = lf.values("tag", { dropNull: true, limit: 2 });
+    assert.equal(cut.values.length, 2);
+    assert.equal(cut.complete, false);
+    assert.equal(cut.meta.incomplete?.reason, "limit");
+
+    // 4. Search, match, ignoreCase, and search: param.optional("q")
+    const ciSearch = lf.values("tag", { search: "bet", match: "prefix", ignoreCase: true, dropNull: true, order: "value" });
+    assert.equal(ciSearch.complete, false);
+    assert.deepEqual(ciSearch.values.map((v) => v.value), ["Beta", "beta"]);
+
+    const optOmitted = lf.values("tag", { search: param.optional("q"), dropNull: true });
+    assert.equal(optOmitted.complete, true);
+    assert.equal(optOmitted.values.length, 4);
+
+    const optBound = lf.bind({ q: "gam" }).values("tag", { search: param.optional("q"), dropNull: true });
+    assert.equal(optBound.complete, false);
+    assert.deepEqual(optBound.values.map((v) => v.value), ["gamma"]);
+
+    // 5. Windowed values({ window, now }) uses eventTime role and marks complete: false
+    const recentVals = lf.values("tag", { window: "2d", now: "2026-01-10T12:00:00Z", dropNull: true, order: "value" });
+    assert.equal(recentVals.complete, false);
+    assert.deepEqual(recentVals.values.map((v) => v.value), ["alpha", "beta", "gamma"]);
+    assert.equal(codeOf(() => toLocal(fromRows([{ s: "a" }], { columns: { s: t.String } })).values("s", { window: "1d", now: "2026-01-10T00:00:00Z" })), "E-TYPE");
+  } finally {
+    await ch.disconnect();
+    db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  }
+});
+
+test("L10, L12, S7, S10, S17, S25 [fixture]: (decision 0214, #620) LocalFrame.advise(), checkCausal(), and expect(law.causal()) cover local advisories and temporal causality", () => {
+  const baseTbl = fromRows(
+    [
+      { sym: "AAPL", ts: "2026-01-01T10:00:00.000Z", ka: "2026-01-01T10:01:00.000Z", seq: 1, big: 10n, dec: "1.25", px: 100.0, tag: "known" },
+      { sym: "AAPL", ts: "2026-01-01T11:00:00.000Z", ka: "2026-01-01T11:01:00.000Z", seq: 2, big: 20n, dec: "2.50", px: 105.0, tag: "known" },
+    ],
+    {
+      columns: {
+        sym: t.String,
+        ts: t.DateTime64(3, "UTC"),
+        ka: t.DateTime64(3, "UTC"),
+        seq: t.UInt32,
+        big: t.Int64,
+        dec: t.Decimal(18, 2),
+        px: t.Float64,
+        tag: t.String,
+      },
+    },
+  );
+  const base = toLocal(baseTbl).withRoles({
+    eventTime: "ts",
+    knownAt: "ka",
+    tieBreakSeq: "seq",
+    entityKeys: ["sym"],
+    assumptions: ["synthetic test model"],
+    identifiers: { sym: "ticker" },
+    dimensions: { tag: { values: ["known", "other"] } },
+    measures: { px: { kind: "additive" } },
+  });
+
+  // 1. Advisories: A-MODEL-ASSUMPTION, A-ASSUMED-LAG, A-VALUE-OUTSIDE, A-INT-WRAP, A-DECIMAL-SCALE, A-NONCAUSAL, A-ROLE-DERIVED, A-SCHEME-MISMATCH, A-FANOUT, A-NONUNIQUE-ORDER
+  const risky = base
+    .filter((r) => r.tag.eq("unknown_val"))
+    .assign((r) => ({
+      wrapped: r.big.add(1n),
+      dec_div: r.dec.div(r.dec),
+      next_px: r.px.shift(-1),
+    }));
+  const assumedNonCausal = risky.expect(law.causal(), { assume: true });
+  const adv = assumedNonCausal.advise();
+  assert.ok(Object.isFrozen(adv));
+  assert.equal(Object.prototype.propertyIsEnumerable.call(adv, "text"), false, "advise().text is non-enumerable");
+  assert.ok(adv.text.length > 0);
+  const codes = new Set(adv.map((a) => a.code));
+  assert.ok(codes.has("A-MODEL-ASSUMPTION"), `missing A-MODEL-ASSUMPTION in ${[...codes]}`);
+  assert.ok(codes.has("A-VALUE-OUTSIDE"), `missing A-VALUE-OUTSIDE in ${[...codes]}`);
+  assert.ok(codes.has("A-INT-WRAP"), `missing A-INT-WRAP in ${[...codes]}`);
+  assert.ok(codes.has("A-DECIMAL-SCALE"), `missing A-DECIMAL-SCALE in ${[...codes]}`);
+  assert.ok(codes.has("A-NONCAUSAL"), `missing A-NONCAUSAL in ${[...codes]}`);
+
+  const roleDerived = toLocal(baseTbl)
+    .withRoles({ measures: { px: { kind: "nonAdditive", reason: "Prices cannot be summed" } } })
+    .groupBy("sym")
+    .agg((r) => ({ derived_sum: r.px.mul(2).sum() }));
+  assert.ok(roleDerived.advise().some((a) => a.code === "A-ROLE-DERIVED"), "expected A-ROLE-DERIVED when aggregating derived expression of nonAdditive measure");
+
+  const lagged = toLocal(baseTbl)
+    .withRoles({ eventTime: "ts", tieBreakSeq: "seq", entityKeys: ["sym"], assumedLag: "1m" })
+    .expect(law.causal());
+  assert.ok(lagged.advise().some((a) => a.code === "A-ASSUMED-LAG"), "expected A-ASSUMED-LAG when causal check uses assumedLag");
+
+  const otherScheme = toLocal(
+    fromRows([{ sym: "AAPL", v: 1 }], { columns: { sym: t.String, v: t.Int32 } }),
+  ).withRoles({ identifiers: { sym: "cusip" } });
+  const joinAdv = new Set(base.join(otherScheme, { on: "sym" }).advise().map((a) => a.code));
+  assert.ok(joinAdv.has("A-SCHEME-MISMATCH"), `missing A-SCHEME-MISMATCH in ${[...joinAdv]}`);
+  assert.ok(joinAdv.has("A-FANOUT"), `missing A-FANOUT in ${[...joinAdv]}`);
+
+  const nonUniqOrder = toLocal(
+    fromRows([{ k: "a", ts: "2026-01-01T00:00:00.000Z", v: 1 }], { columns: { k: t.String, ts: t.DateTime64(3, "UTC"), v: t.Int32 } }),
+  ).latestBy({ key: "k", orderBy: "ts" });
+  assert.ok(nonUniqOrder.advise().some((a) => a.code === "A-NONUNIQUE-ORDER"));
+
+  // 2. checkCausal() & expect(law.causal())
+  const causalPlan = base.assign((r) => ({ prev_px: r.px.shift(1) }));
+  const okCert = causalPlan.checkCausal();
+  assert.equal(okCert.ok, true);
+  assert.deepEqual(okCert.violations, []);
+  const provedCausal = causalPlan.expect(law.causal());
+  assert.equal(provedCausal.ledger().laws[0]?.verdict, "proved");
+
+  // Forward shift violates causality unless explicitly listed in allowLookahead
+  const badCert = risky.checkCausal();
+  assert.equal(badCert.ok, false);
+  assert.ok(badCert.violations.length >= 1);
+  assert.equal(codeOf(() => risky.expect(law.causal())), "E-LAW");
+
+  const allowedCert = risky.checkCausal({ allowLookahead: ["next_px"] });
+  assert.equal(allowedCert.ok, true);
+  const allowedFrame = risky.expect(law.causal({ allowLookahead: ["next_px"] }));
+  assert.ok(allowedFrame.ledger().entries.some((e) => e.verdict === "assumed" && e.what.includes("allowLookahead")));
+
+  // granularity: "sequence" rejects time-range roll({ window })
+  const rangeRoll = base.assign((r) => ({ r1h: r.px.mean().roll({ window: "1h", on: "ts", by: "sym" }) }));
+  assert.equal(rangeRoll.checkCausal({ granularity: "sequence" }).ok, false);
+
+  // Non-causal equi-join with right knownAt fails checkCausal without asOf guard; bitemporal backward asofJoin passes
+  const rightFacts = toLocal(
+    fromRows([{ sym: "AAPL", rts: "2026-01-01T09:00:00.000Z", rka: "2026-01-01T09:30:00.000Z", rseq: 1, val: 7 }], {
+      columns: { sym: t.String, rts: t.DateTime64(3, "UTC"), rka: t.DateTime64(3, "UTC"), rseq: t.UInt32, val: t.Int32 },
+    }),
+  ).withRoles({ eventTime: "rts", knownAt: "rka", tieBreakSeq: "rseq", entityKeys: ["sym"] });
+  assert.equal(base.leftJoin(rightFacts, { on: "sym", expect: "m:1" }).checkCausal().ok, false);
+  const safeAsof = base.asofJoin(rightFacts, { on: "sym", time: ["ka", "rka"], suffix: "_r" });
+  assert.equal(safeAsof.checkCausal().ok, true);
+  assert.equal(safeAsof.expect(law.causal()).ledger().laws[0]?.verdict, "proved");
+
+  // { assume: true } accepts non-causal plan as assumed in ledger
+  assert.equal(assumedNonCausal.ledger().laws[0]?.verdict, "assumed");
+});
+
+test("S1, L7 [fixture]: (decision 0214, #620) LocalFrame proof propagation (dedup, limitBy(1), join uniqueness, assign domainProofs) and S1 E-ORDER parity (incl. decision 0073 partial-order rankings)", () => {
+  const tbl = fromRows(
+    [
+      { lid: 1, k: "a", ts: "2026-01-01T00:00:00.000Z", x: 10.0, s: "hi" },
+      { lid: 2, k: "a", ts: "2026-01-01T01:00:00.000Z", x: 20.0, s: "yo" },
+      { lid: 3, k: "b", ts: "2026-01-01T02:00:00.000Z", x: 30.0, s: null },
+    ],
+    { columns: { lid: t.Int32, k: t.String, ts: t.DateTime64(3, "UTC"), x: t.Float64, s: t.Nullable(t.String) } },
+  );
+  const rTbl = fromRows(
+    [
+      { rid: 10, k: "a", rv: 1 },
+      { rid: 11, k: "b", rv: 2 },
+    ],
+    { columns: { rid: t.Int32, k: t.String, rv: t.Int32 } },
+  );
+  const lf = toLocal(tbl);
+  const rf = toLocal(rTbl);
+
+  // 1. dedup() and limitBy(1) prove uniqueness on their key sets
+  const d = lf.sortBy("lid").dedup("k");
+  assert.equal(d.expect(law.unique("k")).ledger().laws[0]?.verdict, "proved");
+  // Downstream order-sensitive window on "k" succeeds without E-ORDER!
+  assert.equal(d.assign(() => ({ rn: rowNumber({ orderBy: "k" }).over() })).collect().numRows, 2);
+
+  const lb1 = lf.sortBy("lid").limitBy(1, { by: "k" });
+  assert.equal(lb1.expect(law.unique("k")).ledger().laws[0]?.verdict, "proved");
+  assert.equal(lb1.assign(() => ({ rn: rowNumber({ orderBy: "k" }).over() })).collect().numRows, 2);
+  // limitBy(2) does NOT prove uniqueness on "k"
+  assert.equal(codeOf(() => lf.sortBy("lid").limitBy(2, { by: "k" }).expect(law.unique("k"))), "E-LAW");
+
+  // 2. Join uniqueness preservation & derivation
+  const lUniqLid = lf.sortBy("lid").dedup("lid");
+  const rUniqK = rf.sortBy("rid").dedup("k");
+  const rUniqRid = rf.sortBy("rid").dedup("rid");
+
+  // m:1 (right proved unique on k) preserves left uniqueness on lid
+  const m1Joined = lUniqLid.leftJoin(rUniqK, { on: "k", expect: "m:1" });
+  assert.equal(m1Joined.expect(law.unique("lid")).ledger().laws[0]?.verdict, "proved");
+
+  // 1:1 inner join preserves left & right uniqueness and derives join-key uniqueness on k
+  const oneToOne = d.join(rUniqK, { on: "k", expect: "1:1" });
+  assert.equal(oneToOne.expect(law.unique("k")).ledger().laws[0]?.verdict, "proved");
+
+  // 1:m inner join (left proved unique on k, right unique on rid) preserves right uniqueness on rid
+  const oneToMany = d.join(rUniqRid, { on: "k", expect: "1:m" });
+  assert.equal(oneToMany.expect(law.unique("rid")).ledger().laws[0]?.verdict, "proved");
+
+  // semiJoin / antiJoin preserve left uniqueness even when right has duplicates
+  assert.equal(lUniqLid.semiJoin(rf, { on: "k" }).expect(law.unique("lid")).ledger().laws[0]?.verdict, "proved");
+  assert.equal(lUniqLid.antiJoin(rf, { on: "k" }).expect(law.unique("lid")).ledger().laws[0]?.verdict, "proved");
+
+  // m:m join without right uniqueness drops left uniqueness
+  assert.equal(codeOf(() => lUniqLid.join(rf, { on: "k" }).expect(law.unique("lid"))), "E-LAW");
+
+  // 3. assign() preserves untouched domainProofs and carries proofs onto pass-through aliases (and clears overwritten columns)
+  const domAssigned = lf
+    .filter((r) => r.x.ge(0).and(r.x.le(100)).and(r.s.notNull()))
+    .assign((r) => ({ x2: r.x, s2: r.s, z: r.x.add(1) }));
+  assert.equal(domAssigned.expect(law.between("x", 0, 100)).ledger().laws[0]?.verdict, "proved");
+  assert.equal(domAssigned.expect(law.between("x2", 0, 100)).ledger().laws[0]?.verdict, "proved");
+  assert.equal(domAssigned.expect(law.notNull("s")).ledger().laws[0]?.verdict, "proved");
+  assert.equal(domAssigned.expect(law.notNull("s2")).ledger().laws[0]?.verdict, "proved");
+  const overwritten = domAssigned.assign((r) => ({ x: r.x.add(1) }));
+  assert.equal(codeOf(() => overwritten.expect(law.between("x", 0, 100))), "E-LAW");
+  assert.equal(overwritten.expect(law.between("x2", 0, 100)).ledger().laws[0]?.verdict, "proved");
+
+  // 4. S1 E-ORDER parity: all order-sensitive ops fail E-ORDER without unique order coverage, while partial-order rankings (decision 0073) succeed!
+  assert.equal(codeOf(() => lf.assign(() => ({ v: rowNumber({ orderBy: "ts" }).over() }))), "E-ORDER");
+  assert.equal(codeOf(() => lf.assign(() => ({ v: ntile(2, { orderBy: "ts" }).over() }))), "E-ORDER");
+  assert.equal(codeOf(() => lf.assign((r) => ({ v: nthValue(r.x, 1, { orderBy: "ts" }).over() }))), "E-ORDER");
+  assert.equal(codeOf(() => lf.agg((r) => ({ v: r.x.first({ orderBy: "ts" }) }))), "E-ORDER");
+  assert.equal(codeOf(() => lf.agg((r) => ({ v: r.x.last({ orderBy: "ts" }) }))), "E-ORDER");
+  assert.equal(codeOf(() => lf.assign((r) => ({ v: r.x.ewm({ halflife: { rows: 2 }, orderBy: "ts" }).over() }))), "E-ORDER");
+  assert.equal(codeOf(() => lf.assign((r) => ({ v: r.x.shift(1, { orderBy: "ts" }) }))), "E-ORDER");
+  assert.equal(codeOf(() => lf.assign((r) => ({ v: r.x.lag(1, { orderBy: "ts" }) }))), "E-ORDER");
+  assert.equal(codeOf(() => lf.assign((r) => ({ v: r.x.lead(1, { orderBy: "ts" }) }))), "E-ORDER");
+  assert.equal(codeOf(() => lf.assign((r) => ({ v: r.x.diff(1, { orderBy: "ts" }) }))), "E-ORDER");
+  assert.equal(codeOf(() => lf.assign((r) => ({ v: r.x.pctChange(1, { orderBy: "ts" }) }))), "E-ORDER");
+  assert.equal(codeOf(() => lf.assign((r) => ({ v: r.x.sum().cum({ orderBy: "ts" }) }))), "E-ORDER");
+  assert.equal(codeOf(() => lf.assign((r) => ({ v: r.x.mean().roll({ rows: 2, orderBy: "ts" }) }))), "E-ORDER");
+
+  // Decision 0073: rank, denseRank, percentRank, cumeDist allow partial order without E-ORDER
+  const partialRank = lf
+    .assign(() => ({
+      rk: rank({ orderBy: "k" }).over(),
+      drk: denseRank({ orderBy: "k" }).over(),
+      pr: percentRank({ orderBy: "k" }).over(),
+      cd: cumeDist({ orderBy: "k" }).over(),
+    }))
+    .sortBy("lid")
+    .collect();
+  assert.deepEqual(partialRank.col("rk").toArray(), [1n, 1n, 3n]);
+  assert.deepEqual(partialRank.col("drk").toArray(), [1n, 1n, 2n]);
+
+  // With unique key coverage on "lid", all order-sensitive ops succeed cleanly
+  const totalOut = lUniqLid
+    .assign((r) => ({
+      rn: rowNumber({ orderBy: ["ts", "lid"] }).over(),
+      nt: ntile(2, { orderBy: ["ts", "lid"] }).over(),
+      nv: nthValue(r.x, 1, { orderBy: ["ts", "lid"] }).over(),
+      sh: r.x.shift(1, { orderBy: ["ts", "lid"] }),
+      cm: r.x.sum().cum({ orderBy: ["ts", "lid"] }),
+      rl: r.x.mean().roll({ rows: 2, orderBy: ["ts", "lid"] }),
+      ew: r.x.ewm({ halflife: { rows: 2 }, orderBy: ["ts", "lid"] }).over(),
+    }))
+    .sortBy("lid")
+    .collect();
+  assert.deepEqual(totalOut.col("rn").toArray(), [1n, 2n, 3n]);
 });

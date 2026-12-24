@@ -855,7 +855,7 @@ Users can assert invariants on a frame, and the compiler tracks how strongly eac
 | `law.matches(col, pattern)` | An upstream `filter()` statically enforces `col.matches(pattern)` (or `str.match`); `CHECK` constraints are never proved | Parameterized RE2 match-violation count query (excludes NULL) |
 | `law.causal(options?)` | `checkCausal(options)` passes (§8.2); when `allowLookahead` is non-empty or `vintagePolicy` is `"allowBackfill"`, those assumptions are also recorded as `assumed` ledger entries (decisions 0099, 0159) | — |
 
-`frame.expect(law, options?)`, `frame.expect([law1, law2, ...], options?)`, and variadic `frame.expect(law1, law2, ..., options?)` (decision 0191) embed a single canonical `expect` node at that point in the plan (§3.1) (and `LocalFrame.expect` evaluates non-causal laws in memory). Shared and sealed plans retain it, downstream consumers must satisfy it, and subsequent verbs can rely on it (for example, asserting uniqueness mid-chain satisfies `E-ORDER` for a later window, §8.4):
+`frame.expect(law, options?)`, `frame.expect([law1, law2, ...], options?)`, and variadic `frame.expect(law1, law2, ..., options?)` (decision 0191) embed a single canonical `expect` node at that point in the plan (§3.1) (and `LocalFrame.expect` evaluates all laws — including `law.causal()` against declared roles — in memory, decision 0214). Shared and sealed plans retain it, downstream consumers must satisfy it, and subsequent verbs can rely on it (for example, asserting uniqueness mid-chain satisfies `E-ORDER` for a later window, §8.4):
 - Default mode requires the law to be **proved** at compile time, or compilation fails with `E-LAW`.
 - `{ check: true }` defers verification to one extra query at execution time, throwing `E-LAW` if the data violates the law.
 - `{ assume: true }` records the law as **assumed** with no verification.
@@ -1502,7 +1502,7 @@ A consolidated checklist of limitations to review before relying on query result
 - Fallback RowBinary responses are always buffered by the server and do not stream incrementally (§9.4).
 - In-transit corruption preserving framing and row counts is not detected at the codec layer and relies on TLS (§9.4).
 - Node's built-in `fetch` (undici) can crash with an uncaught internal error on mid-stream truncated 4–5 MB gzip responses (§9.4).
-- `toLocal()` supports only a listed parity-tested subset of operations (no server-only functions/expressions such as `aggFn`, `final`, `law.causal()`, or `analytics.funnel` offline, and `relativeTime` expressions require an explicit deterministic `{ now }` per L10), and `chdf` executes no runtime writes (compile-only `frame.insertInto()` returns a parameterized `CompiledQuery` without executing I/O).
+- `toLocal()` supports only a listed parity-tested subset of operations (no server-only functions/expressions such as `aggFn`, `final`, `dictGet`, or `analytics.funnel` offline, and `relativeTime` expressions require an explicit deterministic `{ now }` per L10; decision 0214 added `withRoles()`, `roles()`, `bind()`/`param()`, `values()`, `advise()`, `checkCausal()`, `law.causal()`, join `expect`/`validate`/`knownAt`/`recordedAt`, and S1 total-order `E-ORDER` parity), and `chdf` executes no runtime writes (compile-only `frame.insertInto()` returns a parameterized `CompiledQuery` without executing I/O).
 
 ---
 

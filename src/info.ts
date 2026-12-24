@@ -130,7 +130,7 @@ function origins(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>): 
 }
 
 /** The domain of a type (§4.2): an Enum's labels and a Bool's two values are closed, and a declared list suggests. */
-function domainOf(rt: RType): Domain {
+export function domainOf(rt: RType): Domain {
   if (rt.kind === "enum" || rt.kind === "bool") return { list: { standing: "closed", sources: ["type"], values: (rt.labels ?? ["true", "false"]).map((value) => ({ value })) } };
   return rt.hint ? { list: { standing: "declared", sources: ["annotation"], values: rt.hint.map((value) => ({ value })) } } : {};
 }
@@ -159,7 +159,7 @@ function mergeObservedDomain(base: Domain, obs: Observations | undefined): Domai
 }
 
 /** The roles that name a column, in the order of `FieldRole`. */
-function rolesOf(roles: Roles, name: string, observedDim = false): FieldRole[] {
+export function rolesOf(roles: Roles, name: string, observedDim = false): FieldRole[] {
   const has: [FieldRole, boolean][] = [
     ["entityKey", roles.entityKeys?.includes(name) === true],
     ["eventTime", roles.eventTime === name],
