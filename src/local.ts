@@ -8419,7 +8419,7 @@ class LocalFrameImpl {
     return this.#applyJoin(right, options, "anti");
   }
 
-  asofJoin(rightArg: unknown, options: unknown): LocalFrame {
+  asofJoin(rightArg: unknown, options?: unknown): LocalFrame {
     const rightFrame = rightArg instanceof LocalFrameImpl ? rightArg : (toLocal(rightArg as Table) as unknown as LocalFrameImpl);
     const opts = given(options, "asofJoin", "on", "time", "how", "direction", "allowExact", "tolerance", "tieBreak", "validateMatch", "recordedAt", "suffix", "select");
     const how = choice(opts["how"] ?? "left", "how", ...ASOF_JOINS) as "left" | "inner";
@@ -8475,13 +8475,36 @@ class LocalFrameImpl {
       }
     }
 
-    const rawTime = list(opts["time"]);
-    if (rawTime.length !== 2) {
-      return fail("E-TYPE", "asofJoin() requires time: [leftCol, rightCol] with comparable date or time columns (S20).");
+    let leftTimeArg: unknown;
+    let rightTimeArg: unknown;
+    const rawTimeOpt = opts["time"];
+    if (rawTimeOpt === undefined) {
+      const lRole = this.#facts.roles.eventTime;
+      const rRole = rightFrame.#facts.roles.eventTime;
+      if (lRole === undefined || rRole === undefined) {
+        const which =
+          lRole === undefined && rRole === undefined
+            ? "neither the left nor the right frame has an eventTime role"
+            : lRole === undefined
+              ? "the left frame has no eventTime role"
+              : "the right frame has no eventTime role";
+        return fail("E-ROLE", `asofJoin() requires time columns on both sides, but no { time } option was passed and ${which}.`, {
+          suggestion: 'Pass time: "col" or time: [leftCol, rightCol], or declare eventTime on both frames with withRoles({ eventTime: column }).',
+        });
+      }
+      leftTimeArg = lRole;
+      rightTimeArg = rRole;
+    } else if (typeof rawTimeOpt === "string") {
+      leftTimeArg = rawTimeOpt;
+      rightTimeArg = rawTimeOpt;
+    } else if (Array.isArray(rawTimeOpt) && rawTimeOpt.length === 2) {
+      [leftTimeArg, rightTimeArg] = rawTimeOpt;
+    } else {
+      return fail("E-TYPE", 'asofJoin() requires time: "col" or [leftCol, rightCol] with comparable date or time columns (S20).');
     }
-    const [lTimeCol, rTimeCol] = [this.#has(rawTime[0]), rightFrame.#has(rawTime[1])];
+    const [lTimeCol, rTimeCol] = [this.#has(leftTimeArg), rightFrame.#has(rightTimeArg)];
     if (!/time|date|any/.test(lTimeCol.rt.kind) || !comparable(lTimeCol.rt, rTimeCol.rt)) {
-      return fail("E-TYPE", "asofJoin() requires time: [leftCol, rightCol] with comparable date or time columns (S20).");
+      return fail("E-TYPE", 'asofJoin() requires time: "col" or [leftCol, rightCol] with comparable date or time columns (S20).');
     }
 
     // Role-defaulted tieBreak when omitted (decision 0189, matching Frame.asofJoin).
@@ -8791,8 +8814,20 @@ class LocalFrameImpl {
     ) as unknown as LocalFrame;
   }
 
-  dedup(keys: unknown): LocalFrame {
-    const raw = list(keys);
+  dedup(...args: readonly unknown[]): LocalFrame {
+    if (args.length === 0) fail("E-TYPE", "dedup() needs at least one column.");
+    let rest = args;
+    let opts: Record<string, unknown> = {};
+    if (args.length >= 2) {
+      const last = args[args.length - 1];
+      if (last === undefined) {
+        rest = args.slice(0, -1);
+      } else if (last !== null && typeof last === "object" && !Array.isArray(last) && !isEx(last) && !(last instanceof Placeholder)) {
+        opts = given(last, "dedup", "orderBy", "tieBreak");
+        rest = args.slice(0, -1);
+      }
+    }
+    const raw = rest.length === 1 && Array.isArray(rest[0]) ? rest[0] : rest;
     if (raw.length === 0) fail("E-TYPE", "dedup() needs at least one column.");
     const names: string[] = [];
     const seen = new Set<string>();
@@ -8803,13 +8838,43 @@ class LocalFrameImpl {
       seen.add(col.info.name);
       names.push(col.info.name);
     }
+    if (opts["tieBreak"] !== undefined && opts["orderBy"] === undefined) {
+      fail("E-TYPE", "dedup({ tieBreak }) requires orderBy.", {
+        suggestion: 'Pass { orderBy, tieBreak } (e.g. dedup("id", { orderBy: desc("ts"), tieBreak: desc("seq") })), or pass all sort keys in { orderBy }.',
+      });
+    }
+    if (opts["orderBy"] !== undefined) {
+      const expandSort = (rawSort: unknown, label: string): unknown[] => {
+        const flat = typeof rawSort === "function"
+          ? runLocalCallback(rawSort, "dedup", [this.#ns], (made) => (Array.isArray(made) ? made : [made]))
+          : Array.isArray(rawSort)
+            ? rawSort
+            : [rawSort];
+        if (flat.length === 0) fail("E-TYPE", `dedup() ${label} requires at least one sort key.`);
+        return flat;
+      };
+      const sortItems = expandSort(opts["orderBy"], "orderBy");
+      if (opts["tieBreak"] !== undefined) sortItems.push(...expandSort(opts["tieBreak"], "tieBreak"));
+      return (this.sortBy(...sortItems) as unknown as LocalFrameImpl).limitBy(1, { by: names });
+    }
     return this.limitBy(1, { by: names });
   }
 
-  latestBy(options: unknown): LocalFrame {
+  latestBy(options?: unknown): LocalFrame {
     const opts = given(options, "latestBy", "key", "orderBy");
-    const rawKey = list(opts["key"]);
-    if (rawKey.length === 0) fail("E-TYPE", "latestBy() requires at least one key column.");
+    let rawKey: readonly unknown[];
+    if (opts["key"] !== undefined) {
+      rawKey = list(opts["key"]);
+      if (rawKey.length === 0) fail("E-TYPE", "latestBy() requires at least one key column.");
+    } else {
+      const roleKeys = this.#facts.roles.entityKeys;
+      if (!roleKeys || roleKeys.length === 0) {
+        return fail("E-ROLE", "latestBy() requires a key column, but no { key } option was passed and the frame has no entityKeys role.", {
+          suggestion: "Pass { key }, or declare the entityKeys role with withRoles({ entityKeys: [...] }).",
+        });
+      }
+      rawKey = roleKeys;
+    }
     const seen = new Set<string>();
     const keys: string[] = [];
     for (const k of rawKey) {
@@ -8819,7 +8884,6 @@ class LocalFrameImpl {
       seen.add(col.info.name);
       keys.push(col.info.name);
     }
-    const rawOrder = list(opts["orderBy"]);
     const scope: FormulaScope = this.#ns;
     const parseKey = (key: unknown): SortKey => {
       const k = sortKey(key, (by) =>
@@ -8831,12 +8895,25 @@ class LocalFrameImpl {
       validateNode(k.expr, false, false);
       return k;
     };
-    const parsed: SortKey[] = rawOrder.map((rawKeyItem) =>
-      typeof rawKeyItem === "function"
-        ? runLocalCallback(rawKeyItem, "latestBy", [this.#ns], parseKey)
-        : parseKey(rawKeyItem),
-    );
-    if (parsed.length === 0) fail("E-TYPE", "latestBy() requires at least one orderBy key.");
+    let parsed: SortKey[];
+    if (opts["orderBy"] !== undefined) {
+      const rawOrder = list(opts["orderBy"]);
+      parsed = rawOrder.map((rawKeyItem) =>
+        typeof rawKeyItem === "function"
+          ? runLocalCallback(rawKeyItem, "latestBy", [this.#ns], parseKey)
+          : parseKey(rawKeyItem),
+      );
+      if (parsed.length === 0) fail("E-TYPE", "latestBy() requires at least one orderBy key.");
+    } else {
+      const { eventTime, tieBreakSeq } = this.#facts.roles;
+      if (eventTime === undefined) {
+        return fail("E-ROLE", "latestBy() requires an orderBy key, but no { orderBy } option was passed and the frame has no eventTime role.", {
+          suggestion: "Pass { orderBy }, or declare the eventTime role with withRoles({ eventTime: column }).",
+        });
+      }
+      const defaultOrderCols = tieBreakSeq !== undefined && tieBreakSeq !== eventTime ? [eventTime, tieBreakSeq] : [eventTime];
+      parsed = defaultOrderCols.map((col) => parseKey(col));
+    }
     const frozenOrder = Object.freeze(parsed);
     return this.#advance(
       { kind: "latestBy", source: this.#plan, key: Object.freeze(keys.map((k) => this.#ns[k]!.node)), orderBy: frozenOrder },
@@ -9776,7 +9853,6 @@ function sealLocalPrototypes(): void {
     semiJoin: "2 on where nullsEqual expect validate",
     antiJoin: "2 on where nullsEqual expect validate",
     asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix select",
-    dedup: 1,
     latestBy: "1 key orderBy",
     withRoles: 1,
     roles: 0,

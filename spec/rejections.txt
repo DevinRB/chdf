@@ -291,3 +291,10 @@ TS2322  withRoles rejects unknown column name
 TS2322  checkCausal rejects unknown asOf column
 TS2322  values({ counts: false }) rejects order: "count"
 TS2345  values rejects unknown column name
+TS2322  asofJoin single-string time rejects column missing on right side
+TS2322  asofJoin single-string time rejects non-temporal column
+TS2322  latestBy rejects unknown key column
+TS2769  dedup rejects unknown variadic key column
+TS2769  dedup rejects unknown column in orderBy
+TS2769  dedup rejects unknown trailing option key
+TS2769  LocalFrame.dedup rejects unknown variadic key column
