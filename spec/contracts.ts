@@ -5408,7 +5408,8 @@ export type AdvisoryCode =
   | "A-VIEW-SCAN" // query scans a plain or stacked View instead of a materialized/MergeTree table (§13)
   | "A-SAMPLE-NO-KEY" // sample() scans a catalog table whose snapshot records no SAMPLE BY key (§5.2, §13, decision 0193)
   | "A-ROLLUP-DROPPED" // rollup() omitted numeric columns without a measure role (§8.1, §13, decision 0198)
-  | "A-DECIMAL-SCALE"; // decimal division keeps fewer than 4 decimal places (S13, §13, decision 0199)
+  | "A-DECIMAL-SCALE" // decimal division keeps fewer than 4 decimal places (S13, §13, decision 0199)
+  | "A-ROLE-DERIVED"; // reduction over a single-measure derived expression whose bare column would violate E-ROLE (§8.1, §13, decision 0201)
 
 /** Advisories never throw. */
 export interface Advisory {

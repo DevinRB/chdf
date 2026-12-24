@@ -45,5 +45,6 @@
   "A-SCHEME-MISMATCH": "Join or compare matching identifier schemes, call unbrand() for intentional unbranded comparisons, bridge through a concordance table (concordance: true), or re-declare with withRoles().",
   "A-VIEW-SCAN": "Query the underlying MergeTree/materialized target table directly, or materialize the view (e.g. via a Refreshable Materialized View) before running recurring scans.",
   "A-ROLLUP-DROPPED": "Declare measure roles with withRoles({ measures }) or catalog annotations, or include them in by or use summarize() with explicit reductions.",
-  "A-DECIMAL-SCALE": "Cast the dividend to Float64 or a wider Decimal such as .cast(t.Decimal(18, 6)) before calling div()."
+  "A-DECIMAL-SCALE": "Cast the dividend to Float64 or a wider Decimal such as .cast(t.Decimal(18, 6)) before calling div().",
+  "A-ROLE-DERIVED": "Aggregate the bare column according to its measure role and group or pin companion columns (such as currencyColumn), or transform after aggregating; clear the role with withRoles({ measures: [[col, { kind: \"none\" }]] }) if intended."
 }
