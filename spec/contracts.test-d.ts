@@ -132,6 +132,7 @@ import {
   type LegacyEndpointSpec,
   type LegacySealManifest,
   type Lit,
+  type LitExpr,
   type LocalFrame,
   type ManifestSignature,
   type MeanCol,
@@ -2023,9 +2024,11 @@ assert<Equal<typeof b2Handler, (request: Request) => Promise<Response>>>();
 const b3NullInt = lit(null, t.Int64);
 const b3NullNullable = lit(null, t.Nullable(t.String));
 const b3NonNull = lit(5, t.Int64);
-assert<Equal<typeof b3NullInt, Expr<TInt<64, true>, true>>>();
-assert<Equal<typeof b3NullNullable, Expr<TStr, true>>>();
-assert<Equal<typeof b3NonNull, Expr<TInt<64, true>, false>>>();
+assert<Equal<typeof b3NullInt, LitExpr<TInt<64, true>, true>>>();
+assert<Equal<typeof b3NullNullable, LitExpr<TStr, true>>>();
+assert<Equal<typeof b3NonNull, LitExpr<TInt<64, true>, false>>>();
+const b3AsExpr: Expr<TInt<64, true>, false> = b3NonNull;
+void b3AsExpr;
 
 const b3ParamAgg = aggFn.topK.with(3)(trades.c.symbol);
 const b3MultiParamAgg = aggFn.quantiles.with(0.5, 0.95)(trades.c.price);
@@ -4566,3 +4569,46 @@ export {
   ts573Z,
   ts573Lag,
 };
+
+// ---------------------------------------------------------------------------
+// Decision 0202 (#596 follow-up): LitExpr & BoolOps boolean overloads
+// ---------------------------------------------------------------------------
+
+const d202Agg = trades.groupBy("symbol").agg((r) => ({
+  oneMinusRatio: lit(1, t.Float64).sub(r.fee.sum().div(r.qty.sum())),
+  twoTimesCount: lit(2, t.UInt64).mul(count()),
+  litLtSum: lit(1, t.Float64).lt(r.fee.sum()),
+  aggAndTrue: r.qty.sum().gt(0).and(true),
+  aggOrFalse: r.qty.sum().gt(0).or(false),
+  trueAndAgg: lit(true, t.Bool).and(r.qty.sum().gt(0)),
+}));
+assert<Equal<typeof d202Agg.c.oneMinusRatio, Expr<TFloat, false>>>();
+assert<Equal<typeof d202Agg.c.litLtSum, Expr<TBool, false>>>();
+assert<Equal<typeof d202Agg.c.aggAndTrue, Expr<TBool, false>>>();
+assert<Equal<typeof d202Agg.c.aggOrFalse, Expr<TBool, false>>>();
+assert<Equal<typeof d202Agg.c.trueAndAgg, Expr<TBool, false>>>();
+
+const d202Filter = trades.filter((r) => r.qty.gt(1).and(true).or(false));
+assert<Equal<typeof d202Filter, typeof trades>>();
+
+// Ternary combining a row column and lit() collapses cleanly to Expr<T, N> so .add() works without casts.
+const d202TernaryFlag = Math.random() > 0.5;
+const d202Ternary = trades.assign((r) => {
+  const lhs = d202TernaryFlag ? r.fee.fillNull(0) : lit(0, t.Float64);
+  const rhs = d202TernaryFlag ? r.qty.cast(t.Float64) : lit(0, t.Float64);
+  return { sumPair: lhs.add(rhs) };
+});
+assert<Equal<typeof d202Ternary.c.sumPair, Expr<TFloat, false>>>();
+
+// Mixing a row column with an agg remains a static error, and an agg built from lit().sub(agg) is refused in assign/filter.
+// @ts-expect-error cannot mix row expression with aggregate reduction
+trades.groupBy("symbol").agg((r) => ({ badRowAgg: r.qty.mul(r.qty.sum()) }));
+// @ts-expect-error aggregate produced by lit().sub(agg) is not a row expression
+trades.assign((r) => ({ badAssignAgg: lit(1, t.Float64).sub(r.fee.sum()) }));
+// @ts-expect-error aggregate boolean produced by lit().lt(agg) is not a row filter predicate
+trades.filter((r) => lit(1, t.Float64).lt(r.fee.sum()));
+
+export { d202Agg, d202Filter, d202Ternary };
+
+
+

@@ -2413,8 +2413,10 @@ export interface FloatOps<K extends Kind, N extends boolean> {
 
 export interface BoolOps<K extends Kind, N extends boolean> {
   /** Logical conjunction (`AND`). */
+  and(other: boolean): Val<K, TBool, N>;
   and<K2 extends PeerKind<K>, N2 extends boolean>(other: Typed<K2, TBool | TAny, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
   /** Logical disjunction (`OR`). */
+  or(other: boolean): Val<K, TBool, N>;
   or<K2 extends PeerKind<K>, N2 extends boolean>(other: Typed<K2, TBool | TAny, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
   /** Logical negation (`NOT`). */
   not(): Val<K, TBool, N>;
@@ -3091,6 +3093,59 @@ export type Expr<T extends ValidType = ValidType, N extends boolean = boolean> =
 /** A reduction, or an arithmetic composite of reductions. */
 export type Agg<T extends ValidType = ValidType, N extends boolean = boolean> = Val<"agg", T, N>;
 
+interface LitAggCoreOps<T extends ValidType, N extends boolean> {
+  eq<N2 extends boolean>(other: Typed<"agg", Peer<T>, N2>): Val<"agg", TBool, Or<N, N2>>;
+  eqNullSafe(other: Typed<"agg", Peer<T>, boolean>): Val<"agg", TBool, false>;
+  ne<N2 extends boolean>(other: Typed<"agg", Peer<T>, N2>): Val<"agg", TBool, Or<N, N2>>;
+  fillNull<T2 extends FillNullPeer<T>, N2 extends boolean>(value: Typed<"agg", T2, N2>): Val<"agg", FillNullDType<T, T2>, N2>;
+  nullIf(sentinel: Typed<"agg", Peer<T>, boolean>): Val<"agg", T, true>;
+}
+
+interface LitAggOrderOps<T extends ValidType, N extends boolean> {
+  lt<N2 extends boolean>(other: Typed<"agg", OrderPeer<T>, N2>): Val<"agg", TBool, Or<N, N2>>;
+  le<N2 extends boolean>(other: Typed<"agg", OrderPeer<T>, N2>): Val<"agg", TBool, Or<N, N2>>;
+  gt<N2 extends boolean>(other: Typed<"agg", OrderPeer<T>, N2>): Val<"agg", TBool, Or<N, N2>>;
+  ge<N2 extends boolean>(other: Typed<"agg", OrderPeer<T>, N2>): Val<"agg", TBool, Or<N, N2>>;
+}
+
+interface LitAggNumericOps<T extends NumLike, N extends boolean> {
+  add<T2 extends NumLike, N2 extends boolean>(other: Typed<"agg", T2, N2>): Val<"agg", Arith<"add", T, T2>, Or<N, N2>>;
+  sub<T2 extends NumLike, N2 extends boolean>(other: Typed<"agg", T2, N2>): Val<"agg", Arith<"sub", T, T2>, Or<N, N2>>;
+  rsub<T2 extends NumLike, N2 extends boolean>(lhs: Typed<"agg", T2, N2>): Val<"agg", Arith<"sub", T2, T>, Or<N, N2>>;
+  mul<T2 extends NumLike, N2 extends boolean>(other: Typed<"agg", T2, N2>): Val<"agg", Arith<"mul", T, T2>, Or<N, N2>>;
+  div<T2 extends NumLike, N2 extends boolean>(other: Typed<"agg", T2, N2>): Val<"agg", Quotient<T, T2>, QuotientNull<Quotient<T, T2>, Or<N, N2>>>;
+  rdiv<T2 extends NumLike, N2 extends boolean>(lhs: Typed<"agg", T2, N2>): Val<"agg", Quotient<T2, T>, QuotientNull<Quotient<T2, T>, Or<N, N2>>>;
+  divOrNull<T2 extends NumLike>(den: Typed<"agg", T2, boolean>): Val<"agg", Quotient<T, T2>, true>;
+  divOrZero<T2 extends NumLike>(den: Typed<"agg", T2, boolean>): Val<"agg", Quotient<T, T2>, false>;
+  floordiv(other: Typed<"agg", Divisor<T>, boolean>): Val<"agg", FloorQuotient<T>, true>;
+  mod(other: Typed<"agg", Divisor<T>, boolean>): Val<"agg", Remainder<T>, true>;
+  pow<N2 extends boolean>(exponent: Typed<"agg", NumLike, N2>): Val<"agg", FloatOf<T>, Or<N, N2>>;
+}
+
+interface LitAggBoolOps<N extends boolean> {
+  and<N2 extends boolean>(other: Typed<"agg", TBool | TAny, N2>): Val<"agg", TBool, Or<N, N2>>;
+  or<N2 extends boolean>(other: Typed<"agg", TBool | TAny, N2>): Val<"agg", TBool, Or<N, N2>>;
+}
+
+type LitAggOps<T extends ValidType, N extends boolean> =
+  LitAggCoreOps<T, N> &
+  ([T] extends [TAny]
+    ? LitAggNumericOps<TAny, N> & LitAggOrderOps<TAny, N> & LitAggBoolOps<N>
+    : T extends TFloat | TInt | TDecimal
+      ? LitAggNumericOps<T, N> & LitAggOrderOps<T, N>
+    : T extends TBool
+      ? LitAggBoolOps<N>
+    : T extends TStr | TDate | TTime
+      ? LitAggOrderOps<T, N>
+    : unknown);
+
+/**
+ * A typed literal expression returned by `lit(value, type)` (decision 0202).
+ * Assignable to `Expr<T, N>` (so ternaries like `cond ? r.col : lit(0, t.Float64)` collapse cleanly to `Expr<T, N>`)
+ * while also allowing binary arithmetic, comparison, and boolean operations with aggregate reductions (`Agg`).
+ */
+export type LitExpr<T extends ValidType = ValidType, N extends boolean = boolean> = Expr<T, N> & LitAggOps<T, N>;
+
 // ---- Free-standing constructors ---------------------------------------------
 
 export declare const lawColumns: unique symbol;
@@ -3315,11 +3370,11 @@ export declare function asc<const K extends ColumnRef>(by: K, options?: SortKeyO
 /** Descending sort key for `sortBy` and `orderBy`: `desc("col")`, `desc(r.x, { nulls: "first" })` (§5.2, decision 0080). */
 export declare function desc<const K extends ColumnRef>(by: K, options?: SortKeyOptions): SortKeySpec<K>;
 
-/** A typed literal, for the cases S23 refuses to guess: `lit("1.5", t.Decimal(18, 4))`, or typed NULL: `lit(null, t.Int64)` (decision 0136). */
+/** A typed literal, for the cases S23 refuses to guess: `lit("1.5", t.Decimal(18, 4))`, or typed NULL: `lit(null, t.Int64)` (decisions 0136, 0202). */
 export declare function lit<T extends ValidType, N extends boolean, V extends Lit<T> | null = Lit<T> | null>(
   value: V,
   type: TypeSpec<T, N>,
-): Expr<T, null extends V ? true : N>;
+): LitExpr<T, null extends V ? true : N>;
 
 /**
  * A placeholder bound later with `frame.bind` or by a sealed query's caller.
