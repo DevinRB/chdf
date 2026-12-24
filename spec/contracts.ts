@@ -5763,6 +5763,34 @@ export type RowJs<S extends Schema> = {
   readonly [K in keyof S]: JsOf<S[K]>;
 };
 
+/** Options controlling JSON-friendly row materialization (`toSerializableRows()`, `toNdjson()`). */
+export interface SerializableRowsOptions {
+  /**
+   * How to serialize `bigint` values in JSON (L5):
+   * - `"unsafe"` (default): safe integers (`±(2^53 - 1)`) serialize as JSON numbers; wider integers serialize as exact decimal strings.
+   * - `"always"`: all `bigint` values serialize as exact decimal strings.
+   */
+  readonly bigintAsString?: "unsafe" | "always";
+}
+
+/** Options controlling lossless JSON array serialization (`toJson()`). */
+export interface JsonWriteOptions extends SerializableRowsOptions {
+  /** Pretty-print JSON with `2` spaces (`true`) or a custom indent width (default `false`). */
+  readonly pretty?: boolean | number;
+}
+
+/** Options controlling RFC-4180 CSV / TSV serialization (`toCsv()`, `toTsv()`). */
+export interface DelimitedWriteOptions {
+  /** Field delimiter character (default `","` for `toCsv`, `"\t"` for `toTsv`). */
+  readonly delimiter?: string;
+  /** Emit header row first (default `true`). */
+  readonly header?: boolean;
+  /** Text emitted for `null` cells (default `""`). */
+  readonly nullText?: string;
+  /** Row line ending (default `"\n"`). */
+  readonly lineEnding?: "\n" | "\r\n";
+}
+
 /**
  * Any columnar result, whatever its static schema. `Table<S>` is invariant in `S`;
  * schema-erased terminals on `AnyFrame` return this instead (decisions/0091).
@@ -5787,6 +5815,10 @@ export interface AnyTable {
   toLocal(options?: LocalFrameOptions): LocalFrame<any>;
   toObjects(): Record<string, unknown>[];
   toArrays(): unknown[][];
+  toSerializableRows(options?: SerializableRowsOptions): Record<string, unknown>[];
+  toJson(options?: JsonWriteOptions): string;
+  toCsv(options?: DelimitedWriteOptions): string;
+  toNdjson(options?: SerializableRowsOptions): string;
   toMarkdown(options?: { readonly maxRows?: number }): string;
   toString(options?: { readonly maxRows?: number; readonly maxColWidth?: number }): string;
   toArrow(): Uint8Array;
@@ -5802,6 +5834,7 @@ export interface Table<S extends Schema = DynamicSchema> {
   readonly columns: readonly ResultColumn[];
   readonly meta: ResultMeta;
   col<K extends keyof S & string>(name: K): Column<S[K]>;
+  /** Iterate over rows as plain `{}` objects (`Object.prototype`, own data properties; decision 0212). */
   rows(): IterableIterator<RowJs<S>>;
   [Symbol.iterator](): IterableIterator<RowJs<S>>;
   /** Return the row at `index` (supports negative indices like `Array.prototype.at`), or `undefined` if out of bounds (decision 0186). */
@@ -5820,10 +5853,18 @@ export interface Table<S extends Schema = DynamicSchema> {
   filter(fn: (row: RowJs<S>, index: number) => boolean): RowJs<S>[];
   /** Wrap this table in a synchronous in-memory `LocalFrame<S>` (throws `E-CAPABILITY` in compiler-free `chdf/sealed`, decision 0186). */
   toLocal<R extends Schema = S>(this: Table<R>, options?: LocalFrameOptions): LocalFrame<R>;
-  /** Plain `{}` row objects suitable for charting/table libraries (`hasOwnProperty` works). */
+  /** Plain `{}` row objects suitable for charting/table libraries (`hasOwnProperty` works; decision 0212). */
   toObjects(): RowJs<S>[];
   /** Row-major array-of-arrays in `columns` order. */
   toArrays(): unknown[][];
+  /** Plain JSON-safe row objects (`bigint`, `DecimalValue`, `InstantValue`, `DateValue`, `Map` normalized) suitable for `JSON.stringify()` or `Response.json()` (L5, L10, decision 0212). */
+  toSerializableRows(options?: SerializableRowsOptions): Record<string, unknown>[];
+  /** Serialize to a lossless JSON array string (L5, L10, decision 0212). */
+  toJson(options?: JsonWriteOptions): string;
+  /** Serialize to RFC-4180 CSV text without float precision loss (L5, L10, decision 0212). */
+  toCsv(options?: DelimitedWriteOptions): string;
+  /** Serialize to lossless newline-delimited JSON (NDJSON / JSONEachRow) (L5, L10, decision 0212). */
+  toNdjson(options?: SerializableRowsOptions): string;
   /** GitHub-Flavored Markdown table formatting (L10). */
   toMarkdown(options?: { readonly maxRows?: number }): string;
   toString(options?: { readonly maxRows?: number; readonly maxColWidth?: number }): string;

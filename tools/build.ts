@@ -982,20 +982,32 @@ export declare function snapshotFromSource(
     `import type {
   AnyTable,
   ColType,
+  DelimitedWriteOptions,
   DynamicSchema,
   JsonSchema,
   JsonSchemaInput,
   JsonSchemaObject,
   JsonSchemaOptions,
+  JsonWriteOptions,
   QueryJsonSchema,
   Schema,
   SchemaOfSpec,
   SchemaSpec,
+  SerializableRowsOptions,
   TAny,
   Table,
 } from "./contracts.js";
 
-export type { JsonSchema, JsonSchemaInput, JsonSchemaObject, JsonSchemaOptions, QueryJsonSchema };
+export type {
+  DelimitedWriteOptions,
+  JsonSchema,
+  JsonSchemaInput,
+  JsonSchemaObject,
+  JsonSchemaOptions,
+  JsonWriteOptions,
+  QueryJsonSchema,
+  SerializableRowsOptions,
+};
 
 export interface DelimitedReadOptions<Spec extends SchemaSpec | undefined = undefined> {
   readonly delimiter?: string;
@@ -1008,18 +1020,6 @@ export interface DelimitedReadOptions<Spec extends SchemaSpec | undefined = unde
 
 export interface RowsReadOptions<Spec extends SchemaSpec | undefined = undefined> {
   readonly columns?: Spec;
-}
-
-export interface DelimitedWriteOptions {
-  readonly delimiter?: string;
-  readonly header?: boolean;
-  readonly nullText?: string;
-  readonly lineEnding?: "\\n" | "\\r\\n";
-}
-
-export interface JsonWriteOptions {
-  readonly pretty?: boolean | number;
-  readonly bigintAsString?: "unsafe" | "always";
 }
 
 export declare function fromArrow<S extends Schema = DynamicSchema>(bytes: Uint8Array | ArrayBuffer): Table<S>;
@@ -1081,18 +1081,16 @@ export declare function fromNdjson<S extends Schema = DynamicSchema>(
   options?: RowsReadOptions<undefined>,
 ): Table<S>;
 
-export type SerializableRowsOptions = Omit<JsonWriteOptions, "pretty">;
-
 export interface TableMarkdownOptions {
   readonly maxRows?: number;
 }
 
-export declare function toCsv(table: Table<Schema>, options?: DelimitedWriteOptions): string;
-export declare function toTsv(table: Table<Schema>, options?: DelimitedWriteOptions): string;
+export declare function toCsv(table: AnyTable, options?: DelimitedWriteOptions): string;
+export declare function toTsv(table: AnyTable, options?: DelimitedWriteOptions): string;
 export declare function toSerializableRows(table: AnyTable, options?: SerializableRowsOptions): Record<string, unknown>[];
 export declare function toMarkdown(table: AnyTable, options?: TableMarkdownOptions): string;
 export declare function toJson(table: AnyTable, options?: JsonWriteOptions): string;
-export declare function toNdjson(table: Table<Schema>, options?: Omit<JsonWriteOptions, "pretty">): string;
+export declare function toNdjson(table: AnyTable, options?: SerializableRowsOptions): string;
 
 /** Derive deterministic, deeply frozen JSON Schemas for a query's parameters and result rows (L5, L10). */
 export declare function toJsonSchema(input: JsonSchemaInput, options?: JsonSchemaOptions): QueryJsonSchema;
@@ -1111,6 +1109,7 @@ const SEALED_FORBIDDEN_COMPILER = [
   "src/source.ts",
   "src/model.ts",
   "src/local.ts",
+  "src/io.ts",
 ] as const;
 
 export async function buildDist(): Promise<{
@@ -1813,6 +1812,15 @@ try {
   const csvTable = io.fromCsv("sym,px\\nSPY,500\\nQQQ,400\\n");
   const localOut = chdf.toLocal(csvTable).filter((r) => r.px.gt(450)).collect();
   if (localOut.numRows !== 1) throw new Error("Expected 1 filtered row in edge toLocal()");
+  if (Object.getPrototypeOf([...localOut.rows()][0]) !== Object.prototype) {
+    throw new Error("Expected Table.rows() to yield plain Object.prototype rows in edge smoke test");
+  }
+  if (localOut.toJson() !== '[{"sym":"SPY","px":500}]' || localOut.toCsv() !== "sym,px\\nSPY,500" || localOut.toNdjson() !== '{"sym":"SPY","px":500}') {
+    throw new Error("Unexpected Table serialization output in edge smoke test");
+  }
+  if (JSON.stringify(localOut.toSerializableRows()) !== '[{"sym":"SPY","px":500}]') {
+    throw new Error("Unexpected Table.toSerializableRows() output in edge smoke test");
+  }
 
   const arrowBytes = arrow.encodeArrowStream(localOut);
   const decoded = arrow.decodeArrowStream(arrowBytes, localOut.meta);

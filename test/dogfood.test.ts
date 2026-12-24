@@ -58,6 +58,12 @@ test("D1 [fixture]: embedded ClickHouse implements Transport and every answering
     assert.equal(table.numRows, 2);
     assert.equal(table.meta.complete, true);
     assert.equal(table.meta.ledger.laws.every((l) => !l.pending), true, "runtime checks ran and resolved pending laws");
+    assert.equal(Object.getPrototypeOf([...table.rows()][0]), Object.prototype);
+    assert.deepEqual([...table.rows()], table.toObjects());
+    assert.equal(table.toSerializableRows().length, 2);
+    assert.equal((JSON.parse(table.toJson()) as unknown[]).length, 2);
+    assert.equal(table.toNdjson().split("\n").length, 2);
+    assert.ok(table.toCsv().startsWith("pull,number,status\n"));
     const arrowBytes = await conn.attach(validated as never).toArrow();
     assert.ok(arrowBytes.byteLength > 0);
   } finally {

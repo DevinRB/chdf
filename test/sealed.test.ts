@@ -68,7 +68,7 @@ test("§3.2, L10 [fixture]: chdf/sealed carries zero compiler and Arrow bytes, c
     write: false,
   });
   const sealedInputs = Object.keys(sealedRes.metafile.outputs[Object.keys(sealedRes.metafile.outputs)[0]!]!.inputs);
-  for (const forbidden of ["src/sql.ts", "src/expr.ts", "src/bind.ts", "src/frame.ts", "src/load.ts", "src/catalog.ts", "src/roles.ts", "src/evidence.ts", "src/formula.ts", "src/rewrite.ts", "src/connect.ts", "src/transport.ts", "src/seal.ts", "src/cli.ts", "src/arrow.ts", "src/model.ts", "src/source.ts", "src/local.ts"]) {
+  for (const forbidden of ["src/sql.ts", "src/expr.ts", "src/bind.ts", "src/frame.ts", "src/load.ts", "src/catalog.ts", "src/roles.ts", "src/evidence.ts", "src/formula.ts", "src/rewrite.ts", "src/connect.ts", "src/transport.ts", "src/seal.ts", "src/cli.ts", "src/arrow.ts", "src/model.ts", "src/source.ts", "src/local.ts", "src/io.ts"]) {
     assert.ok(!sealedInputs.includes(forbidden), `chdf/sealed must not import ${forbidden}`);
   }
   assert.equal(sealedInputs.some((p) => p.includes("flechette") || p.includes("wk-geojson")), false, `chdf/sealed must not bundle Arrow/Flechette: ${sealedInputs.join(", ")}`);
@@ -5147,6 +5147,56 @@ test("L8, L11 [fixture]: live ClickHouse end-to-end verification of signed endpo
     await execHttp(`DROP DATABASE IF EXISTS ${testDb}`).catch(() => undefined);
   }
 });
+
+test("L5, L10 [fixture]: chdf/sealed decoded Table supports toSerializableRows, toJson, toCsv, toNdjson, and plain Object.prototype rows() (#621, decision 0212)", async () => {
+  const q = issues
+    .filter({ state: "open" })
+    .groupBy("kind")
+    .agg(() => ({ n: count() }))
+    .sortBy("kind");
+  const sealed = seal({ open_by_kind: q }, { target: "endpoints" });
+  const payload = encodeArrowStream(
+    fromRows(
+      [
+        { kind: "bug", n: 3n },
+        { kind: "package", n: 9_007_199_254_740_993n },
+      ],
+      { columns: { kind: t.String, n: t.UInt64 } },
+    ),
+  );
+  const handler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    fetch: (async () =>
+      new Response(Buffer.from(payload), {
+        status: 200,
+        headers: { "content-type": "application/vnd.apache.arrow.stream", "x-clickhouse-format": "ArrowStream" },
+      })) as typeof globalThis.fetch,
+  });
+  const client = createSealedClient(sealed.manifest, {
+    url: "https://gw.example",
+    fetch: (async (input, init) => handler(new Request(input, init))) as typeof globalThis.fetch,
+  });
+
+  const tbl = await client.run("open_by_kind");
+  assert.equal(tbl.numRows, 2);
+  const iterRows = [...tbl.rows()];
+  assert.equal(Object.getPrototypeOf(iterRows[0]), Object.prototype);
+  assert.deepEqual(iterRows, tbl.toObjects());
+
+  // count() returns bigint -> toObjects() cannot JSON.stringify, while Table serialization methods succeed without importing chdf/io
+  assert.equal(typeof tbl.first()!["n"], "bigint");
+  assert.throws(() => JSON.stringify(tbl.toObjects()), TypeError);
+  const serRows = tbl.toSerializableRows();
+  assert.deepEqual(serRows, [
+    { kind: "bug", n: 3 },
+    { kind: "package", n: "9007199254740993" },
+  ]);
+  assert.equal(tbl.toJson(), '[{"kind":"bug","n":3},{"kind":"package","n":"9007199254740993"}]');
+  assert.equal(tbl.toJson({ bigintAsString: "always" }), '[{"kind":"bug","n":"3"},{"kind":"package","n":"9007199254740993"}]');
+  assert.equal(tbl.toCsv(), "kind,n\nbug,3\npackage,9007199254740993");
+  assert.equal(tbl.toNdjson(), '{"kind":"bug","n":3}\n{"kind":"package","n":"9007199254740993"}');
+});
+
 
 
 

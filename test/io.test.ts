@@ -1397,5 +1397,42 @@ test("L2, L5, L10, L11 [fixture]: SemanticModel.toJsonSchema() honors maxHops, r
   }
 });
 
+test("L5, L10 [fixture]: Table.toSerializableRows, toJson, toCsv, toNdjson match standalone io writers across Table, AnyTable, empty tables, and __proto__ (#621, decision 0212)", () => {
+  const typed = fromRows(
+    [
+      { id: 1n, big: 9_007_199_254_740_993n, note: "a,b", ["__proto__"]: "p0" },
+      { id: 2n, big: -42n, note: null, ["__proto__"]: "p1" },
+    ],
+    { columns: { id: t.Int64, big: t.Int64, note: t.Nullable(t.String), ["__proto__"]: t.String } },
+  );
+  const anyTbl: import("../spec/contracts.ts").AnyTable = typed;
+
+  assert.deepEqual(typed.toSerializableRows(), toSerializableRows(typed));
+  assert.deepEqual(typed.toSerializableRows({ bigintAsString: "always" }), toSerializableRows(typed, { bigintAsString: "always" }));
+  assert.equal(typed.toJson(), toJson(typed));
+  assert.equal(typed.toJson({ pretty: true, bigintAsString: "always" }), toJson(typed, { pretty: true, bigintAsString: "always" }));
+  assert.equal(typed.toCsv(), toCsv(typed));
+  assert.equal(typed.toCsv({ delimiter: ";", header: false, nullText: "NULL", lineEnding: "\r\n" }), toCsv(typed, { delimiter: ";", header: false, nullText: "NULL", lineEnding: "\r\n" }));
+  assert.equal(typed.toNdjson(), toNdjson(typed));
+  assert.equal(typed.toNdjson({ bigintAsString: "always" }), toNdjson(typed, { bigintAsString: "always" }));
+
+  // AnyTable methods match identically
+  assert.deepEqual(anyTbl.toSerializableRows(), toSerializableRows(anyTbl));
+  assert.equal(anyTbl.toJson({ pretty: 2 }), toJson(anyTbl, { pretty: 2 }));
+  assert.equal(anyTbl.toCsv(), toCsv(anyTbl));
+  assert.equal(anyTbl.toNdjson(), toNdjson(anyTbl));
+
+  // Unified plain-object prototype on rows() matches toObjects()
+  assert.deepEqual([...typed.rows()], typed.toObjects());
+  assert.equal(Object.getPrototypeOf([...typed.rows()][0]), Object.prototype);
+
+  // Empty tables
+  const empty = fromRows([], { columns: { id: t.Int64, name: t.String } });
+  assert.deepEqual(empty.toSerializableRows(), []);
+  assert.equal(empty.toJson(), "[]");
+  assert.equal(empty.toNdjson(), "");
+  assert.equal(empty.toCsv(), "id,name");
+  assert.equal(empty.toCsv({ header: false }), "");
+});
 
 
