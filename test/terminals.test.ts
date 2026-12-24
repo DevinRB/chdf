@@ -618,6 +618,70 @@ test("W4 §8.3, §8.4: runtime law checks and join({ validate: true }) throw E-L
   assert.deepEqual(paramTbl.meta.ledger.laws, [{ law: { kind: "unique", keys: ["id"] }, verdict: "checked" }]);
 });
 
+test("S7 [fixture]: (decision 0200, #601, §8.3, §8.4) failed runtime checks never suggest { check: true } / { assume: true } and join validate: true names the join, keys, and side", async () => {
+  const { transport } = createChdbTransport("row_binary");
+  const conn = buildConnection(emptySnapshot(), defaultCapabilities({ codec: "row_binary" }), transport);
+  const trackedEvents: unknown[] = [];
+  const trackedConn = buildConnection(emptySnapshot(), defaultCapabilities({ codec: "row_binary" }), transport, {
+    onEvent: (ev) => { trackedEvents.push(ev); },
+  });
+
+  const assertNoCheckOrAssume = (err: unknown, label: string): ChdfError => {
+    assert.ok(err instanceof ChdfError, label);
+    assert.equal(err.code, "E-LAW", label);
+    assert.doesNotMatch(err.message, /\{\s*check:\s*true\s*\}/, label);
+    assert.doesNotMatch(err.message, /\{\s*assume:\s*true\s*\}/, label);
+    assert.doesNotMatch(err.suggestion, /\{\s*check:\s*true\s*\}/, label);
+    assert.doesNotMatch(err.suggestion, /\{\s*assume:\s*true\s*\}/, label);
+    return err;
+  };
+
+  // All 5 law kinds via expect(..., { check: true }) on a connection (untracked and tracked runChecks paths).
+  const cases: readonly [string, () => Promise<unknown>, RegExp][] = [
+    ["unique", () => conn.attach(itemsRef.expect(law.unique("grp"), { check: true })).collect(), /unique\("grp"\)/],
+    ["notNull", () => conn.attach(itemsRef.expect(law.notNull("note"), { check: true })).collect(), /notNull\("note"\)/],
+    ["between", () => conn.attach(itemsRef.expect(law.between("val", 1, 20), { check: true })).collect(), /between\("val"/],
+    ["in", () => conn.attach(itemsRef.expect(law.in("grp", ["a", "b"]), { check: true })).collect(), /in\("grp"/],
+    ["matches", () => conn.attach(itemsRef.expect(law.matches("grp", "^a$"), { check: true })).collect(), /matches\("grp"/],
+    ["unique (tracked)", () => trackedConn.attach(itemsRef.expect(law.unique("grp"), { check: true })).collect(), /unique\("grp"\)/],
+  ];
+  for (const [label, run, lawRe] of cases) {
+    let caught: unknown;
+    try { await run(); } catch (err) { caught = err; }
+    const err = assertNoCheckOrAssume(caught, label);
+    assert.match(err.message, /Runtime check failed: data violates /, label);
+    assert.match(err.message, lawRe, label);
+    assert.equal(err.suggestion, "Correct or filter the rows that violate the law, or remove the claim if it does not hold on this data.", label);
+  }
+  assert.ok(trackedEvents.length > 0, "expected tracked check event");
+
+  // Join validate: true names the join, keys, and offending side for both left and right failures.
+  const leftDup = conn.attach(itemsRef.select((r) => ({ k: r.grp, val: r.val })));
+  const rightUniq = conn.attach(dimUniqueRef);
+  const rightDup = conn.attach(dimDupRef);
+  const joinCases: readonly [string, () => Promise<unknown>, "left" | "right"][] = [
+    ["false m:1 (right)", () => leftDup.join(rightDup, { on: "k", expect: "m:1", validate: true }).collect(), "right"],
+    ["false-right 1:1", () => conn.attach(rightUniq).join(rightDup, { on: "k", expect: "1:1", validate: true }).collect(), "right"],
+    ["false 1:m (left)", () => leftDup.join(rightUniq, { on: "k", expect: "1:m", validate: true }).collect(), "left"],
+    ["false-left 1:1", () => leftDup.join(rightUniq, { on: "k", expect: "1:1", validate: true }).collect(), "left"],
+    ["false m:1 (tracked)", () => trackedConn.attach(itemsRef.select((r) => ({ k: r.grp, val: r.val }))).join(trackedConn.attach(dimDupRef), { on: "k", expect: "m:1", validate: true }).collect(), "right"],
+  ];
+  for (const [label, run, side] of joinCases) {
+    let caught: unknown;
+    try { await run(); } catch (err) { caught = err; }
+    const err = assertNoCheckOrAssume(caught, label);
+    assert.match(err.message, new RegExp(`the ${side} side of the join on "k" has duplicate keys \\(violates unique\\("k"\\)\\)\\.`), label);
+    assert.equal(err.suggestion, "Deduplicate or filter the violating side before joining, or relax the join expect/validate claim.", label);
+  }
+
+  // Compile-time unproved expect(law.unique(...)) keeps the standard suggestion mentioning { check: true } and { assume: true }.
+  let unproved: unknown;
+  try { conn.attach(itemsRef.expect(law.unique("grp"))).sql(); } catch (err) { unproved = err; }
+  assert.ok(unproved instanceof ChdfError && unproved.code === "E-LAW");
+  assert.match(unproved.suggestion, /\{\s*check:\s*true\s*\}/);
+  assert.match(unproved.suggestion, /\{\s*assume:\s*true\s*\}/);
+});
+
 // ---- 4. Every computable fixture through chdf's own transport ---------------
 
 test("W4: every computable fixture runs through chdf's own transport (RowBinary and ArrowStream) and matches pinned rows", async () => {

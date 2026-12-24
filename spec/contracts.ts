@@ -5327,8 +5327,8 @@ export interface CompiledQuery {
   readonly asOf?: string;
   /** Relative times left unresolved because no `now` was given, each with the type to bind it as. */
   readonly relative: readonly { readonly name: ParamName; readonly type: TypeText; readonly back: FixedDuration }[];
-  /** Run-time checks for laws that could not be proved, each a query of its own. */
-  readonly checks: readonly { readonly law: Law; readonly sql: string; readonly params: readonly BoundParam[] }[];
+  /** Run-time checks for laws that could not be proved, each a query of its own; `join` is set for `join({ validate: true })` checks. */
+  readonly checks: readonly { readonly law: Law; readonly sql: string; readonly params: readonly BoundParam[]; readonly join?: { readonly side: "left" | "right"; readonly keys: readonly string[] } }[];
   readonly ledger: Ledger;
 }
 

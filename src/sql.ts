@@ -67,6 +67,7 @@ export interface PendingCheckSpec {
   readonly laws: readonly Law[];
   readonly ignoreNullKeys?: boolean;
   readonly cols?: readonly Col[];
+  readonly join?: { readonly side: "left" | "right"; readonly keys: readonly string[] };
 }
 
 /** One compiled runtime check query (`sql().checks`). */
@@ -74,6 +75,7 @@ export interface CompiledCheck {
   readonly law: Law;
   readonly sql: string;
   readonly params: readonly BoundParam[];
+  readonly join?: { readonly side: "left" | "right"; readonly keys: readonly string[] };
 }
 
 /** What pass 1 makes of a plan, its tables and its bindings (spec §10): everything the passes after it need, and no SQL. */

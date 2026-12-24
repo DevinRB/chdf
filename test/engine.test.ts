@@ -10334,8 +10334,14 @@ test("S7 [fixture]: (decision 0194, #594) join validate: true enforces uniquenes
       const ord = tables["ord"]!;
       const ordMapped = tables["ord_mapped"]!;
 
-      const expectELaw = async (run: () => Promise<unknown>, label: string): Promise<void> => {
-        await assert.rejects(run, (err: unknown) => err instanceof ChdfError && err.code === "E-LAW", label);
+      const expectELaw = async (run: () => Promise<unknown>, label: string, side: "left" | "right", key: string): Promise<void> => {
+        await assert.rejects(run, (err: unknown) => {
+          if (!(err instanceof ChdfError) || err.code !== "E-LAW") return false;
+          assert.match(err.message, new RegExp(`the ${side} side of the join on ${JSON.stringify(key)} has duplicate keys`), label);
+          assert.doesNotMatch(err.message, /\{\s*(check|assume):\s*true\s*\}/, label);
+          assert.doesNotMatch(err.suggestion, /\{\s*(check|assume):\s*true\s*\}/, label);
+          return true;
+        }, label);
       };
 
       // 1:1 true: runs and preserves credit = 150 with empty ledger.
@@ -10348,11 +10354,15 @@ test("S7 [fixture]: (decision 0194, #594) join validate: true enforces uniquenes
       await expectELaw(
         () => ord.join(customers, { on: "cid", expect: "1:1", validate: true }).agg((r: any) => ({ s: r.credit.sum() })).collect(),
         "1:1 false on left",
+        "left",
+        "cid",
       );
       // 1:1 false on right (ord has duplicate cid=1): refused with E-LAW.
       await expectELaw(
         () => customers.join(ord, { on: "cid", expect: "1:1", validate: true }).collect(),
         "1:1 false on right",
+        "right",
+        "cid",
       );
 
       // 1:m true (customers unique, ord has duplicate cid=1): returns 3 rows, emits A-FANOUT, drops left additive role.
@@ -10367,6 +10377,8 @@ test("S7 [fixture]: (decision 0194, #594) join validate: true enforces uniquenes
       await expectELaw(
         () => ord.join(customers, { on: "cid", expect: "1:m", validate: true }).collect(),
         "1:m false on left",
+        "left",
+        "cid",
       );
 
       // m:1 true and false: unchanged (checks right).
@@ -10375,6 +10387,8 @@ test("S7 [fixture]: (decision 0194, #594) join validate: true enforces uniquenes
       await expectELaw(
         () => customers.join(ord, { on: "cid", expect: "m:1", validate: true }).collect(),
         "m:1 false on right",
+        "right",
+        "cid",
       );
 
       // m:m: unchanged (checks right).
@@ -10383,6 +10397,8 @@ test("S7 [fixture]: (decision 0194, #594) join validate: true enforces uniquenes
       await expectELaw(
         () => customers.join(ord, { on: "cid", expect: "m:m", validate: true }).collect(),
         "m:m false on right",
+        "right",
+        "cid",
       );
 
       // Mapped join keys: 1:m true succeeds; 1:1 false on right fails with E-LAW; 1:m false on left fails with E-LAW.
@@ -10391,10 +10407,26 @@ test("S7 [fixture]: (decision 0194, #594) join validate: true enforces uniquenes
       await expectELaw(
         () => customers.join(ordMapped, { on: { cid: "cust_id" }, expect: "1:1", validate: true }).collect(),
         "mapped 1:1 false on right",
+        "right",
+        "cid",
       );
       await expectELaw(
         () => ordMapped.join(customers, { on: { cust_id: "cid" }, expect: "1:m", validate: true }).collect(),
         "mapped 1:m false on left",
+        "left",
+        "cust_id",
+      );
+
+      // Direct expect(..., { check: true }) failure on ClickHouse omits { check: true } / { assume: true }.
+      await assert.rejects(
+        () => ord.expect(law.unique("cid"), { check: true }).collect(),
+        (err: unknown) => {
+          if (!(err instanceof ChdfError) || err.code !== "E-LAW") return false;
+          assert.match(err.message, /Runtime check failed: data violates unique\("cid"\)\./);
+          assert.doesNotMatch(err.message, /\{\s*(check|assume):\s*true\s*\}/);
+          assert.doesNotMatch(err.suggestion, /\{\s*(check|assume):\s*true\s*\}/);
+          return true;
+        },
       );
     } finally {
       await conn.disconnect();

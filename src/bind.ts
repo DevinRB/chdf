@@ -1720,6 +1720,7 @@ class Binder {
             source: node.left,
             laws: [{ kind: "unique", keys: node.on.map((k) => ident(k)) }],
             ignoreNullKeys: !node.nullsEqual,
+            join: Object.freeze({ side: "left", keys: Object.freeze([...node.on]) }),
           });
         }
         if (validatesRight) {
@@ -1727,6 +1728,7 @@ class Binder {
             source: node.right,
             laws: [{ kind: "unique", keys: node.on.map((k) => ident(k)) }],
             ignoreNullKeys: !node.nullsEqual,
+            join: Object.freeze({ side: "right", keys: Object.freeze([...node.on]) }),
           });
         }
         return joined;
@@ -3268,7 +3270,7 @@ function compileChecks(
           ? ` WHERE ${keyRefs.map((r) => `(${r} IS NOT NULL)`).join(" AND ")}`
           : "";
         const sql = `SELECT toUInt64(count()) AS _chdf_bad FROM (SELECT 1 FROM (${sub.sql}) AS _chdf_chk${notNullWhere} GROUP BY ${keyRefs.join(", ")} HAVING count() > 1 LIMIT 1) AS _chdf_dup`;
-        checks.push(Object.freeze({ law, sql, params: sub.params }));
+        checks.push(Object.freeze({ law, sql, params: sub.params, ...(spec.join ? { join: spec.join } : {}) }));
       } else if (law.kind === "notNull") {
         const pred = law.columns.map((c) => `(_chdf_chk.${quote(c)} IS NULL)`).join(" OR ");
         const sql = `SELECT toUInt64(count()) AS _chdf_bad FROM (SELECT 1 FROM (${sub.sql}) AS _chdf_chk WHERE ${pred} LIMIT 1) AS _chdf_nul`;
