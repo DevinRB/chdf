@@ -430,23 +430,23 @@
       "example": "await frame.explain({ indexes: true })"
     },
     "values": {
-      "summary": "Fetch bounded distinct values (with optional counts and search) plus completeness metadata.",
+      "summary": "Fetch bounded distinct values (default `limit: 100`, `counts: true`, optional search) plus completeness metadata.",
       "example": "await frame.values(\"town\", { limit: 10 })"
     },
     "describe": {
-      "summary": "Profile columns in one bounded scan (null counts, distinct counts, min, max, and top values).",
+      "summary": "Profile columns in one bounded scan (null counts, distinct counts, min, max, and `top` values, default `5`).",
       "example": "await frame.describe({ columns: [\"price\", \"type\"], top: 3 })"
     },
     "collect": {
-      "summary": "Execute the query against ClickHouse and materialize rows into an exact columnar `Table` (iterate objects via `[...tbl.rows()]`).",
+      "summary": "Execute the query against ClickHouse and materialize rows into an exact columnar `Table` (`[...tbl.rows()]`, `tbl.toSerializableRows()`, `tbl.toJson()`, `tbl.toCsv()`, `tbl.toNdjson()`).",
       "example": "const tbl = await frame.collect(); console.table([...tbl.rows()])"
     },
     "head": {
-      "summary": "Fetch the first `n` rows (default 5) with a truncation probe so `meta.complete` stays truthful.",
+      "summary": "Fetch the first `n` rows (default 10) with a truncation probe so `meta.complete` stays truthful.",
       "example": "await frame.head(10)"
     },
     "show": {
-      "summary": "Fetch up to `n` rows, print an aligned ASCII table to the console, and return the `Table`.",
+      "summary": "Fetch up to `n` rows (default 10 on `Frame`, 20 on `LocalFrame`), print an aligned ASCII table to the console, and return the `Table`.",
       "example": "await frame.show(10)"
     },
     "one": {
@@ -458,7 +458,7 @@
       "example": "await frame.filter((r) => r.id.eq(42)).maybeOne()"
     },
     "scalar": {
-      "summary": "Execute a single-row, single-column query and return its typed scalar value directly.",
+      "summary": "Execute a single-column query and return its first typed scalar value (or `null` when empty; `{ strict: true }` throws `E-LAW` unless exactly 1 row).",
       "example": "await frame.agg(() => ({ n: count() })).scalar()"
     },
     "exists": {
@@ -1294,14 +1294,14 @@
       "example": "fromRequest(housing, { from: \"default.uk_price_paid\", by: [\"type\"], measures: [\"sales\"] }, policy)"
     },
     "semanticOverlay": {
-      "summary": "Export TypeScript semantic model definitions as a portable `core-chdf-overlay/v1` JSON payload for `chdf pull --overlay`.",
+      "summary": "Export TypeScript semantic model definitions as a `TableSemanticsOverlay[]` array, accepted directly by `chdf pull --overlay` (or wrapped in a `core-chdf-overlay/v1` envelope).",
       "signature": "semanticOverlay(source, overlay)",
       "example": "semanticOverlay(conn, overlay)"
     },
     "toLocal": {
-      "summary": "Wrap a materialized `Table` for zero-network client-side execution: `.c`/`.col()`, `filter`, `qualify`, `select` (names, alias/callback records, mixed, computed), `selectMatching`, `drop`, `dropMatching`, `rename`, `renameWith`, `assign`, `assignEach`, `fillNull`, `dropNull`, `cast`, `explode`, `unpivot`, `sample`, `distinct`, `distinctValues`, `valueCounts`, `countBy`, `nanToNull`, `sortBy`, `limit`, `limitBy`, `topN`, `dedup`, `last`, `head`, `show`, `one`, `maybeOne`, `scalar`, `toArrow`, `union`, `unionByName`, `latestBy`, `ledger`, `expect` (`unique`/`notNull`/`between`/`in`/`matches`), `agg`/`groupBy` (variadic/mixed/computed/`dropNull`)`.agg()`/`.count()`/`.withTotals()`/`.withRollup()`/`.withCube()`, `withTotals`, `pivot`, `resample`, `ewm`, `quantiles`, `topK`, `windowFunnel`, windows (`over`, `shift`, `cum`, `roll`), all `101` core built-ins, `Map.at`, `relativeTime` (via explicit `{ now }`), `join`/`leftJoin`/`semiJoin`/`antiJoin` (`inner`/`left`/`full`/`semi`/`anti`, `where`), and `asofJoin`.",
-      "signature": "toLocal(table, { now? })",
-      "example": "toLocal(tbl).filter((r) => r.price.gt(500000)).show(5)"
+      "summary": "Wrap a materialized `Table` for pure synchronous (`L10`) in-memory execution with `Frame` parity: `.c`/`.col()`, `filter`, `qualify`, `select`/`selectMatching`, `drop`/`dropMatching`, `rename`/`renameWith`, `assign`/`assignEach`, `fillNull`, `dropNull`, `cast`, `explode`, `unpivot`, `sample`, `distinct`, `distinctValues`, `valueCounts`, `countBy`, `nanToNull`, `sortBy`, `limit`/`limitBy`/`topN`, `dedup`, `last`, `union`/`unionByName`, `latestBy`, `withRoles`, `roles`, `bind` (`param()`/`param.optional()`), `expect` (including `law.causal`), `ledger`, `advise`, `checkCausal`, `info`, `values`, `describe`, `head`/`show`/`one`/`maybeOne`/`scalar`/`exists`/`count`/`toArrow`, `agg`/`groupBy` (`.agg()`/`.count()`/`.withTotals()`/`.withRollup()`/`.withCube()`), `pivot`, `resample`, `ewm`, `quantiles`, `topK`, `windowFunnel`, windows (`over`/`shift`/`cum`/`roll`), all `101` core built-ins, `relativeTime` (via `{ now }`), `join`/`leftJoin`/`fullJoin`/`crossJoin`/`semiJoin`/`antiJoin` (`expect`/`validate`/`where`), and `asofJoin`.",
+      "signature": "toLocal(table, { now? }?)",
+      "example": "toLocal(tbl).withRoles({ eventTime: \"ts\" }).filter((r) => r.price.gt(500000)).show(5)"
     },
     "toSource": {
       "summary": "Format a chdf Plan as canonical readable TypeScript chain source code.",
@@ -1314,17 +1314,17 @@
       "example": "parseSource(src, { mode: \"safe\" })"
     },
     "seal": {
-      "summary": "Freeze named frames into a v1.0 SHA-256 manifest, server artifact (`handlers`/`endpoints`/`views`/`direct`/`mv`), and optional detached HMAC signature (`chdf/seal`).",
-      "signature": "seal(queries, { target, snapshot?, parameterOptions?, mvDatabase?, signKey?, signKeyId? })",
-      "example": "seal({ topSales: frame }, { target: \"handlers\", signKey: secret, signKeyId: \"prod-1\" })"
+      "summary": "Freeze named frames into a v1.0/v1.1 (`sealVersion: \"1.1\"` with approximate columns) SHA-256 manifest, single or multi-target (`targets` -> `outputs`) server artifact(s) (`handlers`/`endpoints`/`views`/`direct`/`mv`), and optional detached HMAC-SHA256 `signature` (`manifest.sig`) plus `endpointsSignature` (`endpoints.sig` for `endpoints`; use `signManifestAsync` or `chdf seal --sign-ed25519-env` for Ed25519) (`@chdf/chdf/seal`).",
+      "signature": "seal(queries, { target | targets, snapshot?, catalog?, parameterOptions?, format?, mvDatabase?, stripGovernance?, requireCausal?, noAssumptions?, failOnAdvisory?, signKey?, signKeyId? })",
+      "example": "seal({ topSales: frame }, { targets: [\"endpoints\", \"mv\"], signKey: secret, signKeyId: \"prod-1\" })"
     },
     "pruneHashes": {
-      "summary": "Identify retired sealed query hashes safe to drop after a deployment (`chdf/seal`).",
+      "summary": "Identify retired sealed query hashes safe to drop after a deployment (`@chdf/chdf/seal`).",
       "signature": "pruneHashes(manifests, deployedHashes)",
       "example": "pruneHashes([manifest], deployed)"
     },
     "synthesizeMv": {
-      "summary": "Synthesize offline ClickHouse `AggregatingMergeTree` + `MATERIALIZED VIEW` DDL and L9-normalized `...Merge()` rollup read SQL from an aggregation frame (`chdf/seal`).",
+      "summary": "Synthesize offline ClickHouse `AggregatingMergeTree` + `MATERIALIZED VIEW` DDL and L9-normalized `...Merge()` rollup read SQL from an aggregation frame (`@chdf/chdf/seal`).",
       "signature": "synthesizeMv(frame, { database?, tableName?, viewName?, partitionBy?, orderBy?, catalog?, onCluster? }?)",
       "example": "const mv = synthesizeMv(frame, { database: \"rollups\", partitionBy: \"toYYYYMM(ts)\" })"
     },
@@ -1334,12 +1334,12 @@
       "example": "sealedTypesOf(manifest, \"SealedQueries\", \"@chdf/chdf\", { docs: true })"
     },
     "migrateManifest": {
-      "summary": "Validate and migrate a legacy `0.5` or frozen `1.0` sealed manifest to canonical v1.0 shape (`@chdf/chdf/sealed`).",
+      "summary": "Validate and migrate a legacy `0.5` manifest to `1.0`, or validate and freeze a `1.0` / `1.1` manifest (`@chdf/chdf/sealed`).",
       "signature": "migrateManifest(raw)",
       "example": "const v1 = migrateManifest(legacyManifest)"
     },
     "verifyManifest": {
-      "summary": "Validate, migrate (`0.5` -> `1.0`), freeze, and optionally authenticate `manifest.json` with a detached HMAC signature (`@chdf/chdf/sealed`).",
+      "summary": "Validate, migrate (`0.5` -> `1.0`, preserving `1.1`), freeze, and optionally authenticate `manifest.json` with a detached HMAC-SHA256 signature (`@chdf/chdf/sealed`).",
       "signature": "verifyManifest(manifest, { signature?, verifyKey?, keyId? }?)",
       "example": "const manifest = verifyManifest(rawJson, { signature: sigJson, verifyKey: secret })"
     },
@@ -1374,24 +1374,24 @@
       "example": "bindSealedParams(manifest.queries[0], { minPx: 100 })"
     },
     "createEndpointTransport": {
-      "summary": "Create a browser-safe HTTP transport for sealed `endpoints`, `handlers`, `views`, or `direct` targets with unified `FixedDurationInput` timeouts (`@chdf/chdf/sealed`).",
-      "signature": "createEndpointTransport({ manifest, url, headers?, waitEndOfQuery?, timeout?, headerTimeout?, idleTimeout?, retry?, signature?, verifyKey?, keyId? })",
+      "summary": "Create a browser-safe HTTP transport for sealed `endpoints`, `handlers`, `views`, or `direct` targets with unified `FixedDurationInput` timeouts, `method` (`\"POST\" | \"GET\" | \"auto\"`), and HMAC-SHA256 (`verifyKey`) or Ed25519 (`publicKey`) verification (`@chdf/chdf/sealed`).",
+      "signature": "createEndpointTransport({ manifest, url, headers?, method?, paramsInBody?, arrow?, waitEndOfQuery?, timeout?, headerTimeout?, idleTimeout?, retry?, signature?, verifyKey?, publicKey?, keyId? })",
       "example": "createEndpointTransport({ manifest, url: \"/api/chdf\", timeout: \"15s\" })"
     },
     "createSealedClient": {
-      "summary": "Create a compiler-free, Arrow-free browser client to execute sealed queries by alias or hash (`.run()`, `.one()`, `.maybeOne()`, `.scalar()`, `.stream()`, `.options()`) with client caching (`@chdf/chdf/sealed`).",
-      "signature": "createSealedClient(manifest, { url, headers?, cache?, waitEndOfQuery?, timeout?, headerTimeout?, idleTimeout?, signature?, verifyKey?, keyId? })",
+      "summary": "Create a compiler-free, Arrow-free browser client to execute sealed queries by alias or hash (`.run()`, `.one()`, `.maybeOne()`, `.scalar()`, `.stream()`, `.options()`) with client caching, HMAC (`verifyKey`) or Ed25519 (`publicKey`) verification, and `assumeThrowOverflow` for L6 `meta.complete` (`@chdf/chdf/sealed`).",
+      "signature": "createSealedClient(manifest, { url, headers?, cache?, method?, paramsInBody?, waitEndOfQuery?, assumeThrowOverflow?, timeout?, headerTimeout?, idleTimeout?, signature?, verifyKey?, publicKey?, keyId? })",
       "example": "await createSealedClient(manifest, { url: \"/api/chdf\" }).one(\"topSales\", { since: \"2025-01-01\" })"
     },
     "createSealedHandler": {
-      "summary": "Create a zero-dependency Web-Fetch server gateway for `chdf seal --target endpoints` (`sealed.endpoints`) with `authorize()` tenant binding, unified `FixedDurationInput` timeouts, `maxBodyBytes` DoS cap, safe `Cache-Control`, and sanitized errors (`@chdf/chdf/sealed`).",
-      "signature": "createSealedHandler(endpoints, { url, auth?, basePath?, authorize?, waitEndOfQuery?, arrow?, timeout?, headerTimeout?, idleTimeout?, maxBodyBytes?, exposeUpstreamErrors?, signature?, verifyKey?, keyId? })",
-      "example": "export const POST = createSealedHandler(endpoints, { url, timeout: \"15s\", authorize: async (req) => ({ tenant: user.org }) })"
+      "summary": "Create a zero-dependency Web-Fetch server gateway for `chdf seal --target endpoints` (`sealed.endpoints`) with `authorize()` tenant binding, built-in `cors`, `cacheableGet` (`\"buffer\"` capped by `maxResponseBytes`, default 16 MiB, or `\"wait\"`), `maxBodyBytes` DoS cap, unified `FixedDurationInput` timeouts, HMAC (`verifyKey`) or Ed25519 (`publicKey`) `endpoints.sig` verification, and sanitized errors (`@chdf/chdf/sealed`).",
+      "signature": "createSealedHandler(endpoints, { url, auth?, basePath?, authorize?, cors?, cacheableGet?, maxBodyBytes?, maxResponseBytes?, readonlyProfile?, waitEndOfQuery?, arrow?, timeout?, headerTimeout?, idleTimeout?, exposeUpstreamErrors?, signature?, verifyKey?, publicKey?, keyId? })",
+      "example": "export const POST = createSealedHandler(endpoints, { url, cors: true, cacheableGet: \"buffer\", maxResponseBytes: 16_777_216, authorize: async (req) => ({ tenant: user.org }) })"
     },
     "connectLocal": {
-      "summary": "Connect to an embedded in-process ClickHouse engine (`@chdf/chdf/chdb`, optional peer `chdb`) for zero-server local analytics with `.file()`, `.s3()`, `.sqlite()`, and `.exec()` helpers.",
+      "summary": "Connect to an embedded in-process ClickHouse engine (`@chdf/chdf/chdb`, optional peer `chdb`) for zero-server local analytics with `.loadTable()`, `.file()`, `.s3()`, `.sqlite()`, `.exec()`, and `.refresh()` helpers.",
       "signature": "connectLocal({ path?, databases?, database?, settings?, budget?, cache?, roles? }?)",
-      "example": "const ch = await connectLocal(); const trades = await ch.file(\"./trades.parquet\")"
+      "example": "const ch = await connectLocal(); const trades = await ch.loadTable(\"trades\", [{ sym: \"AAPL\", px: 190.5 }])"
     },
     "createChdbTransport": {
       "summary": "Create a `Transport` backed by in-process ClickHouse (`chdb`) with optional persistent path, default database, and session settings (`@chdf/chdf/chdb`).",
@@ -1463,10 +1463,90 @@
       "signature": "frameFromSource(source, { columns?, includeVirtualColumns? }?)",
       "example": "frameFromSource(s3Expr({ namedCollection: \"lake_s3\" }), { columns: { id: t.Int64 } })"
     },
+    "openSource": {
+      "summary": "Open a connected `Frame` from a `SourceDescriptor`, inferring schema via `DESCRIBE` unless `columns` are passed (`@chdf/chdf/sources`).",
+      "signature": "openSource(conn, source, { columns?, includeVirtualColumns?, signal? }?)",
+      "example": "await openSource(ch, s3Expr({ namedCollection: \"lake_s3\" }))"
+    },
+    "describeSource": {
+      "summary": "Run `DESCRIBE (SELECT * FROM <source>)` and return discovered columns (`@chdf/chdf/sources`).",
+      "signature": "describeSource(conn, source, signal?)",
+      "example": "await describeSource(ch, fileExpr(\"./trades.parquet\"))"
+    },
     "snapshotFromSource": {
       "summary": "Introspect an external file or federated source descriptor into a valid `CatalogSnapshot` for `typesOf()` `.d.ts` generation (`@chdf/chdf/sources`).",
       "signature": "snapshotFromSource(conn, descriptor, { database?, table })",
       "example": "await snapshotFromSource(ch, fileExpr(\"./trades.parquet\"), { table: \"trades\" })"
+    },
+    "fileExpr": {
+      "summary": "Build an L8-safe `SourceDescriptor` for ClickHouse `file(...)` with format/compression inference (`@chdf/chdf/sources`).",
+      "signature": "fileExpr(path, { format?, compression?, structure? }?)",
+      "example": "fileExpr(\"./trades.parquet\")"
+    },
+    "urlExpr": {
+      "summary": "Build an L8-safe `SourceDescriptor` for ClickHouse `url(...)` with optional `headers` (`@chdf/chdf/sources`).",
+      "signature": "urlExpr(url, { format?, compression?, structure?, headers? }?)",
+      "example": "urlExpr(\"https://example.com/data.parquet\")"
+    },
+    "s3Expr": {
+      "summary": "Build an L8-safe `SourceDescriptor` for ClickHouse `s3(...)` with auth, Hive partitioning, and secret redaction (`@chdf/chdf/sources`).",
+      "signature": "s3Expr(urlOrOptions, options?)",
+      "example": "s3Expr({ namedCollection: \"lake_s3\", hivePartitioning: true })"
+    },
+    "r2Expr": {
+      "summary": "Build a Cloudflare R2 `SourceDescriptor` compiling to `s3(...)` with optional `jurisdiction` (`@chdf/chdf/sources`).",
+      "signature": "r2Expr({ accountId, bucket, key, jurisdiction?, auth?, namedCollection?, format?, compression?, hivePartitioning? })",
+      "example": "r2Expr({ accountId: \"acct123\", bucket: \"lake\", key: \"events/*.parquet\", namedCollection: \"r2_creds\" })"
+    },
+    "sqliteExpr": {
+      "summary": "Build an L8-safe `SourceDescriptor` for ClickHouse `sqlite(path, table)` (`@chdf/chdf/sources`).",
+      "signature": "sqliteExpr(path, table)",
+      "example": "sqliteExpr(\"./app.db\", \"users\")"
+    },
+    "postgresExpr": {
+      "summary": "Build an L8-safe `SourceDescriptor` for ClickHouse `postgresql(...)` (`@chdf/chdf/sources`).",
+      "signature": "postgresExpr({ namedCollection?, host?, database?, table, user?, password?, schema? })",
+      "example": "postgresExpr({ namedCollection: \"pg_prod\", table: \"orders\" })"
+    },
+    "mysqlExpr": {
+      "summary": "Build an L8-safe `SourceDescriptor` for ClickHouse `mysql(...)` (`@chdf/chdf/sources`).",
+      "signature": "mysqlExpr({ namedCollection?, host?, database?, table, user?, password? })",
+      "example": "mysqlExpr({ namedCollection: \"mysql_prod\", table: \"events\" })"
+    },
+    "icebergExpr": {
+      "summary": "Build an L8-safe `SourceDescriptor` for ClickHouse `iceberg(...)` (`@chdf/chdf/sources`).",
+      "signature": "icebergExpr({ url?, auth?, namedCollection?, format? })",
+      "example": "icebergExpr({ namedCollection: \"lake_iceberg\" })"
+    },
+    "icebergS3Expr": {
+      "summary": "Build an L8-safe `SourceDescriptor` for ClickHouse `icebergS3(...)` with pruning and time travel (`@chdf/chdf/sources`).",
+      "signature": "icebergS3Expr({ url?, auth?, namedCollection?, format?, partitionPruning?, timeTravel? })",
+      "example": "icebergS3Expr({ namedCollection: \"lake_iceberg\", timeTravel: { snapshotId: \"123456\" } })"
+    },
+    "deltaLakeExpr": {
+      "summary": "Build an L8-safe `SourceDescriptor` for ClickHouse `deltaLake(...)` (`@chdf/chdf/sources`).",
+      "signature": "deltaLakeExpr({ url?, auth?, namedCollection?, format? })",
+      "example": "deltaLakeExpr({ namedCollection: \"lake_delta\" })"
+    },
+    "s3TablesCatalogDDL": {
+      "summary": "Generate L8-quoted `CREATE DATABASE ... ENGINE = DataLakeCatalog(...)` DDL for Amazon S3 Tables (`@chdf/chdf/sources`).",
+      "signature": "s3TablesCatalogDDL({ database, region, warehouseArn, includeAllowSettings?, allowInserts? })",
+      "example": "s3TablesCatalogDDL({ database: \"retail_s3tables\", region: \"us-east-1\", warehouseArn: \"arn:aws:s3tables:us-east-1:123456789012:bucket/retail\" })"
+    },
+    "detectFileFormat": {
+      "summary": "Infer ClickHouse format and compression from a path or URL, avoiding Parquet double-decompression (`@chdf/chdf/sources`).",
+      "signature": "detectFileFormat(pathOrUrl)",
+      "example": "detectFileFormat(\"data.parquet.zstd\")"
+    },
+    "redactSourceSql": {
+      "summary": "Replace known secret literals in a source SQL snippet with `'***'` (`@chdf/chdf/sources`).",
+      "signature": "redactSourceSql(sqlText, secrets?)",
+      "example": "redactSourceSql(desc.sql, [secret])"
+    },
+    "S3_VIRTUAL_COLUMNS": {
+      "summary": "Frozen spec of `s3()` virtual columns (`_path`, `_file`, `_size`, `_time`, `_etag`) (`@chdf/chdf/sources`).",
+      "signature": "S3_VIRTUAL_COLUMNS",
+      "example": "s3({ namedCollection: \"lake_s3\", includeVirtualColumns: true })"
     },
     "fromCsv": {
       "summary": "Parse RFC-4180 CSV text client-side into an immutable `Table` for `toLocal()` with inferred or explicit schema (`@chdf/chdf/io`).",
@@ -1499,9 +1579,9 @@
       "example": "fromArrow(table.toArrow())"
     },
     "toCsv": {
-      "summary": "Serialize an immutable `Table` to RFC-4180 CSV text without precision loss (`@chdf/chdf/io`).",
+      "summary": "Serialize an immutable `Table` to RFC-4180 CSV text without precision loss (also `table.toCsv()`, `@chdf/chdf/io`).",
       "signature": "toCsv(table, { delimiter?, header?, nullText?, lineEnding? }?)",
-      "example": "toCsv(table)"
+      "example": "table.toCsv()"
     },
     "toTsv": {
       "summary": "Serialize an immutable `Table` to TSV text without precision loss (`@chdf/chdf/io`).",
@@ -1509,34 +1589,109 @@
       "example": "toTsv(table)"
     },
     "toMarkdown": {
-      "summary": "Format an immutable `Table` as a GitHub-Flavored Markdown table (`@chdf/chdf/io`).",
+      "summary": "Format an immutable `Table` as a GitHub-Flavored Markdown table (also `table.toMarkdown()`, `@chdf/chdf/io`).",
       "signature": "toMarkdown(table, { maxRows? }?)",
-      "example": "toMarkdown(table, { maxRows: 20 })"
+      "example": "table.toMarkdown({ maxRows: 20 })"
     },
     "toSerializableRows": {
-      "summary": "Convert an immutable `Table` into plain JSON-safe row objects suitable for `Response.json()` or `JSON.stringify()` (`@chdf/chdf/io`).",
+      "summary": "Convert an immutable `Table` into plain JSON-safe row objects for `Response.json()` / `JSON.stringify()` (also `table.toSerializableRows()`, `@chdf/chdf/io`).",
       "signature": "toSerializableRows(table, { bigintAsString? }?)",
-      "example": "Response.json(toSerializableRows(table))"
+      "example": "Response.json(table.toSerializableRows())"
     },
     "toJson": {
-      "summary": "Serialize an immutable `Table` to a lossless JSON array string (`@chdf/chdf/io`).",
+      "summary": "Serialize an immutable `Table` to a lossless JSON array string (also `table.toJson()`, `@chdf/chdf/io`).",
       "signature": "toJson(table, { pretty?, bigintAsString? }?)",
-      "example": "toJson(table, { pretty: true })"
+      "example": "table.toJson({ pretty: true })"
     },
     "toNdjson": {
-      "summary": "Serialize an immutable `Table` to lossless newline-delimited JSON (`@chdf/chdf/io`).",
+      "summary": "Serialize an immutable `Table` to lossless newline-delimited JSON (also `table.toNdjson()`, `@chdf/chdf/io`).",
       "signature": "toNdjson(table, { bigintAsString? }?)",
-      "example": "toNdjson(table)"
+      "example": "table.toNdjson()"
     },
     "toJsonSchema": {
       "summary": "Derive deterministic, frozen JSON Schemas (`parameters` and `row`) from a `CompiledQuery`, `SealedEntry`, `EndpointSpec`, `Frame`, `Table`, or `SemanticModel` (`@chdf/chdf/io`).",
       "signature": "toJsonSchema(input, { draft?, bigintAsString?, additionalProperties?, policy?, table? }?)",
       "example": "toJsonSchema(frame, { draft: \"2020-12\" })"
     },
+    "ChdfError": {
+      "summary": "Structured error class thrown by chdf with stable `code` (`ErrorCode`), `suggestion`, and optional `verb`/`path`/`expression`/`server`/`httpStatus`/`retryable`/`estimate`.",
+      "signature": "new ChdfError(code, message, extra?)",
+      "example": "if (err instanceof ChdfError && err.code === \"E-BUDGET\") { ... }"
+    },
     "wireParams": {
       "summary": "Encode a compiled query's bound parameters (and zero-valued presence flags for omitted optional parameters, S26) into the ClickHouse HTTP wire-text parameter map.",
       "signature": "wireParams(compiled)",
       "example": "wireParams(frame.sql())"
+    },
+    "encodeArrowStream": {
+      "summary": "Encode a `Table` into `ArrowStream` IPC bytes (`@chdf/chdf/arrow`).",
+      "signature": "encodeArrowStream(table)",
+      "example": "encodeArrowStream(table)"
+    },
+    "decodeArrowStream": {
+      "summary": "Decode framed `ArrowStream` bytes (including LZ4/Zstd) into a `Table` (`@chdf/chdf/arrow`).",
+      "signature": "decodeArrowStream(bytes, meta, expected?)",
+      "example": "decodeArrowStream(bytes, meta)"
+    },
+    "createArrowBatchDecoder": {
+      "summary": "Create an incremental streaming `ArrowStream` decoder yielding `Table` batches (`@chdf/chdf/arrow`).",
+      "signature": "createArrowBatchDecoder(meta, expected?)",
+      "example": "createArrowBatchDecoder(meta)"
+    },
+    "walkArrowStream": {
+      "summary": "Walk `ArrowStream` IPC message framing without decoding payloads (`@chdf/chdf/arrow`).",
+      "signature": "walkArrowStream(bytes)",
+      "example": "walkArrowStream(bytes)"
+    },
+    "checkArrowFraming": {
+      "summary": "Validate `ArrowStream` IPC framing and EOS marker (`null` when intact, `@chdf/chdf/arrow`).",
+      "signature": "checkArrowFraming(bytes)",
+      "example": "checkArrowFraming(bytes)"
+    },
+    "decompressZstd": {
+      "summary": "Pure-TS bounds-checked Zstandard (`zstd`) frame decompressor (`@chdf/chdf/arrow`).",
+      "signature": "decompressZstd(src, expectedSize?)",
+      "example": "decompressZstd(compressedBytes)"
+    },
+    "arrowCodec": {
+      "summary": "Frozen `ArrowCodec` auto-registered on import for core and `@chdf/chdf/sealed` (`@chdf/chdf/arrow`).",
+      "signature": "arrowCodec",
+      "example": "import \"@chdf/chdf/arrow\";"
+    },
+    "guide": {
+      "summary": "Render the full plain-English chdf DSL reference from `spec/data/` (`@chdf/chdf/guide`).",
+      "signature": "guide({ extra? }?)",
+      "example": "guide()"
+    },
+    "functionDocs": {
+      "summary": "Return the frozen `FunctionDoc[]` catalog for all documented symbols (`@chdf/chdf/guide`).",
+      "signature": "functionDocs(extra?)",
+      "example": "functionDocs()"
+    },
+    "lookupDoc": {
+      "summary": "Look up `FunctionDoc[]` by bare, qualified, or wildcard name (e.g. `\"wavg\"`, `\"Frame.filter\"`, `\"ts.*\"`) (`@chdf/chdf/guide`).",
+      "signature": "lookupDoc(name, extra?)",
+      "example": "lookupDoc(\"wavg\")"
+    },
+    "searchDocs": {
+      "summary": "Search `FunctionDoc[]` across names, categories, summaries, signatures, and synonyms (`@chdf/chdf/guide`).",
+      "signature": "searchDocs(query, extra?)",
+      "example": "searchDocs(\"rolling\")"
+    },
+    "help": {
+      "summary": "Format a plain-English help block for a symbol, or the full guide with no args (`@chdf/chdf/guide`).",
+      "signature": "help(name?, extra?)",
+      "example": "help(\"wavg\")"
+    },
+    "packDocs": {
+      "summary": "Frozen map of plain-English docs for all 7 optional domain packs (`@chdf/chdf/guide/packs`).",
+      "signature": "packDocs",
+      "example": "Object.keys(packDocs)"
+    },
+    "registerPackDocs": {
+      "summary": "Register optional domain pack docs into `@chdf/chdf/guide` (auto-called on import, `@chdf/chdf/guide/packs`).",
+      "signature": "registerPackDocs(extra?)",
+      "example": "registerPackDocs()"
     },
     "ts.rollingStats": {
       "summary": "Add causal trailing rolling mean, standard deviation, min, and max columns over a time or row window.",
