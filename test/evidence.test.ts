@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Ledger, Roles, TableRoles } from "../spec/contracts.ts";
-import { ChdfError, canonicalize, catalog, denseRank, law, loadPlan, planHash, rank, rowNumber, subquery, t, tableRef, toSource } from "../src/index.ts";
+import { ChdfError, canonicalize, catalog, cumeDist, denseRank, law, loadPlan, nthValue, ntile, percentRank, planHash, rank, rowNumber, subquery, t, tableRef, toSource } from "../src/index.ts";
 import { snapshot, tablesOf } from "./roles.ts";
 import { snapshotOf } from "./snapshots.ts";
 
@@ -808,5 +808,103 @@ test("L11 [fixture]: (decision 0191, #577) multi-law expect() (array and variadi
   assert.equal(refusal(() => (f.expect as any)(law.notNull("sym"), { check: true, assume: true }))?.code, "E-TYPE");
   assert.equal(refusal(() => (f.expect as any)(law.notNull("sym"), { assume: true }, law.unique("id")))?.code, "E-TYPE");
 });
+
+test("S1, L7 [fixture]: (decision 0203, #611) ntile/nthValue require total order & record ledger assumptions while percentRank/cumeDist require an order and accept partial order", () => {
+  const { trades: plain } = tables();
+  const { trades: sequenced } = tables(SEQUENCED);
+  const { trades: uniqueOrd } = tables({ entityKeys: ["sym"], eventTime: "ts", uniqueOrder: true });
+  const catalogSnap = snapshot(NONE, NONE);
+
+  // 1. Missing orderBy (and no eventTime role) fails with E-ORDER for ALL four kernels in BOTH ledger() and sql().
+  const missingCases: readonly [string, (f: any) => any][] = [
+    ["ntile", (f) => f.select((r: any) => ({ sym: r.sym, v: ntile(4).over({ by: "sym" }) }))],
+    ["nthValue", (f) => f.select((r: any) => ({ sym: r.sym, v: nthValue(r.px, 2).over({ by: "sym" }) }))],
+    ["percentRank", (f) => f.select((r: any) => ({ sym: r.sym, v: percentRank().over({ by: "sym" }) }))],
+    ["cumeDist", (f) => f.select((r: any) => ({ sym: r.sym, v: cumeDist().over({ by: "sym" }) }))],
+  ];
+  for (const [label, buildFrame] of missingCases) {
+    const f = buildFrame(plain);
+    assert.equal(refusal(() => f.ledger())?.code, "E-ORDER", `${label} missing orderBy must fail ledger() with E-ORDER`);
+    assert.equal(refusal(() => f.sql())?.code, "E-ORDER", `${label} missing orderBy must fail sql() with E-ORDER`);
+    // External loaded plans enforce the exact same E-ORDER check.
+    assert.equal(refusal(() => (catalog(catalogSnap) as any).frame(read(f)).sql())?.code, "E-ORDER", `${label} missing orderBy on loadPlan must fail with E-ORDER`);
+  }
+
+  // 2. Non-unique orderBy: ntile & nthValue fail E-ORDER (tie-dependent, S1); percentRank & cumeDist succeed (tie-invariant, partial order suffices).
+  for (const [label, buildFrame] of [
+    ["ntile", (f: any) => f.select((r: any) => ({ sym: r.sym, v: ntile(4, { orderBy: "ts" }).over({ by: "sym" }) }))],
+    ["nthValue", (f: any) => f.select((r: any) => ({ sym: r.sym, v: nthValue(r.px, 2, { orderBy: "ts" }).over({ by: "sym" }) }))],
+  ] as const) {
+    const nonUnique = buildFrame(plain);
+    const err = refusal(() => nonUnique.sql());
+    assert.equal(err?.code, "E-ORDER", `${label} non-unique orderBy must fail sql() with E-ORDER`);
+    assert.equal(refusal(() => nonUnique.ledger())?.code, "E-ORDER", `${label} non-unique orderBy must fail ledger() with E-ORDER`);
+    // Same refusal on sequenced table when tieBreakSeq ("seq") is omitted from orderBy.
+    const seqPartial = buildFrame(sequenced);
+    const seqErr = refusal(() => seqPartial.sql());
+    assert.equal(seqErr?.code, "E-ORDER", `${label} omitting tieBreakSeq must fail E-ORDER`);
+    assert.match(seqErr!.message, /seq/, `${label} error should hint missing tieBreakSeq column`);
+    // Loaded external plan enforces the same non-unique refusal.
+    assert.equal(refusal(() => (catalog(catalogSnap) as any).frame(read(nonUnique)).sql())?.code, "E-ORDER", `${label} non-unique orderBy on loadPlan must fail E-ORDER`);
+  }
+
+  for (const [label, buildFrame] of [
+    ["percentRank", (f: any) => f.select((r: any) => ({ sym: r.sym, v: percentRank({ orderBy: "ts" }).over({ by: "sym" }) }))],
+    ["cumeDist", (f: any) => f.select((r: any) => ({ sym: r.sym, v: cumeDist({ orderBy: "ts" }).over({ by: "sym" }) }))],
+  ] as const) {
+    const partial = buildFrame(plain);
+    assert.equal(compiled(partial), "SQL", `${label} partial order should compile`);
+    assert.deepEqual(partial.ledger().entries, [], `${label} partial order should require no uniqueness assumption`);
+    const loaded = (catalog(catalogSnap) as any).frame(read(partial));
+    assert.equal(compiled(loaded), "SQL", `${label} partial order on loadPlan should compile`);
+  }
+
+  // 3. Total order via tieBreakSeq / uniqueOrder / proved / checked / assumed succeeds for ntile & nthValue and records role assumptions in ledger().
+  for (const [label, makeDefault, makeExplicit] of [
+    [
+      "ntile",
+      (f: any) => f.select((r: any) => ({ sym: r.sym, v: ntile(4).over({ by: "sym" }) })),
+      (f: any) => f.select((r: any) => ({ sym: r.sym, v: ntile(4, { orderBy: "ts" }).over({ by: "sym" }) })),
+    ],
+    [
+      "nthValue",
+      (f: any) => f.select((r: any) => ({ sym: r.sym, v: nthValue(r.px, 2).over({ by: "sym" }) })),
+      (f: any) => f.select((r: any) => ({ sym: r.sym, v: nthValue(r.px, 2, { orderBy: "ts" }).over({ by: "sym" }) })),
+    ],
+  ] as const) {
+    // tieBreakSeq role assumption recorded in ledger()
+    const viaSeq = makeDefault(sequenced);
+    assert.equal(compiled(viaSeq), "SQL", `${label} with tieBreakSeq should compile`);
+    assert.equal(viaSeq.ledger().entries.length, 1, `${label} should record one role assumption`);
+    assert.equal(viaSeq.ledger().entries[0].source, "role");
+    assert.match(viaSeq.ledger().entries[0].what, /tieBreakSeq/);
+
+    // uniqueOrder role assumption recorded in ledger()
+    const viaUniqueOrd = makeExplicit(uniqueOrd);
+    assert.equal(compiled(viaUniqueOrd), "SQL", `${label} with uniqueOrder should compile`);
+    assert.equal(viaUniqueOrd.ledger().entries.length, 1, `${label} should record one uniqueOrder assumption`);
+    assert.equal(viaUniqueOrd.ledger().entries[0].source, "uniqueOrder");
+
+    // Proved uniqueness (after groupBy) compiles with zero assumptions
+    const proved = makeExplicit(plain.groupBy(["sym", "ts"]).agg((r: any) => ({ px: r.px.sum() })));
+    assert.equal(compiled(proved), "SQL", `${label} on proved unique frame should compile`);
+    assert.deepEqual(proved.ledger().entries, [], `${label} on proved unique frame needs zero assumptions`);
+
+    // Checked uniqueness via expect(law.unique(...), { check: true }) compiles and attaches check query
+    const checked = makeExplicit(plain.expect(law.unique("sym", "ts"), { check: true }));
+    assert.equal(compiled(checked), "SQL", `${label} with checked uniqueness should compile`);
+    assert.equal(checked.sql().checks.length, 1, `${label} with checked uniqueness keeps runtime check`);
+
+    // Assumed uniqueness via expect(law.unique(...), { assume: true }) compiles and records law assumption
+    const assumed = makeExplicit(plain.expect(law.unique("sym", "ts"), { assume: true }));
+    assert.equal(compiled(assumed), "SQL", `${label} with assumed uniqueness should compile`);
+    assert.deepEqual(
+      assumed.ledger().entries.map((e: { source: string }) => e.source),
+      ["law"],
+      `${label} with assumed uniqueness records law entry in ledger()`,
+    );
+  }
+});
+
 
 

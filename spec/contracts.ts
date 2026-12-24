@@ -1918,6 +1918,12 @@ export type AsSchema<T> = T extends Schema ? T : never;
 /** "row" is a per-row expression. "agg" is a reduction or a composite of reductions. "scalar" is an uncorrelated scalar subquery usable beside either (decision 0177). */
 export type Kind = "row" | "agg" | "scalar";
 
+declare const litTag: unique symbol;
+/** Structural brand marking row-independent constant expressions (`LitExpr`) so aggregate operators accept them without widening `Kind` (decision 0203). */
+interface ConstExpr {
+  readonly [litTag]: true;
+}
+
 type PeerKindMap = {
   readonly row: "row" | "scalar";
   readonly agg: "agg" | "scalar";
@@ -1940,6 +1946,16 @@ export interface Typed<K extends Kind = Kind, T extends ValidType = ValidType, N
   readonly [dtypeTag]: T;
   readonly [nullTag]: N;
 }
+
+/** Row-independent constant expression typed with `ConstExpr`, accepted beside both `"row"` and `"agg"` peers (decision 0203). */
+type ConstTyped<T extends ValidType = ValidType, N extends boolean = boolean> = Typed<"row", T, N> & ConstExpr;
+
+type PeerArgMap<K2 extends Kind, T extends ValidType, N extends boolean> = {
+  readonly row: Typed<K2, T, N>;
+  readonly agg: Typed<K2, T, N> | ConstTyped<T, N>;
+  readonly scalar: Typed<K2, T, N>;
+};
+type PeerArg<K extends Kind, K2 extends Kind, T extends ValidType, N extends boolean> = PeerArgMap<K2, T, N>[K];
 
 /** What a statically invalid operation returns. It is not `Typed`, so nothing accepts it. */
 export interface InvalidVal<Message extends string = string> {
@@ -2229,13 +2245,13 @@ type FillNullDType<A extends ValidType, B extends ValidType> =
 export interface CoreOps<K extends Kind, T extends ValidType, N extends boolean> extends Typed<K, T, N> {
   /** Equality comparison (`=`); checks closed Enum domains at compile time. */
   eq(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
-  eq<K2 extends PeerKind<K>, N2 extends boolean>(other: Typed<K2, Peer<T>, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
+  eq<N2 extends boolean, K2 extends PeerKind<K> = "scalar">(other: PeerArg<K, K2, Peer<T>, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
   /** Null-safe equality (`IS NOT DISTINCT FROM`): `NULL` equals `NULL`, `NULL` does not equal any non-NULL value; always non-nullable `Bool` (decision 0184). */
   eqNullSafe(other: Lit<T> | Placeholder<string> | null): Val<K, TBool, false>;
-  eqNullSafe<K2 extends PeerKind<K>>(other: Typed<K2, Peer<T>, boolean>): Val<CombineKind<K, K2>, TBool, false>;
+  eqNullSafe<K2 extends PeerKind<K> = "scalar">(other: PeerArg<K, K2, Peer<T>, boolean>): Val<CombineKind<K, K2>, TBool, false>;
   /** Inequality comparison (`!=`). */
   ne(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
-  ne<K2 extends PeerKind<K>, N2 extends boolean>(other: Typed<K2, Peer<T>, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
+  ne<N2 extends boolean, K2 extends PeerKind<K> = "scalar">(other: PeerArg<K, K2, Peer<T>, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
   /** Membership test (`IN`). A placeholder here stands for a list: a multi-select control. A single-column frame emits a semi-subquery over its non-NULL values (decision 0177). */
   isIn(values: readonly Lit<T>[] | Placeholder<string>): Val<K, TBool, N>;
   isIn<S extends Schema>(frame: SingleColFrame<S>): Val<K, TBool, N>;
@@ -2248,17 +2264,17 @@ export interface CoreOps<K extends Kind, T extends ValidType, N extends boolean>
   notNull(): Val<K, TBool, false>;
   /** Replaces SQL NULL with a fallback literal, untyped parameter, or compatible expression (allowing lossless numeric width widening; decision 0184). */
   fillNull(value: Lit<T> | Placeholder<string>): Val<K, T, false>;
-  fillNull<K2 extends PeerKind<K>, T2 extends FillNullPeer<T>, N2 extends boolean>(
-    value: Typed<K2, T2, N2>,
+  fillNull<T2 extends FillNullPeer<T>, N2 extends boolean, K2 extends PeerKind<K> = "scalar">(
+    value: PeerArg<K, K2, T2, N2>,
   ): Val<CombineKind<K, K2>, FillNullDType<T, T2>, N2>;
   /** First non-NULL value across this expression and fallbacks (`coalesce`). */
   coalesce<
-    const First extends Lit<T> | Placeholder<string> | Typed<PeerKind<K>, Peer<T>, boolean> | null,
-    const Rest extends readonly (Lit<T> | Placeholder<string> | Typed<PeerKind<K>, Peer<T>, boolean> | null)[],
+    const First extends Lit<T> | Placeholder<string> | PeerArg<K, PeerKind<K>, Peer<T>, boolean> | null,
+    const Rest extends readonly (Lit<T> | Placeholder<string> | PeerArg<K, PeerKind<K>, Peer<T>, boolean> | null)[],
   >(first: First, ...rest: Rest): Val<CombinePartsKind<K, readonly [First, ...Rest]>, T, AndBool<N, AllNull<readonly [First, ...Rest]>>>;
   /** Returns NULL when equal to `sentinel`, otherwise this value (`nullIf`; safe division: `num.div(den.nullIf(0))`). */
   nullIf(sentinel: Lit<T> | Placeholder<string>): Val<K, T, true>;
-  nullIf<K2 extends PeerKind<K>>(sentinel: Typed<K2, Peer<T>, boolean>): Val<CombineKind<K, K2>, T, true>;
+  nullIf<K2 extends PeerKind<K> = "scalar">(sentinel: PeerArg<K, K2, Peer<T>, boolean>): Val<CombineKind<K, K2>, T, true>;
   /** Maps scalar values via a lookup record (`multiIf`), returning `fallback` (or NULL when omitted) for unmatched and NULL inputs. Keys are constrained to declared labels on closed `Enum` columns (decision 0184). */
   mapValues<V extends MapValScalar | Typed<PeerKind<K>, ValidType, boolean>>(
     record: MapValuesRecord<T, V>,
@@ -2287,81 +2303,81 @@ export interface BetweenOptions {
 export interface OrderOps<K extends Kind, T extends ValidType, N extends boolean> {
   /** Strictly less than (`<`). */
   lt(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
-  lt<K2 extends PeerKind<K>, N2 extends boolean>(other: Typed<K2, OrderPeer<T>, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
+  lt<N2 extends boolean, K2 extends PeerKind<K> = "scalar">(other: PeerArg<K, K2, OrderPeer<T>, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
   /** Less than or equal (`<=`). */
   le(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
-  le<K2 extends PeerKind<K>, N2 extends boolean>(other: Typed<K2, OrderPeer<T>, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
+  le<N2 extends boolean, K2 extends PeerKind<K> = "scalar">(other: PeerArg<K, K2, OrderPeer<T>, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
   /** Strictly greater than (`>`). */
   gt(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
-  gt<K2 extends PeerKind<K>, N2 extends boolean>(other: Typed<K2, OrderPeer<T>, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
+  gt<N2 extends boolean, K2 extends PeerKind<K> = "scalar">(other: PeerArg<K, K2, OrderPeer<T>, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
   /** Greater than or equal (`>=`). */
   ge(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
-  ge<K2 extends PeerKind<K>, N2 extends boolean>(other: Typed<K2, OrderPeer<T>, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
+  ge<N2 extends boolean, K2 extends PeerKind<K> = "scalar">(other: PeerArg<K, K2, OrderPeer<T>, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
   /** Range test (`low <= x <= high` by default; pass `{ minExclusive, maxExclusive }` for open/half-open bounds). Accepts literals, parameters, or ordered peer expressions. */
   between(low: Lit<T> | Placeholder<string>, high: Lit<T> | Placeholder<string>, options?: BetweenOptions): Val<K, TBool, N>;
   between<K1 extends PeerKind<K> = "scalar", N1 extends boolean = false, K2 extends PeerKind<K> = "scalar", N2 extends boolean = false>(
-    low: Lit<T> | Placeholder<string> | Typed<K1, OrderPeer<T>, N1>,
-    high: Lit<T> | Placeholder<string> | Typed<K2, OrderPeer<T>, N2>,
+    low: Lit<T> | Placeholder<string> | PeerArg<K, K1, OrderPeer<T>, N1>,
+    high: Lit<T> | Placeholder<string> | PeerArg<K, K2, OrderPeer<T>, N2>,
     options?: BetweenOptions,
   ): Val<CombineKind<CombineKind<K, K1>, K2>, TBool, Or<N, Or<N1, N2>>>;
   /** Clamps values into `[lo, hi]` (propagates NULL and float NaN; rejects inverted literal bounds). */
   clamp(lo: Lit<T> | Placeholder<string>, hi: Lit<T> | Placeholder<string>): Val<K, T, N>;
   clamp<K1 extends PeerKind<K> = "scalar", N1 extends boolean = false, K2 extends PeerKind<K> = "scalar", N2 extends boolean = false>(
-    lo: Lit<T> | Placeholder<string> | Typed<K1, OrderPeer<T>, N1>,
-    hi: Lit<T> | Placeholder<string> | Typed<K2, OrderPeer<T>, N2>,
+    lo: Lit<T> | Placeholder<string> | PeerArg<K, K1, OrderPeer<T>, N1>,
+    hi: Lit<T> | Placeholder<string> | PeerArg<K, K2, OrderPeer<T>, N2>,
   ): Val<CombineKind<CombineKind<K, K1>, K2>, T, Or<N, Or<N1, N2>>>;
   /** Maximum value across this expression and one or more peers (propagates NULL and float NaN). */
   greatest<
-    const First extends Lit<T> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<T>, boolean>,
-    const Rest extends readonly (Lit<T> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<T>, boolean>)[],
+    const First extends Lit<T> | Placeholder<string> | PeerArg<K, PeerKind<K>, OrderPeer<T>, boolean>,
+    const Rest extends readonly (Lit<T> | Placeholder<string> | PeerArg<K, PeerKind<K>, OrderPeer<T>, boolean>)[],
   >(first: First, ...rest: Rest): Val<CombinePartsKind<K, readonly [First, ...Rest]>, T, Or<N, AnyPartNull<readonly [First, ...Rest]>>>;
   /** Minimum value across this expression and one or more peers (propagates NULL and float NaN). */
   least<
-    const First extends Lit<T> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<T>, boolean>,
-    const Rest extends readonly (Lit<T> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<T>, boolean>)[],
+    const First extends Lit<T> | Placeholder<string> | PeerArg<K, PeerKind<K>, OrderPeer<T>, boolean>,
+    const Rest extends readonly (Lit<T> | Placeholder<string> | PeerArg<K, PeerKind<K>, OrderPeer<T>, boolean>)[],
   >(first: First, ...rest: Rest): Val<CombinePartsKind<K, readonly [First, ...Rest]>, T, Or<N, AnyPartNull<readonly [First, ...Rest]>>>;
 }
 
 export interface NumericOps<K extends Kind, T extends NumLike, N extends boolean> {
   /** Addition (`+`). */
   add(other: Lit<T>): Val<K, Arith<"add", T, T>, N>;
-  add<K2 extends PeerKind<K>, T2 extends NumLike, N2 extends boolean>(other: Typed<K2, T2, N2>): Val<CombineKind<K, K2>, Arith<"add", T, T2>, Or<N, N2>>;
+  add<T2 extends NumLike, N2 extends boolean, K2 extends PeerKind<K> = "scalar">(other: PeerArg<K, K2, T2, N2>): Val<CombineKind<K, K2>, Arith<"add", T, T2>, Or<N, N2>>;
   /** Subtraction (`-`). */
   sub(other: Lit<T>): Val<K, Arith<"sub", T, T>, N>;
-  sub<K2 extends PeerKind<K>, T2 extends NumLike, N2 extends boolean>(other: Typed<K2, T2, N2>): Val<CombineKind<K, K2>, Arith<"sub", T, T2>, Or<N, N2>>;
+  sub<T2 extends NumLike, N2 extends boolean, K2 extends PeerKind<K> = "scalar">(other: PeerArg<K, K2, T2, N2>): Val<CombineKind<K, K2>, Arith<"sub", T, T2>, Or<N, N2>>;
   /** Reversed subtraction (`lhs - x`; decision 0184). */
   rsub(lhs: Lit<T>): Val<K, Arith<"sub", T, T>, N>;
-  rsub<K2 extends PeerKind<K>, T2 extends NumLike, N2 extends boolean>(lhs: Typed<K2, T2, N2>): Val<CombineKind<K, K2>, Arith<"sub", T2, T>, Or<N, N2>>;
+  rsub<T2 extends NumLike, N2 extends boolean, K2 extends PeerKind<K> = "scalar">(lhs: PeerArg<K, K2, T2, N2>): Val<CombineKind<K, K2>, Arith<"sub", T2, T>, Or<N, N2>>;
   /** Multiplication (`*`). */
   mul(other: Lit<T>): Val<K, Arith<"mul", T, T>, N>;
-  mul<K2 extends PeerKind<K>, T2 extends NumLike, N2 extends boolean>(other: Typed<K2, T2, N2>): Val<CombineKind<K, K2>, Arith<"mul", T, T2>, Or<N, N2>>;
+  mul<T2 extends NumLike, N2 extends boolean, K2 extends PeerKind<K> = "scalar">(other: PeerArg<K, K2, T2, N2>): Val<CombineKind<K, K2>, Arith<"mul", T, T2>, Or<N, N2>>;
   /**
    * True division. `Float64` whatever `sql_compatible_division_for_integers` says (S14). With a decimal on either side and no
    * float it is a decimal, rounded half away from zero at the places of the dividend, or of the divisor where the dividend is
    * an integer, and NULL on a zero divisor (S13).
    */
   div(other: Lit<T>): Val<K, MeanOf<T>, QuotientNull<MeanOf<T>, N>>;
-  div<K2 extends PeerKind<K>, T2 extends NumLike, N2 extends boolean>(other: Typed<K2, T2, N2>): Val<CombineKind<K, K2>, Quotient<T, T2>, QuotientNull<Quotient<T, T2>, Or<N, N2>>>;
+  div<T2 extends NumLike, N2 extends boolean, K2 extends PeerKind<K> = "scalar">(other: PeerArg<K, K2, T2, N2>): Val<CombineKind<K, K2>, Quotient<T, T2>, QuotientNull<Quotient<T, T2>, Or<N, N2>>>;
   /** Reversed true division (`lhs / x`; decision 0184). */
   rdiv(lhs: Lit<T>): Val<K, MeanOf<T>, QuotientNull<MeanOf<T>, N>>;
-  rdiv<K2 extends PeerKind<K>, T2 extends NumLike, N2 extends boolean>(lhs: Typed<K2, T2, N2>): Val<CombineKind<K, K2>, Quotient<T2, T>, QuotientNull<Quotient<T2, T>, Or<N, N2>>>;
+  rdiv<T2 extends NumLike, N2 extends boolean, K2 extends PeerKind<K> = "scalar">(lhs: PeerArg<K, K2, T2, N2>): Val<CombineKind<K, K2>, Quotient<T2, T>, QuotientNull<Quotient<T2, T>, Or<N, N2>>>;
   /** Safe division returning `NULL` whenever `den = 0`, either operand is `NULL`, or the float quotient is non-finite (`±Inf`/`NaN`; decision 0184). */
   divOrNull(den: Lit<T>): Val<K, MeanOf<T>, true>;
-  divOrNull<K2 extends PeerKind<K>, T2 extends NumLike>(den: Typed<K2, T2, boolean>): Val<CombineKind<K, K2>, Quotient<T, T2>, true>;
+  divOrNull<T2 extends NumLike, K2 extends PeerKind<K> = "scalar">(den: PeerArg<K, K2, T2, boolean>): Val<CombineKind<K, K2>, Quotient<T, T2>, true>;
   /** Safe division returning `0` whenever `divOrNull(den)` would return `NULL` (zero divisor, `NULL` operand, or non-finite float quotient); always non-nullable (decision 0184). */
   divOrZero(den: Lit<T>): Val<K, MeanOf<T>, false>;
-  divOrZero<K2 extends PeerKind<K>, T2 extends NumLike>(den: Typed<K2, T2, boolean>): Val<CombineKind<K, K2>, Quotient<T, T2>, false>;
+  divOrZero<T2 extends NumLike, K2 extends PeerKind<K> = "scalar">(den: PeerArg<K, K2, T2, boolean>): Val<CombineKind<K, K2>, Quotient<T, T2>, false>;
   /**
    * Rounds toward minus infinity. NULL on a zero divisor, never an exception,
    * and where the quotient leaves the type (S14). An integer takes a divisor
    * of its own type.
    */
-  floordiv<K2 extends PeerKind<K> = "scalar">(other: Lit<T> | Typed<K2, Divisor<T>, boolean>): Val<CombineKind<K, K2>, FloorQuotient<T>, true>;
+  floordiv<K2 extends PeerKind<K> = "scalar">(other: Lit<T> | PeerArg<K, K2, Divisor<T>, boolean>): Val<CombineKind<K, K2>, FloorQuotient<T>, true>;
   /** What `floordiv` leaves, `a − b · floordiv(a, b)`: it has the sign of the divisor (S14). */
-  mod<K2 extends PeerKind<K> = "scalar">(other: Lit<T> | Typed<K2, Divisor<T>, boolean>): Val<CombineKind<K, K2>, Remainder<T>, true>;
+  mod<K2 extends PeerKind<K> = "scalar">(other: Lit<T> | PeerArg<K, K2, Divisor<T>, boolean>): Val<CombineKind<K, K2>, Remainder<T>, true>;
   /** Exponentiation (`x ^ exponent`). NULL when the base or the exponent is (decisions/0026). */
   pow(exponent: number): Val<K, FloatOf<T>, N>;
-  pow<K2 extends PeerKind<K>, N2 extends boolean>(exponent: Typed<K2, NumLike, N2>): Val<CombineKind<K, K2>, FloatOf<T>, Or<N, N2>>;
+  pow<N2 extends boolean, K2 extends PeerKind<K> = "scalar">(exponent: PeerArg<K, K2, NumLike, N2>): Val<CombineKind<K, K2>, FloatOf<T>, Or<N, N2>>;
   /** Arithmetic negation (`-x`). */
   neg(): Val<K, Negated<T>, N>;
   /** Absolute value (`|x|`). */
@@ -2414,10 +2430,10 @@ export interface FloatOps<K extends Kind, N extends boolean> {
 export interface BoolOps<K extends Kind, N extends boolean> {
   /** Logical conjunction (`AND`). */
   and(other: boolean): Val<K, TBool, N>;
-  and<K2 extends PeerKind<K>, N2 extends boolean>(other: Typed<K2, TBool | TAny, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
+  and<N2 extends boolean, K2 extends PeerKind<K> = "scalar">(other: PeerArg<K, K2, TBool | TAny, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
   /** Logical disjunction (`OR`). */
   or(other: boolean): Val<K, TBool, N>;
-  or<K2 extends PeerKind<K>, N2 extends boolean>(other: Typed<K2, TBool | TAny, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
+  or<N2 extends boolean, K2 extends PeerKind<K> = "scalar">(other: PeerArg<K, K2, TBool | TAny, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
   /** Logical negation (`NOT`). */
   not(): Val<K, TBool, N>;
 }
@@ -3080,6 +3096,9 @@ export interface SortOps {
   desc(options?: SortKeyOptions): SortKeySpec<RowValue>;
 }
 
+type AggOrConst<T extends ValidType = ValidType, N extends boolean = boolean> = Typed<"agg" | "scalar", T, N> | ConstTyped<T, N>;
+type BoolAggOrConst = Typed<"agg" | "scalar", TBool | TAny, boolean> | ConstTyped<TBool | TAny, boolean>;
+
 export type Val<K extends Kind, T extends DType, N extends boolean> =
   [T] extends [TInvalid<infer Msg>]
     ? InvalidVal<Msg>
@@ -3140,11 +3159,12 @@ type LitAggOps<T extends ValidType, N extends boolean> =
     : unknown);
 
 /**
- * A typed literal expression returned by `lit(value, type)` (decision 0202).
- * Assignable to `Expr<T, N>` (so ternaries like `cond ? r.col : lit(0, t.Float64)` collapse cleanly to `Expr<T, N>`)
- * while also allowing binary arithmetic, comparison, and boolean operations with aggregate reductions (`Agg`).
+ * A row-independent constant expression returned by `lit(value, type)`, typed `param(name, type)`,
+ * `ago()`, `agoDate()`, and `now()` (decisions 0202, 0203).
+ * Assignable to `Expr<T, N>` (so ternaries like `cond ? r.col : param("x", t.Float64)` collapse cleanly to `Expr<T, N>`)
+ * while also composing with aggregate reductions (`Agg`) on either side.
  */
-export type LitExpr<T extends ValidType = ValidType, N extends boolean = boolean> = Expr<T, N> & LitAggOps<T, N>;
+export type LitExpr<T extends ValidType = ValidType, N extends boolean = boolean> = Expr<T, N> & LitAggOps<T, N> & ConstExpr;
 
 // ---- Free-standing constructors ---------------------------------------------
 
@@ -3294,14 +3314,14 @@ export declare function coalesce<
   T extends ValidType,
   N1 extends boolean,
   const Rest extends readonly [
-    Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, Peer<NoInfer<T>>, boolean> | null,
-    ...(Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, Peer<NoInfer<T>>, boolean> | null)[],
+    Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, Peer<NoInfer<T>>, boolean> | ConstTyped<Peer<NoInfer<T>>, boolean> | null,
+    ...(Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, Peer<NoInfer<T>>, boolean> | ConstTyped<Peer<NoInfer<T>>, boolean> | null)[],
   ],
 >(first: Typed<K, T, N1>, ...rest: Rest): Val<CombinePartsKind<K, Rest>, T, AndBool<N1, AllNull<Rest>>>;
 export declare function coalesce<
   K extends Kind,
   T extends ValidType,
-  const Rest extends readonly (Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, Peer<NoInfer<T>>, boolean> | null)[],
+  const Rest extends readonly (Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, Peer<NoInfer<T>>, boolean> | ConstTyped<Peer<NoInfer<T>>, boolean> | null)[],
 >(
   first: Lit<NoInfer<T>> | Placeholder<string>,
   second: Typed<K, T, boolean>,
@@ -3311,7 +3331,7 @@ export declare function coalesce<
   K extends Kind,
   T extends ValidType,
   N2 extends boolean,
-  const Rest extends readonly (Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, Peer<NoInfer<T>>, boolean> | null)[],
+  const Rest extends readonly (Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, Peer<NoInfer<T>>, boolean> | ConstTyped<Peer<NoInfer<T>>, boolean> | null)[],
 >(first: Lit<NoInfer<T>> | Placeholder<string> | null, second: Typed<K, T, N2>, ...rest: Rest): Val<CombinePartsKind<K, Rest>, T, AndBool<N2, AllNull<Rest>>>;
 
 type IsSingleCol<S extends Schema> =
@@ -3337,15 +3357,15 @@ export declare function greatest<
   T extends OrderableType,
   N1 extends boolean,
   const Rest extends readonly [
-    Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>,
-    ...(Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>)[],
+    Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean> | ConstTyped<OrderPeer<NoInfer<T>>, boolean>,
+    ...(Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean> | ConstTyped<OrderPeer<NoInfer<T>>, boolean>)[],
   ],
 >(first: Typed<K, T, N1>, ...rest: Rest): Val<CombinePartsKind<K, Rest>, T, Or<N1, AnyPartNull<Rest>>>;
 export declare function greatest<
   K extends Kind,
   T extends OrderableType,
   N2 extends boolean,
-  const Rest extends readonly (Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>)[],
+  const Rest extends readonly (Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean> | ConstTyped<OrderPeer<NoInfer<T>>, boolean>)[],
 >(first: Lit<NoInfer<T>> | Placeholder<string>, second: Typed<K, T, N2>, ...rest: Rest): Val<CombinePartsKind<K, Rest>, T, Or<N2, AnyPartNull<Rest>>>;
 
 /** Minimum value across two or more ordered expressions, literals, or untyped parameters; propagates NULL and float NaN. */
@@ -3354,15 +3374,15 @@ export declare function least<
   T extends OrderableType,
   N1 extends boolean,
   const Rest extends readonly [
-    Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>,
-    ...(Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>)[],
+    Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean> | ConstTyped<OrderPeer<NoInfer<T>>, boolean>,
+    ...(Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean> | ConstTyped<OrderPeer<NoInfer<T>>, boolean>)[],
   ],
 >(first: Typed<K, T, N1>, ...rest: Rest): Val<CombinePartsKind<K, Rest>, T, Or<N1, AnyPartNull<Rest>>>;
 export declare function least<
   K extends Kind,
   T extends OrderableType,
   N2 extends boolean,
-  const Rest extends readonly (Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean>)[],
+  const Rest extends readonly (Lit<NoInfer<T>> | Placeholder<string> | Typed<PeerKind<K>, OrderPeer<NoInfer<T>>, boolean> | ConstTyped<OrderPeer<NoInfer<T>>, boolean>)[],
 >(first: Lit<NoInfer<T>> | Placeholder<string>, second: Typed<K, T, N2>, ...rest: Rest): Val<CombinePartsKind<K, Rest>, T, Or<N2, AnyPartNull<Rest>>>;
 
 /** Ascending sort key for `sortBy` and `orderBy`: `asc("col")`, `asc(r.x, { nulls: "first" })` (§5.2, decision 0080). */
@@ -3388,21 +3408,21 @@ export declare function lit<T extends ValidType, N extends boolean, V extends Li
  */
 export interface ParamBuilder {
   <const Name extends string>(name: Name): Placeholder<Name, true>;
-  <T extends ValidType, N extends boolean>(name: string, type: TypeSpec<T, N>): Expr<T, N>;
+  <T extends ValidType, N extends boolean>(name: string, type: TypeSpec<T, N>): LitExpr<T, N>;
   optional<const Name extends string>(name: Name): Placeholder<Name, false>;
-  optional<T extends ValidType, N extends boolean>(name: string, type: TypeSpec<T, N>): Expr<T, N>;
+  optional<T extends ValidType, N extends boolean>(name: string, type: TypeSpec<T, N>): LitExpr<T, N>;
 }
 
 export declare const param: ParamBuilder;
 
-/** "Now" minus `back`. Stays relative in permalinks and sealed queries (§11.3). */
-export declare function ago(back: FixedDurationInput): Expr<TTime, false>;
+/** "Now" minus `back`. Stays relative in permalinks and sealed queries (§11.3, decision 0203). */
+export declare function ago(back: FixedDurationInput): LitExpr<TTime, false>;
 
-/** "Now" minus `back` as a `Date32` calendar date in `tz` (default `"UTC"`). Stays relative in permalinks and sealed queries (§11.3, decisions 0069, 0184). */
-export declare function agoDate(back: FixedDurationInput, options?: { readonly tz?: string }): Expr<TDate, false>;
+/** "Now" minus `back` as a `Date32` calendar date in `tz` (default `"UTC"`). Stays relative in permalinks and sealed queries (§11.3, decisions 0069, 0184, 0203). */
+export declare function agoDate(back: FixedDurationInput, options?: { readonly tz?: string }): LitExpr<TDate, false>;
 
-/** The relative current instant ("now", zero offset). Stays relative in permalinks and sealed queries (§11.3, decision 0107). */
-export declare function now(): Expr<TTime, false>;
+/** The relative current instant ("now", zero offset). Stays relative in permalinks and sealed queries (§11.3, decisions 0107, 0203). */
+export declare function now(): LitExpr<TTime, false>;
 
 /** Omitted entry skipped by `all()` and `any()` (decision 0184). */
 export type OmittedPred = undefined;
@@ -3410,19 +3430,19 @@ export type OmittedPred = undefined;
 /** Variadic logical conjunction (`AND`) over row or aggregate predicates, skipping omitted entries; empty yields `lit(true, t.Bool)` (decision 0184). */
 export declare function all(...preds: readonly OmittedPred[]): Expr<TBool, false>;
 export declare function all<const P extends readonly (BoolValue | OmittedPred)[]>(...preds: P): Expr<TBool, AnyPartNull<P>>;
-export declare function all<const P extends readonly (BoolAggValue | OmittedPred)[]>(...preds: P): Agg<TBool, AnyPartNull<P>>;
+export declare function all<const P extends readonly (BoolAggOrConst | OmittedPred)[]>(...preds: P): Agg<TBool, AnyPartNull<P>>;
 
 /** Variadic logical disjunction (`OR`) over row or aggregate predicates, skipping omitted entries; empty yields `lit(false, t.Bool)` (decision 0184). */
 export declare function any(...preds: readonly OmittedPred[]): Expr<TBool, false>;
 export declare function any<const P extends readonly (BoolValue | OmittedPred)[]>(...preds: P): Expr<TBool, AnyPartNull<P>>;
-export declare function any<const P extends readonly (BoolAggValue | OmittedPred)[]>(...preds: P): Agg<TBool, AnyPartNull<P>>;
+export declare function any<const P extends readonly (BoolAggOrConst | OmittedPred)[]>(...preds: P): Agg<TBool, AnyPartNull<P>>;
 
 /** Bare scalar literal accepted by `concat()` and `concatWs()`. */
 export type ConcatScalar = string | number | bigint | boolean;
 /** Row or scalar operand accepted by `concat()` and `concatWs()` (non-string scalars auto-cast to `String`). */
 export type ConcatRowPart = ConcatScalar | Placeholder<string> | Typed<"row" | "scalar", ScalarCastType, boolean> | null;
 /** Aggregate or scalar operand accepted by `concat()` and `concatWs()` (non-string scalars auto-cast to `String`). */
-export type ConcatAggPart = ConcatScalar | Placeholder<string> | Typed<"agg" | "scalar", ScalarCastType, boolean> | null;
+export type ConcatAggPart = ConcatScalar | Placeholder<string> | AggOrConst<ScalarCastType, boolean> | null;
 
 type ConcatNull<P extends readonly unknown[]> = P extends readonly [infer H, ...infer T]
   ? [H] extends [null]
@@ -3454,163 +3474,278 @@ type WhenValNull<V> =
   : V extends Typed<Kind, ValidType, infer N> ? N
   : false;
 
-/** `if / else if / else` over row or aggregate expressions or homogeneous bare JavaScript literals, supporting both `when([[cond, val], ...], otherwise?)` and 3-arg `when(cond, thenVal, elseVal?)` (decisions 0118, 0182, 0184). */
-export declare function when<O extends string | null | undefined = undefined>(
-  branches: readonly (readonly [condition: BoolValue, value: string])[],
-  otherwise?: O,
-): Expr<TStr, WhenLitNull<O>>;
-export declare function when<O extends boolean | null | undefined = undefined>(
-  branches: readonly (readonly [condition: BoolValue, value: boolean])[],
-  otherwise?: O,
-): Expr<TBool, WhenLitNull<O>>;
-export declare function when<O extends bigint | null | undefined = undefined>(
-  branches: readonly (readonly [condition: BoolValue, value: bigint])[],
-  otherwise?: O,
-): Expr<TInt<64, true>, WhenLitNull<O>>;
-export declare function when<O extends number | null | undefined = undefined>(
-  branches: readonly (readonly [condition: BoolValue, value: number])[],
-  otherwise?: O,
-): Expr<TFloat, WhenLitNull<O>>;
-export declare function when<O extends Date | null | undefined = undefined>(
-  branches: readonly (readonly [condition: BoolValue, value: Date])[],
-  otherwise?: O,
-): Expr<TTime, WhenLitNull<O>>;
-export declare function when<
-  T extends ValidType,
-  NO extends boolean,
-  N1 extends boolean = false,
->(
-  branches: readonly (readonly [condition: BoolValue, value: Typed<"row" | "scalar", T, N1> | Lit<NoInfer<T>>])[],
-  otherwise: Typed<"row" | "scalar", T, NO>,
-): Expr<T, true extends N1 | NO ? true : false>;
-export declare function when<
-  T extends ValidType,
-  N1 extends boolean,
-  N2 extends boolean = false,
-  O extends Typed<"row" | "scalar", NoInfer<T>, boolean> | Lit<NoInfer<T>> | null | undefined = undefined,
->(
-  branches: readonly [
-    readonly [condition: BoolValue, value: Typed<"row" | "scalar", T, N1>],
-    ...(readonly [condition: BoolValue, value: Typed<"row" | "scalar", NoInfer<T>, N2> | Lit<NoInfer<T>>])[],
-  ],
-  otherwise?: O,
-): Expr<T, true extends N1 | N2 | WhenValNull<O> ? true : false>;
-export declare function when<
-  T extends ValidType,
-  N extends boolean,
-  O extends Typed<"row" | "scalar", NoInfer<T>, boolean> | Lit<NoInfer<T>> | null | undefined = undefined,
->(
-  branches: readonly (readonly [condition: BoolValue, value: Typed<"row" | "scalar", T, N>])[],
-  otherwise?: O,
-): Expr<T, true extends N | WhenValNull<O> ? true : false>;
+type WidenIntPairs<P, HasS extends boolean> =
+  [256, true] extends P ? TInt<256, true> :
+  [256, false] extends P ? (HasS extends true ? never : TInt<256, false>) :
+  [128, false] extends P ? (HasS extends true ? TInt<256, true> : TInt<128, false>) :
+  [128, true] extends P ? TInt<128, true> :
+  [64, false] extends P ? (HasS extends true ? TInt<128, true> : TInt<64, false>) :
+  [64, true] extends P ? TInt<64, true> :
+  [32, false] extends P ? (HasS extends true ? TInt<64, true> : TInt<32, false>) :
+  [32, true] extends P ? TInt<32, true> :
+  [16, false] extends P ? (HasS extends true ? TInt<32, true> : TInt<16, false>) :
+  [16, true] extends P ? TInt<16, true> :
+  [8, false] extends P ? (HasS extends true ? TInt<16, true> : TInt<8, false>) :
+  TInt<8, true>;
+
+type WidenIntUnion<U extends TInt> = WidenIntPairs<
+  U extends TInt<infer W, infer S, number> ? [W, S] : never,
+  true extends (U extends TInt<IntWidth, true, number> ? true : false) ? true : false
+>;
+
+type WidenNonAny<E extends ValidType> =
+  [E] extends [never] ? TAny :
+  [E] extends [TInt] ? WidenIntUnion<E> :
+  E;
+
+type WidenNumericUnion<U extends ValidType> =
+  [U] extends [never] ? never :
+  TFloat extends U ? TFloat :
+  TDecimal extends U ? TDecimal :
+  WidenNonAny<Exclude<U, TAny>>;
+
+type WhenExtractDType<V> = V extends Typed<Kind, infer U, boolean> ? U : never;
+type WhenMerge<A extends ValidType, B extends ValidType> =
+  [B] extends [never] ? A :
+  [Exclude<B, A | TAny>] extends [never] ? A :
+  [A] extends [TAny] ? WidenNumericUnion<B> :
+  [A] extends [TFloat] ? TFloat :
+  [A] extends [TDecimal] ? TDecimal :
+  [A] extends [TInt] ? WidenNumericUnion<A | B> :
+  A;
+type WhenMergeDType<A extends ValidType, B> = WhenMerge<A, WhenExtractDType<B>>;
+
 type WhenLitScalar = string | boolean | bigint | number | Date;
-type WhenLitPeer<V extends WhenLitScalar> =
+type WhenArrLit =
+  | readonly (string | null)[]
+  | readonly (boolean | null)[]
+  | readonly (bigint | null)[]
+  | readonly (number | null)[]
+  | readonly (Date | null)[];
+type WhenLitValue = WhenLitScalar | WhenArrLit;
+
+type WhenArrElemPeer<E> =
+  [E] extends [never] ? never :
+  [E] extends [string] ? readonly (string | null)[] :
+  [E] extends [boolean] ? readonly (boolean | null)[] :
+  [E] extends [bigint] ? readonly (bigint | null)[] :
+  [E] extends [number] ? readonly (number | null)[] :
+  [E] extends [Date] ? readonly (Date | null)[] :
+  never;
+type WhenLitPeer<V extends WhenLitValue> =
   [V] extends [string] ? string :
   [V] extends [boolean] ? boolean :
   [V] extends [bigint] ? bigint :
   [V] extends [number] ? number :
   [V] extends [Date] ? Date :
+  V extends readonly (infer E)[] ? WhenArrElemPeer<Exclude<E, null>> : never;
+
+type ArrElemNull<V> = true extends (V extends readonly (infer E)[] ? (null extends E ? true : false) : false) ? true : false;
+type WhenArrElemDType<E, N extends boolean> =
+  [E] extends [never] ? never :
+  [E] extends [string] ? TArray<TStr, N> :
+  [E] extends [boolean] ? TArray<TBool, N> :
+  [E] extends [bigint] ? TArray<TInt<64, true>, N> :
+  [E] extends [number] ? TArray<TFloat, N> :
+  [E] extends [Date] ? TArray<TTime, N> :
   never;
-type WhenLitDType<V extends WhenLitScalar> =
+type WhenLitDType<V extends WhenLitValue, Extra = undefined> =
   [V] extends [string] ? TStr :
   [V] extends [boolean] ? TBool :
   [V] extends [bigint] ? TInt<64, true> :
   [V] extends [number] ? TFloat :
   [V] extends [Date] ? TTime :
-  never;
+  V extends readonly (infer E)[] ? WhenArrElemDType<Exclude<E, null>, ArrElemNull<V | Extra>> : never;
 
-export declare function when<T extends ValidType, NO extends boolean>(
-  condition: BoolValue,
-  thenValue: Lit<NoInfer<T>>,
-  elseValue: Typed<"row" | "scalar", T, NO>,
-): Expr<T, NO>;
+/** `if / else if / else` over row or aggregate expressions, bare JavaScript scalar/array literals, `null` branches, or untyped parameters, supporting both `when([[cond, val], ...], otherwise?)` and 3-arg `when(cond, thenVal, elseVal?)` (decisions 0118, 0182, 0184, 0203). */
 export declare function when<
-  V extends WhenLitScalar,
-  O extends WhenLitPeer<V> | null | undefined = undefined,
+  V extends WhenLitValue,
+  B2 extends WhenLitPeer<V> | Placeholder<string> | null = never,
+  O extends WhenLitPeer<V> | Placeholder<string> | null | undefined = undefined,
+>(
+  branches: readonly [
+    readonly [condition: BoolValue, value: V],
+    ...(readonly [condition: BoolValue, value: B2])[],
+  ],
+  otherwise?: O,
+): Expr<WhenLitDType<V, B2 | O>, true extends WhenValNull<B2> | WhenLitNull<O> ? true : false>;
+export declare function when<
+  V extends WhenLitValue,
+  B extends WhenLitPeer<V> | Placeholder<string> | null = never,
+>(
+  branches: readonly (readonly [condition: BoolValue, value: B])[],
+  otherwise: V,
+): Expr<WhenLitDType<V, B>, true extends WhenValNull<B> ? true : false>;
+export declare function when<
+  T extends ValidType,
+  NO extends boolean,
+  B extends Typed<"row" | "scalar", FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | Placeholder<string> | null = never,
+>(
+  branches: readonly (readonly [condition: BoolValue, value: B])[],
+  otherwise: Typed<"row" | "scalar", T, NO>,
+): Expr<WhenMergeDType<T, B>, true extends WhenValNull<B> | NO ? true : false>;
+export declare function when<
+  T extends ValidType,
+  N1 extends boolean,
+  B2 extends Typed<"row" | "scalar", FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | Placeholder<string> | null = never,
+  O extends Typed<"row" | "scalar", FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | Placeholder<string> | null | undefined = undefined,
+>(
+  branches: readonly [
+    readonly [condition: BoolValue, value: Typed<"row" | "scalar", T, N1>],
+    ...(readonly [condition: BoolValue, value: B2])[],
+  ],
+  otherwise?: O,
+): Expr<WhenMergeDType<T, B2 | O>, true extends N1 | WhenValNull<B2> | WhenValNull<O> ? true : false>;
+export declare function when<
+  T extends ValidType,
+  N extends boolean,
+  B1 extends Lit<NoInfer<T>> | Placeholder<string> | null,
+  B2 extends Typed<"row" | "scalar", FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | Placeholder<string> | null = never,
+  O extends Typed<"row" | "scalar", FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | Placeholder<string> | null | undefined = undefined,
+>(
+  branches: readonly [
+    readonly [condition: BoolValue, value: B1],
+    readonly [condition: BoolValue, value: Typed<"row" | "scalar", T, N>],
+    ...(readonly [condition: BoolValue, value: B2])[],
+  ],
+  otherwise?: O,
+): Expr<WhenMergeDType<T, B2 | O>, true extends N | WhenValNull<B1> | WhenValNull<B2> | WhenValNull<O> ? true : false>;
+export declare function when<
+  T extends ValidType,
+  N extends boolean,
+  O extends Typed<"row" | "scalar", FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | Placeholder<string> | null | undefined = undefined,
+>(
+  branches: readonly (readonly [condition: BoolValue, value: Typed<"row" | "scalar", T, N>])[],
+  otherwise?: O,
+): Expr<WhenMergeDType<T, O>, true extends N | WhenValNull<O> ? true : false>;
+export declare function when<
+  T extends ValidType,
+  NO extends boolean,
+  TV extends Lit<NoInfer<T>> | Placeholder<string> | null,
+>(
+  condition: BoolValue,
+  thenValue: TV,
+  elseValue: Typed<"row" | "scalar", T, NO>,
+): Expr<T, true extends NO | WhenValNull<TV> ? true : false>;
+export declare function when<
+  V extends WhenLitValue,
+  O extends WhenLitPeer<V> | Placeholder<string> | null | undefined = undefined,
 >(
   condition: BoolValue,
   thenValue: V,
   elseValue?: O,
-): Expr<WhenLitDType<V>, WhenLitNull<O>>;
+): Expr<WhenLitDType<V, O>, WhenLitNull<O>>;
+export declare function when<
+  V extends WhenLitValue,
+  TV extends WhenLitPeer<V> | Placeholder<string> | null,
+>(
+  condition: BoolValue,
+  thenValue: TV,
+  elseValue: V,
+): Expr<WhenLitDType<V, TV>, true extends WhenValNull<TV> ? true : false>;
 export declare function when<
   T extends ValidType,
   N1 extends boolean,
-  O extends Typed<"row" | "scalar", NoInfer<T>, boolean> | Lit<NoInfer<T>> | null | undefined = undefined,
+  O extends Typed<"row" | "scalar", FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | Placeholder<string> | null | undefined = undefined,
 >(
   condition: BoolValue,
   thenValue: Typed<"row" | "scalar", T, N1>,
   elseValue?: O,
-): Expr<T, true extends N1 | WhenValNull<O> ? true : false>;
-export declare function when<O extends string | null | undefined = undefined>(
-  branches: readonly (readonly [condition: BoolAggValue, value: string])[],
+): Expr<WhenMergeDType<T, O>, true extends N1 | WhenValNull<O> ? true : false>;
+export declare function when<
+  V extends WhenLitValue,
+  B2 extends WhenLitPeer<V> | Placeholder<string> | null = never,
+  O extends WhenLitPeer<V> | Placeholder<string> | null | undefined = undefined,
+>(
+  branches: readonly [
+    readonly [condition: BoolAggOrConst, value: V],
+    ...(readonly [condition: BoolAggOrConst, value: B2])[],
+  ],
   otherwise?: O,
-): Agg<TStr, WhenLitNull<O>>;
-export declare function when<O extends boolean | null | undefined = undefined>(
-  branches: readonly (readonly [condition: BoolAggValue, value: boolean])[],
-  otherwise?: O,
-): Agg<TBool, WhenLitNull<O>>;
-export declare function when<O extends bigint | null | undefined = undefined>(
-  branches: readonly (readonly [condition: BoolAggValue, value: bigint])[],
-  otherwise?: O,
-): Agg<TInt<64, true>, WhenLitNull<O>>;
-export declare function when<O extends number | null | undefined = undefined>(
-  branches: readonly (readonly [condition: BoolAggValue, value: number])[],
-  otherwise?: O,
-): Agg<TFloat, WhenLitNull<O>>;
-export declare function when<O extends Date | null | undefined = undefined>(
-  branches: readonly (readonly [condition: BoolAggValue, value: Date])[],
-  otherwise?: O,
-): Agg<TTime, WhenLitNull<O>>;
+): Agg<WhenLitDType<V, B2 | O>, true extends WhenValNull<B2> | WhenLitNull<O> ? true : false>;
+export declare function when<
+  V extends WhenLitValue,
+  B extends WhenLitPeer<V> | Placeholder<string> | null = never,
+>(
+  branches: readonly (readonly [condition: BoolAggOrConst, value: B])[],
+  otherwise: V,
+): Agg<WhenLitDType<V, B>, true extends WhenValNull<B> ? true : false>;
 export declare function when<
   T extends ValidType,
   NO extends boolean,
-  N1 extends boolean = false,
+  B extends AggOrConst<FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | Placeholder<string> | null = never,
 >(
-  branches: readonly (readonly [condition: BoolAggValue, value: Typed<"agg" | "scalar", T, N1> | Lit<NoInfer<T>>])[],
-  otherwise: Typed<"agg" | "scalar", T, NO>,
-): Agg<T, true extends N1 | NO ? true : false>;
+  branches: readonly (readonly [condition: BoolAggOrConst, value: B])[],
+  otherwise: AggOrConst<T, NO>,
+): Agg<WhenMergeDType<T, B>, true extends WhenValNull<B> | NO ? true : false>;
 export declare function when<
   T extends ValidType,
   N1 extends boolean,
-  N2 extends boolean = false,
-  O extends Typed<"agg" | "scalar", NoInfer<T>, boolean> | Lit<NoInfer<T>> | null | undefined = undefined,
+  B2 extends AggOrConst<FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | Placeholder<string> | null = never,
+  O extends AggOrConst<FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | Placeholder<string> | null | undefined = undefined,
 >(
   branches: readonly [
-    readonly [condition: BoolAggValue, value: Typed<"agg" | "scalar", T, N1>],
-    ...(readonly [condition: BoolAggValue, value: Typed<"agg" | "scalar", NoInfer<T>, N2> | Lit<NoInfer<T>>])[],
+    readonly [condition: BoolAggOrConst, value: AggOrConst<T, N1>],
+    ...(readonly [condition: BoolAggOrConst, value: B2])[],
   ],
   otherwise?: O,
-): Agg<T, true extends N1 | N2 | WhenValNull<O> ? true : false>;
+): Agg<WhenMergeDType<T, B2 | O>, true extends N1 | WhenValNull<B2> | WhenValNull<O> ? true : false>;
 export declare function when<
   T extends ValidType,
   N extends boolean,
-  O extends Typed<"agg" | "scalar", NoInfer<T>, boolean> | Lit<NoInfer<T>> | null | undefined = undefined,
+  B1 extends Lit<NoInfer<T>> | Placeholder<string> | null,
+  B2 extends AggOrConst<FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | Placeholder<string> | null = never,
+  O extends AggOrConst<FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | Placeholder<string> | null | undefined = undefined,
 >(
-  branches: readonly (readonly [condition: BoolAggValue, value: Typed<"agg" | "scalar", T, N>])[],
+  branches: readonly [
+    readonly [condition: BoolAggOrConst, value: B1],
+    readonly [condition: BoolAggOrConst, value: AggOrConst<T, N>],
+    ...(readonly [condition: BoolAggOrConst, value: B2])[],
+  ],
   otherwise?: O,
-): Agg<T, true extends N | WhenValNull<O> ? true : false>;
-export declare function when<T extends ValidType, NO extends boolean>(
-  condition: BoolAggValue,
-  thenValue: Lit<NoInfer<T>>,
-  elseValue: Typed<"agg" | "scalar", T, NO>,
-): Agg<T, NO>;
+): Agg<WhenMergeDType<T, B2 | O>, true extends N | WhenValNull<B1> | WhenValNull<B2> | WhenValNull<O> ? true : false>;
 export declare function when<
-  V extends WhenLitScalar,
-  O extends WhenLitPeer<V> | null | undefined = undefined,
+  T extends ValidType,
+  N extends boolean,
+  O extends AggOrConst<FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | Placeholder<string> | null | undefined = undefined,
 >(
-  condition: BoolAggValue,
+  branches: readonly (readonly [condition: BoolAggOrConst, value: AggOrConst<T, N>])[],
+  otherwise?: O,
+): Agg<WhenMergeDType<T, O>, true extends N | WhenValNull<O> ? true : false>;
+export declare function when<
+  T extends ValidType,
+  NO extends boolean,
+  TV extends Lit<NoInfer<T>> | Placeholder<string> | null,
+>(
+  condition: BoolAggOrConst,
+  thenValue: TV,
+  elseValue: AggOrConst<T, NO>,
+): Agg<T, true extends NO | WhenValNull<TV> ? true : false>;
+export declare function when<
+  V extends WhenLitValue,
+  O extends WhenLitPeer<V> | Placeholder<string> | null | undefined = undefined,
+>(
+  condition: BoolAggOrConst,
   thenValue: V,
   elseValue?: O,
-): Agg<WhenLitDType<V>, WhenLitNull<O>>;
+): Agg<WhenLitDType<V, O>, WhenLitNull<O>>;
+export declare function when<
+  V extends WhenLitValue,
+  TV extends WhenLitPeer<V> | Placeholder<string> | null,
+>(
+  condition: BoolAggOrConst,
+  thenValue: TV,
+  elseValue: V,
+): Agg<WhenLitDType<V, TV>, true extends WhenValNull<TV> ? true : false>;
 export declare function when<
   T extends ValidType,
   N1 extends boolean,
-  O extends Typed<"agg" | "scalar", NoInfer<T>, boolean> | Lit<NoInfer<T>> | null | undefined = undefined,
+  O extends AggOrConst<FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | Placeholder<string> | null | undefined = undefined,
 >(
-  condition: BoolAggValue,
-  thenValue: Typed<"agg" | "scalar", T, N1>,
+  condition: BoolAggOrConst,
+  thenValue: AggOrConst<T, N1>,
   elseValue?: O,
-): Agg<T, true extends N1 | WhenValNull<O> ? true : false>;
+): Agg<WhenMergeDType<T, O>, true extends N1 | WhenValNull<O> ? true : false>;
 
 /** Value accepted as a dictionary lookup key or default expression (O-20, decision 0111). */
 export type DictKeyInput = RowValue | number | bigint | string | boolean | Date | Placeholder<string, boolean>;

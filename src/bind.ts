@@ -27,7 +27,7 @@ import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.t
 import { RULES, rewrite, testing } from "./rewrite.ts";
 import { derivedRoleAdvisories, report, type Facts } from "./roles.ts";
 import { ROOT_PLACE, isApart, keep, mentions, placePath, print, quote, rawQuerySourceKey, rollupOmittedOf, sidesOf, slotType, sourceKey, stepPlace, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Place, type ResolvedDict, type Seen, type UserParam } from "./sql.ts";
-import { ANY, BOOL, castOneSide, comparable, fullKeyType, joinKeys, nullable, t, temporalCastRefusal, type RType } from "./types.ts";
+import { ANY, BOOL, castOneSide, comparable, fullKeyType, isNumeric, joinKeys, nullable, t, temporalCastRefusal, type RType } from "./types.ts";
 import { canonical, compareCanonical, compileSafeRegex, type Canonical } from "./value.ts";
 import cells from "../spec/data/cells.json" with { type: "json" };
 
@@ -908,11 +908,42 @@ class Binder {
           const fill = this.#at(["branches", 0, 1], () => (untyped(fillNode) ? this.#use(fillNode, base.rt, criterion, false) : ex(fillNode, base)));
           return base.fillNull(fill);
         }
-        const otherwise = node.otherwise !== null ? this.#at(["otherwise"], () => ex(node.otherwise!)) : undefined;
-        const branches = node.branches.map(([cond, val], i) => [
-          this.#at(["branches", i, 0], () => this.ex(cond, c, false)),
-          this.#at(["branches", i, 1], () => ex(val, untyped(val) ? otherwise : undefined)),
-        ] as const);
+        const boundConds = node.branches.map(([cond], i) => this.#at(["branches", i, 0], () => this.ex(cond, c, false)));
+        const boundVals: (Ex | Placeholder | undefined)[] = new Array(node.branches.length);
+        let peerRt: RType | undefined;
+        const mergePeer = (rt: RType): void => {
+          if (rt.kind === "any" || rt.text === "") return;
+          const base = nullable(rt, false);
+          if (!peerRt) {
+            peerRt = base;
+          } else if (peerRt.text !== base.text && isNumeric(peerRt) && isNumeric(base)) {
+            const merged = fullKeyType(peerRt, base);
+            if (typeof merged !== "string") peerRt = nullable(merged, false);
+          }
+        };
+        for (let i = 0; i < node.branches.length; i++) {
+          const val = node.branches[i]![1];
+          if (!untyped(val)) {
+            const bound = this.#at(["branches", i, 1], () => ex(val));
+            boundVals[i] = bound;
+            mergePeer(bound.rt);
+          }
+        }
+        let otherwise: Ex | Placeholder | undefined;
+        if (node.otherwise !== null && !untyped(node.otherwise)) {
+          otherwise = this.#at(["otherwise"], () => ex(node.otherwise!));
+          mergePeer(otherwise.rt);
+        }
+        for (let i = 0; i < node.branches.length; i++) {
+          const val = node.branches[i]![1];
+          if (untyped(val)) {
+            boundVals[i] = this.#at(["branches", i, 1], () => this.#use(val, peerRt, criterion, false));
+          }
+        }
+        if (node.otherwise !== null && untyped(node.otherwise)) {
+          otherwise = this.#at(["otherwise"], () => this.#use(node.otherwise as Param, peerRt, criterion, false));
+        }
+        const branches = boundConds.map((cond, i) => [cond, boundVals[i]!] as const);
         const made = when(branches, otherwise);
         if (node.otherwise === null && !SCALAR_KIND.test(made.rt.kind)) {
           return notYet(`Compiling when() without otherwise for ${made.rt.text || made.rt.kind}`);

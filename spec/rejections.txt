@@ -267,3 +267,12 @@ TS2322  unknown column in unpivot columns rejected
 TS2345  cannot mix row expression with aggregate reduction
 TS2345  aggregate produced by lit().sub(agg) is not a row expression
 TS2345  aggregate boolean produced by lit().lt(agg) is not a row filter predicate
+TS2769  cannot multiply aggregate by a bare row column
+TS2345  standalone typed param is not an aggregate measure
+TS2345  standalone ago() is not an aggregate measure
+TS2769  all-null when() has no value type
+TS2769  all-null pairs when() has no value type
+TS2769  untyped params without a typed sibling have no value type
+TS2769  lossy numeric widening Int64 + Float64 is rejected in when()
+TS2769  lossy numeric widening Decimal + Float64 is rejected in when()
+TS2769  empty array literals without a typed sibling have no element type

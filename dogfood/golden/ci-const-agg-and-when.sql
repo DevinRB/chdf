@@ -1,0 +1,31 @@
+-- ci-const-agg-and-when: Per workflow, what are the parameter-scaled total duration, recent-activity flags against ago()/now(), capped total via aggregate when(), and open-issue array/null/param/widened when() summaries?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .groupBy(workflow: workflow).agg(scaled_s: duration_s.sum().mul($scale:Float64).round(decimals: 2), capped_s: case([duration_s.sum().gt($min_s:UInt64), duration_s.sum()], else: $fallback_s:UInt64), recent: created_at.max().gt(ago(30d)), before_now: created_at.max().lt(now()))
+--     .join(scan(chdf, issues).select(open_labels: case([state.eq('open':Enum8('open' = 1, 'closed' = 2)), labels], else: []:Array(LowCardinality(String))), open_num: case([state.eq('closed':Enum8('open' = 1, 'closed' = 2)), null:Nullable(UInt32)], else: number), bucket: case([state.eq('open':Enum8('open' = 1, 'closed' = 2)), $open_tag], else: 'done':String), widened_num: case([dropped, 0:UInt8], else: number)).agg(open_issues: open_num.count(), labeled_open: count().where(open_labels.arr.len().gt(0:UInt64)), open_bucket_rows: count().where(bucket.eq('active':String)), max_widened: widened_num.max()), on: [], how: 'cross')
+--     .sortBy(workflow.asc())
+-- plan 3bcfc0b8b47fd15743e8afb1bc4d5058
+SELECT _chdf_2.`_chdf_l0` AS `workflow`, _chdf_2.`_chdf_l1` AS `scaled_s`, _chdf_2.`_chdf_l2` AS `capped_s`, toBool(_chdf_2.`_chdf_l3`) AS `recent`, toBool(_chdf_2.`_chdf_l4`) AS `before_now`, _chdf_3.`_chdf_r0` AS `open_issues`, _chdf_3.`_chdf_r1` AS `labeled_open`, _chdf_3.`_chdf_r2` AS `open_bucket_rows`, _chdf_3.`_chdf_r3` AS `max_widened` FROM (SELECT _chdf_0.`workflow` AS `_chdf_l0`, roundBankers((ifNull(sum(_chdf_0.`duration_s`), 0) * {scale:Float64}), {_chdf_p1:Int8}) AS `_chdf_l1`, multiIf((ifNull(sum(_chdf_0.`duration_s`), 0) > {min_s:UInt64}), ifNull(sum(_chdf_0.`duration_s`), 0), {fallback_s:UInt64}) AS `_chdf_l2`, (maxOrNull(_chdf_0.`created_at`) > {_chdf_ago0:DateTime64(9, 'UTC')}) AS `_chdf_l3`, (maxOrNull(_chdf_0.`created_at`) < {_chdf_now:DateTime64(9, 'UTC')}) AS `_chdf_l4` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) GROUP BY _chdf_0.`workflow`) AS _chdf_2 CROSS JOIN (SELECT count(multiIf((_chdf_1.`state` = {_chdf_p4:String}), CAST(NULL AS Nullable(UInt32)), _chdf_1.`number`)) AS `_chdf_r0`, countIf((length(multiIf((_chdf_1.`state` = {_chdf_p2:String}), _chdf_1.`labels`, {_chdf_p3:Array(LowCardinality(String))})) > {_chdf_p7:UInt64})) AS `_chdf_r1`, countIf((multiIf((_chdf_1.`state` = {_chdf_p2:String}), {open_tag:String}, {_chdf_p5:String}) = {_chdf_p8:String})) AS `_chdf_r2`, maxOrNull(multiIf(_chdf_1.`dropped`, CAST({_chdf_p6:UInt8} AS UInt32), _chdf_1.`number`)) AS `_chdf_r3` FROM `chdf`.`issues` AS _chdf_1) AS _chdf_3 ORDER BY _chdf_2.`_chdf_l0` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 Int8 = "2"
+-- _chdf_p2 String = "open"
+-- _chdf_p3 Array(LowCardinality(String)) = []
+-- _chdf_p4 String = "closed"
+-- _chdf_p5 String = "done"
+-- _chdf_p6 UInt8 = "0"
+-- _chdf_p7 UInt64 = "0"
+-- _chdf_p8 String = "active"
+-- scale Float64 = "1.5"
+-- min_s UInt64 = "100"
+-- fallback_s UInt64 = "0"
+-- open_tag String = "active"
+-- _chdf_ago0 DateTime64(9, 'UTC') = "1793016000000000000"
+-- _chdf_now DateTime64(9, 'UTC') = "1795608000000000000"
+-- on the fixture:
+--   workflow	scaled_s	capped_s	recent	before_now	open_issues	labeled_open	open_bucket_rows	max_widened
+--   ci	496.5	331	true	true	11	11	11	21
+--   dependabot-updates	162	108	true	true	11	11	11	21
+--   dogfood	96	0	true	true	11	11	11	21

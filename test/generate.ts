@@ -3176,6 +3176,22 @@ export function* smaller(c: Case): Generator<Case> {
   if (c.steps.length > 1) {
     const names = c.columns.map(([name]) => name);
     for (let i = c.steps.length - 1; i >= 0; i--) if (c.steps[i]!.verb !== "bind") yield { ...c, steps: [remapCols(c.steps[i]!, names)] };
+    if (c.steps.length > 2) {
+      for (let k = 0; k < c.steps.length - 1; k++) {
+        const first = c.steps[k]!;
+        if (first.verb !== "valueCounts" && first.verb !== "distinctValues" && first.verb !== "agg" && first.verb !== "distinct") continue;
+        const head = remapCols(first, names);
+        const headCols =
+          head.verb === "valueCounts" ? ["value", "count"]
+          : head.verb === "distinctValues" ? ["value"]
+          : head.verb === "agg" ? [...(head.keys ?? []), ...head.measures.map(([n]) => n)]
+          : names;
+        if (!headCols.length) continue;
+        for (let i = c.steps.length - 1; i > k; i--) {
+          if (c.steps[i]!.verb !== "bind") yield { ...c, steps: [head, remapCols(c.steps[i]!, headCols)] };
+        }
+      }
+    }
   }
   for (let i = c.steps.length - 1; i >= 0; i--) for (const less of smallerStep(c.steps[i]!)) yield { ...c, steps: replaced(c.steps, i, less) };
   for (let i = c.rows.length - 1; i >= 0; i--) yield { ...c, rows: without(c.rows, i) };

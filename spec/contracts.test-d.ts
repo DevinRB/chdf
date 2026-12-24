@@ -1058,7 +1058,9 @@ trades.c.ts.inRange(trades.c.price, ago("1h"));
 orders.assign((r) => ({ scaled: r.px.mul(param("k", t.Float64)) }));
 // A typed optional parameter is never NULL: omission removes the criterion, so it keeps its type's nullability.
 const optScaled = param.optional("k", t.Float64);
-assert<Equal<typeof optScaled, Expr<TFloat, false>>>();
+assert<Equal<typeof optScaled, LitExpr<TFloat, false>>>();
+const optScaledExpr: Expr<TFloat, false> = optScaled;
+void optScaledExpr;
 
 // @ts-expect-error outside a comparison a parameter needs a type
 orders.assign((r) => ({ scaled: r.px.mul(param("k")) }));
@@ -1673,7 +1675,9 @@ const m2Events = tableRef("market", "events", {
 });
 
 const m2Now = now();
-assert<Equal<typeof m2Now, Expr<TTime, false>>>();
+assert<Equal<typeof m2Now, LitExpr<TTime, false>>>();
+const m2NowExpr: Expr<TTime, false> = m2Now;
+void m2NowExpr;
 const m2Unit: TimeDiffUnit = "h";
 
 const m2Rounded = m2Events.select((r) => ({
@@ -4640,6 +4644,146 @@ assert<Equal<typeof d205Rolled.c.report_date, Expr<TDate, false>>>();
 assert<Equal<typeof d205Rolled.c.currency, Expr<TStr, false>>>();
 
 export { d205Rolled };
+
+// ---------------------------------------------------------------------------
+// Decision 0203 (#611): param/ago/agoDate/now LitExpr beside aggregates & when()
+// ---------------------------------------------------------------------------
+
+const d203Tbl = tableRef("analytics", "orders_611", {
+  id: t.UInt32,
+  flag: t.Bool,
+  flag2: t.Bool,
+  price: t.Float64,
+  i32: t.Int32,
+  u32: t.UInt32,
+  i64: t.Int64,
+  u64: t.UInt64,
+  dec: t.Decimal(18, 4),
+  ts: t.DateTime("UTC"),
+  d: t.Date,
+  tags: t.Array(t.String),
+  optTags: t.Array(t.Nullable(t.String)),
+});
+const d203Dyn = d203Tbl.untyped();
+
+// 1. Typed param(), param.optional(), ago(), agoDate(), now() return LitExpr (strict subtype of Expr)
+const d203Param = param("rate", t.Float64);
+const d203Ago = ago("7d");
+const d203AgoDate = agoDate("7d");
+const d203Now = now();
+assert<Equal<typeof d203Param, LitExpr<TFloat, false>>>();
+assert<Equal<typeof d203Ago, LitExpr<TTime, false>>>();
+assert<Equal<typeof d203AgoDate, LitExpr<TDate, false>>>();
+assert<Equal<typeof d203Now, LitExpr<TTime, false>>>();
+
+// Both agg.op(const) and const.op(agg), plus Agg-grain when() with typed params
+const d203Agg = d203Tbl.groupBy("flag").agg((r) => ({
+  aggMulParam: r.price.sum().mul(param("rate", t.Float64)),
+  paramMulAgg: param("rate", t.Float64).mul(r.price.sum()),
+  maxTsGtAgo: r.ts.max().gt(ago("7d")),
+  agoLtMaxTs: ago("7d").lt(r.ts.max()),
+  maxDGtAgoDate: r.d.max().gt(agoDate("7d")),
+  agoDateLtMaxD: agoDate("7d").lt(r.d.max()),
+  maxTsLtNow: r.ts.max().lt(now()),
+  nowGtMaxTs: now().gt(r.ts.max()),
+  whenAggParam: when([[r.price.sum().gt(param("min", t.Float64)), r.price.sum()]], param("fallback", t.Float64)),
+  whenAggParam3: when(r.price.sum().gt(param("min", t.Float64)), r.price.sum(), param("fallback", t.Float64)),
+  whenAggNullBranch: when([[r.price.sum().gt(0), null]], r.price.sum()),
+}));
+assert<Equal<typeof d203Agg.c.aggMulParam, Expr<TFloat, false>>>();
+assert<Equal<typeof d203Agg.c.paramMulAgg, Expr<TFloat, false>>>();
+assert<Equal<typeof d203Agg.c.maxTsGtAgo, Expr<TBool, true>>>();
+assert<Equal<typeof d203Agg.c.agoLtMaxTs, Expr<TBool, true>>>();
+assert<Equal<typeof d203Agg.c.maxDGtAgoDate, Expr<TBool, true>>>();
+assert<Equal<typeof d203Agg.c.agoDateLtMaxD, Expr<TBool, true>>>();
+assert<Equal<typeof d203Agg.c.maxTsLtNow, Expr<TBool, true>>>();
+assert<Equal<typeof d203Agg.c.nowGtMaxTs, Expr<TBool, true>>>();
+assert<Equal<typeof d203Agg.c.whenAggParam, Expr<TFloat, false>>>();
+assert<Equal<typeof d203Agg.c.whenAggParam3, Expr<TFloat, false>>>();
+assert<Equal<typeof d203Agg.c.whenAggNullBranch, Expr<TFloat, true>>>();
+
+// Ternaries combining a row column with param()/ago()/now() collapse cleanly to Expr<T, N>.
+const d203Flag = Math.random() > 0.5;
+const d203Ternary = d203Tbl.assign((r) => {
+  const numExpr = d203Flag ? r.price : param("fallback", t.Float64);
+  const tsExpr = d203Flag ? r.ts : ago("7d");
+  return {
+    scaled: numExpr.add(1),
+    recent: tsExpr.lt(now()),
+  };
+});
+assert<Equal<typeof d203Ternary.c.scaled, Expr<TFloat, false>>>();
+assert<Equal<typeof d203Ternary.c.recent, Expr<TBool, false>>>();
+
+// 2. when() fixes: Array literals, null non-otherwise branches, TAny reconciliation, untyped param(), lossless numeric widening
+const d203When = d203Tbl.select((r) => ({
+  arrColEmpty: when([[r.flag, r.tags]], []),
+  arrColEmpty3: when(r.flag, r.tags, []),
+  arrLitBoth: when(r.flag, ["a"], ["b"]),
+  arrLitEmptyElse: when(r.flag, ["a"], []),
+  arrLitEmptyThen: when(r.flag, [], ["b"]),
+  arrLitNullableElem: when(r.flag, [null, "a"], ["b"]),
+  arrColOptNullElem: when(r.flag, r.optTags, [null, "x"]),
+  nullBranchPairs: when([[r.flag, null]], r.price),
+  nullBranch3: when(r.flag, null, r.price),
+  nullBranchLit3: when(r.flag, null, "fallback"),
+  nullFirstThenExpr: when([[r.flag, null], [r.flag2, r.price]]),
+  paramThen: when(r.flag, param("a"), r.price),
+  paramElse: when(r.flag, r.price, param("b")),
+  paramPairs: when([[r.flag, param("a")], [r.flag2, r.price]], param("b")),
+  widenI32I64: when(r.flag, r.i32, r.i64),
+  widenI32U32: when(r.flag, r.i32, r.u32),
+  widenI32F64: when(r.flag, r.i32, r.price),
+  widenI64U64: when(r.flag, r.i64, r.u64),
+  widenDecI32: when(r.flag, r.dec, r.i32),
+  widenMultiSignedUnsigned: when([[r.flag, r.u32], [r.flag2, r.i32]], r.i32),
+  anyFirst: when(r.flag, d203Dyn.c.dyn, lit(0, t.Float64)),
+  anySecond: when(r.flag, lit(0, t.Float64), d203Dyn.c.dyn),
+}));
+assert<Equal<typeof d203When.c.arrColEmpty, Expr<TArray<TStr, false>, false>>>();
+assert<Equal<typeof d203When.c.arrColEmpty3, Expr<TArray<TStr, false>, false>>>();
+assert<Equal<typeof d203When.c.arrLitBoth, Expr<TArray<TStr, false>, false>>>();
+assert<Equal<typeof d203When.c.arrLitEmptyElse, Expr<TArray<TStr, false>, false>>>();
+assert<Equal<typeof d203When.c.arrLitEmptyThen, Expr<TArray<TStr, false>, false>>>();
+assert<Equal<typeof d203When.c.arrLitNullableElem, Expr<TArray<TStr, true>, false>>>();
+assert<Equal<typeof d203When.c.arrColOptNullElem, Expr<TArray<TStr, true>, false>>>();
+assert<Equal<typeof d203When.c.nullBranchPairs, Expr<TFloat, true>>>();
+assert<Equal<typeof d203When.c.nullBranch3, Expr<TFloat, true>>>();
+assert<Equal<typeof d203When.c.nullBranchLit3, Expr<TStr, true>>>();
+assert<Equal<typeof d203When.c.nullFirstThenExpr, Expr<TFloat, true>>>();
+assert<Equal<typeof d203When.c.paramThen, Expr<TFloat, false>>>();
+assert<Equal<typeof d203When.c.paramElse, Expr<TFloat, false>>>();
+assert<Equal<typeof d203When.c.paramPairs, Expr<TFloat, false>>>();
+assert<Equal<typeof d203When.c.widenI32I64, Expr<TInt<64, true>, false>>>();
+assert<Equal<typeof d203When.c.widenI32U32, Expr<TInt<64, true>, false>>>();
+assert<Equal<typeof d203When.c.widenI32F64, Expr<TFloat, false>>>();
+assert<Equal<typeof d203When.c.widenI64U64, Expr<TInt<128, true>, false>>>();
+assert<Equal<typeof d203When.c.widenDecI32, Expr<TDecimal, false>>>();
+assert<Equal<typeof d203When.c.widenMultiSignedUnsigned, Expr<TInt<64, true>, false>>>();
+assert<Equal<typeof d203When.c.anyFirst, Expr<TFloat, true>>>();
+assert<Equal<typeof d203When.c.anySecond, Expr<TFloat, true>>>();
+
+// Negative static checks for Decision 0203 (#611)
+// @ts-expect-error cannot multiply aggregate by a bare row column
+d203Tbl.groupBy("flag").agg((r) => ({ bad: r.price.sum().mul(r.price) }));
+// @ts-expect-error standalone typed param is not an aggregate measure
+d203Tbl.agg(() => ({ bad: param("p", t.Float64) }));
+// @ts-expect-error standalone ago() is not an aggregate measure
+d203Tbl.agg(() => ({ bad: ago("7d") }));
+// @ts-expect-error all-null when() has no value type
+when(d203Tbl.c.flag, null, null);
+// @ts-expect-error all-null pairs when() has no value type
+when([[d203Tbl.c.flag, null]], null);
+// @ts-expect-error untyped params without a typed sibling have no value type
+when(d203Tbl.c.flag, param("a"), param("b"));
+// @ts-expect-error lossy numeric widening Int64 + Float64 is rejected in when()
+when(d203Tbl.c.flag, d203Tbl.c.i64, d203Tbl.c.price);
+// @ts-expect-error lossy numeric widening Decimal + Float64 is rejected in when()
+when(d203Tbl.c.flag, d203Tbl.c.dec, d203Tbl.c.price);
+// @ts-expect-error empty array literals without a typed sibling have no element type
+when(d203Tbl.c.flag, [], []);
+
+export { d203Agg, d203Ternary, d203When };
 
 
 

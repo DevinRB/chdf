@@ -6509,3 +6509,81 @@ test("S6, S9 [fixture]: (#614) LocalFrame.join({ where }) resolves deferred form
   }
 });
 
+test("S23, S8 [fixture]: (decision 0203, #611) LocalFrame evaluates ago/agoDate/now beside aggregates and when() with Array literals, null branches, lossless numeric widening, and non-matching isNull nullability", () => {
+  const fixedNow = "2026-10-10T12:00:00Z";
+  const src = fromRows(
+    [
+      { grp: "A", flag: true, opt: null, price: 10.5, i32: -5, u32: 10, i64: -100n, u64: 200n, tags: ["x", "y"], ts: "2026-10-08T00:00:00Z", d: "2026-10-08" },
+      { grp: "A", flag: false, opt: 7, price: 20.0, i32: 12, u32: 30, i64: 50n, u64: 90n, tags: ["z"], ts: "2026-10-09T00:00:00Z", d: "2026-10-09" },
+      { grp: "B", flag: false, opt: null, price: 5.0, i32: 3, u32: 4, i64: 10n, u64: 20n, tags: [], ts: "2026-09-20T00:00:00Z", d: "2026-09-20" },
+    ],
+    {
+      columns: {
+        grp: t.String,
+        flag: t.Bool,
+        opt: t.Nullable(t.Int32),
+        price: t.Float64,
+        i32: t.Int32,
+        u32: t.UInt32,
+        i64: t.Int64,
+        u64: t.UInt64,
+        tags: t.Array(t.String),
+        ts: t.DateTime("UTC"),
+        d: t.Date,
+      },
+    },
+  );
+  const lf = toLocal(src, { now: fixedNow });
+
+  // 1. ago() / agoDate() / now() beside aggregates (both operand orders)
+  const aggOut = lf
+    .groupBy("grp")
+    .agg((r) => ({
+      maxTsGtAgo: r.ts.max().gt(ago("7d")),
+      agoLtMaxTs: ago("7d").lt(r.ts.max()),
+      maxDGtAgoDate: r.d.max().gt(agoDate("7d")),
+      agoDateLtMaxD: agoDate("7d").lt(r.d.max()),
+      maxTsLtNow: r.ts.max().lt(now()),
+      nowGtMaxTs: now().gt(r.ts.max()),
+      whenAggNull: when([[r.price.sum().gt(10), null]], r.price.sum()),
+    }))
+    .sortBy("grp")
+    .collect();
+  assert.deepEqual(aggOut.toObjects(), [
+    { grp: "A", maxTsGtAgo: true, agoLtMaxTs: true, maxDGtAgoDate: true, agoDateLtMaxD: true, maxTsLtNow: true, nowGtMaxTs: true, whenAggNull: null },
+    { grp: "B", maxTsGtAgo: false, agoLtMaxTs: false, maxDGtAgoDate: false, agoDateLtMaxD: false, maxTsLtNow: true, nowGtMaxTs: true, whenAggNull: 5 },
+  ]);
+
+  // 2. when() with Array literals, null branches (fluent + formula), lossless numeric widening, and isFill nullability fix
+  const rowOut = lf
+    .select((r) => ({
+      arrEmpty: when([[r.flag, r.tags]], []),
+      arrLit: when(r.flag, ["a"], ["b"]),
+      arrNullElem: when(r.flag, [null, "a"], ["b"]),
+      nullBranch: when([[r.flag, null]], r.price),
+      nullBranch3: when(r.flag, null, "fallback"),
+      nullFormula: expr`if(flag, null, price)`,
+      widenI32I64: when(r.flag, r.i32, r.i64),
+      widenI32U32: when(r.flag, r.i32, r.u32),
+      widenI32F64: when(r.flag, r.i32, r.price),
+      widenI64U64: when(r.flag, r.i64, r.u64),
+      // isNull(opt) with non-matching otherwise column must remain Nullable(Int32)
+      nonFillIsNull: when(r.opt.isNull(), lit(0, t.Int32), r.opt.add(1)),
+    }))
+    .collect();
+
+  assert.equal(rowOut.columns.find((c) => c.name === "nullBranch")?.typeText, "Nullable(Float64)");
+  assert.equal(rowOut.columns.find((c) => c.name === "nullFormula")?.typeText, "Nullable(Float64)");
+  assert.equal(rowOut.columns.find((c) => c.name === "widenI32I64")?.typeText, "Int64");
+  assert.equal(rowOut.columns.find((c) => c.name === "widenI32U32")?.typeText, "Int64");
+  assert.equal(rowOut.columns.find((c) => c.name === "widenI32F64")?.typeText, "Float64");
+  assert.equal(rowOut.columns.find((c) => c.name === "widenI64U64")?.typeText, "Int128");
+  assert.equal(rowOut.columns.find((c) => c.name === "nonFillIsNull")?.typeText, "Nullable(Int64)");
+
+  assert.deepEqual(rowOut.toObjects(), [
+    { arrEmpty: ["x", "y"], arrLit: ["a"], arrNullElem: [null, "a"], nullBranch: null, nullBranch3: null, nullFormula: null, widenI32I64: -5n, widenI32U32: -5n, widenI32F64: -5, widenI64U64: -100n, nonFillIsNull: 0n },
+    { arrEmpty: [], arrLit: ["b"], arrNullElem: ["b"], nullBranch: 20, nullBranch3: "fallback", nullFormula: 20, widenI32I64: 50n, widenI32U32: 30n, widenI32F64: 20, widenI64U64: 90n, nonFillIsNull: 8n },
+    { arrEmpty: [], arrLit: ["b"], arrNullElem: ["b"], nullBranch: 5, nullBranch3: "fallback", nullFormula: 5, widenI32I64: 10n, widenI32U32: 4n, widenI32F64: 5, widenI64U64: 20n, nonFillIsNull: 0n },
+  ]);
+});
+
