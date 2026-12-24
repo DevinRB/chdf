@@ -501,6 +501,8 @@ export interface FunctionParam {
   readonly name: string;
   readonly type: string;
   readonly optional?: true;
+  /** True when a parameter filed in `options` is passed positionally rather than inside an options record. */
+  readonly positional?: true;
 }
 
 export interface FunctionRow {
@@ -537,7 +539,12 @@ export function functionsTable(contracts: string, types: TypesFile): FunctionsFi
   const rows = new Map<string, ts.Type>();
   for (const tag of tags) rows.set(tag, alias(`row_${validTypes[types.types.indexOf(tag)]!}`));
 
-  const one = (named: string, type: string, optional: boolean): FunctionParam => ({ name: named, type, ...(optional ? { optional: true as const } : {}) });
+  const one = (named: string, type: string, optional: boolean, positional = false): FunctionParam => ({
+    name: named,
+    type,
+    ...(optional ? { optional: true as const } : {}),
+    ...(positional ? { positional: true as const } : {}),
+  });
   const functions: Record<string, FunctionRow[]> = {};
   for (const name of names) {
     const [space, member] = name.includes(".") ? (name.split(".") as [string, string]) : [undefined, name];
@@ -575,7 +582,10 @@ export function functionsTable(contracts: string, types: TypesFile): FunctionsFi
         const typeNode = param.type!;
         const pName = param.name.getText();
         if (ts.isTypeLiteralNode(typeNode)) for (const field of typeNode.members) opts.push(one(field.name!.getText(), (field as ts.PropertySignature).type!.getText(), true));
-        else (/DurationInput$/.test(typeNode.getText()) || pName === "unit" || pName === "decimals" || pName === "path" || pName === "type" || (name === "tupleAt" && pName === "index") || (name === "tupleField" && pName === "field") ? opts : args).push(one(pName, typeNode.getText(), param.questionToken !== undefined || param.dotDotDotToken !== undefined));
+        else {
+          const isOpt = /DurationInput$/.test(typeNode.getText()) || pName === "unit" || pName === "decimals" || pName === "path" || pName === "type" || (name === "tupleAt" && pName === "index") || (name === "tupleField" && pName === "field");
+          (isOpt ? opts : args).push(one(pName, typeNode.getText(), param.questionToken !== undefined || param.dotDotDotToken !== undefined, isOpt));
+        }
       }
       const out = signature.type;
       const isExpr = out && ts.isTypeReferenceNode(out) && out.typeName.getText() === "Expr" && out.typeArguments?.length === 2;

@@ -104,31 +104,31 @@
       {
         "receivers": ["date"],
         "args": [],
-        "options": [{"name": "every", "type": "DurationInput"}, {"name": "tz", "type": "string", "optional": true}],
+        "options": [{"name": "every", "type": "DurationInput", "positional": true}, {"name": "tz", "type": "string", "optional": true}],
         "result": "TTime",
         "nullable": "receiver"
       },
       {
         "receivers": ["time"],
         "args": [],
-        "options": [{"name": "every", "type": "DurationInput"}, {"name": "tz", "type": "string", "optional": true}],
+        "options": [{"name": "every", "type": "DurationInput", "positional": true}, {"name": "tz", "type": "string", "optional": true}],
         "result": "TTime",
         "nullable": "receiver"
       }
     ],
-    "dt.floorDate": [{"receivers": ["date"], "args": [], "options": [{"name": "every", "type": "DurationInput"}], "result": "TDate", "nullable": "receiver"}],
+    "dt.floorDate": [{"receivers": ["date"], "args": [], "options": [{"name": "every", "type": "DurationInput", "positional": true}], "result": "TDate", "nullable": "receiver"}],
     "dt.diff": [
       {
         "receivers": ["date"],
         "args": [{"name": "other", "type": "Lit<TDate> | Placeholder<string>"}],
-        "options": [{"name": "unit", "type": "\"d\" | \"w\" | \"mo\" | \"q\" | \"y\""}],
+        "options": [{"name": "unit", "type": "\"d\" | \"w\" | \"mo\" | \"q\" | \"y\"", "positional": true}],
         "result": "TFloat",
         "nullable": "receiver"
       },
       {
         "receivers": ["time"],
         "args": [{"name": "other", "type": "Lit<T> | Placeholder<string>"}],
-        "options": [{"name": "unit", "type": "\"mo\" | \"q\" | \"y\""}, {"name": "tz", "type": "string", "optional": true}],
+        "options": [{"name": "unit", "type": "\"mo\" | \"q\" | \"y\"", "positional": true}, {"name": "tz", "type": "string", "optional": true}],
         "result": "TFloat",
         "nullable": "receiver"
       }
@@ -180,8 +180,20 @@
       }
     ],
     "dt.toUnixTimestamp": [
-      {"receivers": ["date"], "args": [], "options": [{"name": "unit", "type": "UnixTimestampUnit", "optional": true}], "result": "TInt<64, true>", "nullable": "receiver"},
-      {"receivers": ["time"], "args": [], "options": [{"name": "unit", "type": "UnixTimestampUnit", "optional": true}], "result": "TInt<64, true>", "nullable": "receiver"}
+      {
+        "receivers": ["date"],
+        "args": [],
+        "options": [{"name": "unit", "type": "UnixTimestampUnit", "optional": true, "positional": true}],
+        "result": "TInt<64, true>",
+        "nullable": "receiver"
+      },
+      {
+        "receivers": ["time"],
+        "args": [],
+        "options": [{"name": "unit", "type": "UnixTimestampUnit", "optional": true, "positional": true}],
+        "result": "TInt<64, true>",
+        "nullable": "receiver"
+      }
     ],
     "arr.len": [{"receivers": ["array"], "args": [], "options": [], "result": "TInt<64, false>", "nullable": "receiver"}],
     "arr.at": [
@@ -252,31 +264,31 @@
       {
         "receivers": ["string", "json", "opaque"],
         "args": [],
-        "options": [{"name": "path", "type": "string"}, {"name": "type", "type": "TypeSpec<U, UN>"}],
+        "options": [{"name": "path", "type": "string", "positional": true}, {"name": "type", "type": "TypeSpec<U, UN>", "positional": true}],
         "result": "U",
         "nullable": "receiver"
       }
     ],
-    "jsonHas": [{"receivers": ["string", "json", "opaque"], "args": [], "options": [{"name": "path", "type": "string"}], "result": "TBool", "nullable": "receiver"}],
+    "jsonHas": [{"receivers": ["string", "json", "opaque"], "args": [], "options": [{"name": "path", "type": "string", "positional": true}], "result": "TBool", "nullable": "receiver"}],
     "jsonKeys": [
       {
         "receivers": ["string", "json", "opaque"],
         "args": [],
-        "options": [{"name": "path", "type": "string", "optional": true}],
+        "options": [{"name": "path", "type": "string", "optional": true, "positional": true}],
         "result": "TArray<TStr, false>",
         "nullable": "receiver"
       }
     ],
-    "tupleAt": [{"receivers": ["tuple"], "args": [], "options": [{"name": "index", "type": "I"}], "result": "TupleElemType<Items, I>", "nullable": "receiver"}],
-    "tupleField": [{"receivers": ["tuple"], "args": [], "options": [{"name": "field", "type": "Name"}], "result": "TupleFieldType<Fields, Name>", "nullable": "receiver"}],
+    "tupleAt": [{"receivers": ["tuple"], "args": [], "options": [{"name": "index", "type": "I", "positional": true}], "result": "TupleElemType<Items, I>", "nullable": "receiver"}],
+    "tupleField": [{"receivers": ["tuple"], "args": [], "options": [{"name": "field", "type": "Name", "positional": true}], "result": "TupleFieldType<Fields, Name>", "nullable": "receiver"}],
     "keys": [{"receivers": ["map"], "args": [], "options": [], "result": "TArray<MK, false>", "nullable": "receiver"}],
     "plus": [
-      {"receivers": ["date"], "args": [], "options": [{"name": "length", "type": "DurationInput"}], "result": "TDate", "nullable": "receiver"},
-      {"receivers": ["time"], "args": [], "options": [{"name": "length", "type": "DurationInput"}], "result": "TTime", "nullable": "receiver"}
+      {"receivers": ["date"], "args": [], "options": [{"name": "length", "type": "DurationInput", "positional": true}], "result": "TDate", "nullable": "receiver"},
+      {"receivers": ["time"], "args": [], "options": [{"name": "length", "type": "DurationInput", "positional": true}], "result": "TTime", "nullable": "receiver"}
     ],
     "minus": [
-      {"receivers": ["date"], "args": [], "options": [{"name": "length", "type": "DurationInput"}], "result": "TDate", "nullable": "receiver"},
-      {"receivers": ["time"], "args": [], "options": [{"name": "length", "type": "DurationInput"}], "result": "TTime", "nullable": "receiver"}
+      {"receivers": ["date"], "args": [], "options": [{"name": "length", "type": "DurationInput", "positional": true}], "result": "TDate", "nullable": "receiver"},
+      {"receivers": ["time"], "args": [], "options": [{"name": "length", "type": "DurationInput", "positional": true}], "result": "TTime", "nullable": "receiver"}
     ],
     "lastDayOfMonth": [
       {"receivers": ["date"], "args": [], "options": [], "result": "TDate", "nullable": "receiver"},
@@ -330,7 +342,15 @@
       {"receivers": ["date"], "args": [{"name": "n", "type": "IntOffset"}], "options": [], "result": "TDate", "nullable": "receiver"},
       {"receivers": ["time"], "args": [{"name": "n", "type": "IntOffset"}], "options": [{"name": "tz", "type": "string", "optional": true}], "result": "TTime", "nullable": "receiver"}
     ],
-    "round": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [{"name": "decimals", "type": "number", "optional": true}], "result": "T", "nullable": "receiver"}],
+    "round": [
+      {
+        "receivers": ["int", "float", "decimal"],
+        "args": [],
+        "options": [{"name": "decimals", "type": "number", "optional": true, "positional": true}],
+        "result": "T",
+        "nullable": "receiver"
+      }
+    ],
     "floor": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [], "result": "T", "nullable": "receiver"}],
     "ceil": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [], "result": "T", "nullable": "receiver"}],
     "sign": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [], "result": "TInt<8, true>", "nullable": "receiver"}],
@@ -390,7 +410,7 @@
       {
         "receivers": ["bool", "int", "float", "decimal", "string", "enum", "date", "time", "uuid", "ip", "array", "map", "json", "tuple", "opaque"],
         "args": [],
-        "options": [{"name": "type", "type": "TypeSpec<U, boolean>"}],
+        "options": [{"name": "type", "type": "TypeSpec<U, boolean>", "positional": true}],
         "result": "U",
         "nullable": "always"
       }

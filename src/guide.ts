@@ -61,13 +61,12 @@ function operators(table: Readonly<Record<string, readonly string[]>>): string[]
 
 const sentence = (text: string): string => (/[.?!]$/.test(text) ? text : `${text}.`);
 
-type Param = { readonly name: string; readonly type: string; readonly optional?: boolean };
+type Param = { readonly name: string; readonly type: string; readonly optional?: boolean; readonly positional?: boolean };
 const param = (p: Param): string => `${p.name}${p.optional ? "?" : ""}: ${p.type}`;
 
 function builtinSig(name: string, row: (typeof functions.functions)[keyof typeof functions.functions][number]): string {
   const options = row.options as readonly Param[];
-  const isPositional = (p: Param): boolean =>
-    p.type.endsWith("DurationInput") || p.name === "decimals" || p.name === "path" || p.name === "type" || p.name === "index";
+  const isPositional = (p: Param): boolean => p.positional === true;
   const record = options.filter((p) => !isPositional(p)).map(param);
   const given = [...(row.args as readonly Param[]), ...options.filter(isPositional)].map(param);
   if (record.length) given.push(`{ ${record.join(", ")} }`);
@@ -321,7 +320,7 @@ function render(options?: GuideOptions): string {
     "DurationInput: fixed strings like `\"500ms\"`, `\"30s\"`, `\"5m\"`, `\"1h\"`, `\"7d\"`, `\"1w\"` (plus calendar `\"1mo\"`, `\"1q\"`, `\"1y\"` where supported).",
     "withRoles(roles): `{ eventTime?, entityKeys?, validInterval?, uniqueOrder?, uniqueKeys?, tieBreakSeq?, knownAt?, recordedAt?, assumedLag?, lateness?, appendOnly?, concordance?, dimensions?, identifiers?, measures?, assumptions? }`.",
     "resample(every, opts): `{ on, by?, tz?, label?: \"left\" | \"right\", fill?: \"none\" | \"locf\" | \"zero\" | \"linear\" | { policy, stalenessCap? } }` (bucket column keeps `on`'s name).",
-    "asofJoin(right, opts): `{ on, time: [leftCol, rightCol], tieBreak: \"unique\" | K | K[], how?: \"left\" | \"inner\", direction?: \"backward\" | \"forward\" | \"nearest\", allowExact?: boolean, tolerance?, validateMatch?, recordedAt?, suffix? }`.",
+    "asofJoin(right, opts): `{ on?, time: [leftCol, rightCol], tieBreak?: \"unique\" | K | K[], how?: \"left\" | \"inner\", direction?: \"backward\" | \"forward\", allowExact?: boolean, tolerance?, validateMatch?, recordedAt?, suffix?, select? }`.",
     "roll(opts): row-count `{ rows: number, by?, orderBy?, minPeriods?, support? }` or time-range `{ window: FixedDurationInput, on?, by?, orderBy?, closed?, minPeriods?, support? }` (`by`/`orderBy` inherit `entityKeys`/`eventTime` roles when omitted).",
     "cum(opts?): `{ by?, orderBy?, support? }` (`by`/`orderBy` inherit `entityKeys`/`eventTime` roles when omitted).",
     "dictGet(dictionary, attribute, key, opts?): `dictionary` is `\"db.name\"` (or `\"name\"`); `key` is a row expression or `[k1, k2, ...]` tuple (`UInt32` widens cleanly to `UInt64` keys).",
