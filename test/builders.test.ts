@@ -26,7 +26,7 @@ import { coverage, isBuilt } from "../dogfood/coverage.ts";
 import { model, other, probe, snapshot, uses } from "../dogfood/uses.ts";
 import { surface, takes as takesOf } from "../tools/surface.ts";
 import { checkL1, checkL2, checkL10, controls, frames, more, odd, withoutEffects } from "./builders.ts";
-import { snapshotOf } from "./snapshots.ts";
+import { snapshotOf, table as snapshotTable } from "./snapshots.ts";
 
 const canonicalize = chdf.canonicalize as unknown as (plan: unknown) => string;
 const planHash = chdf.planHash as unknown as (plan: unknown) => string;
@@ -737,7 +737,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "Frame.asofJoin": [() => probe, other, { on: "n", time: ["ts", "ts"], how: "inner", direction: "backward", allowExact: true, tolerance: "1h", tieBreak: "seq", validateMatch: { valid: (right: typeof r) => right.x.gt(0), as: "status" }, suffix: "_o" }],
     "Frame.union": [() => probe, probe.limit(1), probe.limit(2)],
     "Frame.unionByName": [() => probe, probe.select("n", "s").limit(1), { allowMissing: true }],
-    "Frame.dedup": [() => probe, ["s", "n"]],
+    "Frame.dedup": [() => probe, "s", "n", { orderBy: "ts" }],
     "Frame.latestBy": [() => probe, { key: "s", orderBy: "ts" }],
     "Frame.pipe": [() => probe, (frame: AnyFrame) => frame],
     "Frame.final": [() => probe],
@@ -923,7 +923,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     ],
     "LocalFrame.union": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }), new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } })],
     "LocalFrame.unionByName": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), new TableImpl(1, [{ info: { name: "n", typeText: "Int64", dtype: { kind: "int", bits: 64, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int64", values: new BigInt64Array([1n]) }, readValue: () => 1n }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }), { allowMissing: true }],
-    "LocalFrame.dedup": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "n"],
+    "LocalFrame.dedup": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "n", { orderBy: "n" }],
     "LocalFrame.latestBy": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), { key: "n", orderBy: ["n"] }],
     "LocalFrame.expect": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), law.between("n", 0, 10), { assume: true }],
     "LocalFrame.pipe": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), (f: any) => f],
@@ -1538,7 +1538,8 @@ test("builder argument and option validation rejects invalid inputs immediately 
     "join: conflicting bindings for shared parameter": ["E-PARAM", () => probe.filter((row) => row.n.gt(param("p"))).bind({ p: 1 }).join(other.filter((row) => row.n.gt(param("p"))).bind({ p: 2 }), { on: "n" })],
     "asofJoin: missing tieBreak": ["E-TYPE", () => probe.asofJoin(other, { time: ["ts", "ts"] } as never)],
     "asofJoin: tieBreak missing on right": ["E-NAME", () => probe.asofJoin(other, { time: ["ts", "ts"], tieBreak: "s" as never })],
-    "asofJoin: missing time pair": ["E-TYPE", () => probe.asofJoin(other, { tieBreak: "unique" } as never)],
+    "asofJoin: missing time pair without eventTime role": ["E-ROLE", () => probe.asofJoin(other, { tieBreak: "unique" })],
+    "asofJoin: invalid time tuple length": ["E-TYPE", () => probe.asofJoin(other, { time: ["ts"] as never, tieBreak: "unique" })],
     "asofJoin: non-time column in time pair": ["E-TYPE", () => probe.asofJoin(other, { time: ["s" as never, "ts"], tieBreak: "unique" })],
     "asofJoin: right time column missing": ["E-NAME", () => probe.asofJoin(other, { time: ["ts", "d" as never], tieBreak: "unique" })],
     "asofJoin: Date paired with DateTime (S27)": ["E-TYPE", () => probe.asofJoin(other, { time: ["d", "ts"], tieBreak: ["seq"] })],
@@ -3210,6 +3211,197 @@ test("S3 [fixture]: Frame.filter({ col: null }) preserves S3 with actionable cal
     () => dyn.filter({ note: null as never }),
     (err) => err instanceof ChdfError && err.code === "E-TYPE" && err.suggestion === "Use a callback predicate: .filter((r) => r.note.isNull()).",
   );
+});
+
+test("S10, S20 [fixture]: role-defaulted asofJoin({ time }) & latestBy(), single-string time, and variadic dedup (#627)", () => {
+  const orders = tableRef("t627.orders", {
+    sym: t.String,
+    venue: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    d: t.Date,
+    seq: t.UInt64,
+    px: t.Float64,
+  });
+  const quotes = tableRef("t627.quotes", {
+    sym: t.String,
+    ticker: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    qts: t.DateTime64(3, "UTC"),
+    qseq: t.UInt64,
+    bid: t.Float64,
+  });
+  const rOrders = orders.withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq" });
+  const rQuotes = quotes.withRoles({ entityKeys: ["sym"], eventTime: "qts", tieBreakSeq: "qseq" });
+
+  // 1. asofJoin: role-defaulted time, omitted options, single-string shared time, mapped keys + inline select
+  const asofRoleTime = rOrders.asofJoin(rQuotes, { on: "sym", select: ["bid"] });
+  const asofExplicit = rOrders.asofJoin(rQuotes, { on: "sym", time: ["ts", "qts"], tieBreak: "qseq", select: ["bid"] });
+  assert.equal(bytes(asofRoleTime), bytes(asofExplicit));
+
+  // Omitted options entirely (pure temporal asofJoin when both sides have eventTime and right has tieBreakSeq)
+  assert.equal(
+    bytes(rOrders.asofJoin(rQuotes)),
+    bytes(rOrders.asofJoin(rQuotes, { time: ["ts", "qts"], tieBreak: "qseq" })),
+  );
+  assert.equal(bytes(rOrders.asofJoin(rQuotes, undefined)), bytes(rOrders.asofJoin(rQuotes, {})));
+
+  // Role-defaulted time + uniqueOrder tieBreak default + mapped on + select
+  const rQuotesUniq = quotes.withRoles({ entityKeys: ["ticker"], eventTime: "qts", uniqueOrder: true });
+  assert.equal(
+    bytes(rOrders.asofJoin(rQuotesUniq, { on: { sym: "ticker" }, select: ["bid"] })),
+    bytes(rOrders.asofJoin(rQuotesUniq, { on: { sym: "ticker" }, time: ["ts", "qts"], tieBreak: "unique", select: ["bid"] })),
+  );
+
+  // Single-string shared time: "ts" desugars identically to ["ts", "ts"]
+  const asofSingleStr = orders.asofJoin(quotes, { on: "sym", time: "ts", tieBreak: "qseq" });
+  assert.equal(bytes(asofSingleStr), bytes(orders.asofJoin(quotes, { on: "sym", time: ["ts", "ts"], tieBreak: "qseq" })));
+
+  // toSource() / parseSource() / loadPlan() round-trip on canonical nodes
+  for (const frame of [asofRoleTime, asofSingleStr]) {
+    const plan = frame.toIR();
+    const src = chdf.toSource(plan);
+    assert.equal(canonicalize(chdf.parseSource(src, { mode: "safe" })), canonicalize(plan));
+    assert.equal(canonicalize(loadPlan(canonicalize(plan), { mode: "safe" })), canonicalize(plan));
+  }
+
+  // Inferred eventTime / entityKeys / tieBreakSeq from catalog works as defaults without fabricating uniqueness evidence
+  const cat = chdf.catalog(
+    snapshotOf([
+      {
+        ...snapshotTable("t627", "l_inf", [
+          ["sym", "String"],
+          ["ts", "DateTime64(3, 'UTC')"],
+          ["seq", "UInt64"],
+        ]),
+        engine: "MergeTree",
+        sortingKey: ["sym", "ts"],
+        roles: { inferred: { entityKeys: ["sym"], eventTime: "ts" }, annotated: {} },
+      },
+      {
+        ...snapshotTable("t627", "r_inf", [
+          ["sym", "String"],
+          ["qts", "DateTime64(3, 'UTC')"],
+          ["qseq", "UInt64"],
+          ["bid", "Float64"],
+        ]),
+        engine: "ReplacingMergeTree",
+        sortingKey: ["sym", "qts"],
+        roles: { inferred: { entityKeys: ["sym"], eventTime: "qts", tieBreakSeq: "qseq" }, annotated: {} },
+      },
+    ]),
+  );
+  const infL = cat.db["t627"]!["l_inf"]!;
+  const infR = cat.db["t627"]!["r_inf"]!;
+  assert.equal(
+    bytes(infL.asofJoin(infR, { on: "sym" })),
+    bytes(infL.asofJoin(infR, { on: "sym", time: ["ts", "qts"], tieBreak: "qseq" })),
+  );
+  // Inferred tieBreakSeq does NOT silence A-NONUNIQUE-ORDER (§8.5)
+  assert.ok(infL.asofJoin(infR, { on: "sym" }).advise().some((a) => a.code === "A-NONUNIQUE-ORDER"));
+
+  // asofJoin rejections: missing eventTime -> E-ROLE naming side(s); invalid explicit time -> E-TYPE / E-NAME
+  assert.throws(
+    () => orders.asofJoin(quotes, { on: "sym", tieBreak: "qseq" }),
+    (err) => err instanceof ChdfError && err.code === "E-ROLE" && /neither the left nor the right frame/.test(err.message),
+  );
+  assert.throws(
+    () => orders.asofJoin(rQuotes, { on: "sym" }),
+    (err) => err instanceof ChdfError && err.code === "E-ROLE" && /the left frame has no eventTime role/.test(err.message),
+  );
+  assert.throws(
+    () => rOrders.asofJoin(quotes, { on: "sym", tieBreak: "qseq" }),
+    (err) => err instanceof ChdfError && err.code === "E-ROLE" && /the right frame has no eventTime role/.test(err.message),
+  );
+  assert.equal(code(() => orders.withRoles({ eventTime: "d" }).asofJoin(rQuotes, { on: "sym" })), "E-TYPE");
+  assert.equal(code(() => orders.asofJoin(quotes, { on: "sym", time: [] as never, tieBreak: "qseq" })), "E-TYPE");
+  assert.equal(code(() => orders.asofJoin(quotes, { on: "sym", time: ["ts"] as never, tieBreak: "qseq" })), "E-TYPE");
+  assert.equal(code(() => orders.asofJoin(quotes, { on: "sym", time: ["ts", "ts", "ts"] as never, tieBreak: "qseq" })), "E-TYPE");
+  assert.equal(code(() => orders.asofJoin(quotes, { on: "sym", time: 123 as never, tieBreak: "qseq" })), "E-TYPE");
+  assert.equal(code(() => orders.asofJoin(quotes, { on: "sym", time: "sym" as never, tieBreak: "qseq" })), "E-TYPE");
+  assert.equal(code(() => orders.asofJoin(quotes, { on: "sym", time: "qts" as never, tieBreak: "qseq" })), "E-NAME");
+
+  // 2. latestBy: 0 args, {}, undefined, { key } only, { orderBy } only
+  const latestAll = rOrders.latestBy();
+  assert.equal(bytes(latestAll), bytes(rOrders.latestBy({ key: ["sym"], orderBy: ["ts", "seq"] })));
+  assert.equal(bytes(rOrders.latestBy({})), bytes(latestAll));
+  assert.equal(bytes(rOrders.latestBy(undefined)), bytes(latestAll));
+  // Without tieBreakSeq: defaults orderBy to [eventTime] alone
+  const rOrdersNoSeq = orders.withRoles({ entityKeys: ["sym"], eventTime: "ts", uniqueOrder: true });
+  assert.equal(bytes(rOrdersNoSeq.latestBy()), bytes(rOrdersNoSeq.latestBy({ key: ["sym"], orderBy: ["ts"] })));
+  // { key } only -> orderBy defaults from [eventTime, tieBreakSeq]
+  assert.equal(
+    bytes(orders.withRoles({ eventTime: "ts", tieBreakSeq: "seq" }).latestBy({ key: ["sym", "venue"] })),
+    bytes(orders.withRoles({ eventTime: "ts", tieBreakSeq: "seq" }).latestBy({ key: ["sym", "venue"], orderBy: ["ts", "seq"] })),
+  );
+  // { orderBy } only -> key defaults from entityKeys
+  assert.equal(
+    bytes(orders.withRoles({ entityKeys: ["sym", "venue"] }).latestBy({ orderBy: chdf.desc("ts") })),
+    bytes(orders.withRoles({ entityKeys: ["sym", "venue"] }).latestBy({ key: ["sym", "venue"], orderBy: chdf.desc("ts") })),
+  );
+  // S10 proof & advisories: annotated tieBreakSeq / uniqueOrder silent; inferred still advises A-NONUNIQUE-ORDER
+  assert.equal(latestAll.advise().filter((a) => a.code === "A-NONUNIQUE-ORDER").length, 0);
+  assert.equal(rOrdersNoSeq.latestBy().advise().filter((a) => a.code === "A-NONUNIQUE-ORDER").length, 0);
+  assert.doesNotThrow(() => latestAll.expect(law.unique("sym")).sql());
+  assert.equal(bytes(infR.latestBy()), bytes(infR.latestBy({ key: ["sym"], orderBy: ["qts", "qseq"] })));
+  assert.ok(infR.latestBy().advise().some((a) => a.code === "A-NONUNIQUE-ORDER"));
+  // Round-trip
+  assert.equal(canonicalize(chdf.parseSource(chdf.toSource(latestAll.toIR()), { mode: "safe" })), canonicalize(latestAll.toIR()));
+
+  // latestBy rejections
+  assert.throws(
+    () => orders.latestBy(),
+    (err) => err instanceof ChdfError && err.code === "E-ROLE" && /no entityKeys role/.test(err.message),
+  );
+  assert.throws(
+    () => orders.withRoles({ entityKeys: ["sym"] }).latestBy(),
+    (err) => err instanceof ChdfError && err.code === "E-ROLE" && /no eventTime role/.test(err.message),
+  );
+  assert.throws(
+    () => orders.withRoles({ eventTime: "ts" }).latestBy(),
+    (err) => err instanceof ChdfError && err.code === "E-ROLE" && /no entityKeys role/.test(err.message),
+  );
+  assert.equal(code(() => rOrders.latestBy({ key: [] })), "E-TYPE");
+  assert.equal(code(() => rOrders.latestBy({ orderBy: [] })), "E-TYPE");
+
+  // 3. Variadic dedup("a", "b", { orderBy, tieBreak })
+  const d1 = orders.dedup("sym", "venue", { orderBy: chdf.desc("ts"), tieBreak: chdf.desc("seq") });
+  const dManual = orders.sortBy(chdf.desc("ts"), chdf.desc("seq")).limitBy(1, { by: ["sym", "venue"] });
+  assert.equal(bytes(d1), bytes(dManual));
+  assert.equal(bytes(orders.dedup(["sym", "venue"], { orderBy: [chdf.desc("ts"), chdf.desc("seq")] })), bytes(dManual));
+  assert.equal(bytes(orders.dedup("sym", "venue", { orderBy: (row) => row.ts.desc(), tieBreak: (row) => row.seq.desc() })), bytes(dManual));
+  assert.equal(bytes(orders.dedup("sym", "venue")), bytes(orders.limitBy(1, { by: ["sym", "venue"] })));
+  assert.equal(bytes(orders.dedup("sym", "venue", {})), bytes(orders.limitBy(1, { by: ["sym", "venue"] })));
+  assert.equal(bytes(orders.dedup("sym", "venue", undefined as never)), bytes(orders.limitBy(1, { by: ["sym", "venue"] })));
+  assert.equal(bytes(orders.dedup("sym", { orderBy: chdf.desc("ts") })), bytes(orders.sortBy(chdf.desc("ts")).limitBy(1, { by: ["sym"] })));
+  // Uniqueness proof & advisories + round-trip
+  assert.doesNotThrow(() => d1.expect(law.unique("sym", "venue")).sql());
+  assert.ok(orders.dedup("sym", "venue", { orderBy: chdf.desc("ts") }).advise().some((a) => a.code === "A-NONUNIQUE-ORDER"));
+  assert.equal(
+    rOrders.dedup("sym", "venue", { orderBy: chdf.desc("ts"), tieBreak: chdf.desc("seq") }).advise().filter((a) => a.code === "A-NONUNIQUE-ORDER").length,
+    0,
+  );
+  assert.equal(canonicalize(chdf.parseSource(chdf.toSource(d1.toIR()), { mode: "safe" })), canonicalize(d1.toIR()));
+  assert.equal(canonicalize(loadPlan(canonicalize(d1.toIR()), { mode: "safe" })), canonicalize(d1.toIR()));
+
+  // dedup rejections
+  assert.equal(code(() => (orders as any).dedup()), "E-TYPE");
+  assert.equal(code(() => orders.dedup([])), "E-TYPE");
+  assert.equal(code(() => orders.dedup("sym", "sym")), "E-DUPCOL");
+  assert.equal(code(() => orders.dedup(["sym", "sym"])), "E-DUPCOL");
+  assert.equal(code(() => orders.dedup("sym", { tieBreak: chdf.desc("seq") })), "E-TYPE");
+  assert.equal(code(() => orders.dedup("sym", { orderBy: [] })), "E-TYPE");
+  assert.equal(code(() => orders.dedup("sym", { orderBy: chdf.desc("ts"), tieBreak: [] })), "E-TYPE");
+  assert.throws(
+    () => orders.dedup("sym", { order: "ts" } as never),
+    (err) => err instanceof ChdfError && err.code === "E-TYPE" && /Did you mean "orderBy"\?/.test(err.suggestion),
+  );
+  assert.equal(code(() => (orders as any).dedup({ orderBy: "ts" })), "E-TYPE");
+  assert.equal(code(() => (orders as any).dedup("sym", { orderBy: "ts" }, "venue")), "E-TYPE");
+  assert.equal(code(() => (orders as any).dedup(["sym"], "venue")), "E-TYPE");
+  assert.equal(code(() => (orders as any).dedup("sym", 123)), "E-TYPE");
+  assert.equal(code(() => orders.dedup("missing" as never)), "E-NAME");
+  assert.equal(code(() => orders.dedup("sym", { orderBy: "missing" as never })), "E-NAME");
+  assert.equal(code(() => orders.dedup("sym", { orderBy: (row) => row.px.sum() as never })), "E-COMBO");
 });
 
 

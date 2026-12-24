@@ -4239,6 +4239,14 @@ export interface TopNOptions<K extends string = string> {
   readonly ties?: boolean;
 }
 
+/** Options for `dedup(keys, options?)`: inline ordering applied before `LIMIT 1 BY` (decision 0218). */
+export interface DedupOptions<S extends Schema> {
+  /** Primary sort order applied before `LIMIT 1 BY` (keeps the first row per key in this order). */
+  readonly orderBy?: TopNOrder<S>;
+  /** Secondary tie-breaking sort key(s) appended after `orderBy` (requires `orderBy`). */
+  readonly tieBreak?: TopNOrder<S>;
+}
+
 type PivotValue<S extends Schema, On extends keyof S & string> =
   S[On]["dtype"] extends TEnum<infer L> ? L :
   S[On]["dtype"] extends TStr<infer H, string> ? H | (string & {}) :
@@ -4529,8 +4537,8 @@ export interface AsofOptions<
   Sel extends JoinSelect<R> | undefined = undefined,
 > {
   readonly on?: On;
-  /** The one inequality: left time against right time (S20). Both columns stay in the output, so age and audit remain possible. */
-  readonly time: readonly [left: TemporalKey<L>, right: TemporalKey<R>];
+  /** The one inequality: left time against right time (S20). Accepts `[leftCol, rightCol]`, a shared column name `"ts"`, or omitted to default from left/right `eventTime` roles (`E-ROLE` if unset, decision 0218). Both columns stay in the output, so age and audit remain possible. */
+  readonly time?: (TemporalKey<L> & TemporalKey<R>) | readonly [left: TemporalKey<L>, right: TemporalKey<R>];
   readonly how?: How;
   /** "forward" looks ahead and is reported by `checkCausal`. */
   readonly direction?: "backward" | "forward";
@@ -5317,7 +5325,7 @@ export interface Frame<S extends Schema = DynamicSchema> {
     right: Frame<S2>,
     options: FilterJoinOptions<S, S2, On> & CheckJoinBrands<S, S2, On>,
   ): Frame<S>;
-  /** Join each left row to the nearest right row in time (backward by default to prevent look-ahead, S20, decision 0189). */
+  /** Join each left row to the nearest right row in time (backward by default to prevent look-ahead; `time` defaults from left/right `eventTime` roles or accepts a shared column name, S20, decisions 0189, 0218). */
   asofJoin<
     S2 extends Schema,
     const On extends JoinOn<S, S2> = never,
@@ -5327,7 +5335,7 @@ export interface Frame<S extends Schema = DynamicSchema> {
     const Sel extends JoinSelect<S2> | undefined = undefined,
   >(
     right: Frame<S2>,
-    options: AsofOptions<S, S2, On, How, RS, Status, Sel> & CheckJoinBrands<S, S2, On>,
+    options?: AsofOptions<S, S2, On, How, RS, Status, Sel> & CheckJoinBrands<S, S2, On>,
   ): Frame<AsofJoined<S, S2, On, How, RS, Status, Sel>>;
   /** Vertically concatenate frames with matching column names and types (`UNION ALL`). */
   union(...others: readonly Frame<S>[]): Frame<S>;
@@ -5345,10 +5353,14 @@ export interface Frame<S extends Schema = DynamicSchema> {
   unionByName<const Others extends readonly [Frame<any>, Frame<any>, ...Frame<any>[]]>(
     ...others: Others
   ): Frame<UnionByNameMany<S, Others, true>>;
-  /** Deduplicate rows keeping one whole row per key group (`LIMIT 1 BY`, S10, decision 0178). */
-  dedup<const K extends keyof S & string>(keys: K | readonly K[]): Frame<S>;
-  /** One row per key: the last by `orderBy`, with every column taken from that row (S10). */
-  latestBy<const K extends keyof S & string>(options: { readonly key: K | readonly K[]; readonly orderBy: OrderSpec }): Frame<S>;
+  /** Deduplicate rows keeping one whole row per key group (`LIMIT 1 BY`, with optional inline `{ orderBy, tieBreak }` sort, S10, decisions 0178, 0218). */
+  dedup<const K extends keyof S & string>(keys: K | readonly K[], options?: DedupOptions<S>): Frame<S>;
+  dedup<const K extends keyof S & string>(...keys: readonly [K, K, ...K[]]): Frame<S>;
+  dedup<const K extends keyof S & string>(...args: readonly [K, K, ...K[], DedupOptions<S>]): Frame<S>;
+  /** One row per key: the last by `orderBy`, with every column taken from that row (`key` defaults from `entityKeys` and `orderBy` from `[eventTime, tieBreakSeq]`, S10, decision 0218). */
+  latestBy<const K extends keyof S & string = keyof S & string>(
+    options?: { readonly key?: K | readonly K[]; readonly orderBy?: OrderSpec },
+  ): Frame<S>;
   /**
    * Expand an `Array(T)` column into one row per element (`ARRAY JOIN`, decision 0139).
    * Pass `{ as }` to emit a new column while keeping the original array; pass `{ outer: true }`
@@ -7728,6 +7740,7 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
     right: LocalFrame<S2> | Table<S2>,
     options: LocalFilterJoinOptions<S, S2, On> & CheckJoinBrands<S, S2, On>,
   ): LocalFrame<S>;
+  /** Join each left row to the nearest right row in time (`time` defaults from left/right `eventTime` roles or accepts a shared column name, S20, decisions 0189, 0218). */
   asofJoin<
     S2 extends Schema,
     const On extends JoinOn<S, S2> = never,
@@ -7737,7 +7750,7 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
     const Sel extends JoinSelect<S2> | undefined = undefined,
   >(
     right: LocalFrame<S2> | Table<S2>,
-    options: AsofOptions<S, S2, On, How, RS, Status, Sel> & CheckJoinBrands<S, S2, On>,
+    options?: AsofOptions<S, S2, On, How, RS, Status, Sel> & CheckJoinBrands<S, S2, On>,
   ): LocalFrame<AsofJoined<S, S2, On, How, RS, Status, Sel>>;
   union(...others: readonly (LocalFrame<S> | Table<S>)[]): LocalFrame<S>;
   /** Schema-widening `UNION ALL` aligning columns by name in first-seen order (`allowMissing` defaults to `true`, decision 0178). */
@@ -7754,9 +7767,14 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   unionByName<const Others extends readonly [LocalFrame<any> | Table<any>, LocalFrame<any> | Table<any>, ...(LocalFrame<any> | Table<any>)[]]>(
     ...others: Others
   ): LocalFrame<LocalUnionByNameMany<S, Others, true>>;
-  /** Deduplicate rows keeping one whole row per key group (`LIMIT 1 BY`, S10, decision 0178). */
-  dedup<const K extends keyof S & string>(keys: K | readonly K[]): LocalFrame<S>;
-  latestBy<const K extends keyof S & string>(options: { readonly key: K | readonly K[]; readonly orderBy: OrderSpec }): LocalFrame<S>;
+  /** Deduplicate rows keeping one whole row per key group (`LIMIT 1 BY`, with optional inline `{ orderBy, tieBreak }` sort, S10, decisions 0178, 0218). */
+  dedup<const K extends keyof S & string>(keys: K | readonly K[], options?: DedupOptions<S>): LocalFrame<S>;
+  dedup<const K extends keyof S & string>(...keys: readonly [K, K, ...K[]]): LocalFrame<S>;
+  dedup<const K extends keyof S & string>(...args: readonly [K, K, ...K[], DedupOptions<S>]): LocalFrame<S>;
+  /** One row per key: the last by `orderBy`, with every column taken from that row (`key` defaults from `entityKeys` and `orderBy` from `[eventTime, tieBreakSeq]`, S10, decision 0218). */
+  latestBy<const K extends keyof S & string = keyof S & string>(
+    options?: { readonly key?: K | readonly K[]; readonly orderBy?: OrderSpec },
+  ): LocalFrame<S>;
   /** Assert one or more structural, domain, or causal laws (`law.unique`, `law.notNull`, `law.between`, `law.in`, `law.matches`, `law.causal`) on the local frame (§8.3, decisions 0191, 0214). */
   expect(
     law: LawSpec<keyof S & string> | readonly LawSpec<keyof S & string>[],
@@ -7772,7 +7790,7 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   bind(values: { readonly [param: string]: BindValue }): LocalFrame<S>;
   /**
    * Declares roles for this local frame from this point on (§4.3, §8, decision 0214).
-   * Counts as annotated, drives role-defaulted `last()`/`resample()`/`shift()`/`roll()`/`asofJoin()`,
+   * Counts as annotated, drives role-defaulted `last()`/`resample()`/`shift()`/`roll()`/`asofJoin()`/`latestBy()`,
    * and narrows inline declared dimension `values` on `TStr` columns to `TStr<Hint>`.
    */
   withRoles<const R extends ScopedRoles<keyof S & string> & CheckScopedRoleKeys<R, keyof S & string>>(

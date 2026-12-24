@@ -5150,3 +5150,125 @@ const d211Agg = d211Tbl.groupBy("dept").agg({
 const d211Filtered = d211Tbl.filter(where`inRange(ts, ${param.optional("from")}, ${param.optional("to")}) and fee <=> ${param("f")}`);
 
 export { d211Assigned, d211Agg, d211Filtered };
+
+// ---------------------------------------------------------------------------
+// Decision 0218 (#627): Role-defaulted asofJoin({ time }) & latestBy(), single-string time, variadic dedup
+// ---------------------------------------------------------------------------
+const d218Left = tableRef("d218.orders", {
+  sym: t.String,
+  venue: t.String,
+  ts: t.DateTime64(3, "UTC"),
+  id: t.UInt64,
+  px: t.Float64,
+}, { roles: { entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "id" } });
+
+const d218Right = tableRef("d218.quotes", {
+  sym: t.String,
+  ts: t.DateTime64(3, "UTC"),
+  qts: t.DateTime64(3, "UTC"),
+  seq: t.UInt64,
+  bid: t.Float64,
+}, { roles: { entityKeys: ["sym"], eventTime: "qts", tieBreakSeq: "seq" } });
+
+const d218NoSharedTime = tableRef("d218.quotes_only_qts", {
+  sym: t.String,
+  qts: t.DateTime64(3, "UTC"),
+  seq: t.UInt64,
+  bid: t.Float64,
+});
+
+// 1. asofJoin: omitted options, omitted time (role-defaulted), single-string shared time, tuple time
+const d218AsofNoOpts = d218Left.asofJoin(d218Right);
+const d218AsofRoleTime = d218Left.asofJoin(d218Right, { on: "sym", select: ["bid"] });
+const d218AsofStrTime = d218Left.asofJoin(d218Right, { on: "sym", time: "ts", tieBreak: "seq" });
+const d218AsofTupleTime = d218Left.asofJoin(d218Right, { on: "sym", time: ["ts", "qts"] });
+assert<Equal<typeof d218AsofRoleTime, Frame<{
+  readonly sym: ColType<TStr, false>;
+  readonly venue: ColType<TStr, false>;
+  readonly ts: ColType<TTime, false>;
+  readonly id: ColType<TInt<64, false>, false>;
+  readonly px: ColType<TFloat, false>;
+  readonly bid: ColType<TFloat, true>;
+}>>>();
+// @ts-expect-error asofJoin single-string time rejects column missing on right side
+d218Left.asofJoin(d218NoSharedTime, { on: "sym", time: "ts", tieBreak: "seq" });
+// @ts-expect-error asofJoin single-string time rejects non-temporal column
+d218Left.asofJoin(d218Right, { on: "sym", time: "sym", tieBreak: "seq" });
+
+// 2. latestBy: 0 args, { key } only, { orderBy } only, { key, orderBy }
+const d218Latest0 = d218Left.latestBy();
+const d218LatestEmpty = d218Left.latestBy({});
+const d218LatestKeyOnly = d218Left.latestBy({ key: "sym" });
+const d218LatestOrderOnly = d218Left.latestBy({ orderBy: [desc("ts"), desc("id")] });
+const d218LatestBoth = d218Left.latestBy({ key: ["sym", "venue"], orderBy: "ts" });
+assert<Equal<typeof d218Latest0, typeof d218Left>>();
+assert<Equal<typeof d218LatestEmpty, typeof d218Left>>();
+assert<Equal<typeof d218LatestKeyOnly, typeof d218Left>>();
+assert<Equal<typeof d218LatestOrderOnly, typeof d218Left>>();
+assert<Equal<typeof d218LatestBoth, typeof d218Left>>();
+// @ts-expect-error latestBy rejects unknown key column
+d218Left.latestBy({ key: "missing_col" });
+
+// 3. dedup: single, array, variadic, and trailing { orderBy, tieBreak } (names, SortKeySpec, callback)
+const d218Dedup1 = d218Left.dedup("sym");
+const d218DedupArr = d218Left.dedup(["sym", "venue"]);
+const d218DedupVar = d218Left.dedup("sym", "venue");
+const d218DedupVar3 = d218Left.dedup("sym", "venue", "ts");
+const d218DedupOpts1 = d218Left.dedup("sym", { orderBy: desc("ts") });
+const d218DedupOptsArr = d218Left.dedup(["sym", "venue"], { orderBy: desc("ts"), tieBreak: desc("id") });
+const d218DedupOptsVar = d218Left.dedup("sym", "venue", { orderBy: (r) => [r.ts.desc(), r.id.desc()] });
+const d218DedupOptsVarCb = d218Left.dedup("sym", "venue", { orderBy: desc("ts"), tieBreak: (r) => r.id.desc() });
+assert<Equal<typeof d218Dedup1, typeof d218Left>>();
+assert<Equal<typeof d218DedupArr, typeof d218Left>>();
+assert<Equal<typeof d218DedupVar, typeof d218Left>>();
+assert<Equal<typeof d218DedupVar3, typeof d218Left>>();
+assert<Equal<typeof d218DedupOpts1, typeof d218Left>>();
+assert<Equal<typeof d218DedupOptsArr, typeof d218Left>>();
+assert<Equal<typeof d218DedupOptsVar, typeof d218Left>>();
+assert<Equal<typeof d218DedupOptsVarCb, typeof d218Left>>();
+// @ts-expect-error dedup rejects unknown variadic key column
+d218Left.dedup("sym", "missing_col");
+// @ts-expect-error dedup rejects unknown column in orderBy
+d218Left.dedup("sym", "venue", { orderBy: desc("missing_col") });
+// @ts-expect-error dedup rejects unknown trailing option key
+d218Left.dedup("sym", { orderBy: "ts", badOpt: true });
+
+// 4. LocalFrame & DynamicSchema parity
+type D218LRow = {
+  readonly sym: ColType<TStr, false>;
+  readonly venue: ColType<TStr, false>;
+  readonly ts: ColType<TTime, false>;
+  readonly id: ColType<TInt<64, false>, false>;
+};
+type D218RRow = {
+  readonly sym: ColType<TStr, false>;
+  readonly ts: ColType<TTime, false>;
+  readonly seq: ColType<TInt<64, false>, false>;
+  readonly bid: ColType<TFloat, false>;
+};
+const d218LocL = null as unknown as LocalFrame<D218LRow>;
+const d218LocR = null as unknown as LocalFrame<D218RRow>;
+const d218LocAsof0 = d218LocL.asofJoin(d218LocR);
+const d218LocAsofStr = d218LocL.asofJoin(d218LocR, { on: "sym", time: "ts", select: ["bid"] });
+const d218LocLatest = d218LocL.latestBy().latestBy({ key: "sym" }).latestBy({ orderBy: "ts" });
+const d218LocDedup = d218LocL.dedup("sym", "venue", { orderBy: desc("ts"), tieBreak: desc("id") });
+assert<Equal<typeof d218LocLatest, LocalFrame<D218LRow>>>();
+assert<Equal<typeof d218LocDedup, LocalFrame<D218LRow>>>();
+// @ts-expect-error LocalFrame.dedup rejects unknown variadic key column
+d218LocL.dedup("sym", "missing_col");
+
+const d218Dyn = tableRef("d218.dyn");
+const d218DynR = tableRef("d218.dyn_r");
+const d218DynChain = d218Dyn
+  .asofJoin(d218DynR, { on: "sym", time: "ts", tieBreak: "seq" })
+  .latestBy()
+  .dedup("sym", "venue", { orderBy: desc("ts"), tieBreak: desc("seq") });
+assert<Equal<typeof d218DynChain, Frame<DynamicSchema>>>();
+
+export {
+  d218AsofNoOpts, d218AsofRoleTime, d218AsofStrTime, d218AsofTupleTime,
+  d218Latest0, d218LatestEmpty, d218LatestKeyOnly, d218LatestOrderOnly, d218LatestBoth,
+  d218Dedup1, d218DedupArr, d218DedupVar, d218DedupVar3,
+  d218DedupOpts1, d218DedupOptsArr, d218DedupOptsVar, d218DedupOptsVarCb,
+  d218LocAsof0, d218LocAsofStr, d218LocLatest, d218LocDedup, d218DynChain,
+};

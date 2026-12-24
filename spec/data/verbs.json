@@ -321,7 +321,7 @@
       "name": "dedup",
       "schema": "same",
       "order": "kept",
-      "notes": "Sugar for `limitBy(1, { by: keys })`: one whole row per key without mandatory `latestBy` `orderBy` (S10, decision 0178).",
+      "notes": "Sugar for `limitBy(1, { by: keys })` (with optional inline `{ orderBy, tieBreak }` sort via `sortBy().limitBy(1)`): one whole row per key, supporting variadic keys (S10, decisions 0178, 0218).",
       "clocks": "Kept, except `appendOnly` and `lateness`.",
       "measures": "Kept.",
       "staging": null
@@ -339,7 +339,7 @@
       "name": "latestBy",
       "schema": "same",
       "order": "none",
-      "notes": "S10",
+      "notes": "S10. Omitting `key` defaults from `entityKeys` and omitting `orderBy` defaults from `[eventTime, tieBreakSeq]` (`E-ROLE` if unset, decision 0218).",
       "clocks": "Kept, except `appendOnly` and `lateness`. `knownAt` and `recordedAt` are marked `collapsed` unless preceded by an upper-bound filter on that clock.",
       "measures": "Kept.",
       "staging": null

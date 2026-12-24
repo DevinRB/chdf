@@ -7627,3 +7627,217 @@ test("L9, L12, L15, S1, S25 [fixture]: LocalFrame #623 diagnostics align with Fr
     );
   }
 });
+
+test("S10, S20 [fixture]: LocalFrame parity and rejections for role-defaulted asofJoin({ time }) & latestBy(), single-string time, and variadic dedup (#627)", () => {
+  const mkOrders = () =>
+    fromRows(
+      [
+        { sym: "AAPL", venue: "XNAS", ts: "2026-01-01T10:00:00.000Z", seq: 1n, px: 100.0 },
+        { sym: "AAPL", venue: "XNAS", ts: "2026-01-01T10:05:00.000Z", seq: 2n, px: 101.0 },
+        { sym: "AAPL", venue: "XNAS", ts: "2026-01-01T10:05:00.000Z", seq: 3n, px: 102.0 },
+        { sym: "AAPL", venue: "ARCX", ts: "2026-01-01T10:02:00.000Z", seq: 4n, px: 99.5 },
+        { sym: "MSFT", venue: "XNAS", ts: "2026-01-01T10:03:00.000Z", seq: 5n, px: 200.0 },
+        { sym: "MSFT", venue: "XNAS", ts: "2026-01-01T10:03:00.000Z", seq: 6n, px: 201.0 },
+      ],
+      { columns: { sym: t.String, venue: t.String, ts: t.DateTime64(3, "UTC"), seq: t.UInt64, px: t.Float64 } },
+    );
+
+  const mkQuotes = () =>
+    fromRows(
+      [
+        { sym: "AAPL", ts: "2026-01-01T09:59:00.000Z", qts: "2026-01-01T09:59:00.000Z", qseq: 10n, bid: 99.0 },
+        { sym: "AAPL", ts: "2026-01-01T10:04:00.000Z", qts: "2026-01-01T10:04:00.000Z", qseq: 11n, bid: 100.5 },
+        { sym: "AAPL", ts: "2026-01-01T10:04:00.000Z", qts: "2026-01-01T10:04:00.000Z", qseq: 12n, bid: 100.8 },
+        { sym: "MSFT", ts: "2026-01-01T10:01:00.000Z", qts: "2026-01-01T10:01:00.000Z", qseq: 20n, bid: 199.0 },
+      ],
+      { columns: { sym: t.String, ts: t.DateTime64(3, "UTC"), qts: t.DateTime64(3, "UTC"), qseq: t.UInt64, bid: t.Float64 } },
+    );
+
+  const orders = toLocal(mkOrders());
+  const quotes = toLocal(mkQuotes());
+  const roledOrders = orders.withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq" });
+  const roledQuotes = quotes.withRoles({ entityKeys: ["sym"], eventTime: "qts", tieBreakSeq: "qseq" });
+
+  // 1. Role-defaulted asofJoin({ time }) & single-string time: "ts"
+  const asofRoleTime = roledOrders
+    .asofJoin(roledQuotes, { on: "sym", select: ["bid"] })
+    .select("sym", "seq", "bid")
+    .sortBy("seq")
+    .collect();
+  const asofExplicit = roledOrders
+    .asofJoin(roledQuotes, { on: "sym", time: ["ts", "qts"], tieBreak: "qseq", select: ["bid"] })
+    .select("sym", "seq", "bid")
+    .sortBy("seq")
+    .collect();
+  assert.deepEqual(asofRoleTime.toObjects(), asofExplicit.toObjects());
+  assert.deepEqual(asofRoleTime.col("bid").toArray(), [99.0, 100.8, 100.8, 99.0, 199.0, 199.0]);
+
+  // Omitted options entirely (pure temporal asofJoin with no `on` keys)
+  const asofNoOpts = roledOrders.asofJoin(roledQuotes).select("seq", "bid").sortBy("seq").collect();
+  const asofNoOptsExp = roledOrders
+    .asofJoin(roledQuotes, { time: ["ts", "qts"], tieBreak: "qseq" })
+    .select("seq", "bid")
+    .sortBy("seq")
+    .collect();
+  assert.deepEqual(asofNoOpts.toObjects(), asofNoOptsExp.toObjects());
+
+  // Single-string shared time: "ts" (without roles)
+  const asofSingleStr = orders
+    .asofJoin(quotes, { on: "sym", time: "ts", tieBreak: "qseq", select: ["bid"] })
+    .select("sym", "seq", "bid")
+    .sortBy("seq")
+    .collect();
+  assert.deepEqual(asofSingleStr.toObjects(), asofExplicit.toObjects());
+
+  // asofJoin rejections: missing eventTime -> E-ROLE naming which side(s); bad explicit time -> E-TYPE / E-NAME
+  assert.throws(
+    () => orders.asofJoin(quotes, { on: "sym", tieBreak: "qseq" }),
+    (err) => err instanceof ChdfError && err.code === "E-ROLE" && /neither the left nor the right frame/.test(err.message),
+  );
+  assert.throws(
+    () => orders.asofJoin(roledQuotes, { on: "sym" }),
+    (err) => err instanceof ChdfError && err.code === "E-ROLE" && /the left frame has no eventTime role/.test(err.message),
+  );
+  assert.throws(
+    () => roledOrders.asofJoin(quotes, { on: "sym", tieBreak: "qseq" }),
+    (err) => err instanceof ChdfError && err.code === "E-ROLE" && /the right frame has no eventTime role/.test(err.message),
+  );
+  assert.equal(codeOf(() => orders.asofJoin(quotes, { on: "sym", time: ["ts"] as never, tieBreak: "qseq" })), "E-TYPE");
+  assert.equal(codeOf(() => orders.asofJoin(quotes, { on: "sym", time: "sym" as never, tieBreak: "qseq" })), "E-TYPE");
+  assert.equal(codeOf(() => orders.asofJoin(quotes, { on: "sym", time: "qts" as never, tieBreak: "qseq" })), "E-NAME");
+
+  // 2. Role-defaulted latestBy(): 0 args, {}, { key } only, { orderBy } only
+  const latestAllRoles = roledOrders.latestBy().select("sym", "seq", "px").sortBy("sym").collect();
+  const latestExplicit = roledOrders
+    .latestBy({ key: ["sym"], orderBy: ["ts", "seq"] })
+    .select("sym", "seq", "px")
+    .sortBy("sym")
+    .collect();
+  assert.deepEqual(latestAllRoles.toObjects(), latestExplicit.toObjects());
+  assert.deepEqual(latestAllRoles.toObjects(), [
+    { sym: "AAPL", seq: 3n, px: 102.0 },
+    { sym: "MSFT", seq: 6n, px: 201.0 },
+  ]);
+  assert.deepEqual(roledOrders.latestBy({}).select("sym", "seq", "px").sortBy("sym").collect().toObjects(), latestExplicit.toObjects());
+
+  // No A-NONUNIQUE-ORDER when tieBreakSeq is annotated; proves law.unique("sym")
+  assert.equal(roledOrders.latestBy().advise().filter((a) => a.code === "A-NONUNIQUE-ORDER").length, 0);
+  assert.doesNotThrow(() => roledOrders.latestBy().expect(law.unique("sym")).collect());
+
+  // Only { key } passed -> orderBy defaults from [eventTime, tieBreakSeq]
+  const latestKeyOnly = orders
+    .withRoles({ eventTime: "ts", tieBreakSeq: "seq" })
+    .latestBy({ key: ["sym", "venue"] })
+    .select("sym", "venue", "seq", "px")
+    .sortBy("sym", "venue")
+    .collect();
+  assert.deepEqual(latestKeyOnly.toObjects(), [
+    { sym: "AAPL", venue: "ARCX", seq: 4n, px: 99.5 },
+    { sym: "AAPL", venue: "XNAS", seq: 3n, px: 102.0 },
+    { sym: "MSFT", venue: "XNAS", seq: 6n, px: 201.0 },
+  ]);
+
+  // Only { orderBy } passed -> key defaults from entityKeys
+  const latestOrderOnly = orders
+    .withRoles({ entityKeys: ["sym"] })
+    .latestBy({ orderBy: [desc("ts"), desc("seq")] })
+    .select("sym", "seq", "px")
+    .sortBy("sym")
+    .collect();
+  assert.deepEqual(latestOrderOnly.toObjects(), [
+    { sym: "AAPL", seq: 1n, px: 100.0 },
+    { sym: "MSFT", seq: 5n, px: 200.0 },
+  ]);
+
+  // latestBy rejections: missing entityKeys or eventTime -> E-ROLE; explicit empty -> E-TYPE
+  assert.throws(
+    () => orders.latestBy(),
+    (err) => err instanceof ChdfError && err.code === "E-ROLE" && /no entityKeys role/.test(err.message),
+  );
+  assert.throws(
+    () => orders.withRoles({ entityKeys: ["sym"] }).latestBy(),
+    (err) => err instanceof ChdfError && err.code === "E-ROLE" && /no eventTime role/.test(err.message),
+  );
+  assert.throws(
+    () => orders.withRoles({ eventTime: "ts" }).latestBy(),
+    (err) => err instanceof ChdfError && err.code === "E-ROLE" && /no entityKeys role/.test(err.message),
+  );
+  assert.equal(codeOf(() => roledOrders.latestBy({ key: [] })), "E-TYPE");
+  assert.equal(codeOf(() => roledOrders.latestBy({ orderBy: [] })), "E-TYPE");
+
+  // 3. Variadic dedup("a", "b", { orderBy, tieBreak })
+  const dedupVar = orders
+    .dedup("sym", "venue", { orderBy: desc("ts"), tieBreak: desc("seq") })
+    .select("sym", "venue", "seq", "px")
+    .sortBy("sym", "venue")
+    .collect();
+  const dedupManual = orders
+    .sortBy(desc("ts"), desc("seq"))
+    .dedup(["sym", "venue"])
+    .select("sym", "venue", "seq", "px")
+    .sortBy("sym", "venue")
+    .collect();
+  assert.deepEqual(dedupVar.toObjects(), dedupManual.toObjects());
+  assert.deepEqual(dedupVar.toObjects(), [
+    { sym: "AAPL", venue: "ARCX", seq: 4n, px: 99.5 },
+    { sym: "AAPL", venue: "XNAS", seq: 3n, px: 102.0 },
+    { sym: "MSFT", venue: "XNAS", seq: 6n, px: 201.0 },
+  ]);
+
+  // Callback orderBy & tieBreak + array + single key forms + plain variadic after sortBy
+  const dedupCb = orders
+    .dedup("sym", "venue", { orderBy: (r) => r.ts.desc(), tieBreak: (r) => r.seq.desc() })
+    .select("sym", "venue", "seq", "px")
+    .sortBy("sym", "venue")
+    .collect();
+  assert.deepEqual(dedupCb.toObjects(), dedupVar.toObjects());
+
+  const dedupArrOpts = orders
+    .dedup(["sym", "venue"], { orderBy: [desc("ts"), desc("seq")] })
+    .select("sym", "venue", "seq", "px")
+    .sortBy("sym", "venue")
+    .collect();
+  assert.deepEqual(dedupArrOpts.toObjects(), dedupVar.toObjects());
+
+  const dedupPlainVar = orders
+    .sortBy(desc("ts"), desc("seq"))
+    .dedup("sym", "venue")
+    .select("sym", "venue", "seq", "px")
+    .sortBy("sym", "venue")
+    .collect();
+  assert.deepEqual(dedupPlainVar.toObjects(), dedupVar.toObjects());
+
+  const dedupEmptyOpts = orders
+    .sortBy(desc("ts"), desc("seq"))
+    .dedup("sym", "venue", {})
+    .select("sym", "venue", "seq", "px")
+    .sortBy("sym", "venue")
+    .collect();
+  assert.deepEqual(dedupEmptyOpts.toObjects(), dedupVar.toObjects());
+
+  // Uniqueness proof & advisories parity on LocalFrame.dedup
+  assert.doesNotThrow(() =>
+    orders.dedup("sym", "venue", { orderBy: desc("ts"), tieBreak: desc("seq") }).expect(law.unique("sym", "venue")).collect(),
+  );
+  const nonTotalDedup = orders.dedup("sym", "venue", { orderBy: desc("ts") }).advise();
+  assert.ok(nonTotalDedup.some((a) => a.code === "A-NONUNIQUE-ORDER"));
+  const totalDedup = orders
+    .withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq" })
+    .dedup("sym", "venue", { orderBy: desc("ts"), tieBreak: desc("seq") })
+    .advise();
+  assert.equal(totalDedup.filter((a) => a.code === "A-NONUNIQUE-ORDER").length, 0);
+
+  // dedup rejections
+  assert.equal(codeOf(() => (orders as any).dedup()), "E-TYPE");
+  assert.equal(codeOf(() => orders.dedup([])), "E-TYPE");
+  assert.equal(codeOf(() => orders.dedup("sym", "sym")), "E-DUPCOL");
+  assert.equal(codeOf(() => orders.dedup("sym", { tieBreak: desc("seq") })), "E-TYPE");
+  assert.equal(codeOf(() => orders.dedup("sym", { orderBy: [] })), "E-TYPE");
+  assert.equal(codeOf(() => orders.dedup("sym", { orderBy: desc("ts"), tieBreak: [] })), "E-TYPE");
+  assert.equal(codeOf(() => orders.dedup("sym", { order: desc("ts") } as never)), "E-TYPE");
+  assert.equal(codeOf(() => (orders as any).dedup({ orderBy: desc("ts") })), "E-TYPE");
+  assert.equal(codeOf(() => (orders as any).dedup("sym", { orderBy: desc("ts") }, "venue")), "E-TYPE");
+  assert.equal(codeOf(() => (orders as any).dedup("sym", 123)), "E-TYPE");
+  assert.equal(codeOf(() => orders.dedup("missing" as never)), "E-NAME");
+  assert.equal(codeOf(() => orders.dedup("sym", { orderBy: "missing" as never })), "E-NAME");
+});

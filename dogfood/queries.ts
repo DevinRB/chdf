@@ -1609,5 +1609,29 @@ export const questions: readonly Question[] = [
         .sortBy("workflow");
     },
   },
+  {
+    id: "workflow-asof-latest-dedup-sugar",
+    asks: "For each workflow, what is the latest completed run via role-defaulted latestBy(), its nearest preceding push run via role-defaulted and single-string time asofJoin(), and the most recent run per (workflow, event) via variadic dedup with inline orderBy/tieBreak?",
+    // Exercises #627 (decision 0218): role-defaulted latestBy() (entityKeys + [eventTime, tieBreakSeq]),
+    // role-defaulted asofJoin({ on }) omitting both time and tieBreak, single-string time: "created_at",
+    // and variadic dedup("workflow", "event", { orderBy, tieBreak }).
+    frame: () => {
+      const latestPerWf = completedRuns()
+        .latestBy()
+        .select("workflow", "created_at", { latest_id: "id", latest_dur: "duration_s" });
+      const pushRuns = completedRuns().filter({ event: "push" });
+      const withPrevPush = latestPerWf
+        .asofJoin(pushRuns, { on: "workflow", select: { prev_push_dur: "duration_s" } })
+        .asofJoin(pushRuns, { on: "workflow", time: "created_at", select: { prev_push_id: "id" } });
+      const dedupByEvent = completedRuns()
+        .dedup("workflow", "event", { orderBy: desc("created_at"), tieBreak: desc("id") })
+        .groupBy("workflow")
+        .agg((r) => ({ distinct_events: r.event.count(), max_event_dur: r.duration_s.max() }));
+      return withPrevPush
+        .leftJoin(dedupByEvent, { on: "workflow" })
+        .select("workflow", "latest_id", "latest_dur", "prev_push_id", "prev_push_dur", "distinct_events", "max_event_dur")
+        .sortBy("workflow");
+    },
+  },
 ];
 

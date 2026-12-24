@@ -1986,20 +1986,46 @@ export class Fr {
 
   asofJoin(
     right: unknown,
-    options: { on?: unknown; time?: unknown; how?: unknown; direction?: unknown; allowExact?: unknown; tolerance?: unknown; tieBreak?: unknown; validateMatch?: { valid?: unknown; as?: unknown }; recordedAt?: unknown; suffix?: unknown; select?: unknown },
+    options?: { on?: unknown; time?: unknown; how?: unknown; direction?: unknown; allowExact?: unknown; tolerance?: unknown; tieBreak?: unknown; validateMatch?: { valid?: unknown; as?: unknown }; recordedAt?: unknown; suffix?: unknown; select?: unknown },
   ): Fr {
     return this.#atVerb(() => {
       if (!(right instanceof Fr)) return fail("E-TYPE", "asofJoin takes a frame.");
-      const rightSuffix = options?.suffix ?? "_right";
+      const opts = options ?? {};
+      const rightSuffix = opts.suffix ?? "_right";
       if (typeof rightSuffix !== "string" || illFormed(rightSuffix)) return fail("E-TYPE", "Join suffix must be a valid UTF-8 string.");
-      const mapped = this.#parseJoinOn(right, options?.on, "asofJoin", 0);
-      const rawTime = list(options?.time);
-      const [minePre, theirsPre] = rawTime.map((name, i) => (i ? right : this).#has(name));
-      if (rawTime.length !== 2 || !minePre || !theirsPre || !/time|date|any/.test(minePre.rt.kind) || !comparable(minePre.rt, theirsPre.rt)) {
-        return fail("E-TYPE", "asofJoin() requires time: [leftCol, rightCol] with comparable date or time columns (S20).");
+      const mapped = this.#parseJoinOn(right, opts.on, "asofJoin", 0);
+      let leftTimeArg: unknown;
+      let rightTimeArg: unknown;
+      if (opts.time === undefined) {
+        const lRole = this.#facts.roles.eventTime;
+        const rRole = right.#facts.roles.eventTime;
+        if (lRole === undefined || rRole === undefined) {
+          const which =
+            lRole === undefined && rRole === undefined
+              ? "neither the left nor the right frame has an eventTime role"
+              : lRole === undefined
+                ? "the left frame has no eventTime role"
+                : "the right frame has no eventTime role";
+          return fail("E-ROLE", `asofJoin() requires time columns on both sides, but no { time } option was passed and ${which}.`, {
+            suggestion: 'Pass time: "col" or time: [leftCol, rightCol], or declare eventTime on both frames with withRoles({ eventTime: column }).',
+          });
+        }
+        leftTimeArg = lRole;
+        rightTimeArg = rRole;
+      } else if (typeof opts.time === "string") {
+        leftTimeArg = opts.time;
+        rightTimeArg = opts.time;
+      } else if (Array.isArray(opts.time) && opts.time.length === 2) {
+        [leftTimeArg, rightTimeArg] = opts.time;
+      } else {
+        return fail("E-TYPE", 'asofJoin() requires time: "col" or [leftCol, rightCol] with comparable date or time columns (S20).');
+      }
+      const [minePre, theirsPre] = [this.#has(leftTimeArg), right.#has(rightTimeArg)];
+      if (!/time|date|any/.test(minePre.rt.kind) || !comparable(minePre.rt, theirsPre.rt)) {
+        return fail("E-TYPE", 'asofJoin() requires time: "col" or [leftCol, rightCol] with comparable date or time columns (S20).');
       }
       // Role-defaulted tieBreak when omitted (decision 0189): tieBreakSeq, or "unique" if right's uniqueOrder/uniqueKeys covers (on, rightTime).
-      let resolvedTieBreak: unknown = options?.tieBreak;
+      let resolvedTieBreak: unknown = opts.tieBreak;
       if (resolvedTieBreak === undefined) {
         const rr = right.#facts.roles;
         const rKeySet = new Set(mapped.map(([, rk]) => rk));
@@ -2054,7 +2080,7 @@ export class Fr {
         return rec;
       };
 
-      if (options?.select !== undefined) {
+      if (opts.select !== undefined) {
         const extraKeep: string[] = [theirsPre.name];
         if (resolvedTieBreak !== "unique") {
           for (const item of list(resolvedTieBreak)) {
@@ -2064,54 +2090,54 @@ export class Fr {
             }
           }
         }
-        if (options.recordedAt !== undefined) {
-          if (Array.isArray(options.recordedAt) && typeof options.recordedAt[1] === "string") extraKeep.push(options.recordedAt[1]);
-          else if (options.recordedAt !== null && typeof options.recordedAt === "object" && typeof (options.recordedAt as { right?: unknown }).right === "string") {
-            extraKeep.push((options.recordedAt as { right: string }).right);
+        if (opts.recordedAt !== undefined) {
+          if (Array.isArray(opts.recordedAt) && typeof opts.recordedAt[1] === "string") extraKeep.push(opts.recordedAt[1]);
+          else if (opts.recordedAt !== null && typeof opts.recordedAt === "object" && typeof (opts.recordedAt as { right?: unknown }).right === "string") {
+            extraKeep.push((opts.recordedAt as { right: string }).right);
           }
         }
-        return this.#joinWithSelect(right, mapped, rightSuffix, options.select, "asofJoin", {
+        return this.#joinWithSelect(right, mapped, rightSuffix, opts.select, "asofJoin", {
           extraKeep,
-          validateMatch: options.validateMatch,
+          validateMatch: opts.validateMatch,
           run: (workRight, preRename) => {
-            const { select: _sel, ...rest } = options;
+            const { select: _sel, ...rest } = opts;
             const nextTime: [string, string] = [minePre.name, preRename.get(theirsPre.name) ?? theirsPre.name];
-            const nextVm = options.validateMatch !== undefined
-              ? { ...options.validateMatch, valid: this.#wrapRightCallback(right, preRename, options.validateMatch.valid, "valid", false) }
+            const nextVm = opts.validateMatch !== undefined
+              ? { ...opts.validateMatch, valid: this.#wrapRightCallback(right, preRename, opts.validateMatch.valid, "valid", false) }
               : undefined;
             return this.asofJoin(workRight, {
               ...rest,
               time: nextTime,
               tieBreak: remapTieBreak(resolvedTieBreak, preRename),
               ...(nextVm !== undefined ? { validateMatch: nextVm } : {}),
-              ...(options.recordedAt !== undefined ? { recordedAt: remapRecordedAt(options.recordedAt, preRename) } : {}),
+              ...(opts.recordedAt !== undefined ? { recordedAt: remapRecordedAt(opts.recordedAt, preRename) } : {}),
             });
           },
         });
       }
 
       const hasMappedOn =
-        options !== undefined &&
-        options.on !== null &&
-        typeof options.on === "object" &&
-        (!Array.isArray(options.on) || options.on.some((item) => typeof item !== "string"));
+        opts.on !== undefined &&
+        opts.on !== null &&
+        typeof opts.on === "object" &&
+        (!Array.isArray(opts.on) || opts.on.some((item) => typeof item !== "string"));
       if (hasMappedOn) {
         const { renamedRight, rightNameToTarget } = this.#remapRightForOn(right, mapped, rightSuffix, false);
         const nextTime: [string, string] = [minePre.name, rightNameToTarget.get(theirsPre.name) ?? theirsPre.name];
-        const nextVm = options.validateMatch !== undefined
-          ? { ...options.validateMatch, valid: this.#wrapRightCallback(right, rightNameToTarget, options.validateMatch.valid, "valid", false) }
+        const nextVm = opts.validateMatch !== undefined
+          ? { ...opts.validateMatch, valid: this.#wrapRightCallback(right, rightNameToTarget, opts.validateMatch.valid, "valid", false) }
           : undefined;
         return this.asofJoin(renamedRight, {
-          ...options,
+          ...opts,
           on: mapped.map(([lk]) => lk),
           time: nextTime,
           tieBreak: remapTieBreak(resolvedTieBreak, rightNameToTarget),
           ...(nextVm !== undefined ? { validateMatch: nextVm } : {}),
-          ...(options.recordedAt !== undefined ? { recordedAt: remapRecordedAt(options.recordedAt, rightNameToTarget) } : {}),
+          ...(opts.recordedAt !== undefined ? { recordedAt: remapRecordedAt(opts.recordedAt, rightNameToTarget) } : {}),
         });
       }
 
-      const { other, on, how, cols } = this.#pair(right, options, "asofJoin", 0, ...ASOF_JOINS);
+      const { other, on, how, cols } = this.#pair(right, opts, "asofJoin", 0, ...ASOF_JOINS);
       const [mine, theirs] = [minePre, theirsPre];
       // The right row as the join sees it: what orders it and what validates it are references to the right side.
       const asofSources = new Map(this.#sources);
@@ -2144,25 +2170,25 @@ export class Fr {
       }
       const status: Col[] = [];
       let validate: { valid: Node; statusAs: string } | null = null;
-      if (options.validateMatch !== undefined) {
-        given(options.validateMatch, "validateMatch", "valid", "as");
+      if (opts.validateMatch !== undefined) {
+        given(opts.validateMatch, "validateMatch", "valid", "as");
         const valid: Node[] = [];
-        criteria(call(options.validateMatch?.valid, "valid", sided), valid);
+        criteria(call(opts.validateMatch?.valid, "valid", sided), valid);
         if (valid.length !== 1) fail("E-TYPE", "validateMatch.valid must return a single boolean predicate.");
-        validate = Object.freeze({ valid: valid[0]!, statusAs: userName(options.validateMatch?.as, "validateMatch") });
+        validate = Object.freeze({ valid: valid[0]!, statusAs: userName(opts.validateMatch?.as, "validateMatch") });
         status.push({ name: validate.statusAs, rt: STATUS });
       }
       let recordedAt: PlanNode extends infer _P ? Extract<PlanNode, { kind: "asofJoin" }>["recordedAt"] : never;
-      if (options.recordedAt !== undefined) {
-        if (Array.isArray(options.recordedAt)) {
-          if (options.recordedAt.length !== 2) fail("E-TYPE", "asofJoin() recordedAt tuple must be [leftCol, rightCol].");
-          const [lRec, rRec] = [this.#has(options.recordedAt[0]), other.#has(options.recordedAt[1])];
+      if (opts.recordedAt !== undefined) {
+        if (Array.isArray(opts.recordedAt)) {
+          if (opts.recordedAt.length !== 2) fail("E-TYPE", "asofJoin() recordedAt tuple must be [leftCol, rightCol].");
+          const [lRec, rRec] = [this.#has(opts.recordedAt[0]), other.#has(opts.recordedAt[1])];
           if (!/time|date|any/.test(lRec.rt.kind) || !comparable(lRec.rt, rRec.rt)) {
             return fail("E-TYPE", "asofJoin() recordedAt requires comparable date or time columns.");
           }
           recordedAt = Object.freeze({ left: lRec.name, right: rRec.name, allowExact: true });
-        } else if (typeof options.recordedAt === "object" && options.recordedAt !== null) {
-          const spec = given(options.recordedAt, "asofJoin recordedAt", "left", "right", "cutoff", "allowExact") as {
+        } else if (typeof opts.recordedAt === "object" && opts.recordedAt !== null) {
+          const spec = given(opts.recordedAt, "asofJoin recordedAt", "left", "right", "cutoff", "allowExact") as {
             left?: unknown;
             right?: unknown;
             cutoff?: unknown;
@@ -2227,9 +2253,9 @@ export class Fr {
         right: other.node,
         on,
         time: Object.freeze([mine.name, theirs.name] as const),
-        direction: choice(options.direction ?? "backward", "direction", ...DIRECTIONS),
-        allowExact: choice(options.allowExact ?? true, "allowExact", ...FLAGS),
-        tolerance: options.tolerance === undefined ? null : fixedDuration(options.tolerance),
+        direction: choice(opts.direction ?? "backward", "direction", ...DIRECTIONS),
+        allowExact: choice(opts.allowExact ?? true, "allowExact", ...FLAGS),
+        tolerance: opts.tolerance === undefined ? null : fixedDuration(opts.tolerance),
         tieBreak,
         validate,
         ...(recordedAt ? { recordedAt } : {}),
@@ -2283,20 +2309,89 @@ export class Fr {
     });
   }
 
-  /** Deduplicate rows keeping one whole row per key group (sugar for `limitBy(1, { by: keys })`, S10, decision 0178). */
-  dedup(keys: unknown): Fr {
+  /** Deduplicate rows keeping one whole row per key group (sugar for `limitBy(1, { by: keys })` with optional inline `{ orderBy, tieBreak }` sort, S10, decisions 0178, 0218). */
+  dedup(...args: unknown[]): Fr {
     return this.#atVerb(() => {
-      const names = this.#names(keys, "dedup", 1);
+      if (args.length === 0) fail("E-TYPE", "dedup() needs at least one column.");
+      let rest = args;
+      let opts: { orderBy?: unknown; tieBreak?: unknown } = {};
+      if (args.length >= 2) {
+        const last = args[args.length - 1];
+        if (last === undefined) {
+          rest = args.slice(0, -1);
+        } else if (last !== null && typeof last === "object" && !Array.isArray(last) && !isEx(last) && !(last instanceof Placeholder)) {
+          opts = given(last, "dedup", "orderBy", "tieBreak") as { orderBy?: unknown; tieBreak?: unknown };
+          rest = args.slice(0, -1);
+        }
+      }
+      let names: string[];
+      if (rest.length === 1 && Array.isArray(rest[0])) {
+        for (const item of rest[0]) {
+          if (typeof item !== "string") fail("E-TYPE", "dedup() keys must be column names.");
+        }
+        names = this.#names(rest[0], "dedup", 1);
+      } else {
+        for (const item of rest) {
+          if (typeof item !== "string") fail("E-TYPE", "dedup() keys must be column names.");
+        }
+        names = this.#names(rest, "dedup", 1);
+      }
+      if (opts.tieBreak !== undefined && opts.orderBy === undefined) {
+        fail("E-TYPE", "dedup({ tieBreak }) requires orderBy.", {
+          suggestion: 'Pass { orderBy, tieBreak } (e.g. dedup("id", { orderBy: desc("ts"), tieBreak: desc("seq") })), or pass all sort keys in { orderBy }.',
+        });
+      }
+      if (opts.orderBy !== undefined) {
+        const expandSort = (raw: unknown, label: string): unknown[] => {
+          const flat = typeof raw === "function"
+            ? (() => {
+                const made = call(raw, "dedup", this.c);
+                return Array.isArray(made) ? made : [made];
+              })()
+            : Array.isArray(raw)
+              ? raw
+              : [raw];
+          if (flat.length === 0) fail("E-TYPE", `dedup() ${label} requires at least one sort key.`);
+          return flat;
+        };
+        const sortItems = expandSort(opts.orderBy, "orderBy");
+        if (opts.tieBreak !== undefined) sortItems.push(...expandSort(opts.tieBreak, "tieBreak"));
+        return this.sortBy(...sortItems).limitBy(1, { by: names });
+      }
       return this.limitBy(1, { by: names });
     });
   }
 
-  /** One row per key: the last by `orderBy`, with every column taken from that row (S10). */
-  latestBy(options: { key?: unknown; orderBy?: unknown }): Fr {
+  /** One row per key: the last by `orderBy`, with every column taken from that row (`key` defaults from `entityKeys` and `orderBy` from `[eventTime, tieBreakSeq]`, S10, decision 0218). */
+  latestBy(options?: { key?: unknown; orderBy?: unknown }): Fr {
     return this.#atVerb(() => {
-      const key = this.#names(options?.key, "latestBy");
-      const orderBy = this.#order(list(options.orderBy));
-      if (!orderBy.length) fail("E-TYPE", "latestBy() requires at least one orderBy key.");
+      const opts = options ?? {};
+      let key: string[];
+      if (opts.key !== undefined) {
+        key = this.#names(opts.key, "latestBy");
+      } else {
+        const roleKeys = this.#facts.roles.entityKeys;
+        if (!roleKeys || roleKeys.length === 0) {
+          return fail("E-ROLE", "latestBy() requires a key column, but no { key } option was passed and the frame has no entityKeys role.", {
+            suggestion: "Pass { key }, or declare the entityKeys role with withRoles({ entityKeys: [...] }).",
+          });
+        }
+        key = this.#names(roleKeys, "latestBy");
+      }
+      let orderBy: readonly SortKey[];
+      if (opts.orderBy !== undefined) {
+        orderBy = this.#order(list(opts.orderBy));
+        if (!orderBy.length) fail("E-TYPE", "latestBy() requires at least one orderBy key.");
+      } else {
+        const { eventTime, tieBreakSeq } = this.#facts.roles;
+        if (eventTime === undefined) {
+          return fail("E-ROLE", "latestBy() requires an orderBy key, but no { orderBy } option was passed and the frame has no eventTime role.", {
+            suggestion: "Pass { orderBy }, or declare the eventTime role with withRoles({ eventTime: column }).",
+          });
+        }
+        const defaultOrderCols = tieBreakSeq !== undefined && tieBreakSeq !== eventTime ? [eventTime, tieBreakSeq] : [eventTime];
+        orderBy = this.#order(defaultOrderCols);
+      }
       return this.#make({ kind: "latestBy", source: this.node, key: Object.freeze(key.map((name) => this.col(name).node)), orderBy });
     });
   }
@@ -3165,7 +3260,7 @@ for (const name of ["collect", "head", "show", "one", "maybeOne", "scalar", "exi
   });
 }
 // What each verb and built terminal takes, as the contracts give it (`Shape` in takes.ts). `filter`, `select`, `drop`,
-// `dropNull`, `sortBy`, `countBy`, `groupBy`, `union`, `unionByName`, and `expect` take many: their contracts have a rest parameter.
+// `dropNull`, `sortBy`, `countBy`, `groupBy`, `union`, `unionByName`, `dedup`, and `expect` take many: their contracts have a rest parameter.
 const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent cache retry params";
 strict(Fr.prototype, {
   col: 1, selectMatching: 1, dropMatching: 1, rename: 1, renameWith: 2, assign: 1, assignEach: 2, fillNull: 1, cast: 1,
@@ -3178,7 +3273,7 @@ strict(Fr.prototype, {
   crossJoin: "2 where suffix select",
   semiJoin: "2 on where nullsEqual expect validate",
   antiJoin: "2 on where nullsEqual expect validate",
-  asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix select", dedup: 1, latestBy: "1 key orderBy", explode: "2 as outer", unpivot: "1 columns nameAs valueAs", pipe: 1, final: 0, sample: "2 offset", tap: 1,
+  asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix select", latestBy: "1 key orderBy", explode: "2 as outer", unpivot: "1 columns nameAs valueAs", pipe: 1, final: 0, sample: "2 offset", tap: 1,
   untyped: 0, typed: 0, cached: "2 quantize", bind: 1, withRoles: 1, checkCausal: "1 asOf recordedAsOf granularity vintagePolicy allowLookahead", sql: "1 codec now rewrites params", insertInto: "2 columns codec now rewrites settings", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
   collect: `1 ${EXEC_OPTS} maxRows`, head: `2 ${EXEC_OPTS}`, show: `2 ${EXEC_OPTS}`, one: `1 ${EXEC_OPTS}`, maybeOne: `1 ${EXEC_OPTS}`, scalar: `2 ${EXEC_OPTS} strict`,
   exists: `1 ${EXEC_OPTS}`, count: `1 ${EXEC_OPTS}`,
