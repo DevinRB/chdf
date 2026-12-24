@@ -1218,15 +1218,25 @@ class Binder {
           return arg.isIn(this.#at(["values", 0], () => this.#use(first, arg.rt, criterion, true, argObs, argDomain, "IN")));
         }
         // Each value is compared with the argument, so it meets what a comparison meets.
+        let singleBound: Node | undefined;
         for (let i = 0; i < node.values.length; i++) {
           const value = node.values[i]!;
           this.#at(["values", i], () => {
-            if (untyped(value)) this.#use(value, arg.rt, criterion, false, argObs, argDomain, "IN");
-            else arg.eq(ex(value, arg, argObs, argDomain, "IN"));
+            const bound = untyped(value)
+              ? this.#use(value, arg.rt, criterion, false, argObs, argDomain, "IN")
+              : ex(value, arg, argObs, argDomain, "IN");
+            if (!untyped(value)) arg.eq(bound);
+            if (node.values.length === 1) {
+              singleBound = bound instanceof Placeholder
+                ? Object.freeze({ kind: "param", name: bound.name, ...(bound.required ? {} : { optional: true as const }) })
+                : bound.node;
+            }
           });
         }
         checkInScheme();
-        return arg.isIn([]);
+        return singleBound
+          ? new Ex(Object.freeze({ kind: "in", arg: arg.node, values: Object.freeze([singleBound]) }), arg.grain, nullable(BOOL, arg.rt.nullable), false)
+          : arg.isIn([]);
       }
       case "agg": {
         // The condition first: it is written first.

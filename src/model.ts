@@ -1409,39 +1409,98 @@ function expandRelations(
 
 // ---- summarize() core expansion (§3.1 rule 7) ----------------------------------------------
 
+const WHERE_KEYS = /* @__PURE__ */ new Set(["col", "op", "value", "values", "low", "high"]);
+const AND_KEYS = /* @__PURE__ */ new Set(["and"]);
+const OR_KEYS = /* @__PURE__ */ new Set(["or"]);
+const NOT_KEYS = /* @__PURE__ */ new Set(["not"]);
+const WHERE_OPS = /* @__PURE__ */ new Set<WhereOp>(["eq", "ne", "lt", "lte", "gt", "gte", "in", "notIn", "isNull", "notNull", "contains", "icontains", "startsWith", "endsWith", "matches", "like", "ilike", "between"]);
+
 function isPlainRecord(v: unknown): v is Record<string, unknown> {
   if (v === null || typeof v !== "object" || Array.isArray(v) || isEx(v) || v instanceof Placeholder) return false;
   const p: unknown = Object.getPrototypeOf(v);
   return p === Object.prototype || p === null;
 }
 
-function isWhereExprObj(v: unknown): v is WhereExpr {
-  if (!isPlainRecord(v)) return false;
-  return ("col" in v && "op" in v) || "and" in v || "or" in v || "not" in v;
+function directColOf(node: Node): string | undefined {
+  let cur = node;
+  while (cur.kind === "unary" && cur.op === "NAN_TO_NULL") cur = cur.arg;
+  return cur.kind === "col" ? cur.name : undefined;
 }
 
-function collectDottedFromWhereExpr(expr: WhereExpr, entry: ModelTableEntry | undefined, out: Set<string>, depth = 0): void {
+function isWhereExprLike(v: unknown): boolean {
+  if (!isPlainRecord(v)) return false;
+  const keys = Object.keys(v).filter((k) => v[k] !== undefined);
+  if (keys.length === 1 && (keys[0] === "and" || keys[0] === "or" || keys[0] === "not")) return true;
+  return "col" in v && v["col"] !== undefined && "op" in v && v["op"] !== undefined;
+}
+
+function isWhereExprObj(v: unknown, hasCol?: (name: string) => boolean): v is WhereExpr {
+  if (!isPlainRecord(v)) return false;
+  const keys = Object.keys(v).filter((k) => v[k] !== undefined);
+  if (keys.length === 1) {
+    const k = keys[0]!;
+    if (k === "and" || k === "or") {
+      const val = v[k];
+      if (hasCol?.(k)) {
+        return Array.isArray(val) && val.length > 0 && val.every((el) => isWhereExprLike(el));
+      }
+      return true;
+    }
+    if (k === "not") {
+      const val = v[k];
+      if (hasCol?.(k)) {
+        return isWhereExprLike(val);
+      }
+      return true;
+    }
+  }
+  if ("col" in v && v["col"] !== undefined && "op" in v && v["op"] !== undefined) {
+    if (hasCol?.("col") && hasCol?.("op")) {
+      const op = v["op"];
+      return (
+        typeof op === "string" &&
+        WHERE_OPS.has(op as WhereOp) &&
+        keys.every((k) => WHERE_KEYS.has(k)) &&
+        (op === "isNull" || op === "notNull"
+          ? keys.length === 2
+          : "value" in v || "values" in v || "low" in v || "high" in v)
+      );
+    }
+    return true;
+  }
+  return false;
+}
+
+function collectDottedFromWhereExpr(expr: unknown, entry: ModelTableEntry | undefined, out: Set<string>, depth = 0): void {
   if (depth > MAX_DEPTH) fail("E-IR", `Filter expression is nested deeper than ${MAX_DEPTH} (L13).`);
+  if (!isPlainRecord(expr)) return;
   if ("and" in expr) {
-    for (const c of expr.and) collectDottedFromWhereExpr(c, entry, out, depth + 1);
+    if (Array.isArray(expr["and"])) {
+      for (const c of expr["and"]) collectDottedFromWhereExpr(c, entry, out, depth + 1);
+    }
   } else if ("or" in expr) {
-    for (const c of expr.or) collectDottedFromWhereExpr(c, entry, out, depth + 1);
+    if (Array.isArray(expr["or"])) {
+      for (const c of expr["or"]) collectDottedFromWhereExpr(c, entry, out, depth + 1);
+    }
   } else if ("not" in expr) {
-    collectDottedFromWhereExpr(expr.not, entry, out, depth + 1);
-  } else if (expr.col.includes(".")) {
-    out.add(expr.col);
-  } else if (entry?.dimensions.has(expr.col)) {
-    collectDottedFromNode(entry.dimensions.get(expr.col)!.node, entry.frame.c, out);
+    collectDottedFromWhereExpr(expr["not"], entry, out, depth + 1);
+  } else if (typeof expr["col"] === "string") {
+    if (expr["col"].includes(".")) {
+      out.add(expr["col"]);
+    } else if (entry?.dimensions.has(expr["col"])) {
+      collectDottedFromNode(entry.dimensions.get(expr["col"])!.node, entry.frame.c, out);
+    }
   }
 }
 
-function collectDottedFromWhere(where: unknown, entry: ModelTableEntry | undefined, out: Set<string>): void {
+function collectDottedFromWhere(where: unknown, frame: Fr, entry: ModelTableEntry | undefined, out: Set<string>): void {
   if (where === undefined) return;
   if (Array.isArray(where)) {
-    for (const item of where) collectDottedFromWhere(item, entry, out);
+    for (const item of where) collectDottedFromWhere(item, frame, entry, out);
     return;
   }
-  if (isWhereExprObj(where)) {
+  const hasCol = (k: string): boolean => k in frame.c || Boolean(entry?.dimensions.has(k));
+  if (isWhereExprObj(where, hasCol)) {
     collectDottedFromWhereExpr(where, entry, out);
     return;
   }
@@ -1488,20 +1547,59 @@ function buildWhereClause(col: Ex, clause: WhereClause): Ex {
   }
 }
 
-function buildWhereExpr(expr: WhereExpr, resolveCol: (col: string) => Ex, depth = 0): Ex {
+function buildWhereExpr(expr: unknown, resolveCol: (col: string) => Ex, depth = 0): Ex {
   if (depth > MAX_DEPTH) fail("E-IR", `Filter expression is nested deeper than ${MAX_DEPTH} (L13).`);
+  if (!isPlainRecord(expr)) fail("E-IR", "Filter expression must be a plain filter object.");
   if ("and" in expr) {
-    if (!expr.and.length) fail("E-IR", "Filter `and` group must not be empty.");
-    return expr.and.map((c) => buildWhereExpr(c, resolveCol, depth + 1)).reduce((a, b) => a.and(b));
+    closedKeys(expr, "Filter expression", AND_KEYS, "E-IR");
+    if (!Array.isArray(expr["and"])) {
+      fail("E-IR", "Filter `and` group must be a non-empty list of filter expressions.", {
+        suggestion: "Pass an array of filter clauses such as { and: [{ col, op, value }, ...] }.",
+      });
+    }
+    if (!expr["and"].length) fail("E-IR", "Filter `and` group must not be empty.");
+    return (expr["and"] as unknown[]).map((c) => buildWhereExpr(c, resolveCol, depth + 1)).reduce((a, b) => a.and(b));
   }
   if ("or" in expr) {
-    if (!expr.or.length) fail("E-IR", "Filter `or` group must not be empty.");
-    return expr.or.map((c) => buildWhereExpr(c, resolveCol, depth + 1)).reduce((a, b) => a.or(b));
+    closedKeys(expr, "Filter expression", OR_KEYS, "E-IR");
+    if (!Array.isArray(expr["or"])) {
+      fail("E-IR", "Filter `or` group must be a non-empty list of filter expressions.", {
+        suggestion: "Pass an array of filter clauses such as { or: [{ col, op, value }, ...] }.",
+      });
+    }
+    if (!expr["or"].length) fail("E-IR", "Filter `or` group must not be empty.");
+    return (expr["or"] as unknown[]).map((c) => buildWhereExpr(c, resolveCol, depth + 1)).reduce((a, b) => a.or(b));
   }
   if ("not" in expr) {
-    return buildWhereExpr(expr.not, resolveCol, depth + 1).not();
+    closedKeys(expr, "Filter expression", NOT_KEYS, "E-IR");
+    if (!isPlainRecord(expr["not"])) {
+      fail("E-IR", "Filter `not` expression must be a plain filter object.", {
+        suggestion: "Pass a filter clause object such as { not: { col, op, value } }.",
+      });
+    }
+    return buildWhereExpr(expr["not"], resolveCol, depth + 1).not();
   }
-  return buildWhereClause(resolveCol(expr.col), expr);
+  const clause = closedKeys(expr, "Filter clause", WHERE_KEYS, "E-IR");
+  if (typeof clause["col"] !== "string" || !clause["col"]) fail("E-IR", "Filter clause `col` must be a non-empty string.");
+  if (typeof clause["op"] !== "string" || !WHERE_OPS.has(clause["op"] as WhereOp)) {
+    fail("E-IR", `Filter clause operator ${JSON.stringify(clause["op"])} is not a supported filter operator (L8, L11).`);
+  }
+  const op = clause["op"] as WhereOp;
+  if (op === "isNull" || op === "notNull") {
+    if (clause["value"] !== undefined || clause["values"] !== undefined || clause["low"] !== undefined || clause["high"] !== undefined) {
+      fail("E-IR", `Filter operator ${JSON.stringify(op)} takes no value.`);
+    }
+  } else if (op === "in" || op === "notIn") {
+    if (!Array.isArray(clause["values"])) fail("E-IR", `Filter operator ${JSON.stringify(op)} requires a values array.`);
+    if (clause["value"] !== undefined || clause["low"] !== undefined || clause["high"] !== undefined) fail("E-IR", `Filter operator ${JSON.stringify(op)} takes only values.`);
+  } else if (op === "between") {
+    if (clause["low"] === undefined || clause["high"] === undefined) fail("E-IR", `Filter operator "between" requires low and high.`);
+    if (clause["value"] !== undefined || clause["values"] !== undefined) fail("E-IR", `Filter operator "between" takes only low and high.`);
+  } else {
+    if (clause["value"] === undefined) fail("E-IR", `Filter operator ${JSON.stringify(op)} requires value.`);
+    if (clause["values"] !== undefined || clause["low"] !== undefined || clause["high"] !== undefined) fail("E-IR", `Filter operator ${JSON.stringify(op)} takes only value.`);
+  }
+  return buildWhereClause(resolveCol(clause["col"] as string), clause as unknown as WhereClause);
 }
 
 /** Build a deterministic strict lexicographic keyset pagination predicate from SortKey[] and cursor values (L8). */
@@ -1626,7 +1724,7 @@ function summarizeImpl(
         else if (entry?.dimensions.has(item)) collectDottedFromNode(entry.dimensions.get(item)!.node, entry.frame.c, dotted);
       }
     }
-    collectDottedFromWhere(spec.where, entry, dotted);
+    collectDottedFromWhere(spec.where, frame, entry, dotted);
     if (entry) {
       for (const baseName of graph.neededBase) {
         collectDottedFromNode(entry.measures.get(baseName)!.node, entry.frame.c, dotted);
@@ -1639,9 +1737,10 @@ function summarizeImpl(
   const applyWhere = (target: Fr): Fr => {
     if (spec.where === undefined) return target;
     const items = Array.isArray(spec.where) ? spec.where : [spec.where];
+    const hasWhereCol = (k: string): boolean => k in target.c || Boolean(entry?.dimensions.has(k));
     const mapped: unknown[] = [];
     for (const item of items) {
-      if (isWhereExprObj(item)) {
+      if (isWhereExprObj(item, hasWhereCol)) {
         mapped.push(buildWhereExpr(item, (col) => ctx.resolvePath(col, target)));
       } else if (isPlainRecord(item)) {
         const rec: Record<string, unknown> = Object.create(null);
@@ -1705,12 +1804,32 @@ function summarizeImpl(
 
   // 4. Validate companion columns for rollupTargets & explicitly roled model measures.
   const byNames: string[] = [];
+  const bySourceCols = new Set<string>();
+  const curReplayCols = current.cols.length ? ctx.replayCols(current) : undefined;
   for (const item of byItems) {
-    if (typeof item === "string") byNames.push(item);
-    else if (isPlainRecord(item)) {
-      for (const alias of Object.keys(item)) {
+    if (typeof item === "string") {
+      byNames.push(item);
+      const dim = entry?.dimensions.get(item);
+      if (dim) {
+        const src = directColOf(dim.node);
+        if (src !== undefined) bySourceCols.add(src);
+        if (item in current.c) bySourceCols.add(item);
+      } else {
+        bySourceCols.add(item);
+      }
+    } else if (isPlainRecord(item)) {
+      for (const [alias, rawVal] of Object.entries(item)) {
         ident(alias);
         byNames.push(alias);
+        try {
+          const resolved = resolveDeferred(rawVal, curReplayCols);
+          if (isEx(resolved)) {
+            const src = directColOf(resolved.node);
+            if (src !== undefined) bySourceCols.add(src);
+          }
+        } catch {
+          // runAgg will surface any invalid expression cleanly
+        }
       }
     } else {
       fail("E-TYPE", "summarize() by entries must be column/dimension names or expression records.");
@@ -1728,7 +1847,7 @@ function summarizeImpl(
   }
   const companionTargets = [...(rollupTargets ?? []), ...explicitRoledMeasures];
   if (companionTargets.length) {
-    const allowedCols = new Set<string>([...byNames, ...(spec.every !== undefined && timeCol ? [timeCol] : []), ...framePinned(preAgg)]);
+    const allowedCols = new Set<string>([...bySourceCols, ...(spec.every !== undefined && timeCol ? [timeCol] : []), ...framePinned(preAgg)]);
     for (const [colName, role] of companionTargets) {
       if (role.kind === "none") continue;
       for (const companion of [...(role.currencyColumn !== undefined ? [role.currencyColumn] : []), ...(role.unitColumn !== undefined ? [role.unitColumn] : []), ...(role.qualifiedBy ?? [])]) {
@@ -1888,7 +2007,10 @@ function summarizeImpl(
         const zeroLit = prevCol.rt.kind === "decimal" ? "0" : 0;
         const safePrev = when([[prevCol.ne(zeroLit), prevCol]]);
         deltas[`${m}_delta`] = delta;
-        deltas[`${m}_pct`] = delta.div(safePrev);
+        deltas[`${m}_pct`] =
+          delta.rt.kind === "decimal" || safePrev.rt.kind === "decimal"
+            ? delta.cast(t.Float64).div(safePrev.cast(t.Float64))
+            : delta.div(safePrev);
       }
     }
     return Object.keys(deltas).length ? fr.assign(deltas) : fr;
@@ -1903,6 +2025,30 @@ function summarizeImpl(
     const shiftDur = duration(cmpObj.shift); // validate shift duration eagerly
     const suffix = cmpObj.suffix ?? "_prev";
     if (typeof suffix !== "string" || !suffix) fail("E-TYPE", "compare.suffix must be a non-empty string.");
+    const existingCols = new Set(current.cols.map((c) => c.name));
+    const addedCols = new Set<string>();
+    for (const m of requestedMeasureNames) {
+      const prevName = `${m}${suffix}`;
+      ident(prevName);
+      if (existingCols.has(prevName) || addedCols.has(prevName)) {
+        fail("E-DUPCOL", `compare prior-period column ${JSON.stringify(prevName)} collides with an existing output column.`, {
+          suggestion: "Pass a different compare.suffix or rename the colliding measure or group key.",
+        });
+      }
+      addedCols.add(prevName);
+      if (isNumeric(current.col(m).rt)) {
+        for (const derivedName of [`${m}_delta`, `${m}_pct`]) {
+          if (existingCols.has(derivedName) || addedCols.has(derivedName)) {
+            fail(
+              "E-DUPCOL",
+              `compare column ${JSON.stringify(derivedName)} collides with ${derivedName === prevName ? `prior-period column ${JSON.stringify(prevName)}` : "an existing output column"}.`,
+              { suggestion: 'Pass a different compare.suffix (not "_delta" or "_pct") or rename the colliding column.' },
+            );
+          }
+          addedCols.add(derivedName);
+        }
+      }
+    }
     const bucketCol = outputKeys[0]!;
     const shiftTimeCol = (col: Ex): Ex => {
       if (col.rt.kind === "time" && shiftDur.kind === "calendar" && spec.tz !== undefined && zoneOf(col.rt) !== spec.tz) {
@@ -1972,9 +2118,10 @@ function summarizeImpl(
   // 8. Post-aggregation `having` filter.
   if (spec.having !== undefined) {
     const items = Array.isArray(spec.having) ? spec.having : [spec.having];
+    const hasHavingCol = (k: string): boolean => k in current.c;
     const preds: unknown[] = [];
     for (const item of items) {
-      if (isWhereExprObj(item)) {
+      if (isWhereExprObj(item, hasHavingCol)) {
         preds.push(buildWhereExpr(item, (col) => current.col(col)));
       } else {
         preds.push(item);
@@ -2101,7 +2248,34 @@ function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInte
   const { roles } = frame.roles();
   const roleMap = new Map<string, Measure>(roles.measures ?? []);
   const byItems = spec.by === undefined ? [] : Array.isArray(spec.by) ? spec.by : [spec.by];
-  const bySet = new Set<string>(byItems.filter((x): x is string => typeof x === "string"));
+  const byOutputNames = new Set<string>();
+  const bySourceCols = new Set<string>();
+  for (const item of byItems) {
+    if (typeof item === "string") {
+      byOutputNames.add(item);
+      const dim = entry?.dimensions.get(item);
+      if (dim) {
+        const src = directColOf(dim.node);
+        if (src !== undefined) bySourceCols.add(src);
+        if (item in frame.c) bySourceCols.add(item);
+      } else {
+        bySourceCols.add(item);
+      }
+    } else if (isPlainRecord(item)) {
+      for (const [alias, rawVal] of Object.entries(item)) {
+        byOutputNames.add(alias);
+        try {
+          const resolved = resolveDeferred(rawVal, frame.cols.length ? frame.c : undefined);
+          if (isEx(resolved)) {
+            const src = directColOf(resolved.node);
+            if (src !== undefined) bySourceCols.add(src);
+          }
+        } catch {
+          // ignore unresolvable deferred/relation expressions here; summarizeImpl validates them
+        }
+      }
+    }
+  }
   const timeCol = spec.on ?? roles.eventTime;
 
   const nonMeasureRoleCols = new Set<string>();
@@ -2140,11 +2314,11 @@ function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInte
       return [colName, role] as const;
     });
   } else {
-    targets = (roles.measures ?? []).filter(([colName]) => !bySet.has(colName) && colName !== timeCol);
+    targets = (roles.measures ?? []).filter(([colName]) => !bySourceCols.has(colName) && !byOutputNames.has(colName) && colName !== timeCol);
     if (!targets.length) {
       const nonKeyNoRole = frame.cols
         .map((c) => c.name)
-        .filter((name) => !bySet.has(name) && name !== timeCol && !roleMap.has(name));
+        .filter((name) => !bySourceCols.has(name) && !byOutputNames.has(name) && name !== timeCol && !roleMap.has(name));
       const unroled = nonKeyNoRole.filter((name) => !nonMeasureRoleCols.has(name));
       const lacking = unroled.length ? unroled : nonKeyNoRole;
       const msg = lacking.length
@@ -2158,7 +2332,8 @@ function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInte
       .filter(
         (c) =>
           (c.rt.kind === "int" || c.rt.kind === "float" || c.rt.kind === "decimal") &&
-          !bySet.has(c.name) &&
+          !bySourceCols.has(c.name) &&
+          !byOutputNames.has(c.name) &&
           c.name !== timeCol &&
           !roleMap.has(c.name) &&
           !nonMeasureRoleCols.has(c.name),
@@ -2186,24 +2361,47 @@ function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInte
         );
       }
     } else if (role.kind === "snapshot") {
-      const missingKey = role.entityKey.find((k) => !bySet.has(k));
+      const missingKey = role.entityKey.find((k) => !bySourceCols.has(k));
       if (missingKey === undefined) {
         measureRecord[colName] = frame.col(colName).last();
       } else {
         const et = roles.eventTime;
+        const hasWhereCol = (k: string): boolean => k in frame.c || Boolean(entry?.dimensions.has(k));
+        const isEtRef = (k: string): boolean => {
+          if (k === et) return true;
+          const dim = entry?.dimensions.get(k);
+          return dim !== undefined && directColOf(dim.node) === et;
+        };
+        const whereExprPinsEt = (expr: unknown, depth = 0): boolean => {
+          if (et === undefined || depth > MAX_DEPTH || !isPlainRecord(expr)) return false;
+          if ("and" in expr) {
+            return Array.isArray(expr["and"]) && expr["and"].some((c) => whereExprPinsEt(c, depth + 1));
+          }
+          if ("or" in expr || "not" in expr) return false;
+          if (typeof expr["col"] !== "string" || !isEtRef(expr["col"])) return false;
+          try {
+            const pred = buildWhereExpr(expr, () => frame.col(et));
+            return framePinned(frame.filter(pred)).has(et);
+          } catch {
+            return false;
+          }
+        };
         const wherePinsEt = (): boolean => {
           if (et === undefined || spec.where === undefined) return false;
           const items = Array.isArray(spec.where) ? spec.where : [spec.where];
           for (const item of items) {
-            if (isPlainRecord(item) && !isWhereExprObj(item)) {
-              if (et in item && item[et] !== undefined) {
+            if (isWhereExprObj(item, hasWhereCol)) {
+              if (whereExprPinsEt(item)) return true;
+            } else if (isPlainRecord(item)) {
+              for (const [k, v] of Object.entries(item)) {
+                if (v === undefined || !isEtRef(k)) continue;
                 try {
-                  if (framePinned(frame.filter({ [et]: item[et] })).has(et)) return true;
+                  if (framePinned(frame.filter({ [et]: v })).has(et)) return true;
                 } catch {
                   // ignore if unresolvable
                 }
               }
-            } else if (!isWhereExprObj(item)) {
+            } else {
               try {
                 if (framePinned(frame.filter(item)).has(et)) return true;
               } catch {
@@ -2216,13 +2414,13 @@ function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInte
         const singleInstant =
           spec.every === undefined &&
           et !== undefined &&
-          (bySet.has(et) || framePinned(frame).has(et) || wherePinsEt());
+          (bySourceCols.has(et) || framePinned(frame).has(et) || wherePinsEt());
         if (singleInstant) {
           measureRecord[colName] = frame.col(colName).sum();
         } else {
           return fail(
             "E-ROLE",
-            `Snapshot measure ${JSON.stringify(colName)} has entityKey [${role.entityKey.join(", ")}], which is not covered by rollup() keys [${byItems.join(", ")}]: a snapshot cannot be collapsed across entities without eventTime in by or pinned to a single instant (spec §8.1).`,
+            `Snapshot measure ${JSON.stringify(colName)} has entityKey [${role.entityKey.join(", ")}], which is not covered by rollup() keys [${[...byOutputNames].join(", ")}]: a snapshot cannot be collapsed across entities without eventTime in by or pinned to a single instant (spec §8.1).`,
             { suggestion: `Include ${role.entityKey.map((k) => JSON.stringify(k)).join(", ")} in by, or include eventTime${et ? ` ${JSON.stringify(et)}` : ""} in by (or pin it via where) to sum across entities at a single instant.` },
           );
         }
@@ -2268,13 +2466,8 @@ function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInte
 // ---- validated JSON request-as-data (L8, L11; #168 Part 5, #421, #538) ----------------------
 
 const REQUEST_KEYS = /* @__PURE__ */ new Set(["from", "select", "by", "measures", "rollup", "where", "having", "last", "timeRange", "every", "on", "tz", "recordedAt", "orderBy", "limit", "offset", "cursor", "totals", "compare"]);
-const WHERE_KEYS = /* @__PURE__ */ new Set(["col", "op", "value", "values", "low", "high"]);
-const AND_KEYS = /* @__PURE__ */ new Set(["and"]);
-const OR_KEYS = /* @__PURE__ */ new Set(["or"]);
-const NOT_KEYS = /* @__PURE__ */ new Set(["not"]);
 const ORDER_KEYS = /* @__PURE__ */ new Set(["by", "dir", "nulls"]);
 const COMPARE_KEYS = /* @__PURE__ */ new Set(["shift", "suffix"]);
-const WHERE_OPS = /* @__PURE__ */ new Set<WhereOp>(["eq", "ne", "lt", "lte", "gt", "gte", "in", "notIn", "isNull", "notNull", "contains", "icontains", "startsWith", "endsWith", "matches", "like", "ilike", "between"]);
 
 function checkStringList(val: unknown, what: string): readonly string[] {
   if (!Array.isArray(val) || !val.every((v) => typeof v === "string" && v.length > 0)) {
@@ -2842,10 +3035,8 @@ function validateRequestCore(
         where = Object.freeze(validated);
       } else if (isPlainRecord(rawWhere)) {
         // Equality-map shorthand (decision 0192): scalar -> `eq`, array -> `in`, `null` -> `isNull`, `undefined` -> skipped.
-        const mapKeys = Object.keys(rawWhere);
-        const looksLikeBareClause =
-          (Object.hasOwn(rawWhere, "col") && Object.hasOwn(rawWhere, "op") && !("col" in tbl.frame.c) && !tbl.dimensions.has("col")) ||
-          (mapKeys.length === 1 && (mapKeys[0] === "and" || mapKeys[0] === "or" || mapKeys[0] === "not") && !(mapKeys[0]! in tbl.frame.c) && !tbl.dimensions.has(mapKeys[0]!));
+        const hasTblCol = (k: string): boolean => k in tbl.frame.c || tbl.dimensions.has(k);
+        const looksLikeBareClause = isWhereExprObj(rawWhere, hasTblCol);
         if (looksLikeBareClause) {
           check("where", () =>
             fail("E-IR", "AnalyticalRequest.where filter clauses must be wrapped in an array, or pass a { column: value } equality map.", {
@@ -2961,18 +3152,35 @@ function validateRequestCore(
         const suffix = (c["suffix"] as string | undefined) ?? "_prev";
         compare = Object.freeze({ shift: c["shift"] as string, ...(c["suffix"] !== undefined ? { suffix } : {}) });
         for (const [m, rt] of selectedMeasureRts) {
+          const prevName = `${m}${suffix}`;
+          ident(prevName);
+          if (outputColRts.has(prevName)) {
+            fail("E-DUPCOL", `compare prior-period column ${JSON.stringify(prevName)} collides with an existing output column.`, {
+              suggestion: "Pass a different compare.suffix or rename the colliding measure or group key.",
+            });
+          }
           const prevRt = nullable(rt, true);
-          compareMeasureRts.set(`${m}${suffix}`, prevRt);
-          outputColRts.set(`${m}${suffix}`, prevRt);
+          compareMeasureRts.set(prevName, prevRt);
+          outputColRts.set(prevName, prevRt);
           if (isNumeric(rt)) {
             const currEx = new Ex(Object.freeze({ kind: "col", name: m }), "row", rt, false);
-            const prevEx = new Ex(Object.freeze({ kind: "col", name: `${m}${suffix}` }), "row", prevRt, false);
+            const prevEx = new Ex(Object.freeze({ kind: "col", name: prevName }), "row", prevRt, false);
             const deltaEx = currEx.sub(prevEx);
-            const pctEx = deltaEx.div(prevEx);
-            compareMeasureRts.set(`${m}_delta`, deltaEx.rt);
-            compareMeasureRts.set(`${m}_pct`, pctEx.rt);
-            outputColRts.set(`${m}_delta`, deltaEx.rt);
-            outputColRts.set(`${m}_pct`, pctEx.rt);
+            const pctEx =
+              deltaEx.rt.kind === "decimal" || prevEx.rt.kind === "decimal"
+                ? deltaEx.cast(t.Float64).div(prevEx.cast(t.Float64))
+                : deltaEx.div(prevEx);
+            for (const [derivedName, derivedRt] of [[`${m}_delta`, deltaEx.rt], [`${m}_pct`, pctEx.rt]] as const) {
+              if (outputColRts.has(derivedName)) {
+                fail(
+                  "E-DUPCOL",
+                  `compare column ${JSON.stringify(derivedName)} collides with ${derivedName === prevName ? `prior-period column ${JSON.stringify(prevName)}` : "an existing output column"}.`,
+                  { suggestion: 'Pass a different compare.suffix (not "_delta" or "_pct") or rename the colliding column.' },
+                );
+              }
+              compareMeasureRts.set(derivedName, derivedRt);
+              outputColRts.set(derivedName, derivedRt);
+            }
           }
         }
       });
