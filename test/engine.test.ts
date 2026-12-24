@@ -10311,4 +10311,97 @@ test("L8, L9, S23, S25 [fixture]: (#596) literal beside aggregate reduction and 
   }
 });
 
+test("S7 [fixture]: (decision 0194, #594) join validate: true enforces uniqueness on the side(s) named by expect on ClickHouse", async () => {
+  const dbName = "chdf_t594_validate";
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  try {
+    db.exec(`CREATE TABLE ${dbName}.customers (cid UInt32, credit Float64) ENGINE = MergeTree ORDER BY cid`);
+    db.exec(`INSERT INTO ${dbName}.customers VALUES (1, 100), (2, 50)`);
+    db.exec(`CREATE TABLE ${dbName}.profiles (cid UInt32, tier String) ENGINE = MergeTree ORDER BY cid`);
+    db.exec(`INSERT INTO ${dbName}.profiles VALUES (1, 'gold'), (2, 'silver')`);
+    db.exec(`CREATE TABLE ${dbName}.ord (oid UInt32, cid UInt32) ENGINE = MergeTree ORDER BY oid`);
+    db.exec(`INSERT INTO ${dbName}.ord VALUES (10, 1), (11, 1), (12, 2)`);
+    db.exec(`CREATE TABLE ${dbName}.ord_mapped (oid UInt32, cust_id UInt32) ENGINE = MergeTree ORDER BY oid`);
+    db.exec(`INSERT INTO ${dbName}.ord_mapped VALUES (10, 1), (11, 1), (12, 2)`);
+
+    const snap = pull(db, [dbName], { pulledAt: "2026-12-24T00:00:00Z", stats: false });
+    const conn = buildConnection(snap, defaultCapabilities(), db.transport());
+    try {
+      const tables = (conn.db as unknown as Record<string, Record<string, any>>)[dbName]!;
+      const customers = tables["customers"]!.withRoles({ measures: [["credit", { kind: "additive" }]] });
+      const profiles = tables["profiles"]!;
+      const ord = tables["ord"]!;
+      const ordMapped = tables["ord_mapped"]!;
+
+      const expectELaw = async (run: () => Promise<unknown>, label: string): Promise<void> => {
+        await assert.rejects(run, (err: unknown) => err instanceof ChdfError && err.code === "E-LAW", label);
+      };
+
+      // 1:1 true: runs and preserves credit = 150 with empty ledger.
+      const ok11 = customers.join(profiles, { on: "cid", expect: "1:1", validate: true });
+      assert.deepEqual(ok11.ledger().entries, []);
+      const ok11Res = await ok11.agg((r: any) => ({ s: r.credit.sum() })).collect();
+      assert.equal(Number([...ok11Res.rows()][0]!.s), 150);
+
+      // 1:1 false on left (ord has duplicate cid=1): refused with E-LAW.
+      await expectELaw(
+        () => ord.join(customers, { on: "cid", expect: "1:1", validate: true }).agg((r: any) => ({ s: r.credit.sum() })).collect(),
+        "1:1 false on left",
+      );
+      // 1:1 false on right (ord has duplicate cid=1): refused with E-LAW.
+      await expectELaw(
+        () => customers.join(ord, { on: "cid", expect: "1:1", validate: true }).collect(),
+        "1:1 false on right",
+      );
+
+      // 1:m true (customers unique, ord has duplicate cid=1): returns 3 rows, emits A-FANOUT, drops left additive role.
+      const ok1m = customers.join(ord, { on: "cid", expect: "1:m", validate: true }).sortBy("oid");
+      assert.equal(ok1m.advise().filter((a: { code: string }) => a.code === "A-FANOUT").length, 1);
+      assert.deepEqual(ok1m.roles().roles.measures ?? [], []);
+      const ok1mRes = await ok1m.collect();
+      assert.equal(ok1mRes.numRows, 3);
+      assert.deepEqual([...ok1mRes.rows()].map((r: any) => Number(r.oid)), [10, 11, 12]);
+
+      // 1:m false (ord has duplicate cid=1 on left): refused with E-LAW.
+      await expectELaw(
+        () => ord.join(customers, { on: "cid", expect: "1:m", validate: true }).collect(),
+        "1:m false on left",
+      );
+
+      // m:1 true and false: unchanged (checks right).
+      const okM1 = await ord.join(customers, { on: "cid", expect: "m:1", validate: true }).sortBy("oid").collect();
+      assert.equal(okM1.numRows, 3);
+      await expectELaw(
+        () => customers.join(ord, { on: "cid", expect: "m:1", validate: true }).collect(),
+        "m:1 false on right",
+      );
+
+      // m:m: unchanged (checks right).
+      const okMM = await ord.join(customers, { on: "cid", expect: "m:m", validate: true }).collect();
+      assert.equal(okMM.numRows, 3);
+      await expectELaw(
+        () => customers.join(ord, { on: "cid", expect: "m:m", validate: true }).collect(),
+        "m:m false on right",
+      );
+
+      // Mapped join keys: 1:m true succeeds; 1:1 false on right fails with E-LAW; 1:m false on left fails with E-LAW.
+      const mapped1m = await customers.join(ordMapped, { on: { cid: "cust_id" }, expect: "1:m", validate: true }).sortBy("oid").collect();
+      assert.equal(mapped1m.numRows, 3);
+      await expectELaw(
+        () => customers.join(ordMapped, { on: { cid: "cust_id" }, expect: "1:1", validate: true }).collect(),
+        "mapped 1:1 false on right",
+      );
+      await expectELaw(
+        () => ordMapped.join(customers, { on: { cust_id: "cid" }, expect: "1:m", validate: true }).collect(),
+        "mapped 1:m false on left",
+      );
+    } finally {
+      await conn.disconnect();
+    }
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+
 

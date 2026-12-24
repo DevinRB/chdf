@@ -1709,11 +1709,20 @@ class Binder {
         const heldLeft = node.how === "full" && frame.cols.find((col) => !node.on.includes(col.name) && col.rt.kind === "opaque");
         if (heldLeft) notYet(`Compiling a full join that carries ${heldLeft.rt.text} from its left side, as the column ${JSON.stringify(heldLeft.name)}`, "Select only the left-side columns needed, or use an inner join: opaque types have no known empty default for unmatched outer-join rows (S8, decision 0178).");
         // An inner, left or full join whose right side has no uniqueness evidence for its keys is advised so (S7): an expect of 1:1 or m:1,
-        // a validation, or what the right side proves or its roles say (§8.4). A semi or an anti join repeats no row (decision 0051).
-        if (this.#advice && (node.how === "inner" || node.how === "left" || node.how === "full") && node.expect !== "1:1" && node.expect !== "m:1" && !node.validate && !meets(node, proofOf(right), factsOf(right))) {
+        // a validation of the right side (expect !== "1:m"), or what the right side proves or its roles say (§8.4). A semi or an anti join repeats no row (decision 0051).
+        const validatesLeft = node.validate && (node.expect === "1:1" || node.expect === "1:m");
+        const validatesRight = node.validate && node.expect !== "1:m";
+        if (this.#advice && (node.how === "inner" || node.how === "left" || node.how === "full") && node.expect !== "1:1" && node.expect !== "m:1" && !validatesRight && !meets(node, proofOf(right), factsOf(right))) {
           this.#advice.push(Object.freeze({ code: "A-FANOUT", message: `Right-side join keys ${listed(node.on)} have no uniqueness evidence, so left-side rows may be duplicated on fan-out (S7).`, suggestion: fixFor("A-FANOUT") }));
         }
-        if (node.validate) {
+        if (validatesLeft) {
+          this.pendingChecks.push({
+            source: node.left,
+            laws: [{ kind: "unique", keys: node.on.map((k) => ident(k)) }],
+            ignoreNullKeys: !node.nullsEqual,
+          });
+        }
+        if (validatesRight) {
           this.pendingChecks.push({
             source: node.right,
             laws: [{ kind: "unique", keys: node.on.map((k) => ident(k)) }],
@@ -3441,7 +3450,7 @@ export function compile(
       if (rf.roles.measures?.length || rf.roles.dimensions?.length || rf.roles.identifiers?.length) return false;
       const found = meets(join, rp, rf);
       if (found?.verdict === "proved") return true;
-      if (join.validate) {
+      if (join.validate && join.expect !== "1:m") {
         if (found?.source && join.expect !== "1:1" && join.expect !== "m:1") return false;
         return !lp.unique.some((u) => u.verdict === "proved");
       }

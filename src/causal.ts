@@ -916,7 +916,7 @@ export function checkCausalPlan(
         const right = analyze(node.right, [...path, "right"]);
         const leftNames = new Set(left.cols.map((c) => c.name));
         const taken = (name: string): boolean => leftNames.has(name);
-        const once = node.kind === "join" && (node.validate || meets(node, right.proof, right.facts) !== undefined);
+        const once = node.kind === "join" && ((node.validate && node.expect !== "1:m") || meets(node, right.proof, right.facts) !== undefined);
         const facts = step(node, [left.facts, right.facts], taken, once);
         const onSet = new Set(node.on);
         const addedPairs: (readonly [string, Col])[] =
