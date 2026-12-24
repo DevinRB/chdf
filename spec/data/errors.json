@@ -181,6 +181,10 @@
     "A-VIEW-SCAN": {
       "when": "Query scans a ClickHouse View or stacked View whose defining query executes at read time without a primary key (§13)",
       "fix": "Query the underlying MergeTree/materialized target table directly, or materialize the view (e.g. via a Refreshable Materialized View) before running recurring scans."
+    },
+    "A-ROLLUP-DROPPED": {
+      "when": "`rollup()` omitted numeric columns without a measure role (§8.1)",
+      "fix": "Declare measure roles with withRoles({ measures }) or catalog annotations, or include them in by or use summarize() with explicit reductions."
     }
   }
 }

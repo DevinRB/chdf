@@ -79,6 +79,7 @@ import { semanticModelToJsonSchema } from "./jsonschema.ts";
 import { MAX_DEPTH, typeOf } from "./load.ts";
 import { canonicalText, type PlanNode, type SortKey } from "./plan.ts";
 import { catalogSemantics, framePinned, isFrame, localSubquery, subqueryFrame } from "./semantics.ts";
+import { registerRollupOmitted } from "./sql.ts";
 import { atMost, given, takes } from "./takes.ts";
 import { ANY, isNumeric, nullable, t, type RType } from "./types.ts";
 import { duration, fixedDuration } from "./value.ts";
@@ -2103,7 +2104,29 @@ function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInte
   const bySet = new Set<string>(byItems.filter((x): x is string => typeof x === "string"));
   const timeCol = spec.on ?? roles.eventTime;
 
+  const nonMeasureRoleCols = new Set<string>();
+  if (roles.eventTime !== undefined) nonMeasureRoleCols.add(roles.eventTime);
+  if (roles.tieBreakSeq !== undefined) nonMeasureRoleCols.add(roles.tieBreakSeq);
+  if (roles.knownAt !== undefined) nonMeasureRoleCols.add(roles.knownAt.column);
+  if (roles.recordedAt !== undefined) nonMeasureRoleCols.add(roles.recordedAt.column);
+  if (roles.validInterval !== undefined) {
+    if (Array.isArray(roles.validInterval)) {
+      nonMeasureRoleCols.add(roles.validInterval[0]);
+      nonMeasureRoleCols.add(roles.validInterval[1]);
+    } else {
+      nonMeasureRoleCols.add((roles.validInterval as { readonly column: string }).column);
+    }
+  }
+  for (const k of roles.entityKeys ?? []) nonMeasureRoleCols.add(k);
+  for (const [col, dim] of roles.dimensions ?? []) {
+    if (dim.enabled !== false) nonMeasureRoleCols.add(col);
+  }
+  for (const [col, id] of roles.identifiers ?? []) {
+    if (!("enabled" in id) || id.enabled !== false) nonMeasureRoleCols.add(col);
+  }
+
   let targets: readonly (readonly [string, Measure])[];
+  let omitted: string[] = [];
   if (spec.columns !== undefined) {
     if (!Array.isArray(spec.columns) || !spec.columns.length) fail("E-TYPE", "rollup() columns must be a non-empty list of column names.");
     targets = spec.columns.map((colName) => {
@@ -2119,10 +2142,28 @@ function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInte
   } else {
     targets = (roles.measures ?? []).filter(([colName]) => !bySet.has(colName) && colName !== timeCol);
     if (!targets.length) {
-      return fail("E-ROLE", "This frame has no measure roles to roll up (spec §8.1).", {
-        suggestion: "Declare measure roles with withRoles({ measures }) or catalog annotations, or use summarize().",
+      const nonKeyNoRole = frame.cols
+        .map((c) => c.name)
+        .filter((name) => !bySet.has(name) && name !== timeCol && !roleMap.has(name));
+      const unroled = nonKeyNoRole.filter((name) => !nonMeasureRoleCols.has(name));
+      const lacking = unroled.length ? unroled : nonKeyNoRole;
+      const msg = lacking.length
+        ? `This frame has no measure roles to roll up; columns without a measure role: ${lacking.map((c) => JSON.stringify(c)).join(", ")} (spec §8.1).`
+        : "This frame has no measure roles to roll up (spec §8.1).";
+      return fail("E-ROLE", msg, {
+        suggestion: "Declare measure roles with withRoles({ measures }) or catalog annotations.",
       });
     }
+    omitted = frame.cols
+      .filter(
+        (c) =>
+          (c.rt.kind === "int" || c.rt.kind === "float" || c.rt.kind === "decimal") &&
+          !bySet.has(c.name) &&
+          c.name !== timeCol &&
+          !roleMap.has(c.name) &&
+          !nonMeasureRoleCols.has(c.name),
+      )
+      .map((c) => c.name);
   }
 
   const measureRecord: Record<string, Ex> = Object.create(null);
@@ -2195,7 +2236,7 @@ function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInte
     }
   }
 
-  return summarizeImpl(
+  const out = summarizeImpl(
     frame,
     {
       ...(spec.by !== undefined ? { by: spec.by } : {}),
@@ -2220,6 +2261,8 @@ function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInte
     targets,
     preExpanded,
   );
+  if (omitted.length > 0) registerRollupOmitted(out.node, Object.freeze(omitted));
+  return out;
 }
 
 // ---- validated JSON request-as-data (L8, L11; #168 Part 5, #421, #538) ----------------------

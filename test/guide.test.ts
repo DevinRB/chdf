@@ -106,7 +106,7 @@ test("§3.2: guide() lists every law and semantic rule verbatim from LAWS.md", (
 
 test("§3.2: guide() documents every error and advisory code in errors.json with trigger and fix", () => {
   const { codes } = file<ErrorsFile>("errors.json");
-  assert.equal(Object.keys(codes).length, 45);
+  assert.equal(Object.keys(codes).length, 46);
   for (const [code, entry] of Object.entries(codes)) {
     const line = under("Codes").find((l) => l.startsWith(`${code}. `));
     assert.ok(line?.includes(entry.when) && line.endsWith(` Fix: ${entry.fix}`), `${code}: ${line}`);
@@ -816,5 +816,18 @@ test("L10 [fixture]: (#598) every verb and built-in example in docs.json compile
   assert.deepEqual(failures, [], `docs.json examples failed to compile:\n${failures.join("\n")}`);
 });
 
+test("§3.2 [fixture]: (decision 0198, #599) guide() / lookupDoc() explain when summarize() measures carry a role, that count() gets none, and A-ROLLUP-DROPPED on rollup()", () => {
+  const sumHits = lookupDoc("summarize");
+  const rollHits = lookupDoc("rollup");
+  assert.ok(sumHits.length >= 1, "expected lookupDoc('summarize') hit");
+  assert.ok(rollHits.length >= 1, "expected lookupDoc('rollup') hit");
 
-
+  const sumSummary = sumHits.map((h) => h.summary).join(" ");
+  const rollSummary = rollHits.map((h) => h.summary).join(" ");
+  assert.match(sumSummary, /measure role/i);
+  assert.match(sumSummary, /count\(\)/);
+  assert.match(sumSummary, /orderBy/); // preserves #598 sort-order sentence
+  assert.match(rollSummary, /A-ROLLUP-DROPPED/);
+  assert.match(rollSummary, /measure role/i);
+  assert.match(rollSummary, /count\(\)/);
+});

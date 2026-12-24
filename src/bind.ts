@@ -26,7 +26,7 @@ import { typeOf } from "./load.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
 import { RULES, rewrite, testing } from "./rewrite.ts";
 import { report, type Facts } from "./roles.ts";
-import { ROOT_PLACE, isApart, keep, mentions, placePath, print, quote, rawQuerySourceKey, sidesOf, slotType, sourceKey, stepPlace, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Place, type ResolvedDict, type Seen, type UserParam } from "./sql.ts";
+import { ROOT_PLACE, isApart, keep, mentions, placePath, print, quote, rawQuerySourceKey, rollupOmittedOf, sidesOf, slotType, sourceKey, stepPlace, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Place, type ResolvedDict, type Seen, type UserParam } from "./sql.ts";
 import { ANY, BOOL, castOneSide, comparable, fullKeyType, joinKeys, nullable, t, temporalCastRefusal, type RType } from "./types.ts";
 import { canonical, compareCanonical, compileSafeRegex, type Canonical } from "./value.ts";
 import cells from "../spec/data/cells.json" with { type: "json" };
@@ -537,6 +537,8 @@ class Binder {
   readonly #seenIntWrap = new WeakSet<Node>();
   /** Comparison nodes already checked for A-SCHEME-MISMATCH during Pass 1 (§8.1, §13). */
   readonly #seenSchemeMismatch = new WeakSet<Node>();
+  /** Rollup output plan nodes already advised for A-ROLLUP-DROPPED during Pass 1 (§8.1, §13, decision 0198). */
+  readonly #seenRollupOmitted = new WeakSet<object>();
   /** Active plan verb index and linked AST Place during binding for compile-time error attribution. */
   #verb: number | undefined;
   #place: Place = ROOT_PLACE;
@@ -1438,6 +1440,19 @@ class Binder {
         this.seen.facts.set(at, factsOf(fr));
         this.seen.proofs.set(at, proof);
         if (proof.uniqueOrdered) for (const n of proof.uniqueOrdered) this.uniqueOrdered.add(n);
+        if (this.#advice && !this.#seenRollupOmitted.has(at)) {
+          const omitted = rollupOmittedOf(at);
+          if (omitted?.length) {
+            this.#seenRollupOmitted.add(at);
+            this.#advice.push(
+              Object.freeze({
+                code: "A-ROLLUP-DROPPED",
+                message: `rollup() omitted numeric column(s) without a measure role: ${omitted.map((c) => JSON.stringify(c)).join(", ")} (§8.1).`,
+                suggestion: fixFor("A-ROLLUP-DROPPED"),
+              }),
+            );
+          }
+        }
       };
       recordSeen(node, frame);
       let atOrigins = this.#advice ? scanOrigins(node, this.#sources) : undefined;

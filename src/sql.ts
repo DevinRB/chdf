@@ -169,6 +169,8 @@ export const sourceKey = (database: string, table: string): string => `${quote(d
 const SOURCE_SETTINGS = new WeakMap<object, readonly (readonly [string, string])[]>();
 /** Plan nodes carrying inline static credentials (dev-only), refused by `seal()` unless explicitly opted in. */
 const UNSAFE_STATIC_KEY_NODES = new WeakSet<object>();
+/** Numeric columns omitted by `rollup()` (when `columns` is unspecified) because they lacked a measure role (§8.1, decision 0198). */
+const ROLLUP_OMITTED = new WeakMap<object, readonly string[]>();
 
 export function registerSourceSettings(node: object, settings: readonly (readonly [string, string])[]): void {
   if (settings.length > 0) SOURCE_SETTINGS.set(node, Object.freeze(settings.map(([k, v]) => Object.freeze([k, v] as const))));
@@ -176,6 +178,14 @@ export function registerSourceSettings(node: object, settings: readonly (readonl
 
 export function registerStaticKeyNode(node: object): void {
   UNSAFE_STATIC_KEY_NODES.add(node);
+}
+
+export function registerRollupOmitted(node: object, cols: readonly string[]): void {
+  if (cols.length > 0) ROLLUP_OMITTED.set(node, Object.freeze([...cols]));
+}
+
+export function rollupOmittedOf(node: object): readonly string[] | undefined {
+  return ROLLUP_OMITTED.get(node);
 }
 
 export function containsStaticKeyNode(root: unknown): boolean {
