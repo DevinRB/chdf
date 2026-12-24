@@ -20,6 +20,7 @@ import { daysFromCivil } from "./dtype.ts";
 import { ChdfError, fail } from "./errors.ts";
 import type { Node } from "./expr.ts";
 import type { Named, PlanNode, SortKey } from "./plan.ts";
+import { walkExpr } from "./rewrite.ts";
 import type { Facts } from "./roles.ts";
 import type { Col } from "./sql.ts";
 import { atMost, given } from "./takes.ts";
@@ -1371,4 +1372,42 @@ export function parseExpectArgs(args: readonly unknown[]): {
   if (isLawSpec) return { specs: args, options: undefined };
   const options = last === undefined ? undefined : given(last, "expect", "check", "assume");
   return { specs: args.slice(0, -1), options };
+}
+
+const exprIsApprox = (root: Node, approxInput: ReadonlySet<string>): boolean =>
+  walkExpr(root, (n) => ((n as Node).kind === "agg" && (n as Extract<Node, { kind: "agg" }>).options.approx === true) || (n.kind === "col" && approxInput.has(n.name!)));
+
+/** Names of output columns produced by (or derived from) approximate reductions (L6, #595). */
+export function approximateColumns(root: PlanNode, cols: readonly Col[]): readonly string[] {
+  const walk = (node: PlanNode): Set<string> => {
+    if (node.kind === "aggregate") {
+      const prev = walk(node.source);
+      return new Set([...node.keys, ...node.measures].filter(([, e]) => exprIsApprox(e, prev)).map(([n]) => n));
+    }
+    if (node.kind === "project") {
+      const prev = walk(node.source);
+      if (node.mode !== "assign") return new Set(node.exprs.filter(([, e]) => exprIsApprox(e, prev)).map(([n]) => n));
+      const out = new Set(prev);
+      for (const [name, expr] of node.exprs) if (exprIsApprox(expr, prev)) out.add(name); else out.delete(name);
+      return out;
+    }
+    if (node.kind === "drop") {
+      const out = walk(node.source);
+      for (const n of node.names) out.delete(n);
+      return out;
+    }
+    if (node.kind === "rename") {
+      const m = new Map(node.pairs);
+      return new Set([...walk(node.source)].map((n) => m.get(n) ?? n));
+    }
+    if (node.kind === "join" || node.kind === "asofJoin") {
+      const out = new Set(walk(node.left));
+      for (const n of walk(node.right)) if (!node.on.includes(n)) { out.add(n); out.add(`${n}${node.rightSuffix}`); }
+      return out;
+    }
+    if (node.kind === "union") return new Set(node.inputs.flatMap((inp) => [...walk(inp)]));
+    return "source" in node ? walk(node.source) : new Set();
+  };
+  const approx = walk(root);
+  return Object.freeze(approx.size ? (cols.length ? cols.map((c) => c.name).filter((n) => approx.has(n)) : [...approx]) : []);
 }

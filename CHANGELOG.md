@@ -4,6 +4,17 @@ All notable changes to `chdf` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) — see [`docs/semver.md`](docs/semver.md) for 1.0 stability tiers, exclusions, support windows, and deprecation policy.
 
+## [Unreleased]
+
+### Changed
+
+- **Honest sealed completeness (`L6`, `#595`, [`decisions/0195`](decisions/0195-sealed-completeness-and-approximate.md)):** `createSealedClient().run()` and `stream()` now report `meta.complete: "unknown"` with `meta.incomplete: { reason: "unverified" }` by default because a sealed client cannot observe the server login's overflow modes. Callers whose server profile enforces `result_overflow_mode = 'throw'`, `read_overflow_mode = 'throw'`, and `timeout_overflow_mode = 'throw'` can opt in with `createSealedClient(manifest, { ..., assumeThrowOverflow: true })` to receive `meta.complete: true`.
+- **Manifest `sealVersion: "1.1"` for approximate columns (`#595`, [`decisions/0195`](decisions/0195-sealed-completeness-and-approximate.md)):** `seal()` now emits optional `approximate` column lists on manifest entries when non-empty and bumps `sealVersion` to `"1.1"` whenever any entry carries `approximate` (keeping `"1.0"` otherwise for full backward compatibility with deployed v1.0 clients). `createSealedClient()` propagates `entry.approximate` to `meta.approximate` on `run()` and `stream()`. Update deployed clients before sealing queries with approximate reductions.
+
+### Fixed
+
+- Recommended `CREATE SETTINGS PROFILE` SQL emitted by `seal()` for `views` and `direct` targets now includes `result_overflow_mode = 'throw'` (and `timeout_overflow_mode = 'throw'` on `views`).
+
 ## [0.4.0-beta.0] — 2026-12-21
 
 ### Added

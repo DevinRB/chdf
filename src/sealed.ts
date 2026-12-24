@@ -421,8 +421,8 @@ function buildCanonicalPayload(target: unknown): string {
   }
   if (!isPlain(target)) fail("E-MANIFEST", "Manifest signing payload requires a SealManifest or EndpointSpec[] array.");
   const version = target["sealVersion"];
-  if (version !== "1.0" && version !== "0.5") {
-    fail("E-MANIFEST", `Unsupported sealVersion ${JSON.stringify(version)}; expected "1.0" (or legacy "0.5").`);
+  if (version !== "1.1" && version !== "1.0" && version !== "0.5") {
+    fail("E-MANIFEST", `Unsupported sealVersion ${JSON.stringify(version)}; expected "1.1", "1.0" (or legacy "0.5").`);
   }
   if (typeof target["target"] !== "string" || !target["target"]) {
     fail("E-MANIFEST", `Invalid seal target ${JSON.stringify(target["target"])} in manifest payload.`);
@@ -555,8 +555,8 @@ function verifyDetachedHmacOrThrow(
 function validateManifestCore(raw: unknown): SealManifest {
   if (!isPlain(raw)) fail("E-MANIFEST", "Seal manifest must be a plain object.");
   const rawVersion = raw["sealVersion"];
-  if (rawVersion !== "1.0" && rawVersion !== "0.5") {
-    fail("E-MANIFEST", `Unsupported sealVersion ${JSON.stringify(rawVersion)}; expected "1.0" (or legacy "0.5").`);
+  if (rawVersion !== "1.1" && rawVersion !== "1.0" && rawVersion !== "0.5") {
+    fail("E-MANIFEST", `Unsupported sealVersion ${JSON.stringify(rawVersion)}; expected "1.1", "1.0" (or legacy "0.5").`);
   }
   checkKeys(raw, MANIFEST_KEYS, "seal manifest");
 
@@ -566,6 +566,10 @@ function validateManifestCore(raw: unknown): SealManifest {
       fail("E-MANIFEST", `Legacy sealVersion "0.5" manifest must not carry migratedFrom.`);
     }
     migratedFrom = "0.5";
+  } else if (rawVersion === "1.1") {
+    if (raw["migratedFrom"] !== undefined) {
+      fail("E-MANIFEST", `sealVersion "1.1" manifest must not carry migratedFrom.`);
+    }
   } else if (raw["migratedFrom"] !== undefined) {
     if (raw["migratedFrom"] !== "0.5") {
       fail("E-MANIFEST", `Unsupported migratedFrom ${JSON.stringify(raw["migratedFrom"])}; expected "0.5".`);
@@ -581,7 +585,11 @@ function validateManifestCore(raw: unknown): SealManifest {
 
   const targetExtra =
     target === "direct" ? ["sql", "settings"] : target === "views" ? ["view"] : ["route"];
-  const allowedEntryKeys = new Set([...BASE_KEYS, ...targetExtra]);
+  const allowedEntryKeys = new Set([
+    ...BASE_KEYS,
+    ...(rawVersion === "1.1" ? ["approximate"] : []),
+    ...targetExtra,
+  ]);
 
   const hashes = new Set<string>();
   const aliases = new Set<string>();
@@ -628,6 +636,29 @@ function validateManifestCore(raw: unknown): SealManifest {
       fail("E-IR", `entry.searchParam ${JSON.stringify(searchParam)} in ${alias} is not a declared parameter.`);
     }
 
+    let approximate: readonly string[] | undefined;
+    if (item["approximate"] !== undefined) {
+      const rawApprox = item["approximate"];
+      if (!Array.isArray(rawApprox)) {
+        fail("E-IR", `entry.approximate in ${alias} must be an array of column names.`);
+      }
+      const colNames = new Set(columns.map((c) => c.name));
+      const seenApprox = new Set<string>();
+      const outApprox: string[] = [];
+      for (const name of rawApprox) {
+        const s = nonEmptyStr(name, `entry.approximate item in ${alias}`);
+        if (seenApprox.has(s)) {
+          fail("E-IR", `Duplicate column ${JSON.stringify(s)} in entry.approximate for ${alias}.`);
+        }
+        if (columns.length > 0 && !colNames.has(s)) {
+          fail("E-IR", `entry.approximate column ${JSON.stringify(s)} in ${alias} is not in entry.columns.`);
+        }
+        seenApprox.add(s);
+        outApprox.push(s);
+      }
+      approximate = Object.freeze(outApprox);
+    }
+
     const governance = item["governance"] !== undefined ? verifyGovernance(item["governance"], alias) : undefined;
 
     const base = {
@@ -639,6 +670,7 @@ function validateManifestCore(raw: unknown): SealManifest {
       columns: Object.freeze(columns),
       ...(cacheTtlSeconds !== undefined ? { cacheTtlSeconds } : {}),
       ...(searchParam !== undefined ? { searchParam } : {}),
+      ...(approximate !== undefined ? { approximate } : {}),
       ...(governance !== undefined ? { governance } : {}),
     };
 
@@ -670,7 +702,7 @@ function validateManifestCore(raw: unknown): SealManifest {
   }
 
   return Object.freeze({
-    sealVersion: "1.0" as const,
+    sealVersion: rawVersion === "1.1" ? ("1.1" as const) : ("1.0" as const),
     target,
     ...(generatedAt !== undefined ? { generatedAt } : {}),
     ...(migratedFrom !== undefined ? { migratedFrom } : {}),
@@ -678,7 +710,7 @@ function validateManifestCore(raw: unknown): SealManifest {
   }) as SealManifest;
 }
 
-/** Validate and migrate a legacy `"0.5"` or frozen `"1.0"` manifest to canonical frozen v1.0 shape (§12.4, L11). */
+/** Validate and migrate a legacy `"0.5"`, frozen `"1.0"`, or `"1.1"` manifest to canonical shape (§12.4, L11). */
 export const migrateManifest: (raw: unknown) => SealManifest = /* @__PURE__ */ takes(
   "migrateManifest",
   1,
@@ -1875,7 +1907,7 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
   options: SealedClientOptions,
 ) => SealedClient<M> = /* @__PURE__ */ takes(
   "createSealedClient",
-  "2 transport url auth fetch idleTimeout idleTimeoutMs headerTimeout timeout retry headers waitEndOfQuery arrow cache signature verifyKey publicKey keyId paramsInBody method",
+  "2 transport url auth fetch idleTimeout idleTimeoutMs headerTimeout timeout retry headers waitEndOfQuery arrow cache signature verifyKey publicKey keyId paramsInBody method assumeThrowOverflow",
   <M extends SealedQueriesMap = DynamicSealedQueries>(
     rawManifest: SealManifestInput,
     options: SealedClientOptions,
@@ -1883,6 +1915,10 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
     const sigPrep = prepareRuntimeSigVerifier(rawManifest, options, "createSealedClient()");
     const manifest = sigPrep.hmacOptions ? verifyManifest(rawManifest, sigPrep.hmacOptions) : verifyManifest(rawManifest);
     const ensureVerified = sigPrep.ensureEd25519Verified;
+    if (options.assumeThrowOverflow !== undefined && typeof options.assumeThrowOverflow !== "boolean") {
+      fail("E-TYPE", `createSealedClient({ assumeThrowOverflow }) must be a boolean, not ${typeof options.assumeThrowOverflow}.`);
+    }
+    const assumeThrowOverflow = options.assumeThrowOverflow === true;
     if (options.method !== undefined && options.method !== "POST" && options.method !== "GET" && options.method !== "auto") {
       fail("E-TYPE", `createSealedClient({ method }) must be "POST", "GET", or "auto", got ${String(options.method)}.`);
     }
@@ -2131,9 +2167,10 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
       const meta: ResultMeta = Object.freeze({
         queryId: wireInfo?.serverQueryId ?? queryId,
         planHash: entry.planHash,
-        complete: true,
+        complete: assumeThrowOverflow ? true : "unknown",
+        ...(assumeThrowOverflow ? {} : { incomplete: Object.freeze({ reason: "unverified" as const }) }),
         order: "arbitrary",
-        approximate: Object.freeze([]),
+        approximate: entry.approximate ?? Object.freeze([]),
         cache: "none",
         advice: Object.freeze([]),
         ...(wireInfo?.summary ? { stats: Object.freeze({ source: "server" as const, ...wireInfo.summary }) } : {}),
@@ -2280,9 +2317,10 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
           const meta: ResultMeta = Object.freeze({
             queryId: wireInfo?.serverQueryId ?? queryId,
             planHash: entry.planHash,
-            complete: true,
+            complete: assumeThrowOverflow ? true : "unknown",
+            ...(assumeThrowOverflow ? {} : { incomplete: Object.freeze({ reason: "unverified" as const }) }),
             order: "arbitrary",
-            approximate: Object.freeze([]),
+            approximate: entry.approximate ?? Object.freeze([]),
             cache: "none",
             advice: Object.freeze([]),
             ...(wireInfo?.summary ? { stats: Object.freeze({ source: "server" as const, ...wireInfo.summary }) } : {}),

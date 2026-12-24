@@ -4321,6 +4321,238 @@ test("L8, L10 [fixture]: SealedClient[Symbol.asyncDispose](), inline execOptions
   assert.deepEqual(parsed, { id: 99, isEmpty: false, errCode: "E-CAPABILITY" });
 });
 
+test("L6 [fixture]: (decision 0195, #595) sealed client reports complete 'unknown' by default, honors assumeThrowOverflow, and emits/verifies sealVersion 1.1 approximate columns", async () => {
+  const tbl = tableRef("shop", "ticks", { id: t.UInt64, v: t.Float64, sym: t.String });
+  const exactQ = tbl.select("id", "v");
+  const approxQ = tbl.agg((r) => ({
+    med_v: r.v.median({ approx: true }),
+    uniq_sym: r.sym.nunique({ approx: true }),
+    exact_n: count(),
+  }));
+
+  // Exact-only manifest stays at sealVersion "1.0" with no `approximate` key.
+  const exactSealed = seal({ exactQ }, { target: "direct" });
+  assert.equal(exactSealed.manifest.sealVersion, "1.0");
+  assert.equal("approximate" in exactSealed.manifest.queries[0]!, false);
+
+  // Recommended settings profiles include result_overflow_mode = 'throw' and timeout_overflow_mode = 'throw'.
+  const viewsSealed = seal({ exactQ }, { target: "views" });
+  assert.match(viewsSealed.serverArtifact, /result_overflow_mode = 'throw'/);
+  assert.match(viewsSealed.serverArtifact, /timeout_overflow_mode = 'throw'/);
+  assert.match(exactSealed.serverArtifact, /result_overflow_mode = 'throw'/);
+  assert.match(exactSealed.serverArtifact, /timeout_overflow_mode = 'throw'/);
+
+  // Mixed exact + approximate manifest bumps to sealVersion "1.1" and sets approximate only on the approx entry.
+  const secret = "test-v11-hmac-secret";
+  const mixedSealed = seal(
+    { exactQ, approxQ },
+    { target: "direct", signKey: secret, signKeyId: "k-11" },
+  );
+  assert.equal(mixedSealed.manifest.sealVersion, "1.1");
+  assert.ok(mixedSealed.signature);
+  const byAlias = new Map(mixedSealed.manifest.queries.map((q) => [q.alias, q]));
+  const exactEntry = byAlias.get("exactQ")!;
+  const approxEntry = byAlias.get("approxQ")!;
+  assert.equal("approximate" in exactEntry, false);
+  assert.deepEqual(approxEntry.approximate, ["med_v", "uniq_sym"]);
+  assert.ok(Object.isFrozen(approxEntry.approximate));
+
+  // Round-trip verifyManifest preserves sealVersion "1.1" and approximate.
+  const roundTripped = verifyManifest(mixedSealed.manifest, {
+    signature: mixedSealed.signature,
+    verifyKey: secret,
+    keyId: "k-11",
+  });
+  assert.equal(roundTripped.sealVersion, "1.1");
+  assert.deepEqual(roundTripped.queries.find((q) => q.alias === "approxQ")?.approximate, ["med_v", "uniq_sym"]);
+
+  // Tampering approximate or downgrading sealVersion fails HMAC verification with E-MANIFEST.
+  const tamperedApprox = JSON.parse(JSON.stringify(mixedSealed.manifest));
+  tamperedApprox.queries.find((q: { alias: string }) => q.alias === "approxQ").approximate = ["med_v"];
+  assert.equal(
+    refusal(() => verifyManifest(tamperedApprox, { signature: mixedSealed.signature, verifyKey: secret, keyId: "k-11" })).code,
+    "E-MANIFEST",
+  );
+  const downgraded = JSON.parse(JSON.stringify(mixedSealed.manifest));
+  downgraded.sealVersion = "1.0";
+  assert.equal(
+    refusal(() => verifyManifest(downgraded, { signature: mixedSealed.signature, verifyKey: secret, keyId: "k-11" })).code,
+    "E-MANIFEST",
+  );
+
+  // Ed25519 signing and tamper detection for sealVersion "1.1".
+  const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  const edSig = await signManifestAsync(mixedSealed.manifest, { alg: "ed25519", privateKey: kp.privateKey, keyId: "ed-11" });
+  assert.equal(await verifyManifestSignatureAsync(mixedSealed.manifest, edSig, { publicKey: kp.publicKey, keyId: "ed-11" }), true);
+  assert.equal(await verifyManifestSignatureAsync(tamperedApprox, edSig, { publicKey: kp.publicKey, keyId: "ed-11" }), false);
+
+  // migratedFrom is rejected on sealVersion "1.1".
+  assert.equal(
+    refusal(() => verifyManifest({ sealVersion: "1.1", migratedFrom: "0.5", target: "endpoints", queries: [] })).code,
+    "E-MANIFEST",
+  );
+
+  // `approximate` is rejected with E-IR on "1.0" and "0.5" manifests.
+  const epExact = seal({ exactQ }, { target: "endpoints" });
+  const rawV10WithApprox = JSON.parse(JSON.stringify(epExact.manifest));
+  rawV10WithApprox.queries[0].approximate = ["id"];
+  assert.equal(refusal(() => verifyManifest(rawV10WithApprox)).code, "E-IR");
+  const rawV05WithApprox = { ...rawV10WithApprox, sealVersion: "0.5" };
+  assert.equal(refusal(() => verifyManifest(rawV05WithApprox)).code, "E-IR");
+
+  // Invalid `approximate` shapes on "1.1" fail with E-IR.
+  const epApprox = seal({ approxQ }, { target: "endpoints" });
+  for (const bad of ["med_v", [""], ["med_v", "med_v"], ["no_such_col"], [123]]) {
+    const raw = JSON.parse(JSON.stringify(epApprox.manifest));
+    raw.queries[0].approximate = bad;
+    assert.equal(refusal(() => verifyManifest(raw)).code, "E-IR", `bad approximate ${JSON.stringify(bad)}`);
+  }
+  // Empty array on "1.1" is valid and round-trips frozen.
+  const rawEmptyApprox = JSON.parse(JSON.stringify(epApprox.manifest));
+  rawEmptyApprox.queries[0].approximate = [];
+  const verifiedEmpty = verifyManifest(rawEmptyApprox);
+  assert.equal(verifiedEmpty.sealVersion, "1.1");
+  assert.deepEqual(verifiedEmpty.queries[0]!.approximate, []);
+  assert.ok(Object.isFrozen(verifiedEmpty.queries[0]!.approximate));
+
+  // Invalid assumeThrowOverflow type fails with E-TYPE.
+  for (const bad of ["true", 1, null, {}]) {
+    assert.equal(
+      refusal(() => createSealedClient(mixedSealed.manifest, { url: "https://ch.invalid", assumeThrowOverflow: bad as never })).code,
+      "E-TYPE",
+    );
+  }
+
+  // Build Arrow payloads matching exactQ and approxQ for offline run() and stream() checks.
+  const approxArrow = new Uint8Array(encodeArrowStream(fromRows([{ med_v: 2.5, uniq_sym: 3n, exact_n: 5n }])));
+  const exactArrow = new Uint8Array(encodeArrowStream(fromRows([{ id: 1n, v: 2.5 }])));
+
+  const mkClient = (extra: Record<string, unknown> = {}) =>
+    createSealedClient(mixedSealed.manifest, {
+      url: "https://sealed-l6.example.invalid",
+      retry: false,
+      fetch: (async (_input: unknown, init?: RequestInit) => {
+        const body = String(init?.body ?? "");
+        const isApprox = body.includes("approxQ") || body.includes("med_v");
+        return new Response(isApprox ? approxArrow : exactArrow, {
+          status: 200,
+          headers: { "content-type": "application/vnd.apache.arrow.stream" },
+        });
+      }) as typeof globalThis.fetch,
+      ...extra,
+    });
+
+  // Default: complete is "unknown", incomplete is { reason: "unverified" }, approximate propagates.
+  const defaultClient = mkClient();
+  const rExact = await defaultClient.run("exactQ");
+  assert.equal(rExact.meta.complete, "unknown");
+  assert.deepEqual(rExact.meta.incomplete, { reason: "unverified" });
+  assert.deepEqual(rExact.meta.approximate, []);
+
+  const rApprox = await defaultClient.run("approxQ");
+  assert.equal(rApprox.meta.complete, "unknown");
+  assert.deepEqual(rApprox.meta.incomplete, { reason: "unverified" });
+  assert.deepEqual(rApprox.meta.approximate, ["med_v", "uniq_sym"]);
+
+  const streamExact = [];
+  for await (const batch of defaultClient.stream("exactQ")) streamExact.push(batch);
+  assert.equal(streamExact.length, 1);
+  assert.equal(streamExact[0]!.meta.complete, "unknown");
+  assert.deepEqual(streamExact[0]!.meta.incomplete, { reason: "unverified" });
+  assert.deepEqual(streamExact[0]!.meta.approximate, []);
+
+  const streamApprox = [];
+  for await (const batch of defaultClient.stream("approxQ")) streamApprox.push(batch);
+  assert.equal(streamApprox.length, 1);
+  assert.equal(streamApprox[0]!.meta.complete, "unknown");
+  assert.deepEqual(streamApprox[0]!.meta.incomplete, { reason: "unverified" });
+  assert.deepEqual(streamApprox[0]!.meta.approximate, ["med_v", "uniq_sym"]);
+
+  // Opt-in assumeThrowOverflow: true reports complete: true and omits incomplete, still propagating approximate.
+  const throwClient = mkClient({ assumeThrowOverflow: true });
+  const rThrowApprox = await throwClient.run("approxQ");
+  assert.equal(rThrowApprox.meta.complete, true);
+  assert.equal(rThrowApprox.meta.incomplete, undefined);
+  assert.deepEqual(rThrowApprox.meta.approximate, ["med_v", "uniq_sym"]);
+
+  const sThrowApprox = [];
+  for await (const batch of throwClient.stream("approxQ")) sThrowApprox.push(batch);
+  assert.equal(sThrowApprox[0]!.meta.complete, true);
+  assert.equal(sThrowApprox[0]!.meta.incomplete, undefined);
+  assert.deepEqual(sThrowApprox[0]!.meta.approximate, ["med_v", "uniq_sym"]);
+});
+
+test("L6 [fixture]: (decision 0195, #595) live ClickHouse sealed client does not report complete: true under result_overflow_mode = 'break' and propagates approximate", async () => {
+  const liveUrl = process.env["CHDF_ENGINE_URL"] ?? "http://127.0.0.1:28123";
+  let reachable = false;
+  try {
+    const ping = await fetch(`${liveUrl}/?query=SELECT+1`);
+    reachable = ping.ok;
+  } catch {
+    reachable = false;
+  }
+  if (!reachable) return;
+
+  const tag = `${process.pid}_${Date.now()}`;
+  const testDb = `chdf_l6_595_${tag}`;
+  const testUser = `chdf_l6_locked_${tag}`;
+  const execHttp = async (statement: string): Promise<void> => {
+    const res = await fetch(liveUrl, { method: "POST", body: statement });
+    if (!res.ok) throw new Error(`ClickHouse HTTP ${res.status}: ${await res.text()}`);
+  };
+
+  try {
+    await execHttp(`DROP DATABASE IF EXISTS ${testDb}`);
+    await execHttp(`DROP USER IF EXISTS ${testUser}`);
+    await execHttp(`CREATE DATABASE ${testDb}`);
+    await execHttp(`CREATE TABLE ${testDb}.ticks (id UInt64, v Float64) ENGINE = MergeTree ORDER BY id`);
+    await execHttp(`INSERT INTO ${testDb}.ticks SELECT number, number * 0.5 FROM numbers(200000)`);
+    await execHttp(`CREATE USER ${testUser} IDENTIFIED WITH no_password SETTINGS max_result_rows = 1000 CONST, result_overflow_mode = 'break' CONST, readonly = 1 CONST`);
+    await execHttp(`GRANT SELECT ON ${testDb}.* TO ${testUser}`);
+
+    const ticks = tableRef(testDb, "ticks", { id: t.UInt64, v: t.Float64 });
+    const sealed = seal(
+      {
+        all: ticks.select("id"),
+        approx: ticks.agg((r) => ({ med_v: r.v.median({ approx: true }), uniq_id: r.id.nunique({ approx: true }) })),
+      },
+      { target: "direct" },
+    );
+    assert.equal(sealed.manifest.sealVersion, "1.1");
+
+    const client = createSealedClient(sealed.manifest, {
+      url: liveUrl,
+      auth: { basic: { user: testUser, password: "" } },
+      retry: false,
+    });
+
+    const runRes = await client.run("all");
+    assert.ok(runRes.numRows < 200000, `expected truncated result, got ${runRes.numRows}`);
+    assert.notEqual(runRes.meta.complete, true);
+    assert.equal(runRes.meta.complete, "unknown");
+    assert.deepEqual(runRes.meta.incomplete, { reason: "unverified" });
+    assert.deepEqual(runRes.meta.approximate, []);
+
+    const streamBatches = [];
+    for await (const batch of client.stream("all")) streamBatches.push(batch);
+    assert.ok(streamBatches.length > 0);
+    for (const b of streamBatches) {
+      assert.notEqual(b.meta.complete, true);
+      assert.equal(b.meta.complete, "unknown");
+      assert.deepEqual(b.meta.incomplete, { reason: "unverified" });
+    }
+
+    const approxRes = await client.run("approx");
+    assert.equal(approxRes.meta.complete, "unknown");
+    assert.deepEqual(approxRes.meta.incomplete, { reason: "unverified" });
+    assert.deepEqual(approxRes.meta.approximate, ["med_v", "uniq_id"]);
+  } finally {
+    await execHttp(`DROP USER IF EXISTS ${testUser}`).catch(() => undefined);
+    await execHttp(`DROP DATABASE IF EXISTS ${testDb}`).catch(() => undefined);
+  }
+});
+
+
 
 
 
