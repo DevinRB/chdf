@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inspect } from "node:util";
-import { ChdfError, ago, agoDate, all, any, aggFn, asc, canonicalize, catalog, coalesce, concat, concatWs, connect, count, cumeDist, denseRank, desc, dictGet, expr, fn, greatest, law, least, lit, loadPlan, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, sql, subquery, t, tableRef, toLocal, when, window, windowFunnel, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
+import { ChdfError, ago, agoDate, all, any, aggFn, asc, canonicalize, catalog, coalesce, concat, concatWs, connect, count, cumeDist, denseRank, desc, dictGet, expr, fn, greatest, law, least, lit, loadPlan, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, sql, subquery, t, tableRef, toLocal, when, where, window, windowFunnel, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
 import { STATEMENTS, snapshotOf as pullSnapshotOf, typesOf as pullTypesOf } from "../src/pull.ts";
 import { pull } from "../tools/pull.ts";
 import { corpus } from "./corpus.ts";
@@ -10205,4 +10205,110 @@ test("L8, L9, S3, S4, S5 [fixture]: (decision 0193, #580) centered/forward roll,
     db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
   }
 });
+
+test("L8, L9, S23, S25 [fixture]: (#596) literal beside aggregate reduction and bare boolean in and()/or() match workarounds on ClickHouse", () => {
+  const dbName = "fix_596_db";
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  try {
+    db.exec(`
+      CREATE TABLE ${dbName}.orders (
+        region String,
+        late Float64,
+        amount Float64,
+        qty UInt32
+      ) ENGINE = MergeTree ORDER BY (region, qty)
+    `);
+    db.exec(`
+      INSERT INTO ${dbName}.orders VALUES
+        ('east', 25, 100, 2),
+        ('east', 15, 100, 1),
+        ('west', 0, 50, 3),
+        ('north', 10, 40, 4)
+    `);
+
+    const orders = tableRef(dbName, "orders", {
+      region: t.String,
+      late: t.Float64,
+      amount: t.Float64,
+      qty: t.UInt32,
+    });
+
+    const directAgg = orders
+      .groupBy("region")
+      .agg((r) => ({
+        onTimeShare: expr`1 - sum(late) / sum(amount)`,
+        latePct: expr`100 * sum(late) / sum(amount)`,
+        negPlusSum: expr`-1 + sum(late)`,
+        doubleCount: expr`2 * count()`,
+        oneLtSum: expr`1 < sum(late)`,
+        fluentSub: (lit(1, t.Float64) as any).sub(r.late.sum().div(r.amount.sum())),
+        rsubAgg: r.late.sum().div(r.amount.sum()).rsub(1),
+        rdivAgg: r.late.sum().add(1).rdiv(1),
+        gtAndTrue: expr`sum(late) > 0 and true`,
+        trueAndGt: expr`true and sum(late) > 0`,
+        gtOrFalse: expr`sum(late) > 0 or false`,
+        fluentAndTrue: (r.late.sum().gt(0) as any).and(true),
+        fluentOrFalse: (r.late.sum().gt(0) as any).or(false),
+      }))
+      .sortBy("region");
+
+    const workaroundAgg = orders
+      .groupBy("region")
+      .agg((r) => ({
+        onTimeShare: r.late.sum().div(r.amount.sum()).neg().add(1),
+        latePct: r.late.sum().div(r.amount.sum()).mul(100),
+        negPlusSum: r.late.sum().add(-1),
+        doubleCount: count().mul(2),
+        oneLtSum: r.late.sum().gt(1),
+        fluentSub: r.late.sum().div(r.amount.sum()).neg().add(1),
+        rsubAgg: r.late.sum().div(r.amount.sum()).neg().add(1),
+        rdivAgg: r.late.sum().add(1).pow(-1),
+        gtAndTrue: r.late.sum().gt(0),
+        trueAndGt: r.late.sum().gt(0),
+        gtOrFalse: r.late.sum().gt(0),
+        fluentAndTrue: r.late.sum().gt(0),
+        fluentOrFalse: r.late.sum().gt(0),
+      }))
+      .sortBy("region");
+
+    const directFilterAnd = orders.filter(where`qty > 1 and true`).sortBy("region", "qty");
+    const workaroundFilterAnd = orders.filter(where`true and qty > 1`).sortBy("region", "qty");
+    const directFilterOr = orders.filter(where`qty > 1 or false`).sortBy("region", "qty");
+    const workaroundFilterOr = orders.filter(where`false or qty > 1`).sortBy("region", "qty");
+
+    for (const jit of [1000, 0] as const) {
+      const settings = { min_count_to_compile_expression: jit };
+      const gotAgg = db.run(directAgg, settings);
+      const wantAgg = db.run(workaroundAgg, settings);
+      assert.deepEqual(gotAgg, wantAgg, `agg mismatch under jit=${jit}`);
+      assert.equal(gotAgg.length, 3);
+      assert.deepEqual(db.run(directFilterAnd, settings), db.run(workaroundFilterAnd, settings), `filter AND mismatch under jit=${jit}`);
+      assert.deepEqual(db.run(directFilterOr, settings), db.run(workaroundFilterOr, settings), `filter OR mismatch under jit=${jit}`);
+      assert.equal(db.run(directFilterAnd, settings).length, 3);
+      assert.equal(db.run(directFilterOr, settings).length, 3);
+    }
+
+    // Verify expected values directly
+    const rows = db.run(directAgg, {});
+    assert.deepEqual(
+      rows.map((r) => ({
+        region: r["region"],
+        onTimeShare: Number(r["onTimeShare"]),
+        latePct: Number(r["latePct"]),
+        negPlusSum: Number(r["negPlusSum"]),
+        doubleCount: String(r["doubleCount"]),
+        oneLtSum: String(r["oneLtSum"]),
+      })),
+      [
+        { region: "east", onTimeShare: 0.8, latePct: 20, negPlusSum: 39, doubleCount: "4", oneLtSum: "true" },
+        { region: "north", onTimeShare: 0.75, latePct: 25, negPlusSum: 9, doubleCount: "2", oneLtSum: "true" },
+        { region: "west", onTimeShare: 1, latePct: 0, negPlusSum: -1, doubleCount: "2", oneLtSum: "false" },
+      ],
+    );
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+
 
