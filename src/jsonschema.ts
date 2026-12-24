@@ -344,6 +344,25 @@ const REQUEST_WHERE_OPS: readonly string[] = [
   "between",
 ];
 
+const DEFAULT_SCHEMA_MAX_HOPS = 4;
+const HARD_SCHEMA_MAX_HOPS = 16;
+const MAX_SCHEMA_REL_NODES = 256;
+
+interface TableSchemaScope {
+  readonly fullName: string;
+  readonly hasColumnMeta: boolean;
+  readonly selectDims: readonly string[];
+  readonly groupDims: readonly string[];
+  readonly filterDims: readonly string[];
+  readonly declaredMeasures: readonly string[];
+  readonly rollupCols: readonly string[];
+  readonly allOutputMeasures: readonly string[];
+  readonly compareCols: readonly string[];
+  readonly allowedTimeCols: readonly string[];
+  readonly havingCols: readonly string[];
+  readonly orderByCols: readonly string[];
+}
+
 function buildSemanticModelJsonSchema(
   desc: ModelDescription,
   options: {
@@ -355,6 +374,10 @@ function buildSemanticModelJsonSchema(
   },
 ): { readonly parameters: JsonSchemaObject; readonly row: JsonSchemaObject } {
   const { policy, table: focusTable, bigintAsString, draft, additionalProperties } = options;
+  if (policy?.maxHops !== undefined && (!Number.isSafeInteger(policy.maxHops) || policy.maxHops < 0)) {
+    fail("E-IR", "RequestPolicy.maxHops must be a non-negative integer.");
+  }
+
   const byFull = new Map<string, ModelDescription["tables"][number]>();
   for (const tb of desc.tables) byFull.set(`${tb.database}.${tb.table}`, tb);
 
@@ -376,32 +399,7 @@ function buildSemanticModelJsonSchema(
   const allowFilterSet = policy?.allowFilterDimensions ? new Set(policy.allowFilterDimensions) : undefined;
   const allowMeasureSet = policy?.allowMeasures ? new Set(policy.allowMeasures) : undefined;
   const allowRelSet = policy?.allowRelations ? new Set(policy.allowRelations) : undefined;
-  const maxHops = policy?.maxHops;
-
-  const allDims = new Set<string>();
-  const allMeasures = new Set<string>();
-  const timeCols = new Set<string>();
-
-  for (const tb of tables) {
-    for (const c of tb.columns) allDims.add(c);
-    for (const d of tb.dimensions) allDims.add(d.name);
-    for (const m of tb.measures) allMeasures.add(m.name);
-    for (const cm of tb.columnMeta ?? []) {
-      if (cm.roles?.includes("eventTime")) timeCols.add(cm.name);
-      else if (cm.typeText && /^(?:Nullable\(|LowCardinality\()*(?:Date(?:32)?|DateTime(?:64)?)/.test(cm.typeText)) {
-        timeCols.add(cm.name);
-      }
-    }
-    if (maxHops === undefined || maxHops >= 1) {
-      for (const rel of tb.relations) {
-        if (allowRelSet && !allowRelSet.has(rel.name)) continue;
-        const target = byFull.get(rel.to);
-        if (!target) continue;
-        for (const tc of target.columns) allDims.add(`${rel.name}.${tc}`);
-        for (const td of target.dimensions) allDims.add(`${rel.name}.${td.name}`);
-      }
-    }
-  }
+  const hopLimit = policy?.maxHops !== undefined ? Math.min(policy.maxHops, HARD_SCHEMA_MAX_HOPS) : DEFAULT_SCHEMA_MAX_HOPS;
 
   const filterList = (items: Iterable<string>, ...sets: (ReadonlySet<string> | undefined)[]): string[] => {
     const out: string[] = [];
@@ -411,11 +409,104 @@ function buildSemanticModelJsonSchema(
     return out;
   };
 
-  const selectDims = filterList(allDims, allowDimSet);
-  const groupDims = filterList(allDims, allowDimSet, allowGroupSet);
-  const filterDims = filterList(allDims, allowDimSet, allowFilterSet);
-  const allowedMeasures = filterList(allMeasures, allowMeasureSet);
-  const allowedTimeCols = filterList(timeCols, allowDimSet);
+  const collectTableScope = (tb: ModelDescription["tables"][number]): TableSchemaScope => {
+    const fullName = `${tb.database}.${tb.table}`;
+    const dims = new Set<string>();
+    const timeCols = new Set<string>();
+    const rawRollupCols = new Set<string>();
+
+    for (const c of tb.columns) dims.add(c);
+    for (const d of tb.dimensions) dims.add(d.name);
+    for (const cm of tb.columnMeta ?? []) {
+      if (cm.roles?.includes("eventTime")) timeCols.add(cm.name);
+      else if (cm.typeText && /^(?:Nullable\(|LowCardinality\()*(?:Date(?:32)?|DateTime(?:64)?)/.test(cm.typeText)) {
+        timeCols.add(cm.name);
+      }
+      if (cm.roles?.includes("measure")) rawRollupCols.add(cm.name);
+    }
+
+    // Multi-hop BFS relation traversal honoring policy.maxHops and cumulative policy.allowRelations
+    // while bounding cyclic/self-referential graphs safely.
+    if (hopLimit > 0) {
+      let visitedNodes = 0;
+      const queue: { readonly cur: ModelDescription["tables"][number]; readonly prefix: string; readonly depth: number }[] = [
+        { cur: tb, prefix: "", depth: 0 },
+      ];
+      while (queue.length) {
+        const item = queue.shift()!;
+        if (item.depth >= hopLimit) continue;
+        for (const rel of item.cur.relations) {
+          if (visitedNodes >= MAX_SCHEMA_REL_NODES) break;
+          const nextPrefix = item.prefix ? `${item.prefix}.${rel.name}` : rel.name;
+          if (allowRelSet && !allowRelSet.has(nextPrefix)) continue;
+          const target = byFull.get(rel.to);
+          if (!target) continue;
+          visitedNodes++;
+          for (const tc of target.columns) dims.add(`${nextPrefix}.${tc}`);
+          for (const td of target.dimensions) dims.add(`${nextPrefix}.${td.name}`);
+          if (item.depth + 1 < hopLimit) {
+            queue.push({ cur: target, prefix: nextPrefix, depth: item.depth + 1 });
+          }
+        }
+      }
+    }
+
+    const selectDims = filterList(dims, allowDimSet);
+    const groupDims = filterList(dims, allowDimSet, allowGroupSet);
+    const filterDims = filterList(dims, allowDimSet, allowFilterSet);
+    const declaredMeasures = filterList(tb.measures.map((m) => m.name), allowMeasureSet);
+    const rollupCols = filterList(rawRollupCols, allowMeasureSet);
+    const allOutputMeasures = dedupePreserveOrder([...declaredMeasures, ...rollupCols]) as string[];
+    const compareCols = dedupePreserveOrder(
+      allOutputMeasures.flatMap((m) => [`${m}_prev`, `${m}_delta`, `${m}_pct`]),
+    ) as string[];
+    const allowedTimeCols = filterList(timeCols, allowDimSet);
+    const havingDims = filterList(
+      dedupePreserveOrder([...groupDims, ...allowedTimeCols]) as string[],
+      allowDimSet,
+      allowFilterSet,
+    );
+    const havingCols = dedupePreserveOrder([...allOutputMeasures, ...compareCols, ...havingDims]) as string[];
+    const orderByCols = dedupePreserveOrder([
+      ...selectDims,
+      ...groupDims,
+      ...allowedTimeCols,
+      ...allOutputMeasures,
+      ...compareCols,
+    ]) as string[];
+
+    return {
+      fullName,
+      hasColumnMeta: tb.columnMeta !== undefined,
+      selectDims,
+      groupDims,
+      filterDims,
+      declaredMeasures,
+      rollupCols,
+      allOutputMeasures,
+      compareCols,
+      allowedTimeCols,
+      havingCols,
+      orderByCols,
+    };
+  };
+
+  const tableScopes = tables.map(collectTableScope);
+  const defsKey = draft === "2020-12" ? "$defs" : "definitions";
+  const refPrefix = draft === "2020-12" ? "#/$defs/" : "#/definitions/";
+  const defs: Record<string, JsonSchema> = {};
+  const usedDefNames = new Set<string>(["WhereExpr", "HavingExpr"]);
+
+  const uniqueDefName = (base: string, fullName: string): string => {
+    const safe = fullName.replace(/[^A-Za-z0-9_]/g, "_");
+    let candidate = `${base}_${safe}`;
+    let n = 2;
+    while (usedDefNames.has(candidate)) {
+      candidate = `${base}_${safe}_${n++}`;
+    }
+    usedDefNames.add(candidate);
+    return candidate;
+  };
 
   const buildFilterClauseSchema = (colChoices: readonly string[]): JsonSchemaObject => ({
     type: "object",
@@ -431,33 +522,19 @@ function buildSemanticModelJsonSchema(
     additionalProperties: false,
   });
 
-  const buildFilterTreeSchema = (colChoices: readonly string[]): JsonSchemaObject => {
+  const registerFilterTreeDef = (defName: string, colChoices: readonly string[]): JsonSchemaObject => {
+    const ref: JsonSchemaObject = { $ref: `${refPrefix}${defName}` };
     const leaf = buildFilterClauseSchema(colChoices);
-    return {
+    const tree: JsonSchemaObject = {
       anyOf: [
         leaf,
-        { type: "object", properties: { and: { type: "array", items: leaf, minItems: 1 } }, required: ["and"], additionalProperties: false },
-        { type: "object", properties: { or: { type: "array", items: leaf, minItems: 1 } }, required: ["or"], additionalProperties: false },
-        { type: "object", properties: { not: leaf }, required: ["not"], additionalProperties: false },
+        { type: "object", properties: { and: { type: "array", items: ref, minItems: 1 } }, required: ["and"], additionalProperties: false },
+        { type: "object", properties: { or: { type: "array", items: ref, minItems: 1 } }, required: ["or"], additionalProperties: false },
+        { type: "object", properties: { not: ref }, required: ["not"], additionalProperties: false },
       ],
     };
-  };
-
-  const orderByColChoices = dedupePreserveOrder([...selectDims, ...groupDims, ...allowedMeasures]) as string[];
-  const orderByItemSchema: JsonSchemaObject = {
-    anyOf: [
-      orderByColChoices.length ? { type: "string", enum: orderByColChoices } : { type: "string" },
-      {
-        type: "object",
-        properties: {
-          by: orderByColChoices.length ? { type: "string", enum: orderByColChoices } : { type: "string" },
-          dir: { type: "string", enum: ["asc", "desc"] },
-          nulls: { type: "string", enum: ["first", "last"] },
-        },
-        required: ["by"],
-        additionalProperties: false,
-      },
-    ],
+    setProp(defs, defName, tree);
+    return ref;
   };
 
   const whereShorthandValueSchema: JsonSchemaObject = {
@@ -470,23 +547,152 @@ function buildSemanticModelJsonSchema(
     ],
   };
 
-  let whereMapSchema: JsonSchemaObject;
-  if (filterDims.length) {
+  const buildScopedProps = (
+    scope: TableSchemaScope,
+    whereDefName: string,
+    havingDefName: string,
+    withDescriptions: boolean,
+  ): Record<string, JsonSchema> => {
+    const props: Record<string, JsonSchema> = {};
+
+    setProp(props, "select", {
+      type: "array",
+      items: scope.selectDims.length ? { type: "string", enum: scope.selectDims } : { type: "string" },
+      minItems: 1,
+      ...(scope.selectDims.length === 0 ? { maxItems: 0 } : {}),
+      ...(withDescriptions ? { description: "Detail / drill-through columns (mutually exclusive with measures and rollup)." } : {}),
+    });
+
+    setProp(props, "by", {
+      type: "array",
+      items: scope.groupDims.length ? { type: "string", enum: scope.groupDims } : { type: "string" },
+      ...(scope.groupDims.length === 0
+        ? { maxItems: 0 }
+        : policy?.maxGroupBy !== undefined
+          ? { maxItems: policy.maxGroupBy }
+          : {}),
+      ...(withDescriptions ? { description: "Grouping dimensions." } : {}),
+    });
+
+    setProp(props, "measures", {
+      type: "array",
+      items: scope.declaredMeasures.length ? { type: "string", enum: scope.declaredMeasures } : { type: "string" },
+      minItems: 1,
+      ...(scope.declaredMeasures.length === 0 ? { maxItems: 0 } : {}),
+      ...(withDescriptions ? { description: "Declared measures to aggregate." } : {}),
+    });
+
+    const rollupArrayBranch: JsonSchemaObject = scope.rollupCols.length
+      ? { type: "array", items: { type: "string", enum: scope.rollupCols }, minItems: 1 }
+      : scope.hasColumnMeta
+        ? { type: "array", items: { type: "string" }, minItems: 1, maxItems: 0 }
+        : { type: "array", items: { type: "string" }, minItems: 1 };
+    setProp(props, "rollup", {
+      anyOf: [{ type: "boolean" }, rollupArrayBranch],
+      ...(withDescriptions ? { description: "Role-driven safe measure roll-up (boolean or measure-role column list)." } : {}),
+    });
+
+    const whereRef = registerFilterTreeDef(whereDefName, scope.filterDims);
     const mapProps: Record<string, JsonSchema> = {};
-    for (const dim of filterDims) setProp(mapProps, dim, whereShorthandValueSchema);
-    whereMapSchema = {
+    for (const dim of scope.filterDims) setProp(mapProps, dim, whereShorthandValueSchema);
+    const whereMapSchema: JsonSchemaObject = {
       type: "object",
       properties: mapProps,
       additionalProperties: false,
       ...(policy?.maxWhereClauses !== undefined ? { maxProperties: policy.maxWhereClauses } : {}),
     };
-  } else {
-    whereMapSchema = {
-      type: "object",
-      additionalProperties: whereShorthandValueSchema,
-      ...(policy?.maxWhereClauses !== undefined ? { maxProperties: policy.maxWhereClauses } : {}),
+    setProp(props, "where", {
+      anyOf: [
+        {
+          type: "array",
+          items: whereRef,
+          ...(scope.filterDims.length === 0
+            ? { maxItems: 0 }
+            : policy?.maxWhereClauses !== undefined
+              ? { maxItems: policy.maxWhereClauses }
+              : {}),
+        },
+        whereMapSchema,
+      ],
+      ...(withDescriptions ? { description: "Pre-aggregation row filter predicates (clause array or equality-map shorthand)." } : {}),
+    });
+
+    const havingRef = registerFilterTreeDef(havingDefName, scope.havingCols);
+    setProp(props, "having", {
+      type: "array",
+      items: havingRef,
+      ...(scope.havingCols.length === 0
+        ? { maxItems: 0 }
+        : policy?.maxWhereClauses !== undefined
+          ? { maxItems: policy.maxWhereClauses }
+          : {}),
+      ...(withDescriptions ? { description: "Post-aggregation measure, compare, or grouping-column filter predicates." } : {}),
+    });
+
+    setProp(
+      props,
+      "on",
+      scope.allowedTimeCols.length
+        ? {
+            type: "string",
+            enum: scope.allowedTimeCols,
+            ...(withDescriptions ? { description: "Temporal column for bucketing or timeRange." } : {}),
+          }
+        : {
+            type: "string",
+            ...(withDescriptions ? { description: "Temporal column for bucketing or timeRange." } : {}),
+          },
+    );
+
+    const orderByItemSchema: JsonSchemaObject = {
+      anyOf: [
+        scope.orderByCols.length ? { type: "string", enum: scope.orderByCols } : { type: "string" },
+        {
+          type: "object",
+          properties: {
+            by: scope.orderByCols.length ? { type: "string", enum: scope.orderByCols } : { type: "string" },
+            dir: { type: "string", enum: ["asc", "desc"] },
+            nulls: { type: "string", enum: ["first", "last"] },
+          },
+          required: ["by"],
+          additionalProperties: false,
+        },
+      ],
     };
-  }
+    setProp(props, "orderBy", {
+      type: "array",
+      items: orderByItemSchema,
+      ...(scope.orderByCols.length === 0 ? { maxItems: 0 } : {}),
+      ...(withDescriptions ? { description: "Output sort specification." } : {}),
+    });
+
+    return props;
+  };
+
+  const unionScope: TableSchemaScope =
+    tableScopes.length === 1
+      ? tableScopes[0]!
+      : {
+          fullName: "*",
+          hasColumnMeta: tableScopes.length > 0 && tableScopes.every((s) => s.hasColumnMeta),
+          selectDims: dedupePreserveOrder(tableScopes.flatMap((s) => s.selectDims)) as string[],
+          groupDims: dedupePreserveOrder(tableScopes.flatMap((s) => s.groupDims)) as string[],
+          filterDims: dedupePreserveOrder(tableScopes.flatMap((s) => s.filterDims)) as string[],
+          declaredMeasures: dedupePreserveOrder(tableScopes.flatMap((s) => s.declaredMeasures)) as string[],
+          rollupCols: dedupePreserveOrder(tableScopes.flatMap((s) => s.rollupCols)) as string[],
+          allOutputMeasures: dedupePreserveOrder(tableScopes.flatMap((s) => s.allOutputMeasures)) as string[],
+          compareCols: dedupePreserveOrder(tableScopes.flatMap((s) => s.compareCols)) as string[],
+          allowedTimeCols: dedupePreserveOrder(tableScopes.flatMap((s) => s.allowedTimeCols)) as string[],
+          havingCols: dedupePreserveOrder(tableScopes.flatMap((s) => s.havingCols)) as string[],
+          orderByCols: dedupePreserveOrder(tableScopes.flatMap((s) => s.orderByCols)) as string[],
+        };
+
+  const topScoped = buildScopedProps(unionScope, "WhereExpr", "HavingExpr", true);
+
+  const recordedAtScalarBranches: readonly JsonSchemaObject[] = [
+    { type: "string", format: "date-time" },
+    { type: "string", format: "date", pattern: "^\\d{4}-\\d{2}-\\d{2}$" },
+  ];
 
   const reqProps: Record<string, JsonSchema> = {};
   setProp(reqProps, "from", {
@@ -494,51 +700,12 @@ function buildSemanticModelJsonSchema(
     ...(allowedTableNames.length ? { enum: allowedTableNames } : {}),
     description: "Target semantic model table (database.table).",
   });
-  setProp(reqProps, "select", {
-    type: "array",
-    items: selectDims.length ? { type: "string", enum: selectDims } : { type: "string" },
-    minItems: 1,
-    description: "Detail / drill-through columns (mutually exclusive with measures and rollup).",
-  });
-  setProp(reqProps, "by", {
-    type: "array",
-    items: groupDims.length ? { type: "string", enum: groupDims } : { type: "string" },
-    ...(policy?.maxGroupBy !== undefined ? { maxItems: policy.maxGroupBy } : {}),
-    description: "Grouping dimensions.",
-  });
-  setProp(reqProps, "measures", {
-    type: "array",
-    items: allowedMeasures.length ? { type: "string", enum: allowedMeasures } : { type: "string" },
-    minItems: 1,
-    description: "Declared measures to aggregate.",
-  });
-  setProp(reqProps, "rollup", {
-    anyOf: [
-      { type: "boolean" },
-      {
-        type: "array",
-        items: allowedMeasures.length ? { type: "string", enum: allowedMeasures } : { type: "string" },
-        minItems: 1,
-      },
-    ],
-    description: "Role-driven safe measure roll-up (boolean or measure column list).",
-  });
-  setProp(reqProps, "where", {
-    anyOf: [
-      {
-        type: "array",
-        items: buildFilterTreeSchema(filterDims),
-        ...(policy?.maxWhereClauses !== undefined ? { maxItems: policy.maxWhereClauses } : {}),
-      },
-      whereMapSchema,
-    ],
-    description: "Pre-aggregation row filter predicates (clause array or equality-map shorthand).",
-  });
-  setProp(reqProps, "having", {
-    type: "array",
-    items: buildFilterTreeSchema(allowedMeasures),
-    description: "Post-aggregation measure filter predicates.",
-  });
+  setProp(reqProps, "select", topScoped["select"]!);
+  setProp(reqProps, "by", topScoped["by"]!);
+  setProp(reqProps, "measures", topScoped["measures"]!);
+  setProp(reqProps, "rollup", topScoped["rollup"]!);
+  setProp(reqProps, "where", topScoped["where"]!);
+  setProp(reqProps, "having", topScoped["having"]!);
   setProp(reqProps, "last", { type: "string", description: "Relative lookback duration (e.g. '7d', '24h')." });
   setProp(reqProps, "timeRange", {
     type: "object",
@@ -548,22 +715,16 @@ function buildSemanticModelJsonSchema(
     description: "Inclusive bounded time range on eventTime / on.",
   });
   setProp(reqProps, "every", { type: "string", description: "Time bucket duration (e.g. '1h', '1d', '1mo')." });
-  setProp(
-    reqProps,
-    "on",
-    allowedTimeCols.length
-      ? { type: "string", enum: allowedTimeCols, description: "Temporal column for bucketing or timeRange." }
-      : { type: "string", description: "Temporal column for bucketing or timeRange." },
-  );
+  setProp(reqProps, "on", topScoped["on"]!);
   setProp(reqProps, "tz", { type: "string", description: "IANA time zone for calendar bucketing." });
   setProp(reqProps, "recordedAt", {
     anyOf: [
-      { type: "string", format: "date-time" },
-      { type: "object", additionalProperties: { type: "string", format: "date-time" } },
+      ...recordedAtScalarBranches,
+      { type: "object", additionalProperties: { anyOf: recordedAtScalarBranches } },
     ],
-    description: "Dual-clock system-recording cutoff forwarded to joined as-of relations.",
+    description: "Dual-clock system-recording cutoff (ISO date or date-time, or per-relation map) forwarded to joined as-of relations.",
   });
-  setProp(reqProps, "orderBy", { type: "array", items: orderByItemSchema, description: "Output sort specification." });
+  setProp(reqProps, "orderBy", topScoped["orderBy"]!);
   setProp(reqProps, "limit", {
     type: "integer",
     minimum: 0,
@@ -581,20 +742,44 @@ function buildSemanticModelJsonSchema(
     description: "Period-over-period comparison shift.",
   });
 
+  // For multi-table models, scope table-dependent properties per `from` table via `allOf` + `if`/`then`
+  // so tool callers cannot combine table B's columns or measures with table A while preserving root `properties`.
+  const perTableRules: JsonSchemaObject[] =
+    tableScopes.length > 1
+      ? tableScopes.map((ts) => {
+          const whereDef = uniqueDefName("WhereExpr", ts.fullName);
+          const havingDef = uniqueDefName("HavingExpr", ts.fullName);
+          const thenProps = buildScopedProps(ts, whereDef, havingDef, false);
+          return {
+            if: {
+              properties: { from: { const: ts.fullName } },
+              required: ["from"],
+            },
+            then: {
+              properties: thenProps,
+            },
+          };
+        })
+      : [];
+
   const parameters: JsonSchemaObject = {
     type: "object",
+    [defsKey]: defs,
     properties: reqProps,
     required: ["from"],
     additionalProperties,
+    ...(perTableRules.length > 0 ? { allOf: perTableRules } : {}),
   };
 
-  // Build output row schema per allowed table from columnMeta + declared dimensions + declared measures.
-  const tableRowSchemas: JsonSchemaObject[] = tables.map((tb) => {
+  // Build output row schema per allowed table from columnMeta + declared dimensions + declared measures + compare outputs.
+  const tableRowSchemas: JsonSchemaObject[] = tables.map((tb, idx) => {
+    const scope = tableScopes[idx]!;
     const props: Record<string, JsonSchema> = {};
     const metaByCol = new Map((tb.columnMeta ?? []).map((cm) => [cm.name, cm]));
     for (const colName of tb.columns) {
-      if (allowDimSet && !allowDimSet.has(colName) && !(allowMeasureSet?.has(colName))) continue;
       const cm = metaByCol.get(colName);
+      const isAllowedRollupCol = cm?.roles?.includes("measure") === true && (!allowMeasureSet || allowMeasureSet.has(colName));
+      if (allowDimSet && !allowDimSet.has(colName) && !isAllowedRollupCol) continue;
       let dtype: ChDtype = cm?.typeText ? parseDtype(cm.typeText) : { kind: "opaque", text: "" };
       const unwrapped = unwrapSchemaWrappers(dtype);
       if (cm?.nullable && unwrapped.kind !== "nullable" && unwrapped.kind !== "opaque") {
@@ -616,6 +801,17 @@ function buildSemanticModelJsonSchema(
         ...(m.description ? { description: m.description } : {}),
       };
       setProp(props, m.name, mSchema);
+    }
+    for (const mName of scope.allOutputMeasures) {
+      if (!(`${mName}_prev` in props)) {
+        setProp(props, `${mName}_prev`, { anyOf: [{ type: "number" }, { type: "string" }, { type: "null" }] });
+      }
+      if (!(`${mName}_delta` in props)) {
+        setProp(props, `${mName}_delta`, { anyOf: [{ type: "number" }, { type: "string" }, { type: "null" }] });
+      }
+      if (!(`${mName}_pct` in props)) {
+        setProp(props, `${mName}_pct`, { anyOf: [{ type: "number" }, { type: "null" }] });
+      }
     }
     return {
       type: "object",

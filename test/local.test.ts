@@ -6743,3 +6743,35 @@ test("L9, S8, S9, S15 [fixture]: (#613) toLocal() matches ClickHouse for pivot D
     db.exec(`DROP TABLE IF EXISTS default.${tArr}`);
   }
 });
+
+test("L9, S3 [fixture]: LocalFrame.filter({ col: null }) matches Frame.filter() S3 error and actionable callback hint (#625)", async () => {
+  const lf = fromRows(
+    [
+      { id: 1, note: "ok", "weird col": null },
+      { id: 2, note: null, "weird col": "x" },
+    ],
+    { columns: { id: t.UInt32, note: t.Nullable(t.String), "weird col": t.Nullable(t.String) } },
+  ).toLocal();
+
+  assert.throws(
+    () => lf.filter({ note: null as never }),
+    (err) => {
+      assert.ok(err instanceof ChdfError);
+      assert.equal(err.code, "E-TYPE");
+      assert.match(err.message, /NULL is tested with isNull\(\), never compared/);
+      assert.equal(err.suggestion, "Use a callback predicate: .filter((r) => r.note.isNull()).");
+      return true;
+    },
+  );
+  assert.throws(
+    () => lf.filter({ "weird col": null as never }),
+    (err) => {
+      assert.ok(err instanceof ChdfError);
+      assert.equal(err.code, "E-TYPE");
+      assert.equal(err.suggestion, 'Use a callback predicate: .filter((r) => r["weird col"].isNull()).');
+      return true;
+    },
+  );
+  assert.equal(codeOf(() => lf.filter({ missing: null } as never)), "E-NAME");
+  assert.equal((await lf.filter({ note: undefined }).collect()).numRows, 2);
+});

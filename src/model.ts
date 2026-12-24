@@ -936,37 +936,55 @@ function validateMeasureRole(raw: unknown, what: string): Measure {
   return Object.freeze({ ...obj }) as unknown as Measure;
 }
 
-/** Build a row namespace combining a table's own columns and reachable dotted relation paths (BFS up to 4 hops). */
+const JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+function formatRowProp(name: string): string {
+  return JS_IDENT_RE.test(name) ? `.${name}` : `[${JSON.stringify(name)}]`;
+}
+
+const MAX_MODEL_NS_DEPTH = 4;
+const MAX_MODEL_NS_NODES = 256;
+
+/** Build a row namespace combining a table's own columns and reachable dotted relation paths (bounded BFS supporting self-referential & mutual relations). */
 function buildModelNamespace(
   byKey: ReadonlyMap<string, { readonly database: string; readonly table: string; readonly frame: Fr; readonly relations: ReadonlyMap<string, StoredRelation>; readonly dimensions: ReadonlyMap<string, StoredDimension> }>,
   entry: { readonly database: string; readonly table: string; readonly frame: Fr; readonly relations: ReadonlyMap<string, StoredRelation> },
+  maxDepth = MAX_MODEL_NS_DEPTH,
 ): Readonly<Record<string, Ex>> {
   const ns: Record<string, Ex> = Object.create(null);
   for (const [k, v] of Object.entries(entry.frame.c)) ns[k] = v;
-  const startKey = tableKey(entry.database, entry.table);
-  const queue: { readonly cur: typeof entry; readonly prefix: string; readonly seen: ReadonlySet<string>; readonly depth: number }[] = [
-    { cur: entry, prefix: "", seen: new Set([startKey]), depth: 0 },
+  let visitedNodes = 0;
+  const queue: { readonly cur: typeof entry; readonly prefix: string; readonly throughLeft: boolean; readonly depth: number }[] = [
+    { cur: entry, prefix: "", throughLeft: false, depth: 0 },
   ];
   while (queue.length) {
     const item = queue.shift()!;
-    if (item.depth >= 4) continue;
+    if (item.depth >= maxDepth) continue;
     for (const rel of item.cur.relations.values()) {
+      if (visitedNodes >= MAX_MODEL_NS_NODES) break;
       const tKey = tableKey(rel.targetDb, rel.targetTable);
-      if (item.seen.has(tKey)) continue;
       const target = byKey.get(tKey);
       if (!target) continue;
+      visitedNodes++;
       const nextPrefix = item.prefix ? `${item.prefix}.${rel.name}` : rel.name;
+      const nextLeft = item.throughLeft || rel.how === "left";
       for (const col of target.frame.cols) {
         const dotted = `${nextPrefix}.${col.name}`;
-        if (!(dotted in ns)) ns[dotted] = new Ex(Object.freeze({ kind: "col", name: dotted }), "row", col.rt, false);
+        if (!(dotted in ns)) {
+          const rt = nextLeft && SCALAR_LIT.test(col.rt.kind) ? nullable(col.rt, true) : col.rt;
+          ns[dotted] = new Ex(Object.freeze({ kind: "col", name: dotted }), "row", rt, false);
+        }
       }
       for (const [dName, dim] of target.dimensions) {
         const dotted = `${nextPrefix}.${dName}`;
-        if (!(dotted in ns)) ns[dotted] = new Ex(Object.freeze({ kind: "col", name: dotted }), "row", dim.rt, false);
+        if (!(dotted in ns)) {
+          const rt = nextLeft && SCALAR_LIT.test(dim.rt.kind) ? nullable(dim.rt, true) : dim.rt;
+          ns[dotted] = new Ex(Object.freeze({ kind: "col", name: dotted }), "row", rt, false);
+        }
       }
-      const nextSeen = new Set(item.seen);
-      nextSeen.add(tKey);
-      queue.push({ cur: target, prefix: nextPrefix, seen: nextSeen, depth: item.depth + 1 });
+      if (item.depth + 1 < maxDepth) {
+        queue.push({ cur: target, prefix: nextPrefix, throughLeft: nextLeft, depth: item.depth + 1 });
+      }
     }
   }
   return Object.freeze(ns);
@@ -1514,8 +1532,20 @@ function collectDottedFromWhere(where: unknown, frame: Fr, entry: ModelTableEntr
 
 function buildWhereClause(col: Ex, clause: WhereClause): Ex {
   switch (clause.op) {
-    case "eq": return col.eq(clause.value);
-    case "ne": return col.ne(clause.value);
+    case "eq":
+      if (clause.value === null) {
+        return fail("E-TYPE", "NULL is tested with isNull(), never compared.", {
+          suggestion: `Use { col: ${JSON.stringify(clause.col)}, op: "isNull" } instead.`,
+        });
+      }
+      return col.eq(clause.value);
+    case "ne":
+      if (clause.value === null) {
+        return fail("E-TYPE", "NULL is tested with isNull(), never compared.", {
+          suggestion: `Use { col: ${JSON.stringify(clause.col)}, op: "notNull" } instead.`,
+        });
+      }
+      return col.ne(clause.value);
     case "lt": return col.lt(clause.value);
     case "lte": return col.le(clause.value);
     case "gt": return col.gt(clause.value);
@@ -1527,7 +1557,7 @@ function buildWhereClause(col: Ex, clause: WhereClause): Ex {
     case "contains": return (col as unknown as { str: { contains(v: unknown): Ex } }).str.contains(clause.value);
     case "icontains": {
       if (typeof clause.value !== "string") fail("E-TYPE", `Operator "icontains" requires a string value.`);
-      return (col as unknown as { str: { lower(): { str: { contains(v: string): Ex } } } }).str.lower().str.contains(clause.value.toLowerCase());
+      return (col as unknown as { str: { icontains(v: string): Ex } }).str.icontains(clause.value);
     }
     case "startsWith": return (col as unknown as { str: { startsWith(v: unknown): Ex } }).str.startsWith(clause.value);
     case "endsWith": return (col as unknown as { str: { endsWith(v: unknown): Ex } }).str.endsWith(clause.value);
@@ -1541,7 +1571,7 @@ function buildWhereClause(col: Ex, clause: WhereClause): Ex {
     }
     case "ilike": {
       if (typeof clause.value !== "string") fail("E-TYPE", `Operator "ilike" requires a string pattern.`);
-      return (col as unknown as { str: { lower(): { str: { like(v: string): Ex } } } }).str.lower().str.like(clause.value.toLowerCase());
+      return (col as unknown as { str: { ilike(v: string): Ex } }).str.ilike(clause.value);
     }
     case "between": return col.between(clause.low, clause.high);
   }
@@ -1746,6 +1776,12 @@ function summarizeImpl(
         const rec: Record<string, unknown> = Object.create(null);
         for (const [k, v] of Object.entries(item)) {
           if (v === undefined) continue;
+          if (v === null) {
+            ctx.resolvePath(k, target); // ensure unknown column/path still fails with E-NAME first
+            fail("E-TYPE", `NULL is tested with isNull(), never compared (where: { ${JSON.stringify(k)}: null } violates S3).`, {
+              suggestion: `Use a structured WhereExpr { col: ${JSON.stringify(k)}, op: "isNull" } or a callback predicate (r) => r${formatRowProp(k)}.isNull().`,
+            });
+          }
           if (k.includes(".")) {
             const actual = ctx.columnName(k);
             if (actual) {
@@ -2124,6 +2160,16 @@ function summarizeImpl(
       if (isWhereExprObj(item, hasHavingCol)) {
         preds.push(buildWhereExpr(item, (col) => current.col(col)));
       } else {
+        if (isPlainRecord(item)) {
+          for (const [k, v] of Object.entries(item)) {
+            if (v === null) {
+              current.col(k); // ensure unknown column still fails with E-NAME first
+              fail("E-TYPE", `NULL is tested with isNull(), never compared (having: { ${JSON.stringify(k)}: null } violates S3).`, {
+                suggestion: `Use a structured WhereExpr { col: ${JSON.stringify(k)}, op: "isNull" } or a callback predicate (r) => r${formatRowProp(k)}.isNull().`,
+              });
+            }
+          }
+        }
         preds.push(item);
       }
     }
@@ -2890,6 +2936,7 @@ function validateRequestCore(
       }
     }
 
+    const groupColRts = new Map<string, RType>();
     if (obj["by"] !== undefined) {
       const list = check("by", () => checkStringList(obj["by"], "AnalyticalRequest.by"));
       if (list) {
@@ -2897,6 +2944,7 @@ function validateRequestCore(
           const dim = list[i]!;
           check(`by[${i}]`, () => {
             const rt = validateColumnOrPath(internals, tbl, dim, policy, "AnalyticalRequest.by", "group");
+            groupColRts.set(dim, rt);
             outputColRts.set(dim, rt);
           });
         }
@@ -2911,18 +2959,20 @@ function validateRequestCore(
     const eventTime = tbl.frame.roles().roles.eventTime;
     const onCol = typeof obj["on"] === "string" && obj["on"] ? (obj["on"] as string) : undefined;
     const timeCol = onCol ?? eventTime;
+    let onRt: RType | undefined;
     if (onCol !== undefined) {
       check("on", () => {
-        const onRt = validateColumnOrPath(internals, tbl, onCol, policy, "AnalyticalRequest.on", "none");
+        const resolvedOnRt = validateColumnOrPath(internals, tbl, onCol, policy, "AnalyticalRequest.on", "none");
         if (policy?.allowDimensions && !policy.allowDimensions.includes(onCol)) {
           fail("E-IR", `Dimension ${JSON.stringify(onCol)} is not permitted by request policy (L11).`);
         }
-        if (onRt.kind !== "time" && onRt.kind !== "date") {
-          fail("E-TYPE", `AnalyticalRequest.on requires a date or time column, not ${onRt.text || onRt.kind}.`);
+        if (resolvedOnRt.kind !== "time" && resolvedOnRt.kind !== "date") {
+          fail("E-TYPE", `AnalyticalRequest.on requires a date or time column, not ${resolvedOnRt.text || resolvedOnRt.kind}.`);
         }
         if ((policy?.requireTimeRange || maxWindowNs !== undefined) && eventTime !== undefined && onCol !== eventTime && !policy?.allowDimensions?.includes(onCol)) {
           fail("E-IR", `Time column ${JSON.stringify(onCol)} cannot override table eventTime ${JSON.stringify(eventTime)} under request policy unless explicitly listed in allowDimensions (L11).`);
         }
+        onRt = resolvedOnRt;
       });
     }
 
@@ -3078,8 +3128,11 @@ function validateRequestCore(
     if (typeof obj["every"] === "string" && obj["every"]) {
       check("every", () => {
         const everyDur = duration(obj["every"]);
-        if (timeCol && timeCol in tbl.frame.c) {
-          outputColRts.set(timeCol, bucketRt(tbl.frame.c[timeCol]!.rt, everyDur, typeof obj["tz"] === "string" ? (obj["tz"] as string) : undefined, false));
+        const baseTimeRt = onRt ?? (timeCol && timeCol in tbl.frame.c ? tbl.frame.c[timeCol]!.rt : undefined);
+        if (timeCol && baseTimeRt) {
+          const bRt = bucketRt(baseTimeRt, everyDur, typeof obj["tz"] === "string" ? (obj["tz"] as string) : undefined, false);
+          groupColRts.set(timeCol, bRt);
+          outputColRts.set(timeCol, bRt);
         }
       });
     }
@@ -3198,13 +3251,25 @@ function validateRequestCore(
               (obj["having"] as unknown[])[i],
               `AnalyticalRequest.having[${i}]`,
               (col) => {
-                const rt = selectedMeasureRts.get(col) ?? compareMeasureRts.get(col);
-                if (!rt) {
-                  const avail = [...selectedMeasureRts.keys(), ...compareMeasureRts.keys()];
-                  const near = nearest(col, avail);
-                  return fail("E-NAME", `AnalyticalRequest.having references ${JSON.stringify(col)}, which is not a selected measure.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
+                const measureRt = selectedMeasureRts.get(col) ?? compareMeasureRts.get(col);
+                if (measureRt) return measureRt;
+                const groupRt = groupColRts.get(col);
+                if (groupRt) {
+                  if (policy?.allowDimensions && !policy.allowDimensions.includes(col)) {
+                    return fail("E-IR", `Dimension ${JSON.stringify(col)} is not permitted by request policy (L11).`);
+                  }
+                  if (policy?.allowFilterDimensions && !policy.allowFilterDimensions.includes(col)) {
+                    return fail("E-IR", `Dimension ${JSON.stringify(col)} is not permitted for filtering by request policy (L11).`);
+                  }
+                  return groupRt;
                 }
-                return rt;
+                const avail = [...selectedMeasureRts.keys(), ...compareMeasureRts.keys(), ...groupColRts.keys()];
+                const near = nearest(col, avail);
+                return fail(
+                  "E-NAME",
+                  `AnalyticalRequest.having references ${JSON.stringify(col)}, which is not a selected measure or grouping column.`,
+                  near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {},
+                );
               },
               clauseCounter,
               0,

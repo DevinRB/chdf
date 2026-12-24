@@ -1269,7 +1269,9 @@ test("§4.3, §8.1, §8.4, L8, L11 [fixture]: Wave C1 (#421) cross-relation & de
   });
   const icSql = hostileIcontains.sql();
   assert.ok(!icSql.sql.includes("DROP TABLE"));
-  assert.ok(icSql.params.some((p) => p.value === "'; drop table c1_sales; --"));
+  assert.match(icSql.sql, /positionCaseInsensitiveUTF8\(/);
+  assert.doesNotMatch(icSql.sql, /lowerUTF8\(/);
+  assert.ok(icSql.params.some((p) => p.value === "'; DROP TABLE c1_sales; --"));
   assert.deepEqual(run(hostileIcontains), [{ orders: "0" }]);
 
   // Stronger validateRequest() upfront errors:
@@ -1668,9 +1670,9 @@ test("§4.3, §8.1, L8, L11, S8, S15, S19 [fixture]: H2 Semantic Layer v2 RLS po
     "E-BUDGET",
   );
 
-  // ---- P0-5: compare + having must NOT fall back to outputColRts (by / timeCol) ----
+  // ---- P0-5 (updated by decision 0216, #625): having on by/every grouping columns enforces allowFilterDimensions & allowDimensions ----
   const cmpPolicy: RequestPolicy = { allowFilterDimensions: ["day"] };
-  // Attempting to filter on `by` column `category` or time bucket `day` via `having` when `compare` is set MUST fail E-NAME!
+  // Attempting to filter on `by` column `category` (NOT in allowFilterDimensions) via `having` MUST fail E-IR (no policy bypass)!
   assert.equal(
     codeOf(() =>
       validateRequest(
@@ -1686,8 +1688,42 @@ test("§4.3, §8.1, L8, L11, S8, S15, S19 [fixture]: H2 Semantic Layer v2 RLS po
         cmpPolicy,
       ),
     ),
+    "E-IR",
+  );
+  // Attempting to filter on `every` bucket `day` when `day` is NOT in allowFilterDimensions MUST also fail E-IR!
+  assert.equal(
+    codeOf(() =>
+      validateRequest(
+        h2Model,
+        {
+          from: "orders",
+          every: "1d",
+          measures: ["rev"],
+          compare: { shift: "1d" },
+          having: [{ col: "day", op: "gte", value: "2026-01-01T00:00:00Z" }],
+        },
+        { allowFilterDimensions: ["category"] },
+      ),
+    ),
+    "E-IR",
+  );
+  // Ungrouped dimension `note` in `having` still fails E-NAME!
+  assert.equal(
+    codeOf(() =>
+      validateRequest(
+        h2Model,
+        {
+          from: "orders",
+          every: "1d",
+          measures: ["rev"],
+          compare: { shift: "1d" },
+          having: [{ col: "note", op: "eq", value: "a" }],
+        },
+      ),
+    ),
     "E-NAME",
   );
+  // Permitted `every` time bucket `day` in `having` enforces bucketed DateTime type (rejects bare Date string with E-TYPE, accepts ISO timestamp)!
   assert.equal(
     codeOf(() =>
       validateRequest(
@@ -1702,7 +1738,20 @@ test("§4.3, §8.1, L8, L11, S8, S15, S19 [fixture]: H2 Semantic Layer v2 RLS po
         cmpPolicy,
       ),
     ),
-    "E-NAME",
+    "E-TYPE",
+  );
+  assert.doesNotThrow(() =>
+    validateRequest(
+      h2Model,
+      {
+        from: "orders",
+        every: "1d",
+        measures: ["rev"],
+        compare: { shift: "1d" },
+        having: [{ col: "day", op: "gte", value: "2026-01-01T00:00:00Z" }],
+      },
+      cmpPolicy,
+    ),
   );
   // Legitimate compare-derived measure columns (`rev_prev`, `rev_delta`, `rev_pct`) ARE allowed in `having`, with exact Decimal typing!
   const decCmpReq = fromRequest(h2Model, {
@@ -3991,6 +4040,257 @@ test("§4.3, L8, L11, S13, S14 [fixture]: (decision 0205, #617) compare _pct com
       ),
       "E-DUPCOL",
     );
+  } finally {
+    eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+
+// ---- 15. Issue #625 (decision 0216): self-ref buildModelNamespace, native icontains/ilike, having grouping cols, S3 null hints ----
+
+test("L8, L11, S3 [fixture]: self-referential & mutual relations in buildModelNamespace, native icontains/ilike SQL, having grouping columns, and S3 where/having null hints on ClickHouse (#625, decision 0216)", () => {
+  const dbName = "issue_625_live";
+  eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  eng.exec(`CREATE DATABASE ${dbName}`);
+  eng.exec(`CREATE TABLE ${dbName}.employees (
+    id UInt32,
+    name String,
+    dept String,
+    note Nullable(String),
+    manager_id Nullable(UInt32),
+    salary Float64,
+    hired_day Date
+  ) ENGINE = Memory`);
+  eng.exec(`INSERT INTO ${dbName}.employees VALUES
+    (1, 'Alice CEO',   'Exec', 'Board-Priority', NULL, 300, '2026-01-01'),
+    (2, 'Bob VP',      'Eng',  'tech-lead',      1,    200, '2026-01-01'),
+    (3, 'Carol Lead',  'Eng',  'TECH-infra',     2,    150, '2026-01-02'),
+    (4, 'Dave Staff',  'Eng',  NULL,             3,    220, '2026-01-02'),
+    (5, 'Eve Sales',   'Sales','VIP-Account',    1,    180, '2026-01-02')`);
+
+  eng.exec(`CREATE TABLE ${dbName}.departments (
+    dept_name String,
+    head_id UInt32
+  ) ENGINE = Memory`);
+  eng.exec(`INSERT INTO ${dbName}.departments VALUES ('Exec', 1), ('Eng', 2), ('Sales', 5)`);
+
+  try {
+    const empF = tableRef(dbName, "employees", {
+      id: t.UInt32,
+      name: t.String,
+      dept: t.String,
+      note: t.Nullable(t.String),
+      manager_id: t.Nullable(t.UInt32),
+      salary: t.Float64,
+      hired_day: t.Date,
+    }).withRoles({
+      eventTime: "hired_day",
+      measures: [["salary", { kind: "additive" }]],
+    });
+    const deptF = tableRef(dbName, "departments", {
+      dept_name: t.String,
+      head_id: t.UInt32,
+    });
+
+    const m = createModel(
+      { [dbName]: { employees: empF, departments: deptF } },
+      {
+        [dbName]: {
+          departments: {
+            unique: ["dept_name"],
+            relations: {
+              head: { to: "employees", on: { head_id: "id" }, expect: "m:1" },
+            },
+          },
+          employees: {
+            unique: ["id"],
+            relations: {
+              manager: { to: "employees", on: { manager_id: "id" }, expect: "m:1" },
+              department: { to: "departments", on: { dept: "dept_name" }, expect: "m:1" },
+            },
+            dimensions: (r) => ({
+              // 1-hop & 2-hop self-referential derived dimensions (previously evaluated to undefined!)
+              mgr_name: r["manager.name"],
+              mgr_label: r["manager.name"].fillNull("TOP"),
+              skip_mgr_label: r["manager.manager.name"].fillNull("NONE"),
+              // Mutual cycle (employees -> department -> head -> employees)
+              dept_head_name: r["department.head.name"],
+            }),
+            measures: (r) => ({
+              headcount: count(),
+              total_salary: r.salary.sum(),
+              // Cross-relation measure referencing self-referential relation!
+              avg_mgr_salary: r["manager.salary"].mean(),
+              outranks_mgr_pay: count().where(r.salary.gt(r["manager.salary"])),
+            }),
+          },
+        },
+      },
+    );
+
+    // Also test string-shortcut dimension targeting self-referential relation on a layered model
+    const mLayered = createModel(m, {
+      [dbName]: {
+        employees: {
+          dimensions: {
+            direct_mgr: "manager.name",
+          },
+        },
+      },
+    });
+
+    // 1. Self-referential derived dimensions & measures execute accurately on ClickHouse
+    const selfRefRows = eng.run(
+      m.db[dbName].employees.summarize({
+        by: ["mgr_label", "skip_mgr_label"],
+        measures: ["headcount", "avg_mgr_salary", "outranks_mgr_pay"],
+        orderBy: ["mgr_label", "skip_mgr_label"],
+      }),
+    );
+    assert.deepEqual(selfRefRows, [
+      { mgr_label: "Alice CEO", skip_mgr_label: "NONE", headcount: "2", avg_mgr_salary: "300", outranks_mgr_pay: "0" },
+      { mgr_label: "Bob VP", skip_mgr_label: "Alice CEO", headcount: "1", avg_mgr_salary: "200", outranks_mgr_pay: "0" },
+      { mgr_label: "Carol Lead", skip_mgr_label: "Bob VP", headcount: "1", avg_mgr_salary: "150", outranks_mgr_pay: "1" },
+      { mgr_label: "TOP", skip_mgr_label: "NONE", headcount: "1", avg_mgr_salary: null, outranks_mgr_pay: "0" },
+    ]);
+
+    // Mutual cycle dimension (`employees -> department -> head -> employees.name`) & string shortcut + select()
+    const selectSelfRef = eng.run(
+      mLayered.db[dbName].employees
+        .select((r) => ({
+          emp: r.name,
+          mgr: r["manager.name"],
+          skip_mgr: r["manager.manager.name"],
+          dept_head: r["department.head.name"],
+        }))
+        .sortBy("emp"),
+    );
+    assert.deepEqual(selectSelfRef, [
+      { emp: "Alice CEO", mgr: null, skip_mgr: null, dept_head: "Alice CEO" },
+      { emp: "Bob VP", mgr: "Alice CEO", skip_mgr: null, dept_head: "Bob VP" },
+      { emp: "Carol Lead", mgr: "Bob VP", skip_mgr: "Alice CEO", dept_head: "Bob VP" },
+      { emp: "Dave Staff", mgr: "Carol Lead", skip_mgr: "Bob VP", dept_head: "Bob VP" },
+      { emp: "Eve Sales", mgr: "Alice CEO", skip_mgr: null, dept_head: "Eve Sales" },
+    ]);
+    assert.deepEqual(
+      eng.run(mLayered.db[dbName].employees.summarize({ by: ["direct_mgr"], measures: ["headcount"], orderBy: [{ by: "direct_mgr", nulls: "last" }] })),
+      [
+        { direct_mgr: "Alice CEO", headcount: "2" },
+        { direct_mgr: "Bob VP", headcount: "1" },
+        { direct_mgr: "Carol Lead", headcount: "1" },
+        { direct_mgr: null, headcount: "1" },
+      ],
+    );
+
+    // 2. Native col.str.icontains() / col.str.ilike() in buildWhereClause (no lowerUTF8 wrapper!)
+    const icontainsFrame = fromRequest(m, {
+      from: `${dbName}.employees`,
+      select: ["name"],
+      where: [{ col: "note", op: "icontains", value: "TeCh" }],
+      orderBy: ["name"],
+    });
+    const icCompiled = icontainsFrame.sql();
+    assert.match(icCompiled.sql, /positionCaseInsensitiveUTF8\(/);
+    assert.doesNotMatch(icCompiled.sql, /lowerUTF8\(/);
+    assert.ok(icCompiled.params.some((p) => p.value === "TeCh"), "icontains must preserve parameter case");
+    assert.deepEqual(eng.run(icontainsFrame), [{ name: "Bob VP" }, { name: "Carol Lead" }]);
+
+    const ilikeFrame = fromRequest(m, {
+      from: `${dbName}.employees`,
+      select: ["name"],
+      where: [{ col: "note", op: "ilike", value: "TECH-%" }],
+      orderBy: ["name"],
+    });
+    const ilCompiled = ilikeFrame.sql();
+    assert.match(ilCompiled.sql, /\bilike\(/);
+    assert.doesNotMatch(ilCompiled.sql, /lowerUTF8\(/);
+    assert.ok(ilCompiled.params.some((p) => p.value === "TECH-%"), "ilike must preserve pattern case");
+    assert.deepEqual(eng.run(ilikeFrame), [{ name: "Bob VP" }, { name: "Carol Lead" }]);
+
+    // 3. validateRequest / fromRequest `having` accepts `by` and `every` grouping columns (enforcing RequestPolicy)
+    const havingByOrMeasure = fromRequest(m, {
+      from: `${dbName}.employees`,
+      by: ["dept"],
+      measures: ["total_salary"],
+      having: [{ or: [{ col: "dept", op: "eq", value: "Sales" }, { col: "total_salary", op: "gt", value: 400 }] }],
+      orderBy: ["dept"],
+    });
+    assert.deepEqual(eng.run(havingByOrMeasure), [
+      { dept: "Eng", total_salary: "570" },
+      { dept: "Sales", total_salary: "180" },
+    ]);
+
+    const havingEveryCompare = fromRequest(m, {
+      from: `${dbName}.employees`,
+      every: "1d",
+      measures: ["headcount"],
+      compare: { shift: "1d" },
+      having: [{ col: "hired_day", op: "gte", value: "2026-01-02T00:00:00Z" }],
+      orderBy: ["hired_day"],
+    });
+    assert.deepEqual(eng.run(havingEveryCompare), [
+      { hired_day: "2026-01-02 00:00:00", headcount: "3", headcount_prev: "2", headcount_delta: "1", headcount_pct: "0.5" },
+    ]);
+
+    // Policy still prevents bypassing allowFilterDimensions / allowDimensions via having on by/every columns
+    assert.equal(
+      codeOf(() =>
+        validateRequest(
+          m,
+          { from: `${dbName}.employees`, by: ["dept"], measures: ["headcount"], having: [{ col: "dept", op: "eq", value: "Eng" }] },
+          { allowFilterDimensions: ["hired_day"] },
+        ),
+      ),
+      "E-IR",
+    );
+    assert.equal(
+      codeOf(() =>
+        validateRequest(
+          m,
+          { from: `${dbName}.employees`, by: ["dept"], measures: ["headcount"], having: [{ col: "name", op: "eq", value: "Bob VP" }] },
+        ),
+      ),
+      "E-NAME",
+    );
+
+    // 4. Actionable S3 hints for null in summarize/rollup where/having filter maps & WhereClause eq/ne
+    assert.throws(
+      () => m.db[dbName].employees.summarize({ where: { note: null }, measures: ["headcount"] }),
+      (err) => {
+        assert.ok(err instanceof ChdfError);
+        assert.equal(err.code, "E-TYPE");
+        assert.match(err.message, /NULL is tested with isNull\(\), never compared/);
+        assert.equal(
+          err.suggestion,
+          'Use a structured WhereExpr { col: "note", op: "isNull" } or a callback predicate (r) => r.note.isNull().',
+        );
+        return true;
+      },
+    );
+    assert.throws(
+      () => m.db[dbName].employees.rollup({ where: { note: null }, by: ["dept"] }),
+      (err) => err instanceof ChdfError && err.code === "E-TYPE" && err.suggestion?.includes('{ col: "note", op: "isNull" }'),
+    );
+    assert.throws(
+      () => m.db[dbName].employees.summarize({ by: ["dept"], measures: ["avg_mgr_salary"], having: { avg_mgr_salary: null } as any }),
+      (err) => err instanceof ChdfError && err.code === "E-TYPE" && err.suggestion?.includes('{ col: "avg_mgr_salary", op: "isNull" }'),
+    );
+    assert.throws(
+      () => validateRequest(m, { from: `${dbName}.employees`, measures: ["headcount"], where: [{ col: "note", op: "eq", value: null }] }),
+      (err) => err instanceof ChdfError && err.code === "E-TYPE" && err.suggestion === 'Use { col: "note", op: "isNull" } instead.',
+    );
+    assert.throws(
+      () => validateRequest(m, { from: `${dbName}.employees`, measures: ["headcount"], where: [{ col: "note", op: "ne", value: null }] }),
+      (err) => err instanceof ChdfError && err.code === "E-TYPE" && err.suggestion === 'Use { col: "note", op: "notNull" } instead.',
+    );
+    // Unknown column still fails E-NAME before S3 null check
+    assert.equal(
+      codeOf(() => m.db[dbName].employees.summarize({ where: { missing_col: null }, measures: ["headcount"] })),
+      "E-NAME",
+    );
+    // ADR 0192 JSON AnalyticalRequest.where equality-map shorthand still normalizes null -> isNull
+    const jsonNullReq = validateRequest(m, { from: `${dbName}.employees`, where: { note: null }, measures: ["headcount"] });
+    assert.deepEqual(jsonNullReq.where, [{ col: "note", op: "isNull" }]);
+    assert.deepEqual(eng.run(fromRequest(m, jsonNullReq)), [{ headcount: "1" }]);
   } finally {
     eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
   }
