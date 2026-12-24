@@ -5407,7 +5407,8 @@ export type AdvisoryCode =
   | "A-SCHEME-MISMATCH" // join key, comparison (eq/ne/isIn), or union lines up conflicting or branded/unbranded columns (§8.1)
   | "A-VIEW-SCAN" // query scans a plain or stacked View instead of a materialized/MergeTree table (§13)
   | "A-SAMPLE-NO-KEY" // sample() scans a catalog table whose snapshot records no SAMPLE BY key (§5.2, §13, decision 0193)
-  | "A-ROLLUP-DROPPED"; // rollup() omitted numeric columns without a measure role (§8.1, §13, decision 0198)
+  | "A-ROLLUP-DROPPED" // rollup() omitted numeric columns without a measure role (§8.1, §13, decision 0198)
+  | "A-DECIMAL-SCALE"; // decimal division keeps fewer than 4 decimal places (S13, §13, decision 0199)
 
 /** Advisories never throw. */
 export interface Advisory {

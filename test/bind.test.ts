@@ -13,7 +13,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { bind, compile } from "../src/bind.ts";
-import { ChdfError, ago, canonicalize, catalog, count, law, lit, loadPlan, param, t, tableRef, wireParams, type ErrorCode, type Plan } from "../src/index.ts";
+import { ChdfError, ago, canonicalize, catalog, count, expr, law, lit, loadPlan, param, t, tableRef, wireParams, type ErrorCode, type Plan } from "../src/index.ts";
 import { print, sourceKey, type Col } from "../src/sql.ts";
 import { trades } from "./fixture.ts";
 import { DATABASE, bindingsOf, frameOf, generateCase, show, shrink, tableOf, type Case } from "./generate.ts";
@@ -1198,4 +1198,68 @@ test("§10, §13, S15, S27 [fixture]: (#529) advise() key pruning for remaining 
   assert.equal(refused((r) => r.ts_z.cast(t.DateTime64(2, "UTC"))), "E-CAPABILITY");
 });
 
+test("S13 [fixture]: (decision 0199, #600) advise() emits A-DECIMAL-SCALE on low-scale decimal divisions, stays silent on literals/non-decimal/wide/Float64 casts, and deduplicates per node", () => {
+  type Adv = { readonly code: string; readonly message: string; readonly suggestion?: string };
+  type Queryable = {
+    groupBy(...keys: string[]): { agg(fn: (r: Row) => Record<string, unknown>): { advise(): readonly Adv[]; toIR(): Plan; sql(): { sql: string } } };
+    select(fn: (r: Row) => Record<string, unknown>): { advise(): readonly Adv[]; toIR(): Plan; sql(): { sql: string } };
+  };
+  const cat = catalog(
+    snapshotOf([
+      table("market", "orders_600", [
+        ["region", "String"],
+        ["amount", "Decimal(18, 2)"],
+        ["late_amount", "Decimal(18, 2)"],
+        ["amount0", "Decimal(18, 0)"],
+        ["qty", "Int64"],
+      ]),
+    ]),
+  ) as unknown as { table(db: string, tbl: string): Queryable; frame(p: unknown): { advise(): readonly Adv[] } };
+  const orders = cat.table("market", "orders_600");
+  const scaleAdvisories = (q: { advise(): readonly Adv[] }) => q.advise().filter((a) => a.code === "A-DECIMAL-SCALE");
 
+  // Fluent Decimal(18, 2) ratio fires A-DECIMAL-SCALE naming 2 decimal places and cast workaround.
+  const fluentRatio = orders.groupBy("region").agg((r) => ({ share: r.late_amount.sum().div(r.amount.sum()) }));
+  const fluentAdv = scaleAdvisories(fluentRatio);
+  assert.equal(fluentAdv.length, 1);
+  assert.match(fluentAdv[0]!.message, /\b2 decimal places\b/);
+  assert.match(fluentAdv[0]!.suggestion ?? "", /cast\(t\.Decimal\(18, 6\)\)/);
+  assert.match(fluentAdv[0]!.suggestion ?? "", /Float64/);
+
+  // Formula form `sum(late_amount) / sum(amount)` produces the same advisory.
+  const formulaRatio = orders.groupBy("region").agg(() => ({ share: expr`sum(late_amount) / sum(amount)` }));
+  const formulaAdv = scaleAdvisories(formulaRatio);
+  assert.equal(formulaAdv.length, 1);
+  assert.match(formulaAdv[0]!.message, /\b2 decimal places\b/);
+
+  // Integer dividend over Decimal(18, 0) sum fires naming 0 decimal places.
+  const intOverDec0 = orders.groupBy("region").agg((r) => ({ share: count().div(r.amount0.sum()) }));
+  const intAdv = scaleAdvisories(intOverDec0);
+  assert.equal(intAdv.length, 1);
+  assert.match(intAdv[0]!.message, /\b0 decimal places\b/);
+
+  // Casting the dividend to Decimal(18, 6) or Float64 silences the advisory.
+  const castDec6 = orders.groupBy("region").agg((r) => ({ share: r.late_amount.sum().cast(t.Decimal(18, 6)).div(r.amount.sum()) }));
+  assert.deepEqual(scaleAdvisories(castDec6), []);
+  const castF64 = orders.groupBy("region").agg((r) => ({ share: r.late_amount.sum().cast(t.Float64).div(r.amount.sum()) }));
+  assert.deepEqual(scaleAdvisories(castF64), []);
+
+  // Literal divisors stay silent.
+  assert.deepEqual(scaleAdvisories(orders.select((r) => ({ third: r.amount.div(3) }))), []);
+  assert.deepEqual(scaleAdvisories(orders.select((r) => ({ half: r.amount.div("2.00") }))), []);
+  assert.deepEqual(scaleAdvisories(orders.select((r) => ({ typed: r.amount.div(lit("3.00", t.Decimal(18, 2))) }))), []);
+
+  // Non-decimal divisor (Decimal / Int) stays silent.
+  assert.deepEqual(scaleAdvisories(orders.select((r) => ({ unit: r.amount.div(r.qty) }))), []);
+
+  // Deduplication: the same decimalDiv node shared across two projected columns emits at most one advisory.
+  const shared = orders.select((r) => {
+    const ratio = r.late_amount.div(r.amount);
+    return { a: ratio, b: ratio };
+  });
+  assert.equal(scaleAdvisories(shared).length, 1);
+
+  // Calling advise() repeatedly on a frame never duplicates advisories.
+  assert.equal(scaleAdvisories(fluentRatio).length, 1);
+  assert.equal(scaleAdvisories(cat.frame(loadPlan(canonicalize(fluentRatio.toIR()), SAFE))).length, 1);
+});

@@ -539,6 +539,8 @@ class Binder {
   readonly #seenSchemeMismatch = new WeakSet<Node>();
   /** Rollup output plan nodes already advised for A-ROLLUP-DROPPED during Pass 1 (§8.1, §13, decision 0198). */
   readonly #seenRollupOmitted = new WeakSet<object>();
+  /** Decimal division nodes already advised for A-DECIMAL-SCALE during Pass 1 (S13, §13, decision 0199). */
+  readonly #seenDecimalScale = new WeakSet<object>();
   /** Active plan verb index and linked AST Place during binding for compile-time error attribution. */
   #verb: number | undefined;
   #place: Place = ROOT_PLACE;
@@ -1082,9 +1084,20 @@ class Binder {
         // The node states what `div` works out from the types: a quotient the builders did not write, at another scale or
         // of no decimal at all, is not one this version compiles. Either rounding is: the contracts name two (S13).
         const num = this.#at(["num"], () => ex(node.num));
-        const made = num.div(this.#at(["den"], () => ex(node.den, num)));
+        const den = this.#at(["den"], () => ex(node.den, num));
+        const made = num.div(den);
         if (made.node.kind !== "decimalDiv") return fail("E-TYPE", `decimalDiv requires at least one Decimal operand and no Float operands (got ${num.rt.text || num.rt.kind}, whose quotient is Float64; S13, S14).`);
         if (made.node.scale !== node.scale) return notYet(`Compiling decimalDiv with scale ${node.scale} (operands imply scale ${made.node.scale})`);
+        if (this.#advice && den.rt.kind === "decimal" && node.den.kind !== "lit" && made.node.scale < 4 && !this.#seenDecimalScale.has(node)) {
+          this.#seenDecimalScale.add(node);
+          this.#advice.push(
+            Object.freeze({
+              code: "A-DECIMAL-SCALE",
+              message: `Decimal division (${num.rt.text} / ${den.rt.text}) keeps only ${made.node.scale} decimal place${made.node.scale === 1 ? "" : "s"} (S13), which can round ratios or shares.`,
+              suggestion: fixFor("A-DECIMAL-SCALE"),
+            }),
+          );
+        }
         return made;
       }
       case "bin": {
