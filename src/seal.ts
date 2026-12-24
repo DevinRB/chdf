@@ -100,7 +100,19 @@ function finalizeSealedSql(compiled: Compiled, options: SealOptions): {
 
   if (compiled.relative.length > 0 && !options.now) {
     const used = new Set(parameters.map((p) => p.name));
-    const nowName = !used.has("now") ? "now" : !used.has("as_of") ? "as_of" : "chdf_now";
+    let nowName = "now";
+    if (used.has(nowName)) {
+      if (!used.has("as_of")) {
+        nowName = "as_of";
+      } else if (!used.has("chdf_now")) {
+        nowName = "chdf_now";
+      } else {
+        let idx = 1;
+        while (used.has(`chdf_now_${idx}`)) idx++;
+        nowName = `chdf_now_${idx}`;
+      }
+    }
+    used.add(nowName);
     let addedNow = false;
     for (const rel of compiled.relative) {
       const slot = `{${rel.name}:${rel.type}}`;
@@ -112,7 +124,14 @@ function finalizeSealedSql(compiled: Compiled, options: SealOptions): {
             : `addNanoseconds({${nowName}:DateTime64(9, 'UTC')}, CAST('-${rel.back.ns}' AS Int64))`;
         sql = sql.replace(new RegExp(escapeRegex(slot), "g"), () => replacement);
       } else {
-        const pName = `${nowName}_${rel.name.replace(/^_chdf_/, "")}`;
+        const baseName = `${nowName}_${rel.name.replace(/^_chdf_/, "")}`;
+        let pName = baseName;
+        if (used.has(pName)) {
+          let idx = 1;
+          while (used.has(`${baseName}_${idx}`)) idx++;
+          pName = `${baseName}_${idx}`;
+        }
+        used.add(pName);
         sql = sql.replace(new RegExp(escapeRegex(slot), "g"), () => `{${pName}:${rel.type}}`);
         parameters.push({ name: pName, type: rel.type, required: true });
       }
@@ -588,6 +607,9 @@ function sealSingleTarget(queries: Readonly<Record<string, SealableQuery>>, opti
     queries: manifestEntries,
   });
 
+  const artifacts = options.target === "mv" ? renderMvArtifacts(orderedRecords, options) : undefined;
+  const endpoints = options.target === "endpoints" ? buildEndpointSpecs(orderedRecords, options) : undefined;
+  const serverArtifact = artifacts ? artifacts["mv.sql"]! : renderServerArtifact(orderedRecords, options, endpoints);
   const signature =
     options.signKey !== undefined
       ? signManifest(manifest, {
@@ -595,10 +617,13 @@ function sealSingleTarget(queries: Readonly<Record<string, SealableQuery>>, opti
           ...(options.signKeyId !== undefined ? { keyId: options.signKeyId } : {}),
         })
       : undefined;
-
-  const artifacts = options.target === "mv" ? renderMvArtifacts(orderedRecords, options) : undefined;
-  const endpoints = options.target === "endpoints" ? buildEndpointSpecs(orderedRecords, options) : undefined;
-  const serverArtifact = artifacts ? artifacts["mv.sql"]! : renderServerArtifact(orderedRecords, options, endpoints);
+  const endpointsSignature =
+    endpoints !== undefined && options.signKey !== undefined
+      ? signManifest(endpoints, {
+          key: options.signKey,
+          ...(options.signKeyId !== undefined ? { keyId: options.signKeyId } : {}),
+        })
+      : undefined;
   let governance: Readonly<Record<string, SealedGovernance>> | undefined;
   if (stripGov) {
     const map: Record<string, SealedGovernance> = Object.create(null) as Record<string, SealedGovernance>;
@@ -613,6 +638,7 @@ function sealSingleTarget(queries: Readonly<Record<string, SealableQuery>>, opti
     ...(endpoints !== undefined ? { endpoints } : {}),
     ...(governance !== undefined ? { governance } : {}),
     ...(signature !== undefined ? { signature } : {}),
+    ...(endpointsSignature !== undefined ? { endpointsSignature } : {}),
   });
 }
 
@@ -697,6 +723,7 @@ export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: S
     const primaryTarget = targets.find((t) => t !== "mv") ?? targets[0]!;
     const primary = outputsMap[primaryTarget]!;
     const endpoints = outputsMap.endpoints?.endpoints;
+    const endpointsSignature = outputsMap.endpoints?.endpointsSignature;
 
     return Object.freeze({
       manifest: primary.manifest,
@@ -706,6 +733,7 @@ export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: S
       ...(endpoints !== undefined ? { endpoints } : {}),
       ...(primary.governance !== undefined ? { governance: primary.governance } : {}),
       ...(primary.signature !== undefined ? { signature: primary.signature } : {}),
+      ...(endpointsSignature !== undefined ? { endpointsSignature } : {}),
       outputs: Object.freeze(outputsMap),
     });
   },

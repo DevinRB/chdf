@@ -6429,6 +6429,8 @@ export interface SealTargetOutput {
   readonly endpoints?: readonly EndpointSpec[];
   readonly governance?: Readonly<Record<string, SealedGovernance>>;
   readonly signature?: ManifestSignature;
+  /** Detached HMAC-SHA256 signature over `endpoints` (`chdf-endpoints-v1`) emitted when `"endpoints"` is sealed with `signKey` (sibling `endpoints.sig`, decision 0208). */
+  readonly endpointsSignature?: ManifestSignature;
 }
 
 /** What `chdf seal` writes. The runtime never applies `serverArtifact`; an administrator does. */
@@ -6446,6 +6448,8 @@ export interface SealOutput {
   readonly governance?: Readonly<Record<string, SealedGovernance>>;
   /** Detached HMAC-SHA256 or Ed25519 signature emitted when a signing key is provided (sibling `manifest.sig`, decisions 0142, 0170). */
   readonly signature?: ManifestSignature;
+  /** Detached HMAC-SHA256 signature over `endpoints` (`chdf-endpoints-v1`) emitted when `"endpoints"` is sealed with `signKey` (sibling `endpoints.sig`, decision 0208). */
+  readonly endpointsSignature?: ManifestSignature;
   /** Per-target outputs when sealing multiple targets (`SealOptions.targets` or array `target`, decision 0170). */
   readonly outputs?: Partial<Record<SealTarget, SealTargetOutput>>;
 }
@@ -6577,6 +6581,8 @@ export interface SealedHandlerOptions {
     | void;
   /** Maximum POST request body size in bytes before returning HTTP 413 (`E-BUDGET`). Default `1_048_576` (1 MiB; decision 0141). */
   readonly maxBodyBytes?: number;
+  /** Maximum buffered upstream response size in bytes for `cacheableGet: true | "buffer"` before aborting with HTTP 413 (`E-BUDGET`). Default `16_777_216` (16 MiB; decision 0208). */
+  readonly maxResponseBytes?: number;
   /** Forward raw upstream ClickHouse error bodies and fetch errors (default `false`, returning sanitized JSON errors; decision 0141). */
   readonly exposeUpstreamErrors?: boolean;
   /** Optional detached signature checked against `endpoints` using `verifyKey` or `publicKey` (§12.4, decisions 0142, 0170). */
@@ -6748,9 +6754,9 @@ export interface SealOptions {
   readonly format?: "row_binary" | "arrow" | "negotiated";
   /** Omit `entry.governance` from `manifest.json` and emit it in `SealOutput.governance` / sibling `governance.json` (decision 0135). */
   readonly stripGovernance?: boolean;
-  /** Optional shared HMAC-SHA256 key to emit a detached `SealOutput.signature` (sibling `manifest.sig`, decision 0142). */
+  /** Optional shared HMAC-SHA256 key to emit detached `SealOutput.signature` (sibling `manifest.sig`) and, when sealing `"endpoints"`, `SealOutput.endpointsSignature` (sibling `endpoints.sig`; decisions 0142, 0208). */
   readonly signKey?: string | Uint8Array;
-  /** Optional key identifier embedded in `SealOutput.signature.keyId` when `signKey` is set (decision 0142). */
+  /** Optional key identifier embedded in `SealOutput.signature.keyId` and `SealOutput.endpointsSignature.keyId` when `signKey` is set (decisions 0142, 0208). */
   readonly signKeyId?: string;
   /** Target database for synthesized rollup tables and materialized views when `target === "mv"` (decision 0143). */
   readonly mvDatabase?: string;

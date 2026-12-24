@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { build } from "esbuild";
 import { encodeArrowStream } from "../src/arrow.ts";
-import { catalog, ChdfError, count, law, param, sql, subquery, t, tableRef } from "../src/index.ts";
+import { ago, catalog, ChdfError, count, law, now, param, sql, subquery, t, tableRef } from "../src/index.ts";
 import { runCli } from "../src/cli.ts";
 import { fromRows } from "../src/io.ts";
 import { pruneHashes, seal, sealedTypesOf } from "../src/seal.ts";
@@ -4551,6 +4551,603 @@ test("L6 [fixture]: (decision 0195, #595) live ClickHouse sealed client does not
     await execHttp(`DROP DATABASE IF EXISTS ${testDb}`).catch(() => undefined);
   }
 });
+
+test("L8, L10, L11 [fixture]: seal() endpointsSignature, createSealedHandler format/query_id param collisions & 0-param JSON format, cacheableGet maxResponseBytes cap, and nowName collision loop (#616)", async () => {
+  // ---- 1. seal() emits endpointsSignature verified by createSealedHandler ----
+  const docs = tableRef("app", "docs", {
+    id: t.UInt32,
+    format: t.String,
+    query_id: t.String,
+    database: t.String,
+    user: t.String,
+    password: t.String,
+    default_format: t.String,
+    _format: t.String,
+    ts: t.DateTime64(3, "UTC"),
+  }).cached("2m");
+
+  const qSimple = docs.select("id");
+  const signedSingle = seal({ qSimple }, { target: "endpoints", signKey: "sec-616", signKeyId: "k-616" });
+  assert.ok(signedSingle.signature);
+  assert.ok(signedSingle.endpointsSignature);
+  assert.ok(signedSingle.endpoints);
+  assert.equal(signedSingle.endpointsSignature.alg, "hmac-sha256");
+  assert.equal(signedSingle.endpointsSignature.keyId, "k-616");
+  assert.notEqual(signedSingle.endpointsSignature.sig, signedSingle.signature.sig, "manifest and endpoints signatures use distinct domain prefixes");
+  assert.equal(verifyManifestSignature(signedSingle.endpoints, signedSingle.endpointsSignature, { key: "sec-616", keyId: "k-616" }), true);
+  assert.equal(verifyManifest(signedSingle.manifest, { signature: signedSingle.signature, verifyKey: "sec-616", keyId: "k-616" }).queries.length, 1);
+
+  // createSealedHandler verifies out.endpoints + out.endpointsSignature directly, and rejects out.signature or wrong key.
+  const verifiedHandler = createSealedHandler(signedSingle.endpoints, {
+    url: "https://ch.invalid",
+    signature: signedSingle.endpointsSignature,
+    verifyKey: "sec-616",
+    keyId: "k-616",
+    fetch: (async () => new Response(new Uint8Array([0]), { status: 200 })) as typeof globalThis.fetch,
+  });
+  assert.equal((await verifiedHandler(new Request(`https://gw.example${signedSingle.endpoints[0]!.route}`))).status, 200);
+  assert.equal(
+    refusal(() =>
+      createSealedHandler(signedSingle.endpoints!, {
+        url: "https://ch.invalid",
+        signature: signedSingle.signature,
+        verifyKey: "sec-616",
+        keyId: "k-616",
+      }),
+    ).code,
+    "E-MANIFEST",
+  );
+  assert.equal(
+    refusal(() =>
+      createSealedHandler(signedSingle.endpoints!, {
+        url: "https://ch.invalid",
+        signature: signedSingle.endpointsSignature,
+        verifyKey: "wrong-key",
+        keyId: "k-616",
+      }),
+    ).code,
+    "E-MANIFEST",
+  );
+
+  // Multi-target seal() hoists endpointsSignature when endpoints is included, and omits it for non-endpoints or unsigned builds.
+  const signedMulti = seal({ qSimple }, { targets: ["handlers", "endpoints"], signKey: "sec-multi", signKeyId: "km1" });
+  assert.ok(signedMulti.endpointsSignature);
+  assert.deepEqual(signedMulti.endpointsSignature, signedMulti.outputs?.endpoints?.endpointsSignature);
+  assert.equal(signedMulti.outputs?.handlers?.endpointsSignature, undefined);
+  assert.equal(verifyManifestSignature(signedMulti.endpoints!, signedMulti.endpointsSignature, { key: "sec-multi", keyId: "km1" }), true);
+  assert.equal(seal({ qSimple }, { target: "handlers", signKey: "sec-multi" }).endpointsSignature, undefined);
+  assert.equal(seal({ qSimple }, { target: "endpoints" }).endpointsSignature, undefined);
+
+  // ---- 2. createSealedHandler format / _format / query_id / transport-param collisions & 0-param POST JSON { format } ----
+  const qByFormat = docs.filter((r) => r.format.eq(param("format"))).select("id");
+  const qByUnderscoreFormat = docs.filter((r) => r._format.eq(param("_format"))).select("id");
+  const qByQueryId = docs.filter((r) => r.query_id.eq(param("query_id"))).select("id");
+  const qOptQueryId = docs.filter((r) => r.query_id.eq(param.optional("query_id"))).select("id");
+  const qTransportNames = docs
+    .filter((r) => [
+      r.database.eq(param("database")),
+      r.user.eq(param("user")),
+      r.password.eq(param("password")),
+      r.default_format.eq(param("default_format")),
+    ])
+    .select("id");
+  const qZero = docs.select("id");
+
+  const collisionSealed = seal(
+    { qByFormat, qByUnderscoreFormat, qByQueryId, qOptQueryId, qTransportNames, qZero },
+    { target: "endpoints" },
+  );
+  const routeOf = (alias: string): string => collisionSealed.endpoints!.find((e) => e.alias === alias)!.route;
+
+  const chReqs: { url: URL; sql: string; params: Record<string, string> }[] = [];
+  const captureChFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const u = new URL(String(input));
+    const params: Record<string, string> = {};
+    for (const [k, v] of u.searchParams.entries()) params[k] = v;
+    let bodySql = "";
+    if (init?.body instanceof FormData) {
+      for (const [k, v] of init.body.entries()) {
+        if (k === "query") bodySql = String(v);
+        else params[k] = String(v);
+      }
+    } else if (typeof init?.body === "string") {
+      bodySql = init.body;
+    }
+    chReqs.push({ url: u, sql: bodySql, params });
+    const isArrow = /\nFORMAT ArrowStream$/i.test(bodySql);
+    return new Response(new Uint8Array([0]), {
+      status: 200,
+      headers: {
+        "x-clickhouse-query-id": params["query_id"] ?? "",
+        "x-clickhouse-format": isArrow ? "ArrowStream" : "RowBinaryWithNamesAndTypes",
+      },
+    });
+  }) as typeof globalThis.fetch;
+
+  const collisionHandler = createSealedHandler(collisionSealed.endpoints!, {
+    url: "https://ch.internal.invalid",
+    fetch: captureChFetch,
+  });
+
+  // 2a. param("format") via GET ?format=pdf, GET ?format=ArrowStream, GET ?format=pdf&_format=ArrowStream, Accept header, form, multipart, flat JSON, envelope JSON.
+  const rFmtGet = await collisionHandler(new Request(`https://gw.example${routeOf("qByFormat")}?format=pdf`));
+  assert.equal(rFmtGet.status, 200);
+  assert.equal(chReqs.at(-1)!.params["param_format"], "pdf");
+  assert.match(chReqs.at(-1)!.sql, /\nFORMAT RowBinaryWithNamesAndTypes$/);
+
+  const rFmtArrowVal = await collisionHandler(new Request(`https://gw.example${routeOf("qByFormat")}?format=ArrowStream`));
+  assert.equal(rFmtArrowVal.status, 200);
+  assert.equal(chReqs.at(-1)!.params["param_format"], "ArrowStream");
+  assert.match(chReqs.at(-1)!.sql, /\nFORMAT RowBinaryWithNamesAndTypes$/);
+
+  const rFmtOverride = await collisionHandler(new Request(`https://gw.example${routeOf("qByFormat")}?format=pdf&_format=ArrowStream`));
+  assert.equal(rFmtOverride.status, 200);
+  assert.equal(chReqs.at(-1)!.params["param_format"], "pdf");
+  assert.match(chReqs.at(-1)!.sql, /\nFORMAT ArrowStream$/);
+
+  const rFmtAccept = await collisionHandler(
+    new Request(`https://gw.example${routeOf("qByFormat")}?format=pdf`, {
+      headers: { accept: "application/vnd.apache.arrow.stream" },
+    }),
+  );
+  assert.equal(rFmtAccept.status, 200);
+  assert.equal(chReqs.at(-1)!.params["param_format"], "pdf");
+  assert.match(chReqs.at(-1)!.sql, /\nFORMAT ArrowStream$/);
+
+  const rFmtForm = await collisionHandler(
+    new Request(`https://gw.example${routeOf("qByFormat")}`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: "format=csv&_format=ArrowStream",
+    }),
+  );
+  assert.equal(rFmtForm.status, 200);
+  assert.equal(chReqs.at(-1)!.params["param_format"], "csv");
+  assert.match(chReqs.at(-1)!.sql, /\nFORMAT ArrowStream$/);
+
+  const rFmtFlatJson = await collisionHandler(
+    new Request(`https://gw.example${routeOf("qByFormat")}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ format: "pdf" }),
+    }),
+  );
+  assert.equal(rFmtFlatJson.status, 200);
+  assert.equal(chReqs.at(-1)!.params["param_format"], "pdf");
+  assert.match(chReqs.at(-1)!.sql, /\nFORMAT RowBinaryWithNamesAndTypes$/);
+
+  const rFmtEnvelope = await collisionHandler(
+    new Request(`https://gw.example${routeOf("qByFormat")}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ params: { format: "pdf" }, format: "ArrowStream" }),
+    }),
+  );
+  assert.equal(rFmtEnvelope.status, 200);
+  assert.equal(chReqs.at(-1)!.params["param_format"], "pdf");
+  assert.match(chReqs.at(-1)!.sql, /\nFORMAT ArrowStream$/);
+
+  // 2b. param("_format") is also collision-free.
+  const rUnderFmt = await collisionHandler(new Request(`https://gw.example${routeOf("qByUnderscoreFormat")}?_format=custom`));
+  assert.equal(rUnderFmt.status, 200);
+  assert.equal(chReqs.at(-1)!.params["param__format"], "custom");
+
+  // 2c. param("query_id") works via friendly ?query_id=..., form, multipart, AND wire ?query_id=client&param_query_id=sql while never forwarding client query_id.
+  const rQidFriendly = await collisionHandler(new Request(`https://gw.example${routeOf("qByQueryId")}?query_id=trace-friendly`));
+  assert.equal(rQidFriendly.status, 200);
+  assert.equal(chReqs.at(-1)!.params["param_query_id"], "trace-friendly");
+  assert.notEqual(chReqs.at(-1)!.params["query_id"], "trace-friendly");
+  assert.match(chReqs.at(-1)!.params["query_id"] ?? "", /^chdf-s-[0-9a-f]{32}$/);
+
+  const rQidForm = await collisionHandler(
+    new Request(`https://gw.example${routeOf("qByQueryId")}`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: "query_id=trace-form",
+    }),
+  );
+  assert.equal(rQidForm.status, 200);
+  assert.equal(chReqs.at(-1)!.params["param_query_id"], "trace-form");
+  assert.notEqual(chReqs.at(-1)!.params["query_id"], "trace-form");
+
+  const rQidWire = await collisionHandler(
+    new Request(`https://gw.example${routeOf("qByQueryId")}?query_id=attacker-wire&param_query_id=trace-wire`),
+  );
+  assert.equal(rQidWire.status, 200);
+  assert.equal(chReqs.at(-1)!.params["param_query_id"], "trace-wire");
+  assert.notEqual(chReqs.at(-1)!.params["query_id"], "attacker-wire");
+
+  // Optional param.optional("query_id") omitted by createSealedClient must stay omitted (not bound from client's wire query_id).
+  const sealedClientForCollision = createSealedClient(collisionSealed.manifest, {
+    url: "https://gw.example",
+    arrow: false,
+    cache: false,
+    fetch: (async (input, init) => collisionHandler(new Request(input, init))) as typeof globalThis.fetch,
+  });
+  await sealedClientForCollision.run("qOptQueryId", {});
+  assert.equal(chReqs.at(-1)!.params["param__chdf_set_query_id"], "0");
+  await sealedClientForCollision.run("qByQueryId", { query_id: "client-sql-qid" });
+  assert.equal(chReqs.at(-1)!.params["param_query_id"], "client-sql-qid");
+  await sealedClientForCollision.run("qByFormat", { format: "parquet" });
+  assert.equal(chReqs.at(-1)!.params["param_format"], "parquet");
+
+  // 2d. User params named database/user/password/default_format are sent strictly as param_* to ClickHouse.
+  const rTransport = await collisionHandler(
+    new Request(`https://gw.example${routeOf("qTransportNames")}?database=analytics&user=alice&password=secret&default_format=CSV`),
+  );
+  assert.equal(rTransport.status, 200);
+  const trParams = chReqs.at(-1)!.params;
+  assert.equal(trParams["param_database"], "analytics");
+  assert.equal(trParams["param_user"], "alice");
+  assert.equal(trParams["param_password"], "secret");
+  assert.equal(trParams["param_default_format"], "CSV");
+  assert.equal(trParams["database"], undefined);
+  assert.equal(trParams["user"], undefined);
+  assert.equal(trParams["password"], undefined);
+  assert.equal(trParams["default_format"], undefined);
+
+  // 2e. 0-param POST JSON { format } selects output format instead of E-PARAM, while bad format -> 400 E-TYPE and extra unknown keys -> 400 E-PARAM.
+  const rZeroArrow = await collisionHandler(
+    new Request(`https://gw.example${routeOf("qZero")}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ format: "ArrowStream" }),
+    }),
+  );
+  assert.equal(rZeroArrow.status, 200);
+  assert.equal(rZeroArrow.headers.get("x-clickhouse-format"), "ArrowStream");
+  assert.match(chReqs.at(-1)!.sql, /\nFORMAT ArrowStream$/);
+
+  const rZeroRbWithQid = await collisionHandler(
+    new Request(`https://gw.example${routeOf("qZero")}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ format: "RowBinaryWithNamesAndTypes", queryId: "client-ignored-0" }),
+    }),
+  );
+  assert.equal(rZeroRbWithQid.status, 200);
+  assert.equal(rZeroRbWithQid.headers.get("x-clickhouse-format"), "RowBinaryWithNamesAndTypes");
+  assert.notEqual(chReqs.at(-1)!.params["query_id"], "client-ignored-0");
+
+  const rZeroBadFmt = await collisionHandler(
+    new Request(`https://gw.example${routeOf("qZero")}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ format: "CSV" }),
+    }),
+  );
+  assert.equal(rZeroBadFmt.status, 400);
+  assert.equal((await rZeroBadFmt.json() as { code: string }).code, "E-TYPE");
+
+  const rZeroExtraKey = await collisionHandler(
+    new Request(`https://gw.example${routeOf("qZero")}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ format: "ArrowStream", evil: 1 }),
+    }),
+  );
+  assert.equal(rZeroExtraKey.status, 400);
+  assert.equal((await rZeroExtraKey.json() as { code: string }).code, "E-PARAM");
+
+  const rZeroQidOnly = await collisionHandler(
+    new Request(`https://gw.example${routeOf("qZero")}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ queryId: "only-qid" }),
+    }),
+  );
+  assert.equal(rZeroQidOnly.status, 400);
+  assert.equal((await rZeroQidOnly.json() as { code: string }).code, "E-PARAM");
+
+  // ---- 3. cacheableGet: true enforces maxResponseBytes incrementally ----
+  for (const badCap of [0, -10, 1.5, Number.POSITIVE_INFINITY, "1024" as never]) {
+    assert.equal(
+      refusal(() =>
+        createSealedHandler(signedSingle.endpoints!, {
+          url: "https://ch.invalid",
+          maxResponseBytes: badCap,
+        }),
+      ).code,
+      "E-TYPE",
+    );
+  }
+
+  let streamPulled = 0;
+  let streamCancelled = false;
+  let killCount = 0;
+  let mode: "exact" | "stream-over" | "cl-over" = "exact";
+  const capErrors: { status?: number; bytes?: number; code?: string }[] = [];
+
+  const cappedHandler = createSealedHandler(signedSingle.endpoints!, {
+    url: "https://ch.internal.invalid",
+    readonlyProfile: true,
+    cacheableGet: true,
+    maxResponseBytes: 1000,
+    onError: (ev) => {
+      capErrors.push({
+        status: ev.status,
+        bytes: ev.bytes,
+        code: ev.error instanceof ChdfError ? ev.error.code : undefined,
+      });
+    },
+    fetch: (async (_input, init) => {
+      const bodyStr = typeof init?.body === "string" ? init.body : "";
+      if (bodyStr.startsWith("KILL QUERY")) {
+        killCount++;
+        return new Response("", { status: 200 });
+      }
+      if (mode === "exact") {
+        return new Response(new Uint8Array(1000), { status: 200 });
+      }
+      if (mode === "cl-over") {
+        const body = new ReadableStream<Uint8Array>(
+          {
+            pull(controller) {
+              streamPulled++;
+              controller.enqueue(new Uint8Array(1500));
+              controller.close();
+            },
+            cancel() {
+              streamCancelled = true;
+            },
+          },
+          { highWaterMark: 0 },
+        );
+        return new Response(body, { status: 200, headers: { "content-length": "1500" } });
+      }
+      const body = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            if (streamPulled >= 20) {
+              controller.close();
+              return;
+            }
+            streamPulled++;
+            controller.enqueue(new Uint8Array(600).fill(streamPulled));
+          },
+          cancel() {
+            streamCancelled = true;
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      return new Response(body, { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+
+  // 3a. Exact maxResponseBytes boundary (1000 <= 1000) succeeds with cacheable max-age.
+  mode = "exact";
+  const rExact = await cappedHandler(new Request(`https://gw.example${signedSingle.endpoints[0]!.route}`, { method: "GET" }));
+  assert.equal(rExact.status, 200);
+  assert.equal(rExact.headers.get("cache-control"), "public, max-age=120");
+  assert.equal((await rExact.arrayBuffer()).byteLength, 1000);
+
+  // 3b. Streaming chunk overflow aborts immediately on chunk 2 (1200 > 1000) without pulling chunks 3..20.
+  mode = "stream-over";
+  streamPulled = 0;
+  streamCancelled = false;
+  killCount = 0;
+  const rStreamOver = await cappedHandler(new Request(`https://gw.example${signedSingle.endpoints[0]!.route}`, { method: "GET" }));
+  assert.equal(rStreamOver.status, 413);
+  assert.equal(rStreamOver.headers.get("cache-control"), "no-store");
+  assert.equal((await rStreamOver.json() as { code: string }).code, "E-BUDGET");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(streamPulled, 2, `must abort on chunk 2 (1200 > 1000), pulled ${streamPulled}`);
+  assert.equal(streamCancelled, true);
+  assert.equal(killCount, 1);
+  assert.equal(capErrors.at(-1)?.status, 413);
+  assert.equal(capErrors.at(-1)?.code, "E-BUDGET");
+  assert.equal(capErrors.at(-1)?.bytes, 1200);
+
+  // 3c. Content-Length pre-check fast-rejects before pulling chunk 1.
+  mode = "cl-over";
+  streamPulled = 0;
+  streamCancelled = false;
+  const rClOver = await cappedHandler(new Request(`https://gw.example${signedSingle.endpoints[0]!.route}`, { method: "GET" }));
+  assert.equal(rClOver.status, 413);
+  assert.equal(rClOver.headers.get("cache-control"), "no-store");
+  assert.equal((await rClOver.json() as { code: string }).code, "E-BUDGET");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(streamPulled, 0, "Content-Length pre-check must cancel before pulling any chunk");
+  assert.equal(streamCancelled, true);
+
+  // 3d. POST (non-buffered streaming) is not capped by cacheableGet maxResponseBytes and streams cleanly.
+  mode = "stream-over";
+  streamPulled = 0;
+  const rPostStream = await cappedHandler(new Request(`https://gw.example${signedSingle.endpoints[0]!.route}`, { method: "POST" }));
+  assert.equal(rPostStream.status, 200);
+  assert.equal(rPostStream.headers.get("cache-control"), "no-store");
+  assert.equal((await rPostStream.arrayBuffer()).byteLength, 12000);
+
+  // 3e. createSealedClient fails fast on 413 (no retry storm against ClickHouse).
+  mode = "cl-over";
+  let clientAttempts = 0;
+  const retryClient = createSealedClient(signedSingle.manifest, {
+    url: "https://gw.example",
+    method: "GET",
+    arrow: false,
+    retry: { maxAttempts: 3, baseDelayMs: 1, maxDelayMs: 5 },
+    fetch: (async (input, init) => {
+      clientAttempts++;
+      return cappedHandler(new Request(input, init));
+    }) as typeof globalThis.fetch,
+  });
+  await assert.rejects(() => retryClient.run("qSimple"), (e: unknown) => e instanceof ChdfError && e.httpStatus === 413);
+  assert.equal(clientAttempts, 1, "HTTP 413 E-BUDGET must not be retried by createSealedClient");
+
+  // ---- 4. seal() nowName deterministic counter loop when now/as_of/chdf_now collide ----
+  const events = tableRef("app", "events", {
+    ts: t.DateTime64(3, "UTC"),
+    a: t.String,
+    b: t.String,
+    c: t.String,
+    d: t.String,
+    e: t.String,
+  });
+
+  const qNoCollision = events.filter((r) => r.ts.ge(ago("1h"))).select("a");
+  const qNowTaken = events.filter((r) => [r.a.eq(param("now")), r.ts.ge(ago("1h"))]).select("a");
+  const qTwoTaken = events.filter((r) => [r.a.eq(param("now")), r.b.eq(param("as_of")), r.ts.ge(ago("1h"))]).select("a");
+  const qThreeTaken = events
+    .filter((r) => [
+      r.a.eq(param("now")),
+      r.b.eq(param("as_of")),
+      r.c.eq(param("chdf_now")),
+      r.ts.ge(ago("1h")),
+      r.ts.le(now()),
+    ])
+    .select("a");
+  const qFiveTaken = events
+    .filter((r) => [
+      r.a.eq(param("now")),
+      r.b.eq(param("as_of")),
+      r.c.eq(param("chdf_now")),
+      r.d.eq(param("chdf_now_1")),
+      r.e.eq(param("chdf_now_2")),
+      r.ts.ge(ago("1h")),
+    ])
+    .select("a");
+
+  const nowSealed = seal(
+    { qNoCollision, qNowTaken, qTwoTaken, qThreeTaken, qFiveTaken },
+    { target: "endpoints" },
+  );
+  const paramNamesOf = (alias: string): string[] =>
+    nowSealed.manifest.queries.find((q) => q.alias === alias)!.parameters.map((p) => p.name);
+
+  assert.deepEqual(paramNamesOf("qNoCollision"), ["now"]);
+  assert.deepEqual(paramNamesOf("qNowTaken"), ["now", "as_of"]);
+  assert.deepEqual(paramNamesOf("qTwoTaken"), ["now", "as_of", "chdf_now"]);
+  assert.deepEqual(paramNamesOf("qThreeTaken"), ["now", "as_of", "chdf_now", "chdf_now_1"]);
+  assert.deepEqual(paramNamesOf("qFiveTaken"), ["now", "as_of", "chdf_now", "chdf_now_1", "chdf_now_2", "chdf_now_3"]);
+
+  const epThree = nowSealed.endpoints!.find((e) => e.alias === "qThreeTaken")!;
+  assert.match(epThree.sql, /\{chdf_now_1:DateTime64\(9, 'UTC'\)\}/);
+  assert.equal(verifyManifest(JSON.parse(JSON.stringify(nowSealed.manifest))).queries.length, 5);
+  const boundThree = bindSealedParams(nowSealed.manifest.queries.find((q) => q.alias === "qThreeTaken")!, {
+    now: "x",
+    as_of: "y",
+    chdf_now: "z",
+    chdf_now_1: "2026-12-24T12:00:00Z",
+  });
+  assert.equal(boundThree.params.length, 4);
+});
+
+test("L8, L11 [fixture]: live ClickHouse end-to-end verification of signed endpoints, format/query_id params, 0-param JSON format, cacheableGet maxResponseBytes, and chdf_now_1 (#616)", async () => {
+  const liveUrl = process.env["CHDF_ENGINE_URL"] ?? "http://127.0.0.1:28123";
+  let reachable = false;
+  try {
+    const ping = await fetch(`${liveUrl}/?query=SELECT+1`);
+    reachable = ping.ok;
+  } catch {
+    reachable = false;
+  }
+  if (!reachable) return;
+
+  const tag = `${process.pid}_${Date.now()}`;
+  const testDb = `chdf_616_${tag}`;
+  const execHttp = async (statement: string): Promise<void> => {
+    const res = await fetch(liveUrl, { method: "POST", body: statement });
+    if (!res.ok) throw new Error(`ClickHouse HTTP ${res.status}: ${await res.text()}`);
+  };
+
+  try {
+    await execHttp(`DROP DATABASE IF EXISTS ${testDb}`);
+    await execHttp(`CREATE DATABASE ${testDb}`);
+    await execHttp(
+      `CREATE TABLE ${testDb}.docs (id UInt32, format String, query_id String, payload String, ts DateTime64(3, 'UTC')) ENGINE = MergeTree ORDER BY id`,
+    );
+    await execHttp(
+      `INSERT INTO ${testDb}.docs VALUES (1, 'pdf', 'qid-alpha', 'small', '2026-12-24 11:30:00.000'), (2, 'csv', 'qid-beta', repeat('x', 5000), '2026-12-24 11:45:00.000')`,
+    );
+
+    const docs = tableRef(testDb, "docs", {
+      id: t.UInt32,
+      format: t.String,
+      query_id: t.String,
+      payload: t.String,
+      ts: t.DateTime64(3, "UTC"),
+    }).cached("2m");
+
+    const sealed = seal(
+      {
+        byFormat: docs.filter((r) => r.format.eq(param("format"))).select("id", "format"),
+        byQueryId: docs.filter((r) => r.query_id.eq(param("query_id"))).select("id", "query_id"),
+        allIds: docs.select("id").sortBy("id"),
+        bigPayload: docs.select("id", "payload").sortBy("id"),
+        recentColliding: docs
+          .filter((r) => [
+            r.format.eq(param("now")),
+            r.query_id.eq(param("as_of")),
+            r.payload.eq(param("chdf_now")),
+            r.ts.ge(ago("1h")),
+          ])
+          .select("id"),
+      },
+      { target: "endpoints", signKey: "live-616-key", signKeyId: "live1" },
+    );
+
+    const handler = createSealedHandler(sealed.endpoints!, {
+      url: liveUrl,
+      signature: sealed.endpointsSignature,
+      verifyKey: "live-616-key",
+      keyId: "live1",
+      cacheableGet: true,
+      maxResponseBytes: 1024,
+    });
+
+    const routeOf = (alias: string): string => sealed.endpoints!.find((e) => e.alias === alias)!.route;
+
+    // 1. Friendly GET ?format=pdf against live ClickHouse via signed endpoints.
+    const rFmt = await handler(new Request(`https://gw.example${routeOf("byFormat")}?format=pdf`));
+    assert.equal(rFmt.status, 200);
+    assert.equal(rFmt.headers.get("cache-control"), "public, max-age=120");
+
+    // 2. Friendly GET ?query_id=qid-alpha against live ClickHouse.
+    const rQid = await handler(new Request(`https://gw.example${routeOf("byQueryId")}?query_id=qid-alpha`));
+    assert.equal(rQid.status, 200);
+    assert.notEqual(rQid.headers.get("x-clickhouse-query-id"), "qid-alpha");
+
+    // 3. 0-param POST JSON { format: "ArrowStream" } returns valid ArrowStream from ClickHouse.
+    const rArrow = await handler(
+      new Request(`https://gw.example${routeOf("allIds")}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ format: "ArrowStream" }),
+      }),
+    );
+    assert.equal(rArrow.status, 200);
+    assert.equal(rArrow.headers.get("x-clickhouse-format"), "ArrowStream");
+    const arrowBytes = new Uint8Array(await rArrow.arrayBuffer());
+    assert.ok(arrowBytes.byteLength > 0);
+
+    // 4. Colliding now/as_of/chdf_now + ago("1h") executes cleanly against ClickHouse with chdf_now_1.
+    const client = createSealedClient(sealed.manifest, {
+      url: "https://gw.example",
+      signature: sealed.signature,
+      verifyKey: "live-616-key",
+      keyId: "live1",
+      fetch: (async (input, init) => handler(new Request(input, init))) as typeof globalThis.fetch,
+    });
+    const recentTbl = await client.run("recentColliding", {
+      now: "pdf",
+      as_of: "qid-alpha",
+      chdf_now: "small",
+      chdf_now_1: "2026-12-24T12:00:00Z",
+    });
+    assert.equal(recentTbl.numRows, 1);
+    assert.equal(recentTbl.col("id").get(0), 1);
+
+    // 5. cacheableGet: true caps oversized ClickHouse payload at maxResponseBytes=1024 with HTTP 413 E-BUDGET.
+    const rTooBig = await handler(new Request(`https://gw.example${routeOf("bigPayload")}`, { method: "GET" }));
+    assert.equal(rTooBig.status, 413);
+    assert.equal(rTooBig.headers.get("cache-control"), "no-store");
+    assert.equal((await rTooBig.json() as { code: string }).code, "E-BUDGET");
+  } finally {
+    await execHttp(`DROP DATABASE IF EXISTS ${testDb}`).catch(() => undefined);
+  }
+});
+
 
 
 

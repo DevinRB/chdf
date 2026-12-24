@@ -27,6 +27,7 @@ TS2322  unknown right tieBreak column is rejected statically
 TS2322  symbol is not a numeric column
 TS2322  unbranded JSON is not a Plan
 TS2339  a plan has no hash to trust
+TS2322  maxResponseBytes must be a number
 TS2769  wrong sealed query alias on typed SealedClient
 TS2769  missing required parameter `side` on typed SealedClient.run
 TS2345  required params cannot be omitted on typed SealedClient.run

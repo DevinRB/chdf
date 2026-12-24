@@ -729,6 +729,7 @@ const asyncOkHex: Promise<boolean> = verifyManifestSignatureAsync(migratedManife
 void asyncOkHex;
 const signedSeal = seal({ bars }, { target: "endpoints", signKey: "secret", signKeyId: "k1" });
 assert<Equal<typeof signedSeal.signature, ManifestSignature | undefined>>();
+assert<Equal<typeof signedSeal.endpointsSignature, ManifestSignature | undefined>>();
 assert<Equal<"E-MANIFEST" extends ErrorCode ? true : false, true>>();
 const mvOpts: MvSynthesisOptions = { database: "rollups", partitionBy: "toYYYYMM(ts)", orderBy: ["symbol", "ts"], onCluster: "prod" };
 const mvOut: MvSynthesisResult = synthesizeMv(bars, mvOpts);
@@ -736,6 +737,7 @@ const mvSeal = seal({ bars }, { target: "mv", mvDatabase: "rollups", signKey: "s
 assert<Equal<typeof mvSeal.artifacts, Readonly<Record<string, string>> | undefined>>();
 const multiSeal = seal({ bars }, { targets: ["endpoints", "mv"], mvDatabase: "rollups" });
 const mvFromMulti: SealTargetOutput | undefined = multiSeal.outputs?.mv;
+assert<Equal<typeof multiSeal.outputs extends Partial<Record<import("./contracts").SealTarget, infer O>> | undefined ? (O extends SealTargetOutput ? O["endpointsSignature"] : never) : never, ManifestSignature | undefined>>();
 const generatedDts: string = sealedTypesOf(migratedManifest, "DemoSealed", "@chdf/chdf", { docs: true });
 const corsHandler = createSealedHandler(
   [{ hash: "9f2c41d07a", alias: "bars", route: "/q/bars", format: "RowBinaryWithNamesAndTypes", sql: "SELECT 1", parameters: [], settings: [], schemaVersion: "0.5" }] satisfies readonly LegacyEndpointSpec[],
@@ -743,6 +745,7 @@ const corsHandler = createSealedHandler(
     url: "https://ch.invalid",
     cors: { origin: ["https://app.example.com"], credentials: true, exposeHeaders: ["x-req-id"] },
     cacheableGet: "buffer",
+    maxResponseBytes: 8 * 1024 * 1024,
     publicKey: new Uint8Array(32),
     signature: hmacSig,
   },
@@ -784,11 +787,14 @@ const typedScalarCol = typedClient.scalar("bySymbol", { side: "sell" }, { column
 assert<Equal<typeof typedScalarCol, Promise<string | null>>>();
 const typedScalarNullable = typedClient.scalar("bySymbol", { side: "sell" }, { column: "qty" });
 assert<Equal<typeof typedScalarNullable, Promise<bigint | null>>>();
-const typedHandlerUnifiedTimeouts = createSealedHandler(mvSeal.endpoints ?? [], {
+const typedHandlerUnifiedTimeouts = createSealedHandler(signedSeal.endpoints ?? [], {
   url: "https://ch.internal.invalid",
   timeout: "10s",
   headerTimeout: "3s",
   idleTimeout: "15s",
+  maxResponseBytes: 4_194_304,
+  signature: signedSeal.endpointsSignature,
+  verifyKey: "secret",
 });
 assert<Equal<typeof mvSeal.endpoints, readonly import("./contracts").EndpointSpec[] | undefined>>();
 const typedStream = typedClient.stream("totals");
@@ -797,6 +803,9 @@ const typedOpts = typedClient.options("bySymbol", "side", { search: "b" });
 assert<Equal<typeof typedOpts, Promise<Table<{ readonly value: ColType<TStr, false> }>>>>();
 const typedOptsNoParams = typedClient.options("bySymbol", "side");
 void [payloadStr, syncVerified, verifiedWithSig, sealedClientFromLegacy, asyncSig, asyncOk, mvOut, mvSeal, mvFromMulti, generatedDts, corsHandler, typedRun, typedOne, typedMaybeOne, typedScalarSingle, typedScalarCol, typedScalarNullable, typedHandlerUnifiedTimeouts, typedStream, typedOpts, typedOptsNoParams];
+
+// @ts-expect-error maxResponseBytes must be a number
+createSealedHandler([], { url: "https://ch.internal.invalid", maxResponseBytes: "16mb" });
 
 // @ts-expect-error wrong sealed query alias on typed SealedClient
 typedClient.run("missingAlias", {});

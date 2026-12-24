@@ -1072,5 +1072,123 @@ test("decision 0185 (#579) [fixture]: CLI auto-discovers ./catalog.json, honors 
   }
 });
 
+test("L8, L10, L11 [fixture]: chdf seal writes endpoints.sig for --sign-key-env and --sign-ed25519-env across single-target and multi-target builds (#616)", async () => {
+  const { createSealedHandler, verifyManifestSignature, verifyManifestSignatureAsync } = await import("../src/sealed.ts");
+  const work = mkdtempSync(join(tmpdir(), "chdf-cli-616-"));
+  const prevHmac = process.env["CHDF_TEST_616_HMAC"];
+  const prevEd = process.env["CHDF_TEST_616_ED"];
+  try {
+    const indexUrl = new URL("../src/index.ts", import.meta.url).href;
+    const qFile = join(work, "queries.ts");
+    writeFileSync(
+      qFile,
+      [
+        `import { tableRef, t, param, count } from ${JSON.stringify(indexUrl)};`,
+        `const docs = tableRef("app", "docs", { id: t.UInt32, format: t.String });`,
+        `export const byFormat = docs.filter((r) => r.format.eq(param("format"))).select("id", "format");`,
+        `export const totals = docs.groupBy("format").agg(() => ({ n: count() }));`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    process.env["CHDF_TEST_616_HMAC"] = "cli-616-hmac-secret";
+    const kp = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+    const pkcs8 = Buffer.from(await crypto.subtle.exportKey("pkcs8", kp.privateKey));
+    process.env["CHDF_TEST_616_ED"] = `-----BEGIN PRIVATE KEY-----\n${pkcs8.toString("base64").match(/.{1,64}/g)!.join("\n")}\n-----END PRIVATE KEY-----`;
+
+    // 1. Single-target --target endpoints --sign-key-env writes both manifest.sig and endpoints.sig, and endpoints.sig verifies in createSealedHandler.
+    const hmacSingleDir = join(work, "hmac-single");
+    const io1 = captureIo();
+    assert.equal(
+      await runCli(
+        ["seal", qFile, "--target", "endpoints", "--out", hmacSingleDir, "--sign-key-env", "CHDF_TEST_616_HMAC", "--sign-key-id", "hk1", "--json"],
+        io1.io,
+      ),
+      0,
+      io1.err.join("\n"),
+    );
+    const json1 = JSON.parse(io1.out.join("\n")) as { files: string[] };
+    assert.ok(json1.files.some((p) => p.endsWith("endpoints.sig")));
+    const epJson1 = readFileSync(join(hmacSingleDir, "endpoints.json"), "utf8");
+    const epSig1 = readFileSync(join(hmacSingleDir, "endpoints.sig"), "utf8");
+    const manSig1 = readFileSync(join(hmacSingleDir, "manifest.sig"), "utf8");
+    assert.notEqual(epSig1, manSig1, "endpoints.sig signs chdf-endpoints-v1, distinct from manifest.sig");
+    assert.equal(verifyManifestSignature(JSON.parse(epJson1), epSig1, { key: "cli-616-hmac-secret", keyId: "hk1" }), true);
+    const h1 = createSealedHandler(epJson1, {
+      url: "https://ch.invalid",
+      signature: epSig1,
+      verifyKey: "cli-616-hmac-secret",
+      keyId: "hk1",
+      fetch: (async () => new Response(new Uint8Array([0]), { status: 200 })) as typeof globalThis.fetch,
+    });
+    const epRoute1 = (JSON.parse(epJson1) as { alias: string; route: string }[]).find((e) => e.alias === "byFormat")!.route;
+    assert.equal((await h1(new Request(`https://gw.example${epRoute1}?format=pdf`))).status, 200);
+
+    // 2. Multi-target --target handlers,endpoints --sign-key-env writes endpoints.sig even when endpoints is not first target.
+    const hmacMultiDir = join(work, "hmac-multi");
+    const io2 = captureIo();
+    assert.equal(
+      await runCli(
+        ["seal", qFile, "--target", "handlers,endpoints", "--out", hmacMultiDir, "--sign-key-env", "CHDF_TEST_616_HMAC", "--sign-key-id", "hk2"],
+        io2.io,
+      ),
+      0,
+      io2.err.join("\n"),
+    );
+    assert.ok(existsSync(join(hmacMultiDir, "endpoints.sig")));
+    const epJson2 = readFileSync(join(hmacMultiDir, "endpoints.json"), "utf8");
+    const epSig2 = readFileSync(join(hmacMultiDir, "endpoints.sig"), "utf8");
+    assert.equal(verifyManifestSignature(JSON.parse(epJson2), epSig2, { key: "cli-616-hmac-secret", keyId: "hk2" }), true);
+
+    // 3. Multi-target --target handlers,endpoints --sign-ed25519-env writes Ed25519 endpoints.sig verified by createSealedHandler.
+    const edMultiDir = join(work, "ed-multi");
+    const io3 = captureIo();
+    assert.equal(
+      await runCli(
+        ["seal", qFile, "--target", "handlers,endpoints", "--out", edMultiDir, "--sign-ed25519-env", "CHDF_TEST_616_ED", "--sign-key-id", "edk1"],
+        io3.io,
+      ),
+      0,
+      io3.err.join("\n"),
+    );
+    assert.ok(existsSync(join(edMultiDir, "endpoints.sig")));
+    const epJson3 = readFileSync(join(edMultiDir, "endpoints.json"), "utf8");
+    const epSig3 = readFileSync(join(edMultiDir, "endpoints.sig"), "utf8");
+    const parsedEpSig3 = JSON.parse(epSig3) as { alg: string; keyId: string };
+    assert.equal(parsedEpSig3.alg, "ed25519");
+    assert.equal(parsedEpSig3.keyId, "edk1");
+    assert.equal(await verifyManifestSignatureAsync(JSON.parse(epJson3), epSig3, { publicKey: kp.publicKey, keyId: "edk1" }), true);
+    const hEd = createSealedHandler(epJson3, {
+      url: "https://ch.invalid",
+      signature: epSig3,
+      publicKey: kp.publicKey,
+      keyId: "edk1",
+      fetch: (async () => new Response(new Uint8Array([0]), { status: 200 })) as typeof globalThis.fetch,
+    });
+    assert.equal((await hEd(new Request(`https://gw.example${epRoute1}?format=pdf`))).status, 200);
+
+    // 4. Non-endpoints target (--target handlers) must NOT write endpoints.sig.
+    const handlersOnlyDir = join(work, "handlers-only");
+    const io4 = captureIo();
+    assert.equal(
+      await runCli(
+        ["seal", qFile, "--target", "handlers", "--out", handlersOnlyDir, "--sign-key-env", "CHDF_TEST_616_HMAC"],
+        io4.io,
+      ),
+      0,
+      io4.err.join("\n"),
+    );
+    assert.ok(existsSync(join(handlersOnlyDir, "manifest.sig")));
+    assert.equal(existsSync(join(handlersOnlyDir, "endpoints.sig")), false);
+  } finally {
+    if (prevHmac === undefined) delete process.env["CHDF_TEST_616_HMAC"];
+    else process.env["CHDF_TEST_616_HMAC"] = prevHmac;
+    if (prevEd === undefined) delete process.env["CHDF_TEST_616_ED"];
+    else process.env["CHDF_TEST_616_ED"] = prevEd;
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+
 
 
