@@ -3414,3 +3414,117 @@ test("L2, L5, L10 [fixture]: (decision 0192, #578) SemanticModel.toJsonSchema() 
   assert.ok(Object.isFrozen(a.row));
 });
 
+// ---- 13. Issue #599 (decision 0198): rollup() A-ROLLUP-DROPPED advisory & error wording ----
+
+test("L12 [fixture]: (decision 0198, #599) rollup() emits A-ROLLUP-DROPPED for omitted unroled numeric columns, preserves it across chains and collect(), suppresses it for explicit columns, and excludes non-measure roles", async () => {
+  const dbName = "m599_rollup";
+  eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  eng.exec(`CREATE DATABASE ${dbName}`);
+  eng.exec(`CREATE TABLE ${dbName}.orders (region String, day Date, qty UInt32, amount Float64) ENGINE = Memory`);
+  eng.exec(`INSERT INTO ${dbName}.orders VALUES ('US', '2026-01-01', 2, 20), ('US', '2026-01-02', 3, 35), ('EU', '2026-01-01', 5, 50)`);
+
+  try {
+    const orders = tableRef(dbName, "orders", {
+      region: t.String,
+      day: t.Date,
+      qty: t.UInt32,
+      amount: t.Float64,
+    }).withRoles({ measures: [["qty", { kind: "additive" }]] });
+
+    const byDay = summarize(orders, {
+      by: ["region", "day"],
+      measures: { orders: expr`count()`, units: expr`sum(qty)`, revenue: expr`sum(amount)` },
+    });
+
+    // Exact #599 repro: orders (count) and revenue (sum of unannotated amount) have no role; units is additive.
+    const rolled = rollup(byDay, { by: ["region"] });
+    const adv = rolled.advise();
+    const dropped = adv.filter((a) => a.code === "A-ROLLUP-DROPPED");
+    assert.equal(dropped.length, 1);
+    assert.match(dropped[0]!.message, /"orders"/);
+    assert.match(dropped[0]!.message, /"revenue"/);
+    assert.doesNotMatch(dropped[0]!.message, /"region"/);
+    assert.doesNotMatch(dropped[0]!.message, /"day"/);
+    assert.doesNotMatch(dropped[0]!.message, /"units"/);
+    assert.ok(dropped[0]!.suggestion && dropped[0]!.suggestion.length > 0);
+
+    // Chained verbs preserve the advisory (emitted once).
+    const chainedAdv = rolled.sortBy("region").advise().filter((a) => a.code === "A-ROLLUP-DROPPED");
+    assert.equal(chainedAdv.length, 1);
+    assert.equal(chainedAdv[0]!.message, dropped[0]!.message);
+
+    // Explicit columns: does not emit A-ROLLUP-DROPPED.
+    const explicitAdv = rollup(byDay, { by: ["region"], columns: ["units"] })
+      .advise()
+      .filter((a) => a.code === "A-ROLLUP-DROPPED");
+    assert.deepEqual(explicitAdv, []);
+
+    // Live collect() surfaces A-ROLLUP-DROPPED in meta.advice.
+    const conn = await connect({ url: "http://embedded.invalid", transport: eng.transport() });
+    try {
+      const table = await conn.attach(rolled).collect();
+      assert.equal(table.numRows, 2);
+      const metaDropped = table.meta.advice.filter((a) => a.code === "A-ROLLUP-DROPPED");
+      assert.equal(metaDropped.length, 1);
+      assert.match(metaDropped[0]!.message, /"orders"/);
+      assert.match(metaDropped[0]!.message, /"revenue"/);
+    } finally {
+      await conn.disconnect();
+    }
+
+    // Numeric columns carrying non-measure roles (entityKeys, tieBreakSeq, dimensions, identifiers, knownAt, recordedAt) are excluded.
+    const rich = tableRef(dbName, "rich", {
+      region: t.String,
+      ts: t.DateTime64(3, "UTC"),
+      seq: t.UInt64,
+      acct_id: t.UInt32,
+      bucket_code: t.UInt16,
+      ext_id: t.UInt64,
+      disabled_dim: t.UInt16,
+      qty: t.UInt32,
+      free_num: t.Float64,
+      note: t.String,
+    }).withRoles({
+      eventTime: "ts",
+      tieBreakSeq: "seq",
+      entityKeys: ["acct_id"],
+      dimensions: [
+        ["bucket_code", { values: ["1", "2"] }],
+        ["disabled_dim", { enabled: false }],
+      ],
+      identifiers: [["ext_id", { scheme: "INTERNAL" }]],
+      measures: [["qty", { kind: "additive" }]],
+    });
+    const richAdv = rollup(rich, { by: ["region"] }).advise().filter((a) => a.code === "A-ROLLUP-DROPPED");
+    assert.equal(richAdv.length, 1);
+    assert.match(richAdv[0]!.message, /"free_num"/);
+    assert.match(richAdv[0]!.message, /"disabled_dim"/);
+    for (const excluded of ["region", "ts", "seq", "acct_id", "bucket_code", "ext_id", "qty", "note"]) {
+      assert.doesNotMatch(richAdv[0]!.message, new RegExp(`"${excluded}"`));
+    }
+
+    // No-roles error names the columns lacking a role and does NOT send the user back to summarize().
+    const noRoleSummary = summarize(
+      tableRef(dbName, "orders", { region: t.String, day: t.Date, qty: t.UInt32, amount: t.Float64 }),
+      {
+        by: ["region", "day"],
+        measures: { orders: expr`count()`, revenue: expr`sum(amount)` },
+      },
+    );
+    let caught: ChdfError | undefined;
+    try {
+      rollup(noRoleSummary, { by: ["region"] });
+    } catch (err) {
+      caught = err as ChdfError;
+    }
+    assert.ok(caught instanceof ChdfError);
+    assert.equal(caught.code, "E-ROLE");
+    assert.match(caught.message, /"orders"/);
+    assert.match(caught.message, /"revenue"/);
+    assert.doesNotMatch(caught.message, /summarize\(\)/);
+    assert.doesNotMatch(caught.suggestion ?? "", /summarize\(\)/);
+  } finally {
+    eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+

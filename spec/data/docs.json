@@ -1269,12 +1269,12 @@
       "example": "createModel(conn, { default: { uk_price_paid: { measures: { sales: count() } } } })"
     },
     "summarize": {
-      "summary": "Query a semantic table or frame (directly or as a typed pipeable pack function) by named dimensions and measures with static measure/dimension return types, `having`, keyset `cursor`, `totals`, and period `compare`, automatically stamping measure additivity roles. When `orderBy` is omitted, sorts ascending (`NULLS LAST`) by its `by` columns (and time bucket when `every` is set).",
+      "summary": "Query a semantic table or frame (directly or as a typed pipeable pack function) by named dimensions and measures with static measure/dimension return types, `having`, keyset `cursor`, `totals`, and period `compare`. Stamps a measure role only when the source column or model measure declares one (plain `count()` gets none). When `orderBy` is omitted, sorts ascending (`NULLS LAST`) by its `by` columns (and time bucket when `every` is set).",
       "signature": "summarize(tableOrFrame, { by?, where?, having?, measures, orderBy?, limit?, cursor?, totals?, compare? })",
       "example": "housing.db.default.uk_price_paid.summarize({ by: [\"saleYear\"], measures: [\"sales\", \"avgPrice\"] })"
     },
     "rollup": {
-      "summary": "Re-aggregate a summarized frame or semantic table (directly or as a typed pipeable pack function) safely by measure additivity roles (summing `additive`, recomputing `ratio` as Σnum / Σden, keeping `snapshot` via `last()`, and refusing `nonAdditive`).",
+      "summary": "Re-aggregate a summarized frame or semantic table (directly or as a typed pipeable pack function) safely by measure additivity roles (summing `additive`, recomputing `ratio` as Σnum / Σden, keeping `snapshot` via `last()`, and refusing `nonAdditive`). Carries up only columns with a measure role and advises (`A-ROLLUP-DROPPED`) on omitted numeric columns (note `summarize()` stamps a role only when the source column or model measure declares one; plain `count()` gets none).",
       "signature": "rollup(frameOrTable, { by?, columns?, orderBy?, limit? })",
       "example": "rollup(byYearAndType, { by: [\"type\"] })"
     },
