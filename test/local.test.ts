@@ -4811,9 +4811,16 @@ test("L2 [fixture]: LocalFrame.c and .col() match Frame.c/.col() with frozen nul
   assert.equal(lf.col("__proto__"), lf.c["__proto__"]);
   assert.equal(lf.filter(lf.col("http.route").eq("/health"), lf.c.filter.gt(1)).scalar("2024", { strict: true }), 9);
 
-  // Missing column throws E-NAME with nearest suggestion on both .col() and .c.
+  // L2 (#614): .c is a plain frozen null-prototype object (no throwing Proxy), so missing properties are undefined,
+  // while .col() and verb callbacks throw E-NAME with nearest suggestion (matching Frame.c/.col(), decision 0110).
+  const { types: nodeTypes } = await import("node:util");
+  assert.equal(nodeTypes.isProxy(lf.c), false, "LocalFrame.c must not be a Proxy (L2)");
+  assert.equal((lf.c as unknown as Record<string, unknown>)["http.rout"], undefined);
+  assert.equal((lf.c as unknown as Record<string, unknown>)["toString"], undefined);
+  assert.equal((lf.c as unknown as Record<string, unknown>)["valueOf"], undefined);
+  assert.equal("http.rout" in lf.c, false);
   assert.equal(codeOf(() => lf.col("http.rout" as never)), "E-NAME");
-  assert.equal(codeOf(() => (lf.c as unknown as Record<string, unknown>)["http.rout"]), "E-NAME");
+  assert.equal(codeOf(() => lf.filter((r: any) => r["http.rout"].eq("/health"))), "E-NAME");
 
   // Schema-preserving verbs reuse the exact same .c object; schema-changing verbs reuse unchanged Ex instances.
   const rightTbl = fromRows([{ c: "col_c" }], { columns: { c: t.String } });
@@ -6074,3 +6081,431 @@ test("§8.3 [fixture]: (decision 0200, #601) LocalFrame failed runtime checks ne
   assert.match(unproved.suggestion, /\{\s*check:\s*true\s*\}/);
   assert.match(unproved.suggestion, /\{\s*assume:\s*true\s*\}/);
 });
+
+test("S4, L9 [fixture]: (#614) LocalFrame compound aggregates preserve exact server-matching nullability across agg, groupBy, withTotals, pivot, and resample", async () => {
+  const tblName = `chdf_local_614_agg_${Date.now().toString(36)}`;
+  db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  db.exec(`
+    CREATE TABLE default.${tblName} (
+      grp String,
+      cat String,
+      ts DateTime64(3, 'UTC'),
+      x Int32,
+      nx Nullable(Int32),
+      y Float64,
+      tup Tuple(Int32, String),
+      arr Array(Int32),
+      mp Map(String, Int32)
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.${tblName} VALUES
+      ('a', 'k1', '2026-01-01 00:00:00.000', 10, 5,    2.5, (1, 'one'), [1, 2], map('k', 1)),
+      ('a', 'k2', '2026-01-01 01:00:00.000', 20, NULL, 4.5, (2, 'two'), [3],    map('k', 2)),
+      ('b', 'k1', '2026-01-01 00:00:00.000', 30, 15,   6.0, (3, 'tri'), [4, 5], map('k', 3))
+  `);
+  const ch = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: ["default"] });
+  try {
+    const ref = tableRef("default", tblName, {
+      grp: t.String,
+      cat: t.String,
+      ts: t.DateTime64(3, "UTC"),
+      x: t.Int32,
+      nx: t.Nullable(t.Int32),
+      y: t.Float64,
+      tup: t.Tuple(t.Int32, t.String),
+      arr: t.Array(t.Int32),
+      mp: t.Map(t.String, t.Int32),
+    });
+    const remote = ch.attach(ref);
+    const fetched = await remote.collect();
+    const local = toLocal(fetched);
+
+    const buildMeasures = (r: typeof remote.c) => ({
+      c: count(),
+      c2: count().mul(2),
+      c_if2: count().where(r.x.gt(10)).mul(2),
+      s1: r.x.sum().add(1),
+      ns1: r.nx.sum().add(1),
+      son1: r.x.sumOrNull().add(1),
+      m2: r.x.mean().mul(2),
+      mf: r.x.mean().fillNull(0),
+      mn_mx: r.x.min().add(r.x.max()),
+      div: r.x.sum().div(count()),
+      div_n: r.x.mean().div(count()),
+      divz: r.x.sum().divOrZero(count()),
+      divn: r.x.sum().divOrNull(count()),
+      fdiv: count().floordiv(2),
+      mod: count().mod(2),
+      cmp: count().gt(0),
+      cmp_null: r.x.mean().gt(0),
+      w_nn: when([[count().gt(0), r.x.sum()]], 0),
+      w_n: when([[count().gt(0), r.x.sum()]]),
+      w_n2: when([[count().gt(0), r.x.mean()]], 0),
+      co_nn: coalesce(r.x.mean(), 0),
+      gr_nn: greatest(r.x.sum(), 0),
+      cast_nn: count().cast(t.Int64),
+      tup_when: when([[count().gt(0), r.tup.any()]], r.tup.anyLast()),
+      arr_when: when([[count().gt(0), r.x.groupArray()]], r.x.groupUniqArray()),
+      mp_when: when([[count().gt(0), r.mp.any()]], r.mp.anyLast()),
+      f_c2: expr`count() * 2`,
+      f_m2: expr`mean(x) * 2`,
+      f_cmp: expr`count() > 0`,
+      f_cmp_n: expr`mean(x) > 0`,
+    });
+
+    // 1. Whole-frame agg() parity on non-empty and empty inputs (types + values).
+    const rAgg = await remote.agg(buildMeasures).collect();
+    const lAgg = local.agg(buildMeasures).collect();
+    assert.equal(rAgg.meta.schemaDrift, undefined);
+    assert.deepEqual(
+      lAgg.columns.map((c) => [c.name, c.typeText]),
+      rAgg.columns.map((c) => [c.name, c.typeText]),
+      "ungrouped agg() column types must match ClickHouse",
+    );
+    assert.deepEqual(canonicalRows(lAgg), canonicalRows(rAgg));
+
+    const rEmpty = await remote.filter((r) => r.x.gt(999)).agg(buildMeasures).collect();
+    const lEmpty = local.filter((r) => r.x.gt(999)).agg(buildMeasures).collect();
+    assert.deepEqual(
+      lEmpty.columns.map((c) => [c.name, c.typeText]),
+      rEmpty.columns.map((c) => [c.name, c.typeText]),
+      "empty agg() column types must match ClickHouse",
+    );
+
+    // 2. groupBy().agg(), withTotals(), pivot(), and resample().agg() (none & linear fill).
+    const rGrp = await remote.groupBy("grp").agg(buildMeasures).sortBy("grp").collect();
+    const lGrp = local.groupBy("grp").agg(buildMeasures).sortBy("grp").collect();
+    assert.deepEqual(
+      lGrp.columns.map((c) => [c.name, c.typeText]),
+      rGrp.columns.map((c) => [c.name, c.typeText]),
+      "groupBy().agg() column types must match ClickHouse",
+    );
+
+    const rTot = await remote.groupBy("grp").withTotals().agg((r) => ({ c2: count().mul(2), m2: r.x.mean().mul(2) })).collect();
+    const lTot = local.groupBy("grp").withTotals().agg((r) => ({ c2: count().mul(2), m2: r.x.mean().mul(2) })).collect();
+    assert.deepEqual(
+      lTot.columns.map((c) => [c.name, c.typeText]),
+      rTot.columns.map((c) => [c.name, c.typeText]),
+      "withTotals() compound aggregate types must match ClickHouse",
+    );
+
+    const lPiv = local.pivot({ by: "grp", on: "cat", values: ["k1", "k2"], agg: () => count().mul(2), total: true }).collect();
+    assert.deepEqual(
+      lPiv.columns.map((c) => [c.name, c.typeText]),
+      [["grp", "String"], ["k1", "UInt64"], ["k2", "UInt64"], ["total", "UInt64"]],
+    );
+
+    const rRes = await remote.resample("1h", { on: "ts", by: "grp" }).agg((r) => ({ c2: count().mul(2), m2: r.x.mean().mul(2) })).sortBy("grp", "ts").collect();
+    const lRes = local.resample("1h", { on: "ts", by: "grp" }).agg((r) => ({ c2: count().mul(2), m2: r.x.mean().mul(2) })).sortBy("grp", "ts").collect();
+    assert.deepEqual(
+      lRes.columns.map((c) => [c.name, c.typeText]),
+      rRes.columns.map((c) => [c.name, c.typeText]),
+      "resample().agg() compound aggregate types must match ClickHouse",
+    );
+
+    const rResLin = await remote.resample("1h", { on: "ts", by: "grp", fill: "linear" }).agg((r) => ({ c2: count().mul(2), m2: r.x.mean().mul(2) })).sortBy("grp", "ts").collect();
+    const lResLin = local.resample("1h", { on: "ts", by: "grp", fill: "linear" }).agg((r) => ({ c2: count().mul(2), m2: r.x.mean().mul(2) })).sortBy("grp", "ts").collect();
+    assert.deepEqual(
+      lResLin.columns.map((c) => [c.name, c.typeText]),
+      rResLin.columns.map((c) => [c.name, c.typeText]),
+      "resample(fill: 'linear').agg() compound aggregate types must match ClickHouse",
+    );
+
+    // 3. expect(law.notNull("c2")) is statically proved on non-nullable compound aggregate count().mul(2).
+    const proved = local.agg(() => ({ c2: count().mul(2) })).expect(law.notNull("c2"));
+    assert.equal(proved.ledger().laws[0]?.verdict, "proved");
+    assert.equal(proved.scalar("c2", { strict: true }), 6n);
+
+    // 4. Composite Tuple / JSON non-nullable compound aggregates are never wrapped in Nullable(...).
+    const compTbl = fromRows(
+      [{ grp: "a", tup: [1, "hi"], j: "{\"k\":1}" }],
+      { columns: { grp: t.String, tup: t.Tuple(t.Int32, t.String), j: t.JSON } },
+    );
+    const compOut = toLocal(compTbl)
+      .agg((r) => ({
+        tup_nn: r.tup.any().as(t.Tuple(t.Int32, t.String)),
+        j_nn: r.j.any().as(t.JSON),
+      }))
+      .collect();
+    assert.deepEqual(
+      compOut.columns.map((c) => [c.name, c.typeText]),
+      [["tup_nn", "Tuple(Int32, String)"], ["j_nn", "JSON"]],
+    );
+  } finally {
+    await ch.disconnect();
+    db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  }
+});
+
+test("L6, S11 [fixture]: (#614) LocalFrame tracks meta.approximate across verbs/sources and marks sample() meta.complete false", async () => {
+  const src = fromRows(
+    Array.from({ length: 40 }, (_, i) => ({
+      id: i + 1,
+      grp: i % 2 === 0 ? "a" : "b",
+      cat: i % 3 === 0 ? "x" : "y",
+      ts: new Date(Date.UTC(2026, 0, 1, i % 4, 0, 0)),
+      val: (i + 1) * 2.5,
+    })),
+    { columns: { id: t.UInt32, grp: t.String, cat: t.String, ts: t.DateTime64(3, "UTC"), val: t.Float64 } },
+  );
+  const lf = toLocal(src);
+
+  // 1. Approximate reductions populate meta.approximate (and exact reductions do not).
+  const aggTbl = lf
+    .groupBy("grp")
+    .agg((r) => ({
+      exact_u: r.id.nunique(),
+      approx_u: r.id.nunique({ approx: true }),
+      approx_q: r.val.quantile(0.5, { approx: true }),
+      approx_m: r.val.median({ approx: true }),
+      approx_qs: r.val.quantiles([0.25, 0.75], { approx: true }),
+      exact_sum: r.val.sum(),
+    }))
+    .collect();
+  assert.deepEqual(aggTbl.meta.approximate, ["approx_u", "approx_q", "approx_m", "approx_qs"]);
+  assert.equal(aggTbl.meta.complete, true);
+
+  // 2. toLocal() inherits table.meta.approximate and propagates through assign, rename, select, drop, explode, unpivot, describe.
+  const inherited = toLocal(aggTbl);
+  assert.deepEqual(inherited.collect().meta.approximate, ["approx_u", "approx_q", "approx_m", "approx_qs"]);
+  assert.deepEqual(inherited.describe().meta.approximate, ["approx_u", "approx_q", "approx_m", "approx_qs"]);
+  assert.deepEqual(inherited.describe().approximate, []);
+
+  const derived = inherited
+    .assign((r) => ({
+      derived_u: r.approx_u.mul(2),
+      clean_sum: r.exact_sum.add(1),
+      approx_m: lit(0, t.Float64), // overwriting an approximate column with an exact expression clears its flag
+    }))
+    .rename({ approx_q: "q50" })
+    .drop("approx_u")
+    .explode("approx_qs", { as: "q_elem" })
+    .collect();
+  assert.deepEqual(derived.meta.approximate, ["q50", "approx_qs", "derived_u", "q_elem"]);
+
+  const unpiv = inherited
+    .select("grp", "approx_q", "exact_sum")
+    .unpivot({ columns: ["approx_q", "exact_sum"], nameAs: "metric", valueAs: "v" })
+    .collect();
+  assert.deepEqual(unpiv.meta.approximate, ["v"]);
+
+  // 3. Windowed approximate reductions, resample, pivot, withTotals, join (with suffix), and union preserve meta.approximate.
+  const winApprox = lf.assign((r) => ({ wu: r.id.nunique({ approx: true }).over({ by: r.grp }) })).collect();
+  assert.deepEqual(winApprox.meta.approximate, ["wu"]);
+
+  const resApprox = lf.resample("1h", { on: "ts", by: "grp" }).agg((r) => ({ q: r.val.median({ approx: true }), n: count() })).collect();
+  assert.deepEqual(resApprox.meta.approximate, ["q"]);
+
+  const pivApprox = lf.pivot({ by: "grp", on: "cat", values: ["x", "y"], agg: (r) => r.id.nunique({ approx: true }), total: true }).collect();
+  assert.deepEqual(pivApprox.meta.approximate, ["x", "y", "total"]);
+
+  const totApprox = lf.groupBy("grp").withTotals().agg((r) => ({ u: r.id.nunique({ approx: true }), c: count() })).collect();
+  assert.deepEqual(totApprox.meta.approximate, ["u"]);
+
+  const leftExact = toLocal(fromRows([{ grp: "a", score: 1.0 as number | null }], { columns: { grp: t.String, score: t.Nullable(t.Float64) } }));
+  const rightApprox = lf.groupBy("grp").agg((r) => ({ score: r.val.median({ approx: true }) }));
+  const joinedApprox = leftExact.join(rightApprox, { on: "grp", suffix: "_r" }).collect();
+  assert.deepEqual(joinedApprox.meta.approximate, ["score_r"]);
+
+  const unionApprox = leftExact.union(rightApprox.select("grp", "score")).collect();
+  assert.deepEqual(unionApprox.meta.approximate, ["score"]);
+
+  const unionByNameApprox = toLocal(fromRows([{ grp: "a", score: 1.0 }], { columns: { grp: t.String, score: t.Float64 } }))
+    .unionByName(rightApprox)
+    .collect();
+  assert.deepEqual(unionByNameApprox.meta.approximate, ["score"]);
+
+  // 4. sample() sets meta.complete = false across collect(), head(), describe(), and downstream joins/unions.
+  const sFrac = lf.sample(0.5);
+  assert.equal(sFrac.collect().meta.complete, false);
+  assert.equal(sFrac.describe().complete, false);
+  assert.equal(sFrac.describe().meta.complete, false);
+  assert.equal(sFrac.head(100).meta.complete, false);
+  assert.equal(lf.sample(10).collect().meta.complete, false);
+  assert.equal(lf.sample(0.5, { offset: 0.5 }).collect().meta.complete, false);
+
+  const otherComplete = toLocal(fromRows([{ id: 1, tag: "t" }], { columns: { id: t.UInt32, tag: t.String } }));
+  assert.equal(otherComplete.join(sFrac, { on: "id" }).collect().meta.complete, false);
+  assert.equal(lf.union(sFrac).collect().meta.complete, false);
+
+  // 5. head() marks complete: false + reason: "limit" when truncating, and toLocal() preserves source meta.complete / meta.incomplete.
+  const headTrunc = lf.head(5);
+  assert.equal(headTrunc.meta.complete, false);
+  assert.deepEqual(headTrunc.meta.incomplete, { reason: "limit" });
+  const headFull = lf.head(100);
+  assert.equal(headFull.meta.complete, true);
+  assert.equal(headFull.meta.incomplete, undefined);
+
+  const rewrapped = toLocal(headTrunc).filter((r) => r.id.gt(0)).collect();
+  assert.equal(rewrapped.meta.complete, false);
+  assert.deepEqual(rewrapped.meta.incomplete, { reason: "limit" });
+  assert.equal(toLocal(headTrunc).describe().complete, false);
+  assert.deepEqual(toLocal(headTrunc).describe().meta.incomplete, { reason: "limit" });
+
+  // Also preserve complete: "unknown" + incomplete: { reason: "unverified" } from an unverified Table.
+  const { TableImpl } = await import("../src/result.ts");
+  const unverified = new TableImpl(
+    1,
+    [{
+      info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } },
+      length: 1,
+      nullCount: 0,
+      storage: { kind: "int32", values: new Int32Array([1]) },
+      readValue: () => 1,
+    }],
+    {
+      queryId: "q",
+      planHash: "h",
+      complete: "unknown",
+      incomplete: { reason: "unverified" },
+      order: "arbitrary",
+      approximate: ["n"],
+      cache: "none",
+      advice: [],
+      ledger: { laws: [], entries: [] },
+    },
+  ) as unknown as Table;
+  const unvOut = toLocal(unverified).collect();
+  assert.equal(unvOut.meta.complete, "unknown");
+  assert.deepEqual(unvOut.meta.incomplete, { reason: "unverified" });
+  assert.deepEqual(unvOut.meta.approximate, ["n"]);
+  // Sampling an "unknown" table narrows completeness to false.
+  const unvSampled = toLocal(unverified).sample(0.5).collect();
+  assert.equal(unvSampled.meta.complete, false);
+});
+
+test("L2 [fixture]: (#614) LocalFrame.c is a frozen null-prototype plain object while verb callbacks diagnose column typos with E-NAME", async () => {
+  const { types: nodeTypes } = await import("node:util");
+  const trades = toLocal(
+    fromRows(
+      [{ symbol: "AAPL", price: 100.5, qty: 10, ts: new Date("2026-01-01T00:00:00Z") }],
+      { columns: { symbol: t.String, price: t.Float64, qty: t.UInt32, ts: t.DateTime64(3, "UTC") } },
+    ),
+  );
+  const quotes = toLocal(
+    fromRows(
+      [{ symbol: "AAPL", bid: 100.0, ask: 101.0, ts: new Date("2026-01-01T00:00:00Z") }],
+      { columns: { symbol: t.String, bid: t.Float64, ask: t.Float64, ts: t.DateTime64(3, "UTC") } },
+    ),
+  );
+
+  // L2: plain frozen null-prototype object, NO Proxy, missing properties return undefined without throwing.
+  assert.equal(Object.getPrototypeOf(trades.c), null);
+  assert.equal(Object.isFrozen(trades.c), true);
+  assert.equal(nodeTypes.isProxy(trades.c), false);
+  assert.equal((trades.c as any).nonexistent, undefined);
+  assert.equal((trades.c as any).toString, undefined);
+  assert.equal((trades.c as any).valueOf, undefined);
+  assert.equal("nonexistent" in trades.c, false);
+  assert.deepEqual(Object.keys(trades.c), ["symbol", "price", "qty", "ts"]);
+
+  // Verb callbacks still diagnose missing columns with E-NAME, available columns, and nearest() suggestions.
+  for (const [label, run, expectedNear] of [
+    ["filter", () => trades.filter((r: any) => r.prise.gt(1)), "price"],
+    ["select fn", () => trades.select((r: any) => ({ p: r.prise.mul(2) })), "price"],
+    ["select rec fn", () => trades.select({ p: (r: any) => r.prise }), "price"],
+    ["assign", () => trades.assign((r: any) => ({ v: r.symbl.str.upper() })), "symbol"],
+    ["fillNull", () => trades.fillNull((r: any) => ({ price: r.prise.add(1) })), "price"],
+    ["sortBy method", () => trades.sortBy((r: any) => r.prise.desc()), "price"],
+    ["sortBy bare", () => trades.sortBy((r: any) => r.prise), "price"],
+    ["topN", () => trades.topN(1, (r: any) => r.prise), "price"],
+    ["groupBy", () => trades.groupBy((r: any) => ({ s: r.symbl })), "symbol"],
+    ["agg", () => trades.agg((r: any) => ({ total: r.qyt.sum() })), "qty"],
+    ["pivot", () => trades.pivot({ by: "symbol", on: "symbol", values: ["AAPL"], agg: (r: any) => r.qyt.sum() }), "qty"],
+    ["resample", () => trades.resample("1h", { on: "ts" }).agg((r: any) => ({ total: r.qyt.sum() })), "qty"],
+    ["latestBy", () => trades.latestBy({ key: "symbol", orderBy: ((r: any) => r.prise) as never }), "price"],
+    ["join left typo", () => trades.join(quotes, { on: "symbol", where: (l: any, r: any) => l.prise.lt(r.bid) }), "price"],
+    ["join right typo", () => trades.join(quotes, { on: "symbol", where: (l: any, r: any) => l.price.lt(r.bdi) }), "bid"],
+    ["asofJoin validateMatch", () => trades.asofJoin(quotes, { on: "symbol", time: ["ts", "ts"], tieBreak: "unique", validateMatch: { valid: (r: any) => r.bdi.gt(0), as: "ok" } }), "bid"],
+  ] as const) {
+    let caught: unknown;
+    try { run(); } catch (e) { caught = e; }
+    assert.ok(caught instanceof ChdfError, `${label} should throw ChdfError`);
+    assert.equal(caught.code, "E-NAME", label);
+    assert.ok(caught.suggestion?.includes(`Did you mean ${JSON.stringify(expectedNear)}?`), `${label}: ${caught.suggestion}`);
+  }
+
+  // Unrelated TypeErrors rethrow untouched as TypeError (not converted to E-NAME).
+  assert.throws(() => trades.filter((r: any) => r.price.gtt(1)), (err: unknown) => err instanceof TypeError && !(err instanceof ChdfError));
+  assert.throws(() => trades.filter(() => (undefined as any).foo), (err: unknown) => err instanceof TypeError && !(err instanceof ChdfError));
+});
+
+test("S6, S9 [fixture]: (#614) LocalFrame.join({ where }) resolves deferred formulas against the joined (l, r) namespace", async () => {
+  const leftName = `chdf_local_614_jl_${Date.now().toString(36)}`;
+  const rightName = `chdf_local_614_jr_${Date.now().toString(36)}`;
+  db.exec(`DROP TABLE IF EXISTS default.${leftName}`);
+  db.exec(`DROP TABLE IF EXISTS default.${rightName}`);
+  db.exec(`CREATE TABLE default.${leftName} (id UInt32, sym String, price Float64, l_ts DateTime64(3, 'UTC')) ENGINE = Memory`);
+  db.exec(`CREATE TABLE default.${rightName} (sym String, bid Float64, r_date Date) ENGINE = Memory`);
+  db.exec(`INSERT INTO default.${leftName} VALUES (1, 'A', 10.0, '2026-01-01 00:00:00.000'), (2, 'A', 25.0, '2026-01-01 01:00:00.000'), (3, 'B', 15.0, '2026-01-01 02:00:00.000')`);
+  db.exec(`INSERT INTO default.${rightName} VALUES ('A', 12.0, '2026-01-01'), ('A', 20.0, '2026-01-02'), ('B', 30.0, '2026-01-03')`);
+
+  const ch = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: ["default"] });
+  try {
+    const rLeft = ch.attach(tableRef("default", leftName, {
+      id: t.UInt32,
+      sym: t.String,
+      price: t.Float64,
+      l_ts: t.DateTime64(3, "UTC"),
+    }));
+    const rRight = ch.attach(tableRef("default", rightName, {
+      sym: t.String,
+      bid: t.Float64,
+      r_date: t.Date,
+    }));
+    const lLeft = toLocal(await rLeft.collect());
+    const lRight = toLocal(await rRight.collect());
+
+    // 1. Deferred bare-column formula and inline bare-column formula fail with E-NAME ("does not specify left or right side"), matching Frame.join.
+    const prebuilt = where`price > 1`;
+    for (const [label, run] of [
+      ["inline expr", () => lLeft.join(lRight, { on: "sym", where: () => expr`price > 1` })],
+      ["inline where", () => lLeft.join(lRight, { on: "sym", where: () => where`price > 1` })],
+      ["deferred prebuilt", () => lLeft.join(lRight, { on: "sym", where: () => prebuilt })],
+      ["deferred combined", () => lLeft.join(lRight, { on: "sym", where: (l, r) => l.price.gt(r.bid).and(prebuilt) })],
+      ["unsided col ref", () => lLeft.join(lRight, { on: "sym", where: () => lLeft.c.price.gt(1) })],
+      ["crossJoin deferred", () => lLeft.crossJoin(lRight, { where: () => prebuilt })],
+    ] as const) {
+      assert.throws(
+        run,
+        (err: unknown) => err instanceof ChdfError && err.code === "E-NAME" && /does not specify left or right side/.test(err.message),
+        label,
+      );
+    }
+
+    // 2. Interpolated sided formulas (both-side and right-only) execute across join, leftJoin, crossJoin, semiJoin, antiJoin matching ClickHouse.
+    const checkParity = async (label: string, run: (l: any, r: any) => any) => {
+      const remoteOut = await run(rLeft, rRight).collect();
+      const localOut = run(lLeft, lRight).collect();
+      assert.deepEqual(canonicalRows(localOut), canonicalRows(remoteOut), label);
+    };
+
+    await checkParity("inner join sided where formula", (l, r) =>
+      l.join(r, { on: "sym", where: (L: any, R: any) => where`${L.price} > ${R.bid}` }).sortBy("id", "bid"),
+    );
+    await checkParity("leftJoin right-only where formula", (l, r) =>
+      l.leftJoin(r, { on: "sym", where: (_L: any, R: any) => where`${R.bid} >= 20` }).sortBy("id", "bid"),
+    );
+    await checkParity("crossJoin sided expr formula", (l, r) =>
+      l.crossJoin(r, { where: (L: any, R: any) => expr`${L.price} > ${R.bid}` }).sortBy("id", "bid"),
+    );
+    await checkParity("semiJoin sided where formula", (l, r) =>
+      l.semiJoin(r, { on: "sym", where: (L: any, R: any) => where`${L.price} > ${R.bid}` }).sortBy("id"),
+    );
+    await checkParity("antiJoin sided where formula", (l, r) =>
+      l.antiJoin(r, { on: "sym", where: (L: any, R: any) => where`${L.price} > ${R.bid}` }).sortBy("id"),
+    );
+
+    // 3. Right-side temporal cast refusal in join({ where }) inspects rightFrame's schema (Date -> unzoned DateTime64 refused per S15).
+    assert.throws(
+      () => lLeft.join(lRight, { on: "sym", where: (l, r) => l.l_ts.eq(r.r_date.cast(t.DateTime64(3)) as any) }),
+      (err: unknown) => err instanceof ChdfError && (err.code === "E-CAPABILITY" || err.code === "E-TYPE"),
+    );
+  } finally {
+    await ch.disconnect();
+    db.exec(`DROP TABLE IF EXISTS default.${leftName}`);
+    db.exec(`DROP TABLE IF EXISTS default.${rightName}`);
+  }
+});
+

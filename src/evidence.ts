@@ -1374,7 +1374,7 @@ export function parseExpectArgs(args: readonly unknown[]): {
   return { specs: args.slice(0, -1), options };
 }
 
-const exprIsApprox = (root: Node, approxInput: ReadonlySet<string>): boolean =>
+export const exprIsApprox = (root: Node, approxInput: ReadonlySet<string>): boolean =>
   walkExpr(root, (n) => ((n as Node).kind === "agg" && (n as Extract<Node, { kind: "agg" }>).options.approx === true) || (n.kind === "col" && approxInput.has(n.name!)));
 
 /** Names of output columns produced by (or derived from) approximate reductions (L6, #595). */

@@ -23,6 +23,7 @@ import type {
   ChDtype,
   ColumnStorage,
   ColumnSummary,
+  Completeness,
   DateTimePrecision,
   DateValue,
   DecimalValue,
@@ -53,13 +54,14 @@ import { BUILTIN_INFER, BUILTIN_LOCAL, commonBuiltInType } from "./builtins.ts";
 import { ident, userName } from "./classify.ts";
 import { registerToLocal, type ToLocalFactory } from "./codec.ts";
 import { daysFromCivil, parseDtype } from "./dtype.ts";
-import { fail, nearest, notYet } from "./errors.ts";
+import { ChdfError, fail, nearest, notYet } from "./errors.ts";
 import {
   allowedSatisfies,
   boundValFromLaw,
   boundsSatisfy,
   collectPredicateDomainProofs,
   compareBoundVals,
+  exprIsApprox,
   lawText,
   parseExpectArgs,
   stripNotNull,
@@ -99,7 +101,7 @@ import {
 } from "./expr.ts";
 import { canonical, duration, fixedDuration, parseSample } from "./value.ts";
 import { INSPECT, formatProfile, formatTablePreview } from "./format.ts";
-import { within } from "./formula.ts";
+import { JOINED, within } from "./formula.ts";
 import { said, tabled } from "./info.ts";
 import {
   DateValueImpl,
@@ -111,6 +113,7 @@ import {
   unwrapDtype,
   type ColumnInit,
 } from "./result.ts";
+import { walkExpr } from "./rewrite.ts";
 import { localFrameData, localSubquery, registerLocalFrameData, registerLocalSubquery, registerSubqueryFrame, subqueryFrame } from "./semantics.ts";
 import type { Col } from "./sql.ts";
 import { atMost, given, strict } from "./takes.ts";
@@ -215,11 +218,16 @@ function refuseTemporalCast(fromText: string, toText: string, reason: string): n
   return notYet(`Compiling a cast to ${toText} from ${fromText}`, reason);
 }
 
-function checkTemporalCasts(node: Node, cols: readonly LocalCol[], varRts?: ReadonlyMap<string, RType>): void {
+function checkTemporalCasts(
+  node: Node,
+  cols: readonly LocalCol[],
+  varRts?: ReadonlyMap<string, RType>,
+  rightCols?: readonly LocalCol[],
+): void {
   const walk = (n: Node, v?: ReadonlyMap<string, RType>): void => {
     switch (n.kind) {
       case "cast": {
-        const argRt = inferNodeRt(n.arg, cols, v);
+        const argRt = inferNodeRt(n.arg, cols, v, rightCols);
         const targetRt = rtOfTypeText(n.to);
         if ((argRt.kind === "date" || argRt.kind === "time") && (targetRt.kind === "date" || targetRt.kind === "time")) {
           const reason = temporalCastRefusal(argRt, targetRt);
@@ -262,7 +270,7 @@ function checkTemporalCasts(node: Node, cols: readonly LocalCol[], varRts?: Read
         for (let i = 0; i < n.args.length; i++) {
           const arg = n.args[i]!;
           if (i === 1 && arg.kind === "lambda" && (n.name === "arr.map" || n.name === "arr.filter" || n.name === "arr.exists" || n.name === "arr.all")) {
-            const arrRt = inferNodeRt(n.args[0]!, cols, v);
+            const arrRt = inferNodeRt(n.args[0]!, cols, v, rightCols);
             const next = new Map(v);
             if (arg.params[0] !== undefined) next.set(arg.params[0], arrRt.item ?? ANY);
             walk(arg.body, next);
@@ -548,7 +556,6 @@ type Namespace = Readonly<Record<string, Ex>>;
 
 function makeNamespace(cols: readonly LocalCol[], side?: "left" | "right", reuse?: Namespace): Namespace {
   const ns = Object.create(null) as Record<string, Ex>;
-  const names: string[] = new Array(cols.length);
   for (let i = 0; i < cols.length; i++) {
     const col = cols[i]!;
     if (col.info.name in ns) fail("E-DUPCOL", `The result names ${JSON.stringify(col.info.name)} twice.`);
@@ -561,24 +568,96 @@ function makeNamespace(cols: readonly LocalCol[], side?: "left" | "right", reuse
         : Object.freeze({ kind: "col" as const, name: col.info.name });
       ns[col.info.name] = new Ex(colNode, "row", col.rt);
     }
-    names[i] = col.info.name;
   }
-  const frozen = Object.freeze(ns);
-  return new Proxy(frozen, {
-    get(target, prop, receiver) {
-      if (typeof prop !== "string") return Reflect.get(target, prop, receiver);
-      if (prop in target) return target[prop];
-      if (prop === "then" || prop === "toJSON") return undefined;
-      if (names.length === 0) fail("E-NAME", `There is no column ${JSON.stringify(prop)}: this table has no columns.`);
-      const near = nearest(prop, names);
-      const avail = names.length <= 12 ? names.join(", ") : `${names.slice(0, 12).join(", ")}, … (${names.length} columns)`;
-      fail(
-        "E-NAME",
-        `There is no column ${JSON.stringify(prop)}. Available columns: ${avail}.`,
-        near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {},
-      );
-    },
+  return Object.freeze(ns);
+}
+
+function failMissingLocalColumn(
+  missed: { readonly prop: string; readonly columns: readonly string[] },
+  what: string,
+  cause?: unknown,
+): never {
+  if (missed.columns.length === 0) {
+    fail("E-NAME", `There is no column ${JSON.stringify(missed.prop)} in ${what}(): this table has no columns.`, cause !== undefined ? { cause } : {});
+  }
+  const near = nearest(missed.prop, missed.columns);
+  const avail =
+    missed.columns.length <= 12
+      ? missed.columns.join(", ")
+      : `${missed.columns.slice(0, 12).join(", ")}, … (${missed.columns.length} columns)`;
+  fail("E-NAME", `There is no column ${JSON.stringify(missed.prop)} in ${what}(). Available columns: ${avail}.`, {
+    ...(near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {}),
+    ...(cause !== undefined ? { cause } : {}),
   });
+}
+
+/**
+ * Re-run a failed pure callback once with temporary internal spy wrappers to see whether the failure came from
+ * reading a missing column on one of the row namespaces (L2, decision 0110). `local.c` itself stays frozen plain
+ * null-prototype data with no proxy or getter, and the happy path pays zero overhead.
+ */
+function probeLocalMissing(
+  fn: (...rows: Namespace[]) => unknown,
+  what: string,
+  rows: readonly Namespace[],
+  original: unknown,
+  onReturn = false,
+): void {
+  let missed: { readonly prop: string; readonly columns: readonly string[] } | undefined;
+  const spies = rows.map((row) => {
+    const columns = Object.keys(row);
+    return new Proxy(row, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && !(prop in target) && prop !== "then" && prop !== "toJSON") {
+          missed = { prop, columns };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+  });
+  try {
+    within(rows, () => fn(...spies));
+  } catch (second) {
+    if (
+      missed &&
+      (second instanceof TypeError || (second instanceof ChdfError && (second.code === "E-TYPE" || second.code === "E-COMBO")))
+    ) {
+      failMissingLocalColumn(missed, what, second instanceof TypeError ? original : undefined);
+    }
+    return;
+  }
+  if (onReturn && missed) failMissingLocalColumn(missed, what);
+}
+
+/** Invoke a row callback with frozen plain namespaces, diagnosing missing columns on `TypeError` or `E-TYPE`/`E-COMBO` (L2, decision 0110). */
+function localCall(fn: unknown, what: string, ...rows: readonly Namespace[]): unknown {
+  if (typeof fn !== "function") return fail("E-TYPE", `${what} expects a row callback function.`);
+  try {
+    return within(rows, () => (fn as (...r: Namespace[]) => unknown)(...rows));
+  } catch (error) {
+    if (error instanceof TypeError || (error instanceof ChdfError && (error.code === "E-TYPE" || error.code === "E-COMBO"))) {
+      probeLocalMissing(fn as (...r: Namespace[]) => unknown, what, rows, error, false);
+    }
+    throw error;
+  }
+}
+
+/** Invoke a row callback and consume its result, also diagnosing missing columns that returned `undefined` into `E-TYPE`/`E-COMBO`. */
+function runLocalCallback<T>(
+  fn: unknown,
+  what: string,
+  rows: readonly Namespace[],
+  consume: (made: unknown) => T,
+): T {
+  const made = localCall(fn, what, ...rows);
+  try {
+    return consume(made);
+  } catch (error) {
+    if (error instanceof ChdfError && (error.code === "E-TYPE" || error.code === "E-COMBO")) {
+      probeLocalMissing(fn as (...r: Namespace[]) => unknown, what, rows, error, true);
+    }
+    throw error;
+  }
 }
 
 // ---- Exact scalar value representation & S2/S5/S14/S19 operations ----------
@@ -1140,18 +1219,25 @@ export function buildColumn(info: ResultColumn, values: readonly unknown[]): Col
   };
 }
 
-function buildTable<S extends Schema>(data: LocalData, sourceMeta: ResultMeta, ledger: Ledger = EMPTY_LEDGER): Table<S> {
+interface LocalResultMetaInfo {
+  readonly complete: Completeness;
+  readonly incomplete?: ResultMeta["incomplete"];
+  readonly approximate: readonly string[];
+}
+
+function buildTable<S extends Schema>(data: LocalData, metaInfo: LocalResultMetaInfo, ledger: Ledger = EMPTY_LEDGER): Table<S> {
   const inits = data.cols.map((c, i) => buildColumn(c.info, data.colData[i]!));
-  const meta: ResultMeta = {
+  const meta: ResultMeta = Object.freeze({
     queryId: "local",
     planHash: "local",
-    complete: sourceMeta.complete,
+    complete: metaInfo.complete,
+    ...(metaInfo.incomplete ? { incomplete: metaInfo.incomplete } : {}),
     order: data.order,
-    approximate: [],
+    approximate: metaInfo.approximate,
     cache: "none",
-    advice: [],
+    advice: Object.freeze([]),
     ledger,
-  };
+  });
   return new TableImpl(data.numRows, inits, meta) as unknown as Table<S>;
 }
 
@@ -1210,10 +1296,16 @@ function binaryResultBase(op: Extract<Node, { kind: "bin" }>["op"], l: ChDtype, 
   return binaryArithBase(op, l, r);
 }
 
-function inferNodeRt(node: Node, cols: readonly LocalCol[], varRts?: ReadonlyMap<string, RType>): RType {
+function inferNodeRt(
+  node: Node,
+  cols: readonly LocalCol[],
+  varRts?: ReadonlyMap<string, RType>,
+  rightCols?: readonly LocalCol[],
+): RType {
   switch (node.kind) {
     case "col": {
-      const c = cols.find((x) => x.info.name === node.name);
+      const list = node.side === "right" && rightCols ? rightCols : cols;
+      const c = list.find((x) => x.info.name === node.name);
       return c ? c.rt : ANY;
     }
     case "var":
@@ -1222,7 +1314,7 @@ function inferNodeRt(node: Node, cols: readonly LocalCol[], varRts?: ReadonlyMap
       return rtOfTypeText(node.type);
     case "unary": {
       if (node.op === "IS_NULL") return BOOL;
-      const a = inferNodeRt(node.arg, cols, varRts);
+      const a = inferNodeRt(node.arg, cols, varRts, rightCols);
       if (node.op === "NOT" || node.op === "IS_NAN" || node.op === "IS_FINITE" || node.op === "IS_INFINITE") return nullable(BOOL, a.nullable);
       if (a.kind === "opaque" || a.kind === "any") return a;
       if (node.op === "NEG") return negatedType(a);
@@ -1232,30 +1324,30 @@ function inferNodeRt(node: Node, cols: readonly LocalCol[], varRts?: ReadonlyMap
     }
     case "bin": {
       if (node.op === "EQ_NULL_SAFE") return BOOL;
+      const l = inferNodeRt(node.lhs, cols, varRts, rightCols);
+      const r = inferNodeRt(node.rhs, cols, varRts, rightCols);
       if (node.op === "EQ" || node.op === "NEQ" || node.op === "LT" || node.op === "LTE" || node.op === "GT" || node.op === "GTE" || node.op === "AND" || node.op === "OR") {
-        return BOOL;
+        return nullable(BOOL, l.nullable || r.nullable);
       }
-      const l = inferNodeRt(node.lhs, cols, varRts);
-      const r = inferNodeRt(node.rhs, cols, varRts);
       if (l.kind === "opaque" || r.kind === "opaque") return FLOAT;
       if (node.op === "DIV") return quotientType(l, r);
       if (node.op === "POW") return powerType(l, r);
-      if (node.op === "INT_DIV_OR_NULL" || node.op === "MOD_OR_NULL") return l.kind === "float" || l.kind === "int" ? l : FLOAT;
+      if (node.op === "INT_DIV_OR_NULL" || node.op === "MOD_OR_NULL") return nullable(l.kind === "float" || l.kind === "int" ? l : FLOAT, true);
       return arithmeticType(node.op, l, r);
     }
     case "decimalDiv": {
-      const num = inferNodeRt(node.num, cols, varRts);
-      const den = inferNodeRt(node.den, cols, varRts);
+      const num = inferNodeRt(node.num, cols, varRts, rightCols);
+      const den = inferNodeRt(node.den, cols, varRts, rightCols);
       if (num.kind === "opaque" || den.kind === "opaque") return FLOAT;
       const base = quotientType(num, den);
       return base.kind === "decimal" ? t.Nullable(t.Decimal(base.bits ?? 38, node.scale)).rt : base;
     }
     case "in":
-      return BOOL;
+      return nullable(BOOL, inferNodeRt(node.arg, cols, varRts, rightCols).nullable);
     case "inSubquery":
-      return nullable(BOOL, inferNodeRt(node.arg, cols, varRts).nullable);
+      return nullable(BOOL, inferNodeRt(node.arg, cols, varRts, rightCols).nullable);
     case "cast": {
-      const argRt = inferNodeRt(node.arg, cols, varRts);
+      const argRt = inferNodeRt(node.arg, cols, varRts, rightCols);
       const targetRt = rtOfTypeText(node.to);
       if ((argRt.kind === "date" || argRt.kind === "time") && (targetRt.kind === "date" || targetRt.kind === "time")) {
         const reason = temporalCastRefusal(argRt, targetRt);
@@ -1266,13 +1358,13 @@ function inferNodeRt(node: Node, cols: readonly LocalCol[], varRts?: ReadonlyMap
     case "as":
       return rtOfTypeText(node.type);
     case "at": {
-      const base = inferNodeRt(node.base, cols, varRts);
+      const base = inferNodeRt(node.base, cols, varRts, rightCols);
       const item = base.item ?? ANY;
       return isCompositeBase(rtToBase(item)) ? item : nullable(item, true);
     }
     case "case": {
-      const rts: RType[] = node.branches.map(([, th]) => inferNodeRt(th, cols, varRts));
-      if (node.otherwise) rts.push(inferNodeRt(node.otherwise, cols, varRts));
+      const rts: RType[] = node.branches.map(([, th]) => inferNodeRt(th, cols, varRts, rightCols));
+      if (node.otherwise) rts.push(inferNodeRt(node.otherwise, cols, varRts, rightCols));
       if (!rts.length) return FLOAT;
       const common = commonBuiltInType(rts, rts[0]!);
       const base = common.kind === "any" || common.text === "" ? rts[0]! : common;
@@ -1280,28 +1372,29 @@ function inferNodeRt(node: Node, cols: readonly LocalCol[], varRts?: ReadonlyMap
         node.branches.length === 1 &&
         node.otherwise !== null &&
         node.branches[0]![0].kind === "unary" &&
-        node.branches[0]![0].op === "IS_NULL";
+        node.branches[0]![0].op === "IS_NULL" &&
+        (node.branches[0]![0].arg === node.otherwise || JSON.stringify(node.branches[0]![0].arg) === JSON.stringify(node.otherwise));
       const isNull = isFill ? rts[0]!.nullable : node.otherwise === null || rts.some((r) => r.nullable);
       return nullable(base, isNull);
     }
     case "builtin": {
       const inferFn = BUILTIN_INFER[node.name as Builtin];
       if (!inferFn) return t.String.rt;
-      const recvRt = inferNodeRt(node.args[0]!, cols, varRts);
+      const recvRt = inferNodeRt(node.args[0]!, cols, varRts, rightCols);
       if (recvRt.kind === "opaque" && node.name !== "jsonPath") return ANY;
       return inferFn(recvRt, node, {
         expr: (sub, extraVars) => {
-          if (!extraVars || extraVars.size === 0) return inferNodeRt(sub, cols, varRts);
+          if (!extraVars || extraVars.size === 0) return inferNodeRt(sub, cols, varRts, rightCols);
           const next = new Map(varRts);
           for (const [k, v] of extraVars) next.set(k, v);
-          return inferNodeRt(sub, cols, next);
+          return inferNodeRt(sub, cols, next, rightCols);
         },
       });
     }
     case "shift":
-      return nullable(inferNodeRt(node.arg, cols, varRts), true);
+      return nullable(inferNodeRt(node.arg, cols, varRts, rightCols), true);
     case "window": {
-      const bodyRt = inferNodeRt(node.body, cols, varRts);
+      const bodyRt = inferNodeRt(node.body, cols, varRts, rightCols);
       return node.scope.kind === "roll" ? nullable(bodyRt, true) : bodyRt;
     }
     case "agg": {
@@ -1326,6 +1419,21 @@ function inferNodeBase(node: Node, cols: readonly LocalCol[], varTypes?: Readonl
     for (const [k, d] of varTypes) varRts.set(k, rtOfBase(d));
   }
   return rtToBase(inferNodeRt(node, cols, varRts));
+}
+
+function inferMeasureCol(name: string, node: Node, exRt: RType, cols: readonly LocalCol[]): ResultColumn {
+  if (node.kind === "agg") return inferAggResultCol(name, node, cols);
+  const rt = exRt.kind !== "any" && exRt.text ? exRt : inferNodeRt(node, cols);
+  const base = rtToBase(rt);
+  const text = rt.text || dtypeToText(base);
+  const allowNullable =
+    rt.nullable &&
+    base.kind !== "array" &&
+    base.kind !== "map" &&
+    !(base.kind === "opaque" && !base.text.startsWith("JSON"));
+  return allowNullable
+    ? makeNullableCol(name, base, text)
+    : Object.freeze({ name, typeText: text, dtype: base });
 }
 
 function inferAggResultCol(name: string, node: Extract<Node, { kind: "agg" }>, cols: readonly LocalCol[]): ResultColumn {
@@ -5096,19 +5204,34 @@ class LocalFrameImpl {
     const rt = ex.rt.kind !== "any" && ex.rt.text ? ex.rt : inferNodeRt(node, this.#cols);
     const base = rtToBase(rt);
     const text = rt.text || dtypeToText(base);
-    const info: ResultColumn = rt.nullable && base.kind !== "array" && base.kind !== "map"
-      ? makeNullableCol(name, base, text)
-      : Object.freeze({ name, typeText: text, dtype: base });
+    const info: ResultColumn =
+      rt.nullable && base.kind !== "array" && base.kind !== "map" && !(base.kind === "opaque" && !base.text.startsWith("JSON"))
+        ? makeNullableCol(name, base, text)
+        : Object.freeze({ name, typeText: text, dtype: base });
     return Object.freeze([node, toLocalCol(info)] as const);
   }
 
-  #criteria(made: unknown, into: Node[], allowWindow = true): void {
-    const scope: FormulaScope = this.#ns;
+  #criteria(
+    made: unknown,
+    into: Node[],
+    allowWindow = true,
+    scope: FormulaScope = this.#ns,
+    rightCols?: readonly LocalCol[],
+  ): void {
     for (const one of Array.isArray(made) ? made : [made]) {
       const ex = assertRow(resolveDeferred(one, scope), "A predicate");
       const node = closed(ex.node, "A predicate");
       validateNode(node, false, allowWindow);
-      checkTemporalCasts(node, this.#cols);
+      if (scope === JOINED) {
+        walkExpr(node, (n) => {
+          if (n.kind === "col" && !n.side) {
+            fail("E-NAME", `Column ${JSON.stringify(n.name)} in a join where predicate does not specify left or right side (spec §5.1).`, {
+              suggestion: "Write where: (l, r) => ... and reference columns through l or r.",
+            });
+          }
+        });
+      }
+      checkTemporalCasts(node, this.#cols, undefined, rightCols);
       if (ex.rt.kind !== "bool" && ex.rt.kind !== "any") {
         fail("E-TYPE", `A predicate is a boolean, not ${ex.rt.text || ex.rt.kind}.`);
       }
@@ -5121,8 +5244,7 @@ class LocalFrameImpl {
     const scope: FormulaScope = this.#ns;
     for (const pred of predicates) {
       if (typeof pred === "function") {
-        const res = within([this.#ns], () => (pred as (r: Namespace) => unknown)(this.#ns));
-        this.#criteria(res, nodes);
+        runLocalCallback(pred, "filter", [this.#ns], (res) => this.#criteria(res, nodes));
       } else if (pred !== null && typeof pred === "object" && !Array.isArray(pred) && !isEx(pred) && !(pred instanceof Placeholder)) {
         for (const [name, value] of plainEntries(pred, "filter")) {
           if (value === undefined) continue;
@@ -5153,13 +5275,14 @@ class LocalFrameImpl {
     const first = names[0];
     if (typeof first === "function") {
       atMost("select with a function", 1, names.length);
-      const made = within([this.#ns], () => (first as (r: Namespace) => unknown)(this.#ns));
-      if (isEx(made) || (Array.isArray(made) && !LOCAL_LISTED.has(made))) {
-        fail("E-TYPE", "select() takes a record or a function returning a record of expressions.");
-      }
-      const rawEntries = plainEntries(made, "select");
-      if (rawEntries.length === 0) fail("E-TYPE", "select() needs at least one column.");
-      return this.#selectEntries(rawEntries, false);
+      return runLocalCallback(first, "select", [this.#ns], (made) => {
+        if (isEx(made) || (Array.isArray(made) && !LOCAL_LISTED.has(made))) {
+          fail("E-TYPE", "select() takes a record or a function returning a record of expressions.");
+        }
+        const rawEntries = plainEntries(made, "select");
+        if (rawEntries.length === 0) fail("E-TYPE", "select() needs at least one column.");
+        return this.#selectEntries(rawEntries, false);
+      });
     }
 
     let hasRecord = false;
@@ -5193,8 +5316,15 @@ class LocalFrameImpl {
         rawEntries.push([col.info.name, col.info.name]);
       } else if (item !== null && typeof item === "object" && !Array.isArray(item) && !isEx(item) && !(item instanceof Placeholder)) {
         for (const [k, v] of plainEntries(item, "select")) {
-          const val = typeof v === "function" ? within([this.#ns], () => (v as (r: Namespace) => unknown)(this.#ns)) : v;
-          rawEntries.push([k, val]);
+          if (typeof v === "function") {
+            const val = runLocalCallback(v, "select", [this.#ns], (made) => {
+              if (made === undefined) fail("E-TYPE", `The column ${k} must be a row expression.`);
+              return made;
+            });
+            rawEntries.push([k, val]);
+          } else {
+            rawEntries.push([k, v]);
+          }
         }
       } else {
         fail("E-TYPE", 'select() expects column names or { alias: "col" | expr | ((r) => expr) } records.');
@@ -5366,53 +5496,56 @@ class LocalFrameImpl {
   }
 
   assign(build: unknown): LocalFrame {
-    const raw = typeof build === "function"
-      ? within([this.#ns], () => (build as (r: Namespace) => unknown)(this.#ns))
-      : build;
-    if (isEx(raw) || (Array.isArray(raw) && !LOCAL_LISTED.has(raw))) {
-      fail("E-TYPE", "assign() takes a record or a function returning a record of expressions.");
-    }
-    const entries = plainEntries(raw, "assign");
-    if (entries.length === 0) return this as unknown as LocalFrame;
+    const apply = (raw: unknown): LocalFrame => {
+      if (isEx(raw) || (Array.isArray(raw) && !LOCAL_LISTED.has(raw))) {
+        fail("E-TYPE", "assign() takes a record or a function returning a record of expressions.");
+      }
+      const entries = plainEntries(raw, "assign");
+      if (entries.length === 0) return this as unknown as LocalFrame;
 
-    const assigned: (readonly [string, Node, ResultColumn])[] = [];
-    const nextCols = [...this.#cols];
-    const indexByName = new Map(this.#cols.map((c, i) => [c.info.name, i]));
+      const assigned: (readonly [string, Node, ResultColumn])[] = [];
+      const nextCols = [...this.#cols];
+      const indexByName = new Map(this.#cols.map((c, i) => [c.info.name, i]));
 
-    for (const [rawName, val] of entries) {
-      const name = localColName(rawName, "assign");
-      const ex = assertRow(resolveDeferred(val, this.#ns), `The column ${name}`);
-      const node = closed(ex.node, `The column ${name}`);
-      validateNode(node, false, true);
-      checkTemporalCasts(node, this.#cols);
-      if (node.kind === "window" && node.scope.kind === "roll") {
-        const wBase = inferNodeBase(node.body, this.#cols);
-        if (wBase.kind === "array" || wBase.kind === "map" || (wBase.kind === "opaque" && !wBase.text.startsWith("JSON"))) {
-          notYet(`Compiling roll() on ${wBase.kind}`, "ClickHouse cannot make an Array, Map, or non-nullable opaque type NULL below minPeriods or on a NULL time key; use over() or cum() instead.");
+      for (const [rawName, val] of entries) {
+        const name = localColName(rawName, "assign");
+        const ex = assertRow(resolveDeferred(val, this.#ns), `The column ${name}`);
+        const node = closed(ex.node, `The column ${name}`);
+        validateNode(node, false, true);
+        checkTemporalCasts(node, this.#cols);
+        if (node.kind === "window" && node.scope.kind === "roll") {
+          const wBase = inferNodeBase(node.body, this.#cols);
+          if (wBase.kind === "array" || wBase.kind === "map" || (wBase.kind === "opaque" && !wBase.text.startsWith("JSON"))) {
+            notYet(`Compiling roll() on ${wBase.kind}`, "ClickHouse cannot make an Array, Map, or non-nullable opaque type NULL below minPeriods or on a NULL time key; use over() or cum() instead.");
+          }
+        }
+        const rt = ex.rt.kind !== "any" && ex.rt.text ? ex.rt : inferNodeRt(node, this.#cols);
+        const base = rtToBase(rt);
+        const text = rt.text || dtypeToText(base);
+        const info: ResultColumn =
+          rt.nullable && base.kind !== "array" && base.kind !== "map" && !(base.kind === "opaque" && !base.text.startsWith("JSON"))
+            ? makeNullableCol(name, base, text)
+            : Object.freeze({ name, typeText: text, dtype: base });
+        assigned.push(Object.freeze([name, node, info] as const));
+        const localCol = toLocalCol(info);
+        const idx = indexByName.get(name);
+        if (idx !== undefined) nextCols[idx] = localCol;
+        else {
+          indexByName.set(name, nextCols.length);
+          nextCols.push(localCol);
         }
       }
-      const rt = ex.rt.kind !== "any" && ex.rt.text ? ex.rt : inferNodeRt(node, this.#cols);
-      const base = rtToBase(rt);
-      const text = rt.text || dtypeToText(base);
-      const info: ResultColumn = rt.nullable && base.kind !== "array" && base.kind !== "map"
-        ? makeNullableCol(name, base, text)
-        : Object.freeze({ name, typeText: text, dtype: base });
-      assigned.push(Object.freeze([name, node, info] as const));
-      const localCol = toLocalCol(info);
-      const idx = indexByName.get(name);
-      if (idx !== undefined) nextCols[idx] = localCol;
-      else {
-        indexByName.set(name, nextCols.length);
-        nextCols.push(localCol);
-      }
-    }
 
-    const replaced = new Set(assigned.map(([n]) => n));
-    const domainProofs = new Map(this.#proof.domainProofs);
-    for (const n of replaced) domainProofs.delete(n);
-    const unique = Object.freeze(this.#proof.unique.filter((u) => u.every((k) => !replaced.has(k))));
-    const nextProof: LocalProof = { ...this.#proof, domainProofs, unique };
-    return this.#derive(nextCols, [...this.#steps, { kind: "assign", entries: Object.freeze(assigned) }], this.#atMostOneRow, nextProof);
+      const replaced = new Set(assigned.map(([n]) => n));
+      const domainProofs = new Map(this.#proof.domainProofs);
+      for (const n of replaced) domainProofs.delete(n);
+      const unique = Object.freeze(this.#proof.unique.filter((u) => u.every((k) => !replaced.has(k))));
+      const nextProof: LocalProof = { ...this.#proof, domainProofs, unique };
+      return this.#derive(nextCols, [...this.#steps, { kind: "assign", entries: Object.freeze(assigned) }], this.#atMostOneRow, nextProof);
+    };
+    return typeof build === "function"
+      ? runLocalCallback(build, "assign", [this.#ns], apply)
+      : apply(build);
   }
 
   assignEach(cols: unknown, fn: unknown): LocalFrame {
@@ -5448,19 +5581,21 @@ class LocalFrameImpl {
   }
 
   fillNull(build: unknown): LocalFrame {
-    const raw = typeof build === "function"
-      ? within([this.#ns], () => (build as (r: Namespace) => unknown)(this.#ns))
-      : build;
-    if (isEx(raw) || (Array.isArray(raw) && !LOCAL_LISTED.has(raw))) {
-      fail("E-TYPE", "fillNull() expects a record object or a callback returning a record.");
-    }
-    const pairs: [string, Ex][] = [];
-    for (const [name, value] of plainEntries(raw, "fillNull")) {
-      if (value === undefined) continue;
-      const col = this.#has(name);
-      pairs.push([col.info.name, this.#ns[col.info.name]!.fillNull(resolveDeferred(value, this.#ns))]);
-    }
-    return pairs.length ? this.assign(localListed(pairs)) : (this as unknown as LocalFrame);
+    const apply = (raw: unknown): LocalFrame => {
+      if (isEx(raw) || (Array.isArray(raw) && !LOCAL_LISTED.has(raw))) {
+        fail("E-TYPE", "fillNull() expects a record object or a callback returning a record.");
+      }
+      const pairs: [string, Ex][] = [];
+      for (const [name, value] of plainEntries(raw, "fillNull")) {
+        if (value === undefined) continue;
+        const col = this.#has(name);
+        pairs.push([col.info.name, this.#ns[col.info.name]!.fillNull(resolveDeferred(value, this.#ns))]);
+      }
+      return pairs.length ? this.assign(localListed(pairs)) : (this as unknown as LocalFrame);
+    };
+    return typeof build === "function"
+      ? runLocalCallback(build, "fillNull", [this.#ns], apply)
+      : apply(build);
   }
 
   dropNull(...cols: readonly unknown[]): LocalFrame {
@@ -5717,17 +5852,7 @@ class LocalFrameImpl {
 
   sortBy(...keys: readonly unknown[]): LocalFrame {
     const scope: FormulaScope = this.#ns;
-    const flat: unknown[] = [];
-    for (const rawKey of keys) {
-      if (typeof rawKey === "function") {
-        const made = within([this.#ns], () => (rawKey as (r: Namespace) => unknown)(this.#ns));
-        if (Array.isArray(made)) flat.push(...made);
-        else flat.push(made);
-      } else {
-        flat.push(rawKey);
-      }
-    }
-    const parsed: SortKey[] = flat.map((key) => {
+    const parseOne = (key: unknown): SortKey => {
       const k = sortKey(key, (by) =>
         typeof by === "string"
           ? this.#ns[this.#has(by).info.name]!.node
@@ -5737,7 +5862,17 @@ class LocalFrameImpl {
       validateNode(k.expr, false, true);
       checkTemporalCasts(k.expr, this.#cols);
       return k;
-    });
+    };
+    const parsed: SortKey[] = [];
+    for (const rawKey of keys) {
+      if (typeof rawKey === "function") {
+        runLocalCallback(rawKey, "sortBy", [this.#ns], (made) => {
+          for (const one of Array.isArray(made) ? made : [made]) parsed.push(parseOne(one));
+        });
+      } else {
+        parsed.push(parseOne(rawKey));
+      }
+    }
     if (parsed.length === 0) return this as unknown as LocalFrame;
     const nextOrigin = this.#groupOrigin && !parsed.some((k) => localHasWindowNode(k.expr))
       ? Object.freeze({ ...this.#groupOrigin, detail: this.#groupOrigin.detail ?? this, sortKeys: Object.freeze(parsed) })
@@ -5776,29 +5911,30 @@ class LocalFrameImpl {
   topN(n: unknown, orderBy: unknown, options?: unknown): LocalFrame {
     const k = natural(n, "topN() count", 0);
     const opts = options === undefined ? {} : given(options, "topN", "by", "ties");
-    const flat = typeof orderBy === "function"
-      ? (() => {
-          const made = within([this.#ns], () => (orderBy as (r: Namespace) => unknown)(this.#ns));
-          return Array.isArray(made) ? made : [made];
-        })()
-      : Array.isArray(orderBy)
-        ? orderBy
-        : orderBy === undefined
-          ? []
-          : [orderBy];
-    if (flat.length === 0) fail("E-TYPE", "topN() requires at least one orderBy key.");
     const scope: FormulaScope = this.#ns;
-    const parsed: SortKey[] = flat.map((key) => {
-      const sk = sortKey(key, (by) =>
-        typeof by === "string"
-          ? this.#ns[this.#has(by).info.name]!.node
-          : closed(assertRow(resolveDeferred(by, scope), "A sort key").node, "A sort key"),
-      );
-      if (sk.collate !== undefined) unsupported(`Sort collation ${JSON.stringify(sk.collate)} is not supported in toLocal().`);
-      validateNode(sk.expr, false, true);
-      checkTemporalCasts(sk.expr, this.#cols);
-      return sk;
-    });
+    const parseKeys = (flat: readonly unknown[]): SortKey[] => {
+      if (flat.length === 0) fail("E-TYPE", "topN() requires at least one orderBy key.");
+      return flat.map((key) => {
+        const sk = sortKey(key, (by) =>
+          typeof by === "string"
+            ? this.#ns[this.#has(by).info.name]!.node
+            : closed(assertRow(resolveDeferred(by, scope), "A sort key").node, "A sort key"),
+        );
+        if (sk.collate !== undefined) unsupported(`Sort collation ${JSON.stringify(sk.collate)} is not supported in toLocal().`);
+        validateNode(sk.expr, false, true);
+        checkTemporalCasts(sk.expr, this.#cols);
+        return sk;
+      });
+    };
+    const [flat, parsed]: readonly [readonly unknown[], SortKey[]] = typeof orderBy === "function"
+      ? runLocalCallback(orderBy, "topN", [this.#ns], (made) => {
+          const items = Array.isArray(made) ? made : [made];
+          return [items, parseKeys(items)] as const;
+        })
+      : (() => {
+          const items = Array.isArray(orderBy) ? orderBy : orderBy === undefined ? [] : [orderBy];
+          return [items, parseKeys(items)] as const;
+        })();
     let byNames: string[] | undefined;
     if (opts["by"] !== undefined) {
       const rawBy = list(opts["by"]);
@@ -5872,10 +6008,9 @@ class LocalFrameImpl {
       const name = localColName(rawName, "groupBy");
       if (seen.has(name)) fail("E-DUPCOL", `groupBy() names ${JSON.stringify(name)} twice.`);
       seen.add(name);
-      const resolvedVal = typeof val === "function"
-        ? within([this.#ns], () => (val as (r: Namespace) => unknown)(this.#ns))
-        : val;
-      const [node, localCol] = this.#inferRowCol(name, resolvedVal, false, `The group key ${name}`);
+      const [node, localCol] = typeof val === "function"
+        ? runLocalCallback(val, "groupBy", [this.#ns], (resolvedVal) => this.#inferRowCol(name, resolvedVal, false, `The group key ${name}`))
+        : this.#inferRowCol(name, val, false, `The group key ${name}`);
       into.push(Object.freeze([name, node, localCol] as const));
     }
   }
@@ -5903,8 +6038,7 @@ class LocalFrameImpl {
     } else if (rest.length === 1) {
       const only = rest[0];
       if (typeof only === "function") {
-        const raw = within([this.#ns], () => (only as (r: Namespace) => unknown)(this.#ns));
-        this.#pushGroupRecord(raw, seen, keySpecs);
+        runLocalCallback(only, "groupBy", [this.#ns], (raw) => this.#pushGroupRecord(raw, seen, keySpecs));
       } else if (Array.isArray(only)) {
         for (const k of only) {
           if (typeof k !== "string") fail("E-TYPE", `groupBy() keys must be column names, not ${typeof k}.`);
@@ -6042,14 +6176,18 @@ class LocalFrameImpl {
       });
     }
     const rawAgg = opts["agg"];
+    const resolveBaseAgg = (val: unknown): Ex => {
+      const resolved = resolveDeferred(val, this.#ns);
+      if (!(resolved instanceof Ex) || resolved.grain !== "agg") {
+        fail("E-COMBO", "pivot() agg must be an aggregate reduction.");
+      }
+      return resolved;
+    };
     const baseAgg = rawAgg === undefined
       ? count()
       : typeof rawAgg === "function"
-        ? resolveDeferred(within([this.#ns], () => (rawAgg as (r: Namespace) => unknown)(this.#ns)), this.#ns)
-        : resolveDeferred(rawAgg, this.#ns);
-    if (!(baseAgg instanceof Ex) || baseAgg.grain !== "agg") {
-      fail("E-COMBO", "pivot() agg must be an aggregate reduction.");
-    }
+        ? runLocalCallback(rawAgg, "pivot", [this.#ns], resolveBaseAgg)
+        : resolveBaseAgg(rawAgg);
     let totalName: string | undefined;
     if (opts["total"] === true) totalName = "total";
     else if (typeof opts["total"] === "string") totalName = localColName(opts["total"], "pivot total");
@@ -6139,77 +6277,73 @@ class LocalFrameImpl {
     bucketCol: LocalCol,
     build: unknown,
   ): LocalFrame {
-    const raw = typeof build === "function"
-      ? within([this.#ns], () => (build as (r: Namespace) => unknown)(this.#ns))
-      : build;
-    if (isEx(raw) || (Array.isArray(raw) && !LOCAL_LISTED.has(raw))) {
-      fail("E-TYPE", "agg() takes a record or a function returning a record of aggregates.");
-    }
-    const entries = plainEntries(raw, "agg");
-
-    const seen = new Set<string>([on]);
-    const byCols: LocalCol[] = [];
-    for (const bk of by) {
-      if (seen.has(bk)) fail("E-DUPCOL", `resample() produces duplicate column ${JSON.stringify(bk)}.`);
-      seen.add(bk);
-      byCols.push(this.#has(bk));
-    }
-
-    const measures: (readonly [string, Node, ResultColumn, ChDtype])[] = [];
-    const nextCols: LocalCol[] = [bucketCol, ...byCols];
-    for (const [rawName, val] of entries) {
-      const name = localColName(rawName, "agg");
-      if (seen.has(name)) fail("E-DUPCOL", `agg() names ${JSON.stringify(name)} twice.`);
-      seen.add(name);
-      const ex = assertAgg(resolveDeferred(val, this.#ns), `The column ${name}`);
-      const node = closed(ex.node, `The column ${name}`);
-      validateNode(node, true);
-      const rt = ex.rt.kind !== "any" && ex.rt.text ? ex.rt : inferNodeRt(node, this.#cols);
-      const inferredBase = rtToBase(rt);
-      const text = rt.text || dtypeToText(inferredBase);
-      let info: ResultColumn = node.kind === "agg"
-        ? inferAggResultCol(name, node, this.#cols)
-        : inferredBase.kind === "array" || inferredBase.kind === "map"
-          ? Object.freeze({ name, typeText: text, dtype: inferredBase })
-          : makeNullableCol(name, inferredBase, text);
-      const rawBase = unwrapDtype(info.dtype);
-      if (fill.policy !== "none") {
-        if ((fill.policy === "zero" || fill.policy === "linear") && !isNumericBase(rawBase)) {
-          fail("E-TYPE", `fill: ${JSON.stringify(fill.policy)} needs numeric measures, and ${JSON.stringify(name)} is ${info.typeText || rawBase.kind}.`, {
-            suggestion: 'Use fill: "locf" or fill: "none" for non-numeric measures.',
-          });
-        }
-        if (fill.policy === "linear") {
-          const isNullOut = info.dtype.kind === "nullable" || fill.stalenessCapNs !== undefined;
-          info = isNullOut
-            ? makeNullableCol(name, FLOAT64_DTYPE, "Float64")
-            : Object.freeze({ name, typeText: "Float64", dtype: FLOAT64_DTYPE });
-        } else if (fill.stalenessCapNs !== undefined && !isCompositeBase(rawBase) && info.dtype.kind !== "nullable") {
-          info = makeNullableCol(name, rawBase, info.typeText);
-        }
+    const apply = (raw: unknown): LocalFrame => {
+      if (isEx(raw) || (Array.isArray(raw) && !LOCAL_LISTED.has(raw))) {
+        fail("E-TYPE", "agg() takes a record or a function returning a record of aggregates.");
       }
-      measures.push(Object.freeze([name, node, info, rawBase] as const));
-      nextCols.push(toLocalCol(info));
-    }
+      const entries = plainEntries(raw, "agg");
 
-    const resDomains = new Map([...this.#proof.domainProofs].filter(([k]) => by.includes(k)));
-    const nextProof: LocalProof = {
-      ...this.#proof,
-      domainProofs: resDomains,
-      unique: Object.freeze([Object.freeze([on, ...by])]),
+      const seen = new Set<string>([on]);
+      const byCols: LocalCol[] = [];
+      for (const bk of by) {
+        if (seen.has(bk)) fail("E-DUPCOL", `resample() produces duplicate column ${JSON.stringify(bk)}.`);
+        seen.add(bk);
+        byCols.push(this.#has(bk));
+      }
+
+      const measures: (readonly [string, Node, ResultColumn, ChDtype])[] = [];
+      const nextCols: LocalCol[] = [bucketCol, ...byCols];
+      for (const [rawName, val] of entries) {
+        const name = localColName(rawName, "agg");
+        if (seen.has(name)) fail("E-DUPCOL", `agg() names ${JSON.stringify(name)} twice.`);
+        seen.add(name);
+        const ex = assertAgg(resolveDeferred(val, this.#ns), `The column ${name}`);
+        const node = closed(ex.node, `The column ${name}`);
+        validateNode(node, true);
+        checkTemporalCasts(node, this.#cols);
+        let info: ResultColumn = inferMeasureCol(name, node, ex.rt, this.#cols);
+        const rawBase = unwrapDtype(info.dtype);
+        if (fill.policy !== "none") {
+          if ((fill.policy === "zero" || fill.policy === "linear") && !isNumericBase(rawBase)) {
+            fail("E-TYPE", `fill: ${JSON.stringify(fill.policy)} needs numeric measures, and ${JSON.stringify(name)} is ${info.typeText || rawBase.kind}.`, {
+              suggestion: 'Use fill: "locf" or fill: "none" for non-numeric measures.',
+            });
+          }
+          if (fill.policy === "linear") {
+            const isNullOut = info.dtype.kind === "nullable" || fill.stalenessCapNs !== undefined;
+            info = isNullOut
+              ? makeNullableCol(name, FLOAT64_DTYPE, "Float64")
+              : Object.freeze({ name, typeText: "Float64", dtype: FLOAT64_DTYPE });
+          } else if (fill.stalenessCapNs !== undefined && !isNonScalarOuterBase(rawBase) && info.dtype.kind !== "nullable") {
+            info = makeNullableCol(name, rawBase, info.typeText);
+          }
+        }
+        measures.push(Object.freeze([name, node, info, rawBase] as const));
+        nextCols.push(toLocalCol(info));
+      }
+
+      const resDomains = new Map([...this.#proof.domainProofs].filter(([k]) => by.includes(k)));
+      const nextProof: LocalProof = {
+        ...this.#proof,
+        domainProofs: resDomains,
+        unique: Object.freeze([Object.freeze([on, ...by])]),
+      };
+      const step: LocalResampleStep = Object.freeze({
+        kind: "resample",
+        on,
+        every,
+        tz,
+        label,
+        fill: Object.freeze({ ...fill }),
+        bucketCol,
+        by,
+        measures: Object.freeze(measures),
+      });
+      return this.#derive(nextCols, [...this.#steps, step], false, nextProof);
     };
-    const step: LocalResampleStep = Object.freeze({
-      kind: "resample",
-      on,
-      every,
-      tz,
-      label,
-      fill: Object.freeze({ ...fill }),
-      bucketCol,
-      by,
-      measures: Object.freeze(measures),
-    });
-    return this.#derive(nextCols, [...this.#steps, step], false, nextProof);
+    return typeof build === "function"
+      ? runLocalCallback(build, "agg", [this.#ns], apply)
+      : apply(build);
   }
 
   /** @internal */
@@ -6219,88 +6353,83 @@ class LocalFrameImpl {
     dropNull = false,
     modifier?: "rollup" | "cube",
   ): LocalFrame {
-    const raw = typeof build === "function"
-      ? within([this.#ns], () => (build as (r: Namespace) => unknown)(this.#ns))
-      : build;
-    if (isEx(raw) || (Array.isArray(raw) && !LOCAL_LISTED.has(raw))) {
-      fail("E-TYPE", "agg() takes a record or a function returning a record of aggregates.");
-    }
-    const entries = plainEntries(raw, "agg");
-    if (entries.length === 0 && keys.length === 0) fail("E-TYPE", "agg() needs at least one aggregate column.");
-
-    const modName = modifier === "rollup" ? "withRollup" : "withCube";
-    const keyOutCols: LocalCol[] = keys.map(([name, , col]) => {
-      if (modifier !== undefined) {
-        if (isCompositeBase(col.base)) {
-          fail("E-TYPE", `${modName}() cannot null-fill non-scalar group key ${JSON.stringify(name)} of type ${col.info.typeText} (S8).`, {
-            suggestion: `Group by scalar columns when using ${modName}() (ClickHouse cannot make Array, Map, Tuple, or JSON Nullable).`,
-          });
-        }
-        if (col.info.dtype.kind !== "nullable") {
-          return toLocalCol(makeNullableCol(name, col.base, col.info.typeText));
-        }
+    const apply = (raw: unknown): LocalFrame => {
+      if (isEx(raw) || (Array.isArray(raw) && !LOCAL_LISTED.has(raw))) {
+        fail("E-TYPE", "agg() takes a record or a function returning a record of aggregates.");
       }
-      return col;
-    });
+      const entries = plainEntries(raw, "agg");
+      if (entries.length === 0 && keys.length === 0) fail("E-TYPE", "agg() needs at least one aggregate column.");
 
-    const seen = new Set<string>(keys.map(([n]) => n));
-    const measures: (readonly [string, Node, ResultColumn])[] = [];
-    const measureExs: (readonly [string, Ex])[] = [];
-    const nextCols: LocalCol[] = [...keyOutCols];
-    const keyPassThrough = new Map<string, string>();
-    for (const [kName, kNode] of keys) {
-      if (kNode.kind === "col") keyPassThrough.set(kNode.name, kName);
-    }
+      const modName = modifier === "rollup" ? "withRollup" : "withCube";
+      const keyOutCols: LocalCol[] = keys.map(([name, , col]) => {
+        if (modifier !== undefined) {
+          if (isNonScalarOuterBase(col.base)) {
+            fail("E-TYPE", `${modName}() cannot null-fill non-scalar group key ${JSON.stringify(name)} of type ${col.info.typeText} (S8).`, {
+              suggestion: `Group by scalar columns when using ${modName}() (ClickHouse cannot make Array, Map, Tuple, or JSON Nullable).`,
+            });
+          }
+          if (col.info.dtype.kind !== "nullable") {
+            return toLocalCol(makeNullableCol(name, col.base, col.info.typeText));
+          }
+        }
+        return col;
+      });
 
-    for (const [rawName, val] of entries) {
-      const name = localColName(rawName, "agg");
-      if (seen.has(name)) fail("E-DUPCOL", `agg() names ${JSON.stringify(name)} twice.`);
-      seen.add(name);
-      const ex = assertAgg(resolveDeferred(val, this.#ns), `The column ${name}`);
-      const node = closed(ex.node, `The column ${name}`);
-      validateNode(node, true);
-      checkTemporalCasts(node, this.#cols);
-      const rt = ex.rt.kind !== "any" && ex.rt.text ? ex.rt : inferNodeRt(node, this.#cols);
-      const base = rtToBase(rt);
-      const text = rt.text || dtypeToText(base);
-      const info = node.kind === "agg"
-        ? inferAggResultCol(name, node, this.#cols)
-        : base.kind === "array" || base.kind === "map"
-          ? Object.freeze({ name, typeText: text, dtype: base })
-          : makeNullableCol(name, base, text);
-      measures.push(Object.freeze([name, node, info] as const));
-      measureExs.push(Object.freeze([name, ex] as const));
-      nextCols.push(toLocalCol(info));
-    }
+      const seen = new Set<string>(keys.map(([n]) => n));
+      const measures: (readonly [string, Node, ResultColumn])[] = [];
+      const measureExs: (readonly [string, Ex])[] = [];
+      const nextCols: LocalCol[] = [...keyOutCols];
+      const keyPassThrough = new Map<string, string>();
+      for (const [kName, kNode] of keys) {
+        if (kNode.kind === "col") keyPassThrough.set(kNode.name, kName);
+      }
 
-    const aggDomains = new Map<string, ColumnDomainProof>();
-    for (const [src, target] of keyPassThrough) {
-      const p = this.#proof.domainProofs.get(src);
-      const kept = p ? (modifier !== undefined ? stripNotNull(p) : p) : undefined;
-      if (kept) aggDomains.set(target, kept);
-    }
-    const nextProof: LocalProof = {
-      ...this.#proof,
-      domainProofs: aggDomains,
-      unique: modifier !== undefined ? Object.freeze([]) : Object.freeze([Object.freeze(keys.map(([n]) => n))]),
+      for (const [rawName, val] of entries) {
+        const name = localColName(rawName, "agg");
+        if (seen.has(name)) fail("E-DUPCOL", `agg() names ${JSON.stringify(name)} twice.`);
+        seen.add(name);
+        const ex = assertAgg(resolveDeferred(val, this.#ns), `The column ${name}`);
+        const node = closed(ex.node, `The column ${name}`);
+        validateNode(node, true);
+        checkTemporalCasts(node, this.#cols);
+        const info = inferMeasureCol(name, node, ex.rt, this.#cols);
+        measures.push(Object.freeze([name, node, info] as const));
+        measureExs.push(Object.freeze([name, ex] as const));
+        nextCols.push(toLocalCol(info));
+      }
+
+      const aggDomains = new Map<string, ColumnDomainProof>();
+      for (const [src, target] of keyPassThrough) {
+        const p = this.#proof.domainProofs.get(src);
+        const kept = p ? (modifier !== undefined ? stripNotNull(p) : p) : undefined;
+        if (kept) aggDomains.set(target, kept);
+      }
+      const nextProof: LocalProof = {
+        ...this.#proof,
+        domainProofs: aggDomains,
+        unique: modifier !== undefined ? Object.freeze([]) : Object.freeze([Object.freeze(keys.map(([n]) => n))]),
+      };
+      const keySteps = Object.freeze(keys.map(([n, node], i) => Object.freeze([n, node, keyOutCols[i]!.info] as const)));
+      const groupOrigin: LocalGroupOrigin | undefined = keys.length > 0 && modifier === undefined
+        ? Object.freeze({
+            preAgg: this,
+            keyNames: Object.freeze(keys.map(([n]) => n)),
+            keyNodes: Object.freeze(keys.map(([, node]) => node)),
+            measures: Object.freeze(measureExs),
+            dropNullKeys: dropNull,
+          })
+        : undefined;
+      return this.#derive(
+        nextCols,
+        [...this.#steps, { kind: "agg", keys: keySteps, measures: Object.freeze(measures), dropNull, ...(modifier !== undefined ? { modifier } : {}) }],
+        keys.length === 0 ? true : modifier !== undefined ? false : this.#atMostOneRow,
+        nextProof,
+        groupOrigin,
+      );
     };
-    const keySteps = Object.freeze(keys.map(([n, node], i) => Object.freeze([n, node, keyOutCols[i]!.info] as const)));
-    const groupOrigin: LocalGroupOrigin | undefined = keys.length > 0 && modifier === undefined
-      ? Object.freeze({
-          preAgg: this,
-          keyNames: Object.freeze(keys.map(([n]) => n)),
-          keyNodes: Object.freeze(keys.map(([, node]) => node)),
-          measures: Object.freeze(measureExs),
-          dropNullKeys: dropNull,
-        })
-      : undefined;
-    return this.#derive(
-      nextCols,
-      [...this.#steps, { kind: "agg", keys: keySteps, measures: Object.freeze(measures), dropNull, ...(modifier !== undefined ? { modifier } : {}) }],
-      keys.length === 0 ? true : modifier !== undefined ? false : this.#atMostOneRow,
-      nextProof,
-      groupOrigin,
-    );
+    return typeof build === "function"
+      ? runLocalCallback(build, "agg", [this.#ns], apply)
+      : apply(build);
   }
 
   /** Build `rightKeep` and `nextCols` honoring optional inline `{ select }` right-column picker (decision 0189). */
@@ -6460,8 +6589,9 @@ class LocalFrameImpl {
       }
       const lNs = makeNamespace(this.#cols, "left");
       const rNs = makeNamespace(rightFrame._cols, "right");
-      const made = within([lNs, rNs], () => (opts["where"] as (l: Namespace, r: Namespace) => unknown)(lNs, rNs));
-      this.#criteria(made, whereNodes, false);
+      runLocalCallback(opts["where"], "where", [lNs, rNs], (made) =>
+        this.#criteria(made, whereNodes, false, JOINED, rightFrame._cols),
+      );
     }
 
     const leftOutCols: LocalCol[] = how === "full"
@@ -6636,17 +6766,19 @@ class LocalFrameImpl {
     if (opts["validateMatch"] !== undefined) {
       const vm = given(opts["validateMatch"], "validateMatch", "valid", "as");
       if (typeof vm["valid"] !== "function") fail("E-TYPE", "validateMatch.valid must return a single boolean predicate.");
-      const rawValid = within([rightFrame.#ns], () => (vm["valid"] as (r: Namespace) => unknown)(rightFrame.#ns));
-      if (Array.isArray(rawValid) ? rawValid.length !== 1 : rawValid === undefined) {
-        fail("E-TYPE", "validateMatch.valid must return a single boolean predicate.");
-      }
-      const validItem = Array.isArray(rawValid) ? rawValid[0] : rawValid;
-      const validEx = assertRow(resolveDeferred(validItem, rightFrame.#ns), "A predicate");
-      if (validEx.rt.kind !== "bool" && validEx.rt.kind !== "any") {
-        fail("E-TYPE", "validateMatch.valid must return a single boolean predicate.");
-      }
-      const validNode = closed(validEx.node, "A predicate");
-      validateNode(validNode, false, true);
+      const validNode = runLocalCallback(vm["valid"], "validateMatch", [rightFrame.#ns], (rawValid) => {
+        if (Array.isArray(rawValid) ? rawValid.length !== 1 : rawValid === undefined) {
+          fail("E-TYPE", "validateMatch.valid must return a single boolean predicate.");
+        }
+        const validItem = Array.isArray(rawValid) ? rawValid[0] : rawValid;
+        const validEx = assertRow(resolveDeferred(validItem, rightFrame.#ns), "A predicate");
+        if (validEx.rt.kind !== "bool" && validEx.rt.kind !== "any") {
+          fail("E-TYPE", "validateMatch.valid must return a single boolean predicate.");
+        }
+        const node = closed(validEx.node, "A predicate");
+        validateNode(node, false, true);
+        return node;
+      });
       validate = Object.freeze({ valid: validNode, statusAs: userName(vm["as"], "validateMatch") });
     }
 
@@ -6903,10 +7035,7 @@ class LocalFrameImpl {
     }
     const rawOrder = list(opts["orderBy"]);
     const scope: FormulaScope = this.#ns;
-    const parsed: SortKey[] = rawOrder.map((rawKeyItem) => {
-      const key = typeof rawKeyItem === "function"
-        ? within([this.#ns], () => (rawKeyItem as (r: Namespace) => unknown)(this.#ns))
-        : rawKeyItem;
+    const parseKey = (key: unknown): SortKey => {
       const k = sortKey(key, (by) =>
         typeof by === "string"
           ? this.#ns[this.#has(by).info.name]!.node
@@ -6915,7 +7044,12 @@ class LocalFrameImpl {
       if (k.collate !== undefined) unsupported(`Sort collation ${JSON.stringify(k.collate)} is not supported in toLocal().`);
       validateNode(k.expr, false, false);
       return k;
-    });
+    };
+    const parsed: SortKey[] = rawOrder.map((rawKeyItem) =>
+      typeof rawKeyItem === "function"
+        ? runLocalCallback(rawKeyItem, "latestBy", [this.#ns], parseKey)
+        : parseKey(rawKeyItem),
+    );
     if (parsed.length === 0) fail("E-TYPE", "latestBy() requires at least one orderBy key.");
     const nextProof: LocalProof = {
       ...this.#proof,
@@ -7267,12 +7401,14 @@ class LocalFrameImpl {
       });
     });
 
+    const metaInfo = this.#resultMetaInfo();
     const meta: ResultMeta = Object.freeze({
       queryId: "local",
       planHash: "local",
-      complete: this.#source.meta.complete,
+      complete: metaInfo.complete,
+      ...(metaInfo.incomplete ? { incomplete: metaInfo.incomplete } : {}),
       order: data.order,
-      approximate: Object.freeze([]),
+      approximate: metaInfo.approximate,
       cache: "none" as const,
       advice: Object.freeze([]),
       ledger: this.#resolvedLedger(),
@@ -7280,13 +7416,157 @@ class LocalFrameImpl {
     const profile: Profile = {
       rows: BigInt(data.numRows),
       columns: Object.freeze(summaries),
-      complete: this.#source.meta.complete,
+      complete: metaInfo.complete,
       approximate: Object.freeze([]),
       readAt: "",
       meta,
     };
     Object.defineProperty(profile, INSPECT, { value: () => formatProfile(profile) });
     return Object.freeze(profile);
+  }
+
+  /** @internal */
+  _approximateSet(): ReadonlySet<string> {
+    const isApproxExpr = (root: Node, approxInput: ReadonlySet<string>): boolean =>
+      exprIsApprox(root, approxInput) ||
+      walkExpr(root, (n) => {
+        if (n.kind !== "subquery") return false;
+        const sub = localSubquery(n as Node);
+        return sub instanceof LocalFrameImpl && sub._approximateSet().size > 0;
+      });
+    let approx = new Set<string>(this.#source.meta.approximate ?? []);
+    for (const step of this.#steps) {
+      switch (step.kind) {
+        case "select":
+          approx = new Set(step.names.filter((n) => approx.has(n)));
+          break;
+        case "project":
+          approx = new Set(step.entries.filter(([, expr]) => isApproxExpr(expr, approx)).map(([n]) => n));
+          break;
+        case "rename":
+          approx = new Set([...approx].map((n) => step.mapping.get(n) ?? n));
+          break;
+        case "assign": {
+          const next = new Set(approx);
+          for (const [name, expr] of step.entries) {
+            if (isApproxExpr(expr, approx)) next.add(name);
+            else next.delete(name);
+          }
+          approx = next;
+          break;
+        }
+        case "explode":
+          if (step.as !== step.col && approx.has(step.col)) approx.add(step.as);
+          break;
+        case "unpivot": {
+          const anyApprox = step.columns.some((c) => approx.has(c));
+          for (const c of step.columns) approx.delete(c);
+          if (anyApprox) approx.add(step.valueCol.info.name);
+          break;
+        }
+        case "agg": {
+          const next = new Set<string>();
+          for (const [name, expr] of step.keys) if (isApproxExpr(expr, approx)) next.add(name);
+          for (const [name, expr] of step.measures) if (isApproxExpr(expr, approx)) next.add(name);
+          approx = next;
+          break;
+        }
+        case "resample": {
+          const next = new Set<string>();
+          if (approx.has(step.on)) next.add(step.bucketCol.info.name);
+          for (const bk of step.by) if (approx.has(bk)) next.add(bk);
+          for (const [name, expr] of step.measures) if (isApproxExpr(expr, approx)) next.add(name);
+          approx = next;
+          break;
+        }
+        case "join": {
+          const rightApprox = step.right._approximateSet();
+          const next = new Set<string>();
+          for (const lc of step.leftOutCols) {
+            if (approx.has(lc.info.name)) next.add(lc.info.name);
+          }
+          if (step.how === "full") {
+            for (const [lk, rk] of step.pairs) {
+              if (approx.has(lk) || rightApprox.has(rk)) next.add(lk);
+            }
+          }
+          for (const rk of step.rightKeep) {
+            const srcName = step.right._cols[rk.srcIdx]!.info.name;
+            if (rightApprox.has(srcName)) next.add(rk.col.info.name);
+          }
+          approx = next;
+          break;
+        }
+        case "asofJoin": {
+          const rightApprox = step.right._approximateSet();
+          const next = new Set<string>();
+          for (const lc of step.leftOutCols) {
+            if (approx.has(lc.info.name)) next.add(lc.info.name);
+          }
+          for (const rk of step.rightKeep) {
+            const srcName = step.right._cols[rk.srcIdx]!.info.name;
+            if (rightApprox.has(srcName)) next.add(rk.col.info.name);
+          }
+          if (step.statusCol && step.validate && isApproxExpr(step.validate.valid, rightApprox)) {
+            next.add(step.statusCol.info.name);
+          }
+          approx = next;
+          break;
+        }
+        case "union": {
+          const next = new Set<string>(approx);
+          for (const other of step.others) {
+            for (const n of other._approximateSet()) next.add(n);
+          }
+          approx = next;
+          break;
+        }
+        default:
+          break;
+      }
+    }
+    return approx;
+  }
+
+  /** @internal */
+  _completeness(): { readonly complete: Completeness; readonly incomplete?: ResultMeta["incomplete"] } {
+    let complete: Completeness = this.#source.meta.complete;
+    let incomplete: ResultMeta["incomplete"] = this.#source.meta.incomplete;
+    const merge = (other: { readonly complete: Completeness; readonly incomplete?: ResultMeta["incomplete"] }): void => {
+      if (complete === false) {
+        if (!incomplete && other.complete === false && other.incomplete) incomplete = other.incomplete;
+      } else if (other.complete === false) {
+        complete = false;
+        incomplete = other.incomplete;
+      } else if (complete === "unknown") {
+        if (!incomplete && other.complete === "unknown" && other.incomplete) incomplete = other.incomplete;
+      } else if (other.complete === "unknown") {
+        complete = "unknown";
+        incomplete = other.incomplete;
+      }
+    };
+    for (const step of this.#steps) {
+      if (step.kind === "sample") {
+        if (complete !== false) {
+          complete = false;
+          incomplete = undefined;
+        }
+      } else if (step.kind === "join" || step.kind === "asofJoin") {
+        merge(step.right._completeness());
+      } else if (step.kind === "union") {
+        for (const other of step.others) merge(other._completeness());
+      }
+    }
+    return incomplete ? { complete, incomplete } : { complete };
+  }
+
+  #resultMetaInfo(): LocalResultMetaInfo {
+    const { complete, incomplete } = this._completeness();
+    const approx = this._approximateSet();
+    const approximate = Object.freeze(
+      approx.size ? this.#cols.map((c) => c.info.name).filter((n) => approx.has(n)) : [],
+    );
+    return incomplete ? { complete, incomplete, approximate } : { complete, approximate };
   }
 
   ledger(): Ledger {
@@ -7316,25 +7596,33 @@ class LocalFrameImpl {
   collect(options?: unknown): Table {
     const nowNs = this.#nowOption(options, "collect");
     const data = this._run(nowNs);
-    return buildTable(data, this.#source.meta, this.#resolvedLedger());
+    return buildTable(data, this.#resultMetaInfo(), this.#resolvedLedger());
   }
 
   toArrow(options?: unknown): Uint8Array {
     const nowNs = this.#nowOption(options, "toArrow");
     const data = this._run(nowNs);
-    return buildTable(data, this.#source.meta, this.#resolvedLedger()).toArrow();
+    return buildTable(data, this.#resultMetaInfo(), this.#resolvedLedger()).toArrow();
   }
 
   #head(limit: number, nowNs: bigint | undefined): Table {
     const data = this._run(nowNs);
     const cut = Math.min(limit, data.numRows);
+    const base = this.#resultMetaInfo();
+    const metaInfo: LocalResultMetaInfo = data.numRows > limit
+      ? {
+          complete: false,
+          incomplete: base.complete === false && base.incomplete ? base.incomplete : Object.freeze({ reason: "limit" as const }),
+          approximate: base.approximate,
+        }
+      : base;
     const sliced: LocalData = {
       cols: data.cols,
       colData: data.colData.map((col) => col.slice(0, cut)),
       numRows: cut,
       order: data.order,
     };
-    return buildTable(sliced, this.#source.meta, this.#resolvedLedger());
+    return buildTable(sliced, metaInfo, this.#resolvedLedger());
   }
 
   head(n?: number, options?: unknown): Table {
@@ -7356,7 +7644,7 @@ class LocalFrameImpl {
     const data = this._run(nowNs);
     if (data.numRows === 0) fail("E-LAW", "one() expected exactly 1 row, got 0 rows.");
     if (data.numRows > 1) fail("E-LAW", `one() expected 1 row, got ${data.numRows} rows.`);
-    return buildTable(data, this.#source.meta, this.#resolvedLedger()).toObjects()[0]!;
+    return buildTable(data, this.#resultMetaInfo(), this.#resolvedLedger()).toObjects()[0]!;
   }
 
   maybeOne(options?: unknown): Record<string, unknown> | undefined {
@@ -7364,7 +7652,7 @@ class LocalFrameImpl {
     const data = this._run(nowNs);
     if (data.numRows === 0) return undefined;
     if (data.numRows > 1) fail("E-LAW", `maybeOne() expected at most 1 row, got ${data.numRows} rows.`);
-    return buildTable(data, this.#source.meta, this.#resolvedLedger()).toObjects()[0]!;
+    return buildTable(data, this.#resultMetaInfo(), this.#resolvedLedger()).toObjects()[0]!;
   }
 
   scalar(column?: unknown, options?: unknown): unknown {
