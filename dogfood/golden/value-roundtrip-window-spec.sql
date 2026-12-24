@@ -21,9 +21,9 @@ SELECT _chdf_2.`_chdf_b1` AS `workflow`, _chdf_2.`_chdf_b0` AS `id`, _chdf_2.`_c
 -- since DateTime('UTC') = "1767225600"
 -- on the fixture:
 --   workflow	id	duration_s	wf_total_s	cum_s	roll2_s	prev_s	next_s	scaled_unit
---   ci	101	48	331	48	48	\N	52	1.00
---   ci	102	52	331	100	50	48	70	1.00
---   dependabot-updates	108	55	108	55	55	\N	53	1.00
---   dependabot-updates	109	53	108	108	54	55	\N	1.00
---   dogfood	105	30	64	30	30	\N	34	1.00
---   dogfood	106	34	64	64	32	30	\N	1.00
+--   ci	101	48	331	48	48	\N	52	1
+--   ci	102	52	331	100	50	48	70	1
+--   dependabot-updates	108	55	108	55	55	\N	53	1
+--   dependabot-updates	109	53	108	108	54	55	\N	1
+--   dogfood	105	30	64	30	30	\N	34	1
+--   dogfood	106	34	64	64	32	30	\N	1

@@ -86,7 +86,8 @@ function formatCell(value: unknown): string | null {
       return (value as { toISOString(): string }).toISOString();
     }
     if ("unscaled" in value && "scale" in value) {
-      return String(value);
+      const s = String(value);
+      return s.includes(".") ? s.replace(/\.?0+$/, "") : s;
     }
   }
   return String(value);
