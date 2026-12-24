@@ -592,7 +592,7 @@
       "example": "r.price.mul(r.qty)"
     },
     "div": {
-      "summary": "True division (`/`) returning `Float64` (or exact `Decimal` with NULL on zero divisor).",
+      "summary": "True division (`/`) returning `Float64` (or exact `Decimal` with NULL on zero divisor). Decimal division keeps the decimal places of the dividend (or of the divisor when the dividend is an integer, S13); cast the dividend to `Float64` or a wider `Decimal` to keep more places.",
       "example": "r.volume.div(r.sales)"
     },
     "rdiv": {
@@ -784,7 +784,7 @@
       "example": "r.price.sumOrNull()"
     },
     "mean": {
-      "summary": "Arithmetic mean of non-NULL values (returns `NULL` on empty input).",
+      "summary": "Arithmetic mean of non-NULL values (returns `NULL` on empty input). On a `Decimal` column, `mean()` keeps the column's decimal places (S13); cast the column first to keep more places.",
       "example": "r.price.mean()"
     },
     "median": {
@@ -816,7 +816,7 @@
       "example": "r.x.corr(r.y)"
     },
     "wavg": {
-      "summary": "Weighted average `sum(x * w) / sum(w)` over rows where both value and weight are non-NULL.",
+      "summary": "Weighted average `sum(x * w) / sum(w)` over rows where both value and weight are non-NULL. On a Decimal value column, the result keeps the value column's decimal places (S13); cast the value column first to keep more.",
       "example": "r.px.wavg(r.qty)"
     },
     "ewm": {

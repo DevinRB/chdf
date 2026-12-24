@@ -106,7 +106,7 @@ test("§3.2: guide() lists every law and semantic rule verbatim from LAWS.md", (
 
 test("§3.2: guide() documents every error and advisory code in errors.json with trigger and fix", () => {
   const { codes } = file<ErrorsFile>("errors.json");
-  assert.equal(Object.keys(codes).length, 46);
+  assert.equal(Object.keys(codes).length, 47);
   for (const [code, entry] of Object.entries(codes)) {
     const line = under("Codes").find((l) => l.startsWith(`${code}. `));
     assert.ok(line?.includes(entry.when) && line.endsWith(` Fix: ${entry.fix}`), `${code}: ${line}`);
@@ -831,3 +831,36 @@ test("§3.2 [fixture]: (decision 0198, #599) guide() / lookupDoc() explain when 
   assert.match(rollSummary, /measure role/i);
   assert.match(rollSummary, /count\(\)/);
 });
+
+test("§3.2 [fixture]: (decision 0199, #600) guide() / lookupDoc() explain decimal places and casting for div, mean, and wavg while preserving wavg's first sentence", () => {
+  const docsFile = file<DocsFile>("docs.json");
+  const divSummary = docsFile.operators.div!.summary;
+  const meanSummary = docsFile.operators.mean!.summary;
+  const wavgSummary = docsFile.operators.wavg!.summary;
+
+  assert.match(divSummary, /decimal places/i);
+  assert.match(divSummary, /dividend/i);
+  assert.match(divSummary, /divisor/i);
+  assert.match(divSummary, /Float64/);
+  assert.match(divSummary, /cast/i);
+  assert.match(divSummary, /S13/);
+
+  assert.match(meanSummary, /Decimal/);
+  assert.match(meanSummary, /decimal places/i);
+  assert.match(meanSummary, /cast/i);
+  assert.match(meanSummary, /S13/);
+
+  assert.ok(
+    wavgSummary.startsWith("Weighted average `sum(x * w) / sum(w)` over rows where both value and weight are non-NULL."),
+    `wavg first sentence changed: ${wavgSummary}`,
+  );
+  assert.match(wavgSummary, /Decimal/);
+  assert.match(wavgSummary, /decimal places/i);
+  assert.match(wavgSummary, /cast/i);
+  assert.match(wavgSummary, /S13/);
+
+  const codeEntry = file<ErrorsFile>("errors.json").codes["A-DECIMAL-SCALE"];
+  assert.ok(codeEntry, "A-DECIMAL-SCALE must exist in errors.json");
+  assert.ok(under("Codes").some((l) => l.startsWith("A-DECIMAL-SCALE. ")), "guide() must list A-DECIMAL-SCALE");
+});
+
