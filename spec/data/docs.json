@@ -313,7 +313,7 @@
     },
     "asofJoin": {
       "summary": "Join each left row to the nearest right row in time (supports mapped `on` keys, role-defaulted `tieBreak` from `tieBreakSeq`/`uniqueOrder`/`uniqueKeys`, inline `{ select }`, and optional `recordedAt` guard).",
-      "example": ".asofJoin(quotes, { on: { sym: \"ticker\" }, time: \"ts\", select: [\"bid\", \"ask\"] })"
+      "example": ".asofJoin(quotes, { on: { sym: \"ticker\" }, time: [\"ts\", \"ts\"], tieBreak: \"unique\", select: [\"bid\", \"ask\"] })"
     },
     "union": {
       "summary": "Vertically concatenate two or more frames that share matching column names, types, and nullability (`UNION ALL`).",
@@ -1269,7 +1269,7 @@
       "example": "createModel(conn, { default: { uk_price_paid: { measures: { sales: count() } } } })"
     },
     "summarize": {
-      "summary": "Query a semantic table or frame (directly or as a typed pipeable pack function) by named dimensions and measures with static measure/dimension return types, `having`, keyset `cursor`, `totals`, and period `compare`, automatically stamping measure additivity roles.",
+      "summary": "Query a semantic table or frame (directly or as a typed pipeable pack function) by named dimensions and measures with static measure/dimension return types, `having`, keyset `cursor`, `totals`, and period `compare`, automatically stamping measure additivity roles. When `orderBy` is omitted, sorts ascending (`NULLS LAST`) by its `by` columns (and time bucket when `every` is set).",
       "signature": "summarize(tableOrFrame, { by?, where?, having?, measures, orderBy?, limit?, cursor?, totals?, compare? })",
       "example": "housing.db.default.uk_price_paid.summarize({ by: [\"saleYear\"], measures: [\"sales\", \"avgPrice\"] })"
     },
@@ -1532,6 +1532,11 @@
       "summary": "Derive deterministic, frozen JSON Schemas (`parameters` and `row`) from a `CompiledQuery`, `SealedEntry`, `EndpointSpec`, `Frame`, `Table`, or `SemanticModel` (`@chdf/chdf/io`).",
       "signature": "toJsonSchema(input, { draft?, bigintAsString?, additionalProperties?, policy?, table? }?)",
       "example": "toJsonSchema(frame, { draft: \"2020-12\" })"
+    },
+    "wireParams": {
+      "summary": "Encode a compiled query's bound parameters (and zero-valued presence flags for omitted optional parameters, S26) into the ClickHouse HTTP wire-text parameter map.",
+      "signature": "wireParams(compiled)",
+      "example": "wireParams(frame.sql())"
     },
     "ts.rollingStats": {
       "summary": "Add causal trailing rolling mean, standard deviation, min, and max columns over a time or row window.",

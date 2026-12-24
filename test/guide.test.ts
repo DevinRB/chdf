@@ -603,4 +603,218 @@ test("L10 [fixture]: (decision 0100, 0181, #568) docs.json removes phantom defin
   }
 });
 
+test("L10 [fixture]: (#598) guide prints valid calls for the six fixed signatures, summarize() default sort order, and wireParams", () => {
+  const docsFile = file<DocsFile>("docs.json");
+  const builtinSection = under("Built-ins");
+  const optionSection = under("Option Shapes");
+
+  // 1. asofJoin example & option shape
+  assert.equal(
+    docsFile.verbs["asofJoin"]!.example,
+    '.asofJoin(quotes, { on: { sym: "ticker" }, time: ["ts", "ts"], tieBreak: "unique", select: ["bid", "ask"] })',
+  );
+  const asofOptLine = optionSection.find((l) => l.startsWith("asofJoin(right, opts):"));
+  assert.ok(asofOptLine, "missing asofJoin option shape line");
+  assert.ok(!asofOptLine.includes('"nearest"'), `asofJoin option line must not advertise "nearest": ${asofOptLine}`);
+  assert.ok(asofOptLine.includes('direction?: "backward" | "forward"'), asofOptLine);
+  assert.ok(asofOptLine.includes("tieBreak?:") && asofOptLine.includes("on?:") && asofOptLine.includes("select?"), asofOptLine);
+
+  // 2. Positional vs record parameters driven by functions.json `positional` marker
+  assert.ok(
+    builtinSection.some((l) => l.startsWith('dt.diff(other: Lit<TDate> | Placeholder<string>, unit: "d" | "w" | "mo" | "q" | "y") on date:')),
+    "dt.diff(date) must show unit positionally",
+  );
+  assert.ok(
+    builtinSection.some((l) => l.startsWith('dt.diff(other: Lit<T> | Placeholder<string>, unit: "mo" | "q" | "y", { tz?: string }) on time:')),
+    "dt.diff(time) must show unit positionally and tz in options record",
+  );
+  assert.ok(
+    builtinSection.some((l) => l.startsWith("dt.toUnixTimestamp(unit?: UnixTimestampUnit) on ")),
+    "dt.toUnixTimestamp must show unit? positionally",
+  );
+  assert.ok(
+    builtinSection.some((l) => l.startsWith("tupleField(field: Name) on tuple:")),
+    "tupleField must show field positionally",
+  );
+  assert.ok(
+    builtinSection.some((l) => l.startsWith("dt.parse({ tz?: string, format?: string, type?: TypeSpec<U, boolean> }) on string:")),
+    "dt.parse must show tz, format, and type inside a single options record",
+  );
+
+  // 3. summarize() default sort order & wireParams helper entry
+  const summarizeSummary = docsFile.helpers["summarize"]!.summary;
+  assert.match(summarizeSummary, /orderBy.*omitted.*ascending.*NULLS LAST.*by/is);
+  assert.ok(text.includes("summarize:") && text.includes("NULLS LAST"), "guide() must document summarize() default sort order");
+
+  const wpHits = lookupDoc("wireParams");
+  assert.equal(wpHits.length, 1, "expected exactly one lookupDoc entry for wireParams");
+  assert.equal(wpHits[0]!.category, "helper");
+  assert.equal(wpHits[0]!.signature, "wireParams(compiled)");
+  assert.equal(wpHits[0]!.example, "wireParams(frame.sql())");
+  assert.ok(help("wireParams").includes("wireParams (helper)"));
+});
+
+test("L10 [fixture]: (#598) every verb and built-in example in docs.json compiles offline against a fixture frame", () => {
+  const docsFile = file<DocsFile>("docs.json");
+  const { t, tableRef, param } = core;
+
+  const mainCols = {
+    id: t.Int64,
+    price: t.Float64,
+    avgPrice: t.Float64,
+    date: t.Date,
+    created_at: t.DateTime64(3, "UTC"),
+    merged_at: t.Nullable(t.DateTime64(3, "UTC")),
+    ts: t.DateTime64(3, "UTC"),
+    ts_str: t.String,
+    town: t.String,
+    type: t.String,
+    region: t.String,
+    city: t.String,
+    postcode1: t.String,
+    addr1: t.String,
+    addr2: t.String,
+    tmp_x: t.Int32,
+    pnl_a: t.Float64,
+    pnl_b: t.Float64,
+    rate_pnl: t.Float64,
+    credit_pnl: t.Float64,
+    blocked_by: t.Nullable(t.Int32),
+    ci: t.Nullable(t.String),
+    closes: t.Nullable(t.Int32),
+    milestone: t.String,
+    status: t.String,
+    symbol: t.String,
+    sym: t.String,
+    active: t.Bool,
+    close: t.Float64,
+    open: t.Float64,
+    high: t.Float64,
+    low: t.Float64,
+    sales: t.Float64,
+    volume: t.Float64,
+    title: t.String,
+    repo_name: t.String,
+    number: t.Int32,
+    path: t.String,
+    name: t.String,
+    nick: t.Nullable(t.String),
+    tags_csv: t.String,
+    code: t.String,
+    url: t.String,
+    body: t.String,
+    email: t.String,
+    tags: t.Array(t.String),
+    scores: t.Array(t.Float64),
+    matrix: t.Array(t.Array(t.Int32)),
+    labels: t.Map(t.String, t.String),
+    log_ret: t.Float64,
+    variance: t.Float64,
+    z: t.Float64,
+    delta: t.Float64,
+    count: t.Int64,
+    a: t.Float64,
+    b: t.Float64,
+    num: t.Float64,
+    den: t.Float64,
+    score: t.Float64,
+    raw_score: t.String,
+    payload: t.JSON,
+    pair: t.Tuple(t.Int64, t.String),
+    rec: t.Tuple({ price: t.Float64, qty: t.Int64 }),
+    fund_id: t.String,
+    day: t.Date,
+    year: t.Int32,
+    quarter: t.Int32,
+    repo: t.String,
+    ip: t.IPv4,
+    uid: t.UUID,
+    dec: t.Decimal(18, 4),
+  };
+
+  const frame = tableRef("analytics.orders", mainCols);
+  const trades = tableRef("analytics.trades", mainCols).withRoles({
+    entityKeys: ["symbol"],
+    eventTime: "ts",
+    uniqueOrder: true,
+  });
+  const right = tableRef("analytics.right_tbl", { id: t.Int64, name: t.String });
+  const dim = tableRef("analytics.dim_tbl", { symbol: t.String, sector: t.String });
+  const other = tableRef("analytics.other_tbl", { symbol: t.String, price: t.Float64 });
+  const days = tableRef("analytics.days", { day: t.Date });
+  const scenarios = tableRef("analytics.scenarios", { start_day: t.Date });
+  const activeUsers = tableRef("analytics.active_users", { year: t.Int32, quarter: t.Int32 });
+  const exclusions = tableRef("analytics.exclusions", { symbol: t.String });
+  const quotes = tableRef("analytics.quotes", { ticker: t.String, ts: t.DateTime64(3, "UTC"), bid: t.Float64, ask: t.Float64 });
+  const db = { analytics: { orders: frame, events: frame } };
+
+  // Preconditioned receivers for verbs whose semantics require an existing proof or parameter reference.
+  const verbReceivers: Readonly<Record<string, core.AnyFrame>> = {
+    bind: frame.filter((r) => r.repo.eq(param("repo", t.String))),
+    expect: frame.dedup("id"),
+  };
+
+  // Strictly minimal allowlist: only TS-only generic syntax that JS `new Function` cannot parse verbatim.
+  const verbTransforms: Readonly<Record<string, { readonly code: string; readonly reason: string }>> = {
+    typed: { code: "frame.typed()", reason: "TypeScript-only generic type argument <MySchema> is erased at runtime." },
+  };
+
+  const env: Record<string, unknown> = {
+    ...core,
+    console: { log: () => undefined },
+    frame,
+    right,
+    dim,
+    other,
+    days,
+    scenarios,
+    activeUsers,
+    exclusions,
+    quotes,
+    frameA: frame,
+    frameB: frame,
+    trades,
+    events: frame,
+    metrics: frame,
+    db,
+  };
+  const envKeys = Object.keys(env);
+  const envVals = envKeys.map((k) => env[k]);
+  const failures: string[] = [];
+
+  for (const [name, entry] of Object.entries(docsFile.verbs)) {
+    const raw = entry.example;
+    if (!raw) {
+      failures.push(`verb ${name}: missing example`);
+      continue;
+    }
+    const expr = verbTransforms[name]?.code ?? raw;
+    const base = verbReceivers[name] ?? frame;
+    const body = expr.startsWith(".") ? `return _base${expr}.sql();` : `const _r = (${expr}); return _r && typeof _r.sql === "function" ? _r.sql() : _r;`;
+    try {
+      const fn = new Function("_base", ...envKeys, body) as (...args: unknown[]) => unknown;
+      fn(base, ...envVals);
+    } catch (err) {
+      failures.push(`verb ${name} (${raw}): ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  for (const [name, entry] of Object.entries(docsFile.builtins)) {
+    const raw = entry.example;
+    if (!raw) {
+      failures.push(`builtin ${name}: missing example`);
+      continue;
+    }
+    try {
+      const fn = new Function(...envKeys, `return frame.select({ _out: (r) => (${raw}) }).sql();`) as (...args: unknown[]) => unknown;
+      fn(...envVals);
+    } catch (err) {
+      failures.push(`builtin ${name} (${raw}): ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  assert.deepEqual(failures, [], `docs.json examples failed to compile:\n${failures.join("\n")}`);
+});
+
+
 
