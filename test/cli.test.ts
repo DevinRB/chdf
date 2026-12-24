@@ -1189,6 +1189,215 @@ test("L8, L10, L11 [fixture]: chdf seal writes endpoints.sig for --sign-key-env 
   }
 });
 
+test("L8, L11, L15 [fixture]: (#618) chdf check --require-causal forwards recordedAsOf and vintagePolicy, and chdf explain pipeline/ast/syntax handles optional params, settings, single-open --local, and probe cleanup", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const work = mkdtempSync(join(tmpdir(), "chdf-cli-618-"));
+  const indexPath = join(ROOT, "src/index.ts").replace(/\\/g, "/");
+  const sourcesPath = join(ROOT, "src/sources.ts").replace(/\\/g, "/");
+  const cliEntry = join(ROOT, "src/cli.ts");
+  try {
+    // 1. chdf check --require-causal forwards recordedAsOf AND vintagePolicy consistently with chdf seal --require-causal
+    const causalMod = join(work, "causal-618.ts");
+    writeFileSync(
+      causalMod,
+      [
+        `import { law, t, tableRef } from ${JSON.stringify(indexPath)};`,
+        `const left = tableRef("mkt", "orders", { sym: t.String, ts: t.DateTime64(3, "UTC"), decision_rec: t.DateTime64(3, "UTC"), px: t.Float64 }).withRoles({ entityKeys: ["sym"], eventTime: "ts" });`,
+        `const right = tableRef("mkt", "vintages", { sym: t.String, ts: t.DateTime64(3, "UTC"), known_at: t.DateTime64(3, "UTC"), r_rec: t.DateTime64(3, "UTC"), val: t.Float64 }).withRoles({ entityKeys: ["sym"], eventTime: "ts", knownAt: "known_at", recordedAt: "r_rec" });`,
+        // Passes strict causal check ONLY when recordedAsOf: "decision_rec" is forwarded!
+        `export const withRecordedAsOf = left.asofJoin(right, { on: "sym", time: ["ts", "known_at"], recordedAt: ["decision_rec", "r_rec"], tieBreak: "unique" }).expect(law.causal({ recordedAsOf: "decision_rec" }));`,
+        // Passes causal check ONLY when vintagePolicy: "allowBackfill" is forwarded!
+        `export const withAllowBackfill = left.asofJoin(right, { on: "sym", time: ["ts", "known_at"], tieBreak: "unique" }).expect(law.causal({ vintagePolicy: "allowBackfill" }));`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    const checkIo = captureIo();
+    assert.equal(await runCli(["check", causalMod, "--require-causal", "--json"], checkIo.io), 0, checkIo.err.join("\n"));
+    const checkPayload = JSON.parse(checkIo.out.join("\n")) as { ok: number; failed: number; queries: { alias: string; ok: boolean }[] };
+    assert.equal(checkPayload.ok, 2);
+    assert.equal(checkPayload.failed, 0);
+
+    // Confirm parity with chdf seal --require-causal
+    const sealOut = join(work, "sealed-causal");
+    const sealIo = captureIo();
+    assert.equal(
+      await runCli(["seal", causalMod, "--target", "direct", "--out", sealOut, "--require-causal", "--json"], sealIo.io),
+      0,
+      sealIo.err.join("\n"),
+    );
+    assert.equal(JSON.parse(sealIo.out.join("\n")).queries, 2);
+
+    // 2. chdf explain --mode pipeline|ast|syntax supports unbound param.optional() and rejects missing required param with E-UNBOUND
+    const csvPath = join(work, "items.csv");
+    writeFileSync(csvPath, "id,label\n1,a\n2,b\n3,c\n", "utf8");
+    const optMod = join(work, "opt-explain.ts");
+    writeFileSync(
+      optMod,
+      [
+        `import { param, t } from ${JSON.stringify(indexPath)};`,
+        `export const withOptional = (f: any) => f.filter((r: any) => r.id.gt(param.optional("minId", t.Int64)));`,
+        `export const withRequired = (f: any) => f.filter((r: any) => r.id.gt(param("reqId", t.Int64)));`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    for (const mode of ["pipeline", "ast", "syntax"] as const) {
+      const io = captureIo();
+      assert.equal(
+        await runCli(["explain", optMod, "withOptional", "--file", csvPath, "--mode", mode, "--json"], io.io),
+        0,
+        `explain --mode ${mode} with unbound optional param failed: ${io.err.join("\n")}`,
+      );
+      const parsed = JSON.parse(io.out.join("\n")) as { mode: string; sql: string; output: string };
+      assert.equal(parsed.mode, mode);
+      assert.ok(parsed.output.length > 0, `expected non-empty output for --mode ${mode}`);
+      assert.ok(!parsed.sql.includes("_chdf_has_minId"), `unbound optional param should be omitted in --mode ${mode}`);
+    }
+
+    // Binding the optional param explicitly via --param includes it in EXPLAIN
+    const boundOptIo = captureIo();
+    assert.equal(
+      await runCli(["explain", optMod, "withOptional", "--file", csvPath, "--mode", "syntax", "--param", "minId=2", "--json"], boundOptIo.io),
+      0,
+      boundOptIo.err.join("\n"),
+    );
+    assert.ok(JSON.parse(boundOptIo.out.join("\n")).sql.includes("{minId:Int64}"));
+
+    // Missing required parameter fails with E-UNBOUND
+    const missingReqIo = captureIo();
+    assert.equal(await runCli(["explain", optMod, "withRequired", "--file", csvPath, "--mode", "pipeline", "--json"], missingReqIo.io), 1);
+    assert.equal(JSON.parse(missingReqIo.err.join("\n")).error.code, "E-UNBOUND");
+
+    // 3. chdf explain --mode pipeline|ast|syntax forwards compiled.settings to ClickHouse
+    const enc = new TextEncoder();
+    const rbStr = (s: string): number[] => {
+      const b = [...enc.encode(s)];
+      return [b.length, ...b];
+    };
+    const explainPayload = new Uint8Array([
+      1,
+      ...rbStr("explain"),
+      ...rbStr("String"),
+      ...rbStr("Expression (Projection)"),
+    ]);
+    const seenUrls: string[] = [];
+    const seenBodies: string[] = [];
+    const server = createServer((req, res) => {
+      seenUrls.push(req.url ?? "");
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        seenBodies.push(Buffer.concat(chunks).toString("utf8"));
+        res.writeHead(200, { "content-type": "application/octet-stream" });
+        res.end(Buffer.from(explainPayload));
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    const mockUrl = `http://127.0.0.1:${addr.port}`;
+    try {
+      const settingsMod = join(work, "settings-explain.ts");
+      writeFileSync(
+        settingsMod,
+        [
+          `import { t } from ${JSON.stringify(indexPath)};`,
+          `import { icebergS3 } from ${JSON.stringify(sourcesPath)};`,
+          `export const q = icebergS3({ namedCollection: "lake_nc", timeTravel: { snapshotId: "42" }, columns: { id: t.Int32 } });`,
+        ].join("\n"),
+        "utf8",
+      );
+      for (const mode of ["pipeline", "ast", "syntax"] as const) {
+        const io = captureIo();
+        assert.equal(
+          await runCli(["explain", settingsMod, "--url", mockUrl, "--mode", mode], io.io),
+          0,
+          io.err.join("\n"),
+        );
+        assert.match(seenUrls.at(-1) ?? "", /iceberg_snapshot_id=42/, `expected compiled.settings forwarded on --mode ${mode}`);
+        assert.match(seenUrls.at(-1) ?? "", /use_iceberg_partition_pruning=1/, `expected partition pruning setting forwarded on --mode ${mode}`);
+        assert.match(seenBodies.at(-1) ?? "", new RegExp(`^EXPLAIN ${mode.toUpperCase()} `));
+      }
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+
+    // 4. chdf explain --mode pipeline|ast|syntax --local --path <persistDir> with factory opens chDB ONCE (no double-open lock crash)
+    const dbPath = join(work, "chdb_explain_618");
+    const chdbModUrl = new URL("../src/chdb.ts", import.meta.url).href;
+    const seedScript = `
+      const { connectLocal } = await import(${JSON.stringify(chdbModUrl)});
+      const c = await connectLocal({ path: ${JSON.stringify(dbPath)}, database: "exp_618" });
+      try {
+        await c.exec("CREATE TABLE events (id UInt64, msg String) ENGINE = MergeTree ORDER BY id");
+        await c.exec("INSERT INTO events VALUES (1, 'hello'), (2, 'world')");
+      } finally {
+        await c.disconnect();
+      }
+    `;
+    const seeded = spawnSync(process.execPath, ["--input-type=module", "-e", seedScript], { encoding: "utf8" });
+    assert.equal(seeded.status, 0, seeded.stderr);
+
+    const localFactoryMod = join(work, "local-factory-explain.ts");
+    writeFileSync(
+      localFactoryMod,
+      [
+        `import { param, t } from ${JSON.stringify(indexPath)};`,
+        `export default (conn: any) => conn.db.exp_618.events.filter((r: any) => r.id.gt(param.optional("minId", t.UInt64)));`,
+      ].join("\n"),
+      "utf8",
+    );
+    for (const mode of ["pipeline", "ast", "syntax"] as const) {
+      const res = spawnSync(
+        process.execPath,
+        [cliEntry, "explain", localFactoryMod, "--local", "--path", dbPath, "--db", "exp_618", "--mode", mode, "--json"],
+        { cwd: ROOT, encoding: "utf8" },
+      );
+      assert.equal(res.status, 0, `explain --local --path --mode ${mode} failed: ${res.stderr}`);
+      const payload = JSON.parse(res.stdout) as { mode: string; output: string };
+      assert.equal(payload.mode, mode);
+      assert.ok(payload.output.length > 0);
+    }
+
+    // 5. Failing probe() in snapshot connection closes transport cleanly without leaking temp dirs
+    const badSnapPath = join(work, "snap-618.json");
+    writeFileSync(
+      badSnapPath,
+      JSON.stringify(
+        snapshotOf({
+          serverVersion: "26.8.1.1",
+          pulledAt: "2026-01-01T00:00:00Z",
+          tables: [{ database: "d", name: "t", engine: "Memory", create_table_query: "", sorting_key: "", partition_key: "", primary_key: "", total_rows: "0", total_bytes: "0" }],
+          columns: [{ database: "d", table: "t", name: "id", type: "Int32", position: "1", default_kind: "", default_expression: "", comment: "" }],
+        }),
+      ),
+      "utf8",
+    );
+    const failServer = createServer((_req, res) => {
+      res.writeHead(500, { "content-type": "text/plain" });
+      res.end("Code: 999. DB::Exception: synthetic probe failure");
+    });
+    await new Promise<void>((r) => failServer.listen(0, "127.0.0.1", () => r()));
+    const failAddr = failServer.address();
+    assert.ok(failAddr && typeof failAddr !== "string");
+    try {
+      const failMod = join(work, "fail-probe-explain.ts");
+      writeFileSync(failMod, `export default (conn: any) => conn.db.d.t;\n`, "utf8");
+      const failIo = captureIo();
+      assert.equal(
+        await runCli(["explain", failMod, "--snapshot", badSnapPath, "--url", `http://127.0.0.1:${failAddr.port}`, "--mode", "plan"], failIo.io),
+        1,
+      );
+      assert.match(failIo.err.join("\n"), /synthetic probe failure|E-SERVER|E-NETWORK/);
+    } finally {
+      await new Promise<void>((r) => failServer.close(() => r()));
+    }
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
 
 
 

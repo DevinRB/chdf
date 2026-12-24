@@ -815,7 +815,7 @@ export const apdex: (opts: ApdexOptions) => Agg<TFloat, true> = /* @__PURE__ */ 
     const satisfied = count().where(satPred).cast(t.Float64);
     const tolerated = count().where(tolPred).cast(t.Float64);
     const total = count().cast(t.Float64);
-    return satisfied.add(tolerated.mul(0.5)).div(total) as unknown as Agg<TFloat, true>;
+    return satisfied.add(tolerated.mul(0.5)).div(total.nullIf(0)) as unknown as Agg<TFloat, true>;
   },
 );
 

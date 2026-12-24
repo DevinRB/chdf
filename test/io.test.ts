@@ -1114,4 +1114,45 @@ test("L5, L10 [fixture]: (decision 0182, #570) toCsv, toTsv, and toNdjson accept
   assert.equal(toLocal(anyTbl).filter((r) => r["tag"]!.eq("beta")).collect().numRows, 1);
 });
 
+test("L5, L10 [fixture]: (#618) toNdjson, toJson, toSerializableRows, toCsv, and fromRows preserve __proto__ columns and Map keys", () => {
+  // 1. toNdjson preserves own "__proto__" column without mutating prototype
+  const single = fromRows([{ ["__proto__"]: "oops", x: 1 }]);
+  const ndjson = toNdjson(single);
+  assert.equal(ndjson, '{"__proto__":"oops","x":1}');
+  assert.equal(toJson(single), '[{"__proto__":"oops","x":1}]');
+
+  const serialRows = toSerializableRows(single);
+  assert.equal(Object.hasOwn(serialRows[0]!, "__proto__"), true);
+  assert.equal(serialRows[0]!["__proto__"], "oops");
+  assert.equal(Object.getPrototypeOf(serialRows[0]!), Object.prototype);
+
+  // Round-trip through fromNdjson preserves "__proto__" value
+  const parsed = fromNdjson(ndjson);
+  assert.deepEqual(parsed.columns.map((c) => c.name), ["__proto__", "x"]);
+  assert.equal(parsed.col("__proto__").get(0), "oops");
+  assert.equal(parsed.col("x").get(0), 1);
+
+  // 2. fromRows treats missing "__proto__" / "constructor" on later rows as null (not Object.prototype / Object)
+  const sparse = fromRows([{ ["__proto__"]: "oops", ["constructor"]: "val", x: 1 }, { x: 2 }]);
+  assert.deepEqual(sparse.col("__proto__").toArray(), ["oops", null]);
+  assert.deepEqual(sparse.col("constructor").toArray(), ["val", null]);
+  assert.equal(
+    toNdjson(sparse),
+    '{"__proto__":"oops","constructor":"val","x":1}\n{"__proto__":null,"constructor":null,"x":2}',
+  );
+
+  // 3. Map column containing "__proto__" key preserves "__proto__" in toJson, toNdjson, toSerializableRows, and toCsv
+  const mapTbl = fromRows(
+    [{ m: new Map<string, string>([["__proto__", "trap"], ["ok", "yes"]]) }],
+    { columns: { m: t.Map(t.String, t.String) } },
+  );
+  assert.equal(toNdjson(mapTbl), '{"m":{"__proto__":"trap","ok":"yes"}}');
+  assert.equal(toJson(mapTbl), '[{"m":{"__proto__":"trap","ok":"yes"}}]');
+  const mapRow = toSerializableRows(mapTbl)[0]!["m"] as Record<string, unknown>;
+  assert.equal(Object.hasOwn(mapRow, "__proto__"), true);
+  assert.equal(mapRow["__proto__"], "trap");
+  assert.ok(toCsv(mapTbl).includes('"__proto__""'));
+});
+
+
 

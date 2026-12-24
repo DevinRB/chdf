@@ -29,7 +29,14 @@ import type {
   TransportResponse,
 } from "../spec/contracts.ts";
 import { specOf } from "./catalog.ts";
-import { buildConnection, connectImpl, inferInlineSpecs, introspectSnapshot } from "./connect.ts";
+import {
+  connectImpl,
+  connectionSnapshot,
+  inferInlineSpecs,
+  introspectSnapshot,
+  rebuildConnectionCatalog,
+  registerConnectionTransport,
+} from "./connect.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { PROBE_SQL, buildCapabilities } from "./probe.ts";
 import {
@@ -41,7 +48,7 @@ import {
   type S3VirtualColumnsSpec,
   type SqliteSourceOptions,
 } from "./sources.ts";
-import { userName } from "./sql.ts";
+import { quote as quoteChdbIdent, userName } from "./sql.ts";
 import { given, takes } from "./takes.ts";
 import { HTTP_SESSION_PARAMS, mapServerErrorLocation, parseServerException, responseMeta, validateUserSettings } from "./transport.ts";
 import { t, type RType, type TypeSpecImpl } from "./types.ts";
@@ -249,7 +256,7 @@ const HTTP_ONLY_SETTINGS = new Set([
 ]);
 
 const SETTING_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const quoteChdbIdent = (name: string): string => `\`${name.replace(/`/g, "``")}\``;
+const BUILTIN_CHDB_DATABASES = new Set(["default", "system", "information_schema", "INFORMATION_SCHEMA"]);
 const LOAD_TABLE_BATCH_SIZE = 1000;
 
 function formatSettingLiteral(value: string): string {
@@ -342,22 +349,22 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
     if (closed) fail("E-CAPABILITY", "This chdb transport has been closed.");
     if (ownedSession) return ownedSession;
     const mod = await loadChdb(options.chdbModule);
-    let session: ChdbSessionLike;
+    let session: ChdbSessionLike | undefined;
     let addedRef = false;
-    if (isolateMemory) {
-      const { mkdtempSync } = await import("node:fs");
-      const { tmpdir } = await import("node:os");
-      const { join } = await import("node:path");
-      if (!activeMemDir) {
-        activeMemDir = mkdtempSync(join(tmpdir(), "chdf-chdb-mem-"));
-      }
-      activeMemRefs += 1;
-      addedRef = true;
-      session = new mod.Session(activeMemDir);
-    } else {
-      session = isMemory ? new mod.Session() : new mod.Session(options.path);
-    }
     try {
+      if (isolateMemory) {
+        const { mkdtempSync } = await import("node:fs");
+        const { tmpdir } = await import("node:os");
+        const { join } = await import("node:path");
+        if (!activeMemDir) {
+          activeMemDir = mkdtempSync(join(tmpdir(), "chdf-chdb-mem-"));
+        }
+        activeMemRefs += 1;
+        addedRef = true;
+        session = new mod.Session(activeMemDir);
+      } else {
+        session = isMemory ? new mod.Session() : new mod.Session(options.path);
+      }
       if (!initialized) {
         if (isolateMemory && baseDatabase === undefined) {
           const isolatedDb = `chdf_mem_${++activeMemSeq}`;
@@ -365,6 +372,9 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
           session.query(`USE ${quoteChdbIdent(isolatedDb)}`, "Null");
           memDb = isolatedDb;
         } else if (baseDatabase !== undefined) {
+          if (!BUILTIN_CHDB_DATABASES.has(baseDatabase)) {
+            session.query(`CREATE DATABASE IF NOT EXISTS ${quoteChdbIdent(baseDatabase)} ENGINE = Atomic`, "Null");
+          }
           session.query(`USE ${quoteChdbIdent(baseDatabase)}`, "Null");
         }
         for (const [k, v] of Object.entries(baseSettings)) {
@@ -376,10 +386,12 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
       if (addedRef) countedMemRef = true;
       return ownedSession;
     } catch (err) {
-      try {
-        if (typeof session.close === "function") session.close();
-        else session.cleanup?.();
-      } catch { /* ignore */ }
+      if (session) {
+        try {
+          if (typeof session.close === "function") session.close();
+          else session.cleanup?.();
+        } catch { /* ignore */ }
+      }
       if (addedRef) {
         activeMemRefs = Math.max(0, activeMemRefs - 1);
         if (activeMemRefs === 0 && activeMemDir) {
@@ -781,43 +793,57 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
     }
     options = pathOrOptions ?? {};
   }
-  const { path, settings, chdbModule, ...connectRest } = options;
+  const { path, settings, chdbModule, now: rawNow, ...connectRest } = options as ConnectLocalOptions & {
+    readonly now?: () => string;
+  };
+  if (rawNow !== undefined && typeof rawNow !== "function") {
+    fail("E-TYPE", "connectLocal({ now }) must be a function.");
+  }
+  const validatedDatabase =
+    connectRest.database !== undefined
+      ? validateDatabaseName(connectRest.database, "connectLocal({ database })")
+      : undefined;
+  let validatedDatabases: readonly string[] | undefined;
+  if (connectRest.databases !== undefined) {
+    if (!Array.isArray(connectRest.databases)) {
+      fail("E-TYPE", "connectLocal({ databases }) must be an array of database names.");
+    }
+    validatedDatabases = connectRest.databases.map((d) => validateDatabaseName(d, "connectLocal({ databases })"));
+  }
+  const defaultTargetDb = validatedDatabase ?? validatedDatabases?.[0];
   const endpointUrl = path && path !== ":memory:" ? `chdb://${encodeURIComponent(path)}` : "chdb://memory";
   const transport = createChdbTransport({
     ...(path !== undefined ? { path } : {}),
     ...(settings !== undefined ? { settings } : {}),
     ...(chdbModule !== undefined ? { chdbModule } : {}),
-    ...(connectRest.database !== undefined ? { database: connectRest.database } : {}),
+    ...(validatedDatabase !== undefined ? { database: validatedDatabase } : {}),
   });
   let baseConn: Connection<C>;
   try {
-    baseConn = (await connectImpl({
-      url: endpointUrl,
-      transport,
-      ...connectRest,
-    })) as unknown as Connection<C>;
+    if (validatedDatabases) {
+      for (const dbName of validatedDatabases) {
+        if (!BUILTIN_CHDB_DATABASES.has(dbName) && dbName !== validatedDatabase) {
+          await transport.exec(`CREATE DATABASE IF NOT EXISTS ${quoteChdbIdent(dbName)} ENGINE = Atomic`);
+        }
+      }
+    }
+    baseConn = (await connectImpl(
+      {
+        url: endpointUrl,
+        transport,
+        ...connectRest,
+        ...(validatedDatabase !== undefined ? { database: validatedDatabase } : {}),
+        ...(validatedDatabases !== undefined ? { databases: validatedDatabases } : {}),
+      },
+      undefined,
+      rawNow ? { now: rawNow } : undefined,
+    )) as unknown as Connection<C>;
   } catch (err) {
     await transport.close().catch(() => {});
     throw err;
   }
 
-  const introspectDbs = connectRest.databases ?? (connectRest.database !== undefined ? [connectRest.database] : undefined);
-  const rebuildBaseOpts = {
-    ...(connectRest.concurrency !== undefined ? { concurrency: connectRest.concurrency } : {}),
-    ...(connectRest.databases ? { databases: connectRest.databases } : {}),
-    ...(connectRest.database !== undefined ? { database: connectRest.database } : {}),
-    ...(connectRest.budget ? { budget: connectRest.budget } : {}),
-    ...(connectRest.cache !== undefined && typeof connectRest.cache === "object" ? { cache: connectRest.cache } : {}),
-    endpoint: endpointUrl,
-    ...(connectRest.observe ? { observe: connectRest.observe } : {}),
-    ...(connectRest.headerTimeout ? { headerTimeout: connectRest.headerTimeout } : {}),
-    ...(connectRest.timeout ? { timeout: connectRest.timeout } : {}),
-    ...(connectRest.logComment ? { logComment: connectRest.logComment } : {}),
-    ...(connectRest.headers ? { headers: connectRest.headers } : {}),
-    ...(settings ? { settings } : {}),
-    ...(connectRest.onEvent ? { onEvent: connectRest.onEvent } : {}),
-    ...(connectRest.traceparent !== undefined ? { traceparent: connectRest.traceparent } : {}),
-  };
+  const introspectDbs = validatedDatabases ?? (validatedDatabase !== undefined ? [validatedDatabase] : undefined);
 
   let disconnected = false;
   const execStmt = takes("exec", 2, async (statement: unknown, params?: unknown) => {
@@ -828,15 +854,45 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
   const wrapLocal = (initialConn: Connection<C>, activeRoles?: readonly RoleOverlayInput[]): LocalConnection<C> => {
     let currentConn = initialConn;
 
-    const refreshFn = takes("refresh", 0, async (): Promise<void> => {
+    const refreshInternal = async (replacedTarget?: { readonly database?: string; readonly table: string }): Promise<void> => {
       if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
-      const nextSnap = await introspectSnapshot(transport, currentConn.capabilities, introspectDbs, undefined, true, true);
+      const rawNextSnap = await introspectSnapshot(transport, currentConn.capabilities, introspectDbs, undefined, true, true);
+      const prevSnap = connectionSnapshot(currentConn as unknown as Connection);
+      let nextSnap: CatalogSnapshot = rawNextSnap;
+      if (prevSnap?.observations?.length) {
+        const prevColTypes = new Map<string, string>();
+        for (const tb of prevSnap.tables) {
+          for (const col of tb.columns) {
+            prevColTypes.set(`${tb.database}\0${tb.table}\0${col.name}`, col.typeText);
+          }
+        }
+        const nextColTypes = new Map<string, string>();
+        for (const tb of rawNextSnap.tables) {
+          for (const col of tb.columns) {
+            nextColTypes.set(`${tb.database}\0${tb.table}\0${col.name}`, col.typeText);
+          }
+        }
+        const surviving = prevSnap.observations.filter((o) => {
+          if (replacedTarget && o.table === replacedTarget.table) {
+            if (replacedTarget.database === undefined || o.database === replacedTarget.database) return false;
+          }
+          const key = `${o.database}\0${o.table}\0${o.column}`;
+          const nextType = nextColTypes.get(key);
+          return nextType !== undefined && nextType === prevColTypes.get(key);
+        });
+        if (surviving.length) {
+          nextSnap = Object.freeze({ ...rawNextSnap, observations: Object.freeze(surviving) });
+        }
+      }
       currentConn.cache.clear();
-      currentConn = buildConnection(nextSnap, currentConn.capabilities, transport, {
-        ...rebuildBaseOpts,
-        ...(activeRoles ? { roles: activeRoles } : {}),
-      }) as unknown as Connection<C>;
-    });
+      currentConn = rebuildConnectionCatalog(
+        currentConn as unknown as Connection,
+        nextSnap,
+        activeRoles,
+      ) as unknown as Connection<C>;
+    };
+
+    const refreshFn = takes("refresh", 0, (): Promise<void> => refreshInternal());
 
     const loadTableFn = takes("loadTable", "3 database replace columns", async (
       rawName: unknown,
@@ -852,10 +908,11 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
           : typeof opts["replace"] === "boolean"
             ? opts["replace"]
             : fail("E-TYPE", "loadTable({ replace }) must be a boolean.");
-      const targetDb =
+      const explicitDb =
         opts["database"] === undefined
           ? undefined
           : validateDatabaseName(opts["database"], "loadTable({ database })");
+      const targetDb = explicitDb ?? defaultTargetDb;
 
       const cols: { readonly name: string; readonly rt: RType; readonly typeText: string; readonly paramType: string }[] = [];
       let numRows: number;
@@ -937,6 +994,10 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
         fail("E-TYPE", "loadTable() takes a Table or an array of row objects.");
       }
 
+      if (targetDb !== undefined && !BUILTIN_CHDB_DATABASES.has(targetDb)) {
+        await transport.exec(`CREATE DATABASE IF NOT EXISTS ${quoteChdbIdent(targetDb)} ENGINE = Atomic`);
+      }
+
       const targetSql =
         targetDb !== undefined
           ? `${quoteChdbIdent(targetDb)}.${quoteChdbIdent(tblName)}`
@@ -960,7 +1021,7 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
         }
       }
 
-      await refreshFn();
+      await refreshInternal({ ...(targetDb !== undefined ? { database: targetDb } : {}), table: tblName });
 
       const dbMap = currentConn.db as unknown as Record<string, Record<string, Frame<Schema>>>;
       if (targetDb !== undefined) {
@@ -968,7 +1029,7 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
         if (existing) return existing;
         return (await currentConn.table(targetDb, tblName).open()) as unknown as Frame<Schema>;
       }
-      const preferredDb = connectRest.database ?? Object.keys(dbMap)[0];
+      const preferredDb = Object.keys(dbMap)[0];
       if (preferredDb && preferredDb in dbMap && tblName in dbMap[preferredDb]!) {
         return dbMap[preferredDb]![tblName]!;
       }
@@ -1029,7 +1090,9 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
     if (typeof Symbol !== "undefined" && "asyncDispose" in Symbol) {
       out[Symbol.asyncDispose] = disconnectFn;
     }
-    return Object.freeze(out) as unknown as LocalConnection<C>;
+    const frozen = Object.freeze(out) as unknown as LocalConnection<C>;
+    registerConnectionTransport(frozen, transport);
+    return frozen;
   };
 
   return wrapLocal(baseConn, connectRest.roles);

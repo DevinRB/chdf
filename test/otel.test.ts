@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
-import { canonicalize, ChdfError, loadPlan, planHash, t, tableRef, toLocal, type ColType, type CountCol, type Frame, type TBool, type TFloat, type TInt, type TStr, type TTime } from "../src/index.ts";
+import { canonicalize, ChdfError, loadPlan, parseSource, planHash, t, tableRef, toLocal, toSource, type ColType, type CountCol, type Frame, type TBool, type TFloat, type TInt, type TStr, type TTime } from "../src/index.ts";
 import { fromRows } from "../src/io.ts";
 import {
   apdex,
@@ -716,6 +716,89 @@ test("§5.6, L9, L11, L12 [fixture]: (decision 0190, #573) otel curried serviceD
   assert.equal(locSlow[1]!["ServiceName"], "payments");
   assert.equal(Number(locSlow[1]!["duration_ms"]), 90);
 });
+
+test("S4 [fixture]: (#618) otel.apdex returns null instead of NaN on empty input across ClickHouse and LocalFrame", () => {
+  db.exec(`DROP TABLE IF EXISTS ${DB}.otel_empty_618`);
+  db.exec(`CREATE TABLE ${DB}.otel_empty_618 (
+    ServiceName LowCardinality(String),
+    Duration Int64,
+    StatusCode LowCardinality(String)
+  ) ENGINE = Memory`);
+
+  const emptyRef = tableRef(DB, "otel_empty_618", {
+    ServiceName: t.String,
+    Duration: t.Int64,
+    StatusCode: t.String,
+  });
+
+  // 1. Ungrouped apdex on empty ClickHouse table returns [{ score: null }] (not NaN)
+  const emptyAgg = emptyRef.agg((r) => ({
+    score: apdex({ duration: r.Duration, status: r.StatusCode, targetMs: 100 }),
+  }));
+  const chEmptyRows = db.run(emptyAgg);
+  assert.equal(chEmptyRows.length, 1);
+  assert.equal(chEmptyRows[0]!.score, null, `expected null on empty ClickHouse table, got ${String(chEmptyRows[0]!.score)}`);
+
+  // Filtered-to-empty non-empty table also returns [{ score: null }]
+  const chFilteredEmpty = db.run(
+    traces
+      .filter((r) => r.Duration.lt(0))
+      .agg((r) => ({ score: apdex({ duration: r.Duration, status: r.StatusCode, targetMs: 100 }) })),
+  );
+  assert.equal(chFilteredEmpty.length, 1);
+  assert.equal(chFilteredEmpty[0]!.score, null);
+
+  // Grouped apdex on empty ClickHouse table returns 0 rows
+  const chEmptyGrouped = db.run(
+    emptyRef
+      .groupBy("ServiceName")
+      .agg((r) => ({ score: apdex({ duration: r.Duration, status: r.StatusCode, targetMs: 100 }) })),
+  );
+  assert.equal(chEmptyGrouped.length, 0);
+
+  // 2. LocalFrame parity: empty input returns null (never NaN), non-empty matches exact Apdex scores
+  const emptyLocal = toLocal(
+    fromRows([], {
+      columns: { ServiceName: t.String, Duration: t.Int64, StatusCode: t.String },
+    }),
+  );
+  const localEmptyRes = emptyLocal
+    .agg((r) => ({ score: apdex({ duration: r.Duration, status: r.StatusCode, targetMs: 100 }) }))
+    .collect();
+  assert.equal(localEmptyRes.numRows, 1);
+  assert.equal(localEmptyRes.col("score").get(0), null);
+
+  const nonEmptyLocal = toLocal(
+    fromRows(
+      [
+        { ServiceName: "api", Duration: 50_000_000n, StatusCode: "STATUS_CODE_OK" },
+        { ServiceName: "api", Duration: 200_000_000n, StatusCode: "STATUS_CODE_OK" },
+        { ServiceName: "api", Duration: 600_000_000n, StatusCode: "STATUS_CODE_ERROR" },
+      ],
+      { columns: { ServiceName: t.String, Duration: t.Int64, StatusCode: t.String } },
+    ),
+  );
+  const localFilteredEmpty = nonEmptyLocal
+    .filter((r) => r.Duration.lt(0))
+    .agg((r) => ({ score: apdex({ duration: r.Duration, status: r.StatusCode, targetMs: 100 }) }))
+    .collect();
+  assert.equal(localFilteredEmpty.numRows, 1);
+  assert.equal(localFilteredEmpty.col("score").get(0), null);
+
+  const localScore = nonEmptyLocal
+    .agg((r) => ({ score: apdex({ duration: r.Duration, status: r.StatusCode, targetMs: 100 }) }))
+    .collect()
+    .col("score")
+    .get(0);
+  // 1 satisfied (50ms OK) + 0.5 * 1 tolerated (200ms OK) + 0 frustrated (600ms ERR) = 1.5 / 3 = 0.5
+  assert.equal(localScore, 0.5);
+
+  // 3. IR safe-mode and canonical source round-trip preserve planHash
+  const ir = emptyAgg.toIR();
+  assert.equal(planHash(loadPlan(canonicalize(ir), { mode: "safe" })), planHash(ir));
+  assert.equal(planHash(parseSource(toSource(ir), { mode: "safe" })), planHash(ir));
+});
+
 
 
 
