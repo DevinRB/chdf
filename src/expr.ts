@@ -349,8 +349,13 @@ export function withKernelOrder(target: Ex, orderBy: unknown): Ex {
 
 /** Shift nodes and ordered window scopes (`cum`, `roll`) built with `by` omitted so the projection verb can fill `entityKeys` without overwriting explicit `by: []` (§8.5, decision 0090). */
 const OMITTED_BY = new WeakSet<object>();
-/** Time-roll frames built with `on` omitted so the verb can fill `eventTime` before storing into a plan (§8.5, decision 0087). */
+/** Time-roll frames and windowFunnel calls built with `on` omitted so the verb can fill `eventTime` before storing into a plan (§8.5, decision 0087, 0193). */
 const OMITTED_ON = new WeakSet<object>();
+
+/** Copy omitted-`on` tracking when cloning an aggregate node (e.g. `.where()` or `pivot()`). */
+export function preserveOmittedOn(from: object, to: object): void {
+  if (OMITTED_ON.has(from)) OMITTED_ON.add(to);
+}
 
 /**
  * `root` with every `first`, `last`, `ewm`, `cum`, `roll` over rows, rank and `shift` that has no order given the order `keys`
@@ -359,7 +364,7 @@ const OMITTED_ON = new WeakSet<object>();
  * holds no reduction, so the walk stops at each one; it does not enter a lambda, which holds row expressions. A node is made again
  * only where something below it changed. A loop over an explicit stack (L13).
  */
-export function withOrder(root: Node, keys: readonly SortKey[], defaultBy: readonly Node[] = [], eventTime?: Node): Node {
+export function withOrder(root: Node, keys: readonly SortKey[], defaultBy: readonly Node[] = [], eventTime?: Node, resolveRoles = true): Node {
   interface Frame {
     readonly value: object;
     readonly names: readonly string[] | null;
@@ -381,6 +386,7 @@ export function withOrder(root: Node, keys: readonly SortKey[], defaultBy: reado
     if (node.kind === "agg") {
       const aggNode = value as Extract<Node, { kind: "agg" }>;
       if (aggNode.kernel === "windowFunnel" && OMITTED_ON.has(aggNode)) {
+        if (!resolveRoles) return set(value);
         if (eventTime === undefined) {
           fail("E-ROLE", "windowFunnel() requires a timestamp expression, but no { on } option was passed and the frame has no eventTime role.", {
             suggestion: "Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).",
@@ -2255,7 +2261,9 @@ export class Ex {
     const { node, rt } = row(predicate, "The predicate of where");
     if (!isBool(rt)) fail("E-TYPE", "where() requires a boolean row predicate.");
     const condition: Node = this.node.where ? freeze({ kind: "bin", op: "AND", lhs: this.node.where, rhs: node }) : node;
-    return this.#derive(freeze({ ...this.node, where: condition }), this.rt);
+    const nextNode: Node = freeze({ ...this.node, where: condition });
+    preserveOmittedOn(this.node, nextNode);
+    return this.#derive(nextNode, this.rt);
   }
   distinct(): Ex {
     if (isDeferred(this)) return defer((scope) => resolveDeferred(this, scope).distinct(), "agg", this.rt);
@@ -2304,7 +2312,7 @@ export class Ex {
       if (isRollingSpec(options)) return this.roll(options);
       if (this.grain !== "agg") fail("E-COMBO", "over() can only be applied to an aggregate reduction.");
       const wOrder = options.orderBy !== undefined ? order(options.orderBy) : [];
-      const body = wOrder.length ? this.#derive(withOrder(this.node, wOrder), this.rt) : this;
+      const body = wOrder.length ? this.#derive(withOrder(this.node, wOrder, [], undefined, false), this.rt) : this;
       return body.#scope({ kind: "over", by: keys(options.by), support: support(options) });
     }
     const opt = options === undefined ? {} : given(options, "over", "by", "support");

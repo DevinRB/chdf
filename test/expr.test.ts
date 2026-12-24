@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { ChdfError, ago, agoDate, all, any, asc, coalesce, concat, concatWs, connect, count, cumeDist, denseRank, desc, dictGet, expr as typedExpr, fn, greatest, law, least, lit, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, sql, subquery, t, tableRef, toLocal, when, where, window, type TFloat, type TStr } from "../src/index.ts";
+import { ChdfError, ago, agoDate, all, any, asc, coalesce, concat, concatWs, connect, count, cumeDist, denseRank, desc, dictGet, expr as typedExpr, fn, greatest, law, least, lit, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, sql, subquery, t, tableRef, toLocal, when, where, window, windowFunnel, type TFloat, type TStr } from "../src/index.ts";
 import { FORMULA_HELPERS, REDUCTIONS, parseFormula } from "../src/formula.ts";
 import { DateValueImpl, DecimalValueImpl, InstantValueImpl } from "../src/result.ts";
 import { seal } from "../src/seal.ts";
@@ -56,7 +56,7 @@ test("§5.4 [fixture]: expr.ebnf grammar and formula parser agree on all corpus 
 });
 
 test("§5.4 [property]: expr.ebnf grammar and formula parser agree on 3,000 randomized token sequences", () => {
-  const TOKENS = ["a", "b", "né", '"x y"', '""', "1", "2.5", "1e3", "'s'", "''", "true", "false", "null", "${}", "and", "or", "not", "is", "like", "ilike", "in", "between", "=", "!=", "<", "<=", ">", ">=", "==", "<>", "??", "+", "-", "*", "/", "%", "^", "(", ")", "[", "]", ":", ",", "str.lower", "dt.year", "fn.f", "keys", "abs", "cast", "shift", "desc", "sum", "count", "mean", "over", "cum", "roll", "x.y", ".", "!", "?"];
+  const TOKENS = ["a", "b", "né", '"x y"', '""', "1", "2.5", "1e3", "'s'", "''", "true", "false", "null", "${}", "and", "or", "not", "is", "like", "ilike", "in", "between", "=", "!=", "<", "<=", ">", ">=", "<=>", "==", "<>", "??", "+", "-", "*", "/", "%", "^", "(", ")", "[", "]", ":", ",", "str.lower", "dt.year", "dt.parse", "fn.f", "keys", "abs", "widen", "eqNullSafe", "inRange", "cast", "shift", "desc", "sum", "count", "mean", "quantiles", "topK", "windowFunnel", "over", "cum", "roll", "x.y", ".", "!", "?"];
   const SPACING = ["", " ", " ", "  ", "\t"];
   let [read, refused] = [0, 0];
   for (let seed = 1; seed <= 3000; seed++) {
@@ -2290,5 +2290,469 @@ test("S15, S23, S26 [fixture]: composite lit(), precision-0 Date comparison, and
       },
       label,
     );
+  }
+});
+
+test("§5.4, S1, S3, S11, S14, S15, S23, S25 [fixture]: (decision 0211, #619) standalone unbound/role deferral, Wave 3/4 formula helpers, and untyped param() E-PARAM match fluent builders", () => {
+  const errorCode = (fn: () => unknown): string => {
+    try {
+      fn();
+      return "ok";
+    } catch (e) {
+      assert.ok(e instanceof ChdfError, String(e));
+      return e.code;
+    }
+  };
+  const ev = tableRef("analytics", "events", {
+    id: t.UInt32,
+    dept: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    d: t.Date32,
+    seq_i: t.Int64,
+    price: t.Float64,
+    qty: t.Int64,
+    fee: t.Nullable(t.Float64),
+    ev_type: t.String,
+    raw_dt: t.String,
+    flag: t.Bool,
+    step1: t.Bool,
+    step2: t.Bool,
+    tags: t.Array(t.Nullable(t.String)),
+  }).withRoles({ entityKeys: ["dept"], eventTime: "ts", tieBreakSeq: "id", uniqueOrder: true });
+
+  // 1. Standalone (callback-free) role-dependent & unknown-type formulas construct cleanly and bind to frame roles/types
+  const standaloneLast = typedExpr`last(price)`;
+  const standaloneFirst = typedExpr`first(price)`;
+  const standaloneShift = typedExpr`shift(qty, 1)`;
+  const standaloneLag = typedExpr`lag(qty, 1)`;
+  const standaloneLead = typedExpr`lead(qty, 1)`;
+  const standaloneDiff = typedExpr`diff(qty)`;
+  const standalonePct = typedExpr`pctChange(price)`;
+  const standaloneRollTime = typedExpr`mean(qty).roll(window: '1h')`;
+  const standaloneWfRole = typedExpr`windowFunnel('1h', ev_type = 'view', ev_type = 'buy')`;
+  const standaloneWfBool = typedExpr`windowFunnel('1h', step1, step2)`;
+  const standaloneWfWhere = typedExpr`windowFunnel('1h', step1, step2).where(flag)`;
+  const standaloneWiden = typedExpr`widen(qty)`;
+  const standaloneIf = typedExpr`if(flag, qty, 0)`;
+  const standaloneWhen = typedExpr`when(flag, qty, 0)`;
+  const standaloneArrNull = typedExpr`arr.contains(tags, null)`;
+  const standaloneArrIdxNull = typedExpr`arr.indexOf(tags, null)`;
+
+  const boundAgg = ev.groupBy("dept").agg({
+    lp: standaloneLast,
+    fp: standaloneFirst,
+    wf1: standaloneWfRole,
+    wf2: standaloneWfBool,
+    wfw: standaloneWfWhere,
+    sw: typedExpr`sum(widen(qty))`,
+  });
+  const fluentAggRoles = ev.groupBy("dept").agg((r) => ({
+    lp: r.price.last(),
+    fp: r.price.first(),
+    wf1: windowFunnel({ window: "1h", conditions: [r.ev_type.eq("view"), r.ev_type.eq("buy")] }),
+    wf2: windowFunnel({ window: "1h", conditions: [r.step1, r.step2] }),
+    wfw: windowFunnel({ window: "1h", conditions: [r.step1, r.step2] }).where(r.flag),
+    sw: r.qty.widen().sum(),
+  }));
+  assert.equal(planHash(boundAgg.toIR()), planHash(fluentAggRoles.toIR()));
+
+  const boundAssign = ev.assign({
+    sh: standaloneShift,
+    lg: standaloneLag,
+    ld: standaloneLead,
+    df: standaloneDiff,
+    pc: standalonePct,
+    rt: standaloneRollTime,
+    wd: standaloneWiden,
+    cond_if: standaloneIf,
+    cond_when: standaloneWhen,
+    has_null: standaloneArrNull,
+    idx_null: standaloneArrIdxNull,
+  });
+  const fluentAssignRoles = ev.assign((r) => ({
+    sh: r.qty.shift(1),
+    lg: r.qty.lag(1),
+    ld: r.qty.lead(1),
+    df: r.qty.diff(1),
+    pc: r.price.pctChange(1),
+    rt: r.qty.mean().roll({ window: "1h" }),
+    wd: r.qty.widen(),
+    cond_if: when([[r.flag, r.qty]], 0),
+    cond_when: when([[r.flag, r.qty]], 0),
+    has_null: r.tags.arr.contains(lit(null, t.Nullable(t.String))),
+    idx_null: r.tags.arr.indexOf(lit(null, t.Nullable(t.String))),
+  }));
+  assert.equal(planHash(boundAssign.toIR()), planHash(fluentAssignRoles.toIR()));
+
+  // Schemaless frame with declared roles also resolves standalone role-dependent formulas cleanly (no crash on empty this.c)
+  const schemalessRoles: any = tableRef("analytics", "events").withRoles({ entityKeys: ["dept"], eventTime: "ts", tieBreakSeq: "id", uniqueOrder: true });
+  assert.doesNotThrow(() => schemalessRoles.groupBy("dept").agg({ lp: standaloneLast, wf: typedExpr`windowFunnel('1h', [step1, step2])` }).toIR());
+  assert.doesNotThrow(() => schemalessRoles.assign({ sh: standaloneShift, rt: standaloneRollTime }).toIR());
+  // Schemaless frame still rejects S23 unknown-type operations cleanly
+  assert.equal(errorCode(() => schemalessRoles.assign({ w: standaloneWiden })), "E-TYPE");
+  assert.equal(errorCode(() => schemalessRoles.assign({ c: standaloneIf })), "E-TYPE");
+
+  // Binding standalone role-dependent formulas to a frame without eventTime surfaces standardized E-ROLE (#623)
+  const evNoRoles = tableRef("analytics", "events_noroles", {
+    dept: t.String,
+    price: t.Float64,
+    qty: t.Int64,
+    step1: t.Bool,
+    step2: t.Bool,
+  });
+  assert.equal(errorCode(() => evNoRoles.groupBy("dept").agg({ lp: standaloneLast })), "E-ROLE");
+  assert.equal(errorCode(() => evNoRoles.groupBy("dept").agg({ fp: standaloneFirst })), "E-ROLE");
+  assert.equal(errorCode(() => evNoRoles.groupBy("dept").agg({ wf: standaloneWfBool })), "E-ROLE");
+  assert.equal(errorCode(() => evNoRoles.assign({ sh: standaloneShift })), "E-ROLE");
+  assert.equal(errorCode(() => evNoRoles.assign({ rt: standaloneRollTime })), "E-ROLE");
+
+  // Genuine syntax errors, unknown names, reductions in where, and invalid literal options still fail eagerly!
+  assert.equal(errorCode(() => typedExpr`price * `), "E-TYPE");
+  assert.equal(errorCode(() => typedExpr`bogusFn(price)`), "E-NAME");
+  assert.equal(errorCode(() => where`quantiles(price, 0.5)`), "E-COMBO");
+  assert.equal(errorCode(() => where`topK(ev_type, 3)`), "E-COMBO");
+  assert.equal(errorCode(() => where`windowFunnel('1h', step1, step2) >= 2`), "E-COMBO");
+  assert.equal(errorCode(() => typedExpr`quantile(price, 2)`), "E-TYPE");
+  assert.equal(errorCode(() => typedExpr`quantiles(price, [2])`), "E-TYPE");
+  assert.equal(errorCode(() => typedExpr`topK(ev_type, 0)`), "E-TYPE");
+  assert.equal(errorCode(() => typedExpr`windowFunnel('bad', step1)`), "E-TYPE");
+  assert.equal(errorCode(() => typedExpr`windowFunnel('1h', step1, mode: 'bogus')`), "E-TYPE");
+  assert.equal(errorCode(() => typedExpr`dt.parse(raw_dt, type: 'NotAType')`), "E-TYPE");
+  assert.equal(errorCode(() => typedExpr`price = null`), "E-TYPE");
+  assert.equal(errorCode(() => typedExpr`if(flag, 1, 'bad')`), "E-TYPE");
+  assert.equal(errorCode(() => typedExpr`shift(price, 1.5)`), "E-TYPE");
+
+  // 2. Wave 3/4 reductions, helpers, two-sided .roll, positional default, and dt.parse options match fluent IR identically
+  const wPart = window({ by: "dept", orderBy: ["ts", "id"] });
+  const formulaAgg = ev.groupBy("dept").agg({
+    q_var: typedExpr`quantiles(price, 0.5, 0.95)`,
+    q_list: typedExpr`quantiles(price, [0.5, 0.95])`,
+    q_appx: typedExpr`quantiles(price, [0.5, 0.95], approx: true)`,
+    q_named: typedExpr`quantiles(price, levels: [0.5, 0.95], approx: true)`,
+    q_interp: typedExpr`quantiles(price, ${[0.5, 0.95]})`,
+    q_comb: typedExpr`quantiles(price, [0.5, 0.9]).where(flag).distinct()`,
+    tk: typedExpr`topK(ev_type, 3)`,
+    tk_lf_named: typedExpr`topK(ev_type, 3, loadFactor: 5)`,
+    tk_lf_pos: typedExpr`topK(ev_type, 3, 5)`,
+    tk_lf_obj: typedExpr`topK(ev_type, 3, ${{ loadFactor: 5 }})`,
+    tk_where: typedExpr`topK(ev_type, 3).where(flag)`,
+    wf_ts_pos: typedExpr`windowFunnel('1h', ts, ev_type = 'view', ev_type = 'buy')`,
+    wf_ts_bool: typedExpr`windowFunnel('1h', ts, step1, step2)`,
+    wf_int_ts: typedExpr`windowFunnel(3600, seq_i, step1, step2)`,
+    wf_on_mode: typedExpr`windowFunnel('1h', ev_type = 'view', ev_type = 'buy', on: ts, mode: 'strict_order')`,
+    wf_named: typedExpr`windowFunnel(window: '1h', conditions: [ev_type = 'view', ev_type = 'buy'], mode: 'strict_increase')`,
+    wf_list_role: typedExpr`windowFunnel('1h', [step1, step2])`,
+    wf_ts_list: typedExpr`windowFunnel('1h', ts, [step1, step2])`,
+    wf_obj: typedExpr`windowFunnel(${{ window: "1h", on: "ts", conditions: [ev.c.step1, ev.c.step2], mode: "strict_once" }})`,
+  });
+  const fluentAgg = ev.groupBy("dept").agg((r) => ({
+    q_var: r.price.quantiles([0.5, 0.95]),
+    q_list: r.price.quantiles([0.5, 0.95]),
+    q_appx: r.price.quantiles([0.5, 0.95], { approx: true }),
+    q_named: r.price.quantiles([0.5, 0.95], { approx: true }),
+    q_interp: r.price.quantiles([0.5, 0.95]),
+    q_comb: r.price.quantiles([0.5, 0.9]).where(r.flag).distinct(),
+    tk: r.ev_type.topK(3),
+    tk_lf_named: r.ev_type.topK(3, { loadFactor: 5 }),
+    tk_lf_pos: r.ev_type.topK(3, { loadFactor: 5 }),
+    tk_lf_obj: r.ev_type.topK(3, { loadFactor: 5 }),
+    tk_where: r.ev_type.topK(3).where(r.flag),
+    wf_ts_pos: windowFunnel("1h", r.ts, r.ev_type.eq("view"), r.ev_type.eq("buy")),
+    wf_ts_bool: windowFunnel("1h", r.ts, r.step1, r.step2),
+    wf_int_ts: windowFunnel(3600, r.seq_i, r.step1, r.step2),
+    wf_on_mode: windowFunnel({ window: "1h", on: r.ts, conditions: [r.ev_type.eq("view"), r.ev_type.eq("buy")], mode: "strict_order" }),
+    wf_named: windowFunnel({ window: "1h", conditions: [r.ev_type.eq("view"), r.ev_type.eq("buy")], mode: "strict_increase" }),
+    wf_list_role: windowFunnel({ window: "1h", conditions: [r.step1, r.step2] }),
+    wf_ts_list: windowFunnel("1h", r.ts, r.step1, r.step2),
+    wf_obj: windowFunnel({ window: "1h", on: "ts", conditions: [r.step1, r.step2], mode: "strict_once" }),
+  }));
+  assert.equal(planHash(formulaAgg.toIR()), planHash(fluentAgg.toIR()));
+
+  const pFee = param("pFee");
+  const pFrom = param.optional("from");
+  const pTo = param.optional("to");
+  const wByDept = window({ by: "dept" });
+  const formulaRow = ev
+    .assign({
+      eq_fn: typedExpr`eqNullSafe(fee, price)`,
+      eq_op: typedExpr`fee <=> price`,
+      eq_null_r: typedExpr`eqNullSafe(fee, null)`,
+      eq_null_l: typedExpr`eqNullSafe(null, fee)`,
+      eq_op_null_r: typedExpr`fee <=> null`,
+      eq_op_null_l: typedExpr`null <=> fee`,
+      eq_lit_r: typedExpr`eqNullSafe(fee, 0.5)`,
+      eq_lit_l: typedExpr`eqNullSafe(0.5, fee)`,
+      eq_p_r: typedExpr`fee <=> ${pFee}`,
+      eq_p_l: typedExpr`${pFee} <=> fee`,
+      eq_fn_p_l: typedExpr`eqNullSafe(${pFee}, fee)`,
+      in_r_ts: typedExpr`inRange(ts, '2025-01-01T00:00:00Z', '2025-01-02T00:00:00Z')`,
+      in_r_d: typedExpr`inRange(d, '2025-01-01', '2025-02-01')`,
+      in_r_rel: typedExpr`inRange(ts, ago('24h'), now())`,
+      widened: typedExpr`widen(qty) + widen(seq_i)`,
+      roll_rows_2s: typedExpr`mean(price).roll(2, 2)`,
+      roll_rows_2s_ord: typedExpr`mean(price).roll(2, 2, ts, id)`,
+      roll_rows_2s_named: typedExpr`mean(price).roll(2, 2, by: dept, orderBy: [ts, id], minPeriods: 1)`,
+      roll_rows_fwd: typedExpr`mean(price).roll(0, 2, ts, id)`,
+      roll_rows_2s_spec: typedExpr`mean(price).roll(2, 2, ${wPart})`,
+      roll_time_2s: typedExpr`mean(price).roll('1h', '30m')`,
+      roll_time_2s_on: typedExpr`mean(price).roll('1h', '30m', ts)`,
+      roll_time_2s_named: typedExpr`mean(price).roll('1h', '30m', by: dept, on: ts, closed: 'both', minPeriods: 1)`,
+      roll_time_fwd: typedExpr`mean(price).roll('0s', '1h', ts)`,
+      roll_time_2s_spec: typedExpr`mean(price).roll('1h', '30m', ${wByDept}, on: ts)`,
+      sh_pos: typedExpr`shift(price, 1, 0)`,
+      sh_pos_opts: typedExpr`shift(price, 1, 0, by: dept, orderBy: [ts, id])`,
+      sh_pos_spec: typedExpr`shift(price, 1, 0, ${wPart})`,
+      sh_spec_named: typedExpr`shift(price, 1, ${wPart}, default: 0)`,
+      lg_pos: typedExpr`lag(price, 1, 0)`,
+      lg_pos_spec: typedExpr`lag(price, 1, 0, ${wPart})`,
+      ld_pos: typedExpr`lead(price, 1, 0)`,
+      ld_pos_spec: typedExpr`lead(price, 1, 0, ${wPart})`,
+      dp_bare: typedExpr`dt.parse(raw_dt)`,
+      dp_tz_pos: typedExpr`dt.parse(raw_dt, 'UTC')`,
+      dp_tz_fmt_pos: typedExpr`dt.parse(raw_dt, 'UTC', '%Y-%m-%d %H:%M:%S')`,
+      dp_type_str: typedExpr`dt.parse(raw_dt, type: 'Date32')`,
+      dp_type_spec: typedExpr`dt.parse(raw_dt, type: ${t.Date32})`,
+      dp_type_pos: typedExpr`dt.parse(raw_dt, ${t.Date32})`,
+      dp_all_named: typedExpr`dt.parse(raw_dt, type: 'DateTime64(3, ''UTC'')', tz: 'UTC', format: '%Y-%m-%d %H:%M:%S')`,
+      dp_obj: typedExpr`dt.parse(raw_dt, ${{ type: t.Date32, format: "%Y-%m-%d" }})`,
+      dp_obj_str: typedExpr`dt.parse(raw_dt, ${{ type: "Date32", format: "%Y-%m-%d" }})`,
+      dp_obj_ts: typedExpr`dt.parse(raw_dt, ${{ type: t.DateTime64(3, "UTC"), tz: "UTC", format: "%Y-%m-%d %H:%M:%S" }})`,
+      q_over: typedExpr`quantiles(price, [0.5]).over(dept)`,
+      tk_over: typedExpr`topK(ev_type, 2).over(dept)`,
+      wf_over_spec: typedExpr`windowFunnel('1h', step1, step2).over(${wPart})`,
+    })
+    .qualify(where`inRange(ts, ${pFrom}, ${pTo}) and windowFunnel('1h', step1, step2).over(dept) >= 1`);
+
+  const fluentRow = ev
+    .assign((r) => ({
+      eq_fn: r.fee.eqNullSafe(r.price),
+      eq_op: r.fee.eqNullSafe(r.price),
+      eq_null_r: r.fee.eqNullSafe(null),
+      eq_null_l: r.fee.eqNullSafe(null),
+      eq_op_null_r: r.fee.eqNullSafe(null),
+      eq_op_null_l: r.fee.eqNullSafe(null),
+      eq_lit_r: r.fee.eqNullSafe(0.5),
+      eq_lit_l: lit(0.5, t.Float64).eqNullSafe(r.fee),
+      eq_p_r: r.fee.eqNullSafe(pFee),
+      eq_p_l: r.fee.eqNullSafe(pFee),
+      eq_fn_p_l: r.fee.eqNullSafe(pFee),
+      in_r_ts: r.ts.inRange("2025-01-01T00:00:00Z", "2025-01-02T00:00:00Z"),
+      in_r_d: r.d.inRange("2025-01-01", "2025-02-01"),
+      in_r_rel: r.ts.inRange(ago("24h"), now()),
+      widened: r.qty.widen().add(r.seq_i.widen()),
+      roll_rows_2s: r.price.mean().roll({ preceding: 2, following: 2 }),
+      roll_rows_2s_ord: r.price.mean().roll({ preceding: 2, following: 2, orderBy: [r.ts, r.id] }),
+      roll_rows_2s_named: r.price.mean().roll({ preceding: 2, following: 2, by: r.dept, orderBy: [r.ts, r.id], minPeriods: 1 }),
+      roll_rows_fwd: r.price.mean().roll({ preceding: 0, following: 2, orderBy: [r.ts, r.id] }),
+      roll_rows_2s_spec: r.price.mean().roll({ by: "dept", orderBy: ["ts", "id"], preceding: 2, following: 2 }),
+      roll_time_2s: r.price.mean().roll({ preceding: "1h", following: "30m" }),
+      roll_time_2s_on: r.price.mean().roll({ preceding: "1h", following: "30m", on: r.ts }),
+      roll_time_2s_named: r.price.mean().roll({ preceding: "1h", following: "30m", by: r.dept, on: r.ts, closed: "both", minPeriods: 1 }),
+      roll_time_fwd: r.price.mean().roll({ preceding: "0s", following: "1h", on: r.ts }),
+      roll_time_2s_spec: r.price.mean().roll({ by: "dept", preceding: "1h", following: "30m", on: r.ts }),
+      sh_pos: r.price.shift(1, { default: 0 }),
+      sh_pos_opts: r.price.shift(1, { by: r.dept, orderBy: [r.ts, r.id], default: 0 }),
+      sh_pos_spec: r.price.shift(1, { ...wPart, default: 0 }),
+      sh_spec_named: r.price.shift(1, { ...wPart, default: 0 }),
+      lg_pos: r.price.lag(1, { default: 0 }),
+      lg_pos_spec: r.price.lag(1, { ...wPart, default: 0 }),
+      ld_pos: r.price.lead(1, { default: 0 }),
+      ld_pos_spec: r.price.lead(1, { ...wPart, default: 0 }),
+      dp_bare: r.raw_dt.dt.parse(),
+      dp_tz_pos: r.raw_dt.dt.parse({ tz: "UTC" }),
+      dp_tz_fmt_pos: r.raw_dt.dt.parse({ tz: "UTC", format: "%Y-%m-%d %H:%M:%S" }),
+      dp_type_str: r.raw_dt.dt.parse({ type: t.Date32 }),
+      dp_type_spec: r.raw_dt.dt.parse({ type: t.Date32 }),
+      dp_type_pos: r.raw_dt.dt.parse({ type: t.Date32 }),
+      dp_all_named: r.raw_dt.dt.parse({ type: t.DateTime64(3, "UTC"), tz: "UTC", format: "%Y-%m-%d %H:%M:%S" }),
+      dp_obj: r.raw_dt.dt.parse({ type: t.Date32, format: "%Y-%m-%d" }),
+      dp_obj_str: r.raw_dt.dt.parse({ type: t.Date32, format: "%Y-%m-%d" }),
+      dp_obj_ts: r.raw_dt.dt.parse({ type: t.DateTime64(3, "UTC"), tz: "UTC", format: "%Y-%m-%d %H:%M:%S" }),
+      q_over: r.price.quantiles([0.5]).over({ by: r.dept }),
+      tk_over: r.ev_type.topK(2).over({ by: r.dept }),
+      wf_over_spec: windowFunnel({ window: "1h", conditions: [r.step1, r.step2] }).over(wPart),
+    }))
+    .qualify((r) => r.ts.inRange(pFrom, pTo).and(windowFunnel({ window: "1h", conditions: [r.step1, r.step2] }).over({ by: r.dept }).ge(1)));
+
+  assert.equal(planHash(formulaRow.toIR()), planHash(fluentRow.toIR()));
+  assert.equal(errorCode(() => ev.assign({ bad: typedExpr`mean(price).roll('1h', '30m', ${wPart})` })), "E-TYPE");
+
+  // 3. Interpolated untyped param() outside comparisons throws E-PARAM (never E-TYPE), both standalone and inside callbacks
+  const k = param("k");
+  const paramBadCases: [string, () => unknown][] = [
+    ["standalone k + qty", () => typedExpr`${k} + qty`],
+    ["standalone qty + k", () => typedExpr`qty + ${k}`],
+    ["callback k + qty", () => ev.assign(() => ({ v: typedExpr`${k} + qty` }))],
+    ["callback qty + k", () => ev.assign(() => ({ v: typedExpr`qty + ${k}` }))],
+    ["callback k - qty", () => ev.assign(() => ({ v: typedExpr`${k} - qty` }))],
+    ["callback k * qty", () => ev.assign(() => ({ v: typedExpr`${k} * qty` }))],
+    ["callback k / qty", () => ev.assign(() => ({ v: typedExpr`${k} / qty` }))],
+    ["callback k % qty", () => ev.assign(() => ({ v: typedExpr`${k} % qty` }))],
+    ["callback k ^ qty", () => ev.assign(() => ({ v: typedExpr`${k} ^ qty` }))],
+    ["callback floordiv(k, qty)", () => ev.assign(() => ({ v: typedExpr`floordiv(${k}, qty)` }))],
+    ["callback divOrNull(k, qty)", () => ev.assign(() => ({ v: typedExpr`divOrNull(${k}, qty)` }))],
+    ["callback divOrZero(k, qty)", () => ev.assign(() => ({ v: typedExpr`divOrZero(${k}, qty)` }))],
+    ["callback k and flag", () => ev.assign(() => ({ v: typedExpr`${k} and flag` }))],
+    ["callback flag and k", () => ev.assign(() => ({ v: typedExpr`flag and ${k}` }))],
+    ["callback k or flag", () => ev.assign(() => ({ v: typedExpr`${k} or flag` }))],
+    ["callback flag or k", () => ev.assign(() => ({ v: typedExpr`flag or ${k}` }))],
+    ["standalone k ?? 1", () => typedExpr`${k} ?? 1`],
+    ["standalone coalesce(k, 1)", () => typedExpr`coalesce(${k}, 1)`],
+    ["callback shift(qty, 1, k)", () => ev.assign(() => ({ v: typedExpr`shift(qty, 1, ${k})` }))],
+  ];
+  for (const [label, fn] of paramBadCases) {
+    assert.throws(
+      fn,
+      (e: unknown) => e instanceof ChdfError && e.code === "E-PARAM" && /param\(name, type\)/.test(e.message),
+      `expected E-PARAM with param(name, type) suggestion for ${label}`,
+    );
+  }
+  // Comparisons, null-safe equality, inRange, fillNull, and ?? with a column keep S25 inference working smoothly
+  assert.doesNotThrow(() => ev.filter(where`price > ${param("min")} and ${param("max")} >= price and fee <=> ${param("f")} and inRange(ts, ${param("a")}, ${param("b")})`).sql());
+  assert.doesNotThrow(() => ev.assign({ f1: typedExpr`${param("fb")} ?? fee`, f2: typedExpr`fillNull(fee, ${param("fb2")})` }).sql());
+});
+
+test("L8, L9, S1, S3, S11, S14, S15, S23, S25 [fixture]: (decision 0211, #619) live ClickHouse and toLocal() end-to-end execution of formula parity helpers and role-deferred formulas", async () => {
+  const engine = getEngine();
+  engine.create("issue_619_live");
+  try {
+    engine.exec(
+      "CREATE TABLE issue_619_live.events (id UInt32, grp String, ts DateTime64(3, 'UTC'), price Float64, qty Int64, fee Nullable(Float64), ev String, raw_dt String, active Bool) ENGINE = MergeTree ORDER BY (grp, ts, id)",
+    );
+    engine.exec(
+      "INSERT INTO issue_619_live.events VALUES " +
+        "(1, 'a', '2025-01-01 00:00:00.000', 10.0, 100, NULL, 'view', '2025-01-01', 1), " +
+        "(2, 'a', '2025-01-01 00:20:00.000', 20.0, 200, 1.5, 'cart', '2025-01-02', 1), " +
+        "(3, 'a', '2025-01-01 00:40:00.000', 30.0, 300, 1.5, 'buy',  '2025-01-03', 1), " +
+        "(4, 'a', '2025-01-01 02:00:00.000', 40.0, 400, NULL, 'view', 'bad-date',   0), " +
+        "(5, 'b', '2025-01-01 00:00:00.000', 50.0, 500, 2.5, 'view', '2025-01-05', 1), " +
+        "(6, 'b', '2025-01-01 00:10:00.000', 60.0, 600, 2.5, 'cart', '2025-01-06', 1)",
+    );
+
+    const ref = tableRef("issue_619_live", "events", {
+      id: t.UInt32,
+      grp: t.String,
+      ts: t.DateTime64(3, "UTC"),
+      price: t.Float64,
+      qty: t.Int64,
+      fee: t.Nullable(t.Float64),
+      ev: t.String,
+      raw_dt: t.String,
+      active: t.Bool,
+    }).withRoles({ entityKeys: ["grp"], eventTime: "ts", tieBreakSeq: "id", uniqueOrder: true });
+
+    const conn = await connect({ url: "http://127.0.0.1:8123", transport: engine.transport() });
+    const remote = conn.attach(ref);
+    const local = toLocal(await remote.sortBy("id").collect());
+
+    // 1. Standalone role-deferred aggregate + Wave 3/4 reductions (`quantiles`, `topK`, `windowFunnel`, `widen`)
+    const aggRemote = await remote
+      .groupBy("grp")
+      .agg({
+        last_px: typedExpr`last(price)`,
+        first_px: typedExpr`first(price)`,
+        qs: typedExpr`quantiles(price, [0.5, 0.9])`,
+        qs_var: typedExpr`quantiles(price, 0.25, 0.75)`,
+        tk: typedExpr`topK(ev, 2)`,
+        wf_role: typedExpr`windowFunnel('1h', ev = 'view', ev = 'cart', ev = 'buy')`,
+        wf_strict: typedExpr`windowFunnel('1h', ts, ev = 'view', ev = 'cart', ev = 'buy', mode: 'strict_order')`,
+        sum_wide: typedExpr`sum(widen(qty))`,
+      })
+      .sortBy("grp")
+      .collect();
+    const aggLocal = local
+      .groupBy("grp")
+      .agg({
+        last_px: typedExpr`last(price, ts, id)`,
+        first_px: typedExpr`first(price, ts, id)`,
+        qs: typedExpr`quantiles(price, [0.5, 0.9])`,
+        qs_var: typedExpr`quantiles(price, 0.25, 0.75)`,
+        tk: typedExpr`topK(ev, 2)`,
+        wf_role: typedExpr`windowFunnel('1h', ts, ev = 'view', ev = 'cart', ev = 'buy')`,
+        wf_strict: typedExpr`windowFunnel('1h', ts, ev = 'view', ev = 'cart', ev = 'buy', mode: 'strict_order')`,
+        sum_wide: typedExpr`sum(widen(qty))`,
+      })
+      .sortBy("grp")
+      .collect();
+
+    assert.deepEqual(aggRemote.col("last_px").toArray(), [40, 60]);
+    assert.deepEqual(aggRemote.col("first_px").toArray(), [10, 50]);
+    assert.deepEqual(aggRemote.col("wf_role").toArray(), [3, 2]);
+    assert.deepEqual(aggRemote.col("wf_strict").toArray(), [3, 2]);
+    assert.deepEqual(aggRemote.col("sum_wide").toArray(), [1000n, 1100n]);
+    assert.deepEqual(aggLocal.col("last_px").toArray(), aggRemote.col("last_px").toArray());
+    assert.deepEqual(aggLocal.col("wf_role").toArray(), aggRemote.col("wf_role").toArray());
+    assert.deepEqual(aggLocal.col("wf_strict").toArray(), aggRemote.col("wf_strict").toArray());
+    assert.deepEqual(aggLocal.col("sum_wide").toArray(), aggRemote.col("sum_wide").toArray());
+    for (let i = 0; i < 2; i++) {
+      assert.deepEqual(aggLocal.col("qs").toArray()[i], aggRemote.col("qs").toArray()[i]);
+      assert.deepEqual(aggLocal.col("qs_var").toArray()[i], aggRemote.col("qs_var").toArray()[i]);
+      assert.equal((aggRemote.col("tk").toArray()[i] as string[]).length, 2);
+    }
+
+    // 2. Row/window parity: standalone role-deferred shift/roll, two-sided .roll(preceding, following), positional default, eqNullSafe/<=>, inRange, widen, dt.parse(type:, format:)
+    const wGrp = window({ by: "grp", orderBy: ["ts", "id"] });
+    const rowRemote = await remote
+      .filter(where`inRange(ts, '2025-01-01T00:00:00Z', '2025-01-01T03:00:00Z')`)
+      .assign({
+        prev_role: typedExpr`shift(qty, 1)`,
+        prev_def: typedExpr`shift(price, 1, -1, ${wGrp})`,
+        lag_def: typedExpr`lag(price, 1, -1, ${wGrp})`,
+        lead_def: typedExpr`lead(price, 1, 999, ${wGrp})`,
+        roll_role_1h: typedExpr`mean(price).roll(window: '1h')`,
+        roll_center_rows: typedExpr`mean(price).roll(1, 1, ${wGrp})`,
+        roll_center_time: typedExpr`mean(price).roll('30m', '30m', by: grp, on: ts)`,
+        eq_null_col: typedExpr`eqNullSafe(fee, lag(fee, 1, ${wGrp}))`,
+        eq_null_op: typedExpr`fee <=> null`,
+        parsed_d32: typedExpr`dt.parse(raw_dt, type: 'Date32', format: '%Y-%m-%d')`,
+        if_def: typedExpr`if(active, qty, 0)`,
+        wide_qty: typedExpr`widen(qty)`,
+      })
+      .sortBy("id")
+      .collect();
+
+    const rowLocal = local
+      .filter(where`inRange(ts, '2025-01-01T00:00:00Z', '2025-01-01T03:00:00Z')`)
+      .assign({
+        prev_role: typedExpr`shift(qty, 1, ${wGrp})`,
+        prev_def: typedExpr`shift(price, 1, -1, ${wGrp})`,
+        lag_def: typedExpr`lag(price, 1, -1, ${wGrp})`,
+        lead_def: typedExpr`lead(price, 1, 999, ${wGrp})`,
+        roll_role_1h: typedExpr`mean(price).roll(window: '1h', by: grp, on: ts)`,
+        roll_center_rows: typedExpr`mean(price).roll(1, 1, ${wGrp})`,
+        roll_center_time: typedExpr`mean(price).roll('30m', '30m', by: grp, on: ts)`,
+        eq_null_col: typedExpr`eqNullSafe(fee, lag(fee, 1, ${wGrp}))`,
+        eq_null_op: typedExpr`fee <=> null`,
+        parsed_d32: typedExpr`dt.parse(raw_dt, type: 'Date32', format: '%Y-%m-%d')`,
+        if_def: typedExpr`if(active, qty, 0)`,
+        wide_qty: typedExpr`widen(qty)`,
+      })
+      .sortBy("id")
+      .collect();
+
+    assert.deepEqual(rowRemote.col("prev_role").toArray(), [null, 100n, 200n, 300n, null, 500n]);
+    assert.deepEqual(rowRemote.col("prev_def").toArray(), [-1, 10, 20, 30, -1, 50]);
+    assert.deepEqual(rowRemote.col("lag_def").toArray(), [-1, 10, 20, 30, -1, 50]);
+    assert.deepEqual(rowRemote.col("lead_def").toArray(), [20, 30, 40, 999, 60, 999]);
+    assert.deepEqual(rowRemote.col("roll_role_1h").toArray(), [10, 15, 20, 40, 50, 55]);
+    assert.deepEqual(rowRemote.col("roll_center_rows").toArray(), [15, 20, 30, 35, 55, 55]);
+    assert.deepEqual(rowRemote.col("roll_center_time").toArray(), [15, 20, 25, 40, 55, 55]);
+    assert.deepEqual(rowRemote.col("eq_null_col").toArray(), [true, false, true, false, false, true]);
+    assert.deepEqual(rowRemote.col("eq_null_op").toArray(), [true, false, false, true, false, false]);
+    assert.deepEqual(
+      rowRemote.col("parsed_d32").toArray().map((v: unknown) => (v === null || v === undefined ? null : (v as { toISOString(): string }).toISOString())),
+      ["2025-01-01", "2025-01-02", "2025-01-03", null, "2025-01-05", "2025-01-06"],
+    );
+    assert.deepEqual(rowRemote.col("if_def").toArray(), [100n, 200n, 300n, 0n, 500n, 600n]);
+    assert.deepEqual(rowRemote.col("wide_qty").toArray(), [100n, 200n, 300n, 400n, 500n, 600n]);
+
+    // Verify 100% parity between ClickHouse and toLocal()
+    for (const col of ["prev_role", "prev_def", "lag_def", "lead_def", "roll_role_1h", "roll_center_rows", "roll_center_time", "eq_null_col", "eq_null_op", "parsed_d32", "if_def", "wide_qty"] as const) {
+      const rVals = rowRemote.col(col).toArray().map((v: unknown) => (v === null ? null : typeof v === "object" && "toISOString" in (v as object) ? (v as { toISOString(): string }).toISOString() : String(v)));
+      const lVals = rowLocal.col(col).toArray().map((v: unknown) => (v === null ? null : typeof v === "object" && "toISOString" in (v as object) ? (v as { toISOString(): string }).toISOString() : String(v)));
+      assert.deepEqual(lVals, rVals, `Formula parity column ${col} mismatch between toLocal() and ClickHouse`);
+    }
+  } finally {
+    engine.exec("DROP DATABASE IF EXISTS issue_619_live");
   }
 });

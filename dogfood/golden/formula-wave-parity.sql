@@ -1,0 +1,29 @@
+-- formula-wave-parity: For completed CI runs in the 2026 range, what are each workflow's exact duration quantiles, top conclusions, widened total runtime, centered 3-run rolling averages, edge-defaulted lags, and null-safe conclusion match counts?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .filter(created_at.ge(1767225600:DateTime('UTC')).and(created_at.lt(1798761600:DateTime('UTC'))))
+--     .assign(centered_s: duration_s.mean().roll(preceding: 1, following: 1, orderBy: [created_at.asc(), id.asc()], by: [workflow]).round(decimals: 2), prev_s: case([duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()]).isNull(), 0:UInt32], else: duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()])), same_conclusion: conclusion.eqNullSafe(conclusion.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()])), run_day_str: created_at.dt.format('%Y-%m-%d':String, tz: 'UTC'))
+--     .assign(parsed_day: run_day_str.dt.parse(format: '%Y-%m-%d', type: 'Date32'))
+--     .expect(law.causal('time', allowLookahead: ['centered_s']))
+--     .groupBy(workflow: workflow).agg(qs_s: duration_s.quantiles(ps: ['0.5', '0.9']), top_conclusions: conclusion.topK(n: 2), total_wide_s: duration_s.cast(UInt64).sum(), avg_centered_s: centered_s.mean().round(decimals: 2), max_prev_s: prev_s.max(), same_concl_n: count().where(same_conclusion), last_day: parsed_day.last(orderBy: [created_at.asc(), id.asc()]))
+--     .sortBy(workflow.asc())
+-- plan f0351d4c8b28760754fec15a8d1083e6
+SELECT _chdf_1.`_chdf_a1` AS `workflow`, if(count(_chdf_1.`_chdf_a4`) = 0, CAST([] AS Array(Float64)), quantilesExactInclusive({_chdf_p7:Float64}, {_chdf_p8:Float64})(_chdf_1.`_chdf_a4`)) AS `qs_s`, topK({_chdf_p9:UInt64})(_chdf_1.`_chdf_a2`) AS `top_conclusions`, ifNull(sum(toUInt64(_chdf_1.`_chdf_a4`)), 0) AS `total_wide_s`, roundBankers(avgOrNull(_chdf_1.`_chdf_a5`), {_chdf_p3:Int8}) AS `avg_centered_s`, maxOrNull(_chdf_1.`_chdf_a6`) AS `max_prev_s`, countIf(_chdf_1.`_chdf_a7`) AS `same_concl_n`, argMaxOrNull(_chdf_1.`_chdf_a8`, tuple(_chdf_1.`_chdf_a3`, _chdf_1.`_chdf_a0`)) AS `last_day` FROM (SELECT _chdf_0.`id` AS `_chdf_a0`, _chdf_0.`workflow` AS `_chdf_a1`, _chdf_0.`conclusion` AS `_chdf_a2`, _chdf_0.`created_at` AS `_chdf_a3`, _chdf_0.`duration_s` AS `_chdf_a4`, roundBankers(avgOrNull(toUInt128(_chdf_0.`duration_s`)) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), {_chdf_p3:Int8}) AS `_chdf_a5`, ifNull(lagInFrame(toNullable(_chdf_0.`duration_s`), 1, NULL) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), {_chdf_p4:UInt32}) AS `_chdf_a6`, ifNull((_chdf_0.`conclusion` = lagInFrame(toNullable(_chdf_0.`conclusion`), 1, NULL) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)), 0) AS `_chdf_a7`, toDate32(parseDateTimeOrNull(formatDateTime(_chdf_0.`created_at`, {_chdf_p5:String}, {_chdf_p6:String}), {_chdf_p5:String}, {_chdf_p6:String})) AS `_chdf_a8` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) AND ((_chdf_0.`created_at` >= {_chdf_p1:DateTime('UTC')}) AND (_chdf_0.`created_at` < {_chdf_p2:DateTime('UTC')}))) AS _chdf_1 GROUP BY _chdf_1.`_chdf_a1` ORDER BY _chdf_1.`_chdf_a1` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 DateTime('UTC') = "1767225600"
+-- _chdf_p2 DateTime('UTC') = "1798761600"
+-- _chdf_p3 Int8 = "2"
+-- _chdf_p4 UInt32 = "0"
+-- _chdf_p5 String = "%Y-%m-%d"
+-- _chdf_p6 String = "UTC"
+-- _chdf_p7 Float64 = "0.5"
+-- _chdf_p8 Float64 = "0.9"
+-- _chdf_p9 UInt64 = "2"
+-- on the fixture:
+--   workflow	qs_s	top_conclusions	total_wide_s	avg_centered_s	max_prev_s	same_concl_n	last_day
+--   ci	[51,66]	['success','failure']	331	55.64	70	1	2026-11-25
+--   dependabot-updates	[54,54.8]	['success']	108	54	55	1	2026-11-24
+--   dogfood	[32,33.6]	['success']	64	32	30	1	2026-11-24

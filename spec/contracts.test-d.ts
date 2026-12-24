@@ -5112,6 +5112,41 @@ export {
   d214Vals, d214ValsHint, d214ValsNoCounts,
 };
 
+// ---------------------------------------------------------------------------
+// Decision 0211 (#619): Formula parity helpers, reductions, and options records
+// ---------------------------------------------------------------------------
+const d211Tbl = tableRef("d211.events", {
+  id: t.UInt32,
+  dept: t.String,
+  ts: t.DateTime64(3, "UTC"),
+  d: t.Date32,
+  price: t.Float64,
+  qty: t.Int64,
+  fee: t.Nullable(t.Float64),
+  raw_dt: t.String,
+  ev: t.String,
+  active: t.Bool,
+}, { roles: { eventTime: "ts", tieBreakSeq: "id", entityKeys: ["dept"], uniqueOrder: true } });
 
+const d211WPart = window({ by: "dept", orderBy: ["ts", "id"] });
+const d211Assigned = d211Tbl.assign({
+  widened_qty: expr`widen(qty)`,
+  eq_ns: expr`eqNullSafe(fee, price) and fee <=> null`,
+  parsed_named: expr`dt.parse(raw_dt, type: 'Date32', format: '%Y-%m-%d')`,
+  parsed_obj: expr`dt.parse(raw_dt, ${{ type: t.Date32, format: "%Y-%m-%d" }})`,
+  roll_center: expr`mean(price).roll(1, 1, ${d211WPart})`,
+  roll_time_center: expr`mean(price).roll('1h', '30m', by: dept, on: ts)`,
+  shift_pos_def: expr`shift(price, 1, 0, ${d211WPart})`,
+  lag_pos_def: expr`lag(price, 1, 0)`,
+  lead_pos_def: expr`lead(price, 1, 0)`,
+});
+const d211Agg = d211Tbl.groupBy("dept").agg({
+  qs: expr`quantiles(price, [0.5, 0.95], approx: true)`,
+  qs_arr: expr`quantiles(price, ${[0.5, 0.95]})`,
+  tk: expr`topK(ev, 3, ${{ loadFactor: 5 }})`,
+  wf: expr`windowFunnel(${{ window: "1h", on: "ts", conditions: [d211Tbl.c.active], mode: "strict_order" }})`,
+  last_p: expr`last(price)`,
+});
+const d211Filtered = d211Tbl.filter(where`inRange(ts, ${param.optional("from")}, ${param.optional("to")}) and fee <=> ${param("f")}`);
 
-
+export { d211Assigned, d211Agg, d211Filtered };

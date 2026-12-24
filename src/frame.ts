@@ -18,7 +18,7 @@ import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { catalogDictionaries, exprDictionaries, illFormed, scopeDictionaries, type ResolvedDictionary } from "./classify.ts";
 import { civilDate, formatDecimal, instantISO, isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
 import { ChdfError, attachErrorLocation, fail, nearest, notYet } from "./errors.ts";
-import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, RANKED, SCALAR_LIT, ago, bucketRt, choice, relativeDate, closed, count, isEx, lit, literal, list, natural, nodeType, resolveDeferred, row, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
+import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, RANKED, SCALAR_LIT, ago, bucketRt, choice, relativeDate, closed, count, isEx, lit, literal, list, natural, nodeType, preserveOmittedOn, resolveDeferred, row, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
 import { JOINED, within } from "./formula.ts";
 import { FRAME_META, INSPECT, formatAdvisories, formatCompiledSummary, formatFrameSummary } from "./format.ts";
 import { catalogSources, described, frameInfo } from "./info.ts";
@@ -153,7 +153,9 @@ export function restrictAgg(expr: Ex, pred: Ex): Ex {
         const where: Node = node.where
           ? Object.freeze({ kind: "bin" as const, op: "AND" as const, lhs: node.where, rhs: predNode })
           : predNode;
-        return Object.freeze({ ...node, where });
+        const nextNode: Node = Object.freeze({ ...node, where });
+        preserveOmittedOn(node, nextNode);
+        return nextNode;
       }
       case "aggCall":
         return fail("E-COMBO", `pivot() does not support raw aggFn.${node.fn}() reductions; use core reductions instead.`);
@@ -1354,9 +1356,9 @@ export class Fr {
    */
   #ordered(node: Node): Node {
     const { eventTime, tieBreakSeq, entityKeys } = this.#facts.roles;
-    const eventNode = eventTime === undefined ? undefined : this.c[eventTime]!.node;
-    const order = eventNode === undefined ? [] : Object.freeze([eventTime!, ...(tieBreakSeq === undefined ? [] : [tieBreakSeq])].map((name): SortKey => Object.freeze({ expr: this.c[name]!.node, dir: "asc", nulls: "last" })));
-    const by = entityKeys === undefined ? [] : Object.freeze(entityKeys.map((name) => this.c[name]!.node));
+    const eventNode = eventTime === undefined ? undefined : this.col(eventTime).node;
+    const order = eventNode === undefined ? [] : Object.freeze([eventTime!, ...(tieBreakSeq === undefined ? [] : [tieBreakSeq])].map((name): SortKey => Object.freeze({ expr: this.col(name).node, dir: "asc", nulls: "last" })));
+    const by = entityKeys === undefined ? [] : Object.freeze(entityKeys.map((name) => this.col(name).node));
     return withOrder(node, order, by, eventNode);
   }
 
@@ -1379,8 +1381,8 @@ export class Fr {
     // A first, last or ewm given no order takes the frame's event time and tie-break, written into the plan here (spec §8.5).
     // A windowFunnel with omitted { on } takes the frame's event time role (decision 0193).
     const { eventTime, tieBreakSeq } = this.#facts.roles;
-    const eventNode = eventTime === undefined ? undefined : this.c[eventTime]!.node;
-    const order = eventTime === undefined ? [] : [eventTime, ...(tieBreakSeq === undefined ? [] : [tieBreakSeq])].map((name): SortKey => Object.freeze({ expr: this.c[name]!.node, dir: "asc", nulls: "last" }));
+    const eventNode = eventTime === undefined ? undefined : this.col(eventTime).node;
+    const order = eventTime === undefined ? [] : [eventTime, ...(tieBreakSeq === undefined ? [] : [tieBreakSeq])].map((name): SortKey => Object.freeze({ expr: this.col(name).node, dir: "asc", nulls: "last" }));
     const frozenOrder = Object.freeze(order);
     const node: PlanNode = {
       kind: "aggregate",
@@ -2295,7 +2297,7 @@ export class Fr {
       const key = this.#names(options?.key, "latestBy");
       const orderBy = this.#order(list(options.orderBy));
       if (!orderBy.length) fail("E-TYPE", "latestBy() requires at least one orderBy key.");
-      return this.#make({ kind: "latestBy", source: this.node, key: Object.freeze(key.map((name) => this.c[name]!.node)), orderBy });
+      return this.#make({ kind: "latestBy", source: this.node, key: Object.freeze(key.map((name) => this.col(name).node)), orderBy });
     });
   }
 

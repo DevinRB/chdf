@@ -91,13 +91,13 @@
       }
     },
     "builtin-bare": {
-      "match": "\\b(abs|floordiv|divOrNull|divOrZero|isNaN|nanToNull|isFinite|isInfinite|finiteOrNull|cast|tryCast|concat|concatWs|ago|agoDate|dictGet|subquery|if|when|mapValues|shift|lag|lead|diff|pctChange|asc|desc|unbrand|nullIf|clamp|ln|exp|sqrt|erf|erfc|round|floor|ceil|sign|log2|log10|coalesce|greatest|least|keys|plus|minus|lastDayOfMonth|isEndOfMonth|addDays|addWeeks|addMonths|addYears|startOfWeek|startOfMonth|startOfQuarter|startOfYear|endOfWeek|endOfMonth|endOfQuarter|endOfYear|isNull|notNull|fillNull|jsonPath|jsonHas|jsonKeys|tupleAt|tupleField)(?=\\s*\\()",
+      "match": "\\b(abs|widen|floordiv|divOrNull|divOrZero|isNaN|nanToNull|isFinite|isInfinite|finiteOrNull|cast|tryCast|concat|concatWs|ago|agoDate|dictGet|subquery|if|when|mapValues|shift|lag|lead|diff|pctChange|asc|desc|unbrand|nullIf|clamp|ln|exp|sqrt|erf|erfc|round|floor|ceil|sign|log2|log10|coalesce|greatest|least|keys|plus|minus|lastDayOfMonth|isEndOfMonth|addDays|addWeeks|addMonths|addYears|startOfWeek|startOfMonth|startOfQuarter|startOfYear|endOfWeek|endOfMonth|endOfQuarter|endOfYear|isNull|notNull|fillNull|eqNullSafe|inRange|jsonPath|jsonHas|jsonKeys|tupleAt|tupleField)(?=\\s*\\()",
       "captures": {
         "1": { "name": "support.function.builtin.chdf" }
       }
     },
     "reduction-call": {
-      "match": "\\b(count|sum|sumOrNull|mean|median|min|max|argMax|argMin|nunique|std|var|cov|corr|quantile|wavg|first|last|ewm|rowNumber|rank|denseRank|ntile|percentRank|cumeDist|nthValue|groupArray|groupUniqArray|stringAgg|any|anyLast|now)(?=\\s*\\()",
+      "match": "\\b(count|sum|sumOrNull|mean|median|min|max|argMax|argMin|nunique|std|var|cov|corr|quantile|quantiles|wavg|first|last|ewm|rowNumber|rank|denseRank|ntile|percentRank|cumeDist|nthValue|groupArray|groupUniqArray|topK|stringAgg|any|anyLast|windowFunnel|now)(?=\\s*\\()",
       "captures": {
         "1": { "name": "support.function.aggregate.chdf" }
       }
@@ -127,7 +127,7 @@
     },
     "operators": {
       "name": "keyword.operator.chdf",
-      "match": "(\\?\\?|<=|>=|!=|=|<|>|\\+|-|\\*|/|%|\\^)"
+      "match": "(\\?\\?|<=>|<=|>=|!=|=|<|>|\\+|-|\\*|/|%|\\^)"
     },
     "column-ident": {
       "name": "variable.other.property.chdf",

@@ -22,7 +22,7 @@ comparison     = coalescing, [ ws, comparator, ws, coalescing
                              | sep, [ "not", sep ], ( "like" | "ilike" ), sep, coalescing
                              | sep, [ "not", sep ], "in", ( ws, "(", ws, [ disjunction, { ws, ",", ws, disjunction }, ws ], ")" | sep, interpolation )
                              | sep, [ "not", sep ], "between", sep, coalescing, sep, "and", sep, coalescing ] ;
-comparator     = "<=" | ">=" | "!=" | "=" | "<" | ">" ;
+comparator     = "<=>" | "<=" | ">=" | "!=" | "=" | "<" | ">" ;
 coalescing     = sum, { ws, "??", ws, sum } ;
 sum            = product, { ws, ( "+" | "-" ), ws, product } ;
 product        = unary, { ws, ( "*" | "/" | "%" ), ws, unary } ;
@@ -40,12 +40,12 @@ combinator     = { ws, ".", ws, ( "where", ws, "(", ws, disjunction, ws, ")" | "
 window-scope   = ws, ".", ws, ( "over" | "cum" | "roll" ), ws, "(", arg-list, ")" ;
 arg-list       = ws, [ arg, { ws, ",", ws, arg }, ws ] ;
 arg-key        = name - keyword ;
-arg            = arg-key, ws, ":", ws, ( disjunction | "[", ws, [ disjunction, { ws, ",", ws, disjunction }, ws ], "]" )
-               | disjunction ;
+arg-val        = "[", ws, [ disjunction, { ws, ",", ws, disjunction }, ws ], "]" | disjunction ;
+arg            = arg-key, ws, ":", ws, arg-val | arg-val ;
 other-fn       = builtin | "map.at" | "map.keys" | "dt.endOfMonth" | "dt.endOfWeek" | "endOfMonth"
                | "now" | "ago" | "agoDate" | "dictGet" | "subquery" | "if" | "when"
-               | "isNull" | "notNull" | "fillNull"
-               | "abs" | "floordiv" | "divOrNull" | "divOrZero"
+               | "isNull" | "notNull" | "fillNull" | "eqNullSafe" | "inRange"
+               | "abs" | "widen" | "floordiv" | "divOrNull" | "divOrZero"
                | "isNaN" | "nanToNull" | "isFinite" | "isInfinite" | "finiteOrNull"
                | "cast" | "concat" | "concatWs" | "mapValues"
                | "shift" | "lag" | "lead" | "diff" | "pctChange" | "asc" | "desc"
@@ -65,10 +65,10 @@ builtin        = "str.len" | "str.lower" | "str.upper" | "str.slice" | "str.cont
                | "startOfMonth" | "startOfYear" | "startOfWeek" | "endOfWeek" | "endOfQuarter" | "endOfYear" | "addYears" | "addWeeks" | "round"
                | "floor" | "ceil" | "sign" | "ln" | "log2" | "log10" | "exp" | "sqrt" | "erf" | "erfc"
                | "coalesce" | "greatest" | "least" | "nullIf" | "clamp" | "tryCast" | "unbrand" ;
-reduction      = "count" | "sum" | "sumOrNull" | "mean" | "min" | "max" | "nunique" | "quantile" | "median"
+reduction      = "count" | "sum" | "sumOrNull" | "mean" | "min" | "max" | "nunique" | "quantile" | "quantiles" | "median"
                | "std" | "var" | "cov" | "corr" | "wavg" | "first" | "last" | "argMax" | "argMin" | "ewm"
                | "rowNumber" | "rank" | "denseRank" | "ntile" | "percentRank" | "cumeDist" | "nthValue"
-               | "groupArray" | "groupUniqArray" | "stringAgg" | "any" | "anyLast" ;
+               | "groupArray" | "groupUniqArray" | "topK" | "stringAgg" | "any" | "anyLast" | "windowFunnel" ;
 
 (* A column, by its name: a word that is no keyword, or any name in double quotes, "" for one quote. *)
 identifier     = name - keyword | quoted ;

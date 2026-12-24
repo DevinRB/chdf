@@ -3835,6 +3835,9 @@ type FormulaRecordInterpolation = {
   | PartitionOrder
   | (PartitionOrder & { readonly default?: Interpolation | null })
   | DictGetOptions
+  | WindowFunnelOptions
+  | { readonly type?: TypeSpec<ValidType, boolean> | string; readonly tz?: string; readonly format?: string }
+  | { readonly loadFactor?: number }
   | { readonly [key: string]: Interpolation | Placeholder<string, boolean> }
 );
 
