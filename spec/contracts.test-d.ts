@@ -147,6 +147,7 @@ import {
   type ProjectionInfo,
   type QueryEvent,
   type QueryEventType,
+  type JsonSchema,
   type QueryJsonSchema,
   type QueryOperation,
   type QuerySummary,
@@ -4874,10 +4875,21 @@ const d209LocArrIn = d209LocLeft.filter({ tags: [["a", "b"], ["c"]] });
 const d209Dyn = tableRef("d209.dyn");
 const d209DynRange = d209Dyn.filter(d209Dyn.col("d").inRange("2025-01-01", "2025-02-01"));
 
+// ---- Decision 0216 (#625): JsonSchemaObject recursive $defs/definitions and allOf/if/then keywords ----
+const d216Schema: QueryJsonSchema = dx578Model.toJsonSchema({ draft: "2020-12" });
+const d216Defs: Readonly<Record<string, JsonSchema>> | undefined = d216Schema.parameters.$defs;
+const d216Draft07Defs: Readonly<Record<string, JsonSchema>> | undefined = d216Schema.parameters.definitions;
+const d216AllOf: readonly JsonSchema[] | undefined = d216Schema.parameters.allOf;
+const d216Branch: JsonSchema = {
+  if: { properties: { from: { const: "market.orders" } }, required: ["from"] },
+  then: { properties: { where: { type: "array", items: { $ref: "#/$defs/WhereExpr" } } } },
+};
+
 export {
   d209Final, d209Ins, d209Piv, d209DictPiv, d209Inner, d209LeftJ, d209SingleSel, d209Full,
   d209SameJoin, d209SameCustom, d209Asof, d209LocJoin,
   d209ArrEq, d209ArrIn, d209LocArrEq, d209LocArrIn, d209DynRange,
+  d216Schema, d216Defs, d216Draft07Defs, d216AllOf, d216Branch,
 };
 
 

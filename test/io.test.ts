@@ -340,12 +340,55 @@ test("decision 0121, L5, L10 (#417) [fixture]: io infers Array(T), JSON-serializ
   );
 });
 
-function validateSchemaValue(schema: JsonSchema, value: unknown, draft: "2020-12" | "draft-07", path = "$"): string | undefined {
+function validateSchemaValue(
+  schema: JsonSchema,
+  value: unknown,
+  draft: "2020-12" | "draft-07",
+  path = "$",
+  root: JsonSchema = schema,
+): string | undefined {
+  if (schema.$ref !== undefined) {
+    const prefix = draft === "2020-12" ? "#/$defs/" : "#/definitions/";
+    if (!schema.$ref.startsWith(prefix)) {
+      return `${path}: unsupported $ref ${JSON.stringify(schema.$ref)} for ${draft}`;
+    }
+    const name = schema.$ref.slice(prefix.length);
+    const defs = draft === "2020-12" ? root.$defs : root.definitions;
+    const target = defs?.[name];
+    if (!target) return `${path}: unresolved $ref ${JSON.stringify(schema.$ref)}`;
+    return validateSchemaValue(target, value, draft, path, root);
+  }
+  if (schema.allOf !== undefined) {
+    for (let i = 0; i < schema.allOf.length; i++) {
+      const err = validateSchemaValue(schema.allOf[i]!, value, draft, path, root);
+      if (err) return err;
+    }
+  }
+  if (schema.if !== undefined) {
+    const matchesIf = validateSchemaValue(schema.if, value, draft, path, root) === undefined;
+    if (matchesIf && schema.then !== undefined) {
+      const err = validateSchemaValue(schema.then, value, draft, path, root);
+      if (err) return err;
+    } else if (!matchesIf && schema.else !== undefined) {
+      const err = validateSchemaValue(schema.else, value, draft, path, root);
+      if (err) return err;
+    }
+  }
+  if (schema.oneOf !== undefined) {
+    let matches = 0;
+    for (const branch of schema.oneOf) {
+      if (validateSchemaValue(branch, value, draft, path, root) === undefined) matches++;
+    }
+    if (matches !== 1) return `${path}: expected exactly 1 oneOf match, got ${matches}`;
+  }
   if (schema.anyOf !== undefined) {
     for (const branch of schema.anyOf) {
-      if (validateSchemaValue(branch, value, draft, path) === undefined) return undefined;
+      if (validateSchemaValue(branch, value, draft, path, root) === undefined) return undefined;
     }
     return `${path}: value did not match anyOf`;
+  }
+  if ("const" in schema && schema.const !== undefined && value !== schema.const) {
+    return `${path}: value ${JSON.stringify(value)} !== const ${JSON.stringify(schema.const)}`;
   }
   if (schema.enum !== undefined && !schema.enum.includes(value)) {
     return `${path}: value ${JSON.stringify(value)} not in enum ${JSON.stringify(schema.enum)}`;
@@ -375,7 +418,7 @@ function validateSchemaValue(schema: JsonSchema, value: unknown, draft: "2020-12
     if (schema.format === "date" && !/^-?\d{4,6}-\d{2}-\d{2}$/.test(value)) {
       return `${path}: invalid date format ${JSON.stringify(value)}`;
     }
-    if (schema.format === "date-time" && !/^-?\d{4,6}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value)) {
+    if (schema.format === "date-time" && !/^-?\d{4,6}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) {
       return `${path}: invalid date-time format ${JSON.stringify(value)}`;
     }
     if (schema.format === "uuid" && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)) {
@@ -393,7 +436,7 @@ function validateSchemaValue(schema: JsonSchema, value: unknown, draft: "2020-12
     if (schema.maxItems !== undefined && value.length > schema.maxItems) return `${path}: length ${value.length} > maxItems ${schema.maxItems}`;
     if (draft === "2020-12" && schema.prefixItems) {
       for (let i = 0; i < schema.prefixItems.length; i++) {
-        const err = validateSchemaValue(schema.prefixItems[i]!, value[i], draft, `${path}[${i}]`);
+        const err = validateSchemaValue(schema.prefixItems[i]!, value[i], draft, `${path}[${i}]`, root);
         if (err) return err;
       }
       if (schema.items === false && value.length > schema.prefixItems.length) {
@@ -401,7 +444,7 @@ function validateSchemaValue(schema: JsonSchema, value: unknown, draft: "2020-12
       }
     } else if (draft === "draft-07" && Array.isArray(schema.items)) {
       for (let i = 0; i < schema.items.length; i++) {
-        const err = validateSchemaValue(schema.items[i]!, value[i], draft, `${path}[${i}]`);
+        const err = validateSchemaValue(schema.items[i]!, value[i], draft, `${path}[${i}]`, root);
         if (err) return err;
       }
       if (schema.additionalItems === false && value.length > schema.items.length) {
@@ -410,13 +453,16 @@ function validateSchemaValue(schema: JsonSchema, value: unknown, draft: "2020-12
     } else if (schema.items && typeof schema.items === "object" && !Array.isArray(schema.items)) {
       const itemSchema = schema.items as JsonSchema;
       for (let i = 0; i < value.length; i++) {
-        const err = validateSchemaValue(itemSchema, value[i], draft, `${path}[${i}]`);
+        const err = validateSchemaValue(itemSchema, value[i], draft, `${path}[${i}]`, root);
         if (err) return err;
       }
     }
   }
   if (value !== null && typeof value === "object" && !Array.isArray(value)) {
     const obj = value as Record<string, unknown>;
+    if (schema.maxProperties !== undefined && Object.keys(obj).length > schema.maxProperties) {
+      return `${path}: ${Object.keys(obj).length} properties > maxProperties ${schema.maxProperties}`;
+    }
     if (schema.required) {
       for (const req of schema.required) {
         if (!Object.prototype.hasOwnProperty.call(obj, req)) return `${path}: missing required key ${req}`;
@@ -425,12 +471,12 @@ function validateSchemaValue(schema: JsonSchema, value: unknown, draft: "2020-12
     for (const [k, v] of Object.entries(obj)) {
       const propSchema = schema.properties && Object.prototype.hasOwnProperty.call(schema.properties, k) ? schema.properties[k] : undefined;
       if (propSchema) {
-        const err = validateSchemaValue(propSchema, v, draft, `${path}.${k}`);
+        const err = validateSchemaValue(propSchema, v, draft, `${path}.${k}`, root);
         if (err) return err;
       } else if (schema.additionalProperties === false) {
         return `${path}: unexpected additional property ${k}`;
       } else if (schema.additionalProperties && typeof schema.additionalProperties === "object") {
-        const err = validateSchemaValue(schema.additionalProperties, v, draft, `${path}.${k}`);
+        const err = validateSchemaValue(schema.additionalProperties, v, draft, `${path}.${k}`, root);
         if (err) return err;
       }
     }
@@ -1152,6 +1198,203 @@ test("L5, L10 [fixture]: (#618) toNdjson, toJson, toSerializableRows, toCsv, and
   assert.equal(Object.hasOwn(mapRow, "__proto__"), true);
   assert.equal(mapRow["__proto__"], "trap");
   assert.ok(toCsv(mapTbl).includes('"__proto__""'));
+});
+
+test("L2, L5, L10, L11 [fixture]: SemanticModel.toJsonSchema() honors maxHops, recursive $defs/definitions, compare/rollup columns, per-table scoping, and date+date-time recordedAt (#625, decision 0216)", () => {
+  const countries = tableRef("corp", "countries", { code: t.String, continent: t.String });
+  const orgs = tableRef("corp", "orgs", { org_id: t.UInt32, tier: t.String, country_code: t.String });
+  const employees = tableRef("corp", "employees", {
+    emp_id: t.UInt32,
+    name: t.String,
+    manager_id: t.Nullable(t.UInt32),
+    org_id: t.UInt32,
+  });
+  const sales = tableRef("corp", "sales", {
+    sale_id: t.UInt32,
+    day: t.Date,
+    emp_id: t.UInt32,
+    region: t.String,
+    amount: t.Float64,
+    qty: t.UInt32,
+  }).withRoles({
+    eventTime: "day",
+    measures: [
+      ["amount", { kind: "additive" }],
+      ["qty", { kind: "additive" }],
+    ],
+  });
+
+  const model = createModel(
+    { corp: { countries, orgs, employees, sales } },
+    {
+      corp: {
+        countries: { unique: ["code"] },
+        orgs: {
+          unique: ["org_id"],
+          relations: {
+            country: { to: "countries", on: { country_code: "code" }, expect: "m:1" },
+          },
+        },
+        employees: {
+          unique: ["emp_id"],
+          relations: {
+            manager: { to: "employees", on: { manager_id: "emp_id" }, expect: "m:1" },
+            org: { to: "orgs", on: "org_id", expect: "m:1" },
+          },
+          measures: () => ({ headcount: count() }),
+        },
+        sales: {
+          relations: {
+            rep: { to: "employees", on: "emp_id", expect: "m:1" },
+          },
+          measures: (r) => ({
+            revenue: r.amount.sum(),
+            order_count: count(),
+          }),
+        },
+      },
+    },
+  );
+
+  // 1. Multi-hop maxHops traversal (0, 1, 2, 3) + cumulative allowRelations + self-referential cycle safety
+  const hops0 = model.toJsonSchema({ table: "corp.sales", policy: { maxHops: 0 } });
+  const hops1 = model.toJsonSchema({ table: "corp.sales", policy: { maxHops: 1 } });
+  const hops2 = model.toJsonSchema({ table: "corp.sales", policy: { maxHops: 2 } });
+  const hops3 = model.toJsonSchema({ table: "corp.sales", policy: { maxHops: 3 } });
+  const byEnum = (s: ReturnType<typeof toJsonSchema>): readonly string[] =>
+    ((s.parameters.properties as Record<string, JsonSchema>)["by"]!.items as JsonSchema).enum as readonly string[];
+
+  assert.ok(!byEnum(hops0).some((c) => c.includes(".")), "maxHops=0 must exclude all relation paths");
+  assert.ok(byEnum(hops1).includes("rep.name") && !byEnum(hops1).includes("rep.org.tier"));
+  assert.ok(byEnum(hops2).includes("rep.org.tier") && byEnum(hops2).includes("rep.manager.name") && !byEnum(hops2).includes("rep.org.country.continent"));
+  assert.ok(byEnum(hops3).includes("rep.org.country.continent") && byEnum(hops3).includes("rep.manager.manager.name"));
+
+  // Self-referential employees.manager bounded cleanly by maxHops
+  const empHops2 = model.toJsonSchema({ table: "corp.employees", policy: { maxHops: 2 } });
+  assert.ok(byEnum(empHops2).includes("manager.name"));
+  assert.ok(byEnum(empHops2).includes("manager.manager.name"));
+  assert.ok(!byEnum(empHops2).includes("manager.manager.manager.name"));
+
+  // Cumulative allowRelations path enforcement matches validateRequest()
+  const relScoped = model.toJsonSchema({
+    table: "corp.sales",
+    policy: { allowRelations: ["rep", "rep.org"], maxHops: 3 },
+  });
+  assert.ok(byEnum(relScoped).includes("rep.name"));
+  assert.ok(byEnum(relScoped).includes("rep.org.tier"));
+  assert.ok(!byEnum(relScoped).includes("rep.manager.name"), "disallowed relation rep.manager must be excluded");
+  assert.ok(!byEnum(relScoped).includes("rep.org.country.continent"), "disallowed hop rep.org.country must be excluded");
+
+  // Negative maxHops rejects cleanly
+  assert.throws(() => model.toJsonSchema({ policy: { maxHops: -1 } }), (e) => e instanceof ChdfError && e.code === "E-IR");
+
+  // 2. Recursive $defs (2020-12) and definitions (draft-07), compare & rollup columns, per-table scoping, recordedAt date + date-time
+  for (const draft of ["2020-12", "draft-07"] as const) {
+    const full = model.toJsonSchema({ draft });
+    assertDeepFrozen(full);
+    assert.equal(JSON.stringify(full), JSON.stringify(toJsonSchema(model, { draft })));
+
+    const defsObj = draft === "2020-12" ? full.parameters.$defs : full.parameters.definitions;
+    assert.ok(defsObj && defsObj["WhereExpr"] && defsObj["HavingExpr"], `${draft} must emit recursive WhereExpr & HavingExpr defs`);
+    assert.ok(Array.isArray(full.parameters.allOf) && full.parameters.allOf.length === 4, "multi-table model must emit per-table allOf if/then rules");
+
+    // 2a. Arbitrary-depth nested boolean filter tree (depth 3: and -> or -> not -> and -> leaf) validates cleanly
+    const deepValidReq = {
+      from: "corp.sales",
+      by: ["region", "rep.org.tier"],
+      every: "1d",
+      measures: ["revenue"],
+      compare: { shift: "7d" },
+      recordedAt: "2026-01-15",
+      where: [
+        {
+          and: [
+            {
+              or: [
+                { not: { and: [{ col: "region", op: "eq", value: "US" }, { col: "rep.org.country.continent", op: "ne", value: "EU" }] } },
+                { col: "rep.name", op: "icontains", value: "alice" },
+              ],
+            },
+          ],
+        },
+      ],
+      having: [
+        {
+          or: [
+            { and: [{ col: "revenue_delta", op: "gt", value: 10 }, { not: { col: "revenue_pct", op: "lt", value: 0.05 } }] },
+            { col: "region", op: "eq", value: "APAC" },
+          ],
+        },
+      ],
+      orderBy: [{ by: "revenue_prev", dir: "desc" }, "revenue_delta", "revenue_pct"],
+    };
+    assert.equal(validateSchemaValue(full.parameters, deepValidReq, draft), undefined);
+
+    // 2b. Compare output row validates against full.row
+    assert.equal(
+      validateSchemaValue(full.row, { day: "2026-01-15", region: "US", revenue: 150, revenue_prev: 100, revenue_delta: 50, revenue_pct: 0.5 }, draft),
+      undefined,
+    );
+
+    // 2c. Rollup columns come from columnMeta measure roles (amount, qty), NOT declared measures (revenue, order_count)
+    assert.equal(validateSchemaValue(full.parameters, { from: "corp.sales", rollup: ["amount", "qty"], orderBy: ["amount_delta"] }, draft), undefined);
+    assert.ok(
+      validateSchemaValue(full.parameters, { from: "corp.sales", rollup: ["revenue"] }, draft) !== undefined,
+      "rollup column enum must not accept declared model measures lacking columnMeta measure role",
+    );
+    assert.ok(
+      validateSchemaValue(full.parameters, { from: "corp.employees", rollup: ["amount"] }, draft) !== undefined,
+      "employees has no measure-role columns so rollup list must reject sales column",
+    );
+
+    // 2d. Per-table scoping rejects cross-table measures, by, select, where (array & map), having, and orderBy
+    assert.ok(
+      validateSchemaValue(full.parameters, { from: "corp.sales", measures: ["headcount"] }, draft) !== undefined,
+      "sales must reject employees measure headcount",
+    );
+    assert.ok(
+      validateSchemaValue(full.parameters, { from: "corp.employees", measures: ["revenue"] }, draft) !== undefined,
+      "employees must reject sales measure revenue",
+    );
+    assert.ok(
+      validateSchemaValue(full.parameters, { from: "corp.countries", measures: ["headcount"] }, draft) !== undefined,
+      "countries has 0 declared measures and must reject measures from other tables",
+    );
+    assert.ok(
+      validateSchemaValue(full.parameters, { from: "corp.employees", by: ["region"] }, draft) !== undefined,
+      "employees must reject sales-only column region in by",
+    );
+    assert.ok(
+      validateSchemaValue(full.parameters, { from: "corp.employees", where: { region: "US" } }, draft) !== undefined,
+      "employees must reject sales-only column region in equality-map where",
+    );
+    assert.ok(
+      validateSchemaValue(full.parameters, { from: "corp.employees", where: [{ and: [{ col: "region", op: "eq", value: "US" }] }] }, draft) !== undefined,
+      "employees must reject sales-only column region inside nested WhereExpr",
+    );
+    assert.ok(
+      validateSchemaValue(full.parameters, { from: "corp.employees", having: [{ col: "revenue_delta", op: "gt", value: 0 }] }, draft) !== undefined,
+      "employees must reject sales compare column in having",
+    );
+    assert.ok(
+      validateSchemaValue(full.parameters, { from: "corp.employees", orderBy: ["revenue_prev"] }, draft) !== undefined,
+      "employees must reject sales compare column in orderBy",
+    );
+
+    // 2e. recordedAt accepts ISO calendar date, ISO date-time, and mixed per-relation map; rejects bogus strings
+    assert.equal(validateSchemaValue(full.parameters, { from: "corp.sales", measures: ["revenue"], recordedAt: "2026-01-15" }, draft), undefined);
+    assert.equal(validateSchemaValue(full.parameters, { from: "corp.sales", measures: ["revenue"], recordedAt: "2026-01-15T12:30:00Z" }, draft), undefined);
+    assert.equal(
+      validateSchemaValue(full.parameters, { from: "corp.sales", measures: ["revenue"], recordedAt: { rep: "2026-01-15", fx: "2026-01-15T00:00:00Z" } }, draft),
+      undefined,
+    );
+    assert.ok(
+      validateSchemaValue(full.parameters, { from: "corp.sales", measures: ["revenue"], recordedAt: "not-a-date" }, draft) !== undefined,
+    );
+    assert.ok(
+      validateSchemaValue(full.parameters, { from: "corp.sales", measures: ["revenue"], recordedAt: { rep: "not-a-date" } }, draft) !== undefined,
+    );
+  }
 });
 
 

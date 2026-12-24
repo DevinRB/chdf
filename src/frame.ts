@@ -714,7 +714,14 @@ export class Fr {
         } else if (predicate !== null && typeof predicate === "object" && !Array.isArray(predicate) && !isEx(predicate) && !(predicate instanceof Placeholder)) {
           for (const [name, value] of entries(predicate, "filter")) {
             if (value === undefined) continue;
-            const col = this.col(this.#has(name).name);
+            const colName = this.#has(name).name;
+            if (value === null) {
+              const prop = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(colName) ? `.${colName}` : `[${JSON.stringify(colName)}]`;
+              fail("E-TYPE", `NULL is tested with isNull(), never compared (filter({ ${JSON.stringify(name)}: null }) violates S3).`, {
+                suggestion: `Use a callback predicate: .filter((r) => r${prop}.isNull()).`,
+              });
+            }
+            const col = this.col(colName);
             const isInList = Array.isArray(value) && (col.rt.kind !== "array" || (value.length > 0 && value.every(Array.isArray)));
             const expr = isInList ? col.isIn(value) : col.eq(resolveDeferred(value, scope));
             nodes.push(closed(expr.node, "A predicate"));

@@ -5280,7 +5280,14 @@ class LocalFrameImpl {
       } else if (pred !== null && typeof pred === "object" && !Array.isArray(pred) && !isEx(pred) && !(pred instanceof Placeholder)) {
         for (const [name, value] of plainEntries(pred, "filter")) {
           if (value === undefined) continue;
-          const col = this.#ns[this.#has(name).info.name]!;
+          const colName = this.#has(name).info.name;
+          if (value === null) {
+            const prop = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(colName) ? `.${colName}` : `[${JSON.stringify(colName)}]`;
+            fail("E-TYPE", `NULL is tested with isNull(), never compared (filter({ ${JSON.stringify(name)}: null }) violates S3).`, {
+              suggestion: `Use a callback predicate: .filter((r) => r${prop}.isNull()).`,
+            });
+          }
+          const col = this.#ns[colName]!;
           const isInList = Array.isArray(value) && (col.rt.kind !== "array" || (value.length > 0 && value.every(Array.isArray)));
           const expr = isInList ? col.isIn(value) : col.eq(resolveDeferred(value, scope));
           const node = closed(expr.node, "A predicate");

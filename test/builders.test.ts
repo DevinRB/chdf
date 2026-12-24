@@ -3162,6 +3162,46 @@ test("L8, L10, L11, S8, S9, S15 [fixture]: (#613) tableRef({ roles }).final()/in
   assert.equal(code(() => arrTbl.filter({ tags: "a" as never })), "E-TYPE");
 });
 
+test("S3 [fixture]: Frame.filter({ col: null }) preserves S3 with actionable callback hint (#625)", () => {
+  const tbl = tableRef("probe.null625", {
+    id: t.UInt32,
+    note: t.Nullable(t.String),
+    "weird col": t.Nullable(t.String),
+  });
+  // Identifier column: E-TYPE with direct .filter((r) => r.note.isNull()) suggestion
+  assert.throws(
+    () => tbl.filter({ note: null as never }),
+    (err) => {
+      assert.ok(err instanceof ChdfError);
+      assert.equal(err.code, "E-TYPE");
+      assert.match(err.message, /NULL is tested with isNull\(\), never compared/);
+      assert.match(err.message, /S3/);
+      assert.equal(err.suggestion, "Use a callback predicate: .filter((r) => r.note.isNull()).");
+      return true;
+    },
+  );
+  // Non-identifier column: bracket notation in suggestion
+  assert.throws(
+    () => tbl.filter({ "weird col": null as never }),
+    (err) => {
+      assert.ok(err instanceof ChdfError);
+      assert.equal(err.code, "E-TYPE");
+      assert.equal(err.suggestion, 'Use a callback predicate: .filter((r) => r["weird col"].isNull()).');
+      return true;
+    },
+  );
+  // Unknown column still fails with E-NAME before null check
+  assert.equal(code(() => tbl.filter({ missing: null } as never)), "E-NAME");
+  // undefined continues to be skipped as a no-op
+  assert.equal(bytes(tbl.filter({ note: undefined })), bytes(tbl));
+  // Schemaless frame also emits the filter-map-specific S3 hint
+  const dyn = tableRef("probe.dyn625");
+  assert.throws(
+    () => dyn.filter({ note: null as never }),
+    (err) => err instanceof ChdfError && err.code === "E-TYPE" && err.suggestion === "Use a callback predicate: .filter((r) => r.note.isNull()).",
+  );
+});
+
 
 
 

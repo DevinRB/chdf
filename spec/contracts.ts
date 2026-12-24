@@ -7797,11 +7797,15 @@ export declare function help(name?: string, extra?: CustomDocs): string;
 // 13. Declarative semantic model (exported from `chdf`, decisions 0082, 0097, 0192)
 // ============================================================================
 
-/** A single JSON Schema object node emitted by `toJsonSchema()` / `SemanticModel.toJsonSchema()` (decisions 0121, 0176, 0192). */
+/** A single JSON Schema object node emitted by `toJsonSchema()` / `SemanticModel.toJsonSchema()` (decisions 0121, 0176, 0192, 0216). */
 export interface JsonSchemaObject {
   readonly $schema?: string;
+  readonly $defs?: Readonly<Record<string, JsonSchema>>;
+  readonly definitions?: Readonly<Record<string, JsonSchema>>;
+  readonly $ref?: string;
   readonly description?: string;
   readonly type?: string | readonly string[];
+  readonly const?: unknown;
   readonly properties?: Readonly<Record<string, JsonSchema>>;
   readonly required?: readonly string[];
   readonly additionalProperties?: boolean | JsonSchema;
@@ -7820,6 +7824,11 @@ export interface JsonSchemaObject {
   readonly enum?: readonly unknown[];
   readonly examples?: readonly unknown[];
   readonly anyOf?: readonly JsonSchema[];
+  readonly oneOf?: readonly JsonSchema[];
+  readonly allOf?: readonly JsonSchema[];
+  readonly if?: JsonSchema;
+  readonly then?: JsonSchema;
+  readonly else?: JsonSchema;
 }
 
 /** JSON Schema node returned for query parameters and result row columns. */
