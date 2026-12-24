@@ -210,6 +210,7 @@ const REQUIRED_DIST_DTS: readonly string[] = [
   "packs/ops.d.ts",
   "seal.d.ts",
   "sealed.d.ts",
+  "sources.d.ts",
   "guide.d.ts",
   "guide/packs.d.ts",
 ];

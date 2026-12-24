@@ -885,7 +885,7 @@ test("L10 [fixture]: (#622) docs.json fixes head/show/semanticOverlay drift, rem
   // 1. Terminal defaults & Table serialization
   assert.match(docsFile.terminals["head"]!.summary, /default 10\b/);
   assert.ok(!docsFile.terminals["head"]!.summary.includes("default 5"), "head must not claim default 5");
-  assert.match(docsFile.terminals["show"]!.summary, /default 10 on `Frame`, 20 on `LocalFrame`/);
+  assert.match(docsFile.terminals["show"]!.summary, /default 20\b/);
   assert.match(docsFile.terminals["values"]!.summary, /limit: 100/);
   assert.match(docsFile.terminals["describe"]!.summary, /default `5`/);
   assert.match(docsFile.terminals["scalar"]!.summary, /strict: true/);

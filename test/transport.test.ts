@@ -3145,3 +3145,140 @@ test("L9, L11 [fixture]: in-flight dedup aborting one caller never cancels other
     await conn.disconnect();
   }
 });
+
+test("L8, L10 [fixture]: connectFromEnv() honors CHDF_SNAPSHOT and comma-separated CHDF_DATABASE, and Frame.show() defaults to 20 rows (#626, decision 0217)", async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const work = mkdtempSync(join(tmpdir(), "chdf-626-env-"));
+  const envKeys = ["CHDF_URL", "CHDF_USER", "CHDF_PASSWORD", "CHDF_KEY", "CHDF_TOKEN", "CHDF_DATABASE", "CHDF_SNAPSHOT"] as const;
+  const savedEnv: Record<string, string | undefined> = {};
+  for (const k of envKeys) savedEnv[k] = process.env[k];
+  const clearEnv = () => {
+    for (const k of envKeys) delete process.env[k];
+  };
+
+  try {
+    const snapTables: CatalogSnapshot["tables"] = [
+      {
+        database: "snap_db",
+        table: "orders",
+        engine: "MergeTree",
+        sortingKey: ["id"],
+        primaryKey: ["id"],
+        columns: [
+          {
+            name: "id",
+            position: 1,
+            typeText: "UInt64",
+            dtype: { kind: "int", bits: 64, signed: false },
+            keys: { sorting: true, primary: true, partition: false, sampling: false },
+            domain: {},
+          },
+        ],
+        constraints: [],
+        roles: { inferred: {}, annotated: {} },
+      },
+    ];
+    const snapObj: CatalogSnapshot = {
+      snapshotVersion: "0.5",
+      serverVersion: "26.11.7.10",
+      pulledAt: "2026-12-24T00:00:00Z",
+      catalogVersion: versionOf(snapTables),
+      tables: snapTables,
+      dictionaries: [],
+    };
+    const snapPath = join(work, "catalog.json");
+    writeFileSync(snapPath, JSON.stringify(snapObj), "utf8");
+    const badJsonPath = join(work, "bad.json");
+    writeFileSync(badJsonPath, "{ not json", "utf8");
+
+    const mock = createMockClickHouseFetch([]);
+    const seenUrls: string[] = [];
+    const seenBodies: string[] = [];
+    const recordingFetch: typeof fetch = async (input, init) => {
+      seenUrls.push(String(input));
+      seenBodies.push(typeof init?.body === "string" ? init.body : "");
+      return mock.mockFetch(input, init);
+    };
+
+    // 1. CHDF_SNAPSHOT loads committed snapshot and skips live system.tables introspection
+    clearEnv();
+    process.env["CHDF_URL"] = "https://snap.example.invalid:8443";
+    process.env["CHDF_SNAPSHOT"] = snapPath;
+    const snapConn = await connectFromEnv({ fetch: recordingFetch, retry: false });
+    assert.deepEqual(
+      snapConn.info().tables.map((tb) => `${tb.database}.${tb.table}`),
+      ["snap_db.orders"],
+    );
+    assert.ok(!seenBodies.some((b) => b.includes("FROM system.tables")), "CHDF_SNAPSHOT must skip live system.tables introspection");
+    await snapConn.disconnect();
+
+    // Explicit { snapshot } overrides CHDF_SNAPSHOT (even if CHDF_SNAPSHOT points to a missing file)
+    process.env["CHDF_SNAPSHOT"] = join(work, "missing.json");
+    const explicitSnapConn = await connectFromEnv({ snapshot: snapObj, fetch: recordingFetch, retry: false });
+    assert.equal(explicitSnapConn.info().tables[0]?.table, "orders");
+    await explicitSnapConn.disconnect();
+
+    // Missing or malformed CHDF_SNAPSHOT throws E-TYPE
+    await assert.rejects(
+      () => connectFromEnv({ fetch: recordingFetch, retry: false }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && /CHDF_SNAPSHOT/.test(e.message),
+    );
+    process.env["CHDF_SNAPSHOT"] = badJsonPath;
+    await assert.rejects(
+      () => connectFromEnv({ fetch: recordingFetch, retry: false }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && /CHDF_SNAPSHOT/.test(e.message),
+    );
+
+    // 2. Comma-separated CHDF_DATABASE splits into databases: ["db_one", "db_two"] without sending invalid database= URL param
+    clearEnv();
+    process.env["CHDF_URL"] = "https://multi.example.invalid:8443";
+    process.env["CHDF_DATABASE"] = "db_one, db_two, db_one";
+    seenUrls.length = 0;
+    seenBodies.length = 0;
+    const multiConn = await connectFromEnv({ fetch: recordingFetch, retry: false });
+    assert.ok(!seenUrls.some((u) => u.includes("database=db_one")), "multi-DB CHDF_DATABASE must not pass comma string as single database= param");
+    const tablesQuery = seenBodies.find((b) => b.includes("FROM system.tables")) ?? "";
+    const tablesIdx = seenBodies.findIndex((b) => b.includes("FROM system.tables"));
+    assert.ok(tablesQuery.length > 0 && tablesIdx >= 0);
+    assert.ok(seenUrls[tablesIdx]!.includes("db_one") && seenUrls[tablesIdx]!.includes("db_two"), `expected both DBs in introspection params: ${seenUrls[tablesIdx]}`);
+    await multiConn.disconnect();
+
+    // Explicit { databases } overrides CHDF_DATABASE without leaking single-db env var
+    process.env["CHDF_DATABASE"] = "ignored_db";
+    seenUrls.length = 0;
+    const overrideMulti = await connectFromEnv({ databases: ["explicit_a", "explicit_b"], fetch: recordingFetch, retry: false });
+    assert.ok(!seenUrls.some((u) => u.includes("ignored_db")));
+    await overrideMulti.disconnect();
+
+    // 3. Frame.show() defaults to 20 rows (LIMIT 21), matching LocalFrame.show() and CLI
+    const eng = getSharedTransportEngine();
+    eng.exec("CREATE DATABASE IF NOT EXISTS show626_db");
+    eng.exec("DROP TABLE IF EXISTS show626_db.nums");
+    eng.exec("CREATE TABLE show626_db.nums (n UInt32) ENGINE = MergeTree ORDER BY n");
+    eng.exec("INSERT INTO show626_db.nums SELECT number FROM numbers(30)");
+    const liveConn = await connect({ url: "http://127.0.0.1:8123", transport: eng.transport(), databases: ["show626_db"] });
+    const origLog = console.log;
+    console.log = () => {};
+    try {
+      const tbl = liveConn.db["show626_db"]!["nums"]!;
+      const shown = await tbl.sortBy("n").show();
+      assert.equal(shown.numRows, 20, "Frame.show() default must return 20 rows");
+      assert.equal(shown.meta.complete, false);
+      const headed = await tbl.sortBy("n").head();
+      assert.equal(headed.numRows, 10, "Frame.head() default remains 10 rows");
+    } finally {
+      console.log = origLog;
+      await liveConn.disconnect();
+      eng.exec("DROP DATABASE IF EXISTS show626_db");
+    }
+  } finally {
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+

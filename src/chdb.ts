@@ -40,13 +40,26 @@ import {
 import { ChdfError, fail } from "./errors.ts";
 import { PROBE_SQL, buildCapabilities } from "./probe.ts";
 import {
+  deltaLake as openDeltaLake,
   file as openFile,
+  iceberg as openIceberg,
+  icebergS3 as openIcebergS3,
+  mysql as openMysql,
+  postgres as openPostgres,
+  r2 as openR2,
   s3 as openS3,
   sqlite as openSqlite,
+  url as openUrl,
   type FileSourceOptions,
+  type IcebergS3SourceOptions,
+  type LakeSourceOptions,
+  type MysqlSourceOptions,
+  type PostgresSourceOptions,
+  type R2SourceOptions,
   type S3SourceOptions,
   type S3VirtualColumnsSpec,
   type SqliteSourceOptions,
+  type UrlSourceOptions,
 } from "./sources.ts";
 import { quote as quoteChdbIdent, userName } from "./sql.ts";
 import { given, takes } from "./takes.ts";
@@ -218,9 +231,31 @@ export type LocalConnection<C extends CatalogTypes = DynamicCatalog> = {
   s3<S extends Schema = DynamicSchema>(url: string, options?: Omit<S3SourceOptions<undefined>, "url">): Promise<Frame<S>>;
   s3<Spec extends SchemaSpec>(url: string, options: Omit<S3SourceOptions<Spec>, "url"> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
   s3<Spec extends SchemaSpec>(url: string, options: Omit<S3SourceOptions<Spec>, "url"> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
+  /** Open a Cloudflare R2 object path as an attached `Frame` via `@chdf/chdf/sources`. */
+  r2<S extends Schema = DynamicSchema>(options: R2SourceOptions<undefined>): Promise<Frame<S>>;
+  r2<Spec extends SchemaSpec>(options: R2SourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  r2<Spec extends SchemaSpec>(options: R2SourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
+  /** Open an HTTP/HTTPS file URL as an attached `Frame` via `@chdf/chdf/sources`. */
+  url<S extends Schema = DynamicSchema>(targetUrl: string, options?: UrlSourceOptions<undefined>): Promise<Frame<S>>;
+  url<Spec extends SchemaSpec>(targetUrl: string, options: UrlSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
   /** Open a local SQLite table as an attached `Frame` via `@chdf/chdf/sources`. */
   sqlite<S extends Schema = DynamicSchema>(path: string, table: string, options?: SqliteSourceOptions<undefined>): Promise<Frame<S>>;
   sqlite<Spec extends SchemaSpec>(path: string, table: string, options: SqliteSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  /** Open a federated PostgreSQL table as an attached `Frame` via `@chdf/chdf/sources`. */
+  postgres<S extends Schema = DynamicSchema>(options: PostgresSourceOptions<undefined>): Promise<Frame<S>>;
+  postgres<Spec extends SchemaSpec>(options: PostgresSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  /** Open a federated MySQL table as an attached `Frame` via `@chdf/chdf/sources`. */
+  mysql<S extends Schema = DynamicSchema>(options: MysqlSourceOptions<undefined>): Promise<Frame<S>>;
+  mysql<Spec extends SchemaSpec>(options: MysqlSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  /** Open an Apache Iceberg table as an attached `Frame` via `@chdf/chdf/sources`. */
+  iceberg<S extends Schema = DynamicSchema>(options: LakeSourceOptions<undefined>): Promise<Frame<S>>;
+  iceberg<Spec extends SchemaSpec>(options: LakeSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  /** Open an Apache Iceberg table on S3 via `icebergS3()` as an attached `Frame` via `@chdf/chdf/sources`. */
+  icebergS3<S extends Schema = DynamicSchema>(options: IcebergS3SourceOptions<undefined>): Promise<Frame<S>>;
+  icebergS3<Spec extends SchemaSpec>(options: IcebergS3SourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  /** Open a Delta Lake table as an attached `Frame` via `@chdf/chdf/sources`. */
+  deltaLake<S extends Schema = DynamicSchema>(options: LakeSourceOptions<undefined>): Promise<Frame<S>>;
+  deltaLake<Spec extends SchemaSpec>(options: LakeSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
   /** Re-introspect the embedded catalog so `conn.db`, `conn.catalogVersion`, and `conn.info()` reflect newly created or dropped tables (decision 0186). */
   refresh(): Promise<void>;
   /** Create (or replace) a `Memory` table in embedded `chdb` from a `Table` or JS row objects, refresh `conn.db`, and return its `Frame` (decision 0186). */
@@ -1072,9 +1107,37 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
           ? openS3(connAny, urlOrOpts, s3Opts as never)
           : openS3(connAny, urlOrOpts as never);
       },
+      r2: async (r2Opts: R2SourceOptions<SchemaSpec | undefined>) => {
+        if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+        return openR2(currentConn as unknown as AnyConnection, r2Opts as never);
+      },
+      url: async (targetUrl: string, urlOpts?: UrlSourceOptions<SchemaSpec | undefined>) => {
+        if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+        return openUrl(currentConn as unknown as AnyConnection, targetUrl, urlOpts as never);
+      },
       sqlite: async (path: string, table: string, sqliteOpts?: SqliteSourceOptions<SchemaSpec | undefined>) => {
         if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
         return openSqlite(currentConn as unknown as AnyConnection, path, table, sqliteOpts as never);
+      },
+      postgres: async (pgOpts: PostgresSourceOptions<SchemaSpec | undefined>) => {
+        if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+        return openPostgres(currentConn as unknown as AnyConnection, pgOpts as never);
+      },
+      mysql: async (mysqlOpts: MysqlSourceOptions<SchemaSpec | undefined>) => {
+        if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+        return openMysql(currentConn as unknown as AnyConnection, mysqlOpts as never);
+      },
+      iceberg: async (lakeOpts: LakeSourceOptions<SchemaSpec | undefined>) => {
+        if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+        return openIceberg(currentConn as unknown as AnyConnection, lakeOpts as never);
+      },
+      icebergS3: async (icebergS3Opts: IcebergS3SourceOptions<SchemaSpec | undefined>) => {
+        if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+        return openIcebergS3(currentConn as unknown as AnyConnection, icebergS3Opts as never);
+      },
+      deltaLake: async (lakeOpts: LakeSourceOptions<SchemaSpec | undefined>) => {
+        if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+        return openDeltaLake(currentConn as unknown as AnyConnection, lakeOpts as never);
       },
       refresh: refreshFn,
       loadTable: loadTableFn,

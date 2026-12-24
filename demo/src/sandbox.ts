@@ -1,7 +1,7 @@
 // Safe sandbox evaluator for the interactive chdf playground:
-// - Synchronous zero-network offline compilation (<2 ms) with terminal capture (values/describe/head/collect)
+// - Synchronous zero-network offline compilation (<2 ms) with terminal capture (values/describe/head/show/collect/one/maybeOne/count/exists)
 // - Live execution against a chdf Connection with budget guard, client caching, and result normalization
-// - Browser-safe synchronous SHA-256 query sealing matching `chdf/seal` byte-for-byte (zero `node:*` imports)
+// - Direct re-export of browser-safe synchronous `seal()` from `src/seal.ts` (zero `node:*` imports)
 
 import type {
   Advisory,
@@ -9,7 +9,6 @@ import type {
   BindValue,
   BoundParam,
   Catalog,
-  CatalogSnapshot,
   CausalCertificate,
   ChDtype,
   Codec,
@@ -24,18 +23,12 @@ import type {
   FrameRoles,
   ModelDescription,
   NodePath,
-  ParameterOptions,
   Profile,
   QueryBudget,
   QueryProgress,
   ResultColumn,
   ResultMeta,
   SchemaSpec,
-  SealedDirectEntry,
-  SealedRouteEntry,
-  SealedViewEntry,
-  SealManifest,
-  SealOptions,
   SealOutput,
   SealTarget,
   SourceMapEntry,
@@ -44,8 +37,7 @@ import type {
   ValuesOptions,
 } from "../../spec/contracts.ts";
 import { DEFAULT_DISCOVERY_ROWS } from "../../src/cache.ts";
-import { typeText } from "../../src/classify.ts";
-import { civilDate, instantWire, parseDtype } from "../../src/dtype.ts";
+import { parseDtype } from "../../src/dtype.ts";
 import { ChdfError, fail, notYet } from "../../src/errors.ts";
 import {
   Fr,
@@ -60,11 +52,16 @@ import { functionDocs, guide, help, lookupDoc, searchDocs } from "../../src/guid
 import {
   aggFn,
   ago,
+  agoDate,
+  all,
+  any,
   asc,
   build,
   canonicalize,
   catalog as buildCatalog,
   coalesce,
+  concat,
+  concatWs,
   count,
   createModel,
   cumeDist,
@@ -91,6 +88,7 @@ import {
   rolesOf,
   rollup,
   rowNumber,
+  safeValidateRequest,
   semanticOverlay,
   sql,
   subquery,
@@ -103,10 +101,50 @@ import {
   validateRequest,
   when,
   where,
+  windowFunnel,
   wireParams,
 } from "../../src/index.ts";
-import { fromArrow, fromCsv, fromJson, fromNdjson, fromRows, fromTsv, toCsv, toJson, toJsonSchema, toNdjson, toTsv } from "../../src/io.ts";
-import { catalogTable, icebergS3, icebergS3Expr, r2, r2Expr, s3, s3Expr, s3Tables, s3TablesCatalogDDL, S3_VIRTUAL_COLUMNS } from "../../src/sources.ts";
+import {
+  fromArrow,
+  fromCsv,
+  fromJson,
+  fromNdjson,
+  fromRows,
+  fromTsv,
+  toCsv,
+  toJson,
+  toJsonSchema,
+  toMarkdown,
+  toNdjson,
+  toSerializableRows,
+  toTsv,
+} from "../../src/io.ts";
+import {
+  catalogTable,
+  deltaLake,
+  deltaLakeExpr,
+  file,
+  fileExpr,
+  iceberg,
+  icebergExpr,
+  icebergS3,
+  icebergS3Expr,
+  mysql,
+  mysqlExpr,
+  postgres,
+  postgresExpr,
+  r2,
+  r2Expr,
+  s3,
+  s3Expr,
+  s3Tables,
+  s3TablesCatalogDDL,
+  S3_VIRTUAL_COLUMNS,
+  sqlite,
+  sqliteExpr,
+  url,
+  urlExpr,
+} from "../../src/sources.ts";
 import { versionOf } from "../../src/catalog.ts";
 import { buildConnection } from "../../src/connect.ts";
 import { analytics } from "../../src/packs/analytics.ts";
@@ -119,7 +157,8 @@ import { qf } from "../../src/packs/qf.ts";
 import { defaultCapabilities } from "../../src/probe.ts";
 import type { PlanNode } from "../../src/plan.ts";
 import { unwrapDtype } from "../../src/result.ts";
-import { createSealedHandler, verifyManifest } from "../../src/sealed.ts";
+import { seal } from "../../src/seal.ts";
+import { createSealedHandler } from "../../src/sealed.ts";
 import { quote as quoteIdent, type Compiled } from "../../src/sql.ts";
 import {
   annotateCanonicalSource,
@@ -149,6 +188,10 @@ export type CaptureMethod =
   | "head"
   | "show"
   | "collect"
+  | "one"
+  | "maybeOne"
+  | "count"
+  | "exists"
   | "scalar"
   | "estimate"
   | "explain"
@@ -250,449 +293,9 @@ export interface LiveRunOutcome {
 const nowMs = (): number =>
   typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
 
-// ---- Pure-TS synchronous SHA-256 (FIPS 180-4, zero `node:crypto`) -----------
+// ---- Browser-safe `seal()` (re-exported directly from `src/seal.ts`) --------
 
-const SHA256_K = new Uint32Array([
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-]);
-
-let shaEncoder: TextEncoder | undefined;
-
-function sha256Hex(input: string): string {
-  const bytes = (shaEncoder ??= new TextEncoder()).encode(input);
-  const bitLenHi = Math.floor((bytes.length * 8) / 0x100000000);
-  const bitLenLo = (bytes.length * 8) >>> 0;
-  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
-  const padded = new Uint8Array(paddedLen);
-  padded.set(bytes);
-  padded[bytes.length] = 0x80;
-  const view = new DataView(padded.buffer);
-  view.setUint32(paddedLen - 8, bitLenHi, false);
-  view.setUint32(paddedLen - 4, bitLenLo, false);
-
-  let h0 = 0x6a09e667;
-  let h1 = 0xbb67ae85;
-  let h2 = 0x3c6ef372;
-  let h3 = 0xa54ff53a;
-  let h4 = 0x510e527f;
-  let h5 = 0x9b05688c;
-  let h6 = 0x1f83d9ab;
-  let h7 = 0x5be0cd19;
-
-  const w = new Uint32Array(64);
-  const rotr = (x: number, n: number): number => (x >>> n) | (x << (32 - n));
-
-  for (let off = 0; off < paddedLen; off += 64) {
-    for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4, false);
-    for (let i = 16; i < 64; i++) {
-      const s0 = rotr(w[i - 15]!, 7) ^ rotr(w[i - 15]!, 18) ^ (w[i - 15]! >>> 3);
-      const s1 = rotr(w[i - 2]!, 17) ^ rotr(w[i - 2]!, 19) ^ (w[i - 2]! >>> 10);
-      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
-    }
-
-    let a = h0;
-    let b = h1;
-    let c = h2;
-    let d = h3;
-    let e = h4;
-    let f = h5;
-    let g = h6;
-    let h = h7;
-
-    for (let i = 0; i < 64; i++) {
-      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-      const ch = (e & f) ^ (~e & g);
-      const temp1 = (h + S1 + ch + SHA256_K[i]! + w[i]!) >>> 0;
-      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const temp2 = (S0 + maj) >>> 0;
-
-      h = g;
-      g = f;
-      f = e;
-      e = (d + temp1) >>> 0;
-      d = c;
-      c = b;
-      b = a;
-      a = (temp1 + temp2) >>> 0;
-    }
-
-    h0 = (h0 + a) >>> 0;
-    h1 = (h1 + b) >>> 0;
-    h2 = (h2 + c) >>> 0;
-    h3 = (h3 + d) >>> 0;
-    h4 = (h4 + e) >>> 0;
-    h5 = (h5 + f) >>> 0;
-    h6 = (h6 + g) >>> 0;
-    h7 = (h7 + h) >>> 0;
-  }
-
-  return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, "0")).join("");
-}
-
-// ---- Browser-safe `seal()` matching `src/seal.ts` byte-for-byte -------------
-
-const SEAL_TARGETS: readonly SealTarget[] = ["endpoints", "handlers", "views", "direct"];
-const FORBIDDEN_SEAL_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const GUARDED_OPTIONAL_RE =
-  /\{_chdf_set_[A-Za-z0-9_]+:UInt8\}\s*=\s*1|\(\(\{_chdf_set_[A-Za-z0-9_]+:UInt8\}\s*=\s*0\s+AND\s+\{_chdf_set_/;
-
-const escapeSqlStr = (s: string): string =>
-  s.replace(/[\\\t\n\r\0\b\f']/g, (c) => ({ "\\": "\\\\", "\t": "\\t", "\n": "\\n", "\r": "\\r", "\0": "\\0", "\b": "\\b", "\f": "\\f", "'": "\\'" })[c]!);
-const escapeRegex = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const escapeCdata = (sqlText: string): string => sqlText.replace(/]]>/g, "]]]]><![CDATA[>");
-
-function containsRawSqlNode(root: unknown): boolean {
-  const todo: unknown[] = [root];
-  const seen = new WeakSet<object>();
-  while (todo.length) {
-    const cur = todo.pop();
-    if (cur === null || typeof cur !== "object" || seen.has(cur)) continue;
-    seen.add(cur);
-    const kind = (cur as { kind?: unknown }).kind;
-    if (kind === "raw" || kind === "rawQuery") return true;
-    for (const v of Array.isArray(cur) ? cur : Object.values(cur)) todo.push(v);
-  }
-  return false;
-}
-
-function bakedLiteralSql(type: string, value: BoundParam["value"]): string {
-  const cleanType = typeText(type);
-  if (value === null) return `CAST(NULL AS ${cleanType})`;
-  if (/^Array\(Tuple\(/.test(cleanType) && typeof value === "string") {
-    return `CAST(${value} AS ${cleanType})`;
-  }
-  const arrayMatch = /^Array\((.*)\)$/.exec(cleanType);
-  if (Array.isArray(value)) {
-    const itemType = arrayMatch ? arrayMatch[1]! : cleanType;
-    const items = value.map((el) => bakedLiteralSql(itemType, el as BoundParam["value"]));
-    return `CAST([${items.join(", ")}] AS ${cleanType})`;
-  }
-  const s = String(value);
-  if (cleanType === "Bool" || cleanType === "Nullable(Bool)") {
-    return `CAST(${s === "true" ? "true" : "false"} AS ${cleanType})`;
-  }
-  const dt64 = /^(?:Nullable\()?DateTime64\((\d)/.exec(cleanType);
-  if (dt64) {
-    const formatted = instantWire(BigInt(s), Number(dt64[1]));
-    return `CAST('${escapeSqlStr(formatted)}' AS ${cleanType})`;
-  }
-  if (/^(?:Nullable\()?DateTime\b/.test(cleanType)) {
-    const formatted = instantWire(BigInt(s), 0);
-    return `CAST('${escapeSqlStr(formatted)}' AS ${cleanType})`;
-  }
-  if (/^(?:Nullable\()?(?:Date|Date32)\)?$/.test(cleanType)) {
-    const formatted = civilDate(BigInt(s)).text;
-    return `CAST('${escapeSqlStr(formatted)}' AS ${cleanType})`;
-  }
-  return `CAST('${escapeSqlStr(s)}' AS ${cleanType})`;
-}
-
-interface SealRecord {
-  readonly alias: string;
-  readonly hash: string;
-  readonly planHash: string;
-  readonly compilerVersion: string;
-  readonly sql: string;
-  readonly settings: readonly (readonly [string, string])[];
-  readonly parameters: readonly {
-    readonly name: string;
-    readonly type: string;
-    readonly required: boolean;
-    readonly many?: true;
-    readonly options?: string;
-  }[];
-  readonly columns: readonly { readonly name: string; readonly type: string }[];
-  readonly cacheTtlSeconds?: number;
-}
-
-function finalizeSealedSql(compiled: Compiled, options: SealOptions) {
-  let sqlStr = compiled.sql;
-  for (const p of compiled.params) {
-    const slot = `{${p.name}:${p.type}}`;
-    const literal = bakedLiteralSql(p.type, p.value as BoundParam["value"]);
-    sqlStr = sqlStr.replace(new RegExp(escapeRegex(slot), "g"), () => literal);
-  }
-  const parameters: { name: string; type: string; required: boolean; many?: true }[] = compiled.unbound.map((u) => ({
-    name: u.name,
-    type: u.type,
-    required: u.required,
-    ...(u.many ? { many: true as const } : {}),
-  }));
-  if (compiled.relative.length > 0 && !options.now) {
-    const used = new Set(parameters.map((p) => p.name));
-    const nowName = !used.has("now") ? "now" : !used.has("as_of") ? "as_of" : "chdf_now";
-    let addedNow = false;
-    for (const rel of compiled.relative) {
-      const slot = `{${rel.name}:${rel.type}}`;
-      if (rel.type.startsWith("DateTime")) {
-        addedNow = true;
-        const replacement =
-          rel.back.ns === "0"
-            ? `{${nowName}:DateTime64(9, 'UTC')}`
-            : `addNanoseconds({${nowName}:DateTime64(9, 'UTC')}, CAST('-${rel.back.ns}' AS Int64))`;
-        sqlStr = sqlStr.replace(new RegExp(escapeRegex(slot), "g"), () => replacement);
-      } else {
-        const pName = `${nowName}_${rel.name.replace(/^_chdf_/, "")}`;
-        sqlStr = sqlStr.replace(new RegExp(escapeRegex(slot), "g"), () => `{${pName}:${rel.type}}`);
-        parameters.push({ name: pName, type: rel.type, required: true });
-      }
-    }
-    if (addedNow) parameters.push({ name: nowName, type: "DateTime64(9, 'UTC')", required: true });
-  }
-  return { sql: sqlStr, parameters };
-}
-
-function sealedQueryHash(
-  sqlStr: string,
-  parameters: readonly { readonly name: string; readonly type: string; readonly required: boolean; readonly many?: true }[],
-  settings: readonly (readonly [string, string])[],
-): string {
-  const payload = JSON.stringify({
-    sql: sqlStr,
-    parameters: parameters.map((p) => ({ name: p.name, type: p.type, required: p.required, ...(p.many ? { many: true } : {}) })),
-    settings,
-  });
-  return sha256Hex(payload);
-}
-
-function renderSealArtifact(records: readonly SealRecord[], options: SealOptions): string {
-  const target = options.target;
-  if (target === "handlers") {
-    const rules = records
-      .map((r) =>
-        [
-          "    <rule>",
-          `      <url>/q/${r.hash}</url>`,
-          "      <methods>POST</methods>",
-          "      <handler>",
-          "        <type>predefined_query_handler</type>",
-          `        <query><![CDATA[${escapeCdata(r.sql)} FORMAT RowBinaryWithNamesAndTypes]]></query>`,
-          "      </handler>",
-          "    </rule>",
-        ].join("\n"),
-      )
-      .join("\n");
-    return [
-      "<!--",
-      "  Generated by chdf seal --target handlers (spec §12.2).",
-      "  WARNING: Removing ClickHouse's default dynamic_query_handler applies port-wide to this listener.",
-      "  Keep administrative/internal access on a separate port or interface.",
-      "-->",
-      "<clickhouse>",
-      "  <http_handlers>",
-      rules,
-      "  </http_handlers>",
-      "</clickhouse>",
-      "",
-    ].join("\n");
-  }
-  if (target === "views") {
-    const db = options.viewDatabase ?? "chdf_views";
-    const reader = options.readerRole ?? "chdf_reader";
-    const definerClause = options.viewDefiner ? `DEFINER = ${quoteIdent(options.viewDefiner)} ` : "";
-    const statements = records
-      .map((r) =>
-        [
-          `-- alias: ${r.alias} | planHash: ${r.planHash}`,
-          `CREATE OR REPLACE VIEW ${quoteIdent(db)}.${quoteIdent(`q_${r.hash}`)} ${definerClause}SQL SECURITY DEFINER AS`,
-          `${r.sql};`,
-          `GRANT SELECT ON ${quoteIdent(db)}.${quoteIdent(`q_${r.hash}`)} TO ${quoteIdent(reader)};`,
-        ].join("\n"),
-      )
-      .join("\n\n");
-    return [
-      "-- Generated by chdf seal --target views (spec §12.2).",
-      "-- Note: parameterized views lock SCOPE only; readers can still compose SQL over granted views.",
-      "-- Pair the reader role with a restrictive settings profile and quota:",
-      `--   CREATE SETTINGS PROFILE IF NOT EXISTS chdf_sealed_readonly SETTINGS readonly = 1, max_rows_to_read = 10000000, read_overflow_mode = 'throw', max_execution_time = 30;`,
-      `CREATE DATABASE IF NOT EXISTS ${quoteIdent(db)};`,
-      "",
-      statements,
-      "",
-    ].join("\n");
-  }
-  if (target === "endpoints") {
-    return `${JSON.stringify(
-      records.map((r) => ({
-        hash: r.hash,
-        alias: r.alias,
-        route: `/q/${r.hash}`,
-        format: "RowBinaryWithNamesAndTypes",
-        sql: r.sql,
-        parameters: r.parameters,
-        settings: r.settings,
-      })),
-      null,
-      2,
-    )}\n`;
-  }
-  return [
-    "-- Generated by chdf seal --target direct (spec §12.2).",
-    "-- Note: `direct` locks neither query shape nor scope; intended for development and intranet deployments.",
-    "-- Verify changeable_in_readonly settings are permitted on the target profile:",
-    "--   SELECT name, value, readonly FROM system.settings WHERE name IN ('framing_output_format', 'output_format_arrow_compression_method', 'enable_http_compression', 'use_query_cache', 'log_comment');",
-    "CREATE SETTINGS PROFILE IF NOT EXISTS chdf_direct_readonly SETTINGS",
-    "  readonly = 1,",
-    "  max_rows_to_read = 10000000,",
-    "  read_overflow_mode = 'throw',",
-    "  max_execution_time = 30,",
-    "  timeout_overflow_mode = 'throw';",
-    "",
-  ].join("\n");
-}
-
-type SealableQuery = AnyFrame | ((cat: Catalog) => AnyFrame);
-
-/** Browser-safe `seal()` implementation producing byte-for-byte identical output to `chdf/seal`. */
-export function seal(queries: Readonly<Record<string, SealableQuery>>, options: SealOptions): SealOutput {
-  if (!options || typeof options.target !== "string" || !SEAL_TARGETS.includes(options.target)) {
-    fail("E-TYPE", `seal() requires target: ${SEAL_TARGETS.join(" | ")}.`);
-  }
-  const singleTarget = options.target;
-  if (!queries || typeof queries !== "object" || Array.isArray(queries)) {
-    fail("E-TYPE", "seal() takes a record of named frames or factory functions.");
-  }
-  const cat = options.catalog ?? (options.snapshot ? (buildCatalog(options.snapshot as CatalogSnapshot) as Catalog) : undefined);
-  const warnings: string[] = [];
-  if (singleTarget === "direct" && options.publicOrigin) {
-    warnings.push("Target `direct` locks neither query shape nor scope and is unsafe on a public browser origin (§12.2); use `handlers` or `endpoints`.");
-  }
-
-  const compileOne = (
-    alias: string,
-    rawFrame: SealableQuery,
-    paramOptionHashes?: ReadonlyMap<string, string>,
-  ): SealRecord => {
-    const resolved =
-      typeof rawFrame === "function"
-        ? cat
-          ? rawFrame(cat)
-          : fail("E-TYPE", `Query ${JSON.stringify(alias)} is a factory function, so seal() requires { snapshot } or { catalog }.`)
-        : rawFrame;
-    if (!(resolved instanceof Fr)) fail("E-TYPE", `Query ${JSON.stringify(alias)} must be a Frame.`);
-    const plan = resolved.toIR();
-    if (!options.allowRaw && containsRawSqlNode(plan.root)) {
-      fail("E-IR", `Sealed query ${JSON.stringify(alias)} contains raw SQL, which seal() refuses unless allowRaw: true (§12.2).`);
-    }
-    const compiled = resolved.sql(options.now ? { now: options.now } : {});
-    if ((options.target === "views" || options.target === "handlers") && GUARDED_OPTIONAL_RE.test(compiled.sql)) {
-      notYet(`Sealing a guarded optional-parameter disjunction (${alias}) for ${options.target} (decision 0032)`);
-    }
-    const { sql: finalSql, parameters: baseParams } = finalizeSealedSql(compiled, options);
-    const hash = sealedQueryHash(finalSql, baseParams, compiled.settings);
-    const parameters = baseParams.map((p) => {
-      const optHash = paramOptionHashes?.get(p.name);
-      return Object.freeze({ ...p, ...(optHash ? { options: optHash } : {}) });
-    });
-    const columns = resolved.cols.map((c) =>
-      Object.freeze({
-        name: c.name,
-        type: c.rt.nullable ? `Nullable(${c.rt.text})` : c.rt.text,
-      }),
-    );
-    const cacheTtlSeconds = plan.quantize?.ns
-      ? Math.max(1, Number(BigInt(plan.quantize.ns) / 1_000_000_000n))
-      : undefined;
-    return {
-      alias,
-      hash,
-      planHash: compiled.planHash,
-      compilerVersion: compiled.compilerVersion,
-      sql: finalSql,
-      settings: compiled.settings,
-      parameters: Object.freeze(parameters),
-      columns: Object.freeze(columns),
-      ...(cacheTtlSeconds !== undefined ? { cacheTtlSeconds } : {}),
-    };
-  };
-
-  const recordsByHash = new Map<string, number>();
-  const userHashes = new Map<string, string>();
-  const orderedRecords: SealRecord[] = [];
-  const register = (rec: SealRecord, isUserQuery: boolean): void => {
-    const existingIdx = recordsByHash.get(rec.hash);
-    if (existingIdx === undefined) {
-      recordsByHash.set(rec.hash, orderedRecords.length);
-      orderedRecords.push(rec);
-      if (isUserQuery) userHashes.set(rec.hash, rec.alias);
-      return;
-    }
-    if (!isUserQuery) return;
-    const prevUser = userHashes.get(rec.hash);
-    if (prevUser !== undefined) {
-      fail("E-IR", `Sealed queries ${JSON.stringify(prevUser)} and ${JSON.stringify(rec.alias)} compile to identical hash ${rec.hash}; export a single alias.`);
-    }
-    orderedRecords[existingIdx] = rec;
-    userHashes.set(rec.hash, rec.alias);
-  };
-
-  const optionHashesByQuery = new Map<string, Map<string, string>>();
-  if (options.parameterOptions) {
-    for (const [qAlias, paramMap] of Object.entries(options.parameterOptions as ParameterOptions)) {
-      if (FORBIDDEN_SEAL_KEYS.has(qAlias)) fail("E-IR", `Forbidden key ${JSON.stringify(qAlias)} in parameterOptions.`);
-      if (!(qAlias in queries)) fail("E-NAME", `parameterOptions names unknown query ${JSON.stringify(qAlias)}.`);
-      const map = new Map<string, string>();
-      for (const [pName, optFrame] of Object.entries(paramMap)) {
-        if (FORBIDDEN_SEAL_KEYS.has(pName)) fail("E-IR", `Forbidden parameter key ${JSON.stringify(pName)} in parameterOptions.`);
-        const optRec = compileOne(`${qAlias}__options__${pName}`, optFrame);
-        if ((options.target === "endpoints" || options.target === "handlers") && !options.acknowledgeCountDisclosure) {
-          if (optRec.columns.some((c) => c.name === "count")) {
-            warnings.push(
-              `Options query for ${qAlias}.${pName} exposes a \`count\` column on public target ${options.target} (§12.2): prefer distinctValues() to avoid disclosing volume distributions.`,
-            );
-          }
-        }
-        register(optRec, false);
-        map.set(pName, optRec.hash);
-      }
-      optionHashesByQuery.set(qAlias, map);
-    }
-  }
-
-  const queryNames = Object.keys(queries).sort();
-  if (!queryNames.length) fail("E-TYPE", "seal() requires at least one query.");
-  for (const alias of queryNames) {
-    if (FORBIDDEN_SEAL_KEYS.has(alias)) fail("E-IR", `Forbidden query alias ${JSON.stringify(alias)}.`);
-    register(compileOne(alias, queries[alias]!, optionHashesByQuery.get(alias)), true);
-  }
-
-  const viewDb = options.viewDatabase ?? "chdf_views";
-  const manifestEntries = orderedRecords.map((r) => {
-    const base = {
-      hash: r.hash,
-      planHash: r.planHash,
-      alias: r.alias,
-      compilerVersion: r.compilerVersion,
-      parameters: r.parameters,
-      columns: r.columns,
-      ...(r.cacheTtlSeconds !== undefined ? { cacheTtlSeconds: r.cacheTtlSeconds } : {}),
-    };
-    if (options.target === "endpoints" || options.target === "handlers") {
-      return { ...base, route: `/q/${r.hash}` } as SealedRouteEntry;
-    }
-    if (options.target === "views") {
-      return { ...base, view: { database: viewDb, name: `q_${r.hash}` } } as SealedViewEntry;
-    }
-    return { ...base, sql: r.sql, settings: r.settings } as SealedDirectEntry;
-  });
-
-  const manifest = verifyManifest({
-    sealVersion: "1.0",
-    target: options.target,
-    queries: manifestEntries,
-  }) as SealManifest;
-
-  const serverArtifact = renderSealArtifact(orderedRecords, options);
-  return Object.freeze({ manifest, serverArtifact, warnings: Object.freeze(warnings) });
-}
+export { seal };
 
 /** Seal a single frame safely for UI display, returning `{ output }` or `{ error }` without throwing. */
 export function sealFramePreview(
@@ -1284,18 +887,26 @@ function buildSandboxBindings(
     ["toTsv", toTsv],
     ["toJson", toJson],
     ["toJsonSchema", toJsonSchema],
+    ["toMarkdown", toMarkdown],
     ["toNdjson", toNdjson],
+    ["toSerializableRows", toSerializableRows],
     ["createModel", createModelWrapped],
     ["defineModel", createModelWrapped],
     ["summarize", summarize],
     ["rollup", rollup],
     ["validateRequest", validateRequest],
+    ["safeValidateRequest", safeValidateRequest],
     ["fromRequest", fromRequest],
     ["semanticOverlay", semanticOverlay],
     ["seal", seal],
     ["createSealedHandler", createSealedHandler],
     ["ago", ago],
+    ["agoDate", agoDate],
     ["now", now],
+    ["all", all],
+    ["any", any],
+    ["concat", concat],
+    ["concatWs", concatWs],
     ["rowNumber", rowNumber],
     ["rank", rank],
     ["denseRank", denseRank],
@@ -1303,6 +914,7 @@ function buildSandboxBindings(
     ["percentRank", percentRank],
     ["cumeDist", cumeDist],
     ["nthValue", nthValue],
+    ["windowFunnel", windowFunnel],
     ["coalesce", coalesce],
     ["greatest", greatest],
     ["least", least],
@@ -1311,15 +923,29 @@ function buildSandboxBindings(
     ["aggFn", aggFn],
     ["sql", sql],
     ["tableRef", tableRef],
+    ["file", file],
+    ["url", url],
     ["s3", s3],
     ["r2", r2],
+    ["sqlite", sqlite],
+    ["postgres", postgres],
+    ["mysql", mysql],
+    ["iceberg", iceberg],
+    ["deltaLake", deltaLake],
     ["s3Tables", s3Tables],
     ["catalogTable", catalogTable],
     ["icebergS3", icebergS3],
     ["s3TablesCatalogDDL", s3TablesCatalogDDL],
+    ["fileExpr", fileExpr],
+    ["urlExpr", urlExpr],
     ["s3Expr", s3Expr],
     ["r2Expr", r2Expr],
+    ["sqliteExpr", sqliteExpr],
+    ["postgresExpr", postgresExpr],
+    ["mysqlExpr", mysqlExpr],
+    ["icebergExpr", icebergExpr],
     ["icebergS3Expr", icebergS3Expr],
+    ["deltaLakeExpr", deltaLakeExpr],
     ["S3_VIRTUAL_COLUMNS", S3_VIRTUAL_COLUMNS],
     ["catalog", buildCatalog],
     ["canonicalize", canonicalize],
@@ -1575,11 +1201,34 @@ export function evaluateOffline(
             }),
           );
         }
-        case "head":
-        case "show": {
+        case "head": {
           const n = args[0] === undefined ? 10 : Number(args[0]);
           const limited = Number.isSafeInteger(n) && n >= 0 ? baseFr.limit(n + 1) : baseFr;
           return withModels(compileFrameDetails(limited, catalogInfo, catalogVersion, action, startMs, boundParams));
+        }
+        case "show": {
+          const n = args[0] === undefined ? 20 : Number(args[0]);
+          const limited = Number.isSafeInteger(n) && n >= 0 ? baseFr.limit(n + 1) : baseFr;
+          return withModels(compileFrameDetails(limited, catalogInfo, catalogVersion, action, startMs, boundParams));
+        }
+        case "one":
+        case "maybeOne": {
+          return withModels(compileFrameDetails(baseFr.limit(2), catalogInfo, catalogVersion, action, startMs, boundParams));
+        }
+        case "count": {
+          const counted = baseFr.agg({ n: count() as never });
+          return withModels(compileFrameDetails(counted, catalogInfo, catalogVersion, action, startMs, boundParams));
+        }
+        case "exists": {
+          const { boundFrame: boundBase } = applyBoundParams(baseFr, baseFr.sql(), boundParams);
+          const compiled = boundBase.sql();
+          return withModels(
+            compileFrameDetails(boundBase, catalogInfo, catalogVersion, action, startMs, undefined, {
+              rawSql: `SELECT 1 AS \`_chdf_exists\` FROM (${compiled.sql}) AS \`_chdf_e\` LIMIT 1`,
+              compiled,
+              noMap: true,
+            }),
+          );
         }
         case "collect": {
           const opts = args[0] as { readonly maxRows?: number } | undefined;
@@ -1933,6 +1582,10 @@ export async function executeLiveCode(
         const a0 = args[0];
         const uOpts = args[1] as ExecOptions | undefined;
         return fnMethod.call(execFrame, a0, mergeExecOpts(uOpts, cacheActive));
+      }
+      if (name === "one" || name === "maybeOne" || name === "count" || name === "exists") {
+        const uOpts = args[0] as ExecOptions | undefined;
+        return fnMethod.call(execFrame, mergeExecOpts(uOpts, cacheActive));
       }
       if (name === "estimate" || name === "explain" || name === "schema") {
         const uOpts = args[0] as ExecOptions | undefined;
@@ -2343,7 +1996,12 @@ export function createDevToolsRepl(
     asc,
     lit,
     ago,
+    agoDate,
     now,
+    all,
+    any,
+    concat,
+    concatWs,
     when,
     dictGet,
     law,
@@ -2356,6 +2014,7 @@ export function createDevToolsRepl(
     percentRank,
     cumeDist,
     nthValue,
+    windowFunnel,
     coalesce,
     greatest,
     least,
@@ -2364,15 +2023,29 @@ export function createDevToolsRepl(
     aggFn,
     sql,
     tableRef,
+    file,
+    url,
     s3,
     r2,
+    sqlite,
+    postgres,
+    mysql,
+    iceberg,
+    deltaLake,
     s3Tables,
     catalogTable,
     icebergS3,
     s3TablesCatalogDDL,
+    fileExpr,
+    urlExpr,
     s3Expr,
     r2Expr,
+    sqliteExpr,
+    postgresExpr,
+    mysqlExpr,
+    icebergExpr,
     icebergS3Expr,
+    deltaLakeExpr,
     S3_VIRTUAL_COLUMNS,
     catalog: buildCatalog,
     canonicalize,
@@ -2402,12 +2075,15 @@ export function createDevToolsRepl(
     toTsv,
     toJson,
     toJsonSchema,
+    toMarkdown,
     toNdjson,
+    toSerializableRows,
     createModel,
     defineModel: createModel,
     summarize,
     rollup,
     validateRequest,
+    safeValidateRequest,
     fromRequest,
     semanticOverlay,
     toSource,

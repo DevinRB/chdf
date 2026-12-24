@@ -3265,6 +3265,7 @@ test("issue #535 [fixture]: sealedTypesOf() emits valid TypeScript manifest type
   assert.match(dts, /readonly price: ColType<TFloat, true>;/);
   assert.match(dts, /readonly params: Readonly<Record<string, never>>;/);
   assert.match(dts, /readonly options:/);
+  assert.ok(!dts.includes("bySide__options__side"), "internal __options__ alias must be excluded from top-level SealedQueries");
   assert.ok(!dtsNoDocs.includes("/**"));
 
   assert.equal(refusal(() => sealedTypesOf(sealed.manifest, "123Bad")).code, "E-TYPE");
@@ -3300,6 +3301,8 @@ async function ok() {
 
 // @ts-expect-error unknown alias rejected statically
 client.run("nope", {});
+// @ts-expect-error internal __options__ alias excluded from top-level SealedQueries (#626)
+client.run("bySide__options__side");
 // @ts-expect-error missing required param side
 client.run("bySide", { minQty: 1 });
 // @ts-expect-error cannot omit required params object
@@ -5217,6 +5220,28 @@ test("L5, L10 [fixture]: chdf/sealed decoded Table supports toSerializableRows, 
   assert.equal(tbl.toCsv(), "kind,n\nbug,3\npackage,9007199254740993");
   assert.equal(tbl.toNdjson(), '{"kind":"bug","n":3}\n{"kind":"package","n":"9007199254740993"}');
 });
+
+test("L10 [fixture]: sealedTypesOf() excludes internal __options__ aliases while retaining promoted user aliases sharing an option hash (#626, decision 0217)", () => {
+  const tbl = tableRef("mkt", "trades", { sym: t.String, side: t.String, qty: t.Int64 });
+  const bySide = tbl.filter((r) => r.side.eq(param("side"))).select("sym", "qty");
+  const sideOpts = tbl.distinctValues("side").limit(10);
+
+  // Case A: option query is internal-only -> excluded from top-level SealedQueries, still nested under bySide.options.side
+  const s1 = seal({ bySide }, { target: "endpoints", parameterOptions: { bySide: { side: sideOpts } } });
+  const dts1 = sealedTypesOf(s1.manifest, "OnlyUser", "@chdf/chdf");
+  assert.ok(!dts1.includes("bySide__options__side"), "internal __options__ alias must not appear in SealedQueries");
+  assert.match(dts1, /readonly bySide:/);
+  assert.match(dts1, /readonly options:\s*\{\s*readonly side:/);
+
+  // Case B: user also exports the exact same frame under `allSides` -> user alias stays top-level AND bySide.options.side resolves
+  const s2 = seal({ bySide, allSides: sideOpts }, { target: "endpoints", parameterOptions: { bySide: { side: sideOpts } } });
+  const dts2 = sealedTypesOf(s2.manifest, "WithPromoted", "@chdf/chdf");
+  assert.match(dts2, /readonly bySide:/);
+  assert.match(dts2, /readonly allSides:/);
+  assert.match(dts2, /readonly options:\s*\{\s*readonly side:/);
+  assert.ok(!dts2.includes("bySide__options__side"));
+});
+
 
 
 

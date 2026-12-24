@@ -936,8 +936,21 @@ export const sealedTypesOf: (
       return `{\n${lines.join("\n")}\n${indent}}`;
     };
 
+    const internalOptionHashes = new Set<string>();
+    for (const entry of verified.queries) {
+      for (const p of entry.parameters) {
+        if (p.options !== undefined) {
+          const opt = entryByHash.get(p.options);
+          if (opt && opt.alias === `${entry.alias}__options__${p.name}`) {
+            internalOptionHashes.add(opt.hash);
+          }
+        }
+      }
+    }
+
     const entryLines: string[] = [];
     for (const entry of verified.queries) {
+      if (internalOptionHashes.has(entry.hash)) continue;
       const optEntries = entry.parameters
         .filter((p) => p.options !== undefined && entryByHash.has(p.options))
         .map((p) => {

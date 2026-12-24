@@ -116,7 +116,16 @@ function ohlcvImpl<
   const ord = options.orderBy === undefined ? undefined : { orderBy: options.orderBy as never };
 
   return (frame) => {
-    const resampled = requireFrame<S>(frame, "ts.ohlcv").untyped().resample(options.every, {
+    const f = requireFrame<S>(frame, "ts.ohlcv");
+    let effectiveOrd = ord;
+    if (effectiveOrd === undefined && on !== undefined) {
+      const roles = typeof f.roles === "function" ? f.roles().roles : undefined;
+      const tieBreakSeq = roles?.tieBreakSeq;
+      effectiveOrd = {
+        orderBy: (tieBreakSeq !== undefined && tieBreakSeq !== on ? [on, tieBreakSeq] : on) as never,
+      };
+    }
+    const resampled = f.untyped().resample(options.every, {
       ...(on !== undefined ? { on } : {}),
       ...(by ? { by } : {}),
       ...(options.tz !== undefined ? { tz: options.tz } : {}),
@@ -126,10 +135,10 @@ function ohlcvImpl<
     const out = resampled.agg((r) => {
       const p = r[price]!;
       const base: Record<string, C.AggValue> = {
-        open: ord ? p.first(ord) : p.first(),
+        open: effectiveOrd ? p.first(effectiveOrd) : p.first(),
         high: p.max(),
         low: p.min(),
-        close: ord ? p.last(ord) : p.last(),
+        close: effectiveOrd ? p.last(effectiveOrd) : p.last(),
       };
       if (size !== undefined) {
         const q = r[size]!;

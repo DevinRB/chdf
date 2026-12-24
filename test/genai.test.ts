@@ -1265,5 +1265,74 @@ test("§5.6, L9, L11, L12 [fixture]: (decision 0190, #573) genai curried costAtt
   }
 });
 
+test("§5.6, L9, L11 [fixture]: genai.latencyMetrics and genai.evalSummary accept optional model column option with static schema and LocalFrame parity (#626, decision 0217)", async () => {
+  const renamedSpans = llmFrame().rename({ model: "llm_model" });
+  const renamedEvals = evalFrame().rename({ model: "llm_model" });
+
+  // 1. Custom model column becomes the default grouping key (statically typed!)
+  const lat = renamedSpans.pipe(latencyMetrics({ model: "llm_model" })).sortBy("llm_model");
+  type LatSchema = typeof lat extends Frame<infer S> ? S : never;
+  const checkLatKey: keyof LatSchema = "llm_model";
+  void checkLatKey;
+  verifySafePlan(lat);
+  const latRows = db.run(lat);
+  assert.deepEqual(
+    latRows.map((r) => r["llm_model"]),
+    ["claude-sonnet", "gpt-4o", "unknown-model"],
+  );
+
+  const ev = renamedEvals.pipe(evalSummary({ model: "llm_model", passThreshold: 0.7 })).sortBy("llm_model");
+  type EvSchema = typeof ev extends Frame<infer S> ? S : never;
+  const checkEvKey: keyof EvSchema = "llm_model";
+  void checkEvKey;
+  verifySafePlan(ev);
+  const evRows = db.run(ev);
+  assert.deepEqual(
+    evRows.map((r) => r["llm_model"]),
+    ["claude-sonnet", "gpt-4o"],
+  );
+
+  // 2. Explicit `by` overrides `model`, and `by: []` performs whole-table aggregation
+  const latBySys = renamedSpans.pipe(latencyMetrics({ model: "llm_model", by: ["system"] })).sortBy("system");
+  assert.deepEqual(
+    db.run(latBySys).map((r) => r["system"]),
+    ["anthropic", "openai", "other"],
+  );
+  const evGlobal = renamedEvals.pipe(evalSummary({ model: "llm_model", by: [] }));
+  assert.equal(db.run(evGlobal).length, 1);
+
+  // 3. Missing custom model column throws E-NAME mentioning the column
+  assert.throws(
+    () => renamedSpans.pipe(latencyMetrics({ model: "no_such_model" })),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-NAME" && /no_such_model/.test(e.message),
+  );
+  assert.throws(
+    () => renamedEvals.pipe(evalSummary({ model: "no_such_model" })),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-NAME" && /no_such_model/.test(e.message),
+  );
+
+  // 4. LocalFrame parity for both latencyMetrics({ model }) and evalSummary({ model })
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const [spanTbl, evalTbl] = await Promise.all([
+      conn.attach(renamedSpans).collect(),
+      conn.attach(renamedEvals).collect(),
+    ]);
+    assertGenaiParity(
+      await conn.attach(lat).collect(),
+      toLocal(spanTbl).pipe(latencyMetrics({ model: "llm_model" })).sortBy("llm_model").collect() as unknown as Table,
+      "genai.latencyMetrics(model)",
+    );
+    assertGenaiParity(
+      await conn.attach(ev).collect(),
+      toLocal(evalTbl).pipe(evalSummary({ model: "llm_model", passThreshold: 0.7 })).sortBy("llm_model").collect() as unknown as Table,
+      "genai.evalSummary(model)",
+    );
+  } finally {
+    await conn.disconnect();
+  }
+});
+
+
 
 

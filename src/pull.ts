@@ -1282,10 +1282,28 @@ function hasRawExpr(root: unknown): boolean {
   return false;
 }
 
+function parseSemanticsList(rawSemantics: unknown): readonly TableSemanticsOverlay[] {
+  let semantics: readonly TableSemanticsOverlay[];
+  try {
+    semantics = walk<readonly TableSemanticsOverlay[]>(rawSemantics, SEMANTICS_OVERLAY, MAX_NODES, MAX_DEPTH, TABLES);
+  } catch (error) {
+    fail("E-TYPE", `Overlay semantics are invalid: ${error instanceof ChdfError ? error.message : String(error)}.`);
+  }
+  for (const table of semantics) {
+    for (const m of table.measures ?? []) {
+      if (hasRawExpr(m.expr)) fail("E-IR", `Overlay measure ${JSON.stringify(m.name)} contains a raw SQL fragment.`);
+    }
+    for (const d of table.dimensions ?? []) {
+      if (hasRawExpr(d.expr)) fail("E-IR", `Overlay dimension ${JSON.stringify(d.name)} contains a raw SQL fragment.`);
+    }
+  }
+  return semantics;
+}
+
 /**
- * Parse a `chdf pull --overlay <path>` document (§4.6): supports both a
- * `core-chdf-overlay/v1` envelope (`{ schema_version: "core-chdf-overlay/v1", annotations?, semantics?, ... }`)
- * and plain `{ annotations?, semantics? }` JSON.
+ * Parse a `chdf pull --overlay <path>` document (§4.6): supports a `core-chdf-overlay/v1` envelope
+ * (`{ schema_version: "core-chdf-overlay/v1", annotations?, semantics?, ... }`), plain
+ * `{ annotations?, semantics? }` JSON, or a raw `TableSemanticsOverlay[]` array from `semanticOverlay()`.
  */
 export function parseOverlay(raw: unknown): { readonly annotations?: readonly RoleOverlay[]; readonly semantics?: readonly TableSemanticsOverlay[] } {
   let parsed: unknown = raw;
@@ -1296,8 +1314,11 @@ export function parseOverlay(raw: unknown): { readonly annotations?: readonly Ro
       fail("E-TYPE", `Overlay file is not valid JSON: ${error instanceof Error ? error.message : String(error)}.`);
     }
   }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    fail("E-TYPE", "Overlay document must be a JSON object.");
+  if (Array.isArray(parsed)) {
+    return { semantics: parseSemanticsList(parsed) };
+  }
+  if (parsed === null || typeof parsed !== "object") {
+    fail("E-TYPE", "Overlay document must be a JSON object or TableSemanticsOverlay array.");
   }
   const obj = parsed as Record<string, unknown>;
   if ("schema_version" in obj) {
@@ -1312,22 +1333,7 @@ export function parseOverlay(raw: unknown): { readonly annotations?: readonly Ro
     }
   }
   const annotations = obj["annotations"] !== undefined ? readOverlays(obj["annotations"]) : undefined;
-  let semantics: readonly TableSemanticsOverlay[] | undefined;
-  if (obj["semantics"] !== undefined) {
-    try {
-      semantics = walk<readonly TableSemanticsOverlay[]>(obj["semantics"], SEMANTICS_OVERLAY, MAX_NODES, MAX_DEPTH, TABLES);
-    } catch (error) {
-      fail("E-TYPE", `Overlay semantics are invalid: ${error instanceof ChdfError ? error.message : String(error)}.`);
-    }
-    for (const table of semantics) {
-      for (const m of table.measures ?? []) {
-        if (hasRawExpr(m.expr)) fail("E-IR", `Overlay measure ${JSON.stringify(m.name)} contains a raw SQL fragment.`);
-      }
-      for (const d of table.dimensions ?? []) {
-        if (hasRawExpr(d.expr)) fail("E-IR", `Overlay dimension ${JSON.stringify(d.name)} contains a raw SQL fragment.`);
-      }
-    }
-  }
+  const semantics = obj["semantics"] !== undefined ? parseSemanticsList(obj["semantics"]) : undefined;
   return {
     ...(annotations !== undefined ? { annotations } : {}),
     ...(semantics !== undefined ? { semantics } : {}),

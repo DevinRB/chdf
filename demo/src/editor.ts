@@ -65,7 +65,12 @@ export const SANDBOX_ENV_DTS = `import type {
   asc as _asc,
   lit as _lit,
   ago as _ago,
+  agoDate as _agoDate,
   now as _now,
+  all as _all,
+  any as _any,
+  concat as _concat,
+  concatWs as _concatWs,
   when as _when,
   dictGet as _dictGet,
   law as _law,
@@ -78,6 +83,7 @@ export const SANDBOX_ENV_DTS = `import type {
   percentRank as _percentRank,
   cumeDist as _cumeDist,
   nthValue as _nthValue,
+  windowFunnel as _windowFunnel,
   coalesce as _coalesce,
   greatest as _greatest,
   least as _least,
@@ -98,6 +104,7 @@ export const SANDBOX_ENV_DTS = `import type {
   summarize as _summarize,
   rollup as _rollup,
   validateRequest as _validateRequest,
+  safeValidateRequest as _safeValidateRequest,
   fromRequest as _fromRequest,
   semanticOverlay as _semanticOverlay,
   toSource as _toSource,
@@ -122,7 +129,9 @@ import type {
   toCsv as _toCsv,
   toJson as _toJson,
   toJsonSchema as _toJsonSchema,
+  toMarkdown as _toMarkdown,
   toNdjson as _toNdjson,
+  toSerializableRows as _toSerializableRows,
   toTsv as _toTsv,
 } from "chdf/io";
 import type { qf as _qf } from "chdf/packs/qf";
@@ -134,8 +143,18 @@ import type { genai as _genai } from "chdf/packs/genai";
 import type { ops as _ops } from "chdf/packs/ops";
 import type {
   catalogTable as _catalogTable,
+  deltaLake as _deltaLake,
+  deltaLakeExpr as _deltaLakeExpr,
+  file as _file,
+  fileExpr as _fileExpr,
+  iceberg as _iceberg,
+  icebergExpr as _icebergExpr,
   icebergS3 as _icebergS3,
   icebergS3Expr as _icebergS3Expr,
+  mysql as _mysql,
+  mysqlExpr as _mysqlExpr,
+  postgres as _postgres,
+  postgresExpr as _postgresExpr,
   r2 as _r2,
   r2Expr as _r2Expr,
   s3 as _s3,
@@ -143,6 +162,10 @@ import type {
   s3Tables as _s3Tables,
   s3TablesCatalogDDL as _s3TablesCatalogDDL,
   S3_VIRTUAL_COLUMNS as _S3_VIRTUAL_COLUMNS,
+  sqlite as _sqlite,
+  sqliteExpr as _sqliteExpr,
+  url as _url,
+  urlExpr as _urlExpr,
 } from "chdf/sources";
 import type { Playground } from "./playground.catalog";
 
@@ -160,7 +183,17 @@ declare global {
   const asc: typeof _asc;
   const lit: typeof _lit;
   const ago: typeof _ago;
+  /** Relative civil calendar date offset (\`agoDate("7d")\`, \`agoDate("30d", { tz: "America/New_York" })\`). */
+  const agoDate: typeof _agoDate;
   const now: typeof _now;
+  /** Conjunction (\`AND\`) of two or more boolean expressions. */
+  const all: typeof _all;
+  /** Disjunction (\`OR\`) of two or more boolean expressions. */
+  const any: typeof _any;
+  /** Concatenate two or more string expressions or literals. */
+  const concat: typeof _concat;
+  /** Concatenate string expressions or literals with a separator (\`concatWs("-", a, b)\`). */
+  const concatWs: typeof _concatWs;
   const when: typeof _when;
   const dictGet: typeof _dictGet;
   /** Declarative frame laws (\`law.unique(...)\`, \`law.notNull(...)\`, \`law.between(...)\`, \`law.matches(...)\`, \`law.causal()\`) checked via \`.expect(...)\`. */
@@ -174,6 +207,8 @@ declare global {
   const percentRank: typeof _percentRank;
   const cumeDist: typeof _cumeDist;
   const nthValue: typeof _nthValue;
+  /** Ordered time-window conversion funnel aggregate (\`windowFunnel(window, ts, cond1, cond2, ...)\`). */
+  const windowFunnel: typeof _windowFunnel;
   /** First non-NULL value across two or more expressions or literals. */
   const coalesce: typeof _coalesce;
   /** Maximum across two or more ordered expressions or literals. */
@@ -186,10 +221,24 @@ declare global {
   const aggFn: AggFnNamespace;
   const sql: typeof _sql;
   const tableRef: typeof _tableRef;
+  /** Typed local file source builder (\`file("trades.parquet", { columns })\`). */
+  const file: typeof _file;
+  /** Typed HTTP/HTTPS URL source builder (\`url("https://.../data.parquet", { columns })\`). */
+  const url: typeof _url;
   /** Typed Amazon S3 (and S3-compatible) object-storage source builder (\`s3()\`). */
   const s3: typeof _s3;
   /** Typed Cloudflare R2 object-storage source builder (compiles to ClickHouse \`s3()\`). */
   const r2: typeof _r2;
+  /** Typed local SQLite table source builder (\`sqlite("app.db", "users")\`). */
+  const sqlite: typeof _sqlite;
+  /** Typed federated PostgreSQL table source builder (\`postgres({ namedCollection, table })\`). */
+  const postgres: typeof _postgres;
+  /** Typed federated MySQL table source builder (\`mysql({ namedCollection, table })\`). */
+  const mysql: typeof _mysql;
+  /** Typed Apache Iceberg table source builder (\`iceberg()\`). */
+  const iceberg: typeof _iceberg;
+  /** Typed Delta Lake table source builder (\`deltaLake()\`). */
+  const deltaLake: typeof _deltaLake;
   /** Typed Amazon S3 Tables (\`DataLakeCatalog\`) source builder preserving backticked \`namespace.table\`. */
   const s3Tables: typeof _s3Tables;
   /** Generalized catalog table reference for AWS Glue, Iceberg REST, and Cloudflare R2 Data Catalog. */
@@ -198,9 +247,16 @@ declare global {
   const icebergS3: typeof _icebergS3;
   /** Generate ClickHouse \`CREATE DATABASE ... ENGINE = DataLakeCatalog\` DDL for Amazon S3 Tables. */
   const s3TablesCatalogDDL: typeof _s3TablesCatalogDDL;
+  const fileExpr: typeof _fileExpr;
+  const urlExpr: typeof _urlExpr;
   const s3Expr: typeof _s3Expr;
   const r2Expr: typeof _r2Expr;
+  const sqliteExpr: typeof _sqliteExpr;
+  const postgresExpr: typeof _postgresExpr;
+  const mysqlExpr: typeof _mysqlExpr;
+  const icebergExpr: typeof _icebergExpr;
   const icebergS3Expr: typeof _icebergS3Expr;
+  const deltaLakeExpr: typeof _deltaLakeExpr;
   const S3_VIRTUAL_COLUMNS: typeof _S3_VIRTUAL_COLUMNS;
   const catalog: typeof _catalog;
   /** Canonical UTF-8 JSON serializer for a chdf Plan (\`toIR()\`). */
@@ -257,8 +313,12 @@ declare global {
   const toJson: typeof _toJson;
   /** Generate deterministic JSON Schema (\`parameters\` and \`row\`) from a compiled or sealed query descriptor. */
   const toJsonSchema: typeof _toJsonSchema;
+  /** Format an immutable Table as a GitHub-Flavored Markdown table. */
+  const toMarkdown: typeof _toMarkdown;
   /** Serialize an immutable Table to newline-delimited JSON (NDJSON). */
   const toNdjson: typeof _toNdjson;
+  /** Convert an immutable Table into JSON-serializable plain row objects without precision loss. */
+  const toSerializableRows: typeof _toSerializableRows;
   /** Define a reusable semantic model with governed measures, derived dimensions, and m:1 relations. */
   function createModel<C extends CatalogTypes = CatalogTypes, Sem extends SemanticCatalogTypes = SemanticCatalogTypes>(
     source: Catalog<C>,
@@ -285,6 +345,8 @@ declare global {
   const rollup: typeof _rollup;
   /** Validate an untrusted JSON AnalyticalRequest against a SemanticModel and RequestPolicy. */
   const validateRequest: typeof _validateRequest;
+  /** Non-throwing discriminated-union validator returning \`{ ok: true, value }\` or \`{ ok: false, error }\`. */
+  const safeValidateRequest: typeof _safeValidateRequest;
   /** Validate and expand a governed JSON AnalyticalRequest into a core chdf Frame. */
   const fromRequest: typeof _fromRequest;
   /** Export TypeScript semantic model definitions as a portable \`core-chdf-overlay/v1\` JSON payload for \`chdf pull --overlay\`. */
@@ -692,7 +754,12 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "asc",
   "lit",
   "ago",
+  "agoDate",
   "now",
+  "all",
+  "any",
+  "concat",
+  "concatWs",
   "when",
   "dictGet",
   "law",
@@ -705,6 +772,7 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "percentRank",
   "cumeDist",
   "nthValue",
+  "windowFunnel",
   "coalesce",
   "greatest",
   "least",
@@ -713,6 +781,30 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "aggFn",
   "sql",
   "tableRef",
+  "file",
+  "url",
+  "s3",
+  "r2",
+  "sqlite",
+  "postgres",
+  "mysql",
+  "iceberg",
+  "deltaLake",
+  "s3Tables",
+  "catalogTable",
+  "icebergS3",
+  "s3TablesCatalogDDL",
+  "fileExpr",
+  "urlExpr",
+  "s3Expr",
+  "r2Expr",
+  "sqliteExpr",
+  "postgresExpr",
+  "mysqlExpr",
+  "icebergExpr",
+  "icebergS3Expr",
+  "deltaLakeExpr",
+  "S3_VIRTUAL_COLUMNS",
   "catalog",
   "canonicalize",
   "planHash",
@@ -741,12 +833,15 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "toTsv",
   "toJson",
   "toJsonSchema",
+  "toMarkdown",
   "toNdjson",
+  "toSerializableRows",
   "createModel",
   "defineModel",
   "summarize",
   "rollup",
   "validateRequest",
+  "safeValidateRequest",
   "fromRequest",
   "semanticOverlay",
   "seal",

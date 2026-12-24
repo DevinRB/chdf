@@ -7,6 +7,7 @@ import {
   canonicalize,
   ChdfError,
   expr,
+  law,
   loadPlan,
   param,
   parseSource,
@@ -288,4 +289,72 @@ test("§5.6, L9, L12 [fixture]: (decision 0190, #573) ts.ohlcv defaults on from 
     db.exec(`DROP TABLE IF EXISTS ts573_ticks`);
   }
 });
+
+test("§5.6, S1, L7 [fixture]: ts.ohlcv defaults orderBy to on (or [on, tieBreakSeq]) on frames without eventTime role (#626, decision 0217)", () => {
+  const db = getDb();
+  db.exec(`DROP TABLE IF EXISTS ts626_unique`);
+  db.exec(`DROP TABLE IF EXISTS ts626_ties`);
+  db.exec(`CREATE TABLE ts626_unique (ts DateTime64(3, 'UTC'), price Float64, qty UInt32) ENGINE = Memory`);
+  db.exec(`INSERT INTO ts626_unique VALUES
+    ('2026-01-01 10:00:01.000', 100.0, 10),
+    ('2026-01-01 10:00:30.000', 110.0, 20),
+    ('2026-01-01 10:00:55.000', 105.0, 5),
+    ('2026-01-01 10:01:10.000', 120.0, 15)`);
+  db.exec(`CREATE TABLE ts626_ties (ts DateTime64(3, 'UTC'), seq UInt64, price Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ts626_ties VALUES
+    ('2026-01-01 10:00:01.000', 1, 100.0),
+    ('2026-01-01 10:00:01.000', 2, 108.0),
+    ('2026-01-01 10:00:50.000', 3, 102.0)`);
+
+  try {
+    // 1. Frame with unique timestamps and NO eventTime role: ts.ohlcv({ on, every, price }) defaults orderBy to `on` and runs cleanly
+    const plain = tableRef("default", "ts626_unique", {
+      ts: t.DateTime64(3, "UTC"),
+      price: t.Float64,
+      qty: t.UInt32,
+    });
+    const uniqueTs = plain.expect(law.unique("ts"), { check: true });
+    const autoBars = uniqueTs.pipe(ts.ohlcv({ on: "ts", every: "1m", price: "price" })).sortBy("ts");
+    const explicitBars = uniqueTs.pipe(ts.ohlcv({ on: "ts", every: "1m", price: "price", orderBy: "ts" })).sortBy("ts");
+    assert.equal(planHash(autoBars.toIR()), planHash(explicitBars.toIR()));
+    assert.deepEqual(db.run(autoBars), [
+      { ts: "2026-01-01 10:00:00.000", open: "100", high: "110", low: "100", close: "105", count: "3" },
+      { ts: "2026-01-01 10:01:00.000", open: "120", high: "120", low: "120", close: "120", count: "1" },
+    ]);
+
+    // 2. Without uniqueness proof on `ts`, S1/L7 still rejects ties with E-ORDER mentioning orderBy "ts" (NOT "needs an order")
+    assert.throws(
+      () => plain.pipe(ts.ohlcv({ on: "ts", every: "1m", price: "price" })).sql(),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-ORDER" && /orderBy "ts" does not cover any unique key set/.test(e.message),
+    );
+
+    // 3. When tieBreakSeq role IS declared (with eventTime), ts.ohlcv defaults orderBy to [on, tieBreakSeq]
+    const tiesPlain = tableRef("default", "ts626_ties", {
+      ts: t.DateTime64(3, "UTC"),
+      seq: t.UInt64,
+      price: t.Float64,
+    });
+    const withTieBreak = tiesPlain.expect(law.unique("ts", "seq"), { check: true }).withRoles({ eventTime: "ts", tieBreakSeq: "seq" });
+    const tieBars = withTieBreak.pipe(ts.ohlcv({ on: "ts", every: "1m", price: "price" })).sortBy("ts");
+    const explicitTieBars = withTieBreak.pipe(ts.ohlcv({ on: "ts", every: "1m", price: "price", orderBy: ["ts", "seq"] })).sortBy("ts");
+    assert.equal(planHash(tieBars.toIR()), planHash(explicitTieBars.toIR()));
+    assert.deepEqual(db.run(tieBars), [
+      { ts: "2026-01-01 10:00:00.000", open: "100", high: "108", low: "100", close: "102", count: "3" },
+    ]);
+
+    // 4. Explicit orderBy overrides default even when tieBreakSeq is declared
+    const customOrder = tiesPlain
+      .expect(law.unique("seq"), { check: true })
+      .withRoles({ eventTime: "ts", tieBreakSeq: "seq" })
+      .pipe(ts.ohlcv({ on: "ts", every: "1m", price: "price", orderBy: "seq" }));
+    assert.notEqual(planHash(customOrder.toIR()), planHash(tieBars.toIR()));
+    assert.deepEqual(db.run(customOrder), [
+      { ts: "2026-01-01 10:00:00.000", open: "100", high: "108", low: "100", close: "102", count: "3" },
+    ]);
+  } finally {
+    db.exec(`DROP TABLE IF EXISTS ts626_unique`);
+    db.exec(`DROP TABLE IF EXISTS ts626_ties`);
+  }
+});
+
 

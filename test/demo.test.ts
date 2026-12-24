@@ -17,7 +17,7 @@ import {
   formatRmvSourceSummary,
   labelForPlanNode,
 } from "../demo/src/format.ts";
-import { createDevToolsRepl, decodeCodePermalink, encodeCodePermalink, evaluateOffline, executeLiveCode } from "../demo/src/sandbox.ts";
+import { createDevToolsRepl, decodeCodePermalink, encodeCodePermalink, evaluateOffline, executeLiveCode, seal } from "../demo/src/sandbox.ts";
 import type { Ident, ParamName, TypeText } from "../spec/contracts.ts";
 import { versionOf } from "../src/catalog.ts";
 import { buildConnection } from "../src/connect.ts";
@@ -42,6 +42,7 @@ const REQUIRED_DIST_DTS = [
   "packs/ops.d.ts",
   "seal.d.ts",
   "sealed.d.ts",
+  "sources.d.ts",
   "guide.d.ts",
   "guide/packs.d.ts",
 ] as const;
@@ -583,3 +584,246 @@ test("L11 [fixture]: (§12.3) #code= permalink codec round-trips UTF-8 safely, r
     `Expected argMax/argMin/replaceRegexp in compiled SQL:\n${out.sql}`,
   );
 });
+
+test("§12.2, L1, L10 [fixture]: Playground seal() supports v1.1 approximate, multi-target, endpointsSignature, and allowUnsafeStaticKeys; sandbox/Monaco syncs core/io/source exports and one/maybeOne/count/exists/20-row show capture (#626, decision 0217)", async () => {
+  const { cat } = makeTestCatalog();
+  const quotes = cat.db["default"]!["quotes"]!;
+
+  // 1. Browser seal() is core src/seal.ts: v1.1 + approximate + multi-target + endpointsSignature + allowUnsafeStaticKeys
+  const approxQ = quotes
+    .groupBy("sym")
+    .agg((r) => ({ med: r.price!.median({ approx: true }), approxSyms: r.sym!.nunique({ approx: true }) }));
+  const sealedApprox = seal({ approxQ }, { target: "endpoints" });
+  assert.equal(sealedApprox.manifest.sealVersion, "1.1");
+  assert.deepEqual(sealedApprox.manifest.queries[0]!.approximate, ["med", "approxSyms"]);
+
+  const multi = seal(
+    { approxQ },
+    { targets: ["endpoints", "views"], signKey: "demo-test-secret", signKeyId: "k1" },
+  );
+  assert.ok(multi.outputs?.endpoints && multi.outputs?.views, "multi-target seal() must emit outputs for every target");
+  assert.ok(multi.signature && multi.endpointsSignature, "multi-target seal() with signKey must emit both signature and endpointsSignature");
+  assert.equal(multi.endpointsSignature.keyId, "k1");
+
+  const s3StaticEval = evaluateOffline(
+    `seal({ q: s3({ url: "https://bucket.s3.amazonaws.com/a.parquet", auth: { kind: "staticKeys", accessKeyId: "AK", secretAccessKey: "SK" }, columns: { id: t.UInt64 } }) }, { target: "endpoints", allowRaw: true })`,
+    (s) => s,
+    cat,
+  );
+  assert.equal(s3StaticEval.ok, false);
+  assert.equal(s3StaticEval.error?.code, "E-IR");
+  assert.match(s3StaticEval.error?.message ?? "", /allowUnsafeStaticKeys/);
+
+  const s3StaticAllowed = evaluateOffline(
+    `seal({ q: s3({ url: "https://bucket.s3.amazonaws.com/a.parquet", auth: { kind: "staticKeys", accessKeyId: "AK", secretAccessKey: "SK" }, columns: { id: t.UInt64 } }) }, { target: "endpoints", allowRaw: true, allowUnsafeStaticKeys: true })`,
+    (s) => s,
+    cat,
+  );
+  assert.equal(s3StaticAllowed.ok, true, s3StaticAllowed.error?.message);
+
+  // 2. Newly synced core, io, and source exports exist in editor.ts, SANDBOX_ENV_DTS, DevTools REPL, and sandbox bindings
+  const editorSrc = readFileSync(resolve(ROOT, "demo/src/editor.ts"), "utf8");
+  const envDts = extractSandboxEnvDts();
+  const newlySynced = [
+    "agoDate",
+    "all",
+    "any",
+    "concat",
+    "concatWs",
+    "safeValidateRequest",
+    "windowFunnel",
+    "toSerializableRows",
+    "toMarkdown",
+    "file",
+    "url",
+    "sqlite",
+    "postgres",
+    "mysql",
+    "iceberg",
+    "deltaLake",
+    "fileExpr",
+    "urlExpr",
+    "sqliteExpr",
+    "postgresExpr",
+    "mysqlExpr",
+    "icebergExpr",
+    "deltaLakeExpr",
+    "s3",
+    "r2",
+    "s3Tables",
+    "catalogTable",
+    "icebergS3",
+  ] as const;
+
+  const repl = createDevToolsRepl(cat, {
+    getLiveConnection: async () => {
+      throw new Error("no live connection");
+    },
+    getLastTable: () => null,
+    getLastSql: () => null,
+    getLastPlan: () => null,
+    getCode: () => "",
+  });
+
+  for (const name of newlySynced) {
+    assert.ok(editorSrc.includes(`"${name}"`), `CHDF_SANDBOX_GLOBALS should list ${name}`);
+    assert.match(envDts, new RegExp(`\\b${name}\\b`), `SANDBOX_ENV_DTS should declare ${name}`);
+    assert.ok(repl[name] !== undefined, `createDevToolsRepl should expose ${name}`);
+  }
+
+  const globalsOffline = evaluateOffline(
+    `
+      const tbl = fromRows([{ id: 1n, a: "x", b: "y" }], { columns: { id: t.UInt64, a: t.String, b: t.String } });
+      const ser = toSerializableRows(tbl);
+      const md = toMarkdown(tbl);
+      if (ser.length !== 1 || !md.includes("| id |")) throw new Error("io helpers failed");
+      const src1 = file("trades.parquet", { columns: { id: t.UInt64 } });
+      const src2 = url("https://example.invalid/data.parquet", { columns: { id: t.UInt64 } });
+      const src3 = sqlite("app.db", "users", { columns: { id: t.UInt64 } });
+      const src4 = postgres({ namedCollection: "pg", table: "orders", columns: { id: t.UInt64 } });
+      const src5 = mysql({ namedCollection: "my", table: "orders", columns: { id: t.UInt64 } });
+      const src6 = iceberg({ namedCollection: "ic", columns: { id: t.UInt64 } });
+      const src7 = deltaLake({ namedCollection: "dl", columns: { id: t.UInt64 } });
+      if (!src1 || !src2 || !src3 || !src4 || !src5 || !src6 || !src7) throw new Error("source helpers failed");
+      db.default.quotes
+        .filter((r) => all(r.price.gt(0), any(r.sym.eq("AAPL"), r.sym.eq("MSFT")), r.ts.ge(ago("7d"))))
+        .assign((r) => ({
+          tag: concat(r.sym, ":", "ok"),
+          joined: concatWs("-", r.sym, "v1"),
+          cutoffDay: agoDate("7d"),
+        }))
+        .groupBy("sym", "tag", "joined", "cutoffDay")
+        .agg((r) => ({ funnel: windowFunnel("1h", r.ts, r.price.gt(10), r.price.gt(20)) }))
+    `,
+    (s) => s,
+    cat,
+  );
+  assert.equal(globalsOffline.ok, true, globalsOffline.error?.message);
+  assert.match(globalsOffline.rawSql ?? "", /windowFunnel\(/);
+  assert.match(globalsOffline.rawSql ?? "", /concat\(/i);
+  assert.match(globalsOffline.rawSql ?? "", /arrayStringConcat\(/i);
+
+  // 3. Offline terminal capture: show() defaults to 20 (LIMIT 21), head() stays 10 (LIMIT 11), one/maybeOne -> LIMIT 2, count -> count(), exists -> SELECT 1 AS `_chdf_exists`
+  const headCap = evaluateOffline(`db.default.quotes.head()`, (s) => s, cat);
+  assert.equal(headCap.ok, true, headCap.error?.message);
+  assert.match(headCap.rawSql ?? "", /LIMIT 11\b/);
+
+  const showCap = evaluateOffline(`db.default.quotes.show()`, (s) => s, cat);
+  assert.equal(showCap.ok, true, showCap.error?.message);
+  assert.match(showCap.rawSql ?? "", /LIMIT 21\b/);
+
+  const oneCap = evaluateOffline(`db.default.quotes.one()`, (s) => s, cat);
+  assert.equal(oneCap.ok, true, oneCap.error?.message);
+  assert.equal(oneCap.action?.kind === "terminal" ? oneCap.action.method : undefined, "one");
+  assert.match(oneCap.rawSql ?? "", /LIMIT 2\b/);
+
+  const maybeOneCap = evaluateOffline(`db.default.quotes.maybeOne()`, (s) => s, cat);
+  assert.equal(maybeOneCap.ok, true, maybeOneCap.error?.message);
+  assert.equal(maybeOneCap.action?.kind === "terminal" ? maybeOneCap.action.method : undefined, "maybeOne");
+  assert.match(maybeOneCap.rawSql ?? "", /LIMIT 2\b/);
+
+  const countCap = evaluateOffline(`db.default.quotes.count()`, (s) => s, cat);
+  assert.equal(countCap.ok, true, countCap.error?.message);
+  assert.equal(countCap.action?.kind === "terminal" ? countCap.action.method : undefined, "count");
+  assert.match(countCap.rawSql ?? "", /count\(\) AS `n`/);
+
+  const existsCap = evaluateOffline(`db.default.quotes.exists()`, (s) => s, cat);
+  assert.equal(existsCap.ok, true, existsCap.error?.message);
+  assert.equal(existsCap.action?.kind === "terminal" ? existsCap.action.method : undefined, "exists");
+  assert.match(existsCap.rawSql ?? "", /^SELECT 1 AS `_chdf_exists` FROM \(.*\) AS `_chdf_e` LIMIT 1$/);
+
+  // 4. Monaco virtual workspace TypeScript check for newly synced globals, Table serialization, and LocalFrame parity methods
+  const genLibsPath = resolve(ROOT, "demo/src/generated-libs.ts");
+  if (existsSync(genLibsPath)) {
+    const { EXTRA_LIBS } = (await import(pathToFileURL(genLibsPath).href)) as {
+      readonly EXTRA_LIBS: Readonly<Record<string, string>>;
+    };
+    const userCode = `
+      const localTbl = fromRows([{ id: 1n, name: "a", score: 10 }], { columns: { id: t.UInt64, name: t.String, score: t.Int32 } });
+      const _ser = localTbl.toSerializableRows();
+      const _json = localTbl.toJson();
+      const _csv = localTbl.toCsv();
+      const _ndjson = localTbl.toNdjson();
+      const _serFn = toSerializableRows(localTbl);
+      const _mdFn = toMarkdown(localTbl);
+      const lf = toLocal(localTbl)
+        .withRoles({ entityKeys: ["id"] })
+        .filter((r) => all(r.score.gt(param("minScore", t.Int32)), any(r.name.eq("a"), r.name.eq("b"))))
+        .assign((r) => ({ tag: concat(r.name, "!"), joined: concatWs("-", r.name, "x"), d: agoDate("7d") }))
+        .bind({ minScore: 0 });
+      const _roles = lf.roles();
+      const _vals = lf.values("name");
+      const _adv = lf.advise();
+      const _cc = lf.checkCausal();
+      const _f = file("a.parquet", { columns: { id: t.UInt64 } });
+      const _u = url("https://example.invalid/a.parquet", { columns: { id: t.UInt64 } });
+      const _sq = sqlite("app.db", "users", { columns: { id: t.UInt64 } });
+      const _pg = postgres({ namedCollection: "pg", table: "orders", columns: { id: t.UInt64 } });
+      const _my = mysql({ namedCollection: "my", table: "orders", columns: { id: t.UInt64 } });
+      const _ic = iceberg({ namedCollection: "ic", columns: { id: t.UInt64 } });
+      const _dl = deltaLake({ namedCollection: "dl", columns: { id: t.UInt64 } });
+      const _svr = safeValidateRequest;
+      const _wf = db.default.stock.groupBy("symbol").agg((r) => ({ f: windowFunnel("1d", r.date, r.price.gt(10), r.price.gt(20)) }));
+      void [_ser, _json, _csv, _ndjson, _serFn, _mdFn, _roles, _vals, _adv, _cc, _f, _u, _sq, _pg, _my, _ic, _dl, _svr, _wf];
+    `;
+
+    const files = new Map<string, string>();
+    const dirs = new Set<string>([
+      "/",
+      "/virtual",
+      "/virtual/node_modules",
+      "/virtual/node_modules/chdf",
+      "/virtual/node_modules/chdf/packs",
+      "/virtual/node_modules/chdf/guide",
+    ]);
+    for (const [uri, content] of Object.entries(EXTRA_LIBS)) {
+      files.set(uri.replace(/^file:\/\//, "/virtual"), content);
+    }
+    files.set("/virtual/env.d.ts", envDts);
+    files.set("/virtual/user.ts", userCode);
+
+    const ts = (await import("ts-floor")).default;
+    const parsed = ts.convertCompilerOptionsFromJson(
+      {
+        target: "ES2022",
+        lib: ["ES2022", "DOM"],
+        module: "ESNext",
+        moduleResolution: "Node",
+        strict: true,
+        noEmit: true,
+        skipLibCheck: true,
+        types: [],
+        baseUrl: "/virtual",
+        paths: {
+          chdf: ["/virtual/node_modules/chdf/index.d.ts"],
+          "chdf/*": ["/virtual/node_modules/chdf/*.d.ts"],
+        },
+      },
+      "/virtual",
+    );
+    assert.deepEqual(parsed.errors, []);
+    const defaultHost = ts.createCompilerHost(parsed.options, true);
+    const host = {
+      ...defaultHost,
+      fileExists: (p: string) => files.has(p) || defaultHost.fileExists(p),
+      directoryExists: (d: string) => dirs.has(d) || defaultHost.directoryExists?.(d) || false,
+      readFile: (p: string) => files.get(p) ?? defaultHost.readFile(p),
+      getSourceFile: (p: string, lang: Parameters<typeof ts.createSourceFile>[2]) => {
+        const text = files.get(p);
+        if (text !== undefined) return ts.createSourceFile(p, text, lang, true);
+        return defaultHost.getSourceFile(p, lang);
+      },
+    };
+    const program = ts.createProgram(["/virtual/env.d.ts", "/virtual/user.ts"], parsed.options, host);
+    const diags = [
+      ...ts.getPreEmitDiagnostics(program, program.getSourceFile("/virtual/env.d.ts")),
+      ...ts.getPreEmitDiagnostics(program, program.getSourceFile("/virtual/user.ts")),
+    ];
+    assert.deepEqual(
+      diags.map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n")),
+      [],
+      "Monaco virtual workspace should compile newly synced globals, Table serialization, and LocalFrame parity methods with 0 errors",
+    );
+  }
+});
+

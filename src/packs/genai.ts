@@ -253,7 +253,10 @@ export interface LatencyMetricsOptions<
   Every extends FixedDurationInput | undefined = undefined,
   Quantiles extends readonly number[] | undefined = undefined,
   Ttft extends string | undefined = undefined,
+  Model extends string = "model",
 > {
+  /** Model column name used as default grouping key when `by` is omitted (default `"model"`). */
+  readonly model?: Model;
   /** Span duration column name (default `"Duration"`). */
   readonly duration?: string;
   /** Unit of `duration` column (default `"ns"`). */
@@ -264,7 +267,7 @@ export interface LatencyMetricsOptions<
   readonly ttft?: Ttft;
   /** Unit of `ttft` column (default `"ms"`). */
   readonly ttftUnit?: GenAiDurationUnit;
-  /** Grouping column(s) (default `["model"]`; pass `[]` for whole-table summary). */
+  /** Grouping column(s) (default `[model]`, i.e. `["model"]`; pass `[]` for whole-table summary). */
   readonly by?: By;
   /** Timestamp column name used when `every` time bucketing is set (alias `on`; default annotated `eventTime` or `"Timestamp"`). */
   readonly time?: string;
@@ -282,12 +285,17 @@ export interface LatencyMetricsOptions<
   readonly approx?: boolean;
 }
 
-export interface EvalSummaryOptions<By extends string | readonly string[] | undefined = undefined> {
+export interface EvalSummaryOptions<
+  By extends string | readonly string[] | undefined = undefined,
+  Model extends string = "model",
+> {
+  /** Model column name used as default grouping key when `by` is omitted (default `"model"`). */
+  readonly model?: Model;
   /** Numeric evaluation/judge score column name (default `"score"`). */
   readonly score?: string;
   /** Minimum score threshold for a passing evaluation (`score >= passThreshold`, default `0.5`). */
   readonly passThreshold?: number;
-  /** Grouping column(s) (default `["model"]`; pass `[]` for overall summary). */
+  /** Grouping column(s) (default `[model]`, i.e. `["model"]`; pass `[]` for overall summary). */
   readonly by?: By;
 }
 
@@ -477,9 +485,10 @@ export type LatencyMetricsSchema<
   Every extends FixedDurationInput | undefined = undefined,
   Quantiles extends readonly number[] | undefined = undefined,
   Ttft extends string | undefined = undefined,
+  Model extends string = "model",
 > = PackAggSchema<
   S,
-  [By] extends [undefined] ? "model" : KeysOf<By>,
+  [By] extends [undefined] ? Model : KeysOf<By>,
   OptionalBucketCol<Every, BucketAs> & {
     readonly calls: CountCol;
   } & QuantileCols<
@@ -498,9 +507,10 @@ export type LatencyMetricsSchema<
 export type EvalSummarySchema<
   S extends Schema,
   By extends string | readonly string[] | undefined = undefined,
+  Model extends string = "model",
 > = PackAggSchema<
   S,
-  [By] extends [undefined] ? "model" : KeysOf<By>,
+  [By] extends [undefined] ? Model : KeysOf<By>,
   {
     readonly eval_count: CountCol;
     readonly mean_score: ColType<TFloat, true>;
@@ -1418,11 +1428,12 @@ export const latencyMetrics: <
   const Every extends FixedDurationInput | undefined = undefined,
   const Quantiles extends readonly number[] | undefined = undefined,
   const Ttft extends string | undefined = undefined,
+  const Model extends string = "model",
 >(
-  opts?: LatencyMetricsOptions<By, BucketAs, Every, Quantiles, Ttft>,
-) => FrameFn<S, LatencyMetricsSchema<S, By, BucketAs, Every, Quantiles, Ttft>> = /* @__PURE__ */ takes(
+  opts?: LatencyMetricsOptions<By, BucketAs, Every, Quantiles, Ttft, Model>,
+) => FrameFn<S, LatencyMetricsSchema<S, By, BucketAs, Every, Quantiles, Ttft, Model>> = /* @__PURE__ */ takes(
   "genai.latencyMetrics",
-  "1 duration durationUnit outputTokens ttft ttftUnit by time on every tz bucketAs quantiles approx",
+  "1 model duration durationUnit outputTokens ttft ttftUnit by time on every tz bucketAs quantiles approx",
   <
     S extends Schema = DynamicSchema,
     const By extends string | readonly string[] | undefined = undefined,
@@ -1430,9 +1441,11 @@ export const latencyMetrics: <
     const Every extends FixedDurationInput | undefined = undefined,
     const Quantiles extends readonly number[] | undefined = undefined,
     const Ttft extends string | undefined = undefined,
+    const Model extends string = "model",
   >(
-    opts: LatencyMetricsOptions<By, BucketAs, Every, Quantiles, Ttft> = {},
-  ): FrameFn<S, LatencyMetricsSchema<S, By, BucketAs, Every, Quantiles, Ttft>> => {
+    opts: LatencyMetricsOptions<By, BucketAs, Every, Quantiles, Ttft, Model> = {},
+  ): FrameFn<S, LatencyMetricsSchema<S, By, BucketAs, Every, Quantiles, Ttft, Model>> => {
+    const modelCol = ident(opts.model ?? "model");
     const durationCol = ident(opts.duration ?? "Duration");
     const durationUnit = opts.durationUnit ?? "ns";
     unitScale(durationUnit, "ns", "genai.latencyMetrics");
@@ -1440,7 +1453,7 @@ export const latencyMetrics: <
     const explicitTtft = opts.ttft !== undefined ? ident(opts.ttft) : undefined;
     const ttftUnit = opts.ttftUnit ?? "ms";
     unitScale(ttftUnit, "ms", "genai.latencyMetrics");
-    const byCols = opts.by !== undefined ? dedupe(strListOf(opts.by, "genai.latencyMetrics", "by")) : ["model"];
+    const byCols = opts.by !== undefined ? dedupe(strListOf(opts.by, "genai.latencyMetrics", "by")) : [modelCol];
     const explicitTime = resolveTimeAlias(opts.on, opts.time, "genai.latencyMetrics", "time");
     const tz = requireTz(opts.tz, "genai.latencyMetrics");
     const bucketCol = ident(opts.bucketAs ?? "bucket");
@@ -1465,7 +1478,7 @@ export const latencyMetrics: <
         caller: "genai.latencyMetrics",
         label: "ttft",
       });
-      for (const c of byCols) requireCol(frame, c, { caller: "genai.latencyMetrics", label: "by" });
+      for (const c of byCols) requireCol(frame, c, { caller: "genai.latencyMetrics", label: opts.by !== undefined ? "by" : "model" });
 
       const durTmp = "__genai_dur_ms";
       const ttftTmp = "__genai_ttft_ms";
@@ -1558,7 +1571,7 @@ export const latencyMetrics: <
       const roled = withOptionalRoles(out, { measures: Object.freeze(roleMeasures) });
 
       return groupKeys.length > 0 ? sortBySpecs(roled, groupKeys.map((k) => asc(k))) : roled;
-    }) as unknown as FrameFn<S, LatencyMetricsSchema<S, By, BucketAs, Every, Quantiles, Ttft>>;
+    }) as unknown as FrameFn<S, LatencyMetricsSchema<S, By, BucketAs, Every, Quantiles, Ttft, Model>>;
   },
 );
 
@@ -1574,28 +1587,31 @@ export const latencyMetrics: <
 export const evalSummary: <
   S extends Schema = DynamicSchema,
   const By extends string | readonly string[] | undefined = undefined,
+  const Model extends string = "model",
 >(
-  opts?: EvalSummaryOptions<By>,
-) => FrameFn<S, EvalSummarySchema<S, By>> = /* @__PURE__ */ takes(
+  opts?: EvalSummaryOptions<By, Model>,
+) => FrameFn<S, EvalSummarySchema<S, By, Model>> = /* @__PURE__ */ takes(
   "genai.evalSummary",
-  "1 score passThreshold by",
+  "1 model score passThreshold by",
   <
     S extends Schema = DynamicSchema,
     const By extends string | readonly string[] | undefined = undefined,
+    const Model extends string = "model",
   >(
-    opts: EvalSummaryOptions<By> = {},
-  ): FrameFn<S, EvalSummarySchema<S, By>> => {
+    opts: EvalSummaryOptions<By, Model> = {},
+  ): FrameFn<S, EvalSummarySchema<S, By, Model>> => {
+    const modelCol = ident(opts.model ?? "model");
     const scoreCol = ident(opts.score ?? "score");
     const passThreshold = opts.passThreshold ?? 0.5;
     if (typeof passThreshold !== "number" || !Number.isFinite(passThreshold)) {
       fail("E-TYPE", `genai.evalSummary({ passThreshold }) must be a finite number, got ${String(passThreshold)}.`);
     }
-    const byCols = opts.by !== undefined ? dedupe(strListOf(opts.by, "genai.evalSummary", "by")) : ["model"];
+    const byCols = opts.by !== undefined ? dedupe(strListOf(opts.by, "genai.evalSummary", "by")) : [modelCol];
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "genai.evalSummary");
       requireCol(frame, scoreCol, { numeric: true, caller: "genai.evalSummary", label: "score" });
-      for (const c of byCols) requireCol(frame, c, { caller: "genai.evalSummary", label: "by" });
+      for (const c of byCols) requireCol(frame, c, { caller: "genai.evalSummary", label: opts.by !== undefined ? "by" : "model" });
 
       const passTmp = "__genai_pass_cnt";
       const aggSpec = (r: C.RowOf<DynamicSchema>) => {
@@ -1637,7 +1653,7 @@ export const evalSummary: <
       });
 
       return byCols.length > 0 ? sortBySpecs(roled, byCols.map((c) => asc(c))) : roled;
-    }) as unknown as FrameFn<S, EvalSummarySchema<S, By>>;
+    }) as unknown as FrameFn<S, EvalSummarySchema<S, By, Model>>;
   },
 );
 

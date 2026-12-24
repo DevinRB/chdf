@@ -108,6 +108,7 @@ const BOOLEAN_FLAGS = new Set([
   "fail-on-advisory",
   "fail-on-diff",
   "allow-raw",
+  "allow-unsafe-static-keys",
   "public-origin",
   "acknowledge-count-disclosure",
   "strip-governance",
@@ -136,7 +137,7 @@ const ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
   describe: ["help", "url", "local", "path", ...SOURCE_FLAGS, "table", "snapshot", "db", "databases", "columns", "top", "exact", "scan", "window", "json", ...AUTH_FLAGS],
   pull: ["help", "url", "local", "path", ...SOURCE_FLAGS, "db", "databases", "table", "exclude", "overlay", "profile", "profile-rows", "out", "types", "types-dir", "type-name", "contracts", "now", "no-stats", "no-docs", "check", "json", ...AUTH_FLAGS],
   diff: ["help", "fail-on-diff", "json"],
-  seal: ["help", "target", "snapshot", "out", "types", "type-name", "contracts", "no-docs", "format", "view-db", "view-definer", "reader-role", "mv-db", "now", "allow-raw", "public-origin", "acknowledge-count-disclosure", "require-causal", "no-assumptions", "fail-on-advisory", "strip-governance", "prune", "sign-key-env", "sign-ed25519-env", "sign-algorithm", "sign-key-id", "json"],
+  seal: ["help", "target", "snapshot", "out", "types", "type-name", "contracts", "no-docs", "format", "view-db", "view-definer", "reader-role", "mv-db", "now", "allow-raw", "allow-unsafe-static-keys", "public-origin", "acknowledge-count-disclosure", "require-causal", "no-assumptions", "fail-on-advisory", "strip-governance", "prune", "sign-key-env", "sign-ed25519-env", "sign-algorithm", "sign-key-id", "json"],
   check: ["help", "snapshot", "now", "require-causal", "no-assumptions", "fail-on-advisory", "json"],
   head: ["help", "url", "local", "path", ...SOURCE_FLAGS, "table", "snapshot", "db", "databases", "columns", "limit", "max-width", "json", "csv", "ndjson", ...AUTH_FLAGS],
   run: ["help", "export", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "db", "databases", "param", "limit", "max-width", "now", "sql", "dry-run", "json", "csv", "ndjson", ...AUTH_FLAGS],
@@ -160,10 +161,12 @@ const isFlagBoundary = (tok: string | undefined): boolean =>
   tok !== undefined && (tok.startsWith("--") || tok in SHORT_FLAGS || (tok.length > 3 && tok[0] === "-" && tok[2] === "=" && tok.slice(0, 2) in SHORT_FLAGS));
 
 type ParsedFlags = Record<string, string | boolean>;
+type MultiFlags = Record<string, string[]>;
 
 function parseFlags(args: readonly string[]): {
   readonly positional: string[];
   readonly flags: ParsedFlags;
+  readonly multiFlags: MultiFlags;
   readonly params: string[];
   readonly unknownShort: string[];
   readonly missingValues: string[];
@@ -171,10 +174,15 @@ function parseFlags(args: readonly string[]): {
 } {
   const positional: string[] = [];
   const flags: ParsedFlags = {};
+  const multiFlags: MultiFlags = Object.create(null) as MultiFlags;
   const params: string[] = [];
   const unknownShort: string[] = [];
   const missingValues: string[] = [];
   const invalidBools: [string, string][] = [];
+  const recordStringFlag = (key: string, val: string): void => {
+    flags[key] = val;
+    (multiFlags[key] ??= []).push(val);
+  };
   const applyKeyValue = (key: string, val: string): void => {
     if (key === "param") {
       params.push(val);
@@ -186,7 +194,7 @@ function parseFlags(args: readonly string[]): {
         invalidBools.push([key, val]);
       }
     } else {
-      flags[key] = val;
+      recordStringFlag(key, val);
     }
   };
   for (let i = 0; i < args.length; i++) {
@@ -200,7 +208,7 @@ function parseFlags(args: readonly string[]): {
         const next = args[i + 1];
         if (next !== undefined && !isFlagBoundary(next)) {
           if (key === "param") params.push(next);
-          else flags[key] = next;
+          else recordStringFlag(key, next);
           i++;
         } else {
           flags[key] = true;
@@ -227,7 +235,7 @@ function parseFlags(args: readonly string[]): {
             missingValues.push(key);
           }
         } else if (next !== undefined && !isFlagBoundary(next)) {
-          flags[key] = next;
+          recordStringFlag(key, next);
           i++;
         } else {
           flags[key] = true;
@@ -240,7 +248,7 @@ function parseFlags(args: readonly string[]): {
       positional.push(a);
     }
   }
-  return { positional, flags, params, unknownShort, missingValues, invalidBools };
+  return { positional, flags, multiFlags, params, unknownShort, missingValues, invalidBools };
 }
 
 function validateCommandFlags(
@@ -281,6 +289,32 @@ function validateCommandFlags(
 const strFlag = (flags: ParsedFlags, name: string): string | undefined => {
   const v = flags[name];
   return typeof v === "string" ? v : undefined;
+};
+
+const multiStrFlag = (multiFlags: MultiFlags, ...names: readonly string[]): readonly string[] => {
+  const out: string[] = [];
+  for (const name of names) {
+    const vals = multiFlags[name];
+    if (vals) out.push(...vals);
+  }
+  return out;
+};
+
+const dbListFromFlags = (multiFlags: MultiFlags): string[] | undefined => {
+  const raw = multiStrFlag(multiFlags, "db", "databases");
+  if (!raw.length) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of raw) {
+    for (const part of entry.split(",")) {
+      const clean = part.trim();
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+  }
+  return out.length > 0 ? out : undefined;
 };
 
 const jsonReplacer = (_key: string, value: unknown): unknown => (typeof value === "bigint" ? value.toString() : value);
@@ -1044,11 +1078,12 @@ function buildStarterExampleTs(options: {
 
 async function pullServerSnapshot(options: {
   readonly flags: ParsedFlags;
+  readonly multiFlags: MultiFlags;
   readonly url?: string;
   readonly local: boolean;
   readonly auth?: Auth;
 }): Promise<{ readonly snapshot: CatalogSnapshot; readonly warnings: readonly string[] }> {
-  const { flags, url, local, auth } = options;
+  const { flags, multiFlags, url, local, auth } = options;
   const profile = flags["profile"] === true;
   let profileRows: number | undefined;
   if (flags["profile-rows"] !== undefined) {
@@ -1065,10 +1100,8 @@ async function pullServerSnapshot(options: {
   const overlay = overlayPath ? parseOverlay(readFileSync(resolve(overlayPath), "utf8")) : undefined;
   if (flags["table"] === true) fail("E-TYPE", "chdf pull --table requires a table name or pattern.");
   if (flags["exclude"] === true) fail("E-TYPE", "chdf pull --exclude requires a table name or pattern.");
-  const tableFlag = strFlag(flags, "table");
-  const excludeFlag = strFlag(flags, "exclude");
-  const includePatterns = tableFlag !== undefined ? parseTablePatterns(tableFlag, "--table") : [];
-  const excludePatterns = excludeFlag !== undefined ? parseTablePatterns(excludeFlag, "--exclude") : [];
+  const includePatterns = multiStrFlag(multiFlags, "table").flatMap((raw) => parseTablePatterns(raw, "--table"));
+  const excludePatterns = multiStrFlag(multiFlags, "exclude").flatMap((raw) => parseTablePatterns(raw, "--exclude"));
   const tableFilter: TableFilter | undefined =
     includePatterns.length > 0 || excludePatterns.length > 0
       ? { include: includePatterns, exclude: excludePatterns }
@@ -1106,8 +1139,7 @@ async function pullServerSnapshot(options: {
         ),
       });
     }
-    const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
-    let databases = dbFlag ? dbFlag.split(",").map((s) => s.trim()).filter(Boolean) : (envDatabaseList() ?? []);
+    let databases = dbListFromFlags(multiFlags) ?? envDatabaseList() ?? [];
     if (!databases.length) {
       const concreteDbs = [...new Set(includePatterns.flatMap((p) => (p.database && !p.database.includes("*") ? [p.database] : [])))];
       const wildcardDbs = [...new Set(includePatterns.flatMap((p) => (p.database && p.database.includes("*") ? [p.database] : [])))];
@@ -1251,7 +1283,7 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
     "  chdf diff ./catalog.prev.json ./catalog.json --fail-on-diff --json",
   ].join("\n"),
   seal: [
-    "Usage: chdf seal <module> --target <t1,t2,...> [--snapshot <catalog.json>] [--out <dir>] [--types <sealed.d.ts>] [--type-name <name>] [--contracts <pkg>] [--no-docs] [--format <row_binary|arrow|negotiated>] [--view-db <db>] [--view-definer <role>] [--reader-role <role>] [--mv-db <db>] [--now <iso>] [--strip-governance] [--sign-key-env <VAR> | --sign-ed25519-env <VAR>] [--sign-algorithm <hmac-sha256|ed25519>] [--sign-key-id <id>] [--prune <deployed.json>] [--allow-raw] [--public-origin] [--acknowledge-count-disclosure] [--require-causal] [--no-assumptions] [--fail-on-advisory] [--json]",
+    "Usage: chdf seal <module> --target <t1,t2,...> [--snapshot <catalog.json>] [--out <dir>] [--types <sealed.d.ts>] [--type-name <name>] [--contracts <pkg>] [--no-docs] [--format <row_binary|arrow|negotiated>] [--view-db <db>] [--view-definer <role>] [--reader-role <role>] [--mv-db <db>] [--now <iso>] [--strip-governance] [--sign-key-env <VAR> | --sign-ed25519-env <VAR>] [--sign-algorithm <hmac-sha256|ed25519>] [--sign-key-id <id>] [--prune <deployed.json>] [--allow-raw] [--allow-unsafe-static-keys] [--public-origin] [--acknowledge-count-disclosure] [--require-causal] [--no-assumptions] [--fail-on-advisory] [--json]",
     "",
     "Freeze exported query frames into a content-addressed `manifest.json` (plus optional",
     "typed `.d.ts` manifest contracts via `--types`, detached HMAC/Ed25519 signature",
@@ -1413,7 +1445,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
   const wantsJsonError = flagSlice.some((arg) => arg === "--json" || arg === "--json=true" || arg === "-j" || arg === "-j=true");
 
   try {
-    const { positional, flags, params, unknownShort, missingValues, invalidBools } = parseFlags(rest);
+    const { positional, flags, multiFlags, params, unknownShort, missingValues, invalidBools } = parseFlags(rest);
     if (cmd in SUBCOMMAND_USAGE) {
       if (flags["help"] === true) {
         io.stdout(SUBCOMMAND_USAGE[cmd]!);
@@ -1485,7 +1517,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       if (doPull) {
         const explicitAuth = await authFromFlags(flags, io);
         const pullAuth = explicitAuth ?? (isPlay ? { basic: { user: "play", password: "" } } : undefined);
-        const pulled = await pullServerSnapshot({ flags, url, local: false, auth: pullAuth });
+        const pulled = await pullServerSnapshot({ flags, multiFlags, url, local: false, auth: pullAuth });
         for (const w of pulled.warnings) io.stderr(w);
         snapshot = pulled.snapshot;
       } else {
@@ -1615,8 +1647,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const snap = resolvedSnap ? loadCliSnapshot(resolvedSnap) : undefined;
       const tableArg = strFlag(flags, "table") ?? positional[0];
       const asJson = flags["json"] === true;
-      const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
-      const databases = dbFlag ? dbFlag.split(",").map((s) => s.trim()).filter(Boolean) : envDatabaseList();
+      const databases = dbListFromFlags(multiFlags) ?? envDatabaseList();
       const defaultDb = databases?.[0];
       if (!snap && !url && !local && !fileFlag) {
         fail("E-TYPE", "chdf info requires --snapshot <catalog.json> (or CHDF_SNAPSHOT / ./catalog.json), --url <url> (or CHDF_URL), --local, or --file <path>.");
@@ -1691,9 +1722,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       }
       const windowFlag = strFlag(flags, "window") as FixedDurationInput | undefined;
       const auth = await authFromFlags(flags, io);
-      const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
       const inferredDb = tableArg?.includes(".") ? [tableArg.slice(0, tableArg.indexOf("."))] : undefined;
-      const databases = dbFlag ? dbFlag.split(",").map((s) => s.trim()).filter(Boolean) : (inferredDb ?? envDatabaseList());
+      const databases = dbListFromFlags(multiFlags) ?? inferredDb ?? envDatabaseList();
       const defaultDb = databases?.[0];
       const resolvedSnap = !fileFlag ? resolveCliSnapshot(flags, { allowAuto: !explicitUrl && flags["local"] !== true }) : undefined;
       const loadedSnap = resolvedSnap ? loadCliSnapshot(resolvedSnap) : undefined;
@@ -1847,24 +1877,77 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
       if (fileFlag) {
         if (flags["exclude"] !== undefined) fail("E-TYPE", "chdf pull --exclude applies to server/local pulls, not --file.");
+        if (flags["profile"] === true || flags["profile-rows"] !== undefined) {
+          fail("E-TYPE", "chdf pull --profile and --profile-rows apply to server/local catalog pulls, not --file.", {
+            suggestion: 'Run "chdf describe --file <path>" to profile a local data file.',
+          });
+        }
+        if (flags["no-stats"] === true) fail("E-TYPE", "chdf pull --no-stats applies to server/local table statistics, not --file.");
+        if (flags["overlay"] === true) fail("E-TYPE", "chdf pull --overlay requires a file path.");
+        const overlayPath = strFlag(flags, "overlay");
+        const overlay = overlayPath ? parseOverlay(readFileSync(resolve(overlayPath), "utf8")) : undefined;
+        const dbList = dbListFromFlags(multiFlags);
+        if (dbList && dbList.length > 1) {
+          fail("E-TYPE", "chdf pull --file accepts a single --db name, not multiple databases.");
+        }
+        const tableValues = multiStrFlag(multiFlags, "table").flatMap((raw) => raw.split(",").map((s) => s.trim()).filter(Boolean));
+        if (tableValues.length > 1) {
+          fail("E-TYPE", "chdf pull --file accepts a single --table name, not multiple tables.");
+        }
         const { descriptor, defaultTable } = fileSourceFromFlags(flags);
         const auth = await authFromFlags(flags, io);
         const pulledAt = strFlag(flags, "now") ?? new Date().toISOString().replace(/\.\d+Z$/, "Z");
-        const dbName = strFlag(flags, "db") ?? strFlag(flags, "databases") ?? envDatabaseList()?.[0] ?? "local";
-        const tableName = strFlag(flags, "table") ?? defaultTable;
+        const dbName = dbList?.[0] ?? envDatabaseList()?.[0] ?? "local";
+        const tableName = tableValues[0] ?? defaultTable;
         const conn = local
           ? await connectLocal({ path: chdbPathFromFlags(flags, url) })
           : await connect({ url: url!, ...(auth ? { auth } : {}) });
         try {
-          const snapshot = await snapshotFromSource(conn, descriptor, {
-            database: dbName.split(",")[0]!.trim() || "local",
+          const rawSnapshot = await snapshotFromSource(conn, descriptor, {
+            database: dbName,
             table: tableName,
             pulledAt,
           });
+          const tb = rawSnapshot.tables[0]!;
+          const snapshot = overlay
+            ? snapshotOf({
+                serverVersion: rawSnapshot.serverVersion,
+                pulledAt: rawSnapshot.pulledAt,
+                tables: [
+                  {
+                    database: tb.database,
+                    name: tb.table,
+                    engine: tb.engine,
+                    sorting_key: "",
+                    primary_key: "",
+                    partition_key: "",
+                    sampling_key: "",
+                    definition: "",
+                    ...(tb.comment ? { comment: tb.comment } : {}),
+                  },
+                ],
+                columns: tb.columns.map((c) => ({
+                  database: tb.database,
+                  table: tb.table,
+                  name: c.name,
+                  ordinal: String(c.position),
+                  type: c.typeText,
+                  default_kind: c.defaultKind ?? "",
+                  sorting: "0",
+                  primary: "0",
+                  partition: "0",
+                  sampling: "0",
+                  ...(c.comment ? { comment: c.comment } : {}),
+                })),
+                ...(overlay.annotations ? { annotations: overlay.annotations } : {}),
+                ...(overlay.semantics ? { semantics: overlay.semantics } : {}),
+                stats: false,
+              })
+            : rawSnapshot;
           return finishPull(
             snapshot,
             [],
-            `Pulled 1 file source (${dbName.split(",")[0]!.trim() || "local"}.${tableName})`,
+            `Pulled 1 file source (${dbName}.${tableName})`,
             "",
           );
         } finally {
@@ -1874,7 +1957,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
       const profile = flags["profile"] === true;
       const auth = await authFromFlags(flags, io);
-      const { snapshot, warnings } = await pullServerSnapshot({ flags, url, local, auth });
+      const { snapshot, warnings } = await pullServerSnapshot({ flags, multiFlags, url, local, auth });
       const profiledNote = profile ? `, profiled ${snapshot.observations?.length ?? 0} column(s)` : "";
       return finishPull(
         snapshot,
@@ -1908,13 +1991,11 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     if (cmd === "seal") {
       const entryPath = positional[0];
       if (!entryPath) fail("E-TYPE", "chdf seal requires a query module path: chdf seal <module> --target <target>.");
-      const rawTarget = strFlag(flags, "target");
-      if (!rawTarget) fail("E-TYPE", "chdf seal requires --target <handlers|endpoints|views|direct|mv>.");
-      const targetList = rawTarget
-        .split(",")
+      const targetList = multiStrFlag(multiFlags, "target")
+        .flatMap((raw) => raw.split(","))
         .map((s) => s.trim())
         .filter(Boolean) as SealTarget[];
-      if (!targetList.length) fail("E-TYPE", "chdf seal requires at least one --target value.");
+      if (!targetList.length) fail("E-TYPE", "chdf seal requires --target <handlers|endpoints|views|direct|mv>.");
 
       const signKeyEnv = strFlag(flags, "sign-key-env");
       const signEdEnv = strFlag(flags, "sign-ed25519-env");
@@ -1968,6 +2049,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         ...(strFlag(flags, "mv-db") ? { mvDatabase: strFlag(flags, "mv-db")! } : {}),
         ...(strFlag(flags, "now") ? { now: strFlag(flags, "now")! } : {}),
         ...(flags["allow-raw"] === true ? { allowRaw: true } : {}),
+        ...(flags["allow-unsafe-static-keys"] === true ? { allowUnsafeStaticKeys: true } : {}),
         ...(flags["public-origin"] === true ? { publicOrigin: true } : {}),
         ...(flags["acknowledge-count-disclosure"] === true ? { acknowledgeCountDisclosure: true } : {}),
         ...(flags["require-causal"] === true ? { requireCausal: true } : {}),
@@ -2087,7 +2169,10 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       let dead: readonly string[] | undefined;
       if (prunePath) {
         const deployed = JSON.parse(readFileSync(resolve(prunePath), "utf8")) as readonly string[];
-        dead = pruneHashes([output.manifest], deployed);
+        const manifests = output.outputs
+          ? Object.values(output.outputs).flatMap((o) => (o ? [o.manifest] : []))
+          : [output.manifest];
+        dead = pruneHashes(manifests.length ? manifests : [output.manifest], deployed);
       }
       if (flags["json"] === true) {
         io.stdout(
@@ -2223,9 +2308,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const colsFlag = strFlag(flags, "columns");
       const columns = colsFlag ? colsFlag.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
       const auth = await authFromFlags(flags, io);
-      const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
       const inferredDb = tableArg?.includes(".") ? [tableArg.slice(0, tableArg.indexOf("."))] : undefined;
-      const databases = dbFlag ? dbFlag.split(",").map((s) => s.trim()).filter(Boolean) : (inferredDb ?? envDatabaseList());
+      const databases = dbListFromFlags(multiFlags) ?? inferredDb ?? envDatabaseList();
       const defaultDb = databases?.[0];
       const resolvedSnap = !fileFlag ? resolveCliSnapshot(flags, { allowAuto: !explicitUrl && flags["local"] !== true }) : undefined;
       const loadedSnap = resolvedSnap ? loadCliSnapshot(resolvedSnap) : undefined;
@@ -2331,8 +2415,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const connSnap = explicitOrEnvSnap ? loadCliSnapshot(explicitOrEnvSnap) : undefined;
       const factorySnap = connSnap ?? (autoSnap && (dryRun || !url) ? loadCliSnapshot(autoSnap) : undefined);
       const auth = await authFromFlags(flags, io);
-      const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
-      const databases = dbFlag ? dbFlag.split(",").map((s) => s.trim()).filter(Boolean) : envDatabaseList();
+      const databases = dbListFromFlags(multiFlags) ?? envDatabaseList();
       const nowClock = nowFlag ? { now: () => nowFlag } : {};
 
       const openConn = async () => {
@@ -2527,8 +2610,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const connSnap = explicitOrEnvSnap ? loadCliSnapshot(explicitOrEnvSnap) : undefined;
       const factorySnap = connSnap ?? (autoSnap && (mode === "pipeline" || mode === "ast" || mode === "syntax" || !url) ? loadCliSnapshot(autoSnap) : undefined);
       const auth = await authFromFlags(flags, io);
-      const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
-      const databases = dbFlag ? dbFlag.split(",").map((s) => s.trim()).filter(Boolean) : envDatabaseList();
+      const databases = dbListFromFlags(multiFlags) ?? envDatabaseList();
       const nowClock = nowFlag ? { now: () => nowFlag } : {};
 
       const openConn = async () => {

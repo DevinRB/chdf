@@ -14,7 +14,7 @@
       "example": "await using conn = await connect(\"http://localhost:8123\", { snapshot })"
     },
     "connectFromEnv": {
-      "summary": "Open a ClickHouse connection from `CHDF_URL`, `CHDF_USER`, `CHDF_PASSWORD`, `CHDF_KEY`, `CHDF_TOKEN`, and `CHDF_DATABASE` environment variables.",
+      "summary": "Open a ClickHouse connection from `CHDF_URL`, `CHDF_USER`, `CHDF_PASSWORD`, `CHDF_KEY`, `CHDF_TOKEN`, `CHDF_DATABASE` (comma-separated for multiple DBs), and `CHDF_SNAPSHOT` environment variables.",
       "example": "await using conn = await connectFromEnv()"
     },
     "lit": {
@@ -446,7 +446,7 @@
       "example": "await frame.head(10)"
     },
     "show": {
-      "summary": "Fetch up to `n` rows (default 10 on `Frame`, 20 on `LocalFrame`), print an aligned ASCII table to the console, and return the `Table`.",
+      "summary": "Fetch up to `n` rows (default 20), print an aligned ASCII table to the console, and return the `Table`.",
       "example": "await frame.show(10)"
     },
     "one": {
