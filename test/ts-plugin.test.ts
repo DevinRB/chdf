@@ -6,7 +6,7 @@
 // and CJS require() loading for tsserver.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -944,6 +944,61 @@ const qUnpiv = trades.unpivot({ columns: ["price", "bid"], nameAs: "side", value
   assert.ok(!uEntries.some((e) => e.name === "price"), "unpivot() must drop unpivoted source columns");
 });
 
+test("L8 [fixture]: (decision 0211, #619) ts-plugin and VSCode TextMate grammar cover quantiles, topK, windowFunnel, eqNullSafe/<=>, inRange, widen, two-sided .roll, and dt.parse options", () => {
+  const code = `
+import { expr, t, tableRef, where } from "./src/index.ts";
 
+const events = tableRef("analytics", "events", {
+  user_id: t.String,
+  ts: t.DateTime64(3, "UTC"),
+  price: t.Float64,
+  qty: t.Int64,
+  fee: t.Nullable(t.Float64),
+  ev: t.String,
+  raw_dt: t.String,
+});
 
+const okExpr = events.assign({
+  w: expr\`widen(qty)\`,
+  eq: expr\`eqNullSafe(fee, price) and fee <=> null\`,
+  r: expr\`mean(price).roll(1, 1, by: user_id, orderBy: ts)\`,
+  p: expr\`dt.parse(raw_dt, type: 'Date32', format: '%Y-%m-%d')\`,
+  s: expr\`shift(price, 1, 0, by: user_id, orderBy: ts)\`,
+});
+const okAgg = events.groupBy("user_id").agg({
+  qs: expr\`quantiles(price, [0.5, 0.95], approx: true)\`,
+  tk: expr\`topK(ev, 3, loadFactor: 5)\`,
+  wf: expr\`windowFunnel('1h', ts, ev = 'view', ev = 'buy', mode: 'strict_order')\`,
+});
+const okWhere = events.qualify(where\`inRange(ts, '2025-01-01T00:00:00Z', '2025-01-02T00:00:00Z') and windowFunnel('1h', ts, ev = 'view', ev = 'buy').over(user_id) >= 2\`);
+const badWhere = events.filter(where\`windowFunnel('1h', ts, ev = 'view', ev = 'buy') >= 2\`);
+`;
+  const { fileName, service } = createWrappedService(code);
+  const diags = service.getSemanticDiagnostics(fileName);
+  const whereRedDiags = diags.filter((d) => d.code === 98002);
+  assert.equal(whereRedDiags.length, 1, `expected only unwindowed windowFunnel in where to flag 98002, got ${whereRedDiags.map((d) => d.messageText).join("; ")}`);
+  assert.match(String(whereRedDiags[0]!.messageText), /windowFunnel/);
+  assert.equal(diags.filter((d) => d.code === 98001).length, 0, `unexpected syntax diagnostics: ${diags.filter((d) => d.code === 98001).map((d) => d.messageText).join("; ")}`);
+  assert.equal(diags.filter((d) => d.code === 98003).length, 0, `unexpected unknown-column diagnostics: ${diags.filter((d) => d.code === 98003).map((d) => d.messageText).join("; ")}`);
 
+  // Completions inside expr`` include new reductions and helpers
+  const exprCursor = code.indexOf("expr`widen(qty)`") + "expr`".length;
+  const compNames = new Set((service.getCompletionsAtPosition(fileName, exprCursor, undefined)?.entries ?? []).map((e) => e.name));
+  for (const want of ["quantiles", "topK", "windowFunnel", "eqNullSafe", "inRange", "widen", "lag", "lead"]) {
+    assert.ok(compNames.has(want), `expr formula completions missing ${want}`);
+  }
+
+  // VSCode TextMate grammar includes all #619 functions and <=> operator
+  const tm = JSON.parse(readFileSync(resolve(ROOT, "editors/vscode/syntaxes/chdf-formula.tmLanguage.json"), "utf8")) as {
+    repository: Record<string, { match?: string }>;
+  };
+  const bareRe = new RegExp(tm.repository["builtin-bare"]!.match!);
+  for (const call of ["widen(qty)", "eqNullSafe(a, b)", "inRange(ts, a, b)"]) {
+    assert.ok(bareRe.test(call), `builtin-bare missing match for ${call}`);
+  }
+  const aggRe = new RegExp(tm.repository["reduction-call"]!.match!);
+  for (const call of ["quantiles(x, [0.5])", "topK(ev, 3)", "windowFunnel('1h', ts, a)"]) {
+    assert.ok(aggRe.test(call), `reduction-call missing match for ${call}`);
+  }
+  assert.ok(new RegExp(tm.repository["operators"]!.match!).test("<=>"), "operators rule must match <=>");
+});

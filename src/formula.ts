@@ -44,6 +44,7 @@ import {
   serverCall,
   subqueryImpl,
   when,
+  windowFunnel,
   windowSpec,
   withKernelOrder,
   type FormulaScope,
@@ -67,22 +68,22 @@ export function within<T>(rows: readonly Names[], fn: () => T): T {
   }
 }
 
-/** The §5.3 reductions callable inside a formula, in the order of spec/expr.ebnf (decisions 0081, 0179). */
+/** The §5.3 reductions callable inside a formula, in the order of spec/expr.ebnf (decisions 0081, 0179, 0211). */
 export const REDUCTIONS: readonly string[] = Object.freeze([
-  "count", "sum", "sumOrNull", "mean", "min", "max", "nunique", "quantile", "median",
+  "count", "sum", "sumOrNull", "mean", "min", "max", "nunique", "quantile", "quantiles", "median",
   "std", "var", "cov", "corr", "wavg", "first", "last", "argMax", "argMin", "ewm",
   "rowNumber", "rank", "denseRank", "ntile", "percentRank", "cumeDist", "nthValue",
-  "groupArray", "groupUniqArray", "stringAgg", "any", "anyLast",
+  "groupArray", "groupUniqArray", "topK", "stringAgg", "any", "anyLast", "windowFunnel",
 ]);
 const REDUCTION_SET = new Set(REDUCTIONS);
 const RANKING_SET = new Set(["rowNumber", "rank", "denseRank", "percentRank", "cumeDist"]);
 
-/** Non-builtin formula helpers callable in `expr` / `where`, in the order of spec/expr.ebnf (decisions 0136, 0179, 0187, 0206). */
+/** Non-builtin formula helpers callable in `expr` / `where`, in the order of spec/expr.ebnf (decisions 0136, 0179, 0187, 0206, 0211). */
 export const FORMULA_HELPERS: readonly string[] = Object.freeze([
   "map.at", "map.keys", "dt.endOfMonth", "dt.endOfWeek", "endOfMonth",
   "now", "ago", "agoDate", "dictGet", "subquery", "if", "when",
-  "isNull", "notNull", "fillNull",
-  "abs", "floordiv", "divOrNull", "divOrZero",
+  "isNull", "notNull", "fillNull", "eqNullSafe", "inRange",
+  "abs", "widen", "floordiv", "divOrNull", "divOrZero",
   "isNaN", "nanToNull", "isFinite", "isInfinite", "finiteOrNull",
   "cast", "concat", "concatWs", "mapValues",
   "shift", "lag", "lead", "diff", "pctChange", "asc", "desc",
@@ -109,8 +110,8 @@ export type Formula =
   | { readonly kind: "call" | "op"; readonly name: string; readonly args: readonly Formula[]; readonly at: number };
 
 const WORDS = new Set(["and", "or", "not", "true", "false", "null"]);
-const OPS = ["??", "<=", ">=", "!=", "=", "<", ">", "+", "-", "*", "/", "%", "^", "(", ")", ",", ".", ":", "[", "]"];
-const COMPARE = new Set(["=", "!=", "<", "<=", ">", ">="]);
+const OPS = ["??", "<=>", "<=", ">=", "!=", "=", "<", ">", "+", "-", "*", "/", "%", "^", "(", ")", ",", ".", ":", "[", "]"];
+const COMPARE = new Set(["=", "!=", "<", "<=", ">", ">=", "<=>"]);
 const WHITE = /[ \t\n\r]/;
 const START = /[\p{L}_]/u;
 const PART = /[\p{L}0-9_]/u;
@@ -342,24 +343,27 @@ export function parseFormula(strings: readonly string[]): Formula {
     const { at } = list[k++]!;
     return op("^", at, base, nested(unary));
   };
+  const parseArgVal = (wrapDepth: boolean): Formula => {
+    if (is("[")) {
+      const listAt = list[k++]!.at;
+      const items = nested(() => {
+        const out: Formula[] = [];
+        if (!is("]")) for (out.push(disjunction()); is(","); k++, out.push(disjunction()));
+        return out;
+      });
+      if (!is("]")) wrong(`has unexpected ${peek().text} where ',' or ']' was expected`);
+      k++;
+      return { kind: "list", items, at: listAt };
+    }
+    return wrapDepth ? nested(disjunction) : disjunction();
+  };
   const parseArg = (): Formula => {
     if (peek().kind === "name" && peek(1).kind === "op" && peek(1).text === ":") {
       const keyTok = list[k++]!;
       k++;
-      if (is("[")) {
-        const listAt = list[k++]!.at;
-        const items = nested(() => {
-          const out: Formula[] = [];
-          if (!is("]")) for (out.push(disjunction()); is(","); k++, out.push(disjunction()));
-          return out;
-        });
-        if (!is("]")) wrong(`has unexpected ${peek().text} where ',' or ']' was expected`);
-        k++;
-        return { kind: "named", key: keyTok.text, value: { kind: "list", items, at: listAt }, at: keyTok.at };
-      }
-      return { kind: "named", key: keyTok.text, value: nested(disjunction), at: keyTok.at };
+      return { kind: "named", key: keyTok.text, value: parseArgVal(true), at: keyTok.at };
     }
-    return disjunction();
+    return parseArgVal(false);
   };
   const parseArgList = (): Formula[] => {
     const args = nested(() => {
@@ -457,9 +461,9 @@ export function parseFormula(strings: readonly string[]): Formula {
 /** A part of a formula while it is built: an expression, or a value as a method is given one, a number by its text. */
 type Part = Ex | { readonly value: unknown; readonly text?: string };
 type Methods = Record<string, (...args: unknown[]) => Ex>;
-const METHOD: Readonly<Record<string, string>> = { or: "or", and: "and", "=": "eq", "!=": "ne", "<": "lt", "<=": "le", ">": "gt", ">=": "ge", "+": "add", "-": "sub", "*": "mul", "/": "div", "%": "mod", "^": "pow" };
+const METHOD: Readonly<Record<string, string>> = { or: "or", and: "and", "=": "eq", "!=": "ne", "<": "lt", "<=": "le", ">": "gt", ">=": "ge", "<=>": "eqNullSafe", "+": "add", "-": "sub", "*": "mul", "/": "div", "%": "mod", "^": "pow" };
 /** A comparison with its sides exchanged. */
-const TURNED: Readonly<Record<string, string>> = { "=": "eq", "!=": "ne", "<": "gt", "<=": "ge", ">": "lt", ">=": "le" };
+const TURNED: Readonly<Record<string, string>> = { "=": "eq", "!=": "ne", "<": "gt", "<=": "ge", ">": "lt", ">=": "le", "<=>": "eqNullSafe", eqNullSafe: "eqNullSafe" };
 
 /** A number as a method is given one: its exact text beside a decimal (S23), a bigint past 2^53, else a number. */
 function number(text: string, decimal: boolean): unknown {
@@ -641,6 +645,7 @@ const REDUCTION_NAMED_OPTS: Readonly<Record<string, readonly string[]>> = {
   sum: ["minCount"],
   nunique: ["approx"],
   quantile: ["approx"],
+  quantiles: ["approx", "levels"],
   median: ["approx"],
   std: ["ddof"],
   var: ["ddof"],
@@ -655,6 +660,8 @@ const REDUCTION_NAMED_OPTS: Readonly<Record<string, readonly string[]>> = {
   percentRank: ["orderBy"],
   cumeDist: ["orderBy"],
   nthValue: ["orderBy"],
+  topK: ["loadFactor"],
+  windowFunnel: ["window", "on", "conditions", "mode"],
 };
 
 /** Evaluate a parsed formula tree against `scope` (a frame's columns, JOINED, or undefined). */
@@ -675,24 +682,45 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
     return peer.grain === "agg" ? new Ex(out.node, "agg", out.rt, false) : out;
   };
   const buildBinaryMethod = (method: string, a: Part, b: Part, opLabel: string, isCompare = false): Ex => {
+    const nullSafe = method === "eqNullSafe";
     if (a instanceof Ex) {
-      if (isNullPart(b) && !isCompare) {
-        const rhs = method === "pow" ? nullLit(t.Float64.rt, "lit") : typedNullFor(a);
-        return (a as unknown as Methods)[method]!(rhs);
+      if (isNullPart(b)) {
+        if (nullSafe) return a.eqNullSafe(null);
+        if (!isCompare) {
+          const rhs = method === "pow" ? nullLit(t.Float64.rt, "lit") : typedNullFor(a);
+          return (a as unknown as Methods)[method]!(rhs);
+        }
+      }
+      if (!(b instanceof Ex) && b.value instanceof Placeholder && !isCompare) {
+        return fail("E-PARAM", `Parameter ${JSON.stringify(b.value.name)} requires an explicit type outside comparisons: param(name, type).`, {
+          suggestion: "Write param(name, type).",
+        });
       }
       return (a as unknown as Methods)[method]!(b instanceof Ex ? b : valueOf(b, method === "pow" ? undefined : a));
     }
     if (b instanceof Ex) {
-      if (a.value instanceof Placeholder && isCompare && TURNED[opLabel]) return (b as unknown as Methods)[TURNED[opLabel]!]!(a.value);
+      if (a.value instanceof Placeholder) {
+        if (isCompare && TURNED[opLabel]) return (b as unknown as Methods)[TURNED[opLabel]!]!(a.value);
+        return fail("E-PARAM", `Parameter ${JSON.stringify(a.value.name)} requires an explicit type outside comparisons: param(name, type).`, {
+          suggestion: "Write param(name, type).",
+        });
+      }
       if (isNullPart(a)) {
+        if (nullSafe) return b.eqNullSafe(null);
         if (isCompare && TURNED[opLabel]) return (b as unknown as Methods)[TURNED[opLabel]!]!(null);
         return (typedNullFor(b) as unknown as Methods)[method]!(b);
       }
       const left = new Ex(lit(valueOf(a, b), b.rt), b.grain, nullable(b.rt, false), false);
       return (left as unknown as Methods)[method]!(b);
     }
-    if (isCompare && (isNullPart(a) || isNullPart(b))) {
+    if (nullSafe && isNullPart(a) && isNullPart(b)) {
+      return fail("E-TYPE", "NULL in eqNullSafe requires an explicit type (S23). Write lit(null, type).");
+    }
+    if (isCompare && !nullSafe && (isNullPart(a) || isNullPart(b))) {
       return fail("E-TYPE", "NULL is tested with isNull(), never compared.");
+    }
+    if (nullSafe && (isNullPart(a) || isNullPart(b))) {
+      return alone(isNullPart(a) ? b : a, what).eqNullSafe(null);
     }
     return (alone(a, what) as unknown as Methods)[method]!(alone(b, what));
   };
@@ -717,14 +745,163 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
     return [orderArg(p, label, scope)];
   };
 
-  /** Delegate a §5.3 reduction call inside a formula directly to its fluent builder (decisions 0081, 0179, 0187). */
+  /** Delegate a §5.3 reduction call inside a formula directly to its fluent builder (decisions 0081, 0179, 0187, 0211). */
   const buildReduction = (name: string, rawArgs: readonly Formula[]): Ex => {
     const { pos, named } = splitArgs(rawArgs, `${name}()`, REDUCTION_NAMED_OPTS[name] ?? []);
+    if (name === "quantiles") {
+      if (pos.length < 1) return fail("E-TYPE", "quantiles takes an expression and one or more levels in a formula: quantiles(x, 0.5, 0.95) or quantiles(x, [0.5, 0.95]) (spec §5.4).");
+      if (pos[0]!.kind === "list") return fail("E-TYPE", "The first argument of quantiles must be an expression, not a list.");
+      const target = alone(build(pos[0]!), "The first argument of quantiles");
+      const readLevels = (items: readonly Formula[]): unknown[] =>
+        items.map((item) => {
+          if (item.kind === "list") fail("E-TYPE", "Quantile levels must be numbers from 0 to 1, not nested lists (spec §5.4).");
+          const p = build(item);
+          if (p instanceof Ex) fail("E-TYPE", "Quantile levels must be numbers from 0 to 1, not expressions (spec §5.4).");
+          return valueOf(p);
+        });
+      let levels: unknown;
+      const levelsNode = named.get("levels");
+      if (levelsNode) {
+        if (pos.length > 1) fail("E-TYPE", "quantiles() received both positional levels and named levels.");
+        if (levelsNode.kind === "list") {
+          levels = readLevels(levelsNode.items);
+        } else {
+          const p = build(levelsNode);
+          if (p instanceof Ex) fail("E-TYPE", "Quantile levels must be numbers from 0 to 1, not expressions (spec §5.4).");
+          const raw = valueOf(p);
+          levels = Array.isArray(raw) ? raw : [raw];
+        }
+      } else if (pos.length < 2) {
+        return fail("E-TYPE", "quantiles takes an expression and one or more levels in a formula: quantiles(x, 0.5, 0.95) or quantiles(x, [0.5, 0.95]) (spec §5.4).");
+      } else if (pos.length === 2 && pos[1]!.kind === "list") {
+        levels = readLevels(pos[1]!.items);
+      } else if (pos.length === 2) {
+        const p1 = build(pos[1]!);
+        if (p1 instanceof Ex) fail("E-TYPE", "Quantile levels must be numbers from 0 to 1, not expressions (spec §5.4).");
+        const raw = valueOf(p1);
+        levels = Array.isArray(raw) ? raw : [raw];
+      } else {
+        levels = readLevels(pos.slice(1));
+      }
+      const appNode = named.get("approx");
+      if (!appNode) return target.quantiles(levels);
+      const appPart = evalScalarNamed(appNode, "approx", "quantiles()");
+      if (appPart instanceof Ex) return fail("E-TYPE", "quantiles() approx must be a boolean, not an expression.");
+      return target.quantiles(levels, { approx: valueOf(appPart) });
+    }
+    if (name === "windowFunnel") {
+      if (pos.length === 1 && named.size === 0 && pos[0]!.kind !== "list") {
+        const p0 = build(pos[0]!);
+        if (isPlainOptions(p0)) return windowFunnel(resolveOptionsObject(p0.value, scope));
+      }
+      const evalOn = (node: Formula): unknown => {
+        if (node.kind === "list") fail("E-TYPE", "windowFunnel() timestamp argument cannot be a list.");
+        const p = build(node);
+        return p instanceof Ex ? p : valueOf(p);
+      };
+      const evalCond = (node: Formula, idx: number): Ex => {
+        if (node.kind === "list") fail("E-TYPE", `windowFunnel() condition #${idx + 1} cannot be a list.`);
+        return alone(build(node), `windowFunnel() condition #${idx + 1}`);
+      };
+      const evalCondList = (node: Formula): unknown[] => {
+        if (node.kind === "list") return node.items.map((item, i) => evalCond(item, i));
+        const p = build(node);
+        if (!(p instanceof Ex) && p.text === undefined && Array.isArray(p.value)) {
+          return resolveDeferredOptionValue(p.value, scope) as unknown[];
+        }
+        return [alone(p, "windowFunnel() condition #1")];
+      };
+      let modeVal: unknown;
+      if (named.has("mode")) {
+        const mPart = evalScalarNamed(named.get("mode")!, "mode", "windowFunnel()");
+        if (mPart instanceof Ex) fail("E-TYPE", "windowFunnel() mode must be a string literal, not an expression.");
+        modeVal = valueOf(mPart);
+      }
+      let winVal: unknown;
+      let restPos: readonly Formula[];
+      if (named.has("window")) {
+        const wPart = evalScalarNamed(named.get("window")!, "window", "windowFunnel()");
+        if (wPart instanceof Ex) fail("E-TYPE", "windowFunnel() window must be a duration string or non-negative integer, not an expression.");
+        winVal = valueOf(wPart);
+        restPos = pos;
+      } else {
+        if (pos.length < 1 || pos[0]!.kind === "list") {
+          return fail("E-TYPE", "windowFunnel() requires a window duration or integer and at least one boolean condition: windowFunnel('1h', [ts,] cond1, ...).");
+        }
+        const wPart = build(pos[0]!);
+        if (wPart instanceof Ex) fail("E-TYPE", "windowFunnel() window must be a duration string or non-negative integer, not an expression.");
+        winVal = valueOf(wPart);
+        restPos = pos.slice(1);
+      }
+      let onVal: unknown;
+      let conds: unknown[];
+      if (named.has("conditions")) {
+        if (named.has("on")) {
+          if (restPos.length > 0) fail("E-TYPE", "windowFunnel() received unexpected positional arguments alongside named on and conditions.");
+          onVal = evalOn(named.get("on")!);
+        } else if (restPos.length === 1) {
+          onVal = evalOn(restPos[0]!);
+        } else if (restPos.length > 1) {
+          fail("E-TYPE", "windowFunnel() accepts at most one positional timestamp before named conditions.");
+        }
+        conds = evalCondList(named.get("conditions")!);
+      } else if (named.has("on")) {
+        onVal = evalOn(named.get("on")!);
+        if (restPos.length === 1 && restPos[0]!.kind === "list") {
+          conds = restPos[0]!.items.map((item, i) => evalCond(item, i));
+        } else {
+          conds = restPos.map((item, i) => evalCond(item, i));
+        }
+      } else if (restPos.length === 0) {
+        return fail("E-TYPE", "windowFunnel() requires at least 1 boolean step condition.");
+      } else if (restPos.length === 1) {
+        conds = restPos[0]!.kind === "list"
+          ? restPos[0]!.items.map((item, i) => evalCond(item, i))
+          : [evalCond(restPos[0]!, 0)];
+      } else {
+        if (restPos[0]!.kind === "list") fail("E-TYPE", "windowFunnel() received extra arguments after a conditions list.");
+        const firstArg = alone(build(restPos[0]!), "The second argument of windowFunnel");
+        if (restPos.length === 2 && restPos[1]!.kind === "list") {
+          onVal = firstArg;
+          conds = restPos[1]!.items.map((item, i) => evalCond(item, i));
+        } else if (firstArg.rt.kind === "bool") {
+          conds = [firstArg, ...restPos.slice(1).map((item, i) => evalCond(item, i + 1))];
+        } else if (firstArg.rt.kind === "time" || firstArg.rt.kind === "date" || firstArg.rt.kind === "int" || firstArg.rt.kind === "any") {
+          onVal = firstArg;
+          conds = restPos.slice(1).map((item, i) => evalCond(item, i));
+        } else {
+          return fail("E-TYPE", `windowFunnel() second argument must be a timestamp (Date/DateTime/integer) or boolean condition, not ${firstArg.rt.text || firstArg.rt.kind}.`);
+        }
+      }
+      return windowFunnel({
+        window: winVal,
+        ...(onVal !== undefined ? { on: onVal } : {}),
+        conditions: conds,
+        ...(modeVal !== undefined ? { mode: modeVal } : {}),
+      });
+    }
     const args = pos.map(build);
     if (name === "count") {
       if (args.length === 0) return count();
       if (args.length === 1) return alone(args[0]!, "The argument of count").count();
       return fail("E-TYPE", "count takes at most one argument in a formula (spec §5.4).");
+    }
+    if (name === "topK") {
+      const lfNode = named.get("loadFactor");
+      if (lfNode && args.length > 2) fail("E-TYPE", "topK() received both positional and named loadFactor.");
+      if (args.length < 2 || args.length > 3) return fail("E-TYPE", "topK takes an expression, k, and optional loadFactor in a formula: topK(x, 5[, loadFactor: 3]) (spec §5.4).");
+      const target = alone(args[0]!, "The first argument of topK");
+      if (args[1] instanceof Ex) return fail("E-TYPE", "topK() k must be a positive integer, not an expression (spec §5.4).");
+      const k = valueOf(args[1]!);
+      if (lfNode) {
+        const lfPart = evalScalarNamed(lfNode, "loadFactor", "topK()");
+        if (lfPart instanceof Ex) return fail("E-TYPE", "topK() loadFactor must be a positive integer, not an expression (spec §5.4).");
+        return target.topK(k, { loadFactor: valueOf(lfPart) });
+      }
+      if (args.length === 2) return target.topK(k);
+      if (isPlainOptions(args[2]!)) return target.topK(k, resolveOptionsObject(args[2]!.value, scope));
+      if (args[2] instanceof Ex) return fail("E-TYPE", "topK() loadFactor must be a positive integer, not an expression (spec §5.4).");
+      return target.topK(k, { loadFactor: valueOf(args[2]!) });
     }
     if (RANKING_SET.has(name)) {
       const orderNode = named.get("orderBy");
@@ -941,7 +1118,7 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
     // .roll(...)
     const { pos, named } = splitArgs(rawArgs, ".roll()", ["window", "on", "closed", "rows", "preceding", "following", "orderBy", "by", "minPeriods", "support"]);
     if (pos.length === 0 && named.size === 0) {
-      return fail("E-TYPE", "roll() requires a row count or time window: .roll(3, ts), .roll('7d', ts), .roll(rows: 3, orderBy: ts), .roll(${windowSpec}), or .roll(${{ rows: 3, orderBy: 'ts' }}).");
+      return fail("E-TYPE", "roll() requires a row count or time window: .roll(3, ts), .roll('7d', ts), .roll(2, 2, ts), .roll('1h', '30m', ts), .roll(rows: 3, orderBy: ts), .roll(${windowSpec}), or .roll(${{ rows: 3, orderBy: 'ts' }}).");
     }
     if (pos.length === 1 && named.size === 0) {
       const p0 = build(pos[0]!);
@@ -950,7 +1127,7 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
       if (p0 instanceof Ex) return fail("E-TYPE", "roll() first argument must be a row count (number), duration string ('7d'), WindowSpec, or options object, not an expression.");
       const v0 = valueOf(p0);
       if (typeof v0 === "number") return target.roll({ rows: v0 });
-      if (typeof v0 === "string") return target.roll({ window: v0 });
+      if (typeof v0 === "string" || Array.isArray(v0)) return target.roll({ window: v0 });
       return fail("E-TYPE", `roll() first argument must be a row count (number) or duration string ('7d'), got ${typeof v0}.`);
     }
     const namedOpts: Record<string, unknown> = {};
@@ -975,6 +1152,11 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
       }
       return base;
     };
+    const isRollBoundPart = (p: Part): p is { readonly value: unknown; readonly text?: string } => {
+      if (p instanceof Ex || isWindowSpecPart(p) || isPlainOptions(p)) return false;
+      const v = valueOf(p);
+      return typeof v === "number" || typeof v === "string" || Array.isArray(v);
+    };
     const opts: Record<string, unknown> = {};
     if (pos.length > 0) {
       const p0 = build(pos[0]!);
@@ -982,36 +1164,79 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
         if (pos.length > 1) fail("E-TYPE", ".roll() cannot mix an interpolated WindowSpec with extra positional arguments.");
         return target.roll(mergeWindowSpecOpts(p0.value, namedOpts));
       }
+      if (isPlainOptions(p0)) {
+        fail("E-TYPE", ".roll() cannot mix an interpolated options object with additional positional or named arguments.");
+      }
       if (p0 instanceof Ex) return fail("E-TYPE", "roll() first argument must be a row count (number) or duration string ('7d'), not an expression.");
       const v0 = valueOf(p0);
+      const hasNamedBounds = named.has("rows") || named.has("window") || named.has("preceding") || named.has("following");
       if (typeof v0 === "number") {
-        if (named.has("rows") || named.has("window")) fail("E-TYPE", ".roll() received both positional row count and named rows/window.");
-        if (pos.length === 2) {
+        if (hasNamedBounds) fail("E-TYPE", ".roll() received both positional window bounds and named rows/window/preceding/following.");
+        if (pos.length >= 2) {
           const p1 = build(pos[1]!);
-          if (isWindowSpecPart(p1)) {
-            if (isRollingSpec(p1.value)) fail("E-TYPE", ".roll() cannot combine a positional row count with a rolling WindowSpec.");
-            return target.roll(mergeWindowSpecOpts(p1.value, { rows: v0, ...namedOpts }));
+          if (isRollBoundPart(p1)) {
+            const v1 = valueOf(p1);
+            if (pos.length === 3) {
+              const p2 = build(pos[2]!);
+              if (isWindowSpecPart(p2)) {
+                if (isRollingSpec(p2.value)) fail("E-TYPE", ".roll() cannot combine positional (preceding, following) bounds with a rolling WindowSpec.");
+                return target.roll(mergeWindowSpecOpts(p2.value, { preceding: v0, following: v1, ...namedOpts }));
+              }
+              if (named.has("orderBy")) fail("E-TYPE", ".roll() received both positional order keys and named orderBy.");
+              opts["orderBy"] = [orderArg(p2, "Order key 1 of .roll", scope)];
+            } else if (pos.length > 3) {
+              if (named.has("orderBy")) fail("E-TYPE", ".roll() received both positional order keys and named orderBy.");
+              opts["orderBy"] = pos.slice(2).map((n, i) => orderArg(build(n), `Order key ${i + 1} of .roll`, scope));
+            }
+            opts["preceding"] = v0;
+            opts["following"] = v1;
+          } else if (pos.length === 2) {
+            if (isWindowSpecPart(p1)) {
+              if (isRollingSpec(p1.value)) fail("E-TYPE", ".roll() cannot combine a positional row count with a rolling WindowSpec.");
+              return target.roll(mergeWindowSpecOpts(p1.value, { rows: v0, ...namedOpts }));
+            }
+            if (named.has("orderBy")) fail("E-TYPE", ".roll() received both positional order keys and named orderBy.");
+            opts["orderBy"] = [orderArg(p1, "Order key 1 of .roll", scope)];
+            opts["rows"] = v0;
+          } else {
+            if (named.has("orderBy")) fail("E-TYPE", ".roll() received both positional order keys and named orderBy.");
+            opts["orderBy"] = [orderArg(p1, "Order key 1 of .roll", scope), ...pos.slice(2).map((n, i) => orderArg(build(n), `Order key ${i + 2} of .roll`, scope))];
+            opts["rows"] = v0;
           }
-          if (named.has("orderBy")) fail("E-TYPE", ".roll() received both positional order keys and named orderBy.");
-          opts["orderBy"] = [orderArg(p1, "Order key 1 of .roll", scope)];
-        } else if (pos.length > 2) {
-          if (named.has("orderBy")) fail("E-TYPE", ".roll() received both positional order keys and named orderBy.");
-          opts["orderBy"] = pos.slice(1).map((n, i) => orderArg(build(n), `Order key ${i + 1} of .roll`, scope));
+        } else {
+          opts["rows"] = v0;
         }
-        opts["rows"] = v0;
-      } else if (typeof v0 === "string") {
-        if (named.has("window") || named.has("rows")) fail("E-TYPE", ".roll() received both positional window duration and named window/rows.");
-        if (pos.length > 2) fail("E-TYPE", "Time-based .roll(window, on) accepts at most one positional time column after the window duration.");
-        if (pos.length === 2) {
+      } else if (typeof v0 === "string" || Array.isArray(v0)) {
+        if (hasNamedBounds) fail("E-TYPE", ".roll() received both positional window bounds and named window/rows/preceding/following.");
+        if (pos.length >= 2) {
           const p1 = build(pos[1]!);
-          if (isWindowSpecPart(p1)) {
-            if (isRollingSpec(p1.value)) fail("E-TYPE", ".roll() cannot combine a positional window duration with a rolling WindowSpec.");
-            return target.roll(mergeWindowSpecOpts(p1.value, { window: v0, ...namedOpts }));
+          if (isRollBoundPart(p1)) {
+            const v1 = valueOf(p1);
+            if (pos.length > 3) fail("E-TYPE", "Time-based .roll(preceding, following, on) accepts at most one positional time column after the window durations.");
+            if (pos.length === 3) {
+              const p2 = build(pos[2]!);
+              if (isWindowSpecPart(p2)) {
+                if (isRollingSpec(p2.value)) fail("E-TYPE", ".roll() cannot combine positional (preceding, following) durations with a rolling WindowSpec.");
+                return target.roll(mergeWindowSpecOpts(p2.value, { preceding: v0, following: v1, ...namedOpts }));
+              }
+              if (named.has("on")) fail("E-TYPE", ".roll() received both positional time column and named on.");
+              opts["on"] = alone(p2, "The time column of .roll");
+            }
+            opts["preceding"] = v0;
+            opts["following"] = v1;
+          } else {
+            if (pos.length > 2) fail("E-TYPE", "Time-based .roll(window, on) accepts at most one positional time column after the window duration.");
+            if (isWindowSpecPart(p1)) {
+              if (isRollingSpec(p1.value)) fail("E-TYPE", ".roll() cannot combine a positional window duration with a rolling WindowSpec.");
+              return target.roll(mergeWindowSpecOpts(p1.value, { window: v0, ...namedOpts }));
+            }
+            if (named.has("on")) fail("E-TYPE", ".roll() received both positional time column and named on.");
+            opts["on"] = alone(p1, "The time column of .roll");
+            opts["window"] = v0;
           }
-          if (named.has("on")) fail("E-TYPE", ".roll() received both positional time column and named on.");
-          opts["on"] = alone(p1, "The time column of .roll");
+        } else {
+          opts["window"] = v0;
         }
-        opts["window"] = v0;
       } else {
         return fail("E-TYPE", `roll() first argument must be a row count (number) or duration string ('7d'), got ${typeof v0}.`);
       }
@@ -1042,17 +1267,23 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
           if (pos.length < 1) return fail("E-TYPE", `${node.name}() requires an expression argument: ${node.name}(x[, n][, by: ..., orderBy: ...]).`);
           const targetEx = alone(build(pos[0]!), `The first argument of ${node.name}`);
           const target = targetEx as unknown as Methods;
-          const evalDefault = (): unknown => {
-            const dPart = evalScalarNamed(named.get("default")!, "default", `${node.name}()`);
-            return dPart instanceof Ex ? dPart : isNullPart(dPart) ? null : valueOf(dPart, targetEx);
+          const coerceDefault = (dPart: Part): unknown => (dPart instanceof Ex ? dPart : isNullPart(dPart) ? null : valueOf(dPart, targetEx));
+          const evalDefault = (): unknown => coerceDefault(evalScalarNamed(named.get("default")!, "default", `${node.name}()`));
+          const checkPartitionSpec = (resolved: WindowSpecImpl): void => {
+            if (isRollingSpec(resolved) || resolved.on !== undefined || resolved.closed !== undefined || resolved.minPeriods !== undefined) {
+              fail("E-TYPE", `${node.name}() cannot use a rolling window spec ({ rows } / { window } / { preceding } / { following } / { minPeriods }); pass a partition/order window without rolling bounds.`);
+            }
           };
-          const unpackSpecArg = (spec: WindowSpecImpl): unknown => {
+          const unpackSpecArg = (spec: WindowSpecImpl, extraDefault?: { readonly value: unknown }): unknown => {
             const resolved = resolveWindowSpec(spec, scope);
+            if (extraDefault) {
+              if (named.size > 0) fail("E-TYPE", `${node.name}() cannot mix an interpolated WindowSpec with named arguments.`);
+              checkPartitionSpec(resolved);
+              return { ...resolved, default: extraDefault.value };
+            }
             if (named.size === 0) return resolved;
             if (allowDefault && named.size === 1 && named.has("default")) {
-              if (isRollingSpec(resolved) || resolved.on !== undefined || resolved.closed !== undefined || resolved.minPeriods !== undefined) {
-                fail("E-TYPE", `${node.name}() cannot use a rolling window spec ({ rows } / { window } / { preceding } / { following } / { minPeriods }); pass a partition/order window without rolling bounds.`);
-              }
+              checkPartitionSpec(resolved);
               return { ...resolved, default: evalDefault() };
             }
             return fail("E-TYPE", `${node.name}() cannot mix an interpolated WindowSpec with named arguments.`);
@@ -1060,6 +1291,7 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
           let n: unknown = 1;
           let opts: unknown;
           let fromSpecOrObj = false;
+          let posDefault: { readonly value: unknown } | undefined;
           if (pos.length === 2) {
             const p1 = build(pos[1]!);
             if (isWindowSpecPart(p1)) {
@@ -1085,17 +1317,44 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
               if (named.size > 0) fail("E-TYPE", `${node.name}() cannot mix an interpolated options object with named arguments.`);
               opts = resolveOptionsObject(p2.value, scope);
               fromSpecOrObj = true;
+            } else if (allowDefault) {
+              if (named.has("default")) fail("E-TYPE", `${node.name}() received both positional and named default.`);
+              posDefault = { value: coerceDefault(p2) };
             } else {
               fail("E-TYPE", `${node.name}() expects named options (by:, orderBy:), an interpolated WindowSpec, or an options object after the offset: ${node.name}(x, 1, by: sym, orderBy: ts).`);
             }
+          } else if (pos.length === 4 && allowDefault) {
+            const p1 = build(pos[1]!);
+            if (p1 instanceof Ex) fail("E-TYPE", `${node.name}() offset must be an integer, not an expression.`);
+            n = valueOf(p1);
+            const p2 = build(pos[2]!);
+            if (isWindowSpecPart(p2) || isPlainOptions(p2)) {
+              fail("E-TYPE", `${node.name}() expects the default value before the WindowSpec or options object: ${node.name}(x, 1, defaultVal, \${windowSpec}).`);
+            }
+            if (named.has("default")) fail("E-TYPE", `${node.name}() received both positional and named default.`);
+            const defVal = coerceDefault(p2);
+            const p3 = build(pos[3]!);
+            if (isWindowSpecPart(p3)) {
+              opts = unpackSpecArg(p3.value, { value: defVal });
+              fromSpecOrObj = true;
+            } else if (isPlainOptions(p3)) {
+              if (named.size > 0) fail("E-TYPE", `${node.name}() cannot mix an interpolated options object with named arguments.`);
+              const resolvedObj = resolveOptionsObject(p3.value, scope);
+              if ("default" in resolvedObj) fail("E-TYPE", `${node.name}() received both positional default and default in options object.`);
+              opts = { ...resolvedObj, default: defVal };
+              fromSpecOrObj = true;
+            } else {
+              fail("E-TYPE", `${node.name}() expects an interpolated WindowSpec or options object as its 4th argument.`);
+            }
           } else if (pos.length > 3) {
-            return fail("E-TYPE", `${node.name}() takes at most (expr[, n][, options]) plus named by:/orderBy: arguments.`);
+            return fail("E-TYPE", `${node.name}() takes at most (expr[, n][, default][, options]) plus named by:/orderBy: arguments.`);
           }
-          if (!fromSpecOrObj && named.size > 0) {
+          if (!fromSpecOrObj && (named.size > 0 || posDefault !== undefined)) {
             const builtOpts: { by?: unknown; orderBy?: unknown; default?: unknown } = {};
             if (named.has("by")) builtOpts.by = evalKeyList(named.get("by")!, `Partition key of ${node.name}`);
             if (named.has("orderBy")) builtOpts.orderBy = evalOrderList(named.get("orderBy")!, `Order key of ${node.name}`);
             if (named.has("default")) builtOpts.default = evalDefault();
+            else if (posDefault !== undefined) builtOpts.default = posDefault.value;
             opts = builtOpts;
           }
           return opts === undefined ? target[node.name]!(n) : target[node.name]!(n, opts);
@@ -1123,6 +1382,56 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
           }
           const make = node.name === "asc" ? ascSpec : descSpec;
           return { value: Object.keys(opts).length ? make(target, opts) : make(target) };
+        }
+        if (node.name === "dt.parse") {
+          const { pos, named } = splitArgs(node.args, "dt.parse()", ["type", "tz", "format"]);
+          if (pos.length < 1 || pos.length > 3) {
+            return fail("E-TYPE", "dt.parse() takes a string expression and optional options: dt.parse(s[, tz][, format]) or dt.parse(s, type: ..., tz: ..., format: ...) (spec §5.4).");
+          }
+          const recv = alone(build(pos[0]!), "The receiver of dt.parse");
+          const opts: { type?: TypeSpecImpl; tz?: unknown; format?: unknown } = {};
+          if (pos.length === 2) {
+            const p1 = build(pos[1]!);
+            if (isPlainOptions(p1)) {
+              if (named.size > 0) fail("E-TYPE", "dt.parse() cannot mix an interpolated options object with named arguments.");
+              const raw = resolveOptionsObject(p1.value, scope);
+              if ("type" in raw && typeof raw["type"] === "string") {
+                raw["type"] = resolveFormulaType({ value: raw["type"] }, "dt.parse");
+              }
+              return (recv.dt as unknown as Methods)["parse"]!(raw);
+            }
+            if (!(p1 instanceof Ex) && p1.text === undefined && p1.value !== null && typeof p1.value === "object" && "rt" in (p1.value as object)) {
+              if (named.has("type")) fail("E-TYPE", "dt.parse() received both positional and named type.");
+              opts.type = p1.value as TypeSpecImpl;
+            } else {
+              if (named.has("tz")) fail("E-TYPE", "dt.parse() received both positional and named tz.");
+              if (p1 instanceof Ex) fail("E-TYPE", "dt.parse() tz must be a string literal, not an expression.");
+              opts.tz = valueOf(p1);
+            }
+          } else if (pos.length === 3) {
+            if (named.has("tz")) fail("E-TYPE", "dt.parse() received both positional and named tz.");
+            if (named.has("format")) fail("E-TYPE", "dt.parse() received both positional and named format.");
+            const p1 = build(pos[1]!);
+            const p2 = build(pos[2]!);
+            if (p1 instanceof Ex) fail("E-TYPE", "dt.parse() tz must be a string literal, not an expression.");
+            if (p2 instanceof Ex) fail("E-TYPE", "dt.parse() format must be a string literal, not an expression.");
+            opts.tz = valueOf(p1);
+            opts.format = valueOf(p2);
+          }
+          if (named.has("type")) {
+            opts.type = resolveFormulaType(evalScalarNamed(named.get("type")!, "type", "dt.parse()"), "dt.parse");
+          }
+          if (named.has("tz")) {
+            const p = evalScalarNamed(named.get("tz")!, "tz", "dt.parse()");
+            if (p instanceof Ex) fail("E-TYPE", "dt.parse() tz must be a string literal, not an expression.");
+            opts.tz = valueOf(p);
+          }
+          if (named.has("format")) {
+            const p = evalScalarNamed(named.get("format")!, "format", "dt.parse()");
+            if (p instanceof Ex) fail("E-TYPE", "dt.parse() format must be a string literal, not an expression.");
+            opts.format = valueOf(p);
+          }
+          return Object.keys(opts).length ? (recv.dt as unknown as Methods)["parse"]!(opts) : (recv.dt as unknown as Methods)["parse"]!();
         }
         // Reject named args on all other functions cleanly before evaluating positional args.
         const { pos } = splitArgs(node.args, `${node.name}()`);
@@ -1154,9 +1463,20 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
           const tzArg = valueOf(args[1]!);
           return (recv as unknown as Methods)[method]!(typeof tzArg === "string" ? { tz: tzArg } : tzArg);
         }
-        if (node.name === "abs" || node.name === "isNaN" || node.name === "nanToNull" || node.name === "isFinite" || node.name === "isInfinite" || node.name === "finiteOrNull") {
+        if (node.name === "abs" || node.name === "widen" || node.name === "isNaN" || node.name === "nanToNull" || node.name === "isFinite" || node.name === "isInfinite" || node.name === "finiteOrNull") {
           if (args.length !== 1) return fail("E-TYPE", `${node.name}() takes one expression in a formula (spec §5.4).`);
           return (alone(args[0]!, `The argument of ${node.name}`) as unknown as Methods)[node.name]!();
+        }
+        if (node.name === "eqNullSafe") {
+          if (args.length !== 2) return fail("E-TYPE", "eqNullSafe() takes two arguments in a formula: eqNullSafe(a, b) (spec §5.4).");
+          return buildBinaryMethod("eqNullSafe", args[0]!, args[1]!, "eqNullSafe", true);
+        }
+        if (node.name === "inRange") {
+          if (args.length !== 3) return fail("E-TYPE", "inRange() takes a date/time expression and two bounds in a formula: inRange(ts, from, to) (spec §5.4).");
+          const target = alone(args[0]!, "The first argument of inRange");
+          const from = args[1] instanceof Ex ? args[1] : isNullPart(args[1]!) ? null : valueOf(args[1]!, target);
+          const to = args[2] instanceof Ex ? args[2] : isNullPart(args[2]!) ? null : valueOf(args[2]!, target);
+          return target.inRange(from, to);
         }
         if (node.name === "floordiv" || node.name === "divOrNull" || node.name === "divOrZero") {
           if (args.length !== 2) return fail("E-TYPE", `${node.name}() takes two numeric arguments in a formula: ${node.name}(a, b) (spec §5.4).`);
@@ -1290,7 +1610,15 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
         }
         if (node.name === "coalesce" || node.name === "greatest" || node.name === "least") {
           const firstEx = args.find((a): a is Ex => a instanceof Ex);
-          if (!firstEx) return fail("E-TYPE", `${node.name}() requires at least one column or expression argument.`);
+          if (!firstEx) {
+            const ph = args.find((a): a is { readonly value: Placeholder } => !(a instanceof Ex) && a.value instanceof Placeholder);
+            if (ph) {
+              return fail("E-PARAM", `Parameter ${JSON.stringify(ph.value.name)} in ${node.name}() requires an explicit type when no column or expression argument is present: param(name, type).`, {
+                suggestion: "Write param(name, type).",
+              });
+            }
+            return fail("E-TYPE", `${node.name}() requires at least one column or expression argument.`);
+          }
           const mapped = args.map((arg) => (arg instanceof Ex ? arg : isNullPart(arg) ? null : valueOf(arg, firstEx)));
           return multiBuiltin(node.name, mapped);
         }
@@ -1336,14 +1664,6 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
           if (given.length === 1 && typeof given[0] === "string") return on[space!]![method!]!({ dir: given[0] });
           return on[space!]![method!]!(...given);
         }
-        if (name === "dt.parse") {
-          const [tzArg, formatArg] = given;
-          const opts = {
-            ...(tzArg !== undefined ? { tz: tzArg } : {}),
-            ...(formatArg !== undefined ? { format: formatArg } : {}),
-          };
-          return Object.keys(opts).length ? (on[space!]![method!]!(opts)) : (on[space!]![method!]!());
-        }
         // A built-in's zone is its last argument, where it takes one: dt.floor(ts, '1h', 'UTC'), dt.year(ts, 'UTC'), dt.format(ts, fmt, 'UTC'), dt.diff(a, b, 'mo', 'UTC'), addMonths(ts, 1, 'UTC').
         const before =
           name === "dt.diff"
@@ -1379,7 +1699,15 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
         if (node.name === "??") {
           const parts = node.args.map(build);
           const firstEx = parts.find((a): a is Ex => a instanceof Ex);
-          if (!firstEx) return fail("E-TYPE", "?? (coalesce) requires at least one column or expression operand.");
+          if (!firstEx) {
+            const ph = parts.find((a): a is { readonly value: Placeholder } => !(a instanceof Ex) && a.value instanceof Placeholder);
+            if (ph) {
+              return fail("E-PARAM", `Parameter ${JSON.stringify(ph.value.name)} in ?? (coalesce) requires an explicit type when no column or expression operand is present: param(name, type).`, {
+                suggestion: "Write param(name, type).",
+              });
+            }
+            return fail("E-TYPE", "?? (coalesce) requires at least one column or expression operand.");
+          }
           const mapped = parts.map((arg) => (arg instanceof Ex ? arg : isNullPart(arg) ? null : valueOf(arg, firstEx)));
           return multiBuiltin("coalesce", mapped);
         }
@@ -1420,6 +1748,16 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
   return out;
 }
 
+/** True when a standalone formula probe fails only because columns are untyped or frame roles are unbound yet (decision 0211). */
+function isDeferrableUnboundError(error: unknown): boolean {
+  if (!(error instanceof ChdfError)) return false;
+  if (error.code === "E-ROLE" || error.code === "E-ORDER") return true;
+  if (error.code === "E-TYPE") {
+    return /type unknown|unknown type|requires a known|needs a known|on a dynamic column|has no eventTime role|requires orderBy|requires a time column|requires a timestamp expression/.test(error.message);
+  }
+  return false;
+}
+
 function buildFormula(strings: unknown, values: readonly unknown[], predicate: boolean, tag: "expr" | "where"): Ex {
   if (!Array.isArray(strings) || !strings.every((s) => typeof s === "string")) {
     return fail("E-TYPE", `${tag} is a tagged template: ${tag === "where" ? "where`price > 100`" : "expr`price * qty`"}.`, {
@@ -1440,7 +1778,7 @@ function buildFormula(strings: unknown, values: readonly unknown[], predicate: b
     const ex = evalFormula(tree, whole, frozenValues, undefined, predicate);
     return attachDeferred(ex, (s) => (s === undefined ? ex : evalFormula(tree, whole, frozenValues, s, predicate)));
   } catch (error) {
-    if (error instanceof ChdfError && error.code === "E-TYPE" && /type unknown/.test(error.message)) {
+    if (isDeferrableUnboundError(error)) {
       const grain: Grain = hasReduction(tree, frozenValues) ? "agg" : "row";
       return defer((s) => evalFormula(tree, whole, frozenValues, s, predicate), grain, predicate ? BOOL : ANY);
     }

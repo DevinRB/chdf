@@ -1576,4 +1576,38 @@ export const questions: readonly Question[] = [
         .expect(law.causal({ allowLookahead: ["wf_total_s", "next_s"] }));
     },
   },
+  {
+    id: "formula-wave-parity",
+    asks: "For completed CI runs in the 2026 range, what are each workflow's exact duration quantiles, top conclusions, widened total runtime, peak 3-run centered rolling averages, edge-defaulted lags, and null-safe conclusion match counts?",
+    // Exercises #619 (decision 0211): quantiles, topK, eqNullSafe/<=>, inRange, widen, two-sided .roll(preceding, following),
+    // positional default on lag/lead, dt.parse(type:, format:), and standalone role-deferred formulas.
+    frame: () => {
+      const wWorkflow = window({ by: "workflow", orderBy: ["created_at", "id"] });
+      const enriched = completedRuns()
+        .filter(where`inRange(created_at, '2026-01-01T00:00:00Z', '2027-01-01T00:00:00Z')`)
+        .assign({
+          centered_s: expr`round(mean(duration_s).roll(1, 1, ${wWorkflow}), 2)`,
+          prev_s: expr`lag(duration_s, 1, 0, ${wWorkflow})`,
+          same_conclusion: expr`conclusion <=> lag(conclusion, 1, ${wWorkflow})`,
+          run_day_str: expr`dt.format(created_at, '%Y-%m-%d', 'UTC')`,
+        })
+        .assign({
+          parsed_day: expr`dt.parse(run_day_str, type: 'Date32', format: '%Y-%m-%d')`,
+        });
+      return enriched
+        .groupBy("workflow")
+        .agg({
+          qs_s: expr`quantiles(duration_s, [0.5, 0.9])`,
+          top_conclusions: expr`topK(conclusion, 2)`,
+          total_wide_s: expr`sum(widen(duration_s))`,
+          max_centered_s: expr`max(centered_s)`,
+          max_prev_s: expr`max(prev_s)`,
+          same_concl_n: expr`count().where(same_conclusion)`,
+          last_day: expr`last(parsed_day, created_at, id)`,
+        })
+        .expect(law.causal({ allowLookahead: ["max_centered_s"] }))
+        .sortBy("workflow");
+    },
+  },
 ];
+
