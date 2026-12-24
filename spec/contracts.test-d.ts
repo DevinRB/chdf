@@ -4785,5 +4785,100 @@ when(d203Tbl.c.flag, [], []);
 
 export { d203Agg, d203Ternary, d203When };
 
+// ---------------------------------------------------------------------------
+// Decision 0209 (#613): JoinRightSide explicit right keys, Array filter shorthand,
+// pivot Date values, tableRef({ roles }).final()/insertInto(), schemaless inRange
+// ---------------------------------------------------------------------------
+
+const d209Left = tableRef("d209.orders", {
+  order_id: t.UInt32,
+  user_id: t.UInt32,
+  ts: t.DateTime64(3, "UTC"),
+  d: t.Date,
+  tags: t.Array(t.String),
+}, { roles: { eventTime: "ts" } });
+const d209Right = tableRef("d209.users", {
+  id: t.UInt32,
+  name: t.String,
+  r_ts: t.DateTime64(3, "UTC"),
+  seq: t.UInt64,
+});
+
+// 1. tableRef({ roles }).final() & insertInto(tableRef({ roles }))
+const d209Final = d209Left.final();
+assert<Equal<typeof d209Final, typeof d209Left>>();
+const d209Ins = d209Left.insertInto(d209Left);
+assert<Equal<typeof d209Ins, CompiledQuery>>();
+
+// 2. pivot() with Date values on Date column and aggregate-grain dictGet()
+const d209Piv = d209Left.pivot({ by: "user_id", on: "d", values: [new Date("2025-01-01T00:00:00Z")] });
+assert<Equal<typeof d209Piv.c.user_id, Expr<TInt<32, false>, false>>>();
+const d209DictPiv = d209Left.pivot({
+  by: "user_id",
+  on: "d",
+  values: ["2025-01-01"],
+  agg: (r) => dictGet<TStr>("d209.labels", "name", r.order_id.argMax(r.ts), { default: "none" }),
+});
+assert<Equal<typeof d209DictPiv.c["2025-01-01"], Expr<TStr, boolean>>>();
+
+// 3. Mapped-key & same-named join({ select }) keeping explicitly selected right keys
+const d209Inner = d209Left.join(d209Right, { on: { user_id: "id" }, select: ["id", "name"] });
+type D209Inner = typeof d209Inner extends Frame<infer S> ? S : never;
+assert<Equal<D209Inner["id"], ColType<TInt<32, false>, false>>>();
+assert<Equal<D209Inner["name"], ColType<TStr, false>>>();
+
+const d209LeftJ = d209Left.leftJoin(d209Right, { on: { user_id: "id" }, select: ["id", "name"] });
+type D209LeftJ = typeof d209LeftJ extends Frame<infer S> ? S : never;
+assert<Equal<D209LeftJ["id"], ColType<TInt<32, false>, true>>>();
+assert<Equal<D209LeftJ["name"], ColType<TStr, true>>>();
+
+const d209SingleSel = d209Left.leftJoin(d209Right, { on: { user_id: "id" }, select: "id" });
+type D209SingleSel = typeof d209SingleSel extends Frame<infer S> ? S : never;
+assert<Equal<D209SingleSel["id"], ColType<TInt<32, false>, true>>>();
+
+const d209Full = d209Left.fullJoin(d209Right, { on: { user_id: "id" }, select: { id: "id", user_name: "name" } });
+type D209Full = typeof d209Full extends Frame<infer S> ? S : never;
+assert<Equal<D209Full["id"], ColType<TInt<32, false>, true>>>();
+assert<Equal<D209Full["user_name"], ColType<TStr, true>>>();
+
+const d209SameLeft = tableRef("d209.l", { id: t.UInt32, x: t.Int32 });
+const d209SameJoin = d209SameLeft.leftJoin(d209Right, { on: "id", select: ["id", "name"] });
+type D209SameJoin = typeof d209SameJoin extends Frame<infer S> ? S : never;
+assert<Equal<D209SameJoin["id"], ColType<TInt<32, false>, false>>>();
+assert<Equal<D209SameJoin["id_right"], ColType<TInt<32, false>, true>>>();
+assert<Equal<D209SameJoin["name"], ColType<TStr, true>>>();
+
+const d209SameCustom = d209SameLeft.join(d209Right, { on: "id", suffix: "_r", select: ["id", "name"] });
+type D209SameCustom = typeof d209SameCustom extends Frame<infer S> ? S : never;
+assert<Equal<D209SameCustom["id_r"], ColType<TInt<32, false>, false>>>();
+
+const d209Asof = d209Left.asofJoin(d209Right, { on: { user_id: "id" }, time: ["ts", "r_ts"], tieBreak: "seq", select: ["id", "name"] });
+type D209Asof = typeof d209Asof extends Frame<infer S> ? S : never;
+assert<Equal<D209Asof["id"], ColType<TInt<32, false>, true>>>();
+
+// LocalFrame parity for mapped-key select keeping right key
+const d209LocLeft = toLocal(null as unknown as Table<{ readonly user_id: ColType<TInt<32, false>, false>; readonly tags: ColType<TArray<TStr, false>, false> }>);
+const d209LocRight = toLocal(null as unknown as Table<{ readonly id: ColType<TInt<32, false>, false>; readonly name: ColType<TStr, false> }>);
+const d209LocJoin = d209LocLeft.leftJoin(d209LocRight, { on: { user_id: "id" }, select: ["id", "name"] });
+type D209LocJoin = typeof d209LocJoin extends LocalFrame<infer S> ? S : never;
+assert<Equal<D209LocJoin["id"], ColType<TInt<32, false>, true>>>();
+assert<Equal<D209LocJoin["name"], ColType<TStr, true>>>();
+
+// 4. FilterRecord on Array(String) column (single array equality and list-of-arrays isIn)
+const d209ArrEq = d209Left.filter({ tags: ["a", "b"] });
+const d209ArrIn = d209Left.filter({ tags: [["a", "b"], ["c"]] });
+const d209LocArrEq = d209LocLeft.filter({ tags: ["a", "b"] });
+const d209LocArrIn = d209LocLeft.filter({ tags: [["a", "b"], ["c"]] });
+
+// 5. Schemaless inRange with calendar dates
+const d209Dyn = tableRef("d209.dyn");
+const d209DynRange = d209Dyn.filter(d209Dyn.col("d").inRange("2025-01-01", "2025-02-01"));
+
+export {
+  d209Final, d209Ins, d209Piv, d209DictPiv, d209Inner, d209LeftJ, d209SingleSel, d209Full,
+  d209SameJoin, d209SameCustom, d209Asof, d209LocJoin,
+  d209ArrEq, d209ArrIn, d209LocArrEq, d209LocArrIn, d209DynRange,
+};
+
 
 

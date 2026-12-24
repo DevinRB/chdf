@@ -1,0 +1,25 @@
+-- blocked-package-date-pivot: For blocked package-only issues (matched via array filter and mapped-key join retaining right issue numbers), how many blockers does each have alongside CI runs pivoted by UTC Date objects?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, needs)
+--     .join(scan(chdf, issues).filter(labels.eq(['kind:package']:Array(LowCardinality(String)))).select(number: number, title: title).assign(__jsel_number: number).rename(number: issue), on: ['issue'], how: 'left')
+--     .select(issue: issue, blocker_issue: blocker_issue, blocker_key: blocker_key, external_open: external_open, number: __jsel_number, title: title)
+--     .filter(number.isNull().not())
+--     .groupBy(number: number, title: title).agg(blockers: count())
+--     .join(scan(chdf, runs).filter(status.eq('completed':String)).assign(run_day: created_at.cast(Date32)).groupBy(workflow: workflow).agg(`2026-11-21`: count().where(run_day.eq(20778:Date32)), `2026-11-22`: count().where(run_day.eq(20779:Date32)), total: count()).filter(workflow.eq('ci':String)).drop(workflow), on: [], how: 'cross')
+--     .sortBy(number.asc())
+-- plan f531748d34e076d1b8a51325a68e2cf6
+SELECT _chdf_7.`_chdf_l0` AS `number`, _chdf_7.`_chdf_l1` AS `title`, _chdf_7.`_chdf_l2` AS `blockers`, _chdf_8.`_chdf_r0` AS `2026-11-21`, _chdf_8.`_chdf_r1` AS `2026-11-22`, _chdf_8.`_chdf_r2` AS `total` FROM (SELECT _chdf_6.`_chdf_a0` AS `_chdf_l0`, _chdf_6.`_chdf_a1` AS `_chdf_l1`, _chdf_6.`_chdf_a2` AS `_chdf_l2` FROM (SELECT if(_chdf_3.`_chdf_seen` = 1, _chdf_3.`_chdf_r2`, NULL) AS `_chdf_a0`, if(_chdf_3.`_chdf_seen` = 1, _chdf_3.`_chdf_r1`, NULL) AS `_chdf_a1`, count() AS `_chdf_a2` FROM (SELECT _chdf_0.`issue` AS `_chdf_l0` FROM `chdf`.`needs` AS _chdf_0) AS _chdf_2 ALL LEFT JOIN (SELECT _chdf_1.`number` AS `_chdf_r0`, _chdf_1.`title` AS `_chdf_r1`, _chdf_1.`number` AS `_chdf_r2`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`issues` AS _chdf_1 WHERE (_chdf_1.`labels` = {_chdf_p0:Array(LowCardinality(String))})) AS _chdf_3 ON (_chdf_2.`_chdf_l0` = _chdf_3.`_chdf_r0`) WHERE (NOT (if(_chdf_3.`_chdf_seen` = 1, _chdf_3.`_chdf_r2`, NULL) IS NULL)) GROUP BY if(_chdf_3.`_chdf_seen` = 1, _chdf_3.`_chdf_r2`, NULL), if(_chdf_3.`_chdf_seen` = 1, _chdf_3.`_chdf_r1`, NULL)) AS _chdf_6) AS _chdf_7 CROSS JOIN (SELECT countIf((toDate32(_chdf_5.`created_at`) = {_chdf_p2:Date32})) AS `_chdf_r0`, countIf((toDate32(_chdf_5.`created_at`) = {_chdf_p3:Date32})) AS `_chdf_r1`, count() AS `_chdf_r2` FROM `chdf`.`runs` AS _chdf_5 WHERE (_chdf_5.`status` = {_chdf_p1:String}) GROUP BY _chdf_5.`workflow` HAVING (_chdf_5.`workflow` = {_chdf_p4:String})) AS _chdf_8 ORDER BY _chdf_7.`_chdf_l0` ASC NULLS LAST
+-- _chdf_p0 Array(LowCardinality(String)) = ["kind:package"]
+-- _chdf_p1 String = "completed"
+-- _chdf_p2 Date32 = "20778"
+-- _chdf_p3 Date32 = "20779"
+-- _chdf_p4 String = "ci"
+-- on the fixture:
+--   number	title	blockers	2026-11-21	2026-11-22	total
+--   2	B3: Conformance harness	1	2	2	6
+--   6	A1: Canonical values	1	2	2	6
+--   7	A2: Plan nodes and loadPlan	2	2	2	6
+--   8	A6: Pass 1, bind and type	1	2	2	6
+--   21	A7: Pass 2, lower	2	2	2	6

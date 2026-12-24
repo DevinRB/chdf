@@ -1763,4 +1763,42 @@ test("S23, S8, L8 [fixture]: (decision 0203, #611) typed param/ago/agoDate/now/c
   assert.equal(errorCode(() => when(orders.c.flag, orders.c.dec, orders.c.price as never)), "E-TYPE");
 });
 
+test("S15, S27 [fixture]: (#613) schemaless col.inRange() infers Date32 for ISO calendar dates and rejects invalid or mixed bounds", () => {
+  const errorCode = (fn: () => unknown): string => {
+    try {
+      fn();
+    } catch (error) {
+      assert.ok(error instanceof ChdfError, `expected ChdfError, got ${String(error)}`);
+      return error.code;
+    }
+    assert.fail("expected ChdfError");
+  };
+  const dyn = tableRef("db.events");
+
+  // ISO calendar date bounds infer Date32 (matching dt.diff()), covering both Date (1970..2149) and Date32 (1900..2299) ranges
+  const dateRange = dyn.filter(dyn.col("d").inRange("2025-01-01", "2025-02-01")).sql();
+  assert.match(dateRange.sql, /Date32/);
+  assert.deepEqual(dateRange.params.map((p) => p.type), ["Date32", "Date32"]);
+  assert.deepEqual(dateRange.params.map((p) => p.value), ["20089", "20120"]);
+
+  const wideRange = dyn.filter(dyn.col("d").inRange("1950-01-01", "1960-01-01")).sql();
+  assert.deepEqual(wideRange.params.map((p) => p.type), ["Date32", "Date32"]);
+  assert.deepEqual(wideRange.params.map((p) => p.value), ["-7305", "-3653"]);
+
+  // Mixing agoDate() (Date32) with an ISO calendar date string succeeds
+  const relDate = dyn.filter(dyn.col("d").inRange(agoDate("7d"), "2025-02-01")).sql({ now: "2025-01-15T00:00:00Z" });
+  assert.match(relDate.sql, /Date32/);
+
+  // Zoned timestamps and Date objects still infer DateTime64(9, 'UTC')
+  const tsRange = dyn.filter(dyn.col("ts").inRange("2025-01-01T00:00:00Z", new Date("2025-02-01T00:00:00Z"))).sql();
+  assert.match(tsRange.sql, /DateTime64\(9, 'UTC'\)/);
+
+  // Invalid calendar dates, naive timestamps, and mixed date + timestamp bounds fail with E-TYPE
+  assert.equal(errorCode(() => dyn.col("d").inRange("2025-02-30", "2025-03-01")), "E-TYPE");
+  assert.equal(errorCode(() => dyn.col("d").inRange("1899-12-31", "1900-01-02")), "E-TYPE");
+  assert.equal(errorCode(() => dyn.col("ts").inRange("2025-01-01T00:00:00", "2025-02-01T00:00:00Z")), "E-TYPE");
+  assert.equal(errorCode(() => dyn.col("d").inRange("2025-01-01", "2025-02-01T00:00:00Z")), "E-TYPE");
+  assert.equal(errorCode(() => dyn.col("d").inRange("2025-01-01", ago("1h"))), "E-TYPE");
+});
+
 

@@ -234,7 +234,9 @@ export function attachDeferred(ex: Ex, bind: (scope: FormulaScope) => Ex): Ex {
 export function resolveDeferred<T>(value: T, scope: FormulaScope): T {
   if (!(value instanceof Ex)) return value;
   const bind = DEFERRED.get(value);
-  return (bind ? bind(scope) : value) as unknown as T;
+  if (!bind) return value;
+  const resolved = bind(scope);
+  return (resolved === value ? new Ex(value.node, value.grain, value.rt, false) : resolved) as unknown as T;
 }
 
 const mergedGrain = (self: Ex, ...others: readonly unknown[]): Grain =>
@@ -845,9 +847,18 @@ export class Ex {
       return defer((s) => resolveDeferred(this, s).inRange(resolveDeferred(from, s), resolveDeferred(to, s)), this.grain, BOOL);
     }
     if (this.rt.kind !== "time" && this.rt.kind !== "date" && this.rt.kind !== "any") fail("E-TYPE", `inRange() requires a date or time column, not ${this.rt.text}.`);
-    const bound = (v: unknown): unknown =>
-      this.rt.kind === "any" && (typeof v === "string" || v instanceof Date) ? new Ex(lit(v, INSTANT), "row", INSTANT) : v;
-    return this.ge(bound(from)).and(this.lt(bound(to)));
+    const bound = (v: unknown): unknown => {
+      if (this.rt.kind !== "any" || (typeof v !== "string" && !(v instanceof Date))) return v;
+      const targetRt = typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v) ? t.Date32.rt : INSTANT;
+      return new Ex(lit(v, targetRt), "row", targetRt);
+    };
+    const lo = bound(from);
+    const hi = bound(to);
+    if (this.rt.kind === "any" && lo instanceof Ex && hi instanceof Ex && lo.rt.kind !== "any" && hi.rt.kind !== "any" && !comparable(lo.rt, hi.rt)) {
+      const fix = castOneSide(lo.rt, hi.rt);
+      fail("E-TYPE", `${name(lo.rt)} is not comparable with ${name(hi.rt)}${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
+    }
+    return this.ge(lo).and(this.lt(hi));
   }
 
   /** The `or` of `eq` over the list: the empty list holds nothing, NULL included, and a zero in it is both zeros (S27). A single-column frame emits a semi-subquery over its non-NULL values (decision 0177). */

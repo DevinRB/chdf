@@ -3024,6 +3024,144 @@ test("L1, L2, L10, L11 [fixture]: (decision 0193, #580) builders validate center
   assert.equal(code(() => tbl.groupBy("tags").withCube()), "E-TYPE");
 });
 
+test("L8, L10, L11, S8, S9, S15 [fixture]: (#613) tableRef({ roles }).final()/insertInto(), insertInto(sample) refusal, pivot Date & dictGet, mapped join select right keys, and arrayCol filter map", () => {
+  const bytes = (frame: AnyFrame): string => canonicalize(frame.toIR());
+  const code = (fn: () => unknown): string => {
+    try {
+      fn();
+    } catch (error) {
+      assert.ok(error instanceof ChdfError, `expected ChdfError, got ${String(error)}`);
+      return error.code;
+    }
+    assert.fail("expected ChdfError");
+  };
+
+  // 1. tableRef(..., { roles }).final() and insertInto(tableRef(..., { roles })) unwrap annotate; insertInto(sample) fails
+  const baseSpec = {
+    id: t.UInt32,
+    ts: t.DateTime64(3, "UTC"),
+    v: t.Int32,
+  };
+  const plain = tableRef("probe.t613", baseSpec);
+  const roled = tableRef("probe.t613", baseSpec, { roles: { eventTime: "ts", knownAt: { column: "ts" } } });
+
+  assert.equal(bytes(roled.final()), bytes(plain.final().withRoles({ eventTime: "ts", knownAt: { column: "ts" } })));
+  assert.equal(bytes(roled.final()), bytes(roled.final().final()));
+  assert.deepEqual(roled.final().roles(), plain.final().withRoles({ eventTime: "ts", knownAt: { column: "ts" } }).roles());
+  assert.equal(roled.final().roles().roles.knownAt?.collapsed, true);
+  assert.equal(bytes(roled.final().sample(0.25)), bytes(roled.sample(0.25).final()));
+  assert.equal(bytes(roled.final().sample(0.25)), bytes(plain.final().sample(0.25).withRoles({ eventTime: "ts", knownAt: { column: "ts" } })));
+  // Multi-annotate unwrap and post-verb refusal
+  assert.equal(
+    bytes(roled.withRoles({ entityKeys: ["id"] }).final()),
+    bytes(plain.final().withRoles({ eventTime: "ts", knownAt: { column: "ts" } }).withRoles({ entityKeys: ["id"] })),
+  );
+  assert.equal(code(() => roled.filter((r) => r.v.gt(0)).withRoles({ entityKeys: ["id"] }).final()), "E-TYPE");
+  // View wrapped with withRoles still rejects .final()
+  const viewCat = chdf.catalog(snapshotOf([{ ...snapshot.tables[0]!, engine: "View", isView: true, viewKind: "view" }]));
+  assert.equal(code(() => (viewCat.db as any).probe.listed.withRoles({ entityKeys: ["n"] }).final()), "E-TYPE");
+  // insertInto accepts tableRef(..., { roles }) and rejects sample() / final()
+  assert.equal(plain.insertInto(roled).sql, plain.insertInto(plain).sql);
+  assert.equal(code(() => plain.insertInto(plain.sample(0.5))), "E-TYPE");
+  assert.equal(code(() => plain.insertInto(roled.sample(0.5))), "E-TYPE");
+  assert.equal(code(() => plain.insertInto(roled.final())), "E-TYPE");
+
+  // 2. pivot() Date literal handling & restrictAgg() walking dictGet
+  const pTbl = tableRef("probe.piv613", {
+    grp: t.String,
+    d: t.Date,
+    d32: t.Date32,
+    ts: t.DateTime("UTC"),
+    ts64: t.DateTime64(3, "UTC"),
+    v: t.Int32,
+    key: t.UInt32,
+    fb: t.String,
+  });
+  const d1 = new Date("2025-01-01T00:00:00Z");
+  const d2 = new Date("2025-01-02T00:00:00Z");
+  assert.equal(
+    bytes(pTbl.pivot({ by: "grp", on: "d", values: [d1, d2], agg: (r) => r.v.sum() })),
+    bytes(pTbl.pivot({ by: "grp", on: "d", values: ["2025-01-01", "2025-01-02"], agg: (r) => r.v.sum() })),
+  );
+  assert.equal(
+    bytes(pTbl.pivot({ by: "grp", on: "d32", values: [new Date("1950-06-15T00:00:00Z"), d1], agg: (r) => r.v.sum() })),
+    bytes(pTbl.pivot({ by: "grp", on: "d32", values: ["1950-06-15", "2025-01-01"], agg: (r) => r.v.sum() })),
+  );
+  // Pre-1970 UTC midnight Date fails range check on Date (1970..2149)
+  assert.equal(code(() => pTbl.pivot({ by: "grp", on: "d", values: [new Date("1950-06-15T00:00:00Z")] })), "E-TYPE");
+  // Non-midnight UTC Date fails S15 on Date / Date32; invalid Date fails with E-TYPE (not RangeError)
+  assert.equal(code(() => pTbl.pivot({ by: "grp", on: "d", values: [new Date("2025-01-01T12:30:00Z")] })), "E-TYPE");
+  assert.equal(code(() => pTbl.pivot({ by: "grp", on: "d32", values: [new Date("2025-01-01T00:00:00.500Z")] })), "E-TYPE");
+  assert.equal(code(() => pTbl.pivot({ by: "grp", on: "d", values: [new Date(NaN)] })), "E-TYPE");
+  assert.equal(code(() => pTbl.pivot({ by: "grp", on: "ts", values: [new Date(NaN)] })), "E-TYPE");
+  // DateTime / DateTime64 pivot with Date values still succeeds
+  const dtPiv = pTbl.pivot({ by: "grp", on: "ts", values: [new Date("2025-01-01T12:30:00Z")], agg: (r) => r.v.sum() });
+  assert.deepEqual(schema(dtPiv), ["grp: String", "2025-01-01T12:30:00.000Z: Int64"]);
+
+  // restrictAgg() walks dictGet keys AND default!
+  const dictPiv = pTbl.pivot({
+    by: "grp",
+    on: "d",
+    values: ["2025-01-01", "2025-01-02"],
+    agg: (r) => chdf.dictGet("probe.labels", "name", r.key.argMax(r.ts), { default: r.fb.any() }).as(t.String),
+  });
+  const dictPivRoot = dictPiv.toIR().root as { kind: string; measures: readonly (readonly [string, any])[] };
+  assert.equal(dictPivRoot.kind, "aggregate");
+  for (const [, exprNode] of dictPivRoot.measures) {
+    assert.equal(exprNode.kind, "as");
+    assert.equal(exprNode.arg.kind, "dictGet");
+    assert.equal(exprNode.arg.keys[0].kind, "agg");
+    assert.notEqual(exprNode.arg.keys[0].where, null, "dictGet key agg must be restricted by pivot predicate");
+    assert.equal(exprNode.arg.default.kind, "agg");
+    assert.notEqual(exprNode.arg.default.where, null, "dictGet default agg must be restricted by pivot predicate");
+  }
+
+  // 3. Mapped-key & same-named join({ select }) keeping explicitly selected right keys
+  const orders = tableRef("probe.ord613", { order_id: t.UInt32, user_id: t.UInt32, ts: t.DateTime64(3, "UTC") });
+  const users = tableRef("probe.usr613", { id: t.UInt32, name: t.String, r_ts: t.DateTime64(3, "UTC"), seq: t.UInt64 });
+
+  const jMappedInner = orders.join(users, { on: { user_id: "id" }, select: ["id", "name"] });
+  assert.deepEqual(schema(jMappedInner), ["order_id: UInt32", "user_id: UInt32", "ts: DateTime64(3, 'UTC')", "id: UInt32", "name: String"]);
+  const jMappedLeft = orders.leftJoin(users, { on: { user_id: "id" }, select: ["id", "name"] });
+  assert.deepEqual(schema(jMappedLeft), ["order_id: UInt32", "user_id: UInt32", "ts: DateTime64(3, 'UTC')", "id: Nullable(UInt32)", "name: Nullable(String)"]);
+  const jMappedSingle = orders.leftJoin(users, { on: { user_id: "id" }, select: "id" });
+  assert.deepEqual(schema(jMappedSingle), ["order_id: UInt32", "user_id: UInt32", "ts: DateTime64(3, 'UTC')", "id: Nullable(UInt32)"]);
+  const jMappedFull = orders.fullJoin(users, { on: { user_id: "id" }, select: { id: "id", uname: "name" } });
+  assert.deepEqual(schema(jMappedFull), ["order_id: Nullable(UInt32)", "user_id: UInt32", "ts: Nullable(DateTime64(3, 'UTC'))", "id: Nullable(UInt32)", "uname: Nullable(String)"]);
+  // Same-named key in select follows suffix / E-DUPCOL rules
+  const leftId = tableRef("probe.lid613", { id: t.UInt32, x: t.Int32 });
+  const jSame = leftId.leftJoin(users, { on: "id", select: ["id", "name"] });
+  assert.deepEqual(schema(jSame), ["id: UInt32", "x: Int32", "id_right: Nullable(UInt32)", "name: Nullable(String)"]);
+  const jSameSuf = leftId.join(users, { on: "id", suffix: "_r", select: ["id", "name"] });
+  assert.deepEqual(schema(jSameSuf), ["id: UInt32", "x: Int32", "id_r: UInt32", "name: String"]);
+  const leftCollide = tableRef("probe.lcol613", { id: t.UInt32, id_right: t.UInt32 });
+  assert.equal(code(() => leftCollide.join(users, { on: "id", select: ["id", "name"] })), "E-DUPCOL");
+  // Mapped-key where left also happens to have a non-key column with right key's name
+  const leftHasId = tableRef("probe.lhasid613", { user_id: t.UInt32, id: t.UInt32 });
+  const jMappedCollide = leftHasId.leftJoin(users, { on: { user_id: "id" }, select: ["id", "name"] });
+  assert.deepEqual(schema(jMappedCollide), ["user_id: UInt32", "id: UInt32", "id_right: Nullable(UInt32)", "name: Nullable(String)"]);
+  // asofJoin mapped key in select
+  const jAsof = orders.asofJoin(users, { on: { user_id: "id" }, time: ["ts", "r_ts"], tieBreak: "seq", select: ["id", "name"] });
+  assert.deepEqual(schema(jAsof), ["order_id: UInt32", "user_id: UInt32", "ts: DateTime64(3, 'UTC')", "id: Nullable(UInt32)", "name: Nullable(String)"]);
+  // Schemaless left renames internal __jsel_id back to "id" without leaking internal names
+  const dynRoot = tableRef("probe.dyn613").leftJoin(users, { on: { user_id: "id" }, select: ["id", "name"] }).toIR().root as { kind: string; pairs?: readonly (readonly [string, string])[] };
+  assert.equal(dynRoot.kind, "rename");
+  assert.deepEqual(dynRoot.pairs, [["__jsel_id", "id"]]);
+
+  // 4. filter({ arrayCol: [...] }) equality vs list-of-arrays isIn
+  const arrTbl = tableRef("probe.arr613", {
+    id: t.UInt32,
+    tags: t.Array(t.String),
+    ntags: t.Array(t.Nullable(t.String)),
+  });
+  assert.equal(bytes(arrTbl.filter({ tags: ["a", "b"] })), bytes(arrTbl.filter((r) => r.tags.eq(["a", "b"]))));
+  assert.equal(bytes(arrTbl.filter({ tags: [] })), bytes(arrTbl.filter((r) => r.tags.eq([]))));
+  assert.equal(bytes(arrTbl.filter({ tags: [["a", "b"], ["c"]] })), bytes(arrTbl.filter((r) => r.tags.isIn([["a", "b"], ["c"]]))));
+  assert.equal(bytes(arrTbl.filter({ ntags: ["a", null] })), bytes(arrTbl.filter((r) => r.ntags.eq(["a", null]))));
+  assert.equal(code(() => arrTbl.filter({ tags: [1, 2] as never })), "E-TYPE");
+  assert.equal(code(() => arrTbl.filter({ tags: "a" as never })), "E-TYPE");
+});
+
 
 
 
