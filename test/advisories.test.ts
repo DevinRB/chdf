@@ -7,6 +7,7 @@ import { inspect } from "node:util";
 import {
   canonicalize,
   catalog,
+  connect,
   count,
   law,
   lit,
@@ -16,10 +17,12 @@ import {
   subquery,
   t,
   tableRef,
+  when,
   type AdvisoryCode,
   type Plan,
 } from "../src/index.ts";
 import { syncMockConnection } from "../src/connect.ts";
+import { defaultCapabilities } from "../src/probe.ts";
 import { seal } from "../src/seal.ts";
 import { panamaAdjust } from "../src/packs/futures.ts";
 import { snapshotOf, table } from "./snapshots.ts";
@@ -964,4 +967,342 @@ test("decision 0191 (#577) [fixture]: advise().text formats clean human-readable
   assert.equal(inspect(wrapped), wrapped.text);
 });
 
+test("L13, L15 [fixture]: advise() detects A-EWM-LARGE and A-EXACT-LARGE in wrapped window expressions across select, assign, qualify, filter, sortBy, and agg (#624)", () => {
+  const bigTbl = {
+    ...table("mkt", "ticks_624", [
+      ["sym", "LowCardinality(String)"],
+      ["ts", "DateTime64(3, 'UTC')"],
+      ["px", "Float64"],
+    ]),
+    rows: "250000",
+  };
+  const smallTbl = { ...bigTbl, table: "small_ticks_624", rows: "5000" };
+  const cat = catalog(snapshotOf([bigTbl, smallTbl])) as unknown as {
+    table(db: string, tbl: string): Row;
+    frame(p: Plan): FrameLike;
+  };
+  const big = cat.table("mkt", "ticks_624").expect(law.unique("sym", "ts"), { assume: true }).expect(law.unique("ts"), { assume: true });
+  const small = cat.table("mkt", "small_ticks_624").expect(law.unique("sym", "ts"), { assume: true }).expect(law.unique("ts"), { assume: true });
 
+  const exactCodes = (f: FrameLike) => codesOf(f).filter((c) => c === "A-EXACT-LARGE");
+  const ewmCodes = (f: FrameLike) => codesOf(f).filter((c) => c === "A-EWM-LARGE");
+
+  // Wrapped A-EXACT-LARGE in assign/select, qualify, filter, sortBy, and agg.
+  for (const [label, q] of [
+    ["assign wrapped sub quantile", big.assign((r: Row) => ({ diff: r.px.sub(r.px.quantile(0.95).over()) }))],
+    ["select wrapped when quantile", big.select((r: Row) => ({ v: when([[r.px.gt(0), r.px.quantile(0.95).over({ by: r.sym })]], 0) }))],
+    ["assign wrapped nunique", big.assign((r: Row) => ({ n: r.sym.nunique().over().add(1) }))],
+    ["qualify wrapped quantile", big.qualify((r: Row) => r.px.gt(r.px.quantile(0.95).over({ by: r.sym })))],
+    ["filter wrapped quantile", big.filter((r: Row) => r.px.gt(r.px.quantile(0.95).over()))],
+    ["sortBy wrapped quantile", big.sortBy((r: Row) => r.px.sub(r.px.quantile(0.95).over({ by: r.sym })))],
+    ["agg wrapped quantile", big.agg((r: Row) => ({ spread: r.px.max().sub(r.px.quantile(0.95)) }))],
+  ] as const) {
+    assert.deepEqual(exactCodes(q as FrameLike), ["A-EXACT-LARGE"], label);
+    const reloaded = cat.frame(loadPlan(canonicalize((q as FrameLike).toIR()), { mode: "safe" }));
+    assert.deepEqual(exactCodes(reloaded), ["A-EXACT-LARGE"], `${label} round-trip`);
+  }
+
+  // Deduplication: multiple wrapped exact windows in one stage emit a single A-EXACT-LARGE.
+  const multiExact = big.assign((r: Row) => ({
+    a: r.px.sub(r.px.quantile(0.95).over()),
+    b: r.px.add(r.px.quantile(0.99).over({ by: r.sym })),
+  }));
+  assert.deepEqual(exactCodes(multiExact), ["A-EXACT-LARGE"]);
+
+  // Approx window before exact window in the same expression still flags the exact window; approx-only stays silent.
+  const mixedExact = big.assign((r: Row) => ({
+    d: r.px.quantile(0.95, { approx: true }).over().sub(r.px.quantile(0.99).over()),
+  }));
+  assert.deepEqual(exactCodes(mixedExact), ["A-EXACT-LARGE"]);
+  assert.deepEqual(exactCodes(big.assign((r: Row) => ({ d: r.px.sub(r.px.quantile(0.95, { approx: true }).over()) }))), []);
+
+  // Omitted optional qualify predicate containing exact window clears A-EXACT-LARGE; bound keeps it.
+  const optQual = big.qualify((r: Row) => r.px.quantile(0.95).over().gt(param.optional("cut")));
+  assert.deepEqual(exactCodes(optQual), ["A-EXACT-LARGE"]);
+  assert.deepEqual(exactCodes(optQual.bind({ cut: undefined })), []);
+  assert.deepEqual(exactCodes(optQual.bind({ cut: 10 })), ["A-EXACT-LARGE"]);
+
+  // Wrapped A-EWM-LARGE in assign/select, qualify, filter, sortBy, and agg.
+  for (const [label, q] of [
+    ["assign wrapped when unpartitioned ewm", small.assign((r: Row) => ({ e: when([[r.px.gt(0), r.px.ewm({ halflife: "1h", orderBy: r.ts }).over()]], 0) }))],
+    ["select wrapped sub unpartitioned ewm", small.select((r: Row) => ({ e: r.px.sub(r.px.ewm({ halflife: "1h", orderBy: r.ts }).over()) }))],
+    ["qualify wrapped unpartitioned ewm", small.qualify((r: Row) => r.px.gt(r.px.ewm({ halflife: "1h", orderBy: r.ts }).over()))],
+    ["filter wrapped partitioned large ewm", big.filter((r: Row) => r.px.gt(r.px.ewm({ halflife: "1h", orderBy: r.ts }).over({ by: r.sym })))],
+    ["sortBy wrapped unpartitioned ewm", small.sortBy((r: Row) => r.px.sub(r.px.ewm({ halflife: "1h", orderBy: r.ts }).over()))],
+    ["agg wrapped unpartitioned ewm", small.agg((r: Row) => ({ e: when([[count().gt(0), r.px.ewm({ halflife: "1h", orderBy: r.ts })]], 0) }))],
+  ] as const) {
+    assert.deepEqual(ewmCodes(q as FrameLike), ["A-EWM-LARGE"], label);
+    const reloaded = cat.frame(loadPlan(canonicalize((q as FrameLike).toIR()), { mode: "safe" }));
+    assert.deepEqual(ewmCodes(reloaded), ["A-EWM-LARGE"], `${label} round-trip`);
+  }
+
+  // Partitioned ewm on small table is silent; partitioned + unpartitioned in same expression catches the unpartitioned one once.
+  assert.deepEqual(
+    ewmCodes(small.assign((r: Row) => ({ e: r.px.sub(r.px.ewm({ halflife: "1h", orderBy: r.ts }).over({ by: r.sym })) }))),
+    [],
+  );
+  assert.deepEqual(
+    ewmCodes(
+      small.assign((r: Row) => ({
+        e: r.px.ewm({ halflife: "1h", orderBy: r.ts }).over({ by: r.sym }).add(r.px.ewm({ halflife: "1h", orderBy: r.ts }).over()),
+      })),
+    ),
+    ["A-EWM-LARGE"],
+  );
+  // Deduplication: two unpartitioned wrapped ewms in one stage emit a single A-EWM-LARGE.
+  assert.deepEqual(
+    ewmCodes(
+      small.assign((r: Row) => ({
+        a: r.px.sub(r.px.ewm({ halflife: "1h", orderBy: r.ts }).over()),
+        b: r.px.add(r.px.ewm({ halflife: "2h", orderBy: r.ts }).over()),
+      })),
+    ),
+    ["A-EWM-LARGE"],
+  );
+});
+
+test("L15 [fixture]: withTotals() does not emit false A-CTE-RESCAN while preserving L15 round-trip and genuine rescan detection (#624)", () => {
+  const cat = catalog(
+    snapshotOf([
+      table("mkt", "orders_wt_624", [
+        ["sym", "String"],
+        ["side", "Enum8('BUY' = 1, 'SELL' = 2)"],
+        ["qty", "UInt32"],
+        ["price", "Float64"],
+        ["sub", "Nullable(String)"],
+      ]),
+    ]),
+  ) as unknown as { table(db: string, tbl: string): Row; frame(p: Plan): FrameLike };
+  const tbl = cat.table("mkt", "orders_wt_624");
+  const filtered = tbl.filter((r: Row) => r.qty.gt(10));
+  const rescanCodes = (f: FrameLike) => codesOf(f).filter((c) => c === "A-CTE-RESCAN");
+
+  const forms: readonly [string, FrameLike][] = [
+    ["groupBy().agg().withTotals()", filtered.groupBy("sym").agg((r: Row) => ({ total: r.qty.sum() })).withTotals()],
+    ["groupBy().withTotals().agg()", filtered.groupBy("sym").withTotals().agg((r: Row) => ({ total: r.qty.sum() }))],
+    ["groupBy({ dropNull }).withTotals().count()", filtered.groupBy("sub", { dropNull: true }).withTotals().count("n")],
+    ["groupBy().agg().sortBy().withTotals()", filtered.groupBy("sym").agg((r: Row) => ({ total: r.qty.sum() })).sortBy("sym").withTotals()],
+    ["countBy().withTotals()", filtered.countBy("sym").withTotals()],
+    ["pivot().sortBy().withTotals()", filtered.pivot({ by: "sym", on: "side", total: true }).sortBy("sym").withTotals()],
+    ["flag name collision __chdf_is_total", filtered.groupBy("sym").withTotals().agg(() => ({ __chdf_is_total: count() }))],
+  ];
+  for (const [label, q] of forms) {
+    assert.deepEqual(rescanCodes(q), [], label);
+    const ir = q.toIR();
+    const bytes = canonicalize(ir);
+    const reloaded = cat.frame(loadPlan(bytes, { mode: "safe" }));
+    assert.equal(planHash(reloaded.toIR()), planHash(ir), `${label} L15 planHash`);
+    assert.deepEqual(reloaded.sql(), q.sql(), `${label} L15 sql`);
+    assert.deepEqual(rescanCodes(reloaded), [], `${label} loaded advise`);
+  }
+
+  // Genuine repeated subplan inside withTotals() or reusing the withTotals() frame itself STILL triggers A-CTE-RESCAN once.
+  const dupBase = filtered.union(filtered);
+  assert.deepEqual(rescanCodes(dupBase.groupBy("sym").withTotals().count("n")), ["A-CTE-RESCAN"]);
+  const selfJoined = tbl.join(tbl, { on: "sym", suffix: "_r", expect: "m:m" });
+  assert.deepEqual(rescanCodes(selfJoined.groupBy("sym").withTotals().count("n")), ["A-CTE-RESCAN"]);
+  const wt = filtered.groupBy("sym").withTotals().count("n");
+  assert.deepEqual(rescanCodes(wt.union(wt)), ["A-CTE-RESCAN"]);
+});
+
+test("L15 [fixture]: unsorted capped limit(n) and head(n) suppress A-KEY-FILTER while sorted, filtered, aggregated, or uncapped scans keep it (#624)", async () => {
+  const base = table("mkt", "keyed_cap_624", [
+    ["sym", "String"],
+    ["ts", "DateTime('UTC')"],
+    ["px", "Float64"],
+    ["note", "String"],
+  ]);
+  const snap = snapshotOf([
+    {
+      ...base,
+      rows: "500000",
+      sortingKey: ["sym", "ts"],
+      primaryKey: ["sym", "ts"],
+      columns: base.columns.map((c) =>
+        c.name === "sym" || c.name === "ts" ? { ...c, keys: { ...c.keys, sorting: true, primary: true } } : c,
+      ),
+    },
+  ]);
+  const cat = catalog(snap) as unknown as { table(db: string, tbl: string): Row };
+  const big = cat.table("mkt", "keyed_cap_624");
+  const keyAndWide = (f: FrameLike) => codesOf(f).filter((c) => c === "A-KEY-FILTER" || c === "A-WIDE-STRING");
+
+  // Unsorted capped preview queries suppress both A-KEY-FILTER and A-WIDE-STRING.
+  assert.deepEqual(keyAndWide(big.limit(10)), []);
+  assert.deepEqual(keyAndWide(big.select("sym", "px").limit(10)), []);
+  assert.deepEqual(keyAndWide(big.limit(10).select("sym", "px")), []);
+  assert.deepEqual(keyAndWide(big.limit(8192)), []);
+  assert.deepEqual(keyAndWide(big.limit(10, { offset: 100 })), []);
+
+  // Uncapped, large-limit, large-offset, sorted, filtered, aggregated, distinct, windowed, or limitBy queries still emit A-KEY-FILTER.
+  for (const [label, q] of [
+    ["bare scan", big],
+    ["limit > granule", big.limit(8193)],
+    ["limit + offset > granule", big.limit(10, { offset: 8190 })],
+    ["sortBy + limit", big.sortBy("px").limit(10)],
+    ["non-key filter + limit", big.filter((r: Row) => r.px.gt(10)).limit(10)],
+    ["aggregate + limit", big.groupBy("px").agg(() => ({ n: count() })).limit(10)],
+    ["window + limit", big.assign((r: Row) => ({ s: r.px.sum().over() })).limit(10)],
+    ["distinct + limit", big.distinct().limit(10)],
+    ["limitBy", big.limitBy(10, { by: "px" })],
+  ] as const) {
+    assert.ok(
+      codesOf(q as FrameLike).includes("A-KEY-FILTER"),
+      `expected A-KEY-FILTER for ${label}, got ${JSON.stringify(codesOf(q as FrameLike))}`,
+    );
+  }
+
+  // Live head(10) preview suppresses A-KEY-FILTER and A-WIDE-STRING in meta.advice without adding A-NONUNIQUE-ORDER,
+  // while sortBy().head(10) still emits A-KEY-FILTER.
+  const enc = new TextEncoder();
+  const strBytes = (s: string): Uint8Array => {
+    const b = enc.encode(s);
+    const out = new Uint8Array(1 + b.length);
+    out[0] = b.length;
+    out.set(b, 1);
+    return out;
+  };
+  const parts = [
+    new Uint8Array([4]),
+    ...["sym", "ts", "px", "note"].map(strBytes),
+    ...["String", "DateTime('UTC')", "Float64", "String"].map(strBytes),
+  ];
+  const payload = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let off = 0;
+  for (const p of parts) {
+    payload.set(p, off);
+    off += p.length;
+  }
+  const conn = await connect({
+    url: "http://mock.invalid",
+    snapshot: snap,
+    transport: {
+      kind: "mock",
+      probe: async () => ({
+        capabilities: defaultCapabilities({ codec: "row_binary" }),
+        catalog: snap,
+      }),
+      execute: async () => ({
+        codec: "row_binary",
+        batches: (async function* () {
+          yield payload;
+        })(),
+      }),
+    } as never,
+  });
+  try {
+    const liveBig = (conn.db as Record<string, Record<string, Row>>)["mkt"]!["keyed_cap_624"]!;
+    const headTbl = await liveBig.head(10);
+    assert.deepEqual(
+      headTbl.meta.advice.map((a: { code: string }) => a.code).filter((c: string) => c === "A-KEY-FILTER" || c === "A-WIDE-STRING" || c === "A-NONUNIQUE-ORDER"),
+      [],
+    );
+    const sortedHeadTbl = await liveBig.sortBy("px").head(10);
+    assert.ok(sortedHeadTbl.meta.advice.some((a: { code: string }) => a.code === "A-KEY-FILTER"));
+  } finally {
+    await conn.disconnect();
+  }
+});
+
+test("L15 [fixture]: isMonotonicKey() and prunesKey() recognize lossless widening casts, eqNullSafe, and isIn(frame) while flagging lossy/narrowing casts (#624)", () => {
+  const mkKeyed = (name: string, keyType: string, extraCols: readonly (readonly [string, string])[] = []) => {
+    const base = table("mkt", name, [["k", keyType], ["v", "Float64"], ["note", "String"], ...extraCols]);
+    return {
+      ...base,
+      rows: "500000",
+      sortingKey: ["k"],
+      primaryKey: ["k"],
+      columns: base.columns.map((c) => (c.name === "k" ? { ...c, keys: { ...c.keys, sorting: true, primary: true } } : c)),
+    };
+  };
+  const snap = snapshotOf([
+    mkKeyed("k_i32", "Int32"),
+    mkKeyed("k_u16", "UInt16"),
+    mkKeyed("k_i64", "Int64"),
+    mkKeyed("k_f32", "Float32"),
+    mkKeyed("k_f64", "Float64"),
+    mkKeyed("k_date", "Date"),
+    mkKeyed("k_dt_utc", "DateTime('UTC')"),
+    mkKeyed("k_dt_unz", "DateTime"),
+    mkKeyed("k_ni32", "Nullable(Int32)"),
+    mkKeyed("k_str", "String"),
+    { ...table("mkt", "ref_ids", [["id32", "Int32"], ["id64", "Int64"], ["sym", "String"]]), rows: "50" },
+    { ...table("mkt", "big_ref", [["sym", "String"], ["v", "Float64"]]), rows: "250000" },
+  ]);
+  const cat = catalog(snap) as unknown as { table(db: string, tbl: string): Row; frame(p: Plan): FrameLike };
+  const refIds = cat.table("mkt", "ref_ids");
+  const bigRef = cat.table("mkt", "big_ref");
+  const keyCodes = (f: FrameLike) => codesOf(f).filter((c) => c === "A-KEY-FILTER" || c === "A-KEY-WRAPPED");
+
+  const ki32 = cat.table("mkt", "k_i32");
+  const ku16 = cat.table("mkt", "k_u16");
+  const ki64 = cat.table("mkt", "k_i64");
+  const kf32 = cat.table("mkt", "k_f32");
+  const kf64 = cat.table("mkt", "k_f64");
+  const kDate = cat.table("mkt", "k_date");
+  const kDtUtc = cat.table("mkt", "k_dt_utc");
+  const kDtUnz = cat.table("mkt", "k_dt_unz");
+  const kNi32 = cat.table("mkt", "k_ni32");
+  const kStr = cat.table("mkt", "k_str");
+
+  // 1. Lossless widening casts prune without A-KEY-FILTER or A-KEY-WRAPPED (including through rename and chained casts).
+  for (const [label, q] of [
+    ["Int32 -> Int64", ki32.filter((r: Row) => r.k.cast(t.Int64).eq(42))],
+    ["Int32 widen()", ki32.filter((r: Row) => r.k.widen().ge(42))],
+    ["Int32 -> Int32 identity", ki32.filter((r: Row) => r.k.cast(t.Int32).eq(42))],
+    ["Int32 -> Nullable(Int64)", ki32.filter((r: Row) => r.k.cast(t.Nullable(t.Int64)).eq(42))],
+    ["Int32 -> Float64 (lossless)", ki32.filter((r: Row) => r.k.cast(t.Float64).ge(10))],
+    ["UInt16 -> UInt64", ku16.filter((r: Row) => r.k.cast(t.UInt64).eq(42))],
+    ["UInt16 -> Int32 -> Int64", ku16.filter((r: Row) => r.k.cast(t.Int32).cast(t.Int64).ge(10))],
+    ["Float32 -> Float64", kf32.filter((r: Row) => r.k.cast(t.Float64).ge(1.5))],
+    ["Date -> Date32", kDate.filter((r: Row) => r.k.cast(t.Date32).ge(lit("2026-01-01", t.Date32)))],
+    ["DateTime('UTC') -> Date32", kDtUtc.filter((r: Row) => r.k.cast(t.Date32).ge(lit("2026-01-01", t.Date32)))],
+    ["DateTime('UTC') -> DateTime('America/New_York')", kDtUtc.filter((r: Row) => r.k.cast(t.DateTime("America/New_York")).ge("2026-01-01T00:00:00Z"))],
+    ["DateTime (zoneless) -> DateTime64(3)", kDtUnz.filter((r: Row) => r.k.cast(t.DateTime64(3)).ge("2026-01-01T00:00:00Z"))],
+    ["dt.year() -> Int64", kDtUtc.filter((r: Row) => r.k.dt.year().cast(t.Int64).eq(2026))],
+    ["rename then widening cast", ki32.rename({ k: "id" }).filter((r: Row) => r.id.cast(t.Int64).eq(42))],
+    ["Nullable(Int32) single-step widen", kNi32.filter((r: Row) => r.k.cast(t.Int64).eq(42))],
+  ] as const) {
+    assert.deepEqual(keyCodes(q as FrameLike), [], label);
+    const reloaded = cat.frame(loadPlan(canonicalize((q as FrameLike).toIR()), { mode: "safe" }));
+    assert.deepEqual(keyCodes(reloaded), [], `${label} round-trip`);
+  }
+
+  // Non-monotonic, narrowing, signedness-flipping, lossy, or 3-arg DateTime64 casts STILL emit A-KEY-WRAPPED.
+  for (const [label, q] of [
+    ["Int64 -> Int32 (narrowing)", ki64.filter((r: Row) => r.k.cast(t.Int32).eq(42))],
+    ["Int32 -> UInt64 (signed -> unsigned)", ki32.filter((r: Row) => r.k.cast(t.UInt64).eq(42))],
+    ["Float64 -> Float32 (narrowing)", kf64.filter((r: Row) => r.k.cast(t.Float32).ge(1.5))],
+    ["Int64 -> Float64 (lossy > 2^53)", ki64.filter((r: Row) => r.k.cast(t.Float64).ge(10))],
+    ["Int32 -> String", ki32.filter((r: Row) => r.k.cast(t.String).eq("42"))],
+    ["DateTime('UTC') -> DateTime64(3, 'UTC') (3-arg toDateTime64 does not prune in ClickHouse 26.11)", kDtUtc.filter((r: Row) => r.k.cast(t.DateTime64(3, "UTC")).ge("2026-01-01T00:00:00Z"))],
+  ] as const) {
+    assert.deepEqual(keyCodes(q as FrameLike), ["A-KEY-WRAPPED"], label);
+  }
+
+  // 2. eqNullSafe prunes keys on non-null literals/params/subqueries and IS_NULL, while flagging wrapped keys.
+  assert.deepEqual(keyCodes(ki32.filter((r: Row) => r.k.eqNullSafe(42))), []);
+  assert.deepEqual(keyCodes(ki32.filter((r: Row) => r.k.eqNullSafe(param("id")))), []);
+  assert.deepEqual(keyCodes(ki32.filter((r: Row) => r.k.cast(t.Int64).eqNullSafe(42))), []);
+  assert.deepEqual(keyCodes(kNi32.filter((r: Row) => r.k.eqNullSafe(42))), []);
+  assert.deepEqual(keyCodes(kNi32.filter((r: Row) => r.k.eqNullSafe(null))), []);
+  assert.deepEqual(keyCodes(ki32.filter((r: Row) => r.k.eqNullSafe(subquery(refIds.agg((x: Row) => ({ m: x.id32.max() })))))), []);
+  // Optional param with eqNullSafe: unbound/omitted still emits A-KEY-FILTER; bound clears it.
+  const optNs = ki32.filter((r: Row) => r.k.eqNullSafe(param.optional("id")));
+  assert.deepEqual(keyCodes(optNs), ["A-KEY-FILTER"]);
+  assert.deepEqual(keyCodes(optNs.bind({ id: undefined })), ["A-KEY-FILTER"]);
+  assert.deepEqual(keyCodes(optNs.bind({ id: 42 })), []);
+  // Wrapped key in eqNullSafe still emits A-KEY-WRAPPED.
+  assert.deepEqual(keyCodes(kStr.filter((r: Row) => r.k.str.lower().eqNullSafe("aapl"))), ["A-KEY-WRAPPED"]);
+
+  // 3. isIn(frame) (inSubquery) prunes keys (bare and widened), flags wrapped keys, and still checks inner subplan.
+  assert.deepEqual(keyCodes(ki32.filter((r: Row) => r.k.isIn(refIds.select("id32")))), []);
+  assert.deepEqual(keyCodes(ki32.filter((r: Row) => r.k.cast(t.Int64).isIn(refIds.select("id64")))), []);
+  assert.deepEqual(keyCodes(kStr.filter((r: Row) => r.k.isIn(refIds.select("sym")))), []);
+  assert.deepEqual(keyCodes(kStr.filter((r: Row) => r.k.str.lower().isIn(refIds.select("sym")))), ["A-KEY-WRAPPED"]);
+  // Advisories inside the isIn(frame) subplan still surface.
+  const subExact = bigRef.groupBy("sym").agg((r: Row) => ({ q: r.v.quantile(0.95) })).select("sym");
+  const withSubIn = kStr.filter((r: Row) => r.k.isIn(subExact));
+  assert.deepEqual(keyCodes(withSubIn), []);
+  assert.ok(codesOf(withSubIn).includes("A-EXACT-LARGE"));
+});

@@ -402,6 +402,8 @@ export let boundFrame: (frame: Fr, bound: number) => Fr;
 export let frameFromNode: (node: unknown, like: Fr) => Fr;
 /** Construct a frame over `node` combining sources, bindings, dictionaries, cache and executor across `frames` (used by `model` subquery replay). */
 export let frameFromPlan: (node: unknown, frames: readonly Fr[]) => Fr;
+/** Compute offline advisories for a frame with an optional top-level scan cap (used by capped preview terminals like `head()`). */
+export let adviseCapped: (frame: Fr, capped: boolean) => AdvisoryList;
 
 function boundLeaves(node: PlanNode, bound: number): PlanNode {
   if (node.kind === "scan" || node.kind === "view" || node.kind === "inline" || node.kind === "rawQuery") {
@@ -493,6 +495,7 @@ export class Fr {
     };
     execOf = (frame) => frame.#exec;
     cacheOf = (frame) => frame.#cache;
+    adviseCapped = (frame, capped) => frame.#advise(capped);
     boundFrame = (frame, bound) => new Fr(boundLeaves(frame.node, bound), frame.cols, frame.#sources, frame.#bindings, frame.c, frame.#cache, frame.#facts, frame.#proof, frame.#exec, frame.#dicts);
     frameFromNode = (node, like) => {
       const checked = loadPlan({ irVersion: IR_VERSION, root: node }, { mode: "trusted" }).root;
@@ -2812,17 +2815,21 @@ export class Fr {
     return known(Object.freeze(quantize ? { irVersion: IR_VERSION, root: this.node, quantize } : { irVersion: IR_VERSION, root: this.node }));
   }
 
+  #advise(capped: boolean): AdvisoryList {
+    const advice: Advisory[] = [];
+    bind(this.node, this.#sources, this.#bindings, advice, false, this.#dicts, capped);
+    const text = formatAdvisories(advice);
+    Object.defineProperty(advice, "text", { value: text, enumerable: false, writable: false, configurable: false });
+    Object.defineProperty(advice, INSPECT, { value: () => text });
+    return Object.freeze(advice) as unknown as AdvisoryList;
+  }
+
   /**
    * What compiles and is worth a second look. What is built of it is S25: a literal or a bound value
    * outside a declared list (spec §4.2). Pass 1 finds them and no SQL is written, so it refuses what pass 1 refuses.
    */
   advise(): AdvisoryList {
-    const advice: Advisory[] = [];
-    bind(this.node, this.#sources, this.#bindings, advice, false, this.#dicts);
-    const text = formatAdvisories(advice);
-    Object.defineProperty(advice, "text", { value: text, enumerable: false, writable: false, configurable: false });
-    Object.defineProperty(advice, INSPECT, { value: () => text });
-    return Object.freeze(advice) as unknown as AdvisoryList;
+    return this.#advise(false);
   }
 
   /** What the columns mean here, and every role a verb on the way could not keep (spec §8.1, L12). */

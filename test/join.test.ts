@@ -171,12 +171,14 @@ test("V1, J4, S1, S7, §8.4 [fixture]: limitBy(1) proves uniqueness on by, unord
   // limitBy(1, { by }) proves uniqueness on `by`; limitBy(2) does not.
   assert.equal(trades.sortBy("ts", "seq").limitBy(1, { by: "sym" }).expect(law.unique("sym")).ledger().laws[0]?.verdict, "proved");
   assert.equal(refusal(() => trades.sortBy("ts", "seq").limitBy(2, { by: "sym" }).expect(law.unique("sym")).ledger())?.code, "E-LAW");
-  // Full join: raises A-FANOUT unless right side has uniqueness evidence; proves uniqueness on `on` when both sides prove it.
+  // Full join: raises A-FANOUT unless both sides have uniqueness evidence (or expect: "1:1"); proves uniqueness on `on` when both sides prove it.
   const scalarTrades = trades.drop("tags");
-  assert.equal(fanout(scalarTrades.join(quotes, { on: "sym", how: "full", suffix: "_q" })).length, 1);
-  assert.equal(fanout(scalarTrades.join(quotes.groupBy("sym").agg(() => ({ n: count() })), { on: "sym", how: "full" })).length, 0);
   const uLeft = trades.groupBy("sym").agg(() => ({ n: count() }));
   const uRight = quotes.groupBy("sym").agg(() => ({ m: count() }));
+  assert.equal(fanout(scalarTrades.join(quotes, { on: "sym", how: "full", suffix: "_q" })).length, 1);
+  assert.equal(fanout(scalarTrades.join(uRight, { on: "sym", how: "full" })).length, 1);
+  assert.equal(fanout(uLeft.join(quotes, { on: "sym", how: "full" })).length, 1);
+  assert.equal(fanout(uLeft.join(uRight, { on: "sym", how: "full" })).length, 0);
   assert.equal(uLeft.join(uRight, { on: "sym", how: "full" }).expect(law.unique("sym")).ledger().laws[0]?.verdict, "proved");
   // Full join SQL uses CTEs + ALL LEFT JOIN + UNION ALL, never FULL JOIN or ANY.
   const fullSql = uLeft.join(uRight, { on: "sym", how: "full" }).sql().sql;
@@ -355,3 +357,65 @@ test("S7 [fixture]: (decision 0200, #601) compiled checks carry frozen join side
   const expChk = ord.expect(law.unique("oid"), { check: true }).sql().checks[0]!;
   assert.equal("join" in expChk, false);
 });
+
+test("S7 [fixture]: A-FANOUT detects left-side fan-out on full joins and unvalidated 1:m joins (#624)", () => {
+  const { trades, quotes } = tables();
+  const uLeft = trades.groupBy("sym").agg(() => ({ n: count() }));
+  const uRight = quotes.groupBy("sym").agg(() => ({ m: count() }));
+  const roleLeft = tables({ entityKeys: ["sym"], uniqueKeys: true }).trades;
+
+  // Full join with unique right but non-unique left emits left-side A-FANOUT.
+  const fullLeftFanout = fanout(trades.fullJoin(uRight, { on: "sym" }));
+  assert.equal(fullLeftFanout.length, 1);
+  assert.match(fullLeftFanout[0]!, /Left-side join keys sym/);
+
+  // Full join with expect: "m:1" still emits left-side A-FANOUT when left lacks uniqueness evidence.
+  const fullM1 = fanout(trades.fullJoin(quotes, { on: "sym", expect: "m:1", suffix: "_q" }));
+  assert.equal(fullM1.length, 1);
+  assert.match(fullM1[0]!, /Left-side join keys sym/);
+  // When left has uniqueness evidence (proved or annotated uniqueKeys), full m:1 is silent.
+  assert.deepEqual(fanout(uLeft.fullJoin(quotes, { on: "sym", expect: "m:1" })), []);
+  assert.deepEqual(fanout(roleLeft.fullJoin(quotes, { on: "sym", expect: "m:1", suffix: "_q" })), []);
+
+  // Full join with neither side unique emits a single combined A-FANOUT mentioning both sides.
+  const fullBoth = fanout(trades.fullJoin(quotes, { on: "sym", suffix: "_q" }));
+  assert.equal(fullBoth.length, 1);
+  assert.match(fullBoth[0]!, /either side/);
+
+  // Full join with both sides unique, or expect: "1:1" (with or without validate), is silent.
+  assert.deepEqual(fanout(uLeft.fullJoin(uRight, { on: "sym" })), []);
+  assert.deepEqual(fanout(trades.fullJoin(quotes, { on: "sym", expect: "1:1", suffix: "_q" })), []);
+  assert.deepEqual(fanout(trades.fullJoin(quotes, { on: "sym", expect: "1:1", validate: true, suffix: "_q" })), []);
+
+  // Full join with validate: true and default expect: "m:m" only validates right, so unproved left still warns.
+  const fullValMM = fanout(trades.fullJoin(quotes, { on: "sym", validate: true, suffix: "_q" }));
+  assert.equal(fullValMM.length, 1);
+  assert.match(fullValMM[0]!, /Left-side join keys sym/);
+
+  // Unvalidated 1:m join with unique right but non-unique left emits left-side A-FANOUT on inner, left, and full joins.
+  for (const how of ["inner", "left", "full"] as const) {
+    const msgs = fanout(trades.join(uRight, { on: "sym", how, expect: "1:m" }));
+    assert.equal(msgs.length, 1, how);
+    assert.match(msgs[0]!, /Left-side join keys sym/, how);
+    // Proved left uniqueness, annotated uniqueKeys, or validate: true clears left-side A-FANOUT.
+    assert.deepEqual(fanout(uLeft.join(uRight, { on: "sym", how, expect: "1:m" })), [], `${how} proved left`);
+    assert.deepEqual(fanout(roleLeft.join(uRight, { on: "sym", how, expect: "1:m" })), [], `${how} role left`);
+    assert.deepEqual(fanout(trades.join(uRight, { on: "sym", how, expect: "1:m", validate: true })), [], `${how} validated left`);
+  }
+
+  // Unvalidated 1:m join with neither side unique emits a single combined A-FANOUT.
+  const oneToManyNeither = fanout(trades.join(quotes, { on: "sym", expect: "1:m", suffix: "_q" }));
+  assert.equal(oneToManyNeither.length, 1);
+  assert.match(oneToManyNeither[0]!, /either side/);
+
+  // With nullsEqual: true, assumed left uniqueness is insufficient on 1:m / full joins (only proved uniqueness suffices).
+  assert.equal(fanout(roleLeft.join(uRight, { on: "sym", expect: "1:m", nullsEqual: true })).length, 1);
+  assert.deepEqual(fanout(uLeft.join(uRight, { on: "sym", expect: "1:m", nullsEqual: true })), []);
+  assert.equal(fanout(roleLeft.fullJoin(uRight, { on: "sym", nullsEqual: true })).length, 1);
+  assert.deepEqual(fanout(uLeft.fullJoin(uRight, { on: "sym", nullsEqual: true })), []);
+
+  // Control: inner/left m:m (default) with unique right still stays silent (standard fact-to-dim lookup).
+  assert.deepEqual(fanout(trades.join(uRight, { on: "sym" })), []);
+  assert.deepEqual(fanout(trades.leftJoin(uRight, { on: "sym" })), []);
+});
+

@@ -27,7 +27,7 @@ import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.t
 import { RULES, rewrite, testing } from "./rewrite.ts";
 import { derivedRoleAdvisories, report, type Facts } from "./roles.ts";
 import { ROOT_PLACE, isApart, keep, mentions, placePath, print, quote, rawQuerySourceKey, rollupOmittedOf, sidesOf, slotType, sourceKey, stepPlace, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Place, type ResolvedDict, type Seen, type UserParam } from "./sql.ts";
-import { ANY, BOOL, castOneSide, comparable, fullKeyType, isNumeric, joinKeys, nullable, t, temporalCastRefusal, type RType } from "./types.ts";
+import { ANY, BOOL, castOneSide, comparable, fullKeyType, isNumeric, joinKeys, nullable, t, temporalCastRefusal, zoneOf, type RType } from "./types.ts";
 import { canonical, compareCanonical, compileSafeRegex, type Canonical } from "./value.ts";
 import cells from "../spec/data/cells.json" with { type: "json" };
 
@@ -1784,11 +1784,21 @@ class Binder {
         const heldLeft = node.how === "full" && frame.cols.find((col) => !node.on.includes(col.name) && col.rt.kind === "opaque");
         if (heldLeft) notYet(`Compiling a full join that carries ${heldLeft.rt.text} from its left side, as the column ${JSON.stringify(heldLeft.name)}`, "Select only the left-side columns needed, or use an inner join: opaque types have no known empty default for unmatched outer-join rows (S8, decision 0178).");
         // An inner, left or full join whose right side has no uniqueness evidence for its keys is advised so (S7): an expect of 1:1 or m:1,
-        // a validation of the right side (expect !== "1:m"), or what the right side proves or its roles say (§8.4). A semi or an anti join repeats no row (decision 0051).
+        // a validation of the right side (expect !== "1:m"), or what the right side proves or its roles say (§8.4).
+        // On a full join (unless expect is "1:1") or an unvalidated 1:m join, a left side lacking uniqueness evidence can also duplicate
+        // right-side rows, so advise A-FANOUT for left-side fan-out as well. A semi or an anti join repeats no row (decision 0051).
         const validatesLeft = node.validate && (node.expect === "1:1" || node.expect === "1:m");
         const validatesRight = node.validate && node.expect !== "1:m";
-        if (this.#advice && (node.how === "inner" || node.how === "left" || node.how === "full") && node.expect !== "1:1" && node.expect !== "m:1" && !validatesRight && !meets(node, proofOf(right), factsOf(right))) {
-          this.#advice.push(Object.freeze({ code: "A-FANOUT", message: `Right-side join keys ${listed(node.on)} have no uniqueness evidence, so left-side rows may be duplicated on fan-out (S7).`, suggestion: fixFor("A-FANOUT") }));
+        if (this.#advice && (node.how === "inner" || node.how === "left" || node.how === "full")) {
+          const rightFanout = node.expect !== "1:1" && node.expect !== "m:1" && !validatesRight && !meets(node, proofOf(right), factsOf(right));
+          const leftFanout = (node.how === "full" ? node.expect !== "1:1" : node.expect === "1:m") && !validatesLeft && !meets(node, proofOf(frame), factsOf(frame));
+          if (rightFanout && leftFanout) {
+            this.#advice.push(Object.freeze({ code: "A-FANOUT", message: `Join keys ${listed(node.on)} have no uniqueness evidence on either side, so both left- and right-side rows may be duplicated on fan-out (S7).`, suggestion: fixFor("A-FANOUT") }));
+          } else if (rightFanout) {
+            this.#advice.push(Object.freeze({ code: "A-FANOUT", message: `Right-side join keys ${listed(node.on)} have no uniqueness evidence, so left-side rows may be duplicated on fan-out (S7).`, suggestion: fixFor("A-FANOUT") }));
+          } else if (leftFanout) {
+            this.#advice.push(Object.freeze({ code: "A-FANOUT", message: `Left-side join keys ${listed(node.on)} have no uniqueness evidence, so right-side rows may be duplicated on fan-out (S7).`, suggestion: fixFor("A-FANOUT") }));
+          }
         }
         if (validatesLeft) {
           this.pendingChecks.push({
@@ -2022,7 +2032,7 @@ class Binder {
  * plan can have is found here, with the code spec §13 names for it, and what has no lowering yet refuses here
  * by name. `advice`, when given, is filled with what `advise()` reports. It changes nothing that is bound.
  */
-export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, advice?: Advisory[], allowUnused = false, extraDicts?: readonly ResolvedDictionary[]): Bound {
+export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, advice?: Advisory[], allowUnused = false, extraDicts?: readonly ResolvedDictionary[], initialCapped = false): Bound {
   compiles(root, true);
   placesWindows(root);
   const binder = new Binder(sources, advice, extraDicts);
@@ -2127,7 +2137,7 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
         );
       }
     }
-    advisePlan(root, sources, advice, omitted, flagged, binder.seen);
+    advisePlan(root, sources, advice, omitted, flagged, binder.seen, undefined, initialCapped);
   }
   return { root, sources, cols, user, omitted, flagged, params, unbound, facts: factsOf(frame), proof, seen: binder.seen, pendingChecks: binder.pendingChecks, fallbackTieBreak: binder.fallbackTieBreak, dicts: binder.dicts };
 }
@@ -2144,11 +2154,13 @@ function planChildren(node: PlanNode): readonly PlanNode[] {
 
 function exprHasKind(root: Node, predicate: (obj: Record<string, unknown>) => boolean): boolean {
   const stack: unknown[] = [root];
+  const visited = new WeakSet<object>();
   while (stack.length) {
     const cur = stack.pop();
-    if (cur === null || typeof cur !== "object") continue;
+    if (cur === null || typeof cur !== "object" || visited.has(cur)) continue;
+    visited.add(cur);
     if (Array.isArray(cur)) {
-      for (let i = 0; i < cur.length; i++) stack.push(cur[i]);
+      for (let i = cur.length - 1; i >= 0; i--) stack.push(cur[i]);
       continue;
     }
     const obj = cur as Record<string, unknown>;
@@ -2158,9 +2170,93 @@ function exprHasKind(root: Node, predicate: (obj: Record<string, unknown>) => bo
       stack.push(obj["arg"]);
       continue;
     }
-    for (const v of Object.values(obj)) if (v !== null && typeof v === "object") stack.push(v);
+    const vals = Object.values(obj);
+    for (let i = vals.length - 1; i >= 0; i--) {
+      const v = vals[i];
+      if (v !== null && typeof v === "object") stack.push(v);
+    }
   }
   return false;
+}
+
+/** Iteratively walk an expression AST to visit every nested `window` node (L13 stack-safe), stopping early if `onWindow` returns true. */
+function visitWindows(root: Node, onWindow: (win: Extract<Node, { kind: "window" }>) => boolean): boolean {
+  const stack: unknown[] = [root];
+  const visited = new WeakSet<object>();
+  while (stack.length) {
+    const cur = stack.pop();
+    if (cur === null || typeof cur !== "object" || visited.has(cur)) continue;
+    visited.add(cur);
+    if (Array.isArray(cur)) {
+      for (let i = cur.length - 1; i >= 0; i--) stack.push(cur[i]);
+      continue;
+    }
+    const obj = cur as Record<string, unknown>;
+    if (obj["kind"] === "subquery") continue;
+    if (obj["kind"] === "inSubquery") {
+      stack.push(obj["arg"]);
+      continue;
+    }
+    if (obj["kind"] === "window") {
+      if (onWindow(obj as Extract<Node, { kind: "window" }>)) return true;
+      continue;
+    }
+    const vals = Object.values(obj);
+    for (let i = vals.length - 1; i >= 0; i--) {
+      const v = vals[i];
+      if (v !== null && typeof v === "object") stack.push(v);
+    }
+  }
+  return false;
+}
+
+function stageWindowExprs(node: PlanNode, omitted: ReadonlySet<string>): readonly Node[] | undefined {
+  if (node.kind === "project") return node.exprs.map(([, expr]) => expr);
+  if (node.kind === "filter") {
+    const out: Node[] = [];
+    for (const pred of node.predicates) {
+      const kept = keep(pred, omitted);
+      if (kept) out.push(kept);
+    }
+    return out;
+  }
+  if (node.kind === "sort") return node.keys.map((k) => k.expr);
+  return undefined;
+}
+
+/**
+ * If `node` is the internal `union()` emitted by `withTotals()` (or `summarize({ totals: true })`, decision 0188),
+ * returns the parent node on the grand-total branch whose `.source` duplicates the detail branch's pre-aggregation
+ * subplan, so `A-CTE-RESCAN` ignores the internal self-union while preserving L15 canonical IR round-tripping.
+ */
+function withTotalsSkipParent(node: PlanNode, nodeId: ReadonlyMap<PlanNode, number>): PlanNode | undefined {
+  if (node.kind !== "union" || node.byName || node.inputs.length !== 2) return undefined;
+  const [left, right] = node.inputs;
+  if (!left || !right || left.kind !== "project" || left.mode !== "select" || right.kind !== "project" || right.mode !== "select") {
+    return undefined;
+  }
+  if (left.exprs.length !== right.exprs.length || left.exprs.length < 2) return undefined;
+  const lastL = left.exprs.at(-1)!;
+  const lastR = right.exprs.at(-1)!;
+  if (!/^__chdf_is_total_*$/.test(lastL[0]) || lastR[0] !== lastL[0]) return undefined;
+  if (lastL[1].kind !== "lit" || lastL[1].type !== "UInt8" || lastL[1].value !== "0") return undefined;
+  if (lastR[1].kind !== "lit" || lastR[1].type !== "UInt8" || lastR[1].value !== "1") return undefined;
+  if (!right.exprs.some(([, e]) => e.kind === "lit" && e.value === null)) return undefined;
+  let dCur: PlanNode = left.source;
+  while (dCur.kind === "project" || dCur.kind === "filter" || dCur.kind === "sort" || dCur.kind === "limit" || dCur.kind === "annotate" || dCur.kind === "expect") {
+    dCur = dCur.source;
+  }
+  if (dCur.kind !== "aggregate" || (dCur.keys.length === 0 && dCur.bucket === null)) return undefined;
+  let gCur: PlanNode = right.source;
+  while (gCur.kind === "project" || gCur.kind === "annotate" || gCur.kind === "expect") {
+    gCur = gCur.source;
+  }
+  if (gCur.kind !== "aggregate" || gCur.keys.length !== 0 || gCur.bucket !== null) return undefined;
+  const dSrcId = nodeId.get(dCur.source);
+  if (dSrcId === undefined) return undefined;
+  if (nodeId.get(gCur.source) === dSrcId) return gCur;
+  if (dCur.dropNullKeys && gCur.source.kind === "filter" && nodeId.get(gCur.source.source) === dSrcId) return gCur.source;
+  return undefined;
 }
 
 const exprHasEwm = (root: Node): boolean => exprHasKind(root, (obj) => obj["kind"] === "agg" && obj["kernel"] === "ewm");
@@ -2193,6 +2289,7 @@ function advisePlan(
   flagged: ReadonlySet<string>,
   seen: Seen,
   visitedSub: WeakSet<PlanNode> = new WeakSet(),
+  initialCapped = false,
 ): void {
   visitedSub.add(root);
   const order: PlanNode[] = [];
@@ -2239,7 +2336,6 @@ function advisePlan(
       intern.set(key, id);
     }
     nodeId.set(node, id);
-    if (node.kind !== "scan") idCount.set(id, (idCount.get(id) ?? 0) + 1);
 
     const sc = new Set<string>();
     if (node.kind === "scan") {
@@ -2337,6 +2433,23 @@ function advisePlan(
     maxRows.set(node, rows);
   }
 
+  const skipSourceOf = new WeakSet<PlanNode>();
+  for (const node of order) {
+    const skip = withTotalsSkipParent(node, nodeId);
+    if (skip) skipSourceOf.add(skip);
+  }
+  const countStack: PlanNode[] = [root];
+  while (countStack.length) {
+    const cur = countStack.pop()!;
+    if (cur.kind !== "scan") {
+      const id = nodeId.get(cur)!;
+      idCount.set(id, (idCount.get(id) ?? 0) + 1);
+    }
+    if (!skipSourceOf.has(cur)) {
+      for (const child of planChildren(cur)) countStack.push(child);
+    }
+  }
+
   // Track maximal repeated non-scan subplan IDs per subtree so join self-scan checks don't double-report a shared subplan.
   const repIn = new Map<PlanNode, ReadonlySet<number>>();
   for (const node of order) {
@@ -2416,11 +2529,14 @@ function advisePlan(
         return false;
       };
       if (node.kind === "aggregate" && node.measures.some(([, expr]) => exprHasEwm(expr))) {
-        emitEwm(node.keys.length === 0 && node.bucket === null, maxRows.get(node.source));
-      } else if (node.kind === "project") {
-        const srcRows = maxRows.get(node.source);
-        for (const [, expr] of node.exprs) {
-          if (expr.kind === "window" && exprHasEwm(expr.body) && emitEwm(expr.scope.by.length === 0, srcRows)) break;
+        emitEwm((node.keys.length === 0 && node.bucket === null) || node.modifier !== undefined, maxRows.get(node.source));
+      } else {
+        const exprs = stageWindowExprs(node, omitted);
+        if (exprs?.length) {
+          const srcRows = maxRows.get((node as { readonly source: PlanNode }).source);
+          for (const expr of exprs) {
+            if (visitWindows(expr, (win) => exprHasEwm(win.body) && emitEwm(win.scope.by.length === 0, srcRows))) break;
+          }
         }
       }
     }
@@ -2433,10 +2549,17 @@ function advisePlan(
           kernel = exactLargeKernel(expr);
           if (kernel) break;
         }
-      } else if (node.kind === "project") {
-        srcRows = maxRows.get(node.source);
-        for (const [, expr] of node.exprs) {
-          if (expr.kind === "window" && (kernel = exactLargeKernel(expr.body))) break;
+      } else {
+        const exprs = stageWindowExprs(node, omitted);
+        if (exprs?.length) {
+          srcRows = maxRows.get((node as { readonly source: PlanNode }).source);
+          for (const expr of exprs) {
+            visitWindows(expr, (win) => {
+              kernel = exactLargeKernel(win.body);
+              return kernel !== undefined;
+            });
+            if (kernel) break;
+          }
         }
       }
       if (kernel && srcRows !== undefined && srcRows > EWM_LARGE_ROWS) {
@@ -2450,9 +2573,11 @@ function advisePlan(
         );
       }
     }
-    const nextInRepeat = inRepeat || repeated;
-    const kids = planChildren(node);
-    for (let i = kids.length - 1; i >= 0; i--) top.push([kids[i]!, nextInRepeat]);
+    if (!skipSourceOf.has(node)) {
+      const nextInRepeat = inRepeat || repeated;
+      const kids = planChildren(node);
+      for (let i = kids.length - 1; i >= 0; i--) top.push([kids[i]!, nextInRepeat]);
+    }
   }
 
   const needsPass2Advice = order.some((node) => {
@@ -2462,7 +2587,7 @@ function advisePlan(
     const desc = cols && described.get(cols);
     return Boolean(desc && (desc.sortingKey.length > 0 || desc.rows !== undefined || desc.isView || node.sample !== undefined));
   });
-  if (needsPass2Advice) adviseScansAndJoins(root, sources, advice, omitted, flagged, seen);
+  if (needsPass2Advice) adviseScansAndJoins(root, sources, advice, omitted, flagged, seen, initialCapped);
 
   const subplans: PlanNode[] = [];
   for (const node of order) exprSubplans(node, subplans);
@@ -2563,48 +2688,145 @@ function substituteCols(root: Node, mapping: ReadonlyMap<string, Node>): Node {
 const exprHasAnyCol = (root: Node): boolean => exprHasKind(root, (obj) => obj["kind"] === "col");
 const exprMentionsCol = (root: Node, col: string): boolean => exprHasKind(root, (obj) => obj["kind"] === "col" && !obj["side"] && obj["name"] === col);
 
-/** True when `expr` is `col` itself or a ClickHouse primary-index-monotonic wrapper of `col` (`dt.year`, `dt.floor`, etc.). */
-function isMonotonicKey(expr: Node, col: string): boolean {
-  let cur: Node = expr;
-  while (
-    cur.kind === "builtin" &&
-    builtinKeyEffect(cur.name) === "monotonic" &&
-    cur.args.length >= 1 &&
-    cur.args.slice(1).every((a) => !exprHasAnyCol(a))
-  ) {
-    cur = cur.args[0]!;
+/**
+ * True when casting `from` -> `to` lowers to a ClickHouse primary-index-monotonic expression that preserves order
+ * without narrowing or lossy rounding (verified via `EXPLAIN indexes = 1` on ClickHouse 26.11):
+ * - Same base type (`x` / `toNullable(x)`).
+ * - Lossless integer widening (same sign `to.bits >= from.bits`, or unsigned -> strictly wider signed; for nullable
+ *   inputs only single-step `widen()` lowers to `toIntN(x)` without an `if(isNull(...))` guard).
+ * - Float32 -> Float64 (`toFloat64(x)`).
+ * - Lossless integer -> float (`<=32`-bit int -> `Float64`, `<=16`-bit int -> `Float32`).
+ * - `Date` -> `Date32` and `DateTime`/`DateTime64` -> `Date32` (`toDate32(x)`).
+ * - Same-precision `DateTime`/`DateTime64` timezone conversion (`toTimeZone(x, tz)`), and zoneless `DateTime` /
+ *   `DateTime64` precision widening lowering to 2-arg `toDateTime64(x, p)` (3-arg `toDateTime64(x, p, tz)` does not
+ *   prune granules in ClickHouse 26.11).
+ */
+function isMonotonicCast(from: RType, to: RType): boolean {
+  if (from.kind === "any" || to.kind === "any") return false;
+  const baseFrom = nullable(from, false);
+  const baseTo = nullable(to, false);
+  if (baseFrom.text === baseTo.text && baseFrom.text !== "") return true;
+  if (baseFrom.kind === "int" && baseTo.kind === "int") {
+    if (from.nullable && widenedType(from).text !== baseTo.text) return false;
+    const fb = baseFrom.bits ?? 0;
+    const tb = baseTo.bits ?? 0;
+    if (baseFrom.signed === baseTo.signed) return tb >= fb;
+    return baseFrom.signed === false && baseTo.signed === true && tb > fb;
   }
-  return cur.kind === "col" && !cur.side && cur.name === col;
+  if (baseFrom.kind === "float" && baseTo.kind === "float") {
+    return (baseTo.bits ?? 0) >= (baseFrom.bits ?? 0);
+  }
+  if (baseFrom.kind === "int" && baseTo.kind === "float") {
+    const fb = baseFrom.bits ?? 64;
+    return baseTo.bits === 64 ? fb <= 32 : baseTo.bits === 32 && fb <= 16;
+  }
+  if (baseFrom.kind === "date" && baseTo.kind === "date") {
+    return baseFrom.text === "Date" && baseTo.text === "Date32";
+  }
+  if (baseFrom.kind === "time" && baseTo.text === "Date32") {
+    return true;
+  }
+  if (baseFrom.kind === "time" && baseTo.kind === "time") {
+    const fp = baseFrom.precision ?? 0;
+    const tp = baseTo.precision ?? 0;
+    const from64 = baseFrom.text.startsWith("DateTime64");
+    const to64 = baseTo.text.startsWith("DateTime64");
+    const toTz = zoneOf(baseTo);
+    if (from64 === to64 && fp === tp && toTz !== undefined) return true;
+    if (to64 && toTz === undefined && tp >= fp && (tp < 9 || !from64 || fp === 9)) return true;
+    return false;
+  }
+  return false;
+}
+
+/** True when `expr` is `col` itself or a ClickHouse primary-index-monotonic wrapper of `col` (`dt.year`, `dt.floor`, lossless widening casts, etc.). */
+function isMonotonicKey(expr: Node, col: string, colRt?: RType, types?: WeakMap<Node, RType | null>): boolean {
+  const chain: Node[] = [];
+  let cur: Node = expr;
+  while (true) {
+    if (
+      cur.kind === "builtin" &&
+      builtinKeyEffect(cur.name) === "monotonic" &&
+      cur.args.length >= 1 &&
+      cur.args.slice(1).every((a) => !exprHasAnyCol(a))
+    ) {
+      chain.push(cur);
+      cur = cur.args[0]!;
+      continue;
+    }
+    if (cur.kind === "cast") {
+      chain.push(cur);
+      cur = cur.arg;
+      continue;
+    }
+    break;
+  }
+  if (cur.kind !== "col" || cur.side || cur.name !== col) return false;
+  let curRt: RType | undefined = colRt ?? types?.get(cur) ?? undefined;
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const step = chain[i]!;
+    if (step.kind === "cast") {
+      const fromRt = curRt ?? types?.get(step.arg) ?? undefined;
+      const toRt = nodeType.get(step) ?? types?.get(step) ?? typeOf(step.to);
+      if (!fromRt || !isMonotonicCast(fromRt, toRt)) return false;
+      curRt = nullable(toRt, fromRt.nullable || toRt.nullable);
+    } else if (step.kind === "builtin") {
+      const known = types?.get(step);
+      if (known) {
+        curRt = known;
+      } else if (step.name === "dt.year") {
+        curRt = curRt ? nullable(t.UInt16.rt, curRt.nullable) : t.UInt16.rt;
+      } else if (step.name === "dt.floorDate" || step.name === "startOfQuarter") {
+        curRt = curRt ? nullable(t.Date32.rt, curRt.nullable) : t.Date32.rt;
+      } else if (step.name === "dt.floor") {
+        const every = step.options["every"] as Duration | undefined;
+        const tz = step.options["tz"] as string | undefined;
+        if (curRt && every) curRt = bucketRt(curRt, every, tz, true);
+      }
+    }
+  }
+  return true;
 }
 
 /** True when `expr` references `col` inside a non-monotonic / key-defeating expression. */
-function isWrappedKey(expr: Node, col: string): boolean {
-  return !isMonotonicKey(expr, col) && exprMentionsCol(expr, col);
+function isWrappedKey(expr: Node, col: string, colRt?: RType, types?: WeakMap<Node, RType | null>): boolean {
+  return !isMonotonicKey(expr, col, colRt, types) && exprMentionsCol(expr, col);
 }
 
+const isNonNullConst = (n: Node): boolean => !exprHasAnyCol(n) && !(n.kind === "lit" && n.value === null);
+
 /** True when scan-level predicate `atom` allows ClickHouse MergeTree primary-index pruning on `col`. */
-function prunesKey(atom: Node, col: string): boolean {
+function prunesKey(atom: Node, col: string, colRt?: RType, types?: WeakMap<Node, RType | null>): boolean {
   if (atom.kind === "bin") {
-    if (atom.op === "AND") return prunesKey(atom.lhs, col) || prunesKey(atom.rhs, col);
-    if (atom.op === "OR") return prunesKey(atom.lhs, col) && prunesKey(atom.rhs, col);
+    if (atom.op === "AND") return prunesKey(atom.lhs, col, colRt, types) || prunesKey(atom.rhs, col, colRt, types);
+    if (atom.op === "OR") return prunesKey(atom.lhs, col, colRt, types) && prunesKey(atom.rhs, col, colRt, types);
     if (/^(EQ|LT|LTE|GT|GTE)$/.test(atom.op)) {
-      return (isMonotonicKey(atom.lhs, col) && !exprHasAnyCol(atom.rhs)) || (isMonotonicKey(atom.rhs, col) && !exprHasAnyCol(atom.lhs));
+      return (isMonotonicKey(atom.lhs, col, colRt, types) && !exprHasAnyCol(atom.rhs)) || (isMonotonicKey(atom.rhs, col, colRt, types) && !exprHasAnyCol(atom.lhs));
+    }
+    if (atom.op === "EQ_NULL_SAFE") {
+      return (isMonotonicKey(atom.lhs, col, colRt, types) && isNonNullConst(atom.rhs)) || (isMonotonicKey(atom.rhs, col, colRt, types) && isNonNullConst(atom.lhs));
     }
     return false;
   }
+  if (atom.kind === "unary" && atom.op === "IS_NULL") {
+    return isMonotonicKey(atom.arg, col, colRt, types);
+  }
   if (atom.kind === "in") {
-    return isMonotonicKey(atom.arg, col) && atom.values.every((v) => !exprHasAnyCol(v));
+    return isMonotonicKey(atom.arg, col, colRt, types) && atom.values.every((v) => !exprHasAnyCol(v));
+  }
+  if (atom.kind === "inSubquery") {
+    return isMonotonicKey(atom.arg, col, colRt, types);
   }
   if (atom.kind === "builtin" && builtinKeyEffect(atom.name) === "prefix" && atom.args.length === 2) {
-    return isMonotonicKey(atom.args[0]!, col) && !exprHasAnyCol(atom.args[1]!);
+    return isMonotonicKey(atom.args[0]!, col, colRt, types) && !exprHasAnyCol(atom.args[1]!);
   }
   return false;
 }
 
 /** True when scan-level predicate `atom` can use a data-skipping index of `indexType` on `col` (§4.1, §13). */
-function skipIndexPrunes(atom: Node, indexType: string, col: string, bareOnly: boolean): boolean {
+function skipIndexPrunes(atom: Node, indexType: string, col: string, bareOnly: boolean, colRt?: RType, types?: WeakMap<Node, RType | null>): boolean {
   const base = /^([A-Za-z0-9_]+)/.exec(indexType.trim())?.[1]?.toLowerCase() ?? "";
-  if (base === "minmax" || base === "set") return prunesKey(atom, col);
+  if (base === "minmax" || base === "set") return prunesKey(atom, col, colRt, types);
   const isBloom = base === "bloom_filter";
   const isStringBf = base === "ngrambf_v1" || base === "tokenbf_v1";
   if (!isBloom && !isStringBf) return false;
@@ -2626,9 +2848,11 @@ function skipIndexPrunes(atom: Node, indexType: string, col: string, bareOnly: b
       if (n.op === "AND") return check(n.lhs) || check(n.rhs);
       if (n.op === "OR") return check(n.lhs) && check(n.rhs);
       if (n.op === "EQ") return (isTarget(n.lhs) && !exprHasAnyCol(n.rhs)) || (isTarget(n.rhs) && !exprHasAnyCol(n.lhs));
+      if (n.op === "EQ_NULL_SAFE") return (isTarget(n.lhs) && isNonNullConst(n.rhs)) || (isTarget(n.rhs) && isNonNullConst(n.lhs));
       return false;
     }
     if (n.kind === "in") return isTarget(n.arg) && n.values.every((v) => !exprHasAnyCol(v));
+    if (n.kind === "inSubquery") return isTarget(n.arg);
     if (isStringBf && n.kind === "builtin" && (n.name === "str.contains" || n.name === "str.startsWith" || n.name === "str.endsWith" || n.name === "str.like") && n.args.length === 2) {
       return isTarget(n.args[0]!) && !exprHasAnyCol(n.args[1]!);
     }
@@ -2638,14 +2862,14 @@ function skipIndexPrunes(atom: Node, indexType: string, col: string, bareOnly: b
 }
 
 /** True when scan-level predicate `atom` compares or tests `col` wrapped in a non-monotonic expression (`A-KEY-WRAPPED`). */
-function wrapsKey(atom: Node, col: string): boolean {
+function wrapsKey(atom: Node, col: string, colRt?: RType, types?: WeakMap<Node, RType | null>): boolean {
   if (atom.kind === "bin") {
-    if (atom.op === "AND" || atom.op === "OR") return wrapsKey(atom.lhs, col) || wrapsKey(atom.rhs, col);
-    if (/^(EQ|NEQ|LT|LTE|GT|GTE)$/.test(atom.op)) return isWrappedKey(atom.lhs, col) || isWrappedKey(atom.rhs, col);
+    if (atom.op === "AND" || atom.op === "OR") return wrapsKey(atom.lhs, col, colRt, types) || wrapsKey(atom.rhs, col, colRt, types);
+    if (/^(EQ|EQ_NULL_SAFE|NEQ|LT|LTE|GT|GTE)$/.test(atom.op)) return isWrappedKey(atom.lhs, col, colRt, types) || isWrappedKey(atom.rhs, col, colRt, types);
     return false;
   }
-  if (atom.kind === "in") return isWrappedKey(atom.arg, col);
-  if (atom.kind === "unary" && atom.op === "NOT") return wrapsKey(atom.arg, col);
+  if (atom.kind === "in" || atom.kind === "inSubquery") return isWrappedKey(atom.arg, col, colRt, types);
+  if (atom.kind === "unary" && atom.op === "NOT") return wrapsKey(atom.arg, col, colRt, types);
   if (atom.kind === "builtin" && builtinKeyEffect(atom.name) === "wrapped" && atom.args.length >= 1) {
     return exprMentionsCol(atom.args[0]!, col);
   }
@@ -2763,6 +2987,7 @@ function adviseScansAndJoins(
   omitted: ReadonlySet<string>,
   flagged: ReadonlySet<string>,
   seen: Seen,
+  initialCapped = false,
 ): void {
   const { frames, types } = seen;
   const rewritten = rewrite(root, RULES, {
@@ -2814,7 +3039,7 @@ function adviseScansAndJoins(
   const reported = new Set<string>();
   const visitedNoFilter = new WeakMap<PlanNode, Set<string>>();
   const stack: WalkState[] = [
-    { node: rewritten.root, filters: [], capped: false, needed: rootCols, filterSort: new Set(), nonGroup: new Set(rootCols) },
+    { node: rewritten.root, filters: [], capped: initialCapped, needed: rootCols, filterSort: new Set(), nonGroup: new Set(rootCols) },
   ];
 
   const sigOf = (s: WalkState): string =>
@@ -2991,6 +3216,7 @@ function adviseScansAndJoins(
         const col = keyColOf(entry, known);
         if (col && !keyCols.includes(col)) keyCols.push(col);
       }
+      const colRtOf = (name: string): RType | undefined => cols?.find((c) => c.name === name)?.rt;
       const pruned = new Set<string>();
       const wrapped = new Set<string>();
       const servedByProjection =
@@ -2998,13 +3224,14 @@ function adviseScansAndJoins(
         (desc.projections ?? []).some((p) => {
           if (p.groupBy?.length || !p.orderBy.length) return false;
           const projLead = keyColOf(p.orderBy[0]!, known);
-          return projLead !== undefined && filters.some((atom) => prunesKey(atom, projLead));
+          return projLead !== undefined && filters.some((atom) => prunesKey(atom, projLead, colRtOf(projLead), types));
         });
       if (keyCols.length) {
         for (const atom of filters) {
           for (const col of keyCols) {
-            if (prunesKey(atom, col)) pruned.add(col);
-            else if (wrapsKey(atom, col)) wrapped.add(col);
+            const rt = colRtOf(col);
+            if (prunesKey(atom, col, rt, types)) pruned.add(col);
+            else if (wrapsKey(atom, col, rt, types)) wrapped.add(col);
           }
         }
         const isTiny = rowCount !== undefined && rowCount <= GRANULE_ROWS;
@@ -3023,14 +3250,14 @@ function adviseScansAndJoins(
             }
           }
         }
-        if (leadCol && !isTiny && !pruned.has(leadCol) && !wrapped.has(leadCol) && !servedByProjection) {
+        if (leadCol && !isTiny && !capped && !pruned.has(leadCol) && !wrapped.has(leadCol) && !servedByProjection) {
           const servedBySkipIndex =
             filters.length > 0 &&
             (desc.skipIndexes ?? []).some((idx) => {
               const idxCol = keyColOf(idx.expression, known);
               if (!idxCol) return false;
               const bare = bareKeyCol(idx.expression.trim(), known) !== null;
-              return filters.some((atom) => skipIndexPrunes(atom, idx.type, idxCol, bare));
+              return filters.some((atom) => skipIndexPrunes(atom, idx.type, idxCol, bare, colRtOf(idxCol), types));
             });
           if (!servedBySkipIndex) {
             const dedup = `${desc.database}\0${desc.table}\0F\0${leadCol}`;
@@ -3103,7 +3330,7 @@ function adviseScansAndJoins(
       continue;
     }
     if (node.kind === "limit") {
-      stack.push({ node: node.source, filters: [], capped: capped || BigInt(node.n) <= GRANULE_ROWS, needed, filterSort, nonGroup });
+      stack.push({ node: node.source, filters: [], capped: capped || BigInt(node.n) + BigInt(node.offset) <= GRANULE_ROWS, needed, filterSort, nonGroup });
       continue;
     }
     if (node.kind === "limitBy") {

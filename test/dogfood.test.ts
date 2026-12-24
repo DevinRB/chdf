@@ -205,6 +205,8 @@ test("report renders tables, catalog info, and law coverage from query answers",
   const closingFrame = questions.find((q) => q.id === "closing")!.frame();
   assert.deepEqual(closingFrame.advise().filter((a) => a.code === "A-FANOUT"), [], "closing join has zero A-FANOUT advisories via uniqueKeys (#195)");
   assert.ok(closingFrame.ledger().entries.some((e) => e.source === "uniqueKeys"), "closing ledger records uniqueKeys assumption");
+  const totalsFrame = questions.find((q) => q.id === "milestone-state-pivot-totals")!.frame();
+  assert.deepEqual(totalsFrame.advise().filter((a) => a.code === "A-CTE-RESCAN"), [], "withTotals() pivot query has zero false A-CTE-RESCAN advisories (#624)");
 });
 
 test("WAITS mapping stays in sync with built members in both directions", () => {
