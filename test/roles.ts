@@ -741,7 +741,7 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
     // The filter `now − back ≤ t < now`, on the column given or else on the event time, which it needs. Holds `knownAt`/`recordedAt` when matched.
     case "last": {
       const on = step.on ?? eventTime;
-      if (on === undefined) return { error: "E-TYPE" };
+      if (on === undefined) return { error: "E-ROLE" };
       const nextBounded = new Set(m.boundedCols);
       nextBounded.add(on);
       return next(
@@ -1393,9 +1393,9 @@ function scripted(next: () => number, trades: TableRoles, quotes: TableRoles): P
   return undefined;
 }
 
-/** What a refusal is about, where it is about roles: a measure against its kind, or a declaration or a default with no event time to stand on. */
+/** What a refusal is about, where it is about roles: a measure/clock role error (E-ROLE) or an inconsistent role declaration (E-TYPE). */
 function about(error: ChdfError): "E-ROLE" | "E-TYPE" | undefined {
-  return error.code === "E-ROLE" ? "E-ROLE" : error.code === "E-TYPE" && /^E-TYPE: (Inconsistent roles:|last\(\) requires a time column, but no \{ on \} option was passed and the frame has no eventTime role)/.test(error.message) ? "E-TYPE" : undefined;
+  return error.code === "E-ROLE" ? "E-ROLE" : error.code === "E-TYPE" && /^E-TYPE: Inconsistent roles:/.test(error.message) ? "E-TYPE" : undefined;
 }
 
 /** A case: roles for the two tables, and a chain of one to four steps the builders take. `plain` draws it one verb at a time and nothing more. */

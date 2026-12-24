@@ -4296,4 +4296,182 @@ test("L8, L11, S3 [fixture]: self-referential & mutual relations in buildModelNa
   }
 });
 
+test("L12 [fixture]: normalizeRelation() rejects unknown keys, createModel()/semanticOverlay() diagnose flat overlays, and missing eventTime throws E-ROLE (#623)", () => {
+  const orders = tableRef("analytics", "orders", {
+    id: t.UInt64,
+    cust_id: t.UInt64,
+    ts: t.DateTime("UTC"),
+    amount: t.Float64,
+  });
+  const customers = tableRef("analytics", "customers", {
+    id: t.UInt64,
+    region: t.String,
+  });
+  const src = { analytics: { orders, customers } };
 
+  // Item 8a: normalizeRelation() rejects unknown keys on equi & asof relations, and hints kind: "asof" when as-of options appear on equi relations.
+  assert.throws(
+    () =>
+      createModel(src, {
+        analytics: {
+          orders: {
+            relations: {
+              customer: { to: "customers", on: { cust_id: "id" }, expect: "m:1", typoKey: true } as never,
+            },
+          },
+        },
+      }),
+    (err) => {
+      assert.ok(err instanceof ChdfError);
+      assert.equal(err.code, "E-TYPE");
+      assert.match(err.message, /takes no option "typoKey"/);
+      assert.match(err.suggestion, /supported options: kind, to, on, expect, how/i);
+      return true;
+    },
+  );
+  assert.throws(
+    () =>
+      createModel(src, {
+        analytics: {
+          orders: {
+            relations: {
+              customer: { to: "customers", on: { cust_id: "id" }, time: ["ts", "ts"], expect: "m:1" } as never,
+            },
+          },
+        },
+      }),
+    (err) => {
+      assert.ok(err instanceof ChdfError);
+      assert.equal(err.code, "E-TYPE");
+      assert.match(err.message, /as-of option "time" without kind: "asof"/);
+      assert.match(err.suggestion, /Add kind: "asof"/);
+      return true;
+    },
+  );
+  assert.throws(
+    () =>
+      createModel(src, {
+        analytics: {
+          orders: {
+            relations: {
+              customer: { to: "customers", on: { cust_id: "id" } } as never,
+            },
+          },
+        },
+      }),
+    (err) => {
+      assert.ok(err instanceof ChdfError);
+      assert.equal(err.code, "E-ROLE");
+      assert.match(err.message, /missing required "expect"/);
+      assert.match(err.suggestion, /expect: "m:1"/);
+      return true;
+    },
+  );
+  assert.throws(
+    () =>
+      createModel(src, {
+        analytics: {
+          orders: {
+            relations: {
+              customer: { on: { cust_id: "id" }, expect: "m:1" } as never,
+            },
+          },
+        },
+      }),
+    (err) => {
+      assert.ok(err instanceof ChdfError);
+      assert.equal(err.code, "E-TYPE");
+      assert.match(err.message, /requires a target table in "to"/);
+      return true;
+    },
+  );
+
+  // Item 8b: createModel() & semanticOverlay() diagnose bare Frame, flat source map, and flat/table-level/dotted overlays clearly.
+  assert.throws(
+    () => createModel(orders as never),
+    (err) => {
+      assert.ok(err instanceof ChdfError);
+      assert.equal(err.code, "E-TYPE");
+      assert.match(err.message, /not a bare Frame/);
+      assert.match(err.suggestion, /mydb:/);
+      return true;
+    },
+  );
+  assert.throws(
+    () => createModel({ orders } as never),
+    (err) => {
+      assert.ok(err instanceof ChdfError);
+      assert.equal(err.code, "E-TYPE");
+      assert.match(err.message, /is a Frame directly/);
+      assert.match(err.suggestion, /Wrap tables under a database key/);
+      return true;
+    },
+  );
+  for (const fnCall of [
+    (ov: unknown) => createModel(src, ov as never),
+    (ov: unknown) => semanticOverlay(src, ov as never),
+  ]) {
+    // Completely flat TableSemanticDef at top level
+    assert.throws(
+      () => fnCall({ measures: { rev: (r: any) => r.amount.sum() } }),
+      (err) => {
+        assert.ok(err instanceof ChdfError);
+        assert.equal(err.code, "E-TYPE");
+        assert.match(err.message, /not a flat overlay with top-level key "measures"/);
+        assert.match(err.suggestion, /"analytics": \{ "orders": \{ measures:/);
+        return true;
+      },
+    );
+    // Table-level flat overlay omitting database wrapper
+    assert.throws(
+      () => fnCall({ orders: { measures: { rev: (r: any) => r.amount.sum() } } }),
+      (err) => {
+        assert.ok(err instanceof ChdfError);
+        assert.equal(err.code, "E-TYPE");
+        assert.match(err.message, /top-level key "orders" is a table in database "analytics"/);
+        assert.match(err.suggestion, /"analytics": \{ "orders":/);
+        return true;
+      },
+    );
+    // Dotted "db.table" key at top level
+    assert.throws(
+      () => fnCall({ "analytics.orders": { measures: { rev: (r: any) => r.amount.sum() } } }),
+      (err) => {
+        assert.ok(err instanceof ChdfError);
+        assert.equal(err.code, "E-TYPE");
+        assert.match(err.message, /dotted "database\.table" syntax/);
+        assert.match(err.suggestion, /"analytics": \{ "orders":/);
+        return true;
+      },
+    );
+  }
+  // A legitimate database literally named "measures" is NOT rejected as a flat overlay.
+  const dbNamedMeasures = createModel(
+    { measures: { orders } },
+    { measures: { orders: { measures: { rev: (r) => r.amount.sum() } } } },
+  );
+  assert.deepEqual(dbNamedMeasures.db.measures.orders.measures, ["rev"]);
+
+  // Item 5: summarize({ timeRange | every }) and AnalyticalRequest.timeRange without eventTime throw E-ROLE.
+  const noTimeModel = createModel(src, {
+    analytics: {
+      orders: { measures: { rev: (r) => r.amount.sum() } },
+    },
+  });
+  for (const [label, run] of [
+    ["summarize timeRange", () => noTimeModel.db.analytics.orders.summarize({ measures: ["rev"], timeRange: { from: "2025-01-01T00:00:00Z", to: "2025-01-02T00:00:00Z" } })],
+    ["summarize every", () => noTimeModel.db.analytics.orders.summarize({ measures: ["rev"], every: "1d" })],
+    ["validateRequest timeRange", () => validateRequest(noTimeModel, { from: "orders", measures: ["rev"], timeRange: { from: "2025-01-01T00:00:00Z", to: "2025-01-02T00:00:00Z" } })],
+  ] as const) {
+    assert.throws(
+      run,
+      (err) => {
+        assert.ok(err instanceof ChdfError, label);
+        assert.equal(err.code, "E-ROLE", label);
+        assert.match(err.suggestion, /withRoles\(\{ eventTime: column \}\)/, label);
+        return true;
+      },
+      label,
+    );
+  }
+});

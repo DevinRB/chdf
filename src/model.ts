@@ -845,24 +845,75 @@ function normalizeAsofRecordedAt(relName: string, raw: unknown): StoredAsofRecor
   });
 }
 
-function normalizeRelation(database: string, relName: string, def: RelationDef | TableRelation): StoredRelation {
+const ASOF_ONLY_REL_KEYS = /* @__PURE__ */ new Set(["time", "direction", "tolerance", "allowExact", "tieBreak", "recordedAt"]);
+
+function normalizeRelation(database: string, relName: string, rawDef: unknown, fromSnapshot = false): StoredRelation {
   ident(relName);
-  const to =
-    typeof def.to === "string"
-      ? (() => {
-          const dot = def.to.indexOf(".");
-          return dot > 0 && dot < def.to.length - 1 && def.to.indexOf(".", dot + 1) === -1
-            ? { database: def.to.slice(0, dot), table: def.to.slice(dot + 1) }
-            : { database, table: def.to };
-        })()
-      : { database: def.to.database ?? database, table: def.to.table };
+  if (!isPlainRecord(rawDef)) {
+    fail("E-TYPE", `Relation ${JSON.stringify(relName)} must be a plain object.`, {
+      suggestion: 'Pass { to, on, expect: "m:1" | "1:1", how? } for an equi relation, or { kind: "asof", to, time: [left, right], on?, ... } for an as-of relation.',
+    });
+  }
+  const kind = rawDef["kind"];
+  if (kind !== undefined && kind !== "equi" && kind !== "asof") {
+    fail("E-TYPE", `Relation ${JSON.stringify(relName)} has unsupported kind ${JSON.stringify(kind)}.`, {
+      suggestion: 'Use kind: "equi" (default) or kind: "asof".',
+    });
+  }
+  if (kind === "asof") {
+    if (fromSnapshot) {
+      given(rawDef, `Relation ${JSON.stringify(relName)}`, "kind", "name", "to", "on", "time", "direction", "tolerance", "allowExact", "how", "tieBreak", "recordedAt");
+    } else {
+      given(rawDef, `Relation ${JSON.stringify(relName)}`, "kind", "to", "on", "time", "direction", "tolerance", "allowExact", "how", "tieBreak", "recordedAt");
+    }
+  } else {
+    for (const k of Object.keys(rawDef)) {
+      if (ASOF_ONLY_REL_KEYS.has(k)) {
+        fail("E-TYPE", `Relation ${JSON.stringify(relName)} specifies as-of option ${JSON.stringify(k)} without kind: "asof".`, {
+          suggestion: `Add kind: "asof" for a point-in-time as-of relation, or remove ${JSON.stringify(k)} for an equi relation.`,
+        });
+      }
+    }
+    if (fromSnapshot) {
+      given(rawDef, `Relation ${JSON.stringify(relName)}`, "kind", "name", "to", "on", "expect", "how");
+    } else {
+      given(rawDef, `Relation ${JSON.stringify(relName)}`, "kind", "to", "on", "expect", "how");
+    }
+  }
+  const rawTo = rawDef["to"];
+  let to: { database: string; table: string };
+  if (typeof rawTo === "string") {
+    const dot = rawTo.indexOf(".");
+    to = dot > 0 && dot < rawTo.length - 1 && rawTo.indexOf(".", dot + 1) === -1
+      ? { database: rawTo.slice(0, dot), table: rawTo.slice(dot + 1) }
+      : { database, table: rawTo };
+  } else if (isPlainRecord(rawTo)) {
+    given(rawTo, `Relation ${JSON.stringify(relName)}.to`, "database", "table");
+    if (typeof rawTo["table"] !== "string") {
+      fail("E-TYPE", `Relation ${JSON.stringify(relName)}.to requires a string table name.`, {
+        suggestion: 'Pass to: "tableName", to: "db.tableName", or to: { database?, table: "tableName" }.',
+      });
+    }
+    if (rawTo["database"] !== undefined && typeof rawTo["database"] !== "string") {
+      fail("E-TYPE", `Relation ${JSON.stringify(relName)}.to.database must be a string.`);
+    }
+    to = { database: (rawTo["database"] as string | undefined) ?? database, table: rawTo["table"] };
+  } else {
+    return fail("E-TYPE", `Relation ${JSON.stringify(relName)} requires a target table in "to".`, {
+      suggestion: 'Pass to: "tableName", to: "db.tableName", or to: { database?, table: "tableName" }.',
+    });
+  }
   ident(to.database);
   ident(to.table);
+  const def = rawDef as unknown as RelationDef | TableRelation;
   const how = def.how ?? "left";
-  if (how !== "left" && how !== "inner") fail("E-TYPE", `Relation ${JSON.stringify(relName)} has invalid join how ${JSON.stringify(how)}.`);
+  if (how !== "left" && how !== "inner") {
+    fail("E-TYPE", `Relation ${JSON.stringify(relName)} has invalid join how ${JSON.stringify(how)}.`, {
+      suggestion: 'Use how: "left" (default) or how: "inner".',
+    });
+  }
 
   if (def.kind === "asof") {
-    given(def, `Relation ${JSON.stringify(relName)}`, "kind", "name", "to", "on", "time", "direction", "tolerance", "allowExact", "how", "tieBreak", "recordedAt");
     if (!Array.isArray(def.time) || def.time.length !== 2) {
       fail("E-TYPE", `Asof relation ${JSON.stringify(relName)} requires time: [leftCol, rightCol].`);
     }
@@ -909,11 +960,15 @@ function normalizeRelation(database: string, relName: string, def: RelationDef |
     });
   }
 
-  if (def.kind !== undefined && def.kind !== "equi") {
-    fail("E-TYPE", `Relation ${JSON.stringify(relName)} has unsupported kind ${JSON.stringify(def.kind)}.`);
+  if (def.expect === undefined) {
+    return fail("E-ROLE", `Relation ${JSON.stringify(relName)} is missing required "expect" cardinality: declarative relations must be "m:1" or "1:1" to prevent fan-out.`, {
+      suggestion: 'Pass expect: "m:1" or expect: "1:1" on the relation.',
+    });
   }
   if (def.expect !== "1:1" && def.expect !== "m:1") {
-    return fail("E-ROLE", `Relation ${JSON.stringify(relName)} has expect ${JSON.stringify(def.expect)}: declarative relations must be "m:1" or "1:1" to prevent fan-out.`);
+    return fail("E-ROLE", `Relation ${JSON.stringify(relName)} has expect ${JSON.stringify(def.expect)}: declarative relations must be "m:1" or "1:1" to prevent fan-out.`, {
+      suggestion: 'Use expect: "m:1" or expect: "1:1", or aggregate the target table before joining.',
+    });
   }
   const on = parseRelationOn(relName, def.on);
   if (!on.length) fail("E-TYPE", `Relation ${JSON.stringify(relName)} must name at least one join key.`);
@@ -1823,7 +1878,9 @@ function summarizeImpl(
     if (spec.timeRange !== undefined) {
       validatedTimeRange = validateTimeRangeValue(spec.timeRange, "summarize() timeRange");
       if (!timeCol) {
-        fail("E-TYPE", "summarize() with timeRange needs a time column, and this frame has no eventTime role.", { suggestion: "Pass { on }, or declare the eventTime role." });
+        fail("E-ROLE", "summarize() with timeRange requires a time column, but no { on } option was passed and the frame has no eventTime role.", {
+          suggestion: "Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).",
+        });
       }
       out = out.filter(out.col(timeCol).between(validatedTimeRange.from, validatedTimeRange.to));
     }
@@ -1966,7 +2023,11 @@ function summarizeImpl(
       if (cntName !== undefined) aggOut = aggOut.filter(aggOut.col(cntName).gt(0));
       outputKeys = [];
     } else if (spec.every !== undefined) {
-      if (!timeCol) fail("E-TYPE", "summarize() with every needs a time column, and this frame has no eventTime role.", { suggestion: "Pass { on }, or declare the eventTime role." });
+      if (!timeCol) {
+        fail("E-ROLE", "summarize() with every requires a time column, but no { on } option was passed and the frame has no eventTime role.", {
+          suggestion: "Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).",
+        });
+      }
       if (overrideBucket) {
         const groupRecord: Record<string, Ex> = Object.create(null);
         groupRecord[timeCol] = overrideBucket(work);
@@ -3144,7 +3205,9 @@ function validateRequestCore(
       check("timeRange", () => {
         const tr = validateTimeRangeValue(obj["timeRange"], "AnalyticalRequest.timeRange");
         if (!timeCol) {
-          fail("E-TYPE", "AnalyticalRequest.timeRange requires a time column (pass `on` or declare eventTime role).");
+          fail("E-ROLE", "AnalyticalRequest.timeRange requires a time column, but no `on` field was passed and the table has no eventTime role.", {
+            suggestion: "Pass `on`, or declare the eventTime role with withRoles({ eventTime: column }).",
+          });
         }
         const timeRt = validateColumnOrPath(internals, tbl, timeCol, undefined, "AnalyticalRequest.timeRange", "none");
         if (timeRt.kind !== "time" && timeRt.kind !== "date") {
@@ -3483,7 +3546,9 @@ function fromRequestImpl(internals: ModelInternals, raw: unknown, policy?: Reque
     }
     if (req.timeRange !== undefined) {
       if (!timeCol) {
-        fail("E-TYPE", "AnalyticalRequest.timeRange requires a time column (pass `on` or declare eventTime role).");
+        fail("E-ROLE", "AnalyticalRequest.timeRange requires a time column, but no `on` field was passed and the table has no eventTime role.", {
+          suggestion: "Pass `on`, or declare the eventTime role with withRoles({ eventTime: column }).",
+        });
       }
       filtered = filtered.filter(filtered.col(timeCol).between(req.timeRange.from, req.timeRange.to));
     }
@@ -3684,9 +3749,16 @@ function isDimensionDefObj(v: unknown): v is Record<string, unknown> {
   return isPlainRecord(v) && "expr" in v;
 }
 
+const TABLE_DEF_KEYS = /* @__PURE__ */ new Set(["measures", "dimensions", "relations", "unique", "roles"]);
+
 function buildInternals(source: unknown, overlay?: unknown): ModelInternals {
   const baseInternals = source !== null && typeof source === "object" ? MODELS.get(source) : undefined;
   const isCatalog = !baseInternals && source !== null && typeof source === "object" && "db" in source && "catalogVersion" in source;
+  if (!baseInternals && !isCatalog && isFrame(source)) {
+    fail("E-TYPE", "createModel() takes a Catalog, a SemanticModel, or a { database: { table: Frame } } map, not a bare Frame.", {
+      suggestion: "Wrap the Frame by database and table name, e.g. createModel({ mydb: { mytable: frame } }, { mydb: { mytable: { ... } } }).",
+    });
+  }
   const dbMap: Record<string, Record<string, unknown>> = baseInternals
     ? (() => {
         const m: Record<string, Record<string, unknown>> = Object.create(null);
@@ -3694,7 +3766,37 @@ function buildInternals(source: unknown, overlay?: unknown): ModelInternals {
         return m;
       })()
     : ((isCatalog ? (source as { db: Record<string, Record<string, unknown>> }).db : source) as Record<string, Record<string, unknown>>);
-  if (dbMap === null || typeof dbMap !== "object") fail("E-TYPE", "createModel() takes a Catalog, a SemanticModel, or a { database: { table: Frame } } map.");
+  if (dbMap === null || typeof dbMap !== "object" || Array.isArray(dbMap)) {
+    fail("E-TYPE", "createModel() takes a Catalog, a SemanticModel, or a { database: { table: Frame } } map.", {
+      suggestion: "Pass a catalog from catalog(), a SemanticModel, or { [database]: { [table]: frame } }.",
+    });
+  }
+
+  // Index known databases and tables first so flat overlay/source mistakes get exact actionable hints.
+  const knownDbs = new Set<string>();
+  const tablesByName = new Map<string, string[]>();
+  let exampleDb = "mydb";
+  let exampleTable = "mytable";
+  let haveExample = false;
+  for (const [dbName, tablesObj] of Object.entries(dbMap)) {
+    if (isFrame(tablesObj)) {
+      fail("E-TYPE", `createModel() source key ${JSON.stringify(dbName)} is a Frame directly instead of a { table: Frame } map.`, {
+        suggestion: `Wrap tables under a database key, e.g. createModel({ mydb: { ${dbName}: frame } }).`,
+      });
+    }
+    if (tablesObj === null || typeof tablesObj !== "object") continue;
+    knownDbs.add(dbName);
+    for (const [tName] of Object.entries(tablesObj)) {
+      if (!haveExample) {
+        exampleDb = dbName;
+        exampleTable = tName;
+        haveExample = true;
+      }
+      const owners = tablesByName.get(tName);
+      if (owners) owners.push(dbName);
+      else tablesByName.set(tName, [dbName]);
+    }
+  }
 
   // Gather snapshot-stored semantics if `source` came from `catalog(snapshot)`.
   const snapByKey = new Map<string, { measures?: readonly NamedMeasure[]; dimensions?: readonly NamedDimension[]; relations?: readonly TableRelation[]; unique?: readonly (readonly string[])[] }>();
@@ -3707,6 +3809,38 @@ function buildInternals(source: unknown, overlay?: unknown): ModelInternals {
   if (overlay !== undefined) {
     for (const [dbName, tablesObj] of plainEntries(overlay, "ModelOverlay")) {
       if (tablesObj === undefined) continue;
+      if (!knownDbs.has(dbName)) {
+        if (TABLE_DEF_KEYS.has(dbName)) {
+          fail("E-TYPE", `ModelOverlay must be nested by { [database]: { [table]: { measures, dimensions, relations, unique, roles } } }, not a flat overlay with top-level key ${JSON.stringify(dbName)}.`, {
+            suggestion: `Nest under database and table name, e.g. { ${JSON.stringify(exampleDb)}: { ${JSON.stringify(exampleTable)}: { ${dbName}: ... } } }.`,
+          });
+        }
+        const dot = dbName.indexOf(".");
+        if (dot > 0 && dot < dbName.length - 1 && dbName.indexOf(".", dot + 1) === -1) {
+          const d = dbName.slice(0, dot);
+          const t = dbName.slice(dot + 1);
+          if (knownDbs.has(d) && tablesByName.get(t)?.includes(d)) {
+            fail("E-TYPE", `ModelOverlay key ${JSON.stringify(dbName)} uses dotted "database.table" syntax instead of nested { [database]: { [table]: ... } }.`, {
+              suggestion: `Nest as { ${JSON.stringify(d)}: { ${JSON.stringify(t)}: { ... } } }.`,
+            });
+          }
+        }
+        const ownerDbs = tablesByName.get(dbName);
+        if (ownerDbs?.length) {
+          const hintDb = ownerDbs[0]!;
+          fail("E-TYPE", `ModelOverlay must be nested by { [database]: { [table]: ... } }; top-level key ${JSON.stringify(dbName)} is a table in database ${JSON.stringify(hintDb)}, not a database.`, {
+            suggestion: `Wrap it under the database key: { ${JSON.stringify(hintDb)}: { ${JSON.stringify(dbName)}: { ... } } }.`,
+          });
+        }
+        if (isPlainRecord(tablesObj)) {
+          const innerKeys = Object.keys(tablesObj);
+          if (innerKeys.length > 0 && innerKeys.every((k) => TABLE_DEF_KEYS.has(k))) {
+            fail("E-TYPE", `ModelOverlay must be nested by { [database]: { [table]: { measures, dimensions, relations, unique, roles } } }; top-level key ${JSON.stringify(dbName)} looks like a table definition rather than a database map.`, {
+              suggestion: `Wrap table definitions under their database name, e.g. { ${JSON.stringify(exampleDb)}: { ${JSON.stringify(dbName)}: { ... } } }.`,
+            });
+          }
+        }
+      }
       for (const [tName, def] of plainEntries(tablesObj, `ModelOverlay.${dbName}`)) {
         if (def === undefined) continue;
         given(def, `ModelOverlay.${dbName}.${tName}`, "measures", "dimensions", "relations", "unique", "roles");
@@ -3768,10 +3902,10 @@ function buildInternals(source: unknown, overlay?: unknown): ModelInternals {
       if (baseEntry) {
         for (const [rName, r] of baseEntry.relations) relations.set(rName, r);
       }
-      for (const r of snap?.relations ?? []) relations.set(r.name, normalizeRelation(dbName, r.name, r));
+      for (const r of snap?.relations ?? []) relations.set(r.name, normalizeRelation(dbName, r.name, r, true));
       if (over?.relations) {
         for (const [rName, rDef] of plainEntries(over.relations, `relations of ${key}`)) {
-          relations.set(rName, normalizeRelation(dbName, rName, rDef as RelationDef));
+          relations.set(rName, normalizeRelation(dbName, rName, rDef as RelationDef, false));
         }
       }
 
@@ -3795,8 +3929,18 @@ function buildInternals(source: unknown, overlay?: unknown): ModelInternals {
   }
 
   // Pass 2: Verify every overlay key matched a known table and every relation names valid tables/keys.
+  const allKeys = [...draftsByKey.keys()];
   for (const key of overMap.keys()) {
-    if (!draftsByKey.has(key)) fail("E-NAME", `ModelOverlay names unknown table ${JSON.stringify(key)}.`);
+    if (!draftsByKey.has(key)) {
+      const near = nearest(key, allKeys);
+      fail("E-NAME", `ModelOverlay names unknown table ${JSON.stringify(key)}.`, {
+        suggestion: near
+          ? `Did you mean ${JSON.stringify(near)}?`
+          : allKeys.length
+            ? `Available tables: ${allKeys.slice(0, 8).join(", ")}${allKeys.length > 8 ? ", ..." : ""}.`
+            : "Check the database and table names in the model source.",
+      });
+    }
   }
   for (const draft of draftsOrdered) {
     for (const rel of draft.relations.values()) {

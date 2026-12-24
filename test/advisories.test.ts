@@ -1306,3 +1306,52 @@ test("L15 [fixture]: isMonotonicKey() and prunesKey() recognize lossless widenin
   assert.deepEqual(keyCodes(withSubIn), []);
   assert.ok(codesOf(withSubIn).includes("A-EXACT-LARGE"));
 });
+
+test("S1, L15 [fixture]: A-NONUNIQUE-ORDER messages and suggestions are tailored to unsorted vs sorted limit(), dedup(), and limitBy() (#623)", () => {
+  const tbl = tableRef("m", "orders", {
+    id: t.UInt64,
+    ts: t.DateTime("UTC"),
+    sym: t.String,
+  });
+  const nonUnique = (f: { advise(): Iterable<{ readonly code: string; readonly message: string; readonly suggestion?: string }> }) =>
+    [...f.advise()].filter((a) => a.code === "A-NONUNIQUE-ORDER");
+
+  // Unsorted limit(): mentions limit() and missing sortBy(), suggests .sortBy(...) / .topN(...) rather than tieBreakSeq.
+  const limUnsorted = nonUnique(tbl.limit(5));
+  assert.equal(limUnsorted.length, 1);
+  assert.match(limUnsorted[0]!.message, /limit\(\) has no preceding sortBy\(\)/);
+  assert.match(limUnsorted[0]!.suggestion ?? "", /\.sortBy\(/);
+  assert.doesNotMatch(limUnsorted[0]!.suggestion ?? "", /tieBreakSeq/);
+
+  // Unsorted dedup(): mentions dedup() and missing sortBy(), suggests .sortBy(...) or .latestBy({ key, orderBy }).
+  const dedupUnsorted = nonUnique(tbl.dedup("id"));
+  assert.equal(dedupUnsorted.length, 1);
+  assert.match(dedupUnsorted[0]!.message, /dedup\(\).*has no preceding sortBy\(\)/);
+  assert.match(dedupUnsorted[0]!.suggestion ?? "", /\.sortBy\(/);
+  assert.match(dedupUnsorted[0]!.suggestion ?? "", /\.latestBy\(/);
+  assert.doesNotMatch(dedupUnsorted[0]!.suggestion ?? "", /tieBreakSeq/);
+
+  // Unsorted limitBy(2, { by }): mentions limitBy() and missing sortBy(), suggests .sortBy(...) / .topN(...).
+  const lbUnsorted = nonUnique(tbl.limitBy(2, { by: "sym" }));
+  assert.equal(lbUnsorted.length, 1);
+  assert.match(lbUnsorted[0]!.message, /limitBy\(\) within sym has no preceding sortBy\(\)/);
+  assert.match(lbUnsorted[0]!.suggestion ?? "", /\.sortBy\(/);
+  assert.doesNotMatch(lbUnsorted[0]!.suggestion ?? "", /tieBreakSeq/);
+
+  // Sorted but non-total limit(), dedup(), and limitBy() explain tied rows and suggest adding a unique tie-breaking key to .sortBy(...).
+  const limSorted = nonUnique(tbl.sortBy("ts").limit(5));
+  assert.equal(limSorted.length, 1);
+  assert.match(limSorted[0]!.message, /Order before limit\(\) is not proved total/);
+  assert.match(limSorted[0]!.suggestion ?? "", /tie-breaking key to \.sortBy\(/);
+
+  const dedupSorted = nonUnique(tbl.sortBy("ts").dedup("sym"));
+  assert.equal(dedupSorted.length, 1);
+  assert.match(dedupSorted[0]!.message, /Order before dedup\(\).*is not proved total within sym/);
+  assert.match(dedupSorted[0]!.suggestion ?? "", /tie-breaking key to \.sortBy\(/);
+
+  const lbSorted = nonUnique(tbl.sortBy("ts").limitBy(2, { by: "sym" }));
+  assert.equal(lbSorted.length, 1);
+  assert.match(lbSorted[0]!.message, /Order before limitBy\(\) is not proved total within sym/);
+  assert.match(lbSorted[0]!.suggestion ?? "", /tie-breaking key to \.sortBy\(/);
+});
+

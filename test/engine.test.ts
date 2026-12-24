@@ -5467,10 +5467,10 @@ test("L6 [fixture]: values({ window }) and describe({ window }) (§4.5) narrow v
       assert.equal(valSummary.min, "10");
       assert.equal(valSummary.max, "30");
 
-      // Without eventTime role, window fails with E-TYPE.
+      // Without eventTime role, window fails with E-ROLE (decision 0215).
       const noTime = conn.attach(tableRef("m3_win_db", "events", { ts: t.DateTime64(3, "UTC"), tag: t.String, val: t.Int32 }));
-      await assert.rejects(() => noTime.values("tag", { window: "1d" }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
-      await assert.rejects(() => noTime.describe({ window: "1d" }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+      await assert.rejects(() => noTime.values("tag", { window: "1d" }), (e: unknown) => e instanceof ChdfError && e.code === "E-ROLE");
+      await assert.rejects(() => noTime.describe({ window: "1d" }), (e: unknown) => e instanceof ChdfError && e.code === "E-ROLE");
 
       // Calendar durations are rejected with E-TYPE.
       await assert.rejects(() => events.values("tag", { window: "1mo" }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
