@@ -3286,7 +3286,8 @@ export function when(branches: unknown, otherwise?: unknown, elseValue?: unknown
     return lit(value, baseRt);
   };
 
-  if (nulls && baseRt.kind !== "any" && baseRt.text && !SCALAR_LIT.test(baseRt.kind)) {
+  const introducesNull = rawOutcomes.some((v) => v === null) || otherwise === undefined || otherwise === null;
+  if (introducesNull && baseRt.kind !== "any" && baseRt.text && !SCALAR_LIT.test(baseRt.kind)) {
     return fail("E-TYPE", `when() cannot produce Nullable(${baseRt.text}) for non-scalar type ${baseRt.text} (S8).`, {
       suggestion: "Pass a non-null otherwise value of the same type (for example [] for Array) instead of null or omitting otherwise.",
     });
