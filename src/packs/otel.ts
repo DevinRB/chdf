@@ -41,7 +41,7 @@ import { ascSpec, count as countImpl, descSpec, literal, ranking, when as whenIm
 import { given, takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
 import { fixedDuration } from "../value.ts";
-import { checkNumericExpr, requireCol, requireFrame } from "./_cols.ts";
+import { checkNumericExpr, dualFrame, requireCol, requireFrame } from "./_cols.ts";
 import {
   additiveRole,
   byListOf,
@@ -65,6 +65,7 @@ import {
   type PackQuantileSpec,
 } from "./_shared.ts";
 import type {
+  FrameLike,
   KeysOf,
   PackAggSchema,
   PackAssign,
@@ -74,6 +75,7 @@ import type {
   PackStrExpr,
   QuantileCols,
   QuantilePctName,
+  SameFrame,
   SchemaOfFrame,
 } from "./_types.ts";
 
@@ -547,14 +549,17 @@ export const logRoles: (opts?: OtelLogColumns) => ScopedRoles<never> = /* @__PUR
 );
 
 /** Assign a `Float64` millisecond duration column (`duration_ms` by default) from raw span `Duration` (default `ns`). */
-export const withDurationMs: <
-  S extends Schema = DynamicSchema,
-  const As extends string = "duration_ms",
->(
-  opts?: WithDurationMsOptions<As>,
-) => FrameFn<S, PackSingleFloat<S, As>> = /* @__PURE__ */ takes(
+export const withDurationMs: {
+  <F extends FrameLike, const As extends string = "duration_ms">(
+    frame: F,
+    opts?: WithDurationMsOptions<As>,
+  ): SameFrame<F, PackSingleFloat<SchemaOfFrame<F>, As>>;
+  <S extends Schema = DynamicSchema, const As extends string = "duration_ms">(
+    opts?: WithDurationMsOptions<As>,
+  ): FrameFn<S, PackSingleFloat<S, As>>;
+} = /* @__PURE__ */ dualFrame(
   "otel.withDurationMs",
-  "1 duration durationUnit unit as",
+  "duration durationUnit unit as",
   <S extends Schema = DynamicSchema, const As extends string = "duration_ms">(
     opts: WithDurationMsOptions<As> = {},
   ): FrameFn<S, PackSingleFloat<S, As>> => {
@@ -588,9 +593,12 @@ export const withDurationMs: <
 // ---------------------------------------------------------------------------
 
 /** Filter to root spans (`ParentSpanId == ''` or `NULL`). */
-export const rootSpans: <S extends Schema = DynamicSchema>(opts?: RootSpansOptions) => FrameFn<S, S> = /* @__PURE__ */ takes(
+export const rootSpans: {
+  <F extends FrameLike>(frame: F, opts?: RootSpansOptions): SameFrame<F, SchemaOfFrame<F>>;
+  <S extends Schema = DynamicSchema>(opts?: RootSpansOptions): FrameFn<S, S>;
+} = /* @__PURE__ */ dualFrame(
   "otel.rootSpans",
-  "1 parentSpanId",
+  "parentSpanId",
   <S extends Schema = DynamicSchema>(opts: RootSpansOptions = {}): FrameFn<S, S> => {
     const parentCol = ident(opts.parentSpanId ?? "ParentSpanId");
     return ((frame: Frame<S>) =>
@@ -605,9 +613,12 @@ export const rootSpans: <S extends Schema = DynamicSchema>(opts?: RootSpansOptio
 );
 
 /** Filter to error spans (`StatusCode` in `["STATUS_CODE_ERROR", "Error"]` by default). */
-export const errorSpans: <S extends Schema = DynamicSchema>(opts?: ErrorSpansOptions) => FrameFn<S, S> = /* @__PURE__ */ takes(
+export const errorSpans: {
+  <F extends FrameLike>(frame: F, opts?: ErrorSpansOptions): SameFrame<F, SchemaOfFrame<F>>;
+  <S extends Schema = DynamicSchema>(opts?: ErrorSpansOptions): FrameFn<S, S>;
+} = /* @__PURE__ */ dualFrame(
   "otel.errorSpans",
-  "1 status errorCode",
+  "status errorCode",
   <S extends Schema = DynamicSchema>(opts: ErrorSpansOptions = {}): FrameFn<S, S> => {
     const statusCol = ident(opts.status ?? "StatusCode");
     const errorCodes = requireErrorCode(opts.errorCode, "otel.errorSpans");
@@ -623,11 +634,12 @@ export const errorSpans: <S extends Schema = DynamicSchema>(opts?: ErrorSpansOpt
  * Filter spans with `duration_ms >= thresholdMs`, attach `duration_ms`, sort slowest-first,
  * and optionally keep top-K per service (`perService`) or overall (`limit`).
  */
-export const slowSpans: <S extends Schema = DynamicSchema>(
-  opts: SlowSpansOptions,
-) => FrameFn<S, PackSingleFloat<S, "duration_ms">> = /* @__PURE__ */ takes(
+export const slowSpans: {
+  <F extends FrameLike>(frame: F, opts: SlowSpansOptions): SameFrame<F, PackSingleFloat<SchemaOfFrame<F>, "duration_ms">>;
+  <S extends Schema = DynamicSchema>(opts: SlowSpansOptions): FrameFn<S, PackSingleFloat<S, "duration_ms">>;
+} = /* @__PURE__ */ dualFrame(
   "otel.slowSpans",
-  `1 ${TRACE_COLS} thresholdMs limit perService`,
+  `${TRACE_COLS} thresholdMs limit perService`,
   <S extends Schema = DynamicSchema>(opts: SlowSpansOptions): FrameFn<S, PackSingleFloat<S, "duration_ms">> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "otel.slowSpans() takes an options record.");
     if (typeof opts.thresholdMs !== "number" || !Number.isFinite(opts.thresholdMs) || opts.thresholdMs < 0) {
@@ -683,17 +695,29 @@ export const slowSpans: <S extends Schema = DynamicSchema>(
  * Compute time-bucketed RED metrics (`requests`, `rps`, `errors`, `error_rate`, `avg_ms`, `p50_ms`, `p95_ms`, `p99_ms`)
  * grouped by `[bucket, ...by]` (default `every: "1m"`, `by: ["ServiceName"]`, filtering entry `SpanKind` spans when present).
  */
-export const redMetrics: <
-  S extends Schema = DynamicSchema,
-  const By extends string | readonly string[] | undefined = undefined,
-  const BucketAs extends string = "bucket",
-  const Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
-  const Service extends string | undefined = undefined,
->(
-  opts?: RedMetricsOptions<By, BucketAs, Quantiles, Service>,
-) => FrameFn<S, RedMetricsSchema<S, By, BucketAs, Quantiles, Service>> = /* @__PURE__ */ takes(
+export const redMetrics: {
+  <
+    F extends FrameLike,
+    const By extends string | readonly string[] | undefined = undefined,
+    const BucketAs extends string = "bucket",
+    const Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
+    const Service extends string | undefined = undefined,
+  >(
+    frame: F,
+    opts?: RedMetricsOptions<By, BucketAs, Quantiles, Service>,
+  ): SameFrame<F, RedMetricsSchema<SchemaOfFrame<F>, By, BucketAs, Quantiles, Service>>;
+  <
+    S extends Schema = DynamicSchema,
+    const By extends string | readonly string[] | undefined = undefined,
+    const BucketAs extends string = "bucket",
+    const Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
+    const Service extends string | undefined = undefined,
+  >(
+    opts?: RedMetricsOptions<By, BucketAs, Quantiles, Service>,
+  ): FrameFn<S, RedMetricsSchema<S, By, BucketAs, Quantiles, Service>>;
+} = /* @__PURE__ */ dualFrame(
   "otel.redMetrics",
-  `1 ${TRACE_COLS} every tz bucketAs by spanKind spanKindCol quantiles approx`,
+  `${TRACE_COLS} every tz bucketAs by spanKind spanKindCol quantiles approx`,
   <
     S extends Schema = DynamicSchema,
     const By extends string | readonly string[] | undefined = undefined,
@@ -823,17 +847,29 @@ export const apdex: (opts: ApdexOptions) => Agg<TFloat, true> = /* @__PURE__ */ 
  * Compute SLO compliance & error budget burn (`total`, `good`, `bad`, `sli`, `error_budget_remaining`, `burn_rate`,
  * plus optional latency `quantiles`) per group (default `by: ["ServiceName"]`, `objective: 0.99`, filtering entry `SpanKind` spans when present).
  */
-export const sloSummary: <
-  S extends Schema = DynamicSchema,
-  const By extends string | readonly string[] | undefined = undefined,
-  const Quantiles extends readonly number[] | undefined = undefined,
-  const Service extends string | undefined = undefined,
-  const Approx extends boolean | undefined = undefined,
->(
-  opts?: SloSummaryOptions<By, Quantiles, Service, Approx>,
-) => FrameFn<S, SloSummarySchema<S, By, Quantiles, Service, Approx>> = /* @__PURE__ */ takes(
+export const sloSummary: {
+  <
+    F extends FrameLike,
+    const By extends string | readonly string[] | undefined = undefined,
+    const Quantiles extends readonly number[] | undefined = undefined,
+    const Service extends string | undefined = undefined,
+    const Approx extends boolean | undefined = undefined,
+  >(
+    frame: F,
+    opts?: SloSummaryOptions<By, Quantiles, Service, Approx>,
+  ): SameFrame<F, SloSummarySchema<SchemaOfFrame<F>, By, Quantiles, Service, Approx>>;
+  <
+    S extends Schema = DynamicSchema,
+    const By extends string | readonly string[] | undefined = undefined,
+    const Quantiles extends readonly number[] | undefined = undefined,
+    const Service extends string | undefined = undefined,
+    const Approx extends boolean | undefined = undefined,
+  >(
+    opts?: SloSummaryOptions<By, Quantiles, Service, Approx>,
+  ): FrameFn<S, SloSummarySchema<S, By, Quantiles, Service, Approx>>;
+} = /* @__PURE__ */ dualFrame(
   "otel.sloSummary",
-  `1 ${TRACE_COLS} by objective maxLatencyMs spanKind spanKindCol quantiles approx`,
+  `${TRACE_COLS} by objective maxLatencyMs spanKind spanKindCol quantiles approx`,
   <
     S extends Schema = DynamicSchema,
     const By extends string | readonly string[] | undefined = undefined,
@@ -936,15 +972,25 @@ export const sloSummary: <
  * `SpanName` is present, picked deterministically from the earliest root span via `argMin`), `trace_start`, `trace_end`,
  * `max_span_ms`, `total_span_ms`, and `has_error`.
  */
-export const traceSummary: <
-  S extends Schema = DynamicSchema,
-  const TraceId extends string | undefined = undefined,
-  const SpanName extends string | undefined = undefined,
->(
-  opts?: TraceSummaryOptions<TraceId, SpanName>,
-) => FrameFn<S, TraceSummarySchema<S, TraceId, SpanName>> = /* @__PURE__ */ takes(
+export const traceSummary: {
+  <
+    F extends FrameLike,
+    const TraceId extends string | undefined = undefined,
+    const SpanName extends string | undefined = undefined,
+  >(
+    frame: F,
+    opts?: TraceSummaryOptions<TraceId, SpanName>,
+  ): SameFrame<F, TraceSummarySchema<SchemaOfFrame<F>, TraceId, SpanName>>;
+  <
+    S extends Schema = DynamicSchema,
+    const TraceId extends string | undefined = undefined,
+    const SpanName extends string | undefined = undefined,
+  >(
+    opts?: TraceSummaryOptions<TraceId, SpanName>,
+  ): FrameFn<S, TraceSummarySchema<S, TraceId, SpanName>>;
+} = /* @__PURE__ */ dualFrame(
   "otel.traceSummary",
-  `1 ${TRACE_COLS}`,
+  TRACE_COLS,
   <
     S extends Schema = DynamicSchema,
     const TraceId extends string | undefined = undefined,
@@ -1101,10 +1147,10 @@ function buildServiceDependencies<const Quantiles extends readonly number[] = re
 }
 
 export interface ServiceDependenciesFn {
-  <const Quantiles extends readonly number[] = readonly [0.95]>(
-    spans: AnyFrame,
+  <F extends FrameLike, const Quantiles extends readonly number[] = readonly [0.95]>(
+    spans: F,
     opts?: ServiceDependenciesOptions<Quantiles>,
-  ): Frame<ServiceDependenciesSchema<Quantiles>>;
+  ): SameFrame<F, ServiceDependenciesSchema<Quantiles>>;
   <const Quantiles extends readonly number[] = readonly [0.95]>(
     opts?: ServiceDependenciesOptions<Quantiles>,
   ): <S extends Schema>(spans: Frame<S>) => Frame<ServiceDependenciesSchema<Quantiles>>;
@@ -1113,7 +1159,7 @@ export interface ServiceDependenciesFn {
 /**
  * Derive a service-to-service dependency graph (`caller`, `callee`, `calls`, `errors`, `error_rate`, `avg_ms`, `p95_ms`)
  * by joining child spans (`ParentSpanId != ''`) to parent spans on `(TraceId, ParentSpanId == SpanId)`.
- * Supports both direct `otel.serviceDependencies(spans, opts?)` and curried `spans.pipe(otel.serviceDependencies(opts?))` (decision 0190).
+ * Supports both direct `otel.serviceDependencies(spans, opts?)` and curried `spans.pipe(otel.serviceDependencies(opts?))` (decisions 0190, 0220).
  */
 export const serviceDependencies: ServiceDependenciesFn = /* @__PURE__ */ takes(
   "otel.serviceDependencies",
@@ -1163,16 +1209,27 @@ function logSeverityPreds(r: Readonly<Record<string, unknown>>, sevNumCol?: stri
  * Bucket OpenTelemetry logs over time (`every`, default `"1m"`) and `by` (default `["ServiceName"]`)
  * computing `total_logs`, `error_logs`, `warn_logs`, and `error_rate`.
  */
-export const logSummary: <
-  S extends Schema = DynamicSchema,
-  const By extends string | readonly string[] | undefined = undefined,
-  const BucketAs extends string = "bucket",
-  const Service extends string | undefined = undefined,
->(
-  opts?: LogSummaryOptions<By, BucketAs, Service>,
-) => FrameFn<S, LogSummarySchema<S, By, BucketAs, Service>> = /* @__PURE__ */ takes(
+export const logSummary: {
+  <
+    F extends FrameLike,
+    const By extends string | readonly string[] | undefined = undefined,
+    const BucketAs extends string = "bucket",
+    const Service extends string | undefined = undefined,
+  >(
+    frame: F,
+    opts?: LogSummaryOptions<By, BucketAs, Service>,
+  ): SameFrame<F, LogSummarySchema<SchemaOfFrame<F>, By, BucketAs, Service>>;
+  <
+    S extends Schema = DynamicSchema,
+    const By extends string | readonly string[] | undefined = undefined,
+    const BucketAs extends string = "bucket",
+    const Service extends string | undefined = undefined,
+  >(
+    opts?: LogSummaryOptions<By, BucketAs, Service>,
+  ): FrameFn<S, LogSummarySchema<S, By, BucketAs, Service>>;
+} = /* @__PURE__ */ dualFrame(
   "otel.logSummary",
-  `1 ${LOG_COLS} every tz bucketAs by`,
+  `${LOG_COLS} every tz bucketAs by`,
   <
     S extends Schema = DynamicSchema,
     const By extends string | readonly string[] | undefined = undefined,

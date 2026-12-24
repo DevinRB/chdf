@@ -28,7 +28,7 @@ import type {
 import { ident } from "../classify.ts";
 import { ChdfError, fail } from "../errors.ts";
 import { count as countImpl } from "../expr.ts";
-import { takes } from "../takes.ts";
+import { atMost, given } from "../takes.ts";
 
 const count = countImpl as unknown as typeof C.count;
 
@@ -65,19 +65,41 @@ function requireOptions<T extends object>(options: unknown, what: string): T {
   return options as T;
 }
 
+function isFrameLike(v: unknown): boolean {
+  return Boolean(
+    v &&
+      typeof v === "object" &&
+      typeof (v as { untyped?: unknown }).untyped === "function" &&
+      typeof (v as { assign?: unknown }).assign === "function",
+  );
+}
+
 function requireFrame<S extends Schema>(frame: unknown, what: string): Frame<S> {
-  if (
-    !frame ||
-    typeof frame !== "object" ||
-    typeof (frame as { untyped?: unknown }).untyped !== "function" ||
-    typeof (frame as { assign?: unknown }).assign !== "function"
-  ) {
+  if (!isFrameLike(frame)) {
     const got = frame === null ? "null" : frame === undefined ? "undefined" : Array.isArray(frame) ? "array" : typeof frame;
     fail("E-TYPE", `${what}() requires a Frame, got ${got}.`, {
       suggestion: "Pass a chdf Frame (from tableRef(), catalog().table(), or toLocal()) or compose via frame.pipe(...).",
     });
   }
   return frame as Frame<S>;
+}
+
+function dualTs<F>(what: string, keys: string, build: (options: any) => (frame: any) => any): F {
+  const known = keys.split(" ");
+  return ((...args: unknown[]): unknown => {
+    atMost(what, 2, args.length);
+    if (args.length === 0) return build(undefined);
+    if (args.length === 1) {
+      const a0 = args[0];
+      if (isFrameLike(a0)) return build(undefined)(a0);
+      given(a0, what, ...known);
+      return build(a0);
+    }
+    const frame = requireFrame(args[0], what);
+    const a1 = args[1];
+    given(a1, what, ...known);
+    return build(a1)(frame);
+  }) as unknown as F;
 }
 
 function requirePrefix(prefix: unknown, fallback: string, what: string): string {
@@ -156,11 +178,11 @@ function ohlcvImpl<
  * OHLCV (open, high, low, close, optional volume & vwap, count) bar aggregation over a time column (§5.6).
  * Expands to core `resample().agg()` with exact `PreserveCol` / `SumCol` / `MeanCol` / `CountCol` output typing.
  */
-export const ohlcv: typeof C.ts.ohlcv = /* @__PURE__ */ takes(
+export const ohlcv: typeof C.ts.ohlcv = /* @__PURE__ */ dualTs(
   "ts.ohlcv",
-  "1 on every price size by orderBy tz label fill",
-  ohlcvImpl as (...args: never[]) => unknown,
-) as unknown as typeof C.ts.ohlcv;
+  "on every price size by orderBy tz label fill",
+  ohlcvImpl,
+);
 
 // ---- ts.rollingStats --------------------------------------------------------
 
@@ -208,11 +230,11 @@ function rollingStatsImpl<
 }
 
 /** Assign rolling mean, sample std, min, and max columns over either a fixed time window or a row window. */
-export const rollingStats: typeof C.ts.rollingStats = /* @__PURE__ */ takes(
+export const rollingStats: typeof C.ts.rollingStats = /* @__PURE__ */ dualTs(
   "ts.rollingStats",
-  "1 window on closed rows orderBy value by minPeriods prefix",
-  rollingStatsImpl as (...args: never[]) => unknown,
-) as unknown as typeof C.ts.rollingStats;
+  "window on closed rows orderBy value by minPeriods prefix",
+  rollingStatsImpl,
+);
 
 // ---- ts.returns -------------------------------------------------------------
 
@@ -245,11 +267,11 @@ function returnsImpl<
 }
 
 /** Assign simple percentage returns (`pctChange`) or differences (`diff`) over a numeric series. */
-export const returns: typeof C.ts.returns = /* @__PURE__ */ takes(
+export const returns: typeof C.ts.returns = /* @__PURE__ */ dualTs(
   "ts.returns",
-  "1 value periods kind by on orderBy as",
-  returnsImpl as (...args: never[]) => unknown,
-) as unknown as typeof C.ts.returns;
+  "value periods kind by on orderBy as",
+  returnsImpl,
+);
 
 // ---- ts.zscore --------------------------------------------------------------
 
@@ -294,11 +316,11 @@ function zscoreImpl<
 }
 
 /** Assign rolling z-score `(x - mean(x)) / std(x)` over a fixed time window or a row window. */
-export const zscore: typeof C.ts.zscore = /* @__PURE__ */ takes(
+export const zscore: typeof C.ts.zscore = /* @__PURE__ */ dualTs(
   "ts.zscore",
-  "1 window on closed rows orderBy value by minPeriods as",
-  zscoreImpl as (...args: never[]) => unknown,
-) as unknown as typeof C.ts.zscore;
+  "window on closed rows orderBy value by minPeriods as",
+  zscoreImpl,
+);
 
 // ---- ts.vwap ----------------------------------------------------------------
 
@@ -354,11 +376,11 @@ function vwapImpl<
 }
 
 /** Assign cumulative or rolling volume-weighted average price (`price.wavg(size)`). */
-export const vwap: typeof C.ts.vwap = /* @__PURE__ */ takes(
+export const vwap: typeof C.ts.vwap = /* @__PURE__ */ dualTs(
   "ts.vwap",
-  "1 price size window on closed rows by orderBy minPeriods as",
-  vwapImpl as (...args: never[]) => unknown,
-) as unknown as typeof C.ts.vwap;
+  "price size window on closed rows by orderBy minPeriods as",
+  vwapImpl,
+);
 
 // ---- ts.lagFeatures ---------------------------------------------------------
 
@@ -398,13 +420,13 @@ function lagFeaturesImpl<
 }
 
 /** Assign one lagged column `${prefix}${n}` per offset in `lags` via core `shift()`. */
-export const lagFeatures: typeof C.ts.lagFeatures = /* @__PURE__ */ takes(
+export const lagFeatures: typeof C.ts.lagFeatures = /* @__PURE__ */ dualTs(
   "ts.lagFeatures",
-  "1 value lags by on orderBy prefix",
-  lagFeaturesImpl as (...args: never[]) => unknown,
-) as unknown as typeof C.ts.lagFeatures;
+  "value lags by on orderBy prefix",
+  lagFeaturesImpl,
+);
 
-/** Namespace object for `frame.pipe(ts.ohlcv(...))` usage (§5.6). */
+/** Namespace object for `frame.pipe(ts.ohlcv(...))` and direct `ts.ohlcv(frame, ...)` usage (§5.6, decision 0220). */
 export const ts: typeof C.ts = /* @__PURE__ */ Object.freeze({
   ohlcv,
   rollingStats,

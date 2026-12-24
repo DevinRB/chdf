@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
-import { canonicalize, ChdfError, connect, loadPlan, planHash, rollup, t, tableRef, toLocal, type ColType, type CountCol, type Frame, type Table, type TBool, type TFloat, type TStr, type TTime } from "../src/index.ts";
+import { canonicalize, ChdfError, connect, loadPlan, planHash, rollup, t, tableRef, toLocal, type ColType, type CountCol, type Frame, type LocalFrame, type Table, type TBool, type TFloat, type TStr, type TTime } from "../src/index.ts";
 import { fromRows } from "../src/io.ts";
 import {
   abTest,
@@ -1513,6 +1513,77 @@ test("§5.6, L9, L11, L12 [fixture]: (decision 0190, #573) analytics uniform on 
   assert.equal(planHash(loadPlan(canonicalize(qProp.toIR()), { mode: "safe" })), planHash(qProp.toIR()));
   assert.equal(db.run(qProp).length, 3);
 });
+
+test("§5.6, L1, L10 [fixture]: dual-mode analytics transforms match pipe SQL, preserve Frame/LocalFrame types, and reject invalid arguments (#628, decision 0220)", () => {
+  const fOpts = { steps: [{ name: "view", match: "view" }, { name: "buy", match: "buy" }], window: "1h" } as const;
+  const rOpts = { startEvent: "signup", returnEvent: "active", every: "1d", periods: 3 } as const;
+  const sOpts = { gap: "30m" } as const;
+  const abPropOpts = { variant: "variant" } as const;
+  const abContOpts = { variant: "variant", metric: "spend" } as const;
+
+  const pairs = [
+    [funnel(funnelEvents, fOpts), funnelEvents.pipe(funnel(fOpts))],
+    [retention(retEvents, rOpts), retEvents.pipe(retention(rOpts))],
+    [sessionize(sessEvents), sessEvents.pipe(sessionize())],
+    [sessionize(sessEvents, sOpts), sessEvents.pipe(sessionize(sOpts))],
+    [dauMau(activeEvents), activeEvents.pipe(dauMau())],
+    [dauMau(activeEvents, { on: "timestamp" }), activeEvents.pipe(dauMau({ on: "timestamp" }))],
+    [abTest(abTbl), abTbl.pipe(abTest())],
+    [abTest(abTbl, abPropOpts), abTbl.pipe(abTest(abPropOpts))],
+    [abTest(abTbl, abContOpts), abTbl.pipe(abTest(abContOpts))],
+  ] as const;
+
+  for (const [direct, piped] of pairs) {
+    assert.deepEqual(direct.sql(), piped.sql());
+    assert.equal(planHash(direct.toIR()), planHash(piped.toIR()));
+  }
+
+  // LocalFrame preservation & execution parity (plus E-UNSUPPORTED-LOCAL on server-only funnel)
+  const locEv = toLocal(
+    fromRows(
+      [
+        { user_id: "u1", timestamp: "2026-01-01T00:00:00Z", event: "signup" },
+        { user_id: "u1", timestamp: "2026-01-02T00:00:00Z", event: "active" },
+        { user_id: "u1", timestamp: "2026-01-02T01:00:00Z", event: "active" },
+      ],
+      { columns: { user_id: t.String, timestamp: t.DateTime("UTC"), event: t.String } },
+    ),
+  );
+  const locAb = toLocal(
+    fromRows(
+      [
+        { variant: "control", converted: true, spend: 10 },
+        { variant: "control", converted: false, spend: 12 },
+        { variant: "winner", converted: true, spend: 20 },
+        { variant: "winner", converted: true, spend: 22 },
+      ],
+      { columns: { variant: t.String, converted: t.Bool, spend: t.Float64 } },
+    ),
+  );
+
+  assert.throws(() => funnel(locEv, fOpts), (e: unknown) => e instanceof ChdfError && e.code === "E-UNSUPPORTED-LOCAL");
+  const lRet: LocalFrame<any> = retention(locEv, rOpts);
+  const lSess: LocalFrame<any> = sessionize(locEv, sOpts);
+  const lDau: LocalFrame<any> = dauMau(locEv);
+  const lAbProp: LocalFrame<any> = abTest(locAb);
+  const lAbCont: LocalFrame<any> = abTest(locAb, abContOpts);
+
+  assert.deepEqual(lRet.collect().toObjects(), locEv.pipe(retention(rOpts)).collect().toObjects());
+  assert.deepEqual(lSess.collect().toObjects(), locEv.pipe(sessionize(sOpts)).collect().toObjects());
+  assert.deepEqual(lDau.collect().toObjects(), locEv.pipe(dauMau()).collect().toObjects());
+  assert.deepEqual(lAbProp.collect().toObjects(), locAb.pipe(abTest()).collect().toObjects());
+  assert.deepEqual(lAbCont.collect().toObjects(), locAb.pipe(abTest(abContOpts)).collect().toObjects());
+
+  // Invalid arguments reject with E-TYPE
+  for (const fn of [funnel, retention, sessionize, dauMau, abTest] as const) {
+    assert.throws(() => (fn as (...a: unknown[]) => unknown)(42, {}), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+    assert.throws(() => (fn as (...a: unknown[]) => unknown)(retEvents, { bogus: 1 }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+    assert.throws(() => (fn as (...a: unknown[]) => unknown)(retEvents, {}, "extra"), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  }
+  assert.throws(() => (funnel as (...a: unknown[]) => unknown)(funnelEvents), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (retention as (...a: unknown[]) => unknown)(retEvents), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+});
+
 
 
 

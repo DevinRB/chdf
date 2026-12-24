@@ -108,15 +108,7 @@ export function nonInferredEntityKeys(frame: AnyFrame): readonly string[] | unde
   return undefined;
 }
 
-/** True when `v` looks like a chdf `Frame` or `LocalFrame` (duck-typed without importing `Fr`). */
-export function isFrameLike(v: unknown): v is AnyFrame {
-  return Boolean(
-    v &&
-      typeof v === "object" &&
-      typeof (v as { untyped?: unknown }).untyped === "function" &&
-      typeof (v as { assign?: unknown }).assign === "function",
-  );
-}
+export { isFrameLike } from "./_cols.ts";
 
 /** True when `v` is a plain JS options record (cross-realm safe, matching `src/takes.ts`). */
 export function isPlainRecord(v: unknown): v is Record<string, unknown> {

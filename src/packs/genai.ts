@@ -43,7 +43,7 @@ import { ascSpec, count as countImpl, descSpec, literal, when as whenImpl } from
 import { given, takes } from "../takes.ts";
 import { t as tImpl, type RType } from "../types.ts";
 import { fixedDuration } from "../value.ts";
-import { requireCol, requireFrame, requirePrefix } from "./_cols.ts";
+import { dualFrame, requireCol, requireFrame, requirePrefix } from "./_cols.ts";
 import {
   DAY_NS,
   additiveRole,
@@ -72,7 +72,17 @@ import {
   unitScale,
   withOptionalRoles,
 } from "./_shared.ts";
-import type { KeysOf, OptionalBucketCol, PackAggSchema, PackAssign, PackDurationUnit, QuantileCols, SchemaOfFrame } from "./_types.ts";
+import type {
+  FrameLike,
+  KeysOf,
+  OptionalBucketCol,
+  PackAggSchema,
+  PackAssign,
+  PackDurationUnit,
+  QuantileCols,
+  SameFrame,
+  SchemaOfFrame,
+} from "./_types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
 const count = countImpl as unknown as typeof C.count;
@@ -754,16 +764,27 @@ function parseCustomAttrs(raw: unknown, prefix: string): readonly ResolvedAttr[]
  * plus optional `custom` keys) from a `Map(String, String)` `SpanAttributes` column into typed scalar columns
  * with safe `NULL` handling when keys are absent or empty — or pass through untouched if columns are already flattened.
  */
-export const withGenAiAttrs: <
-  S extends Schema = DynamicSchema,
-  const Prefix extends string = "",
-  const Overwrite extends boolean = false,
-  const Custom extends Readonly<Record<string, string | GenAiAttrSpec>> | undefined = undefined,
->(
-  opts?: WithGenAiAttrsOptions<Prefix, Overwrite, Custom>,
-) => FrameFn<S, WithGenAiAttrsSchema<S, Prefix, Overwrite, Custom>> = /* @__PURE__ */ takes(
+export const withGenAiAttrs: {
+  <
+    F extends FrameLike,
+    const Prefix extends string = "",
+    const Overwrite extends boolean = false,
+    const Custom extends Readonly<Record<string, string | GenAiAttrSpec>> | undefined = undefined,
+  >(
+    frame: F,
+    opts?: WithGenAiAttrsOptions<Prefix, Overwrite, Custom>,
+  ): SameFrame<F, WithGenAiAttrsSchema<SchemaOfFrame<F>, Prefix, Overwrite, Custom>>;
+  <
+    S extends Schema = DynamicSchema,
+    const Prefix extends string = "",
+    const Overwrite extends boolean = false,
+    const Custom extends Readonly<Record<string, string | GenAiAttrSpec>> | undefined = undefined,
+  >(
+    opts?: WithGenAiAttrsOptions<Prefix, Overwrite, Custom>,
+  ): FrameFn<S, WithGenAiAttrsSchema<S, Prefix, Overwrite, Custom>>;
+} = /* @__PURE__ */ dualFrame(
   "genai.withGenAiAttrs",
-  "1 attrs prefix ttftUnit overwrite custom",
+  "attrs prefix ttftUnit overwrite custom",
   <
     S extends Schema = DynamicSchema,
     const Prefix extends string = "",
@@ -863,17 +884,29 @@ export const withGenAiAttrs: <
  * zero-guarded `cache_hit_rate` (`cached / input`), `avg_input_tokens`, `avg_output_tokens`,
  * and `error_rate` grouped by `model` (plus optional `by` dimensions and `every` time bucket).
  */
-export const tokenUsage: <
-  S extends Schema = DynamicSchema,
-  const Model extends string = "model",
-  const BucketAs extends string = "bucket",
-  const Every extends FixedDurationInput | undefined = undefined,
-  const By extends string | readonly string[] | undefined = undefined,
->(
-  opts?: TokenUsageOptions<Model, BucketAs, Every, By>,
-) => FrameFn<S, TokenUsageSchema<S, Model, BucketAs, Every, By>> = /* @__PURE__ */ takes(
+export const tokenUsage: {
+  <
+    F extends FrameLike,
+    const Model extends string = "model",
+    const BucketAs extends string = "bucket",
+    const Every extends FixedDurationInput | undefined = undefined,
+    const By extends string | readonly string[] | undefined = undefined,
+  >(
+    frame: F,
+    opts?: TokenUsageOptions<Model, BucketAs, Every, By>,
+  ): SameFrame<F, TokenUsageSchema<SchemaOfFrame<F>, Model, BucketAs, Every, By>>;
+  <
+    S extends Schema = DynamicSchema,
+    const Model extends string = "model",
+    const BucketAs extends string = "bucket",
+    const Every extends FixedDurationInput | undefined = undefined,
+    const By extends string | readonly string[] | undefined = undefined,
+  >(
+    opts?: TokenUsageOptions<Model, BucketAs, Every, By>,
+  ): FrameFn<S, TokenUsageSchema<S, Model, BucketAs, Every, By>>;
+} = /* @__PURE__ */ dualFrame(
   "genai.tokenUsage",
-  "1 model inputTokens outputTokens cachedTokens status errorCode time on every tz bucketAs by",
+  "model inputTokens outputTokens cachedTokens status errorCode time on every tz bucketAs by",
   <
     S extends Schema = DynamicSchema,
     const Model extends string = "model",
@@ -1421,19 +1454,33 @@ export const costAttribution: CostAttributionFn = /* @__PURE__ */ takes(
  * optional time-to-first-token percentiles (`ttft_p50_ms`, `ttft_p95_ms`), and zero-guarded
  * decode throughput `tokens_per_sec`, with all latency/throughput outputs tagged `nonAdditive`.
  */
-export const latencyMetrics: <
-  S extends Schema = DynamicSchema,
-  const By extends string | readonly string[] | undefined = undefined,
-  const BucketAs extends string = "bucket",
-  const Every extends FixedDurationInput | undefined = undefined,
-  const Quantiles extends readonly number[] | undefined = undefined,
-  const Ttft extends string | undefined = undefined,
-  const Model extends string = "model",
->(
-  opts?: LatencyMetricsOptions<By, BucketAs, Every, Quantiles, Ttft, Model>,
-) => FrameFn<S, LatencyMetricsSchema<S, By, BucketAs, Every, Quantiles, Ttft, Model>> = /* @__PURE__ */ takes(
+export const latencyMetrics: {
+  <
+    F extends FrameLike,
+    const By extends string | readonly string[] | undefined = undefined,
+    const BucketAs extends string = "bucket",
+    const Every extends FixedDurationInput | undefined = undefined,
+    const Quantiles extends readonly number[] | undefined = undefined,
+    const Ttft extends string | undefined = undefined,
+    const Model extends string = "model",
+  >(
+    frame: F,
+    opts?: LatencyMetricsOptions<By, BucketAs, Every, Quantiles, Ttft, Model>,
+  ): SameFrame<F, LatencyMetricsSchema<SchemaOfFrame<F>, By, BucketAs, Every, Quantiles, Ttft, Model>>;
+  <
+    S extends Schema = DynamicSchema,
+    const By extends string | readonly string[] | undefined = undefined,
+    const BucketAs extends string = "bucket",
+    const Every extends FixedDurationInput | undefined = undefined,
+    const Quantiles extends readonly number[] | undefined = undefined,
+    const Ttft extends string | undefined = undefined,
+    const Model extends string = "model",
+  >(
+    opts?: LatencyMetricsOptions<By, BucketAs, Every, Quantiles, Ttft, Model>,
+  ): FrameFn<S, LatencyMetricsSchema<S, By, BucketAs, Every, Quantiles, Ttft, Model>>;
+} = /* @__PURE__ */ dualFrame(
   "genai.latencyMetrics",
-  "1 model duration durationUnit outputTokens ttft ttftUnit by time on every tz bucketAs quantiles approx",
+  "model duration durationUnit outputTokens ttft ttftUnit by time on every tz bucketAs quantiles approx",
   <
     S extends Schema = DynamicSchema,
     const By extends string | readonly string[] | undefined = undefined,
@@ -1584,15 +1631,25 @@ export const latencyMetrics: <
  * `p90_score`, `std_score`) across `by` dimensions (default `["model"]`). Tags all score and rate metrics as
  * `nonAdditive` via `withRoles()` so `rollup()` refuses unsafe re-averaging.
  */
-export const evalSummary: <
-  S extends Schema = DynamicSchema,
-  const By extends string | readonly string[] | undefined = undefined,
-  const Model extends string = "model",
->(
-  opts?: EvalSummaryOptions<By, Model>,
-) => FrameFn<S, EvalSummarySchema<S, By, Model>> = /* @__PURE__ */ takes(
+export const evalSummary: {
+  <
+    F extends FrameLike,
+    const By extends string | readonly string[] | undefined = undefined,
+    const Model extends string = "model",
+  >(
+    frame: F,
+    opts?: EvalSummaryOptions<By, Model>,
+  ): SameFrame<F, EvalSummarySchema<SchemaOfFrame<F>, By, Model>>;
+  <
+    S extends Schema = DynamicSchema,
+    const By extends string | readonly string[] | undefined = undefined,
+    const Model extends string = "model",
+  >(
+    opts?: EvalSummaryOptions<By, Model>,
+  ): FrameFn<S, EvalSummarySchema<S, By, Model>>;
+} = /* @__PURE__ */ dualFrame(
   "genai.evalSummary",
-  "1 model score passThreshold by",
+  "model score passThreshold by",
   <
     S extends Schema = DynamicSchema,
     const By extends string | readonly string[] | undefined = undefined,
@@ -1665,14 +1722,17 @@ export const evalSummary: <
  * Aggregate multi-step agent/tool-call spans by `TraceId`: `span_count`, `llm_calls`, `tool_calls`,
  * `max_depth`, `root_operation`, `total_tokens`, `total_duration_ms`, `has_error`, `first_ts`, and `last_ts`.
  */
-export const agentTraceTree: <
-  S extends Schema = DynamicSchema,
-  const TraceId extends string | undefined = undefined,
->(
-  opts?: AgentTraceTreeOptions<TraceId>,
-) => FrameFn<S, AgentTraceTreeSchema<S, TraceId>> = /* @__PURE__ */ takes(
+export const agentTraceTree: {
+  <F extends FrameLike, const TraceId extends string | undefined = undefined>(
+    frame: F,
+    opts?: AgentTraceTreeOptions<TraceId>,
+  ): SameFrame<F, AgentTraceTreeSchema<SchemaOfFrame<F>, TraceId>>;
+  <S extends Schema = DynamicSchema, const TraceId extends string | undefined = undefined>(
+    opts?: AgentTraceTreeOptions<TraceId>,
+  ): FrameFn<S, AgentTraceTreeSchema<S, TraceId>>;
+} = /* @__PURE__ */ dualFrame(
   "genai.agentTraceTree",
-  "1 traceId spanId parentSpanId time on duration durationUnit operation inputTokens outputTokens status errorCode depth llmOperations toolOperations",
+  "traceId spanId parentSpanId time on duration durationUnit operation inputTokens outputTokens status errorCode depth llmOperations toolOperations",
   <
     S extends Schema = DynamicSchema,
     const TraceId extends string | undefined = undefined,

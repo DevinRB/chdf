@@ -6,6 +6,7 @@ import type {
   Schema,
   TBool,
 } from "../../../spec/contracts.ts";
+import type { FrameLike, SameFrame, SchemaOfFrame } from "../_types.ts";
 import type {
   QfNumInput,
   QfFloatExpr,
@@ -18,7 +19,7 @@ import type {
 import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
 import { takes } from "../../takes.ts";
-import { requireCol, requireColOrConst, requireFrame, requirePrefix } from "../_cols.ts";
+import { dualFrame, requireCol, requireColOrConst, requireFrame, requirePrefix } from "../_cols.ts";
 import { INV_SQRT_2, asFloatExpr } from "../_shared.ts";
 import { lit, t, when } from "./helpers.ts";
 
@@ -169,14 +170,17 @@ export const bsGreeks: (opts: BsGreeksOptions) => BsGreeks = /* @__PURE__ */ tak
  * Cuts transcendental calls per row from ~83 down to 6–7 while matching `bsGreeks()` to `<1e-12`,
  * returns `NULL` when `spot <= 0`, `strike <= 0`, `vol <= 0`, or `time <= 0`, and supports `convention: "math" | "desk"`.
  */
-export const withBsGreeks: <
-  S extends Schema = DynamicSchema,
-  const Prefix extends string = "",
->(
-  opts: WithBsGreeksOptions<Prefix>,
-) => FrameFn<S, WithBsGreeksSchema<S, Prefix>> = /* @__PURE__ */ takes(
+export const withBsGreeks: {
+  <F extends FrameLike, const Prefix extends string = "">(
+    frame: F,
+    opts: WithBsGreeksOptions<Prefix>,
+  ): SameFrame<F, WithBsGreeksSchema<SchemaOfFrame<F>, Prefix>>;
+  <S extends Schema = DynamicSchema, const Prefix extends string = "">(
+    opts: WithBsGreeksOptions<Prefix>,
+  ): FrameFn<S, WithBsGreeksSchema<S, Prefix>>;
+} = /* @__PURE__ */ dualFrame(
   "qf.withBsGreeks",
-  "1 spot strike rate vol time kind dividend convention prefix",
+  "spot strike rate vol time kind dividend convention prefix",
   <
     S extends Schema = DynamicSchema,
     const Prefix extends string = "",

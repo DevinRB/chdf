@@ -8,6 +8,7 @@ import type {
   TFloat,
   TInt,
 } from "../../../spec/contracts.ts";
+import type { FrameLike, SameFrame, SchemaOfFrame } from "../_types.ts";
 import type {
   QfFloatExpr,
   ZSpreadSchema,
@@ -23,7 +24,7 @@ import type {
 import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
 import { given, takes } from "../../takes.ts";
-import { requireColOrConst, requireFrame } from "../_cols.ts";
+import { dualFrame, requireColOrConst, requireFrame } from "../_cols.ts";
 import { asFloatExpr, nonAdditiveRole, withOptionalRoles } from "../_shared.ts";
 import { normCdf } from "./bs.ts";
 import { clampExpr, colOrConst, lit, solveFixedBondYield, t, when } from "./helpers.ts";
@@ -92,14 +93,17 @@ const asFloatArr = (col: unknown): QfFloatArrExpr => col as QfFloatArrExpr;
  * Cash-flow schedules lower via precomputed loop-invariant arrays and `arr.map`/`arr.at`/`arr.sum`,
  * keeping AST and SQL size strictly O(iterations) independent of cash-flow count (decision 0128).
  */
-export const zSpread: <
-  S extends Schema = DynamicSchema,
-  const As extends string = "z_spread",
->(
-  opts: ZSpreadOptions<As>,
-) => FrameFn<S, ZSpreadSchema<S, As>> = /* @__PURE__ */ takes(
+export const zSpread: {
+  <F extends FrameLike, const As extends string = "z_spread">(
+    frame: F,
+    opts: ZSpreadOptions<As>,
+  ): SameFrame<F, ZSpreadSchema<SchemaOfFrame<F>, As>>;
+  <S extends Schema = DynamicSchema, const As extends string = "z_spread">(
+    opts: ZSpreadOptions<As>,
+  ): FrameFn<S, ZSpreadSchema<S, As>>;
+} = /* @__PURE__ */ dualFrame(
   "qf.zSpread",
-  "1 price as initial min max iterations tolerance nullOnNonConverged couponRate maturity zeroRate face frequency cashFlows compounding",
+  "price as initial min max iterations tolerance nullOnNonConverged couponRate maturity zeroRate face frequency cashFlows compounding",
   <
     S extends Schema = DynamicSchema,
     const As extends string = "z_spread",

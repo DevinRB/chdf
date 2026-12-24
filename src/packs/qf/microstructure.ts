@@ -8,6 +8,8 @@ import type {
   TFloat,
 } from "../../../spec/contracts.ts";
 import type {
+  FrameLike,
+  SameFrame,
   SchemaOfFrame,
 } from "../_types.ts";
 import type {
@@ -23,7 +25,7 @@ import type {
 import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
 import { takes } from "../../takes.ts";
-import { isDecimalCol, requireCol, requireFrame, requirePrefix } from "../_cols.ts";
+import { dualFrame, isDecimalCol, requireCol, requireFrame, requirePrefix } from "../_cols.ts";
 import {
   asFloatExpr,
   frameColsOf,
@@ -183,15 +185,17 @@ export const executionVsMid: <
  * Causal running peak and drawdown (`<prefix>peak`, `<prefix>drawdown`, `<prefix>drawdown_pct`).
  * Certified causal by `checkCausal()`.
  */
-export const drawdown: <
-  S extends Schema,
-  const K extends NumericKey<S>,
-  const Prefix extends string = "",
->(
-  opts: DrawdownOptions<S, K, Prefix>,
-) => FrameFn<S, DrawdownSchema<S, K, Prefix>> = /* @__PURE__ */ takes(
+export const drawdown: {
+  <F extends FrameLike, const K extends NumericKey<SchemaOfFrame<F>>, const Prefix extends string = "">(
+    frame: F,
+    opts: DrawdownOptions<SchemaOfFrame<F>, K, Prefix>,
+  ): SameFrame<F, DrawdownSchema<SchemaOfFrame<F>, K, Prefix>>;
+  <S extends Schema, const K extends NumericKey<S>, const Prefix extends string = "">(
+    opts: DrawdownOptions<S, K, Prefix>,
+  ): FrameFn<S, DrawdownSchema<S, K, Prefix>>;
+} = /* @__PURE__ */ dualFrame(
   "qf.drawdown",
-  "1 value on by orderBy prefix",
+  "value on by orderBy prefix",
   <
     S extends Schema,
     const K extends NumericKey<S>,
@@ -258,15 +262,17 @@ export const drawdown: <
  * Causal trailing realized volatility over log-returns (`ln(p_t / p_{t-1})`), annualized by `sqrt(annualize)`
  * (default `252`). Certified causal by `checkCausal()`.
  */
-export const realizedVol: <
-  S extends Schema,
-  const K extends NumericKey<S>,
-  const As extends string = "realized_vol",
->(
-  opts: RealizedVolOptions<S, K, As>,
-) => FrameFn<S, RealizedVolSchema<S, As>> = /* @__PURE__ */ takes(
+export const realizedVol: {
+  <F extends FrameLike, const K extends NumericKey<SchemaOfFrame<F>>, const As extends string = "realized_vol">(
+    frame: F,
+    opts: RealizedVolOptions<SchemaOfFrame<F>, K, As>,
+  ): SameFrame<F, RealizedVolSchema<SchemaOfFrame<F>, As>>;
+  <S extends Schema, const K extends NumericKey<S>, const As extends string = "realized_vol">(
+    opts: RealizedVolOptions<S, K, As>,
+  ): FrameFn<S, RealizedVolSchema<S, As>>;
+} = /* @__PURE__ */ dualFrame(
   "qf.realizedVol",
-  "1 price on by orderBy window rows minPeriods annualize ddof method zeroMean as",
+  "price on by orderBy window rows minPeriods annualize ddof method zeroMean as",
   <
     S extends Schema,
     const K extends NumericKey<S>,

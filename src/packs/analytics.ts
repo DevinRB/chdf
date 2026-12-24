@@ -47,7 +47,7 @@ import { ascSpec, count as countImpl, literal, serverCall, when as whenImpl, zon
 import { takes } from "../takes.ts";
 import { t as tImpl, type RType } from "../types.ts";
 import { duration, fixedDuration } from "../value.ts";
-import { requireCol, requireFrame } from "./_cols.ts";
+import { dualFrame, requireCol, requireFrame } from "./_cols.ts";
 import {
   DAY_NS,
   INV_SQRT_2,
@@ -65,7 +65,14 @@ import {
   strListOf,
   withOptionalRoles,
 } from "./_shared.ts";
-import type { KeysOf, PackAggSchema, PackAssign, SchemaOfFrame } from "./_types.ts";
+import type {
+  FrameLike,
+  KeysOf,
+  PackAggSchema,
+  PackAssign,
+  SameFrame,
+  SchemaOfFrame,
+} from "./_types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
 const count = countImpl as unknown as typeof C.count;
@@ -806,15 +813,31 @@ function normalizeFunnelSteps(rawSteps: unknown): readonly NormalizedStep[] {
  * - `<step>_dropoff` (`k >= 2`): step drop-off `1 - <step>_conv` (`nonAdditive`, zero-guarded)
  */
 export const funnel: {
+  <
+    F extends FrameLike,
+    const Steps extends readonly NamedFunnelStep[],
+    const By extends string | readonly string[] | undefined = undefined,
+  >(
+    frame: F,
+    opts: FunnelOptions<Steps, By>,
+  ): SameFrame<F, FunnelSchema<SchemaOfFrame<F>, Steps, By>>;
+  <
+    F extends FrameLike,
+    const Steps extends readonly FunnelStep[],
+    const By extends string | readonly string[] | undefined = undefined,
+  >(
+    frame: F,
+    opts: FunnelOptions<Steps, By>,
+  ): SameFrame<F, FunnelSchema<SchemaOfFrame<F>, Steps, By>>;
   <const Steps extends readonly NamedFunnelStep[], const By extends string | readonly string[] | undefined = undefined>(
     opts: FunnelOptions<Steps, By>,
   ): <S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<FunnelSchema<S, Steps, By>>;
   <const Steps extends readonly FunnelStep[], const By extends string | readonly string[] | undefined = undefined>(
     opts: FunnelOptions<Steps, By>,
   ): <S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<FunnelSchema<S, Steps, By>>;
-} = /* @__PURE__ */ takes(
+} = /* @__PURE__ */ dualFrame(
   "analytics.funnel",
-  "1 steps window entity time on event by mode",
+  "steps window entity time on event by mode",
   <const Steps extends readonly FunnelStep[], const By extends string | readonly string[] | undefined = undefined>(
     opts: FunnelOptions<Steps, By>,
   ): (<S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<FunnelSchema<S, Steps, By>>) => {
@@ -978,15 +1001,26 @@ export const funnel: {
  * are counted once; users who never return remain in `cohort_size` and yield `0`, never `NULL`), and tags
  * retention rates `r0..rN` via `withRoles()` as `ratio` measures so `rollup()` recomputes `sum(pK) / sum(cohort_size)`.
  */
-export const retention: <
-  const Periods extends number = number,
-  const By extends string | readonly string[] | undefined = undefined,
-  const Time extends string | undefined = undefined,
->(
-  opts: RetentionOptions<Periods, By, Time>,
-) => <S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<RetentionSchema<S, Periods, By, Time>> = /* @__PURE__ */ takes(
+export const retention: {
+  <
+    F extends FrameLike,
+    const Periods extends number = number,
+    const By extends string | readonly string[] | undefined = undefined,
+    const Time extends string | undefined = undefined,
+  >(
+    frame: F,
+    opts: RetentionOptions<Periods, By, Time>,
+  ): SameFrame<F, RetentionSchema<SchemaOfFrame<F>, Periods, By, Time>>;
+  <
+    const Periods extends number = number,
+    const By extends string | readonly string[] | undefined = undefined,
+    const Time extends string | undefined = undefined,
+  >(
+    opts: RetentionOptions<Periods, By, Time>,
+  ): <S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<RetentionSchema<S, Periods, By, Time>>;
+} = /* @__PURE__ */ dualFrame(
   "analytics.retention",
-  "1 periods every weekStart tz entity time on event startEvent returnEvent by",
+  "periods every weekStart tz entity time on event startEvent returnEvent by",
   <
     const Periods extends number = number,
     const By extends string | readonly string[] | undefined = undefined,
@@ -1136,16 +1170,27 @@ export const retention: <
  * assigns 1-based causal `session_num` (`cumSum(isNewSession)`), and builds deterministic `session_id`.
  * When `summarize: true`, aggregates into per-session `session_start`, `session_end`, `duration_s`, and `event_count`.
  */
-export const sessionize: <
-  S extends Schema = DynamicSchema,
-  const SessionNumCol extends string = "session_num",
-  const SessionIdCol extends string = "session_id",
-  const Summarize extends boolean = false,
->(
-  opts?: SessionizeOptions<SessionNumCol, SessionIdCol, Summarize>,
-) => FrameFn<S, SessionizeSchema<S, SessionNumCol, SessionIdCol, Summarize>> = /* @__PURE__ */ takes(
+export const sessionize: {
+  <
+    F extends FrameLike,
+    const SessionNumCol extends string = "session_num",
+    const SessionIdCol extends string = "session_id",
+    const Summarize extends boolean = false,
+  >(
+    frame: F,
+    opts?: SessionizeOptions<SessionNumCol, SessionIdCol, Summarize>,
+  ): SameFrame<F, SessionizeSchema<SchemaOfFrame<F>, SessionNumCol, SessionIdCol, Summarize>>;
+  <
+    S extends Schema = DynamicSchema,
+    const SessionNumCol extends string = "session_num",
+    const SessionIdCol extends string = "session_id",
+    const Summarize extends boolean = false,
+  >(
+    opts?: SessionizeOptions<SessionNumCol, SessionIdCol, Summarize>,
+  ): FrameFn<S, SessionizeSchema<S, SessionNumCol, SessionIdCol, Summarize>>;
+} = /* @__PURE__ */ dualFrame(
   "analytics.sessionize",
-  "1 gap entity time on sessionIdCol sessionNumCol summarize by tieBreak",
+  "gap entity time on sessionIdCol sessionNumCol summarize by tieBreak",
   <
     S extends Schema = DynamicSchema,
     const SessionNumCol extends string = "session_num",
@@ -1326,15 +1371,25 @@ export const sessionize: <
  * (or approximate HLL distinct counts when `approx: true`), zero-guards ratios, and tags all outputs
  * as `nonAdditive` via `withRoles()` so `rollup()` never sums distinct active-user counts or averages ratios across days.
  */
-export const dauMau: <
-  S extends Schema = DynamicSchema,
-  const By extends string | readonly string[] | undefined = undefined,
-  const Time extends string | undefined = undefined,
->(
-  opts?: DauMauOptions<By, Time>,
-) => FrameFn<S, DauMauSchema<S, By, Time>> = /* @__PURE__ */ takes(
+export const dauMau: {
+  <
+    F extends FrameLike,
+    const By extends string | readonly string[] | undefined = undefined,
+    const Time extends string | undefined = undefined,
+  >(
+    frame: F,
+    opts?: DauMauOptions<By, Time>,
+  ): SameFrame<F, DauMauSchema<SchemaOfFrame<F>, By, Time>>;
+  <
+    S extends Schema = DynamicSchema,
+    const By extends string | readonly string[] | undefined = undefined,
+    const Time extends string | undefined = undefined,
+  >(
+    opts?: DauMauOptions<By, Time>,
+  ): FrameFn<S, DauMauSchema<S, By, Time>>;
+} = /* @__PURE__ */ dualFrame(
   "analytics.dauMau",
-  "1 entity time on by approx tz",
+  "entity time on by approx tz",
   <
     S extends Schema = DynamicSchema,
     const By extends string | readonly string[] | undefined = undefined,
@@ -1713,6 +1768,24 @@ export const attribution: <
  */
 export const abTest: {
   <
+    F extends FrameLike,
+    const Variant extends string = "variant",
+    const By extends string | readonly string[] | undefined = undefined,
+    const Metric extends string = string,
+  >(
+    frame: F,
+    opts: AbTestOptions<Variant, By, Metric> & { readonly metric: Metric },
+  ): SameFrame<F, AbTestSchema<SchemaOfFrame<F>, Variant, By, Metric>>;
+  <
+    F extends FrameLike,
+    const Variant extends string = "variant",
+    const By extends string | readonly string[] | undefined = undefined,
+  >(
+    frame: F,
+    opts?: AbTestOptions<Variant, By, undefined> & { readonly metric?: undefined },
+  ): SameFrame<F, AbTestSchema<SchemaOfFrame<F>, Variant, By, undefined>>;
+  <F extends FrameLike>(frame: F, opts?: AbTestOptions): SameFrame<F, DynamicSchema>;
+  <
     S extends Schema = DynamicSchema,
     const Variant extends string = "variant",
     const By extends string | readonly string[] | undefined = undefined,
@@ -1728,9 +1801,9 @@ export const abTest: {
     opts?: AbTestOptions<Variant, By, undefined> & { readonly metric?: undefined },
   ): FrameFn<S, AbTestSchema<S, Variant, By, undefined>>;
   <S extends Schema = DynamicSchema>(opts?: AbTestOptions): FrameFn<S, DynamicSchema>;
-} = /* @__PURE__ */ takes(
+} = /* @__PURE__ */ dualFrame(
   "analytics.abTest",
-  "1 variant control converted metric by alpha",
+  "variant control converted metric by alpha",
   <
     S extends Schema = DynamicSchema,
     const Variant extends string = "variant",

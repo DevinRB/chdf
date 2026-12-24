@@ -337,10 +337,10 @@ test("§14, #393: every ts.* entry in docs.json matches runtime takes() option k
   const docsFile = file<DocsFile>("docs.json");
   const tsSrc = read("src/packs/ts.ts");
   const takesByFn = new Map<string, readonly string[]>();
-  for (const m of tsSrc.matchAll(/takes\(\s*"(ts\.\w+)",\s*"1 ([^"]+)"/g)) {
+  for (const m of tsSrc.matchAll(/(?:takes|dualTs)\(\s*"(ts\.\w+)",\s*"(?:1 )?([^"]+)"/g)) {
     takesByFn.set(m[1]!, m[2]!.trim().split(/\s+/));
   }
-  assert.equal(takesByFn.size, 6, "expected 6 ts.* takes() definitions");
+  assert.equal(takesByFn.size, 6, "expected 6 ts.* option-key definitions");
   for (const [fnName, runtimeKeys] of takesByFn) {
     const entryDoc = docsFile.helpers[fnName];
     assert.ok(entryDoc, `missing docs.json helpers.${fnName}`);

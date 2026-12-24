@@ -1471,16 +1471,14 @@ export const questions: readonly Question[] = [
   {
     id: "ci-pack-role-defaults",
     asks: "Per workflow, what are its role-defaulted daily OHLCV bar count and 95% duration CVaR tail summary alongside daily active workflow coverage?",
-    // Exercises ADR 0190 (#573): role-defaulted `ts.ohlcv` (omitted `on` -> `eventTime`), role-defaulted `qf.cvar` (omitted `by` -> `entityKeys`), and `analytics.dauMau` uniform `on` alias.
+    // Exercises ADR 0190 (#573) & ADR 0220 (#628): direct-mode role-defaulted `ts.ohlcv` (omitted `on` -> `eventTime`), role-defaulted `qf.cvar` (omitted `by` -> `entityKeys`), and `analytics.dauMau` uniform `on` alias.
     frame: () => {
-      const bars = completedRuns()
-        .pipe(ts.ohlcv({ every: "1d", price: "duration_s", by: "workflow", orderBy: ["created_at", "id"] }))
+      const bars = ts.ohlcv(completedRuns(), { every: "1d", price: "duration_s", by: "workflow", orderBy: ["created_at", "id"] })
         .groupBy("workflow")
         .agg((r) => ({ bar_days: count(), max_close_s: r.close.max() }));
       // `workflow` group key is inherited at runtime from `completedRuns()`'s `entityKeys` role (decision 0190).
-      const tail = completedRuns().pipe(qf.cvar({ returns: "duration_s", confidence: 0.95 })).untyped();
-      const activeDays = completedRuns()
-        .pipe(analytics.dauMau({ on: "created_at" }))
+      const tail = qf.cvar(completedRuns(), { returns: "duration_s", confidence: 0.95 }).untyped();
+      const activeDays = analytics.dauMau(completedRuns(), { on: "created_at" })
         .agg({ active_days: count() });
       return bars
         .leftJoin(tail, { on: "workflow" })

@@ -19,8 +19,10 @@ import {
   t,
   tableRef,
   toLocal,
+  type LocalFrame,
   type Table,
 } from "../src/index.ts";
+import { fromRows } from "../src/io.ts";
 import {
   balanceSheetRoles,
   breakevenInflation,
@@ -1997,5 +1999,116 @@ test("§5.6, L9, L11, L12 [fixture]: (decision 0190, #573) macro curried vintage
     db.exec(`DROP TABLE IF EXISTS ${DB}.m573_mw`);
   }
 });
+
+test("§5.6, L1, L10 [fixture]: dual-mode macro transforms match pipe SQL, preserve Frame/LocalFrame types, and reject invalid arguments (#628, decision 0220)", () => {
+  const peFrame = tableRef(DB, "m628_pe", {
+    country: t.String,
+    date: t.Date,
+    val: t.Float64,
+  }).withRoles({ eventTime: "date", entityKeys: ["country"], uniqueOrder: true });
+
+  const surpFrame = tableRef(DB, "m628_surp", {
+    series: t.String,
+    date: t.Date,
+    actual: t.Float64,
+    expected: t.Float64,
+  }).withRoles({ eventTime: "date", entityKeys: ["series"], uniqueOrder: true });
+
+  const regFrame = tableRef(DB, "m628_reg", {
+    desk: t.String,
+    regime: t.String,
+    ret: t.Float64,
+  }).withRoles({ entityKeys: ["desk"] });
+
+  const mwFrame = tableRef(DB, "m628_mw", {
+    issuer: t.String,
+    bucket: t.String,
+    principal: t.Float64,
+    coupon: t.Float64,
+  }).withRoles({ entityKeys: ["issuer"] });
+
+  const peOpts = { period: "month", on: "date", by: "country" } as const;
+  const surpOpts = { actual: "actual", expected: "expected", on: "date", by: "series", rows: 3, minPeriods: 2 } as const;
+  const regOpts = { regime: "regime", returns: "ret", by: "desk" } as const;
+  const mwOpts = { bucket: "bucket", principal: "principal", coupon: "coupon", by: "issuer" } as const;
+
+  const pairs = [
+    [periodEndSnapshot(peFrame), peFrame.pipe(periodEndSnapshot())],
+    [periodEndSnapshot(peFrame, peOpts), peFrame.pipe(periodEndSnapshot(peOpts))],
+    [macroSurprise(surpFrame, surpOpts), surpFrame.pipe(macroSurprise(surpOpts))],
+    [regimeAttribution(regFrame, regOpts), regFrame.pipe(regimeAttribution(regOpts))],
+    [maturityWall(mwFrame, mwOpts), mwFrame.pipe(maturityWall(mwOpts))],
+  ] as const;
+
+  for (const [direct, piped] of pairs) {
+    assert.deepEqual(direct.sql(), piped.sql());
+    assert.equal(planHash(direct.toIR()), planHash(piped.toIR()));
+  }
+
+  // LocalFrame preservation & execution parity across all 4 transforms
+  const locPe = toLocal(
+    fromRows(
+      [
+        { country: "US", date: "2026-01-10", val: 10 },
+        { country: "US", date: "2026-01-31", val: 12 },
+        { country: "US", date: "2026-02-28", val: 15 },
+      ],
+      { columns: { country: t.String, date: t.Date, val: t.Float64 } },
+    ),
+  ).withRoles({ eventTime: "date", entityKeys: ["country"], uniqueOrder: true });
+
+  const locSurp = toLocal(
+    fromRows(
+      [
+        { series: "CPI", date: "2026-01-01", actual: 3.1, expected: 3.0 },
+        { series: "CPI", date: "2026-02-01", actual: 2.8, expected: 3.0 },
+        { series: "CPI", date: "2026-03-01", actual: 3.3, expected: 3.0 },
+      ],
+      { columns: { series: t.String, date: t.Date, actual: t.Float64, expected: t.Float64 } },
+    ),
+  ).withRoles({ eventTime: "date", entityKeys: ["series"], uniqueOrder: true });
+
+  const locReg = toLocal(
+    fromRows(
+      [
+        { desk: "rates", regime: "goldilocks", ret: 0.02 },
+        { desk: "rates", regime: "goldilocks", ret: 0.01 },
+        { desk: "rates", regime: "stagflation", ret: -0.01 },
+      ],
+      { columns: { desk: t.String, regime: t.String, ret: t.Float64 } },
+    ),
+  );
+
+  const locMw = toLocal(
+    fromRows(
+      [
+        { issuer: "ACME", bucket: "2026", principal: 100, coupon: 0.05 },
+        { issuer: "ACME", bucket: "2027", principal: 200, coupon: 0.06 },
+      ],
+      { columns: { issuer: t.String, bucket: t.String, principal: t.Float64, coupon: t.Float64 } },
+    ),
+  );
+
+  const lPe: LocalFrame<any> = periodEndSnapshot(locPe);
+  const lSurp: LocalFrame<any> = macroSurprise(locSurp, surpOpts);
+  const lReg: LocalFrame<any> = regimeAttribution(locReg, regOpts);
+  const lMw: LocalFrame<any> = maturityWall(locMw, mwOpts);
+
+  assert.deepEqual(lPe.collect().toObjects(), locPe.pipe(periodEndSnapshot()).collect().toObjects());
+  assert.deepEqual(lSurp.collect().toObjects(), locSurp.pipe(macroSurprise(surpOpts)).collect().toObjects());
+  assert.deepEqual(lReg.collect().toObjects(), locReg.pipe(regimeAttribution(regOpts)).collect().toObjects());
+  assert.deepEqual(lMw.collect().toObjects(), locMw.pipe(maturityWall(mwOpts)).collect().toObjects());
+
+  // Invalid arguments reject cleanly with E-TYPE
+  for (const fn of [periodEndSnapshot, macroSurprise, regimeAttribution, maturityWall] as const) {
+    assert.equal(codeOf(() => (fn as (...a: unknown[]) => unknown)(42, {})), "E-TYPE");
+    assert.equal(codeOf(() => (fn as (...a: unknown[]) => unknown)(peFrame, { bogus: 1 })), "E-TYPE");
+    assert.equal(codeOf(() => (fn as (...a: unknown[]) => unknown)(peFrame, {}, "extra")), "E-TYPE");
+  }
+  assert.equal(codeOf(() => (macroSurprise as (...a: unknown[]) => unknown)(surpFrame)), "E-TYPE");
+  assert.equal(codeOf(() => (regimeAttribution as (...a: unknown[]) => unknown)(regFrame)), "E-TYPE");
+  assert.equal(codeOf(() => (maturityWall as (...a: unknown[]) => unknown)(mwFrame)), "E-TYPE");
+});
+
 
 
