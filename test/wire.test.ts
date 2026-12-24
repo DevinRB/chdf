@@ -572,6 +572,146 @@ test("W1: Scheduler enforces concurrency cap and latest-wins slot abort", async 
   assert.equal(r2.value, "second");
 });
 
+test("L9, L10 [fixture]: Scheduler dedup ref-counts active subscribers so aborting one caller never cancels others (#615)", async () => {
+  const sched = new Scheduler(2);
+
+  // 1. Caller A (with signalA) starts key "k1", Caller B (no signal) joins "k1".
+  //    Aborting signalA immediately rejects ONLY Caller A; upstream stays alive and Caller B resolves!
+  let resolveWork1!: (v: string) => void;
+  let upstreamAborted1 = false;
+  let workStarts1 = 0;
+  const acA = new AbortController();
+  const pA = sched.run(
+    (sig) => {
+      workStarts1++;
+      sig.addEventListener("abort", () => {
+        upstreamAborted1 = true;
+      });
+      return new Promise<string>((resolve) => {
+        resolveWork1 = resolve;
+      });
+    },
+    { key: "k1", signal: acA.signal },
+  );
+  const pB = sched.run(
+    async () => {
+      workStarts1++;
+      return "should-not-run";
+    },
+    { key: "k1" },
+  );
+  assert.equal(workStarts1, 1);
+
+  const reasonA = new Error("caller-a-cancelled");
+  acA.abort(reasonA);
+  await assert.rejects(
+    () => pA,
+    (e: unknown) => e instanceof ChdfError && e.code === "E-ABORTED" && e.cause === reasonA,
+  );
+  assert.equal(upstreamAborted1, false, "upstream must remain active while Caller B is subscribed");
+
+  resolveWork1("shared-result");
+  const resB = await pB;
+  assert.equal(resB.value, "shared-result");
+  assert.equal(resB.deduped, true);
+
+  // 2. Caller C (signalC) + Caller D (signalD) share key "k2":
+  //    aborting signalC keeps upstream alive; aborting signalD drops subscribers to 0 and aborts upstream!
+  let upstreamAborted2 = false;
+  const acC = new AbortController();
+  const acD = new AbortController();
+  const pC = sched.run(
+    (sig) =>
+      new Promise<string>((_resolve, reject) => {
+        sig.addEventListener("abort", () => {
+          upstreamAborted2 = true;
+          reject(new ChdfError("E-ABORTED", "upstream aborted"));
+        });
+      }),
+    { key: "k2", signal: acC.signal },
+  );
+  const pD = sched.run(async () => "unused", { key: "k2", signal: acD.signal });
+
+  acC.abort(new Error("c-abort"));
+  await assert.rejects(() => pC, (e: unknown) => e instanceof ChdfError && e.code === "E-ABORTED");
+  assert.equal(upstreamAborted2, false, "upstream must not abort while Caller D is still active");
+
+  acD.abort(new Error("d-abort"));
+  await assert.rejects(() => pD, (e: unknown) => e instanceof ChdfError && e.code === "E-ABORTED");
+  assert.equal(upstreamAborted2, true, "upstream must abort once all subscribers have aborted");
+
+  // Once removed from inflight, a new caller on "k2" starts fresh cleanly.
+  const freshK2 = await sched.run(async () => "fresh-after-abort", { key: "k2" });
+  assert.equal(freshK2.value, "fresh-after-abort");
+  assert.equal(freshK2.deduped, false);
+
+  // 3. Follower with already-aborted signal rejects immediately without affecting active leader.
+  let resolveWork3!: (v: string) => void;
+  let upstreamAborted3 = false;
+  const pLead = sched.run(
+    (sig) => {
+      sig.addEventListener("abort", () => {
+        upstreamAborted3 = true;
+      });
+      return new Promise<string>((resolve) => {
+        resolveWork3 = resolve;
+      });
+    },
+    { key: "k3" },
+  );
+  const preAborted = new AbortController();
+  preAborted.abort(new Error("already-dead"));
+  await assert.rejects(
+    () => sched.run(async () => "never", { key: "k3", signal: preAborted.signal }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-ABORTED",
+  );
+  assert.equal(upstreamAborted3, false);
+  resolveWork3("leader-ok");
+  assert.equal((await pLead).value, "leader-ok");
+
+  // 4. Follower aborting its own signal rejects only follower while leader resolves; post-settle abort is a no-op.
+  let resolveWork4!: (v: string) => void;
+  const acLead4 = new AbortController();
+  const acFollow4 = new AbortController();
+  const pLead4 = sched.run(
+    () => new Promise<string>((resolve) => { resolveWork4 = resolve; }),
+    { key: "k4", signal: acLead4.signal },
+  );
+  const pFollow4 = sched.run(async () => "never", { key: "k4", signal: acFollow4.signal });
+  acFollow4.abort(new Error("follower-only"));
+  await assert.rejects(() => pFollow4, (e: unknown) => e instanceof ChdfError && e.code === "E-ABORTED");
+  resolveWork4("lead4-ok");
+  assert.equal((await pLead4).value, "lead4-ok");
+  acLead4.abort(); // post-settlement abort must be a clean no-op
+
+  // 5. Slot supersession on one subscriber does not cancel another subscriber sharing the same dedup key.
+  let resolveWork5!: (v: string) => void;
+  let upstreamAborted5 = false;
+  const pSlotA = sched.run(
+    (sig) => {
+      sig.addEventListener("abort", () => { upstreamAborted5 = true; });
+      return new Promise<string>((resolve) => { resolveWork5 = resolve; });
+    },
+    { key: "k5", slot: "panel-1" },
+  );
+  const pOtherB = sched.run(async () => "unused", { key: "k5" });
+  const pSlotSupersede = sched.run(async () => "new-panel-1", { key: "k5-other", slot: "panel-1" });
+  await assert.rejects(() => pSlotA, (e: unknown) => e instanceof ChdfError && e.code === "E-ABORTED" && /Superseded/.test(e.message));
+  assert.equal(upstreamAborted5, false, "superseding slot on Caller A must not abort upstream for Caller B");
+  assert.equal((await pSlotSupersede).value, "new-panel-1");
+  resolveWork5("k5-ok");
+  assert.equal((await pOtherB).value, "k5-ok");
+
+  // 6. Synchronous throw inside work cleans up inflight entry and slot cleanly.
+  await assert.rejects(
+    () => sched.run(() => { throw new Error("sync-boom"); }, { key: "k-sync" }),
+    /sync-boom/,
+  );
+  const afterSync = await sched.run(async () => "recovered", { key: "k-sync" });
+  assert.equal(afterSync.value, "recovered");
+  assert.equal(afterSync.deduped, false);
+});
+
 test("W1/W2 live HTTP: probe, attach, inline, view, query, dynamic tableRef, and overflow doctor on ClickHouse 26.11", async (tCtx) => {
   if (!(await liveReachable())) {
     tCtx.skip("no live ClickHouse HTTP server on 127.0.0.1:28141");

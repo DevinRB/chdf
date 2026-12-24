@@ -1256,16 +1256,37 @@ export function createMockTransport(options: {
 
 // ---- Scheduler (§9.7: concurrency cap, in-flight dedup, latest-wins slots) --
 
+interface InflightEntry {
+  readonly controller: AbortController;
+  promise: Promise<unknown>;
+  subscribers: number;
+  settled: boolean;
+}
+
 export class Scheduler {
   readonly #limit: number;
   #active = 0;
   readonly #queue: (() => void)[] = [];
-  readonly #inflight = new Map<string, Promise<unknown>>();
+  readonly #inflight = new Map<string, InflightEntry>();
   readonly #slots = new Map<string, AbortController>();
   readonly #all = new Set<AbortController>();
 
   constructor(concurrency = 4) {
     this.#limit = Math.max(1, concurrency);
+  }
+
+  #takeSlot(): Promise<void> | undefined {
+    if (this.#active < this.#limit) {
+      this.#active++;
+      return undefined;
+    }
+    return new Promise<void>((resolve) => this.#queue.push(resolve));
+  }
+
+  #releaseSlot(): void {
+    const next = this.#queue.shift();
+    if (next) next();
+    else this.#active--;
   }
 
   #begin(options: { readonly slot?: string; readonly signal?: AbortSignal }) {
@@ -1284,14 +1305,12 @@ export class Scheduler {
       else options.signal.addEventListener("abort", onOuterAbort, { once: true });
     }
 
-    const wait = this.#active >= this.#limit ? new Promise<void>((resolve) => this.#queue.push(resolve)) : undefined;
+    const wait = this.#takeSlot();
     let released = false;
     const release = () => {
       if (released) return;
       released = true;
-      this.#active--;
-      const next = this.#queue.shift();
-      if (next) next();
+      this.#releaseSlot();
       if (options.slot && this.#slots.get(options.slot) === controller) this.#slots.delete(options.slot);
       this.#all.delete(controller);
       if (options.signal) options.signal.removeEventListener("abort", onOuterAbort);
@@ -1305,7 +1324,6 @@ export class Scheduler {
   ): Promise<{ readonly signal: AbortSignal; readonly release: () => void }> {
     const { controller, wait, release } = this.#begin(options);
     if (wait) await wait;
-    this.#active++;
     return { signal: controller.signal, release };
   }
 
@@ -1314,34 +1332,120 @@ export class Scheduler {
     work: (signal: AbortSignal) => Promise<T>,
     options: { readonly key?: string; readonly slot?: string; readonly signal?: AbortSignal } = {},
   ): Promise<{ readonly value: T; readonly deduped: boolean }> {
-    if (options.key && this.#inflight.has(options.key)) {
-      const value = (await this.#inflight.get(options.key)!) as T;
-      return { value, deduped: true };
-    }
-
-    const { controller, wait, release } = this.#begin(options);
-    const promise = (async () => {
-      if (wait) await wait;
-      this.#active++;
+    const key = options.key;
+    if (!key) {
+      const { controller, wait, release } = this.#begin(options);
       try {
-        return await work(controller.signal);
+        if (wait) await wait;
+        const value = await work(controller.signal);
+        return { value, deduped: false };
       } finally {
         release();
       }
-    })();
-
-    if (options.key) this.#inflight.set(options.key, promise);
-    try {
-      const value = await promise;
-      return { value, deduped: false };
-    } finally {
-      if (options.key && this.#inflight.get(options.key) === promise) this.#inflight.delete(options.key);
     }
+
+    if (options.signal?.aborted) {
+      throw toAbortError(options.signal.reason, "Query was cancelled by AbortSignal.");
+    }
+
+    let entry = this.#inflight.get(key);
+    const deduped = entry !== undefined;
+    if (entry) {
+      entry.subscribers++;
+    } else {
+      const controller = new AbortController();
+      this.#all.add(controller);
+      const wait = this.#takeSlot();
+      const created: InflightEntry = { controller, promise: undefined!, subscribers: 1, settled: false };
+      this.#inflight.set(key, created);
+      const promise = (async () => {
+        try {
+          if (wait) await wait;
+          if (controller.signal.aborted) {
+            throw toAbortError(controller.signal.reason, "Query was cancelled.");
+          }
+          return await work(controller.signal);
+        } finally {
+          created.settled = true;
+          if (this.#inflight.get(key) === created) this.#inflight.delete(key);
+          this.#releaseSlot();
+          this.#all.delete(controller);
+        }
+      })();
+      promise.catch(() => {});
+      created.promise = promise;
+      entry = created;
+    }
+
+    const activeEntry = entry;
+    return await new Promise<{ readonly value: T; readonly deduped: boolean }>((resolve, reject) => {
+      let done = false;
+      let subSlotCtrl: AbortController | undefined;
+
+      const cleanup = () => {
+        if (options.signal) options.signal.removeEventListener("abort", onSignalAbort);
+        if (subSlotCtrl) {
+          subSlotCtrl.signal.removeEventListener("abort", onSlotAbort);
+          if (options.slot && this.#slots.get(options.slot) === subSlotCtrl) {
+            this.#slots.delete(options.slot);
+          }
+        }
+      };
+
+      const abortSubscriber = (reason: unknown, fallback: string) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        const err = toAbortError(reason, fallback);
+        activeEntry.subscribers--;
+        if (activeEntry.subscribers <= 0 && !activeEntry.settled) {
+          if (this.#inflight.get(key) === activeEntry) this.#inflight.delete(key);
+          activeEntry.controller.abort(err);
+        }
+        reject(err);
+      };
+
+      const onSignalAbort = () => abortSubscriber(options.signal?.reason, "Query was cancelled by AbortSignal.");
+      const onSlotAbort = () => abortSubscriber(subSlotCtrl?.signal.reason, `Superseded by a newer request in slot ${JSON.stringify(options.slot)}.`);
+
+      if (options.signal) {
+        if (options.signal.aborted) {
+          onSignalAbort();
+          return;
+        }
+        options.signal.addEventListener("abort", onSignalAbort, { once: true });
+      }
+      if (options.slot) {
+        subSlotCtrl = new AbortController();
+        const prev = this.#slots.get(options.slot);
+        this.#slots.set(options.slot, subSlotCtrl);
+        subSlotCtrl.signal.addEventListener("abort", onSlotAbort, { once: true });
+        if (prev) {
+          prev.abort(new ChdfError("E-ABORTED", `Superseded by a newer request in slot ${JSON.stringify(options.slot)}.`, { retryable: false }));
+        }
+      }
+
+      activeEntry.promise.then(
+        (value) => {
+          if (done) return;
+          done = true;
+          cleanup();
+          resolve({ value: value as T, deduped });
+        },
+        (err) => {
+          if (done) return;
+          done = true;
+          cleanup();
+          reject(err);
+        },
+      );
+    });
   }
 
   abortAll(): void {
     for (const c of this.#all) c.abort();
     this.#all.clear();
     this.#slots.clear();
+    this.#inflight.clear();
   }
 }

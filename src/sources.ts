@@ -942,8 +942,7 @@ export async function describeSource(
   source: SourceDescriptor,
   signal?: AbortSignal,
 ): Promise<readonly ResultColumn[]> {
-  const raw = rawFrom([`SELECT * FROM ${source.sql}`]);
-  const base = conn.query(raw as never);
+  const base = conn.attach(frameFromSource(source) as unknown as Frame<DynamicSchema>);
   return await base.schema(signal ? { signal } : undefined);
 }
 

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { CatalogSnapshot, Codec, QueryEvent, QueryProgress, Transport } from "../spec/contracts.ts";
 import { Engine } from "../dogfood/engine.ts";
-import { encodeArrowStream } from "../src/arrow.ts";
+import { checkArrowFraming, encodeArrowStream } from "../src/arrow.ts";
 import { versionOf } from "../src/catalog.ts";
 import { buildConnection } from "../src/connect.ts";
 import { ChdfError, connect, connectFromEnv, fn, law, param, t, tableRef } from "../src/index.ts";
@@ -2374,8 +2374,9 @@ test("L8, L10 [fixture]: QueryEvent emits operation/cache/codec/phase timings, f
   await badTpConn.disconnect();
 
   // 2. Real Engine execution verifies operation across schema/explain/estimate/describe/values/check/collect/stream + cache-hit events.
-  const engine = new Engine({ profile: {}, reset: true });
+  const engine = getSharedTransportEngine();
   engine.exec("CREATE DATABASE IF NOT EXISTS obs_db");
+  engine.exec("DROP TABLE IF EXISTS obs_db.events");
   engine.exec("CREATE TABLE obs_db.events (id Int32, tag String) ENGINE = MergeTree() ORDER BY id");
   engine.exec("INSERT INTO obs_db.events VALUES (1, 'alpha'), (2, 'beta')");
 
@@ -2835,7 +2836,312 @@ test("L8, L10 [fixture]: connect() URL shorthand, concise { user, password } & s
   }
 });
 
+let sharedTransportEngine: Engine | undefined;
+function getSharedTransportEngine(): Engine {
+  return (sharedTransportEngine ??= new Engine({ profile: {}, reset: true }));
+}
 
+test("L5, L11 [fixture]: .cached() is honored by scalar(), count(), exists(), stream(), and toArrow() with use_query_cache, client cache, buffer isolation, and invalidation (#615)", async () => {
+  const engine = getSharedTransportEngine();
+  engine.exec("CREATE DATABASE IF NOT EXISTS cache615_db");
+  engine.exec("DROP TABLE IF EXISTS cache615_db.items");
+  engine.exec("CREATE TABLE cache615_db.items (id UInt32, sym String, val Int64) ENGINE = MergeTree ORDER BY id");
+  engine.exec("INSERT INTO cache615_db.items VALUES (1, 'AAPL', 100), (2, 'MSFT', 250), (3, 'AAPL', 150)");
 
+  const baseTr = engine.transport();
+  const seenSettings: (readonly (readonly [string, string])[])[] = [];
+  let execCount = 0;
+  const events: QueryEvent[] = [];
 
+  const innerProbe = await baseTr.probe();
+  const capsWithQueryCache = {
+    ...innerProbe.capabilities,
+    serverQueryCache: true,
+    settings: [
+      ...innerProbe.capabilities.settings.filter((s) => s.name !== "use_query_cache"),
+      Object.freeze({ name: "use_query_cache", value: "0", changeable: true }),
+    ],
+  };
 
+  const trackedTr: Transport = {
+    kind: "mock",
+    probe: async () => ({ ...innerProbe, capabilities: capsWithQueryCache }),
+    execute: async (req) => {
+      execCount++;
+      if ("settings" in req.query) seenSettings.push(req.query.settings);
+      return baseTr.execute(req);
+    },
+  };
+
+  const conn = await connect({
+    url: "http://cache615.invalid",
+    transport: trackedTr,
+    databases: ["cache615_db"],
+    onEvent: (ev) => events.push(ev),
+  });
+  try {
+    const items = conn.db["cache615_db"]!["items"]!;
+    const aapl = items.filter((r) => r["sym"]!.eq("AAPL")).sortBy("id").cached("60s");
+    const emptyCached = items.filter((r) => r["sym"]!.eq("NOPE")).cached("60s");
+
+    // Reset counters after connect introspection.
+    execCount = 0;
+    seenSettings.length = 0;
+    events.length = 0;
+
+    // 1. scalar() honors .cached() (sends use_query_cache=1, caches in memory, bypass/refresh, invalidation)
+    assert.equal(await aapl.select("val").scalar("val"), 100n);
+    assert.equal(execCount, 1);
+    assert.ok(seenSettings.at(-1)!.some(([k, v]) => k === "use_query_cache" && v === "1"), "scalar() must send use_query_cache=1");
+    assert.equal(events.filter((e) => e.type === "end").at(-1)?.cache, "none");
+
+    assert.equal(await aapl.select("val").scalar("val"), 100n);
+    assert.equal(execCount, 1, "second cached scalar() must hit memory cache");
+    assert.equal(events.filter((e) => e.type === "end").at(-1)?.cache, "memory");
+
+    // scalar({ cache: "bypass" }) & { cache: false } skip client cache AND omit use_query_cache=1
+    assert.equal(await aapl.select("val").scalar("val", { cache: "bypass" }), 100n);
+    assert.equal(execCount, 2);
+    assert.equal(seenSettings.at(-1)!.some(([k]) => k === "use_query_cache"), false, "bypass must omit use_query_cache");
+    assert.equal(await aapl.select("val").scalar("val", { cache: false }), 100n);
+    assert.equal(execCount, 3);
+
+    // scalar({ cache: "refresh" }) re-executes and keeps cache populated
+    assert.equal(await aapl.select("val").scalar("val", { cache: "refresh" }), 100n);
+    assert.equal(execCount, 4);
+    assert.equal(await aapl.select("val").scalar("val"), 100n);
+    assert.equal(execCount, 4);
+
+    // 2. count() honors .cached() (including invalidation by original frame's planHash!)
+    assert.equal(await aapl.count(), 2n);
+    assert.equal(execCount, 5);
+    assert.ok(seenSettings.at(-1)!.some(([k, v]) => k === "use_query_cache" && v === "1"), "count() must send use_query_cache=1");
+    assert.equal(await aapl.count(), 2n);
+    assert.equal(execCount, 5, "second cached count() must hit memory cache");
+    assert.equal(events.filter((e) => e.type === "end").at(-1)?.cache, "memory");
+
+    // Invalidate by original frame's planHash -> count() misses and re-executes!
+    conn.cache.invalidate({ planHash: aapl.sql().planHash });
+    assert.equal(await aapl.count(), 2n);
+    assert.equal(execCount, 6, "invalidate({ planHash }) must evict cached count()");
+
+    // 3. exists() honors .cached() (both true and false results!)
+    assert.equal(await aapl.exists(), true);
+    assert.equal(execCount, 7);
+    assert.ok(seenSettings.at(-1)!.some(([k, v]) => k === "use_query_cache" && v === "1"), "exists() must send use_query_cache=1");
+    assert.equal(await aapl.exists(), true);
+    assert.equal(execCount, 7, "second cached exists() (true) must hit memory cache");
+    assert.equal(events.filter((e) => e.type === "end").at(-1)?.cache, "memory");
+
+    assert.equal(await emptyCached.exists(), false);
+    assert.equal(execCount, 8);
+    assert.equal(await emptyCached.exists(), false);
+    assert.equal(execCount, 8, "second cached exists() (false) must hit memory cache");
+    assert.equal(await emptyCached.exists({ cache: "bypass" }), false);
+    assert.equal(execCount, 9);
+    assert.equal(seenSettings.at(-1)!.some(([k]) => k === "use_query_cache"), false);
+
+    // 4. toArrow() honors .cached(), reports cache stats, and isolates returned Uint8Array buffers against transfer/detach & mutation!
+    const arrow1 = await aapl.toArrow();
+    assert.equal(execCount, 10);
+    assert.ok(arrow1.byteLength > 0);
+    assert.ok(seenSettings.at(-1)!.some(([k, v]) => k === "use_query_cache" && v === "1"), "toArrow() must send use_query_cache=1");
+    assert.equal(events.filter((e) => e.type === "end").at(-1)?.cache, "none");
+
+    // Mutate AND detach arrow1's ArrayBuffer via structuredClone transfer!
+    const origByte0 = arrow1[0]!;
+    arrow1[0] = origByte0 ^ 0xff;
+    const transferred = structuredClone(arrow1, { transfer: [arrow1.buffer] });
+    assert.equal(arrow1.byteLength, 0, "arrow1 buffer should now be detached");
+    assert.ok(transferred.byteLength > 0);
+
+    // Second cached toArrow() must STILL hit memory cache and return intact, un-mutated, non-detached ArrowStream bytes!
+    const arrow2 = await aapl.toArrow();
+    assert.equal(execCount, 10, "second cached toArrow() must hit memory cache");
+    assert.equal(events.filter((e) => e.type === "end").at(-1)?.cache, "memory");
+    assert.equal(arrow2.byteLength, transferred.byteLength);
+    assert.equal(arrow2[0], origByte0, "mutating first toArrow() buffer must not corrupt cached bytes");
+    assert.equal(checkArrowFraming(arrow2), null, "cached toArrow() must return valid ArrowStream framing");
+
+    // toArrow({ cache: "bypass" }) omits use_query_cache and hits transport
+    const arrowBypass = await aapl.toArrow({ cache: "bypass" });
+    assert.equal(execCount, 11);
+    assert.equal(seenSettings.at(-1)!.some(([k]) => k === "use_query_cache"), false);
+    assert.equal(checkArrowFraming(arrowBypass), null);
+
+    // 5. stream() honors .cached() (sends use_query_cache=1, caches on full completion, hits memory cache on retry, does NOT cache on early break!)
+    conn.cache.clear();
+    const drain = async (it: AsyncIterable<import("../spec/contracts.ts").Table>) => {
+      const batches: import("../spec/contracts.ts").Table[] = [];
+      for await (const b of it) batches.push(b);
+      return batches;
+    };
+
+    const s1 = await drain(aapl.stream());
+    assert.equal(execCount, 12);
+    assert.ok(seenSettings.at(-1)!.some(([k, v]) => k === "use_query_cache" && v === "1"), "stream() must send use_query_cache=1");
+    assert.equal(s1.reduce((sum, b) => sum + b.numRows, 0), 2);
+    // Detach yielded batch from live stream: cached table must remain intact!
+    s1[0]!.detach();
+
+    const s2 = await drain(aapl.stream());
+    assert.equal(execCount, 12, "second cached stream() must hit memory cache");
+    assert.equal(s2.length, 1);
+    assert.equal(s2[0]!.numRows, 2);
+    assert.equal(s2[0]!.meta.cache, "memory");
+    assert.equal(events.filter((e) => e.type === "end").at(-1)?.operation, "stream");
+    assert.equal(events.filter((e) => e.type === "end").at(-1)?.cache, "memory");
+
+    // stream({ cache: "bypass" }) bypasses cache and omits use_query_cache
+    const sBypass = await drain(aapl.stream({ cache: "bypass" }));
+    assert.equal(execCount, 13);
+    assert.equal(seenSettings.at(-1)!.some(([k]) => k === "use_query_cache"), false);
+    assert.equal(sBypass.reduce((sum, b) => sum + b.numRows, 0), 2);
+
+    // Early break out of Arrow stream must NOT populate cache!
+    let multiCalls = 0;
+    const multiConn = buildConnection(
+      { snapshotVersion: "0.5", serverVersion: "26.12.0.0", pulledAt: "2026-12-24T00:00:00Z", catalogVersion: versionOf([]), tables: [], dictionaries: [] },
+      defaultCapabilities({ codec: "arrow_uncompressed", serverQueryCache: true }),
+      {
+        kind: "mock",
+        probe: async () => ({ capabilities: defaultCapabilities({ codec: "arrow_uncompressed", serverQueryCache: true }) }),
+        execute: async () => {
+          multiCalls++;
+          return {
+            codec: "arrow_uncompressed",
+            batches: (async function* () {
+              // Emit a single valid ArrowStream split across 2 chunks
+              const full = makeArrowBytes([1, 2, 3, 4]);
+              yield full.subarray(0, 64);
+              yield full.subarray(64);
+            })(),
+          };
+        },
+      },
+    );
+    const mf = multiConn.attach(tableRef("default", "nums", { n: t.UInt32 }).select("n")).cached("60s");
+    for await (const _b of mf.stream()) {
+      break;
+    }
+    assert.equal(multiCalls, 1);
+    assert.equal(multiConn.cache.stats().entries, 0, "early break in stream() must not populate cache");
+    const fullAfterBreak = await drain(mf.stream());
+    assert.equal(multiCalls, 2);
+    assert.equal(fullAfterBreak.reduce((s, b) => s + b.numRows, 0), 4);
+    assert.equal(multiConn.cache.stats().entries, 1);
+    await multiConn.disconnect();
+
+    // Cache stats & invalidation by alias cover all entries cleanly.
+    const hitsBeforeClear = conn.cache.stats().hits;
+    assert.ok(hitsBeforeClear >= 5, `expected >= 5 cache hits across all terminals, got ${hitsBeforeClear}`);
+    assert.ok(conn.cache.invalidate({ alias: "cache615_db.items" }) >= 1);
+    assert.equal(conn.cache.stats().entries, 0);
+  } finally {
+    await conn.disconnect();
+  }
+});
+
+test("L9, L11 [fixture]: in-flight dedup aborting one caller never cancels other active callers and still populates cache (#615)", async () => {
+  const tbl = tableRef("default", "nums", { n: t.UInt32 });
+  const arrowPayload = makeArrowBytes([7, 8, 9]);
+  const probeSettings: readonly (readonly [string, string, 0 | 1])[] = [
+    ["readonly", "0", 1],
+    ["wait_end_of_query", "0", 0],
+    ["output_format_arrow_compression_method", "none", 0],
+    ["cancel_http_readonly_queries_on_client_close", "0", 1],
+  ];
+  const baseMock = createMockClickHouseFetch(probeSettings);
+
+  let dataFetchCalls = 0;
+  let upstreamAbortedCount = 0;
+  let killCount = 0;
+  let releaseFetch!: () => void;
+  let holdNextFetch = true;
+
+  const slowFetch: typeof globalThis.fetch = async (input, init) => {
+    const sql = typeof init?.body === "string" ? init.body : "";
+    if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns") || sql.includes("FROM system.functions") || sql.includes("FROM system.aggregate_function_combinators")) {
+      return baseMock.mockFetch(input, init);
+    }
+    if (sql.startsWith("KILL QUERY")) {
+      killCount++;
+      return new Response("", { status: 200 });
+    }
+    dataFetchCalls++;
+    if (holdNextFetch) {
+      await new Promise<void>((resolve, reject) => {
+        releaseFetch = resolve;
+        init?.signal?.addEventListener(
+          "abort",
+          () => {
+            upstreamAbortedCount++;
+            reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+          },
+          { once: true },
+        );
+      });
+    }
+    return new Response(Buffer.from(arrowPayload), { status: 200 });
+  };
+
+  const conn = await connect({
+    url: "http://127.0.0.1:8123",
+    retry: false,
+    fetch: slowFetch,
+  });
+  try {
+    const q = conn.attach(tbl.select("n")).cached("60s");
+
+    // 1. Caller A passes acA.signal, Caller B passes NO signal.
+    //    Caller A aborts -> ONLY Caller A rejects; HTTP fetch stays alive; Caller B succeeds AND cache is populated!
+    const acA = new AbortController();
+    const pA = q.collect({ signal: acA.signal });
+    const pB = q.collect();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(dataFetchCalls, 1, "concurrent identical collect() calls must deduplicate");
+
+    acA.abort(new Error("cancel-A"));
+    await assert.rejects(() => pA, (e: unknown) => e instanceof ChdfError && e.code === "E-ABORTED");
+    assert.equal(upstreamAbortedCount, 0, "aborting Caller A must not abort shared HTTP fetch");
+    assert.equal(killCount, 0, "aborting Caller A must not fire KILL QUERY while Caller B is active");
+
+    releaseFetch();
+    const resB = await pB;
+    assert.equal(resB.numRows, 3);
+    assert.deepEqual([...resB.col("n")], [7, 8, 9]);
+    assert.equal(resB.meta.cache, "inflight");
+
+    // Even though leader Caller A aborted, completed upstream result MUST be stored in memory cache!
+    const resC = await q.collect();
+    assert.equal(resC.meta.cache, "memory");
+    assert.equal(dataFetchCalls, 1, "Caller C must hit memory cache without extra HTTP call");
+
+    // 2. When ALL subscribers abort, upstream HTTP fetch IS aborted and KILL QUERY fires!
+    conn.cache.clear();
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const p1 = q.collect({ signal: ac1.signal });
+    const p2 = q.collect({ signal: ac2.signal });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(dataFetchCalls, 2);
+
+    ac1.abort();
+    await assert.rejects(() => p1, (e: unknown) => e instanceof ChdfError && e.code === "E-ABORTED");
+    assert.equal(upstreamAbortedCount, 0);
+
+    ac2.abort();
+    await assert.rejects(() => p2, (e: unknown) => e instanceof ChdfError && e.code === "E-ABORTED");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(upstreamAbortedCount, 1, "upstream HTTP fetch must abort when last subscriber aborts");
+    assert.equal(killCount, 1, "KILL QUERY must fire once all subscribers abort");
+
+    // Subsequent request starts fresh and succeeds.
+    holdNextFetch = false;
+    const fresh = await q.collect();
+    assert.equal(fresh.numRows, 3);
+    assert.equal(dataFetchCalls, 3);
+  } finally {
+    await conn.disconnect();
+  }
+});

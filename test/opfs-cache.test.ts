@@ -898,3 +898,73 @@ function encodeEmptyEstimatePayload(): Uint8Array {
   ]);
 }
 
+test("L5, L6, L11 [fixture]: persistent OPFS cache serves scalar(), count(), exists(), stream(), toArrow(), and budget-bounded head(n) on cold connections (#615)", async () => {
+  await withMockOpfs(async () => {
+    const engine = getOpfsEngine();
+    const auth = { basic: { user: "alice", password: "pw" } } as const;
+
+    // Warm OPFS from Connection 1.
+    const c1 = countingTransport(engine.transport());
+    const conn1 = await connect({
+      url: "http://opfs615.invalid",
+      auth,
+      transport: c1.transport,
+      databases: ["opfs_test"],
+      cache: { persistent: true },
+    });
+    const base1 = conn1.db["opfs_test"]!["items"]!.sortBy("id").cached("60s");
+    assert.equal(await base1.select("val").scalar("val"), 101.25);
+    assert.equal(await base1.count(), 4n);
+    assert.equal(await base1.exists(), true);
+    const liveArrow = await base1.toArrow();
+    assert.ok(liveArrow.byteLength > 0);
+    let liveStreamRows = 0;
+    for await (const b of base1.stream()) liveStreamRows += b.numRows;
+    assert.equal(liveStreamRows, 4);
+    const liveHead2 = await base1.head(2, { budget: { maxResultRows: 2 } });
+    assert.equal(liveHead2.numRows, 2);
+    assert.equal(liveHead2.meta.complete, false);
+
+    // Cold Connection 2 (fresh in-memory LRU, same endpoint + identity): ALL 6 must hit OPFS with ZERO transport calls!
+    const c2 = countingTransport(engine.transport());
+    const events2: QueryEvent[] = [];
+    const conn2 = await connect({
+      url: "http://opfs615.invalid",
+      auth,
+      transport: c2.transport,
+      databases: ["opfs_test"],
+      cache: { persistent: true },
+      onEvent: (ev) => events2.push(ev),
+    });
+    c2.reset();
+    events2.length = 0;
+
+    const base2 = conn2.db["opfs_test"]!["items"]!.sortBy("id").cached("60s");
+    assert.equal(await base2.select("val").scalar("val"), 101.25);
+    assert.equal(await base2.count(), 4n);
+    assert.equal(await base2.exists(), true);
+    const persistedArrow = await base2.toArrow();
+    assert.equal(persistedArrow.byteLength, liveArrow.byteLength);
+    let persistedStreamRows = 0;
+    let streamCacheTier: string | undefined;
+    for await (const b of base2.stream()) {
+      persistedStreamRows += b.numRows;
+      streamCacheTier = b.meta.cache;
+    }
+    assert.equal(persistedStreamRows, 4);
+    assert.equal(streamCacheTier, "persistent");
+
+    // Truncated head(2) restored from OPFS (3 raw rows in payload) MUST succeed with budget.maxResultRows = 2!
+    const persistedHead2 = await base2.head(2, { budget: { maxResultRows: 2 } });
+    assert.equal(persistedHead2.numRows, 2);
+    assert.equal(persistedHead2.meta.cache, "persistent");
+    assert.equal(persistedHead2.meta.complete, false);
+
+    assert.equal(c2.count, 0, "all 6 cold reads must hit persistent OPFS cache with zero transport calls");
+    const endEvents = events2.filter((e) => e.type === "end");
+    assert.equal(endEvents.length, 6);
+    assert.ok(endEvents.every((e) => e.cache === "persistent"));
+
+    await conn2.disconnect();
+  });
+});
