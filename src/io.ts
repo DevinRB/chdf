@@ -15,26 +15,26 @@ import type {
   ChDtype,
   ColType,
   DateTimePrecision,
-  DateValue,
-  DecimalValue,
+  DelimitedWriteOptions,
   DynamicSchema,
-  InstantValue,
   JsonSchema,
   JsonSchemaInput,
   JsonSchemaObject,
   JsonSchemaOptions,
+  JsonWriteOptions,
   QueryJsonSchema,
   ResultColumn,
   ResultMeta,
   Schema,
   SchemaOfSpec,
   SchemaSpec,
+  SerializableRowsOptions,
   TAny,
   Table,
 } from "../spec/contracts.ts";
 import "./arrow.ts";
 import { getArrowCodec } from "./codec.ts";
-import { daysFromCivil, parseDtype } from "./dtype.ts";
+import { daysFromCivil, isDateValue, isDecimalValue, isInstantValue, parseDtype } from "./dtype.ts";
 import { fail, notYet } from "./errors.ts";
 import { formatTableMarkdown, type TableMarkdownOptions } from "./format.ts";
 import { toJsonSchema } from "./jsonschema.ts";
@@ -44,12 +44,27 @@ import {
   DecimalValueImpl,
   InstantValueImpl,
   TableImpl,
+  formatTableDelimited,
+  formatTableJson,
+  formatTableNdjson,
+  serializeTableRows,
+  toJsonFriendly,
   unwrapDtype,
 } from "./result.ts";
 import type { TypeSpecImpl } from "./types.ts";
 
 export { toJsonSchema };
-export type { JsonSchema, JsonSchemaInput, JsonSchemaObject, JsonSchemaOptions, QueryJsonSchema, TableMarkdownOptions };
+export type {
+  DelimitedWriteOptions,
+  JsonSchema,
+  JsonSchemaInput,
+  JsonSchemaObject,
+  JsonSchemaOptions,
+  JsonWriteOptions,
+  QueryJsonSchema,
+  SerializableRowsOptions,
+  TableMarkdownOptions,
+};
 
 // ---- Public option types ----------------------------------------------------
 
@@ -81,28 +96,6 @@ export interface RowsReadOptions<Spec extends SchemaSpec | undefined = undefined
   readonly columns?: Spec;
 }
 
-export interface DelimitedWriteOptions {
-  /** Field delimiter character (default `","` for `toCsv`, `"\t"` for `toTsv`). */
-  readonly delimiter?: string;
-  /** Emit header row first (default `true`). */
-  readonly header?: boolean;
-  /** Text emitted for `null` cells (default `""`). */
-  readonly nullText?: string;
-  /** Row line ending (default `"\n"`). */
-  readonly lineEnding?: "\n" | "\r\n";
-}
-
-export interface JsonWriteOptions {
-  /** Pretty-print JSON with `2` spaces (`true`) or a custom indent width (default `false`). */
-  readonly pretty?: boolean | number;
-  /**
-   * How to serialize `bigint` values in JSON (L5):
-   * - `"unsafe"` (default): safe integers (`±(2^53 - 1)`) serialize as JSON numbers; wider integers serialize as exact decimal strings.
-   * - `"always"`: all `bigint` values serialize as exact decimal strings.
-   */
-  readonly bigintAsString?: "unsafe" | "always";
-}
-
 // ---- Constants & exact parsers ----------------------------------------------
 
 const MAX_SAFE = 9_007_199_254_740_991n;
@@ -115,7 +108,6 @@ const INT128_MIN = -(1n << 127n);
 const INT128_MAX = (1n << 127n) - 1n;
 
 const DEFAULT_NULL_TOKENS: readonly string[] = Object.freeze(["", "NULL", "null", "\\N"]);
-const DEFAULT_NULL_TOKEN_SET = new Set<string>(DEFAULT_NULL_TOKENS);
 
 const INT_RE = /^-?(?:0|[1-9]\d*)$/;
 const FLOAT_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+(?:[eE][+-]?\d+)?|[eE][+-]?\d+)$/;
@@ -133,27 +125,6 @@ const LOCAL_IO_META: ResultMeta = Object.freeze({
   advice: Object.freeze([]),
   ledger: Object.freeze({ laws: Object.freeze([]), entries: Object.freeze([]) }),
 });
-
-function isDecimalValue(v: unknown): v is DecimalValue {
-  return (
-    v instanceof DecimalValueImpl ||
-    (v !== null && typeof v === "object" && typeof (v as DecimalValue).unscaled === "bigint" && typeof (v as DecimalValue).scale === "number")
-  );
-}
-
-function isDateValue(v: unknown): v is DateValue {
-  return (
-    v instanceof DateValueImpl ||
-    (v !== null && typeof v === "object" && typeof (v as DateValue).days === "number" && typeof (v as DateValue).toISOString === "function" && !("ticks" in v))
-  );
-}
-
-function isInstantValue(v: unknown): v is InstantValue {
-  return (
-    v instanceof InstantValueImpl ||
-    (v !== null && typeof v === "object" && typeof (v as InstantValue).ticks === "bigint" && typeof (v as InstantValue).precision === "number")
-  );
-}
 
 function isValidCivil(y: number, m: number, d: number): boolean {
   if (m < 1 || m > 12 || d < 1 || d > 31) return false;
@@ -1039,131 +1010,19 @@ export function fromNdjson(
 
 // ---- Writers <- Table -------------------------------------------------------
 
-function toJsonFriendly(value: unknown, bigintMode: "unsafe" | "always"): unknown {
-  if (value === null || value === undefined) return null;
-  if (typeof value === "bigint") {
-    if (bigintMode === "always" || value < MIN_SAFE || value > MAX_SAFE) return value.toString();
-    return Number(value);
-  }
-  if (typeof value === "number") {
-    return Object.is(value, -0) ? 0 : value;
-  }
-  if (isDecimalValue(value)) return value.toString();
-  if (isInstantValue(value)) return value.toISOString();
-  if (isDateValue(value)) return value.toISOString();
-  if (value instanceof Uint8Array) return Array.from(value);
-  if (Array.isArray(value)) return value.map((item) => toJsonFriendly(item, bigintMode));
-  if (value instanceof Map) {
-    const obj: Record<string, unknown> = {};
-    for (const [k, v] of value) {
-      Object.defineProperty(obj, String(k), {
-        value: toJsonFriendly(v, bigintMode),
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    }
-    return obj;
-  }
-  return value;
-}
-
-function formatDelimitedCell(value: unknown, nullText: string): string {
-  if (value === null || value === undefined) return nullText;
-  if (typeof value === "string") return value;
-  if (typeof value === "bigint") return value.toString();
-  if (typeof value === "boolean") return value ? "true" : "false";
-  if (typeof value === "number") return Object.is(value, -0) ? "0" : String(value);
-  if (isDecimalValue(value)) return value.toString();
-  if (isInstantValue(value)) return value.toISOString();
-  if (isDateValue(value)) return value.toISOString();
-  return JSON.stringify(toJsonFriendly(value, "unsafe"));
-}
-
-function quoteDelimitedField(text: string, delimiter: string): string {
-  if (text.includes(delimiter) || text.includes('"') || text.includes("\n") || text.includes("\r")) {
-    return `"${text.replace(/"/g, '""')}"`;
-  }
-  return text;
-}
-
-function writeDelimited(table: AnyTable, defaultDelimiter: string, options: DelimitedWriteOptions = {}): string {
-  const delimiter = options.delimiter ?? defaultDelimiter;
-  if (delimiter.length !== 1 || delimiter === '"' || delimiter === "\r" || delimiter === "\n") {
-    fail("E-TYPE", `Delimiter must be a single character other than quote or newline, got ${JSON.stringify(delimiter)}.`);
-  }
-  const includeHeader = options.header ?? true;
-  const nullText = options.nullText ?? "";
-  const lineEnding = options.lineEnding ?? "\n";
-
-  const cols = table.columns.map((c) => table.col(c.name));
-  const lines: string[] = [];
-  if (includeHeader) {
-    lines.push(table.columns.map((c) => quoteDelimitedField(c.name, delimiter)).join(delimiter));
-  }
-  const n = table.numRows;
-  for (let r = 0; r < n; r++) {
-    const cells = new Array<string>(cols.length);
-    for (let c = 0; c < cols.length; c++) {
-      const val = cols[c]!.get(r);
-      const formatted = formatDelimitedCell(val, nullText);
-      cells[c] =
-        val === null
-          ? formatted
-          : formatted === "" || formatted === nullText || DEFAULT_NULL_TOKEN_SET.has(formatted)
-            ? `"${formatted.replace(/"/g, '""')}"`
-            : quoteDelimitedField(formatted, delimiter);
-    }
-    lines.push(cells.join(delimiter));
-  }
-  const out = lines.join(lineEnding);
-  // A 1-column CSV whose final row is empty (unquoted nullText === "") needs a trailing lineEnding
-  // so RFC-4180 parsers distinguish the final null record from a trailing POSIX newline at EOF.
-  if (cols.length === 1 && n > 0 && lines[lines.length - 1] === "") {
-    return out + lineEnding;
-  }
-  return out;
-}
-
 /** Serialize an immutable `chdf` `Table` or `AnyTable` to RFC-4180 CSV text without float precision loss (L5, L10). */
 export function toCsv(table: AnyTable, options?: DelimitedWriteOptions): string {
-  return writeDelimited(table, ",", options);
+  return formatTableDelimited(table, ",", options, "toCsv()");
 }
 
 /** Serialize an immutable `chdf` `Table` or `AnyTable` to TSV text without float precision loss (L5, L10). */
 export function toTsv(table: AnyTable, options?: DelimitedWriteOptions): string {
-  return writeDelimited(table, "\t", options);
+  return formatTableDelimited(table, "\t", options, "toTsv()");
 }
 
-/** Options controlling JSON-friendly row materialization (`toSerializableRows()`). */
-export type SerializableRowsOptions = Omit<JsonWriteOptions, "pretty">;
-
 /** Convert a `chdf` `Table` or `AnyTable` into plain JSON-safe row objects suitable for `Response.json(...)` or `JSON.stringify(...)` (L5, L10). */
-export function toSerializableRows(table: AnyTable, options: SerializableRowsOptions = {}): Record<string, unknown>[] {
-  if (table === null || typeof table !== "object" || !Array.isArray(table.columns) || typeof table.numRows !== "number" || typeof table.col !== "function") {
-    fail("E-TYPE", "toSerializableRows() expects a chdf Table.");
-  }
-  const mode = options.bigintAsString ?? "unsafe";
-  if (mode !== "unsafe" && mode !== "always") {
-    fail("E-TYPE", `toSerializableRows() bigintAsString must be "unsafe" or "always", got ${JSON.stringify(mode)}.`);
-  }
-  const names = table.columns.map((c) => c.name);
-  const cols = names.map((name) => table.col(name));
-  if (cols.length > 0) void cols[0]!.length;
-  const out: Record<string, unknown>[] = new Array(table.numRows);
-  for (let r = 0; r < table.numRows; r++) {
-    const obj: Record<string, unknown> = {};
-    for (let c = 0; c < names.length; c++) {
-      Object.defineProperty(obj, names[c]!, {
-        value: toJsonFriendly(cols[c]!.get(r), mode),
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    }
-    out[r] = obj;
-  }
-  return out;
+export function toSerializableRows(table: AnyTable, options?: SerializableRowsOptions): Record<string, unknown>[] {
+  return serializeTableRows(table, options, "toSerializableRows()");
 }
 
 /** Format an immutable `chdf` `Table` or `AnyTable` as a GitHub-Flavored Markdown table (L10). */
@@ -1181,30 +1040,12 @@ export function toMarkdown(table: AnyTable, options?: TableMarkdownOptions): str
 }
 
 /** Serialize an immutable `chdf` `Table` or `AnyTable` to a JSON array string without precision loss (L5, L10). */
-export function toJson(table: AnyTable, options: JsonWriteOptions = {}): string {
-  const indent = options.pretty === true ? 2 : typeof options.pretty === "number" ? options.pretty : undefined;
-  return JSON.stringify(toSerializableRows(table, options), null, indent);
+export function toJson(table: AnyTable, options?: JsonWriteOptions): string {
+  return formatTableJson(table, options);
 }
 
 /** Serialize an immutable `chdf` `Table` or `AnyTable` to newline-delimited JSON (NDJSON / JSONEachRow) (L5, L10). */
-export function toNdjson(table: AnyTable, options: Omit<JsonWriteOptions, "pretty"> = {}): string {
-  const mode = options.bigintAsString ?? "unsafe";
-  const names = table.columns.map((c) => c.name);
-  const cols = names.map((name) => table.col(name));
-  if (cols.length > 0) void cols[0]!.length;
-  const lines: string[] = new Array(table.numRows);
-  for (let r = 0; r < table.numRows; r++) {
-    const obj: Record<string, unknown> = {};
-    for (let c = 0; c < names.length; c++) {
-      Object.defineProperty(obj, names[c]!, {
-        value: toJsonFriendly(cols[c]!.get(r), mode),
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    }
-    lines[r] = JSON.stringify(obj);
-  }
-  return lines.join("\n");
+export function toNdjson(table: AnyTable, options?: SerializableRowsOptions): string {
+  return formatTableNdjson(table, options);
 }
 

@@ -489,6 +489,10 @@ built     Table.filter
 built     Table.toLocal
 built     Table.toObjects
 built     Table.toArrays
+built     Table.toSerializableRows
+built     Table.toJson
+built     Table.toCsv
+built     Table.toNdjson
 built     Table.toMarkdown
 built     Table.toString
 built     Table.toArrow

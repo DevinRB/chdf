@@ -989,4 +989,169 @@ test("L4, L5, L8, L10 [property]: DecimalValue, InstantValue, DateValue, Column,
   }
 });
 
+test("L5, L10 [fixture]: Table.toSerializableRows(), toJson(), toCsv(), toNdjson() and unified plain-object row prototypes (#621, decision 0212)", async () => {
+  const tbl = new TableImpl(
+    2,
+    [
+      {
+        info: { name: "cnt", typeText: "UInt64", dtype: { kind: "int", bits: 64, signed: false } },
+        length: 2,
+        nullCount: 0,
+        storage: { kind: "nested" },
+        readValue: (i) => [42n, 9_007_199_254_740_993n][i]!,
+      },
+      {
+        info: { name: "px", typeText: "Decimal(10, 2)", dtype: { kind: "decimal", precision: 10, scale: 2 } },
+        length: 2,
+        nullCount: 0,
+        storage: { kind: "nested" },
+        readValue: (i) => new DecimalValueImpl([1234n, -50n][i]!, 2),
+      },
+      {
+        info: { name: "day", typeText: "Date", dtype: { kind: "date", wide: false } },
+        length: 2,
+        nullCount: 0,
+        storage: { kind: "nested" },
+        readValue: (i) => new DateValueImpl([20_000, 20_001][i]!),
+      },
+      {
+        info: { name: "ts", typeText: "DateTime64(3, 'UTC')", dtype: { kind: "datetime64", precision: 3, timezone: "UTC" } },
+        length: 2,
+        nullCount: 0,
+        storage: { kind: "nested" },
+        readValue: (i) => new InstantValueImpl([1_700_000_000_125n, 1_700_000_001_000n][i]!, 3, "UTC"),
+      },
+      {
+        info: { name: "meta_map", typeText: "Map(String, Int64)", dtype: { kind: "map", key: { kind: "string" }, value: { kind: "int", bits: 64, signed: true } } },
+        length: 2,
+        nullCount: 0,
+        storage: { kind: "nested" },
+        readValue: (i) =>
+          i === 0
+            ? new Map<string, bigint>([["__proto__", 7n], ["k", 9_007_199_254_740_995n]])
+            : new Map<string, bigint>([["ok", 1n]]),
+      },
+      {
+        info: { name: "note", typeText: "Nullable(String)", dtype: { kind: "nullable", inner: { kind: "string" } } },
+        length: 2,
+        nullCount: 1,
+        storage: { kind: "nested" },
+        readValue: (i) => ["hello, world", null][i] ?? null,
+      },
+      {
+        info: { name: "__proto__", typeText: "String", dtype: { kind: "string" } },
+        length: 2,
+        nullCount: 0,
+        storage: { kind: "nested" },
+        readValue: (i) => ["safe0", "safe1"][i]!,
+      },
+    ],
+    {
+      queryId: "q-621",
+      planHash: "0".repeat(32),
+      complete: true,
+      order: "total",
+      approximate: [],
+      cache: "none",
+      advice: [],
+      ledger: { laws: [], entries: [] },
+    },
+  );
+
+  // 1. Unified plain Object.prototype across rows(), [Symbol.iterator](), toObjects(), first(), last(), at(), map(), filter()
+  const fromRowsIter = [...tbl.rows()];
+  const fromSymIter = [...tbl];
+  const fromObjects = tbl.toObjects();
+  const firstRow = tbl.first()!;
+  const lastRow = tbl.last()!;
+  const atRow = tbl.at(0)!;
+  const mappedRows = tbl.map((r) => r);
+  const filteredRows = tbl.filter(() => true);
+
+  for (const row of [fromRowsIter[0]!, fromRowsIter[1]!, fromSymIter[0]!, fromObjects[0]!, firstRow, lastRow, atRow, mappedRows[0]!, filteredRows[0]!]) {
+    assert.equal(Object.getPrototypeOf(row), Object.prototype);
+    assert.equal(Object.prototype.hasOwnProperty.call(row, "cnt"), true);
+    assert.equal(row.hasOwnProperty("cnt"), true);
+    assert.equal(Object.hasOwn(row, "__proto__"), true);
+  }
+  assert.equal(Object.getOwnPropertyDescriptor(fromRowsIter[0]!, "__proto__")?.value, "safe0");
+  assert.equal(Object.getOwnPropertyDescriptor(fromRowsIter[1]!, "__proto__")?.value, "safe1");
+  assert.equal(({} as Record<string, unknown>)["polluted"], undefined);
+  assert.deepEqual(fromRowsIter, fromObjects);
+  assert.deepEqual(fromSymIter, fromObjects);
+  assert.deepEqual(firstRow, fromRowsIter[0]);
+  assert.deepEqual(lastRow, fromRowsIter[1]);
+
+  // 2. Table.toSerializableRows() handles BigInt, Decimal, Date, Instant, Map(__proto__), and works with JSON.stringify & Response.json
+  const serDefault = tbl.toSerializableRows();
+  assert.equal(serDefault.length, 2);
+  assert.equal(serDefault[0]!["cnt"], 42);
+  assert.equal(serDefault[1]!["cnt"], "9007199254740993");
+  assert.equal(serDefault[0]!["px"], "12.34");
+  assert.equal(serDefault[1]!["px"], "-0.50");
+  assert.equal(serDefault[0]!["day"], "2024-10-04");
+  assert.equal(serDefault[0]!["ts"], "2023-11-14T22:13:20.125Z");
+  assert.equal(serDefault[1]!["note"], null);
+  assert.equal(Object.hasOwn(serDefault[0]!, "__proto__"), true);
+  assert.equal(serDefault[0]!["__proto__"], "safe0");
+  assert.equal(Object.getPrototypeOf(serDefault[0]!), Object.prototype);
+  const meta0 = serDefault[0]!["meta_map"] as Record<string, unknown>;
+  assert.equal(Object.hasOwn(meta0, "__proto__"), true);
+  assert.equal(meta0["__proto__"], 7);
+  assert.equal(meta0["k"], "9007199254740995");
+  const resp = Response.json(serDefault);
+  const parsedResp = (await resp.json()) as Record<string, unknown>[];
+  assert.equal(parsedResp.length, 2);
+  assert.equal(parsedResp[0]!["cnt"], 42);
+  assert.equal(parsedResp[1]!["cnt"], "9007199254740993");
+
+  const serAlways = tbl.toSerializableRows({ bigintAsString: "always" });
+  assert.equal(serAlways[0]!["cnt"], "42");
+  assert.equal((serAlways[0]!["meta_map"] as Record<string, unknown>)["__proto__"], "7");
+
+  // 3. Table.toJson(), Table.toCsv(), Table.toNdjson()
+  const jsonCompact = tbl.toJson();
+  assert.ok(jsonCompact.includes('"__proto__":"safe0"'));
+  assert.ok(jsonCompact.includes('"cnt":"9007199254740993"'));
+  const jsonPretty = tbl.toJson({ pretty: true, bigintAsString: "always" });
+  assert.ok(jsonPretty.includes('\n  {\n    "cnt": "42"'));
+  assert.equal(tbl.toJson({ pretty: 4 }).includes('\n    {\n        "cnt": 42'), true);
+
+  const ndjson = tbl.toNdjson();
+  const ndLines = ndjson.split("\n");
+  assert.equal(ndLines.length, 2);
+  assert.ok(ndLines[0]!.includes('"__proto__":"safe0"'));
+  assert.ok(ndLines[1]!.includes('"cnt":"9007199254740993"'));
+  assert.ok(tbl.toNdjson({ bigintAsString: "always" }).split("\n")[0]!.includes('"cnt":"42"'));
+
+  const csv = tbl.toCsv();
+  const csvLines = csv.split("\n");
+  assert.equal(csvLines[0], "cnt,px,day,ts,meta_map,note,__proto__");
+  assert.ok(csvLines[1]!.includes('"hello, world"'));
+  assert.ok(csvLines[2]!.startsWith("9007199254740993,-0.50,2024-10-05,"));
+  const csvCustom = tbl.toCsv({ delimiter: ";", header: false, nullText: "NA", lineEnding: "\r\n" });
+  assert.equal(csvCustom.split("\r\n").length, 2);
+  assert.ok(csvCustom.includes(";NA;safe1"));
+
+  // 4. Strict option & arity validation (E-TYPE)
+  assert.throws(() => tbl.toSerializableRows({ bigintAsString: "bad" as never }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => tbl.toSerializableRows({ bogus: true } as never), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => tbl.toJson({ pretty: -1 }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => tbl.toJson({ pretty: 1.5 }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => tbl.toJson({ bogus: true } as never), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => tbl.toCsv({ delimiter: "::" }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => tbl.toCsv({ lineEnding: "\r" as never }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => tbl.toCsv({ header: "yes" as never }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => tbl.toNdjson({ bigintAsString: "bad" as never }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => tbl.toNdjson({ pretty: true } as never), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+  // 5. Detached table guard (E-DETACHED)
+  tbl.detach();
+  assert.throws(() => tbl.toSerializableRows(), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+  assert.throws(() => tbl.toJson(), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+  assert.throws(() => tbl.toCsv(), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+  assert.throws(() => tbl.toNdjson(), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+});
+
+
 

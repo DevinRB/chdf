@@ -97,8 +97,11 @@ import {
   type CausalCertificate,
   type CausalCheckOptions,
   type ChdfError,
+  type DelimitedWriteOptions,
+  type JsonWriteOptions,
   type RoleOverlayInput,
   type ScopedRoles,
+  type SerializableRowsOptions,
   type TableHandle,
   type ChDtype,
   type ColType,
@@ -4990,6 +4993,54 @@ const d206FormulaWin = d206Tbl
   .qualify(where`rowNumber().over(${d206WPart}) <= 3 and rowNumber(${d206WPart}) <= 3 and d in ${[d206Date]}`);
 
 export { d206Filtered, d206Lits, d206DynRange, d206FormulaWin };
+
+// ---- Issue #621 / decision 0212: Table & AnyTable serialization methods ----
+declare const tbl621: Table<{
+  readonly id: ColType<TInt<64, false>, false>;
+  readonly px: ColType<TDecimal, true>;
+  readonly tag: ColType<TStr, false>;
+}>;
+declare const anyTbl621: AnyTable;
+
+const srOpts621: SerializableRowsOptions = { bigintAsString: "always" };
+const jsonOpts621: JsonWriteOptions = { pretty: 2, bigintAsString: "unsafe" };
+const csvOpts621: DelimitedWriteOptions = { delimiter: ";", header: false, nullText: "NULL", lineEnding: "\r\n" };
+
+const serRows621: Record<string, unknown>[] = tbl621.toSerializableRows();
+const serRowsReadonly621: readonly Record<string, unknown>[] = tbl621.toSerializableRows(srOpts621);
+const json621: string = tbl621.toJson();
+const jsonPretty621: string = tbl621.toJson(jsonOpts621);
+const jsonBoolPretty621: string = tbl621.toJson({ pretty: true });
+const csv621: string = tbl621.toCsv();
+const csvCustom621: string = tbl621.toCsv(csvOpts621);
+const ndjson621: string = tbl621.toNdjson();
+const ndjsonAlways621: string = tbl621.toNdjson({ bigintAsString: "always" });
+
+const anySerRows621: readonly Record<string, unknown>[] = anyTbl621.toSerializableRows();
+const anyJson621: string = anyTbl621.toJson({ pretty: true });
+const anyCsv621: string = anyTbl621.toCsv({ header: false });
+const anyNdjson621: string = anyTbl621.toNdjson({ bigintAsString: "unsafe" });
+
+// @ts-expect-error Table.toSerializableRows rejects invalid bigintAsString mode
+tbl621.toSerializableRows({ bigintAsString: "never" });
+// @ts-expect-error Table.toCsv rejects invalid lineEnding value
+tbl621.toCsv({ lineEnding: "\r" });
+
+export {
+  anyCsv621,
+  anyJson621,
+  anyNdjson621,
+  anySerRows621,
+  csv621,
+  csvCustom621,
+  json621,
+  jsonBoolPretty621,
+  jsonPretty621,
+  ndjson621,
+  ndjsonAlways621,
+  serRows621,
+  serRowsReadonly621,
+};
 
 
 

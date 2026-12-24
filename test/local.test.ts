@@ -6775,3 +6775,32 @@ test("L9, S3 [fixture]: LocalFrame.filter({ col: null }) matches Frame.filter() 
   assert.equal(codeOf(() => lf.filter({ missing: null } as never)), "E-NAME");
   assert.equal((await lf.filter({ note: undefined }).collect()).numRows, 2);
 });
+
+test("L5, L10 [fixture]: LocalFrame collected Table supports BigInt-safe toSerializableRows/toJson/toCsv/toNdjson and unified rows() prototypes (#621, decision 0212)", () => {
+  const src = fromRows(
+    [
+      { grp: "A", v: 10 },
+      { grp: "A", v: 20 },
+      { grp: "B", v: 5 },
+    ],
+    { columns: { grp: t.String, v: t.Int32 } },
+  );
+  const summary = toLocal(src)
+    .groupBy("grp")
+    .agg((r) => ({ n: count(), total: r.v.sum() }))
+    .sortBy("grp")
+    .collect();
+
+  // count() and sum() return bigint; JSON.stringify(toObjects()) throws, while toSerializableRows()/toJson()/toCsv()/toNdjson() work cleanly.
+  assert.throws(() => JSON.stringify(summary.toObjects()), TypeError);
+  assert.deepEqual([...summary.rows()], summary.toObjects());
+  assert.equal(Object.getPrototypeOf([...summary.rows()][0]), Object.prototype);
+  assert.deepEqual(summary.toSerializableRows(), [
+    { grp: "A", n: 2, total: 30 },
+    { grp: "B", n: 1, total: 5 },
+  ]);
+  assert.equal(summary.toJson(), '[{"grp":"A","n":2,"total":30},{"grp":"B","n":1,"total":5}]');
+  assert.equal(summary.toJson({ bigintAsString: "always" }), '[{"grp":"A","n":"2","total":"30"},{"grp":"B","n":"1","total":"5"}]');
+  assert.equal(summary.toCsv(), "grp,n,total\nA,2,30\nB,1,5");
+  assert.equal(summary.toNdjson(), '{"grp":"A","n":2,"total":30}\n{"grp":"B","n":1,"total":5}');
+});

@@ -282,3 +282,5 @@ TS2769  DecimalValue cannot be compared to an Int64 column
 TS2345  DateValue cannot be passed to lit(..., t.DateTime64)
 TS2345  InstantValue cannot be passed to lit(..., t.Date)
 TS2345  DecimalValue cannot be passed to lit(..., t.Float64)
+TS2322  Table.toSerializableRows rejects invalid bigintAsString mode
+TS2322  Table.toCsv rejects invalid lineEnding value
