@@ -10,6 +10,7 @@
 
 import { aggFn, ago, agoDate, all, any, coalesce, concat, concatWs, count, createModel, desc, dictGet, expr, fromRequest, greatest, law, lit, now, ntile, param, rank, rollup, rowNumber, safeValidateRequest, subquery, summarize, t, tableRef, toLocal, validateRequest, when, where, window, windowFunnel, type AnyFrame, type TFloat } from "../src/index.ts";
 import { fromRows } from "../src/io.ts";
+import { synthesizeMv } from "../src/seal.ts";
 import { analytics } from "../src/packs/analytics.ts";
 import { qf } from "../src/packs/qf.ts";
 import { ts } from "../src/packs/ts.ts";
@@ -1658,5 +1659,45 @@ export const questions: readonly Question[] = [
         .expect(law.causal({ allowLookahead: ["next_wide_s"] }));
     },
   },
+  {
+    id: "mv-kernels-and-composite-lit",
+    asks: "Per workflow and UTC hour, what are the MV-synthesizable quantile/topK/array/stringAgg/any/anyLast/windowFunnel summaries alongside composite Map/Tuple/nested-Array literal lookups?",
+    // Exercises #630 (decision 0221): expanded synthesizeMv() kernels + timezone/tuple partitionBy and constant Tuple/Map/nested Array lit().
+    frame: () => {
+      const rollupFrame = completedRuns()
+        .resample("1h", { on: "created_at", by: ["workflow"] })
+        .agg((r) => ({
+          qs_s: r.duration_s.quantiles([0.5, 0.9]),
+          top_conclusions: r.conclusion.topK(1),
+          conclusions_all: r.conclusion.groupArray(),
+          conclusions_uniq: r.conclusion.groupUniqArray(),
+          status_agg: r.status.stringAgg(",").distinct(),
+          any_status: r.status.any(),
+          last_status: r.status.anyLast(),
+          pr_to_pass: windowFunnel("24h", r.created_at, r.event.eq("pull_request"), r.conclusion.eq("success")),
+        }));
+      // Verify pure MV synthesis with all 8 newly supported kernels and timezone+tuple partitionBy (L10).
+      synthesizeMv(rollupFrame, {
+        database: "chdf",
+        tableName: "runs_mv_630_tgt",
+        viewName: "runs_mv_630",
+        partitionBy: ["toYYYYMM(created_at, 'UTC')", "workflow"],
+      });
+      const weights = lit({ success: 1, failure: -1, cancelled: 0 }, t.Map(t.String, t.Int64));
+      const sla = lit({ tier: "ci", target_s: 300 }, t.Tuple({ tier: t.String, target_s: t.Int64 }));
+      const coreGroups = lit([["ci", "gates"], ["nightly"]], t.Array(t.Array(t.String)));
+      return rollupFrame
+        .assign((r) => ({
+          conclusions_all: r.conclusions_all.arr.sort(),
+          conclusions_uniq: r.conclusions_uniq.arr.sort(),
+          top_weight: weights.at(r.top_conclusions.arr.at(1).fillNull("cancelled")),
+          sla_tier: sla.tupleField("tier"),
+          sla_target_s: sla.tupleField("target_s"),
+          in_core_group: coreGroups.arr.flatten().arr.contains(r.workflow),
+        }))
+        .sortBy("workflow", "created_at");
+    },
+  },
 ];
+
 

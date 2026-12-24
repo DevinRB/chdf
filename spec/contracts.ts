@@ -1758,6 +1758,13 @@ export type JsOf<C extends ColType> = Js<C["dtype"]> | (C["nullable"] extends tr
  * pass `tsc` and raise `E-TYPE` at plan compile time (`.sql()`). Write
  * `lit(value, type)` or cast the column when promotion is intended.
  */
+type MapStringKey = TStr<string, string> | TEnum | TUuid | TIp | TDate | TTime | TDecimal;
+
+type LitElem<E extends ValidType, EN extends boolean> =
+  [ValidType] extends [E]
+    ? unknown
+    : EN extends true ? Lit<E> | null : Lit<E>;
+
 export type Lit<T extends ValidType> =
   [T] extends [TAny] ? number | bigint | string | boolean | Date | DateValue | InstantValue | DecimalValue :
   T extends TInt<IntWidth, boolean, infer H> ? SuggestNum<H> | bigint :
@@ -1769,7 +1776,19 @@ export type Lit<T extends ValidType> =
   T extends TDate ? string | Date | DateValue :
   T extends TTime ? string | Date | InstantValue :
   T extends TUuid | TIp ? string :
-  T extends TArray<infer E, infer EN> ? readonly (EN extends true ? Lit<E> | null : Lit<E>)[] :
+  T extends TArray<infer E, infer EN> ? readonly LitElem<E, EN>[] :
+  T extends TMap<infer MK, infer MV> ?
+    [ValidType] extends [MK]
+      ? ReadonlyMap<unknown, unknown> | { readonly [key: string]: unknown }
+      : | ReadonlyMap<Lit<MK>, LitElem<MV, true>>
+        | (MK extends MapStringKey ? { readonly [key: string]: LitElem<MV, true> } : never) :
+  T extends TTuple<infer Items, infer Fields> ?
+    [keyof Fields] extends [never]
+      ? readonly ColType[] extends Items
+        ? readonly unknown[]
+        : { readonly [K in keyof Items]: Items[K] extends ColType<infer E, infer EN> ? LitElem<E, EN> : unknown }
+      : | { readonly [K in keyof Fields]: Fields[K] extends ColType<infer E, infer EN> ? LitElem<E, EN> : unknown }
+        | readonly unknown[] :
   never;
 
 type BrandPeer<B extends string, WithEnum extends ValidType> =
@@ -2953,8 +2972,8 @@ export interface ArrayAccessors<E extends ValidType, EN extends boolean, N exten
   readonly arr: {
     /** Number of elements in the array. */
     len(): Expr<TInt<64, false>, N>;
-    /** One-based, as on the server, and from the end below 0. NULL when out of range, 0 included. */
-    at(index: number | bigint | Placeholder<string> | Expr<TInt | TAny, boolean>): Expr<E, true>;
+    /** One-based, as on the server, and from the end below 0. NULL when out of range, 0 included (empty Array/Map for nested Array/Map elements). */
+    at(index: number | bigint | Placeholder<string> | Expr<TInt | TAny, boolean>): Expr<E, [E] extends [TArray | TMap] ? N : true>;
     /** True when the array contains `value` (`has`; accepts literals, untyped parameters, or element-typed row expressions; decision 0184). */
     contains(value: Lit<E> | Placeholder<string> | Typed<"row", Peer<E>, boolean>): Expr<TBool, N>;
     /** Maps each array element through a typed row callback. */
@@ -3423,7 +3442,7 @@ export declare function asc<const K extends ColumnRef>(by: K, options?: SortKeyO
 export declare function desc<const K extends ColumnRef>(by: K, options?: SortKeyOptions): SortKeySpec<K>;
 
 /** A typed literal, for the cases S23 refuses to guess: `lit("1.5", t.Decimal(18, 4))`, or typed NULL: `lit(null, t.Int64)` (decisions 0136, 0202). */
-export declare function lit<T extends ValidType, N extends boolean, V extends Lit<T> | null = Lit<T> | null>(
+export declare function lit<T extends ValidType, N extends boolean, const V extends Lit<T> | null = Lit<T> | null>(
   value: V,
   type: TypeSpec<T, N>,
 ): LitExpr<T, null extends V ? true : N>;
@@ -7056,8 +7075,12 @@ export interface MvSynthesisOptions {
   readonly tableName?: string;
   /** Materialized view name (default: `"<source>_mv_<shortHash>"`). */
   readonly viewName?: string;
-  /** Optional `PARTITION BY` group key column name or time-partitioning expression over a group key. */
-  readonly partitionBy?: string;
+  /**
+   * Optional `PARTITION BY` group key column name, time-partitioning expression over a group key
+   * (with optional timezone, e.g. `"toYYYYMM(ts, 'UTC')"`), or tuple of partition expressions
+   * (`["toYYYYMM(ts)", "tenant"]` or `"tuple(toYYYYMM(ts), tenant)"`).
+   */
+  readonly partitionBy?: string | readonly string[];
   /** Optional explicit `ORDER BY` subset/permutation of group keys (default: all group keys, or `tuple()` for keyless aggregation). */
   readonly orderBy?: readonly string[];
   /** Optional catalog for resolving source table schema when the frame carries an untyped `tableRef`. */

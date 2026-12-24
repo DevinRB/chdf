@@ -311,3 +311,7 @@ TS2353  3rd argument accepts only { default }, not { by }
 TS2322  lossy Int64 + Float64 widening rejected in shift default
 TS2322  lossy Decimal + Float64 widening rejected in shift default
 TS2322  string default rejected on numeric column in 3-arg lag
+TS2353  plain object is rejected for non-string Map key type Int64
+TS2322  wrong element type in positional Tuple literal
+TS2345  wrong arity in positional Tuple literal
+TS2345  missing field in named Tuple literal

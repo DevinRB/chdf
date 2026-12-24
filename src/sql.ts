@@ -2913,6 +2913,13 @@ class Printer {
         if (enumAsString && rt.kind === "enum") {
           return { sql: this.#litParam("String", node.value), rt };
         }
+        if (
+          rt.kind === "tuple" ||
+          rt.kind === "map" ||
+          (rt.kind === "array" && (rt.item?.kind === "array" || rt.item?.kind === "map" || rt.item?.kind === "tuple"))
+        ) {
+          return { sql: this.#compositeLit(node.value, rt), rt };
+        }
         const type = slotType(node.type);
         return { sql: stated(this.#litParam(type, node.value), node.type, type, compared), rt };
       }
@@ -4197,6 +4204,51 @@ class Printer {
     this.params.push({ name, type, value });
     this.#litSlots.set(key, name);
     return slot(name, type);
+  }
+
+  /**
+   * Lower a constant composite literal (`Tuple`, `Map`, or nested `Array`) recursively into ClickHouse
+   * constructors (`tuple(...)`, `map(...)`, `[...]`) over individually bound scalar parameters (L8, decision 0221).
+   */
+  #compositeLit(value: Canonical, rt: RType): Frag {
+    if (value === null) {
+      const base = nullable(rt, false).text;
+      return `CAST(NULL AS ${typeText(`Nullable(${base})`)})`;
+    }
+    if (rt.kind === "array") {
+      const arr = value as readonly Canonical[];
+      if (arr.length === 0) return `CAST([] AS ${typeText(rt.text)})`;
+      const itemRt = rt.item!;
+      const parts = arr.map((el) => this.#compositeLit(el, itemRt));
+      const raw: Frag = ["[", ...joined(parts, ", "), "]"];
+      return rt.text.includes("LowCardinality(") ? ["CAST(", raw, ` AS ${typeText(rt.text)})`] : raw;
+    }
+    if (rt.kind === "tuple") {
+      const elems = value as readonly Canonical[];
+      const elemRts = rt.elements!;
+      const parts = elems.map((el, i) => this.#compositeLit(el, elemRts[i]!));
+      const raw: Frag = ["tuple(", ...joined(parts, ", "), ")"];
+      const isNamed = Boolean(rt.elementNames?.some((n) => n !== undefined));
+      return isNamed || rt.text.includes("LowCardinality(")
+        ? ["CAST(", raw, ` AS ${typeText(rt.text)})`]
+        : raw;
+    }
+    if (rt.kind === "map") {
+      const entries = value as readonly (readonly [Canonical, Canonical])[];
+      if (entries.length === 0) return `CAST(map() AS ${typeText(rt.text)})`;
+      const keyRt = rt.key!;
+      const valRt = rt.item!;
+      const flat: Frag[] = [];
+      for (const [k, v] of entries) {
+        flat.push(this.#compositeLit(k, keyRt), this.#compositeLit(v, valRt));
+      }
+      const raw: Frag = ["map(", ...joined(flat, ", "), ")"];
+      return rt.text.includes("LowCardinality(") ? ["CAST(", raw, ` AS ${typeText(rt.text)})`] : raw;
+    }
+    const baseText = nullable(rt, false).text;
+    const sent = slotType(baseText);
+    const raw = stated(this.#litParam(sent, value), baseText, sent, false);
+    return rt.nullable ? `CAST(${raw} AS ${typeText(`Nullable(${baseText})`)})` : raw;
   }
 
   /**

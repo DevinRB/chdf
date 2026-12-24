@@ -18,8 +18,8 @@
       "example": "await using conn = await connectFromEnv()"
     },
     "lit": {
-      "summary": "Create a typed literal expression bound as a safe query parameter, or a typed scalar NULL via `lit(null, type)`.",
-      "example": "lit(0, t.Float64) // or lit(null, t.String)"
+      "summary": "Create a typed literal expression (scalar, Tuple, Map, or nested Array) bound as safe query parameters, or a typed scalar NULL via `lit(null, type)`.",
+      "example": "lit([1, \"a\"], t.Tuple(t.Int64, t.String)) // or lit({ a: 1 }, t.Map(t.String, t.Int64))"
     },
     "ago": {
       "summary": "Represent a relative point in time back from query execution (`now - back`).",

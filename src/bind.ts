@@ -1611,6 +1611,7 @@ class Binder {
               fill: fillOpt,
             }).agg(record(node.measures, "measures"));
             checkCap(resampled.cols.slice(1 + node.keys.length));
+            for (let i = 0; i < node.keys.length; i++) this.#at(["keys", i, 1], () => ex(node.keys[i]![1]));
             const out = after(frame, node, resampled.cols);
             auditArg(resampled.node);
             return out;

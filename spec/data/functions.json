@@ -202,7 +202,7 @@
         "args": [{"name": "index", "type": "number | bigint | Placeholder<string> | Expr<TInt | TAny, boolean>"}],
         "options": [],
         "result": "E",
-        "nullable": "always"
+        "nullable": "receiver"
       }
     ],
     "arr.contains": [
