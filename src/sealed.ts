@@ -2805,6 +2805,7 @@ function resolveCorsConfig(raw: boolean | CorsOptions | undefined): ResolvedCors
 }
 
 const DEFAULT_MAX_BODY_BYTES = 1_048_576;
+const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 
 async function readCappedBody(request: Request, maxBytes: number): Promise<Uint8Array<ArrayBuffer>> {
   const clHdr = request.headers.get("content-length");
@@ -2863,14 +2864,14 @@ function validateServerParamValue(spec: SealedEntry["parameters"][number], rawVa
 
 /**
  * Create a zero-dependency Web-Fetch server gateway serving `endpoints.json` over ClickHouse HTTP
- * (Next.js App Router, Hono, Cloudflare Workers, Deno, Bun, Fastify, Node; §12.2, L8, L11, decisions 0135 & 0141).
+ * (Next.js App Router, Hono, Cloudflare Workers, Deno, Bun, Fastify, and Node; §12.2, L8, L11, decisions 0135 & 0141).
  */
 export const createSealedHandler: (
   endpoints: readonly EndpointSpecInput[] | string,
   options: SealedHandlerOptions,
 ) => (request: Request) => Promise<Response> = /* @__PURE__ */ takes(
   "createSealedHandler",
-  "2 url auth basePath fetch headers waitEndOfQuery arrow authorize maxBodyBytes exposeUpstreamErrors signature verifyKey publicKey keyId timeout headerTimeout idleTimeout timeoutMs headerTimeoutMs idleTimeoutMs logComment onRequest onResponse onError readonlyProfile cors cacheableGet",
+  "2 url auth basePath fetch headers waitEndOfQuery arrow authorize maxBodyBytes maxResponseBytes exposeUpstreamErrors signature verifyKey publicKey keyId timeout headerTimeout idleTimeout timeoutMs headerTimeoutMs idleTimeoutMs logComment onRequest onResponse onError readonlyProfile cors cacheableGet",
   (endpoints: readonly EndpointSpecInput[] | string, options: SealedHandlerOptions): ((request: Request) => Promise<Response>) => {
     const rawSpecs = parseEndpointSpecsRaw(endpoints);
     const sigPrep = prepareRuntimeSigVerifier(rawSpecs, options, "createSealedHandler()");
@@ -2906,6 +2907,10 @@ export const createSealedHandler: (
     const maxBodyBytes = options.maxBodyBytes === undefined ? DEFAULT_MAX_BODY_BYTES : options.maxBodyBytes;
     if (typeof maxBodyBytes !== "number" || !Number.isSafeInteger(maxBodyBytes) || maxBodyBytes <= 0) {
       fail("E-TYPE", `createSealedHandler({ maxBodyBytes }) must be a positive integer, got ${String(maxBodyBytes)}.`);
+    }
+    const maxResponseBytes = options.maxResponseBytes === undefined ? DEFAULT_MAX_RESPONSE_BYTES : options.maxResponseBytes;
+    if (typeof maxResponseBytes !== "number" || !Number.isSafeInteger(maxResponseBytes) || maxResponseBytes <= 0) {
+      fail("E-TYPE", `createSealedHandler({ maxResponseBytes }) must be a positive integer, got ${String(maxResponseBytes)}.`);
     }
     if (options.exposeUpstreamErrors !== undefined && typeof options.exposeUpstreamErrors !== "boolean") {
       fail("E-TYPE", "createSealedHandler({ exposeUpstreamErrors }) must be a boolean.");
@@ -3162,20 +3167,30 @@ export const createSealedHandler: (
 
       // 2. Parse client parameters from GET query string, POST query string, POST JSON, POST multipart, or form-urlencoded.
       const wireEntries = new Map<string, { values: string[]; isWire: boolean }>();
+      const bareQueryIdValues: string[] = [];
       const omittedOptional = new Set<string>();
       const jsonValues: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
       let hasJsonValues = false;
       let explicitFormat: "RowBinaryWithNamesAndTypes" | "ArrowStream" | undefined;
 
+      const parseFormatValue = (val: unknown): "RowBinaryWithNamesAndTypes" | "ArrowStream" => {
+        if (val !== "RowBinaryWithNamesAndTypes" && val !== "ArrowStream") {
+          fail("E-TYPE", `Unsupported format ${JSON.stringify(val)}.`);
+        }
+        return val;
+      };
+
       const addPair = (rawKey: string, val: string): void => {
-        // #452: a client-supplied query_id is accepted for wire compatibility (sealed clients send one) but never
-        // forwarded, so one tenant cannot collide with, KILL, or spoof another tenant's in-flight upstream query.
-        if (rawKey === "query_id") return;
-        if (rawKey === "format") {
-          if (val !== "RowBinaryWithNamesAndTypes" && val !== "ArrowStream") {
-            fail("E-TYPE", `Unsupported format ${JSON.stringify(val)}.`);
-          }
-          explicitFormat = val;
+        // #452: a client-supplied query_id is never forwarded as ClickHouse's query_id, so one tenant cannot
+        // collide with, KILL, or spoof another tenant's in-flight upstream query. If the endpoint declares a
+        // SQL parameter named `query_id`, capture bare values as a fallback when wire `param_query_id` / JSON
+        // is absent so friendly REST calls (`?query_id=...`) bind cleanly without breaking sealed wire clients.
+        if (rawKey === "query_id") {
+          if (paramByName.has("query_id")) bareQueryIdValues.push(val);
+          return;
+        }
+        if ((rawKey === "format" && !paramByName.has("format")) || (rawKey === "_format" && !paramByName.has("_format"))) {
+          explicitFormat = parseFormatValue(val);
           return;
         }
         const isWire = rawKey.startsWith("param_");
@@ -3221,23 +3236,28 @@ export const createSealedHandler: (
             const keys = Object.keys(parsedBody);
             for (const k of keys) if (FORBIDDEN_KEYS.has(k)) fail("E-PARAM", `Forbidden key ${JSON.stringify(k)} in request body.`);
             let rawParamsObj: Record<string, unknown> = parsedBody;
-            if (
+            const isEnvelopeWithParams =
               !paramByName.has("params") &&
               "params" in parsedBody &&
-              keys.every((k) => k === "params" || k === "queryId" || k === "format")
-            ) {
+              keys.every((k) => k === "params" || k === "queryId" || k === "format");
+            const isFormatEnvelope =
+              !isEnvelopeWithParams &&
+              !paramByName.has("format") &&
+              "format" in parsedBody &&
+              keys.every((k) => k === "format" || (k === "queryId" && !paramByName.has("queryId")));
+            if (isEnvelopeWithParams || isFormatEnvelope) {
               // #452: body `queryId` is ignored like the `query_id` parameter; the upstream id is generated below.
               if (parsedBody["format"] !== undefined) {
-                const f = parsedBody["format"];
-                if (f !== "RowBinaryWithNamesAndTypes" && f !== "ArrowStream") {
-                  fail("E-TYPE", `Unsupported format ${JSON.stringify(f)}.`);
-                }
-                explicitFormat = f;
+                explicitFormat = parseFormatValue(parsedBody["format"]);
               }
-              const inner = parsedBody["params"];
-              if (inner !== undefined) {
-                if (!isPlain(inner)) fail("E-TYPE", "JSON body.params must be a plain object.");
-                rawParamsObj = inner;
+              if (isEnvelopeWithParams) {
+                const inner = parsedBody["params"];
+                if (inner !== undefined) {
+                  if (!isPlain(inner)) fail("E-TYPE", "JSON body.params must be a plain object.");
+                  rawParamsObj = inner;
+                } else {
+                  rawParamsObj = {};
+                }
               } else {
                 rawParamsObj = {};
               }
@@ -3278,6 +3298,16 @@ export const createSealedHandler: (
               }
             }
           }
+        }
+
+        if (
+          bareQueryIdValues.length > 0 &&
+          !wireEntries.has("query_id") &&
+          !omittedOptional.has("query_id") &&
+          !serverOwned.has("query_id") &&
+          !("query_id" in jsonValues)
+        ) {
+          wireEntries.set("query_id", { values: bareQueryIdValues, isWire: false });
         }
 
         const merged: Record<string, BindValue> = Object.create(null) as Record<string, BindValue>;
@@ -3684,9 +3714,10 @@ export const createSealedHandler: (
       };
 
       // Handler-side buffering for cacheable GET (compatible with strict readonly=1 profiles):
-      // drains the full body and rejects mid-stream __exception__ blocks before returning HTTP 200.
+      // drains the full body up to maxResponseBytes and rejects mid-stream __exception__ blocks before returning HTTP 200.
       if (wantBufferCache) {
         let buf: Uint8Array;
+        let bufferedBytes = 0;
         let idleTimer: ReturnType<typeof setTimeout> | undefined;
         let idleTimedOut = false;
         const clearIdle = (): void => {
@@ -3695,9 +3726,33 @@ export const createSealedHandler: (
             idleTimer = undefined;
           }
         };
+        const responseBudgetErr = (): ChdfError =>
+          new ChdfError("E-BUDGET", `Buffered response exceeds maximum size of ${maxResponseBytes} bytes.`, {
+            httpStatus: 413,
+          });
         try {
+          if (!chRes.headers.get("content-encoding")) {
+            const clHdr = chRes.headers.get("content-length");
+            if (clHdr !== null) {
+              const cl = Number(clHdr.trim());
+              if (Number.isFinite(cl) && cl > maxResponseBytes) {
+                const err = responseBudgetErr();
+                fireKillQuery();
+                upstreamCtrl.abort(err);
+                try { await chRes.body?.cancel(err); } catch { /* ignore */ }
+                throw err;
+              }
+            }
+          }
           if (!chRes.body) {
             buf = new Uint8Array(await chRes.arrayBuffer());
+            bufferedBytes = buf.byteLength;
+            if (bufferedBytes > maxResponseBytes) {
+              const err = responseBudgetErr();
+              fireKillQuery();
+              upstreamCtrl.abort(err);
+              throw err;
+            }
           } else {
             const bReader = chRes.body.getReader();
             const chunks: Uint8Array[] = [];
@@ -3732,7 +3787,16 @@ export const createSealedHandler: (
                   doneRead = true;
                   break;
                 }
-                if (value && value.byteLength > 0) chunks.push(value);
+                if (value && value.byteLength > 0) {
+                  bufferedBytes += value.byteLength;
+                  if (bufferedBytes > maxResponseBytes) {
+                    const err = responseBudgetErr();
+                    fireKillQuery();
+                    upstreamCtrl.abort(err);
+                    throw err;
+                  }
+                  chunks.push(value);
+                }
               }
               buf = concatBytes(chunks);
             } finally {
@@ -3746,6 +3810,19 @@ export const createSealedHandler: (
         } catch (err) {
           if (totalTimer !== undefined) clearTimeout(totalTimer);
           detachAbort();
+          if (err instanceof ChdfError && err.code === "E-BUDGET") {
+            emitAudit(onError, {
+              endpoint: endpoint.alias,
+              hash: endpoint.hash,
+              serverQueryId,
+              method,
+              status: 413,
+              durationMs: Date.now() - startMs,
+              bytes: bufferedBytes,
+              error: err,
+            });
+            return jsonResponse(413, { code: "E-BUDGET", message: err.message });
+          }
           if (idleTimedOut || timedOutMsg || (err instanceof ChdfError && err.code === "E-TIMEOUT")) {
             const timeoutErr = new ChdfError("E-TIMEOUT", timedOutMsg ?? (err as ChdfError).message);
             emitAudit(onError, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 504, durationMs: Date.now() - startMs, error: timeoutErr });

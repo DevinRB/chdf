@@ -175,4 +175,6 @@ lengthUTF8
 char_length
 # ClickHouse lowering functions cited in spec/spec.md §5.3 (decision 0193).
 quantilesExactInclusive
+# Sealed gateway non-colliding HTTP format control parameter cited in spec/spec.md §12.2 (decision 0208).
+_format
 

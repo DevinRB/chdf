@@ -2000,6 +2000,19 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         writeSigFile(sigPath, primarySig);
         written.push(sigPath);
       }
+      let endpointsSig = output.endpointsSignature;
+      if (output.endpoints && edPrivateKey !== undefined) {
+        endpointsSig = await signManifestAsync(output.endpoints, {
+          alg: "ed25519",
+          privateKey: edPrivateKey,
+          ...(signKeyId !== undefined ? { keyId: signKeyId } : {}),
+        });
+      }
+      if (endpointsSig) {
+        const epSigPath = resolve(outDir, "endpoints.sig");
+        writeSigFile(epSigPath, endpointsSig);
+        written.push(epSigPath);
+      }
       if (output.outputs && Object.keys(output.outputs).length > 1) {
         for (const [tgt, tOut] of Object.entries(output.outputs)) {
           if (!tOut) continue;
