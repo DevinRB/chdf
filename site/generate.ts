@@ -173,7 +173,7 @@ const SUBPATH_META: Readonly<
     role: "Compiler-free sealed client & Web-Fetch gateway",
     budgetKey: "sealed.gzip",
     summary:
-      "Compiler-free, Arrow-free, Node-free runtime for verified `1.0` / migrated `0.5` manifests, HMAC/Ed25519 manifest signature checks, parameter binding, sealed client, and zero-dependency Web-Fetch server gateway (`createSealedHandler`).",
+      "Compiler-free, Arrow-free, Node-free runtime for verified `1.0` / `1.1` (and migrated `0.5`) manifests, HMAC-SHA256 / Ed25519 signature checks (`verifyKey` / `publicKey`), parameter binding, sealed client (`assumeThrowOverflow`), and zero-dependency Web-Fetch server gateway (`createSealedHandler` with `cors`, `cacheableGet`, `maxResponseBytes`).",
   },
   "./arrow": {
     stability: "Stable",
@@ -189,7 +189,7 @@ const SUBPATH_META: Readonly<
     role: "Build-time sealing & AggregatingMergeTree MV synthesis",
     defaultSize: "build-time",
     summary:
-      "Build-time sealing (`seal`, `pruneHashes`) emitting `1.0` manifests and target artifacts (`handlers`, `endpoints`, `views`, `direct`, `mv`), plus offline `AggregatingMergeTree` + `MATERIALIZED VIEW` synthesis (`synthesizeMv`).",
+      "Build-time sealing (`seal`, `pruneHashes`, `sealedTypesOf`) emitting `1.0` / `1.1` manifests, single or multi-target (`targets`) artifacts (`handlers`, `endpoints`, `views`, `direct`, `mv`), and detached `signature` / `endpointsSignature`, plus offline `AggregatingMergeTree` + `MATERIALIZED VIEW` synthesis (`synthesizeMv`).",
   },
   "./guide": {
     stability: "Stable",
@@ -267,21 +267,21 @@ const SUBPATH_META: Readonly<
     runtime: "Node 22.18+ (optional peer `chdb`)",
     role: "Embedded in-process ClickHouse transport via optional peer chdb",
     defaultSize: "optional peer",
-    summary: "Embedded in-process ClickHouse transport (`createChdbTransport`, `connectLocal`) via optional peer dependency `chdb` for zero-server local analytics.",
+    summary: "Embedded in-process ClickHouse transport (`createChdbTransport`, `connectLocal` with `.loadTable()`, `.file()`, `.s3()`, `.sqlite()`, `.exec()`, `.refresh()`) via optional peer dependency `chdb` for zero-server local analytics.",
   },
   "./sources": {
     stability: "Experimental",
     runtime: "Node 22.18+, Browsers, Edge",
     role: "L8-safe file, url, s3, sqlite, postgres, iceberg & delta builders",
     defaultSize: "optional subpath",
-    summary: "L8-safe, schema-discovering external file and federated database builders (`file`, `url`, `s3`, `sqlite`, `postgres`, `mysql`, `iceberg`, `deltaLake`, `snapshotFromSource`).",
+    summary: "L8-safe, schema-discovering external file, object-storage, and federated database builders (`file`, `url`, `s3`, `r2`, `s3Tables`, `catalogTable`, `icebergS3`, `sqlite`, `postgres`, `mysql`, `iceberg`, `deltaLake`, `*Expr`, `openSource`, `describeSource`, `snapshotFromSource`).",
   },
   "./io": {
     stability: "Experimental",
     runtime: "Browsers, Edge, Node 22.18+",
     role: "Pure synchronous CSV, TSV, JSON, NDJSON, Arrow & JSON Schema I/O",
     defaultSize: "optional subpath",
-    summary: "Pure synchronous (`L10`) client-side Table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`, `toJsonSchema`) for `toLocal()`, lossless export, and JSON Schema emission.",
+    summary: "Pure synchronous (`L10`) client-side Table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`, `toMarkdown`, `toSerializableRows`, `toJsonSchema`) for `toLocal()`, lossless export, and JSON Schema emission.",
   },
 };
 
@@ -1205,7 +1205,8 @@ All \`@chdf/chdf\` subpath entry points are shipped as pure ESM modules with zer
 Every \`Frame\` is immutable and lazy: calling \`.filter()\`, \`.assign()\`, \`.groupBy()\`, or even \`await frame\` performs **zero network requests** (\`L1\`). Execution happens only when you invoke an async terminal (\`.collect()\`, \`.head()\`, \`.show()\`, \`.scalar()\`, \`.stream()\`, \`.toArrow()\`).
 
 - **Offline SQL inspection:** \`.sql()\` is a pure function (\`L15\`) of the plan, catalog snapshot, parameter bindings, capability set, codec, \`now\` timestamp, and compiler version — returning a single deterministic line of ClickHouse SQL alongside typed parameters (\`L8\`).
-- **In-memory local execution:** Wrap any materialized \`Table\` (from ClickHouse or \`@chdf/chdf/io\`) with \`toLocal(table, { now? })\` to run \`.c\`/\`.col()\`, \`filter\`, \`qualify\`, \`select\` (column names, alias records, computed), \`drop\`, \`dropMatching\`, \`rename\`, \`renameWith\`, \`assign\`, \`explode\`, \`distinct\`, \`distinctValues\`, \`valueCounts\`, \`nanToNull\`, \`sortBy\`, \`limit\`, \`limitBy\`, \`dedup\`, \`last\`, \`head\`, \`show\`, \`one\`, \`maybeOne\`, \`scalar\`, \`toArrow\`, \`union\`, \`unionByName\`, \`latestBy\`, \`ledger\`, \`expect\` (\`unique\`, \`notNull\`, \`between\`, \`in\`, \`matches\`), \`agg\` / \`groupBy\` (names/computed/\`dropNull\`).\`agg()\`, \`resample().agg()\`, windows (\`over\`, \`shift\`, \`cum\`, \`roll\`) including \`ewm\`, all \`96\` core built-ins, \`Map.at\`, \`relativeTime\` (with explicit \`{ now }\` per \`L10\`), \`join\`/\`leftJoin\`/\`semiJoin\`/\`antiJoin\` (\`inner\`, \`left\`, \`full\`, \`semi\`, \`anti\`, \`where\`), and \`asofJoin\` with zero network traffic.
+- **Materialized \`Table\` serialization:** Call \`table.toSerializableRows()\`, \`table.toJson()\`, \`table.toCsv()\`, \`table.toNdjson()\`, \`table.toMarkdown()\`, or \`table.toArrow()\` directly on any \`Table\` without importing \`@chdf/chdf/io\`.
+- **In-memory local execution:** Wrap any materialized \`Table\` (from ClickHouse or \`@chdf/chdf/io\`) with \`toLocal(table, { now? })\` to run \`.c\`/\`.col()\`, \`filter\`, \`qualify\`, \`select\`/\`selectMatching\`, \`drop\`/\`dropMatching\`, \`rename\`/\`renameWith\`, \`assign\`/\`assignEach\`, \`fillNull\`, \`dropNull\`, \`cast\`, \`explode\`, \`unpivot\`, \`sample\`, \`distinct\`, \`distinctValues\`, \`valueCounts\`, \`countBy\`, \`nanToNull\`, \`sortBy\`, \`limit\`/\`limitBy\`/\`topN\`, \`dedup\`, \`last\`, \`withRoles\`, \`roles\`, \`bind\` (\`param()\`/\`param.optional()\`), \`advise\`, \`checkCausal\`, \`info\`, \`values\`, \`describe\`, \`head\` (default \`10\`), \`show\` (default \`20\`), \`one\`, \`maybeOne\`, \`scalar\`, \`exists\`, \`count\`, \`toArrow\`, \`union\`, \`unionByName\`, \`latestBy\`, \`ledger\`, \`expect\` (\`unique\`, \`notNull\`, \`between\`, \`in\`, \`matches\`, \`causal\`), \`agg\` / \`groupBy\` (\`.agg()\`/\`.count()\`/\`.withTotals()\`/\`.withRollup()\`/\`.withCube()\`), \`pivot\`, \`resample().agg()\`, windows (\`over\`, \`shift\`, \`cum\`, \`roll\`) including \`ewm\`, all \`101\` core built-ins, \`Map.at\`, \`relativeTime\` (with explicit \`{ now }\` per \`L10\`), \`join\`/\`leftJoin\`/\`fullJoin\`/\`crossJoin\`/\`semiJoin\`/\`antiJoin\` (\`expect\`/\`validate\`/\`where\`), and \`asofJoin\` with zero network traffic.
 
 ## 2. Expressions, Formulas & Parameters
 
@@ -1215,10 +1216,11 @@ Every \`Frame\` is immutable and lazy: calling \`.filter()\`, \`.assign()\`, \`.
 
 ## 3. Semantic Layer v2 & Multi-Tenant RLS
 
-Promote shared dimensions, measures, and relations with \`createModel()\`, then query safely with \`summarize()\`, \`rollup()\`, \`validateRequest()\`, and \`fromRequest()\`:
+Promote shared dimensions, measures, and relations with \`createModel()\`, then query safely with \`summarize()\`, \`rollup()\`, \`validateRequest()\`, \`safeValidateRequest()\`, and \`fromRequest()\`:
 
 - **Ratio-safe \`rollup()\`:** \`ratio\` measures store numerator and denominator roles so re-aggregating computes \`sum(num) / sum(den)\` rather than averaging averages.
 - **Row-Level Security (\`requiredFilters\`):** \`RequestPolicy\` enforces non-overridable server-side \`requiredFilters\`, separate \`allowFilterDimensions\` / \`allowGroupDimensions\`, \`requireTimeRange\` / \`maxWindow\`, and complexity caps before compiling SQL.
+- **Portable overlays (\`semanticOverlay()\`):** Export TypeScript definitions as \`TableSemanticsOverlay[]\` for \`chdf pull --overlay\` (accepted directly or wrapped in a \`core-chdf-overlay/v1\` envelope).
 
 ## 4. Roles, Laws & Proof Ledger (\`L12\`, \`checkCausal\`)
 
@@ -1229,10 +1231,11 @@ Promote shared dimensions, measures, and relations with \`createModel()\`, then 
 
 ## 5. Sealed Queries (\`@chdf/chdf/seal\` & \`@chdf/chdf/sealed\`)
 
-Freeze reviewed queries at build time with \`chdf seal\` (targeting \`endpoints\`, \`handlers\`, \`views\`, or \`direct\`):
+Freeze reviewed queries at build time with \`seal()\` / \`chdf seal\` targeting one or multiple targets (\`targets: ["endpoints", "mv"]\`, plus \`handlers\`, \`views\`, \`direct\`):
 
-- Browser bundles import only [\`@chdf/chdf/sealed\`](/api/sealed) (~${sealedKb} gzipped, zero SQL generator, zero compiler, zero Arrow codec by default).
-- \`createSealedHandler()\` provides a zero-dependency Web-Fetch gateway with \`authorize()\` tenant parameter injection, \`Cache-Control\` / \`Vary\` isolation, \`maxBodyBytes\` limits, sanitized errors, and HMAC-SHA256 / Ed25519 manifest signature verification (\`sealVersion: "1.0"\`).
+- Emits \`sealVersion: "1.0"\` or \`"1.1"\` (when queries carry approximate reductions), optional detached HMAC-SHA256 \`signature\` (\`manifest.sig\`) and \`endpointsSignature\` (\`endpoints.sig\`), or Ed25519 signatures via \`signManifestAsync()\` / \`chdf seal --sign-ed25519-env\`.
+- Browser bundles import only [\`@chdf/chdf/sealed\`](/api/sealed) (~${sealedKb} gzipped, zero SQL generator, zero compiler, zero Arrow codec by default), with \`createSealedClient()\` supporting \`verifyKey\` / Ed25519 \`publicKey\` and \`assumeThrowOverflow\` for L6 \`meta.complete\`.
+- \`createSealedHandler()\` provides a zero-dependency Web-Fetch gateway with \`authorize()\` tenant parameter injection, built-in \`cors\`, \`cacheableGet\` (\`"buffer"\` capped by \`maxResponseBytes\`, default 16 MiB, or \`"wait"\`), \`maxBodyBytes\` limits, sanitized errors, and HMAC-SHA256 / Ed25519 \`endpoints.sig\` verification.
 
 ## 6. Offline Materialized View Synthesis (\`synthesizeMv\`)
 

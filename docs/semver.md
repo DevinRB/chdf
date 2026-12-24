@@ -16,15 +16,15 @@ Breaking changes to these surfaces require a major release (`2.0.0`+) after a de
 | :-- | :-- |
 | `@chdf/chdf` | Core typed query DSL (`Frame`, `Expr`, `Agg`), `tableRef`, `catalog`, `connect`, `sql`, `toIR`, `loadPlan`, `canonicalize`, `planHash`, `rolesOf`, `advise`, `checkCausal`, `expr`/`where`, `dictGet`, `law`, `t`, `fn`/`aggFn`, folded helpers (`createModel`, `summarize`, `rollup`, `validateRequest`, `fromRequest`, `semanticOverlay`, `toLocal`, `toSource`, `parseSource`, `ts`, `exact`), and `Table` / `ChdfError` |
 | `@chdf/chdf/sealed` | `verifyManifest`, `migrateManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`, `createSealedHandler`, and manifest signing/verification helpers (`canonicalManifestPayload`, `signManifest`, `verifyManifestSignature`, `signManifestAsync`, `verifyManifestSignatureAsync`) |
-| `@chdf/chdf/seal` | Build-time sealing (`seal`, `pruneHashes`, `synthesizeMv`) |
+| `@chdf/chdf/seal` | Build-time sealing (`seal`, `pruneHashes`, `synthesizeMv`, `sealedTypesOf`) |
 | `@chdf/chdf/arrow` | Standalone `ArrowStream` codec registration and LZ4/Zstd decompression |
 | `@chdf/chdf/guide` | Programmatic DSL reference (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs`) |
 | `@chdf/chdf/guide/packs` | Optional pack documentation catalog registration into `@chdf/chdf/guide` |
-| `@chdf/chdf/io` | Pure client-side table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`) |
+| `@chdf/chdf/io` | Pure client-side table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`, `toMarkdown`, `toSerializableRows`, `toJsonSchema`) |
 | `chdf` CLI | Command names, CLI flags, exit codes, `--json` output schemas, and `chdf pull --types` `.d.ts` declaration structure |
 | Public TypeScript types | All exported declarations in [`spec/contracts.ts`](../spec/contracts.ts) and emitted `dist/*.d.ts` for stable entry points |
 | Error & advisory codes | `ErrorCode` and `AdvisoryCode` string identifiers in [`spec/data/errors.json`](../spec/data/errors.json) and [`spec/spec.md`](../spec/spec.md) §13 |
-| Wire & manifest schemas | `SealManifest` (`sealVersion: "1.0"` with `"0.5"` migration), `EndpointSpec` (`schemaVersion: "1.0"`), and (once Milestone M6 freezes) `CatalogSnapshot` (`snapshotVersion: "1.0"`) and `Plan` (`irVersion: "1.0.0"`) per [`spec/spec.md`](../spec/spec.md) §12.4 |
+| Wire & manifest schemas | `SealManifest` (`sealVersion: "1.0" | "1.1"` with `"0.5"` migration), `EndpointSpec` (`schemaVersion: "1.0"`), and (once Milestone M6 freezes) `CatalogSnapshot` (`snapshotVersion: "1.0"`) and `Plan` (`irVersion: "1.0.0"`) per [`spec/spec.md`](../spec/spec.md) §12.4 |
 
 ### Experimental (`0.x`-style at 1.0)
 

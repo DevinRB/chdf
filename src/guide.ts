@@ -1,11 +1,11 @@
-// chdf/guide: standalone optional entry point for the DSL reference and plain-English
+// @chdf/chdf/guide: standalone optional entry point for the DSL reference and plain-English
 // function explanations (spec §3.2, §14; decisions 0022, 0100).
 //
 // Every content line is generated directly from spec/data/ JSON files (verbs.json,
 // types.json, functions.json, rules.json, signatures.json, errors.json, and docs.json)
 // so the guide and structured lookup helpers cannot drift from the normative data.
 //
-// These data files are bundled only in chdf/guide, never in core `chdf`. Core entry points
+// These data files are bundled only in @chdf/chdf/guide, never in core `@chdf/chdf`. Core entry points
 // must not import this file, and this file imports no runtime code.
 
 import type * as C from "../spec/contracts.ts";
@@ -236,6 +236,11 @@ const VERB_ALIASES: Readonly<Record<string, string>> = {
   resample: "resample().agg()",
   pipe: "pipe(fn)",
   "param.optional": "param",
+  t: "t.*",
+  law: "law.*",
+  build: "build.*",
+  fn: "fn.* / aggFn.*",
+  aggFn: "fn.* / aggFn.*",
   "law.unique": "law.*",
   "law.notNull": "law.*",
   "law.causal": "law.*",
@@ -295,7 +300,7 @@ function render(options?: GuideOptions): string {
       const summary = docConstructors[name]?.summary;
       return `${name}: ${summary ? `${sentence(summary)} ` : ""}${sig}`;
     }),
-    "Semantic models, local execution, file/DB sources, Table I/O, canonical source, packs & sealing:",
+    "Semantic models, local execution, file/DB sources, Table I/O, Arrow, guide, canonical source, packs & sealing:",
     ...Object.entries(docHelpers).map(([name, info]) => `${name}: ${sentence(info.summary)} Call: ${info.signature}`),
     "Frame inspection, discovery, and terminals:",
     ...Object.entries(signatures.terminals).map(([name, sig]) => {
@@ -421,9 +426,9 @@ export const lookupDoc: typeof C.lookupDoc = (name, extra) => {
   if (ci.length) return Object.freeze(ci);
 
   const cleaned = candidates[0]!;
-  // Pack/helper wildcard lookup such as `qf.*`, `macro.*`, `futures.*`, `otel.*`, `ts.*`, `exact.*`
-  if (cleaned.endsWith(".*")) {
-    const prefix = cleaned.slice(0, -1).toLowerCase();
+  // Pack/helper wildcard lookup such as `qf.*`, `macro.*`, `futures.*`, `otel.*`, `ts.*`, `exact.*` (or bare `ts` / `exact`)
+  if (cleaned.endsWith(".*") || (HELPER_NAMESPACES as readonly string[]).includes(cleaned.toLowerCase())) {
+    const prefix = cleaned.endsWith(".*") ? cleaned.slice(0, -1).toLowerCase() : `${cleaned.toLowerCase()}.`;
     const matched = catalog.filter((entry) => entry.name.toLowerCase().startsWith(prefix));
     if (matched.length) return Object.freeze(matched);
   }

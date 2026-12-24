@@ -876,3 +876,77 @@ test("§3.2: (decision 0201, #597) withRoles docs explain measure-role scope and
   assert.ok(codeEntry, "A-ROLE-DERIVED must exist in errors.json");
   assert.ok(under("Codes").some((l) => l.startsWith("A-ROLE-DERIVED. ")), "guide() must list A-ROLE-DERIVED");
 });
+
+test("L10 [fixture]: (#622) docs.json fixes head/show/semanticOverlay drift, removes stale subpath names, documents seal/sealed/chdb/toLocal/Table additions, and covers every public subpath export in lookupDoc()", async () => {
+  setPackDocs(Object.freeze({}));
+  const docsFile = file<DocsFile>("docs.json");
+  const rawDocs = read("spec/data/docs.json");
+
+  // 1. Terminal defaults & Table serialization
+  assert.match(docsFile.terminals["head"]!.summary, /default 10\b/);
+  assert.ok(!docsFile.terminals["head"]!.summary.includes("default 5"), "head must not claim default 5");
+  assert.match(docsFile.terminals["show"]!.summary, /default 10 on `Frame`, 20 on `LocalFrame`/);
+  assert.match(docsFile.terminals["values"]!.summary, /limit: 100/);
+  assert.match(docsFile.terminals["describe"]!.summary, /default `5`/);
+  assert.match(docsFile.terminals["scalar"]!.summary, /strict: true/);
+  for (const method of ["toSerializableRows", "toJson", "toCsv", "toNdjson"] as const) {
+    assert.ok(docsFile.terminals["collect"]!.summary.includes(method), `collect summary should mention Table.${method}()`);
+    const hits = lookupDoc(`Table.${method}`);
+    assert.equal(hits.length, 1, `lookupDoc("Table.${method}") should resolve`);
+    assert.match(hits[0]!.summary, new RegExp(`table\\.${method}\\(\\)`));
+  }
+
+  // 2. semanticOverlay() returns TableSemanticsOverlay[] and works with chdf pull --overlay
+  assert.match(docsFile.helpers["semanticOverlay"]!.summary, /TableSemanticsOverlay\[\]/);
+  assert.match(docsFile.helpers["semanticOverlay"]!.summary, /chdf pull --overlay/);
+
+  // 3. toLocal() documents Tier 2 parity additions
+  for (const cap of ["withRoles", "roles", "values", "bind", "advise", "checkCausal", "law.causal"]) {
+    assert.ok(docsFile.helpers["toLocal"]!.summary.includes(cap), `toLocal summary missing ${cap}`);
+  }
+
+  // 4. Zero stale bare chdf/seal, chdf/sealed, or chdf/chdb paths in docs.json
+  assert.doesNotMatch(rawDocs, /(?<!@chdf\/)chdf\/(seal|sealed|chdb|arrow|guide|sources|io)\b/);
+
+  // 5. seal / sealed / chdb docs cover v1.1, Ed25519 publicKey, multi-target seal(), endpointsSignature, cors, cacheableGet, maxResponseBytes, assumeThrowOverflow, and loadTable()
+  assert.match(docsFile.helpers["seal"]!.summary, /1\.1/);
+  assert.match(docsFile.helpers["seal"]!.summary, /targets/);
+  assert.match(docsFile.helpers["seal"]!.summary, /endpointsSignature/);
+  assert.match(docsFile.helpers["seal"]!.summary, /endpoints\.sig/);
+  assert.match(docsFile.helpers["seal"]!.signature, /targets/);
+  assert.match(docsFile.helpers["migrateManifest"]!.summary, /1\.1/);
+  assert.match(docsFile.helpers["verifyManifest"]!.summary, /1\.1/);
+  assert.match(docsFile.helpers["createEndpointTransport"]!.summary, /publicKey/);
+  assert.match(docsFile.helpers["createEndpointTransport"]!.signature, /publicKey/);
+  assert.match(docsFile.helpers["createSealedClient"]!.summary, /publicKey/);
+  assert.match(docsFile.helpers["createSealedClient"]!.summary, /assumeThrowOverflow/);
+  assert.match(docsFile.helpers["createSealedClient"]!.signature, /assumeThrowOverflow/);
+  assert.match(docsFile.helpers["createSealedHandler"]!.summary, /cors/);
+  assert.match(docsFile.helpers["createSealedHandler"]!.summary, /cacheableGet/);
+  assert.match(docsFile.helpers["createSealedHandler"]!.summary, /maxResponseBytes/);
+  assert.match(docsFile.helpers["createSealedHandler"]!.summary, /publicKey/);
+  assert.match(docsFile.helpers["createSealedHandler"]!.signature, /cors\?.*cacheableGet\?.*maxBodyBytes\?.*maxResponseBytes\?/);
+  assert.match(docsFile.helpers["connectLocal"]!.summary, /\.loadTable\(\)/);
+
+  // 6. Every public runtime export across core, sealed, seal, arrow, guide, guide/packs, chdb, sources, and io resolves in lookupDoc()
+  const subpaths = [
+    ["@chdf/chdf", "../src/index.ts"],
+    ["@chdf/chdf/sealed", "../src/sealed.ts"],
+    ["@chdf/chdf/seal", "../src/seal.ts"],
+    ["@chdf/chdf/arrow", "../src/arrow.ts"],
+    ["@chdf/chdf/guide", "../src/guide.ts"],
+    ["@chdf/chdf/guide/packs", "../src/guide-packs.ts"],
+    ["@chdf/chdf/chdb", "../src/chdb.ts"],
+    ["@chdf/chdf/sources", "../src/sources.ts"],
+    ["@chdf/chdf/io", "../src/io.ts"],
+  ] as const;
+  for (const [label, specPath] of subpaths) {
+    const mod = (await import(specPath)) as Record<string, unknown>;
+    const missing = Object.keys(mod).filter((name) => lookupDoc(name).length === 0);
+    assert.deepEqual(missing, [], `${label} exports missing from lookupDoc(): ${missing.join(", ")}`);
+  }
+
+  // Re-reset pack docs (importing ../src/guide-packs.ts registers packs on import)
+  setPackDocs(Object.freeze({}));
+});
+
