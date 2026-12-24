@@ -839,7 +839,7 @@ export const questions: readonly Question[] = [
     asks: "Per completed CI run, what workflow quartile, percentile rank, cumulative distribution, second-fastest duration, and bounded log2 bucket does it fall in?",
     // Exercises window() reusable spec with ntile, percentRank, cumeDist, nthValue, greatest, least, floor, ceil, sign, log2 (#459, #571).
     frame: () => {
-      const byWorkflow = window({ by: "workflow", orderBy: ["duration_s", "id"] });
+      const byWorkflow = window({ by: "workflow", orderBy: ["duration_s", "created_at", "id"] });
       return completedRuns()
         .select((r) => ({
           id: r.id,
@@ -1369,7 +1369,7 @@ export const questions: readonly Question[] = [
           prev_dur_s: r.duration_s.lag(1, { ...byWf, default: 0 }),
           next_dur_s: r.duration_s.lead(1, { ...byWf, default: 0 }),
           dur_rank: rank({ by: "workflow", orderBy: [desc("duration_s"), "id"] }),
-          dur_quartile: ntile(4, { by: "workflow", orderBy: ["duration_s", "id"] }),
+          dur_quartile: ntile(4, { by: "workflow", orderBy: ["duration_s", "created_at", "id"] }),
         }))
         .groupBy("workflow")
         .agg((r) => ({
@@ -1484,6 +1484,38 @@ export const questions: readonly Question[] = [
       return bars
         .leftJoin(tail, { on: "workflow" })
         .crossJoin(activeDays, { select: ["active_days"] })
+        .sortBy("workflow");
+    },
+  },
+  {
+    id: "ci-const-agg-and-when",
+    asks: "Per workflow, what are the parameter-scaled total duration, recent-activity flags against ago()/now(), capped total via aggregate when(), and open-issue array/null/param/widened when() summaries?",
+    // Exercises #611 (decision 0203): typed param()/ago()/now() beside aggregates, and when() with Array literals, null non-otherwise branches, untyped param(), and lossless numeric widening.
+    frame: () => {
+      const wf = completedRuns()
+        .groupBy("workflow")
+        .agg((r) => ({
+          scaled_s: r.duration_s.sum().mul(param("scale", t.Float64)).round(2),
+          capped_s: when([[r.duration_s.sum().gt(param("min_s", t.UInt64)), r.duration_s.sum()]], param("fallback_s", t.UInt64)),
+          recent: r.created_at.max().gt(ago("30d")),
+          before_now: r.created_at.max().lt(now()),
+        }));
+      const issueSummary = issues
+        .select((r) => ({
+          open_labels: when([[r.state.is.open, r.labels]], []),
+          open_num: when(r.state.is.closed, null, r.number),
+          bucket: when(r.state.is.open, param("open_tag"), "done"),
+          widened_num: when(r.dropped, lit(0, t.UInt8), r.number),
+        }))
+        .agg((r) => ({
+          open_issues: r.open_num.count(),
+          labeled_open: count().where(r.open_labels.arr.len().gt(0)),
+          open_bucket_rows: count().where(r.bucket.eq("active")),
+          max_widened: r.widened_num.max(),
+        }));
+      return wf
+        .crossJoin(issueSummary)
+        .bind({ scale: 1.5, min_s: 100n, fallback_s: 0n, open_tag: "active" })
         .sortBy("workflow");
     },
   },

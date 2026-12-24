@@ -1094,7 +1094,11 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
             return fail("E-TYPE", "if() takes 2 or 3 arguments in a formula: if(cond, then[, else]) (spec §5.4).");
           }
           const cond = alone(args[0]!, "The condition of if");
-          const peer = args[1] instanceof Ex ? args[1] : args[2] instanceof Ex ? args[2] : undefined;
+          const outcomeParts = args.slice(1);
+          const peer =
+            outcomeParts.find((p): p is Ex => p instanceof Ex && p.rt.kind === "decimal") ??
+            outcomeParts.find((p): p is Ex => p instanceof Ex && p.rt.kind !== "any") ??
+            outcomeParts.find((p): p is Ex => p instanceof Ex);
           const thenVal = args[1] instanceof Ex ? args[1] : isNullPart(args[1]!) ? null : valueOf(args[1]!, peer);
           if (args.length === 2) return when([[cond, thenVal]]);
           const elseVal = args[2] instanceof Ex ? args[2] : isNullPart(args[2]!) ? null : valueOf(args[2]!, peer);
@@ -1109,7 +1113,10 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
           const outcomeParts = [];
           for (let i = 0; i < pairCount; i++) outcomeParts.push(args[i * 2 + 1]!);
           if (hasElse) outcomeParts.push(args[args.length - 1]!);
-          const peer = outcomeParts.find((p): p is Ex => p instanceof Ex);
+          const peer =
+            outcomeParts.find((p): p is Ex => p instanceof Ex && p.rt.kind === "decimal") ??
+            outcomeParts.find((p): p is Ex => p instanceof Ex && p.rt.kind !== "any") ??
+            outcomeParts.find((p): p is Ex => p instanceof Ex);
           const pairs: [Ex, unknown][] = [];
           for (let i = 0; i < pairCount; i++) {
             const c = alone(args[i * 2]!, `Condition ${i + 1} of when`);

@@ -1606,3 +1606,161 @@ test("S23 [fixture]: (#596) toLocal() matches ClickHouse for literal-left-of-agg
   }
 });
 
+test("S23, S8, L8 [fixture]: (decision 0203, #611) typed param/ago/agoDate/now/constant trees compose with aggregates and when() supports Array literals, null branches, ANY, untyped param, and lossless numeric widening", () => {
+  const errorCode = (run: () => unknown): string => {
+    try { run(); return "ok"; } catch (e) { assert.ok(e instanceof ChdfError, String(e)); return e.code; }
+  };
+  const orders = tableRef("t611", "orders", {
+    region: t.String,
+    flag: t.Bool,
+    flag2: t.Bool,
+    price: t.Float64,
+    i32: t.Int32,
+    u32: t.UInt32,
+    i64: t.Int64,
+    u64: t.UInt64,
+    dec: t.Decimal(18, 4),
+    ts: t.DateTime("UTC"),
+    d: t.Date,
+    tags: t.Array(t.String),
+    optTags: t.Array(t.Nullable(t.String)),
+  });
+  const dynOrders = orders.untyped();
+
+  // 1. Typed param(name, type), ago(), agoDate(), now(), and pure constant expression trees beside aggregates
+  const nowTs = "2026-10-10T12:00:00Z";
+  const aggFrame = orders
+    .groupBy("region")
+    .agg((r) => ({
+      aggMulParam: r.price.sum().mul(param("rate", t.Float64)),
+      paramMulAgg: param("rate", t.Float64).mul(r.price.sum()),
+      maxTsGtAgo: r.ts.max().gt(ago("7d")),
+      agoLtMaxTs: ago("7d").lt(r.ts.max()),
+      maxDGtAgoDate: r.d.max().gt(agoDate("7d")),
+      agoDateLtMaxD: agoDate("7d").lt(r.d.max()),
+      maxTsLtNow: r.ts.max().lt(now()),
+      nowGtMaxTs: now().gt(r.ts.max()),
+      whenAggParam: when([[r.price.sum().gt(param("min", t.Float64)), r.price.sum()]], param("fallback", t.Float64)),
+      constTreeAgg: (param("rate", t.Float64).add(1) as any).mul(r.price.sum()),
+    }))
+    .bind({ rate: 1.5, min: 100, fallback: 0 });
+  const aggCompiled = aggFrame.sql({ now: nowTs });
+  assert.match(aggCompiled.sql, /sum\(/);
+  assert.match(aggCompiled.sql, /multiIf\(/);
+  assert.equal(aggCompiled.params.some((p) => p.name === "rate" && p.value === "1.5"), true);
+  assert.equal(aggCompiled.params.some((p) => p.name === "min" && p.value === "100"), true);
+  assert.equal(aggCompiled.params.some((p) => p.name === "fallback" && p.value === "0"), true);
+
+  // Row columns beside aggregates remain E-COMBO; standalone const in agg() remains E-COMBO.
+  assert.equal(errorCode(() => orders.groupBy("region").agg((r) => ({ bad: (r.price.sum() as any).mul(r.price) })).sql()), "E-COMBO");
+  assert.equal(errorCode(() => orders.groupBy("region").agg((r) => ({ bad: (r.price.add(param("rate", t.Float64)) as any).mul(r.price.sum()) })).sql()), "E-COMBO");
+  assert.equal(errorCode(() => orders.agg(() => ({ bad: param("p", t.Float64) as any })).sql()), "E-COMBO");
+  assert.equal(errorCode(() => orders.agg(() => ({ bad: ago("7d") as any })).sql()), "E-COMBO");
+  // Agg expression built with param/ago/now keeps agg grain and is refused in assign/filter.
+  assert.equal(errorCode(() => orders.assign((r) => ({ bad: r.price.sum().mul(param("rate", t.Float64)) as any })).sql()), "E-COMBO");
+  assert.equal(errorCode(() => orders.filter((r) => ago("7d").lt(r.ts.max()) as any).sql()), "E-COMBO");
+
+  // 2. when() Array literals
+  const arrSql = orders
+    .select((r) => ({
+      a1: when([[r.flag, r.tags]], []),
+      a2: when(r.flag, r.tags, []),
+      a3: when(r.flag, ["a", "b"], ["c"]),
+      a4: when(r.flag, ["a"], []),
+      a5: when(r.flag, [], ["b"]),
+      a6: when(r.flag, [null, "a"], ["b"]),
+      a7: when(r.flag, r.optTags, [null, "x"]),
+    }))
+    .sql();
+  assert.match(arrSql.sql, /multiIf\(/);
+  // Negative Array literal cases
+  assert.equal(errorCode(() => when([[orders.c.flag, [] as never]], [] as never)), "E-TYPE");
+  assert.equal(errorCode(() => when(orders.c.flag, [null] as never, [null] as never)), "E-TYPE");
+  assert.equal(errorCode(() => when(orders.c.flag, [["nested"]] as never, ["a"] as never)), "E-TYPE");
+  assert.equal(errorCode(() => when(orders.c.flag, ["a", 1] as never, ["b"] as never)), "E-TYPE");
+  assert.equal(errorCode(() => when(orders.c.flag, [undefined] as never, ["a"] as never)), "E-TYPE");
+  assert.equal(errorCode(() => when(orders.c.flag, orders.c.tags, null as never)), "E-TYPE");
+  assert.equal(errorCode(() => when([[orders.c.flag, null as never]], orders.c.tags)), "E-TYPE");
+
+  // 3. when() null in non-otherwise branches (fluent & formula if()/when())
+  const nullWhenSql = orders
+    .select((r) => ({
+      p1: when([[r.flag, null]], r.price),
+      p2: when(r.flag, null, r.price),
+      p3: when(r.flag, null, "fallback"),
+      p4: when([[r.flag, null], [r.flag2, r.price]]),
+      f1: expr`if(flag, null, price)`,
+      f2: expr`when(flag, null, price)`,
+      f3: expr`if(flag, null, 'fallback')`,
+    }))
+    .sql();
+  assert.match(nullWhenSql.sql, /CAST\(NULL AS Nullable\(Float64\)\)/);
+  assert.match(nullWhenSql.sql, /CAST\(NULL AS Nullable\(String\)\)/);
+  // Formula if(flag, null, price) produces identical IR/hash to fluent when(r.flag, null, r.price)
+  assert.equal(
+    planHash(orders.select({ v: expr`if(flag, null, price)` }).toIR()),
+    planHash(orders.select((r) => ({ v: when(r.flag, null, r.price) })).toIR()),
+  );
+  assert.equal(
+    planHash(orders.select({ v: expr`when(flag, null, price)` }).toIR()),
+    planHash(orders.select((r) => ({ v: when(r.flag, null, r.price) })).toIR()),
+  );
+  // All-null when() fails E-TYPE in fluent and formula
+  assert.equal(errorCode(() => when([[orders.c.flag, null as never]], null as never)), "E-TYPE");
+  assert.equal(errorCode(() => when(orders.c.flag, null as never, null as never)), "E-TYPE");
+  assert.equal(errorCode(() => when([[orders.c.flag, null as never]])), "E-TYPE");
+  assert.equal(errorCode(() => orders.select({ bad: expr`if(flag, null, null)` }).sql()), "E-TYPE");
+
+  // 4. when() ANY / dynamic column reconciliation
+  const anySql = dynOrders
+    .select((r: any) => ({
+      dynFirst: when(r.flag, r.price, lit(0, t.Float64)),
+      dynSecond: when(r.flag, lit(0, t.Float64), r.price),
+      dynNull: when(r.flag, null, r.price),
+    }))
+    .sql();
+  assert.match(anySql.sql, /multiIf\(/);
+  // Also test dynamic column from an untyped frame combined with typed literal
+  const dynExpr = when(orders.c.flag, dynOrders.c.price as any, lit(0, t.Float64));
+  assert.equal((dynExpr as any).rt.kind, "float");
+  const dynExpr2 = when(orders.c.flag, lit(0, t.Float64), dynOrders.c.price as any);
+  assert.equal((dynExpr2 as any).rt.kind, "float");
+
+  // 5. when() untyped param() bound from typed siblings (E-PARAM only when no typed sibling exists)
+  const paramWhen = orders
+    .select((r) => ({
+      pThen: when(r.flag, param("a"), r.price),
+      pElse: when(r.flag, r.price, param("b")),
+      pPairs: when([[r.flag, param("p_i32")], [r.flag2, r.i32]], param("c")),
+    }))
+    .bind({ a: 2.5, b: 3.5, p_i32: 10, c: 42 });
+  const paramCompiled = paramWhen.sql();
+  assert.equal(paramCompiled.params.find((p) => p.name === "a")?.type, "Float64");
+  assert.equal(paramCompiled.params.find((p) => p.name === "b")?.type, "Float64");
+  assert.equal(paramCompiled.params.find((p) => p.name === "p_i32")?.type, "Int32");
+  assert.equal(paramCompiled.params.find((p) => p.name === "c")?.type, "Int32");
+  // No typed sibling fails E-PARAM
+  assert.equal(errorCode(() => when(orders.c.flag, param("a") as never, param("b") as never)), "E-PARAM");
+  assert.equal(errorCode(() => when([[orders.c.flag, param("a") as never]], null as never)), "E-PARAM");
+
+  // 6. when() lossless numeric widening (matching fillNull/coalesce), rejecting lossy pairs
+  const widenCompiled = orders
+    .select((r) => ({
+      w1: when(r.flag, r.i32, r.i64),
+      w2: when(r.flag, r.i32, r.u32),
+      w3: when(r.flag, r.i32, r.price),
+      w4: when(r.flag, r.i64, r.u64),
+      w5: when(r.flag, r.dec, r.i32),
+    }))
+    .sql();
+  assert.match(widenCompiled.sql, /CAST\([^)]+ AS Int64\)/);
+  assert.match(widenCompiled.sql, /CAST\([^)]+ AS Float64\)/);
+  assert.match(widenCompiled.sql, /CAST\([^)]+ AS Int128\)/);
+  assert.match(widenCompiled.sql, /toDecimal64\(/);
+  // Lossy widening rejected with E-TYPE
+  assert.equal(errorCode(() => when(orders.c.flag, orders.c.i64, orders.c.price as never)), "E-TYPE");
+  assert.equal(errorCode(() => when(orders.c.flag, orders.c.u64, orders.c.price as never)), "E-TYPE");
+  assert.equal(errorCode(() => when(orders.c.flag, orders.c.dec, orders.c.price as never)), "E-TYPE");
+});
+
+

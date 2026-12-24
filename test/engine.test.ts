@@ -10552,3 +10552,239 @@ test("L6, L9, L11 [fixture]: live ClickHouse maxResultRows probe (head/collect/o
     db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
   }
 });
+
+
+test("S1, S8, S23, L7, L8, L9 [fixture]: (decision 0203, #611) ranked-window E-ORDER, typed param/ago/agoDate/now beside aggregates, and when() Array/null/ANY/param/numeric-widening execute accurately on ClickHouse", async () => {
+  const dbName = "t611_expr";
+  const fixedNow = "2026-10-10T12:00:00Z";
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  try {
+    db.exec(`
+      CREATE TABLE ${dbName}.items (
+        grp String,
+        seq UInt32,
+        flag Bool,
+        flag2 Bool,
+        price Float64,
+        i32 Int32,
+        u32 UInt32,
+        i64 Int64,
+        u64 UInt64,
+        dec Decimal(18, 4),
+        ts DateTime('UTC'),
+        d Date,
+        tags Array(String),
+        opt_tags Array(Nullable(String))
+      ) ENGINE = Memory
+    `);
+    db.exec(`
+      INSERT INTO ${dbName}.items VALUES
+        ('A', 1, true,  false, 10.5, -5, 10, -100, 200, 12.2500, '2026-10-08 00:00:00', '2026-10-08', ['x', 'y'], ['x', NULL]),
+        ('A', 2, false, true,  20.0, 12, 30,   50,  90, 25.5000, '2026-10-09 00:00:00', '2026-10-09', ['z'],      ['z']),
+        ('B', 1, false, false,  5.0,  3,  4,   10,  20,  1.1250, '2026-09-20 00:00:00', '2026-09-20', [],         [])
+    `);
+
+    const snap = pull(db, [dbName], {
+      pulledAt: "2026-12-24T00:00:00Z",
+      stats: false,
+      annotations: [
+        { database: dbName, table: "items", roles: { entityKeys: ["grp"], eventTime: "ts", tieBreakSeq: "seq" } },
+      ],
+    });
+    const conn = buildConnection(snap, defaultCapabilities({ codec: "row_binary" }), db.transport(), { now: () => fixedNow });
+    try {
+      const items = (conn.db as any)[dbName].items;
+      const itemsLocal = toLocal(await items.collect(), { now: fixedNow });
+
+      // 1. Ranked windows: ntile/nthValue fail E-ORDER without tieBreakSeq, succeed with total order & record ledger; percentRank/cumeDist accept partial order.
+      assert.throws(
+        () => items.select((r: any) => ({ grp: r.grp, q: ntile(2, { orderBy: "ts" }).over({ by: "grp" }) })).sql(),
+        (err: unknown) => err instanceof ChdfError && err.code === "E-ORDER",
+      );
+      assert.throws(
+        () => items.select((r: any) => ({ grp: r.grp, v: nthValue(r.price, 1, { orderBy: "ts" }).over({ by: "grp" }) })).sql(),
+        (err: unknown) => err instanceof ChdfError && err.code === "E-ORDER",
+      );
+      const rankedQ = items
+        .select((r: any) => ({
+          grp: r.grp,
+          seq: r.seq,
+          q: ntile(2, { orderBy: ["ts", "seq"] }).over({ by: "grp" }),
+          nv: nthValue(r.price, 2, { orderBy: ["ts", "seq"] }).over({ by: "grp" }),
+          pr: percentRank({ orderBy: "ts" }).over({ by: "grp" }),
+          cd: cumeDist({ orderBy: "ts" }).over({ by: "grp" }),
+        }))
+        .sortBy("grp", "seq");
+      assert.equal(rankedQ.ledger().entries.length, 1);
+      assert.equal(rankedQ.ledger().entries[0].source, "role");
+      assert.match(rankedQ.ledger().entries[0].what, /tieBreakSeq/);
+      const rankedTable = await rankedQ.collect();
+      assert.equal(rankedTable.meta.schemaDrift, undefined, "ranked windows zero schemaDrift");
+      assert.deepEqual(rankedTable.toObjects(), [
+        { grp: "A", seq: 1, q: 1n, nv: 20, pr: 0, cd: 0.5 },
+        { grp: "A", seq: 2, q: 2n, nv: 20, pr: 1, cd: 1 },
+        { grp: "B", seq: 1, q: 1n, nv: null, pr: 0, cd: 1 },
+      ]);
+
+      // 2. Typed param(name, type), ago(), agoDate(), now(), constant trees, and agg-grain when() (keyed AND keyless)
+      const qAggKeyed = items
+        .groupBy("grp")
+        .agg((r: any) => ({
+          aggMulParam: r.price.sum().mul(param("rate", t.Float64)),
+          paramMulAgg: param("rate", t.Float64).mul(r.price.sum()),
+          constTreeAgg: param("rate", t.Float64).add(1).mul(r.price.sum()),
+          maxTsGtAgo: r.ts.max().gt(ago("7d")),
+          agoLtMaxTs: ago("7d").lt(r.ts.max()),
+          maxDGtAgoDate: r.d.max().gt(agoDate("7d")),
+          agoDateLtMaxD: agoDate("7d").lt(r.d.max()),
+          maxTsLtNow: r.ts.max().lt(now()),
+          nowGtMaxTs: now().gt(r.ts.max()),
+          cappedSum: when([[r.price.sum().gt(param("min", t.Float64)), r.price.sum()]], param("fallback", t.Float64)),
+          nullAggBranch: when([[r.price.sum().gt(param("min", t.Float64)), null]], r.price.sum()),
+        }))
+        .bind({ rate: 2, min: 10, fallback: -1 })
+        .sortBy("grp");
+
+      const keyedRes = await qAggKeyed.collect();
+      assert.equal(keyedRes.meta.schemaDrift, undefined, "keyed agg consts zero schemaDrift");
+      assert.deepEqual(keyedRes.toObjects(), [
+        { grp: "A", aggMulParam: 61, paramMulAgg: 61, constTreeAgg: 91.5, maxTsGtAgo: true, agoLtMaxTs: true, maxDGtAgoDate: true, agoDateLtMaxD: true, maxTsLtNow: true, nowGtMaxTs: true, cappedSum: 30.5, nullAggBranch: null },
+        { grp: "B", aggMulParam: 10, paramMulAgg: 10, constTreeAgg: 15, maxTsGtAgo: false, agoLtMaxTs: false, maxDGtAgoDate: false, agoDateLtMaxD: false, maxTsLtNow: true, nowGtMaxTs: true, cappedSum: -1, nullAggBranch: 5 },
+      ]);
+
+      const qAggKeyless = items
+        .agg((r: any) => ({
+          totalScaled: param("rate", t.Float64).mul(r.price.sum()),
+          recent: r.ts.max().gt(ago("7d")),
+          beforeNow: now().gt(r.ts.max()),
+          capped: when([[r.price.sum().gt(param("min", t.Float64)), r.price.sum()]], param("fallback", t.Float64)),
+        }))
+        .bind({ rate: 2, min: 10, fallback: 0 });
+      const keylessRes = await qAggKeyless.collect();
+      assert.equal(keylessRes.meta.schemaDrift, undefined, "keyless agg consts zero schemaDrift");
+      assert.deepEqual(keylessRes.toObjects(), [
+        { totalScaled: 71, recent: true, beforeNow: true, capped: 35.5 },
+      ]);
+
+      // 3. when() runtime fixes on typed schema: Array literals, null branches (Float64, String, Bool, formula), untyped param(), lossless numeric widening
+      const qWhen = items
+        .select((r: any) => ({
+          grp: r.grp,
+          seq: r.seq,
+          arrColEmpty: when([[r.flag, r.tags]], []),
+          arrLit: when(r.flag, ["a", "b"], ["c"]),
+          arrLitNullElem: when(r.flag, [null, "a"], ["b"]),
+          arrOptCol: when(r.flag, r.opt_tags, [null, "k"]),
+          nullFloat: when([[r.flag, null]], r.price),
+          nullFloat3: when(r.flag, null, r.price),
+          nullStr: when(r.flag, null, "fallback"),
+          nullBool: when(r.flag, null, r.flag2),
+          nullFormulaIf: expr`if(flag, null, price)`,
+          nullFormulaWhen: expr`when(flag, null, price)`,
+          paramThen: when(r.flag, param("p_then"), r.price),
+          paramElse: when(r.flag, r.price, param("p_else")),
+          widenI32I64: when(r.flag, r.i32, r.i64),
+          widenI32U32: when(r.flag, r.i32, r.u32),
+          widenI32F64: when(r.flag, r.i32, r.price),
+          widenI64U64: when(r.flag, r.i64, r.u64),
+          widenDecI32: when(r.flag, r.dec, r.i32),
+        }))
+        .bind({ p_then: 99.5, p_else: -1.5 })
+        .sortBy("grp", "seq");
+
+      const whenRes = await qWhen.collect();
+      assert.equal(whenRes.meta.schemaDrift, undefined, "when() fixes zero schemaDrift");
+      assert.equal(stripLowCardinality(whenRes.columns.find((c: any) => c.name === "nullStr")!.typeText), "Nullable(String)");
+      assert.equal(whenRes.columns.find((c: any) => c.name === "nullBool")!.typeText, "Nullable(Bool)");
+      assert.equal(whenRes.columns.find((c: any) => c.name === "widenI32I64")!.typeText, "Int64");
+      assert.equal(whenRes.columns.find((c: any) => c.name === "widenI32U32")!.typeText, "Int64");
+      assert.equal(whenRes.columns.find((c: any) => c.name === "widenI32F64")!.typeText, "Float64");
+      assert.equal(whenRes.columns.find((c: any) => c.name === "widenI64U64")!.typeText, "Int128");
+      assert.equal(whenRes.columns.find((c: any) => c.name === "widenDecI32")!.typeText, "Decimal(18, 4)");
+
+      const rows = whenRes.toObjects().map((row: any) => ({
+        ...row,
+        widenDecI32: row.widenDecI32.toString(),
+      }));
+      assert.deepEqual(rows, [
+        {
+          grp: "A", seq: 1,
+          arrColEmpty: ["x", "y"], arrLit: ["a", "b"], arrLitNullElem: [null, "a"], arrOptCol: ["x", null],
+          nullFloat: null, nullFloat3: null, nullStr: null, nullBool: null, nullFormulaIf: null, nullFormulaWhen: null,
+          paramThen: 99.5, paramElse: 10.5,
+          widenI32I64: -5n, widenI32U32: -5n, widenI32F64: -5, widenI64U64: -100n, widenDecI32: "12.2500",
+        },
+        {
+          grp: "A", seq: 2,
+          arrColEmpty: [], arrLit: ["c"], arrLitNullElem: ["b"], arrOptCol: [null, "k"],
+          nullFloat: 20, nullFloat3: 20, nullStr: "fallback", nullBool: true, nullFormulaIf: 20, nullFormulaWhen: 20,
+          paramThen: 20, paramElse: -1.5,
+          widenI32I64: 50n, widenI32U32: 30n, widenI32F64: 20, widenI64U64: 90n, widenDecI32: "12.0000",
+        },
+        {
+          grp: "B", seq: 1,
+          arrColEmpty: [], arrLit: ["c"], arrLitNullElem: ["b"], arrOptCol: [null, "k"],
+          nullFloat: 5, nullFloat3: 5, nullStr: "fallback", nullBool: false, nullFormulaIf: 5, nullFormulaWhen: 5,
+          paramThen: 5, paramElse: -1.5,
+          widenI32I64: 10n, widenI32U32: 4n, widenI32F64: 5, widenI64U64: 20n, widenDecI32: "3.0000",
+        },
+      ]);
+
+      // 3b. when() with ANY / dynamic columns reconciled against typed branches
+      const dynItems = items.untyped();
+      const qDynWhen = dynItems
+        .select((r: any) => ({
+          grp: r.grp,
+          seq: r.seq,
+          anyFirst: when(r.flag, r.price, lit(0, t.Float64)),
+          anySecond: when(r.flag, lit(0, t.Float64), r.price),
+        }))
+        .sortBy("grp", "seq");
+      const dynRes = await qDynWhen.collect();
+      assert.equal(dynRes.meta.schemaDrift, undefined, "dynamic ANY when() zero schemaDrift");
+      assert.deepEqual(dynRes.toObjects(), [
+        { grp: "A", seq: 1, anyFirst: 10.5, anySecond: 0 },
+        { grp: "A", seq: 2, anyFirst: 0, anySecond: 20 },
+        { grp: "B", seq: 1, anyFirst: 0, anySecond: 5 },
+      ]);
+
+      // Verify toLocal() parity on the parameter-free subset of ago/agoDate/now + when()
+      const qParityAgg = (f: any) =>
+        f
+          .groupBy("grp")
+          .agg((r: any) => ({
+            maxTsGtAgo: r.ts.max().gt(ago("7d")),
+            maxDGtAgoDate: r.d.max().gt(agoDate("7d")),
+            maxTsLtNow: r.ts.max().lt(now()),
+          }))
+          .sortBy("grp");
+      assert.deepEqual(
+        (await qParityAgg(items).collect()).toObjects(),
+        qParityAgg(itemsLocal).collect().toObjects(),
+        "ago/agoDate/now agg matches toLocal()",
+      );
+
+      // Verify JIT invariance (min_count_to_compile_expression=0) across keyed agg and when() queries
+      const jitSettings = { min_count_to_compile_expression: 0 };
+      const jitKeyed = await qAggKeyed.collect({ settings: jitSettings });
+      const jitWhen = await qWhen.collect({ settings: jitSettings });
+      const jitDyn = await qDynWhen.collect({ settings: jitSettings });
+      assert.equal(jitKeyed.meta.schemaDrift, undefined, "keyed agg JIT zero schemaDrift");
+      assert.equal(jitWhen.meta.schemaDrift, undefined, "when() JIT zero schemaDrift");
+      assert.equal(jitDyn.meta.schemaDrift, undefined, "dynamic ANY when() JIT zero schemaDrift");
+      assert.deepEqual(jitKeyed.toObjects(), keyedRes.toObjects(), "keyed agg JIT parity");
+      assert.deepEqual(
+        jitWhen.toObjects().map((row: any) => ({ ...row, widenDecI32: row.widenDecI32.toString() })),
+        rows,
+        "when() JIT parity",
+      );
+      assert.deepEqual(jitDyn.toObjects(), dynRes.toObjects(), "dynamic ANY when() JIT parity");
+    } finally {
+      await conn.disconnect();
+    }
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+

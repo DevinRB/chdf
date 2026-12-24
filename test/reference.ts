@@ -851,13 +851,26 @@ class Machine {
           node.branches[0]![0].kind === "unary" &&
           node.branches[0]![0].op === "IS_NULL" &&
           JSON.stringify(node.branches[0]![0].arg) === JSON.stringify(node.otherwise);
-        const otherwise = node.otherwise !== null ? this.prepare(node.otherwise, cols) : null;
-        const pairs = node.branches.map(([c, v], i) => [
-          this.prepare(c, cols),
-          this.prepare(v, cols, fillNull && i === 0 && otherwise ? otherwise.ty : undefined),
+        const isUntypedParam = (n: Node): boolean => n.kind === "param" && n.type === undefined;
+        const conds = node.branches.map(([c]) => this.prepare(c, cols));
+        const preVals: (ReturnType<typeof this.prepare> | undefined)[] = node.branches.map(([, v]) =>
+          isUntypedParam(v) ? undefined : this.prepare(v, cols),
+        );
+        let otherwise = node.otherwise !== null && !isUntypedParam(node.otherwise) ? this.prepare(node.otherwise, cols) : null;
+        const knownTys: Ty[] = [
+          ...preVals.filter((v): v is NonNullable<typeof v> => v !== undefined).map((v) => v.ty),
+          ...(otherwise ? [otherwise.ty] : []),
+        ];
+        const peerTy = knownTys.length ? commonBuiltInTyRef(knownTys) : undefined;
+        const pairs = node.branches.map(([, v], i) => [
+          conds[i]!,
+          preVals[i] ?? this.prepare(v, cols, peerTy),
         ] as const);
-        const rawBaseTy = pairs[0]![1].ty;
-        const baseTy = fillNull && otherwise ? commonBuiltInTyRef([otherwise.ty, rawBaseTy]) : rawBaseTy;
+        if (node.otherwise !== null && isUntypedParam(node.otherwise)) {
+          otherwise = this.prepare(node.otherwise, cols, peerTy);
+        }
+        const allTys = [...pairs.map(([, v]) => v.ty), ...(otherwise ? [otherwise.ty] : [])];
+        const baseTy = commonBuiltInTyRef(allTys);
         const resNull = fillNull ? pairs[0]![1].ty.nullable : otherwise === null || otherwise.ty.nullable || pairs.some(([, v]) => v.ty.nullable);
         const reduced = pairs.some(([c, v]) => c.reduced || v.reduced) || otherwise?.reduced === true;
         const approx = pairs.some(([c, v]) => c.approx || v.approx) || otherwise?.approx === true;

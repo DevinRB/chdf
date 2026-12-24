@@ -2718,9 +2718,9 @@ export function interpolated(value: unknown, what: string): Ex {
   return new Ex(lit(value, type.rt), "row", nullable(type.rt, false), false);
 }
 
-/** The grain of what holds these, given that a literal takes the grain beside it: one grain, or `E-COMBO`. */
+/** The grain of what holds these, given that row-independent constants take the grain beside them: one grain, or `E-COMBO`. */
 function grainOf(parts: readonly Ex[], what: string): Grain {
-  const grains = new Set(parts.filter((part) => part.node.kind !== "lit").map((part) => part.grain));
+  const grains = new Set(parts.filter((part) => !isAggCompatible(part.node)).map((part) => part.grain));
   if (grains.size > 1) fail("E-COMBO", `${what} mixes an aggregate reduction with a row expression; attach a window scope to the reduction first.`);
   return [...grains][0] ?? "row";
 }
@@ -2955,7 +2955,7 @@ export function concatWs(sep: unknown, ...parts: readonly unknown[]): Ex {
   return made;
 }
 
-/** Infer the default ClickHouse runtime type for a bare JS literal in `when()` (decision 0118). */
+/** Infer the default ClickHouse runtime type for a bare JS scalar literal in `when()` (decision 0118). */
 function whenLiteralType(value: unknown): RType | undefined {
   if (typeof value === "string") return t.String.rt;
   if (typeof value === "boolean") return t.Bool.rt;
@@ -2967,6 +2967,61 @@ function whenLiteralType(value: unknown): RType | undefined {
   }
   if (value instanceof Date) return t.DateTime64(3, "UTC").rt;
   return undefined;
+}
+
+/** Infer the default ClickHouse `Array(...)` runtime type for a bare JS array literal in `when()` (decision 0203). */
+function whenArrayLiteralType(
+  value: readonly unknown[],
+): { readonly kind: "empty" } | { readonly kind: "nullOnly" } | { readonly kind: "typed"; readonly rt: RType } {
+  if (value.length === 0) return { kind: "empty" };
+  let elemRt: RType | undefined;
+  let elemNull = false;
+  for (const el of value) {
+    if (el === null) {
+      elemNull = true;
+      continue;
+    }
+    if (el === undefined) {
+      fail("E-TYPE", "An array literal in when() cannot contain undefined.", {
+        suggestion: "Use null for missing scalar elements, or wrap with lit(value, type).",
+      });
+    }
+    if (Array.isArray(el)) {
+      fail("E-TYPE", "Nested array literals in when() require an explicit type.", {
+        suggestion: "Wrap nested arrays with lit(value, t.Array(t.Array(...))).",
+      });
+    }
+    const lt = whenLiteralType(el);
+    if (!lt) {
+      fail("E-TYPE", `An array literal element in when() must be a plain scalar JavaScript value, not ${typeof el}.`);
+    }
+    if (!elemRt) {
+      elemRt = lt;
+    } else if (elemRt.kind === "int" && lt.kind === "int") {
+      if (elemRt.text !== lt.text) elemRt = t.Int256.rt;
+    } else if (elemRt.text !== lt.text) {
+      fail("E-TYPE", `All elements of an array literal in when() must have the same type: expected ${name(elemRt)}, got ${name(lt)}.`, {
+        suggestion: "Use values of one type across all elements, or pass explicit lit(value, t.Array(...)).",
+      });
+    }
+  }
+  if (!elemRt) return { kind: "nullOnly" };
+  return { kind: "typed", rt: arrayOf(nullable(elemRt, elemNull)) };
+}
+
+/** Reconcile two outcome RTypes in `when()`: identical types, `ANY` reconciliation, or lossless numeric widening matching `fillNull()`/`coalesce()` (decision 0203). */
+function mergeWhenTypes(a: RType, b: RType): RType | string {
+  if (a.kind === "any" || a.text === "") return b.kind === "any" || b.text === "" ? ANY : nullable(b, false);
+  if (b.kind === "any" || b.text === "") return nullable(a, false);
+  const ba = nullable(a, false);
+  const bb = nullable(b, false);
+  if (ba.text === bb.text) return ba;
+  if (isNumeric(ba) && isNumeric(bb)) {
+    const merged = fullKeyType(ba, bb);
+    if (typeof merged === "string") return merged.replaceAll("full join", "when()");
+    return nullable(merged, false);
+  }
+  return `All when() branches must have the same type: expected ${name(ba)}, got ${name(bb)}.`;
 }
 
 /** Compare two canonical non-null literal values of the same ordered RType (for build-time clamp bound checks). */
@@ -2998,7 +3053,7 @@ function compareCanonicalOrder(a: Canonical, b: Canonical, rt: RType): number | 
   return undefined;
 }
 
-/** `if / else if / else` over row or aggregate expressions or bare JavaScript literals of one type, supporting both `when([[c, v], ...], otherwise?)` and 3-arg `when(cond, thenVal, elseVal?)` (decisions 0118, 0179, 0182, 0184). */
+/** `if / else if / else` over row or aggregate expressions, bare JavaScript scalar/array literals, `null` branches, or untyped parameters, supporting both `when([[c, v], ...], otherwise?)` and 3-arg `when(cond, thenVal, elseVal?)` (decisions 0118, 0179, 0182, 0184, 0203). */
 export function when(branches: unknown, otherwise?: unknown, elseValue?: unknown): Ex {
   if (branches instanceof Ex) {
     if (arguments.length < 2) fail("E-TYPE", "when(condition, thenValue, elseValue?) requires a thenValue.");
@@ -3029,12 +3084,11 @@ export function when(branches: unknown, otherwise?: unknown, elseValue?: unknown
   }
   if (pairs.length === 0) return fail("E-TYPE", "when() requires at least one [condition, value] branch.");
 
-  // Pass 1: validate conditions and find the common grain & outcome type from any Expr outcome first,
-  // falling back to homogeneous bare JavaScript literals (S23, decision 0118).
+  // Pass 1: validate conditions, collect Expr outcomes, and enforce uniform grain.
   const rawOutcomes: unknown[] = [];
   const condExs: Ex[] = [];
   const allExs: Ex[] = [];
-  let rt: RType | undefined;
+  const outcomeExs: Ex[] = [];
   let nulls = otherwise === undefined || otherwise === null;
 
   for (const pair of pairs) {
@@ -3042,22 +3096,41 @@ export function when(branches: unknown, otherwise?: unknown, elseValue?: unknown
     if (!(condition instanceof Ex)) return fail("E-TYPE", "A condition of when must be an expression.");
     checkBound(condition);
     if (!isBool(condition.rt)) fail("E-TYPE", `when() condition must be a boolean expression, not ${name(condition.rt)}.`);
+    if (value === undefined) {
+      return fail("E-TYPE", "A branch of when cannot be undefined.", {
+        suggestion: "Pass null for a NULL outcome, or pass an expression or literal value.",
+      });
+    }
     condExs.push(condition);
     allExs.push(condition);
     rawOutcomes.push(value);
-    if (value instanceof Ex) {
+    if (value === null) {
+      nulls = true;
+    } else if (value instanceof Ex) {
       checkBound(value);
+      if (value.rt === UNKNOWN) {
+        fail("E-TYPE", "The result of a server function or raw SQL fragment has an unknown type until declared with .as(type) (§5.5, §6.2).", {
+          suggestion: "Declare its return type with .as(type).",
+        });
+      }
       allExs.push(value);
-      rt ??= value.rt;
+      outcomeExs.push(value);
+      nulls ||= value.rt.nullable;
     }
   }
   if (otherwise instanceof Ex) {
     checkBound(otherwise);
+    if (otherwise.rt === UNKNOWN) {
+      fail("E-TYPE", "The result of a server function or raw SQL fragment has an unknown type until declared with .as(type) (§5.5, §6.2).", {
+        suggestion: "Declare its return type with .as(type).",
+      });
+    }
     allExs.push(otherwise);
-    rt ??= otherwise.rt;
+    outcomeExs.push(otherwise);
+    nulls ||= otherwise.rt.nullable;
   }
 
-  // Enforce uniform grain (all row or all agg; literals and agg-neutral subqueries align with agg).
+  // Enforce uniform grain (all row or all agg; constants and agg-neutral scalar subqueries align with agg).
   const outGrain: Grain = allExs.some((e) => e.grain === "agg") ? "agg" : "row";
   if (outGrain === "agg") {
     for (const e of allExs) {
@@ -3068,15 +3141,68 @@ export function when(branches: unknown, otherwise?: unknown, elseValue?: unknown
   }
   const condNodes = condExs.map((c) => c.node);
 
-  // No Expr outcome: infer common type from homogeneous bare JavaScript literals.
-  if (!rt) {
-    const allLiterals = otherwise !== undefined && otherwise !== null ? [...rawOutcomes, otherwise] : rawOutcomes;
+  // Pass 2: determine reconciled outcome type from Expr outcomes (with ANY reconciliation and lossless numeric widening),
+  // or infer from homogeneous bare JavaScript scalar/array literals when no Expr outcome is present (S23, decisions 0118, 0203).
+  let rt: RType | undefined;
+  if (outcomeExs.length > 0) {
+    for (const ex of outcomeExs) {
+      if (!rt) {
+        rt = ex.rt.kind === "any" || ex.rt.text === "" ? ANY : nullable(ex.rt, false);
+      } else {
+        const merged = mergeWhenTypes(rt, ex.rt);
+        if (typeof merged === "string") {
+          return fail("E-TYPE", `All when() branches must have the same type: expected ${name(rt)}, got ${name(ex.rt)}.`, {
+            ...(merged.includes("when()") || merged.includes("Cast") || merged.includes("cast") ? { suggestion: merged } : {}),
+          });
+        }
+        rt = merged;
+      }
+    }
+  } else {
+    const allVals = otherwise !== undefined && otherwise !== null ? [...rawOutcomes, otherwise] : rawOutcomes;
     let inferred: RType | undefined;
-    for (const value of allLiterals) {
-      if (value === null || value === undefined) {
-        return fail("E-TYPE", "A branch of when cannot be null or undefined.", {
-          suggestion: "Omit otherwise or pass null as otherwise for NULL outcomes, or wrap with lit(value, type).",
-        });
+    let firstPlaceholder: Placeholder | undefined;
+    let sawEmptyArray = false;
+    let sawNullOnlyArray = false;
+    for (const value of allVals) {
+      if (value === null) continue;
+      if (value instanceof Placeholder) {
+        firstPlaceholder ??= value;
+        continue;
+      }
+      if (Array.isArray(value)) {
+        const arr = whenArrayLiteralType(value);
+        if (arr.kind === "empty") {
+          sawEmptyArray = true;
+          continue;
+        }
+        if (arr.kind === "nullOnly") {
+          sawNullOnlyArray = true;
+          continue;
+        }
+        const lt = arr.rt;
+        if (!inferred) {
+          inferred = lt;
+        } else if (inferred.kind === "array" && inferred.item && lt.item) {
+          const itemA = inferred.item;
+          const itemB = lt.item;
+          const itemNull = itemA.nullable || itemB.nullable;
+          if (itemA.kind === "int" && itemB.kind === "int") {
+            const baseItem = nullable(itemA, false).text === nullable(itemB, false).text ? nullable(itemA, false) : t.Int256.rt;
+            inferred = arrayOf(nullable(baseItem, itemNull));
+          } else if (nullable(itemA, false).text === nullable(itemB, false).text) {
+            inferred = arrayOf(nullable(itemA, itemNull));
+          } else {
+            return fail("E-TYPE", `All when() branches must have the same type: expected ${name(inferred)}, got ${name(lt)}.`, {
+              suggestion: "Use array values of one element type across all branches, or pass explicit lit(value, t.Array(...)).",
+            });
+          }
+        } else {
+          return fail("E-TYPE", `All when() branches must have the same type: expected ${name(inferred)}, got ${name(lt)}.`, {
+            suggestion: "Use values of one type across all branches, or pass explicit lit(value, type).",
+          });
+        }
+        continue;
       }
       const lt = whenLiteralType(value);
       if (!lt) return fail("E-TYPE", `A branch of when must be an expression or plain JavaScript value, not ${typeof value}.`);
@@ -3084,37 +3210,98 @@ export function when(branches: unknown, otherwise?: unknown, elseValue?: unknown
         inferred = lt;
       } else if (inferred.kind === "int" && lt.kind === "int") {
         // Widen bigint width if branches span Int64/UInt64/Int256.
-        if (inferred.text !== lt.text) inferred = inferred.text === "Int256" || lt.text === "Int256" ? t.Int256.rt : t.Int256.rt;
+        if (inferred.text !== lt.text) inferred = t.Int256.rt;
       } else if (inferred.text !== lt.text) {
         return fail("E-TYPE", `All when() branches must have the same type: expected ${name(inferred)}, got ${name(lt)}.`, {
           suggestion: "Use values of one type across all branches, or pass explicit lit(value, type).",
         });
       }
     }
+    if (inferred && sawNullOnlyArray) {
+      if (inferred.kind !== "array" || !inferred.item) {
+        return fail("E-TYPE", `All when() branches must have the same type: expected ${name(inferred)}, got Array.`, {
+          suggestion: "Use values of one type across all branches, or pass explicit lit(value, type).",
+        });
+      }
+      inferred = arrayOf(nullable(inferred.item, true));
+    }
+    if (inferred && sawEmptyArray && inferred.kind !== "array") {
+      return fail("E-TYPE", `All when() branches must have the same type: expected ${name(inferred)}, got Array.`, {
+        suggestion: "Use values of one type across all branches, or pass explicit lit(value, type).",
+      });
+    }
+    if (!inferred) {
+      if (firstPlaceholder) {
+        return fail("E-PARAM", `Parameter ${JSON.stringify(firstPlaceholder.name)} in when() requires an explicit type when no sibling branch provides a type.`, {
+          suggestion: "Write param(name, type) or include a typed sibling branch.",
+        });
+      }
+      if (sawEmptyArray || sawNullOnlyArray) {
+        return fail("E-TYPE", "Cannot infer element type of an empty or all-null array literal in when() (S23).", {
+          suggestion: "Wrap with lit([], t.Array(t.<Type>)) or include a typed array branch.",
+        });
+      }
+      return fail("E-TYPE", "when() requires at least one non-null branch or otherwise to determine its result type (S23).", {
+        suggestion: "Include a typed branch or pass lit(null, t.<Type>) with an explicit type.",
+      });
+    }
     rt = inferred;
   }
   if (!rt) return fail("E-TYPE", "when() requires at least one [condition, value] branch.");
 
-  const baseRt = nullable(rt, false);
-  const coerce = (value: unknown, what: string): Ex => {
-    if (value instanceof Ex) {
-      checkBound(value);
-      if (value.rt.text !== baseRt.text) fail("E-TYPE", `All when() branches must have the same type: expected ${name(baseRt)}, got ${name(value.rt)}.`);
-      nulls ||= value.rt.nullable;
-      return value;
+  const baseRt = rt.kind === "any" || rt.text === "" ? ANY : nullable(rt, false);
+  const coerce = (value: unknown, what: string): Node => {
+    if (value instanceof Ex) return value.node;
+    if (value instanceof Placeholder) {
+      return freeze({ kind: "param", name: value.name, ...(value.required ? {} : { optional: true }) });
     }
-    if (value === null || value === undefined) {
-      return fail("E-TYPE", `${what} cannot be null or undefined.`, {
-        suggestion: "Omit otherwise or pass null as otherwise for NULL outcomes.",
-      });
+    if (value === null) {
+      if (baseRt.kind === "any" || !baseRt.text) {
+        return fail("E-TYPE", "Cannot type NULL literal beside column of type unknown (S23).", {
+          suggestion: "Pass lit(null, t.<Type>) with an explicit type.",
+        });
+      }
+      return nullLit(baseRt, "when").node;
+    }
+    if (value === undefined) {
+      return fail("E-TYPE", `${what} cannot be undefined.`);
+    }
+    if (Array.isArray(value)) {
+      if (baseRt.kind === "any" || !baseRt.text) {
+        return fail("E-TYPE", "Cannot use a bare array literal beside a column of unknown type in when() (S23).", {
+          suggestion: "Wrap with lit(value, t.Array(t.<Type>)), or give the frame a schema.",
+        });
+      }
+      if (baseRt.kind !== "array") {
+        return fail("E-TYPE", `${what} is an array literal, but other branches have type ${name(baseRt)}.`);
+      }
+      return lit(value, baseRt);
     }
     if (!whenLiteralType(value)) return fail("E-TYPE", `${what} must be an expression or plain JavaScript value, not ${typeof value}.`);
-    return new Ex(lit(value, baseRt), outGrain, baseRt, false);
+    if (baseRt.kind === "any" || !baseRt.text) {
+      return fail("E-TYPE", "Cannot use a bare literal beside a column of unknown type in when() (S23).", {
+        suggestion: "Wrap with lit(value, type), or give the frame a schema.",
+      });
+    }
+    return lit(value, baseRt);
   };
 
-  const made = condNodes.map((testNode, i) => freeze([testNode, coerce(rawOutcomes[i], "A branch of when").node] as const));
-  const last = otherwise === undefined || otherwise === null ? null : coerce(otherwise, "The otherwise of when").node;
-  return new Ex(freeze({ kind: "case", branches: freeze(made), otherwise: last }), outGrain, nullable(baseRt, nulls), false);
+  if (nulls && baseRt.kind !== "any" && baseRt.text && !SCALAR_LIT.test(baseRt.kind)) {
+    return fail("E-TYPE", `when() cannot produce Nullable(${baseRt.text}) for non-scalar type ${baseRt.text} (S8).`, {
+      suggestion: "Pass a non-null otherwise value of the same type (for example [] for Array) instead of null or omitting otherwise.",
+    });
+  }
+  const made = condNodes.map((testNode, i) => freeze([testNode, coerce(rawOutcomes[i], "A branch of when")] as const));
+  const last = otherwise === undefined || otherwise === null ? null : coerce(otherwise, "The otherwise of when");
+  const out = new Ex(freeze({ kind: "case", branches: freeze(made), otherwise: last }), outGrain, baseRt.kind === "any" ? ANY : nullable(baseRt, nulls), false);
+  for (const e of allExs) {
+    const dicts = exprDictionaries.get(e);
+    if (dicts) {
+      exprDictionaries.set(out, dicts);
+      break;
+    }
+  }
+  return out;
 }
 
 const SCALAR_DICT_ATTR = /^(int|float|decimal|bool|string|enum|date|time|uuid|ip|any)$/;
@@ -3966,9 +4153,23 @@ export function isAggNeutral(root: Node): boolean {
   return sawSubquery;
 }
 
-/** True when `node` is a literal or an aggregate-neutral scalar subquery expression. */
+/** True when `node` is row-independent: a literal, typed parameter, relative time (`ago`/`agoDate`/`now`), scalar subquery, or pure constant expression tree (decisions 0177, 0203). */
 export function isAggCompatible(root: Node): boolean {
-  return root.kind === "lit" || isAggNeutral(root);
+  if (root.kind === "lit" || root.kind === "param" || root.kind === "relativeTime" || root.kind === "subquery") return true;
+  const todo: unknown[] = [root];
+  const seen = new WeakSet<object>();
+  while (todo.length) {
+    const val = todo.pop();
+    if (val === null || typeof val !== "object" || seen.has(val)) continue;
+    seen.add(val);
+    const kind = (val as { kind?: unknown }).kind;
+    if (kind === "subquery") continue;
+    if (kind === "inSubquery" || kind === "col" || kind === "agg" || kind === "window" || kind === "shift" || kind === "var" || kind === "aggCall" || kind === "raw") {
+      return false;
+    }
+    for (const part of Array.isArray(val) ? val : Object.values(val)) todo.push(part);
+  }
+  return true;
 }
 
 /** The first rank in an expression, or nothing. A loop, so depth costs no stack (L13). */

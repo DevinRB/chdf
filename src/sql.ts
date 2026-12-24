@@ -3000,12 +3000,26 @@ class Printer {
             return { sql: [`arrayMap(${X} -> multiIf((${X} < `, lo.sql, "), ", lo.sql, `, (${X} > `, hi.sql, "), ", hi.sql, `, ${X}), [`, val.sql, "])[1]"], rt };
           }
         }
+        const adaptCaseVals = (vals: readonly Typed[], otherwise: Typed | undefined): { readonly branchRt: RType; readonly castVal: (v: Typed) => Frag } => {
+          const outRts = [...vals.map((v) => v.rt), ...(otherwise ? [otherwise.rt] : [])];
+          const common = commonBuiltInType(outRts, UNKNOWN);
+          const branchRt = common.kind === "any" || common.text === "" ? vals[0]!.rt : common;
+          const needsCast =
+            common.kind !== "any" &&
+            common.text !== "" &&
+            outRts.some((r) => r.kind !== "any" && r.text !== "" && nullable(r, false).text !== branchRt.text);
+          const castVal = (v: Typed): Frag =>
+            needsCast && v.rt.kind !== "any" && v.rt.text !== "" && nullable(v.rt, false).text !== branchRt.text
+              ? this.#castFullKey(v.sql, v.rt, nullable(branchRt, v.rt.nullable), v.uint8Bool)
+              : v.sql;
+          return { branchRt, castVal };
+        };
         if (isMapValues(node) && !this.#isSimple(node.branches[0]![0].lhs, stage)) {
           const subj = this.expr(node.branches[0]![0].lhs, below(at, "branches", 0, 0, "lhs"), stage, true, true);
           const keys = node.branches.map(([c], i) => this.expr(c.rhs, below(at, "branches", i, 0, "rhs"), stage, true, true));
           const vals = node.branches.map(([, v], i) => this.expr(v, below(at, "branches", i, 1), stage));
           const otherwise = node.otherwise !== null ? this.expr(node.otherwise, below(at, "otherwise"), stage) : undefined;
-          const branchRt = vals[0]!.rt;
+          const { branchRt, castVal } = adaptCaseVals(vals, otherwise);
           const nulls = otherwise === undefined || otherwise.rt.nullable || vals.some((v) => v.rt.nullable);
           const u8b = vals.some((v) => v.uint8Bool) || otherwise?.uint8Bool;
           const sql = let1((x) => {
@@ -3025,9 +3039,9 @@ class Printer {
                 } else {
                   eq = ["(", left.sql, " = ", rhs.sql, ")"];
                 }
-                return [span(condAt, eq), vals[i]!.sql];
+                return [span(condAt, eq), castVal(vals[i]!)];
               }),
-              otherwise ? otherwise.sql : "NULL",
+              otherwise ? castVal(otherwise) : "NULL",
             ];
             return ["multiIf(", ...joined(args, ", "), ")"];
           }, subj.sql);
@@ -3035,9 +3049,9 @@ class Printer {
         }
         const pairs = node.branches.map(([c, v], i) => [this.expr(c, below(at, "branches", i, 0), stage), this.expr(v, below(at, "branches", i, 1), stage)] as const);
         const otherwise = node.otherwise !== null ? this.expr(node.otherwise, below(at, "otherwise"), stage) : undefined;
-        const branchRt = pairs[0]![1].rt;
+        const { branchRt, castVal } = adaptCaseVals(pairs.map(([, v]) => v), otherwise);
         const nulls = otherwise === undefined || otherwise.rt.nullable || pairs.some(([, v]) => v.rt.nullable);
-        const args: Frag[] = [...pairs.flatMap(([c, v]) => [c.sql, v.sql]), otherwise ? otherwise.sql : "NULL"];
+        const args: Frag[] = [...pairs.flatMap(([c, v]) => [c.sql, castVal(v)]), otherwise ? castVal(otherwise) : "NULL"];
         const u8b = pairs.some(([, v]) => v.uint8Bool) || otherwise?.uint8Bool;
         return { sql: ["multiIf(", ...joined(args, ", "), ")"], rt: nullable(branchRt, nulls), ...(u8b ? { uint8Bool: true as const } : {}) };
       }

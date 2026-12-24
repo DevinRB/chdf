@@ -99,6 +99,7 @@ import {
   type Node,
   type SortKey,
 } from "./expr.ts";
+import { canonicalText } from "./plan.ts";
 import { canonical, duration, fixedDuration, parseSample } from "./value.ts";
 import { INSPECT, formatProfile, formatTablePreview } from "./format.ts";
 import { JOINED, within } from "./formula.ts";
@@ -1373,7 +1374,7 @@ function inferNodeRt(
         node.otherwise !== null &&
         node.branches[0]![0].kind === "unary" &&
         node.branches[0]![0].op === "IS_NULL" &&
-        (node.branches[0]![0].arg === node.otherwise || JSON.stringify(node.branches[0]![0].arg) === JSON.stringify(node.otherwise));
+        (node.branches[0]![0].arg === node.otherwise || canonicalText(node.branches[0]![0].arg) === canonicalText(node.otherwise));
       const isNull = isFill ? rts[0]!.nullable : node.otherwise === null || rts.some((r) => r.nullable);
       return nullable(base, isNull);
     }
@@ -2956,6 +2957,7 @@ function evalAggNode(
 
   // Post-agg scalar composition (e.g. `r.x.sum().div(count())`, `qf.sharpe(...).round(2)`, `count().isIn([1, 2])`).
   if (node.kind === "lit") return fromLiteral(node.type, node.value);
+  if (node.kind === "relativeTime") return evalRowExpr(node, 0, data, colIndex);
   if (node.kind === "subquery") return evalSubquery(node);
   if (
     node.kind === "unary" ||

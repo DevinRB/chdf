@@ -143,13 +143,25 @@ interface Site {
   readonly partition: readonly string[];
   /** As written; empty where none was given, and the frame's event time and tie-break are the order (S1). */
   readonly orderBy: readonly SortKey[];
-  /** `rank` and `denseRank` need an order and not a total one: rows that tie share a place, however they are taken (decision 0073). */
+  /** `rank`, `denseRank`, `percentRank`, and `cumeDist` need an order and not a total one: rows that tie share a place, however they are taken (decisions 0073, 0150, 0203). */
   readonly partial?: true;
   readonly kernel?: string;
   readonly node?: Node;
 }
 
-const KERNEL: Readonly<Record<string, string>> = { first: "first", last: "last", ewm: "ewm", rowNumber: "rowNumber", rank: "rank", denseRank: "denseRank" };
+const KERNEL: Readonly<Record<string, string>> = {
+  first: "first",
+  last: "last",
+  ewm: "ewm",
+  rowNumber: "rowNumber",
+  rank: "rank",
+  denseRank: "denseRank",
+  ntile: "ntile",
+  percentRank: "percentRank",
+  cumeDist: "cumeDist",
+  nthValue: "nthValue",
+};
+const PARTIAL_RANK = new Set(["rank", "denseRank", "percentRank", "cumeDist"]);
 /** Every order-dependent operation in an expression, with the partition it is evaluated in. A loop, so depth costs no stack (L13). */
 function sites(root: Node, partition: readonly string[], out: Site[]): void {
   const todo: (readonly [unknown, readonly string[]])[] = [[root, partition]];
@@ -180,7 +192,7 @@ function sites(root: Node, partition: readonly string[], out: Site[]): void {
       todo.push([node.arg, within]);
       continue;
     }
-    if (node.kind === "agg" && KERNEL[node.kernel] !== undefined) out.push({ what: `${node.kernel}(${node.args[0] ? describe(node.args[0]) : ""})`, partition: within, orderBy: node.options.orderBy ?? [], ...(node.kernel === "rank" || node.kernel === "denseRank" ? { partial: true as const } : {}), kernel: node.kernel, node });
+    if (node.kind === "agg" && KERNEL[node.kernel] !== undefined) out.push({ what: `${node.kernel}(${node.args[0] ? describe(node.args[0]) : ""})`, partition: within, orderBy: node.options.orderBy ?? [], ...(PARTIAL_RANK.has(node.kernel) ? { partial: true as const } : {}), kernel: node.kernel, node });
     for (const inner of Object.values(node)) todo.push([inner, within]);
   }
 }
