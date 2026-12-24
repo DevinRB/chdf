@@ -84,7 +84,7 @@ import {
 import { Ex, Placeholder, count as countImpl, dictGetImpl, lit, row } from "./expr.ts";
 import { INSPECT, formatEstimate, formatProfile, formatTablePreview, formatValueList } from "./format.ts";
 import { catalogSources } from "./info.ts";
-import { Fr, Table, UnopenedTable, attachFrame, boundFrame, cacheOf, execOf, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
+import { Fr, Table, UnopenedTable, adviseCapped, attachFrame, boundFrame, cacheOf, execOf, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
 import type { PlanNode } from "./plan.ts";
 import { OVERFLOW_SETTING_NAME, buildDoctorReport, defaultCapabilities, type DoctorDiagnostic } from "./probe.ts";
 import { STATEMENTS, snapshotOf, type Row as PullRow } from "./pull.ts";
@@ -1324,6 +1324,7 @@ export function buildConnection(
     c: Compiled,
     wireInfo?: ReturnType<typeof responseMeta.get>,
     checkOverflow = true,
+    capped = false,
   ): ResultMeta => {
     const badModes = checkOverflow ? truncatingModes() : [];
     return {
@@ -1335,7 +1336,7 @@ export function buildConnection(
       approximate: approximateColumns(f.node, f.cols),
       ...(c.asOf ? { asOf: c.asOf } : {}),
       cache: "none",
-      advice: f.advise(),
+      advice: capped ? adviseCapped(f, true) : f.advise(),
       ...(wireInfo?.summary ? { stats: { source: "server" as const, ...wireInfo.summary } } : {}),
       ledger: resolveLedger(c.ledger),
     };
@@ -1546,7 +1547,7 @@ export function buildConnection(
             approximate: pMeta.approximate,
             ...(pMeta.asOf ? { asOf: pMeta.asOf } : {}),
             cache: "persistent",
-            advice: cfg.frame.advise(),
+            advice: cfg.maxRows !== undefined && cfg.maxRows <= 8192 ? adviseCapped(cfg.frame, true) : cfg.frame.advise(),
             ...(pMeta.stats ? { stats: pMeta.stats } : {}),
             ledger: resolveLedger(cfg.compiled.ledger),
           });
@@ -1714,7 +1715,7 @@ export function buildConnection(
         }
 
         const wireInfo = responseMeta.get(response);
-        const meta = makeMetaShared(queryId, frame, compiled, wireInfo);
+        const meta = makeMetaShared(queryId, frame, compiled, wireInfo, true, maxRows !== undefined && maxRows <= 8192);
         const decoded = decodeVerified(response, bytes, meta, expectedColumnsOf(frame), fetchBudget.maxResultRows, tracker);
 
         let result = decoded;
