@@ -250,16 +250,29 @@ function compileOne(
 
   const ledger = resolved.ledger();
   const advisories = resolved.advise();
-  const causalLaw = ledger.laws.find((l) => l.law.kind === "causal")?.law;
+  const infoFields = resolved.info().fields;
+  const presentCols = infoFields.length > 0 ? new Set(infoFields.map((c) => c.name)) : undefined;
+  let causalLaw: Extract<(typeof ledger.laws)[number]["law"], { readonly kind: "causal" }> | undefined;
+  for (let i = ledger.laws.length - 1; i >= 0; i--) {
+    const entry = ledger.laws[i]!.law;
+    if (entry.kind === "causal") {
+      causalLaw = entry;
+      break;
+    }
+  }
   const allowLookahead =
-    causalLaw?.kind === "causal" && causalLaw.allowLookahead?.length
-      ? Object.freeze([...causalLaw.allowLookahead])
+    causalLaw?.allowLookahead?.length
+      ? Object.freeze(presentCols ? causalLaw.allowLookahead.filter((name) => presentCols.has(name)) : [...causalLaw.allowLookahead])
       : Object.freeze([]);
+  const recordedAsOf =
+    causalLaw?.recordedAsOf !== undefined && (!presentCols || presentCols.has(causalLaw.recordedAsOf))
+      ? causalLaw.recordedAsOf
+      : undefined;
   const causalCert = resolved.checkCausal({
-    granularity: causalLaw?.kind === "causal" ? causalLaw.granularity : "time",
+    granularity: causalLaw ? causalLaw.granularity : "time",
     ...(allowLookahead.length ? { allowLookahead } : {}),
-    ...(causalLaw?.kind === "causal" && causalLaw.recordedAsOf !== undefined ? { recordedAsOf: causalLaw.recordedAsOf } : {}),
-    ...(causalLaw?.kind === "causal" && causalLaw.vintagePolicy !== undefined ? { vintagePolicy: causalLaw.vintagePolicy } : {}),
+    ...(recordedAsOf !== undefined ? { recordedAsOf } : {}),
+    ...(causalLaw?.vintagePolicy !== undefined ? { vintagePolicy: causalLaw.vintagePolicy } : {}),
   });
   const roles = resolved.roles().roles;
   // L14: observed values are advisory only and never enter types, plans, versions, or manifests.

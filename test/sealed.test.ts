@@ -858,6 +858,27 @@ test("§8.2, §8.3, §12.2, L11 [fixture]: Decision 0131 (#396) SealManifest gov
   assert.doesNotThrow(() => seal({ clean: cleanQ, clean_regex: cleanRegexQ }, { target: "handlers", requireCausal: true, noAssumptions: true, failOnAdvisory: true }));
   assert.equal(refusal(() => seal({ non_causal: nonCausalQ }, { target: "handlers", requireCausal: true })).code, "E-LAW");
   assert.doesNotThrow(() => seal({ exempted: exemptedNonCausalQ }, { target: "handlers", requireCausal: true }));
+
+  // Regression (#619): sealing a query whose upstream expect(law.causal({ allowLookahead })) column was projected/aggregated away does not throw E-NAME.
+  const projectedAwayExemptQ = bars
+    .assign((r) => ({ next_px_tmp: r.px.shift(-1, { by: ["sym"], orderBy: ["ts"] }) }))
+    .expect(law.causal({ allowLookahead: ["next_px_tmp"] }))
+    .groupBy("sym")
+    .agg((r) => ({ max_px: r.px.max() }));
+  const sealedProj = seal({ proj: projectedAwayExemptQ }, { target: "handlers", requireCausal: true });
+  assert.equal(sealedProj.manifest.queries[0]!.governance!.causal.ok, true);
+  assert.deepEqual(sealedProj.manifest.queries[0]!.governance!.causal.allowLookahead, []);
+
+  // Downstream expect(law.causal({ allowLookahead })) supersedes an upstream one whose column was dropped.
+  const aggregatedExemptQ = bars
+    .assign((r) => ({ next_px_tmp: r.px.shift(-1, { by: ["sym"], orderBy: ["ts"] }) }))
+    .expect(law.causal({ allowLookahead: ["next_px_tmp"] }))
+    .groupBy("sym")
+    .agg((r) => ({ max_next_px: r.next_px_tmp.max() }))
+    .expect(law.causal({ allowLookahead: ["max_next_px"] }));
+  const sealedAgg = seal({ agg: aggregatedExemptQ }, { target: "handlers", requireCausal: true });
+  assert.equal(sealedAgg.manifest.queries[0]!.governance!.causal.ok, true);
+  assert.deepEqual(sealedAgg.manifest.queries[0]!.governance!.causal.allowLookahead, ["max_next_px"]);
   assert.equal(refusal(() => seal({ assumed: assumedQ }, { target: "handlers", noAssumptions: true })).code, "E-LAW");
   assert.equal(refusal(() => seal({ assumed: assumedQ }, { target: "handlers", failOnAdvisory: true })).code, "E-LAW");
 
