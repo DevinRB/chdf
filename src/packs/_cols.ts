@@ -5,6 +5,7 @@ import type { AnyFrame } from "../../spec/contracts.ts";
 import { ident } from "../classify.ts";
 import { fail, nearest } from "../errors.ts";
 import type { Col } from "../sql.ts";
+import { atMost, given } from "../takes.ts";
 import { isNumeric, type RType } from "../types.ts";
 
 interface FrameCols {
@@ -29,6 +30,16 @@ function formatDtype(rt: RType): string {
   return rt.nullable && rt.text ? `Nullable(${rt.text})` : rt.text || rt.kind;
 }
 
+/** True when `v` looks like a chdf `Frame` or `LocalFrame` (duck-typed without importing `Fr`). */
+export function isFrameLike(v: unknown): v is AnyFrame {
+  return Boolean(
+    v &&
+      typeof v === "object" &&
+      typeof (v as { untyped?: unknown }).untyped === "function" &&
+      typeof (v as { assign?: unknown }).assign === "function",
+  );
+}
+
 /**
  * Validate that `frame` is a chdf `Frame` (or `LocalFrame` unless `opts.serverOnly` is set).
  * Rejects `null`, `undefined`, primitives, arrays, and plain objects with `ChdfError("E-TYPE")`.
@@ -39,12 +50,7 @@ export function requireFrame(
   argName?: string,
   opts?: RequireFrameOptions,
 ): AnyFrame {
-  if (
-    !frame ||
-    typeof frame !== "object" ||
-    typeof (frame as { untyped?: unknown }).untyped !== "function" ||
-    typeof (frame as { assign?: unknown }).assign !== "function"
-  ) {
+  if (!isFrameLike(frame)) {
     const where = argName ? `${caller}(${argName})` : `${caller}()`;
     const got = frame === null ? "null" : frame === undefined ? "undefined" : Array.isArray(frame) ? "array" : typeof frame;
     fail("E-TYPE", `${where} requires a Frame, got ${got}.`, {
@@ -58,6 +64,34 @@ export function requireFrame(
     });
   }
   return frame as AnyFrame;
+}
+
+/**
+ * Wrap a single-frame pack transform builder `(opts?) => FrameFn` for dual-mode calling (decision 0220):
+ * - Pipe mode: `frame.pipe(fn(opts?))`
+ * - Direct mode: `fn(frame, opts?)` (works on both `Frame` and `LocalFrame`)
+ * Enforces strict arity (`<= 2`) and option-key validation (`E-TYPE`) in both modes.
+ */
+export function dualFrame<F>(
+  what: string,
+  keys: string,
+  build: (opts?: any) => (frame: any) => any,
+): F {
+  const known = keys ? keys.split(" ") : [];
+  return ((...args: unknown[]): unknown => {
+    atMost(what, 2, args.length);
+    if (args.length === 0) return build();
+    if (args.length === 1) {
+      const a0 = args[0];
+      if (isFrameLike(a0)) return build()(a0);
+      if (known.length) given(a0, what, ...known);
+      return build(a0);
+    }
+    const frame = requireFrame(args[0], what);
+    const a1 = args[1];
+    if (known.length) given(a1, what, ...known);
+    return build(a1)(frame);
+  }) as unknown as F;
 }
 
 /**

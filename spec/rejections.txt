@@ -298,3 +298,6 @@ TS2769  dedup rejects unknown variadic key column
 TS2769  dedup rejects unknown column in orderBy
 TS2769  dedup rejects unknown trailing option key
 TS2769  LocalFrame.dedup rejects unknown variadic key column
+TS2322  direct ts.ohlcv rejects unknown price column
+TS2741  direct ts.returns rejects missing required options
+TS2322  direct ts.vwap on LocalFrame rejects unknown size column

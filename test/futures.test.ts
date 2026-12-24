@@ -15,8 +15,10 @@ import {
   t,
   tableRef,
   toLocal,
+  type LocalFrame,
   type Table,
 } from "../src/index.ts";
+import { fromRows } from "../src/io.ts";
 import {
   calendarSpread,
   cattleCrush,
@@ -1834,6 +1836,132 @@ test("§5.6, L9, L11, L12 [fixture]: (decision 0190, #573) futures role defaults
     db.exec(`DROP TABLE IF EXISTS ${DB}.fut573_ctd`);
   }
 });
+
+test("§5.6, L1, L10 [fixture]: dual-mode futures transforms match pipe SQL, preserve Frame/LocalFrame types, and reject invalid arguments (#628, decision 0220)", () => {
+  const barFrame = tableRef(DB, "f628_bars", {
+    root: t.String,
+    dt: t.Date,
+    contract: t.String,
+    close: t.Float64,
+    prev_close: t.Nullable(t.Float64),
+  }).withRoles({ eventTime: "dt", entityKeys: ["root"], uniqueOrder: true });
+
+  const ctdFrame = tableRef(DB, "f628_ctd", {
+    contract: t.String,
+    dt: t.Date,
+    bond_id: t.String,
+    clean: t.Float64,
+    fut: t.Float64,
+    cf: t.Float64,
+    days: t.UInt16,
+    repo: t.Float64,
+  });
+
+  const seasFrame = tableRef(DB, "f628_seas", {
+    root: t.String,
+    dt: t.Date,
+    wk: t.UInt8,
+    val: t.Float64,
+  }).withRoles({ eventTime: "dt", entityKeys: ["root"], uniqueOrder: true });
+
+  const cotFrame = tableRef(DB, "f628_cot", {
+    market: t.String,
+    dt: t.Date,
+    long_pos: t.Float64,
+    short_pos: t.Float64,
+    oi: t.Float64,
+  }).withRoles({ eventTime: "dt", entityKeys: ["market"], uniqueOrder: true });
+
+  const crOpts = { close: "close", contract: "contract", prevContractClose: "prev_close", by: "root", on: "dt" } as const;
+  const panOpts = { close: "close", contract: "contract", prevContractClose: "prev_close", by: "root", on: "dt" } as const;
+  const ctdOpts = {
+    contract: "contract",
+    on: "dt",
+    bondId: "bond_id",
+    cleanPrice: "clean",
+    futuresPrice: "fut",
+    conversionFactor: "cf",
+    daysToDelivery: "days",
+    repoRate: "repo",
+  } as const;
+  const seasOpts = { value: "val", seasonKey: "wk", on: "dt", by: "root", years: 3, minPeriods: 2 } as const;
+  const cotOpts = { long: "long_pos", short: "short_pos", openInterest: "oi", on: "dt", by: "market", rows: 3, minPeriods: 2 } as const;
+
+  const pairs = [
+    [continuousReturns(barFrame, crOpts), barFrame.pipe(continuousReturns(crOpts))],
+    [panamaAdjust(barFrame, panOpts), barFrame.pipe(panamaAdjust(panOpts))],
+    [cheapestToDeliver(ctdFrame, ctdOpts), ctdFrame.pipe(cheapestToDeliver(ctdOpts))],
+    [seasonalZScore(seasFrame, seasOpts), seasFrame.pipe(seasonalZScore(seasOpts))],
+    [cotIndex(cotFrame, cotOpts), cotFrame.pipe(cotIndex(cotOpts))],
+  ] as const;
+
+  for (const [direct, piped] of pairs) {
+    assert.deepEqual(direct.sql(), piped.sql());
+    assert.equal(planHash(direct.toIR()), planHash(piped.toIR()));
+  }
+
+  // LocalFrame preservation & execution parity across all 5 transforms
+  const locBar = toLocal(
+    fromRows(
+      [
+        { root: "CL", dt: "2026-01-01", contract: "CLG6", close: 70, prev_close: null },
+        { root: "CL", dt: "2026-01-02", contract: "CLG6", close: 72, prev_close: null },
+        { root: "CL", dt: "2026-01-03", contract: "CLH6", close: 74, prev_close: 73 },
+      ],
+      { columns: { root: t.String, dt: t.Date, contract: t.String, close: t.Float64, prev_close: t.Nullable(t.Float64) } },
+    ),
+  ).withRoles({ eventTime: "dt", entityKeys: ["root"], uniqueOrder: true });
+  const locCtd = toLocal(
+    fromRows(
+      [
+        { contract: "TYH6", dt: "2026-01-02", bond_id: "B1", clean: 99, fut: 110, cf: 0.9, days: 60, repo: 0.04 },
+        { contract: "TYH6", dt: "2026-01-02", bond_id: "B2", clean: 98, fut: 110, cf: 0.895, days: 60, repo: 0.04 },
+      ],
+      { columns: { contract: t.String, dt: t.Date, bond_id: t.String, clean: t.Float64, fut: t.Float64, cf: t.Float64, days: t.UInt16, repo: t.Float64 } },
+    ),
+  );
+  const locSeas = toLocal(
+    fromRows(
+      [
+        { root: "NG", dt: "2024-01-05", wk: 1, val: 2.5 },
+        { root: "NG", dt: "2025-01-05", wk: 1, val: 3.0 },
+        { root: "NG", dt: "2026-01-05", wk: 1, val: 3.5 },
+      ],
+      { columns: { root: t.String, dt: t.Date, wk: t.UInt8, val: t.Float64 } },
+    ),
+  ).withRoles({ eventTime: "dt", entityKeys: ["root"], uniqueOrder: true });
+  const locCot = toLocal(
+    fromRows(
+      [
+        { market: "GC", dt: "2026-01-01", long_pos: 200, short_pos: 100, oi: 500 },
+        { market: "GC", dt: "2026-01-08", long_pos: 220, short_pos: 90, oi: 520 },
+        { market: "GC", dt: "2026-01-15", long_pos: 180, short_pos: 110, oi: 510 },
+      ],
+      { columns: { market: t.String, dt: t.Date, long_pos: t.Float64, short_pos: t.Float64, oi: t.Float64 } },
+    ),
+  ).withRoles({ eventTime: "dt", entityKeys: ["market"], uniqueOrder: true });
+
+  const lCr: LocalFrame<any> = continuousReturns(locBar, crOpts);
+  const lPan: LocalFrame<any> = panamaAdjust(locBar, panOpts);
+  const lCtd: LocalFrame<any> = cheapestToDeliver(locCtd, ctdOpts);
+  const lSeas: LocalFrame<any> = seasonalZScore(locSeas, seasOpts);
+  const lCot: LocalFrame<any> = cotIndex(locCot, cotOpts);
+
+  assert.deepEqual(lCr.collect().toObjects(), locBar.pipe(continuousReturns(crOpts)).collect().toObjects());
+  assert.deepEqual(lPan.collect().toObjects(), locBar.pipe(panamaAdjust(panOpts)).collect().toObjects());
+  assert.deepEqual(lCtd.collect().toObjects(), locCtd.pipe(cheapestToDeliver(ctdOpts)).collect().toObjects());
+  assert.deepEqual(lSeas.collect().toObjects(), locSeas.pipe(seasonalZScore(seasOpts)).collect().toObjects());
+  assert.deepEqual(lCot.collect().toObjects(), locCot.pipe(cotIndex(cotOpts)).collect().toObjects());
+
+  // Invalid arguments reject cleanly with E-TYPE
+  for (const fn of [continuousReturns, panamaAdjust, cheapestToDeliver, seasonalZScore, cotIndex] as const) {
+    assert.equal(codeOf(() => (fn as (...a: unknown[]) => unknown)(barFrame)), "E-TYPE");
+    assert.equal(codeOf(() => (fn as (...a: unknown[]) => unknown)(42, {})), "E-TYPE");
+    assert.equal(codeOf(() => (fn as (...a: unknown[]) => unknown)(barFrame, { bogus: 1 })), "E-TYPE");
+    assert.equal(codeOf(() => (fn as (...a: unknown[]) => unknown)(barFrame, {}, "extra")), "E-TYPE");
+  }
+});
+
 
 
 

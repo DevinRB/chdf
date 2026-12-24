@@ -602,7 +602,7 @@ All escape-hatch outputs are marked **opaque**: roles are dropped (L12), `checkC
 ### 5.6 Extension contract
 
 Packs are modules of pure functions following one of three patterns:
-- Frame transforms: `(options) => (frame) => Frame`, composed via `frame.pipe(ts.ohlcv({ ... }))`.
+- Frame transforms: dual-mode functions supporting both curried composition (`frame.pipe(ts.ohlcv({ ... }))`) and direct invocation (`ts.ohlcv(frame, { ... })`) on both `Frame` and `LocalFrame`, preserving `Frame` vs `LocalFrame` return types and full static schema inference (decision 0220).
 - Expression builders: `(...exprs) => Expr`, composed inline such as `qf.bsPrice({ spot: r.spot, ... })`.
 - Optional role overlays (§8). Pack-defined custom advisories are not part of 1.0.
 

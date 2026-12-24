@@ -7,6 +7,7 @@ import type {
   Schema,
   TFloat,
 } from "../../../spec/contracts.ts";
+import type { FrameLike, SameFrame, SchemaOfFrame } from "../_types.ts";
 import type {
   BrinsonAttributionOptions,
   BrinsonAttributionSchema,
@@ -30,7 +31,7 @@ import type {
 import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
 import { takes } from "../../takes.ts";
-import { requireCol, requireFrame, requirePrefix } from "../_cols.ts";
+import { dualFrame, requireCol, requireFrame, requirePrefix } from "../_cols.ts";
 import {
   additiveRole,
   asFloatExpr,
@@ -60,16 +61,27 @@ import { realizedVol } from "./microstructure.ts";
  * causal shift (e.g. `lagWeights: 1` for end-of-bar execution weights applied to next-bar returns).
  * Certified causal by `checkCausal()`.
  */
-export const volTargetWeights: <
-  S extends Schema = DynamicSchema,
-  const K extends NumericKey<S> = NumericKey<S>,
-  const Prefix extends string = "",
-  const TargetVol extends number | undefined = undefined,
->(
-  opts: VolTargetWeightsOptions<S, K, Prefix, TargetVol>,
-) => FrameFn<S, VolTargetWeightsSchema<S, Prefix, TargetVol>> = /* @__PURE__ */ takes(
+export const volTargetWeights: {
+  <
+    F extends FrameLike,
+    const K extends NumericKey<SchemaOfFrame<F>> = NumericKey<SchemaOfFrame<F>>,
+    const Prefix extends string = "",
+    const TargetVol extends number | undefined = undefined,
+  >(
+    frame: F,
+    opts: VolTargetWeightsOptions<SchemaOfFrame<F>, K, Prefix, TargetVol>,
+  ): SameFrame<F, VolTargetWeightsSchema<SchemaOfFrame<F>, Prefix, TargetVol>>;
+  <
+    S extends Schema = DynamicSchema,
+    const K extends NumericKey<S> = NumericKey<S>,
+    const Prefix extends string = "",
+    const TargetVol extends number | undefined = undefined,
+  >(
+    opts: VolTargetWeightsOptions<S, K, Prefix, TargetVol>,
+  ): FrameFn<S, VolTargetWeightsSchema<S, Prefix, TargetVol>>;
+} = /* @__PURE__ */ dualFrame(
   "qf.volTargetWeights",
-  "1 price returns by on orderBy window rows minPeriods annualize ddof method zeroMean budget targetVol maxLeverage lagWeights prefix",
+  "price returns by on orderBy window rows minPeriods annualize ddof method zeroMean budget targetVol maxLeverage lagWeights prefix",
   <
     S extends Schema = DynamicSchema,
     const K extends NumericKey<S> = NumericKey<S>,
@@ -318,16 +330,27 @@ export const volTargetWeights: <
  * emits `<prefix>beta = Cov(r_a, r_f) / Var(r_f)`, `<prefix>alpha = mean(r_a) - beta * mean(r_f)`, and
  * `<prefix>residual = assetReturn - beta * factorReturn`. Pure core IR (zero opaque calls); certified causal by `checkCausal()`.
  */
-export const rollingBeta: <
-  S extends Schema = DynamicSchema,
-  const A extends NumericKey<S> = NumericKey<S>,
-  const F extends NumericKey<S> = NumericKey<S>,
-  const Prefix extends string = "",
->(
-  opts: RollingBetaOptions<S, A, F, Prefix>,
-) => FrameFn<S, RollingBetaSchema<S, Prefix>> = /* @__PURE__ */ takes(
+export const rollingBeta: {
+  <
+    Fr extends FrameLike,
+    const A extends NumericKey<SchemaOfFrame<Fr>> = NumericKey<SchemaOfFrame<Fr>>,
+    const F extends NumericKey<SchemaOfFrame<Fr>> = NumericKey<SchemaOfFrame<Fr>>,
+    const Prefix extends string = "",
+  >(
+    frame: Fr,
+    opts: RollingBetaOptions<SchemaOfFrame<Fr>, A, F, Prefix>,
+  ): SameFrame<Fr, RollingBetaSchema<SchemaOfFrame<Fr>, Prefix>>;
+  <
+    S extends Schema = DynamicSchema,
+    const A extends NumericKey<S> = NumericKey<S>,
+    const F extends NumericKey<S> = NumericKey<S>,
+    const Prefix extends string = "",
+  >(
+    opts: RollingBetaOptions<S, A, F, Prefix>,
+  ): FrameFn<S, RollingBetaSchema<S, Prefix>>;
+} = /* @__PURE__ */ dualFrame(
   "qf.rollingBeta",
-  "1 assetReturn factorReturn on by orderBy window rows minPeriods prefix",
+  "assetReturn factorReturn on by orderBy window rows minPeriods prefix",
   <
     S extends Schema = DynamicSchema,
     const A extends NumericKey<S> = NumericKey<S>,
@@ -541,15 +564,25 @@ export const informationRatio: (opts: InformationRatioOptions) => Agg<TFloat, tr
  * Emits `NULL` (never `±Inf`/`NaN`) when `std <= 0`, fewer than `minPeriods` valid observations exist,
  * or non-finite values occur. Certified causal by `checkCausal()`.
  */
-export const rollingSharpe: <
-  S extends Schema = DynamicSchema,
-  const K extends NumericKey<S> = NumericKey<S>,
-  const As extends string = "rolling_sharpe",
->(
-  opts: RollingSharpeOptions<S, K, As>,
-) => FrameFn<S, RollingSharpeSchema<S, As>> = /* @__PURE__ */ takes(
+export const rollingSharpe: {
+  <
+    F extends FrameLike,
+    const K extends NumericKey<SchemaOfFrame<F>> = NumericKey<SchemaOfFrame<F>>,
+    const As extends string = "rolling_sharpe",
+  >(
+    frame: F,
+    opts: RollingSharpeOptions<SchemaOfFrame<F>, K, As>,
+  ): SameFrame<F, RollingSharpeSchema<SchemaOfFrame<F>, As>>;
+  <
+    S extends Schema = DynamicSchema,
+    const K extends NumericKey<S> = NumericKey<S>,
+    const As extends string = "rolling_sharpe",
+  >(
+    opts: RollingSharpeOptions<S, K, As>,
+  ): FrameFn<S, RollingSharpeSchema<S, As>>;
+} = /* @__PURE__ */ dualFrame(
   "qf.rollingSharpe",
-  "1 returns riskFree annualize ddof on by orderBy window rows minPeriods as",
+  "returns riskFree annualize ddof on by orderBy window rows minPeriods as",
   <
     S extends Schema = DynamicSchema,
     const K extends NumericKey<S> = NumericKey<S>,
@@ -636,15 +669,25 @@ export const rollingSharpe: <
  * `mar` defaults to `riskFree`. Emits `NULL` (never `±Inf`/`NaN`) when downside deviation is zero or non-finite.
  * Certified causal by `checkCausal()`.
  */
-export const rollingSortino: <
-  S extends Schema = DynamicSchema,
-  const K extends NumericKey<S> = NumericKey<S>,
-  const As extends string = "rolling_sortino",
->(
-  opts: RollingSortinoOptions<S, K, As>,
-) => FrameFn<S, RollingSortinoSchema<S, As>> = /* @__PURE__ */ takes(
+export const rollingSortino: {
+  <
+    F extends FrameLike,
+    const K extends NumericKey<SchemaOfFrame<F>> = NumericKey<SchemaOfFrame<F>>,
+    const As extends string = "rolling_sortino",
+  >(
+    frame: F,
+    opts: RollingSortinoOptions<SchemaOfFrame<F>, K, As>,
+  ): SameFrame<F, RollingSortinoSchema<SchemaOfFrame<F>, As>>;
+  <
+    S extends Schema = DynamicSchema,
+    const K extends NumericKey<S> = NumericKey<S>,
+    const As extends string = "rolling_sortino",
+  >(
+    opts: RollingSortinoOptions<S, K, As>,
+  ): FrameFn<S, RollingSortinoSchema<S, As>>;
+} = /* @__PURE__ */ dualFrame(
   "qf.rollingSortino",
-  "1 returns riskFree mar annualize on by orderBy window rows minPeriods as",
+  "returns riskFree mar annualize on by orderBy window rows minPeriods as",
   <
     S extends Schema = DynamicSchema,
     const K extends NumericKey<S> = NumericKey<S>,
@@ -747,16 +790,27 @@ export const rollingSortino: <
  * `position_count`, gross-normalized Herfindahl-Hirschman Index `hhi = sum(w^2) / gross^2`,
  * `effective_n = 1 / hhi`, and `max_abs_weight`.
  */
-export const portfolioExposure: <
-  S extends Schema = DynamicSchema,
-  const W extends NumericKey<S> = NumericKey<S>,
-  const By extends keyof S & string = never,
-  const Prefix extends string = "",
->(
-  opts: PortfolioExposureOptions<S, W, By, Prefix>,
-) => FrameFn<S, PortfolioExposureSchema<S, By, Prefix>> = /* @__PURE__ */ takes(
+export const portfolioExposure: {
+  <
+    F extends FrameLike,
+    const W extends NumericKey<SchemaOfFrame<F>> = NumericKey<SchemaOfFrame<F>>,
+    const By extends keyof SchemaOfFrame<F> & string = never,
+    const Prefix extends string = "",
+  >(
+    frame: F,
+    opts: PortfolioExposureOptions<SchemaOfFrame<F>, W, By, Prefix>,
+  ): SameFrame<F, PortfolioExposureSchema<SchemaOfFrame<F>, By, Prefix>>;
+  <
+    S extends Schema = DynamicSchema,
+    const W extends NumericKey<S> = NumericKey<S>,
+    const By extends keyof S & string = never,
+    const Prefix extends string = "",
+  >(
+    opts: PortfolioExposureOptions<S, W, By, Prefix>,
+  ): FrameFn<S, PortfolioExposureSchema<S, By, Prefix>>;
+} = /* @__PURE__ */ dualFrame(
   "qf.portfolioExposure",
-  "1 weight by prefix",
+  "weight by prefix",
   <
     S extends Schema = DynamicSchema,
     const W extends NumericKey<S> = NumericKey<S>,
@@ -849,16 +903,27 @@ export const portfolioExposure: <
  * - `"bhb"` (Brinson-Hood-Beebower): `allocation = (w_p - w_b) * r_b`, `selection = w_b * (r_p - r_b)`,
  *   `interaction = (w_p - w_b) * (r_p - r_b)`.
  */
-export const brinsonAttribution: <
-  S extends Schema = DynamicSchema,
-  const Sector extends keyof S & string = keyof S & string,
-  const By extends keyof S & string = never,
-  const Prefix extends string = "",
->(
-  opts: BrinsonAttributionOptions<S, Sector, By, Prefix>,
-) => FrameFn<S, BrinsonAttributionSchema<S, Sector, By, Prefix>> = /* @__PURE__ */ takes(
+export const brinsonAttribution: {
+  <
+    F extends FrameLike,
+    const Sector extends keyof SchemaOfFrame<F> & string = keyof SchemaOfFrame<F> & string,
+    const By extends keyof SchemaOfFrame<F> & string = never,
+    const Prefix extends string = "",
+  >(
+    frame: F,
+    opts: BrinsonAttributionOptions<SchemaOfFrame<F>, Sector, By, Prefix>,
+  ): SameFrame<F, BrinsonAttributionSchema<SchemaOfFrame<F>, Sector, By, Prefix>>;
+  <
+    S extends Schema = DynamicSchema,
+    const Sector extends keyof S & string = keyof S & string,
+    const By extends keyof S & string = never,
+    const Prefix extends string = "",
+  >(
+    opts: BrinsonAttributionOptions<S, Sector, By, Prefix>,
+  ): FrameFn<S, BrinsonAttributionSchema<S, Sector, By, Prefix>>;
+} = /* @__PURE__ */ dualFrame(
   "qf.brinsonAttribution",
-  "1 sector portfolioWeight benchmarkWeight portfolioReturn benchmarkReturn by model prefix",
+  "sector portfolioWeight benchmarkWeight portfolioReturn benchmarkReturn by model prefix",
   <
     S extends Schema = DynamicSchema,
     const Sector extends keyof S & string = keyof S & string,
@@ -988,16 +1053,27 @@ export const brinsonAttribution: <
  * - `returns` mode: compounds simple periodic returns within each period (`exp(sum(ln(1 + r))) - 1`, handling `-100%` wipeout and guarding `1 + r < 0`).
  * - `price` mode: picks the last observation per `(by..., period_end)` via deterministic `argMax([time, ...tieBreak])` and computes `end_price / prev_end_price - 1`.
  */
-export const periodReturns: <
-  S extends Schema = DynamicSchema,
-  const By extends keyof S & string = never,
-  const PeriodCol extends string = "period_end",
-  const As extends string = "period_return",
->(
-  opts: PeriodReturnsOptions<S, By, PeriodCol, As>,
-) => FrameFn<S, PeriodReturnsSchema<S, By, PeriodCol, As>> = /* @__PURE__ */ takes(
+export const periodReturns: {
+  <
+    F extends FrameLike,
+    const By extends keyof SchemaOfFrame<F> & string = never,
+    const PeriodCol extends string = "period_end",
+    const As extends string = "period_return",
+  >(
+    frame: F,
+    opts: PeriodReturnsOptions<SchemaOfFrame<F>, By, PeriodCol, As>,
+  ): SameFrame<F, PeriodReturnsSchema<SchemaOfFrame<F>, By, PeriodCol, As>>;
+  <
+    S extends Schema = DynamicSchema,
+    const By extends keyof S & string = never,
+    const PeriodCol extends string = "period_end",
+    const As extends string = "period_return",
+  >(
+    opts: PeriodReturnsOptions<S, By, PeriodCol, As>,
+  ): FrameFn<S, PeriodReturnsSchema<S, By, PeriodCol, As>>;
+} = /* @__PURE__ */ dualFrame(
   "qf.periodReturns",
-  "1 on time price returns by period tz periodCol as tieBreak",
+  "on time price returns by period tz periodCol as tieBreak",
   <
     S extends Schema = DynamicSchema,
     const By extends keyof S & string = never,

@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
-import { canonicalize, ChdfError, loadPlan, parseSource, planHash, t, tableRef, toLocal, toSource, type ColType, type CountCol, type Frame, type TBool, type TFloat, type TInt, type TStr, type TTime } from "../src/index.ts";
+import { canonicalize, ChdfError, loadPlan, parseSource, planHash, t, tableRef, toLocal, toSource, type ColType, type CountCol, type Frame, type LocalFrame, type TBool, type TFloat, type TInt, type TStr, type TTime } from "../src/index.ts";
 import { fromRows } from "../src/io.ts";
 import {
   apdex,
@@ -798,6 +798,104 @@ test("S4 [fixture]: (#618) otel.apdex returns null instead of NaN on empty input
   assert.equal(planHash(loadPlan(canonicalize(ir), { mode: "safe" })), planHash(ir));
   assert.equal(planHash(parseSource(toSource(ir), { mode: "safe" })), planHash(ir));
 });
+
+test("§5.6, L1, L10 [fixture]: dual-mode otel transforms match pipe SQL, preserve Frame/LocalFrame types, and reject invalid arguments (#628, decision 0220)", () => {
+  const roled = traces.withRoles(traceRoles());
+
+  const tracePairs = [
+    [withDurationMs(roled), roled.pipe(withDurationMs())],
+    [withDurationMs(roled, { as: "dur_ms" }), roled.pipe(withDurationMs({ as: "dur_ms" }))],
+    [rootSpans(roled), roled.pipe(rootSpans())],
+    [rootSpans(roled, { parentSpanId: "ParentSpanId" }), roled.pipe(rootSpans({ parentSpanId: "ParentSpanId" }))],
+    [errorSpans(roled), roled.pipe(errorSpans())],
+    [errorSpans(roled, { errorCode: "STATUS_CODE_ERROR" }), roled.pipe(errorSpans({ errorCode: "STATUS_CODE_ERROR" }))],
+    [slowSpans(roled, { thresholdMs: 50, limit: 3 }), roled.pipe(slowSpans({ thresholdMs: 50, limit: 3 }))],
+    [redMetrics(roled), roled.pipe(redMetrics())],
+    [redMetrics(roled, { every: "1m" }), roled.pipe(redMetrics({ every: "1m" }))],
+    [sloSummary(roled), roled.pipe(sloSummary())],
+    [sloSummary(roled, { objective: 0.9, maxLatencyMs: 100 }), roled.pipe(sloSummary({ objective: 0.9, maxLatencyMs: 100 }))],
+    [traceSummary(roled), roled.pipe(traceSummary())],
+    [serviceDependencies(roled), roled.pipe(serviceDependencies())],
+    [serviceDependencies(roled, { includeSelfCalls: true }), roled.pipe(serviceDependencies({ includeSelfCalls: true }))],
+    [logSummary(logs), logs.pipe(logSummary())],
+    [logSummary(logs, { every: "1m" }), logs.pipe(logSummary({ every: "1m" }))],
+  ] as const;
+
+  for (const [direct, piped] of tracePairs) {
+    assert.deepEqual(direct.sql(), piped.sql());
+    assert.equal(planHash(direct.toIR()), planHash(piped.toIR()));
+  }
+
+  // LocalFrame preservation & execution parity across all 9 transforms
+  const locTraces = toLocal(
+    fromRows(
+      [
+        { Timestamp: "2026-10-05T14:30:05.000000000Z", TraceId: "t1", SpanId: "s1", ParentSpanId: "", ServiceName: "gw", SpanName: "GET", Duration: 120_000_000n, StatusCode: "STATUS_CODE_OK" },
+        { Timestamp: "2026-10-05T14:30:05.010000000Z", TraceId: "t1", SpanId: "s2", ParentSpanId: "s1", ServiceName: "api", SpanName: "list", Duration: 80_000_000n, StatusCode: "STATUS_CODE_ERROR" },
+      ],
+      {
+        columns: {
+          Timestamp: t.DateTime64(9, "UTC"),
+          TraceId: t.String,
+          SpanId: t.String,
+          ParentSpanId: t.String,
+          ServiceName: t.String,
+          SpanName: t.String,
+          Duration: t.Int64,
+          StatusCode: t.String,
+        },
+      },
+    ),
+  ).withRoles(traceRoles());
+
+  const locLogs = toLocal(
+    fromRows(
+      [
+        { Timestamp: "2026-10-05T14:30:05.015000000Z", TraceId: "t1", SpanId: "s2", ServiceName: "api", SeverityText: "ERROR", SeverityNumber: 17, Body: "boom" },
+      ],
+      {
+        columns: {
+          Timestamp: t.DateTime64(9, "UTC"),
+          TraceId: t.String,
+          SpanId: t.String,
+          ServiceName: t.String,
+          SeverityText: t.String,
+          SeverityNumber: t.Int32,
+          Body: t.String,
+        },
+      },
+    ),
+  );
+
+  const lDur: LocalFrame<any> = withDurationMs(locTraces);
+  const lRoot: LocalFrame<any> = rootSpans(locTraces);
+  const lErr: LocalFrame<any> = errorSpans(locTraces);
+  const lSlow: LocalFrame<any> = slowSpans(locTraces, { thresholdMs: 50 });
+  const lRed: LocalFrame<any> = redMetrics(locTraces, { every: "1m" });
+  const lSlo: LocalFrame<any> = sloSummary(locTraces, { objective: 0.9, maxLatencyMs: 100 });
+  const lTrace: LocalFrame<any> = traceSummary(locTraces);
+  const lDeps: LocalFrame<any> = serviceDependencies(locTraces);
+  const lLog: LocalFrame<any> = logSummary(locLogs);
+
+  assert.deepEqual(lDur.collect().toObjects(), locTraces.pipe(withDurationMs()).collect().toObjects());
+  assert.deepEqual(lRoot.collect().toObjects(), locTraces.pipe(rootSpans()).collect().toObjects());
+  assert.deepEqual(lErr.collect().toObjects(), locTraces.pipe(errorSpans()).collect().toObjects());
+  assert.deepEqual(lSlow.collect().toObjects(), locTraces.pipe(slowSpans({ thresholdMs: 50 })).collect().toObjects());
+  assert.deepEqual(lRed.sortBy("ServiceName").collect().toObjects(), locTraces.pipe(redMetrics({ every: "1m" })).sortBy("ServiceName").collect().toObjects());
+  assert.deepEqual(lSlo.sortBy("ServiceName").collect().toObjects(), locTraces.pipe(sloSummary({ objective: 0.9, maxLatencyMs: 100 })).sortBy("ServiceName").collect().toObjects());
+  assert.deepEqual(lTrace.collect().toObjects(), locTraces.pipe(traceSummary()).collect().toObjects());
+  assert.deepEqual(lDeps.collect().toObjects(), locTraces.pipe(serviceDependencies()).collect().toObjects());
+  assert.deepEqual(lLog.collect().toObjects(), locLogs.pipe(logSummary()).collect().toObjects());
+
+  // Invalid arguments reject cleanly with E-TYPE
+  for (const fn of [withDurationMs, rootSpans, errorSpans, slowSpans, redMetrics, sloSummary, traceSummary, serviceDependencies, logSummary] as const) {
+    assert.throws(() => (fn as (...a: unknown[]) => unknown)(42, {}), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+    assert.throws(() => (fn as (...a: unknown[]) => unknown)(roled, { bogus: 1 }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+    assert.throws(() => (fn as (...a: unknown[]) => unknown)(roled, {}, "extra"), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  }
+  assert.throws(() => (slowSpans as (...a: unknown[]) => unknown)(roled), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+});
+
 
 
 

@@ -15,6 +15,8 @@ import type {
   TemporalKey,
 } from "../../../spec/contracts.ts";
 import type {
+  FrameLike,
+  SameFrame,
   SchemaOfFrame,
 } from "../_types.ts";
 import type {
@@ -39,7 +41,7 @@ import type {
 import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
 import { given, takes } from "../../takes.ts";
-import { requireCol, requireColOrConst, requireFrame, requirePrefix } from "../_cols.ts";
+import { dualFrame, requireCol, requireColOrConst, requireFrame, requirePrefix } from "../_cols.ts";
 import {
   additiveRole,
   asFloatExpr,
@@ -94,16 +96,27 @@ export const varHistorical: (opts: VarHistoricalOptions) => Agg<TFloat, true> = 
  * or pass `by: []` for ungrouped) via a single-scan window pass, then aggregates `<prefix>var`, `<prefix>cvar`
  * (conditional mean of returns `<= threshold`), and `<prefix>tail_obs` in 100% pure ClickHouse SQL (zero nested aggregates, zero CTE rescans).
  */
-export const cvar: <
-  S extends Schema = DynamicSchema,
-  const K extends NumericKey<S> = NumericKey<S>,
-  const By extends keyof S & string = never,
-  const Prefix extends string = "",
->(
-  opts: CvarOptions<S, K, By, Prefix>,
-) => FrameFn<S, CvarSchema<S, By, Prefix>> = /* @__PURE__ */ takes(
+export const cvar: {
+  <
+    F extends FrameLike,
+    const K extends NumericKey<SchemaOfFrame<F>> = NumericKey<SchemaOfFrame<F>>,
+    const By extends keyof SchemaOfFrame<F> & string = never,
+    const Prefix extends string = "",
+  >(
+    frame: F,
+    opts: CvarOptions<SchemaOfFrame<F>, K, By, Prefix>,
+  ): SameFrame<F, CvarSchema<SchemaOfFrame<F>, By, Prefix>>;
+  <
+    S extends Schema = DynamicSchema,
+    const K extends NumericKey<S> = NumericKey<S>,
+    const By extends keyof S & string = never,
+    const Prefix extends string = "",
+  >(
+    opts: CvarOptions<S, K, By, Prefix>,
+  ): FrameFn<S, CvarSchema<S, By, Prefix>>;
+} = /* @__PURE__ */ dualFrame(
   "qf.cvar",
-  "1 returns confidence sign by threshold approx prefix",
+  "returns confidence sign by threshold approx prefix",
   <
     S extends Schema = DynamicSchema,
     const K extends NumericKey<S> = NumericKey<S>,
@@ -299,15 +312,25 @@ export const cagr: (opts: CagrOptions) => Agg<TFloat, true> = /* @__PURE__ */ ta
  * `<prefix>max_underwater_bars` (running maximum of `underwater_bars`).
  * Certified causal by `checkCausal()`.
  */
-export const maxDrawdownDuration: <
-  S extends Schema = DynamicSchema,
-  const K extends NumericKey<S> = NumericKey<S>,
-  const Prefix extends string = "",
->(
-  opts: MaxDrawdownDurationOptions<S, K, Prefix>,
-) => FrameFn<S, MaxDrawdownDurationSchema<S, Prefix>> = /* @__PURE__ */ takes(
+export const maxDrawdownDuration: {
+  <
+    F extends FrameLike,
+    const K extends NumericKey<SchemaOfFrame<F>> = NumericKey<SchemaOfFrame<F>>,
+    const Prefix extends string = "",
+  >(
+    frame: F,
+    opts: MaxDrawdownDurationOptions<SchemaOfFrame<F>, K, Prefix>,
+  ): SameFrame<F, MaxDrawdownDurationSchema<SchemaOfFrame<F>, Prefix>>;
+  <
+    S extends Schema = DynamicSchema,
+    const K extends NumericKey<S> = NumericKey<S>,
+    const Prefix extends string = "",
+  >(
+    opts: MaxDrawdownDurationOptions<S, K, Prefix>,
+  ): FrameFn<S, MaxDrawdownDurationSchema<S, Prefix>>;
+} = /* @__PURE__ */ dualFrame(
   "qf.maxDrawdownDuration",
-  "1 value on by orderBy prefix",
+  "value on by orderBy prefix",
   <
     S extends Schema = DynamicSchema,
     const K extends NumericKey<S> = NumericKey<S>,
@@ -388,23 +411,40 @@ export const maxDrawdownDuration: <
  * `<prefix>diversification_ratio = sum(|w_exec_i| * vol_i) / realized_vol` (directly auditing `volTargetWeights`'s
  * diagonal zero-correlation volatility proxy). Certified causal by `checkCausal()`.
  */
-export const portfolioReturns: <
-  S extends Schema = DynamicSchema,
-  const Ret extends NumericKey<S> = NumericKey<S>,
-  const W extends NumericKey<S> = NumericKey<S>,
-  const On extends TemporalKey<S> | undefined = undefined,
-  const Order extends OrderSpec | undefined = undefined,
-  const By extends keyof S & string = never,
-  const Prefix extends string = "",
-  const VolRows extends number | undefined = undefined,
->(
-  opts: PortfolioReturnsOptions<S, Ret, W, On, Order, By, Prefix, VolRows>,
-) => FrameFn<
-  S,
-  PortfolioReturnsSchema<S, PortfolioReturnsTimeCol<S, On, Order>, By, Prefix, [VolRows] extends [number] ? true : false>
-> = /* @__PURE__ */ takes(
+export const portfolioReturns: {
+  <
+    F extends FrameLike,
+    const Ret extends NumericKey<SchemaOfFrame<F>> = NumericKey<SchemaOfFrame<F>>,
+    const W extends NumericKey<SchemaOfFrame<F>> = NumericKey<SchemaOfFrame<F>>,
+    const On extends TemporalKey<SchemaOfFrame<F>> | undefined = undefined,
+    const Order extends OrderSpec | undefined = undefined,
+    const By extends keyof SchemaOfFrame<F> & string = never,
+    const Prefix extends string = "",
+    const VolRows extends number | undefined = undefined,
+  >(
+    frame: F,
+    opts: PortfolioReturnsOptions<SchemaOfFrame<F>, Ret, W, On, Order, By, Prefix, VolRows>,
+  ): SameFrame<F, 
+    PortfolioReturnsSchema<SchemaOfFrame<F>, PortfolioReturnsTimeCol<SchemaOfFrame<F>, On, Order>, By, Prefix, [VolRows] extends [number] ? true : false>
+  >;
+  <
+    S extends Schema = DynamicSchema,
+    const Ret extends NumericKey<S> = NumericKey<S>,
+    const W extends NumericKey<S> = NumericKey<S>,
+    const On extends TemporalKey<S> | undefined = undefined,
+    const Order extends OrderSpec | undefined = undefined,
+    const By extends keyof S & string = never,
+    const Prefix extends string = "",
+    const VolRows extends number | undefined = undefined,
+  >(
+    opts: PortfolioReturnsOptions<S, Ret, W, On, Order, By, Prefix, VolRows>,
+  ): FrameFn<
+    S,
+    PortfolioReturnsSchema<S, PortfolioReturnsTimeCol<S, On, Order>, By, Prefix, [VolRows] extends [number] ? true : false>
+  >;
+} = /* @__PURE__ */ dualFrame(
   "qf.portfolioReturns",
-  "1 returns weight asset on by orderBy lagWeights costBps baseNav volRows minPeriods ddof annualize prefix",
+  "returns weight asset on by orderBy lagWeights costBps baseNav volRows minPeriods ddof annualize prefix",
   <
     S extends Schema = DynamicSchema,
     const Ret extends NumericKey<S> = NumericKey<S>,
@@ -676,14 +716,17 @@ export const portfolioReturns: <
  * Emits `<prefix>asset_value`, `<prefix>asset_vol`, `<prefix>distance_to_default`, `<prefix>risk_neutral_pd`,
  * and `<prefix>converged` (respecting `nullOnNonConverged`, default `true`).
  */
-export const mertonInvert: <
-  S extends Schema = DynamicSchema,
-  const Prefix extends string = "",
->(
-  opts: MertonInvertOptions<Prefix>,
-) => FrameFn<S, MertonInvertSchema<S, Prefix>> = /* @__PURE__ */ takes(
+export const mertonInvert: {
+  <F extends FrameLike, const Prefix extends string = "">(
+    frame: F,
+    opts: MertonInvertOptions<Prefix>,
+  ): SameFrame<F, MertonInvertSchema<SchemaOfFrame<F>, Prefix>>;
+  <S extends Schema = DynamicSchema, const Prefix extends string = "">(
+    opts: MertonInvertOptions<Prefix>,
+  ): FrameFn<S, MertonInvertSchema<S, Prefix>>;
+} = /* @__PURE__ */ dualFrame(
   "qf.mertonInvert",
-  "1 equityValue equityVol debt rate time drift iterations tolerance minVol maxVol nullOnNonConverged prefix",
+  "equityValue equityVol debt rate time drift iterations tolerance minVol maxVol nullOnNonConverged prefix",
   <
     S extends Schema = DynamicSchema,
     const Prefix extends string = "",

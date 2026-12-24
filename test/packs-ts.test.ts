@@ -14,16 +14,19 @@ import {
   planHash,
   t,
   tableRef,
+  toLocal,
   toSource,
   ts,
   type ColType,
   type Frame,
+  type LocalFrame,
   type TDecimal,
   type TFloat,
   type TInt,
   type TStr,
   type TTime,
 } from "../src/index.ts";
+import { fromRows } from "../src/io.ts";
 import { ohlcv, rollingStats, returns, zscore, vwap, lagFeatures } from "../src/packs/ts.ts";
 import { engine } from "./fixture.ts";
 
@@ -356,5 +359,79 @@ test("§5.6, S1, L7 [fixture]: ts.ohlcv defaults orderBy to on (or [on, tieBreak
     db.exec(`DROP TABLE IF EXISTS ts626_ties`);
   }
 });
+
+test("§5.6, L1, L10 [fixture]: dual-mode ts.* transforms match pipe SQL, preserve Frame/LocalFrame types, and reject invalid arguments (#628, decision 0220)", () => {
+  const f = tableRef("m", "ts628_ticks", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    price: t.Float64,
+    qty: t.UInt32,
+  })
+    .expect(law.unique("sym", "ts"), { check: true })
+    .withRoles({ eventTime: "ts", entityKeys: ["sym"], uniqueOrder: true });
+
+  const loc = toLocal(
+    fromRows(
+      [
+        { sym: "AAPL", ts: "2026-01-01T10:00:00.000Z", price: 100, qty: 10 },
+        { sym: "AAPL", ts: "2026-01-01T10:01:00.000Z", price: 105, qty: 20 },
+        { sym: "AAPL", ts: "2026-01-01T10:02:00.000Z", price: 110, qty: 15 },
+      ],
+      { columns: { sym: t.String, ts: t.DateTime64(3, "UTC"), price: t.Float64, qty: t.UInt32 } },
+    ),
+  ).withRoles({ eventTime: "ts", entityKeys: ["sym"], uniqueOrder: true });
+
+  const ohlcvOpts = { on: "ts", every: "1m", price: "price", size: "qty", by: "sym" } as const;
+  const rollOpts = { value: "price", rows: 2, on: "ts", by: "sym" } as const;
+  const retOpts = { value: "price", on: "ts", by: "sym", kind: "simple" } as const;
+  const zOpts = { value: "price", rows: 2, on: "ts", by: "sym" } as const;
+  const vwapOpts = { price: "price", size: "qty", rows: 2, on: "ts", by: "sym" } as const;
+  const lagOpts = { value: "price", lags: [1, 2], on: "ts", by: "sym" } as const;
+
+  const pairs = [
+    [ohlcv(f, ohlcvOpts), f.pipe(ohlcv(ohlcvOpts))],
+    [ts.ohlcv(f, ohlcvOpts), f.pipe(ts.ohlcv(ohlcvOpts))],
+    [rollingStats(f, rollOpts), f.pipe(rollingStats(rollOpts))],
+    [returns(f, retOpts), f.pipe(returns(retOpts))],
+    [zscore(f, zOpts), f.pipe(zscore(zOpts))],
+    [vwap(f, vwapOpts), f.pipe(vwap(vwapOpts))],
+    [lagFeatures(f, lagOpts), f.pipe(lagFeatures(lagOpts))],
+  ] as const;
+
+  for (const [direct, piped] of pairs) {
+    assert.deepEqual(direct.sql(), piped.sql());
+    assert.equal(planHash(direct.toIR()), planHash(piped.toIR()));
+  }
+
+  // Static & runtime LocalFrame preservation and execution parity
+  const locOhlcv = ohlcv(loc, ohlcvOpts);
+  const locOhlcvPipe = loc.pipe(ohlcv(ohlcvOpts));
+  const locRoll = rollingStats(loc, rollOpts);
+  const locRet = returns(loc, retOpts);
+  const locRetPipe = loc.pipe(returns(retOpts));
+  const locZ = zscore(loc, zOpts);
+  const locVwap = vwap(loc, vwapOpts);
+  const locLag = lagFeatures(loc, lagOpts);
+  assertType<Exact<typeof locOhlcv, typeof locOhlcvPipe>>();
+  assertType<Exact<typeof locRet, typeof locRetPipe>>();
+  assertType<Exact<typeof locOhlcv extends LocalFrame<infer S> ? S : never, typeof locOhlcvPipe extends LocalFrame<infer S> ? S : never>>();
+  assert.deepEqual(locOhlcv.sortBy("ts").collect().toObjects(), locOhlcvPipe.sortBy("ts").collect().toObjects());
+  assert.deepEqual(locRoll.collect().toObjects(), loc.pipe(rollingStats(rollOpts)).collect().toObjects());
+  assert.deepEqual(locRet.collect().toObjects(), locRetPipe.collect().toObjects());
+  assert.deepEqual(locZ.collect().toObjects(), loc.pipe(zscore(zOpts)).collect().toObjects());
+  assert.deepEqual(locVwap.collect().toObjects(), loc.pipe(vwap(vwapOpts)).collect().toObjects());
+  assert.deepEqual(locLag.collect().toObjects(), loc.pipe(lagFeatures(lagOpts)).collect().toObjects());
+
+  // Invalid arguments reject with E-TYPE in direct mode
+  for (const fn of [ohlcv, rollingStats, returns, zscore, vwap, lagFeatures] as const) {
+    assert.equal(code(() => (fn as (...a: unknown[]) => unknown)(f)), "E-TYPE");
+    assert.equal(code(() => (fn as (...a: unknown[]) => unknown)(f, undefined)), "E-TYPE");
+    assert.equal(code(() => (fn as (...a: unknown[]) => unknown)(f, null)), "E-TYPE");
+    assert.equal(code(() => (fn as (...a: unknown[]) => unknown)(42, {})), "E-TYPE");
+    assert.equal(code(() => (fn as (...a: unknown[]) => unknown)(f, { bogus: 1 })), "E-TYPE");
+    assert.equal(code(() => (fn as (...a: unknown[]) => unknown)(f, {}, "extra")), "E-TYPE");
+  }
+});
+
 
 

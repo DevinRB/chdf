@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
-import { canonicalize, ChdfError, connect, loadPlan, planHash, rollup, t, tableRef, toLocal, wireParams, type ColType, type CountCol, type Frame, type Table, type TBool, type TFloat, type TInt, type TStr, type TTime } from "../src/index.ts";
+import { canonicalize, ChdfError, connect, loadPlan, planHash, rollup, t, tableRef, toLocal, wireParams, type ColType, type CountCol, type Frame, type LocalFrame, type Table, type TBool, type TFloat, type TInt, type TStr, type TTime } from "../src/index.ts";
 import { fromRows } from "../src/io.ts";
 import {
   activeMerges,
@@ -1117,6 +1117,128 @@ test("§5.6, L9, L11 [fixture]: (decision 0190, #573) ops uniform on time-column
     assert.throws(call, (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
   }
 });
+
+test("§5.6, L1, L10 [fixture]: dual-mode ops transforms match pipe SQL, preserve Frame/LocalFrame types, and reject invalid arguments (#628, decision 0220)", async () => {
+  const ql = qlogFrame();
+  const prt = partsFrame();
+  const col = colsFrame();
+  const mut = mutsFrame();
+  const mrg = mergesFrame();
+  const rmv = tableRef(DB, "ops628_rmv", {
+    database: t.String,
+    view: t.String,
+    status: t.String,
+    last_refresh_result: t.String,
+    last_success_time: t.Nullable(t.DateTime("UTC")),
+    last_success_duration_ms: t.Nullable(t.UInt64),
+    next_refresh_time: t.Nullable(t.DateTime("UTC")),
+    exception: t.String,
+    retry: t.UInt64,
+    progress: t.Nullable(t.Float64),
+  });
+
+  const pairs = [
+    [queryLogSummary(ql), ql.pipe(queryLogSummary())],
+    [queryLogSummary(ql, { window: "2h", by: "user" }), ql.pipe(queryLogSummary({ window: "2h", by: "user" }))],
+    [slowQueries(ql), ql.pipe(slowQueries())],
+    [slowQueries(ql, { thresholdMs: 500, limit: 5 }), ql.pipe(slowQueries({ thresholdMs: 500, limit: 5 }))],
+    [fullScanQueries(ql), ql.pipe(fullScanQueries())],
+    [fullScanQueries(ql, { minReadRows: 1000 }), ql.pipe(fullScanQueries({ minReadRows: 1000 }))],
+    [partHealth(prt), prt.pipe(partHealth())],
+    [partHealth(prt, { warnParts: 2 }), prt.pipe(partHealth({ warnParts: 2 }))],
+    [columnCompression(col), col.pipe(columnCompression())],
+    [columnCompression(col, { minBytes: 1000 }), col.pipe(columnCompression({ minBytes: 1000 }))],
+    [stuckMutations(mut), mut.pipe(stuckMutations())],
+    [stuckMutations(mut, { onlyFailed: true }), mut.pipe(stuckMutations({ onlyFailed: true }))],
+    [activeMerges(mrg), mrg.pipe(activeMerges())],
+    [activeMerges(mrg, { onlyMutations: true }), mrg.pipe(activeMerges({ onlyMutations: true }))],
+    [refreshableViewHealth(rmv), rmv.pipe(refreshableViewHealth())],
+    [refreshableViewHealth(rmv, { onlyUnhealthy: true }), rmv.pipe(refreshableViewHealth({ onlyUnhealthy: true }))],
+  ] as const;
+
+  for (const [direct, piped] of pairs) {
+    assert.deepEqual(direct.sql({ now: FIXED_NOW }), piped.sql({ now: FIXED_NOW }));
+    assert.equal(planHash(direct.toIR()), planHash(piped.toIR()));
+  }
+
+  // LocalFrame preservation & execution parity across all 8 ops transforms
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const [qlData, prtData, colData, mutData, mrgData] = await Promise.all([
+      conn.attach(ql).collect(),
+      conn.attach(prt).collect(),
+      conn.attach(col).collect(),
+      conn.attach(mut).collect(),
+      conn.attach(mrg).collect(),
+    ]);
+    const locQl = toLocal(qlData, { now: FIXED_NOW });
+    const locPrt = toLocal(prtData, { now: FIXED_NOW });
+    const locCol = toLocal(colData, { now: FIXED_NOW });
+    const locMut = toLocal(mutData, { now: FIXED_NOW });
+    const locMrg = toLocal(mrgData, { now: FIXED_NOW });
+    const locRmv = toLocal(
+      fromRows(
+        [
+          {
+            database: "analytics",
+            view: "v_ok",
+            status: "Scheduled",
+            last_refresh_result: "Finished",
+            last_success_time: "2026-10-15T11:55:00Z",
+            last_success_duration_ms: 120n,
+            next_refresh_time: "2026-10-15T12:05:00Z",
+            exception: "",
+            retry: 0n,
+            progress: 1,
+          },
+        ],
+        {
+          columns: {
+            database: t.String,
+            view: t.String,
+            status: t.String,
+            last_refresh_result: t.String,
+            last_success_time: t.Nullable(t.DateTime("UTC")),
+            last_success_duration_ms: t.Nullable(t.UInt64),
+            next_refresh_time: t.Nullable(t.DateTime("UTC")),
+            exception: t.String,
+            retry: t.UInt64,
+            progress: t.Nullable(t.Float64),
+          },
+        },
+      ),
+      { now: FIXED_NOW },
+    );
+
+    const lQl: LocalFrame<any> = queryLogSummary(locQl, { window: "2h" });
+    const lSlow: LocalFrame<any> = slowQueries(locQl, { window: "2h" });
+    const lScan: LocalFrame<any> = fullScanQueries(locQl, { window: "2h" });
+    const lPrt: LocalFrame<any> = partHealth(locPrt);
+    const lCol: LocalFrame<any> = columnCompression(locCol);
+    const lMut: LocalFrame<any> = stuckMutations(locMut);
+    const lMrg: LocalFrame<any> = activeMerges(locMrg);
+    const lRmv: LocalFrame<any> = refreshableViewHealth(locRmv);
+
+    assert.deepEqual(lQl.collect().toObjects(), locQl.pipe(queryLogSummary({ window: "2h" })).collect().toObjects());
+    assert.deepEqual(lSlow.collect().toObjects(), locQl.pipe(slowQueries({ window: "2h" })).collect().toObjects());
+    assert.deepEqual(lScan.collect().toObjects(), locQl.pipe(fullScanQueries({ window: "2h" })).collect().toObjects());
+    assert.deepEqual(lPrt.collect().toObjects(), locPrt.pipe(partHealth()).collect().toObjects());
+    assert.deepEqual(lCol.collect().toObjects(), locCol.pipe(columnCompression()).collect().toObjects());
+    assert.deepEqual(lMut.collect().toObjects(), locMut.pipe(stuckMutations()).collect().toObjects());
+    assert.deepEqual(lMrg.collect().toObjects(), locMrg.pipe(activeMerges()).collect().toObjects());
+    assert.deepEqual(lRmv.collect().toObjects(), locRmv.pipe(refreshableViewHealth()).collect().toObjects());
+  } finally {
+    await conn.disconnect();
+  }
+
+  // Invalid arguments reject cleanly with E-TYPE
+  for (const fn of [queryLogSummary, slowQueries, fullScanQueries, partHealth, columnCompression, stuckMutations, activeMerges, refreshableViewHealth] as const) {
+    assert.throws(() => (fn as (...args: unknown[]) => unknown)(42, {}), (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE");
+    assert.throws(() => (fn as (...args: unknown[]) => unknown)(ql, { bogus: 1 }), (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE");
+    assert.throws(() => (fn as (...args: unknown[]) => unknown)(ql, {}, "extra"), (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE");
+  }
+});
+
 
 
 

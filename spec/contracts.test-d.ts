@@ -5272,3 +5272,72 @@ export {
   d218DedupOpts1, d218DedupOptsArr, d218DedupOptsVar, d218DedupOptsVarCb,
   d218LocAsof0, d218LocAsofStr, d218LocLatest, d218LocDedup, d218DynChain,
 };
+
+// ---------------------------------------------------------------------------
+// Decision 0220 (#628): Dual-mode ts.* transforms on Frame and LocalFrame
+// ---------------------------------------------------------------------------
+const d220Local = toLocal(null as unknown as Table<{
+  readonly ts: ColType<TTime, false>;
+  readonly dept: ColType<TStr, false>;
+  readonly price: ColType<TFloat, false>;
+  readonly qty: ColType<TInt<64, true>, false>;
+}>);
+
+const d220Ohlcv = ts.ohlcv(d211Tbl, { on: "ts", every: "1h", price: "price", size: "qty", by: "dept" });
+const d220OhlcvPipe = d211Tbl.pipe(ts.ohlcv({ on: "ts", every: "1h", price: "price", size: "qty", by: "dept" }));
+assert<Equal<typeof d220Ohlcv, typeof d220OhlcvPipe>>();
+const d220OhlcvLoc = ts.ohlcv(d220Local, { on: "ts", every: "1h", price: "price", size: "qty", by: "dept" });
+assert<Equal<typeof d220OhlcvLoc, LocalFrame<typeof d220Ohlcv extends Frame<infer S> ? S : never>>>();
+
+const d220Roll = ts.rollingStats(d211Tbl, { value: "price", rows: 5, on: "ts", by: "dept" });
+const d220RollPipe = d211Tbl.pipe(ts.rollingStats({ value: "price", rows: 5, on: "ts", by: "dept" }));
+assert<Equal<typeof d220Roll, typeof d220RollPipe>>();
+const d220RollLoc = ts.rollingStats(d220Local, { value: "price", rows: 5, on: "ts", by: "dept" });
+assert<Equal<typeof d220RollLoc, LocalFrame<typeof d220RollLoc extends LocalFrame<infer S> ? S : never>>>();
+type D220RollLocS = typeof d220RollLoc extends LocalFrame<infer S> ? S : never;
+assert<Equal<D220RollLocS["price_mean"], ColType<TFloat, true>>>();
+
+const d220Ret = ts.returns(d211Tbl, { value: "price", on: "ts", by: "dept", kind: "simple" });
+const d220RetPipe = d211Tbl.pipe(ts.returns({ value: "price", on: "ts", by: "dept", kind: "simple" }));
+assert<Equal<typeof d220Ret, typeof d220RetPipe>>();
+const d220RetLoc = ts.returns(d220Local, { value: "price", on: "ts", by: "dept", kind: "simple" });
+type D220RetLocS = typeof d220RetLoc extends LocalFrame<infer S> ? S : never;
+assert<Equal<D220RetLocS["price_ret"], ColType<TFloat, true>>>();
+
+const d220Z = ts.zscore(d211Tbl, { value: "price", rows: 5, on: "ts", by: "dept" });
+const d220ZPipe = d211Tbl.pipe(ts.zscore({ value: "price", rows: 5, on: "ts", by: "dept" }));
+assert<Equal<typeof d220Z, typeof d220ZPipe>>();
+const d220ZLoc = ts.zscore(d220Local, { value: "price", rows: 5, on: "ts", by: "dept" });
+type D220ZLocS = typeof d220ZLoc extends LocalFrame<infer S> ? S : never;
+assert<Equal<D220ZLocS["price_zscore"], ColType<TFloat, true>>>();
+
+const d220Vwap = ts.vwap(d211Tbl, { price: "price", size: "qty", rows: 5, on: "ts", by: "dept" });
+const d220VwapPipe = d211Tbl.pipe(ts.vwap({ price: "price", size: "qty", rows: 5, on: "ts", by: "dept" }));
+assert<Equal<typeof d220Vwap, typeof d220VwapPipe>>();
+const d220VwapLoc = ts.vwap(d220Local, { price: "price", size: "qty", rows: 5, on: "ts", by: "dept" });
+type D220VwapLocS = typeof d220VwapLoc extends LocalFrame<infer S> ? S : never;
+assert<Equal<D220VwapLocS["vwap"], ColType<TFloat, true>>>();
+
+const d220Lag = ts.lagFeatures(d211Tbl, { value: "price", lags: [1, 2], on: "ts", by: "dept" });
+const d220LagPipe = d211Tbl.pipe(ts.lagFeatures({ value: "price", lags: [1, 2], on: "ts", by: "dept" }));
+assert<Equal<typeof d220Lag, typeof d220LagPipe>>();
+const d220LagLoc = ts.lagFeatures(d220Local, { value: "price", lags: [1, 2], on: "ts", by: "dept" });
+type D220LagLocS = typeof d220LagLoc extends LocalFrame<infer S> ? S : never;
+assert<Equal<D220LagLocS["price_lag1"], ColType<TFloat, true>>>();
+assert<Equal<D220LagLocS["price_lag2"], ColType<TFloat, true>>>();
+
+// @ts-expect-error direct ts.ohlcv rejects unknown price column
+ts.ohlcv(d211Tbl, { on: "ts", every: "1h", price: "missing_col" });
+// @ts-expect-error direct ts.returns rejects missing required options
+ts.returns(d211Tbl);
+// @ts-expect-error direct ts.vwap on LocalFrame rejects unknown size column
+ts.vwap(d220Local, { price: "price", size: "missing_col", rows: 5, on: "ts" });
+
+export {
+  d220Ohlcv, d220OhlcvLoc,
+  d220Roll, d220RollLoc,
+  d220Ret, d220RetLoc,
+  d220Z, d220ZLoc,
+  d220Vwap, d220VwapLoc,
+  d220Lag, d220LagLoc,
+};

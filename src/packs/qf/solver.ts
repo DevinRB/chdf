@@ -7,6 +7,7 @@ import type {
   Schema,
   TBool,
 } from "../../../spec/contracts.ts";
+import type { FrameLike, SameFrame, SchemaOfFrame } from "../_types.ts";
 import type {
   QfNumInput,
   QfFloatExpr,
@@ -17,8 +18,7 @@ import type {
 } from "./types.ts";
 import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
-import { takes } from "../../takes.ts";
-import { requireCol, requireColOrConst, requireFrame } from "../_cols.ts";
+import { dualFrame, requireCol, requireColOrConst, requireFrame } from "../_cols.ts";
 import { asFloatExpr, nonAdditiveRole, withOptionalRoles } from "../_shared.ts";
 import { normCdf, normPdf } from "./bs.ts";
 import { diff } from "./diff.ts";
@@ -33,14 +33,17 @@ import { clampExpr, lit, t, when } from "./helpers.ts";
  * Uses chained `.assign()` stages over an internal column so AST size stays strictly linear O(iterations)
  * (L13). When `df` is omitted, `f(r, x)` is differentiated symbolically with `qf.diff()`.
  */
-export const solveRoot: <
-  S extends Schema = DynamicSchema,
-  const As extends string = "",
->(
-  opts: SolveRootOptions<S, As>,
-) => FrameFn<S, SolveRootSchema<S, As>> = /* @__PURE__ */ takes(
+export const solveRoot: {
+  <F extends FrameLike, const As extends string = "">(
+    frame: F,
+    opts: SolveRootOptions<SchemaOfFrame<F>, As>,
+  ): SameFrame<F, SolveRootSchema<SchemaOfFrame<F>, As>>;
+  <S extends Schema = DynamicSchema, const As extends string = "">(
+    opts: SolveRootOptions<S, As>,
+  ): FrameFn<S, SolveRootSchema<S, As>>;
+} = /* @__PURE__ */ dualFrame(
   "qf.solveRoot",
-  "1 as f df initial target iterations tolerance min max nullOnNonConverged",
+  "as f df initial target iterations tolerance min max nullOnNonConverged",
   <
     S extends Schema = DynamicSchema,
     const As extends string = "",
@@ -140,14 +143,17 @@ export const solveRoot: <
  * precomputing loop-invariant discount and moneyness terms once so SQL stays compact and strictly O(iterations).
  * Returns structured diagnostics (`<as>`, `<as>_residual`, `<as>_converged`; default `as: "iv"`).
  */
-export const impliedVol: <
-  S extends Schema = DynamicSchema,
-  const As extends string = "iv",
->(
-  opts: ImpliedVolOptions<As>,
-) => FrameFn<S, ImpliedVolSchema<S, As>> = /* @__PURE__ */ takes(
+export const impliedVol: {
+  <F extends FrameLike, const As extends string = "iv">(
+    frame: F,
+    opts: ImpliedVolOptions<As>,
+  ): SameFrame<F, ImpliedVolSchema<SchemaOfFrame<F>, As>>;
+  <S extends Schema = DynamicSchema, const As extends string = "iv">(
+    opts: ImpliedVolOptions<As>,
+  ): FrameFn<S, ImpliedVolSchema<S, As>>;
+} = /* @__PURE__ */ dualFrame(
   "qf.impliedVol",
-  "1 price spot strike rate time kind dividend as initial min max iterations tolerance nullOnNonConverged",
+  "price spot strike rate time kind dividend as initial min max iterations tolerance nullOnNonConverged",
   <
     S extends Schema = DynamicSchema,
     const As extends string = "iv",

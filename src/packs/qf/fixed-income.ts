@@ -4,6 +4,7 @@ import type {
   FrameFn,
   Schema,
 } from "../../../spec/contracts.ts";
+import type { FrameLike, SameFrame, SchemaOfFrame } from "../_types.ts";
 import type {
   QfFloatExpr,
   BondYtmSchema,
@@ -19,6 +20,7 @@ import type {
 import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
 import { takes } from "../../takes.ts";
+import { dualFrame } from "../_cols.ts";
 import { asFloatExpr, nonAdditiveRole, withOptionalRoles } from "../_shared.ts";
 import { lit, solveFixedBondYield, t, when } from "./helpers.ts";
 
@@ -152,14 +154,17 @@ export const bondMetrics: (opts: BondPriceOptions) => BondMetrics = /* @__PURE__
  * precomputing loop-invariant bond parameters once and evaluating `d = (1 + y/m)^(-N)` once per iteration.
  * Emits `<as>`, `<as>_residual`, and `<as>_converged` (default `as: "ytm"`, `iterations: 8`, bracket `[-0.99, 5.0]`, `nullOnNonConverged: true`).
  */
-export const bondYtm: <
-  S extends Schema = DynamicSchema,
-  const As extends string = "ytm",
->(
-  opts: BondYtmOptions<As>,
-) => FrameFn<S, BondYtmSchema<S, As>> = /* @__PURE__ */ takes(
+export const bondYtm: {
+  <F extends FrameLike, const As extends string = "ytm">(
+    frame: F,
+    opts: BondYtmOptions<As>,
+  ): SameFrame<F, BondYtmSchema<SchemaOfFrame<F>, As>>;
+  <S extends Schema = DynamicSchema, const As extends string = "ytm">(
+    opts: BondYtmOptions<As>,
+  ): FrameFn<S, BondYtmSchema<S, As>>;
+} = /* @__PURE__ */ dualFrame(
   "qf.bondYtm",
-  "1 price couponRate maturity face frequency as initial min max iterations tolerance nullOnNonConverged",
+  "price couponRate maturity face frequency as initial min max iterations tolerance nullOnNonConverged",
   <
     S extends Schema = DynamicSchema,
     const As extends string = "ytm",

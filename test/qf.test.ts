@@ -5,7 +5,8 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
-import { ChdfError, canonicalize, connect, fn, law, lit, loadPlan, planHash, rollup, t, tableRef, toLocal, ts, type Table } from "../src/index.ts";
+import { ChdfError, canonicalize, connect, fn, law, lit, loadPlan, planHash, rollup, t, tableRef, toLocal, ts, type LocalFrame, type Table } from "../src/index.ts";
+import { fromRows } from "../src/io.ts";
 import {
   bondMetrics,
   bondPrice,
@@ -3955,6 +3956,162 @@ test("§5.6, L9, L11, L12 [fixture]: (decision 0190, #573) qf curried stressGrid
     db.exec(`DROP TABLE IF EXISTS ${DB}.qf573_bars`);
   }
 });
+
+test("§5.6, L1, L10 [fixture]: dual-mode qf transforms match pipe SQL, preserve Frame/LocalFrame types, and reject invalid arguments (#628, decision 0220)", () => {
+  const f = tableRef(DB, "qf628_all", {
+    sym: t.String,
+    sector: t.String,
+    dt: t.Date,
+    price: t.Float64,
+    high: t.Float64,
+    low: t.Float64,
+    ret: t.Float64,
+    bench_ret: t.Float64,
+    w: t.Float64,
+    bw: t.Float64,
+    spot: t.Float64,
+    strike: t.Float64,
+    rate: t.Float64,
+    vol: t.Float64,
+    time: t.Float64,
+    opt_px: t.Float64,
+    bond_px: t.Float64,
+    coupon: t.Float64,
+    mat: t.Float64,
+    zero_r: t.Float64,
+    eq_val: t.Float64,
+    eq_vol: t.Float64,
+    debt: t.Float64,
+  }).withRoles({ eventTime: "dt", entityKeys: ["sym"], uniqueOrder: true });
+
+  const bsOpts = { spot: "spot", strike: "strike", rate: "rate", vol: "vol", time: "time", kind: "call" } as const;
+  const srOpts = { as: "root_x", f: (_r: any, x: any) => x.mul(x).sub(lit(4, t.Float64)), initial: 1.5, iterations: 4 } as const;
+  const ivOpts = { price: "opt_px", spot: "spot", strike: "strike", rate: "rate", time: "time", kind: "call", iterations: 4 } as const;
+  const ddOpts = { value: "price", on: "dt", by: "sym" } as const;
+  const rvOpts = { price: "price", on: "dt", by: "sym", rows: 3, minPeriods: 2 } as const;
+  const vrOpts = { price: "price", on: "dt", by: "sym", rows: 3, minPeriods: 2 } as const;
+  const pvOpts = { high: "high", low: "low", on: "dt", by: "sym", rows: 3, minPeriods: 2 } as const;
+  const ytmOpts = { price: "bond_px", couponRate: "coupon", maturity: "mat", iterations: 4 } as const;
+  const zsOpts = { price: "bond_px", couponRate: "coupon", maturity: "mat", zeroRate: "zero_r", iterations: 4 } as const;
+  const vtOpts = { returns: "ret", on: "dt", by: "sym", rows: 3, minPeriods: 2, targetVol: 0.12 } as const;
+  const rbOpts = { assetReturn: "ret", factorReturn: "bench_ret", on: "dt", by: "sym", rows: 3, minPeriods: 2 } as const;
+  const rshOpts = { returns: "ret", on: "dt", by: "sym", rows: 3, minPeriods: 2 } as const;
+  const rsoOpts = { returns: "ret", on: "dt", by: "sym", rows: 3, minPeriods: 2 } as const;
+  const peOpts = { weight: "w", by: "dt" } as const;
+  const brOpts = { sector: "sector", portfolioWeight: "w", benchmarkWeight: "bw", portfolioReturn: "ret", benchmarkReturn: "bench_ret", by: "dt" } as const;
+  const prOpts = { returns: "ret", on: "dt", by: "sym", period: "month" } as const;
+  const cvOpts = { returns: "ret", confidence: 0.95, by: "sym" } as const;
+  const mddOpts = { value: "price", on: "dt", by: "sym" } as const;
+  const portOpts = { returns: "ret", weight: "w", asset: "sym", on: "dt" } as const;
+  const mertOpts = { equityValue: "eq_val", equityVol: "eq_vol", debt: "debt", rate: "rate", time: "time", iterations: 3 } as const;
+
+  const pairs = [
+    [withBsGreeks(f, bsOpts), f.pipe(withBsGreeks(bsOpts))],
+    [solveRoot(f, srOpts), f.pipe(solveRoot(srOpts))],
+    [impliedVol(f, ivOpts), f.pipe(impliedVol(ivOpts))],
+    [drawdown(f, ddOpts), f.pipe(drawdown(ddOpts))],
+    [realizedVol(f, rvOpts), f.pipe(realizedVol(rvOpts))],
+    [volRegime(f, vrOpts), f.pipe(volRegime(vrOpts))],
+    [parkinsonVol(f, pvOpts), f.pipe(parkinsonVol(pvOpts))],
+    [bondYtm(f, ytmOpts), f.pipe(bondYtm(ytmOpts))],
+    [zSpread(f, zsOpts), f.pipe(zSpread(zsOpts))],
+    [volTargetWeights(f, vtOpts), f.pipe(volTargetWeights(vtOpts))],
+    [rollingBeta(f, rbOpts), f.pipe(rollingBeta(rbOpts))],
+    [rollingSharpe(f, rshOpts), f.pipe(rollingSharpe(rshOpts))],
+    [rollingSortino(f, rsoOpts), f.pipe(rollingSortino(rsoOpts))],
+    [portfolioExposure(f, peOpts), f.pipe(portfolioExposure(peOpts))],
+    [brinsonAttribution(f, brOpts), f.pipe(brinsonAttribution(brOpts))],
+    [periodReturns(f, prOpts), f.pipe(periodReturns(prOpts))],
+    [cvar(f, cvOpts), f.pipe(cvar(cvOpts))],
+    [maxDrawdownDuration(f, mddOpts), f.pipe(maxDrawdownDuration(mddOpts))],
+    [portfolioReturns(f, portOpts), f.pipe(portfolioReturns(portOpts))],
+    [mertonInvert(f, mertOpts), f.pipe(mertonInvert(mertOpts))],
+  ] as const;
+
+  for (const [direct, piped] of pairs) {
+    assert.deepEqual(direct.sql(), piped.sql());
+    assert.equal(planHash(direct.toIR()), planHash(piped.toIR()));
+  }
+
+  // LocalFrame preservation & execution parity across qf single-frame transforms
+  const loc = toLocal(
+    fromRows(
+      [
+        { sym: "A", sector: "Tech", dt: "2026-01-01", price: 100, high: 102, low: 98, ret: 0.01, bench_ret: 0.008, w: 0.6, bw: 0.5, spot: 100, strike: 100, rate: 0.05, vol: 0.2, time: 1.0, opt_px: 10.45, bond_px: 98, coupon: 0.05, mat: 2, zero_r: 0.04, eq_val: 50, eq_vol: 0.3, debt: 40 },
+        { sym: "A", sector: "Tech", dt: "2026-01-02", price: 104, high: 106, low: 101, ret: 0.04, bench_ret: 0.02, w: 0.6, bw: 0.5, spot: 104, strike: 100, rate: 0.05, vol: 0.2, time: 1.0, opt_px: 13.0, bond_px: 99, coupon: 0.05, mat: 2, zero_r: 0.04, eq_val: 52, eq_vol: 0.3, debt: 40 },
+        { sym: "A", sector: "Tech", dt: "2026-01-03", price: 102, high: 105, low: 100, ret: -0.02, bench_ret: -0.01, w: 0.6, bw: 0.5, spot: 102, strike: 100, rate: 0.05, vol: 0.2, time: 1.0, opt_px: 11.7, bond_px: 97, coupon: 0.05, mat: 2, zero_r: 0.04, eq_val: 51, eq_vol: 0.3, debt: 40 },
+      ],
+      {
+        columns: {
+          sym: t.String,
+          sector: t.String,
+          dt: t.Date,
+          price: t.Float64,
+          high: t.Float64,
+          low: t.Float64,
+          ret: t.Float64,
+          bench_ret: t.Float64,
+          w: t.Float64,
+          bw: t.Float64,
+          spot: t.Float64,
+          strike: t.Float64,
+          rate: t.Float64,
+          vol: t.Float64,
+          time: t.Float64,
+          opt_px: t.Float64,
+          bond_px: t.Float64,
+          coupon: t.Float64,
+          mat: t.Float64,
+          zero_r: t.Float64,
+          eq_val: t.Float64,
+          eq_vol: t.Float64,
+          debt: t.Float64,
+        },
+      },
+    ),
+  ).withRoles({ eventTime: "dt", entityKeys: ["sym"], uniqueOrder: true });
+
+  const locPairs: readonly (readonly [LocalFrame<any>, LocalFrame<any>])[] = [
+    [withBsGreeks(loc, bsOpts), loc.pipe(withBsGreeks(bsOpts))],
+    [solveRoot(loc, srOpts), loc.pipe(solveRoot(srOpts))],
+    [impliedVol(loc, ivOpts), loc.pipe(impliedVol(ivOpts))],
+    [drawdown(loc, ddOpts), loc.pipe(drawdown(ddOpts))],
+    [realizedVol(loc, rvOpts), loc.pipe(realizedVol(rvOpts))],
+    [volRegime(loc, vrOpts), loc.pipe(volRegime(vrOpts))],
+    [parkinsonVol(loc, pvOpts), loc.pipe(parkinsonVol(pvOpts))],
+    [bondYtm(loc, ytmOpts), loc.pipe(bondYtm(ytmOpts))],
+    [zSpread(loc, zsOpts), loc.pipe(zSpread(zsOpts))],
+    [volTargetWeights(loc, vtOpts), loc.pipe(volTargetWeights(vtOpts))],
+    [rollingBeta(loc, rbOpts), loc.pipe(rollingBeta(rbOpts))],
+    [rollingSharpe(loc, rshOpts), loc.pipe(rollingSharpe(rshOpts))],
+    [rollingSortino(loc, rsoOpts), loc.pipe(rollingSortino(rsoOpts))],
+    [portfolioExposure(loc, peOpts), loc.pipe(portfolioExposure(peOpts))],
+    [brinsonAttribution(loc, brOpts), loc.pipe(brinsonAttribution(brOpts))],
+    [periodReturns(loc, prOpts), loc.pipe(periodReturns(prOpts))],
+    [cvar(loc, cvOpts), loc.pipe(cvar(cvOpts))],
+    [maxDrawdownDuration(loc, mddOpts), loc.pipe(maxDrawdownDuration(mddOpts))],
+    [portfolioReturns(loc, portOpts), loc.pipe(portfolioReturns(portOpts))],
+    [mertonInvert(loc, mertOpts), loc.pipe(mertonInvert(mertOpts))],
+  ];
+
+  for (const [lDirect, lPiped] of locPairs) {
+    assert.deepEqual(lDirect.collect().toObjects(), lPiped.collect().toObjects());
+  }
+
+  // Invalid arguments reject cleanly with E-TYPE across all 20 transforms
+  for (const fnItem of [
+    withBsGreeks, solveRoot, impliedVol, drawdown, realizedVol, volRegime, parkinsonVol,
+    bondYtm, zSpread, volTargetWeights, rollingBeta, rollingSharpe, rollingSortino,
+    portfolioExposure, brinsonAttribution, periodReturns, cvar, maxDrawdownDuration,
+    portfolioReturns, mertonInvert,
+  ] as const) {
+    assert.throws(() => (fnItem as (...a: unknown[]) => unknown)(f), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+    assert.throws(() => (fnItem as (...a: unknown[]) => unknown)(42, {}), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+    assert.throws(() => (fnItem as (...a: unknown[]) => unknown)(f, { bogus: 1 }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+    assert.throws(() => (fnItem as (...a: unknown[]) => unknown)(f, {}, "extra"), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  }
+});
+
 
 
 

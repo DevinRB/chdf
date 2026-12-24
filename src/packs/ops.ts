@@ -41,10 +41,9 @@ import type {
 import { ident } from "../classify.ts";
 import { fail } from "../errors.ts";
 import { ago as agoImpl, ascSpec, count as countImpl, descSpec, literal, now as nowImpl, relativeDate, when as whenImpl, zoneOf } from "../expr.ts";
-import { takes } from "../takes.ts";
 import { t as tImpl, type RType } from "../types.ts";
 import { fixedDuration } from "../value.ts";
-import { requireCol, requireFrame } from "./_cols.ts";
+import { dualFrame, requireCol, requireFrame } from "./_cols.ts";
 import {
   DAY_NS,
   additiveRole,
@@ -66,7 +65,14 @@ import {
   sortBySpecs,
   withOptionalRoles,
 } from "./_shared.ts";
-import type { KeysOf, PackAggSchema, QuantileCols } from "./_types.ts";
+import type {
+  FrameLike,
+  KeysOf,
+  PackAggSchema,
+  QuantileCols,
+  SameFrame,
+  SchemaOfFrame,
+} from "./_types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
 const count = countImpl as unknown as typeof C.count;
@@ -737,17 +743,29 @@ function chdfCommentPred(col: { cast(ty: unknown): Expr<C.TStr, boolean> }): Exp
  * `total_read_rows`, `total_read_bytes`, `peak_memory_bytes`, `avg_read_rows`, `error_count`, and `error_rate`,
  * sorted descending by `sortBy`.
  */
-export const queryLogSummary: <
-  S extends Schema = DynamicSchema,
-  const By extends "hash" | "chdf" | "user" | string | readonly string[] = "hash",
-  const Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
-  const Hash extends string = "normalized_query_hash",
-  const User extends string | undefined = undefined,
->(
-  opts?: QueryLogSummaryOptions<By, Quantiles, Hash, User>,
-) => FrameFn<S, QueryLogSummarySchema<S, By, Quantiles, Hash, User>> = /* @__PURE__ */ takes(
+export const queryLogSummary: {
+  <
+    F extends FrameLike,
+    const By extends "hash" | "chdf" | "user" | string | readonly string[] = "hash",
+    const Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
+    const Hash extends string = "normalized_query_hash",
+    const User extends string | undefined = undefined,
+  >(
+    frame: F,
+    opts?: QueryLogSummaryOptions<By, Quantiles, Hash, User>,
+  ): SameFrame<F, QueryLogSummarySchema<SchemaOfFrame<F>, By, Quantiles, Hash, User>>;
+  <
+    S extends Schema = DynamicSchema,
+    const By extends "hash" | "chdf" | "user" | string | readonly string[] = "hash",
+    const Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
+    const Hash extends string = "normalized_query_hash",
+    const User extends string | undefined = undefined,
+  >(
+    opts?: QueryLogSummaryOptions<By, Quantiles, Hash, User>,
+  ): FrameFn<S, QueryLogSummarySchema<S, By, Quantiles, Hash, User>>;
+} = /* @__PURE__ */ dualFrame(
   "ops.queryLogSummary",
-  "1 window chdfOnly by sortBy limit includeErrors initialOnly initialQuery eventDate quantiles approx type time on hash durationMs readRows readBytes memoryUsage user logComment exceptionCode",
+  "window chdfOnly by sortBy limit includeErrors initialOnly initialQuery eventDate quantiles approx type time on hash durationMs readRows readBytes memoryUsage user logComment exceptionCode",
   <
     S extends Schema = DynamicSchema,
     const By extends "hash" | "chdf" | "user" | string | readonly string[] = "hash",
@@ -930,22 +948,39 @@ export const queryLogSummary: <
  * Filter `system.query_log` for queries exceeding `thresholdMs` (default `1000`), `minReadRows`, or
  * `minMemoryBytes`, returning a clean diagnostic projection sorted slowest-first.
  */
-export const slowQueries: <
-  S extends Schema = DynamicSchema,
-  const Time extends string | undefined = undefined,
-  const QueryId extends string = "query_id",
-  const User extends string | undefined = undefined,
-  const DurationMs extends string = "query_duration_ms",
-  const ReadRows extends string = "read_rows",
-  const ReadBytes extends string = "read_bytes",
-  const MemoryUsage extends string = "memory_usage",
-  const LogComment extends string = "log_comment",
-  const Query extends string = "query",
->(
-  opts?: SlowQueriesOptions<Time, QueryId, User, DurationMs, ReadRows, ReadBytes, MemoryUsage, LogComment, Query>,
-) => FrameFn<S, SlowQueriesSchema<S, Time, QueryId, User, DurationMs, ReadRows, ReadBytes, MemoryUsage, LogComment, Query>> = /* @__PURE__ */ takes(
+export const slowQueries: {
+  <
+    F extends FrameLike,
+    const Time extends string | undefined = undefined,
+    const QueryId extends string = "query_id",
+    const User extends string | undefined = undefined,
+    const DurationMs extends string = "query_duration_ms",
+    const ReadRows extends string = "read_rows",
+    const ReadBytes extends string = "read_bytes",
+    const MemoryUsage extends string = "memory_usage",
+    const LogComment extends string = "log_comment",
+    const Query extends string = "query",
+  >(
+    frame: F,
+    opts?: SlowQueriesOptions<Time, QueryId, User, DurationMs, ReadRows, ReadBytes, MemoryUsage, LogComment, Query>,
+  ): SameFrame<F, SlowQueriesSchema<SchemaOfFrame<F>, Time, QueryId, User, DurationMs, ReadRows, ReadBytes, MemoryUsage, LogComment, Query>>;
+  <
+    S extends Schema = DynamicSchema,
+    const Time extends string | undefined = undefined,
+    const QueryId extends string = "query_id",
+    const User extends string | undefined = undefined,
+    const DurationMs extends string = "query_duration_ms",
+    const ReadRows extends string = "read_rows",
+    const ReadBytes extends string = "read_bytes",
+    const MemoryUsage extends string = "memory_usage",
+    const LogComment extends string = "log_comment",
+    const Query extends string = "query",
+  >(
+    opts?: SlowQueriesOptions<Time, QueryId, User, DurationMs, ReadRows, ReadBytes, MemoryUsage, LogComment, Query>,
+  ): FrameFn<S, SlowQueriesSchema<S, Time, QueryId, User, DurationMs, ReadRows, ReadBytes, MemoryUsage, LogComment, Query>>;
+} = /* @__PURE__ */ dualFrame(
   "ops.slowQueries",
-  "1 thresholdMs minReadRows minMemoryBytes window chdfOnly includeErrors initialOnly initialQuery eventDate limit type time on queryId user durationMs readRows readBytes memoryUsage logComment query",
+  "thresholdMs minReadRows minMemoryBytes window chdfOnly includeErrors initialOnly initialQuery eventDate limit type time on queryId user durationMs readRows readBytes memoryUsage logComment query",
   <
     S extends Schema = DynamicSchema,
     const Time extends string | undefined = undefined,
@@ -1052,22 +1087,39 @@ export const slowQueries: <
  * read-to-result efficiency (`result_rows / read_rows <= maxSelectivity`, default `0.01`).
  * Emits zero-guarded `selectivity` and `scan_ratio` tagged `nonAdditive`, sorted by `read_rows` descending.
  */
-export const fullScanQueries: <
-  S extends Schema = DynamicSchema,
-  const Time extends string | undefined = undefined,
-  const QueryId extends string = "query_id",
-  const User extends string | undefined = undefined,
-  const DurationMs extends string = "query_duration_ms",
-  const ReadRows extends string = "read_rows",
-  const ResultRows extends string = "result_rows",
-  const ReadBytes extends string = "read_bytes",
-  const LogComment extends string = "log_comment",
-  const Query extends string = "query",
->(
-  opts?: FullScanQueriesOptions<Time, QueryId, User, DurationMs, ReadRows, ResultRows, ReadBytes, LogComment, Query>,
-) => FrameFn<S, FullScanQueriesSchema<S, Time, QueryId, User, DurationMs, ReadRows, ResultRows, ReadBytes, LogComment, Query>> = /* @__PURE__ */ takes(
+export const fullScanQueries: {
+  <
+    F extends FrameLike,
+    const Time extends string | undefined = undefined,
+    const QueryId extends string = "query_id",
+    const User extends string | undefined = undefined,
+    const DurationMs extends string = "query_duration_ms",
+    const ReadRows extends string = "read_rows",
+    const ResultRows extends string = "result_rows",
+    const ReadBytes extends string = "read_bytes",
+    const LogComment extends string = "log_comment",
+    const Query extends string = "query",
+  >(
+    frame: F,
+    opts?: FullScanQueriesOptions<Time, QueryId, User, DurationMs, ReadRows, ResultRows, ReadBytes, LogComment, Query>,
+  ): SameFrame<F, FullScanQueriesSchema<SchemaOfFrame<F>, Time, QueryId, User, DurationMs, ReadRows, ResultRows, ReadBytes, LogComment, Query>>;
+  <
+    S extends Schema = DynamicSchema,
+    const Time extends string | undefined = undefined,
+    const QueryId extends string = "query_id",
+    const User extends string | undefined = undefined,
+    const DurationMs extends string = "query_duration_ms",
+    const ReadRows extends string = "read_rows",
+    const ResultRows extends string = "result_rows",
+    const ReadBytes extends string = "read_bytes",
+    const LogComment extends string = "log_comment",
+    const Query extends string = "query",
+  >(
+    opts?: FullScanQueriesOptions<Time, QueryId, User, DurationMs, ReadRows, ResultRows, ReadBytes, LogComment, Query>,
+  ): FrameFn<S, FullScanQueriesSchema<S, Time, QueryId, User, DurationMs, ReadRows, ResultRows, ReadBytes, LogComment, Query>>;
+} = /* @__PURE__ */ dualFrame(
   "ops.fullScanQueries",
-  "1 minReadRows maxSelectivity window chdfOnly includeErrors initialOnly initialQuery eventDate limit type time on queryId user durationMs readRows readBytes resultRows logComment query",
+  "minReadRows maxSelectivity window chdfOnly includeErrors initialOnly initialQuery eventDate limit type time on queryId user durationMs readRows readBytes resultRows logComment query",
   <
     S extends Schema = DynamicSchema,
     const Time extends string | undefined = undefined,
@@ -1185,15 +1237,25 @@ export const fullScanQueries: <
  * `wide_parts`, `avg_rows_per_part`, and `part_explosion_warning` (`active_parts >= warnParts`, default `300`),
  * sorted by `active_parts` descending.
  */
-export const partHealth: <
-  S extends Schema = DynamicSchema,
-  const Db extends string = "database",
-  const Tbl extends string = "table",
->(
-  opts?: PartHealthOptions<Db, Tbl>,
-) => FrameFn<S, PartHealthSchema<S, Db, Tbl>> = /* @__PURE__ */ takes(
+export const partHealth: {
+  <
+    F extends FrameLike,
+    const Db extends string = "database",
+    const Tbl extends string = "table",
+  >(
+    frame: F,
+    opts?: PartHealthOptions<Db, Tbl>,
+  ): SameFrame<F, PartHealthSchema<SchemaOfFrame<F>, Db, Tbl>>;
+  <
+    S extends Schema = DynamicSchema,
+    const Db extends string = "database",
+    const Tbl extends string = "table",
+  >(
+    opts?: PartHealthOptions<Db, Tbl>,
+  ): FrameFn<S, PartHealthSchema<S, Db, Tbl>>;
+} = /* @__PURE__ */ dualFrame(
   "ops.partHealth",
-  "1 database warnParts onlyWarnings limit databaseCol tableCol activeCol rowsCol bytesOnDiskCol uncompressedBytesCol partTypeCol",
+  "database warnParts onlyWarnings limit databaseCol tableCol activeCol rowsCol bytesOnDiskCol uncompressedBytesCol partTypeCol",
   <
     S extends Schema = DynamicSchema,
     const Db extends string = "database",
@@ -1291,17 +1353,29 @@ export const partHealth: <
  * and `pct_of_table_bytes` via `.over({ by: ["database", "table"] })` (`nonAdditive`), sorted by
  * `data_compressed_bytes` descending.
  */
-export const columnCompression: <
-  S extends Schema = DynamicSchema,
-  const Db extends string = "database",
-  const Tbl extends string = "table",
-  const Name extends string | undefined = undefined,
-  const Type extends string = "type",
->(
-  opts?: ColumnCompressionOptions<Db, Tbl, Name, Type>,
-) => FrameFn<S, ColumnCompressionSchema<S, Db, Tbl, Name, Type>> = /* @__PURE__ */ takes(
+export const columnCompression: {
+  <
+    F extends FrameLike,
+    const Db extends string = "database",
+    const Tbl extends string = "table",
+    const Name extends string | undefined = undefined,
+    const Type extends string = "type",
+  >(
+    frame: F,
+    opts?: ColumnCompressionOptions<Db, Tbl, Name, Type>,
+  ): SameFrame<F, ColumnCompressionSchema<SchemaOfFrame<F>, Db, Tbl, Name, Type>>;
+  <
+    S extends Schema = DynamicSchema,
+    const Db extends string = "database",
+    const Tbl extends string = "table",
+    const Name extends string | undefined = undefined,
+    const Type extends string = "type",
+  >(
+    opts?: ColumnCompressionOptions<Db, Tbl, Name, Type>,
+  ): FrameFn<S, ColumnCompressionSchema<S, Db, Tbl, Name, Type>>;
+} = /* @__PURE__ */ dualFrame(
   "ops.columnCompression",
-  "1 database table minBytes limit databaseCol tableCol nameCol typeCol compressedBytesCol uncompressedBytesCol",
+  "database table minBytes limit databaseCol tableCol nameCol typeCol compressedBytesCol uncompressedBytesCol",
   <
     S extends Schema = DynamicSchema,
     const Db extends string = "database",
@@ -1405,20 +1479,35 @@ export const columnCompression: <
  * Filter `system.mutations` (`is_done = 0`) for active, failing, or long-running mutations, computing
  * `age_seconds` via `now().dt.diff(create_time, "s")`, sorted by `parts_to_do` descending.
  */
-export const stuckMutations: <
-  S extends Schema = DynamicSchema,
-  const Db extends string = "database",
-  const Tbl extends string = "table",
-  const MutId extends string = "mutation_id",
-  const CreateTime extends string | undefined = undefined,
-  const PartsToDo extends string = "parts_to_do",
-  const FailReason extends string = "latest_fail_reason",
-  const Cmd extends string = "command",
->(
-  opts?: StuckMutationsOptions<Db, Tbl, MutId, CreateTime, PartsToDo, FailReason, Cmd>,
-) => FrameFn<S, StuckMutationsSchema<S, Db, Tbl, MutId, CreateTime, PartsToDo, FailReason, Cmd>> = /* @__PURE__ */ takes(
+export const stuckMutations: {
+  <
+    F extends FrameLike,
+    const Db extends string = "database",
+    const Tbl extends string = "table",
+    const MutId extends string = "mutation_id",
+    const CreateTime extends string | undefined = undefined,
+    const PartsToDo extends string = "parts_to_do",
+    const FailReason extends string = "latest_fail_reason",
+    const Cmd extends string = "command",
+  >(
+    frame: F,
+    opts?: StuckMutationsOptions<Db, Tbl, MutId, CreateTime, PartsToDo, FailReason, Cmd>,
+  ): SameFrame<F, StuckMutationsSchema<SchemaOfFrame<F>, Db, Tbl, MutId, CreateTime, PartsToDo, FailReason, Cmd>>;
+  <
+    S extends Schema = DynamicSchema,
+    const Db extends string = "database",
+    const Tbl extends string = "table",
+    const MutId extends string = "mutation_id",
+    const CreateTime extends string | undefined = undefined,
+    const PartsToDo extends string = "parts_to_do",
+    const FailReason extends string = "latest_fail_reason",
+    const Cmd extends string = "command",
+  >(
+    opts?: StuckMutationsOptions<Db, Tbl, MutId, CreateTime, PartsToDo, FailReason, Cmd>,
+  ): FrameFn<S, StuckMutationsSchema<S, Db, Tbl, MutId, CreateTime, PartsToDo, FailReason, Cmd>>;
+} = /* @__PURE__ */ dualFrame(
   "ops.stuckMutations",
-  "1 database onlyFailed minAgeSeconds limit databaseCol tableCol mutationIdCol commandCol createTimeCol on partsToDoCol isDoneCol latestFailReasonCol",
+  "database onlyFailed minAgeSeconds limit databaseCol tableCol mutationIdCol commandCol createTimeCol on partsToDoCol isDoneCol latestFailReasonCol",
   <
     S extends Schema = DynamicSchema,
     const Db extends string = "database",
@@ -1502,21 +1591,37 @@ export const stuckMutations: <
  * Inspect `system.merges` (`database`, `table`, `elapsed`, `progress`, `num_parts`,
  * `total_size_bytes_compressed`, `memory_usage`, `is_mutation`), sorted by `elapsed` descending.
  */
-export const activeMerges: <
-  S extends Schema = DynamicSchema,
-  const Db extends string = "database",
-  const Tbl extends string = "table",
-  const Elapsed extends string = "elapsed",
-  const Progress extends string = "progress",
-  const NumParts extends string = "num_parts",
-  const CompBytes extends string = "total_size_bytes_compressed",
-  const Mem extends string = "memory_usage",
-  const IsMut extends string = "is_mutation",
->(
-  opts?: ActiveMergesOptions<Db, Tbl, Elapsed, Progress, NumParts, CompBytes, Mem, IsMut>,
-) => FrameFn<S, ActiveMergesSchema<S, Db, Tbl, Elapsed, Progress, NumParts, CompBytes, Mem, IsMut>> = /* @__PURE__ */ takes(
+export const activeMerges: {
+  <
+    F extends FrameLike,
+    const Db extends string = "database",
+    const Tbl extends string = "table",
+    const Elapsed extends string = "elapsed",
+    const Progress extends string = "progress",
+    const NumParts extends string = "num_parts",
+    const CompBytes extends string = "total_size_bytes_compressed",
+    const Mem extends string = "memory_usage",
+    const IsMut extends string = "is_mutation",
+  >(
+    frame: F,
+    opts?: ActiveMergesOptions<Db, Tbl, Elapsed, Progress, NumParts, CompBytes, Mem, IsMut>,
+  ): SameFrame<F, ActiveMergesSchema<SchemaOfFrame<F>, Db, Tbl, Elapsed, Progress, NumParts, CompBytes, Mem, IsMut>>;
+  <
+    S extends Schema = DynamicSchema,
+    const Db extends string = "database",
+    const Tbl extends string = "table",
+    const Elapsed extends string = "elapsed",
+    const Progress extends string = "progress",
+    const NumParts extends string = "num_parts",
+    const CompBytes extends string = "total_size_bytes_compressed",
+    const Mem extends string = "memory_usage",
+    const IsMut extends string = "is_mutation",
+  >(
+    opts?: ActiveMergesOptions<Db, Tbl, Elapsed, Progress, NumParts, CompBytes, Mem, IsMut>,
+  ): FrameFn<S, ActiveMergesSchema<S, Db, Tbl, Elapsed, Progress, NumParts, CompBytes, Mem, IsMut>>;
+} = /* @__PURE__ */ dualFrame(
   "ops.activeMerges",
-  "1 database table onlyMutations minElapsed limit databaseCol tableCol elapsedCol progressCol numPartsCol totalSizeBytesCol memoryUsageCol isMutationCol",
+  "database table onlyMutations minElapsed limit databaseCol tableCol elapsedCol progressCol numPartsCol totalSizeBytesCol memoryUsageCol isMutationCol",
   <
     S extends Schema = DynamicSchema,
     const Db extends string = "database",
@@ -1603,33 +1708,47 @@ export const activeMerges: <
  * `last_success_age_s`, `last_success_duration_ms`, `retry`, `progress`, `is_overdue`, `is_unhealthy`),
  * complementing catalog RMV metadata (`#514`). Tags derived timing/progress fields `nonAdditive`.
  */
-export const refreshableViewHealth: <
-  S extends Schema = DynamicSchema,
-  const Db extends string = "database",
-  const View extends string = "view",
-  const Status extends string = "status",
-  const LastSuccessTime extends string = "last_success_time",
-  const NextRefreshTime extends string = "next_refresh_time",
-  const Exc extends string = "exception",
-  const Progress extends string = "progress",
->(
-  opts?: RefreshableViewHealthOptions<Db, View, Status, LastSuccessTime, NextRefreshTime, Exc, Progress>,
-) => FrameFn<S, RefreshableViewHealthSchema<S, Db, View, Status, LastSuccessTime, NextRefreshTime, Exc, Progress>> =
-  /* @__PURE__ */ takes(
-    "ops.refreshableViewHealth",
-    "1 database view onlyUnhealthy onlyFailed overdueGraceSeconds maxAgeSeconds limit databaseCol viewCol statusCol lastRefreshResultCol lastSuccessTimeCol lastSuccessDurationMsCol nextRefreshTimeCol exceptionCol retryCol progressCol",
-    <
-      S extends Schema = DynamicSchema,
-      const Db extends string = "database",
-      const View extends string = "view",
-      const Status extends string = "status",
-      const LastSuccessTime extends string = "last_success_time",
-      const NextRefreshTime extends string = "next_refresh_time",
-      const Exc extends string = "exception",
-      const Progress extends string = "progress",
-    >(
-      opts: RefreshableViewHealthOptions<Db, View, Status, LastSuccessTime, NextRefreshTime, Exc, Progress> = {},
-    ): FrameFn<S, RefreshableViewHealthSchema<S, Db, View, Status, LastSuccessTime, NextRefreshTime, Exc, Progress>> => {
+export const refreshableViewHealth: {
+  <
+    F extends FrameLike,
+    const Db extends string = "database",
+    const View extends string = "view",
+    const Status extends string = "status",
+    const LastSuccessTime extends string = "last_success_time",
+    const NextRefreshTime extends string = "next_refresh_time",
+    const Exc extends string = "exception",
+    const Progress extends string = "progress",
+  >(
+    frame: F,
+    opts?: RefreshableViewHealthOptions<Db, View, Status, LastSuccessTime, NextRefreshTime, Exc, Progress>,
+  ): SameFrame<F, RefreshableViewHealthSchema<SchemaOfFrame<F>, Db, View, Status, LastSuccessTime, NextRefreshTime, Exc, Progress>>;
+  <
+    S extends Schema = DynamicSchema,
+    const Db extends string = "database",
+    const View extends string = "view",
+    const Status extends string = "status",
+    const LastSuccessTime extends string = "last_success_time",
+    const NextRefreshTime extends string = "next_refresh_time",
+    const Exc extends string = "exception",
+    const Progress extends string = "progress",
+  >(
+    opts?: RefreshableViewHealthOptions<Db, View, Status, LastSuccessTime, NextRefreshTime, Exc, Progress>,
+  ): FrameFn<S, RefreshableViewHealthSchema<S, Db, View, Status, LastSuccessTime, NextRefreshTime, Exc, Progress>>;
+} = /* @__PURE__ */ dualFrame(
+  "ops.refreshableViewHealth",
+  "database view onlyUnhealthy onlyFailed overdueGraceSeconds maxAgeSeconds limit databaseCol viewCol statusCol lastRefreshResultCol lastSuccessTimeCol lastSuccessDurationMsCol nextRefreshTimeCol exceptionCol retryCol progressCol",
+  <
+    S extends Schema = DynamicSchema,
+    const Db extends string = "database",
+    const View extends string = "view",
+    const Status extends string = "status",
+    const LastSuccessTime extends string = "last_success_time",
+    const NextRefreshTime extends string = "next_refresh_time",
+    const Exc extends string = "exception",
+    const Progress extends string = "progress",
+  >(
+    opts: RefreshableViewHealthOptions<Db, View, Status, LastSuccessTime, NextRefreshTime, Exc, Progress> = {},
+  ): FrameFn<S, RefreshableViewHealthSchema<S, Db, View, Status, LastSuccessTime, NextRefreshTime, Exc, Progress>> => {
       const database = requireOptionalString(opts.database, "ops.refreshableViewHealth", "database");
       const view = requireOptionalString(opts.view, "ops.refreshableViewHealth", "view");
       const onlyUnhealthy = requireBool(opts.onlyUnhealthy, false, "ops.refreshableViewHealth", "onlyUnhealthy");

@@ -9,6 +9,7 @@ import type {
   Expr,
   Frame,
   Joined,
+  LocalFrame,
   Schema,
   Simplify,
   TAny,
@@ -39,8 +40,25 @@ export type PackStrExpr = Typed<"row", TStr<string, string> | TAny, boolean>;
 /** Supported telemetry/duration counter units (`"ns" | "us" | "ms" | "s"`). */
 export type PackDurationUnit = "ns" | "us" | "ms" | "s";
 
-/** Extracts the static schema `S` from a `Frame<S>`, degrading to `DynamicSchema` for `AnyFrame`. */
-export type SchemaOfFrame<F> = F extends Frame<infer S> ? S : DynamicSchema;
+/** Structural guard matching `Frame<S>` and `LocalFrame<S>` in O(1) without cross-comparing method tables (decision 0220). */
+export type FrameLike = {
+  readonly untyped: () => unknown;
+  readonly assign: (...args: never[]) => unknown;
+};
+
+/** Extracts the static schema `S` from a `Frame<S>` or `LocalFrame<S>` in O(1), degrading to `DynamicSchema` for dynamic frames. */
+export type SchemaOfFrame<F> =
+  F extends { readonly sql: unknown }
+    ? F extends Frame<infer S>
+      ? S
+      : DynamicSchema
+    : F extends LocalFrame<infer S>
+      ? S
+      : DynamicSchema;
+
+/** Preserves `Frame<Out>` for server frames and `LocalFrame<Out>` for local frames in O(1) (decision 0220). */
+export type SameFrame<F, Out extends Schema> =
+  F extends { readonly sql: unknown } ? Frame<Out> : LocalFrame<Out>;
 
 /** Unpacks a single string or readonly string array option into a union of column name keys. */
 export type KeysOf<K extends string | readonly string[] | undefined> =

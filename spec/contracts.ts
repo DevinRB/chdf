@@ -7367,43 +7367,96 @@ export type LagFeaturesSchema<
   >
 >;
 
-/** Time-series transforms expanding eagerly to core plan nodes (§3.2, §5.6; exported from `chdf`, decision 0097). */
+/** Structural guard matching `Frame<S>` and `LocalFrame<S>` in O(1) without cross-comparing method tables (decision 0220). */
+type FrameLike = { readonly untyped: () => unknown; readonly assign: (...args: never[]) => unknown };
+type FrameSchemaOf<F> = F extends { readonly sql: unknown }
+  ? F extends Frame<infer S>
+    ? S
+    : DynamicSchema
+  : F extends LocalFrame<infer S>
+    ? S
+    : DynamicSchema;
+type SameFrame<F, Out> = F extends { readonly sql: unknown }
+  ? Frame<Out extends Schema ? Out : DynamicSchema>
+  : LocalFrame<Out extends Schema ? Out : DynamicSchema>;
+
+/** Time-series transforms expanding eagerly to core plan nodes (§3.2, §5.6; exported from `chdf`, decisions 0097, 0220). */
 export declare const ts: {
-  readonly ohlcv: <
+  ohlcv<
+    F extends FrameLike,
+    const T extends TemporalKey<FrameSchemaOf<F>> = TemporalKey<FrameSchemaOf<F>>,
+    const P extends NumericKey<FrameSchemaOf<F>> = NumericKey<FrameSchemaOf<F>>,
+    const Q extends NumericKey<FrameSchemaOf<F>> = never,
+    const B extends keyof FrameSchemaOf<F> & string = never,
+  >(frame: F, options: OhlcvOptions<FrameSchemaOf<F>, T, P, Q, B>): SameFrame<F, OhlcvSchema<FrameSchemaOf<F>, T, P, Q, B>>;
+  ohlcv<
     S extends Schema,
     const T extends TemporalKey<S> = TemporalKey<S>,
     const P extends NumericKey<S> = NumericKey<S>,
     const Q extends NumericKey<S> = never,
     const B extends keyof S & string = never,
-  >(options: OhlcvOptions<S, T, P, Q, B>) => FrameFn<S, OhlcvSchema<S, T, P, Q, B>>;
-  readonly rollingStats: <
+  >(options: OhlcvOptions<S, T, P, Q, B>): FrameFn<S, OhlcvSchema<S, T, P, Q, B>>;
+
+  rollingStats<
+    F extends FrameLike,
+    const K extends NumericKey<FrameSchemaOf<F>>,
+    const Prefix extends string = `${K}_`,
+  >(frame: F, options: RollingStatsOptions<FrameSchemaOf<F>, K, Prefix>): SameFrame<F, RollingStatsSchema<FrameSchemaOf<F>, K, Prefix>>;
+  rollingStats<
     S extends Schema,
     const K extends NumericKey<S>,
     const Prefix extends string = `${K}_`,
-  >(options: RollingStatsOptions<S, K, Prefix>) => FrameFn<S, RollingStatsSchema<S, K, Prefix>>;
-  readonly returns: <
+  >(options: RollingStatsOptions<S, K, Prefix>): FrameFn<S, RollingStatsSchema<S, K, Prefix>>;
+
+  returns<
+    F extends FrameLike,
+    const K extends NumericKey<FrameSchemaOf<F>>,
+    const As extends string = `${K}_ret`,
+    const Kind extends "simple" | "diff" = "simple",
+  >(frame: F, options: ReturnsOptions<FrameSchemaOf<F>, K, As, Kind>): SameFrame<F, ReturnsSchema<FrameSchemaOf<F>, K, As, Kind>>;
+  returns<
     S extends Schema,
     const K extends NumericKey<S>,
     const As extends string = `${K}_ret`,
     const Kind extends "simple" | "diff" = "simple",
-  >(options: ReturnsOptions<S, K, As, Kind>) => FrameFn<S, ReturnsSchema<S, K, As, Kind>>;
-  readonly zscore: <
+  >(options: ReturnsOptions<S, K, As, Kind>): FrameFn<S, ReturnsSchema<S, K, As, Kind>>;
+
+  zscore<
+    F extends FrameLike,
+    const K extends NumericKey<FrameSchemaOf<F>>,
+    const As extends string = `${K}_zscore`,
+  >(frame: F, options: ZScoreOptions<FrameSchemaOf<F>, K, As>): SameFrame<F, ZScoreSchema<FrameSchemaOf<F>, As>>;
+  zscore<
     S extends Schema,
     const K extends NumericKey<S>,
     const As extends string = `${K}_zscore`,
-  >(options: ZScoreOptions<S, K, As>) => FrameFn<S, ZScoreSchema<S, As>>;
-  readonly vwap: <
+  >(options: ZScoreOptions<S, K, As>): FrameFn<S, ZScoreSchema<S, As>>;
+
+  vwap<
+    F extends FrameLike,
+    const P extends NumericKey<FrameSchemaOf<F>>,
+    const Q extends NumericKey<FrameSchemaOf<F>>,
+    const As extends string = "vwap",
+  >(frame: F, options: VwapOptions<FrameSchemaOf<F>, P, Q, As>): SameFrame<F, VwapSchema<FrameSchemaOf<F>, P, As>>;
+  vwap<
     S extends Schema,
     const P extends NumericKey<S>,
     const Q extends NumericKey<S>,
     const As extends string = "vwap",
-  >(options: VwapOptions<S, P, Q, As>) => FrameFn<S, VwapSchema<S, P, As>>;
-  readonly lagFeatures: <
+  >(options: VwapOptions<S, P, Q, As>): FrameFn<S, VwapSchema<S, P, As>>;
+
+  lagFeatures<
+    F extends FrameLike,
+    const K extends keyof FrameSchemaOf<F> & string,
+    const Lags extends readonly [number, ...number[]],
+    const Prefix extends string = `${K}_lag`,
+  >(frame: F, options: LagFeaturesOptions<FrameSchemaOf<F>, K, Lags, Prefix>): SameFrame<F, LagFeaturesSchema<FrameSchemaOf<F>, K, Lags, Prefix>>;
+  lagFeatures<
     S extends Schema,
     const K extends keyof S & string,
     const Lags extends readonly [number, ...number[]],
     const Prefix extends string = `${K}_lag`,
-  >(options: LagFeaturesOptions<S, K, Lags, Prefix>) => FrameFn<S, LagFeaturesSchema<S, K, Lags, Prefix>>;
+  >(options: LagFeaturesOptions<S, K, Lags, Prefix>): FrameFn<S, LagFeaturesSchema<S, K, Lags, Prefix>>;
 };
 
 // ---- Exact integer statistics (`exact`, §3.2, §17; decisions 0043, 0097) ----

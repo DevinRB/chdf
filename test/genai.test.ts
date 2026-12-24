@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
-import { canonicalize, ChdfError, connect, loadPlan, planHash, rollup, t, tableRef, toLocal, type ColType, type CountCol, type Frame, type Table, type TFloat, type TInt, type TStr, type TTime } from "../src/index.ts";
+import { canonicalize, ChdfError, connect, loadPlan, planHash, rollup, t, tableRef, toLocal, type ColType, type CountCol, type Frame, type LocalFrame, type Table, type TFloat, type TInt, type TStr, type TTime } from "../src/index.ts";
 import { fromRows } from "../src/io.ts";
 import {
   agentTraceTree,
@@ -1332,6 +1332,68 @@ test("§5.6, L9, L11 [fixture]: genai.latencyMetrics and genai.evalSummary accep
     await conn.disconnect();
   }
 });
+
+test("§5.6, L1, L10 [fixture]: dual-mode genai transforms match pipe SQL, preserve Frame/LocalFrame types, and reject invalid arguments (#628, decision 0220)", async () => {
+  const o = otelFrame();
+  const s = llmFrame();
+  const e = evalFrame();
+  const a = agentFrame();
+
+  const pairs = [
+    [withGenAiAttrs(o), o.pipe(withGenAiAttrs())],
+    [withGenAiAttrs(o, { prefix: "ga_" }), o.pipe(withGenAiAttrs({ prefix: "ga_" }))],
+    [tokenUsage(s), s.pipe(tokenUsage())],
+    [tokenUsage(s, { every: "1h" }), s.pipe(tokenUsage({ every: "1h" }))],
+    [latencyMetrics(s), s.pipe(latencyMetrics())],
+    [latencyMetrics(s, { quantiles: [0.5, 0.9] }), s.pipe(latencyMetrics({ quantiles: [0.5, 0.9] }))],
+    [evalSummary(e), e.pipe(evalSummary())],
+    [evalSummary(e, { passThreshold: 0.8 }), e.pipe(evalSummary({ passThreshold: 0.8 }))],
+    [agentTraceTree(a), a.pipe(agentTraceTree())],
+    [agentTraceTree(a, { durationUnit: "ns" }), a.pipe(agentTraceTree({ durationUnit: "ns" }))],
+  ] as const;
+
+  for (const [direct, piped] of pairs) {
+    assert.deepEqual(direct.sql(), piped.sql());
+    assert.equal(planHash(direct.toIR()), planHash(piped.toIR()));
+  }
+
+  // LocalFrame preservation & execution parity across all 5 transforms
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const [oData, sData, eData, aData] = await Promise.all([
+      conn.attach(o).collect(),
+      conn.attach(s).collect(),
+      conn.attach(e).collect(),
+      conn.attach(a).collect(),
+    ]);
+    const locO = toLocal(oData);
+    const locS = toLocal(sData);
+    const locE = toLocal(eData);
+    const locA = toLocal(aData);
+
+    const lAttr: LocalFrame<any> = withGenAiAttrs(locO);
+    const lTok: LocalFrame<any> = tokenUsage(locS);
+    const lLat: LocalFrame<any> = latencyMetrics(locS);
+    const lEval: LocalFrame<any> = evalSummary(locE);
+    const lTree: LocalFrame<any> = agentTraceTree(locA);
+
+    assert.deepEqual(lAttr.collect().toObjects(), locO.pipe(withGenAiAttrs()).collect().toObjects());
+    assert.deepEqual(lTok.collect().toObjects(), locS.pipe(tokenUsage()).collect().toObjects());
+    assert.deepEqual(lLat.collect().toObjects(), locS.pipe(latencyMetrics()).collect().toObjects());
+    assert.deepEqual(lEval.collect().toObjects(), locE.pipe(evalSummary()).collect().toObjects());
+    assert.deepEqual(lTree.collect().toObjects(), locA.pipe(agentTraceTree()).collect().toObjects());
+  } finally {
+    await conn.disconnect();
+  }
+
+  // Invalid arguments reject cleanly with E-TYPE
+  for (const fn of [withGenAiAttrs, tokenUsage, latencyMetrics, evalSummary, agentTraceTree] as const) {
+    assert.throws(() => (fn as (...args: unknown[]) => unknown)(42, {}), (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE");
+    assert.throws(() => (fn as (...args: unknown[]) => unknown)(s, { bogus: 1 }), (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE");
+    assert.throws(() => (fn as (...args: unknown[]) => unknown)(s, {}, "extra"), (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE");
+  }
+});
+
 
 
 

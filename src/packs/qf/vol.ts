@@ -4,6 +4,7 @@ import type {
   NumericKey,
   Schema,
 } from "../../../spec/contracts.ts";
+import type { FrameLike, SameFrame, SchemaOfFrame } from "../_types.ts";
 import type {
   QfFloatExpr,
   VolRegimeSchema,
@@ -32,7 +33,7 @@ import type {
 import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
 import { takes } from "../../takes.ts";
-import { requireCol, requireFrame, requirePrefix } from "../_cols.ts";
+import { dualFrame, requireCol, requireFrame, requirePrefix } from "../_cols.ts";
 import { asFloatExpr, nonAdditiveRole, withOptionalRoles } from "../_shared.ts";
 import { asc, clampExpr, lit, t, when } from "./helpers.ts";
 
@@ -331,15 +332,17 @@ export const optionPnlDecomp: (opts: OptionPnlDecompOptions) => OptionPnlDecompR
  * - `vcr = max(r_1^2) / sum(r_1^2)` (Variance Contribution Ratio: `1/N` uniform, high = single-jump outlier)
  * Certified causal by `checkCausal()`.
  */
-export const volRegime: <
-  S extends Schema,
-  const K extends NumericKey<S>,
-  const Prefix extends string = "",
->(
-  opts: VolRegimeOptions<S, K, Prefix>,
-) => FrameFn<S, VolRegimeSchema<S, Prefix>> = /* @__PURE__ */ takes(
+export const volRegime: {
+  <F extends FrameLike, const K extends NumericKey<SchemaOfFrame<F>>, const Prefix extends string = "">(
+    frame: F,
+    opts: VolRegimeOptions<SchemaOfFrame<F>, K, Prefix>,
+  ): SameFrame<F, VolRegimeSchema<SchemaOfFrame<F>, Prefix>>;
+  <S extends Schema, const K extends NumericKey<S>, const Prefix extends string = "">(
+    opts: VolRegimeOptions<S, K, Prefix>,
+  ): FrameFn<S, VolRegimeSchema<S, Prefix>>;
+} = /* @__PURE__ */ dualFrame(
   "qf.volRegime",
-  "1 price on by orderBy rows step minPeriods annualize prefix",
+  "price on by orderBy rows step minPeriods annualize prefix",
   <
     S extends Schema,
     const K extends NumericKey<S>,
@@ -467,16 +470,17 @@ export const volRegime: <
  * `sqrt((annualize / (4 * ln(2))) * mean(ln(high / low)^2))`.
  * Certified causal by `checkCausal()`.
  */
-export const parkinsonVol: <
-  S extends Schema,
-  const H extends NumericKey<S>,
-  const L extends NumericKey<S>,
-  const As extends string = "parkinson_vol",
->(
-  opts: ParkinsonVolOptions<S, H, L, As>,
-) => FrameFn<S, ParkinsonVolSchema<S, As>> = /* @__PURE__ */ takes(
+export const parkinsonVol: {
+  <F extends FrameLike, const H extends NumericKey<SchemaOfFrame<F>>, const L extends NumericKey<SchemaOfFrame<F>>, const As extends string = "parkinson_vol">(
+    frame: F,
+    opts: ParkinsonVolOptions<SchemaOfFrame<F>, H, L, As>,
+  ): SameFrame<F, ParkinsonVolSchema<SchemaOfFrame<F>, As>>;
+  <S extends Schema, const H extends NumericKey<S>, const L extends NumericKey<S>, const As extends string = "parkinson_vol">(
+    opts: ParkinsonVolOptions<S, H, L, As>,
+  ): FrameFn<S, ParkinsonVolSchema<S, As>>;
+} = /* @__PURE__ */ dualFrame(
   "qf.parkinsonVol",
-  "1 high low on by orderBy window rows minPeriods annualize as",
+  "high low on by orderBy window rows minPeriods annualize as",
   <
     S extends Schema,
     const H extends NumericKey<S>,

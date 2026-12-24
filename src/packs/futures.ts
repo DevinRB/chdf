@@ -45,7 +45,7 @@ import { fail } from "../errors.ts";
 import { ascSpec, descSpec, literal, ranking, when as whenImpl } from "../expr.ts";
 import { takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
-import { requireCol, requireFrame, requirePrefix } from "./_cols.ts";
+import { dualFrame, requireCol, requireFrame, requirePrefix } from "./_cols.ts";
 import {
   INV_SQRT_2,
   asFloatExpr,
@@ -58,6 +58,7 @@ import {
   withOptionalRoles,
 } from "./_shared.ts";
 import type {
+  FrameLike,
   PackAssign,
   PackFloatExpr,
   PackFloatFields,
@@ -65,6 +66,8 @@ import type {
   PackNumExpr,
   PackNumInput,
   PackSingleFloat,
+  SameFrame,
+  SchemaOfFrame,
 } from "./_types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
@@ -728,14 +731,17 @@ export const curveButterfly: (opts: CurveButterflyOptions) => FuturesFloatExpr =
  * Emits `<prefix>roll_flag`, `<prefix>return`, and `<prefix>index_level`.
  * Certified causal by `checkCausal().ok === true` with zero opaque nodes.
  */
-export const continuousReturns: <
-  S extends Schema = DynamicSchema,
-  const Prefix extends string = "",
->(
-  opts: ContinuousReturnsOptions<S, Prefix>,
-) => FrameFn<S, ContinuousReturnsSchema<S, Prefix>> = /* @__PURE__ */ takes(
+export const continuousReturns: {
+  <F extends FrameLike, const Prefix extends string = "">(
+    frame: F,
+    opts: ContinuousReturnsOptions<SchemaOfFrame<F>, Prefix>,
+  ): SameFrame<F, ContinuousReturnsSchema<SchemaOfFrame<F>, Prefix>>;
+  <S extends Schema = DynamicSchema, const Prefix extends string = "">(
+    opts: ContinuousReturnsOptions<S, Prefix>,
+  ): FrameFn<S, ContinuousReturnsSchema<S, Prefix>>;
+} = /* @__PURE__ */ dualFrame(
   "futures.continuousReturns",
-  "1 close contract orderBy on by prevContractClose baseLevel missingClose prefix",
+  "close contract orderBy on by prevContractClose baseLevel missingClose prefix",
   <
     S extends Schema = DynamicSchema,
     const Prefix extends string = "",
@@ -928,14 +934,17 @@ export const futuresReturnDecomp: (opts: FuturesReturnDecompOptions) => FuturesR
  * non-causal** and flagged by `checkCausal()`. Use solely for charting and visual inspection — never as
  * a causal backtest signal or return series (use `continuousReturns()` for causal backtests).
  */
-export const panamaAdjust: <
-  S extends Schema = DynamicSchema,
-  const As extends string = "panama_close",
->(
-  opts: PanamaAdjustOptions<S, As>,
-) => FrameFn<S, PanamaAdjustSchema<S, As>> = /* @__PURE__ */ takes(
+export const panamaAdjust: {
+  <F extends FrameLike, const As extends string = "panama_close">(
+    frame: F,
+    opts: PanamaAdjustOptions<SchemaOfFrame<F>, As>,
+  ): SameFrame<F, PanamaAdjustSchema<SchemaOfFrame<F>, As>>;
+  <S extends Schema = DynamicSchema, const As extends string = "panama_close">(
+    opts: PanamaAdjustOptions<S, As>,
+  ): FrameFn<S, PanamaAdjustSchema<S, As>>;
+} = /* @__PURE__ */ dualFrame(
   "futures.panamaAdjust",
-  "1 close contract prevContractClose orderBy on by as",
+  "close contract prevContractClose orderBy on by as",
   <
     S extends Schema = DynamicSchema,
     const As extends string = "panama_close",
@@ -1436,14 +1445,17 @@ export const treasuryBasis: (opts: TreasuryBasisOptions) => TreasuryBasisResult 
  * retains strictly one CTD row (`rowNumber == 1`) per partition, and declares output uniqueness on `(contract, date?)`
  * so downstream ordered operators (such as `qf.drawdown`) compose with zero `E-ORDER` errors.
  */
-export const cheapestToDeliver: <
-  S extends Schema = DynamicSchema,
-  const Dv01 extends FuturesNumKey<S> | undefined = undefined,
->(
-  opts: CheapestToDeliverOptions<S, Dv01>,
-) => FrameFn<S, CheapestToDeliverSchema<S, Dv01>> = /* @__PURE__ */ takes(
+export const cheapestToDeliver: {
+  <F extends FrameLike, const Dv01 extends FuturesNumKey<SchemaOfFrame<F>> | undefined = undefined>(
+    frame: F,
+    opts: CheapestToDeliverOptions<SchemaOfFrame<F>, Dv01>,
+  ): SameFrame<F, CheapestToDeliverSchema<SchemaOfFrame<F>, Dv01>>;
+  <S extends Schema = DynamicSchema, const Dv01 extends FuturesNumKey<S> | undefined = undefined>(
+    opts: CheapestToDeliverOptions<S, Dv01>,
+  ): FrameFn<S, CheapestToDeliverSchema<S, Dv01>>;
+} = /* @__PURE__ */ dualFrame(
   "futures.cheapestToDeliver",
-  "1 contract date on bondId cleanPrice futuresPrice conversionFactor accruedSettle accruedDelivery interimCoupon daysFromCouponToDelivery daysToDelivery repoRate bondDv01 dayCountBasis criterion",
+  "contract date on bondId cleanPrice futuresPrice conversionFactor accruedSettle accruedDelivery interimCoupon daysFromCouponToDelivery daysToDelivery repoRate bondDv01 dayCountBasis criterion",
   <
     S extends Schema = DynamicSchema,
     const Dv01 extends FuturesNumKey<S> | undefined = undefined,
@@ -1612,14 +1624,17 @@ export const physicalBasis: (opts: PhysicalBasisOptions) => FuturesFloatExpr = /
  *
  * Certified causal by `checkCausal().ok === true` with zero opaque nodes.
  */
-export const seasonalZScore: <
-  S extends Schema = DynamicSchema,
-  const Prefix extends string = "",
->(
-  opts: SeasonalZScoreOptions<S, Prefix>,
-) => FrameFn<S, SeasonalZScoreSchema<S, Prefix>> = /* @__PURE__ */ takes(
+export const seasonalZScore: {
+  <F extends FrameLike, const Prefix extends string = "">(
+    frame: F,
+    opts: SeasonalZScoreOptions<SchemaOfFrame<F>, Prefix>,
+  ): SameFrame<F, SeasonalZScoreSchema<SchemaOfFrame<F>, Prefix>>;
+  <S extends Schema = DynamicSchema, const Prefix extends string = "">(
+    opts: SeasonalZScoreOptions<S, Prefix>,
+  ): FrameFn<S, SeasonalZScoreSchema<S, Prefix>>;
+} = /* @__PURE__ */ dualFrame(
   "futures.seasonalZScore",
-  "1 value seasonKey orderBy on by years minPeriods ddof prefix",
+  "value seasonKey orderBy on by years minPeriods ddof prefix",
   <
     S extends Schema = DynamicSchema,
     const Prefix extends string = "",
@@ -1717,14 +1732,17 @@ export const seasonalZScore: <
  *
  * Certified causal by `checkCausal().ok === true` with zero opaque nodes.
  */
-export const cotIndex: <
-  S extends Schema = DynamicSchema,
-  const Prefix extends string = "",
->(
-  opts: CotIndexOptions<S, Prefix>,
-) => FrameFn<S, CotIndexSchema<S, Prefix>> = /* @__PURE__ */ takes(
+export const cotIndex: {
+  <F extends FrameLike, const Prefix extends string = "">(
+    frame: F,
+    opts: CotIndexOptions<SchemaOfFrame<F>, Prefix>,
+  ): SameFrame<F, CotIndexSchema<SchemaOfFrame<F>, Prefix>>;
+  <S extends Schema = DynamicSchema, const Prefix extends string = "">(
+    opts: CotIndexOptions<S, Prefix>,
+  ): FrameFn<S, CotIndexSchema<S, Prefix>>;
+} = /* @__PURE__ */ dualFrame(
   "futures.cotIndex",
-  "1 long short openInterest orderBy on by rows minPeriods prefix",
+  "long short openInterest orderBy on by rows minPeriods prefix",
   <
     S extends Schema = DynamicSchema,
     const Prefix extends string = "",

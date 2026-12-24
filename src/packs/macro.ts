@@ -49,7 +49,7 @@ import { fail } from "../errors.ts";
 import { ascSpec, count as countImpl, descSpec, law as lawImpl, literal, when as whenImpl } from "../expr.ts";
 import { given, takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
-import { requireCol, requireFrame, requirePrefix } from "./_cols.ts";
+import { dualFrame, requireCol, requireFrame, requirePrefix } from "./_cols.ts";
 import {
   additiveRole,
   asFloatExpr,
@@ -72,7 +72,17 @@ import {
   sortBySpecs,
   withOptionalRoles,
 } from "./_shared.ts";
-import type { PackAsofSchema, PackAssign, PackFloatExpr, PackFloatFields, PackNumExpr, PackNumInput, SchemaOfFrame } from "./_types.ts";
+import type {
+  FrameLike,
+  PackAsofSchema,
+  PackAssign,
+  PackFloatExpr,
+  PackFloatFields,
+  PackNumExpr,
+  PackNumInput,
+  SameFrame,
+  SchemaOfFrame,
+} from "./_types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
 const count = countImpl as unknown as typeof C.count;
@@ -1184,14 +1194,17 @@ export const balanceSheetRoles: (opts: BalanceSheetRolesOptions) => ScopedRoles<
  * - `mode: "last"` (default): selects the latest observation per `(by..., period_end)` via `latestBy` (handles trading calendars).
  * - `mode: "exact"`: filters strictly to rows falling on the exact calendar period-end date.
  */
-export const periodEndSnapshot: <
-  S extends Schema = DynamicSchema,
-  const As extends string = "period_end",
->(
-  opts?: PeriodEndSnapshotOptions<S, As>,
-) => FrameFn<S, PeriodEndSnapshotSchema<S, As>> = /* @__PURE__ */ takes(
+export const periodEndSnapshot: {
+  <F extends FrameLike, const As extends string = "period_end">(
+    frame: F,
+    opts?: PeriodEndSnapshotOptions<SchemaOfFrame<F>, As>,
+  ): SameFrame<F, PeriodEndSnapshotSchema<SchemaOfFrame<F>, As>>;
+  <S extends Schema = DynamicSchema, const As extends string = "period_end">(
+    opts?: PeriodEndSnapshotOptions<S, As>,
+  ): FrameFn<S, PeriodEndSnapshotSchema<S, As>>;
+} = /* @__PURE__ */ dualFrame(
   "macro.periodEndSnapshot",
-  "1 on time period mode by tz as tieBreak",
+  "on time period mode by tz as tieBreak",
   <
     S extends Schema = DynamicSchema,
     const As extends string = "period_end",
@@ -1262,16 +1275,27 @@ export const periodEndSnapshot: <
  *
  * Certified causal by `checkCausal()`.
  */
-export const macroSurprise: <
-  S extends Schema = DynamicSchema,
-  const A extends NumericKey<S> = NumericKey<S>,
-  const E extends NumericKey<S> = NumericKey<S>,
-  const Prefix extends string = "",
->(
-  opts: MacroSurpriseOptions<S, A, E, Prefix>,
-) => FrameFn<S, MacroSurpriseSchema<S, Prefix>> = /* @__PURE__ */ takes(
+export const macroSurprise: {
+  <
+    F extends FrameLike,
+    const A extends NumericKey<SchemaOfFrame<F>> = NumericKey<SchemaOfFrame<F>>,
+    const E extends NumericKey<SchemaOfFrame<F>> = NumericKey<SchemaOfFrame<F>>,
+    const Prefix extends string = "",
+  >(
+    frame: F,
+    opts: MacroSurpriseOptions<SchemaOfFrame<F>, A, E, Prefix>,
+  ): SameFrame<F, MacroSurpriseSchema<SchemaOfFrame<F>, Prefix>>;
+  <
+    S extends Schema = DynamicSchema,
+    const A extends NumericKey<S> = NumericKey<S>,
+    const E extends NumericKey<S> = NumericKey<S>,
+    const Prefix extends string = "",
+  >(
+    opts: MacroSurpriseOptions<S, A, E, Prefix>,
+  ): FrameFn<S, MacroSurpriseSchema<S, Prefix>>;
+} = /* @__PURE__ */ dualFrame(
   "macro.macroSurprise",
-  "1 actual expected on by orderBy rows minPeriods ddof prefix",
+  "actual expected on by orderBy rows minPeriods ddof prefix",
   <
     S extends Schema = DynamicSchema,
     const A extends NumericKey<S> = NumericKey<S>,
@@ -1420,16 +1444,27 @@ export const macroQuadrant: (opts: MacroQuadrantOptions) => Expr<TStr, true> = /
  * guarded for `1 + r > 0`), `<prefix>ann_vol`, and `<prefix>sharpe`.
  * When `minPeriods > 1` (alias `minObs`), metrics (except `<prefix>obs`) emit `NULL` for regime groups with fewer observations.
  */
-export const regimeAttribution: <
-  S extends Schema = DynamicSchema,
-  const Regime extends keyof S & string = keyof S & string,
-  const By extends keyof S & string = never,
-  const Prefix extends string = "",
->(
-  opts: RegimeAttributionOptions<S, Regime, By, Prefix>,
-) => FrameFn<S, RegimeAttributionSchema<S, Regime, By, Prefix>> = /* @__PURE__ */ takes(
+export const regimeAttribution: {
+  <
+    F extends FrameLike,
+    const Regime extends keyof SchemaOfFrame<F> & string = keyof SchemaOfFrame<F> & string,
+    const By extends keyof SchemaOfFrame<F> & string = never,
+    const Prefix extends string = "",
+  >(
+    frame: F,
+    opts: RegimeAttributionOptions<SchemaOfFrame<F>, Regime, By, Prefix>,
+  ): SameFrame<F, RegimeAttributionSchema<SchemaOfFrame<F>, Regime, By, Prefix>>;
+  <
+    S extends Schema = DynamicSchema,
+    const Regime extends keyof S & string = keyof S & string,
+    const By extends keyof S & string = never,
+    const Prefix extends string = "",
+  >(
+    opts: RegimeAttributionOptions<S, Regime, By, Prefix>,
+  ): FrameFn<S, RegimeAttributionSchema<S, Regime, By, Prefix>>;
+} = /* @__PURE__ */ dualFrame(
   "macro.regimeAttribution",
-  "1 regime returns by annualize riskFree ddof dropNull minPeriods minObs prefix",
+  "regime returns by annualize riskFree ddof dropNull minPeriods minObs prefix",
   <
     S extends Schema = DynamicSchema,
     const Regime extends keyof S & string = keyof S & string,
@@ -1660,17 +1695,29 @@ export const debtServiceRatio: (opts: DebtServiceRatioOptions) => MacroFloatExpr
  * computes `maturing_principal`, `share_of_total` (via grouped total join), `weighted_avg_coupon`, and
  * when `refiRate` is provided, `rate_reset_shock = maturing_principal * (refiRate - weighted_avg_coupon)`.
  */
-export const maturityWall: <
-  S extends Schema = DynamicSchema,
-  const Bucket extends keyof S & string = keyof S & string,
-  const P extends NumericKey<S> = NumericKey<S>,
-  const By extends keyof S & string = never,
-  const RefiRate extends number | (keyof S & string) | undefined = undefined,
->(
-  opts: MaturityWallOptions<S, Bucket, P, By, RefiRate>,
-) => FrameFn<S, MaturityWallSchema<S, Bucket, P, By, RefiRate>> = /* @__PURE__ */ takes(
+export const maturityWall: {
+  <
+    F extends FrameLike,
+    const Bucket extends keyof SchemaOfFrame<F> & string = keyof SchemaOfFrame<F> & string,
+    const P extends NumericKey<SchemaOfFrame<F>> = NumericKey<SchemaOfFrame<F>>,
+    const By extends keyof SchemaOfFrame<F> & string = never,
+    const RefiRate extends number | (keyof SchemaOfFrame<F> & string) | undefined = undefined,
+  >(
+    frame: F,
+    opts: MaturityWallOptions<SchemaOfFrame<F>, Bucket, P, By, RefiRate>,
+  ): SameFrame<F, MaturityWallSchema<SchemaOfFrame<F>, Bucket, P, By, RefiRate>>;
+  <
+    S extends Schema = DynamicSchema,
+    const Bucket extends keyof S & string = keyof S & string,
+    const P extends NumericKey<S> = NumericKey<S>,
+    const By extends keyof S & string = never,
+    const RefiRate extends number | (keyof S & string) | undefined = undefined,
+  >(
+    opts: MaturityWallOptions<S, Bucket, P, By, RefiRate>,
+  ): FrameFn<S, MaturityWallSchema<S, Bucket, P, By, RefiRate>>;
+} = /* @__PURE__ */ dualFrame(
   "macro.maturityWall",
-  "1 bucket principal coupon by refiRate",
+  "bucket principal coupon by refiRate",
   <
     S extends Schema = DynamicSchema,
     const Bucket extends keyof S & string = keyof S & string,
