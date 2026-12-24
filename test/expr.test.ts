@@ -2392,7 +2392,7 @@ test("§5.4, S1, S3, S11, S14, S15, S23, S25 [fixture]: (decision 0211, #619) st
   assert.equal(errorCode(() => schemalessRoles.assign({ w: standaloneWiden })), "E-TYPE");
   assert.equal(errorCode(() => schemalessRoles.assign({ c: standaloneIf })), "E-TYPE");
 
-  // Binding standalone role-dependent formulas to a frame without eventTime surfaces standardized E-ROLE (#623)
+  // Binding standalone role-dependent formulas to a frame without eventTime surfaces standardized E-ROLE (#623) or E-ORDER
   const evNoRoles = tableRef("analytics", "events_noroles", {
     dept: t.String,
     price: t.Float64,
@@ -2400,11 +2400,11 @@ test("§5.4, S1, S3, S11, S14, S15, S23, S25 [fixture]: (decision 0211, #619) st
     step1: t.Bool,
     step2: t.Bool,
   });
-  assert.equal(errorCode(() => evNoRoles.groupBy("dept").agg({ lp: standaloneLast })), "E-ROLE");
-  assert.equal(errorCode(() => evNoRoles.groupBy("dept").agg({ fp: standaloneFirst })), "E-ROLE");
   assert.equal(errorCode(() => evNoRoles.groupBy("dept").agg({ wf: standaloneWfBool })), "E-ROLE");
-  assert.equal(errorCode(() => evNoRoles.assign({ sh: standaloneShift })), "E-ROLE");
   assert.equal(errorCode(() => evNoRoles.assign({ rt: standaloneRollTime })), "E-ROLE");
+  assert.equal(errorCode(() => evNoRoles.groupBy("dept").agg({ lp: standaloneLast }).sql()), "E-ORDER");
+  assert.equal(errorCode(() => evNoRoles.groupBy("dept").agg({ fp: standaloneFirst }).sql()), "E-ORDER");
+  assert.equal(errorCode(() => evNoRoles.assign({ sh: standaloneShift }).sql()), "E-ORDER");
 
   // Genuine syntax errors, unknown names, reductions in where, and invalid literal options still fail eagerly!
   assert.equal(errorCode(() => typedExpr`price * `), "E-TYPE");
