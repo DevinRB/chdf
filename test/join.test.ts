@@ -249,3 +249,69 @@ test("S6 [fixture]: left-side where predicates on left/semi/anti joins lower to 
     assert.match(sql, /WHERE \(_chdf_\d+\.`y` < \{_chdf_p\d:UInt8\}\)/, how);
   }
 });
+
+test("S7 [fixture]: (decision 0194, #594) validate: true checks right for m:1/m:m, left for 1:m, and both sides for 1:1 (including mapped keys, A-FANOUT, roles, and canSemi)", () => {
+  const customers = tableRef("db", "customers", { cid: t.UInt32, credit: t.Float64 }).withRoles({ measures: [["credit", { kind: "additive" }]] });
+  const ord = tableRef("db", "ord", { oid: t.UInt32, cid: t.UInt32, amt: t.Float64 }).withRoles({ measures: [["amt", { kind: "additive" }]] });
+  const ordMapped = tableRef("db", "ord_mapped", { oid: t.UInt32, cust_id: t.UInt32, amt: t.Float64 });
+
+  // m:1 and m:m (default): check right only, suppress A-FANOUT, keep left additive role / drop right additive role.
+  for (const expect of ["m:1", "m:m"] as const) {
+    const j = ord.join(customers, { on: "cid", expect, validate: true });
+    const compiled = j.sql();
+    assert.equal(compiled.checks.length, 1, expect);
+    assert.match(compiled.checks[0]!.sql, /`db`\.`customers`/, expect);
+    assert.doesNotMatch(compiled.checks[0]!.sql, /`db`\.`ord`/, expect);
+    assert.deepEqual(fanout(j), [], expect);
+    assert.deepEqual(j.roles().roles.measures, [["amt", { kind: "additive" }]], expect);
+  }
+
+  // 1:m: check left only, emit A-FANOUT when right lacks uniqueness evidence, drop left additive role / keep right additive role.
+  const oneToMany = customers.join(ord, { on: "cid", expect: "1:m", validate: true });
+  const oneToManySql = oneToMany.sql();
+  assert.equal(oneToManySql.checks.length, 1);
+  assert.match(oneToManySql.checks[0]!.sql, /`db`\.`customers`/);
+  assert.doesNotMatch(oneToManySql.checks[0]!.sql, /`db`\.`ord`/);
+  assert.equal(fanout(oneToMany).length, 1);
+  assert.deepEqual(oneToMany.roles().roles.measures, [["amt", { kind: "additive" }]]);
+  // When right already has uniqueness evidence, 1:m suppresses A-FANOUT while still validating left.
+  const oneToManyUniqueRight = customers.join(ord.groupBy("cid").agg((r) => ({ amt: r.amt.sum() })), { on: "cid", expect: "1:m", validate: true });
+  assert.deepEqual(fanout(oneToManyUniqueRight), []);
+  assert.equal(oneToManyUniqueRight.sql().checks.length, 1);
+  assert.match(oneToManyUniqueRight.sql().checks[0]!.sql, /`db`\.`customers`/);
+
+  // 1:1: check both left and right, suppress A-FANOUT, keep both left and right additive roles.
+  const oneToOne = customers.join(ord, { on: "cid", expect: "1:1", validate: true });
+  const oneToOneSql = oneToOne.sql();
+  assert.equal(oneToOneSql.checks.length, 2);
+  assert.match(oneToOneSql.checks[0]!.sql, /`db`\.`customers`/);
+  assert.match(oneToOneSql.checks[1]!.sql, /`db`\.`ord`/);
+  assert.deepEqual(fanout(oneToOne), []);
+  assert.deepEqual(oneToOne.roles().roles.measures, [
+    ["credit", { kind: "additive" }],
+    ["amt", { kind: "additive" }],
+  ]);
+
+  // Mapped keys: left check uses left key name, right check uses renamed right key over original right column.
+  const mappedOneToOne = customers.join(ordMapped, { on: { cid: "cust_id" }, expect: "1:1", validate: true }).sql();
+  assert.equal(mappedOneToOne.checks.length, 2);
+  assert.match(mappedOneToOne.checks[0]!.sql, /`db`\.`customers`/);
+  assert.match(mappedOneToOne.checks[0]!.sql, /GROUP BY _chdf_chk\.`cid` HAVING count\(\) > 1 LIMIT 1/);
+  assert.match(mappedOneToOne.checks[1]!.sql, /`db`\.`ord_mapped`/);
+  assert.match(mappedOneToOne.checks[1]!.sql, /`cust_id` AS `cid`/);
+  assert.match(mappedOneToOne.checks[1]!.sql, /GROUP BY _chdf_chk\.`cid` HAVING count\(\) > 1 LIMIT 1/);
+
+  // canSemi rewrite: inner 1:m validate: true must NOT rewrite to semi join when right side lacks uniqueness evidence.
+  // (semi joins lower to ALL INNER JOIN (SELECT DISTINCT ...); plain inner joins have no SELECT DISTINCT.)
+  const plainL = tableRef("db", "pl", { cid: t.UInt32, x: t.UInt32 });
+  const plainR = tableRef("db", "pr", { cid: t.UInt32, y: t.UInt32 });
+  const semiCheck1m = plainL.join(plainR, { on: "cid", how: "inner", expect: "1:m", validate: true }).select("cid", "x").sql();
+  assert.match(semiCheck1m.sql, / ALL INNER JOIN /);
+  assert.doesNotMatch(semiCheck1m.sql, /SELECT DISTINCT/);
+  assert.equal(semiCheck1m.checks.length, 1);
+  assert.match(semiCheck1m.checks[0]!.sql, /`db`\.`pl`/);
+  const semiCheck11 = plainL.join(plainR, { on: "cid", how: "inner", expect: "1:1", validate: true }).select("cid", "x").sql();
+  assert.match(semiCheck11.sql, / ALL INNER JOIN \(SELECT DISTINCT /);
+  assert.equal(semiCheck11.checks.length, 2);
+});
+

@@ -352,10 +352,10 @@ export function argByNonUnique(node: PlanNode, input: Proof, facts: Facts): read
 
 /**
  * How surely a join repeats no row of its left side: what its `expect` says, what a validation checks of the right side's keys
- * (§8.4, whatever it expects), or what those keys are, the strongest.
+ * (§8.4, for every `expect` except `"1:m"`), or what those keys are, the strongest.
  */
 function once(node: Extract<PlanNode, { kind: "join" }>, inputs: readonly Proof[], facts: readonly Facts[]): Strength | undefined {
-  const stated: Strength | undefined = node.validate ? "checked" : node.expect === "1:1" || node.expect === "m:1" ? "assumed" : undefined;
+  const stated: Strength | undefined = node.validate && node.expect !== "1:m" ? "checked" : node.expect === "1:1" || node.expect === "m:1" ? "assumed" : undefined;
   const found = inputs[1] && facts[1] ? meets(node, inputs[1], facts[1])?.verdict : undefined;
   return !stated ? found : !found ? stated : RANK[found] < RANK[stated] ? found : stated;
 }
@@ -410,7 +410,7 @@ function unique(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[], 
       if (node.how === "semi" || node.how === "anti") return keepOne(from);
       if (node.how === "full") {
         const rVerdict = once(node, inputs, facts);
-        const lStated: Strength | undefined = node.expect === "1:1" || node.expect === "1:m" ? "assumed" : undefined;
+        const lStated: Strength | undefined = node.expect === "1:1" || node.expect === "1:m" ? (node.validate ? "checked" : "assumed") : undefined;
         const lFound = inputs[0] && facts[0] ? meets(node, inputs[0], facts[0])?.verdict : undefined;
         const lVerdict = !lStated ? lFound : !lFound ? lStated : RANK[lFound] < RANK[lStated] ? lFound : lStated;
         if (!lVerdict || !rVerdict) return [];

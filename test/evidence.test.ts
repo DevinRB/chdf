@@ -168,6 +168,42 @@ test("§8.4: uniqueness evidence propagates through key-preserving verbs and res
   assert.deepEqual(left.join(quotes, { on: "sym", expect: "m:1", validate: true, suffix: "_q" }).expect(law.unique("sym", "ts"), { check: true }).ledger().laws.map((one: { verdict: string }) => one.verdict), ["checked"]);
 });
 
+test("S7 [fixture]: (decision 0194, #594) validate: true grants right checked strength for m:1/m:m/1:1 (not 1:m) and left checked strength for full joins expecting 1:1/1:m", () => {
+  const { trades, quotes } = tables();
+  const left = trades.groupBy(["sym", "ts"]).agg((r: any) => ({ q: r.qty.sum() }));
+  const orderOf = (frame: any): string => {
+    const err = refusal(() => frame.groupBy("sym").agg((r: any) => ({ f: r.q.first({ orderBy: "ts" }) })).sql());
+    return err ? err.code : "SQL";
+  };
+  // Inner/left joins: validate: true preserves left uniqueness strength as "checked" (satisfies E-ORDER) for m:1, m:m, and 1:1, NOT for 1:m.
+  assert.equal(orderOf(left.join(quotes, { on: "sym", expect: "m:1", validate: true, suffix: "_q" })), "SQL");
+  assert.equal(orderOf(left.join(quotes, { on: "sym", expect: "m:m", validate: true, suffix: "_q" })), "SQL");
+  assert.equal(orderOf(left.join(quotes, { on: "sym", expect: "1:1", validate: true, suffix: "_q" })), "SQL");
+  assert.equal(orderOf(left.join(quotes, { on: "sym", expect: "1:m", validate: true, suffix: "_q" })), "E-ORDER");
+
+  // Full joins: validate: true yields checked key uniqueness on 1:1 (both sides checked), not on 1:m (right unchecked) or m:1 (left unchecked).
+  const full11 = trades.select("sym", "qty").join(quotes.select("sym", "bid"), { on: "sym", how: "full", expect: "1:1", validate: true });
+  assert.equal(refusal(() => full11.sortBy("sym").limit(1).sql()), undefined);
+  assert.equal(refusal(() => full11.groupBy().agg((r: any) => ({ f: r.qty.first({ orderBy: "sym" }) })).sql()), undefined);
+  const full1m = trades.select("sym", "qty").join(quotes.select("sym", "bid"), { on: "sym", how: "full", expect: "1:m", validate: true });
+  assert.equal(refusal(() => full1m.groupBy().agg((r: any) => ({ f: r.qty.first({ orderBy: "sym" }) })).sql())?.code, "E-ORDER");
+  const fullm1 = trades.select("sym", "qty").join(quotes.select("sym", "bid"), { on: "sym", how: "full", expect: "m:1", validate: true });
+  assert.equal(refusal(() => fullm1.groupBy().agg((r: any) => ({ f: r.qty.first({ orderBy: "sym" }) })).sql())?.code, "E-ORDER");
+
+  // Ledger: 1:1 with validate: true has zero unchecked assumptions; 1:m with validate: true still records a right-side role assumption when right relies on one.
+  const roleRight = tables({}, {}, { inferred: {}, annotated: { entityKeys: ["sym"], uniqueKeys: true } }).quotes;
+  assert.deepEqual(trades.join(roleRight, { on: "sym", expect: "1:1", validate: true, suffix: "_q" }).ledger().entries, []);
+  const oneToManyRoleEntries = trades.join(roleRight, { on: "sym", expect: "1:m", validate: true, suffix: "_q" }).ledger().entries;
+  assert.ok(oneToManyRoleEntries.some((e: { source: string }) => e.source === "uniqueKeys"), JSON.stringify(oneToManyRoleEntries));
+
+  // checkCausal: left join with expect: "1:m", validate: true is NOT left-row-preserving, so right-side knownAt violations cannot be scoped to right columns via allowLookahead.
+  const timed = tables({ eventTime: "ts" }, {}, { inferred: {}, annotated: { knownAt: { column: "ts" } } });
+  const causal1m = timed.trades.select("sym", "ts", "qty").leftJoin(timed.quotes.select("sym", "ts", "bid"), { on: "sym", expect: "1:m", validate: true, suffix: "_q" });
+  const causal11 = timed.trades.select("sym", "ts", "qty").leftJoin(timed.quotes.select("sym", "ts", "bid"), { on: "sym", expect: "1:1", validate: true, suffix: "_q" });
+  assert.equal(causal1m.checkCausal({ allowLookahead: ["ts_q", "bid"] }).ok, false);
+  assert.equal(causal11.checkCausal({ allowLookahead: ["ts_q", "bid"] }).ok, true);
+});
+
 // ---- §8.3: expect() laws ------------------------------------------------------------------------
 
 test("§8.3: expect() proves, checks, or assumes laws (failing with E-LAW otherwise) without altering query SQL", () => {
