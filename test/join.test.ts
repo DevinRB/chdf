@@ -315,3 +315,43 @@ test("S7 [fixture]: (decision 0194, #594) validate: true checks right for m:1/m:
   assert.equal(semiCheck11.checks.length, 2);
 });
 
+test("S7 [fixture]: (decision 0200, #601) compiled checks carry frozen join side/keys only for join validate: true", () => {
+  const customers = tableRef("db", "customers", { cid: t.UInt32, credit: t.Float64 });
+  const ord = tableRef("db", "ord", { oid: t.UInt32, cid: t.UInt32, amt: t.Float64 });
+  const ordMapped = tableRef("db", "ord_mapped", { oid: t.UInt32, cust_id: t.UInt32, amt: t.Float64 });
+
+  // m:1 and m:m: right side only.
+  for (const expect of ["m:1", "m:m"] as const) {
+    const chk = ord.join(customers, { on: "cid", expect, validate: true }).sql().checks[0]!;
+    assert.deepEqual(chk.join, { side: "right", keys: ["cid"] });
+    assert.ok(Object.isFrozen(chk.join) && Object.isFrozen(chk.join!.keys));
+  }
+
+  // 1:m: left side only.
+  const leftChk = customers.join(ord, { on: "cid", expect: "1:m", validate: true }).sql().checks[0]!;
+  assert.deepEqual(leftChk.join, { side: "left", keys: ["cid"] });
+
+  // 1:1: both left and right sides.
+  const both = customers.join(ord, { on: "cid", expect: "1:1", validate: true }).sql().checks;
+  assert.deepEqual(both.map((c) => c.join), [
+    { side: "left", keys: ["cid"] },
+    { side: "right", keys: ["cid"] },
+  ]);
+
+  // Mapped keys: records the normalized join key name used in GROUP BY.
+  const mapped = customers.join(ordMapped, { on: { cid: "cust_id" }, expect: "1:1", validate: true }).sql().checks;
+  assert.deepEqual(mapped.map((c) => c.join), [
+    { side: "left", keys: ["cid"] },
+    { side: "right", keys: ["cid"] },
+  ]);
+
+  // Composite join keys preserve order.
+  const cL = tableRef("db", "cl", { a: t.UInt32, b: t.UInt32 });
+  const cR = tableRef("db", "cr", { a: t.UInt32, b: t.UInt32 });
+  const comp = cL.join(cR, { on: ["a", "b"], expect: "m:1", validate: true }).sql().checks[0]!;
+  assert.deepEqual(comp.join, { side: "right", keys: ["a", "b"] });
+
+  // Non-join expect(..., { check: true }) omits `join`.
+  const expChk = ord.expect(law.unique("oid"), { check: true }).sql().checks[0]!;
+  assert.equal("join" in expChk, false);
+});

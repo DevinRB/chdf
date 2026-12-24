@@ -6035,4 +6035,42 @@ test("L9, L10, S3, S4, S5 [fixture]: (decision 0193, #580) toLocal() matches Cli
   }
 });
 
+test("§8.3 [fixture]: (decision 0200, #601) LocalFrame failed runtime checks never suggest { check: true } / { assume: true }", () => {
+  const lf = toLocal(
+    fromRows(
+      [
+        { id: 1, grp: "a", val: 10, note: "ok" },
+        { id: 2, grp: "a", val: 50, note: null },
+      ],
+      { columns: { id: t.UInt32, grp: t.String, val: t.Int32, note: t.Nullable(t.String) } },
+    ),
+  );
+  const cases: readonly [string, () => unknown, RegExp][] = [
+    ["unique", () => lf.expect(law.unique("grp"), { check: true }).collect(), /unique\("grp"\)/],
+    ["notNull", () => lf.expect(law.notNull("note"), { check: true }).collect(), /notNull\("note"\)/],
+    ["between (low)", () => lf.expect(law.between("val", 20, 100), { check: true }).collect(), /between\("val"/],
+    ["between (high)", () => lf.expect(law.between("val", 0, 20), { check: true }).collect(), /between\("val"/],
+    ["in", () => lf.expect(law.in("grp", ["b"]), { check: true }).collect(), /in\("grp"/],
+    ["matches", () => lf.expect(law.matches("grp", "^z$"), { check: true }).collect(), /matches\("grp"/],
+  ];
+  for (const [label, run, lawRe] of cases) {
+    let caught: unknown;
+    try { run(); } catch (err) { caught = err; }
+    assert.ok(caught instanceof ChdfError, label);
+    assert.equal(caught.code, "E-LAW", label);
+    assert.match(caught.message, /Runtime check failed: data violates /, label);
+    assert.match(caught.message, lawRe, label);
+    assert.doesNotMatch(caught.message, /\{\s*check:\s*true\s*\}/, label);
+    assert.doesNotMatch(caught.message, /\{\s*assume:\s*true\s*\}/, label);
+    assert.doesNotMatch(caught.suggestion, /\{\s*check:\s*true\s*\}/, label);
+    assert.doesNotMatch(caught.suggestion, /\{\s*assume:\s*true\s*\}/, label);
+    assert.equal(caught.suggestion, "Correct or filter the rows that violate the law, or remove the claim if it does not hold on this data.", label);
+  }
 
+  // Compile-time unproved expect(law.unique(...)) keeps { check: true } and { assume: true } in its suggestion.
+  let unproved: unknown;
+  try { lf.expect(law.unique("grp")); } catch (err) { unproved = err; }
+  assert.ok(unproved instanceof ChdfError && unproved.code === "E-LAW");
+  assert.match(unproved.suggestion, /\{\s*check:\s*true\s*\}/);
+  assert.match(unproved.suggestion, /\{\s*assume:\s*true\s*\}/);
+});

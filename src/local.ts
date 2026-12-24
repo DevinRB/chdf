@@ -4564,13 +4564,14 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
       return { cols: outCols, colData: outData, numRows: outData[0]?.length ?? 0, order: "arbitrary" };
     }
     case "expect": {
+      const suggestion = "Correct or filter the rows that violate the law, or remove the claim if it does not hold on this data.";
       for (const law of step.laws) {
         if (law.kind === "unique") {
           const idxs = law.keys.map((k) => colIndex.get(k)!);
           const seen = new Set<string>();
           for (let r = 0; r < data.numRows; r++) {
             const key = idxs.map((i) => groupKeyIdentity(data.colData[i]![r]!, data.cols[i]!.base)).join("\u0000");
-            if (seen.has(key)) fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`);
+            if (seen.has(key)) fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`, { suggestion });
             seen.add(key);
           }
         } else if (law.kind === "notNull") {
@@ -4578,7 +4579,7 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
           for (const idx of idxs) {
             const col = data.colData[idx]!;
             for (let r = 0; r < data.numRows; r++) {
-              if (col[r] === null) fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`);
+              if (col[r] === null) fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`, { suggestion });
             }
           }
         } else if (law.kind === "between" || law.kind === "in") {
@@ -4618,17 +4619,17 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
               const v = dataCol[r];
               if (v === null) continue;
               const bv = toBound(v);
-              if (!bv) fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`);
+              if (!bv) fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`, { suggestion });
               if (minV !== undefined) {
                 const cLo = compareBoundVals(bv, minV);
                 if (cLo === undefined || !(law.minExclusive ? cLo > 0 : cLo >= 0)) {
-                  fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`);
+                  fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`, { suggestion });
                 }
               }
               if (maxV !== undefined) {
                 const cHi = compareBoundVals(bv, maxV);
                 if (cHi === undefined || !(law.maxExclusive ? cHi < 0 : cHi <= 0)) {
-                  fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`);
+                  fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`, { suggestion });
                 }
               }
             }
@@ -4641,7 +4642,7 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
               if (v === null) continue;
               const bv = toBound(v);
               if (!bv || !allowedVals.some((a) => compareBoundVals(bv, a) === 0)) {
-                fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`);
+                fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`, { suggestion });
               }
             }
           }
@@ -4657,7 +4658,7 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
           for (let r = 0; r < data.numRows; r++) {
             const v = dataCol[r];
             if (v === null) continue;
-            if (!re.test(String(v))) fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`);
+            if (!re.test(String(v))) fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`, { suggestion });
           }
         }
       }

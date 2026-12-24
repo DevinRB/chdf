@@ -451,6 +451,21 @@ interface CheckTrackHooks {
   };
 }
 
+const RUNTIME_CHECK_SUGGESTION = "Correct or filter the rows that violate the law, or remove the claim if it does not hold on this data.";
+const JOIN_VALIDATE_SUGGESTION = "Deduplicate or filter the violating side before joining, or relax the join expect/validate claim.";
+
+function failRuntimeCheck(chk: CompiledCheck): never {
+  if (chk.join) {
+    const keys = chk.join.keys.map((k) => JSON.stringify(k)).join(", ");
+    fail(
+      "E-LAW",
+      `Runtime check failed: the ${chk.join.side} side of the join on ${keys} has duplicate keys (violates ${lawText(chk.law)}).`,
+      { suggestion: JOIN_VALIDATE_SUGGESTION },
+    );
+  }
+  fail("E-LAW", `Runtime check failed: data violates ${lawText(chk.law)}.`, { suggestion: RUNTIME_CHECK_SUGGESTION });
+}
+
 /** Execute pending runtime law / join validation checks (§8.3, §8.4, decision 0049), throwing E-LAW on violation. */
 async function runChecks(
   transport: Transport,
@@ -463,7 +478,7 @@ async function runChecks(
     if (!track) {
       const res = await runMetadataQuery(transport, chk.sql, chk.params, signal);
       if ((res.rows > 0 ? BigInt(res.columns[0]!.readValue(0) as bigint | number) : 0n) > 0n) {
-        fail("E-LAW", `Runtime check failed: data violates ${lawText(chk.law)}.`);
+        failRuntimeCheck(chk);
       }
       continue;
     }
@@ -489,7 +504,7 @@ async function runChecks(
       throw hooks.fail(err);
     }
     if ((res.rows > 0 ? BigInt(res.columns[0]!.readValue(0) as bigint | number) : 0n) > 0n) {
-      fail("E-LAW", `Runtime check failed: data violates ${lawText(chk.law)}.`);
+      failRuntimeCheck(chk);
     }
   }
 }
