@@ -553,6 +553,7 @@ function resolveFormulaType(part: Part, what: string): TypeSpecImpl {
 
 function resolveDeferredOptionValue(val: unknown, scope: FormulaScope): unknown {
   if (isDeferred(val)) return resolveDeferred(val, scope);
+  if (isWindowSpec(val)) return resolveWindowSpec(val, scope);
   if (Array.isArray(val)) {
     let changed = false;
     const out = val.map((item) => {
@@ -589,6 +590,7 @@ function resolveWindowSpec(w: WindowSpecImpl, scope: FormulaScope): WindowSpecIm
 
 function containsDeferred(v: unknown): boolean {
   if (isDeferred(v)) return true;
+  if (isWindowSpec(v)) return Object.values(v).some(containsDeferred);
   if (Array.isArray(v)) return v.some(containsDeferred);
   if (isSortSpecVal(v)) return isDeferred((v as { readonly by: unknown }).by);
   return false;
@@ -1307,9 +1309,16 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
             }
           } else if (pos.length === 3) {
             const p1 = build(pos[1]!);
+            const p2 = build(pos[2]!);
+            if (allowDefault && isWindowSpecPart(p1)) {
+              if (!isPlainOptions(p2)) {
+                fail("E-TYPE", `${node.name}() expects a { default } options object after an interpolated WindowSpec: ${node.name}(x, \${windowSpec}, \${{ default: 0 }}).`);
+              }
+              if (named.size > 0) fail("E-TYPE", `${node.name}() cannot mix an interpolated WindowSpec with named arguments.`);
+              return target[node.name]!(1, resolveWindowSpec(p1.value, scope), resolveOptionsObject(p2.value, scope));
+            }
             if (p1 instanceof Ex) fail("E-TYPE", `${node.name}() offset must be an integer, not an expression.`);
             n = valueOf(p1);
-            const p2 = build(pos[2]!);
             if (isWindowSpecPart(p2)) {
               opts = unpackSpecArg(p2.value);
               fromSpecOrObj = true;
@@ -1328,12 +1337,19 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
             if (p1 instanceof Ex) fail("E-TYPE", `${node.name}() offset must be an integer, not an expression.`);
             n = valueOf(p1);
             const p2 = build(pos[2]!);
-            if (isWindowSpecPart(p2) || isPlainOptions(p2)) {
+            const p3 = build(pos[3]!);
+            if (isWindowSpecPart(p2)) {
+              if (!isPlainOptions(p3)) {
+                fail("E-TYPE", `${node.name}() expects the default value before the WindowSpec (${node.name}(x, 1, defaultVal, \${windowSpec})) or a { default } options object after it (${node.name}(x, 1, \${windowSpec}, \${{ default: 0 }})).`);
+              }
+              if (named.size > 0) fail("E-TYPE", `${node.name}() cannot mix an interpolated WindowSpec with named arguments.`);
+              return target[node.name]!(n, resolveWindowSpec(p2.value, scope), resolveOptionsObject(p3.value, scope));
+            }
+            if (isPlainOptions(p2)) {
               fail("E-TYPE", `${node.name}() expects the default value before the WindowSpec or options object: ${node.name}(x, 1, defaultVal, \${windowSpec}).`);
             }
             if (named.has("default")) fail("E-TYPE", `${node.name}() received both positional and named default.`);
             const defVal = coerceDefault(p2);
-            const p3 = build(pos[3]!);
             if (isWindowSpecPart(p3)) {
               opts = unpackSpecArg(p3.value, { value: defVal });
               fromSpecOrObj = true;

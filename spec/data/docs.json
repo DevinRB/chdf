@@ -458,8 +458,8 @@
       "example": "await frame.filter((r) => r.id.eq(42)).maybeOne()"
     },
     "scalar": {
-      "summary": "Execute a single-column query and return its first typed scalar value (or `null` when empty; `{ strict: true }` throws `E-LAW` unless exactly 1 row).",
-      "example": "await frame.agg(() => ({ n: count() })).scalar()"
+      "summary": "Execute a single-column query and return its first typed scalar value (or `null` when empty; accepts `scalar(options)` directly on single-column frames, and `{ strict: true }` throws `E-LAW` unless exactly 1 row).",
+      "example": "await frame.agg(() => ({ n: count() })).scalar({ strict: true })"
     },
     "exists": {
       "summary": "Execute a `LIMIT 1` existence probe and return `true` if at least one row matches.",
@@ -756,16 +756,16 @@
       "example": "r.tag.stringAgg(\", \")"
     },
     "shift": {
-      "summary": "Read the value `n` rows earlier in the partition (`shift(1)` is previous row; `shift(-1)` looks ahead); accepts a `window()` spec and optional out-of-bounds `default` fill value.",
-      "example": "r.close.shift(1, { by: \"symbol\", orderBy: asc(\"date\"), default: 0 })"
+      "summary": "Read the value `n` rows earlier in the partition (`shift(1)` is previous row; `shift(-1)` looks ahead); combines with a `window()` spec via `shift(n, w, { default })` or `{ window: w, default }`, and `{ default }` supports untyped `param()` and lossless numeric widening.",
+      "example": "r.close.shift(1, w, { default: 0 })"
     },
     "lag": {
-      "summary": "Causal backward shift reading `n` rows earlier (default `n = 1`, `n >= 0`; alias for `shift(n, opts)` with optional `window()` spec and out-of-bounds `default` fill).",
-      "example": "r.close.lag(1, { by: \"symbol\", orderBy: asc(\"date\"), default: 0 })"
+      "summary": "Causal backward shift reading `n` rows earlier (default `n = 1`, `n >= 0`; alias for `shift(n, opts)` supporting `lag(n, w, { default })`, `{ window: w, default }`, untyped `param()`, and lossless numeric widening).",
+      "example": "r.close.lag(1, w, { default: 0 })"
     },
     "lead": {
-      "summary": "Forward lookahead shift reading `n` rows later (default `n = 1`, `n >= 0`; alias for `shift(-n, opts)` with optional `window()` spec and out-of-bounds `default` fill; flagged by `checkCausal()`).",
-      "example": "r.close.lead(1, { by: \"symbol\", orderBy: asc(\"date\") })"
+      "summary": "Forward lookahead shift reading `n` rows later (default `n = 1`, `n >= 0`; alias for `shift(-n, opts)` supporting `lead(n, w, { default })`, `{ window: w, default }`, untyped `param()`, and lossless numeric widening; flagged by `checkCausal()`).",
+      "example": "r.close.lead(1, w, { default: 0 })"
     },
     "min": {
       "summary": "Minimum non-NULL, non-NaN value across the group or window.",
@@ -1299,9 +1299,9 @@
       "example": "semanticOverlay(conn, overlay)"
     },
     "toLocal": {
-      "summary": "Wrap a materialized `Table` for pure synchronous (`L10`) in-memory execution with `Frame` parity: `.c`/`.col()`, `filter`, `qualify`, `select`/`selectMatching`, `drop`/`dropMatching`, `rename`/`renameWith`, `assign`/`assignEach`, `fillNull`, `dropNull`, `cast`, `explode`, `unpivot`, `sample`, `distinct`, `distinctValues`, `valueCounts`, `countBy`, `nanToNull`, `sortBy`, `limit`/`limitBy`/`topN`, `dedup`, `last`, `union`/`unionByName`, `latestBy`, `withRoles`, `roles`, `bind` (`param()`/`param.optional()`), `expect` (including `law.causal`), `ledger`, `advise`, `checkCausal`, `info`, `values`, `describe`, `head`/`show`/`one`/`maybeOne`/`scalar`/`exists`/`count`/`toArrow`, `agg`/`groupBy` (`.agg()`/`.count()`/`.withTotals()`/`.withRollup()`/`.withCube()`), `pivot`, `resample`, `ewm`, `quantiles`, `topK`, `windowFunnel`, windows (`over`/`shift`/`cum`/`roll`), all `101` core built-ins, `relativeTime` (via `{ now }`), `join`/`leftJoin`/`fullJoin`/`crossJoin`/`semiJoin`/`antiJoin` (`expect`/`validate`/`where`), and `asofJoin`.",
-      "signature": "toLocal(table, { now? }?)",
-      "example": "toLocal(tbl).withRoles({ eventTime: \"ts\" }).filter((r) => r.price.gt(500000)).show(5)"
+      "summary": "Wrap a materialized `Table` or plain JS row array (`toLocal(rows, schema?, { now? })`) for pure synchronous (`L10`) in-memory execution with `Frame` parity: `.c`/`.col()`, `filter`, `qualify`, `select`/`selectMatching`, `drop`/`dropMatching`, `rename`/`renameWith`, `assign`/`assignEach`, `fillNull`, `dropNull`, `cast`, `explode`, `unpivot`, `sample`, `distinct`, `distinctValues`, `valueCounts`, `countBy`, `nanToNull`, `sortBy`, `limit`/`limitBy`/`topN`, `dedup`, `last`, `union`/`unionByName`, `latestBy`, `withRoles`, `roles`, `bind` (`param()`/`param.optional()`), `expect` (including `law.causal`), `ledger`, `advise`, `checkCausal`, `info`, `values`, `describe`, `head`/`show`/`one`/`maybeOne`/`scalar`/`exists`/`count`/`toArrow`, `agg`/`groupBy` (`.agg()`/`.count()`/`.withTotals()`/`.withRollup()`/`.withCube()`), `pivot`, `resample`, `ewm`, `quantiles`, `topK`, `windowFunnel`, windows (`over`/`shift`/`cum`/`roll`), all `101` core built-ins, `relativeTime` (via `{ now }`), `join`/`leftJoin`/`fullJoin`/`crossJoin`/`semiJoin`/`antiJoin` (`expect`/`validate`/`where`), and `asofJoin`.",
+      "signature": "toLocal(table, { now? }?) | toLocal(rows, schema?, { now? }?)",
+      "example": "toLocal([{ sym: \"AAPL\", px: 190.5 }]).filter((r) => r.px.gt(100)).scalar(\"sym\", { strict: true })"
     },
     "toSource": {
       "summary": "Format a chdf Plan as canonical readable TypeScript chain source code.",

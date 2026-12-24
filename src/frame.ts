@@ -28,7 +28,7 @@ import { NONE, finalized, incoherent, named, report, scanned, step, type Facts }
 import { NO_PROOF, boundValFromLaw, compareBoundVals, ledgerOf, meets, parseExpectArgs, prove, refusedNode, type Proof } from "./evidence.ts";
 import { FRAME_BRAND, isFrame as isFrameBrand, localSubquery, registerFrameData, registerFramePinned, subqueryFrame } from "./semantics.ts";
 import { ROOT_PLACE, placePath, quote, rawQuerySourceKey, sourceKey, stepPlace, userName, type Col, type Compiled, type Place } from "./sql.ts";
-import { atMost, given, strict, takes } from "./takes.ts";
+import { atMost, given, isPlainObject, strict, takes } from "./takes.ts";
 import { ANY, castOneSide, comparable, fullKeyType, isNumeric, laterClockType, nullable, outerRt, resolveUnionSchema, t, tzName, unionColType, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical, duration, fixedDuration, parseSample } from "./value.ts";
 
@@ -3242,11 +3242,22 @@ export function sourceFrame(node: PlanNode, cols: readonly Col[], bindings: Read
   return new Fr(Object.freeze(node), frozenCols, sources, bindings, undefined, undefined, undefined, undefined, exec, dicts);
 }
 
+const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent cache retry params";
+export const EXEC_OPT_KEYS: readonly string[] = Object.freeze(EXEC_OPTS.split(" "));
+
 // A terminal on a frame with no connection is E-OFFLINE (spec §4.1).
 // On an attached frame, built terminals delegate to the connection's FrameExecutor; M3 discovery terminals wait.
 for (const name of ["collect", "head", "show", "one", "maybeOne", "scalar", "exists", "count", "stream", "toArrow", "schema", "estimate", "explain", "values", "describe"]) {
   Object.defineProperty(Fr.prototype, name, {
     value(this: Fr, ...args: unknown[]) {
+      if (name === "scalar" && args.length >= 1 && isPlainObject(args[0])) {
+        if (args[1] !== undefined) {
+          fail("E-TYPE", "scalar() cannot take both an options object as the first argument and a second options argument.", {
+            suggestion: "Pass scalar(options) for a single-column frame or scalar(column, options).",
+          });
+        }
+        given(args[0], "scalar", ...EXEC_OPT_KEYS, "strict");
+      }
       const exec = execOf(this);
       if (!exec) {
         throw new ChdfError("E-OFFLINE", `${name}() requires a live connection, but this frame is offline.`, { suggestion: "Compile with sql(), or attach the frame via connection.attach(frame)." });
@@ -3261,7 +3272,6 @@ for (const name of ["collect", "head", "show", "one", "maybeOne", "scalar", "exi
 }
 // What each verb and built terminal takes, as the contracts give it (`Shape` in takes.ts). `filter`, `select`, `drop`,
 // `dropNull`, `sortBy`, `countBy`, `groupBy`, `union`, `unionByName`, `dedup`, and `expect` take many: their contracts have a rest parameter.
-const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent cache retry params";
 strict(Fr.prototype, {
   col: 1, selectMatching: 1, dropMatching: 1, rename: 1, renameWith: 2, assign: 1, assignEach: 2, fillNull: 1, cast: 1,
   limit: "2 offset", limitBy: "2 by offset", topN: "3 by ties", distinct: 0, distinctValues: "2 search match ignoreCase dropNull",

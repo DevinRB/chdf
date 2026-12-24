@@ -2128,11 +2128,18 @@ export interface WindowSpec<K extends WindowKind = WindowKind> {
   nthValue<T extends ValidType>(expr: Typed<"row", T, boolean>, n: number): Expr<T, true>;
 }
 
-/** Out-of-bounds fallback value accepted by `shift` / `lag` / `lead` `{ default }` (decision 0189). */
+/** Out-of-bounds fallback value accepted by `shift` / `lag` / `lead` `{ default }` (decisions 0189, 0219). */
 export type ShiftDefault<T extends ValidType, N2 extends boolean = boolean> =
   | Lit<T>
-  | Typed<"row" | "scalar", T, N2>
+  | Typed<"row" | "scalar", FillNullPeer<T>, N2>
+  | Placeholder<string>
   | null;
+
+/** Result dtype for `shift` / `lag` / `lead`, applying lossless numeric widening when `{ default }` is a wider numeric expression (decision 0219). */
+export type ShiftDType<T extends ValidType, D> =
+  [D] extends [Typed<"row" | "scalar", infer T2, boolean>]
+    ? FillNullDType<T, T2>
+    : T;
 
 /** Result nullability for `shift` / `lag` / `lead`: narrows to receiver/default nullability when a non-null `default` fills partition edges (decision 0189). */
 export type ShiftNull<N extends boolean, D> =
@@ -2143,8 +2150,18 @@ export type ShiftNull<N extends boolean, D> =
   undefined extends D ? true :
   N;
 
-/** Options for `shift`, `lag`, and `lead`, including out-of-bounds `default` fill (decision 0189). */
+/** Options for `shift`, `lag`, and `lead`, including out-of-bounds `default` fill (decisions 0189, 0219). */
 export interface ShiftOptions<T extends ValidType = ValidType, D = ShiftDefault<T> | undefined> extends PartitionOrder {
+  /** Fallback value used only when the shifted position falls past the partition edge (preserves actual in-partition NULLs). */
+  readonly default?: D;
+}
+
+/** Options combining a reusable partition `WindowSpec` with an optional out-of-bounds `default` (decision 0219). */
+export interface ShiftWindowOptions<T extends ValidType = ValidType, D = ShiftDefault<T> | undefined> {
+  /** Reusable partition/order `WindowSpec` created by `window({ by?, orderBy? })`. Cannot be combined with `by`/`orderBy`. */
+  readonly window: WindowSpec<"partition">;
+  readonly by?: never;
+  readonly orderBy?: never;
   /** Fallback value used only when the shifted position falls past the partition edge (preserves actual in-partition NULLs). */
   readonly default?: D;
 }
@@ -2482,24 +2499,36 @@ export interface CommonKernels<T extends ValidType, N extends boolean> {
   any(): Agg<T, AggNull<T>>;
   /** Arbitrary last non-NULL value from the group or window (ClickHouse `anyLastOrNull`; decision 0177). */
   anyLast(): Agg<T, AggNull<T>>;
-  /** The value `n` rows earlier in the partition's order. A negative `n` looks ahead. Optional `default` fills only out-of-bounds edges (decision 0189). */
+  /** The value `n` rows earlier in the partition's order. A negative `n` looks ahead. Optional `default` fills only out-of-bounds edges and supports untyped `param()` and lossless numeric widening (decisions 0189, 0219). */
   shift<D extends ShiftDefault<T> | undefined = undefined>(
     n?: number,
-    options?: PartitionOrder & { readonly default?: D },
-  ): Expr<T, ShiftNull<N, D>>;
-  shift(n: number, spec: WindowSpec<"partition">): Expr<T, true>;
-  /** Causal backward alias for `shift(n, options)` (`n >= 0`, default `1`, decision 0189). */
+    options?: ShiftOptions<T, D> | ShiftWindowOptions<T, D>,
+  ): Expr<ShiftDType<T, D>, ShiftNull<N, D>>;
+  shift<D extends ShiftDefault<T> | undefined = undefined>(
+    n: number,
+    spec: WindowSpec<"partition">,
+    options?: { readonly default?: D },
+  ): Expr<ShiftDType<T, D>, ShiftNull<N, D>>;
+  /** Causal backward alias for `shift(n, options)` (`n >= 0`, default `1`, decisions 0189, 0219). */
   lag<D extends ShiftDefault<T> | undefined = undefined>(
     n?: number,
-    options?: PartitionOrder & { readonly default?: D },
-  ): Expr<T, ShiftNull<N, D>>;
-  lag(n: number, spec: WindowSpec<"partition">): Expr<T, true>;
-  /** Forward look-ahead alias for `shift(-n, options)` (`n >= 0`, default `1`; flagged by `checkCausal`, decision 0189). */
+    options?: ShiftOptions<T, D> | ShiftWindowOptions<T, D>,
+  ): Expr<ShiftDType<T, D>, ShiftNull<N, D>>;
+  lag<D extends ShiftDefault<T> | undefined = undefined>(
+    n: number,
+    spec: WindowSpec<"partition">,
+    options?: { readonly default?: D },
+  ): Expr<ShiftDType<T, D>, ShiftNull<N, D>>;
+  /** Forward look-ahead alias for `shift(-n, options)` (`n >= 0`, default `1`; flagged by `checkCausal`, decisions 0189, 0219). */
   lead<D extends ShiftDefault<T> | undefined = undefined>(
     n?: number,
-    options?: PartitionOrder & { readonly default?: D },
-  ): Expr<T, ShiftNull<N, D>>;
-  lead(n: number, spec: WindowSpec<"partition">): Expr<T, true>;
+    options?: ShiftOptions<T, D> | ShiftWindowOptions<T, D>,
+  ): Expr<ShiftDType<T, D>, ShiftNull<N, D>>;
+  lead<D extends ShiftDefault<T> | undefined = undefined>(
+    n: number,
+    spec: WindowSpec<"partition">,
+    options?: { readonly default?: D },
+  ): Expr<ShiftDType<T, D>, ShiftNull<N, D>>;
 }
 
 export interface StringKernels {
@@ -3833,7 +3862,8 @@ type FormulaRecordInterpolation = {
   | CumOptions
   | RollOptions
   | PartitionOrder
-  | (PartitionOrder & { readonly default?: Interpolation | null })
+  | (PartitionOrder & { readonly default?: Interpolation | Placeholder<string, boolean> | null })
+  | { readonly window: WindowSpec<"partition">; readonly default?: Interpolation | Placeholder<string, boolean> | null }
   | DictGetOptions
   | WindowFunnelOptions
   | { readonly type?: TypeSpec<ValidType, boolean> | string; readonly tz?: string; readonly format?: string }
@@ -5100,7 +5130,8 @@ export interface AnyFrame {
   show(n?: number, options?: ExecOptions): Promise<AnyTable>;
   one(options?: ExecOptions): Promise<Readonly<Record<string, unknown>>>;
   maybeOne(options?: ExecOptions): Promise<Readonly<Record<string, unknown>> | undefined>;
-  scalar(column?: string, options?: ExecOptions & { readonly strict?: boolean }): Promise<unknown>;
+  scalar(options?: ExecOptions & { readonly strict?: boolean }): Promise<unknown>;
+  scalar(column: string | undefined, options?: ExecOptions & { readonly strict?: boolean }): Promise<unknown>;
   exists(options?: ExecOptions): Promise<boolean>;
   count(options?: ExecOptions): Promise<bigint>;
   stream(options?: ExecOptions): AsyncIterableIterator<AnyTable>;
@@ -5486,8 +5517,21 @@ export interface Frame<S extends Schema = DynamicSchema> {
   one(options?: ExecOptions): Promise<RowJs<S>>;
   /** Returns the single row, or `undefined` if empty; throws `ChdfError` (`E-LAW`) if more than 1 row. */
   maybeOne(options?: ExecOptions): Promise<RowJs<S> | undefined>;
-  /** The first value of one column, or NULL when there are no rows (or throws `E-LAW` when `strict: true` and row count !== 1). */
-  scalar<K extends keyof S & string>(column?: K, options?: ExecOptions & { readonly strict?: boolean }): Promise<Js<S[K]["dtype"]> | null>;
+  /** The first value of one column, or NULL when there are no rows (or throws `E-LAW` when `strict: true` and row count !== 1; decision 0219). */
+  scalar<K extends keyof S & string = keyof S & string>(
+    options: ExecOptions & { readonly strict: true },
+  ): Promise<JsOf<S[K]>>;
+  scalar<K extends keyof S & string = keyof S & string>(
+    options?: ExecOptions & { readonly strict?: boolean },
+  ): Promise<Js<S[K]["dtype"]> | null>;
+  scalar<K extends keyof S & string = keyof S & string>(
+    column: K | undefined,
+    options: ExecOptions & { readonly strict: true },
+  ): Promise<JsOf<S[K]>>;
+  scalar<K extends keyof S & string = keyof S & string>(
+    column?: K,
+    options?: ExecOptions & { readonly strict?: boolean },
+  ): Promise<Js<S[K]["dtype"]> | null>;
   /** Returns `true` iff the frame yields at least one row (`SELECT 1 ... LIMIT 1`, decision 0186). */
   exists(options?: ExecOptions): Promise<boolean>;
   /** Returns the exact row count of the frame as a `bigint` (`agg({ n: count() }).scalar()`, decision 0186). */
@@ -6320,10 +6364,13 @@ export type InlineRowOf<Spec extends SchemaSpec> =
   { readonly [K in keyof Spec as Spec[K] extends TypeSpec<ValidType, true> ? K : never]?: InlineInputOf<Spec[K]> };
 
 type InferredInlineCol<V> =
+  [NonNullable<V>] extends [never] ? ColType<TStr, true> :
   [NonNullable<V>] extends [boolean] ? ColType<TBool, null extends V ? true : undefined extends V ? true : false> :
   [NonNullable<V>] extends [bigint] ? ColType<TInt<64, true>, null extends V ? true : undefined extends V ? true : false> :
   [NonNullable<V>] extends [string] ? ColType<TStr, null extends V ? true : undefined extends V ? true : false> :
-  [NonNullable<V>] extends [Date] ? ColType<TTime, null extends V ? true : undefined extends V ? true : false> :
+  [NonNullable<V>] extends [Date | InstantValue] ? ColType<TTime, null extends V ? true : undefined extends V ? true : false> :
+  [NonNullable<V>] extends [DateValue] ? ColType<TDate, null extends V ? true : undefined extends V ? true : false> :
+  [NonNullable<V>] extends [DecimalValue] ? ColType<TDecimal, null extends V ? true : undefined extends V ? true : false> :
   ColType<TAny, boolean>;
 
 /** Schema inferred statically by 1-argument `Connection.inline(rows)` from JS row objects (decision 0186). */
@@ -7881,8 +7928,21 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   one(options?: LocalFrameOptions): RowJs<S>;
   /** Returns the single row, or `undefined` if empty; throws `ChdfError` (`E-LAW`) if more than 1 row (L10, decision 0183). */
   maybeOne(options?: LocalFrameOptions): RowJs<S> | undefined;
-  /** The first value of one column, or `null` when empty (or throws `E-LAW` when `strict: true` and count !== 1) (L10, decision 0183). */
-  scalar<K extends keyof S & string>(column?: K, options?: LocalFrameOptions & { readonly strict?: boolean }): Js<S[K]["dtype"]> | null;
+  /** The first value of one column, or `null` when empty (or throws `E-LAW` when `strict: true` and count !== 1) (L10, decisions 0183, 0219). */
+  scalar<K extends keyof S & string = keyof S & string>(
+    options: LocalFrameOptions & { readonly strict: true },
+  ): JsOf<S[K]>;
+  scalar<K extends keyof S & string = keyof S & string>(
+    options?: LocalFrameOptions & { readonly strict?: boolean },
+  ): Js<S[K]["dtype"]> | null;
+  scalar<K extends keyof S & string = keyof S & string>(
+    column: K | undefined,
+    options: LocalFrameOptions & { readonly strict: true },
+  ): JsOf<S[K]>;
+  scalar<K extends keyof S & string = keyof S & string>(
+    column?: K,
+    options?: LocalFrameOptions & { readonly strict?: boolean },
+  ): Js<S[K]["dtype"]> | null;
   /** Returns `true` iff the local frame yields at least one row (L10, decision 0186). */
   exists(options?: LocalFrameOptions): boolean;
   /** Returns the exact row count of the local frame as a `bigint` (L10, decision 0186). */
@@ -7893,6 +7953,12 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
 }
 export declare function toLocal<S extends Schema>(table: Table<S>, options?: LocalFrameOptions): LocalFrame<S>;
 export declare function toLocal(table: AnyTable, options?: LocalFrameOptions): LocalFrame<DynamicSchema>;
+export declare function toLocal<Row extends object>(rows: readonly Row[], options?: LocalFrameOptions): LocalFrame<InferredInlineSchema<Row>>;
+export declare function toLocal<Spec extends SchemaSpec>(
+  rows: readonly object[],
+  schema: Spec,
+  options?: LocalFrameOptions,
+): LocalFrame<SchemaOfSpec<Spec>>;
 
 /**
  * Canonical source (§3.2, §5.4; exported from `chdf`, decisions 0060, 0066,

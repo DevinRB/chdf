@@ -539,9 +539,9 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "CommonKernels.any": [() => r.s],
     "CommonKernels.anyLast": [() => r.s],
     "StringKernels.stringAgg": [() => r.s, ","],
-    "CommonKernels.shift": [() => r.n, 1, { by: "s", orderBy: "ts", default: 0 }],
-    "CommonKernels.lag": [() => r.n, 1, { by: "s", orderBy: "ts", default: 0 }],
-    "CommonKernels.lead": [() => r.n, 1, { by: "s", orderBy: "ts", default: 0 }],
+    "CommonKernels.shift": [() => r.n, 1, chdf.window({ by: "s", orderBy: "ts" }), { default: 0 }],
+    "CommonKernels.lag": [() => r.n, 1, chdf.window({ by: "s", orderBy: "ts" }), { default: 0 }],
+    "CommonKernels.lead": [() => r.n, 1, chdf.window({ by: "s", orderBy: "ts" }), { default: 0 }],
     "OrderKernels.min": [() => r.ts],
     "OrderKernels.max": [() => r.s],
     "NumericKernels.sum": [() => r.n, { minCount: 2 }],
@@ -857,7 +857,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "exact.var": [() => chdf.exact, r.n, { ddof: 0 }],
     "exact.std": [() => chdf.exact, r.n, { ddof: 1 }],
     "exact.cov": [() => chdf.exact, r.n, r.n, { ddof: 1 }],
-    toLocal: [() => lib, new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } })],
+    toLocal: [() => lib, [{ n: 1 }], { n: t.Int32 }],
     "LocalFrame.col": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "n"],
     "LocalFrame.filter": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), { n: 1 }, { m: 2 }],
     "LocalFrame.qualify": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), (row: any) => row.n.gt(0), { n: 1 }],
@@ -3403,6 +3403,91 @@ test("S10, S20 [fixture]: role-defaulted asofJoin({ time }) & latestBy(), single
   assert.equal(code(() => orders.dedup("sym", { orderBy: "missing" as never })), "E-NAME");
   assert.equal(code(() => orders.dedup("sym", { orderBy: (row) => row.px.sum() as never })), "E-COMBO");
 });
+
+test("L8, L11, S1, S23, S25 [fixture]: shift/lag/lead support (n, WindowSpec, { default }), { window, default }, untyped param(), and lossless numeric widening (#629, decision 0219)", () => {
+  const tbl = tableRef("d219", "nums", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    seq: t.UInt64,
+    i32: t.Int32,
+    opt_i32: t.Nullable(t.Int32),
+    i64: t.Int64,
+    u64: t.UInt64,
+    f64: t.Float64,
+    opt_f64: t.Nullable(t.Float64),
+    dec: t.Decimal(18, 4),
+    lc: t.LowCardinality(t.String),
+  }).expect(law.unique("sym", "ts", "seq"), { assume: true });
+  const w = chdf.window({ by: "sym", orderBy: ["ts", "seq"] });
+  const wRoll = chdf.window({ by: "sym", orderBy: ["ts", "seq"], rows: 3 });
+
+  // 1. 3-arg (n, w, { default }), 2-arg { window: w, default }, and explicit { by, orderBy, default } produce byte-identical IR
+  assert.equal(
+    bytes(tbl.assign((r) => ({ a: r.i32.shift(1, w, { default: 0 }), b: r.i32.lag(2, w, { default: 0 }), c: r.i32.lead(1, w, { default: 0 }) }))),
+    bytes(tbl.assign((r) => ({
+      a: r.i32.shift(1, { by: "sym", orderBy: ["ts", "seq"], default: 0 }),
+      b: r.i32.lag(2, { by: "sym", orderBy: ["ts", "seq"], default: 0 }),
+      c: r.i32.lead(1, { by: "sym", orderBy: ["ts", "seq"], default: 0 }),
+    }))),
+  );
+  assert.equal(
+    bytes(tbl.assign((r) => ({ a: r.i32.lag(1, { window: w, default: 0 }), b: r.i32.lead(1, { window: w, default: 0 }) }))),
+    bytes(tbl.assign((r) => ({ a: r.i32.lag(1, w, { default: 0 }), b: r.i32.lead(1, w, { default: 0 }) }))),
+  );
+
+  // 2. Untyped param() binds to stripped receiver type on both non-nullable and nullable columns (S25)
+  const withParams = tbl.assign((r) => ({
+    p_i32: r.i32.lag(1, w, { default: param("d_i32") }),
+    p_opt: r.opt_i32.lag(1, w, { default: param("d_opt") }),
+    p_lc: r.lc.lead(1, w, { default: param("d_lc") }),
+  }));
+  assert.deepEqual(
+    withParams.sql().unbound.map((p) => [p.name, p.type]),
+    [["d_i32", "Int32"], ["d_opt", "Int32"], ["d_lc", "String"]],
+  );
+  assert.equal(code(() => withParams.bind({ d_i32: "bad" as never }).sql()), "E-TYPE");
+
+  // 3. Lossless numeric widening produces exact output types and canonical SQL casts
+  const widened = tbl.assign((r) => ({
+    i32_i64: r.i32.lag(1, w, { default: r.i64 }),
+    i32_f64: r.i32.shift(1, w, { default: r.f64 }),
+    f64_i32: r.f64.lead(1, w, { default: r.i32 }),
+    i64_u64: r.i64.lag(1, w, { default: r.u64 }),
+    dec_i32: r.dec.lag(1, w, { default: r.i32 }),
+    opt_i32_i64: r.opt_i32.lag(1, w, { default: r.i64 }),
+    i32_opt_f64: r.i32.lag(1, w, { default: r.opt_f64 }),
+  }));
+  assert.deepEqual(
+    schema(widened).slice(-7),
+    [
+      "i32_i64: Int64",
+      "i32_f64: Float64",
+      "f64_i32: Float64",
+      "i64_u64: Int128",
+      "dec_i32: Decimal(18, 4)",
+      "opt_i32_i64: Nullable(Int64)",
+      "i32_opt_f64: Nullable(Float64)",
+    ],
+  );
+  // Compiles cleanly with zero errors
+  assert.match(widened.sql().sql, /ifNull\(/);
+
+  // 4. Negative rejections (E-TYPE)
+  assert.equal(code(() => tbl.c.i32.shift(1, wRoll as never, { default: 0 })), "E-TYPE");
+  assert.equal(code(() => tbl.c.i32.lag(1, { window: wRoll as never, default: 0 })), "E-TYPE");
+  assert.equal(code(() => tbl.c.i32.lag(1, { window: w, by: "sym", default: 0 } as never)), "E-TYPE");
+  assert.equal(code(() => tbl.c.i32.lag(1, { window: w, orderBy: "ts", default: 0 } as never)), "E-TYPE");
+  assert.equal(code(() => tbl.c.i32.lag(1, { window: "not-a-spec" as never, default: 0 })), "E-TYPE");
+  assert.equal(code(() => tbl.c.i32.lag(1, w, { by: "sym" } as never)), "E-TYPE");
+  assert.equal(code(() => tbl.c.i32.lag(1, { by: "sym" } as never, { default: 0 } as never)), "E-TYPE");
+  // Lossy numeric pairs and non-numeric mismatches remain rejected (E-TYPE)
+  assert.equal(code(() => tbl.c.i64.lag(1, w, { default: tbl.c.f64 as never })), "E-TYPE");
+  assert.equal(code(() => tbl.c.f64.lag(1, w, { default: tbl.c.i64 as never })), "E-TYPE");
+  assert.equal(code(() => tbl.c.dec.lag(1, w, { default: tbl.c.f64 as never })), "E-TYPE");
+  assert.equal(code(() => tbl.c.i64.lag(1, w, { default: 1.5 })), "E-TYPE");
+  assert.equal(code(() => tbl.c.i32.lag(1, w, { default: "bad" as never })), "E-TYPE");
+});
+
 
 
 

@@ -8,7 +8,7 @@
 // clock. The report passes one fixed timestamp to every query via `sql({ now })`
 // (either the fixture timestamp or the live run's timestamp).
 
-import { aggFn, ago, agoDate, all, any, coalesce, concat, concatWs, count, createModel, desc, dictGet, expr, fromRequest, greatest, law, lit, now, ntile, param, rank, rollup, rowNumber, safeValidateRequest, subquery, summarize, t, tableRef, validateRequest, when, where, window, windowFunnel, type AnyFrame, type TFloat } from "../src/index.ts";
+import { aggFn, ago, agoDate, all, any, coalesce, concat, concatWs, count, createModel, desc, dictGet, expr, fromRequest, greatest, law, lit, now, ntile, param, rank, rollup, rowNumber, safeValidateRequest, subquery, summarize, t, tableRef, toLocal, validateRequest, when, where, window, windowFunnel, type AnyFrame, type TFloat } from "../src/index.ts";
 import { fromRows } from "../src/io.ts";
 import { analytics } from "../src/packs/analytics.ts";
 import { qf } from "../src/packs/qf.ts";
@@ -1629,6 +1629,33 @@ export const questions: readonly Question[] = [
         .leftJoin(dedupByEvent, { on: "workflow" })
         .select("workflow", "latest_id", "latest_dur", "prev_push_id", "prev_push_dur", "distinct_events", "max_event_dur")
         .sortBy("workflow");
+    },
+  },
+  {
+    id: "ergonomic-shift-local-scalar",
+    asks: "Using a locally-computed baseline scalar, what are each workflow run's edge-parameterized prior duration, widened look-ahead duration, and formula-lagged prior duration?",
+    // Exercises #629 (decision 0219): direct toLocal(rows, schema?), LocalFrame.scalar({ strict: true }) without undefined,
+    // and shift/lag/lead with (n, w, { default }), { window: w, default }, untyped param(), and lossless numeric widening.
+    frame: () => {
+      const baselineS = toLocal(
+        [{ label: "baseline", s: 0 }],
+        { label: t.String, s: t.UInt32 },
+      )
+        .filter({ label: "baseline" })
+        .select("s")
+        .scalar({ strict: true });
+      const wWorkflow = window({ by: "workflow", orderBy: ["created_at", "id"] });
+      return completedRuns()
+        .assign((r) => ({
+          prev_param_s: r.duration_s.lag(1, wWorkflow, { default: param("edge_s") }),
+          next_wide_s: r.duration_s.lead(1, { window: wWorkflow, default: lit(0n, t.Int64) }),
+          prev_id_wide: r.duration_s.shift(1, wWorkflow, { default: r.id }),
+          prev_formula_s: expr`lag(duration_s, 1, ${wWorkflow}, ${{ default: param("edge_s") }})`,
+        }))
+        .bind({ edge_s: baselineS })
+        .select("workflow", "id", "duration_s", "prev_param_s", "next_wide_s", "prev_id_wide", "prev_formula_s")
+        .sortBy("workflow", "id")
+        .expect(law.causal({ allowLookahead: ["next_wide_s"] }));
     },
   },
 ];

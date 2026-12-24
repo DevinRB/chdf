@@ -2598,7 +2598,6 @@ test("§5.4, S1, S3, S11, S14, S15, S23, S25 [fixture]: (decision 0211, #619) st
     ["callback flag or k", () => ev.assign(() => ({ v: typedExpr`flag or ${k}` }))],
     ["standalone k ?? 1", () => typedExpr`${k} ?? 1`],
     ["standalone coalesce(k, 1)", () => typedExpr`coalesce(${k}, 1)`],
-    ["callback shift(qty, 1, k)", () => ev.assign(() => ({ v: typedExpr`shift(qty, 1, ${k})` }))],
   ];
   for (const [label, fn] of paramBadCases) {
     assert.throws(
@@ -2607,9 +2606,9 @@ test("§5.4, S1, S3, S11, S14, S15, S23, S25 [fixture]: (decision 0211, #619) st
       `expected E-PARAM with param(name, type) suggestion for ${label}`,
     );
   }
-  // Comparisons, null-safe equality, inRange, fillNull, and ?? with a column keep S25 inference working smoothly
+  // Comparisons, null-safe equality, inRange, fillNull, ??, and shift/lag/lead default keep S25 inference working smoothly (decisions 0211, 0219)
   assert.doesNotThrow(() => ev.filter(where`price > ${param("min")} and ${param("max")} >= price and fee <=> ${param("f")} and inRange(ts, ${param("a")}, ${param("b")})`).sql());
-  assert.doesNotThrow(() => ev.assign({ f1: typedExpr`${param("fb")} ?? fee`, f2: typedExpr`fillNull(fee, ${param("fb2")})` }).sql());
+  assert.doesNotThrow(() => ev.assign({ f1: typedExpr`${param("fb")} ?? fee`, f2: typedExpr`fillNull(fee, ${param("fb2")})`, f3: typedExpr`shift(qty, 1, ${param("fb3")})` }).sql());
 });
 
 test("L8, L9, S1, S3, S11, S14, S15, S23, S25 [fixture]: (decision 0211, #619) live ClickHouse and toLocal() end-to-end execution of formula parity helpers and role-deferred formulas", async () => {
@@ -2756,3 +2755,63 @@ test("L8, L9, S1, S3, S11, S14, S15, S23, S25 [fixture]: (decision 0211, #619) l
     engine.exec("DROP DATABASE IF EXISTS issue_619_live");
   }
 });
+
+test("L8, L11, S1, S23, S25 [fixture]: formula shift/lag/lead with WindowSpec + { default }, { window, default }, untyped param(), and lossless numeric widening match fluent canonical IR (#629, decision 0219)", () => {
+  const tbl = tableRef("d219", "panel", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    seq: t.UInt64,
+    i32: t.Int32,
+    opt_i32: t.Nullable(t.Int32),
+    i64: t.Int64,
+    f64: t.Float64,
+  }).withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq", uniqueOrder: true });
+
+  const w = window({ by: "sym", orderBy: ["ts", "seq"] });
+  const wRoll = window({ by: "sym", orderBy: ["ts", "seq"], rows: 3 });
+
+  // 1. Formula 4-arg (x, n, ${w}, ${{ default }}), 3-arg (x, ${w}, ${{ default }}), and { window: w, default } produce identical planHash to fluent API
+  const fromFormula = tbl.assign({
+    a: typedExpr`shift(i32, 1, ${w}, ${{ default: 0 }})`,
+    b: typedExpr`lag(i32, ${w}, ${{ default: 0 }})`,
+    c: typedExpr`lead(i32, 1, ${{ window: w, default: 99 }})`,
+    d: typedExpr`lag(i32, 1, ${w}, ${{ default: param("p_i32") }})`,
+    e: typedExpr`lag(opt_i32, 1, ${w}, ${{ default: param("p_opt") }})`,
+    f: typedExpr`lag(i32, 1, ${tbl.c.i64}, ${w})`,
+    g: typedExpr`shift(i32, 1, ${w}, ${{ default: tbl.c.f64 }})`,
+    h: typedExpr`lead(f64, 1, ${w}, ${{ default: tbl.c.i32 }})`,
+  });
+  const fromFluent = tbl.assign((r) => ({
+    a: r.i32.shift(1, w, { default: 0 }),
+    b: r.i32.lag(1, w, { default: 0 }),
+    c: r.i32.lead(1, { window: w, default: 99 }),
+    d: r.i32.lag(1, w, { default: param("p_i32") }),
+    e: r.opt_i32.lag(1, w, { default: param("p_opt") }),
+    f: r.i32.lag(1, w, { default: r.i64 }),
+    g: r.i32.shift(1, w, { default: r.f64 }),
+    h: r.f64.lead(1, w, { default: r.i32 }),
+  }));
+  assert.equal(planHash(fromFormula.toIR()), planHash(fromFluent.toIR()));
+
+  // Untyped params in shift/lag/lead defaults infer exact column types (S25)
+  const compiled = fromFormula.sql();
+  assert.deepEqual(
+    compiled.unbound.map((p) => [p.name, p.type]),
+    [["p_i32", "Int32"], ["p_opt", "Int32"]],
+  );
+
+  // Standalone deferred formula with untyped param() and nested WindowSpec binds cleanly
+  const standaloneParam = typedExpr`lag(opt_i32, 1, ${w}, ${{ default: param("p_def") }})`;
+  const standaloneWinOpt = typedExpr`lead(i32, 1, ${{ window: w, default: param("p_def2") }})`;
+  const boundStandalone = tbl.assign({ s1: standaloneParam, s2: standaloneWinOpt }).bind({ p_def: -5, p_def2: 10 }).sql();
+  assert.equal(boundStandalone.unbound.length, 0);
+
+  // Negative formula rejections
+  const isTypeErr = (e: unknown): boolean => e instanceof ChdfError && e.code === "E-TYPE";
+  assert.throws(() => tbl.assign({ bad: typedExpr`lag(i32, 1, ${wRoll}, ${{ default: 0 }})` }), isTypeErr);
+  assert.throws(() => tbl.assign({ bad: typedExpr`lag(i32, 1, ${{ window: w, by: "sym", default: 0 }})` }), isTypeErr);
+  assert.throws(() => tbl.assign({ bad: typedExpr`lag(i32, 1, ${w}, ${{ by: "sym", default: 0 }})` }), isTypeErr);
+  assert.throws(() => tbl.assign({ bad: typedExpr`lag(i64, 1, ${tbl.c.f64}, ${w})` }), isTypeErr);
+  assert.throws(() => tbl.assign({ bad: typedExpr`lag(i32, 1, ${w}, 0)` }), isTypeErr);
+});
+

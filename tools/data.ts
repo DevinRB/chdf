@@ -722,13 +722,22 @@ function formatParams(
   const parts = sig.parameters.map((p, i) => {
     const dots = p.dotDotDotToken ? "..." : "";
     const name = p.name.getText(file);
-    const opt = p.questionToken ? "?" : "";
+    let opt = p.questionToken ? "?" : "";
     const isLast = i === sig.parameters.length - 1;
-    const opts = isLast && name === "options" ? taken.get(key)?.options : undefined;
+    const entry = taken.get(key);
+    const opts = isLast && name === "options" && entry?.most === sig.parameters.length ? entry.options : undefined;
     if (opts && opts.keys.length > 0 && p.type && !ts.isTypeLiteralNode(p.type)) {
       return `{ ${opts.keys.join(", ")} }${opt}`;
     }
-    return `${dots}${name}${opt}: ${compactType(p.type, file)}`;
+    let typeText = compactType(p.type, file);
+    if (!opt && p.type && ts.isUnionTypeNode(p.type)) {
+      const nonUndef = p.type.types.filter((t) => t.kind !== ts.SyntaxKind.UndefinedKeyword);
+      if (nonUndef.length > 0 && nonUndef.length < p.type.types.length) {
+        opt = "?";
+        typeText = nonUndef.map((t) => compactType(t, file)).join(" | ");
+      }
+    }
+    return `${dots}${name}${opt}: ${typeText}`;
   });
   return `(${parts.join(", ")})`;
 }

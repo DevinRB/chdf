@@ -84,7 +84,7 @@ import {
 import { Ex, Placeholder, count as countImpl, dictGetImpl, lit, row } from "./expr.ts";
 import { INSPECT, formatEstimate, formatProfile, formatTablePreview, formatValueList } from "./format.ts";
 import { catalogSources } from "./info.ts";
-import { Fr, Table, UnopenedTable, adviseCapped, attachFrame, boundFrame, cacheOf, execOf, factsOf, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
+import { EXEC_OPT_KEYS, Fr, Table, UnopenedTable, adviseCapped, attachFrame, boundFrame, cacheOf, execOf, factsOf, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
 import type { PlanNode } from "./plan.ts";
 import { OVERFLOW_SETTING_NAME, buildDoctorReport, defaultCapabilities, type DoctorDiagnostic } from "./probe.ts";
 import { STATEMENTS, snapshotOf, type Row as PullRow } from "./pull.ts";
@@ -92,7 +92,7 @@ import { BYTE_SIZE, IS_DETACHED, SLICE, WITH_META, unwrapDtype, type TableImpl }
 import { decodeRowBinary, decodeRowBinaryRaw, parseDtype } from "./rowbinary.ts";
 import { registerTableSemantics } from "./semantics.ts";
 import { quote as quoteIdent, userName, type Col, type Compiled, type CompiledCheck } from "./sql.ts";
-import { given, takes } from "./takes.ts";
+import { given, isPlainObject, takes } from "./takes.ts";
 import {
   HTTP_SESSION_PARAMS,
   Scheduler,
@@ -1842,15 +1842,30 @@ export function buildConnection(
 
   async function executeScalar(
     frame: Fr,
-    column: unknown,
-    execOptions?: ExecOptions & { readonly strict?: boolean },
+    columnOrOptions: unknown,
+    maybeOptions?: ExecOptions & { readonly strict?: boolean },
     tagFrame?: Fr,
   ): Promise<unknown> {
     checkConnected();
-    frame = bindExecParams(frame, execOptions);
-    if (column !== undefined && typeof column !== "string") {
-      fail("E-TYPE", `scalar() takes a column name string, not ${typeof column}.`);
+    let column: string | undefined;
+    let execOptions: (ExecOptions & { readonly strict?: boolean }) | undefined;
+    if (isPlainObject(columnOrOptions)) {
+      if (maybeOptions !== undefined) {
+        fail("E-TYPE", "scalar() cannot take both an options object as the first argument and a second options argument.", {
+          suggestion: "Pass scalar(options) for a single-column frame or scalar(column, options).",
+        });
+      }
+      given(columnOrOptions, "scalar", ...EXEC_OPT_KEYS, "strict");
+      column = undefined;
+      execOptions = columnOrOptions as ExecOptions & { readonly strict?: boolean };
+    } else {
+      if (columnOrOptions !== undefined && typeof columnOrOptions !== "string") {
+        fail("E-TYPE", `scalar() takes a column name string or an options object, not ${columnOrOptions === null ? "null" : Array.isArray(columnOrOptions) ? "array" : typeof columnOrOptions}.`);
+      }
+      column = columnOrOptions;
+      execOptions = maybeOptions;
     }
+    frame = bindExecParams(frame, execOptions);
     const strictMode = execOptions?.strict;
     if (strictMode !== undefined && typeof strictMode !== "boolean") {
       fail("E-TYPE", `scalar() strict option must be a boolean, not ${typeof strictMode}.`);
