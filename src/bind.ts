@@ -1670,21 +1670,42 @@ class Binder {
         return out;
       }
       case "limit": {
-        if (this.#advice && !limitTotal(proofOf(frame), factsOf(frame))) {
+        const proof = proofOf(frame);
+        if (this.#advice && !limitTotal(proof, factsOf(frame))) {
+          const sorted = proof.orderCols !== undefined;
           this.#advice.push(Object.freeze({
             code: "A-NONUNIQUE-ORDER",
-            message: "Order before limit() is not proved total; tied or unordered rows may be truncated non-deterministically (S1, §8.4).",
-            suggestion: fixFor("A-NONUNIQUE-ORDER"),
+            message: sorted
+              ? "Order before limit() is not proved total; tied rows may be truncated non-deterministically (S1, §8.4)."
+              : "limit() has no preceding sortBy(); rows may be truncated in arbitrary order (S1, §8.4).",
+            suggestion: sorted
+              ? "Add a unique tie-breaking key to .sortBy(...), or declare tieBreakSeq / uniqueOrder / uniqueKeys roles covering the sort keys."
+              : "Call .sortBy(...) ending with a unique key before .limit(), or use .topN(n, orderBy).",
           }));
         }
         return frame.limit(node.n, { offset: node.offset });
       }
       case "limitBy": {
-        if (this.#advice && !limitByTotal(node, proofOf(frame), factsOf(frame))) {
+        const proof = proofOf(frame);
+        if (this.#advice && !limitByTotal(node, proof, factsOf(frame))) {
+          const sorted = proof.orderCols !== undefined;
+          const isDedup = node.n === 1 && node.offset === 0;
           this.#advice.push(Object.freeze({
             code: "A-NONUNIQUE-ORDER",
-            message: `Order before limitBy() is not proved total within ${listed(node.by)}; tied rows may be truncated non-deterministically (S1, §8.4).`,
-            suggestion: fixFor("A-NONUNIQUE-ORDER"),
+            message: isDedup
+              ? sorted
+                ? `Order before dedup() (limitBy(1)) is not proved total within ${listed(node.by)}; tied rows may be kept non-deterministically (S1, §8.4).`
+                : `dedup() (limitBy(1)) on ${listed(node.by)} has no preceding sortBy(); an arbitrary row per key may be kept (S1, §8.4).`
+              : sorted
+                ? `Order before limitBy() is not proved total within ${listed(node.by)}; tied rows may be truncated non-deterministically (S1, §8.4).`
+                : `limitBy() within ${listed(node.by)} has no preceding sortBy(); rows in each group may be truncated in arbitrary order (S1, §8.4).`,
+            suggestion: isDedup
+              ? sorted
+                ? "Add a unique tie-breaking key to .sortBy(...), use .latestBy({ key, orderBy }), or declare tieBreakSeq / uniqueOrder roles."
+                : "Call .sortBy(...) before .dedup(), or use .latestBy({ key, orderBy }) to pick a deterministic row per key."
+              : sorted
+                ? "Add a unique tie-breaking key to .sortBy(...), or declare tieBreakSeq / uniqueOrder roles covering the group and sort keys."
+                : "Call .sortBy(...) ending with a unique key before .limitBy(), or use .topN(n, orderBy, { by }).",
           }));
         }
         return frame.limitBy(node.n, { by: node.by, offset: node.offset });

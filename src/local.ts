@@ -419,7 +419,9 @@ function validateNode(
           }
         } else {
           if (node.scope.frame.on.kind === "col" && node.scope.frame.on.name === "") {
-            fail("E-ORDER", "roll({ window }) requires an `on` column (or an eventTime role on the frame).");
+            fail("E-ROLE", "Time-based roll() requires a time column, but no { on } option was passed and the frame has no eventTime role.", {
+              suggestion: "Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).",
+            });
           }
           validateNode(node.scope.frame.on, false, false, undefined, false);
         }
@@ -446,7 +448,9 @@ function validateNode(
         }
       } else if (node.kernel === "windowFunnel") {
         if (node.args[0]?.kind === "col" && node.args[0].name === "") {
-          fail("E-TYPE", "windowFunnel() without { on } requires an annotated eventTime column; pass { on } explicitly.");
+          fail("E-ROLE", "windowFunnel() requires a timestamp expression, but no { on } option was passed and the frame has no eventTime role.", {
+            suggestion: "Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).",
+          });
         }
       } else if ((node.kernel === "argMax" || node.kernel === "argMin") && node.options.orderBy?.length) {
         for (const k of node.options.orderBy) {
@@ -4008,11 +4012,16 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
         walkPlan(node.source);
         const prev = LOCAL_NODE_STATE.get(node.source);
         if (prev && !limitTotal(prev.proof, prev.facts)) {
+          const sorted = prev.proof.orderCols !== undefined;
           advice.push(
             Object.freeze({
               code: "A-NONUNIQUE-ORDER",
-              message: "Order before limit() is not proved total; tied or unordered rows may be truncated non-deterministically (S1, §8.4).",
-              suggestion: fixFor("A-NONUNIQUE-ORDER"),
+              message: sorted
+                ? "Order before limit() is not proved total; tied rows may be truncated non-deterministically (S1, §8.4)."
+                : "limit() has no preceding sortBy(); rows may be truncated in arbitrary order (S1, §8.4).",
+              suggestion: sorted
+                ? "Add a unique tie-breaking key to .sortBy(...), or declare tieBreakSeq / uniqueOrder / uniqueKeys roles covering the sort keys."
+                : "Call .sortBy(...) ending with a unique key before .limit(), or use .topN(n, orderBy).",
             }),
           );
         }
@@ -4022,11 +4031,25 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
         walkPlan(node.source);
         const prev = LOCAL_NODE_STATE.get(node.source);
         if (prev && !limitByTotal(node, prev.proof, prev.facts)) {
+          const sorted = prev.proof.orderCols !== undefined;
+          const isDedup = node.n === 1 && node.offset === 0;
           advice.push(
             Object.freeze({
               code: "A-NONUNIQUE-ORDER",
-              message: `Order before limitBy() is not proved total within ${localListedText(node.by)}; tied rows may be truncated non-deterministically (S1, §8.4).`,
-              suggestion: fixFor("A-NONUNIQUE-ORDER"),
+              message: isDedup
+                ? sorted
+                  ? `Order before dedup() (limitBy(1)) is not proved total within ${localListedText(node.by)}; tied rows may be kept non-deterministically (S1, §8.4).`
+                  : `dedup() (limitBy(1)) on ${localListedText(node.by)} has no preceding sortBy(); an arbitrary row per key may be kept (S1, §8.4).`
+                : sorted
+                  ? `Order before limitBy() is not proved total within ${localListedText(node.by)}; tied rows may be truncated non-deterministically (S1, §8.4).`
+                  : `limitBy() within ${localListedText(node.by)} has no preceding sortBy(); rows in each group may be truncated in arbitrary order (S1, §8.4).`,
+              suggestion: isDedup
+                ? sorted
+                  ? "Add a unique tie-breaking key to .sortBy(...), use .latestBy({ key, orderBy }), or declare tieBreakSeq / uniqueOrder roles."
+                  : "Call .sortBy(...) before .dedup(), or use .latestBy({ key, orderBy }) to pick a deterministic row per key."
+                : sorted
+                  ? "Add a unique tie-breaking key to .sortBy(...), or declare tieBreakSeq / uniqueOrder roles covering the group and sort keys."
+                  : "Call .sortBy(...) ending with a unique key before .limitBy(), or use .topN(n, orderBy, { by }).",
             }),
           );
         }
@@ -7118,8 +7141,8 @@ class LocalFrameImpl {
     const stepNowNs = opts["now"] === undefined ? undefined : parseNowOption(opts["now"], "last");
     const onName = opts["on"] ?? this.#facts.roles.eventTime;
     if (onName === undefined) {
-      return fail("E-TYPE", "last() requires a time column, but no { on } option was passed and the frame has no eventTime role.", {
-        suggestion: "Pass { on }, or declare the eventTime role.",
+      return fail("E-ROLE", "last() requires a time column, but no { on } option was passed and the frame has no eventTime role.", {
+        suggestion: "Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).",
       });
     }
     const on = this.#has(onName);
@@ -9010,7 +9033,21 @@ class LocalFrameImpl {
 
   withRoles(roles: unknown): LocalFrame {
     const read = readRoles(roles);
-    for (const name of named(read)) this.#has(name);
+    if (this.#cols.length > 0) {
+      const colNames = this.#cols.map((c) => c.info.name);
+      const colSet = new Set(colNames);
+      for (const name of named(read)) {
+        if (!colSet.has(name)) {
+          const near = nearest(name, colNames);
+          const avail = colNames.slice(0, 12).map((n) => JSON.stringify(n)).join(", ") + (colNames.length > 12 ? ", ..." : "");
+          fail("E-NAME", `withRoles() references unknown column ${JSON.stringify(name)}. Available columns: ${avail}.`, {
+            suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : "Reference a column present in the frame.",
+          });
+        }
+      }
+    } else {
+      for (const name of named(read)) this.#has(name);
+    }
     const nextCols = applyLocalHints(this.#cols, read.dimensions);
     const made = this.#advance(
       { kind: "annotate", source: this.#plan, roles: read },
@@ -9020,7 +9057,15 @@ class LocalFrameImpl {
       { groupOrigin: this.#groupOrigin },
     );
     const why = incoherent(made.#facts.roles);
-    return (why ? fail("E-TYPE", `Inconsistent roles: ${why}.`, { suggestion: "Declare an eventTime role alongside it." }) : made) as unknown as LocalFrame;
+    return (
+      why
+        ? fail("E-TYPE", `Inconsistent roles: ${why}.`, {
+            suggestion: why.startsWith("uniqueKeys")
+              ? "Declare an entityKeys role alongside uniqueKeys: true."
+              : "Declare an eventTime role alongside it.",
+          })
+        : made
+    ) as unknown as LocalFrame;
   }
 
   roles(): FrameRoles {

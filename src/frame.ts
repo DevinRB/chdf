@@ -918,7 +918,11 @@ export class Fr {
       const from = ago(back);
       // The column is written into the plan here, so the plan says which one it used (spec §8.5).
       const name = options?.on ?? this.#facts.roles.eventTime;
-      if (name === undefined) return fail("E-TYPE", "last() requires a time column, but no { on } option was passed and the frame has no eventTime role.", { suggestion: "Pass { on }, or declare the eventTime role." });
+      if (name === undefined) {
+        return fail("E-ROLE", "last() requires a time column, but no { on } option was passed and the frame has no eventTime role.", {
+          suggestion: "Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).",
+        });
+      }
       const on = this.#has(name);
       if (on.rt.kind === "date") {
         // The zone is written into the plan, UTC where none is given, as every default of sugar is (spec §3.1 rule 7).
@@ -2624,7 +2628,21 @@ export class Fr {
   withRoles(roles: unknown): Fr {
     return this.#atVerb(() => {
       const read = readRoles(roles);
-      for (const name of named(read)) this.#has(name);
+      if (this.cols.length > 0) {
+        const colNames = this.cols.map((c) => c.name);
+        const colSet = new Set(colNames);
+        for (const name of named(read)) {
+          if (!colSet.has(name)) {
+            const near = nearest(name, colNames);
+            const avail = colNames.slice(0, 12).map((n) => JSON.stringify(n)).join(", ") + (colNames.length > 12 ? ", ..." : "");
+            fail("E-NAME", `withRoles() references unknown column ${JSON.stringify(name)}. Available columns: ${avail}.`, {
+              suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : "Reference a column present in the frame.",
+            });
+          }
+        }
+      } else {
+        for (const name of named(read)) this.#has(name);
+      }
       const hints = new Map((read.dimensions ?? []).map(([column, dimension]) => [column, dimension.values]));
       const hinted = (col: Col): Col => {
         const hint = hints.get(col.name);
@@ -2632,7 +2650,13 @@ export class Fr {
       };
       const made = this.#make({ kind: "annotate", source: this.node, roles: read }, [...hints.values()].some(Boolean) ? this.cols.map(hinted) : this.cols);
       const why = incoherent(made.#facts.roles);
-      return why ? fail("E-TYPE", `Inconsistent roles: ${why}.`, { suggestion: "Declare an eventTime role alongside it." }) : made;
+      return why
+        ? fail("E-TYPE", `Inconsistent roles: ${why}.`, {
+            suggestion: why.startsWith("uniqueKeys")
+              ? "Declare an entityKeys role alongside uniqueKeys: true."
+              : "Declare an eventTime role alongside it.",
+          })
+        : made;
     });
   }
 

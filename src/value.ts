@@ -86,14 +86,29 @@ function instantTicks(value: unknown, rt: RType, what: string): bigint {
   const scale = 10n ** BigInt(precision);
   if (isInstantValue(value)) {
     const scaled = scaleInstantTicksExact(value.ticks, value.precision, precision);
-    if (scaled === undefined) fail("E-TYPE", `${show(value)} has more precision than ${rt.text}.`);
+    if (scaled === undefined) {
+      fail("E-TYPE", `${show(value)} has more precision than ${rt.text}.`, {
+        suggestion:
+          precision === 0
+            ? `Truncate sub-second precision, pass an ISO string without fractional seconds, or cast the column to DateTime64(${value.precision}).`
+            : `Truncate to ${precision} fractional second digit${precision === 1 ? "" : "s"}, or cast the column to DateTime64(${value.precision}).`,
+      });
+    }
     return scaled;
   }
   if (value instanceof Date) {
     const ms = value.getTime();
     if (!Number.isFinite(ms)) fail("E-TYPE", `${what}: an invalid Date.`);
     const ticks = BigInt(ms) * scale;
-    if (ticks % 1000n !== 0n) fail("E-TYPE", `${value.toISOString()} has more precision than ${rt.text}.`);
+    if (ticks % 1000n !== 0n) {
+      const iso = value.toISOString();
+      fail("E-TYPE", `${iso} has more precision than ${rt.text}.`, {
+        suggestion:
+          precision === 0
+            ? `Use now() for the current server timestamp, pass an ISO string without milliseconds (e.g. ${JSON.stringify(`${iso.slice(0, 19)}Z`)}), or truncate milliseconds on the Date.`
+            : `Use now() for the current server timestamp, truncate the Date to ${precision} fractional second digit${precision === 1 ? "" : "s"}, or cast the column to DateTime64(3).`,
+      });
+    }
     return ticks / 1000n;
   }
   const m = typeof value === "string" ? INSTANT.exec(value) : null;
@@ -112,7 +127,13 @@ function instantTicks(value: unknown, rt: RType, what: string): bigint {
   const offsetMinutes = zone === "Z" ? 0 : (zone[0] === "-" ? -1 : 1) * (+zone.slice(1, 3) * 60 + +zone.slice(-2));
   const seconds = BigInt(utc / 1000) - BigInt(offsetMinutes * 60);
   if (fraction.length > precision && /[1-9]/.test(fraction.slice(precision))) {
-    fail("E-TYPE", `${show(value)} has more precision than ${rt.text}.`);
+    const needed = Math.min(9, fraction.replace(/0+$/, "").length);
+    fail("E-TYPE", `${show(value)} has more precision than ${rt.text}.`, {
+      suggestion:
+        precision === 0
+          ? `Use now() for the current server timestamp, pass an ISO string without fractional seconds (e.g. ${JSON.stringify(`${y}-${mo}-${d}T${h}:${mi}:${s}Z`)}), or cast the column to DateTime64(${needed}).`
+          : `Pass an ISO string with at most ${precision} fractional second digit${precision === 1 ? "" : "s"}, or cast the column to DateTime64(${needed}).`,
+    });
   }
   return seconds * scale + BigInt(fraction.slice(0, precision).padEnd(precision, "0") || "0");
 }
@@ -234,8 +255,10 @@ export function canonical(value: unknown, rt: RType, what = "The column"): Canon
     case "array": {
       if (!Array.isArray(value)) return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not an array.`);
       const item = rt.item;
-      if (!item || !item.text || item.kind === "array" || item.kind === "map" || item.kind === "opaque" || item.kind === "any") {
-        return fail("E-TYPE", `${what} has type ${rt.text} and cannot accept an array literal here.`);
+      if (!item || !item.text || item.kind === "array" || item.kind === "map" || item.kind === "tuple" || item.kind === "json" || item.kind === "opaque" || item.kind === "any") {
+        return fail("E-TYPE", `${what} has type ${rt.text} and cannot accept a bare JavaScript array literal.`, {
+          suggestion: "Pass an array of scalar literals, or construct the value with a ClickHouse expression such as fn.array(...) or sql`...`.",
+        });
       }
       const base: RType = item.nullable ? { ...item, nullable: false } : item;
       return Object.freeze(
@@ -248,9 +271,32 @@ export function canonical(value: unknown, rt: RType, what = "The column"): Canon
         }),
       );
     }
+    case "map":
+    case "tuple":
+    case "json":
+      return fail("E-TYPE", `${what} has composite type ${rt.text} and cannot accept a bare JavaScript literal.`, {
+        suggestion:
+          rt.kind === "map"
+            ? "Construct a Map with a ClickHouse expression such as fn.map(k, v) or sql`...`."
+            : rt.kind === "tuple"
+              ? "Construct a Tuple with a ClickHouse expression such as fn.tuple(...) or sql`...`."
+              : "Construct a JSON value with a ClickHouse expression such as lit('{...}', t.String).cast(t.JSON) or sql`...`.",
+      });
+    case "opaque":
+      return fail(
+        "E-TYPE",
+        rt.text
+          ? `${what} has opaque type ${rt.text} and cannot accept a bare JavaScript literal.`
+          : `${what} has an unknown opaque type and cannot accept a bare JavaScript literal.`,
+        {
+          suggestion: rt.text
+            ? "Construct the value with a ClickHouse expression via fn.<name>(...) or sql`...`, or cast an expression with .as(type)."
+            : "Type the expression with .as(type) first, or pass an explicit lit(value, type).",
+        },
+      );
     default:
-      return fail("E-TYPE", `${what} has type ${rt.text || "unknown"} and cannot accept a literal here.`, {
-        suggestion: "Give the frame a schema with tableRef(database, table, columns).",
+      return fail("E-TYPE", `${what} has type unknown and cannot accept a literal here.`, {
+        suggestion: "Give the frame a schema with tableRef(database, table, columns), or pass an explicit lit(value, type).",
       });
   }
 }

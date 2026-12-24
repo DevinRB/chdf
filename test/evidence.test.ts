@@ -87,7 +87,7 @@ test("L7 [fixture]: order-dependent operations require a total order and fail wi
   assert.deepEqual(trades.select((r: any) => ({ v: r.qty.sum().roll({ window: "1h" }) })).toIR().root.exprs[0][1].scope.by, [{ kind: "col", name: "sym" }]);
   assert.deepEqual(trades.select((r: any) => ({ v: r.qty.sum().roll({ window: "1h", by: [] }) })).toIR().root.exprs[0][1].scope.by, []);
   assert.deepEqual(trades.select((r: any) => ({ v: r.qty.sum().over() })).toIR().root.exprs[0][1].scope.by, []);
-  assert.equal(refusal(() => tables().trades.select((r: any) => ({ v: r.qty.sum().roll({ window: "1h" }) })))?.code, "E-TYPE");
+  assert.equal(refusal(() => tables().trades.select((r: any) => ({ v: r.qty.sum().roll({ window: "1h" }) })))?.code, "E-ROLE");
 });
 
 test("S1 [fixture]: missing or non-total order produces consistent E-ORDER across builders, loaded plans, and catalogs", () => {

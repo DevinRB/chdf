@@ -523,8 +523,21 @@ function model(
     const cols = over ? Object.freeze([...table.cols]) : table.cols;
     if (over) {
       const why = declareRoles(cols, table.names, table.roles, over);
-      const missingCol = why?.startsWith("role references");
-      if (why) fail(missingCol ? "E-NAME" : "E-TYPE", `Invalid roles for ${table.database}.${table.table}: ${why}.`, missingCol ? { suggestion: "Reference a column that exists in the table." } : { suggestion: "Declare an eventTime role alongside it." });
+      if (why) {
+        const missingMatch = /^role references missing column ("(?:[^"\\]|\\.)*")$/.exec(why);
+        if (missingMatch) {
+          const missing = JSON.parse(missingMatch[1]!) as string;
+          const near = nearest(missing, [...table.names]);
+          fail("E-NAME", `Invalid roles for ${table.database}.${table.table}: ${why}.`, {
+            suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : "Reference a column that exists in the table.",
+          });
+        }
+        fail("E-TYPE", `Invalid roles for ${table.database}.${table.table}: ${why}.`, {
+          suggestion: why.startsWith("uniqueKeys")
+            ? "Declare an entityKeys role alongside uniqueKeys: true."
+            : "Declare an eventTime role alongside it.",
+        });
+      }
     }
     const key = sourceKey(table.database, table.table);
     sources.set(key, cols);

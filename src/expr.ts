@@ -382,8 +382,8 @@ export function withOrder(root: Node, keys: readonly SortKey[], defaultBy: reado
       const aggNode = value as Extract<Node, { kind: "agg" }>;
       if (aggNode.kernel === "windowFunnel" && OMITTED_ON.has(aggNode)) {
         if (eventTime === undefined) {
-          fail("E-TYPE", "windowFunnel() requires a timestamp expression, but no { on } option was passed and the frame has no eventTime role.", {
-            suggestion: "Pass { on }, or declare the eventTime role.",
+          fail("E-ROLE", "windowFunnel() requires a timestamp expression, but no { on } option was passed and the frame has no eventTime role.", {
+            suggestion: "Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).",
           });
         }
         return set(freeze({ ...aggNode, args: freeze([eventTime, ...aggNode.args.slice(1)]) }));
@@ -403,7 +403,11 @@ export function withOrder(root: Node, keys: readonly SortKey[], defaultBy: reado
         if (scope.frame.kind === "rows" && keys.length > 0 && scope.frame.orderBy.length === 0) {
           nextFrame = freeze({ ...scope.frame, orderBy: keys });
         } else if (scope.frame.kind === "time" && OMITTED_ON.has(scope.frame)) {
-          if (eventTime === undefined) fail("E-TYPE", "Time-based roll() requires a time column, but no { on } option was passed and the frame has no eventTime role.", { suggestion: "Pass { on }, or declare the eventTime role." });
+          if (eventTime === undefined) {
+            fail("E-ROLE", "Time-based roll() requires a time column, but no { on } option was passed and the frame has no eventTime role.", {
+              suggestion: "Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).",
+            });
+          }
           nextFrame = freeze({ ...scope.frame, on: eventTime });
         }
         if (needBy || nextFrame !== scope.frame) nextScope = freeze({ ...scope, ...(needBy ? { by: defaultBy } : {}), frame: nextFrame });
@@ -907,7 +911,19 @@ export class Ex {
       return this.#derive(node, nullable(BOOL, this.rt.nullable));
     }
     if (!Array.isArray(values)) fail("E-TYPE", "isIn() expects an array of values, a param() placeholder, or a single-column Frame.");
-    const list = (values as unknown[]).map((value) => compared(lit(value, this.rt), this.rt));
+    const list = (values as unknown[]).map((value) => {
+      if (value instanceof Placeholder) {
+        fail("E-PARAM", `isIn() cannot accept parameter placeholder ${value.toString()} inside an array literal.`, {
+          suggestion: 'Pass a single array parameter directly: .isIn(param("xs")).',
+        });
+      }
+      if (value instanceof Ex && value.node.kind === "param") {
+        fail("E-PARAM", `isIn() cannot accept parameter ${JSON.stringify(value.node.name)} inside an array literal.`, {
+          suggestion: 'Pass a single array parameter directly: .isIn(param("xs")).',
+        });
+      }
+      return compared(lit(value, this.rt), this.rt);
+    });
     return this.#derive(freeze({ kind: "in", arg: this.node, values: freeze(list) }), nullable(BOOL, this.rt.nullable));
   }
 
@@ -2680,9 +2696,9 @@ const compared = (node: Node, rt: RType): Node => {
 
 
 /** A literal node of type `rt`, validated (S23, S25). */
-export function lit(value: unknown, rt: RType): Node {
+export function lit(value: unknown, rt: RType, what?: string): Node {
   // A type with no text, such as that of `ago()`, is not one a literal can be given.
-  const node: Node = freeze({ kind: "lit", type: rt.text, value: canonical(value, rt.text ? rt : ANY) });
+  const node: Node = freeze({ kind: "lit", type: rt.text, value: canonical(value, rt.text || rt.kind === "opaque" ? rt : ANY, what) });
   nodeType.set(node, nullable(rt, false));
   return node;
 }
@@ -2811,7 +2827,7 @@ export function rawFrom(written: readonly (string | Ex)[]): Ex {
 export function literal(value: unknown, type: unknown): Ex {
   const { rt } = typeSpec(type, "lit");
   if (value === null) return nullLit(rt, "lit");
-  return new Ex(lit(value, rt), "row", nullable(rt, false));
+  return new Ex(lit(value, rt, "lit()"), "row", nullable(rt, false));
 }
 
 /**

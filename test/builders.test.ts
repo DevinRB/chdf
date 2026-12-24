@@ -1183,8 +1183,8 @@ test("issue #114, #423: collate clauses, Date last/resample/dt.floor, and eventT
       "orderBy with collate": "no error",
     },
   );
-  // roll({ window }) without `on` defaults to the frame's eventTime role (§8.5), or fails with E-TYPE when unset.
-  assert.equal(code(() => probe.select((r) => ({ v: r.n.sum().roll({ window: "1h" }) }))), "E-TYPE");
+  // roll({ window }) without `on` defaults to the frame's eventTime role (§8.5), or fails with E-ROLE when unset (decision 0215).
+  assert.equal(code(() => probe.select((r) => ({ v: r.n.sum().roll({ window: "1h" }) }))), "E-ROLE");
   const withEvent = probe.withRoles({ eventTime: "ts" }).select((r) => ({ v: r.n.sum().roll({ window: "1h" }) }));
   assert.deepEqual((withEvent.toIR().root as any).exprs[0][1].scope.frame.on, { kind: "col", name: "ts" });
 });
@@ -2987,7 +2987,7 @@ test("L1, L2, L10, L11 [fixture]: (decision 0193, #580) builders validate center
     wf: chdf.windowFunnel({ window: "1h", conditions: [r.flag] }),
   }));
   assert.deepEqual(schema(wfRole), ["wf: UInt8"]);
-  assert.equal(code(() => tbl.agg((r) => ({ wf: chdf.windowFunnel({ window: "1h", conditions: [r.flag] }) }))), "E-TYPE");
+  assert.equal(code(() => tbl.agg((r) => ({ wf: chdf.windowFunnel({ window: "1h", conditions: [r.flag] }) }))), "E-ROLE");
 
   assert.equal(code(() => tbl.c.px.quantiles([])), "E-TYPE");
   assert.equal(code(() => tbl.c.px.quantiles([1.5])), "E-TYPE");

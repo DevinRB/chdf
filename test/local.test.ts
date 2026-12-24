@@ -7314,7 +7314,7 @@ test("L6, L10, S25, S26 [fixture]: (decision 0214, #620) LocalFrame.values() mat
     const recentVals = lf.values("tag", { window: "2d", now: "2026-01-10T12:00:00Z", dropNull: true, order: "value" });
     assert.equal(recentVals.complete, false);
     assert.deepEqual(recentVals.values.map((v) => v.value), ["alpha", "beta", "gamma"]);
-    assert.equal(codeOf(() => toLocal(fromRows([{ s: "a" }], { columns: { s: t.String } })).values("s", { window: "1d", now: "2026-01-10T00:00:00Z" })), "E-TYPE");
+    assert.equal(codeOf(() => toLocal(fromRows([{ s: "a" }], { columns: { s: t.String } })).values("s", { window: "1d", now: "2026-01-10T00:00:00Z" })), "E-ROLE");
   } finally {
     await ch.disconnect();
     db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
@@ -7541,4 +7541,89 @@ test("S1, L7 [fixture]: (decision 0214, #620) LocalFrame proof propagation (dedu
     .sortBy("lid")
     .collect();
   assert.deepEqual(totalOut.col("rn").toArray(), [1n, 2n, 3n]);
+});
+
+test("L9, L12, L15, S1, S25 [fixture]: LocalFrame #623 diagnostics align with Frame across withRoles(), param() search, advise(), and missing-eventTime E-ROLE (#623)", () => {
+  const lf = fromRows(
+    [
+      { id: 1, sym: "AAPL", ts: new Date("2025-01-01T00:00:00Z"), px: 100, ok: true },
+      { id: 2, sym: "MSFT", ts: new Date("2025-01-01T01:00:00Z"), px: 200, ok: false },
+    ],
+    { columns: { id: t.UInt32, sym: t.String, ts: t.DateTime64(3, "UTC"), px: t.Float64, ok: t.Bool } },
+  ).toLocal();
+
+  // Item 1: LocalFrame.withRoles({ uniqueKeys: true }) suggests entityKeys (not eventTime), and unknown columns name the column + nearest()
+  assert.throws(
+    () => lf.withRoles({ uniqueKeys: true }),
+    (err) => {
+      assert.ok(err instanceof ChdfError);
+      assert.equal(err.code, "E-TYPE");
+      assert.match(err.suggestion, /entityKeys/);
+      assert.doesNotMatch(err.suggestion, /eventTime/);
+      return true;
+    },
+  );
+  assert.throws(
+    () => lf.withRoles({ eventTime: "ts1" as never }),
+    (err) => {
+      assert.ok(err instanceof ChdfError);
+      assert.equal(err.code, "E-NAME");
+      assert.match(err.message, /"ts1"/);
+      assert.match(err.message, /Available columns:/);
+      assert.match(err.suggestion, /Did you mean "ts"\?/);
+      return true;
+    },
+  );
+
+  // Item 3: distinctValues() / valueCounts() support param(name) & param.optional(name) via #620, so the E-TYPE suggestion is truthful and non-contradictory
+  for (const verb of ["distinctValues", "valueCounts"] as const) {
+    const req = lf[verb]("sym", { search: param("q") }).bind({ q: "aa" }).collect();
+    assert.deepEqual(req.col("value").toArray(), ["AAPL"]);
+    const opt = lf[verb]("sym", { search: param.optional("q") }).collect();
+    assert.deepEqual(opt.col("value").toArray(), ["AAPL", "MSFT"]);
+    assert.throws(
+      () => lf[verb]("sym", { search: 123 as never }),
+      (err) => {
+        assert.ok(err instanceof ChdfError);
+        assert.equal(err.code, "E-TYPE");
+        assert.match(err.suggestion, /Pass a string, param\(name\), or param\.optional\(name\)/);
+        return true;
+      },
+    );
+  }
+
+  // Item 4: LocalFrame.advise() emits tailored A-NONUNIQUE-ORDER messages for unsorted limit() and dedup()
+  const limitAdv = lf.limit(1).advise().find((a) => a.code === "A-NONUNIQUE-ORDER");
+  assert.ok(limitAdv);
+  assert.match(limitAdv.message, /limit\(\) has no preceding sortBy\(\)/);
+  assert.match(limitAdv.suggestion ?? "", /\.sortBy\(\.\.\.\)/);
+  assert.doesNotMatch(limitAdv.suggestion ?? "", /tieBreakSeq/);
+
+  const dedupAdv = lf.dedup("sym").advise().find((a) => a.code === "A-NONUNIQUE-ORDER");
+  assert.ok(dedupAdv);
+  assert.match(dedupAdv.message, /dedup\(\) \(limitBy\(1\)\) on "sym" has no preceding sortBy\(\)/);
+  assert.match(dedupAdv.suggestion ?? "", /\.sortBy\(\.\.\.\)/);
+  assert.match(dedupAdv.suggestion ?? "", /\.latestBy\(/);
+  assert.doesNotMatch(dedupAdv.suggestion ?? "", /tieBreakSeq/);
+
+  // Item 5: LocalFrame missing { on } without eventTime throws E-ROLE consistently with withRoles({ eventTime }) suggestion
+  for (const [label, run] of [
+    ["last()", () => lf.last("1h")],
+    ["resample()", () => lf.resample("1h")],
+    ["roll({ window })", () => lf.assign((r) => ({ s: r.px.sum().roll({ window: "1h" }) }))],
+    ["windowFunnel()", () => lf.agg((r) => ({ wf: windowFunnel({ window: "1h", conditions: [r.ok] }) }))],
+    ["values({ window })", () => lf.values("sym", { window: "1h", now: "2025-01-01T02:00:00Z" })],
+  ] as const) {
+    assert.throws(
+      run,
+      (err) => {
+        assert.ok(err instanceof ChdfError, label);
+        assert.equal(err.code, "E-ROLE", label);
+        assert.match(err.message, /no eventTime role/, label);
+        assert.match(err.suggestion, /withRoles\(\{ eventTime: column \}\)/, label);
+        return true;
+      },
+      label,
+    );
+  }
 });

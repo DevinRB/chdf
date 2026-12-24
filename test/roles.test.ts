@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import verbs from "../spec/data/verbs.json" with { type: "json" };
 import type { CatalogSnapshot, FrameRoles, RoleOverlayInput, Roles, TableRoles } from "../spec/contracts.ts";
-import { ChdfError, canonicalize, catalog, count, expr, loadPlan, param, planHash, rolesOf, t, tableRef, toSource } from "../src/index.ts";
+import { ChdfError, canonicalize, catalog, count, expr, loadPlan, param, planHash, rolesOf, t, tableRef, toSource, windowFunnel } from "../src/index.ts";
 import { parseOverlay } from "../src/pull.ts";
 import type { Fr } from "../src/frame.ts";
 import { hashOf } from "../src/plan.ts";
@@ -441,13 +441,13 @@ test("§8.1: withRoles replaces specified roles per column and clears dependent 
   assert.equal(refusal(() => bare.withRoles({ eventTime: "ts", tieBreakSeq: "seq", uniqueOrder: true })), undefined);
 });
 
-test("§8.1, §8.5: last() defaults to the frame's eventTime role and fails with E-TYPE when no eventTime is present", () => {
+test("§8.1, §8.5: last() defaults to the frame's eventTime role and fails with E-ROLE when no eventTime is present", () => {
   const frame = trades({}, { eventTime: "ts" });
   assert.equal(bytes(frame.last("1h")), bytes(frame.last("1h", { on: "ts" })));
   // The role as the frame has it where the verb is called: under its new name after a rename, and gone after a drop.
   assert.equal(bytes(frame.rename({ ts: "at" }).last("1h")), bytes(frame.rename({ ts: "at" }).last("1h", { on: "at" })));
   for (const none of [frame.drop("ts"), trades({}), tableRef("m", "t", { ts: t.DateTime64(3, "UTC") })]) {
-    assert.equal(refusal(() => none.last("1h"))?.message, "E-TYPE: last() requires a time column, but no { on } option was passed and the frame has no eventTime role. Pass { on }, or declare the eventTime role.");
+    assert.equal(refusal(() => none.last("1h"))?.message, "E-ROLE: last() requires a time column, but no { on } option was passed and the frame has no eventTime role. Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).");
   }
 });
 
@@ -1699,3 +1699,109 @@ test("L12 [fixture]: (decision 0201, #597) A-ROLE-DERIVED advises on single-meas
     0,
   );
 });
+
+test("L12, S1 [fixture]: withRoles() uniqueKeys/missing-column diagnostics and missing-eventTime E-ROLE consistency (#623)", () => {
+  const tbl = tableRef("m", "events", {
+    ts: t.DateTime64(3, "UTC"),
+    sym: t.String,
+    seq: t.UInt64,
+    qty: t.Float64,
+    ok: t.Bool,
+  });
+
+  // Item 1a: uniqueKeys: true without entityKeys suggests entityKeys, NOT eventTime!
+  assert.throws(
+    () => tbl.withRoles({ uniqueKeys: true }),
+    (err) => {
+      assert.ok(err instanceof ChdfError);
+      assert.equal(err.code, "E-TYPE");
+      assert.match(err.message, /uniqueKeys requires entityKeys/);
+      assert.match(err.suggestion, /entityKeys/);
+      assert.doesNotMatch(err.suggestion, /eventTime/);
+      return true;
+    },
+  );
+  // Same for catalog.annotate()
+  const cat = catalog(snapshot(NONE, NONE));
+  assert.throws(
+    () => cat.annotate([{ database: "m", table: "quotes", roles: { uniqueKeys: true } }]),
+    (err) => {
+      assert.ok(err instanceof ChdfError);
+      assert.equal(err.code, "E-TYPE");
+      assert.match(err.message, /uniqueKeys requires entityKeys/);
+      assert.match(err.suggestion, /entityKeys/);
+      assert.doesNotMatch(err.suggestion, /eventTime/);
+      return true;
+    },
+  );
+  // catalog.annotate() missing column gives nearest() suggestion when close
+  assert.throws(
+    () => cat.annotate([{ database: "m", table: "trades", roles: { eventTime: "t2x" } }]),
+    (err) => {
+      assert.ok(err instanceof ChdfError);
+      assert.equal(err.code, "E-NAME");
+      assert.match(err.message, /"t2x"/);
+      assert.match(err.suggestion, /Did you mean "t2"\?/);
+      return true;
+    },
+  );
+
+  // Item 1b: withRoles() referencing nonexistent columns across every role field names the missing column, lists available columns, and suggests nearest()
+  for (const [label, roles, missing, near] of [
+    ["eventTime", { eventTime: "ts1" }, "ts1", "ts"],
+    ["entityKeys", { entityKeys: ["sym1"] }, "sym1", "sym"],
+    ["tieBreakSeq", { eventTime: "ts", tieBreakSeq: "seq1" }, "seq1", "seq"],
+    ["measures", { measures: { qty1: { kind: "additive" } } }, "qty1", "qty"],
+    ["dimensions", { dimensions: { sym1: {} } }, "sym1", "sym"],
+    ["identifiers", { identifiers: { sym1: "ticker" } }, "sym1", "sym"],
+    ["knownAt", { knownAt: "ts1" }, "ts1", "ts"],
+    ["recordedAt", { recordedAt: "ts1" }, "ts1", "ts"],
+    ["validInterval", { validInterval: ["ts", "ts1"] }, "ts1", "ts"],
+    ["far-away missing name", { eventTime: "completely_absent" }, "completely_absent", undefined],
+  ] as const) {
+    assert.throws(
+      () => tbl.withRoles(roles as never),
+      (err) => {
+        assert.ok(err instanceof ChdfError, label);
+        assert.equal(err.code, "E-NAME", label);
+        assert.match(err.message, new RegExp(JSON.stringify(missing)), label);
+        assert.match(err.message, /Available columns:/, label);
+        if (near !== undefined) {
+          assert.equal(err.suggestion, `Did you mean ${JSON.stringify(near)}?`, label);
+        }
+        return true;
+      },
+      label,
+    );
+  }
+
+  // Item 5: Missing eventTime clock role throws E-ROLE consistently across last(), resample(), roll({ window }), and windowFunnel()
+  for (const [label, run] of [
+    ["last()", () => tbl.last("1h")],
+    ["resample()", () => tbl.resample("1h").agg(() => ({ n: count() }))],
+    ["roll({ window })", () => tbl.select((r) => ({ s: r.qty.sum().roll({ window: "1h" }) }))],
+    ["windowFunnel()", () => tbl.agg((r) => ({ wf: windowFunnel({ window: "1h", conditions: [r.ok] }) }))],
+  ] as const) {
+    assert.throws(
+      run,
+      (err) => {
+        assert.ok(err instanceof ChdfError, label);
+        assert.equal(err.code, "E-ROLE", label);
+        assert.match(err.message, /no eventTime role/, label);
+        assert.equal(err.suggestion, "Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).", label);
+        return true;
+      },
+      label,
+    );
+  }
+
+  // Order-dependent operations without orderBy / eventTime continue to throw E-ORDER per S1
+  for (const [label, run] of [
+    ["first()", () => tbl.agg((r) => ({ f: r.qty.first() })).sql()],
+    ["cum()", () => tbl.assign((r) => ({ c: r.qty.sum().cum() })).sql()],
+    ["shift()", () => tbl.assign((r) => ({ p: r.qty.shift(1) })).sql()],
+  ] as const) {
+    assert.equal(refusal(run)?.code, "E-ORDER", label);
+  }
+});
+

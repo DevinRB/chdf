@@ -210,3 +210,74 @@ test("§3.1 rule 4: invalid or non-exact durations fail with E-TYPE without roun
   assert.deepEqual(fixedDuration("5m"), duration("5m"));
   for (const input of ["1mo", "1q", "1y", [1, "month"]]) assert.equal(code(() => fixedDuration(input)), "E-TYPE", JSON.stringify(input));
 });
+
+test("S15, S23 [fixture]: composite/opaque literal errors describe the true cause and precision-excess timestamps include actionable suggestions (#623)", () => {
+  const errOf = (value: unknown, rt: RType, what?: string): ChdfError => {
+    try {
+      canonical(value, rt, what);
+    } catch (err) {
+      assert.ok(err instanceof ChdfError);
+      return err;
+    }
+    assert.fail(`Expected ChdfError for ${inspect(value)} as ${rt.text || rt.kind}`);
+  };
+
+  // Item 2: Map, Tuple, JSON, nested Array, and opaque literals must NOT blame missing frame schema (`tableRef(...)`).
+  const mapErr = errOf({ a: 1 }, t.Map(t.String, t.Int64).rt, "lit()");
+  assert.equal(mapErr.code, "E-TYPE");
+  assert.match(mapErr.message, /composite type Map\(String, Int64\)/);
+  assert.doesNotMatch(mapErr.message, /tableRef/);
+  assert.match(mapErr.suggestion, /fn\.map/);
+
+  const tupleErr = errOf([1, "a"], t.Tuple(t.Int64, t.String).rt, "lit()");
+  assert.equal(tupleErr.code, "E-TYPE");
+  assert.match(tupleErr.message, /composite type Tuple\(Int64, String\)/);
+  assert.doesNotMatch(tupleErr.message, /tableRef/);
+  assert.match(tupleErr.suggestion, /fn\.tuple/);
+
+  const jsonErr = errOf({ a: 1 }, t.JSON.rt, "lit()");
+  assert.equal(jsonErr.code, "E-TYPE");
+  assert.match(jsonErr.message, /composite type JSON/);
+  assert.doesNotMatch(jsonErr.message, /tableRef/);
+  assert.match(jsonErr.suggestion, /cast\(t\.JSON\)|sql`/);
+
+  const nestedArrErr = errOf([[1]], t.Array(t.Array(t.UInt8)).rt, "lit()");
+  assert.equal(nestedArrErr.code, "E-TYPE");
+  assert.doesNotMatch(nestedArrErr.message, /tableRef/);
+  assert.match(nestedArrErr.suggestion, /fn\.array/);
+
+  const opaqueErr = errOf("x", t.opaque("Point").rt, "lit()");
+  assert.equal(opaqueErr.code, "E-TYPE");
+  assert.match(opaqueErr.message, /opaque type Point/);
+  assert.doesNotMatch(opaqueErr.message, /tableRef/);
+
+  // Truly untyped (`any`) column still suggests giving the frame a schema with tableRef(...).
+  const anyErr = errOf(1, { kind: "any", nullable: true, text: "" });
+  assert.equal(anyErr.code, "E-TYPE");
+  assert.match(anyErr.message, /has type unknown/);
+  assert.match(anyErr.suggestion, /tableRef\(database, table, columns\)/);
+
+  // Item 6: Date, InstantValue, and ISO string with excess precision against DateTime / DateTime64 give actionable suggestions.
+  const dt0Date = errOf(new Date("2025-06-15T12:30:45.123Z"), t.DateTime("UTC").rt);
+  assert.equal(dt0Date.code, "E-TYPE");
+  assert.match(dt0Date.message, /2025-06-15T12:30:45\.123Z has more precision than DateTime\('UTC'\)\./);
+  assert.match(dt0Date.suggestion, /now\(\)/);
+  assert.match(dt0Date.suggestion, /2025-06-15T12:30:45Z/);
+  assert.match(dt0Date.suggestion, /truncate milliseconds/);
+
+  const dt1Date = errOf(new Date("2025-06-15T12:30:45.123Z"), t.DateTime64(1, "UTC").rt);
+  assert.equal(dt1Date.code, "E-TYPE");
+  assert.match(dt1Date.suggestion, /now\(\)/);
+  assert.match(dt1Date.suggestion, /DateTime64\(3\)/);
+
+  const dt0Iso = errOf("2025-06-15T12:30:45.5Z", t.DateTime("UTC").rt);
+  assert.equal(dt0Iso.code, "E-TYPE");
+  assert.match(dt0Iso.suggestion, /2025-06-15T12:30:45Z/);
+  assert.match(dt0Iso.suggestion, /DateTime64\(1\)/);
+
+  const dt3Iso = errOf("2025-06-15T12:30:45.123456Z", t.DateTime64(3, "UTC").rt);
+  assert.equal(dt3Iso.code, "E-TYPE");
+  assert.match(dt3Iso.suggestion, /at most 3 fractional second digits/);
+  assert.match(dt3Iso.suggestion, /DateTime64\(6\)/);
+});
+

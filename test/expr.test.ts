@@ -2232,3 +2232,63 @@ test("L5, L8, S1, S15, S23 [fixture]: (decision 0206, #612) live ClickHouse and 
   }
 });
 
+test("S15, S23, S26 [fixture]: composite lit(), precision-0 Date comparison, and isIn([param(...)]) produce clear actionable errors (#623)", () => {
+  const tbl = tableRef("m", "events", {
+    id: t.UInt64,
+    sym: t.String,
+    ts: t.DateTime("UTC"),
+  });
+
+  // Item 2: composite literals fail naming lit() and composite type, not tableRef(...)
+  for (const [label, run, expectedType] of [
+    ["Map", () => lit({ a: 1 } as never, t.Map(t.String, t.Int64)), /lit\(\) has composite type Map\(String, Int64\)/],
+    ["Tuple", () => lit([1, "a"] as never, t.Tuple(t.Int64, t.String)), /lit\(\) has composite type Tuple\(Int64, String\)/],
+    ["JSON", () => lit({ a: 1 } as never, t.JSON), /lit\(\) has composite type JSON/],
+  ] as const) {
+    assert.throws(
+      run,
+      (err) => {
+        assert.ok(err instanceof ChdfError, label);
+        assert.equal(err.code, "E-TYPE", label);
+        assert.match(err.message, expectedType, label);
+        assert.doesNotMatch(err.message, /tableRef/, label);
+        return true;
+      },
+      label,
+    );
+  }
+
+  // Item 6: r.ts.ge(new Date()) with ms against DateTime('UTC') carries now()/ISO/truncation suggestion
+  assert.throws(
+    () => tbl.filter((r) => r.ts.ge(new Date("2025-01-01T00:00:00.250Z"))),
+    (err) => {
+      assert.ok(err instanceof ChdfError);
+      assert.equal(err.code, "E-TYPE");
+      assert.match(err.message, /has more precision than DateTime\('UTC'\)/);
+      assert.match(err.suggestion, /now\(\)/);
+      assert.match(err.suggestion, /2025-01-01T00:00:00Z/);
+      assert.match(err.suggestion, /truncate milliseconds/);
+      return true;
+    },
+  );
+
+  // Item 7: Placeholder or typed param inside isIn([...]) / notIn([...]) throws E-PARAM with .isIn(param("xs")) suggestion
+  for (const [label, run] of [
+    ["untyped required param in isIn array", () => tbl.filter((r) => r.sym.isIn([param("a")] as never))],
+    ["untyped optional param in isIn array", () => tbl.filter((r) => r.sym.isIn([param.optional("a")] as never))],
+    ["mixed literal and param in isIn array", () => tbl.filter((r) => r.sym.isIn(["AAPL", param("a")] as never))],
+    ["typed param in isIn array", () => tbl.filter((r) => r.sym.isIn([param("a", t.String)] as never))],
+    ["param in notIn array", () => tbl.filter((r) => r.id.notIn([param("a")] as never))],
+  ] as const) {
+    assert.throws(
+      run,
+      (err) => {
+        assert.ok(err instanceof ChdfError, label);
+        assert.equal(err.code, "E-PARAM", label);
+        assert.equal(err.suggestion, 'Pass a single array parameter directly: .isIn(param("xs")).', label);
+        return true;
+      },
+      label,
+    );
+  }
+});
