@@ -62,7 +62,7 @@ import { buildResolvedDictionaries, catalog as buildCatalog } from "./catalog.ts
 import { paramName } from "./classify.ts";
 import { getArrowCodec } from "./codec.ts";
 import { ChdfError, attachErrorLocation, fail, notYet } from "./errors.ts";
-import { lawText } from "./evidence.ts";
+import { approximateColumns, lawText } from "./evidence.ts";
 import {
   attachRequestLimits,
   attachRequestObserver,
@@ -81,7 +81,7 @@ import {
   validateTraceparentHook,
   type CacheEntryTags,
 } from "./http-wire.ts";
-import { Ex, Placeholder, count as countImpl, dictGetImpl, lit, row, type Node } from "./expr.ts";
+import { Ex, Placeholder, count as countImpl, dictGetImpl, lit, row } from "./expr.ts";
 import { INSPECT, formatEstimate, formatProfile, formatTablePreview, formatValueList } from "./format.ts";
 import { catalogSources } from "./info.ts";
 import { Fr, Table, UnopenedTable, attachFrame, boundFrame, cacheOf, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
@@ -89,7 +89,6 @@ import type { PlanNode } from "./plan.ts";
 import { OVERFLOW_SETTING_NAME, buildDoctorReport, defaultCapabilities, type DoctorDiagnostic } from "./probe.ts";
 import { STATEMENTS, snapshotOf, type Row as PullRow } from "./pull.ts";
 import { BYTE_SIZE, IS_DETACHED, SLICE, WITH_META, unwrapDtype, type TableImpl } from "./result.ts";
-import { walkExpr } from "./rewrite.ts";
 import { decodeRowBinary, decodeRowBinaryRaw, parseDtype } from "./rowbinary.ts";
 import { quote as quoteIdent, userName, type Col, type Compiled, type CompiledCheck } from "./sql.ts";
 import { given, takes } from "./takes.ts";
@@ -499,33 +498,6 @@ async function runChecks(
 function resolveLedger(ledger: Ledger): Ledger {
   if (!ledger.laws.some((l) => l.pending)) return ledger;
   return F({ laws: F(ledger.laws.map((l) => (l.pending ? (() => { const { pending: _p, ...rest } = l; return F(rest); })() : l))), entries: ledger.entries });
-}
-
-const exprIsApprox = (root: Node, approxInput: ReadonlySet<string>): boolean =>
-  walkExpr(root, (n) => ((n as Node).kind === "agg" && (n as Extract<Node, { kind: "agg" }>).options.approx === true) || (n.kind === "col" && approxInput.has(n.name!)));
-
-function approximateColumns(frame: Fr): readonly string[] {
-  const walk = (node: PlanNode): Set<string> => {
-    if (node.kind === "aggregate") { const prev = walk(node.source); return new Set([...node.keys, ...node.measures].filter(([, e]) => exprIsApprox(e, prev)).map(([n]) => n)); }
-    if (node.kind === "project") {
-      const prev = walk(node.source);
-      if (node.mode !== "assign") return new Set(node.exprs.filter(([, e]) => exprIsApprox(e, prev)).map(([n]) => n));
-      const out = new Set(prev);
-      for (const [name, expr] of node.exprs) if (exprIsApprox(expr, prev)) out.add(name); else out.delete(name);
-      return out;
-    }
-    if (node.kind === "drop") { const out = walk(node.source); for (const n of node.names) out.delete(n); return out; }
-    if (node.kind === "rename") { const m = new Map(node.pairs); return new Set([...walk(node.source)].map((n) => m.get(n) ?? n)); }
-    if (node.kind === "join" || node.kind === "asofJoin") {
-      const out = new Set(walk(node.left));
-      for (const n of walk(node.right)) if (!node.on.includes(n)) { out.add(n); out.add(`${n}${node.rightSuffix}`); }
-      return out;
-    }
-    if (node.kind === "union") return new Set(node.inputs.flatMap((inp) => [...walk(inp)]));
-    return "source" in node ? walk(node.source) : new Set();
-  };
-  const approx = walk(frame.node);
-  return F(approx.size ? (frame.cols.length ? frame.cols.map((c) => c.name).filter((n) => approx.has(n)) : [...approx]) : []);
 }
 
 function collectSources(root: PlanNode): readonly string[] {
@@ -1308,7 +1280,7 @@ export function buildConnection(
       complete: badModes.length ? "unknown" : true,
       ...(badModes.length ? { incomplete: { reason: "overflow" as const, modes: Object.freeze(badModes) } } : {}),
       order: proofOf(f).totalOrder ? "total" : "arbitrary",
-      approximate: approximateColumns(f),
+      approximate: approximateColumns(f.node, f.cols),
       ...(c.asOf ? { asOf: c.asOf } : {}),
       cache: "none",
       advice: f.advise(),

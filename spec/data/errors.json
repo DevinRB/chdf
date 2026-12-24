@@ -100,7 +100,7 @@
     },
     "E-MANIFEST": {
       "when": "Unsupported manifest or endpoint schema version, or missing, malformed, or invalid detached manifest signature (§12.4)",
-      "fix": "Re-seal with a supported manifest version (\"1.0\" or legacy \"0.5\") and supply the matching detached signature, key, and keyId."
+      "fix": "Re-seal with a supported manifest version (\"1.1\", \"1.0\", or legacy \"0.5\") and supply the matching detached signature, key, and keyId."
     },
     "E-INTERNAL": {
       "when": "The kernel rejected a compiler pass's output (compiler bug)",

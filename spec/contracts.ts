@@ -5461,7 +5461,8 @@ export interface ResultMeta {
   /** Why `complete` is not `true`. */
   readonly incomplete?:
     | { readonly reason: "limit" }
-    | { readonly reason: "overflow"; readonly modes: readonly OverflowMode[] };
+    | { readonly reason: "overflow"; readonly modes: readonly OverflowMode[] }
+    | { readonly reason: "unverified" };
   /** "arbitrary" when no sort made the order total (S2). */
   readonly order: "total" | "arbitrary";
   /** Names of columns produced by approximate reductions. */
@@ -6187,6 +6188,8 @@ interface SealedEntryBase {
   readonly searchParam?: ParamName;
   /** Static governance provenance recorded at seal time: ledger, causality check, advisories, and active roles (§12.2, decision 0131). */
   readonly governance?: SealedGovernance;
+  /** Names of output columns produced by approximate reductions; emitted only on `sealVersion: "1.1"` manifests when non-empty (decision 0195). */
+  readonly approximate?: readonly string[];
 }
 
 /** Static governance audit summary embedded per query in `SealManifest` (§12.2, decision 0131). */
@@ -6221,31 +6224,31 @@ export interface SealedDirectEntry extends SealedEntryBase {
   readonly settings: readonly (readonly [name: string, value: string])[];
 }
 
-/** Frozen v1.0 sealed query manifest (§12.2, §12.4, decision 0142). */
+/** Frozen v1.0 / v1.1 sealed query manifest (§12.2, §12.4, decisions 0142, 0195). */
 export type SealManifest =
   | {
-      readonly sealVersion: "1.0";
+      readonly sealVersion: "1.0" | "1.1";
       readonly target: "endpoints";
       readonly queries: readonly SealedRouteEntry[];
       readonly generatedAt?: string;
       readonly migratedFrom?: "0.5";
     }
   | {
-      readonly sealVersion: "1.0";
+      readonly sealVersion: "1.0" | "1.1";
       readonly target: "handlers";
       readonly queries: readonly SealedRouteEntry[];
       readonly generatedAt?: string;
       readonly migratedFrom?: "0.5";
     }
   | {
-      readonly sealVersion: "1.0";
+      readonly sealVersion: "1.0" | "1.1";
       readonly target: "views";
       readonly queries: readonly SealedViewEntry[];
       readonly generatedAt?: string;
       readonly migratedFrom?: "0.5";
     }
   | {
-      readonly sealVersion: "1.0";
+      readonly sealVersion: "1.0" | "1.1";
       readonly target: "direct";
       readonly queries: readonly SealedDirectEntry[];
       readonly generatedAt?: string;
@@ -6461,6 +6464,13 @@ export interface SealedClientOptions {
   readonly paramsInBody?: boolean;
   /** HTTP method for `"endpoints"` / `"handlers"` routes: `"POST"` (default), `"GET"`, or `"auto"` (`GET` when `!paramsInBody` and URL `<= 1800` bytes, §12.2, decision 0170). */
   readonly method?: "POST" | "GET" | "auto";
+  /**
+   * Assert that the server login's overflow modes (`result_overflow_mode`, `read_overflow_mode`,
+   * `timeout_overflow_mode`) are configured to `'throw'`. When omitted or `false`, `run()` and
+   * `stream()` report `meta.complete: "unknown"` (`incomplete: { reason: "unverified" }`) per L6
+   * because the sealed client cannot observe server overflow settings directly (decision 0195).
+   */
+  readonly assumeThrowOverflow?: boolean;
 }
 
 /** Structured audit event emitted by `createSealedHandler()` request/response/error hooks (§12.2, decision 0147). */
