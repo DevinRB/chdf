@@ -1124,13 +1124,20 @@ test("reference interpreter matches pinned engine output for all dogfood queries
   for (const question of questions) {
     const pinned = pinnedRows(question.id);
     if (!pinned) continue;
-    const plan = JSON.parse(JSON.stringify(question.frame().toIR())) as Plan;
+    const frame = question.frame();
+    const plan = JSON.parse(JSON.stringify(frame.toIR())) as Plan;
     if (/"kind":"(call|aggCall|raw|dictGet)"/.test(JSON.stringify(plan))) {
       server.add(question.id);
       continue;
     }
+    const bindings = new Map<string, unknown>();
+    for (const p of frame.sql({ now: NOW }).params) {
+      if (p.name.startsWith("_chdf_")) continue;
+      const ty = parseType(p.type);
+      bindings.set(p.name, ty.kind === "float" ? Number(p.value) : ty.kind === "bool" ? p.value === "1" || p.value === "true" : p.value);
+    }
     // As of the fixture's now, which the report gives every question (§11.3).
-    const answer = interpret(plan, tables, new Map(), undefined, false, BigInt(Date.parse(NOW)) * 1_000_000n);
+    const answer = interpret(plan, tables, bindings, undefined, false, BigInt(Date.parse(NOW)) * 1_000_000n);
     if (question.id === "workflow-collection-and-subquery-summary") {
       // dogfood/report.ts emits canonical ClickHouse array literals (['a','b'], []),
       // while groupUniqArray/stringAgg().distinct() order and any()/anyLast() picks are unspecified (S10, decisions 0177, 0178).
