@@ -355,6 +355,14 @@ function viewArgNode(key: string, value: unknown): ReturnType<typeof lit> {
   if (typeof value === "number") return lit(value, Number.isSafeInteger(value) ? t.Int64.rt : t.Float64.rt);
   if (typeof value === "string") return lit(value, t.String.rt);
   if (value instanceof Date) return lit(value, t.DateTime64(3, "UTC").rt);
+  if (isDateLike(value)) return lit(value, t.Date32.rt);
+  if (isInstantLike(value)) return lit(value, t.DateTime64(value.precision, "UTC").rt);
+  if (isDecimalLike(value)) {
+    const digits = (value.unscaled < 0n ? -value.unscaled : value.unscaled).toString().length;
+    const minP = Math.max(digits, value.scale + 1, 1);
+    if (minP > 76) fail("E-TYPE", `view argument ${JSON.stringify(key)} exceeds Decimal256 precision.`);
+    return lit(value, t.Decimal(minP <= 38 ? 38 : 76, value.scale).rt);
+  }
   return fail("E-TYPE", value === null ? `view argument ${JSON.stringify(key)} cannot be null without a typed expression.` : `Unsupported value for view argument ${JSON.stringify(key)}.`);
 }
 

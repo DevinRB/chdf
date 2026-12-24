@@ -1,0 +1,29 @@
+-- value-roundtrip-window-spec: Since a collected Table cutoff instant, what are the top two completed runs per workflow with reusable WindowSpec formula windows, lags, leads, and decimal scaling?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .filter(created_at.ge($since), created_at.startOfMonth().ge(20454:Date32))
+--     .assign(wf_total_s: duration_s.sum().over(by: [workflow]), cum_s: duration_s.sum().cum(by: [workflow], orderBy: [created_at.asc(), id.asc()]), roll2_s: duration_s.mean().roll(rows: 2, orderBy: [created_at.asc(), id.asc()], by: [workflow], minPeriods: 1).round(decimals: 2), prev_s: duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()]), next_s: duration_s.shift(-1, by: [workflow], orderBy: [created_at.asc(), id.asc()]), scaled_unit: 1.00:Decimal(10, 2))
+--     .filter(rowNumber(orderBy: [created_at.asc(), id.asc()]).over(by: [workflow]).le(2:UInt64))
+--     .select(workflow: workflow, id: id, duration_s: duration_s, wf_total_s: wf_total_s, cum_s: cum_s, roll2_s: roll2_s, prev_s: prev_s, next_s: next_s, scaled_unit: scaled_unit)
+--     .sortBy(workflow.asc(), id.asc())
+--     .expect(law.causal('time', allowLookahead: ['next_s', 'wf_total_s']))
+-- plan 21972dc44a6627508d044992aed7f086
+SELECT _chdf_2.`_chdf_b1` AS `workflow`, _chdf_2.`_chdf_b0` AS `id`, _chdf_2.`_chdf_b3` AS `duration_s`, _chdf_2.`_chdf_b4` AS `wf_total_s`, _chdf_2.`_chdf_b5` AS `cum_s`, _chdf_2.`_chdf_b6` AS `roll2_s`, _chdf_2.`_chdf_b7` AS `prev_s`, _chdf_2.`_chdf_b8` AS `next_s`, _chdf_2.`_chdf_b9` AS `scaled_unit` FROM (SELECT _chdf_1.`_chdf_a0` AS `_chdf_b0`, _chdf_1.`_chdf_a1` AS `_chdf_b1`, _chdf_1.`_chdf_a2` AS `_chdf_b2`, _chdf_1.`_chdf_a3` AS `_chdf_b3`, _chdf_1.`_chdf_a4` AS `_chdf_b4`, _chdf_1.`_chdf_a5` AS `_chdf_b5`, _chdf_1.`_chdf_a6` AS `_chdf_b6`, _chdf_1.`_chdf_a7` AS `_chdf_b7`, _chdf_1.`_chdf_a8` AS `_chdf_b8`, _chdf_1.`_chdf_a9` AS `_chdf_b9`, toUInt8(ifNull((row_number() OVER (PARTITION BY _chdf_1.`_chdf_a1` ORDER BY _chdf_1.`_chdf_a2` ASC NULLS LAST, _chdf_1.`_chdf_a0` ASC NULLS LAST) <= {_chdf_p5:UInt64}), 0)) AS `_chdf_b10` FROM (SELECT _chdf_0.`id` AS `_chdf_a0`, _chdf_0.`workflow` AS `_chdf_a1`, _chdf_0.`created_at` AS `_chdf_a2`, _chdf_0.`duration_s` AS `_chdf_a3`, ifNull(sum(_chdf_0.`duration_s`) OVER (PARTITION BY _chdf_0.`workflow`), 0) AS `_chdf_a4`, ifNull(sum(_chdf_0.`duration_s`) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 0) AS `_chdf_a5`, roundBankers(if(count() OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) >= 1, avgOrNull(toUInt128(_chdf_0.`duration_s`)) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), NULL), {_chdf_p3:Int8}) AS `_chdf_a6`, lagInFrame(toNullable(_chdf_0.`duration_s`), 1, NULL) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS `_chdf_a7`, leadInFrame(toNullable(_chdf_0.`duration_s`), 1, NULL) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS `_chdf_a8`, {_chdf_p4:Decimal(10, 2)} AS `_chdf_a9` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) AND (_chdf_0.`created_at` >= {since:DateTime('UTC')}) AND (addDays((toDate32(_chdf_0.`created_at`, {_chdf_p1:String})), 1 - toInt32(toDayOfMonth((toDate32(_chdf_0.`created_at`, {_chdf_p1:String}))))) >= {_chdf_p2:Date32})) AS _chdf_1) AS _chdf_2 WHERE (_chdf_2.`_chdf_b10` = 1) ORDER BY _chdf_2.`_chdf_b1` ASC NULLS LAST, _chdf_2.`_chdf_b0` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 String = "UTC"
+-- _chdf_p2 Date32 = "20454"
+-- _chdf_p3 Int8 = "2"
+-- _chdf_p4 Decimal(10, 2) = "1.00"
+-- _chdf_p5 UInt64 = "2"
+-- since DateTime('UTC') = "1767225600"
+-- on the fixture:
+--   workflow	id	duration_s	wf_total_s	cum_s	roll2_s	prev_s	next_s	scaled_unit
+--   ci	101	48	331	48	48	\N	52	1.00
+--   ci	102	52	331	100	50	48	70	1.00
+--   dependabot-updates	108	55	108	55	55	\N	53	1.00
+--   dependabot-updates	109	53	108	108	54	55	\N	1.00
+--   dogfood	105	30	64	30	30	\N	34	1.00
+--   dogfood	106	34	64	64	32	30	\N	1.00

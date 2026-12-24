@@ -91,7 +91,7 @@
       }
     },
     "builtin-bare": {
-      "match": "\\b(abs|floordiv|divOrNull|divOrZero|isNaN|nanToNull|isFinite|isInfinite|finiteOrNull|cast|tryCast|concat|concatWs|ago|agoDate|dictGet|subquery|if|when|mapValues|shift|diff|pctChange|asc|desc|unbrand|nullIf|clamp|ln|exp|sqrt|erf|erfc|round|floor|ceil|sign|log2|log10|coalesce|greatest|least|keys|plus|minus|lastDayOfMonth|isEndOfMonth|addDays|addWeeks|addMonths|addYears|startOfWeek|startOfMonth|startOfQuarter|startOfYear|endOfWeek|endOfMonth|endOfQuarter|endOfYear|isNull|notNull|fillNull|jsonPath|jsonHas|jsonKeys|tupleAt|tupleField)(?=\\s*\\()",
+      "match": "\\b(abs|floordiv|divOrNull|divOrZero|isNaN|nanToNull|isFinite|isInfinite|finiteOrNull|cast|tryCast|concat|concatWs|ago|agoDate|dictGet|subquery|if|when|mapValues|shift|lag|lead|diff|pctChange|asc|desc|unbrand|nullIf|clamp|ln|exp|sqrt|erf|erfc|round|floor|ceil|sign|log2|log10|coalesce|greatest|least|keys|plus|minus|lastDayOfMonth|isEndOfMonth|addDays|addWeeks|addMonths|addYears|startOfWeek|startOfMonth|startOfQuarter|startOfYear|endOfWeek|endOfMonth|endOfQuarter|endOfYear|isNull|notNull|fillNull|jsonPath|jsonHas|jsonKeys|tupleAt|tupleField)(?=\\s*\\()",
       "captures": {
         "1": { "name": "support.function.builtin.chdf" }
       }

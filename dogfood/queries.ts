@@ -9,6 +9,7 @@
 // (either the fixture timestamp or the live run's timestamp).
 
 import { aggFn, ago, agoDate, all, any, coalesce, concat, concatWs, count, createModel, desc, dictGet, expr, fromRequest, greatest, law, lit, now, ntile, param, rank, rollup, rowNumber, safeValidateRequest, subquery, summarize, t, tableRef, validateRequest, when, where, window, windowFunnel, type AnyFrame, type TFloat } from "../src/index.ts";
+import { fromRows } from "../src/io.ts";
 import { analytics } from "../src/packs/analytics.ts";
 import { qf } from "../src/packs/qf.ts";
 import { ts } from "../src/packs/ts.ts";
@@ -1544,6 +1545,35 @@ export const questions: readonly Question[] = [
       return blockedPkgs
         .crossJoin(dailyRuns)
         .sortBy("number");
+    },
+  },
+  {
+    id: "value-roundtrip-window-spec",
+    asks: "Since a collected Table cutoff instant, what are the top two completed runs per workflow with reusable WindowSpec formula windows, lags, leads, and decimal scaling?",
+    // Exercises #612 (decision 0206): round-tripping Table DateValue/InstantValue/DecimalValue into filter/bind/lit
+    // and interpolating WindowSpec into expr``/where`` (.over, .cum, .roll, lag, lead, rowNumber).
+    frame: () => {
+      const seed = fromRows(
+        [{ day: "2026-01-01", since: "2026-01-01T00:00:00Z", scale: "1.00" }],
+        { columns: { day: t.Date, since: t.DateTime("UTC"), scale: t.Decimal(10, 2) } },
+      ).first()!;
+      const wWorkflow = window({ by: "workflow", orderBy: ["created_at", "id"] });
+      const wRoll2 = window({ by: "workflow", rows: 2, orderBy: ["created_at", "id"], minPeriods: 1 });
+      return completedRuns()
+        .filter((r) => [r.created_at.ge(param("since")), r.created_at.startOfMonth().ge(seed.day)])
+        .bind({ since: seed.since })
+        .assign({
+          wf_total_s: expr`sum(duration_s).over(${wWorkflow})`,
+          cum_s: expr`sum(duration_s).cum(${wWorkflow})`,
+          roll2_s: expr`mean(duration_s).roll(${wRoll2})`.round(2),
+          prev_s: expr`lag(duration_s, 1, ${wWorkflow})`,
+          next_s: expr`lead(duration_s, 1, ${wWorkflow})`,
+          scaled_unit: lit(seed.scale, t.Decimal(10, 2)),
+        })
+        .qualify(where`rowNumber(${wWorkflow}) <= 2`)
+        .select("workflow", "id", "duration_s", "wf_total_s", "cum_s", "roll2_s", "prev_s", "next_s", "scaled_unit")
+        .sortBy("workflow", "id")
+        .expect(law.causal({ allowLookahead: ["wf_total_s", "next_s"] }));
     },
   },
 ];

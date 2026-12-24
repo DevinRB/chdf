@@ -276,3 +276,9 @@ TS2769  untyped params without a typed sibling have no value type
 TS2769  lossy numeric widening Int64 + Float64 is rejected in when()
 TS2769  lossy numeric widening Decimal + Float64 is rejected in when()
 TS2769  empty array literals without a typed sibling have no element type
+TS2769  InstantValue cannot be compared to a Date column
+TS2769  DateValue cannot be compared to a DateTime column
+TS2769  DecimalValue cannot be compared to an Int64 column
+TS2345  DateValue cannot be passed to lit(..., t.DateTime64)
+TS2345  InstantValue cannot be passed to lit(..., t.Date)
+TS2345  DecimalValue cannot be passed to lit(..., t.Float64)
