@@ -1519,4 +1519,31 @@ export const questions: readonly Question[] = [
         .sortBy("workflow");
     },
   },
+  {
+    id: "blocked-package-date-pivot",
+    asks: "For blocked package-only issues (matched via array filter and mapped-key join retaining right issue numbers), how many blockers does each have alongside CI runs pivoted by UTC Date objects?",
+    // Exercises #613 (decision 0209): filter({ arrayCol: [...] }) exact array equality, mapped-key join({ on: { issue: "number" }, select: ["number", "title"] })
+    // keeping explicitly requested right key columns, and pivot() with UTC midnight JS Date values on a Date column.
+    frame: () => {
+      const pkgOnly = issues.filter({ labels: ["kind:package"] });
+      const blockedPkgs = needs
+        .leftJoin(pkgOnly, { on: { issue: "number" }, select: ["number", "title"] })
+        .filter((r) => r.number.notNull())
+        .groupBy("number", "title")
+        .agg({ blockers: count() });
+      const dailyRuns = completedRuns()
+        .assign((r) => ({ run_day: r.created_at.cast(t.Date32) }))
+        .pivot({
+          by: "workflow",
+          on: "run_day",
+          values: [new Date("2026-11-21T00:00:00Z"), new Date("2026-11-22T00:00:00Z")],
+          total: true,
+        })
+        .filter((r) => r.workflow.eq("ci"))
+        .drop("workflow");
+      return blockedPkgs
+        .crossJoin(dailyRuns)
+        .sortBy("number");
+    },
+  },
 ];

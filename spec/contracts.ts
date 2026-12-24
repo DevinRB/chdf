@@ -3763,6 +3763,19 @@ export type DictGetOptions =
       readonly default?: DictKeyInput | null;
     };
 
+/** Value accepted as an aggregate-grain dictionary lookup key or default expression (decision 0209). */
+type DictAggKeyInput = AggValue | number | bigint | string | boolean | Date | Placeholder<string, boolean>;
+
+type DictAggGetOptions =
+  | {
+      readonly orNull?: true;
+      readonly default?: never;
+    }
+  | {
+      readonly orNull?: false;
+      readonly default?: DictAggKeyInput | null;
+    };
+
 /**
  * Typed ClickHouse dictionary lookup (O-20, decision 0111). Safe in `loadPlan` safe mode (L11),
  * non-opaque to roles and causality, and validated offline against `CatalogSnapshot.dictionaries`
@@ -3781,6 +3794,18 @@ export declare function dictGet<T extends ValidType, N extends boolean = boolean
   key: DictKeyInput | readonly [DictKeyInput, ...DictKeyInput[]],
   options?: DictGetOptions,
 ): Expr<T, N>;
+export declare function dictGet(
+  dictionary: string,
+  attribute: string,
+  key: DictAggKeyInput | readonly [DictAggKeyInput, ...DictAggKeyInput[]],
+  options?: DictAggGetOptions,
+): Agg<TOpaque, boolean>;
+export declare function dictGet<T extends ValidType, N extends boolean = boolean>(
+  dictionary: string,
+  attribute: string,
+  key: DictAggKeyInput | readonly [DictAggKeyInput, ...DictAggKeyInput[]],
+  options?: DictAggGetOptions,
+): Agg<T, N>;
 
 /** Something a template may interpolate: an expression splices in, anything else binds as a parameter. */
 export type Interpolation = RowValue | number | bigint | string | boolean | Date | null;
@@ -4014,9 +4039,10 @@ export type WithRoleHints<
     }>;
 
 /**
- * Record-shorthand filter criteria (§5.2, decision 0080): each entry expands to
- * `eq` (literal or placeholder) or `isIn` (array), ANDed. Entries set to
- * `undefined` are skipped. Excludes `Typed` and `Placeholder` via brand tags.
+ * Record-shorthand filter criteria (§5.2, decisions 0080, 0209): each entry expands to
+ * `eq` (literal or placeholder) or `isIn` (array), ANDed. For `Array(...)` columns, a
+ * single array literal expands to `eq` and a non-empty list of arrays expands to `isIn`.
+ * Entries set to `undefined` are skipped. Excludes `Typed` and `Placeholder` via brand tags.
  */
 export type FilterRecord<S extends Schema> = {
   readonly [kindTag]?: never;
@@ -4570,23 +4596,19 @@ type JoinRightSide<L extends Schema, R extends Schema, On, How extends JoinHow, 
       }
     : Sel extends keyof R & string
       ? {
-          readonly [K in Exclude<Sel, RightKeys<On>> as K extends keyof L ? `${K}${RS}` : K]:
+          readonly [K in Sel as K extends keyof L ? `${K}${RS}` : K]:
             How extends "left" | "full" ? OuterCol<R[K]> : R[K];
         }
       : Sel extends readonly (infer K extends keyof R & string)[]
         ? {
-            readonly [P in Exclude<K, RightKeys<On>> as P extends keyof L ? `${P}${RS}` : P]:
+            readonly [P in K as P extends keyof L ? `${P}${RS}` : P]:
               How extends "left" | "full" ? OuterCol<R[P]> : R[P];
           }
         : Sel extends Record<string, (keyof R & string) | undefined>
           ? {
               readonly [Alias in keyof Sel & string as Exclude<Sel[Alias], undefined> extends never
                 ? never
-                : Alias extends RightKeys<On>
-                  ? Exclude<Sel[Alias], undefined> extends Alias
-                    ? never
-                    : Alias extends keyof L ? `${Alias}${RS}` : Alias
-                  : Alias extends keyof L ? `${Alias}${RS}` : Alias]:
+                : Alias extends keyof L ? `${Alias}${RS}` : Alias]:
                 How extends "left" | "full" ? OuterCol<R[Exclude<Sel[Alias], undefined>]> : R[Exclude<Sel[Alias], undefined>];
             }
           : unknown;

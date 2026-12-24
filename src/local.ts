@@ -927,6 +927,28 @@ function compareNonNull(a: unknown, ab: ChDtype, b: unknown, bb: ChDtype, forOrd
     }
     return compareUtf8(a, b);
   }
+  if (ab.kind === "array" && bb.kind === "array") {
+    const xs = a as readonly unknown[];
+    const ys = b as readonly unknown[];
+    const aEl = unwrapDtype(ab.item);
+    const bEl = unwrapDtype(bb.item);
+    const len = Math.min(xs.length, ys.length);
+    for (let i = 0; i < len; i++) {
+      const x = toInternal(xs[i], aEl);
+      const y = toInternal(ys[i], bEl);
+      if (x === null && y === null) continue;
+      if (x === null) return 1;
+      if (y === null) return -1;
+      const xNaN = typeof x === "number" && Number.isNaN(x);
+      const yNaN = typeof y === "number" && Number.isNaN(y);
+      if (xNaN && yNaN) continue;
+      if (xNaN) return 1;
+      if (yNaN) return -1;
+      const c = compareNonNull(x, aEl, y, bEl, forOrder);
+      if (c !== 0) return c;
+    }
+    return xs.length < ys.length ? -1 : xs.length > ys.length ? 1 : 0;
+  }
   return unsupported(`Comparison between ${ab.kind} and ${bb.kind} is not supported in toLocal().`);
 }
 
@@ -4821,6 +4843,14 @@ function localRestrictAgg(expr: Ex, pred: Ex): Ex {
         return Object.freeze({ ...node, arg: walk(node.arg) });
       case "builtin":
         return Object.freeze({ ...node, args: Object.freeze(node.args.map(walk)) });
+      case "dictGet":
+        return Object.freeze({
+          ...node,
+          keys: Object.freeze(node.keys.map(walk)),
+          ...(node.default !== undefined ? { default: walk(node.default) } : {}),
+        });
+      case "lambda":
+        return Object.freeze({ ...node, body: walk(node.body) });
       case "call":
         return Object.freeze({ ...node, params: Object.freeze(node.params.map(walk)), args: Object.freeze(node.args.map(walk)) });
       case "at":
@@ -5251,7 +5281,8 @@ class LocalFrameImpl {
         for (const [name, value] of plainEntries(pred, "filter")) {
           if (value === undefined) continue;
           const col = this.#ns[this.#has(name).info.name]!;
-          const expr = Array.isArray(value) ? col.isIn(value) : col.eq(resolveDeferred(value, scope));
+          const isInList = Array.isArray(value) && (col.rt.kind !== "array" || (value.length > 0 && value.every(Array.isArray)));
+          const expr = isInList ? col.isIn(value) : col.eq(resolveDeferred(value, scope));
           const node = closed(expr.node, "A predicate");
           validateNode(node, false, true);
           checkTemporalCasts(node, this.#cols);
@@ -6201,14 +6232,28 @@ class LocalFrameImpl {
     for (const val of pivotVals) {
       if (val === null || val === undefined) fail("E-TYPE", "pivot() values cannot contain null or undefined.");
       let rawName: string;
+      let cmpVal: unknown = val;
       if (typeof val === "string") rawName = val;
       else if (typeof val === "number" || typeof val === "bigint" || typeof val === "boolean") rawName = String(val);
-      else if (val instanceof Date) rawName = onCol.rt.kind === "date" ? val.toISOString().slice(0, 10) : val.toISOString();
-      else return fail("E-TYPE", "pivot() values must be scalar literals.");
+      else if (val instanceof Date) {
+        const ms = val.getTime();
+        if (!Number.isFinite(ms)) fail("E-TYPE", "pivot() values contain an invalid Date.");
+        if (onCol.rt.kind === "date") {
+          if (ms % 86_400_000 !== 0) {
+            fail("E-TYPE", `pivot() Date value ${val.toISOString()} has a time-of-day component and cannot match ${onCol.rt.text} (S15).`, {
+              suggestion: `Pass a calendar date string like ${JSON.stringify(val.toISOString().slice(0, 10))} or UTC midnight Date.`,
+            });
+          }
+          rawName = val.toISOString().slice(0, 10);
+          cmpVal = rawName;
+        } else {
+          rawName = val.toISOString();
+        }
+      } else return fail("E-TYPE", "pivot() values must be scalar literals.");
       const colName = localColName(rawName, "pivot");
       if (seenOut.has(colName)) fail("E-DUPCOL", `pivot() produces duplicate output column ${JSON.stringify(colName)}.`);
       seenOut.add(colName);
-      const pred = onExpr.eq(val);
+      const pred = onExpr.eq(cmpVal);
       pairs.push([colName, localRestrictAgg(baseAgg, pred)]);
     }
     if (totalName !== undefined) {
@@ -6491,7 +6536,6 @@ class LocalFrameImpl {
     }
     if (selected.length === 0) fail("E-TYPE", `${what}({ select }) must select at least one right-side column.`);
     for (const [outName, srcCol] of selected) {
-      if (outName === srcCol && seenRight.has(srcCol)) continue;
       const idx = rightIdxByName.get(srcCol)!;
       addKeep(idx, rightFrame._cols[idx]!, outName);
     }

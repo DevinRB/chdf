@@ -10553,7 +10553,6 @@ test("L6, L9, L11 [fixture]: live ClickHouse maxResultRows probe (head/collect/o
   }
 });
 
-
 test("S1, S8, S23, L7, L8, L9 [fixture]: (decision 0203, #611) ranked-window E-ORDER, typed param/ago/agoDate/now beside aggregates, and when() Array/null/ANY/param/numeric-widening execute accurately on ClickHouse", async () => {
   const dbName = "t611_expr";
   const fixedNow = "2026-10-10T12:00:00Z";
@@ -10780,6 +10779,183 @@ test("S1, S8, S23, L7, L8, L9 [fixture]: (decision 0203, #611) ranked-window E-O
         "when() JIT parity",
       );
       assert.deepEqual(jitDyn.toObjects(), dynRes.toObjects(), "dynamic ANY when() JIT parity");
+    } finally {
+      await conn.disconnect();
+    }
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+
+test("L8, L9, L10, S8, S9, S15 [fixture]: (#613) live ClickHouse verification of tableRef({ roles }).final()/insertInto(), pivot Date & dictGet, mapped join select right keys, arrayCol filter map, and schemaless inRange(Date)", async () => {
+  const dbName = "issue_613_live";
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  try {
+    // 1. ReplacingMergeTree for tableRef({ roles }).final() and insertInto(tableRef({ roles }))
+    db.exec(`CREATE TABLE ${dbName}.rmt (id UInt32, ver UInt32, ts DateTime('UTC'), v Int32) ENGINE = ReplacingMergeTree(ver) ORDER BY id`);
+    db.exec(`INSERT INTO ${dbName}.rmt VALUES (1, 1, '2025-01-01 00:00:00', 10), (2, 1, '2025-01-01 01:00:00', 20)`);
+    db.exec(`INSERT INTO ${dbName}.rmt VALUES (1, 2, '2025-01-01 02:00:00', 99)`);
+    db.exec(`CREATE TABLE ${dbName}.rmt_dst (id UInt32, ver UInt32, ts DateTime('UTC'), v Int32) ENGINE = MergeTree ORDER BY id`);
+
+    // 2. Pivot table + dictionary for Date/Date32/DateTime pivot and dictGet inside pivot agg
+    db.exec(`CREATE TABLE ${dbName}.piv (grp String, d Date, d32 Date32, ts DateTime('UTC'), k UInt32, v Int32, fb String) ENGINE = MergeTree ORDER BY (grp, d, k)`);
+    db.exec(`INSERT INTO ${dbName}.piv VALUES
+      ('a', '2025-01-01', '1950-06-15', '2025-01-01 12:00:00', 1, 10, 'f1'),
+      ('a', '2025-01-02', '2025-01-01', '2025-01-01 13:00:00', 2, 20, 'f2'),
+      ('b', '2025-01-01', '1950-06-15', '2025-01-01 12:00:00', 2, 30, 'f3'),
+      ('b', '2025-01-02', '2025-01-01', '2025-01-01 13:00:00', 9, 40, 'f4')`);
+    db.exec(`CREATE TABLE ${dbName}.dict_src (k UInt32, label String) ENGINE = MergeTree ORDER BY k`);
+    db.exec(`INSERT INTO ${dbName}.dict_src VALUES (1, 'one'), (2, 'two')`);
+    db.exec(`CREATE DICTIONARY ${dbName}.lbl_dict (k UInt32, label String) PRIMARY KEY k SOURCE(CLICKHOUSE(DB '${dbName}' TABLE 'dict_src')) LIFETIME(0) LAYOUT(FLAT())`);
+
+    // 3. Join tables for mapped-key and same-named select right keys
+    db.exec(`CREATE TABLE ${dbName}.orders (order_id UInt32, user_id UInt32, ts DateTime('UTC')) ENGINE = MergeTree ORDER BY order_id`);
+    db.exec(`INSERT INTO ${dbName}.orders VALUES (1, 10, '2025-01-01 12:00:00'), (2, 20, '2025-01-01 13:00:00'), (3, 99, '2025-01-01 14:00:00')`);
+    db.exec(`CREATE TABLE ${dbName}.users (id UInt32, name String, r_ts DateTime('UTC'), seq UInt64) ENGINE = MergeTree ORDER BY id`);
+    db.exec(`INSERT INTO ${dbName}.users VALUES (10, 'Alice', '2025-01-01 11:00:00', 1), (20, 'Bob', '2025-01-01 12:00:00', 2), (30, 'Carol', '2025-01-01 12:30:00', 3)`);
+    db.exec(`CREATE TABLE ${dbName}.same_l (id UInt32, x Int32) ENGINE = MergeTree ORDER BY id`);
+    db.exec(`INSERT INTO ${dbName}.same_l VALUES (10, 100), (99, 200)`);
+
+    // 4. Array filter table (including LowCardinality and Nullable element arrays)
+    db.exec(`CREATE TABLE ${dbName}.arrs (id UInt32, tags Array(String), lc_tags Array(LowCardinality(String)), ntags Array(Nullable(String))) ENGINE = MergeTree ORDER BY id`);
+    db.exec(`INSERT INTO ${dbName}.arrs VALUES
+      (1, ['a', 'b'], ['a', 'b'], ['a', NULL]),
+      (2, ['c'], ['c'], ['c']),
+      (3, [], [], []),
+      (4, ['b', 'a'], ['b', 'a'], ['a', 'b'])`);
+
+    // 5. Schemaless Date & Date32 table for inRange("YYYY-MM-DD", "YYYY-MM-DD")
+    db.exec(`CREATE TABLE ${dbName}.dates (id UInt32, d Date, d32 Date32) ENGINE = MergeTree ORDER BY id`);
+    db.exec(`INSERT INTO ${dbName}.dates VALUES
+      (1, '2024-12-31', '1949-12-31'),
+      (2, '2025-01-01', '1950-01-01'),
+      (3, '2025-01-15', '1955-06-15'),
+      (4, '2025-02-01', '1960-01-01')`);
+
+    const rmtSchema = { id: t.UInt32, ver: t.UInt32, ts: t.DateTime("UTC"), v: t.Int32 };
+    const rmtRoled = tableRef(`${dbName}.rmt`, rmtSchema, { roles: { eventTime: "ts" } });
+    const rmtDstRoled = tableRef(`${dbName}.rmt_dst`, rmtSchema, { roles: { eventTime: "ts" } });
+    const pivRef = tableRef(`${dbName}.piv`, {
+      grp: t.String, d: t.Date, d32: t.Date32, ts: t.DateTime("UTC"), k: t.UInt32, v: t.Int32, fb: t.String,
+    });
+    const ordRef = tableRef(`${dbName}.orders`, { order_id: t.UInt32, user_id: t.UInt32, ts: t.DateTime("UTC") });
+    const usrRef = tableRef(`${dbName}.users`, { id: t.UInt32, name: t.String, r_ts: t.DateTime("UTC"), seq: t.UInt64 });
+    const sameRef = tableRef(`${dbName}.same_l`, { id: t.UInt32, x: t.Int32 });
+    const arrRef = tableRef(`${dbName}.arrs`, {
+      id: t.UInt32, tags: t.Array(t.String), lc_tags: t.Array(t.String), ntags: t.Array(t.Nullable(t.String)),
+    });
+    const dynDates = tableRef(`${dbName}.dates`);
+
+    // 1a. tableRef({ roles }).final() deduplicates ReplacingMergeTree cleanly
+    assert.deepEqual(db.run(rmtRoled.final().select("id", "v").sortBy("id")), [
+      { id: "1", v: "99" },
+      { id: "2", v: "20" },
+    ]);
+    // 1b. insertInto(tableRef({ roles })) compiles & executes cleanly on ClickHouse
+    const ins = rmtRoled.final().insertInto(rmtDstRoled);
+    db.query(ins.sql, wireParams(ins));
+    assert.deepEqual(db.run(rmtDstRoled.select("id", "v").sortBy("id")), [
+      { id: "1", v: "99" },
+      { id: "2", v: "20" },
+    ]);
+
+    // 2. pivot() Date / Date32 / DateTime
+    assert.deepEqual(
+      db.run(pivRef.pivot({ by: "grp", on: "d", values: [new Date("2025-01-01T00:00:00Z"), new Date("2025-01-02T00:00:00Z")], agg: (r) => r.v.sum() }).sortBy("grp")),
+      [
+        { grp: "a", "2025-01-01": "10", "2025-01-02": "20" },
+        { grp: "b", "2025-01-01": "30", "2025-01-02": "40" },
+      ],
+    );
+    assert.deepEqual(
+      db.run(pivRef.pivot({ by: "grp", on: "d32", values: [new Date("1950-06-15T00:00:00Z"), new Date("2025-01-01T00:00:00Z")], agg: (r) => r.v.sum() }).sortBy("grp")),
+      [
+        { grp: "a", "1950-06-15": "10", "2025-01-01": "20" },
+        { grp: "b", "1950-06-15": "30", "2025-01-01": "40" },
+      ],
+    );
+
+    // 3. Mapped-key & same-named join({ select }) under join_use_nulls = 0 and 1
+    for (const jun of both) {
+      const settings = { join_use_nulls: jun };
+      assert.deepEqual(
+        db.run(ordRef.leftJoin(usrRef, { on: { user_id: "id" }, select: ["id", "name"] }).select("order_id", "user_id", "id", "name").sortBy("order_id"), settings),
+        [
+          { order_id: "1", user_id: "10", id: "10", name: "Alice" },
+          { order_id: "2", user_id: "20", id: "20", name: "Bob" },
+          { order_id: "3", user_id: "99", id: null, name: null },
+        ],
+        `mapped leftJoin join_use_nulls=${jun}`,
+      );
+      assert.deepEqual(
+        db.run(ordRef.fullJoin(usrRef, { on: { user_id: "id" }, select: ["id", "name"] }).select("order_id", "user_id", "id", "name").sortBy("user_id", "order_id"), settings),
+        [
+          { order_id: "1", user_id: "10", id: "10", name: "Alice" },
+          { order_id: "2", user_id: "20", id: "20", name: "Bob" },
+          { order_id: null, user_id: "30", id: "30", name: "Carol" },
+          { order_id: "3", user_id: "99", id: null, name: null },
+        ],
+        `mapped fullJoin join_use_nulls=${jun}`,
+      );
+      assert.deepEqual(
+        db.run(sameRef.leftJoin(usrRef, { on: "id", select: ["id", "name"] }).sortBy("id"), settings),
+        [
+          { id: "10", x: "100", id_right: "10", name: "Alice" },
+          { id: "99", x: "200", id_right: null, name: null },
+        ],
+        `same-named leftJoin join_use_nulls=${jun}`,
+      );
+      assert.deepEqual(
+        db.run(ordRef.asofJoin(usrRef, { on: { user_id: "id" }, time: ["ts", "r_ts"], tieBreak: "seq", select: ["id", "name"] }).select("order_id", "id", "name").sortBy("order_id"), settings),
+        [
+          { order_id: "1", id: "10", name: "Alice" },
+          { order_id: "2", id: "20", name: "Bob" },
+          { order_id: "3", id: null, name: null },
+        ],
+        `mapped asofJoin join_use_nulls=${jun}`,
+      );
+    }
+
+    // 4. filter({ arrayCol: [...] }) on Array(String), Array(LowCardinality(String)), Array(Nullable(String))
+    assert.deepEqual(db.run(arrRef.filter({ tags: ["a", "b"] }).select("id").sortBy("id")), [{ id: "1" }]);
+    assert.deepEqual(db.run(arrRef.filter({ tags: [] }).select("id").sortBy("id")), [{ id: "3" }]);
+    assert.deepEqual(db.run(arrRef.filter({ tags: [["a", "b"], ["c"]] }).select("id").sortBy("id")), [{ id: "1" }, { id: "2" }]);
+    assert.deepEqual(db.run(arrRef.filter({ lc_tags: ["a", "b"] }).select("id").sortBy("id")), [{ id: "1" }]);
+    assert.deepEqual(db.run(arrRef.filter({ ntags: ["a", null] }).select("id").sortBy("id")), [{ id: "1" }]);
+
+    // 5. Schemaless inRange("YYYY-MM-DD", "YYYY-MM-DD") against both Date and Date32 columns
+    assert.deepEqual(
+      db.run(dynDates.filter(dynDates.col("d").inRange("2025-01-01", "2025-02-01")).select("id").sortBy("id")),
+      [{ id: "2" }, { id: "3" }],
+    );
+    assert.deepEqual(
+      db.run(dynDates.filter(dynDates.col("d32").inRange("1950-01-01", "1960-01-01")).select("id").sortBy("id")),
+      [{ id: "2" }, { id: "3" }],
+    );
+
+    // 2b. dictGet inside pivot() agg (both key agg and default agg restricted per pivot bucket) + zero schemaDrift check
+    const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: [dbName] });
+    try {
+      const pivLive = (conn.db as any)[dbName].piv;
+      const dictPiv = await pivLive
+        .pivot({
+          by: "grp",
+          on: "d",
+          values: [new Date("2025-01-01T00:00:00Z"), new Date("2025-01-02T00:00:00Z")],
+          agg: (r: any) => dictGet(`${dbName}.lbl_dict`, "label", r.k.argMax(r.ts).fillNull(0), { default: r.fb.any().fillNull("none") }),
+        })
+        .sortBy("grp")
+        .collect();
+      assert.equal(dictPiv.meta.schemaDrift, undefined);
+      assert.deepEqual(dictPiv.toObjects(), [
+        { grp: "a", "2025-01-01": "one", "2025-01-02": "two" },
+        { grp: "b", "2025-01-01": "two", "2025-01-02": "f4" },
+      ]);
+      const mRes = await conn.attach(ordRef).leftJoin(usrRef, { on: { user_id: "id" }, select: ["id", "name"] }).sortBy("order_id").collect();
+      assert.equal(mRes.meta.schemaDrift, undefined);
+      const aRes = await conn.attach(arrRef).filter({ tags: ["a", "b"] }).collect();
+      assert.equal(aRes.meta.schemaDrift, undefined);
     } finally {
       await conn.disconnect();
     }

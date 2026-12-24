@@ -6587,3 +6587,159 @@ test("S23, S8 [fixture]: (decision 0203, #611) LocalFrame evaluates ago/agoDate/
   ]);
 });
 
+test("L9, S8, S9, S15 [fixture]: (#613) toLocal() matches ClickHouse for pivot Date values, mapped/same-named join select right keys, and arrayCol filter maps", async () => {
+  const suffix = `${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
+  const tOrders = `t613_ord_${suffix}`;
+  const tUsers = `t613_usr_${suffix}`;
+  const tSame = `t613_same_${suffix}`;
+  const tArr = `t613_arr_${suffix}`;
+
+  db.exec(`DROP TABLE IF EXISTS default.${tOrders}`);
+  db.exec(`DROP TABLE IF EXISTS default.${tUsers}`);
+  db.exec(`DROP TABLE IF EXISTS default.${tSame}`);
+  db.exec(`DROP TABLE IF EXISTS default.${tArr}`);
+
+  db.exec(`CREATE TABLE default.${tOrders} (order_id UInt32, user_id UInt32, grp String, d Date, d32 Date32, ts DateTime('UTC'), val Int32) ENGINE = MergeTree ORDER BY order_id`);
+  db.exec(`INSERT INTO default.${tOrders} VALUES
+    (1, 10, 'g1', '2025-01-01', '1950-06-15', '2025-01-01 12:00:00', 5),
+    (2, 10, 'g1', '2025-01-02', '2025-01-01', '2025-01-01 13:00:00', 7),
+    (3, 20, 'g2', '2025-01-01', '1950-06-15', '2025-01-01 12:00:00', 11),
+    (4, 99, 'g2', '2025-01-02', '2025-01-01', '2025-01-01 13:00:00', 13)`);
+
+  db.exec(`CREATE TABLE default.${tUsers} (id UInt32, name String, r_ts DateTime('UTC'), seq UInt64) ENGINE = MergeTree ORDER BY id`);
+  db.exec(`INSERT INTO default.${tUsers} VALUES
+    (10, 'Alice', '2025-01-01 11:00:00', 1),
+    (20, 'Bob', '2025-01-01 12:00:00', 2),
+    (30, 'Carol', '2025-01-01 12:30:00', 3)`);
+
+  db.exec(`CREATE TABLE default.${tSame} (id UInt32, x Int32) ENGINE = MergeTree ORDER BY id`);
+  db.exec(`INSERT INTO default.${tSame} VALUES (10, 100), (99, 200)`);
+
+  db.exec(`CREATE TABLE default.${tArr} (id UInt32, tags Array(String), ntags Array(Nullable(String)), ftags Array(Float64)) ENGINE = MergeTree ORDER BY id`);
+  db.exec(`INSERT INTO default.${tArr} VALUES
+    (1, ['a', 'b'], ['a', NULL], [0.0, 1.5]),
+    (2, ['c'], ['c'], [nan]),
+    (3, [], [], [-0.0, 1.5]),
+    (4, ['b', 'a'], ['a', 'b'], [2.5])`);
+
+  const ch = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const rOrders = ch.attach(tableRef("default", tOrders, {
+      order_id: t.UInt32, user_id: t.UInt32, grp: t.String, d: t.Date, d32: t.Date32, ts: t.DateTime("UTC"), val: t.Int32,
+    }));
+    const rUsers = ch.attach(tableRef("default", tUsers, {
+      id: t.UInt32, name: t.String, r_ts: t.DateTime("UTC"), seq: t.UInt64,
+    }));
+    const rSame = ch.attach(tableRef("default", tSame, { id: t.UInt32, x: t.Int32 }));
+    const rArr = ch.attach(tableRef("default", tArr, {
+      id: t.UInt32, tags: t.Array(t.String), ntags: t.Array(t.Nullable(t.String)), ftags: t.Array(t.Float64),
+    }));
+
+    const lOrders = toLocal(await rOrders.collect());
+    const lUsers = toLocal(await rUsers.collect());
+    const lSame = toLocal(await rSame.collect());
+    const lArr = toLocal(await rArr.collect());
+
+    const checkParity = async (label: string, rem: any, loc: any) => {
+      const remoteOut = await rem.collect();
+      const localOut = loc.collect();
+      assert.deepEqual(
+        localOut.columns.map((c: any) => `${c.name}:${c.typeText}`),
+        remoteOut.columns.map((c: any) => `${c.name}:${c.typeText}`),
+        `${label} schema mismatch`,
+      );
+      assert.deepEqual(canonicalRows(localOut), canonicalRows(remoteOut), `${label} rows mismatch`);
+    };
+
+    // 1. pivot() with UTC midnight Date values on Date, Date32, and DateTime('UTC')
+    const d1 = new Date("2025-01-01T00:00:00Z");
+    const d2 = new Date("2025-01-02T00:00:00Z");
+    const dOld = new Date("1950-06-15T00:00:00Z");
+    const dt1 = new Date("2025-01-01T12:00:00Z");
+    const dt2 = new Date("2025-01-01T13:00:00Z");
+
+    await checkParity(
+      "pivot Date with JS Date values",
+      rOrders.pivot({ by: "grp", on: "d", values: [d1, d2], agg: (r) => r.val.sum() }).sortBy("grp"),
+      lOrders.pivot({ by: "grp", on: "d", values: [d1, d2], agg: (r) => r.val.sum() }).sortBy("grp"),
+    );
+    await checkParity(
+      "pivot Date32 with pre-1970 JS Date values",
+      rOrders.pivot({ by: "grp", on: "d32", values: [dOld, d1], agg: (r) => r.val.sum() }).sortBy("grp"),
+      lOrders.pivot({ by: "grp", on: "d32", values: [dOld, d1], agg: (r) => r.val.sum() }).sortBy("grp"),
+    );
+    await checkParity(
+      "pivot DateTime with JS Date values",
+      rOrders.pivot({ by: "grp", on: "ts", values: [dt1, dt2], agg: (r) => r.val.sum() }).sortBy("grp"),
+      lOrders.pivot({ by: "grp", on: "ts", values: [dt1, dt2], agg: (r) => r.val.sum() }).sortBy("grp"),
+    );
+    assert.equal(codeOf(() => lOrders.pivot({ by: "grp", on: "d", values: [new Date("2025-01-01T12:30:00Z")] })), "E-TYPE");
+    assert.equal(codeOf(() => lOrders.pivot({ by: "grp", on: "d", values: [new Date(NaN)] })), "E-TYPE");
+
+    // 2. Mapped-key & same-named join({ select }) keeping explicitly selected right keys
+    await checkParity(
+      "mapped inner join select right key",
+      rOrders.join(rUsers, { on: { user_id: "id" }, select: ["id", "name"] }).sortBy("order_id"),
+      lOrders.join(lUsers, { on: { user_id: "id" }, select: ["id", "name"] }).sortBy("order_id"),
+    );
+    await checkParity(
+      "mapped leftJoin select right key (NULL on unmatched)",
+      rOrders.leftJoin(rUsers, { on: { user_id: "id" }, select: ["id", "name"] }).sortBy("order_id"),
+      lOrders.leftJoin(lUsers, { on: { user_id: "id" }, select: ["id", "name"] }).sortBy("order_id"),
+    );
+    await checkParity(
+      "mapped fullJoin select right key",
+      rOrders.fullJoin(rUsers, { on: { user_id: "id" }, select: ["id", "name"] }).sortBy("user_id", "order_id"),
+      lOrders.fullJoin(lUsers, { on: { user_id: "id" }, select: ["id", "name"] }).sortBy("user_id", "order_id"),
+    );
+    await checkParity(
+      "mapped asofJoin select right key",
+      rOrders.asofJoin(rUsers, { on: { user_id: "id" }, time: ["ts", "r_ts"], tieBreak: "seq", select: ["id", "name"] }).sortBy("order_id"),
+      lOrders.asofJoin(lUsers, { on: { user_id: "id" }, time: ["ts", "r_ts"], tieBreak: "seq", select: ["id", "name"] }).sortBy("order_id"),
+    );
+    await checkParity(
+      "same-named leftJoin select right key gets suffix",
+      rSame.leftJoin(rUsers, { on: "id", select: ["id", "name"] }).sortBy("id"),
+      lSame.leftJoin(lUsers, { on: "id", select: ["id", "name"] }).sortBy("id"),
+    );
+    await checkParity(
+      "same-named inner join custom suffix select right key",
+      rSame.join(rUsers, { on: "id", suffix: "_r", select: ["id", "name"] }).sortBy("id"),
+      lSame.join(lUsers, { on: "id", suffix: "_r", select: ["id", "name"] }).sortBy("id"),
+    );
+
+    // 3. filter({ arrayCol: [...] }) parity (equality, empty array, list-of-arrays isIn, Nullable elements, -0/0)
+    await checkParity(
+      "filter({ tags: ['a', 'b'] })",
+      rArr.filter({ tags: ["a", "b"] }).sortBy("id"),
+      lArr.filter({ tags: ["a", "b"] }).sortBy("id"),
+    );
+    await checkParity(
+      "filter({ tags: [] })",
+      rArr.filter({ tags: [] }).sortBy("id"),
+      lArr.filter({ tags: [] }).sortBy("id"),
+    );
+    await checkParity(
+      "filter({ tags: [['a', 'b'], ['c']] })",
+      rArr.filter({ tags: [["a", "b"], ["c"]] }).sortBy("id"),
+      lArr.filter({ tags: [["a", "b"], ["c"]] }).sortBy("id"),
+    );
+    await checkParity(
+      "filter({ ntags: ['a', null] })",
+      rArr.filter({ ntags: ["a", null] }).sortBy("id"),
+      lArr.filter({ ntags: ["a", null] }).sortBy("id"),
+    );
+    await checkParity(
+      "filter({ ftags: [0.0, 1.5] }) matches -0.0 and 0.0",
+      rArr.filter({ ftags: [0, 1.5] }).sortBy("id"),
+      lArr.filter({ ftags: [0, 1.5] }).sortBy("id"),
+    );
+    assert.equal(codeOf(() => lArr.filter({ tags: [1, 2] as never })), "E-TYPE");
+  } finally {
+    await ch.disconnect();
+    db.exec(`DROP TABLE IF EXISTS default.${tOrders}`);
+    db.exec(`DROP TABLE IF EXISTS default.${tUsers}`);
+    db.exec(`DROP TABLE IF EXISTS default.${tSame}`);
+    db.exec(`DROP TABLE IF EXISTS default.${tArr}`);
+  }
+});

@@ -173,10 +173,22 @@ export function restrictAgg(expr: Ex, pred: Ex): Ex {
           ...(node.otherwise ? { otherwise: walk(node.otherwise) } : {}),
         });
       case "cast":
-      case "as":
-        return Object.freeze({ ...node, arg: walk(node.arg) });
+      case "as": {
+        const out = Object.freeze({ ...node, arg: walk(node.arg) });
+        const rt = nodeType.get(node);
+        if (rt) nodeType.set(out, rt);
+        return out;
+      }
       case "builtin":
         return Object.freeze({ ...node, args: Object.freeze(node.args.map(walk)) });
+      case "dictGet":
+        return Object.freeze({
+          ...node,
+          keys: Object.freeze(node.keys.map(walk)),
+          ...(node.default !== undefined ? { default: walk(node.default) } : {}),
+        });
+      case "lambda":
+        return Object.freeze({ ...node, body: walk(node.body) });
       case "call":
         return Object.freeze({ ...node, params: Object.freeze(node.params.map(walk)), args: Object.freeze(node.args.map(walk)) });
       case "at":
@@ -700,7 +712,8 @@ export class Fr {
           for (const [name, value] of entries(predicate, "filter")) {
             if (value === undefined) continue;
             const col = this.col(this.#has(name).name);
-            const expr = Array.isArray(value) ? col.isIn(value) : col.eq(resolveDeferred(value, scope));
+            const isInList = Array.isArray(value) && (col.rt.kind !== "array" || (value.length > 0 && value.every(Array.isArray)));
+            const expr = isInList ? col.isIn(value) : col.eq(resolveDeferred(value, scope));
             nodes.push(closed(expr.node, "A predicate"));
           }
         } else {
@@ -1249,14 +1262,28 @@ export class Fr {
       for (const val of pivotVals) {
         if (val === null || val === undefined) fail("E-TYPE", "pivot() values cannot contain null or undefined.");
         let rawName: string;
+        let cmpVal: unknown = val;
         if (typeof val === "string") rawName = val;
         else if (typeof val === "number" || typeof val === "bigint" || typeof val === "boolean") rawName = String(val);
-        else if (val instanceof Date) rawName = onCol.rt.kind === "date" ? val.toISOString().slice(0, 10) : val.toISOString();
-        else return fail("E-TYPE", "pivot() values must be scalar literals.");
+        else if (val instanceof Date) {
+          const ms = val.getTime();
+          if (!Number.isFinite(ms)) fail("E-TYPE", "pivot() values contain an invalid Date.");
+          if (onCol.rt.kind === "date") {
+            if (ms % 86_400_000 !== 0) {
+              fail("E-TYPE", `pivot() Date value ${val.toISOString()} has a time-of-day component and cannot match ${onCol.rt.text} (S15).`, {
+                suggestion: `Pass a calendar date string like ${JSON.stringify(val.toISOString().slice(0, 10))} or UTC midnight Date.`,
+              });
+            }
+            rawName = val.toISOString().slice(0, 10);
+            cmpVal = rawName;
+          } else {
+            rawName = val.toISOString();
+          }
+        } else return fail("E-TYPE", "pivot() values must be scalar literals.");
         const colName = userName(rawName, "pivot");
         if (seenOut.has(colName)) fail("E-DUPCOL", `pivot() produces duplicate output column ${JSON.stringify(colName)}.`);
         seenOut.add(colName);
-        const pred = onExpr.eq(val);
+        const pred = onExpr.eq(cmpVal);
         pairs.push([colName, restrictAgg(baseAgg, pred)]);
       }
       if (totalName !== undefined) {
@@ -1627,11 +1654,10 @@ export class Fr {
     const selected = this.#parseJoinSelect(right, rawSelect, what);
     const rightKeySet = new Set(mapped.map(([, rk]) => rk));
     const targetLeftKeys = new Set(mapped.map(([lk]) => lk));
-    const emitted = selected.filter(([outName, srcCol]) => !(outName === srcCol && rightKeySet.has(srcCol)));
     const leftNames = new Set(this.cols.map((c) => c.name));
     const finalNames = new Set(leftNames);
     const planned: { readonly finalName: string; readonly outName: string; readonly srcCol: string; joinSrc: string }[] = [];
-    for (const [outName, srcCol] of emitted) {
+    for (const [outName, srcCol] of selected) {
       const finalName = leftNames.has(outName) ? `${outName}${rightSuffix}` : outName;
       if (finalNames.has(finalName)) fail("E-DUPCOL", `Duplicate output column name ${JSON.stringify(finalName)}.`);
       finalNames.add(finalName);
@@ -1697,15 +1723,24 @@ export class Fr {
     }
 
     const joined = extra.run(workRight, preRename);
+    if (this.cols.length === 0) {
+      const renameOut: Record<string, string> = {};
+      let hasRename = false;
+      for (const p of planned) {
+        const joinedName = (p.joinSrc in this.c) || targetLeftKeys.has(p.joinSrc) ? `${p.joinSrc}${rightSuffix}` : p.joinSrc;
+        if (joinedName !== p.finalName) {
+          renameOut[joinedName] = p.finalName;
+          hasRename = true;
+        }
+      }
+      return hasRename ? joined.rename(renameOut) : joined;
+    }
     const expectedNames = [
       ...this.cols.map((c) => c.name),
       ...planned.map((p) => p.finalName),
       ...(typeof statusAs === "string" ? [statusAs] : []),
     ];
-    if (
-      this.cols.length === 0 ||
-      (joined.cols.length === expectedNames.length && joined.cols.every((c, i) => c.name === expectedNames[i]))
-    ) {
+    if (joined.cols.length === expectedNames.length && joined.cols.every((c, i) => c.name === expectedNames[i])) {
       return joined;
     }
 
@@ -2316,12 +2351,20 @@ export class Fr {
 
   final(): Fr {
     return this.#atVerb(() => {
-      if (this.node.kind !== "scan") {
-        fail("E-TYPE", `final() can only be called directly on a table scan, not after ${this.node.kind}().`, {
+      // Unwrap leading metadata-only annotate (withRoles) wrappers so tableRef(..., { roles }).final() works cleanly.
+      const annots: Extract<PlanNode, { kind: "annotate" }>[] = [];
+      let cur: PlanNode = this.node;
+      while (cur.kind === "annotate") {
+        annots.push(cur);
+        cur = cur.source;
+      }
+      if (cur.kind !== "scan") {
+        fail("E-TYPE", `final() can only be called directly on a table scan, not after ${cur.kind}().`, {
           suggestion: "Call .final() immediately on the table handle before filter(), select(), join(), etc.",
         });
       }
-      const desc = described.get(this.cols);
+      const sourceCols = this.#sources.get(sourceKey(cur.database, cur.table)) ?? this.cols;
+      const desc = described.get(this.cols) ?? described.get(sourceCols);
       if (desc?.isView) {
         const kindLabel = desc.viewKind === "refreshable" ? "a refreshable materialized view"
           : desc.viewKind === "materialized" ? "a materialized view"
@@ -2333,15 +2376,20 @@ export class Fr {
             : "Remove .final() when querying a view, or query the underlying Replacing/CollapsingMergeTree table directly.",
         });
       }
-      if (this.node.final) return this;
-      const next = Object.freeze({
+      if (cur.final) return this;
+      let next: PlanNode = Object.freeze({
         kind: "scan" as const,
-        database: this.node.database,
-        table: this.node.table,
+        database: cur.database,
+        table: cur.table,
         final: true,
-        ...(this.node.sample !== undefined ? { sample: this.node.sample } : {}),
+        ...(cur.sample !== undefined ? { sample: cur.sample } : {}),
       });
-      return new Fr(next, this.cols, this.#sources, this.#bindings, this.c, this.#cache, finalized(this.#facts), this.#proof, this.#exec, this.#dicts);
+      let facts = finalized(DECLARED.get(sourceCols) ?? NONE);
+      for (let i = annots.length - 1; i >= 0; i--) {
+        next = Object.freeze({ kind: "annotate" as const, source: next, roles: annots[i]!.roles });
+        facts = step(next, [facts]);
+      }
+      return new Fr(next, this.cols, this.#sources, this.#bindings, this.c, this.#cache, facts, this.#proof, this.#exec, this.#dicts);
     }, this.node.kind === "scan" ? 0 : this.#facts.verb + 1);
   }
 
@@ -2670,8 +2718,9 @@ export class Fr {
     let targetLabel: string;
     let targetCols: readonly Col[] | undefined;
     if (isFrame(target)) {
-      const targetNode = (target as Fr).node;
-      if (!targetNode || targetNode.kind !== "scan" || targetNode.final) {
+      let targetNode: PlanNode | undefined = (target as Fr).node;
+      while (targetNode?.kind === "annotate") targetNode = targetNode.source;
+      if (!targetNode || targetNode.kind !== "scan" || targetNode.final || targetNode.sample !== undefined) {
         fail("E-TYPE", "insertInto() frame target must be a base table reference from tableRef() or catalog().");
       }
       targetLabel = `${targetNode.database}.${targetNode.table}`;
