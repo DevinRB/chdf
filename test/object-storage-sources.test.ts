@@ -516,3 +516,164 @@ test("L8, L10 [fixture]: (decision 0185, #579) s3() URL string shorthand and sym
   }
 });
 
+test("L8, L10 [fixture]: openSource(), describeSource(), frame.schema(), and frame.estimate() forward source.settings and partition schemaCache (#615)", async () => {
+  const { buildConnection } = await import("../src/connect.ts");
+  const { defaultCapabilities } = await import("../src/probe.ts");
+  const { versionOf } = await import("../src/catalog.ts");
+  const { describeSource, openSource } = await import("../src/sources.ts");
+  type CompiledQuery = import("../spec/contracts.ts").CompiledQuery;
+  type Transport = import("../spec/contracts.ts").Transport;
+
+  const encStr = (s: string): number[] => {
+    const b = new TextEncoder().encode(s);
+    const out: number[] = [];
+    let n = b.length >>> 0;
+    while (n >= 0x80) {
+      out.push((n & 0x7f) | 0x80);
+      n >>>= 7;
+    }
+    out.push(n);
+    return [...out, ...b];
+  };
+  const makeSchemaPayload = (cols: readonly (readonly [string, string])[]): Uint8Array =>
+    new Uint8Array([
+      2,
+      ...encStr("name"), ...encStr("type"),
+      ...encStr("String"), ...encStr("String"),
+      ...cols.flatMap(([name, type]) => [...encStr(name), ...encStr(type)]),
+    ]);
+  const makeEstimatePayload = (): Uint8Array => {
+    const z = new Array(8).fill(0);
+    return new Uint8Array([
+      5,
+      ...encStr("database"), ...encStr("table"), ...encStr("parts"), ...encStr("rows"), ...encStr("marks"),
+      ...encStr("String"), ...encStr("String"), ...encStr("UInt64"), ...encStr("UInt64"), ...encStr("UInt64"),
+      ...encStr("default"), ...encStr("s3"), ...z, ...z, ...z,
+    ]);
+  };
+
+  const calls: { readonly sql: string; readonly settings: readonly (readonly [string, string])[] }[] = [];
+  const caps = defaultCapabilities({
+    codec: "row_binary",
+    settings: [Object.freeze({ name: "readonly", value: "0", changeable: false })],
+  });
+  const transport: Transport = {
+    kind: "mock",
+    probe: async () => ({ capabilities: caps }),
+    execute: async (req) => {
+      const q = req.query as CompiledQuery;
+      calls.push({ sql: q.sql, settings: q.settings });
+      const settingsMap = new Map(q.settings);
+      let payload: Uint8Array;
+      if (q.sql.startsWith("DESCRIBE (")) {
+        if (settingsMap.get("use_hive_partitioning") === "1") {
+          payload = makeSchemaPayload([["id", "UInt64"], ["dt", "String"], ["region", "String"]]);
+        } else if (settingsMap.get("iceberg_snapshot_id") === "111") {
+          payload = makeSchemaPayload([["id", "UInt64"], ["v1_col", "String"]]);
+        } else if (settingsMap.get("iceberg_snapshot_id") === "222") {
+          payload = makeSchemaPayload([["id", "UInt64"], ["v2_col", "Float64"]]);
+        } else {
+          payload = makeSchemaPayload([["id", "UInt64"]]);
+        }
+      } else if (q.sql.startsWith("EXPLAIN ESTIMATE ")) {
+        payload = makeEstimatePayload();
+      } else {
+        payload = new Uint8Array([1, ...encStr("id"), ...encStr("UInt64")]);
+      }
+      return {
+        codec: "row_binary",
+        batches: (async function* () {
+          yield payload;
+        })(),
+      };
+    },
+  };
+
+  const snap = {
+    snapshotVersion: "0.5" as const,
+    serverVersion: "26.12.0.0",
+    pulledAt: "2026-12-24T00:00:00Z",
+    catalogVersion: versionOf([]),
+    tables: [],
+    dictionaries: [],
+  };
+  const conn = buildConnection(snap, caps, transport);
+  try {
+    // 1. describeSource() & openSource() / s3(conn, ...) with hivePartitioning: true forward use_hive_partitioning = 1!
+    const hiveDesc = s3Expr({
+      url: "https://bucket.s3.us-east-1.amazonaws.com/events/dt=*/region=*/*.parquet",
+      auth: { kind: "nosign" },
+      hivePartitioning: true,
+    });
+    const describedCols = await describeSource(conn, hiveDesc);
+    assert.deepEqual(describedCols.map((c) => c.name), ["id", "dt", "region"]);
+    assert.ok(
+      calls.at(-1)!.settings.some(([k, v]) => k === "use_hive_partitioning" && v === "1"),
+      "describeSource() must forward source.settings (use_hive_partitioning=1)",
+    );
+
+    const openedS3 = await s3(conn, {
+      url: "https://bucket.s3.us-east-1.amazonaws.com/events/dt=*/region=*/*.parquet",
+      auth: { kind: "nosign" },
+      hivePartitioning: true,
+    });
+    assert.deepEqual(openedS3.info().fields.map((f) => f.name), ["id", "dt", "region"]);
+
+    // frame.schema({ cache: "refresh" }) and frame.estimate() on the opened frame forward use_hive_partitioning = 1!
+    await openedS3.schema({ cache: "refresh" });
+    assert.ok(
+      calls.at(-1)!.sql.startsWith("DESCRIBE (") &&
+        calls.at(-1)!.settings.some(([k, v]) => k === "use_hive_partitioning" && v === "1"),
+      "frame.schema() must forward hoisted source.settings",
+    );
+    await openedS3.estimate();
+    assert.ok(
+      calls.at(-1)!.sql.startsWith("EXPLAIN ESTIMATE ") &&
+        calls.at(-1)!.settings.some(([k, v]) => k === "use_hive_partitioning" && v === "1"),
+      "frame.estimate() must forward hoisted source.settings",
+    );
+
+    // 2. icebergS3() with timeTravel: { snapshotId } forwards iceberg_snapshot_id & use_iceberg_partition_pruning,
+    //    and distinct snapshots do NOT collide in schemaCache!
+    const ice1 = await openSource(
+      conn,
+      icebergS3Expr({
+        url: "https://lake.s3.us-east-1.amazonaws.com/warehouse/orders/",
+        auth: { kind: "nosign" },
+        timeTravel: { snapshotId: "111" },
+      }),
+    );
+    assert.deepEqual(ice1.info().fields.map((f) => f.name), ["id", "v1_col"]);
+    assert.ok(calls.at(-1)!.settings.some(([k, v]) => k === "iceberg_snapshot_id" && v === "111"));
+    assert.ok(calls.at(-1)!.settings.some(([k, v]) => k === "use_iceberg_partition_pruning" && v === "1"));
+
+    const ice2 = await icebergS3(conn, {
+      url: "https://lake.s3.us-east-1.amazonaws.com/warehouse/orders/",
+      auth: { kind: "nosign" },
+      timeTravel: { snapshotId: "222" },
+    });
+    assert.deepEqual(ice2.info().fields.map((f) => f.name), ["id", "v2_col"]);
+    assert.ok(calls.at(-1)!.settings.some(([k, v]) => k === "iceberg_snapshot_id" && v === "222"));
+
+    await ice2.estimate();
+    assert.ok(
+      calls.at(-1)!.sql.startsWith("EXPLAIN ESTIMATE ") &&
+        calls.at(-1)!.settings.some(([k, v]) => k === "iceberg_snapshot_id" && v === "222") &&
+        calls.at(-1)!.settings.some(([k, v]) => k === "use_iceberg_partition_pruning" && v === "1"),
+      "icebergS3 frame.estimate() must forward timeTravel and partitionPruning settings",
+    );
+
+    // 3. Per-call ExecOptions.settings on schema() and estimate() are forwarded and partition schemaCache.
+    const plainS3 = await s3(conn, {
+      url: "https://bucket.s3.us-east-1.amazonaws.com/plain/*.parquet",
+      auth: { kind: "nosign" },
+      columns: { id: t.UInt64 },
+    });
+    const noHiveSchema = await plainS3.schema();
+    assert.deepEqual(noHiveSchema.map((c) => c.name), ["id"]);
+    const withHiveSchema = await plainS3.schema({ settings: { use_hive_partitioning: 1 } });
+    assert.deepEqual(withHiveSchema.map((c) => c.name), ["id", "dt", "region"]);
+  } finally {
+    await conn.disconnect();
+  }
+});

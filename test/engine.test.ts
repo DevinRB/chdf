@@ -10436,4 +10436,119 @@ test("S7 [fixture]: (decision 0194, #594) join validate: true enforces uniquenes
   }
 });
 
+test("L6, L9, L11 [fixture]: live ClickHouse maxResultRows probe (head/collect/one/maybeOne/scalar strict), .cached() on scalar/count/exists/stream/toArrow, and schema/estimate settings (#615)", async () => {
+  const dbName = "issue_615_live";
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  try {
+    db.exec(`CREATE TABLE ${dbName}.items (id UInt32, grp String, val Int64) ENGINE = MergeTree ORDER BY id`);
+    db.exec(`INSERT INTO ${dbName}.items VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 30), (4, 'b', 40), (5, 'c', 50), (6, 'c', 60)`);
 
+    const liveUrl = process.env["CHDF_ENGINE_URL"];
+    const events: import("../spec/contracts.ts").QueryEvent[] = [];
+    const conn = liveUrl
+      ? await connect({ url: liveUrl, databases: [dbName], onEvent: (ev) => events.push(ev) })
+      : buildConnection(pull(db, [dbName], { pulledAt: "2026-12-24T00:00:00Z", stats: false }), defaultCapabilities(), db.transport(), {
+          onEvent: (ev) => events.push(ev),
+        });
+    try {
+      const items = (conn.db as unknown as Record<string, Record<string, any>>)[dbName]!["items"]!;
+      const sorted = items.sortBy("id");
+
+      // 1. head(n), collect({ maxRows: n }), one(), maybeOne(), scalar({ strict: true }) succeed with budget.maxResultRows = n!
+      const h3 = await sorted.head(3, { budget: { maxResultRows: 3 } });
+      assert.equal(h3.numRows, 3);
+      assert.equal(h3.meta.complete, false);
+      assert.deepEqual(h3.meta.incomplete, { reason: "limit" });
+
+      const c3 = await sorted.collect({ maxRows: 3, budget: { maxResultRows: 3 } });
+      assert.equal(c3.numRows, 3);
+      assert.equal(c3.meta.complete, false);
+
+      // maxRows > maxResultRows must still fail with E-SERVER (Code 396) or E-BUDGET!
+      await assert.rejects(
+        () => sorted.head(4, { budget: { maxResultRows: 3 } }),
+        (e: unknown) => e instanceof ChdfError && (e.code === "E-BUDGET" || (e.code === "E-SERVER" && (e.server?.code === 396 || e.server?.code === 158))),
+      );
+
+      // one(), maybeOne(), scalar({ strict: true }) at budget.maxResultRows = 1
+      const single = sorted.filter((r: any) => r.id.eq(2));
+      const none = sorted.filter((r: any) => r.id.eq(999));
+      assert.deepEqual(await single.select("id", "grp").one({ budget: { maxResultRows: 1 } }), { id: 2, grp: "a" });
+      assert.deepEqual(await single.select("id", "grp").maybeOne({ budget: { maxResultRows: 1 } }), { id: 2, grp: "a" });
+      assert.equal(await none.maybeOne({ budget: { maxResultRows: 1 } }), undefined);
+      assert.equal(await single.select("val").scalar("val", { strict: true, budget: { maxResultRows: 1 } }), 20n);
+
+      // Multi-row frames throw E-LAW (not TOO_MANY_ROWS / E-BUDGET)!
+      await assert.rejects(
+        () => sorted.one({ budget: { maxResultRows: 1 } }),
+        (e: unknown) => e instanceof ChdfError && e.code === "E-LAW",
+      );
+      await assert.rejects(
+        () => sorted.maybeOne({ budget: { maxResultRows: 1 } }),
+        (e: unknown) => e instanceof ChdfError && e.code === "E-LAW",
+      );
+      await assert.rejects(
+        () => sorted.select("val").scalar("val", { strict: true, budget: { maxResultRows: 1 } }),
+        (e: unknown) => e instanceof ChdfError && e.code === "E-LAW",
+      );
+
+      // 2. .cached("60s") on scalar(), count(), exists(), stream(), and toArrow() against live ClickHouse!
+      const cached = sorted.filter((r: any) => r.grp.eq("a")).cached("60s");
+      events.length = 0;
+
+      assert.equal(await cached.select("val").scalar("val"), 10n);
+      assert.equal(await cached.select("val").scalar("val"), 10n);
+      assert.equal(events.filter((e) => e.type === "end").at(-1)?.cache, "memory");
+
+      assert.equal(await cached.count(), 2n);
+      assert.equal(await cached.count(), 2n);
+      assert.equal(events.filter((e) => e.type === "end").at(-1)?.cache, "memory");
+
+      assert.equal(await cached.exists(), true);
+      assert.equal(await cached.exists(), true);
+      assert.equal(events.filter((e) => e.type === "end").at(-1)?.cache, "memory");
+
+      const arr1 = await cached.toArrow();
+      const b0 = arr1[0]!;
+      arr1[0] = b0 ^ 0xff;
+      structuredClone(arr1, { transfer: [arr1.buffer] });
+      assert.equal(arr1.byteLength, 0);
+      const arr2 = await cached.toArrow();
+      assert.equal(arr2[0], b0);
+      assert.equal(events.filter((e) => e.type === "end").at(-1)?.cache, "memory");
+
+      let rows1 = 0;
+      for await (const b of cached.stream()) rows1 += b.numRows;
+      assert.equal(rows1, 2);
+      let rows2 = 0;
+      let streamHitCache: string | undefined;
+      for await (const b of cached.stream()) {
+        rows2 += b.numRows;
+        streamHitCache = b.meta.cache;
+      }
+      assert.equal(rows2, 2);
+      assert.equal(streamHitCache, "memory");
+
+      // Cached truncated head(3) at budget.maxResultRows = 3 succeeds on both miss and memory cache hit!
+      const cachedSorted = sorted.cached("60s");
+      const ch1 = await cachedSorted.head(3, { budget: { maxResultRows: 3 } });
+      assert.equal(ch1.numRows, 3);
+      assert.equal(ch1.meta.complete, false);
+      const ch2 = await cachedSorted.head(3, { budget: { maxResultRows: 3 } });
+      assert.equal(ch2.numRows, 3);
+      assert.equal(ch2.meta.cache, "memory");
+      assert.equal(ch2.meta.complete, false);
+
+      // 3. schema() & estimate() with settings execute cleanly against live ClickHouse.
+      const cols = await sorted.schema({ settings: { use_hive_partitioning: 1 } });
+      assert.deepEqual(cols.map((c: { name: string }) => c.name), ["id", "grp", "val"]);
+      const est = await sorted.estimate({ settings: { use_hive_partitioning: 1 } });
+      assert.ok(est.rows >= 6n);
+    } finally {
+      await conn.disconnect();
+    }
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});

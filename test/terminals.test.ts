@@ -1126,17 +1126,106 @@ test("§11.1, L6, L11 [fixture]: client-side maxResultRows enforces limits acros
     (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET" && /maxResultBytes/.test(e.message),
   );
 
-  // 3. chdb-backed transport with unchangeable capability flags: head(5) with maxResultRows=5 sees 6 sentinel rows -> E-BUDGET; maxResultRows=6 succeeds.
-  const { transport: chdbTr } = createChdbTransport("row_binary", { settings: lockedSettings });
-  const chdbConn = buildConnection(emptySnapshot(), defaultCapabilities({ codec: "row_binary", settings: lockedSettings }), chdbTr);
-  const chdbItems = chdbConn.attach(itemsRef.sortBy("id"));
-  await assert.rejects(
-    () => chdbItems.head(5, { budget: { maxResultRows: 5 } }),
-    (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET",
+  // 3. Probe terminals (head(n), collect({ maxRows: n }), one(), maybeOne(), scalar({ strict: true })) succeed at budget.maxResultRows = n
+  //    while never relaxing maxResultRows when maxRows > maxResultRows (#615).
+  for (const probeCodec of ["row_binary", "arrow_uncompressed"] as const) {
+    const { transport: chdbTr } = createChdbTransport(probeCodec, { settings: lockedSettings });
+    const chdbConn = buildConnection(emptySnapshot(), defaultCapabilities({ codec: probeCodec, settings: lockedSettings }), chdbTr);
+    const chdbItems = chdbConn.attach(itemsRef.sortBy("id"));
+
+    // head(5) with maxResultRows = 5 succeeds (permits 6th sentinel row internally, slices to 5, marks truncated).
+    const h5 = await chdbItems.head(5, { budget: { maxResultRows: 5 } });
+    assert.equal(h5.numRows, 5);
+    assert.equal(h5.meta.complete, false);
+    assert.deepEqual(h5.meta.incomplete, { reason: "limit" });
+
+    // collect({ maxRows: 5 }) with maxResultRows = 5 also succeeds.
+    const c5 = await chdbItems.collect({ maxRows: 5, budget: { maxResultRows: 5 } });
+    assert.equal(c5.numRows, 5);
+    assert.equal(c5.meta.complete, false);
+
+    // maxRows > maxResultRows MUST NOT relax the cap -> E-BUDGET!
+    await assert.rejects(
+      () => chdbItems.head(5, { budget: { maxResultRows: 4 } }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET",
+    );
+    await assert.rejects(
+      () => chdbItems.collect({ maxRows: 5, budget: { maxResultRows: 4 } }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET",
+    );
+
+    // one(), maybeOne(), scalar({ strict: true }) succeed with budget.maxResultRows = 1 on 1-row/0-row frames,
+    // and report E-LAW (not E-BUDGET) on multi-row frames!
+    const oneRow = chdbItems.filter((r) => r.id.eq(1));
+    const zeroRow = chdbItems.filter((r) => r.id.eq(999));
+    assert.equal((await oneRow.one({ budget: { maxResultRows: 1 } }))["id"], 1);
+    assert.equal((await oneRow.maybeOne({ budget: { maxResultRows: 1 } }))?.["id"], 1);
+    assert.equal(await zeroRow.maybeOne({ budget: { maxResultRows: 1 } }), undefined);
+    assert.equal(await oneRow.select("val").scalar("val", { strict: true, budget: { maxResultRows: 1 } }), 10n);
+
+    await assert.rejects(
+      () => chdbItems.one({ budget: { maxResultRows: 1 } }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-LAW",
+    );
+    await assert.rejects(
+      () => chdbItems.maybeOne({ budget: { maxResultRows: 1 } }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-LAW",
+    );
+    await assert.rejects(
+      () => chdbItems.select("val").scalar("val", { strict: true, budget: { maxResultRows: 1 } }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-LAW",
+    );
+
+    // Cached truncated head(5) (rawRows = 6, sliced numRows = 5) succeeds on cache hit with maxResultRows = 5,
+    // and still rejects on cache hit with maxResultRows = 4!
+    const cachedHead = chdbItems.cached("60s");
+    const h5First = await cachedHead.head(5, { budget: { maxResultRows: 5 } });
+    assert.equal(h5First.meta.cache, "none");
+    assert.equal(h5First.numRows, 5);
+    assert.equal(h5First.meta.complete, false);
+    const h5Hit = await cachedHead.head(5, { budget: { maxResultRows: 5 } });
+    assert.equal(h5Hit.meta.cache, "memory");
+    assert.equal(h5Hit.numRows, 5);
+    assert.equal(h5Hit.meta.complete, false);
+    await assert.rejects(
+      () => cachedHead.head(5, { budget: { maxResultRows: 4 } }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET",
+    );
+
+    await chdbConn.disconnect();
+  }
+
+  // 4. Server-changeable max_result_rows receives maxRows + 1 on internal probe when maxRows === budget.maxResultRows,
+  //    and leaves max_result_rows untouched when maxRows > budget.maxResultRows or when no probe is used.
+  const rwSettings = [
+    { name: "max_result_rows", value: "0", changeable: true },
+    { name: "result_overflow_mode", value: "throw", changeable: true },
+  ];
+  const { transport: rwChdbTr, calls: rwCalls } = createChdbTransport("row_binary", { settings: rwSettings });
+  const rwConn = buildConnection(emptySnapshot(), defaultCapabilities({ codec: "row_binary", settings: rwSettings }), rwChdbTr);
+  const rwItems = rwConn.attach(itemsRef.sortBy("id"));
+  const rwH5 = await rwItems.head(5, { budget: { maxResultRows: 5 } });
+  assert.equal(rwH5.numRows, 5);
+  assert.equal(rwH5.meta.complete, false);
+  const lastSettings = (rwCalls.at(-1)!.query as CompiledQuery).settings;
+  assert.ok(lastSettings.some(([k, v]) => k === "max_result_rows" && v === "6"), "head(5) with maxResultRows=5 must send max_result_rows=6 for sentinel probe");
+
+  await rwItems.filter((r) => r.id.eq(1)).one({ budget: { maxResultRows: 1 } });
+  assert.ok(
+    (rwCalls.at(-1)!.query as CompiledQuery).settings.some(([k, v]) => k === "max_result_rows" && v === "2"),
+    "one() with maxResultRows=1 must send max_result_rows=2 for uniqueness probe",
   );
-  const h5 = await chdbItems.head(5, { budget: { maxResultRows: 6 } });
-  assert.equal(h5.numRows, 5);
-  assert.equal(h5.meta.complete, false);
+  await rwItems.filter((r) => r.id.eq(1)).select("val").scalar("val", { strict: true, budget: { maxResultRows: 1 } });
+  assert.ok(
+    (rwCalls.at(-1)!.query as CompiledQuery).settings.some(([k, v]) => k === "max_result_rows" && v === "2"),
+    "scalar({ strict: true }) with maxResultRows=1 must send max_result_rows=2 for uniqueness probe",
+  );
+  await rwItems.head(2, { budget: { maxResultRows: 5 } });
+  assert.ok(
+    (rwCalls.at(-1)!.query as CompiledQuery).settings.some(([k, v]) => k === "max_result_rows" && v === "5"),
+    "head(2) with maxResultRows=5 already fits 3 probe rows and must keep max_result_rows=5",
+  );
+  await rwConn.disconnect();
 });
 
 test("L1, L12 [fixture]: Frame.one(), maybeOne(), scalar({ strict }), UnopenedTable.open() caching & live introspectSnapshot parity (#534)", async () => {
