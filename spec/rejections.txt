@@ -263,3 +263,6 @@ TS2345  AggValue is still rejected in where templates after widening WhereInterp
 TS2339  quantiles is numeric-only
 TS2339  unpivoted column is removed from output schema
 TS2322  unknown column in unpivot columns rejected
+TS2345  cannot mix row expression with aggregate reduction
+TS2345  aggregate produced by lit().sub(agg) is not a row expression
+TS2345  aggregate boolean produced by lit().lt(agg) is not a row filter predicate
