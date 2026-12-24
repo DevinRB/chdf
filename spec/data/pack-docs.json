@@ -598,12 +598,12 @@
     },
     "genai.latencyMetrics": {
       "summary": "Compute LLM duration quantiles, optional TTFT quantiles (exact or approx), and zero-guarded tokens_per_sec throughput.",
-      "signature": "({ duration?, durationUnit?, outputTokens?, ttft?, ttftUnit?, quantiles?, approx?, by?, every?, tz?, ... }?)",
+      "signature": "({ model?, duration?, durationUnit?, outputTokens?, ttft?, ttftUnit?, quantiles?, approx?, by?, every?, tz?, ... }?)",
       "example": "spans.pipe(genai.latencyMetrics({ every: \"15m\", approx: true }))"
     },
     "genai.evalSummary": {
       "summary": "Summarize LLM judge/eval scores (count, mean, pass_rate, p10/p50/p90, std) guarded as nonAdditive.",
-      "signature": "({ score?, passThreshold?, by? }?)",
+      "signature": "({ model?, score?, passThreshold?, by? }?)",
       "example": "evals.pipe(genai.evalSummary({ passThreshold: 0.8 }))"
     },
     "genai.agentTraceTree": {

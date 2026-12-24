@@ -972,4 +972,59 @@ test("L2, L8, L10 [fixture]: (#618) connectLocal ensures requested databases, lo
   }
 });
 
+test("L8, L10 [fixture]: LocalConnection exposes r2, url, postgres, mysql, iceberg, icebergS3, and deltaLake source openers with E-OFFLINE after disconnect (#626, decision 0217)", async () => {
+  const conn = await connectLocal();
+  const cols = { id: t.UInt64, name: t.String } as const;
+  try {
+    const r2Frame = await conn.r2({
+      accountId: "acct123",
+      bucket: "lake",
+      key: "events/*.parquet",
+      auth: { kind: "nosign" },
+      columns: cols,
+      includeVirtualColumns: true,
+    });
+    assert.match(r2Frame.sql().sql, /s3\('https:\/\/acct123\.r2\.cloudflarestorage\.com\/lake\/events\/\*\.parquet', NOSIGN, 'Parquet'\)/);
+    assert.ok(r2Frame.info().fields.some((f) => f.name === "_path"));
+
+    const urlFrame = await conn.url("https://example.invalid/data.parquet", { columns: cols });
+    assert.match(urlFrame.sql().sql, /url\('https:\/\/example\.invalid\/data\.parquet', 'Parquet'\)/);
+
+    const pgFrame = await conn.postgres({ namedCollection: "pg_ro", table: "accounts", schema: "public", columns: cols });
+    assert.match(pgFrame.sql().sql, /postgresql\(pg_ro, table = 'accounts', schema = 'public'\)/);
+
+    const myFrame = await conn.mysql({ namedCollection: "my_ro", table: "orders", columns: cols });
+    assert.match(myFrame.sql().sql, /mysql\(my_ro, table = 'orders'\)/);
+
+    const iceFrame = await conn.iceberg({ namedCollection: "ice_wh", format: "Parquet", columns: cols });
+    assert.match(iceFrame.sql().sql, /iceberg\(ice_wh, format = 'Parquet'\)/);
+
+    const iceS3Frame = await conn.icebergS3({
+      url: "https://bucket.s3.amazonaws.com/ice/events",
+      auth: { kind: "nosign" },
+      columns: cols,
+    });
+    assert.match(iceS3Frame.sql().sql, /icebergS3\('https:\/\/bucket\.s3\.amazonaws\.com\/ice\/events', NOSIGN\)/);
+
+    const deltaFrame = await conn.deltaLake({ namedCollection: "delta_wh", columns: cols });
+    assert.match(deltaFrame.sql().sql, /deltaLake\(delta_wh\)/);
+  } finally {
+    await conn.disconnect();
+  }
+
+  // All 7 new source openers must fail with E-OFFLINE after disconnect()
+  for (const fn of [
+    () => conn.r2({ accountId: "a", bucket: "b", key: "c.parquet", auth: { kind: "nosign" }, columns: cols }),
+    () => conn.url("https://example.invalid/c.parquet", { columns: cols }),
+    () => conn.postgres({ namedCollection: "pg_ro", table: "t", columns: cols }),
+    () => conn.mysql({ namedCollection: "my_ro", table: "t", columns: cols }),
+    () => conn.iceberg({ namedCollection: "ice_wh", columns: cols }),
+    () => conn.icebergS3({ url: "https://bucket.s3.amazonaws.com/ice", auth: { kind: "nosign" }, columns: cols }),
+    () => conn.deltaLake({ namedCollection: "delta_wh", columns: cols }),
+  ]) {
+    await assert.rejects(fn, (e: unknown) => e instanceof ChdfError && e.code === "E-OFFLINE");
+  }
+});
+
+
 

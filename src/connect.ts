@@ -1815,8 +1815,14 @@ export function buildConnection(
     return attachSem(decoded);
   }
 
-  async function executeHead(frame: Fr, rawN: unknown, execOptions?: ExecOptions): Promise<ResultTable> {
-    const n = nonNeg(rawN === undefined ? 10 : rawN, "head() takes a non-negative integer");
+  async function executeHead(
+    frame: Fr,
+    rawN: unknown,
+    execOptions?: ExecOptions,
+    defaultN = 10,
+    label = "head() takes a non-negative integer",
+  ): Promise<ResultTable> {
+    const n = nonNeg(rawN === undefined ? defaultN : rawN, label);
     return executeCollect(frame, { ...execOptions, maxRows: n }, n <= 1000);
   }
 
@@ -2932,7 +2938,7 @@ export function buildConnection(
       const a0 = args[0], a1 = args[1] as ExecOptions | undefined;
       switch (name) {
         case "head": return executeHead(frame, a0, a1);
-        case "show": return executeHead(frame, a0, a1).then((t) => (console.log(formatTableForShow(t)), t));
+        case "show": return executeHead(frame, a0, a1, 20, "show() takes a non-negative integer").then((t) => (console.log(formatTableForShow(t)), t));
         case "one": return executeOne(frame, a0 as ExecOptions | undefined);
         case "maybeOne": return executeMaybeOne(frame, a0 as ExecOptions | undefined);
         case "scalar": return executeScalar(frame, a0, a1 as (ExecOptions & { readonly strict?: boolean }) | undefined);
@@ -3530,9 +3536,64 @@ function readAmbientEnv(name: string): string | undefined {
   return typeof raw === "string" ? raw : undefined;
 }
 
+async function readAmbientSnapshotFile(filePath: string): Promise<CatalogSnapshot> {
+  const g = globalThis as {
+    readonly process?: { readonly getBuiltinModule?: (id: string) => unknown };
+    readonly Deno?: { readonly readTextFile?: (path: string) => Promise<string> };
+    readonly Bun?: { readonly file?: (path: string) => { readonly text?: () => Promise<string> } };
+  };
+  let rawText: string;
+  if (typeof g.Deno?.readTextFile === "function") {
+    try {
+      rawText = await g.Deno.readTextFile(filePath);
+    } catch (err) {
+      fail("E-TYPE", `connectFromEnv() could not read CHDF_SNAPSHOT ${JSON.stringify(filePath)}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  } else if (typeof g.Bun?.file === "function") {
+    try {
+      const f = g.Bun.file(filePath);
+      if (typeof f?.text !== "function") {
+        fail("E-CAPABILITY", `connectFromEnv() cannot read CHDF_SNAPSHOT ${JSON.stringify(filePath)} in this runtime.`);
+      }
+      rawText = await f.text();
+    } catch (err) {
+      if (err instanceof ChdfError) throw err;
+      fail("E-TYPE", `connectFromEnv() could not read CHDF_SNAPSHOT ${JSON.stringify(filePath)}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  } else if (typeof g.process?.getBuiltinModule === "function") {
+    const fsPromises = g.process.getBuiltinModule("node:fs/promises") as
+      | { readonly readFile?: (path: string, encoding: string) => Promise<string> }
+      | undefined;
+    if (typeof fsPromises?.readFile !== "function") {
+      fail("E-CAPABILITY", `connectFromEnv() cannot read CHDF_SNAPSHOT ${JSON.stringify(filePath)} in this runtime.`, {
+        suggestion: "Load the snapshot JSON yourself and pass { snapshot } to connectFromEnv() or connect().",
+      });
+    }
+    try {
+      rawText = await fsPromises.readFile(filePath, "utf8");
+    } catch (err) {
+      fail("E-TYPE", `connectFromEnv() could not read CHDF_SNAPSHOT ${JSON.stringify(filePath)}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  } else {
+    fail("E-CAPABILITY", `connectFromEnv() cannot read CHDF_SNAPSHOT ${JSON.stringify(filePath)} in this runtime.`, {
+      suggestion: "Load the snapshot JSON yourself and pass { snapshot } to connectFromEnv() or connect().",
+    });
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    fail("E-TYPE", `connectFromEnv() could not parse CHDF_SNAPSHOT ${JSON.stringify(filePath)} as JSON: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray((parsed as { tables?: unknown }).tables)) {
+    fail("E-TYPE", `CHDF_SNAPSHOT ${JSON.stringify(filePath)} is not a valid CatalogSnapshot JSON file.`);
+  }
+  return parsed as CatalogSnapshot;
+}
+
 /**
  * Connect using `CHDF_*` environment variables (`CHDF_URL`, `CHDF_USER`, `CHDF_PASSWORD`,
- * `CHDF_KEY`, `CHDF_TOKEN`, `CHDF_DATABASE`) with optional overrides (decision 0186).
+ * `CHDF_KEY`, `CHDF_TOKEN`, `CHDF_DATABASE`, `CHDF_SNAPSHOT`) with optional overrides (decisions 0186, 0217).
  * Async (L10) and runtime-neutral (zero `node:*` imports).
  */
 export async function connectFromEnvImpl(options?: unknown): Promise<Connection> {
@@ -3558,13 +3619,34 @@ export async function connectFromEnvImpl(options?: unknown): Promise<Connection>
       auth = { user: envUser && envUser.length > 0 ? envUser : "default", password: envPassword ?? "" };
     }
   }
-  const envDatabase = readAmbientEnv("CHDF_DATABASE")?.trim();
-  const database = opts.database !== undefined ? opts.database : envDatabase && envDatabase.length > 0 ? envDatabase : undefined;
+  let database: string | undefined = opts.database;
+  let databases: readonly string[] | undefined = opts.databases;
+  if (database === undefined && databases === undefined) {
+    const envDatabase = readAmbientEnv("CHDF_DATABASE")?.trim();
+    if (envDatabase && envDatabase.length > 0) {
+      const list = [...new Set(envDatabase.split(",").map((s) => s.trim()).filter(Boolean))];
+      if (list.length === 1) {
+        database = list[0];
+      } else if (list.length > 1) {
+        for (const dbName of list) validateDatabaseName(dbName, "connectFromEnv(CHDF_DATABASE)");
+        databases = list;
+      }
+    }
+  }
+  let snapshot: ConnectFromEnvOptions["snapshot"] = opts.snapshot;
+  if (snapshot === undefined) {
+    const envSnapshot = readAmbientEnv("CHDF_SNAPSHOT")?.trim();
+    if (envSnapshot && envSnapshot.length > 0) {
+      snapshot = await readAmbientSnapshotFile(envSnapshot);
+    }
+  }
   return connectImpl({
     ...opts,
     url,
     ...(auth !== undefined ? { auth } : {}),
     ...(database !== undefined ? { database } : {}),
+    ...(databases !== undefined ? { databases } : {}),
+    ...(snapshot !== undefined ? { snapshot } : {}),
   });
 }
 

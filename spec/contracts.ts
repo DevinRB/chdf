@@ -5468,7 +5468,7 @@ export interface Frame<S extends Schema = DynamicSchema> {
   collect(options?: ExecOptions & { readonly maxRows?: number }): Promise<Table<S>>;
   /** Compiles `LIMIT n + 1` so truncation is detected. */
   head(n?: number, options?: ExecOptions): Promise<Table<S>>;
-  /** As `head`, and prints. Anything but a complete result is shown prominently. */
+  /** As `head`, and prints (default 20 rows, matching `LocalFrame.show()` and CLI preview; decision 0217). Anything but a complete result is shown prominently. */
   show(n?: number, options?: ExecOptions): Promise<Table<S>>;
   /** Returns the single row; throws `ChdfError` (`E-LAW`) if the result has 0 rows or more than 1 row. */
   one(options?: ExecOptions): Promise<RowJs<S>>;
@@ -6368,7 +6368,8 @@ export declare function connect<C extends CatalogTypes = DynamicCatalog>(url: st
 
 /**
  * Connect to ClickHouse reading `CHDF_URL` (required unless `options.url` is given),
- * `CHDF_USER`, `CHDF_PASSWORD`, `CHDF_KEY`, `CHDF_TOKEN`, and `CHDF_DATABASE` from the runtime environment (L10, decision 0186).
+ * `CHDF_USER`, `CHDF_PASSWORD`, `CHDF_KEY`, `CHDF_TOKEN`, `CHDF_DATABASE` (comma-separated for multiple databases),
+ * and `CHDF_SNAPSHOT` (path to a committed `CatalogSnapshot` JSON file) from the runtime environment (L10, decisions 0186, 0217).
  */
 export declare function connectFromEnv<C extends CatalogTypes = DynamicCatalog>(options?: ConnectFromEnvOptions): Promise<Connection<C>>;
 
@@ -7095,7 +7096,7 @@ export declare function pruneHashes(manifests: readonly SealManifestInput[], dep
 /** `chdf/seal` (§12.5, L8, L9, L10, decision 0143): synthesize offline `AggregatingMergeTree` + `MATERIALIZED VIEW` DDL and `...Merge()` rollup read SQL from an aggregation frame. */
 export declare function synthesizeMv(frame: AnyFrame, options?: MvSynthesisOptions): MvSynthesisResult;
 
-/** `chdf/seal` (§12.2, L10, decision 0170): generate a TypeScript `.d.ts` declaration mapping sealed query aliases to parameter, row, and options contracts for `createSealedClient<Manifest>()`. */
+/** `chdf/seal` (§12.2, L10, decisions 0170, 0217): generate a TypeScript `.d.ts` declaration mapping top-level sealed query aliases (excluding internal `${alias}__options__${param}` aliases, which are nested under `options`) to parameter, row, and options contracts for `createSealedClient<Manifest>()`. */
 export declare function sealedTypesOf(
   manifest: SealManifestInput,
   typeName?: string,
@@ -7173,6 +7174,7 @@ export interface OhlcvOptions<
   readonly size?: Q;
   /** Grouping key column(s); omitted aggregates all rows per bucket (matching `Frame.resample`). */
   readonly by?: B | readonly B[];
+  /** Intra-bucket ordering for `open`/`close`; when omitted and `on` is given, defaults to `[on, tieBreakSeq]` (if a `tieBreakSeq` role is declared) or `on` (decision 0217). */
   readonly orderBy?: OrderSpec;
   readonly tz?: string;
   readonly label?: "left" | "right";

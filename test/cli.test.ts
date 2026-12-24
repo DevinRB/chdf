@@ -9,7 +9,7 @@ import { test } from "node:test";
 import ts from "ts-floor";
 import { createChdbTransport } from "../src/chdb.ts";
 import { formatCatalogInfoText, parseParamEntries, runCli, type CliIo } from "../src/cli.ts";
-import { catalog } from "../src/index.ts";
+import { catalog, semanticOverlay, t, tableRef } from "../src/index.ts";
 import { buildPullQueries, compileTableFilter, globToLikePattern, parseTablePatterns, snapshotOf } from "../src/pull.ts";
 import type { CatalogSnapshot } from "../spec/contracts.ts";
 
@@ -1397,6 +1397,194 @@ test("L8, L11, L15 [fixture]: (#618) chdf check --require-causal forwards record
     rmSync(work, { recursive: true, force: true });
   }
 });
+
+test("§4.1, §12.2, L8 [fixture]: chdf seal --allow-unsafe-static-keys & multi-target --prune, chdf pull repeated --db/--table/--exclude, raw semanticOverlay(), and --file flags (#626, decision 0217)", async () => {
+  const work = mkdtempSync(join(tmpdir(), "chdf-626-cli-"));
+  const indexPath = resolve(ROOT, "src/index.ts");
+  const sourcesPath = resolve(ROOT, "src/sources.ts");
+  try {
+    // 1. chdf seal --allow-unsafe-static-keys
+    const s3Mod = join(work, "s3-static.ts");
+    writeFileSync(
+      s3Mod,
+      [
+        `import { t } from ${JSON.stringify(indexPath)};`,
+        `import { s3 } from ${JSON.stringify(sourcesPath)};`,
+        `export const q = s3({ url: "https://bucket.s3.amazonaws.com/data.parquet", auth: { kind: "staticKeys", accessKeyId: "AKIA_TEST", secretAccessKey: "SECRET_TEST" }, columns: { id: t.UInt64 } });`,
+      ].join("\n"),
+      "utf8",
+    );
+    const failSeal = captureIo();
+    assert.equal(await runCli(["seal", s3Mod, "--target", "endpoints", "--allow-raw", "--out", join(work, "s3-fail")], failSeal.io), 1);
+    assert.match(failSeal.err.join("\n"), /allowUnsafeStaticKeys|static/i);
+
+    const okSeal = captureIo();
+    assert.equal(
+      await runCli(
+        ["seal", s3Mod, "--target", "endpoints", "--allow-raw", "--allow-unsafe-static-keys", "--out", join(work, "s3-ok"), "--json"],
+        okSeal.io,
+      ),
+      0,
+      okSeal.err.join("\n"),
+    );
+    assert.equal((JSON.parse(okSeal.out.join("\n")) as { ok: boolean }).ok, true);
+
+    // 2. chdf seal --target endpoints,mv --prune retains hashes from ALL generated targets (not just output.manifest)
+    const mvMod = join(work, "agg-q.ts");
+    writeFileSync(
+      mvMod,
+      [
+        `import { count, t, tableRef } from ${JSON.stringify(indexPath)};`,
+        `const events = tableRef("analytics", "events", { tenant: t.String, amount: t.Float64 });`,
+        `export const byTenant = events.groupBy("tenant").agg((r) => ({ n: count(), total: r.amount.sum() }));`,
+      ].join("\n"),
+      "utf8",
+    );
+    const multiOut = join(work, "multi-seal");
+    const firstMulti = captureIo();
+    assert.equal(
+      await runCli(["seal", mvMod, "--target", "endpoints,mv", "--mv-db", "chdf_mv", "--out", multiOut, "--json"], firstMulti.io),
+      0,
+      firstMulti.err.join("\n"),
+    );
+    const epManifest = JSON.parse(readFileSync(join(multiOut, "manifest.endpoints.json"), "utf8")) as { queries: { hash: string }[] };
+    const mvManifest = JSON.parse(readFileSync(join(multiOut, "manifest.mv.json"), "utf8")) as { queries: { hash: string }[] };
+    const epHash = epManifest.queries[0]!.hash;
+    const mvHash = mvManifest.queries[0]!.hash;
+    assert.notEqual(epHash, mvHash, "endpoints and mv manifests must have distinct hashes so multi-target --prune is genuinely tested");
+
+    const deployedPath = join(work, "deployed.json");
+    const deadHash = "dead000000000000000000000000000000000000000000000000000000000000";
+    writeFileSync(deployedPath, JSON.stringify([epHash, mvHash, deadHash]), "utf8");
+    const pruneIo = captureIo();
+    assert.equal(
+      await runCli(
+        ["seal", mvMod, "--target", "endpoints,mv", "--mv-db", "chdf_mv", "--out", multiOut, "--prune", deployedPath, "--json"],
+        pruneIo.io,
+      ),
+      0,
+      pruneIo.err.join("\n"),
+    );
+    const pruneRes = JSON.parse(pruneIo.out.join("\n")) as { pruned: string[] };
+    assert.deepEqual(pruneRes.pruned, [deadHash], "multi-target --prune must keep hashes from both endpoints and mv manifests");
+
+    // 3. chdf pull merges repeated --db, --table, --exclude and accepts raw semanticOverlay() array
+    const chdbDir = join(work, "chdb_pull_626");
+    const tr = createChdbTransport({ path: chdbDir });
+    try {
+      await tr.exec("CREATE DATABASE IF NOT EXISTS db_a626");
+      await tr.exec("CREATE DATABASE IF NOT EXISTS db_b626");
+      await tr.exec("CREATE TABLE db_a626.orders (id UInt64, amount Float64) ENGINE = MergeTree ORDER BY id");
+      await tr.exec("CREATE TABLE db_a626.orders_tmp (id UInt64) ENGINE = MergeTree ORDER BY id");
+      await tr.exec("CREATE TABLE db_b626.metrics (id UInt64, val Float64) ENGINE = MergeTree ORDER BY id");
+      await tr.exec("CREATE TABLE db_b626.metrics_bak (id UInt64) ENGINE = MergeTree ORDER BY id");
+    } finally {
+      await tr.close();
+    }
+
+    const rawOverlayPath = join(work, "raw-overlay.json");
+    const ordersRef = tableRef("db_a626", "orders", { id: t.UInt64, amount: t.Float64 });
+    const rawOverlayArr = semanticOverlay(
+      { db_a626: { orders: ordersRef } },
+      {
+        db_a626: {
+          orders: {
+            roles: { entityKeys: ["id"] },
+            measures: { total_amount: (r) => r.amount.sum() },
+          },
+        },
+      },
+    );
+    writeFileSync(rawOverlayPath, JSON.stringify(rawOverlayArr), "utf8");
+    const pulledPath = join(work, "pulled-multi.json");
+    const pullIo = captureIo();
+    assert.equal(
+      await runCli(
+        [
+          "pull",
+          "--local",
+          "--path",
+          chdbDir,
+          "--db",
+          "db_a626",
+          "--db",
+          "db_b626",
+          "--table",
+          "orders*",
+          "--table",
+          "metrics*",
+          "--exclude",
+          "*_tmp",
+          "--exclude",
+          "*_bak",
+          "--overlay",
+          rawOverlayPath,
+          "--out",
+          pulledPath,
+        ],
+        pullIo.io,
+      ),
+      0,
+      pullIo.err.join("\n"),
+    );
+    const pulledSnap = JSON.parse(readFileSync(pulledPath, "utf8")) as CatalogSnapshot;
+    assert.deepEqual(
+      pulledSnap.tables.map((tb) => `${tb.database}.${tb.table}`).sort(),
+      ["db_a626.orders", "db_b626.metrics"],
+    );
+    const ordersInfo = pulledSnap.tables.find((tb) => tb.table === "orders")!;
+    assert.deepEqual(ordersInfo.roles.annotated.entityKeys, ["id"]);
+    assert.equal(ordersInfo.measures?.[0]?.name, "total_amount");
+
+    // 4. chdf pull --file rejects silently-ignored flags and applies --overlay cleanly
+    const csvPath = join(work, "sales.csv");
+    writeFileSync(csvPath, "id,amount\n1,10.5\n2,20.0\n", "utf8");
+
+    for (const badArgs of [
+      ["pull", "--file", csvPath, "--profile"],
+      ["pull", "--file", csvPath, "--profile-rows", "100"],
+      ["pull", "--file", csvPath, "--no-stats"],
+      ["pull", "--file", csvPath, "--db", "d1", "--db", "d2"],
+      ["pull", "--file", csvPath, "--table", "t1", "--table", "t2"],
+    ]) {
+      const badIo = captureIo();
+      assert.equal(await runCli(badArgs, badIo.io), 1, `expected failure for ${badArgs.join(" ")}`);
+      assert.match(badIo.err.join("\n"), /E-TYPE/);
+    }
+
+    const fileOverlayPath = join(work, "file-overlay.json");
+    const salesRef = tableRef("files", "sales", { id: t.Int64, amount: t.Float64 });
+    const fileOverlayArr = semanticOverlay(
+      { files: { sales: salesRef } },
+      {
+        files: {
+          sales: {
+            roles: { entityKeys: ["id"] },
+            measures: { revenue: (r) => r.amount.sum() },
+          },
+        },
+      },
+    );
+    writeFileSync(fileOverlayPath, JSON.stringify(fileOverlayArr), "utf8");
+    const fileSnapPath = join(work, "file-snap.json");
+    const fileIo = captureIo();
+    assert.equal(
+      await runCli(
+        ["pull", "--file", csvPath, "--db", "files", "--table", "sales", "--overlay", fileOverlayPath, "--out", fileSnapPath],
+        fileIo.io,
+      ),
+      0,
+      fileIo.err.join("\n"),
+    );
+    const fileSnap = JSON.parse(readFileSync(fileSnapPath, "utf8")) as CatalogSnapshot;
+    assert.equal(fileSnap.tables.length, 1);
+    assert.deepEqual(fileSnap.tables[0]!.roles.annotated.entityKeys, ["id"]);
+    assert.equal(fileSnap.tables[0]!.measures?.[0]?.name, "revenue");
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
 
 
 

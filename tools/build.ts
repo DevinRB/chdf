@@ -604,7 +604,7 @@ export default init;
   Frame,
   InferredInlineSchema,
   InlineRowOf,
-  RoleOverlay,
+  RoleOverlayInput,
   Schema,
   SchemaOfSpec,
   SchemaSpec,
@@ -614,9 +614,15 @@ export default init;
 } from "./contracts.js";
 import type {
   FileSourceOptions,
+  IcebergS3SourceOptions,
+  LakeSourceOptions,
+  MysqlSourceOptions,
+  PostgresSourceOptions,
+  R2SourceOptions,
   S3SourceOptions,
   S3VirtualColumnsSpec,
   SqliteSourceOptions,
+  UrlSourceOptions,
 } from "./sources.js";
 
 export interface ChdbSessionLike {
@@ -671,7 +677,7 @@ export interface LoadTableOptions<Spec extends SchemaSpec | undefined = undefine
 }
 
 export type LocalConnection<C extends CatalogTypes = DynamicCatalog> = {
-  annotate(overlays: readonly RoleOverlay[]): LocalConnection<C>;
+  annotate(overlays: readonly RoleOverlayInput[]): LocalConnection<C>;
   observe(
     tables: readonly TableName[],
     options?: ExecOptions & { readonly columns?: readonly string[] },
@@ -685,8 +691,23 @@ export type LocalConnection<C extends CatalogTypes = DynamicCatalog> = {
   s3<S extends Schema = DynamicSchema>(url: string, options?: Omit<S3SourceOptions<undefined>, "url">): Promise<Frame<S>>;
   s3<Spec extends SchemaSpec>(url: string, options: Omit<S3SourceOptions<Spec>, "url"> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
   s3<Spec extends SchemaSpec>(url: string, options: Omit<S3SourceOptions<Spec>, "url"> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
+  r2<S extends Schema = DynamicSchema>(options: R2SourceOptions<undefined>): Promise<Frame<S>>;
+  r2<Spec extends SchemaSpec>(options: R2SourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  r2<Spec extends SchemaSpec>(options: R2SourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
+  url<S extends Schema = DynamicSchema>(targetUrl: string, options?: UrlSourceOptions<undefined>): Promise<Frame<S>>;
+  url<Spec extends SchemaSpec>(targetUrl: string, options: UrlSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
   sqlite<S extends Schema = DynamicSchema>(path: string, table: string, options?: SqliteSourceOptions<undefined>): Promise<Frame<S>>;
   sqlite<Spec extends SchemaSpec>(path: string, table: string, options: SqliteSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  postgres<S extends Schema = DynamicSchema>(options: PostgresSourceOptions<undefined>): Promise<Frame<S>>;
+  postgres<Spec extends SchemaSpec>(options: PostgresSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  mysql<S extends Schema = DynamicSchema>(options: MysqlSourceOptions<undefined>): Promise<Frame<S>>;
+  mysql<Spec extends SchemaSpec>(options: MysqlSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  iceberg<S extends Schema = DynamicSchema>(options: LakeSourceOptions<undefined>): Promise<Frame<S>>;
+  iceberg<Spec extends SchemaSpec>(options: LakeSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  icebergS3<S extends Schema = DynamicSchema>(options: IcebergS3SourceOptions<undefined>): Promise<Frame<S>>;
+  icebergS3<Spec extends SchemaSpec>(options: IcebergS3SourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  deltaLake<S extends Schema = DynamicSchema>(options: LakeSourceOptions<undefined>): Promise<Frame<S>>;
+  deltaLake<Spec extends SchemaSpec>(options: LakeSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
   refresh(): Promise<void>;
   loadTable<S extends Schema>(
     name: string,
@@ -1471,7 +1492,14 @@ const localConnCheck = async (c: LocalConnection): Promise<void> => {
   const f3 = await c.sqlite("app.db", "users");
   const f4 = await s3Tables(c, { database: "cat", namespace: "ns", table: "t" });
   const f5 = await catalogTable(c, { database: "cat", namespace: "ns", table: "t", columns: { id: t.UInt64 } });
-  void [f1, f2, f3, f4, f5];
+  const f6 = await c.r2({ accountId: "acc", bucket: "b", key: "a.parquet", auth: { kind: "nosign" }, columns: { id: t.UInt64 } });
+  const f7 = await c.url("https://example.com/a.parquet", { columns: { id: t.UInt64 } });
+  const f8 = await c.postgres({ namedCollection: "pg", table: "orders", columns: { id: t.UInt64 } });
+  const f9 = await c.mysql({ namedCollection: "my", table: "events", columns: { id: t.UInt64 } });
+  const f10 = await c.iceberg({ namedCollection: "ic", columns: { id: t.UInt64 } });
+  const f11 = await c.icebergS3({ url: "https://bucket.s3.amazonaws.com/ice", auth: { kind: "nosign" }, columns: { id: t.UInt64 } });
+  const f12 = await c.deltaLake({ namedCollection: "dl", columns: { id: t.UInt64 } });
+  void [f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12];
 };
 const offlineSourcesCheck = () => [
   file("trades.parquet", { columns: { id: t.UInt64 } }),
