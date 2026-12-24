@@ -1906,9 +1906,9 @@ test("§4.3, §8.1, L8, L11, S8, S15, S19 [fixture]: H2 Semantic Layer v2 RLS po
     gross_profit_prev: "30",
     margin_prev: "0.5",
     rev_delta: "40",
-    rev_pct: "0.67",
+    rev_pct: String(40 / 60),
     gross_profit_delta: "50",
-    gross_profit_pct: "1.67",
+    gross_profit_pct: String(50 / 30),
     margin_delta: "0.3",
     margin_pct: "0.6",
   });
@@ -3527,4 +3527,473 @@ test("L12 [fixture]: (decision 0198, #599) rollup() emits A-ROLLUP-DROPPED for o
     eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
   }
 });
+
+// ---- 14. Issue #617 (decision 0205): where combinators/column names, rollup wherePinsEt/aliased by, compare Decimal _pct ----
+
+test("L8, L11 [fixture]: (decision 0205, #617) summarize() and rollup() where/having handle columns named and/or/not/col/op and reject malformed combinators with ChdfError", () => {
+  const dbName = "issue617_where_db";
+  eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  eng.exec(`CREATE DATABASE ${dbName}`);
+  eng.exec(`CREATE TABLE ${dbName}.plain_t (region String, rev Decimal(18, 2)) ENGINE = Memory`);
+  eng.exec(`INSERT INTO ${dbName}.plain_t VALUES ('US', 100.00), ('EU', 200.00)`);
+  eng.exec(`CREATE TABLE ${dbName}.kw_t (\`and\` String, \`or\` String, \`not\` String, col String, op String, ts Date, rev Float64) ENGINE = Memory`);
+  eng.exec(`INSERT INTO ${dbName}.kw_t VALUES ('a', 'hello', 'keep', 'c1', 'insert', '2025-12-31', 10), ('b', 'world', 'skip', 'c2', 'update', '2025-12-31', 25), ('a', 'other', 'keep', 'c1', 'eq', '2025-12-30', 40)`);
+
+  try {
+    const plainF = tableRef(dbName, "plain_t", { region: t.String, rev: t.Decimal(18, 2) });
+    const plainModel = createModel(
+      { [dbName]: { plain_t: plainF } },
+      {
+        [dbName]: {
+          plain_t: {
+            measures: (r) => ({ rev: r.rev.sum(), n: count() }),
+            dimensions: { or_dim: "region" },
+          },
+        },
+      },
+    );
+
+    // 1. Exact #617 repro & malformed combinators throw structured E-IR (never raw TypeError).
+    const malformedWhere: unknown[] = [
+      { or: "hello" },
+      { and: 123 },
+      { not: "bad" },
+      { not: null },
+      { not: 42 },
+      { and: ["bad"] },
+      { or: [123] },
+      { and: [] },
+      { or: [] },
+      { or: [{ col: "region", op: "eq", value: "US" }, "bad"] },
+      { or: [{ col: 123, op: "eq", value: "US" }] },
+      { or: [{ col: "region", op: "bogus", value: "US" }] },
+      { col: "region", op: "eq" },
+      { col: "region", op: "in", values: "not-array" },
+      { col: "region", op: "between", low: "A" },
+    ];
+    for (const bad of malformedWhere) {
+      assert.equal(
+        codeOf(() => plainModel.summarize(`${dbName}.plain_t`, { where: bad as any, measures: ["rev"] })),
+        "E-IR",
+        `Expected E-IR for where=${JSON.stringify(bad)}`,
+      );
+      assert.equal(
+        codeOf(() => summarize(plainF, { where: bad as any, measures: { rev: plainF.c.rev.sum() } })),
+        "E-IR",
+        `Expected E-IR for standalone summarize where=${JSON.stringify(bad)}`,
+      );
+    }
+    // Multi-key plain record with non-existent `or` column throws structured E-NAME (not TypeError).
+    assert.equal(
+      codeOf(() => plainModel.summarize(`${dbName}.plain_t`, { where: { or: "hello", region: "US" }, measures: ["rev"] })),
+      "E-NAME",
+    );
+    // Malformed combinators in `having` also throw E-IR (never raw TypeError).
+    for (const bad of [{ or: "hello" }, { and: ["bad"] }, { not: "bad" }, { or: [123] }]) {
+      assert.equal(
+        codeOf(() => plainModel.summarize(`${dbName}.plain_t`, { by: ["region"], measures: ["rev"], having: bad as any })),
+        "E-IR",
+        `Expected E-IR for having=${JSON.stringify(bad)}`,
+      );
+    }
+    // validateRequest rejects bare `{ or: "hello" }` when table has no `or` column with E-IR.
+    assert.equal(
+      codeOf(() => validateRequest(plainModel, { from: `${dbName}.plain_t`, where: { or: "hello" }, measures: ["rev"] })),
+      "E-IR",
+    );
+
+    // 2. Table with actual columns named `and`, `or`, `not`, `col`, `op` filters cleanly on ClickHouse!
+    const kwF = tableRef(dbName, "kw_t", {
+      and: t.String,
+      or: t.String,
+      not: t.String,
+      col: t.String,
+      op: t.String,
+      ts: t.Date,
+      rev: t.Float64,
+    }).withRoles({
+      eventTime: "ts",
+      measures: [["rev", { kind: "additive" }]],
+    });
+    const kwModel = createModel(
+      { [dbName]: { kw_t: kwF } },
+      {
+        [dbName]: {
+          kw_t: {
+            measures: (r) => ({ total: r.rev.sum(), or: r.rev.sum() }),
+          },
+        },
+      },
+    );
+
+    assert.deepEqual(eng.run(kwModel.summarize(`${dbName}.kw_t`, { where: { or: "hello" }, measures: ["total"] })), [{ total: "10" }]);
+    assert.deepEqual(eng.run(kwModel.summarize(`${dbName}.kw_t`, { where: { or: ["hello", "world"] }, measures: ["total"] })), [{ total: "35" }]);
+    assert.deepEqual(eng.run(kwModel.summarize(`${dbName}.kw_t`, { where: { and: "a", or: "hello", not: "keep" }, measures: ["total"] })), [{ total: "10" }]);
+    assert.deepEqual(eng.run(kwModel.summarize(`${dbName}.kw_t`, { where: { not: "keep" }, measures: ["total"] })), [{ total: "50" }]);
+    assert.deepEqual(eng.run(kwModel.summarize(`${dbName}.kw_t`, { where: { col: "c1", op: "insert" }, measures: ["total"] })), [{ total: "10" }]);
+    assert.deepEqual(eng.run(kwModel.summarize(`${dbName}.kw_t`, { where: { col: "c1", op: "eq" }, measures: ["total"] })), [{ total: "40" }]);
+    // Valid WhereExpr combinators STILL work on a table that also has columns named `or`/`and`/`not`!
+    assert.deepEqual(
+      eng.run(
+        kwModel.summarize(`${dbName}.kw_t`, {
+          where: { or: [{ col: "or", op: "eq", value: "hello" }, { col: "and", op: "eq", value: "b" }] },
+          measures: ["total"],
+        }),
+      ),
+      [{ total: "35" }],
+    );
+    assert.deepEqual(
+      eng.run(
+        kwModel.summarize(`${dbName}.kw_t`, {
+          where: { not: { col: "not", op: "eq", value: "skip" } },
+          measures: ["total"],
+        }),
+      ),
+      [{ total: "50" }],
+    );
+    // `having` on a measure literally named `or` works as a filter map too!
+    assert.deepEqual(
+      eng.run(kwModel.summarize(`${dbName}.kw_t`, { by: ["and"], measures: ["or"], having: { or: 50 } as any })),
+      [{ and: "a", or: "50" }],
+    );
+    // `validateRequest` / `fromRequest` equality map on table with `or` column works seamlessly.
+    assert.deepEqual(
+      eng.run(fromRequest(kwModel, { from: `${dbName}.kw_t`, where: { or: "hello" }, measures: ["total"] })),
+      [{ total: "10" }],
+    );
+    assert.deepEqual(
+      eng.run(fromRequest(kwModel, { from: `${dbName}.kw_t`, where: { or: ["hello", "world"] }, measures: ["total"] })),
+      [{ total: "35" }],
+    );
+    // Derived dimension named `or` on a table without a physical `or` column also works as a filter map!
+    const dimOrModel = createModel(
+      { [dbName]: { plain_t: plainF } },
+      {
+        [dbName]: {
+          plain_t: {
+            dimensions: { or: (r) => r.region.str.lower() },
+            measures: (r) => ({ rev: r.rev.sum() }),
+          },
+        },
+      },
+    );
+    assert.deepEqual(
+      eng.run(dimOrModel.summarize(`${dbName}.plain_t`, { where: { or: "us" }, measures: ["rev"] })),
+      [{ rev: "100" }],
+    );
+    // rollup() with column named `or` filters cleanly; malformed combinator on table without `or` fails E-IR (not TypeError).
+    assert.deepEqual(eng.run(kwModel.rollup(`${dbName}.kw_t`, { where: { or: "hello" } })), [{ rev: "10" }]);
+    const plainAdditive = plainF.withRoles({ measures: [["rev", { kind: "additive" }]] });
+    assert.equal(codeOf(() => rollup(plainAdditive, { where: { or: "hello" } })), "E-IR");
+  } finally {
+    eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+
+test("§4.3, §8.1 [fixture]: (decision 0205, #617) rollup() wherePinsEt recognizes WhereExpr predicates and aliased by keys for snapshot measures on ClickHouse", () => {
+  const dbName = "issue617_rollup_db";
+  eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  eng.exec(`CREATE DATABASE ${dbName}`);
+  eng.exec(`CREATE TABLE ${dbName}.entities (entity String, tier String) ENGINE = Memory`);
+  eng.exec(`INSERT INTO ${dbName}.entities VALUES ('e1', 'core'), ('e2', 'core'), ('e3', 'growth')`);
+  eng.exec(`CREATE TABLE ${dbName}.balances (ts Date, entity String, ccy String, bal Decimal(18, 2)) ENGINE = Memory`);
+  eng.exec(
+    `INSERT INTO ${dbName}.balances VALUES
+      ('2025-12-30', 'e1', 'USD', 100.00),
+      ('2025-12-31', 'e1', 'USD', 120.00),
+      ('2025-12-31', 'e2', 'USD', 80.00),
+      ('2025-12-31', 'e3', 'EUR', 50.00)`,
+  );
+
+  try {
+    const entitiesF = tableRef(dbName, "entities", { entity: t.String, tier: t.String });
+    const balancesF = tableRef(dbName, "balances", {
+      ts: t.Date,
+      entity: t.String,
+      ccy: t.String,
+      bal: t.Decimal(18, 2),
+    })
+      .withRoles({
+        eventTime: "ts",
+        measures: [["bal", { kind: "snapshot", entityKey: ["entity"], currencyColumn: "ccy" }]],
+      })
+      .expect(law.unique("ts", "entity"), { assume: true });
+
+    const m = createModel(
+      { [dbName]: { entities: entitiesF, balances: balancesF } },
+      {
+        [dbName]: {
+          entities: { unique: [["entity"]] },
+          balances: {
+            relations: { ent: { to: "entities", on: "entity", expect: "m:1" } },
+            dimensions: {
+              report_date: "ts",
+              ccy_alias: "ccy",
+            },
+          },
+        },
+      },
+    );
+
+    // 1. Structured WhereExpr equality predicate pins eventTime (matching equality map `{ ts: "2025-12-31" }`).
+    const byMap = eng.run(m.rollup(`${dbName}.balances`, { by: ["ccy"], where: { ts: "2025-12-31" }, orderBy: ["ccy"] }));
+    const byExprArr = eng.run(
+      m.rollup(`${dbName}.balances`, {
+        by: ["ccy"],
+        where: [{ col: "ts", op: "eq", value: "2025-12-31" }],
+        orderBy: ["ccy"],
+      }),
+    );
+    const byExprBare = eng.run(
+      m.rollup(`${dbName}.balances`, {
+        by: ["ccy"],
+        where: { col: "ts", op: "eq", value: "2025-12-31" },
+        orderBy: ["ccy"],
+      }),
+    );
+    assert.deepEqual(byExprArr, byMap);
+    assert.deepEqual(byExprBare, byMap);
+    assert.deepEqual(byExprArr, [
+      { ccy: "EUR", bal: "50" },
+      { ccy: "USD", bal: "200" },
+    ]);
+
+    // 2. Nested `and` WhereExpr pinning both `ts` and companion `ccy` (and even with a cross-relation sibling!).
+    const byAnd = eng.run(
+      m.rollup(`${dbName}.balances`, {
+        where: {
+          and: [
+            { col: "ent.tier", op: "eq", value: "core" },
+            { and: [{ col: "ts", op: "eq", value: "2025-12-31" }, { col: "ccy", op: "eq", value: "USD" }] },
+          ],
+        },
+      }),
+    );
+    assert.deepEqual(byAnd, [{ bal: "200" }]);
+
+    // 3. Single-element `in` pins `ts`; 2-element `in`, `or`, `not`, `gte`, and optional param MUST fail E-ROLE.
+    const byInOne = eng.run(
+      m.rollup(`${dbName}.balances`, {
+        by: ["ccy"],
+        where: [{ col: "ts", op: "in", values: ["2025-12-31"] }],
+        orderBy: ["ccy"],
+      }),
+    );
+    assert.deepEqual(byInOne, byMap);
+
+    for (const unpinned of [
+      [{ col: "ts", op: "in", values: ["2025-12-30", "2025-12-31"] }],
+      [{ or: [{ col: "ts", op: "eq", value: "2025-12-31" }, { col: "ts", op: "eq", value: "2025-12-30" }] }],
+      [{ not: { col: "ts", op: "eq", value: "2025-12-30" } }],
+      [{ col: "ts", op: "gte", value: "2025-12-31" }],
+      [{ col: "ts", op: "eq", value: param.optional("asof") }],
+    ]) {
+      assert.equal(
+        codeOf(() => m.rollup(`${dbName}.balances`, { by: ["ccy"], where: unpinned as any })),
+        "E-ROLE",
+        `Expected E-ROLE for unpinned where=${JSON.stringify(unpinned)}`,
+      );
+    }
+
+    // 4. Aliased `by` record keys referencing eventTime, companion currencyColumn, and entityKey.
+    const byAliasedEtAndCcy = eng.run(
+      rollup(balancesF, {
+        by: [{ report_date: balancesF.c.ts }, { currency: balancesF.c.ccy }],
+        columns: ["bal"],
+        orderBy: ["report_date", "currency"],
+      }),
+    );
+    assert.deepEqual(byAliasedEtAndCcy, [
+      { report_date: "2025-12-30", currency: "USD", bal: "100" },
+      { report_date: "2025-12-31", currency: "EUR", bal: "50" },
+      { report_date: "2025-12-31", currency: "USD", bal: "200" },
+    ]);
+
+    // Aliased entityKey takes `last()` across time per entity.
+    const byAliasedEntity = eng.run(
+      rollup(balancesF, {
+        by: [{ entity_id: balancesF.c.entity }, { currency: balancesF.c.ccy }],
+        columns: ["bal"],
+        orderBy: ["entity_id"],
+      }),
+    );
+    assert.deepEqual(byAliasedEntity, [
+      { entity_id: "e1", currency: "USD", bal: "120" },
+      { entity_id: "e2", currency: "USD", bal: "80" },
+      { entity_id: "e3", currency: "EUR", bal: "50" },
+    ]);
+
+    // Derived-dimension aliases of eventTime and companion column work in both `by` and `where`.
+    const byDerivedDim = eng.run(
+      m.rollup(`${dbName}.balances`, {
+        by: ["report_date", "ccy_alias"],
+        columns: ["bal"],
+        orderBy: ["report_date", "ccy_alias"],
+      }),
+    );
+    assert.deepEqual(byDerivedDim, [
+      { report_date: "2025-12-30", ccy_alias: "USD", bal: "100" },
+      { report_date: "2025-12-31", ccy_alias: "EUR", bal: "50" },
+      { report_date: "2025-12-31", ccy_alias: "USD", bal: "200" },
+    ]);
+    const pinnedByDerivedDim = eng.run(
+      m.rollup(`${dbName}.balances`, {
+        by: ["ccy"],
+        where: [{ col: "report_date", op: "eq", value: "2025-12-31" }],
+        orderBy: ["ccy"],
+      }),
+    );
+    assert.deepEqual(pinnedByDerivedDim, byMap);
+
+    // Negative guards: spoofing alias name `"ts"` with another column or bucketing `ts` MUST still fail E-ROLE!
+    assert.equal(
+      codeOf(() => rollup(balancesF, { by: [{ ts: balancesF.c.ccy }, "ccy"], columns: ["bal"] })),
+      "E-ROLE",
+    );
+    assert.equal(
+      codeOf(() => rollup(balancesF, { by: [{ day_bucket: balancesF.c.ts.dt.floor("1mo") }, "ccy"], columns: ["bal"] })),
+      "E-ROLE",
+    );
+  } finally {
+    eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+
+test("§4.3, L8, L11, S13, S14 [fixture]: (decision 0205, #617) compare _pct computes in Float64 for Decimal measures without truncation and guards compare.suffix collisions on ClickHouse", () => {
+  const dbName = "issue617_compare_db";
+  eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  eng.exec(`CREATE DATABASE ${dbName}`);
+  eng.exec(`CREATE TABLE ${dbName}.sales (day Date, rev Decimal(18, 2)) ENGINE = Memory`);
+  eng.exec(
+    `INSERT INTO ${dbName}.sales VALUES
+      ('2026-01-01', 1000.00),
+      ('2026-01-02', 1004.00),
+      ('2026-01-03', 0.00),
+      ('2026-01-04', 50.00)`,
+  );
+
+  try {
+    const salesF = tableRef(dbName, "sales", { day: t.Date, rev: t.Decimal(18, 2) }).withRoles({ eventTime: "day" });
+    const m = createModel(
+      { [dbName]: { sales: salesF } },
+      {
+        [dbName]: {
+          sales: {
+            measures: (r) => ({
+              rev: r.rev.sum(),
+              rev_prev: r.rev.sum(),
+            }),
+          },
+        },
+      },
+    );
+
+    // 1. Exact #617 repro: +0.4% (4.00 / 1000.00) on Decimal(18, 2) returns Float64 0.004 (NOT truncated 0.00!),
+    //    and prior = 0.00 returns NULL (never division by zero or Inf).
+    const cmpFrame = m.summarize(`${dbName}.sales`, {
+      every: "1d",
+      measures: ["rev"],
+      compare: { shift: "1d" },
+    });
+    assert.equal(planHash(loadPlan(canonicalize(cmpFrame.toIR()), { mode: "safe" })), planHash(cmpFrame.toIR()));
+    const cmpInfo = new Map(cmpFrame.info().fields.map((c) => [c.name, c]));
+    assert.equal(cmpInfo.get("rev_delta")?.typeText, "Nullable(Decimal(38, 2))");
+    assert.equal(cmpInfo.get("rev_pct")?.typeText, "Nullable(Float64)");
+
+    assert.deepEqual(eng.run(cmpFrame), [
+      { day: "2026-01-01 00:00:00", rev: "1000", rev_prev: null, rev_delta: null, rev_pct: null },
+      { day: "2026-01-02 00:00:00", rev: "1004", rev_prev: "1000", rev_delta: "4", rev_pct: "0.004" },
+      { day: "2026-01-03 00:00:00", rev: "0", rev_prev: "1004", rev_delta: "-1004", rev_pct: "-1" },
+      { day: "2026-01-04 00:00:00", rev: "50", rev_prev: "0", rev_delta: "50", rev_pct: null },
+    ]);
+
+    // 2. Custom compare.suffix (`_yoy`) applies to prior-period column (`rev_yoy`) while keeping `rev_delta` & Float64 `rev_pct`.
+    const yoyFrame = m.summarize(`${dbName}.sales`, {
+      every: "1d",
+      timeRange: { from: "2026-01-02", to: "2026-01-02" },
+      measures: ["rev"],
+      compare: { shift: "1d", suffix: "_yoy" },
+    });
+    assert.deepEqual(eng.run(yoyFrame), [
+      { day: "2026-01-02 00:00:00", rev: "1004", rev_yoy: "1000", rev_delta: "4", rev_pct: "0.004" },
+    ]);
+
+    // 3. totals: true + compare on Decimal(18, 2) keeps Float64 _pct on both detail and grand-total rows.
+    const totRows = eng.run(
+      m.summarize(`${dbName}.sales`, {
+        every: "1d",
+        timeRange: { from: "2026-01-02", to: "2026-01-02" },
+        measures: ["rev"],
+        compare: { shift: "1d" },
+        totals: true,
+      }),
+    );
+    assert.deepEqual(totRows, [
+      { day: "2026-01-02 00:00:00", rev: "1004", rev_prev: "1000", rev_delta: "4", rev_pct: "0.004" },
+      { day: null, rev: "1004", rev_prev: "1000", rev_delta: "4", rev_pct: "0.004" },
+    ]);
+
+    // 4. validateRequest & fromRequest agree on Float64 typing for `rev_pct` and exact Decimal typing for `rev_delta`.
+    const pctHavingRows = eng.run(
+      fromRequest(m, {
+        from: `${dbName}.sales`,
+        every: "1d",
+        measures: ["rev"],
+        compare: { shift: "1d" },
+        having: [{ col: "rev_pct", op: "gt", value: 0.003 }],
+      }),
+    );
+    assert.deepEqual(pctHavingRows, [
+      { day: "2026-01-02 00:00:00", rev: "1004", rev_prev: "1000", rev_delta: "4", rev_pct: "0.004" },
+    ]);
+    assert.equal(
+      codeOf(() =>
+        validateRequest(m, {
+          from: `${dbName}.sales`,
+          every: "1d",
+          measures: ["rev"],
+          compare: { shift: "1d" },
+          having: [{ col: "rev_pct", op: "gt", value: "not-a-float" }],
+        }),
+      ),
+      "E-TYPE",
+    );
+    assert.doesNotThrow(() =>
+      validateRequest(m, {
+        from: `${dbName}.sales`,
+        every: "1d",
+        measures: ["rev"],
+        compare: { shift: "1d" },
+        having: [{ col: "rev_delta", op: "gt", value: "3.50" }],
+      }),
+    );
+
+    // 5. compare.suffix collisions (`_delta`, `_pct`, or existing measure/output column) fail cleanly with E-DUPCOL.
+    for (const badSuffix of ["_delta", "_pct"]) {
+      assert.equal(
+        codeOf(() => m.summarize(`${dbName}.sales`, { every: "1d", measures: ["rev"], compare: { shift: "1d", suffix: badSuffix } })),
+        "E-DUPCOL",
+      );
+      assert.equal(
+        codeOf(() =>
+          validateRequest(m, { from: `${dbName}.sales`, every: "1d", measures: ["rev"], compare: { shift: "1d", suffix: badSuffix } }),
+        ),
+        "E-DUPCOL",
+      );
+    }
+    assert.equal(
+      codeOf(() => m.summarize(`${dbName}.sales`, { every: "1d", measures: ["rev", "rev_prev"], compare: { shift: "1d" } })),
+      "E-DUPCOL",
+    );
+    assert.equal(
+      codeOf(() =>
+        validateRequest(m, { from: `${dbName}.sales`, every: "1d", measures: ["rev", "rev_prev"], compare: { shift: "1d" } }),
+      ),
+      "E-DUPCOL",
+    );
+  } finally {
+    eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+
 

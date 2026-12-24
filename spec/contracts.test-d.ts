@@ -4610,5 +4610,27 @@ trades.filter((r) => lit(1, t.Float64).lt(r.fee.sum()));
 
 export { d202Agg, d202Filter, d202Ternary };
 
+// ---------------------------------------------------------------------------
+// Decision 0205 (#617): RollupSpec aliased `by` records & RollupSchema typing
+// ---------------------------------------------------------------------------
+
+const d205Snap = tableRef("fin", "positions", {
+  asof: t.Date,
+  entity: t.String,
+  ccy: t.String,
+  balance: t.Decimal(18, 2),
+}).withRoles({
+  eventTime: "asof",
+  measures: [["balance", { kind: "snapshot", entityKey: ["entity"], currencyColumn: "ccy" }]],
+});
+const d205Rolled = rollup(d205Snap, {
+  by: [{ report_date: d205Snap.c.asof }, { currency: d205Snap.c.ccy }],
+  columns: ["balance"],
+});
+assert<Equal<typeof d205Rolled.c.report_date, Expr<TDate, false>>>();
+assert<Equal<typeof d205Rolled.c.currency, Expr<TStr, false>>>();
+
+export { d205Rolled };
+
 
 

@@ -7847,7 +7847,7 @@ export interface TimeRange {
 /** Period-over-period comparison specification on a time-bucketed `summarize()` / `AnalyticalRequest` (decision 0137). */
 export interface CompareSpec {
   readonly shift: DurationInput;
-  /** Suffix for prior-period measure columns (default `"_prev"`). */
+  /** Suffix for prior-period measure columns (default `"_prev"`); delta and percentage columns are `<m>_delta` and Float64 `<m>_pct`. */
   readonly suffix?: string;
 }
 
@@ -7938,7 +7938,7 @@ export interface SummarizeSpec<
 
 /** Role-driven roll-up specification (§4.3, §8.1, decisions 0082, 0137, 0176, 0192). */
 export interface RollupSpec<S extends Schema = Schema, D extends string = string> {
-  readonly by?: (keyof S & string) | D | (string & {}) | readonly ((keyof S & string) | D | (string & {}))[];
+  readonly by?: (keyof S & string) | D | (string & {}) | readonly ((keyof S & string) | D | (string & {}) | Readonly<Record<string, RowValue>>)[];
   readonly every?: DurationInput;
   readonly on?: string;
   readonly tz?: string;
@@ -8094,16 +8094,19 @@ type SumHasDynamic<Spec> =
     ? (Spec extends { readonly on: infer On extends string } ? (string extends On ? true : false) : true)
     : false;
 
+type SumByRecVal<ByRec, K extends string> =
+  ByRec extends unknown ? (K extends keyof ByRec ? ByRec[K] : never) : never;
+
 type SumDimCol<S extends Schema, DT extends Schema, RCols extends Schema, ByRec, K extends string, Tot extends boolean> =
-  K extends keyof ByRec
-    ? (ByRec[K] extends Typed<Kind, infer T, infer N> ? ColType<T, Tot extends true ? true : N> : ColType<TAny, boolean>)
-    : K extends keyof S
-      ? (Tot extends true ? ColType<S[K]["dtype"], true> : S[K])
-      : K extends keyof DT
-        ? (Tot extends true ? ColType<DT[K]["dtype"], true> : DT[K])
-        : K extends keyof RCols
-          ? (Tot extends true ? ColType<RCols[K]["dtype"], true> : RCols[K])
-          : ColType<TAny, boolean>;
+  [SumByRecVal<ByRec, K>] extends [never]
+    ? (K extends keyof S
+        ? (Tot extends true ? ColType<S[K]["dtype"], true> : S[K])
+        : K extends keyof DT
+          ? (Tot extends true ? ColType<DT[K]["dtype"], true> : DT[K])
+          : K extends keyof RCols
+            ? (Tot extends true ? ColType<RCols[K]["dtype"], true> : RCols[K])
+            : ColType<TAny, boolean>)
+    : (SumByRecVal<ByRec, K> extends Typed<Kind, infer T, infer N> ? ColType<T, Tot extends true ? true : N> : ColType<TAny, boolean>);
 
 type SumKnownCols<
   S extends Schema,
@@ -8152,6 +8155,7 @@ type RollupHasExactCols<Spec> =
 type RollupKnownCols<
   S extends Schema,
   ByK extends string,
+  ByRec,
   ColK extends string,
   OnK extends string,
   Tot extends boolean,
@@ -8160,7 +8164,7 @@ type RollupKnownCols<
 > = {
   readonly [K in ByK | ColK | OnK]: K extends ColK
     ? ColType<TAny, boolean>
-    : SumDimCol<S, DT, RCols, {}, K, Tot>;
+    : SumDimCol<S, DT, RCols, ByRec, K, Tot>;
 };
 
 /** Static output schema preserved by `rollup()` (decision 0192): preserves `by`/`on` dtypes and literal `columns`, widening with `DynamicSchema` when roles pick columns at runtime. */
@@ -8177,9 +8181,9 @@ export type RollupSchema<
           ? Schema
           : RollupHasExactCols<Spec> extends true
             ? (SumHasDynamic<Spec> extends true
-                ? RollupKnownCols<S, SumByKey<Spec["by"]>, RollupColsKey<Spec>, SumOnKey<Spec>, Spec["totals"] extends true ? true : false, DT, RCols> & DynamicSchema
-                : RollupKnownCols<S, SumByKey<Spec["by"]>, RollupColsKey<Spec>, SumOnKey<Spec>, Spec["totals"] extends true ? true : false, DT, RCols>)
-            : RollupKnownCols<S, SumByKey<Spec["by"]>, RollupColsKey<Spec>, SumOnKey<Spec>, Spec["totals"] extends true ? true : false, DT, RCols> & DynamicSchema)
+                ? RollupKnownCols<S, SumByKey<Spec["by"]>, SumByRec<Spec["by"]>, RollupColsKey<Spec>, SumOnKey<Spec>, Spec["totals"] extends true ? true : false, DT, RCols> & DynamicSchema
+                : RollupKnownCols<S, SumByKey<Spec["by"]>, SumByRec<Spec["by"]>, RollupColsKey<Spec>, SumOnKey<Spec>, Spec["totals"] extends true ? true : false, DT, RCols>)
+            : RollupKnownCols<S, SumByKey<Spec["by"]>, SumByRec<Spec["by"]>, RollupColsKey<Spec>, SumOnKey<Spec>, Spec["totals"] extends true ? true : false, DT, RCols> & DynamicSchema)
     : Schema;
 
 type SemanticDottedKey<RCols extends Schema, Rel extends string> =
