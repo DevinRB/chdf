@@ -256,7 +256,7 @@ async function main(): Promise<void> {
     // 4. stock_aapl_rolling
     {
       const rolling = (
-        ts.rollingStats as (opts: Record<string, unknown>) => FrameFn<DynamicSchema, DynamicSchema>
+        ts.rollingStats as unknown as (opts: Record<string, unknown>) => FrameFn<DynamicSchema, DynamicSchema>
       )({ on: "date", by: "symbol", value: "price", window: "30d" });
       const q = db["stock"]!
         .filter((r) => r["symbol"]!.eq("AAPL").and(r["date"]!.ge("2006-01-01")))
