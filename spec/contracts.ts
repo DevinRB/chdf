@@ -7426,7 +7426,7 @@ export interface LocalFrameOptions {
   readonly now?: string;
 }
 
-/** Join options for `LocalFrame.semiJoin` and `LocalFrame.antiJoin` (decision 0183). */
+/** Join options for `LocalFrame.semiJoin` and `LocalFrame.antiJoin` (decisions 0183, 0214). */
 export interface LocalFilterJoinOptions<
   L extends Schema,
   R extends Schema,
@@ -7438,10 +7438,14 @@ export interface LocalFilterJoinOptions<
   readonly where?: (left: RowOf<L>, right: RowOf<R>) => BoolValue | readonly BoolValue[];
   /** Makes NULL keys match each other (S6). */
   readonly nullsEqual?: boolean;
+  /** Default `"m:m"`, with `A-FANOUT` in `advise()` when the right side has no uniqueness evidence (S7, decision 0214). */
+  readonly expect?: JoinCardinality;
+  /** Runs a runtime uniqueness check on the side(s) named by `expect`, throwing `E-LAW` on duplicates (decisions 0194, 0200, 0214). */
+  readonly validate?: boolean;
 }
 
-/** Join options for `LocalFrame.leftJoin` and `LocalFrame.fullJoin` (decisions 0118, 0183, 0189). */
-export interface LocalLeftJoinOptions<
+/** Join options for `LocalFrame.fullJoin` (decisions 0189, 0214). */
+export interface LocalFullJoinOptions<
   L extends Schema,
   R extends Schema,
   On extends JoinOn<L, R>,
@@ -7454,16 +7458,21 @@ export interface LocalLeftJoinOptions<
   readonly select?: Sel;
 }
 
-/** Join options for `LocalFrame.fullJoin` (decision 0189). */
-export interface LocalFullJoinOptions<
+/** Join options for `LocalFrame.leftJoin` (and base for `LocalJoinOptions`, decisions 0118, 0183, 0189, 0214). */
+export interface LocalLeftJoinOptions<
   L extends Schema,
   R extends Schema,
   On extends JoinOn<L, R>,
   RS extends string = "_right",
   Sel extends JoinSelect<R> | undefined = undefined,
-> extends LocalLeftJoinOptions<L, R, On, RS, Sel> {}
+> extends LocalFullJoinOptions<L, R, On, RS, Sel> {
+  /** Where both sides have `knownAt`, an inner or left join writes the later of the two into the left side's column and keeps the role (§8.1, decision 0214). */
+  readonly knownAt?: "later";
+  /** Where both sides have `recordedAt`, an inner or left join writes the later of the two into the left side's column and keeps the role (§8.1, decision 0214). */
+  readonly recordedAt?: "later";
+}
 
-/** Join options for `LocalFrame.join` (decisions 0118, 0151, 0189). */
+/** Join options for `LocalFrame.join` (decisions 0118, 0151, 0189, 0214). */
 export interface LocalJoinOptions<
   L extends Schema,
   R extends Schema,
@@ -7474,6 +7483,17 @@ export interface LocalJoinOptions<
 > extends LocalLeftJoinOptions<L, R, On, RS, Sel> {
   readonly how?: How;
 }
+
+/** Options for synchronous `LocalFrame.values()` discovery (L10, decision 0214). */
+export type LocalValuesOptions = DistinctValuesOptions & LocalFrameOptions & {
+  /** Default 100. Truncated lists mark `complete: false`. */
+  readonly limit?: number;
+  /** Optional recency window (`last(window)`) over the frame's `eventTime` role. Marks `complete: false`. */
+  readonly window?: FixedDurationInput;
+} & (
+  | { readonly counts?: true; readonly order?: "count" | "value" }
+  | { readonly counts: false; readonly order?: "value" }
+);
 
 /** Join options for `LocalFrame.crossJoin` (decision 0189). */
 export interface LocalCrossJoinOptions<
@@ -7732,7 +7752,7 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   /** Deduplicate rows keeping one whole row per key group (`LIMIT 1 BY`, S10, decision 0178). */
   dedup<const K extends keyof S & string>(keys: K | readonly K[]): LocalFrame<S>;
   latestBy<const K extends keyof S & string>(options: { readonly key: K | readonly K[]; readonly orderBy: OrderSpec }): LocalFrame<S>;
-  /** Assert one or more structural or column domain laws (`law.between`, `law.matches`, `law.unique`, `law.notNull`, `law.in`) on the local frame (§8.3, decision 0191). */
+  /** Assert one or more structural, domain, or causal laws (`law.unique`, `law.notNull`, `law.between`, `law.in`, `law.matches`, `law.causal`) on the local frame (§8.3, decisions 0191, 0214). */
   expect(
     law: LawSpec<keyof S & string> | readonly LawSpec<keyof S & string>[],
     options?: ExpectOptions,
@@ -7743,19 +7763,40 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   expect(
     ...args: readonly [LawSpec<keyof S & string>, LawSpec<keyof S & string>, ...LawSpec<keyof S & string>[], ExpectOptions]
   ): LocalFrame<S>;
+  /** Binds parameters referenced via `param()` / `param.optional()`. Unknown bound names fail `E-PARAM`; missing required parameters fail `E-UNBOUND` at evaluation (S25, S26, decision 0214). */
+  bind(values: { readonly [param: string]: BindValue }): LocalFrame<S>;
+  /**
+   * Declares roles for this local frame from this point on (§4.3, §8, decision 0214).
+   * Counts as annotated, drives role-defaulted `last()`/`resample()`/`shift()`/`roll()`/`asofJoin()`,
+   * and narrows inline declared dimension `values` on `TStr` columns to `TStr<Hint>`.
+   */
+  withRoles<const R extends ScopedRoles<keyof S & string> & CheckScopedRoleKeys<R, keyof S & string>>(
+    roles: R,
+  ): LocalFrame<WithRoleHints<S, R>>;
   /** Pipe through a compatible `FrameFn` pack transform or a local transform (decision 0129, 0190). */
   pipe<Out extends Schema>(fn: FrameFn<S, Out>): LocalFrame<Out>;
   pipe<Out>(fn: (frame: LocalFrame<S>) => Out): Out;
-  /** Invoke `fn(this)` synchronously for inspection (e.g. `info()`, `describe()`) and return `this` unchanged (L1, L10, decision 0133). */
+  /** Invoke `fn(this)` synchronously for inspection (e.g. `info()`, `roles()`, `checkCausal()`, `describe()`) and return `this` unchanged (L1, L10, decision 0133). */
   tap(fn: (frame: this) => void): this;
   /** Dynamic-schema view of the same `LocalFrame` for generic helpers and packs (decision 0129). */
   untyped(): LocalFrame<DynamicSchema>;
   /** Static-only schema assertion (erased at runtime), mirroring `Frame.typed()` (decision 0129). */
   typed<S2 extends Schema>(): LocalFrame<S2>;
-  /** Pure synchronous schema summary for this `LocalFrame` (L10, decision 0129). */
+  /** Pure synchronous schema and role summary for this `LocalFrame` (L10, decisions 0129, 0214). */
   info(): FrameInfo;
+  /** What the columns mean here, and every role a verb on the way could not keep (§8.1, L12, decision 0214). */
+  roles(): FrameRoles;
   /** Everything this local pipeline relies on without proof (§8.3, L10, decision 0183). */
   ledger(): Ledger;
+  /** Local-applicable static advisories (`A-FANOUT`, `A-NONUNIQUE-ORDER`, `A-ROLE-DERIVED`, `A-MODEL-ASSUMPTION`, `A-NONCAUSAL`, `A-ASSUMED-LAG`, `A-SCHEME-MISMATCH`, `A-DECIMAL-SCALE`, `A-INT-WRAP`, `A-VALUE-OUTSIDE`, §13, L10, decision 0214). */
+  advise(): AdvisoryList;
+  /** Causal check against declared roles across the local pipeline (§8.2, L10, decision 0214). */
+  checkCausal(options?: CausalCheckOptions<keyof S & string>): CausalCertificate;
+  /** Pure synchronous value discovery for one column, matching `Frame.values()` without network I/O (L10, decision 0214). */
+  values<K extends keyof S & string>(
+    column: K,
+    options?: LocalValuesOptions,
+  ): ValueList<JsOf<S[K]>>;
   /** Pure synchronous per-column summary statistics (`nulls`, `nans`, `distinct`, `min`, `max`, `mean`, `top`) over the local rows (L10, decision 0129). */
   describe<const K extends keyof S & string = keyof S & string>(
     options?: { readonly columns?: readonly K[]; readonly top?: number; readonly now?: string },

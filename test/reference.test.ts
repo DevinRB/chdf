@@ -476,6 +476,12 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "LocalFrame.sample": "in-memory local deterministic row-hash sampling over a fetched Table (§5.7, L10, #580, decision 0193): test/local.test.ts holds it",
   "LocalGrouped.withRollup": "in-memory local grouped WITH ROLLUP over a fetched Table (§5.7, #580, decision 0193): test/local.test.ts holds it",
   "LocalGrouped.withCube": "in-memory local grouped WITH CUBE over a fetched Table (§5.7, #580, decision 0193): test/local.test.ts holds it",
+  "LocalFrame.bind": "in-memory local parameter binding over a fetched Table (§5.7, S25, S26, #620, decision 0214): test/local.test.ts holds it",
+  "LocalFrame.withRoles": "in-memory local role declaration and hint narrowing over a fetched Table (§5.7, §8.1, #620, decision 0214): test/local.test.ts holds it",
+  "LocalFrame.roles": "in-memory local role report over a fetched Table (§5.7, §8.1, L12, #620, decision 0214): test/local.test.ts holds it",
+  "LocalFrame.advise": "in-memory local static advisories over a fetched Table (§5.7, §13, L10, #620, decision 0214): test/local.test.ts holds it",
+  "LocalFrame.checkCausal": "in-memory local causal certification over a fetched Table (§5.7, §8.2, L10, #620, decision 0214): test/local.test.ts holds it",
+  "LocalFrame.values": "in-memory synchronous value discovery over a fetched Table (§5.7, L10, #620, decision 0214): test/local.test.ts holds it",
 };
 
 /**

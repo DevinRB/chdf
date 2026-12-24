@@ -284,3 +284,10 @@ TS2345  InstantValue cannot be passed to lit(..., t.Date)
 TS2345  DecimalValue cannot be passed to lit(..., t.Float64)
 TS2322  Table.toSerializableRows rejects invalid bigintAsString mode
 TS2322  Table.toCsv rejects invalid lineEnding value
+TS2353  fullJoin does not accept knownAt: "later"
+TS2353  semiJoin does not accept knownAt: "later"
+TS2353  antiJoin does not accept recordedAt: "later"
+TS2322  withRoles rejects unknown column name
+TS2322  checkCausal rejects unknown asOf column
+TS2322  values({ counts: false }) rejects order: "count"
+TS2345  values rejects unknown column name

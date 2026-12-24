@@ -84,12 +84,13 @@ import {
 import { Ex, Placeholder, count as countImpl, dictGetImpl, lit, row } from "./expr.ts";
 import { INSPECT, formatEstimate, formatProfile, formatTablePreview, formatValueList } from "./format.ts";
 import { catalogSources } from "./info.ts";
-import { Fr, Table, UnopenedTable, adviseCapped, attachFrame, boundFrame, cacheOf, execOf, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
+import { Fr, Table, UnopenedTable, adviseCapped, attachFrame, boundFrame, cacheOf, execOf, factsOf, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
 import type { PlanNode } from "./plan.ts";
 import { OVERFLOW_SETTING_NAME, buildDoctorReport, defaultCapabilities, type DoctorDiagnostic } from "./probe.ts";
 import { STATEMENTS, snapshotOf, type Row as PullRow } from "./pull.ts";
 import { BYTE_SIZE, IS_DETACHED, SLICE, WITH_META, unwrapDtype, type TableImpl } from "./result.ts";
 import { decodeRowBinary, decodeRowBinaryRaw, parseDtype } from "./rowbinary.ts";
+import { registerTableSemantics } from "./semantics.ts";
 import { quote as quoteIdent, userName, type Col, type Compiled, type CompiledCheck } from "./sql.ts";
 import { given, takes } from "./takes.ts";
 import {
@@ -1625,6 +1626,11 @@ export function buildConnection(
     const shouldReadCache = cacheEligible && cacheMode === "default";
     const shouldWriteCache = cacheEligible && (cacheMode === "default" || cacheMode === "refresh");
 
+    const attachSem = (tbl: ResultTable): ResultTable => {
+      registerTableSemantics(tbl, { facts: factsOf(frame), proof: proofOf(frame) });
+      return tbl;
+    };
+
     if (shouldReadCache) {
       const cached = await readCachedTable({
         cacheKey,
@@ -1640,7 +1646,7 @@ export function buildConnection(
         operation: "collect",
         customQueryId,
       });
-      if (cached) return cached;
+      if (cached) return attachSem(cached);
     }
 
     const preflightOpts: ExecOptions | undefined = execOptions || resolvedTp !== undefined
@@ -1803,10 +1809,10 @@ export function buildConnection(
         finishTracked(tracker, undefined, stats?.wireBytes ?? 0, decoded.numRows, "inflight");
       }
       if (decoded.meta.cache !== "inflight" && WITH_META in (decoded as unknown as Record<symbol, unknown>)) {
-        return (decoded as unknown as TableImpl)[WITH_META]({ cache: "inflight" }) as unknown as ResultTable;
+        return attachSem((decoded as unknown as TableImpl)[WITH_META]({ cache: "inflight" }) as unknown as ResultTable);
       }
     }
-    return decoded;
+    return attachSem(decoded);
   }
 
   async function executeHead(frame: Fr, rawN: unknown, execOptions?: ExecOptions): Promise<ResultTable> {
