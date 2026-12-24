@@ -24,7 +24,7 @@ import type {
 import { getArrowCodec, getToLocal } from "./codec.ts";
 import { fail, notYet } from "./errors.ts";
 import { strict } from "./takes.ts";
-import { civilDate, instantISO } from "./dtype.ts";
+import { civilDate, formatDecimal, instantISO } from "./dtype.ts";
 import { INSPECT, formatColumnPreview, formatTableMarkdown, formatTablePreview, type TableMarkdownOptions, type TablePreviewOptions } from "./format.ts";
 
 const MAX_SAFE = 9_007_199_254_740_991n;
@@ -79,14 +79,6 @@ export function decodeUtf8Slice(bytes: Uint8Array, start: number, end: number): 
 }
 
 // ---- Exact scalar value objects (§6.3, L5) ----------------------------------
-
-function formatDecimal(unscaled: bigint, scale: number): string {
-  if (scale <= 0) return unscaled.toString();
-  const neg = unscaled < 0n;
-  const digits = (neg ? -unscaled : unscaled).toString().padStart(scale + 1, "0");
-  const split = digits.length - scale;
-  return `${neg ? "-" : ""}${digits.slice(0, split)}.${digits.slice(split)}`;
-}
 
 export class DecimalValueImpl implements DecimalValue {
   readonly unscaled: bigint;

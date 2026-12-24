@@ -88,6 +88,7 @@ import {
   type AnyFrame,
   type AnyTable,
   type Auth,
+  type BindValue,
   type CacheHandle,
   type CacheInvalidationFilter,
   type CacheStats,
@@ -4891,6 +4892,104 @@ export {
   d209ArrEq, d209ArrIn, d209LocArrEq, d209LocArrIn, d209DynRange,
   d216Schema, d216Defs, d216Draft07Defs, d216AllOf, d216Branch,
 };
+
+// ---------------------------------------------------------------------------
+// Decision 0206 (#612): Table value round-tripping & WindowSpec interpolation
+// ---------------------------------------------------------------------------
+
+const d206Tbl = tableRef("fin", "ledger_612", {
+  id: t.Int64,
+  dept: t.String,
+  flag: t.Bool,
+  d: t.Date,
+  d32: t.Date32,
+  ts: t.DateTime64(6, "UTC"),
+  amt: t.Decimal(18, 4),
+});
+const d206Date = null as unknown as DateValue;
+const d206Inst = null as unknown as InstantValue;
+const d206Dec = null as unknown as DecimalValue;
+
+assert<Equal<DateValue extends Lit<TDate> ? true : false, true>>();
+assert<Equal<InstantValue extends Lit<TTime> ? true : false, true>>();
+assert<Equal<DecimalValue extends Lit<TDecimal> ? true : false, true>>();
+assert<Equal<DateValue extends BindValue ? true : false, true>>();
+assert<Equal<InstantValue extends BindValue ? true : false, true>>();
+assert<Equal<DecimalValue extends BindValue ? true : false, true>>();
+
+const d206Filtered = d206Tbl
+  .filter((r) => [
+    r.d.eq(d206Date),
+    r.d32.inRange(d206Date, d206Date),
+    r.d.isIn([d206Date]),
+    r.ts.eq(d206Inst),
+    r.ts.inRange(d206Inst, d206Inst),
+    r.ts.isIn([d206Inst]),
+    r.amt.eq(d206Dec),
+    r.amt.between(d206Dec, d206Dec),
+    r.amt.isIn([d206Dec]),
+    r.amt.add(d206Dec).gt(d206Dec),
+  ])
+  .filter({ d: d206Date, ts: d206Inst, amt: d206Dec })
+  .filter({ d: [d206Date], ts: [d206Inst], amt: [d206Dec] })
+  .filter((r) => [r.d.eq(param("d")), r.ts.eq(param("ts")), r.amt.eq(param("amt")), r.d.isIn(param("ds"))])
+  .bind({ d: d206Date, ts: d206Inst, amt: d206Dec, ds: [d206Date] })
+  .expect(law.between("d", d206Date, d206Date), law.between("ts", d206Inst, d206Inst), law.in("amt", [d206Dec]));
+
+const d206Lits = d206Tbl.assign((r) => ({
+  ld: lit(d206Date, t.Date),
+  ld32: lit(d206Date, t.Date32),
+  lts: lit(d206Inst, t.DateTime64(6, "UTC")),
+  lamt: lit(d206Dec, t.Decimal(18, 4)),
+  wd: when([[r.flag, d206Date]], d206Date),
+  wts: when(r.flag, d206Inst, d206Inst),
+  wamt: when([[r.flag, d206Dec]], d206Dec),
+  wmix: when([[r.flag, r.amt]], d206Dec),
+  label: concat(d206Date, "-", d206Inst, "-", d206Dec),
+}));
+assert<Equal<typeof d206Lits.c.ld, Expr<TDate, false>>>();
+assert<Equal<typeof d206Lits.c.lts, Expr<TTime, false>>>();
+assert<Equal<typeof d206Lits.c.lamt, Expr<TDecimal, false>>>();
+assert<Equal<typeof d206Lits.c.wd, Expr<TDate, false>>>();
+assert<Equal<typeof d206Lits.c.wts, Expr<TTime, false>>>();
+assert<Equal<typeof d206Lits.c.wamt, Expr<TDecimal, false>>>();
+assert<Equal<typeof d206Lits.c.wmix, Expr<TDecimal, false>>>();
+
+const d206DynRange = d206Tbl.untyped().filter((r) => [r.d.inRange(d206Date, d206Date), r.ts.inRange(d206Inst, d206Inst)]);
+
+// Cross-kind Table value mismatches remain compile-time errors (S15, S27)
+// @ts-expect-error InstantValue cannot be compared to a Date column
+d206Tbl.c.d.eq(d206Inst);
+// @ts-expect-error DateValue cannot be compared to a DateTime column
+d206Tbl.c.ts.eq(d206Date);
+// @ts-expect-error DecimalValue cannot be compared to an Int64 column
+d206Tbl.c.id.eq(d206Dec);
+// @ts-expect-error DateValue cannot be passed to lit(..., t.DateTime64)
+lit(d206Date, t.DateTime64(6, "UTC"));
+// @ts-expect-error InstantValue cannot be passed to lit(..., t.Date)
+lit(d206Inst, t.Date);
+// @ts-expect-error DecimalValue cannot be passed to lit(..., t.Float64)
+lit(d206Dec, t.Float64);
+
+// WindowSpec interpolation in expr`` and where``
+const d206WPart = window({ by: "dept", orderBy: ["ts", "id"] });
+const d206WRoll = window({ by: "dept", rows: 3, orderBy: ["ts", "id"] });
+const d206FormulaWin = d206Tbl
+  .assign({
+    s_over: expr`sum(amt).over(${d206WPart})`,
+    s_over_roll: expr`sum(amt).over(${d206WRoll})`,
+    s_cum: expr`sum(amt).cum(${d206WPart})`,
+    m_roll: expr`mean(amt).roll(${d206WRoll})`,
+    p_shift: expr`shift(amt, 1, ${d206WPart})`,
+    p_lag: expr`lag(amt, 1, ${d206WPart})`,
+    p_lead: expr`lead(amt, 1, ${d206WPart})`,
+    p_lag_def: expr`lag(amt, 1, ${{ ...d206WPart, default: d206Dec }})`,
+    rn: expr`rowNumber(${d206WPart})`,
+    val_eq: expr`d = ${d206Date} and ts = ${d206Inst} and amt = ${d206Dec}`,
+  })
+  .qualify(where`rowNumber().over(${d206WPart}) <= 3 and rowNumber(${d206WPart}) <= 3 and d in ${[d206Date]}`);
+
+export { d206Filtered, d206Lits, d206DynRange, d206FormulaWin };
 
 
 

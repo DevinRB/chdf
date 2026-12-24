@@ -6,8 +6,11 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { ChdfError, ago, agoDate, all, any, asc, coalesce, concat, concatWs, connect, count, cumeDist, denseRank, desc, dictGet, expr as typedExpr, fn, greatest, law, least, lit, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, subquery, t, tableRef, toLocal, when, where, type TFloat, type TStr } from "../src/index.ts";
+import { ChdfError, ago, agoDate, all, any, asc, coalesce, concat, concatWs, connect, count, cumeDist, denseRank, desc, dictGet, expr as typedExpr, fn, greatest, law, least, lit, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, sql, subquery, t, tableRef, toLocal, when, where, window, type TFloat, type TStr } from "../src/index.ts";
 import { FORMULA_HELPERS, REDUCTIONS, parseFormula } from "../src/formula.ts";
+import { DateValueImpl, DecimalValueImpl, InstantValueImpl } from "../src/result.ts";
+import { seal } from "../src/seal.ts";
+import { bindSealedParams } from "../src/sealed.ts";
 import { Engine } from "../dogfood/engine.ts";
 import functions from "../spec/data/functions.json" with { type: "json" };
 import { INTERPOLATION, grammar, reads } from "./ebnf.ts";
@@ -1801,4 +1804,431 @@ test("S15, S27 [fixture]: (#613) schemaless col.inRange() infers Date32 for ISO 
   assert.equal(errorCode(() => dyn.col("d").inRange("2025-01-01", ago("1h"))), "E-TYPE");
 });
 
+test("L5, L8, S15, S23, S27 [fixture]: (decision 0206, #612) DateValue, InstantValue, and DecimalValue round-trip through comparisons, filter maps, inRange, isIn, lit, when, bind, formulas, and sealed params", () => {
+  const tbl = tableRef("fin", "ledger_612", {
+    id: t.UInt32,
+    dept: t.String,
+    flag: t.Bool,
+    d: t.Date,
+    d32: t.Date32,
+    ts0: t.DateTime("UTC"),
+    ts3: t.DateTime64(3, "UTC"),
+    ts6: t.DateTime64(6, "UTC"),
+    ts9: t.DateTime64(9, "UTC"),
+    amt2: t.Decimal(18, 2),
+    amt4: t.Decimal(18, 4),
+    amtSmall: t.Decimal(9, 2),
+  });
+
+  // Exact value objects (matching Table.col().get() / Table.first() output)
+  const dVal = new DateValueImpl(20089); // 2025-01-01
+  const dVal2 = new DateValueImpl(20090); // 2025-01-02
+  const dPre1970 = new DateValueImpl(-1); // 1969-12-31
+  const dTooEarly = new DateValueImpl(-25568); // 1899-12-31
+  const ts0Val = new InstantValueImpl(1_735_689_600n, 0, "UTC"); // 2025-01-01T00:00:00Z
+  const ts6Val = new InstantValueImpl(1_735_689_600_123456n, 6, "UTC"); // 2025-01-01T00:00:00.123456Z
+  const ts9TrailingZero = new InstantValueImpl(1_735_689_600_123000000n, 9, "UTC"); // exact at precision 3
+  const ts9SubMicro = new InstantValueImpl(1_735_689_600_123456789n, 9, "UTC"); // non-zero ns
+  const tsPre1970 = new InstantValueImpl(-500_000n, 6, "UTC"); // 1969-12-31T23:59:59.500000Z
+  const dec4 = new DecimalValueImpl(123400n, 4); // 12.3400
+  const dec4Frac = new DecimalValueImpl(123456n, 4); // 12.3456
+  const dec2 = new DecimalValueImpl(1234n, 2); // 12.34
+  const decNeg = new DecimalValueImpl(-500n, 4); // -0.0500
+  const decBig = new DecimalValueImpl(1234567800n, 2); // 12345678.00 (10 digits > Decimal(9,2))
+
+  // Structural readonly objects implementing the contracts also work
+  const dStruct = {
+    days: 20089,
+    epochMs: 20089 * 86_400_000,
+    toISOString: () => "2025-01-01",
+    toDate: () => new Date(20089 * 86_400_000),
+    toJSON: () => "2025-01-01",
+  };
+  const tsStruct = {
+    ticks: 1_735_689_600_123456n,
+    precision: 6 as const,
+    tz: "UTC",
+    epochMs: 1_735_689_600_123,
+    toISOString: () => "2025-01-01T00:00:00.123456Z",
+    toDate: () => new Date(1_735_689_600_123),
+    toJSON: () => "2025-01-01T00:00:00.123456Z",
+  };
+  const decStruct = {
+    unscaled: 123400n,
+    scale: 4,
+    toString: () => "12.3400",
+    toJSON: () => "12.3400",
+    toNumber: () => 12.34,
+    toFixed: () => "12.3400",
+  };
+
+  // Canonical IR & SQL identity against explicit string equivalents
+  const fromObjs = tbl.filter((r) => [
+    r.d.eq(dVal),
+    r.d32.eq(dPre1970),
+    r.ts0.eq(ts0Val),
+    r.ts6.eq(ts6Val),
+    r.ts3.eq(ts9TrailingZero),
+    r.ts6.eq(ts0Val), // lossless upscaling precision 0 -> 6
+    r.ts3.eq(tsPre1970), // negative pre-1970 lossless downscaling precision 6 -> 3
+    r.amt4.eq(dec4Frac),
+    r.amt2.eq(dec4), // lossless trailing-zero down-scaling 12.3400 -> Decimal(18, 2)
+    r.amt4.eq(dec2), // lossless scale up-scaling 12.34 -> 12.3400
+    r.amt4.eq(decNeg),
+  ]);
+  const fromStrs = tbl.filter((r) => [
+    r.d.eq("2025-01-01"),
+    r.d32.eq("1969-12-31"),
+    r.ts0.eq("2025-01-01T00:00:00Z"),
+    r.ts6.eq("2025-01-01T00:00:00.123456Z"),
+    r.ts3.eq("2025-01-01T00:00:00.123Z"),
+    r.ts6.eq("2025-01-01T00:00:00Z"),
+    r.ts3.eq("1969-12-31T23:59:59.500Z"),
+    r.amt4.eq("12.3456"),
+    r.amt2.eq("12.34"),
+    r.amt4.eq("12.34"),
+    r.amt4.eq("-0.0500"),
+  ]);
+  assert.equal(planHash(fromObjs.toIR()), planHash(fromStrs.toIR()));
+  assert.deepEqual(fromObjs.sql().params, fromStrs.sql().params);
+
+  // Structural objects match class instances identically
+  assert.equal(
+    planHash(tbl.filter({ d: dStruct, ts6: tsStruct, amt4: decStruct }).toIR()),
+    planHash(tbl.filter({ d: dVal, ts6: ts6Val, amt4: dec4 }).toIR()),
+  );
+
+  // Filter map, inRange, isIn, lit, when, bind, formulas, and ANY-column inRange
+  assert.equal(
+    planHash(tbl.filter((r) => [r.d.inRange(dVal, dVal2), r.ts6.inRange(ts0Val, ts6Val), r.amt4.isIn([dec4, dec4Frac])]).toIR()),
+    planHash(tbl.filter((r) => [r.d.inRange("2025-01-01", "2025-01-02"), r.ts6.inRange("2025-01-01T00:00:00Z", "2025-01-01T00:00:00.123456Z"), r.amt4.isIn(["12.34", "12.3456"])]).toIR()),
+  );
+  assert.equal(
+    planHash(tbl.filter(where`d = ${dVal} and ts6 = ${ts6Val} and amt4 = ${dec4Frac} and d in ${[dVal, dVal2]}`).toIR()),
+    planHash(tbl.filter(where`d = '2025-01-01' and ts6 = '2025-01-01T00:00:00.123456Z' and amt4 = '12.3456' and d in ('2025-01-01', '2025-01-02')`).toIR()),
+  );
+  assert.equal(
+    planHash(
+      tbl
+        .assign((r) => ({
+          ld: lit(dVal, t.Date),
+          lts: lit(ts6Val, t.DateTime64(6, "UTC")),
+          lamt: lit(dec4Frac, t.Decimal(18, 4)),
+          wd: when([[r.flag, dVal]], dVal2),
+          wts: when([[r.flag, ts0Val]], ts6Val),
+          wamt: when([[r.flag, dec2]], dec4Frac),
+          wmix: when([[r.flag, r.amt4]], dec2),
+          lbl: concat(dVal, "|", ts6Val, "|", dec4Frac),
+        }))
+        .toIR(),
+    ),
+    planHash(
+      tbl
+        .assign((r) => ({
+          ld: lit("2025-01-01", t.Date),
+          lts: lit("2025-01-01T00:00:00.123456Z", t.DateTime64(6, "UTC")),
+          lamt: lit("12.3456", t.Decimal(18, 4)),
+          wd: when([[r.flag, lit("2025-01-01", t.Date32)]], lit("2025-01-02", t.Date32)),
+          wts: when([[r.flag, lit("2025-01-01T00:00:00Z", t.DateTime64(6, "UTC"))]], lit("2025-01-01T00:00:00.123456Z", t.DateTime64(6, "UTC"))),
+          wamt: when([[r.flag, lit("12.34", t.Decimal(38, 4))]], lit("12.3456", t.Decimal(38, 4))),
+          wmix: when([[r.flag, r.amt4]], "12.34"),
+          lbl: concat("2025-01-01", "|", "2025-01-01T00:00:00.123456Z", "|", "12.3456"),
+        }))
+        .toIR(),
+    ),
+  );
+
+  // Schemaless ANY column inRange accepts DateValue and InstantValue
+  const anyTbl = tableRef("fin", "untyped_612");
+  const anyDateRange = anyTbl.filter(anyTbl.col("d").inRange(dVal, dVal2)).sql();
+  assert.ok(anyDateRange.params.some((p) => p.type === "Date32" && p.value === "20089"));
+  const anyTsRange = anyTbl.filter(anyTbl.col("ts").inRange(ts0Val, ts9SubMicro)).sql();
+  assert.ok(anyTsRange.params.some((p) => p.type === "DateTime64(9, 'UTC')" && p.value === "1735689600123456789"));
+
+  // Parameter binding (.bind) and sealed parameter binding (bindSealedParams)
+  const parameterized = tbl.filter((r) => [
+    r.d.eq(param("d")),
+    r.ts6.eq(param("ts6")),
+    r.amt4.eq(param("amt4")),
+    r.amt2.eq(param("amt2")),
+    r.d.isIn(param("ds")),
+  ]);
+  const boundFromVals = parameterized.bind({ d: dVal, ts6: ts6Val, amt4: dec4Frac, amt2: dec4, ds: [dVal, dVal2] }).sql();
+  const boundFromStrs = parameterized.bind({ d: "2025-01-01", ts6: "2025-01-01T00:00:00.123456Z", amt4: "12.3456", amt2: "12.34", ds: ["2025-01-01", "2025-01-02"] }).sql();
+  assert.deepEqual(boundFromVals.params, boundFromStrs.params);
+
+  const sealed = seal({ q: parameterized }, { target: "direct" });
+  const sealedEntry = sealed.manifest.queries[0]!;
+  const sealedCall = bindSealedParams(sealedEntry, { d: dVal, ts6: ts6Val, amt4: dec4Frac, amt2: dec4, ds: [dVal, dVal2] });
+  const sealedStrCall = bindSealedParams(sealedEntry, { d: "2025-01-01", ts6: "2025-01-01T00:00:00.123456Z", amt4: "12.3456", amt2: "12.34", ds: ["2025-01-01", "2025-01-02"] });
+  assert.deepEqual(sealedCall.params, sealedStrCall.params);
+
+  const errorCode = (run: () => unknown): string => {
+    try {
+      run();
+      return "none";
+    } catch (e) {
+      assert.ok(e instanceof ChdfError, `Expected ChdfError, got ${String(e)}`);
+      return e.code;
+    }
+  };
+
+  // Strict S15/S23/S27 refusals
+  assert.equal(errorCode(() => tbl.filter((r) => r.ts3.eq(ts6Val))), "E-TYPE"); // precision loss 6 -> 3
+  assert.equal(errorCode(() => tbl.filter((r) => r.ts0.eq(ts6Val))), "E-TYPE"); // precision loss 6 -> 0
+  assert.equal(errorCode(() => tbl.filter((r) => r.ts6.eq(ts9SubMicro))), "E-TYPE"); // precision loss 9 -> 6
+  assert.equal(errorCode(() => tbl.filter((r) => r.ts0.eq(tsPre1970))), "E-TYPE"); // precision loss + out of DateTime range
+  assert.equal(errorCode(() => tbl.filter((r) => r.d.eq(dPre1970))), "E-TYPE"); // Date range excludes 1969-12-31
+  assert.equal(errorCode(() => tbl.filter((r) => r.d32.eq(dTooEarly))), "E-TYPE"); // Date32 range excludes 1899-12-31
+  assert.equal(errorCode(() => tbl.filter((r) => r.amt2.eq(dec4Frac))), "E-TYPE"); // scale overflow 4 -> 2
+  assert.equal(errorCode(() => tbl.filter((r) => r.amtSmall.eq(decBig))), "E-TYPE"); // precision overflow > 9
+  assert.equal(errorCode(() => tbl.filter((r) => r.d.eq(ts0Val as never))), "E-TYPE"); // InstantValue on Date column
+  assert.equal(errorCode(() => tbl.filter((r) => r.ts6.eq(dVal as never))), "E-TYPE"); // DateValue on DateTime64 column
+  assert.equal(errorCode(() => tbl.filter((r) => r.id.eq(dec2 as never))), "E-TYPE"); // DecimalValue on UInt32 column
+  assert.equal(errorCode(() => tbl.filter((r) => r.d.eq({ days: 7 } as never))), "E-TYPE"); // plain object without toISOString
+  assert.equal(errorCode(() => tbl.filter((r) => r.d.eq({ days: Number.NaN, toISOString: () => "" } as never))), "E-TYPE");
+  assert.equal(errorCode(() => tbl.filter((r) => r.amt4.eq({ unscaled: 1n, scale: 99, toFixed: () => "" } as never))), "E-TYPE");
+  assert.equal(errorCode(() => tbl.filter((r) => r.ts6.eq({ ticks: 1n, precision: 10, toISOString: () => "" } as never))), "E-TYPE");
+  assert.equal(errorCode(() => bindSealedParams(sealedEntry, { d: dVal, ts6: ts9SubMicro, amt4: dec4Frac, amt2: dec4, ds: [dVal] })), "E-TYPE");
+  assert.equal(errorCode(() => bindSealedParams(sealedEntry, { d: dPre1970, ts6: ts6Val, amt4: dec4Frac, amt2: dec4, ds: [dVal] })), "E-TYPE");
+  assert.equal(errorCode(() => bindSealedParams(sealedEntry, { d: dVal, ts6: ts6Val, amt4: dec4Frac, amt2: dec4Frac, ds: [dVal] })), "E-TYPE");
+});
+
+test("S1, S21 [fixture]: (decision 0206, #612) WindowSpec interpolation in expr and where formulas matches fluent builders across .over(), .cum(), .roll(), shift/lag/lead/diff/pctChange, and ranking functions", () => {
+  const errorCode = (run: () => unknown): string => {
+    try {
+      run();
+      return "none";
+    } catch (e) {
+      assert.ok(e instanceof ChdfError, `Expected ChdfError, got ${String(e)}`);
+      return e.code;
+    }
+  };
+  const tbl = tableRef("shop", "sales_612", {
+    dept: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    id: t.UInt32,
+    price: t.Float64,
+  }).withRoles({ entityKeys: ["dept"], eventTime: "ts", tieBreakSeq: "id", uniqueOrder: true });
+
+  const wPart = window({ by: "dept", orderBy: ["ts", "id"] });
+  const wRollRows = window({ by: "dept", rows: 3, orderBy: ["ts", "id"], minPeriods: 1 });
+  const wRollTime = window({ by: "dept", window: "1h", on: "ts", closed: "both" });
+  const wRollCenter = window({ by: "dept", preceding: 1, following: 1, orderBy: ["ts", "id"] });
+  const wDeferred = window({ by: [typedExpr`dept`], orderBy: [desc(typedExpr`ts`), typedExpr`id`] });
+
+  const formulaPlan = tbl
+    .assign({
+      s_over: typedExpr`sum(price).over(${wPart})`,
+      s_over_roll: typedExpr`sum(price).over(${wRollRows})`,
+      f_over: typedExpr`first(price).over(${wPart})`,
+      rn_over: typedExpr`rowNumber().over(${wPart})`,
+      rn_direct: typedExpr`rowNumber(${wPart})`,
+      rk_direct: typedExpr`rank(${wPart})`,
+      nt_direct: typedExpr`ntile(4, ${wPart})`,
+      nv_direct: typedExpr`nthValue(price, 2, ${wPart})`,
+      s_cum: typedExpr`sum(price).cum(${wPart})`,
+      m_roll_rows: typedExpr`mean(price).roll(${wRollRows})`,
+      m_roll_time: typedExpr`mean(price).roll(${wRollTime})`,
+      m_roll_center: typedExpr`mean(price).roll(${wRollCenter})`,
+      m_roll_pos_spec: typedExpr`mean(price).roll(3, ${wPart})`,
+      m_roll_override: typedExpr`mean(price).roll(${wRollRows}, support: 'perLeaf')`,
+      sh1: typedExpr`shift(price, 1, ${wPart})`,
+      sh_def1: typedExpr`shift(price, ${wPart})`,
+      lg2: typedExpr`lag(price, 2, ${wPart})`,
+      lg_def1: typedExpr`lag(price, ${wPart})`,
+      lg_default: typedExpr`lag(price, 1, ${wPart}, default: 0)`,
+      lg_spread: typedExpr`lag(price, 1, ${{ ...wPart, default: 0 }})`,
+      ld1: typedExpr`lead(price, 1, ${wPart})`,
+      ld_def1: typedExpr`lead(price, ${wPart})`,
+      df1: typedExpr`diff(price, 1, ${wPart})`,
+      pc1: typedExpr`pctChange(price, 1, ${wPart})`,
+      def_spec: typedExpr`rowNumber().over(${wDeferred})`,
+    })
+    .qualify(where`rowNumber().over(${wPart}) <= 3 and rowNumber(${wPart}) <= 3`);
+
+  const fluentPlan = tbl
+    .assign((r) => ({
+      s_over: r.price.sum().over(wPart),
+      s_over_roll: r.price.sum().over(wRollRows),
+      f_over: r.price.first().over(wPart),
+      rn_over: rowNumber().over(wPart),
+      rn_direct: rowNumber(wPart),
+      rk_direct: rank(wPart),
+      nt_direct: ntile(4, wPart),
+      nv_direct: nthValue(r.price, 2, wPart),
+      s_cum: r.price.sum().cum(wPart),
+      m_roll_rows: r.price.mean().roll(wRollRows),
+      m_roll_time: r.price.mean().roll(wRollTime),
+      m_roll_center: r.price.mean().roll(wRollCenter),
+      m_roll_pos_spec: r.price.mean().roll({ by: "dept", orderBy: ["ts", "id"], rows: 3 }),
+      m_roll_override: r.price.mean().roll({ ...wRollRows, support: "perLeaf" }),
+      sh1: r.price.shift(1, wPart),
+      sh_def1: r.price.shift(1, wPart),
+      lg2: r.price.lag(2, wPart),
+      lg_def1: r.price.lag(1, wPart),
+      lg_default: r.price.lag(1, { ...wPart, default: 0 }),
+      lg_spread: r.price.lag(1, { ...wPart, default: 0 }),
+      ld1: r.price.lead(1, wPart),
+      ld_def1: r.price.lead(1, wPart),
+      df1: r.price.diff(1, wPart),
+      pc1: r.price.pctChange(1, wPart),
+      def_spec: rowNumber().over(window({ by: [r.dept], orderBy: [desc(r.ts), r.id] })),
+    }))
+    .qualify((r) => [rowNumber().over(wPart).le(3).and(rowNumber(wPart).le(3))]);
+
+  assert.equal(planHash(formulaPlan.toIR()), planHash(fluentPlan.toIR()));
+  assert.equal(formulaPlan.sql().sql, fluentPlan.sql().sql);
+
+  // Inside callback also produces identical IR
+  const insideCallback = tbl.assign(() => ({
+    s: typedExpr`sum(price).over(${wPart})`,
+    lg: typedExpr`lag(price, 1, ${wPart})`,
+  }));
+  const fluentSmall = tbl.assign((r) => ({ s: r.price.sum().over(wPart), lg: r.price.lag(1, wPart) }));
+  assert.equal(planHash(insideCallback.toIR()), planHash(fluentSmall.toIR()));
+
+  // Invalid WindowSpec placements refuse cleanly with E-TYPE
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`sum(price).cum(${wRollRows})` })), "E-TYPE");
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`sum(price).roll(${wPart})` })), "E-TYPE");
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`lag(price, 1, ${wRollRows})` })), "E-TYPE");
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`lead(price, 1, ${wRollRows})` })), "E-TYPE");
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`shift(price, 1, ${wRollRows})` })), "E-TYPE");
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`price + ${wPart}` })), "E-TYPE");
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`sum(price).over(${wPart}, dept)` })), "E-TYPE");
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`sum(price).cum(${wPart}, ts)` })), "E-TYPE");
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`lag(price, 1, ${wPart}, by: dept)` })), "E-TYPE");
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`mean(price).roll(3, ${wRollRows})` })), "E-TYPE");
+});
+
+test("L5, L8, S1, S15, S23 [fixture]: (decision 0206, #612) live ClickHouse and toLocal() end-to-end round-trip for Table values and WindowSpec formulas", async () => {
+  const engine = getEngine();
+  engine.create("issue_612_live");
+  try {
+    engine.exec(
+      "CREATE TABLE issue_612_live.events (id UInt32, dept String, d Date, d32 Date32, ts DateTime64(6, 'UTC'), ts9 DateTime64(9, 'UTC'), amt Decimal(18, 4)) ENGINE = MergeTree ORDER BY (dept, ts, id)",
+    );
+    engine.exec(
+      "INSERT INTO issue_612_live.events VALUES " +
+        "(1, 'eng', '2025-01-01', '1969-12-31', '2025-01-01 00:00:00.123456', '2025-01-01 00:00:00.123456789', 12.3400), " +
+        "(2, 'eng', '2025-01-02', '2025-01-02', '2025-01-02 01:02:03.654321', '2025-01-02 01:02:03.654321987', 25.5000), " +
+        "(3, 'eng', '2025-01-03', '2200-01-01', '2025-01-03 02:03:04.000000', '2025-01-03 02:03:04.000000000', 40.0000), " +
+        "(4, 'ops', '2025-01-01', '2025-01-01', '2025-01-01 00:00:00.123456', '2025-01-01 00:00:00.123456789', 100.2500)",
+    );
+
+    const ref = tableRef("issue_612_live", "events", {
+      id: t.UInt32,
+      dept: t.String,
+      d: t.Date,
+      d32: t.Date32,
+      ts: t.DateTime64(6, "UTC"),
+      ts9: t.DateTime64(9, "UTC"),
+      amt: t.Decimal(18, 4),
+    }).withRoles({ entityKeys: ["dept"], eventTime: "ts", tieBreakSeq: "id", uniqueOrder: true });
+
+    const conn = await connect({ url: "http://127.0.0.1:8123", transport: engine.transport() });
+    const remote = conn.attach(ref);
+    const allRows = await remote.sortBy("id").collect();
+    const local = toLocal(allRows);
+
+    // 1. Exact repro from issue #612: collect() via sql`` and typed frame, then round-trip values back into filters, lit(), when(), and bind()
+    const rawRow = (await conn.query(sql`SELECT toDate('2025-01-01') AS d, toDateTime64('2025-01-01 00:00:00.123456', 6, 'UTC') AS ts, toDecimal64('12.3400', 4) AS amt`).collect()).first()!;
+    const row1 = allRows.first()!;
+    const row2 = allRows.toObjects()[1]!;
+    const row3 = allRows.toObjects()[2]!;
+
+    const rtEqRemote = await remote
+      .filter((r) => r.d.eq(rawRow.d as never).and(r.ts.eq(rawRow.ts as never)).and(r.amt.eq(rawRow.amt as never)))
+      .collect();
+    const rtEqLocal = local
+      .filter((r) => r.d.eq(row1.d).and(r.d32.eq(row1.d32)).and(r.ts.eq(row1.ts)).and(r.ts9.eq(row1.ts9)).and(r.amt.eq(row1.amt)))
+      .collect();
+    assert.equal(rtEqRemote.numRows, 1);
+    assert.equal(rtEqRemote.first()!.id, 1);
+    assert.equal(rtEqLocal.numRows, 1);
+    assert.equal(rtEqLocal.first()!.id, 1);
+
+    // Filter map, inRange, isIn
+    const rtMapRemote = await remote.filter({ d: row1.d, ts: row1.ts, amt: row1.amt }).collect();
+    const rtMapLocal = local.filter({ d: row1.d, ts: row1.ts, amt: row1.amt }).collect();
+    assert.equal(rtMapRemote.first()!.id, 1);
+    assert.equal(rtMapLocal.first()!.id, 1);
+
+    const rtRangeRemote = await remote.filter((r) => [r.d.isIn([row1.d, row2.d]), r.ts.inRange(row1.ts, row3.ts), r.dept.eq("eng")]).sortBy("id").collect();
+    const rtRangeLocal = local.filter((r) => [r.d.isIn([row1.d, row2.d]), r.ts.inRange(row1.ts, row3.ts), r.dept.eq("eng")]).sortBy("id").collect();
+    assert.deepEqual(rtRangeRemote.col("id").toArray(), [1, 2]);
+    assert.deepEqual(rtRangeLocal.col("id").toArray(), [1, 2]);
+
+    // .bind() with DateValue, InstantValue, DecimalValue
+    const rtBindRemote = await remote
+      .filter((r) => [r.d.eq(param("d")), r.ts.eq(param("ts")), r.amt.eq(param("amt"))])
+      .bind({ d: row1.d, ts: row1.ts, amt: row1.amt })
+      .collect();
+    assert.equal(rtBindRemote.numRows, 1);
+    assert.equal(rtBindRemote.first()!.id, 1);
+
+    // lit() and when() with DateValue, InstantValue, DecimalValue
+    const rtLitRemote = await remote
+      .filter((r) => r.id.eq(1))
+      .select((r) => ({
+        d: lit(row1.d, t.Date),
+        ts: lit(row1.ts, t.DateTime64(6, "UTC")),
+        amt: lit(row1.amt, t.Decimal(18, 4)),
+        chosen: when([[r.id.eq(1), row1.amt]], row2.amt),
+      }))
+      .collect();
+    const rtLitLocal = local
+      .filter((r) => r.id.eq(1))
+      .select((r) => ({
+        d: lit(row1.d, t.Date),
+        ts: lit(row1.ts, t.DateTime64(6, "UTC")),
+        amt: lit(row1.amt, t.Decimal(18, 4)),
+        chosen: when([[r.id.eq(1), row1.amt]], row2.amt),
+      }))
+      .collect();
+    assert.equal(rtLitRemote.first()!.d.toISOString(), "2025-01-01");
+    assert.equal(rtLitRemote.first()!.ts.toISOString(), "2025-01-01T00:00:00.123456Z");
+    assert.equal(rtLitRemote.first()!.amt.toString(), "12.3400");
+    assert.equal(rtLitRemote.first()!.chosen.toString(), "12.3400");
+    assert.equal(rtLitLocal.first()!.d.toISOString(), "2025-01-01");
+    assert.equal(rtLitLocal.first()!.ts.toISOString(), "2025-01-01T00:00:00.123456Z");
+    assert.equal(rtLitLocal.first()!.amt.toString(), "12.3400");
+    assert.equal(rtLitLocal.first()!.chosen.toString(), "12.3400");
+
+    // 2. WindowSpec interpolation in expr`` and where`` on both ClickHouse and toLocal()
+    const w = window({ by: "dept", orderBy: ["ts", "id"] });
+    const wRoll = window({ by: "dept", rows: 2, orderBy: ["ts", "id"], minPeriods: 1 });
+    const runWin = (f: any) =>
+      f
+        .assign({
+          s_over: typedExpr`sum(amt).over(${w})`,
+          s_cum: typedExpr`sum(amt).cum(${w})`,
+          m_roll: typedExpr`mean(amt).roll(${wRoll})`,
+          p_shift: typedExpr`shift(amt, 1, ${w})`,
+          p_lag: typedExpr`lag(amt, 1, ${w})`,
+          p_lead: typedExpr`lead(amt, 1, ${w})`,
+          rn: typedExpr`rowNumber().over(${w})`,
+          rn2: typedExpr`rowNumber(${w})`,
+        })
+        .qualify(where`rowNumber(${w}) <= 2`)
+        .sortBy("id");
+
+    const winRemote = await runWin(remote).collect();
+    const winLocal = runWin(local).collect();
+    assert.equal(winRemote.numRows, 3); // ids 1, 2, 4
+    assert.deepEqual(winRemote.col("id").toArray(), [1, 2, 4]);
+    assert.deepEqual(winLocal.col("id").toArray(), [1, 2, 4]);
+    for (const col of ["s_over", "s_cum", "m_roll", "p_shift", "p_lag", "p_lead", "rn", "rn2"]) {
+      const rVals = winRemote.col(col).toArray().map((v: unknown) => (v === null ? null : String(v)));
+      const lVals = winLocal.col(col).toArray().map((v: unknown) => (v === null ? null : String(v)));
+      assert.deepEqual(lVals, rVals, `WindowSpec formula column ${col} mismatch between toLocal() and ClickHouse`);
+    }
+    assert.deepEqual(winRemote.col("s_over").toArray().map(String), ["77.8400", "77.8400", "100.2500"]);
+    assert.deepEqual(winRemote.col("s_cum").toArray().map(String), ["12.3400", "37.8400", "100.2500"]);
+    assert.deepEqual(winRemote.col("p_lag").toArray().map((v: unknown) => (v === null ? null : String(v))), [null, "12.3400", null]);
+    assert.deepEqual(winRemote.col("p_lead").toArray().map((v: unknown) => (v === null ? null : String(v))), ["25.5000", "40.0000", null]);
+  } finally {
+    engine.exec("DROP DATABASE IF EXISTS issue_612_live");
+  }
+});
 

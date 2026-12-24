@@ -1,7 +1,7 @@
 // ClickHouse type-text parser and IP/UUID text formatters shared by core (RowBinary) and chdf/arrow.
 // Kept in a leaf module with zero compiler imports so `chdf/arrow` stays lean.
 
-import type { ChDtype, DateTimePrecision } from "../spec/contracts.ts";
+import type { ChDtype, DateTimePrecision, DateValue, DecimalValue, InstantValue } from "../spec/contracts.ts";
 
 /** Split `a, b(c, d), e` at top-level commas, respecting single quotes and parentheses. */
 function splitTopLevel(args: string): string[] {
@@ -234,4 +234,62 @@ export function instantWire(ticks: bigint, precision: number): string {
 /** Format an instant as strict ISO 8601 UTC (`YYYY-MM-DDTHH:MM:SS(.frac)?Z`), pure integers (L5, L10). */
 export function instantISO(ticks: bigint, precision: number): string {
   return `${instantWire(ticks, precision).replace(" ", "T")}Z`;
+}
+
+/** Format an exact unscaled decimal integer at `scale` digits without passing through a float (L5). */
+export function formatDecimal(unscaled: bigint, scale: number): string {
+  if (scale <= 0) return unscaled.toString();
+  const neg = unscaled < 0n;
+  const digits = (neg ? -unscaled : unscaled).toString().padStart(scale + 1, "0");
+  const split = digits.length - scale;
+  return `${neg ? "-" : ""}${digits.slice(0, split)}.${digits.slice(split)}`;
+}
+
+/** True for `DecimalValue` objects returned by `Table` (and matching structural objects). */
+export function isDecimalValue(v: unknown): v is DecimalValue {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
+  const d = v as { readonly unscaled?: unknown; readonly scale?: unknown; readonly toFixed?: unknown };
+  return (
+    typeof d.unscaled === "bigint" &&
+    typeof d.scale === "number" &&
+    Number.isInteger(d.scale) &&
+    d.scale >= 0 &&
+    d.scale <= 76 &&
+    typeof d.toFixed === "function"
+  );
+}
+
+/** True for `DateValue` objects returned by `Table` (and matching structural objects). */
+export function isDateValue(v: unknown): v is DateValue {
+  if (v === null || typeof v !== "object" || Array.isArray(v) || v instanceof Date) return false;
+  const d = v as { readonly days?: unknown; readonly toISOString?: unknown };
+  return (
+    typeof d.days === "number" &&
+    Number.isSafeInteger(d.days) &&
+    typeof d.toISOString === "function" &&
+    !("ticks" in v)
+  );
+}
+
+/** True for `InstantValue` objects returned by `Table` (and matching structural objects). */
+export function isInstantValue(v: unknown): v is InstantValue {
+  if (v === null || typeof v !== "object" || Array.isArray(v) || v instanceof Date) return false;
+  const d = v as { readonly ticks?: unknown; readonly precision?: unknown; readonly toISOString?: unknown };
+  return (
+    typeof d.ticks === "bigint" &&
+    typeof d.precision === "number" &&
+    Number.isInteger(d.precision) &&
+    d.precision >= 0 &&
+    d.precision <= 9 &&
+    typeof d.toISOString === "function"
+  );
+}
+
+/** Losslessly rescale instant ticks from `fromPrecision` to `toPrecision`, returning `undefined` if precision would be lost (S15). */
+export function scaleInstantTicksExact(ticks: bigint, fromPrecision: number, toPrecision: number): bigint | undefined {
+  if (fromPrecision === toPrecision) return ticks;
+  if (fromPrecision < toPrecision) return ticks * 10n ** BigInt(toPrecision - fromPrecision);
+  const divisor = 10n ** BigInt(fromPrecision - toPrecision);
+  if (ticks % divisor !== 0n) return undefined;
+  return ticks / divisor;
 }

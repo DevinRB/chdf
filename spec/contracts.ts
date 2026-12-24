@@ -830,12 +830,12 @@ export interface CausalCertificate {
 
 /** Comparable bound stored in a canonical `Law` (`between`). */
 export type LawBound = number | string;
-/** Bound value accepted by `law.between()` (`Date` and `bigint` serialize canonically to strings). */
-export type LawBetweenInput = number | bigint | string | Date;
+/** Bound value accepted by `law.between()` (`Date`, `DateValue`, `InstantValue`, `DecimalValue`, and `bigint` serialize canonically to strings). */
+export type LawBetweenInput = number | bigint | string | Date | DateValue | InstantValue | DecimalValue;
 /** Member value stored in a canonical `law.in` IR node. */
 export type LawMember = number | string | boolean;
-/** Member value accepted by `law.in()` (`Date` and `bigint` serialize canonically to strings). */
-export type LawInInput = number | bigint | string | boolean | Date;
+/** Member value accepted by `law.in()` (`Date`, `DateValue`, `InstantValue`, `DecimalValue`, and `bigint` serialize canonically to strings). */
+export type LawInInput = number | bigint | string | boolean | Date | DateValue | InstantValue | DecimalValue;
 
 /** A statement about a frame's result. */
 export type Law =
@@ -1759,14 +1759,15 @@ export type JsOf<C extends ColType> = Js<C["dtype"]> | (C["nullable"] extends tr
  * `lit(value, type)` or cast the column when promotion is intended.
  */
 export type Lit<T extends ValidType> =
-  [T] extends [TAny] ? number | bigint | string | boolean | Date :
+  [T] extends [TAny] ? number | bigint | string | boolean | Date | DateValue | InstantValue | DecimalValue :
   T extends TInt<IntWidth, boolean, infer H> ? SuggestNum<H> | bigint :
   T extends TFloat ? number :
-  T extends TDecimal ? number | bigint | string :
+  T extends TDecimal ? number | bigint | string | DecimalValue :
   T extends TBool ? boolean :
   T extends TStr<infer H, string> ? Suggest<H> :
   T extends TEnum<infer L> ? L :
-  T extends TDate | TTime ? string | Date :
+  T extends TDate ? string | Date | DateValue :
+  T extends TTime ? string | Date | InstantValue :
   T extends TUuid | TIp ? string :
   T extends TArray<infer E, infer EN> ? readonly (EN extends true ? Lit<E> | null : Lit<E>)[] :
   never;
@@ -2191,14 +2192,16 @@ type AllNull<P extends readonly unknown[]> =
         : false
     : true;
 
-type MapValScalar = string | boolean | bigint | number | Date;
+type MapValScalar = string | boolean | bigint | number | Date | DateValue | InstantValue | DecimalValue;
 type MapValType<V> =
   [V] extends [Typed<Kind, infer U, boolean>] ? U :
   [V] extends [string] ? TStr :
   [V] extends [boolean] ? TBool :
   [V] extends [bigint] ? TInt<64, true> :
   [V] extends [number] ? TFloat :
-  [V] extends [Date] ? TTime :
+  [V] extends [Date | InstantValue] ? TTime :
+  [V] extends [DateValue] ? TDate :
+  [V] extends [DecimalValue] ? TDecimal :
   TAny;
 type MapValNull<V> =
   [V] extends [Typed<Kind, ValidType, infer VN>] ? VN : false;
@@ -3030,8 +3033,8 @@ export interface TupleAccessors<
 export interface DynamicAccessors extends Omit<StringAccessors<boolean>, "dt">, JsonAccessors<boolean> {
   readonly is: { readonly [label: string]: Expr<TBool, boolean> };
   inRange(
-    from: string | Date | Placeholder<string> | TimeBoundExpr,
-    to: string | Date | Placeholder<string> | TimeBoundExpr,
+    from: string | Date | DateValue | InstantValue | Placeholder<string> | TimeBoundExpr,
+    to: string | Date | DateValue | InstantValue | Placeholder<string> | TimeBoundExpr,
   ): Expr<TBool, boolean>;
   at(key: string | number | Placeholder<string> | RowValue): Expr<TAny, true>;
   readonly map: MapAccessors<TAny, TAny, boolean>["map"];
@@ -3438,7 +3441,7 @@ export declare function any<const P extends readonly (BoolValue | OmittedPred)[]
 export declare function any<const P extends readonly (BoolAggOrConst | OmittedPred)[]>(...preds: P): Agg<TBool, AnyPartNull<P>>;
 
 /** Bare scalar literal accepted by `concat()` and `concatWs()`. */
-export type ConcatScalar = string | number | bigint | boolean;
+export type ConcatScalar = string | number | bigint | boolean | DateValue | InstantValue | DecimalValue;
 /** Row or scalar operand accepted by `concat()` and `concatWs()` (non-string scalars auto-cast to `String`). */
 export type ConcatRowPart = ConcatScalar | Placeholder<string> | Typed<"row" | "scalar", ScalarCastType, boolean> | null;
 /** Aggregate or scalar operand accepted by `concat()` and `concatWs()` (non-string scalars auto-cast to `String`). */
@@ -3515,13 +3518,16 @@ type WhenMerge<A extends ValidType, B extends ValidType> =
   A;
 type WhenMergeDType<A extends ValidType, B> = WhenMerge<A, WhenExtractDType<B>>;
 
-type WhenLitScalar = string | boolean | bigint | number | Date;
+type WhenLitScalar = string | boolean | bigint | number | Date | DateValue | InstantValue | DecimalValue;
 type WhenArrLit =
   | readonly (string | null)[]
   | readonly (boolean | null)[]
   | readonly (bigint | null)[]
   | readonly (number | null)[]
-  | readonly (Date | null)[];
+  | readonly (Date | null)[]
+  | readonly (DateValue | null)[]
+  | readonly (InstantValue | null)[]
+  | readonly (DecimalValue | null)[];
 type WhenLitValue = WhenLitScalar | WhenArrLit;
 
 type WhenArrElemPeer<E> =
@@ -3530,14 +3536,18 @@ type WhenArrElemPeer<E> =
   [E] extends [boolean] ? readonly (boolean | null)[] :
   [E] extends [bigint] ? readonly (bigint | null)[] :
   [E] extends [number] ? readonly (number | null)[] :
-  [E] extends [Date] ? readonly (Date | null)[] :
+  [E] extends [Date | InstantValue] ? readonly (Date | InstantValue | null)[] :
+  [E] extends [DateValue] ? readonly (DateValue | null)[] :
+  [E] extends [DecimalValue] ? readonly (DecimalValue | null)[] :
   never;
 type WhenLitPeer<V extends WhenLitValue> =
   [V] extends [string] ? string :
   [V] extends [boolean] ? boolean :
   [V] extends [bigint] ? bigint :
   [V] extends [number] ? number :
-  [V] extends [Date] ? Date :
+  [V] extends [Date | InstantValue] ? Date | InstantValue :
+  [V] extends [DateValue] ? DateValue :
+  [V] extends [DecimalValue] ? DecimalValue :
   V extends readonly (infer E)[] ? WhenArrElemPeer<Exclude<E, null>> : never;
 
 type ArrElemNull<V> = true extends (V extends readonly (infer E)[] ? (null extends E ? true : false) : false) ? true : false;
@@ -3547,14 +3557,18 @@ type WhenArrElemDType<E, N extends boolean> =
   [E] extends [boolean] ? TArray<TBool, N> :
   [E] extends [bigint] ? TArray<TInt<64, true>, N> :
   [E] extends [number] ? TArray<TFloat, N> :
-  [E] extends [Date] ? TArray<TTime, N> :
+  [E] extends [Date | InstantValue] ? TArray<TTime, N> :
+  [E] extends [DateValue] ? TArray<TDate, N> :
+  [E] extends [DecimalValue] ? TArray<TDecimal, N> :
   never;
 type WhenLitDType<V extends WhenLitValue, Extra = undefined> =
   [V] extends [string] ? TStr :
   [V] extends [boolean] ? TBool :
   [V] extends [bigint] ? TInt<64, true> :
   [V] extends [number] ? TFloat :
-  [V] extends [Date] ? TTime :
+  [V] extends [Date | InstantValue] ? TTime :
+  [V] extends [DateValue] ? TDate :
+  [V] extends [DecimalValue] ? TDecimal :
   V extends readonly (infer E)[] ? WhenArrElemDType<Exclude<E, null>, ArrElemNull<V | Extra>> : never;
 
 /** `if / else if / else` over row or aggregate expressions, bare JavaScript scalar/array literals, `null` branches, or untyped parameters, supporting both `when([[cond, val], ...], otherwise?)` and 3-arg `when(cond, thenVal, elseVal?)` (decisions 0118, 0182, 0184, 0203). */
@@ -3748,7 +3762,7 @@ export declare function when<
 ): Agg<WhenMergeDType<T, O>, true extends N1 | WhenValNull<O> ? true : false>;
 
 /** Value accepted as a dictionary lookup key or default expression (O-20, decision 0111). */
-export type DictKeyInput = RowValue | number | bigint | string | boolean | Date | Placeholder<string, boolean>;
+export type DictKeyInput = RowValue | number | bigint | string | boolean | Date | DateValue | InstantValue | DecimalValue | Placeholder<string, boolean>;
 
 /** Options for `dictGet(dictionary, attribute, key, options)` (O-20, decision 0111). */
 export type DictGetOptions =
@@ -3808,7 +3822,7 @@ export declare function dictGet<T extends ValidType, N extends boolean = boolean
 ): Agg<T, N>;
 
 /** Something a template may interpolate: an expression splices in, anything else binds as a parameter. */
-export type Interpolation = RowValue | number | bigint | string | boolean | Date | null;
+export type Interpolation = RowValue | number | bigint | string | boolean | Date | DateValue | InstantValue | DecimalValue | null;
 
 /** Plain key-value or options record accepted in formula interpolations (excluding typed expressions and placeholders). */
 type FormulaRecordInterpolation = {
@@ -3819,22 +3833,24 @@ type FormulaRecordInterpolation = {
   | CumOptions
   | RollOptions
   | PartitionOrder
+  | (PartitionOrder & { readonly default?: Interpolation | null })
   | DictGetOptions
   | { readonly [key: string]: Interpolation | Placeholder<string, boolean> }
 );
 
-/** Values a `where` formula may interpolate: row expressions, placeholders, value lists, type specs, sort keys, options/mapping records, single-column frames (for `in`), or bound literals. */
+/** Values a `where` formula may interpolate: row expressions, placeholders, value lists, type specs, sort keys, window specs, options/mapping records, single-column frames (for `in`), or bound literals. */
 export type WhereInterpolation =
   | Interpolation
   | Placeholder<string, boolean>
   | TypeSpec<ValidType, boolean>
   | SortKeySpec<any>
+  | WindowSpec
   | FormulaRecordInterpolation
-  | readonly (string | number | bigint | boolean | Date)[]
+  | readonly (string | number | bigint | boolean | Date | DateValue | InstantValue | DecimalValue)[]
   | AnyFrame
   | LocalFrame<any>;
 
-/** Values an `expr` formula may interpolate: row expressions, reductions, placeholders, type specs, sort keys, options/mapping records, frames (for `in`/`subquery`), composite keys, or bound literals. */
+/** Values an `expr` formula may interpolate: row expressions, reductions, placeholders, type specs, sort keys, window specs, options/mapping records, frames (for `in`/`subquery`), composite keys, or bound literals. */
 export type FormulaInterpolation =
   | WhereInterpolation
   | AggValue
@@ -5019,14 +5035,17 @@ export interface Profile<K extends string = string> {
   readonly meta: ResultMeta;
 }
 
-/** A value accepted by `frame.bind(...)`, including arrays for `isIn(param(...))` and `undefined` to omit an optional parameter (S26). `null` is SQL NULL, never an omission. */
+/** A value accepted by `frame.bind(...)`, including exact Table values (`DateValue`, `InstantValue`, `DecimalValue`), arrays for `isIn(param(...))`, and `undefined` to omit an optional parameter (S26). `null` is SQL NULL, never an omission. */
 export type BindValue =
   | number
   | bigint
   | string
   | boolean
   | Date
-  | readonly (number | bigint | string | boolean | Date)[]
+  | DateValue
+  | InstantValue
+  | DecimalValue
+  | readonly (number | bigint | string | boolean | Date | DateValue | InstantValue | DecimalValue)[]
   | null
   | undefined;
 
@@ -6269,7 +6288,7 @@ export interface Connection<C extends CatalogTypes = DynamicCatalog> extends Cat
   /** A parameterized view. These have no schema in `system.columns`, so they are declared (§4). */
   view<S extends Schema = DynamicSchema>(
     name: string,
-    args: { readonly [param: string]: number | bigint | string | boolean | Date | null | RowValue },
+    args: { readonly [param: string]: number | bigint | string | boolean | Date | DateValue | InstantValue | DecimalValue | null | RowValue },
   ): Frame<S>;
   /** A whole statement as a frame source. Opaque (§5.5). */
   query<S extends Schema = DynamicSchema>(statement: RawFragment): Frame<S>;

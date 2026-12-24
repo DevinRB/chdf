@@ -16,6 +16,7 @@ import type { Advisory, AdvisoryList, CausalCertificate, Codec, ExecOptions, Fix
 import { bind, compile, isDefaultCompiler } from "./bind.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { catalogDictionaries, exprDictionaries, illFormed, scopeDictionaries, type ResolvedDictionary } from "./classify.ts";
+import { civilDate, formatDecimal, instantISO, isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
 import { ChdfError, attachErrorLocation, fail, nearest, notYet } from "./errors.ts";
 import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, RANKED, SCALAR_LIT, ago, bucketRt, choice, relativeDate, closed, count, isEx, lit, literal, list, natural, nodeType, resolveDeferred, row, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
 import { JOINED, within } from "./formula.ts";
@@ -1289,7 +1290,10 @@ export class Fr {
           } else {
             rawName = val.toISOString();
           }
-        } else return fail("E-TYPE", "pivot() values must be scalar literals.");
+        } else if (isDateValue(val)) rawName = civilDate(BigInt(val.days)).text;
+        else if (isInstantValue(val)) rawName = instantISO(val.ticks, val.precision);
+        else if (isDecimalValue(val)) rawName = formatDecimal(val.unscaled, val.scale);
+        else return fail("E-TYPE", "pivot() values must be scalar literals.");
         const colName = userName(rawName, "pivot");
         if (seenOut.has(colName)) fail("E-DUPCOL", `pivot() produces duplicate output column ${JSON.stringify(colName)}.`);
         seenOut.add(colName);

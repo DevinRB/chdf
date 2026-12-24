@@ -52,7 +52,16 @@ import type {
 } from "../spec/contracts.ts";
 import { paramName, typeText } from "./classify.ts";
 import { getArrowCodec } from "./codec.ts";
-import { civilDate, daysFromCivil, parseDtype } from "./dtype.ts";
+import {
+  civilDate,
+  daysFromCivil,
+  formatDecimal,
+  isDateValue,
+  isDecimalValue,
+  isInstantValue,
+  parseDtype,
+  scaleInstantTicksExact,
+} from "./dtype.ts";
 import { ChdfError, fail } from "./errors.ts";
 import {
   attachRequestLimits,
@@ -1125,13 +1134,24 @@ function canonicalScalar(value: unknown, dtype: ChDtype, typeStr: string, what: 
       if (!Number.isFinite(value)) return value > 0 ? "inf" : "-inf";
       return Object.is(value, -0) ? "-0" : String(value);
     case "decimal": {
-      const s = typeof value === "string" ? value : typeof value === "bigint" ? String(value) : typeof value === "number" && Number.isFinite(value) ? String(value) : fail("E-TYPE", `${what} expects a decimal value for ${typeStr}.`);
+      const s =
+        typeof value === "string" ? value
+        : typeof value === "bigint" ? String(value)
+        : typeof value === "number" && Number.isFinite(value) ? String(value)
+        : isDecimalValue(value) ? formatDecimal(value.unscaled, value.scale)
+        : fail("E-TYPE", `${what} expects a decimal value for ${typeStr}.`);
       const m = DECIMAL_RE.exec(s);
       if (!m) fail("E-TYPE", `${what}: ${JSON.stringify(s)} is not a valid decimal for ${typeStr}.`);
       const intDigits = m[2]!.replace(/^0+/, "");
-      const fracDigits = m[3] ?? "";
+      const fracDigits = (m[3] ?? "").replace(/0+$/, "");
       if (fracDigits.length > d.scale || intDigits.length + d.scale > d.precision) {
         fail("E-TYPE", `${what}: ${s} does not fit ${typeStr}.`);
+      }
+      if (isDecimalValue(value)) {
+        const neg = m[1] === "-";
+        const whole = intDigits || "0";
+        const out = d.scale === 0 ? whole : `${whole}.${fracDigits.padEnd(d.scale, "0")}`;
+        return neg && /[1-9]/.test(out) ? `-${out}` : out;
       }
       return s;
     }
@@ -1143,7 +1163,9 @@ function canonicalScalar(value: unknown, dtype: ChDtype, typeStr: string, what: 
       return value;
     case "date": {
       let days: bigint;
-      if (value instanceof Date) {
+      if (isDateValue(value)) {
+        days = BigInt(value.days);
+      } else if (value instanceof Date) {
         if (Number.isNaN(value.getTime())) fail("E-TYPE", `${what}: invalid Date.`);
         days = daysFromCivil(BigInt(value.getUTCFullYear()), BigInt(value.getUTCMonth() + 1), BigInt(value.getUTCDate()));
       } else if (typeof value === "string") {
@@ -1154,7 +1176,7 @@ function canonicalScalar(value: unknown, dtype: ChDtype, typeStr: string, what: 
         const check = civilDate(days);
         if (check.year !== y || check.month !== mo || check.day !== da) fail("E-TYPE", `${what}: invalid calendar date ${JSON.stringify(value)}.`);
       } else {
-        fail("E-TYPE", `${what} expects a Date or YYYY-MM-DD string for ${typeStr}.`);
+        fail("E-TYPE", `${what} expects a Date, DateValue, or YYYY-MM-DD string for ${typeStr}.`);
       }
       const [lo, hi] = d.wide ? [-25567n, 120529n] : [0n, 65535n];
       if (days < lo || days > hi) fail("E-TYPE", `${what}: date out of range for ${typeStr}.`);
@@ -1163,6 +1185,18 @@ function canonicalScalar(value: unknown, dtype: ChDtype, typeStr: string, what: 
     case "datetime":
     case "datetime64": {
       const prec = d.kind === "datetime64" ? d.precision : 0;
+      if (isInstantValue(value)) {
+        const scaled = scaleInstantTicksExact(value.ticks, value.precision, prec);
+        if (scaled === undefined) fail("E-TYPE", `${what}: ${value.toISOString()} has more precision than ${typeStr} (S15).`);
+        const second = 10n ** BigInt(prec);
+        const least = (a: bigint, b: bigint): bigint => (a < b ? a : b);
+        const [min, max] =
+          d.kind === "datetime64"
+            ? [-least(1n << 63n, 62_135_596_800n * second), least((1n << 63n) - 1n, 253_402_300_800n * second - 1n)]
+            : [0n, (1n << 32n) - 1n];
+        if (scaled < min || scaled > max) fail("E-TYPE", `${what}: ${value.toISOString()} is outside the range of ${typeStr}.`);
+        return String(scaled);
+      }
       if (value instanceof Date) {
         if (Number.isNaN(value.getTime())) fail("E-TYPE", `${what}: invalid Date.`);
         const ms = BigInt(value.getTime());
@@ -1171,7 +1205,7 @@ function canonicalScalar(value: unknown, dtype: ChDtype, typeStr: string, what: 
         return String(ms * 10n ** BigInt(prec - 3));
       }
       if (typeof value === "string") return parseInstantTicks(value, prec, what);
-      fail("E-TYPE", `${what} expects an ISO-8601 instant string or Date for ${typeStr}.`);
+      fail("E-TYPE", `${what} expects an ISO-8601 instant string, Date, or InstantValue for ${typeStr}.`);
     }
     case "uuid":
       if (typeof value !== "string" || !UUID_RE.test(value)) fail("E-TYPE", `${what}: invalid UUID ${JSON.stringify(value)}.`);

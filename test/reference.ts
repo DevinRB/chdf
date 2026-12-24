@@ -357,15 +357,37 @@ export function fromCanonical(text: string | null | readonly (string | null)[], 
   }
 }
 
-/** A value as a caller binds it (a number, a bigint, a string, a boolean, a Date) to a value of the type beside it. */
+/** A value as a caller binds it (a number, a bigint, a string, a boolean, a Date, or exact Table value) to a value of the type beside it. */
 export function fromBound(value: unknown, ty: Ty): Value {
   switch (ty.kind) {
     case "int": return BigInt(value as number | bigint);
     case "float": return ty.bits === 32 ? Math.fround(value as number) : (value as number);
     case "decimal": return fromCanonical(String(value), ty);
     case "bool": return value === true;
-    case "date": return BigInt(Date.parse(`${String(value)}T00:00:00Z`) / 86_400_000);
+    case "date": {
+      if (value && typeof value === "object" && "days" in value && typeof (value as { days: unknown }).days === "number") {
+        return BigInt((value as { days: number }).days);
+      }
+      const s = String(value);
+      return /^-?\d+$/.test(s) ? BigInt(s) : BigInt(Date.parse(`${s}T00:00:00Z`) / 86_400_000);
+    }
     case "time": {
+      if (
+        value &&
+        typeof value === "object" &&
+        "ticks" in value &&
+        "precision" in value &&
+        typeof (value as { ticks: unknown }).ticks === "bigint" &&
+        typeof (value as { precision: unknown }).precision === "number"
+      ) {
+        const { ticks, precision } = value as { ticks: bigint; precision: number };
+        if (precision === ty.scale) return ticks;
+        if (precision < ty.scale) return ticks * 10n ** BigInt(ty.scale - precision);
+        const factor = 10n ** BigInt(precision - ty.scale);
+        if (ticks % factor !== 0n) refuse(`InstantValue has more precision than ${ty.text}`);
+        return ticks / factor;
+      }
+      if (typeof value === "string" && /^-?\d+$/.test(value)) return BigInt(value);
       // Milliseconds are all a Date holds, and all the generator binds.
       const ms = BigInt(value instanceof Date ? value.getTime() : Date.parse(String(value)));
       return ty.scale >= 3 ? ms * 10n ** BigInt(ty.scale - 3) : ms / 10n ** BigInt(3 - ty.scale);

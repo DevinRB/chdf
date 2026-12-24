@@ -5,6 +5,7 @@
 import type { Duration, FixedDuration, WindowFunnelMode } from "../spec/contracts.ts";
 import { BUILTINS, LAMBDAS, commonBuiltInType, resolveDtParseTargetRt } from "./builtins.ts";
 import { collationName, dictName, exprDictionaries, fnName, ident, illFormed, jsonPathName, paramName, resolveDictionary, scopeDictionaries, type ResolvedDictionary } from "./classify.ts";
+import { civilDate, formatDecimal, instantISO, isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
 import { fail, nearest, notYet } from "./errors.ts";
 import { INSPECT, formatExprSummary } from "./format.ts";
 import type { PlanNode } from "./plan.ts";
@@ -848,7 +849,10 @@ export class Ex {
     }
     if (this.rt.kind !== "time" && this.rt.kind !== "date" && this.rt.kind !== "any") fail("E-TYPE", `inRange() requires a date or time column, not ${this.rt.text}.`);
     const bound = (v: unknown): unknown => {
-      if (this.rt.kind !== "any" || (typeof v !== "string" && !(v instanceof Date))) return v;
+      if (this.rt.kind !== "any") return v;
+      if (isDateValue(v)) return new Ex(lit(v, t.Date32.rt), "row", t.Date32.rt);
+      if (isInstantValue(v)) return new Ex(lit(v, INSTANT), "row", INSTANT);
+      if (typeof v !== "string" && !(v instanceof Date)) return v;
       const targetRt = typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v) ? t.Date32.rt : INSTANT;
       return new Ex(lit(v, targetRt), "row", targetRt);
     };
@@ -1550,7 +1554,7 @@ export class Ex {
         } else if (other instanceof Placeholder) {
           rhsNode = freeze({ kind: "param", name: other.name, ...(other.required ? {} : { optional: true }) });
         } else {
-          const targetRt = this.rt.kind === "any" ? (typeof other === "string" && /^\d{4}-\d{2}-\d{2}$/.test(other) ? t.Date32.rt : INSTANT) : this.rt;
+          const targetRt = this.rt.kind === "any" ? (isDateValue(other) || (typeof other === "string" && /^\d{4}-\d{2}-\d{2}$/.test(other)) ? t.Date32.rt : INSTANT) : this.rt;
           rhsNode = lit(other, targetRt);
         }
         if (this.rt.kind === "time" && isCalendarDiffUnit(unit) && checkedTz === undefined) {
@@ -2709,6 +2713,14 @@ export function isParamConst(node: { readonly kind: string; readonly op?: string
   return false;
 }
 
+/** Choose a ClickHouse Decimal(P, S) type spec that losslessly holds `v` (S23). */
+function decimalLiteralSpec(v: { readonly unscaled: bigint; readonly scale: number }): TypeSpecImpl {
+  const digits = (v.unscaled < 0n ? -v.unscaled : v.unscaled).toString().length;
+  const minP = Math.max(digits, v.scale + 1, 1);
+  if (minP > 76) fail("E-TYPE", `${formatDecimal(v.unscaled, v.scale)} exceeds the 76-digit maximum precision of ClickHouse Decimal256 (S23).`);
+  return t.Decimal(minP <= 38 ? 38 : 76, v.scale);
+}
+
 /**
  * What `fn.*`, `aggFn.*` and `sql` take (contracts: `Interpolation`): an expression as it is, and a plain value as a literal of its
  * own type, so it travels as a parameter (L8). A parameter takes no type from a function, so it needs its own.
@@ -2724,6 +2736,9 @@ export function interpolated(value: unknown, what: string): Ex {
     : typeof value === "string" ? t.String
     : typeof value === "boolean" ? t.Bool
     : value instanceof Date ? t.DateTime64(3, "UTC")
+    : isDateValue(value) ? t.Date32
+    : isInstantValue(value) ? t.DateTime64(value.precision, "UTC")
+    : isDecimalValue(value) ? decimalLiteralSpec(value)
     : undefined;
   if (!type) return fail("E-TYPE", `${what} expects expressions or plain JavaScript values, not ${typeof value}.`);
   return new Ex(lit(value, type.rt), "row", nullable(type.rt, false), false);
@@ -2874,6 +2889,15 @@ function coerceConcatPart(what: "concat" | "concatWs", part: unknown, outGrain: 
   if (typeof part === "bigint" || typeof part === "boolean") {
     return { node: lit(String(part), t.String.rt), nullable: false };
   }
+  if (isDecimalValue(part)) {
+    return { node: lit(formatDecimal(part.unscaled, part.scale), t.String.rt), nullable: false };
+  }
+  if (isDateValue(part)) {
+    return { node: lit(civilDate(BigInt(part.days)).text, t.String.rt), nullable: false };
+  }
+  if (isInstantValue(part)) {
+    return { node: lit(instantISO(part.ticks, part.precision), t.String.rt), nullable: false };
+  }
   if (part === null) {
     return { node: nullLit(t.String.rt, what).node, nullable: true };
   }
@@ -2977,6 +3001,9 @@ function whenLiteralType(value: unknown): RType | undefined {
       : t.Int256.rt;
   }
   if (value instanceof Date) return t.DateTime64(3, "UTC").rt;
+  if (isDateValue(value)) return t.Date32.rt;
+  if (isInstantValue(value)) return t.DateTime64(value.precision, "UTC").rt;
+  if (isDecimalValue(value)) return decimalLiteralSpec(value).rt;
   return undefined;
 }
 
@@ -3222,6 +3249,22 @@ export function when(branches: unknown, otherwise?: unknown, elseValue?: unknown
       } else if (inferred.kind === "int" && lt.kind === "int") {
         // Widen bigint width if branches span Int64/UInt64/Int256.
         if (inferred.text !== lt.text) inferred = t.Int256.rt;
+      } else if (inferred.kind === "time" && lt.kind === "time") {
+        const maxPrec = Math.max(inferred.precision ?? 0, lt.precision ?? 0);
+        if (inferred.precision !== maxPrec) inferred = t.DateTime64(maxPrec, "UTC").rt;
+      } else if (inferred.kind === "decimal" && lt.kind === "decimal") {
+        const maxScale = Math.max(inferred.scale ?? 0, lt.scale ?? 0);
+        let maxWhole = 1;
+        for (const item of allVals) {
+          if (isDecimalValue(item)) {
+            const txt = formatDecimal(item.unscaled, item.scale);
+            const whole = (txt.startsWith("-") ? txt.slice(1) : txt).split(".")[0]!;
+            if (whole !== "0" && whole.length > maxWhole) maxWhole = whole.length;
+          }
+        }
+        const needP = Math.max(inferred.bits ?? 38, lt.bits ?? 38, maxWhole + maxScale, maxScale + 1);
+        if (needP > 76) fail("E-TYPE", `when() decimal branches require precision ${needP}, exceeding ClickHouse Decimal256 (S23).`);
+        inferred = t.Decimal(needP <= 38 ? 38 : 76, maxScale).rt;
       } else if (inferred.text !== lt.text) {
         return fail("E-TYPE", `All when() branches must have the same type: expected ${name(inferred)}, got ${name(lt)}.`, {
           suggestion: "Use values of one type across all branches, or pass explicit lit(value, type).",
@@ -3541,11 +3584,14 @@ export const law = /* @__PURE__ */ freeze({
         if (!Number.isFinite(v.getTime())) fail("E-TYPE", `${what} must be a valid Date.`);
         return v.toISOString();
       }
+      if (isDateValue(v)) return civilDate(BigInt(v.days)).text;
+      if (isInstantValue(v)) return instantISO(v.ticks, v.precision);
+      if (isDecimalValue(v)) return formatDecimal(v.unscaled, v.scale);
       if (typeof v === "string") {
         if (illFormed(v)) fail("E-TYPE", `${what} must be a valid UTF-8 string.`);
         return v;
       }
-      return fail("E-TYPE", `${what} must be a finite number, bigint, Date, or string, not ${typeof v}.`);
+      return fail("E-TYPE", `${what} must be a finite number, bigint, Date, DateValue, InstantValue, DecimalValue, or string, not ${typeof v}.`);
     };
     let rawLo: unknown;
     let rawHi: unknown;
@@ -3553,7 +3599,7 @@ export const law = /* @__PURE__ */ freeze({
     let maxExclusive = false;
     if (args.length === 2) {
       const spec = args[1];
-      if (spec === null || typeof spec !== "object" || Array.isArray(spec) || spec instanceof Date) {
+      if (spec === null || typeof spec !== "object" || Array.isArray(spec) || spec instanceof Date || isDateValue(spec) || isInstantValue(spec) || isDecimalValue(spec)) {
         fail("E-TYPE", "law.between with 2 arguments expects { min?, max?, minExclusive?, maxExclusive? }.");
       }
       const opts = given(spec, "law.between", "min", "max", "minExclusive", "maxExclusive");
@@ -3599,6 +3645,16 @@ export const law = /* @__PURE__ */ freeze({
     if (rawLo instanceof Date && rawHi instanceof Date && (rawLo.getTime() > rawHi.getTime() || (rawLo.getTime() === rawHi.getTime() && (minExclusive || maxExclusive)))) {
       fail("E-TYPE", `law.between lower bound (${min}) must not exceed upper bound (${max}).`);
     }
+    if (isDateValue(rawLo) && isDateValue(rawHi) && (rawLo.days > rawHi.days || (rawLo.days === rawHi.days && (minExclusive || maxExclusive)))) {
+      fail("E-TYPE", `law.between lower bound (${min}) must not exceed upper bound (${max}).`);
+    }
+    if (isInstantValue(rawLo) && isInstantValue(rawHi)) {
+      const loNs = rawLo.ticks * 10n ** BigInt(9 - rawLo.precision);
+      const hiNs = rawHi.ticks * 10n ** BigInt(9 - rawHi.precision);
+      if (loNs > hiNs || (loNs === hiNs && (minExclusive || maxExclusive))) {
+        fail("E-TYPE", `law.between lower bound (${min}) must not exceed upper bound (${max}).`);
+      }
+    }
     return freeze({
       law: freeze({
         kind: "between",
@@ -3625,11 +3681,17 @@ export const law = /* @__PURE__ */ freeze({
       } else if (v instanceof Date) {
         if (!Number.isFinite(v.getTime())) fail("E-TYPE", "law.in Date value must be valid.");
         members.push(v.toISOString());
+      } else if (isDateValue(v)) {
+        members.push(civilDate(BigInt(v.days)).text);
+      } else if (isInstantValue(v)) {
+        members.push(instantISO(v.ticks, v.precision));
+      } else if (isDecimalValue(v)) {
+        members.push(formatDecimal(v.unscaled, v.scale));
       } else if (typeof v === "string") {
         if (illFormed(v)) fail("E-TYPE", "law.in string value must be valid UTF-8.");
         members.push(v);
       } else {
-        fail("E-TYPE", `law.in value must be a finite number, bigint, string, boolean, or Date, not ${typeof v}.`);
+        fail("E-TYPE", `law.in value must be a finite number, bigint, string, boolean, Date, DateValue, InstantValue, or DecimalValue, not ${typeof v}.`);
       }
     }
     return freeze({ law: freeze({ kind: "in", column: col, values: freeze(members) }) });
@@ -3713,7 +3775,7 @@ function buildRollFrame(
   });
 }
 
-class WindowSpecImpl {
+export class WindowSpecImpl {
   declare readonly by?: unknown;
   declare readonly orderBy?: unknown;
   declare readonly rows?: number;
@@ -3757,7 +3819,7 @@ export function isWindowSpec(value: unknown): value is WindowSpecImpl {
   return value !== null && typeof value === "object" && Object.getPrototypeOf(value) === WindowSpecImpl.prototype;
 }
 
-function isRollingSpec(spec: WindowSpecImpl): boolean {
+export function isRollingSpec(spec: WindowSpecImpl): boolean {
   return spec.rows !== undefined || spec.window !== undefined || spec.preceding !== undefined || spec.following !== undefined;
 }
 

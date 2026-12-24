@@ -4,6 +4,7 @@
 
 import type { Duration, FixedDuration } from "../spec/contracts.ts";
 import { illFormed } from "./classify.ts";
+import { formatDecimal, isDateValue, isDecimalValue, isInstantValue, scaleInstantTicksExact } from "./dtype.ts";
 import { fail, nearest } from "./errors.ts";
 import type { RType } from "./types.ts";
 
@@ -31,6 +32,7 @@ function decimal(value: unknown, rt: RType, what: string): string {
   if (typeof value === "bigint") text = value.toString();
   else if (typeof value === "number" && Number.isSafeInteger(value)) text = String(value);
   else if (typeof value === "string" && /^-?\d+(\.\d+)?$/.test(value)) text = value;
+  else if (isDecimalValue(value)) text = formatDecimal(value.unscaled, value.scale);
   else {
     return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not exact decimal text.`, {
       suggestion: 'Write a fractional decimal as text, such as "0.5" (S23).',
@@ -82,6 +84,11 @@ function instant(value: unknown, rt: RType, what: string): string {
 function instantTicks(value: unknown, rt: RType, what: string): bigint {
   const precision = rt.precision ?? 0;
   const scale = 10n ** BigInt(precision);
+  if (isInstantValue(value)) {
+    const scaled = scaleInstantTicksExact(value.ticks, value.precision, precision);
+    if (scaled === undefined) fail("E-TYPE", `${show(value)} has more precision than ${rt.text}.`);
+    return scaled;
+  }
   if (value instanceof Date) {
     const ms = value.getTime();
     if (!Number.isFinite(ms)) fail("E-TYPE", `${what}: an invalid Date.`);
@@ -111,14 +118,19 @@ function instantTicks(value: unknown, rt: RType, what: string): bigint {
 }
 
 function day(value: unknown, rt: RType, what: string): string {
-  const m = typeof value === "string" ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(value) : null;
-  if (!m) return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not a calendar date (S15).`);
-  // `Date.UTC` reads a year from 0 to 99 as 1900 to 1999, so the date is set with the year in full (issue #144).
-  const utc = new Date(Date.UTC(2000, 0, 1)).setUTCFullYear(+m[1]!, +m[2]! - 1, +m[3]!);
-  if (!Number.isFinite(utc) || new Date(utc).toISOString().slice(0, 10) !== value) {
-    fail("E-TYPE", `${show(value)} is not a calendar date.`);
+  let days: number;
+  if (isDateValue(value)) {
+    days = value.days;
+  } else {
+    const m = typeof value === "string" ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(value) : null;
+    if (!m) return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not a calendar date (S15).`);
+    // `Date.UTC` reads a year from 0 to 99 as 1900 to 1999, so the date is set with the year in full (issue #144).
+    const utc = new Date(Date.UTC(2000, 0, 1)).setUTCFullYear(+m[1]!, +m[2]! - 1, +m[3]!);
+    if (!Number.isFinite(utc) || new Date(utc).toISOString().slice(0, 10) !== value) {
+      fail("E-TYPE", `${show(value)} is not a calendar date.`);
+    }
+    days = utc / 86_400_000;
   }
-  const days = utc / 86_400_000;
   // `Date` is an unsigned 16-bit day number, 1970-01-01 to 2149-06-06; `Date32` is documented for 1900-01-01 to 2299-12-31.
   // Past either end the server saturates.
   if (rt.text === "Date" && (days < 0 || days > 65535)) {

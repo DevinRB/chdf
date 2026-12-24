@@ -41,6 +41,7 @@ import type {
   WhereOp,
 } from "../spec/contracts.ts";
 import { ident } from "./classify.ts";
+import { isDateValue, isInstantValue } from "./dtype.ts";
 import { ChdfError, fail, nearest } from "./errors.ts";
 import {
   Ex,
@@ -1071,6 +1072,8 @@ function parseInstantNs(raw: unknown): bigint | undefined {
     const ms = raw.getTime();
     return Number.isNaN(ms) ? undefined : BigInt(ms) * 1_000_000n;
   }
+  if (isDateValue(raw)) return BigInt(raw.days) * 86_400_000_000_000n;
+  if (isInstantValue(raw)) return raw.ticks * 10n ** BigInt(9 - raw.precision);
   if (typeof raw !== "string") return undefined;
   const dm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
   if (dm) {

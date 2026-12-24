@@ -53,7 +53,7 @@ import type {
 import { BUILTIN_INFER, BUILTIN_LOCAL, commonBuiltInType } from "./builtins.ts";
 import { ident, userName } from "./classify.ts";
 import { registerToLocal, type ToLocalFactory } from "./codec.ts";
-import { daysFromCivil, parseDtype } from "./dtype.ts";
+import { civilDate, daysFromCivil, formatDecimal, instantISO, isDateValue, isDecimalValue, isInstantValue, parseDtype } from "./dtype.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
 import {
   allowedSatisfies,
@@ -6256,7 +6256,10 @@ class LocalFrameImpl {
         } else {
           rawName = val.toISOString();
         }
-      } else return fail("E-TYPE", "pivot() values must be scalar literals.");
+      } else if (isDateValue(val)) rawName = civilDate(BigInt(val.days)).text;
+      else if (isInstantValue(val)) rawName = instantISO(val.ticks, val.precision);
+      else if (isDecimalValue(val)) rawName = formatDecimal(val.unscaled, val.scale);
+      else return fail("E-TYPE", "pivot() values must be scalar literals.");
       const colName = localColName(rawName, "pivot");
       if (seenOut.has(colName)) fail("E-DUPCOL", `pivot() produces duplicate output column ${JSON.stringify(colName)}.`);
       seenOut.add(colName);

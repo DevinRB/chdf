@@ -13,6 +13,7 @@
 // Recursive descent, its depth held to MAX_DEPTH, the deepest plan loadPlan reads by default (L13).
 
 import { ident } from "./classify.ts";
+import { isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
 import { ChdfError, fail, nearest } from "./errors.ts";
 import {
   BUILTINS,
@@ -32,6 +33,8 @@ import {
   interpolated,
   isBool,
   isDeferred,
+  isRollingSpec,
+  isWindowSpec,
   lit,
   multiBuiltin,
   nthValue,
@@ -41,9 +44,11 @@ import {
   serverCall,
   subqueryImpl,
   when,
+  windowSpec,
   withKernelOrder,
   type FormulaScope,
   type Grain,
+  type WindowSpecImpl,
 } from "./expr.ts";
 import { MAX_DEPTH, parseTypeSpec } from "./load.ts";
 import { ANY, BOOL, nullable, t, type TypeSpecImpl } from "./types.ts";
@@ -72,7 +77,7 @@ export const REDUCTIONS: readonly string[] = Object.freeze([
 const REDUCTION_SET = new Set(REDUCTIONS);
 const RANKING_SET = new Set(["rowNumber", "rank", "denseRank", "percentRank", "cumeDist"]);
 
-/** Non-builtin formula helpers callable in `expr` / `where`, in the order of spec/expr.ebnf (decisions 0136, 0179, 0187). */
+/** Non-builtin formula helpers callable in `expr` / `where`, in the order of spec/expr.ebnf (decisions 0136, 0179, 0187, 0206). */
 export const FORMULA_HELPERS: readonly string[] = Object.freeze([
   "map.at", "map.keys", "dt.endOfMonth", "dt.endOfWeek", "endOfMonth",
   "now", "ago", "agoDate", "dictGet", "subquery", "if", "when",
@@ -80,7 +85,7 @@ export const FORMULA_HELPERS: readonly string[] = Object.freeze([
   "abs", "floordiv", "divOrNull", "divOrZero",
   "isNaN", "nanToNull", "isFinite", "isInfinite", "finiteOrNull",
   "cast", "concat", "concatWs", "mapValues",
-  "shift", "diff", "pctChange", "asc", "desc",
+  "shift", "lag", "lead", "diff", "pctChange", "asc", "desc",
 ]);
 const EXTRA_FNS = new Set(FORMULA_HELPERS);
 
@@ -466,10 +471,13 @@ function number(text: string, decimal: boolean): unknown {
 const valueOf = (part: Exclude<Part, Ex>, beside?: Ex): unknown => (part.text === undefined ? part.value : number(part.text, beside?.rt.kind === "decimal"));
 const isSortSpecVal = (v: unknown): boolean =>
   v !== null && typeof v === "object" && !Array.isArray(v) && !(v instanceof Ex) && "by" in (v as object) && ("dir" in (v as object) || "nulls" in (v as object) || "collate" in (v as object));
+const isWindowSpecPart = (part: Part): part is { readonly value: WindowSpecImpl } =>
+  !(part instanceof Ex) && part.text === undefined && isWindowSpec(part.value);
 const isPlainOptions = (part: Part): part is { readonly value: Record<string, unknown> } => {
   if (part instanceof Ex || part.text !== undefined) return false;
   const v = part.value;
   if (v === null || typeof v !== "object" || Array.isArray(v) || v instanceof Date || v instanceof Placeholder) return false;
+  if (isWindowSpec(v) || isDateValue(v) || isInstantValue(v) || isDecimalValue(v)) return false;
   if ("rt" in v && "text" in v) return false;
   if (isSortSpecVal(v)) return false;
   const proto: unknown = Object.getPrototypeOf(v);
@@ -480,6 +488,9 @@ const alone = (part: Part, what: string): Ex => {
   if (part instanceof Ex) return part;
   if (part.text === undefined && isSortSpecVal(part.value)) {
     return fail("E-TYPE", `${what} cannot be a sort-key modifier (asc()/desc()); use asc()/desc() only inside orderBy, ranking, first/last/ewm, or argMax/argMin.`);
+  }
+  if (part.text === undefined && isWindowSpec(part.value)) {
+    return fail("E-TYPE", `${what} cannot be a WindowSpec; use window() specs only in .over(), .cum(), .roll(), shift()/lag()/lead()/diff()/pctChange(), or ranking functions.`);
   }
   return interpolated(valueOf(part), what);
 };
@@ -538,7 +549,15 @@ function resolveFormulaType(part: Part, what: string): TypeSpecImpl {
 
 function resolveDeferredOptionValue(val: unknown, scope: FormulaScope): unknown {
   if (isDeferred(val)) return resolveDeferred(val, scope);
-  if (Array.isArray(val)) return val.map((item) => resolveDeferredOptionValue(item, scope));
+  if (Array.isArray(val)) {
+    let changed = false;
+    const out = val.map((item) => {
+      const next = resolveDeferredOptionValue(item, scope);
+      if (next !== item) changed = true;
+      return next;
+    });
+    return changed ? out : val;
+  }
   if (isSortSpecVal(val)) {
     const spec = val as { readonly by: unknown };
     return isDeferred(spec.by) ? { ...spec, by: resolveDeferred(spec.by, scope) } : spec;
@@ -552,13 +571,32 @@ function resolveOptionsObject(obj: Record<string, unknown>, scope: FormulaScope)
   return out;
 }
 
+function resolveWindowSpec(w: WindowSpecImpl, scope: FormulaScope): WindowSpecImpl {
+  if (scope === undefined) return w;
+  let changed = false;
+  const resolved: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(w)) {
+    const next = resolveDeferredOptionValue(v, scope);
+    if (next !== v) changed = true;
+    resolved[k] = next;
+  }
+  return changed ? windowSpec(resolved) : w;
+}
+
+function containsDeferred(v: unknown): boolean {
+  if (isDeferred(v)) return true;
+  if (Array.isArray(v)) return v.some(containsDeferred);
+  if (isSortSpecVal(v)) return isDeferred((v as { readonly by: unknown }).by);
+  return false;
+}
+
 function hasUnbound(node: Formula, values: readonly unknown[]): boolean {
   if (node.kind === "name") return true;
   if (node.kind === "value") {
     const v = values[node.index];
     if (isDeferred(v)) return true;
     if (v !== null && typeof v === "object" && !Array.isArray(v) && !(v instanceof Ex) && !(v instanceof Placeholder)) {
-      return Object.values(v as Record<string, unknown>).some((x) => isDeferred(x));
+      return Object.values(v as Record<string, unknown>).some(containsDeferred);
     }
     return false;
   }
@@ -568,8 +606,22 @@ function hasUnbound(node: Formula, values: readonly unknown[]): boolean {
   return false;
 }
 
+function isWindowedRankingCall(node: Extract<Formula, { kind: "call" | "op" }>, values: readonly unknown[]): boolean {
+  const idx =
+    RANKING_SET.has(node.name) && node.args.length === 1 ? 0
+    : node.name === "ntile" && node.args.length === 2 ? 1
+    : node.name === "nthValue" && node.args.length === 3 ? 2
+    : -1;
+  if (idx < 0) return false;
+  const arg = node.args[idx]!;
+  return arg.kind === "value" && isWindowSpec(values[arg.index]);
+}
+
 function hasReduction(node: Formula, values: readonly unknown[]): boolean {
-  if (node.kind === "call") return REDUCTION_SET.has(node.name) || node.args.some((arg) => hasReduction(arg, values));
+  if (node.kind === "call") {
+    if (isWindowedRankingCall(node, values)) return node.args.some((arg) => hasReduction(arg, values));
+    return REDUCTION_SET.has(node.name) || node.args.some((arg) => hasReduction(arg, values));
+  }
   if (node.kind === "value") {
     const v = values[node.index];
     return v instanceof Ex && v.grain === "agg";
@@ -677,6 +729,9 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
     if (RANKING_SET.has(name)) {
       const orderNode = named.get("orderBy");
       if (orderNode && args.length > 0) fail("E-TYPE", `${name}() received both positional order keys and named orderBy.`);
+      if (args.length === 1 && named.size === 0 && isWindowSpecPart(args[0]!)) {
+        return ranking(name as "rowNumber", resolveWindowSpec(args[0]!.value, scope));
+      }
       const orderBy = orderNode
         ? evalOrderList(orderNode, `Order key of ${name}`)
         : args.length
@@ -689,6 +744,9 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
       if (args[0] instanceof Ex) return fail("E-TYPE", "ntile bucket count must be a positive integer, not an expression (spec §5.4).");
       const orderNode = named.get("orderBy");
       if (orderNode && args.length > 1) fail("E-TYPE", "ntile() received both positional order keys and named orderBy.");
+      if (args.length === 2 && named.size === 0 && isWindowSpecPart(args[1]!)) {
+        return ranking("ntile", resolveWindowSpec(args[1]!.value, scope), valueOf(args[0]!));
+      }
       const orderBy = orderNode
         ? evalOrderList(orderNode, "Order key of ntile")
         : args.length > 1
@@ -701,6 +759,9 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
       if (args[1] instanceof Ex) return fail("E-TYPE", "nthValue position must be a positive integer, not an expression (spec §5.4).");
       const orderNode = named.get("orderBy");
       if (orderNode && args.length > 2) fail("E-TYPE", "nthValue() received both positional order keys and named orderBy.");
+      if (args.length === 3 && named.size === 0 && isWindowSpecPart(args[2]!)) {
+        return nthValue(alone(args[0]!, "The first argument of nthValue"), valueOf(args[1]!), resolveWindowSpec(args[2]!.value, scope));
+      }
       const orderBy = orderNode
         ? evalOrderList(orderNode, "Order key of nthValue")
         : args.length > 2
@@ -815,13 +876,14 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
     return (alone(args[0]!, `The argument of ${name}`) as unknown as Methods)[name]!();
   };
 
-  /** Build `.over(...)`, `.cum(...)`, or `.roll(...)` window scopes to canonical IR (decision 0187). */
+  /** Build `.over(...)`, `.cum(...)`, or `.roll(...)` window scopes to canonical IR (decisions 0187, 0206). */
   const buildWindowScope = (kind: ".over" | ".cum" | ".roll", targetNode: Formula, rawArgs: readonly Formula[]): Ex => {
     let target = alone(build(targetNode), `The expression before ${kind}()`);
     if (kind === ".over") {
       const { pos, named } = splitArgs(rawArgs, ".over()", ["by", "orderBy", "support"]);
       if (pos.length === 1 && named.size === 0) {
         const p0 = build(pos[0]!);
+        if (isWindowSpecPart(p0)) return target.over(resolveWindowSpec(p0.value, scope));
         if (isPlainOptions(p0)) {
           const opts = resolveOptionsObject(p0.value, scope);
           if ("orderBy" in opts && opts["orderBy"] !== undefined) {
@@ -834,9 +896,13 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
         }
         return target.over({ by: [alone(p0, "Partition key 1 of .over")] });
       }
+      const posParts = pos.map(build);
+      if (posParts.some(isWindowSpecPart)) {
+        fail("E-TYPE", ".over() cannot mix an interpolated WindowSpec with additional positional or named arguments.");
+      }
       if (pos.length > 0 && named.has("by")) fail("E-TYPE", ".over() received both positional partition keys and named by.");
       const opts: { by?: unknown; support?: unknown } = {};
-      if (pos.length > 0) opts.by = pos.map((n, i) => alone(build(n), `Partition key ${i + 1} of .over`));
+      if (posParts.length > 0) opts.by = posParts.map((p, i) => alone(p, `Partition key ${i + 1} of .over`));
       else if (named.has("by")) opts.by = evalKeyList(named.get("by")!, "Partition key of .over");
       if (named.has("support")) {
         const sPart = evalScalarNamed(named.get("support")!, "support", ".over()");
@@ -852,13 +918,18 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
       const { pos, named } = splitArgs(rawArgs, ".cum()", ["by", "orderBy", "support"]);
       if (pos.length === 1 && named.size === 0) {
         const p0 = build(pos[0]!);
+        if (isWindowSpecPart(p0)) return target.cum(resolveWindowSpec(p0.value, scope));
         if (isPlainOptions(p0)) return target.cum(resolveOptionsObject(p0.value, scope));
         return target.cum({ orderBy: [orderArg(p0, "Order key 1 of .cum", scope)] });
+      }
+      const posParts = pos.map(build);
+      if (posParts.some(isWindowSpecPart)) {
+        fail("E-TYPE", ".cum() cannot mix an interpolated WindowSpec with additional positional or named arguments.");
       }
       if (pos.length > 0 && named.has("orderBy")) fail("E-TYPE", ".cum() received both positional order keys and named orderBy.");
       const opts: { by?: unknown; orderBy?: unknown; support?: unknown } = {};
       if (named.has("by")) opts.by = evalKeyList(named.get("by")!, "Partition key of .cum");
-      if (pos.length > 0) opts.orderBy = pos.map((n, i) => orderArg(build(n), `Order key ${i + 1} of .cum`, scope));
+      if (posParts.length > 0) opts.orderBy = posParts.map((p, i) => orderArg(p, `Order key ${i + 1} of .cum`, scope));
       else if (named.has("orderBy")) opts.orderBy = evalOrderList(named.get("orderBy")!, "Order key of .cum");
       if (named.has("support")) {
         const sPart = evalScalarNamed(named.get("support")!, "support", ".cum()");
@@ -868,57 +939,84 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
       return Object.keys(opts).length ? target.cum(opts) : target.cum();
     }
     // .roll(...)
-    const { pos, named } = splitArgs(rawArgs, ".roll()", ["window", "on", "closed", "rows", "orderBy", "by", "minPeriods", "support"]);
+    const { pos, named } = splitArgs(rawArgs, ".roll()", ["window", "on", "closed", "rows", "preceding", "following", "orderBy", "by", "minPeriods", "support"]);
     if (pos.length === 0 && named.size === 0) {
-      return fail("E-TYPE", "roll() requires a row count or time window: .roll(3, ts), .roll('7d', ts), .roll(rows: 3, orderBy: ts), or .roll(${{ rows: 3, orderBy: 'ts' }}).");
+      return fail("E-TYPE", "roll() requires a row count or time window: .roll(3, ts), .roll('7d', ts), .roll(rows: 3, orderBy: ts), .roll(${windowSpec}), or .roll(${{ rows: 3, orderBy: 'ts' }}).");
     }
     if (pos.length === 1 && named.size === 0) {
       const p0 = build(pos[0]!);
+      if (isWindowSpecPart(p0)) return target.roll(resolveWindowSpec(p0.value, scope));
       if (isPlainOptions(p0)) return target.roll(resolveOptionsObject(p0.value, scope));
-      if (p0 instanceof Ex) return fail("E-TYPE", "roll() first argument must be a row count (number), duration string ('7d'), or options object, not an expression.");
+      if (p0 instanceof Ex) return fail("E-TYPE", "roll() first argument must be a row count (number), duration string ('7d'), WindowSpec, or options object, not an expression.");
       const v0 = valueOf(p0);
       if (typeof v0 === "number") return target.roll({ rows: v0 });
       if (typeof v0 === "string") return target.roll({ window: v0 });
       return fail("E-TYPE", `roll() first argument must be a row count (number) or duration string ('7d'), got ${typeof v0}.`);
     }
+    const namedOpts: Record<string, unknown> = {};
+    if (named.has("by")) namedOpts["by"] = evalKeyList(named.get("by")!, "Partition key of .roll");
+    if (named.has("orderBy")) namedOpts["orderBy"] = evalOrderList(named.get("orderBy")!, "Order key of .roll");
+    if (named.has("on")) {
+      const p = evalScalarNamed(named.get("on")!, "on", ".roll()");
+      namedOpts["on"] = p instanceof Ex ? p : valueOf(p);
+    }
+    for (const scalarKey of ["window", "closed", "rows", "preceding", "following", "minPeriods", "support"] as const) {
+      if (named.has(scalarKey)) {
+        const p = evalScalarNamed(named.get(scalarKey)!, scalarKey, ".roll()");
+        if (p instanceof Ex) fail("E-TYPE", `.roll() ${scalarKey} must be a literal value, not an expression.`);
+        namedOpts[scalarKey] = valueOf(p);
+      }
+    }
+    const mergeWindowSpecOpts = (w: WindowSpecImpl, extra: Record<string, unknown>): Record<string, unknown> => {
+      const base: Record<string, unknown> = { ...resolveWindowSpec(w, scope) };
+      for (const [k, v] of Object.entries(extra)) {
+        if (k in base) fail("E-TYPE", `.roll() received ${JSON.stringify(k)} in both the interpolated WindowSpec and named/positional arguments.`);
+        base[k] = v;
+      }
+      return base;
+    };
     const opts: Record<string, unknown> = {};
     if (pos.length > 0) {
       const p0 = build(pos[0]!);
+      if (isWindowSpecPart(p0)) {
+        if (pos.length > 1) fail("E-TYPE", ".roll() cannot mix an interpolated WindowSpec with extra positional arguments.");
+        return target.roll(mergeWindowSpecOpts(p0.value, namedOpts));
+      }
       if (p0 instanceof Ex) return fail("E-TYPE", "roll() first argument must be a row count (number) or duration string ('7d'), not an expression.");
       const v0 = valueOf(p0);
       if (typeof v0 === "number") {
         if (named.has("rows") || named.has("window")) fail("E-TYPE", ".roll() received both positional row count and named rows/window.");
-        opts["rows"] = v0;
-        if (pos.length > 1) {
+        if (pos.length === 2) {
+          const p1 = build(pos[1]!);
+          if (isWindowSpecPart(p1)) {
+            if (isRollingSpec(p1.value)) fail("E-TYPE", ".roll() cannot combine a positional row count with a rolling WindowSpec.");
+            return target.roll(mergeWindowSpecOpts(p1.value, { rows: v0, ...namedOpts }));
+          }
+          if (named.has("orderBy")) fail("E-TYPE", ".roll() received both positional order keys and named orderBy.");
+          opts["orderBy"] = [orderArg(p1, "Order key 1 of .roll", scope)];
+        } else if (pos.length > 2) {
           if (named.has("orderBy")) fail("E-TYPE", ".roll() received both positional order keys and named orderBy.");
           opts["orderBy"] = pos.slice(1).map((n, i) => orderArg(build(n), `Order key ${i + 1} of .roll`, scope));
         }
+        opts["rows"] = v0;
       } else if (typeof v0 === "string") {
         if (named.has("window") || named.has("rows")) fail("E-TYPE", ".roll() received both positional window duration and named window/rows.");
-        opts["window"] = v0;
         if (pos.length > 2) fail("E-TYPE", "Time-based .roll(window, on) accepts at most one positional time column after the window duration.");
         if (pos.length === 2) {
+          const p1 = build(pos[1]!);
+          if (isWindowSpecPart(p1)) {
+            if (isRollingSpec(p1.value)) fail("E-TYPE", ".roll() cannot combine a positional window duration with a rolling WindowSpec.");
+            return target.roll(mergeWindowSpecOpts(p1.value, { window: v0, ...namedOpts }));
+          }
           if (named.has("on")) fail("E-TYPE", ".roll() received both positional time column and named on.");
-          opts["on"] = alone(build(pos[1]!), "The time column of .roll");
+          opts["on"] = alone(p1, "The time column of .roll");
         }
+        opts["window"] = v0;
       } else {
         return fail("E-TYPE", `roll() first argument must be a row count (number) or duration string ('7d'), got ${typeof v0}.`);
       }
     }
-    if (named.has("by")) opts["by"] = evalKeyList(named.get("by")!, "Partition key of .roll");
-    if (named.has("orderBy")) opts["orderBy"] = evalOrderList(named.get("orderBy")!, "Order key of .roll");
-    if (named.has("on")) {
-      const p = evalScalarNamed(named.get("on")!, "on", ".roll()");
-      opts["on"] = p instanceof Ex ? p : valueOf(p);
-    }
-    for (const scalarKey of ["window", "closed", "rows", "minPeriods", "support"] as const) {
-      if (named.has(scalarKey)) {
-        const p = evalScalarNamed(named.get(scalarKey)!, scalarKey, ".roll()");
-        if (p instanceof Ex) fail("E-TYPE", `.roll() ${scalarKey} must be a literal value, not an expression.`);
-        opts[scalarKey] = valueOf(p);
-      }
-    }
-    return target.roll(opts);
+    return target.roll({ ...opts, ...namedOpts });
   };
 
   // The tree is no deeper than parseFormula allows, so building it by recursion is bounded (L13).
@@ -938,17 +1036,39 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
         return fail("E-TYPE", `Unexpected ${node.kind} outside function arguments.`);
       case "call": {
         if (REDUCTION_SET.has(node.name)) return buildReduction(node.name, node.args);
-        if (node.name === "shift" || node.name === "diff" || node.name === "pctChange") {
-          const { pos, named } = splitArgs(node.args, `${node.name}()`, ["by", "orderBy"]);
+        if (node.name === "shift" || node.name === "lag" || node.name === "lead" || node.name === "diff" || node.name === "pctChange") {
+          const allowDefault = node.name === "shift" || node.name === "lag" || node.name === "lead";
+          const { pos, named } = splitArgs(node.args, `${node.name}()`, allowDefault ? ["by", "orderBy", "default"] : ["by", "orderBy"]);
           if (pos.length < 1) return fail("E-TYPE", `${node.name}() requires an expression argument: ${node.name}(x[, n][, by: ..., orderBy: ...]).`);
-          const target = alone(build(pos[0]!), `The first argument of ${node.name}`) as unknown as Methods;
+          const targetEx = alone(build(pos[0]!), `The first argument of ${node.name}`);
+          const target = targetEx as unknown as Methods;
+          const evalDefault = (): unknown => {
+            const dPart = evalScalarNamed(named.get("default")!, "default", `${node.name}()`);
+            return dPart instanceof Ex ? dPart : isNullPart(dPart) ? null : valueOf(dPart, targetEx);
+          };
+          const unpackSpecArg = (spec: WindowSpecImpl): unknown => {
+            const resolved = resolveWindowSpec(spec, scope);
+            if (named.size === 0) return resolved;
+            if (allowDefault && named.size === 1 && named.has("default")) {
+              if (isRollingSpec(resolved) || resolved.on !== undefined || resolved.closed !== undefined || resolved.minPeriods !== undefined) {
+                fail("E-TYPE", `${node.name}() cannot use a rolling window spec ({ rows } / { window } / { preceding } / { following } / { minPeriods }); pass a partition/order window without rolling bounds.`);
+              }
+              return { ...resolved, default: evalDefault() };
+            }
+            return fail("E-TYPE", `${node.name}() cannot mix an interpolated WindowSpec with named arguments.`);
+          };
           let n: unknown = 1;
-          let opts: { by?: unknown; orderBy?: unknown } | undefined;
+          let opts: unknown;
+          let fromSpecOrObj = false;
           if (pos.length === 2) {
             const p1 = build(pos[1]!);
-            if (isPlainOptions(p1)) {
+            if (isWindowSpecPart(p1)) {
+              opts = unpackSpecArg(p1.value);
+              fromSpecOrObj = true;
+            } else if (isPlainOptions(p1)) {
               if (named.size > 0) fail("E-TYPE", `${node.name}() cannot mix an interpolated options object with named arguments.`);
               opts = resolveOptionsObject(p1.value, scope);
+              fromSpecOrObj = true;
             } else {
               if (p1 instanceof Ex) fail("E-TYPE", `${node.name}() offset must be an integer, not an expression.`);
               n = valueOf(p1);
@@ -958,18 +1078,25 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
             if (p1 instanceof Ex) fail("E-TYPE", `${node.name}() offset must be an integer, not an expression.`);
             n = valueOf(p1);
             const p2 = build(pos[2]!);
-            if (!isPlainOptions(p2)) {
-              fail("E-TYPE", `${node.name}() expects named options (by:, orderBy:) or an interpolated options object after the offset: ${node.name}(x, 1, by: sym, orderBy: ts).`);
+            if (isWindowSpecPart(p2)) {
+              opts = unpackSpecArg(p2.value);
+              fromSpecOrObj = true;
+            } else if (isPlainOptions(p2)) {
+              if (named.size > 0) fail("E-TYPE", `${node.name}() cannot mix an interpolated options object with named arguments.`);
+              opts = resolveOptionsObject(p2.value, scope);
+              fromSpecOrObj = true;
+            } else {
+              fail("E-TYPE", `${node.name}() expects named options (by:, orderBy:), an interpolated WindowSpec, or an options object after the offset: ${node.name}(x, 1, by: sym, orderBy: ts).`);
             }
-            if (named.size > 0) fail("E-TYPE", `${node.name}() cannot mix an interpolated options object with named arguments.`);
-            opts = resolveOptionsObject(p2.value, scope);
           } else if (pos.length > 3) {
             return fail("E-TYPE", `${node.name}() takes at most (expr[, n][, options]) plus named by:/orderBy: arguments.`);
           }
-          if (named.size > 0) {
-            opts = {};
-            if (named.has("by")) opts.by = evalKeyList(named.get("by")!, `Partition key of ${node.name}`);
-            if (named.has("orderBy")) opts.orderBy = evalOrderList(named.get("orderBy")!, `Order key of ${node.name}`);
+          if (!fromSpecOrObj && named.size > 0) {
+            const builtOpts: { by?: unknown; orderBy?: unknown; default?: unknown } = {};
+            if (named.has("by")) builtOpts.by = evalKeyList(named.get("by")!, `Partition key of ${node.name}`);
+            if (named.has("orderBy")) builtOpts.orderBy = evalOrderList(named.get("orderBy")!, `Order key of ${node.name}`);
+            if (named.has("default")) builtOpts.default = evalDefault();
+            opts = builtOpts;
           }
           return opts === undefined ? target[node.name]!(n) : target[node.name]!(n, opts);
         }

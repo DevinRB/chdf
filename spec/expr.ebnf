@@ -48,7 +48,7 @@ other-fn       = builtin | "map.at" | "map.keys" | "dt.endOfMonth" | "dt.endOfWe
                | "abs" | "floordiv" | "divOrNull" | "divOrZero"
                | "isNaN" | "nanToNull" | "isFinite" | "isInfinite" | "finiteOrNull"
                | "cast" | "concat" | "concatWs" | "mapValues"
-               | "shift" | "diff" | "pctChange" | "asc" | "desc"
+               | "shift" | "lag" | "lead" | "diff" | "pctChange" | "asc" | "desc"
                | "fn.", name ;
 builtin        = "str.len" | "str.lower" | "str.upper" | "str.slice" | "str.contains" | "str.icontains" | "str.startsWith"
                | "str.endsWith" | "str.like" | "str.ilike" | "str.concat" | "str.concatWs" | "str.replace" | "str.replaceOne"
