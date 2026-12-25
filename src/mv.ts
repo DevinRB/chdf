@@ -7,6 +7,7 @@ import type {
   BoundParam,
   Catalog,
   ColumnInfo,
+  FixedDuration,
   MvSynthesisOptions,
   MvSynthesisResult,
   TableInfo,
@@ -16,6 +17,7 @@ import { ident, typeText } from "./classify.ts";
 import { civilDate, instantWire, parseDtype } from "./dtype.ts";
 import { fail } from "./errors.ts";
 import {
+  WINDOW_FUNNEL_MODES,
   arithmeticType,
   bucketRt,
   magnitude,
@@ -26,7 +28,7 @@ import { Fr, frameFromNode, isFrame } from "./frame.ts";
 import type { Bucket, Named, PlanNode } from "./plan.ts";
 import { quote, sourceKey, type Col, type Compiled } from "./sql.ts";
 import { takes } from "./takes.ts";
-import { FLOAT, UINT64, nullable, t, type RType } from "./types.ts";
+import { FLOAT, UINT64, arrayOf, nullable, t, tzName, type RType } from "./types.ts";
 
 const escapeSqlString = (s: string): string =>
   s.replace(/[\\\t\n\r\0\b\f']/g, (c) => ({ "\\": "\\\\", "\t": "\\t", "\n": "\\n", "\r": "\\r", "\0": "\\0", "\b": "\\b", "\f": "\\f", "'": "\\'" })[c]!);
@@ -104,8 +106,59 @@ const exactMeanSql = (sql: string, rt: RType): { readonly sql: string; readonly 
   return { sql: `to${prefix}${wBits}(${sql})`, rt: nullable(widened, rt.nullable) };
 };
 
-const PARTITION_FN_RE = /^(toYYYYMM|toYYYYMMDD|toYear|toMonth|toDate|toStartOfMonth|toStartOfYear|toStartOfDay|toStartOfHour|toStartOfWeek)\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)$/;
-const QUANTILE_P_RE = /^(?:0(?:\.\d+)?|1(?:\.0+)?)$/;
+const TZ_PARTITION_FNS = new Set([
+  "toYYYYMM",
+  "toYYYYMMDD",
+  "toYear",
+  "toMonth",
+  "toDate",
+  "toStartOfMonth",
+  "toStartOfYear",
+  "toStartOfDay",
+  "toStartOfHour",
+]);
+const QUANTILE_P_RE = /^(?:0(?:\.\d+)?|1(?:\.0+)?|[1-9](?:\.\d+)?e-\d+)$/i;
+
+/** Split top-level comma-separated partition arguments while verifying balanced parens, single quotes, and backticks (L8). */
+function splitPartitionArgs(inside: string): string[] | undefined {
+  const parts: string[] = [];
+  let depth = 0;
+  let inSingle = false;
+  let inBacktick = false;
+  let from = 0;
+  for (let i = 0; i < inside.length; i++) {
+    const ch = inside[i]!;
+    if (inSingle) {
+      if (ch === "\\") return undefined;
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === "`") {
+        if (inside[i + 1] === "`") i++;
+        else inBacktick = false;
+      }
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === "`") inBacktick = true;
+    else if (ch === "(") depth++;
+    else if (ch === ")") {
+      depth--;
+      if (depth < 0) return undefined;
+    } else if (ch === "," && depth === 0) {
+      const seg = inside.slice(from, i).trim();
+      if (!seg) return undefined;
+      parts.push(seg);
+      from = i + 1;
+    }
+  }
+  if (depth !== 0 || inSingle || inBacktick) return undefined;
+  const tail = inside.slice(from).trim();
+  if (!tail) return undefined;
+  parts.push(tail);
+  return parts;
+}
 
 const UNSUPPORTED_PLAN_KINDS = new Set([
   "join",
@@ -130,6 +183,14 @@ const SUPPORTED_KERNELS = new Set([
   "nunique",
   "wavg",
   "quantile",
+  "quantiles",
+  "topK",
+  "groupArray",
+  "groupUniqArray",
+  "stringAgg",
+  "any",
+  "anyLast",
+  "windowFunnel",
   "var",
   "std",
   "cov",
@@ -139,6 +200,8 @@ const SUPPORTED_KERNELS = new Set([
   "first",
   "last",
 ]);
+
+const DISTINCT_MV_KERNELS = new Set(["count", "min", "max", "groupArray", "stringAgg"]);
 
 /** Walk an arbitrary plan/expression AST iteratively (L13) and reject forbidden nodes in MV definitions. */
 function validateNoForbiddenExprs(root: PlanNode): void {
@@ -188,7 +251,7 @@ function validateNoForbiddenExprs(root: PlanNode): void {
           `synthesizeMv() does not support reduction ${aggExpr.kernel}() in an AggregatingMergeTree materialized view.`,
         );
       }
-      if (aggExpr.distinct && aggExpr.kernel !== "count" && aggExpr.kernel !== "min" && aggExpr.kernel !== "max") {
+      if (aggExpr.distinct && !DISTINCT_MV_KERNELS.has(aggExpr.kernel)) {
         fail(
           "E-CAPABILITY",
           `synthesizeMv() does not support ${aggExpr.kernel}({ distinct: true }) in a materialized view.`,
@@ -422,7 +485,7 @@ export const synthesizeMv: (frame: AnyFrame, options?: MvSynthesisOptions) => Mv
     const aggInputByName = new Map<string, Col>(aggInputCols.map((c) => [c.name, c]));
 
     const typeOf = (node: Node): RType => {
-      const rt = bound.seen.types.get(node);
+      const rt = bound.seen.types.get(node) ?? (node.kind === "col" ? aggInputByName.get(node.name)?.rt : undefined);
       if (!rt || rt.kind === "any" || !rt.text) {
         fail("E-TYPE", "synthesizeMv() requires concrete column and expression types (unknown type encountered).");
       }
@@ -516,25 +579,127 @@ export const synthesizeMv: (frame: AnyFrame, options?: MvSynthesisOptions) => Mv
     const hasNullableOrderKey = orderByCols.some((name) => keyInfos.find((k) => k.name === name)?.rt.nullable === true);
 
     let partitionBySql: string | undefined;
-    let partitionColName: string | undefined;
+    const partitionColNames = new Set<string>();
     if (options?.partitionBy !== undefined) {
-      if (typeof options.partitionBy !== "string" || !options.partitionBy.trim()) {
-        fail("E-TYPE", "synthesizeMv() partitionBy must be a non-empty string referencing a group key.");
-      }
-      const rawPart = options.partitionBy.trim();
-      if (keyNamesSet.has(rawPart)) {
-        partitionBySql = quote(rawPart);
-        partitionColName = rawPart;
-      } else {
-        const m = PARTITION_FN_RE.exec(rawPart);
-        if (!m || !keyNamesSet.has(m[2]!)) {
+      const availKeys = keyInfos.map((x) => x.name).join(", ") || "none";
+      const parseKeyRef = (raw: string): string | undefined => {
+        const s = raw.trim();
+        if (keyNamesSet.has(s)) return s;
+        if (s.length >= 2 && s.startsWith("`") && s.endsWith("`")) {
+          const inner = s.slice(1, -1);
+          // Reject unescaped backticks inside backtick-quoted identifier.
+          let unescaped = "";
+          for (let i = 0; i < inner.length; i++) {
+            const ch = inner[i]!;
+            if (ch === "`") {
+              if (inner[i + 1] !== "`") return undefined;
+              unescaped += "`";
+              i++;
+            } else {
+              unescaped += ch;
+            }
+          }
+          if (keyNamesSet.has(unescaped)) return unescaped;
+        }
+        return undefined;
+      };
+      const parseTzArg = (raw: string, context: string): string => {
+        const s = raw.trim();
+        const m = /^'([^'\\]+)'$/.exec(s);
+        if (!m) {
+          fail("E-TYPE", `synthesizeMv() partitionBy ${JSON.stringify(context)} timezone argument must be a single-quoted IANA time-zone name.`);
+        }
+        return tzName(m[1]!);
+      };
+      const parsePartitionItem = (raw: string): { readonly sql: string; readonly col: string } => {
+        const s = raw.trim();
+        if (!s) {
+          fail("E-TYPE", "synthesizeMv() partitionBy element must be a non-empty group key or time-partitioning expression.");
+        }
+        const directCol = parseKeyRef(s);
+        if (directCol !== undefined) {
+          return { sql: quote(directCol), col: directCol };
+        }
+        const fnMatch = /^([A-Za-z_][A-Za-z0-9_]*)\((.*)\)$/.exec(s);
+        const fn = fnMatch?.[1];
+        const args = fnMatch ? splitPartitionArgs(fnMatch[2]!) : undefined;
+        if (!fn || !args) {
           fail(
             "E-TYPE",
-            `synthesizeMv() partitionBy ${JSON.stringify(rawPart)} must be a group key name or a valid time-partitioning function over a group key (available keys: ${keyInfos.map((x) => x.name).join(", ") || "none"}).`,
+            `synthesizeMv() partitionBy ${JSON.stringify(s)} must be a group key name or a valid time-partitioning function over a group key (available keys: ${availKeys}).`,
           );
         }
-        partitionBySql = `${m[1]!}(${quote(m[2]!)})`;
-        partitionColName = m[2]!;
+        if (fn === "toStartOfWeek") {
+          const col = parseKeyRef(args[0]!);
+          if (!col) {
+            fail("E-TYPE", `synthesizeMv() partitionBy ${JSON.stringify(s)} references unknown group key ${JSON.stringify(args[0]!)} (available keys: ${availKeys}).`);
+          }
+          if (args.length === 1) return { sql: `toStartOfWeek(${quote(col)})`, col };
+          if (args.length === 2 || args.length === 3) {
+            if (!/^[0-9]$/.test(args[1]!)) {
+              fail(
+                "E-TYPE",
+                `synthesizeMv() partitionBy ${JSON.stringify(s)} has invalid week mode ${JSON.stringify(args[1]!)}: expected integer 0-9.`,
+                { suggestion: `Write toStartOfWeek(${col}, 1, 'UTC') to supply both a week mode (0-9) and a timezone.` },
+              );
+            }
+            const mode = args[1]!;
+            if (args.length === 2) return { sql: `toStartOfWeek(${quote(col)}, ${mode})`, col };
+            const tz = parseTzArg(args[2]!, s);
+            return { sql: `toStartOfWeek(${quote(col)}, ${mode}, '${tz}')`, col };
+          }
+          fail("E-TYPE", `synthesizeMv() partitionBy ${JSON.stringify(s)} takes 1 to 3 arguments: toStartOfWeek(col[, mode[, 'tz']]).`);
+        }
+        if (TZ_PARTITION_FNS.has(fn) && (args.length === 1 || args.length === 2)) {
+          const col = parseKeyRef(args[0]!);
+          if (!col) {
+            fail("E-TYPE", `synthesizeMv() partitionBy ${JSON.stringify(s)} references unknown group key ${JSON.stringify(args[0]!)} (available keys: ${availKeys}).`);
+          }
+          if (args.length === 1) return { sql: `${fn}(${quote(col)})`, col };
+          const tz = parseTzArg(args[1]!, s);
+          return { sql: `${fn}(${quote(col)}, '${tz}')`, col };
+        }
+        return fail(
+          "E-TYPE",
+          `synthesizeMv() partitionBy ${JSON.stringify(s)} must be a group key name or a valid time-partitioning function over a group key (available keys: ${availKeys}).`,
+        );
+      };
+
+      const rawPartOpt = options.partitionBy;
+      if (Array.isArray(rawPartOpt)) {
+        if (rawPartOpt.length === 0 || !rawPartOpt.every((el) => typeof el === "string" && el.trim().length > 0)) {
+          fail("E-TYPE", "synthesizeMv() partitionBy array must contain one or more non-empty partition expression strings.");
+        }
+        const parsed = rawPartOpt.map((el) => parsePartitionItem(el));
+        for (const p of parsed) partitionColNames.add(p.col);
+        partitionBySql = parsed.length === 1 ? parsed[0]!.sql : `tuple(${parsed.map((p) => p.sql).join(", ")})`;
+      } else if (typeof rawPartOpt === "string") {
+        const s = rawPartOpt.trim();
+        if (!s) {
+          fail("E-TYPE", "synthesizeMv() partitionBy must be a non-empty string or string array referencing group keys.");
+        }
+        const directCol = parseKeyRef(s);
+        if (directCol !== undefined) {
+          partitionBySql = quote(directCol);
+          partitionColNames.add(directCol);
+        } else {
+          const tupleMatch = /^(?:tuple\s*)?\((.*)\)$/.exec(s);
+          if (tupleMatch) {
+            const parts = splitPartitionArgs(tupleMatch[1]!);
+            if (!parts || parts.length === 0) {
+              fail("E-TYPE", `synthesizeMv() partitionBy ${JSON.stringify(s)} is not a valid tuple partition expression.`);
+            }
+            const parsed = parts.map((el) => parsePartitionItem(el));
+            for (const p of parsed) partitionColNames.add(p.col);
+            partitionBySql = parsed.length === 1 ? parsed[0]!.sql : `tuple(${parsed.map((p) => p.sql).join(", ")})`;
+          } else {
+            const parsed = parsePartitionItem(s);
+            partitionBySql = parsed.sql;
+            partitionColNames.add(parsed.col);
+          }
+        }
+      } else {
+        fail("E-TYPE", "synthesizeMv() partitionBy must be a non-empty string or string array referencing group keys.");
       }
     }
 
@@ -575,7 +740,7 @@ export const synthesizeMv: (frame: AnyFrame, options?: MvSynthesisOptions) => Mv
           `synthesizeMv() does not support reduction ${leaf.kernel}() in an AggregatingMergeTree materialized view.`,
         );
       }
-      if (leaf.distinct && leaf.kernel !== "count" && leaf.kernel !== "min" && leaf.kernel !== "max") {
+      if (leaf.distinct && !DISTINCT_MV_KERNELS.has(leaf.kernel)) {
         fail(
           "E-CAPABILITY",
           `synthesizeMv() does not support ${leaf.kernel}({ distinct: true }) in a materialized view.`,
@@ -926,6 +1091,228 @@ export const synthesizeMv: (frame: AnyFrame, options?: MvSynthesisOptions) => Mv
             },
             `${qfn}Merge(${p})(\`_mv_t\`.${quote(colName)})`,
             outRt,
+          );
+        }
+
+        case "quantiles": {
+          const ps = leaf.options.ps ?? ["0.5"];
+          if (ps.length === 0 || !ps.every((p) => QUANTILE_P_RE.test(p) && Number(p) >= 0 && Number(p) <= 1)) {
+            fail("E-TYPE", `Invalid quantiles levels: ${JSON.stringify(ps)}.`);
+          }
+          const pArgs = ps.join(", ");
+          const qfn = leaf.options.approx ? "quantiles" : "quantilesExactInclusive";
+          const wideInt = eff0.kind === "int" && (eff0.bits ?? 0) >= 128;
+          const isDec = eff0.kind === "decimal";
+          const qArg = wideInt || isDec ? `toFloat64(${arg0})` : arg0;
+          const qRt = wideInt || isDec ? nullable(FLOAT, eff0.nullable) : eff0;
+          const outRt = arrayOf(FLOAT);
+          const qCol = allocStateCol(`${namePrefix}_state`);
+          const cntCol = allocStateCol(`${namePrefix}_count_state`);
+          const baseName = preferredDirectCol ?? allocBaseCol(`_mv_m_${namePrefix}`);
+          usedBaseNames.add(baseName);
+          return {
+            slots: [
+              {
+                colName: qCol,
+                stateType: `AggregateFunction(${qfn}(${pArgs}), ${rtSqlType(qRt)})`,
+                outputType: "Array(Float64)",
+                stateSql: `${qfn}State(${pArgs})(${qArg})`,
+              },
+              {
+                colName: cntCol,
+                stateType: `AggregateFunction(count, ${eff0Type})`,
+                outputType: "UInt64",
+                stateSql: `countState(${arg0})`,
+              },
+            ],
+            baseCols: [
+              {
+                name: baseName,
+                mergeSql: `if(countMerge(\`_mv_t\`.${quote(cntCol)}) = 0, CAST([] AS Array(Float64)), ${qfn}Merge(${pArgs})(\`_mv_t\`.${quote(qCol)}))`,
+                rt: outRt,
+              },
+            ],
+            postNode: Object.freeze({ kind: "col", name: baseName }),
+            outRt,
+          };
+        }
+
+        case "topK": {
+          const k = leaf.options.n ?? 1;
+          if (!Number.isSafeInteger(k) || k < 1) fail("E-TYPE", `Invalid topK() parameter k: ${String(k)}.`);
+          const lf = leaf.options.loadFactor;
+          if (lf !== undefined && (!Number.isSafeInteger(lf) || lf < 1)) {
+            fail("E-TYPE", `Invalid topK() parameter loadFactor: ${String(lf)}.`);
+          }
+          const valRawSql = `\`_mv_s\`.${quote(argAliases[0]!)}`;
+          const valSql = rt0.kind === "bool" ? `CAST(${valRawSql} AS ${rtSqlType(rt0)})` : valRawSql;
+          const keyedSql = identitySql(valSql, rt0);
+          const valType = rtSqlType(rt0);
+          const tkParams = lf !== undefined ? `${k}, ${lf}` : `${k}`;
+          const chFn = `topK${condU8 ? "If" : ""}`;
+          const outRt = arrayOf(nullable(rt0, false));
+          const colName = allocStateCol(`${namePrefix}_state`);
+          return singleResult(
+            {
+              colName,
+              stateType: condU8
+                ? `AggregateFunction(${chFn}(${tkParams}), ${valType}, UInt8)`
+                : `AggregateFunction(${chFn}(${tkParams}), ${valType})`,
+              outputType: rtSqlType(outRt),
+              stateSql: condU8
+                ? `${chFn}State(${tkParams})(${keyedSql}, ${condU8})`
+                : `${chFn}State(${tkParams})(${keyedSql})`,
+            },
+            `${chFn}Merge(${tkParams})(\`_mv_t\`.${quote(colName)})`,
+            outRt,
+          );
+        }
+
+        case "groupArray":
+        case "groupUniqArray": {
+          const uniq = leaf.kernel === "groupUniqArray" || leaf.distinct;
+          const valRawSql = `\`_mv_s\`.${quote(argAliases[0]!)}`;
+          const valSql = rt0.kind === "bool" ? `CAST(${valRawSql} AS ${rtSqlType(rt0)})` : valRawSql;
+          const argSql = uniq ? identitySql(valSql, rt0) : valSql;
+          const valType = rtSqlType(rt0);
+          const chFn = `${uniq ? "groupUniqArray" : "groupArray"}${condU8 ? "If" : ""}`;
+          const outRt = arrayOf(nullable(rt0, false));
+          const colName = allocStateCol(`${namePrefix}_state`);
+          return singleResult(
+            {
+              colName,
+              stateType: condU8
+                ? `AggregateFunction(${chFn}, ${valType}, UInt8)`
+                : `AggregateFunction(${chFn}, ${valType})`,
+              outputType: rtSqlType(outRt),
+              stateSql: condU8
+                ? `${chFn}State(${argSql}, ${condU8})`
+                : `${chFn}State(${argSql})`,
+            },
+            `${chFn}Merge(\`_mv_t\`.${quote(colName)})`,
+            outRt,
+          );
+        }
+
+        case "stringAgg": {
+          const sep = leaf.options.sep ?? "";
+          if (typeof sep !== "string") fail("E-TYPE", "stringAgg() separator must be a string.");
+          const valRawSql = `\`_mv_s\`.${quote(argAliases[0]!)}`;
+          const argSql = leaf.distinct ? identitySql(valRawSql, rt0) : valRawSql;
+          const valType = rtSqlType(rt0);
+          const chFn = `${leaf.distinct ? "groupUniqArray" : "groupArray"}${condU8 ? "If" : ""}`;
+          const outRt = nullable(t.String.rt, true);
+          const colName = allocStateCol(`${namePrefix}_state`);
+          const mergeCall = `${chFn}Merge(\`_mv_t\`.${quote(colName)})`;
+          const sepLit = bakedLiteralSql("String", sep);
+          return singleResult(
+            {
+              colName,
+              stateType: condU8
+                ? `AggregateFunction(${chFn}, ${valType}, UInt8)`
+                : `AggregateFunction(${chFn}, ${valType})`,
+              outputType: "Nullable(String)",
+              stateSql: condU8
+                ? `${chFn}State(${argSql}, ${condU8})`
+                : `${chFn}State(${argSql})`,
+            },
+            `if(empty(${mergeCall}), CAST(NULL AS Nullable(String)), arrayStringConcat(${mergeCall}, ${sepLit}))`,
+            outRt,
+          );
+        }
+
+        case "any":
+        case "anyLast": {
+          const valRawSql = `\`_mv_s\`.${quote(argAliases[0]!)}`;
+          const valSql = rt0.kind === "bool" ? `CAST(${valRawSql} AS ${rtSqlType(rt0)})` : valRawSql;
+          const valType = rtSqlType(rt0);
+          const outRt = rt0.kind === "array" || rt0.kind === "map" ? rt0 : nullable(rt0, true);
+          const fn = `${leaf.kernel}OrNull${condU8 ? "If" : ""}`;
+          const colName = allocStateCol(`${namePrefix}_state`);
+          return singleResult(
+            {
+              colName,
+              stateType: condU8
+                ? `AggregateFunction(${fn}, ${valType}, UInt8)`
+                : `AggregateFunction(${fn}, ${valType})`,
+              outputType: rtSqlType(outRt),
+              stateSql: condU8
+                ? `${fn}State(${valSql}, ${condU8})`
+                : `${fn}State(${valSql})`,
+            },
+            `${fn}Merge(\`_mv_t\`.${quote(colName)})`,
+            outRt,
+          );
+        }
+
+        case "windowFunnel": {
+          const tsRt = rawArgRts[0]!;
+          const winOpt = leaf.options.window;
+          if (winOpt === undefined) fail("E-TYPE", "windowFunnel() is missing its window parameter.");
+          const tsRawSql = `\`_mv_s\`.${quote(argAliases[0]!)}`;
+          const tsNonNullSql = tsRt.nullable ? `assumeNotNull(${tsRawSql})` : tsRawSql;
+          let tsExpr: string;
+          let tsStateType: string;
+          let wTicks: bigint;
+          if (tsRt.kind === "time") {
+            const wNs = BigInt((winOpt as FixedDuration).ns);
+            if (tsRt.text.startsWith("DateTime64")) {
+              const tickNs = 10n ** BigInt(9 - (tsRt.precision ?? 0));
+              wTicks = wNs / tickNs;
+              tsExpr = `bitXor(reinterpretAsUInt64(reinterpretAsInt64(${tsNonNullSql})), toUInt64(9223372036854775808))`;
+              tsStateType = "UInt64";
+            } else {
+              wTicks = wNs / 1_000_000_000n;
+              tsExpr = tsNonNullSql;
+              tsStateType = typeText(nullable(tsRt, false).text);
+            }
+          } else if (tsRt.kind === "date") {
+            wTicks = BigInt((winOpt as FixedDuration).ns) / 86_400_000_000_000n;
+            tsExpr = tsRt.text === "Date32"
+              ? `bitXor(reinterpretAsUInt64(toInt64(toInt32(${tsNonNullSql}))), toUInt64(9223372036854775808))`
+              : `toUInt64(toUInt16(${tsNonNullSql}))`;
+            tsStateType = "UInt64";
+          } else if (tsRt.kind === "int") {
+            if ((tsRt.bits ?? 64) > 64) {
+              fail("E-CAPABILITY", `synthesizeMv() does not support windowFunnel() on ${tsRt.text} timestamps (ClickHouse supports up to 64-bit integers).`);
+            }
+            wTicks = BigInt(winOpt as number);
+            if (tsRt.signed === false) {
+              tsExpr = tsNonNullSql;
+              tsStateType = typeText(nullable(tsRt, false).text);
+            } else {
+              tsExpr = `bitXor(reinterpretAsUInt64(toInt64(${tsNonNullSql})), toUInt64(9223372036854775808))`;
+              tsStateType = "UInt64";
+            }
+          } else {
+            return fail("E-CAPABILITY", `synthesizeMv() does not support windowFunnel() on ${tsRt.text || tsRt.kind} timestamps.`);
+          }
+          if (wTicks < 0n) fail("E-TYPE", `Invalid windowFunnel() window duration: ${wTicks.toString()}.`);
+          const mode = leaf.options.mode;
+          if (mode !== undefined && !(WINDOW_FUNNEL_MODES as readonly string[]).includes(mode)) {
+            fail("E-TYPE", `Invalid windowFunnel() mode: ${JSON.stringify(mode)}.`);
+          }
+          const condArgs: string[] = [];
+          for (let i = 1; i < argAliases.length; i++) {
+            const cRaw = `\`_mv_s\`.${quote(argAliases[i]!)}`;
+            condArgs.push(rawArgRts[i]!.nullable ? `toUInt8(ifNull(${cRaw}, 0))` : `toUInt8(${cRaw})`);
+          }
+          const tsGuard = tsRt.nullable ? `isNotNull(${tsRawSql})` : undefined;
+          const wfCond = condU8 && tsGuard ? `toUInt8((${condU8}) AND ${tsGuard})` : (condU8 ?? tsGuard);
+          const wfParams = mode !== undefined ? `${wTicks.toString()}, '${mode}'` : wTicks.toString();
+          const chFn = wfCond ? "windowFunnelIf" : "windowFunnel";
+          const stateTypes = [tsStateType, ...condArgs.map(() => "UInt8"), ...(wfCond ? ["UInt8"] : [])];
+          const stateExprs = [tsExpr, ...condArgs, ...(wfCond ? [wfCond] : [])];
+          const colName = allocStateCol(`${namePrefix}_state`);
+          return singleResult(
+            {
+              colName,
+              stateType: `AggregateFunction(${chFn}(${wfParams}), ${stateTypes.join(", ")})`,
+              outputType: "UInt8",
+              stateSql: `${chFn}State(${wfParams})(${stateExprs.join(", ")})`,
+            },
+            `ifNull(${chFn}Merge(${wfParams})(\`_mv_t\`.${quote(colName)}), toUInt8(0))`,
+            t.UInt8.rt,
           );
         }
 
@@ -1432,7 +1819,7 @@ export const synthesizeMv: (frame: AnyFrame, options?: MvSynthesisOptions) => Mv
         keys: Object.freeze({
           primary: orderBySet.has(col.name),
           sorting: orderBySet.has(col.name),
-          partition: partitionColName === col.name,
+          partition: partitionColNames.has(col.name),
           sampling: false,
         }),
         domain: Object.freeze({}),

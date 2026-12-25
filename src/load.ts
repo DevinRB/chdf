@@ -129,9 +129,9 @@ function specOfText(text: string): TypeSpecImpl | undefined {
     return of && call(of);
   }
   if (name === "Map") {
-    // The comma between key and value is the first one at the top level: a key is a scalar, with no comma in it.
-    const at = inside.indexOf(", ");
-    const [key, value] = at < 0 ? [] : [specOfText(inside.slice(0, at)), specOfText(inside.slice(at + 2))];
+    const parts = splitTypeArgs(inside);
+    if (parts.length !== 2) return undefined;
+    const [key, value] = [specOfText(parts[0]!), specOfText(parts[1]!)];
     return key && value && call(key, value);
   }
   if (name === "Tuple") {
@@ -240,6 +240,10 @@ const number: Leaf = (value) => (Number.isFinite(value) ? value : wrong(value, "
 export const flag = among(...FLAGS);
 const named: Tuple = { p: [name, 1] };
 export const orNull = (t: Type): Or => ({ q: null, t });
+const LIT_VAL: Or = { q: null, t: undefined as unknown as Type };
+const LIT_LIST: List = { l: LIT_VAL };
+const LIT_TOP_LIST: List = { l: LIT_VAL };
+(LIT_VAL as { t: Type }).t = { arr: LIT_LIST, obj: string };
 const some = <T extends { length: number }>(made: T, what: string): T => (made.length ? made : refuse(`${what} must not be empty`));
 
 /**
@@ -454,7 +458,7 @@ export const TABLES: readonly Record<string, Shape>[] = [
     param: shape({ name: (value) => checkParamName(string(value)) }, { type: string, many: among(true), optional: among(true) }, (made: { type?: string }) => {
       if (made.type !== undefined) nodeType.set(made as never, typeOf(made.type));
     }),
-    lit: shape({ type: string, value: orNull({ arr: { l: orNull(string) }, obj: string }) }, undefined, (made: { type: string; value: string | null | readonly (string | null)[] }) => {
+    lit: shape({ type: string, value: orNull({ arr: LIT_TOP_LIST, obj: string }) }, undefined, (made: { type: string; value: unknown }) => {
       if (made.value === null) {
         // Typed NULL literal: must carry a Nullable(<scalar>) wrapper (S8, decision 0136).
         if (!/^Nullable\(/.test(made.type)) refuse(`null literal must have Nullable(T) type, got ${made.type}`);
@@ -465,26 +469,63 @@ export const TABLES: readonly Record<string, Shape>[] = [
       }
       // A non-null literal is of a type with no wrapper: `LowCardinality` / `SimpleAggregateFunction` are storage wrappers (S23).
       if (/^(Nullable|LowCardinality|SimpleAggregateFunction)\(/.test(made.type)) refuse(`literal cannot have wrapper type ${made.type}`);
-      const rt = nullable(typeOf(made.type), false);
-      if (rt.kind === "array") {
-        if (!Array.isArray(made.value)) return refuse(`expected an array for ${made.type} literal`);
-        const item = rt.item;
-        if (!item || !item.text || item.kind === "array" || item.kind === "map" || item.kind === "json" || item.kind === "tuple" || item.kind === "opaque" || item.kind === "any") {
-          return refuse(`${made.type} cannot hold an array literal`);
+      const rootRt = nullable(typeOf(made.type), false);
+      const todo: [unknown, RType, boolean][] = [[made.value, rootRt, false]];
+      while (todo.length) {
+        const [val, rt, allowNull] = todo.pop()!;
+        if (val === null) {
+          if (!allowNull) return refuse(`null element is not allowed in ${made.type} literal`);
+          continue;
         }
-        const base = nullable(item, false);
-        for (const el of made.value) {
-          if (el === null) {
-            if (!item.nullable) return refuse(`null element is not allowed in ${made.type} literal`);
-          } else if (canonical(read(el, base), base) !== el) {
-            return refuse(`${show(el)} is not a valid canonical ${base.text} literal`);
+        if (rt.kind === "array") {
+          if (!Array.isArray(val)) return refuse(`expected an array for ${rt.text} literal`);
+          const item = rt.item;
+          if (!item || !item.text || item.kind === "json" || item.kind === "opaque" || item.kind === "any") {
+            return refuse(`${rt.text} cannot hold an array literal`);
           }
+          const base = nullable(item, false);
+          for (let i = val.length; i-- > 0; ) todo.push([val[i], base, item.nullable]);
+        } else if (rt.kind === "tuple") {
+          if (!Array.isArray(val)) return refuse(`expected an array for ${rt.text} literal`);
+          const elems = rt.elements;
+          if (!elems || elems.length === 0) return refuse(`${rt.text} cannot hold a tuple literal`);
+          if (val.length !== elems.length) return refuse(`expected ${elems.length} elements for ${rt.text} literal, got ${val.length}`);
+          for (let i = elems.length; i-- > 0; ) {
+            const elRt = elems[i]!;
+            todo.push([val[i], nullable(elRt, false), elRt.nullable]);
+          }
+        } else if (rt.kind === "map") {
+          if (!Array.isArray(val)) return refuse(`expected an array of [key, value] pairs for ${rt.text} literal`);
+          const keyRt = rt.key;
+          const valRt = rt.item;
+          if (!keyRt || !keyRt.text || keyRt.nullable || !valRt || !valRt.text) {
+            return refuse(`${rt.text} cannot hold a map literal`);
+          }
+          if (
+            keyRt.kind === "json" || keyRt.kind === "opaque" || keyRt.kind === "any" ||
+            valRt.kind === "json" || valRt.kind === "opaque" || valRt.kind === "any"
+          ) {
+            return refuse(`${rt.text} cannot hold a map literal`);
+          }
+          const seenKeys = new Set<string>();
+          const baseVal = nullable(valRt, false);
+          for (let i = val.length; i-- > 0; ) {
+            const pair = val[i];
+            if (!Array.isArray(pair) || pair.length !== 2) return refuse(`expected [key, value] pair for ${rt.text} literal`);
+            const kId = JSON.stringify(pair[0]);
+            if (seenKeys.has(kId)) return refuse(`duplicate key in ${rt.text} literal`);
+            seenKeys.add(kId);
+            todo.push([pair[1], baseVal, valRt.nullable]);
+            todo.push([pair[0], keyRt, false]);
+          }
+        } else if (SCALAR_LIT.test(rt.kind) && rt.text) {
+          if (typeof val !== "string") return refuse(`expected a string for ${rt.text} literal`);
+          if (canonical(read(val, rt), rt) !== val) return refuse(`${show(val)} is not a valid canonical ${rt.text} literal`);
+        } else {
+          return refuse(`${rt.text || made.type} cannot hold a literal`);
         }
-      } else {
-        if (typeof made.value !== "string") return refuse(`expected a string for ${made.type} literal`);
-        if (canonical(read(made.value, rt), rt) !== made.value) return refuse(`${show(made.value)} is not a valid canonical ${made.type} literal`);
       }
-      nodeType.set(made as never, rt);
+      nodeType.set(made as never, rootRt);
     }),
     unary: shape({ op: among(...UNARY), arg: 1 }),
     bin: shape({ op: among(...BINARY), lhs: 1, rhs: 1 }),
@@ -747,6 +788,7 @@ const COUNTABLE = new WeakMap<Shape, readonly (readonly [string, Type])[]>();
 /** Whether a value of `type` can contribute to `walk`'s node count or depth (a tagged node, a list, or a container of one). */
 function hasCountable(type: Type): boolean {
   if (typeof type === "function") return false;
+  if (type === LIT_VAL || type === LIT_LIST || type === LIT_TOP_LIST) return true;
   if (typeof type === "number" || "l" in type) return true;
   if ("q" in type) return hasCountable(type.t);
   if ("arr" in type) return hasCountable(type.arr) || hasCountable(type.obj);
@@ -778,6 +820,7 @@ function checkSize(json: unknown, root: Type, maxNodes: number, maxDepth: number
   let head = 0;
   let listHead = 0;
   let count = 0;
+  let litElems = 0;
   while (head < nodes.length || listHead < lists.length) {
     if (head === nodes.length) {
       nodes.length = 0;
@@ -825,6 +868,10 @@ function checkSize(json: unknown, root: Type, maxNodes: number, maxDepth: number
       if ("l" in type) {
         if (!(length <= (type.c ? maxNodes - count : maxNodes))) return refuse(`more than ${maxNodes} nodes`);
         if (type.c) count += length;
+        if (type === LIT_TOP_LIST || type === LIT_LIST) {
+          if ((litElems += length) > maxNodes) return refuse(`more than ${maxNodes} nodes`);
+          if (type === LIT_LIST && !(++depth <= maxDepth)) return refuse(`more than ${maxNodes} nodes or depth exceeds ${maxDepth}`);
+        }
         if (length > 0 && hasCountable(type.l)) lists.push(value, length, type.l, depth);
       } else {
         if (length !== type.p.length) return wrong(value, "a pair");

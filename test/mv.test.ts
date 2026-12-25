@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { build } from "esbuild";
 import { Engine } from "../dogfood/engine.ts";
 import { runCli } from "../src/cli.ts";
-import { ago, catalog, ChdfError, count, createModel, law, param, sql, subquery, t, tableRef } from "../src/index.ts";
+import { ago, catalog, ChdfError, count, createModel, law, lit, param, sql, subquery, t, tableRef, windowFunnel } from "../src/index.ts";
 import { seal, synthesizeMv } from "../src/seal.ts";
 import { verifyManifest, verifyManifestSignature } from "../src/sealed.ts";
 
@@ -683,3 +683,303 @@ test("S1, S2, S3, S4, S5, L8, L10 [fixture]: synthesizeMv lowers argMax, argMin,
   assert.deepEqual(db.query(mvEmpty.rollupReadSql), runRaw(db, qEmpty));
   db.exec(`DROP DATABASE IF EXISTS ${mvDb}`);
 });
+
+test("S4, S5, S11, L8, L9, L10 [fixture]: synthesizeMv lowers quantiles, topK, groupArray, groupUniqArray, stringAgg, any, anyLast, and windowFunnel with multi-batch and empty-table parity (#630)", () => {
+  const mvDb = "mv_kernels_630";
+  db.exec(`DROP DATABASE IF EXISTS ${mvDb}`);
+  db.create(mvDb);
+  db.exec(`
+    CREATE TABLE ${mvDb}.events (
+      grp String,
+      ts DateTime64(3, 'UTC'),
+      ts0 DateTime('UTC'),
+      dt Date,
+      dt32 Date32,
+      seq Int64,
+      useq UInt32,
+      nts Nullable(DateTime64(3, 'UTC')),
+      x Int32,
+      nx Nullable(Int32),
+      f Float32,
+      d Decimal(10, 2),
+      b Bool,
+      nb Nullable(Bool),
+      tag Nullable(String),
+      step Enum8('view' = 1, 'cart' = 2, 'buy' = 3),
+      code FixedString(4),
+      arr Array(Int32),
+      meta Map(String, Int64),
+      pair Tuple(Int64, String)
+    ) ENGINE = MergeTree ORDER BY (grp, ts)
+  `);
+
+  const schema = {
+    grp: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    ts0: t.DateTime("UTC"),
+    dt: t.Date,
+    dt32: t.Date32,
+    seq: t.Int64,
+    useq: t.UInt32,
+    nts: t.Nullable(t.DateTime64(3, "UTC")),
+    x: t.Int32,
+    nx: t.Nullable(t.Int32),
+    f: t.Float32,
+    d: t.Decimal(10, 2),
+    b: t.Bool,
+    nb: t.Nullable(t.Bool),
+    tag: t.Nullable(t.String),
+    step: t.Enum8({ view: 1, cart: 2, buy: 3 }),
+    code: t.FixedString(4),
+    arr: t.Array(t.Int32),
+    meta: t.Map(t.String, t.Int64),
+    pair: t.Tuple(t.Int64, t.String),
+  };
+  const ev = tableRef(mvDb, "events", schema);
+  const advSep = "'; --\\";
+
+  const q = ev
+    .groupBy("grp")
+    .agg((r) => ({
+      q_exact: r.x.quantiles([0.25, 0.5, 0.75]),
+      q_approx: r.d.quantiles([0.5, 0.9], { approx: true }),
+      q_null_f: r.nx.quantiles([0.5]).where(r.b.eq(true)),
+      tk_tag: r.tag.topK(2),
+      tk_lf: r.f.topK(2, { loadFactor: 5 }),
+      tk_bool_f: r.x.gt(10).topK(2).where(r.b.eq(true)),
+      ga_x: r.x.groupArray(),
+      ga_nx_f: r.nx.groupArray().where(r.b.eq(true)),
+      ga_distinct: r.tag.groupArray().distinct(),
+      gua_f: r.f.groupUniqArray(),
+      gua_bool_f: r.b.groupUniqArray().where(r.x.gt(5)),
+      sa_tag: r.tag.stringAgg(","),
+      sa_distinct: r.tag.stringAgg(advSep).distinct(),
+      sa_enum_f: r.step.stringAgg("|").where(r.b.eq(true)),
+      sa_fixed: r.code.stringAgg("-"),
+      any_nx: r.nx.any(),
+      any_bool_f: r.x.gt(10).any().where(r.b.eq(true)),
+      any_arr: r.arr.any(),
+      any_meta: r.meta.any(),
+      any_pair: r.pair.any(),
+      anyl_tag_f: r.tag.anyLast().where(r.b.eq(true)),
+      wf_dt64: windowFunnel("1h", r.ts, r.step.eq("view"), r.step.eq("cart"), r.step.eq("buy")),
+      wf_mode: windowFunnel({ window: "1h", on: r.ts, conditions: [r.step.eq("view"), r.step.eq("buy")], mode: "strict_order" }),
+      wf_dt0_f: windowFunnel("1h", r.ts0, r.step.eq("view"), r.step.eq("cart")).where(r.b.eq(true)),
+      wf_date: windowFunnel("2d", r.dt, r.step.eq("view"), r.step.eq("buy")),
+      wf_date32: windowFunnel("2d", r.dt32, r.step.eq("view"), r.step.eq("buy")),
+      wf_seq: windowFunnel(10, r.seq, r.step.eq("view"), r.step.eq("cart")),
+      wf_useq: windowFunnel(10, r.useq, r.step.eq("view"), r.step.eq("cart")),
+      wf_nts: windowFunnel("1h", r.nts, r.step.eq("view"), r.nb),
+    }))
+    .sortBy("grp");
+
+  const mv = synthesizeMv(q, { database: mvDb, tableName: "events_mv_tgt", viewName: "events_mv" });
+  assert.match(mv.tableDdl, /AggregateFunction\(quantilesExactInclusive\(0\.25, 0\.5, 0\.75\), Int32\)/);
+  assert.match(mv.tableDdl, /AggregateFunction\(topK\(2, 5\), Float32\)/);
+  assert.match(mv.tableDdl, /AggregateFunction\(groupArray,/);
+  assert.match(mv.tableDdl, /AggregateFunction\(groupUniqArray,/);
+  assert.match(mv.tableDdl, /AggregateFunction\(anyOrNull,/);
+  assert.match(mv.tableDdl, /AggregateFunction\(anyLastOrNullIf,/);
+  assert.match(mv.tableDdl, /AggregateFunction\(windowFunnel\(3600000, 'strict_order'\), UInt64, UInt8, UInt8\)/);
+
+  db.exec(mv.tableDdl);
+  db.exec(mv.viewDdl);
+
+  // Batch 1 & Batch 2 force multi-part state merging!
+  db.exec(`INSERT INTO ${mvDb}.events VALUES
+    ('A', '2026-03-01 10:00:00.000', '2026-03-01 10:00:00', '2026-03-01', '2026-03-01', 1, 1, '2026-03-01 10:00:00.000', 10, 100, -0.0, 10.50, true,  false, 'x', 'view', 'aaaa', [1, 2], {'k': 1}, (1, 'p')),
+    ('A', '2026-03-01 10:15:00.000', '2026-03-01 10:15:00', '2026-03-01', '2026-03-01', 5, 5, NULL,                      20, NULL, 0.0,  20.50, true,  true,  'x', 'cart', 'bbbb', [3],    {'m': 2}, (2, 'q')),
+    ('B', '2026-03-01 12:00:00.000', '2026-03-01 12:00:00', '2026-03-01', '2026-03-01', 2, 2, '2026-03-01 12:00:00.000', 3,  NULL, 2.5,  5.00,  false, NULL,  NULL, 'view', 'cccc', [],     {},       (0, ''))`);
+  db.exec(`INSERT INTO ${mvDb}.events VALUES
+    ('A', '2026-03-01 10:30:00.000', '2026-03-01 10:30:00', '2026-03-02', '2026-03-02', 9, 9, '2026-03-01 10:30:00.000', 30, 300, 1.5,  30.00, true,  true,  'y', 'buy',  'dddd', [4],    {'n': 3}, (3, 'r')),
+    ('C', '2026-03-01 14:00:00.000', '2026-03-01 14:00:00', '2026-03-01', '2026-03-01', 1, 1, '2026-03-01 14:00:00.000', 50, 500, 5.0,  50.00, false, false, 'z', 'buy',  'eeee', [9],    {'z': 9}, (9, 'z'))`);
+
+  const actual = db.query(mv.rollupReadSql);
+  const expected = runRaw(db, q);
+  assert.equal(actual.length, 3);
+  // Deterministic columns match bit-for-bit; order-insensitive array aggregates compared as sorted multisets.
+  const deterministicCols = [
+    "grp", "q_exact", "q_approx", "q_null_f", "tk_bool_f",
+    "wf_dt64", "wf_mode", "wf_dt0_f", "wf_date", "wf_date32", "wf_seq", "wf_useq", "wf_nts",
+  ] as const;
+  const unorderedArrCols = ["ga_x", "ga_nx_f", "ga_distinct", "gua_f", "gua_bool_f"] as const;
+  const sortArrText = (v: unknown): string[] => {
+    const s = String(v);
+    assert.ok(s.startsWith("[") && s.endsWith("]"), `expected array text, got ${s}`);
+    const body = s.slice(1, -1).trim();
+    return body ? body.split(",").map((x) => x.trim()).sort() : [];
+  };
+  for (let i = 0; i < expected.length; i++) {
+    for (const col of deterministicCols) {
+      assert.equal(actual[i]![col], expected[i]![col], `row ${i} col ${col}`);
+    }
+    for (const col of unorderedArrCols) {
+      assert.deepEqual(sortArrText(actual[i]![col]), sortArrText(expected[i]![col]), `row ${i} col ${col}`);
+    }
+  }
+  // Group B has no b=true rows and all-NULL tag/nx: S4 empty-group checks!
+  const grpB = actual.find((r) => r["grp"] === "B")!;
+  assert.equal(grpB["q_null_f"], "[]");
+  assert.equal(grpB["tk_tag"], "[]");
+  assert.equal(grpB["ga_nx_f"], "[]");
+  assert.equal(grpB["sa_tag"], null);
+  assert.equal(grpB["sa_enum_f"], null);
+  assert.equal(grpB["any_nx"], null);
+  assert.equal(grpB["any_bool_f"], null);
+  assert.equal(grpB["anyl_tag_f"], null);
+  assert.equal(grpB["wf_dt0_f"], "0");
+  // Group A: stringAgg distinct contains both 'x' and 'y' joined by advSep; any_arr/meta/pair non-null.
+  const grpA = actual.find((r) => r["grp"] === "A")!;
+  assert.deepEqual(String(grpA["sa_distinct"]).split(advSep).sort(), ["x", "y"]);
+  assert.equal(grpA["wf_dt64"], "3");
+  assert.equal(grpA["wf_mode"], "1"); // strict_order rejects intervening 'cart' row between 'view' and 'buy' (matches raw Frame.sql())
+  assert.equal(grpA["wf_nts"], "2");
+
+  // Keyless empty-table S4 parity for all 8 kernels!
+  db.exec(`CREATE TABLE ${mvDb}.events_empty AS ${mvDb}.events`);
+  const emptyEv = tableRef(mvDb, "events_empty", schema);
+  const qEmpty = emptyEv.agg((r) => ({
+    qs: r.x.quantiles([0.5, 0.9]),
+    tk: r.tag.topK(3),
+    ga: r.x.groupArray(),
+    gua: r.f.groupUniqArray(),
+    sa: r.tag.stringAgg(","),
+    an: r.nx.any(),
+    al: r.tag.anyLast(),
+    an_arr: r.arr.any(),
+    an_map: r.meta.any(),
+    wf: windowFunnel("1h", r.ts, r.step.eq("view"), r.step.eq("buy")),
+  }));
+  const mvEmpty = synthesizeMv(qEmpty, { database: mvDb, tableName: "empty_630_tgt", viewName: "empty_630_mv" });
+  db.exec(mvEmpty.tableDdl);
+  db.exec(mvEmpty.viewDdl);
+  assert.deepEqual(db.query(mvEmpty.rollupReadSql), runRaw(db, qEmpty));
+  db.exec(`DROP DATABASE IF EXISTS ${mvDb}`);
+});
+
+test("L8, L9, L10 [fixture]: synthesizeMv supports timezone-aware and tuple partitionBy expressions and rejects unsafe inputs (#630)", () => {
+  const mvDb = "mv_part_630";
+  db.exec(`DROP DATABASE IF EXISTS ${mvDb}`);
+  db.create(mvDb);
+  db.exec(`CREATE TABLE ${mvDb}.metrics (
+    tenant String,
+    ts DateTime64(3, 'UTC'),
+    val Float64
+  ) ENGINE = MergeTree ORDER BY (tenant, ts)`);
+
+  const metrics = tableRef(mvDb, "metrics", {
+    tenant: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    val: t.Float64,
+  });
+
+  const q = metrics
+    .resample("1h", { on: "ts", by: ["tenant"] })
+    .agg((r) => ({
+      n: count(),
+      total: r.val.sum(),
+      qs: r.val.quantiles([0.5, 0.9]),
+    }))
+    .sortBy("tenant", "ts");
+
+  // 0. Regression: resample({ by }) without trailing sortBy() still resolves concrete group key types.
+  const qNoSort = metrics.resample("1h", { on: "ts", by: ["tenant"] }).agg((r) => ({ n: count(), total: r.val.sum() }));
+  assert.match(synthesizeMv(qNoSort, { database: mvDb, tableName: "m_nosort_tgt", viewName: "m_nosort_mv", partitionBy: ["toYYYYMM(ts, 'UTC')", "tenant"] }).tableDdl, /PARTITION BY tuple\(toYYYYMM\(`ts`, 'UTC'\), `tenant`\)/);
+
+  // 1. Timezone-aware single partition expression
+  const mvTz = synthesizeMv(q, { database: mvDb, tableName: "m_tz_tgt", viewName: "m_tz_mv", partitionBy: "toYYYYMM(ts, 'UTC')" });
+  assert.match(mvTz.tableDdl, /PARTITION BY toYYYYMM\(`ts`, 'UTC'\)/);
+  assert.equal(mvTz.tableSpec.partitionKey, "toYYYYMM(`ts`, 'UTC')");
+  assert.equal(mvTz.tableSpec.columns.find((c) => c.name === "ts")!.keys.partition, true);
+  assert.equal(mvTz.tableSpec.columns.find((c) => c.name === "tenant")!.keys.partition, false);
+
+  // 2. Tuple partition expression (array form with timezone) + live chdb execution!
+  const mvTupleArr = synthesizeMv(q, {
+    database: mvDb,
+    tableName: "m_tup_arr_tgt",
+    viewName: "m_tup_arr_mv",
+    partitionBy: ["toDate(ts, 'America/New_York')", "tenant"],
+    orderBy: ["tenant", "ts"],
+  });
+  assert.match(mvTupleArr.tableDdl, /PARTITION BY tuple\(toDate\(`ts`, 'America\/New_York'\), `tenant`\)/);
+  assert.equal(mvTupleArr.tableSpec.columns.find((c) => c.name === "ts")!.keys.partition, true);
+  assert.equal(mvTupleArr.tableSpec.columns.find((c) => c.name === "tenant")!.keys.partition, true);
+
+  // 3. Tuple partition expression (string tuple(...) form and parenthesized form) + toStartOfWeek with mode & tz!
+  const mvTupleStr = synthesizeMv(q, {
+    database: mvDb,
+    tableName: "m_tup_str_tgt",
+    viewName: "m_tup_str_mv",
+    partitionBy: "tuple(toStartOfMonth(ts, 'UTC'), tenant)",
+  });
+  assert.match(mvTupleStr.tableDdl, /PARTITION BY tuple\(toStartOfMonth\(`ts`, 'UTC'\), `tenant`\)/);
+
+  const mvWeek = synthesizeMv(q, {
+    database: mvDb,
+    tableName: "m_week_tgt",
+    viewName: "m_week_mv",
+    partitionBy: "(toStartOfWeek(ts, 1, 'UTC'), tenant)",
+  });
+  assert.match(mvWeek.tableDdl, /PARTITION BY tuple\(toStartOfWeek\(`ts`, 1, 'UTC'\), `tenant`\)/);
+
+  // Execute tuple + tz MVs on chdb and verify multi-batch parity!
+  for (const mv of [mvTz, mvTupleArr, mvTupleStr, mvWeek]) {
+    db.exec(mv.tableDdl);
+    db.exec(mv.viewDdl);
+  }
+  db.exec(`INSERT INTO ${mvDb}.metrics VALUES
+    ('acme', '2026-06-15 01:10:00.000', 10.0),
+    ('beta', '2026-06-15 01:20:00.000', 20.0)`);
+  db.exec(`INSERT INTO ${mvDb}.metrics VALUES
+    ('acme', '2026-06-15 01:40:00.000', 30.0),
+    ('acme', '2026-06-15 02:10:00.000', 40.0)`);
+
+  const expected = runRaw(db, q);
+  for (const mv of [mvTz, mvTupleArr, mvTupleStr, mvWeek]) {
+    assert.deepEqual(db.query(mv.rollupReadSql), expected);
+  }
+
+  // Also verify composite lit() inside a pre-filter is L8-inlined cleanly in MV DDL!
+  const qWithCompLit = metrics
+    .filter((r) => lit({ acme: 1, beta: 1 }, t.Map(t.String, t.Int64)).map.contains(r.tenant))
+    .groupBy("tenant")
+    .agg((r) => ({ total: r.val.sum() }))
+    .sortBy("tenant");
+  const mvCompLit = synthesizeMv(qWithCompLit, { database: mvDb, tableName: "m_lit_tgt", viewName: "m_lit_mv" });
+  db.exec(mvCompLit.tableDdl);
+  db.exec(mvCompLit.viewDdl);
+  db.exec(mvCompLit.backfillSql);
+  assert.deepEqual(db.query(mvCompLit.rollupReadSql), runRaw(db, qWithCompLit));
+
+  // L8 safety: reject every unsafe / unknown / injection partitionBy payload with E-TYPE!
+  for (const bad of [
+    "",
+    "   ",
+    [],
+    [""],
+    "unknown_col",
+    "toYYYYMM(unknown_col, 'UTC')",
+    "toYYYYMM(ts, 'UTC''; DROP TABLE metrics --')",
+    "toYYYYMM(ts, 'UTC\\'; --')",
+    "toYYYYMM(ts, \"UTC\")",
+    "toYYYYMM(ts, 'bad tz!')",
+    "toYYYYMM(ts, 'UTC', 'extra')",
+    "evilFn(ts, 'UTC')",
+    "toStartOfWeek(ts, 'UTC')",
+    "toStartOfWeek(ts, 99, 'UTC')",
+    "tuple()",
+    "tuple(toYYYYMM(ts), unknown_col)",
+    "tuple(toYYYYMM(ts), tenant; DROP TABLE metrics)",
+    "tuple(toYYYYMM(ts), tuple(tenant))",
+    "tuple(toYYYYMM(ts, 'UTC'), tenant) -- trailing",
+    "toYYYYMM(ts) + toYYYYMM(ts)",
+    ["toYYYYMM(ts)", "unknown_col"],
+    ["toYYYYMM(ts)", "tuple(tenant)"],
+    ["toYYYYMM(ts, 'bad tz!')"],
+  ] as const) {
+    assert.equal(refusal(() => synthesizeMv(q, { partitionBy: bad as never })).code, "E-TYPE", `expected E-TYPE for ${JSON.stringify(bad)}`);
+  }
+
+  db.exec(`DROP DATABASE IF EXISTS ${mvDb}`);
+});
+

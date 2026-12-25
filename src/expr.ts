@@ -1675,7 +1675,7 @@ export class Ex {
       });
     return freeze({
       len: takes("arr.len", 0, () => this.#builtin("arr.len", "array", "an array", UINT64)),
-      at: takes("arr.at", 1, (index: unknown) => this.#builtin("arr.at", "array", "an array", nullable(item), [intArg("arr.at", index, "index")])),
+      at: takes("arr.at", 1, (index: unknown) => this.#builtin("arr.at", "array", "an array", item.kind === "array" || item.kind === "map" ? item : nullable(item), [intArg("arr.at", index, "index")])),
       contains: takes("arr.contains", 1, (value: unknown) => {
         if (this.grain !== "row") fail("E-COMBO", "arr.contains applies to a row expression.");
         if (this.rt.kind !== "array" && this.rt.kind !== "any") fail("E-TYPE", `arr.contains needs an array, not ${this.rt.text || this.rt.kind}.`);

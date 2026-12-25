@@ -211,8 +211,9 @@ function val(value: Json, depth: number, scope: ReadonlySet<string> = new Set())
       const v = node["value"];
       if (v === null) return `null:${node["type"]}`;
       if (Array.isArray(v)) {
-        const items = v.map((el) => (el === null ? "null" : quote(el as string)));
-        return `[${items.join(", ")}]:${node["type"]}`;
+        const fmt = (el: Json): string =>
+          el === null ? "null" : Array.isArray(el) ? `[${el.map(fmt).join(", ")}]` : quote(el as string);
+        return `${fmt(v)}:${node["type"]}`;
       }
       return `${NUMBER_LIKE.test(v as string) ? v : quote(v as string)}:${node["type"]}`;
     }
@@ -515,20 +516,21 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
       if (at(":")) {
         i++;
         const litType = type();
-        const raw = items.map((el) =>
+        const norm = (el: Json): Json =>
           el === null
             ? null
-            : typeof el === "string"
-              ? el
-              : typeof el === "number"
-                ? Object.is(el, -0)
-                  ? "-0"
-                  : String(el)
-                : typeof el === "boolean"
-                  ? String(el)
-                  : el,
-        );
-        return { kind: "lit", type: litType, value: raw };
+            : Array.isArray(el)
+              ? el.map(norm)
+              : typeof el === "string"
+                ? el
+                : typeof el === "number"
+                  ? Object.is(el, -0)
+                    ? "-0"
+                    : String(el)
+                  : typeof el === "boolean"
+                    ? String(el)
+                    : el;
+        return { kind: "lit", type: litType, value: items.map(norm) };
       }
       return items;
     }

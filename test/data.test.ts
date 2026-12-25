@@ -210,7 +210,8 @@ test("§5.1: functions.json matches contracts and runtime BUILTINS table (decisi
   assert.deepEqual(on("dt.year", "date")!.options, [], "dt.year() on Date takes no tz option");
   assert.deepEqual(on("dt.year", "time")!.options.map((p) => p.name), ["tz"]);
   for (const part of ["dt.hour", "dt.minute", "dt.second"]) assert.deepEqual(functions.functions[part]!.map((row) => row.receivers), [["time"]], `${part} applies to time only, not date`);
-  assert.equal(functions.functions["arr.at"]![0]!.nullable, "always");
+  assert.equal(functions.functions["arr.at"]![0]!.nullable, "receiver");
+  assert.equal(functions.functions["arr.min"]![0]!.nullable, "always");
   // Drift in either direction fails validation.
   const edited = structuredClone(functions) as unknown as { functions: Record<string, { result: string }[]> };
   edited.functions["str.len"]![0]!.result = "TInt<32, false>";

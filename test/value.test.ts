@@ -140,7 +140,7 @@ test("§3.1 rule 3, S15, S23: out-of-range or mismatched literals fail with E-TY
     [t.IPv4, "256.0.0.1"], [t.IPv4, "001.2.3.4"], [t.IPv4, "1.2.3"], [t.IPv4, "1.2.3.4 "], [t.IPv4, "::1"],
     [t.IPv6, "1.2.3.4"], [t.IPv6, "1::2::3"], [t.IPv6, ":::"], [t.IPv6, "12345::"], [t.IPv6, "1:2:3:4:5:6:7"], [t.IPv6, "1:2:3:4:5:6:7:8:9"], [t.IPv6, "1:2:3:4:5:6:7:8::"],
     [t.IPv6, "::ffff:1.2.3.256"], [t.IPv6, "::g"], [t.IPv6, "::1%eth0"], [t.IPv6, ""],
-    [t.Array(t.UInt8), 1], [t.Array(t.UInt8), [256]], [t.Array(t.Array(t.UInt8)), [[1]]], [t.Map(t.String, t.UInt8), {}], [t.opaque("JSON"), "{}"],
+    [t.Array(t.UInt8), 1], [t.Array(t.UInt8), [256]], [t.Array(t.Array(t.UInt8)), [[256]]], [t.Map(t.String, t.UInt8), { a: 256 }], [t.Tuple(t.UInt8, t.String), [1]], [t.JSON, {}], [t.opaque("JSON"), "{}"],
   ];
   for (const [type, value] of refused) {
     assert.equal(code(() => text(value, type)), "E-TYPE", `${inspect(value)} as ${type.text}`);
@@ -222,18 +222,19 @@ test("S15, S23 [fixture]: composite/opaque literal errors describe the true caus
     assert.fail(`Expected ChdfError for ${inspect(value)} as ${rt.text || rt.kind}`);
   };
 
-  // Item 2: Map, Tuple, JSON, nested Array, and opaque literals must NOT blame missing frame schema (`tableRef(...)`).
-  const mapErr = errOf({ a: 1 }, t.Map(t.String, t.Int64).rt, "lit()");
-  assert.equal(mapErr.code, "E-TYPE");
-  assert.match(mapErr.message, /composite type Map\(String, Int64\)/);
-  assert.doesNotMatch(mapErr.message, /tableRef/);
-  assert.match(mapErr.suggestion, /fn\.map/);
+  // Item 2: Constant Map, Tuple, and nested Array literals are now supported (decision 0221, #630);
+  // unsupported JSON/opaque composites and malformed composite shapes must still report clear E-TYPE errors without blaming missing frame schema (`tableRef(...)`).
+  assert.deepEqual(canonical({ a: 1 }, t.Map(t.String, t.Int64).rt, "lit()"), [["a", "1"]]);
+  assert.deepEqual(canonical([1, "a"], t.Tuple(t.Int64, t.String).rt, "lit()"), ["1", "a"]);
+  assert.deepEqual(canonical([[1]], t.Array(t.Array(t.UInt8)).rt, "lit()"), [["1"]]);
 
-  const tupleErr = errOf([1, "a"], t.Tuple(t.Int64, t.String).rt, "lit()");
-  assert.equal(tupleErr.code, "E-TYPE");
-  assert.match(tupleErr.message, /composite type Tuple\(Int64, String\)/);
-  assert.doesNotMatch(tupleErr.message, /tableRef/);
-  assert.match(tupleErr.suggestion, /fn\.tuple/);
+  const mapJsonErr = errOf({ a: {} }, t.Map(t.String, t.JSON).rt, "lit()");
+  assert.equal(mapJsonErr.code, "E-TYPE");
+  assert.doesNotMatch(mapJsonErr.message, /tableRef/);
+
+  const tupleArityErr = errOf([1], t.Tuple(t.Int64, t.String).rt, "lit()");
+  assert.equal(tupleArityErr.code, "E-TYPE");
+  assert.doesNotMatch(tupleArityErr.message, /tableRef/);
 
   const jsonErr = errOf({ a: 1 }, t.JSON.rt, "lit()");
   assert.equal(jsonErr.code, "E-TYPE");
@@ -241,10 +242,9 @@ test("S15, S23 [fixture]: composite/opaque literal errors describe the true caus
   assert.doesNotMatch(jsonErr.message, /tableRef/);
   assert.match(jsonErr.suggestion, /cast\(t\.JSON\)|sql`/);
 
-  const nestedArrErr = errOf([[1]], t.Array(t.Array(t.UInt8)).rt, "lit()");
-  assert.equal(nestedArrErr.code, "E-TYPE");
-  assert.doesNotMatch(nestedArrErr.message, /tableRef/);
-  assert.match(nestedArrErr.suggestion, /fn\.array/);
+  const nestedJsonErr = errOf([{}], t.Array(t.JSON).rt, "lit()");
+  assert.equal(nestedJsonErr.code, "E-TYPE");
+  assert.doesNotMatch(nestedJsonErr.message, /tableRef/);
 
   const opaqueErr = errOf("x", t.opaque("Point").rt, "lit()");
   assert.equal(opaqueErr.code, "E-TYPE");

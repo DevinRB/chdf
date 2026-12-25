@@ -797,6 +797,28 @@ function fromLiteral(typeText: string, value: unknown): TypedVal {
     const itemText = dtypeToText(base.item);
     return { v: value.map((el) => fromInternal(fromLiteral(itemText, el).v, itemBase)), base };
   }
+  if (base.kind === "tuple" && Array.isArray(value)) {
+    return {
+      v: base.elements.map((el, i) => {
+        const elBase = unwrapDtype(el.dtype);
+        return fromInternal(fromLiteral(dtypeToText(el.dtype), value[i]).v, elBase);
+      }),
+      base,
+    };
+  }
+  if (base.kind === "map" && Array.isArray(value)) {
+    const keyBase = unwrapDtype(base.key);
+    const valBase = unwrapDtype(base.value);
+    const keyText = dtypeToText(base.key);
+    const valText = dtypeToText(base.value);
+    const out = new Map<unknown, unknown>();
+    for (const pair of value as readonly (readonly [unknown, unknown])[]) {
+      const k = fromInternal(fromLiteral(keyText, pair[0]).v, keyBase);
+      const v = fromInternal(fromLiteral(valText, pair[1]).v, valBase);
+      out.set(k, v);
+    }
+    return { v: out, base };
+  }
   const text = String(value);
   switch (base.kind) {
     case "int":
@@ -1014,6 +1036,54 @@ function compareNonNull(a: unknown, ab: ChDtype, b: unknown, bb: ChDtype, forOrd
       if (yNaN) return -1;
       const c = compareNonNull(x, aEl, y, bEl, forOrder);
       if (c !== 0) return c;
+    }
+    return xs.length < ys.length ? -1 : xs.length > ys.length ? 1 : 0;
+  }
+  if (ab.kind === "tuple" && bb.kind === "tuple") {
+    const xs = a as readonly unknown[];
+    const ys = b as readonly unknown[];
+    const len = Math.min(ab.elements.length, bb.elements.length);
+    for (let i = 0; i < len; i++) {
+      const aEl = unwrapDtype(ab.elements[i]!.dtype);
+      const bEl = unwrapDtype(bb.elements[i]!.dtype);
+      const x = toInternal(xs[i], aEl);
+      const y = toInternal(ys[i], bEl);
+      if (x === null && y === null) continue;
+      if (x === null) return 1;
+      if (y === null) return -1;
+      const xNaN = typeof x === "number" && Number.isNaN(x);
+      const yNaN = typeof y === "number" && Number.isNaN(y);
+      if (xNaN && yNaN) continue;
+      if (xNaN) return 1;
+      if (yNaN) return -1;
+      const c = compareNonNull(x, aEl, y, bEl, forOrder);
+      if (c !== 0) return c;
+    }
+    return ab.elements.length < bb.elements.length ? -1 : ab.elements.length > bb.elements.length ? 1 : 0;
+  }
+  if (ab.kind === "map" && bb.kind === "map") {
+    const xs = a instanceof Map ? [...a.entries()] : (a as readonly [unknown, unknown][]);
+    const ys = b instanceof Map ? [...b.entries()] : (b as readonly [unknown, unknown][]);
+    const aK = unwrapDtype(ab.key);
+    const bK = unwrapDtype(bb.key);
+    const aV = unwrapDtype(ab.value);
+    const bV = unwrapDtype(bb.value);
+    const len = Math.min(xs.length, ys.length);
+    for (let i = 0; i < len; i++) {
+      const ck = compareNonNull(toInternal(xs[i]![0], aK), aK, toInternal(ys[i]![0], bK), bK, forOrder);
+      if (ck !== 0) return ck;
+      const xv = toInternal(xs[i]![1], aV);
+      const yv = toInternal(ys[i]![1], bV);
+      if (xv === null && yv === null) continue;
+      if (xv === null) return 1;
+      if (yv === null) return -1;
+      const xNaN = typeof xv === "number" && Number.isNaN(xv);
+      const yNaN = typeof yv === "number" && Number.isNaN(yv);
+      if (xNaN && yNaN) continue;
+      if (xNaN) return 1;
+      if (yNaN) return -1;
+      const cv = compareNonNull(xv, aV, yv, bV, forOrder);
+      if (cv !== 0) return cv;
     }
     return xs.length < ys.length ? -1 : xs.length > ys.length ? 1 : 0;
   }

@@ -333,11 +333,19 @@ function outerDefaultVal(ty: Ty): Value {
 const arrayTy = (item: Ty): Ty => ({ nullable: false, bits: 0, signed: false, scale: 0, labels: [], kind: "array", item, text: `Array(${item.nullable ? `Nullable(${item.text})` : item.text})` });
 
 /** A cell of a table or a literal of a plan: canonical text (spec §3.1 rules 3 and 4) to a value. */
-export function fromCanonical(text: string | null | readonly (string | null)[], ty: Ty): Value {
+export function fromCanonical(text: unknown, ty: Ty): Value {
   if (text === null) return null;
   if (ty.kind === "array") {
-    const items = Array.isArray(text) ? text : (JSON.parse(text as string) as (string | null)[]);
+    const items = Array.isArray(text) ? text : (JSON.parse(text as string) as unknown[]);
     return items.map((el) => fromCanonical(el, ty.item!));
+  }
+  if (ty.kind === "map") {
+    const entries = Array.isArray(text) ? (text as [unknown, unknown][]) : (JSON.parse(text as string) as [unknown, unknown][]);
+    return entries.map(([k, v]) => [fromCanonical(k, ty.key!), fromCanonical(v, ty.item!)] as const);
+  }
+  if (ty.kind === "tuple") {
+    const elems = Array.isArray(text) ? text : (JSON.parse(text as string) as unknown[]);
+    return elems.map((el, i) => fromCanonical(el, ty.elements![i]!));
   }
   const s = text as string;
   switch (ty.kind) {
@@ -351,8 +359,6 @@ export function fromCanonical(text: string | null | readonly (string | null)[], 
       return ty.bits === 32 ? Math.fround(x) : x;
     }
     case "bool": return s === "true";
-    case "map": return (JSON.parse(s) as [string, string | null][]).map(([k, v]) => [fromCanonical(k, ty.key!), fromCanonical(v, ty.item!)] as const);
-    case "tuple": return (JSON.parse(s) as (string | null)[]).map((el, i) => fromCanonical(el, ty.elements![i]!));
     default: return s;
   }
 }

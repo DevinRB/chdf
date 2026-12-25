@@ -5508,3 +5508,53 @@ export {
   d219LfStrict, d219LfStrictNow, d219LfLoose, d219LfNullStrict, d219Shifted,
 };
 
+// ---------------------------------------------------------------------------
+// Decision 0221 (#630): Expanded synthesizeMv() partitionBy & composite lit()
+// ---------------------------------------------------------------------------
+const d221MvTzOpts: MvSynthesisOptions = { partitionBy: "toYYYYMM(ts, 'UTC')", orderBy: ["symbol", "ts"] };
+const d221MvTupleArrOpts: MvSynthesisOptions = { partitionBy: ["toYYYYMM(ts, 'UTC')", "symbol"] };
+const d221MvTupleStrOpts: MvSynthesisOptions = { partitionBy: "tuple(toDate(ts, 'America/New_York'), symbol)" };
+const d221MvRes: MvSynthesisResult = synthesizeMv(bars, d221MvTupleArrOpts);
+
+const d221PosTup = lit([1, "a"], t.Tuple(t.Int64, t.String));
+const d221NullTup = lit([1, null], t.Tuple(t.Int64, t.Nullable(t.String)));
+const d221NamedTupObj = lit({ id: 1, name: "a" }, t.Tuple({ id: t.Int64, name: t.String }));
+const d221NamedTupArr = lit([1, "a"], t.Tuple({ id: t.Int64, name: t.String }));
+const d221MapObj = lit({ a: 1, b: 2 }, t.Map(t.String, t.Int64));
+const d221MapEmpty = lit({}, t.Map(t.String, t.Int64));
+const d221MapJs = lit(new Map<number, string>([[1, "x"], [2, "y"]]), t.Map(t.Int64, t.String));
+const d221NestedArr = lit([[1, 2], [3]], t.Array(t.Array(t.Int64)));
+const d221ArrTup = lit([[1, "a"], [2, "b"]], t.Array(t.Tuple(t.Int64, t.String)));
+const d221ArrMap = lit([{ a: 1 }, {}], t.Array(t.Map(t.String, t.Int64)));
+
+assert<Equal<typeof d221PosTup extends Expr<infer T, infer N> ? [T, N] : never, [TTuple<readonly [ColType<TInt<64, true>, false>, ColType<TStr, false>]>, false]>>();
+assert<Equal<typeof d221MapObj extends Expr<infer T, infer N> ? [T, N] : never, [TMap<TStr, TInt<64, true>>, false]>>();
+assert<Equal<typeof d221NestedArr extends Expr<infer T, infer N> ? [T, N] : never, [TArray<TArray<TInt<64, true>, false>, false>, false]>>();
+
+const d221TupAt = d221PosTup.tupleAt(2);
+const d221TupField = d221NamedTupObj.tupleField("name");
+const d221MapLookup = d221MapObj.at("a");
+const d221MapContains = d221MapObj.map.contains("a");
+const d221Flat = d221NestedArr.arr.flatten();
+const d221Inner = d221NestedArr.arr.at(1);
+assert<Equal<typeof d221TupAt, Expr<TStr, false>>>();
+assert<Equal<typeof d221TupField, Expr<TStr, false>>>();
+assert<Equal<typeof d221MapLookup, Expr<TInt<64, true>, true>>>();
+assert<Equal<typeof d221MapContains, Expr<TBool, false>>>();
+assert<Equal<typeof d221Flat, Expr<TArray<TInt<64, true>, false>, false>>>();
+assert<Equal<typeof d221Inner, Expr<TArray<TInt<64, true>, false>, false>>>();
+
+// @ts-expect-error plain object is rejected for non-string Map key type Int64
+lit({ a: "x" }, t.Map(t.Int64, t.String));
+// @ts-expect-error wrong element type in positional Tuple literal
+lit(["bad", "a"], t.Tuple(t.Int64, t.String));
+// @ts-expect-error wrong arity in positional Tuple literal
+lit([1], t.Tuple(t.Int64, t.String));
+// @ts-expect-error missing field in named Tuple literal
+lit({ id: 1 }, t.Tuple({ id: t.Int64, name: t.String }));
+
+export {
+  d221MvTzOpts, d221MvTupleArrOpts, d221MvTupleStrOpts, d221MvRes,
+  d221PosTup, d221NullTup, d221NamedTupObj, d221NamedTupArr,
+  d221MapObj, d221MapEmpty, d221MapJs, d221NestedArr, d221ArrTup, d221ArrMap,
+};

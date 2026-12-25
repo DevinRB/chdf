@@ -432,7 +432,10 @@ export const BUILTIN_INFER: Readonly<Record<Builtin, BuiltinInferFn>> = /* @__PU
     "dt.parse": (_recv, node) => nullable(resolveDtParseTarget(node.options.type, node.options.tz).rt, true),
     "dt.toUnixTimestamp": fixed(t.Int64.rt),
     "arr.len": fixed(UINT64),
-    "arr.at": (recv) => nullable(recv.item ?? ANY),
+    "arr.at": (recv) => {
+      const item = recv.item ?? ANY;
+      return item.kind === "array" || item.kind === "map" ? item : nullable(item);
+    },
     "arr.contains": fixed(BOOL),
     "arr.map": (recv, node, ctx) => {
       const lam = node.args[1];
@@ -732,7 +735,14 @@ export const BUILTIN_BIND: Readonly<Record<Builtin, BuiltinBindFn>> = /* @__PURE
     "arr.len": bindMethod0("arr", "len"),
     "arr.at": (hay, node, ctx) => {
       if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `arr.at needs an array, not ${hay.rt.text || hay.rt.kind}.`);
-      if (hay.rt.kind === "array" && hay.rt.item!.kind !== "any" && !ctx.isScalarKind(hay.rt.item!.kind)) return ctx.nonScalarArrAt(hay);
+      if (
+        hay.rt.kind === "array" &&
+        hay.rt.item!.kind !== "any" &&
+        !ctx.isScalarKind(hay.rt.item!.kind) &&
+        hay.rt.item!.kind !== "array" &&
+        hay.rt.item!.kind !== "map" &&
+        hay.rt.item!.kind !== "tuple"
+      ) return ctx.nonScalarArrAt(hay);
       const idxArg = node.args[1]!;
       if (idxArg.kind === "lit" && idxArg.type === "Int64") return callNs(hay, "arr", "at", BigInt(idxArg.value as string));
       return callNs(hay, "arr", "at", ctx.at(["args", 1], () => ctx.bindExpr(idxArg)));
@@ -1286,7 +1296,10 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
       return { sql: [`${fn}(`, hay.sql, ")"], rt: outRt };
     },
     "arr.len": (_n, ctx) => sqlCall1("length", ctx.hay.sql, UINT64),
-    "arr.at": (_n, ctx) => sqlCall2("arrayElementOrNull", ctx.hay.sql, ctx.argAt(1).sql, nullable(ctx.hay.rt.item ?? ctx.unknown)),
+    "arr.at": (_n, ctx) => {
+      const item = ctx.hay.rt.item ?? ctx.unknown;
+      return sqlCall2("arrayElementOrNull", ctx.hay.sql, ctx.argAt(1).sql, item.kind === "array" || item.kind === "map" ? item : nullable(item));
+    },
     "arr.contains": (_n, ctx) => {
       const needle = ctx.argAt(1);
       const needleSql: Frag = needle.rt.kind === "bool" && needle.uint8Bool ? ["toBool(", needle.sql, ")"] : needle.sql;
@@ -2563,11 +2576,12 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
     "arr.at": localSupported((recv, _node, ctx) => {
       const arr = recv.v as readonly unknown[];
       const itemBase = recv.base.kind === "array" ? ctx.unwrapDtype(recv.base.item) : L_FLOAT64;
+      const miss = itemBase.kind === "array" || itemBase.kind === "map" ? ctx.defaultValueForDtype(itemBase) : null;
       const idxVal = ctx.arg(1);
-      if (idxVal.v === null) return { v: null, base: itemBase };
+      if (idxVal.v === null) return { v: miss, base: itemBase };
       const rawIdx = typeof idxVal.v === "bigint" ? Number(idxVal.v) : Math.trunc(Number(idxVal.v));
       const pos = rawIdx > 0 ? rawIdx - 1 : rawIdx < 0 ? arr.length + rawIdx : -1;
-      if (pos < 0 || pos >= arr.length) return { v: null, base: itemBase };
+      if (pos < 0 || pos >= arr.length) return { v: miss, base: itemBase };
       return { v: ctx.toInternal(arr[pos], itemBase), base: itemBase };
     }),
     "arr.contains": localSupported((recv, _node, ctx) => {

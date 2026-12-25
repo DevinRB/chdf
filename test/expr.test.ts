@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { ChdfError, ago, agoDate, all, any, asc, coalesce, concat, concatWs, connect, count, cumeDist, denseRank, desc, dictGet, expr as typedExpr, fn, greatest, law, least, lit, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, sql, subquery, t, tableRef, toLocal, when, where, window, windowFunnel, type TFloat, type TStr } from "../src/index.ts";
+import { ChdfError, ago, agoDate, all, any, asc, canonicalize, coalesce, concat, concatWs, connect, count, cumeDist, denseRank, desc, dictGet, expr as typedExpr, fn, greatest, law, least, lit, loadPlan, now, nthValue, ntile, param, parseSource, percentRank, planHash, rank, rowNumber, sql, subquery, t, tableRef, toLocal, toSource, when, where, window, windowFunnel, type TFloat, type TStr } from "../src/index.ts";
 import { FORMULA_HELPERS, REDUCTIONS, parseFormula } from "../src/formula.ts";
 import { DateValueImpl, DecimalValueImpl, InstantValueImpl } from "../src/result.ts";
 import { seal } from "../src/seal.ts";
@@ -2239,11 +2239,12 @@ test("S15, S23, S26 [fixture]: composite lit(), precision-0 Date comparison, and
     ts: t.DateTime("UTC"),
   });
 
-  // Item 2: composite literals fail naming lit() and composite type, not tableRef(...)
+  // Item 2: unsupported/mismatched composite literals fail naming lit() and composite type, not tableRef(...)
   for (const [label, run, expectedType] of [
-    ["Map", () => lit({ a: 1 } as never, t.Map(t.String, t.Int64)), /lit\(\) has composite type Map\(String, Int64\)/],
-    ["Tuple", () => lit([1, "a"] as never, t.Tuple(t.Int64, t.String)), /lit\(\) has composite type Tuple\(Int64, String\)/],
     ["JSON", () => lit({ a: 1 } as never, t.JSON), /lit\(\) has composite type JSON/],
+    ["Map(String, JSON)", () => lit({ a: 1 } as never, t.Map(t.String, t.JSON)), /lit\(\) has composite type Map\(String, JSON\)/],
+    ["Tuple wrong arity", () => lit([1] as never, t.Tuple(t.Int64, t.String)), /lit\(\) is Tuple\(Int64, String\)/],
+    ["Map non-plain value", () => lit(42 as never, t.Map(t.String, t.Int64)), /lit\(\) is Map\(String, Int64\)/],
   ] as const) {
     assert.throws(
       run,
@@ -2813,5 +2814,200 @@ test("L8, L11, S1, S23, S25 [fixture]: formula shift/lag/lead with WindowSpec + 
   assert.throws(() => tbl.assign({ bad: typedExpr`lag(i32, 1, ${w}, ${{ by: "sym", default: 0 }})` }), isTypeErr);
   assert.throws(() => tbl.assign({ bad: typedExpr`lag(i64, 1, ${tbl.c.f64}, ${w})` }), isTypeErr);
   assert.throws(() => tbl.assign({ bad: typedExpr`lag(i32, 1, ${w}, 0)` }), isTypeErr);
+});
+
+test("L8, L11, L13, L15, S23, S25 [fixture]: constant Tuple, named Tuple, Map, and nested Array lit() parameterize safely, round-trip through loadPlan/toSource, and reject invalid shapes (#630)", () => {
+  const adv = "'; DROP TABLE x; --\n\\'\0";
+  const protoObj = Object.create(null) as Record<string, number>;
+  protoObj["__proto__"] = 7;
+  protoObj["constructor"] = 9;
+
+  const tbl = tableRef("m", "comp_lit", {
+    id: t.Int64,
+    pair: t.Tuple(t.Int64, t.String),
+    named_pair: t.Tuple({ id: t.Int64, label: t.String }),
+    meta: t.Map(t.String, t.Int64),
+    matrix: t.Array(t.Array(t.Int64)),
+  });
+
+  const q = tbl.select((r) => ({
+    pos_tup: lit([1, adv], t.Tuple(t.Int64, t.String)),
+    null_tup: lit([2, null], t.Tuple(t.Int64, t.Nullable(t.String))),
+    named_obj: lit({ id: 3, label: adv }, t.Tuple({ id: t.Int64, label: t.String })),
+    named_arr: lit([3, adv], t.Tuple({ id: t.Int64, label: t.String })),
+    map_obj: lit({ [adv]: 10, b: 20 }, t.Map(t.String, t.Int64)),
+    map_proto: lit(protoObj, t.Map(t.String, t.Int64)),
+    map_empty: lit({}, t.Map(t.String, t.Int64)),
+    map_int: lit(new Map<number, string>([[1, adv], [2, "ok"]]), t.Map(t.Int64, t.String)),
+    map_null_val: lit({ a: null, b: 5 }, t.Map(t.String, t.Nullable(t.Int64))),
+    map_enum_key: lit({ BUY: 100 }, t.Map(t.Enum8({ BUY: 1, SELL: 2 }), t.Int64)),
+    nested_arr: lit([[1, 2], [], [3]], t.Array(t.Array(t.Int64))),
+    empty_nested_arr: lit([], t.Array(t.Array(t.Int64))),
+    arr_tup: lit([[1, adv], [2, "y"]], t.Array(t.Tuple(t.Int64, t.String))),
+    arr_map: lit([{ [adv]: 1 }, {}], t.Array(t.Map(t.String, t.Int64))),
+    tup_at_2: lit([1, adv], t.Tuple(t.Int64, t.String)).tupleAt(2),
+    tup_field: lit({ id: 3, label: adv }, t.Tuple({ id: t.Int64, label: t.String })).tupleField("label"),
+    map_at: lit({ [adv]: 10, b: 20 }, t.Map(t.String, t.Int64)).at(adv),
+    map_has: lit({ [adv]: 10, b: 20 }, t.Map(t.String, t.Int64)).map.contains("b"),
+    arr_flat: lit([[1, 2], [3]], t.Array(t.Array(t.Int64))).arr.flatten(),
+    arr_inner_1: lit([[1, 2], [3]], t.Array(t.Array(t.Int64))).arr.at(1),
+    pair_eq: r.pair.eq([1, adv]),
+    meta_eq: r.meta.eq({ a: 1 }),
+    mat_eq: r.matrix.eq([[1, 2], [3]]),
+  }));
+
+  const compiled = q.sql();
+  // L8: adversarial string must NEVER appear in compiled SQL text; only bound as parameters.
+  assert.ok(!compiled.sql.includes("DROP TABLE"), compiled.sql);
+  assert.ok(!compiled.sql.includes("__proto__"), compiled.sql);
+  assert.ok(compiled.params.some((p) => p.type === "String" && p.value === adv));
+  assert.ok(compiled.params.some((p) => p.type === "String" && p.value === "__proto__"));
+  assert.match(compiled.sql, /CAST\(\[\] AS Array\(Array\(Int64\)\)\)/);
+  assert.match(compiled.sql, /CAST\(map\(\) AS Map\(String, Int64\)\)/);
+  assert.match(compiled.sql, /CAST\(tuple\(/);
+  assert.match(compiled.sql, /AS Tuple\(id Int64, label String\)\)/);
+
+  // Named tuple object and positional array forms produce identical canonical IR and planHash (L15).
+  const fObj = tbl.select(() => ({ x: lit({ id: 3, label: "a" }, t.Tuple({ id: t.Int64, label: t.String })) }));
+  const fArr = tbl.select(() => ({ x: lit([3, "a"], t.Tuple({ id: t.Int64, label: t.String })) }));
+  assert.equal(planHash(fObj.toIR()), planHash(fArr.toIR()));
+  assert.equal(canonicalize(fObj.toIR()), canonicalize(fArr.toIR()));
+
+  // plan() -> loadPlan({ mode: "safe" }) round-trip preserves exact canonical JSON and hash (L11, L15).
+  const ir = q.toIR();
+  const loaded = loadPlan(canonicalize(ir), { mode: "safe" });
+  assert.equal(canonicalize(loaded), canonicalize(ir));
+  assert.equal(planHash(loaded), planHash(ir));
+
+  // toSource() -> parseSource() -> loadPlan({ mode: "safe" }) lossless round-trip!
+  const src = toSource(ir);
+  const reparsed = parseSource(src, { mode: "safe" });
+  assert.equal(canonicalize(reparsed), canonicalize(ir));
+  assert.equal(planHash(reparsed), planHash(ir));
+
+  // Validation refusals (S23, S25, L11, L13)
+  const expectErr = (fn: () => unknown, code: string, label: string) => {
+    assert.throws(fn, (err) => err instanceof ChdfError && err.code === code, label);
+  };
+  expectErr(() => lit([1], t.Tuple(t.Int64, t.String) as never), "E-TYPE", "tuple short");
+  expectErr(() => lit([1, "a", 2] as never, t.Tuple(t.Int64, t.String)), "E-TYPE", "tuple long");
+  expectErr(() => lit([1, null] as never, t.Tuple(t.Int64, t.String)), "E-TYPE", "tuple non-null null elem");
+  expectErr(() => lit({ id: 1 } as never, t.Tuple({ id: t.Int64, label: t.String })), "E-TYPE", "named tuple missing field");
+  expectErr(() => lit({ id: 1, label: "a", extra: 2 } as never, t.Tuple({ id: t.Int64, label: t.String })), "E-TYPE", "named tuple extra field");
+  expectErr(() => lit({ a: 1 } as never, t.Tuple(t.Int64, t.String)), "E-TYPE", "object for positional tuple");
+  expectErr(() => lit({ "1": "a" } as never, t.Map(t.Int64, t.String)), "E-TYPE", "plain object for Int64 map key");
+  expectErr(() => lit({ a: null } as never, t.Map(t.String, t.Int64)), "E-TYPE", "null value in non-nullable map");
+  expectErr(() => lit(new Map<unknown, string>([[1, "a"], [1n, "b"]]) as never, t.Map(t.Int64, t.String)), "E-TYPE", "duplicate canonical map key");
+  expectErr(() => lit({ BAD: 1 } as never, t.Map(t.Enum8({ OK: 1 }), t.Int64)), "E-VALUE", "invalid enum map key");
+  expectErr(() => lit([[1, null]] as never, t.Array(t.Array(t.Int64))), "E-TYPE", "null in nested non-nullable array");
+  expectErr(() => lit([1, 2] as never, t.Array(t.Array(t.Int64))), "E-TYPE", "scalar in nested array");
+  expectErr(() => lit([{}] as never, t.Array(t.JSON)), "E-TYPE", "JSON array");
+  expectErr(() => lit(null, t.Tuple(t.Int64, t.String)), "E-TYPE", "null tuple");
+  expectErr(() => lit(null, t.Map(t.String, t.Int64)), "E-TYPE", "null map");
+
+  // L11/L13: loadPlan rejects malformed and over-deep nested composite literal IR with E-IR
+  const makeLitPlan = (type: string, value: unknown) => ({
+    irVersion: ir.irVersion,
+    root: { kind: "project", source: { kind: "scan", database: "m", table: "comp_lit", final: false }, mode: "select", exprs: [["x", { kind: "lit", type, value }]] },
+  });
+  expectErr(() => loadPlan(makeLitPlan("Tuple(Int64, String)", ["1"]), { mode: "safe" }), "E-IR", "loadPlan short tuple");
+  expectErr(() => loadPlan(makeLitPlan("Map(String, Int64)", [["a", "1"], ["a", "2"]]), { mode: "safe" }), "E-IR", "loadPlan dup map key");
+  expectErr(() => loadPlan(makeLitPlan("Map(String, Int64)", [["a", null]]), { mode: "safe" }), "E-IR", "loadPlan null non-nullable map val");
+  let deepArr: unknown = "1";
+  for (let i = 0; i < 40; i++) deepArr = [deepArr];
+  expectErr(() => loadPlan(makeLitPlan("Array(Int64)", deepArr), { mode: "safe", maxDepth: 20 }), "E-IR", "loadPlan deep nested literal array");
+});
+
+test("L8, L9, S23 [fixture]: constant Tuple, Map, and nested Array lit() execute with identical results on ClickHouse and LocalFrame (#630)", async () => {
+  const engine = getEngine();
+  const dbName = "issue_630_lit_live";
+  const adv = "'; DROP TABLE x; --\n\\'";
+  try {
+    engine.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+    engine.create(dbName);
+    engine.exec(`CREATE TABLE ${dbName}.items (
+      id Int64,
+      pair Tuple(Int64, String),
+      meta Map(String, Int64),
+      matrix Array(Array(Int64))
+    ) ENGINE = MergeTree ORDER BY id`);
+    engine.exec(`INSERT INTO ${dbName}.items VALUES
+      (1, (1, 'a'), {'k': 10}, [[1, 2], [3]]),
+      (2, (2, 'b'), {'m': 20}, [[4]])`);
+
+    const schema = {
+      id: t.Int64,
+      pair: t.Tuple(t.Int64, t.String),
+      meta: t.Map(t.String, t.Int64),
+      matrix: t.Array(t.Array(t.Int64)),
+    };
+    const conn = await connect({ url: "http://127.0.0.1:8123", transport: engine.transport() });
+    const remoteTbl = conn.attach(tableRef(dbName, "items", schema));
+    const localSeed = await remoteTbl.sortBy("id").collect();
+
+    const buildQuery = (f: typeof remoteTbl) =>
+      f
+        .select((r) => ({
+          id: r.id,
+          pos_tup: lit([1, adv], t.Tuple(t.Int64, t.String)),
+          null_tup: lit([7, null], t.Tuple(t.Int64, t.Nullable(t.String))),
+          tup_el2: lit([1, adv], t.Tuple(t.Int64, t.String)).tupleAt(2),
+          named_field: lit({ id: 9, label: adv }, t.Tuple({ id: t.Int64, label: t.String })).tupleField("label"),
+          map_val: lit({ [adv]: 42, b: 99 }, t.Map(t.String, t.Int64)).at(adv),
+          map_miss: lit({ [adv]: 42 }, t.Map(t.String, t.Int64)).at("missing"),
+          map_has: lit({ [adv]: 42, b: 99 }, t.Map(t.String, t.Int64)).map.contains("b"),
+          map_len: lit({}, t.Map(t.String, t.Int64)).map.len(),
+          map_int_val: lit(new Map<number, string>([[1, "one"], [2, "two"]]), t.Map(t.Int64, t.String)).at(2),
+          nested_flat: lit([[1, 2], [], [3]], t.Array(t.Array(t.Int64))).arr.flatten(),
+          nested_at1: lit([[1, 2], [3]], t.Array(t.Array(t.Int64))).arr.at(1),
+          nested_oob: lit([[1, 2], [3]], t.Array(t.Array(t.Int64))).arr.at(9),
+          empty_nested_len: lit([], t.Array(t.Array(t.Int64))).arr.len(),
+          pair_match: r.pair.eq([1, "a"]),
+          meta_match: r.meta.eq({ k: 10 }),
+          matrix_match: r.matrix.eq([[1, 2], [3]]),
+        }))
+        .sortBy("id");
+
+    const remoteRes = await buildQuery(remoteTbl).collect();
+    const localRes = await buildQuery(toLocal(localSeed) as unknown as typeof remoteTbl).collect();
+
+    const norm = (rows: readonly Record<string, unknown>[]) =>
+      rows.map((row) =>
+        Object.fromEntries(
+          Object.entries(row).map(([k, v]) => [
+            k,
+            v instanceof Map
+              ? [...v.entries()].map(([mk, mv]) => [String(mk), String(mv)])
+              : Array.isArray(v)
+                ? v.map((el) => (el === null ? null : typeof el === "bigint" ? `${el}n` : el))
+                : typeof v === "bigint"
+                  ? `${v}n`
+                  : v,
+          ]),
+        ),
+      );
+
+    assert.deepEqual(norm([...localRes]), norm([...remoteRes]));
+    const first = remoteRes.first()!;
+    assert.equal(first.tup_el2, adv);
+    assert.equal(first.named_field, adv);
+    assert.equal(first.map_val, 42n);
+    assert.equal(first.map_miss, null);
+    assert.equal(first.map_has, true);
+    assert.equal(first.map_len, 0n);
+    assert.equal(first.map_int_val, "two");
+    assert.deepEqual(first.nested_flat, [1n, 2n, 3n]);
+    assert.deepEqual(first.nested_at1, [1n, 2n]);
+    assert.deepEqual(first.nested_oob, []);
+    assert.equal(first.empty_nested_len, 0n);
+    assert.equal(first.pair_match, true);
+    assert.equal(first.meta_match, true);
+    assert.equal(first.matrix_match, true);
+    assert.equal(remoteRes.at(1)!.pair_match, false);
+    assert.equal(remoteRes.at(1)!.meta_match, false);
+    assert.equal(remoteRes.at(1)!.matrix_match, false);
+  } finally {
+    engine.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
 });
 

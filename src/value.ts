@@ -255,9 +255,9 @@ export function canonical(value: unknown, rt: RType, what = "The column"): Canon
     case "array": {
       if (!Array.isArray(value)) return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not an array.`);
       const item = rt.item;
-      if (!item || !item.text || item.kind === "array" || item.kind === "map" || item.kind === "tuple" || item.kind === "json" || item.kind === "opaque" || item.kind === "any") {
+      if (!item || !item.text || item.kind === "json" || item.kind === "opaque" || item.kind === "any") {
         return fail("E-TYPE", `${what} has type ${rt.text} and cannot accept a bare JavaScript array literal.`, {
-          suggestion: "Pass an array of scalar literals, or construct the value with a ClickHouse expression such as fn.array(...) or sql`...`.",
+          suggestion: "Pass an array of supported element literals, or construct the value with a ClickHouse expression such as fn.array(...) or sql`...`.",
         });
       }
       const base: RType = item.nullable ? { ...item, nullable: false } : item;
@@ -271,16 +271,128 @@ export function canonical(value: unknown, rt: RType, what = "The column"): Canon
         }),
       );
     }
-    case "map":
-    case "tuple":
+    case "tuple": {
+      const elems = rt.elements;
+      if (!elems || elems.length === 0) {
+        return fail("E-TYPE", `${what} has composite type ${rt.text} and cannot accept a bare JavaScript literal.`, {
+          suggestion: "Construct a Tuple with a ClickHouse expression such as fn.tuple(...) or sql`...`.",
+        });
+      }
+      const hasAllNames = Boolean(
+        rt.elementNames &&
+        rt.elementNames.length === elems.length &&
+        rt.elementNames.every((n): n is string => typeof n === "string"),
+      );
+      let rawItems: readonly unknown[];
+      if (Array.isArray(value)) {
+        if (value.length !== elems.length) {
+          return fail("E-TYPE", `${what} is ${rt.text} (length ${elems.length}), but got an array of length ${value.length}.`);
+        }
+        rawItems = value;
+      } else if (hasAllNames && value !== null && typeof value === "object") {
+        const proto = Object.getPrototypeOf(value);
+        if (proto !== Object.prototype && proto !== null) {
+          return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not an array or plain object.`);
+        }
+        const rec = value as Record<string, unknown>;
+        const fieldNames = rt.elementNames as readonly string[];
+        const allowed = new Set(fieldNames);
+        for (const k of Object.keys(rec)) {
+          if (!allowed.has(k)) {
+            return fail("E-TYPE", `${what} has unexpected field ${JSON.stringify(k)} for ${rt.text} (expected fields: ${fieldNames.join(", ")}).`);
+          }
+        }
+        const ordered: unknown[] = [];
+        for (const field of fieldNames) {
+          if (!Object.hasOwn(rec, field)) {
+            return fail("E-TYPE", `${what} is missing required field ${JSON.stringify(field)} for ${rt.text}.`);
+          }
+          ordered.push(rec[field]);
+        }
+        rawItems = ordered;
+      } else {
+        return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not a tuple array${hasAllNames ? " or plain object" : ""}.`);
+      }
+      return Object.freeze(
+        elems.map((elRt, i): Canonical => {
+          const el = rawItems[i];
+          const label = rt.elementNames?.[i] ? `${what}.${rt.elementNames[i]}` : `${what}[${i}]`;
+          if (el === null) {
+            if (!elRt.nullable) return fail("E-TYPE", `${label} is ${elRt.text}, and null is not allowed (use t.Nullable(...)).`);
+            return null;
+          }
+          const base: RType = elRt.nullable ? { ...elRt, nullable: false } : elRt;
+          return canonical(el, base, label);
+        }),
+      );
+    }
+    case "map": {
+      const keyRt = rt.key;
+      const valRt = rt.item;
+      if (!keyRt || !keyRt.text || !valRt || !valRt.text) {
+        return fail("E-TYPE", `${what} has composite type ${rt.text} and cannot accept a bare JavaScript literal.`, {
+          suggestion: "Construct a Map with a ClickHouse expression such as fn.map(k, v) or sql`...`.",
+        });
+      }
+      if (keyRt.nullable) {
+        return fail("E-TYPE", `${what} has Nullable Map key type ${keyRt.text}, which ClickHouse does not allow.`);
+      }
+      if (
+        keyRt.kind === "json" || keyRt.kind === "opaque" || keyRt.kind === "any" ||
+        valRt.kind === "json" || valRt.kind === "opaque" || valRt.kind === "any"
+      ) {
+        return fail("E-TYPE", `${what} has composite type ${rt.text} and cannot accept a bare JavaScript literal.`, {
+          suggestion: "Construct a Map with a ClickHouse expression such as fn.map(k, v) or sql`...`.",
+        });
+      }
+      let rawEntries: readonly (readonly [unknown, unknown])[];
+      if (value instanceof Map) {
+        rawEntries = [...value.entries()];
+      } else if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+        const proto = Object.getPrototypeOf(value);
+        if (proto !== Object.prototype && proto !== null) {
+          return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not a plain object or Map.`);
+        }
+        if (
+          keyRt.kind === "int" || keyRt.kind === "float" || keyRt.kind === "bool" ||
+          keyRt.kind === "array" || keyRt.kind === "tuple" || keyRt.kind === "map"
+        ) {
+          return fail("E-TYPE", `${what} has non-string Map key type ${keyRt.text}, and a plain JavaScript object only has string keys.`, {
+            suggestion: "Pass a JavaScript Map instance such as new Map([[key, value]]) instead of a plain object.",
+          });
+        }
+        rawEntries = Object.entries(value as Record<string, unknown>);
+      } else {
+        return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not a plain object or Map.`);
+      }
+      const baseVal: RType = valRt.nullable ? { ...valRt, nullable: false } : valRt;
+      const seenKeys = new Set<string>();
+      const out: (readonly [Canonical, Canonical])[] = [];
+      for (let i = 0; i < rawEntries.length; i++) {
+        const [rawK, rawV] = rawEntries[i]!;
+        if (rawK === null || rawK === undefined) {
+          return fail("E-TYPE", `${what} key[${i}] is ${keyRt.text}, and null/undefined is not allowed as a Map key.`);
+        }
+        const ck = canonical(rawK, keyRt, `${what} key[${i}]`);
+        const kId = JSON.stringify(ck);
+        if (seenKeys.has(kId)) {
+          return fail("E-TYPE", `${what} contains duplicate Map key ${show(rawK)}.`);
+        }
+        seenKeys.add(kId);
+        let cv: Canonical;
+        if (rawV === null) {
+          if (!valRt.nullable) return fail("E-TYPE", `${what}[${show(rawK)}] is ${valRt.text}, and null is not allowed (use t.Nullable(...)).`);
+          cv = null;
+        } else {
+          cv = canonical(rawV, baseVal, `${what}[${show(rawK)}]`);
+        }
+        out.push(Object.freeze([ck, cv] as const));
+      }
+      return Object.freeze(out);
+    }
     case "json":
       return fail("E-TYPE", `${what} has composite type ${rt.text} and cannot accept a bare JavaScript literal.`, {
-        suggestion:
-          rt.kind === "map"
-            ? "Construct a Map with a ClickHouse expression such as fn.map(k, v) or sql`...`."
-            : rt.kind === "tuple"
-              ? "Construct a Tuple with a ClickHouse expression such as fn.tuple(...) or sql`...`."
-              : "Construct a JSON value with a ClickHouse expression such as lit('{...}', t.String).cast(t.JSON) or sql`...`.",
+        suggestion: "Construct a JSON value with a ClickHouse expression such as lit('{...}', t.String).cast(t.JSON) or sql`...`.",
       });
     case "opaque":
       return fail(
