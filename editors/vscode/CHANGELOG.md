@@ -2,6 +2,13 @@
 
 All notable changes to the **chdf — ClickHouse Typed Analytics** VS Code / OpenVSX extension are documented in this file.
 
+## [0.4.0-beta.1] — 2026-12-26
+
+### Added
+
+- **Synced `@chdf/chdf/ts-plugin` and TextMate formula grammar with `0.4.0-beta.1` DSL** (`#568`, `#576`, `#580`, `#619`, `decisions/0187`, `decisions/0211`): Added completions, hovers, and formula syntax highlighting for SQL infix `is [not] null` / `[not] like` / `[not] ilike`, `??` nullish coalescing, `cast()`, `not(...)`, in-formula `.over()` / `.cum()` / `.roll(preceding, following)`, `quantiles`, `topK`, `windowFunnel`, `lag`, `lead`, `eqNullSafe`, `inRange`, `widen`, `dt.parse({ type, tz, format })`, `sample()`, `unpivot()`, `withTotals()`, `withRollup()`, `withCube()`, `pivot()`, and dual-mode domain pack transforms.
+- **Updated `UnopenedTable` & `ts-plugin` verb parity** (`#568`): Added missing 0.4.x verbs to `UnopenedTable` and `ts-plugin` completion/hover providers, aligned `LocalFrame` and `Table` serialization completions (`toSerializableRows`, `toJson`, `toCsv`, `toNdjson`), and updated offline bundled guide docs (`chdf.guide`).
+
 ## [0.4.0-beta.0] — 2026-12-21
 
 ### Added
