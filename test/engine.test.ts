@@ -11144,4 +11144,127 @@ test("L5, L8, L9, L10, S1, S23, S25 [fixture]: live ClickHouse & toLocal() parit
   }
 });
 
+test("L4, L5, L8/wire, L9 [fixture]: native JSON & nested Array/Map/Tuple JSON, Frame.describe(), and nested Array(Array(T)) params hold L4 Arrow/RowBinary parity and JIT invariance (#652)", async () => {
+  const dbName = `chdf_w1a_652_${Date.now().toString(36)}`;
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  try {
+    db.exec(`CREATE TABLE ${dbName}.semi (
+      id UInt32,
+      doc JSON,
+      docs Array(JSON),
+      mp Map(String, JSON),
+      tup Tuple(Int32, JSON),
+      ntup Tuple(k Int32, v JSON),
+      pt Point,
+      pts Array(Point),
+      vr Variant(String, Int64),
+      dy Dynamic
+    ) ENGINE = Memory`);
+    db.exec(`INSERT INTO ${dbName}.semi VALUES
+      (1, '{"a":1,"b":"hi"}', ['{"x":1}', '{}'], map('k1', '{"m":10}'), (10, '{"t":1}'), (10, '{"t":1}'), (1.5, 2.5), [(1.5, 2.5)], CAST('hello', 'Variant(String, Int64)'), CAST('dyn1', 'Dynamic')),
+      (2, '{"a":1,"b":"hi"}', [], map(), (20, '{"t":2}'), (20, '{"t":2}'), (3.0, 4.0), [], CAST(toInt64(99), 'Variant(String, Int64)'), CAST(toInt64(7), 'Dynamic')),
+      (3, '{}', ['{"y":"café 😀"}'], map('k2', '{"m":20}'), (30, '{}'), (30, '{}'), (0.0, 0.0), [(0.0, 0.0)], CAST(NULL, 'Variant(String, Int64)'), CAST(NULL, 'Dynamic'))`);
+
+    const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: [dbName] });
+    try {
+      const f = conn.db[dbName]!.semi!.sortBy("id");
+      for (const settings of [undefined, { min_count_to_compile_expression: 0 }] as const) {
+        const tag = settings ? "JIT" : "default";
+        const arrowRes = await f.collect({ cache: false, ...(settings ? { settings } : {}) });
+        assert.equal(arrowRes.meta.schemaDrift, undefined, `${tag} Arrow schemaDrift`);
+        assert.equal(arrowRes.numRows, 3);
+        assert.equal(arrowRes.col("doc").get(0), '{"a":1,"b":"hi"}');
+        assert.equal(arrowRes.col("doc").get(2), "{}");
+        assert.deepEqual(arrowRes.col("docs").get(0), ['{"x":1}', "{}"]);
+        assert.deepEqual(arrowRes.col("docs").get(1), []);
+        assert.deepEqual(arrowRes.col("docs").get(2), ['{"y":"café 😀"}']);
+        assert.equal((arrowRes.col("mp").get(0) as Map<string, string>).get("k1"), '{"m":10}');
+        assert.equal((arrowRes.col("mp").get(1) as Map<string, string>).size, 0);
+        assert.deepEqual(arrowRes.col("tup").get(0), [10, '{"t":1}']);
+        assert.deepEqual(arrowRes.col("ntup").get(0), [10, '{"t":1}']);
+        assert.equal(arrowRes.col("pt").get(0), "(1.5,2.5)");
+        assert.equal(arrowRes.col("vr").get(0), "hello");
+        assert.equal(arrowRes.col("vr").get(1), "99");
+        assert.equal(arrowRes.col("dy").get(0), "dyn1");
+
+        const rbRes = await f.head(10, { cache: false, ...(settings ? { settings } : {}) });
+        assert.equal(rbRes.meta.schemaDrift, undefined, `${tag} RB schemaDrift`);
+        assert.deepEqual(
+          rbRes.columns.map((c) => [c.name, c.typeText]),
+          arrowRes.columns.map((c) => [c.name, c.typeText]),
+          `${tag} L4 schema parity`,
+        );
+        assert.deepEqual(rbRes.toObjects(), arrowRes.toObjects(), `${tag} L4 row parity`);
+      }
+
+      // Explicit Array(opaque("Point")) projects element-wise across ArrowStream & RowBinary.
+      const ptsRef = tableRef(dbName, "semi", { id: t.UInt32, pts: t.Array(t.opaque("Point")) });
+      const ptsArrow = await conn.attach(ptsRef).sortBy("id").collect({ cache: false });
+      const ptsRb = await conn.attach(ptsRef).sortBy("id").head(10, { cache: false });
+      assert.equal(ptsArrow.meta.schemaDrift, undefined);
+      assert.deepEqual(ptsArrow.col("pts").get(0), ["(1.5,2.5)"]);
+      assert.deepEqual(ptsRb.toObjects(), ptsArrow.toObjects());
+
+      // Nullable(JSON) from argMaxOrNull preserves NULL and JSON values cleanly.
+      const aggJson = await conn.db[dbName]!.semi!.agg((r) => ({
+        hit: r.doc!.argMax(r.id!),
+        miss: r.doc!.argMax(r.id!).where(r.id!.gt(999)),
+      })).collect({ cache: false });
+      assert.equal(aggJson.meta.schemaDrift, undefined);
+      assert.equal(aggJson.col("hit").get(0), "{}");
+      assert.equal(aggJson.col("miss").get(0), null);
+
+      // Frame.describe() succeeds on JSON, Array(JSON), Map(String, JSON), Tuple, Point, and Variant.
+      const prof = await f.describe({ cache: false });
+      const docSum = prof.columns.find((c) => c.column === "doc");
+      assert.equal(docSum?.typeText, "JSON");
+      assert.equal(docSum?.distinct.count, 2n);
+      assert.equal(docSum?.top[0]?.value, '{"a":1,"b":"hi"}');
+      assert.equal(docSum?.top[0]?.count, "2");
+
+      // H-06: Nested 2D & 3D array query parameters bind cleanly across ArrowStream and RowBinary.
+      const nRef = tableRef(dbName, "semi", { id: t.UInt32 });
+      const nestedFrame = conn.attach(nRef)
+        .filter((r) => r.id.eq(1))
+        .select(() => ({
+          i2: param("i2", t.Array(t.Array(t.Int32))),
+          ni2: param("ni2", t.Array(t.Array(t.Nullable(t.Int32)))),
+          f2: param("f2", t.Array(t.Array(t.Float64))),
+          nf2: param("nf2", t.Array(t.Array(t.Nullable(t.Float64)))),
+          d2: param("d2", t.Array(t.Array(t.Decimal(10, 2)))),
+          s2: param("s2", t.Array(t.Array(t.String))),
+          dt2: param("dt2", t.Array(t.Array(t.Date))),
+          i3: param("i3", t.Array(t.Array(t.Array(t.Int32)))),
+        }))
+        .bind({
+          i2: [[1, 2], [3], []],
+          ni2: [[1, null], [3]],
+          f2: [[1.5, 2.5], [3.25]],
+          nf2: [[1.5, null], [2.5]],
+          d2: [["1.25", "-2.50"], ["3.50"]],
+          s2: [["a", "b'c", "d\\e", "f\ng"], ["café 😀"]],
+          dt2: [["2026-01-15"], ["1970-01-01"]],
+          i3: [[[1, 2], []], [[3]]],
+        } as unknown as Record<string, never>);
+      const nArrow = await nestedFrame.collect({ cache: false });
+      const nRb = await nestedFrame.head(5, { cache: false });
+      assert.deepEqual(nArrow.col("i2").get(0), [[1, 2], [3], []]);
+      assert.deepEqual(nArrow.col("ni2").get(0), [[1, null], [3]]);
+      assert.deepEqual(nArrow.col("f2").get(0), [[1.5, 2.5], [3.25]]);
+      assert.deepEqual(nArrow.col("nf2").get(0), [[1.5, null], [2.5]]);
+      assert.deepEqual((nArrow.col("d2").get(0) as readonly (readonly { toString(): string }[])[]).map((r) => r.map((v) => v.toString())), [["1.25", "-2.50"], ["3.50"]]);
+      assert.deepEqual(nArrow.col("s2").get(0), [["a", "b'c", "d\\e", "f\ng"], ["café 😀"]]);
+      assert.deepEqual((nArrow.col("dt2").get(0) as readonly (readonly { toISOString(): string }[])[]).map((r) => r.map((v) => v.toISOString())), [["2026-01-15"], ["1970-01-01"]]);
+      assert.deepEqual(nArrow.col("i3").get(0), [[[1, 2], []], [[3]]]);
+      assert.deepEqual(nRb.toObjects(), nArrow.toObjects());
+    } finally {
+      await conn.disconnect();
+    }
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+
+
 

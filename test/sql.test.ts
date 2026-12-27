@@ -1834,3 +1834,39 @@ test("S20, L8, L12, L15 [fixture]: join({ recordedAt: 'later' }) and asofJoin({ 
   assert.equal(code(() => l.join(r, { on: "sym", how: "semi", recordedAt: "later" })), "E-ROLE");
 });
 
+test("L4, L15 [fixture]: wireSql recursively projects native JSON and opaque columns inside Array, Map, and Tuple while leaving plain plans unchanged (#652)", () => {
+  // Plain scalar/composite plan without JSON or opaque keeps wireSql === sql.
+  const plain = trades.select("symbol", "qty").sql();
+  assert.equal(plain.wireSql, plain.sql);
+
+  const tbl = tableRef("market", "json_wire_652", {
+    id: t.UInt32,
+    doc: t.JSON,
+    docs: t.Array(t.JSON),
+    docs2: t.Array(t.Array(t.JSON)),
+    mp: t.Map(t.String, t.JSON),
+    tup: t.Tuple(t.Int32, t.JSON),
+    ntup: t.Tuple({ k: t.Int32, v: t.JSON }),
+    pts: t.Array(t.opaque("Point")),
+  });
+
+  const compiled = tbl.sql();
+  assert.notEqual(compiled.wireSql, compiled.sql);
+  assert.match(compiled.wireSql, /_chdf_w\.`id` AS `id`/);
+  assert.match(compiled.wireSql, /toString\(_chdf_w\.`doc`\) AS `doc`/);
+  assert.match(compiled.wireSql, /arrayMap\(_chdf_x0 -> toString\(_chdf_x0\), _chdf_w\.`docs`\) AS `docs`/);
+  assert.match(compiled.wireSql, /arrayMap\(_chdf_x0 -> arrayMap\(_chdf_x1 -> toString\(_chdf_x1\), _chdf_x0\), _chdf_w\.`docs2`\) AS `docs2`/);
+  assert.match(compiled.wireSql, /mapApply\(\(_chdf_k0, _chdf_v0\) -> \(_chdf_k0, toString\(_chdf_v0\)\), _chdf_w\.`mp`\) AS `mp`/);
+  assert.match(compiled.wireSql, /tuple\(tupleElement\(_chdf_w\.`tup`, 1\), toString\(tupleElement\(_chdf_w\.`tup`, 2\)\)\) AS `tup`/);
+  assert.match(compiled.wireSql, /CAST\(tuple\(tupleElement\(_chdf_w\.`ntup`, 1\), toString\(tupleElement\(_chdf_w\.`ntup`, 2\)\)\), 'Tuple\(k Int32, v String\)'\) AS `ntup`/);
+  assert.match(compiled.wireSql, /arrayMap\(_chdf_x0 -> toString\(_chdf_x0\), _chdf_w\.`pts`\) AS `pts`/);
+
+  // Nullable(JSON) from argMaxOrNull also projects cleanly via toString.
+  const aggCompiled = tbl.agg((r) => ({ latestDoc: r.doc.argMax(r.id) })).sql();
+  assert.match(aggCompiled.wireSql, /toString\(_chdf_w\.`latestDoc`\) AS `latestDoc`/);
+
+  // Determinism (L15): equal inputs produce byte-identical wireSql.
+  assert.equal(tbl.sql().wireSql, compiled.wireSql);
+});
+
+

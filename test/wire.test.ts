@@ -1153,5 +1153,156 @@ test("L5, L10 [fixture]: Table.toSerializableRows(), toJson(), toCsv(), toNdjson
   assert.throws(() => tbl.toNdjson(), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
 });
 
+test("L5, L8/wire [fixture]: RowBinary decodes native JSON columns (typed paths, nested objects, arrays, Nullable, Int64/UInt64, Decimal, __proto__ safety, truncation) (#652)", async () => {
+  const bytes = await chdbRowBinary(`
+    SELECT
+      CAST('{}', 'JSON') AS j_empty,
+      CAST('{"a":1,"b":"hi","c":true,"d":1.5,"e":null}', 'JSON') AS j_basic,
+      CAST('{"a":{"b":{"c":1,"d":"café 😀"}},"arr":[1,"x",true,null,{"k":"v"}]}', 'JSON') AS j_nested,
+      CAST('{"u":18446744073709551615,"i":-9223372036854775808}', 'JSON') AS j_wide,
+      CAST('{"a":7,"b":null,"d":1.25}', 'JSON(a Int32, b Nullable(String), d Decimal(10, 2))') AS j_typed,
+      CAST('{"__proto__":{"polluted":1},"x":2}', 'JSON') AS j_proto,
+      CAST(NULL, 'Nullable(JSON)') AS j_null,
+      CAST('{"ok":1}', 'Nullable(JSON)') AS j_nonnull,
+      [CAST('{"k":1}', 'JSON'), CAST('{}', 'JSON')] AS j_arr,
+      map('m', CAST('{"v":2}', 'JSON')) AS j_map,
+      (toInt32(9), CAST('{"t":3}', 'JSON')) AS j_tup
+  `);
+
+  const tbl = decodeRowBinary(bytes, emptyMeta());
+  assert.equal(tbl.numRows, 1);
+  assert.equal(tbl.col("j_empty").get(0), "{}");
+  assert.equal(tbl.col("j_basic").get(0), '{"a":1,"b":"hi","c":true,"d":1.5}');
+  assert.equal(tbl.col("j_nested").get(0), '{"a":{"b":{"c":1,"d":"café 😀"}},"arr":[1,"x",true,null,{"k":"v"}]}');
+  // 64-bit integers inside JSON stay exact (L5).
+  assert.equal(tbl.col("j_wide").get(0), '{"i":-9223372036854775808,"u":18446744073709551615}');
+  assert.equal(tbl.col("j_typed").get(0), '{"a":7,"b":null,"d":1.25}');
+  // __proto__ key is preserved in JSON without polluting Object.prototype.
+  assert.equal(tbl.col("j_proto").get(0), '{"__proto__":{"polluted":1},"x":2}');
+  assert.equal(({} as Record<string, unknown>)["polluted"], undefined);
+  assert.equal(tbl.col("j_null").get(0), null);
+  assert.equal(tbl.col("j_nonnull").get(0), '{"ok":1}');
+  assert.deepEqual(tbl.col("j_arr").get(0), ['{"k":1}', "{}"]);
+  assert.equal((tbl.col("j_map").get(0) as Map<string, string>).get("m"), '{"v":2}');
+  assert.deepEqual(tbl.col("j_tup").get(0), [9, '{"t":3}']);
+
+  // Truncated RowBinary JSON payload fails cleanly with E-STREAM-TRUNCATED.
+  const truncatedBytes = bytes.subarray(0, bytes.length - 3);
+  assert.throws(() => decodeRowBinary(truncatedBytes, emptyMeta()), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED");
+});
+
+test("L8/wire [fixture]: nested Array(Array(T)) and 3D array params format cleanly and encodeHttpRequest preserves non-root pathnames (#652)", async () => {
+  // H-06: wireParams + paramText for 2D/3D arrays across ints, floats, decimals, bools, strings, dates, and nulls.
+  const wp = wireParams({
+    params: [
+      { name: "i2", type: "Array(Array(Int32))", value: [["1", "2"], ["3"], []] as never },
+      { name: "ni2", type: "Array(Array(Nullable(Int32)))", value: [["1", null], ["3"]] as never },
+      { name: "f2", type: "Array(Array(Float64))", value: [["1.5", "2.5"], ["3.25"]] as never },
+      { name: "nf2", type: "Array(Array(Nullable(Float64)))", value: [["1.5", null], ["2.5"]] as never },
+      { name: "d2", type: "Array(Array(Decimal(10, 2)))", value: [["1.25", "-2.50"], ["3.50"]] as never },
+      { name: "b2", type: "Array(Array(Bool))", value: [["true", "false"], ["true"]] as never },
+      { name: "s2", type: "Array(Array(String))", value: [["a", "b'c", "d\\e"], ["z"]] as never },
+      { name: "ns2", type: "Array(Array(Nullable(String)))", value: [["a", null], ["b"]] as never },
+      { name: "dt2", type: "Array(Array(Date))", value: [["20468"], ["0"]] as never },
+      { name: "i3", type: "Array(Array(Array(Int32)))", value: [[["1", "2"], []], [["3"]]] as never },
+    ],
+    unbound: [{ name: "opt2", type: "Array(Array(Int32))", required: false, many: false }],
+  } as never);
+
+  assert.equal(paramText(wp["i2"]), "[[1,2],[3],[]]");
+  assert.equal(paramText(wp["ni2"]), "[[1,NULL],[3]]");
+  assert.equal(paramText(wp["f2"]), "[[1.5,2.5],[3.25]]");
+  assert.equal(paramText(wp["nf2"]), "[[1.5,NULL],[2.5]]");
+  assert.equal(paramText(wp["d2"]), "[[1.25,-2.50],[3.50]]");
+  assert.equal(paramText(wp["b2"]), "[[true,false],[true]]");
+  assert.equal(paramText(wp["s2"]), "[['a','b\\'c','d\\\\e'],['z']]");
+  assert.equal(paramText(wp["ns2"]), "[['a',NULL],['b']]");
+  assert.equal(paramText(wp["dt2"]), "[['2026-01-15'],['1970-01-01']]");
+  assert.equal(paramText(wp["i3"]), "[[[1,2],[]],[[3]]]");
+  assert.equal(paramText(wp["opt2"]), "[]");
+
+  // Non-nullable nested Float array with NULL still refuses cleanly with E-CAPABILITY.
+  assert.throws(
+    () => wireParams({ params: [{ name: "bad", type: "Array(Array(Float64))", value: [["1.5", null]] as never }] } as never),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-CAPABILITY",
+  );
+
+  // L-03: encodeHttpRequest preserves non-root pathnames without appending an extraneous trailing slash.
+  const proxyUrl = validateBaseUrl("http://127.0.0.1:4173/ch-proxy");
+  const proxyReq = await encodeHttpRequest({ baseUrl: proxyUrl, sql: "SELECT 1", params: { s: "ok" } });
+  assert.equal(proxyReq.url, "http://127.0.0.1:4173/ch-proxy?param_s=ok");
+  const proxyBare = await encodeHttpRequest({ baseUrl: proxyUrl, sql: "SELECT 1" });
+  assert.equal(proxyBare.url, "http://127.0.0.1:4173/ch-proxy");
+  const proxyMp = await encodeHttpRequest({
+    baseUrl: proxyUrl,
+    sql: "SELECT {s:String}",
+    params: { s: "x".repeat(MULTIPART_THRESHOLD + 10) },
+    queryId: "q-proxy",
+  });
+  assert.equal(proxyMp.multipart, true);
+  assert.equal(proxyMp.url, "http://127.0.0.1:4173/ch-proxy?query_id=q-proxy");
+
+  const slashUrl = validateBaseUrl("http://127.0.0.1:4173/ch-proxy/");
+  const slashReq = await encodeHttpRequest({ baseUrl: slashUrl, sql: "SELECT 1", params: { s: "ok" } });
+  assert.equal(slashReq.url, "http://127.0.0.1:4173/ch-proxy/?param_s=ok");
+
+  const rootUrl = validateBaseUrl("http://127.0.0.1:8123");
+  const rootReq = await encodeHttpRequest({ baseUrl: rootUrl, sql: "SELECT 1", params: { s: "ok" } });
+  assert.equal(rootReq.url, "http://127.0.0.1:8123/?param_s=ok");
+
+  // Live ClickHouse round-trip for nested array params when reachable.
+  if (await liveReachable()) {
+    const liveBase = validateBaseUrl(LIVE_URL);
+    const req = await encodeHttpRequest({
+      baseUrl: liveBase,
+      sql: "SELECT {i2:Array(Array(Int32))} AS i2, {ni2:Array(Array(Nullable(Int32)))} AS ni2, {s2:Array(Array(String))} AS s2, {dt2:Array(Array(Date))} AS dt2, {i3:Array(Array(Array(Int32)))} AS i3 FORMAT RowBinaryWithNamesAndTypes",
+      params: { i2: wp["i2"], ni2: wp["ni2"], s2: wp["s2"], dt2: wp["dt2"], i3: wp["i3"] },
+      settings: { wait_end_of_query: "1" },
+    });
+    const res = await fetch(req.url, { method: req.method, headers: req.headers, body: req.body, redirect: req.redirect });
+    assert.equal(res.status, 200);
+    const tbl = decodeRowBinary(new Uint8Array(await res.arrayBuffer()), emptyMeta());
+    assert.deepEqual(tbl.col("i2").get(0), [[1, 2], [3], []]);
+    assert.deepEqual(tbl.col("ni2").get(0), [[1, null], [3]]);
+    assert.deepEqual(tbl.col("s2").get(0), [["a", "b'c", "d\\e"], ["z"]]);
+    assert.deepEqual((tbl.col("dt2").get(0) as readonly (readonly { toISOString(): string }[])[]).map((r) => r.map((d) => d.toISOString())), [["2026-01-15"], ["1970-01-01"]]);
+    assert.deepEqual(tbl.col("i3").get(0), [[[1, 2], []], [[3]]]);
+  }
+});
+
+test("L8/wire [fixture]: findExceptionBlock decodes UTF-8 non-ASCII mid-stream ClickHouse exceptions losslessly with byte-length verification (#652)", () => {
+  const enc = new TextEncoder();
+  const utf8Msg = "Code: 395. DB::Exception: ошибка café 日本語 😀\n";
+  const msgBytes = enc.encode(utf8Msg);
+  assert.ok(msgBytes.byteLength > utf8Msg.length, "multi-byte UTF-8 message must have byte length > UTF-16 length");
+
+  const tag = "a1b2c3d4e5f60708";
+  const block = enc.encode(`\r\n__exception__\r\n${tag}\r\n${utf8Msg}${msgBytes.byteLength} ${tag}\r\n__exception__\r\n`);
+  // Prepend arbitrary non-UTF-8 binary Arrow/RowBinary prefix bytes before the exception block.
+  const prefix = new Uint8Array([0xff, 0xfe, 0x80, 0x00, 0xc3, 0x28]);
+  const payload = new Uint8Array(prefix.length + block.length);
+  payload.set(prefix, 0);
+  payload.set(block, prefix.length);
+
+  // Tagged mode verifies exact UTF-8 byte length and decodes cleanly without mojibake.
+  assert.deepEqual(findExceptionBlock(payload, tag), { message: utf8Msg, lengthOk: true });
+
+  // Tagless mode verifies structural match + exact UTF-8 byte length and decodes cleanly.
+  assert.deepEqual(findExceptionBlock(payload, null), { message: utf8Msg, lengthOk: true });
+
+  // Truncated tagged block without closing trailer still decodes UTF-8 without mojibake.
+  const partialBlock = enc.encode(`\r\n__exception__\r\n${tag}\r\n${utf8Msg}`);
+  const partialPayload = new Uint8Array(prefix.length + partialBlock.length);
+  partialPayload.set(prefix, 0);
+  partialPayload.set(partialBlock, prefix.length);
+  assert.deepEqual(findExceptionBlock(partialPayload, tag), { message: utf8Msg.trim(), lengthOk: false });
+
+  // Wrong byte length (e.g., UTF-16 length instead of UTF-8 byte length) is flagged in tagged mode and rejected in tagless mode.
+  const badLenBlock = enc.encode(`\r\n__exception__\r\n${tag}\r\n${utf8Msg}${utf8Msg.length} ${tag}\r\n__exception__\r\n`);
+  assert.deepEqual(findExceptionBlock(badLenBlock, tag), { message: utf8Msg, lengthOk: false });
+  assert.equal(findExceptionBlock(badLenBlock, null), null);
+});
+
+
 
 

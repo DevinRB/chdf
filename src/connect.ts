@@ -92,7 +92,7 @@ import { STATEMENTS, snapshotOf, type Row as PullRow } from "./pull.ts";
 import { BYTE_SIZE, IS_DETACHED, SLICE, WITH_META, unwrapDtype, type TableImpl } from "./result.ts";
 import { decodeRowBinary, decodeRowBinaryRaw, parseDtype } from "./rowbinary.ts";
 import { registerTableSemantics } from "./semantics.ts";
-import { quote as quoteIdent, userName, type Col, type Compiled, type CompiledCheck } from "./sql.ts";
+import { needsWireCast, quote as quoteIdent, userName, wireTypeText, type Col, type Compiled, type CompiledCheck } from "./sql.ts";
 import { given, isPlainObject, takes } from "./takes.ts";
 import {
   HTTP_SESSION_PARAMS,
@@ -596,10 +596,15 @@ function collectSources(root: PlanNode): readonly string[] {
 
 /** Expected offline schema for `meta.schemaDrift` (§6.2). */
 function expectedColumnsOf(frame: Fr): readonly ResultColumn[] | undefined {
-  const list = frame.cols.filter((c) => c.rt.kind !== "any" && c.rt.kind !== "opaque").map((c) => {
-    const typeText = c.rt.nullable ? `Nullable(${c.rt.text})` : c.rt.text;
-    return { name: c.name, typeText, dtype: parseDtype(typeText) };
-  });
+  const list: ResultColumn[] = [];
+  for (const c of frame.cols) {
+    if (c.rt.kind === "any" || c.rt.kind === "opaque") continue;
+    const typeText = needsWireCast(c.rt)
+      ? wireTypeText(c.rt)
+      : c.rt.nullable ? `Nullable(${c.rt.text})` : c.rt.text;
+    if (!typeText) continue;
+    list.push({ name: c.name, typeText, dtype: parseDtype(typeText) });
+  }
   return list.length ? list : undefined;
 }
 
@@ -765,6 +770,49 @@ function canonicalTextValue(val: unknown): CanonicalText | null {
 
 const isOrderable = (d: ChDtype): boolean => /^(int|float|decimal|bool|string|date|datetime|datetime64|uuid|ipv4|ipv6)$/.test(unwrapDtype(d).kind);
 const isNumeric = (d: ChDtype): boolean => /^(int|float|decimal)$/.test(unwrapDtype(d).kind);
+
+function needsWireCastDtype(d: ChDtype): boolean {
+  if (d.kind === "nullable" || d.kind === "lowCardinality" || d.kind === "simpleAggregateFunction") {
+    return needsWireCastDtype(d.inner);
+  }
+  if (d.kind === "opaque" || d.kind === "json") return true;
+  if (d.kind === "array") return needsWireCastDtype(d.item);
+  if (d.kind === "map") return needsWireCastDtype(d.key) || needsWireCastDtype(d.value);
+  if (d.kind === "tuple") return d.elements.some((el) => needsWireCastDtype(el.dtype));
+  return false;
+}
+
+function wireProjectDtype(expr: string, d: ChDtype, depth = 0): string {
+  if (d.kind === "lowCardinality" || d.kind === "simpleAggregateFunction") {
+    return wireProjectDtype(expr, d.inner, depth);
+  }
+  if (!needsWireCastDtype(d)) return expr;
+  if (d.kind === "nullable") {
+    const inner = unwrapDtype(d.inner);
+    if (inner.kind === "opaque" || inner.kind === "json") return `toString(${expr})`;
+    return `if(isNull(${expr}), NULL, ${wireProjectDtype(`assumeNotNull(${expr})`, d.inner, depth)})`;
+  }
+  if (d.kind === "opaque" || d.kind === "json") return `toString(${expr})`;
+  if (d.kind === "array") {
+    const v = `_chdf_x${depth}`;
+    return `arrayMap(${v} -> ${wireProjectDtype(v, d.item, depth + 1)}, ${expr})`;
+  }
+  if (d.kind === "map") {
+    const k = `_chdf_k${depth}`;
+    const v = `_chdf_v${depth}`;
+    const kExpr = needsWireCastDtype(d.key) ? wireProjectDtype(k, d.key, depth + 1) : k;
+    const vExpr = needsWireCastDtype(d.value) ? wireProjectDtype(v, d.value, depth + 1) : v;
+    return `mapApply((${k}, ${v}) -> (${kExpr}, ${vExpr}), ${expr})`;
+  }
+  if (d.kind === "tuple") {
+    const elems = d.elements.map((el, i) => {
+      const elemExpr = `tupleElement(${expr}, ${i + 1})`;
+      return needsWireCastDtype(el.dtype) ? wireProjectDtype(elemExpr, el.dtype, depth + 1) : elemExpr;
+    });
+    return `tuple(${elems.join(", ")})`;
+  }
+  return expr;
+}
 
 function canonicalHeaders(headers?: Readonly<Record<string, string>>): string {
   if (!headers) return "";
@@ -1472,6 +1520,9 @@ export function buildConnection(
     ];
     if (frameCache?.ttl && capabilities.serverQueryCache) guard.push(["use_query_cache", "1"]);
     if (framed) guard.push(["framing_output_format", "JSONEachPacketBase64"]);
+    if (compiled.wireSql !== compiled.sql && canChangeSetting("output_format_json_quote_64bit_integers")) {
+      guard.push(["output_format_json_quote_64bit_integers", "0"]);
+    }
     return mergeSettings(mergeSettings(compiled.settings, user), guard);
   };
 
@@ -2774,7 +2825,7 @@ export function buildConnection(
         exprs.push(`minOrNull(${vRef}) AS \`_chdf_min_${i}\``, `maxOrNull(${vRef}) AS \`_chdf_max_${i}\``);
       }
       if (isNumeric(core)) exprs.push(`avgOrNull(toFloat64(${ref})) AS \`_chdf_mean_${i}\``);
-      if (top > 0 && core.kind !== "opaque") exprs.push(`topK(${top}, ${loadFactor}, 'counts')(${ref}) AS \`_chdf_top_${i}\``);
+      if (top > 0 && core.kind !== "opaque") exprs.push(`topK(${top}, ${loadFactor}, 'counts')(${wireProjectDtype(ref, col.dtype)}) AS \`_chdf_top_${i}\``);
     });
 
     const execQuery = wrappedCompiledQuery(compiled, `SELECT ${exprs.join(", ")} FROM (`, ") AS _chdf_d", settings);

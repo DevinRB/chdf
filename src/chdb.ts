@@ -168,6 +168,14 @@ function normalizeExecValue(value: unknown, nested = false): unknown {
     return value;
   }
   if (typeof value === "bigint") return nested ? value : value.toString();
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    if (!Number.isFinite(ms)) fail("E-TYPE", "Invalid Date passed to exec() parameter.");
+    return ms % 1000 === 0 ? instantWire(BigInt(ms / 1000), 0) : instantWire(BigInt(ms), 3);
+  }
+  if (isDateVal(value)) return civilDate(BigInt(value.days)).text;
+  if (isInstantVal(value)) return instantWire(value.ticks, value.precision);
+  if (isDecimalVal(value)) return String(value);
   if (Array.isArray(value)) return value.map((item) => normalizeExecValue(item, true));
   if (value instanceof TupleParam) return new TupleParam(value.values.map((item) => normalizeExecValue(item, true)));
   if (value instanceof Map) {
@@ -528,6 +536,7 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
         throw new ChdfError("E-CAPABILITY", "Sealed queries require an endpoint transport.");
       }
       const query = request.query;
+      const execSql = (query.wireSql || query.sql).replace(/(?:\s+FORMAT\s+\S+)?\s*;?\s*$/i, "");
       const codec: Codec = query.codec;
       const format: "RowBinaryWithNamesAndTypes" | "ArrowStream" =
         codec === "row_binary" ? "RowBinaryWithNamesAndTypes" : "ArrowStream";
@@ -573,8 +582,8 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
               for (const name of applied) session.query(`SET ${name} = ${formatSettingLiteral(perQuery[name]!)}`, "Null");
               try {
                 const res = hasParams
-                  ? await session.queryBindAsync(query.sql, params, opts)
-                  : await session.queryAsync(query.sql, opts);
+                  ? await session.queryBindAsync(execSql, params, opts)
+                  : await session.queryAsync(execSql, opts);
                 yield res.bytes();
               } finally {
                 resetSettingsBestEffort(session, applied);
@@ -589,8 +598,8 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
             try {
               const streamOpts = request.signal ? { format, signal: request.signal } : { format };
               stream = hasParams
-                ? session.queryStreamBind!(query.sql, params, streamOpts)
-                : session.queryStream!(query.sql, streamOpts);
+                ? session.queryStreamBind!(execSql, params, streamOpts)
+                : session.queryStream!(execSql, streamOpts);
               for await (const chunk of stream) {
                 if (request.signal?.aborted) {
                   throw request.signal.reason ?? new DOMException("Query was aborted.", "AbortError");
@@ -604,7 +613,7 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
               if (error instanceof ChdfError) throw error;
               if (request.signal?.aborted) throw request.signal.reason ?? new DOMException("Query was aborted.", "AbortError");
               const exc = parseServerException(error instanceof Error ? error.message : String(error));
-              const loc = mapServerErrorLocation(exc.message, query, query.sql);
+              const loc = mapServerErrorLocation(exc.message, query, execSql);
               throw new ChdfError("E-SERVER", exc.message, {
                 server: { code: exc.code, message: exc.message, queryId: request.queryId },
                 ...(loc?.verb !== undefined ? { verb: loc.verb } : {}),
@@ -628,12 +637,12 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
 
       let reply: { readonly bytes: Uint8Array; readonly elapsed: number; readonly rowsRead: number; readonly bytesRead: number };
       try {
-        reply = await runBytes(query.sql, params, format, perQuery, request.signal);
+        reply = await runBytes(execSql, params, format, perQuery, request.signal);
       } catch (error) {
         if (error instanceof ChdfError) throw error;
         if (request.signal?.aborted) throw request.signal.reason ?? new DOMException("Query was aborted.", "AbortError");
         const exc = parseServerException(error instanceof Error ? error.message : String(error));
-        const loc = mapServerErrorLocation(exc.message, query, query.sql);
+        const loc = mapServerErrorLocation(exc.message, query, execSql);
         throw new ChdfError("E-SERVER", exc.message, {
           server: { code: exc.code, message: exc.message, queryId: request.queryId },
           ...(loc?.verb !== undefined ? { verb: loc.verb } : {}),
