@@ -613,6 +613,9 @@ function hasUnbound(node: Formula, values: readonly unknown[]): boolean {
 }
 
 function isWindowedRankingCall(node: Extract<Formula, { kind: "call" | "op" }>, values: readonly unknown[]): boolean {
+  const isRanking = RANKING_SET.has(node.name) || node.name === "ntile" || node.name === "nthValue";
+  if (!isRanking) return false;
+  if (node.args.some((arg) => arg.kind === "named" && arg.key === "by")) return true;
   const idx =
     RANKING_SET.has(node.name) && node.args.length === 1 ? 0
     : node.name === "ntile" && node.args.length === 2 ? 1
@@ -655,13 +658,13 @@ const REDUCTION_NAMED_OPTS: Readonly<Record<string, readonly string[]>> = {
   first: ["orderBy"],
   last: ["orderBy"],
   ewm: ["halflife", "orderBy"],
-  rowNumber: ["orderBy"],
-  rank: ["orderBy"],
-  denseRank: ["orderBy"],
-  ntile: ["orderBy"],
-  percentRank: ["orderBy"],
-  cumeDist: ["orderBy"],
-  nthValue: ["orderBy"],
+  rowNumber: ["by", "orderBy"],
+  rank: ["by", "orderBy"],
+  denseRank: ["by", "orderBy"],
+  ntile: ["by", "orderBy"],
+  percentRank: ["by", "orderBy"],
+  cumeDist: ["by", "orderBy"],
+  nthValue: ["by", "orderBy"],
   topK: ["loadFactor"],
   windowFunnel: ["window", "on", "conditions", "mode"],
 };
@@ -905,48 +908,38 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
       if (args[2] instanceof Ex) return fail("E-TYPE", "topK() loadFactor must be a positive integer, not an expression (spec §5.4).");
       return target.topK(k, { loadFactor: valueOf(args[2]!) });
     }
-    if (RANKING_SET.has(name)) {
+    const buildRankingOpts = (orderArgs: readonly Part[], label: string): Record<string, unknown> | WindowSpecImpl | undefined => {
+      const byNode = named.get("by");
       const orderNode = named.get("orderBy");
-      if (orderNode && args.length > 0) fail("E-TYPE", `${name}() received both positional order keys and named orderBy.`);
-      if (args.length === 1 && named.size === 0 && isWindowSpecPart(args[0]!)) {
-        return ranking(name as "rowNumber", resolveWindowSpec(args[0]!.value, scope));
+      if (orderNode && orderArgs.length > 0) fail("E-TYPE", `${label}() received both positional order keys and named orderBy.`);
+      const winPart = orderArgs.find(isWindowSpecPart);
+      if (winPart) {
+        if (orderArgs.length !== 1 || named.size > 0) {
+          fail("E-TYPE", `${label}() cannot mix an interpolated WindowSpec with additional positional or named arguments.`);
+        }
+        return resolveWindowSpec(winPart.value, scope);
       }
+      const by = byNode ? evalKeyList(byNode, `Partition key of ${label}`) : undefined;
       const orderBy = orderNode
-        ? evalOrderList(orderNode, `Order key of ${name}`)
-        : args.length
-          ? args.map((p, i) => orderArg(p, `Order key ${i + 1} of ${name}`, scope))
+        ? evalOrderList(orderNode, `Order key of ${label}`)
+        : orderArgs.length
+          ? orderArgs.map((p, i) => orderArg(p, `Order key ${i + 1} of ${label}`, scope))
           : undefined;
-      return ranking(name as "rowNumber", orderBy !== undefined ? { orderBy } : undefined);
+      if (by === undefined && orderBy === undefined) return undefined;
+      return { ...(by !== undefined ? { by } : {}), ...(orderBy !== undefined ? { orderBy } : {}) };
+    };
+    if (RANKING_SET.has(name)) {
+      return ranking(name as "rowNumber", buildRankingOpts(args, name));
     }
     if (name === "ntile") {
       if (args.length < 1) return fail("E-TYPE", "ntile takes a bucket count and optional order keys in a formula: ntile(4, ts) (spec §5.4).");
       if (args[0] instanceof Ex) return fail("E-TYPE", "ntile bucket count must be a positive integer, not an expression (spec §5.4).");
-      const orderNode = named.get("orderBy");
-      if (orderNode && args.length > 1) fail("E-TYPE", "ntile() received both positional order keys and named orderBy.");
-      if (args.length === 2 && named.size === 0 && isWindowSpecPart(args[1]!)) {
-        return ranking("ntile", resolveWindowSpec(args[1]!.value, scope), valueOf(args[0]!));
-      }
-      const orderBy = orderNode
-        ? evalOrderList(orderNode, "Order key of ntile")
-        : args.length > 1
-          ? args.slice(1).map((p, i) => orderArg(p, `Order key ${i + 1} of ntile`, scope))
-          : undefined;
-      return ranking("ntile", orderBy !== undefined ? { orderBy } : undefined, valueOf(args[0]!));
+      return ranking("ntile", buildRankingOpts(args.slice(1), "ntile"), valueOf(args[0]!));
     }
     if (name === "nthValue") {
       if (args.length < 2) return fail("E-TYPE", "nthValue takes an expression, 1-based position n, and optional order keys: nthValue(x, 2, ts) (spec §5.4).");
       if (args[1] instanceof Ex) return fail("E-TYPE", "nthValue position must be a positive integer, not an expression (spec §5.4).");
-      const orderNode = named.get("orderBy");
-      if (orderNode && args.length > 2) fail("E-TYPE", "nthValue() received both positional order keys and named orderBy.");
-      if (args.length === 3 && named.size === 0 && isWindowSpecPart(args[2]!)) {
-        return nthValue(alone(args[0]!, "The first argument of nthValue"), valueOf(args[1]!), resolveWindowSpec(args[2]!.value, scope));
-      }
-      const orderBy = orderNode
-        ? evalOrderList(orderNode, "Order key of nthValue")
-        : args.length > 2
-          ? args.slice(2).map((p, i) => orderArg(p, `Order key ${i + 1} of nthValue`, scope))
-          : undefined;
-      return nthValue(alone(args[0]!, "The first argument of nthValue"), valueOf(args[1]!), orderBy !== undefined ? { orderBy } : undefined);
+      return nthValue(alone(args[0]!, "The first argument of nthValue"), valueOf(args[1]!), buildRankingOpts(args.slice(2), "nthValue"));
     }
     if (name === "ewm") {
       const hlNode = named.get("halflife");
@@ -1172,12 +1165,29 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
       if (p0 instanceof Ex) return fail("E-TYPE", "roll() first argument must be a row count (number) or duration string ('7d'), not an expression.");
       const v0 = valueOf(p0);
       const hasNamedBounds = named.has("rows") || named.has("window") || named.has("preceding") || named.has("following");
-      if (typeof v0 === "number") {
-        if (hasNamedBounds) fail("E-TYPE", ".roll() received both positional window bounds and named rows/window/preceding/following.");
-        if (pos.length >= 2) {
-          const p1 = build(pos[1]!);
-          if (isRollBoundPart(p1)) {
-            const v1 = valueOf(p1);
+      const isDurationBound = (v: unknown): boolean => typeof v === "string" || Array.isArray(v);
+      if (typeof v0 !== "number" && !isDurationBound(v0)) {
+        return fail("E-TYPE", `roll() first argument must be a row count (number) or duration string ('7d'), got ${typeof v0}.`);
+      }
+      if (hasNamedBounds) fail("E-TYPE", ".roll() received both positional window bounds and named rows/window/preceding/following.");
+      if (pos.length >= 2) {
+        const p1 = build(pos[1]!);
+        if (isRollBoundPart(p1)) {
+          const v1 = valueOf(p1);
+          if (isDurationBound(v0) || isDurationBound(v1)) {
+            if (pos.length > 3) fail("E-TYPE", "Time-based .roll(preceding, following, on) accepts at most one positional time column after the window durations.");
+            if (pos.length === 3) {
+              const p2 = build(pos[2]!);
+              if (isWindowSpecPart(p2)) {
+                if (isRollingSpec(p2.value)) fail("E-TYPE", ".roll() cannot combine positional (preceding, following) durations with a rolling WindowSpec.");
+                return target.roll(mergeWindowSpecOpts(p2.value, { preceding: v0, following: v1, ...namedOpts }));
+              }
+              if (named.has("on")) fail("E-TYPE", ".roll() received both positional time column and named on.");
+              opts["on"] = alone(p2, "The time column of .roll");
+            }
+            opts["preceding"] = v0;
+            opts["following"] = v1;
+          } else {
             if (pos.length === 3) {
               const p2 = build(pos[2]!);
               if (isWindowSpecPart(p2)) {
@@ -1192,7 +1202,9 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
             }
             opts["preceding"] = v0;
             opts["following"] = v1;
-          } else if (pos.length === 2) {
+          }
+        } else if (typeof v0 === "number") {
+          if (pos.length === 2) {
             if (isWindowSpecPart(p1)) {
               if (isRollingSpec(p1.value)) fail("E-TYPE", ".roll() cannot combine a positional row count with a rolling WindowSpec.");
               return target.roll(mergeWindowSpecOpts(p1.value, { rows: v0, ...namedOpts }));
@@ -1206,41 +1218,19 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
             opts["rows"] = v0;
           }
         } else {
-          opts["rows"] = v0;
-        }
-      } else if (typeof v0 === "string" || Array.isArray(v0)) {
-        if (hasNamedBounds) fail("E-TYPE", ".roll() received both positional window bounds and named window/rows/preceding/following.");
-        if (pos.length >= 2) {
-          const p1 = build(pos[1]!);
-          if (isRollBoundPart(p1)) {
-            const v1 = valueOf(p1);
-            if (pos.length > 3) fail("E-TYPE", "Time-based .roll(preceding, following, on) accepts at most one positional time column after the window durations.");
-            if (pos.length === 3) {
-              const p2 = build(pos[2]!);
-              if (isWindowSpecPart(p2)) {
-                if (isRollingSpec(p2.value)) fail("E-TYPE", ".roll() cannot combine positional (preceding, following) durations with a rolling WindowSpec.");
-                return target.roll(mergeWindowSpecOpts(p2.value, { preceding: v0, following: v1, ...namedOpts }));
-              }
-              if (named.has("on")) fail("E-TYPE", ".roll() received both positional time column and named on.");
-              opts["on"] = alone(p2, "The time column of .roll");
-            }
-            opts["preceding"] = v0;
-            opts["following"] = v1;
-          } else {
-            if (pos.length > 2) fail("E-TYPE", "Time-based .roll(window, on) accepts at most one positional time column after the window duration.");
-            if (isWindowSpecPart(p1)) {
-              if (isRollingSpec(p1.value)) fail("E-TYPE", ".roll() cannot combine a positional window duration with a rolling WindowSpec.");
-              return target.roll(mergeWindowSpecOpts(p1.value, { window: v0, ...namedOpts }));
-            }
-            if (named.has("on")) fail("E-TYPE", ".roll() received both positional time column and named on.");
-            opts["on"] = alone(p1, "The time column of .roll");
-            opts["window"] = v0;
+          if (pos.length > 2) fail("E-TYPE", "Time-based .roll(window, on) accepts at most one positional time column after the window duration.");
+          if (isWindowSpecPart(p1)) {
+            if (isRollingSpec(p1.value)) fail("E-TYPE", ".roll() cannot combine a positional window duration with a rolling WindowSpec.");
+            return target.roll(mergeWindowSpecOpts(p1.value, { window: v0, ...namedOpts }));
           }
-        } else {
+          if (named.has("on")) fail("E-TYPE", ".roll() received both positional time column and named on.");
+          opts["on"] = alone(p1, "The time column of .roll");
           opts["window"] = v0;
         }
+      } else if (typeof v0 === "number") {
+        opts["rows"] = v0;
       } else {
-        return fail("E-TYPE", `roll() first argument must be a row count (number) or duration string ('7d'), got ${typeof v0}.`);
+        opts["window"] = v0;
       }
     }
     return target.roll({ ...opts, ...namedOpts });
@@ -1281,12 +1271,12 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
             if (extraDefault) {
               if (named.size > 0) fail("E-TYPE", `${node.name}() cannot mix an interpolated WindowSpec with named arguments.`);
               checkPartitionSpec(resolved);
-              return { ...resolved, default: extraDefault.value };
+              return { window: resolved, default: extraDefault.value };
             }
             if (named.size === 0) return resolved;
             if (allowDefault && named.size === 1 && named.has("default")) {
               checkPartitionSpec(resolved);
-              return { ...resolved, default: evalDefault() };
+              return { window: resolved, default: evalDefault() };
             }
             return fail("E-TYPE", `${node.name}() cannot mix an interpolated WindowSpec with named arguments.`);
           };
