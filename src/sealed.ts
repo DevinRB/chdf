@@ -53,9 +53,11 @@ import type {
 import { paramName, typeText } from "./classify.ts";
 import { getArrowCodec } from "./codec.ts";
 import {
+  canonicalIpv6,
   civilDate,
   daysFromCivil,
   formatDecimal,
+  IPV4_RE,
   isDateValue,
   isDecimalValue,
   isInstantValue,
@@ -138,10 +140,10 @@ const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress headerTimeo
 const HASH_RE = /^[0-9a-f]{64}$/;
 const B64URL_RE = /^[A-Za-z0-9_-]+$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ISO_DATE_RE = /^(-?\d{4,6})-(\d{2})-(\d{2})$/;
-const ISO_INSTANT_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const ISO_INSTANT_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:?\d{2})$/;
 const WIRE_UTC_INSTANT_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?$/;
-const DECIMAL_RE = /^([+-]?)(\d+)(?:\.(\d+))?$/;
+const DECIMAL_RE = /^-?\d+(?:\.\d+)?$/;
 const ARROW_MIME = "application/vnd.apache.arrow.stream";
 const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
 const DEFAULT_CACHE_MAX_ENTRIES = 64;
@@ -1065,11 +1067,11 @@ const INT_BOUNDS: Readonly<Record<string, readonly [bigint, bigint]>> = {
   s256: [-(1n << 255n), (1n << 255n) - 1n], u256: [0n, (1n << 256n) - 1n],
 };
 
-function parseInstantTicks(raw: string, precision: number, what: string): string {
+function parseInstantTicks(raw: string, precision: number, what: string): bigint {
   const m = ISO_INSTANT_RE.exec(raw);
   if (!m) fail("E-TYPE", `${what}: instant ${JSON.stringify(raw)} must be ISO-8601 with zone designator (S15).`);
   const year = BigInt(m[1]!), month = BigInt(m[2]!), day = BigInt(m[3]!);
-  const hour = Number(m[4]), min = Number(m[5]), sec = Number(m[6]);
+  const hour = Number(m[4]), min = Number(m[5]), sec = m[6] === undefined ? 0 : Number(m[6]);
   if (month < 1n || month > 12n || day < 1n || day > 31n || hour > 23 || min > 59 || sec > 59) {
     fail("E-TYPE", `${what}: invalid instant ${JSON.stringify(raw)}.`);
   }
@@ -1082,25 +1084,36 @@ function parseInstantTicks(raw: string, precision: number, what: string): string
   const zone = m[8]!;
   if (zone !== "Z") {
     const sign = zone[0] === "-" ? -1 : 1;
-    const zh = Number(zone.slice(1, 3)), zm = Number(zone.slice(4, 6));
+    const zh = Number(zone.slice(1, 3)), zm = Number(zone.slice(-2));
     if (zh > 23 || zm > 59) fail("E-TYPE", `${what}: invalid zone offset ${zone}.`);
     tzMin = sign * (zh * 60 + zm);
   }
   const epochSec = days * 86400n + BigInt(hour * 3600 + min * 60 + sec - tzMin * 60);
   const fracRaw = m[7] ?? "";
-  if (fracRaw.length > precision) fail("E-TYPE", `${what}: fractional digits exceed precision ${precision}.`);
+  if (fracRaw.length > precision && /[1-9]/.test(fracRaw.slice(precision))) {
+    fail("E-TYPE", `${what}: fractional digits exceed precision ${precision} (S15).`);
+  }
   const scale = 10n ** BigInt(precision);
-  const frac = precision === 0 ? 0n : BigInt(fracRaw.padEnd(precision, "0"));
-  return String(epochSec * scale + frac);
+  const frac = precision === 0 ? 0n : BigInt(fracRaw.slice(0, precision).padEnd(precision, "0"));
+  return epochSec * scale + frac;
+}
+
+function unwrapScalarDtype(dtype: ChDtype): { readonly inner: ChDtype; readonly nullable: boolean } {
+  let d = dtype;
+  let nullable = false;
+  while (d.kind === "nullable" || d.kind === "lowCardinality" || d.kind === "simpleAggregateFunction") {
+    if (d.kind === "nullable") nullable = true;
+    d = d.inner;
+  }
+  return { inner: d, nullable };
 }
 
 function canonicalScalar(value: unknown, dtype: ChDtype, typeStr: string, what: string): string | null {
+  const { inner: d, nullable } = unwrapScalarDtype(dtype);
   if (value === null) {
-    if (dtype.kind !== "nullable") fail("E-TYPE", `${what} (${typeStr}) is not Nullable.`);
+    if (!nullable) fail("E-TYPE", `${what} (${typeStr}) is not Nullable.`);
     return null;
   }
-  let d = dtype;
-  while (d.kind === "nullable" || d.kind === "lowCardinality" || d.kind === "simpleAggregateFunction") d = d.inner;
 
   switch (d.kind) {
     case "enum": {
@@ -1135,25 +1148,20 @@ function canonicalScalar(value: unknown, dtype: ChDtype, typeStr: string, what: 
       return Object.is(value, -0) ? "-0" : String(value);
     case "decimal": {
       const s =
-        typeof value === "string" ? value
-        : typeof value === "bigint" ? String(value)
-        : typeof value === "number" && Number.isFinite(value) ? String(value)
+        typeof value === "bigint" ? String(value)
+        : typeof value === "number" && Number.isSafeInteger(value) ? String(value)
+        : typeof value === "string" && DECIMAL_RE.test(value) ? value
         : isDecimalValue(value) ? formatDecimal(value.unscaled, value.scale)
-        : fail("E-TYPE", `${what} expects a decimal value for ${typeStr}.`);
-      const m = DECIMAL_RE.exec(s);
-      if (!m) fail("E-TYPE", `${what}: ${JSON.stringify(s)} is not a valid decimal for ${typeStr}.`);
-      const intDigits = m[2]!.replace(/^0+/, "");
-      const fracDigits = (m[3] ?? "").replace(/0+$/, "");
-      if (fracDigits.length > d.scale || intDigits.length + d.scale > d.precision) {
-        fail("E-TYPE", `${what}: ${s} does not fit ${typeStr}.`);
+        : fail("E-TYPE", `${what} expects exact decimal text, a safe integer, bigint, or DecimalValue for ${typeStr} (S23).`);
+      const neg = s.startsWith("-");
+      const [digits = "0", decimals = ""] = (neg ? s.slice(1) : s).split(".");
+      const whole = digits.replace(/^0+(?=\d)/, "");
+      const frac = decimals.replace(/0+$/, "");
+      if (frac.length > d.scale || (whole !== "0" && whole.length + d.scale > d.precision)) {
+        fail("E-TYPE", `${what}: ${s} does not fit ${typeStr} (S23).`);
       }
-      if (isDecimalValue(value)) {
-        const neg = m[1] === "-";
-        const whole = intDigits || "0";
-        const out = d.scale === 0 ? whole : `${whole}.${fracDigits.padEnd(d.scale, "0")}`;
-        return neg && /[1-9]/.test(out) ? `-${out}` : out;
-      }
-      return s;
+      const out = d.scale === 0 ? whole : `${whole}.${frac.padEnd(d.scale, "0")}`;
+      return neg && /[1-9]/.test(out) ? `-${out}` : out;
     }
     case "string":
       if (typeof value !== "string") fail("E-TYPE", `${what} expects a string for ${typeStr}, not ${typeof value}.`);
@@ -1166,11 +1174,16 @@ function canonicalScalar(value: unknown, dtype: ChDtype, typeStr: string, what: 
       if (isDateValue(value)) {
         days = BigInt(value.days);
       } else if (value instanceof Date) {
-        if (Number.isNaN(value.getTime())) fail("E-TYPE", `${what}: invalid Date.`);
-        days = daysFromCivil(BigInt(value.getUTCFullYear()), BigInt(value.getUTCMonth() + 1), BigInt(value.getUTCDate()));
+        const ms = value.getTime();
+        if (!Number.isFinite(ms)) fail("E-TYPE", `${what}: invalid Date.`);
+        const msBig = BigInt(ms);
+        if (msBig % 86_400_000n !== 0n) {
+          fail("E-TYPE", `${what}: ${value.toISOString()} is not a UTC midnight calendar date for ${typeStr} (S15).`);
+        }
+        days = msBig / 86_400_000n;
       } else if (typeof value === "string") {
         const m = ISO_DATE_RE.exec(value);
-        if (!m) fail("E-TYPE", `${what}: expected YYYY-MM-DD for ${typeStr}, got ${JSON.stringify(value)}.`);
+        if (!m) fail("E-TYPE", `${what}: expected YYYY-MM-DD for ${typeStr}, got ${JSON.stringify(value)} (S15).`);
         const y = BigInt(m[1]!), mo = BigInt(m[2]!), da = BigInt(m[3]!);
         days = daysFromCivil(y, mo, da);
         const check = civilDate(days);
@@ -1185,41 +1198,44 @@ function canonicalScalar(value: unknown, dtype: ChDtype, typeStr: string, what: 
     case "datetime":
     case "datetime64": {
       const prec = d.kind === "datetime64" ? d.precision : 0;
+      const scale = 10n ** BigInt(prec);
+      let ticks: bigint;
       if (isInstantValue(value)) {
         const scaled = scaleInstantTicksExact(value.ticks, value.precision, prec);
         if (scaled === undefined) fail("E-TYPE", `${what}: ${value.toISOString()} has more precision than ${typeStr} (S15).`);
-        const second = 10n ** BigInt(prec);
-        const least = (a: bigint, b: bigint): bigint => (a < b ? a : b);
-        const [min, max] =
-          d.kind === "datetime64"
-            ? [-least(1n << 63n, 62_135_596_800n * second), least((1n << 63n) - 1n, 253_402_300_800n * second - 1n)]
-            : [0n, (1n << 32n) - 1n];
-        if (scaled < min || scaled > max) fail("E-TYPE", `${what}: ${value.toISOString()} is outside the range of ${typeStr}.`);
-        return String(scaled);
+        ticks = scaled;
+      } else if (value instanceof Date) {
+        const ms = value.getTime();
+        if (!Number.isFinite(ms)) fail("E-TYPE", `${what}: invalid Date.`);
+        const scaled = BigInt(ms) * scale;
+        if (scaled % 1000n !== 0n) fail("E-TYPE", `${what}: ${value.toISOString()} has more precision than ${typeStr} (S15).`);
+        ticks = scaled / 1000n;
+      } else if (typeof value === "string") {
+        ticks = parseInstantTicks(value, prec, what);
+      } else {
+        fail("E-TYPE", `${what} expects an ISO-8601 instant string, Date, or InstantValue for ${typeStr}.`);
       }
-      if (value instanceof Date) {
-        if (Number.isNaN(value.getTime())) fail("E-TYPE", `${what}: invalid Date.`);
-        const ms = BigInt(value.getTime());
-        if (prec === 0) return String(ms / 1000n);
-        if (prec <= 3) return String(ms / 10n ** BigInt(3 - prec));
-        return String(ms * 10n ** BigInt(prec - 3));
-      }
-      if (typeof value === "string") return parseInstantTicks(value, prec, what);
-      fail("E-TYPE", `${what} expects an ISO-8601 instant string, Date, or InstantValue for ${typeStr}.`);
+      const least = (a: bigint, b: bigint): bigint => (a < b ? a : b);
+      const [min, max] =
+        d.kind === "datetime64"
+          ? [-least(1n << 63n, 62_135_596_800n * scale), least((1n << 63n) - 1n, 253_402_300_800n * scale - 1n)]
+          : [0n, (1n << 32n) - 1n];
+      if (ticks < min || ticks > max) fail("E-TYPE", `${what}: timestamp is outside the range of ${typeStr}.`);
+      return String(ticks);
     }
     case "uuid":
       if (typeof value !== "string" || !UUID_RE.test(value)) fail("E-TYPE", `${what}: invalid UUID ${JSON.stringify(value)}.`);
       return value.toLowerCase();
     case "ipv4":
-      if (typeof value !== "string" || !/^(\d{1,3}\.){3}\d{1,3}$/.test(value) || value.split(".").some((o) => Number(o) > 255)) {
+      if (typeof value !== "string" || !IPV4_RE.test(value)) {
         fail("E-TYPE", `${what}: invalid IPv4 ${JSON.stringify(value)}.`);
       }
       return value;
-    case "ipv6":
-      if (typeof value !== "string" || !value.includes(":") || !/^[0-9a-fA-F:.]+$/.test(value)) {
-        fail("E-TYPE", `${what}: invalid IPv6 ${JSON.stringify(value)}.`);
-      }
-      return value;
+    case "ipv6": {
+      const norm = typeof value === "string" ? canonicalIpv6(value) : undefined;
+      if (norm === undefined) fail("E-TYPE", `${what}: invalid IPv6 ${JSON.stringify(value)}.`);
+      return norm;
+    }
     default:
       fail("E-TYPE", `${what}: unsupported sealed parameter type ${typeStr}.`);
   }
@@ -1489,8 +1505,8 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
             if (reqLogComment !== undefined && !("x-chdf-log-comment" in headers)) {
               headers["x-chdf-log-comment"] = reqLogComment;
             }
-            if (manifest.target === "endpoints" && wantArrow && !headers["accept"]) {
-              headers["accept"] = `${ARROW_MIME}, application/octet-stream`;
+            if (manifest.target === "endpoints" && !headers["accept"]) {
+              headers["accept"] = wantArrow ? `${ARROW_MIME}, application/octet-stream` : "application/octet-stream";
             }
             const pairs: [string, string][] = [["query_id", attemptQueryId]];
             for (const [k, v] of Object.entries(params)) pairs.push([`param_${k}`, paramText(v)]);
@@ -3176,27 +3192,35 @@ export const createSealedHandler: (
           return authOut;
         }
         if (authOut !== undefined) {
+          const failAuth500 = (message: string, err?: unknown): Response => {
+            emitAudit(onError, {
+              endpoint: endpoint.alias,
+              hash: endpoint.hash,
+              serverQueryId,
+              method,
+              status: 500,
+              durationMs: Date.now() - startMs,
+              error: err ?? new ChdfError("E-INTERNAL", message, { httpStatus: 500 }),
+            });
+            return jsonResponse(500, { code: "E-INTERNAL", message });
+          };
           if (!isPlain(authOut)) {
-            emitAudit(onResponse, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 500, durationMs: Date.now() - startMs });
-            return jsonResponse(500, { code: "E-INTERNAL", message: "authorize() must return a plain object, Response, or void." });
+            return failAuth500("authorize() must return a plain object, Response, or void.");
           }
           const validatedServer: Record<string, BindValue> = Object.create(null) as Record<string, BindValue>;
           for (const [k, v] of Object.entries(authOut)) {
             if (v === undefined) continue;
             if (FORBIDDEN_KEYS.has(k)) {
-              emitAudit(onResponse, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 500, durationMs: Date.now() - startMs });
-              return jsonResponse(500, { code: "E-INTERNAL", message: "Server authorization returned an invalid parameter." });
+              return failAuth500("Server authorization returned an invalid parameter.");
             }
             const spec = paramByName.get(k);
             if (!spec) {
-              emitAudit(onResponse, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 500, durationMs: Date.now() - startMs });
-              return jsonResponse(500, { code: "E-INTERNAL", message: "Server authorization returned an undeclared parameter." });
+              return failAuth500("Server authorization returned an undeclared parameter.");
             }
             try {
               validateServerParamValue(spec, v as BindValue);
-            } catch {
-              emitAudit(onResponse, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 500, durationMs: Date.now() - startMs });
-              return jsonResponse(500, { code: "E-INTERNAL", message: "Server authorization returned an invalid parameter value." });
+            } catch (err) {
+              return failAuth500("Server authorization returned an invalid parameter value.", err);
             }
             validatedServer[k] = v as BindValue;
             serverOwned.add(k);
@@ -3365,13 +3389,24 @@ export const createSealedHandler: (
               const elems = parseWireArray(rawSingle, what);
               merged[k] = elems.map((el) => coerceStringScalar(el, itemDtype, itemText, what, { unescape: false, wireUtc: true })) as BindValue;
             } else if (entry.values.length === 1 && entry.values[0]!.trim().startsWith("[")) {
+              let parsed = false;
               let arr: unknown;
               try {
                 arr = JSON.parse(entry.values[0]!);
+                parsed = true;
               } catch {
-                fail("E-TYPE", `${what} (${spec.type}) expects a JSON array or repeated query params.`);
+                // Non-JSON literal starting with '[' (e.g. `?tags=[vip]`): fall back for String/Enum arrays below.
               }
-              merged[k] = coerceJsonValue(arr, dtype, spec.type, what, spec.many);
+              if (parsed) {
+                merged[k] = coerceJsonValue(arr, dtype, spec.type, what, spec.many);
+              } else {
+                const leaf = unwrapScalarDtype(itemDtype).inner;
+                if (leaf.kind === "string" || leaf.kind === "enum") {
+                  merged[k] = [coerceStringScalar(entry.values[0]!, itemDtype, itemText, what, { unescape: false, wireUtc: false })] as BindValue;
+                } else {
+                  fail("E-TYPE", `${what} (${spec.type}) expects a JSON array or repeated query params.`);
+                }
+              }
             } else {
               merged[k] = entry.values.map((v) => coerceStringScalar(v, itemDtype, itemText, what, { unescape: false, wireUtc: false })) as BindValue;
             }
@@ -3429,55 +3464,76 @@ export const createSealedHandler: (
       const execSql = `${baseSql}\nFORMAT ${chosenFormat}`;
       const chParams = buildWireParamsForTarget(endpoint, sealedCall);
 
-      let cachedCommentJson: string | undefined;
-      const getLogCommentJson = (): string => {
-        if (cachedCommentJson !== undefined) return cachedCommentJson;
-        const rawTenant = serverParams?.["tenant"] ?? serverParams?.["tenantId"] ?? serverParams?.["orgId"];
-        const safeTenant =
-          typeof rawTenant === "string" || typeof rawTenant === "number" || typeof rawTenant === "boolean"
-            ? rawTenant
-            : undefined;
-        const clientCommentHeader = request.headers.get("x-chdf-log-comment");
-        const safeClientComment = clientCommentHeader
-          ? clientCommentHeader.replace(/[\r\n\0]+/g, " ").trim().slice(0, 256)
-          : "";
-        const commentObj: Record<string, unknown> = {
-          chdf: "sealed",
-          endpoint: endpoint.alias,
-          hash: endpoint.hash,
-          ...(safeTenant !== undefined ? { tenant: safeTenant } : {}),
-          ...(safeClientComment ? { clientComment: safeClientComment } : {}),
-        };
-        if (options.logComment !== undefined) {
-          const custom =
-            typeof options.logComment === "function" ? options.logComment(request, endpoint, serverParams) : options.logComment;
-          if (typeof custom === "string") {
-            const cleaned = custom.replace(/[\r\n\0]+/g, " ").trim().slice(0, 512);
-            if (cleaned) commentObj["comment"] = cleaned;
-          } else if (custom !== null && typeof custom === "object" && !Array.isArray(custom)) {
-            for (const [ck, cv] of Object.entries(custom)) {
-              if (FORBIDDEN_KEYS.has(ck) || /pass|secret|token|auth|cookie|key/i.test(ck)) continue;
-              if (typeof cv === "string" || typeof cv === "number" || typeof cv === "boolean") {
-                commentObj[ck] = typeof cv === "string" ? cv.replace(/[\r\n\0]+/g, " ").slice(0, 256) : cv;
+      if (request.signal?.aborted) {
+        const abortErr = new ChdfError("E-ABORTED", "Client request aborted.");
+        emitAudit(onError, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 499, durationMs: Date.now() - startMs, error: abortErr });
+        return jsonResponse(499, { code: "E-ABORTED", message: "Client request aborted." });
+      }
+
+      const ttl = endpoint.cacheTtlSeconds;
+      const hasTtl = ttl !== undefined && ttl > 0;
+
+      let resolvedLogComment: string | undefined;
+      if (!blockedSettings.has("log_comment")) {
+        try {
+          const rawTenant = serverParams?.["tenant"] ?? serverParams?.["tenantId"] ?? serverParams?.["orgId"];
+          const safeTenant =
+            typeof rawTenant === "string" || typeof rawTenant === "number" || typeof rawTenant === "boolean"
+              ? rawTenant
+              : undefined;
+          const clientCommentHeader = request.headers.get("x-chdf-log-comment");
+          const safeClientComment = clientCommentHeader
+            ? clientCommentHeader.replace(/[\r\n\0]+/g, " ").trim().slice(0, 256)
+            : "";
+          const commentObj: Record<string, unknown> = {
+            chdf: "sealed",
+            endpoint: endpoint.alias,
+            hash: endpoint.hash,
+            ...(safeTenant !== undefined ? { tenant: safeTenant } : {}),
+            ...(safeClientComment ? { clientComment: safeClientComment } : {}),
+          };
+          if (options.logComment !== undefined) {
+            const custom =
+              typeof options.logComment === "function" ? options.logComment(request, endpoint, serverParams) : options.logComment;
+            if (typeof custom === "string") {
+              const cleaned = custom.replace(/[\r\n\0]+/g, " ").trim().slice(0, 512);
+              if (cleaned) commentObj["comment"] = cleaned;
+            } else if (custom !== null && typeof custom === "object" && !Array.isArray(custom)) {
+              for (const [ck, cv] of Object.entries(custom)) {
+                if (FORBIDDEN_KEYS.has(ck) || ck === "chdf" || ck === "endpoint" || ck === "hash" || /pass|secret|token|auth|cookie|key/i.test(ck)) continue;
+                if (typeof cv === "string" || typeof cv === "number" || typeof cv === "boolean") {
+                  commentObj[ck] = typeof cv === "string" ? cv.replace(/[\r\n\0]+/g, " ").slice(0, 256) : cv;
+                }
               }
             }
           }
+          resolvedLogComment = JSON.stringify(commentObj);
+        } catch (err) {
+          emitAudit(onError, {
+            endpoint: endpoint.alias,
+            hash: endpoint.hash,
+            serverQueryId,
+            method,
+            status: 500,
+            durationMs: Date.now() - startMs,
+            error: err,
+          });
+          return jsonResponse(500, { code: "E-INTERNAL", message: "Failed to build log comment." });
         }
-        return (cachedCommentJson = JSON.stringify(commentObj));
-      };
+      }
 
       const buildAttemptSettings = (): { readonly settings: Record<string, string>; readonly injected: string[] } => {
         const settings: Record<string, string> = {};
         const injected: string[] = [];
-        if (waitEndOfQuery || (cacheableGet === "wait" && method === "GET")) {
+        if (waitEndOfQuery || (cacheableGet === "wait" && method === "GET" && hasTtl)) {
           settings["wait_end_of_query"] = "1";
         }
         if (!blockedSettings.has("cancel_http_readonly_queries_on_client_close")) {
           settings["cancel_http_readonly_queries_on_client_close"] = "1";
           injected.push("cancel_http_readonly_queries_on_client_close");
         }
-        if (!blockedSettings.has("log_comment")) {
-          settings["log_comment"] = getLogCommentJson();
+        if (resolvedLogComment !== undefined && !blockedSettings.has("log_comment")) {
+          settings["log_comment"] = resolvedLogComment;
           injected.push("log_comment");
         }
         for (const [k, v] of endpoint.settings) {
@@ -3528,11 +3584,6 @@ export const createSealedHandler: (
         fireKillQuery();
         upstreamCtrl.abort(request.signal?.reason);
       };
-      if (request.signal?.aborted) {
-        const abortErr = new ChdfError("E-ABORTED", "Client request aborted.");
-        emitAudit(onError, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 499, durationMs: Date.now() - startMs, error: abortErr });
-        return jsonResponse(499, { code: "E-ABORTED", message: "Client request aborted." });
-      }
       request.signal?.addEventListener("abort", onClientAbort, { once: true });
       const detachAbort = (): void => {
         request.signal?.removeEventListener("abort", onClientAbort);
@@ -3702,8 +3753,6 @@ export const createSealedHandler: (
         );
       }
 
-      const ttl = endpoint.cacheTtlSeconds;
-      const hasTtl = ttl !== undefined && ttl > 0;
       const wantBufferCache =
         isOk && method === "GET" && hasTtl && (cacheableGet === true || cacheableGet === "buffer");
       const isCredentialed =
