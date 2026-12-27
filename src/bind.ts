@@ -12,13 +12,14 @@
 // parameter takes (S25); where an optional one may stand, and what the
 // bindings make of each (S26).
 
-import type { Advisory, Builtin, Codec, ColumnOrigin, Domain, Duration, FixedDuration, TableInfo } from "../spec/contracts.ts";
+import type { Advisory, Builtin, Codec, ColumnOrigin, Domain, Duration, FixedDuration, NodePath, TableInfo } from "../spec/contracts.ts";
 import { BUILTIN_BIND, builtinKeyEffect, hasBuiltin } from "./builtins.ts";
 import { attachErrorLocation, ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, catalogDictionaries, checkFunction, ident, resolveDictionary, serverFunctions, type Functions, type ResolvedDictionary } from "./classify.ts";
 import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, concat, concatWs, count, noNaN, nodeType, nthValue, ranking, rawFrom, serverCall, stringTest, when, widenedType, windowFunnel, type Grain, type Node } from "./expr.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { argByNonUnique, asofPicksUnique, atMostOneRow, ledgerOf, limitByTotal, limitTotal, meets, picksUnique, type Proof } from "./evidence.ts";
+import { branchPathOf, dedupeAdvisories } from "./format.ts";
 import { DECLARED, Fr, after, factsOf, listed, proofOf, runWithBinderLocation } from "./frame.ts";
 import { bareKeyCol, extractRefs } from "./infer.ts";
 import { catalogSources, described, observed, scanOrigins, stepOrigins } from "./info.ts";
@@ -515,6 +516,8 @@ class Binder {
   readonly subProofs: Proof[] = [];
   readonly #sources: ReadonlyMap<string, readonly Col[]>;
   readonly #advice: Advisory[] | undefined;
+  readonly #adviceOrigins: WeakMap<Advisory, string> | undefined;
+  readonly #structIds: ReadonlyMap<PlanNode, string> | undefined;
   /** The columns of each side of the join whose condition is being bound (spec §5.1). */
   #sides: { readonly left: Fr["c"]; readonly right: Fr["c"] } | undefined;
   /** Column origins traced per plan node when collecting advisories (L13, L14/observed). */
@@ -525,26 +528,20 @@ class Binder {
   #curFacts: Facts | undefined;
   #sideFacts: { readonly left: Facts; readonly right: Facts } | undefined;
   /** Complete observed lists for parameters standing beside observed columns (S25, L14/observed). */
-  readonly paramObs = new Map<string, readonly string[]>();
+  readonly paramObs = new Map<string, { readonly list: readonly string[]; readonly advPlace: Place; readonly node?: PlanNode }>();
   /** Declared column domains paired with comparison operators for bound parameters (S25, ADR 0161). */
-  readonly paramDomains = new Map<string, { readonly domain: Domain; readonly op?: string }[]>();
+  readonly paramDomains = new Map<string, { readonly domain: Domain; readonly op?: string; readonly advPlace: Place; readonly node?: PlanNode }[]>();
   /** First AST verb and Place where each user parameter was bound, for bind()-time validation errors. */
-  readonly paramAt = new Map<string, { readonly verb?: number; readonly place: Place }>();
+  readonly paramAt = new Map<string, { readonly verb?: number; readonly place: Place; readonly advPlace: Place; readonly node?: PlanNode }>();
   /** Bound lambda element variables currently in scope during arr.map/arr.filter binding. */
   readonly #vars = new Map<string, Ex>();
   /** Current expression recursion depth during binding (L13). */
   #exprDepth = 0;
-  /** Wrapping integer arithmetic/sum nodes already advised on during Pass 1 (S14, §13). */
-  readonly #seenIntWrap = new WeakSet<Node>();
-  /** Comparison nodes already checked for A-SCHEME-MISMATCH during Pass 1 (§8.1, §13). */
-  readonly #seenSchemeMismatch = new WeakSet<Node>();
-  /** Rollup output plan nodes already advised for A-ROLLUP-DROPPED during Pass 1 (§8.1, §13, decision 0198). */
-  readonly #seenRollupOmitted = new WeakSet<object>();
-  /** Decimal division nodes already advised for A-DECIMAL-SCALE during Pass 1 (S13, §13, decision 0199). */
-  readonly #seenDecimalScale = new WeakSet<object>();
-  /** Active plan verb index and linked AST Place during binding for compile-time error attribution. */
+  /** Active plan verb index, AST Place, advisory Place, and PlanNode during binding. */
   #verb: number | undefined;
   #place: Place = ROOT_PLACE;
+  #advPlace: Place = ROOT_PLACE;
+  #curNode: PlanNode | undefined;
   /** What pass 2 asks of the plan, as this pass bound it: columns, types, roles, and proofs of each plan node. */
   readonly seen: Seen = { frames: new WeakMap(), types: new WeakMap(), facts: new WeakMap(), proofs: new WeakMap() };
 
@@ -554,20 +551,44 @@ class Binder {
   readonly #functions: ReadonlySet<Functions>;
   readonly #dictionaries: readonly (readonly ResolvedDictionary[])[];
 
-  constructor(sources: ReadonlyMap<string, readonly Col[]>, advice: Advisory[] | undefined, extraDicts?: readonly ResolvedDictionary[]) {
+  constructor(
+    sources: ReadonlyMap<string, readonly Col[]>,
+    advice: Advisory[] | undefined,
+    extraDicts?: readonly ResolvedDictionary[],
+    adviceOrigins?: WeakMap<Advisory, string>,
+    structIds?: ReadonlyMap<PlanNode, string>,
+  ) {
     this.#sources = sources;
     this.#advice = advice;
+    this.#adviceOrigins = adviceOrigins;
+    this.#structIds = structIds;
     this.#functions = new Set([...sources.values()].flatMap((cols) => serverFunctions.get(cols) ?? []));
     const dicts = [...sources.values()].map((cols) => catalogDictionaries.get(cols)).filter((d): d is readonly ResolvedDictionary[] => Boolean(d?.length));
     if (extraDicts?.length) dicts.push(extraDicts);
     this.#dictionaries = [...new Set(dicts)];
   }
 
+  #emitAdvice(adv: Omit<Advisory, "path">, originNode?: PlanNode, explicitPlace?: Place): void {
+    if (!this.#advice) return;
+    const path = branchPathOf(placePath(explicitPlace ?? this.#advPlace));
+    const frozen: Advisory = Object.freeze(path ? { ...adv, path } : { ...adv });
+    const src = originNode ?? this.#curNode;
+    const origin = src ? this.#structIds?.get(src) : undefined;
+    if (origin !== undefined && this.#adviceOrigins) this.#adviceOrigins.set(frozen, origin);
+    this.#advice.push(frozen);
+  }
+
   #at<T>(segments: readonly (string | number)[], fn: () => T): T {
     const prev = this.#place;
+    const prevAdv = this.#advPlace;
     let cur = prev;
-    for (let i = 0; i < segments.length; i++) cur = stepPlace(cur, segments[i]!);
+    let curAdv = prevAdv;
+    for (let i = 0; i < segments.length; i++) {
+      cur = stepPlace(cur, segments[i]!);
+      curAdv = stepPlace(curAdv, segments[i]!);
+    }
     this.#place = cur;
+    this.#advPlace = curAdv;
     try {
       return fn();
     } catch (err) {
@@ -575,6 +596,7 @@ class Binder {
       throw err;
     } finally {
       this.#place = prev;
+      this.#advPlace = prevAdv;
     }
   }
 
@@ -611,13 +633,11 @@ class Binder {
           ls !== undefined && rs !== undefined
             ? `differing identifier schemes (${JSON.stringify(ls)} vs ${JSON.stringify(rs)})`
             : `identifier scheme ${JSON.stringify((ls ?? rs)!)} with an unbranded column`;
-        this.#advice.push(
-          Object.freeze({
-            code: "A-SCHEME-MISMATCH",
-            message: `${verb} key ${JSON.stringify(key)} pairs ${detail} (§8.1).`,
-            suggestion: fixFor("A-SCHEME-MISMATCH"),
-          }),
-        );
+        this.#emitAdvice({
+          code: "A-SCHEME-MISMATCH",
+          message: `${verb} key ${JSON.stringify(key)} pairs ${detail} (§8.1).`,
+          suggestion: fixFor("A-SCHEME-MISMATCH"),
+        });
       }
     }
   }
@@ -658,6 +678,8 @@ class Binder {
     domain?: Domain,
     op?: string,
     domainOnly = false,
+    explicitPlace?: Place,
+    originNode?: PlanNode,
   ): void {
     if (!this.#advice) return;
     const eqOrIn = op === undefined || op === "EQ" || op === "EQ_NULL_SAFE" || op === "NEQ" || op === "IN";
@@ -670,7 +692,11 @@ class Binder {
         for (const one of items) {
           if (typeof one !== "string" || list.includes(one)) continue;
           const near = nearest(one, list);
-          this.#advice.push(Object.freeze({ code: "A-VALUE-OUTSIDE", message: `${JSON.stringify(one)} is not in the column's ${kind} value list (S25).`, suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : fixFor("A-VALUE-OUTSIDE") }));
+          this.#emitAdvice(
+            { code: "A-VALUE-OUTSIDE", message: `${JSON.stringify(one)} is not in the column's ${kind} value list (S25).`, suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : fixFor("A-VALUE-OUTSIDE") },
+            originNode,
+            explicitPlace,
+          );
         }
       }
     }
@@ -702,12 +728,14 @@ class Binder {
           }
         }
         if (bad) {
-          this.#advice.push(
-            Object.freeze({
+          this.#emitAdvice(
+            {
               code: "A-VALUE-OUTSIDE",
               message: `${JSON.stringify(one)} is outside the column's declared range ${bounds} (S25).`,
               suggestion: "Check the value against the column's declared range, or refresh the snapshot if the data has changed.",
-            }),
+            },
+            originNode,
+            explicitPlace,
           );
         }
       }
@@ -717,12 +745,14 @@ class Binder {
       if (re) {
         for (const one of items) {
           if (typeof one !== "string" || re.test(one)) continue;
-          this.#advice.push(
-            Object.freeze({
+          this.#emitAdvice(
+            {
               code: "A-VALUE-OUTSIDE",
               message: `${JSON.stringify(one)} does not match the column's declared pattern /${domain.pattern.regex}/ (S25).`,
               suggestion: "Check the value against the column's declared pattern, or refresh the snapshot if the data has changed.",
-            }),
+            },
+            originNode,
+            explicitPlace,
           );
         }
       }
@@ -734,12 +764,14 @@ class Binder {
         if (typeof one !== "string") continue;
         const len = one.length;
         if ((min !== undefined && len < min) || (max !== undefined && len > max)) {
-          this.#advice.push(
-            Object.freeze({
+          this.#emitAdvice(
+            {
               code: "A-VALUE-OUTSIDE",
               message: `${JSON.stringify(one)} (length ${len}) is outside the column's declared length ${bounds} (S25).`,
               suggestion: "Check the value length against the column's declared length, or refresh the snapshot if the data has changed.",
-            }),
+            },
+            originNode,
+            explicitPlace,
           );
         }
       }
@@ -768,19 +800,21 @@ class Binder {
     if (many !== list) fail("E-PARAM", `${what} is ${many ? "a list parameter and can only be used in isIn()" : "a scalar parameter, but isIn() requires a list parameter"} (S26).`);
     const base = nullable(rt, false);
     if (peerObs && !base.hint && base.kind !== "enum" && base.kind !== "bool" && !this.paramObs.has(node.name)) {
-      this.paramObs.set(node.name, peerObs);
+      this.paramObs.set(node.name, { list: peerObs, advPlace: this.#advPlace, node: this.#curNode });
     }
     if (peerDomain && (peerDomain.range || peerDomain.pattern || peerDomain.length)) {
       let checks = this.paramDomains.get(node.name);
       if (!checks) this.paramDomains.set(node.name, (checks = []));
-      if (!checks.some((c) => c.domain === peerDomain && c.op === peerOp)) checks.push({ domain: peerDomain, ...(peerOp ? { op: peerOp } : {}) });
+      if (!checks.some((c) => c.domain === peerDomain && c.op === peerOp && c.node === this.#curNode)) {
+        checks.push({ domain: peerDomain, ...(peerOp ? { op: peerOp } : {}), advPlace: this.#advPlace, node: this.#curNode });
+      }
     }
     // The type it is sent as: the column's, and for an instant its precision in UTC, whatever zone the column has (S15, S25).
     const next: UserParam = { type: slotType(many ? `Array(${base.text})` : base.text), rt: base, many, optional: node.optional === true };
     const seen = this.user.get(node.name);
     if (!seen) {
       this.user.set(node.name, next);
-      this.paramAt.set(node.name, { verb: this.#verb, place: this.#place });
+      this.paramAt.set(node.name, { verb: this.#verb, place: this.#place, advPlace: this.#advPlace, node: this.#curNode });
     }
     else if (seen.many !== many) fail("E-PARAM", `${what} is used as both a single value and a list (S26).`);
     else if (seen.optional !== next.optional) fail("E-PARAM", `${what} is used as both required and optional (S26).`);
@@ -1006,7 +1040,7 @@ class Binder {
         this.#sides = undefined;
         let sub: Fr;
         try {
-          sub = this.#at(["plan"], () => this.frame(node.plan, this.#place));
+          sub = this.#at(["plan"], () => this.frame(node.plan, this.#place, this.#advPlace));
         } finally {
           this.#sides = savedSides;
         }
@@ -1033,7 +1067,7 @@ class Binder {
         this.#sides = undefined;
         let sub: Fr;
         try {
-          sub = this.#at(["plan"], () => this.frame(node.plan, this.#place));
+          sub = this.#at(["plan"], () => this.frame(node.plan, this.#place, this.#advPlace));
         } finally {
           this.#sides = savedSides;
         }
@@ -1120,15 +1154,12 @@ class Binder {
         const made = num.div(den);
         if (made.node.kind !== "decimalDiv") return fail("E-TYPE", `decimalDiv requires at least one Decimal operand and no Float operands (got ${num.rt.text || num.rt.kind}, whose quotient is Float64; S13, S14).`);
         if (made.node.scale !== node.scale) return notYet(`Compiling decimalDiv with scale ${node.scale} (operands imply scale ${made.node.scale})`);
-        if (this.#advice && den.rt.kind === "decimal" && node.den.kind !== "lit" && made.node.scale < 4 && !this.#seenDecimalScale.has(node)) {
-          this.#seenDecimalScale.add(node);
-          this.#advice.push(
-            Object.freeze({
-              code: "A-DECIMAL-SCALE",
-              message: `Decimal division (${num.rt.text} / ${den.rt.text}) keeps only ${made.node.scale} decimal place${made.node.scale === 1 ? "" : "s"} (S13), which can round ratios or shares.`,
-              suggestion: fixFor("A-DECIMAL-SCALE"),
-            }),
-          );
+        if (this.#advice && den.rt.kind === "decimal" && node.den.kind !== "lit" && made.node.scale < 4) {
+          this.#emitAdvice({
+            code: "A-DECIMAL-SCALE",
+            message: `Decimal division (${num.rt.text} / ${den.rt.text}) keeps only ${made.node.scale} decimal place${made.node.scale === 1 ? "" : "s"} (S13), which can round ratios or shares.`,
+            suggestion: fixFor("A-DECIMAL-SCALE"),
+          });
         }
         return made;
       }
@@ -1172,22 +1203,19 @@ class Binder {
           this.declared(rhs.rt, node.lhs.value, eqOp ? this.#obsOf(node.rhs) : undefined, this.#domainOf(node.rhs), TURNED[node.op] ?? node.op);
         }
         const made = (lhs as unknown as Call)[METHOD[node.op]!]!(rhs);
-        if (this.#advice && eqOp && !this.#seenSchemeMismatch.has(node)) {
+        if (this.#advice && eqOp) {
           const lt = this.#schemeTarget(node.lhs);
           const rt = this.#schemeTarget(node.rhs);
           if (lt && rt && !lt.concordance && !rt.concordance && (lt.scheme !== undefined || rt.scheme !== undefined) && lt.scheme !== rt.scheme) {
-            this.#seenSchemeMismatch.add(node);
             const detail =
               lt.scheme !== undefined && rt.scheme !== undefined
                 ? `differing identifier schemes (${JSON.stringify(lt.scheme)} vs ${JSON.stringify(rt.scheme)})`
                 : `identifier scheme ${JSON.stringify((lt.scheme ?? rt.scheme)!)} with an unbranded column`;
-            this.#advice.push(
-              Object.freeze({
-                code: "A-SCHEME-MISMATCH",
-                message: `Comparison (${node.op === "EQ" ? "eq" : node.op === "EQ_NULL_SAFE" ? "eqNullSafe" : "ne"}) pairs ${detail} (§8.1).`,
-                suggestion: fixFor("A-SCHEME-MISMATCH"),
-              }),
-            );
+            this.#emitAdvice({
+              code: "A-SCHEME-MISMATCH",
+              message: `Comparison (${node.op === "EQ" ? "eq" : node.op === "EQ_NULL_SAFE" ? "eqNullSafe" : "ne"}) pairs ${detail} (§8.1).`,
+              suggestion: fixFor("A-SCHEME-MISMATCH"),
+            });
           }
         }
         if (
@@ -1196,18 +1224,14 @@ class Binder {
           lhs.rt.kind === "int" &&
           rhs instanceof Ex &&
           rhs.rt.kind === "int" &&
-          Math.max(lhs.rt.bits ?? 64, rhs.rt.bits ?? 64) === 64 &&
-          !this.#seenIntWrap.has(node)
+          Math.max(lhs.rt.bits ?? 64, rhs.rt.bits ?? 64) === 64
         ) {
-          this.#seenIntWrap.add(node);
           const sym = node.op === "ADD" ? "+" : node.op === "SUB" ? "-" : "*";
-          this.#advice.push(
-            Object.freeze({
-              code: "A-INT-WRAP",
-              message: `64-bit integer ${sym} (${lhs.rt.text || lhs.rt.kind}, ${rhs.rt.text || rhs.rt.kind}) can wrap silently on overflow in ClickHouse (S14).`,
-              suggestion: fixFor("A-INT-WRAP"),
-            }),
-          );
+          this.#emitAdvice({
+            code: "A-INT-WRAP",
+            message: `64-bit integer ${sym} (${lhs.rt.text || lhs.rt.kind}, ${rhs.rt.text || rhs.rt.kind}) can wrap silently on overflow in ClickHouse (S14).`,
+            suggestion: fixFor("A-INT-WRAP"),
+          });
         }
         // `div` writes a decimal quotient as a node of its own. A plain division that turns out to have a decimal on either side
         // was written where the types were not known, or by hand: the compiler does not guess its scale (spec §6.2).
@@ -1222,24 +1246,21 @@ class Binder {
         const argObs = this.#obsOf(node.arg);
         const argDomain = this.#domainOf(node.arg);
         const checkInScheme = () => {
-          if (!this.#advice || this.#seenSchemeMismatch.has(node)) return;
+          if (!this.#advice) return;
           const lt = this.#schemeTarget(node.arg);
           if (!lt || lt.concordance) return;
           for (const value of node.values) {
             const rt = this.#schemeTarget(value);
             if (rt && !rt.concordance && (lt.scheme !== undefined || rt.scheme !== undefined) && lt.scheme !== rt.scheme) {
-              this.#seenSchemeMismatch.add(node);
               const detail =
                 lt.scheme !== undefined && rt.scheme !== undefined
                   ? `differing identifier schemes (${JSON.stringify(lt.scheme)} vs ${JSON.stringify(rt.scheme)})`
                   : `identifier scheme ${JSON.stringify((lt.scheme ?? rt.scheme)!)} with an unbranded column`;
-              this.#advice.push(
-                Object.freeze({
-                  code: "A-SCHEME-MISMATCH",
-                  message: `Comparison (isIn) pairs ${detail} (§8.1).`,
-                  suggestion: fixFor("A-SCHEME-MISMATCH"),
-                }),
-              );
+              this.#emitAdvice({
+                code: "A-SCHEME-MISMATCH",
+                message: `Comparison (isIn) pairs ${detail} (§8.1).`,
+                suggestion: fixFor("A-SCHEME-MISMATCH"),
+              });
               break;
             }
           }
@@ -1323,17 +1344,13 @@ class Binder {
           node.kernel === "sum" &&
           arg &&
           arg.rt.kind === "int" &&
-          (arg.rt.bits ?? 64) === 64 &&
-          !this.#seenIntWrap.has(node)
+          (arg.rt.bits ?? 64) === 64
         ) {
-          this.#seenIntWrap.add(node);
-          this.#advice.push(
-            Object.freeze({
-              code: "A-INT-WRAP",
-              message: `sum() over 64-bit integer (${arg.rt.text || arg.rt.kind}) stays 64-bit and can wrap silently on overflow in ClickHouse (S14).`,
-              suggestion: fixFor("A-INT-WRAP"),
-            }),
-          );
+          this.#emitAdvice({
+            code: "A-INT-WRAP",
+            message: `sum() over 64-bit integer (${arg.rt.text || arg.rt.kind}) stays 64-bit and can wrap silently on overflow in ClickHouse (S14).`,
+            suggestion: fixFor("A-INT-WRAP"),
+          });
         }
         return node.distinct ? restricted.distinct() : restricted;
       }
@@ -1412,33 +1429,44 @@ class Binder {
   }
 
   /** The frame a plan comes to. A loop down to the table and back up, so a long chain costs no stack (L13). */
-  frame(root: PlanNode, basePlace: Place = ROOT_PLACE): Fr {
+  frame(root: PlanNode, basePlace: Place = ROOT_PLACE, baseAdvPlace: Place = basePlace): Fr {
     const chain: PlanNode[] = [];
     const places: Place[] = [];
+    const advPlaces: Place[] = [];
     let node = root;
     let curPlace = basePlace;
+    let curAdvPlace = baseAdvPlace;
     // A join or as-of join is on the chain of its left side and a union on its first input, as the printer reads it; other branches are chains of their own.
     for (; "source" in node || node.kind === "join" || node.kind === "asofJoin" || node.kind === "union";) {
       chain.push(node);
       places.push(curPlace);
+      advPlaces.push(curAdvPlace);
       if ("source" in node) {
         node = node.source;
         curPlace = stepPlace(curPlace, "source");
+        curAdvPlace = stepPlace(curAdvPlace, "source");
       } else if (node.kind === "join" || node.kind === "asofJoin") {
         node = node.left;
         curPlace = stepPlace(curPlace, "left");
+        curAdvPlace = stepPlace(curAdvPlace, "left");
       } else {
+        const transparent = isSyntheticTotalsUnion(node);
         node = node.inputs[0]!;
         curPlace = stepPlace(stepPlace(curPlace, "inputs"), 0);
+        if (!transparent) curAdvPlace = stepPlace(stepPlace(curAdvPlace, "inputs"), 0);
       }
     }
     const prevVerb = this.#verb;
     const prevPlace = this.#place;
+    const prevAdvPlace = this.#advPlace;
+    const prevNode = this.#curNode;
     const savedOrigins = this.#curOrigins;
     const savedFacts = this.#curFacts;
     try {
       this.#verb = 0;
       this.#place = curPlace;
+      this.#advPlace = curAdvPlace;
+      this.#curNode = node;
       let cols: readonly Col[];
       const emptyNs = Object.freeze(Object.create(null)) as Fr["c"];
       try {
@@ -1498,16 +1526,16 @@ class Binder {
         this.seen.facts.set(at, factsOf(fr));
         this.seen.proofs.set(at, proof);
         if (proof.uniqueOrdered) for (const n of proof.uniqueOrdered) this.uniqueOrdered.add(n);
-        if (this.#advice && !this.#seenRollupOmitted.has(at)) {
+        if (this.#advice) {
           const omitted = rollupOmittedOf(at);
           if (omitted?.length) {
-            this.#seenRollupOmitted.add(at);
-            this.#advice.push(
-              Object.freeze({
+            this.#emitAdvice(
+              {
                 code: "A-ROLLUP-DROPPED",
                 message: `rollup() omitted numeric column(s) without a measure role: ${omitted.map((c) => JSON.stringify(c)).join(", ")} (§8.1).`,
                 suggestion: fixFor("A-ROLLUP-DROPPED"),
-              }),
+              },
+              at,
             );
           }
         }
@@ -1518,12 +1546,15 @@ class Binder {
       for (let stepVerb = 1; chain.length > 0; stepVerb++) {
         const next = chain.pop()!;
         const nextPlace = places.pop()!;
+        const nextAdvPlace = advPlaces.pop()!;
         this.#curOrigins = atOrigins;
         this.#curFacts = this.#advice ? factsOf(frame) : undefined;
         this.#verb = stepVerb;
         this.#place = nextPlace;
+        this.#advPlace = nextAdvPlace;
+        this.#curNode = next;
         try {
-          frame = this.#step(frame, next, nextPlace);
+          frame = this.#step(frame, next, nextPlace, nextAdvPlace);
         } catch (err) {
           attachErrorLocation(err, stepVerb, placePath(this.#place));
           throw err;
@@ -1542,10 +1573,12 @@ class Binder {
       this.#curOrigins = savedOrigins;
       this.#verb = prevVerb;
       this.#place = prevPlace;
+      this.#advPlace = prevAdvPlace;
+      this.#curNode = prevNode;
     }
   }
 
-  #step(frame: Fr, node: PlanNode, nodePlace: Place): Fr {
+  #step(frame: Fr, node: PlanNode, nodePlace: Place, nodeAdvPlace: Place): Fr {
     const ex = (part: Node, criterion = false): Ex => this.ex(part, frame.c, criterion);
     const record = (named: readonly Named[], field: "exprs" | "keys" | "measures") => () =>
       listed(named.map(([name, part], i) => [name, this.#at([field, i, 1], () => ex(part))]));
@@ -1554,10 +1587,10 @@ class Binder {
         const out = frame.filter(...node.predicates.map((predicate, i) => this.#at(["predicates", i], () => ex(predicate, true))));
         if (this.#advice && out !== frame) {
           for (const message of argByNonUnique(out.node, proofOf(frame), factsOf(frame))) {
-            this.#advice.push(Object.freeze({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }));
+            this.#emitAdvice({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") });
           }
           for (const message of derivedRoleAdvisories(out.node, factsOf(frame))) {
-            this.#advice.push(Object.freeze({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") }));
+            this.#emitAdvice({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") });
           }
         }
         return out;
@@ -1567,10 +1600,10 @@ class Binder {
         const out = after(frame, node, made.cols);
         if (this.#advice && made !== frame) {
           for (const message of argByNonUnique(made.node, proofOf(frame), factsOf(frame))) {
-            this.#advice.push(Object.freeze({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }));
+            this.#emitAdvice({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") });
           }
           for (const message of derivedRoleAdvisories(made.node, factsOf(frame))) {
-            this.#advice.push(Object.freeze({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") }));
+            this.#emitAdvice({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") });
           }
         }
         return out;
@@ -1581,10 +1614,10 @@ class Binder {
         const auditArg = (target: PlanNode): void => {
           if (!this.#advice) return;
           for (const message of argByNonUnique(target, proofOf(frame), factsOf(frame))) {
-            this.#advice.push(Object.freeze({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }));
+            this.#emitAdvice({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") });
           }
           for (const message of derivedRoleAdvisories(target, factsOf(frame))) {
-            this.#advice.push(Object.freeze({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") }));
+            this.#emitAdvice({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") });
           }
         };
         if (node.bucket) {
@@ -1672,10 +1705,10 @@ class Binder {
         })));
         if (this.#advice && out !== frame) {
           for (const message of argByNonUnique(out.node, proofOf(frame), factsOf(frame))) {
-            this.#advice.push(Object.freeze({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }));
+            this.#emitAdvice({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") });
           }
           for (const message of derivedRoleAdvisories(out.node, factsOf(frame))) {
-            this.#advice.push(Object.freeze({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") }));
+            this.#emitAdvice({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") });
           }
         }
         return out;
@@ -1684,7 +1717,7 @@ class Binder {
         const proof = proofOf(frame);
         if (this.#advice && !limitTotal(proof, factsOf(frame))) {
           const sorted = proof.orderCols !== undefined;
-          this.#advice.push(Object.freeze({
+          this.#emitAdvice({
             code: "A-NONUNIQUE-ORDER",
             message: sorted
               ? "Order before limit() is not proved total; tied rows may be truncated non-deterministically (S1, §8.4)."
@@ -1692,7 +1725,7 @@ class Binder {
             suggestion: sorted
               ? "Add a unique tie-breaking key to .sortBy(...), or declare tieBreakSeq / uniqueOrder / uniqueKeys roles covering the sort keys."
               : "Call .sortBy(...) ending with a unique key before .limit(), or use .topN(n, orderBy).",
-          }));
+          });
         }
         return frame.limit(node.n, { offset: node.offset });
       }
@@ -1701,7 +1734,7 @@ class Binder {
         if (this.#advice && !limitByTotal(node, proof, factsOf(frame))) {
           const sorted = proof.orderCols !== undefined;
           const isDedup = node.n === 1 && node.offset === 0;
-          this.#advice.push(Object.freeze({
+          this.#emitAdvice({
             code: "A-NONUNIQUE-ORDER",
             message: isDedup
               ? sorted
@@ -1717,7 +1750,7 @@ class Binder {
               : sorted
                 ? "Add a unique tie-breaking key to .sortBy(...), or declare tieBreakSeq / uniqueOrder roles covering the group and sort keys."
                 : "Call .sortBy(...) ending with a unique key before .limitBy(), or use .topN(n, orderBy, { by }).",
-          }));
+          });
         }
         return frame.limitBy(node.n, { by: node.by, offset: node.offset });
       }
@@ -1738,30 +1771,26 @@ class Binder {
               ...(law.vintagePolicy !== undefined ? { vintagePolicy: law.vintagePolicy } : {}),
             });
             for (const lag of res.assumedLags) {
-              this.#advice.push(
-                Object.freeze({
-                  code: "A-ASSUMED-LAG",
-                  message: `Causal check (${law.granularity}) relies on assumedLag (${durationText(lag)}) rather than an explicit knownAt column (§8.2).`,
-                  suggestion: fixFor("A-ASSUMED-LAG"),
-                }),
-              );
+              this.#emitAdvice({
+                code: "A-ASSUMED-LAG",
+                message: `Causal check (${law.granularity}) relies on assumedLag (${durationText(lag)}) rather than an explicit knownAt column (§8.2).`,
+                suggestion: fixFor("A-ASSUMED-LAG"),
+              });
             }
             if (atLeast === "assumed" && !res.certificate.ok) {
               const why = res.certificate.violations[0]?.reason ?? `plan contains ${res.certificate.opaque.length} opaque node(s)`;
-              this.#advice.push(
-                Object.freeze({
-                  code: "A-NONCAUSAL",
-                  message: `Assumed law.causal(${JSON.stringify(law.granularity)}) bypasses causality finding: ${why}`,
-                  suggestion: fixFor("A-NONCAUSAL"),
-                }),
-              );
+              this.#emitAdvice({
+                code: "A-NONCAUSAL",
+                message: `Assumed law.causal(${JSON.stringify(law.granularity)}) bypasses causality finding: ${why}`,
+                suggestion: fixFor("A-NONCAUSAL"),
+              });
             }
           }
         }
         return made;
       }
       case "join": {
-        const right = this.frame(node.right, stepPlace(nodePlace, "right"));
+        const right = this.frame(node.right, stepPlace(nodePlace, "right"), stepPlace(nodeAdvPlace, "right"));
         const where = (leftNs: Fr["c"], rightNs: Fr["c"]): Ex[] => {
           this.#sides = { left: leftNs, right: rightNs };
           const prevSideOrigins = this.#sideOrigins;
@@ -1825,11 +1854,11 @@ class Binder {
           const rightFanout = node.expect !== "1:1" && node.expect !== "m:1" && !validatesRight && !meets(node, proofOf(right), factsOf(right));
           const leftFanout = (node.how === "full" ? node.expect !== "1:1" : node.expect === "1:m") && !validatesLeft && !meets(node, proofOf(frame), factsOf(frame));
           if (rightFanout && leftFanout) {
-            this.#advice.push(Object.freeze({ code: "A-FANOUT", message: `Join keys ${listed(node.on)} have no uniqueness evidence on either side, so both left- and right-side rows may be duplicated on fan-out (S7).`, suggestion: fixFor("A-FANOUT") }));
+            this.#emitAdvice({ code: "A-FANOUT", message: `Join keys ${listed(node.on)} have no uniqueness evidence on either side, so both left- and right-side rows may be duplicated on fan-out (S7).`, suggestion: fixFor("A-FANOUT") });
           } else if (rightFanout) {
-            this.#advice.push(Object.freeze({ code: "A-FANOUT", message: `Right-side join keys ${listed(node.on)} have no uniqueness evidence, so left-side rows may be duplicated on fan-out (S7).`, suggestion: fixFor("A-FANOUT") }));
+            this.#emitAdvice({ code: "A-FANOUT", message: `Right-side join keys ${listed(node.on)} have no uniqueness evidence, so left-side rows may be duplicated on fan-out (S7).`, suggestion: fixFor("A-FANOUT") });
           } else if (leftFanout) {
-            this.#advice.push(Object.freeze({ code: "A-FANOUT", message: `Left-side join keys ${listed(node.on)} have no uniqueness evidence, so right-side rows may be duplicated on fan-out (S7).`, suggestion: fixFor("A-FANOUT") }));
+            this.#emitAdvice({ code: "A-FANOUT", message: `Left-side join keys ${listed(node.on)} have no uniqueness evidence, so right-side rows may be duplicated on fan-out (S7).`, suggestion: fixFor("A-FANOUT") });
           }
         }
         if (validatesLeft) {
@@ -1851,7 +1880,7 @@ class Binder {
         return joined;
       }
       case "asofJoin": {
-        const right = this.frame(node.right, stepPlace(nodePlace, "right"));
+        const right = this.frame(node.right, stepPlace(nodePlace, "right"), stepPlace(nodeAdvPlace, "right"));
         const rightOnly = <T>(fn: () => T): T => {
           this.#sides = { left: frame.c, right: right.c };
           const prevSideFacts = this.#sideFacts;
@@ -1957,15 +1986,11 @@ class Binder {
         if (held) notYet(`Compiling a left as-of join that carries ${held.rt.text} from its right side, as the column ${JSON.stringify(held.name)}`, "Select only the right-side columns needed, or use an inner join: opaque types have no known empty default for unmatched outer-join rows (S8, decision 0178).");
         if (node.tieBreak !== "unique" && !asofPicksUnique(node, proofOf(right), factsOf(right))) {
           this.fallbackTieBreak.add(node);
-          if (this.#advice) {
-            this.#advice.push(
-              Object.freeze({
-                code: "A-NONUNIQUE-ORDER",
-                message: `asofJoin() keys ${listed([...node.on, node.time[1]])} and tieBreak have no uniqueness proof on the right side; all right columns are appended as a deterministic fallback tie-break (S10, S20).`,
-                suggestion: fixFor("A-NONUNIQUE-ORDER"),
-              }),
-            );
-          }
+          this.#emitAdvice({
+            code: "A-NONUNIQUE-ORDER",
+            message: `asofJoin() keys ${listed([...node.on, node.time[1]])} and tieBreak have no uniqueness proof on the right side; all right columns are appended as a deterministic fallback tie-break (S10, S20).`,
+            suggestion: fixFor("A-NONUNIQUE-ORDER"),
+          });
         }
         return joined;
       }
@@ -1995,15 +2020,11 @@ class Binder {
         }
         if (!picksUnique(node, proofOf(frame), factsOf(frame))) {
           this.fallbackTieBreak.add(node);
-          if (this.#advice) {
-            this.#advice.push(
-              Object.freeze({
-                code: "A-NONUNIQUE-ORDER",
-                message: `latestBy() key ${listed(keyNames)} and orderBy have no uniqueness proof; all output columns are appended as a deterministic fallback tie-break (S10).`,
-                suggestion: fixFor("A-NONUNIQUE-ORDER"),
-              }),
-            );
-          }
+          this.#emitAdvice({
+            code: "A-NONUNIQUE-ORDER",
+            message: `latestBy() key ${listed(keyNames)} and orderBy have no uniqueness proof; all output columns are appended as a deterministic fallback tie-break (S10).`,
+            suggestion: fixFor("A-NONUNIQUE-ORDER"),
+          });
         }
         const built = frame.latestBy({ key: keyNames, orderBy: orderKeys });
         if (orderKeys.some((k) => k.collate !== undefined)) {
@@ -2017,7 +2038,9 @@ class Binder {
         return frame.unpivot({ columns: node.columns, nameAs: node.nameAs, valueAs: node.valueAs });
       case "union": {
         const inputsPlace = stepPlace(nodePlace, "inputs");
-        const others = node.inputs.slice(1).map((inp, i) => this.frame(inp, stepPlace(inputsPlace, i + 1)));
+        const transparent = isSyntheticTotalsUnion(node);
+        const inputsAdvPlace = transparent ? nodeAdvPlace : stepPlace(nodeAdvPlace, "inputs");
+        const others = node.inputs.slice(1).map((inp, i) => this.frame(inp, stepPlace(inputsPlace, i + 1), transparent ? nodeAdvPlace : stepPlace(inputsAdvPlace, i + 1)));
         const made = node.byName
           ? others.length === 1 && node.allowMissing === false
             ? frame.unionByName(others[0]!, { allowMissing: false })
@@ -2043,13 +2066,11 @@ class Binder {
                 schemes.size > 1
                   ? `branches with differing identifier schemes (${[...schemes].map((s) => JSON.stringify(s)).join(" vs ")})`
                   : `identifier scheme ${JSON.stringify([...schemes][0]!)} with an unbranded branch`;
-              this.#advice.push(
-                Object.freeze({
-                  code: "A-SCHEME-MISMATCH",
-                  message: `Union column ${JSON.stringify(col.name)} aligns ${detail} (§8.1).`,
-                  suggestion: fixFor("A-SCHEME-MISMATCH"),
-                }),
-              );
+              this.#emitAdvice({
+                code: "A-SCHEME-MISMATCH",
+                message: `Union column ${JSON.stringify(col.name)} aligns ${detail} (§8.1).`,
+                suggestion: fixFor("A-SCHEME-MISMATCH"),
+              });
             }
           }
         }
@@ -2068,7 +2089,9 @@ class Binder {
 export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, advice?: Advisory[], allowUnused = false, extraDicts?: readonly ResolvedDictionary[], initialCapped = false): Bound {
   compiles(root, true);
   placesWindows(root);
-  const binder = new Binder(sources, advice, extraDicts);
+  const adviceOrigins = advice ? new WeakMap<Advisory, string>() : undefined;
+  const structIds = advice ? computeStructuralIds(root) : undefined;
+  const binder = new Binder(sources, advice, extraDicts, adviceOrigins, structIds);
   const frame = runWithBinderLocation(() => binder.frame(root));
   // An order that is not total, a law that is not proved (spec §8.3, §8.4); then what has no lowering yet, by name.
   const rawProof = proofOf(frame);
@@ -2138,9 +2161,10 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
       }
       if (value !== undefined) {
         const val = params.at(-1)!.value;
-        binder.declared(info.rt, val, binder.paramObs.get(name));
+        const obsEntry = binder.paramObs.get(name);
+        binder.declared(info.rt, val, obsEntry?.list, undefined, undefined, false, obsEntry?.advPlace ?? loc?.advPlace, obsEntry?.node ?? loc?.node);
         for (const check of binder.paramDomains.get(name) ?? []) {
-          binder.declared(info.rt, val, undefined, check.domain, check.op, true);
+          binder.declared(info.rt, val, undefined, check.domain, check.op, true, check.advPlace, check.node);
         }
       }
     } catch (err) {
@@ -2151,10 +2175,12 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
   if (advice) {
     for (const entry of proof.entries) {
       if (entry.source !== "model") continue;
+      const bp = branchPathOf(entry.path);
       advice.push(
         Object.freeze({
           code: "A-MODEL-ASSUMPTION",
           message: entry.what,
+          ...(bp ? { path: bp } : {}),
           ...(entry.verb !== undefined ? { verb: entry.verb } : {}),
           suggestion: fixFor("A-MODEL-ASSUMPTION"),
         }),
@@ -2164,13 +2190,15 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
           Object.freeze({
             code: "A-NONCAUSAL",
             message: entry.what,
+            ...(bp ? { path: bp } : {}),
             ...(entry.verb !== undefined ? { verb: entry.verb } : {}),
             suggestion: fixFor("A-NONCAUSAL"),
           }),
         );
       }
     }
-    advisePlan(root, sources, advice, omitted, flagged, binder.seen, undefined, initialCapped);
+    advisePlan(root, sources, advice, omitted, flagged, binder.seen, undefined, initialCapped, [], adviceOrigins, structIds);
+    dedupeAdvisories(advice, adviceOrigins);
   }
   return { root, sources, cols, user, omitted, flagged, params, unbound, facts: factsOf(frame), proof, seen: binder.seen, pendingChecks: binder.pendingChecks, fallbackTieBreak: binder.fallbackTieBreak, dicts: binder.dicts };
 }
@@ -2183,6 +2211,77 @@ function planChildren(node: PlanNode): readonly PlanNode[] {
   if (node.kind === "join" || node.kind === "asofJoin") return [node.left, node.right];
   if (node.kind === "union") return node.inputs;
   return [];
+}
+
+/** True when `node` is the internal 2-branch `union()` emitted by `withTotals()` / `summarize({ totals: true })` (decision 0188). */
+function isSyntheticTotalsUnion(node: PlanNode): boolean {
+  if (node.kind !== "union" || node.byName || node.inputs.length !== 2) return false;
+  const [left, right] = node.inputs;
+  if (!left || !right || left.kind !== "project" || left.mode !== "select" || right.kind !== "project" || right.mode !== "select") {
+    return false;
+  }
+  if (left.exprs.length !== right.exprs.length || left.exprs.length < 2) return false;
+  const lastL = left.exprs.at(-1)!;
+  const lastR = right.exprs.at(-1)!;
+  if (!/^__chdf_is_total_*$/.test(lastL[0]) || lastR[0] !== lastL[0]) return false;
+  return (
+    lastL[1].kind === "lit" && lastL[1].type === "UInt8" && lastL[1].value === "0" &&
+    lastR[1].kind === "lit" && lastR[1].type === "UInt8" && lastR[1].value === "1" &&
+    right.exprs.some(([, e]) => e.kind === "lit" && e.value === null)
+  );
+}
+
+function planChildSteps(node: PlanNode, path: NodePath): readonly (readonly [PlanNode, NodePath])[] {
+  if ("source" in node) return [[node.source, [...path, "source"]]];
+  if (node.kind === "join" || node.kind === "asofJoin") return [[node.left, [...path, "left"]], [node.right, [...path, "right"]]];
+  if (node.kind === "union") {
+    if (isSyntheticTotalsUnion(node)) return node.inputs.map((inp) => [inp, path] as const);
+    return node.inputs.map((inp, i) => [inp, [...path, "inputs", i]] as const);
+  }
+  return [];
+}
+
+/** Compute deterministic O(N) bottom-up structural IDs across a plan and all nested subqueries (L12, L13, decision 0226). */
+function computeStructuralIds(root: PlanNode): ReadonlyMap<PlanNode, string> {
+  const ids = new Map<PlanNode, string>();
+  const intern = new Map<string, string>();
+  const state = new WeakMap<PlanNode, number>();
+  const stack: PlanNode[] = [root];
+  while (stack.length) {
+    const cur = stack[stack.length - 1]!;
+    const st = state.get(cur) ?? 0;
+    if (st === 2) {
+      stack.pop();
+      continue;
+    }
+    if (st === 0) {
+      state.set(cur, 1);
+      for (const child of planChildren(cur)) {
+        if ((state.get(child) ?? 0) === 0) stack.push(child);
+      }
+      const subs: PlanNode[] = [];
+      exprSubplans(cur, subs);
+      for (const sp of subs) {
+        if ((state.get(sp) ?? 0) === 0) stack.push(sp);
+      }
+      continue;
+    }
+    stack.pop();
+    state.set(cur, 2);
+    const kids = planChildren(cur).map((k) => ids.get(k)!);
+    const own: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(cur as Record<string, unknown>)) {
+      if (k !== "source" && k !== "left" && k !== "right" && k !== "inputs") own[k] = v;
+    }
+    const key = canonicalText([kids, own]);
+    let id = intern.get(key);
+    if (id === undefined) {
+      id = `p${intern.size}`;
+      intern.set(key, id);
+    }
+    ids.set(cur, id);
+  }
+  return ids;
 }
 
 function exprHasKind(root: Node, predicate: (obj: Record<string, unknown>) => boolean): boolean {
@@ -2332,10 +2431,21 @@ function advisePlan(
   omitted: ReadonlySet<string>,
   flagged: ReadonlySet<string>,
   seen: Seen,
-  visitedSub: WeakSet<PlanNode> = new WeakSet(),
+  visitedSub: Set<string> = new Set(),
   initialCapped = false,
+  basePath: NodePath = [],
+  adviceOrigins?: WeakMap<Advisory, string>,
+  structIds?: ReadonlyMap<PlanNode, string>,
 ): void {
-  visitedSub.add(root);
+  const rootSig = `${branchPathOf(basePath)?.join(".") ?? ""}\0${structIds?.get(root) ?? ""}`;
+  visitedSub.add(rootSig);
+  const pushAdv = (adv: Omit<Advisory, "path">, path: NodePath, originNode?: PlanNode): void => {
+    const bp = branchPathOf(path);
+    const frozen: Advisory = Object.freeze(bp ? { ...adv, path: bp } : { ...adv });
+    const oid = originNode ? structIds?.get(originNode) : undefined;
+    if (oid !== undefined && adviceOrigins) adviceOrigins.set(frozen, oid);
+    advice.push(frozen);
+  };
   const order: PlanNode[] = [];
   const stack: PlanNode[] = [root];
   while (stack.length) {
@@ -2352,6 +2462,7 @@ function advisePlan(
   const maxRows = new Map<PlanNode, bigint | undefined>();
   const originsByNode = new Map<PlanNode, ReadonlyMap<string, ColumnOrigin | undefined>>();
   const lcStages = new Map<PlanNode, Map<string, LcFilterState>>();
+  const lcAlerts = new Map<PlanNode, ColumnOrigin[]>();
 
   const lcKeyOrigin = (origins: ReadonlyMap<string, ColumnOrigin | undefined>, colName: string): { readonly origin: ColumnOrigin; readonly key: string } | undefined => {
     const origin = origins.get(colName);
@@ -2435,13 +2546,9 @@ function advisePlan(
           lcMap.set(colKey, st);
           if (!st.reported && st.eq >= 1 && st.eq + st.other >= 2) {
             st.reported = true;
-            advice.push(
-              Object.freeze({
-                code: "A-LC-REDUNDANT-KEY",
-                message: `Filter combines eq with another comparison on LowCardinality key column ${JSON.stringify(origin.column)} (${origin.database}.${origin.table}), which disables ClickHouse primary-key index pruning (§17).`,
-                suggestion: fixFor("A-LC-REDUNDANT-KEY"),
-              }),
-            );
+            let alerts = lcAlerts.get(node);
+            if (!alerts) lcAlerts.set(node, (alerts = []));
+            alerts.push(origin);
           }
         }
       }
@@ -2512,21 +2619,38 @@ function advisePlan(
   const reportedRepeat = new Set<number>();
   const reportedEwm = new Set<number>();
   const reportedExact = new Set<number>();
-  const top: (readonly [PlanNode, boolean])[] = [[root, false]];
+  const subplanEntries: { readonly plan: PlanNode; readonly path: NodePath }[] = [];
+  const top: (readonly [PlanNode, boolean, NodePath])[] = [[root, false, basePath]];
   while (top.length) {
-    const [node, inRepeat] = top.pop()!;
+    const [node, inRepeat, path] = top.pop()!;
     const id = nodeId.get(node)!;
     const repeated = node.kind !== "scan" && (idCount.get(id) ?? 0) >= 2;
     if (repeated && !inRepeat) {
       if (reportedRepeat.has(id)) continue;
       reportedRepeat.add(id);
-      advice.push(
-        Object.freeze({
+      pushAdv(
+        {
           code: "A-CTE-RESCAN",
           message: "A subplan is referenced more than once; ClickHouse executes each CTE reference separately without materialization (E9, §3.1).",
           suggestion: fixFor("A-CTE-RESCAN"),
-        }),
+        },
+        basePath,
+        node,
       );
+    }
+    const alerts = lcAlerts.get(node);
+    if (alerts) {
+      for (const origin of alerts) {
+        pushAdv(
+          {
+            code: "A-LC-REDUNDANT-KEY",
+            message: `Filter combines eq with another comparison on LowCardinality key column ${JSON.stringify(origin.column)} (${origin.database}.${origin.table}), which disables ClickHouse primary-key index pruning (§17).`,
+            suggestion: fixFor("A-LC-REDUNDANT-KEY"),
+          },
+          path,
+          node,
+        );
+      }
     }
     if (node.kind === "join" || node.kind === "asofJoin") {
       const lScans = scans.get(node.left)!;
@@ -2538,12 +2662,14 @@ function advisePlan(
         let sharesSubplan = false;
         for (const r of lRep) if (rRep.has(r)) { sharesSubplan = true; break; }
         if (!sharesSubplan) {
-          advice.push(
-            Object.freeze({
+          pushAdv(
+            {
               code: "A-CTE-RESCAN",
               message: `Self-join reads ${listed(shared)} more than once; ClickHouse executes each branch separately without CTE materialization (E9, §3.1).`,
               suggestion: fixFor("A-CTE-RESCAN"),
-            }),
+            },
+            path,
+            node,
           );
         }
       }
@@ -2552,23 +2678,27 @@ function advisePlan(
       const emitEwm = (unpartitioned: boolean, srcRows: bigint | undefined): boolean => {
         if (unpartitioned) {
           reportedEwm.add(id);
-          advice.push(
-            Object.freeze({
+          pushAdv(
+            {
               code: "A-EWM-LARGE",
               message: "Unpartitioned ewm() buffers and sorts every row of its input in memory (§17).",
               suggestion: fixFor("A-EWM-LARGE"),
-            }),
+            },
+            path,
+            node,
           );
           return true;
         }
         if (srcRows !== undefined && srcRows > EWM_LARGE_ROWS) {
           reportedEwm.add(id);
-          advice.push(
-            Object.freeze({
+          pushAdv(
+            {
               code: "A-EWM-LARGE",
               message: `ewm() over an input estimated at ${srcRows} rows buffers and sorts every row of each group in memory (§17).`,
               suggestion: fixFor("A-EWM-LARGE"),
-            }),
+            },
+            path,
+            node,
           );
           return true;
         }
@@ -2610,19 +2740,22 @@ function advisePlan(
       }
       if (kernel && srcRows !== undefined && srcRows > EWM_LARGE_ROWS) {
         reportedExact.add(id);
-        advice.push(
-          Object.freeze({
+        pushAdv(
+          {
             code: "A-EXACT-LARGE",
             message: `Exact ${kernel}() over an input estimated at ${srcRows} rows keeps exact state in memory (§13).`,
             suggestion: fixFor("A-EXACT-LARGE"),
-          }),
+          },
+          path,
+          node,
         );
       }
     }
+    exprSubplanEntries(node, path, subplanEntries);
     if (!skipSourceOf.has(node)) {
       const nextInRepeat = inRepeat || repeated;
-      const kids = planChildren(node);
-      for (let i = kids.length - 1; i >= 0; i--) top.push([kids[i]!, nextInRepeat]);
+      const kids = planChildSteps(node, path);
+      for (let i = kids.length - 1; i >= 0; i--) top.push([kids[i]![0], nextInRepeat, kids[i]![1]]);
     }
   }
 
@@ -2633,62 +2766,75 @@ function advisePlan(
     const desc = cols && described.get(cols);
     return Boolean(desc && (desc.sortingKey.length > 0 || desc.rows !== undefined || desc.isView || node.sample !== undefined));
   });
-  if (needsPass2Advice) adviseScansAndJoins(root, sources, advice, omitted, flagged, seen, initialCapped);
+  if (needsPass2Advice) adviseScansAndJoins(root, sources, advice, omitted, flagged, seen, initialCapped, basePath, adviceOrigins);
 
-  const subplans: PlanNode[] = [];
-  for (const node of order) exprSubplans(node, subplans);
-  for (const sp of subplans) {
-    if (!visitedSub.has(sp)) advisePlan(sp, sources, advice, omitted, flagged, seen, visitedSub);
+  for (const entry of subplanEntries) {
+    const spSig = `${branchPathOf(entry.path)?.join(".") ?? ""}\0${structIds?.get(entry.plan) ?? ""}`;
+    if (!visitedSub.has(spSig)) {
+      advisePlan(entry.plan, sources, advice, omitted, flagged, seen, visitedSub, false, entry.path, adviceOrigins, structIds);
+    }
   }
 }
 
 function exprSubplans(node: PlanNode, out: PlanNode[]): void {
-  const roots: unknown[] = [];
+  const entries: { readonly plan: PlanNode; readonly path: NodePath }[] = [];
+  exprSubplanEntries(node, [], entries);
+  for (const e of entries) out.push(e.plan);
+}
+
+function exprSubplanEntries(node: PlanNode, basePath: NodePath, out: { readonly plan: PlanNode; readonly path: NodePath }[]): void {
+  const roots: (readonly [unknown, NodePath])[] = [];
   switch (node.kind) {
     case "filter":
-      for (const p of node.predicates) roots.push(p);
+      for (let i = 0; i < node.predicates.length; i++) roots.push([node.predicates[i], [...basePath, "predicates", i]]);
       break;
     case "project":
-      for (const [, e] of node.exprs) roots.push(e);
+      for (let i = 0; i < node.exprs.length; i++) roots.push([node.exprs[i]![1], [...basePath, "exprs", i, 1]]);
       break;
     case "aggregate":
-      for (const [, k] of node.keys) roots.push(k);
-      for (const [, m] of node.measures) roots.push(m);
+      for (let i = 0; i < node.keys.length; i++) roots.push([node.keys[i]![1], [...basePath, "keys", i, 1]]);
+      for (let i = 0; i < node.measures.length; i++) roots.push([node.measures[i]![1], [...basePath, "measures", i, 1]]);
       break;
     case "sort":
-      for (const k of node.keys) roots.push(k.expr);
+      for (let i = 0; i < node.keys.length; i++) roots.push([node.keys[i]!.expr, [...basePath, "keys", i, "expr"]]);
       break;
     case "latestBy":
-      for (const k of node.key) roots.push(k);
-      for (const k of node.orderBy) roots.push(k.expr);
+      for (let i = 0; i < node.key.length; i++) roots.push([node.key[i], [...basePath, "key", i]]);
+      for (let i = 0; i < node.orderBy.length; i++) roots.push([node.orderBy[i]!.expr, [...basePath, "orderBy", i, "expr"]]);
       break;
     case "join":
-      for (const w of node.where) roots.push(w);
+      for (let i = 0; i < node.where.length; i++) roots.push([node.where[i], [...basePath, "where", i]]);
       break;
     case "asofJoin":
-      if (node.validate) roots.push(node.validate.valid);
-      for (const k of node.tieBreak) if (typeof k !== "string") roots.push(k.expr);
-      if (node.recordedAt && "cutoff" in node.recordedAt) roots.push(node.recordedAt.cutoff);
+      if (node.validate) roots.push([node.validate.valid, [...basePath, "validate", "valid"]]);
+      if (Array.isArray(node.tieBreak)) {
+        for (let i = 0; i < node.tieBreak.length; i++) roots.push([node.tieBreak[i]!.expr, [...basePath, "tieBreak", i, "expr"]]);
+      }
+      if (node.recordedAt && "cutoff" in node.recordedAt) roots.push([node.recordedAt.cutoff, [...basePath, "recordedAt", "cutoff"]]);
       break;
   }
   while (roots.length) {
-    const cur = roots.pop();
+    const [cur, curPath] = roots.pop()!;
     if (cur === null || typeof cur !== "object") continue;
     if (Array.isArray(cur)) {
-      for (let i = 0; i < cur.length; i++) roots.push(cur[i]);
+      for (let i = cur.length - 1; i >= 0; i--) roots.push([cur[i], [...curPath, i]]);
       continue;
     }
     const obj = cur as Record<string, unknown>;
     if (obj["kind"] === "subquery") {
-      out.push(obj["plan"] as PlanNode);
+      out.push({ plan: obj["plan"] as PlanNode, path: [...curPath, "plan"] });
       continue;
     }
     if (obj["kind"] === "inSubquery") {
-      out.push(obj["plan"] as PlanNode);
-      roots.push(obj["arg"]);
+      out.push({ plan: obj["plan"] as PlanNode, path: [...curPath, "plan"] });
+      roots.push([obj["arg"], [...curPath, "arg"]]);
       continue;
     }
-    for (const v of Object.values(obj)) if (v !== null && typeof v === "object") roots.push(v);
+    const entries = Object.entries(obj);
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const [k, v] = entries[i]!;
+      if (v !== null && typeof v === "object") roots.push([v, [...curPath, k]]);
+    }
   }
 }
 
@@ -3056,6 +3202,8 @@ function adviseScansAndJoins(
   flagged: ReadonlySet<string>,
   seen: Seen,
   initialCapped = false,
+  basePath: NodePath = [],
+  adviceOrigins?: WeakMap<Advisory, string>,
 ): void {
   const { frames, types } = seen;
   const rewritten = rewrite(root, RULES, {
@@ -3065,6 +3213,7 @@ function adviseScansAndJoins(
   });
 
   // Compute column origins bottom-up on `rewritten.root` so top-down needed/usage sets stay exact through joins/renames.
+  const rewIds = computeStructuralIds(rewritten.root);
   const rewOrder: PlanNode[] = [];
   const walkOrder: PlanNode[] = [rewritten.root];
   const queued = new WeakSet<PlanNode>([rewritten.root]);
@@ -3098,6 +3247,8 @@ function adviseScansAndJoins(
   const rootCols = new Set(originsRew.get(rewritten.root)!.keys());
   type WalkState = {
     readonly node: PlanNode;
+    readonly path: NodePath;
+    readonly branchId: string;
     readonly filters: readonly Node[];
     readonly capped: boolean;
     readonly needed: ReadonlySet<string>;
@@ -3105,13 +3256,21 @@ function adviseScansAndJoins(
     readonly nonGroup: ReadonlySet<string>;
   };
   const reported = new Set<string>();
-  const visitedNoFilter = new WeakMap<PlanNode, Set<string>>();
+  const visitedNoFilter = new Map<string, Set<string>>();
+  const rootBranchId = rewIds.get(rewritten.root) ?? "";
   const stack: WalkState[] = [
-    { node: rewritten.root, filters: [], capped: initialCapped, needed: rootCols, filterSort: new Set(), nonGroup: new Set(rootCols) },
+    { node: rewritten.root, path: basePath, branchId: rootBranchId, filters: [], capped: initialCapped, needed: rootCols, filterSort: new Set(), nonGroup: new Set(rootCols) },
   ];
 
   const sigOf = (s: WalkState): string =>
-    `${s.capped ? 1 : 0}|${[...s.needed].sort().join("\0")}|${[...s.filterSort].sort().join("\0")}|${[...s.nonGroup].sort().join("\0")}`;
+    `${s.branchId}|${s.capped ? 1 : 0}|${[...s.needed].sort().join("\0")}|${[...s.filterSort].sort().join("\0")}|${[...s.nonGroup].sort().join("\0")}`;
+
+  const pushAdv = (adv: Omit<Advisory, "path">, path: NodePath, originKey: string): void => {
+    const bp = branchPathOf(path);
+    const frozen: Advisory = Object.freeze(bp ? { ...adv, path: bp } : { ...adv });
+    if (adviceOrigins) adviceOrigins.set(frozen, originKey);
+    advice.push(frozen);
+  };
 
   const lookupCatalogCols = (database: string, table: string): readonly Col[] | undefined => {
     const k = sourceKey(database, table);
@@ -3139,8 +3298,8 @@ function adviseScansAndJoins(
     catalogTablesCache = [...byName.values()];
     return catalogTablesCache;
   };
-  const emitViewScan = (viewDb: string, viewTable: string, desc: TableInfo | undefined, isParamView: boolean): void => {
-    const dedup = `${viewDb}\0${viewTable}\0VIEW`;
+  const emitViewScan = (viewDb: string, viewTable: string, desc: TableInfo | undefined, isParamView: boolean, advPath: NodePath, originKey: string): void => {
+    const dedup = `${branchPathOf(advPath)?.join(".") ?? ""}\0${viewDb}\0${viewTable}\0VIEW`;
     if (reported.has(dedup)) return;
     reported.add(dedup);
     const upstreamViews: string[] = [];
@@ -3218,15 +3377,18 @@ function adviseScansAndJoins(
       : baseSources.length > 0
         ? `Query underlying source table(s) ${listed(baseSources.slice(0, 4))} directly with sorting-key filters, or materialize this view via a Refreshable Materialized View.`
         : fixFor("A-VIEW-SCAN");
-    advice.push(Object.freeze({ code: "A-VIEW-SCAN", message, suggestion }));
+    pushAdv({ code: "A-VIEW-SCAN", message, suggestion }, advPath, originKey);
   };
 
   while (stack.length) {
     const st = stack.pop()!;
-    const { node, filters, capped, needed, filterSort, nonGroup } = st;
+    const { node, path, branchId, filters, capped, needed, filterSort, nonGroup } = st;
+    const nodeStructId = rewIds.get(node) ?? "";
+    const originKey = `${branchId}\0${nodeStructId}`;
+    const bpKey = branchPathOf(path)?.join(".") ?? "";
     if (filters.length === 0) {
-      let seenSet = visitedNoFilter.get(node);
-      if (!seenSet) visitedNoFilter.set(node, (seenSet = new Set()));
+      let seenSet = visitedNoFilter.get(nodeStructId);
+      if (!seenSet) visitedNoFilter.set(nodeStructId, (seenSet = new Set()));
       const sig = sigOf(st);
       if (seenSet.has(sig)) continue;
       seenSet.add(sig);
@@ -3235,7 +3397,7 @@ function adviseScansAndJoins(
       const cols = lookupCatalogCols(node.database, node.name);
       const desc: TableInfo | undefined = cols && described.get(cols);
       if (!desc || desc.viewKind === "view" || (desc.isView && desc.viewKind === undefined)) {
-        emitViewScan(node.database, node.name, desc, true);
+        emitViewScan(node.database, node.name, desc, true, path, originKey);
       }
       continue;
     }
@@ -3245,35 +3407,39 @@ function adviseScansAndJoins(
       if (!desc) continue;
       if (desc.isView) {
         if (desc.viewKind === "view" || desc.viewKind === undefined) {
-          emitViewScan(desc.database, desc.table, desc, desc.engine === "ParameterizedView");
+          emitViewScan(desc.database, desc.table, desc, desc.engine === "ParameterizedView", path, originKey);
         }
         continue;
       }
       const hasRows = desc.rows !== undefined && /^\d+$/.test(desc.rows);
       const rowCount = hasRows ? BigInt(desc.rows!) : undefined;
       if (node.final && rowCount !== undefined && rowCount > EWM_LARGE_ROWS) {
-        const dedup = `${desc.database}\0${desc.table}\0FINAL`;
+        const dedup = `${bpKey}\0${desc.database}\0${desc.table}\0FINAL`;
         if (!reported.has(dedup)) {
           reported.add(dedup);
-          advice.push(
-            Object.freeze({
+          pushAdv(
+            {
               code: "A-FINAL-LARGE",
               message: `Scan of ${desc.database}.${desc.table} (~${desc.rows} rows) uses FINAL, which merges parts at query time (§13).`,
               suggestion: fixFor("A-FINAL-LARGE"),
-            }),
+            },
+            path,
+            originKey,
           );
         }
       }
       if (node.sample && !desc.samplingKey) {
-        const dedup = `${desc.database}\0${desc.table}\0SAMPLE`;
+        const dedup = `${bpKey}\0${desc.database}\0${desc.table}\0SAMPLE`;
         if (!reported.has(dedup)) {
           reported.add(dedup);
-          advice.push(
-            Object.freeze({
+          pushAdv(
+            {
               code: "A-SAMPLE-NO-KEY",
               message: `Scan of ${desc.database}.${desc.table} uses sample(), but the catalog snapshot records no SAMPLE BY key on this table (§13).`,
               suggestion: fixFor("A-SAMPLE-NO-KEY"),
-            }),
+            },
+            path,
+            originKey,
           );
         }
       }
@@ -3305,15 +3471,17 @@ function adviseScansAndJoins(
         const isTiny = rowCount !== undefined && rowCount <= GRANULE_ROWS;
         for (const col of keyCols) {
           if (wrapped.has(col) && !pruned.has(col)) {
-            const dedup = `${desc.database}\0${desc.table}\0W\0${col}`;
+            const dedup = `${bpKey}\0${desc.database}\0${desc.table}\0W\0${col}`;
             if (!reported.has(dedup)) {
               reported.add(dedup);
-              advice.push(
-                Object.freeze({
+              pushAdv(
+                {
                   code: "A-KEY-WRAPPED",
                   message: `Filter wraps sorting-key column ${JSON.stringify(col)} (${desc.database}.${desc.table}) in a non-monotonic expression, preventing primary-key granule pruning (§13).`,
                   suggestion: fixFor("A-KEY-WRAPPED"),
-                }),
+                },
+                path,
+                originKey,
               );
             }
           }
@@ -3328,15 +3496,17 @@ function adviseScansAndJoins(
               return filters.some((atom) => skipIndexPrunes(atom, idx.type, idxCol, bare, colRtOf(idxCol), types));
             });
           if (!servedBySkipIndex) {
-            const dedup = `${desc.database}\0${desc.table}\0F\0${leadCol}`;
+            const dedup = `${bpKey}\0${desc.database}\0${desc.table}\0F\0${leadCol}`;
             if (!reported.has(dedup)) {
               reported.add(dedup);
-              advice.push(
-                Object.freeze({
+              pushAdv(
+                {
                   code: "A-KEY-FILTER",
                   message: `Scan of ${desc.database}.${desc.table} does not filter on leading sorting-key column ${JSON.stringify(leadCol)} (ORDER BY ${desc.sortingKey.join(", ")}), preventing primary-key granule pruning (§13).`,
                   suggestion: fixFor("A-KEY-FILTER"),
-                }),
+                },
+                path,
+                originKey,
               );
             }
           }
@@ -3352,21 +3522,24 @@ function adviseScansAndJoins(
           if (touched) wideCols.push(col.name);
         }
         if (wideCols.length > 0) {
-          const dedup = `${desc.database}\0${desc.table}\0WS`;
+          const dedup = `${bpKey}\0${desc.database}\0${desc.table}\0WS`;
           if (!reported.has(dedup)) {
             reported.add(dedup);
-            advice.push(
-              Object.freeze({
+            pushAdv(
+              {
                 code: "A-WIDE-STRING",
                 message: `Scan of ${desc.database}.${desc.table} (~${desc.rows} rows) reads wide String column(s) ${listed(wideCols.slice(0, 4))} without a key-column filter or scan limit (§13).`,
                 suggestion: fixFor("A-WIDE-STRING"),
-              }),
+              },
+              path,
+              originKey,
             );
           }
         }
       }
       continue;
     }
+    const nextPath = [...path, "source"];
     if (node.kind === "filter") {
       const added = activePredicates(node.predicates, omitted, flagged);
       const nextFilters = added.length ? [...filters, ...added] : filters;
@@ -3378,7 +3551,7 @@ function adviseScansAndJoins(
         exprCols(atom, nextFS);
         exprCols(atom, nextNG);
       }
-      stack.push({ node: node.source, filters: nextFilters, capped: false, needed: nextNeeded, filterSort: nextFS, nonGroup: nextNG });
+      stack.push({ node: node.source, path: nextPath, branchId, filters: nextFilters, capped: false, needed: nextNeeded, filterSort: nextFS, nonGroup: nextNG });
       continue;
     }
     if (node.kind === "sort") {
@@ -3390,15 +3563,15 @@ function adviseScansAndJoins(
         exprCols(k.expr, nextFS);
         exprCols(k.expr, nextNG);
       }
-      stack.push({ node: node.source, filters, capped: false, needed: nextNeeded, filterSort: nextFS, nonGroup: nextNG });
+      stack.push({ node: node.source, path: nextPath, branchId, filters, capped: false, needed: nextNeeded, filterSort: nextFS, nonGroup: nextNG });
       continue;
     }
     if (node.kind === "drop" || node.kind === "annotate" || node.kind === "expect") {
-      stack.push({ node: node.source, filters, capped, needed, filterSort, nonGroup });
+      stack.push({ node: node.source, path: nextPath, branchId, filters, capped, needed, filterSort, nonGroup });
       continue;
     }
     if (node.kind === "limit") {
-      stack.push({ node: node.source, filters: [], capped: capped || BigInt(node.n) + BigInt(node.offset) <= GRANULE_ROWS, needed, filterSort, nonGroup });
+      stack.push({ node: node.source, path: nextPath, branchId, filters: [], capped: capped || BigInt(node.n) + BigInt(node.offset) <= GRANULE_ROWS, needed, filterSort, nonGroup });
       continue;
     }
     if (node.kind === "limitBy") {
@@ -3410,11 +3583,11 @@ function adviseScansAndJoins(
         nextFS.add(b);
         nextNG.add(b);
       }
-      stack.push({ node: node.source, filters: [], capped: false, needed: nextNeeded, filterSort: nextFS, nonGroup: nextNG });
+      stack.push({ node: node.source, path: nextPath, branchId, filters: [], capped: false, needed: nextNeeded, filterSort: nextFS, nonGroup: nextNG });
       continue;
     }
     if (node.kind === "distinct") {
-      stack.push({ node: node.source, filters: [], capped: false, needed, filterSort, nonGroup: new Set(needed) });
+      stack.push({ node: node.source, path: nextPath, branchId, filters: [], capped: false, needed, filterSort, nonGroup: new Set(needed) });
       continue;
     }
     if (node.kind === "latestBy") {
@@ -3423,7 +3596,7 @@ function adviseScansAndJoins(
       const nextNG = new Set(nonGroup);
       for (const e of node.key) { exprCols(e, nextNeeded); exprCols(e, nextFS); exprCols(e, nextNG); }
       for (const k of node.orderBy) { exprCols(k.expr, nextNeeded); exprCols(k.expr, nextFS); exprCols(k.expr, nextNG); }
-      stack.push({ node: node.source, filters: [], capped: false, needed: nextNeeded, filterSort: nextFS, nonGroup: nextNG });
+      stack.push({ node: node.source, path: nextPath, branchId, filters: [], capped: false, needed: nextNeeded, filterSort: nextFS, nonGroup: nextNG });
       continue;
     }
     if (node.kind === "explode") {
@@ -3436,7 +3609,7 @@ function adviseScansAndJoins(
       nextNeeded.add(node.column);
       if (needed.has(node.as) || nonGroup.has(node.as)) nextNG.add(node.column);
       if (filterSort.has(node.as)) nextFS.add(node.column);
-      stack.push({ node: node.source, filters: [], capped, needed: nextNeeded, filterSort: nextFS, nonGroup: nextNG });
+      stack.push({ node: node.source, path: nextPath, branchId, filters: [], capped, needed: nextNeeded, filterSort: nextFS, nonGroup: nextNG });
       continue;
     }
     if (node.kind === "unpivot") {
@@ -3454,7 +3627,7 @@ function adviseScansAndJoins(
         if (needed.has(node.valueAs) || nonGroup.has(node.valueAs)) nextNG.add(col);
         if (filterSort.has(node.valueAs)) nextFS.add(col);
       }
-      stack.push({ node: node.source, filters: [], capped, needed: nextNeeded, filterSort: nextFS, nonGroup: nextNG });
+      stack.push({ node: node.source, path: nextPath, branchId, filters: [], capped, needed: nextNeeded, filterSort: nextFS, nonGroup: nextNG });
       continue;
     }
     if (node.kind === "rename") {
@@ -3463,6 +3636,8 @@ function adviseScansAndJoins(
       const mapSet = (set: ReadonlySet<string>): Set<string> => new Set([...set].map((c) => revName.get(c) ?? c));
       stack.push({
         node: node.source,
+        path: nextPath,
+        branchId,
         filters: filters.length ? filters.map((f) => substituteCols(f, revExpr)) : filters,
         capped,
         needed: mapSet(needed),
@@ -3494,6 +3669,8 @@ function adviseScansAndJoins(
       }
       stack.push({
         node: node.source,
+        path: nextPath,
+        branchId,
         filters: !hasWin && filters.length ? filters.map((f) => substituteCols(f, exprMap)) : [],
         capped: hasWin ? false : capped,
         needed: nextNeeded,
@@ -3512,22 +3689,29 @@ function adviseScansAndJoins(
         exprCols(mExpr, nextNeeded);
         exprCols(mExpr, nextNG);
       }
-      stack.push({ node: node.source, filters: [], capped: false, needed: nextNeeded, filterSort: nextFS, nonGroup: nextNG });
+      stack.push({ node: node.source, path: nextPath, branchId, filters: [], capped: false, needed: nextNeeded, filterSort: nextFS, nonGroup: nextNG });
       continue;
     }
     if (node.kind === "join" || node.kind === "asofJoin") {
+      const rightPath: NodePath = [...path, "right"];
+      const leftPath: NodePath = [...path, "left"];
+      const rightBranchId = rewIds.get(node.right) ?? "";
+      const leftBranchId = rewIds.get(node.left) ?? "";
       const rightInitFilters = node.kind === "asofJoin" ? asofCutoffFilter(node, omitted, flagged) : [];
       const hit = rightInitFilters.length > 0 ? undefined : rightUnfilteredScan(node.right, sources, omitted, flagged);
       if (hit) {
-        const dedup = `${hit.database}\0${hit.table}\0RIGHT`;
+        const rbpKey = branchPathOf(rightPath)?.join(".") ?? "";
+        const dedup = `${rbpKey}\0${hit.database}\0${hit.table}\0RIGHT`;
         if (!reported.has(dedup)) {
           reported.add(dedup);
-          advice.push(
-            Object.freeze({
+          pushAdv(
+            {
               code: "A-RIGHT-UNFILTERED",
               message: `Join reads right-hand table ${hit.database}.${hit.table} (~${hit.rows} rows) without filtering it first (§13).`,
               suggestion: fixFor("A-RIGHT-UNFILTERED"),
-            }),
+            },
+            rightPath,
+            `${rightBranchId}\0RIGHT`,
           );
         }
       }
@@ -3590,14 +3774,25 @@ function adviseScansAndJoins(
         }
       }
       stack.push(
-        { node: node.right, filters: rightInitFilters, capped: false, needed: rNeeded, filterSort: rFS, nonGroup: rNG },
-        { node: node.left, filters: [], capped: false, needed: lNeeded, filterSort: lFS, nonGroup: lNG },
+        { node: node.right, path: rightPath, branchId: rightBranchId, filters: rightInitFilters, capped: false, needed: rNeeded, filterSort: rFS, nonGroup: rNG },
+        { node: node.left, path: leftPath, branchId: leftBranchId, filters: [], capped: false, needed: lNeeded, filterSort: lFS, nonGroup: lNG },
       );
       continue;
     }
     if (node.kind === "union") {
+      const transparent = isSyntheticTotalsUnion(node);
       for (let i = node.inputs.length - 1; i >= 0; i--) {
-        stack.push({ node: node.inputs[i]!, filters: [], capped: false, needed, filterSort, nonGroup });
+        const inp = node.inputs[i]!;
+        stack.push({
+          node: inp,
+          path: transparent ? path : [...path, "inputs", i],
+          branchId: transparent ? branchId : (rewIds.get(inp) ?? ""),
+          filters: [],
+          capped: false,
+          needed,
+          filterSort,
+          nonGroup,
+        });
       }
     }
   }

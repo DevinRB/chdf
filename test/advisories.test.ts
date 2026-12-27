@@ -1479,3 +1479,151 @@ test("S1, S20, L12 [fixture]: asofJoin recordedAt cutoff clears A-RIGHT-UNFILTER
   assert.deepEqual(nonUnique(localBase.groupBy("sym").agg((r) => ({ px: r.px.max() })).dedup("sym")), []);
   assert.equal(nonUnique(localBase.dedup("sym")).length, 1);
 });
+
+test("L11, L12, L13 [fixture]: advise() attributes branch paths and deduplicates across join, asofJoin, union, semiJoin, antiJoin, crossJoin, withTotals, subqueries, loadPlan, and LocalFrame (#674, decision 0226)", () => {
+  const mkLarge = (name: string) => {
+    const raw = table("m674", name, [
+      ["sym", "LowCardinality(String)"],
+      ["ts", "DateTime('UTC')"],
+      ["big", "Int64"],
+      ["px", "Float64"],
+    ]);
+    return {
+      ...raw,
+      rows: "250000",
+      sortingKey: ["sym", "ts"],
+      primaryKey: ["sym", "ts"],
+      columns: raw.columns.map((c) => (c.name === "sym" || c.name === "ts" ? { ...c, keys: { ...c.keys, sorting: true, primary: true } } : c)),
+    };
+  };
+  const snap = snapshotOf([mkLarge("left_t"), mkLarge("right_t"), mkLarge("third_t")]);
+  const cat = catalog(snap) as any;
+  const L = cat.table("m674", "left_t");
+  const R = cat.table("m674", "right_t");
+  const T = cat.table("m674", "third_t");
+
+  // 1. Single-branch linear plan omits `path` and keeps `.text` clean without branch parenthetical.
+  const linearAdv = L.select("sym", "px").advise();
+  const linearKf = linearAdv.find((a: any) => a.code === "A-KEY-FILTER");
+  assert.ok(linearKf);
+  assert.equal(linearKf.path, undefined);
+  assert.doesNotMatch(linearAdv.text, /\[A-KEY-FILTER\] \(/);
+
+  // 2. join() attributes left/right branch paths and formats them in `.text`.
+  const joined = L.join(R, { on: "sym", suffix: "_r" });
+  const jAdv = joined.advise();
+  const jKf = jAdv.filter((a: any) => a.code === "A-KEY-FILTER");
+  assert.equal(jKf.length, 2, `expected 2 attributed A-KEY-FILTER advisories, got ${JSON.stringify(jKf)}`);
+  assert.deepEqual(jKf.map((a: any) => a.path?.[0]).sort(), ["left", "right"]);
+  const jRightUnf = jAdv.find((a: any) => a.code === "A-RIGHT-UNFILTERED");
+  assert.ok(jRightUnf);
+  assert.deepEqual(jRightUnf.path, ["right"]);
+  assert.match(jAdv.text, /\[A-KEY-FILTER\] \(left\)/);
+  assert.match(jAdv.text, /\[A-KEY-FILTER\] \(right\)/);
+  assert.match(jAdv.text, /\[A-RIGHT-UNFILTERED\] \(right\)/);
+
+  // 3. Nested joins attribute deeper branch paths (`right.right`, etc.).
+  const nestedJoin = L.filter((r: any) => r.sym.eq("AAPL")).join(
+    R.filter((r: any) => r.sym.eq("AAPL")).join(T, { on: "sym", suffix: "_t" }),
+    { on: "sym", suffix: "_r" },
+  );
+  const njAdv = nestedJoin.advise();
+  const njKf = njAdv.find((a: any) => a.code === "A-KEY-FILTER");
+  assert.ok(njKf);
+  assert.equal(njKf.path?.[0], "right");
+  assert.equal(njKf.path?.[1], "right");
+  assert.match(njAdv.text, /\[A-KEY-FILTER\] \(right\.right\)/);
+
+  // 4. asofJoin, semiJoin, antiJoin, crossJoin attribute branch paths cleanly.
+  for (const [label, q] of [
+    ["asofJoin", L.asofJoin(R, { on: "sym", time: "ts", tieBreak: "unique", suffix: "_r" })],
+    ["semiJoin", L.semiJoin(R, { on: "sym" })],
+    ["antiJoin", L.antiJoin(R, { on: "sym" })],
+    ["crossJoin", L.select("sym").crossJoin(R.select("px"))],
+  ] as const) {
+    const adv = q.advise();
+    const kfs = adv.filter((a: any) => a.code === "A-KEY-FILTER");
+    assert.equal(kfs.length, 2, `${label}: expected both left & right A-KEY-FILTER`);
+    assert.deepEqual(kfs.map((a: any) => a.path?.[0]).sort(), ["left", "right"], `${label}: branch attribution`);
+  }
+
+  // 5. union() attributes `inputs[0]` / `inputs[1]` and keeps distinct branch advisories while deduplicating identical ones.
+  const unioned = L.select("sym", "px").union(R.select("sym", "px"));
+  const uAdv = unioned.advise();
+  const uKf = uAdv.filter((a: any) => a.code === "A-KEY-FILTER");
+  assert.equal(uKf.length, 2);
+  assert.deepEqual(uKf.map((a: any) => a.path?.slice(0, 2)), [["inputs", 0], ["inputs", 1]]);
+  assert.match(uAdv.text, /\[A-KEY-FILTER\] \(inputs\[0\]\.source\)/);
+  assert.match(uAdv.text, /\[A-KEY-FILTER\] \(inputs\[1\]\.source\)/);
+
+  // 6. Synthetic withTotals() union is transparent: single-table withTotals() emits no fake `inputs[0]` path and deduplicates!
+  const withTot = L.groupBy("sym").withTotals().agg((r: any) => ({ total_big: r.big.sum() }));
+  const wtAdv = withTot.advise();
+  const wtKf = wtAdv.filter((a: any) => a.code === "A-KEY-FILTER");
+  assert.equal(wtKf.length, 1, `withTotals() should deduplicate A-KEY-FILTER across detail/total branches: ${JSON.stringify(wtKf)}`);
+  assert.equal(wtKf[0]!.path, undefined, "single-table withTotals() must omit synthetic inputs[0] path");
+  const wtWrap = wtAdv.filter((a: any) => a.code === "A-INT-WRAP");
+  assert.equal(wtWrap.length, 1, `withTotals() should deduplicate A-INT-WRAP across detail/total branches: ${JSON.stringify(wtWrap)}`);
+
+  // 7. Subquery (`isIn` / `subquery`) attributes subquery branch path cleanly.
+  const withSub = L.filter((r: any) => [r.sym.eq("AAPL"), r.sym.isIn(R.select("sym"))]);
+  const subAdv = withSub.advise();
+  const subKf = subAdv.find((a: any) => a.code === "A-KEY-FILTER");
+  assert.ok(subKf, "expected A-KEY-FILTER from unfiltered isIn subquery");
+  assert.ok(subKf.path && subKf.path.includes("plan"), `expected 'plan' step in subquery path, got ${JSON.stringify(subKf.path)}`);
+
+  // 8. Self-join with shared subplan emits A-CTE-RESCAN and deduplicates identical shared-origin A-INT-WRAP across branches,
+  // while distinct branches with identical A-INT-WRAP warnings stay separately attributed to left & right.
+  const shared = L.select((r: any) => ({ sym: r.sym, doubled: r.big.add(r.big) }));
+  const selfJoined = shared.join(shared, { on: "sym", suffix: "_2" });
+  const sjAdv = selfJoined.advise();
+  assert.ok(sjAdv.some((a: any) => a.code === "A-CTE-RESCAN"));
+  assert.equal(sjAdv.filter((a: any) => a.code === "A-INT-WRAP").length, 1, "shared subplan A-INT-WRAP deduplicates across branches");
+
+  const distinctWraps = L.select((r: any) => ({ sym: r.sym, d: r.big.add(r.big) })).join(
+    R.select((r: any) => ({ sym: r.sym, d: r.big.add(r.big) })),
+    { on: "sym", suffix: "_r" },
+  );
+  const dwWraps = distinctWraps.advise().filter((a: any) => a.code === "A-INT-WRAP");
+  assert.equal(dwWraps.length, 2, "distinct left & right branches keep separate attributed A-INT-WRAP advisories");
+  assert.deepEqual(dwWraps.map((a: any) => a.path?.[0]).sort(), ["left", "right"]);
+
+  // 9. L12 parity: loadPlan(canonicalize(q.toIR())) produces identical advisories (including paths and `.text`)!
+  for (const [label, q] of [
+    ["join", joined],
+    ["nestedJoin", nestedJoin],
+    ["union", unioned],
+    ["withTotals", withTot],
+    ["subquery", withSub],
+    ["selfJoin", selfJoined],
+    ["distinctWraps", distinctWraps],
+  ] as const) {
+    const reloaded = cat.frame(loadPlan(canonicalize(q.toIR()), { mode: "safe" }));
+    assert.deepEqual(reloaded.advise(), q.advise(), `${label}: loadPlan advise() parity`);
+    assert.equal(reloaded.advise().text, q.advise().text, `${label}: loadPlan advise().text parity`);
+  }
+
+  // 10. LocalFrame parity: branch attribution & dedup across join, union, and withTotals.
+  const localL = toLocal(
+    fromRows([{ sym: "AAPL", big: 10n, id_code: "A" }], { columns: { sym: t.String, big: t.Int64, id_code: t.String } }),
+  ).withRoles({ identifiers: [["id_code", { scheme: "CUSIP" }]] });
+  const localR = toLocal(
+    fromRows([{ sym: "AAPL", big: 20n, id_code: "B" }], { columns: { sym: t.String, big: t.Int64, id_code: t.String } }),
+  );
+  const localJoin = localL.assign((r) => ({ d: r.big.add(1n) })).join(localR.assign((r) => ({ d2: r.big.add(2n) })), { on: "sym", suffix: "_r" });
+  const ljWraps = localJoin.advise().filter((a) => a.code === "A-INT-WRAP");
+  assert.equal(ljWraps.length, 2);
+  assert.deepEqual(ljWraps.map((a) => a.path?.[0]).sort(), ["left", "right"]);
+  assert.match(localJoin.advise().text, /\[A-INT-WRAP\] \(left(?:\.|\))/);
+  assert.match(localJoin.advise().text, /\[A-INT-WRAP\] \(right(?:\.|\))/);
+
+  const localUnion = localL.select((r) => ({ s: r.big.add(1n) })).union(localR.select((r) => ({ s: r.big.add(2n) })));
+  const luWraps = localUnion.advise().filter((a) => a.code === "A-INT-WRAP");
+  assert.equal(luWraps.length, 2);
+  assert.deepEqual(luWraps.map((a) => a.path?.slice(0, 2)), [["inputs", 0], ["inputs", 1]]);
+
+  const localWt = localL.groupBy("sym").withTotals().agg((r) => ({ s: r.big.sum() }));
+  const lwtWraps = localWt.advise().filter((a) => a.code === "A-INT-WRAP");
+  assert.equal(lwtWraps.length, 1);
+  assert.equal(lwtWraps[0]!.path, undefined);
+});

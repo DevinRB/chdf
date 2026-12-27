@@ -24,7 +24,7 @@ import { FRAME_META, INSPECT, formatAdvisories, formatCompiledSummary, formatFra
 import { catalogSources, described, frameInfo } from "./info.ts";
 import { known, loadPlan, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
-import { NONE, finalized, incoherent, named, report, scanned, step, type Facts } from "./roles.ts";
+import { NONE, finalized, incoherent, named, report, roleDropNote, scanned, step, type Facts } from "./roles.ts";
 import { NO_PROOF, boundValFromLaw, compareBoundVals, ledgerOf, meets, parseExpectArgs, prove, refusedNode, registerNodeCols, type Proof } from "./evidence.ts";
 import { FRAME_BRAND, isFrame as isFrameBrand, localSubquery, registerFrameData, registerFramePinned, subqueryFrame } from "./semantics.ts";
 import { ROOT_PLACE, placePath, quote, rawQuerySourceKey, sourceKey, stepPlace, userName, type Col, type Compiled, type Place } from "./sql.ts";
@@ -649,7 +649,7 @@ export class Fr {
         : undefined;
     const baseProofs = proofs ?? [this.#proof, ...others.map((other) => other.#proof)];
     const allProofs = subFrames.length ? [...baseProofs, ...subFrames.map((sub) => sub.#proof)] : baseProofs;
-    const proof = prove(node, allProofs, [this.#facts, ...others.map((other) => other.#facts)], cols, facts.verb, causalCheck, taken);
+    const proof = prove(node, allProofs, [this.#facts, ...others.map((other) => other.#facts)], cols, facts.verb, causalCheck, taken, this.cols);
     const nextDicts = contextOthers.length ? dictsOfSources(sources, extraDicts) : this.#dicts;
     const nextC = same && nextDicts === scopeDictionaries.get(this.c) ? this.c : namespace(cols, this.c, undefined, nextDicts);
     return new Fr(Object.freeze(node), same ? cols : Object.freeze(cols), sources, bindings, nextC, cache, facts, proof, exec, nextDicts, groupOrigin);
@@ -931,7 +931,8 @@ export class Fr {
       // The column is written into the plan here, so the plan says which one it used (spec §8.5).
       const name = options?.on ?? this.#facts.roles.eventTime;
       if (name === undefined) {
-        return fail("E-ROLE", "last() requires a time column, but no { on } option was passed and the frame has no eventTime role.", {
+        const dropNote = roleDropNote(this.#facts, ["eventTime"]);
+        return fail("E-ROLE", `last() requires a time column, but no { on } option was passed and the frame has no eventTime role${dropNote ? ` (${dropNote})` : ""}.`, {
           suggestion: "Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).",
         });
       }
@@ -1335,7 +1336,8 @@ export class Fr {
       const step = duration(every);
       const onName = options.on ?? this.#facts.roles.eventTime;
       if (onName === undefined) {
-        return fail("E-ROLE", "resample() requires a time column, but no { on } option was passed and the frame has no eventTime role.", {
+        const dropNote = roleDropNote(this.#facts, ["eventTime"]);
+        return fail("E-ROLE", `resample() requires a time column, but no { on } option was passed and the frame has no eventTime role${dropNote ? ` (${dropNote})` : ""}.`, {
           suggestion: "Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).",
         });
       }
@@ -1369,7 +1371,8 @@ export class Fr {
     const eventNode = eventTime === undefined ? undefined : this.col(eventTime).node;
     const order = eventNode === undefined ? [] : Object.freeze([eventTime!, ...(tieBreakSeq === undefined ? [] : [tieBreakSeq])].map((name): SortKey => Object.freeze({ expr: this.col(name).node, dir: "asc", nulls: "last" })));
     const by = entityKeys === undefined ? [] : Object.freeze(entityKeys.map((name) => this.col(name).node));
-    return withOrder(node, order, by, eventNode);
+    const eventTimeDrop = eventTime === undefined ? roleDropNote(this.#facts, ["eventTime"]) : undefined;
+    return withOrder(node, order, by, eventNode, true, eventTimeDrop);
   }
 
   #aggregate(keys: readonly (readonly [string, Ex])[], build: unknown, dropNullKeys: boolean, bucket: Bucket | null = null, on?: Col, modifier?: "rollup" | "cube"): Fr {
@@ -1392,6 +1395,7 @@ export class Fr {
     // A windowFunnel with omitted { on } takes the frame's event time role (decision 0193).
     const { eventTime, tieBreakSeq } = this.#facts.roles;
     const eventNode = eventTime === undefined ? undefined : this.col(eventTime).node;
+    const eventTimeDrop = eventTime === undefined ? roleDropNote(this.#facts, ["eventTime"]) : undefined;
     const order = eventTime === undefined ? [] : [eventTime, ...(tieBreakSeq === undefined ? [] : [tieBreakSeq])].map((name): SortKey => Object.freeze({ expr: this.col(name).node, dir: "asc", nulls: "last" }));
     const frozenOrder = Object.freeze(order);
     const node: PlanNode = {
@@ -1401,7 +1405,7 @@ export class Fr {
       bucket,
       measures: Object.freeze(made.map(([name, ex]): Named => {
         const measure = closed(ex.node, `The measure ${name}`);
-        return [name, withOrder(measure, frozenOrder, [], eventNode)];
+        return [name, withOrder(measure, frozenOrder, [], eventNode, true, eventTimeDrop)];
       })),
       dropNullKeys,
       ...(modifier !== undefined ? { modifier } : {}),
@@ -1978,9 +1982,13 @@ export class Fr {
       fail("E-ROLE", `join({ ${role}: "later" }) only supports inner and left joins. ${why}.`, { suggestion: meanwhile });
     }
     const [mine, theirs] = [this.#facts.roles, other.#facts.roles];
-    for (const [side, roles] of [["left", mine], ["right", theirs]] as const) {
+    for (const [side, facts] of [["left", this.#facts], ["right", other.#facts]] as const) {
+      const roles = facts.roles;
       const r = roles[role];
-      if (!r) fail("E-ROLE", `join({ ${role}: "later" }) requires a ${role} column on both sides, but the ${side} side has ${role === "knownAt" && roles.assumedLag ? "only an assumedLag (no timestamp column)" : `no ${role} role`}.`, { suggestion: `Declare one on the ${side} side with withRoles({ ${role}: { column } }). ${meanwhile}` });
+      if (!r) {
+        const dropNote = roleDropNote(facts, [role]);
+        fail("E-ROLE", `join({ ${role}: "later" }) requires a ${role} column on both sides, but the ${side} side has ${role === "knownAt" && roles.assumedLag ? "only an assumedLag (no timestamp column)" : `no ${role} role`}${dropNote ? ` (${dropNote})` : ""}.`, { suggestion: `Declare one on the ${side} side with withRoles({ ${role}: { column } }). ${meanwhile}` });
+      }
       if (r.offset) fail("E-ROLE", `join({ ${role}: "later" }) requires a direct timestamp column on each side, but the ${side} side's ${role} is ${JSON.stringify(r.column)} plus a bucket offset.`, { suggestion: `Resample with label: "right", or assign the bucket end timestamp and declare it with withRoles({ ${role}: { column } }). ${meanwhile}` });
     }
     const pair = Object.freeze([mine[role]!.column, theirs[role]!.column] as const);
@@ -2016,7 +2024,11 @@ export class Fr {
               : lRole === undefined
                 ? "the left frame has no eventTime role"
                 : "the right frame has no eventTime role";
-          return fail("E-ROLE", `asofJoin() requires time columns on both sides, but no { time } option was passed and ${which}.`, {
+          const notes = [
+            lRole === undefined ? roleDropNote(this.#facts, ["eventTime"]) : undefined,
+            rRole === undefined ? roleDropNote(right.#facts, ["eventTime"]) : undefined,
+          ].filter((n): n is string => n !== undefined);
+          return fail("E-ROLE", `asofJoin() requires time columns on both sides, but no { time } option was passed and ${which}${notes.length ? ` (${notes.join("; ")})` : ""}.`, {
             suggestion: 'Pass time: "col" or time: [leftCol, rightCol], or declare eventTime on both frames with withRoles({ eventTime: column }).',
           });
         }
@@ -2386,7 +2398,8 @@ export class Fr {
       } else {
         const roleKeys = this.#facts.roles.entityKeys;
         if (!roleKeys || roleKeys.length === 0) {
-          return fail("E-ROLE", "latestBy() requires a key column, but no { key } option was passed and the frame has no entityKeys role.", {
+          const dropNote = roleDropNote(this.#facts, ["entityKeys"]);
+          return fail("E-ROLE", `latestBy() requires a key column, but no { key } option was passed and the frame has no entityKeys role${dropNote ? ` (${dropNote})` : ""}.`, {
             suggestion: "Pass { key }, or declare the entityKeys role with withRoles({ entityKeys: [...] }).",
           });
         }
@@ -2399,7 +2412,8 @@ export class Fr {
       } else {
         const { eventTime, tieBreakSeq } = this.#facts.roles;
         if (eventTime === undefined) {
-          return fail("E-ROLE", "latestBy() requires an orderBy key, but no { orderBy } option was passed and the frame has no eventTime role.", {
+          const dropNote = roleDropNote(this.#facts, ["eventTime"]);
+          return fail("E-ROLE", `latestBy() requires an orderBy key, but no { orderBy } option was passed and the frame has no eventTime role${dropNote ? ` (${dropNote})` : ""}.`, {
             suggestion: "Pass { orderBy }, or declare the eventTime role with withRoles({ eventTime: column }).",
           });
         }

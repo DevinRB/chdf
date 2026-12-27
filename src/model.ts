@@ -41,8 +41,8 @@ import type {
   WhereOp,
 } from "../spec/contracts.ts";
 import { ident } from "./classify.ts";
-import { isDateValue, isInstantValue } from "./dtype.ts";
-import { ChdfError, fail, nearest } from "./errors.ts";
+import { isDateValue, isInstantValue, parseDtype } from "./dtype.ts";
+import { ChdfError, errorDetail, fail, hasExplicitSuggestion, nearest } from "./errors.ts";
 import {
   Ex,
   NOW,
@@ -86,6 +86,7 @@ import {
 } from "./jsonschema.ts";
 import { MAX_DEPTH, typeOf } from "./load.ts";
 import { canonicalText, type PlanNode, type SortKey } from "./plan.ts";
+import { roleDropNote } from "./roles.ts";
 import { catalogSemantics, framePinned, isFrame, localSubquery, subqueryFrame } from "./semantics.ts";
 import { registerRollupOmitted } from "./sql.ts";
 import { atMost, given, takes } from "./takes.ts";
@@ -1371,7 +1372,8 @@ function expandRelations(
       if (Array.isArray(asofTieBreak)) for (const tb of asofTieBreak) needed.add(tb);
       if (recRightCol !== undefined) needed.add(recRightCol);
       else if (recOverride !== undefined) {
-        fail("E-ROLE", `Asof relation ${JSON.stringify(rel.name)} cannot apply recordedAt cutoff because neither the relation nor target table ${tableKey(target.database, target.table)} declares a recordedAt column.`);
+        const why = roleDropNote(target.frame.roles().dropped, ["recordedAt"]);
+        fail("E-ROLE", `Asof relation ${JSON.stringify(rel.name)} cannot apply recordedAt cutoff because neither the relation nor target table ${tableKey(target.database, target.table)} declares a recordedAt column${why ? ` (${why})` : ""}.`);
       }
     }
     for (const leaf of leavesByPrefix.get(prefix) ?? []) {
@@ -1955,7 +1957,8 @@ function summarizeImpl(
     if (spec.timeRange !== undefined) {
       validatedTimeRange = validateTimeRangeValue(spec.timeRange, "summarize() timeRange");
       if (!timeCol) {
-        fail("E-ROLE", "summarize() with timeRange requires a time column, but no { on } option was passed and the frame has no eventTime role.", {
+        const why = roleDropNote(out.roles().dropped, ["eventTime"]);
+        fail("E-ROLE", `summarize() with timeRange requires a time column, but no { on } option was passed and the frame has no eventTime role${why ? ` (${why})` : ""}.`, {
           suggestion: "Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).",
         });
       }
@@ -2105,7 +2108,8 @@ function summarizeImpl(
       outputKeys = [];
     } else if (spec.every !== undefined) {
       if (!timeCol) {
-        fail("E-ROLE", "summarize() with every requires a time column, but no { on } option was passed and the frame has no eventTime role.", {
+        const why = roleDropNote(work.roles().dropped, ["eventTime"]);
+        fail("E-ROLE", `summarize() with every requires a time column, but no { on } option was passed and the frame has no eventTime role${why ? ` (${why})` : ""}.`, {
           suggestion: "Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).",
         });
       }
@@ -2494,11 +2498,13 @@ function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInte
   let omitted: string[] = [];
   if (spec.columns !== undefined) {
     if (!Array.isArray(spec.columns) || !spec.columns.length) fail("E-TYPE", "rollup() columns must be a non-empty list of column names.");
+    const droppedRoles = frame.roles().dropped;
     targets = spec.columns.map((colName) => {
       frame.col(colName); // verifies column exists (E-NAME)
       const role = roleMap.get(colName);
       if (!role) {
-        return fail("E-ROLE", `Column ${JSON.stringify(colName)} has no measure role and cannot be rolled up automatically (spec §8.1).`, {
+        const why = roleDropNote(droppedRoles, ["measures"], colName);
+        return fail("E-ROLE", `Column ${JSON.stringify(colName)} has no measure role and cannot be rolled up automatically${why ? ` (${why})` : ""} (spec §8.1).`, {
           suggestion: "Declare its measure role with withRoles({ measures }) or use summarize() with an explicit reduction.",
         });
       }
@@ -2512,9 +2518,10 @@ function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInte
         .filter((name) => !bySourceCols.has(name) && !byOutputNames.has(name) && name !== timeCol && !roleMap.has(name));
       const unroled = nonKeyNoRole.filter((name) => !nonMeasureRoleCols.has(name));
       const lacking = unroled.length ? unroled : nonKeyNoRole;
+      const why = roleDropNote(frame.roles().dropped, ["measures"]);
       const msg = lacking.length
-        ? `This frame has no measure roles to roll up; columns without a measure role: ${lacking.map((c) => JSON.stringify(c)).join(", ")} (spec §8.1).`
-        : "This frame has no measure roles to roll up (spec §8.1).";
+        ? `This frame has no measure roles to roll up; columns without a measure role: ${lacking.map((c) => JSON.stringify(c)).join(", ")}${why ? ` (${why})` : ""} (spec §8.1).`
+        : `This frame has no measure roles to roll up${why ? ` (${why})` : ""} (spec §8.1).`;
       return fail("E-ROLE", msg, {
         suggestion: "Declare measure roles with withRoles({ measures }) or catalog annotations.",
       });
@@ -2698,7 +2705,9 @@ function validateColumnOrPath(
     if (parts.length < 2 || parts.some((p) => !p)) fail("E-NAME", `${what} has invalid path ${JSON.stringify(col)}.`);
     const hops = parts.slice(0, -1);
     if (policy?.maxHops !== undefined && hops.length > policy.maxHops) {
-      fail("E-BUDGET", `Relation path ${JSON.stringify(col)} has ${hops.length} hops, exceeding policy maxHops ${policy.maxHops} (L11).`);
+      fail("E-BUDGET", `Relation path ${JSON.stringify(col)} has ${hops.length} hops, exceeding policy maxHops ${policy.maxHops} (L11).`, {
+        suggestion: "Use a shorter relation path or ask to raise policy.maxHops.",
+      });
     }
     const leaf = parts[parts.length - 1]!;
     let cur = entry;
@@ -2940,16 +2949,23 @@ function validateRequestCore(
   if (policy?.maxLimit !== undefined) checkNonNegInt(policy.maxLimit, "RequestPolicy.maxLimit");
   const maxWindowNs = policy?.maxWindow !== undefined ? BigInt(fixedDuration(policy.maxWindow).ns) : undefined;
 
+  const REQUEST_E_IR_FIX = "Check the AnalyticalRequest fields against model.describe() or model.toJsonSchema().";
   const issues: ValidationIssue[] = [];
   const recordErr = (path: string, err: unknown): void => {
-    if (!collectAll) throw err;
     if (err instanceof ChdfError) {
+      const detail = errorDetail(err);
+      const replaceDefaultIr = !hasExplicitSuggestion(err) && err.code === "E-IR";
+      const suggestion = replaceDefaultIr ? REQUEST_E_IR_FIX : err.suggestion;
+      if (!collectAll) {
+        if (replaceDefaultIr) fail(err.code, detail, { suggestion });
+        throw err;
+      }
       issues.push(
         Object.freeze({
           path,
           code: err.code,
-          message: err.message,
-          ...(err.suggestion !== undefined ? { suggestion: err.suggestion } : {}),
+          message: detail,
+          ...(suggestion !== undefined ? { suggestion } : {}),
         }),
       );
       return;
@@ -3045,7 +3061,9 @@ function validateRequestCore(
                 fail("E-NAME", `AnalyticalRequest.recordedAt has invalid relation path ${JSON.stringify(rk)}.`);
               }
               if (policy?.maxHops !== undefined && hops.length > policy.maxHops) {
-                fail("E-BUDGET", `Relation path ${JSON.stringify(rk)} in recordedAt has ${hops.length} hops, exceeding policy maxHops ${policy.maxHops} (L11).`);
+                fail("E-BUDGET", `Relation path ${JSON.stringify(rk)} in recordedAt has ${hops.length} hops, exceeding policy maxHops ${policy.maxHops} (L11).`, {
+                  suggestion: "Use a shorter relation path in recordedAt or ask to raise policy.maxHops.",
+                });
               }
               let cur = entry;
               const prefix: string[] = [];
@@ -3151,7 +3169,11 @@ function validateRequestCore(
     }
     const groupByCount = (by?.length ?? 0) + (obj["every"] !== undefined ? 1 : 0);
     if (policy?.maxGroupBy !== undefined && groupByCount > policy.maxGroupBy) {
-      check("by", () => fail("E-BUDGET", `Requested ${groupByCount} group-by dimensions exceeds policy maxGroupBy ${policy.maxGroupBy} (L11).`));
+      check("by", () =>
+        fail("E-BUDGET", `Requested ${groupByCount} group-by dimensions exceeds policy maxGroupBy ${policy.maxGroupBy} (L11).`, {
+          suggestion: "Group by fewer dimensions or ask to raise policy.maxGroupBy.",
+        }),
+      );
     }
 
     const eventTime = tbl.frame.roles().roles.eventTime;
@@ -3268,7 +3290,10 @@ function validateRequestCore(
           );
         }
         if (role.kind === "none") {
-          fail("E-ROLE", `Column ${JSON.stringify(colName)} has no measure role and cannot be rolled up automatically (spec §8.1).`);
+          const why = roleDropNote(tbl.frame.roles().dropped, ["measures"], colName);
+          fail("E-ROLE", `Column ${JSON.stringify(colName)} has no measure role and cannot be rolled up automatically${why ? ` (${why})` : ""} (spec §8.1).`, {
+            suggestion: "Declare its measure role with withRoles({ measures }) or use summarize() with an explicit reduction.",
+          });
         }
         if (role.kind === "ratio" && !(role.denominator in tbl.frame.c)) {
           fail(
@@ -3295,8 +3320,9 @@ function validateRequestCore(
           ([colName]) => !bySourceCols.has(colName) && !byOutputNames.has(colName) && colName !== timeCol,
         );
         if (!targets.length) {
+          const why = roleDropNote(tbl.frame.roles().dropped, ["measures"]);
           check("rollup", () =>
-            fail("E-ROLE", "This frame has no measure roles to roll up (spec §8.1).", {
+            fail("E-ROLE", `This frame has no measure roles to roll up${why ? ` (${why})` : ""} (spec §8.1).`, {
               suggestion: "Declare measure roles with withRoles({ measures }) or catalog annotations.",
             }),
           );
@@ -3339,7 +3365,8 @@ function validateRequestCore(
               }
               const role = roleMap.get(c);
               if (!role) {
-                fail("E-ROLE", `Column ${JSON.stringify(c)} has no measure role and cannot be rolled up automatically (spec §8.1).`, {
+                const why = roleDropNote(tbl.frame.roles().dropped, ["measures"], c);
+                fail("E-ROLE", `Column ${JSON.stringify(c)} has no measure role and cannot be rolled up automatically${why ? ` (${why})` : ""} (spec §8.1).`, {
                   suggestion: "Declare its measure role with withRoles({ measures }) or use summarize() with an explicit reduction.",
                 });
               }
@@ -3413,7 +3440,9 @@ function validateRequestCore(
       }
       if (policy?.maxWhereClauses !== undefined && clauseCounter.count > policy.maxWhereClauses) {
         check("where", () =>
-          fail("E-BUDGET", `Request has ${clauseCounter.count} where clauses, exceeding policy maxWhereClauses ${policy.maxWhereClauses} (L11).`),
+          fail("E-BUDGET", `Request has ${clauseCounter.count} where clauses, exceeding policy maxWhereClauses ${policy.maxWhereClauses} (L11).`, {
+            suggestion: "Use fewer filter clauses or ask to raise policy.maxWhereClauses.",
+          }),
         );
       }
     }
@@ -3423,7 +3452,8 @@ function validateRequestCore(
         const everyDur = duration(obj["every"]);
         if (!timeCol) {
           if (onCol === undefined) {
-            fail("E-ROLE", "AnalyticalRequest.every requires a time column, but no `on` field was passed and the table has no eventTime role.", {
+            const why = roleDropNote(tbl.frame.roles().dropped, ["eventTime"]);
+            fail("E-ROLE", `AnalyticalRequest.every requires a time column, but no \`on\` field was passed and the table has no eventTime role${why ? ` (${why})` : ""}.`, {
               suggestion: "Pass `on`, or declare the eventTime role with withRoles({ eventTime: column }).",
             });
           }
@@ -3553,10 +3583,11 @@ function validateRequestCore(
               const recOverride = resolveRecordedAtOverride(prefix, rel.name, recordedAt);
               const recRightCol = rel.recordedAt?.right ?? target.frame.roles().roles.recordedAt?.column;
               if (recOverride !== undefined && recRightCol === undefined) {
+                const why = roleDropNote(target.frame.roles().dropped, ["recordedAt"]);
                 check("recordedAt", () =>
                   fail(
                     "E-ROLE",
-                    `Asof relation ${JSON.stringify(rel.name)} cannot apply recordedAt cutoff because neither the relation nor target table ${tableKey(target.database, target.table)} declares a recordedAt column.`,
+                    `Asof relation ${JSON.stringify(rel.name)} cannot apply recordedAt cutoff because neither the relation nor target table ${tableKey(target.database, target.table)} declares a recordedAt column${why ? ` (${why})` : ""}.`,
                   ),
                 );
               }
@@ -3571,7 +3602,8 @@ function validateRequestCore(
       check("timeRange", () => {
         const tr = validateTimeRangeValue(obj["timeRange"], "AnalyticalRequest.timeRange");
         if (!timeCol) {
-          fail("E-ROLE", "AnalyticalRequest.timeRange requires a time column, but no `on` field was passed and the table has no eventTime role.", {
+          const why = roleDropNote(tbl.frame.roles().dropped, ["eventTime"]);
+          fail("E-ROLE", `AnalyticalRequest.timeRange requires a time column, but no \`on\` field was passed and the table has no eventTime role${why ? ` (${why})` : ""}.`, {
             suggestion: "Pass `on`, or declare the eventTime role with withRoles({ eventTime: column }).",
           });
         }
@@ -3594,7 +3626,8 @@ function validateRequestCore(
         const dur = fixedDuration(obj["last"]);
         if (!timeCol) {
           if (onCol === undefined) {
-            fail("E-ROLE", "AnalyticalRequest.last requires a time column, but no `on` field was passed and the table has no eventTime role.", {
+            const why = roleDropNote(tbl.frame.roles().dropped, ["eventTime"]);
+            fail("E-ROLE", `AnalyticalRequest.last requires a time column, but no \`on\` field was passed and the table has no eventTime role${why ? ` (${why})` : ""}.`, {
               suggestion: "Pass `on`, or declare the eventTime role with withRoles({ eventTime: column }).",
             });
           }
@@ -3638,12 +3671,16 @@ function validateRequestCore(
     }
     if (policy?.requireTimeRange && boundedSpanNs === undefined) {
       check("timeRange", () =>
-        fail("E-BUDGET", `Request policy requires a bounded time range${timeCol ? ` on ${JSON.stringify(timeCol)}` : ""} (via last, timeRange, or bounded where predicates) (L11).`),
+        fail("E-BUDGET", `Request policy requires a bounded time range${timeCol ? ` on ${JSON.stringify(timeCol)}` : ""} (via last, timeRange, or bounded where predicates) (L11).`, {
+          suggestion: "Pass last, timeRange, or both lower and upper where bounds on the time column.",
+        }),
       );
     }
     if (maxWindowNs !== undefined && boundedSpanNs !== undefined && boundedSpanNs > maxWindowNs) {
       check(windowPath, () =>
-        fail("E-BUDGET", `Requested time window exceeds policy maxWindow ${JSON.stringify(policy!.maxWindow)} (L11).`),
+        fail("E-BUDGET", `Requested time window exceeds policy maxWindow ${JSON.stringify(policy!.maxWindow)} (L11).`, {
+          suggestion: "Narrow the requested time window or ask to raise policy.maxWindow.",
+        }),
       );
     }
 
@@ -3737,7 +3774,9 @@ function validateRequestCore(
         having = Object.freeze(validated);
         if (policy?.maxWhereClauses !== undefined && clauseCounter.count > policy.maxWhereClauses) {
           check("having", () =>
-            fail("E-BUDGET", `Request has ${clauseCounter.count} where/having clauses, exceeding policy maxWhereClauses ${policy.maxWhereClauses} (L11).`),
+            fail("E-BUDGET", `Request has ${clauseCounter.count} where/having clauses, exceeding policy maxWhereClauses ${policy.maxWhereClauses} (L11).`, {
+              suggestion: "Use fewer filter clauses or ask to raise policy.maxWhereClauses.",
+            }),
           );
         }
       }
@@ -3944,7 +3983,8 @@ function fromRequestImpl(internals: ModelInternals, raw: unknown, policy?: Reque
     }
     if (req.timeRange !== undefined) {
       if (!timeCol) {
-        fail("E-ROLE", "AnalyticalRequest.timeRange requires a time column, but no `on` field was passed and the table has no eventTime role.", {
+        const why = roleDropNote(filtered.roles().dropped, ["eventTime"]);
+        fail("E-ROLE", `AnalyticalRequest.timeRange requires a time column, but no \`on\` field was passed and the table has no eventTime role${why ? ` (${why})` : ""}.`, {
           suggestion: "Pass `on`, or declare the eventTime role with withRoles({ eventTime: column }).",
         });
       }
@@ -4014,48 +4054,190 @@ function fromRequestImpl(internals: ModelInternals, raw: unknown, policy?: Reque
   );
 }
 
-// ---- SemanticTable.select() drill-through with relation expansion (§4.3, §8.4, decision 0192) ----
+// ---- SemanticTable.select() drill-through with relation expansion (§4.3, §8.4, decisions 0192, 0226) ----
 
 function selectImpl(internals: ModelInternals, entry: ModelTableEntry, args: unknown[]): Fr {
   if (!args.length) fail("E-TYPE", "SemanticTable.select() needs at least one column.");
 
   const modelFrames = internals.ordered.map((e) => e.frame);
-  const buildSelectNs = (): Readonly<Record<string, Ex>> => {
+  let cachedSelectNs: Readonly<Record<string, Ex>> | undefined;
+  const getSelectNs = (): Readonly<Record<string, Ex>> => {
+    if (cachedSelectNs) return cachedSelectNs;
     const base = buildModelNamespace(internals.byKey, entry);
-    if (!entry.dimensions.size) return base;
+    if (!entry.dimensions.size) {
+      cachedSelectNs = base;
+      return base;
+    }
     const ns: Record<string, Ex> = Object.create(null);
     for (const [k, v] of Object.entries(base)) ns[k] = v;
     for (const [dName, dim] of entry.dimensions) {
       if (!(dName in ns)) ns[dName] = new Ex(Object.freeze({ kind: "col", name: dName }), "row", dim.rt, false);
     }
-    return Object.freeze(ns);
+    cachedSelectNs = Object.freeze(ns);
+    return cachedSelectNs;
   };
 
-  const collectDottedFromExNode = (node: Node, out: Set<string>): void => {
+  const collectDottedFromExNode = (node: Node, out: Set<string>): boolean => {
+    let needsReplay = false;
     for (const col of nodeCols(node)) {
       if (col.includes(".") && !(col in entry.frame.c)) {
         out.add(col);
+        needsReplay = true;
       } else if (entry.dimensions.has(col) && !(col in entry.frame.c)) {
         collectDottedFromNode(entry.dimensions.get(col)!.node, entry.frame.c, out);
+        needsReplay = true;
       }
     }
+    return needsReplay;
   };
 
-  const buildFullReplayNs = (ctx: JoinedContext): Readonly<Record<string, Ex>> => {
-    const base = ctx.replayCols(ctx.frame);
+  const buildFullReplayNs = (ctx: JoinedContext, frame: Fr): Readonly<Record<string, Ex>> => {
+    const base = ctx.replayCols(frame);
     if (!entry.dimensions.size) return base;
     const ns: Record<string, Ex> = Object.create(null);
     for (const [k, v] of Object.entries(base)) ns[k] = v;
     for (const [dName, dim] of entry.dimensions) {
-      if (!(dName in ctx.frame.c)) ns[dName] = replayNode(dim.node, base, modelFrames);
+      if (!(dName in frame.c)) {
+        let cached: Ex | undefined;
+        Object.defineProperty(ns, dName, {
+          enumerable: true,
+          configurable: false,
+          get: () => (cached ??= replayNode(dim.node, base, modelFrames)),
+        });
+      }
     }
     return Object.freeze(ns);
   };
 
-  // Form 1: Callback `select((r) => ({ alias: expr }))`
+  type PreparedWhereItem =
+    | { readonly kind: "ex"; readonly ex: Ex; readonly needsReplay: boolean }
+    | { readonly kind: "whereExpr"; readonly expr: unknown }
+    | { readonly kind: "eqMap"; readonly map: Record<string, unknown> }
+    | { readonly kind: "raw"; readonly item: unknown };
+
+  const parseSelectOptions = (rawOpts: unknown): {
+    readonly where?: unknown;
+    readonly recordedAt?: unknown;
+    readonly orderBy?: unknown;
+    readonly limit?: unknown;
+  } =>
+    rawOpts === undefined
+      ? {}
+      : (given(rawOpts, "SemanticTable.select", "where", "recordedAt", "orderBy", "limit") as {
+          readonly where?: unknown;
+          readonly recordedAt?: unknown;
+          readonly orderBy?: unknown;
+          readonly limit?: unknown;
+        });
+
+  const prepareSelectWhere = (rawWhere: unknown, dotted: Set<string>): readonly PreparedWhereItem[] => {
+    if (rawWhere === undefined) return [];
+    const items = Array.isArray(rawWhere) ? rawWhere : [rawWhere];
+    const hasWhereCol = (k: string): boolean => k in entry.frame.c || entry.dimensions.has(k);
+    const out: PreparedWhereItem[] = [];
+    for (const item of items) {
+      if (typeof item === "function") {
+        const ns = getSelectNs();
+        const res = call(item as (r: unknown) => unknown, "SemanticTable.select({ where })", ns);
+        const list = Array.isArray(res) ? res : [res];
+        for (const v of list) {
+          const resolved = resolveDeferred(v, ns);
+          if (!isEx(resolved)) fail("E-TYPE", "SemanticTable.select({ where }) callback must return a boolean expression.");
+          if (resolved.grain !== "row") fail("E-COMBO", "SemanticTable.select({ where }) must be a row expression.");
+          const needsReplay = collectDottedFromExNode(resolved.node, dotted);
+          out.push({ kind: "ex", ex: resolved, needsReplay });
+        }
+      } else if (isPlainRecord(item)) {
+        if (isWhereExprObj(item, hasWhereCol)) {
+          collectDottedFromWhereExpr(item, entry, dotted);
+          out.push({ kind: "whereExpr", expr: item });
+        } else {
+          for (const key of Object.keys(item)) {
+            if (key.includes(".")) dotted.add(key);
+            else if (entry.dimensions.has(key)) collectDottedFromNode(entry.dimensions.get(key)!.node, entry.frame.c, dotted);
+          }
+          out.push({ kind: "eqMap", map: item });
+        }
+      } else {
+        const ns = getSelectNs();
+        const resolved = resolveDeferred(item, ns);
+        if (isEx(resolved)) {
+          if (resolved.grain !== "row") fail("E-COMBO", "SemanticTable.select({ where }) must be a row expression.");
+          const needsReplay = collectDottedFromExNode(resolved.node, dotted);
+          out.push({ kind: "ex", ex: resolved, needsReplay });
+        } else {
+          out.push({ kind: "raw", item });
+        }
+      }
+    }
+    return out;
+  };
+
+  const applyPreparedWhere = (
+    ctx: JoinedContext,
+    getReplayNs: () => Readonly<Record<string, Ex>>,
+    prepared: readonly PreparedWhereItem[],
+  ): Fr => {
+    if (!prepared.length) return ctx.frame;
+    const preds: unknown[] = [];
+    for (const item of prepared) {
+      if (item.kind === "ex") {
+        preds.push(item.needsReplay ? replayNode(item.ex.node, getReplayNs(), modelFrames) : item.ex);
+      } else if (item.kind === "whereExpr") {
+        preds.push(buildWhereExpr(item.expr, (col) => ctx.resolvePath(col, ctx.frame)));
+      } else if (item.kind === "eqMap") {
+        const rec: Record<string, unknown> = Object.create(null);
+        for (const [k, v] of Object.entries(item.map)) {
+          if (v === undefined) continue;
+          if (v === null) {
+            ctx.resolvePath(k, ctx.frame); // ensure unknown column/path still fails with E-NAME first
+            fail("E-TYPE", `NULL is tested with isNull(), never compared (where: { ${JSON.stringify(k)}: null } violates S3).`, {
+              suggestion: `Use a structured WhereExpr { col: ${JSON.stringify(k)}, op: "isNull" } or a callback predicate (r) => r${formatRowProp(k)}.isNull().`,
+            });
+          }
+          if (k.includes(".")) {
+            const actual = ctx.columnName(k);
+            if (actual) {
+              rec[actual] = v;
+            } else {
+              const ex = ctx.resolvePath(k, ctx.frame);
+              preds.push(Array.isArray(v) ? ex.isIn(v) : ex.eq(v));
+            }
+          } else if (entry.dimensions.has(k) && !(k in ctx.frame.c)) {
+            const ex = ctx.resolvePath(k, ctx.frame);
+            preds.push(Array.isArray(v) ? ex.isIn(v) : ex.eq(v));
+          } else {
+            rec[k] = v;
+          }
+        }
+        if (Object.keys(rec).length) preds.push(rec);
+      } else {
+        preds.push(item.item);
+      }
+    }
+    return preds.length ? ctx.frame.filter(...preds) : ctx.frame;
+  };
+
+  const applyPostSelect = (
+    frame: Fr,
+    opts: { readonly orderBy?: unknown; readonly limit?: unknown },
+  ): Fr => {
+    let out = frame;
+    if (opts.orderBy !== undefined) {
+      const orderItems: unknown[] = Array.isArray(opts.orderBy) ? opts.orderBy : [opts.orderBy];
+      if (orderItems.length) out = out.sortBy(...orderItems);
+    }
+    if (opts.limit !== undefined) {
+      out = out.limit(opts.limit as number);
+    }
+    return out;
+  };
+
+  // Form 1: Callback `select((r) => ({ alias: expr }), options?)`
   if (typeof args[0] === "function") {
-    atMost("SemanticTable.select with a function", 1, args.length);
-    const ns = buildSelectNs();
+    atMost("SemanticTable.select with a function", 2, args.length);
+    const opts = parseSelectOptions(args[1]);
+    const ns = getSelectNs();
     const raw = call(args[0] as (r: unknown) => unknown, "SemanticTable.select", ns);
     const rawEntries = plainEntries(raw, "SemanticTable.select");
     if (!rawEntries.length) fail("E-TYPE", "SemanticTable.select() needs at least one column.");
@@ -4069,21 +4251,25 @@ function selectImpl(internals: ModelInternals, entry: ModelTableEntry, args: unk
       collectDottedFromExNode(resolved.node, dotted);
       parsed.push([alias, resolved]);
     }
-    const ctx = expandRelations(internals, entry, entry.frame, [...dotted]);
-    const fullNs = buildFullReplayNs(ctx);
+    const preparedWhere = prepareSelectWhere(opts.where, dotted);
+    const ctx = expandRelations(internals, entry, entry.frame, [...dotted], opts.recordedAt);
+    let preFilterNs: Readonly<Record<string, Ex>> | undefined;
+    const filtered = applyPreparedWhere(ctx, () => (preFilterNs ??= buildFullReplayNs(ctx, ctx.frame)), preparedWhere);
+    const fullNs = filtered === ctx.frame && preFilterNs ? preFilterNs : buildFullReplayNs(ctx, filtered);
     const selRecord: Record<string, Ex> = Object.create(null);
     for (const [alias, ex] of parsed) {
       selRecord[alias] = replayNode(ex.node, fullNs, modelFrames);
     }
-    return ctx.frame.select(selRecord);
+    return applyPostSelect(filtered.select(selRecord), opts);
   }
 
-  // Form 2: Record shorthand `select({ alias: "col" | "rel.col" | expr })`
+  // Form 2: Record shorthand `select({ alias: "col" | "rel.col" | expr }, options?)`
   if (isPlainRecord(args[0])) {
-    atMost("SemanticTable.select with a record", 1, args.length);
+    atMost("SemanticTable.select with a record", 2, args.length);
+    const opts = parseSelectOptions(args[1]);
     const rawEntries = plainEntries(args[0], "SemanticTable.select");
     if (!rawEntries.length) fail("E-TYPE", "SemanticTable.select() needs at least one column.");
-    const ns = buildSelectNs();
+    const ns = getSelectNs();
     const parsed: { readonly alias: string; readonly path?: string; readonly ex?: Ex }[] = [];
     const dotted = new Set<string>();
     for (const [alias, val] of rawEntries) {
@@ -4101,21 +4287,45 @@ function selectImpl(internals: ModelInternals, entry: ModelTableEntry, args: unk
         parsed.push({ alias, ex: resolved });
       }
     }
-    const ctx = expandRelations(internals, entry, entry.frame, [...dotted]);
-    const fullNs = buildFullReplayNs(ctx);
+    const preparedWhere = prepareSelectWhere(opts.where, dotted);
+    const ctx = expandRelations(internals, entry, entry.frame, [...dotted], opts.recordedAt);
+    let preFilterNs: Readonly<Record<string, Ex>> | undefined;
+    const filtered = applyPreparedWhere(ctx, () => (preFilterNs ??= buildFullReplayNs(ctx, ctx.frame)), preparedWhere);
+    const fullNs = filtered === ctx.frame && preFilterNs ? preFilterNs : buildFullReplayNs(ctx, filtered);
     const selRecord: Record<string, Ex> = Object.create(null);
     for (const item of parsed) {
-      selRecord[item.alias] = item.path !== undefined ? ctx.resolvePath(item.path, ctx.frame) : replayNode(item.ex!.node, fullNs, modelFrames);
+      selRecord[item.alias] = item.path !== undefined ? ctx.resolvePath(item.path, filtered) : replayNode(item.ex!.node, fullNs, modelFrames);
     }
-    return ctx.frame.select(selRecord);
+    return applyPostSelect(filtered.select(selRecord), opts);
   }
 
-  // Form 3: Variadic names `select("col", "dim", "rel.col")`
+  // Form 3 (array) & Form 4 (variadic): `select(["col", ...], options?)` or `select("col", "dim", "rel.col", options?)`
+  let nameArgs: unknown[];
+  let rawOpts: unknown;
+  if (Array.isArray(args[0])) {
+    atMost("SemanticTable.select with a column list", 2, args.length);
+    nameArgs = args[0];
+    rawOpts = args[1];
+  } else {
+    nameArgs = args;
+    if (args.length >= 2) {
+      const last = args[args.length - 1];
+      if (last === undefined) {
+        nameArgs = args.slice(0, -1);
+      } else if (isPlainRecord(last)) {
+        rawOpts = last;
+        nameArgs = args.slice(0, -1);
+      }
+    }
+  }
+  const opts = parseSelectOptions(rawOpts);
+  if (!nameArgs.length) fail("E-TYPE", "SemanticTable.select() needs at least one column.");
+
   const names: string[] = [];
   const seen = new Set<string>();
   const dotted = new Set<string>();
   let needsComputed = false;
-  for (const rawName of args) {
+  for (const rawName of nameArgs) {
     if (typeof rawName !== "string" || !rawName) {
       fail("E-TYPE", "SemanticTable.select() takes column names, a projection record, or a projection callback.");
     }
@@ -4130,11 +4340,19 @@ function selectImpl(internals: ModelInternals, entry: ModelTableEntry, args: unk
       needsComputed = true;
     }
   }
-  if (!needsComputed) return entry.frame.select(...names);
-  const ctx = expandRelations(internals, entry, entry.frame, [...dotted]);
+  const preparedWhere = prepareSelectWhere(opts.where, dotted);
+  if (!needsComputed && !dotted.size && !preparedWhere.length) {
+    return applyPostSelect(entry.frame.select(...names), opts);
+  }
+  const ctx = expandRelations(internals, entry, entry.frame, [...dotted], opts.recordedAt);
+  let preFilterNs: Readonly<Record<string, Ex>> | undefined;
+  const filtered = applyPreparedWhere(ctx, () => (preFilterNs ??= buildFullReplayNs(ctx, ctx.frame)), preparedWhere);
+  if (!needsComputed) {
+    return applyPostSelect(filtered.select(...names), opts);
+  }
   const selRecord: Record<string, Ex> = Object.create(null);
-  for (const name of names) selRecord[name] = ctx.resolvePath(name, ctx.frame);
-  return ctx.frame.select(selRecord);
+  for (const name of names) selRecord[name] = ctx.resolvePath(name, filtered);
+  return applyPostSelect(filtered.select(selRecord), opts);
 }
 
 // ---- createModel() & semanticOverlay() -----------------------------------------------------
@@ -4780,6 +4998,21 @@ function computeCompareDeltaTypeText(rt: RType): string | undefined {
   }
 }
 
+function deepFreezeDtype<T>(v: T): T {
+  if (v === null || typeof v !== "object") return v;
+  if (Array.isArray(v)) {
+    for (let i = 0; i < v.length; i++) deepFreezeDtype(v[i]);
+    return Object.freeze(v);
+  }
+  for (const val of Object.values(v as Record<string, unknown>)) deepFreezeDtype(val);
+  return Object.freeze(v);
+}
+
+function rtTypeText(rt: RType): string {
+  if (!rt.text) return "";
+  return rt.nullable && rt.kind !== "opaque" && !rt.text.startsWith("Nullable(") ? `Nullable(${rt.text})` : rt.text;
+}
+
 function describeInternals(internals: ModelInternals): ModelDescription {
   const hints = new Map<string, ModelTableSchemaHint>();
   const desc: ModelDescription = Object.freeze({
@@ -4787,21 +5020,25 @@ function describeInternals(internals: ModelInternals): ModelDescription {
       internals.ordered.map((e) => {
         const info = e.frame.info();
         const src = info.sources?.find((s) => s.database === e.database && s.table === e.table);
+        const frameRoles = e.frame.roles().roles;
+        const roleByCol = new Map(frameRoles.measures ?? []);
         const columnMeta = Object.freeze(
-          info.fields.map((f) =>
-            Object.freeze({
+          info.fields.map((f) => {
+            const colDtype = f.dtype ?? (f.typeText ? deepFreezeDtype(parseDtype(f.typeText)) : undefined);
+            const colMeasureRole = roleByCol.get(f.name);
+            return Object.freeze({
               name: f.name,
               ...(f.typeText !== undefined ? { typeText: f.typeText } : {}),
+              ...(colDtype !== undefined ? { dtype: colDtype } : {}),
               ...(f.nullable !== undefined ? { nullable: f.nullable } : {}),
               ...(f.roles.length ? { roles: f.roles } : {}),
+              ...(colMeasureRole && colMeasureRole.kind !== "none" ? { measureRole: colMeasureRole } : {}),
               ...(hasDomainContent(f.domain) ? { domain: f.domain } : {}),
               ...(f.comment !== undefined ? { comment: f.comment } : {}),
               ...(f.identifierScheme !== undefined ? { identifierScheme: f.identifierScheme } : {}),
-            }),
-          ),
+            });
+          }),
         );
-        const frameRoles = e.frame.roles().roles;
-        const roleByCol = new Map(frameRoles.measures ?? []);
 
         const measureHints = new Map<string, ModelMeasureSchemaHint>();
         for (const m of e.measures.values()) {
@@ -4888,6 +5125,7 @@ function describeInternals(internals: ModelInternals): ModelDescription {
           table: e.table,
           columns: Object.freeze(e.frame.cols.map((c) => c.name)),
           columnMeta,
+          ...(Object.keys(frameRoles).length ? { roles: frameRoles } : {}),
           ...(src?.isView ? { isView: true } : {}),
           ...(src?.viewKind !== undefined ? { viewKind: src.viewKind } : {}),
           ...(src?.rmvSourceView !== undefined ? { rmvSourceView: src.rmvSourceView } : {}),
@@ -4898,16 +5136,27 @@ function describeInternals(internals: ModelInternals): ModelDescription {
                 (m.kind === "base" && m.node.kind === "agg" && m.node.args[0]?.kind === "col"
                   ? roleByCol.get(m.node.args[0].name)
                   : undefined);
+              const mTypeText = rtTypeText(m.rt);
               return Object.freeze({
                 name: m.name,
                 kind: m.kind,
+                ...(mTypeText ? { typeText: mTypeText, dtype: deepFreezeDtype(parseDtype(mTypeText)), nullable: m.rt.nullable } : {}),
                 ...(m.description ? { description: m.description } : {}),
                 ...(m.unit ? { unit: m.unit } : {}),
                 ...(inferredRole ? { role: inferredRole } : {}),
               });
             }),
           ),
-          dimensions: Object.freeze([...e.dimensions.values()].map((d) => Object.freeze({ name: d.name, ...(d.description ? { description: d.description } : {}) }))),
+          dimensions: Object.freeze(
+            [...e.dimensions.values()].map((d) => {
+              const dTypeText = rtTypeText(d.rt);
+              return Object.freeze({
+                name: d.name,
+                ...(dTypeText ? { typeText: dTypeText, dtype: deepFreezeDtype(parseDtype(dTypeText)), nullable: d.rt.nullable } : {}),
+                ...(d.description ? { description: d.description } : {}),
+              });
+            }),
+          ),
           relations: Object.freeze(
             [...e.relations.values()].map((r) =>
               r.kind === "asof"

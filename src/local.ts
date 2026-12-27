@@ -46,6 +46,7 @@ import type {
   Ledger,
   LocalFrame,
   LocalFrameOptions,
+  NodePath,
   Profile,
   InferredInlineSchema,
   ResultColumn,
@@ -135,7 +136,7 @@ import {
   type Node,
   type SortKey,
 } from "./expr.ts";
-import { INSPECT, formatAdvisories, formatProfile, formatTablePreview, formatValueList } from "./format.ts";
+import { INSPECT, branchPathOf, dedupeAdvisories, formatAdvisories, formatProfile, formatTablePreview, formatValueList } from "./format.ts";
 import { JOINED, within } from "./formula.ts";
 import { describeInferred } from "./infer.ts";
 import { domainOf, rolesOf, said, tabled } from "./info.ts";
@@ -152,7 +153,7 @@ import {
   type ColumnInit,
 } from "./result.ts";
 import { walkExpr } from "./rewrite.ts";
-import { NONE, derivedRoleAdvisories, incoherent, named, report, step, type Facts } from "./roles.ts";
+import { NONE, derivedRoleAdvisories, incoherent, named, report, roleDropNote, step, type Facts } from "./roles.ts";
 import { isTypeSpec, resolveSchemaSpec, rowsToTable } from "./rows.ts";
 import {
   localFrameData,
@@ -3578,25 +3579,153 @@ interface LocalResolvedParams {
 const isUntypedParam = (n: Node): n is Extract<Node, { kind: "param" }> =>
   n.kind === "param" && n.type === undefined && !nodeType.has(n);
 
-function adviseHintValue(rt: RType | undefined, value: unknown, advice: Advisory[]): void {
-  if (!rt?.hint?.length || typeof value !== "string") return;
-  if (rt.hint.includes(value)) return;
-  const near = nearest(value, rt.hint);
-  advice.push(
-    Object.freeze({
-      code: "A-VALUE-OUTSIDE",
-      message: `${JSON.stringify(value)} is not in the column's declared value list (S25).`,
-      suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : fixFor("A-VALUE-OUTSIDE"),
-    }),
+function isLocalSyntheticTotalsUnion(node: PlanNode): boolean {
+  if (node.kind !== "union" || node.byName || node.inputs.length !== 2) return false;
+  const [left, right] = node.inputs;
+  if (!left || !right || left.kind !== "project" || left.mode !== "select" || right.kind !== "project" || right.mode !== "select") {
+    return false;
+  }
+  if (left.exprs.length !== right.exprs.length || left.exprs.length < 2) return false;
+  const lastL = left.exprs.at(-1)!;
+  const lastR = right.exprs.at(-1)!;
+  if (!/^__chdf_is_total_*$/.test(lastL[0]) || lastR[0] !== lastL[0]) return false;
+  return (
+    lastL[1].kind === "lit" && lastL[1].type === "UInt8" && lastL[1].value === "0" &&
+    lastR[1].kind === "lit" && lastR[1].type === "UInt8" && lastR[1].value === "1" &&
+    right.exprs.some(([, e]) => e.kind === "lit" && e.value === null)
   );
 }
 
+function localPlanChildren(node: PlanNode): readonly PlanNode[] {
+  if ("source" in node) return [node.source];
+  if (node.kind === "join" || node.kind === "asofJoin") return [node.left, node.right];
+  if (node.kind === "union") return node.inputs;
+  return [];
+}
+
+function collectLocalExprSubplans(node: PlanNode, out: PlanNode[]): void {
+  const roots: unknown[] = [];
+  switch (node.kind) {
+    case "filter":
+      for (const p of node.predicates) roots.push(p);
+      break;
+    case "project":
+      for (const [, e] of node.exprs) roots.push(e);
+      break;
+    case "aggregate":
+      for (const [, k] of node.keys) roots.push(k);
+      for (const [, m] of node.measures) roots.push(m);
+      break;
+    case "sort":
+      for (const k of node.keys) roots.push(k.expr);
+      break;
+    case "latestBy":
+      for (const k of node.key) roots.push(k);
+      for (const k of node.orderBy) roots.push(k.expr);
+      break;
+    case "join":
+      for (const w of node.where) roots.push(w);
+      break;
+    case "asofJoin":
+      if (node.validate) roots.push(node.validate.valid);
+      if (Array.isArray(node.tieBreak)) for (const k of node.tieBreak) roots.push(k.expr);
+      if (node.recordedAt && "cutoff" in node.recordedAt) roots.push(node.recordedAt.cutoff);
+      break;
+  }
+  while (roots.length) {
+    const cur = roots.pop();
+    if (cur === null || typeof cur !== "object") continue;
+    if (Array.isArray(cur)) {
+      for (let i = 0; i < cur.length; i++) roots.push(cur[i]);
+      continue;
+    }
+    const obj = cur as Record<string, unknown>;
+    if (obj["kind"] === "subquery") {
+      const sub = localSubquery(obj as Node);
+      if (sub instanceof LocalFrameImpl) out.push(sub._plan);
+      continue;
+    }
+    if (obj["kind"] === "inSubquery") {
+      const sub = localSubquery(obj as Node);
+      if (sub instanceof LocalFrameImpl) out.push(sub._plan);
+      roots.push(obj["arg"]);
+      continue;
+    }
+    for (const v of Object.values(obj)) if (v !== null && typeof v === "object") roots.push(v);
+  }
+}
+
+function computeLocalStructuralIds(root: PlanNode): ReadonlyMap<PlanNode, string> {
+  const ids = new Map<PlanNode, string>();
+  const intern = new Map<string, string>();
+  const state = new WeakMap<PlanNode, number>();
+  const stack: PlanNode[] = [root];
+  while (stack.length) {
+    const cur = stack[stack.length - 1]!;
+    const st = state.get(cur) ?? 0;
+    if (st === 2) { stack.pop(); continue; }
+    if (st === 0) {
+      state.set(cur, 1);
+      for (const child of localPlanChildren(cur)) if ((state.get(child) ?? 0) === 0) stack.push(child);
+      const subs: PlanNode[] = [];
+      collectLocalExprSubplans(cur, subs);
+      for (const sp of subs) if ((state.get(sp) ?? 0) === 0) stack.push(sp);
+      continue;
+    }
+    stack.pop();
+    state.set(cur, 2);
+    const kids = localPlanChildren(cur).map((k) => ids.get(k)!);
+    const own: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(cur as Record<string, unknown>)) {
+      if (k !== "source" && k !== "left" && k !== "right" && k !== "inputs") own[k] = v;
+    }
+    const key = canonicalText([kids, own]);
+    let id = intern.get(key);
+    if (id === undefined) {
+      id = `lp${intern.size}`;
+      intern.set(key, id);
+    }
+    ids.set(cur, id);
+  }
+  return ids;
+}
+
+function adviseHintValue(
+  rt: RType | undefined,
+  value: unknown,
+  advice: Advisory[],
+  path?: NodePath,
+  originId?: string,
+  adviceOrigins?: WeakMap<Advisory, string>,
+): void {
+  if (!rt?.hint?.length || typeof value !== "string") return;
+  if (rt.hint.includes(value)) return;
+  const near = nearest(value, rt.hint);
+  const bp = branchPathOf(path);
+  const frozen: Advisory = Object.freeze({
+    code: "A-VALUE-OUTSIDE",
+    message: `${JSON.stringify(value)} is not in the column's declared value list (S25).`,
+    ...(bp ? { path: bp } : {}),
+    suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : fixFor("A-VALUE-OUTSIDE"),
+  });
+  if (originId !== undefined && adviceOrigins) adviceOrigins.set(frozen, originId);
+  advice.push(frozen);
+}
+
 /** Collect, type-infer, validate, and bind all parameters across a LocalFrame DAG (S25, S26). */
-function resolveLocalParams(rootFrame: LocalFrameImpl, requireBound: boolean, advice?: Advisory[]): LocalResolvedParams {
+function resolveLocalParams(
+  rootFrame: LocalFrameImpl,
+  requireBound: boolean,
+  advice?: Advisory[],
+  adviceOrigins?: WeakMap<Advisory, string>,
+  structIds?: ReadonlyMap<PlanNode, string>,
+): LocalResolvedParams {
   const user = new Map<string, { readonly type: string; readonly rt: RType; readonly many: boolean; readonly optional: boolean }>();
   const compared = new Set<string>();
-  const paramHints = new Map<string, RType>();
+  const paramHints = new Map<string, { readonly rt: RType; readonly path: NodePath; readonly node?: PlanNode }>();
   const visitedPlans = new Set<PlanNode>();
+  let curPlanPath: NodePath = [];
+  let curPlanNode: PlanNode | undefined;
 
   const useParam = (node: Extract<Node, { kind: "param" }>, peer: RType | undefined, criterion: boolean, isList: boolean): void => {
     const what = `Parameter ${JSON.stringify(node.name)}`;
@@ -3614,7 +3743,7 @@ function resolveLocalParams(rootFrame: LocalFrameImpl, requireBound: boolean, ad
       fail("E-PARAM", `${what} is ${many ? "a list parameter and can only be used in isIn()" : "a scalar parameter, but isIn() requires a list parameter"} (S26).`);
     }
     const base = nullable(rt, false);
-    if (base.hint && !paramHints.has(node.name)) paramHints.set(node.name, base);
+    if (base.hint && !paramHints.has(node.name)) paramHints.set(node.name, { rt: base, path: curPlanPath, node: curPlanNode });
     const next = { type: slotType(many ? `Array(${base.text})` : base.text), rt: base, many, optional: node.optional === true };
     const seen = user.get(node.name);
     if (!seen) user.set(node.name, next);
@@ -3806,72 +3935,124 @@ function resolveLocalParams(rootFrame: LocalFrameImpl, requireBound: boolean, ad
     }
   };
 
-  const walkPlan = (node: PlanNode): void => {
+  const walkPlan = (node: PlanNode, path: NodePath = []): void => {
     if (visitedPlans.has(node)) return;
     visitedPlans.add(node);
-    switch (node.kind) {
-      case "filter": {
-        walkPlan(node.source);
-        const srcCols = LOCAL_NODE_STATE.get(node.source)?.localCols ?? [];
-        for (const p of node.predicates) walkExprParams(p, srcCols, true);
-        return;
-      }
-      case "project": {
-        walkPlan(node.source);
-        const srcCols = LOCAL_NODE_STATE.get(node.source)?.localCols ?? [];
-        for (const [, expr] of node.exprs) walkExprParams(expr, srcCols, false);
-        return;
-      }
-      case "sort": {
-        walkPlan(node.source);
-        const srcCols = LOCAL_NODE_STATE.get(node.source)?.localCols ?? [];
-        for (const k of node.keys) walkExprParams(k.expr, srcCols, false);
-        return;
-      }
-      case "latestBy": {
-        walkPlan(node.source);
-        const srcCols = LOCAL_NODE_STATE.get(node.source)?.localCols ?? [];
-        for (const k of node.orderBy) walkExprParams(k.expr, srcCols, false);
-        return;
-      }
-      case "aggregate": {
-        walkPlan(node.source);
-        const srcCols = LOCAL_NODE_STATE.get(node.source)?.localCols ?? [];
-        for (const [, expr] of node.keys) walkExprParams(expr, srcCols, false);
-        for (const [, expr] of node.measures) walkExprParams(expr, srcCols, false);
-        return;
-      }
-      case "join": {
-        walkPlan(node.left);
-        walkPlan(node.right);
-        const lCols = LOCAL_NODE_STATE.get(node.left)?.localCols ?? [];
-        const rCols = LOCAL_NODE_STATE.get(node.right)?.localCols ?? [];
-        for (const w of node.where) walkExprParams(w, lCols, true, undefined, rCols);
-        return;
-      }
-      case "asofJoin": {
-        walkPlan(node.left);
-        walkPlan(node.right);
-        const rCols = LOCAL_NODE_STATE.get(node.right)?.localCols ?? [];
-        if (node.validate) walkExprParams(node.validate.valid, rCols, true);
-        if (node.recordedAt && "cutoff" in node.recordedAt) {
-          const rRec = rCols.find((c) => c.info.name === node.recordedAt!.right);
-          if (node.recordedAt.cutoff.kind === "param") compared.add(node.recordedAt.cutoff.name);
-          if (isUntypedParam(node.recordedAt.cutoff)) useParam(node.recordedAt.cutoff, rRec?.rt, false, false);
-          else walkExprParams(node.recordedAt.cutoff, rCols, false, rRec?.rt);
+    const prevPath = curPlanPath;
+    const prevNode = curPlanNode;
+    curPlanPath = path;
+    curPlanNode = node;
+    try {
+      switch (node.kind) {
+        case "filter": {
+          walkPlan(node.source, [...path, "source"]);
+          curPlanPath = path;
+          curPlanNode = node;
+          const srcCols = LOCAL_NODE_STATE.get(node.source)?.localCols ?? [];
+          for (let i = 0; i < node.predicates.length; i++) {
+            curPlanPath = [...path, "predicates", i];
+            walkExprParams(node.predicates[i]!, srcCols, true);
+          }
+          return;
         }
-        return;
+        case "project": {
+          walkPlan(node.source, [...path, "source"]);
+          curPlanPath = path;
+          curPlanNode = node;
+          const srcCols = LOCAL_NODE_STATE.get(node.source)?.localCols ?? [];
+          for (let i = 0; i < node.exprs.length; i++) {
+            curPlanPath = [...path, "exprs", i, 1];
+            walkExprParams(node.exprs[i]![1], srcCols, false);
+          }
+          return;
+        }
+        case "sort": {
+          walkPlan(node.source, [...path, "source"]);
+          curPlanPath = path;
+          curPlanNode = node;
+          const srcCols = LOCAL_NODE_STATE.get(node.source)?.localCols ?? [];
+          for (let i = 0; i < node.keys.length; i++) {
+            curPlanPath = [...path, "keys", i, "expr"];
+            walkExprParams(node.keys[i]!.expr, srcCols, false);
+          }
+          return;
+        }
+        case "latestBy": {
+          walkPlan(node.source, [...path, "source"]);
+          curPlanPath = path;
+          curPlanNode = node;
+          const srcCols = LOCAL_NODE_STATE.get(node.source)?.localCols ?? [];
+          for (let i = 0; i < node.orderBy.length; i++) {
+            curPlanPath = [...path, "orderBy", i, "expr"];
+            walkExprParams(node.orderBy[i]!.expr, srcCols, false);
+          }
+          return;
+        }
+        case "aggregate": {
+          walkPlan(node.source, [...path, "source"]);
+          curPlanPath = path;
+          curPlanNode = node;
+          const srcCols = LOCAL_NODE_STATE.get(node.source)?.localCols ?? [];
+          for (let i = 0; i < node.keys.length; i++) {
+            curPlanPath = [...path, "keys", i, 1];
+            walkExprParams(node.keys[i]![1], srcCols, false);
+          }
+          for (let i = 0; i < node.measures.length; i++) {
+            curPlanPath = [...path, "measures", i, 1];
+            walkExprParams(node.measures[i]![1], srcCols, false);
+          }
+          return;
+        }
+        case "join": {
+          walkPlan(node.left, [...path, "left"]);
+          walkPlan(node.right, [...path, "right"]);
+          curPlanPath = path;
+          curPlanNode = node;
+          const lCols = LOCAL_NODE_STATE.get(node.left)?.localCols ?? [];
+          const rCols = LOCAL_NODE_STATE.get(node.right)?.localCols ?? [];
+          for (let i = 0; i < node.where.length; i++) {
+            curPlanPath = [...path, "where", i];
+            walkExprParams(node.where[i]!, lCols, true, undefined, rCols);
+          }
+          return;
+        }
+        case "asofJoin": {
+          walkPlan(node.left, [...path, "left"]);
+          walkPlan(node.right, [...path, "right"]);
+          curPlanPath = path;
+          curPlanNode = node;
+          const rCols = LOCAL_NODE_STATE.get(node.right)?.localCols ?? [];
+          if (node.validate) {
+            curPlanPath = [...path, "validate", "valid"];
+            walkExprParams(node.validate.valid, rCols, true);
+          }
+          if (node.recordedAt && "cutoff" in node.recordedAt) {
+            curPlanPath = [...path, "recordedAt", "cutoff"];
+            const rRec = rCols.find((c) => c.info.name === node.recordedAt!.right);
+            if (node.recordedAt.cutoff.kind === "param") compared.add(node.recordedAt.cutoff.name);
+            if (isUntypedParam(node.recordedAt.cutoff)) useParam(node.recordedAt.cutoff, rRec?.rt, false, false);
+            else walkExprParams(node.recordedAt.cutoff, rCols, false, rRec?.rt);
+          }
+          return;
+        }
+        case "union": {
+          const transparent = isLocalSyntheticTotalsUnion(node);
+          for (let i = 0; i < node.inputs.length; i++) {
+            walkPlan(node.inputs[i]!, transparent ? path : [...path, "inputs", i]);
+          }
+          return;
+        }
+        default:
+          if ("source" in node) walkPlan(node.source, [...path, "source"]);
+          return;
       }
-      case "union":
-        for (const inp of node.inputs) walkPlan(inp);
-        return;
-      default:
-        if ("source" in node) walkPlan(node.source);
-        return;
+    } finally {
+      curPlanPath = prevPath;
+      curPlanNode = prevNode;
     }
   };
 
-  walkPlan(rootFrame._plan);
+  walkPlan(rootFrame._plan, []);
 
   const bindings = rootFrame._bindings;
   for (const name of bindings.keys()) {
@@ -3904,20 +4085,22 @@ function resolveLocalParams(rootFrame: LocalFrameImpl, requireBound: boolean, ad
       }
       continue;
     }
+    const hintEntry = paramHints.get(name);
+    const hintOrigin = hintEntry?.node ? structIds?.get(hintEntry.node) : undefined;
     if (info.many) {
       if (!Array.isArray(value)) fail("E-TYPE", `${what} expects an array of values.`);
       const items: TypedVal[] = [];
       for (const item of value) {
         const can = canonical(item, info.rt, what);
         noNaN(can, info.rt, `Element of parameter ${JSON.stringify(name)}`);
-        if (advice) adviseHintValue(paramHints.get(name), can, advice);
+        if (advice) adviseHintValue(hintEntry?.rt, can, advice, hintEntry?.path, hintOrigin, adviceOrigins);
         items.push(fromLiteral(info.rt.text, can));
       }
       paramLists.set(name, Object.freeze(items));
     } else {
       const can = canonical(value, info.rt, what);
       if (compared.has(name)) noNaN(can, info.rt, what);
-      if (advice) adviseHintValue(paramHints.get(name), can, advice);
+      if (advice) adviseHintValue(hintEntry?.rt, can, advice, hintEntry?.path, hintOrigin, adviceOrigins);
       params.set(name, fromLiteral(info.rt.text, can));
     }
   }
@@ -3927,13 +4110,22 @@ function resolveLocalParams(rootFrame: LocalFrameImpl, requireBound: boolean, ad
   return { params, paramLists, omitted };
 }
 
-/** Collect local-applicable static advisories over a LocalFrame plan DAG (L10, decision 0214). */
+/** Collect local-applicable static advisories over a LocalFrame plan DAG (L10, decisions 0214, 0226). */
 function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
   const advice: Advisory[] = [];
-  resolveLocalParams(rootFrame, false, advice);
+  const adviceOrigins = new WeakMap<Advisory, string>();
+  const structIds = computeLocalStructuralIds(rootFrame._plan);
+  resolveLocalParams(rootFrame, false, advice, adviceOrigins, structIds);
 
-  const visited = new Set<PlanNode>();
-  const seenExprNodes = new WeakSet<Node>();
+  const visitedWalk = new Set<string>();
+
+  const emitAdv = (adv: Omit<Advisory, "path">, path: NodePath, originNode?: PlanNode): void => {
+    const bp = branchPathOf(path);
+    const frozen: Advisory = Object.freeze(bp ? { ...adv, path: bp } : { ...adv });
+    const oid = originNode ? structIds.get(originNode) : undefined;
+    if (oid !== undefined) adviceOrigins.set(frozen, oid);
+    advice.push(frozen);
+  };
 
   const schemeOf = (colName: string, facts: Facts | undefined): { readonly scheme?: string; readonly concordance: boolean } | undefined => {
     if (!facts) return undefined;
@@ -3942,7 +4134,7 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
     return { ...(id && "scheme" in id ? { scheme: id.scheme } : {}), concordance: false };
   };
 
-  const checkKeySchemes = (lFacts: Facts | undefined, rFacts: Facts | undefined, keys: readonly string[], label: string): void => {
+  const checkKeySchemes = (lFacts: Facts | undefined, rFacts: Facts | undefined, keys: readonly string[], label: string, path: NodePath, originNode: PlanNode): void => {
     if (!lFacts || !rFacts || lFacts.roles.concordance || rFacts.roles.concordance) return;
     for (const key of keys) {
       const ls = schemeOf(key, lFacts)?.scheme;
@@ -3952,12 +4144,14 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
           ls !== undefined && rs !== undefined
             ? `differing identifier schemes (${JSON.stringify(ls)} vs ${JSON.stringify(rs)})`
             : `identifier scheme ${JSON.stringify((ls ?? rs)!)} with an unbranded column`;
-        advice.push(
-          Object.freeze({
+        emitAdv(
+          {
             code: "A-SCHEME-MISMATCH",
             message: `${label} key ${JSON.stringify(key)} pairs ${detail} (§8.1).`,
             suggestion: fixFor("A-SCHEME-MISMATCH"),
-          }),
+          },
+          path,
+          originNode,
         );
       }
     }
@@ -3967,108 +4161,114 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
     root: Node,
     cols: readonly LocalCol[],
     facts: Facts | undefined,
+    exprPath: NodePath,
+    originNode: PlanNode,
     rightCols?: readonly LocalCol[],
     rightFacts?: Facts,
   ): void => {
+    const originId = structIds.get(originNode);
     const schemeTarget = (n: Node): { readonly scheme?: string; readonly concordance: boolean } | undefined => {
       if (n.kind !== "col") return undefined;
       return n.side === "right" ? schemeOf(n.name, rightFacts) : schemeOf(n.name, facts);
     };
-    const walk = (n: Node): void => {
+    const walk = (n: Node, curPath: NodePath): void => {
       switch (n.kind) {
         case "bin": {
-          walk(n.lhs);
-          walk(n.rhs);
+          walk(n.lhs, [...curPath, "lhs"]);
+          walk(n.rhs, [...curPath, "rhs"]);
           const isCmp = /^(EQ|EQ_NULL_SAFE|NEQ|[LG]TE?)$/.test(n.op);
           const isEq = n.op === "EQ" || n.op === "EQ_NULL_SAFE" || n.op === "NEQ";
-          if (!seenExprNodes.has(n)) {
-            if (isCmp) {
-              if (n.lhs.kind === "col" && n.rhs.kind === "lit" && n.rhs.value !== null) {
-                const lRt = inferNodeRt(n.lhs, cols, undefined, rightCols);
-                adviseHintValue(lRt, n.rhs.value, advice);
-              } else if (n.rhs.kind === "col" && n.lhs.kind === "lit" && n.lhs.value !== null) {
-                const rRt = inferNodeRt(n.rhs, cols, undefined, rightCols);
-                adviseHintValue(rRt, n.lhs.value, advice);
-              }
-            }
-            if (isEq) {
-              const lt = schemeTarget(n.lhs);
-              const rt = schemeTarget(n.rhs);
-              if (lt && rt && !lt.concordance && !rt.concordance && (lt.scheme !== undefined || rt.scheme !== undefined) && lt.scheme !== rt.scheme) {
-                seenExprNodes.add(n);
-                const detail =
-                  lt.scheme !== undefined && rt.scheme !== undefined
-                    ? `differing identifier schemes (${JSON.stringify(lt.scheme)} vs ${JSON.stringify(rt.scheme)})`
-                    : `identifier scheme ${JSON.stringify((lt.scheme ?? rt.scheme)!)} with an unbranded column`;
-                advice.push(
-                  Object.freeze({
-                    code: "A-SCHEME-MISMATCH",
-                    message: `Comparison (${n.op === "EQ" ? "eq" : n.op === "EQ_NULL_SAFE" ? "eqNullSafe" : "ne"}) pairs ${detail} (§8.1).`,
-                    suggestion: fixFor("A-SCHEME-MISMATCH"),
-                  }),
-                );
-              }
-            }
-            if (n.op === "ADD" || n.op === "SUB" || n.op === "MUL") {
+          if (isCmp) {
+            if (n.lhs.kind === "col" && n.rhs.kind === "lit" && n.rhs.value !== null) {
               const lRt = inferNodeRt(n.lhs, cols, undefined, rightCols);
+              adviseHintValue(lRt, n.rhs.value, advice, [...curPath, "rhs"], originId, adviceOrigins);
+            } else if (n.rhs.kind === "col" && n.lhs.kind === "lit" && n.lhs.value !== null) {
               const rRt = inferNodeRt(n.rhs, cols, undefined, rightCols);
-              if (lRt.kind === "int" && rRt.kind === "int" && Math.max(lRt.bits ?? 64, rRt.bits ?? 64) === 64) {
-                seenExprNodes.add(n);
-                const sym = n.op === "ADD" ? "+" : n.op === "SUB" ? "-" : "*";
-                advice.push(
-                  Object.freeze({
-                    code: "A-INT-WRAP",
-                    message: `64-bit integer ${sym} (${lRt.text || lRt.kind}, ${rRt.text || rRt.kind}) can wrap silently on overflow in ClickHouse (S14).`,
-                    suggestion: fixFor("A-INT-WRAP"),
-                  }),
-                );
-              }
+              adviseHintValue(rRt, n.lhs.value, advice, [...curPath, "lhs"], originId, adviceOrigins);
+            }
+          }
+          if (isEq) {
+            const lt = schemeTarget(n.lhs);
+            const rt = schemeTarget(n.rhs);
+            if (lt && rt && !lt.concordance && !rt.concordance && (lt.scheme !== undefined || rt.scheme !== undefined) && lt.scheme !== rt.scheme) {
+              const detail =
+                lt.scheme !== undefined && rt.scheme !== undefined
+                  ? `differing identifier schemes (${JSON.stringify(lt.scheme)} vs ${JSON.stringify(rt.scheme)})`
+                  : `identifier scheme ${JSON.stringify((lt.scheme ?? rt.scheme)!)} with an unbranded column`;
+              emitAdv(
+                {
+                  code: "A-SCHEME-MISMATCH",
+                  message: `Comparison (${n.op === "EQ" ? "eq" : n.op === "EQ_NULL_SAFE" ? "eqNullSafe" : "ne"}) pairs ${detail} (§8.1).`,
+                  suggestion: fixFor("A-SCHEME-MISMATCH"),
+                },
+                curPath,
+                originNode,
+              );
+            }
+          }
+          if (n.op === "ADD" || n.op === "SUB" || n.op === "MUL") {
+            const lRt = inferNodeRt(n.lhs, cols, undefined, rightCols);
+            const rRt = inferNodeRt(n.rhs, cols, undefined, rightCols);
+            if (lRt.kind === "int" && rRt.kind === "int" && Math.max(lRt.bits ?? 64, rRt.bits ?? 64) === 64) {
+              const sym = n.op === "ADD" ? "+" : n.op === "SUB" ? "-" : "*";
+              emitAdv(
+                {
+                  code: "A-INT-WRAP",
+                  message: `64-bit integer ${sym} (${lRt.text || lRt.kind}, ${rRt.text || rRt.kind}) can wrap silently on overflow in ClickHouse (S14).`,
+                  suggestion: fixFor("A-INT-WRAP"),
+                },
+                curPath,
+                originNode,
+              );
             }
           }
           return;
         }
         case "decimalDiv": {
-          walk(n.num);
-          walk(n.den);
-          if (!seenExprNodes.has(n) && n.den.kind !== "lit" && n.scale < 4) {
+          walk(n.num, [...curPath, "num"]);
+          walk(n.den, [...curPath, "den"]);
+          if (n.den.kind !== "lit" && n.scale < 4) {
             const numRt = inferNodeRt(n.num, cols, undefined, rightCols);
             const denRt = inferNodeRt(n.den, cols, undefined, rightCols);
             if (denRt.kind === "decimal") {
-              seenExprNodes.add(n);
-              advice.push(
-                Object.freeze({
+              emitAdv(
+                {
                   code: "A-DECIMAL-SCALE",
                   message: `Decimal division (${numRt.text} / ${denRt.text}) keeps only ${n.scale} decimal place${n.scale === 1 ? "" : "s"} (S13), which can round ratios or shares.`,
                   suggestion: fixFor("A-DECIMAL-SCALE"),
-                }),
+                },
+                curPath,
+                originNode,
               );
             }
           }
           return;
         }
         case "in": {
-          walk(n.arg);
+          walk(n.arg, [...curPath, "arg"]);
           const argRt = inferNodeRt(n.arg, cols, undefined, rightCols);
           const lt = schemeTarget(n.arg);
-          for (const v of n.values) {
-            walk(v);
-            if (v.kind === "lit" && v.value !== null) adviseHintValue(argRt, v.value, advice);
+          for (let i = 0; i < n.values.length; i++) {
+            const v = n.values[i]!;
+            walk(v, [...curPath, "values", i]);
+            if (v.kind === "lit" && v.value !== null) adviseHintValue(argRt, v.value, advice, [...curPath, "values", i], originId, adviceOrigins);
           }
-          if (!seenExprNodes.has(n) && lt && !lt.concordance) {
+          if (lt && !lt.concordance) {
             for (const v of n.values) {
               const rt = schemeTarget(v);
               if (rt && !rt.concordance && (lt.scheme !== undefined || rt.scheme !== undefined) && lt.scheme !== rt.scheme) {
-                seenExprNodes.add(n);
                 const detail =
                   lt.scheme !== undefined && rt.scheme !== undefined
                     ? `differing identifier schemes (${JSON.stringify(lt.scheme)} vs ${JSON.stringify(rt.scheme)})`
                     : `identifier scheme ${JSON.stringify((lt.scheme ?? rt.scheme)!)} with an unbranded column`;
-                advice.push(
-                  Object.freeze({
+                emitAdv(
+                  {
                     code: "A-SCHEME-MISMATCH",
                     message: `Comparison (isIn) pairs ${detail} (§8.1).`,
                     suggestion: fixFor("A-SCHEME-MISMATCH"),
-                  }),
+                  },
+                  curPath,
+                  originNode,
                 );
                 break;
               }
@@ -4079,127 +4279,155 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
         case "unary":
         case "cast":
         case "as":
-          walk(n.arg);
+          walk(n.arg, [...curPath, "arg"]);
           return;
         case "at":
-          walk(n.base);
-          walk(n.key);
+          walk(n.base, [...curPath, "base"]);
+          walk(n.key, [...curPath, "key"]);
           return;
         case "case":
-          for (const [w, th] of n.branches) { walk(w); walk(th); }
-          if (n.otherwise) walk(n.otherwise);
+          for (let i = 0; i < n.branches.length; i++) {
+            const [w, th] = n.branches[i]!;
+            walk(w, [...curPath, "branches", i, 0]);
+            walk(th, [...curPath, "branches", i, 1]);
+          }
+          if (n.otherwise) walk(n.otherwise, [...curPath, "otherwise"]);
           return;
         case "builtin":
-          for (const a of n.args) walk(a);
+          for (let i = 0; i < n.args.length; i++) walk(n.args[i]!, [...curPath, "args", i]);
           return;
         case "lambda":
-          walk(n.body);
+          walk(n.body, [...curPath, "body"]);
           return;
-        case "agg":
-          if (n.where) walk(n.where);
-          for (const a of n.args) walk(a);
-          for (const k of n.options.orderBy ?? []) walk(k.expr);
+        case "agg": {
+          if (n.where) walk(n.where, [...curPath, "where"]);
+          for (let i = 0; i < n.args.length; i++) walk(n.args[i]!, [...curPath, "args", i]);
+          if (n.options.orderBy) {
+            for (let i = 0; i < n.options.orderBy.length; i++) walk(n.options.orderBy[i]!.expr, [...curPath, "options", "orderBy", i, "expr"]);
+          }
+          if (n.kernel === "sum" && n.args[0]) {
+            const argRt = inferNodeRt(n.args[0], cols, undefined, rightCols);
+            if (argRt.kind === "int" && (argRt.bits ?? 64) === 64) {
+              emitAdv(
+                {
+                  code: "A-INT-WRAP",
+                  message: `sum() over 64-bit integer (${argRt.text || argRt.kind}) stays 64-bit and can wrap silently on overflow in ClickHouse (S14).`,
+                  suggestion: fixFor("A-INT-WRAP"),
+                },
+                curPath,
+                originNode,
+              );
+            }
+          }
           return;
+        }
         case "shift":
-          walk(n.arg);
-          for (const b of n.by) walk(b);
-          for (const k of n.orderBy) walk(k.expr);
+          walk(n.arg, [...curPath, "arg"]);
+          for (let i = 0; i < n.by.length; i++) walk(n.by[i]!, [...curPath, "by", i]);
+          for (let i = 0; i < n.orderBy.length; i++) walk(n.orderBy[i]!.expr, [...curPath, "orderBy", i, "expr"]);
           return;
         case "window":
-          for (const b of n.scope.by) walk(b);
-          if (n.scope.kind === "cum") for (const k of n.scope.orderBy) walk(k.expr);
-          else if (n.scope.kind === "roll") {
-            if (n.scope.frame.kind === "rows") for (const k of n.scope.frame.orderBy) walk(k.expr);
-            else walk(n.scope.frame.on);
+          for (let i = 0; i < n.scope.by.length; i++) walk(n.scope.by[i]!, [...curPath, "scope", "by", i]);
+          if (n.scope.kind === "cum") {
+            for (let i = 0; i < n.scope.orderBy.length; i++) walk(n.scope.orderBy[i]!.expr, [...curPath, "scope", "orderBy", i, "expr"]);
+          } else if (n.scope.kind === "roll") {
+            if (n.scope.frame.kind === "rows") {
+              for (let i = 0; i < n.scope.frame.orderBy.length; i++) walk(n.scope.frame.orderBy[i]!.expr, [...curPath, "scope", "frame", "orderBy", i, "expr"]);
+            } else {
+              walk(n.scope.frame.on, [...curPath, "scope", "frame", "on"]);
+            }
           }
-          walk(n.body);
+          walk(n.body, [...curPath, "body"]);
           return;
         case "subquery": {
           const sub = localSubquery(n);
-          if (sub instanceof LocalFrameImpl) walkPlan(sub._plan);
+          if (sub instanceof LocalFrameImpl) walkPlan(sub._plan, [...curPath, "plan"]);
           return;
         }
         case "inSubquery": {
-          walk(n.arg);
+          walk(n.arg, [...curPath, "arg"]);
           const sub = localSubquery(n);
-          if (sub instanceof LocalFrameImpl) walkPlan(sub._plan);
+          if (sub instanceof LocalFrameImpl) walkPlan(sub._plan, [...curPath, "plan"]);
           return;
         }
         default:
           return;
       }
     };
-    walk(root);
+    walk(root, exprPath);
   };
 
-  const walkPlan = (node: PlanNode): void => {
-    if (visited.has(node)) return;
-    visited.add(node);
+  const walkPlan = (node: PlanNode, path: NodePath): void => {
+    const sid = structIds.get(node) ?? "";
+    const visitKey = `${branchPathOf(path)?.join(".") ?? ""}\0${sid}`;
+    if (visitedWalk.has(visitKey)) return;
+    visitedWalk.add(visitKey);
+    const srcPath: NodePath = [...path, "source"];
     switch (node.kind) {
       case "filter": {
-        walkPlan(node.source);
+        walkPlan(node.source, srcPath);
         const prev = LOCAL_NODE_STATE.get(node.source);
         if (prev) {
-          for (const p of node.predicates) inspectExpr(p, prev.localCols, prev.facts);
+          for (let i = 0; i < node.predicates.length; i++) inspectExpr(node.predicates[i]!, prev.localCols, prev.facts, [...path, "predicates", i], node);
           for (const message of argByNonUnique(node, prev.proof, prev.facts)) {
-            advice.push(Object.freeze({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }));
+            emitAdv({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }, path, node);
           }
           for (const message of derivedRoleAdvisories(node, prev.facts)) {
-            advice.push(Object.freeze({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") }));
+            emitAdv({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") }, path, node);
           }
         }
         return;
       }
       case "project": {
-        walkPlan(node.source);
+        walkPlan(node.source, srcPath);
         const prev = LOCAL_NODE_STATE.get(node.source);
         if (prev) {
-          for (const [, expr] of node.exprs) inspectExpr(expr, prev.localCols, prev.facts);
+          for (let i = 0; i < node.exprs.length; i++) inspectExpr(node.exprs[i]![1], prev.localCols, prev.facts, [...path, "exprs", i, 1], node);
           for (const message of argByNonUnique(node, prev.proof, prev.facts)) {
-            advice.push(Object.freeze({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }));
+            emitAdv({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }, path, node);
           }
           for (const message of derivedRoleAdvisories(node, prev.facts)) {
-            advice.push(Object.freeze({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") }));
+            emitAdv({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") }, path, node);
           }
         }
         return;
       }
       case "aggregate": {
-        walkPlan(node.source);
+        walkPlan(node.source, srcPath);
         const prev = LOCAL_NODE_STATE.get(node.source);
         if (prev) {
-          for (const [, expr] of node.keys) inspectExpr(expr, prev.localCols, prev.facts);
-          for (const [, expr] of node.measures) inspectExpr(expr, prev.localCols, prev.facts);
+          for (let i = 0; i < node.keys.length; i++) inspectExpr(node.keys[i]![1], prev.localCols, prev.facts, [...path, "keys", i, 1], node);
+          for (let i = 0; i < node.measures.length; i++) inspectExpr(node.measures[i]![1], prev.localCols, prev.facts, [...path, "measures", i, 1], node);
           for (const message of argByNonUnique(node, prev.proof, prev.facts)) {
-            advice.push(Object.freeze({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }));
+            emitAdv({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }, path, node);
           }
           for (const message of derivedRoleAdvisories(node, prev.facts)) {
-            advice.push(Object.freeze({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") }));
+            emitAdv({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") }, path, node);
           }
         }
         return;
       }
       case "sort": {
-        walkPlan(node.source);
+        walkPlan(node.source, srcPath);
         const prev = LOCAL_NODE_STATE.get(node.source);
         if (prev) {
-          for (const k of node.keys) inspectExpr(k.expr, prev.localCols, prev.facts);
+          for (let i = 0; i < node.keys.length; i++) inspectExpr(node.keys[i]!.expr, prev.localCols, prev.facts, [...path, "keys", i, "expr"], node);
           for (const message of argByNonUnique(node, prev.proof, prev.facts)) {
-            advice.push(Object.freeze({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }));
+            emitAdv({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }, path, node);
           }
           for (const message of derivedRoleAdvisories(node, prev.facts)) {
-            advice.push(Object.freeze({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") }));
+            emitAdv({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") }, path, node);
           }
         }
         return;
       }
       case "limit": {
-        walkPlan(node.source);
+        walkPlan(node.source, srcPath);
         const prev = LOCAL_NODE_STATE.get(node.source);
         if (prev && !limitTotal(prev.proof, prev.facts)) {
           const sorted = prev.proof.orderCols !== undefined;
-          advice.push(
-            Object.freeze({
+          emitAdv(
+            {
               code: "A-NONUNIQUE-ORDER",
               message: sorted
                 ? "Order before limit() is not proved total; tied rows may be truncated non-deterministically (S1, §8.4)."
@@ -4207,19 +4435,21 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
               suggestion: sorted
                 ? "Add a unique tie-breaking key to .sortBy(...), or declare tieBreakSeq / uniqueOrder / uniqueKeys roles covering the sort keys."
                 : "Call .sortBy(...) ending with a unique key before .limit(), or use .topN(n, orderBy).",
-            }),
+            },
+            path,
+            node,
           );
         }
         return;
       }
       case "limitBy": {
-        walkPlan(node.source);
+        walkPlan(node.source, srcPath);
         const prev = LOCAL_NODE_STATE.get(node.source);
         if (prev && !limitByTotal(node, prev.proof, prev.facts)) {
           const sorted = prev.proof.orderCols !== undefined;
           const isDedup = node.n === 1 && node.offset === 0;
-          advice.push(
-            Object.freeze({
+          emitAdv(
+            {
               code: "A-NONUNIQUE-ORDER",
               message: isDedup
                 ? sorted
@@ -4235,77 +4465,83 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
                 : sorted
                   ? "Add a unique tie-breaking key to .sortBy(...), or declare tieBreakSeq / uniqueOrder roles covering the group and sort keys."
                   : "Call .sortBy(...) ending with a unique key before .limitBy(), or use .topN(n, orderBy, { by }).",
-            }),
+            },
+            path,
+            node,
           );
         }
         return;
       }
       case "latestBy": {
-        walkPlan(node.source);
+        walkPlan(node.source, srcPath);
         const prev = LOCAL_NODE_STATE.get(node.source);
         if (prev && !picksUnique(node, prev.proof, prev.facts)) {
           const keyNames = node.key.map((k) => (k.kind === "col" ? k.name : ""));
-          advice.push(
-            Object.freeze({
+          emitAdv(
+            {
               code: "A-NONUNIQUE-ORDER",
               message: `latestBy() key ${localListedText(keyNames)} and orderBy have no uniqueness proof; all output columns are appended as a deterministic fallback tie-break (S10).`,
               suggestion: fixFor("A-NONUNIQUE-ORDER"),
-            }),
+            },
+            path,
+            node,
           );
         }
         return;
       }
       case "join": {
-        walkPlan(node.left);
-        walkPlan(node.right);
+        walkPlan(node.left, [...path, "left"]);
+        walkPlan(node.right, [...path, "right"]);
         const left = LOCAL_NODE_STATE.get(node.left);
         const right = LOCAL_NODE_STATE.get(node.right);
         if (left && right) {
-          for (const w of node.where) inspectExpr(w, left.localCols, left.facts, right.localCols, right.facts);
+          for (let i = 0; i < node.where.length; i++) inspectExpr(node.where[i]!, left.localCols, left.facts, [...path, "where", i], node, right.localCols, right.facts);
           if (node.how !== "cross") {
-            checkKeySchemes(left.facts, right.facts, node.on, "Join");
+            checkKeySchemes(left.facts, right.facts, node.on, "Join", path, node);
+            const validatesLeft = node.validate && (node.expect === "1:1" || node.expect === "1:m");
             const validatesRight = node.validate && node.expect !== "1:m";
-            if (
-              (node.how === "inner" || node.how === "left" || node.how === "full") &&
-              node.expect !== "1:1" &&
-              node.expect !== "m:1" &&
-              !validatesRight &&
-              !meets(node, right.proof, right.facts)
-            ) {
-              advice.push(
-                Object.freeze({
-                  code: "A-FANOUT",
-                  message: `Right-side join keys ${localListedText(node.on)} have no uniqueness evidence, so left-side rows may be duplicated on fan-out (S7).`,
-                  suggestion: fixFor("A-FANOUT"),
-                }),
-              );
+            if (node.how === "inner" || node.how === "left" || node.how === "full") {
+              const rightFanout = node.expect !== "1:1" && node.expect !== "m:1" && !validatesRight && !meets(node, right.proof, right.facts);
+              const leftFanout = (node.how === "full" ? node.expect !== "1:1" : node.expect === "1:m") && !validatesLeft && !meets(node, left.proof, left.facts);
+              if (rightFanout && leftFanout) {
+                emitAdv({ code: "A-FANOUT", message: `Join keys ${localListedText(node.on)} have no uniqueness evidence on either side, so both left- and right-side rows may be duplicated on fan-out (S7).`, suggestion: fixFor("A-FANOUT") }, path, node);
+              } else if (rightFanout) {
+                emitAdv({ code: "A-FANOUT", message: `Right-side join keys ${localListedText(node.on)} have no uniqueness evidence, so left-side rows may be duplicated on fan-out (S7).`, suggestion: fixFor("A-FANOUT") }, path, node);
+              } else if (leftFanout) {
+                emitAdv({ code: "A-FANOUT", message: `Left-side join keys ${localListedText(node.on)} have no uniqueness evidence, so right-side rows may be duplicated on fan-out (S7).`, suggestion: fixFor("A-FANOUT") }, path, node);
+              }
             }
           }
         }
         return;
       }
       case "asofJoin": {
-        walkPlan(node.left);
-        walkPlan(node.right);
+        walkPlan(node.left, [...path, "left"]);
+        walkPlan(node.right, [...path, "right"]);
         const left = LOCAL_NODE_STATE.get(node.left);
         const right = LOCAL_NODE_STATE.get(node.right);
         if (left && right) {
-          checkKeySchemes(left.facts, right.facts, node.on, "Asof join");
-          if (node.validate) inspectExpr(node.validate.valid, right.localCols, right.facts);
+          checkKeySchemes(left.facts, right.facts, node.on, "Asof join", path, node);
+          if (node.validate) inspectExpr(node.validate.valid, right.localCols, right.facts, [...path, "validate", "valid"], node);
           if (node.tieBreak !== "unique" && !asofPicksUnique(node, right.proof, right.facts)) {
-            advice.push(
-              Object.freeze({
+            emitAdv(
+              {
                 code: "A-NONUNIQUE-ORDER",
                 message: `asofJoin() keys ${localListedText([...node.on, node.time[1]])} and tieBreak have no uniqueness proof on the right side; all right columns are appended as a deterministic fallback tie-break (S10, S20).`,
                 suggestion: fixFor("A-NONUNIQUE-ORDER"),
-              }),
+              },
+              path,
+              node,
             );
           }
         }
         return;
       }
       case "union": {
-        for (const inp of node.inputs) walkPlan(inp);
+        const transparent = isLocalSyntheticTotalsUnion(node);
+        for (let i = 0; i < node.inputs.length; i++) {
+          walkPlan(node.inputs[i]!, transparent ? path : [...path, "inputs", i]);
+        }
         const out = LOCAL_NODE_STATE.get(node);
         const branchStates = node.inputs.map((inp) => LOCAL_NODE_STATE.get(inp));
         if (out) {
@@ -4325,12 +4561,14 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
                 schemes.size > 1
                   ? `branches with differing identifier schemes (${[...schemes].map((s) => JSON.stringify(s)).join(" vs ")})`
                   : `identifier scheme ${JSON.stringify([...schemes][0]!)} with an unbranded branch`;
-              advice.push(
-                Object.freeze({
+              emitAdv(
+                {
                   code: "A-SCHEME-MISMATCH",
                   message: `Union column ${JSON.stringify(col.name)} aligns ${detail} (§8.1).`,
                   suggestion: fixFor("A-SCHEME-MISMATCH"),
-                }),
+                },
+                path,
+                node,
               );
             }
           }
@@ -4338,7 +4576,7 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
         return;
       }
       case "expect": {
-        walkPlan(node.source);
+        walkPlan(node.source, srcPath);
         for (const { law, atLeast } of node.laws) {
           if (law.kind !== "causal") continue;
           const norm = normalizeLocalPlan(node.source);
@@ -4349,41 +4587,47 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
             ...(law.vintagePolicy !== undefined ? { vintagePolicy: law.vintagePolicy } : {}),
           });
           for (const lag of res.assumedLags) {
-            advice.push(
-              Object.freeze({
+            emitAdv(
+              {
                 code: "A-ASSUMED-LAG",
                 message: `Causal check (${law.granularity}) relies on assumedLag (${localDurationText(lag)}) rather than an explicit knownAt column (§8.2).`,
                 suggestion: fixFor("A-ASSUMED-LAG"),
-              }),
+              },
+              path,
+              node,
             );
           }
           if (atLeast === "assumed" && !res.certificate.ok) {
             const why = res.certificate.violations[0]?.reason ?? `plan contains ${res.certificate.opaque.length} opaque node(s)`;
-            advice.push(
-              Object.freeze({
+            emitAdv(
+              {
                 code: "A-NONCAUSAL",
                 message: `Assumed law.causal(${JSON.stringify(law.granularity)}) bypasses causality finding: ${why}`,
                 suggestion: fixFor("A-NONCAUSAL"),
-              }),
+              },
+              path,
+              node,
             );
           }
         }
         return;
       }
       default:
-        if ("source" in node) walkPlan(node.source);
+        if ("source" in node) walkPlan(node.source, srcPath);
         return;
     }
   };
 
-  walkPlan(rootFrame._plan);
+  walkPlan(rootFrame._plan, []);
 
   for (const entry of rootFrame._proof.entries) {
     if (entry.source !== "model") continue;
+    const bp = branchPathOf(entry.path);
     advice.push(
       Object.freeze({
         code: "A-MODEL-ASSUMPTION",
         message: entry.what,
+        ...(bp ? { path: bp } : {}),
         ...(entry.verb !== undefined ? { verb: entry.verb } : {}),
         suggestion: fixFor("A-MODEL-ASSUMPTION"),
       }),
@@ -4393,6 +4637,7 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
         Object.freeze({
           code: "A-NONCAUSAL",
           message: entry.what,
+          ...(bp ? { path: bp } : {}),
           ...(entry.verb !== undefined ? { verb: entry.verb } : {}),
           suggestion: fixFor("A-NONCAUSAL"),
         }),
@@ -4400,6 +4645,7 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
     }
   }
 
+  dedupeAdvisories(advice, adviceOrigins);
   const text = formatAdvisories(advice);
   Object.defineProperty(advice, "text", { value: text, enumerable: false, writable: false, configurable: false });
   Object.defineProperty(advice, INSPECT, { value: () => text });
@@ -6677,7 +6923,7 @@ class LocalFrameImpl {
             .map((name): SortKey => Object.freeze({ expr: this.#ns[name]!.node, dir: "asc", nulls: "last" })),
         );
     const by = entityKeys === undefined ? [] : Object.freeze(entityKeys.map((name) => this.#ns[name]!.node));
-    return withOrder(node, order, by, eventNode);
+    return withOrder(node, order, by, eventNode, true, roleDropNote(this.#facts, ["eventTime"]));
   }
 
   #orderedAgg(node: Node): Node {
@@ -6689,7 +6935,7 @@ class LocalFrameImpl {
           [eventTime!, ...(tieBreakSeq === undefined ? [] : [tieBreakSeq])]
             .map((name): SortKey => Object.freeze({ expr: this.#ns[name]!.node, dir: "asc", nulls: "last" })),
         );
-    return withOrder(node, order, [], eventNode);
+    return withOrder(node, order, [], eventNode, true, roleDropNote(this.#facts, ["eventTime"]));
   }
 
   #advance(
@@ -6745,7 +6991,7 @@ class LocalFrameImpl {
             }).certificate;
           }
         : undefined;
-    const nextProof = prove(frozenNode, allProofs, inputFacts, colSpecs, nextFacts.verb, causalCheck, taken);
+    const nextProof = prove(frozenNode, allProofs, inputFacts, colSpecs, nextFacts.verb, causalCheck, taken, this.cols);
     if (nextProof.refused) throw nextProof.refused;
     const oneRow = opts?.forceAtMostOneRow ?? atMostOneRow(nextProof, nextFacts);
     const nextNs = opts?.reuseNs ?? (nextCols === this.#cols ? this.#ns : makeNamespace(nextCols, undefined, this.#ns));
@@ -7329,7 +7575,8 @@ class LocalFrameImpl {
     const stepNowNs = opts["now"] === undefined ? undefined : parseNowOption(opts["now"], "last");
     const onName = opts["on"] ?? this.#facts.roles.eventTime;
     if (onName === undefined) {
-      return fail("E-ROLE", "last() requires a time column, but no { on } option was passed and the frame has no eventTime role.", {
+      const why = roleDropNote(this.#facts, ["eventTime"]);
+      return fail("E-ROLE", `last() requires a time column, but no { on } option was passed and the frame has no eventTime role${why ? ` (${why})` : ""}.`, {
         suggestion: "Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).",
       });
     }
@@ -7875,7 +8122,8 @@ class LocalFrameImpl {
     const opts = options === undefined ? {} : given(options, "resample", "on", "by", "tz", "label", "fill");
     const onName = opts["on"] ?? this.#facts.roles.eventTime;
     if (onName === undefined) {
-      return fail("E-ROLE", "resample() requires a time column, but no { on } option was passed and the frame has no eventTime role.", {
+      const why = roleDropNote(this.#facts, ["eventTime"]);
+      return fail("E-ROLE", `resample() requires a time column, but no { on } option was passed and the frame has no eventTime role${why ? ` (${why})` : ""}.`, {
         suggestion: "Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).",
       });
     }
@@ -8174,10 +8422,11 @@ class LocalFrameImpl {
       fail("E-ROLE", `join({ ${role}: "later" }) only supports inner and left joins. ${why}.`, { suggestion: meanwhile });
     }
     const [mine, theirs] = [this.#facts.roles, other.#facts.roles];
-    for (const [side, roles] of [["left", mine], ["right", theirs]] as const) {
+    for (const [side, roles, facts] of [["left", mine, this.#facts], ["right", theirs, other.#facts]] as const) {
       const r = roles[role];
       if (!r) {
-        fail("E-ROLE", `join({ ${role}: "later" }) requires a ${role} column on both sides, but the ${side} side has ${role === "knownAt" && roles.assumedLag ? "only an assumedLag (no timestamp column)" : `no ${role} role`}.`, {
+        const why = roleDropNote(facts, [role]);
+        fail("E-ROLE", `join({ ${role}: "later" }) requires a ${role} column on both sides, but the ${side} side has ${role === "knownAt" && roles.assumedLag ? "only an assumedLag (no timestamp column)" : `no ${role} role`}${why ? ` (${why})` : ""}.`, {
           suggestion: `Declare one on the ${side} side with withRoles({ ${role}: { column } }). ${meanwhile}`,
         });
       }
@@ -8679,7 +8928,16 @@ class LocalFrameImpl {
             : lRole === undefined
               ? "the left frame has no eventTime role"
               : "the right frame has no eventTime role";
-        return fail("E-ROLE", `asofJoin() requires time columns on both sides, but no { time } option was passed and ${which}.`, {
+        const notes: string[] = [];
+        if (lRole === undefined) {
+          const ln = roleDropNote(this.#facts, ["eventTime"]);
+          if (ln) notes.push(`left: ${ln}`);
+        }
+        if (rRole === undefined) {
+          const rn = roleDropNote(rightFrame.#facts, ["eventTime"]);
+          if (rn) notes.push(`right: ${rn}`);
+        }
+        return fail("E-ROLE", `asofJoin() requires time columns on both sides, but no { time } option was passed and ${which}${notes.length ? ` (${notes.join("; ")})` : ""}.`, {
           suggestion: 'Pass time: "col" or time: [leftCol, rightCol], or declare eventTime on both frames with withRoles({ eventTime: column }).',
         });
       }
@@ -9064,7 +9322,8 @@ class LocalFrameImpl {
     } else {
       const roleKeys = this.#facts.roles.entityKeys;
       if (!roleKeys || roleKeys.length === 0) {
-        return fail("E-ROLE", "latestBy() requires a key column, but no { key } option was passed and the frame has no entityKeys role.", {
+        const why = roleDropNote(this.#facts, ["entityKeys"]);
+        return fail("E-ROLE", `latestBy() requires a key column, but no { key } option was passed and the frame has no entityKeys role${why ? ` (${why})` : ""}.`, {
           suggestion: "Pass { key }, or declare the entityKeys role with withRoles({ entityKeys: [...] }).",
         });
       }
@@ -9102,7 +9361,8 @@ class LocalFrameImpl {
     } else {
       const { eventTime, tieBreakSeq } = this.#facts.roles;
       if (eventTime === undefined) {
-        return fail("E-ROLE", "latestBy() requires an orderBy key, but no { orderBy } option was passed and the frame has no eventTime role.", {
+        const why = roleDropNote(this.#facts, ["eventTime"]);
+        return fail("E-ROLE", `latestBy() requires an orderBy key, but no { orderBy } option was passed and the frame has no eventTime role${why ? ` (${why})` : ""}.`, {
           suggestion: "Pass { orderBy }, or declare the eventTime role with withRoles({ eventTime: column }).",
         });
       }

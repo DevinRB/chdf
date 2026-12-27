@@ -403,24 +403,32 @@ function summed(m: Model, name: string, [a, b]: readonly [string, string]): Clai
   if (x?.m.kind !== "additive" || y?.m.kind !== "additive" || x.m.unit !== y.m.unit || x.m.currency !== y.m.currency) return undefined;
   return measureClaim(name, x.m, x.inferred && y.inferred);
 }
-const pair = (v: Value): readonly [string, string] | undefined => ("sum" in v ? v.sum : "diff" in v ? v.diff : undefined);
+type ProjValue = Value | { readonly temporalCast: string };
+const CLOCK_ROLE_KEYS: ReadonlySet<Key> = new Set(["eventTime", "knownAt", "recordedAt", "tieBreakSeq", "validInterval"]);
+const pair = (v: ProjValue): readonly [string, string] | undefined => ("sum" in v ? v.sum : "diff" in v ? v.diff : undefined);
 /** The column a value is, to every role: the column as it is, or the column with NaN made NULL (spec §8.1). */
-const plain = (v: Value): string | undefined => ("c" in v ? v.c : "nan" in v ? v.nan : undefined);
+const plain = (v: ProjValue): string | undefined => ("c" in v ? v.c : "nan" in v ? v.nan : undefined);
+const plainClock = (v: ProjValue): string | undefined => ("temporalCast" in v ? v.temporalCast : plain(v));
 
 /** A projection: `select` with a function, or `assign`. */
-function projected(m: Model, exprs: readonly (readonly [string, Value])[], select: boolean): Outcome {
+function projected(m: Model, exprs: readonly (readonly [string, ProjValue])[], select: boolean): Outcome {
   const sums = exprs.flatMap(([name, v]) => (pair(v) ? [summed(m, name, pair(v)!)].filter((claim): claim is Claim => claim !== undefined) : []));
   // In `select` a column remains where an output is that column and nothing else: under its own name if an output has it, and else the first.
-  // In `assign` it goes when it is given a value that is not its own.
-  const to = (column: string): string | undefined =>
-    select ? (exprs.find(([name, v]) => plain(v) === column && name === column) ?? exprs.find(([, v]) => plain(v) === column))?.[0] : exprs.some(([name, v]) => name === column && plain(v) !== name) ? undefined : column;
+  // In `assign` it goes when it is given a value that is not its own. Lossless temporal casts preserve clock roles (decision 0226).
+  const mapCol = (column: string, match: (v: ProjValue) => string | undefined): string | undefined =>
+    select ? (exprs.find(([name, v]) => match(v) === column && name === column) ?? exprs.find(([, v]) => match(v) === column))?.[0] : exprs.some(([name, v]) => name === column && match(v) !== name) ? undefined : column;
+  const to = (column: string, claim: Claim): string | undefined => mapCol(column, CLOCK_ROLE_KEYS.has(claim.role) ? plainClock : plain);
   const { kept, lost } = through(m, to);
   // A column that was a measure and is one again, the same, lost nothing.
   const again = (claim: Claim): boolean => claim.role === "measures" && sums.some((sum) => sum.column === claim.column && JSON.stringify(canon(sum.say(sum.names))) === JSON.stringify(canon(claim.say(claim.names))));
   const nextBounded = new Set<string>();
   for (const col of m.boundedCols) {
-    const mapped = to(col);
+    const mapped = mapCol(col, plain);
     if (mapped !== undefined) nextBounded.add(mapped);
+  }
+  for (const [name, v] of exprs) {
+    const src = plainClock(v);
+    if (src !== undefined && m.boundedCols.has(src)) nextBounded.add(name);
   }
   return next(m, over(kept, sums), lost.filter((claim) => !again(claim)), m.bounded, m.folded, m.boundedRecorded, m.foldedRecorded, nextBounded);
 }
@@ -862,13 +870,13 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
       if (!("model" in detail)) return detail;
       const grand = aggregated(m, [], step.measures);
       if (!("model" in grand)) return grand;
-      const detailExprs: [string, Value][] = [
-        ...step.keys.map((k): [string, Value] => [k, nullableCols.has(k) ? { c: k } : { twice: k }]),
-        ...step.measures.map((r): [string, Value] => [r.name, { c: r.name }]),
+      const detailExprs: [string, ProjValue][] = [
+        ...step.keys.map((k): [string, ProjValue] => [k, nullableCols.has(k) ? { c: k } : kinds.get(k) === "time" ? { temporalCast: k } : { twice: k }]),
+        ...step.measures.map((r): [string, ProjValue] => [r.name, { c: r.name }]),
       ];
-      const grandExprs: [string, Value][] = [
-        ...step.keys.map((k): [string, Value] => [k, { twice: k }]),
-        ...step.measures.map((r): [string, Value] => [r.name, { c: r.name }]),
+      const grandExprs: [string, ProjValue][] = [
+        ...step.keys.map((k): [string, ProjValue] => [k, { twice: k }]),
+        ...step.measures.map((r): [string, ProjValue] => [r.name, { c: r.name }]),
       ];
       const detailSel = projected(detail.model, detailExprs, true);
       if (!("model" in detailSel)) return detailSel;

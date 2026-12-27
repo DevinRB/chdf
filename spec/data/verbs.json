@@ -70,7 +70,7 @@
       "schema": "adds or replaces",
       "order": "kept",
       "notes": "Replacing an existing column drops that column's role.",
-      "clocks": "Kept. New columns have no role unless annotated. Replacing a role column drops its role, along with any roles tied to `eventTime` if `eventTime` is replaced.",
+      "clocks": "Kept. New columns have no role unless annotated. Replacing a role column drops its role (and any roles tied to `eventTime` if `eventTime` is replaced), except lossless temporal `cast()` conversions (decision 0226).",
       "measures": "`additive ± additive` stays additive. A ratio is recognized only when a `ratio` measure is explicitly annotated with its numerator and denominator columns.",
       "staging": null
     },
@@ -79,7 +79,7 @@
       "schema": "replaces selected columns",
       "order": "kept",
       "notes": "Sugar for `assign()` applying `(col, name) => expr` across a column-name list, `RegExp`, or predicate (decision 0188).",
-      "clocks": "Kept. New columns have no role unless annotated. Replacing a role column drops its role, along with any roles tied to `eventTime` if `eventTime` is replaced.",
+      "clocks": "Kept. New columns have no role unless annotated. Replacing a role column drops its role (and any roles tied to `eventTime` if `eventTime` is replaced), except lossless temporal `cast()` conversions (decision 0226).",
       "measures": "`additive ± additive` stays additive. A ratio is recognized only when a `ratio` measure is explicitly annotated with its numerator and denominator columns.",
       "staging": null
     },
@@ -88,7 +88,7 @@
       "schema": "narrows filled columns",
       "order": "kept",
       "notes": "Sugar for `assign()` replacing SQL `NULL`s across columns via `{ [col]: fallback }` or callback, narrowing non-null fallbacks statically (decision 0188).",
-      "clocks": "Kept. New columns have no role unless annotated. Replacing a role column drops its role, along with any roles tied to `eventTime` if `eventTime` is replaced.",
+      "clocks": "Kept. New columns have no role unless annotated. Replacing a role column drops its role (and any roles tied to `eventTime` if `eventTime` is replaced), except lossless temporal `cast()` conversions (decision 0226).",
       "measures": "`additive ± additive` stays additive. A ratio is recognized only when a `ratio` measure is explicitly annotated with its numerator and denominator columns.",
       "staging": null
     },
@@ -106,7 +106,7 @@
       "schema": "updates cast column types",
       "order": "kept",
       "notes": "Sugar for `assign()` casting one or more columns via `{ [col]: TypeSpec }` (decision 0188).",
-      "clocks": "Kept. New columns have no role unless annotated. Replacing a role column drops its role, along with any roles tied to `eventTime` if `eventTime` is replaced.",
+      "clocks": "Kept. New columns have no role unless annotated. Replacing a role column drops its role (and any roles tied to `eventTime` if `eventTime` is replaced), except lossless temporal `cast()` conversions (decision 0226).",
       "measures": "`additive ± additive` stays additive. A ratio is recognized only when a `ratio` measure is explicitly annotated with its numerator and denominator columns.",
       "staging": null
     },

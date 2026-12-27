@@ -5724,6 +5724,7 @@ export type AdvisoryCode =
 export interface Advisory {
   readonly code: AdvisoryCode;
   readonly message: string;
+  /** Branch path (`left`, `right`, `inputs[i]`, subquery `plan`) when the advisory originates inside a composite multi-branch plan; omitted on linear single-branch plans (decision 0226). */
   readonly path?: NodePath;
   readonly verb?: number;
   readonly suggestion?: string;
@@ -8482,13 +8483,13 @@ export type ValidatedAnalyticalRequest = AnalyticalRequest & {
   readonly where?: readonly WhereExpr[];
 };
 
-/** One structured validation issue returned by `safeValidateRequest()` (L8, L11; decision 0192). */
+/** One structured validation issue returned by `safeValidateRequest()` (L8, L11; decisions 0192, 0226). */
 export interface ValidationIssue {
   /** Dot/bracket path locating the failing field (e.g. `"from"`, `"measures[1]"`, `"where.region"`, `"limit"`). */
   readonly path: string;
   /** chdf error code (`"E-IR"`, `"E-NAME"`, `"E-TYPE"`, `"E-BUDGET"`, `"E-ROLE"`, etc.). */
   readonly code: ErrorCode;
-  /** Human-readable diagnostic message (matching `validateRequest()`). */
+  /** Concise human-readable error detail without code prefix or duplicated suggestion text. */
   readonly message: string;
   /** Optional corrective suggestion (e.g. near-match column or measure name). */
   readonly suggestion?: string;
@@ -8521,35 +8522,50 @@ export interface RequestPolicy {
   readonly maxWhereClauses?: number;
 }
 
-/** Per-column metadata surfaced by `SemanticModel.describe()` for UI controls, AI agents, and JSON Schema generation (decision 0176). */
+/** Per-column metadata surfaced by `SemanticModel.describe()` for UI controls, AI agents, and JSON Schema generation (decisions 0176, 0226). */
 export interface ModelColumnDescription {
   readonly name: string;
   readonly typeText?: string;
+  /** Parsed structured ClickHouse data type (matching `FieldInfo.dtype`, decision 0226). */
+  readonly dtype?: ChDtype;
   readonly nullable?: boolean;
   readonly roles?: readonly FieldRole[];
+  /** Structured measure role (`additive`, `ratio`, `snapshot`, `nonAdditive`) when declared on the column (decision 0226). */
+  readonly measureRole?: Measure;
   readonly domain?: Domain;
   readonly comment?: string;
   readonly identifierScheme?: string;
 }
 
-/** Discovery summary of a semantic model for UI controls and AI agents (decision 0176). */
+/** Discovery summary of a semantic model for UI controls and AI agents (decisions 0176, 0226). */
 export interface ModelDescription {
   readonly tables: readonly {
     readonly database: string;
     readonly table: string;
     readonly columns: readonly string[];
     readonly columnMeta?: readonly ModelColumnDescription[];
+    /** Table-level semantic roles (`eventTime`, `knownAt`, `recordedAt`, `entityKeys`, `measures`, etc.) when non-empty (decision 0226). */
+    readonly roles?: Roles;
     readonly isView?: boolean;
     readonly viewKind?: ViewKind;
     readonly rmvSourceView?: RmvSourceInfo;
     readonly measures: readonly {
       readonly name: string;
       readonly kind?: "base" | "derived";
+      readonly typeText?: string;
+      readonly dtype?: ChDtype;
+      readonly nullable?: boolean;
       readonly description?: string;
       readonly unit?: string;
       readonly role?: Measure;
     }[];
-    readonly dimensions: readonly { readonly name: string; readonly description?: string }[];
+    readonly dimensions: readonly {
+      readonly name: string;
+      readonly typeText?: string;
+      readonly dtype?: ChDtype;
+      readonly nullable?: boolean;
+      readonly description?: string;
+    }[];
     readonly relations: readonly {
       readonly name: string;
       readonly to: string;
@@ -8713,7 +8729,30 @@ export type SemanticSelectRecordSchema<
 export type SemanticRowOf<S extends Schema, DT extends Schema = {}, RCols extends Schema = {}> =
   RowOf<S & DT & RCols> & { readonly [dotted: `${string}.${string}`]: any };
 
-/** One table on a `SemanticModel`, carrying its underlying `Frame` and declarative verbs (decisions 0082, 0192). */
+/** Pre-projection filter, dual-clock cutoff, and post-projection sort/limit options for `SemanticTable.select()` (§4.3, decision 0226). */
+export interface SemanticSelectOptions<
+  S extends Schema = Schema,
+  DT extends Schema = {},
+  RCols extends Schema = {},
+> {
+  readonly where?:
+    | PredicateValue
+    | WhereExpr
+    | Readonly<Record<string, unknown>>
+    | ((r: SemanticRowOf<S, DT, RCols>) => PredicateValue | readonly PredicateValue[])
+    | readonly (
+        | PredicateValue
+        | WhereExpr
+        | Readonly<Record<string, unknown>>
+        | ((r: SemanticRowOf<S, DT, RCols>) => PredicateValue | readonly PredicateValue[])
+      )[];
+  /** Dual-clock system-recording cutoff forwarded to joined as-of relations (single cutoff or per-relation map). */
+  readonly recordedAt?: RecordedAtCutoff | Readonly<Record<string, RecordedAtCutoff>>;
+  readonly orderBy?: OrderSpec | ((r: RowOf<Schema>) => SortItem<Schema> | readonly SortItem<Schema>[]);
+  readonly limit?: number;
+}
+
+/** One table on a `SemanticModel`, carrying its underlying `Frame` and declarative verbs (decisions 0082, 0192, 0226). */
 export interface SemanticTable<
   S extends Schema = Schema,
   M extends string = string,
@@ -8729,12 +8768,29 @@ export interface SemanticTable<
   readonly measures: readonly M[];
   readonly dimensions: readonly D[];
   readonly relations: readonly Rel[];
-  /** Typed drill-through projection with automatic relation expansion (§4.3, §8.4, decision 0192). */
+  /** Typed drill-through projection with automatic relation expansion and optional pre/post clauses (§4.3, §8.4, decisions 0192, 0226). */
+  select<const K extends SemanticSelectKey<S, D, RCols, Rel>>(
+    names: readonly [K, ...K[]],
+    options?: SemanticSelectOptions<S, DT, RCols>,
+  ): Frame<{
+    readonly [P in K]: SemanticColType<S, DT, RCols, P>;
+  }>;
   select<const K extends SemanticSelectKey<S, D, RCols, Rel>>(...names: readonly [K, ...K[]]): Frame<{
     readonly [P in K]: SemanticColType<S, DT, RCols, P>;
   }>;
-  select<R extends SemanticSelectRecord<S, D, RCols, Rel>>(spec: R): Frame<SemanticSelectRecordSchema<S, DT, RCols, R>>;
-  select<R extends ExprRecord>(fn: (r: SemanticRowOf<S, DT, RCols>) => R): Frame<SchemaOf<R>>;
+  select<const K extends SemanticSelectKey<S, D, RCols, Rel>>(
+    ...args: readonly [K, ...K[], SemanticSelectOptions<S, DT, RCols>]
+  ): Frame<{
+    readonly [P in K]: SemanticColType<S, DT, RCols, P>;
+  }>;
+  select<R extends SemanticSelectRecord<S, D, RCols, Rel>>(
+    spec: R,
+    options?: SemanticSelectOptions<S, DT, RCols>,
+  ): Frame<SemanticSelectRecordSchema<S, DT, RCols, R>>;
+  select<R extends ExprRecord>(
+    fn: (r: SemanticRowOf<S, DT, RCols>) => R,
+    options?: SemanticSelectOptions<S, DT, RCols>,
+  ): Frame<SchemaOf<R>>;
   summarize<const Spec extends SummarizeSpec<S, M, D, MT>>(spec: Spec): Frame<SummarizedSchema<S, Spec, MT, DT, RCols>>;
   rollup<const Spec extends RollupSpec<S, D> | undefined = undefined>(spec?: Spec): Frame<RollupSchema<S, Spec, DT, RCols>>;
 }

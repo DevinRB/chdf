@@ -5209,3 +5209,334 @@ test("§4.3, §8.1, L12 [fixture]: (#661) inferDerivedRole recognizes divOrNull/
   const pinnedTot = salesSem.summarize({ where: { ccy: "USD" }, by: ["region"], measures: ["ccy_rev"], totals: true });
   assert.equal(pinnedTot.roles().roles.measures, undefined);
 });
+
+// ---- Issue #674 (decision 0226): clean safeValidateRequest, RoleDrop diagnostics, SemanticTable.select options, ModelDescription dtype/roles ----
+
+test("L8, L11 [fixture]: safeValidateRequest(), validateRequest(), and fromRequest() emit crisp messages without E-IR snapshot boilerplate or duplicated suggestions (#674, decision 0226)", () => {
+  const orders = tableRef("m674", "orders", {
+    id: t.UInt32,
+    region: t.String,
+    ts: t.DateTime("UTC"),
+    amount: t.Float64,
+  }).withRoles({
+    eventTime: "ts",
+    measures: [["amount", { kind: "additive" }]],
+  });
+  const m = createModel(
+    { m674: { orders } },
+    {
+      m674: {
+        orders: {
+          measures: {
+            rev: (r) => r.amount.sum(),
+            n: () => count(),
+          },
+        },
+      },
+    },
+  );
+
+  // 1. Unknown top-level field & malformed where/orderBy: no E-IR snapshot boilerplate, no "E-IR: " prefix, no duplicated suggestion.
+  const bad = safeValidateRequest(m, {
+    from: "m674.orders",
+    measures: ["rev"],
+    bogusField: 123,
+    orderBy: "not-an-array",
+  });
+  assert.equal(bad.ok, false);
+  assert.ok(bad.errors.length >= 2);
+  for (const issue of bad.errors) {
+    assert.doesNotMatch(issue.message, /^E-[A-Z-]+:/, `issue.message must not repeat code prefix: ${issue.message}`);
+    assert.doesNotMatch(issue.message, /Load a supported plan or catalog snapshot/, `issue.message must not include snapshot boilerplate: ${issue.message}`);
+    assert.doesNotMatch(issue.suggestion ?? "", /Load a supported plan or catalog snapshot/, `issue.suggestion must not include snapshot boilerplate: ${issue.suggestion}`);
+    if (issue.suggestion) {
+      assert.equal(issue.message.includes(issue.suggestion), false, `issue.message must not duplicate issue.suggestion: ${JSON.stringify(issue)}`);
+    }
+  }
+  const topErr = bad.errors.find((e) => e.path === "bogusField");
+  assert.equal(topErr?.code, "E-IR");
+  assert.match(topErr?.suggestion ?? "", /AnalyticalRequest|model\.describe/);
+
+  // validateRequest() & fromRequest() also replace snapshot boilerplate on E-IR.
+  let thrown: ChdfError | undefined;
+  try {
+    validateRequest(m, { from: "m674.orders", measures: ["rev"], bogusField: 1 });
+  } catch (e) {
+    thrown = e as ChdfError;
+  }
+  assert.equal(thrown?.code, "E-IR");
+  assert.doesNotMatch(thrown!.message, /Load a supported plan or catalog snapshot/);
+  assert.doesNotMatch(thrown!.suggestion ?? "", /Load a supported plan or catalog snapshot/);
+
+  // 2. Policy E-BUDGET rejections carry policy-specific suggestions (not sorting-key scan advice).
+  const policy: RequestPolicy = {
+    maxGroupBy: 1,
+    maxWhereClauses: 1,
+    requireTimeRange: true,
+    maxWindow: "7d",
+    maxLimit: 10,
+  };
+  const polRes = m.safeValidateRequest(
+    {
+      from: "m674.orders",
+      by: ["region", "id"],
+      measures: ["rev"],
+      where: [{ col: "region", op: "eq", value: "US" }, { col: "id", op: "gt", value: 0 }],
+      limit: 50,
+    },
+    policy,
+  );
+  assert.equal(polRes.ok, false);
+  const byErr = polRes.errors.find((e) => e.path === "by");
+  const whereErr = polRes.errors.find((e) => e.path === "where");
+  const trErr = polRes.errors.find((e) => e.path === "timeRange");
+  const limErr = polRes.errors.find((e) => e.path === "limit");
+  assert.equal(byErr?.code, "E-BUDGET");
+  assert.match(byErr?.suggestion ?? "", /maxGroupBy/);
+  assert.equal(whereErr?.code, "E-BUDGET");
+  assert.match(whereErr?.suggestion ?? "", /maxWhereClauses/);
+  assert.equal(trErr?.code, "E-BUDGET");
+  assert.match(trErr?.suggestion ?? "", /timeRange|last/);
+  assert.equal(limErr?.code, "E-BUDGET");
+  assert.match(limErr?.suggestion ?? "", /10/);
+  for (const issue of polRes.errors) {
+    assert.doesNotMatch(issue.suggestion ?? "", /leading sorting-key/);
+    if (issue.suggestion) assert.equal(issue.message.includes(issue.suggestion), false);
+  }
+
+  // 3. Upstream RoleDrop cause surfaced in rollup() and summarize() E-ROLE errors.
+  const droppedFrame = orders.drop("ts").select("id", "region", "amount").distinct();
+  let rollErr: ChdfError | undefined;
+  try {
+    rollup(droppedFrame);
+  } catch (e) {
+    rollErr = e as ChdfError;
+  }
+  assert.equal(rollErr?.code, "E-ROLE");
+  assert.match(rollErr!.message, /measure "amount" was dropped at verb \d+:/);
+
+  let sumTimeErr: ChdfError | undefined;
+  try {
+    summarize(orders.drop("ts"), { every: "1d", measures: { n: count() } });
+  } catch (e) {
+    sumTimeErr = e as ChdfError;
+  }
+  assert.equal(sumTimeErr?.code, "E-ROLE");
+  assert.match(sumTimeErr!.message, /eventTime "ts" was dropped at verb \d+:/);
+});
+
+test("L8, L10, L11, S3 [fixture]: SemanticTable.select() supports { where, recordedAt, orderBy, limit } across all 4 forms and model.describe() exposes dtype, measureRole, table roles, and measure/dimension types on ClickHouse (#674, decision 0226)", () => {
+  const dbName = "issue_674_live";
+  eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  eng.exec(`CREATE DATABASE ${dbName}`);
+  eng.exec(`CREATE TABLE ${dbName}.customers (
+    cust_id UInt32,
+    tier String,
+    region String
+  ) ENGINE = Memory`);
+  eng.exec(`INSERT INTO ${dbName}.customers VALUES (1, 'gold', 'US'), (2, 'silver', 'EU'), (3, 'gold', 'APAC')`);
+
+  eng.exec(`CREATE TABLE ${dbName}.fx_rates (
+    ccy String,
+    eff_at DateTime('UTC'),
+    rec_at DateTime('UTC'),
+    rate Float64
+  ) ENGINE = Memory`);
+  eng.exec(`INSERT INTO ${dbName}.fx_rates VALUES
+    ('USD', '2026-01-01 00:00:00', '2026-01-01 00:00:00', 1.0),
+    ('EUR', '2026-01-01 00:00:00', '2026-01-01 00:00:00', 1.1),
+    ('EUR', '2026-01-01 00:00:00', '2026-01-05 00:00:00', 1.25)`);
+
+  eng.exec(`CREATE TABLE ${dbName}.orders (
+    id UInt32,
+    cust_id UInt32,
+    ccy String,
+    ts DateTime('UTC'),
+    amount Float64,
+    qty UInt32,
+    unit_px Float64,
+    score Float64,
+    note Nullable(String)
+  ) ENGINE = Memory`);
+  eng.exec(`INSERT INTO ${dbName}.orders VALUES
+    (1, 1, 'USD', '2026-01-02 10:00:00', 300, 3, 100, 9.5, 'vip'),
+    (2, 2, 'EUR', '2026-01-02 11:00:00', 100, 2, 50,  4.0, NULL),
+    (3, 3, 'EUR', '2026-01-02 12:00:00', 200, 4, 50,  8.0, 'rush'),
+    (4, 1, 'USD', '2026-01-02 13:00:00', 50,  1, 50,  2.0, NULL)`);
+
+  try {
+    const custF = tableRef(dbName, "customers", { cust_id: t.UInt32, tier: t.String, region: t.String });
+    const fxF = tableRef(dbName, "fx_rates", { ccy: t.String, eff_at: t.DateTime("UTC"), rec_at: t.DateTime("UTC"), rate: t.Float64 })
+      .withRoles({ eventTime: "eff_at", recordedAt: { column: "rec_at" } });
+    const ordF = tableRef(dbName, "orders", {
+      id: t.UInt32,
+      cust_id: t.UInt32,
+      ccy: t.String,
+      ts: t.DateTime("UTC"),
+      amount: t.Float64,
+      qty: t.UInt32,
+      unit_px: t.Float64,
+      score: t.Float64,
+      note: t.Nullable(t.String),
+    }).withRoles({
+      entityKeys: ["id"],
+      eventTime: "ts",
+      measures: [
+        ["amount", { kind: "additive", unit: "usd" }],
+        ["qty", { kind: "additive" }],
+        ["unit_px", { kind: "ratio", numerator: "amount", denominator: "qty" }],
+        ["score", { kind: "nonAdditive", reason: "rank score" }],
+      ],
+    });
+
+    const m = createModel(
+      { [dbName]: { orders: ordF, customers: custF, fx_rates: fxF } },
+      {
+        [dbName]: {
+          customers: { unique: ["cust_id"] },
+          orders: {
+            unique: ["id"],
+            dimensions: {
+              tier_label: (r) => r["customer.tier"].fillNull("unknown"),
+              is_large: { expr: (r) => r.amount.ge(100), description: "Order >= 100" },
+            },
+            relations: {
+              customer: { to: "customers", on: { cust_id: "cust_id" }, expect: "m:1" },
+              fx: { kind: "asof", to: "fx_rates", on: { ccy: "ccy" }, time: ["ts", "eff_at"], tieBreak: ["rec_at"] },
+            },
+            measures: {
+              total_amount: (r) => r.amount.sum(),
+              total_qty: (r) => r.qty.sum(),
+              avg_px: { kind: "derived", expr: (ms) => ms.total_amount.divOrNull(ms.total_qty.cast(t.Float64)) },
+            },
+          },
+        },
+      },
+    );
+
+    const sOrders = m.db[dbName].orders;
+
+    // 1. Array form + { where (eqMap on dotted path), orderBy, limit }
+    const arrRows = eng.run(
+      sOrders.select(["id", "customer.tier", "amount"], {
+        where: { "customer.tier": "gold" },
+        orderBy: [{ by: "amount", dir: "desc" }],
+        limit: 2,
+      }),
+    );
+    assert.deepEqual(arrRows, [
+      { id: "1", "customer.tier": "gold", amount: "300" },
+      { id: "3", "customer.tier": "gold", amount: "200" },
+    ]);
+
+    // 2. Variadic form + { where (callback referencing dotted path + derived dim), orderBy, limit }
+    const varRows = eng.run(
+      sOrders.select("id", "tier_label", "amount", {
+        where: (r) => [r["customer.tier"].eq("gold"), r.is_large],
+        orderBy: "id",
+        limit: 10,
+      }),
+    );
+    assert.deepEqual(varRows, [
+      { id: "1", tier_label: "gold", amount: "300" },
+      { id: "3", tier_label: "gold", amount: "200" },
+    ]);
+
+    // 3. Record form + { where ([WhereExpr, where`...`]), orderBy, limit }
+    const recRows = eng.run(
+      sOrders.select(
+        { order_id: "id", reg: "customer.region", amt: "amount" },
+        {
+          where: [{ col: "customer.tier", op: "eq", value: "gold" }, where`amount > ${100}`],
+          orderBy: { by: "amt", dir: "asc" },
+          limit: 1,
+        },
+      ),
+    );
+    assert.deepEqual(recRows, [{ order_id: "3", reg: "APAC", amt: "200" }]);
+
+    // 4. Callback form + { where (equality map + Ex), orderBy callback, limit }
+    const cbRows = eng.run(
+      sOrders.select(
+        (r) => ({ id: r.id, note_txt: r.note.fillNull("none") }),
+        {
+          where: [{ ccy: ["USD", "EUR"] }, ordF.c.note.isNull()],
+          orderBy: (r) => ({ by: r.id!, dir: "desc" }),
+          limit: 5,
+        },
+      ),
+    );
+    assert.deepEqual(cbRows, [
+      { id: "4", note_txt: "none" },
+      { id: "2", note_txt: "none" },
+    ]);
+
+    // 5. Dual-clock `recordedAt` cutoff forwarded to joined asof relation in SemanticTable.select().
+    const earlyFx = eng.run(
+      sOrders.select(["id", "fx.rate"], {
+        where: { id: 3 },
+        recordedAt: "2026-01-03T00:00:00Z",
+      }),
+    );
+    assert.deepEqual(earlyFx, [{ id: "3", "fx.rate": "1.1" }]);
+    const lateFx = eng.run(
+      sOrders.select(["id", "fx.rate"], {
+        where: { id: 3 },
+        recordedAt: { fx: "2026-01-06T00:00:00Z" },
+      }),
+    );
+    assert.deepEqual(lateFx, [{ id: "3", "fx.rate": "1.25" }]);
+
+    // 6. Error handling: S3 null refusal in where equality map & unknown option keys.
+    assert.equal(codeOf(() => sOrders.select("id", { where: { note: null } })), "E-TYPE");
+    assert.equal(codeOf(() => sOrders.select(["id"], { bogus: 1 } as any)), "E-TYPE");
+    assert.equal(codeOf(() => sOrders.select("id", { limit: -1 })), "E-TYPE");
+
+    // 7. Enriched ModelDescription: columnMeta[].dtype, columnMeta[].measureRole, table.roles, measure/dim types.
+    const desc = m.describe();
+    assert.ok(Object.isFrozen(desc));
+    const ordDesc = desc.tables.find((tb) => tb.table === "orders")!;
+    assert.equal(ordDesc.roles?.eventTime, "ts");
+    assert.deepEqual(ordDesc.roles?.entityKeys, ["id"]);
+    assert.ok(Object.isFrozen(ordDesc.roles));
+
+    const tsMeta = ordDesc.columnMeta!.find((c) => c.name === "ts")!;
+    assert.deepEqual(tsMeta.dtype, { kind: "datetime", timezone: "UTC" });
+    assert.ok(Object.isFrozen(tsMeta.dtype));
+    assert.equal(tsMeta.measureRole, undefined);
+
+    const amtMeta = ordDesc.columnMeta!.find((c) => c.name === "amount")!;
+    assert.deepEqual(amtMeta.dtype, { kind: "float", bits: 64 });
+    assert.deepEqual(amtMeta.measureRole, { kind: "additive", unit: "usd" });
+
+    const pxMeta = ordDesc.columnMeta!.find((c) => c.name === "unit_px")!;
+    assert.deepEqual(pxMeta.measureRole, { kind: "ratio", numerator: "amount", denominator: "qty" });
+
+    const scoreMeta = ordDesc.columnMeta!.find((c) => c.name === "score")!;
+    assert.deepEqual(scoreMeta.measureRole, { kind: "nonAdditive", reason: "rank score" });
+
+    const noteMeta = ordDesc.columnMeta!.find((c) => c.name === "note")!;
+    assert.deepEqual(noteMeta.dtype, { kind: "nullable", inner: { kind: "string" } });
+
+    const avgPxMeas = ordDesc.measures.find((ms) => ms.name === "avg_px")!;
+    assert.equal(avgPxMeas.typeText, "Nullable(Float64)");
+    assert.equal(avgPxMeas.nullable, true);
+    assert.deepEqual(avgPxMeas.dtype, { kind: "nullable", inner: { kind: "float", bits: 64 } });
+
+    const tierDim = ordDesc.dimensions.find((dm) => dm.name === "tier_label")!;
+    assert.equal(tierDim.typeText, "String");
+    assert.equal(tierDim.nullable, false);
+    assert.deepEqual(tierDim.dtype, { kind: "string" });
+
+    // 8. JSON-cloned ModelDescription (no WeakMap hints) still drives toJsonSchema() accurately using roles & measureRole!
+    const clonedDesc = JSON.parse(JSON.stringify(desc));
+    const clonedSchema = toJsonSchema({ ...m, describe: () => clonedDesc } as any, { table: `${dbName}.orders` });
+    const rollupProp = JSON.stringify((clonedSchema.parameters as any).properties.rollup);
+    assert.ok(rollupProp.includes('"amount"'));
+    assert.ok(rollupProp.includes('"qty"'));
+    assert.ok(rollupProp.includes('"unit_px"'));
+    assert.equal(rollupProp.includes('"score"'), false, `nonAdditive score should be excluded from cloned toJsonSchema rollup: ${rollupProp}`);
+  } finally {
+    eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});

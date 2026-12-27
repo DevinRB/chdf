@@ -1206,3 +1206,56 @@ test("S10, S20, L7 [fixture]: asofJoin() defaults tieBreak to unique from algebr
   assert.deepEqual(localAsof.ledger().entries, []);
   assert.deepEqual(localAsof.advise().filter((a) => a.code === "A-NONUNIQUE-ORDER"), []);
 });
+
+test("S1, L7, L12 [fixture]: lossless temporal cast() preserves uniqueness evidence and E-ORDER surfaces upstream RoleDrop causes across Frame and LocalFrame (#674, decision 0226)", () => {
+  const { trades } = tables({ entityKeys: ["sym"], eventTime: "ts", uniqueOrder: true });
+
+  // 1. Lossless temporal cast preserves uniqueOrder & uniqueness evidence for total-order operations.
+  const widened = trades.cast({ ts: t.DateTime64(6, "UTC") });
+  assert.equal(compiled(widened.groupBy("sym").agg((r: any) => ({ f: r.px.first() }))), "SQL");
+  const reloadedWidened = (catalog(snapshot({ inferred: {}, annotated: { entityKeys: ["sym"], eventTime: "ts", uniqueOrder: true } }, NONE)) as any).frame(
+    read(widened.groupBy("sym").agg((r: any) => ({ f: r.px.first() }))),
+  );
+  assert.equal(compiled(reloadedWidened), "SQL");
+
+  // 2. Lossy temporal cast drops eventTime/uniqueOrder -> downstream order-dependent agg fails with E-ORDER naming the RoleDrop!
+  const lossyCast = trades.cast({ ts: t.Date32 });
+  const lossyErr = refusal(() => lossyCast.groupBy("sym").agg((r: any) => ({ f: r.px.first({ orderBy: "ts" }) })).sql())!;
+  assert.equal(lossyErr.code, "E-ORDER");
+  assert.match(lossyErr.message, /was dropped at verb \d+:/);
+  assert.match(lossyErr.message, /uniqueOrder|eventTime/);
+
+  // 3. Dropping tieBreakSeq via drop("seq") or duplicating join surfaces the upstream RoleDrop in E-ORDER.
+  const { trades: seqTrades, quotes } = tables(SEQUENCED);
+  const droppedSeq = seqTrades.drop("seq");
+  const seqErr = refusal(() => droppedSeq.groupBy("sym").agg((r: any) => ({ f: r.px.first({ orderBy: "ts" }) })).sql())!;
+  assert.equal(seqErr.code, "E-ORDER");
+  assert.match(seqErr.message, /tieBreakSeq "seq" was dropped at verb \d+:/);
+
+  const dupJoined = seqTrades.join(quotes, { on: "sym", suffix: "_q" });
+  const dupErr = refusal(() => dupJoined.groupBy("sym").agg((r: any) => ({ f: r.px.first({ orderBy: ["ts", "seq"] }) })).sql())!;
+  assert.equal(dupErr.code, "E-ORDER");
+  assert.match(dupErr.message, /tieBreakSeq "seq" was dropped at verb \d+:/);
+
+  // 4. Never-declared frame fails with E-ORDER without a spurious "was dropped" note.
+  const { trades: plainTrades } = tables({});
+  const plainErr = refusal(() => plainTrades.groupBy("sym").agg((r: any) => ({ f: r.px.first({ orderBy: "ts" }) })).sql())!;
+  assert.equal(plainErr.code, "E-ORDER");
+  assert.doesNotMatch(plainErr.message, /was dropped at verb/);
+
+  // 5. LocalFrame parity for lossless temporal cast uniqueness and E-ORDER RoleDrop cause.
+  const localT = toLocal(
+    fromRows(
+      [
+        { sym: "AAPL", ts: new Date("2026-01-01T00:00:00Z"), seq: 1n, px: 100 },
+        { sym: "AAPL", ts: new Date("2026-01-01T00:01:00Z"), seq: 2n, px: 105 },
+      ],
+      { columns: { sym: t.String, ts: t.DateTime("UTC"), seq: t.UInt64, px: t.Float64 } },
+    ),
+  ).withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq" });
+
+  assert.doesNotThrow(() => localT.cast({ ts: t.DateTime64(3, "UTC") }).groupBy("sym").agg((r) => ({ f: r.px.first() })).collect());
+  const localErr = refusal(() => localT.drop("seq").groupBy("sym").agg((r) => ({ f: r.px.first({ orderBy: "ts" }) })).collect())!;
+  assert.equal(localErr.code, "E-ORDER");
+  assert.match(localErr.message, /tieBreakSeq "seq" was dropped at verb \d+:/);
+});

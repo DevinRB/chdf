@@ -364,7 +364,7 @@ export function preserveOmittedOn(from: object, to: object): void {
  * holds no reduction, so the walk stops at each one; it does not enter a lambda, which holds row expressions. A node is made again
  * only where something below it changed. A loop over an explicit stack (L13).
  */
-export function withOrder(root: Node, keys: readonly SortKey[], defaultBy: readonly Node[] = [], eventTime?: Node, resolveRoles = true): Node {
+export function withOrder(root: Node, keys: readonly SortKey[], defaultBy: readonly Node[] = [], eventTime?: Node, resolveRoles = true, eventTimeDrop?: string): Node {
   interface Frame {
     readonly value: object;
     readonly names: readonly string[] | null;
@@ -388,7 +388,7 @@ export function withOrder(root: Node, keys: readonly SortKey[], defaultBy: reado
       if (aggNode.kernel === "windowFunnel" && OMITTED_ON.has(aggNode)) {
         if (!resolveRoles) return set(value);
         if (eventTime === undefined) {
-          fail("E-ROLE", "windowFunnel() requires a timestamp expression, but no { on } option was passed and the frame has no eventTime role.", {
+          fail("E-ROLE", `windowFunnel() requires a timestamp expression, but no { on } option was passed and the frame has no eventTime role${eventTimeDrop ? ` (${eventTimeDrop})` : ""}.`, {
             suggestion: "Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).",
           });
         }
@@ -410,7 +410,7 @@ export function withOrder(root: Node, keys: readonly SortKey[], defaultBy: reado
           nextFrame = freeze({ ...scope.frame, orderBy: keys });
         } else if (scope.frame.kind === "time" && OMITTED_ON.has(scope.frame)) {
           if (eventTime === undefined) {
-            fail("E-ROLE", "Time-based roll() requires a time column, but no { on } option was passed and the frame has no eventTime role.", {
+            fail("E-ROLE", `Time-based roll() requires a time column, but no { on } option was passed and the frame has no eventTime role${eventTimeDrop ? ` (${eventTimeDrop})` : ""}.`, {
               suggestion: "Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).",
             });
           }

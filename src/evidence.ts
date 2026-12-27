@@ -21,7 +21,7 @@ import { ChdfError, fail } from "./errors.ts";
 import type { Node } from "./expr.ts";
 import type { Named, PlanNode, SortKey } from "./plan.ts";
 import { walkExpr } from "./rewrite.ts";
-import type { Facts } from "./roles.ts";
+import { makeAllowTemporalCast, roleDropNote, temporalColOf, type AllowTemporalCast, type Facts } from "./roles.ts";
 import type { Col } from "./sql.ts";
 import { atMost, given } from "./takes.ts";
 import type { RType } from "./types.ts";
@@ -271,16 +271,23 @@ const through = (unique: readonly Unique[], to: (column: string) => string | und
     return keys.every((key) => key !== undefined) ? [{ keys: keys as string[], verdict: one.verdict }] : [];
   });
 
-function projected(node: Extract<PlanNode, { kind: "project" }>, unique: readonly Unique[]): Unique[] {
+function injectiveColOf(node: Node | undefined, allowCast?: AllowTemporalCast): string | undefined {
+  if (!node) return undefined;
+  if (node.kind === "col") return node.name;
+  if (node.kind === "cast" && allowCast) return temporalColOf(node, allowCast);
+  return undefined;
+}
+
+function projected(node: Extract<PlanNode, { kind: "project" }>, unique: readonly Unique[], allowCast?: AllowTemporalCast): Unique[] {
   if (node.mode === "assign") {
-    // A column given a value that is not itself no longer holds what it held.
-    const changed = new Set(node.exprs.filter(([name, value]) => columnOf(value) !== name).map(([name]) => name));
+    // A column given a value that is not itself (or a lossless temporal cast of itself) no longer holds what it held.
+    const changed = new Set(node.exprs.filter(([name, value]) => injectiveColOf(value, allowCast) !== name).map(([name]) => name));
     return through(unique, (column) => (changed.has(column) ? undefined : column));
   }
-  // In `select` a column remains where an output is that column: under its own name where one has it, and else the first.
+  // In `select` a column remains where an output is that column (or a lossless temporal cast of it): under its own name where one has it, and else the first.
   const to = new Map<string, string>();
   for (const [name, value] of node.exprs) {
-    const column = columnOf(value);
+    const column = injectiveColOf(value, allowCast);
     if (column !== undefined && (!to.has(column) || name === column)) to.set(column, name);
   }
   return through(unique, (column) => to.get(column));
@@ -414,6 +421,7 @@ function unique(
   facts: readonly Facts[],
   taken?: (name: string) => boolean,
   onLeftRole?: (found: Unique & { source?: RoleSource; what?: string }) => void,
+  allowCast?: AllowTemporalCast,
 ): readonly Unique[] {
   const from = inputs[0]?.unique ?? [];
   const oneRow = Boolean(inputs[0] && facts[0] && atMostOneRow(inputs[0], facts[0]));
@@ -425,7 +433,7 @@ function unique(
     case "filter": case "sort": case "annotate": case "expect": return keepOne(from);
     case "limit": return keepOne(node.n <= 1 ? [...from, { keys: [], verdict: "proved" }] : from);
     case "limitBy": return keepOne(node.n <= 1 ? [...from, { keys: [...node.by], verdict: "proved" }] : from);
-    case "project": return keepOne(projected(node, from));
+    case "project": return keepOne(projected(node, from, allowCast));
     case "drop": {
       const gone = new Set(node.names);
       return keepOne(through(from, (column) => (gone.has(column) ? undefined : column)));
@@ -1212,7 +1220,10 @@ export function prove(
   verb: number,
   causal?: (law: Extract<Law, { kind: "causal" }>) => CausalCertificate,
   taken?: (name: string) => boolean,
+  inputCols?: readonly Col[],
 ): Proof {
+  const srcCols = inputCols ?? ("source" in node ? nodeCols.get(node.source) : undefined);
+  const allowCast = makeAllowTemporalCast(srcCols);
   if (cols.length) nodeCols.set(node, cols);
   const from = inputs[0] ?? NO_PROOF;
   const own = facts[0];
@@ -1249,7 +1260,8 @@ export function prove(
             continue;
           }
         }
-        refused ??= new ChdfError("E-ORDER", `${capital(site.what)} requires an explicit row order, but no orderBy was given and the frame has no eventTime role (S1).`, { verb, suggestion: "Pass orderBy, or declare eventTime and tieBreakSeq roles." });
+        const dropNote = roleDropNote(own, ["eventTime"]);
+        refused ??= new ChdfError("E-ORDER", `${capital(site.what)} requires an explicit row order, but no orderBy was given and the frame has no eventTime role (S1${dropNote ? `; ${dropNote}` : ""}).`, { verb, suggestion: "Pass orderBy, or declare eventTime and tieBreakSeq roles." });
         continue;
       }
       if (site.partial) continue;
@@ -1272,7 +1284,10 @@ export function prove(
         const within = site.partition.length ? `partition ${listed(site.partition)} and ${ordered}` : ordered;
         // The key set it comes nearest to, and what it lacks of it: that is what would make it total.
         const near = evidence.map((one) => one.keys.filter((key) => !columns.has(key))).sort((a, b) => a.length - b.length)[0];
-        refused ??= new ChdfError("E-ORDER", `${capital(site.what)} requires a total row order, but ${within} do${site.partition.length ? "" : "es"} not cover any unique key set, so ties are non-deterministic (S1).`, {
+        const dropNote =
+          roleDropNote(own, ["tieBreakSeq", "uniqueOrder", "uniqueKeys"]) ??
+          roleDropNote(own, ["eventTime", "entityKeys"]);
+        refused ??= new ChdfError("E-ORDER", `${capital(site.what)} requires a total row order, but ${within} do${site.partition.length ? "" : "es"} not cover any unique key set, so ties are non-deterministic (S1${dropNote ? `; ${dropNote}` : ""}).`, {
           verb,
           suggestion: near
             ? `Add ${listed(near)} to the partition or orderBy to cover a unique key set.`
@@ -1298,9 +1313,17 @@ export function prove(
 
   const domainProofs = nextDomainProofs(node, inputs, cols, taken);
   let leftRoleUsed: (Unique & { source?: RoleSource; what?: string }) | undefined;
-  let set = unique(node, inputs, cols, facts, taken, (found) => {
-    leftRoleUsed ??= found;
-  });
+  let set = unique(
+    node,
+    inputs,
+    cols,
+    facts,
+    taken,
+    (found) => {
+      leftRoleUsed ??= found;
+    },
+    allowCast,
+  );
   let before: Proof | undefined;
   switch (node.kind) {
     case "expect": {
@@ -1403,12 +1426,12 @@ export function prove(
         const to = new Map(node.pairs);
         orderCols = Object.freeze(from.orderCols.map((c) => to.get(c) ?? c));
       } else if (node.mode === "assign") {
-        const changed = new Set(node.exprs.filter(([name, value]) => columnOf(value) !== name).map(([name]) => name));
+        const changed = new Set(node.exprs.filter(([name, value]) => injectiveColOf(value, allowCast) !== name).map(([name]) => name));
         orderCols = from.orderCols.every((c) => !changed.has(c)) ? from.orderCols : undefined;
       } else {
         const to = new Map<string, string>();
         for (const [name, value] of node.exprs) {
-          const col = columnOf(value);
+          const col = injectiveColOf(value, allowCast);
           if (col !== undefined && (!to.has(col) || name === col)) to.set(col, name);
         }
         const mapped = from.orderCols.map((c) => to.get(c));

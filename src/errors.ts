@@ -25,6 +25,8 @@ export interface ErrorExtra {
 }
 
 export const CHDF_ERROR_BRAND = Symbol.for("chdf.error");
+const CHDF_ERROR_DETAIL = Symbol.for("chdf.error.detail");
+const CHDF_ERROR_EXPLICIT_SUGGESTION = Symbol.for("chdf.error.explicitSuggestion");
 
 export function isChdfError(value: unknown): value is ChdfError {
   return (
@@ -32,6 +34,24 @@ export function isChdfError(value: unknown): value is ChdfError {
     typeof value === "object" &&
     (value as Record<symbol, unknown>)[CHDF_ERROR_BRAND] === true
   );
+}
+
+/** Return the core diagnostic message passed to `ChdfError` without the `${code}: ` prefix or trailing suggestion. */
+export function errorDetail(err: ChdfError): string {
+  const detail = (err as unknown as Record<symbol, unknown>)[CHDF_ERROR_DETAIL];
+  if (typeof detail === "string") return detail;
+  let msg = err.message;
+  const prefix = `${err.code}: `;
+  if (msg.startsWith(prefix)) msg = msg.slice(prefix.length);
+  if (err.suggestion && msg.endsWith(` ${err.suggestion}`)) msg = msg.slice(0, -(err.suggestion.length + 1));
+  return msg;
+}
+
+/** True when `err` carried an explicit site-specific suggestion rather than the generic `fixFor(code)` fallback. */
+export function hasExplicitSuggestion(err: ChdfError): boolean {
+  const flag = (err as unknown as Record<symbol, unknown>)[CHDF_ERROR_EXPLICIT_SUGGESTION];
+  if (typeof flag === "boolean") return flag;
+  return err.suggestion !== fixFor(err.code);
 }
 
 export class ChdfError extends Error {
@@ -59,6 +79,8 @@ export class ChdfError extends Error {
     this.name = "ChdfError";
     this.code = code;
     this.suggestion = suggestion;
+    Object.defineProperty(this, CHDF_ERROR_DETAIL, { value: message });
+    Object.defineProperty(this, CHDF_ERROR_EXPLICIT_SUGGESTION, { value: extra.suggestion !== undefined });
     if (extra.expression !== undefined) this.expression = extra.expression;
     if (extra.verb !== undefined) this.verb = extra.verb;
     if (extra.path !== undefined) this.path = extra.path;

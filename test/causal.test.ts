@@ -1523,3 +1523,87 @@ test("§8.2, L11, L12 [fixture]: (#661) withTotals() and union() preserve wholeS
   assert.equal(rowUnion.checkCausal().ok, true);
   assert.equal(rowUnion.assign((r) => ({ tot: r.qty.sum().over({ by: "sym" }) })).checkCausal().ok, false);
 });
+
+test("§8.1, §8.2, L11, L12 [fixture]: lossless temporal cast() preserves clock roles and checkCausal() certificates across Frame, loadPlan, and LocalFrame while lossy cast drops them (#674, decision 0226)", () => {
+  const snap = snapshotOf([
+    {
+      ...table("m674", "orders", [
+        ["sym", "String"],
+        ["ts", "DateTime('UTC')"],
+        ["ka", "DateTime('UTC')"],
+        ["rec", "Date"],
+        ["seq", "UInt64"],
+        ["px", "Float64"],
+      ]),
+      roles: {
+        inferred: {},
+        annotated: {
+          entityKeys: ["sym"],
+          eventTime: "ts",
+          tieBreakSeq: "seq",
+          knownAt: { column: "ka" },
+          recordedAt: { column: "rec" },
+        },
+      },
+    },
+    {
+      ...table("m674", "quotes", [
+        ["sym", "String"],
+        ["ts", "DateTime64(3, 'UTC')"],
+        ["ka", "DateTime64(3, 'UTC')"],
+        ["seq", "UInt64"],
+        ["bid", "Float64"],
+      ]),
+      roles: {
+        inferred: {},
+        annotated: {
+          entityKeys: ["sym"],
+          eventTime: "ts",
+          tieBreakSeq: "seq",
+          knownAt: { column: "ka" },
+        },
+      },
+    },
+  ]);
+  const cat = catalog(snap) as any;
+  const orders = cat.db.m674.orders as any;
+  const quotes = cat.db.m674.quotes as any;
+
+  // Lossless casts keep eventTime, knownAt, recordedAt, and tieBreakSeq intact for causal asofJoin & latestBy.
+  const castedOrders = orders.cast({ ts: t.DateTime64(3, "UTC"), ka: t.DateTime64(3, "UTC"), rec: t.Date32 });
+  const causalJoined = castedOrders.asofJoin(quotes, { on: "sym", time: ["ka", "ka"], tieBreak: ["seq"], suffix: "_q" });
+  assert.equal(causalJoined.roles().roles.eventTime, "ts");
+  assert.deepEqual(causalJoined.roles().roles.knownAt, { column: "ka" });
+  assert.deepEqual(causalJoined.roles().roles.recordedAt, { column: "rec" });
+  assert.equal(causalJoined.checkCausal({ vintagePolicy: "allowBackfill" }).ok, true);
+
+  // Reloaded IR plan matches builder causality certificate identically (L12).
+  const reloaded = cat.frame(loadPlan(JSON.stringify(causalJoined.toIR()), { mode: "safe" }));
+  assert.equal(reloaded.checkCausal({ vintagePolicy: "allowBackfill" }).ok, true);
+  assert.deepEqual(reloaded.roles(), causalJoined.roles());
+
+  // Bounded latestBy after lossless widening cast passes checkCausal() on both Frame and LocalFrame.
+  const boundedLatest = castedOrders
+    .filter((r: any) => [r.ka.le("2026-01-01T12:00:00Z"), r.rec.le("2026-01-01")])
+    .latestBy();
+  assert.equal(boundedLatest.checkCausal().ok, true);
+
+  const localOrders = toLocal(
+    [{ sym: "AAPL", ts: "2026-01-01T00:00:00Z", ka: "2026-01-01T00:01:00Z", seq: 1n, px: 100 }],
+    { sym: t.String, ts: t.DateTime("UTC"), ka: t.DateTime("UTC"), seq: t.UInt64, px: t.Float64 },
+  )
+    .withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq", knownAt: { column: "ka" } })
+    .cast({ ts: t.DateTime64(3, "UTC"), ka: t.DateTime64(6, "UTC") })
+    .filter((r) => r.ka.le("2026-01-01T12:00:00Z"))
+    .latestBy();
+  assert.equal(localOrders.roles().roles.eventTime, "ts");
+  assert.deepEqual(localOrders.roles().roles.knownAt, { column: "ka" });
+  assert.equal(localOrders.checkCausal().ok, true);
+
+  // Lossy precision-narrowing cast drops eventTime and knownAt while remaining DateTime64-comparable, causing checkCausal() to fail.
+  const lossyLeft = castedOrders.cast({ ts: t.DateTime64(0, "UTC"), ka: t.DateTime64(0, "UTC") });
+  assert.equal(lossyLeft.roles().roles.eventTime, undefined);
+  assert.equal(lossyLeft.roles().roles.knownAt, undefined);
+  const lossyJoined = lossyLeft.asofJoin(quotes, { on: "sym", time: ["ts", "ka"], tieBreak: ["seq"], suffix: "_q" });
+  assert.equal(lossyJoined.checkCausal({ vintagePolicy: "allowBackfill" }).ok, false);
+});
