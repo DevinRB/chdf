@@ -1530,7 +1530,7 @@ function staticType(
       // The server has no Nullable inside a type's own Nullable, so what is under one is a type.
       case "nullable": return of(d.inner);
       case "array": return name(`TArray<${of(d.item)}, ${isNullable(d.item)}>`);
-      case "map": return name(`TMap<${of(d.key)}, ${of(d.value)}>`);
+      case "map": return name(isNullable(d.value) ? `TMap<${of(d.key)}, ${of(d.value)}, true>` : `TMap<${of(d.key)}, ${of(d.value)}>`);
       case "json": return name("TJson");
       case "tuple": {
         if (d.elements.length === 0) return name("TOpaque");

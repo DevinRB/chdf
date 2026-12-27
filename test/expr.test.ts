@@ -2902,8 +2902,8 @@ test("L8, L11, L13, L15, S23, S25 [fixture]: constant Tuple, named Tuple, Map, a
   expectErr(() => lit([[1, null]] as never, t.Array(t.Array(t.Int64))), "E-TYPE", "null in nested non-nullable array");
   expectErr(() => lit([1, 2] as never, t.Array(t.Array(t.Int64))), "E-TYPE", "scalar in nested array");
   expectErr(() => lit([{}] as never, t.Array(t.JSON)), "E-TYPE", "JSON array");
-  expectErr(() => lit(null, t.Tuple(t.Int64, t.String)), "E-TYPE", "null tuple");
-  expectErr(() => lit(null, t.Map(t.String, t.Int64)), "E-TYPE", "null map");
+  expectErr(() => lit(null as never, t.Tuple(t.Int64, t.String)), "E-TYPE", "null tuple");
+  expectErr(() => lit(null as never, t.Map(t.String, t.Int64)), "E-TYPE", "null map");
 
   // L11/L13: loadPlan rejects malformed and over-deep nested composite literal IR with E-IR
   const makeLitPlan = (type: string, value: unknown) => ({

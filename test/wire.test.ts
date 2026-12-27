@@ -1303,6 +1303,15 @@ test("L8/wire [fixture]: findExceptionBlock decodes UTF-8 non-ASCII mid-stream C
   assert.equal(findExceptionBlock(badLenBlock, null), null);
 });
 
-
-
-
+test("L8/wire [fixture]: #659 wireParams() and paramText() encode nested 2D/3D numeric, nullable, and quoted-string array parameters without double-quoting", () => {
+  const wp = wireParams({
+    params: [
+      { name: "m2", type: "Array(Array(Int32))", value: [["1", "2"], ["3"]] },
+      { name: "m3", type: "Array(Array(Array(Nullable(Int32))))", value: [[["1", null]], []] },
+      { name: "sm", type: "Array(Array(String))", value: [["a'b", "c\\d"], []] },
+    ],
+  });
+  assert.equal(paramText(wp["m2"]), "[[1,2],[3]]");
+  assert.equal(paramText(wp["m3"]), "[[[1,NULL]],[]]");
+  assert.equal(paramText(wp["sm"]), "[['a\\'b','c\\\\d'],[]]");
+});

@@ -21,6 +21,7 @@ import type {
   FixedDurationInput,
   LegacyEndpointSpec,
   LegacySealManifest,
+  LiteralValue,
   ManifestSignature,
   ParamInfo,
   ResultColumn,
@@ -1127,7 +1128,7 @@ function unwrapScalarDtype(dtype: ChDtype): { readonly inner: ChDtype; readonly 
   return { inner: d, nullable };
 }
 
-function canonicalScalar(value: unknown, dtype: ChDtype, typeStr: string, what: string): string | null {
+function canonicalScalar(value: unknown, dtype: ChDtype, typeStr: string, what: string): LiteralValue {
   const { inner: d, nullable } = unwrapScalarDtype(dtype);
   if (value === null) {
     if (!nullable) fail("E-TYPE", `${what} (${typeStr}) is not Nullable.`);
@@ -1135,6 +1136,11 @@ function canonicalScalar(value: unknown, dtype: ChDtype, typeStr: string, what: 
   }
 
   switch (d.kind) {
+    case "array": {
+      if (!Array.isArray(value)) fail("E-TYPE", `${what} (${typeStr}) expects an array.`);
+      const innerText = /^Array\((.*)\)$/.exec(typeStr)?.[1] ?? typeStr;
+      return Object.freeze(value.map((el) => canonicalScalar(el, d.item, innerText, what)));
+    }
     case "enum": {
       if (typeof value !== "string") fail("E-TYPE", `${what} expects an Enum label string, not ${typeof value}.`);
       if (!d.members.some(([label]) => label === value)) {

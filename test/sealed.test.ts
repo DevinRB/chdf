@@ -6450,6 +6450,27 @@ test("§12.2 [fixture]: (decision 0225, #673) SealedClient.scalar({ strict: true
   assert.equal(await client.scalar("q", {}, { strict: true }), 7);
 });
 
+test("L8, L10, S8 [fixture]: #659 sealedTypesOf() preserves TMap value nullability and nested Array parameter types, and bindSealedParams() validates 2D/nullable arrays", () => {
+  const tbl = tableRef("mkt", "nested_659", {
+    id: t.Int32,
+    m: t.Map(t.String, t.Nullable(t.Int32)),
+    mat: t.Array(t.Array(t.Int32)),
+  });
+  const q = tbl
+    .filter((r) => r.mat.eq(param("mat", t.Array(t.Array(t.Int32)))))
+    .select((r) => ({ id: r.id, m: r.m, vals: r.m.map.values() }));
+  const sealed = seal({ q }, { target: "endpoints" });
+  const dts = sealedTypesOf(sealed.manifest, "Nested659", "@chdf/chdf");
+  assert.match(dts, /readonly m: ColType<TMap<TStr, TInt<32, true>, true>, false>/);
+  assert.match(dts, /readonly vals: ColType<TArray<TInt<32, true>, true>, false>/);
+  assert.match(dts, /readonly mat: readonly \(readonly \(number \| bigint\)\[\]\)\[\]/);
+
+  const entry = sealed.manifest.queries[0]!;
+  const call = bindSealedParams(entry, { mat: [[1, 2], [3]] });
+  assert.deepEqual(call.params, [{ name: "mat", type: "Array(Array(Int32))", value: [["1", "2"], ["3"]] }]);
+  assert.throws(() => bindSealedParams(entry, { mat: [1, 2] as never }), { code: "E-TYPE" });
+});
+
 
 
 

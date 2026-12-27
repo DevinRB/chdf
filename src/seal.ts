@@ -984,7 +984,7 @@ function sealedColTypeTs(rawType: string, used: Set<string>): string {
       case "nullable":
         return of(d.inner);
       case "array": return add(`TArray<${of(d.item)}, ${isNull(d.item)}>`);
-      case "map": return add(`TMap<${of(d.key)}, ${of(d.value)}>`);
+      case "map": return add(isNull(d.value) ? `TMap<${of(d.key)}, ${of(d.value)}, true>` : `TMap<${of(d.key)}, ${of(d.value)}>`);
       case "json": return add("TJson");
       case "tuple": {
         if (d.elements.length === 0) return add("TOpaque");

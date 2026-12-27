@@ -8547,3 +8547,96 @@ test("S10, L10 [fixture]: (decision 0225, #673) LocalFrame latestBy() prefers no
   }
 });
 
+test("S8, L9, L10 [fixture]: #659 toLocal() preserves H-18 map.values() Nullable values, H-19 Nullable(Tuple) Array/Map defaults, and M-10 jsonPath(Tuple/Map) on JSON and Nullable(JSON)", () => {
+  // H-18: map.values() on Map(String, Nullable(Int32)) preserves Array(Nullable(Int32)) and null values
+  const mapRows = toLocal(
+    [
+      { id: 1, m: new Map<string, number | null>([["a", 10], ["b", null]]) },
+      { id: 2, m: new Map<string, number | null>() },
+    ],
+    { id: t.UInt8, m: t.Map(t.String, t.Nullable(t.Int32)) },
+  );
+  const mapOut = mapRows.select((r) => ({ id: r.id, vals: r.m.map.values() })).sortBy("id").collect();
+  assert.equal(mapOut.columns.find((c) => c.name === "vals")?.typeText, "Array(Nullable(Int32))");
+  assert.deepEqual(mapOut.col("vals").toArray(), [[10, null], []]);
+  assert.deepEqual(mapOut.toSerializableRows(), [
+    { id: 1, vals: [10, null] },
+    { id: 2, vals: [] },
+  ]);
+
+  // H-19: tupleAt() / tupleField() on Nullable(Tuple(Array, Map, Scalar)) return [] / {} for composites and null for scalars
+  const tupRows = toLocal(
+    [
+      {
+        grp: "hit",
+        keep: true,
+        pos: [[1, 2], new Map([["k", 7]]), 42] as readonly [readonly number[], ReadonlyMap<string, number>, number],
+        named: { tags: ["x", "y"], meta: new Map<string, number | null>([["a", 1], ["b", null]]), score: 99 },
+      },
+      {
+        grp: "miss",
+        keep: false,
+        pos: [[9], new Map([["z", 8]]), 11] as readonly [readonly number[], ReadonlyMap<string, number>, number],
+        named: { tags: ["q"], meta: new Map<string, number | null>([["c", 3]]), score: 12 },
+      },
+    ],
+    {
+      grp: t.String,
+      keep: t.Bool,
+      pos: t.Tuple(t.Array(t.Int32), t.Map(t.String, t.Int32), t.Int32),
+      named: t.Tuple({ tags: t.Array(t.String), meta: t.Map(t.String, t.Nullable(t.Int32)), score: t.Int32 }),
+    },
+  );
+  const tupOut = tupRows
+    .groupBy("grp")
+    .agg((r) => ({ p: r.pos.any().where(r.keep), n: r.named.any().where(r.keep) }))
+    .select((r) => ({
+      grp: r.grp,
+      a: r.p.tupleAt(1),
+      m: r.p.tupleAt(2),
+      s: r.p.tupleAt(3),
+      tags: r.n.tupleField("tags"),
+      meta: r.n.tupleField("meta"),
+      score: r.n.tupleField("score"),
+    }))
+    .sortBy("grp")
+    .collect();
+  const colTypeMap = Object.fromEntries(tupOut.columns.map((c) => [c.name, c.typeText]));
+  assert.equal(colTypeMap["a"], "Array(Int32)");
+  assert.equal(colTypeMap["m"], "Map(String, Int32)");
+  assert.equal(colTypeMap["s"], "Nullable(Int32)");
+  assert.equal(colTypeMap["tags"], "Array(String)");
+  assert.equal(colTypeMap["meta"], "Map(String, Nullable(Int32))");
+  assert.equal(colTypeMap["score"], "Nullable(Int32)");
+  assert.deepEqual(tupOut.toSerializableRows(), [
+    { grp: "hit", a: [1, 2], m: { k: 7 }, s: 42, tags: ["x", "y"], meta: { a: 1, b: null }, score: 99 },
+    { grp: "miss", a: [], m: {}, s: null, tags: [], meta: {}, score: null },
+  ]);
+
+  // M-10: jsonPath(path, t.Tuple/t.Map) on JSON and Nullable(JSON) (hit, missing path, and NULL outer JSON)
+  const jsonRows = toLocal(
+    [
+      { grp: "a_hit", keep: true, j: { p: { a: 5, b: "ok" }, arr: [7, "hi"], m: { x: 1, y: 2 } } },
+      { grp: "b_missing", keep: true, j: { other: 1 } },
+      { grp: "c_null", keep: false, j: { p: { a: 9, b: "skip" }, arr: [3, "no"], m: { z: 9 } } },
+    ],
+    { grp: t.String, keep: t.Bool, j: t.JSON },
+  );
+  const jsonOut = jsonRows
+    .groupBy("grp")
+    .agg((r) => ({ nj: r.j.any().where(r.keep) }))
+    .select((r) => ({
+      grp: r.grp,
+      named: r.nj.jsonPath("p", t.Tuple({ a: t.Int32, b: t.String })),
+      named_a: r.nj.jsonPath("p", t.Tuple({ a: t.Int32, b: t.String })).tupleField("a"),
+      pos: r.nj.jsonPath("arr", t.Tuple(t.Int32, t.String)),
+      mp: r.nj.jsonPath("m", t.Map(t.String, t.Int32)),
+    }))
+    .sortBy("grp")
+    .collect();
+  assert.deepEqual(jsonOut.toSerializableRows(), [
+    { grp: "a_hit", named: [5, "ok"], named_a: 5, pos: [7, "hi"], mp: { x: 1, y: 2 } },
+    { grp: "b_missing", named: [0, ""], named_a: 0, pos: [0, ""], mp: {} },
+    { grp: "c_null", named: [0, ""], named_a: 0, pos: [0, ""], mp: {} },
+  ]);
+});

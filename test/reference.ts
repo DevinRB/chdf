@@ -2222,7 +2222,7 @@ class Machine {
       case "map.values":
         if (hay.ty.kind !== "map") return refuse(`map.values of ${hay.ty.text}`);
         return {
-          ty: arrayTy(orNull(hay.ty.item!, false)),
+          ty: arrayTy(hay.ty.item!),
           reduced: hay.reduced === true,
           at: (row, group) => (hay.at(row, group) as readonly (readonly [Value, Value])[]).map(([, v]) => v),
         };
@@ -2253,12 +2253,13 @@ class Machine {
         const idx = hay.ty.elementNames.indexOf(node.options.field!);
         if (idx < 0) return refuse(`tupleField(${JSON.stringify(node.options.field)}) not found on ${hay.ty.text}`);
         const elemTy = hay.ty.elements[idx]!;
+        const nonNullContainer = elemTy.kind === "array" || elemTy.kind === "map";
         return {
-          ty: orNull(elemTy, hay.ty.nullable || elemTy.nullable),
+          ty: nonNullContainer ? elemTy : orNull(elemTy, hay.ty.nullable || elemTy.nullable),
           reduced: hay.reduced === true,
           at: (row, group) => {
             const v = hay.at(row, group) as readonly Value[] | null;
-            return v === null ? null : v[idx]!;
+            return v === null ? (nonNullContainer ? [] : null) : v[idx]!;
           },
         };
       }

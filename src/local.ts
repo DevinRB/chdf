@@ -2614,7 +2614,16 @@ function evalRowExpr(
         for (const [k, tv] of env) m.set(k, rtOfBase(tv.base));
         return m;
       };
-      if (recv.v === null && node.name !== "coalesce" && node.name !== "str.split" && node.name !== "str.extractAll" && node.name !== "jsonKeys") {
+      if (
+        recv.v === null &&
+        node.name !== "coalesce" &&
+        node.name !== "str.split" &&
+        node.name !== "str.extractAll" &&
+        node.name !== "jsonKeys" &&
+        node.name !== "jsonPath" &&
+        node.name !== "tupleAt" &&
+        node.name !== "tupleField"
+      ) {
         return { v: null, base: rtToBase(inferNodeRt(node, data.cols, envRts())) };
       }
       return handler.eval(recv, node, {

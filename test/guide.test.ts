@@ -621,11 +621,11 @@ test("L10 [fixture]: (#598) guide prints valid calls for the six fixed signature
 
   // 2. Positional vs record parameters driven by functions.json `positional` marker
   assert.ok(
-    builtinSection.some((l) => l.startsWith('dt.diff(other: Lit<TDate> | Placeholder<string>, unit: "d" | "w" | "mo" | "q" | "y") on date:')),
+    builtinSection.some((l) => l.startsWith('dt.diff(other: Lit<TDate> | RequiredPlaceholder, unit: "d" | "w" | "mo" | "q" | "y") on date:')),
     "dt.diff(date) must show unit positionally",
   );
   assert.ok(
-    builtinSection.some((l) => l.startsWith('dt.diff(other: Lit<T> | Placeholder<string>, unit: "mo" | "q" | "y", { tz?: string }) on time:')),
+    builtinSection.some((l) => l.startsWith('dt.diff(other: Lit<T> | RequiredPlaceholder, unit: "mo" | "q" | "y", { tz?: string }) on time:')),
     "dt.diff(time) must show unit positionally and tz in options record",
   );
   assert.ok(
