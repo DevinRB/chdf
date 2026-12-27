@@ -1880,3 +1880,359 @@ test("L5, L10, S15 [fixture]: (#654 L-02) inferColumnType preserves unzoned Inst
   assert.equal(String((rtMapArrow.col("bigDec").get(0) as Map<bigint, DecimalValueImpl | null>).get(1n)), "1.2500");
   assert.equal(toLocal(mapInf).select((r) => ({ v: r.strInt.map.at("a") })).collect().col("v").get(0), 1);
 });
+
+test("L2, L5, L10, L11 [fixture]: (#664 H-27) SemanticModel.toJsonSchema() fixes empty allow-lists, custom compare.suffix, eventTime exclusion, rel.col rows, exact Array/Bool/Date measure dtypes, totals nullability, cross-field constraints, and negative policy caps", () => {
+  const orgs = tableRef("w3d", "orgs", {
+    org_id: t.UInt32,
+    tier: t.String,
+    active: t.Bool,
+  });
+  const reps = tableRef("w3d", "reps", {
+    rep_id: t.UInt32,
+    name: t.String,
+    org_id: t.UInt32,
+  });
+  const sales = tableRef("w3d", "sales", {
+    sale_id: t.UInt32,
+    day: t.Date,
+    updated_at: t.DateTime64(3, "UTC"),
+    rep_id: t.UInt32,
+    region: t.String,
+    tag: t.String,
+    tags: t.Array(t.String),
+    is_vip: t.Bool,
+    amount: t.Float64,
+    qty: t.UInt32,
+    unit_price: t.Float64,
+  }).withRoles({
+    eventTime: "day",
+    measures: [
+      ["amount", { kind: "additive" }],
+      ["qty", { kind: "additive" }],
+      ["unit_price", { kind: "nonAdditive", reason: "price" }],
+    ],
+  });
+
+  const model = createModel(
+    { w3d: { orgs, reps, sales } },
+    {
+      w3d: {
+        orgs: {
+          unique: ["org_id"],
+          dimensions: { tier_up: (r) => r.tier.str.upper() },
+        },
+        reps: {
+          unique: ["rep_id"],
+          relations: {
+            org: { to: "orgs", on: "org_id", expect: "m:1" },
+          },
+        },
+        sales: {
+          relations: {
+            rep: { to: "reps", on: "rep_id", expect: "m:1" },
+          },
+          measures: {
+            revenue: (r) => r.amount.sum(),
+            order_count: () => count(),
+            tags_agg: (r) => r.tag.groupArray(),
+            has_vip: (r) => r.is_vip.any(),
+            latest_day: (r) => r.day.max(),
+            is_big: { kind: "derived", expr: (m: any) => m.revenue.gt(100) },
+          },
+        },
+      },
+    },
+  );
+
+  for (const draft of ["2020-12", "draft-07"] as const) {
+    // 1. Empty allowTables: [] and empty allowedTimeCols: [] NEVER drop `enum` into unconstrained string.
+    const emptyTables = model.toJsonSchema({ draft, policy: { allowTables: [] } });
+    assertDeepFrozen(emptyTables);
+    assert.deepEqual(emptyTables, toJsonSchema(model, { draft, policy: { allowTables: [] } }));
+    assert.deepEqual((emptyTables.parameters.properties as Record<string, JsonSchema>)["from"]!.enum, []);
+    assert.ok(
+      validateSchemaValue(emptyTables.parameters, { from: "w3d.sales", measures: ["revenue"] }, draft) !== undefined,
+      "empty allowTables must reject every from table",
+    );
+
+    const noTimeAllowed = model.toJsonSchema({
+      draft,
+      table: "w3d.sales",
+      policy: { allowDimensions: ["region"], allowMeasures: ["revenue"] },
+    });
+    assert.deepEqual((noTimeAllowed.parameters.properties as Record<string, JsonSchema>)["on"]!.enum, []);
+    assert.ok(
+      validateSchemaValue(
+        noTimeAllowed.parameters,
+        { from: "w3d.sales", on: "day", every: "1d", measures: ["revenue"] },
+        draft,
+      ) !== undefined,
+      "excluded time column in `on` must be rejected",
+    );
+    assert.ok(
+      validateSchemaValue(
+        noTimeAllowed.parameters,
+        { from: "w3d.sales", on: "anything_random", every: "1d", measures: ["revenue"] },
+        draft,
+      ) !== undefined,
+      "empty allowedTimeCols must not accept arbitrary strings in `on`",
+    );
+
+    // 3. eventTime excluded from allowDimensions is STILL allowed in orderBy and row.properties when bucketing via every!
+    assert.equal(
+      validateSchemaValue(
+        noTimeAllowed.parameters,
+        { from: "w3d.sales", every: "1d", by: ["region"], measures: ["revenue"], orderBy: ["day"] },
+        draft,
+      ),
+      undefined,
+    );
+    assert.equal(
+      validateSchemaValue(noTimeAllowed.row, { day: "2026-01-15T00:00:00Z", region: "US", revenue: 150 }, draft),
+      undefined,
+    );
+
+    // 2. Custom compare.suffix accepted in parameters (having & orderBy) and output row, rejected without compare.suffix!
+    const full = model.toJsonSchema({ draft });
+    assert.deepEqual(full, toJsonSchema(model, { draft }));
+    assert.equal(
+      validateSchemaValue(
+        full.parameters,
+        {
+          from: "w3d.sales",
+          every: "1d",
+          measures: ["revenue"],
+          compare: { shift: "7d", suffix: "_ly" },
+          having: [{ col: "revenue_ly", op: "gt", value: 10 }],
+          orderBy: [{ by: "revenue_ly", dir: "desc" }, "revenue_delta", "revenue_pct"],
+        },
+        draft,
+      ),
+      undefined,
+    );
+    assert.ok(
+      validateSchemaValue(
+        full.parameters,
+        { from: "w3d.sales", every: "1d", measures: ["revenue"], orderBy: ["revenue_ly"] },
+        draft,
+      ) !== undefined,
+      "custom suffix column must be rejected when compare.suffix is not passed",
+    );
+    assert.ok(
+      validateSchemaValue(
+        full.parameters,
+        {
+          from: "w3d.sales",
+          every: "1d",
+          measures: ["revenue"],
+          compare: { shift: "7d", suffix: "_ly" },
+          orderBy: ["bogus_ly"],
+        },
+        draft,
+      ) !== undefined,
+      "custom suffix pattern must reject unknown measure prefixes",
+    );
+    assert.equal(
+      validateSchemaValue(
+        full.row,
+        { day: "2026-01-15T00:00:00Z", revenue: 150, revenue_ly: 100, revenue_delta: 50, revenue_pct: 0.5 },
+        draft,
+      ),
+      undefined,
+    );
+
+    // 4. Cross-relation `rel.col` and `rel.dim` present in row.properties (respecting maxHops & allowRelations).
+    const salesSchema = model.toJsonSchema({ draft, table: "w3d.sales" });
+    const sRowProps = salesSchema.row.properties as Record<string, JsonSchema>;
+    assert.ok(sRowProps["rep.name"], "1-hop rel.col must appear in row.properties");
+    assert.ok(sRowProps["rep.org.tier"], "2-hop rel.col must appear in row.properties");
+    assert.ok(sRowProps["rep.org.tier_up"], "2-hop related derived dim must appear in row.properties");
+    assert.equal(
+      validateSchemaValue(
+        salesSchema.row,
+        { region: "US", "rep.name": "Alice", "rep.org.tier": "Enterprise", "rep.org.tier_up": "ENTERPRISE", revenue: 250 },
+        draft,
+      ),
+      undefined,
+    );
+    assert.equal(
+      validateSchemaValue(salesSchema.row, { region: "US", "rep.name": null, "rep.org.tier": null, revenue: 50 }, draft),
+      undefined,
+    );
+    // Detail-only policy with maxHops=1 has strict additionalProperties: false and includes rep.name while excluding rep.org.tier!
+    const detailHops1 = model.toJsonSchema({
+      draft,
+      table: "w3d.sales",
+      policy: { allowMeasures: [], maxHops: 1 },
+    });
+    assert.equal(detailHops1.row.additionalProperties, false);
+    assert.equal(validateSchemaValue(detailHops1.row, { region: "US", "rep.name": "Alice" }, draft), undefined);
+    assert.ok(validateSchemaValue(detailHops1.row, { region: "US", "rep.org.tier": "Enterprise" }, draft) !== undefined);
+
+    // 5. Exact Array, Bool, Date, and UInt64 measure dtypes (not generic number | string | null).
+    assert.deepEqual(sRowProps["tags_agg"], { type: "array", items: { type: "string" } });
+    assert.deepEqual(sRowProps["tags_agg_prev"], { type: "array", items: { type: "string" } });
+    assert.equal(sRowProps["tags_agg_delta"], undefined, "Array measure must not emit _delta");
+    assert.equal(sRowProps["tags_agg_pct"], undefined, "Array measure must not emit _pct");
+    assert.deepEqual(sRowProps["is_big"], { type: "boolean" });
+    assert.deepEqual(sRowProps["is_big_prev"], { anyOf: [{ type: "boolean" }, { type: "null" }] });
+    assert.equal(sRowProps["is_big_delta"], undefined, "Bool measure must not emit _delta");
+    assert.deepEqual(sRowProps["has_vip"], { anyOf: [{ type: "boolean" }, { type: "null" }] });
+    assert.equal(
+      validateSchemaValue(
+        salesSchema.row,
+        {
+          region: "US",
+          tags_agg: ["vip", "rush"],
+          is_big: true,
+          has_vip: true,
+          latest_day: "2026-01-15",
+          order_count: 3,
+          order_count_delta: -2,
+        },
+        draft,
+      ),
+      undefined,
+    );
+    assert.ok(validateSchemaValue(salesSchema.row, { tags_agg: 123 }, draft) !== undefined, "Array measure must reject number");
+    assert.ok(validateSchemaValue(salesSchema.row, { is_big: "yes" }, draft) !== undefined, "Bool measure must reject string");
+    // nonAdditive unit_price excluded from rollup column enum!
+    const rollupAnyOf = (salesSchema.parameters.properties as Record<string, JsonSchema>)["rollup"]!.anyOf!;
+    const rollupItemsEnum = (rollupAnyOf[1]!.items as JsonSchema).enum as readonly string[];
+    assert.ok(rollupItemsEnum.includes("amount") && rollupItemsEnum.includes("qty") && !rollupItemsEnum.includes("unit_price"));
+
+    // 6. totals: true makes scalar group keys nullable in row.properties while keeping non-scalar Array non-nullable.
+    assert.equal(validateSchemaValue(salesSchema.row, { day: null, region: null, revenue: 300 }, draft), undefined);
+    assert.ok(validateSchemaValue(salesSchema.row, { tags: null }, draft) !== undefined, "non-scalar Array key stays non-nullable");
+    // Detail-only schema (totals impossible) keeps non-nullable region strictly non-nullable.
+    assert.ok(validateSchemaValue(detailHops1.row, { region: null }, draft) !== undefined);
+
+    // 7. Cross-field constraints (mode exclusivity, compare->every, cursor->orderBy & !offset, offset->limit, maxGroupBy+every, split on).
+    assert.ok(validateSchemaValue(salesSchema.parameters, { from: "w3d.sales" }, draft) !== undefined, "missing mode rejected");
+    assert.ok(
+      validateSchemaValue(salesSchema.parameters, { from: "w3d.sales", measures: ["revenue"], select: ["region"] }, draft) !== undefined,
+      "measures + select rejected",
+    );
+    assert.ok(
+      validateSchemaValue(salesSchema.parameters, { from: "w3d.sales", measures: ["revenue"], rollup: true }, draft) !== undefined,
+      "measures + rollup:true rejected",
+    );
+    assert.equal(
+      validateSchemaValue(salesSchema.parameters, { from: "w3d.sales", measures: ["revenue"], rollup: false }, draft),
+      undefined,
+    );
+    assert.ok(
+      validateSchemaValue(salesSchema.parameters, { from: "w3d.sales", select: ["region"], by: ["region"] }, draft) !== undefined,
+      "select + by rejected",
+    );
+    assert.ok(
+      validateSchemaValue(salesSchema.parameters, { from: "w3d.sales", select: ["region"], totals: true }, draft) !== undefined,
+      "select + totals rejected",
+    );
+    assert.ok(
+      validateSchemaValue(salesSchema.parameters, { from: "w3d.sales", measures: ["revenue"], compare: { shift: "7d" } }, draft) !== undefined,
+      "compare without every rejected",
+    );
+    assert.ok(
+      validateSchemaValue(salesSchema.parameters, { from: "w3d.sales", measures: ["revenue"], cursor: { revenue: 10 } }, draft) !== undefined,
+      "cursor without orderBy rejected",
+    );
+    assert.ok(
+      validateSchemaValue(
+        salesSchema.parameters,
+        { from: "w3d.sales", measures: ["revenue"], orderBy: [], cursor: {} },
+        draft,
+      ) !== undefined,
+      "cursor with empty orderBy rejected",
+    );
+    assert.ok(
+      validateSchemaValue(
+        salesSchema.parameters,
+        { from: "w3d.sales", measures: ["revenue"], orderBy: ["revenue"], cursor: { revenue: 10 }, offset: 5, limit: 10 },
+        draft,
+      ) !== undefined,
+      "cursor + offset rejected",
+    );
+    assert.ok(
+      validateSchemaValue(salesSchema.parameters, { from: "w3d.sales", measures: ["revenue"], offset: 5 }, draft) !== undefined,
+      "offset without limit rejected when policy.maxLimit is unset",
+    );
+    assert.equal(
+      validateSchemaValue(salesSchema.parameters, { from: "w3d.sales", measures: ["revenue"], offset: 5, limit: 10 }, draft),
+      undefined,
+    );
+
+    // offset without limit IS allowed when policy.maxLimit is configured; maxGroupBy accounts for every (+1).
+    const cappedSchema = model.toJsonSchema({
+      draft,
+      table: "w3d.sales",
+      policy: {
+        maxLimit: 50,
+        maxGroupBy: 2,
+        allowGroupDimensions: ["day", "region"],
+        allowFilterDimensions: ["updated_at", "region"],
+      },
+    });
+    assert.equal(
+      validateSchemaValue(cappedSchema.parameters, { from: "w3d.sales", measures: ["revenue"], offset: 5 }, draft),
+      undefined,
+    );
+    assert.ok(
+      validateSchemaValue(
+        cappedSchema.parameters,
+        { from: "w3d.sales", by: ["region", "day"], every: "1d", measures: ["revenue"] },
+        draft,
+      ) !== undefined,
+      "by(2) + every(1) exceeds maxGroupBy=2",
+    );
+    assert.equal(
+      validateSchemaValue(
+        cappedSchema.parameters,
+        { from: "w3d.sales", by: ["region"], every: "1d", on: "day", measures: ["revenue"] },
+        draft,
+      ),
+      undefined,
+    );
+    assert.ok(
+      validateSchemaValue(
+        cappedSchema.parameters,
+        { from: "w3d.sales", every: "1d", on: "updated_at", measures: ["revenue"] },
+        draft,
+      ) !== undefined,
+      "split allowGroupDimensions rejects filter-only updated_at on every",
+    );
+    assert.ok(
+      validateSchemaValue(
+        cappedSchema.parameters,
+        { from: "w3d.sales", last: "7d", on: "day", measures: ["revenue"] },
+        draft,
+      ) !== undefined,
+      "split allowFilterDimensions rejects group-only day on last",
+    );
+    assert.equal(
+      validateSchemaValue(
+        cappedSchema.parameters,
+        { from: "w3d.sales", last: "7d", on: "updated_at", measures: ["revenue"] },
+        draft,
+      ),
+      undefined,
+    );
+  }
+
+  // Negative or non-integer policy caps throw E-IR instead of emitting invalid maxItems: -1 / maximum: -1.
+  for (const badPolicy of [
+    { maxHops: -1 },
+    { maxGroupBy: -1 },
+    { maxWhereClauses: -1 },
+    { maxLimit: -1 },
+    { maxGroupBy: 1.5 },
+    { maxLimit: Number.NaN },
+  ] as const) {
+    assert.throws(
+      () => model.toJsonSchema({ policy: badPolicy }),
+      (e) => e instanceof ChdfError && e.code === "E-IR",
+      `expected E-IR for ${JSON.stringify(badPolicy)}`,
+    );
+  }
+});
+

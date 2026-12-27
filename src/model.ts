@@ -76,13 +76,20 @@ import {
   type Node,
 } from "./expr.ts";
 import { call, frameFromPlan, type Fr } from "./frame.ts";
-import { semanticModelToJsonSchema } from "./jsonschema.ts";
+import {
+  registerModelSchemaHints,
+  semanticModelToJsonSchema,
+  type ModelDimSchemaHint,
+  type ModelMeasureSchemaHint,
+  type ModelRollupSchemaHint,
+  type ModelTableSchemaHint,
+} from "./jsonschema.ts";
 import { MAX_DEPTH, typeOf } from "./load.ts";
 import { canonicalText, type PlanNode, type SortKey } from "./plan.ts";
 import { catalogSemantics, framePinned, isFrame, localSubquery, subqueryFrame } from "./semantics.ts";
 import { registerRollupOmitted } from "./sql.ts";
 import { atMost, given, takes } from "./takes.ts";
-import { ANY, isNumeric, nullable, t, type RType } from "./types.ts";
+import { ANY, isNumeric, nullable, sumType, t, tzName, type RType } from "./types.ts";
 import { duration, fixedDuration } from "./value.ts";
 
 // ---- helpers -------------------------------------------------------------------------------
@@ -179,13 +186,34 @@ function hasRawPlanNode(root: unknown): boolean {
   return false;
 }
 
-function litToJs(node: Extract<Node, { kind: "lit" }>): unknown {
-  if (node.value === null) return null;
-  const text = String(node.value);
-  const rt = typeOf(node.type);
+function canonicalValToJs(value: unknown, rt: RType): unknown {
+  if (value === null) return null;
+  if (rt.kind === "array") {
+    if (!Array.isArray(value)) return value;
+    const itemRt = rt.item;
+    return itemRt ? value.map((el) => canonicalValToJs(el, itemRt)) : value;
+  }
+  if (rt.kind === "tuple") {
+    if (!Array.isArray(value)) return value;
+    const elems = rt.elements;
+    return elems ? value.map((el, i) => (elems[i] ? canonicalValToJs(el, elems[i]!) : el)) : value;
+  }
+  if (rt.kind === "map") {
+    if (!Array.isArray(value)) return value;
+    const keyRt = rt.key;
+    const valRt = rt.item;
+    if (!keyRt || !valRt) return value;
+    return new Map(
+      value.map((entry) => {
+        const pair = entry as readonly [unknown, unknown];
+        return [canonicalValToJs(pair[0], keyRt), canonicalValToJs(pair[1], valRt)] as const;
+      }),
+    );
+  }
+  const text = String(value);
   if (rt.kind === "int" && /^-?\d{1,78}$/.test(text)) return BigInt(text);
   if (rt.kind === "float") return Number(text);
-  if (rt.kind === "bool") return text === "true" ? true : text === "false" ? false : node.value;
+  if (rt.kind === "bool") return text === "true" ? true : text === "false" ? false : value;
   if (rt.kind === "date" && /^-?\d{1,7}$/.test(text)) {
     return new Date(Number(text) * 86_400_000).toISOString().slice(0, 10);
   }
@@ -196,7 +224,12 @@ function litToJs(node: Extract<Node, { kind: "lit" }>): unknown {
     const fraction = ((ticks % scale) + scale) % scale;
     return `${new Date(Number((ticks - fraction) / scale) * 1000).toISOString().slice(0, 19)}${precision ? `.${fraction.toString().padStart(precision, "0")}` : ""}Z`;
   }
-  return node.value;
+  return value;
+}
+
+function litToJs(node: Extract<Node, { kind: "lit" }>): unknown {
+  if (node.value === null) return null;
+  return canonicalValToJs(node.value, typeOf(node.type));
 }
 
 function litToInt(node: Node): number | bigint {
@@ -310,7 +343,7 @@ function replayNode(
       return ex(node.arg).as(asTypeSpec(node.type));
     case "at": {
       const base = ex(node.base);
-      if (node.key.kind === "lit") {
+      if (node.key.kind === "lit" && !node.key.type) {
         const key = litToJs(node.key);
         return base.rt.kind === "any" && typeof key === "bigint"
           ? base.at(Number.isSafeInteger(Number(key)) ? Number(key) : String(key))
@@ -470,7 +503,7 @@ function replayNode(
           return arr["at"]!(rest[0]!.kind === "lit" ? litToInt(rest[0]!) : ex(rest[0]!));
         case "arr.contains":
         case "arr.indexOf":
-          return arr[bName.slice(4)]!(rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!));
+          return arr[bName.slice(4)]!(rest[0]!.kind === "lit" && !rest[0]!.type ? litToJs(rest[0]!) : ex(rest[0]!));
         case "arr.map":
         case "arr.filter":
         case "arr.exists":
@@ -490,7 +523,7 @@ function replayNode(
         case "map.len":
           return map[bName.slice(4)]!();
         case "map.contains":
-          return map["contains"]!(rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!));
+          return map["contains"]!(rest[0]!.kind === "lit" && !rest[0]!.type ? litToJs(rest[0]!) : ex(rest[0]!));
         case "jsonPath":
           return recvEx.jsonPath(opt.path!, asTypeSpec(opt.type!));
         case "jsonHas":
@@ -2905,7 +2938,7 @@ function validateRequestCore(
   });
 
   // Validate server-side policy.requiredFilters eagerly when `entry` resolved.
-  if (entry) resolveRequiredFilters(internals, entry, policy);
+  const requiredFilters = entry ? resolveRequiredFilters(internals, entry, policy) : [];
 
   // 3. Mode & top-level scalar field syntax checks (run even if `from` failed so safeValidateRequest surfaces all errors).
   const hasSelect = obj["select"] !== undefined;
@@ -2950,7 +2983,38 @@ function validateRequestCore(
             if (!rk || typeof rv !== "string" || !rv || parseInstantNs(rv) === undefined) {
               fail("E-IR", `AnalyticalRequest.recordedAt[${JSON.stringify(rk)}] must be a valid ISO date or timestamp string.`);
             }
-            if (policy?.allowRelations && !policy.allowRelations.includes(rk)) {
+            if (entry) {
+              const hops = rk.split(".");
+              if (hops.some((h) => !h)) {
+                fail("E-NAME", `AnalyticalRequest.recordedAt has invalid relation path ${JSON.stringify(rk)}.`);
+              }
+              if (policy?.maxHops !== undefined && hops.length > policy.maxHops) {
+                fail("E-BUDGET", `Relation path ${JSON.stringify(rk)} in recordedAt has ${hops.length} hops, exceeding policy maxHops ${policy.maxHops} (L11).`);
+              }
+              let cur = entry;
+              const prefix: string[] = [];
+              for (const hop of hops) {
+                prefix.push(hop);
+                const relPath = prefix.join(".");
+                if (policy?.allowRelations && !policy.allowRelations.includes(relPath)) {
+                  fail("E-IR", `Relation ${JSON.stringify(relPath)} in recordedAt is not permitted by request policy (L11).`);
+                }
+                const rel = cur.relations.get(hop);
+                if (!rel) {
+                  const near = nearest(hop, [...cur.relations.keys()]);
+                  fail(
+                    "E-NAME",
+                    `Table ${tableKey(cur.database, cur.table)} has no declared relation ${JSON.stringify(hop)} in AnalyticalRequest.recordedAt.`,
+                    near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {},
+                  );
+                }
+                const next = internals.byKey.get(tableKey(rel!.targetDb, rel!.targetTable));
+                if (!next) {
+                  fail("E-NAME", `Relation ${JSON.stringify(hop)} targets unknown table ${JSON.stringify(tableKey(rel!.targetDb, rel!.targetTable))}.`);
+                }
+                cur = next!;
+              }
+            } else if (policy?.allowRelations && !policy.allowRelations.includes(rk)) {
               fail("E-IR", `Relation ${JSON.stringify(rk)} in recordedAt is not permitted by request policy (L11).`);
             }
             recMap[rk] = rv;
@@ -2964,6 +3028,7 @@ function validateRequestCore(
   }
 
   const outputColRts = new Map<string, RType>();
+  const groupColRts = new Map<string, RType>();
   let select: readonly string[] | undefined;
   let by: readonly string[] | undefined;
   let measures: readonly string[] | undefined;
@@ -3000,14 +3065,27 @@ function validateRequestCore(
       }
     }
 
-    const groupColRts = new Map<string, RType>();
+    const bySourceCols = new Set<string>();
+    const byOutputNames = new Set<string>();
     if (obj["by"] !== undefined) {
       const list = check("by", () => checkStringList(obj["by"], "AnalyticalRequest.by"));
       if (list) {
         for (let i = 0; i < list.length; i++) {
           const dim = list[i]!;
           check(`by[${i}]`, () => {
+            if (byOutputNames.has(dim)) {
+              fail("E-DUPCOL", `AnalyticalRequest.by lists ${JSON.stringify(dim)} twice.`);
+            }
             const rt = validateColumnOrPath(internals, tbl, dim, policy, "AnalyticalRequest.by", "group");
+            byOutputNames.add(dim);
+            const dimDef = tbl.dimensions.get(dim);
+            if (dimDef) {
+              const src = directColOf(dimDef.node);
+              if (src !== undefined) bySourceCols.add(src);
+              if (dim in tbl.frame.c) bySourceCols.add(dim);
+            } else {
+              bySourceCols.add(dim);
+            }
             groupColRts.set(dim, rt);
             outputColRts.set(dim, rt);
           });
@@ -3023,12 +3101,33 @@ function validateRequestCore(
     const eventTime = tbl.frame.roles().roles.eventTime;
     const onCol = typeof obj["on"] === "string" && obj["on"] ? (obj["on"] as string) : undefined;
     const timeCol = onCol ?? eventTime;
+    const hasEvery = typeof obj["every"] === "string" && obj["every"].length > 0;
+    const usesOnForFilter =
+      obj["timeRange"] !== undefined || obj["last"] !== undefined || obj["compare"] !== undefined;
     let onRt: RType | undefined;
     if (onCol !== undefined) {
       check("on", () => {
-        const resolvedOnRt = validateColumnOrPath(internals, tbl, onCol, policy, "AnalyticalRequest.on", "none");
+        if (onCol.includes(".")) {
+          fail("E-TYPE", `AnalyticalRequest.on must be a direct date or time column on ${fullName}, not a relation path ${JSON.stringify(onCol)}.`);
+        }
+        const dim = tbl.dimensions.get(onCol);
+        if (dim && (!(onCol in tbl.frame.c) || directColOf(dim.node) !== onCol)) {
+          fail("E-TYPE", `AnalyticalRequest.on must be a direct date or time column on ${fullName}, not a derived dimension ${JSON.stringify(onCol)}.`);
+        }
+        if (!(onCol in tbl.frame.c)) {
+          const avail = tbl.frame.cols.map((c) => c.name);
+          const near = nearest(onCol, avail);
+          fail("E-NAME", `Table ${fullName} has no column ${JSON.stringify(onCol)}.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
+        }
+        const resolvedOnRt = tbl.frame.c[onCol]!.rt;
         if (policy?.allowDimensions && !policy.allowDimensions.includes(onCol)) {
           fail("E-IR", `Dimension ${JSON.stringify(onCol)} is not permitted by request policy (L11).`);
+        }
+        if (obj["every"] !== undefined && policy?.allowGroupDimensions && !policy.allowGroupDimensions.includes(onCol)) {
+          fail("E-IR", `Dimension ${JSON.stringify(onCol)} is not permitted for grouping by request policy (L11).`);
+        }
+        if (usesOnForFilter && policy?.allowFilterDimensions && !policy.allowFilterDimensions.includes(onCol)) {
+          fail("E-IR", `Dimension ${JSON.stringify(onCol)} is not permitted for filtering by request policy (L11).`);
         }
         if (resolvedOnRt.kind !== "time" && resolvedOnRt.kind !== "date") {
           fail("E-TYPE", `AnalyticalRequest.on requires a date or time column, not ${resolvedOnRt.text || resolvedOnRt.kind}.`);
@@ -3041,6 +3140,10 @@ function validateRequestCore(
     }
 
     const selectedMeasureRts = new Map<string, RType>();
+    const pendingCompanions: { readonly path: string; readonly colName: string; readonly role: Measure }[] = [];
+    const pendingSnapshots: { readonly path: string; readonly colName: string; readonly role: Extract<Measure, { kind: "snapshot" }> }[] = [];
+    const validMeasures: string[] = [];
+
     if (hasMeasures) {
       const list = check("measures", () => {
         const l = checkStringList(obj["measures"], "AnalyticalRequest.measures");
@@ -3048,10 +3151,13 @@ function validateRequestCore(
         return l;
       });
       if (list) {
-        const validMeasures: string[] = [];
+        const seenMeasures = new Set<string>();
         for (let i = 0; i < list.length; i++) {
           const m = list[i]!;
           check(`measures[${i}]`, () => {
+            if (seenMeasures.has(m)) {
+              fail("E-DUPCOL", `AnalyticalRequest.measures lists ${JSON.stringify(m)} twice.`);
+            }
             const def = tbl.measures.get(m);
             if (!def) {
               const near = nearest(m, [...tbl.measures.keys()]);
@@ -3060,17 +3166,28 @@ function validateRequestCore(
             if (policy?.allowMeasures && !policy.allowMeasures.includes(m)) {
               fail("E-IR", `Measure ${JSON.stringify(m)} is not permitted by request policy (L11).`);
             }
+            if (groupColRts.has(m) || (hasEvery && timeCol !== undefined && m === timeCol)) {
+              fail("E-DUPCOL", `AnalyticalRequest.measures column ${JSON.stringify(m)} collides with grouping column ${JSON.stringify(m)}.`);
+            }
+            seenMeasures.add(m);
             selectedMeasureRts.set(m, def!.rt);
             outputColRts.set(m, def!.rt);
             validMeasures.push(m);
+            if (def!.role) pendingCompanions.push({ path: `measures[${i}]`, colName: m, role: def!.role });
           });
         }
         if (validMeasures.length) {
-          // Enforce allowRelations / maxHops on any relation paths referenced by requested measures (including derived dependencies).
+          // Enforce allowRelations / maxHops on any relation paths referenced by requested measures (including derived dependencies),
+          // and catch hidden base-measure name collisions with grouping columns before fromRequest().
           check("measures", () => {
             const graph = resolveMeasureGraph(tbl, validMeasures);
             const measureDotted = new Set<string>();
-            for (const bn of graph.neededBase) collectDottedFromNode(tbl.measures.get(bn)!.node, tbl.frame.c, measureDotted);
+            for (const bn of graph.neededBase) {
+              if (groupColRts.has(bn) || (hasEvery && timeCol !== undefined && bn === timeCol)) {
+                fail("E-DUPCOL", `Measure dependency ${JSON.stringify(bn)} collides with grouping column ${JSON.stringify(bn)}.`);
+              }
+              collectDottedFromNode(tbl.measures.get(bn)!.node, tbl.frame.c, measureDotted);
+            }
             for (const p of measureDotted) validateColumnOrPath(internals, tbl, p, policy, `AnalyticalRequest.measures`, "none");
           });
         }
@@ -3079,25 +3196,67 @@ function validateRequestCore(
     }
 
     if (hasRollup) {
-      const roleMap = new Map<string, Measure>(tbl.frame.roles().roles.measures ?? []);
-      const bySet = new Set(by ?? []);
+      const rolesObj = tbl.frame.roles().roles;
+      const roleMap = new Map<string, Measure>(rolesObj.measures ?? []);
       const rollupColRt = (colName: string, role?: Measure): RType => {
         const baseRt = tbl.frame.c[colName]!.rt;
+        if (role?.kind === "additive" && (isNumeric(baseRt) || baseRt.kind === "bool")) return sumType(baseRt);
         return role && (role.kind === "ratio" || role.kind === "snapshot") ? nullable(baseRt, true) : baseRt;
       };
+      const validateRollupRole = (colName: string, role: Measure, path: string): void => {
+        if (role.kind === "nonAdditive") {
+          fail(
+            "E-ROLE",
+            `Non-additive measure ${JSON.stringify(colName)} cannot be rolled up automatically${role.reason ? ` (${role.reason})` : ""} (spec §8.1).`,
+            { suggestion: `Use summarize() with an explicit reduction such as min(), max(), first(), last(), or count(), or include ${JSON.stringify(colName)} in by.` },
+          );
+        }
+        if (role.kind === "none") {
+          fail("E-ROLE", `Column ${JSON.stringify(colName)} has no measure role and cannot be rolled up automatically (spec §8.1).`);
+        }
+        if (role.kind === "ratio" && !(role.denominator in tbl.frame.c)) {
+          fail(
+            "E-ROLE",
+            `Ratio measure ${JSON.stringify(colName)} cannot be rolled up without its denominator ${JSON.stringify(role.denominator)} (spec §8.1).`,
+            { suggestion: `Include ${JSON.stringify(role.denominator)} (and ${JSON.stringify(role.numerator)}) in the frame before calling rollup().` },
+          );
+        }
+        if (role.kind === "additive") {
+          const baseRt = tbl.frame.c[colName]!.rt;
+          if (!isNumeric(baseRt) && baseRt.kind !== "bool" && baseRt.kind !== "any") {
+            fail("E-TYPE", `Additive measure ${JSON.stringify(colName)} has non-numeric type ${baseRt.text || baseRt.kind} and cannot be summed.`);
+          }
+        }
+        if (role.kind === "snapshot") {
+          pendingSnapshots.push({ path, colName, role });
+        }
+        pendingCompanions.push({ path, colName, role });
+      };
+
       if (obj["rollup"] === true) {
         rollup = true;
-        for (const [colName, role] of tbl.frame.roles().roles.measures ?? []) {
-          if (!bySet.has(colName) && colName !== timeCol) {
+        const targets = (rolesObj.measures ?? []).filter(
+          ([colName]) => !bySourceCols.has(colName) && !byOutputNames.has(colName) && colName !== timeCol,
+        );
+        if (!targets.length) {
+          check("rollup", () =>
+            fail("E-ROLE", "This frame has no measure roles to roll up (spec §8.1).", {
+              suggestion: "Declare measure roles with withRoles({ measures }) or catalog annotations.",
+            }),
+          );
+        } else {
+          for (const [colName, role] of targets) {
             check("rollup", () => {
               if (policy?.allowMeasures && !policy.allowMeasures.includes(colName)) {
                 fail("E-IR", `Measure ${JSON.stringify(colName)} is not permitted by request policy (L11).`);
               }
-              if (colName in tbl.frame.c) {
-                const rt = rollupColRt(colName, role);
-                selectedMeasureRts.set(colName, rt);
-                outputColRts.set(colName, rt);
+              if (!(colName in tbl.frame.c)) {
+                tbl.frame.col(colName); // throws E-NAME
               }
+              validateRollupRole(colName, role, "rollup");
+              const rt = rollupColRt(colName, role);
+              selectedMeasureRts.set(colName, rt);
+              outputColRts.set(colName, rt);
             });
           }
         }
@@ -3108,17 +3267,31 @@ function validateRequestCore(
           return c;
         });
         if (cols) {
+          const seenRollup = new Set<string>();
           for (let i = 0; i < cols.length; i++) {
             const c = cols[i]!;
             check(`rollup[${i}]`, () => {
+              if (seenRollup.has(c)) {
+                fail("E-DUPCOL", `AnalyticalRequest.rollup lists ${JSON.stringify(c)} twice.`);
+              }
               if (policy?.allowMeasures && !policy.allowMeasures.includes(c)) fail("E-IR", `Measure ${JSON.stringify(c)} is not permitted by request policy (L11).`);
-              if (c in tbl.frame.c) {
-                const rt = rollupColRt(c, roleMap.get(c));
-                selectedMeasureRts.set(c, rt);
-                outputColRts.set(c, rt);
-              } else if (!roleMap.has(c)) {
+              if (!(c in tbl.frame.c)) {
                 tbl.frame.col(c); // throws E-NAME
               }
+              if (groupColRts.has(c) || (hasEvery && timeCol !== undefined && c === timeCol)) {
+                fail("E-DUPCOL", `AnalyticalRequest.rollup column ${JSON.stringify(c)} collides with grouping column ${JSON.stringify(c)}.`);
+              }
+              const role = roleMap.get(c);
+              if (!role) {
+                fail("E-ROLE", `Column ${JSON.stringify(c)} has no measure role and cannot be rolled up automatically (spec §8.1).`, {
+                  suggestion: "Declare its measure role with withRoles({ measures }) or use summarize() with an explicit reduction.",
+                });
+              }
+              validateRollupRole(c, role!, `rollup[${i}]`);
+              seenRollup.add(c);
+              const rt = rollupColRt(c, role);
+              selectedMeasureRts.set(c, rt);
+              outputColRts.set(c, rt);
             });
           }
           rollup = cols;
@@ -3189,16 +3362,153 @@ function validateRequestCore(
       }
     }
 
-    if (typeof obj["every"] === "string" && obj["every"]) {
+    if (hasEvery) {
       check("every", () => {
         const everyDur = duration(obj["every"]);
-        const baseTimeRt = onRt ?? (timeCol && timeCol in tbl.frame.c ? tbl.frame.c[timeCol]!.rt : undefined);
-        if (timeCol && baseTimeRt) {
-          const bRt = bucketRt(baseTimeRt, everyDur, typeof obj["tz"] === "string" ? (obj["tz"] as string) : undefined, false);
-          groupColRts.set(timeCol, bRt);
-          outputColRts.set(timeCol, bRt);
+        if (!timeCol) {
+          if (onCol === undefined) {
+            fail("E-ROLE", "AnalyticalRequest.every requires a time column, but no `on` field was passed and the table has no eventTime role.", {
+              suggestion: "Pass `on`, or declare the eventTime role with withRoles({ eventTime: column }).",
+            });
+          }
+          return;
         }
+        if (onCol !== undefined && onRt === undefined) return;
+        const baseTimeRt = onRt ?? (timeCol in tbl.frame.c ? tbl.frame.c[timeCol]!.rt : undefined);
+        if (!baseTimeRt) return;
+        if (baseTimeRt.kind !== "time" && baseTimeRt.kind !== "date") {
+          fail("E-TYPE", `AnalyticalRequest.every requires a date or time column, not ${baseTimeRt.text || baseTimeRt.kind}.`);
+        }
+        const tzOpt = typeof obj["tz"] === "string" && obj["tz"] ? (obj["tz"] as string) : undefined;
+        if (tzOpt !== undefined) tzName(tzOpt);
+        const DAY_NS = 86_400_000_000_000n;
+        if (tzOpt === undefined && baseTimeRt.kind === "time" && (everyDur.kind === "calendar" || BigInt(everyDur.ns) >= DAY_NS) && !baseTimeRt.text.includes("'")) {
+          fail("E-TYPE", `A resample step of 1 day or longer requires a time zone, but ${timeCol} has none (S15).`, {
+            suggestion: 'Pass a time zone, such as { tz: "UTC" }.',
+          });
+        }
+        if (groupColRts.has(timeCol)) {
+          fail("E-DUPCOL", `AnalyticalRequest.every time bucket column ${JSON.stringify(timeCol)} collides with a column in \`by\`.`);
+        }
+        const bRt = bucketRt(baseTimeRt, everyDur, tzOpt, false);
+        groupColRts.set(timeCol, bRt);
+        outputColRts.set(timeCol, bRt);
       });
+    }
+
+    // Post-where semantic checks matching rollupImpl / summarizeImpl / expandRelations (H-26, L-06).
+    if (pendingSnapshots.length || pendingCompanions.length) {
+      const allFilters: readonly WhereExpr[] = [...requiredFilters, ...(where ?? [])];
+      const filtersPinCol = (targetCol: string): boolean => {
+        if (framePinned(tbl.frame).has(targetCol)) return true;
+        if (!allFilters.length || !(targetCol in tbl.frame.c)) return false;
+        const isColRef = (k: string): boolean => {
+          if (k === targetCol) return true;
+          const dim = tbl.dimensions.get(k);
+          return dim !== undefined && directColOf(dim.node) === targetCol;
+        };
+        const exprPins = (expr: WhereExpr, depth = 0): boolean => {
+          if (depth > MAX_DEPTH) return false;
+          if ("and" in expr) return expr.and.some((c) => exprPins(c, depth + 1));
+          if ("or" in expr || "not" in expr) return false;
+          if (!isColRef(expr.col)) return false;
+          try {
+            const pred = buildWhereExpr(expr, () => tbl.frame.col(targetCol));
+            return framePinned(tbl.frame.filter(pred)).has(targetCol);
+          } catch {
+            return false;
+          }
+        };
+        return allFilters.some((f) => exprPins(f));
+      };
+
+      for (const snap of pendingSnapshots) {
+        check(snap.path, () => {
+          const missingKey = snap.role.entityKey.find((k) => !bySourceCols.has(k));
+          if (missingKey !== undefined) {
+            const singleInstant =
+              !hasEvery &&
+              eventTime !== undefined &&
+              (bySourceCols.has(eventTime) || filtersPinCol(eventTime));
+            if (!singleInstant) {
+              fail(
+                "E-ROLE",
+                `Snapshot measure ${JSON.stringify(snap.colName)} has entityKey [${snap.role.entityKey.join(", ")}], which is not covered by rollup() keys [${[...byOutputNames].join(", ")}]: a snapshot cannot be collapsed across entities without eventTime in by or pinned to a single instant (spec §8.1).`,
+                { suggestion: `Include ${snap.role.entityKey.map((k) => JSON.stringify(k)).join(", ")} in by, or include eventTime${eventTime ? ` ${JSON.stringify(eventTime)}` : ""} in by (or pin it via where) to sum across entities at a single instant.` },
+              );
+            }
+          }
+        });
+      }
+
+      const groupedCols = new Set<string>([...bySourceCols, ...(hasEvery && timeCol ? [timeCol] : [])]);
+      for (const comp of pendingCompanions) {
+        if (comp.role.kind === "none") continue;
+        const companions = [
+          ...(comp.role.currencyColumn !== undefined ? [comp.role.currencyColumn] : []),
+          ...(comp.role.unitColumn !== undefined ? [comp.role.unitColumn] : []),
+          ...(comp.role.qualifiedBy ?? []),
+        ];
+        if (!companions.length) continue;
+        check(comp.path, () => {
+          for (const companion of companions) {
+            if (!groupedCols.has(companion) && !filtersPinCol(companion)) {
+              fail(
+                "E-ROLE",
+                `Measure ${JSON.stringify(comp.colName)} aggregates ${JSON.stringify(comp.colName)}, whose companion column ${JSON.stringify(companion)} is neither a group key nor pinned to a single value.`,
+              );
+            }
+          }
+        });
+      }
+    }
+
+    if (recordedAt !== undefined) {
+      const refDotted = new Set<string>();
+      for (const col of select ?? []) {
+        if (col.includes(".")) refDotted.add(col);
+        else if (tbl.dimensions.has(col)) collectDottedFromNode(tbl.dimensions.get(col)!.node, tbl.frame.c, refDotted);
+      }
+      for (const dim of by ?? []) {
+        if (dim.includes(".")) refDotted.add(dim);
+        else if (tbl.dimensions.has(dim)) collectDottedFromNode(tbl.dimensions.get(dim)!.node, tbl.frame.c, refDotted);
+      }
+      for (const rf of requiredFilters) collectDottedFromWhereExpr(rf, tbl, refDotted);
+      for (const w of where ?? []) collectDottedFromWhereExpr(w, tbl, refDotted);
+      if (validMeasures.length) {
+        const graph = resolveMeasureGraph(tbl, validMeasures);
+        for (const bn of graph.neededBase) collectDottedFromNode(tbl.measures.get(bn)!.node, tbl.frame.c, refDotted);
+      }
+      const checkedPrefixes = new Set<string>();
+      for (const path of refDotted) {
+        const parts = path.split(".");
+        if (parts.length < 2 || parts.some((p) => !p)) continue;
+        let cur: ModelTableEntry | undefined = tbl;
+        for (let i = 0; i < parts.length - 1 && cur; i++) {
+          const hop = parts[i]!;
+          const prefix = parts.slice(0, i + 1).join(".");
+          const rel = cur.relations.get(hop);
+          if (!rel) break;
+          const target = internals.byKey.get(tableKey(rel.targetDb, rel.targetTable));
+          if (!target) break;
+          if (!checkedPrefixes.has(prefix)) {
+            checkedPrefixes.add(prefix);
+            if (rel.kind === "asof") {
+              const recOverride = resolveRecordedAtOverride(prefix, rel.name, recordedAt);
+              const recRightCol = rel.recordedAt?.right ?? target.frame.roles().roles.recordedAt?.column;
+              if (recOverride !== undefined && recRightCol === undefined) {
+                check("recordedAt", () =>
+                  fail(
+                    "E-ROLE",
+                    `Asof relation ${JSON.stringify(rel.name)} cannot apply recordedAt cutoff because neither the relation nor target table ${tableKey(target.database, target.table)} declares a recordedAt column.`,
+                  ),
+                );
+              }
+            }
+          }
+          cur = target;
+        }
+      }
     }
 
     if (obj["timeRange"] !== undefined) {
@@ -3209,7 +3519,8 @@ function validateRequestCore(
             suggestion: "Pass `on`, or declare the eventTime role with withRoles({ eventTime: column }).",
           });
         }
-        const timeRt = validateColumnOrPath(internals, tbl, timeCol, undefined, "AnalyticalRequest.timeRange", "none");
+        if (onCol !== undefined && onRt === undefined) return;
+        const timeRt = onRt ?? (timeCol in tbl.frame.c ? tbl.frame.c[timeCol]!.rt : validateColumnOrPath(internals, tbl, timeCol, undefined, "AnalyticalRequest.timeRange", "none"));
         if (timeRt.kind !== "time" && timeRt.kind !== "date") {
           fail("E-TYPE", `AnalyticalRequest.timeRange requires a date or time column, not ${timeRt.text || timeRt.kind}.`);
         }
@@ -3223,7 +3534,29 @@ function validateRequestCore(
     let boundedSpanNs: bigint | undefined;
     let windowPath = "timeRange";
     if (typeof obj["last"] === "string" && obj["last"]) {
-      const lastNs = check("last", () => BigInt(fixedDuration(obj["last"]).ns));
+      const lastNs = check("last", () => {
+        const dur = fixedDuration(obj["last"]);
+        if (!timeCol) {
+          if (onCol === undefined) {
+            fail("E-ROLE", "AnalyticalRequest.last requires a time column, but no `on` field was passed and the table has no eventTime role.", {
+              suggestion: "Pass `on`, or declare the eventTime role with withRoles({ eventTime: column }).",
+            });
+          }
+          return BigInt(dur.ns);
+        }
+        if (onCol === undefined || onRt !== undefined) {
+          const tRt = onRt ?? (timeCol in tbl.frame.c ? tbl.frame.c[timeCol]!.rt : undefined);
+          if (tRt) {
+            if (tRt.kind !== "date" && tRt.kind !== "time") {
+              fail("E-TYPE", `AnalyticalRequest.last requires a date or time column, not ${tRt.text || tRt.kind}.`);
+            }
+            if (tRt.kind === "date" && typeof obj["tz"] === "string" && obj["tz"]) {
+              tzName(obj["tz"]);
+            }
+          }
+        }
+        return BigInt(dur.ns);
+      });
       if (lastNs !== undefined && (boundedSpanNs === undefined || lastNs < boundedSpanNs)) {
         boundedSpanNs = lastNs;
         windowPath = "last";
@@ -3278,7 +3611,7 @@ function validateRequestCore(
               suggestion: "Pass a different compare.suffix or rename the colliding measure or group key.",
             });
           }
-          const prevRt = nullable(rt, true);
+          const prevRt = SCALAR_LIT.test(rt.kind) ? nullable(rt, true) : rt;
           compareMeasureRts.set(prevName, prevRt);
           outputColRts.set(prevName, prevRt);
           if (isNumeric(rt)) {
@@ -3437,6 +3770,15 @@ function validateRequestCore(
     check("totals", () => {
       if (typeof obj["totals"] !== "boolean") fail("E-IR", "AnalyticalRequest.totals must be a boolean.");
       totals = obj["totals"] as boolean;
+      if (totals === true && groupColRts.size > 0) {
+        for (const [name, rt] of groupColRts) {
+          if (!SCALAR_LIT.test(rt.kind) || !rt.text) {
+            fail("E-TYPE", `AnalyticalRequest.totals cannot null-fill non-scalar group key ${JSON.stringify(name)} of type ${rt.text || rt.kind} (S8).`, {
+              suggestion: "Group by scalar columns when using totals: true (ClickHouse cannot make Array, Map, Tuple, or JSON Nullable).",
+            });
+          }
+        }
+      }
     });
   }
 
@@ -3751,6 +4093,67 @@ function isDimensionDefObj(v: unknown): v is Record<string, unknown> {
 
 const TABLE_DEF_KEYS = /* @__PURE__ */ new Set(["measures", "dimensions", "relations", "unique", "roles"]);
 
+const ROLE_KEYS = [
+  "entityKeys",
+  "eventTime",
+  "tieBreakSeq",
+  "validInterval",
+  "knownAt",
+  "recordedAt",
+  "assumedLag",
+  "measures",
+  "dimensions",
+  "identifiers",
+  "lateness",
+  "appendOnly",
+  "uniqueOrder",
+  "uniqueKeys",
+  "concordance",
+  "assumptions",
+] as const;
+const TIMED_ROLE_KEYS = /* @__PURE__ */ new Set<string>(["tieBreakSeq", "assumedLag", "lateness", "uniqueOrder"]);
+const IDENTIFY_ROLE_KEYS = /* @__PURE__ */ new Set<string>(["tieBreakSeq", "uniqueOrder", "uniqueKeys"]);
+
+function mergeDeclaredRoles(base: Roles | undefined, over: Roles): Roles {
+  if (!base) return over;
+  const out: Record<string, unknown> = {};
+  const eventTimeReplaced = over.eventTime !== undefined && base.eventTime !== undefined && over.eventTime !== base.eventTime;
+  const entityKeysReplaced =
+    over.entityKeys !== undefined &&
+    base.entityKeys !== undefined &&
+    canonicalText(over.entityKeys) !== canonicalText(base.entityKeys);
+  for (const key of ROLE_KEYS) {
+    const bv = base[key];
+    const ov = over[key];
+    if (key === "measures" || key === "dimensions" || key === "identifiers") {
+      if (bv === undefined && ov === undefined) continue;
+      const merged = new Map<string, unknown>((bv as readonly (readonly [string, unknown])[] | undefined) ?? []);
+      for (const [col, val] of (ov as readonly (readonly [string, unknown])[] | undefined) ?? []) {
+        merged.set(col, val);
+      }
+      out[key] = Object.freeze([...merged].map(([c, v]) => Object.freeze([c, v] as const)));
+    } else if (key === "assumptions") {
+      if (bv === undefined && ov === undefined) continue;
+      const seen = new Set<string>();
+      const merged: string[] = [];
+      for (const claim of [...((bv as readonly string[] | undefined) ?? []), ...((ov as readonly string[] | undefined) ?? [])]) {
+        if (!seen.has(claim)) {
+          seen.add(claim);
+          merged.push(claim);
+        }
+      }
+      out[key] = Object.freeze(merged);
+    } else if (ov !== undefined) {
+      out[key] = ov;
+    } else if (bv !== undefined) {
+      if (eventTimeReplaced && TIMED_ROLE_KEYS.has(key)) continue;
+      if (entityKeysReplaced && IDENTIFY_ROLE_KEYS.has(key)) continue;
+      out[key] = bv;
+    }
+  }
+  return Object.freeze(out) as Roles;
+}
+
 function buildInternals(source: unknown, overlay?: unknown): ModelInternals {
   const baseInternals = source !== null && typeof source === "object" ? MODELS.get(source) : undefined;
   const isCatalog = !baseInternals && source !== null && typeof source === "object" && "db" in source && "catalogVersion" in source;
@@ -3881,7 +4284,8 @@ function buildInternals(source: unknown, overlay?: unknown): ModelInternals {
       let declaredRoles: Roles | undefined = baseEntry?.roles;
       if (over?.roles !== undefined) {
         frame = frame.withRoles(over.roles);
-        declaredRoles = (frame.node as Extract<PlanNode, { kind: "annotate" }>).roles;
+        const overRoles = (frame.node as Extract<PlanNode, { kind: "annotate" }>).roles;
+        declaredRoles = mergeDeclaredRoles(declaredRoles, overRoles);
       }
 
       const uniqueList: (readonly string[])[] = [];
@@ -4309,8 +4713,20 @@ function hasDomainContent(domain: { readonly list?: unknown; readonly range?: un
   return domain.list !== undefined || domain.range !== undefined || domain.pattern !== undefined || domain.length !== undefined || domain.labels !== undefined;
 }
 
+function computeCompareDeltaTypeText(rt: RType): string | undefined {
+  if (!isNumeric(rt) || !rt.text) return undefined;
+  try {
+    const currEx = new Ex(Object.freeze({ kind: "col", name: "_c" }), "row", rt, false);
+    const prevEx = new Ex(Object.freeze({ kind: "col", name: "_p" }), "row", nullable(rt, true), false);
+    return currEx.sub(prevEx).rt.text || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function describeInternals(internals: ModelInternals): ModelDescription {
-  return Object.freeze({
+  const hints = new Map<string, ModelTableSchemaHint>();
+  const desc: ModelDescription = Object.freeze({
     tables: Object.freeze(
       internals.ordered.map((e) => {
         const info = e.frame.info();
@@ -4328,7 +4744,89 @@ function describeInternals(internals: ModelInternals): ModelDescription {
             }),
           ),
         );
-        const roleByCol = new Map(e.frame.roles().roles.measures ?? []);
+        const frameRoles = e.frame.roles().roles;
+        const roleByCol = new Map(frameRoles.measures ?? []);
+
+        const measureHints = new Map<string, ModelMeasureSchemaHint>();
+        for (const m of e.measures.values()) {
+          const deltaTypeText = computeCompareDeltaTypeText(m.rt);
+          measureHints.set(m.name, {
+            typeText: m.rt.text,
+            nullable: m.rt.nullable,
+            numeric: isNumeric(m.rt),
+            ...(deltaTypeText !== undefined ? { deltaTypeText } : {}),
+          });
+        }
+        const dimHints = new Map<string, ModelDimSchemaHint>();
+        for (const d of e.dimensions.values()) {
+          dimHints.set(d.name, { typeText: d.rt.text, nullable: d.rt.nullable });
+        }
+        const relHowHints = new Map<string, "left" | "inner">();
+        for (const r of e.relations.values()) {
+          relHowHints.set(r.name, r.how);
+        }
+        const rollupRoleHints = new Map<string, ModelRollupSchemaHint>();
+        for (const [colName, role] of roleByCol) {
+          if (!(colName in e.frame.c)) continue;
+          const baseRt = e.frame.c[colName]!.rt;
+          if (role.kind === "additive") {
+            const rollable = isNumeric(baseRt) || baseRt.kind === "bool" || baseRt.kind === "any";
+            const outRt = rollable && baseRt.kind !== "any" ? sumType(baseRt) : baseRt;
+            const deltaTypeText = computeCompareDeltaTypeText(outRt);
+            rollupRoleHints.set(colName, {
+              typeText: outRt.text,
+              nullable: outRt.nullable,
+              numeric: isNumeric(outRt),
+              ...(deltaTypeText !== undefined ? { deltaTypeText } : {}),
+              rollable,
+            });
+          } else if (role.kind === "ratio") {
+            const hasDen = role.denominator in e.frame.c;
+            const hasNum = role.numerator in e.frame.c;
+            let outRt: RType = nullable(t.Float64.rt, true);
+            if (hasNum && hasDen) {
+              try {
+                outRt = e.frame.col(role.numerator).sum().div(e.frame.col(role.denominator).sum()).rt;
+              } catch {
+                outRt = nullable(t.Float64.rt, true);
+              }
+            }
+            const deltaTypeText = computeCompareDeltaTypeText(outRt);
+            rollupRoleHints.set(colName, {
+              typeText: outRt.text,
+              nullable: true,
+              numeric: isNumeric(outRt),
+              ...(deltaTypeText !== undefined ? { deltaTypeText } : {}),
+              rollable: hasDen,
+            });
+          } else if (role.kind === "snapshot") {
+            const widened = isNumeric(baseRt) ? sumType(baseRt) : baseRt;
+            const outRt = nullable(widened, true);
+            const deltaTypeText = computeCompareDeltaTypeText(outRt);
+            rollupRoleHints.set(colName, {
+              typeText: outRt.text,
+              nullable: true,
+              numeric: isNumeric(outRt),
+              ...(deltaTypeText !== undefined ? { deltaTypeText } : {}),
+              rollable: true,
+            });
+          } else {
+            rollupRoleHints.set(colName, {
+              typeText: baseRt.text,
+              nullable: baseRt.nullable,
+              numeric: isNumeric(baseRt),
+              rollable: false,
+            });
+          }
+        }
+        hints.set(tableKey(e.database, e.table), {
+          ...(frameRoles.eventTime !== undefined ? { eventTime: frameRoles.eventTime } : {}),
+          measures: measureHints,
+          dimensions: dimHints,
+          relationHow: relHowHints,
+          rollupRoles: rollupRoleHints,
+        });
+
         return Object.freeze({
           database: e.database,
           table: e.table,
@@ -4365,6 +4863,8 @@ function describeInternals(internals: ModelInternals): ModelDescription {
       }),
     ),
   });
+  registerModelSchemaHints(desc, hints);
+  return desc;
 }
 
 function createModelImpl(source: unknown, overlay?: unknown): SemanticModel<any, any> {
