@@ -802,6 +802,8 @@ test("§5.6, L1 [fixture]: packs/analytics enforces strict takes() allowlists, f
     sessionize({ gap: "30m" }),
     dauMau(),
     abTest(),
+    attribution(convsTbl),
+    attribution(convsTbl, {}),
   ];
   for (const fn of [funnelFn, ...localEnabledFns]) {
     for (const bad of badFrames) {
@@ -812,7 +814,10 @@ test("§5.6, L1 [fixture]: packs/analytics enforces strict takes() allowlists, f
   expectErr(() => (funnelFn as (f: unknown) => unknown)(localFrame), "E-TYPE", /Date, DateTime/);
   for (const bad of badFrames) {
     expectErr(() => attribution(bad as never, convsTbl), "E-TYPE", /Frame/);
-    expectErr(() => attribution(touchesTbl, bad as never), "E-TYPE", /Frame/);
+    if (bad !== undefined && !(typeof bad === "object" && bad !== null && !Array.isArray(bad))) {
+      expectErr(() => attribution(touchesTbl, bad as never), "E-TYPE", /Frame/);
+    }
+    expectErr(() => attribution(touchesTbl, bad as never, {}), "E-TYPE", /Frame/);
   }
 
   // 6. Fuzz inputs across all 7 exports: zero raw TypeError / RangeError / ReferenceError ever!
@@ -1653,6 +1658,62 @@ test("§5.6, L1, L10 [fixture]: dual-mode analytics transforms match pipe SQL, p
   assert.throws(() => (funnel as (...a: unknown[]) => unknown)(funnelEvents), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
   assert.throws(() => (retention as (...a: unknown[]) => unknown)(retEvents), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
 });
+
+test("§5.6, L1, L10 [fixture]: (#676, decision 0228) analytics.attribution supports curried touches.pipe(attribution(conversions, opts?)) on Frame and LocalFrame", () => {
+  const srvTouches = tableRef(DB, "ana676_t", { user_id: t.String, timestamp: t.DateTime("UTC"), channel: t.String });
+  const srvConvs = tableRef(DB, "ana676_c", { user_id: t.String, timestamp: t.DateTime("UTC"), rev: t.Float64 });
+  const opts = { model: "time_decay", window: "14d", halfLife: "3d", value: "rev" } as const;
+
+  const directDefault = attribution(srvTouches, srvConvs);
+  const pipedDefault = srvTouches.pipe(attribution(srvConvs));
+  assert.deepEqual(directDefault.sql(), pipedDefault.sql());
+  assert.equal(planHash(directDefault.toIR()), planHash(pipedDefault.toIR()));
+
+  const directOpts = attribution(srvTouches, srvConvs, opts);
+  const pipedOpts = srvTouches.pipe(attribution(srvConvs, opts));
+  assert.deepEqual(directOpts.sql(), pipedOpts.sql());
+  assert.equal(planHash(directOpts.toIR()), planHash(pipedOpts.toIR()));
+
+  const locTouches = toLocal(
+    fromRows(
+      [
+        { user_id: "u1", timestamp: "2026-01-01T00:00:00Z", channel: "seo" },
+        { user_id: "u1", timestamp: "2026-01-04T00:00:00Z", channel: "paid" },
+      ],
+      { columns: { user_id: t.String, timestamp: t.DateTime("UTC"), channel: t.String } },
+    ),
+  );
+  const locConvs = toLocal(
+    fromRows([{ user_id: "u1", timestamp: "2026-01-05T00:00:00Z", rev: 100 }], {
+      columns: { user_id: t.String, timestamp: t.DateTime("UTC"), rev: t.Float64 },
+    }),
+  );
+
+  const locPipedDefault = locTouches.pipe(attribution(locConvs));
+  const locPipedOpts = locTouches.pipe(attribution(locConvs, opts));
+  const _checkLocPipedDefault: LocalFrame<any> = locPipedDefault;
+  const _checkLocPipedOpts: LocalFrame<any> = locPipedOpts;
+  void _checkLocPipedDefault;
+  void _checkLocPipedOpts;
+  assert.deepEqual(attribution(locTouches, locConvs).collect().toObjects(), locPipedDefault.collect().toObjects());
+  assert.deepEqual(attribution(locTouches, locConvs, opts).collect().toObjects(), locPipedOpts.collect().toObjects());
+
+  // @ts-expect-error cannot pipe server Frame touches into LocalFrame curried attribution
+  const _badCurriedMix = (): unknown => srvTouches.pipe(attribution(locConvs, opts));
+  assert.equal(typeof _badCurriedMix, "function");
+
+  // Runtime validation in curried mode: non-Frame, unknown options, bad model/window/halfLife, extra args
+  assert.throws(() => (attribution as (...a: unknown[]) => unknown)(), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (attribution as (...a: unknown[]) => unknown)(42), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (attribution as (...a: unknown[]) => unknown)(srvConvs, { bogus: 1 }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (attribution as (...a: unknown[]) => unknown)(srvConvs, { model: "linear" }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (attribution as (...a: unknown[]) => unknown)(srvConvs, { window: "0s" }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (attribution as (...a: unknown[]) => unknown)(srvConvs, { halfLife: "0s" }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (attribution as (...a: unknown[]) => unknown)(srvConvs, 42), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (attribution as (...a: unknown[]) => unknown)(srvTouches, srvConvs, {}, "extra"), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (attribution(srvConvs) as (...a: unknown[]) => unknown)(42), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+});
+
 
 
 

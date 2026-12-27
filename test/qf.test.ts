@@ -2931,10 +2931,13 @@ test("§5.6 [fixture]: packs/qf validates Frame arguments across direct function
   });
   const badFrames: unknown[] = [undefined, null, 123, "frame", {}, []];
 
-  // 1. Direct Frame-taking functions reject non-Frame args with E-TYPE (decision 0190)
+  // 1. Direct Frame-taking functions reject non-Frame args with E-TYPE (decision 0190, decision 0228)
   for (const bad of badFrames) {
     expectTypeErr(() => executionVsMid(bad as never, f), /Frame/);
-    expectTypeErr(() => executionVsMid(f, bad as never), /Frame/);
+    if (bad !== undefined && !(typeof bad === "object" && bad !== null && !Array.isArray(bad))) {
+      expectTypeErr(() => executionVsMid(f, bad as never), /Frame/);
+    }
+    expectTypeErr(() => executionVsMid(f, bad as never, {}), /Frame/);
     expectTypeErr(() => stressGrid(bad as never, f), /Frame/);
     if (bad !== undefined && !(typeof bad === "object" && bad !== null && !Array.isArray(bad))) {
       expectTypeErr(() => stressGrid(f, bad as never), /Frame/);
@@ -2942,7 +2945,7 @@ test("§5.6 [fixture]: packs/qf validates Frame arguments across direct function
     expectTypeErr(() => stressGrid(f, bad as never, {}), /Frame/);
   }
 
-  // 2. All FrameFn closures (including curried stressGrid & all-constant solver configs) reject non-Frame args with E-TYPE
+  // 2. All FrameFn closures (including curried executionVsMid/stressGrid & all-constant solver configs) reject non-Frame args with E-TYPE
   type ValS = {
     readonly sym: { readonly dtype: any; readonly nullable: false };
     readonly ts: { readonly dtype: any; readonly nullable: false };
@@ -2951,6 +2954,8 @@ test("§5.6 [fixture]: packs/qf validates Frame arguments across direct function
     readonly ask: { readonly dtype: any; readonly nullable: false };
   };
   const frameFns: readonly ((frame: unknown) => unknown)[] = [
+    executionVsMid(f) as never,
+    executionVsMid(f, {}) as never,
     stressGrid(f) as never,
     stressGrid(f, {}) as never,
     withBsGreeks({ spot: 100, strike: 100, rate: 0.05, vol: 0.2, time: 1 }) as never,
@@ -4247,6 +4252,61 @@ test("§5.6, §5.7, L9, L11 [fixture]: (#669, decision 0223) qf.diff supports co
   assert.equal(typeof _badSgMix2, "function");
   assert.equal(typeof _badSgMix3, "function");
 });
+
+test("§5.6, L1, L10 [fixture]: (#676, decision 0228) qf.executionVsMid supports curried trades.pipe(executionVsMid(quotes, opts?)) on Frame and LocalFrame", () => {
+  const srvTrades = tableRef(DB, "qf676_tr", { sym: t.String, ts: t.DateTime("UTC"), px: t.Float64, side: t.String });
+  const srvQuotes = tableRef(DB, "qf676_qt", { sym: t.String, ts: t.DateTime("UTC"), bid: t.Float64, ask: t.Float64 });
+  const opts = { on: "sym", time: "ts", side: "side", price: "px", bid: "bid", ask: "ask" } as const;
+
+  const directDefault = executionVsMid(srvTrades, srvQuotes);
+  const pipedDefault = srvTrades.pipe(executionVsMid(srvQuotes));
+  assert.deepEqual(directDefault.sql(), pipedDefault.sql());
+  assert.equal(planHash(directDefault.toIR()), planHash(pipedDefault.toIR()));
+
+  const directOpts = executionVsMid(srvTrades, srvQuotes, opts);
+  const pipedOpts = srvTrades.pipe(executionVsMid(srvQuotes, opts));
+  assert.deepEqual(directOpts.sql(), pipedOpts.sql());
+  assert.equal(planHash(directOpts.toIR()), planHash(pipedOpts.toIR()));
+
+  const locTrades = toLocal(
+    fromRows(
+      [
+        { sym: "AAPL", ts: "2026-01-01T10:00:05Z", px: 100.2, side: "buy" },
+        { sym: "AAPL", ts: "2026-01-01T10:00:10Z", px: 100.0, side: "sell" },
+      ],
+      { columns: { sym: t.String, ts: t.DateTime("UTC"), px: t.Float64, side: t.String } },
+    ),
+  );
+  const locQuotes = toLocal(
+    fromRows([{ sym: "AAPL", ts: "2026-01-01T10:00:00Z", bid: 100.0, ask: 100.2 }], {
+      columns: { sym: t.String, ts: t.DateTime("UTC"), bid: t.Float64, ask: t.Float64 },
+    }),
+  );
+
+  const locDirect = executionVsMid(locTrades, locQuotes, opts);
+  const locPiped = locTrades.pipe(executionVsMid(locQuotes, opts));
+  const locPipedDefault = locTrades.pipe(executionVsMid(locQuotes));
+  const _checkLocPiped: LocalFrame<any> = locPiped;
+  const _checkLocPipedDefault: LocalFrame<any> = locPipedDefault;
+  void _checkLocPiped;
+  void _checkLocPipedDefault;
+  assert.deepEqual(locDirect.collect().toObjects(), locPiped.collect().toObjects());
+  assert.deepEqual(executionVsMid(locTrades, locQuotes).collect().toObjects(), locPipedDefault.collect().toObjects());
+
+  // @ts-expect-error cannot pipe server Frame trades into LocalFrame curried executionVsMid
+  const _badCurriedMix = (): unknown => srvTrades.pipe(executionVsMid(locQuotes, opts));
+  assert.equal(typeof _badCurriedMix, "function");
+
+  // Runtime validation in curried mode: non-Frame, unknown options, bad time option, extra args
+  assert.throws(() => (executionVsMid as (...a: unknown[]) => unknown)(), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (executionVsMid as (...a: unknown[]) => unknown)(42), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (executionVsMid as (...a: unknown[]) => unknown)(srvQuotes, { bogus: 1 }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (executionVsMid as (...a: unknown[]) => unknown)(srvQuotes, { time: ["a"] }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (executionVsMid as (...a: unknown[]) => unknown)(srvQuotes, 42), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (executionVsMid as (...a: unknown[]) => unknown)(srvTrades, srvQuotes, {}, "extra"), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (executionVsMid(srvQuotes) as (...a: unknown[]) => unknown)(42), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+});
+
 
 
 

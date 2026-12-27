@@ -26,8 +26,9 @@ export const topTowns = catalog<Chdf>(snapshot)
   .groupBy("town")
   .agg((r) => ({
     sales: count(),
-    medianPrice: r.price.quantile(0.5),
+    priceQuantiles: r.price.quantiles([0.5, 0.9]),
     meanPrice: r.price.mean(),
+    topDistricts: r.district.topK(3),
   }))
   .sortBy(desc("sales"))
   .limit(10);

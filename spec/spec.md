@@ -602,7 +602,7 @@ All escape-hatch outputs are marked **opaque**: roles are dropped (L12), `checkC
 ### 5.6 Extension contract
 
 Packs are modules of pure functions following one of three patterns:
-- Frame transforms: dual-mode functions supporting both curried composition (`frame.pipe(ts.ohlcv({ ... }))`) and direct invocation (`ts.ohlcv(frame, { ... })`) on both `Frame` and `LocalFrame`, preserving `Frame` vs `LocalFrame` return types and full static schema inference (decision 0220). Multi-frame domain pack transforms likewise accept `Frame` or `LocalFrame` pairs of matching execution kind, preserve `Frame` vs `LocalFrame` return types, and reject mixed `Frame`/`LocalFrame` arguments at compile time (decision 0223).
+- Frame transforms: dual-mode functions supporting both curried composition (`frame.pipe(ts.ohlcv({ ... }))`) and direct invocation (`ts.ohlcv(frame, { ... })`) on both `Frame` and `LocalFrame`, preserving `Frame` vs `LocalFrame` return types and full static schema inference (decision 0220). Multi-frame domain pack transforms likewise support both direct (`pack.fn(left, right, opts?)`) and curried (`left.pipe(pack.fn(right, opts?))`) invocation over `Frame` or `LocalFrame` pairs of matching execution kind, preserve `Frame` vs `LocalFrame` return types, and reject mixed `Frame`/`LocalFrame` arguments at compile time (decisions 0223, 0228).
 - Expression builders: `(...exprs) => Expr`, composed inline such as `qf.bsPrice({ spot: r.spot, ... })`.
 - Optional role overlays (§8). Pack-defined custom advisories are not part of 1.0.
 

@@ -1,7 +1,9 @@
 import type {
   Agg,
+  AnyFrame,
   Frame,
   FrameFn,
+  LocalFrame,
   NumericKey,
   Schema,
   TFloat,
@@ -24,12 +26,13 @@ import type {
 } from "./types.ts";
 import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
-import { takes } from "../../takes.ts";
-import { dualFrame, isDecimalCol, requireCol, requireFrame, requirePrefix } from "../_cols.ts";
+import { given, takes } from "../../takes.ts";
+import { dualFrame, isDecimalCol, isFrameLike, requireCol, requireFrame, requirePrefix } from "../_cols.ts";
 import {
   asFloatExpr,
   frameColsOf,
   hasColNamed,
+  isPlainRecord,
   nonAdditiveRole,
   nonInferredEntityKeys,
   resolveTimeCol,
@@ -39,11 +42,47 @@ import { aggGuard, asc, lit, rejectWindowAndRows, t, when } from "./helpers.ts";
 
 // Microstructure & portfolio return transforms.
 
-/**
- * Join `trades` to `quotes` with a causal backward `asofJoin` and compute quote `mid`, `spread`,
- * signed `slippage` (`+1` for buy, `-1` for sell), and `slippage_bps` (`spec/contracts.ts` §12).
- */
-export const executionVsMid: <
+const EXECUTION_VS_MID_KEYS = [
+  "on",
+  "time",
+  "side",
+  "price",
+  "bid",
+  "ask",
+  "tolerance",
+  "tieBreak",
+  "suffix",
+] as const;
+
+function validateExecutionVsMidOptions(opts: ExecutionVsMidOptions): void {
+  if (opts.on !== undefined) {
+    if (Array.isArray(opts.on)) {
+      for (const c of opts.on) ident(c as string);
+    } else {
+      ident(opts.on as string);
+    }
+  }
+  if (opts.time !== undefined) {
+    if (typeof opts.time === "string") {
+      ident(opts.time);
+    } else if (Array.isArray(opts.time) && opts.time.length === 2) {
+      ident(opts.time[0] as string);
+      ident(opts.time[1] as string);
+    } else {
+      fail("E-TYPE", "qf.executionVsMid({ time }) must be a column name or [leftTime, rightTime] pair.");
+    }
+  }
+  if (opts.price !== undefined) ident(opts.price);
+  if (opts.bid !== undefined) ident(opts.bid);
+  if (opts.ask !== undefined) ident(opts.ask);
+  if (opts.side !== undefined) ident(opts.side);
+  if (opts.tieBreak !== undefined && opts.tieBreak !== "unique") {
+    const tbList = Array.isArray(opts.tieBreak) ? opts.tieBreak : [opts.tieBreak];
+    for (const c of tbList) ident(c as string);
+  }
+}
+
+function buildExecutionVsMid<
   L extends FrameLike,
   R extends MatchingFrame<L>,
   const On extends string = "sym",
@@ -54,10 +93,121 @@ export const executionVsMid: <
 >(
   trades: L,
   quotes: R,
-  opts?: ExecutionVsMidOptions<On, RS, P, B, A>,
-) => SameFrame<L, ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>> = /* @__PURE__ */ takes(
-  "qf.executionVsMid",
-  "3 on time side price bid ask tolerance tieBreak suffix",
+  opts: ExecutionVsMidOptions<On, RS, P, B, A> = {},
+): SameFrame<L, ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>> {
+  const tradesFrame = requireFrame(trades, "qf.executionVsMid", "trades");
+  const quotesFrame = requireFrame(quotes, "qf.executionVsMid", "quotes");
+  const on =
+    opts.on !== undefined
+      ? opts.on
+      : (() => {
+          const tradeKeys = nonInferredEntityKeys(tradesFrame);
+          const quoteCols = frameColsOf(quotesFrame);
+          if (tradeKeys && (quoteCols.length === 0 || tradeKeys.every((k) => hasColNamed(quotesFrame, k)))) {
+            return tradeKeys;
+          }
+          return "sym";
+        })();
+  const time =
+    opts.time !== undefined
+      ? opts.time
+      : ([resolveTimeCol(tradesFrame, undefined, "ts"), resolveTimeCol(quotesFrame, undefined, "ts")] as const);
+  const priceCol = ident(opts.price ?? "px");
+  const bidCol = ident(opts.bid ?? "bid");
+  const askCol = ident(opts.ask ?? "ask");
+  const sideCol = opts.side ? ident(opts.side) : undefined;
+  const tieBreak = opts.tieBreak ?? "unique";
+
+  const onList = Array.isArray(on) ? on.map(ident) : [ident(on as string)];
+  const [leftTime, rightTime] =
+    typeof time === "string"
+      ? [ident(time), ident(time)]
+      : Array.isArray(time) && time.length === 2
+        ? [ident(time[0]), ident(time[1])]
+        : fail("E-TYPE", "qf.executionVsMid({ time }) must be a column name or [leftTime, rightTime] pair.");
+  for (const c of onList) {
+    requireCol(tradesFrame, c, { caller: "qf.executionVsMid", label: "on" });
+    requireCol(quotesFrame, c, { caller: "qf.executionVsMid", label: "on" });
+  }
+  requireCol(tradesFrame, leftTime, { caller: "qf.executionVsMid", label: "time" });
+  requireCol(quotesFrame, rightTime, { caller: "qf.executionVsMid", label: "time" });
+  const pxMeta = requireCol(tradesFrame, priceCol, { numeric: true, caller: "qf.executionVsMid", label: "price" });
+  if (sideCol) requireCol(tradesFrame, sideCol, { caller: "qf.executionVsMid", label: "side" });
+  const bidMeta = requireCol(quotesFrame, bidCol, { numeric: true, caller: "qf.executionVsMid", label: "bid" });
+  const askMeta = requireCol(quotesFrame, askCol, { numeric: true, caller: "qf.executionVsMid", label: "ask" });
+  if (tieBreak !== "unique") {
+    const tbList = Array.isArray(tieBreak) ? tieBreak : [tieBreak];
+    for (const c of tbList) requireCol(quotesFrame, c, { caller: "qf.executionVsMid", label: "tieBreak" });
+  }
+
+  const priceInputs = [pxMeta, bidMeta, askMeta];
+  const useDecimal =
+    priceInputs.some(isDecimalCol) &&
+    priceInputs.every((c) => c !== undefined && (c.rt.kind === "decimal" || c.rt.kind === "int")) &&
+    Math.max(...priceInputs.map((c) => c?.rt.scale ?? 0)) <= 36;
+
+  const joined = tradesFrame.untyped().asofJoin(quotesFrame.untyped(), {
+    on: onList,
+    time: [leftTime, rightTime],
+    direction: "backward",
+    how: "left",
+    tieBreak,
+    ...(opts.tolerance !== undefined ? { tolerance: opts.tolerance } : {}),
+    ...(opts.suffix !== undefined ? { suffix: opts.suffix } : {}),
+  });
+
+  const out = joined.assign((r) => {
+    if (useDecimal) {
+      const bid = r[bidCol]!;
+      const ask = r[askCol]!;
+      const px = r[priceCol]!;
+      const mid = bid.add(ask).mul(lit("0.5", t.Decimal(2, 1)));
+      const spread = ask.sub(bid);
+      const rawSlip = px.sub(mid);
+      const slippage = sideCol
+        ? when([[r[sideCol]!.cast(t.String).str.lower().eq("sell"), rawSlip.neg()]], rawSlip)
+        : rawSlip;
+      const midF = mid.cast(t.Float64);
+      const slipF = slippage.cast(t.Float64);
+      const slippageBps = when([[midF.notNull().and(midF.gt(0)).and(slipF.notNull()), slipF.div(midF).mul(10_000)]], null);
+      return {
+        mid,
+        spread,
+        slippage,
+        slippage_bps: slippageBps,
+      };
+    }
+    const bid = r[bidCol]!.cast(t.Float64).nanToNull();
+    const ask = r[askCol]!.cast(t.Float64).nanToNull();
+    const px = r[priceCol]!.cast(t.Float64).nanToNull();
+    const mid = bid.add(ask).mul(0.5);
+    const spread = ask.sub(bid);
+    const rawSlip = px.sub(mid);
+    const slippage = sideCol
+      ? when([[r[sideCol]!.cast(t.String).str.lower().eq("sell"), rawSlip.neg()]], rawSlip)
+      : rawSlip;
+    const slippageBps = when([[mid.notNull().and(mid.gt(0)).and(slippage.notNull()), slippage.div(mid).mul(10_000)]], null);
+    return {
+      mid,
+      spread,
+      slippage,
+      slippage_bps: slippageBps,
+    };
+  });
+
+  return withOptionalRoles(out, {
+    measures: Object.freeze([
+      Object.freeze(["mid", nonAdditiveRole("Quote midpoint price cannot be summed across trades.")] as const),
+      Object.freeze(["spread", nonAdditiveRole("Bid-ask spread cannot be summed across trades.")] as const),
+      Object.freeze(["slippage_bps", nonAdditiveRole("Basis-point execution slippage cannot be summed or naively averaged without notional weighting.")] as const),
+    ]),
+  }).typed<ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>>() as unknown as SameFrame<
+    L,
+    ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>
+  >;
+}
+
+export interface ExecutionVsMidFn {
   <
     L extends FrameLike,
     R extends MatchingFrame<L>,
@@ -69,120 +219,54 @@ export const executionVsMid: <
   >(
     trades: L,
     quotes: R,
-    opts: ExecutionVsMidOptions<On, RS, P, B, A> = {},
-  ): SameFrame<L, ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>> => {
-    const tradesFrame = requireFrame(trades, "qf.executionVsMid", "trades");
-    const quotesFrame = requireFrame(quotes, "qf.executionVsMid", "quotes");
-    const on =
-      opts.on !== undefined
-        ? opts.on
-        : (() => {
-            const tradeKeys = nonInferredEntityKeys(tradesFrame);
-            const quoteCols = frameColsOf(quotesFrame);
-            if (tradeKeys && (quoteCols.length === 0 || tradeKeys.every((k) => hasColNamed(quotesFrame, k)))) {
-              return tradeKeys;
-            }
-            return "sym";
-          })();
-    const time =
-      opts.time !== undefined
-        ? opts.time
-        : ([resolveTimeCol(tradesFrame, undefined, "ts"), resolveTimeCol(quotesFrame, undefined, "ts")] as const);
-    const priceCol = ident(opts.price ?? "px");
-    const bidCol = ident(opts.bid ?? "bid");
-    const askCol = ident(opts.ask ?? "ask");
-    const sideCol = opts.side ? ident(opts.side) : undefined;
-    const tieBreak = opts.tieBreak ?? "unique";
+    opts?: ExecutionVsMidOptions<On, RS, P, B, A>,
+  ): SameFrame<L, ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>>;
+  <
+    R extends FrameLike,
+    const On extends string = "sym",
+    const RS extends string = "_right",
+    const P extends string = "px",
+    const B extends string = "bid",
+    const A extends string = "ask",
+  >(
+    quotes: R,
+    opts?: ExecutionVsMidOptions<On, RS, P, B, A>,
+  ): R extends { readonly sql: unknown }
+    ? <S extends Schema>(trades: Frame<S>) => Frame<ExecutionVsMidSchema<S, SchemaOfFrame<R>, On, RS, P, B, A>>
+    : <S extends Schema>(trades: LocalFrame<S>) => LocalFrame<ExecutionVsMidSchema<S, SchemaOfFrame<R>, On, RS, P, B, A>>;
+}
 
-    const onList = Array.isArray(on) ? on.map(ident) : [ident(on as string)];
-    const [leftTime, rightTime] =
-      typeof time === "string"
-        ? [ident(time), ident(time)]
-        : Array.isArray(time) && time.length === 2
-          ? [ident(time[0]), ident(time[1])]
-          : fail("E-TYPE", "qf.executionVsMid({ time }) must be a column name or [leftTime, rightTime] pair.");
-    for (const c of onList) {
-      requireCol(tradesFrame, c, { caller: "qf.executionVsMid", label: "on" });
-      requireCol(quotesFrame, c, { caller: "qf.executionVsMid", label: "on" });
+/**
+ * Join `trades` to `quotes` with a causal backward `asofJoin` and compute quote `mid`, `spread`,
+ * signed `slippage` (`+1` for buy, `-1` for sell), and `slippage_bps` (`spec/contracts.ts` §12).
+ * Supports both direct `qf.executionVsMid(trades, quotes, opts?)` and curried `trades.pipe(qf.executionVsMid(quotes, opts?))` (decision 0228).
+ */
+export const executionVsMid: ExecutionVsMidFn = /* @__PURE__ */ takes(
+  "qf.executionVsMid",
+  "3 on time side price bid ask tolerance tieBreak suffix",
+  ((...args: unknown[]): unknown => {
+    if (args.length === 0) {
+      requireFrame(undefined, "qf.executionVsMid", "trades");
     }
-    requireCol(tradesFrame, leftTime, { caller: "qf.executionVsMid", label: "time" });
-    requireCol(quotesFrame, rightTime, { caller: "qf.executionVsMid", label: "time" });
-    const pxMeta = requireCol(tradesFrame, priceCol, { numeric: true, caller: "qf.executionVsMid", label: "price" });
-    if (sideCol) requireCol(tradesFrame, sideCol, { caller: "qf.executionVsMid", label: "side" });
-    const bidMeta = requireCol(quotesFrame, bidCol, { numeric: true, caller: "qf.executionVsMid", label: "bid" });
-    const askMeta = requireCol(quotesFrame, askCol, { numeric: true, caller: "qf.executionVsMid", label: "ask" });
-    if (tieBreak !== "unique") {
-      const tbList = Array.isArray(tieBreak) ? tieBreak : [tieBreak];
-      for (const c of tbList) requireCol(quotesFrame, c, { caller: "qf.executionVsMid", label: "tieBreak" });
+    if (args.length === 1) {
+      const quotes = requireFrame(args[0], "qf.executionVsMid", "quotes");
+      return (trades: AnyFrame) => buildExecutionVsMid(trades, quotes, {});
     }
-
-    const priceInputs = [pxMeta, bidMeta, askMeta];
-    const useDecimal =
-      priceInputs.some(isDecimalCol) &&
-      priceInputs.every((c) => c !== undefined && (c.rt.kind === "decimal" || c.rt.kind === "int")) &&
-      Math.max(...priceInputs.map((c) => c?.rt.scale ?? 0)) <= 36;
-
-    const joined = tradesFrame.untyped().asofJoin(quotesFrame.untyped(), {
-      on: onList,
-      time: [leftTime, rightTime],
-      direction: "backward",
-      how: "left",
-      tieBreak,
-      ...(opts.tolerance !== undefined ? { tolerance: opts.tolerance } : {}),
-      ...(opts.suffix !== undefined ? { suffix: opts.suffix } : {}),
-    });
-
-    const out = joined.assign((r) => {
-      if (useDecimal) {
-        const bid = r[bidCol]!;
-        const ask = r[askCol]!;
-        const px = r[priceCol]!;
-        const mid = bid.add(ask).mul(lit("0.5", t.Decimal(2, 1)));
-        const spread = ask.sub(bid);
-        const rawSlip = px.sub(mid);
-        const slippage = sideCol
-          ? when([[r[sideCol]!.cast(t.String).str.lower().eq("sell"), rawSlip.neg()]], rawSlip)
-          : rawSlip;
-        const midF = mid.cast(t.Float64);
-        const slipF = slippage.cast(t.Float64);
-        const slippageBps = when([[midF.notNull().and(midF.gt(0)).and(slipF.notNull()), slipF.div(midF).mul(10_000)]], null);
-        return {
-          mid,
-          spread,
-          slippage,
-          slippage_bps: slippageBps,
-        };
+    if (args.length === 2) {
+      if (isFrameLike(args[1])) {
+        return buildExecutionVsMid(args[0] as AnyFrame, args[1], {});
       }
-      const bid = r[bidCol]!.cast(t.Float64).nanToNull();
-      const ask = r[askCol]!.cast(t.Float64).nanToNull();
-      const px = r[priceCol]!.cast(t.Float64).nanToNull();
-      const mid = bid.add(ask).mul(0.5);
-      const spread = ask.sub(bid);
-      const rawSlip = px.sub(mid);
-      const slippage = sideCol
-        ? when([[r[sideCol]!.cast(t.String).str.lower().eq("sell"), rawSlip.neg()]], rawSlip)
-        : rawSlip;
-      const slippageBps = when([[mid.notNull().and(mid.gt(0)).and(slippage.notNull()), slippage.div(mid).mul(10_000)]], null);
-      return {
-        mid,
-        spread,
-        slippage,
-        slippage_bps: slippageBps,
-      };
-    });
-
-    return withOptionalRoles(out, {
-      measures: Object.freeze([
-        Object.freeze(["mid", nonAdditiveRole("Quote midpoint price cannot be summed across trades.")] as const),
-        Object.freeze(["spread", nonAdditiveRole("Bid-ask spread cannot be summed across trades.")] as const),
-        Object.freeze(["slippage_bps", nonAdditiveRole("Basis-point execution slippage cannot be summed or naively averaged without notional weighting.")] as const),
-      ]),
-    }).typed<ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>>() as unknown as SameFrame<
-      L,
-      ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>
-    >;
-  },
-);
+      if (args[1] === undefined || isPlainRecord(args[1])) {
+        const quotes = requireFrame(args[0], "qf.executionVsMid", "quotes");
+        const opts = given(args[1], "qf.executionVsMid", ...EXECUTION_VS_MID_KEYS) as ExecutionVsMidOptions;
+        validateExecutionVsMidOptions(opts);
+        return (trades: AnyFrame) => buildExecutionVsMid(trades, quotes, opts);
+      }
+      requireFrame(args[1], "qf.executionVsMid", "quotes");
+    }
+    return buildExecutionVsMid(args[0] as AnyFrame, args[1] as AnyFrame, (args[2] ?? {}) as ExecutionVsMidOptions);
+  }) as (...args: never[]) => unknown,
+) as unknown as ExecutionVsMidFn;
 
 /**
  * Causal running peak and drawdown (`<prefix>peak`, `<prefix>drawdown`, `<prefix>drawdown_pct`).

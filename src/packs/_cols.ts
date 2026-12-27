@@ -1,5 +1,5 @@
-// Internal frame, column, prefix & numeric-expression validation helpers shared by packs (`qf`, `macro`, `futures`, `otel`).
-// Never imported by `src/index.ts` (zero bytes in core `@chdf/chdf`).
+// Internal frame, column, prefix & numeric-expression validation helpers shared across packs (`ts`, `qf`, `macro`, `futures`, `otel`, `analytics`, `genai`, `ops`).
+// Pure helpers with zero runtime dependencies beyond core (`classify`, `errors`, `takes`, `types`).
 
 import type { AnyFrame } from "../../spec/contracts.ts";
 import { ident } from "../classify.ts";

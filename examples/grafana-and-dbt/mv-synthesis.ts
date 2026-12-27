@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { count, createModel, desc, rollup, t, tableRef } from "@chdf/chdf";
+import { count, createModel, desc, rollup, t, tableRef, windowFunnel } from "@chdf/chdf";
 import { synthesizeMv } from "@chdf/chdf/seal";
 
 /**
@@ -9,7 +9,7 @@ import { synthesizeMv } from "@chdf/chdf/seal";
  * 1. Let `dbt` build & test upstream mart tables in ClickHouse (for example `analytics.fct_orders`).
  * 2. Run `chdf pull` to snapshot the dbt-owned schema into `catalog.json` + `catalog.d.ts`.
  * 3. Synthesize offline `AggregatingMergeTree` + `MATERIALIZED VIEW` DDL (`synthesizeMv`)
- *    for incremental rollups, or define ratio-safe semantic measures (`createModel`).
+ *    for incremental rollups and `windowFunnel()` conversion funnels, or define ratio-safe semantic measures (`createModel`).
  */
 const ordersTable = tableRef("analytics", "fct_orders", {
   day: t.Date,
@@ -32,6 +32,33 @@ export function buildDbtMaterializedView() {
     database: "analytics",
     tableName: "fct_orders_daily_amt",
     viewName: "fct_orders_daily_mv",
+    partitionBy: "day",
+  });
+}
+
+// First-class `windowFunnel()` (0.4.0) with role-defaulted `eventTime` and incremental MV synthesis.
+const checkoutEvents = tableRef("analytics", "checkout_events", {
+  day: t.Date,
+  user_id: t.UInt64,
+  ts: t.DateTime("UTC"),
+  event: t.LowCardinality(t.String),
+}).withRoles({ eventTime: "ts" });
+
+export const checkoutFunnelSummary = checkoutEvents
+  .groupBy(["day", "user_id"])
+  .agg((r) => ({
+    max_step: windowFunnel({
+      window: "1h",
+      conditions: [r.event.eq("view"), r.event.eq("cart"), r.event.eq("purchase")],
+      mode: "strict_order",
+    }),
+  }));
+
+export function buildCheckoutFunnelMv() {
+  return synthesizeMv(checkoutFunnelSummary, {
+    database: "analytics",
+    tableName: "checkout_funnel_daily_amt",
+    viewName: "checkout_funnel_daily_mv",
     partitionBy: "day",
   });
 }
@@ -77,6 +104,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   console.log(mv.ddl);
   console.log("-- Normalized Merge()-state read query:\n");
   console.log(mv.rollupReadSql);
-  console.log("\n-- Ratio-safe rollup SQL:\n");
+  console.log("\n-- Synthesized windowFunnel() MV DDL:\n");
+  console.log(buildCheckoutFunnelMv().ddl);
+  console.log("-- Ratio-safe rollup SQL:\n");
   console.log(buildRatioSafeSemanticQuery().sql().sql);
 }

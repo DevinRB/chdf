@@ -7,7 +7,8 @@
 
 import * as monaco from "monaco-editor";
 import "../../src/guide-packs.ts";
-import { lookupDoc, type FunctionDoc } from "../../src/guide.ts";
+import { lookupDoc } from "../../src/guide.ts";
+import { pickGuideDoc as pickSharedGuideDoc } from "../../src/hover-format.ts";
 import { cleanTsHoverText, simplifyTypeSignature } from "./format.ts";
 import { EXTRA_LIBS } from "./generated-libs.ts";
 
@@ -512,37 +513,8 @@ function summarizeSemanticModelHover(cleanedDisplay: string): string | null {
   return lines.length > 1 ? lines.join("\n") : null;
 }
 
-function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | null {
-  if (!symbolName) return null;
-  // Never attach function docs onto catalog tables or plain table columns (`RowExpr<...>`)
-  if (rawDisplay.includes("CatalogTable<") || rawDisplay.includes("SemanticModel<") || rawDisplay.includes("SemanticTable<")) {
-    return null;
-  }
-  const looksCallable =
-    rawDisplay.includes("(") ||
-    rawDisplay.includes("=>") ||
-    rawDisplay.startsWith("(method)") ||
-    rawDisplay.startsWith("function ") ||
-    /^(?:str|dt|arr|bytes|map|t|ts|exact|law|build|fn|aggFn|param|qf|macro|futures|otel|analytics|genai|ops)\./.test(symbolName) ||
-    /\b(ts|exact|law|build|fn|aggFn|t|param|qf|macro|futures|otel|analytics|genai|ops)\b/.test(symbolName);
-  if (!looksCallable) return null;
-
-  const hits = lookupDoc(symbolName);
-  if (!hits.length) return null;
-  if (hits.length === 1) return hits[0]!;
-
-  // Disambiguate overloaded names (e.g. `count`, `last`, `distinct`, `where`, `sql`) by receiver context
-  if (/\b(?:Frame|LocalFrame)</.test(rawDisplay) || /\(method\)\s+(?:Frame|LocalFrame)\b/.test(rawDisplay)) {
-    return hits.find((h) => h.category === "verb" || h.category === "terminal") ?? hits[0]!;
-  }
-  if (/\b(?:CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|StringKernels|AggOps|TimeAccessors)\b/.test(rawDisplay)) {
-    return hits.find((h) => h.category === "operator") ?? hits[0]!;
-  }
-  if (/\b(?:StringAccessors|DateAccessors|ArrayAccessors|MapAccessors|BytesAccessors|JsonAccessors|TupleAccessors)\b/.test(rawDisplay) || symbolName.includes(".")) {
-    return hits.find((h) => h.category === "builtin" || h.category === "helper" || h.category === "pack") ?? hits[0]!;
-  }
-  return hits.find((h) => h.category === "constructor" || h.category === "helper" || h.category === "pack") ?? hits[0]!;
-}
+const pickGuideDoc = (symbolName: string, rawDisplay: string) =>
+  pickSharedGuideDoc(symbolName, rawDisplay, lookupDoc);
 
 function registerCleanHoverProvider(): void {
   monaco.languages.registerHoverProvider("typescript", {

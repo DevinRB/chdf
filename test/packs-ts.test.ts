@@ -497,5 +497,84 @@ test("§5.6, S3, S4, L9 [fixture]: (#669, decision 0223) ts.zscore emits NULL (n
   }
 });
 
+test("§5.6, L1, L10 [fixture]: (#676) ts.* helpers validate columns upfront with requireCol (E-NAME suggestions & E-TYPE numeric checks) and reject invalid by/periods", () => {
+  const f = tableRef("m", "ts676_ticks", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    price: t.Float64,
+    qty: t.UInt32,
+  }).withRoles({ eventTime: "ts", entityKeys: ["sym"], uniqueOrder: true });
 
+  // 1. Missing columns fail eagerly at call time (before .sql()) with E-NAME + closest-match suggestion
+  const missingCases: readonly [string, () => unknown, string][] = [
+    ["ohlcv(price)", () => ohlcv(f, { on: "ts", every: "5m", price: "pric" as never }), "price"],
+    ["ohlcv(size)", () => ohlcv(f, { on: "ts", every: "5m", price: "price", size: "qt" as never }), "qty"],
+    ["ohlcv(on)", () => ohlcv(f, { on: "t" as never, every: "5m", price: "price" }), "ts"],
+    ["ohlcv(by)", () => ohlcv(f, { on: "ts", every: "5m", price: "price", by: "sm" as never }), "sym"],
+    ["rollingStats(value)", () => rollingStats(f, { value: "pric" as never, rows: 2 }), "price"],
+    ["rollingStats(by)", () => rollingStats(f, { value: "price", rows: 2, by: "sm" as never }), "sym"],
+    ["rollingStats(on)", () => rollingStats(f, { value: "price", rows: 2, on: "tss" as never }), "ts"],
+    ["returns(value)", () => returns(f, { value: "pric" as never }), "price"],
+    ["returns(orderBy)", () => returns(f, { value: "price", orderBy: "tss" as never }), "ts"],
+    ["zscore(value)", () => zscore(f, { value: "pric" as never, rows: 2 }), "price"],
+    ["vwap(price)", () => vwap(f, { price: "pric" as never, size: "qty" }), "price"],
+    ["vwap(size)", () => vwap(f, { price: "price", size: "qt" as never }), "qty"],
+    ["lagFeatures(value)", () => lagFeatures(f, { value: "pric" as never, lags: [1] }), "price"],
+    ["lagFeatures(by)", () => lagFeatures(f, { value: "price", lags: [1], by: "sm" as never }), "sym"],
+  ];
+  for (const [label, fn, expectedNear] of missingCases) {
+    assert.throws(
+      fn,
+      (e: unknown) =>
+        e instanceof ChdfError &&
+        e.code === "E-NAME" &&
+        e.message.includes("Available columns:") &&
+        e.suggestion.includes(expectedNear),
+      `${label}: expected upfront E-NAME with suggestion ${expectedNear}`,
+    );
+  }
 
+  // 2. Non-numeric columns on numeric inputs fail eagerly with E-TYPE naming the column and dtype
+  const nonNumCases: readonly [string, () => unknown][] = [
+    ["ohlcv(price=sym)", () => ohlcv(f, { on: "ts", every: "5m", price: "sym" as never })],
+    ["ohlcv(size=sym)", () => ohlcv(f, { on: "ts", every: "5m", price: "price", size: "sym" as never })],
+    ["rollingStats(value=sym)", () => rollingStats(f, { value: "sym" as never, rows: 2 })],
+    ["returns(value=sym)", () => returns(f, { value: "sym" as never })],
+    ["zscore(value=sym)", () => zscore(f, { value: "sym" as never, rows: 2 })],
+    ["vwap(price=sym)", () => vwap(f, { price: "sym" as never, size: "qty" })],
+    ["vwap(size=sym)", () => vwap(f, { price: "price", size: "sym" as never })],
+  ];
+  for (const [label, fn] of nonNumCases) {
+    assert.throws(
+      fn,
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && /numeric column/i.test(e.message) && /String/.test(e.message),
+      `${label}: expected upfront E-TYPE numeric column check`,
+    );
+  }
+
+  // 3. lagFeatures still accepts non-numeric columns (e.g. String) cleanly
+  const strLag = lagFeatures(f, { value: "sym", lags: [1], on: "ts" });
+  assert.match(strLag.sql().sql, /lagInFrame/i);
+
+  // 4. Invalid option values fail eagerly with E-TYPE
+  assert.equal(code(() => returns({ value: "price", periods: 1.5 } as never)), "E-TYPE");
+  assert.equal(code(() => returns({ value: "price", periods: "1" } as never)), "E-TYPE");
+  assert.equal(code(() => rollingStats({ value: "price", rows: 2, by: 123 } as never)), "E-TYPE");
+  assert.equal(code(() => zscore({ value: "price", rows: 2, on: 123 } as never)), "E-TYPE");
+  assert.equal(code(() => vwap({ price: "price", size: "qty", by: [123] } as never)), "E-TYPE");
+  assert.equal(code(() => lagFeatures({ value: "price", lags: [1], on: "" } as never)), "E-TYPE");
+
+  // 5. Untyped frames retain runtime column validation via requireCol while compiling cleanly
+  const untyped = f.untyped();
+  assert.match(rollingStats(untyped, { value: "price", rows: 2, orderBy: "ts" }).sql().sql, /avgOrNull\(/i);
+  assert.throws(
+    () => rollingStats(untyped, { value: "pric", rows: 2, orderBy: "ts" }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-NAME" && e.suggestion.includes("price"),
+  );
+  // Schemaless frames skip requireCol (no false Available columns error) and defer to core assign()
+  const schemaless = tableRef("m", "ts676_dyn");
+  assert.throws(
+    () => rollingStats(schemaless, { value: "price", rows: 2, orderBy: "ts" }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-NAME" && e.message.includes("no known schema"),
+  );
+});
