@@ -12,6 +12,7 @@ import {
   catalog,
   ChdfError,
   count,
+  denseRank,
   desc,
   expr,
   fn,
@@ -25,6 +26,7 @@ import {
   subquery,
   t,
   tableRef,
+  toLocal,
   toSource,
   type CatalogSnapshot,
   type Roles,
@@ -1164,4 +1166,313 @@ test("L11, L12 [fixture]: (decision 0193, #580) checkCausal() flags centered/for
   // sample() preserves causal validity on a clean table
   assert.equal(trades.sample(0.5).checkCausal().ok, true);
 });
+
+test("L12, L12/time, S10, S20 [fixture]: dedup(..., { orderBy }) and limitBy() enforce Check 3 revision-folding bounds and collapsed knownAt/recordedAt tracking across Frame, LocalFrame, and loaded IR (#662)", () => {
+  // 1. Unbounded dedup(..., { orderBy }), bare dedup(), limitBy(1), limitBy(2), and topN({ by }) fail Check 3 and mark knownAt collapsed.
+  const dedupOrd = quotes.dedup("sym", { orderBy: desc("ts"), tieBreak: desc("seq") });
+  assert.deepEqual(dedupOrd.roles().roles.knownAt, { column: "known_at", collapsed: true });
+  const cDedupOrd = dedupOrd.checkCausal();
+  assert.equal(cDedupOrd.ok, false);
+  assert.ok(cDedupOrd.violations.some((v) => /limitBy\(1\)\s*\/\s*dedup\(\)/i.test(v.reason)));
+  assert.equal(code(() => dedupOrd.expect(law.causal()).sql()), "E-LAW");
+
+  const dedupBare = quotes.dedup("sym");
+  assert.deepEqual(dedupBare.roles().roles.knownAt, { column: "known_at", collapsed: true });
+  assert.equal(dedupBare.checkCausal().ok, false);
+
+  const lim1 = quotes.sortBy(desc("ts"), desc("seq")).limitBy(1, { by: "sym" });
+  assert.deepEqual(lim1.roles().roles.knownAt, { column: "known_at", collapsed: true });
+  assert.equal(lim1.checkCausal().ok, false);
+
+  const lim2 = quotes.sortBy(desc("ts"), desc("seq")).limitBy(2, { by: "sym" });
+  assert.deepEqual(lim2.roles().roles.knownAt, { column: "known_at", collapsed: true });
+  assert.equal(lim2.checkCausal().ok, false);
+
+  const top2 = quotes.topN(2, [desc("ts"), desc("seq")], { by: "sym" });
+  assert.deepEqual(top2.roles().roles.knownAt, { column: "known_at", collapsed: true });
+  assert.equal(top2.checkCausal().ok, false);
+
+  // 2. Bounding knownAt before dedup/limitBy keeps knownAt un-collapsed and passes Check 3; optional param does NOT qualify.
+  const boundedDedup = quotes
+    .filter((r) => r.known_at.le("2026-01-01T12:00:00.000Z"))
+    .dedup("sym", { orderBy: desc("ts"), tieBreak: desc("seq") });
+  assert.deepEqual(boundedDedup.roles().roles.knownAt, { column: "known_at" });
+  assert.equal(boundedDedup.checkCausal().ok, true);
+  assert.equal(boundedDedup.expect(law.causal()).ledger().laws[0]!.verdict, "proved");
+
+  const boundedParamDedup = quotes
+    .filter((r) => r.known_at.le(param("cutoff")))
+    .dedup("sym", { orderBy: desc("ts"), tieBreak: desc("seq") });
+  assert.deepEqual(boundedParamDedup.roles().roles.knownAt, { column: "known_at" });
+  assert.equal(boundedParamDedup.checkCausal().ok, true);
+
+  const optParamDedup = quotes
+    .filter((r) => r.known_at.le(param.optional("cutoff")))
+    .dedup("sym", { orderBy: desc("ts"), tieBreak: desc("seq") });
+  assert.deepEqual(optParamDedup.roles().roles.knownAt, { column: "known_at", collapsed: true });
+  assert.equal(optParamDedup.checkCausal().ok, false);
+
+  // 3. Filtering AFTER unbounded dedup cannot clear collapsed: true or pass checkCausal().
+  const lateFilter = dedupOrd.filter((r) => r.known_at.le("2026-01-01T12:00:00.000Z"));
+  assert.deepEqual(lateFilter.roles().roles.knownAt, { column: "known_at", collapsed: true });
+  assert.equal(lateFilter.checkCausal().ok, false);
+
+  // 4. Dual-clock recordedAt enforcement on dedup/limitBy matches latestBy (strict vs allowBackfill).
+  const dc = tableRef("market", "dc662", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    known_at: t.DateTime64(3, "UTC"),
+    rec_at: t.DateTime64(3, "UTC"),
+    seq: t.UInt64,
+    px: t.Float64,
+  }).withRoles({
+    entityKeys: ["sym"],
+    eventTime: "ts",
+    tieBreakSeq: "seq",
+    knownAt: { column: "known_at" },
+    recordedAt: { column: "rec_at" },
+  });
+
+  const dcKnownOnly = dc
+    .filter((r) => r.known_at.le("2026-01-01T12:00:00.000Z"))
+    .dedup("sym", { orderBy: desc("ts"), tieBreak: desc("seq") });
+  assert.deepEqual(dcKnownOnly.roles().roles.knownAt, { column: "known_at" });
+  assert.deepEqual(dcKnownOnly.roles().roles.recordedAt, { column: "rec_at", collapsed: true });
+  assert.equal(dcKnownOnly.checkCausal().ok, false);
+  assert.equal(dcKnownOnly.checkCausal({ vintagePolicy: "allowBackfill" }).ok, true);
+
+  const dcBoth = dc
+    .filter((r) => [r.known_at.le("2026-01-01T12:00:00.000Z"), r.rec_at.le("2026-01-01T12:00:00.000Z")])
+    .dedup("sym", { orderBy: desc("ts"), tieBreak: desc("seq") });
+  assert.deepEqual(dcBoth.roles().roles.knownAt, { column: "known_at" });
+  assert.deepEqual(dcBoth.roles().roles.recordedAt, { column: "rec_at" });
+  assert.equal(dcBoth.checkCausal().ok, true);
+
+  // 5. Unroled table dedup folds lazily so later withRoles({ knownAt }) sees collapsed: true; downstream join inherits collapsed: true.
+  const plain = tableRef("market", "plain662", { k: t.String, at: t.DateTime64(3, "UTC"), seq: t.UInt64 });
+  const lateRole = plain.dedup("k", { orderBy: desc("at"), tieBreak: desc("seq") }).withRoles({ knownAt: { column: "at" } });
+  assert.deepEqual(lateRole.roles().roles.knownAt, { column: "at", collapsed: true });
+  assert.equal(lateRole.checkCausal().ok, false);
+
+  const joinedCollapsed = trades.asofJoin(dedupOrd, { on: "sym", time: ["known_at", "known_at"], tieBreak: "seq", suffix: "_q" });
+  assert.deepEqual(joinedCollapsed.roles().roles.knownAt, { column: "known_at", collapsed: true });
+  assert.equal(joinedCollapsed.checkCausal().ok, false);
+
+  // 6. Reloaded IR via catalog.frame(loadPlan(...)) and LocalFrame agree identically.
+  const snap: CatalogSnapshot = snapshotOf([
+    table("market", "quotes", [
+      ["sym", "String"],
+      ["ts", "DateTime64(3, 'UTC')"],
+      ["known_at", "DateTime64(3, 'UTC')"],
+      ["seq", "UInt64"],
+      ["bid", "Float64"],
+      ["ask", "Float64"],
+    ]),
+  ]);
+  const reloadedUnbounded = catalog(snap).frame(loadPlan(JSON.parse(JSON.stringify(dedupOrd.toIR())), { mode: "safe" }));
+  assert.deepEqual(reloadedUnbounded.roles().roles.knownAt, { column: "known_at", collapsed: true });
+  assert.equal(reloadedUnbounded.checkCausal().ok, false);
+  const reloadedBounded = catalog(snap).frame(loadPlan(JSON.parse(JSON.stringify(boundedDedup.toIR())), { mode: "safe" }));
+  assert.deepEqual(reloadedBounded.roles().roles.knownAt, { column: "known_at" });
+  assert.equal(reloadedBounded.checkCausal().ok, true);
+
+  const localQuotes = toLocal(
+    [
+      {
+        sym: "AAPL",
+        ts: new Date("2026-01-01T10:00:00Z"),
+        known_at: new Date("2026-01-01T10:01:00Z"),
+        seq: 1n,
+        bid: 100,
+      },
+    ],
+    {
+      sym: t.String,
+      ts: t.DateTime64(3, "UTC"),
+      known_at: t.DateTime64(3, "UTC"),
+      seq: t.UInt64,
+      bid: t.Float64,
+    },
+  ).withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq", knownAt: { column: "known_at" } });
+  const localUnbounded = localQuotes.dedup("sym", { orderBy: desc("ts"), tieBreak: desc("seq") });
+  assert.deepEqual(localUnbounded.roles().roles.knownAt, { column: "known_at", collapsed: true });
+  assert.equal(localUnbounded.checkCausal().ok, false);
+  const localBounded = localQuotes
+    .filter((r) => r.known_at.le("2026-01-01T12:00:00.000Z"))
+    .dedup("sym", { orderBy: desc("ts"), tieBreak: desc("seq") });
+  assert.deepEqual(localBounded.roles().roles.knownAt, { column: "known_at" });
+  assert.equal(localBounded.checkCausal().ok, true);
+});
+
+test("L11, L12, L12/time, S15, S20 [fixture]: checkCausal() blocks non-bare orderBy expressions, lossy Date32/Date casts after select(), and explicitAsOf/explicitRecordedAsOf bypasses in latestBy/dedup (#662)", () => {
+  // --- H-24(a): Non-bare expression orderBy must fail causal verification ---
+  const nonBareCases: readonly (readonly [string, { checkCausal(): { readonly ok: boolean } }])[] = [
+    ["shift neg unix ts", trades.assign((r) => ({ x: r.px.shift(1, { by: "sym", orderBy: [r.ts.dt.toUnixTimestamp().neg(), r.seq] }) }))],
+    ["shift price+0", trades.assign((r) => ({ x: r.px.shift(1, { by: "sym", orderBy: [r.px.add(0), r.seq] }) }))],
+    ["cum neg unix ts", trades.assign((r) => ({ x: r.qty.sum().cum({ by: "sym", orderBy: [r.ts.dt.toUnixTimestamp().neg(), r.seq] }) }))],
+    ["cum price+0", trades.assign((r) => ({ x: r.qty.sum().cum({ by: "sym", orderBy: [r.px.add(0), r.seq] }) }))],
+    ["roll rows neg unix ts", trades.assign((r) => ({ x: r.px.mean().roll({ rows: 3, by: "sym", orderBy: [r.ts.dt.toUnixTimestamp().neg(), r.seq] }) }))],
+    ["rowNumber neg unix ts", trades.assign((r) => ({ x: rowNumber({ orderBy: [r.ts.dt.toUnixTimestamp().neg(), r.seq] }).over({ by: "sym" }) }))],
+    ["rank price+0", trades.assign((r) => ({ x: rank({ orderBy: [r.px.add(0)] }).over({ by: "sym" }) }))],
+    ["denseRank neg unix ts", trades.assign((r) => ({ x: denseRank({ orderBy: [r.ts.dt.toUnixTimestamp().neg()] }).over({ by: "sym" }) }))],
+    ["unannotated shift neg unix ts", tradesBase.assign((r) => ({ x: r.px.shift(1, { by: "sym", orderBy: [r.ts.dt.toUnixTimestamp().neg(), r.seq] }) }))],
+    ["unannotated cum price+0", tradesBase.assign((r) => ({ x: r.qty.sum().cum({ by: "sym", orderBy: [r.px.add(0), r.seq] }) }))],
+    ["roll rows price+0", trades.assign((r) => ({ x: r.px.mean().roll({ rows: 3, by: "sym", orderBy: [r.px.add(0), r.seq] }) }))],
+    ["lag neg unix ts", trades.assign((r) => ({ x: r.px.lag(1, { by: "sym", orderBy: [r.ts.dt.toUnixTimestamp().neg(), r.seq] }) }))],
+  ];
+  for (const [label, frame] of nonBareCases) {
+    assert.equal(frame.checkCausal().ok, false, `non-bare orderBy (${label}) must fail checkCausal()`);
+  }
+
+  // Positive control: lossless widening cast on bare time column remains causal (even after select()).
+  const safeWidenedOrder = trades
+    .select("sym", "ts", "known_at", "seq", "px")
+    .assign((r) => ({ x: r.px.shift(1, { by: "sym", orderBy: [r.ts.cast(t.DateTime64(6, "UTC")), r.seq] }) }));
+  assert.equal(safeWidenedOrder.checkCausal().ok, true);
+
+  // --- H-24(b): Lossy Date32 / Date / narrowing casts after select() must never clear collapsed: true or pass ok: true ---
+  const date32FilterAfterSelect = trades
+    .select("sym", "ts", "known_at", "seq", "px")
+    .filter((r) => r.known_at.cast(t.Date32).le("2026-01-01"))
+    .latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  assert.deepEqual(date32FilterAfterSelect.roles().roles.knownAt, { column: "known_at", collapsed: true });
+  assert.equal(date32FilterAfterSelect.checkCausal().ok, false);
+
+  const date32DedupAfterSelect = trades
+    .select("sym", "ts", "known_at", "seq", "px")
+    .filter((r) => r.known_at.cast(t.Date32).le("2026-01-01"))
+    .dedup("sym", { orderBy: desc("ts"), tieBreak: desc("seq") });
+  assert.deepEqual(date32DedupAfterSelect.roles().roles.knownAt, { column: "known_at", collapsed: true });
+  assert.equal(date32DedupAfterSelect.checkCausal().ok, false);
+
+  const doubleCastAfterSelect = trades
+    .select("sym", "ts", "known_at", "seq", "px")
+    .filter((r) => r.known_at.cast(t.Date32).cast(t.DateTime64(3, "UTC")).le("2026-01-01T00:00:00Z"))
+    .latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  assert.deepEqual(doubleCastAfterSelect.roles().roles.knownAt, { column: "known_at", collapsed: true });
+  assert.equal(doubleCastAfterSelect.checkCausal().ok, false);
+
+  const date32JoinAfterSelect = trades
+    .select("sym", "ts", "known_at", "seq", "px")
+    .join(quotes.select("sym", "ts", "known_at", "seq", "bid"), {
+      on: "sym",
+      where: (l, r) => r.known_at.cast(t.Date32).le(l.known_at.cast(t.Date32)),
+    });
+  assert.equal(date32JoinAfterSelect.checkCausal().ok, false);
+
+  const date32SelectCast = trades
+    .filter((r) => r.known_at.le("2026-01-01T12:00:00Z"))
+    .select((r) => ({ sym: r.sym, ts: r.ts, seq: r.seq, known_at: r.known_at.cast(t.Date32) }))
+    .withRoles({ eventTime: "ts", knownAt: { column: "known_at" } })
+    .latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  assert.deepEqual(date32SelectCast.roles().roles.knownAt, { column: "known_at", collapsed: true });
+  assert.equal(date32SelectCast.checkCausal().ok, false);
+
+  const date32OverAfterSelect = trades
+    .select("sym", "ts", "known_at", "seq", "px")
+    .assign((r) => ({ day_avg: r.px.mean().over({ by: [r.ts.cast(t.Date32)] }) }));
+  assert.equal(date32OverAfterSelect.checkCausal().ok, false);
+
+  const date32ShiftOrderAfterSelect = trades
+    .select("sym", "ts", "known_at", "seq", "px")
+    .assign((r) => ({ prev: r.px.shift(1, { by: "sym", orderBy: [r.ts.cast(t.Date32), r.seq] }) }));
+  assert.equal(date32ShiftOrderAfterSelect.checkCausal().ok, false);
+
+  // Schemaless (unknown `any` column rt) Date32 cast must fail closed too.
+  const schemaless = tableRef("market", "untyped662").withRoles({ eventTime: "ts", knownAt: { column: "known_at" } });
+  const schemalessDate32 = schemaless
+    .filter(schemaless.col("known_at").cast(t.Date32).le("2026-01-01"))
+    .latestBy({ key: "sym", orderBy: "ts" });
+  assert.deepEqual(schemalessDate32.roles().roles.knownAt, { column: "known_at", collapsed: true });
+  assert.equal(schemalessDate32.checkCausal().ok, false);
+
+  // Dual-clock recordedAt Date32 cast after select() must also stay collapsed and fail checkCausal().
+  const dcDate32Rec = tableRef("market", "dc_rec_date32_662", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    known_at: t.DateTime64(3, "UTC"),
+    rec_at: t.DateTime64(3, "UTC"),
+    seq: t.UInt64,
+  })
+    .withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq", knownAt: { column: "known_at" }, recordedAt: { column: "rec_at" } })
+    .select("sym", "ts", "known_at", "rec_at", "seq")
+    .filter((r) => [r.known_at.le("2026-01-01T12:00:00Z"), r.rec_at.cast(t.Date32).le("2026-01-01")])
+    .latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  assert.deepEqual(dcDate32Rec.roles().roles.knownAt, { column: "known_at" });
+  assert.deepEqual(dcDate32Rec.roles().roles.recordedAt, { column: "rec_at", collapsed: true });
+  assert.equal(dcDate32Rec.checkCausal().ok, false);
+
+  // Positive controls: lossless widening DateTime64(3)->Nullable(DateTime64(6)) and Date->Date32 after select() still pass.
+  const safeWidenedFilterAfterSelect = trades
+    .select("sym", "ts", "known_at", "seq", "px")
+    .filter((r) => r.known_at.cast(t.Nullable(t.DateTime64(6, "UTC"))).le("2026-01-01T12:00:00Z"))
+    .latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  assert.deepEqual(safeWidenedFilterAfterSelect.roles().roles.knownAt, { column: "known_at" });
+  assert.equal(safeWidenedFilterAfterSelect.checkCausal().ok, true);
+
+  const dailyTable = tableRef("market", "daily662", { sym: t.String, d: t.Date, ka: t.Date, px: t.Float64 })
+    .withRoles({ entityKeys: ["sym"], eventTime: "d", knownAt: { column: "ka" } });
+  const safeDateWidening = dailyTable
+    .select("sym", "d", "ka", "px")
+    .filter((r) => r.ka.cast(t.Date32).le("2026-01-01"))
+    .latestBy({ key: "sym", orderBy: "d" });
+  assert.deepEqual(safeDateWidening.roles().roles.knownAt, { column: "ka" });
+  assert.equal(safeDateWidening.checkCausal().ok, true);
+
+  // --- H-24(c): explicitAsOf / explicitRecordedAsOf must not bypass unbounded knownAt / recordedAt in latestBy / dedup ---
+  const unboundedKnownBoundedTs = quotes
+    .filter((r) => r.ts.le("2026-01-01T12:00:00Z"))
+    .latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  assert.deepEqual(unboundedKnownBoundedTs.roles().roles.knownAt, { column: "known_at", collapsed: true });
+  assert.equal(unboundedKnownBoundedTs.checkCausal().ok, false);
+  assert.equal(unboundedKnownBoundedTs.checkCausal({ asOf: "ts" }).ok, false);
+
+  const unboundedKnownDedup = quotes
+    .filter((r) => r.ts.le("2026-01-01T12:00:00Z"))
+    .dedup("sym", { orderBy: desc("ts"), tieBreak: desc("seq") });
+  assert.equal(unboundedKnownDedup.checkCausal({ asOf: "ts" }).ok, false);
+
+  const dc = tableRef("market", "dc662_h24c", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    known_at: t.DateTime64(3, "UTC"),
+    rec_at: t.DateTime64(3, "UTC"),
+    decision_rec: t.DateTime64(3, "UTC"),
+    seq: t.UInt64,
+    px: t.Float64,
+  }).withRoles({
+    entityKeys: ["sym"],
+    eventTime: "ts",
+    tieBreakSeq: "seq",
+    knownAt: { column: "known_at" },
+    recordedAt: { column: "rec_at" },
+  });
+
+  // recordedAt ("rec_at") is unbounded even though decision_rec and ts are bounded -> explicit recordedAsOf MUST NOT bless latestBy or dedup!
+  const unboundedRecLatest = dc
+    .filter((r) => [r.known_at.le("2026-01-01T12:00:00Z"), r.decision_rec.le("2026-01-01T12:00:00Z"), r.ts.le("2026-01-01T12:00:00Z")])
+    .latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  assert.deepEqual(unboundedRecLatest.roles().roles.recordedAt, { column: "rec_at", collapsed: true });
+  assert.equal(unboundedRecLatest.checkCausal().ok, false);
+  assert.equal(unboundedRecLatest.checkCausal({ recordedAsOf: "decision_rec" }).ok, false);
+  assert.equal(unboundedRecLatest.checkCausal({ asOf: "ts", recordedAsOf: "ts" }).ok, false);
+  assert.equal(code(() => unboundedRecLatest.expect(law.causal({ recordedAsOf: "decision_rec" })).sql()), "E-LAW");
+
+  const unboundedRecDedup = dc
+    .filter((r) => [r.known_at.le("2026-01-01T12:00:00Z"), r.decision_rec.le("2026-01-01T12:00:00Z")])
+    .dedup("sym", { orderBy: desc("ts"), tieBreak: desc("seq") });
+  assert.equal(unboundedRecDedup.checkCausal({ recordedAsOf: "decision_rec" }).ok, false);
+
+  // Positive controls: when knownAt is absent, explicit asOf still works; when both knownAt and recordedAt ARE bounded, passing recordedAsOf still passes.
+  const noKnownAtBounded = quotesBase
+    .filter((r) => r.known_at.le("2026-01-01T12:00:00Z"))
+    .latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  assert.equal(noKnownAtBounded.checkCausal({ asOf: "known_at" }).ok, true);
+
+  const bothBoundedWithExplicitOpts = dc
+    .filter((r) => [r.known_at.le("2026-01-01T12:00:00Z"), r.rec_at.le("2026-01-01T12:00:00Z")])
+    .latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  assert.equal(bothBoundedWithExplicitOpts.checkCausal({ asOf: "ts", recordedAsOf: "decision_rec" }).ok, true);
+});
+
 

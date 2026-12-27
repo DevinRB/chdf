@@ -9,6 +9,7 @@ import type { Dimension, FrameRoles, IdentifierRole, Measure, RoleDrop, Roles, T
 import { fail } from "./errors.ts";
 import type { Node } from "./expr.ts";
 import { canonicalText, type Named, type PlanNode } from "./plan.ts";
+import type { RType } from "./types.ts";
 
 type Key = keyof Roles;
 type Out = { -readonly [K in Key]?: Roles[K] };
@@ -60,7 +61,88 @@ const ARRIVING = ["lateness", "appendOnly"] as const;
 /** Numeric target type text (including Nullable/LowCardinality wrappers), used to recognize numeric casts. */
 const NUMERIC_CAST = /^(?:Nullable\(|LowCardinality\()*(?:Float(?:32|64)|U?Int(?:8|16|32|64|128|256)|Decimal(?:32|64|128|256)?\([^)]+\))\)*$/;
 /** Temporal target type text (including Nullable/LowCardinality wrappers), used to recognize safe temporal precision/nullability casts. */
-const TEMPORAL_CAST = /^(?:Nullable\(|LowCardinality\()*(?:Date(?:32)?|DateTime(?:64)?(?:\([^)]*\))?)\)*$/;
+export const TEMPORAL_CAST = /^(?:Nullable\(|LowCardinality\()*(?:Date(?:32)?|DateTime(?:64)?(?:\([^)]*\))?)\)*$/;
+
+export function unwrapTypeWrapper(text: string): string {
+  let s = text.trim();
+  for (;;) {
+    if (s.startsWith("Nullable(") && s.endsWith(")")) s = s.slice(9, -1).trim();
+    else if (s.startsWith("LowCardinality(") && s.endsWith(")")) s = s.slice(15, -1).trim();
+    else break;
+  }
+  return s;
+}
+
+/** Parse a temporal ClickHouse type string into an RType, or undefined for non-temporal types. */
+export function parseTemporalRt(raw: string): RType | undefined {
+  let s = raw.trim();
+  if (!TEMPORAL_CAST.test(s)) return undefined;
+  let nullable = false;
+  for (;;) {
+    if (s.startsWith("Nullable(") && s.endsWith(")")) {
+      nullable = true;
+      s = s.slice(9, -1).trim();
+    } else if (s.startsWith("LowCardinality(") && s.endsWith(")")) {
+      s = s.slice(15, -1).trim();
+    } else break;
+  }
+  if (s === "Date" || s === "Date32") return { kind: "date", text: s, nullable };
+  if (s === "DateTime" || s.startsWith("DateTime(")) return { kind: "time", text: s, precision: 0, nullable };
+  const m = /^DateTime64\((\d+)/.exec(s);
+  if (m) return { kind: "time", text: s, precision: Number(m[1]), nullable };
+  return undefined;
+}
+
+/**
+ * True only when every cast in `castsOuterToInner` preserves temporal resolution, range, and nullability
+ * without lossy truncation (e.g. rejects DateTime64->Date32/Date/DateTime, Date32->Date, Nullable->non-Nullable, and unknown `any` sources).
+ */
+export function safeTemporalCastChain(fromRt: RType | undefined, castsOuterToInner: readonly string[]): boolean {
+  if (!fromRt) return false;
+  let kind = fromRt.kind;
+  let text = unwrapTypeWrapper(fromRt.text);
+  let precision = fromRt.precision ?? 0;
+  let isNullable = fromRt.nullable;
+  for (let i = castsOuterToInner.length - 1; i >= 0; i--) {
+    const rawTo = castsOuterToInner[i]!;
+    if (kind === "any") return false;
+    const toNullable = /(?:^|\()Nullable\(/.test(rawTo);
+    if (isNullable && !toNullable) return false;
+    const to = unwrapTypeWrapper(rawTo);
+    if (to === "Date") {
+      if (kind !== "date" || text !== "Date") return false;
+    } else if (to === "Date32") {
+      if (kind !== "date") return false;
+      text = "Date32";
+    } else if (to === "DateTime" || to.startsWith("DateTime(")) {
+      if (kind !== "time" || text.startsWith("DateTime64")) return false;
+      text = to;
+      precision = 0;
+    } else if (to.startsWith("DateTime64(")) {
+      const m = /^DateTime64\((\d+)/.exec(to);
+      if (!m || kind !== "time") return false;
+      const toPrec = Number(m[1]);
+      if (toPrec < precision) return false;
+      text = to;
+      precision = toPrec;
+    } else {
+      return false;
+    }
+    isNullable = isNullable || toNullable;
+  }
+  return true;
+}
+
+type AllowTemporalCast = (fromCol: string, castsOuterToInner: readonly string[]) => boolean;
+
+function makeAllowTemporalCast(inputCols?: readonly { readonly name: string; readonly rt: RType }[]): AllowTemporalCast | undefined {
+  return inputCols
+    ? (fromCol, casts) => {
+        const c = inputCols.find((x) => x.name === fromCol);
+        return c !== undefined && safeTemporalCastChain(c.rt, casts);
+      }
+    : undefined;
+}
 
 /** Unwrap `NAN_TO_NULL` and optionally `cast` nodes (`"numeric"`, `"temporal"`, or `"any"`). */
 function unwrapNode(value: Node | undefined, casts: "none" | "numeric" | "temporal" | "any" = "none"): Node | undefined {
@@ -83,7 +165,7 @@ function columnOf(value: Node | undefined, casts: "none" | "numeric" | "temporal
   return inner?.kind === "col" ? inner.name : undefined;
 }
 
-function peelColTemporal(value: Node, allowCast?: (fromCol: string, castsOuterToInner: readonly string[]) => boolean): Node {
+function peelColTemporal(value: Node, allowCast?: AllowTemporalCast): Node {
   let cur = value;
   const casts: string[] = [];
   while (cur) {
@@ -93,12 +175,18 @@ function peelColTemporal(value: Node, allowCast?: (fromCol: string, castsOuterTo
       cur = cur.arg;
     } else break;
   }
-  if (cur.kind === "col" && (!allowCast || casts.length === 0 || allowCast(cur.name, casts))) return cur;
+  if (cur.kind === "col" && (casts.length === 0 || (allowCast !== undefined && allowCast(cur.name, casts)))) return cur;
   return value;
 }
 
+function temporalColOf(value: Node | undefined, allowCast?: AllowTemporalCast): string | undefined {
+  if (!value) return undefined;
+  const peeled = peelColTemporal(value, allowCast);
+  return peeled.kind === "col" ? peeled.name : undefined;
+}
+
 /** Unwrap safe temporal precision/nullability casts on columns inside filter bounds predicates. */
-export function peelTemporal(node: Node, allowCast?: (fromCol: string, castsOuterToInner: readonly string[]) => boolean): Node {
+export function peelTemporal(node: Node, allowCast?: AllowTemporalCast): Node {
   if (node.kind === "bin") {
     if (node.op === "AND") {
       const lhs = peelTemporal(node.lhs, allowCast);
@@ -131,8 +219,8 @@ function collectComparedCols(node: Node, into: Set<string>): void {
   }
 }
 
-function collectBounded(predicate: Node, into: Set<string>): void {
-  const peeled = peelTemporal(predicate);
+function collectBounded(predicate: Node, into: Set<string>, allowCast?: AllowTemporalCast): void {
+  const peeled = peelTemporal(predicate, allowCast);
   const cols = new Set<string>();
   collectComparedCols(peeled, cols);
   for (const col of cols) {
@@ -725,7 +813,7 @@ function checkWindowRoles(name: string, root: Node, measures: ReadonlyMap<string
   }
 }
 
-function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, verb: number): Facts {
+function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, verb: number, allowCast?: AllowTemporalCast): Facts {
   const { roles } = from;
   const hasModifier = node.modifier !== undefined;
   const modLabel = node.modifier === "rollup" ? "withRollup()" : "withCube()";
@@ -819,14 +907,14 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
   }
   if (!hasModifier) {
     for (const [name, key] of node.keys) {
-      const srcCol = columnOf(key, "temporal");
+      const srcCol = temporalColOf(key, allowCast);
       if (srcCol !== undefined && from.boundedCols.has(srcCol)) nextBounded.add(name);
     }
   }
   return after(from, verb, out, inferred, drops, from.bounded, from.folded, nextPinned, from.boundedRecorded, from.foldedRecorded, nextBounded);
 }
 
-function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb: number): Facts {
+function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb: number, allowCast?: AllowTemporalCast): Facts {
   const select = node.mode === "select";
   // In `select`, a column remains where an output is that column and nothing else: under its own name if one is, and else the
   // first. In `assign`, unless it is given a value that is not its own. Pure numeric casts preserve measure roles so casting
@@ -889,7 +977,7 @@ function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb
     if (mapped !== undefined) nextBounded.add(mapped);
   }
   for (const [name, value] of node.exprs) {
-    const srcCol = columnOf(value, "temporal");
+    const srcCol = temporalColOf(value, allowCast);
     if (srcCol !== undefined && from.boundedCols.has(srcCol)) nextBounded.add(name);
   }
   return after(from, verb, out, inferred, drops, from.bounded, from.folded, nextPinned, from.boundedRecorded, from.foldedRecorded, nextBounded);
@@ -1170,16 +1258,23 @@ function union(inputs: readonly Facts[], verb: number): Facts {
  * right side's columns are called (S9), and `once` that the right side's keys tell its rows apart (S7). Throws `E-ROLE` for a
  * measure aggregated against its kind.
  */
-export function step(node: PlanNode, inputs: readonly Facts[], taken: (name: string) => boolean = () => false, once = false): Facts {
+export function step(
+  node: PlanNode,
+  inputs: readonly Facts[],
+  taken: (name: string) => boolean = () => false,
+  once = false,
+  inputCols?: readonly { readonly name: string; readonly rt: RType }[],
+): Facts {
   const from = inputs[0]!;
   const verb = from.verb + 1;
+  const folds = node.kind === "latestBy" || (node.kind === "limitBy" && node.n > 0);
   // Nothing in, nothing out: only a declaration, filter (which can pin/bound columns), and bucket make facts where there were none. A frame with no role is
-  // folded all the same by a pick of the latest row, for the `knownAt` / `recordedAt` it may be given later.
+  // folded all the same by a pick of the latest row (latestBy/limitBy/dedup), for the `knownAt` / `recordedAt` it may be given later.
   if (inputs.every((input) => input.roles === NO_ROLES && input.pinned.size === 0 && input.boundedCols.size === 0) && node.kind !== "annotate" && node.kind !== "filter" && !(node.kind === "aggregate" && node.bucket)) {
     return {
       ...from,
-      folded: node.kind === "latestBy" || inputs.some((input) => input.folded),
-      foldedRecorded: node.kind === "latestBy" || inputs.some((input) => input.foldedRecorded),
+      folded: folds || inputs.some((input) => input.folded),
+      foldedRecorded: folds || inputs.some((input) => input.foldedRecorded),
       verb,
     };
   }
@@ -1190,6 +1285,7 @@ export function step(node: PlanNode, inputs: readonly Facts[], taken: (name: str
     for (const key of ARRIVING) delete out[key];
     return after(from, verb, out, from.inferred, drops, from.bounded, folded, from.pinned, from.boundedRecorded, foldedRecorded);
   };
+  const allowCast = makeAllowTemporalCast(inputCols);
   switch (node.kind) {
     case "filter": {
       const known = from.roles.knownAt && !from.roles.knownAt.offset ? from.roles.knownAt.column : undefined;
@@ -1198,19 +1294,19 @@ export function step(node: PlanNode, inputs: readonly Facts[], taken: (name: str
       const boundedCols = new Set(from.boundedCols);
       for (const predicate of node.predicates) {
         collectPinned(predicate, pinned);
-        collectBounded(predicate, boundedCols);
+        collectBounded(predicate, boundedCols, allowCast);
       }
       return {
         ...from,
-        bounded: from.bounded || (known !== undefined && (boundedCols.has(known) || node.predicates.some((predicate) => bounds(peelTemporal(predicate), known)))),
-        boundedRecorded: from.boundedRecorded || (rec !== undefined && (boundedCols.has(rec) || node.predicates.some((predicate) => bounds(peelTemporal(predicate), rec)))),
+        bounded: from.bounded || (known !== undefined && (boundedCols.has(known) || node.predicates.some((predicate) => bounds(peelTemporal(predicate, allowCast), known)))),
+        boundedRecorded: from.boundedRecorded || (rec !== undefined && (boundedCols.has(rec) || node.predicates.some((predicate) => bounds(peelTemporal(predicate, allowCast), rec)))),
         pinned,
         boundedCols,
         verb,
       };
     }
     case "project":
-      return project(node, from, verb);
+      return project(node, from, verb, allowCast);
     case "drop": {
       const gone = new Set(node.names);
       const made = carry(from, verb, (column) => (gone.has(column) ? undefined : column), (column) => `${quote(column)} is dropped.`);
@@ -1226,10 +1322,15 @@ export function step(node: PlanNode, inputs: readonly Facts[], taken: (name: str
       return after(from, verb, made.out, made.inferred, made.drops, from.bounded, from.folded, pinned, from.boundedRecorded, from.foldedRecorded, boundedCols);
     }
     case "aggregate":
-      return aggregate(node, from, verb);
+      return aggregate(node, from, verb, allowCast);
     case "limit":
-    case "limitBy":
       return without("limit()/limitBy() can evict existing rows as new rows arrive.");
+    case "limitBy":
+      return without(
+        "limit()/limitBy() can evict existing rows as new rows arrive.",
+        node.n > 0 ? from.folded || !(from.roles.knownAt && from.bounded) : from.folded,
+        node.n > 0 ? from.foldedRecorded || !(from.roles.recordedAt && from.boundedRecorded) : from.foldedRecorded,
+      );
     case "latestBy":
       // The latest row of each key, and so of every revision of it, unless a filter beneath held them to an instant (§8.1).
       return without(

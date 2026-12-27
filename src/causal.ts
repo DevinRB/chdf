@@ -18,11 +18,12 @@ import type { Node } from "./expr.ts";
 import type { PlanNode } from "./plan.ts";
 import { NO_PROOF, meets, prove, type Proof } from "./evidence.ts";
 import { INSPECT, formatCausalCertificate } from "./format.ts";
-import { NONE, bounds, finalized, peelTemporal, step, type Facts } from "./roles.ts";
+import { NONE, TEMPORAL_CAST, bounds, finalized, parseTemporalRt, peelTemporal, safeTemporalCastChain, step, type Facts } from "./roles.ts";
 import { sourceKey, type Col } from "./sql.ts";
-import { resolveUnionSchema } from "./types.ts";
+import { bucketRt, laterClockType, resolveUnionSchema, type RType } from "./types.ts";
 
 const RANKED = /^(rowNumber|rank|denseRank)$/;
+const ANY_RT: RType = Object.freeze({ kind: "any", text: "", nullable: false });
 
 const quote = (s: string): string => JSON.stringify(s);
 
@@ -44,52 +45,7 @@ function annotated<K extends keyof Roles>(facts: Facts, key: K): Roles[K] | unde
   return facts.inferred.has(key) ? undefined : facts.roles[key];
 }
 
-const TEMPORAL_CAST = /^(?:Nullable\(|LowCardinality\()*(?:Date(?:32)?|DateTime(?:64)?(?:\([^)]*\))?)\)*$/;
-
-function unwrapTypeWrapper(text: string): string {
-  let s = text.trim();
-  for (;;) {
-    if (s.startsWith("Nullable(") && s.endsWith(")")) s = s.slice(9, -1).trim();
-    else if (s.startsWith("LowCardinality(") && s.endsWith(")")) s = s.slice(15, -1).trim();
-    else break;
-  }
-  return s;
-}
-
-function safeTemporalCastChain(fromRt: Col["rt"], castsOuterToInner: readonly string[]): boolean {
-  let kind = fromRt.kind;
-  let text = fromRt.text;
-  let precision = fromRt.precision ?? 0;
-  for (let i = castsOuterToInner.length - 1; i >= 0; i--) {
-    const to = unwrapTypeWrapper(castsOuterToInner[i]!);
-    if (kind === "any") {
-      if (!TEMPORAL_CAST.test(castsOuterToInner[i]!)) return false;
-      continue;
-    }
-    if (to === "Date") {
-      if (kind !== "date" || text !== "Date") return false;
-    } else if (to === "Date32") {
-      if (kind !== "date") return false;
-      text = "Date32";
-    } else if (to === "DateTime" || to.startsWith("DateTime(")) {
-      if (kind !== "time" || text.startsWith("DateTime64")) return false;
-      text = to;
-      precision = 0;
-    } else if (to.startsWith("DateTime64(")) {
-      const m = /^DateTime64\((\d+)/.exec(to);
-      if (!m || kind !== "time") return false;
-      const toPrec = Number(m[1]);
-      if (toPrec < precision) return false;
-      text = to;
-      precision = toPrec;
-    } else {
-      return false;
-    }
-  }
-  return true;
-}
-
-/** Bare column name (peeling `nanToNull` and safe temporal precision/nullability casts, matching `roles.ts`). */
+/** Bare column name (peeling `nanToNull` and lossless temporal precision/nullability casts, matching `roles.ts`). */
 function colOf(
   node: Node | undefined,
   rtOf?: (ref: { readonly name: string; readonly side?: "left" | "right" }) => Col["rt"] | undefined,
@@ -105,11 +61,36 @@ function colOf(
   }
   if (cur?.kind !== "col") return undefined;
   const ref = { name: cur.name, ...(cur.side ? { side: cur.side } : {}) };
-  if (casts.length && rtOf) {
-    const fromRt = rtOf(ref);
-    if (fromRt && !safeTemporalCastChain(fromRt, casts)) return undefined;
+  if (casts.length) {
+    const fromRt = rtOf?.(ref);
+    if (!safeTemporalCastChain(fromRt, casts)) return undefined;
   }
   return ref;
+}
+
+/** Preserve temporal/column runtime types through projections so downstream temporal cast checks never see erased `any` types. */
+function inferExprRt(expr: Node, srcCols: readonly Col[]): RType {
+  if (expr.kind === "col") return srcCols.find((c) => c.name === expr.name)?.rt ?? ANY_RT;
+  if (expr.kind === "unary" && expr.op === "NAN_TO_NULL") {
+    const inner = inferExprRt(expr.arg, srcCols);
+    return inner.kind === "any" ? inner : { ...inner, nullable: true };
+  }
+  if (expr.kind === "cast") {
+    const parsed = parseTemporalRt(expr.to);
+    if (!parsed) return ANY_RT;
+    const inner = inferExprRt(expr.arg, srcCols);
+    return inner.nullable && !parsed.nullable ? { ...parsed, nullable: true } : parsed;
+  }
+  if (expr.kind === "as") return parseTemporalRt(expr.type) ?? ANY_RT;
+  return ANY_RT;
+}
+
+/** Preserve temporal runtime type for value-preserving aggregations (`max`, `min`, `first`, `last`, `argMax`, `argMin`). */
+function inferAggRt(expr: Node, srcCols: readonly Col[]): RType {
+  if (expr.kind === "agg" && /^(max|min|first|last|argMax|argMin)$/.test(expr.kernel) && expr.args[0]) {
+    return inferExprRt(expr.args[0], srcCols);
+  }
+  return inferExprRt(expr, srcCols);
 }
 
 /** Fixed duration in nanoseconds, or undefined for calendar durations (not compared as fixed ns). */
@@ -454,6 +435,10 @@ export function checkCausalPlan(
     ): boolean => {
       const firstCol = colOf(first?.expr, rtOf)?.name;
       if (first?.dir === "desc") { report(at, verb, descMsg); return false; }
+      if (first !== undefined && firstCol === undefined) {
+        report(at, verb, `${label} ordered by a non-bare expression cannot be verified as ascending in time and ${nonTimeVerb} future rows.`);
+        return false;
+      }
       if (timeline.size > 0 && firstCol !== undefined && !timeline.has(firstCol)) {
         report(at, verb, `${label} ordered by ${quote(firstCol)} rather than the frame's time column ${nonTimeVerb} future rows.`);
         return false;
@@ -517,9 +502,11 @@ export function checkCausalPlan(
           const onCol = colOf(scope.frame.on, rtOf)?.name;
           if (granularity === "sequence") {
             report(at, verb, 'roll({ window }) is a time-range frame that includes same-timestamp peers (S17); with granularity "sequence", use a row frame roll({ rows }) on a total order.');
-          } else if (timeline.size > 0 && onCol !== undefined && !timeline.has(onCol)) {
+          } else if (onCol === undefined) {
+            report(at, verb, "roll({ window }) on a non-bare or lossy-cast expression cannot be verified against the frame's time column.");
+          } else if (timeline.size > 0 && !timeline.has(onCol)) {
             report(at, verb, `roll({ window }) on ${quote(onCol)} does not align with the frame's time column.`);
-          } else if (onCol !== undefined && timeline.has(onCol)) {
+          } else if (timeline.has(onCol)) {
             const et = annotated(inputState.facts, "eventTime");
             if (et === onCol) assume(`eventTime: ${quote(et)}`);
           }
@@ -632,6 +619,54 @@ export function checkCausalPlan(
   const EMPTY_TAINT: ReadonlyMap<string, ColTaint> = new Map();
   const NO_SORT_TAINT: readonly TaintVia[] = [];
 
+  /** Check 3: verify a revision-folding deduplication (`latestBy` / `limitBy`) is bounded by `knownAt`/`asOf` (and `recordedAt` under `vintagePolicy: "strict"`). */
+  const checkDedupBounds = (
+    src: NodeState,
+    path: NodePath,
+    verb: number,
+    opName: string,
+    boundNote: string,
+  ): void => {
+    const ka = annotated(src.facts, "knownAt");
+    const et = annotated(src.facts, "eventTime");
+    const rec = annotated(src.facts, "recordedAt");
+    const colNames = new Set(src.cols.map((c) => c.name));
+    let isBounded = false;
+    if (ka !== undefined) {
+      if (ka.offset === undefined && src.boundedCols.has(ka.column)) {
+        assume(`knownAt: ${quote(ka.column)} (bounded before ${boundNote})`);
+        isBounded = true;
+      }
+    } else if (explicitAsOf !== undefined && colNames.has(explicitAsOf) && src.boundedCols.has(explicitAsOf)) {
+      isBounded = true;
+    } else if (et !== undefined && src.boundedCols.has(et)) {
+      assume(`eventTime: ${quote(et)} (bounded before ${boundNote})`);
+      isBounded = true;
+    }
+    if (!isBounded) {
+      noteInferredEventTime(src);
+      violate(
+        path,
+        verb,
+        `${opName} deduplicates rows without an asOf or knownAt upper bound; future revisions can fold into earlier rows.`,
+      );
+    }
+    if (rec !== undefined) {
+      const recBounded = rec.offset === undefined && src.boundedCols.has(rec.column);
+      if (vintagePolicy === "allowBackfill") {
+        assume(`recordedAt: ${quote(rec.column)} (backfill permitted by vintagePolicy "allowBackfill")`);
+      } else if (recBounded) {
+        assume(`recordedAt: ${quote(rec.column)} (bounded before ${boundNote})`);
+      } else {
+        violate(
+          path,
+          verb,
+          `${opName} deduplicates rows with unbounded recordedAt ${quote(rec.column)} under vintagePolicy "strict"; add an upper-bound filter on ${quote(rec.column)} before ${opName} or pass { vintagePolicy: "allowBackfill" }.`,
+        );
+      }
+    }
+  };
+
   /** Bottom-up traversal computing exact per-node Facts and running all checks at each node. */
   const analyze = (node: PlanNode, path: NodePath): NodeState => {
     switch (node.kind) {
@@ -667,7 +702,7 @@ export function checkCausalPlan(
         return { facts, proof: NO_PROOF, cols: info.cols, boundedCols: new Set(), wholeSample: false, colTaint: EMPTY_TAINT, sortTaint: NO_SORT_TAINT };
       }
       case "inline": {
-        const cols: Col[] = node.columns.map(([name]) => ({ name, rt: { kind: "any", text: "", nullable: false } }));
+        const cols: Col[] = node.columns.map(([name, typeText]) => ({ name, rt: parseTemporalRt(typeText) ?? ANY_RT }));
         return { facts: NONE, proof: NO_PROOF, cols, boundedCols: new Set(), wholeSample: false, colTaint: EMPTY_TAINT, sortTaint: NO_SORT_TAINT };
       }
       case "view": {
@@ -684,7 +719,7 @@ export function checkCausalPlan(
       }
       case "filter": {
         const src = analyze(node.source, [...path, "source"]);
-        const facts = step(node, [src.facts]);
+        const facts = step(node, [src.facts], undefined, undefined, src.cols);
         const proof = prove(node, [src.proof], [src.facts], src.cols, facts.verb);
         node.predicates.forEach((p, i) => {
           const predPath = [...path, "predicates", i];
@@ -709,14 +744,14 @@ export function checkCausalPlan(
       }
       case "project": {
         const src = analyze(node.source, [...path, "source"]);
-        const facts = step(node, [src.facts]);
+        const facts = step(node, [src.facts], undefined, undefined, src.cols);
         const outCols: Col[] =
           node.mode === "assign"
             ? [
                 ...src.cols.filter((c) => !node.exprs.some(([n]) => n === c.name)),
-                ...node.exprs.map(([name]) => ({ name, rt: { kind: "any" as const, text: "", nullable: false } })),
+                ...node.exprs.map(([name, e]) => ({ name, rt: inferExprRt(e, src.cols) })),
               ]
-            : node.exprs.map(([name]) => ({ name, rt: { kind: "any" as const, text: "", nullable: false } }));
+            : node.exprs.map(([name, e]) => ({ name, rt: inferExprRt(e, src.cols) }));
         const proof = prove(node, [src.proof], [src.facts], outCols, facts.verb);
         const colTaint = new Map<string, ColTaint>(node.mode === "assign" ? src.colTaint : []);
         node.exprs.forEach(([outName, e], i) => {
@@ -745,7 +780,7 @@ export function checkCausalPlan(
         const src = analyze(node.source, [...path, "source"]);
         const gone = new Set(node.names);
         const outCols = src.cols.filter((c) => !gone.has(c.name));
-        const facts = step(node, [src.facts]);
+        const facts = step(node, [src.facts], undefined, undefined, src.cols);
         const proof = prove(node, [src.proof], [src.facts], outCols, facts.verb);
         const boundedCols = new Set([...src.boundedCols].filter((c) => !gone.has(c)));
         const colTaint = new Map<string, ColTaint>();
@@ -756,7 +791,7 @@ export function checkCausalPlan(
         const src = analyze(node.source, [...path, "source"]);
         const to = new Map(node.pairs);
         const outCols = src.cols.map((c) => ({ ...c, name: to.get(c.name) ?? c.name }));
-        const facts = step(node, [src.facts]);
+        const facts = step(node, [src.facts], undefined, undefined, src.cols);
         const proof = prove(node, [src.proof], [src.facts], outCols, facts.verb);
         const boundedCols = new Set([...src.boundedCols].map((c) => to.get(c) ?? c));
         const colTaint = new Map<string, ColTaint>();
@@ -766,11 +801,18 @@ export function checkCausalPlan(
       }
       case "aggregate": {
         const src = analyze(node.source, [...path, "source"]);
-        const facts = step(node, [src.facts]);
+        const facts = step(node, [src.facts], undefined, undefined, src.cols);
+        const bucketCol: Col[] = [];
+        if (node.bucket && node.bucket.on.kind === "col") {
+          const bName = node.bucket.on.name;
+          const inRt = src.cols.find((c) => c.name === bName)?.rt;
+          const rt = inRt && inRt.kind !== "any" ? bucketRt(inRt, node.bucket.every, node.bucket.tz) : ANY_RT;
+          bucketCol.push({ name: bName, rt });
+        }
         const outCols: Col[] = [
-          ...(node.bucket && node.bucket.on.kind === "col" ? [{ name: node.bucket.on.name, rt: { kind: "any" as const, text: "", nullable: false } }] : []),
-          ...node.keys.map(([name]) => ({ name, rt: { kind: "any" as const, text: "", nullable: false } })),
-          ...node.measures.map(([name]) => ({ name, rt: { kind: "any" as const, text: "", nullable: false } })),
+          ...bucketCol,
+          ...node.keys.map(([name, e]) => ({ name, rt: inferExprRt(e, src.cols) })),
+          ...node.measures.map(([name, e]) => ({ name, rt: inferAggRt(e, src.cols) })),
         ];
         const proof = prove(node, [src.proof], [src.facts], outCols, facts.verb);
         if (node.bucket) {
@@ -837,7 +879,7 @@ export function checkCausalPlan(
       }
       case "latestBy": {
         const src = analyze(node.source, [...path, "source"]);
-        const facts = step(node, [src.facts]);
+        const facts = step(node, [src.facts], undefined, undefined, src.cols);
         const proof = prove(node, [src.proof], [src.facts], src.cols, facts.verb);
         node.key.forEach((k, i) => {
           const kPath = [...path, "key", i];
@@ -870,44 +912,7 @@ export function checkCausalPlan(
           }
         });
         // Check 3: every de-duplication must be bounded by asOf / knownAt (and recordedAt under vintagePolicy "strict").
-        const ka = annotated(src.facts, "knownAt");
-        const et = annotated(src.facts, "eventTime");
-        const rec = annotated(src.facts, "recordedAt");
-        const colNames = new Set(src.cols.map((c) => c.name));
-        let isBounded = false;
-        if (ka !== undefined && ka.offset === undefined && src.boundedCols.has(ka.column)) {
-          assume(`knownAt: ${quote(ka.column)} (bounded before latestBy)`);
-          isBounded = true;
-        } else if (explicitAsOf !== undefined && colNames.has(explicitAsOf) && src.boundedCols.has(explicitAsOf)) {
-          isBounded = true;
-        } else if (ka === undefined && et !== undefined && src.boundedCols.has(et)) {
-          assume(`eventTime: ${quote(et)} (bounded before latestBy)`);
-          isBounded = true;
-        }
-        if (!isBounded) {
-          noteInferredEventTime(src);
-          violate(
-            path,
-            facts.verb,
-            "latestBy() deduplicates rows without an asOf or knownAt upper bound; future revisions can fold into earlier rows.",
-          );
-        }
-        if (rec !== undefined) {
-          const recBounded =
-            (rec.offset === undefined && src.boundedCols.has(rec.column)) ||
-            (explicitRecordedAsOf !== undefined && colNames.has(explicitRecordedAsOf) && src.boundedCols.has(explicitRecordedAsOf));
-          if (vintagePolicy === "allowBackfill") {
-            assume(`recordedAt: ${quote(rec.column)} (backfill permitted by vintagePolicy "allowBackfill")`);
-          } else if (recBounded) {
-            assume(`recordedAt: ${quote(rec.column)} (bounded before latestBy)`);
-          } else {
-            violate(
-              path,
-              facts.verb,
-              `latestBy() deduplicates rows with unbounded recordedAt ${quote(rec.column)} under vintagePolicy "strict"; add an upper-bound filter on ${quote(rec.column)} before latestBy() or pass { vintagePolicy: "allowBackfill" }.`,
-            );
-          }
-        }
+        checkDedupBounds(src, path, facts.verb, "latestBy()", "latestBy");
         return { facts, proof, cols: src.cols, boundedCols: src.boundedCols, wholeSample: src.wholeSample, colTaint: src.colTaint, sortTaint: NO_SORT_TAINT };
       }
       case "join":
@@ -917,20 +922,41 @@ export function checkCausalPlan(
         const leftNames = new Set(left.cols.map((c) => c.name));
         const taken = (name: string): boolean => leftNames.has(name);
         const once = node.kind === "join" && ((node.validate && node.expect !== "1:m") || meets(node, right.proof, right.facts) !== undefined);
-        const facts = step(node, [left.facts, right.facts], taken, once);
+        const facts = step(node, [left.facts, right.facts], taken, once, left.cols);
         const onSet = new Set(node.on);
+        const makeNullable = (c: Col): Col => (c.rt.nullable || c.rt.kind === "any" ? c : { ...c, rt: { ...c.rt, nullable: true } });
+        const rightOuter = node.how === "left" || (node.kind === "join" && node.how === "full");
+        const leftOuter = node.kind === "join" && node.how === "full";
         const addedPairs: (readonly [string, Col])[] =
           node.kind === "join" && (node.how === "semi" || node.how === "anti")
             ? []
             : right.cols
                 .filter((c) => !onSet.has(c.name))
-                .map((c) => [c.name, { ...c, name: taken(c.name) ? c.name + node.rightSuffix : c.name }] as const);
+                .map((c) => {
+                  const renamed = { ...c, name: taken(c.name) ? c.name + node.rightSuffix : c.name };
+                  return [c.name, rightOuter ? makeNullable(renamed) : renamed] as const;
+                });
         const added = addedPairs.map(([, c]) => c);
         const extra =
           node.kind === "asofJoin" && node.validate
             ? [{ name: node.validate.statusAs, rt: { kind: "enum" as const, text: "Enum8('valid' = 1, 'invalid' = 2, 'unmatched' = 3)", nullable: false } }]
             : [];
-        const outCols: Col[] = [...left.cols, ...added, ...extra];
+        let leftOutCols: readonly Col[] = leftOuter
+          ? left.cols.map((c) => (onSet.has(c.name) ? c : makeNullable(c)))
+          : left.cols;
+        if (node.kind === "join" && (node.knownAt || node.recordedAt)) {
+          leftOutCols = leftOutCols.map((c) => {
+            for (const pair of [node.knownAt, node.recordedAt]) {
+              if (!pair || pair[0] !== c.name) continue;
+              const rCol = right.cols.find((x) => x.name === pair[1]);
+              if (!rCol) continue;
+              const merged = laterClockType(c.rt, rCol.rt);
+              if (typeof merged !== "string") return { ...c, rt: merged };
+            }
+            return c;
+          });
+        }
+        const outCols: Col[] = [...leftOutCols, ...added, ...extra];
         const proof = prove(node, [left.proof, right.proof], [left.facts, right.facts], outCols, facts.verb);
 
         // A left join whose right side matches at most once (asofJoin or unique/validated join) preserves left rows
@@ -1369,7 +1395,7 @@ export function checkCausalPlan(
       case "limit":
       case "limitBy": {
         const src = analyze(node.source, [...path, "source"]);
-        const facts = step(node, [src.facts]);
+        const facts = step(node, [src.facts], undefined, undefined, src.cols);
         const proof = prove(node, [src.proof], [src.facts], src.cols, facts.verb);
         for (const s of src.sortTaint) {
           if (allowed.size > 0) {
@@ -1393,6 +1419,11 @@ export function checkCausalPlan(
                 `limitBy() partitions by look-ahead column ${quote(b)}; row selection affects all columns and cannot be exempted with column-level allowLookahead.`,
               );
             }
+          }
+          // Check 3: limitBy (including dedup(..., { orderBy }) -> sortBy().limitBy(1)) folds revisions per key and requires the same bounds as latestBy().
+          if (node.n > 0) {
+            const isDedup = node.n === 1 && node.offset === 0;
+            checkDedupBounds(src, path, facts.verb, isDedup ? "limitBy(1) / dedup()" : "limitBy()", isDedup ? "limitBy(1)/dedup" : "limitBy");
           }
         }
         return { facts, proof, cols: src.cols, boundedCols: src.boundedCols, wholeSample: src.wholeSample, colTaint: src.colTaint, sortTaint: src.sortTaint };

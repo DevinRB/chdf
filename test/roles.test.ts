@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import verbs from "../spec/data/verbs.json" with { type: "json" };
 import type { CatalogSnapshot, FrameRoles, RoleOverlayInput, Roles, TableRoles } from "../spec/contracts.ts";
-import { ChdfError, canonicalize, catalog, count, expr, loadPlan, param, planHash, rolesOf, t, tableRef, toSource, windowFunnel } from "../src/index.ts";
+import { ChdfError, canonicalize, catalog, count, desc, expr, loadPlan, param, planHash, rolesOf, t, tableRef, toSource, windowFunnel } from "../src/index.ts";
 import { parseOverlay } from "../src/pull.ts";
 import type { Fr } from "../src/frame.ts";
 import { hashOf } from "../src/plan.ts";
@@ -1804,4 +1804,76 @@ test("L12, S1 [fixture]: withRoles() uniqueKeys/missing-column diagnostics and m
     assert.equal(refusal(run)?.code, "E-ORDER", label);
   }
 });
+
+test("L12, L12/time [fixture]: dedup/limitBy mark unbounded knownAt/recordedAt collapsed and lossy Date32/narrowing temporal casts do not clear collapsed (#662)", () => {
+  const bi = tableRef("m", "bi662", {
+    sym: t.String,
+    seq: t.UInt64,
+    ts: t.DateTime64(3, "UTC"),
+    ka: t.DateTime64(3, "UTC"),
+    rec: t.DateTime64(3, "UTC"),
+  }).withRoles({
+    entityKeys: ["sym"],
+    eventTime: "ts",
+    tieBreakSeq: "seq",
+    knownAt: { column: "ka" },
+    recordedAt: { column: "rec" },
+  });
+
+  // 1. Unbounded dedup(..., { orderBy }) and limitBy(1) mark both knownAt and recordedAt collapsed.
+  const dUnbounded = bi.dedup("sym", { orderBy: desc("ts"), tieBreak: desc("seq") });
+  assert.deepEqual(dUnbounded.roles().roles.knownAt, { column: "ka", collapsed: true });
+  assert.deepEqual(dUnbounded.roles().roles.recordedAt, { column: "rec", collapsed: true });
+
+  const lbUnbounded = bi.sortBy(desc("ts"), desc("seq")).limitBy(1, { by: "sym" });
+  assert.deepEqual(lbUnbounded.roles().roles.knownAt, { column: "ka", collapsed: true });
+  assert.deepEqual(lbUnbounded.roles().roles.recordedAt, { column: "rec", collapsed: true });
+
+  // 2. Bounding ka alone keeps ka un-collapsed while rec stays collapsed; bounding both keeps both un-collapsed.
+  const dKaOnly = bi.filter((r) => r.ka.le("2026-01-01T12:00:00Z")).dedup("sym", { orderBy: desc("ts"), tieBreak: desc("seq") });
+  assert.deepEqual(dKaOnly.roles().roles.knownAt, { column: "ka" });
+  assert.deepEqual(dKaOnly.roles().roles.recordedAt, { column: "rec", collapsed: true });
+
+  const dBoth = bi
+    .filter((r) => [r.ka.le("2026-01-01T12:00:00Z"), r.rec.le("2026-01-01T12:00:00Z")])
+    .dedup("sym", { orderBy: desc("ts"), tieBreak: desc("seq") });
+  assert.deepEqual(dBoth.roles().roles.knownAt, { column: "ka" });
+  assert.deepEqual(dBoth.roles().roles.recordedAt, { column: "rec" });
+
+  // 3. Lossy Date32 casts in filter(), select(), assign(), and groupBy() must NOT satisfy bounded/boundedCols or clear collapsed: true.
+  const lossyFilter = bi
+    .select("sym", "seq", "ts", "ka", "rec")
+    .filter((r) => [r.ka.cast(t.Date32).le("2026-01-01"), r.rec.cast(t.Date32).le("2026-01-01")])
+    .latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  assert.deepEqual(lossyFilter.roles().roles.knownAt, { column: "ka", collapsed: true });
+  assert.deepEqual(lossyFilter.roles().roles.recordedAt, { column: "rec", collapsed: true });
+
+  const lossyAssign = bi
+    .filter((r) => [r.ka.le("2026-01-01T12:00:00Z"), r.rec.le("2026-01-01T12:00:00Z")])
+    .assign((r) => ({ ka_day: r.ka.cast(t.Date32), rec_day: r.rec.cast(t.Date32) }))
+    .withRoles({ knownAt: { column: "ka_day" }, recordedAt: { column: "rec_day" } })
+    .latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  assert.deepEqual(lossyAssign.roles().roles.knownAt, { column: "ka_day", collapsed: true });
+  assert.deepEqual(lossyAssign.roles().roles.recordedAt, { column: "rec_day", collapsed: true });
+
+  const lossyGroup = bi
+    .filter((r) => r.ka.le("2026-01-01T12:00:00Z"))
+    .groupBy((r) => ({ sym: r.sym, ts: r.ts, ka_day: r.ka.cast(t.Date32) }))
+    .agg(() => ({ n: count() }))
+    .withRoles({ eventTime: "ts", knownAt: { column: "ka_day" } })
+    .latestBy({ key: "sym", orderBy: "ts" });
+  assert.deepEqual(lossyGroup.roles().roles.knownAt, { column: "ka_day", collapsed: true });
+
+  // 4. Lossless widening cast after select() still qualifies as bounded and keeps collapsed undefined.
+  const safeWiden = bi
+    .select("sym", "seq", "ts", "ka", "rec")
+    .filter((r) => [
+      r.ka.cast(t.Nullable(t.DateTime64(6, "UTC"))).le("2026-01-01T12:00:00Z"),
+      r.rec.cast(t.DateTime64(6, "UTC")).le("2026-01-01T12:00:00Z"),
+    ])
+    .dedup("sym", { orderBy: desc("ts"), tieBreak: desc("seq") });
+  assert.deepEqual(safeWiden.roles().roles.knownAt, { column: "ka" });
+  assert.deepEqual(safeWiden.roles().roles.recordedAt, { column: "rec" });
+});
+
 
