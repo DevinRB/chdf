@@ -30,9 +30,16 @@ import { fail } from "./errors.ts";
 import { rawFrom } from "./expr.ts";
 import { sourceFrame, tableRef } from "./frame.ts";
 import type { PlanNode } from "./plan.ts";
-import { quote, registerSourceSettings, registerStaticKeyNode, type Col } from "./sql.ts";
+import { quote, registerSafeSourceNode, registerSourceSettings, registerStaticKeyNode, type Col } from "./sql.ts";
 import { isPlainObject } from "./takes.ts";
 import { enumOf, nullable, t, type RType, type TypeSpecImpl } from "./types.ts";
+
+/** Descriptors built with credential-safe `namedCollection` or `iamRole` auth and zero inline secrets (decision 0227). */
+const SAFE_SEAL_DESCRIPTORS = new WeakSet<SourceDescriptor>();
+function markSealSafe(desc: SourceDescriptor): SourceDescriptor {
+  SAFE_SEAL_DESCRIPTORS.add(desc);
+  return desc;
+}
 
 export type SourceKind =
   | "file"
@@ -697,7 +704,7 @@ export function s3Expr(
 
   const sql = `s3(${args.join(", ")})`;
   const hasInlineSecret = hasStaticKeys || secrets.length > 0;
-  return Object.freeze({
+  const desc: SourceDescriptor = Object.freeze({
     kind: "s3",
     sql,
     displaySql: redactSourceSql(sql, secrets),
@@ -707,6 +714,7 @@ export function s3Expr(
     ...(hasInlineSecret ? { advisory: INLINE_CREDENTIAL_ADVISORY } : {}),
     ...(hasStaticKeys ? { hasStaticKeys: true } : {}),
   });
+  return !hasInlineSecret && (auth.kind === "namedCollection" || auth.kind === "iamRole") ? markSealSafe(desc) : desc;
 }
 
 /** Build a Cloudflare R2 URL and compile to the canonical ClickHouse `s3(...)` `SourceDescriptor`. */
@@ -767,12 +775,13 @@ export function postgresExpr(options: PostgresSourceOptions<SchemaSpec | undefin
   }
   const sql = `postgresql(${args.join(", ")})`;
   const hasInlineSecret = opts.namedCollection === undefined;
-  return Object.freeze({
+  const desc: SourceDescriptor = Object.freeze({
     kind: "postgres",
     sql,
     displaySql: redactSourceSql(sql, [opts.password]),
     ...(hasInlineSecret ? { advisory: INLINE_CREDENTIAL_ADVISORY, hasStaticKeys: true } : {}),
   });
+  return hasInlineSecret ? desc : markSealSafe(desc);
 }
 
 /** Build an L8-safe ClickHouse `mysql(...)` table function expression. */
@@ -797,12 +806,13 @@ export function mysqlExpr(options: MysqlSourceOptions<SchemaSpec | undefined>): 
   }
   const sql = `mysql(${args.join(", ")})`;
   const hasInlineSecret = opts.namedCollection === undefined;
-  return Object.freeze({
+  const desc: SourceDescriptor = Object.freeze({
     kind: "mysql",
     sql,
     displaySql: redactSourceSql(sql, [opts.password]),
     ...(hasInlineSecret ? { advisory: INLINE_CREDENTIAL_ADVISORY, hasStaticKeys: true } : {}),
   });
+  return hasInlineSecret ? desc : markSealSafe(desc);
 }
 
 function buildLakeExpr(
@@ -887,7 +897,7 @@ function buildLakeExpr(
   }
 
   const sql = `${kind}(${args.join(", ")})`;
-  return Object.freeze({
+  const desc: SourceDescriptor = Object.freeze({
     kind,
     sql,
     displaySql: redactSourceSql(sql, secrets),
@@ -895,6 +905,7 @@ function buildLakeExpr(
     ...(settings.length > 0 ? { settings: Object.freeze(settings) } : {}),
     ...(hasStaticKeys ? { advisory: INLINE_CREDENTIAL_ADVISORY, hasStaticKeys: true } : {}),
   });
+  return !hasStaticKeys && (auth.kind === "namedCollection" || auth.kind === "iamRole") ? markSealSafe(desc) : desc;
 }
 
 /** Build an L8-safe ClickHouse `iceberg(...)` table function expression. */
@@ -1095,8 +1106,10 @@ function buildSourceRawQuery(source: SourceDescriptor, projectedVirtuals: readon
   if (source.settings && source.settings.length > 0) {
     registerSourceSettings(node, source.settings);
   }
-  if (source.hasStaticKeys) {
+  if (source.hasStaticKeys || source.advisory === INLINE_CREDENTIAL_ADVISORY) {
     registerStaticKeyNode(node);
+  } else if (SAFE_SEAL_DESCRIPTORS.has(source)) {
+    registerSafeSourceNode(node);
   }
   return node;
 }
@@ -1469,6 +1482,7 @@ function buildS3TablesFrameOffline(options: S3TablesOptions<SchemaSpec | undefin
       kind: "rawQuery" as const,
       parts: raw.node.kind === "raw" ? raw.node.parts : Object.freeze([`SELECT * FROM ${threePart}`]),
     });
+    registerSafeSourceNode(node);
     const cols: Col[] = opts.columns ? colsFromSchemaSpec(opts.columns) : [];
     return sourceFrame(node, cols, new Map());
   }
@@ -1504,6 +1518,7 @@ async function openS3TablesFrame(
       kind: "rawQuery" as const,
       parts: raw.node.kind === "raw" ? raw.node.parts : Object.freeze([`SELECT * FROM ${tableSql}`]),
     });
+    registerSafeSourceNode(node);
     return liveConn.attach(sourceFrame(node, discovered, new Map()) as unknown as Frame<DynamicSchema>);
   }
   // Validate identifiers identically to tableRef() before constructing the scan node.

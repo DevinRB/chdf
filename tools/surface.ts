@@ -111,6 +111,8 @@ export function takes(path = "spec/contracts.ts"): ReadonlyMap<string, Takes> {
     const fewer = before !== undefined && before.most < most;
     if (!before || most > before.most) found.set(name, options ? { most, options: { ...options, optional: options.optional || fewer } } : { most });
     else if (before.options && most < before.most) found.set(name, { ...before, options: { ...before.options, optional: true } });
+    else if (before.options && options && most === before.most)
+      found.set(name, { most, options: { keys: [...new Set([...before.options.keys, ...options.keys])], optional: before.options.optional || options.optional } });
   };
   const walk = (prefix: string, list: ts.NodeArray<ts.TypeElement>): void => {
     for (const member of list) {

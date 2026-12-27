@@ -31,6 +31,7 @@ import {
   verifyManifestSignatureAsync,
 } from "../src/sealed.ts";
 import { constantTimeEqualHex, hmacSha256Hex, sha256Bytes, sha256Hex } from "../src/sha256.ts";
+import { deltaLake, iceberg, mysql, postgres, r2, s3, s3Tables } from "../src/sources.ts";
 import { questions } from "../dogfood/queries.ts";
 import { db as dogfoodModel } from "../dogfood/model.ts";
 import { engine } from "./fixture.ts";
@@ -5907,6 +5908,497 @@ test("§12.2, §12.4, L10, L11 [fixture]: nextjs-sealed-gateway and cloudflare-w
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
+});
+
+test("L8, L10, L11 [fixture]: #675 (decision 0227) serverParams / serverOnly client omission, non-spoofable authorize() override, SealedAuthorizeResult vary/cache, and tenant-isolated gateway LRU cache", async () => {
+  const events = tableRef("app", "events", {
+    id: t.UInt32,
+    tenant: t.String,
+    region: t.String,
+    status: t.Enum("open", "closed"),
+    label: t.String,
+  });
+  const q = events
+    .filter((r) => [
+      r.tenant.eq(param("tenant")),
+      r.region.eq(param.optional("region")),
+      r.status.eq(param("status")),
+    ])
+    .select("id", "label")
+    .cached("2m");
+
+  // 1. seal() validation for serverParams
+  assert.equal(refusal(() => seal({ q }, { target: "handlers", serverParams: ["tenant"] })).code, "E-CAPABILITY");
+  assert.equal(refusal(() => seal({ q }, { target: "endpoints", serverParams: ["missingParam"] })).code, "E-PARAM");
+  assert.equal(refusal(() => seal({ q }, { target: "endpoints", serverParams: [""] })).code, "E-NAME");
+  assert.equal(
+    refusal(() =>
+      seal(
+        { q },
+        {
+          target: "endpoints",
+          serverParams: ["tenant"],
+          parameterOptions: { q: { tenant: events.distinctValues("tenant") } },
+        },
+      ),
+    ).code,
+    "E-TYPE",
+  );
+
+  // 2. Seal with required + optional serverParams and verify manifest, endpoints, hash tamper, and generated types
+  const sealed = seal({ q }, { target: "endpoints", serverParams: ["tenant", "region"] });
+  const verified = verifyManifest(sealed.manifest);
+  const entry = verified.queries[0]!;
+  assert.equal(entry.parameters.find((p) => p.name === "tenant")?.serverOnly, true);
+  assert.equal(entry.parameters.find((p) => p.name === "region")?.serverOnly, true);
+  assert.equal(entry.parameters.find((p) => p.name === "status")?.serverOnly, undefined);
+  assert.equal(sealed.endpoints![0]!.parameters.find((p) => p.name === "tenant")?.serverOnly, true);
+
+  // Tampering with serverOnly breaks SHA-256 endpoint hash; serverOnly on non-endpoints manifest is rejected
+  const tamperedEp = JSON.parse(sealed.serverArtifact) as Record<string, unknown>[];
+  const epParams = tamperedEp[0]!["parameters"] as Record<string, unknown>[];
+  delete epParams[0]!["serverOnly"];
+  assert.equal(refusal(() => createSealedHandler(tamperedEp as never, { url: "https://ch.invalid", authorize: () => ({}) })).code, "E-IR");
+
+  const nonEpManifest = { ...sealed.manifest, target: "handlers" as const };
+  assert.equal(refusal(() => verifyManifest(nonEpManifest)).code, "E-IR");
+
+  // searchParam targeting a serverOnly param is rejected by verifyManifest
+  const badSearchManifest = {
+    ...sealed.manifest,
+    queries: [{ ...entry, searchParam: "tenant" }],
+  };
+  assert.equal(refusal(() => verifyManifest(badSearchManifest)).code, "E-IR");
+
+  // sealedTypesOf() omits serverOnly params so TS callers never pass dummy tenant values
+  const dts = sealedTypesOf(verified, "TenantQueries", "@chdf/chdf");
+  assert.match(dts, /readonly status: "open" \| "closed";/);
+  assert.doesNotMatch(dts, /\btenant\b/);
+  assert.doesNotMatch(dts, /\bregion\b/);
+
+  // 3. bindSealedParams + createSealedClient omit serverOnly params from client requirements and wire payload, and reject client spoofing
+  const call = bindSealedParams(entry, { status: "open" });
+  assert.deepEqual(call.params.map((p) => p.name), ["status"]);
+  assert.equal(refusal(() => bindSealedParams(entry, { tenant: "evil", status: "open" })).code, "E-PARAM");
+  assert.equal(refusal(() => bindSealedParams(entry, { region: "eu", status: "open" })).code, "E-PARAM");
+
+  // 4. createSealedHandler requires authorize when any endpoint declares serverOnly params
+  assert.equal(refusal(() => createSealedHandler(sealed.endpoints!, { url: "https://ch.invalid" })).code, "E-TYPE");
+
+  // 5. End-to-end gateway: structured SealedAuthorizeResult, non-spoofable override, tenant-isolated LRU cache, Vary, no-store
+  const chCalls: { url: string; body: string }[] = [];
+  const auditErrors: { status?: number; error?: unknown }[] = [];
+  const handler = createSealedHandler(sealed.endpoints!, {
+    url: "https://ch.internal.invalid",
+    cache: { maxEntries: 8, maxBytes: 1_048_576 },
+    onError: (ev) => auditErrors.push({ status: ev.status, error: ev.error }),
+    authorize: (req) => {
+      const key = req.headers.get("x-api-key");
+      if (key === "key-a") return { params: { tenant: "acme" }, vary: ["X-API-Key"], cache: "private" };
+      if (key === "key-b") return { params: { tenant: "beta", region: "us" }, vary: ["X-API-Key"] };
+      if (key === "key-nostore") return { params: { tenant: "gamma" }, vary: ["X-API-Key"], cache: "no-store" };
+      if (key === "key-missing") return { vary: ["X-API-Key"] };
+      if (key === "key-undef") return undefined;
+      if (key === "key-bad-vary") return { params: { tenant: "acme" }, vary: ["Bad\r\nHeader"] };
+      if (key === "key-bad-cache") return { params: { tenant: "acme" }, cache: "public" as never };
+      return new Response("forbidden", { status: 403 });
+    },
+    fetch: (async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body = typeof init?.body === "string" ? init.body : "";
+      chCalls.push({ url, body });
+      const u = new URL(url);
+      const tVal = u.searchParams.get("param_tenant") ?? "none";
+      const rFlag = u.searchParams.get("param__chdf_set_region") ?? "missing";
+      const rVal = u.searchParams.get("param_region") ?? "";
+      return new Response(
+        makeRowBinaryTwoCols([{ id: chCalls.length, label: `${tVal}:${rFlag}:${rVal}` }]),
+        { status: 200, headers: { "x-clickhouse-format": "RowBinaryWithNamesAndTypes" } },
+      );
+    }) as typeof globalThis.fetch,
+  });
+
+  // Client round-trip WITHOUT dummy tenant param (using GET so gateway LRU cache applies)
+  const sentUrls: string[] = [];
+  const makeClient = (apiKey: string) =>
+    createSealedClient(verified, {
+      url: "https://gw.example",
+      method: "GET",
+      arrow: false,
+      cache: false,
+      headers: { "X-API-Key": apiKey },
+      fetch: (async (input, init) => {
+        const req = input instanceof Request ? input : new Request(input, init);
+        sentUrls.push(req.url);
+        return handler(req);
+      }) as typeof globalThis.fetch,
+    });
+
+  const clientA = makeClient("key-a");
+  const clientB = makeClient("key-b");
+  const resA1 = await clientA.run("q", { status: "open" });
+  assert.equal(resA1.col("label").get(0), "acme:0:");
+  assert.equal(sentUrls[0]!.includes("tenant"), false, "client must never send dummy tenant param");
+  assert.equal(sentUrls[0]!.includes("region"), false, "client must never send optional serverOnly param");
+  assert.equal(chCalls.length, 1);
+
+  // Tenant B calls exact same URL with zero client tenant params -> isolated cache miss!
+  const resB1 = await clientB.run("q", { status: "open" });
+  assert.equal(resB1.col("label").get(0), "beta:1:us");
+  assert.equal(chCalls.length, 2, "tenant B must never collide with tenant A's gateway cache");
+
+  // Repeat calls for A and B hit gateway LRU cache without touching ClickHouse!
+  const resA2 = await clientA.run("q", { status: "open" });
+  const resB2 = await clientB.run("q", { status: "open" });
+  assert.equal(resA2.col("label").get(0), "acme:0:");
+  assert.equal(resB2.col("label").get(0), "beta:1:us");
+  assert.equal(chCalls.length, 2, "repeat tenant GETs must serve from gateway LRU cache");
+
+  // Verify Vary, Cache-Control, and x-chdf-cache headers on direct gateway calls (including spoofing attempts!)
+  const route = sealed.endpoints![0]!.route;
+  const rSpoof = await handler(
+    new Request(`https://gw.example${route}?status=open&tenant=evil&param__chdf_set_region=1&region=eu`, {
+      method: "GET",
+      headers: { "X-API-Key": "key-a", accept: "application/octet-stream" },
+    }),
+  );
+  assert.equal(rSpoof.status, 200);
+  assert.equal(rSpoof.headers.get("x-chdf-cache"), "hit");
+  assert.equal(rSpoof.headers.get("cache-control"), "private, max-age=120");
+  assert.equal(rSpoof.headers.get("vary"), "Accept, Authorization, Cookie, X-API-Key");
+  assert.equal(chCalls.length, 2, "spoofed tenant/region query params must be ignored and map to tenant A");
+
+  // POST JSON spoofing attempt also overridden cleanly
+  const rPostSpoof = await handler(
+    new Request(`https://gw.example${route}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-API-Key": "key-a" },
+      body: JSON.stringify({ tenant: "evil", region: "eu", status: "open" }),
+    }),
+  );
+  assert.equal(rPostSpoof.status, 200);
+  assert.equal(chCalls.length, 3);
+  assert.equal(new URL(chCalls[2]!.url).searchParams.get("param_tenant"), "acme");
+  assert.equal(new URL(chCalls[2]!.url).searchParams.get("param__chdf_set_region"), "0");
+
+  // cache: "no-store" bypasses gateway cache and sets Cache-Control: no-store
+  const rNs1 = await handler(
+    new Request(`https://gw.example${route}?status=open`, { headers: { "X-API-Key": "key-nostore" } }),
+  );
+  const rNs2 = await handler(
+    new Request(`https://gw.example${route}?status=open`, { headers: { "X-API-Key": "key-nostore" } }),
+  );
+  assert.equal(rNs1.status, 200);
+  assert.equal(rNs1.headers.get("cache-control"), "no-store");
+  assert.equal(rNs1.headers.get("x-chdf-cache"), null);
+  assert.equal(rNs2.status, 200);
+  assert.equal(chCalls.length, 5, 'authorize().cache: "no-store" must bypass gateway LRU cache');
+
+  // Missing required serverOnly param or invalid authorize() metadata fails closed with 500 E-INTERNAL + onError
+  const beforeFailCalls = chCalls.length;
+  for (const key of ["key-missing", "key-undef", "key-bad-vary", "key-bad-cache"]) {
+    const beforeErrs = auditErrors.length;
+    const rFail = await handler(new Request(`https://gw.example${route}?status=open`, { headers: { "X-API-Key": key } }));
+    assert.equal(rFail.status, 500, `expected 500 for ${key}`);
+    assert.equal(((await rFail.json()) as { code: string }).code, "E-INTERNAL");
+    assert.equal(auditErrors.length, beforeErrs + 1, `onError must fire for ${key}`);
+  }
+  assert.equal(chCalls.length, beforeFailCalls, "failed serverOnly authorize() must never contact ClickHouse");
+
+  // Query declaring a literal `cache` parameter does NOT collide with flat authorize() return
+  const qWithCacheParam = tableRef("app", "flags", { id: t.UInt32, cache: t.Bool, label: t.String })
+    .filter((r) => r.cache.eq(param("cache")))
+    .select("id", "label");
+  const sealedCacheParam = seal({ qWithCacheParam }, { target: "endpoints" });
+  let seenCacheParam: string | null = null;
+  const cacheParamHandler = createSealedHandler(sealedCacheParam.endpoints!, {
+    url: "https://ch.internal.invalid",
+    authorize: () => ({ cache: true }),
+    fetch: (async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      seenCacheParam = new URL(url).searchParams.get("param_cache");
+      return new Response(makeRowBinaryTwoCols([{ id: 1, label: "ok" }]), { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+  const rCacheParam = await cacheParamHandler(new Request(`https://gw.example${sealedCacheParam.endpoints![0]!.route}`));
+  assert.equal(rCacheParam.status, 200);
+  assert.equal(seenCacheParam, "true");
+});
+
+test("L10, L11 [fixture]: #675 (decision 0227) SealedClient.scalar() supports options-first, column-first, and strict mode parity with Frame.scalar()", async () => {
+  const items = tableRef("app", "items", { id: t.UInt32, label: t.String, strict: t.Bool });
+  const total = items.agg(() => ({ n: count() }));
+  const multi = items.select("id", "label");
+  const byId = items.filter((r) => r.id.eq(param("id"))).select("id", "label");
+  const byStrictParam = items.filter((r) => r.strict.eq(param("strict"))).agg(() => ({ n: count() }));
+
+  const sealed = seal({ total, multi, byId, byStrictParam }, { target: "endpoints" });
+  const routeByAlias = new Map(sealed.endpoints!.map((e) => [e.alias, e.route] as const));
+  let mode: "one" | "empty" | "two" = "one";
+  let lastUrl = "";
+  const makeCountRb = (vals: bigint[]) => {
+    const chunks: Uint8Array[] = [new Uint8Array([1, 1, 0x6e, 6, 0x55, 0x49, 0x6e, 0x74, 0x36, 0x34])];
+    for (const v of vals) {
+      const b = new Uint8Array(8);
+      new DataView(b.buffer).setBigUint64(0, v, true);
+      chunks.push(b);
+    }
+    const len = chunks.reduce((s, c) => s + c.length, 0);
+    const out = new Uint8Array(len);
+    let off = 0;
+    for (const c of chunks) { out.set(c, off); off += c.length; }
+    return out;
+  };
+
+  const client = createSealedClient(sealed.manifest, {
+    url: "https://gw.example",
+    arrow: false,
+    cache: false,
+    fetch: (async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      lastUrl = url;
+      const pathname = new URL(url).pathname;
+      if (pathname === routeByAlias.get("total") || pathname === routeByAlias.get("byStrictParam")) {
+        const vals = mode === "one" ? [42n] : mode === "empty" ? [] : [42n, 99n];
+        return new Response(makeCountRb(vals), { status: 200 });
+      }
+      const rows = mode === "one"
+        ? [{ id: 7, label: "alpha" }]
+        : mode === "empty"
+          ? []
+          : [{ id: 7, label: "alpha" }, { id: 8, label: "beta" }];
+      return new Response(makeRowBinaryTwoCols(rows), { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+
+  // Options-first strict & non-strict on 0-param single-column query
+  mode = "one";
+  assert.equal(await client.scalar("total", { strict: true }), 42n);
+  assert.equal(await client.scalar("total", { strict: false }), 42n);
+  mode = "empty";
+  assert.equal(await client.scalar("total", { strict: false }), null);
+  assert.equal((await refusalAsync(() => client.scalar("total", { strict: true }))).code, "E-LAW");
+  mode = "two";
+  assert.equal(await client.scalar("total", { strict: false }), 42n);
+  assert.equal((await refusalAsync(() => client.scalar("total", { strict: true }))).code, "E-LAW");
+
+  // Column-first and options-first with column on multi-column query
+  mode = "one";
+  assert.equal(await client.scalar("multi", "label"), "alpha");
+  assert.equal(await client.scalar("multi", "label", { strict: true }), "alpha");
+  assert.equal(await client.scalar("multi", { column: "label", strict: true }), "alpha");
+  assert.equal((await refusalAsync(() => client.scalar("multi", "label", { column: "id" } as never))).code, "E-TYPE");
+  mode = "empty";
+  assert.equal(await client.scalar("multi", "label"), null);
+  assert.equal((await refusalAsync(() => client.scalar("multi", "label", { strict: true }))).code, "E-LAW");
+
+  // Parameterized query via options-first { params } and column-first + { params }
+  mode = "one";
+  assert.equal(await client.scalar("byId", { column: "label", strict: true, params: { id: 7 } }), "alpha");
+  assert.match(lastUrl, /param_id=7/);
+  assert.equal(await client.scalar("byId", "label", { strict: true, params: { id: 7 } }), "alpha");
+
+  // Query declaring a literal `strict` param binds the param (not options-first strict mode)
+  mode = "empty";
+  assert.equal(await client.scalar("byStrictParam", { strict: true }), null);
+  assert.match(lastUrl, /param_strict=true/);
+
+  // Unknown key on 0-param query still fails with E-PARAM
+  assert.equal((await refusalAsync(() => client.scalar("total", { unknownOpt: 1 } as never))).code, "E-PARAM");
+});
+
+test("L8, L11 [fixture]: #675 (decision 0227) seal() permits credential-safe namedCollection and iamRole external sources without allowRaw while refusing inline secrets and raw SQL", () => {
+  const columns = { id: t.UInt32, label: t.String };
+  const safeQueries = {
+    s3Nc: s3({ namedCollection: "lake_s3", columns }).select("id", "label"),
+    s3Iam: s3({ url: "https://bucket.s3.amazonaws.com/data.parquet", auth: { kind: "iamRole", roleArn: "arn:aws:iam::123456789012:role/chdf" }, columns }).select("id", "label"),
+    r2Nc: r2({ accountId: "acct1234", bucket: "lake", key: "events/*.parquet", namedCollection: "r2_nc", columns }).select("id", "label"),
+    pgNc: postgres({ namedCollection: "pg_nc", table: "users", columns }).select("id", "label"),
+    myNc: mysql({ namedCollection: "my_nc", table: "users", columns }).select("id", "label"),
+    iceNc: iceberg({ namedCollection: "ice_nc", columns }).select("id", "label"),
+    iceIam: iceberg({ url: "https://bucket.s3.amazonaws.com/iceberg/", auth: { kind: "iamRole", roleArn: "arn:aws:iam::123456789012:role/chdf" }, columns }).select("id", "label"),
+    dlNc: deltaLake({ namedCollection: "dl_nc", columns }).select("id", "label"),
+    s3Tbl: s3Tables({ database: "lake", namespace: "analytics", table: "events", enableTableNamespaces: true, columns }).select("id", "label"),
+  };
+
+  // All credential-safe sources seal cleanly with default allowRaw: false!
+  const sealed = seal(safeQueries, { target: "endpoints" });
+  assert.equal(sealed.manifest.queries.length, Object.keys(safeQueries).length);
+
+  // Inline static keys are still refused without allowUnsafeStaticKeys + allowRaw
+  const qStatic = s3({
+    url: "https://bucket.s3.amazonaws.com/data.parquet",
+    auth: { kind: "staticKeys", accessKeyId: "AKIAIOSFODNN7EXAMPLE", secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" },
+    columns,
+  }).select("id");
+  assert.equal(refusal(() => seal({ qStatic }, { target: "endpoints" })).code, "E-IR");
+  assert.equal(refusal(() => seal({ qStatic }, { target: "endpoints", allowRaw: true })).code, "E-IR");
+
+  // iamRole with sensitive Authorization header is still refused!
+  const qHeaderSecret = s3({
+    url: "https://bucket.s3.amazonaws.com/data.parquet",
+    auth: { kind: "iamRole", roleArn: "arn:aws:iam::123456789012:role/chdf" },
+    extraHeaders: { Authorization: "Bearer super-secret-token" },
+    columns,
+  }).select("id");
+  assert.equal(refusal(() => seal({ qHeaderSecret }, { target: "endpoints" })).code, "E-IR");
+
+  // Inline postgres / mysql passwords are still refused without allowRaw
+  const qPgInline = postgres({ host: "127.0.0.1:5432", database: "app", table: "users", user: "u", password: "secret", columns }).select("id");
+  const qMyInline = mysql({ host: "127.0.0.1:3306", database: "app", table: "users", user: "u", password: "secret", columns }).select("id");
+  assert.equal(refusal(() => seal({ qPgInline }, { target: "endpoints" })).code, "E-IR");
+  assert.equal(refusal(() => seal({ qMyInline }, { target: "endpoints" })).code, "E-IR");
+
+  // nosign s3 still requires allowRaw (not credential-managed)
+  const qNosign = s3({ url: "https://bucket.s3.amazonaws.com/public.parquet", auth: { kind: "nosign" }, columns }).select("id");
+  assert.equal(refusal(() => seal({ qNosign }, { target: "endpoints" })).code, "E-IR");
+
+  // Safe namedCollection source combined with arbitrary raw sql`...` is STILL refused!
+  const qSafePlusRaw = s3({ namedCollection: "lake_s3", columns })
+    .assign(() => ({ x: sql`1 + 1`.as(t.Int32) }))
+    .select("id", "x");
+  assert.equal(refusal(() => seal({ qSafePlusRaw }, { target: "endpoints" })).code, "E-IR");
+});
+
+test("L4, L8, L11 [fixture]: #675 (decision 0227) seal({ target: 'handlers', format: 'negotiated' }) emits Accept-header ArrowStream + RowBinary rules and transport negotiates both", async () => {
+  const tbl = tableRef("app", "events", { id: t.UInt32, label: t.String });
+  const q = tbl.select("id", "label");
+
+  const neg = seal({ q }, { target: "handlers", format: "negotiated" });
+  const xml = neg.serverArtifact;
+  const rules = xml.match(/<rule>[\s\S]*?<\/rule>/g) ?? [];
+  assert.equal(rules.length, 2, "negotiated handlers target must emit two ordered <rule> blocks per route");
+  assert.match(rules[0]!, /<headers>\s*<Accept>regex:\(\?i\)\.\*application\/vnd\\\.apache\\\.arrow\\\.stream\.\*<\/Accept>\s*<\/headers>/);
+  assert.match(rules[0]!, /FORMAT ArrowStream/);
+  assert.doesNotMatch(rules[0]!, /<content_type>/, "predefined_query_handler must not emit unsupported <content_type>");
+  assert.doesNotMatch(rules[1]!, /<headers>/, "fallback RowBinary rule must match requests without Arrow Accept");
+  assert.match(rules[1]!, /FORMAT RowBinaryWithNamesAndTypes/);
+
+  // Explicit single formats remain single-rule
+  const rbOnly = seal({ q }, { target: "handlers", format: "row_binary" });
+  assert.equal((rbOnly.serverArtifact.match(/<rule>/g) ?? []).length, 1);
+  assert.match(rbOnly.serverArtifact, /FORMAT RowBinaryWithNamesAndTypes/);
+  const arrowOnly = seal({ q }, { target: "handlers", format: "arrow" });
+  assert.equal((arrowOnly.serverArtifact.match(/<rule>/g) ?? []).length, 1);
+  assert.match(arrowOnly.serverArtifact, /FORMAT ArrowStream/);
+
+  // Simulate ClickHouse <http_handlers> rule dispatch matching the emitted Accept regex
+  const arrowAcceptRe = /application\/vnd\.apache\.arrow\.stream/i;
+  const arrowTable = fromRows([{ id: 1, label: "arrow_row" }], { columns: { id: t.UInt32, label: t.String } });
+  const arrowBytes = encodeArrowStream(arrowTable) as Uint8Array<ArrayBuffer>;
+  const rbBytes = makeRowBinaryTwoCols([{ id: 2, label: "rb_row" }]);
+  const seenAccepts: (string | undefined)[] = [];
+  const dispatchFetch = (async (_input: unknown, init?: RequestInit) => {
+    const hdrs = (init?.headers ?? {}) as Record<string, string>;
+    const accept = hdrs["accept"];
+    seenAccepts.push(accept);
+    if (accept && arrowAcceptRe.test(accept)) {
+      return new Response(arrowBytes, {
+        status: 200,
+        headers: { "content-type": "application/vnd.apache.arrow.stream", "x-clickhouse-format": "ArrowStream" },
+      });
+    }
+    return new Response(rbBytes, {
+      status: 200,
+      headers: { "content-type": "application/octet-stream", "x-clickhouse-format": "RowBinaryWithNamesAndTypes" },
+    });
+  }) as typeof globalThis.fetch;
+
+  // Arrow-enabled client negotiates ArrowStream via Accept header
+  const arrowClient = createSealedClient(neg.manifest, { url: "https://ch.handlers.invalid", fetch: dispatchFetch });
+  const tArrow = await arrowClient.run("q");
+  assert.equal(tArrow.col("label").get(0), "arrow_row");
+  assert.equal(seenAccepts[0], "application/vnd.apache.arrow.stream, application/octet-stream");
+
+  // arrow: false client omits Accept and falls through to the RowBinary rule
+  const rbClient = createSealedClient(neg.manifest, { url: "https://ch.handlers.invalid", arrow: false, fetch: dispatchFetch });
+  const tRb = await rbClient.run("q");
+  assert.equal(tRb.col("label").get(0), "rb_row");
+  assert.equal(seenAccepts[1], undefined);
+});
+
+test("L8, L11 [fixture]: #675 (decision 0227) createSealedHandler() redacts ClickHouse sorting-key advice from external HTTP 413 E-BUDGET responses while passing full ChdfError to onError", async () => {
+  const tbl = tableRef("app", "events", { id: t.UInt32, label: t.String });
+  const q = tbl.select("id", "label").cached("2m");
+  const sealed = seal({ q }, { target: "endpoints" });
+  const route = sealed.endpoints![0]!.route;
+
+  const auditErrors: { status: number | undefined; error: unknown }[] = [];
+  const handler = createSealedHandler(sealed.endpoints!, {
+    url: "https://ch.internal.invalid",
+    maxBodyBytes: 32,
+    maxResponseBytes: 64,
+    cacheableGet: true,
+    onError: (ev) => auditErrors.push({ status: ev.status, error: ev.error }),
+    fetch: (async () =>
+      new Response(new Uint8Array(128), {
+        status: 200,
+        headers: { "content-length": "128" },
+      })) as typeof globalThis.fetch,
+  });
+
+  const assertRedacted413 = async (res: Response, expectedSubstr: string): Promise<void> => {
+    assert.equal(res.status, 413);
+    const body = (await res.json()) as { code: string; message: string };
+    assert.equal(body.code, "E-BUDGET");
+    assert.ok(body.message.includes(expectedSubstr), `expected ${expectedSubstr} in ${body.message}`);
+    assert.doesNotMatch(body.message, /sorting-key|Filter on|ClickHouse/i, `413 leaked internal advice: ${body.message}`);
+    const lastErr = auditErrors.at(-1);
+    assert.ok(lastErr !== undefined);
+    assert.equal(lastErr.status, 413);
+    assert.ok(lastErr.error instanceof ChdfError);
+    assert.equal(lastErr.error.code, "E-BUDGET");
+    assert.equal(lastErr.error.httpStatus, 413);
+    assert.ok(lastErr.error.suggestion.length > 0, "server-side onError must still receive full ChdfError details");
+  };
+
+  // 1. maxBodyBytes via JSON Content-Length pre-check
+  await assertRedacted413(
+    await handler(
+      new Request(`https://gw.example${route}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "content-length": "500" },
+        body: "{}",
+      }),
+    ),
+    "Request body exceeds maximum size of 32 bytes.",
+  );
+
+  // 2. maxBodyBytes via empty Content-Type Content-Length pre-check
+  await assertRedacted413(
+    await handler(
+      new Request(`https://gw.example${route}`, {
+        method: "POST",
+        headers: { "content-length": "500" },
+      }),
+    ),
+    "Request body exceeds maximum size of 32 bytes.",
+  );
+
+  // 3. maxBodyBytes via streaming chunk overflow (no Content-Length)
+  const bigBody = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      ctrl.enqueue(new TextEncoder().encode(`{"a":"${"x".repeat(40)}"}`));
+      ctrl.close();
+    },
+  });
+  await assertRedacted413(
+    await handler(
+      new Request(`https://gw.example${route}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: bigBody,
+        duplex: "half",
+      } as RequestInit),
+    ),
+    "Request body exceeds maximum size of 32 bytes.",
+  );
+
+  // 4. maxResponseBytes via cacheableGet Content-Length overflow
+  await assertRedacted413(
+    await handler(new Request(`https://gw.example${route}`, { method: "GET" })),
+    "Buffered response exceeds maximum size of 64 bytes.",
+  );
 });
 
 

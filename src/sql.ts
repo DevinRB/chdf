@@ -171,6 +171,8 @@ export const sourceKey = (database: string, table: string): string => `${quote(d
 const SOURCE_SETTINGS = new WeakMap<object, readonly (readonly [string, string])[]>();
 /** Plan nodes carrying inline static credentials (dev-only), refused by `seal()` unless explicitly opted in. */
 const UNSAFE_STATIC_KEY_NODES = new WeakSet<object>();
+/** Plan nodes built by `@chdf/chdf/sources` with credential-safe `namedCollection`/`iamRole` (or 3-part catalog table) auth, sealable without `allowRaw: true` (decision 0227). */
+const SAFE_SOURCE_NODES = new WeakSet<object>();
 /** Numeric columns omitted by `rollup()` (when `columns` is unspecified) because they lacked a measure role (§8.1, decision 0198). */
 const ROLLUP_OMITTED = new WeakMap<object, readonly string[]>();
 
@@ -180,6 +182,14 @@ export function registerSourceSettings(node: object, settings: readonly (readonl
 
 export function registerStaticKeyNode(node: object): void {
   UNSAFE_STATIC_KEY_NODES.add(node);
+}
+
+export function registerSafeSourceNode(node: object): void {
+  SAFE_SOURCE_NODES.add(node);
+}
+
+export function isSafeSourceNode(node: object): boolean {
+  return SAFE_SOURCE_NODES.has(node);
 }
 
 export function registerRollupOmitted(node: object, cols: readonly string[]): void {

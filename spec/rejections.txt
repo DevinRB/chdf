@@ -33,6 +33,10 @@ TS2769  missing required parameter `side` on typed SealedClient.run
 TS2345  required params cannot be omitted on typed SealedClient.run
 TS2345  required params cannot be omitted on typed SealedClient.one
 TS2769  unknown column name on typed SealedClient.scalar
+TS2769  required params cannot be skipped via options-first SealedClient.scalar
+TS2769  required params cannot be skipped via column-first SealedClient.scalar
+TS2769  unknown column name on column-first SealedClient.scalar
+TS2322  authorize().cache only accepts "private" or "no-store"
 TS2769  invalid Enum literal on typed SealedClient.stream
 TS2345  unknown parameter name on typed SealedClient.options
 TS2345  query without declared options rejected by typed SealedClient.options

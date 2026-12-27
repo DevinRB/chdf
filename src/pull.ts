@@ -2137,6 +2137,71 @@ function stableJson(v: unknown): string {
   return `{${entries.map(([k, val]) => `${JSON.stringify(k)}:${stableJson(val)}`).join(",")}}`;
 }
 
+function hasEnumDtype(d: ChDtype): boolean {
+  switch (d.kind) {
+    case "enum":
+      return true;
+    case "nullable":
+    case "lowCardinality":
+    case "simpleAggregateFunction":
+      return hasEnumDtype(d.inner);
+    case "array":
+      return hasEnumDtype(d.item);
+    case "map":
+      return hasEnumDtype(d.key) || hasEnumDtype(d.value);
+    case "tuple":
+      return d.elements.some((el) => hasEnumDtype(el.dtype));
+    default:
+      return false;
+  }
+}
+
+/** True when `a` and `b` contain an `Enum8`/`Enum16` and differ solely by additive label additions (same width, all existing `(label, code)` pairs preserved; decision 0227). */
+function isAdditiveEnumTypeChange(a: ChDtype, b: ChDtype): boolean {
+  if (!hasEnumDtype(a)) return false;
+  const check = (x: ChDtype, y: ChDtype): boolean => {
+    if (x.kind !== y.kind) return false;
+    switch (x.kind) {
+      case "enum": {
+        const ye = y as Extract<ChDtype, { readonly kind: "enum" }>;
+        if (x.bits !== ye.bits || ye.members.length < x.members.length) return false;
+        const toByLabel = new Map<string, number>();
+        const toByCode = new Map<number, string>();
+        for (const [label, code] of ye.members) {
+          if (toByLabel.has(label) || toByCode.has(code)) return false;
+          toByLabel.set(label, code);
+          toByCode.set(code, label);
+        }
+        for (const [label, code] of x.members) {
+          if (toByLabel.get(label) !== code || toByCode.get(code) !== label) return false;
+        }
+        return true;
+      }
+      case "nullable":
+      case "lowCardinality":
+        return check(x.inner, (y as typeof x).inner);
+      case "simpleAggregateFunction": {
+        const ys = y as Extract<ChDtype, { readonly kind: "simpleAggregateFunction" }>;
+        return x.fn === ys.fn && check(x.inner, ys.inner);
+      }
+      case "array":
+        return check(x.item, (y as typeof x).item);
+      case "map": {
+        const ym = y as Extract<ChDtype, { readonly kind: "map" }>;
+        return check(x.key, ym.key) && check(x.value, ym.value);
+      }
+      case "tuple": {
+        const yt = y as Extract<ChDtype, { readonly kind: "tuple" }>;
+        if (x.elements.length !== yt.elements.length) return false;
+        return x.elements.every((el, i) => el.name === yt.elements[i]!.name && check(el.dtype, yt.elements[i]!.dtype));
+      }
+      default:
+        return stableJson(x) === stableJson(y);
+    }
+  };
+  return check(a, b);
+}
+
 /** Pure structural, domain, role, overlay, and RMV diff between two `CatalogSnapshot` values (L10, decision 0176). */
 export function diffCatalogs(a: CatalogSnapshot, b: CatalogSnapshot): CatalogDiff {
   const tablesA = new Map(a.tables.map((t) => [`${t.database}.${t.table}`, t]));
@@ -2205,9 +2270,10 @@ export function diffCatalogs(a: CatalogSnapshot, b: CatalogSnapshot): CatalogDif
       const typeChanged = ca.typeText !== cb.typeText;
       const domainChanged = stableJson(ca.domain) !== stableJson(cb.domain);
       let breakingReason: string | undefined;
-      if (typeChanged) {
+      if (typeChanged && !isAdditiveEnumTypeChange(ca.dtype, cb.dtype)) {
         breakingReason = `Type changed on ${key}.${ca.name}: ${ca.typeText} -> ${cb.typeText}`;
-      } else if (domainChanged && ca.domain?.list?.standing === "closed") {
+      }
+      if (!breakingReason && domainChanged && ca.domain?.list?.standing === "closed") {
         const afterVals = new Set((cb.domain?.list?.values ?? []).map((v) => v.value));
         const dropped = ca.domain.list.values.filter((v) => !afterVals.has(v.value)).map((v) => v.value ?? "NULL");
         if (dropped.length) {

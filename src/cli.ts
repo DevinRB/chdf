@@ -138,7 +138,7 @@ const ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
   describe: ["help", "url", "local", "path", ...SOURCE_FLAGS, "table", "snapshot", "db", "databases", "columns", "top", "exact", "scan", "window", "json", ...AUTH_FLAGS],
   pull: ["help", "url", "local", "path", ...SOURCE_FLAGS, "db", "databases", "table", "exclude", "overlay", "profile", "profile-rows", "out", "types", "types-dir", "type-name", "contracts", "now", "no-stats", "no-docs", "check", "json", ...AUTH_FLAGS],
   diff: ["help", "fail-on-diff", "json"],
-  seal: ["help", "target", "snapshot", "out", "types", "type-name", "contracts", "no-docs", "format", "view-db", "view-definer", "reader-role", "mv-db", "now", "allow-raw", "allow-unsafe-static-keys", "public-origin", "acknowledge-count-disclosure", "require-causal", "no-assumptions", "fail-on-advisory", "strip-governance", "prune", "sign-key-env", "sign-ed25519-env", "sign-algorithm", "sign-key-id", "json"],
+  seal: ["help", "target", "snapshot", "out", "types", "type-name", "contracts", "no-docs", "format", "view-db", "view-definer", "reader-role", "mv-db", "server-param", "now", "allow-raw", "allow-unsafe-static-keys", "public-origin", "acknowledge-count-disclosure", "require-causal", "no-assumptions", "fail-on-advisory", "strip-governance", "prune", "sign-key-env", "sign-ed25519-env", "sign-algorithm", "sign-key-id", "json"],
   check: ["help", "snapshot", "now", "require-causal", "no-assumptions", "fail-on-advisory", "json"],
   head: ["help", "url", "local", "path", ...SOURCE_FLAGS, "table", "snapshot", "db", "databases", "columns", "limit", "max-width", "json", "csv", "ndjson", ...AUTH_FLAGS],
   run: ["help", "export", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "db", "databases", "param", "limit", "max-width", "now", "sql", "dry-run", "json", "csv", "ndjson", ...AUTH_FLAGS],
@@ -1445,7 +1445,7 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
     "  chdf diff ./catalog.prev.json ./catalog.json --fail-on-diff --json",
   ].join("\n"),
   seal: [
-    "Usage: chdf seal <module> --target <t1,t2,...> [--snapshot <catalog.json>] [--out <dir>] [--types <sealed.d.ts>] [--type-name <name>] [--contracts <pkg>] [--no-docs] [--format <row_binary|arrow|negotiated>] [--view-db <db>] [--view-definer <role>] [--reader-role <role>] [--mv-db <db>] [--now <iso>] [--strip-governance] [--sign-key-env <VAR> | --sign-ed25519-env <VAR>] [--sign-algorithm <hmac-sha256|ed25519>] [--sign-key-id <id>] [--prune <deployed.json>] [--allow-raw] [--allow-unsafe-static-keys] [--public-origin] [--acknowledge-count-disclosure] [--require-causal] [--no-assumptions] [--fail-on-advisory] [--json]",
+    "Usage: chdf seal <module> --target <t1,t2,...> [--snapshot <catalog.json>] [--out <dir>] [--types <sealed.d.ts>] [--type-name <name>] [--contracts <pkg>] [--no-docs] [--format <row_binary|arrow|negotiated>] [--view-db <db>] [--view-definer <role>] [--reader-role <role>] [--mv-db <db>] [--server-param <name,...>] [--now <iso>] [--strip-governance] [--sign-key-env <VAR> | --sign-ed25519-env <VAR>] [--sign-algorithm <hmac-sha256|ed25519>] [--sign-key-id <id>] [--prune <deployed.json>] [--allow-raw] [--allow-unsafe-static-keys] [--public-origin] [--acknowledge-count-disclosure] [--require-causal] [--no-assumptions] [--fail-on-advisory] [--json]",
     "",
     "Freeze exported query frames into a content-addressed `manifest.json` (plus optional",
     "typed `.d.ts` manifest contracts via `--types`, detached HMAC/Ed25519 signature",
@@ -2211,11 +2211,20 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const snapshot = resolvedSnap ? loadCliSnapshot(resolvedSnap) : undefined;
       const { queries, parameterOptions } = await loadQueryModule(entryPath);
       const formatFlag = strFlag(flags, "format") as "row_binary" | "arrow" | "negotiated" | undefined;
+      const rawServerParams = multiStrFlag(multiFlags, "server-param");
+      const serverParams = rawServerParams
+        .flatMap((raw) => raw.split(","))
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (rawServerParams.length > 0 && serverParams.length === 0) {
+        fail("E-TYPE", "chdf seal --server-param requires at least one non-empty parameter name.");
+      }
       const stripGovernance = flags["strip-governance"] === true;
       const output = seal(queries, {
         ...(targetList.length === 1 ? { target: targetList[0] } : { targets: targetList }),
         ...(snapshot ? { snapshot } : {}),
         ...(parameterOptions ? { parameterOptions } : {}),
+        ...(serverParams.length ? { serverParams } : {}),
         ...(strFlag(flags, "view-db") ? { viewDatabase: strFlag(flags, "view-db")! } : {}),
         ...(strFlag(flags, "view-definer") ? { viewDefiner: strFlag(flags, "view-definer")! } : {}),
         ...(strFlag(flags, "reader-role") ? { readerRole: strFlag(flags, "reader-role")! } : {}),
@@ -2355,6 +2364,12 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           : [output.manifest];
         dead = pruneHashes(manifests.length ? manifests : [output.manifest], deployed);
       }
+      const skippedByTarget: Record<string, readonly { readonly alias: string; readonly reason: string }[]> = {};
+      if (output.outputs) {
+        for (const [tgt, tOut] of Object.entries(output.outputs)) {
+          if (tOut?.skipped?.length) skippedByTarget[tgt] = tOut.skipped;
+        }
+      }
       if (flags["json"] === true) {
         io.stdout(
           JSON.stringify(
@@ -2365,6 +2380,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
               ...(snapshot?.catalogVersion ? { catalogVersion: snapshot.catalogVersion } : {}),
               files: written,
               warnings: output.warnings,
+              ...(Object.keys(skippedByTarget).length ? { skipped: skippedByTarget } : {}),
               ...(dead !== undefined ? { pruned: dead } : {}),
             },
             jsonReplacer,

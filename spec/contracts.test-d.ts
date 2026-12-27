@@ -166,6 +166,7 @@ import {
   type TableName,
   type TableSummary,
   type Schema,
+  type SealedAuthorizeResult,
   type SealedCall,
   type SealedClient,
   type SealedClientOptions,
@@ -792,9 +793,43 @@ assert<Equal<typeof typedMaybeOne, Promise<{ readonly n: bigint } | undefined>>>
 const typedScalarSingle = typedClient.scalar("totals");
 assert<Equal<typeof typedScalarSingle, Promise<bigint | null>>>();
 const typedScalarCol = typedClient.scalar("bySymbol", { side: "sell" }, { column: "symbol", strict: true });
-assert<Equal<typeof typedScalarCol, Promise<string | null>>>();
+assert<Equal<typeof typedScalarCol, Promise<string>>>();
 const typedScalarNullable = typedClient.scalar("bySymbol", { side: "sell" }, { column: "qty" });
 assert<Equal<typeof typedScalarNullable, Promise<bigint | null>>>();
+const typedScalarNullableStrict = typedClient.scalar("bySymbol", { side: "sell" }, { column: "qty", strict: true });
+assert<Equal<typeof typedScalarNullableStrict, Promise<bigint | null>>>();
+const typedScalarOptStrict = typedClient.scalar("totals", { strict: true });
+assert<Equal<typeof typedScalarOptStrict, Promise<bigint>>>();
+const typedScalarOptNonStrict = typedClient.scalar("totals", { strict: false });
+assert<Equal<typeof typedScalarOptNonStrict, Promise<bigint | null>>>();
+const typedScalarColFirst = typedClient.scalar("totals", "n");
+assert<Equal<typeof typedScalarColFirst, Promise<bigint | null>>>();
+const typedScalarColFirstStrict = typedClient.scalar("totals", "n", { strict: true });
+assert<Equal<typeof typedScalarColFirstStrict, Promise<bigint>>>();
+const typedScalarThreeArgStrict = typedClient.scalar("totals", undefined, { strict: true });
+assert<Equal<typeof typedScalarThreeArgStrict, Promise<bigint>>>();
+const serverParamSeal = seal({ bars }, { target: "endpoints", serverParams: ["tenant"] });
+const mvSkipped: readonly { readonly alias: string; readonly reason: string }[] | undefined = mvFromMulti?.skipped;
+const authResultObj: SealedAuthorizeResult = { params: { tenant: "acme" }, vary: ["X-API-Key"], cache: "private" };
+const tenantHandler = createSealedHandler(serverParamSeal.endpoints ?? [], {
+  url: "https://ch.internal.invalid",
+  cache: { maxEntries: 32, maxBytes: 4_194_304 },
+  authorize: () => authResultObj,
+});
+const nullableArrBind: BindValue = ["a", null, "b"];
+const nullableNumArrBind: BindValue = [1, 2n, null];
+type NullableArraySealedManifest = {
+  readonly byNullableTags: {
+    readonly params: {
+      readonly tags: readonly (string | null)[];
+      readonly ids?: readonly (number | bigint | null)[] | undefined;
+    };
+    readonly row: { readonly n: ColType<TInt<64, false>, false> };
+  };
+};
+const nullableArrayClient = createSealedClient<NullableArraySealedManifest>(manifest, { url: "https://gw.example.com" });
+const nullableArrayRun = nullableArrayClient.run("byNullableTags", { tags: ["vip", null], ids: [1, 2n, null] });
+assert<Equal<typeof nullableArrayRun, Promise<Table<{ readonly n: ColType<TInt<64, false>, false> }>>>>();
 const typedHandlerUnifiedTimeouts = createSealedHandler(signedSeal.endpoints ?? [], {
   url: "https://ch.internal.invalid",
   timeout: "10s",
@@ -810,7 +845,7 @@ assert<Equal<typeof typedStream, AsyncIterable<Table<{ readonly n: ColType<TInt<
 const typedOpts = typedClient.options("bySymbol", "side", { search: "b" });
 assert<Equal<typeof typedOpts, Promise<Table<{ readonly value: ColType<TStr, false> }>>>>();
 const typedOptsNoParams = typedClient.options("bySymbol", "side");
-void [payloadStr, syncVerified, verifiedWithSig, sealedClientFromLegacy, asyncSig, asyncOk, mvOut, mvSeal, mvFromMulti, generatedDts, corsHandler, typedRun, typedOne, typedMaybeOne, typedScalarSingle, typedScalarCol, typedScalarNullable, typedHandlerUnifiedTimeouts, typedStream, typedOpts, typedOptsNoParams];
+void [payloadStr, syncVerified, verifiedWithSig, sealedClientFromLegacy, asyncSig, asyncOk, mvOut, mvSeal, mvFromMulti, mvSkipped, generatedDts, corsHandler, tenantHandler, nullableArrBind, nullableNumArrBind, nullableArrayRun, typedRun, typedOne, typedMaybeOne, typedScalarSingle, typedScalarCol, typedScalarNullable, typedScalarNullableStrict, typedScalarOptStrict, typedScalarOptNonStrict, typedScalarColFirst, typedScalarColFirstStrict, typedScalarThreeArgStrict, typedHandlerUnifiedTimeouts, typedStream, typedOpts, typedOptsNoParams];
 
 // @ts-expect-error maxResponseBytes must be a number
 createSealedHandler([], { url: "https://ch.internal.invalid", maxResponseBytes: "16mb" });
@@ -829,6 +864,19 @@ typedClient.one("bySymbol");
 
 // @ts-expect-error unknown column name on typed SealedClient.scalar
 typedClient.scalar("bySymbol", { side: "buy" }, { column: "nope" });
+
+// @ts-expect-error required params cannot be skipped via options-first SealedClient.scalar
+typedClient.scalar("bySymbol", { strict: true });
+
+// @ts-expect-error required params cannot be skipped via column-first SealedClient.scalar
+typedClient.scalar("bySymbol", "symbol", { strict: true });
+
+// @ts-expect-error unknown column name on column-first SealedClient.scalar
+typedClient.scalar("totals", "missing", { strict: true });
+
+// @ts-expect-error authorize().cache only accepts "private" or "no-store"
+const badAuthResult: SealedAuthorizeResult = { cache: "public" };
+void badAuthResult;
 
 // @ts-expect-error invalid Enum literal on typed SealedClient.stream
 typedClient.stream("bySymbol", { side: "hold" });

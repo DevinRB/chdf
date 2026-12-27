@@ -5095,7 +5095,7 @@ export interface Profile<K extends string = string> {
   readonly meta: ResultMeta;
 }
 
-/** A value accepted by `frame.bind(...)`, including exact Table values (`DateValue`, `InstantValue`, `DecimalValue`), arrays for `isIn(param(...))`, and `undefined` to omit an optional parameter (S26). `null` is SQL NULL, never an omission. */
+/** A value accepted by `frame.bind(...)`, including exact Table values (`DateValue`, `InstantValue`, `DecimalValue`), arrays (including nullable elements for `Array(Nullable(T))`), and `undefined` to omit an optional parameter (S26). `null` is SQL NULL, never an omission. */
 export type BindValue =
   | number
   | bigint
@@ -5105,7 +5105,7 @@ export type BindValue =
   | DateValue
   | InstantValue
   | DecimalValue
-  | readonly (number | bigint | string | boolean | Date | DateValue | InstantValue | DecimalValue)[]
+  | readonly (number | bigint | string | boolean | Date | DateValue | InstantValue | DecimalValue | null)[]
   | null
   | undefined;
 
@@ -6534,6 +6534,8 @@ interface SealedEntryBase {
      * themselves never enter a manifest.
      */
     readonly options?: string;
+    /** True when this parameter is injected server-side by `createSealedHandler({ authorize })` and excluded from client binding (decision 0227). */
+    readonly serverOnly?: true;
   }[];
   /** Names and types only: no comments, key flags or observed values. */
   readonly columns: readonly { readonly name: string; readonly type: string }[];
@@ -6686,6 +6688,7 @@ export interface EndpointSpec {
     readonly required: boolean;
     readonly many?: true;
     readonly options?: string;
+    readonly serverOnly?: true;
   }[];
   readonly settings: readonly (readonly [name: string, value: string])[];
   readonly cacheTtlSeconds?: number;
@@ -6730,6 +6733,8 @@ export interface SealTargetOutput {
   readonly signature?: ManifestSignature;
   /** Detached HMAC-SHA256 signature over `endpoints` (`chdf-endpoints-v1`) emitted when `"endpoints"` is sealed with `signKey` (sibling `endpoints.sig`, decision 0208). */
   readonly endpointsSignature?: ManifestSignature;
+  /** Exports skipped as ineligible for this target during multi-target sealing (e.g. non-MV exports skipped by `"mv"` alongside `"endpoints"`; decision 0227). */
+  readonly skipped?: readonly { readonly alias: string; readonly reason: string }[];
 }
 
 /** What `chdf seal` writes. The runtime never applies `serverArtifact`; an administrator does. */
@@ -6846,6 +6851,15 @@ export interface SealedHandlerAuditEvent {
   readonly error?: unknown;
 }
 
+/** Structured authorization result from `createSealedHandler({ authorize })` injecting server-bound params and optional HTTP cache controls (decision 0227). */
+export interface SealedAuthorizeResult {
+  readonly params?: Readonly<Record<string, BindValue>>;
+  /** Additional request header names merged into the HTTP `Vary` response header (e.g. `["X-API-Key"]`) when `authorize()` inspects custom auth headers. */
+  readonly vary?: readonly string[];
+  /** Override HTTP cacheability for this authorized response (`"no-store"` disables caching even when `cacheableGet` or `cache` is enabled). */
+  readonly cache?: "private" | "no-store";
+}
+
 /** Options for the zero-dependency Web-Fetch server gateway `createSealedHandler()` (`chdf/sealed`, decision 0135). */
 export interface SealedHandlerOptions {
   readonly url: string;
@@ -6866,16 +6880,19 @@ export interface SealedHandlerOptions {
   readonly arrow?: boolean;
   /**
    * Optional request authorization / tenant-binding callback run before parameter parsing or
-   * contacting ClickHouse. Returning a `Response` short-circuits the request; throwing or rejecting
+   * contacting ClickHouse. Returning a `Response` short-circuits the request; returning a flat
+   * parameter map or `SealedAuthorizeResult` (`{ params?, vary?, cache? }`) injects non-spoofable
+   * server parameters (required for `serverOnly` endpoint parameters); throwing or rejecting
    * invokes `onError` and returns a sanitized JSON error response (`500`, or `401`/`403` when the
-   * thrown error carries an explicit safe `httpStatus`/`status`) without leaking error details (decision 0165).
+   * thrown error carries an explicit safe `httpStatus`/`status`) without leaking error details (decisions 0165, 0227).
    */
   readonly authorize?: (
     request: Request,
     endpoint: EndpointSpec,
   ) =>
-    | Promise<Readonly<Record<string, BindValue>> | Response | void>
+    | Promise<Readonly<Record<string, BindValue>> | SealedAuthorizeResult | Response | void>
     | Readonly<Record<string, BindValue>>
+    | SealedAuthorizeResult
     | Response
     | void;
   /** Maximum POST request body size in bytes before returning HTTP 413 (`E-BUDGET`). Default `1_048_576` (1 MiB; decision 0141). */
@@ -6922,6 +6939,8 @@ export interface SealedHandlerOptions {
   readonly cors?: boolean | CorsOptions;
   /** Cache-Control strategy for `GET` endpoints with `cacheTtlSeconds > 0`: `"buffer"`/`true` buffers upstream bodies safely under `readonly = 1`, `"wait"` enables `wait_end_of_query=1`, `false` forces `no-store` (decision 0170). */
   readonly cacheableGet?: boolean | "buffer" | "wait";
+  /** Optional bounded in-handler LRU response cache for cacheable `GET` endpoints, keyed strictly by endpoint hash, negotiated format, and all bound parameters including `authorize()` server-injected params (default `false`; decision 0227). */
+  readonly cache?: boolean | { readonly maxEntries?: number; readonly maxBytes?: number };
 }
 
 /** Parameterized typed options lookup shape inside a generated sealed manifest type (§12.2, decision 0170). */
@@ -6997,12 +7016,40 @@ export interface SealedClient<M extends SealedQueriesMap = DynamicSealedQueries>
   /** Returns the single row, or `undefined` if empty; throws `ChdfError` (`E-LAW`) if more than 1 row (decision 0185). */
   maybeOne<K extends SealedOptionalAliases<M>>(aliasOrHash: K, params?: M[K]["params"], options?: ExecOptions): Promise<RowJs<M[K]["row"]> | undefined>;
   maybeOne<K extends keyof M & string>(aliasOrHash: K, params: M[K]["params"], options?: ExecOptions): Promise<RowJs<M[K]["row"]> | undefined>;
-  /** Returns the first value of one column, or `null` when empty (or throws `E-LAW` when `strict: true` and row count !== 1; decision 0185). */
+  /** Returns the first value of one column, or `null` when empty (or throws `E-LAW` when `strict: true` and row count !== 1; decisions 0185, 0227). */
+  scalar<K extends SealedOptionalAliases<M>, C extends keyof M[K]["row"] & string = keyof M[K]["row"] & string>(
+    aliasOrHash: K,
+    options: ExecOptions & { readonly column?: C; readonly strict: true },
+  ): Promise<JsOf<M[K]["row"][C]>>;
+  scalar<K extends SealedOptionalAliases<M>, C extends keyof M[K]["row"] & string = keyof M[K]["row"] & string>(
+    aliasOrHash: K,
+    options: ExecOptions & { readonly column?: C; readonly strict?: boolean },
+  ): Promise<Js<M[K]["row"][C]["dtype"]> | null>;
+  scalar<K extends SealedOptionalAliases<M>, C extends keyof M[K]["row"] & string>(
+    aliasOrHash: K,
+    column: C,
+    options: ExecOptions & { readonly strict: true },
+  ): Promise<JsOf<M[K]["row"][C]>>;
+  scalar<K extends SealedOptionalAliases<M>, C extends keyof M[K]["row"] & string>(
+    aliasOrHash: K,
+    column: C,
+    options?: ExecOptions & { readonly strict?: boolean },
+  ): Promise<Js<M[K]["row"][C]["dtype"]> | null>;
+  scalar<K extends SealedOptionalAliases<M>, C extends keyof M[K]["row"] & string = keyof M[K]["row"] & string>(
+    aliasOrHash: K,
+    params: M[K]["params"] | undefined,
+    options: ExecOptions & { readonly column?: C; readonly strict: true },
+  ): Promise<JsOf<M[K]["row"][C]>>;
   scalar<K extends SealedOptionalAliases<M>, C extends keyof M[K]["row"] & string = keyof M[K]["row"] & string>(
     aliasOrHash: K,
     params?: M[K]["params"],
     options?: ExecOptions & { readonly column?: C; readonly strict?: boolean },
   ): Promise<Js<M[K]["row"][C]["dtype"]> | null>;
+  scalar<K extends keyof M & string, C extends keyof M[K]["row"] & string = keyof M[K]["row"] & string>(
+    aliasOrHash: K,
+    params: M[K]["params"],
+    options: ExecOptions & { readonly column?: C; readonly strict: true },
+  ): Promise<JsOf<M[K]["row"][C]>>;
   scalar<K extends keyof M & string, C extends keyof M[K]["row"] & string = keyof M[K]["row"] & string>(
     aliasOrHash: K,
     params: M[K]["params"],
@@ -7034,6 +7081,8 @@ export interface SealOptions {
   readonly snapshot?: CatalogSnapshotInput;
   readonly catalog?: Catalog<any>;
   readonly parameterOptions?: ParameterOptions;
+  /** Parameter names injected server-side by `createSealedHandler({ authorize })` on `"endpoints"` targets (`serverOnly: true`, excluded from client binding and `sealedTypesOf()`; decision 0227). */
+  readonly serverParams?: readonly string[];
   readonly viewDatabase?: string;
   readonly viewDefiner?: string;
   readonly readerRole?: string;
