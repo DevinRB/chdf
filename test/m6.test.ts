@@ -147,6 +147,25 @@ test("L19 [fixture]: VitePress docs generator and build cover all 17 subpaths, 7
     assert.ok(existsSync(resolve(rootDir, `site/generated/examples/${slug}.md`)), `missing examples/${slug}.md`);
   }
 
+  // M-35 (#671): generated guide & pack docs stay in sync with 0.4.0-beta.1
+  const quickstartMd = read("site/generated/guide/quickstart.md");
+  assert.match(quickstartMd, /`diff`/);
+  assert.match(quickstartMd, /`explain`/);
+  const cliMd = read("site/generated/guide/cli.md");
+  assert.ok(cliMd.includes("## `chdf diff`"), "guide/cli.md missing `chdf diff` section");
+  assert.ok(cliMd.includes("## `chdf explain`"), "guide/cli.md missing `chdf explain` section");
+  const conceptsMd = read("site/generated/guide/concepts.md");
+  for (const term of ["toLocal(rows", "quantiles", "topK", "windowFunnel", "latestBy()", "asofJoin(right, opts?)"]) {
+    assert.ok(conceptsMd.includes(term), `guide/concepts.md missing ${term}`);
+  }
+  const migrationMd = read("site/generated/guide/migration-from-sql.md");
+  assert.ok(migrationMd.includes("toLocal(rows"), "guide/migration-from-sql.md missing toLocal(rows)");
+  assert.ok(migrationMd.includes(".latestBy()"), "guide/migration-from-sql.md missing zero-arg .latestBy()");
+  const packsIndexMd = read("site/generated/packs/index.md");
+  assert.match(packsIndexMd, /Dual-Mode Calling/i);
+  assert.ok(packsIndexMd.includes("drawdown(bars,"), "packs/index.md should demonstrate direct pack calling");
+  assert.ok(packsIndexMd.includes(".pipe(qf.drawdown("), "packs/index.md should demonstrate curried .pipe() calling");
+
   const verifyDist = process.env["CHDF_VERIFY_DOCS_DIST"] === "1" || existsSync(resolve(rootDir, "site/dist/index.html"));
   if (verifyDist) {
     assert.ok(existsSync(resolve(rootDir, "site/dist/index.html")), "site/dist/index.html missing");

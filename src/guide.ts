@@ -324,11 +324,11 @@ function render(options?: GuideOptions): string {
     "SortSpec / OrderSpec: `\"col\" | asc(\"col\") | desc(\"col\")` (or an array `[asc(\"a\"), desc(\"b\")]`; optional `{ nulls: \"first\" | \"last\", collate?: string }`).",
     "DurationInput: fixed strings like `\"500ms\"`, `\"30s\"`, `\"5m\"`, `\"1h\"`, `\"7d\"`, `\"1w\"` (plus calendar `\"1mo\"`, `\"1q\"`, `\"1y\"` where supported).",
     "withRoles(roles): `{ eventTime?, entityKeys?, validInterval?, uniqueOrder?, uniqueKeys?, tieBreakSeq?, knownAt?, recordedAt?, assumedLag?, lateness?, appendOnly?, concordance?, dimensions?, identifiers?, measures?, assumptions? }`.",
-    "resample(every, opts): `{ on, by?, tz?, label?: \"left\" | \"right\", fill?: \"none\" | \"locf\" | \"zero\" | \"linear\" | { policy, stalenessCap? } }` (bucket column keeps `on`'s name).",
-    "asofJoin(right, opts): `{ on?, time: [leftCol, rightCol], tieBreak?: \"unique\" | K | K[], how?: \"left\" | \"inner\", direction?: \"backward\" | \"forward\", allowExact?: boolean, tolerance?, validateMatch?, recordedAt?, suffix?, select? }`.",
-    "roll(opts): row-count `{ rows: number, by?, orderBy?, minPeriods?, support? }` or time-range `{ window: FixedDurationInput, on?, by?, orderBy?, closed?, minPeriods?, support? }` (`by`/`orderBy` inherit `entityKeys`/`eventTime` roles when omitted).",
-    "cum(opts?): `{ by?, orderBy?, support? }` (`by`/`orderBy` inherit `entityKeys`/`eventTime` roles when omitted).",
-    "dictGet(dictionary, attribute, key, opts?): `dictionary` is `\"db.name\"` (or `\"name\"`); `key` is a row expression or `[k1, k2, ...]` tuple (`UInt32` widens cleanly to `UInt64` keys).",
+    "resample(every, opts?): `{ on?, by?, tz?, label?: \"left\" | \"right\", fill?: \"none\" | \"locf\" | \"zero\" | \"linear\" | { policy, stalenessCap? } }` (`on` defaults to `eventTime`; bucket column keeps `on`'s name).",
+    "asofJoin(right, opts?): `{ on?, time?: col | [leftCol, rightCol], tieBreak?: \"unique\" | K | K[], how?: \"left\" | \"inner\", direction?: \"backward\" | \"forward\", allowExact?: boolean, tolerance?, validateMatch?, recordedAt?, suffix?, select? }` (`time` defaults from `eventTime`; `tieBreak` defaults from right's `tieBreakSeq`/`uniqueOrder`/`uniqueKeys`).",
+    "roll(opts): row-count `{ rows | preceding/following, by?, orderBy?, minPeriods?, support? }`, time-range `{ window | preceding/following, on?, by?, closed?, minPeriods?, support? }`, or a `window(...)` spec (`by`/`orderBy` inherit `entityKeys`/`eventTime` roles).",
+    "cum(opts?): `{ by?, orderBy?, support? }` or a `window(...)` spec (`by`/`orderBy` inherit `entityKeys`/`eventTime` roles when omitted).",
+    "dictGet(dictionary, attribute, key, opts?): `dictionary` is `\"db.name\"` (or `\"name\"`); `key` is a row/aggregate expression or `[k1, k2, ...]` tuple; `opts` is `{ orNull: true } | { default }` (`UInt32` widens cleanly to `UInt64` keys).",
     "",
     "## Roles",
     "How each verb and operation below propagates input roles (L12).",
@@ -374,7 +374,7 @@ function render(options?: GuideOptions): string {
     lines.push(
       "",
       "## Optional Domain Packs",
-      "Optional subpath packs (0 B core overhead; look up any function with `help(\"qf.bsGreeks\")`, `help(\"qf.*\")`, or `searchDocs(\"...\")`)",
+      "Optional subpath packs (0 B core overhead; dual-mode `pack.fn(frame, opts)` or `frame.pipe(pack.fn(opts))`; look up any function with `help(\"qf.bsGreeks\")`, `help(\"qf.*\")`, or `searchDocs(\"...\")`)",
       ...packGroups,
     );
   } else {

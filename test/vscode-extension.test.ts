@@ -810,4 +810,166 @@ test("decision 0119, 0176 (#538) [fixture]: VS Code tmLanguage covers all bare b
   }
 });
 
+test("decision 0119 (#671, M-30, M-31) [fixture]: VS Code CHDF_CHAIN_HINT covers direct-mode packs, 0.4.0 sources & verbs, and previews handle LocalFrame & cross-module Frames", async () => {
+  // 1. M-30: direct-mode pack imports/calls (namespace, named, aliased), 0.4.0 object-storage sources, and all 0.4.0 verbs
+  const m30Src = [
+    'import { funnel as myFunnel } from "@chdf/chdf/packs/analytics";',
+    'import { ts as tsPack } from "@chdf/chdf";',
+    // Direct-mode packs (namespace, named, aliased)
+    'export const pNs = analytics.funnel(events, { steps: ["visit", "buy"], window: "7d" });',
+    'export const pNamed = drawdown(bars, { value: "nav" });',
+    'export const pAliased = myFunnel(events, { steps: ["a", "b"], window: "1d" });',
+    'export const pTsNs = ts.rollingStats(bars, { value: "close", rows: 5 });',
+    'export const pTsAlias = tsPack.returns(bars, { value: "close" });',
+    'export const pOtel = otel.redMetrics(spans, { every: "5m" });',
+    'export const pOps = slowQueries(qlog, { thresholdMs: 500 });',
+    // Role presets are NOT Frame chains
+    'export const rolePresetOnly = otel.traceRoles();',
+    // 0.4.0 object-storage sources
+    'export const srcR2 = r2({ accountId: "acct", bucket: "lake", key: "a.parquet" });',
+    'export const srcS3T = s3Tables({ database: "cat", namespace: "ns", table: "t" });',
+    'export const srcCat = catalogTable({ database: "cat", namespace: "ns", table: "t" });',
+    'export const srcIceS3 = icebergS3({ namedCollection: "ice" });',
+    'export const srcFrom = frameFromSource(desc);',
+    // Previously missing verbs (0.4.0 + full Frame surface)
+    'export const vQualify = base.qualify((r) => r.x.gt(0));',
+    'export const vSelectMatch = base.selectMatching(/^px_/);',
+    'export const vDrop = base.drop("tmp");',
+    'export const vDropMatch = base.dropMatching(/^tmp_/);',
+    'export const vRename = base.rename({ a: "b" });',
+    'export const vRenameWith = base.renameWith({ prefix: "t_" });',
+    'export const vAssignEach = base.assignEach(["a"], (c) => c);',
+    'export const vFillNull = base.fillNull({ a: 0 });',
+    'export const vDropNull = base.dropNull("a");',
+    'export const vCast = base.cast({ a: t.Float64 });',
+    'export const vUnpivot = base.unpivot({ columns: ["a", "b"] });',
+    'export const vLimit = base.limit(10);',
+    'export const vTopN = base.topN(5, desc("a"));',
+    'export const vDistVals = base.distinctValues("a");',
+    'export const vValCounts = base.valueCounts("a");',
+    'export const vCountBy = base.countBy("a");',
+    'export const vNanToNull = base.nanToNull();',
+    'export const vLast = base.last("7d");',
+    'export const vTotals = grouped.withTotals();',
+    'export const vRollup = grouped.withRollup();',
+    'export const vCube = grouped.withCube();',
+    'export const vPivot = base.pivot({ by: "a", on: "b" });',
+    'export const vFullJoin = base.fullJoin(other, { on: "id" });',
+    'export const vCrossJoin = base.crossJoin(other);',
+    'export const vSemiJoin = base.semiJoin(other, { on: "id" });',
+    'export const vAntiJoin = base.antiJoin(other, { on: "id" });',
+    'export const vUnionByName = base.unionByName(other);',
+    'export const vDedup = base.dedup("id");',
+    'export const vSample = base.sample(0.1);',
+    'export const vUntyped = base.untyped();',
+    'export const vTyped = base.typed();',
+    'export const vBind = base.bind({ x: 1 });',
+    'export const vCached = base.cached("5m");',
+    'export const vExpect = base.expect(law.unique("id"));',
+    'export const vRoles = base.withRoles({ eventTime: "ts" });',
+    'export const vOver = base.over({ by: "sym" });',
+  ].join("\n");
+  const detected = findChdfChains(m30Src).map((c) => c.name);
+  assert.ok(!detected.includes("rolePresetOnly"), "non-Frame role presets must not be detected as query chains");
+  assert.deepEqual(detected, [
+    "pNs", "pNamed", "pAliased", "pTsNs", "pTsAlias", "pOtel", "pOps",
+    "srcR2", "srcS3T", "srcCat", "srcIceS3", "srcFrom",
+    "vQualify", "vSelectMatch", "vDrop", "vDropMatch", "vRename", "vRenameWith",
+    "vAssignEach", "vFillNull", "vDropNull", "vCast", "vUnpivot", "vLimit", "vTopN",
+    "vDistVals", "vValCounts", "vCountBy", "vNanToNull", "vLast", "vTotals",
+    "vRollup", "vCube", "vPivot", "vFullJoin", "vCrossJoin", "vSemiJoin", "vAntiJoin",
+    "vUnionByName", "vDedup", "vSample", "vUntyped", "vTyped", "vBind", "vCached",
+    "vExpect", "vRoles", "vOver",
+  ]);
+
+  // 2. M-31: compileChainPreview gives clear actionable message on LocalFrame/Table (never silently picks another export or claims "No exported...")
+  const tmpDir = mkdtempSync(join(tmpdir(), "chdf-vscode-671-"));
+  try {
+    const indexPath = resolve(ROOT, "src/index.ts").replace(/\\/g, "/");
+    const indexUrl = new URL(`file://${indexPath}`).href;
+    const sourcesPath = resolve(ROOT, "src/sources.ts").replace(/\\/g, "/");
+    const sourcesUrl = new URL(`file://${sourcesPath}`).href;
+
+    const localOnlyFile = join(tmpDir, "local-only.ts");
+    writeFileSync(
+      localOnlyFile,
+      [
+        `import { toLocal } from ${JSON.stringify(indexPath)};`,
+        `export const localQ = toLocal([{ sym: "AAPL", px: 190.5 }]).filter((r) => r.px.gt(100));`,
+        `export const localTbl = localQ.collect();`,
+        `export const localFactory = () => toLocal([{ sym: "MSFT", px: 420 }]);`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    const mixedFile = join(tmpDir, "mixed.ts");
+    writeFileSync(
+      mixedFile,
+      [
+        `import { t, tableRef, toLocal } from ${JSON.stringify(indexPath)};`,
+        `export const remoteQ = tableRef("market", "trades", { sym: t.String, px: t.Float64 });`,
+        `export const localQ = toLocal([{ sym: "AAPL", px: 190.5 }]);`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    const localCompile = await compileChainPreview(localOnlyFile, "localQ", { cwd: tmpDir });
+    assert.equal(localCompile.ok, false);
+    assert.equal(localCompile.symbol, "localQ");
+    assert.match(localCompile.error ?? "", /LocalFrame/i);
+    assert.doesNotMatch(localCompile.error ?? "", /No exported chdf/i);
+    assert.match(localCompile.suggestion ?? "", /Preview Rows/i);
+
+    const localDefaultCompile = await compileChainPreview(localOnlyFile, undefined, { cwd: tmpDir });
+    assert.equal(localDefaultCompile.ok, false);
+    assert.match(localDefaultCompile.error ?? "", /LocalFrame/i);
+
+    const tblCompile = await compileChainPreview(localOnlyFile, "localTbl", { cwd: tmpDir });
+    assert.equal(tblCompile.ok, false);
+    assert.match(tblCompile.error ?? "", /materialized Table/i);
+    assert.match(tblCompile.suggestion ?? "", /Preview Rows/i);
+
+    const facCompile = await compileChainPreview(localOnlyFile, "localFactory", { cwd: tmpDir });
+    assert.equal(facCompile.ok, false);
+    assert.match(facCompile.error ?? "", /LocalFrame/i);
+
+    // Mixed file: requesting compileChainPreview on localQ must report LocalFrame, NOT silently compile remoteQ
+    const mixedLocalCompile = await compileChainPreview(mixedFile, "localQ", { cwd: tmpDir });
+    assert.equal(mixedLocalCompile.ok, false);
+    assert.equal(mixedLocalCompile.symbol, "localQ");
+    assert.match(mixedLocalCompile.error ?? "", /LocalFrame/i);
+
+    // 3. M-31: runChainPreview bridges true cross-module Frame instances cleanly (no "E-TYPE: attach() takes a Frame")
+    const csvFile = join(tmpDir, "sample.csv");
+    writeFileSync(csvFile, "sym,px\nAAPL,190.5\nMSFT,420.25\n", "utf8");
+
+    const crossFile = join(tmpDir, "cross-module.ts");
+    writeFileSync(
+      crossFile,
+      [
+        `import { param, t, tableRef } from ${JSON.stringify(`${indexUrl}?cross_instance=1`)};`,
+        `import { file } from ${JSON.stringify(`${sourcesUrl}?cross_instance=1`)};`,
+        `export const crossNumbers = tableRef("system", "numbers", { number: t.UInt64 })`,
+        `  .filter((r) => r.number.lt(param("n", t.UInt64)))`,
+        `  .bind({ n: 4n });`,
+        `export const crossCsvFile = file(${JSON.stringify(csvFile)}, { format: "CSVWithNames" });`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    const crossNumRes = await runChainPreview(crossFile, "crossNumbers", { limit: 10, cwd: tmpDir, useLocalChdb: true });
+    assert.equal(crossNumRes.ok, true, `expected cross-module Frame preview ok, got: ${crossNumRes.error}`);
+    assert.equal(crossNumRes.mode, "chdb");
+    assert.deepEqual(crossNumRes.rows, [["0"], ["1"], ["2"], ["3"]]);
+
+    const crossFileRes = await runChainPreview(crossFile, "crossCsvFile", { limit: 10, cwd: tmpDir, useLocalChdb: true });
+    assert.equal(crossFileRes.ok, true, `expected cross-module file() preview ok, got: ${crossFileRes.error}`);
+    assert.equal(crossFileRes.mode, "chdb");
+    assert.deepEqual(crossFileRes.rows, [["AAPL", "190.5"], ["MSFT", "420.25"]]);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
 

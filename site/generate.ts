@@ -1190,7 +1190,7 @@ All \`@chdf/chdf\` subpath entry points are shipped as pure ESM modules with zer
 - Migrate existing queries with the [Raw SQL & \`@clickhouse/client\` Migration Guide](/guide/migration-from-sql)
 - Browse CI-typechecked [Examples & Integration Guides](/examples/) (Next.js App Router, Cloudflare Workers, \`chdb\` Parquet, Arrow + Python, Grafana, \`dbt\`)
 - Understand [Core Concepts](/guide/concepts) (Frames, Semantic Layer v2, Causal Checks, Sealed Queries, MV Synthesis)
-- Explore the [CLI Reference](/guide/cli) (\`init\`, \`pull\`, \`check\`, \`seal\`, \`top\`, \`audit\`, \`run\`, \`head\`, \`describe\`)
+- Explore the [CLI Reference](/guide/cli) (\`init\`, \`pull\`, \`diff\`, \`check\`, \`seal\`, \`top\`, \`audit\`, \`run\`, \`explain\`, \`head\`, \`describe\`)
 - Configure IDE IntelliSense via [IDE & TypeScript 7 Support](/guide/ide)
 - Try chains live in the [Interactive Playground](/chdf/play/){target=_self}
 `,
@@ -1206,11 +1206,12 @@ Every \`Frame\` is immutable and lazy: calling \`.filter()\`, \`.assign()\`, \`.
 
 - **Offline SQL inspection:** \`.sql()\` is a pure function (\`L15\`) of the plan, catalog snapshot, parameter bindings, capability set, codec, \`now\` timestamp, and compiler version — returning a single deterministic line of ClickHouse SQL alongside typed parameters (\`L8\`).
 - **Materialized \`Table\` serialization:** Call \`table.toSerializableRows()\`, \`table.toJson()\`, \`table.toCsv()\`, \`table.toNdjson()\`, \`table.toMarkdown()\`, or \`table.toArrow()\` directly on any \`Table\` without importing \`@chdf/chdf/io\`.
-- **In-memory local execution:** Wrap any materialized \`Table\` (from ClickHouse or \`@chdf/chdf/io\`) with \`toLocal(table, { now? })\` to run \`.c\`/\`.col()\`, \`filter\`, \`qualify\`, \`select\`/\`selectMatching\`, \`drop\`/\`dropMatching\`, \`rename\`/\`renameWith\`, \`assign\`/\`assignEach\`, \`fillNull\`, \`dropNull\`, \`cast\`, \`explode\`, \`unpivot\`, \`sample\`, \`distinct\`, \`distinctValues\`, \`valueCounts\`, \`countBy\`, \`nanToNull\`, \`sortBy\`, \`limit\`/\`limitBy\`/\`topN\`, \`dedup\`, \`last\`, \`withRoles\`, \`roles\`, \`bind\` (\`param()\`/\`param.optional()\`), \`advise\`, \`checkCausal\`, \`info\`, \`values\`, \`describe\`, \`head\` (default \`10\`), \`show\` (default \`20\`), \`one\`, \`maybeOne\`, \`scalar\`, \`exists\`, \`count\`, \`toArrow\`, \`union\`, \`unionByName\`, \`latestBy\`, \`ledger\`, \`expect\` (\`unique\`, \`notNull\`, \`between\`, \`in\`, \`matches\`, \`causal\`), \`agg\` / \`groupBy\` (\`.agg()\`/\`.count()\`/\`.withTotals()\`/\`.withRollup()\`/\`.withCube()\`), \`pivot\`, \`resample().agg()\`, windows (\`over\`, \`shift\`, \`cum\`, \`roll\`) including \`ewm\`, all \`101\` core built-ins, \`Map.at\`, \`relativeTime\` (with explicit \`{ now }\` per \`L10\`), \`join\`/\`leftJoin\`/\`fullJoin\`/\`crossJoin\`/\`semiJoin\`/\`antiJoin\` (\`expect\`/\`validate\`/\`where\`), and \`asofJoin\` with zero network traffic.
+- **In-memory local execution:** Wrap any materialized \`Table\` (from ClickHouse or \`@chdf/chdf/io\`) or plain JS row array with \`toLocal(table, { now? })\` or \`toLocal(rows, schema?, { now? })\` to run \`.c\`/\`.col()\`, \`filter\`, \`qualify\`, \`select\`/\`selectMatching\`, \`drop\`/\`dropMatching\`, \`rename\`/\`renameWith\`, \`assign\`/\`assignEach\`, \`fillNull\`, \`dropNull\`, \`cast\`, \`explode\`, \`unpivot\`, \`sample\`, \`distinct\`, \`distinctValues\`, \`valueCounts\`, \`countBy\`, \`nanToNull\`, \`sortBy\`, \`limit\`/\`limitBy\`/\`topN\`, \`dedup\`, \`last\`, \`withRoles\`, \`roles\`, \`bind\` (\`param()\`/\`param.optional()\`), \`advise\`, \`checkCausal\`, \`info\`, \`values\`, \`describe\`, \`head\` (default \`10\`), \`show\` (default \`20\`), \`one\`, \`maybeOne\`, \`scalar\`, \`exists\`, \`count\`, \`toArrow\`, \`union\`, \`unionByName\`, \`latestBy\`, \`ledger\`, \`expect\` (\`unique\`, \`notNull\`, \`between\`, \`in\`, \`matches\`, \`causal\`), \`agg\` / \`groupBy\` (\`.agg()\`/\`.count()\`/\`.withTotals()\`/\`.withRollup()\`/\`.withCube()\`), \`pivot\`, \`resample().agg()\`, \`quantiles\`, \`topK\`, \`windowFunnel\`, windows (\`over\`, \`shift\`, \`cum\`, \`roll\`) including \`ewm\`, all \`101\` core built-ins, \`Map.at\`, \`relativeTime\` (with explicit \`{ now }\` per \`L10\`), \`join\`/\`leftJoin\`/\`fullJoin\`/\`crossJoin\`/\`semiJoin\`/\`antiJoin\` (\`expect\`/\`validate\`/\`where\`), and \`asofJoin\` with zero network traffic.
 
 ## 2. Expressions, Formulas & Parameters
 
 - **Typed accessors:** Column references on \`r\` expose ClickHouse-type-checked methods (\`r.price.mul(r.qty)\`, \`r.date.dt.year()\`, \`r.tags.arr.exists(...)\`, \`r.payload.jsonPath(...)\`).
+- **Analytical reductions:** Exact or approximate multi-level \`quantiles([0.5, 0.95, 0.99])\` (returning \`Array(Float64)\`), \`topK(k)\` (returning \`Array(T)\`), and \`windowFunnel(window, ts, ...conditions)\` (or \`{ window, on?, conditions, mode? }\`) work across ClickHouse SQL, formula templates, and \`LocalFrame\`.
 - **Formula templates:** Use \`expr\\\`sum(price) / count()\\\`\` and \`where\\\`type = 'detached' and price >= \${minPrice}\\\`\` for concise SQL-like expressions validated by \`@chdf/chdf/ts-plugin\`.
 - **Typed & optional parameters (\`S25\`, \`S26\`):** \`param("name")\` inherits the type and closed enum domain of the column it meets. \`param.optional("name")\` drops its enclosing predicate cleanly when omitted (\`undefined\`), while \`null\` is never treated as omission.
 
@@ -1226,6 +1227,7 @@ Promote shared dimensions, measures, and relations with \`createModel()\`, then 
 
 \`chdf\` tracks clock roles (\`eventTime\`, \`knownAt\`, \`recordedAt\`, \`entityKeys\`, \`tieBreakSeq\`), identifier/concordance schemes (\`withRoles({ identifiers, concordance })\`), and measure additivity (\`additive\`, \`nonAdditive\`, \`ratio\`, \`snapshot\`, \`none\`) through every verb (\`L12\`):
 
+- **Role-defaulted ergonomics:** Declared roles automatically fill omitted options — \`latestBy()\` defaults \`key\` from \`entityKeys\` and \`orderBy\` from \`[eventTime, tieBreakSeq]\`, \`resample(every)\` defaults \`on\` from \`eventTime\`, and \`asofJoin(right, opts?)\` defaults \`time\` from \`eventTime\` (or accepts a shared single-string \`time: "ts"\`) and \`tieBreak\` from \`tieBreakSeq\` / \`uniqueOrder\` / \`uniqueKeys\`.
 - **Look-ahead & vintage detection:** \`checkCausal()\` and \`.expect(law.causal())\` reject forward shifts (\`shift(-1)\`), forward \`asofJoin\`, post-event \`knownAt\` leakage, and point-in-time \`recordedAt\` violations (\`recordedAsOf\`, \`vintagePolicy\`) unless explicitly overridden with \`allowLookahead\`.
 - **Proof & assumption ledger:** \`.expect(law.unique(...))\`, \`law.notNull(...)\`, \`law.between(...)\`, \`law.matches(...)\`, and \`.ledger()\` record static proofs, runtime checks, declared \`CHECK\` domain bounds/patterns, and explicit modeling assumptions (\`A-MODEL-ASSUMPTION\`, \`A-NONCAUSAL\`), enforceable via \`chdf check --require-causal --no-assumptions\`.
 
@@ -1249,7 +1251,7 @@ Freeze reviewed queries at build time with \`seal()\` / \`chdf seal\` targeting 
   );
 
   // CLI Reference extracted live from `src/cli.ts`
-  const cliCommands = ["init", "pull", "info", "describe", "head", "run", "top", "audit", "check", "seal", "doctor", "guide"] as const;
+  const cliCommands = ["init", "pull", "diff", "info", "describe", "head", "run", "explain", "top", "audit", "check", "seal", "doctor", "guide"] as const;
   const globalHelp = getCliHelp(["--help"]);
   const cmdSections = cliCommands.map((cmd) => {
     const usage = getCliHelp([cmd, "--help"]);
@@ -1389,6 +1391,7 @@ ${ruleRowsMd}
 ${meta.intro}
 
 - **Exported helpers (${entries.length}):** ${entries.map(([k]) => `\`${k}\``).join(", ")}
+- **Calling modes:** Frame transforms accept either direct calls (\`${ns}.fn(frame, opts)\` or tree-shakable named \`import { fn } from "${meta.subtitle}"\`) or curried \`.pipe()\` (\`frame.pipe(${ns}.fn(opts))\`).
 - **Type declarations:** [${meta.subtitle} API Reference](/api/packs-${ns})
 
 \`\`\`ts
@@ -1422,6 +1425,20 @@ All 7 optional domain analytics packs live under dedicated \`@chdf/chdf/packs/*\
 | Package | Helpers | Scope |
 | :-- | --: | :-- |
 ${packIndexRows}
+
+## Dual-Mode Calling (Direct & \`.pipe()\`)
+
+Every single-frame transform across all 7 domain packs (and core \`ts.*\` helpers) supports both **direct** and **curried \`.pipe()\`** calls, with full schema inference on both \`Frame\` and \`LocalFrame\`:
+
+\`\`\`ts
+import { qf, drawdown } from "@chdf/chdf/packs/qf";
+
+// Direct call (namespace or tree-shakable named import):
+const direct = drawdown(bars, { value: "nav", by: "acct", orderBy: "dt" });
+
+// Curried pipeline call:
+const piped = bars.pipe(qf.drawdown({ value: "nav", by: "acct", orderBy: "dt" }));
+\`\`\`
 
 ## Loading Pack Docs in REPL / CLI
 
@@ -1886,9 +1903,8 @@ Inspect ClickHouse Cloud query budgets, scan ratios, and Refreshable Materialize
 \`\`\`ts
 import { ops } from "@chdf/chdf/packs/ops";
 
-const summary = conn.db.system.query_log.pipe(
-  ops.queryLogSummary({ window: "1h", initialOnly: true }),
-);
+// Direct or curried .pipe() calling both work with full type inference:
+const summary = ops.queryLogSummary(conn.db.system.query_log, { window: "1h", initialOnly: true });
 const rmvHealth = conn.db.system.view_refreshes.pipe(
   ops.refreshableViewHealth({ onlyUnhealthy: false }),
 );
@@ -1935,13 +1951,13 @@ const table = await q.bind({ town: "LONDON" }).collect();
 
 ## 2. Manual \`argMax\` / \`ASOF JOIN\` Deduplication → \`latestBy()\` & \`asofJoin()\`
 
-- Replace hand-written \`argMax(price, ts)\` + \`GROUP BY symbol\` boilerplate with \`.latestBy({ key: "symbol", orderBy: "ts" })\` or \`.agg((r) => ({ last: r.price.argMax(r.ts) }))\`.
-- Replace \`ASOF JOIN\` queries with \`.asofJoin(quotes, { on: "symbol", time: ["ts", "ts"], direction: "backward", tieBreak: "seq" })\` — \`chdf\` automatically enforces nullability, guards against \`join_use_nulls = 0\` silent defaults (S8), and tracks causal roles.
+- Replace hand-written \`argMax(price, ts)\` + \`GROUP BY symbol\` boilerplate with \`.latestBy({ key: "symbol", orderBy: "ts" })\` (or zero-arg \`.latestBy()\` when \`entityKeys\` and \`eventTime\` roles are declared) or \`.agg((r) => ({ last: r.price.argMax(r.ts) }))\`.
+- Replace \`ASOF JOIN\` queries with \`.asofJoin(quotes, { on: "symbol", time: "ts", direction: "backward", tieBreak: "seq" })\` (or omit \`time\` / \`tieBreak\` when \`eventTime\` and \`tieBreakSeq\` / \`uniqueOrder\` / \`uniqueKeys\` roles are declared) — \`chdf\` automatically enforces nullability, guards against \`join_use_nulls = 0\` silent defaults (S8), and tracks causal roles.
 
 ## 3. Post-Query JavaScript Loops → Push-Down Expressions & \`toLocal()\`
 
 - Replace \`.map()\` / \`.filter()\` loops on fetched rows with \`.assign(...)\`, \`.filter(...)\`, \`.qualify(...)\`, and \`.dedup(...)\` so ClickHouse executes them in vectorized C++ before sending bytes over the wire.
-- For small in-memory DataFrames or unit tests without a ClickHouse server, pass a fetched \`Table\` (or \`fromRows(...)\`) to \`toLocal(table)\` and run the exact same chain idioms in memory.
+- For small in-memory DataFrames or unit tests without a ClickHouse server, pass plain JS row arrays directly to \`toLocal(rows, schema?, { now? })\` (or pass a fetched \`Table\` / \`fromRows(...)\` to \`toLocal(table)\`) and run the exact same chain idioms in memory.
 
 ## 4. Production Endpoints → \`seal()\`
 

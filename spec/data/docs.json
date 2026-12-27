@@ -1270,12 +1270,12 @@
     },
     "summarize": {
       "summary": "Query a semantic table or frame (directly or as a typed pipeable pack function) by named dimensions and measures with static measure/dimension return types, `having`, keyset `cursor`, `totals`, and period `compare`. Stamps a measure role only when the source column or model measure declares one (plain `count()` gets none). When `orderBy` is omitted, sorts ascending (`NULLS LAST`) by its `by` columns (and time bucket when `every` is set).",
-      "signature": "summarize(tableOrFrame, { by?, where?, having?, measures, orderBy?, limit?, cursor?, totals?, compare? })",
+      "signature": "summarize(tableOrFrame, { by?, where?, having?, measures, orderBy?, limit?, cursor?, totals?, compare? }) | summarize(spec) => FrameFn",
       "example": "housing.db.default.uk_price_paid.summarize({ by: [\"saleYear\"], measures: [\"sales\", \"avgPrice\"] })"
     },
     "rollup": {
       "summary": "Re-aggregate a summarized frame or semantic table (directly or as a typed pipeable pack function) safely by measure additivity roles (summing `additive`, recomputing `ratio` as Σnum / Σden, keeping `snapshot` via `last()`, and refusing `nonAdditive`). Carries up only columns with a measure role and advises (`A-ROLLUP-DROPPED`) on omitted numeric columns (note `summarize()` stamps a role only when the source column or model measure declares one; plain `count()` gets none).",
-      "signature": "rollup(frameOrTable, { by?, columns?, orderBy?, limit? })",
+      "signature": "rollup(frameOrTable, { by?, columns?, orderBy?, limit? }?) | rollup(spec?) => FrameFn",
       "example": "rollup(byYearAndType, { by: [\"type\"] })"
     },
     "validateRequest": {
@@ -1694,33 +1694,33 @@
       "example": "registerPackDocs()"
     },
     "ts.rollingStats": {
-      "summary": "Add causal trailing rolling mean, standard deviation, min, and max columns over a time or row window.",
-      "signature": "ts.rollingStats({ value, window | rows, on?, closed?, orderBy?, by?, minPeriods?, prefix? })",
+      "summary": "Add causal trailing rolling mean, standard deviation, min, and max columns over a time or row window (direct or curried `.pipe()`).",
+      "signature": "ts.rollingStats(frame, opts) | ts.rollingStats({ value, window | rows, on?, closed?, orderBy?, by?, minPeriods?, prefix? }) => FrameFn",
       "example": ".pipe(ts.rollingStats({ value: \"close\", window: \"30d\", on: \"date\", by: \"symbol\" }))"
     },
     "ts.ohlcv": {
-      "summary": "Resample tick or trade rows into OHLCV bars (open, high, low, close, optional volume and vwap, count) per interval.",
-      "signature": "ts.ohlcv({ on, every, price, size?, by?, orderBy?, tz?, label?, fill? })",
+      "summary": "Resample tick or trade rows into OHLCV bars (open, high, low, close, optional volume and vwap, count) per interval (`on` defaults to `eventTime`; direct or curried `.pipe()`).",
+      "signature": "ts.ohlcv(frame, opts) | ts.ohlcv({ on?, every, price, size?, by?, orderBy?, tz?, label?, fill? }) => FrameFn",
       "example": ".pipe(ts.ohlcv({ on: \"ts\", every: \"1d\", price: \"px\", size: \"qty\", by: \"symbol\" }))"
     },
     "ts.returns": {
-      "summary": "Compute simple percentage (\"simple\") or difference (\"diff\") period-over-period returns using strictly backward lags.",
-      "signature": "ts.returns({ value, orderBy?, by?, periods?, kind?: \"simple\" | \"diff\", as? })",
+      "summary": "Compute simple percentage (\"simple\") or difference (\"diff\") period-over-period returns using strictly backward lags (direct or curried `.pipe()`).",
+      "signature": "ts.returns(frame, opts) | ts.returns({ value, orderBy?, by?, periods?, kind?: \"simple\" | \"diff\", as? }) => FrameFn",
       "example": ".pipe(ts.returns({ value: \"close\", orderBy: \"date\", by: \"symbol\" }))"
     },
     "ts.zscore": {
-      "summary": "Standardize a series against its causal trailing rolling mean and standard deviation.",
-      "signature": "ts.zscore({ value, window | rows, on?, closed?, orderBy?, by?, minPeriods?, as? })",
+      "summary": "Standardize a series against its causal trailing rolling mean and standard deviation (direct or curried `.pipe()`).",
+      "signature": "ts.zscore(frame, opts) | ts.zscore({ value, window | rows, on?, closed?, orderBy?, by?, minPeriods?, as? }) => FrameFn",
       "example": ".pipe(ts.zscore({ value: \"close\", window: \"30d\", on: \"date\", by: \"symbol\" }))"
     },
     "ts.vwap": {
-      "summary": "Compute cumulative or trailing rolling volume-weighted average price (`price.wavg(size)`) over a time window, row window, or cumulative partition.",
-      "signature": "ts.vwap({ price, size, window | rows?, on?, closed?, by?, orderBy?, minPeriods?, as? })",
+      "summary": "Compute cumulative or trailing rolling volume-weighted average price (`price.wavg(size)`) over a time window, row window, or cumulative partition (direct or curried `.pipe()`).",
+      "signature": "ts.vwap(frame, opts) | ts.vwap({ price, size, window | rows?, on?, closed?, by?, orderBy?, minPeriods?, as? }) => FrameFn",
       "example": ".pipe(ts.vwap({ price: \"px\", size: \"qty\", window: \"1h\", on: \"ts\", by: \"symbol\" }))"
     },
     "ts.lagFeatures": {
-      "summary": "Append multiple lagged copies (`<prefix>1`, `<prefix>5`, ...) of a column for causal feature engineering.",
-      "signature": "ts.lagFeatures({ value, lags, by?, orderBy?, prefix? })",
+      "summary": "Append multiple lagged copies (`<prefix>1`, `<prefix>5`, ...) of a column for causal feature engineering (direct or curried `.pipe()`).",
+      "signature": "ts.lagFeatures(frame, opts) | ts.lagFeatures({ value, lags, by?, orderBy?, prefix? }) => FrameFn",
       "example": ".pipe(ts.lagFeatures({ value: \"close\", lags: [1, 5, 20], by: \"symbol\", orderBy: \"date\" }))"
     },
     "exact.std": {

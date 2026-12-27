@@ -33,17 +33,17 @@
     },
     "qf.withBsGreeks": {
       "summary": "Staged Frame transform computing Black-Scholes price and all 9 Greeks.",
-      "signature": "({ spot, strike, rate, vol, time, kind?, dividend?, convention?, prefix? })",
+      "signature": "(frame, opts) | ({ spot, strike, rate, vol, time, kind?, dividend?, convention?, prefix? }) => FrameFn",
       "example": "opts.pipe(qf.withBsGreeks({ spot: \"spot\", strike: \"strike\", rate: 0.05, vol: \"iv\", time: \"t\" }))"
     },
     "qf.solveRoot": {
       "summary": "Staged safeguarded Newton-Raphson scalar root solver per row.",
-      "signature": "({ as, f, df?, initial, target?, iterations?, tolerance?, min?, max?, nullOnNonConverged? })",
+      "signature": "(frame, opts) | ({ as, f, df?, initial, target?, iterations?, tolerance?, min?, max?, nullOnNonConverged? }) => FrameFn",
       "example": "df.pipe(qf.solveRoot({ as: \"x\", f: (x, r) => x.mul(x).sub(r.y), initial: 1 }))"
     },
     "qf.impliedVol": {
       "summary": "Solve Black-Scholes implied volatility per row via Newton-Raphson.",
-      "signature": "({ price, spot, strike, rate, time, kind?, dividend?, as?, initial?, ... })",
+      "signature": "(frame, opts) | ({ price, spot, strike, rate, time, kind?, dividend?, as?, initial?, ... }) => FrameFn",
       "example": "opts.pipe(qf.impliedVol({ price: \"mid\", spot: \"spot\", strike: \"strike\", rate: 0.04, time: \"t\" }))"
     },
     "qf.executionVsMid": {
@@ -53,12 +53,12 @@
     },
     "qf.drawdown": {
       "summary": "Causal running peak, absolute drawdown, and pct drawdown.",
-      "signature": "({ value, on?, by?, orderBy?, prefix? })",
+      "signature": "(frame, opts) | ({ value, on?, by?, orderBy?, prefix? }) => FrameFn",
       "example": "bars.pipe(qf.drawdown({ value: \"nav\", by: \"acct\", orderBy: \"dt\" }))"
     },
     "qf.realizedVol": {
       "summary": "Causal rolling annualized close-to-close realized volatility.",
-      "signature": "({ price, on?, by?, orderBy?, window?, rows?, annualize?, method?, as?, ... })",
+      "signature": "(frame, opts) | ({ price, on?, by?, orderBy?, window?, rows?, annualize?, method?, as?, ... }) => FrameFn",
       "example": "bars.pipe(qf.realizedVol({ price: \"close\", by: \"sym\", orderBy: \"dt\", rows: 20 }))"
     },
     "qf.sharpe": {
@@ -113,12 +113,12 @@
     },
     "qf.volRegime": {
       "summary": "Classify causal rolling realized vol into low/normal/high/stress regimes.",
-      "signature": "({ price, on?, by?, orderBy?, rows?, step?, minPeriods?, annualize?, prefix? })",
+      "signature": "(frame, opts) | ({ price, on?, by?, orderBy?, rows?, step?, minPeriods?, annualize?, prefix? }) => FrameFn",
       "example": "bars.pipe(qf.volRegime({ price: \"close\", by: \"sym\", orderBy: \"dt\", rows: 20 }))"
     },
     "qf.parkinsonVol": {
       "summary": "Causal rolling Parkinson high-low range volatility.",
-      "signature": "({ high, low, on?, by?, orderBy?, window?, rows?, minPeriods?, annualize?, as? })",
+      "signature": "(frame, opts) | ({ high, low, on?, by?, orderBy?, window?, rows?, minPeriods?, annualize?, as? }) => FrameFn",
       "example": "bars.pipe(qf.parkinsonVol({ high: \"high\", low: \"low\", by: \"sym\", orderBy: \"dt\", rows: 20 }))"
     },
     "qf.volDrag": {
@@ -143,7 +143,7 @@
     },
     "qf.bondYtm": {
       "summary": "Solve fixed-coupon bond yield-to-maturity per row via Newton-Raphson.",
-      "signature": "({ price, couponRate, maturity, face?, frequency?, as?, initial?, ... })",
+      "signature": "(frame, opts) | ({ price, couponRate, maturity, face?, frequency?, as?, initial?, ... }) => FrameFn",
       "example": "bonds.pipe(qf.bondYtm({ price: \"px\", couponRate: \"cpn\", maturity: \"mat\" }))"
     },
     "qf.forwardRate": {
@@ -183,7 +183,7 @@
     },
     "qf.zSpread": {
       "summary": "Solve constant zero-volatility Z-spread for bonds or cash-flow schedules.",
-      "signature": "({ price, couponRate?, maturity?, zeroRate?, cashFlows?, compounding?, as?, ... })",
+      "signature": "(frame, opts) | ({ price, couponRate?, maturity?, zeroRate?, cashFlows?, compounding?, as?, ... }) => FrameFn",
       "example": "bonds.pipe(qf.zSpread({ price: \"px\", couponRate: \"cpn\", maturity: \"mat\", zeroRate: \"z\" }))"
     },
     "qf.mertonCredit": {
@@ -193,22 +193,22 @@
     },
     "qf.mertonInvert": {
       "summary": "KMV inversion from equity value/vol to asset value/vol, DD, PD.",
-      "signature": "({ equityValue, equityVol, debt, rate, time, drift?, iterations?, prefix?, ... })",
+      "signature": "(frame, opts) | ({ equityValue, equityVol, debt, rate, time, drift?, iterations?, prefix?, ... }) => FrameFn",
       "example": "firms.pipe(qf.mertonInvert({ equityValue: \"eq\", equityVol: \"ev\", debt: \"d\", rate: 0.04, time: 1 }))"
     },
     "qf.volTargetWeights": {
       "summary": "Causal rolling inverse-volatility target portfolio weights (price or returns; by/on default from roles).",
-      "signature": "({ price?, returns?, by?, on?, orderBy?, rows?, targetVol?, lagWeights?, prefix?, ... })",
+      "signature": "(frame, opts) | ({ price?, returns?, by?, on?, orderBy?, rows?, targetVol?, lagWeights?, prefix?, ... }) => FrameFn",
       "example": "px.pipe(qf.volTargetWeights({ price: \"close\", rows: 20, targetVol: 0.1 }))"
     },
     "qf.portfolioReturns": {
       "summary": "Causal lagged portfolio returns, turnover, cost, NAV, vol, div ratio.",
-      "signature": "({ returns, weight, asset, orderBy?, on?, lagWeights?, costBps?, volRows?, ... })",
+      "signature": "(frame, opts) | ({ returns, weight, asset, orderBy?, on?, lagWeights?, costBps?, volRows?, ... }) => FrameFn",
       "example": "pos.pipe(qf.portfolioReturns({ returns: \"ret\", weight: \"w\", asset: \"sym\", orderBy: \"dt\" }))"
     },
     "qf.rollingBeta": {
       "summary": "Causal rolling OLS factor beta, alpha, residual via centered rolling cov/var with relative variance guard.",
-      "signature": "({ assetReturn, factorReturn, on?, by?, orderBy?, window?, rows?, minPeriods?, prefix? })",
+      "signature": "(frame, opts) | ({ assetReturn, factorReturn, on?, by?, orderBy?, window?, rows?, minPeriods?, prefix? }) => FrameFn",
       "example": "rets.pipe(qf.rollingBeta({ assetReturn: \"r\", factorReturn: \"mkt\", by: \"sym\", orderBy: \"dt\", rows: 60 }))"
     },
     "qf.sortino": {
@@ -233,7 +233,7 @@
     },
     "qf.cvar": {
       "summary": "Expected Shortfall (CVaR) FrameFn emitting var, cvar, tail_obs.",
-      "signature": "({ returns, confidence?, sign?, by?, threshold?, approx?, prefix? })",
+      "signature": "(frame, opts) | ({ returns, confidence?, sign?, by?, threshold?, approx?, prefix? }) => FrameFn",
       "example": "rets.pipe(qf.cvar({ returns: \"ret\", by: \"desk\", confidence: 0.95 }))"
     },
     "qf.skewness": {
@@ -253,7 +253,7 @@
     },
     "qf.maxDrawdownDuration": {
       "summary": "Causal underwater_bars and max_underwater_bars since running peak.",
-      "signature": "({ value, on?, by?, orderBy?, prefix? })",
+      "signature": "(frame, opts) | ({ value, on?, by?, orderBy?, prefix? }) => FrameFn",
       "example": "nav.pipe(qf.maxDrawdownDuration({ value: \"nav\", by: \"fund\", orderBy: \"dt\" }))"
     },
     "qf.stressGrid": {
@@ -263,27 +263,27 @@
     },
     "qf.rollingSharpe": {
       "summary": "Causal rolling annualized Sharpe ratio over periodic returns (NULL when std <= 0 or < minPeriods).",
-      "signature": "({ returns, riskFree?, annualize?, ddof?, on?, by?, orderBy?, window?, rows?, minPeriods?, as? })",
+      "signature": "(frame, opts) | ({ returns, riskFree?, annualize?, ddof?, on?, by?, orderBy?, window?, rows?, minPeriods?, as? }) => FrameFn",
       "example": "rets.pipe(qf.rollingSharpe({ returns: \"ret\", by: \"fund\", on: \"dt\", rows: 60 }))"
     },
     "qf.rollingSortino": {
       "summary": "Causal rolling annualized Sortino ratio over periodic returns (mar defaults to riskFree; NULL when downside dev <= 0).",
-      "signature": "({ returns, riskFree?, mar?, annualize?, on?, by?, orderBy?, window?, rows?, minPeriods?, as? })",
+      "signature": "(frame, opts) | ({ returns, riskFree?, mar?, annualize?, on?, by?, orderBy?, window?, rows?, minPeriods?, as? }) => FrameFn",
       "example": "rets.pipe(qf.rollingSortino({ returns: \"ret\", by: \"fund\", on: \"dt\", rows: 60 }))"
     },
     "qf.portfolioExposure": {
       "summary": "Cross-sectional portfolio exposure and concentration metrics (net/gross/long/short exposure, counts, HHI, effective_n, max_abs_weight).",
-      "signature": "({ weight, by?, prefix? })",
+      "signature": "(frame, opts) | ({ weight, by?, prefix? }) => FrameFn",
       "example": "pos.pipe(qf.portfolioExposure({ weight: \"w\", by: \"dt\" }))"
     },
     "qf.brinsonAttribution": {
       "summary": "Brinson-Fachler (bf) or Brinson-Hood-Beebower (bhb) sector performance attribution into allocation, selection, and interaction effects.",
-      "signature": "({ sector, portfolioWeight, benchmarkWeight, portfolioReturn, benchmarkReturn, by?, model?, prefix? })",
+      "signature": "(frame, opts) | ({ sector, portfolioWeight, benchmarkWeight, portfolioReturn, benchmarkReturn, by?, model?, prefix? }) => FrameFn",
       "example": "sec.pipe(qf.brinsonAttribution({ sector: \"sector\", portfolioWeight: \"wp\", benchmarkWeight: \"wb\", portfolioReturn: \"rp\", benchmarkReturn: \"rb\" }))"
     },
     "qf.periodReturns": {
       "summary": "Calendar month-end or quarter-end compounded returns (returns mode) or end-of-period NAV returns (price mode) via #510 calendar primitives.",
-      "signature": "({ time?, on?, price?, returns?, by?, period?, tz?, periodCol?, as?, tieBreak? })",
+      "signature": "(frame, opts) | ({ time?, on?, price?, returns?, by?, period?, tz?, periodCol?, as?, tieBreak? }) => FrameFn",
       "example": "bars.pipe(qf.periodReturns({ on: \"dt\", price: \"nav\", by: \"fund\", period: \"month\" }))"
     },
     "macro.vintageAsOf": {
@@ -303,12 +303,12 @@
     },
     "macro.periodEndSnapshot": {
       "summary": "Align daily or irregular observations to month-end or quarter-end calendar snapshots (last trading bar or exact calendar period-end).",
-      "signature": "({ time?, on?, period?, mode?, by?, tz?, as?, tieBreak? }?)",
+      "signature": "(frame, opts?) | ({ time?, on?, period?, mode?, by?, tz?, as?, tieBreak? }?) => FrameFn",
       "example": "df.pipe(macro.periodEndSnapshot({ on: \"dt\", period: \"quarter\", by: \"country\" }))"
     },
     "macro.macroSurprise": {
       "summary": "Causal macro release surprise (actual - expected) and standardized z-score.",
-      "signature": "({ actual, expected, on?, by?, orderBy?, rows?, minPeriods?, ddof?, prefix? })",
+      "signature": "(frame, opts) | ({ actual, expected, on?, by?, orderBy?, rows?, minPeriods?, ddof?, prefix? }) => FrameFn",
       "example": "rel.pipe(macro.macroSurprise({ actual: \"act\", expected: \"cons\", by: \"ind\", orderBy: \"dt\" }))"
     },
     "macro.macroQuadrant": {
@@ -318,7 +318,7 @@
     },
     "macro.regimeAttribution": {
       "summary": "Group returns by macro regime: obs, ann_return, cagr, ann_vol, sharpe, hit_rate (minPeriods threshold).",
-      "signature": "({ regime, returns, by?, annualize?, riskFree?, minPeriods?, minObs?, prefix?, ... })",
+      "signature": "(frame, opts) | ({ regime, returns, by?, annualize?, riskFree?, minPeriods?, minObs?, prefix?, ... }) => FrameFn",
       "example": "df.pipe(macro.regimeAttribution({ regime: \"quadrant\", returns: \"ret\", minPeriods: 12 }))"
     },
     "macro.debtDynamics": {
@@ -333,7 +333,7 @@
     },
     "macro.maturityWall": {
       "summary": "Aggregate debt schedule by maturity bucket: principal, share, WAC, refi shock.",
-      "signature": "({ bucket, principal, coupon, by?, refiRate? })",
+      "signature": "(frame, opts) | ({ bucket, principal, coupon, by?, refiRate? }) => FrameFn",
       "example": "debt.pipe(macro.maturityWall({ bucket: \"yr\", principal: \"amt\", coupon: \"cpn\", refiRate: 0.05 }))"
     },
     "macro.creditFundamentals": {
@@ -403,7 +403,7 @@
     },
     "futures.continuousReturns": {
       "summary": "Causal roll-adjusted continuous futures returns and total-return index.",
-      "signature": "({ close, contract, orderBy?, on?, by?, prevContractClose?, baseLevel?, prefix?, ... })",
+      "signature": "(frame, opts) | ({ close, contract, orderBy?, on?, by?, prevContractClose?, baseLevel?, prefix?, ... }) => FrameFn",
       "example": "fut.pipe(futures.continuousReturns({ close: \"px\", contract: \"mmy\", orderBy: \"dt\" }))"
     },
     "futures.futuresReturnDecomp": {
@@ -413,7 +413,7 @@
     },
     "futures.panamaAdjust": {
       "summary": "Non-causal backward Panama additive price adjustment for charting.",
-      "signature": "({ close, contract, prevContractClose?, orderBy?, on?, by?, as? })",
+      "signature": "(frame, opts) | ({ close, contract, prevContractClose?, orderBy?, on?, by?, as? }) => FrameFn",
       "example": "fut.pipe(futures.panamaAdjust({ close: \"px\", contract: \"mmy\", orderBy: \"dt\" }))"
     },
     "futures.crackSpread": {
@@ -458,7 +458,7 @@
     },
     "futures.cheapestToDeliver": {
       "summary": "Deterministic Cheapest-to-Deliver (CTD) Treasury bond selection (1 row/key; date/on default from eventTime).",
-      "signature": "({ contract, date?, on?, bondId, cleanPrice, futuresPrice, conversionFactor, daysToDelivery, repoRate, ... })",
+      "signature": "(frame, opts) | ({ contract, date?, on?, bondId, cleanPrice, futuresPrice, conversionFactor, daysToDelivery, repoRate, ... }) => FrameFn",
       "example": "tb.pipe(futures.cheapestToDeliver({ contract: \"ty\", bondId: \"cusip\", cleanPrice: \"px\", futuresPrice: \"f\", conversionFactor: \"cf\", daysToDelivery: 45, repoRate: 0.05 }))"
     },
     "futures.physicalBasis": {
@@ -468,12 +468,12 @@
     },
     "futures.seasonalZScore": {
       "summary": "Causal trailing multi-year seasonal z-score and percentile by seasonKey.",
-      "signature": "({ value, seasonKey, orderBy?, on?, by?, years?, minPeriods?, ddof?, prefix? })",
+      "signature": "(frame, opts) | ({ value, seasonKey, orderBy?, on?, by?, years?, minPeriods?, ddof?, prefix? }) => FrameFn",
       "example": "cmd.pipe(futures.seasonalZScore({ value: \"px\", seasonKey: \"woy\", orderBy: \"dt\" }))"
     },
     "futures.cotIndex": {
       "summary": "CFTC COT net position, pct open interest, and trailing positioning index.",
-      "signature": "({ long, short, openInterest?, orderBy?, on?, by?, rows?, minPeriods?, prefix? })",
+      "signature": "(frame, opts) | ({ long, short, openInterest?, orderBy?, on?, by?, rows?, minPeriods?, prefix? }) => FrameFn",
       "example": "cot.pipe(futures.cotIndex({ long: \"long\", short: \"short\", openInterest: \"oi\", by: \"mkt\", orderBy: \"dt\" }))"
     },
     "otel.traceRoles": {
@@ -488,27 +488,27 @@
     },
     "otel.withDurationMs": {
       "summary": "Assign normalized millisecond span duration from ns/us/ms/s.",
-      "signature": "({ duration?, durationUnit?, unit?, as? }?)",
+      "signature": "(frame, opts?) | ({ duration?, durationUnit?, unit?, as? }?) => FrameFn",
       "example": "spans.pipe(otel.withDurationMs({ durationUnit: \"ns\" }))"
     },
     "otel.rootSpans": {
       "summary": "Filter OpenTelemetry traces to root entry spans.",
-      "signature": "({ parentSpanId? }?)",
+      "signature": "(frame, opts?) | ({ parentSpanId? }?) => FrameFn",
       "example": "spans.pipe(otel.rootSpans())"
     },
     "otel.errorSpans": {
       "summary": "Filter OpenTelemetry spans to failed error spans.",
-      "signature": "({ status?, errorCode? }?)",
+      "signature": "(frame, opts?) | ({ status?, errorCode? }?) => FrameFn",
       "example": "spans.pipe(otel.errorSpans())"
     },
     "otel.slowSpans": {
       "summary": "Filter spans over thresholdMs with optional global or per-service top-K.",
-      "signature": "({ thresholdMs, limit?, perService?, ... })",
+      "signature": "(frame, opts) | ({ thresholdMs, limit?, perService?, ... }) => FrameFn",
       "example": "spans.pipe(otel.slowSpans({ thresholdMs: 250, limit: 50 }))"
     },
     "otel.redMetrics": {
       "summary": "Time-bucketed RED metrics: rate/rps, errors, avg and configurable quantiles (p50/p95/p99 ms, approx), defaulting to entry SpanKind spans when present.",
-      "signature": "({ every?, tz?, bucketAs?, by?, spanKind?, quantiles?, approx?, ... }?)",
+      "signature": "(frame, opts?) | ({ every?, tz?, bucketAs?, by?, spanKind?, quantiles?, approx?, ... }?) => FrameFn",
       "example": "spans.pipe(otel.redMetrics({ every: \"5m\", approx: true }))"
     },
     "otel.apdex": {
@@ -518,12 +518,12 @@
     },
     "otel.sloSummary": {
       "summary": "Service SLO attainment, error budget remaining, burn rate, and optional latency quantiles (entry SpanKind spans by default).",
-      "signature": "({ by?, objective?, maxLatencyMs?, spanKind?, quantiles?, approx?, ... }?)",
+      "signature": "(frame, opts?) | ({ by?, objective?, maxLatencyMs?, spanKind?, quantiles?, approx?, ... }?) => FrameFn",
       "example": "spans.pipe(otel.sloSummary({ objective: 0.999, maxLatencyMs: 250, quantiles: [0.95, 0.99] }))"
     },
     "otel.traceSummary": {
       "summary": "Roll up spans by TraceId into span/error/service counts and duration ms.",
-      "signature": "({ time?, on?, traceId?, service?, duration?, status?, ... }?)",
+      "signature": "(frame, opts?) | ({ time?, on?, traceId?, service?, duration?, status?, ... }?) => FrameFn",
       "example": "spans.pipe(otel.traceSummary())"
     },
     "otel.serviceDependencies": {
@@ -533,7 +533,7 @@
     },
     "otel.logSummary": {
       "summary": "Time-bucketed OpenTelemetry log severity counts (warn/error/fatal) per service.",
-      "signature": "({ every?, tz?, bucketAs?, by?, ... }?)",
+      "signature": "(frame, opts?) | ({ every?, tz?, bucketAs?, by?, ... }?) => FrameFn",
       "example": "logs.pipe(otel.logSummary({ every: \"5m\" }))"
     },
     "otel.correlateLogs": {
@@ -548,22 +548,22 @@
     },
     "analytics.funnel": {
       "summary": "Multi-step conversion funnel via ClickHouse windowFunnel with rates and drop-off.",
-      "signature": "({ steps, window, entity?, time?, on?, event?, by?, mode? })",
+      "signature": "(frame, opts) | ({ steps, window, entity?, time?, on?, event?, by?, mode? }) => FrameFn",
       "example": "events.pipe(analytics.funnel({ steps: [\"visit\", \"signup\", \"pay\"], window: \"7d\" }))"
     },
     "analytics.retention": {
       "summary": "N-period cohort retention matrix (fixed, week-aligned, or calendar 1mo/1q/1y buckets) with unique entity counts and guarded rates.",
-      "signature": "({ periods, every?, weekStart?, tz?, entity?, time?, on?, event?, startEvent?, returnEvent?, by? })",
+      "signature": "(frame, opts) | ({ periods, every?, weekStart?, tz?, entity?, time?, on?, event?, startEvent?, returnEvent?, by? }) => FrameFn",
       "example": "events.pipe(analytics.retention({ every: \"1w\", periods: 4, startEvent: \"signup\" }))"
     },
     "analytics.sessionize": {
       "summary": "Causal inactivity-gap sessionization via shift() and cum() with optional summaries.",
-      "signature": "({ gap?, entity?, time?, on?, sessionIdCol?, sessionNumCol?, summarize?, by? }?)",
+      "signature": "(frame, opts?) | ({ gap?, entity?, time?, on?, sessionIdCol?, sessionNumCol?, summarize?, by? }?) => FrameFn",
       "example": "events.pipe(analytics.sessionize({ gap: \"30m\", summarize: true }))"
     },
     "analytics.dauMau": {
       "summary": "Daily, trailing 7-day (WAU), and 30-day (MAU) active users and stickiness ratios.",
-      "signature": "({ entity?, time?, on?, by?, approx?, tz? }?)",
+      "signature": "(frame, opts?) | ({ entity?, time?, on?, by?, approx?, tz? }?) => FrameFn",
       "example": "events.pipe(analytics.dauMau({ by: \"platform\" }))"
     },
     "analytics.attribution": {
@@ -573,7 +573,7 @@
     },
     "analytics.abTest": {
       "summary": "Two-sample proportion or Welch continuous Student-t A/B test with lift, se, test score, p-value, and CI.",
-      "signature": "({ variant?, control?, converted?, metric?, by?, alpha? }?)",
+      "signature": "(frame, opts?) | ({ variant?, control?, converted?, metric?, by?, alpha? }?) => FrameFn",
       "example": "exp.pipe(analytics.abTest({ variant: \"arm\", control: \"ctrl\", metric: \"revenue\" }))"
     },
     "genai.genaiRoles": {
@@ -583,12 +583,12 @@
     },
     "genai.withGenAiAttrs": {
       "summary": "Extract typed scalar columns from OTel SpanAttributes Map(String, String) with safe NULL handling or pass through flat tables.",
-      "signature": "({ attrs?, prefix?, ttftUnit?, overwrite?, custom? }?)",
+      "signature": "(frame, opts?) | ({ attrs?, prefix?, ttftUnit?, overwrite?, custom? }?) => FrameFn",
       "example": "spans.pipe(genai.withGenAiAttrs({ custom: { prompt_ver: \"gen_ai.prompt.version\" } }))"
     },
     "genai.tokenUsage": {
       "summary": "Aggregate LLM calls, input/output/cached/total tokens, cache_hit_rate, avg tokens, and error_rate by model or bucket.",
-      "signature": "({ model?, inputTokens?, outputTokens?, cachedTokens?, status?, errorCode?, every?, tz?, by?, ... }?)",
+      "signature": "(frame, opts?) | ({ model?, inputTokens?, outputTokens?, cachedTokens?, status?, errorCode?, every?, tz?, by?, ... }?) => FrameFn",
       "example": "spans.pipe(genai.tokenUsage({ every: \"1h\" }))"
     },
     "genai.costAttribution": {
@@ -598,57 +598,57 @@
     },
     "genai.latencyMetrics": {
       "summary": "Compute LLM duration quantiles, optional TTFT quantiles (exact or approx), and zero-guarded tokens_per_sec throughput.",
-      "signature": "({ model?, duration?, durationUnit?, outputTokens?, ttft?, ttftUnit?, quantiles?, approx?, by?, every?, tz?, ... }?)",
+      "signature": "(frame, opts?) | ({ model?, duration?, durationUnit?, outputTokens?, ttft?, ttftUnit?, quantiles?, approx?, by?, every?, tz?, ... }?) => FrameFn",
       "example": "spans.pipe(genai.latencyMetrics({ every: \"15m\", approx: true }))"
     },
     "genai.evalSummary": {
       "summary": "Summarize LLM judge/eval scores (count, mean, pass_rate, p10/p50/p90, std) guarded as nonAdditive.",
-      "signature": "({ model?, score?, passThreshold?, by? }?)",
+      "signature": "(frame, opts?) | ({ model?, score?, passThreshold?, by? }?) => FrameFn",
       "example": "evals.pipe(genai.evalSummary({ passThreshold: 0.8 }))"
     },
     "genai.agentTraceTree": {
       "summary": "Roll up multi-step agent/tool-call spans per TraceId into span/LLM/tool counts, max_depth, root_operation, tokens, and duration.",
-      "signature": "({ traceId?, spanId?, parentSpanId?, time?, on?, duration?, operation?, depth?, llmOperations?, toolOperations?, ... }?)",
+      "signature": "(frame, opts?) | ({ traceId?, spanId?, parentSpanId?, time?, on?, duration?, operation?, depth?, llmOperations?, toolOperations?, ... }?) => FrameFn",
       "example": "spans.pipe(genai.agentTraceTree())"
     },
     "ops.queryLogSummary": {
       "summary": "Group system.query_log (or clusterAllReplicas('default', system.query_log) with initialOnly: true) with event_date PK pruning, configurable quantiles/approx, and error rate.",
-      "signature": "({ window?, chdfOnly?, by?, sortBy?, limit?, includeErrors?, initialOnly?, eventDate?, quantiles?, approx?, ... }?)",
+      "signature": "(frame, opts?) | ({ window?, chdfOnly?, by?, sortBy?, limit?, includeErrors?, initialOnly?, eventDate?, quantiles?, approx?, ... }?) => FrameFn",
       "example": "qlog.pipe(ops.queryLogSummary({ window: \"1h\", by: \"hash\", limit: 20 }))"
     },
     "ops.slowQueries": {
       "summary": "Filter system.query_log for slow or heavy queries (with initialOnly deduplication and event_date PK pruning) sorted slowest-first.",
-      "signature": "({ thresholdMs?, minReadRows?, minMemoryBytes?, window?, chdfOnly?, initialOnly?, eventDate?, limit?, ... }?)",
+      "signature": "(frame, opts?) | ({ thresholdMs?, minReadRows?, minMemoryBytes?, window?, chdfOnly?, initialOnly?, eventDate?, limit?, ... }?) => FrameFn",
       "example": "qlog.pipe(ops.slowQueries({ thresholdMs: 1000, window: \"24h\", limit: 25 }))"
     },
     "ops.fullScanQueries": {
       "summary": "Detect low-selectivity system.query_log scans (with initialOnly deduplication and event_date PK pruning) sorted by read_rows.",
-      "signature": "({ minReadRows?, maxSelectivity?, window?, chdfOnly?, initialOnly?, eventDate?, limit?, ... }?)",
+      "signature": "(frame, opts?) | ({ minReadRows?, maxSelectivity?, window?, chdfOnly?, initialOnly?, eventDate?, limit?, ... }?) => FrameFn",
       "example": "qlog.pipe(ops.fullScanQueries({ minReadRows: 100000, maxSelectivity: 0.01 }))"
     },
     "ops.partHealth": {
       "summary": "Analyze active system.parts by (database, table) with compression ratio, compact/wide counts, and part-explosion warnings.",
-      "signature": "({ database?, warnParts?, onlyWarnings?, limit?, ... }?)",
+      "signature": "(frame, opts?) | ({ database?, warnParts?, onlyWarnings?, limit?, ... }?) => FrameFn",
       "example": "parts.pipe(ops.partHealth({ warnParts: 300, onlyWarnings: true }))"
     },
     "ops.columnCompression": {
       "summary": "Analyze system.columns or parts_columns compression ratio and pct_of_table_bytes via .over({ by: ['database', 'table'] }).",
-      "signature": "({ database?, table?, minBytes?, limit?, ... }?)",
+      "signature": "(frame, opts?) | ({ database?, table?, minBytes?, limit?, ... }?) => FrameFn",
       "example": "cols.pipe(ops.columnCompression({ database: \"default\", limit: 30 }))"
     },
     "ops.stuckMutations": {
       "summary": "Filter incomplete system.mutations (is_done = 0) with elapsed age_seconds and failure diagnostics sorted by parts_to_do.",
-      "signature": "({ database?, onlyFailed?, minAgeSeconds?, limit?, ... }?)",
+      "signature": "(frame, opts?) | ({ database?, onlyFailed?, minAgeSeconds?, limit?, ... }?) => FrameFn",
       "example": "muts.pipe(ops.stuckMutations({ onlyFailed: true }))"
     },
     "ops.activeMerges": {
       "summary": "Inspect active system.merges (elapsed, progress, num_parts, bytes, memory_usage, is_mutation) sorted slowest-first.",
-      "signature": "({ database?, table?, onlyMutations?, minElapsed?, limit?, ... }?)",
+      "signature": "(frame, opts?) | ({ database?, table?, onlyMutations?, minElapsed?, limit?, ... }?) => FrameFn",
       "example": "merges.pipe(ops.activeMerges({ minElapsed: 10 }))"
     },
     "ops.refreshableViewHealth": {
       "summary": "Audit system.view_refreshes status, last_refresh_result, exception, overdue next_refresh_time, last_success_age_s, and progress.",
-      "signature": "({ database?, view?, onlyUnhealthy?, onlyFailed?, overdueGraceSeconds?, maxAgeSeconds?, limit?, ... }?)",
+      "signature": "(frame, opts?) | ({ database?, view?, onlyUnhealthy?, onlyFailed?, overdueGraceSeconds?, maxAgeSeconds?, limit?, ... }?) => FrameFn",
       "example": "refreshes.pipe(ops.refreshableViewHealth({ onlyUnhealthy: true }))"
     }
   }

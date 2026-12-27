@@ -167,13 +167,13 @@ const q7 = trades.join(venues, { on: ["symbol"], where: (l, r) => where\`venue =
       tmpDir,
     );
 
-    // 1. Inside callback-free where`pr`: completes active frame columns + built-ins, NOT reductions or arr.map/arr.filter.
+    // 1. Inside callback-free where`pr`: completes active frame columns, built-ins, and windowed reductions/ranking functions, NOT arr.map/arr.filter.
     const whereCursor = code.indexOf("where`pr`") + "where`pr".length;
     const whereComps = service.getCompletionsAtPosition(fileName, whereCursor, undefined);
     assert.ok(whereComps);
     const whereNames = new Set(whereComps.entries.map((e) => e.name));
     assert.ok(whereNames.has("price") && whereNames.has("symbol") && whereNames.has("str.lower") && whereNames.has("ln"));
-    assert.ok(!whereNames.has("sum"), "reductions should not be suggested in where`...`");
+    assert.ok(whereNames.has("sum") && whereNames.has("rowNumber"), "windowed reductions and ranking functions should be suggested in where`...`");
     assert.ok(!whereNames.has("arr.map") && !whereNames.has("arr.filter"), "callback built-ins arr.map/arr.filter must not be suggested in formulas");
 
     const priceDetail = service.getCompletionEntryDetails(fileName, whereCursor, "price", undefined, undefined, undefined, undefined);
@@ -716,7 +716,7 @@ const dictCall = dictGet("market.venues", "name", trades.c.symbol);
   const qualifyCursor = code.indexOf("w`price > 10`") + "w`pr".length;
   const qualifyComps = service.getCompletionsAtPosition(fileName, qualifyCursor, undefined);
   assert.ok(qualifyComps?.entries.some((x) => x.name === "price"), "aliased w`...` inside .qualify() should complete active columns");
-  assert.ok(!qualifyComps?.entries.some((x) => x.name === "sum"), "aliased w`...` must not suggest reductions");
+  assert.ok(qualifyComps?.entries.some((x) => x.name === "sum") && qualifyComps?.entries.some((x) => x.name === "rowNumber"), "aliased w`...` inside .qualify() should suggest windowed reductions and ranking functions");
 
   const aliasExprCursor = code.indexOf("e`price * qty`") + "e`pr".length;
   const aliasExprComps = service.getCompletionsAtPosition(fileName, aliasExprCursor, undefined);
@@ -724,7 +724,7 @@ const dictCall = dictGet("market.venues", "name", trades.c.symbol);
 
   const nsWhereCursor = code.indexOf("chdf.where`price > 10") + "chdf.where`pr".length;
   const nsWhereComps = service.getCompletionsAtPosition(fileName, nsWhereCursor, undefined);
-  assert.ok(nsWhereComps?.entries.some((x) => x.name === "price") && !nsWhereComps?.entries.some((x) => x.name === "sum"), "namespace chdf.where`...` should complete columns without reductions");
+  assert.ok(nsWhereComps?.entries.some((x) => x.name === "price") && nsWhereComps?.entries.some((x) => x.name === "sum") && nsWhereComps?.entries.some((x) => x.name === "rowNumber"), "namespace chdf.where`...` should complete columns and windowed reductions");
 
   const chainCursor = code.indexOf("chdf.where`t_pr`") + "chdf.where`t_pr".length;
   const chainComps = service.getCompletionsAtPosition(fileName, chainCursor, undefined);
@@ -1002,3 +1002,143 @@ const badWhere = events.filter(where\`windowFunnel('1h', ts, ev = 'view', ev = '
   }
   assert.ok(new RegExp(tm.repository["operators"]!.match!).test("<=>"), "operators rule must match <=>");
 });
+
+test("L2, L8 [fixture]: (decision 0119, #671, M-32) ts-plugin simplifies named dual-mode pack hovers, renders Table/TableHandle/UnopenedTable schema cards, and suggests window/reduction completions in where`...`", () => {
+  // 1. Direct simplifyChdfQuickInfo checks for FrameLike/SameFrame/FrameFn and Table/UnopenedTable schema cards
+  const dualHover = simplifyChdfQuickInfo(
+    '(alias) const drawdown: { <F extends FrameLike, const K extends NumericKey<SchemaOfFrame<F>>>(frame: F, opts: DrawdownOptions<SchemaOfFrame<F>, K>): SameFrame<F, PackAssign<SchemaOfFrame<F>, {}>>; <S extends Schema>(opts: DrawdownOptions<S, string>): FrameFn<S, PackAssign<S, {}>>; }',
+    "drawdown",
+    "",
+  );
+  assert.ok(dualHover, "dual-mode pack signature using FrameLike/SameFrame/FrameFn must trigger simplification");
+  assert.ok(!dualHover.display.includes("<F extends FrameLike"), `expected call-sig type params stripped, got: ${dualHover.display}`);
+  assert.ok(!dualHover.display.includes("PackAssign<"), `expected PackAssign<...> collapsed, got: ${dualHover.display}`);
+  assert.match(dualHover.display, /SameFrame/);
+  assert.match(dualHover.display, /FrameFn/);
+  assert.match(dualHover.docs, /drawdown/i, "expected chdf/guide pack summary for named drawdown import");
+
+  const cols = [
+    { name: "symbol", typeText: "String" },
+    { name: "price", typeText: "Float64" },
+  ] as const;
+
+  const tableCard = simplifyChdfQuickInfo(
+    "const tbl: Table<SchemaOfSpec<{ symbol: TypeSpec<TStr<string, ''>, false>; price: TypeSpec<TFloat, false> }>>",
+    "tbl",
+    "",
+    cols,
+  );
+  assert.ok(tableCard);
+  assert.equal(tableCard.display, "const tbl: Table { symbol: String, price: Float64 }");
+  assert.match(tableCard.docs, /Columns \(2\):/);
+  assert.match(tableCard.docs, /- `price`: Float64/);
+
+  const unopenedCard = simplifyChdfQuickInfo(
+    "const handle: UnopenedTable<{ readonly symbol: ColType<TStr, false>; readonly price: ColType<TFloat, false> }>",
+    "handle",
+    "",
+    cols,
+  );
+  assert.ok(unopenedCard);
+  assert.equal(unopenedCard.display, "const handle: UnopenedTable { symbol: String, price: Float64 }");
+  assert.match(unopenedCard.docs, /Columns \(2\):/);
+  assert.match(unopenedCard.docs, /- `symbol`: String/);
+
+  // Non-chdf Table<number> must remain untouched
+  assert.equal(simplifyChdfQuickInfo("const userGrid: Table<number>", "userGrid", ""), null);
+
+  // 2. Live LanguageService checks: named dual-mode pack imports, Table/TableHandle schema cards, and where`...` window/reduction completions
+  const code = `
+import { t, tableRef, where } from "./src/index.ts";
+import { drawdown } from "./src/packs/qf.ts";
+import { funnel } from "./src/packs/analytics.ts";
+import type { Frame, Table, TableHandle } from "./spec/contracts.ts";
+
+interface NonChdfTable<T> { rows: T[]; }
+
+const trades = tableRef("market", "trades", {
+  symbol: t.String,
+  price: t.Float64,
+  score: t.Int32,
+});
+
+type TradeSchema = typeof trades extends Frame<infer S> ? S : never;
+const collectedTbl: Table<TradeSchema> = null as never;
+const unopenedHandle: TableHandle<TradeSchema> = null as never;
+const plainGrid: NonChdfTable<number> = { rows: [1, 2] };
+
+const ddRef = drawdown;
+const fnRef = funnel;
+
+const qWhereComp = trades.qualify(where\`ro\`);
+const qWhereScope = trades.qualify(where\`rowNumber(desc(score)).\`);
+const qWhereScopePart = trades.qualify(where\`sum(price).ov\`);
+`;
+  const { fileName, service } = createWrappedService(code);
+
+  // 2a. Named dual-mode pack hover simplifies and enriches guide docs
+  const ddPos = code.indexOf("= drawdown;") + 3;
+  const ddHover = service.getQuickInfoAtPosition(fileName, ddPos);
+  assert.ok(ddHover);
+  const ddDisp = (ddHover.displayParts ?? []).map((p) => p.text).join("");
+  const ddDocs = (ddHover.documentation ?? []).map((p) => p.text).join("");
+  assert.ok(!ddDisp.includes("<F extends FrameLike"), `named drawdown hover should strip verbose type params, got: ${ddDisp}`);
+  assert.match(ddDisp, /SameFrame/);
+  assert.match(ddDocs, /drawdown/i);
+
+  const fnPos = code.indexOf("= funnel;") + 3;
+  const fnHover = service.getQuickInfoAtPosition(fileName, fnPos);
+  assert.ok(fnHover);
+  const fnDisp = (fnHover.displayParts ?? []).map((p) => p.text).join("");
+  const fnDocs = (fnHover.documentation ?? []).map((p) => p.text).join("");
+  assert.ok(!fnDisp.includes("<F extends FrameLike"), `named funnel hover should strip verbose type params, got: ${fnDisp}`);
+  assert.match(fnDocs, /windowFunnel|funnel/i);
+
+  // 2b. Table<S> and TableHandle<S> render schema cards; non-chdf Table is left untouched
+  const tblPos = code.indexOf("const collectedTbl") + "const ".length + 2;
+  const tblHover = service.getQuickInfoAtPosition(fileName, tblPos);
+  assert.ok(tblHover);
+  const tblDisp = (tblHover.displayParts ?? []).map((p) => p.text).join("");
+  const tblDocs = (tblHover.documentation ?? []).map((p) => p.text).join("");
+  assert.match(tblDisp, /Table \{ symbol: String, price: Float64, score: Int32 \}/);
+  assert.match(tblDocs, /Columns \(3\):/);
+  assert.match(tblDocs, /- `score`: Int32/);
+
+  const handlePos = code.indexOf("const unopenedHandle") + "const ".length + 2;
+  const handleHover = service.getQuickInfoAtPosition(fileName, handlePos);
+  assert.ok(handleHover);
+  const handleDisp = (handleHover.displayParts ?? []).map((p) => p.text).join("");
+  const handleDocs = (handleHover.documentation ?? []).map((p) => p.text).join("");
+  assert.match(handleDisp, /TableHandle \{ symbol: String, price: Float64, score: Int32 \}/);
+  assert.match(handleDocs, /Columns \(3\):/);
+  assert.match(handleDocs, /- `price`: Float64/);
+
+  const plainPos = code.indexOf("const plainGrid") + "const ".length + 2;
+  const plainHover = service.getQuickInfoAtPosition(fileName, plainPos);
+  assert.ok(plainHover);
+  assert.match((plainHover.displayParts ?? []).map((p) => p.text).join(""), /NonChdfTable<number>/);
+  assert.equal((plainHover.documentation ?? []).map((p) => p.text).join(""), "");
+
+  // 2c. Window and reduction completions inside where`...` (including dot-scope completions after `).`)
+  const whereCursor = code.indexOf("where`ro`") + "where`ro".length;
+  const whereNames = new Set((service.getCompletionsAtPosition(fileName, whereCursor, undefined)?.entries ?? []).map((e) => e.name));
+  for (const want of ["rowNumber", "rank", "denseRank", "ntile", "percentRank", "cumeDist", "nthValue", "sum", "mean", "windowFunnel", "quantiles", "topK", "shift", "lag", "lead"]) {
+    assert.ok(whereNames.has(want), `where\`...\` completions missing ${want}`);
+  }
+
+  const scopeCursor = code.indexOf("rowNumber(desc(score)).`") + "rowNumber(desc(score)).".length;
+  const scopeComps = service.getCompletionsAtPosition(fileName, scopeCursor, undefined);
+  assert.ok(scopeComps, "expected dot-scope completions after ).");
+  assert.equal(scopeComps.isMemberCompletion, true);
+  const scopeNames = new Set(scopeComps.entries.map((e) => e.name));
+  for (const want of ["over", "cum", "roll", "where", "distinct"]) {
+    assert.ok(scopeNames.has(want), `where\`...\` dot-scope completions missing ${want}`);
+  }
+
+  const partCursor = code.indexOf("sum(price).ov`") + "sum(price).ov".length;
+  const partComps = service.getCompletionsAtPosition(fileName, partCursor, undefined);
+  const overSpan = partComps?.entries.find((e) => e.name === "over")?.replacementSpan;
+  assert.ok(overSpan, "expected replacementSpan on partial .ov completion");
+  assert.equal(code.slice(overSpan.start, overSpan.start + overSpan.length), "ov");
+});
+
