@@ -95,22 +95,27 @@ interface ParsedCell {
   readonly quoted: boolean;
 }
 
-function parseDelimitedRecords(input: string, delimiter: string): ParsedCell[][] {
+function parseDelimitedRecords(input: string, delimiter: string, trim = false): ParsedCell[][] {
   if (delimiter.length !== 1 || delimiter === '"' || delimiter === "\r" || delimiter === "\n") {
     fail("E-TYPE", `Delimiter must be a single character other than quote or newline, got ${JSON.stringify(delimiter)}.`);
   }
   const text = input.startsWith("\uFEFF") ? input.slice(1) : input;
   if (text.length === 0) return [];
 
+  const isTrimSpace = (ch: string): boolean => ch !== delimiter && (ch === " " || ch === "\t");
   const records: ParsedCell[][] = [];
   let row: ParsedCell[] = [];
   let i = 0;
   const len = text.length;
 
   while (i < len) {
-    if (text[i] === '"') {
-      // Quoted field
-      i++;
+    let fieldStart = i;
+    if (trim) {
+      while (fieldStart < len && isTrimSpace(text[fieldStart]!)) fieldStart++;
+    }
+    if (fieldStart < len && text[fieldStart] === '"') {
+      // Quoted field (allowing leading/trailing ASCII spaces/tabs outside quotes when trim is enabled)
+      i = fieldStart + 1;
       let field = "";
       let closed = false;
       while (i < len) {
@@ -131,6 +136,9 @@ function parseDelimitedRecords(input: string, delimiter: string): ParsedCell[][]
       }
       if (!closed) {
         fail("E-TYPE", `Malformed delimited input: unclosed quoted field on record ${records.length + 1}.`);
+      }
+      if (trim) {
+        while (i < len && isTrimSpace(text[i]!)) i++;
       }
       row.push({ value: field, quoted: true });
       if (i < len) {
@@ -262,8 +270,12 @@ function readDelimited(
   const infer = options.infer ?? true;
   const trim = options.trim ?? false;
 
-  const records = parseDelimitedRecords(text, delimiter);
-  if (records.length === 0) {
+  const isBlankRecord = (rec: readonly ParsedCell[]): boolean =>
+    rec.length === 1 && !rec[0]!.quoted && (trim ? rec[0]!.value.trim() : rec[0]!.value) === "";
+
+  const records = parseDelimitedRecords(text, delimiter, trim);
+  const allBlank = records.length > 0 && records.every(isBlankRecord) && (!Array.isArray(headerOpt) || headerOpt.length > 1);
+  if (records.length === 0 || allBlank) {
     if (options.columns) {
       return buildTableFromRawColumns([], [], 0, buildColumn, { columns: options.columns, parseStrings: true, infer });
     }
@@ -277,7 +289,7 @@ function readDelimited(
   let dataStart: number;
   if (headerOpt === true) {
     names = records[0]!.map((cell, idx) => {
-      const n = trim ? cell.value.trim() : cell.value;
+      const n = !cell.quoted && trim ? cell.value.trim() : cell.value;
       return n.length > 0 ? n : `c${idx + 1}`;
     });
     dataStart = 1;
@@ -303,7 +315,14 @@ function readDelimited(
     usedNames.add(candidate);
   }
 
-  const numRows = records.length - dataStart;
+  // Strip trailing blank lines on multi-column inputs so extra EOF newlines do not emit phantom null rows
+  // (1-column CSVs preserve trailing empty lines as RFC-4180 trailing null records, matching toCsv()).
+  let recordEnd = records.length;
+  if (names.length > 1) {
+    while (recordEnd > dataStart && isBlankRecord(records[recordEnd - 1]!)) recordEnd--;
+  }
+
+  const numRows = recordEnd - dataStart;
   const rawCols: unknown[][] = names.map(() => new Array<unknown>(numRows));
 
   for (let r = 0; r < numRows; r++) {

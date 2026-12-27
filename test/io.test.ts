@@ -1469,3 +1469,414 @@ test("L4, L5 [fixture]: fromRows/fromCsv/fromJson/fromNdjson round-trip IPv4, IP
     assert.deepEqual(rt.col("n_fs").toArray(), [null, "xy\0\0"], `${label} n_fs`);
   }
 });
+
+test("L5, L10, S15 [fixture]: (#654 M-01) pre-1970 DateTime64 uses floor division and out-of-range DateTime rejects with E-TYPE instead of wrapping to 2106", () => {
+  // 1. DateTime64(0) and DateTime64(1) floor pre-1970 sub-second instants (never jumping into 1970-01-01)
+  const preTbl = fromRows(
+    [
+      {
+        s0: "1969-12-31T23:59:59.500Z",
+        d0: new Date("1969-12-31T23:59:59.500Z"),
+        i0: new InstantValueImpl(-500n, 3, "UTC"),
+        off0: "1970-01-01T00:30:00.500+01:00",
+        s1: "1969-12-31T23:59:59.499Z",
+      },
+      {
+        s0: "1969-12-31T23:59:59.000Z",
+        d0: new Date("1969-12-31T23:59:59.000Z"),
+        i0: new InstantValueImpl(-1000n, 3, "UTC"),
+        off0: "1969-12-31T23:59:59.999Z",
+        s1: "1969-12-31T23:59:59.500Z",
+      },
+    ],
+    {
+      columns: {
+        s0: t.DateTime64(0, "UTC"),
+        d0: t.DateTime64(0, "UTC"),
+        i0: t.DateTime64(0, "UTC"),
+        off0: t.DateTime64(0, "UTC"),
+        s1: t.DateTime64(1, "UTC"),
+      },
+    },
+  );
+  assert.equal(String(preTbl.col("s0").get(0)), "1969-12-31T23:59:59Z");
+  assert.equal(String(preTbl.col("d0").get(0)), "1969-12-31T23:59:59Z");
+  assert.equal(String(preTbl.col("i0").get(0)), "1969-12-31T23:59:59Z");
+  assert.equal(String(preTbl.col("off0").get(0)), "1969-12-31T23:30:00Z");
+  assert.equal(String(preTbl.col("s1").get(0)), "1969-12-31T23:59:59.4Z");
+  assert.equal(String(preTbl.col("s0").get(1)), "1969-12-31T23:59:59Z");
+  assert.equal(String(preTbl.col("d0").get(1)), "1969-12-31T23:59:59Z");
+  assert.equal(String(preTbl.col("i0").get(1)), "1969-12-31T23:59:59Z");
+  assert.equal(String(preTbl.col("off0").get(1)), "1969-12-31T23:59:59Z");
+  assert.equal(String(preTbl.col("s1").get(1)), "1969-12-31T23:59:59.5Z");
+
+  // 2. DateTime accepts exact uint32 boundaries [1970-01-01T00:00:00Z .. 2106-02-07T06:28:15Z] and rejects outside with E-TYPE
+  const bounds = fromRows(
+    [{ ts: "1970-01-01T00:00:00Z" }, { ts: "2106-02-07T06:28:15Z" }],
+    { columns: { ts: t.DateTime("UTC") } },
+  );
+  assert.deepEqual(bounds.col("ts").toArray().map(String), ["1970-01-01T00:00:00Z", "2106-02-07T06:28:15Z"]);
+
+  for (const bad of [
+    "1969-12-31T23:59:59Z",
+    "1969-12-31T23:59:59.500Z",
+    "1970-01-01T00:30:00.500+01:00",
+    new Date("1969-12-31T23:59:59.500Z"),
+    new InstantValueImpl(-500n, 3, "UTC"),
+    -1n,
+    -1,
+    "2106-02-07T06:28:16Z",
+    4_294_967_296n,
+  ]) {
+    assert.throws(
+      () => fromRows([{ ts: bad }], { columns: { ts: t.DateTime("UTC") } }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+      `DateTime must reject out-of-range value ${String(bad)}`,
+    );
+  }
+});
+
+test("L4, L5, L10, S23 [fixture]: (#654 M-02) coerceValue recursively coerces unnamed & named Tuples, validates FixedString/UUID/IPv4/IPv6, and accepts leading-dot decimals", () => {
+  // 1. Recursive Tuple coercion (positional array, named object, CSV JSON string) + lossless Arrow round-trip
+  const tupSchema = {
+    pos: t.Tuple(t.Date, t.Date32, t.Decimal(10, 2), t.DateTime64(3, "UTC"), t.Int64),
+    named: t.Tuple({
+      day: t.Date32,
+      price: t.Decimal(10, 2),
+      at: t.DateTime64(3, "UTC"),
+      note: t.Nullable(t.String),
+    }),
+  };
+  const tupTbl = fromRows(
+    [
+      {
+        pos: ["2025-06-15", "1969-12-31", ".5", "2025-06-15T12:30:00.250Z", "9007199254740993"],
+        named: { day: "2025-06-15", price: "-.25", at: new Date("2025-06-15T12:30:00.250Z"), note: "ok" },
+      },
+      {
+        pos: [new Date("2026-01-02T00:00:00Z"), "2026-01-02", "+.5", "2026-01-02T00:00:00.000Z", -7],
+        named: ["2026-01-02", "5.", "2026-01-02T00:00:00.000Z", null],
+      },
+    ],
+    { columns: tupSchema },
+  );
+
+  const pos0 = tupTbl.col("pos").get(0) as readonly unknown[];
+  assert.ok(Object.isFrozen(pos0));
+  assert.equal(String(pos0[0]), "2025-06-15");
+  assert.equal(String(pos0[1]), "1969-12-31");
+  assert.equal(String(pos0[2]), "0.50");
+  assert.equal(String(pos0[3]), "2025-06-15T12:30:00.250Z");
+  assert.equal(pos0[4], 9_007_199_254_740_993n);
+
+  const named0 = tupTbl.col("named").get(0) as readonly unknown[];
+  assert.equal(String(named0[0]), "2025-06-15");
+  assert.equal(String(named0[1]), "-0.25");
+  assert.equal(String(named0[2]), "2025-06-15T12:30:00.250Z");
+  assert.equal(named0[3], "ok");
+
+  // Arrow round-trip preserves exact tuple dates/decimals/instants (never silently turning dates into 1970-01-01!)
+  const rtTup = fromArrow(tupTbl.toArrow());
+  assert.deepEqual(rtTup.toSerializableRows(), tupTbl.toSerializableRows());
+  assert.equal(String((rtTup.col("pos").get(0) as readonly unknown[])[0]), "2025-06-15");
+  assert.equal(String((rtTup.col("named").get(0) as readonly unknown[])[0]), "2025-06-15");
+  assert.equal(String((rtTup.col("named").get(0) as readonly unknown[])[1]), "-0.25");
+
+  // Tuple from CSV JSON string (positional array and named object)
+  const csvTup = fromCsv(
+    'p,n\n"[""2025-06-15"","".5""]","{""day"":""2025-06-15"",""amt"":""-.5""}"',
+    { columns: { p: t.Tuple(t.Date, t.Decimal(10, 2)), n: t.Tuple({ day: t.Date32, amt: t.Decimal(10, 2) }) } },
+  );
+  assert.equal(String((csvTup.col("p").get(0) as readonly unknown[])[0]), "2025-06-15");
+  assert.equal(String((csvTup.col("p").get(0) as readonly unknown[])[1]), "0.50");
+  assert.equal(String((csvTup.col("n").get(0) as readonly unknown[])[1]), "-0.50");
+
+  // Tuple rejections
+  assert.throws(() => fromRows([{ p: [1] }], { columns: { p: t.Tuple(t.Int32, t.String) } }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => fromRows([{ p: { a: 1, b: "x" } }], { columns: { p: t.Tuple(t.Int32, t.String) } }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => fromRows([{ p: { a: 1, extra: 2 } }], { columns: { p: t.Tuple({ a: t.Int32 }) } }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => fromRows([{ p: { a: 1 } }], { columns: { p: t.Tuple({ a: t.Int32, b: t.String }) } }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => fromRows([{ p: ["not-a-date", "1.00"] }], { columns: { p: t.Tuple(t.Date, t.Decimal(10, 2)) } }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+  // 2. FixedString(N), UUID, IPv4, IPv6 validation & canonicalization
+  const netTbl = fromRows(
+    [
+      {
+        fs: "ab",
+        nfs: "éé",
+        u: "550E8400-E29B-41D4-A716-446655440000",
+        v4: "192.0.2.1",
+        v6: "2001:0db8:0000:0000:0000:0000:0000:0001",
+      },
+      {
+        fs: "abcd",
+        nfs: null,
+        u: "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+        v4: "0.0.0.0",
+        v6: "::ffff:192.0.2.1",
+      },
+    ],
+    {
+      columns: {
+        fs: t.FixedString(4),
+        nfs: t.Nullable(t.FixedString(4)),
+        u: t.UUID,
+        v4: t.IPv4,
+        v6: t.IPv6,
+      },
+    },
+  );
+  assert.equal(netTbl.col("fs").get(0), "ab\0\0");
+  assert.equal(netTbl.col("nfs").get(0), "éé");
+  assert.equal(netTbl.col("nfs").get(1), null);
+  assert.equal(netTbl.col("u").get(0), "550e8400-e29b-41d4-a716-446655440000");
+  assert.equal(netTbl.col("v6").get(0), "2001:db8::1");
+  assert.equal(netTbl.col("v6").get(1), "::ffff:192.0.2.1");
+  const rtNet = fromArrow(netTbl.toArrow());
+  assert.deepEqual(rtNet.col("fs").toArray(), ["ab\0\0", "abcd"]);
+  assert.deepEqual(rtNet.col("nfs").toArray(), ["éé", null]);
+  assert.deepEqual(rtNet.col("u").toArray(), ["550e8400-e29b-41d4-a716-446655440000", "6ba7b810-9dad-11d1-80b4-00c04fd430c8"]);
+  assert.deepEqual(rtNet.col("v4").toArray(), ["192.0.2.1", "0.0.0.0"]);
+  assert.deepEqual(rtNet.col("v6").toArray(), ["2001:db8::1", "::ffff:192.0.2.1"]);
+
+  assert.throws(() => fromRows([{ fs: "abcde" }], { columns: { fs: t.FixedString(4) } }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => fromRows([{ fs: "ééé" }], { columns: { fs: t.FixedString(4) } }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => fromRows([{ fs: 123 }], { columns: { fs: t.FixedString(4) } }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => fromRows([{ u: "not-a-uuid" }], { columns: { u: t.UUID } }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => fromRows([{ u: 42 }], { columns: { u: t.UUID } }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => fromRows([{ v4: "256.0.0.1" }], { columns: { v4: t.IPv4 } }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => fromRows([{ v4: "01.2.3.4" }], { columns: { v4: t.IPv4 } }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => fromRows([{ v4: "1.2.3" }], { columns: { v4: t.IPv4 } }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => fromRows([{ v6: "not-ipv6" }], { columns: { v6: t.IPv6 } }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => fromRows([{ v6: "2001:db8:::1" }], { columns: { v6: t.IPv6 } }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => fromRows([{ v6: "192.0.2.1" }], { columns: { v6: t.IPv6 } }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+  // 3. Leading-dot, trailing-dot, and scientific decimal strings
+  const decTbl = fromRows(
+    [
+      { d: ".5" },
+      { d: "-.5" },
+      { d: "+.25" },
+      { d: ".5e2" },
+      { d: "5." },
+      { d: "-.0" },
+    ],
+    { columns: { d: t.Decimal(10, 2) } },
+  );
+  assert.deepEqual(decTbl.col("d").toArray().map(String), ["0.50", "-0.50", "0.25", "50.00", "5.00", "0.00"]);
+  for (const bad of [".", "-.", "+.", ".125", "-.e2"]) {
+    assert.throws(
+      () => fromRows([{ d: bad }], { columns: { d: t.Decimal(10, 2) } }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+      `Decimal(10, 2) must reject ${JSON.stringify(bad)}`,
+    );
+  }
+});
+
+test("L5, L10 [fixture]: (#654 M-07) fromCsv/toCsv fix trim around quoted fields, trailing blank lines, nullText quoting, and non-finite floats inside nested cells", () => {
+  // 1. { trim: true } handles leading & trailing whitespace around quoted fields while preserving inner spaces
+  const trimmed = fromCsv(
+    '  "col a"  ,  col b  \n  "hello"  ,  "world, ""2"""  \n  "  keep  "  ,  ""  \n  unquoted  ,  NULL  ',
+    { trim: true },
+  );
+  assert.deepEqual(trimmed.columns.map((c) => c.name), ["col a", "col b"]);
+  assert.equal(trimmed.numRows, 3);
+  assert.deepEqual(trimmed.col("col a").toArray(), ["hello", "  keep  ", "unquoted"]);
+  assert.deepEqual(trimmed.col("col b").toArray(), ['world, "2"', "", null]);
+
+  // TSV with { trim: true } trims spaces outside quotes without consuming tab delimiters
+  const trimmedTsv = fromTsv('a\tb\n  "hi\tthere"  \t  42  ', { trim: true });
+  assert.equal(trimmedTsv.col("a").get(0), "hi\tthere");
+  assert.equal(trimmedTsv.col("b").get(0), 42);
+
+  // Trailing non-whitespace junk after closing quote still rejects cleanly under { trim: true }
+  assert.throws(
+    () => fromCsv('a,b\n  "hello" junk , 1', { trim: true }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+
+  // 2. Trailing blank lines never emit phantom null rows on multi-column or all-blank CSVs
+  for (const input of [
+    "a,b\n1,2\n\n",
+    "a,b\n1,2\r\n\r\n\r\n",
+    "a,b\n1,2\n\n\n",
+  ]) {
+    const t2 = fromCsv(input);
+    assert.equal(t2.numRows, 1, `trailing blank lines emitted phantom rows for ${JSON.stringify(input)}`);
+    assert.deepEqual(t2.columns.map((c) => c.typeText), ["Int32", "Int32"]);
+    assert.deepEqual(t2.toObjects(), [{ a: 1, b: 2 }]);
+  }
+  assert.equal(fromCsv("a,b\n1,2\n   \n", { trim: true }).numRows, 1);
+  assert.equal(fromCsv("a,b\n\n").numRows, 0);
+  assert.equal(fromCsv("1,2\n3,4\n\n", { header: false }).numRows, 2);
+  assert.equal(fromCsv("\n\n").numRows, 0);
+
+  // Explicit multi-column all-null row (with delimiter) is still preserved
+  const explicitNullRow = fromCsv("a,b\n1,2\n,\n");
+  assert.equal(explicitNullRow.numRows, 2);
+  assert.deepEqual(explicitNullRow.toObjects(), [{ a: 1, b: 2 }, { a: null, b: null }]);
+
+  // 3. nullText containing delimiter, quote, or newline is RFC-4180 quoted in toCsv()/toTsv()
+  const nullTbl = fromRows(
+    [{ a: 1, b: null, c: 2 }],
+    { columns: { a: t.Int32, b: t.Nullable(t.String), c: t.Int32 } },
+  );
+  const commaNullCsv = toCsv(nullTbl, { nullText: "N,A" });
+  assert.equal(commaNullCsv, 'a,b,c\n1,"N,A",2');
+  const commaParsed = fromCsv(commaNullCsv);
+  assert.equal(commaParsed.columns.length, 3);
+  assert.equal(commaParsed.numRows, 1);
+  assert.equal(commaParsed.col("b").get(0), "N,A");
+
+  const quoteNullCsv = toCsv(nullTbl, { nullText: 'N"A' });
+  assert.equal(quoteNullCsv, 'a,b,c\n1,"N""A",2');
+  assert.equal(fromCsv(quoteNullCsv).col("b").get(0), 'N"A');
+
+  const nlNullCsv = toCsv(nullTbl, { nullText: "N\nA" });
+  assert.equal(nlNullCsv, 'a,b,c\n1,"N\nA",2');
+  assert.equal(fromCsv(nlNullCsv).numRows, 1);
+  assert.equal(fromCsv(nlNullCsv).col("b").get(0), "N\nA");
+
+  const tabNullTsv = toTsv(nullTbl, { nullText: "N\tA" });
+  assert.equal(tabNullTsv, 'a\tb\tc\n1\t"N\tA"\t2');
+  assert.equal(fromTsv(tabNullTsv).col("b").get(0), "N\tA");
+
+  // 4. toCsv() preserves NaN / Infinity / -Infinity inside Array(Float64), Array(Nullable(Float64)), Tuple, and Map
+  const nfTbl = fromRows(
+    [
+      {
+        arr: [1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY],
+        narr: [1.5, null, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY],
+        tup: [Number.NaN, Number.NEGATIVE_INFINITY],
+        mp: new Map<string, number>([["a", Number.NaN], ["b", Number.POSITIVE_INFINITY]]),
+      },
+    ],
+    {
+      columns: {
+        arr: t.Array(t.Float64),
+        narr: t.Array(t.Nullable(t.Float64)),
+        tup: t.Tuple(t.Float64, t.Float64),
+        mp: t.Map(t.String, t.Float64),
+      },
+    },
+  );
+  const nfCsv = toCsv(nfTbl);
+  assert.ok(nfCsv.includes('[1.5,""NaN"",""Infinity"",""-Infinity""]'), nfCsv);
+  assert.ok(nfCsv.includes('[1.5,null,""NaN"",""Infinity"",""-Infinity""]'), nfCsv);
+  const nfRt = fromCsv(nfCsv, {
+    columns: {
+      arr: t.Array(t.Float64),
+      narr: t.Array(t.Nullable(t.Float64)),
+      tup: t.Tuple(t.Float64, t.Float64),
+      mp: t.Map(t.String, t.Float64),
+    },
+  });
+  const rtArr = nfRt.col("arr").get(0) as readonly number[];
+  assert.equal(rtArr[0], 1.5);
+  assert.ok(Number.isNaN(rtArr[1]));
+  assert.equal(rtArr[2], Number.POSITIVE_INFINITY);
+  assert.equal(rtArr[3], Number.NEGATIVE_INFINITY);
+  const rtNArr = nfRt.col("narr").get(0) as readonly (number | null)[];
+  assert.equal(rtNArr[1], null);
+  assert.ok(Number.isNaN(rtNArr[2]));
+  const rtTup = nfRt.col("tup").get(0) as readonly number[];
+  assert.ok(Number.isNaN(rtTup[0]));
+  assert.equal(rtTup[1], Number.NEGATIVE_INFINITY);
+  const rtMap = nfRt.col("mp").get(0) as Map<string, number>;
+  assert.ok(Number.isNaN(rtMap.get("a")));
+  assert.equal(rtMap.get("b"), Number.POSITIVE_INFINITY);
+});
+
+test("L5, L10, S15 [fixture]: (#654 L-02) inferColumnType preserves unzoned InstantValue, resolves mixed timezones deterministically, widens mixed-scale Decimals, and infers JS Maps", () => {
+  // 1. Unzoned InstantValue does NOT invent 'UTC'; homogeneous timezone is preserved; mixed timezones resolve deterministically to unzoned
+  const instTbl = fromRows([
+    {
+      unzoned: new InstantValueImpl(1_735_689_600_123n, 3),
+      ny: new InstantValueImpl(1_735_689_600_123n, 3, "America/New_York"),
+      mixedAB: new InstantValueImpl(1_735_689_600_123n, 3, "America/New_York"),
+      mixedBA: new InstantValueImpl(1_735_689_600_123n, 3, "Europe/London"),
+      mixedUnz: new InstantValueImpl(1_735_689_600_123n, 3, "America/New_York"),
+      jsDate: new Date("2025-01-01T00:00:00.000Z"),
+    },
+    {
+      unzoned: new InstantValueImpl(1_735_776_000_000_000n, 6),
+      ny: new InstantValueImpl(1_735_776_000_000_000n, 6, "America/New_York"),
+      mixedAB: new InstantValueImpl(1_735_776_000_000n, 3, "Europe/London"),
+      mixedBA: new InstantValueImpl(1_735_776_000_000n, 3, "America/New_York"),
+      mixedUnz: new InstantValueImpl(1_735_776_000_000n, 3),
+      jsDate: new Date("2025-01-02T00:00:00.000Z"),
+    },
+  ]);
+  const typesByCol = Object.fromEntries(instTbl.columns.map((c) => [c.name, c.typeText]));
+  assert.equal(typesByCol["unzoned"], "DateTime64(6)");
+  assert.equal((instTbl.col("unzoned").get(0) as { readonly tz?: string }).tz, undefined);
+  assert.equal(typesByCol["ny"], "DateTime64(6, 'America/New_York')");
+  assert.equal(typesByCol["mixedAB"], "DateTime64(3)");
+  assert.equal(typesByCol["mixedBA"], "DateTime64(3)");
+  assert.equal(typesByCol["mixedUnz"], "DateTime64(3)");
+  assert.equal(typesByCol["jsDate"], "DateTime64(3, 'UTC')");
+
+  // Unzoned vs zoned CSV timestamps
+  const csvTs = fromCsv("zoned,naive\n2026-01-15T10:30:00.125Z,2026-01-15 10:30:00");
+  assert.deepEqual(csvTs.columns.map((c) => [c.name, c.typeText]), [
+    ["zoned", "DateTime64(3, 'UTC')"],
+    ["naive", "DateTime64(0)"],
+  ]);
+
+  // 2. Mixed-scale DecimalValues widen cleanly to Decimal(38, S) / Decimal(76, S), falling back to String only if > 76 digits
+  const decInf = fromRows([
+    {
+      d38: new DecimalValueImpl(125n, 2),
+      d76: new DecimalValueImpl(10n ** 37n, 0),
+      tooWide: new DecimalValueImpl(10n ** 60n, 0),
+    },
+    {
+      d38: new DecimalValueImpl(12345n, 4),
+      d76: new DecimalValueImpl(5n, 2),
+      tooWide: new DecimalValueImpl(1n, 20),
+    },
+  ]);
+  assert.deepEqual(decInf.columns.map((c) => [c.name, c.typeText]), [
+    ["d38", "Decimal(38, 4)"],
+    ["d76", "Decimal(76, 2)"],
+    ["tooWide", "String"],
+  ]);
+  assert.deepEqual(decInf.col("d38").toArray().map(String), ["1.2500", "1.2345"]);
+  assert.equal(String(decInf.col("d76").get(1)), "0.05");
+
+  // 3. JS Maps infer Map(K, V), round-trip through Arrow & toLocal, and degrade gracefully for invalid keys / nullable Maps
+  const mapInf = fromRows([
+    {
+      strInt: new Map<string, number>([["a", 1], ["b", 2]]),
+      bigDec: new Map<bigint, DecimalValueImpl | null>([[1n, new DecimalValueImpl(125n, 2)], [2n, null]]),
+      empty: new Map<string, string>(),
+      nestedArr: new Map<string, number[]>([["x", [1, 2]]]),
+      badKey: new Map<number, string>([[1.5, "x"]]),
+      nullableMap: new Map<string, number>([["a", 1]]),
+    },
+    {
+      strInt: new Map<string, number>([["c", 3]]),
+      bigDec: new Map<bigint, DecimalValueImpl | null>([[3n, new DecimalValueImpl(50n, 4)]]),
+      empty: new Map<string, string>(),
+      nestedArr: new Map<string, number[]>([["y", [3]]]),
+      badKey: new Map<number, string>([[2.5, "y"]]),
+      nullableMap: null,
+    },
+  ]);
+  assert.deepEqual(mapInf.columns.map((c) => [c.name, c.typeText]), [
+    ["strInt", "Map(String, Int32)"],
+    ["bigDec", "Map(Int64, Nullable(Decimal(38, 4)))"],
+    ["empty", "Map(String, String)"],
+    ["nestedArr", "Map(String, Array(Int32))"],
+    ["badKey", "String"],
+    ["nullableMap", "Nullable(String)"],
+  ]);
+  const m0 = mapInf.col("strInt").get(0) as Map<string, number>;
+  assert.ok(m0 instanceof Map);
+  assert.equal(m0.get("a"), 1);
+  assert.equal(m0.get("b"), 2);
+  const rtMapArrow = fromArrow(mapInf.toArrow());
+  assert.equal((rtMapArrow.col("strInt").get(0) as Map<string, number>).get("b"), 2);
+  assert.equal(String((rtMapArrow.col("bigDec").get(0) as Map<bigint, DecimalValueImpl | null>).get(1n)), "1.2500");
+  assert.equal(toLocal(mapInf).select((r) => ({ v: r.strInt.map.at("a") })).collect().col("v").get(0), 1);
+});
