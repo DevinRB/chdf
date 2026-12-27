@@ -38,12 +38,52 @@ const INT64_MIN = -(1n << 63n);
 const INT64_MAX = (1n << 63n) - 1n;
 const INT128_MIN = -(1n << 127n);
 const INT128_MAX = (1n << 127n) - 1n;
+const DATETIME_MAX = 4_294_967_295n;
 
 const INT_RE = /^-?(?:0|[1-9]\d*)$/;
 const FLOAT_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+(?:[eE][+-]?\d+)?|[eE][+-]?\d+)$/;
 const DATE_RE = /^(-?\d{4})-(\d{2})-(\d{2})$/;
 const DATETIME_RE = /^(-?\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:(Z)|([+-])(\d{2}):?(\d{2}))?$/;
-const DECIMAL_RE = /^([+-]?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/;
+const DECIMAL_RE = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const OCTET = "(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
+const IPV4_RE = new RegExp(`^${OCTET}\\.${OCTET}\\.${OCTET}\\.${OCTET}$`);
+
+let rowsUtf8Encoder: TextEncoder | undefined;
+const encodeUtf8 = (s: string): Uint8Array => (rowsUtf8Encoder ??= new TextEncoder()).encode(s);
+
+/** Canonical RFC 5952 IPv6 validation and formatting (matching `src/value.ts` and ClickHouse `toIPv6`). */
+function canonicalIpv6(text: string): string | undefined {
+  let source = text.toLowerCase();
+  const dotted = /^(.*:)([\d.]+)$/.exec(source);
+  if (dotted?.[2]?.includes(".")) {
+    const quad = IPV4_RE.exec(dotted[2]);
+    if (!quad) return undefined;
+    source = `${dotted[1]}${((+quad[1]! << 8) | +quad[2]!).toString(16)}:${((+quad[3]! << 8) | +quad[4]!).toString(16)}`;
+  }
+  const halves = source.split("::");
+  const part = (half: string | undefined): string[] => (half ? half.split(":") : []);
+  const head = part(halves[0]);
+  const tail = part(halves[1]);
+  const missing = 8 - head.length - tail.length;
+  if (halves.length > 2 || (halves.length === 2 ? missing < 1 : missing !== 0)) return undefined;
+  const groups = [...head, ...new Array<string>(missing).fill("0"), ...tail];
+  if (!groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return undefined;
+  const n = groups.map((g) => parseInt(g, 16));
+  let best = -1;
+  let length = 1;
+  for (let i = 0; i < 8; i++) {
+    let j = i;
+    while (j < 8 && n[j] === 0) j++;
+    if (j - i > length) [best, length] = [i, j - i];
+    if (j > i) i = j;
+  }
+  const out = n.map((g) => g.toString(16));
+  if (best === 0 && length === 5 && n[5] === 0xffff) {
+    out.splice(6, 2, `${n[6]! >> 8}.${n[6]! & 255}.${n[7]! >> 8}.${n[7]! & 255}`);
+  }
+  return best < 0 ? out.join(":") : `${out.slice(0, best).join(":")}::${out.slice(best + length).join(":")}`;
+}
 
 export const LOCAL_IO_META: ResultMeta = Object.freeze({
   queryId: "io",
@@ -85,7 +125,9 @@ export function parseIsoDateDays(text: string): bigint | undefined {
   return daysFromCivil(BigInt(y), BigInt(mo), BigInt(d));
 }
 
-export function parseIsoDateTime(text: string): { readonly ticks: bigint; readonly precision: DateTimePrecision } | undefined {
+export function parseIsoDateTime(
+  text: string,
+): { readonly ticks: bigint; readonly precision: DateTimePrecision; readonly hasZone: boolean } | undefined {
   const m = DATETIME_RE.exec(text);
   if (!m) return undefined;
   const y = Number(m[1]);
@@ -96,6 +138,7 @@ export function parseIsoDateTime(text: string): { readonly ticks: bigint; readon
   const ss = Number(m[6]);
   if (!isValidCivil(y, mo, d) || hh > 23 || mm > 59 || ss > 59) return undefined;
   const frac = m[7] ?? "";
+  const hasZone = Boolean(m[8] || m[9]);
   let offsetSec = 0n;
   if (m[9]) {
     const oh = Number(m[10]);
@@ -107,26 +150,27 @@ export function parseIsoDateTime(text: string): { readonly ticks: bigint; readon
   const days = daysFromCivil(BigInt(y), BigInt(mo), BigInt(d));
   const epochSec = days * 86_400n + BigInt(hh) * 3600n + BigInt(mm) * 60n + BigInt(ss) - offsetSec;
   const precision = Math.min(9, frac.length) as DateTimePrecision;
-  if (precision === 0) return { ticks: epochSec, precision: 0 };
+  if (precision === 0) return { ticks: epochSec, precision: 0, hasZone };
   const scale = 10n ** BigInt(precision);
   const fracVal = BigInt(frac.slice(0, precision).padEnd(precision, "0"));
-  return { ticks: epochSec * scale + fracVal, precision };
+  return { ticks: epochSec * scale + fracVal, precision, hasZone };
 }
 
 function scaleTicks(ticks: bigint, fromPrec: number, toPrec: number): bigint {
   if (fromPrec === toPrec) return ticks;
   if (toPrec > fromPrec) return ticks * 10n ** BigInt(toPrec - fromPrec);
   const div = 10n ** BigInt(fromPrec - toPrec);
-  return ticks / div;
+  const q = ticks / div;
+  return ticks % div < 0n ? q - 1n : q;
 }
 
 function parseDecimalUnscaled(text: string, precision: number, scale: number, colName: string): bigint {
   const m = DECIMAL_RE.exec(text.trim());
   if (!m) fail("E-TYPE", `Column ${JSON.stringify(colName)}: invalid Decimal(${precision}, ${scale}) value ${JSON.stringify(text)}.`);
   const neg = m[1] === "-";
-  const intPart = m[2]!;
-  const fracPart = m[3] ?? "";
-  const exp = m[4] !== undefined ? Number(m[4]) : 0;
+  const intPart = m[2] ?? "0";
+  const fracPart = m[3] ?? m[4] ?? "";
+  const exp = m[5] !== undefined ? Number(m[5]) : 0;
   if (!Number.isSafeInteger(exp) || Math.abs(exp) > 1000) {
     fail("E-TYPE", `Column ${JSON.stringify(colName)}: value ${JSON.stringify(text)} overflows Decimal(${precision}, ${scale}).`);
   }
@@ -166,7 +210,7 @@ function checkIntRange(value: bigint, bits: number, signed: boolean, colName: st
   return value;
 }
 
-/** Coerce a value inside a nested Array/Map into its public JS runtime representation (`Table.col().get()` shape). */
+/** Coerce a value inside a nested Array/Map/Tuple into its public JS runtime representation (`Table.col().get()` shape). */
 function coerceNestedValue(raw: unknown, dtype: ChDtype, colName: string): unknown {
   const coerced = coerceValue(raw, dtype, colName);
   if (coerced === null) return null;
@@ -174,6 +218,8 @@ function coerceNestedValue(raw: unknown, dtype: ChDtype, colName: string): unkno
   switch (base.kind) {
     case "int":
       return base.bits <= 32 ? Number(coerced as bigint) : coerced;
+    case "float":
+      return base.bits === 32 ? Math.fround(coerced as number) : coerced;
     case "decimal":
       return new DecimalValueImpl(coerced as bigint, base.scale);
     case "date":
@@ -289,42 +335,57 @@ export function coerceValue(raw: unknown, dtype: ChDtype, colName: string): unkn
       if (!base.wide && (days < 0n || days > 65_535n)) {
         fail("E-TYPE", `Column ${JSON.stringify(colName)}: Date value is outside 1970-01-01..2149-06-06 (use t.Date32 for wider dates).`);
       }
+      if (base.wide && (days < INT32_MIN || days > INT32_MAX)) {
+        fail("E-TYPE", `Column ${JSON.stringify(colName)}: Date32 value overflows Int32 days.`);
+      }
       return days;
     }
     case "datetime": {
+      let secs: bigint;
       if (isInstantValue(raw)) {
-        return scaleTicks(raw.ticks, raw.precision, 0);
-      }
-      if (raw instanceof Date) {
+        secs = scaleTicks(raw.ticks, raw.precision, 0);
+      } else if (raw instanceof Date) {
         if (Number.isNaN(raw.getTime())) fail("E-TYPE", `Column ${JSON.stringify(colName)}: invalid Date.`);
-        return BigInt(Math.floor(raw.getTime() / 1000));
-      }
-      if (typeof raw === "string") {
+        secs = BigInt(Math.floor(raw.getTime() / 1000));
+      } else if (typeof raw === "string") {
         const parsed = parseIsoDateTime(raw.trim());
         if (!parsed) fail("E-TYPE", `Column ${JSON.stringify(colName)}: invalid DateTime ${JSON.stringify(raw)}.`);
-        return scaleTicks(parsed.ticks, parsed.precision, 0);
+        secs = scaleTicks(parsed.ticks, parsed.precision, 0);
+      } else if (typeof raw === "bigint") {
+        secs = raw;
+      } else if (typeof raw === "number" && Number.isInteger(raw)) {
+        secs = BigInt(raw);
+      } else {
+        fail("E-TYPE", `Column ${JSON.stringify(colName)}: expected DateTime value, got ${typeof raw}.`);
       }
-      if (typeof raw === "bigint") return raw;
-      if (typeof raw === "number" && Number.isInteger(raw)) return BigInt(raw);
-      fail("E-TYPE", `Column ${JSON.stringify(colName)}: expected DateTime value, got ${typeof raw}.`);
+      if (secs < 0n || secs > DATETIME_MAX) {
+        fail("E-TYPE", `Column ${JSON.stringify(colName)}: DateTime value is outside 1970-01-01T00:00:00Z..2106-02-07T06:28:15Z (use t.DateTime64 for wider timestamps).`);
+      }
+      return secs;
     }
     case "datetime64": {
       const prec = base.precision;
+      let ticks: bigint;
       if (isInstantValue(raw)) {
-        return scaleTicks(raw.ticks, raw.precision, prec);
-      }
-      if (raw instanceof Date) {
+        ticks = scaleTicks(raw.ticks, raw.precision, prec);
+      } else if (raw instanceof Date) {
         if (Number.isNaN(raw.getTime())) fail("E-TYPE", `Column ${JSON.stringify(colName)}: invalid Date.`);
-        return scaleTicks(BigInt(raw.getTime()), 3, prec);
-      }
-      if (typeof raw === "string") {
+        ticks = scaleTicks(BigInt(raw.getTime()), 3, prec);
+      } else if (typeof raw === "string") {
         const parsed = parseIsoDateTime(raw.trim());
         if (!parsed) fail("E-TYPE", `Column ${JSON.stringify(colName)}: invalid DateTime64(${prec}) ${JSON.stringify(raw)}.`);
-        return scaleTicks(parsed.ticks, parsed.precision, prec);
+        ticks = scaleTicks(parsed.ticks, parsed.precision, prec);
+      } else if (typeof raw === "bigint") {
+        ticks = raw;
+      } else if (typeof raw === "number" && Number.isInteger(raw)) {
+        ticks = BigInt(raw);
+      } else {
+        fail("E-TYPE", `Column ${JSON.stringify(colName)}: expected DateTime64 value, got ${typeof raw}.`);
       }
-      if (typeof raw === "bigint") return raw;
-      if (typeof raw === "number" && Number.isInteger(raw)) return BigInt(raw);
-      fail("E-TYPE", `Column ${JSON.stringify(colName)}: expected DateTime64 value, got ${typeof raw}.`);
+      if (ticks < INT64_MIN || ticks > INT64_MAX) {
+        fail("E-TYPE", `Column ${JSON.stringify(colName)}: DateTime64(${prec}) value overflows Int64 ticks.`);
+      }
+      return ticks;
     }
     case "enum": {
       const s = String(raw);
@@ -377,10 +438,57 @@ export function coerceValue(raw: unknown, dtype: ChDtype, colName: string): unkn
       }
       return out;
     }
-    case "string":
-    case "uuid":
-    case "ipv4":
-    case "ipv6": {
+    case "tuple": {
+      let val: unknown = raw;
+      if (typeof raw === "string") {
+        try {
+          val = JSON.parse(raw.trim());
+        } catch {
+          fail("E-TYPE", `Column ${JSON.stringify(colName)}: cannot parse ${JSON.stringify(raw)} as Tuple.`);
+        }
+      }
+      const elems = base.elements;
+      const hasAllNames = elems.length > 0 && elems.every((el) => el.name !== undefined);
+      if (Array.isArray(val)) {
+        if (val.length !== elems.length) {
+          fail("E-TYPE", `Column ${JSON.stringify(colName)}: Tuple expects ${elems.length} element(s), got ${val.length}.`);
+        }
+        return Object.freeze(
+          elems.map((el, idx) => coerceNestedValue(val[idx], el.dtype, `${colName}[${el.name ?? idx}]`)),
+        );
+      }
+      if (hasAllNames && val !== null && typeof val === "object") {
+        const proto = Object.getPrototypeOf(val);
+        if (proto !== Object.prototype && proto !== null) {
+          fail("E-TYPE", `Column ${JSON.stringify(colName)}: expected Tuple array or plain object.`);
+        }
+        const rec = val as Record<string, unknown>;
+        const fieldNames = elems.map((el) => el.name!);
+        const allowed = new Set(fieldNames);
+        for (const k of Object.keys(rec)) {
+          if (!allowed.has(k)) {
+            fail("E-TYPE", `Column ${JSON.stringify(colName)}: unexpected Tuple field ${JSON.stringify(k)} (expected ${fieldNames.join(", ")}).`);
+          }
+        }
+        return Object.freeze(
+          elems.map((el) =>
+            coerceNestedValue(Object.hasOwn(rec, el.name!) ? rec[el.name!] : undefined, el.dtype, `${colName}.${el.name!}`),
+          ),
+        );
+      }
+      fail("E-TYPE", `Column ${JSON.stringify(colName)}: expected Tuple array${hasAllNames ? " or plain object" : ""}, got ${typeof val}.`);
+    }
+    case "string": {
+      if (base.fixed !== undefined) {
+        if (typeof raw !== "string") {
+          fail("E-TYPE", `Column ${JSON.stringify(colName)}: expected string for FixedString(${base.fixed}), got ${typeof raw}.`);
+        }
+        const byteLen = encodeUtf8(raw).length;
+        if (byteLen > base.fixed) {
+          fail("E-TYPE", `Column ${JSON.stringify(colName)}: value ${JSON.stringify(raw)} (${byteLen} bytes) exceeds FixedString(${base.fixed}).`);
+        }
+        return byteLen < base.fixed ? raw + "\0".repeat(base.fixed - byteLen) : raw;
+      }
       if (typeof raw === "string") return raw;
       if (typeof raw === "object" && raw !== null) {
         if (isDecimalValue(raw)) return raw.toString();
@@ -390,6 +498,25 @@ export function coerceValue(raw: unknown, dtype: ChDtype, colName: string): unkn
         return JSON.stringify(toJsonFriendly(raw, "unsafe"));
       }
       return String(raw);
+    }
+    case "uuid": {
+      if (typeof raw !== "string" || !UUID_RE.test(raw)) {
+        fail("E-TYPE", `Column ${JSON.stringify(colName)}: invalid UUID value ${JSON.stringify(raw)}.`);
+      }
+      return raw.toLowerCase();
+    }
+    case "ipv4": {
+      if (typeof raw !== "string" || !IPV4_RE.test(raw)) {
+        fail("E-TYPE", `Column ${JSON.stringify(colName)}: invalid IPv4 value ${JSON.stringify(raw)}.`);
+      }
+      return raw;
+    }
+    case "ipv6": {
+      const canon = typeof raw === "string" ? canonicalIpv6(raw) : undefined;
+      if (canon === undefined) {
+        fail("E-TYPE", `Column ${JSON.stringify(colName)}: invalid IPv6 value ${JSON.stringify(raw)}.`);
+      }
+      return canon;
     }
     default:
       return raw;
@@ -407,13 +534,27 @@ export function inferColumnType(values: readonly unknown[], parseStrings: boolea
   let allDate = true;
   let allDateTime = true;
   let allArray = true;
+  let allMap = true;
   const arrayElems: unknown[] = [];
+  const mapKeys: unknown[] = [];
+  const mapVals: unknown[] = [];
 
   let minInt: bigint | undefined;
   let maxInt: bigint | undefined;
-  let decScale: number | undefined;
+  let maxDecScale: number | undefined;
+  let maxDecIntDigits = 0;
   let maxDtPrec = 0;
-  let dtTz: string | undefined = "UTC";
+  let sawDateTime = false;
+  let dtTz: string | undefined;
+  let dtTzConflict = false;
+  const recordTz = (tz: string | undefined): void => {
+    if (!sawDateTime) {
+      sawDateTime = true;
+      dtTz = tz;
+    } else if (dtTz !== tz) {
+      dtTzConflict = true;
+    }
+  };
 
   for (let i = 0; i < values.length; i++) {
     const v = values[i];
@@ -424,11 +565,21 @@ export function inferColumnType(values: readonly unknown[], parseStrings: boolea
     nonNullCount++;
 
     if (Array.isArray(v)) {
-      allBool = allInt = allFloat = allDecimal = allDate = allDateTime = false;
+      allBool = allInt = allFloat = allDecimal = allDate = allDateTime = allMap = false;
       for (let j = 0; j < v.length; j++) arrayElems.push(v[j]);
       continue;
     }
     allArray = false;
+
+    if (v instanceof Map) {
+      allBool = allInt = allFloat = allDecimal = allDate = allDateTime = false;
+      for (const [mk, mv] of v) {
+        mapKeys.push(mk);
+        mapVals.push(mv);
+      }
+      continue;
+    }
+    allMap = false;
 
     if (typeof v === "boolean") {
       allInt = allFloat = allDecimal = allDate = allDateTime = false;
@@ -454,8 +605,12 @@ export function inferColumnType(values: readonly unknown[], parseStrings: boolea
     }
     if (isDecimalValue(v)) {
       allBool = allInt = allFloat = allDate = allDateTime = false;
-      if (decScale === undefined) decScale = v.scale;
-      else if (decScale !== v.scale) allDecimal = false;
+      if (maxDecScale === undefined || v.scale > maxDecScale) maxDecScale = v.scale;
+      if (v.unscaled !== 0n) {
+        const absLen = (v.unscaled < 0n ? -v.unscaled : v.unscaled).toString().length;
+        const intDigits = Math.max(0, absLen - v.scale);
+        if (intDigits > maxDecIntDigits) maxDecIntDigits = intDigits;
+      }
       continue;
     }
     if (isDateValue(v)) {
@@ -465,12 +620,13 @@ export function inferColumnType(values: readonly unknown[], parseStrings: boolea
     if (isInstantValue(v)) {
       allBool = allInt = allFloat = allDecimal = allDate = false;
       if (v.precision > maxDtPrec) maxDtPrec = v.precision;
-      dtTz = v.tz ?? dtTz;
+      recordTz(v.tz);
       continue;
     }
     if (v instanceof Date) {
       allBool = allInt = allFloat = allDecimal = allDate = false;
       if (3 > maxDtPrec) maxDtPrec = 3;
+      recordTz("UTC");
       continue;
     }
     if (typeof v === "string" && parseStrings) {
@@ -491,7 +647,10 @@ export function inferColumnType(values: readonly unknown[], parseStrings: boolea
       if (allDateTime) {
         const parsed = parseIsoDateTime(v);
         if (!parsed) allDateTime = false;
-        else if (parsed.precision > maxDtPrec) maxDtPrec = parsed.precision;
+        else {
+          if (parsed.precision > maxDtPrec) maxDtPrec = parsed.precision;
+          recordTz(parsed.hasZone ? "UTC" : undefined);
+        }
       }
       continue;
     }
@@ -508,6 +667,27 @@ export function inferColumnType(values: readonly unknown[], parseStrings: boolea
     // ClickHouse forbids Nullable(Array(T)); only infer Array(T) when top-level rows are non-null arrays.
     const elemTypeText = arrayElems.length === 0 ? "String" : inferColumnType(arrayElems, false).typeText;
     baseText = `Array(${elemTypeText})`;
+  } else if (allMap && !hasNull) {
+    // ClickHouse forbids Nullable(Map(K, V)); only infer Map(K, V) when top-level rows are non-null Maps with valid non-nullable keys.
+    if (mapKeys.length === 0) {
+      baseText = "Map(String, String)";
+    } else {
+      const keyInferred = inferColumnType(mapKeys, false);
+      const valInferred = inferColumnType(mapVals, false);
+      const k = keyInferred.dtype;
+      const validKey =
+        k.kind === "string" ||
+        k.kind === "int" ||
+        k.kind === "bool" ||
+        k.kind === "date" ||
+        k.kind === "datetime" ||
+        k.kind === "datetime64" ||
+        k.kind === "uuid" ||
+        k.kind === "ipv4" ||
+        k.kind === "ipv6" ||
+        k.kind === "enum";
+      baseText = validKey ? `Map(${keyInferred.typeText}, ${valInferred.typeText})` : "String";
+    }
   } else if (allBool) {
     baseText = "Bool";
   } else if (allInt && minInt !== undefined && maxInt !== undefined) {
@@ -518,12 +698,16 @@ export function inferColumnType(values: readonly unknown[], parseStrings: boolea
     else baseText = "String";
   } else if (allFloat) {
     baseText = "Float64";
-  } else if (allDecimal && decScale !== undefined) {
-    baseText = `Decimal(38, ${decScale})`;
+  } else if (allDecimal && maxDecScale !== undefined) {
+    const needed = maxDecIntDigits + maxDecScale;
+    if (needed <= 38) baseText = `Decimal(38, ${maxDecScale})`;
+    else if (needed <= 76) baseText = `Decimal(76, ${maxDecScale})`;
+    else baseText = "String";
   } else if (allDate) {
     baseText = "Date32";
   } else if (allDateTime) {
-    baseText = dtTz ? `DateTime64(${maxDtPrec}, '${dtTz}')` : `DateTime64(${maxDtPrec})`;
+    const resolvedTz = dtTzConflict ? undefined : dtTz;
+    baseText = resolvedTz ? `DateTime64(${maxDtPrec}, '${resolvedTz}')` : `DateTime64(${maxDtPrec})`;
   } else {
     baseText = "String";
   }

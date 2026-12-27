@@ -8039,3 +8039,192 @@ test("L1, L2, L5, L10, S1, S23, S25 [fixture]: direct toLocal(rows, schema?, opt
   );
 });
 
+test("L4, L5, L10, S3, S5, S15 [fixture]: (#654) LocalFrame topK, groupArray, and groupUniqArray convert elements via fromInternal() across Decimal, Date, Date32, DateTime64, Int32/Int64 and round-trip through ClickHouse, CSV, JSON, and Arrow", async () => {
+  const { fromArrow } = await import("../src/io.ts");
+  const { buildColumn } = await import("../src/local.ts");
+  const { parseDtype } = await import("../src/dtype.ts");
+
+  // 1. Direct ClickHouse parity + toRows / toSerializableRows / toCsv / toArrow round-trip (H-05)
+  const tblName = "loc_654_arr_agg";
+  db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  db.exec(`
+    CREATE TABLE default.${tblName} (
+      seq UInt32,
+      grp String,
+      dec Decimal(10, 2),
+      ndec Nullable(Decimal(10, 2)),
+      d Date,
+      d32 Date32,
+      dt DateTime('UTC'),
+      ts DateTime64(3, 'UTC'),
+      i32 Int32,
+      i64 Int64,
+      f32 Float32
+    ) ENGINE = MergeTree ORDER BY seq
+  `);
+  db.exec(`
+    INSERT INTO default.${tblName} VALUES
+      (1, 'A', 1.25,  1.25,  '2025-01-01', '1969-12-31', '2025-01-01 00:00:00', '2025-01-01 00:00:00.125', 10, 9007199254740993, 1.5),
+      (2, 'A', 2.50,  NULL,  '2025-01-02', '1969-12-31', '2025-01-01 00:00:00', '2025-01-02 00:00:00.250', 20, 9007199254740993, 2.5),
+      (3, 'A', 1.25,  2.50,  '2025-01-01', '2025-01-01', '2025-01-02 00:00:00', '2025-01-01 00:00:00.125', 10, -42,              1.5),
+      (4, 'B', -0.50, NULL,  '2025-03-10', '2025-03-10', '2025-03-10 12:30:00', '2025-03-10 12:30:00.500', -7, 0,                -0.0)
+  `);
+
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: ["default"] });
+  try {
+    const ref = tableRef("default", tblName, {
+      seq: t.UInt32,
+      grp: t.String,
+      dec: t.Decimal(10, 2),
+      ndec: t.Nullable(t.Decimal(10, 2)),
+      d: t.Date,
+      d32: t.Date32,
+      dt: t.DateTime("UTC"),
+      ts: t.DateTime64(3, "UTC"),
+      i32: t.Int32,
+      i64: t.Int64,
+      f32: t.Float32,
+    });
+    const base = await conn.attach(ref.sortBy("seq")).collect();
+    const loc = toLocal(base);
+
+    const srvTbl = await conn
+      .attach(
+        ref
+          .groupBy("grp")
+          .agg((r) => ({
+            ga_dec: r.dec.groupArray(),
+            ga_ndec: r.ndec.groupArray(),
+            gua_dec: r.dec.groupUniqArray(),
+            tk_dec: r.dec.topK(2),
+            ga_d: r.d.groupArray(),
+            tk_d32: r.d32.topK(2),
+            gua_dt: r.dt.groupUniqArray(),
+            ga_ts: r.ts.groupArray(),
+            tk_ts: r.ts.topK(1),
+            ga_i32: r.i32.groupArray(),
+            tk_i32: r.i32.topK(2),
+            ga_i64: r.i64.groupArray(),
+            tk_i64: r.i64.topK(1),
+            gua_f32: r.f32.groupUniqArray(),
+          }))
+          .sortBy("grp"),
+      )
+      .collect();
+    const locTbl = loc
+      .groupBy("grp")
+      .agg((r) => ({
+        ga_dec: r.dec.groupArray(),
+        ga_ndec: r.ndec.groupArray(),
+        gua_dec: r.dec.groupUniqArray(),
+        tk_dec: r.dec.topK(2),
+        ga_d: r.d.groupArray(),
+        tk_d32: r.d32.topK(2),
+        gua_dt: r.dt.groupUniqArray(),
+        ga_ts: r.ts.groupArray(),
+        tk_ts: r.ts.topK(1),
+        ga_i32: r.i32.groupArray(),
+        tk_i32: r.i32.topK(2),
+        ga_i64: r.i64.groupArray(),
+        tk_i64: r.i64.topK(1),
+        gua_f32: r.f32.groupUniqArray(),
+      }))
+      .sortBy("grp")
+      .collect();
+
+    // Runtime cell types match ClickHouse wire representations identically
+    const locRowA = locTbl.first()!;
+    assert.ok(Array.isArray(locRowA.ga_dec));
+    assert.equal(typeof locRowA.ga_dec[0], "object");
+    assert.equal(String(locRowA.ga_dec[0]), "1.25");
+    assert.equal(locRowA.ga_dec[0]!.unscaled, 125n);
+    assert.equal(locRowA.ga_dec[0]!.scale, 2);
+    assert.deepEqual(locRowA.ga_dec.map(String), ["1.25", "2.50", "1.25"]);
+    assert.deepEqual(locRowA.ga_ndec.map(String), ["1.25", "2.50"]);
+    assert.deepEqual(locRowA.tk_dec.map(String), ["1.25", "2.50"]);
+    assert.equal(typeof locRowA.ga_d[0], "object");
+    assert.equal(locRowA.ga_d[0]!.toISOString(), "2025-01-01");
+    assert.deepEqual(locRowA.tk_d32.map((x) => x.toISOString()), ["1969-12-31", "2025-01-01"]);
+    assert.equal(locRowA.ga_ts[0]!.toISOString(), "2025-01-01T00:00:00.125Z");
+    assert.equal(locRowA.tk_ts[0]!.toISOString(), "2025-01-01T00:00:00.125Z");
+    assert.deepEqual(locRowA.ga_i32, [10, 20, 10]);
+    assert.equal(typeof locRowA.ga_i32[0], "number");
+    assert.deepEqual(locRowA.tk_i32, [10, 20]);
+    assert.equal(typeof locRowA.tk_i32[0], "number");
+    assert.deepEqual(locRowA.ga_i64, [9_007_199_254_740_993n, 9_007_199_254_740_993n, -42n]);
+    assert.deepEqual(locRowA.tk_i64, [9_007_199_254_740_993n]);
+
+    // toSerializableRows() matches ClickHouse server output (never raw scaled ints like [125] or raw epoch days!)
+    const locSer = locTbl.toSerializableRows();
+    const srvSer = srvTbl.toSerializableRows();
+    assert.deepEqual(locSer[0]!["ga_dec"], ["1.25", "2.50", "1.25"]);
+    assert.deepEqual(locSer[0]!["tk_dec"], ["1.25", "2.50"]);
+    assert.deepEqual(locSer[0]!["ga_d"], ["2025-01-01", "2025-01-02", "2025-01-01"]);
+    assert.deepEqual(locSer[0]!["tk_d32"], ["1969-12-31", "2025-01-01"]);
+    assert.deepEqual(locSer[0]!["ga_ts"], ["2025-01-01T00:00:00.125Z", "2025-01-02T00:00:00.250Z", "2025-01-01T00:00:00.125Z"]);
+    assert.deepEqual(locSer[0]!["ga_i32"], [10, 20, 10]);
+    assert.deepEqual(locSer[0]!["ga_i64"], ["9007199254740993", "9007199254740993", -42]);
+    // Order-deterministic columns match server identically
+    for (const k of ["grp", "ga_dec", "ga_ndec", "ga_d", "ga_ts", "tk_dec", "tk_d32", "tk_ts", "ga_i32", "tk_i32", "ga_i64", "tk_i64"] as const) {
+      assert.deepEqual(locSer[0]![k], srvSer[0]![k], `row 0 mismatch on ${k}`);
+      assert.deepEqual(locSer[1]![k], srvSer[1]![k], `row 1 mismatch on ${k}`);
+    }
+    // Set-equality on groupUniqArray columns (ClickHouse hash-table order can vary)
+    for (const k of ["gua_dec", "gua_dt", "gua_f32"] as const) {
+      assert.deepEqual([...(locSer[0]![k] as unknown[])].sort(), [...(srvSer[0]![k] as unknown[])].sort(), `row 0 set mismatch on ${k}`);
+    }
+
+    // toCsv() formats decimals/dates/instants properly
+    const csvOut = locTbl.toCsv();
+    assert.ok(csvOut.includes('[""1.25"",""2.50"",""1.25""]'), csvOut);
+    assert.ok(csvOut.includes('[""2025-01-01"",""2025-01-02"",""2025-01-01""]'), csvOut);
+    assert.ok(csvOut.includes('[""2025-01-01T00:00:00.125Z""]'), csvOut);
+
+    // toArrow() encodes cleanly without crashing and round-trips identically through fromArrow()
+    const rtArrow = fromArrow(locTbl.toArrow());
+    assert.deepEqual(rtArrow.toSerializableRows(), locSer);
+    assert.deepEqual((rtArrow.col("ga_dec").get(0) as readonly DecimalValue[]).map(String), ["1.25", "2.50", "1.25"]);
+    assert.deepEqual((rtArrow.col("tk_d32").get(0) as readonly DateValue[]).map((x) => x.toISOString()), ["1969-12-31", "2025-01-01"]);
+    assert.deepEqual((rtArrow.col("ga_ts").get(0) as readonly InstantValue[]).map((x) => x.toISOString()), [
+      "2025-01-01T00:00:00.125Z",
+      "2025-01-02T00:00:00.250Z",
+      "2025-01-01T00:00:00.125Z",
+    ]);
+
+    // Windowed groupArray().cum() + downstream arr.at / explode / arr.sum compose cleanly
+    const winTbl = loc
+      .expect(law.unique("seq"), { assume: true })
+      .filter((r) => r.grp.eq("A"))
+      .select((r) => ({
+        seq: r.seq,
+        cum_dec: r.dec.groupArray().cum({ by: r.grp, orderBy: r.seq }),
+      }))
+      .assign((r) => ({
+        first_dec: r.cum_dec.arr.at(1),
+        sum_dec: r.cum_dec.arr.sum(),
+      }))
+      .sortBy("seq")
+      .collect();
+    assert.deepEqual(winTbl.toSerializableRows().map((r) => r["cum_dec"]), [
+      ["1.25"],
+      ["1.25", "2.50"],
+      ["1.25", "2.50", "1.25"],
+    ]);
+    assert.deepEqual(winTbl.col("sum_dec").toArray().map(String), ["1.25", "3.75", "5.00"]);
+    assert.deepEqual(fromArrow(winTbl.toArrow()).toSerializableRows(), winTbl.toSerializableRows());
+  } finally {
+    await conn.disconnect();
+    db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  }
+
+  // 2. M-01 in LocalFrame: buildColumn rejects out-of-range DateTime (never wrapping to 2106) and DateTime64(0) string cast handles pre-1970
+  const dtInfo = { name: "ts", typeText: "DateTime('UTC')", dtype: parseDtype("DateTime('UTC')") };
+  assert.throws(() => buildColumn(dtInfo, [-1n]), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => buildColumn(dtInfo, [4_294_967_296n]), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  const preCast = toLocal([{ s: "1969-12-31T23:59:59.500Z" }], { s: t.String })
+    .assign((r) => ({ ts0: r.s.cast(t.DateTime64(0, "UTC")), ts1: r.s.cast(t.DateTime64(1, "UTC")) }))
+    .collect();
+  assert.equal(String(preCast.col("ts0").get(0)), "1969-12-31T23:59:59Z");
+  assert.equal(String(preCast.col("ts1").get(0)), "1969-12-31T23:59:59.5Z");
+});
+

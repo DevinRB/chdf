@@ -1340,7 +1340,15 @@ export function buildColumn(info: ResultColumn, values: readonly unknown[]): Col
     }
     case "datetime": {
       const arr = new Uint32Array(n);
-      for (let i = 0; i < n; i++) if (values[i] !== null) arr[i] = Number(values[i] as bigint);
+      for (let i = 0; i < n; i++) {
+        if (values[i] !== null) {
+          const secs = values[i] as bigint;
+          if (secs < 0n || secs > 4_294_967_295n) {
+            fail("E-TYPE", `Column ${JSON.stringify(info.name)}: DateTime value is outside 1970-01-01T00:00:00Z..2106-02-07T06:28:15Z (use DateTime64 for wider timestamps).`);
+          }
+          arr[i] = Number(secs);
+        }
+      }
       storage = { kind: "uint32", values: arr };
       const tz = base.timezone;
       readValue = (r) => new InstantValueImpl(BigInt(arr[r]!), 0, tz);
@@ -2025,12 +2033,12 @@ function parseDateString(raw: string, wide: boolean): bigint {
   return days;
 }
 
-function parseDateTimeString(raw: string, prec: number): bigint {
+function parseDateTimeString(raw: string, prec: number, isDateTime32 = false): bigint {
   const s = raw.trim();
-  const label = prec === 0 ? "DateTime" : `DateTime64(${prec})`;
+  const label = isDateTime32 ? "DateTime" : `DateTime64(${prec})`;
   if (DATE_CAST_RE.test(s)) {
     const secs = parseDateString(s, true) * 86_400n;
-    if (prec === 0 && (secs < 0n || secs > 4294967295n)) fail("E-TYPE", `Timestamp ${JSON.stringify(raw)} is out of range for DateTime.`);
+    if (isDateTime32 && (secs < 0n || secs > 4294967295n)) fail("E-TYPE", `Timestamp ${JSON.stringify(raw)} is out of range for DateTime.`);
     return secs * 10n ** BigInt(prec);
   }
   const m = DATETIME_CAST_RE.exec(s);
@@ -2045,10 +2053,11 @@ function parseDateTimeString(raw: string, prec: number): bigint {
     offsetSec = (m[9] === "+" ? 1n : -1n) * (BigInt(oh) * 3600n + BigInt(om) * 60n);
   }
   const secs = daysFromCivil(BigInt(y), BigInt(mo), BigInt(d)) * 86_400n + BigInt(hh) * 3600n + BigInt(mm) * 60n + BigInt(ss) - offsetSec;
-  if (prec === 0) {
+  if (isDateTime32) {
     if (secs < 0n || secs > 4294967295n) fail("E-TYPE", `Timestamp ${JSON.stringify(raw)} is out of range for DateTime.`);
     return secs;
   }
+  if (prec === 0) return secs;
   const frac = (m[7] ?? "").slice(0, prec).padEnd(prec, "0");
   return secs * 10n ** BigInt(prec) + BigInt(frac);
 }
@@ -2156,7 +2165,7 @@ function evalCast(inner: TypedVal, target: ChDtype): TypedVal {
         const w = ymdFromDays(Number(inner.v as bigint));
         ticks = wallToUtc({ y: w.y, m: w.m, d: w.d, h: 0, mi: 0, s: 0 }, target.timezone!, "midnight") * 10n ** BigInt(tp);
       } else if (typeof inner.v === "string") {
-        ticks = parseDateTimeString(inner.v, tp);
+        ticks = parseDateTimeString(inner.v, tp, target.kind === "datetime");
       } else {
         return fail("E-TYPE", `Cannot cast ${inner.base.kind} to ${dtypeToText(target)}.`);
       }
@@ -2815,8 +2824,8 @@ function evalAggNode(
           if (entry) {
             entry.count++;
           } else {
-            const val = tv.base.kind === "float" && Object.is(tv.v, -0) ? 0 : tv.v;
-            counts.set(key, { val, count: 1, first: seq++ });
+            const rawVal = tv.base.kind === "float" && Object.is(tv.v, -0) ? 0 : tv.v;
+            counts.set(key, { val: fromInternal(rawVal, unwrapDtype(tv.base)), count: 1, first: seq++ });
           }
         }
         const sorted = [...counts.values()].sort((a, b) => (b.count !== a.count ? b.count - a.count : a.first - b.first));
@@ -3021,7 +3030,8 @@ function evalAggNode(
             if (seen.has(key)) continue;
             seen.add(key);
           }
-          out.push(tv.base.kind === "float" && Object.is(tv.v, -0) ? 0 : tv.v);
+          const rawVal = tv.base.kind === "float" && Object.is(tv.v, -0) ? 0 : tv.v;
+          out.push(fromInternal(rawVal, unwrapDtype(tv.base)));
         }
         return { v: out, base: arrBase };
       }

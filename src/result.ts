@@ -967,7 +967,9 @@ function formatDelimitedCell(value: unknown, nullText: string): string {
   if (isDecimalValue(value)) return value.toString();
   if (isInstantValue(value)) return value.toISOString();
   if (isDateValue(value)) return value.toISOString();
-  return JSON.stringify(toJsonFriendly(value, "unsafe"));
+  return JSON.stringify(toJsonFriendly(value, "unsafe"), (_k, v) =>
+    typeof v === "number" && !Number.isFinite(v) ? String(v) : v,
+  );
 }
 
 function quoteDelimitedField(text: string, delimiter: string): string {
@@ -1014,8 +1016,8 @@ export function formatTableDelimited(
       const val = cols[c]!.get(r);
       const formatted = formatDelimitedCell(val, nullText);
       cells[c] =
-        val === null
-          ? formatted
+        val === null || val === undefined
+          ? quoteDelimitedField(formatted, delimiter)
           : formatted === "" || formatted === nullText || DEFAULT_NULL_TOKEN_SET.has(formatted)
             ? `"${formatted.replace(/"/g, '""')}"`
             : quoteDelimitedField(formatted, delimiter);
