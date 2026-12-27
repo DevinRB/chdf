@@ -26,7 +26,7 @@ import {
 } from "./expr.ts";
 import { Fr, frameFromNode, isFrame } from "./frame.ts";
 import type { Bucket, Named, PlanNode } from "./plan.ts";
-import { quote, sourceKey, type Col, type Compiled } from "./sql.ts";
+import { decimalExactMulSql, decimalQuotientSql, quote, sourceKey, type Col, type Compiled } from "./sql.ts";
 import { takes } from "./takes.ts";
 import { FLOAT, UINT64, arrayOf, nullable, t, tzName, type RType } from "./types.ts";
 
@@ -117,6 +117,7 @@ const TZ_PARTITION_FNS = new Set([
   "toStartOfDay",
   "toStartOfHour",
 ]);
+const DATE_NO_TZ_PARTITION_FNS = new Set(["toStartOfWeek", "toStartOfMonth", "toStartOfYear"]);
 const QUANTILE_P_RE = /^(?:0(?:\.\d+)?|1(?:\.0+)?|[1-9](?:\.\d+)?e-\d+)$/i;
 
 /** Split top-level comma-separated partition arguments while verifying balanced parens, single quotes, and backticks (L8). */
@@ -556,6 +557,7 @@ export const synthesizeMv: (frame: AnyFrame, options?: MvSynthesisOptions) => Mv
     }
 
     // ---- 2. Validate orderBy and partitionBy options against group keys ----
+    const keyInfoByName = new Map<string, KeyInfo>(keyInfos.map((k) => [k.name, k]));
     let orderByCols: string[];
     if (options?.orderBy !== undefined) {
       if (!Array.isArray(options.orderBy) || !options.orderBy.every((k) => typeof k === "string")) {
@@ -571,12 +573,21 @@ export const synthesizeMv: (frame: AnyFrame, options?: MvSynthesisOptions) => Mv
         }
         seenOrd.add(k);
       }
+      const missingKeys = keyInfos.map((k) => k.name).filter((name) => !seenOrd.has(name));
+      if (missingKeys.length > 0) {
+        const allKeys = keyInfos.map((k) => k.name);
+        fail(
+          "E-IR",
+          `synthesizeMv() orderBy must include all group keys for AggregatingMergeTree (missing: ${missingKeys.map((k) => JSON.stringify(k)).join(", ")}; group keys: ${allKeys.join(", ")}).`,
+          { suggestion: `Include every group key in orderBy (e.g. orderBy: ${JSON.stringify(allKeys)}), optionally reordered for your query prefix.` },
+        );
+      }
       orderByCols = [...options.orderBy];
     } else {
       orderByCols = keyInfos.map((k) => k.name);
     }
     const orderBySet = new Set(orderByCols);
-    const hasNullableOrderKey = orderByCols.some((name) => keyInfos.find((k) => k.name === name)?.rt.nullable === true);
+    const hasNullableOrderKey = orderByCols.some((name) => keyInfoByName.get(name)?.rt.nullable === true);
 
     let partitionBySql: string | undefined;
     const partitionColNames = new Set<string>();
@@ -611,6 +622,34 @@ export const synthesizeMv: (frame: AnyFrame, options?: MvSynthesisOptions) => Mv
         }
         return tzName(m[1]!);
       };
+      const requireTemporalPartitionKey = (fn: string, col: string, hasTz: boolean, context: string): void => {
+        const info = keyInfoByName.get(col)!;
+        const kind = info.rt.kind;
+        if (fn === "toStartOfHour") {
+          if (kind !== "time") {
+            fail(
+              "E-TYPE",
+              `synthesizeMv() partitionBy ${JSON.stringify(context)} requires a DateTime or DateTime64 group key, but ${JSON.stringify(col)} has type ${info.typeText}.`,
+              { suggestion: `Use a DateTime or DateTime64 group key with ${fn}(), or use toYYYYMM(${col}) / toDate(${col}) for Date columns.` },
+            );
+          }
+          return;
+        }
+        if (kind !== "date" && kind !== "time") {
+          fail(
+            "E-TYPE",
+            `synthesizeMv() partitionBy ${JSON.stringify(context)} requires a temporal group key (Date, Date32, DateTime, or DateTime64), but ${JSON.stringify(col)} has type ${info.typeText}.`,
+            { suggestion: `Partition directly by ${JSON.stringify(col)} or apply ${fn}() to a Date/DateTime group key.` },
+          );
+        }
+        if (hasTz && kind === "date" && DATE_NO_TZ_PARTITION_FNS.has(fn)) {
+          fail(
+            "E-TYPE",
+            `synthesizeMv() partitionBy ${JSON.stringify(context)} does not allow a timezone argument on ${info.typeText} group key ${JSON.stringify(col)} (ClickHouse allows timezone on ${fn}() only for DateTime/DateTime64).`,
+            { suggestion: `Omit the timezone argument (e.g. ${fn === "toStartOfWeek" ? `toStartOfWeek(${col}, 1)` : `${fn}(${col})`}) or partition on a DateTime/DateTime64 column.` },
+          );
+        }
+      };
       const parsePartitionItem = (raw: string): { readonly sql: string; readonly col: string } => {
         const s = raw.trim();
         if (!s) {
@@ -634,7 +673,10 @@ export const synthesizeMv: (frame: AnyFrame, options?: MvSynthesisOptions) => Mv
           if (!col) {
             fail("E-TYPE", `synthesizeMv() partitionBy ${JSON.stringify(s)} references unknown group key ${JSON.stringify(args[0]!)} (available keys: ${availKeys}).`);
           }
-          if (args.length === 1) return { sql: `toStartOfWeek(${quote(col)})`, col };
+          if (args.length === 1) {
+            requireTemporalPartitionKey(fn, col, false, s);
+            return { sql: `toStartOfWeek(${quote(col)})`, col };
+          }
           if (args.length === 2 || args.length === 3) {
             if (!/^[0-9]$/.test(args[1]!)) {
               fail(
@@ -644,8 +686,12 @@ export const synthesizeMv: (frame: AnyFrame, options?: MvSynthesisOptions) => Mv
               );
             }
             const mode = args[1]!;
-            if (args.length === 2) return { sql: `toStartOfWeek(${quote(col)}, ${mode})`, col };
+            if (args.length === 2) {
+              requireTemporalPartitionKey(fn, col, false, s);
+              return { sql: `toStartOfWeek(${quote(col)}, ${mode})`, col };
+            }
             const tz = parseTzArg(args[2]!, s);
+            requireTemporalPartitionKey(fn, col, true, s);
             return { sql: `toStartOfWeek(${quote(col)}, ${mode}, '${tz}')`, col };
           }
           fail("E-TYPE", `synthesizeMv() partitionBy ${JSON.stringify(s)} takes 1 to 3 arguments: toStartOfWeek(col[, mode[, 'tz']]).`);
@@ -655,8 +701,12 @@ export const synthesizeMv: (frame: AnyFrame, options?: MvSynthesisOptions) => Mv
           if (!col) {
             fail("E-TYPE", `synthesizeMv() partitionBy ${JSON.stringify(s)} references unknown group key ${JSON.stringify(args[0]!)} (available keys: ${availKeys}).`);
           }
-          if (args.length === 1) return { sql: `${fn}(${quote(col)})`, col };
+          if (args.length === 1) {
+            requireTemporalPartitionKey(fn, col, false, s);
+            return { sql: `${fn}(${quote(col)})`, col };
+          }
           const tz = parseTzArg(args[1]!, s);
+          requireTemporalPartitionKey(fn, col, true, s);
           return { sql: `${fn}(${quote(col)}, '${tz}')`, col };
         }
         return fail(
@@ -1017,11 +1067,9 @@ export const synthesizeMv: (frame: AnyFrame, options?: MvSynthesisOptions) => Mv
           }
 
           // Exact decimal weighted average (S13): exact sum(x*w) / sum(w where both non-null).
-          const prodNode: Node = Object.freeze({ kind: "bin", op: "MUL", lhs: leaf.args[0]!, rhs: leaf.args[1]! });
           const prodRt = nullable(arithmeticType("MUL", rt0, rt1), false);
-          const prodAlias = addPreExpr("p", prodNode);
-          const prodSql = condU8 ? `if(${condU8}, \`_mv_s\`.${quote(prodAlias)}, NULL)` : `\`_mv_s\`.${quote(prodAlias)}`;
           const prodEff = nullable(prodRt, condU8 !== undefined || rt0.nullable || rt1.nullable);
+          const prodSql = decimalExactMulSql(arg0, eff0, arg1, eff1, prodRt);
           const prodBits = magnitude(prodEff);
           const prodScale = prodEff.scale ?? 0;
           const prodWiden256 = prodBits > 64 && prodBits <= 127;
@@ -1031,43 +1079,53 @@ export const synthesizeMv: (frame: AnyFrame, options?: MvSynthesisOptions) => Mv
             : rtSqlType(prodEff);
           const prodOutRt = nullable(t.Decimal(prodBits > 64 ? 76 : 38, prodScale).rt, true);
 
-          const nullGuards: string[] = [];
-          if (eff0.nullable) nullGuards.push(`isNull(${arg0})`);
-          if (eff1.nullable) nullGuards.push(`isNull(${arg1})`);
-          const wScale = eff1.scale ?? 0;
-          const wZero = eff1.kind === "decimal" ? `toDecimal${magnitude(eff1) <= 127 ? 128 : 256}(0, ${wScale})` : "toUInt8(0)";
-          const wBase = nullGuards.length ? `if(${nullGuards.join(" OR ")}, ${wZero}, ${arg1})` : arg1;
-          const wWideBits = magnitude(eff1) <= 127 ? 128 : 256;
-          const wDecArg = eff1.kind === "decimal"
-            ? (magnitude(eff1) > 64 && magnitude(eff1) <= 127 ? `toDecimal256(${wBase}, ${wScale})` : wBase)
-            : `toDecimal${wWideBits}(${wBase}, 0)`;
-          const wDecDigits = eff1.kind === "decimal" ? (magnitude(eff1) > 64 ? 76 : 38) : (wWideBits === 256 ? 76 : 38);
-          const wDecNullable = nullGuards.length === 0 && eff1.nullable;
-          const wDecType = typeText(wDecNullable ? `Nullable(Decimal(${wDecDigits}, ${wScale}))` : `Decimal(${wDecDigits}, ${wScale})`);
+          // Denominator: always cast weight into non-nullable Decimal(38, wScale) or Decimal(76, wScale)
+          // matching sql.ts total(weight, w.rt), substituting 0 whenever filtered out or either side is NULL
+          // so stateType and sumState(...) match identically on ClickHouse (H-11).
+          const rawX = `\`_mv_s\`.${quote(argAliases[0]!)}`;
+          const rawW = `\`_mv_s\`.${quote(argAliases[1]!)}`;
+          const skipConds: string[] = [];
+          if (condU8) skipConds.push(`NOT (${condU8})`);
+          if (rt0.nullable) skipConds.push(`isNull(${rawX})`);
+          if (rt1.nullable) skipConds.push(`isNull(${rawW})`);
+          const wScale = rt1.scale ?? 0;
+          const wMag = magnitude(rt1);
+          const wSumWide = wMag > 64;
+          const wTargetBits = wSumWide ? 256 : 128;
+          const wDecDigits = wSumWide ? 76 : 38;
+          const nonNullW = rt1.nullable ? `assumeNotNull(${rawW})` : rawW;
+          const wZero = rt1.kind === "decimal"
+            ? `toDecimal${wMag + 1}(0, ${wScale})`
+            : `CAST(0 AS ${typeText(nullable(rt1, false).text)})`;
+          const wBase = skipConds.length ? `if(${skipConds.join(" OR ")}, ${wZero}, ${nonNullW})` : nonNullW;
+          const wDecArg = `toDecimal${wTargetBits}(${wBase}, ${wScale})`;
+          const wDecType = typeText(`Decimal(${wDecDigits}, ${wScale})`);
           const wOutRt = nullable(t.Decimal(wDecDigits, wScale).rt, true);
 
-          const outDigits = Math.max(magnitude(rt0), magnitude(rt1)) > 128 ? 76 : 38;
-          const outRt = nullable(t.Decimal(outDigits, rt0.scale ?? 0).rt, true);
+          const outBits: 128 | 256 = Math.max(magnitude(rt0), wMag) > 128 ? 256 : 128;
+          const outScale = rt0.scale ?? 0;
+          const outRt = nullable(t.Decimal(outBits === 256 ? 76 : 38, outScale).rt, true);
           const numCol = allocStateCol(`${namePrefix}_num_state`);
           const denCol = allocStateCol(`${namePrefix}_den_state`);
-          const numBase = allocBaseCol(`_mv_num_${namePrefix}`);
-          const denBase = allocBaseCol(`_mv_den_${namePrefix}`);
+          const baseName = preferredDirectCol ?? allocBaseCol(`_mv_m_${namePrefix}`);
+          usedBaseNames.add(baseName);
+          const mergeSql = decimalQuotientSql(
+            `sumMerge(\`_mv_t\`.${quote(numCol)})`,
+            prodOutRt,
+            `sumMerge(\`_mv_t\`.${quote(denCol)})`,
+            wOutRt,
+            outScale,
+            outBits,
+          );
           return {
             slots: [
               { colName: numCol, stateType: `AggregateFunction(sum, ${prodSumType})`, outputType: rtSqlType(prodOutRt), stateSql: `sumState(${prodSumArg})` },
-              { colName: denCol, stateType: `AggregateFunction(sum, ${wDecType})`, outputType: rtSqlType(wOutRt), stateSql: `sumState(${wDecArg})` },
+              { colName: denCol, stateType: `AggregateFunction(sum, ${wDecType})`, outputType: wDecType, stateSql: `sumState(${wDecArg})` },
             ],
             baseCols: [
-              { name: numBase, mergeSql: `sumMerge(\`_mv_t\`.${quote(numCol)})`, rt: prodOutRt },
-              { name: denBase, mergeSql: `sumMerge(\`_mv_t\`.${quote(denCol)})`, rt: wOutRt },
+              { name: baseName, mergeSql, rt: outRt },
             ],
-            postNode: Object.freeze({
-              kind: "decimalDiv",
-              num: Object.freeze({ kind: "col", name: numBase }),
-              den: Object.freeze({ kind: "col", name: denBase }),
-              scale: rt0.scale ?? 0,
-              rounding: "half_away_from_zero",
-            }),
+            postNode: Object.freeze({ kind: "col", name: baseName }),
             outRt,
           };
         }
