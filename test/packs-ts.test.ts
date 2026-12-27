@@ -433,5 +433,69 @@ test("§5.6, L1, L10 [fixture]: dual-mode ts.* transforms match pipe SQL, preser
   }
 });
 
+test("§5.6, S3, S4, L9 [fixture]: (#669, decision 0223) ts.zscore emits NULL (never NaN) on constant rolling windows across ClickHouse and LocalFrame (M-28)", () => {
+  const db = getDb();
+  db.exec(`DROP TABLE IF EXISTS ts669_const`);
+  db.exec(`CREATE TABLE ts669_const (ts DateTime64(3, 'UTC'), seq UInt64, price Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ts669_const VALUES
+    ('2026-01-01 00:00:00.000', 1, 100.1),
+    ('2026-01-01 00:01:00.000', 2, 100.1),
+    ('2026-01-01 00:02:00.000', 3, 100.1),
+    ('2026-01-01 00:03:00.000', 4, 110.1),
+    ('2026-01-01 00:04:00.000', 5, 110.1),
+    ('2026-01-01 00:05:00.000', 6, 110.1)
+  `);
+
+  try {
+    const tbl = tableRef("default", "ts669_const", {
+      ts: t.DateTime64(3, "UTC"),
+      seq: t.UInt64,
+      price: t.Float64,
+    }).withRoles({ eventTime: "ts", tieBreakSeq: "seq", uniqueOrder: true });
+
+    const loc = toLocal(
+      fromRows(
+        [
+          { ts: "2026-01-01T00:00:00.000Z", seq: 1n, price: 100.1 },
+          { ts: "2026-01-01T00:01:00.000Z", seq: 2n, price: 100.1 },
+          { ts: "2026-01-01T00:02:00.000Z", seq: 3n, price: 100.1 },
+          { ts: "2026-01-01T00:03:00.000Z", seq: 4n, price: 110.1 },
+          { ts: "2026-01-01T00:04:00.000Z", seq: 5n, price: 110.1 },
+          { ts: "2026-01-01T00:05:00.000Z", seq: 6n, price: 110.1 },
+        ],
+        { columns: { ts: t.DateTime64(3, "UTC"), seq: t.UInt64, price: t.Float64 } },
+      ),
+    ).withRoles({ eventTime: "ts", tieBreakSeq: "seq", uniqueOrder: true });
+
+    const cases = [
+      ["rows:3", tbl.pipe(ts.zscore({ value: "price", rows: 3, minPeriods: 2 })).sortBy("seq"), zscore(loc, { value: "price", rows: 3, minPeriods: 2 }).sortBy("seq"), [0, 1, 2, 5]],
+      ["window:2m(both)", tbl.pipe(ts.zscore({ value: "price", window: "2m", closed: "both", minPeriods: 2 })).sortBy("seq"), zscore(loc, { value: "price", window: "2m", closed: "both", minPeriods: 2 }).sortBy("seq"), [0, 1, 2, 5]],
+      ["window:2m(right)", tbl.pipe(ts.zscore({ value: "price", window: "2m", minPeriods: 2 })).sortBy("seq"), zscore(loc, { value: "price", window: "2m", minPeriods: 2 }).sortBy("seq"), [0, 1, 2, 4, 5]],
+    ] as const;
+
+    for (const [label, q, qLoc, nullIdxs] of cases) {
+      assert.equal(canonicalize(loadPlan(canonicalize(q.toIR()), { mode: "safe" })), canonicalize(q.toIR()));
+      const chRows = db.run(q);
+      const locRows = qLoc.collect().toObjects();
+      assert.equal(chRows.length, 6);
+      assert.equal(locRows.length, 6);
+      for (let i = 0; i < 6; i++) {
+        if ((nullIdxs as readonly number[]).includes(i)) {
+          assert.equal(chRows[i]!["price_zscore"], null, `${label} row ${i + 1}: expected NULL on CH, not NaN`);
+          assert.equal(locRows[i]!.price_zscore, null, `${label} row ${i + 1}: expected NULL on LocalFrame, not NaN`);
+        } else {
+          const chVal = chRows[i]!["price_zscore"];
+          const locVal = locRows[i]!.price_zscore;
+          assert.ok(chVal !== null && chVal !== undefined && Number.isFinite(Number(chVal)), `${label} row ${i + 1}: expected finite CH z-score, got ${String(chVal)}`);
+          assert.ok(typeof locVal === "number" && Number.isFinite(locVal), `${label} row ${i + 1}: expected finite LocalFrame z-score, got ${String(locVal)}`);
+          assert.ok(Math.abs(Number(chVal) - locVal) < 1e-12, `${label} row ${i + 1}: CH vs LocalFrame mismatch`);
+        }
+      }
+    }
+  } finally {
+    db.exec(`DROP TABLE IF EXISTS ts669_const`);
+  }
+});
+
 
 

@@ -173,7 +173,7 @@ function diffNode(node: ExprNode, wrt: string): ExprNode {
         });
       }
       return fail("E-TYPE", `qf.diff() cannot differentiate unary operator ${JSON.stringify(node.op)}.`, {
-        suggestion: "Differentiate smooth numeric expressions (+, -, *, /, pow, neg, abs, exp, ln, log, sqrt, sin, cos, tan, erf, erfc).",
+        suggestion: "Differentiate smooth numeric expressions (+, -, *, /, pow, neg, abs, exp, ln, log, log2, log10, sqrt, sin, cos, tan, erf, erfc).",
       });
     }
 
@@ -225,6 +225,8 @@ function diffNode(node: ExprNode, wrt: string): ExprNode {
         if (constOf(du) === 0) return ZERO;
         if (name === "exp") return mkBin("MUL", mkBuiltin("exp", u), du);
         if (name === "ln") return mkBin("DIV", du, u);
+        if (name === "log2") return mkBin("DIV", du, mkBin("MUL", u, f64Lit(Math.LN2)));
+        if (name === "log10") return mkBin("DIV", du, mkBin("MUL", u, f64Lit(Math.LN10)));
         if (name === "sqrt") return mkBin("DIV", du, mkBin("MUL", TWO, mkBuiltin("sqrt", u)));
         if (name === "erf") {
           return mkBin("MUL", mkBin("MUL", f64Lit(TWO_OVER_SQRT_PI), mkBuiltin("exp", mkNeg(mkBin("MUL", u, u)))), du);
@@ -234,7 +236,7 @@ function diffNode(node: ExprNode, wrt: string): ExprNode {
         }
       }
       return fail("E-TYPE", `qf.diff() does not have a derivative rule for built-in ${JSON.stringify(name)}.`, {
-        suggestion: "Supported smooth built-ins: exp, ln, sqrt, erf, erfc.",
+        suggestion: "Supported smooth built-ins: exp, ln, log2, log10, sqrt, erf, erfc.",
       });
     }
 

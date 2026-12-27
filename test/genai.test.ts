@@ -1118,7 +1118,7 @@ test("§5.6, §5.7, L9 [fixture]: genai.tokenUsage, costAttribution, latencyMetr
     );
     assertGenaiParity(
       await conn.attach(costAttribution(llmFrame(), pricingFrame(), { summarize: true, by: ["model"] })).collect(),
-      costAttribution(llmLoc as never, pricingLoc as never, { summarize: true, by: ["model"] }).collect() as unknown as Table,
+      costAttribution(llmLoc, pricingLoc, { summarize: true, by: ["model"] }).collect() as unknown as Table,
       "genai.costAttribution",
     );
     assertGenaiParity(
@@ -1226,12 +1226,30 @@ test("§5.6, L9, L11, L12 [fixture]: (decision 0190, #573) genai curried costAtt
     (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
   );
 
-  // LocalFrame parity for curried costAttribution
+  // LocalFrame parity for curried and direct costAttribution without casts (H-37, decision 0223)
   const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
   try {
     const [sData, pData] = await Promise.all([conn.attach(spans).collect(), conn.attach(pricing).collect()]);
-    const locPiped = toLocal(sData).pipe(costAttribution(toLocal(pData) as never, opts)).collect();
+    const locSpans = toLocal(sData);
+    const locPricing = toLocal(pData);
+    const locPipedFrame = locSpans.pipe(costAttribution(locPricing, opts));
+    const locDirectFrame = costAttribution(locSpans, locPricing, opts);
+    const _checkLocPiped: LocalFrame<any> = locPipedFrame;
+    const _checkLocDirect: LocalFrame<any> = locDirectFrame;
+    void _checkLocPiped;
+    void _checkLocDirect;
+    // @ts-expect-error cannot mix server Frame spans with LocalFrame pricing
+    const _badCostMix1 = (): unknown => costAttribution(spans, locPricing, opts);
+    // @ts-expect-error cannot mix LocalFrame spans with server Frame pricing
+    const _badCostMix2 = (): unknown => costAttribution(locSpans, pricing, opts);
+    // @ts-expect-error cannot pipe server Frame into LocalFrame curried costAttribution
+    const _badCostMix3 = (): unknown => spans.pipe(costAttribution(locPricing, opts));
+    assert.equal(typeof _badCostMix1, "function");
+    assert.equal(typeof _badCostMix2, "function");
+    assert.equal(typeof _badCostMix3, "function");
+    const locPiped = locPipedFrame.collect();
     assertGenaiParity(await conn.attach(direct).collect(), locPiped as unknown as Table, "genai.costAttribution(curried)");
+    assertGenaiParity(await conn.attach(direct).collect(), locDirectFrame.collect() as unknown as Table, "genai.costAttribution(direct)");
   } finally {
     await conn.disconnect();
   }
@@ -1265,7 +1283,7 @@ test("§5.6, L9, L11, L12 [fixture]: (decision 0190, #573) genai curried costAtt
   }
 });
 
-test("§5.6, L9, L11 [fixture]: genai.latencyMetrics and genai.evalSummary accept optional model column option with static schema and LocalFrame parity (#626, decision 0217)", async () => {
+test("§5.6, L9, L11 [fixture]: genai.latencyMetrics and genai.evalSummary accept optional model column option with static schema, reject conflicting { model, by } (L-12), and preserve LocalFrame parity (#626, #669, decisions 0217, 0223)", async () => {
   const renamedSpans = llmFrame().rename({ model: "llm_model" });
   const renamedEvals = evalFrame().rename({ model: "llm_model" });
 
@@ -1292,14 +1310,27 @@ test("§5.6, L9, L11 [fixture]: genai.latencyMetrics and genai.evalSummary accep
     ["claude-sonnet", "gpt-4o"],
   );
 
-  // 2. Explicit `by` overrides `model`, and `by: []` performs whole-table aggregation
-  const latBySys = renamedSpans.pipe(latencyMetrics({ model: "llm_model", by: ["system"] })).sortBy("system");
+  // 2. Explicit `by` works cleanly alone, while conflicting simultaneous `{ model, by }` throws E-TYPE (L-12, decision 0223)
+  const latBySys = renamedSpans.pipe(latencyMetrics({ by: ["system"] })).sortBy("system");
   assert.deepEqual(
     db.run(latBySys).map((r) => r["system"]),
     ["anthropic", "openai", "other"],
   );
-  const evGlobal = renamedEvals.pipe(evalSummary({ model: "llm_model", by: [] }));
+  const evGlobal = renamedEvals.pipe(evalSummary({ by: [] }));
   assert.equal(db.run(evGlobal).length, 1);
+
+  for (const badCall of [
+    () => latencyMetrics({ model: "llm_model", by: ["system"] }),
+    () => latencyMetrics({ model: "llm_model", by: [] }),
+    () => latencyMetrics({ model: "llm_model", by: "llm_model" }),
+    () => latencyMetrics(renamedSpans, { model: "llm_model", by: ["system"] }),
+    () => evalSummary({ model: "llm_model", by: ["system"] }),
+    () => evalSummary({ model: "llm_model", by: [] }),
+    () => evalSummary({ model: "llm_model", by: "llm_model" }),
+    () => evalSummary(renamedEvals, { model: "llm_model", by: [] }),
+  ]) {
+    assert.throws(badCall, (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && /model.*by/i.test(e.message));
+  }
 
   // 3. Missing custom model column throws E-NAME mentioning the column
   assert.throws(

@@ -35,7 +35,7 @@ import { fail } from "../../errors.ts";
 import { takes } from "../../takes.ts";
 import { dualFrame, requireCol, requireFrame, requirePrefix } from "../_cols.ts";
 import { asFloatExpr, nonAdditiveRole, withOptionalRoles } from "../_shared.ts";
-import { asc, clampExpr, lit, t, when } from "./helpers.ts";
+import { asc, clampExpr, lit, rejectWindowAndRows, t, when } from "./helpers.ts";
 
 // Volatility surface, term-structure, regime & sizing analytics (decision 0115).
 
@@ -490,6 +490,7 @@ export const parkinsonVol: {
     opts: ParkinsonVolOptions<S, H, L, As>,
   ): FrameFn<S, ParkinsonVolSchema<S, As>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.parkinsonVol() takes an options record.");
+    rejectWindowAndRows(opts, "qf.parkinsonVol");
     const highCol = ident(opts.high);
     const lowCol = ident(opts.low);
     const outCol = ident(opts.as ?? "parkinson_vol");

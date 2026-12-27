@@ -43,9 +43,11 @@ import { t as tImpl } from "../types.ts";
 import { fixedDuration } from "../value.ts";
 import { checkNumericExpr, dualFrame, requireCol, requireFrame } from "./_cols.ts";
 import {
+  DAY_NS,
   additiveRole,
   byListOf,
   errorStatusPred,
+  floorExpr,
   frameColsOf,
   isFrameLike,
   isPlainRecord,
@@ -56,6 +58,8 @@ import {
   requireBool,
   requireErrorCode,
   requireStringList,
+  requireTemporalCol,
+  requireTz,
   resolveApproxQuantiles,
   resolveTimeAlias,
   resolveTimeCol,
@@ -67,6 +71,7 @@ import {
 import type {
   FrameLike,
   KeysOf,
+  MatchingFrame,
   PackAggSchema,
   PackAssign,
   PackDurationUnit,
@@ -472,10 +477,7 @@ function notErrorPred(
   statusCol: string,
   errorCodes: readonly string[],
 ): Expr<TBool, boolean> {
-  const col = (r[statusCol] as { cast(type: unknown): { ne(v: string): Expr<TBool, boolean> } }).cast(t.String);
-  let pred = col.ne(errorCodes[0]!);
-  for (let i = 1; i < errorCodes.length; i++) pred = pred.and(col.ne(errorCodes[i]!));
-  return pred;
+  return errorStatusPred(r, statusCol, errorCodes).fillNull(false).not();
 }
 
 function spanKindPred(
@@ -748,10 +750,12 @@ export const redMetrics: {
     unitScale(unit, "ns", "otel.redMetrics");
     const every = opts.every ?? "1m";
     const dur = fixedDuration(every);
-    const bucketSeconds = Number(BigInt(dur.ns)) / 1e9;
+    const durNs = BigInt(dur.ns);
+    if (durNs <= 0n) fail("E-TYPE", "otel.redMetrics({ every }) must be a positive duration.");
+    const bucketSeconds = Number(durNs) / 1e9;
     const bucketCol = ident(opts.bucketAs ?? "bucket");
     const durCol = "__otel_dur_ms";
-    const floorOpts = opts.tz ? { tz: opts.tz } : undefined;
+    const tz = requireTz(opts.tz, "otel.redMetrics");
     const explicitKindCol = opts.spanKindCol !== undefined ? ident(opts.spanKindCol) : undefined;
     const spanKinds = resolveSpanKinds(opts.spanKind, "otel.redMetrics");
     const { quantiles, approx } = resolveApproxQuantiles(opts.quantiles, opts.approx, [0.5, 0.95, 0.99], "otel.redMetrics", "_ms");
@@ -759,14 +763,16 @@ export const redMetrics: {
     return ((frame: Frame<S>) => {
       const raw = requireFrame(frame, "otel.redMetrics") as Frame<S>;
       const timeCol = resolveTimeCol(raw, explicitTime, "Timestamp");
+      const timeRt = requireTemporalCol(raw, timeCol, "otel.redMetrics", "time");
+      if (timeRt?.kind === "date" && durNs < DAY_NS) {
+        fail("E-TYPE", `otel.redMetrics({ every: ${JSON.stringify(every)} }) requires a DateTime/DateTime64 column for sub-day buckets.`);
+      }
       const serviceCol = resolveServiceCol(raw, opts.service, "ServiceName");
       const byCols = byListOf(opts.by, [serviceCol]);
 
       const filtered = filterSpanKindsIfPresent(raw, spanKinds, explicitKindCol, opts.spanKind, "otel.redMetrics");
       const prepared = filtered.assign((r) => ({
-        [bucketCol]: floorOpts
-          ? r[timeCol]!.dt.floor(every as never, floorOpts as never)
-          : r[timeCol]!.dt.floor(every as never),
+        [bucketCol]: floorExpr(r[timeCol]!, every, durNs, timeRt, tz),
         [durCol]: durationMsExpr(r[durationCol]!, unit, "otel.redMetrics"),
       }));
 
@@ -1255,20 +1261,24 @@ export const logSummary: {
     const sevNumCol = opts.severityText && !opts.severityNumber ? undefined : ident(opts.severityNumber ?? "SeverityNumber");
     const sevTextCol = opts.severityText ? ident(opts.severityText) : undefined;
     const every = opts.every ?? "1m";
-    fixedDuration(every);
+    const dur = fixedDuration(every);
+    const durNs = BigInt(dur.ns);
+    if (durNs <= 0n) fail("E-TYPE", "otel.logSummary({ every }) must be a positive duration.");
     const bucketCol = ident(opts.bucketAs ?? "bucket");
-    const floorOpts = opts.tz ? { tz: opts.tz } : undefined;
+    const tz = requireTz(opts.tz, "otel.logSummary");
 
     return ((frame: Frame<S>) => {
       const raw = requireFrame(frame, "otel.logSummary") as Frame<S>;
       const timeCol = resolveTimeCol(raw, explicitTime, "Timestamp");
+      const timeRt = requireTemporalCol(raw, timeCol, "otel.logSummary", "time");
+      if (timeRt?.kind === "date" && durNs < DAY_NS) {
+        fail("E-TYPE", `otel.logSummary({ every: ${JSON.stringify(every)} }) requires a DateTime/DateTime64 column for sub-day buckets.`);
+      }
       const serviceCol = resolveServiceCol(raw, opts.service, "ServiceName");
       const byCols = byListOf(opts.by, [serviceCol]);
 
       const prepared = raw.untyped().assign((r) => ({
-        [bucketCol]: floorOpts
-          ? r[timeCol]!.dt.floor(every as never, floorOpts as never)
-          : r[timeCol]!.dt.floor(every as never),
+        [bucketCol]: floorExpr(r[timeCol]!, every, durNs, timeRt, tz),
       }));
 
       const groupKeys = [bucketCol, ...byCols];
@@ -1301,28 +1311,28 @@ export const logSummary: {
  * Correlate OpenTelemetry `spans` with `logs` by aggregating log counts per `TraceId` (or `(TraceId, SpanId)` when `bySpan: true`)
  * and left-joining `log_count`, `error_log_count`, and `warn_log_count` onto `spans` with `0` defaults.
  */
-export const correlateLogs: <F extends AnyFrame>(
+export const correlateLogs: <F extends FrameLike>(
   spans: F,
-  logs: AnyFrame,
+  logs: MatchingFrame<F>,
   opts?: CorrelateLogsOptions,
-) => Frame<CorrelateLogsSchema<SchemaOfFrame<F>>> = /* @__PURE__ */ takes(
+) => SameFrame<F, CorrelateLogsSchema<SchemaOfFrame<F>>> = /* @__PURE__ */ takes(
   "otel.correlateLogs",
   "3 bySpan traceId spanId severityNumber severityText logTraceId logSpanId",
-  <F extends AnyFrame>(
+  <F extends FrameLike>(
     spans: F,
-    logs: AnyFrame,
+    logs: MatchingFrame<F>,
     opts: CorrelateLogsOptions = {},
-  ): Frame<CorrelateLogsSchema<SchemaOfFrame<F>>> => {
-    requireFrame(spans, "otel.correlateLogs", "spans");
-    requireFrame(logs, "otel.correlateLogs", "logs");
+  ): SameFrame<F, CorrelateLogsSchema<SchemaOfFrame<F>>> => {
+    const spansFrame = requireFrame(spans, "otel.correlateLogs", "spans");
+    const logsFrameArg = requireFrame(logs, "otel.correlateLogs", "logs");
     const bySpan = requireBool(opts.bySpan, false, "otel.correlateLogs", "bySpan");
-    const { traceIdCol: spanTraceCol, spanIdCol } = resolveTraceEntityCols(spans, opts.traceId, opts.spanId);
+    const { traceIdCol: spanTraceCol, spanIdCol } = resolveTraceEntityCols(spansFrame, opts.traceId, opts.spanId);
     const logTraceCol = opts.logTraceId !== undefined ? ident(opts.logTraceId) : spanTraceCol;
     const logSpanCol = opts.logSpanId !== undefined ? ident(opts.logSpanId) : spanIdCol;
     const sevNumCol = opts.severityText && !opts.severityNumber ? undefined : ident(opts.severityNumber ?? "SeverityNumber");
     const sevTextCol = opts.severityText ? ident(opts.severityText) : undefined;
 
-    const logsFrame = (logs as Frame<DynamicSchema>).untyped();
+    const logsFrame = logsFrameArg.untyped();
     const renamedLogs = logsFrame.select((r) => ({
       [spanTraceCol]: r[logTraceCol]!,
       ...(bySpan ? { [spanIdCol]: r[logSpanCol]! } : {}),
@@ -1344,7 +1354,7 @@ export const correlateLogs: <F extends AnyFrame>(
       };
     });
 
-    const joined = (spans as unknown as Frame<DynamicSchema>)
+    const joined = spansFrame
       .untyped()
       .join(logAgg, { on: joinKeys, how: "left" })
       .assign((r) => ({
@@ -1363,7 +1373,7 @@ export const correlateLogs: <F extends AnyFrame>(
         ["error_log_count", logCountMeasure],
         ["warn_log_count", logCountMeasure],
       ] as const),
-    }) as unknown as Frame<CorrelateLogsSchema<SchemaOfFrame<F>>>;
+    }) as unknown as SameFrame<F, CorrelateLogsSchema<SchemaOfFrame<F>>>;
   },
 );
 

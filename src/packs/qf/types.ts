@@ -418,7 +418,9 @@ export interface RealizedVolOptions<
   readonly on?: TemporalKey<S>;
   readonly by?: (keyof S & string) | readonly (keyof S & string)[];
   readonly orderBy?: OrderSpec;
+  /** Optional time-range window (e.g. `"30d"`). Mutually exclusive with `rows`. */
   readonly window?: FixedDurationInput;
+  /** Trailing observation count (default `20` when `window` is omitted). Mutually exclusive with `window`. */
   readonly rows?: number;
   readonly minPeriods?: number;
   readonly annualize?: number;

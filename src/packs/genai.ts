@@ -25,6 +25,7 @@ import type {
   FixedDurationInput,
   Frame,
   FrameFn,
+  LocalFrame,
   Measure,
   Schema,
   ScopedRoles,
@@ -75,6 +76,7 @@ import {
 import type {
   FrameLike,
   KeysOf,
+  MatchingFrame,
   OptionalBucketCol,
   PackAggSchema,
   PackAssign,
@@ -265,7 +267,7 @@ export interface LatencyMetricsOptions<
   Ttft extends string | undefined = undefined,
   Model extends string = "model",
 > {
-  /** Model column name used as default grouping key when `by` is omitted (default `"model"`). */
+  /** Model column name used as the grouping key when `by` is omitted (default `"model"`). Mutually exclusive with `by`. */
   readonly model?: Model;
   /** Span duration column name (default `"Duration"`). */
   readonly duration?: string;
@@ -277,7 +279,7 @@ export interface LatencyMetricsOptions<
   readonly ttft?: Ttft;
   /** Unit of `ttft` column (default `"ms"`). */
   readonly ttftUnit?: GenAiDurationUnit;
-  /** Grouping column(s) (default `[model]`, i.e. `["model"]`; pass `[]` for whole-table summary). */
+  /** Grouping column(s) (default `["model"]`; pass `[]` for whole-table summary). Mutually exclusive with `model`. */
   readonly by?: By;
   /** Timestamp column name used when `every` time bucketing is set (alias `on`; default annotated `eventTime` or `"Timestamp"`). */
   readonly time?: string;
@@ -299,13 +301,13 @@ export interface EvalSummaryOptions<
   By extends string | readonly string[] | undefined = undefined,
   Model extends string = "model",
 > {
-  /** Model column name used as default grouping key when `by` is omitted (default `"model"`). */
+  /** Model column name used as the grouping key when `by` is omitted (default `"model"`). Mutually exclusive with `by`. */
   readonly model?: Model;
   /** Numeric evaluation/judge score column name (default `"score"`). */
   readonly score?: string;
   /** Minimum score threshold for a passing evaluation (`score >= passThreshold`, default `0.5`). */
   readonly passThreshold?: number;
-  /** Grouping column(s) (default `[model]`, i.e. `["model"]`; pass `[]` for overall summary). */
+  /** Grouping column(s) (default `["model"]`; pass `[]` for overall summary). Mutually exclusive with `model`. */
   readonly by?: By;
 }
 
@@ -565,7 +567,7 @@ export type AgentTraceTreeSchema<
 
 export interface CostAttributionFn {
   <
-    L extends AnyFrame,
+    L extends FrameLike,
     const Model extends string = "model",
     const Summarize extends boolean = false,
     const By extends string | readonly string[] | undefined = undefined,
@@ -573,21 +575,26 @@ export interface CostAttributionFn {
     const CurrencyCol extends string | undefined = undefined,
   >(
     spans: L,
-    pricing: AnyFrame,
+    pricing: MatchingFrame<L>,
     opts?: CostAttributionOptions<Model, Summarize, By, CacheWriteTok, CurrencyCol>,
-  ): Frame<CostAttributionSchema<SchemaOfFrame<L>, Model, Summarize, By, CacheWriteTok, CurrencyCol>>;
+  ): SameFrame<L, CostAttributionSchema<SchemaOfFrame<L>, Model, Summarize, By, CacheWriteTok, CurrencyCol>>;
   <
+    R extends FrameLike,
     const Model extends string = "model",
     const Summarize extends boolean = false,
     const By extends string | readonly string[] | undefined = undefined,
     const CacheWriteTok extends string | undefined = undefined,
     const CurrencyCol extends string | undefined = undefined,
   >(
-    pricing: AnyFrame,
+    pricing: R,
     opts?: CostAttributionOptions<Model, Summarize, By, CacheWriteTok, CurrencyCol>,
-  ): <S extends Schema = DynamicSchema>(
-    spans: Frame<S>,
-  ) => Frame<CostAttributionSchema<S, Model, Summarize, By, CacheWriteTok, CurrencyCol>>;
+  ): R extends { readonly sql: unknown }
+    ? <S extends Schema = DynamicSchema>(
+        spans: Frame<S>,
+      ) => Frame<CostAttributionSchema<S, Model, Summarize, By, CacheWriteTok, CurrencyCol>>
+    : <S extends Schema = DynamicSchema>(
+        spans: LocalFrame<S>,
+      ) => LocalFrame<CostAttributionSchema<S, Model, Summarize, By, CacheWriteTok, CurrencyCol>>;
 }
 
 export interface GenAiNamespace {
@@ -1492,6 +1499,11 @@ export const latencyMetrics: {
   >(
     opts: LatencyMetricsOptions<By, BucketAs, Every, Quantiles, Ttft, Model> = {},
   ): FrameFn<S, LatencyMetricsSchema<S, By, BucketAs, Every, Quantiles, Ttft, Model>> => {
+    if (opts.model !== undefined && opts.by !== undefined) {
+      fail("E-TYPE", "genai.latencyMetrics() accepts at most one of `model` or `by`, not both.", {
+        suggestion: "Pass `by: [...]` with all desired grouping columns (including your model column), or omit `by` to group solely by `model`.",
+      });
+    }
     const modelCol = ident(opts.model ?? "model");
     const durationCol = ident(opts.duration ?? "Duration");
     const durationUnit = opts.durationUnit ?? "ns";
@@ -1657,6 +1669,11 @@ export const evalSummary: {
   >(
     opts: EvalSummaryOptions<By, Model> = {},
   ): FrameFn<S, EvalSummarySchema<S, By, Model>> => {
+    if (opts.model !== undefined && opts.by !== undefined) {
+      fail("E-TYPE", "genai.evalSummary() accepts at most one of `model` or `by`, not both.", {
+        suggestion: "Pass `by: [...]` with all desired grouping columns (including your model column), or omit `by` to group solely by `model`.",
+      });
+    }
     const modelCol = ident(opts.model ?? "model");
     const scoreCol = ident(opts.score ?? "score");
     const passThreshold = opts.passThreshold ?? 0.5;

@@ -896,6 +896,185 @@ test("§5.6, L1, L10 [fixture]: dual-mode otel transforms match pipe SQL, preser
   assert.throws(() => (slowSpans as (...a: unknown[]) => unknown)(roled), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
 });
 
+test("§5.6, §5.7, S15, L9, L11 [fixture]: (#669, decision 0223) otel sloSummary/apdex treat NULL StatusCode as non-error (H-36), redMetrics/logSummary route every: 1d through floorExpr on unzoned DateTime64(9) (M-27), and correlateLogs preserves LocalFrame types (H-37)", () => {
+  // 1. H-36: Nullable(String) StatusCode with NULL spans must be treated as non-error (matching redMetrics & errorSpans)
+  db.exec(`DROP TABLE IF EXISTS ${DB}.otel_null_status`);
+  db.exec(`CREATE TABLE ${DB}.otel_null_status (
+    Timestamp DateTime64(9),
+    TraceId String,
+    SpanId String,
+    ServiceName String,
+    SpanKind String,
+    Duration Int64,
+    StatusCode Nullable(String)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.otel_null_status VALUES
+    ('2026-01-10 00:05:00.000000000', 't1', 's1', 'api', 'SPAN_KIND_SERVER',  50000000, NULL),
+    ('2026-01-10 01:10:00.000000000', 't2', 's2', 'api', 'SPAN_KIND_SERVER', 200000000, NULL),
+    ('2026-01-10 02:15:00.000000000', 't3', 's3', 'api', 'SPAN_KIND_SERVER',  40000000, 'STATUS_CODE_OK'),
+    ('2026-01-10 03:20:00.000000000', 't4', 's4', 'api', 'SPAN_KIND_SERVER',  30000000, 'STATUS_CODE_ERROR'),
+    ('2026-01-11 00:01:00.000000000', 't5', 's5', 'api', 'SPAN_KIND_SERVER',  60000000, 'Error')
+  `);
+  db.exec(`DROP TABLE IF EXISTS ${DB}.otel_unzoned_logs`);
+  db.exec(`CREATE TABLE ${DB}.otel_unzoned_logs (
+    Timestamp DateTime64(9),
+    TraceId String,
+    SpanId String,
+    ServiceName String,
+    SeverityNumber Int32
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.otel_unzoned_logs VALUES
+    ('2026-01-10 00:05:00.000000000', 't1', 's1', 'api', 9),
+    ('2026-01-10 12:00:00.000000000', 't1', 's1', 'api', 17),
+    ('2026-01-11 08:00:00.000000000', 't5', 's5', 'api', 13)
+  `);
+
+  const nullTbl = tableRef(DB, "otel_null_status", {
+    Timestamp: t.DateTime64(9),
+    TraceId: t.String,
+    SpanId: t.String,
+    ServiceName: t.String,
+    SpanKind: t.String,
+    Duration: t.Int64,
+    StatusCode: t.Nullable(t.String),
+  });
+  const unzonedLogs = tableRef(DB, "otel_unzoned_logs", {
+    Timestamp: t.DateTime64(9),
+    TraceId: t.String,
+    SpanId: t.String,
+    ServiceName: t.String,
+    SeverityNumber: t.Int32,
+  });
+
+  // 5 spans total: 2 NULL status (50ms, 200ms), 1 OK (40ms), 2 errors (30ms, 60ms) -> 3 non-error, 2 error
+  const sloNoLat = db.run(nullTbl.pipe(sloSummary({ objective: 0.9 })));
+  assert.equal(sloNoLat.length, 1);
+  assert.equal(num(sloNoLat[0]!.total), 5);
+  assert.equal(num(sloNoLat[0]!.good), 3, "NULL StatusCode spans must count as good, matching redMetrics/errorSpans");
+  assert.equal(num(sloNoLat[0]!.bad), 2);
+  closeTo(sloNoLat[0]!.sli, 0.6);
+
+  // With maxLatencyMs: 100 -> s1 (50ms, NULL) + s3 (40ms, OK) = 2 good; s2 (200ms, NULL) + s4/s5 (errors) = 3 bad
+  const sloWithLat = db.run(nullTbl.pipe(sloSummary({ objective: 0.9, maxLatencyMs: 100 })));
+  assert.equal(num(sloWithLat[0]!.good), 2);
+  assert.equal(num(sloWithLat[0]!.bad), 3);
+
+  // Apdex targetMs=100: s1 (50ms, NULL) satisfied, s2 (200ms, NULL) tolerated (<=400ms), s3 (40ms, OK) satisfied, s4/s5 error -> (2 + 0.5*1)/5 = 0.5
+  const apdexRows = db.run(
+    nullTbl.groupBy("ServiceName").agg((r) => ({
+      score: apdex({ duration: r.Duration, status: r.StatusCode, targetMs: 100 }),
+    })),
+  );
+  closeTo(apdexRows[0]!.score, 0.5);
+
+  // Parity with LocalFrame
+  const locNull = toLocal(
+    fromRows(
+      [
+        { Timestamp: "2026-01-10T00:05:00.000000000Z", TraceId: "t1", SpanId: "s1", ServiceName: "api", SpanKind: "SPAN_KIND_SERVER", Duration: 50_000_000n, StatusCode: null },
+        { Timestamp: "2026-01-10T01:10:00.000000000Z", TraceId: "t2", SpanId: "s2", ServiceName: "api", SpanKind: "SPAN_KIND_SERVER", Duration: 200_000_000n, StatusCode: null },
+        { Timestamp: "2026-01-10T02:15:00.000000000Z", TraceId: "t3", SpanId: "s3", ServiceName: "api", SpanKind: "SPAN_KIND_SERVER", Duration: 40_000_000n, StatusCode: "STATUS_CODE_OK" },
+        { Timestamp: "2026-01-10T03:20:00.000000000Z", TraceId: "t4", SpanId: "s4", ServiceName: "api", SpanKind: "SPAN_KIND_SERVER", Duration: 30_000_000n, StatusCode: "STATUS_CODE_ERROR" },
+        { Timestamp: "2026-01-11T00:01:00.000000000Z", TraceId: "t5", SpanId: "s5", ServiceName: "api", SpanKind: "SPAN_KIND_SERVER", Duration: 60_000_000n, StatusCode: "Error" },
+      ],
+      {
+        columns: {
+          Timestamp: t.DateTime64(9),
+          TraceId: t.String,
+          SpanId: t.String,
+          ServiceName: t.String,
+          SpanKind: t.String,
+          Duration: t.Int64,
+          StatusCode: t.Nullable(t.String),
+        },
+      },
+    ),
+  );
+  const locSlo = sloSummary(locNull, { objective: 0.9 }).collect().toObjects();
+  assert.equal(locSlo[0]!.good, 3n);
+  assert.equal(locSlo[0]!.bad, 2n);
+  closeTo(String(locSlo[0]!.sli), 0.6);
+  const locSloLat = sloSummary(locNull, { objective: 0.9, maxLatencyMs: 100 }).collect().toObjects();
+  assert.equal(locSloLat[0]!.good, 2n);
+  assert.equal(locSloLat[0]!.bad, 3n);
+  const locApdex = locNull
+    .groupBy("ServiceName")
+    .agg((r) => ({ score: apdex({ duration: r.Duration, status: r.StatusCode, targetMs: 100 }) }))
+    .collect()
+    .toObjects();
+  closeTo(String(locApdex[0]!.score), 0.5);
+
+  // 2. M-27: redMetrics({ every: "1d" }) and logSummary({ every: "1d" }) work cleanly on unzoned DateTime64(9) via floorExpr()
+  const redDaily = db.run(nullTbl.pipe(redMetrics({ every: "1d" })).sortBy("bucket"));
+  assert.equal(redDaily.length, 2);
+  assert.equal(num(redDaily[0]!.requests), 4);
+  assert.equal(num(redDaily[0]!.errors), 1);
+  assert.equal(num(redDaily[1]!.requests), 1);
+  assert.equal(num(redDaily[1]!.errors), 1);
+
+  const locRedDaily = redMetrics(locNull, { every: "1d" }).sortBy("bucket").collect().toObjects();
+  assert.equal(locRedDaily.length, 2);
+  assert.equal(locRedDaily[0]!.requests, 4n);
+  assert.equal(locRedDaily[0]!.errors, 1n);
+  assert.equal(locRedDaily[1]!.requests, 1n);
+  assert.equal(locRedDaily[1]!.errors, 1n);
+
+  const logDaily = db.run(unzonedLogs.pipe(logSummary({ every: "1d" })).sortBy("bucket"));
+  assert.equal(logDaily.length, 2);
+  assert.equal(num(logDaily[0]!.total_logs), 2);
+  assert.equal(num(logDaily[0]!.error_logs), 1);
+  assert.equal(num(logDaily[1]!.total_logs), 1);
+  assert.equal(num(logDaily[1]!.warn_logs), 1);
+
+  const locUnzonedLogs = toLocal(
+    fromRows(
+      [
+        { Timestamp: "2026-01-10T00:05:00.000000000Z", TraceId: "t1", SpanId: "s1", ServiceName: "api", SeverityNumber: 9 },
+        { Timestamp: "2026-01-10T12:00:00.000000000Z", TraceId: "t1", SpanId: "s1", ServiceName: "api", SeverityNumber: 17 },
+        { Timestamp: "2026-01-11T08:00:00.000000000Z", TraceId: "t5", SpanId: "s5", ServiceName: "api", SeverityNumber: 13 },
+      ],
+      {
+        columns: {
+          Timestamp: t.DateTime64(9),
+          TraceId: t.String,
+          SpanId: t.String,
+          ServiceName: t.String,
+          SeverityNumber: t.Int32,
+        },
+      },
+    ),
+  );
+  const locLogDaily = logSummary(locUnzonedLogs, { every: "1d" }).sortBy("bucket").collect().toObjects();
+  assert.equal(locLogDaily.length, 2);
+  assert.equal(locLogDaily[0]!.total_logs, 2n);
+  assert.equal(locLogDaily[0]!.error_logs, 1n);
+  assert.equal(locLogDaily[1]!.total_logs, 1n);
+  assert.equal(locLogDaily[1]!.warn_logs, 1n);
+
+  // Non-positive every rejected eagerly with E-TYPE
+  assert.throws(() => redMetrics({ every: "0s" }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => logSummary({ every: "0s" }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+  // 3. H-37: correlateLogs accepts LocalFrame pairs cleanly and preserves LocalFrame<CorrelateLogsSchema<...>>
+  const locCorr = correlateLogs(locNull, locUnzonedLogs);
+  type LocCorrFrame = typeof locCorr;
+  type LocCorrSchema = LocCorrFrame extends LocalFrame<infer S> ? S : never;
+  const _checkLocCorrType: LocalFrame<LocCorrSchema> = locCorr;
+  void _checkLocCorrType;
+  const locCorrRows = locCorr.sortBy("SpanId").collect().toObjects();
+  assert.equal(locCorrRows.length, 5);
+  assert.equal(locCorrRows[0]!.log_count, 2n);
+  assert.equal(locCorrRows[0]!.error_log_count, 1n);
+  assert.equal(locCorrRows[4]!.warn_log_count, 1n);
+
+  // @ts-expect-error cannot mix server Frame spans with LocalFrame logs
+  const _badCorrMix1 = (): unknown => correlateLogs(nullTbl, locUnzonedLogs);
+  // @ts-expect-error cannot mix LocalFrame spans with server Frame logs
+  const _badCorrMix2 = (): unknown => correlateLogs(locNull, unzonedLogs);
+  assert.equal(typeof _badCorrMix1, "function");
+  assert.equal(typeof _badCorrMix2, "function");
+});
+
 
 
 
