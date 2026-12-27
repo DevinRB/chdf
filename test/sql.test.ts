@@ -2,7 +2,8 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChdfError, aggFn, ago, asc, build, catalog, count, desc, law, lit, loadPlan, now, param, planHash, rowNumber, subquery, t, tableRef, wireParams, type CompiledQuery as Compiled, type Plan } from "../src/index.ts";
+import { ChdfError, aggFn, ago, asc, build, catalog, count, desc, expr, law, lit, loadPlan, now, nthValue, param, planHash, rowNumber, subquery, t, tableRef, wireParams, type CompiledQuery as Compiled, type Plan } from "../src/index.ts";
+import { formatSql } from "../src/format.ts";
 import { parseSource } from "../src/source.ts";
 import { compile } from "../src/bind.ts";
 import { REWRITE_MOST, slotType, sourceKey, type Col } from "../src/sql.ts";
@@ -1870,3 +1871,99 @@ test("L4, L15 [fixture]: wireSql recursively projects native JSON and opaque col
 });
 
 
+test("S1, S2, S8, L8, L9, L15 [fixture]: (#657) schemaless #closeKeepingOrder, toNullable() on ANY shift/lag/lead/nthValue, schemaless unpivot() EXCEPT hygiene, and FixedString withTotals()", () => {
+  const dyn = tableRef("default", "t");
+  const dynUnique = dyn.expect(law.unique("ts"), { assume: true });
+
+  // H-14: #closeKeepingOrder and #close preserve dynamic schema cleanly without E-INTERNAL or internal alias leaks
+  const qSortLag = dynUnique.sortBy(desc("ts")).select({ ts: expr`ts`, x: expr`lag(v, 1, orderBy: ts)` });
+  const sqlSortLag = qSortLag.sql();
+  assert.match(sqlSortLag.sql, /SELECT \*, _chdf_0\.`ts` AS `_chdf_a0` FROM `default`\.`t` AS _chdf_0 ORDER BY _chdf_0\.`ts` DESC NULLS LAST/);
+  assert.match(sqlSortLag.sql, /ORDER BY _chdf_1\.`_chdf_a0` DESC NULLS LAST$/);
+  assert.deepEqual(mapFaults(sqlSortLag, qSortLag.toIR()), []);
+
+  const qSortLimFilt = dyn.sortBy("ts").limit(5).filter(dyn.col("a").gt(lit(0, t.Int64)));
+  const sqlSortLimFilt = qSortLimFilt.sql();
+  assert.match(sqlSortLimFilt.sql, /^SELECT \* EXCEPT \(`_chdf_a0`\) FROM \(SELECT \*, _chdf_0\.`ts` AS `_chdf_a0` FROM `default`\.`t` AS _chdf_0 ORDER BY _chdf_0\.`ts` ASC NULLS LAST LIMIT 5\) AS _chdf_1 WHERE \(_chdf_1\.`a` > \{_chdf_p0:Int64\}\) ORDER BY _chdf_1\.`_chdf_a0` ASC NULLS LAST$/);
+  assert.deepEqual(mapFaults(sqlSortLimFilt, qSortLimFilt.toIR()), []);
+  // formatSql keeps `* EXCEPT (...)` inline instead of treating EXCEPT as a set-difference clause
+  assert.match(formatSql(sqlSortLimFilt.sql), /^SELECT \* EXCEPT \(`_chdf_a0`\)\nFROM \(/);
+
+  const qLimFilt = dyn.limit(5).filter(dyn.col("a").gt(lit(0, t.Int64)));
+  const sqlLimFilt = qLimFilt.sql();
+  assert.match(sqlLimFilt.sql, /^SELECT \* FROM \(SELECT \* FROM `default`\.`t` AS _chdf_0 LIMIT 5\) AS _chdf_1 WHERE \(_chdf_1\.`a` > \{_chdf_p0:Int64\}\)$/);
+  assert.deepEqual(mapFaults(sqlLimFilt, qLimFilt.toIR()), []);
+
+  const qNested = dyn.sortBy(desc("ts")).limit(5).filter(dyn.col("a").gt(lit(0, t.Int64))).limit(2).filter(dyn.col("v").gt(lit(0, t.Int64)));
+  const sqlNested = qNested.sql();
+  assert.match(sqlNested.sql, /^SELECT \* EXCEPT \(`_chdf_b0`\) FROM \(SELECT \* EXCEPT \(`_chdf_a0`\), _chdf_1\.`_chdf_a0` AS `_chdf_b0`/);
+  assert.deepEqual(mapFaults(sqlNested, qNested.toIR()), []);
+
+  const qQualify = dynUnique.sortBy("ts").qualify(dynUnique.col("v").lag(1, { orderBy: "ts" }).notNull());
+  const sqlQualify = qQualify.sql();
+  assert.match(sqlQualify.sql, /^SELECT \* EXCEPT \(`_chdf_b0`, `_chdf_b1`\)/);
+  assert.deepEqual(mapFaults(sqlQualify, qQualify.toIR()), []);
+
+  // H-15: ANY / unknown-nullability inputs wrap in toNullable() for shift/lag/lead and nthValue, without changing known Nullable columns
+  const qShift = dynUnique.select({
+    ts: dynUnique.col("ts"),
+    s1: dynUnique.col("v").shift(1, { orderBy: "ts" }),
+    l1: dynUnique.col("v").lag(1, { orderBy: "ts" }),
+    ld1: dynUnique.col("v").lead(1, { orderBy: "ts" }),
+    nth2: nthValue(dynUnique.col("v"), 2, { orderBy: "ts" }).over({}),
+  });
+  const sqlShift = qShift.sql();
+  assert.match(sqlShift.sql, /lagInFrame\(toNullable\(_chdf_0\.`v`\), 1, NULL\)/);
+  assert.match(sqlShift.sql, /leadInFrame\(toNullable\(_chdf_0\.`v`\), 1, NULL\)/);
+  assert.match(sqlShift.sql, /nth_value\(toNullable\(_chdf_0\.`v`\), \{_chdf_p0:UInt64\}\)/);
+  assert.deepEqual(mapFaults(sqlShift, qShift.toIR()), []);
+
+  const typedWin = tableRef("default", "tw", { ts: t.Int32, v: t.Int64, nv: t.Nullable(t.Int64) }).expect(law.unique("ts"), { assume: true });
+  const sqlTypedWin = typedWin.select((r) => ({
+    l_nn: r.v.lag(1, { orderBy: "ts" }),
+    l_n: r.nv.lag(1, { orderBy: "ts" }),
+    nth_nn: nthValue(r.v, 2, { orderBy: "ts" }).over({}),
+    nth_n: nthValue(r.nv, 2, { orderBy: "ts" }).over({}),
+  })).sql();
+  assert.match(sqlTypedWin.sql, /lagInFrame\(toNullable\(_chdf_0\.`v`\), 1, NULL\)/);
+  assert.match(sqlTypedWin.sql, /lagInFrame\(_chdf_0\.`nv`, 1, NULL\)/);
+  assert.match(sqlTypedWin.sql, /nth_value\(toNullable\(_chdf_0\.`v`\), \{_chdf_p0:UInt64\}\)/);
+  assert.match(sqlTypedWin.sql, /nth_value\(_chdf_0\.`nv`, \{_chdf_p0:UInt64\}\)/);
+
+  // H-16: schemaless unpivot() drops melted columns via * EXCEPT (...), avoids _chdf_0.* collision leaks, quotes hostile names (L8), and preserves dynamic chaining
+  const sqlUnp = dyn.unpivot({ columns: ["q1", "q2"] }).sql();
+  assert.match(sqlUnp.sql, /^SELECT \* EXCEPT \(`q1`, `q2`, `name`, `value`\), _chdf_u0 AS `name`, _chdf_u1 AS `value` FROM `default`\.`t` AS _chdf_0 ARRAY JOIN /);
+  const sqlUnpCollide = dyn.unpivot({ columns: ["q1", "q2"], nameAs: "q1", valueAs: "value" }).sql();
+  assert.match(sqlUnpCollide.sql, /^SELECT \* EXCEPT \(`q1`, `q2`, `value`\), _chdf_u0 AS `q1`, _chdf_u1 AS `value` FROM `default`\.`t` AS _chdf_0 ARRAY JOIN /);
+  const sqlUnpHostile = dyn.unpivot({ columns: ["a`b", "c d"], nameAs: "n`m", valueAs: "v l" }).sql();
+  assert.match(sqlUnpHostile.sql, /^SELECT \* EXCEPT \(`a\\`b`, `c d`, `n\\`m`, `v l`\), _chdf_u0 AS `n\\`m`, _chdf_u1 AS `v l` FROM /);
+  const sqlUnpChain = dyn.unpivot({ columns: ["q1", "q2"] }).sortBy("id", "name").limit(3).filter(dyn.col("value").gt(lit(5, t.Int64))).sql();
+  assert.match(sqlUnpChain.sql, /^SELECT \* EXCEPT \(`_chdf_a0`, `_chdf_a1`, `_chdf_a2`, `_chdf_a3`, `name`, `value`\), _chdf_1\.`_chdf_a0` AS `name`, _chdf_1\.`_chdf_a1` AS `value` FROM /);
+
+  // M-12: withTotals() supports FixedString, Nullable(FixedString), and LowCardinality(FixedString) group keys while cross-width casts remain E-CAPABILITY
+  const fs = tableRef("default", "fs", {
+    code: t.FixedString(4),
+    ncode: t.Nullable(t.FixedString(4)),
+    lc_code: t.LowCardinality(t.FixedString(4)),
+    wide: t.FixedString(8),
+    s: t.String,
+    v: t.Int64,
+  });
+  const qFsTot = fs.groupBy("code").agg((r) => ({ s: r.v.sum(), n: count() })).sortBy("code").withTotals();
+  const sqlFsTot = qFsTot.sql();
+  assert.match(sqlFsTot.sql, /toNullable\(_chdf_0\.`code`\)/);
+  assert.match(sqlFsTot.sql, /CAST\(NULL AS Nullable\(FixedString\(4\)\)\)/);
+  assert.equal(qFsTot.info().fields.find((c) => c.name === "code")?.typeText, "Nullable(FixedString(4))");
+  assert.deepEqual(mapFaults(sqlFsTot, qFsTot.toIR()), []);
+
+  const qNfsTot = fs.groupBy("ncode").withTotals().agg((r) => ({ s: r.v.sum() }));
+  assert.equal(qNfsTot.info().fields.find((c) => c.name === "ncode")?.typeText, "Nullable(FixedString(4))");
+  assert.match(qNfsTot.sql().sql, /CAST\(NULL AS Nullable\(FixedString\(4\)\)\)/);
+  const qLcTot = fs.groupBy("lc_code").withTotals().agg((r) => ({ s: r.v.sum() }));
+  assert.equal(qLcTot.info().fields.find((c) => c.name === "lc_code")?.typeText, "Nullable(FixedString(4))");
+  assert.match(qLcTot.sql().sql, /toNullable\(_chdf_0\.`lc_code`\)/);
+
+  assert.equal(code(() => fs.select((r) => ({ x: r.s.cast(t.FixedString(4)) })).sql()), "E-CAPABILITY");
+  assert.equal(code(() => fs.select((r) => ({ x: r.wide.cast(t.FixedString(4)) })).sql()), "E-CAPABILITY");
+  assert.equal(code(() => fs.select((r) => ({ x: r.wide.cast(t.Nullable(t.FixedString(4))) })).sql()), "E-CAPABILITY");
+});

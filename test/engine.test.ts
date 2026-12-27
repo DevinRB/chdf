@@ -11267,4 +11267,192 @@ test("L4, L5, L8/wire, L9 [fixture]: native JSON & nested Array/Map/Tuple JSON, 
 });
 
 
+test("L5, L8, L9, L10, S1, S2, S8 [fixture]: (#657) live ClickHouse verification of schemaless #closeKeepingOrder, shift/lag/lead/nthValue toNullable, schemaless unpivot EXCEPT hygiene, and FixedString withTotals()", async () => {
+  const dbName = `chdf_t657_${process.pid}`;
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  try {
+    // 1. Schemaless series table for H-14 (#closeKeepingOrder) and H-15 (shift/lag/lead/nthValue)
+    db.exec(`
+      CREATE TABLE ${dbName}.series (
+        id UInt32,
+        ts Int32,
+        a Int64,
+        v Int64,
+        nv Nullable(Int64)
+      ) ENGINE = MergeTree ORDER BY id
+    `);
+    db.exec(`
+      INSERT INTO ${dbName}.series VALUES
+        (1, 30, 1, 300, 3000),
+        (2, 10, 5, 100, 1000),
+        (3, 20, 0, 200, NULL),
+        (4, 50, 7, 500, 5000),
+        (5, 40, 2, 400, 4000),
+        (6, 60, 9, 600, 6000)
+    `);
 
+    // 2. Wide tables for H-16 (schemaless unpivot — with and without colliding column names)
+    db.exec(`CREATE TABLE ${dbName}.wide (id UInt32, q1 Int32, q2 Int32) ENGINE = MergeTree ORDER BY id`);
+    db.exec(`INSERT INTO ${dbName}.wide VALUES (1, 10, 20), (2, 30, 40)`);
+    db.exec(`CREATE TABLE ${dbName}.wide_collide (id UInt32, name String, value Int32, q1 Int32, q2 Int32) ENGINE = MergeTree ORDER BY id`);
+    db.exec(`INSERT INTO ${dbName}.wide_collide VALUES (1, 'orig_a', 999, 10, 20), (2, 'orig_b', 888, 30, 40)`);
+
+    // 3. FixedString tables for M-12 (withTotals on FixedString, Nullable(FixedString), LowCardinality(FixedString))
+    db.exec(`CREATE TABLE ${dbName}.fs (code FixedString(4), ncode Nullable(FixedString(4)), lc_code LowCardinality(FixedString(4)), v Int64) ENGINE = MergeTree ORDER BY code`);
+    db.exec(`
+      INSERT INTO ${dbName}.fs VALUES
+        (toFixedString('US', 4), toFixedString('US', 4), toFixedString('US', 4), 10),
+        (toFixedString('EU', 4), NULL,                   toFixedString('EU', 4), 20),
+        (toFixedString('US', 4), toFixedString('US', 4), toFixedString('US', 4), 5)
+    `);
+
+    const dynSeries = tableRef(dbName, "series");
+    const dynSeriesUnique = dynSeries.expect(law.unique("ts"), { assume: true });
+    const dynWide = tableRef(dbName, "wide");
+    const dynWideCollide = tableRef(dbName, "wide_collide");
+    const fsRef = tableRef(dbName, "fs", {
+      code: t.FixedString(4),
+      ncode: t.Nullable(t.FixedString(4)),
+      lc_code: t.LowCardinality(t.FixedString(4)),
+      v: t.Int64,
+    });
+
+    // H-14a: sortBy().select({ ts, lag(...) }) preserves outer order on schemaless tableRef
+    assert.deepEqual(
+      db.run(dynSeriesUnique.sortBy(desc("ts")).select({ ts: expr`ts`, x: expr`lag(v, 1, orderBy: ts)` })),
+      [
+        { ts: "60", x: "500" },
+        { ts: "50", x: "400" },
+        { ts: "40", x: "300" },
+        { ts: "30", x: "200" },
+        { ts: "20", x: "100" },
+        { ts: "10", x: null },
+      ],
+    );
+
+    // H-14b: sortBy().limit().filter() preserves order and never leaks _chdf_* internal columns
+    const top4Filtered = db.run(dynSeries.sortBy("ts").limit(4).filter(dynSeries.col("a").gt(lit(0, t.Int64))));
+    assert.deepEqual(
+      top4Filtered.map((r) => Object.keys(r)),
+      [
+        ["id", "ts", "a", "v", "nv"],
+        ["id", "ts", "a", "v", "nv"],
+        ["id", "ts", "a", "v", "nv"],
+      ],
+    );
+    assert.deepEqual(top4Filtered.map((r) => r["ts"]), ["10", "30", "40"]);
+
+    // H-14c: plain limit().filter() and nested sortBy().limit().filter().limit().filter()
+    assert.equal(db.run(dynSeries.limit(3).filter(dynSeries.col("a").gt(lit(0, t.Int64)))).length, 2);
+    const nested = db.run(
+      dynSeries
+        .sortBy(desc("ts"))
+        .limit(5)
+        .filter(dynSeries.col("a").gt(lit(0, t.Int64)))
+        .limit(2)
+        .filter(dynSeries.col("v").gt(lit(400, t.Int64))),
+    );
+    assert.deepEqual(nested.map((r) => Object.keys(r)), [["id", "ts", "a", "v", "nv"], ["id", "ts", "a", "v", "nv"]]);
+    assert.deepEqual(nested.map((r) => r["ts"]), ["60", "50"]);
+
+    // H-14d: sortBy().qualify(lag(...)) preserves order and drops internal window/order aliases
+    const qualified = db.run(dynSeriesUnique.sortBy(desc("ts")).qualify(dynSeriesUnique.col("v").lag(1, { orderBy: "ts" }).notNull()));
+    assert.deepEqual(qualified.map((r) => r["ts"]), ["60", "50", "40", "30", "20"]);
+    assert.deepEqual(Object.keys(qualified[0]!), ["id", "ts", "a", "v", "nv"]);
+
+    // H-15: schemaless shift(), lag(), lead(), lag({ default }), and nthValue() on non-nullable & nullable columns
+    const winRes = db.run(
+      dynSeriesUnique
+        .select({
+          ts: dynSeriesUnique.col("ts"),
+          s1: dynSeriesUnique.col("v").shift(1, { orderBy: "ts" }),
+          l1: dynSeriesUnique.col("v").lag(1, { orderBy: "ts" }),
+          ld1: dynSeriesUnique.col("v").lead(1, { orderBy: "ts" }),
+          l_def: dynSeriesUnique.col("v").lag(1, { orderBy: "ts", default: lit(-1, t.Int64) }),
+          l_nv: dynSeriesUnique.col("nv").lag(1, { orderBy: "ts" }),
+          nth2: nthValue(dynSeriesUnique.col("v"), 2, { orderBy: "ts" }).over({}),
+          nth99: nthValue(dynSeriesUnique.col("v"), 99, { orderBy: "ts" }).over({}),
+        })
+        .sortBy("ts"),
+    );
+    assert.deepEqual(winRes[0], { ts: "10", s1: null, l1: null, ld1: "200", l_def: "-1", l_nv: null, nth2: "200", nth99: null });
+    assert.deepEqual(winRes[1], { ts: "20", s1: "100", l1: "100", ld1: "300", l_def: "100", l_nv: "1000", nth2: "200", nth99: null });
+    assert.deepEqual(winRes[5], { ts: "60", s1: "500", l1: "500", ld1: null, l_def: "500", l_nv: "5000", nth2: "200", nth99: null });
+
+    // H-16: schemaless unpivot() drops melted columns and avoids leaking _chdf_0.* on name collision
+    const uDefault = db.run(dynWide.unpivot({ columns: ["q1", "q2"] }).sortBy("id", "name"));
+    assert.deepEqual(uDefault, [
+      { id: "1", name: "q1", value: "10" },
+      { id: "1", name: "q2", value: "20" },
+      { id: "2", name: "q1", value: "30" },
+      { id: "2", name: "q2", value: "40" },
+    ]);
+    const uCollideMelted = db.run(dynWide.unpivot({ columns: ["q1", "q2"], nameAs: "q1", valueAs: "q2" }).sortBy("id", "q1"));
+    assert.deepEqual(uCollideMelted, [
+      { id: "1", q1: "q1", q2: "10" },
+      { id: "1", q1: "q2", q2: "20" },
+      { id: "2", q1: "q1", q2: "30" },
+      { id: "2", q1: "q2", q2: "40" },
+    ]);
+    const uCollidePreserved = db.run(dynWideCollide.unpivot({ columns: ["q1", "q2"] }).sortBy("id", "name"));
+    assert.deepEqual(uCollidePreserved, [
+      { id: "1", name: "q1", value: "10" },
+      { id: "1", name: "q2", value: "20" },
+      { id: "2", name: "q1", value: "30" },
+      { id: "2", name: "q2", value: "40" },
+    ]);
+    const uChained = db.run(
+      dynWide
+        .unpivot({ columns: ["q1", "q2"] })
+        .sortBy("id", "name")
+        .limit(3)
+        .filter(dynWide.col("value").gt(lit(15, t.Int64))),
+    );
+    assert.deepEqual(uChained, [
+      { id: "1", name: "q2", value: "20" },
+      { id: "2", name: "q1", value: "30" },
+    ]);
+
+    // M-12: withTotals() on FixedString, Nullable(FixedString), and LowCardinality(FixedString) — zero schemaDrift + toLocal() parity
+    const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: [dbName] });
+    try {
+      const liveFs = conn.attach(fsRef);
+      const rawFs = await liveFs.collect();
+      const localFs = toLocal(rawFs);
+
+      const qFsTot = (f: any) => f.groupBy("code").agg((r: any) => ({ s: r.v.sum(), n: count() })).sortBy("code").withTotals();
+      const rFsTot = await qFsTot(liveFs).collect();
+      const lFsTot = qFsTot(localFs).collect();
+      assert.equal(rFsTot.meta.schemaDrift, undefined);
+      assert.deepEqual(rFsTot.col("code").toArray(), ["EU\0\0", "US\0\0", null]);
+      assert.deepEqual(rFsTot.col("s").toArray(), [20n, 15n, 35n]);
+      assert.deepEqual(rFsTot.col("n").toArray(), [1n, 2n, 3n]);
+      assert.deepEqual(lFsTot.col("code").toArray(), rFsTot.col("code").toArray());
+      assert.deepEqual(lFsTot.col("s").toArray(), rFsTot.col("s").toArray());
+      assert.deepEqual(lFsTot.col("n").toArray(), rFsTot.col("n").toArray());
+
+      const rRollup = await liveFs.groupBy("code").withRollup().agg((r) => ({ s: r.v.sum(), n: count() })).sortBy("code").collect();
+      assert.equal(rRollup.meta.schemaDrift, undefined);
+      assert.deepEqual(rFsTot.col("code").toArray(), rRollup.col("code").toArray());
+      assert.deepEqual(rFsTot.col("s").toArray(), rRollup.col("s").toArray());
+
+      const rNfsTot = await liveFs.groupBy("ncode").agg((r) => ({ s: r.v.sum(), n: count() })).sortBy("ncode").withTotals().collect();
+      const lNfsTot = localFs.groupBy("ncode").agg((r) => ({ s: r.v.sum(), n: count() })).sortBy("ncode").withTotals().collect();
+      assert.equal(rNfsTot.meta.schemaDrift, undefined);
+      assert.deepEqual(rNfsTot.col("ncode").toArray(), ["US\0\0", null, null]);
+      assert.deepEqual(rNfsTot.col("s").toArray(), [15n, 20n, 35n]);
+      assert.deepEqual(lNfsTot.col("ncode").toArray(), rNfsTot.col("ncode").toArray());
+      assert.deepEqual(lNfsTot.col("s").toArray(), rNfsTot.col("s").toArray());
+
+      const rLcTot = await liveFs.groupBy("lc_code").agg((r) => ({ s: r.v.sum(), n: count() })).sortBy("lc_code").withTotals().collect();
+      assert.equal(rLcTot.meta.schemaDrift, undefined);
+      assert.deepEqual(rLcTot.col("lc_code").toArray(), ["EU\0\0", "US\0\0", null]);
+      assert.deepEqual(rLcTot.col("s").toArray(), [20n, 15n, 35n]);
+    } finally {
+      await conn.disconnect();
+    }
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});

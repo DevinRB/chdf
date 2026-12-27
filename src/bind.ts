@@ -473,8 +473,9 @@ const SCALAR_KIND = /^(bool|int|float|decimal|string|enum|date|time|uuid|ip)$/;
 /** Returns undefined when a cast from `from` to `to` has a verified ClickHouse lowering (A18), or a refusal reason. */
 function castRefusal(from: RType, to: RType, rawTo: string): string | undefined {
   if (from.kind === "any" || to.kind === "any") return "both source and target types must be known";
-  if (/^(LowCardinality|FixedString|SimpleAggregateFunction)\(/.test(rawTo) || /^FixedString\(/.test(to.text)) return "target wrapper or FixedString width has no checked lowering";
+  if (/^(?:Nullable\()?(LowCardinality|SimpleAggregateFunction)\(/.test(rawTo)) return "target wrapper or FixedString width has no checked lowering";
   if (from.text === to.text) return SCALAR_KIND.test(to.kind) ? undefined : "non-scalar target";
+  if (/^FixedString\(/.test(rawTo) || /^FixedString\(/.test(to.text)) return "target wrapper or FixedString width has no checked lowering";
   if (to.text === "String") return SCALAR_KIND.test(from.kind) ? undefined : "non-scalar source";
   if (from.kind === "string") {
     if (to.kind === "date") return "ClickHouse silently clamps out-of-range calendar strings when casting to Date/Date32";

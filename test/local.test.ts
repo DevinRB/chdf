@@ -8228,3 +8228,70 @@ test("L4, L5, L10, S3, S5, S15 [fixture]: (#654) LocalFrame topK, groupArray, an
   assert.equal(String(preCast.col("ts1").get(0)), "1969-12-31T23:59:59.5Z");
 });
 
+test("S8, L9, L10 [fixture]: (#657) toLocal() withTotals() supports FixedString and Nullable(FixedString) group keys matching withRollup()/withCube()", () => {
+  const fsFrame = toLocal(
+    [
+      { code: "US\0\0", grp: "A", v: 10n },
+      { code: "EU\0\0", grp: "B", v: 20n },
+      { code: "US\0\0", grp: "A", v: 5n },
+    ],
+    { code: t.FixedString(4), grp: t.String, v: t.Int64 },
+  );
+
+  // 1. groupBy(FixedString).agg().sortBy().withTotals()
+  const tot1 = fsFrame
+    .groupBy("code")
+    .agg((r) => ({ s: r.v.sum(), n: count() }))
+    .sortBy("code")
+    .withTotals()
+    .collect();
+  assert.equal(tot1.columns.find((c) => c.name === "code")?.typeText, "Nullable(FixedString(4))");
+  assert.deepEqual(tot1.col("code").toArray(), ["EU\0\0", "US\0\0", null]);
+  assert.deepEqual(tot1.col("s").toArray(), [20n, 15n, 35n]);
+  assert.deepEqual(tot1.col("n").toArray(), [1n, 2n, 3n]);
+
+  // 2. groupBy(FixedString).withTotals().count()
+  const tot2 = fsFrame.groupBy("code").withTotals().count("n").collect();
+  assert.equal(tot2.columns.find((c) => c.name === "code")?.typeText, "Nullable(FixedString(4))");
+  assert.equal(tot2.numRows, 3);
+  assert.equal(tot2.col("code").get(2), null);
+  assert.equal(tot2.col("n").get(2), 3n);
+
+  // 3. Nullable(FixedString(4)) with NULL group key (with and without dropNull)
+  const nfsFrame = toLocal(
+    [
+      { code: "US\0\0", v: 10n },
+      { code: null, v: 25n },
+      { code: "EU\0\0", v: 20n },
+    ],
+    { code: t.Nullable(t.FixedString(4)), v: t.Int64 },
+  );
+  const totNull = nfsFrame
+    .groupBy("code")
+    .agg((r) => ({ s: r.v.sum() }))
+    .sortBy("code")
+    .withTotals()
+    .collect();
+  assert.deepEqual(totNull.col("code").toArray(), ["EU\0\0", "US\0\0", null, null]);
+  assert.deepEqual(totNull.col("s").toArray(), [20n, 10n, 25n, 55n]);
+
+  const totDropNull = nfsFrame
+    .groupBy("code", { dropNull: true })
+    .agg((r) => ({ s: r.v.sum() }))
+    .sortBy("code")
+    .withTotals()
+    .collect();
+  assert.deepEqual(totDropNull.col("code").toArray(), ["EU\0\0", "US\0\0", null]);
+  assert.deepEqual(totDropNull.col("s").toArray(), [20n, 10n, 30n]);
+
+  // 4. Empty FixedString table emits 1 grand-total row with NULL key
+  const emptyTot = fsFrame
+    .filter((r) => r.v.gt(999n))
+    .groupBy("code")
+    .agg((r) => ({ s: r.v.sum(), n: count() }))
+    .withTotals()
+    .collect();
+  assert.deepEqual(emptyTot.col("code").toArray(), [null]);
+  assert.deepEqual(emptyTot.col("s").toArray(), [0n]);
+  assert.deepEqual(emptyTot.col("n").toArray(), [0n]);
+});

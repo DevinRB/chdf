@@ -217,8 +217,13 @@ function tokenizeSql(sql: string): Tok[] {
 }
 
 const JOIN_MOD_RE = /^(?:GLOBAL|LOCAL|ALL|ANY|ASOF|LEFT|RIGHT|INNER|FULL|OUTER|CROSS|SEMI|ANTI|PASTE|ARRAY)$/;
-const SPACE_BEFORE_PAREN_RE = /^(?:IN|NOT|AND|OR|XOR|WHERE|PREWHERE|HAVING|ON|AS|FROM|JOIN|USING|OVER|CASE|WHEN|THEN|ELSE|VALUES|SELECT|DISTINCT|UNION|ALL|ANY|SOME|EXISTS|BETWEEN|IS|LIKE|ILIKE|BY|WITH|SET|QUALIFY)$/;
+const SPACE_BEFORE_PAREN_RE = /^(?:IN|NOT|AND|OR|XOR|WHERE|PREWHERE|HAVING|ON|AS|FROM|JOIN|USING|OVER|CASE|WHEN|THEN|ELSE|VALUES|SELECT|DISTINCT|UNION|ALL|ANY|SOME|EXISTS|BETWEEN|IS|LIKE|ILIKE|BY|WITH|SET|QUALIFY|EXCEPT)$/;
 const SELECT_STOP_RE = /^(?:FROM|PREWHERE|WHERE|HAVING|LIMIT|OFFSET|SETTINGS|UNION|EXCEPT|INTERSECT|FORMAT|INTO|QUALIFY)$/;
+
+/** True if `EXCEPT` at `k` is ClickHouse's `* EXCEPT (...)` column modifier rather than a set-difference operator. */
+function isStarExcept(tokens: readonly Tok[], k: number): boolean {
+  return tokens[k]?.kind === "word" && tokens[k]!.upper === "EXCEPT" && tokens[k + 1]?.kind === "lparen" && !isSubqueryOpen(tokens, k + 1);
+}
 
 /** If `tokens[i]` begins a `[MOD ...] JOIN` sequence, return the index of `JOIN`, else -1. */
 function joinEndIndex(tokens: readonly Tok[], i: number): number {
@@ -231,7 +236,7 @@ function isClauseStop(tokens: readonly Tok[], k: number): boolean {
   const t = tokens[k];
   if (!t || t.kind === "rparen" || t.text === ";") return true;
   if (t.kind !== "word") return false;
-  if (SELECT_STOP_RE.test(t.upper)) return true;
+  if (SELECT_STOP_RE.test(t.upper)) return !(t.upper === "EXCEPT" && isStarExcept(tokens, k));
   if ((t.upper === "GROUP" || t.upper === "ORDER") && tokens[k + 1]?.upper === "BY") return true;
   return joinEndIndex(tokens, k) >= 0;
 }
@@ -519,7 +524,7 @@ export function formatSqlWithMap<M extends { readonly start: number; readonly en
           continue;
         }
 
-        if (u === "UNION" || u === "INTERSECT" || u === "EXCEPT") {
+        if (u === "UNION" || u === "INTERSECT" || (u === "EXCEPT" && !isStarExcept(tokens, i))) {
           scope.clause = "OTHER";
           scope.inBetween = false;
           emitTok(i, "newline", scope.indent);

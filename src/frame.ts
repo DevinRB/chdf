@@ -2448,11 +2448,13 @@ export class Fr {
           unified = merged;
         }
       }
-      const outCols: Col[] = [
-        ...preserved,
-        { name: nameAs, rt: t.String.rt },
-        { name: valueAs, rt: unified ?? ANY },
-      ];
+      const outCols: Col[] = this.cols.length === 0
+        ? []
+        : [
+            ...preserved,
+            { name: nameAs, rt: t.String.rt },
+            { name: valueAs, rt: unified ?? ANY },
+          ];
       return this.#make(
         { kind: "unpivot", source: this.node, columns: Object.freeze(colNames), nameAs, valueAs },
         outCols,
