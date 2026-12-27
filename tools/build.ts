@@ -684,7 +684,8 @@ export type LocalConnection<C extends CatalogTypes = DynamicCatalog> = {
   ): Promise<LocalConnection<C>>;
   exec(statement: string, params?: Readonly<Record<string, unknown>>): Promise<void>;
   file<S extends Schema = DynamicSchema>(path: string, options?: FileSourceOptions<undefined>): Promise<Frame<S>>;
-  file<Spec extends SchemaSpec>(path: string, options: FileSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  file<Spec extends SchemaSpec>(path: string, options: FileSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  file<Spec extends SchemaSpec>(path: string, options: FileSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
   s3<S extends Schema = DynamicSchema>(options: S3SourceOptions<undefined>): Promise<Frame<S>>;
   s3<Spec extends SchemaSpec>(options: S3SourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
   s3<Spec extends SchemaSpec>(options: S3SourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
@@ -695,7 +696,8 @@ export type LocalConnection<C extends CatalogTypes = DynamicCatalog> = {
   r2<Spec extends SchemaSpec>(options: R2SourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
   r2<Spec extends SchemaSpec>(options: R2SourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
   url<S extends Schema = DynamicSchema>(targetUrl: string, options?: UrlSourceOptions<undefined>): Promise<Frame<S>>;
-  url<Spec extends SchemaSpec>(targetUrl: string, options: UrlSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  url<Spec extends SchemaSpec>(targetUrl: string, options: UrlSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  url<Spec extends SchemaSpec>(targetUrl: string, options: UrlSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
   sqlite<S extends Schema = DynamicSchema>(path: string, table: string, options?: SqliteSourceOptions<undefined>): Promise<Frame<S>>;
   sqlite<Spec extends SchemaSpec>(path: string, table: string, options: SqliteSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
   postgres<S extends Schema = DynamicSchema>(options: PostgresSourceOptions<undefined>): Promise<Frame<S>>;
@@ -812,6 +814,7 @@ export interface FileSourceOptions<Spec extends SchemaSpec | undefined = undefin
   readonly format?: ObjectFormat;
   readonly structure?: string;
   readonly compression?: string;
+  readonly includeVirtualColumns?: boolean;
 }
 
 export interface UrlSourceOptions<Spec extends SchemaSpec | undefined = undefined> extends FileSourceOptions<Spec> {
@@ -827,7 +830,6 @@ export interface S3SourceOptions<Spec extends SchemaSpec | undefined = undefined
   readonly nosign?: boolean;
   readonly hivePartitioning?: boolean;
   readonly extraHeaders?: Readonly<Record<string, string>>;
-  readonly includeVirtualColumns?: boolean;
 }
 
 export interface R2SourceOptions<Spec extends SchemaSpec | undefined = undefined> extends Omit<S3SourceOptions<Spec>, "url"> {
@@ -916,15 +918,21 @@ export declare function openSource<S extends Schema = DynamicSchema>(conn: AnyCo
 export declare function openSource<Spec extends SchemaSpec>(conn: AnyConnection, source: SourceDescriptor, options: OpenSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
 export declare function openSource<Spec extends SchemaSpec>(conn: AnyConnection, source: SourceDescriptor, options: OpenSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
 
-export declare function file<S extends Schema = DynamicSchema>(path: string, options?: FileSourceOptions<undefined>): Frame<S>;
-export declare function file<Spec extends SchemaSpec>(path: string, options: FileSourceOptions<Spec> & { readonly columns: Spec }): Frame<SchemaOfSpec<Spec>>;
+export declare function file<S extends Schema = DynamicSchema>(path: string, options?: FileSourceOptions<undefined> & { readonly includeVirtualColumns?: false }): Frame<S>;
+export declare function file<Spec extends SchemaSpec>(path: string, options: FileSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Frame<SchemaOfSpec<Spec>>;
+export declare function file<Spec extends SchemaSpec>(path: string, options: FileSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>;
+export declare function file(path: string, options: FileSourceOptions<undefined> & { readonly includeVirtualColumns: true }): Frame<SchemaOfSpec<S3VirtualColumnsSpec>>;
 export declare function file<S extends Schema = DynamicSchema>(conn: AnyConnection, path: string, options?: FileSourceOptions<undefined>): Promise<Frame<S>>;
-export declare function file<Spec extends SchemaSpec>(conn: AnyConnection, path: string, options: FileSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+export declare function file<Spec extends SchemaSpec>(conn: AnyConnection, path: string, options: FileSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
+export declare function file<Spec extends SchemaSpec>(conn: AnyConnection, path: string, options: FileSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
 
-export declare function url<S extends Schema = DynamicSchema>(targetUrl: string, options?: UrlSourceOptions<undefined>): Frame<S>;
-export declare function url<Spec extends SchemaSpec>(targetUrl: string, options: UrlSourceOptions<Spec> & { readonly columns: Spec }): Frame<SchemaOfSpec<Spec>>;
+export declare function url<S extends Schema = DynamicSchema>(targetUrl: string, options?: UrlSourceOptions<undefined> & { readonly includeVirtualColumns?: false }): Frame<S>;
+export declare function url<Spec extends SchemaSpec>(targetUrl: string, options: UrlSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Frame<SchemaOfSpec<Spec>>;
+export declare function url<Spec extends SchemaSpec>(targetUrl: string, options: UrlSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>;
+export declare function url(targetUrl: string, options: UrlSourceOptions<undefined> & { readonly includeVirtualColumns: true }): Frame<SchemaOfSpec<S3VirtualColumnsSpec>>;
 export declare function url<S extends Schema = DynamicSchema>(conn: AnyConnection, targetUrl: string, options?: UrlSourceOptions<undefined>): Promise<Frame<S>>;
-export declare function url<Spec extends SchemaSpec>(conn: AnyConnection, targetUrl: string, options: UrlSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+export declare function url<Spec extends SchemaSpec>(conn: AnyConnection, targetUrl: string, options: UrlSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
+export declare function url<Spec extends SchemaSpec>(conn: AnyConnection, targetUrl: string, options: UrlSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
 
 export declare function s3<S extends Schema = DynamicSchema>(options: S3SourceOptions<undefined> & { readonly includeVirtualColumns?: false }): Frame<S>;
 export declare function s3<Spec extends SchemaSpec>(options: S3SourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Frame<SchemaOfSpec<Spec>>;

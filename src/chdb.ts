@@ -223,7 +223,8 @@ export type LocalConnection<C extends CatalogTypes = DynamicCatalog> = {
   exec(statement: string, params?: Readonly<Record<string, unknown>>): Promise<void>;
   /** Open a local file (Parquet, CSV, TSV, JSON/NDJSON, Arrow, ORC, Avro, Native) as an attached `Frame` via `@chdf/chdf/sources`. */
   file<S extends Schema = DynamicSchema>(path: string, options?: FileSourceOptions<undefined>): Promise<Frame<S>>;
-  file<Spec extends SchemaSpec>(path: string, options: FileSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  file<Spec extends SchemaSpec>(path: string, options: FileSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  file<Spec extends SchemaSpec>(path: string, options: FileSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
   /** Open an S3 or S3-compatible object path as an attached `Frame` via `@chdf/chdf/sources`. */
   s3<S extends Schema = DynamicSchema>(options: S3SourceOptions<undefined>): Promise<Frame<S>>;
   s3<Spec extends SchemaSpec>(options: S3SourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
@@ -237,7 +238,8 @@ export type LocalConnection<C extends CatalogTypes = DynamicCatalog> = {
   r2<Spec extends SchemaSpec>(options: R2SourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
   /** Open an HTTP/HTTPS file URL as an attached `Frame` via `@chdf/chdf/sources`. */
   url<S extends Schema = DynamicSchema>(targetUrl: string, options?: UrlSourceOptions<undefined>): Promise<Frame<S>>;
-  url<Spec extends SchemaSpec>(targetUrl: string, options: UrlSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  url<Spec extends SchemaSpec>(targetUrl: string, options: UrlSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  url<Spec extends SchemaSpec>(targetUrl: string, options: UrlSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
   /** Open a local SQLite table as an attached `Frame` via `@chdf/chdf/sources`. */
   sqlite<S extends Schema = DynamicSchema>(path: string, table: string, options?: SqliteSourceOptions<undefined>): Promise<Frame<S>>;
   sqlite<Spec extends SchemaSpec>(path: string, table: string, options: SqliteSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
