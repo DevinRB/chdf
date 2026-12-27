@@ -639,9 +639,12 @@ const canon = (value: unknown): unknown => (Array.isArray(value) ? value.map(can
 const said = (claim: Claim): string => JSON.stringify(canon(claim.say(claim.names)));
 
 /** A union: a role is kept where every input has it, and the same; what tells rows apart never, and a fold in one input is a fold in all (spec §8.1). */
-function united(m: Model, others: readonly Model[]): Outcome {
+function united(m: Model, others: readonly Model[], totals = false): Outcome {
   const inputs = [m, ...others];
-  const agreed = (claim: Claim): boolean => !TELL_APART.includes(claim.role) && inputs.every((input) => input.claims.some((other) => sameClaim(other, claim) && said(other) === said(claim)));
+  const agreed = (claim: Claim): boolean =>
+    !TELL_APART.includes(claim.role) &&
+    !(totals && claim.role === "measures" && (measureIn(claim)?.kind === "additive" || measureIn(claim)?.kind === "snapshot")) &&
+    inputs.every((input) => input.claims.some((other) => sameClaim(other, claim) && said(other) === said(claim)));
   const kept: Claim[] = [];
   const lost: Claim[] = [];
   for (const claim of inputs.flatMap((input) => input.claims)) {
@@ -871,7 +874,7 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
       if (!("model" in detailSel)) return detailSel;
       const grandSel = projected(grand.model, grandExprs, true);
       if (!("model" in grandSel)) return grandSel;
-      const un = united(detailSel.model, [grandSel.model]);
+      const un = united(detailSel.model, [grandSel.model], true);
       if (!("model" in un)) return un;
       const sorted = same(un.model);
       if (!("model" in sorted)) return sorted;
