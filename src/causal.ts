@@ -1278,7 +1278,7 @@ export function checkCausalPlan(
             colTaint.set(col, mergeTaint(colTaint.get(col), taint)!);
           }
         }
-        return { facts, proof, cols: outCols, boundedCols, wholeSample: inputs.every((s) => s.wholeSample), colTaint, sortTaint: NO_SORT_TAINT };
+        return { facts, proof, cols: outCols, boundedCols, wholeSample: inputs.some((s) => s.wholeSample), colTaint, sortTaint: NO_SORT_TAINT };
       }
       case "sort": {
         const src = analyze(node.source, [...path, "source"]);

@@ -4144,6 +4144,9 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
           for (const message of argByNonUnique(node, prev.proof, prev.facts)) {
             advice.push(Object.freeze({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }));
           }
+          for (const message of derivedRoleAdvisories(node, prev.facts)) {
+            advice.push(Object.freeze({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") }));
+          }
         }
         return;
       }
@@ -4183,6 +4186,9 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
           for (const k of node.keys) inspectExpr(k.expr, prev.localCols, prev.facts);
           for (const message of argByNonUnique(node, prev.proof, prev.facts)) {
             advice.push(Object.freeze({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }));
+          }
+          for (const message of derivedRoleAdvisories(node, prev.facts)) {
+            advice.push(Object.freeze({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") }));
           }
         }
         return;

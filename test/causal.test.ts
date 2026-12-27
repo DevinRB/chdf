@@ -1475,4 +1475,51 @@ test("L11, L12, L12/time, S15, S20 [fixture]: checkCausal() blocks non-bare orde
   assert.equal(bothBoundedWithExplicitOpts.checkCausal({ asOf: "ts", recordedAsOf: "decision_rec" }).ok, true);
 });
 
+test("§8.2, L11, L12 [fixture]: (#661) withTotals() and union() preserve wholeSample tracking in checkCausal() (H-22)", async () => {
+  const { createModel } = await import("../src/model.ts");
+  const trades = tableRef("m", "t661_causal", {
+    sym: t.String,
+    ts: t.DateTime("UTC"),
+    seq: t.UInt64,
+    qty: t.Float64,
+  }).withRoles({
+    entityKeys: ["sym"],
+    eventTime: "ts",
+    tieBreakSeq: "seq",
+    knownAt: { column: "ts" },
+    measures: [["qty", { kind: "additive" }]],
+  });
 
+  // 1. withTotals() grouped by eventTime combines a time-grouped detail branch (wholeSample=false)
+  // with an ungrouped grand-total branch (wholeSample=true). The output is a whole-sample summary:
+  // valid on its own (matching withRollup/withCube), but joining or embedding it into a row-level frame leaks future rows!
+  const totalsByTs = trades.groupBy("sym", "ts").withTotals().agg((r) => ({ total_qty: r.qty.sum() }));
+  assert.equal(totalsByTs.checkCausal().ok, true, "withTotals() summary is causally valid on its own");
+
+  const leakedJoin = trades.join(totalsByTs, { on: "sym", suffix: "_tot" });
+  const leakedRes = leakedJoin.checkCausal();
+  assert.equal(leakedRes.ok, false, "joining withTotals() onto a row-level frame must fail checkCausal()");
+  assert.ok(leakedRes.violations.some((v) => /whole-sample/.test(v.reason)), JSON.stringify(leakedRes.violations));
+
+  const reverseJoin = totalsByTs.join(trades, { on: "sym", suffix: "_r" });
+  assert.equal(reverseJoin.checkCausal().ok, false, "joining a row-level frame onto withTotals() must fail checkCausal()");
+
+  const leakedIn = trades.filter((r) => r.sym.isIn(totalsByTs.filter((w) => w.total_qty.gt(100)).select("sym")));
+  const inRes = leakedIn.checkCausal();
+  assert.equal(inRes.ok, false, "isIn(withTotals()) inside a row-level frame must fail checkCausal()");
+  assert.ok(inRes.violations.some((v) => /whole-sample/.test(v.reason)), JSON.stringify(inRes.violations));
+
+  // 2. summarize({ every, totals: true }) also mixes a bucketed branch (wholeSample=false) with an ungrouped grand-total branch.
+  const model = createModel(
+    { m: { t661_causal: trades } },
+    { m: { t661_causal: { measures: { total_qty: (r) => r.qty.sum() } } } },
+  );
+  const sumTotals = model.db.m.t661_causal.summarize({ by: ["sym"], every: "1h", measures: ["total_qty"], totals: true });
+  assert.equal(sumTotals.checkCausal().ok, true);
+  assert.equal(trades.join(sumTotals, { on: "sym", suffix: "_s" }).checkCausal().ok, false);
+
+  // 3. union() of two row-level frames stays row-level (wholeSample=false): downstream over() is still caught as non-causal.
+  const rowUnion = trades.union(trades);
+  assert.equal(rowUnion.checkCausal().ok, true);
+  assert.equal(rowUnion.assign((r) => ({ tot: r.qty.sum().over({ by: "sym" }) })).checkCausal().ok, false);
+});

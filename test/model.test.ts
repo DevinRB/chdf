@@ -5086,3 +5086,126 @@ test("L12, S13 [fixture]: rollup() excludes ratio numerator/denominator from A-R
     "genuine self-join under summarize({ every, totals: true }) must still emit A-CTE-RESCAN",
   );
 });
+
+test("§4.3, §8.1, L12 [fixture]: (#661) inferDerivedRole recognizes divOrNull/divOrZero ratios (L-05) and summarize({ totals: true }) drops additive roles & enforces pinned companions (H-22)", () => {
+  const sales = tableRef("m661", "sales", {
+    region: t.String,
+    ccy: t.String,
+    revenue: t.Float64,
+    profit: t.Float64,
+    dec_rev: t.Decimal(18, 2),
+    dec_profit: t.Decimal(18, 2),
+  }).withRoles({
+    measures: [
+      ["revenue", { kind: "additive" }],
+      ["profit", { kind: "additive" }],
+    ],
+  });
+
+  const model = createModel(
+    { m661: { sales } },
+    {
+      m661: {
+        sales: {
+          measures: {
+            rev: { expr: sales.c.revenue.sum(), role: { kind: "additive" } },
+            gp: { expr: sales.c.profit.sum(), role: { kind: "additive" } },
+            dec_rev_sum: { expr: sales.c.dec_rev.sum(), role: { kind: "additive" } },
+            dec_gp_sum: { expr: sales.c.dec_profit.sum(), role: { kind: "additive" } },
+            ccy_rev: { expr: sales.c.revenue.sum(), role: { kind: "additive", currencyColumn: "ccy" } },
+            margin_null: { kind: "derived", expr: (m) => m.gp.divOrNull(m.rev) },
+            margin_zero: { kind: "derived", expr: (m) => m.gp.divOrZero(m.rev) },
+            margin_null_pct: { kind: "derived", expr: (m) => m.gp.divOrNull(m.rev).mul(100) },
+            margin_zero_pct: { kind: "derived", expr: (m) => m.gp.divOrZero(m.rev).mul(100) },
+            margin_scaled_num: { kind: "derived", expr: (m) => m.gp.mul(100).divOrZero(m.rev) },
+            margin_formula_null: { kind: "derived", expr: expr`divOrNull(gp, rev)` },
+            margin_formula_zero_pct: { kind: "derived", expr: expr`divOrZero(gp, rev) * 100` },
+            dec_margin_null: { kind: "derived", expr: (m) => m.dec_gp_sum.divOrNull(m.dec_rev_sum) },
+            dec_margin_zero: { kind: "derived", expr: (m) => m.dec_gp_sum.divOrZero(m.dec_rev_sum) },
+            margin_fill_one: { kind: "derived", expr: (m) => m.gp.divOrNull(m.rev).fillNull(1) },
+            margin_plus_one: { kind: "derived", expr: (m) => m.gp.divOrZero(m.rev).add(1) },
+          },
+        },
+      },
+    },
+  );
+
+  // 1. L-05: divOrNull() and divOrZero() derived measures infer `ratio` roles when numerator & denominator are present.
+  const salesSem = model.db.m661!.sales!;
+  const summarized = salesSem.summarize({
+    by: ["region"],
+    measures: [
+      "rev",
+      "gp",
+      "dec_rev_sum",
+      "dec_gp_sum",
+      "margin_null",
+      "margin_zero",
+      "margin_null_pct",
+      "margin_zero_pct",
+      "margin_scaled_num",
+      "margin_formula_null",
+      "margin_formula_zero_pct",
+      "dec_margin_null",
+      "dec_margin_zero",
+      "margin_fill_one",
+      "margin_plus_one",
+    ],
+  });
+  const roleMap = new Map(summarized.roles().roles.measures ?? []);
+  assert.deepEqual(roleMap.get("margin_null"), { kind: "ratio", numerator: "gp", denominator: "rev" });
+  assert.deepEqual(roleMap.get("margin_zero"), { kind: "ratio", numerator: "gp", denominator: "rev" });
+  assert.deepEqual(roleMap.get("margin_null_pct"), { kind: "ratio", numerator: "gp", denominator: "rev", scale: 100 });
+  assert.deepEqual(roleMap.get("margin_zero_pct"), { kind: "ratio", numerator: "gp", denominator: "rev", scale: 100 });
+  assert.deepEqual(roleMap.get("margin_scaled_num"), { kind: "ratio", numerator: "gp", denominator: "rev", scale: 100 });
+  assert.deepEqual(roleMap.get("margin_formula_null"), { kind: "ratio", numerator: "gp", denominator: "rev" });
+  assert.deepEqual(roleMap.get("margin_formula_zero_pct"), { kind: "ratio", numerator: "gp", denominator: "rev", scale: 100 });
+  assert.deepEqual(roleMap.get("dec_margin_null"), { kind: "ratio", numerator: "dec_gp_sum", denominator: "dec_rev_sum" });
+  assert.deepEqual(roleMap.get("dec_margin_zero"), { kind: "ratio", numerator: "dec_gp_sum", denominator: "dec_rev_sum" });
+  // Non-zero fallback or offset expressions stay nonAdditive.
+  assert.deepEqual(roleMap.get("margin_fill_one"), { kind: "nonAdditive", reason: "derived measure" });
+  assert.deepEqual(roleMap.get("margin_plus_one"), { kind: "nonAdditive", reason: "derived measure" });
+
+  // Downstream rollup() recomputes divOrNull/divOrZero ratios cleanly instead of throwing E-ROLE!
+  assert.doesNotThrow(() =>
+    summarized.pipe(rollup({ columns: ["rev", "gp", "margin_null", "margin_zero", "margin_zero_pct"] })).sql(),
+  );
+
+  // Without numerator/denominator in output columns, divOrNull/divOrZero safely degrades to nonAdditive.
+  const withoutComponents = salesSem.summarize({ by: ["region"], measures: ["margin_null", "margin_zero"] });
+  const degradedMap = new Map(withoutComponents.roles().roles.measures ?? []);
+  assert.deepEqual(degradedMap.get("margin_null"), { kind: "nonAdditive", reason: "derived measure" });
+  assert.deepEqual(degradedMap.get("margin_zero"), { kind: "nonAdditive", reason: "derived measure" });
+  assert.equal(codeOf(() => withoutComponents.pipe(rollup({ columns: ["margin_zero"] }))), "E-ROLE");
+
+  // 2. H-22: summarize({ totals: true }) drops additive roles (with RoleDrop) so downstream rollup() cannot double-count.
+  const withTot = salesSem.summarize({ by: ["region"], measures: ["rev", "gp"], totals: true });
+  assert.equal(withTot.roles().roles.measures, undefined, "summarize({ totals: true }) must drop additive measure roles");
+  assert.ok(withTot.roles().dropped.some((d) => d.role === "measures" && d.column === "rev"));
+  assert.ok(withTot.roles().dropped.some((d) => d.role === "measures" && d.column === "gp"));
+  assert.equal(codeOf(() => withTot.pipe(rollup())), "E-ROLE", "rollup() over summarize({ totals: true }) must refuse to double-count");
+  // Serialized IR round-trip matches builder roles identically (L11/L15).
+  const snap = snapshotOf({
+    serverVersion: "26.8.0",
+    pulledAt: "2026-12-27T00:00:00Z",
+    tables: [{ database: "m661", name: "sales", engine: "Memory", comment: "" }],
+    columns: [
+      { database: "m661", table: "sales", name: "region", type: "String", comment: "", position: "1" },
+      { database: "m661", table: "sales", name: "ccy", type: "String", comment: "", position: "2" },
+      { database: "m661", table: "sales", name: "revenue", type: "Float64", comment: "", position: "3" },
+      { database: "m661", table: "sales", name: "profit", type: "Float64", comment: "", position: "4" },
+      { database: "m661", table: "sales", name: "dec_rev", type: "Decimal(18, 2)", comment: "", position: "5" },
+      { database: "m661", table: "sales", name: "dec_profit", type: "Decimal(18, 2)", comment: "", position: "6" },
+    ],
+  });
+  const reloaded = (catalog(snap) as any).frame(loadPlan(canonicalize(withTot.toIR()), { mode: "safe" }));
+  assert.deepEqual(reloaded.roles(), withTot.roles());
+
+  // 3. H-22: companion-guarded model measure under totals: true requires upstream pinning (not merely grouping by companion).
+  assert.equal(
+    codeOf(() => salesSem.summarize({ by: ["region", "ccy"], measures: ["ccy_rev"], totals: true })),
+    "E-ROLE",
+  );
+  const pinnedTot = salesSem.summarize({ where: { ccy: "USD" }, by: ["region"], measures: ["ccy_rev"], totals: true });
+  assert.equal(pinnedTot.roles().roles.measures, undefined);
+});

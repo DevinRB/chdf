@@ -11,7 +11,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import verbs from "../spec/data/verbs.json" with { type: "json" };
 import type { CatalogSnapshot, FrameRoles, RoleOverlayInput, Roles, TableRoles } from "../spec/contracts.ts";
-import { ChdfError, canonicalize, catalog, count, desc, expr, loadPlan, param, planHash, rolesOf, t, tableRef, toSource, windowFunnel } from "../src/index.ts";
+import { ChdfError, canonicalize, catalog, count, desc, expr, lit, loadPlan, param, planHash, rolesOf, t, tableRef, toSource, where, windowFunnel } from "../src/index.ts";
+import { fromRows } from "../src/io.ts";
+import { toLocal } from "../src/local.ts";
 import { parseOverlay } from "../src/pull.ts";
 import type { Fr } from "../src/frame.ts";
 import { hashOf } from "../src/plan.ts";
@@ -1874,6 +1876,222 @@ test("L12, L12/time [fixture]: dedup/limitBy mark unbounded knownAt/recordedAt c
     .dedup("sym", { orderBy: desc("ts"), tieBreak: desc("seq") });
   assert.deepEqual(safeWiden.roles().roles.knownAt, { column: "ka" });
   assert.deepEqual(safeWiden.roles().roles.recordedAt, { column: "rec" });
+});
+
+test("L11, L12 [fixture]: (#661) qualify/filter/sortBy window expressions enforce E-ROLE and A-ROLE-DERIVED (H-21), withTotals drops additive roles with RoleDrop (H-22), and project(select/assign) remaps or clears additive companion columns (M-15)", () => {
+  const guarded = tableRef("m", "ledger661", {
+    acct: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    ccy: t.String,
+    uom: t.String,
+    basis: t.String,
+    bal: t.Float64,
+    spread: t.Float64,
+    px: t.Float64,
+    fee: t.Float64,
+    qty: t.Float64,
+    amt: t.Float64,
+  }).withRoles({
+    entityKeys: ["acct"],
+    eventTime: "ts",
+    knownAt: { column: "ts" },
+    measures: [
+      ["bal", { kind: "snapshot", entityKey: ["acct"], currencyColumn: "ccy" }],
+      ["spread", { kind: "nonAdditive", reason: "credit spread" }],
+      ["px", { kind: "ratio", numerator: "fee", denominator: "qty" }],
+      ["amt", { kind: "additive", currencyColumn: "ccy", unitColumn: "uom", qualifiedBy: ["basis"], unitMultiplier: 1 }],
+      ["fee", { kind: "additive", currencyColumn: "ccy", unitColumn: "uom", qualifiedBy: ["basis"], unitMultiplier: 1 }],
+      ["qty", { kind: "additive" }],
+    ],
+  });
+
+  // ---- H-21: qualify(), filter(), and sortBy() window expressions enforce E-ROLE ----
+  for (const [label, run] of [
+    ["qualify nonAdditive sum", () => guarded.qualify((r) => r.spread.sum().over({ by: "acct" }).gt(0))],
+    ["filter nonAdditive mean", () => guarded.filter((r) => r.spread.mean().over({ by: "acct" }).gt(0))],
+    ["sortBy nonAdditive sum", () => guarded.sortBy((r) => r.spread.sum().over({ by: "acct" }))],
+    ["sortBy nonAdditive cum mean", () => guarded.sortBy((r) => r.spread.mean().cum({ by: "acct", orderBy: "ts" }))],
+    ["qualify formula nonAdditive sum", () => guarded.qualify(where`sum(spread).over(acct) > 0`)],
+    ["qualify snapshot sum without eventTime", () => guarded.qualify((r) => r.bal.sum().over({ by: ["acct", "ccy"] }).gt(0))],
+    ["filter snapshot sum unpartitioned", () => guarded.filter((r) => r.bal.sum().over().gt(0))],
+    ["sortBy snapshot sum without eventTime", () => guarded.sortBy((r) => r.bal.sum().over({ by: ["acct", "ccy"] }))],
+    ["sortBy snapshot roll sum", () => guarded.sortBy((r) => r.bal.sum().roll({ rows: 3, by: ["acct", "ccy"], orderBy: "ts" }))],
+    ["qualify ratio mean", () => guarded.qualify((r) => r.px.mean().over({ by: "acct" }).gt(0))],
+    ["sortBy ratio sum", () => guarded.sortBy((r) => r.px.sum().over({ by: "acct" }))],
+    ["qualify ungrouped currencyColumn", () => guarded.qualify((r) => r.amt.sum().over({ by: "acct" }).gt(0))],
+    ["filter ungrouped currencyColumn", () => guarded.filter((r) => r.amt.sum().over({ by: "acct" }).gt(0))],
+    ["sortBy ungrouped currencyColumn", () => guarded.sortBy((r) => r.amt.sum().over({ by: "acct" }))],
+    ["sortBy cum ungrouped currencyColumn", () => guarded.sortBy((r) => r.amt.sum().cum({ by: "acct", orderBy: "ts" }))],
+    // S18: a plain predicate in the SAME qualify()/filter() does NOT pin companions for the window evaluated before it.
+    [
+      "qualify same-filter pin does not rescue window",
+      () => guarded.qualify((r) => [r.ccy.eq("USD"), r.uom.eq("sh"), r.basis.eq("GAAP"), r.amt.sum().over({ by: "acct" }).gt(0)]),
+    ],
+  ] as const) {
+    assert.equal(refusal(run)?.code, "E-ROLE", label);
+  }
+
+  // Valid windowed qualify()/filter()/sortBy() succeed when roles & companions are satisfied:
+  assert.doesNotThrow(() => guarded.qualify((r) => r.bal.sum().over({ by: ["ts", "ccy"] }).gt(0)));
+  assert.doesNotThrow(() => guarded.sortBy((r) => r.bal.sum().over({ by: ["ts", "ccy"] })));
+  assert.doesNotThrow(() => guarded.qualify((r) => r.px.wavg(r.qty).over({ by: "acct" }).gt(0)));
+  assert.doesNotThrow(() =>
+    guarded
+      .filter((r) => [r.ccy.eq("USD"), r.uom.eq("sh"), r.basis.eq("GAAP")])
+      .qualify((r) => r.amt.sum().over({ by: "acct" }).gt(0)),
+  );
+  assert.doesNotThrow(() => guarded.qualify((r) => r.amt.sum().over({ by: ["acct", "ccy", "uom", "basis"] }).gt(0)));
+  assert.doesNotThrow(() => guarded.sortBy((r) => r.amt.sum().cum({ by: ["acct", "ccy", "uom", "basis"], orderBy: "ts" })));
+
+  // H-21: A-ROLE-DERIVED in qualify(), filter(), and sortBy()
+  const qualAdv = guarded.qualify((r) => r.spread.mul(100).sum().over({ by: "acct" }).gt(0)).advise().filter((a) => a.code === "A-ROLE-DERIVED");
+  assert.equal(qualAdv.length, 1);
+  assert.match(qualAdv[0]!.message, /"spread"/);
+  assert.match(qualAdv[0]!.message, /non-additive/);
+
+  const filtAdv = guarded.filter((r) => r.bal.div(1000).sum().over({ by: "acct" }).gt(0)).advise().filter((a) => a.code === "A-ROLE-DERIVED");
+  assert.equal(filtAdv.length, 1);
+  assert.match(filtAdv[0]!.message, /"bal"/);
+  assert.match(filtAdv[0]!.message, /snapshot/);
+
+  const sortAdv = guarded.sortBy((r) => r.amt.mul(10).sum().over({ by: "acct" })).advise().filter((a) => a.code === "A-ROLE-DERIVED");
+  assert.equal(sortAdv.length, 1);
+  assert.match(sortAdv[0]!.message, /"ccy"/);
+
+  // Clean derived windows with all role/companion constraints satisfied emit zero A-ROLE-DERIVED:
+  assert.equal(
+    guarded.sortBy((r) => r.amt.mul(10).sum().over({ by: ["acct", "ccy", "uom", "basis"] })).advise().filter((a) => a.code === "A-ROLE-DERIVED").length,
+    0,
+  );
+
+  // H-21: Serialized IR loadPlan() enforces E-ROLE on filter & sort window nodes when catalog declares measure roles (L11).
+  const plainLedger = tableRef("m", "ledger661", {
+    acct: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    ccy: t.String,
+    spread: t.Float64,
+  });
+  const roledSnap = snapshotOf([
+    {
+      ...table("m", "ledger661", [
+        ["acct", "String"],
+        ["ts", "DateTime64(3, 'UTC')"],
+        ["ccy", "String"],
+        ["spread", "Float64"],
+      ]),
+      roles: { inferred: {}, annotated: { measures: [["spread", { kind: "nonAdditive", reason: "credit spread" }]] } },
+    },
+  ]);
+  const roledCat = catalog(roledSnap) as unknown as { frame(plan: unknown): { roles(): FrameRoles; advise(): readonly { code: string }[] } };
+  const badFilterPlan = loadPlan(canonicalize(plainLedger.qualify((r) => r.spread.sum().over({ by: "acct" }).gt(0)).toIR()), { mode: "safe" });
+  const badSortPlan = loadPlan(canonicalize(plainLedger.sortBy((r) => r.spread.sum().over({ by: "acct" })).toIR()), { mode: "safe" });
+  assert.equal(refusal(() => roledCat.frame(badFilterPlan))?.code, "E-ROLE");
+  assert.equal(refusal(() => roledCat.frame(badSortPlan))?.code, "E-ROLE");
+  const derivedSortPlan = loadPlan(canonicalize(plainLedger.sortBy((r) => r.spread.mul(10).sum().over({ by: "acct" })).toIR()), { mode: "safe" });
+  assert.ok(roledCat.frame(derivedSortPlan).advise().some((a) => a.code === "A-ROLE-DERIVED"));
+
+  // H-21: LocalFrame parity for E-ROLE and A-ROLE-DERIVED in qualify()/filter()/sortBy()
+  const localGuarded = toLocal(
+    fromRows(
+      [{ acct: "A", ccy: "USD", spread: 1.5, qty: 10 }],
+      { columns: { acct: t.String, ccy: t.String, spread: t.Float64, qty: t.Float64 } },
+    ),
+  ).withRoles({
+    measures: [
+      ["spread", { kind: "nonAdditive", reason: "credit spread" }],
+      ["qty", { kind: "additive" }],
+    ],
+  });
+  assert.equal(refusal(() => localGuarded.qualify((r) => r.spread.sum().over({ by: "acct" }).gt(0)))?.code, "E-ROLE");
+  assert.equal(refusal(() => localGuarded.sortBy((r) => r.spread.sum().over({ by: "acct" })))?.code, "E-ROLE");
+  assert.ok(localGuarded.qualify((r) => r.spread.mul(2).sum().over({ by: "acct" }).gt(0)).advise().some((a) => a.code === "A-ROLE-DERIVED"));
+  assert.ok(localGuarded.sortBy((r) => r.spread.mul(2).sum().over({ by: "acct" })).advise().some((a) => a.code === "A-ROLE-DERIVED"));
+
+  // H-21: Subquery inside filter(isIn) is not falsely checked against outer frame's measure roles.
+  const otherSpread = tableRef("m", "other661", { acct: t.String, spread: t.Float64 });
+  assert.doesNotThrow(() =>
+    guarded.filter((r) => r.acct.isIn(otherSpread.qualify((o) => o.spread.sum().over({ by: "acct" }).gt(0)).select("acct"))),
+  );
+
+  // ---- H-22: withTotals() drops additive measure roles with RoleDrop (and preserves agreed clocks) ----
+  const wt1 = guarded.groupBy("acct").withTotals().agg((r) => ({ total_qty: r.qty.sum(), latest_ts: r.ts.max() }));
+  assert.equal(wt1.roles().roles.measures, undefined, "groupBy().withTotals().agg() must drop additive measure roles");
+  assert.equal(wt1.roles().roles.eventTime, "latest_ts", "max(eventTime) survives withTotals()");
+  assert.deepEqual(wt1.roles().roles.knownAt, { column: "latest_ts" }, "max(knownAt) survives withTotals()");
+  const wt1Drop = wt1.roles().dropped.find((d) => d.role === "measures" && d.column === "total_qty");
+  assert.ok(wt1Drop, "expected RoleDrop for total_qty on withTotals()");
+  assert.match(wt1Drop!.reason, /withTotals\(\)/);
+
+  const wt2 = guarded.groupBy("acct").agg((r) => ({ total_qty: r.qty.sum() })).withTotals();
+  assert.equal(wt2.roles().roles.measures, undefined, "groupedFrame.withTotals() must drop additive measure roles");
+  assert.ok(wt2.roles().dropped.some((d) => d.role === "measures" && d.column === "total_qty"));
+
+  // Companion-guarded measure under withTotals() requires upstream pinning, then drops additive role on output:
+  assert.equal(
+    refusal(() => guarded.groupBy("acct", "ccy", "uom", "basis").withTotals().agg((r) => ({ total_amt: r.amt.sum() })))?.code,
+    "E-ROLE",
+  );
+  const wtPinned = guarded
+    .filter((r) => [r.ccy.eq("USD"), r.uom.eq("sh"), r.basis.eq("GAAP")])
+    .groupBy("acct")
+    .withTotals()
+    .agg((r) => ({ total_amt: r.amt.sum() }));
+  assert.equal(wtPinned.roles().roles.measures, undefined);
+  assert.ok(wtPinned.roles().dropped.some((d) => d.role === "measures" && d.column === "total_amt"));
+
+  // LocalFrame.withTotals() parity:
+  const localWt = localGuarded.groupBy("acct").withTotals().agg((r) => ({ total_qty: r.qty.sum() }));
+  assert.equal(localWt.roles().roles.measures, undefined);
+  assert.ok(localWt.roles().dropped.some((d) => d.role === "measures" && d.column === "total_qty"));
+
+  // ---- M-15: project(select/assign) additive a + b clears dropped companions and rewrites renamed companions ----
+  // 1. select dropping companion columns clears the measure role (no dangling currencyColumn/unitColumn/qualifiedBy) and reports drops.
+  const dropComp = guarded.select((r) => ({ total: r.amt.add(r.fee) }));
+  assert.equal(dropComp.roles().roles.measures, undefined, "select({ total: a + b }) without companions must not keep dangling companion refs");
+  assert.ok(dropComp.roles().dropped.some((d) => d.role === "measures" && d.column === "amt"));
+  assert.ok(dropComp.roles().dropped.some((d) => d.role === "measures" && d.column === "fee"));
+
+  // 2. select overwriting amt while dropping companions also clears role and preserves amt's RoleDrop.
+  const dropCompOverwrite = guarded.select((r) => ({ amt: r.amt.add(r.fee) }));
+  assert.equal(dropCompOverwrite.roles().roles.measures, undefined);
+  assert.ok(dropCompOverwrite.roles().dropped.some((d) => d.role === "measures" && d.column === "amt"));
+
+  // 3. select keeping amt/fee while dropping companions drops all three roles cleanly.
+  const keepValsDropComp = guarded.select((r) => ({ amt: r.amt, fee: r.fee, total: r.amt.add(r.fee) }));
+  assert.equal(keepValsDropComp.roles().roles.measures, undefined);
+  assert.ok(keepValsDropComp.roles().dropped.some((d) => d.role === "measures" && d.column === "amt"));
+  assert.ok(keepValsDropComp.roles().dropped.some((d) => d.role === "measures" && d.column === "fee"));
+
+  // 4. select renaming companion columns rewrites currencyColumn, unitColumn, and qualifiedBy to the new names!
+  const renamedComp = guarded.select((r) => ({ curr: r.ccy, unit_col: r.uom, acct_basis: r.basis, total: r.amt.add(r.fee) }));
+  assert.deepEqual(renamedComp.roles().roles.measures, [
+    ["total", { kind: "additive", currencyColumn: "curr", unitColumn: "unit_col", qualifiedBy: ["acct_basis"], unitMultiplier: 1 }],
+  ]);
+  const badRenamedAgg = refusal(() => renamedComp.agg((r) => ({ s: r.total.sum() })));
+  assert.equal(badRenamedAgg?.code, "E-ROLE");
+  assert.match(badRenamedAgg!.message, /"curr"/);
+  assert.doesNotThrow(() => renamedComp.groupBy(["curr", "unit_col", "acct_basis"]).agg((r) => ({ s: r.total.sum() })));
+
+  // 5. select renaming companions while reassigning amt preserves amt without spurious drop for amt.
+  const renamedOverwrite = guarded.select((r) => ({ curr: r.ccy, unit_col: r.uom, acct_basis: r.basis, amt: r.amt.add(r.fee) }));
+  assert.deepEqual(renamedOverwrite.roles().roles.measures, [
+    ["amt", { kind: "additive", currencyColumn: "curr", unitColumn: "unit_col", qualifiedBy: ["acct_basis"], unitMultiplier: 1 }],
+  ]);
+  assert.equal(renamedOverwrite.roles().dropped.some((d) => d.role === "measures" && d.column === "amt"), false);
+  assert.ok(renamedOverwrite.roles().dropped.some((d) => d.role === "measures" && d.column === "fee"));
+
+  // 6. assign overwriting a companion column clears additive role on a + b (no dangling/stale companion reference).
+  const assignOverwriteComp = guarded.assign((r) => ({ ccy: lit("EUR", t.String), total: r.amt.add(r.fee) }));
+  assert.equal(assignOverwriteComp.roles().roles.measures?.find(([c]) => c === "total"), undefined);
+  assert.equal(assignOverwriteComp.roles().roles.measures?.find(([c]) => c === "amt"), undefined);
+  assert.ok(assignOverwriteComp.roles().dropped.some((d) => d.role === "measures" && d.column === "amt"));
+
+  // 7. Upstream filter pinning + select renaming companions preserves pinned tracking and companion rewriting together.
+  const pinnedRenamed = guarded
+    .filter((r) => [r.ccy.eq("USD"), r.uom.eq("sh"), r.basis.eq("GAAP")])
+    .select((r) => ({ curr: r.ccy, unit_col: r.uom, acct_basis: r.basis, total: r.amt.add(r.fee) }))
+    .agg((r) => ({ grand: r.total.sum() }));
+  assert.deepEqual(pinnedRenamed.roles().roles.measures, [["grand", { kind: "additive", unitMultiplier: 1 }]]);
 });
 
 

@@ -621,7 +621,11 @@ function checkAggs(name: string, root: Node, measures: ReadonlyMap<string, Measu
     if (part === null || typeof part !== "object" || seen.has(part)) continue;
     seen.add(part);
     const n = part as Node;
-    if (n.kind === "lambda" || n.kind === "window") continue;
+    if (n.kind === "lambda" || n.kind === "window" || n.kind === "subquery") continue;
+    if (n.kind === "inSubquery") {
+      todo.push(n.arg);
+      continue;
+    }
     if (n.kind === "agg") {
       const [arg, weight] = n.args;
       const column = columnOf(arg, "any");
@@ -736,7 +740,11 @@ function collectDerivedAggs(name: string, root: Node, measures: ReadonlyMap<stri
     if (part === null || typeof part !== "object" || seen.has(part)) continue;
     seen.add(part);
     const n = part as Node;
-    if (n.kind === "lambda" || n.kind === "window") continue;
+    if (n.kind === "lambda" || n.kind === "window" || n.kind === "subquery") continue;
+    if (n.kind === "inSubquery") {
+      todo.push(n.arg);
+      continue;
+    }
     if (n.kind === "agg") {
       const [arg, weight] = n.args;
       const column = derivedMeasureCol(arg);
@@ -751,7 +759,37 @@ function collectDerivedAggs(name: string, root: Node, measures: ReadonlyMap<stri
   }
 }
 
-/** Collect `A-ROLE-DERIVED` advisory messages for an `aggregate` or `project` (window) node (decision 0201, #597). */
+function collectWindowDerived(
+  name: string,
+  root: Node,
+  measures: ReadonlyMap<string, Measure>,
+  eventTime: string | undefined,
+  pinned: ReadonlySet<string>,
+  out: string[],
+): void {
+  const todo: unknown[] = [root];
+  const seen = new WeakSet<object>();
+  while (todo.length) {
+    const part = todo.pop();
+    if (part === null || typeof part !== "object" || seen.has(part)) continue;
+    seen.add(part);
+    const n = part as Node;
+    if (n.kind === "lambda" || n.kind === "subquery") continue;
+    if (n.kind === "inSubquery") {
+      todo.push(n.arg);
+      continue;
+    }
+    if (n.kind === "window") {
+      const byCols = n.scope.by.map((b) => columnOf(b)).filter((c): c is string => c !== undefined);
+      const instant = n.scope.kind === "over" && eventTime !== undefined && (byCols.includes(eventTime) || pinned.has(eventTime));
+      collectDerivedAggs(name, n.body, measures, instant, new Set<string>([...pinned, ...byCols]), out);
+      continue;
+    }
+    for (const inner of Array.isArray(part) ? part : Object.values(part)) todo.push(inner);
+  }
+}
+
+/** Collect `A-ROLE-DERIVED` advisory messages for an `aggregate`, `project`, `filter`, or `sort` (window) node (decision 0201, #597). */
 export function derivedRoleAdvisories(node: PlanNode, from: Facts): readonly string[] {
   const { roles } = from;
   if (!roles.measures?.length) return [];
@@ -769,29 +807,16 @@ export function derivedRoleAdvisories(node: PlanNode, from: Facts): readonly str
     const allowedCols = new Set<string>([...(hasModifier ? [] : kept), ...from.pinned]);
     for (const [name, m] of node.measures) collectDerivedAggs(name, m, measures, singleInstant, allowedCols, out);
   } else if (node.kind === "project") {
-    for (const [name, expr] of node.exprs) {
-      const todo: unknown[] = [expr];
-      const seen = new WeakSet<object>();
-      while (todo.length) {
-        const part = todo.pop();
-        if (part === null || typeof part !== "object" || seen.has(part)) continue;
-        seen.add(part);
-        const n = part as Node;
-        if (n.kind === "lambda") continue;
-        if (n.kind === "window") {
-          const byCols = n.scope.kind === "over" ? n.scope.by.map((b) => columnOf(b)).filter((c): c is string => c !== undefined) : [];
-          const instant = n.scope.kind === "over" && roles.eventTime !== undefined && (byCols.includes(roles.eventTime) || from.pinned.has(roles.eventTime));
-          collectDerivedAggs(name, n.body, measures, instant, new Set<string>([...from.pinned, ...byCols]), out);
-          continue;
-        }
-        for (const inner of Array.isArray(part) ? part : Object.values(part)) todo.push(inner);
-      }
-    }
+    for (const [name, expr] of node.exprs) collectWindowDerived(name, expr, measures, roles.eventTime, from.pinned, out);
+  } else if (node.kind === "filter") {
+    for (const predicate of node.predicates) collectWindowDerived("filter", predicate, measures, roles.eventTime, from.pinned, out);
+  } else if (node.kind === "sort") {
+    for (const key of node.keys) collectWindowDerived("sortBy", key.expr, measures, roles.eventTime, from.pinned, out);
   }
   return out;
 }
 
-/** Check every `window` expression inside a projection for `E-ROLE` (§8.1, decision 0090). */
+/** Check every `window` expression inside a projection, filter/qualify predicate, or sort key for `E-ROLE` (§8.1, decision 0090). */
 function checkWindowRoles(name: string, root: Node, measures: ReadonlyMap<string, Measure>, eventTime: string | undefined, pinned: ReadonlySet<string>): void {
   if (!measures.size) return;
   const todo: unknown[] = [root];
@@ -801,10 +826,14 @@ function checkWindowRoles(name: string, root: Node, measures: ReadonlyMap<string
     if (part === null || typeof part !== "object" || seen.has(part)) continue;
     seen.add(part);
     const n = part as Node;
-    if (n.kind === "lambda") continue;
+    if (n.kind === "lambda" || n.kind === "subquery") continue;
+    if (n.kind === "inSubquery") {
+      todo.push(n.arg);
+      continue;
+    }
     if (n.kind === "window") {
       // Snapshot sum is admitted at one instant only: over({ by }) partitioned on eventTime (decision 0057, 0090).
-      const byCols = n.scope.kind === "over" ? n.scope.by.map((b) => columnOf(b)).filter((c): c is string => c !== undefined) : [];
+      const byCols = n.scope.by.map((b) => columnOf(b)).filter((c): c is string => c !== undefined);
       const instant = n.scope.kind === "over" && eventTime !== undefined && (byCols.includes(eventTime) || pinned.has(eventTime));
       checkAggs(name, n.body, measures, instant, new Set<string>([...pinned, ...byCols]));
       continue;
@@ -941,15 +970,16 @@ function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb
       if (idCol !== undefined && (!keptId.has(idCol) || name === idCol)) keptId.set(idCol, name);
     }
   }
+  const to = (column: string, role: Key): string | undefined =>
+    role === "measures"
+      ? select ? keptMeasure.get(column) : assignedMeasure.has(column) ? undefined : column
+      : role === "identifiers"
+        ? select ? keptId.get(column) : assignedId.has(column) ? undefined : column
+        : select ? kept.get(column) : assigned.has(column) ? undefined : column;
   const { out, inferred, drops } = carry(
     from,
     verb,
-    (column, role) =>
-      role === "measures"
-        ? select ? keptMeasure.get(column) : assignedMeasure.has(column) ? undefined : column
-        : role === "identifiers"
-          ? select ? keptId.get(column) : assignedId.has(column) ? undefined : column
-          : select ? kept.get(column) : assigned.has(column) ? undefined : column,
+    to,
     (column) => (select ? `${quote(column)} is not selected.` : `${quote(column)} is assigned a new value.`),
   );
   // A new column that is a sum or a difference of additive measures is one (§8.1). Everything else new has no role.
@@ -959,10 +989,15 @@ function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb
     const leaves: string[] = [];
     const sum = inner?.kind === "bin" ? additive(inner, before, leaves) : undefined;
     if (!sum) continue;
-    measures.set(name, sum);
+    const companions = beside(sum).map((c) => to(c, "measures"));
+    if (companions.some((c) => c === undefined)) continue;
+    const remapped = moved(sum, companions as string[]);
+    measures.set(name, remapped);
     if (leaves.every((leaf) => from.inferred.has(mark("measures", leaf)))) inferred.add(mark("measures", name));
     // A column that was that measure and is assigned one again lost nothing.
-    const at = drops.findIndex((drop) => drop.role === "measures" && drop.column === name && canonicalText(before.get(name)) === canonicalText(sum));
+    const prev = before.get(name);
+    const sameAsPrev = prev?.kind === "additive" && sum.kind === "additive" && sameMeasureQualifiers(prev, sum);
+    const at = drops.findIndex((drop) => drop.role === "measures" && drop.column === name && sameAsPrev);
     if (at >= 0) drops.splice(at, 1);
   }
   if (measures.size) out.measures = listOf(measures);
@@ -1192,9 +1227,26 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
   );
 }
 
+/** True when `node` is the internal `union()` emitted by `withTotals()` or `summarize({ totals: true })` (decision 0188). */
+function isWithTotalsUnion(node: Extract<PlanNode, { kind: "union" }>): boolean {
+  if (node.byName || node.inputs.length !== 2) return false;
+  const [left, right] = node.inputs;
+  if (!left || !right || left.kind !== "project" || left.mode !== "select" || right.kind !== "project" || right.mode !== "select") {
+    return false;
+  }
+  if (left.exprs.length !== right.exprs.length || left.exprs.length < 2) return false;
+  const lastL = left.exprs.at(-1)!;
+  const lastR = right.exprs.at(-1)!;
+  if (!/^__chdf_is_total_*$/.test(lastL[0]) || lastR[0] !== lastL[0]) return false;
+  if (lastL[1].kind !== "lit" || lastL[1].type !== "UInt8" || lastL[1].value !== "0") return false;
+  if (lastR[1].kind !== "lit" || lastR[1].type !== "UInt8" || lastR[1].value !== "1") return false;
+  return right.exprs.some(([, e]) => e.kind === "lit" && e.value === null);
+}
+
 /** The roles of a union: each where every input has it, and the same (§8.1). */
-function union(inputs: readonly Facts[], verb: number): Facts {
+function union(node: Extract<PlanNode, { kind: "union" }>, inputs: readonly Facts[], verb: number): Facts {
   const [first, ...rest] = inputs as [Facts, ...Facts[]];
+  const totals = isWithTotalsUnion(node);
   const out: Out = {};
   const inferred = new Set<string>();
   const drops: RoleDrop[] = [];
@@ -1204,6 +1256,17 @@ function union(inputs: readonly Facts[], verb: number): Facts {
       const lists = inputs.map((input) => new Map<string, Measure | Dimension | IdentifierRole>(input.roles[key] ?? []));
       const list: (readonly [string, Measure | Dimension | IdentifierRole])[] = [];
       for (const column of new Set(lists.flatMap((one) => [...one.keys()]))) {
+        if (
+          key === "measures" &&
+          totals &&
+          lists.some((one) => {
+            const m = one.get(column) as Measure | undefined;
+            return m?.kind === "additive" || m?.kind === "snapshot";
+          })
+        ) {
+          drops.push(lost(key, verb, "withTotals() appends a grand-total row that overlaps detail rows, invalidating additive aggregation.", column));
+          continue;
+        }
         if (!lists.every((one) => one.has(column) && sameVal(one.get(column), lists[0]!.get(column)))) drops.push(lost(key, verb, differ, column));
         else {
           list.push(Object.freeze([column, lists[0]!.get(column)!] as const));
@@ -1288,6 +1351,12 @@ export function step(
   const allowCast = makeAllowTemporalCast(inputCols);
   switch (node.kind) {
     case "filter": {
+      const before = new Map(from.roles.measures ?? []);
+      if (before.size) {
+        for (const predicate of node.predicates) {
+          checkWindowRoles("filter", predicate, before, from.roles.eventTime, from.pinned);
+        }
+      }
       const known = from.roles.knownAt && !from.roles.knownAt.offset ? from.roles.knownAt.column : undefined;
       const rec = from.roles.recordedAt && !from.roles.recordedAt.offset ? from.roles.recordedAt.column : undefined;
       const pinned = new Set(from.pinned);
@@ -1411,11 +1480,20 @@ export function step(
     case "asofJoin":
       return join(node, from, inputs[1]!, verb, taken, once);
     case "union":
-      return union(inputs, verb);
+      return union(node, inputs, verb);
     case "annotate":
       return declare(from, node.roles, verb);
+    case "sort": {
+      const before = new Map(from.roles.measures ?? []);
+      if (before.size) {
+        for (const key of node.keys) {
+          checkWindowRoles("sortBy", key.expr, before, from.roles.eventTime, from.pinned);
+        }
+      }
+      return { ...from, verb };
+    }
     default:
-      // `sort` and `expect` keep the rows they are given, and say nothing of a column.
+      // `expect` keeps the rows it is given, and says nothing of a column.
       return { ...from, verb };
   }
 }

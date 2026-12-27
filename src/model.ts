@@ -1115,19 +1115,63 @@ function resolveMeasureGraph(
 
 /** Infer a safe Measure role for a derived measure (`ratio` when dividing two output columns, else `nonAdditive`). */
 function inferDerivedRole(node: Node, outputCols: ReadonlySet<string>): Measure {
-  let inner: Node = node;
+  const posScale = (n: Node): number | undefined => {
+    if (n.kind !== "lit" || (typeof n.value !== "number" && typeof n.value !== "string") || n.value === "") return undefined;
+    const v = Number(n.value);
+    return Number.isFinite(v) && v > 0 ? v : undefined;
+  };
+  const isZeroLit = (n: Node): boolean =>
+    n.kind === "lit" && (typeof n.value === "number" || (typeof n.value === "string" && n.value !== "")) && Number(n.value) === 0;
+  const unwrapSafeDiv = (cur: Node): Node => {
+    let n = cur;
+    while (true) {
+      // divOrZero() / fillNull(0) lowers to `case([[IS_NULL(x), lit(0)]], otherwise: x)`.
+      if (
+        n.kind === "case" &&
+        n.branches.length === 1 &&
+        n.otherwise !== null &&
+        n.branches[0]![0].kind === "unary" &&
+        n.branches[0]![0].op === "IS_NULL" &&
+        isZeroLit(n.branches[0]![1]) &&
+        canonicalText(n.branches[0]![0].arg) === canonicalText(n.otherwise)
+      ) {
+        n = n.otherwise;
+        continue;
+      }
+      // divOrNull() lowers float quotients to `FINITE_OR_NULL(DIV(a, b))`.
+      if (n.kind === "unary" && n.op === "FINITE_OR_NULL") {
+        n = n.arg;
+        continue;
+      }
+      return n;
+    }
+  };
+  let inner = unwrapSafeDiv(node);
   let scale: number | undefined;
   if (inner.kind === "bin" && inner.op === "MUL") {
-    if (inner.rhs.kind === "lit" && typeof Number(inner.rhs.value) === "number" && Number.isFinite(Number(inner.rhs.value)) && Number(inner.rhs.value) > 0) {
-      scale = Number(inner.rhs.value);
-      inner = inner.lhs;
-    } else if (inner.lhs.kind === "lit" && typeof Number(inner.lhs.value) === "number" && Number.isFinite(Number(inner.lhs.value)) && Number(inner.lhs.value) > 0) {
-      scale = Number(inner.lhs.value);
-      inner = inner.rhs;
+    const rScale = posScale(inner.rhs);
+    const lScale = posScale(inner.lhs);
+    if (rScale !== undefined) {
+      scale = rScale;
+      inner = unwrapSafeDiv(inner.lhs);
+    } else if (lScale !== undefined) {
+      scale = lScale;
+      inner = unwrapSafeDiv(inner.rhs);
     }
   }
-  const num = inner.kind === "bin" && inner.op === "DIV" ? inner.lhs : inner.kind === "decimalDiv" ? inner.num : undefined;
+  let num = inner.kind === "bin" && inner.op === "DIV" ? inner.lhs : inner.kind === "decimalDiv" ? inner.num : undefined;
   const den = inner.kind === "bin" && inner.op === "DIV" ? inner.rhs : inner.kind === "decimalDiv" ? inner.den : undefined;
+  if (scale === undefined && num?.kind === "bin" && num.op === "MUL") {
+    const rScale = posScale(num.rhs);
+    const lScale = posScale(num.lhs);
+    if (rScale !== undefined) {
+      scale = rScale;
+      num = num.lhs;
+    } else if (lScale !== undefined) {
+      scale = lScale;
+      num = num.rhs;
+    }
+  }
   if (num?.kind === "col" && den?.kind === "col" && outputCols.has(num.name) && outputCols.has(den.name)) {
     return Object.freeze({ kind: "ratio" as const, numerator: num.name, denominator: den.name, ...(scale !== undefined ? { scale } : {}) });
   }
@@ -1976,7 +2020,11 @@ function summarizeImpl(
   }
   const companionTargets = [...(rollupTargets ?? []), ...explicitRoledMeasures];
   if (companionTargets.length) {
-    const allowedCols = new Set<string>([...bySourceCols, ...(spec.every !== undefined && timeCol ? [timeCol] : []), ...framePinned(preAgg)]);
+    const pinned = framePinned(preAgg);
+    const allowedCols =
+      spec.totals === true
+        ? new Set<string>(pinned)
+        : new Set<string>([...bySourceCols, ...(spec.every !== undefined && timeCol ? [timeCol] : []), ...pinned]);
     for (const [colName, role] of companionTargets) {
       if (role.kind === "none") continue;
       for (const companion of [...(role.currencyColumn !== undefined ? [role.currencyColumn] : []), ...(role.unitColumn !== undefined ? [role.unitColumn] : []), ...(role.qualifiedBy ?? [])]) {

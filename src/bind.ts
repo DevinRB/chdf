@@ -1556,6 +1556,9 @@ class Binder {
           for (const message of argByNonUnique(out.node, proofOf(frame), factsOf(frame))) {
             this.#advice.push(Object.freeze({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }));
           }
+          for (const message of derivedRoleAdvisories(out.node, factsOf(frame))) {
+            this.#advice.push(Object.freeze({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") }));
+          }
         }
         return out;
       }
@@ -1670,6 +1673,9 @@ class Binder {
         if (this.#advice && out !== frame) {
           for (const message of argByNonUnique(out.node, proofOf(frame), factsOf(frame))) {
             this.#advice.push(Object.freeze({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }));
+          }
+          for (const message of derivedRoleAdvisories(out.node, factsOf(frame))) {
+            this.#advice.push(Object.freeze({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") }));
           }
         }
         return out;
