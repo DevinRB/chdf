@@ -3867,15 +3867,20 @@ test("§12.2, L8, L9, L10 [fixture]: SealedClient.cache stats/invalidate/clear, 
   assert.equal(aHitNew.meta.cache, "memory");
   assert.equal(aHitNew.col("n").get(0), aRefreshed.col("n").get(0));
 
-  // Detaching cached table immediately subtracts bytes and evicts entry.
+  // Detaching cached table immediately subtracts bytes and evicts entry without breaking peer handles (M-06).
   const preDetachBytes = client.cache.stats().bytes;
-  aHitNew.detach();
+  const refreshedVal = aRefreshed.col("n").get(0);
+  const hitBufs = aHitNew.detach();
+  structuredClone(hitBufs, { transfer: [...hitBufs] });
   assert.ok(client.cache.stats().bytes < preDetachBytes);
   assert.equal(client.cache.stats().entries, 1);
+  assert.equal(aRefreshed.col("n").get(0), refreshedVal, "detaching a cache hit must not detach peer handle");
 
-  // Selective invalidate by alias and by planHash.
+  // Selective invalidate by alias and by planHash; detaching stale aRefreshed must not evict newly cached qA.
   await client.run("qA");
   assert.equal(client.cache.stats().entries, 2);
+  aRefreshed.detach();
+  assert.equal(client.cache.stats().entries, 2, "detaching stale handle must not evict refreshed cache entry");
   assert.equal(client.cache.invalidate({ alias: "qA" }), 1);
   assert.equal(client.cache.stats().entries, 1);
   assert.equal((await client.run("qB")).meta.cache, "memory");

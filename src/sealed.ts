@@ -2033,7 +2033,11 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
       const bytes = BYTE_SIZE in table ? table[BYTE_SIZE]() : fallbackBytes;
       if (bytes > cacheCfg.maxBytes) return;
       evictCacheKey(key);
-      const detach = ON_DETACH in table ? table[ON_DETACH](() => evictCacheKey(key)) : undefined;
+      const detach = ON_DETACH in table
+        ? table[ON_DETACH](() => {
+            if (memCache.get(key)?.table === table) evictCacheKey(key);
+          })
+        : undefined;
       memCache.set(key, {
         hash: entry.hash,
         planHash: entry.planHash,
@@ -2229,7 +2233,9 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
       }
 
       if (cacheKey && ttl && WITH_META in (table as unknown as Record<symbol, unknown>)) {
-        putCache(cacheKey, entry, table as unknown as TableImpl, ttl, bytes.byteLength, bytes.byteLength);
+        const tbl = table as unknown as TableImpl;
+        putCache(cacheKey, entry, tbl, ttl, bytes.byteLength, bytes.byteLength);
+        return tbl[WITH_META]({}) as unknown as Table;
       }
       return table;
     };

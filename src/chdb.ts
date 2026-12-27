@@ -756,11 +756,46 @@ function bindLoadCell(value: unknown, rt: RType, colName: string): unknown {
   }
   if (rt.kind === "tuple") {
     const items = rt.elements ?? [];
-    if (!Array.isArray(value) || value.length !== items.length) {
-      fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} is ${rt.text}, expected a ${items.length}-element tuple.`);
+    const hasAllNames = Boolean(
+      rt.elementNames &&
+      rt.elementNames.length === items.length &&
+      rt.elementNames.every((n): n is string => typeof n === "string"),
+    );
+    let rawItems: readonly unknown[];
+    if (Array.isArray(value)) {
+      if (value.length !== items.length) {
+        fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} is ${rt.text}, expected a ${items.length}-element tuple.`);
+      }
+      rawItems = value;
+    } else if (hasAllNames && value !== null && typeof value === "object") {
+      const proto = Object.getPrototypeOf(value);
+      if (proto !== Object.prototype && proto !== null) {
+        fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} is ${rt.text}, expected a tuple array or plain object.`);
+      }
+      const rec = value as Record<string, unknown>;
+      const fieldNames = rt.elementNames as readonly string[];
+      const allowed = new Set(fieldNames);
+      for (const k of Object.keys(rec)) {
+        if (!allowed.has(k)) {
+          fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} has unexpected field ${JSON.stringify(k)} for ${rt.text}.`);
+        }
+      }
+      const ordered: unknown[] = [];
+      for (let i = 0; i < fieldNames.length; i++) {
+        const field = fieldNames[i]!;
+        if (Object.hasOwn(rec, field)) {
+          ordered.push(rec[field]);
+        } else if (items[i]!.nullable) {
+          ordered.push(null);
+        } else {
+          fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} is missing required field ${JSON.stringify(field)} for ${rt.text}.`);
+        }
+      }
+      rawItems = ordered;
+    } else {
+      fail("E-TYPE", `loadTable() column ${JSON.stringify(colName)} is ${rt.text}, expected a ${items.length}-element tuple${hasAllNames ? " or plain object" : ""}.`);
     }
-    const tup = value as readonly unknown[];
-    return new TupleParam(items.map((elRt: RType, i: number) => bindLoadCell(tup[i], elRt, colName)));
+    return new TupleParam(items.map((elRt: RType, i: number) => bindLoadCell(rawItems[i], elRt, colName)));
   }
   if (rt.kind === "float" && typeof value === "number" && !Number.isFinite(value)) {
     return Number.isNaN(value) ? "nan" : value > 0 ? "inf" : "-inf";
@@ -1018,7 +1053,7 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
             const rec = rowObj as Record<string, unknown>;
             for (let ci = 0; ci < cols.length; ci++) {
               const c = cols[ci]!;
-              colArrays[ci]![r - start] = bindLoadCell(rec[c.name], c.rt, c.name);
+              colArrays[ci]![r - start] = bindLoadCell(Object.hasOwn(rec, c.name) ? rec[c.name] : undefined, c.rt, c.name);
             }
           }
           const paramsRec: Record<string, unknown[]> = Object.create(null) as Record<string, unknown[]>;

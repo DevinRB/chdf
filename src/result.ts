@@ -501,9 +501,17 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
   readonly #byName: ReadonlyMap<string, ColumnImpl<ColType>>;
   readonly #state: DetachState;
   readonly #inits: readonly ColumnInit[];
+  readonly #shared: { refs: number };
 
-  constructor(numRows: number, colInits: readonly ColumnInit[], meta: ResultMeta, state: DetachState = { detached: false }) {
+  constructor(
+    numRows: number,
+    colInits: readonly ColumnInit[],
+    meta: ResultMeta,
+    state: DetachState = { detached: false },
+    shared: { refs: number } = { refs: 1 },
+  ) {
     this.#state = state;
+    this.#shared = shared;
     this.#inits = colInits;
     this.#numRows = numRows;
     this.#cols = colInits.map((init) => new ColumnImpl(init, this.#state));
@@ -544,10 +552,15 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
     return total;
   }
 
-  /** @internal Return a view over the same buffers and detach state with updated metadata (e.g. cache: "inflight"). */
+  /** @internal Return an independent view over the same immutable column buffers with updated metadata and its own DetachState (M-06). */
   [WITH_META](patch: Partial<ResultMeta>): TableImpl<S> {
     checkDetached(this.#state);
-    return new TableImpl<S>(this.#numRows, this.#inits, { ...this.#meta, ...patch }, this.#state);
+    const nextState: DetachState = {
+      detached: false,
+      ...(this.#state.listeners?.size ? { listeners: new Set(this.#state.listeners) } : {}),
+    };
+    this.#shared.refs++;
+    return new TableImpl<S>(this.#numRows, this.#inits, { ...this.#meta, ...patch }, nextState, this.#shared);
   }
 
   /** @internal Zero-copy prefix view over the first `limit` rows, sharing buffers and detach state (§9.5, L6). */
@@ -571,7 +584,7 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
         ...(init.extraBuffers ? { extraBuffers: init.extraBuffers } : {}),
       };
     });
-    return new TableImpl<S>(n, sliced, metaPatch ? { ...this.#meta, ...metaPatch } : this.#meta, this.#state);
+    return new TableImpl<S>(n, sliced, metaPatch ? { ...this.#meta, ...metaPatch } : this.#meta, this.#state, this.#shared);
   }
 
   get numRows(): number { checkDetached(this.#state); return this.#numRows; }
@@ -747,6 +760,8 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
     const buffers = new Set<ArrayBuffer>();
     for (const c of this.#cols) c.collectBuffers(buffers);
     this.#state.detached = true;
+    const wasShared = this.#shared.refs > 1;
+    if (this.#shared.refs > 0) this.#shared.refs--;
     const listeners = this.#state.listeners ? [...this.#state.listeners] : undefined;
     if (this.#state.listeners) this.#state.listeners.clear();
     if (listeners) {
@@ -758,7 +773,7 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
         }
       }
     }
-    return Object.freeze([...buffers]);
+    return Object.freeze(wasShared ? [...buffers].map((b) => b.slice(0)) : [...buffers]);
   }
 
   toString(options?: TablePreviewOptions): string {

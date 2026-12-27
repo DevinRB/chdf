@@ -1026,5 +1026,67 @@ test("L8, L10 [fixture]: LocalConnection exposes r2, url, postgres, mysql, icebe
   }
 });
 
+test("L8, L10 [fixture]: M-03 chdb.loadTable() reads sparse rows with prototype keys via Object.hasOwn and supports named/unnamed Tuple columns (#656)", async () => {
+  const conn = await connectLocal(":memory:");
+  try {
+    // 1. Inferred schema with sparse rows having "toString", "constructor", "valueOf", "hasOwnProperty"
+    type SparseProtoRow = {
+      readonly id: number;
+      readonly toString?: string;
+      readonly constructor?: number;
+      readonly valueOf?: boolean;
+      readonly hasOwnProperty?: string;
+    };
+    const fInferred = await conn.loadTable<SparseProtoRow>("proto_inferred", [
+      { id: 1, toString: "alpha", constructor: 42, valueOf: true, hasOwnProperty: "own" },
+      { id: 2 } as SparseProtoRow,
+    ]);
+    const tInferred = await fInferred.sortBy("id").collect();
+    assert.deepEqual(tInferred.col("toString").toArray(), ["alpha", null]);
+    assert.deepEqual(tInferred.col("constructor").toArray(), [42, null]);
+    assert.deepEqual(tInferred.col("valueOf").toArray(), [true, null]);
+    assert.deepEqual(tInferred.col("hasOwnProperty").toArray(), ["own", null]);
+
+    // 2. Explicit schema with sparse prototype keys
+    const fExplicit = await conn.loadTable(
+      "proto_explicit",
+      [{ id: 1 } as never, { id: 2, toString: "beta", constructor: 7 }],
+      { columns: { id: t.Int32, toString: t.Nullable(t.String), constructor: t.Nullable(t.Int32) } },
+    );
+    const tExplicit = await fExplicit.sortBy("id").collect();
+    assert.deepEqual(tExplicit.col("toString").toArray(), [null, "beta"]);
+    assert.deepEqual(tExplicit.col("constructor").toArray(), [null, 7]);
+
+    // Missing non-nullable prototype-named column fails with E-TYPE ("not Nullable")
+    await assert.rejects(
+      () => conn.loadTable("proto_bad", [{ id: 1 } as never], { columns: { id: t.Int32, toString: t.String } }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && /not Nullable/.test(e.message),
+    );
+
+    // 3. Named and unnamed tuples (including sparse nullable prototype-named tuple field)
+    const fTuples = await conn.loadTable(
+      "tup_loaded",
+      [
+        { id: 1, u: [10, "x"] as const, n: { constructor: 100, toString: "ok" } },
+        { id: 2, u: [20, null] as const, n: { constructor: 200 } as unknown as { readonly constructor: number; readonly toString: string | null } },
+        { id: 3, u: [30, "z"] as const, n: [300, null] as const },
+      ],
+      {
+        columns: {
+          id: t.Int32,
+          u: t.Tuple(t.Int32, t.Nullable(t.String)),
+          n: t.Tuple({ constructor: t.Int32, toString: t.Nullable(t.String) }),
+        },
+      },
+    );
+    const tTuples = await fTuples.sortBy("id").collect();
+    assert.deepEqual(tTuples.col("u").toArray(), [[10, "x"], [20, null], [30, "z"]]);
+    assert.deepEqual(tTuples.col("n").toArray(), [[100, "ok"], [200, null], [300, null]]);
+  } finally {
+    await conn.disconnect();
+  }
+});
+
+
 
 

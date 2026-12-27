@@ -268,6 +268,30 @@ const OPFS_MAGIC = new Uint8Array([0x43, 0x48, 0x44, 0x46]); // "CHDF"
 const utf8Enc = new TextEncoder();
 const utf8Dec = new TextDecoder();
 
+/** Module-wide FIFO queue & directory generation fencing shared OPFS `chdf-cache-v1` access across instances (M-05). */
+let opfsQueue: Promise<void> = Promise.resolve();
+let opfsGeneration = 0;
+
+function enqueueOpfs<T>(fn: () => Promise<T>): Promise<T> {
+  const run = opfsQueue.then(fn, fn);
+  opfsQueue = run.then(
+    () => {},
+    () => {},
+  );
+  return run;
+}
+
+async function readOpfsIdentity(dir: OpfsDirectoryHandle): Promise<string | undefined> {
+  try {
+    const idHandle = await dir.getFileHandle(OPFS_IDENTITY_FILE);
+    const file = await idHandle.getFile();
+    const raw = (file.text ? await file.text() : utf8Dec.decode(await file.arrayBuffer())).trim();
+    return raw.length > 0 ? raw : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function keyHashHex(text: string): string {
   return hash128(utf8Enc.encode(text));
 }
@@ -345,9 +369,9 @@ export interface PersistentHit<M> {
  *
  * - Never touches `navigator.storage` until `prepare()` / `get()` / `set()` / `clear()` are called.
  * - Stores only a 128-bit identity hash marker; wipes all stored entries whenever identity is changed, missing, or corrupt, or on `clear()` (`disconnect()`).
- * - Serializes writes, evictions, and clears with an `#epoch` counter so an in-flight `set()` can never resurrect files after `clear()`.
+ * - Serializes reads, writes, evictions, identity switches, and clears through a shared OPFS queue and fences superseded instances so stale handles never cross-wipe or poison another identity's cache directory (M-05).
  * - Hydrates tracked entry sizes on startup so `maxBytes` eviction holds accurately across reloads (decision 0134).
- * - Self-heals on expired, corrupt, or truncated entries by deleting them and returning a cache miss.
+ * - Self-heals on expired, corrupt, or truncated entries by deleting them atomically on the serialized queue and returning a cache miss.
  */
 export class PersistentCache {
   readonly #identityToken: string;
@@ -356,87 +380,104 @@ export class PersistentCache {
   readonly #entryTags = new Map<string, CacheEntryTags>();
   #trackedTotal = 0;
   #epoch = 0;
-  #opQueue: Promise<void> = Promise.resolve();
-  #dirPromise: Promise<OpfsDirectoryHandle | undefined> | undefined;
+  #dirHandle: OpfsDirectoryHandle | undefined;
+  #dirGen: number | undefined;
+  #initialized = false;
+  #superseded = false;
 
   constructor(identitySeed: string, maxBytes: number = DEFAULT_MEMORY_CACHE_BYTES) {
     this.#identityToken = keyHashHex(identitySeed);
     this.#maxBytes = Math.max(0, maxBytes);
   }
 
-  #enqueue<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.#opQueue.then(fn, fn);
-    this.#opQueue = run.then(
-      () => {},
-      () => {},
-    );
-    return run;
+  #fenceSuperseded(): undefined {
+    this.#superseded = true;
+    this.#dirHandle = undefined;
+    this.#dirGen = undefined;
+    this.#trackedSizes.clear();
+    this.#entryTags.clear();
+    this.#trackedTotal = 0;
+    return undefined;
   }
 
   /** Initialize the OPFS cache directory and wipe prior entries if the connection identity changed or is missing (§11.2). */
   async prepare(): Promise<void> {
     const epoch = this.#epoch;
-    await this.#enqueue(async () => {
+    await enqueueOpfs(async () => {
       if (epoch !== this.#epoch) return;
       await this.#ensureDir(epoch);
     });
   }
 
+  /** Resolve and verify the active OPFS cache directory (caller MUST hold `opfsQueue`). */
   async #ensureDir(epoch: number): Promise<OpfsDirectoryHandle | undefined> {
-    if (epoch !== this.#epoch) return undefined;
-    if (this.#dirPromise) return this.#dirPromise;
-    let p: Promise<OpfsDirectoryHandle | undefined> | undefined;
-    p = (async () => {
-      const root = await getOpfsRoot();
-      if (!root || epoch !== this.#epoch) return undefined;
+    if (epoch !== this.#epoch || this.#superseded) return undefined;
+    if (this.#dirHandle && this.#dirGen === opfsGeneration) {
+      const stored = await readOpfsIdentity(this.#dirHandle);
+      if (epoch !== this.#epoch) return undefined;
+      if (stored === this.#identityToken) return this.#dirHandle;
+      if (stored !== undefined) return this.#fenceSuperseded();
+      this.#dirHandle = undefined;
+      this.#dirGen = undefined;
+    }
+
+    const root = await getOpfsRoot();
+    if (!root || epoch !== this.#epoch) return undefined;
+    try {
+      let dir: OpfsDirectoryHandle | undefined;
+      let existed = false;
       try {
-        let dir: OpfsDirectoryHandle | undefined;
-        let existed = false;
-        try {
-          dir = await root.getDirectoryHandle(OPFS_DIR_NAME, { create: false });
-          existed = true;
-        } catch {
-          existed = false;
-        }
-        let storedIdentity: string | undefined;
-        if (dir) {
-          try {
-            const idHandle = await dir.getFileHandle(OPFS_IDENTITY_FILE);
-            const file = await idHandle.getFile();
-            storedIdentity = (file.text ? await file.text() : utf8Dec.decode(await file.arrayBuffer())).trim();
-          } catch {
-            storedIdentity = undefined;
-          }
-        }
-        if (epoch !== this.#epoch) return undefined;
-        if (storedIdentity !== this.#identityToken) {
-          // §11.2: identity changed, missing, or corrupt — wipe all prior persistent entries before serving any reads.
-          if (existed) {
-            try {
-              await root.removeEntry(OPFS_DIR_NAME, { recursive: true });
-            } catch {
-              // Ignore concurrent removal.
-            }
-          }
-          if (epoch !== this.#epoch) return undefined;
-          this.#trackedSizes.clear();
-          this.#trackedTotal = 0;
-          dir = await root.getDirectoryHandle(OPFS_DIR_NAME, { create: true });
-          const idHandle = await dir.getFileHandle(OPFS_IDENTITY_FILE, { create: true });
-          await writeOpfsFile(idHandle, this.#identityToken);
-          if (epoch !== this.#epoch) return undefined;
-        } else if (dir) {
+        dir = await root.getDirectoryHandle(OPFS_DIR_NAME, { create: false });
+        existed = true;
+      } catch {
+        existed = false;
+      }
+      const storedIdentity = dir ? await readOpfsIdentity(dir) : undefined;
+      if (epoch !== this.#epoch) return undefined;
+
+      if (storedIdentity === this.#identityToken && dir) {
+        if (!this.#initialized) {
           await this.#hydrateTracked(dir, epoch);
           if (epoch !== this.#epoch) return undefined;
         }
+        this.#dirHandle = dir;
+        this.#dirGen = opfsGeneration;
+        this.#initialized = true;
         return dir;
-      } catch {
-        if (this.#dirPromise === p) this.#dirPromise = undefined;
-        return undefined;
       }
-    })();
-    this.#dirPromise = p;
-    return p;
+
+      if (storedIdentity !== undefined && storedIdentity !== this.#identityToken && this.#initialized) {
+        // Another identity took ownership of the OPFS directory after this instance initialized:
+        // fence this stale instance rather than cross-wiping the active identity's cache (M-05).
+        return this.#fenceSuperseded();
+      }
+
+      // §11.2: fresh identity switch, or missing/corrupt identity.txt — wipe prior entries before serving any reads.
+      if (existed) {
+        try {
+          await root.removeEntry(OPFS_DIR_NAME, { recursive: true });
+        } catch {
+          // Ignore concurrent removal.
+        }
+      }
+      if (epoch !== this.#epoch) return undefined;
+      this.#trackedSizes.clear();
+      this.#entryTags.clear();
+      this.#trackedTotal = 0;
+      dir = await root.getDirectoryHandle(OPFS_DIR_NAME, { create: true });
+      const idHandle = await dir.getFileHandle(OPFS_IDENTITY_FILE, { create: true });
+      await writeOpfsFile(idHandle, this.#identityToken);
+      if (epoch !== this.#epoch) return undefined;
+      opfsGeneration++;
+      this.#dirHandle = dir;
+      this.#dirGen = opfsGeneration;
+      this.#initialized = true;
+      return dir;
+    } catch {
+      this.#dirHandle = undefined;
+      this.#dirGen = undefined;
+      return undefined;
+    }
   }
 
   /** Hydrate `#trackedSizes` and `#trackedTotal` from pre-existing OPFS entry files in oldest-first order (decision 0134). */
@@ -483,56 +524,57 @@ export class PersistentCache {
 
   async get<M>(cacheKey: string, nowMs: number): Promise<PersistentHit<M> | undefined> {
     const epoch = this.#epoch;
-    await this.#opQueue;
-    if (epoch !== this.#epoch) return undefined;
-    const dir = await this.#ensureDir(epoch);
-    if (!dir || epoch !== this.#epoch) return undefined;
-    const kHash = keyHashHex(cacheKey);
-    const fileName = `e_${kHash}.bin`;
-    try {
-      const handle = await dir.getFileHandle(fileName);
-      const buf = new Uint8Array(await (await handle.getFile()).arrayBuffer());
+    return enqueueOpfs(async () => {
       if (epoch !== this.#epoch) return undefined;
-      if (buf.byteLength < 8) {
-        await this.#removeQuiet(dir, fileName);
-        return undefined;
-      }
-      for (let i = 0; i < 4; i++) {
-        if (buf[i] !== OPFS_MAGIC[i]) {
+      const dir = await this.#ensureDir(epoch);
+      if (!dir || epoch !== this.#epoch) return undefined;
+      const kHash = keyHashHex(cacheKey);
+      const fileName = `e_${kHash}.bin`;
+      try {
+        const handle = await dir.getFileHandle(fileName);
+        const buf = new Uint8Array(await (await handle.getFile()).arrayBuffer());
+        if (epoch !== this.#epoch) return undefined;
+        if (buf.byteLength < 8) {
           await this.#removeQuiet(dir, fileName);
           return undefined;
         }
-      }
-      const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-      const headerLen = view.getUint32(4, false);
-      if (headerLen === 0 || 8 + headerLen > buf.byteLength) {
-        await this.#removeQuiet(dir, fileName);
+        for (let i = 0; i < 4; i++) {
+          if (buf[i] !== OPFS_MAGIC[i]) {
+            await this.#removeQuiet(dir, fileName);
+            return undefined;
+          }
+        }
+        const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        const headerLen = view.getUint32(4, false);
+        if (headerLen === 0 || 8 + headerLen > buf.byteLength) {
+          await this.#removeQuiet(dir, fileName);
+          return undefined;
+        }
+        const header = JSON.parse(utf8Dec.decode(buf.subarray(8, 8 + headerLen))) as {
+          readonly v?: number;
+          readonly keyHash?: string;
+          readonly expiresAt?: number;
+          readonly meta?: M;
+          readonly tags?: CacheEntryTags;
+        };
+        if (header.v !== 1 || header.keyHash !== kHash || typeof header.expiresAt !== "number" || header.expiresAt <= nowMs) {
+          await this.#removeQuiet(dir, fileName);
+          return undefined;
+        }
+        if (header.tags && epoch === this.#epoch) this.#entryTags.set(fileName, header.tags);
+        const payload = buf.slice(8 + headerLen);
+        if (epoch === this.#epoch) this.#touchTracked(fileName, buf.byteLength);
+        return { meta: unpackTagged(header.meta) as M, payload };
+      } catch {
         return undefined;
       }
-      const header = JSON.parse(utf8Dec.decode(buf.subarray(8, 8 + headerLen))) as {
-        readonly v?: number;
-        readonly keyHash?: string;
-        readonly expiresAt?: number;
-        readonly meta?: M;
-        readonly tags?: CacheEntryTags;
-      };
-      if (header.v !== 1 || header.keyHash !== kHash || typeof header.expiresAt !== "number" || header.expiresAt <= nowMs) {
-        await this.#removeQuiet(dir, fileName);
-        return undefined;
-      }
-      if (header.tags && epoch === this.#epoch) this.#entryTags.set(fileName, header.tags);
-      const payload = buf.slice(8 + headerLen);
-      if (epoch === this.#epoch) this.#touchTracked(fileName, buf.byteLength);
-      return { meta: unpackTagged(header.meta) as M, payload };
-    } catch {
-      return undefined;
-    }
+    });
   }
 
   async set<M>(cacheKey: string, meta: M, payload: Uint8Array, expiresAt: number, tags?: CacheEntryTags): Promise<void> {
     if (this.#maxBytes <= 0 || payload.byteLength > this.#maxBytes) return;
     const epoch = this.#epoch;
-    await this.#enqueue(async () => {
+    await enqueueOpfs(async () => {
       if (epoch !== this.#epoch) return;
       const dir = await this.#ensureDir(epoch);
       if (!dir || epoch !== this.#epoch) return;
@@ -594,7 +636,7 @@ export class PersistentCache {
       return;
     }
     const epoch = this.#epoch;
-    await this.#enqueue(async () => {
+    await enqueueOpfs(async () => {
       if (epoch !== this.#epoch) return;
       const dir = await this.#ensureDir(epoch);
       if (!dir || epoch !== this.#epoch) return;
@@ -640,17 +682,34 @@ export class PersistentCache {
   /** Clear all persisted cache entries (§11.2: called on `disconnect()`). */
   async clear(): Promise<void> {
     this.#epoch++;
-    this.#dirPromise = undefined;
+    this.#dirHandle = undefined;
+    this.#dirGen = undefined;
     this.#trackedSizes.clear();
     this.#entryTags.clear();
     this.#trackedTotal = 0;
-    await this.#enqueue(async () => {
-      this.#dirPromise = undefined;
+    const wasSuperseded = this.#superseded;
+    await enqueueOpfs(async () => {
+      this.#dirHandle = undefined;
+      this.#dirGen = undefined;
       this.#trackedSizes.clear();
       this.#entryTags.clear();
       this.#trackedTotal = 0;
+      if (wasSuperseded) return;
       const root = await getOpfsRoot();
       if (!root) return;
+      try {
+        const dir = await root.getDirectoryHandle(OPFS_DIR_NAME, { create: false });
+        const stored = await readOpfsIdentity(dir);
+        if (stored !== undefined && stored !== this.#identityToken) {
+          this.#fenceSuperseded();
+          return;
+        }
+      } catch {
+        this.#initialized = false;
+        return;
+      }
+      this.#initialized = false;
+      opfsGeneration++;
       try {
         await root.removeEntry(OPFS_DIR_NAME, { recursive: true });
       } catch {

@@ -38,6 +38,7 @@ import type {
   RoleOverlayInput,
   SourceMapEntry,
   Table as ResultTable,
+  TableInfo,
   TableName,
   Transport,
   TransportRequest,
@@ -184,6 +185,52 @@ export function formatInlineCell(value: unknown, rt: RType, colName: string): st
     const kRt = rt.key ?? t.String.rt;
     const vRt = rt.item ?? t.String.rt;
     return `{${mapEntries.map(([k, v]) => `${formatInlineCell(k, kRt, colName)}:${formatInlineCell(v, vRt, colName)}`).join(",")}}`;
+  }
+  if (rt.kind === "tuple") {
+    const elems = rt.elements;
+    if (!elems || elems.length === 0) {
+      fail("E-TYPE", `Inline column ${JSON.stringify(colName)} (${rt.text}) has no tuple elements.`);
+    }
+    const hasAllNames = Boolean(
+      rt.elementNames &&
+      rt.elementNames.length === elems.length &&
+      rt.elementNames.every((n): n is string => typeof n === "string"),
+    );
+    let rawItems: readonly unknown[];
+    if (Array.isArray(value)) {
+      if (value.length !== elems.length) {
+        fail("E-TYPE", `Inline column ${JSON.stringify(colName)} is ${rt.text} (length ${elems.length}), expected ${elems.length} elements, got ${value.length}.`);
+      }
+      rawItems = value;
+    } else if (hasAllNames && value !== null && typeof value === "object") {
+      const proto = Object.getPrototypeOf(value);
+      if (proto !== Object.prototype && proto !== null) {
+        fail("E-TYPE", `Inline column ${JSON.stringify(colName)} is ${rt.text}, expected a tuple array or plain object.`);
+      }
+      const rec = value as Record<string, unknown>;
+      const fieldNames = rt.elementNames as readonly string[];
+      const allowed = new Set(fieldNames);
+      for (const k of Object.keys(rec)) {
+        if (!allowed.has(k)) {
+          fail("E-TYPE", `Inline column ${JSON.stringify(colName)} has unexpected field ${JSON.stringify(k)} for ${rt.text} (expected fields: ${fieldNames.join(", ")}).`);
+        }
+      }
+      const ordered: unknown[] = [];
+      for (let i = 0; i < fieldNames.length; i++) {
+        const field = fieldNames[i]!;
+        if (Object.hasOwn(rec, field)) {
+          ordered.push(rec[field]);
+        } else if (elems[i]!.nullable) {
+          ordered.push(null);
+        } else {
+          fail("E-TYPE", `Inline column ${JSON.stringify(colName)} is missing required field ${JSON.stringify(field)} for ${rt.text}.`);
+        }
+      }
+      rawItems = ordered;
+    } else {
+      fail("E-TYPE", `Inline column ${JSON.stringify(colName)} is ${rt.text}, expected a tuple array${hasAllNames ? " or plain object" : ""}.`);
+    }
+    return `(${elems.map((elRt, i) => formatInlineCell(rawItems[i], elRt, rt.elementNames?.[i] ? `${colName}.${rt.elementNames[i]}` : `${colName}[${i}]`)).join(",")})`;
   }
   if (rt.kind === "float" && typeof value === "number" && !Number.isFinite(value)) {
     return Number.isNaN(value) ? "nan" : value > 0 ? "inf" : "-inf";
@@ -339,7 +386,7 @@ export function inferInlineSpecs(rows: readonly unknown[], what = "inline()"): R
   }
   const specs: Record<string, TypeSpecImpl> = Object.create(null) as Record<string, TypeSpecImpl>;
   for (const name of colNames) {
-    specs[name] = inferInlineColSpec(objects.map((rowObj) => rowObj[name]), name, what);
+    specs[name] = inferInlineColSpec(objects.map((rowObj) => (Object.hasOwn(rowObj, name) ? rowObj[name] : undefined)), name, what);
   }
   return specs;
 }
@@ -1014,8 +1061,19 @@ export function buildConnection(
   let inlineSeq = 0;
 
   let activeSnapshot: CatalogSnapshot = snapshot;
+  const openedTableInfos = new Map<string, TableInfo>();
   const baseCat = buildCatalog(snapshot, options.roles ? { roles: options.roles } : undefined) as Catalog;
   let activeCatalogVersion = baseCat.catalogVersion;
+
+  const isKnownEmptyMergeTree = (source: string): boolean => {
+    const tb = activeSnapshot.tables.find((t) => `${t.database}.${t.table}` === source) ?? openedTableInfos.get(source);
+    if (!tb || !/MergeTree$/.test(tb.engine) || tb.rows === undefined) return false;
+    try {
+      return BigInt(tb.rows) === 0n;
+    } catch {
+      return false;
+    }
+  };
 
   const checkConnected = (): void => {
     if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
@@ -1585,7 +1643,9 @@ export function buildConnection(
             tracker.decodeMs = decodeMs;
             finishTracked(tracker, undefined, persisted.payload.byteLength, restored.numRows, "persistent");
           }
-          return restored;
+          return WITH_META in (restored as unknown as Record<symbol, unknown>)
+            ? ((restored as unknown as TableImpl)[WITH_META]({}) as unknown as ResultTable)
+            : restored;
         } catch (err) {
           if (err instanceof ChdfError && err.code === "E-BUDGET") throw err;
           // Corrupt cached payload: fall through to live execution.
@@ -1765,7 +1825,7 @@ export function buildConnection(
     };
 
     const shouldPersist = Boolean(persistentCache && shouldWriteCache);
-    const { value: decoded, deduped } = await scheduler.run(
+    const { value: decoded, deduped, shared } = await scheduler.run(
       async (signal) => {
         const writeToken = shouldWriteCache ? beginCacheWrite(entryTags) : undefined;
         try {
@@ -1808,9 +1868,12 @@ export function buildConnection(
         const tracker = startTracked(customQueryId ?? decoded.meta.queryId, compiled.planHash, "collect", "inflight");
         finishTracked(tracker, undefined, stats?.wireBytes ?? 0, decoded.numRows, "inflight");
       }
-      if (decoded.meta.cache !== "inflight" && WITH_META in (decoded as unknown as Record<symbol, unknown>)) {
+      if (WITH_META in (decoded as unknown as Record<symbol, unknown>)) {
         return attachSem((decoded as unknown as TableImpl)[WITH_META]({ cache: "inflight" }) as unknown as ResultTable);
       }
+    }
+    if ((shared || shouldWriteCache) && WITH_META in (decoded as unknown as Record<symbol, unknown>)) {
+      return attachSem((decoded as unknown as TableImpl)[WITH_META]({}) as unknown as ResultTable);
     }
     return attachSem(decoded);
   }
@@ -2373,13 +2436,25 @@ export function buildConnection(
           let marks = 0n;
           let parts = 0;
           const estimated = new Set<string>();
-          for (let r = 0; r < res.rows; r++) {
-            estimated.add(`${String(res.columns[0]!.readValue(r))}.${String(res.columns[1]!.readValue(r))}`);
-            parts += Number(res.columns[2]!.readValue(r));
-            rows += BigInt(res.columns[3]!.readValue(r) as bigint | number);
-            marks += BigInt(res.columns[4]!.readValue(r) as bigint | number);
+          const hasEstimateSchema =
+            res.columns.length >= 5 &&
+            res.columns[0]?.info.name === "database" &&
+            res.columns[1]?.info.name === "table" &&
+            res.columns[2]?.info.name === "parts" &&
+            res.columns[3]?.info.name === "rows" &&
+            res.columns[4]?.info.name === "marks";
+          if (hasEstimateSchema) {
+            for (let r = 0; r < res.rows; r++) {
+              estimated.add(`${String(res.columns[0]!.readValue(r))}.${String(res.columns[1]!.readValue(r))}`);
+              parts += Number(res.columns[2]!.readValue(r));
+              rows += BigInt(res.columns[3]!.readValue(r) as bigint | number);
+              marks += BigInt(res.columns[4]!.readValue(r) as bigint | number);
+            }
           }
-          const est = withInspect({ rows, marks, parts, unknown: Object.freeze(sources.filter((s) => !estimated.has(s))) }, formatEstimate);
+          const unknown = Object.freeze(
+            hasEstimateSchema ? sources.filter((s) => !estimated.has(s) && !isKnownEmptyMergeTree(s)) : [...sources],
+          );
+          const est = withInspect({ rows, marks, parts, unknown }, formatEstimate);
           if (tracker) {
             tracker.codec = tracker.codec ?? response.codec;
             tracker.decodeMs = decodeMs;
@@ -3167,6 +3242,7 @@ export function buildConnection(
               const pulled = await introspectSnapshot(transport, capabilities, [dbStr], undefined, false, seqOpen);
               const found = pulled.tables.find((tb) => tb.database === dbStr && tb.table === tblStr);
               if (!found) fail("E-NAME", `Table ${dbStr}.${tblStr} was not found on the server.`);
+              openedTableInfos.set(`${found.database}.${found.table}`, found);
               let subSnap: CatalogSnapshot = pulled;
               let subCat = buildCatalog(subSnap, roles ? { roles } : undefined) as Catalog;
               let opened = (subCat.db as unknown as Record<string, Record<string, Table>>)[dbStr]![tblStr]!;
@@ -3255,7 +3331,7 @@ export function buildConnection(
         const formattedRows = rows.map((r, idx) => {
           if (r === null || typeof r !== "object" || Array.isArray(r)) fail("E-TYPE", `Inline row ${idx} must be an object.`);
           const obj = r as Record<string, unknown>;
-          return `(${cols.map((c) => formatInlineCell(obj[c.name], c.rt, c.name)).join(",")})`;
+          return `(${cols.map((c) => formatInlineCell(Object.hasOwn(obj, c.name) ? obj[c.name] : undefined, c.rt, c.name)).join(",")})`;
         });
         const pName = `inline_${inlineSeq++}`;
         const tupleArrayLiteral = `[${formattedRows.join(",")}]`;

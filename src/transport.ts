@@ -1331,14 +1331,14 @@ export class Scheduler {
   async run<T>(
     work: (signal: AbortSignal) => Promise<T>,
     options: { readonly key?: string; readonly slot?: string; readonly signal?: AbortSignal } = {},
-  ): Promise<{ readonly value: T; readonly deduped: boolean }> {
+  ): Promise<{ readonly value: T; readonly deduped: boolean; readonly shared?: boolean }> {
     const key = options.key;
     if (!key) {
       const { controller, wait, release } = this.#begin(options);
       try {
         if (wait) await wait;
         const value = await work(controller.signal);
-        return { value, deduped: false };
+        return { value, deduped: false, shared: false };
       } finally {
         release();
       }
@@ -1378,7 +1378,7 @@ export class Scheduler {
     }
 
     const activeEntry = entry;
-    return await new Promise<{ readonly value: T; readonly deduped: boolean }>((resolve, reject) => {
+    return await new Promise<{ readonly value: T; readonly deduped: boolean; readonly shared?: boolean }>((resolve, reject) => {
       let done = false;
       let subSlotCtrl: AbortController | undefined;
 
@@ -1430,7 +1430,7 @@ export class Scheduler {
           if (done) return;
           done = true;
           cleanup();
-          resolve({ value: value as T, deduped });
+          resolve({ value: value as T, deduped, shared: activeEntry.subscribers > 1 });
         },
         (err) => {
           if (done) return;

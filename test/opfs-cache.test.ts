@@ -968,3 +968,226 @@ test("L5, L6, L11 [fixture]: persistent OPFS cache serves scalar(), count(), exi
     await conn2.disconnect();
   });
 });
+
+test("L11 [fixture]: M-05 PersistentCache serializes concurrent identity switches without stale cross-wipes and queues expired get() eviction against concurrent set() (#656)", async () => {
+  // 1. Deterministic stale-#dirPromise / concurrent identity switch test (with deferred OPFS write hook).
+  await withMockOpfs(async (opfs) => {
+    const alice = new PersistentCache("alice-race", 4096);
+    const bob = new PersistentCache("bob-race", 4096);
+
+    await alice.set("shared", { owner: "alice" }, new Uint8Array([1, 2, 3]), 99_999);
+    // Bob switches identity -> wipes Alice and writes Bob's entry.
+    await bob.set("shared", { owner: "bob" }, new Uint8Array([4, 5, 6]), 99_999);
+
+    // Stale Alice attempts late set(), get(), invalidate(), and clear() (disconnect):
+    // MUST NOT leak Bob's entry, write into Bob's directory, or cross-wipe Bob's directory!
+    await alice.set("alice-late", { owner: "alice" }, new Uint8Array([9, 9]), 99_999);
+    assert.equal(await alice.get("shared", 100), undefined, "superseded identity must never read active identity's entry");
+    await alice.invalidate({ planHash: "any" });
+    await alice.clear();
+
+    const dir = opfs.rootNode.children.get("chdf-cache-v1");
+    assert.ok(dir && dir.kind === "directory", "stale Alice clear() must NOT cross-wipe Bob's OPFS directory");
+    const entryFiles = [...dir.children.keys()].filter((k) => k.startsWith("e_"));
+    assert.equal(entryFiles.length, 1, "stale Alice set() must NOT write entries into Bob's directory");
+    const bobHit = await bob.get<{ owner: string }>("shared", 100);
+    assert.equal(bobHit?.meta.owner, "bob");
+    assert.deepEqual([...bobHit!.payload], [4, 5, 6]);
+    await bob.clear();
+  });
+
+  // 2. Concurrent cold initialization race + expired get() vs concurrent set() race with deterministic async gates!
+  const files = new Map<string, { data: Uint8Array; mtime: number }>();
+  let dirExists = false;
+  let mSeq = 1;
+  let onIdWritePause: { hit: () => void; wait: Promise<void> } | undefined;
+  let onEntryReadPause: { hit: () => void; wait: Promise<void> } | undefined;
+
+  const makeFile = (name: string) => ({
+    kind: "file" as const,
+    name,
+    async getFile() {
+      const rec = files.get(name);
+      if (!rec) throw new Error(`NotFoundError: ${name}`);
+      const copy = new Uint8Array(rec.data);
+      return {
+        size: copy.byteLength,
+        lastModified: rec.mtime,
+        async arrayBuffer() {
+          if (name.startsWith("e_") && onEntryReadPause) {
+            const gate = onEntryReadPause;
+            onEntryReadPause = undefined;
+            gate.hit();
+            await gate.wait;
+          }
+          return copy.buffer;
+        },
+        async text() {
+          return new TextDecoder().decode(copy);
+        },
+      };
+    },
+    async createWritable() {
+      const chunks: Uint8Array[] = [];
+      return {
+        async write(data: Uint8Array | string) {
+          if (name === "identity.txt" && onIdWritePause) {
+            const gate = onIdWritePause;
+            onIdWritePause = undefined;
+            gate.hit();
+            await gate.wait;
+          }
+          chunks.push(typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data));
+        },
+        async close() {
+          const total = chunks.reduce((s, c) => s + c.byteLength, 0);
+          const merged = new Uint8Array(total);
+          let off = 0;
+          for (const c of chunks) {
+            merged.set(c, off);
+            off += c.byteLength;
+          }
+          files.set(name, { data: merged, mtime: ++mSeq });
+        },
+        async abort() {},
+      };
+    },
+  });
+
+  const makeDir = () => ({
+    kind: "directory" as const,
+    async getDirectoryHandle(name: string, opts?: { create?: boolean }) {
+      if (name !== "chdf-cache-v1") throw new Error("NotFoundError");
+      if (!dirExists) {
+        if (!opts?.create) throw new Error("NotFoundError");
+        dirExists = true;
+      }
+      return makeDir();
+    },
+    async getFileHandle(name: string, opts?: { create?: boolean }) {
+      if (!files.has(name)) {
+        if (!opts?.create) throw new Error("NotFoundError");
+        files.set(name, { data: new Uint8Array(0), mtime: ++mSeq });
+      }
+      return makeFile(name);
+    },
+    async removeEntry(name: string) {
+      if (name === "chdf-cache-v1") {
+        dirExists = false;
+        files.clear();
+      } else {
+        files.delete(name);
+      }
+    },
+    async *entries(): AsyncIterableIterator<[string, unknown]> {
+      for (const k of files.keys()) yield [k, makeFile(k)];
+    },
+  });
+
+  const prevDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    writable: true,
+    value: { storage: { getDirectory: async () => makeDir() } },
+  });
+  try {
+    // 2a. Pause Alice mid-way through identity.txt write while Bob switches identity and Alice queues a second write.
+    let releaseIdWrite!: () => void;
+    let idWriteHit!: () => void;
+    const idWriteHitPromise = new Promise<void>((r) => {
+      idWriteHit = r;
+    });
+    onIdWritePause = {
+      hit: idWriteHit,
+      wait: new Promise<void>((r) => {
+        releaseIdWrite = r;
+      }),
+    };
+
+    const alice2 = new PersistentCache("alice-concurrent", 4096);
+    const bob2 = new PersistentCache("bob-concurrent", 4096);
+    const pAlice1 = alice2.set("k-alice", { who: "a1" }, new Uint8Array([1]), 99_999);
+    await idWriteHitPromise;
+    const pBob = bob2.set("k-bob", { who: "b1" }, new Uint8Array([2, 3]), 99_999);
+    const pAlice2 = alice2.set("k-alice-2", { who: "a2" }, new Uint8Array([4]), 99_999);
+    releaseIdWrite();
+    await Promise.all([pAlice1, pBob, pAlice2]);
+
+    assert.equal(await alice2.get("k-alice", 100), undefined);
+    assert.equal(await alice2.get("k-alice-2", 100), undefined);
+    assert.equal(await alice2.get("k-bob", 100), undefined);
+    const bobRead = await bob2.get<{ who: string }>("k-bob", 100);
+    assert.equal(bobRead?.meta.who, "b1");
+    assert.deepEqual([...bobRead!.payload], [2, 3]);
+    assert.equal([...files.keys()].filter((k) => k.startsWith("e_")).length, 1, "only Bob's entry must remain");
+
+    // 2b. Expired get() pauses mid-read while concurrent set() writes a fresh value for the SAME key!
+    // Eviction MUST be serialized so the expired get() never deletes the freshly written entry!
+    await bob2.set("hot-key", { gen: 1 }, new Uint8Array([1, 1]), 1000);
+    let releaseRead!: () => void;
+    let readHit!: () => void;
+    const readHitPromise = new Promise<void>((r) => {
+      readHit = r;
+    });
+    onEntryReadPause = {
+      hit: readHit,
+      wait: new Promise<void>((r) => {
+        releaseRead = r;
+      }),
+    };
+
+    const pExpiredGet = bob2.get<{ gen: number }>("hot-key", 2000);
+    await readHitPromise;
+    const pFreshSet = bob2.set("hot-key", { gen: 2 }, new Uint8Array([7, 8, 9]), 99_999);
+    releaseRead();
+    const [expiredRes] = await Promise.all([pExpiredGet, pFreshSet]);
+    assert.equal(expiredRes, undefined, "expired get() must return undefined");
+
+    const afterRace = await bob2.get<{ gen: number }>("hot-key", 2000);
+    assert.ok(afterRace, "fresh set() must survive concurrent expired get() eviction");
+    assert.equal(afterRace.meta.gen, 2);
+    assert.deepEqual([...afterRace.payload], [7, 8, 9]);
+    await bob2.clear();
+  } finally {
+    if (prevDesc) Object.defineProperty(globalThis, "navigator", prevDesc);
+    else delete (globalThis as unknown as { navigator?: unknown }).navigator;
+  }
+});
+
+test("§9.7, §11.2, L6 [fixture]: M-06 detaching a persistent-promoted Table does not break peer MemoryCache hits (#656)", async () => {
+  await withMockOpfs(async () => {
+    const engine = getOpfsEngine();
+    const auth = { basic: { user: "carol", password: "pw" } } as const;
+    const conn1 = await connect({
+      url: "http://opfs-m06.invalid",
+      auth,
+      transport: engine.transport(),
+      databases: ["opfs_test"],
+      cache: { persistent: true },
+    });
+    await conn1.db["opfs_test"]!["items"]!.sortBy("id").cached("60s").collect();
+
+    const conn2 = await connect({
+      url: "http://opfs-m06.invalid",
+      auth,
+      transport: engine.transport(),
+      databases: ["opfs_test"],
+      cache: { persistent: true },
+    });
+    const q = conn2.db["opfs_test"]!["items"]!.sortBy("id").cached("60s");
+    const tPersistent = await q.collect();
+    const tMem = await q.collect();
+    assert.equal(tPersistent.meta.cache, "persistent");
+    assert.equal(tMem.meta.cache, "memory");
+
+    const bufs = tPersistent.detach();
+    structuredClone(bufs, { transfer: [...bufs] });
+    assert.throws(() => tPersistent.numRows, (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+    assert.equal(tMem.numRows, 4);
+    assert.deepEqual(tMem.col("id").toArray(), [1n, 2n, 3n, 4n]);
+
+    await conn2.disconnect();
+    await conn1.disconnect();
+  });
+});
+
