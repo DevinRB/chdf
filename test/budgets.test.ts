@@ -2,9 +2,12 @@
 // Exercises pure budget logic with synthetic measurements plus one live bundle-size check; never modifies BUDGETS.md.
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { ENTRY_POINTS, bundleCoreTypical, bundleEntry, gzipBytes, heldCompilers, measureSize, parseBudgets, parseDiagnostics, pin, verdict, type Budget } from "../tools/budgets.ts";
+import { build as esbuild } from "esbuild";
+import { ENTRY_POINTS, bundleCoreTypical, bundleEntry, guideTypesTrimPlugin, gzipBytes, heldCompilers, measureSize, parseBudgets, parseDiagnostics, pin, verdict, verifyPackTreeShaking, wkGeoJsonStubPlugin, type Budget } from "../tools/budgets.ts";
 import { CASES, wideTable } from "../tools/widecatalog.ts";
 
 const stated = parseBudgets(readFileSync("BUDGETS.md", "utf8"));
@@ -224,4 +227,68 @@ test("budgets: parseDiagnostics() handles both current and floor tsc outputs and
   assert.deepEqual([current.instantiations, current.checkSeconds, current.memoryKB, current.errors], [268877, 0.36, 95143, ""]);
   assert.deepEqual([floor.instantiations, floor.checkSeconds, floor.memoryKB, floor.errors], [303195, 1.52, 143305, ""]);
   assert.match(parseDiagnostics("a.ts(1,1): error TS2322: no\n").errors, /TS2322/);
+});
+
+test("budgets §3.2, L10 [fixture]: built dist/packs/*.js bundles tree-shake single-export imports cleanly and detect dynamic-shape leaks (#668)", async () => {
+  const root = process.cwd();
+  const tmp = mkdtempSync(join(tmpdir(), "chdf-pack-shake-"));
+  try {
+    copyFileSync(resolve(root, "package.json"), join(tmp, "package.json"));
+    await esbuild({
+      entryPoints: {
+        index: resolve(root, "src/index.ts"),
+        guide: resolve(root, "src/guide.ts"),
+        "guide/packs": resolve(root, "src/guide-packs.ts"),
+        arrow: resolve(root, "src/arrow.ts"),
+        sealed: resolve(root, "src/sealed.ts"),
+        seal: resolve(root, "src/seal.ts"),
+        "packs/qf": resolve(root, "src/packs/qf.ts"),
+        "packs/otel": resolve(root, "src/packs/otel.ts"),
+        "packs/macro": resolve(root, "src/packs/macro.ts"),
+        "packs/futures": resolve(root, "src/packs/futures.ts"),
+        "packs/analytics": resolve(root, "src/packs/analytics.ts"),
+        "packs/genai": resolve(root, "src/packs/genai.ts"),
+        "packs/ops": resolve(root, "src/packs/ops.ts"),
+        chdb: resolve(root, "src/chdb.ts"),
+        sources: resolve(root, "src/sources.ts"),
+        io: resolve(root, "src/io.ts"),
+        cli: resolve(root, "src/cli.ts"),
+      },
+      outdir: join(tmp, "dist"),
+      chunkNames: "chunks/[name]-[hash]",
+      bundle: true,
+      splitting: true,
+      format: "esm",
+      target: "es2022",
+      platform: "neutral",
+      mainFields: ["module", "main"],
+      external: ["node:*", "chdb"],
+      plugins: [guideTypesTrimPlugin, wkGeoJsonStubPlugin],
+      logLevel: "silent",
+    });
+
+    const results = await verifyPackTreeShaking(tmp);
+    assert.equal(results.length, 7);
+    const qf = results.find((r) => r.pack === "qf")!;
+    assert.ok(qf.singleGzip < 40_000, `built dist/packs/qf.js { sharpe } must stay < 40 KB gzip, got ${qf.singleGzip} B`);
+    assert.ok(qf.singleGzip < qf.fullGzip * 0.6, `built dist/packs/qf.js { sharpe } (${qf.singleGzip} B) must tree-shake < 60% of full (${qf.fullGzip} B)`);
+    const genai = results.find((r) => r.pack === "genai")!;
+    assert.ok(genai.singleGzip < 10_000, `built dist/packs/genai.js { genaiRoles } must stay < 10 KB gzip, got ${genai.singleGzip} B`);
+
+    // Inject a synthetic dynamic `.join(" ")` registration into the temporary `dist/packs/qf.js`
+    // and confirm `verifyPackTreeShaking()` rejects and names the leaked registration.
+    const qfPath = join(tmp, "dist", "packs", "qf.js");
+    const qfSrc = readFileSync(qfPath, "utf8");
+    writeFileSync(
+      qfPath,
+      qfSrc.replace(
+        "var sharpe =",
+        'var SYNTHETIC_KEYS = ["a", "b"];\nvar syntheticLeak = /* @__PURE__ */ takes("qf.syntheticLeak", `1 ${SYNTHETIC_KEYS.join(" ")}`, () => 1);\nvar sharpe =',
+      ),
+      "utf8",
+    );
+    await assert.rejects(() => verifyPackTreeShaking(tmp), /leaked unused pack registrations: qf\.syntheticLeak/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

@@ -263,6 +263,145 @@ export async function measureSize(): Promise<Record<string, number>> {
   };
 }
 
+export interface PackTreeShakeCase {
+  readonly pack: "qf" | "macro" | "futures" | "otel" | "analytics" | "genai" | "ops";
+  readonly exported: string;
+  readonly forbidden: readonly string[];
+  readonly maxGzipBytes?: number;
+}
+
+export interface PackTreeShakeMeasurement {
+  readonly pack: PackTreeShakeCase["pack"];
+  readonly exported: string;
+  readonly fullGzip: number;
+  readonly singleGzip: number;
+  readonly emptyBytes: number;
+  readonly registrations: readonly string[];
+}
+
+export interface VerifyPackTreeShakingOptions {
+  /** Specifier prefix before `<pack>` (default `"./dist/packs/"`; appends `".js"` unless starting with `@`). */
+  readonly specifierPrefix?: string;
+  /** Target platform passed to esbuild (default `"neutral"`). */
+  readonly platform?: "neutral" | "browser";
+}
+
+/** Single-export tree-shaking assertions across all 7 published domain packs (`dist/packs/*.js`, issue #668). */
+export const PUBLISHED_PACK_TREESHAKE_CASES: readonly PackTreeShakeCase[] = [
+  {
+    pack: "qf",
+    exported: "sharpe",
+    forbidden: ["stressGrid", "buildStressGrid", "bsGreeks", "mertonInvert", "zSpread", "parkinsonVol"],
+    maxGzipBytes: 40_000,
+  },
+  {
+    pack: "macro",
+    exported: "fisherRealRate",
+    forbidden: ["vintageAsOf", "buildVintageAsOf", "convertCurrency", "maturityWall", "regimeAttribution"],
+  },
+  {
+    pack: "futures",
+    exported: "rollYield",
+    forbidden: ["panamaAdjust", "cheapestToDeliver", "continuousReturns", "seasonalZScore", "cotIndex"],
+  },
+  {
+    pack: "otel",
+    exported: "apdex",
+    forbidden: ["serviceDependencies", "buildServiceDependencies", "redMetrics", "sloSummary", "logSummary", "correlateLogs"],
+  },
+  {
+    pack: "analytics",
+    exported: "abTest",
+    forbidden: ["funnel", "retention", "sessionize", "dauMau", "attribution"],
+  },
+  {
+    pack: "genai",
+    exported: "genaiRoles",
+    forbidden: ["costAttribution", "buildCostAttribution", "tokenUsage", "latencyMetrics", "evalSummary", "agentTraceTree"],
+    maxGzipBytes: 10_000,
+  },
+  {
+    pack: "ops",
+    exported: "activeMerges",
+    forbidden: ["queryLogSummary", "slowQueries", "fullScanQueries", "partHealth", "replicaHealth"],
+  },
+];
+
+/**
+ * Verifies that every published `dist/packs/*.js` bundle tree-shakes cleanly on single-export imports (#668):
+ * - Empty import emits 0 bytes (module is side-effect-free).
+ * - Unminified single-export bundle retains only `${pack}.${exported}` (zero leaked sibling `takes`/`dualFrame` registrations or forbidden symbols).
+ * - Minified single-export gzip size stays strictly below the full pack bundle and any configured ceiling (`qf` `{ sharpe } <= 40 000 B`).
+ */
+export async function verifyPackTreeShaking(
+  resolveDir: string,
+  options: VerifyPackTreeShakingOptions = {},
+): Promise<readonly PackTreeShakeMeasurement[]> {
+  const prefix = options.specifierPrefix ?? "./dist/packs/";
+  const suffix = prefix.startsWith("@") ? "" : ".js";
+  const platform = options.platform ?? "neutral";
+  const mainFields = platform === "browser" ? ["browser", "module", "main"] : ["module", "main"];
+  const problems: string[] = [];
+
+  const measurements = await Promise.all(
+    PUBLISHED_PACK_TREESHAKE_CASES.map(async (c): Promise<PackTreeShakeMeasurement> => {
+      const spec = `${prefix}${c.pack}${suffix}`;
+      const common = {
+        bundle: true,
+        treeShaking: true,
+        format: "esm" as const,
+        target: "es2022",
+        platform,
+        mainFields,
+        write: false as const,
+        logLevel: "silent" as const,
+      };
+      const [fullRes, singleMinRes, singleUnminRes, emptyRes] = await Promise.all([
+        build({ ...common, minify: true, stdin: { contents: `export * from ${JSON.stringify(spec)};\n`, resolveDir, loader: "js" } }),
+        build({ ...common, minify: true, stdin: { contents: `export { ${c.exported} } from ${JSON.stringify(spec)};\n`, resolveDir, loader: "js" } }),
+        build({ ...common, minify: false, stdin: { contents: `export { ${c.exported} } from ${JSON.stringify(spec)};\n`, resolveDir, loader: "js" } }),
+        build({ ...common, minify: true, stdin: { contents: `import ${JSON.stringify(spec)};\n`, resolveDir, loader: "js" } }),
+      ]);
+      const fullGzip = gzipBytes(fullRes.outputFiles![0]!.contents);
+      const singleGzip = gzipBytes(singleMinRes.outputFiles![0]!.contents);
+      const emptyBytes = emptyRes.outputFiles![0]!.contents.byteLength;
+      const unminText = singleUnminRes.outputFiles![0]!.text;
+
+      const regRe = new RegExp(`\\b(?:takes|dualFrame)\\d*\\(\\s*"(${c.pack}\\.[A-Za-z0-9_]+)"`, "g");
+      const registrations = [...new Set([...unminText.matchAll(regRe)].map((m) => m[1]!))].sort();
+      const expectedReg = `${c.pack}.${c.exported}`;
+
+      if (emptyBytes !== 0) {
+        problems.push(`${spec}: empty import emitted ${emptyBytes} B (expected 0 B; top-level side-effect leak).`);
+      }
+      const leakedRegs = registrations.filter((r) => r !== expectedReg);
+      if (leakedRegs.length > 0) {
+        problems.push(`${spec} { ${c.exported} }: leaked unused pack registrations: ${leakedRegs.join(", ")}.`);
+      }
+      if (!registrations.includes(expectedReg)) {
+        problems.push(`${spec} { ${c.exported} }: missing expected registration ${expectedReg} in unminified bundle (found [${registrations.join(", ")}]).`);
+      }
+      for (const name of c.forbidden) {
+        if (new RegExp(`\\b${name}\\b`).test(unminText)) {
+          problems.push(`${spec} { ${c.exported} }: leaked unused symbol ${name}.`);
+        }
+      }
+      if (singleGzip >= fullGzip) {
+        problems.push(`${spec} { ${c.exported} }: single-export gzip (${singleGzip} B) was not smaller than full pack (${fullGzip} B).`);
+      }
+      if (c.maxGzipBytes !== undefined && singleGzip > c.maxGzipBytes) {
+        problems.push(`${spec} { ${c.exported} }: single-export gzip (${singleGzip} B) exceeds ceiling ${c.maxGzipBytes} B.`);
+      }
+      return { pack: c.pack, exported: c.exported, fullGzip, singleGzip, emptyBytes, registrations };
+    }),
+  );
+
+  if (problems.length > 0) {
+    throw new Error(`Published pack tree-shaking verification failed:\n- ${problems.join("\n- ")}`);
+  }
+  return measurements;
+}
+
 // ---------------------------------------------------------------------------
 // Type-check cost
 // ---------------------------------------------------------------------------

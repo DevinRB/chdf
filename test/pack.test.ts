@@ -16,6 +16,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { build as esbuild } from "esbuild";
+import { verifyPackTreeShaking } from "../tools/budgets.ts";
 import { buildDist, verifyDist } from "../tools/build.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -846,6 +847,17 @@ export { walkArrowStream } from "@chdf/chdf/arrow";
     const sealedInputs = Object.keys(sealedBundle.metafile.inputs);
     assert.equal(sealedInputs.some((p) => p.endsWith("/dist/arrow.js") || p.endsWith("/dist/index.js")), false, `sealed consumer pulled arrow/index: ${sealedInputs.join(", ")}`);
     assert.equal(sealedBundle.outputFiles[0]!.text.includes("registerArrowCodec"), false, "sealed consumer must not pull registerArrowCodec");
+
+    // 5d. Published domain-pack tree-shaking (#668): single-export imports across all 7 packs drop
+    // unused sibling transforms and keep `{ sharpe }` strictly below the 40 KB gzip ceiling.
+    const packShake = await verifyPackTreeShaking(consumer, {
+      specifierPrefix: "@chdf/chdf/packs/",
+      platform: "browser",
+    });
+    const qfShake = packShake.find((m) => m.pack === "qf");
+    assert.ok(qfShake, "missing qf pack tree-shaking measurement");
+    assert.ok(qfShake.singleGzip < 40_000, `expected @chdf/chdf/packs/qf { sharpe } < 40 KB gzip, got ${qfShake.singleGzip}`);
+    assert.ok(qfShake.singleGzip < qfShake.fullGzip * 0.6, `expected @chdf/chdf/packs/qf { sharpe } (${qfShake.singleGzip} B) < 60% of full (${qfShake.fullGzip} B)`);
 
     // 6. Consumer TypeScript type-check against BOTH TS 5.0 (floor) and TS 7.0 (current)!
     writeFileSync(

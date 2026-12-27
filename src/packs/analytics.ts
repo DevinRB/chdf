@@ -80,7 +80,7 @@ const lit = literal as unknown as typeof C.lit;
 const when = whenImpl as unknown as typeof C.when;
 const asc = ascSpec as unknown as typeof C.asc;
 
-const WEEK_NS = 7n * DAY_NS;
+const WEEK_NS = 604_800_000_000_000n;
 const MAX_FUNNEL_STEPS = 32;
 const MAX_RETENTION_PERIODS = 60;
 

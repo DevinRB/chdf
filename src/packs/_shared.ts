@@ -16,7 +16,7 @@ const t = tImpl as unknown as TypeSpecs;
 const lit = literal as unknown as typeof C.lit;
 
 /** `1 / sqrt(2)`, shared by `qf.normCdf` and `analytics.abTest`. */
-export const INV_SQRT_2: number = 1 / Math.SQRT2;
+export const INV_SQRT_2: number = 0.7071067811865475;
 
 /** Nanoseconds in 24 hours (`86_400_000_000_000n`). */
 export const DAY_NS: bigint = 86_400_000_000_000n;

@@ -426,9 +426,22 @@ function durationMsExpr(
   return scaledMsExpr(col, unit, "ns", label);
 }
 
-const TRACE_COLS = "on time traceId spanId parentSpanId service spanName duration durationUnit status errorCode";
-const LOG_COLS = "on time traceId spanId service severityText severityNumber";
-const SERVICE_DEP_KEYS: readonly string[] = `${TRACE_COLS} includeSelfCalls quantiles approx`.split(" ");
+const SERVICE_DEP_KEYS = [
+  "on",
+  "time",
+  "traceId",
+  "spanId",
+  "parentSpanId",
+  "service",
+  "spanName",
+  "duration",
+  "durationUnit",
+  "status",
+  "errorCode",
+  "includeSelfCalls",
+  "quantiles",
+  "approx",
+] as const;
 
 function resolveTraceEntityCols(
   frame: AnyFrame,
@@ -508,7 +521,7 @@ function filterSpanKindsIfPresent<S extends Schema>(
 /** Standard OpenTelemetry trace table role overlay (`eventTime`, unique `(TraceId, SpanId)` `entityKeys`, non-additive `Duration`). */
 export const traceRoles: (opts?: OtelTraceColumns) => ScopedRoles<never> = /* @__PURE__ */ takes(
   "otel.traceRoles",
-  `1 ${TRACE_COLS}`,
+  "1 on time traceId spanId parentSpanId service spanName duration durationUnit status errorCode",
   (opts: OtelTraceColumns = {}): ScopedRoles<never> => {
     const timeCol = ident(resolveTimeAlias(opts.on, opts.time, "otel.traceRoles", "time") ?? "Timestamp");
     const traceIdCol = ident(opts.traceId ?? "TraceId");
@@ -537,7 +550,7 @@ export const traceRoles: (opts?: OtelTraceColumns) => ScopedRoles<never> = /* @_
 /** Standard OpenTelemetry log table role overlay (`eventTime`, `entityKeys`). */
 export const logRoles: (opts?: OtelLogColumns) => ScopedRoles<never> = /* @__PURE__ */ takes(
   "otel.logRoles",
-  `1 ${LOG_COLS}`,
+  "1 on time traceId spanId service severityText severityNumber",
   (opts: OtelLogColumns = {}): ScopedRoles<never> => {
     const timeCol = ident(resolveTimeAlias(opts.on, opts.time, "otel.logRoles", "time") ?? "Timestamp");
     const serviceCol = ident(opts.service ?? "ServiceName");
@@ -639,7 +652,7 @@ export const slowSpans: {
   <S extends Schema = DynamicSchema>(opts: SlowSpansOptions): FrameFn<S, PackSingleFloat<S, "duration_ms">>;
 } = /* @__PURE__ */ dualFrame(
   "otel.slowSpans",
-  `${TRACE_COLS} thresholdMs limit perService`,
+  "on time traceId spanId parentSpanId service spanName duration durationUnit status errorCode thresholdMs limit perService",
   <S extends Schema = DynamicSchema>(opts: SlowSpansOptions): FrameFn<S, PackSingleFloat<S, "duration_ms">> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "otel.slowSpans() takes an options record.");
     if (typeof opts.thresholdMs !== "number" || !Number.isFinite(opts.thresholdMs) || opts.thresholdMs < 0) {
@@ -717,7 +730,7 @@ export const redMetrics: {
   ): FrameFn<S, RedMetricsSchema<S, By, BucketAs, Quantiles, Service>>;
 } = /* @__PURE__ */ dualFrame(
   "otel.redMetrics",
-  `${TRACE_COLS} every tz bucketAs by spanKind spanKindCol quantiles approx`,
+  "on time traceId spanId parentSpanId service spanName duration durationUnit status errorCode every tz bucketAs by spanKind spanKindCol quantiles approx",
   <
     S extends Schema = DynamicSchema,
     const By extends string | readonly string[] | undefined = undefined,
@@ -869,7 +882,7 @@ export const sloSummary: {
   ): FrameFn<S, SloSummarySchema<S, By, Quantiles, Service, Approx>>;
 } = /* @__PURE__ */ dualFrame(
   "otel.sloSummary",
-  `${TRACE_COLS} by objective maxLatencyMs spanKind spanKindCol quantiles approx`,
+  "on time traceId spanId parentSpanId service spanName duration durationUnit status errorCode by objective maxLatencyMs spanKind spanKindCol quantiles approx",
   <
     S extends Schema = DynamicSchema,
     const By extends string | readonly string[] | undefined = undefined,
@@ -990,7 +1003,7 @@ export const traceSummary: {
   ): FrameFn<S, TraceSummarySchema<S, TraceId, SpanName>>;
 } = /* @__PURE__ */ dualFrame(
   "otel.traceSummary",
-  TRACE_COLS,
+  "on time traceId spanId parentSpanId service spanName duration durationUnit status errorCode",
   <
     S extends Schema = DynamicSchema,
     const TraceId extends string | undefined = undefined,
@@ -1163,7 +1176,7 @@ export interface ServiceDependenciesFn {
  */
 export const serviceDependencies: ServiceDependenciesFn = /* @__PURE__ */ takes(
   "otel.serviceDependencies",
-  `2 ${TRACE_COLS} includeSelfCalls quantiles approx`,
+  "2 on time traceId spanId parentSpanId service spanName duration durationUnit status errorCode includeSelfCalls quantiles approx",
   ((...args: unknown[]): unknown => {
     if (args.length === 0) {
       return (frame: AnyFrame) => buildServiceDependencies(frame, {});
@@ -1229,7 +1242,7 @@ export const logSummary: {
   ): FrameFn<S, LogSummarySchema<S, By, BucketAs, Service>>;
 } = /* @__PURE__ */ dualFrame(
   "otel.logSummary",
-  `${LOG_COLS} every tz bucketAs by`,
+  "on time traceId spanId service severityText severityNumber every tz bucketAs by",
   <
     S extends Schema = DynamicSchema,
     const By extends string | readonly string[] | undefined = undefined,

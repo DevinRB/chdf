@@ -1022,7 +1022,7 @@ export interface VintageAsOfFn {
  */
 export const vintageAsOf: VintageAsOfFn = /* @__PURE__ */ takes(
   "macro.vintageAsOf",
-  `3 ${VINTAGE_ASOF_KEYS.join(" ")}`,
+  "3 on asOf publishedAt periodDate latestPeriod recordedAt recordedAsOf vintagePolicy by tolerance allowExact strictBefore how tieBreak suffix",
   ((...args: unknown[]): unknown => {
     if (args.length === 0) {
       requireFrame(undefined, "macro.vintageAsOf", "base");

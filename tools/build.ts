@@ -23,7 +23,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { build, type Plugin } from "esbuild";
 import ts from "ts-floor";
-import { guideTypesTrimPlugin, wkGeoJsonStubPlugin } from "./budgets.ts";
+import { guideTypesTrimPlugin, verifyPackTreeShaking, wkGeoJsonStubPlugin } from "./budgets.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const DIST = resolve(ROOT, "dist");
@@ -1417,6 +1417,10 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
   if (guideText.includes('"binary":') || guideText.includes('"unary":')) {
     throw new Error("dist/guide.js must not bundle unused types.binary / types.unary tables");
   }
+
+  // Verify published `dist/packs/*.js` tree-shaking (#668): single-export imports must eliminate
+  // unused sibling registrations and keep `{ sharpe }` within the 40 KB gzip ceiling.
+  await verifyPackTreeShaking(ROOT);
 
   const tmpDir = mkdtempSync(join(tmpdir(), "chdf-verify-dts-"));
   try {

@@ -25,7 +25,7 @@ import { lit, t, when } from "./helpers.ts";
 
 // Black-Scholes-Merton normal PDF/CDF, European option pricing & analytical Greeks.
 
-const INV_SQRT_2PI = 1 / /* @__PURE__ */ Math.sqrt(2 * Math.PI);
+const INV_SQRT_2PI = 0.3989422804014327; // 1 / Math.sqrt(2 * Math.PI)
 
 /** Standard normal PDF: `exp(-0.5 * x^2) / sqrt(2 * pi)` as a core Float64 `Expr`. */
 export const normPdf: (x: QfNumInput) => QfFloatExpr = /* @__PURE__ */ takes("qf.normPdf", 1, (x: QfNumInput): QfFloatExpr => {

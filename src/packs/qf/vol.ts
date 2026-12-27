@@ -39,8 +39,8 @@ import { asc, clampExpr, lit, t, when } from "./helpers.ts";
 
 // Volatility surface, term-structure, regime & sizing analytics (decision 0115).
 
-const SQRT_2_OVER_PI = /* @__PURE__ */ Math.sqrt(2 / Math.PI);
-const PARKINSON_DENOM = 4 * Math.LN2;
+const SQRT_2_OVER_PI = 0.7978845608028654; // Math.sqrt(2 / Math.PI)
+const PARKINSON_DENOM = 2.772588722239781; // 4 * Math.LN2
 
 /**
  * Forward volatility between `nearTime` and `farTime` from variance additivity:
