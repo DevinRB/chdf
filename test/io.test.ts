@@ -1435,4 +1435,37 @@ test("L5, L10 [fixture]: Table.toSerializableRows, toJson, toCsv, toNdjson match
   assert.equal(empty.toCsv({ header: false }), "");
 });
 
+test("L4, L5 [fixture]: fromRows/fromCsv/fromJson/fromNdjson round-trip IPv4, IPv6, Enum8/16, FixedString(N), Nullable, and LowCardinality through toArrow()/fromArrow() (#653)", () => {
+  const schema = {
+    ip4: t.IPv4,
+    ip6: t.IPv6,
+    e8: t.Enum8("a", "b"),
+    e16: t.Enum16({ neg: -500, pos: 500 }),
+    fs: t.FixedString(4),
+    lc_ip4: t.LowCardinality(t.IPv4),
+    lc_nip4: t.LowCardinality(t.Nullable(t.IPv4)),
+    n_fs: t.Nullable(t.FixedString(4)),
+  } as const;
 
+  const rows = [
+    { ip4: "127.0.0.1", ip6: "2001:db8::1", e8: "a", e16: "neg", fs: "a", lc_ip4: "127.0.0.1", lc_nip4: null, n_fs: null },
+    { ip4: "10.0.0.2", ip6: "::ffff:192.0.2.1", e8: "b", e16: "pos", fs: "bc", lc_ip4: "10.0.0.2", lc_nip4: "192.168.0.1", n_fs: "xy" },
+  ];
+
+  for (const [label, tbl] of [
+    ["fromRows", fromRows(rows, { columns: schema })],
+    ["fromJson", fromJson(JSON.stringify(rows), { columns: schema })],
+    ["fromNdjson", fromNdjson(rows.map((r) => JSON.stringify(r)).join("\n"), { columns: schema })],
+    ["fromCsv", fromCsv("ip4,ip6,e8,e16,fs,lc_ip4,lc_nip4,n_fs\n127.0.0.1,2001:db8::1,a,neg,a,127.0.0.1,,\n10.0.0.2,::ffff:192.0.2.1,b,pos,bc,10.0.0.2,192.168.0.1,xy", { columns: schema })],
+  ] as const) {
+    const rt = fromArrow(tbl.toArrow());
+    assert.deepEqual(rt.col("ip4").toArray(), ["127.0.0.1", "10.0.0.2"], `${label} ip4`);
+    assert.deepEqual(rt.col("ip6").toArray(), ["2001:db8::1", "::ffff:192.0.2.1"], `${label} ip6`);
+    assert.deepEqual(rt.col("e8").toArray(), ["a", "b"], `${label} e8`);
+    assert.deepEqual(rt.col("e16").toArray(), ["neg", "pos"], `${label} e16`);
+    assert.deepEqual(rt.col("fs").toArray(), ["a\0\0\0", "bc\0\0"], `${label} fs`);
+    assert.deepEqual(rt.col("lc_ip4").toArray(), ["127.0.0.1", "10.0.0.2"], `${label} lc_ip4`);
+    assert.deepEqual(rt.col("lc_nip4").toArray(), [null, "192.168.0.1"], `${label} lc_nip4`);
+    assert.deepEqual(rt.col("n_fs").toArray(), [null, "xy\0\0"], `${label} n_fs`);
+  }
+});

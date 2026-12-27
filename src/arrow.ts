@@ -38,7 +38,15 @@ import {
   unwrapDtype,
   type ColumnInit,
 } from "./result.ts";
-import { formatIpv4, formatIpv6Bytes, parseDtype } from "./dtype.ts";
+import {
+  formatIpv4,
+  formatIpv6Bytes,
+  formatUuidBigEndian,
+  parseDtype,
+  parseIpv4,
+  writeIpv6Bytes,
+  writeUuidBigEndian,
+} from "./dtype.ts";
 
 const quoteLabel = (label: string): string => `'${label.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
 
@@ -898,24 +906,6 @@ function ensureCodecs(): void {
 
 // ---- Formatting helpers -----------------------------------------------------
 
-const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
-
-/** ClickHouse ArrowStream UUID layout: standard RFC-4122 big-endian 16 bytes. */
-function formatUuidBigEndian(buf: Uint8Array, offset: number): string {
-  const b = (i: number): string => HEX[buf[offset + i]!]!;
-  return `${b(0)}${b(1)}${b(2)}${b(3)}-${b(4)}${b(5)}-${b(6)}${b(7)}-${b(8)}${b(9)}-${b(10)}${b(11)}${b(12)}${b(13)}${b(14)}${b(15)}`;
-}
-
-/** Parse a canonical 36-char UUID string into 16 big-endian bytes at `out[offset..]`. */
-function writeUuidBigEndian(uuid: string, out: Uint8Array, offset: number): void {
-  let idx = 0;
-  for (let i = 0; i < uuid.length && idx < 16; i++) {
-    if (uuid.charCodeAt(i) === 45) continue; // '-'
-    out[offset + idx++] = parseInt(uuid.slice(i, i + 2), 16);
-    i++;
-  }
-}
-
 const formatTupleMemberName = (name: string): string =>
   /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : `\`${name.replace(/`/g, "``")}\``;
 
@@ -1306,6 +1296,82 @@ function foldDictValidity(
   return nulls === 0 ? { nullCount: 0 } : { validity: out, nullCount: nulls };
 }
 
+const EMPTY_U8 = new Uint8Array(0);
+
+function sliceBitmap(src: Uint8Array, start: number, len: number): Uint8Array {
+  if (len === 0) return EMPTY_U8;
+  if ((start & 7) === 0) return src.subarray(start >> 3, (start + len + 7) >> 3);
+  const out = new Uint8Array((len + 7) >> 3);
+  for (let i = 0; i < len; i++) {
+    const s = start + i;
+    if (((src[s >> 3]! >> (s & 7)) & 1) === 1) out[i >> 3]! |= 1 << (i & 7);
+  }
+  return out;
+}
+
+function sliceValidity(
+  batch: FlBatch,
+  start: number,
+  len: number,
+): { readonly validity?: Uint8Array; readonly nullCount: number } {
+  if (batch.nullCount === 0 || len === 0 || !batch.validity || batch.validity.byteLength === 0) {
+    return { nullCount: 0 };
+  }
+  const src = batch.validity;
+  let nullCount = 0;
+  for (let i = 0; i < len; i++) {
+    const s = start + i;
+    if (((src[s >> 3]! >> (s & 7)) & 1) === 0) nullCount++;
+  }
+  if (nullCount === 0) return { nullCount: 0 };
+  return { validity: sliceBitmap(src, start, len), nullCount };
+}
+
+/** Return a logical view of `[start, end)` from a Flechette batch (zero-copy when unshifted). */
+function sliceFlBatch(arrowType: any, batch: FlBatch, start: number, end: number): FlBatch {
+  if (start === 0 && end === batch.length) return batch;
+  const len = end - start;
+  const tid = arrowType.typeId as number;
+  if (tid === Type.Null) return { length: len, nullCount: len };
+
+  const val = sliceValidity(batch, start, len);
+  const base = val.validity ? { length: len, nullCount: val.nullCount, validity: val.validity } : { length: len, nullCount: 0 };
+
+  if (tid === Type.Dictionary) {
+    return {
+      ...base,
+      values: (batch.values as NumericTypedArray).subarray(start, end),
+      ...(batch.dictionary ? { dictionary: batch.dictionary } : {}),
+    };
+  }
+  if (tid === Type.Bool) {
+    return { ...base, values: batch.values ? sliceBitmap(batch.values as Uint8Array, start, len) : EMPTY_U8 };
+  }
+  if (tid === Type.Int || tid === Type.Float || tid === Type.Date || tid === Type.Timestamp) {
+    return { ...base, values: (batch.values as NumericTypedArray).subarray(start, end) };
+  }
+  if (tid === Type.Decimal) {
+    const bw = Number(arrowType.bitWidth);
+    const stride = bw === 256 ? 4 : bw === 128 ? 2 : 1;
+    return { ...base, values: (batch.values as NumericTypedArray).subarray(start * stride, end * stride) };
+  }
+  if (tid === Type.FixedSizeBinary) {
+    const stride = Number(arrowType.stride);
+    return { ...base, values: (batch.values as Uint8Array).subarray(start * stride, end * stride) };
+  }
+  if (tid === Type.Utf8 || tid === Type.LargeUtf8 || tid === Type.Binary || tid === Type.LargeBinary) {
+    return { ...base, offsets: batch.offsets!.subarray(start, end + 1), values: batch.values };
+  }
+  if (tid === Type.List || tid === Type.LargeList || tid === Type.Map) {
+    return { ...base, offsets: batch.offsets!.subarray(start, end + 1), ...(batch.children ? { children: batch.children } : {}) };
+  }
+  if (tid === Type.Struct) {
+    const fields = arrowType.children as readonly FlField[];
+    return { ...base, children: fields.map((f, idx) => sliceFlBatch(f.type, batch.children![idx]!, start, end)) };
+  }
+  fail("E-CAPABILITY", `Unsupported Arrow data type id ${tid}.`);
+}
+
 function decodeArrowBatches(
   arrowType: any,
   batches: readonly FlBatch[],
@@ -1685,14 +1751,30 @@ function decodeArrowBatches(
     for (const b of batches) {
       if (b.length === 0) continue;
       const srcOff = b.offsets!;
+      if (srcOff.length <= b.length) {
+        fail("E-STREAM-TRUNCATED", `Arrow List offsets buffer length ${srcOff.length} is shorter than batch length + 1 (${b.length + 1}).`);
+      }
       const startOff = Number(srcOff[0]!);
+      const endOff = Number(srcOff[b.length]!);
       const child = b.children![0]!;
-      childBatches.push(child);
+      if (startOff < 0 || endOff < startOff || endOff > child.length) {
+        fail("E-STREAM-TRUNCATED", `Arrow List offsets [${startOff}, ${endOff}] out of bounds for child length ${child.length}.`);
+      }
+      const sliceLen = endOff - startOff;
+      if (sliceLen > 0) {
+        childBatches.push(sliceFlBatch(itemField.type, child, startOff, endOff));
+      }
+      let prev = startOff;
       for (let i = 1; i <= b.length; i++) {
-        mergedOffsets[rowPos + i] = elemPos + (Number(srcOff[i]!) - startOff);
+        const cur = Number(srcOff[i]!);
+        if (cur < prev || cur > endOff) {
+          fail("E-STREAM-TRUNCATED", `Arrow List offsets are not monotonic at index ${i}.`);
+        }
+        prev = cur;
+        mergedOffsets[rowPos + i] = elemPos + (cur - startOff);
       }
       rowPos += b.length;
-      elemPos += child.length;
+      elemPos += sliceLen;
     }
     const childDec = decodeArrowBatches(itemField.type, childBatches, elemPos, itemDtype, dictCache);
     const extra = new Set<ArrayBuffer>([mergedOffsets.buffer as ArrayBuffer]);
@@ -1731,15 +1813,33 @@ function decodeArrowBatches(
     for (const b of batches) {
       if (b.length === 0) continue;
       const srcOff = b.offsets!;
+      if (srcOff.length <= b.length) {
+        fail("E-STREAM-TRUNCATED", `Arrow Map offsets buffer length ${srcOff.length} is shorter than batch length + 1 (${b.length + 1}).`);
+      }
       const startOff = Number(srcOff[0]!);
+      const endOff = Number(srcOff[b.length]!);
       const entriesBatch = b.children![0]!;
-      keyBatches.push(entriesBatch.children![0]!);
-      valBatches.push(entriesBatch.children![1]!);
+      const keyBatch = entriesBatch.children![0]!;
+      const valBatch = entriesBatch.children![1]!;
+      if (startOff < 0 || endOff < startOff || endOff > entriesBatch.length || endOff > keyBatch.length || endOff > valBatch.length) {
+        fail("E-STREAM-TRUNCATED", `Arrow Map offsets [${startOff}, ${endOff}] out of bounds for entries length ${entriesBatch.length}.`);
+      }
+      const sliceLen = endOff - startOff;
+      if (sliceLen > 0) {
+        keyBatches.push(sliceFlBatch(keyField.type, keyBatch, startOff, endOff));
+        valBatches.push(sliceFlBatch(valField.type, valBatch, startOff, endOff));
+      }
+      let prev = startOff;
       for (let i = 1; i <= b.length; i++) {
-        mergedOffsets[rowPos + i] = entryPos + (Number(srcOff[i]!) - startOff);
+        const cur = Number(srcOff[i]!);
+        if (cur < prev || cur > endOff) {
+          fail("E-STREAM-TRUNCATED", `Arrow Map offsets are not monotonic at index ${i}.`);
+        }
+        prev = cur;
+        mergedOffsets[rowPos + i] = entryPos + (cur - startOff);
       }
       rowPos += b.length;
-      entryPos += entriesBatch.length;
+      entryPos += sliceLen;
     }
     const keyDec = decodeArrowBatches(keyField.type, keyBatches, entryPos, keyDtype, dictCache);
     const valDec = decodeArrowBatches(valField.type, valBatches, entryPos, valDtype, dictCache);
@@ -1969,7 +2069,6 @@ function decodeArrowFile(
 
 // ---- Table -> ArrowStream IPC encoder (`Table.toArrow()`) -------------------
 
-const EMPTY_U8 = new Uint8Array(0);
 let utf8Enc: TextEncoder | undefined;
 const encodeUtf8 = (s: string): Uint8Array => (utf8Enc ??= new TextEncoder()).encode(s);
 
@@ -2106,22 +2205,77 @@ function encodeStorage(
     return encodeFromValues(vals, dtype);
   }
 
-  // UUID: always emit RFC-4122 big-endian FixedSizeBinary(16) regardless of RowBinary vs Arrow source.
+  // UUID: always emit RFC-4122 big-endian FixedSizeBinary(16) regardless of RowBinary vs Arrow vs dictionary source.
   if (base.kind === "uuid") {
-    const out = new Uint8Array(length * 16);
-    for (let i = 0; i < length; i++) {
-      if (validity && !isValidBit(validity, i)) continue;
-      const s = readCell ? (readCell(i) as string) : "";
-      if (s) writeUuidBigEndian(s, out, i * 16);
+    if (readCell) {
+      const out = new Uint8Array(length * 16);
+      for (let i = 0; i < length; i++) {
+        if (validity && !isValidBit(validity, i)) continue;
+        const s = readCell(i) as string;
+        if (s) writeUuidBigEndian(s, out, i * 16);
+      }
+      return { type, nullable, batch: { type, length, nullCount, validity: valBuf, values: out } };
     }
-    return { type, nullable, batch: { type, length, nullCount, validity: valBuf, values: out } };
+    if (storage.kind === "wide") {
+      const raw = new Uint8Array(storage.limbs.buffer, storage.limbs.byteOffset, length * 16);
+      return { type, nullable, batch: { type, length, nullCount, validity: valBuf, values: raw } };
+    }
+    if (storage.kind === "utf8") {
+      const out = new Uint8Array(length * 16);
+      for (let i = 0; i < length; i++) {
+        if (validity && !isValidBit(validity, i)) continue;
+        const s = decodeUtf8Slice(storage.bytes, Number(storage.offsets[i]!), Number(storage.offsets[i + 1]!));
+        if (s) writeUuidBigEndian(s, out, i * 16);
+      }
+      return { type, nullable, batch: { type, length, nullCount, validity: valBuf, values: out } };
+    }
   }
 
-  // Wide integers (Int128/UInt128/Int256/UInt256) and IPv6 stored as BigUint64Array limbs -> FixedSizeBinary.
-  if ((base.kind === "int" && base.bits > 64) || base.kind === "ipv6") {
+  // IPv6: FixedSizeBinary(16) big-endian (accepts both wide limbs and utf8 text storage).
+  if (base.kind === "ipv6") {
+    if (storage.kind === "wide") {
+      const raw = new Uint8Array(storage.limbs.buffer, storage.limbs.byteOffset, length * 16);
+      return { type, nullable, batch: { type, length, nullCount, validity: valBuf, values: raw } };
+    }
+    if (storage.kind === "utf8") {
+      const out = new Uint8Array(length * 16);
+      for (let i = 0; i < length; i++) {
+        if (validity && !isValidBit(validity, i)) continue;
+        const s = decodeUtf8Slice(storage.bytes, Number(storage.offsets[i]!), Number(storage.offsets[i + 1]!));
+        if (s) writeIpv6Bytes(s, out, i * 16);
+      }
+      return { type, nullable, batch: { type, length, nullCount, validity: valBuf, values: out } };
+    }
+  }
+
+  // Wide integers (Int128/UInt128/Int256/UInt256) stored as BigUint64Array limbs -> FixedSizeBinary.
+  if (base.kind === "int" && base.bits > 64) {
     const limbs = (storage as { readonly kind: "wide"; readonly limbs: BigUint64Array }).limbs;
     const raw = new Uint8Array(limbs.buffer, limbs.byteOffset, limbs.byteLength);
     return { type, nullable, batch: { type, length, nullCount, validity: valBuf, values: raw } };
+  }
+
+  // IPv4: UInt32 (accepts both uint32 and utf8 text storage).
+  if (base.kind === "ipv4" && storage.kind === "utf8") {
+    const arr = new Uint32Array(length);
+    for (let i = 0; i < length; i++) {
+      if (validity && !isValidBit(validity, i)) continue;
+      const s = decodeUtf8Slice(storage.bytes, Number(storage.offsets[i]!), Number(storage.offsets[i + 1]!));
+      if (s) arr[i] = parseIpv4(s);
+    }
+    return { type, nullable, batch: { type, length, nullCount, validity: valBuf, values: arr } };
+  }
+
+  // Enum8/Enum16: Int8/Int16 code (accepts both int8/int16 and utf8 label storage).
+  if (base.kind === "enum" && storage.kind === "utf8") {
+    const labelToCode = new Map<string, number>(base.members.map(([l, c]) => [l, c]));
+    const arr = base.bits === 8 ? new Int8Array(length) : new Int16Array(length);
+    for (let i = 0; i < length; i++) {
+      if (validity && !isValidBit(validity, i)) continue;
+      const s = decodeUtf8Slice(storage.bytes, Number(storage.offsets[i]!), Number(storage.offsets[i + 1]!));
+      arr[i] = labelToCode.get(s) ?? 0;
+    }
+    return { type, nullable, batch: { type, length, nullCount, validity: valBuf, values: arr } };
   }
 
   // Decimal: emit 128-bit or 256-bit little-endian two's complement BigUint64Array.
@@ -2143,7 +2297,10 @@ function encodeStorage(
   if (base.kind === "date") {
     let days: Int32Array;
     if (storage.kind === "int32") days = storage.values;
-    else {
+    else if (storage.kind === "int64") {
+      days = new Int32Array(length);
+      for (let i = 0; i < length; i++) days[i] = Number(storage.values[i]! / 86_400_000n);
+    } else {
       days = new Int32Array(length);
       const src = (storage as { readonly values: Uint16Array }).values;
       for (let i = 0; i < length; i++) days[i] = src[i]!;
@@ -2165,9 +2322,31 @@ function encodeStorage(
     return { type, nullable, batch: { type, length, nullCount, validity: valBuf, values: ticks } };
   }
 
-  // FixedString: emit FixedSizeBinary(stride) directly from flat bytes.
+  // FixedString: emit FixedSizeBinary(stride), zero-copy when offsets are already uniform fixed-stride.
   if (base.kind === "string" && base.fixed !== undefined && storage.kind === "utf8") {
-    return { type, nullable, batch: { type, length, nullCount, validity: valBuf, values: storage.bytes } };
+    const stride = base.fixed;
+    const offsets = storage.offsets;
+    let uniform = storage.bytes.byteLength >= length * stride && offsets.length >= length + 1 && Number(offsets[0]!) === 0;
+    if (uniform) {
+      for (let i = 0; i < length; i++) {
+        if (Number(offsets[i + 1]!) !== (i + 1) * stride) {
+          uniform = false;
+          break;
+        }
+      }
+    }
+    if (uniform) {
+      const values = storage.bytes.byteLength === length * stride ? storage.bytes : storage.bytes.subarray(0, length * stride);
+      return { type, nullable, batch: { type, length, nullCount, validity: valBuf, values } };
+    }
+    const out = new Uint8Array(length * stride);
+    for (let i = 0; i < length; i++) {
+      if (validity && !isValidBit(validity, i)) continue;
+      const start = Number(offsets[i]!);
+      const end = Number(offsets[i + 1]!);
+      if (end > start) out.set(storage.bytes.subarray(start, Math.min(end, start + stride)), i * stride);
+    }
+    return { type, nullable, batch: { type, length, nullCount, validity: valBuf, values: out } };
   }
 
   // Plain Utf8
@@ -2377,39 +2556,12 @@ function encodeFromValues(values: readonly unknown[], dtype: ChDtype): EncodedAr
   }
   if (base.kind === "ipv4") {
     const arr = new Uint32Array(n);
-    for (let i = 0; i < n; i++) {
-      if (typeof values[i] !== "string") continue;
-      const p = (values[i] as string).split(".");
-      arr[i] = (((Number(p[0]) & 255) << 24) | ((Number(p[1]) & 255) << 16) | ((Number(p[2]) & 255) << 8) | (Number(p[3]) & 255)) >>> 0;
-    }
+    for (let i = 0; i < n; i++) if (typeof values[i] === "string") arr[i] = parseIpv4(values[i] as string);
     return { type, nullable, batch: { type, length: n, nullCount, validity: valBuf, values: arr } };
   }
   if (base.kind === "ipv6") {
     const out = new Uint8Array(n * 16);
-    for (let i = 0; i < n; i++) {
-      if (typeof values[i] !== "string") continue;
-      const raw = values[i] as string;
-      const [left, right] = raw.split("::");
-      const expand = (s: string | undefined): number[] => {
-        if (!s) return [];
-        const groups: number[] = [];
-        for (const part of s.split(":")) {
-          if (part.includes(".")) {
-            const q = part.split(".").map(Number);
-            groups.push(((q[0]! & 255) << 8) | (q[1]! & 255), ((q[2]! & 255) << 8) | (q[3]! & 255));
-          } else if (part) groups.push(parseInt(part, 16));
-        }
-        return groups;
-      };
-      const l = expand(left);
-      const r = right !== undefined ? expand(right) : [];
-      const pad = Math.max(0, 8 - l.length - r.length);
-      const all = [...l, ...new Array<number>(pad).fill(0), ...r];
-      for (let g = 0; g < 8; g++) {
-        out[i * 16 + g * 2] = (all[g]! >>> 8) & 255;
-        out[i * 16 + g * 2 + 1] = all[g]! & 255;
-      }
-    }
+    for (let i = 0; i < n; i++) if (typeof values[i] === "string") writeIpv6Bytes(values[i] as string, out, i * 16);
     return { type, nullable, batch: { type, length: n, nullCount, validity: valBuf, values: out } };
   }
   if (base.kind === "string" && base.fixed !== undefined) {
