@@ -40,21 +40,31 @@ export type PackStrExpr = Typed<"row", TStr<string, string> | TAny, boolean>;
 /** Supported telemetry/duration counter units (`"ns" | "us" | "ms" | "s"`). */
 export type PackDurationUnit = "ns" | "us" | "ms" | "s";
 
-/** Structural guard matching `Frame<S>` and `LocalFrame<S>` in O(1) without cross-comparing method tables (decision 0220). */
+/** Structural guard matching `Frame<S>`, `LocalFrame<S>`, and `AnyFrame` in O(1) without cross-comparing method tables (decisions 0220, 0223). */
 export type FrameLike = {
   readonly untyped: () => unknown;
-  readonly assign: (...args: never[]) => unknown;
+  readonly info: () => unknown;
 };
+
+/** Structural guard matching a `FrameLike` of the same execution kind (`Frame` vs `LocalFrame`) as `F` in O(1) (decision 0223). */
+export type MatchingFrame<F extends FrameLike> =
+  [F] extends [never]
+    ? FrameLike
+    : [F] extends [{ readonly sql: unknown }]
+      ? FrameLike & { readonly sql: unknown }
+      : FrameLike & { readonly sql?: never };
 
 /** Extracts the static schema `S` from a `Frame<S>` or `LocalFrame<S>` in O(1), degrading to `DynamicSchema` for dynamic frames. */
 export type SchemaOfFrame<F> =
-  F extends { readonly sql: unknown }
-    ? F extends Frame<infer S>
-      ? S
-      : DynamicSchema
-    : F extends LocalFrame<infer S>
-      ? S
-      : DynamicSchema;
+  [F] extends [never]
+    ? DynamicSchema
+    : [F] extends [{ readonly sql: unknown }]
+      ? [F] extends [Frame<infer S>]
+        ? S
+        : DynamicSchema
+      : [F] extends [LocalFrame<infer S>]
+        ? S
+        : DynamicSchema;
 
 /** Preserves `Frame<Out>` for server frames and `LocalFrame<Out>` for local frames in O(1) (decision 0220). */
 export type SameFrame<F, Out extends Schema> =

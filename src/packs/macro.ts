@@ -31,6 +31,7 @@ import type {
   FixedDurationInput,
   Frame,
   FrameFn,
+  LocalFrame,
   Measure,
   NumericKey,
   OrderSpec,
@@ -74,6 +75,7 @@ import {
 } from "./_shared.ts";
 import type {
   FrameLike,
+  MatchingFrame,
   PackAsofSchema,
   PackAssign,
   PackFloatExpr,
@@ -985,8 +987,8 @@ function buildVintageAsOf<
 
 export interface VintageAsOfFn {
   <
-    L extends AnyFrame,
-    R extends AnyFrame,
+    L extends FrameLike,
+    R extends MatchingFrame<L>,
     const By extends string = never,
     const How extends "left" | "inner" = "left",
     const RS extends string = "_right",
@@ -994,16 +996,18 @@ export interface VintageAsOfFn {
     base: L,
     macroSeries: R,
     opts?: VintageAsOfOptions<By, How, RS>,
-  ): Frame<VintageAsOfSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, By, How, RS>>;
+  ): SameFrame<L, VintageAsOfSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, By, How, RS>>;
   <
-    R extends AnyFrame,
+    R extends FrameLike,
     const By extends string = never,
     const How extends "left" | "inner" = "left",
     const RS extends string = "_right",
   >(
     macroSeries: R,
     opts?: VintageAsOfOptions<By, How, RS>,
-  ): <S extends Schema>(base: Frame<S>) => Frame<VintageAsOfSchema<S, SchemaOfFrame<R>, By, How, RS>>;
+  ): R extends { readonly sql: unknown }
+    ? <S extends Schema>(base: Frame<S>) => Frame<VintageAsOfSchema<S, SchemaOfFrame<R>, By, How, RS>>
+    : <S extends Schema>(base: LocalFrame<S>) => LocalFrame<VintageAsOfSchema<S, SchemaOfFrame<R>, By, How, RS>>;
 }
 
 /**
@@ -2106,8 +2110,8 @@ export const fxCarry: (opts: FxCarryOptions) => FxCarryResult = /* @__PURE__ */ 
  * - Certified causal by `checkCausal()`.
  */
 export const convertCurrency: <
-  L extends AnyFrame,
-  R extends AnyFrame,
+  L extends FrameLike,
+  R extends MatchingFrame<L>,
   const Val extends string = string,
   const BaseCcy extends string = string,
   const As extends string | undefined = undefined,
@@ -2120,7 +2124,8 @@ export const convertCurrency: <
   base: L,
   fxRates: R,
   opts: ConvertCurrencyOptions<Val, BaseCcy, As, FxCol, Prefix, LocalReturn, CarryCol, FwdCol>,
-) => Frame<
+) => SameFrame<
+  L,
   ConvertCurrencySchema<
     SchemaOfFrame<L>,
     ConvertCurrencyOutCol<Val, BaseCcy, As, Prefix>,
@@ -2133,8 +2138,8 @@ export const convertCurrency: <
   "macro.convertCurrency",
   "3 value baseCurrency currency fxCurrency on asOf time spot forward carryRate localReturn by direction tolerance allowExact tieBreak as fxCol prefix",
   <
-    L extends AnyFrame,
-    R extends AnyFrame,
+    L extends FrameLike,
+    R extends MatchingFrame<L>,
     const Val extends string = string,
     const BaseCcy extends string = string,
     const As extends string | undefined = undefined,
@@ -2147,7 +2152,8 @@ export const convertCurrency: <
     base: L,
     fxRates: R,
     opts: ConvertCurrencyOptions<Val, BaseCcy, As, FxCol, Prefix, LocalReturn, CarryCol, FwdCol>,
-  ): Frame<
+  ): SameFrame<
+    L,
     ConvertCurrencySchema<
       SchemaOfFrame<L>,
       ConvertCurrencyOutCol<Val, BaseCcy, As, Prefix>,
@@ -2157,8 +2163,8 @@ export const convertCurrency: <
       [CarryCol] extends [string] ? true : [FwdCol] extends [string] ? true : false
     >
   > => {
-    requireFrame(base, "macro.convertCurrency", "base");
-    requireFrame(fxRates, "macro.convertCurrency", "fxRates");
+    const baseFrame = requireFrame(base, "macro.convertCurrency", "base");
+    const fxFrame = requireFrame(fxRates, "macro.convertCurrency", "fxRates");
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.convertCurrency() takes an options record.");
     const valueCol = ident(opts.value);
     if (typeof opts.baseCurrency !== "string" || opts.baseCurrency.trim().length === 0) {
@@ -2168,8 +2174,8 @@ export const convertCurrency: <
     const currencyCol = ident(opts.currency ?? "currency");
     const fxCurrencyCol = ident(opts.fxCurrency ?? currencyCol);
     const explicitAsOf = resolveTimeAlias(opts.on, opts.asOf, "macro.convertCurrency", "asOf");
-    const asOfCol = resolveTimeCol(base, explicitAsOf, "date");
-    const fxTimeCol = resolveTimeCol(fxRates, opts.time, explicitAsOf ?? "date");
+    const asOfCol = resolveTimeCol(baseFrame, explicitAsOf, "date");
+    const fxTimeCol = resolveTimeCol(fxFrame, opts.time, explicitAsOf ?? "date");
     const spotCol = ident(opts.spot ?? "spot");
     const forwardCol = opts.forward !== undefined ? ident(opts.forward) : undefined;
     const carryCol = opts.carryRate !== undefined ? ident(opts.carryRate) : undefined;
@@ -2198,28 +2204,28 @@ export const convertCurrency: <
     const outCol = ident(opts.as ?? `${prefix}${valueCol}_${baseCurrency.toLowerCase()}`);
     const fxOutCol = ident(opts.fxCol ?? `${prefix}fx_rate`);
 
-    requireCol(base, valueCol, { numeric: true, caller: "macro.convertCurrency", label: "value" });
-    requireCol(base, currencyCol, { caller: "macro.convertCurrency", label: "currency" });
-    requireCol(base, asOfCol, { caller: "macro.convertCurrency", label: "asOf" });
+    requireCol(baseFrame, valueCol, { numeric: true, caller: "macro.convertCurrency", label: "value" });
+    requireCol(baseFrame, currencyCol, { caller: "macro.convertCurrency", label: "currency" });
+    requireCol(baseFrame, asOfCol, { caller: "macro.convertCurrency", label: "asOf" });
     if (localRetCol !== undefined) {
-      requireCol(base, localRetCol, { numeric: true, caller: "macro.convertCurrency", label: "localReturn" });
+      requireCol(baseFrame, localRetCol, { numeric: true, caller: "macro.convertCurrency", label: "localReturn" });
     }
-    for (const c of byList) requireCol(base, c, { caller: "macro.convertCurrency", label: "by" });
+    for (const c of byList) requireCol(baseFrame, c, { caller: "macro.convertCurrency", label: "by" });
 
-    requireCol(fxRates, fxCurrencyCol, { caller: "macro.convertCurrency", label: opts.fxCurrency ? "fxCurrency" : "currency" });
-    requireCol(fxRates, fxTimeCol, { caller: "macro.convertCurrency", label: "time" });
-    requireCol(fxRates, spotCol, { numeric: true, caller: "macro.convertCurrency", label: "spot" });
+    requireCol(fxFrame, fxCurrencyCol, { caller: "macro.convertCurrency", label: opts.fxCurrency ? "fxCurrency" : "currency" });
+    requireCol(fxFrame, fxTimeCol, { caller: "macro.convertCurrency", label: "time" });
+    requireCol(fxFrame, spotCol, { numeric: true, caller: "macro.convertCurrency", label: "spot" });
     if (carryCol !== undefined) {
-      requireCol(fxRates, carryCol, { numeric: true, caller: "macro.convertCurrency", label: "carryRate" });
+      requireCol(fxFrame, carryCol, { numeric: true, caller: "macro.convertCurrency", label: "carryRate" });
     }
     if (forwardCol !== undefined) {
-      requireCol(fxRates, forwardCol, { numeric: true, caller: "macro.convertCurrency", label: "forward" });
+      requireCol(fxFrame, forwardCol, { numeric: true, caller: "macro.convertCurrency", label: "forward" });
     }
     const tbCols: readonly string[] = tieBreak === "unique" ? [] : Array.isArray(tieBreak) ? tieBreak : [tieBreak];
-    for (const c of tbCols) requireCol(fxRates, c, { caller: "macro.convertCurrency", label: "tieBreak" });
+    for (const c of tbCols) requireCol(fxFrame, c, { caller: "macro.convertCurrency", label: "tieBreak" });
 
     // Preserve input measure semantics (`snapshot` vs `additive`) while transitioning currencyColumn -> fixed baseCurrency.
-    const baseRolesInfo = safeRoles(base);
+    const baseRolesInfo = safeRoles(baseFrame);
     const valMeasure = (baseRolesInfo?.roles.measures ?? []).find(([c]) => c === valueCol)?.[1];
     const transitionedMeasure: Measure =
       valMeasure?.kind === "snapshot"
@@ -2237,7 +2243,7 @@ export const convertCurrency: <
             currency: baseCurrency,
           });
 
-    let leftFrame = base.untyped();
+    let leftFrame = baseFrame.untyped();
     if (baseRolesInfo !== undefined) {
       const leftHasAnnotatedTime =
         (baseRolesInfo.roles.eventTime !== undefined && !baseRolesInfo.inferred.includes("eventTime")) ||
@@ -2256,7 +2262,7 @@ export const convertCurrency: <
     const hasCarry = carryCol !== undefined || forwardCol !== undefined;
     const needFxRetOnRight = localRetCol !== undefined && byList.length === 0;
 
-    let rightFrame = fxRates.untyped();
+    let rightFrame = fxFrame.untyped();
     const fxRolesInfo = safeRoles(rightFrame);
     const fxHasKnownAt =
       fxRolesInfo !== undefined &&
@@ -2404,15 +2410,25 @@ export const convertCurrency: <
         Object.freeze([fxOutCol, nonAdditiveRole("FX exchange rate cannot be summed or averaged across positions or periods.")] as const),
       ]),
     }).typed<
-        ConvertCurrencySchema<
-          SchemaOfFrame<L>,
-          ConvertCurrencyOutCol<Val, BaseCcy, As, Prefix>,
-          ConvertCurrencyFxCol<FxCol, Prefix>,
-          Prefix,
-          LocalReturn,
-          [CarryCol] extends [string] ? true : [FwdCol] extends [string] ? true : false
-        >
-      >();
+      ConvertCurrencySchema<
+        SchemaOfFrame<L>,
+        ConvertCurrencyOutCol<Val, BaseCcy, As, Prefix>,
+        ConvertCurrencyFxCol<FxCol, Prefix>,
+        Prefix,
+        LocalReturn,
+        [CarryCol] extends [string] ? true : [FwdCol] extends [string] ? true : false
+      >
+    >() as unknown as SameFrame<
+      L,
+      ConvertCurrencySchema<
+        SchemaOfFrame<L>,
+        ConvertCurrencyOutCol<Val, BaseCcy, As, Prefix>,
+        ConvertCurrencyFxCol<FxCol, Prefix>,
+        Prefix,
+        LocalReturn,
+        [CarryCol] extends [string] ? true : [FwdCol] extends [string] ? true : false
+      >
+    >;
   },
 );
 

@@ -1,9 +1,8 @@
-// Product, web & event analytics pack (`@chdf/chdf/packs/analytics`, §3.2, §5.6; #422, decision 0138).
+// Product, web & event analytics pack (`@chdf/chdf/packs/analytics`, §3.2, §5.6; #422, decision 0138, decision 0223).
 //
-// Pure functions expanding eagerly to core chdf Expr, Agg, Roles, and Frame nodes
-// (plus native ClickHouse parametric `aggFn.windowFunnel.with(...)` in `funnel()`):
+// Pure functions expanding eagerly to core chdf Expr, Agg, Roles, and Frame nodes:
 // - Event schema role preset (`eventRoles`)
-// - Multi-step conversion funnels (`funnel` via ClickHouse `windowFunnel`)
+// - Multi-step conversion funnels (`funnel` via core `windowFunnel`)
 // - N-period cohort retention matrices (`retention`)
 // - Causal inactivity-gap sessionization & session rollups (`sessionize`, `checkCausal().ok === true`)
 // - Daily/weekly/monthly active-user stickiness (`dauMau`: `dau`, `wau`, `mau`, `dau_wau_ratio`, `dau_mau_ratio`)
@@ -41,9 +40,9 @@ import type {
   TTime,
   TypeSpecs,
 } from "../../spec/contracts.ts";
-import { allowedCalls, ident } from "../classify.ts";
+import { ident } from "../classify.ts";
 import { fail } from "../errors.ts";
-import { ascSpec, count as countImpl, literal, serverCall, when as whenImpl, zoneOf } from "../expr.ts";
+import { ascSpec, count as countImpl, literal, when as whenImpl, windowFunnel as windowFunnelImpl, zoneOf } from "../expr.ts";
 import { takes } from "../takes.ts";
 import { t as tImpl, type RType } from "../types.ts";
 import { duration, fixedDuration } from "../value.ts";
@@ -68,6 +67,7 @@ import {
 import type {
   FrameLike,
   KeysOf,
+  MatchingFrame,
   PackAggSchema,
   PackAssign,
   SameFrame,
@@ -79,6 +79,7 @@ const count = countImpl as unknown as typeof C.count;
 const lit = literal as unknown as typeof C.lit;
 const when = whenImpl as unknown as typeof C.when;
 const asc = ascSpec as unknown as typeof C.asc;
+const windowFunnel = windowFunnelImpl as unknown as typeof C.windowFunnel;
 
 const WEEK_NS = 604_800_000_000_000n;
 const MAX_FUNNEL_STEPS = 32;
@@ -804,7 +805,7 @@ function normalizeFunnelSteps(rawSteps: unknown): readonly NormalizedStep[] {
 }
 
 /**
- * Multi-step conversion funnel built on ClickHouse's native parametric `windowFunnel(window[, mode])(ts, step1, step2, ...)`.
+ * Multi-step conversion funnel built on chdf's core `windowFunnel(...)` reduction (works on ClickHouse, `LocalFrame`, and Safe Mode).
  *
  * Computes each entity's maximum funnel stage reached within `window`, then aggregates (grouped by optional `by`) into:
  * - `<step>_users`: count of entities reaching step `k` (`additive`)
@@ -860,26 +861,13 @@ export const funnel: {
     const needsEventCol = steps.some((s) => s.usesEventCol);
 
     return (<S extends Schema = DynamicSchema>(frame: Frame<S>) => {
-      requireFrame(frame, "analytics.funnel", undefined, { serverOnly: true });
+      requireFrame(frame, "analytics.funnel");
       const entityCol = resolveSingleEntityCol(frame, opts.entity, "user_id");
       const timeCol = resolveTimeCol(frame, explicitTime, "timestamp");
       requireCol(frame, entityCol, { caller: "analytics.funnel", label: "entity" });
-      const rt = requireTemporalCol(frame, timeCol, "analytics.funnel", "time");
+      requireTemporalCol(frame, timeCol, "analytics.funnel", "time");
       if (needsEventCol) requireCol(frame, eventCol, { caller: "analytics.funnel", label: "event" });
       for (const c of byCols) requireCol(frame, c, { caller: "analytics.funnel", label: "by" });
-
-      const isDateTime64 = rt?.kind === "time" && rt.text.startsWith("DateTime64");
-      const isDate = rt?.kind === "date";
-      const isSignedInt = false;
-      const isUnsignedInt = false;
-      const subSecondWindow = windowNs % 1_000_000_000n !== 0n;
-      const useMs = isDateTime64 || (rt?.kind === "time" && subSecondWindow);
-      const windowParamVal = useMs
-        ? Math.max(1, Math.round(Number(windowNs) / 1e6))
-        : Math.max(1, Math.round(Number(windowNs) / 1e9));
-
-      const wfParams: unknown[] =
-        mode === "default" ? [lit(windowParamVal, t.UInt64)] : [lit(windowParamVal, t.UInt64), mode];
 
       const stageCol = "__ana_stage";
       const perEntityKeys = dedupe([...byCols, entityCol]);
@@ -888,41 +876,20 @@ export const funnel: {
         .untyped()
         .groupBy(perEntityKeys)
         .agg((r) => {
-          const rawTs = r[timeCol]!;
-          let wfTs: unknown;
-          if (useMs) {
-            wfTs = (rawTs as unknown as {
-              dt: { diff(o: unknown, u: "ms"): { round(d: number): { cast(ty: unknown): unknown } } };
-            }).dt
-              .diff(lit("1970-01-01T00:00:00Z", t.DateTime64(3, "UTC")), "ms")
-              .round(0)
-              .cast(t.UInt64);
-          } else if (isDate) {
-            wfTs = (rawTs as unknown as {
-              dt: { diff(o: unknown, u: "d"): { mul(n: number): { cast(ty: unknown): unknown } } };
-            }).dt
-              .diff("1970-01-01", "d")
-              .mul(86400)
-              .cast(t.UInt64);
-          } else if (isSignedInt) {
-            wfTs = rawTs.cast(t.UInt64);
-          } else if (isUnsignedInt || rt?.kind === "time") {
-            wfTs = rawTs;
-          } else {
-            // Dynamic / unresolved schema: pass timestamp column directly (ClickHouse accepts DateTime/UInt*).
-            wfTs = rawTs;
-          }
-
           const conds = steps.map((s, idx) =>
             matchPredicate(r, s.match, eventCol, "analytics.funnel", `steps[${idx}]`).fillNull(false),
           );
-          const wfExpr = serverCall("windowFunnel", [wfTs, ...conds], true, wfParams);
-          allowedCalls.add(wfExpr.node);
+          const wfExpr = windowFunnel({
+            window: opts.window,
+            on: r[timeCol]! as never,
+            conditions: conds as never,
+            ...(mode !== "default" ? { mode } : {}),
+          });
           return { [stageCol]: wfExpr as unknown as C.AggValue };
         });
 
       const aggCounts = (r: RowOf<DynamicSchema>) => {
-        const stage = r[stageCol]!.as(t.UInt64);
+        const stage = r[stageCol]!;
         const rec: Record<string, C.AggValue> = {};
         for (let i = 0; i < steps.length; i++) {
           rec[`${steps[i]!.prefix}_users`] = count().where(stage.ge(i + 1));
@@ -983,7 +950,7 @@ export const funnel: {
         }
       }
 
-      const out = withRates.withRoles({ measures: Object.freeze(roleMeasures) });
+      const out = withOptionalRoles(withRates, { measures: Object.freeze(roleMeasures) });
       return byCols.length > 0 ? sortByAsc(out, byCols) : out;
     }) as unknown as <S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<FunnelSchema<S, Steps, By>>;
   },
@@ -1523,29 +1490,29 @@ const VALID_ATTR_MODELS = /* @__PURE__ */ new Set<AttributionModel>(["last_touch
  * tagged `nonAdditive` via `withRoles()`.
  */
 export const attribution: <
-  L extends AnyFrame,
-  R extends AnyFrame,
+  L extends FrameLike,
+  R extends MatchingFrame<L>,
   const Channel extends string = "channel",
   const By extends string | readonly string[] | undefined = undefined,
 >(
   touches: L,
   conversions: R,
   opts?: AttributionOptions<Channel, By>,
-) => Frame<AttributionSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, Channel, By>> = /* @__PURE__ */ takes(
+) => SameFrame<L, AttributionSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, Channel, By>> = /* @__PURE__ */ takes(
   "analytics.attribution",
   "3 model window halfLife entity touchTime convTime channel value by",
   <
-    L extends AnyFrame,
-    R extends AnyFrame,
+    L extends FrameLike,
+    R extends MatchingFrame<L>,
     const Channel extends string = "channel",
     const By extends string | readonly string[] | undefined = undefined,
   >(
     touches: L,
     conversions: R,
     opts: AttributionOptions<Channel, By> = {},
-  ): Frame<AttributionSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, Channel, By>> => {
-    requireFrame(touches, "analytics.attribution", "touches");
-    requireFrame(conversions, "analytics.attribution", "conversions");
+  ): SameFrame<L, AttributionSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, Channel, By>> => {
+    const touchesFrame = requireFrame(touches, "analytics.attribution", "touches");
+    const convsFrame = requireFrame(conversions, "analytics.attribution", "conversions");
 
     const model = opts.model ?? "last_touch";
     if (!VALID_ATTR_MODELS.has(model)) {
@@ -1567,23 +1534,23 @@ export const attribution: <
     if (hlNs <= 0n) fail("E-TYPE", "analytics.attribution({ halfLife }) must be a positive duration.");
     const halfLifeSeconds = Number(hlNs) / 1e9;
 
-    const entityCol = resolveSingleEntityCol(touches, opts.entity, resolveSingleEntityCol(conversions, opts.entity, "user_id"));
-    const touchTimeCol = resolveTimeCol(touches, opts.touchTime, "timestamp");
-    const convTimeCol = resolveTimeCol(conversions, opts.convTime, "timestamp");
+    const entityCol = resolveSingleEntityCol(touchesFrame, opts.entity, resolveSingleEntityCol(convsFrame, opts.entity, "user_id"));
+    const touchTimeCol = resolveTimeCol(touchesFrame, opts.touchTime, "timestamp");
+    const convTimeCol = resolveTimeCol(convsFrame, opts.convTime, "timestamp");
     const channelCol = ident(opts.channel ?? "channel");
     const valueCol = opts.value !== undefined ? ident(opts.value) : undefined;
     const byCols = dedupe(strListOf(opts.by, "analytics.attribution", "by"));
 
-    requireCol(touches, entityCol, { caller: "analytics.attribution", label: "entity" });
-    const touchRt = requireTemporalCol(touches, touchTimeCol, "analytics.attribution", "touchTime");
-    requireCol(touches, channelCol, { caller: "analytics.attribution", label: "channel" });
+    requireCol(touchesFrame, entityCol, { caller: "analytics.attribution", label: "entity" });
+    const touchRt = requireTemporalCol(touchesFrame, touchTimeCol, "analytics.attribution", "touchTime");
+    requireCol(touchesFrame, channelCol, { caller: "analytics.attribution", label: "channel" });
 
-    requireCol(conversions, entityCol, { caller: "analytics.attribution", label: "entity" });
-    const convRt = requireTemporalCol(conversions, convTimeCol, "analytics.attribution", "convTime");
+    requireCol(convsFrame, entityCol, { caller: "analytics.attribution", label: "entity" });
+    const convRt = requireTemporalCol(convsFrame, convTimeCol, "analytics.attribution", "convTime");
     if (valueCol !== undefined) {
-      requireCol(conversions, valueCol, { numeric: true, caller: "analytics.attribution", label: "value" });
+      requireCol(convsFrame, valueCol, { numeric: true, caller: "analytics.attribution", label: "value" });
     }
-    for (const c of byCols) requireCol(conversions, c, { caller: "analytics.attribution", label: "by" });
+    for (const c of byCols) requireCol(convsFrame, c, { caller: "analytics.attribution", label: "by" });
 
     const sEntity = "__ana_attr_entity";
     const sTouchTs = "__ana_attr_touch_ts";
@@ -1593,7 +1560,7 @@ export const attribution: <
     const sConvCnt = "__ana_attr_conv_cnt";
     const byAliases = byCols.map((_, i) => `__ana_attr_by_${i}`);
 
-    const tClean = (touches as unknown as Frame<DynamicSchema>)
+    const tClean = touchesFrame
       .untyped()
       .select((r) => ({
         [sEntity]: r[entityCol]!,
@@ -1601,7 +1568,7 @@ export const attribution: <
         [sChannel]: r[channelCol]!,
       }));
 
-    const cClean = (conversions as unknown as Frame<DynamicSchema>)
+    const cClean = convsFrame
       .untyped()
       .select((r) => {
         const rec: Record<string, C.RowValue> = {
@@ -1748,7 +1715,7 @@ export const attribution: <
         ]),
       }),
       sortKeys,
-    ) as unknown as Frame<AttributionSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, Channel, By>>;
+    ) as unknown as SameFrame<L, AttributionSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, Channel, By>>;
   },
 );
 

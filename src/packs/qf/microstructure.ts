@@ -1,6 +1,5 @@
 import type {
   Agg,
-  AnyFrame,
   Frame,
   FrameFn,
   NumericKey,
@@ -9,6 +8,7 @@ import type {
 } from "../../../spec/contracts.ts";
 import type {
   FrameLike,
+  MatchingFrame,
   SameFrame,
   SchemaOfFrame,
 } from "../_types.ts";
@@ -35,7 +35,7 @@ import {
   resolveTimeCol,
   withOptionalRoles,
 } from "../_shared.ts";
-import { aggGuard, asc, lit, t, when } from "./helpers.ts";
+import { aggGuard, asc, lit, rejectWindowAndRows, t, when } from "./helpers.ts";
 
 // Microstructure & portfolio return transforms.
 
@@ -44,8 +44,8 @@ import { aggGuard, asc, lit, t, when } from "./helpers.ts";
  * signed `slippage` (`+1` for buy, `-1` for sell), and `slippage_bps` (`spec/contracts.ts` §12).
  */
 export const executionVsMid: <
-  L extends AnyFrame,
-  R extends AnyFrame,
+  L extends FrameLike,
+  R extends MatchingFrame<L>,
   const On extends string = "sym",
   const RS extends string = "_right",
   const P extends string = "px",
@@ -55,12 +55,12 @@ export const executionVsMid: <
   trades: L,
   quotes: R,
   opts?: ExecutionVsMidOptions<On, RS, P, B, A>,
-) => Frame<ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>> = /* @__PURE__ */ takes(
+) => SameFrame<L, ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>> = /* @__PURE__ */ takes(
   "qf.executionVsMid",
   "3 on time side price bid ask tolerance tieBreak suffix",
   <
-    L extends AnyFrame,
-    R extends AnyFrame,
+    L extends FrameLike,
+    R extends MatchingFrame<L>,
     const On extends string = "sym",
     const RS extends string = "_right",
     const P extends string = "px",
@@ -70,16 +70,16 @@ export const executionVsMid: <
     trades: L,
     quotes: R,
     opts: ExecutionVsMidOptions<On, RS, P, B, A> = {},
-  ): Frame<ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>> => {
-    requireFrame(trades, "qf.executionVsMid", "trades");
-    requireFrame(quotes, "qf.executionVsMid", "quotes");
+  ): SameFrame<L, ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>> => {
+    const tradesFrame = requireFrame(trades, "qf.executionVsMid", "trades");
+    const quotesFrame = requireFrame(quotes, "qf.executionVsMid", "quotes");
     const on =
       opts.on !== undefined
         ? opts.on
         : (() => {
-            const tradeKeys = nonInferredEntityKeys(trades);
-            const quoteCols = frameColsOf(quotes);
-            if (tradeKeys && (quoteCols.length === 0 || tradeKeys.every((k) => hasColNamed(quotes, k)))) {
+            const tradeKeys = nonInferredEntityKeys(tradesFrame);
+            const quoteCols = frameColsOf(quotesFrame);
+            if (tradeKeys && (quoteCols.length === 0 || tradeKeys.every((k) => hasColNamed(quotesFrame, k)))) {
               return tradeKeys;
             }
             return "sym";
@@ -87,7 +87,7 @@ export const executionVsMid: <
     const time =
       opts.time !== undefined
         ? opts.time
-        : ([resolveTimeCol(trades, undefined, "ts"), resolveTimeCol(quotes, undefined, "ts")] as const);
+        : ([resolveTimeCol(tradesFrame, undefined, "ts"), resolveTimeCol(quotesFrame, undefined, "ts")] as const);
     const priceCol = ident(opts.price ?? "px");
     const bidCol = ident(opts.bid ?? "bid");
     const askCol = ident(opts.ask ?? "ask");
@@ -102,18 +102,18 @@ export const executionVsMid: <
           ? [ident(time[0]), ident(time[1])]
           : fail("E-TYPE", "qf.executionVsMid({ time }) must be a column name or [leftTime, rightTime] pair.");
     for (const c of onList) {
-      requireCol(trades, c, { caller: "qf.executionVsMid", label: "on" });
-      requireCol(quotes, c, { caller: "qf.executionVsMid", label: "on" });
+      requireCol(tradesFrame, c, { caller: "qf.executionVsMid", label: "on" });
+      requireCol(quotesFrame, c, { caller: "qf.executionVsMid", label: "on" });
     }
-    requireCol(trades, leftTime, { caller: "qf.executionVsMid", label: "time" });
-    requireCol(quotes, rightTime, { caller: "qf.executionVsMid", label: "time" });
-    const pxMeta = requireCol(trades, priceCol, { numeric: true, caller: "qf.executionVsMid", label: "price" });
-    if (sideCol) requireCol(trades, sideCol, { caller: "qf.executionVsMid", label: "side" });
-    const bidMeta = requireCol(quotes, bidCol, { numeric: true, caller: "qf.executionVsMid", label: "bid" });
-    const askMeta = requireCol(quotes, askCol, { numeric: true, caller: "qf.executionVsMid", label: "ask" });
+    requireCol(tradesFrame, leftTime, { caller: "qf.executionVsMid", label: "time" });
+    requireCol(quotesFrame, rightTime, { caller: "qf.executionVsMid", label: "time" });
+    const pxMeta = requireCol(tradesFrame, priceCol, { numeric: true, caller: "qf.executionVsMid", label: "price" });
+    if (sideCol) requireCol(tradesFrame, sideCol, { caller: "qf.executionVsMid", label: "side" });
+    const bidMeta = requireCol(quotesFrame, bidCol, { numeric: true, caller: "qf.executionVsMid", label: "bid" });
+    const askMeta = requireCol(quotesFrame, askCol, { numeric: true, caller: "qf.executionVsMid", label: "ask" });
     if (tieBreak !== "unique") {
       const tbList = Array.isArray(tieBreak) ? tieBreak : [tieBreak];
-      for (const c of tbList) requireCol(quotes, c, { caller: "qf.executionVsMid", label: "tieBreak" });
+      for (const c of tbList) requireCol(quotesFrame, c, { caller: "qf.executionVsMid", label: "tieBreak" });
     }
 
     const priceInputs = [pxMeta, bidMeta, askMeta];
@@ -122,7 +122,7 @@ export const executionVsMid: <
       priceInputs.every((c) => c !== undefined && (c.rt.kind === "decimal" || c.rt.kind === "int")) &&
       Math.max(...priceInputs.map((c) => c?.rt.scale ?? 0)) <= 36;
 
-    const joined = trades.untyped().asofJoin(quotes.untyped(), {
+    const joined = tradesFrame.untyped().asofJoin(quotesFrame.untyped(), {
       on: onList,
       time: [leftTime, rightTime],
       direction: "backward",
@@ -177,7 +177,10 @@ export const executionVsMid: <
         Object.freeze(["spread", nonAdditiveRole("Bid-ask spread cannot be summed across trades.")] as const),
         Object.freeze(["slippage_bps", nonAdditiveRole("Basis-point execution slippage cannot be summed or naively averaged without notional weighting.")] as const),
       ]),
-    }).typed<ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>>();
+    }).typed<ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>>() as unknown as SameFrame<
+      L,
+      ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>
+    >;
   },
 );
 
@@ -279,6 +282,7 @@ export const realizedVol: {
     const As extends string = "realized_vol",
   >(opts: RealizedVolOptions<S, K, As>): FrameFn<S, RealizedVolSchema<S, As>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.realizedVol() takes an options record.");
+    rejectWindowAndRows(opts, "qf.realizedVol");
     const priceCol = ident(opts.price);
     const outCol = ident(opts.as ?? "realized_vol");
     const annualize = opts.annualize ?? 252;

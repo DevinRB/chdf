@@ -6,6 +6,7 @@ import type {
   Expr,
   Frame,
   FrameFn,
+  LocalFrame,
   Measure,
   NumericKey,
   OrderSpec,
@@ -16,6 +17,7 @@ import type {
 } from "../../../spec/contracts.ts";
 import type {
   FrameLike,
+  MatchingFrame,
   SameFrame,
   SchemaOfFrame,
 } from "../_types.ts";
@@ -1230,8 +1232,8 @@ function buildStressGrid<
 
 export interface StressGridFn {
   <
-    L extends AnyFrame,
-    R extends AnyFrame,
+    L extends FrameLike,
+    R extends MatchingFrame<L>,
     const GroupBy extends string | undefined = undefined,
     const Prefix extends string = "",
     const RS extends string = "_scenario",
@@ -1239,16 +1241,18 @@ export interface StressGridFn {
     holdings: L,
     scenarios: R,
     opts?: StressGridOptions<GroupBy, Prefix, RS>,
-  ): Frame<StressGridSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, GroupBy, Prefix, RS>>;
+  ): SameFrame<L, StressGridSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, GroupBy, Prefix, RS>>;
   <
-    R extends AnyFrame,
+    R extends FrameLike,
     const GroupBy extends string | undefined = undefined,
     const Prefix extends string = "",
     const RS extends string = "_scenario",
   >(
     scenarios: R,
     opts?: StressGridOptions<GroupBy, Prefix, RS>,
-  ): <S extends Schema>(holdings: Frame<S>) => Frame<StressGridSchema<S, SchemaOfFrame<R>, GroupBy, Prefix, RS>>;
+  ): R extends { readonly sql: unknown }
+    ? <S extends Schema>(holdings: Frame<S>) => Frame<StressGridSchema<S, SchemaOfFrame<R>, GroupBy, Prefix, RS>>
+    : <S extends Schema>(holdings: LocalFrame<S>) => LocalFrame<StressGridSchema<S, SchemaOfFrame<R>, GroupBy, Prefix, RS>>;
 }
 
 /**

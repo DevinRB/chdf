@@ -1633,7 +1633,7 @@ test("§5.6, §5.7, L9 [fixture]: macro.vintageAsOf and macro.convertCurrency pr
     const remVint = await conn
       .attach(vintageAsOf(mkt, vint, { by: "country", periodDate: "period_date" }).sortBy("id"))
       .collect();
-    const locVint = vintageAsOf(toLocal(mktTbl) as never, toLocal(vintTbl) as never, {
+    const locVint = vintageAsOf(toLocal(mktTbl), toLocal(vintTbl), {
       by: "country",
       periodDate: "period_date",
     })
@@ -1644,7 +1644,7 @@ test("§5.6, §5.7, L9 [fixture]: macro.vintageAsOf and macro.convertCurrency pr
     const remStrict = await conn
       .attach(vintageAsOf(mkt, vint, { by: "country", periodDate: "period_date", strictBefore: true }).sortBy("id"))
       .collect();
-    const locStrict = vintageAsOf(toLocal(mktTbl) as never, toLocal(vintTbl) as never, {
+    const locStrict = vintageAsOf(toLocal(mktTbl), toLocal(vintTbl), {
       by: "country",
       periodDate: "period_date",
       strictBefore: true,
@@ -1696,7 +1696,7 @@ test("§5.6, §5.7, L9 [fixture]: macro.vintageAsOf and macro.convertCurrency pr
       carryRate: "carry" as const,
     };
     const remFx = await conn.attach(convertCurrency(pos, fx, fxOpts).sortBy("pos", "date")).collect();
-    const locFx = convertCurrency(toLocal(posTbl) as never, toLocal(fxTbl) as never, fxOpts)
+    const locFx = convertCurrency(toLocal(posTbl), toLocal(fxTbl), fxOpts)
       .sortBy("pos", "date")
       .collect() as unknown as Table;
     assertMacroParity(remFx as never, locFx, "macro.convertCurrency");
@@ -1944,17 +1944,20 @@ test("§5.6, L9, L11, L12 [fixture]: (decision 0190, #573) macro curried vintage
       (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
     );
 
-    // LocalFrame parity for curried vintageAsOf
+    // LocalFrame parity for curried and direct vintageAsOf without casts (H-37, decision 0223)
     const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
     try {
       const [bData, vData] = await Promise.all([conn.attach(baseTbl).collect(), conn.attach(vintTbl).collect()]);
       const bLoc = toLocal(bData);
       const vLoc = toLocal(vData);
-      const locRes = bLoc
-        .pipe(vintageAsOf(vLoc as never, { by: "country", on: "dt", publishedAt: "pub", periodDate: "period_date" }))
-        .sortBy("country", "dt")
-        .collect();
-      assert.equal(locRes.numRows, 5);
+      const locPiped = bLoc.pipe(vintageAsOf(vLoc, { by: "country", on: "dt", publishedAt: "pub", periodDate: "period_date" })).sortBy("country", "dt");
+      const locDirect = vintageAsOf(bLoc, vLoc, { by: "country", on: "dt", publishedAt: "pub", periodDate: "period_date" }).sortBy("country", "dt");
+      const _checkVintPiped: LocalFrame<any> = locPiped;
+      const _checkVintDirect: LocalFrame<any> = locDirect;
+      void _checkVintPiped;
+      void _checkVintDirect;
+      assert.equal(locPiped.collect().numRows, 5);
+      assert.deepEqual(locDirect.collect().toObjects(), locPiped.collect().toObjects());
     } finally {
       await conn.disconnect();
     }
@@ -2108,6 +2111,70 @@ test("§5.6, L1, L10 [fixture]: dual-mode macro transforms match pipe SQL, prese
   assert.equal(codeOf(() => (macroSurprise as (...a: unknown[]) => unknown)(surpFrame)), "E-TYPE");
   assert.equal(codeOf(() => (regimeAttribution as (...a: unknown[]) => unknown)(regFrame)), "E-TYPE");
   assert.equal(codeOf(() => (maturityWall as (...a: unknown[]) => unknown)(mwFrame)), "E-TYPE");
+});
+
+test("§5.6, §5.7, L1 [fixture]: (#669, decision 0223) macro.vintageAsOf and macro.convertCurrency accept LocalFrame pairs, preserve LocalFrame types, and reject mixed Frame/LocalFrame (H-37)", () => {
+  const srvBase = tableRef(DB, "m669_base", { country: t.String, date: t.Date, currency: t.String, nav: t.Float64 });
+  const srvVint = tableRef(DB, "m669_vint", { country: t.String, published_at: t.Date, period_date: t.Date, cpi: t.Float64 });
+  const srvFx = tableRef(DB, "m669_fx", { currency: t.String, date: t.Date, spot: t.Float64 });
+
+  const locBase = toLocal(
+    fromRows(
+      [
+        { country: "US", date: "2026-01-15", currency: "USD", nav: 100 },
+        { country: "DE", date: "2026-01-15", currency: "EUR", nav: 100 },
+      ],
+      { columns: { country: t.String, date: t.Date, currency: t.String, nav: t.Float64 } },
+    ),
+  );
+  const locVint = toLocal(
+    fromRows(
+      [
+        { country: "US", published_at: "2026-01-10", period_date: "2025-12-01", cpi: 3.1 },
+        { country: "DE", published_at: "2026-01-10", period_date: "2025-12-01", cpi: 2.4 },
+      ],
+      { columns: { country: t.String, published_at: t.Date, period_date: t.Date, cpi: t.Float64 } },
+    ),
+  );
+  const locFx = toLocal(
+    fromRows(
+      [{ currency: "EUR", date: "2026-01-10", spot: 1.1 }],
+      { columns: { currency: t.String, date: t.Date, spot: t.Float64 } },
+    ),
+  );
+
+  const locVDirect = vintageAsOf(locBase, locVint, { by: "country", on: "date" });
+  const locVPiped = locBase.pipe(vintageAsOf(locVint, { by: "country", on: "date" }));
+  const locFxConv = convertCurrency(locBase, locFx, { value: "nav", baseCurrency: "USD" });
+
+  const _checkVDirect: LocalFrame<any> = locVDirect;
+  const _checkVPiped: LocalFrame<any> = locVPiped;
+  const _checkFxConv: LocalFrame<any> = locFxConv;
+  void _checkVDirect;
+  void _checkVPiped;
+  void _checkFxConv;
+
+  assert.equal(locVDirect.collect().numRows, 2);
+  assert.deepEqual(locVDirect.sortBy("country").collect().toObjects(), locVPiped.sortBy("country").collect().toObjects());
+  const fxRows = locFxConv.sortBy("country").collect().toObjects();
+  assert.ok(Math.abs(Number(fxRows[0]!.nav_usd) - 110) < 1e-12); // DE EUR 100 * 1.1
+  assert.ok(Math.abs(Number(fxRows[1]!.nav_usd) - 100) < 1e-12); // US USD 100 * 1.0
+
+  // @ts-expect-error cannot mix server Frame base with LocalFrame macroSeries
+  const _badVintMix1 = (): unknown => vintageAsOf(srvBase, locVint, { by: "country" });
+  // @ts-expect-error cannot mix LocalFrame base with server Frame macroSeries
+  const _badVintMix2 = (): unknown => vintageAsOf(locBase, srvVint, { by: "country" });
+  // @ts-expect-error cannot pipe server Frame base into LocalFrame curried vintageAsOf
+  const _badVintMix3 = (): unknown => srvBase.pipe(vintageAsOf(locVint, { by: "country" }));
+  // @ts-expect-error cannot mix server Frame base with LocalFrame fxRates
+  const _badFxMix1 = (): unknown => convertCurrency(srvBase, locFx, { value: "nav", baseCurrency: "USD" });
+  // @ts-expect-error cannot mix LocalFrame base with server Frame fxRates
+  const _badFxMix2 = (): unknown => convertCurrency(locBase, srvFx, { value: "nav", baseCurrency: "USD" });
+  assert.equal(typeof _badVintMix1, "function");
+  assert.equal(typeof _badVintMix2, "function");
+  assert.equal(typeof _badVintMix3, "function");
+  assert.equal(typeof _badFxMix1, "function");
+  assert.equal(typeof _badFxMix2, "function");
 });
 
 

@@ -402,11 +402,11 @@ test("§5.6, L8, L9, L11, L12 [fixture]: analytics.funnel executes ClickHouse wi
   // Total across organic (1/4) + paid (2/2) = 3/6 = 0.5 (NOT naive average (0.25+1.0)/2 = 0.625!)
   closeTo(rolledFunnel[0]!.buy_rate, 0.5, 1e-9, "rollup recomputes sum(buy_users)/sum(view_users) = 0.5");
 
-  // 7. L11 safe mode requires allowFunctions: ["windowFunnel"]
+  // 7. L11 safe mode succeeds with zero allowFunctions and ledger() records zero assumptions (H-35, decision 0223)
   const planJson = canonicalize(qDefault.toIR());
-  assert.throws(() => loadPlan(planJson, { mode: "safe" }), /windowFunnel|allowFunctions/);
-  const safeLoaded = loadPlan(planJson, { mode: "safe", allowFunctions: ["windowFunnel"] });
+  const safeLoaded = loadPlan(planJson, { mode: "safe" });
   assert.equal(planHash(safeLoaded), planHash(qDefault.toIR()));
+  assert.deepEqual(qDefault.ledger().entries, []);
 });
 
 test("§5.6, L9, L11, L12 [fixture]: analytics.retention computes exact cohort matrix with deduplicated multi-event buckets, zero non-returners, and ratio roles", () => {
@@ -808,7 +808,8 @@ test("§5.6, L1 [fixture]: packs/analytics enforces strict takes() allowlists, f
       expectErr(() => (fn as (f: unknown) => unknown)(bad), "E-TYPE", /Frame/);
     }
   }
-  expectErr(() => (funnelFn as (f: unknown) => unknown)(localFrame), "E-UNSUPPORTED-LOCAL", /LocalFrame/);
+  // funnel now supports LocalFrame and still validates temporal timestamp dtype offline (H-35, decision 0223)
+  expectErr(() => (funnelFn as (f: unknown) => unknown)(localFrame), "E-TYPE", /Date, DateTime/);
   for (const bad of badFrames) {
     expectErr(() => attribution(bad as never, convsTbl), "E-TYPE", /Frame/);
     expectErr(() => attribution(touchesTbl, bad as never), "E-TYPE", /Frame/);
@@ -1381,10 +1382,11 @@ function assertAnalyticsParity(remoteTbl: Table, localTbl: Table, label: string)
   }
 }
 
-test("§5.6, §5.7, L9 [fixture]: analytics.retention, sessionize, dauMau, attribution, and abTest produce identical results on toLocal() and ClickHouse (while funnel stays serverOnly)", async () => {
+test("§5.6, §5.7, L9, L11 [fixture]: analytics.funnel, retention, sessionize, dauMau, attribution, and abTest produce identical results on toLocal() and ClickHouse (H-35, H-37, decision 0223)", async () => {
   const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
   try {
-    const [retData, sessData, activeData, touchesData, convsData, abData] = await Promise.all([
+    const [funnelData, retData, sessData, activeData, touchesData, convsData, abData] = await Promise.all([
+      conn.attach(funnelEvents).collect(),
       conn.attach(retEvents).collect(),
       conn.attach(sessEvents).collect(),
       conn.attach(activeEvents).collect(),
@@ -1392,6 +1394,48 @@ test("§5.6, §5.7, L9 [fixture]: analytics.retention, sessionize, dauMau, attri
       conn.attach(convsTbl).collect(),
       conn.attach(abTbl).collect(),
     ]);
+
+    const funnelLoc = toLocal(funnelData);
+    const checkFunnel = async (label: string, remote: Frame<any>, local: LocalFrame<any>): Promise<void> => {
+      assertAnalyticsParity(
+        await conn.attach(remote).collect(),
+        local.collect() as unknown as Table,
+        `analytics.funnel(${label})`,
+      );
+    };
+    await checkFunnel(
+      "default+pred",
+      funnelEvents.pipe(
+        funnel({
+          steps: [
+            { name: "view", match: "view" },
+            { name: "cart", match: "cart" },
+            { name: "buy", match: (r) => r.event!.eq("buy").and(r.amount!.gt(0)) },
+          ],
+          window: "1h",
+          by: "channel",
+        }),
+      ),
+      funnel(funnelLoc, {
+        steps: [
+          { name: "view", match: "view" },
+          { name: "cart", match: "cart" },
+          { name: "buy", match: (r) => r.event!.eq("buy").and(r.amount!.gt(0)) },
+        ],
+        window: "1h",
+        by: "channel",
+      }),
+    );
+    const fStrictOrder = { steps: ["view", "cart", "buy"], window: "1h", by: "channel", mode: "strict_order" } as const;
+    await checkFunnel("strict_order", funnelEvents.pipe(funnel(fStrictOrder)), funnel(funnelLoc, fStrictOrder));
+    const fStrictDedup = { steps: ["view", "cart", "buy"], window: "1h", by: "channel", mode: "strict_deduplication" } as const;
+    await checkFunnel("strict_deduplication", funnelEvents.pipe(funnel(fStrictDedup)), funnel(funnelLoc, fStrictDedup));
+    const fStrictInc = { steps: ["view", "cart", "buy"], window: "1h", time: "ts64", by: "channel", mode: "strict_increase" } as const;
+    await checkFunnel("strict_increase(ts64)", funnelEvents.pipe(funnel(fStrictInc)), funnel(funnelLoc, fStrictInc));
+    const fWhole = { steps: ["view", "cart", "buy"], window: "1h" } as const;
+    await checkFunnel("whole", funnelEvents.pipe(funnel(fWhole)), funnel(funnelLoc, fWhole));
+    const fDate = { steps: ["view", "cart"], window: "12h", time: "day" } as const;
+    await checkFunnel("date+12h", funnelEvents.pipe(funnel(fDate)), funnel(funnelLoc, fDate));
 
     const retLoc = toLocal(retData) as never as typeof retEvents;
     assertAnalyticsParity(
@@ -1419,14 +1463,26 @@ test("§5.6, §5.7, L9 [fixture]: analytics.retention, sessionize, dauMau, attri
       "analytics.dauMau",
     );
 
+    const touchesLoc = toLocal(touchesData);
+    const convsLoc = toLocal(convsData);
     for (const model of ["last_touch", "first_touch", "time_decay"] as const) {
       const opts = { model, halfLife: "1d", by: "region", value: "revenue" } as const;
+      const localAttr = attribution(touchesLoc, convsLoc, opts);
+      const _typedLocalAttr: LocalFrame<any> = localAttr;
+      void _typedLocalAttr;
       assertAnalyticsParity(
         await conn.attach(attribution(touchesTbl, convsTbl, opts)).collect(),
-        attribution(toLocal(touchesData) as never, toLocal(convsData) as never, opts).collect() as unknown as Table,
+        localAttr.collect() as unknown as Table,
         `analytics.attribution(${model})`,
       );
     }
+    const _rejectMixedAttr = () => {
+      // @ts-expect-error H-37: attribution rejects mixing server Frame and LocalFrame
+      attribution(touchesTbl, convsLoc, { model: "last_touch" });
+      // @ts-expect-error H-37: attribution rejects mixing LocalFrame and server Frame
+      attribution(touchesLoc, convsTbl, { model: "last_touch" });
+    };
+    assert.equal(typeof _rejectMixedAttr, "function");
 
     const abLoc = toLocal(abData) as never as typeof abTbl;
     assertAnalyticsParity(
@@ -1514,7 +1570,7 @@ test("§5.6, L9, L11, L12 [fixture]: (decision 0190, #573) analytics uniform on 
   assert.equal(db.run(qProp).length, 3);
 });
 
-test("§5.6, L1, L10 [fixture]: dual-mode analytics transforms match pipe SQL, preserve Frame/LocalFrame types, and reject invalid arguments (#628, decision 0220)", () => {
+test("§5.6, L1, L10 [fixture]: dual-mode analytics transforms match pipe SQL, preserve Frame/LocalFrame types, and reject invalid arguments (#628, decision 0220, 0223)", () => {
   const fOpts = { steps: [{ name: "view", match: "view" }, { name: "buy", match: "buy" }], window: "1h" } as const;
   const rOpts = { startEvent: "signup", returnEvent: "active", every: "1d", periods: 3 } as const;
   const sOpts = { gap: "30m" } as const;
@@ -1538,13 +1594,23 @@ test("§5.6, L1, L10 [fixture]: dual-mode analytics transforms match pipe SQL, p
     assert.equal(planHash(direct.toIR()), planHash(piped.toIR()));
   }
 
-  // LocalFrame preservation & execution parity (plus E-UNSUPPORTED-LOCAL on server-only funnel)
+  // LocalFrame preservation & execution parity across all 5 dual-mode transforms (including native funnel, H-35)
   const locEv = toLocal(
     fromRows(
       [
         { user_id: "u1", timestamp: "2026-01-01T00:00:00Z", event: "signup" },
         { user_id: "u1", timestamp: "2026-01-02T00:00:00Z", event: "active" },
         { user_id: "u1", timestamp: "2026-01-02T01:00:00Z", event: "active" },
+      ],
+      { columns: { user_id: t.String, timestamp: t.DateTime("UTC"), event: t.String } },
+    ),
+  );
+  const locFunEv = toLocal(
+    fromRows(
+      [
+        { user_id: "u1", timestamp: "2026-01-01T00:00:00Z", event: "view" },
+        { user_id: "u1", timestamp: "2026-01-01T00:15:00Z", event: "buy" },
+        { user_id: "u2", timestamp: "2026-01-01T00:00:00Z", event: "view" },
       ],
       { columns: { user_id: t.String, timestamp: t.DateTime("UTC"), event: t.String } },
     ),
@@ -1561,13 +1627,17 @@ test("§5.6, L1, L10 [fixture]: dual-mode analytics transforms match pipe SQL, p
     ),
   );
 
-  assert.throws(() => funnel(locEv, fOpts), (e: unknown) => e instanceof ChdfError && e.code === "E-UNSUPPORTED-LOCAL");
+  const lFun: LocalFrame<any> = funnel(locFunEv, fOpts);
   const lRet: LocalFrame<any> = retention(locEv, rOpts);
   const lSess: LocalFrame<any> = sessionize(locEv, sOpts);
   const lDau: LocalFrame<any> = dauMau(locEv);
   const lAbProp: LocalFrame<any> = abTest(locAb);
   const lAbCont: LocalFrame<any> = abTest(locAb, abContOpts);
 
+  const lFunRows = lFun.collect().toObjects();
+  assert.deepEqual(lFunRows, locFunEv.pipe(funnel(fOpts)).collect().toObjects());
+  assert.equal(Number(lFunRows[0]!.view_users), 2);
+  assert.equal(Number(lFunRows[0]!.buy_users), 1);
   assert.deepEqual(lRet.collect().toObjects(), locEv.pipe(retention(rOpts)).collect().toObjects());
   assert.deepEqual(lSess.collect().toObjects(), locEv.pipe(sessionize(sOpts)).collect().toObjects());
   assert.deepEqual(lDau.collect().toObjects(), locEv.pipe(dauMau()).collect().toObjects());

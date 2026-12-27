@@ -48,7 +48,7 @@ import {
   sortBySpecs,
   withOptionalRoles,
 } from "../_shared.ts";
-import { aggGuard, asc, count, lit, orderTimeCol, t, when } from "./helpers.ts";
+import { aggGuard, asc, count, lit, orderTimeCol, rejectWindowAndRows, t, when } from "./helpers.ts";
 import { realizedVol } from "./microstructure.ts";
 
 // Portfolio & Risk Parity (spec/financial-packs.md §3.3, decision 0124).
@@ -91,6 +91,7 @@ export const volTargetWeights: {
     opts: VolTargetWeightsOptions<S, K, Prefix, TargetVol>,
   ): FrameFn<S, VolTargetWeightsSchema<S, Prefix, TargetVol>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.volTargetWeights() takes an options record.");
+    rejectWindowAndRows(opts, "qf.volTargetWeights");
     const hasPrice = opts.price !== undefined;
     const hasReturns = opts.returns !== undefined;
     if (hasPrice === hasReturns) {
@@ -360,6 +361,7 @@ export const rollingBeta: {
     opts: RollingBetaOptions<S, A, F, Prefix>,
   ): FrameFn<S, RollingBetaSchema<S, Prefix>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.rollingBeta() takes an options record.");
+    rejectWindowAndRows(opts, "qf.rollingBeta");
     const assetCol = ident(opts.assetReturn);
     const factorCol = ident(opts.factorReturn);
     const minPeriods = opts.minPeriods ?? 2;
@@ -591,6 +593,7 @@ export const rollingSharpe: {
     opts: RollingSharpeOptions<S, K, As>,
   ): FrameFn<S, RollingSharpeSchema<S, As>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.rollingSharpe() takes an options record.");
+    rejectWindowAndRows(opts, "qf.rollingSharpe");
     const retCol = ident(opts.returns);
     const rf = opts.riskFree ?? 0;
     if (typeof rf !== "number" || !Number.isFinite(rf)) {
@@ -696,6 +699,7 @@ export const rollingSortino: {
     opts: RollingSortinoOptions<S, K, As>,
   ): FrameFn<S, RollingSortinoSchema<S, As>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.rollingSortino() takes an options record.");
+    rejectWindowAndRows(opts, "qf.rollingSortino");
     const retCol = ident(opts.returns);
     const rf = opts.riskFree ?? 0;
     if (typeof rf !== "number" || !Number.isFinite(rf)) {

@@ -3591,7 +3591,7 @@ test("§5.6, §5.7, L9 [fixture]: qf.executionVsMid, qf.volTargetWeights, qf.por
     const remExec = await conn
       .attach(executionVsMid(trades, quotes, { on: "sym", time: ["ts", "ts"], price: "price", side: "side" }).sortBy("sym", "ts"))
       .collect();
-    const locExec = executionVsMid(toLocal(tTbl) as never, toLocal(qTbl) as never, {
+    const locExec = executionVsMid(toLocal(tTbl), toLocal(qTbl), {
       on: "sym",
       time: ["ts", "ts"],
       price: "price",
@@ -3628,7 +3628,7 @@ test("§5.6, §5.7, L9 [fixture]: qf.executionVsMid, qf.volTargetWeights, qf.por
     const remGrid = await conn
       .attach(stressGrid(hold, scen, { marketValue: "mv", dv01: "dv01", rateShockBps: "r_bps", by: ["scenario", "book"] }).sortBy("scenario", "book"))
       .collect();
-    const locGrid = stressGrid(toLocal(hTbl) as never, toLocal(sTbl) as never, {
+    const locGrid = stressGrid(toLocal(hTbl), toLocal(sTbl), {
       marketValue: "mv",
       dv01: "dv01",
       rateShockBps: "r_bps",
@@ -3913,15 +3913,20 @@ test("§5.6, L9, L11, L12 [fixture]: (decision 0190, #573) qf curried stressGrid
       (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
     );
 
-    // LocalFrame parity for curried stressGrid
+    // LocalFrame parity for curried and direct stressGrid without casts (H-37, decision 0223)
     const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
     try {
       const [hData, sData] = await Promise.all([conn.attach(holdTbl).collect(), conn.attach(scenTbl).collect()]);
-      const locGrid = toLocal(hData)
-        .pipe(stressGrid(toLocal(sData) as never, sgOpts))
-        .sortBy("scenario")
-        .collect();
-      assertQfParity(await conn.attach(sgDirect).collect(), locGrid as unknown as Table, "qf.stressGrid(curried)");
+      const locHold = toLocal(hData);
+      const locScen = toLocal(sData);
+      const locGridPiped = locHold.pipe(stressGrid(locScen, sgOpts)).sortBy("scenario");
+      const locGridDirect = stressGrid(locHold, locScen, sgOpts).sortBy("scenario");
+      const _checkSgPiped: LocalFrame<any> = locGridPiped;
+      const _checkSgDirect: LocalFrame<any> = locGridDirect;
+      void _checkSgPiped;
+      void _checkSgDirect;
+      assertQfParity(await conn.attach(sgDirect).collect(), locGridPiped.collect() as unknown as Table, "qf.stressGrid(curried)");
+      assertQfParity(await conn.attach(sgDirect).collect(), locGridDirect.collect() as unknown as Table, "qf.stressGrid(direct)");
     } finally {
       await conn.disconnect();
     }
@@ -4110,6 +4115,137 @@ test("§5.6, L1, L10 [fixture]: dual-mode qf transforms match pipe SQL, preserve
     assert.throws(() => (fnItem as (...a: unknown[]) => unknown)(f, { bogus: 1 }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
     assert.throws(() => (fnItem as (...a: unknown[]) => unknown)(f, {}, "extra"), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
   }
+});
+
+test("§5.6, §5.7, L9, L11 [fixture]: (#669, decision 0223) qf.diff supports core log2/log10 (M-29), all 6 rolling transforms reject conflicting { window, rows } (L-11), and executionVsMid/stressGrid preserve LocalFrame types (H-37)", () => {
+  // 1. M-29: qf.diff() and qf.grad() on core log2() and log10() (plus chain rule, 2nd derivative, constant folding)
+  db.exec(`DROP TABLE IF EXISTS ${DB}.qf669_log`);
+  db.exec(`CREATE TABLE ${DB}.qf669_log (x Float64, y Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.qf669_log VALUES (2.0, 4.0), (10.0, 8.0)`);
+  const logTbl = tableRef(DB, "qf669_log", { x: t.Float64, y: t.Float64 });
+
+  const qLog = logTbl.select((r) => {
+    const f10 = r.x.log10();
+    const f2 = r.x.log2();
+    const chain = r.x.mul(3).add(1).log10();
+    const g = grad(r.x.log10().add(r.y.log2()), ["x", "y"]);
+    return {
+      x: r.x,
+      d_log10: diff(f10, "x"),
+      d_log2: diff(f2, "x"),
+      d_chain: diff(chain, "x"),
+      d2_log10: diff(diff(f10, "x"), "x"),
+      d_const: diff(lit(5, t.Float64).log10(), "x"),
+      gx: g.x,
+      gy: g.y,
+    };
+  }).sortBy("x");
+
+  assert.equal(planHash(loadPlan(canonicalize(qLog.toIR()), { mode: "safe" })), planHash(qLog.toIR()));
+  const chLog = db.run(qLog);
+  assert.equal(chLog.length, 2);
+  for (const [idx, [xv, yv]] of [[2, 4], [10, 8]].entries()) {
+    const row = chLog[idx]!;
+    closeTo(row["d_log10"], 1 / (xv! * Math.LN10), 1e-12);
+    closeTo(row["d_log2"], 1 / (xv! * Math.LN2), 1e-12);
+    closeTo(row["d_chain"], 3 / ((3 * xv! + 1) * Math.LN10), 1e-12);
+    closeTo(row["d2_log10"], -1 / (xv! * xv! * Math.LN10), 1e-12);
+    closeTo(row["d_const"], 0, 1e-12);
+    closeTo(row["gx"], 1 / (xv! * Math.LN10), 1e-12);
+    closeTo(row["gy"], 1 / (yv! * Math.LN2), 1e-12);
+  }
+
+  // LocalFrame parity for qf.diff log2/log10
+  const locLog = toLocal(
+    fromRows([{ x: 2, y: 4 }, { x: 10, y: 8 }], { columns: { x: t.Float64, y: t.Float64 } }),
+  )
+    .select((r) => ({
+      x: r.x,
+      d_log10: diff(r.x.log10(), "x"),
+      d_log2: diff(r.x.log2(), "x"),
+      d_chain: diff(r.x.mul(3).add(1).log10(), "x"),
+    }))
+    .sortBy("x")
+    .collect()
+    .toObjects();
+  assert.ok(Math.abs(Number(locLog[0]!.d_log10) - 1 / (2 * Math.LN10)) < 1e-12);
+  assert.ok(Math.abs(Number(locLog[0]!.d_log2) - 1 / (2 * Math.LN2)) < 1e-12);
+  assert.ok(Math.abs(Number(locLog[1]!.d_chain) - 3 / (31 * Math.LN10)) < 1e-12);
+
+  // 2. L-11: All 6 rolling qf transforms reject simultaneous `{ window, rows }` with E-TYPE in both pipe & direct modes
+  const barTbl = tableRef(DB, "qf669_bars", {
+    sym: t.String,
+    dt: t.Date,
+    px: t.Float64,
+    high: t.Float64,
+    low: t.Float64,
+    ret: t.Float64,
+    mkt: t.Float64,
+  });
+  const conflictCalls: readonly (() => unknown)[] = [
+    () => realizedVol({ price: "px", window: "5d", rows: 5 } as never),
+    () => realizedVol(barTbl, { price: "px", window: "5d", rows: 5 }),
+    () => parkinsonVol({ high: "high", low: "low", window: "5d", rows: 5 } as never),
+    () => parkinsonVol(barTbl, { high: "high", low: "low", window: "5d", rows: 5 }),
+    () => volTargetWeights({ price: "px", by: "sym", on: "dt", window: "5d", rows: 5 } as never),
+    () => volTargetWeights({ returns: "ret", by: "sym", on: "dt", window: "5d", rows: 5 } as never),
+    () => volTargetWeights(barTbl, { returns: "ret", by: "sym", on: "dt", window: "5d", rows: 5 }),
+    () => rollingBeta({ assetReturn: "ret", factorReturn: "mkt", window: "5d", rows: 5 }),
+    () => rollingBeta(barTbl, { assetReturn: "ret", factorReturn: "mkt", window: "5d", rows: 5 }),
+    () => rollingSharpe({ returns: "ret", window: "5d", rows: 5 }),
+    () => rollingSharpe(barTbl, { returns: "ret", window: "5d", rows: 5 }),
+    () => rollingSortino({ returns: "ret", window: "5d", rows: 5 }),
+    () => rollingSortino(barTbl, { returns: "ret", window: "5d", rows: 5 }),
+  ];
+  for (const call of conflictCalls) {
+    assert.throws(call, (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && /window.*rows/i.test(e.message));
+  }
+
+  // 3. H-37: executionVsMid and stressGrid accept LocalFrame pairs cleanly, preserve LocalFrame types, and reject mixed Frame/LocalFrame
+  const srvTrades = tableRef(DB, "qf669_tr", { sym: t.String, ts: t.DateTime("UTC"), px: t.Float64 });
+  const srvQuotes = tableRef(DB, "qf669_qt", { sym: t.String, ts: t.DateTime("UTC"), bid: t.Float64, ask: t.Float64 });
+  const locTrades = toLocal(
+    fromRows([{ sym: "AAPL", ts: "2026-01-01T10:00:05Z", px: 100.2 }], {
+      columns: { sym: t.String, ts: t.DateTime("UTC"), px: t.Float64 },
+    }),
+  );
+  const locQuotes = toLocal(
+    fromRows([{ sym: "AAPL", ts: "2026-01-01T10:00:00Z", bid: 100.0, ask: 100.2 }], {
+      columns: { sym: t.String, ts: t.DateTime("UTC"), bid: t.Float64, ask: t.Float64 },
+    }),
+  );
+  const locExec = executionVsMid(locTrades, locQuotes);
+  const _checkLocExec: LocalFrame<any> = locExec;
+  void _checkLocExec;
+  const execRows = locExec.collect().toObjects();
+  assert.equal(execRows.length, 1);
+  assert.ok(Math.abs(Number(execRows[0]!.mid) - 100.1) < 1e-12);
+  assert.ok(Math.abs(Number(execRows[0]!.slippage) - 0.1) < 1e-12);
+
+  const srvHold = tableRef(DB, "qf669_h", { id: t.String, mv: t.Float64, dv01: t.Float64 });
+  const srvScen = tableRef(DB, "qf669_s", { scenario: t.String, r_bps: t.Float64 });
+  const locHold = toLocal(fromRows([{ id: "b1", mv: 1000, dv01: 2 }], { columns: { id: t.String, mv: t.Float64, dv01: t.Float64 } }));
+  const locScen = toLocal(fromRows([{ scenario: "up50", r_bps: 50 }], { columns: { scenario: t.String, r_bps: t.Float64 } }));
+  const locSg = stressGrid(locHold, locScen, { dv01: "dv01", rateShockBps: "r_bps" });
+  const _checkLocSg: LocalFrame<any> = locSg;
+  void _checkLocSg;
+  assert.equal(locSg.collect().toObjects()[0]!.total_pnl, -100);
+
+  // @ts-expect-error cannot mix server Frame trades with LocalFrame quotes
+  const _badExecMix1 = (): unknown => executionVsMid(srvTrades, locQuotes);
+  // @ts-expect-error cannot mix LocalFrame trades with server Frame quotes
+  const _badExecMix2 = (): unknown => executionVsMid(locTrades, srvQuotes);
+  // @ts-expect-error cannot mix server Frame holdings with LocalFrame scenarios
+  const _badSgMix1 = (): unknown => stressGrid(srvHold, locScen);
+  // @ts-expect-error cannot mix LocalFrame holdings with server Frame scenarios
+  const _badSgMix2 = (): unknown => stressGrid(locHold, srvScen);
+  // @ts-expect-error cannot pipe server Frame holdings into LocalFrame curried stressGrid
+  const _badSgMix3 = (): unknown => srvHold.pipe(stressGrid(locScen));
+  assert.equal(typeof _badExecMix1, "function");
+  assert.equal(typeof _badExecMix2, "function");
+  assert.equal(typeof _badSgMix1, "function");
+  assert.equal(typeof _badSgMix2, "function");
+  assert.equal(typeof _badSgMix3, "function");
 });
 
 

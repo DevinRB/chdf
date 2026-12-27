@@ -309,13 +309,13 @@ function zscoreImpl<
       .assign((r) => {
         const col = r[value]!;
         return {
-          [as]: col.sub(col.mean().roll(rollOpts as never)).div(col.std().roll(rollOpts as never)),
+          [as]: col.sub(col.mean().roll(rollOpts as never)).div(col.std().roll(rollOpts as never).nullIf(0)),
         };
       })
       .typed<ZScoreSchema<S, As>>();
 }
 
-/** Assign rolling z-score `(x - mean(x)) / std(x)` over a fixed time window or a row window. */
+/** Assign rolling z-score `(x - mean(x)) / nullIf(std(x), 0)` over a fixed time window or a row window (emits `NULL` when `std === 0`). */
 export const zscore: typeof C.ts.zscore = /* @__PURE__ */ dualTs(
   "ts.zscore",
   "window on closed rows orderBy value by minPeriods as",

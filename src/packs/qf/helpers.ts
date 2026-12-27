@@ -72,6 +72,16 @@ export function aggGuard(cond: unknown, expr: unknown): Agg<TFloat, true> {
   return (when(cond as C.Agg<C.TBool, boolean>, expr as C.Agg<TFloat, boolean>, null) as unknown as Agg<TFloat, true>).finiteOrNull();
 }
 
+/** Reject conflicting `{ window, rows }` passed simultaneously to rolling `qf` transforms (L-11). */
+export function rejectWindowAndRows(
+  opts: { readonly window?: unknown; readonly rows?: unknown },
+  caller: string,
+): void {
+  if (opts.window !== undefined && opts.rows !== undefined) {
+    fail("E-TYPE", `${caller}() accepts at most one of \`window\` or \`rows\`, not both.`);
+  }
+}
+
 export interface FixedBondSolveConfig {
   readonly caller: string;
   readonly price: string | number;
