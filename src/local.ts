@@ -187,6 +187,7 @@ import {
   resolveUnionSchema,
   t,
   temporalCastRefusal,
+  tupleHasNullable,
   tzName,
   unionColType,
   type RType,
@@ -1105,6 +1106,34 @@ function compareNonNull(a: unknown, ab: ChDtype, b: unknown, bb: ChDtype, forOrd
   return unsupported(`Comparison between ${ab.kind} and ${bb.kind} is not supported in toLocal().`);
 }
 
+/**
+ * ClickHouse-exact equality for `EQ`, `NEQ`, `EQ_NULL_SAFE`, and `IN` (H-13, H-17, S27):
+ * - At `Tuple` level (including nested `Tuple`s), evaluates element-wise with 3-valued SQL `AND`
+ *   when `!nullSafe` (propagating `null` from Nullable elements and treating `NaN = NaN` as `false`),
+ *   or element-wise null-safe equality when `nullSafe` (always non-null `boolean`, `NaN = NaN` still `false`).
+ * - At `Array`/`Map`/scalar level, matches ClickHouse `=` (`-0 == 0`, scalar `NaN != NaN`).
+ */
+function evalEq(a: unknown, ab: ChDtype, b: unknown, bb: ChDtype, nullSafe: boolean): boolean | null {
+  if (a === null && b === null) return nullSafe ? true : null;
+  if (a === null || b === null) return nullSafe ? false : null;
+  if (ab.kind === "tuple" && bb.kind === "tuple") {
+    if (ab.elements.length !== bb.elements.length) return false;
+    const xs = a as readonly unknown[];
+    const ys = b as readonly unknown[];
+    let sawNull = false;
+    for (let i = 0; i < ab.elements.length; i++) {
+      const aEl = unwrapDtype(ab.elements[i]!.dtype);
+      const bEl = unwrapDtype(bb.elements[i]!.dtype);
+      const eq = evalEq(toInternal(xs[i], aEl), aEl, toInternal(ys[i], bEl), bEl, nullSafe);
+      if (eq === false) return false;
+      if (eq === null) sawNull = true;
+    }
+    return sawNull ? null : true;
+  }
+  if ((typeof a === "number" && Number.isNaN(a)) || (typeof b === "number" && Number.isNaN(b))) return false;
+  return compareNonNull(a, ab, b, bb, false) === 0;
+}
+
 function uuidOrderKey(text: string): string {
   return (text.slice(19) + text.slice(0, 18)).replaceAll("-", "").toLowerCase();
 }
@@ -1577,7 +1606,10 @@ function inferNodeRt(
       if (node.op === "EQ_NULL_SAFE") return BOOL;
       const l = inferNodeRt(node.lhs, cols, varRts, rightCols);
       const r = inferNodeRt(node.rhs, cols, varRts, rightCols);
-      if (node.op === "EQ" || node.op === "NEQ" || node.op === "LT" || node.op === "LTE" || node.op === "GT" || node.op === "GTE" || node.op === "AND" || node.op === "OR") {
+      if (node.op === "EQ" || node.op === "NEQ") {
+        return nullable(BOOL, l.nullable || r.nullable || tupleHasNullable(l) || tupleHasNullable(r));
+      }
+      if (node.op === "LT" || node.op === "LTE" || node.op === "GT" || node.op === "GTE" || node.op === "AND" || node.op === "OR") {
         return nullable(BOOL, l.nullable || r.nullable);
       }
       if (l.kind === "opaque" || r.kind === "opaque") return FLOAT;
@@ -1593,8 +1625,10 @@ function inferNodeRt(
       const base = quotientType(num, den);
       return base.kind === "decimal" ? t.Nullable(t.Decimal(base.bits ?? 38, node.scale)).rt : base;
     }
-    case "in":
-      return nullable(BOOL, inferNodeRt(node.arg, cols, varRts, rightCols).nullable);
+    case "in": {
+      const argRt = inferNodeRt(node.arg, cols, varRts, rightCols);
+      return nullable(BOOL, argRt.nullable || (node.values.length > 0 && tupleHasNullable(argRt)));
+    }
     case "inSubquery":
       return nullable(BOOL, inferNodeRt(node.arg, cols, varRts, rightCols).nullable);
     case "cast": {
@@ -2413,22 +2447,21 @@ function evalRowExpr(
         return { v: Boolean(l.v) || Boolean(r.v), base: BOOL_DTYPE };
       }
       if (node.op === "EQ_NULL_SAFE") {
-        if (l.v === null && r.v === null) return { v: true, base: BOOL_DTYPE };
-        if (l.v === null || r.v === null) return { v: false, base: BOOL_DTYPE };
-        if ((typeof l.v === "number" && Number.isNaN(l.v)) || (typeof r.v === "number" && Number.isNaN(r.v))) {
-          return { v: false, base: BOOL_DTYPE };
-        }
-        return { v: compareNonNull(l.v, l.base, r.v, r.base, false) === 0, base: BOOL_DTYPE };
+        return { v: evalEq(l.v, l.base, r.v, r.base, true), base: BOOL_DTYPE };
+      }
+      if (node.op === "EQ" || node.op === "NEQ") {
+        const eq = evalEq(l.v, l.base, r.v, r.base, false);
+        return { v: eq === null ? null : node.op === "EQ" ? eq : !eq, base: BOOL_DTYPE };
       }
       if (l.v === null || r.v === null) {
         return { v: null, base: binaryResultBase(node.op, l.base, r.base) };
       }
-      if (node.op === "EQ" || node.op === "NEQ" || node.op === "LT" || node.op === "LTE" || node.op === "GT" || node.op === "GTE") {
+      if (node.op === "LT" || node.op === "LTE" || node.op === "GT" || node.op === "GTE") {
         const lNaN = typeof l.v === "number" && Number.isNaN(l.v);
         const rNaN = typeof r.v === "number" && Number.isNaN(r.v);
-        if (lNaN || rNaN) return { v: node.op === "NEQ", base: BOOL_DTYPE };
+        if (lNaN || rNaN) return { v: false, base: BOOL_DTYPE };
         const c = compareNonNull(l.v, l.base, r.v, r.base, false);
-        const res = node.op === "EQ" ? c === 0 : node.op === "NEQ" ? c !== 0 : node.op === "LT" ? c < 0 : node.op === "LTE" ? c <= 0 : node.op === "GT" ? c > 0 : c >= 0;
+        const res = node.op === "LT" ? c < 0 : node.op === "LTE" ? c <= 0 : node.op === "GT" ? c > 0 : c >= 0;
         return { v: res, base: BOOL_DTYPE };
       }
       if (node.op === "DIV") {
@@ -2493,30 +2526,22 @@ function evalRowExpr(
         if (!listVals) fail("E-UNBOUND", `Required parameter not bound: ${firstVal.name} (S26).`);
         if (listVals.length === 0) return { v: false, base: BOOL_DTYPE };
         if (target.v === null) return { v: null, base: BOOL_DTYPE };
-        const tNaN = typeof target.v === "number" && Number.isNaN(target.v);
-        if (tNaN) return { v: false, base: BOOL_DTYPE };
+        let sawNull = false;
         for (const item of listVals) {
           if (item.v === null) continue;
-          const iNaN = typeof item.v === "number" && Number.isNaN(item.v);
-          if (!iNaN && compareNonNull(target.v, target.base, item.v, item.base, false) === 0) {
-            return { v: true, base: BOOL_DTYPE };
-          }
+          const eq = evalEq(target.v, target.base, item.v, item.base, false);
+          if (eq === true) return { v: true, base: BOOL_DTYPE };
+          if (eq === null) sawNull = true;
         }
-        return { v: false, base: BOOL_DTYPE };
+        return { v: sawNull ? null : false, base: BOOL_DTYPE };
       }
       if (target.v === null) return { v: null, base: BOOL_DTYPE };
       let sawNull = false;
       for (const itemNode of node.values) {
         const item = evalRowExpr(itemNode, rowIdx, data, colIndex, env, winCache);
-        if (item.v === null) {
-          sawNull = true;
-          continue;
-        }
-        const tNaN = typeof target.v === "number" && Number.isNaN(target.v);
-        const iNaN = typeof item.v === "number" && Number.isNaN(item.v);
-        if (!tNaN && !iNaN && compareNonNull(target.v, target.base, item.v, item.base, false) === 0) {
-          return { v: true, base: BOOL_DTYPE };
-        }
+        const eq = evalEq(target.v, target.base, item.v, item.base, false);
+        if (eq === true) return { v: true, base: BOOL_DTYPE };
+        if (eq === null) sawNull = true;
       }
       return { v: sawNull ? null : false, base: BOOL_DTYPE };
     }

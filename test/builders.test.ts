@@ -18,6 +18,7 @@ import * as sealEntry from "../src/seal.ts";
 import { syncMockConnection } from "../src/connect.ts";
 import { createDirectTransport } from "../src/transport.ts";
 import { DateValueImpl, DecimalValueImpl, InstantValueImpl, TableImpl } from "../src/result.ts";
+import { parseDtype } from "../src/dtype.ts";
 import { BINARY, BUILTINS, KERNELS, NOW, UNARY, closed } from "../src/expr.ts";
 import { TABLES } from "../src/load.ts";
 import { compile } from "../src/bind.ts";
@@ -3486,6 +3487,176 @@ test("L8, L11, S1, S23, S25 [fixture]: shift/lag/lead support (n, WindowSpec, { 
   assert.equal(code(() => tbl.c.dec.lag(1, w, { default: tbl.c.f64 as never })), "E-TYPE");
   assert.equal(code(() => tbl.c.i64.lag(1, w, { default: 1.5 })), "E-TYPE");
   assert.equal(code(() => tbl.c.i32.lag(1, w, { default: "bad" as never })), "E-TYPE");
+});
+
+test("S3, S23, S27, L10 [fixture]: (#658) Tuple(Nullable) nullability, composite NaN comparison refusal, when() composite literals & clean mismatch errors, and parseDtype keyword-named Tuples", () => {
+  const tbl = tableRef("m", "t658", {
+    id: t.Int32,
+    i32: t.Int32,
+    i64: t.Int64,
+    f64: t.Float64,
+    str: t.String,
+    nt: t.Tuple(t.Nullable(t.Int32), t.String),
+    nested: t.Tuple(t.Tuple(t.Nullable(t.Int32), t.String), t.Int32),
+    arrInTup: t.Tuple(t.Array(t.Nullable(t.Int32)), t.String),
+    named: t.Tuple({ a: t.Nullable(t.Int32), b: t.String }),
+    af64: t.Array(t.Float64),
+    af32: t.Array(t.Float32),
+    anf64: t.Array(t.Nullable(t.Float64)),
+    aaf64: t.Array(t.Array(t.Float64)),
+    tf64: t.Tuple(t.Float64, t.String),
+    tnf64: t.Tuple(t.Nullable(t.Float64), t.String),
+    ntf64: t.Tuple({ x: t.Float64, s: t.String }),
+    mf64: t.Map(t.String, t.Float64),
+    mnf64: t.Map(t.String, t.Nullable(t.Float64)),
+  });
+
+  // 1. H-13: Tuple(Nullable) eq/ne/isIn/notIn produce Nullable(Bool); eqNullSafe and empty isIn([]) stay Bool; Array(Nullable) inside Tuple stays Bool
+  const h13 = tbl.select((r) => ({
+    nt_eq: r.nt.eq([null, "a"]),
+    nt_ne: r.nt.ne([null, "a"]),
+    nt_ns: r.nt.eqNullSafe([null, "a"]),
+    nt_in: r.nt.isIn([[null, "a"], [1, "a"]]),
+    nt_notin: r.nt.notIn([[null, "a"]]),
+    nt_empty: r.nt.isIn([]),
+    nt_param: r.nt.isIn(param("ps")),
+    nested_eq: r.nested.eq([[null, "a"], 1]),
+    nested_ns: r.nested.eqNullSafe([[null, "a"], 1]),
+    arr_tup_eq: r.arrInTup.eq([[null, 1], "a"]),
+  }));
+  assert.deepEqual(schema(h13), [
+    "nt_eq: Nullable(Bool)",
+    "nt_ne: Nullable(Bool)",
+    "nt_ns: Bool",
+    "nt_in: Nullable(Bool)",
+    "nt_notin: Nullable(Bool)",
+    "nt_empty: Bool",
+    "nt_param: Nullable(Bool)",
+    "nested_eq: Nullable(Bool)",
+    "nested_ns: Bool",
+    "arr_tup_eq: Bool",
+  ]);
+
+  // 2. H-17: Composite literals containing NaN fail E-TYPE in all comparison ops (S27), while non-comparison lit([NaN]) remains valid (S3)
+  assert.doesNotThrow(() => lit([NaN], t.Array(t.Float64)));
+  const nanCases: [string, () => unknown][] = [
+    ["Array(Float64) eq", () => tbl.c.af64.eq([NaN])],
+    ["Array(Float64) ne", () => tbl.c.af64.ne([1, NaN])],
+    ["Array(Float64) eqNullSafe", () => tbl.c.af64.eqNullSafe([NaN])],
+    ["Array(Float64) isIn", () => tbl.c.af64.isIn([[1], [NaN]])],
+    ["Array(Float64) notIn", () => tbl.c.af64.notIn([[NaN]])],
+    ["Array(Float32) eq", () => tbl.c.af32.eq([NaN])],
+    ["Array(Nullable(Float64)) eq", () => tbl.c.anf64.eq([null, NaN])],
+    ["Array(Array(Float64)) eq", () => tbl.c.aaf64.eq([[1], [NaN]])],
+    ["Tuple(Float64, String) eq", () => tbl.c.tf64.eq([NaN, "a"])],
+    ["Tuple(Float64, String) eqNullSafe", () => tbl.c.tf64.eqNullSafe([NaN, "a"])],
+    ["Tuple(Float64, String) isIn", () => tbl.c.tf64.isIn([[1, "a"], [NaN, "b"]])],
+    ["Tuple(Nullable(Float64), String) eq", () => tbl.c.tnf64.eq([NaN, "a"])],
+    ["named Tuple eq", () => tbl.c.ntf64.eq({ x: NaN, s: "a" })],
+    ["named Tuple isIn", () => tbl.c.ntf64.isIn([{ x: NaN, s: "a" }])],
+    ["Map(String, Float64) eq Map", () => tbl.c.mf64.eq(new Map([["k", NaN]]))],
+    ["Map(String, Float64) eq obj", () => tbl.c.mf64.eq({ k: NaN })],
+    ["Map(String, Float64) isIn", () => tbl.c.mf64.isIn([{ k: 1 }, { k: NaN }])],
+    ["Map(String, Nullable(Float64)) eq", () => tbl.c.mnf64.eq({ k: NaN })],
+  ];
+  for (const [label, attempt] of nanCases) {
+    assert.throws(
+      attempt,
+      (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE" && /isNaN\(\)/.test(err.suggestion),
+      label,
+    );
+  }
+
+  // 3. M-09: when() accepts bare JS Tuple, named Tuple, Map, and plain-object Map literals matching spec/contracts.ts
+  const whenOk = tbl.select((r) => ({
+    w_tup_else: when(r.id.eq(1), r.nt, [null, "fallback"]),
+    w_tup_then: when(r.id.eq(1), [10, "hi"], r.nt),
+    w_tup_multi: when([[r.id.eq(1), [1, "a"]], [r.id.eq(2), r.nt]], [null, "z"]),
+    w_named_obj: when(r.id.eq(1), r.named, { a: null, b: "fallback" }),
+    w_named_arr: when(r.id.eq(1), r.named, [42, "arr"]),
+    w_map_inst: when(r.id.eq(1), r.mf64, new Map([["k", 1.5]])),
+    w_map_obj: when(r.id.eq(1), r.mf64, { k: 2.5 }),
+    w_map_then: when(r.id.eq(1), new Map([["k", 3.5]]), r.mf64),
+  }));
+  assert.deepEqual(schema(whenOk), [
+    "w_tup_else: Tuple(Nullable(Int32), String)",
+    "w_tup_then: Tuple(Nullable(Int32), String)",
+    "w_tup_multi: Tuple(Nullable(Int32), String)",
+    "w_named_obj: Tuple(a Nullable(Int32), b String)",
+    "w_named_arr: Tuple(a Nullable(Int32), b String)",
+    "w_map_inst: Map(String, Float64)",
+    "w_map_obj: Map(String, Float64)",
+    "w_map_then: Map(String, Float64)",
+  ]);
+  // Malformed composite literals in when() still fail with E-TYPE
+  assert.equal(code(() => when(tbl.c.id.eq(1), tbl.c.nt, [1] as never)), "E-TYPE");
+  assert.equal(code(() => when(tbl.c.id.eq(1), tbl.c.named, { bad: 1 } as never)), "E-TYPE");
+  assert.equal(code(() => when(tbl.c.id.eq(1), tbl.c.mf64, [1, 2] as never)), "E-TYPE");
+
+  // 4. L-04: when() branch type mismatch never duplicates message text or leaks join-key phrasing
+  let nonNumErr: ChdfError | undefined;
+  try {
+    when(tbl.c.id.eq(1), tbl.c.i32, tbl.c.str as never);
+  } catch (e) {
+    nonNumErr = e as ChdfError;
+  }
+  assert.ok(nonNumErr instanceof ChdfError && nonNumErr.code === "E-TYPE");
+  assert.equal(nonNumErr.message.split("All when() branches must have the same type").length - 1, 1);
+  assert.doesNotMatch(nonNumErr.suggestion, /All when\(\) branches must have the same type/);
+  assert.doesNotMatch(nonNumErr.suggestion, /Join keys/i);
+
+  let numErr: ChdfError | undefined;
+  try {
+    when(tbl.c.id.eq(1), tbl.c.i64, tbl.c.f64 as never);
+  } catch (e) {
+    numErr = e as ChdfError;
+  }
+  assert.ok(numErr instanceof ChdfError && numErr.code === "E-TYPE");
+  assert.equal(numErr.message.split("All when() branches must have the same type").length - 1, 1);
+  assert.doesNotMatch(numErr.suggestion, /All when\(\) branches must have the same type/);
+  assert.doesNotMatch(numErr.suggestion, /Join keys/i);
+  assert.match(numErr.suggestion, /when\(\)/);
+
+  // 5. M-11: parseDtype() parses named Tuple fields matching ClickHouse type keywords without breaking unnamed tuples
+  assert.deepEqual(parseDtype("Tuple(Date Date, String String, Int32 Int32, Array Array(Int32))"), {
+    kind: "tuple",
+    elements: [
+      { name: "Date", dtype: { kind: "date", wide: false } },
+      { name: "String", dtype: { kind: "string" } },
+      { name: "Int32", dtype: { kind: "int", bits: 32, signed: true } },
+      { name: "Array", dtype: { kind: "array", item: { kind: "int", bits: 32, signed: true } } },
+    ],
+  });
+  assert.deepEqual(parseDtype("Tuple(\n    Date Date,\n    String String\n)"), {
+    kind: "tuple",
+    elements: [
+      { name: "Date", dtype: { kind: "date", wide: false } },
+      { name: "String", dtype: { kind: "string" } },
+    ],
+  });
+  assert.deepEqual(parseDtype("Tuple(`Date` Date, `String` String)"), {
+    kind: "tuple",
+    elements: [
+      { name: "Date", dtype: { kind: "date", wide: false } },
+      { name: "String", dtype: { kind: "string" } },
+    ],
+  });
+  assert.deepEqual(parseDtype("Tuple(Date, String)"), {
+    kind: "tuple",
+    elements: [
+      { dtype: { kind: "date", wide: false } },
+      { dtype: { kind: "string" } },
+    ],
+  });
+  assert.deepEqual(parseDtype("Tuple(Nullable(Int32), LowCardinality(String), Decimal(18, 4), DateTime64(3, 'UTC'))"), {
+    kind: "tuple",
+    elements: [
+      { dtype: { kind: "nullable", inner: { kind: "int", bits: 32, signed: true } } },
+      { dtype: { kind: "lowCardinality", inner: { kind: "string" } } },
+      { dtype: { kind: "decimal", precision: 18, scale: 4 } },
+      { dtype: { kind: "datetime64", precision: 3, timezone: "UTC" } },
+    ],
+  });
 });
 
 

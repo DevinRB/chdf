@@ -78,19 +78,13 @@ export function targetOf(env: Readonly<Record<string, string | undefined>> = pro
   return { ...(url ? { url } : {}), profile: parseProfile(env["CHDF_ENGINE_PROFILE"]), reset: env["CHDF_ENGINE_RESET"] === "1" };
 }
 
-const ESCAPES: Readonly<Record<string, string>> = { "\\": "\\\\", "\t": "\\t", "\n": "\\n", "\r": "\\r", "\0": "\\0", "\b": "\\b", "\f": "\\f" };
-const escaped = (text: string, quote: boolean): string => text.replace(quote ? /[\\\t\n\r\0\b\f']/g : /[\\\t\n\r\0\b\f]/g, (c) => (c === "'" ? "\\'" : ESCAPES[c]!));
-const nested = (value: unknown): string => (value === null || value === undefined ? "NULL" : Array.isArray(value) ? `[${value.map(nested).join(",")}]` : `'${escaped(String(value), true)}'`);
-
 /**
  * One parameter in wire form (`wireParams`) as the text the server parses for `param_<name>`.
  * The server reads a parameter as an escaped (tab-separated) field: NULL is `\N`, a string is
  * escaped and not quoted, and a string inside a list is a quoted literal.
  */
 export function paramText(value: unknown): string {
-  if (value === null || value === undefined) return "\\N";
-  if (Array.isArray(value)) return nested(value);
-  return escaped(String(value), false);
+  return wireParamText(value);
 }
 
 export interface HttpRequest {
@@ -181,13 +175,20 @@ function embedded(profile: Profile): Backend {
   for (const [name, value] of Object.entries(profile)) set(name, value);
   // Serialize async session calls so concurrent queries (e.g., runtime checks) never interleave SET/restore.
   let chain: Promise<unknown> = Promise.resolve();
+  const unwrapChdbParams = (params: Record<string, unknown>): Record<string, unknown> => {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(params)) {
+      out[k] = typeof v === "object" && v !== null && !Array.isArray(v) ? wireParamText(v) : v;
+    }
+    return out;
+  };
   return {
     command: (statement) => void session.query(statement, "Null"),
     select: (sql, params, asked) => {
       const names = Object.keys(asked);
       for (const name of names) set(name, asked[name]);
       try {
-        return Object.keys(params).length ? session.queryBind(sql, params, "TSVWithNames") : session.query(sql, "TSVWithNames");
+        return Object.keys(params).length ? session.queryBind(sql, unwrapChdbParams(params), "TSVWithNames") : session.query(sql, "TSVWithNames");
       } finally {
         // Back to what the run holds: the profile's value, or the server's own.
         for (const name of names) set(name, profile[name]);
@@ -201,7 +202,7 @@ function embedded(profile: Profile): Backend {
         try {
           const opts = signal ? { format, signal } : { format };
           const res = Object.keys(params).length
-            ? await session.queryBindAsync(sql, params, opts)
+            ? await session.queryBindAsync(sql, unwrapChdbParams(params), opts)
             : await session.queryAsync(sql, opts);
           return { bytes: res.bytes(), elapsed: res.elapsed, rowsRead: res.rowsRead, bytesRead: res.bytesRead };
         } finally {
@@ -410,11 +411,7 @@ export class Engine {
         for (const [k, v] of query.settings) {
           if (!HTTP_ONLY_SETTINGS.has(k)) sessionSettings[k] = v;
         }
-        const rawParams = wireParams(query as never);
-        const params: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(rawParams)) {
-          params[k] = typeof v === "object" && v !== null && !Array.isArray(v) ? wireParamText(v) : v;
-        }
+        const params = wireParams(query as never);
         let reply: BytesReply;
         try {
           reply = await backend.selectBytes(execSql, params, format, sessionOf(sessionSettings), request.signal);
