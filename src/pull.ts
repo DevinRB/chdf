@@ -1799,6 +1799,22 @@ function semanticFieldMap(snapshot: CatalogSnapshot): ReadonlyMap<string, TableS
   return out;
 }
 
+const TS_TYPE_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const RESERVED_TS_TYPE_NAMES = new Set([
+  "__proto__", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default",
+  "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "function",
+  "if", "import", "in", "instanceof", "new", "null", "return", "super", "switch", "this",
+  "throw", "true", "try", "typeof", "var", "void", "while", "with", "as", "implements",
+  "interface", "let", "package", "private", "protected", "public", "static", "yield", "any",
+  "bigint", "boolean", "constructor", "declare", "get", "intrinsic", "module", "require", "number",
+  "set", "string", "symbol", "type", "from", "of", "undefined", "unknown", "never", "object",
+]);
+
+/** True iff `name` is a valid, non-reserved TypeScript type alias identifier (`--type-name`, `typesOf()`). */
+export function isValidTsTypeName(name: string): boolean {
+  return typeof name === "string" && TS_TYPE_NAME_RE.test(name) && !RESERVED_TS_TYPE_NAMES.has(name);
+}
+
 /**
  * The static types of a snapshot (contracts: `CatalogTypes`), as the text of a module that exports
  * the type `name`: what `catalog<name>(snapshot)` is given. `contracts` is where the contracts'
@@ -1813,6 +1829,9 @@ export function typesOf(
   contracts: string,
   options?: { readonly docs?: boolean; readonly functions?: boolean; readonly observed?: boolean },
 ): string {
+  if (!isValidTsTypeName(name)) {
+    fail("E-TYPE", `typesOf() typeName must be a valid non-reserved TypeScript identifier, got ${JSON.stringify(name)}.`);
+  }
   const docs = options?.docs === true;
   const used = new Set<string>();
   const databases = new Map<string, string[]>();
@@ -1866,8 +1885,7 @@ export function typesOf(
   const out = [
     `// Written by chdf pull: the static types of a catalog snapshot (catalogVersion ${snapshot.catalogVersion}). Do not edit: pull again.`,
     "",
-    `import type { ${[...used].sort().join(", ")} } from ${JSON.stringify(contracts)};`,
-    "",
+    ...(used.size ? [`import type { ${[...used].sort().join(", ")} } from ${JSON.stringify(contracts)};`, ""] : []),
     `export type ${name} = {`,
     ...body,
     "};",
@@ -1924,6 +1942,9 @@ export function typesDirOf(
   contracts: string,
   options?: { readonly docs?: boolean; readonly functions?: boolean; readonly observed?: boolean },
 ): Readonly<Record<string, string>> {
+  if (!isValidTsTypeName(name)) {
+    fail("E-TYPE", `typesDirOf() typeName must be a valid non-reserved TypeScript identifier, got ${JSON.stringify(name)}.`);
+  }
   const docs = options?.docs === true;
   const obsByCol = new Map<string, readonly string[]>();
   if (options?.observed === true) {
@@ -2067,9 +2088,22 @@ export interface TableDiff {
   readonly table: string;
   readonly engineChanged?: { readonly from: string; readonly to: string };
   readonly sortingKeyChanged?: { readonly from: readonly string[]; readonly to: readonly string[] };
+  readonly primaryKeyChanged?: { readonly from: readonly string[]; readonly to: readonly string[] };
+  readonly partitionKeyChanged?: { readonly from?: string; readonly to?: string };
+  readonly samplingKeyChanged?: { readonly from?: string; readonly to?: string };
   readonly addedColumns: readonly { readonly name: string; readonly typeText: string }[];
   readonly removedColumns: readonly { readonly name: string; readonly typeText: string }[];
   readonly changedColumns: readonly ColumnDiff[];
+  readonly projectionsChanged?: { readonly from: readonly ProjectionInfo[]; readonly to: readonly ProjectionInfo[] };
+  readonly skipIndexesChanged?: { readonly from: readonly SkipIndexInfo[]; readonly to: readonly SkipIndexInfo[] };
+  readonly constraintsChanged?: { readonly from: readonly ConstraintInfo[]; readonly to: readonly ConstraintInfo[] };
+  readonly rolesChanged?: { readonly from: TableInfo["roles"]; readonly to: TableInfo["roles"] };
+  readonly overlaysChanged?: {
+    readonly measures?: true;
+    readonly dimensions?: true;
+    readonly relations?: true;
+    readonly unique?: true;
+  };
   readonly viewChanged?: {
     readonly fromViewKind?: string;
     readonly toViewKind?: string;
@@ -2093,9 +2127,17 @@ export interface CatalogDiff {
   readonly hasBreaking: boolean;
 }
 
-const stableJson = (v: unknown): string => JSON.stringify(v ?? null);
+function stableJson(v: unknown): string {
+  if (v === undefined || v === null) return "null";
+  if (typeof v !== "object") return JSON.stringify(v);
+  if (Array.isArray(v)) return `[${v.map(stableJson).join(",")}]`;
+  const entries = Object.entries(v as Record<string, unknown>)
+    .filter(([, val]) => val !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, val]) => `${JSON.stringify(k)}:${stableJson(val)}`).join(",")}}`;
+}
 
-/** Pure structural, domain, and RMV diff between two `CatalogSnapshot` values (L10, decision 0176). */
+/** Pure structural, domain, role, overlay, and RMV diff between two `CatalogSnapshot` values (L10, decision 0176). */
 export function diffCatalogs(a: CatalogSnapshot, b: CatalogSnapshot): CatalogDiff {
   const tablesA = new Map(a.tables.map((t) => [`${t.database}.${t.table}`, t]));
   const tablesB = new Map(b.tables.map((t) => [`${t.database}.${t.table}`, t]));
@@ -2124,6 +2166,22 @@ export function diffCatalogs(a: CatalogSnapshot, b: CatalogSnapshot): CatalogDif
     const sortingKeyChanged =
       stableJson(ta.sortingKey) !== stableJson(tb.sortingKey)
         ? { from: ta.sortingKey, to: tb.sortingKey }
+        : undefined;
+    const primaryKeyChanged =
+      stableJson(ta.primaryKey ?? []) !== stableJson(tb.primaryKey ?? [])
+        ? { from: ta.primaryKey, to: tb.primaryKey }
+        : undefined;
+    const fromPart = ta.partitionKey || undefined;
+    const toPart = tb.partitionKey || undefined;
+    const partitionKeyChanged =
+      fromPart !== toPart
+        ? { ...(fromPart !== undefined ? { from: fromPart } : {}), ...(toPart !== undefined ? { to: toPart } : {}) }
+        : undefined;
+    const fromSamp = ta.samplingKey || undefined;
+    const toSamp = tb.samplingKey || undefined;
+    const samplingKeyChanged =
+      fromSamp !== toSamp
+        ? { ...(fromSamp !== undefined ? { from: fromSamp } : {}), ...(toSamp !== undefined ? { to: toSamp } : {}) }
         : undefined;
 
     const colsA = new Map(ta.columns.map((c) => [c.name, c]));
@@ -2169,6 +2227,37 @@ export function diffCatalogs(a: CatalogSnapshot, b: CatalogSnapshot): CatalogDif
       }
     }
 
+    const projectionsChanged =
+      stableJson(ta.projections ?? []) !== stableJson(tb.projections ?? [])
+        ? { from: ta.projections ?? [], to: tb.projections ?? [] }
+        : undefined;
+    const skipIndexesChanged =
+      stableJson(ta.skipIndexes ?? []) !== stableJson(tb.skipIndexes ?? [])
+        ? { from: ta.skipIndexes ?? [], to: tb.skipIndexes ?? [] }
+        : undefined;
+    const constraintsChanged =
+      stableJson(ta.constraints ?? []) !== stableJson(tb.constraints ?? [])
+        ? { from: ta.constraints ?? [], to: tb.constraints ?? [] }
+        : undefined;
+    const rolesChanged =
+      stableJson(ta.roles) !== stableJson(tb.roles)
+        ? { from: ta.roles, to: tb.roles }
+        : undefined;
+
+    const measuresChanged = stableJson(ta.measures ?? []) !== stableJson(tb.measures ?? []);
+    const dimensionsChanged = stableJson(ta.dimensions ?? []) !== stableJson(tb.dimensions ?? []);
+    const relationsChanged = stableJson(ta.relations ?? []) !== stableJson(tb.relations ?? []);
+    const uniqueChanged = stableJson(ta.unique ?? []) !== stableJson(tb.unique ?? []);
+    const overlaysChanged =
+      measuresChanged || dimensionsChanged || relationsChanged || uniqueChanged
+        ? {
+            ...(measuresChanged ? { measures: true as const } : {}),
+            ...(dimensionsChanged ? { dimensions: true as const } : {}),
+            ...(relationsChanged ? { relations: true as const } : {}),
+            ...(uniqueChanged ? { unique: true as const } : {}),
+          }
+        : undefined;
+
     const viewDrift =
       ta.isView !== tb.isView ||
       ta.viewKind !== tb.viewKind ||
@@ -2183,14 +2272,37 @@ export function diffCatalogs(a: CatalogSnapshot, b: CatalogSnapshot): CatalogDif
         }
       : undefined;
 
-    if (engineChanged || sortingKeyChanged || addedColumns.length || removedColumns.length || changedColumns.length || viewChanged) {
+    if (
+      engineChanged ||
+      sortingKeyChanged ||
+      primaryKeyChanged ||
+      partitionKeyChanged ||
+      samplingKeyChanged ||
+      addedColumns.length ||
+      removedColumns.length ||
+      changedColumns.length ||
+      projectionsChanged ||
+      skipIndexesChanged ||
+      constraintsChanged ||
+      rolesChanged ||
+      overlaysChanged ||
+      viewChanged
+    ) {
       changedTables.push({
         table: key,
         ...(engineChanged ? { engineChanged } : {}),
         ...(sortingKeyChanged ? { sortingKeyChanged } : {}),
+        ...(primaryKeyChanged ? { primaryKeyChanged } : {}),
+        ...(partitionKeyChanged ? { partitionKeyChanged } : {}),
+        ...(samplingKeyChanged ? { samplingKeyChanged } : {}),
         addedColumns,
         removedColumns,
         changedColumns,
+        ...(projectionsChanged ? { projectionsChanged } : {}),
+        ...(skipIndexesChanged ? { skipIndexesChanged } : {}),
+        ...(constraintsChanged ? { constraintsChanged } : {}),
+        ...(rolesChanged ? { rolesChanged } : {}),
+        ...(overlaysChanged ? { overlaysChanged } : {}),
         ...(viewChanged ? { viewChanged } : {}),
       });
     }
@@ -2256,6 +2368,9 @@ export function formatCatalogDiff(diff: CatalogDiff): string {
     lines.push(`  ~ table ${td.table}:`);
     if (td.engineChanged) lines.push(`      engine: ${td.engineChanged.from} -> ${td.engineChanged.to}`);
     if (td.sortingKeyChanged) lines.push(`      sortingKey: (${td.sortingKeyChanged.from.join(", ")}) -> (${td.sortingKeyChanged.to.join(", ")})`);
+    if (td.primaryKeyChanged) lines.push(`      primaryKey: (${td.primaryKeyChanged.from.join(", ")}) -> (${td.primaryKeyChanged.to.join(", ")})`);
+    if (td.partitionKeyChanged) lines.push(`      partitionKey: ${td.partitionKeyChanged.from ?? "(none)"} -> ${td.partitionKeyChanged.to ?? "(none)"}`);
+    if (td.samplingKeyChanged) lines.push(`      samplingKey: ${td.samplingKeyChanged.from ?? "(none)"} -> ${td.samplingKeyChanged.to ?? "(none)"}`);
     for (const c of td.addedColumns) lines.push(`      + col ${c.name}: ${c.typeText}`);
     for (const c of td.removedColumns) lines.push(`      - col ${c.name}: ${c.typeText} [BREAKING]`);
     for (const c of td.changedColumns) {
@@ -2264,6 +2379,19 @@ export function formatCatalogDiff(diff: CatalogDiff): string {
       if (c.domainChanged) tags.push("domain changed");
       if (c.breakingReason) tags.push("[BREAKING]");
       lines.push(`      ~ col ${c.name}: ${tags.join(" ")}`);
+    }
+    if (td.projectionsChanged) lines.push(`      ~ projections changed (${td.projectionsChanged.from.length} -> ${td.projectionsChanged.to.length})`);
+    if (td.skipIndexesChanged) lines.push(`      ~ skipIndexes changed (${td.skipIndexesChanged.from.length} -> ${td.skipIndexesChanged.to.length})`);
+    if (td.constraintsChanged) lines.push(`      ~ constraints changed (${td.constraintsChanged.from.length} -> ${td.constraintsChanged.to.length})`);
+    if (td.rolesChanged) lines.push(`      ~ roles changed`);
+    if (td.overlaysChanged) {
+      const parts = [
+        td.overlaysChanged.measures ? "measures" : "",
+        td.overlaysChanged.dimensions ? "dimensions" : "",
+        td.overlaysChanged.relations ? "relations" : "",
+        td.overlaysChanged.unique ? "unique" : "",
+      ].filter(Boolean);
+      lines.push(`      ~ overlays changed (${parts.join(", ")})`);
     }
     if (td.viewChanged) lines.push(`      ~ view/RMV metadata changed`);
   }

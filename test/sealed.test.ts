@@ -5710,6 +5710,85 @@ test("L9, L11 [fixture]: #665 (L-10) createSealedHandler({ cacheableGet: 'wait' 
   assert.deepEqual(seenWait, ["1", null, null, null]);
 });
 
+test("L5, L10, L11 [fixture]: (#667 M-21, L-09) sealedTypesOf() preserves Array(Nullable(T)) nullability, named Tuple fields, and DateValue/InstantValue/DecimalValue; pruneHashes() validates non-array inputs with E-TYPE", () => {
+  const rich = tableRef("fin", "quotes", {
+    day: t.Date,
+    ts: t.DateTime64(3, "UTC"),
+    price: t.Decimal(18, 4),
+    tags: t.Array(t.Nullable(t.String)),
+    ids: t.Array(t.Nullable(t.Int64)),
+    lcTags: t.Array(t.LowCardinality(t.Nullable(t.String))),
+    pair: t.Tuple(t.Int32, t.String),
+  });
+  const qRich = rich
+    .filter((r) => [
+      r.day.ge(param("sinceDay")),
+      r.ts.ge(param("sinceTs")),
+      r.price.ge(param("minPrice")),
+      r.tags.eq(param("tags")),
+      r.ids.eq(param("ids")),
+      r.lcTags.eq(param("lcTags")),
+    ])
+    .select("day", "ts", "price", "pair");
+
+  const sealed = seal({ qRich }, { target: "endpoints" });
+  if (sealed.manifest.target !== "endpoints") throw new Error("expected endpoints manifest");
+  const baseEntry = sealed.manifest.queries[0]!;
+  // Augment manifest entry with a named Tuple column and nested Array(Array(Nullable(Int32))) param to verify all M-21 shapes.
+  const enrichedManifest = {
+    ...sealed.manifest,
+    queries: [
+      {
+        ...baseEntry,
+        parameters: [
+          ...baseEntry.parameters,
+          {
+            name: "matrix" as (typeof baseEntry.parameters)[number]["name"],
+            type: "Array(Array(Nullable(Int32)))" as (typeof baseEntry.parameters)[number]["type"],
+            required: true,
+          },
+        ],
+        columns: [
+          ...baseEntry.columns,
+          {
+            name: "namedPair",
+            type: "Tuple(code Int32, label Nullable(String))" as (typeof baseEntry.columns)[number]["type"],
+          },
+        ],
+      },
+    ],
+  };
+
+  const dts = sealedTypesOf(enrichedManifest, "RichQueries", "@chdf/chdf");
+  // DateValue, InstantValue, DecimalValue imported and included in param types
+  assert.match(dts, /import type \{[^}]*\bDateValue\b[^}]*\bDecimalValue\b[^}]*\bInstantValue\b[^}]*\} from "@chdf\/chdf";/);
+  assert.match(dts, /readonly sinceDay: string \| Date \| DateValue;/);
+  assert.match(dts, /readonly sinceTs: string \| Date \| InstantValue;/);
+  assert.match(dts, /readonly minPrice: string \| number \| bigint \| DecimalValue;/);
+  // Array(Nullable(T)) preserves `| null` on elements (including LowCardinality and nested Array)
+  assert.match(dts, /readonly tags: readonly \(string \| null\)\[\];/);
+  assert.match(dts, /readonly ids: readonly \(bigint \| number \| null\)\[\];/);
+  assert.match(dts, /readonly lcTags: readonly \(string \| null\)\[\];/);
+  assert.match(dts, /readonly matrix: readonly \(readonly \(number \| bigint \| null\)\[\]\)\[\];/);
+  // Named Tuple preserves named field record while unnamed Tuple stays positional
+  assert.match(
+    dts,
+    /readonly namedPair: ColType<TTuple<readonly \[ColType<TInt<32, true>, false>, ColType<TStr, true>\], \{ readonly code: ColType<TInt<32, true>, false>; readonly label: ColType<TStr, true> \}>, false>;/,
+  );
+  assert.match(
+    dts,
+    /readonly pair: ColType<TTuple<readonly \[ColType<TInt<32, true>, false>, ColType<TStr, false>\]>, false>;/,
+  );
+
+  // L-09: pruneHashes() validates non-array inputs and non-string deployedHashes elements with E-TYPE
+  for (const bad of [null, undefined, {}, "abc", 123]) {
+    assert.equal(refusal(() => pruneHashes(bad as never, [])).code, "E-TYPE");
+    assert.equal(refusal(() => pruneHashes([sealed.manifest], bad as never)).code, "E-TYPE");
+  }
+  assert.equal(refusal(() => pruneHashes([sealed.manifest], [123 as never])).code, "E-TYPE");
+  assert.equal(refusal(() => pruneHashes([sealed.manifest], [null as never])).code, "E-TYPE");
+});
+
 
 
 

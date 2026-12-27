@@ -1404,6 +1404,171 @@ test("L14, S25 [fixture]: recognise() extracts startsWith, length, notEmpty, and
   assert.equal(props["exact"]?.maxLength, 4);
 });
 
+test("L10, L11 [fixture]: (#667 M-26, L-08, M-25) diffCatalogs() detects partitionKey, projections, skipIndexes, constraints, roles, and overlay drift; typesOf() omits empty import on 0-table snapshots and rejects reserved keywords", async () => {
+  const { semanticOverlay, t, tableRef } = await import("../src/index.ts");
+
+  // 1. L-08: 0-table snapshot omits empty `import type {  } from ...;`
+  const emptySnap = snapshotOf({
+    serverVersion: "26.8.1",
+    pulledAt: "2026-12-20T00:00:00Z",
+    tables: [],
+    columns: [],
+    stats: false,
+  });
+  const emptyDts = typesOf(emptySnap, "EmptyCatalog", "@chdf/chdf");
+  assert.ok(!emptyDts.includes("import type"), `expected no empty import line on 0-table snapshot, got:\n${emptyDts}`);
+  assert.match(emptyDts, /export type EmptyCatalog = \{\n\};/);
+
+  // 2. M-25: typesOf() and typesDirOf() reject reserved TS keywords and invalid identifiers with E-TYPE
+  for (const bad of ["class", "default", "type", "interface", "enum", "function", "return", "import", "export", "bigint", "undefined", "123Bad", "bad-name"]) {
+    assert.throws(
+      () => typesOf(emptySnap, bad, "@chdf/chdf"),
+      (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE",
+      `typesOf should reject ${JSON.stringify(bad)}`,
+    );
+    assert.throws(
+      () => typesDirOf(emptySnap, bad, "@chdf/chdf"),
+      (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE",
+      `typesDirOf should reject ${JSON.stringify(bad)}`,
+    );
+  }
+
+  // 3. M-26: diffCatalogs() detects partitionKey, primaryKey, samplingKey, projections, skipIndexes, constraints, roles, and semantic overlays
+  const baseCols: Row[] = [
+    { database: "app", table: "events", name: "id", ordinal: "1", type: "UInt64", comment: "", default_kind: "", sorting: "1", primary: "1", partition: "0", sampling: "0", compressed: "0" },
+    { database: "app", table: "events", name: "ts", ordinal: "2", type: "DateTime('UTC')", comment: "", default_kind: "", sorting: "1", primary: "1", partition: "1", sampling: "0", compressed: "0" },
+    { database: "app", table: "events", name: "acct", ordinal: "3", type: "String", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+    { database: "app", table: "events", name: "amount", ordinal: "4", type: "Float64", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+  ];
+  const mkSnap = (opts: {
+    partitionKey?: string;
+    primaryKey?: string;
+    samplingKey?: string;
+    ddlExtra?: string;
+    annotations?: Pulled["annotations"];
+    semantics?: Pulled["semantics"];
+  }) =>
+    snapshotOf({
+      serverVersion: "26.8.1",
+      pulledAt: "2026-12-20T00:00:00Z",
+      tables: [
+        {
+          database: "app",
+          name: "events",
+          engine: "MergeTree",
+          comment: "",
+          sorting_key: "id, ts",
+          primary_key: opts.primaryKey ?? "id, ts",
+          partition_key: opts.partitionKey ?? "",
+          sampling_key: opts.samplingKey ?? "",
+          rows: "0",
+          bytes: "0",
+          definition: `CREATE TABLE app.events (id UInt64, ts DateTime('UTC'), acct String, amount Float64${opts.ddlExtra ?? ""}) ENGINE = MergeTree ORDER BY (id, ts)`,
+        },
+      ],
+      columns: baseCols,
+      ...(opts.annotations ? { annotations: opts.annotations } : {}),
+      ...(opts.semantics ? { semantics: opts.semantics } : {}),
+      stats: false,
+    });
+
+  const base = mkSnap({});
+  assert.equal(diffCatalogs(base, base).hasDiff, false);
+
+  // partitionKey drift
+  const withPart = mkSnap({ partitionKey: "toYYYYMM(ts)" });
+  const dPart = diffCatalogs(base, withPart);
+  assert.equal(dPart.hasDiff, true);
+  assert.equal(dPart.hasBreaking, false);
+  assert.deepEqual(dPart.changedTables[0]?.partitionKeyChanged, { to: "toYYYYMM(ts)" });
+  assert.match(formatCatalogDiff(dPart), /partitionKey: \(none\) -> toYYYYMM\(ts\)/);
+
+  // primaryKey and samplingKey drift
+  const withKeys = mkSnap({ primaryKey: "id", samplingKey: "id" });
+  const dKeys = diffCatalogs(base, withKeys);
+  assert.equal(dKeys.hasDiff, true);
+  assert.deepEqual(dKeys.changedTables[0]?.primaryKeyChanged, { from: ["id", "ts"], to: ["id"] });
+  assert.deepEqual(dKeys.changedTables[0]?.samplingKeyChanged, { to: "id" });
+  assert.match(formatCatalogDiff(dKeys), /primaryKey:/);
+  assert.match(formatCatalogDiff(dKeys), /samplingKey:/);
+
+  // projections drift
+  const withProj = mkSnap({ ddlExtra: ", PROJECTION p_acct (SELECT * ORDER BY acct, ts)" });
+  const dProj = diffCatalogs(base, withProj);
+  assert.equal(dProj.hasDiff, true);
+  assert.equal(dProj.changedTables[0]?.projectionsChanged?.from.length, 0);
+  assert.equal(dProj.changedTables[0]?.projectionsChanged?.to.length, 1);
+  assert.match(formatCatalogDiff(dProj), /projections changed \(0 -> 1\)/);
+
+  // skipIndexes drift
+  const withIdx = mkSnap({ ddlExtra: ", INDEX idx_acct acct TYPE bloom_filter GRANULARITY 4" });
+  const dIdx = diffCatalogs(base, withIdx);
+  assert.equal(dIdx.hasDiff, true);
+  assert.equal(dIdx.changedTables[0]?.skipIndexesChanged?.from.length, 0);
+  assert.equal(dIdx.changedTables[0]?.skipIndexesChanged?.to.length, 1);
+  assert.match(formatCatalogDiff(dIdx), /skipIndexes changed \(0 -> 1\)/);
+
+  // constraints drift (ASSUME / unrecognized CHECK does not alter column domain, still detected!)
+  const withConstr = mkSnap({ ddlExtra: ", CONSTRAINT c_ass ASSUME amount >= 0" });
+  const dConstr = diffCatalogs(base, withConstr);
+  assert.equal(dConstr.hasDiff, true);
+  assert.equal(dConstr.changedTables[0]?.constraintsChanged?.from.length, 0);
+  assert.equal(dConstr.changedTables[0]?.constraintsChanged?.to.length, 1);
+  assert.match(formatCatalogDiff(dConstr), /constraints changed \(0 -> 1\)/);
+
+  // roles drift (annotated roles)
+  const withRoles = mkSnap({ annotations: [{ database: "app", table: "events", roles: { eventTime: "ts", entityKeys: ["id"] } }] });
+  const dRoles = diffCatalogs(base, withRoles);
+  assert.equal(dRoles.hasDiff, true);
+  assert.ok(dRoles.changedTables[0]?.rolesChanged);
+  assert.match(formatCatalogDiff(dRoles), /roles changed/);
+
+  // overlays drift (measures, dimensions, relations, unique)
+  const evRef = tableRef("app", "events", { id: t.UInt64, ts: t.DateTime("UTC"), acct: t.String, amount: t.Float64 });
+  const semOverlay = semanticOverlay(
+    { app: { events: evRef } },
+    {
+      app: {
+        events: {
+          measures: { total_amt: (r) => r.amount.sum() },
+          dimensions: { is_positive: (r) => r.amount.gt(0) },
+          unique: [["id"]],
+        },
+      },
+    },
+  );
+  const withOverlays = mkSnap({ semantics: semOverlay });
+  const dOverlays = diffCatalogs(base, withOverlays);
+  assert.equal(dOverlays.hasDiff, true);
+  assert.deepEqual(dOverlays.changedTables[0]?.overlaysChanged, { measures: true, dimensions: true, unique: true });
+  assert.match(formatCatalogDiff(dOverlays), /overlays changed \(measures, dimensions, unique\)/);
+
+  // relations overlay drift
+  const withRelation = {
+    ...withOverlays,
+    tables: withOverlays.tables.map((tb) => ({
+      ...tb,
+      relations: [{ name: "self_rel", to: { database: "app", table: "events" }, on: [["id", "id"] as const], expect: "1:1" as const }],
+    })),
+  };
+  const dRel = diffCatalogs(withOverlays, withRelation);
+  assert.equal(dRel.hasDiff, true);
+  assert.deepEqual(dRel.changedTables[0]?.overlaysChanged, { relations: true });
+  assert.match(formatCatalogDiff(dRel), /overlays changed \(relations\)/);
+
+  // Key-order invariance: re-ordered JSON keys produce zero false drift
+  const reordered = JSON.parse(
+    JSON.stringify({
+      ...withRoles,
+      tables: withRoles.tables.map((tb) => ({
+        ...tb,
+        roles: { annotated: { entityKeys: tb.roles.annotated.entityKeys, eventTime: tb.roles.annotated.eventTime }, inferred: tb.roles.inferred },
+      })),
+    }),
+  );
+  assert.equal(diffCatalogs(withRoles, reordered).hasDiff, false);
+});
+
 
 
 

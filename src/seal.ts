@@ -23,6 +23,7 @@ import type {
   TableInfo,
 } from "../spec/contracts.ts";
 import { catalog, versionOf } from "./catalog.ts";
+import { causalCheckOptions } from "./causal.ts";
 import { parseDtype } from "./dtype.ts";
 import { fail, notYet } from "./errors.ts";
 import { approximateColumns } from "./evidence.ts";
@@ -250,30 +251,8 @@ function compileOne(
 
   const ledger = resolved.ledger();
   const advisories = resolved.advise();
-  const infoFields = resolved.info().fields;
-  const presentCols = infoFields.length > 0 ? new Set(infoFields.map((c) => c.name)) : undefined;
-  let causalLaw: Extract<(typeof ledger.laws)[number]["law"], { readonly kind: "causal" }> | undefined;
-  for (let i = ledger.laws.length - 1; i >= 0; i--) {
-    const entry = ledger.laws[i]!.law;
-    if (entry.kind === "causal") {
-      causalLaw = entry;
-      break;
-    }
-  }
-  const allowLookahead =
-    causalLaw?.allowLookahead?.length
-      ? Object.freeze(presentCols ? causalLaw.allowLookahead.filter((name) => presentCols.has(name)) : [...causalLaw.allowLookahead])
-      : Object.freeze([]);
-  const recordedAsOf =
-    causalLaw?.recordedAsOf !== undefined && (!presentCols || presentCols.has(causalLaw.recordedAsOf))
-      ? causalLaw.recordedAsOf
-      : undefined;
-  const causalCert = resolved.checkCausal({
-    granularity: causalLaw ? causalLaw.granularity : "time",
-    ...(allowLookahead.length ? { allowLookahead } : {}),
-    ...(recordedAsOf !== undefined ? { recordedAsOf } : {}),
-    ...(causalLaw?.vintagePolicy !== undefined ? { vintagePolicy: causalLaw.vintagePolicy } : {}),
-  });
+  const { options: causalOpts, allowLookahead } = causalCheckOptions(ledger, resolved.info().fields);
+  const causalCert = resolved.checkCausal(causalOpts);
   const roles = resolved.roles().roles;
   // L14: observed values are advisory only and never enter types, plans, versions, or manifests.
   const manifestAdvisories = advisories.filter((a) => !(a.code === "A-VALUE-OUTSIDE" && a.message.includes("observed value list")));
@@ -757,13 +736,25 @@ export const pruneHashes: (manifests: readonly SealManifestInput[], deployedHash
   "pruneHashes",
   2,
   (manifests: readonly SealManifestInput[], deployedHashes: readonly string[]): readonly string[] => {
+    if (!Array.isArray(manifests)) {
+      fail("E-TYPE", "pruneHashes() expects manifests to be an array of SealManifest objects.");
+    }
+    if (!Array.isArray(deployedHashes)) {
+      fail("E-TYPE", "pruneHashes() expects deployedHashes to be an array of hash strings.");
+    }
     const active = new Set<string>();
     for (const m of manifests) {
       const verified = verifyManifest(m);
       for (const q of verified.queries) active.add(q.hash);
     }
     const dead = new Set<string>();
-    for (const h of deployedHashes) if (!active.has(h)) dead.add(h);
+    for (let i = 0; i < deployedHashes.length; i++) {
+      const h = deployedHashes[i];
+      if (typeof h !== "string") {
+        fail("E-TYPE", `pruneHashes() deployedHashes[${i}] must be a string, got ${typeof h}.`);
+      }
+      if (!active.has(h)) dead.add(h);
+    }
     return Object.freeze([...dead].sort());
   },
 );
@@ -773,13 +764,13 @@ const SEAL_TYPE_PROP = (name: string): string =>
 
 const SEAL_TYPE_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const RESERVED_TS_WORDS = new Set([
-  "__proto__", "break", "case", "catch", "class", "const", "continue", "debugger", "default",
+  "__proto__", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default",
   "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "function",
   "if", "import", "in", "instanceof", "new", "null", "return", "super", "switch", "this",
   "throw", "true", "try", "typeof", "var", "void", "while", "with", "as", "implements",
   "interface", "let", "package", "private", "protected", "public", "static", "yield", "any",
-  "boolean", "constructor", "declare", "get", "module", "require", "number", "set", "string",
-  "symbol", "type", "from", "of", "unknown", "never", "object",
+  "bigint", "boolean", "constructor", "declare", "get", "intrinsic", "module", "require", "number",
+  "set", "string", "symbol", "type", "from", "of", "undefined", "unknown", "never", "object",
 ]);
 
 function sealEscapeDoc(text: string): string {
@@ -806,16 +797,21 @@ function sealedParamScalarTs(d: ChDtype, used: Set<string>): string {
     case "bool": return "boolean";
     case "int": return d.bits > 32 ? "bigint | number" : "number | bigint";
     case "float": return "number";
-    case "decimal": return "string | number | bigint";
+    case "decimal":
+      used.add("DecimalValue");
+      return "string | number | bigint | DecimalValue";
     case "string":
     case "uuid":
     case "ipv4":
     case "ipv6":
       return "string";
     case "date":
+      used.add("DateValue");
+      return "string | Date | DateValue";
     case "datetime":
     case "datetime64":
-      return "string | Date";
+      used.add("InstantValue");
+      return "string | Date | InstantValue";
     case "enum":
       return d.members.map(([label]) => JSON.stringify(label)).join(" | ");
     default:
@@ -824,15 +820,24 @@ function sealedParamScalarTs(d: ChDtype, used: Set<string>): string {
   }
 }
 
-function sealedParamTs(rawType: string, many: boolean | undefined, used: Set<string>): string {
-  const { inner, nullable } = unwrapParamType(parseDtype(rawType));
-  if (many || inner.kind === "array") {
-    const elemRaw = inner.kind === "array" ? unwrapParamType(inner.item).inner : inner;
-    const elemTs = sealedParamScalarTs(elemRaw, used);
+function sealedParamDtypeTs(d: ChDtype, used: Set<string>): string {
+  const { inner, nullable } = unwrapParamType(d);
+  if (inner.kind === "array") {
+    const elemTs = sealedParamDtypeTs(inner.item, used);
     return `readonly (${elemTs})[]`;
   }
   const base = sealedParamScalarTs(inner, used);
   return nullable ? `${base} | null` : base;
+}
+
+function sealedParamTs(rawType: string, many: boolean | undefined, used: Set<string>): string {
+  const parsed = parseDtype(rawType);
+  const { inner } = unwrapParamType(parsed);
+  if (many && inner.kind !== "array") {
+    const elemTs = sealedParamDtypeTs(parsed, used);
+    return `readonly (${elemTs})[]`;
+  }
+  return sealedParamDtypeTs(parsed, used);
 }
 
 function sealedColTypeTs(rawType: string, used: Set<string>): string {
@@ -859,10 +864,16 @@ function sealedColTypeTs(rawType: string, used: Set<string>): string {
       case "array": return add(`TArray<${of(d.item)}, ${isNull(d.item)}>`);
       case "map": return add(`TMap<${of(d.key)}, ${of(d.value)}>`);
       case "json": return add("TJson");
-      case "tuple":
-        return d.elements.length > 0
-          ? add(`TTuple<readonly [${d.elements.map((el) => `${add("ColType")}<${of(el.dtype)}, ${isNull(el.dtype)}>`).join(", ")}]>`)
-          : add("TOpaque");
+      case "tuple": {
+        if (d.elements.length === 0) return add("TOpaque");
+        const items = d.elements.map((el) => `${add("ColType")}<${of(el.dtype)}, ${isNull(el.dtype)}>`);
+        const namedFields = d.elements
+          .map((el, i) => (el.name !== undefined ? `readonly ${SEAL_TYPE_PROP(el.name)}: ${items[i]}` : undefined))
+          .filter((entry): entry is string => entry !== undefined);
+        return namedFields.length > 0
+          ? add(`TTuple<readonly [${items.join(", ")}], { ${namedFields.join("; ")} }>`)
+          : add(`TTuple<readonly [${items.join(", ")}]>`);
+      }
       case "opaque":
         return d.text === "JSON" || /^JSON\(/.test(d.text) ? add("TJson") : add("TOpaque");
       default:

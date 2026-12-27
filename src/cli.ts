@@ -7,6 +7,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Auth, Capabilities, Catalog, CatalogInfo, CatalogSnapshot, CompiledQuery, Connection, FixedDurationInput, FrameInfo, Observations, ParameterOptions, ParamInfo, Profile, SealTarget, Table, Transport } from "../spec/contracts.ts";
 import { catalog } from "./catalog.ts";
+import { causalCheckOptions } from "./causal.ts";
 import { connectLocal, createChdbTransport } from "./chdb.ts";
 import { buildConnection, connectImpl as connect, connectionSnapshot, connectionTransport, frameTransport } from "./connect.ts";
 import { ChdfError, fail, nearest } from "./errors.ts";
@@ -19,7 +20,7 @@ import { toCsv, toJson, toNdjson } from "./io.ts";
 import { toLocal } from "./local.ts";
 import { partHealth, queryLogSummary, stuckMutations } from "./packs/ops.ts";
 import { buildDoctorReport, defaultCapabilities } from "./probe.ts";
-import { buildPullQueries, compileTableFilter, diffCatalogs, formatCatalogDiff, globToLikePattern, parseOverlay, parseTablePatterns, snapshotOf, STATEMENTS, typesDirOf, typesOf, type Row, type TableFilter } from "./pull.ts";
+import { buildPullQueries, compileTableFilter, diffCatalogs, formatCatalogDiff, globToLikePattern, isValidTsTypeName, parseOverlay, parseTablePatterns, snapshotOf, STATEMENTS, typesDirOf, typesOf, type Row, type TableFilter } from "./pull.ts";
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
 import { pruneHashes, seal, sealedTypesOf, type SealableQuery } from "./seal.ts";
 import { signManifestAsync } from "./sealed.ts";
@@ -284,6 +285,10 @@ function validateCommandFlags(
   if (missingValues.length > 0) {
     fail("E-TYPE", `--${missingValues[0]!} requires a value.`);
   }
+  const activeFormats = (["json", "csv", "ndjson"] as const).filter((f) => flags[f] === true);
+  if (activeFormats.length > 1) {
+    fail("E-TYPE", `Cannot combine mutually exclusive output format flags: ${activeFormats.map((f) => `--${f}`).join(", ")}.`);
+  }
 }
 
 const strFlag = (flags: ParsedFlags, name: string): string | undefined => {
@@ -317,6 +322,23 @@ const dbListFromFlags = (multiFlags: MultiFlags): string[] | undefined => {
   return out.length > 0 ? out : undefined;
 };
 
+const columnsFromFlags = (multiFlags: MultiFlags): string[] | undefined => {
+  const raw = multiStrFlag(multiFlags, "columns");
+  if (!raw.length) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of raw) {
+    for (const part of entry.split(",")) {
+      const clean = part.trim();
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+  }
+  return out.length > 0 ? out : undefined;
+};
+
 const jsonReplacer = (_key: string, value: unknown): unknown => (typeof value === "bigint" ? value.toString() : value);
 
 function parseNonNegIntFlag(flags: ParsedFlags, name: string, fallback: number, cmdName: string): number {
@@ -331,15 +353,66 @@ const CLI_MIN_SAFE_BIGINT = -9_007_199_254_740_991n;
 const CLI_MAX_SAFE_BIGINT = 9_007_199_254_740_991n;
 const CLI_INT_RE = /^-?(?:0|[1-9]\d*)$/;
 const CLI_FLOAT_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+(?:[eE][+-]?\d+)?|[eE][+-]?\d+)$/;
+const CLI_INVALID_ARRAY_ITEM = Symbol("invalid-array-item");
 
-function unwrapParamTypeText(rawType: string): { readonly base: string; readonly nullable: boolean; readonly array: boolean } {
-  let s = rawType.trim();
-  let array = false;
-  let nullable = false;
-  if (s.startsWith("Array(") && s.endsWith(")")) {
-    array = true;
-    s = s.slice(6, -1).trim();
+function parseSpecialFloat(raw: string): number | undefined {
+  switch (raw.toLowerCase()) {
+    case "nan": return Number.NaN;
+    case "inf":
+    case "+inf":
+    case "infinity":
+    case "+infinity": return Number.POSITIVE_INFINITY;
+    case "-inf":
+    case "-infinity": return Number.NEGATIVE_INFINITY;
+    default: return undefined;
   }
+}
+
+function splitArrayItems(raw: string): string[] | undefined {
+  if (!raw.startsWith("[") || !raw.endsWith("]")) return undefined;
+  const inner = raw.slice(1, -1).trim();
+  if (!inner) return [];
+  const out: string[] = [];
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  let start = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]!;
+    if (inString) {
+      if (escape) {
+        escape = false;
+      } else if (ch === "\\") {
+        escape = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "[" || ch === "{") {
+      depth++;
+    } else if (ch === "]" || ch === "}") {
+      depth--;
+      if (depth < 0) return undefined;
+    } else if (ch === "," && depth === 0) {
+      const item = inner.slice(start, i).trim();
+      if (!item) return undefined;
+      out.push(item);
+      start = i + 1;
+    }
+  }
+  if (inString || depth !== 0) return undefined;
+  const tail = inner.slice(start).trim();
+  if (!tail) return undefined;
+  out.push(tail);
+  return out;
+}
+
+function unwrapWrapperText(rawType: string): { readonly base: string; readonly nullable: boolean } {
+  let s = rawType.trim();
+  let nullable = false;
   for (;;) {
     if (s.startsWith("Nullable(") && s.endsWith(")")) {
       nullable = true;
@@ -350,7 +423,7 @@ function unwrapParamTypeText(rawType: string): { readonly base: string; readonly
       break;
     }
   }
-  return { base: s, nullable, array };
+  return { base: s, nullable };
 }
 
 function parseSingleTypedParam(raw: string, baseType: string, isNullable: boolean): unknown {
@@ -367,6 +440,8 @@ function parseSingleTypedParam(raw: string, baseType: string, isNullable: boolea
     return raw;
   }
   if (/^Float(32|64)$/.test(baseType)) {
+    const special = parseSpecialFloat(raw);
+    if (special !== undefined) return special;
     if (CLI_INT_RE.test(raw) || CLI_FLOAT_RE.test(raw)) return Number(raw);
     return raw;
   }
@@ -383,10 +458,96 @@ function parseSingleTypedParam(raw: string, baseType: string, isNullable: boolea
   return raw;
 }
 
+function parseTypedArrayElement(tok: string, rawType: string): unknown {
+  const { base, nullable } = unwrapWrapperText(rawType);
+  if (base.startsWith("Array(") && base.endsWith(")")) {
+    const nested = parseTypedArray(tok, base.slice(6, -1).trim());
+    if (nested === CLI_INVALID_ARRAY_ITEM) return CLI_INVALID_ARRAY_ITEM;
+    return nested;
+  }
+  if (tok === "null") return null;
+  if (tok.startsWith('"') && tok.endsWith('"')) {
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(tok);
+    } catch {
+      return CLI_INVALID_ARRAY_ITEM;
+    }
+    if (typeof decoded === "string" && (/^U?Int(8|16|32|64|128|256)$/.test(base) || /^Float(32|64)$/.test(base) || base === "Bool")) {
+      return parseSingleTypedParam(decoded, base, false);
+    }
+    return decoded;
+  }
+  if (tok.startsWith("{") && tok.endsWith("}")) {
+    try { return JSON.parse(tok); } catch { return CLI_INVALID_ARRAY_ITEM; }
+  }
+  if (tok.startsWith("[") && tok.endsWith("]")) {
+    const nested = parseUntypedArray(tok);
+    return nested === CLI_INVALID_ARRAY_ITEM ? CLI_INVALID_ARRAY_ITEM : nested;
+  }
+  if (tok === "true" || tok === "false" || CLI_INT_RE.test(tok) || CLI_FLOAT_RE.test(tok) || parseSpecialFloat(tok) !== undefined) {
+    return parseSingleTypedParam(tok, base, nullable);
+  }
+  return CLI_INVALID_ARRAY_ITEM;
+}
+
+function parseTypedArray(raw: string, elemType: string): unknown[] | typeof CLI_INVALID_ARRAY_ITEM {
+  const items = splitArrayItems(raw);
+  if (items === undefined) return CLI_INVALID_ARRAY_ITEM;
+  const out: unknown[] = [];
+  for (const tok of items) {
+    const parsed = parseTypedArrayElement(tok, elemType);
+    if (parsed === CLI_INVALID_ARRAY_ITEM) return CLI_INVALID_ARRAY_ITEM;
+    out.push(parsed);
+  }
+  return out;
+}
+
+function parseUntypedArray(raw: string): unknown[] | typeof CLI_INVALID_ARRAY_ITEM {
+  const items = splitArrayItems(raw);
+  if (items === undefined) return CLI_INVALID_ARRAY_ITEM;
+  const out: unknown[] = [];
+  for (const tok of items) {
+    if (tok === "null") {
+      out.push(null);
+    } else if (tok === "true") {
+      out.push(true);
+    } else if (tok === "false") {
+      out.push(false);
+    } else if (tok === "NaN") {
+      out.push(Number.NaN);
+    } else if (tok === "Infinity") {
+      out.push(Number.POSITIVE_INFINITY);
+    } else if (tok === "-Infinity") {
+      out.push(Number.NEGATIVE_INFINITY);
+    } else if (CLI_INT_RE.test(tok)) {
+      const bi = BigInt(tok);
+      out.push(bi >= CLI_MIN_SAFE_BIGINT && bi <= CLI_MAX_SAFE_BIGINT ? Number(tok) : bi);
+    } else if (CLI_FLOAT_RE.test(tok)) {
+      const n = Number(tok);
+      out.push(Number.isFinite(n) ? n : tok);
+    } else if (tok.startsWith('"') && tok.endsWith('"')) {
+      try { out.push(JSON.parse(tok)); } catch { return CLI_INVALID_ARRAY_ITEM; }
+    } else if (tok.startsWith("[") && tok.endsWith("]")) {
+      const nested = parseUntypedArray(tok);
+      if (nested === CLI_INVALID_ARRAY_ITEM) return CLI_INVALID_ARRAY_ITEM;
+      out.push(nested);
+    } else if (tok.startsWith("{") && tok.endsWith("}")) {
+      try { out.push(JSON.parse(tok)); } catch { return CLI_INVALID_ARRAY_ITEM; }
+    } else {
+      return CLI_INVALID_ARRAY_ITEM;
+    }
+  }
+  return out;
+}
+
 function parseUntypedParamValue(raw: string): unknown {
   if (raw === "true") return true;
   if (raw === "false") return false;
   if (raw === "null") return null;
+  if (raw === "NaN") return Number.NaN;
+  if (raw === "Infinity") return Number.POSITIVE_INFINITY;
+  if (raw === "-Infinity") return Number.NEGATIVE_INFINITY;
   if (CLI_INT_RE.test(raw)) {
     const bi = BigInt(raw);
     return bi >= CLI_MIN_SAFE_BIGINT && bi <= CLI_MAX_SAFE_BIGINT ? Number(raw) : bi;
@@ -396,16 +557,9 @@ function parseUntypedParamValue(raw: string): unknown {
     return Number.isFinite(n) ? n : raw;
   }
   if (raw.startsWith("[") && raw.endsWith("]")) {
-    const inner = raw.slice(1, -1).trim();
-    if (!inner) return [];
-    const tokens = inner.split(",").map((s) => s.trim());
-    if (tokens.every((tok) => CLI_INT_RE.test(tok))) {
-      return tokens.map((tok) => {
-        const bi = BigInt(tok);
-        return bi >= CLI_MIN_SAFE_BIGINT && bi <= CLI_MAX_SAFE_BIGINT ? Number(tok) : bi;
-      });
-    }
-    try { return JSON.parse(raw); } catch { return raw; }
+    const parsed = parseUntypedArray(raw);
+    if (parsed !== CLI_INVALID_ARRAY_ITEM) return parsed;
+    return raw;
   }
   if (raw.startsWith('"') && raw.endsWith('"')) {
     try { return JSON.parse(raw); } catch { return raw; }
@@ -415,6 +569,7 @@ function parseUntypedParamValue(raw: string): unknown {
 
 export function parseParamEntries(entries: readonly string[], unbound?: readonly ParamInfo[]): Record<string, unknown> {
   const byName = new Map<string, ParamInfo>((unbound ?? []).map((u) => [String(u.name), u]));
+  const seen = new Set<string>();
   const out: Record<string, unknown> = {};
   for (const entry of entries) {
     const eq = entry.indexOf("=");
@@ -422,25 +577,18 @@ export function parseParamEntries(entries: readonly string[], unbound?: readonly
     const key = entry.slice(0, eq).trim();
     const raw = entry.slice(eq + 1);
     if (!key) fail("E-TYPE", `Invalid --param ${JSON.stringify(entry)}; parameter name cannot be empty.`);
+    if (seen.has(key)) {
+      fail("E-TYPE", `Duplicate --param ${JSON.stringify(key)}; each parameter may be specified at most once.`);
+    }
+    seen.add(key);
     const target = byName.get(key);
     if (target) {
-      const { base, nullable, array } = unwrapParamTypeText(target.type);
-      if ((target.many || array) && raw.startsWith("[") && raw.endsWith("]")) {
-        const inner = raw.slice(1, -1).trim();
-        if (!inner) {
-          out[key] = [];
-        } else if (/^U?Int(64|128|256)$/.test(base) && inner.split(",").every((s) => CLI_INT_RE.test(s.trim()))) {
-          out[key] = inner.split(",").map((s) => BigInt(s.trim()));
-        } else {
-          try {
-            const parsed = JSON.parse(raw);
-            out[key] = Array.isArray(parsed)
-              ? parsed.map((el) => (typeof el === "string" || typeof el === "number" ? parseSingleTypedParam(String(el), base, nullable) : el))
-              : parsed;
-          } catch {
-            out[key] = raw;
-          }
-        }
+      const { base, nullable } = unwrapWrapperText(target.type);
+      const isArr = base.startsWith("Array(") && base.endsWith(")");
+      if ((target.many || isArr) && raw.startsWith("[") && raw.endsWith("]")) {
+        const elemType = isArr ? base.slice(6, -1).trim() : target.type;
+        const parsed = parseTypedArray(raw, elemType);
+        out[key] = parsed === CLI_INVALID_ARRAY_ITEM ? raw : parsed;
       } else {
         out[key] = parseSingleTypedParam(raw, base, nullable);
       }
@@ -845,6 +993,14 @@ async function loadQueryModule(entryPath: string): Promise<{
   return { queries, ...(parameterOptions ? { parameterOptions } : {}) };
 }
 
+function snapNowNs(nowNs: bigint, frame: Fr): bigint {
+  const q = frame.toIR().quantize;
+  if (!q) return nowNs;
+  const step = BigInt(q.ns);
+  const over = ((nowNs % step) + step) % step;
+  return nowNs - over;
+}
+
 function freezeRelativeTime(value: unknown, nowNs: bigint): unknown {
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) {
@@ -860,22 +1016,28 @@ function freezeRelativeTime(value: unknown, nowNs: bigint): unknown {
   if (rec["kind"] === "relativeTime" && rec["back"] && typeof rec["back"] === "object") {
     const backNs = BigInt((rec["back"] as { readonly ns: string }).ns);
     const ticks = nowNs - backNs;
-    if (ticks < -(1n << 63n)) {
-      fail("E-TYPE", `Relative time offset ${backNs.toString()} ns is before the range of DateTime64(9, 'UTC').`);
+    if (ticks < -(1n << 63n) || ticks > (1n << 63n) - 1n) {
+      fail("E-TYPE", `Relative time offset ${backNs.toString()} ns is outside the range of DateTime64(9, 'UTC').`);
     }
     const tz = rec["date"];
     if (typeof tz === "string") {
       const before = ticks - 1n;
       const beforeMs = Number(before >= 0n ? before / 1_000_000n : (before - 999_999n) / 1_000_000n);
-      const ymd = new Intl.DateTimeFormat("en-CA", {
+      const parts = new Intl.DateTimeFormat("en-US", {
         timeZone: tz,
+        calendar: "iso8601",
         year: "numeric",
         month: "2-digit",
         day: "2-digit",
-      }).format(new Date(beforeMs));
-      const [y, m, d] = ymd.split("-").map(Number);
-      const nextDay = new Date(Date.UTC(y!, m! - 1, d! + 1)).toISOString().slice(0, 10);
-      return { kind: "lit", type: "Date32", value: nextDay };
+      }).formatToParts(new Date(beforeMs));
+      const y = Number(parts.find((p) => p.type === "year")!.value);
+      const m = Number(parts.find((p) => p.type === "month")!.value);
+      const d = Number(parts.find((p) => p.type === "day")!.value);
+      const baseUtc = new Date(Date.UTC(2000, 0, 1));
+      baseUtc.setUTCFullYear(y, m - 1, d + 1);
+      const nextDay = baseUtc.toISOString().slice(0, 10);
+      const canonicalDays = canonical(nextDay, t.Date32.rt, "chdf --now") as string;
+      return { kind: "lit", type: "Date32", value: canonicalDays };
     }
     return { kind: "lit", type: "DateTime64(9, 'UTC')", value: ticks.toString() };
   }
@@ -1464,8 +1626,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const url = rawUrl.replace(/\/+$/, "") || rawUrl;
       const isPlay = url === "https://play.clickhouse.com";
       const typeName = strFlag(flags, "type-name") ?? "Chdf";
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(typeName)) {
-        fail("E-TYPE", `chdf init --type-name must be a valid TypeScript identifier (got ${JSON.stringify(typeName)}).`);
+      if (!isValidTsTypeName(typeName)) {
+        fail("E-TYPE", `chdf init --type-name must be a valid non-reserved TypeScript identifier (got ${JSON.stringify(typeName)}).`);
       }
       const pulledAt = strFlag(flags, "now") ?? new Date().toISOString().replace(/\.\d+Z$/, "Z");
       const force = flags["force"] === true;
@@ -1706,8 +1868,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const tableArg = strFlag(flags, "table") ?? positional[0];
       if (!fileFlag && !tableArg) fail("E-TYPE", "chdf describe requires --table <db.table> (or positional <db.table>).");
       const asJson = flags["json"] === true;
-      const colsFlag = strFlag(flags, "columns");
-      const columns = colsFlag ? colsFlag.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+      const columns = columnsFromFlags(multiFlags);
       let top: number | undefined;
       if (flags["top"] !== undefined) {
         const rawTop = strFlag(flags, "top");
@@ -1783,8 +1944,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const typesPath = strFlag(flags, "types");
       const typesDirPath = strFlag(flags, "types-dir");
       const typeName = strFlag(flags, "type-name") ?? "Chdf";
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(typeName)) {
-        fail("E-TYPE", `Invalid --type-name ${JSON.stringify(typeName)}; must be a valid TypeScript identifier.`);
+      if (!isValidTsTypeName(typeName)) {
+        fail("E-TYPE", `Invalid --type-name ${JSON.stringify(typeName)}; must be a valid non-reserved TypeScript identifier.`);
       }
       const contractsSpec = strFlag(flags, "contracts") ?? "@chdf/chdf";
       const emitDocs = flags["no-docs"] !== true;
@@ -1991,11 +2152,23 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     if (cmd === "seal") {
       const entryPath = positional[0];
       if (!entryPath) fail("E-TYPE", "chdf seal requires a query module path: chdf seal <module> --target <target>.");
-      const targetList = multiStrFlag(multiFlags, "target")
+      const rawTargets = multiStrFlag(multiFlags, "target")
         .flatMap((raw) => raw.split(","))
         .map((s) => s.trim())
-        .filter(Boolean) as SealTarget[];
+        .filter(Boolean);
+      const targetList: SealTarget[] = [];
+      const seenTargets = new Set<string>();
+      for (const item of rawTargets) {
+        if (!seenTargets.has(item)) {
+          seenTargets.add(item);
+          targetList.push(item as SealTarget);
+        }
+      }
       if (!targetList.length) fail("E-TYPE", "chdf seal requires --target <handlers|endpoints|views|direct|mv>.");
+      const sealTypeName = strFlag(flags, "type-name");
+      if (sealTypeName !== undefined && !isValidTsTypeName(sealTypeName)) {
+        fail("E-TYPE", `Invalid --type-name ${JSON.stringify(sealTypeName)}; must be a valid non-reserved TypeScript identifier.`);
+      }
 
       const signKeyEnv = strFlag(flags, "sign-key-env");
       const signEdEnv = strFlag(flags, "sign-ed25519-env");
@@ -2168,7 +2341,15 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const prunePath = strFlag(flags, "prune");
       let dead: readonly string[] | undefined;
       if (prunePath) {
-        const deployed = JSON.parse(readFileSync(resolve(prunePath), "utf8")) as readonly string[];
+        let deployed: unknown;
+        try {
+          deployed = JSON.parse(readFileSync(resolve(prunePath), "utf8"));
+        } catch (err) {
+          fail("E-TYPE", `chdf seal --prune could not read JSON array from ${JSON.stringify(prunePath)}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        if (!Array.isArray(deployed) || deployed.some((h) => typeof h !== "string")) {
+          fail("E-TYPE", `chdf seal --prune expects ${JSON.stringify(prunePath)} to contain a JSON array of hash strings.`);
+        }
         const manifests = output.outputs
           ? Object.values(output.outputs).flatMap((o) => (o ? [o.manifest] : []))
           : [output.manifest];
@@ -2229,19 +2410,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           const advice = frame.advise();
           const ledger = frame.ledger();
           if (requireCausal) {
-            const causalLaw = ledger.laws.find((l) => l.law.kind === "causal")?.law;
-            const cert = frame.checkCausal({
-              granularity: causalLaw?.kind === "causal" ? causalLaw.granularity : "time",
-              ...(causalLaw?.kind === "causal" && causalLaw.allowLookahead?.length
-                ? { allowLookahead: causalLaw.allowLookahead }
-                : {}),
-              ...(causalLaw?.kind === "causal" && causalLaw.recordedAsOf !== undefined
-                ? { recordedAsOf: causalLaw.recordedAsOf }
-                : {}),
-              ...(causalLaw?.kind === "causal" && causalLaw.vintagePolicy !== undefined
-                ? { vintagePolicy: causalLaw.vintagePolicy }
-                : {}),
-            });
+            const { options: causalOpts } = causalCheckOptions(ledger, frame.info().fields);
+            const cert = frame.checkCausal(causalOpts);
             if (!cert.ok) {
               const why = cert.violations[0]?.reason ?? `plan contains ${cert.opaque.length} opaque node(s)`;
               fail("E-LAW", `Failed --require-causal: ${why}`);
@@ -2305,8 +2475,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       }
       const limit = parseNonNegIntFlag(flags, "limit", 20, "head");
       const maxColWidth = Math.max(4, parseNonNegIntFlag(flags, "max-width", 48, "head"));
-      const colsFlag = strFlag(flags, "columns");
-      const columns = colsFlag ? colsFlag.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+      const columns = columnsFromFlags(multiFlags);
       const auth = await authFromFlags(flags, io);
       const inferredDb = tableArg?.includes(".") ? [tableArg.slice(0, tableArg.indexOf("."))] : undefined;
       const databases = dbListFromFlags(multiFlags) ?? inferredDb ?? envDatabaseList();
@@ -2528,7 +2697,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           if (nowFlag) {
             const nowNs = BigInt(canonical(nowFlag, t.DateTime64(9, "UTC").rt, "chdf run --now") as string);
             if (targetRunnable instanceof Fr) {
-              const frozen = freezeRelativeTime(targetRunnable.node, nowNs);
+              const frozen = freezeRelativeTime(targetRunnable.node, snapNowNs(nowNs, targetRunnable));
               if (frozen !== targetRunnable.node) {
                 targetRunnable = frameFromNode(frozen, targetRunnable) as unknown as typeof runnable;
               }
@@ -2695,15 +2864,19 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
             transport = ownedTransport;
           }
           try {
-            const explainSql = `EXPLAIN ${mode.toUpperCase()} ${compiled.sql}`;
-            const rows = await queryTextRows(transport, explainSql, compiled.params, compiled.settings);
+            const resolvedCompiled =
+              compiled.relative.length > 0
+                ? explainable.sql({ now: nowFlag ?? new Date().toISOString() })
+                : compiled;
+            const explainSql = `EXPLAIN ${mode.toUpperCase()} ${resolvedCompiled.sql}`;
+            const rows = await queryTextRows(transport, explainSql, resolvedCompiled.params, resolvedCompiled.settings);
             const lines = rows.map((row) => {
               const firstKey = Object.keys(row)[0];
               return firstKey !== undefined ? (row[firstKey] ?? "") : "";
             });
             const output = lines.join("\n");
             if (asJson) {
-              io.stdout(JSON.stringify({ mode, planHash: compiled.planHash, sql: compiled.sql, output, lines }, jsonReplacer, 2));
+              io.stdout(JSON.stringify({ mode, planHash: resolvedCompiled.planHash, sql: resolvedCompiled.sql, output, lines }, jsonReplacer, 2));
             } else {
               io.stdout(output);
             }
@@ -2732,7 +2905,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           if (nowFlag) {
             const nowNs = BigInt(canonical(nowFlag, t.DateTime64(9, "UTC").rt, "chdf explain --now") as string);
             if (targetExplainable instanceof Fr) {
-              const frozen = freezeRelativeTime(targetExplainable.node, nowNs);
+              const frozen = freezeRelativeTime(targetExplainable.node, snapNowNs(nowNs, targetExplainable));
               if (frozen !== targetExplainable.node) {
                 targetExplainable = frameFromNode(frozen, targetExplainable) as unknown as typeof explainable;
               }
