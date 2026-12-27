@@ -132,6 +132,7 @@ import {
   type InsertIntoTarget,
   type InstantValue,
   type InvalidVal,
+  type Js,
   type Ledger,
   type LedgerSource,
   type LegacyEndpointSpec,
@@ -5739,4 +5740,203 @@ anyTbl621.head("5");
 export {
   d225Db, d225AnyDb, d225ConnUnqual, d225ConnQual, d225ConnTwoArg, d225ConnDyn,
   d225Slice0, d225Slice1, d225Slice2, d225Head0, d225Head5, d225Upcast, d225AnySlice, d225AnyHead,
+};
+
+// ---------------------------------------------------------------------------
+// Decision 0222 (#659): H-18 map.values(), H-19 Nullable(Tuple) tupleAt/tupleField,
+// M-10 jsonPath(Tuple), and M-14 contracts alignment
+// ---------------------------------------------------------------------------
+
+// H-18: TMap preserves value nullability across Js, Lit, TypeSpecs.Map, and map.values()
+const d222MapTbl = tableRef("db", "m222", {
+  mNull: t.Map(t.String, t.Nullable(t.Int32)),
+  mPlain: t.Map(t.String, t.Int32),
+});
+assert<Equal<typeof d222MapTbl.c.mNull, Expr<TMap<TStr, TInt<32, true>, true>, false>>>();
+assert<Equal<typeof d222MapTbl.c.mPlain, Expr<TMap<TStr, TInt<32, true>, false>, false>>>();
+assert<Equal<typeof d222MapTbl.c.mPlain, Expr<TMap<TStr, TInt<32, true>>, false>>>();
+assert<Equal<Js<TMap<TStr, TInt<32, true>, true>>, ReadonlyMap<string, number | null>>>();
+assert<Equal<Js<TMap<TStr, TInt<32, true>>>, ReadonlyMap<string, number>>>();
+const d222ValsNull = d222MapTbl.c.mNull.map.values();
+const d222ValsPlain = d222MapTbl.c.mPlain.map.values();
+assert<Equal<typeof d222ValsNull, Expr<TArray<TInt<32, true>, true>, false>>>();
+assert<Equal<typeof d222ValsPlain, Expr<TArray<TInt<32, true>, false>, false>>>();
+const d222LitNullMap = lit({ a: 1, b: null }, t.Map(t.String, t.Nullable(t.Int32)));
+assert<Equal<typeof d222LitNullMap, LitExpr<TMap<TStr, TInt<32, true>, true>, false>>>();
+// @ts-expect-error non-nullable Map literal rejects null values (H-18)
+lit({ a: null }, t.Map(t.String, t.Int32));
+
+// H-19: tupleAt() / tupleField() on Nullable(Tuple(...)) keep Array/Map non-nullable, scalar nullable
+const d222TupTbl = tableRef("db", "tp222", {
+  grp: t.String,
+  tup: t.Tuple(t.Array(t.Int32), t.Map(t.String, t.Int32), t.Int32),
+  ntup: t.Tuple({ tags: t.Array(t.String), meta: t.Map(t.String, t.Nullable(t.Int32)), score: t.Int32 }),
+});
+const d222NullTupF = d222TupTbl.groupBy("grp").agg((r) => ({ p: r.tup.any(), n: r.ntup.any() }));
+const d222P1 = d222NullTupF.c.p.tupleAt(1);
+const d222P2 = d222NullTupF.c.p.tupleAt(2);
+const d222P3 = d222NullTupF.c.p.tupleAt(3);
+const d222N1 = d222NullTupF.c.n.tupleField("tags");
+const d222N2 = d222NullTupF.c.n.tupleField("meta");
+const d222N3 = d222NullTupF.c.n.tupleField("score");
+assert<Equal<typeof d222P1, Expr<TArray<TInt<32, true>, false>, false>>>();
+assert<Equal<typeof d222P2, Expr<TMap<TStr, TInt<32, true>, false>, false>>>();
+assert<Equal<typeof d222P3, Expr<TInt<32, true>, true>>>();
+assert<Equal<typeof d222N1, Expr<TArray<TStr, false>, false>>>();
+assert<Equal<typeof d222N2, Expr<TMap<TStr, TInt<32, true>, true>, false>>>();
+assert<Equal<typeof d222N3, Expr<TInt<32, true>, true>>>();
+
+// M-10: jsonPath(path, t.Tuple(...)) on JSON and Nullable(JSON)
+const d222JsonTbl = tableRef("db", "js222", { j: t.JSON, nj: t.Nullable(t.JSON) });
+const d222JTup = d222JsonTbl.c.j.jsonPath("p", t.Tuple({ a: t.Int32, b: t.String }));
+const d222NJTup = d222JsonTbl.c.nj.jsonPath("p", t.Tuple(t.Int32, t.String));
+assert<Equal<typeof d222JTup, Expr<TTuple<readonly ColType[], { readonly a: ColType<TInt<32, true>, false>; readonly b: ColType<TStr, false> }>, false>>>();
+assert<Equal<typeof d222NJTup, Expr<TTuple<readonly [ColType<TInt<32, true>, false>, ColType<TStr, false>]>, false>>>();
+
+// M-14(a): coalesce / greatest / least / clamp preserve numeric widening
+const d222NumTbl = tableRef("db", "n222", {
+  i32: t.Int32,
+  ni32: t.Nullable(t.Int32),
+  u32: t.UInt32,
+  i64: t.Int64,
+  f64: t.Float64,
+  s: t.String,
+  ts: t.DateTime64(3, "UTC"),
+  arr: t.Array(t.Int32),
+  op: t.opaque("Point"),
+});
+const d222CoalWiden = d222NumTbl.c.ni32.coalesce(d222NumTbl.c.i64);
+const d222CoalFree = coalesce(d222NumTbl.c.ni32, d222NumTbl.c.f64);
+const d222GreatWiden = d222NumTbl.c.i32.greatest(d222NumTbl.c.i64);
+const d222GreatSign = greatest(d222NumTbl.c.u32, d222NumTbl.c.i32);
+const d222LeastFloat = least(d222NumTbl.c.i32, d222NumTbl.c.f64);
+const d222ClampWiden = d222NumTbl.c.i32.clamp(0, d222NumTbl.c.i64);
+assert<Equal<typeof d222CoalWiden, Expr<TInt<64, true>, false>>>();
+assert<Equal<typeof d222CoalFree, Expr<TFloat, false>>>();
+assert<Equal<typeof d222GreatWiden, Expr<TInt<64, true>, false>>>();
+assert<Equal<typeof d222GreatSign, Expr<TInt<64, true>, false>>>();
+assert<Equal<typeof d222LeastFloat, Expr<TFloat, false>>>();
+assert<Equal<typeof d222ClampWiden, Expr<TInt<64, true>, false>>>();
+
+// M-14(b): FormulaExpr exposes .where() and .distinct()
+const d222FormWhere = expr`sum(i32)`.where(d222NumTbl.c.i32.gt(0));
+const d222FormDist = expr`count(i32)`.distinct().where(d222NumTbl.c.i32.gt(0));
+const d222FormOver = expr`sum(i32)`.where(d222NumTbl.c.i32.gt(0)).over();
+assert<Equal<typeof d222FormWhere, Agg<TAny, boolean>>>();
+assert<Equal<typeof d222FormDist, Agg<TAny, boolean>>>();
+assert<Equal<typeof d222FormOver, Expr<TAny, boolean>>>();
+
+// M-14(c): Frame.withTotals() and LocalFrame.withTotals() keep non-nullable aggregates non-nullable
+const d222TotAgg = tbl569.groupBy("code").agg((r) => ({ s: r.val.sum() })).withTotals();
+type S222TotAgg = typeof d222TotAgg extends Frame<infer S> ? S : never;
+assert<Equal<S222TotAgg["code"], ColType<TStr, true>>>();
+assert<Equal<S222TotAgg["s"], ColType<TFloat, false>>>();
+const d222TotSorted = tbl569.groupBy("code").agg((r) => ({ s: r.val.sum() })).sortBy("code").withTotals();
+type S222TotSorted = typeof d222TotSorted extends Frame<infer S> ? S : never;
+assert<Equal<S222TotSorted["code"], ColType<TStr, true>>>();
+assert<Equal<S222TotSorted["s"], ColType<TFloat, false>>>();
+const d222TotCnt = tbl569.countBy("code").withTotals();
+type S222TotCnt = typeof d222TotCnt extends Frame<infer S> ? S : never;
+assert<Equal<S222TotCnt["code"], ColType<TStr, true>>>();
+assert<Equal<S222TotCnt["count"], ColType<TInt<64, false>, false>>>();
+const d222TotVc = tbl569.valueCounts("code").withTotals();
+type S222TotVc = typeof d222TotVc extends Frame<infer S> ? S : never;
+assert<Equal<S222TotVc["value"], ColType<TStr, true>>>();
+assert<Equal<S222TotVc["count"], ColType<TInt<64, false>, false>>>();
+const d222TotPiv = tbl569.pivot({ by: "code", on: "status", total: true }).sortBy("code").withTotals();
+type S222TotPiv = typeof d222TotPiv extends Frame<infer S> ? S : never;
+assert<Equal<S222TotPiv["code"], ColType<TStr, true>>>();
+assert<Equal<S222TotPiv["open"], ColType<TInt<64, false>, false>>>();
+assert<Equal<S222TotPiv["total"], ColType<TInt<64, false>, false>>>();
+const d222LocTot = lf569.groupBy("code").agg((r) => ({ s: r.val.sum() })).sortBy("code").withTotals();
+type LS222LocTot = typeof d222LocTot extends LocalFrame<infer S> ? S : never;
+assert<Equal<LS222LocTot["code"], ColType<TStr, true>>>();
+assert<Equal<LS222LocTot["s"], ColType<TFloat, false>>>();
+
+// M-14(d): lit(null, nonScalar) rejected statically; scalar NULL still allowed
+const d222NullScalar = lit(null, t.Int32);
+assert<Equal<typeof d222NullScalar, LitExpr<TInt<32, true>, true>>>();
+// @ts-expect-error lit(null, Array) rejected statically (M-14d)
+lit(null, t.Array(t.Int32));
+// @ts-expect-error lit(null, Map) rejected statically (M-14d)
+lit(null, t.Map(t.String, t.Int32));
+// @ts-expect-error lit(null, Tuple) rejected statically (M-14d)
+lit(null, t.Tuple(t.Int32, t.String));
+// @ts-expect-error lit(null, JSON) rejected statically (M-14d)
+lit(null, t.JSON);
+// @ts-expect-error lit(null, opaque) rejected statically (M-14d)
+lit(null, t.opaque("Point"));
+
+// M-14(e): nullIf / mapValues restricted to scalar types via CoreOps scalar `this` constraint
+const d222ScalarNullIf = d222NumTbl.c.i32.nullIf(0);
+const d222ScalarMapVals = d222NumTbl.c.s.mapValues({ a: "A" }, "other");
+assert<Equal<typeof d222ScalarNullIf, Expr<TInt<32, true>, true>>>();
+assert<Equal<typeof d222ScalarMapVals, Expr<TStr, false>>>();
+// @ts-expect-error Array receiver rejected by nullIf (M-14e)
+d222NumTbl.c.arr.nullIf([1]);
+// @ts-expect-error Array receiver rejected by mapValues (M-14e)
+d222NumTbl.c.arr.mapValues({ a: "b" });
+// @ts-expect-error Map receiver rejected by nullIf (M-14e)
+d222MapTbl.c.mPlain.nullIf({});
+// @ts-expect-error Tuple receiver rejected by nullIf (M-14e)
+d222TupTbl.c.tup.nullIf([[1], {}, 1]);
+// @ts-expect-error JSON receiver rejected by nullIf (M-14e)
+d222JsonTbl.c.j.nullIf("{}");
+// @ts-expect-error Opaque receiver rejected by nullIf (M-14e)
+d222NumTbl.c.op.nullIf("0");
+// @ts-expect-error Opaque receiver rejected by mapValues (M-14e)
+d222NumTbl.c.op.mapValues({ a: "b" });
+
+// M-14(f): param.optional() rejected in non-predicate value positions, allowed in predicates
+// @ts-expect-error param.optional rejected in fillNull (M-14f)
+d222NumTbl.c.ni32.fillNull(param.optional("d"));
+// @ts-expect-error param.optional rejected in coalesce (M-14f)
+d222NumTbl.c.ni32.coalesce(param.optional("d"));
+// @ts-expect-error param.optional rejected in nullIf (M-14f)
+d222NumTbl.c.i32.nullIf(param.optional("d"));
+// @ts-expect-error param.optional rejected in clamp (M-14f)
+d222NumTbl.c.i32.clamp(param.optional("lo"), 10);
+// @ts-expect-error param.optional rejected in greatest (M-14f)
+greatest(d222NumTbl.c.i32, param.optional("x"));
+// @ts-expect-error param.optional rejected in least (M-14f)
+least(d222NumTbl.c.i32, param.optional("x"));
+// @ts-expect-error param.optional rejected in concat (M-14f)
+concat(d222NumTbl.c.s, param.optional("x"));
+// @ts-expect-error param.optional rejected in str.replace (M-14f)
+d222NumTbl.c.s.str.replace(param.optional("a"), "b");
+// @ts-expect-error param.optional rejected in map.at (M-14f)
+d222MapTbl.c.mPlain.at(param.optional("k"));
+// @ts-expect-error param.optional rejected in arr.at (M-14f)
+d222NumTbl.c.arr.arr.at(param.optional("i"));
+// @ts-expect-error param.optional rejected in shift default (M-14f)
+d222NumTbl.c.i32.shift(1, { orderBy: "ts", default: param.optional("d") });
+// @ts-expect-error param.optional rejected in asofJoin recordedAt cutoff (M-14f)
+d222NumTbl.asofJoin(d222NumTbl, { time: "ts", recordedAt: { right: "ts", cutoff: param.optional("c") } });
+// Positive: required param() works in those positions, and param.optional() works in predicates
+const d222ReqFill = d222NumTbl.c.ni32.fillNull(param("d"));
+const d222OptPreds = d222NumTbl.filter((r) => [
+  r.i32.eq(param.optional("x")),
+  r.i32.isIn(param.optional("xs")),
+  r.ts.inRange(param.optional("from"), param.optional("to")),
+  r.s.str.contains(param.optional("q")),
+  r.arr.arr.contains(param.optional("el")),
+]);
+const d222OptMapContains = d222MapTbl.filter((r) => r.mPlain.map.contains(param.optional("k")));
+
+// M-14(g): BindValue accepts nested 2D/3D arrays and nullable array elements (#652)
+const d222Bind2d: BindValue = [[1, 2], [3]];
+const d222Bind3d: BindValue = [[["a", null]], []];
+const d222BindNullArr: BindValue = [1, null, 3];
+const d222BoundFrame = d222NumTbl.bind({ m2d: d222Bind2d, m3d: d222Bind3d, narr: d222BindNullArr });
+
+export {
+  d222MapTbl, d222ValsNull, d222ValsPlain, d222LitNullMap,
+  d222TupTbl, d222NullTupF, d222P1, d222P2, d222P3, d222N1, d222N2, d222N3,
+  d222JsonTbl, d222JTup, d222NJTup,
+  d222NumTbl, d222CoalWiden, d222CoalFree, d222GreatWiden, d222GreatSign, d222LeastFloat, d222ClampWiden,
+  d222FormWhere, d222FormDist, d222FormOver,
+  d222TotAgg, d222TotSorted, d222TotCnt, d222TotVc, d222TotPiv, d222LocTot,
+  d222NullScalar, d222ScalarNullIf, d222ScalarMapVals,
+  d222ReqFill, d222OptPreds, d222OptMapContains,
+  d222Bind2d, d222Bind3d, d222BindNullArr, d222BoundFrame,
 };

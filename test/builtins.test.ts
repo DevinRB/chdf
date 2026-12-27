@@ -558,3 +558,109 @@ test("S19, S25, L3 [fixture]: str.replaceRegex matches ClickHouse across backref
   assert.throws(() => frame.select((r) => ({ bad: r.s.str.replaceRegex("a", param("n", t.Int64) as never) })), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
 });
 
+test("S8, L8, L11 [fixture]: #659 H-18 map.values() preserves Nullable values, H-19 Nullable(Tuple) tupleAt/tupleField keeps Array/Map non-nullable and compiles insertInto(), and M-10 jsonPath(Tuple/Map) avoids invalid CAST", () => {
+  // H-18: map.values() on Map(String, Nullable(Int32)) preserves Array(Nullable(Int32)) across info(), sql(), IR, and reference
+  const mapFrame = tableRef("db", "m_null", {
+    id: t.UInt8,
+    m: t.Map(t.String, t.Nullable(t.Int32)),
+  });
+  const qMapVals = mapFrame.select((r) => ({ id: r.id, vals: r.m.map.values() })).sortBy("id");
+  const valsField = qMapVals.info().fields.find((f) => f.name === "vals");
+  assert.equal(valsField?.typeText, "Array(Nullable(Int32))");
+  assert.equal(valsField?.nullable, false);
+  const mapPlan = JSON.parse(canonicalize(qMapVals.toIR()));
+  const mapRef = interpret(
+    mapPlan,
+    new Map([
+      [
+        "db.m_null",
+        {
+          columns: [{ name: "id", type: "UInt8" }, { name: "m", type: "Map(String, Nullable(Int32))" }],
+          rows: [
+            ["1", [["a", "10"], ["b", null]]],
+            ["2", []],
+          ] as unknown as readonly (readonly (string | null)[])[],
+        },
+      ],
+    ]),
+  );
+  assert.equal(mapRef.failure, undefined);
+  assert.deepEqual(mapRef.rows, [[1n, [10n, null]], [2n, []]]);
+
+  // H-19: tupleAt() / tupleField() on Nullable(Tuple(Array, Map, Scalar)) keep Array/Map non-nullable and compile insertInto()
+  const tupFrame = tableRef("db", "t_null", {
+    grp: t.String,
+    ok: t.Bool,
+    pos: t.Tuple(t.Array(t.Int32), t.Map(t.String, t.Int32), t.Int32),
+    named: t.Tuple({ tags: t.Array(t.String), meta: t.Map(t.String, t.Nullable(t.Int32)), score: t.Int32 }),
+  });
+  const qTup = tupFrame
+    .groupBy("grp")
+    .agg((r) => ({ p: r.pos.any().where(r.ok), n: r.named.any().where(r.ok) }))
+    .select((r) => ({
+      grp: r.grp,
+      a: r.p.tupleAt(1),
+      m: r.p.tupleAt(2),
+      s: r.p.tupleAt(3),
+      tags: r.n.tupleField("tags"),
+      meta: r.n.tupleField("meta"),
+      score: r.n.tupleField("score"),
+    }));
+  const tupFields = Object.fromEntries(qTup.info().fields.map((f) => [f.name, f]));
+  assert.equal(tupFields["a"]?.typeText, "Array(Int32)");
+  assert.equal(tupFields["a"]?.nullable, false);
+  assert.equal(tupFields["m"]?.typeText, "Map(String, Int32)");
+  assert.equal(tupFields["m"]?.nullable, false);
+  assert.equal(tupFields["s"]?.typeText, "Nullable(Int32)");
+  assert.equal(tupFields["s"]?.nullable, true);
+  assert.equal(tupFields["tags"]?.typeText, "Array(String)");
+  assert.equal(tupFields["tags"]?.nullable, false);
+  assert.equal(tupFields["meta"]?.typeText, "Map(String, Nullable(Int32))");
+  assert.equal(tupFields["meta"]?.nullable, false);
+  assert.equal(tupFields["score"]?.typeText, "Nullable(Int32)");
+  assert.equal(tupFields["score"]?.nullable, true);
+
+  const targetRef = tableRef("db", "t_target", {
+    grp: t.String,
+    a: t.Array(t.Int32),
+    m: t.Map(t.String, t.Int32),
+    s: t.Nullable(t.Int32),
+    tags: t.Array(t.String),
+    meta: t.Map(t.String, t.Nullable(t.Int32)),
+    score: t.Nullable(t.Int32),
+  });
+  const ins = qTup.insertInto(targetRef);
+  assert.match(ins.sql, /^INSERT INTO `db`\.`t_target`/);
+  assert.equal(ins.sql.includes("Nullable(Array"), false);
+  assert.equal(ins.sql.includes("Nullable(Map"), false);
+
+  // M-10: jsonPath(path, t.Tuple(...)) and t.Map(...) on JSON / Nullable(JSON) / Nullable(String) avoid invalid CAST
+  const jsonFrame = tableRef("db", "j_tbl", {
+    grp: t.String,
+    ok: t.Bool,
+    j: t.JSON,
+    ns: t.Nullable(t.String),
+  });
+  const qJson = jsonFrame
+    .groupBy("grp")
+    .agg((r) => ({ nj: r.j.any().where(r.ok), j0: r.j.any(), ns0: r.ns.any() }))
+    .select((r) => ({
+      named_nj: r.nj.jsonPath("p", t.Tuple({ a: t.Int32, b: t.String })),
+      pos_nj: r.nj.jsonPath("arr", t.Tuple(t.Int32, t.String)),
+      map_nj: r.nj.jsonPath("m", t.Map(t.String, t.Int32)),
+      named_ns: r.ns0.jsonPath("p", t.Tuple({ a: t.Int32, b: t.String })),
+    }));
+  const jSql = qJson.sql().sql;
+  assert.equal(jSql.includes("CAST('{}' AS Tuple"), false, `must not emit CAST('{}' AS Tuple): ${jSql}`);
+  assert.equal(jSql.includes("toJSONString("), true, `expected JSONExtract(toJSONString(...)): ${jSql}`);
+  assert.equal(jSql.includes("defaultValueOfTypeName("), true, `expected defaultValueOfTypeName for Nullable Tuple fallback: ${jSql}`);
+  assert.equal(planRoundTripOk(qJson), true);
+
+  function planRoundTripOk(f: { toIR(): Parameters<typeof canonicalize>[0] }): boolean {
+    const c = canonicalize(f.toIR());
+    const r = loadPlan(c, { mode: "safe" });
+    return canonicalize(r) === c;
+  }
+});
+
+

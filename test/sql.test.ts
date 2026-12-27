@@ -1362,8 +1362,8 @@ test("§5.4, §5.5, §5.2, S8, S20, L8, L15 [fixture]: lit(null, type), parametr
   assert.ok(cNull.sql.includes("CAST(NULL AS Nullable(Decimal(18, 4)))"), cNull.sql);
   assert.ok(cNull.sql.includes("CAST(NULL AS Nullable(Enum8('BUY' = 1, 'SELL' = 2)))"), cNull.sql);
   assert.deepEqual(mapFaults(cNull, nullQ.toIR()), []);
-  assert.equal(code(() => lit(null, t.Array(t.Int64))), "E-TYPE");
-  assert.equal(code(() => lit(null, t.Map(t.String, t.Int64))), "E-TYPE");
+  assert.equal(code(() => lit(null as never, t.Array(t.Int64))), "E-TYPE");
+  assert.equal(code(() => lit(null as never, t.Map(t.String, t.Int64))), "E-TYPE");
 
   // 2. Parametric aggFn.*.with(...): emits fn(p1, ...)(a1, ...), parameterizes values (L8), rejects empty/non-constant params.
   const aggSnap = {

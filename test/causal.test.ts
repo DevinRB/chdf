@@ -784,7 +784,7 @@ test("L11, L15 [fixture]: (§8.2, §8.3, decision 0159) dual-clock checkCausal()
 
   const { param } = await import("../src/index.ts");
   assert.throws(
-    () => dcLeft.asofJoin(dcRight, { on: "sym", time: ["ts", "r_known"], tieBreak: "seq", recordedAt: { right: "r_rec", cutoff: param.optional("c"), allowExact: true }, suffix: "_q" }),
+    () => dcLeft.asofJoin(dcRight, { on: "sym", time: ["ts", "r_known"], tieBreak: "seq", recordedAt: { right: "r_rec", cutoff: param.optional("c") as never, allowExact: true }, suffix: "_q" }),
     { code: "E-PARAM" },
   );
   assert.equal(

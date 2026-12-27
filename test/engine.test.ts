@@ -11662,3 +11662,167 @@ test("S3, S8, S23, S27, L8, L9 [fixture]: (#658) ClickHouse vs toLocal() parity 
     db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
   }
 });
+
+test("S8, L8, L9 [fixture]: #659 H-18 map.values() Nullable values, H-19 Nullable(Tuple) tupleAt/tupleField + insertInto(), and M-10 jsonPath(Tuple/Map) on JSON/Nullable(JSON) match ClickHouse and toLocal()", async () => {
+  const dbName = `chdf_659_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+  db.exec(`CREATE DATABASE ${dbName}`);
+  try {
+    db.exec(`CREATE TABLE ${dbName}.m_src (id UInt8, m Map(String, Nullable(Int32))) ENGINE = Memory`);
+    db.exec(`INSERT INTO ${dbName}.m_src VALUES (1, map('a', 10, 'b', NULL)), (2, map())`);
+
+    db.exec(`CREATE TABLE ${dbName}.t_src (
+      grp String,
+      keep Bool,
+      pos Tuple(Array(Int32), Map(String, Int32), Int32),
+      named Tuple(tags Array(String), meta Map(String, Nullable(Int32)), score Int32)
+    ) ENGINE = Memory`);
+    db.exec(`INSERT INTO ${dbName}.t_src VALUES
+      ('hit', true, ([1, 2], map('k', 7), 42), (['x', 'y'], map('a', 1, 'b', NULL), 99)),
+      ('miss', false, ([9], map('z', 8), 11), (['q'], map('c', 3), 12))`);
+
+    db.exec(`CREATE TABLE ${dbName}.t_dst (
+      grp String,
+      a Array(Int32),
+      m Map(String, Int32),
+      s Nullable(Int32),
+      tags Array(String),
+      meta Map(String, Nullable(Int32)),
+      score Nullable(Int32)
+    ) ENGINE = Memory`);
+
+    db.exec(`CREATE TABLE ${dbName}.j_src (
+      grp String,
+      keep Bool,
+      j JSON,
+      ns Nullable(String)
+    ) ENGINE = Memory`);
+    db.exec(`INSERT INTO ${dbName}.j_src VALUES
+      ('a_hit', true, '{"p":{"a":5,"b":"ok"},"arr":[7,"hi"],"m":{"x":1,"y":2}}', '{"p":{"a":5,"b":"ok"}}'),
+      ('b_missing', true, '{"other":1}', '{"other":1}'),
+      ('c_null', false, '{"p":{"a":9,"b":"skip"},"arr":[3,"no"],"m":{"z":9}}', NULL)`);
+
+    const mRef = tableRef(dbName, "m_src", { id: t.UInt8, m: t.Map(t.String, t.Nullable(t.Int32)) });
+    const tRef = tableRef(dbName, "t_src", {
+      grp: t.String,
+      keep: t.Bool,
+      pos: t.Tuple(t.Array(t.Int32), t.Map(t.String, t.Int32), t.Int32),
+      named: t.Tuple({ tags: t.Array(t.String), meta: t.Map(t.String, t.Nullable(t.Int32)), score: t.Int32 }),
+    });
+    const tDstRef = tableRef(dbName, "t_dst", {
+      grp: t.String,
+      a: t.Array(t.Int32),
+      m: t.Map(t.String, t.Int32),
+      s: t.Nullable(t.Int32),
+      tags: t.Array(t.String),
+      meta: t.Map(t.String, t.Nullable(t.Int32)),
+      score: t.Nullable(t.Int32),
+    });
+    const jRef = tableRef(dbName, "j_src", { grp: t.String, keep: t.Bool, j: t.JSON, ns: t.Nullable(t.String) });
+
+    const qMap = mRef.select((r) => ({ id: r.id, vals: r.m.map.values() })).sortBy("id");
+    const qTup = tRef
+      .groupBy("grp")
+      .agg((r) => ({ p: r.pos.any().where(r.keep), n: r.named.any().where(r.keep) }))
+      .select((r) => ({
+        grp: r.grp,
+        a: r.p.tupleAt(1),
+        m: r.p.tupleAt(2),
+        s: r.p.tupleAt(3),
+        tags: r.n.tupleField("tags"),
+        meta: r.n.tupleField("meta"),
+        score: r.n.tupleField("score"),
+      }))
+      .sortBy("grp");
+    const qJson = jRef
+      .groupBy("grp")
+      .agg((r) => ({ nj: r.j.any().where(r.keep), ns0: r.ns.any().where(r.keep) }))
+      .select((r) => ({
+        grp: r.grp,
+        named: r.nj.jsonPath("p", t.Tuple({ a: t.Int32, b: t.String })),
+        named_a: r.nj.jsonPath("p", t.Tuple({ a: t.Int32, b: t.String })).tupleField("a"),
+        pos: r.nj.jsonPath("arr", t.Tuple(t.Int32, t.String)),
+        mp: r.nj.jsonPath("m", t.Map(t.String, t.Int32)),
+        named_ns: r.ns0.jsonPath("p", t.Tuple({ a: t.Int32, b: t.String })),
+      }))
+      .sortBy("grp");
+
+    const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: [dbName] });
+    try {
+      // H-18: map.values() preserves Array(Nullable(Int32)) with zero schemaDrift and matches toLocal()
+      const remoteMap = await conn.attach(qMap).collect();
+      assert.equal(remoteMap.meta.schemaDrift, undefined);
+      assert.equal(remoteMap.columns.find((c) => c.name === "vals")?.typeText, "Array(Nullable(Int32))");
+      const localMap = toLocal(await conn.attach(mRef).collect())
+        .select((r) => ({ id: r.id, vals: r.m.map.values() }))
+        .sortBy("id")
+        .collect();
+      assert.deepEqual(remoteMap.toSerializableRows(), localMap.toSerializableRows());
+      assert.deepEqual(remoteMap.toSerializableRows(), [
+        { id: 1, vals: [10, null] },
+        { id: 2, vals: [] },
+      ]);
+
+      // H-19: tupleAt()/tupleField() on Nullable(Tuple) match toLocal(), have zero schemaDrift, and insertInto() runs cleanly on ClickHouse
+      const remoteTup = await conn.attach(qTup).collect();
+      assert.equal(remoteTup.meta.schemaDrift, undefined);
+      const localTup = toLocal(await conn.attach(tRef).collect())
+        .groupBy("grp")
+        .agg((r) => ({ p: r.pos.any().where(r.keep), n: r.named.any().where(r.keep) }))
+        .select((r) => ({
+          grp: r.grp,
+          a: r.p.tupleAt(1),
+          m: r.p.tupleAt(2),
+          s: r.p.tupleAt(3),
+          tags: r.n.tupleField("tags"),
+          meta: r.n.tupleField("meta"),
+          score: r.n.tupleField("score"),
+        }))
+        .sortBy("grp")
+        .collect();
+      assert.deepEqual(remoteTup.toSerializableRows(), localTup.toSerializableRows());
+      assert.deepEqual(remoteTup.toSerializableRows(), [
+        { grp: "hit", a: [1, 2], m: { k: 7 }, s: 42, tags: ["x", "y"], meta: { a: 1, b: null }, score: 99 },
+        { grp: "miss", a: [], m: {}, s: null, tags: [], meta: {}, score: null },
+      ]);
+
+      const ins = qTup.insertInto(tDstRef);
+      db.exec(ins.sql);
+      const inserted = await conn.attach(tDstRef.sortBy("grp")).collect();
+      assert.deepEqual(inserted.toSerializableRows(), remoteTup.toSerializableRows());
+
+      // M-10: jsonPath(Tuple/Map) on Nullable(JSON) and Nullable(String) execute cleanly with zero schemaDrift and match toLocal()
+      const remoteJson = await conn.attach(qJson).collect();
+      assert.equal(remoteJson.meta.schemaDrift, undefined);
+      assert.deepEqual(remoteJson.toSerializableRows(), [
+        { grp: "a_hit", named: [5, "ok"], named_a: 5, pos: [7, "hi"], mp: { x: 1, y: 2 }, named_ns: [5, "ok"] },
+        { grp: "b_missing", named: [0, ""], named_a: 0, pos: [0, ""], mp: {}, named_ns: [0, ""] },
+        { grp: "c_null", named: [0, ""], named_a: 0, pos: [0, ""], mp: {}, named_ns: [0, ""] },
+      ]);
+      const localJson = toLocal(
+        [
+          { grp: "a_hit", keep: true, j: { p: { a: 5, b: "ok" }, arr: [7, "hi"], m: { x: 1, y: 2 } }, ns: '{"p":{"a":5,"b":"ok"}}' },
+          { grp: "b_missing", keep: true, j: { other: 1 }, ns: '{"other":1}' },
+          { grp: "c_null", keep: false, j: { p: { a: 9, b: "skip" }, arr: [3, "no"], m: { z: 9 } }, ns: null },
+        ],
+        { grp: t.String, keep: t.Bool, j: t.JSON, ns: t.Nullable(t.String) },
+      )
+        .groupBy("grp")
+        .agg((r) => ({ nj: r.j.any().where(r.keep), ns0: r.ns.any().where(r.keep) }))
+        .select((r) => ({
+          grp: r.grp,
+          named: r.nj.jsonPath("p", t.Tuple({ a: t.Int32, b: t.String })),
+          named_a: r.nj.jsonPath("p", t.Tuple({ a: t.Int32, b: t.String })).tupleField("a"),
+          pos: r.nj.jsonPath("arr", t.Tuple(t.Int32, t.String)),
+          mp: r.nj.jsonPath("m", t.Map(t.String, t.Int32)),
+          named_ns: r.ns0.jsonPath("p", t.Tuple({ a: t.Int32, b: t.String })),
+        }))
+        .sortBy("grp")
+        .collect();
+      assert.deepEqual(localJson.toSerializableRows(), remoteJson.toSerializableRows());
+    } finally {
+      await conn.disconnect();
+    }
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});

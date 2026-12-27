@@ -465,7 +465,7 @@ export const BUILTIN_INFER: Readonly<Record<Builtin, BuiltinInferFn>> = /* @__PU
     "arr.indexOf": fixed(UINT64),
     "arr.min": (recv) => nullable(recv.item ?? ANY, true),
     "arr.max": (recv) => nullable(recv.item ?? ANY, true),
-    "map.values": (recv) => nullable(arrayOf(nullable(recv.item ?? ANY, false)), recv.nullable),
+    "map.values": (recv) => nullable(arrayOf(recv.item ?? ANY), recv.nullable),
     "map.contains": (recv, node, ctx) => nullable(BOOL, recv.nullable || (node.args[1] ? ctx.expr(node.args[1]).nullable : false)),
     "map.len": fixed(UINT64),
     jsonPath: (_recv, node) => {
@@ -477,13 +477,13 @@ export const BUILTIN_INFER: Readonly<Record<Builtin, BuiltinInferFn>> = /* @__PU
     tupleAt: (recv, node) => {
       const idx = (node.options.index ?? 1) - 1;
       const el = recv.kind === "tuple" && recv.elements?.[idx] ? recv.elements[idx]! : ANY;
-      return nullable(el, el.nullable || recv.nullable);
+      return el.kind === "array" || el.kind === "map" ? el : nullable(el, el.nullable || recv.nullable);
     },
     tupleField: (recv, node) => {
       const field = node.options.field ?? "";
       const idx = recv.kind === "tuple" && recv.elementNames ? recv.elementNames.indexOf(field) : -1;
       const el = idx >= 0 && recv.elements?.[idx] ? recv.elements[idx]! : ANY;
-      return nullable(el, el.nullable || recv.nullable);
+      return el.kind === "array" || el.kind === "map" ? el : nullable(el, el.nullable || recv.nullable);
     },
     keys: (recv) => nullable(arrayOf(nullable(recv.key ?? ANY, false)), recv.nullable),
     plus: move,
@@ -1357,7 +1357,7 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
     },
     "arr.min": sqlArrExtreme("arrayMin"),
     "arr.max": sqlArrExtreme("arrayMax"),
-    "map.values": (_n, ctx) => sqlCall1("mapValues", ctx.hay.sql, arrayOf(nullable(ctx.hay.rt.item ?? ctx.unknown, false))),
+    "map.values": (_n, ctx) => sqlCall1("mapValues", ctx.hay.sql, arrayOf(ctx.hay.rt.item ?? ctx.unknown)),
     "map.contains": (_n, ctx) => {
       const k = ctx.argAt(1);
       const outRt = nullable(BOOL, ctx.hay.rt.nullable || k.rt.nullable);
@@ -1376,7 +1376,27 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
       const outRt = isScalar ? nullable(targetRt, true) : targetRt;
       const segs = node.options.path!.split(".");
       const isNativeJson = hay.rt.kind === "json" || hay.rt.text === "JSON" || hay.rt.text.startsWith("JSON(");
+      const needsJsonExtract = (rt: RType): boolean =>
+        rt.kind === "tuple" || rt.kind === "map" || (rt.kind === "array" && rt.item !== undefined && needsJsonExtract(rt.item));
       if (isNativeJson) {
+        if (needsJsonExtract(targetRt)) {
+          const pathParams = segs.map((seg) => ctx.litParam("String", seg));
+          const extract = (doc: Frag): Frag => [
+            "JSONExtract(toJSONString(", doc, "), ", ...ctx.joined(pathParams, ", "), `, ${ctx.quoteLabel(targetText)})`,
+          ];
+          if (!hay.rt.nullable) {
+            return { sql: extract(hay.sql), rt: outRt };
+          }
+          const empty = targetRt.kind === "array"
+            ? `CAST([] AS ${targetText})`
+            : targetRt.kind === "map"
+              ? `CAST(map() AS ${targetText})`
+              : `defaultValueOfTypeName(${ctx.quoteLabel(targetText)})`;
+          return {
+            sql: ctx.let1((v) => ["if(isNull(", v, "), ", empty, ", ", extract(["assumeNotNull(", v, ")"]), ")"], hay.sql),
+            rt: outRt,
+          };
+        }
         const subSuffix = segs.map((seg) => `.${ctx.quote(seg)}`);
         if (!hay.rt.nullable) {
           const sub: Frag = [hay.sql, ...subSuffix];
@@ -1394,15 +1414,22 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
             }
             const empty = targetRt.kind === "array"
               ? `CAST([] AS ${targetText})`
-              : targetRt.kind === "map"
-                ? `CAST(map() AS ${targetText})`
-                : `CAST('{}' AS ${targetText})`;
+              : targetRt.kind === "json"
+                ? `CAST('{}' AS ${targetText})`
+                : `defaultValueOfTypeName(${ctx.quoteLabel(targetText)})`;
             return ["if(isNull(", v, "), ", empty, ", CAST(", sub, ` AS ${targetText}))`];
           }, hay.sql),
           rt: outRt,
         };
       }
       const pathParams = segs.map((seg) => ctx.litParam("String", seg));
+      if (hay.rt.nullable && (targetRt.kind === "tuple" || targetRt.kind === "json")) {
+        const empty = targetRt.kind === "json" ? `CAST('{}' AS ${targetText})` : `defaultValueOfTypeName(${ctx.quoteLabel(targetText)})`;
+        return {
+          sql: ctx.let1((v) => ["if(isNull(", v, "), ", empty, ", JSONExtract(assumeNotNull(", v, "), ", ...ctx.joined(pathParams, ", "), `, ${ctx.quoteLabel(targetText)}))`], hay.sql),
+          rt: outRt,
+        };
+      }
       return { sql: ["JSONExtract(", hay.sql, ", ", ...ctx.joined(pathParams, ", "), `, ${ctx.quoteLabel(targetText)})`], rt: outRt };
     },
     jsonHas: (node, ctx) => {
@@ -1444,7 +1471,8 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
     tupleAt: (node, ctx) => {
       const idx = node.options.index!;
       const elRt = ctx.hay.rt.elements?.[idx - 1] ?? ctx.unknown;
-      return { sql: ["tupleElement(", ctx.hay.sql, `, ${idx})`], rt: nullable(elRt, elRt.nullable || ctx.hay.rt.nullable) };
+      const resRt = elRt.kind === "array" || elRt.kind === "map" ? elRt : nullable(elRt, elRt.nullable || ctx.hay.rt.nullable);
+      return { sql: ["tupleElement(", ctx.hay.sql, `, ${idx})`], rt: resRt };
     },
     tupleField: (node, ctx) => {
       const field = node.options.field!;
@@ -1452,9 +1480,10 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
       const idx = names ? names.indexOf(field) : -1;
       const elRt = idx >= 0 && ctx.hay.rt.elements?.[idx] ? ctx.hay.rt.elements[idx]! : ctx.unknown;
       const byIndex = idx >= 0 && names!.some((n) => n === undefined || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(n));
+      const resRt = elRt.kind === "array" || elRt.kind === "map" ? elRt : nullable(elRt, elRt.nullable || ctx.hay.rt.nullable);
       return {
         sql: ["tupleElement(", ctx.hay.sql, `, ${byIndex ? idx + 1 : ctx.quoteLabel(field)})`],
-        rt: nullable(elRt, elRt.nullable || ctx.hay.rt.nullable),
+        rt: resRt,
       };
     },
     keys: (_n, ctx) => sqlCall1("mapKeys", ctx.hay.sql, arrayOf(nullable(ctx.hay.rt.key ?? ctx.unknown, false))),
@@ -2774,10 +2803,10 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
     }),
     "arr.min": localArrExtreme(-1),
     "arr.max": localArrExtreme(1),
-    "map.values": localSupported((recv, _node, ctx) => {
-      const valBase = recv.base.kind === "map" ? ctx.unwrapDtype(recv.base.value) : L_STRING;
+    "map.values": localSupported((recv) => {
+      const valDtype = recv.base.kind === "map" ? recv.base.value : L_STRING;
       const listVals = recv.v instanceof Map ? [...recv.v.values()] : Array.isArray(recv.v) ? recv.v.map((p) => (Array.isArray(p) ? p[1] : p)) : [];
-      return { v: listVals, base: { kind: "array", item: valBase } };
+      return { v: listVals, base: { kind: "array", item: valDtype } };
     }),
     "map.contains": localSupported((recv, _node, ctx) => {
       const keyBase = recv.base.kind === "map" ? ctx.unwrapDtype(recv.base.key) : L_STRING;
@@ -2801,12 +2830,17 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
     jsonPath: localSupported((recv, node, ctx) => {
       const targetDtype = parseDtype(node.options.type ?? "String");
       const targetBase = ctx.unwrapDtype(targetDtype);
+      const missing = (): { v: unknown; base: ChDtype } => ({
+        v: targetBase.kind === "json" ? "{}" : ctx.isCompositeBase(targetBase) ? ctx.defaultValueForDtype(targetBase) : null,
+        base: targetBase,
+      });
+      if (recv.v === null || recv.v === undefined) return missing();
       let cur: unknown = recv.v;
       if (typeof cur === "string") {
         try {
           cur = JSON.parse(cur);
         } catch {
-          return { v: ctx.isCompositeBase(targetBase) ? ctx.defaultValueForDtype(targetBase) : null, base: targetBase };
+          return missing();
         }
       }
       for (const seg of (node.options.path ?? "").split(".")) {
@@ -2816,9 +2850,61 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
         }
         cur = (cur as Record<string, unknown>)[seg];
       }
-      if (cur === null || cur === undefined) {
-        return { v: ctx.isCompositeBase(targetBase) ? ctx.defaultValueForDtype(targetBase) : null, base: targetBase };
-      }
+      if (cur === null || cur === undefined) return missing();
+      const coerceComposite = (val: unknown, d: ChDtype): unknown => {
+        if (d.kind === "nullable") return val === null || val === undefined ? null : coerceComposite(val, d.inner);
+        if (d.kind === "lowCardinality" || d.kind === "simpleAggregateFunction") return coerceComposite(val, d.inner);
+        if (val === null || val === undefined) return d.kind === "json" ? "{}" : ctx.defaultValueForDtype(d);
+        switch (d.kind) {
+          case "string": return typeof val === "string" ? val : JSON.stringify(val);
+          case "bool":
+            if (typeof val === "boolean") return val;
+            if (val === 1 || val === "true") return true;
+            if (val === 0 || val === "false") return false;
+            return false;
+          case "int": {
+            let n: bigint | undefined;
+            if (typeof val === "number" && Number.isInteger(val)) n = BigInt(val);
+            else if (typeof val === "string" && /^-?\d+$/.test(val.trim())) n = BigInt(val.trim());
+            if (n === undefined) return ctx.defaultValueForDtype(d);
+            return d.bits <= 32 ? Number(n) : n;
+          }
+          case "float": {
+            const n = typeof val === "number" ? val : typeof val === "string" && val.trim() !== "" && Number.isFinite(Number(val)) ? Number(val) : 0;
+            return d.bits === 32 ? Math.fround(n) : n;
+          }
+          case "array":
+            return Array.isArray(val) ? val.map((el) => coerceComposite(el, d.item)) : [];
+          case "map":
+            if (typeof val === "object" && !Array.isArray(val)) {
+              const out = new Map<unknown, unknown>();
+              for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+                out.set(coerceComposite(k, d.key), coerceComposite(v, d.value));
+              }
+              return out;
+            }
+            return new Map();
+          case "tuple":
+            if (Array.isArray(val)) {
+              return Object.freeze(d.elements.map((el, i) => coerceComposite(i < val.length ? val[i] : undefined, el.dtype)));
+            }
+            if (typeof val === "object") {
+              const rec = val as Record<string, unknown>;
+              const hasNames = d.elements.some((el) => el.name !== undefined);
+              if (hasNames) {
+                return Object.freeze(d.elements.map((el) => coerceComposite(el.name !== undefined && Object.hasOwn(rec, el.name) ? rec[el.name] : undefined, el.dtype)));
+              }
+              const vals = Object.values(rec);
+              return Object.freeze(d.elements.map((el, i) => coerceComposite(i < vals.length ? vals[i] : undefined, el.dtype)));
+            }
+            return ctx.defaultValueForDtype(d);
+          case "json":
+            return typeof val === "string" ? val : JSON.stringify(val);
+          default:
+            return val;
+        }
+      };
+      if (targetBase.kind === "json") return { v: typeof cur === "string" ? cur : JSON.stringify(cur), base: targetBase };
       if (targetBase.kind === "string") return { v: typeof cur === "string" ? cur : JSON.stringify(cur), base: targetBase };
       if (targetBase.kind === "bool") {
         if (typeof cur === "boolean") return { v: cur, base: targetBase };
@@ -2839,7 +2925,9 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
         }
         return { v: null, base: targetBase };
       }
-      if (targetBase.kind === "array" && Array.isArray(cur)) return { v: cur, base: targetBase };
+      if (targetBase.kind === "array" || targetBase.kind === "map" || targetBase.kind === "tuple") {
+        return { v: coerceComposite(cur, targetBase), base: targetBase };
+      }
       return { v: ctx.toInternal(cur, targetBase), base: targetBase };
     }),
     jsonHas: localSupported((recv, node) => {
@@ -2886,7 +2974,9 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
     tupleAt: localSupported((recv, node, ctx) => {
       const idx = (node.options.index ?? 1) - 1;
       const elBase = recv.base.kind === "tuple" && recv.base.elements[idx] ? ctx.unwrapDtype(recv.base.elements[idx]!.dtype) : L_FLOAT64;
-      if (!Array.isArray(recv.v) || idx < 0 || idx >= recv.v.length) return { v: null, base: elBase };
+      if (!Array.isArray(recv.v) || idx < 0 || idx >= recv.v.length) {
+        return { v: elBase.kind === "array" || elBase.kind === "map" ? ctx.defaultValueForDtype(elBase) : null, base: elBase };
+      }
       return { v: ctx.toInternal(recv.v[idx], elBase), base: elBase };
     }),
     tupleField: localSupported((recv, node, ctx) => {
@@ -2899,7 +2989,7 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
           if (recv.v !== null && typeof recv.v === "object" && Object.hasOwn(recv.v, field)) {
             return { v: ctx.toInternal((recv.v as Record<string, unknown>)[field], elBase), base: elBase };
           }
-          return { v: null, base: elBase };
+          return { v: elBase.kind === "array" || elBase.kind === "map" ? ctx.defaultValueForDtype(elBase) : null, base: elBase };
         }
       }
       if (recv.v !== null && typeof recv.v === "object" && !Array.isArray(recv.v) && Object.hasOwn(recv.v, field)) {

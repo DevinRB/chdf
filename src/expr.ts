@@ -1791,7 +1791,7 @@ export class Ex {
     return freeze({
       at: takes("map.at", 1, (key: unknown) => this.at(key)),
       keys: takes("map.keys", 0, () => this.keys()),
-      values: takes("map.values", 0, () => this.#builtin("map.values", "map", "a Map", arrayOf(nullable(this.rt.item ?? ANY, false)))),
+      values: takes("map.values", 0, () => this.#builtin("map.values", "map", "a Map", arrayOf(this.rt.item ?? ANY))),
       contains: takes("map.contains", 1, (key: unknown) => {
         if (this.grain !== "row") fail("E-COMBO", "map.contains applies to a row expression.");
         if (this.rt.kind !== "map" && this.rt.kind !== "any") fail("E-TYPE", `map.contains needs a Map, not ${name(this.rt)}.`);
@@ -1874,7 +1874,8 @@ export class Ex {
       }
       outRt = this.rt.elements[index - 1]!;
     }
-    return this.#derive(freeze({ kind: "builtin", name: "tupleAt", args: freeze([this.node]), options: freeze({ index }) }), nullable(outRt, outRt.nullable || this.rt.nullable));
+    const resRt = outRt.kind === "array" || outRt.kind === "map" ? outRt : nullable(outRt, outRt.nullable || this.rt.nullable);
+    return this.#derive(freeze({ kind: "builtin", name: "tupleAt", args: freeze([this.node]), options: freeze({ index }) }), resRt);
   }
 
   /** Named field lookup on a named ClickHouse `Tuple(a T1, b T2)` column (`tupleElement(col, 'field')`). */
@@ -1903,7 +1904,8 @@ export class Ex {
       }
       outRt = this.rt.elements?.[idx] ?? ANY;
     }
-    return this.#derive(freeze({ kind: "builtin", name: "tupleField", args: freeze([this.node]), options: freeze({ field: clean }) }), nullable(outRt, outRt.nullable || this.rt.nullable));
+    const resRt = outRt.kind === "array" || outRt.kind === "map" ? outRt : nullable(outRt, outRt.nullable || this.rt.nullable);
+    return this.#derive(freeze({ kind: "builtin", name: "tupleField", args: freeze([this.node]), options: freeze({ field: clean }) }), resRt);
   }
 
   /** The keys of a map, in its order. */
