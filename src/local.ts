@@ -6698,7 +6698,7 @@ class LocalFrameImpl {
       frozenNode.kind === "join" &&
       ((frozenNode.validate && frozenNode.expect !== "1:m") ||
         (baseProofs[1] !== undefined && inputFacts[1] !== undefined && meets(frozenNode, baseProofs[1], inputFacts[1]) !== undefined));
-    const nextFacts = opts?.facts ?? step(frozenNode, inputFacts, (name) => name in this.#ns, once);
+    const nextFacts = opts?.facts ?? step(frozenNode, inputFacts, (name) => name in this.#ns, once, this.cols);
     const causalCheck =
       frozenNode.kind === "expect" && frozenNode.laws.some((r) => r.law.kind === "causal")
         ? (law: Extract<Law, { kind: "causal" }>) => {

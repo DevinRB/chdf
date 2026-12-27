@@ -787,11 +787,19 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
       const floats = columns.filter((name) => kinds.get(name) === "float");
       return floats.length ? projected(m, floats.map((name) => [name, { nan: name }] as const), false) : { model: m };
     }
-    // A limit lets a row go as rows arrive, of whatever event time.
+    // A limit lets a row go as rows arrive, of whatever event time; limitBy/dedup fold revisions per key like latestBy unless held by a filter.
     case "limit":
+      return losing(m, (claim) => ARRIVING.includes(claim.role));
     case "limitBy":
     case "dedup":
-      return losing(m, (claim) => ARRIVING.includes(claim.role));
+      return losing(
+        m,
+        (claim) => ARRIVING.includes(claim.role),
+        m.bounded,
+        m.folded || !(known !== undefined && m.bounded),
+        m.boundedRecorded,
+        m.foldedRecorded || !(rec !== undefined && m.boundedRecorded),
+      );
     case "topN":
       return step.ties
         ? same(m)

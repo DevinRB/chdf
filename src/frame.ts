@@ -625,7 +625,7 @@ export class Fr {
     if (!cols.length && this.cols.length) fail("E-TYPE", "A frame needs at least one column.");
     // Where the right side's keys tell its rows apart, a join repeats no row of its left side (S7, §8.4).
     const once = node.kind === "join" && ((node.validate && node.expect !== "1:m") || meets(node, others[0]!.#proof, others[0]!.#facts) !== undefined);
-    facts ??= step(node, others.length ? [this.#facts, ...others.map((other) => other.#facts)] : [this.#facts], (name) => name in this.c, once);
+    facts ??= step(node, others.length ? [this.#facts, ...others.map((other) => other.#facts)] : [this.#facts], (name) => name in this.c, once, this.cols);
     // What the frames it reads prove, and what their roles say, is what the node is held to (spec §8.3, §8.4).
     const causalCheck =
       node.kind === "expect" && node.laws.some((r) => r.law.kind === "causal")
