@@ -1628,7 +1628,8 @@ function inferNodeRt(
     }
     case "in": {
       const argRt = inferNodeRt(node.arg, cols, varRts, rightCols);
-      return nullable(BOOL, argRt.nullable || (node.values.length > 0 && tupleHasNullable(argRt)));
+      const itemTupNull = node.values.length > 0 && node.values.some((v) => !(v.kind === "param" && v.many) && tupleHasNullable(inferNodeRt(v, cols, varRts, rightCols)));
+      return nullable(BOOL, argRt.nullable || (node.values.length > 0 && tupleHasNullable(argRt)) || itemTupNull);
     }
     case "inSubquery":
       return nullable(BOOL, inferNodeRt(node.arg, cols, varRts, rightCols).nullable);
@@ -2234,6 +2235,24 @@ function evalCast(inner: TypedVal, target: ChDtype): TypedVal {
       }
       return { v: Boolean(inner.v), base: target };
     }
+    case "tuple": {
+      const srcBase = inner.base;
+      if (srcBase.kind === "tuple" && Array.isArray(inner.v) && srcBase.elements.length === target.elements.length) {
+        const vals = inner.v as readonly unknown[];
+        return {
+          v: target.elements.map((tEl, i) => {
+            const raw = vals[i];
+            if (raw === null || raw === undefined) return null;
+            const fBase = unwrapDtype(srcBase.elements[i]!.dtype);
+            const tBase = unwrapDtype(tEl.dtype);
+            if (dtypeToText(fBase) === dtypeToText(tBase)) return raw;
+            return fromInternal(castUnionVal(toInternal(raw, fBase), fBase, tBase), tBase);
+          }),
+          base: target,
+        };
+      }
+      return { v: inner.v, base: target };
+    }
     default:
       return { v: inner.v, base: target };
   }
@@ -2335,7 +2354,6 @@ function evalInSubquery(node: Extract<Node, { kind: "inSubquery" }>): readonly T
   for (let i = 0; i < subData.numRows; i++) {
     const v = values[i]!;
     if (v === null) continue;
-    if (typeof v === "number" && Number.isNaN(v)) continue;
     items.push({ v, base: col.base });
   }
   activeInSubCache?.set(node, items);
@@ -2356,9 +2374,11 @@ function evalRowExpr(
     case "inSubquery": {
       const target = evalRowExpr(node.arg, rowIdx, data, colIndex, env, winCache);
       const items = evalInSubquery(node);
+      if (items.length === 0) return { v: false, base: BOOL_DTYPE };
       if (target.v === null) return { v: null, base: BOOL_DTYPE };
       if (typeof target.v === "number" && Number.isNaN(target.v)) return { v: false, base: BOOL_DTYPE };
       for (const item of items) {
+        if (typeof item.v === "number" && Number.isNaN(item.v)) continue;
         if (compareNonNull(target.v, target.base, item.v, item.base, false) === 0) {
           return { v: true, base: BOOL_DTYPE };
         }
@@ -5357,6 +5377,17 @@ function castUnionVal(v: unknown, fromBase: ChDtype, toBase: ChDtype): unknown {
     }
     return out;
   }
+  if (fromBase.kind === "tuple" && toBase.kind === "tuple" && fromBase.elements.length === toBase.elements.length && Array.isArray(v)) {
+    const vals = v as readonly unknown[];
+    return toBase.elements.map((tEl, i) => {
+      const raw = vals[i];
+      if (raw === null || raw === undefined) return null;
+      const fBase = unwrapDtype(fromBase.elements[i]!.dtype);
+      const tBase = unwrapDtype(tEl.dtype);
+      if (dtypeToText(fBase) === dtypeToText(tBase)) return raw;
+      return fromInternal(castUnionVal(toInternal(raw, fBase), fBase, tBase), tBase);
+    });
+  }
   return castFullKeyVal(v, fromBase, toBase);
 }
 
@@ -7113,7 +7144,10 @@ class LocalFrameImpl {
             });
           }
           const col = this.#ns[colName]!;
-          const isInList = Array.isArray(value) && (col.rt.kind !== "array" || (value.length > 0 && value.every(Array.isArray)));
+          const isInList =
+            Array.isArray(value) &&
+            (col.rt.kind !== "array" ||
+              (value.length > 0 && value.every((v) => Array.isArray(v) || (v instanceof Ex && v.node.kind === "lit" && v.rt.kind === "array"))));
           const expr = isInList ? col.isIn(value) : col.eq(resolveDeferred(value, scope));
           const node = this.#ordered(closed(expr.node, "A predicate"));
           validateNode(node, false, true, undefined, true);

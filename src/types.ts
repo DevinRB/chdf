@@ -437,6 +437,37 @@ export function unionColType(a: RType, b: RType): RType | string {
       ? ANY
       : Object.freeze({ kind: "map", nullable: false, text: `Map(${k.text}, ${v.nullable ? `Nullable(${v.text})` : v.text})`, key: k, item: v });
   }
+  if (a.kind === "tuple" && b.kind === "tuple" && a.elements && b.elements) {
+    if (a.elements.length !== b.elements.length) {
+      return `Cannot unite Tuple with ${a.elements.length} element(s) and Tuple with ${b.elements.length} element(s).`;
+    }
+    const elems: RType[] = [];
+    for (let i = 0; i < a.elements.length; i++) {
+      const merged = unionColType(a.elements[i]!, b.elements[i]!);
+      if (typeof merged === "string") return merged;
+      if (merged.kind === "any" || !merged.text) return ANY;
+      elems.push(merged);
+    }
+    const aNames = a.elementNames;
+    const bNames = b.elementNames;
+    const keepNames =
+      aNames !== undefined &&
+      bNames !== undefined &&
+      aNames.length === elems.length &&
+      bNames.length === elems.length &&
+      aNames.every((n, i) => typeof n === "string" && n.length > 0 && n === bNames[i]);
+    const parts = elems.map((el, i) => {
+      const elText = el.nullable ? `Nullable(${el.text})` : el.text;
+      return keepNames ? `${aNames![i]!} ${elText}` : elText;
+    });
+    return Object.freeze({
+      kind: "tuple",
+      nullable: false,
+      text: `Tuple(${parts.join(", ")})`,
+      elements: Object.freeze(elems),
+      ...(keepNames ? { elementNames: Object.freeze([...aNames!]) } : {}),
+    });
+  }
   if (a.kind === "time" && b.kind === "time") {
     const tzA = tzOf(a);
     const tzB = tzOf(b);

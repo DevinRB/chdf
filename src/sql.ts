@@ -2106,11 +2106,13 @@ class Printer {
           if (!c) {
             const fill: Frag = isNonScalarOuter(tCol.rt)
               ? outerDefault(tCol.rt)
-              : ["CAST(NULL AS ", typeText(`Nullable(${nullable(tCol.rt, false).text})`), ")"];
+              : tCol.rt.kind === "any" || !tCol.rt.text
+                ? "NULL"
+                : ["CAST(NULL AS ", typeText(`Nullable(${nullable(tCol.rt, false).text})`), ")"];
             return { name: tCol.name, rt: tCol.rt, sql: span(at, hasFloat(tCol.rt) ? ["materialize(", fill, ")"] : fill), size: 1, named: at };
           }
           const rawVal = this.#value(c, s);
-          if (c.rt.text === tCol.rt.text && c.rt.nullable === tCol.rt.nullable) {
+          if (tCol.rt.kind === "any" || (c.rt.text === tCol.rt.text && c.rt.nullable === tCol.rt.nullable)) {
             if (hasFloat(tCol.rt)) return { ...c, input: undefined, sql: span(at, "materialize(", rawVal, ")") };
             if (c.rt.kind === "bool" && c.uint8Bool) return { ...c, input: undefined, sql: span(at, "toBool(", rawVal, ")"), uint8Bool: undefined };
             return c;
@@ -2340,10 +2342,16 @@ class Printer {
     return out.stage;
   }
 
-  /** Cast a full-join key value `val` of type `from` to lossless merged key type `to` (S9, decision 0093). */
+  /** Cast a full-join key / union / case value `val` of type `from` to lossless merged type `to` (S9, decisions 0093, 0224). */
   #castFullKey(val: Frag, from: RType, to: RType, u8b?: true): Frag {
     const base = from.kind === "bool" && u8b ? ["toBool(", val, ")"] : val;
     const baseTo = nullable(to, false);
+    const needsTupleElemCast = (a: RType, b: RType): boolean => {
+      if (a.kind === "tuple" && b.kind === "tuple" && a.elements && b.elements && a.elements.length === b.elements.length) {
+        return a.elements.some((el, i) => needsTupleElemCast(el, b.elements![i]!));
+      }
+      return b.kind === "decimal" && a.text !== b.text && a.kind === "int" && (a.bits ?? 0) >= 128;
+    };
     let out: Frag;
     if (nullable(from, false).text === baseTo.text) {
       out = to.nullable && !from.nullable ? ["toNullable(", base, ")"] : base;
@@ -2351,6 +2359,19 @@ class Printer {
       // ClickHouse CAST/accurateCast refuses Int128/UInt128 -> Decimal(76, s) (Code 70, #485); toDecimalN works cleanly.
       const dec: Frag = [`toDecimal${magnitude(baseTo) + 1}(`, base, `, ${u8(baseTo.scale ?? 0)})`];
       out = to.nullable && !from.nullable ? ["toNullable(", dec, ")"] : dec;
+    } else if (
+      from.kind === "tuple" &&
+      baseTo.kind === "tuple" &&
+      from.elements &&
+      baseTo.elements &&
+      from.elements.length === baseTo.elements.length &&
+      needsTupleElemCast(from, baseTo)
+    ) {
+      out = let1((x) => {
+        const els = from.elements!.map((el, i) => this.#castFullKey(["tupleElement(", x, `, ${i + 1})`], el, baseTo.elements![i]!));
+        const tup: Frag = ["tuple(", ...joined(els, ", "), ")"];
+        return baseTo.elementNames ? ["CAST(", tup, " AS ", typeText(baseTo.text), ")"] : tup;
+      }, base);
     } else {
       out = ["CAST(", base, " AS ", typeText(to.nullable ? `Nullable(${baseTo.text})` : baseTo.text), ")"];
     }
@@ -3396,7 +3417,11 @@ class Printer {
         const arg = this.expr(node.arg, below(at, "arg"), stage, true);
         const simple = this.#isSimple(node.arg, stage);
         const first = node.values[0];
-        const tupNull = tupleHasNullable(arg.rt);
+        const itemTupNull = node.values.some((v) => {
+          const r = nodeType.get(v);
+          return r !== undefined && tupleHasNullable(r);
+        });
+        const tupNull = tupleHasNullable(arg.rt) || itemTupNull;
         const compositeFloat = arg.rt.kind !== "float" && containsFloat(arg.rt);
         if (first?.kind === "param" && first.many) {
           const list = this.expr(first, below(at, "values", 0), stage, true).sql;
@@ -3429,32 +3454,64 @@ class Printer {
         // Tuple(Nullable(...)) IN depends on transform_null_in instead of 3-valued OR-of-eq (H-13, S27, L9): expand both
         // to parenthesized binary OR trees of `=` so ClickHouse never rewrites them back to IN (#130).
         const eqExpand = compositeFloat || tupNull;
+        const needsEq = (v: Node, vRt: RType): boolean => {
+          if (eqExpand) return true;
+          if (float && v.kind !== "lit") return true;
+          if (float && vRt.kind === "int" && v.kind === "lit" && /^-?0$/.test(String(v.value))) return true;
+          if (decimalCompared("EQ", arg, { sql: "", rt: vRt }) !== undefined) return true;
+          if (arg.rt.kind === "ip" && vRt.kind === "ip" && nullable(arg.rt, false).text !== nullable(vRt, false).text) return true;
+          if (arg.rt.kind === "enum" && vRt.kind === "enum" && nullable(arg.rt, false).text !== nullable(vRt, false).text) return true;
+          if ((arg.rt.text.startsWith("FixedString") || vRt.text.startsWith("FixedString")) && nullable(arg.rt, false).text !== nullable(vRt, false).text) return true;
+          if (arg.rt.kind === "tuple" && vRt.kind === "tuple" && nullable(arg.rt, false).text !== nullable(vRt, false).text) return true;
+          return false;
+        };
+        const pairEq = (a: Typed, b: Typed): Frag => {
+          const beside = decimalCompared("EQ", a, b);
+          if (beside) return beside;
+          if (a.rt.kind === "ip" && b.rt.kind === "ip" && nullable(a.rt, false).text !== nullable(b.rt, false).text) {
+            const lSql: Frag = a.rt.text === "IPv4" ? ["toIPv6(", a.sql, ")"] : a.sql;
+            const rSql: Frag = b.rt.text === "IPv4" ? ["toIPv6(", b.sql, ")"] : b.sql;
+            return ["(", lSql, " = ", rSql, ")"];
+          }
+          if (a.rt.kind === "enum" && b.rt.kind === "enum" && nullable(a.rt, false).text !== nullable(b.rt, false).text) {
+            return ["(toString(", a.sql, ") = toString(", b.sql, "))"];
+          }
+          if ((a.rt.text.startsWith("FixedString") || b.rt.text.startsWith("FixedString")) && nullable(a.rt, false).text !== nullable(b.rt, false).text) {
+            const lSql: Frag = a.rt.text.startsWith("FixedString") || a.rt.kind === "enum" ? ["trimRight(toString(", a.sql, "), char(0))"] : a.sql;
+            const rSql: Frag = b.rt.text.startsWith("FixedString") || b.rt.kind === "enum" ? ["trimRight(toString(", b.sql, "), char(0))"] : b.sql;
+            return ["(", lSql, " = ", rSql, ")"];
+          }
+          return ["(", a.sql, " = ", b.sql, ")"];
+        };
         // A zero is both zeros, where the server's `IN` tells them apart: beside a float a written zero is followed by the other one.
         const zeros = new Set(node.values.flatMap((v) => (v.kind === "lit" && /^-?0$/.test(String(v.value)) ? [String(v.value)] : [])));
-        const values = eqExpand
-          ? []
-          : node.values.flatMap((v, i): (readonly [Node, At])[] => {
-              const where = below(at, "values", i);
-              if (float && v.kind !== "lit") return [];
-              const twin = float && v.kind === "lit" && /^-?0$/.test(String(v.value)) ? (v.value === "0" ? "-0" : "0") : undefined;
-              if (!twin || zeros.has(twin)) return [[v, where]];
-              zeros.add(twin);
-              return [[v, where], [{ kind: "lit", type: arg.rt.text, value: twin }, where]];
-            });
-        const extra = eqExpand ? node.values.length : float ? node.values.filter((v) => v.kind !== "lit").length : 0;
-        const reuse = !simple && (arg.rt.nullable || (values.length > 0 && extra > 0) || extra > 1);
-        const litSqls = values.map(([v, where]) => this.expr(v, where, stage, true, enumIn).sql);
-        const extraSqls = eqExpand
-          ? node.values.map((v, i) => this.expr(v, below(at, "values", i), stage, true, enumIn).sql)
-          : float
-            ? node.values.flatMap((v, i) => (v.kind !== "lit" ? [this.expr(v, below(at, "values", i), stage, true).sql] : []))
-            : [];
+        const inItems: (readonly [Node, At])[] = [];
+        const extraItems: (readonly [Node, At])[] = [];
+        for (let i = 0; i < node.values.length; i++) {
+          const v = node.values[i]!;
+          const where = below(at, "values", i);
+          const vRt = nodeType.get(v) ?? arg.rt;
+          if (needsEq(v, vRt)) {
+            extraItems.push([v, where]);
+            continue;
+          }
+          const twin = float && v.kind === "lit" && /^-?0$/.test(String(v.value)) ? (v.value === "0" ? "-0" : "0") : undefined;
+          if (!twin || zeros.has(twin)) {
+            inItems.push([v, where]);
+          } else {
+            zeros.add(twin);
+            inItems.push([v, where], [{ kind: "lit", type: arg.rt.text, value: twin }, where]);
+          }
+        }
+        const reuse = !simple && (arg.rt.nullable || (inItems.length > 0 && extraItems.length > 0) || extraItems.length > 1);
+        const litSqls = inItems.map(([v, where]) => this.expr(v, where, stage, true, enumIn).sql);
+        const extraTyped = extraItems.map(([v, where]) => this.expr(v, where, stage, true, enumIn));
         const buildIn = (argX: Frag): Frag => {
           const terms: Frag[] = litSqls.length ? [["(", argX, " IN (", ...joined(litSqls, ", "), "))"]] : [];
-          // Beside a float, an entry that is not a literal, which only a plan that arrived as data holds (a parameter, bound
-          // or left for later, or any expression), may be either zero: it is an equality with the argument, joined to the rest
-          // by `or`, each `or` of two operands in parentheses. A flat chain of three the server rewrites to `IN` (#130).
-          for (const rhs of extraSqls) terms.push(["(", argX, " = ", rhs, ")"]);
+          // Beside a float, an entry that is not a literal, or any cross-type S27 pair, lowers to a binary OR chain of
+          // exact equality so ClickHouse never rewrites 3+ OR terms back to IN (#130).
+          const left: Typed = { sql: argX, rt: arg.rt, ...(arg.uint8Bool ? { uint8Bool: true as const } : {}) };
+          for (const rhs of extraTyped) terms.push(pairEq(left, rhs));
           const combined = terms.reduce((all, term) => ["(", all, " OR ", term, ")"]);
           return arg.rt.nullable ? ["(", combined, " OR (isNull(", argX, ") AND NULL))"] : combined;
         };
@@ -3589,12 +3646,12 @@ class Printer {
         return { sql: ["(", ...node.parts.map((part, i) => (typeof part === "string" ? part : ["(", this.expr(part, below(at, "parts", i), stage).sql, ")"])), ")"], rt: UNKNOWN };
       case "subquery": {
         const subAt = below(at, "plan");
-        return this.#withSubStage(node.plan, subAt, (initial) => {
+        return this.#withSubStage(node.plan, subAt, (initial, rootAt) => {
           let subStage = initial;
           const col = subStage.cols[0]!;
           let outUint8Bool = col.uint8Bool;
           if (!col.measure && SCALAR.test(col.rt.kind) && col.rt.text) {
-            if (subStage.sealed) subStage = this.#close(subStage, subAt);
+            if (subStage.sealed) subStage = this.#close(subStage, rootAt);
             const wrapped = subStage.cols[0]!;
             subStage.cols = [{
               ...wrapped,
@@ -3613,42 +3670,99 @@ class Printer {
       case "inSubquery": {
         const lhs = this.expr(node.arg, below(at, "arg"), stage);
         const subAt = below(at, "plan");
-        const { subSql, floatPair } = this.#withSubStage(node.plan, subAt, (initial) => {
+        const setId = lhs.rt.nullable ? this.#stages++ : 0;
+        const ivCol = `${RESERVED}iv`;
+        const { subSql, floatPair, colRt } = this.#withSubStage(node.plan, subAt, (initial, rootAt) => {
           let subStage = initial;
           const col = subStage.cols[0]!;
           const hasFloat = lhs.rt.kind === "float" || col.rt.kind === "float";
-          if (col.rt.nullable || (hasFloat && col.rt.kind === "float")) {
+          const needToStr =
+            (lhs.rt.kind === "enum" && col.rt.kind !== "enum") ||
+            (lhs.rt.kind !== "enum" && col.rt.kind === "enum") ||
+            (lhs.rt.kind === "enum" && col.rt.kind === "enum" && nullable(lhs.rt, false).text !== nullable(col.rt, false).text);
+          const needTrimFixed =
+            (lhs.rt.text.startsWith("FixedString") || col.rt.text.startsWith("FixedString")) &&
+            nullable(lhs.rt, false).text !== nullable(col.rt, false).text;
+          const needIp6 = lhs.rt.kind === "ip" && col.rt.kind === "ip" && nullable(lhs.rt, false).text !== nullable(col.rt, false).text;
+          const needSubTransform =
+            (col.rt.nullable && !lhs.rt.nullable) ||
+            (hasFloat && col.rt.kind === "float") ||
+            (needToStr && col.rt.kind === "enum") ||
+            (needTrimFixed && col.rt.text.startsWith("FixedString")) ||
+            (needIp6 && col.rt.text === "IPv4");
+          if (needSubTransform) {
             if (subStage.sealed || subStage.group || subStage.limit || subStage.limitBy || subStage.distinct || subStage.having.length || subStage.windowed) {
-              subStage = this.#close(subStage, subAt);
+              subStage = this.#close(subStage, rootAt);
             }
             const inner = subStage.cols[0]!;
             const val = this.#value(inner, subStage);
-            if (inner.rt.nullable) {
-              subStage.where.push({ at: subAt, sql: ["isNotNull(", val, ")"] });
+            if (inner.rt.nullable && !lhs.rt.nullable) {
+              subStage.where.push({ at: subStage.where.at(-1)?.at ?? at, sql: ["isNotNull(", val, ")"] });
             }
-            if (hasFloat && inner.rt.kind === "float") {
-              subStage.cols = [{
-                ...inner,
-                sql: identity(val, inner.rt),
-                size: inner.size + 1,
-              }];
+            let nextSql: Frag | undefined;
+            if (hasFloat && inner.rt.kind === "float") nextSql = identity(val, inner.rt);
+            else if (needTrimFixed && inner.rt.text.startsWith("FixedString")) nextSql = ["trimRight(toString(", val, "), char(0))"];
+            else if (needToStr && inner.rt.kind === "enum") nextSql = needTrimFixed ? ["trimRight(toString(", val, "), char(0))"] : ["toString(", val, ")"];
+            else if (needIp6 && inner.rt.text === "IPv4") nextSql = ["toIPv6(", val, ")"];
+            if (nextSql !== undefined) {
+              subStage.cols = [{ ...inner, sql: nextSql, size: inner.size + 1 }];
             }
           }
+          const printed = lhs.rt.nullable
+            ? new Isolated([
+                "(",
+                span(rootAt, [
+                  `SELECT groupUniqArray(${ivCol}) FROM (`,
+                  this.#print(subStage, true, () => ivCol),
+                  `) AS ${RESERVED}is${setId}`,
+                ]),
+                ")",
+              ])
+            : new Isolated(["(", this.#print(subStage, true), ")"]);
           return {
-            subSql: new Isolated(["(", this.#print(subStage, true), ")"]) as Frag,
+            subSql: printed as Frag,
             floatPair: hasFloat,
+            colRt: col.rt,
           };
         });
+        const needToStr =
+          (lhs.rt.kind === "enum" && colRt.kind !== "enum") ||
+          (lhs.rt.kind !== "enum" && colRt.kind === "enum") ||
+          (lhs.rt.kind === "enum" && colRt.kind === "enum" && nullable(lhs.rt, false).text !== nullable(colRt, false).text);
+        const needTrimFixed =
+          (lhs.rt.text.startsWith("FixedString") || colRt.text.startsWith("FixedString")) &&
+          nullable(lhs.rt, false).text !== nullable(colRt, false).text;
+        const needIp6 = lhs.rt.kind === "ip" && colRt.kind === "ip" && nullable(lhs.rt, false).text !== nullable(colRt, false).text;
+        const adaptLhs = (x: Frag): Frag => {
+          if (floatPair && lhs.rt.kind === "float") return identity(x, lhs.rt);
+          if (needTrimFixed && lhs.rt.text.startsWith("FixedString")) return ["trimRight(toString(", x, "), char(0))"];
+          if (needToStr && lhs.rt.kind === "enum") return needTrimFixed ? ["trimRight(toString(", x, "), char(0))"] : ["toString(", x, ")"];
+          if (needIp6 && lhs.rt.text === "IPv4") return ["toIPv6(", x, ")"];
+          return x;
+        };
+        if (lhs.rt.nullable) {
+          // Align NULL semantics with isIn([]) (S27, decision 0224): when the subquery produces zero non-NULL values,
+          // `NULL.isIn(emptyFrame)` returns `false` (not `NULL`), evaluating both `lhs` and `subSql` once via 2-arg arrayMap (L9, L13).
+          const xVar = `${RESERVED}x${setId}`;
+          const sVar = `${RESERVED}s${setId}`;
+          const argX = adaptLhs(xVar);
+          let body: Frag = ["(((", argX, " IN ", sVar, ") OR (isNull(", xVar, ") AND NULL)) AND materialize(notEmpty(", sVar, ")))"];
+          if (lhs.rt.kind === "float") body = ["if(isNaN(", xVar, "), 0, ", body, ")"];
+          return {
+            sql: [`arrayMap((${xVar}, ${sVar}) -> `, body, ", [", lhs.sql, "], [", subSql, "])[1]"],
+            rt: nullable(BOOL, true),
+            uint8Bool: true,
+          };
+        }
         const buildIn = (x: Frag): Frag => {
-          const argX: Frag = floatPair && lhs.rt.kind === "float" ? identity(x, lhs.rt) : x;
+          const argX = adaptLhs(x);
           let expr: Frag = ["(", argX, " IN ", subSql, ")"];
           if (lhs.rt.kind === "float") expr = ["if(isNaN(", x, "), 0, ", expr, ")"];
-          if (lhs.rt.nullable) expr = ["if(isNull(", x, "), NULL, ", expr, ")"];
           return expr;
         };
         return {
           sql: let1(buildIn, lhs.sql),
-          rt: nullable(BOOL, lhs.rt.nullable),
+          rt: BOOL,
           uint8Bool: true,
         };
       }
@@ -3657,7 +3771,7 @@ class Printer {
     }
   }
 
-  #withSubStage<T>(plan: PlanNode, subAt: At, fn: (subStage: Stage) => T): T {
+  #withSubStage<T>(plan: PlanNode, subAt: At, fn: (subStage: Stage, rootAt: At) => T): T {
     const prevOrigin = this.#origin;
     const prevLive = this.#live;
     const prevJoint = this.#joint;
@@ -3671,8 +3785,9 @@ class Printer {
     this.#aggPlanAt = undefined;
     this.#vars.clear();
     try {
-      const subStage = this.#stage(plan, { place: subAt.place, verb: lengthOf(plan) - 1 });
-      return fn(subStage);
+      const rootAt: At = { place: subAt.place, verb: lengthOf(plan) - 1 };
+      const subStage = this.#stage(plan, rootAt);
+      return fn(subStage, rootAt);
     } finally {
       this.#origin = prevOrigin;
       this.#live = prevLive;

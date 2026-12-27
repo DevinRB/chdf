@@ -87,6 +87,15 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
         at = owner["inputs"];
         continue;
       }
+      if (!inPlan && key === "plan" && at !== null && typeof at === "object" && ((at as Obj)["kind"] === "subquery" || (at as Obj)["kind"] === "inSubquery")) {
+        at = (at as Obj)["plan"];
+        chain = at;
+        chainKey = JSON.stringify(path.slice(0, i + 2));
+        sources = 0;
+        inPlan = true;
+        owner = at as Obj;
+        continue;
+      }
       if (inPlan && (key === "source" || (key === "left" && joining))) sources++;
       else if (inPlan && key === "right" && joining) {
         chain = owner["right"];

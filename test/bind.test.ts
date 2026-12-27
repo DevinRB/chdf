@@ -1336,3 +1336,75 @@ test("S3, S27, L11 [fixture]: (#658) bound composite NaN parameters and loaded I
     );
   }
 });
+
+test("L11, L12, S25, S27 [fixture]: (#672, decision 0224) schemaless withTotals advisor/roles, expect-unwrapped final/sample proofs & checks, Tuple when() param inference, and itemTupNull notNull soundness", () => {
+  // 1. Schemaless tableRef().groupBy().agg().withTotals() suppresses false A-CTE-RESCAN and drops additive roles
+  const raw = tableRef("m", "raw_bind_672");
+  const rawWt = raw.groupBy("k").agg({ n: count(), total: raw.col("v").sum() }).withTotals();
+  assert.equal(rawWt.advise().some((a) => a.code === "A-CTE-RESCAN"), false);
+
+  const rawRoled = tableRef("m", "raw_bind_672", {
+    roles: { measures: [["v", { kind: "additive" }]] },
+  });
+  const rawRoledWt = rawRoled.groupBy("k").agg({ total: rawRoled.col("v").sum() }).withTotals();
+  assert.equal(rawRoledWt.roles().roles.measures?.some(([col]) => col === "total") ?? false, false);
+  assert.equal(rawRoledWt.advise().some((a) => a.code === "A-CTE-RESCAN"), false);
+
+  // 2. expect().final() and expect().sample() keep proofs, pending checks, and role semantics intact
+  const snap = snapshotOf([
+    {
+      ...table("m", "rmt_672", [
+        ["id", "Int32"],
+        ["sym", "String"],
+        ["ts", "DateTime64(3, 'UTC')"],
+        ["val", "Int32"],
+      ]),
+      engine: "ReplacingMergeTree",
+      sortingKey: ["id"],
+    },
+  ]);
+  const db = catalog(snap, {
+    roles: [
+      { database: "m", table: "rmt_672", roles: { entityKeys: ["id"], eventTime: "ts", appendOnly: true } },
+    ],
+  }) as unknown as { table(d: string, t: string): Row };
+  const rmt = db.table("m", "rmt_672");
+  const fExpect = rmt.expect(law.unique("id"), { assume: true }).final();
+  assert.equal(fExpect.roles().roles.appendOnly, undefined);
+  assert.deepEqual(fExpect.roles().roles.entityKeys, ["id"]);
+  assert.ok(fExpect.ledger().laws.some((l: { verdict: string; law: { kind: string } }) => l.verdict === "assumed" && l.law.kind === "unique"));
+  assert.doesNotThrow(() => fExpect.sortBy("id").select((r: Row) => ({ p: r.val.lag(1, { orderBy: "id" }) })).sql());
+  const fProved = rmt.expect(law.notNull("id")).final();
+  assert.ok(fProved.ledger().laws.some((l: { verdict: string; law: { kind: string } }) => l.verdict === "proved" && l.law.kind === "notNull"));
+
+  const sExpect = rmt.expect(law.unique("id"), { check: true }).sample(0.5);
+  assert.ok(sExpect.sql().checks.some((c: { law: { kind: string } }) => c.law.kind === "unique"));
+  assert.ok(sExpect.advise().some((a: { code: string }) => a.code === "A-SAMPLE-NO-KEY"));
+
+  // 3. isIn([lit(...)]) with Tuple(Nullable) item keeps result Nullable(Bool) and refuses false law.notNull proof
+  const tbl = tableRef("m", "tup_bind_672", {
+    id: t.Int32,
+    tup: t.Tuple(t.Int32, t.String),
+    ntup: t.Tuple({ a: t.Int32, b: t.String }),
+  });
+  const srcs = new Map([[sourceKey("m", "tup_bind_672"), (tbl as unknown as { cols: readonly Col[] }).cols]]);
+  const itemNullIn = tbl.select((r) => ({
+    m: r.tup.isIn([lit([1, null], t.Tuple(t.Int32, t.Nullable(t.String)))]),
+  }));
+  assert.throws(
+    () => itemNullIn.expect(law.notNull("m")).sql(),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-LAW",
+  );
+  assert.throws(
+    () => compile(loadPlan(itemNullIn.expect(law.notNull("m")).toIR(), SAFE).root, srcs, new Map()),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-LAW",
+  );
+
+  // 4. when() widening named + unnamed Tuple compiles identically from loaded IR
+  const wTup = tbl.select((r) => ({
+    out: when(r.id.eq(1), r.ntup, lit([9n, null], t.Tuple(t.Int64, t.Nullable(t.String)))),
+  }));
+  const loadedW = compile(loadPlan(wTup.toIR(), SAFE).root, srcs, new Map());
+  assert.equal(loadedW.sql, wTup.sql().sql);
+});
+

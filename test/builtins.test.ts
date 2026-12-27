@@ -101,7 +101,7 @@ const CASES: Record<Builtin, BuiltinCase> = {
   jsonPath: { build: (r) => r.j.jsonPath("k", t.Int64), refSupported: false },
   jsonHas: { build: (r) => r.j.jsonHas("k"), refSupported: true },
   jsonKeys: { build: (r) => r.j.jsonKeys(), refSupported: true },
-  tupleAt: { build: (r) => r.tup.tupleAt(1), refSupported: false },
+  tupleAt: { build: (r) => r.tup.tupleAt(1), refSupported: true },
   tupleField: { build: (r) => r.tup.tupleField("a"), refSupported: true },
   keys: { build: (r) => r.mp.keys(), refSupported: true },
   plus: { build: (r) => r.ts.plus("1h"), keyCol: "ts", expectedKeyEffect: "monotonic", refSupported: true },
@@ -353,7 +353,7 @@ test("L5, S19 [fixture]: every built-in matches its registry local support in to
   assert.equal(unsupportedCount, 0);
 });
 
-test("L3, S3 [fixture]: reference interpreter handles all 99 modeled built-ins and cleanly refuses jsonPath/tupleAt", () => {
+test("L3, S3 [fixture]: reference interpreter handles all 100 modeled built-ins and cleanly refuses jsonPath", () => {
   const registry = buildBuiltinRegistry();
   const modeledCols = [
     { name: "s", type: "String" },
@@ -419,8 +419,8 @@ test("L3, S3 [fixture]: reference interpreter handles all 99 modeled built-ins a
       assert.throws(() => interpret(plan, tables), /does not (?:know|model)/, `${name} expected reference interpreter refusal`);
     }
   }
-  assert.equal(refSupported, 99);
-  assert.equal(refUnsupported, 2);
+  assert.equal(refSupported, 100);
+  assert.equal(refUnsupported, 1);
 });
 
 test("S19, S25, L3 [fixture]: str.replaceRegex matches ClickHouse across backreferences, escapes, empty patterns, UTF-8, FixedString, and refusals in toLocal() and reference", () => {

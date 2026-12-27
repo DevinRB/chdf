@@ -1253,20 +1253,25 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
   );
 }
 
-/** True when `node` is the internal `union()` emitted by `withTotals()` or `summarize({ totals: true })` (decision 0188). */
+/** True when `node` is the internal `union()` / `unionByName()` emitted by `withTotals()` or `summarize({ totals: true })` (decisions 0188, 0224). */
 function isWithTotalsUnion(node: Extract<PlanNode, { kind: "union" }>): boolean {
-  if (node.byName || node.inputs.length !== 2) return false;
+  if (node.inputs.length !== 2) return false;
   const [left, right] = node.inputs;
   if (!left || !right || left.kind !== "project" || left.mode !== "select" || right.kind !== "project" || right.mode !== "select") {
     return false;
   }
-  if (left.exprs.length !== right.exprs.length || left.exprs.length < 2) return false;
+  const dynamicTotals = node.byName === true && node.allowMissing !== false;
+  if (dynamicTotals) {
+    if (left.exprs.length <= right.exprs.length || right.exprs.length < 2) return false;
+  } else {
+    if (node.byName || left.exprs.length !== right.exprs.length || left.exprs.length < 2) return false;
+  }
   const lastL = left.exprs.at(-1)!;
   const lastR = right.exprs.at(-1)!;
   if (!/^__chdf_is_total_*$/.test(lastL[0]) || lastR[0] !== lastL[0]) return false;
   if (lastL[1].kind !== "lit" || lastL[1].type !== "UInt8" || lastL[1].value !== "0") return false;
   if (lastR[1].kind !== "lit" || lastR[1].type !== "UInt8" || lastR[1].value !== "1") return false;
-  return right.exprs.some(([, e]) => e.kind === "lit" && e.value === null);
+  return dynamicTotals || right.exprs.some(([, e]) => e.kind === "lit" && e.value === null);
 }
 
 /** The roles of a union: each where every input has it, and the same (§8.1). */

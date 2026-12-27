@@ -240,7 +240,7 @@
       "name": "withTotals",
       "schema": "scalar keys become nullable",
       "order": "detail rows, then grand total",
-      "notes": "Ratio-safe grand-total row via pure `union()` re-evaluating reductions ungrouped over pre-agg input (on `Grouped` or directly after a grouped frame, decision 0188).",
+      "notes": "Ratio-safe grand-total row via pure `union()` (or `unionByName({ allowMissing: true })` when group keys have dynamic/schemaless types, decision 0224) re-evaluating reductions ungrouped over pre-agg input (on `Grouped` or directly after a grouped frame, decision 0188).",
       "clocks": "Group-key clocks are dropped (null-filled in the grand-total row); clocks agreed by both detail and grand-total branches (such as `max(eventTime)`/`max(knownAt)`/`max(recordedAt)`) are kept, matching `union`.",
       "measures": "Kept where detail and grand-total branches agree, matching `union`.",
       "staging": null
@@ -312,7 +312,7 @@
       "name": "unionByName",
       "schema": "merged & widened",
       "order": "none",
-      "notes": "Schema-widening `UNION ALL` aligning columns by name in first-seen order (`allowMissing` defaults to `true`, decision 0178).",
+      "notes": "Schema-widening `UNION ALL` aligning columns by name in first-seen order, recursing into `Tuple` elements and reconciling named/unnamed tuples (`allowMissing` defaults to `true`, decisions 0178, 0224).",
       "clocks": "Kept where all inputs agree, except `tieBreakSeq`, `uniqueOrder`, and `uniqueKeys`. `knownAt` and `recordedAt` are marked `collapsed` if any input's is.",
       "measures": "Kept where all inputs agree.",
       "staging": null
@@ -357,7 +357,7 @@
       "name": "final",
       "schema": "same",
       "order": "none",
-      "notes": "Applies ClickHouse `FINAL` to a direct table scan (ReplacingMergeTree deduplication; `E-TYPE` after other verbs, decision 0136).",
+      "notes": "Applies ClickHouse `FINAL` to a direct table scan, unwrapping `withRoles()` and `expect()` in any order (ReplacingMergeTree deduplication; `E-TYPE` after other verbs, decisions 0136, 0224).",
       "clocks": "Kept, except `appendOnly` and `lateness`. `knownAt` and `recordedAt` are marked `collapsed` unless preceded by an upper-bound filter on that clock.",
       "measures": "Kept.",
       "staging": null
@@ -366,7 +366,7 @@
       "name": "sample",
       "schema": "same",
       "order": "none",
-      "notes": "Applies ClickHouse `SAMPLE <k> [OFFSET <m>]` to a direct table scan (emits `A-SAMPLE-NO-KEY` if snapshot lacks `samplingKey`; `E-TYPE` on views or after other verbs, decision 0193).",
+      "notes": "Applies ClickHouse `SAMPLE <k> [OFFSET <m>]` to a direct table scan, unwrapping `withRoles()` and `expect()` in any order (emits `A-SAMPLE-NO-KEY` if snapshot lacks `samplingKey`; `E-TYPE` on views or after other verbs, decisions 0193, 0224).",
       "clocks": "Kept.",
       "measures": "Kept.",
       "staging": null

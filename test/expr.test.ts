@@ -3359,4 +3359,96 @@ test("L8, L9, S1, S17, S21 [fixture]: ClickHouse and toLocal() execute roll(0, d
   }
 });
 
+test("L10, L11, S27 [fixture]: (#672, decision 0224) formula diff/pctChange { window }, in(lit(...)), and unknown-function hints for safeDiv and bare string helpers", () => {
+  const tbl = tableRef("m", "f672", {
+    id: t.Int32,
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    px: t.Float64,
+    qty: t.Float64,
+  });
+
+  // 1. Formula diff()/pctChange() with { window: w } matches fluent builder IR
+  const wSup = window({ by: "sym", orderBy: ["ts", "id"], support: "perLeaf" });
+  const formulaWin = tbl.select({
+    d1: typedExpr`diff(px, ${{ window: wSup }})`,
+    d2: typedExpr`diff(px, 2, ${{ window: wSup }})`,
+    p1: typedExpr`pctChange(px, ${{ window: wSup }})`,
+    p2: typedExpr`pctChange(px, 2, ${{ window: wSup }})`,
+  });
+  const fluentWin = tbl.select((r) => ({
+    d1: r.px.diff(1, { window: wSup }),
+    d2: r.px.diff(2, { window: wSup }),
+    p1: r.px.pctChange(1, { window: wSup }),
+    p2: r.px.pctChange(2, { window: wSup }),
+  }));
+  assert.equal(planHash(formulaWin.toIR()), planHash(fluentWin.toIR()));
+
+  // 2. Formula `col in (${lit(...)}, ...)` matches fluent `.isIn([lit(...), ...])`
+  const formulaIn = tbl.select({
+    id_in: typedExpr`id in (${lit(1, t.Int32)}, ${lit(2n, t.Int64)}, 3)`,
+    ts_in: typedExpr`ts in (${ago("1h")}, ${now()})`,
+  });
+  const fluentIn = tbl.select((r) => ({
+    id_in: r.id.isIn([lit(1, t.Int32), lit(2n, t.Int64), 3]),
+    ts_in: r.ts.isIn([ago("1h"), now()]),
+  }));
+  assert.equal(planHash(formulaIn.toIR()), planHash(fluentIn.toIR()));
+  assert.throws(
+    () => tbl.select({ bad: typedExpr`id in (${lit(null, t.Int32)})` }),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE",
+  );
+  assert.throws(
+    () => tbl.select({ bad: typedExpr`px in (${lit(NaN, t.Float64)})` }),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE" && /isNaN\(\)/.test(err.suggestion),
+  );
+
+  // 8. Formula unknown-function hints for safeDiv and bare string helpers (item #8)
+  const hintCases: readonly [string, () => unknown, RegExp][] = [
+    ["safeDiv", () => tbl.select({ x: typedExpr`safeDiv(px, qty)` }), /divOrNull\(a, b\).*divOrZero\(a, b\)/],
+    ["safe_div", () => tbl.select({ x: typedExpr`safe_div(px, qty)` }), /divOrNull\(a, b\).*divOrZero\(a, b\)/],
+    ["upper", () => tbl.select({ x: typedExpr`upper(sym)` }), /str\.upper\b/],
+    ["lower", () => tbl.select({ x: typedExpr`lower(sym)` }), /str\.lower\b/],
+    ["trim", () => tbl.select({ x: typedExpr`trim(sym)` }), /str\.trim\b/],
+    ["ltrim", () => tbl.select({ x: typedExpr`ltrim(sym)` }), /str\.trimLeft\b/],
+    ["rtrim", () => tbl.select({ x: typedExpr`rtrim(sym)` }), /str\.trimRight\b/],
+    ["len", () => tbl.select({ x: typedExpr`len(sym)` }), /str\.len\b/],
+    ["length", () => tbl.select({ x: typedExpr`length(sym)` }), /str\.len\b/],
+    ["contains", () => tbl.select({ x: typedExpr`contains(sym, 'A')` }), /str\.contains\b/],
+    ["startsWith", () => tbl.select({ x: typedExpr`startsWith(sym, 'A')` }), /str\.startsWith\b/],
+    ["starts_with", () => tbl.select({ x: typedExpr`starts_with(sym, 'A')` }), /str\.startsWith\b/],
+    ["endsWith", () => tbl.select({ x: typedExpr`endsWith(sym, 'A')` }), /str\.endsWith\b/],
+    ["ends_with", () => tbl.select({ x: typedExpr`ends_with(sym, 'A')` }), /str\.endsWith\b/],
+    ["replace", () => tbl.select({ x: typedExpr`replace(sym, 'A', 'B')` }), /str\.replace\b/],
+    ["substring", () => tbl.select({ x: typedExpr`substring(sym, 1, 2)` }), /str\.slice\b/],
+    ["substr", () => tbl.select({ x: typedExpr`substr(sym, 1, 2)` }), /str\.slice\b/],
+    ["split", () => tbl.select({ x: typedExpr`split(sym, ',')` }), /str\.split\b/],
+    ["lpad", () => tbl.select({ x: typedExpr`lpad(sym, 4, '0')` }), /str\.padLeft\b/],
+    ["rpad", () => tbl.select({ x: typedExpr`rpad(sym, 4, '0')` }), /str\.padRight\b/],
+    ["padLeft", () => tbl.select({ x: typedExpr`padLeft(sym, 4, '0')` }), /str\.padLeft\b/],
+    ["padRight", () => tbl.select({ x: typedExpr`padRight(sym, 4, '0')` }), /str\.padRight\b/],
+    ["ilike", () => tbl.select({ x: typedExpr`ilike(sym, '%a%')` }), /str\.ilike\b/],
+    ["extract", () => tbl.select({ x: typedExpr`extract(sym, '[A-Z]+')` }), /str\.extract\b/],
+    ["position", () => tbl.select({ x: typedExpr`position(sym, 'A')` }), /str\.position\b/],
+  ];
+  for (const [label, fnCall, pattern] of hintCases) {
+    assert.throws(
+      fnCall,
+      (err: unknown) =>
+        err instanceof ChdfError &&
+        err.code === "E-NAME" &&
+        pattern.test(`${err.message} ${err.suggestion}`),
+      `Expected hint matching ${pattern} for ${label}()`,
+    );
+  }
+  // Unrelated unknown function does not emit a misleading str.* or divOrNull hint
+  assert.throws(
+    () => tbl.select({ x: typedExpr`totallyUnknownFn(px)` }),
+    (err: unknown) =>
+      err instanceof ChdfError &&
+      err.code === "E-NAME" &&
+      !/str\.|divOrNull/.test(`${err.message} ${err.suggestion}`),
+  );
+});
+
 

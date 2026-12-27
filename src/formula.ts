@@ -117,6 +117,53 @@ const START = /[\p{L}_]/u;
 const PART = /[\p{L}0-9_]/u;
 const NUMBER = /^[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/;
 const FN = /^fn\.[\p{L}_][\p{L}0-9_]*$/u;
+/** Explicit formula hints for common aliases/names whose Levenshtein distance misses built-ins or helpers (decision 0224). */
+const FORMULA_FN_HINTS: Readonly<Record<string, string>> = Object.freeze({
+  safediv: "Use divOrNull(a, b) or divOrZero(a, b) for safe division.",
+  safe_div: "Use divOrNull(a, b) or divOrZero(a, b) for safe division.",
+  substring: "Did you mean str.slice?",
+  substr: "Did you mean str.slice?",
+  length: "Did you mean str.len (or arr.len)?",
+  strlen: "Did you mean str.len?",
+  charlength: "Did you mean str.len?",
+  char_length: "Did you mean str.len?",
+  ltrim: "Did you mean str.trimLeft?",
+  rtrim: "Did you mean str.trimRight?",
+  trim_left: "Did you mean str.trimLeft?",
+  trim_right: "Did you mean str.trimRight?",
+  lpad: "Did you mean str.padLeft?",
+  rpad: "Did you mean str.padRight?",
+  pad_left: "Did you mean str.padLeft?",
+  pad_right: "Did you mean str.padRight?",
+  starts_with: "Did you mean str.startsWith?",
+  ends_with: "Did you mean str.endsWith?",
+  replace_one: "Did you mean str.replaceOne?",
+  replace_regex: "Did you mean str.replaceRegex?",
+  regexpreplace: "Did you mean str.replaceRegex?",
+  extract_all: "Did you mean str.extractAll?",
+});
+
+function unknownFnHint(name: string): string | undefined {
+  if (!name.includes(".")) {
+    const low = name.toLowerCase();
+    const explicit = FORMULA_FN_HINTS[low];
+    if (explicit) return explicit;
+    const nsMatches: string[] = [];
+    for (const key of Object.keys(BUILTINS)) {
+      const dot = key.indexOf(".");
+      if (dot > 0 && key.slice(dot + 1).toLowerCase() === low) nsMatches.push(key);
+    }
+    for (const key of FORMULA_HELPERS) {
+      const dot = key.indexOf(".");
+      if (dot > 0 && key.slice(dot + 1).toLowerCase() === low && !nsMatches.includes(key)) nsMatches.push(key);
+    }
+    if (nsMatches.length === 1) return `Did you mean ${nsMatches[0]}?`;
+    if (nsMatches.length > 1) return `Did you mean ${nsMatches[0]} (or ${nsMatches.slice(1).join(", ")})?`;
+  }
+  const near = nearest(name, [...Object.keys(BUILTINS), ...REDUCTIONS, ...EXTRA_FNS]);
+  return near ? `Did you mean ${near}?` : undefined;
+}
+
 /** A formula as text, each interpolation shown where it stands. */
 const shown = (strings: readonly string[]): string => strings.join("${…}");
 
@@ -412,9 +459,9 @@ export function parseFormula(strings: readonly string[]): Formula {
       return { kind: "name", text: token.text, at };
     }
     if (!Object.hasOwn(BUILTINS, token.text) && !REDUCTION_SET.has(token.text) && !EXTRA_FNS.has(token.text) && !FN.test(token.text)) {
-      const near = nearest(token.text, [...Object.keys(BUILTINS), ...REDUCTIONS, ...EXTRA_FNS]);
+      const hint = unknownFnHint(token.text);
       fail("E-NAME", `Formula ${JSON.stringify(shown(strings))} calls unknown function ${token.text} at character ${at + 1} (spec §5.4).`, {
-        suggestion: `${near ? `Did you mean ${near}? ` : ""}Call expression methods on the result (expr\`x\`.${token.text}()), or prefix server functions with fn.${token.text}.`,
+        suggestion: `${hint ? `${hint} ` : ""}Call expression methods on the result (expr\`x\`.${token.text}()), or prefix server functions with fn.${token.text}.`,
       });
     }
     k++;

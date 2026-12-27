@@ -2082,3 +2082,94 @@ test("S10, L11 [fixture]: (decision 0225, #673) latestBy() defaults omitted null
   assert.equal(planHash(loaded), planHash(ascDefault.toIR()));
 });
 
+test("L8, L9, L13, L15, S26, S27 [fixture]: (#672, decision 0224) cross-type isIn([lit(...)]), nullable inSubquery notEmpty guard, insertInto({ params }), schemaless withTotals, expect-unwrapped final/sample, and Tuple CAST/Int128-Decimal lowering", () => {
+  const tbl = tableRef("m", "sql_672", {
+    id: t.Int32,
+    ni: t.Nullable(t.Int32),
+    nf: t.Nullable(t.Float64),
+    dec: t.Decimal(10, 2),
+    fs: t.FixedString(4),
+    ip4: t.IPv4,
+    e: t.Enum8("a", "b"),
+    ntup: t.Tuple({ a: t.Int32, b: t.String }),
+    tup_i128: t.Tuple(t.Int128, t.String),
+    sym: t.String,
+  });
+
+  // 1. Cross-type S27 LitExpr items in isIn() lower safely via pairEq OR chains (no raw CH Type/Enum/FixedString errors)
+  const crossIn = tbl.select((r) => ({
+    same_int: r.id.isIn([lit(1, t.Int32), lit(2, t.Int32)]),
+    dec_mixed: r.dec.isIn([lit(2, t.Int32), lit("1.50", t.Decimal(10, 2))]),
+    fs_str: r.fs.isIn([lit("ab", t.String), lit("cdef", t.FixedString(4))]),
+    ip_mixed: r.ip4.isIn([lit("::ffff:1.2.3.4", t.IPv6), lit("5.6.7.8", t.IPv4)]),
+    enum_diff: r.e.isIn([lit("a", t.Enum8("z", "a"))]),
+  }));
+  const crossSql = crossIn.sql();
+  assert.match(crossSql.sql, /`id` IN \(\{_chdf_p\d+:Int32\}, \{_chdf_p\d+:Int32\}\)/);
+  assert.match(crossSql.sql, /toDecimal256/);
+  assert.match(crossSql.sql, /trimRight\(toString\(/);
+  assert.match(crossSql.sql, /toIPv6\(/);
+  assert.match(crossSql.sql, /toString\(_chdf_0\.`e`\)/);
+  assert.deepEqual(mapFaults(crossSql, crossIn.toIR()), []);
+
+  // 2. Nullable isIn(subquery) materializes deduplicated non-NULL set once via groupUniqArray inside 2-arg arrayMap with notEmpty guard (L9, L13)
+  const sub = tbl.filter((r) => r.id.lt(0)).select("id");
+  const subFlt = tbl.filter((r) => r.id.lt(0)).select("nf");
+  const subQ = tbl.select((r) => ({
+    ni_sub: r.ni.isIn(sub),
+    nf_sub: r.nf.isIn(subFlt),
+    id_sub: r.id.isIn(sub),
+  }));
+  const subSql = subQ.sql();
+  assert.match(subSql.sql, /arrayMap\(\(_chdf_x\d+, _chdf_s\d+\) -> \(\(\(_chdf_x\d+ IN _chdf_s\d+\) OR \(isNull\(_chdf_x\d+\) AND NULL\)\) AND materialize\(notEmpty\(_chdf_s\d+\)\)\)/);
+  assert.match(subSql.sql, /SELECT groupUniqArray\(_chdf_iv\) FROM \(/);
+  assert.match(subSql.sql, /if\(isNaN\(_chdf_x\d+\), 0,/);
+  // Non-nullable operand stays simple `(x IN (SELECT ...))`
+  assert.match(subSql.sql, /\(_chdf_0\.`id` IN \(SELECT _chdf_\d+\.`id` AS `_chdf_[ab]\d+` FROM/);
+  assert.deepEqual(mapFaults(subSql, subQ.toIR()), []);
+
+  // 3. insertInto({ params }) parameterizes values cleanly (L8) and matches .bind().insertInto()
+  const tgt = tableRef("m", "tgt_sql_672", { id: t.Int32, sym: t.String });
+  const insQ = tbl.filter((r) => r.sym.eq(param("s"))).select("id", "sym");
+  const insCompiled = insQ.insertInto(tgt, { params: { s: "'; DROP TABLE x; --" } });
+  assert.match(insCompiled.sql, /^INSERT INTO `m`\.`tgt_sql_672` \(`id`, `sym`\) SELECT /);
+  assert.doesNotMatch(insCompiled.sql, /DROP TABLE/);
+  assert.equal(insCompiled.params.find((p) => p.name === "s")?.value, "'; DROP TABLE x; --");
+  const prefixLen = insCompiled.sql.indexOf("SELECT ");
+  assert.ok(prefixLen > 0 && insCompiled.map.every((e) => e.range[0] >= prefixLen && e.range[1] <= insCompiled.sql.length));
+
+  // 4. Schemaless tableRef().groupBy().agg().withTotals() emits NULL AS alias in grand total branch (no untyped empty CAST)
+  const raw = tableRef("m", "raw_sql_672");
+  const rawWt = raw.groupBy("k").agg({ n: count() }).withTotals();
+  const rawWtSql = rawWt.sql();
+  assert.match(rawWtSql.sql, /UNION ALL/);
+  assert.match(rawWtSql.sql, /\bNULL AS `_chdf_u0`/);
+  assert.doesNotMatch(rawWtSql.sql, /CAST\(NULL AS Nullable\(\)\)/);
+  assert.deepEqual(mapFaults(rawWtSql, rawWt.toIR()), []);
+
+  // 5. expect()-unwrapped final() and sample() emit FINAL / SAMPLE on the table scan
+  const fExpect = tbl.expect(law.notNull("id")).final();
+  const sExpect = tbl.expect(law.notNull("id")).sample(0.1, { offset: 0.2 });
+  assert.match(fExpect.sql().sql, /FROM `m`\.`sql_672` AS _chdf_0 FINAL/);
+  assert.match(sExpect.sql().sql, /FROM `m`\.`sql_672` AS _chdf_0 SAMPLE 0\.1 OFFSET 0\.2/);
+  assert.deepEqual(mapFaults(fExpect.sql(), fExpect.toIR()), []);
+  assert.deepEqual(mapFaults(sExpect.sql(), sExpect.toIR()), []);
+
+  // 6. Tuple widening & named/unnamed reconciliation in when() and unionByName(), including Int128 -> Decimal(76, 2) element reconstruction
+  const tupQ = tbl.select((r) => ({
+    w_mixed: when(r.id.eq(1), r.ntup, lit([9n, null], t.Tuple(t.Int64, t.Nullable(t.String)))),
+    w_i128: when(r.id.eq(1), r.tup_i128, lit(["12.34", "d"], t.Tuple(t.Decimal(76, 2), t.String))),
+  }));
+  const tupSql = tupQ.sql();
+  assert.match(tupSql.sql, /CAST\(_chdf_0\.`ntup` AS Tuple\(Int64, Nullable\(String\)\)\)/);
+  // Int128 -> Decimal(76, 2) reconstructs element-wise via tupleElement + toDecimal256 (avoids CH Code 70)
+  assert.match(tupSql.sql, /tuple\(toDecimal256\(tupleElement\(/);
+  assert.deepEqual(mapFaults(tupSql, tupQ.toIR()), []);
+
+  const uLeft = tbl.select((r) => ({ pair: r.ntup }));
+  const uRight = tbl.select(() => ({ pair: lit([1n, null], t.Tuple(t.Int64, t.Nullable(t.String))) }));
+  const uSql = uLeft.unionByName(uRight).sql();
+  assert.match(uSql.sql, /CAST\(_chdf_\d+\.`[^`]+` AS Tuple\(Int64, Nullable\(String\)\)\)/);
+  assert.deepEqual(mapFaults(uSql, uLeft.unionByName(uRight).toIR()), []);
+});
+

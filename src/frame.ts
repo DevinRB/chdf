@@ -753,7 +753,10 @@ export class Fr {
               });
             }
             const col = this.col(colName);
-            const isInList = Array.isArray(value) && (col.rt.kind !== "array" || (value.length > 0 && value.every(Array.isArray)));
+            const isInList =
+              Array.isArray(value) &&
+              (col.rt.kind !== "array" ||
+                (value.length > 0 && value.every((v) => Array.isArray(v) || (v instanceof Ex && v.node.kind === "lit" && v.rt.kind === "array"))));
             const expr = isInList ? col.isIn(value) : col.eq(resolveDeferred(value, scope));
             nodes.push(closed(expr.node, "A predicate"));
           }
@@ -1225,10 +1228,16 @@ export class Fr {
       const keySet = new Set(origin.keyNames);
       const detailPairs: [string, Ex][] = [];
       const totalPairs: [string, Ex][] = [];
+      let hasDynamicKey = false;
       for (const col of detailFrame.cols) {
         const name = col.name;
         if (keySet.has(name)) {
           const dCol = detailFrame.col(name);
+          if (dCol.rt.kind === "any") {
+            hasDynamicKey = true;
+            detailPairs.push([name, dCol]);
+            continue;
+          }
           if (!SCALAR_LIT.test(dCol.rt.kind) || !dCol.rt.text) {
             fail("E-TYPE", `withTotals() cannot null-fill non-scalar group key ${JSON.stringify(name)} of type ${dCol.rt.text || dCol.rt.kind} (S8).`, {
               suggestion: "Group by scalar columns when using withTotals() (ClickHouse cannot make Array, Map, Tuple, or JSON Nullable).",
@@ -1239,7 +1248,7 @@ export class Fr {
         } else {
           const dCol = detailFrame.col(name);
           const tCol = grandRaw.col(name);
-          if (dCol.rt.nullable === tCol.rt.nullable) {
+          if (dCol.rt.kind === "any" || tCol.rt.kind === "any" || dCol.rt.nullable === tCol.rt.nullable) {
             detailPairs.push([name, dCol]);
             totalPairs.push([name, tCol]);
           } else if (dCol.rt.nullable) {
@@ -1255,7 +1264,9 @@ export class Fr {
       while (finalColSet.has(flagName)) flagName += "_";
       detailPairs.push([flagName, literal(0, t.UInt8)]);
       totalPairs.push([flagName, literal(1, t.UInt8)]);
-      const combined = detailFrame.select(() => listed(detailPairs)).union(grandRaw.select(() => listed(totalPairs)));
+      const combined = hasDynamicKey
+        ? detailFrame.select(() => listed(detailPairs)).unionByName(grandRaw.select(() => listed(totalPairs)), { allowMissing: true })
+        : detailFrame.select(() => listed(detailPairs)).union(grandRaw.select(() => listed(totalPairs)));
       const outerSort: unknown[] = [flagName];
       if (origin.sortKeys) {
         for (const k of origin.sortKeys) {
@@ -2512,13 +2523,48 @@ export class Fr {
     return fn(this);
   }
 
+  #rewrapScan(
+    nextScan: Extract<PlanNode, { kind: "scan" }>,
+    sourceCols: readonly Col[],
+    wrappers: readonly Extract<PlanNode, { kind: "annotate" | "expect" }>[],
+  ): Fr {
+    let next: PlanNode = nextScan;
+    let facts = nextScan.final ? finalized(DECLARED.get(sourceCols) ?? NONE) : (DECLARED.get(sourceCols) ?? NONE);
+    let proof: Proof = NO_PROOF;
+    const taken = (name: string): boolean => name in this.c;
+    for (let i = wrappers.length - 1; i >= 0; i--) {
+      const w = wrappers[i]!;
+      const prevFacts = facts;
+      if (w.kind === "annotate") {
+        next = Object.freeze({ kind: "annotate" as const, source: next, roles: w.roles });
+        facts = step(next, [prevFacts], taken, false, this.cols);
+        proof = prove(next, [proof], [prevFacts], this.cols, facts.verb, undefined, taken);
+      } else {
+        const baseNode: PlanNode = next;
+        next = Object.freeze({ kind: "expect" as const, source: baseNode, laws: w.laws });
+        facts = step(next, [prevFacts], taken, false, this.cols);
+        const causalCheck = w.laws.some((r) => r.law.kind === "causal")
+          ? (law: Extract<Law, { kind: "causal" }>) =>
+              checkCausalPlan(baseNode, scanInfoFrom(this.#sources, DECLARED), {
+                granularity: law.granularity,
+                ...(law.allowLookahead ? { allowLookahead: law.allowLookahead } : {}),
+                ...(law.recordedAsOf !== undefined ? { recordedAsOf: law.recordedAsOf } : {}),
+                ...(law.vintagePolicy !== undefined ? { vintagePolicy: law.vintagePolicy } : {}),
+              }).certificate
+          : undefined;
+        proof = prove(next, [proof], [prevFacts], this.cols, facts.verb, causalCheck, taken);
+      }
+    }
+    return new Fr(next, this.cols, this.#sources, this.#bindings, this.c, this.#cache, facts, proof, this.#exec, this.#dicts);
+  }
+
   final(): Fr {
     return this.#atVerb(() => {
-      // Unwrap leading metadata-only annotate (withRoles) wrappers so tableRef(..., { roles }).final() works cleanly.
-      const annots: Extract<PlanNode, { kind: "annotate" }>[] = [];
+      // Unwrap leading transparent metadata wrappers (withRoles / expect) so tableRef(...).expect(...).final() works cleanly (decision 0224).
+      const wrappers: Extract<PlanNode, { kind: "annotate" | "expect" }>[] = [];
       let cur: PlanNode = this.node;
-      while (cur.kind === "annotate") {
-        annots.push(cur);
+      while (cur.kind === "annotate" || cur.kind === "expect") {
+        wrappers.push(cur);
         cur = cur.source;
       }
       if (cur.kind !== "scan") {
@@ -2540,30 +2586,25 @@ export class Fr {
         });
       }
       if (cur.final) return this;
-      let next: PlanNode = Object.freeze({
+      const nextScan = Object.freeze({
         kind: "scan" as const,
         database: cur.database,
         table: cur.table,
         final: true,
         ...(cur.sample !== undefined ? { sample: cur.sample } : {}),
       });
-      let facts = finalized(DECLARED.get(sourceCols) ?? NONE);
-      for (let i = annots.length - 1; i >= 0; i--) {
-        next = Object.freeze({ kind: "annotate" as const, source: next, roles: annots[i]!.roles });
-        facts = step(next, [facts]);
-      }
-      return new Fr(next, this.cols, this.#sources, this.#bindings, this.c, this.#cache, facts, this.#proof, this.#exec, this.#dicts);
+      return this.#rewrapScan(nextScan, sourceCols, wrappers);
     }, this.node.kind === "scan" ? 0 : this.#facts.verb + 1);
   }
 
-  /** Apply ClickHouse `SAMPLE rateOrRows [OFFSET offset]` to a direct table scan (decision 0193). */
+  /** Apply ClickHouse `SAMPLE rateOrRows [OFFSET offset]` to a direct table scan (decisions 0193, 0224). */
   sample(rateOrRows: unknown, options?: unknown): Fr {
     return this.#atVerb(() => {
-      // Unwrap leading metadata-only annotate (withRoles) wrappers so tableRef(..., { roles }).sample() works cleanly.
-      const annots: Extract<PlanNode, { kind: "annotate" }>[] = [];
+      // Unwrap leading transparent metadata wrappers (withRoles / expect) so tableRef(...).expect(...).sample() works cleanly (decision 0224).
+      const wrappers: Extract<PlanNode, { kind: "annotate" | "expect" }>[] = [];
       let cur: PlanNode = this.node;
-      while (cur.kind === "annotate") {
-        annots.push(cur);
+      while (cur.kind === "annotate" || cur.kind === "expect") {
+        wrappers.push(cur);
         cur = cur.source;
       }
       if (cur.kind !== "scan") {
@@ -2574,7 +2615,8 @@ export class Fr {
       if (cur.sample !== undefined) {
         fail("E-TYPE", "sample() was already called on this table scan.");
       }
-      const desc = described.get(this.cols) ?? described.get(this.#sources.get(sourceKey(cur.database, cur.table)) ?? this.cols);
+      const sourceCols = this.#sources.get(sourceKey(cur.database, cur.table)) ?? this.cols;
+      const desc = described.get(this.cols) ?? described.get(sourceCols);
       if (desc?.isView) {
         const kindLabel = desc.viewKind === "refreshable" ? "a refreshable materialized view"
           : desc.viewKind === "materialized" ? "a materialized view"
@@ -2587,17 +2629,14 @@ export class Fr {
         });
       }
       const spec = parseSample(rateOrRows, options);
-      let next: PlanNode = Object.freeze({
+      const nextScan = Object.freeze({
         kind: "scan" as const,
         database: cur.database,
         table: cur.table,
         final: cur.final,
         sample: spec,
       });
-      for (let i = annots.length - 1; i >= 0; i--) {
-        next = Object.freeze({ kind: "annotate" as const, source: next, roles: annots[i]!.roles });
-      }
-      return new Fr(next, this.cols, this.#sources, this.#bindings, this.c, this.#cache, this.#facts, this.#proof, this.#exec, this.#dicts);
+      return this.#rewrapScan(nextScan, sourceCols, wrappers);
     }, this.node.kind === "scan" ? 0 : this.#facts.verb + 1);
   }
 
@@ -2890,11 +2929,12 @@ export class Fr {
     if (target instanceof UnopenedTable) {
       throw new ChdfError("E-UNOPENED", `${target.database}.${target.table} is outside the eager scope; call await open() before insertInto().`);
     }
-    const opts = (options === undefined ? {} : given(options, "insertInto", "columns", "codec", "now", "rewrites", "settings")) as {
+    const opts = (options === undefined ? {} : given(options, "insertInto", "columns", "codec", "now", "rewrites", "params", "settings")) as {
       columns?: unknown;
       codec?: unknown;
       now?: unknown;
       rewrites?: unknown;
+      params?: unknown;
       settings?: unknown;
     };
     let targetSql: string;
@@ -3003,6 +3043,7 @@ export class Fr {
       ...(opts.codec === undefined ? {} : { codec: opts.codec }),
       ...(opts.now === undefined ? {} : { now: opts.now }),
       ...(opts.rewrites === undefined ? {} : { rewrites: opts.rewrites as boolean }),
+      ...(opts.params === undefined ? {} : { params: opts.params as Record<string, unknown> }),
     });
     const prefix = `INSERT INTO ${targetSql} (${insertCols.map(quote).join(", ")}) `;
     const insertSql = `${prefix}${compiled.sql}`;
@@ -3332,7 +3373,7 @@ strict(Fr.prototype, {
   semiJoin: "2 on where nullsEqual expect validate",
   antiJoin: "2 on where nullsEqual expect validate",
   asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix select", latestBy: "1 key orderBy", explode: "2 as outer", unpivot: "1 columns nameAs valueAs", pipe: 1, final: 0, sample: "2 offset", tap: 1,
-  untyped: 0, typed: 0, cached: "2 quantize", bind: 1, withRoles: 1, checkCausal: "1 asOf recordedAsOf granularity vintagePolicy allowLookahead", sql: "1 codec now rewrites params", insertInto: "2 columns codec now rewrites settings", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
+  untyped: 0, typed: 0, cached: "2 quantize", bind: 1, withRoles: 1, checkCausal: "1 asOf recordedAsOf granularity vintagePolicy allowLookahead", sql: "1 codec now rewrites params", insertInto: "2 columns codec now rewrites params settings", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
   collect: `1 ${EXEC_OPTS} maxRows`, head: `2 ${EXEC_OPTS}`, show: `2 ${EXEC_OPTS}`, one: `1 ${EXEC_OPTS}`, maybeOne: `1 ${EXEC_OPTS}`, scalar: `2 ${EXEC_OPTS} strict`,
   exists: `1 ${EXEC_OPTS}`, count: `1 ${EXEC_OPTS}`,
   stream: `1 ${EXEC_OPTS}`, toArrow: `1 ${EXEC_OPTS}`, schema: `1 ${EXEC_OPTS}`, estimate: `1 ${EXEC_OPTS}`,
