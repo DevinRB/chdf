@@ -12,7 +12,7 @@ import { build } from "esbuild";
 import { Engine } from "../dogfood/engine.ts";
 import { runCli } from "../src/cli.ts";
 import { ago, catalog, ChdfError, count, createModel, law, lit, param, sql, subquery, t, tableRef, windowFunnel } from "../src/index.ts";
-import { seal, synthesizeMv } from "../src/seal.ts";
+import { seal, sealedTypesOf, synthesizeMv } from "../src/seal.ts";
 import { verifyManifest, verifyManifestSignature } from "../src/sealed.ts";
 
 function refusal(fn: () => unknown): ChdfError {
@@ -982,4 +982,313 @@ test("L8, L9, L10 [fixture]: synthesizeMv supports timezone-aware and tuple part
 
   db.exec(`DROP DATABASE IF EXISTS ${mvDb}`);
 });
+
+test("§12.5, L8, L9, S4, S13 [fixture]: synthesizeMv lowers Decimal.wavg() with nullable value/weight, .where() filters, and Decimal/wide-int weights with multi-batch and empty-table parity (#666)", () => {
+  const mvDb = "mv_wavg_666";
+  db.exec(`DROP DATABASE IF EXISTS ${mvDb}`);
+  db.create(mvDb);
+  db.exec(`
+    CREATE TABLE ${mvDb}.wavg_t (
+      k String,
+      d10 Decimal(10, 2),
+      nd10 Nullable(Decimal(10, 2)),
+      d38 Decimal(38, 2),
+      d76 Decimal(76, 2),
+      wu32 UInt32,
+      nwu32 Nullable(UInt32),
+      wi64 Int64,
+      wi128 Int128,
+      nwu256 Nullable(UInt256),
+      wd10 Decimal(10, 2),
+      nwd10 Nullable(Decimal(10, 2)),
+      wd10_4 Decimal(10, 4),
+      wd10_0 Decimal(10, 0),
+      wd38 Decimal(38, 2),
+      wd76 Decimal(76, 2),
+      f64 Float64,
+      flag Bool,
+      nflag Nullable(Bool)
+    ) ENGINE = MergeTree ORDER BY k
+  `);
+
+  const schema = {
+    k: t.String,
+    d10: t.Decimal(10, 2),
+    nd10: t.Nullable(t.Decimal(10, 2)),
+    d38: t.Decimal(38, 2),
+    d76: t.Decimal(76, 2),
+    wu32: t.UInt32,
+    nwu32: t.Nullable(t.UInt32),
+    wi64: t.Int64,
+    wi128: t.Int128,
+    nwu256: t.Nullable(t.UInt256),
+    wd10: t.Decimal(10, 2),
+    nwd10: t.Nullable(t.Decimal(10, 2)),
+    wd10_4: t.Decimal(10, 4),
+    wd10_0: t.Decimal(10, 0),
+    wd38: t.Decimal(38, 2),
+    wd76: t.Decimal(76, 2),
+    f64: t.Float64,
+    flag: t.Bool,
+    nflag: t.Nullable(t.Bool),
+  };
+  const tbl = tableRef(mvDb, "wavg_t", schema);
+
+  const q = tbl
+    .groupBy("k")
+    .agg((r) => ({
+      dec_u32: r.d10.wavg(r.wu32),
+      dec_nu32: r.d10.wavg(r.nwu32),
+      ndec_u32: r.nd10.wavg(r.wu32),
+      ndec_nu32: r.nd10.wavg(r.nwu32),
+      dec_u32_f: r.d10.wavg(r.wu32).where(r.flag),
+      dec_nu32_nf: r.d10.wavg(r.nwu32).where(r.nflag),
+      ndec_nu32_nf: r.nd10.wavg(r.nwu32).where(r.nflag),
+      dec_cancel: r.d10.wavg(r.wi64),
+      dec_i128: r.d10.wavg(r.wi128),
+      dec_nu256_f: r.d10.wavg(r.nwu256).where(r.flag),
+      dec_wd10: r.d10.wavg(r.wd10),
+      dec_nwd10: r.d10.wavg(r.nwd10),
+      ndec_nwd10: r.nd10.wavg(r.nwd10),
+      dec_wd10_f: r.d10.wavg(r.wd10).where(r.flag),
+      dec_nwd10_nf: r.d10.wavg(r.nwd10).where(r.nflag),
+      dec_wd10_4: r.d10.wavg(r.wd10_4),
+      dec_wd10_0: r.d10.wavg(r.wd10_0),
+      dec38_wd38_f: r.d38.wavg(r.wd38).where(r.flag),
+      dec76_wd76: r.d76.wavg(r.wd76),
+      flt_nu32_f: r.f64.wavg(r.nwu32).where(r.flag),
+    }))
+    .sortBy("k");
+
+  const mv = synthesizeMv(q, { database: mvDb, tableName: "wavg_mv_tgt", viewName: "wavg_mv" });
+  db.exec(mv.tableDdl);
+  db.exec(mv.viewDdl);
+
+  // Batch 1 & Batch 2: half-away-from-zero (.005 / -.005), NULLs, zero/canceling weights,
+  // filtered-out rows with huge Decimal(38, 2) values that would overflow if not masked before mul.
+  db.exec(`INSERT INTO ${mvDb}.wavg_t VALUES
+    ('A',  1.00, 1.00, 10.00, 1.00, 1, 1,  5, 1, 2, 1.50, 1.50, 1.5000, 2, 2.00, 1.50, 10.0, true,  true),
+    ('A',  1.01, NULL, 100000000000000000000000000000.00, 1.01, 1, NULL, -5, 1, NULL, 1.50, NULL, 1.5000, 2, 100000000000000000000000000000.00, 1.50, 20.0, false, NULL),
+    ('B', -1.00, -1.00, -1.00, -1.00, 1, 1, 10, 1, 1, 2.25, 2.25, 0.2500, 3, 2.25, 2.25, 5.0, false, false),
+    ('Z', 10.00, 10.00, 10.00, 10.00, 0, 0, 0, 0, 0, 0.00, 0.00, 0.0000, 0, 0.00, 0.00, 10.0, true, true)`);
+  db.exec(`INSERT INTO ${mvDb}.wavg_t VALUES
+    ('A',  2.50, 2.50, 20.00, 2.50, 3, 3, 0, 3, 5, 2.50, 2.50, 2.5000, 4, 3.00, 2.50, 30.0, true,  true),
+    ('B', -1.01, -1.01, -1.01, -1.01, 1, 1, -10, 1, 1, 2.25, 2.25, 0.2500, 3, 2.25, 2.25, 15.0, false, false),
+    ('N',  5.00, NULL, 5.00, 5.00, 1, NULL, 1, 1, NULL, 1.00, NULL, 1.0000, 1, 1.00, 1.00, 1.0, true, true)`);
+
+  const expected = runRaw(db, q);
+  const actual = db.query(mv.rollupReadSql);
+  assert.deepEqual(actual, expected);
+  // Spot-check S4/S13 edge groups: B has all flag=false and canceling wi64 (+10 + -10 = 0), Z has 0 weights, N has all-NULL nullable cols.
+  const grpB = actual.find((r) => r["k"] === "B")!;
+  assert.equal(grpB["dec_u32_f"], null);
+  assert.equal(grpB["dec_wd10_f"], null);
+  assert.equal(grpB["dec_cancel"], null);
+  assert.equal(grpB["dec_wd10"], "-1.01"); // half-away-from-zero: -1.005 -> -1.01
+  const grpZ = actual.find((r) => r["k"] === "Z")!;
+  assert.equal(grpZ["dec_wd10"], null);
+  assert.equal(grpZ["dec_u32"], null);
+  const grpN = actual.find((r) => r["k"] === "N")!;
+  assert.equal(grpN["dec_nu32"], null);
+  assert.equal(grpN["dec_nwd10"], null);
+
+  // Post-agg assign & inline composite measure over Decimal.wavg(Nullable Decimal).where()
+  const qPost = tbl
+    .groupBy("k")
+    .agg((r) => ({
+      w: r.d10.wavg(r.nwd10).where(r.flag),
+      spread: r.d10.wavg(r.wd10).sub(r.d10.wavg(r.nwd10).where(r.flag)),
+    }))
+    .assign((r) => ({ w2: r.w.mul(2) }))
+    .sortBy("k");
+  const mvPost = synthesizeMv(qPost, { database: mvDb, tableName: "wavg_post_tgt", viewName: "wavg_post_mv" });
+  db.exec(mvPost.tableDdl);
+  db.exec(mvPost.viewDdl);
+  db.exec(mvPost.backfillSql);
+  assert.deepEqual(db.query(mvPost.rollupReadSql), runRaw(db, qPost));
+
+  // Keyless empty-table S4 parity
+  db.exec(`CREATE TABLE ${mvDb}.wavg_empty AS ${mvDb}.wavg_t`);
+  const emptyTbl = tableRef(mvDb, "wavg_empty", schema);
+  const qEmpty = emptyTbl.agg((r) => ({
+    a: r.d10.wavg(r.nwu32),
+    b: r.d10.wavg(r.wd10),
+    c: r.d10.wavg(r.nwd10).where(r.flag),
+    d: r.d76.wavg(r.wd76),
+  }));
+  const mvEmpty = synthesizeMv(qEmpty, { database: mvDb, tableName: "wavg_empty_tgt", viewName: "wavg_empty_mv" });
+  db.exec(mvEmpty.tableDdl);
+  db.exec(mvEmpty.viewDdl);
+  assert.deepEqual(db.query(mvEmpty.rollupReadSql), runRaw(db, qEmpty));
+
+  db.exec(`DROP DATABASE IF EXISTS ${mvDb}`);
+});
+
+test("§12.5, L8, L9 [fixture]: synthesizeMv({ orderBy }) rejects strict subsets of group keys and [] with E-IR while permitting full permutations and keyless [] (#666)", () => {
+  const mvDb = "mv_ord_666";
+  db.exec(`DROP DATABASE IF EXISTS ${mvDb}`);
+  db.create(mvDb);
+  db.exec(`CREATE TABLE ${mvDb}.events (a String, b String, ts DateTime64(3, 'UTC'), v Int64) ENGINE = MergeTree ORDER BY (a, ts)`);
+
+  const ev = tableRef(mvDb, "events", { a: t.String, b: t.String, ts: t.DateTime64(3, "UTC"), v: t.Int64 });
+  const qGrouped = ev.groupBy("a", "b").agg((r) => ({ s: r.v.sum(), n: count() })).sortBy("a", "b");
+  const qResampled = ev.resample("1h", { on: "ts", by: ["a"] }).agg((r) => ({ s: r.v.sum() })).sortBy("a", "ts");
+  const qKeyless = ev.agg((r) => ({ s: r.v.sum(), n: count() }));
+
+  // Strict subsets & empty orderBy when group keys are non-empty -> E-IR + suggestion
+  for (const [label, frame, badOrder] of [
+    ["grouped []", qGrouped, []],
+    ["grouped subset ['a']", qGrouped, ["a"]],
+    ["grouped subset ['b']", qGrouped, ["b"]],
+    ["resampled []", qResampled, []],
+    ["resampled subset ['ts']", qResampled, ["ts"]],
+    ["resampled subset ['a']", qResampled, ["a"]],
+  ] as const) {
+    const err = refusal(() => synthesizeMv(frame, { orderBy: badOrder }));
+    assert.equal(err.code, "E-IR", `expected E-IR for ${label}`);
+    assert.ok(err.suggestion && err.suggestion.length > 0, `expected suggestion for ${label}`);
+  }
+
+  // Unknown key and duplicate key remain E-TYPE
+  assert.equal(refusal(() => synthesizeMv(qGrouped, { orderBy: ["a", "b", "unknown"] })).code, "E-TYPE");
+  assert.equal(refusal(() => synthesizeMv(qGrouped, { orderBy: ["a", "a"] })).code, "E-TYPE");
+  assert.equal(refusal(() => synthesizeMv(qKeyless, { orderBy: ["a"] })).code, "E-TYPE");
+
+  // Full permutation of group keys & keyless orderBy: [] succeed and execute cleanly on chdb!
+  const mvPerm = synthesizeMv(qGrouped, { database: mvDb, tableName: "ord_perm_tgt", viewName: "ord_perm_mv", orderBy: ["b", "a"] });
+  assert.match(mvPerm.tableDdl, /ORDER BY \(`b`, `a`\)/);
+  const mvKeyless = synthesizeMv(qKeyless, { database: mvDb, tableName: "ord_kl_tgt", viewName: "ord_kl_mv", orderBy: [] });
+  assert.match(mvKeyless.tableDdl, /ORDER BY tuple\(\)/);
+
+  db.exec(mvPerm.tableDdl);
+  db.exec(mvPerm.viewDdl);
+  db.exec(mvKeyless.tableDdl);
+  db.exec(mvKeyless.viewDdl);
+  db.exec(`INSERT INTO ${mvDb}.events VALUES ('x', '1', '2026-01-01 00:00:00.000', 10), ('y', '2', '2026-01-01 01:00:00.000', 20)`);
+  db.exec(`INSERT INTO ${mvDb}.events VALUES ('x', '1', '2026-01-01 02:00:00.000', 30)`);
+  assert.deepEqual(db.query(mvPerm.rollupReadSql), runRaw(db, qGrouped));
+  assert.deepEqual(db.query(mvKeyless.rollupReadSql), runRaw(db, qKeyless));
+
+  db.exec(`DROP DATABASE IF EXISTS ${mvDb}`);
+});
+
+test("§12.5, L8, L9 [fixture]: synthesizeMv({ partitionBy }) validates temporal column types for date/time partitioning functions and allows valid temporal + nullable partitions (#666)", () => {
+  const mvDb = "mv_part_666";
+  db.exec(`DROP DATABASE IF EXISTS ${mvDb}`);
+  db.create(mvDb);
+  db.exec(`CREATE TABLE ${mvDb}.metrics (
+    s String,
+    ns Nullable(String),
+    lcs LowCardinality(String),
+    i Int32,
+    f Float64,
+    d Date,
+    d32 Date32,
+    nd Nullable(Date),
+    ts DateTime64(3, 'UTC'),
+    v Int64
+  ) ENGINE = MergeTree ORDER BY (s, ts)`);
+
+  const metrics = tableRef(mvDb, "metrics", {
+    s: t.String,
+    ns: t.Nullable(t.String),
+    lcs: t.LowCardinality(t.String),
+    i: t.Int32,
+    f: t.Float64,
+    d: t.Date,
+    d32: t.Date32,
+    nd: t.Nullable(t.Date),
+    ts: t.DateTime64(3, "UTC"),
+    v: t.Int64,
+  });
+
+  const qAll = metrics
+    .groupBy("s", "ns", "lcs", "i", "f", "d", "d32", "nd", "ts")
+    .agg((r) => ({ total: r.v.sum(), n: count() }))
+    .sortBy("s", "d", "ts");
+
+  // Non-temporal columns in date/time partition functions, toStartOfHour on Date/Date32, and tz arg on Date/Date32 -> E-TYPE + suggestion
+  for (const bad of [
+    "toYYYYMM(s)",
+    "toYYYYMM(i)",
+    "toYYYYMM(ns)",
+    "toYYYYMM(lcs)",
+    "toYYYYMMDD(s)",
+    "toYear(i)",
+    "toMonth(f)",
+    "toDate(s)",
+    "toDate(i)",
+    "toStartOfMonth(s)",
+    "toStartOfYear(i)",
+    "toStartOfDay(s)",
+    "toStartOfHour(s)",
+    "toStartOfWeek(s)",
+    "toStartOfWeek(s, 1)",
+    "toStartOfWeek(s, 1, 'UTC')",
+    "toStartOfHour(d)",
+    "toStartOfHour(d32)",
+    "toStartOfWeek(d, 1, 'UTC')",
+    "toStartOfMonth(d, 'UTC')",
+    "toStartOfYear(d32, 'UTC')",
+    "tuple(toYYYYMM(s), ts)",
+    ["toYYYYMM(ts)", "toYear(i)"],
+  ] as const) {
+    const err = refusal(() => synthesizeMv(qAll, { partitionBy: bad }));
+    assert.equal(err.code, "E-TYPE", `expected E-TYPE for ${JSON.stringify(bad)}`);
+    assert.ok(err.suggestion && err.suggestion.length > 0, `expected suggestion for ${JSON.stringify(bad)}`);
+  }
+
+  // Valid temporal partitions (Date, Date32, Nullable(Date), DateTime64) and direct non-temporal group key execute cleanly on chdb!
+  const qLive = metrics.groupBy("s", "d", "nd", "ts").agg((r) => ({ total: r.v.sum() })).sortBy("s", "d", "nd", "ts");
+  const mvs = [
+    synthesizeMv(qLive, { database: mvDb, tableName: "p1_tgt", viewName: "p1_mv", partitionBy: "toYYYYMM(d)" }),
+    synthesizeMv(qLive, { database: mvDb, tableName: "p2_tgt", viewName: "p2_mv", partitionBy: "toYYYYMM(nd)" }),
+    synthesizeMv(qLive, { database: mvDb, tableName: "p3_tgt", viewName: "p3_mv", partitionBy: ["toStartOfWeek(d, 1)", "toStartOfHour(ts, 'UTC')"] }),
+    synthesizeMv(qLive, { database: mvDb, tableName: "p4_tgt", viewName: "p4_mv", partitionBy: "s" }),
+  ];
+  for (const mv of mvs) {
+    assert.match(mv.tableDdl, /SETTINGS allow_nullable_key = 1/);
+    db.exec(mv.tableDdl);
+    db.exec(mv.viewDdl);
+  }
+  db.exec(`INSERT INTO ${mvDb}.metrics VALUES
+    ('acme', NULL, 'a', 1, 1.0, '2026-01-15', '2026-01-15', NULL, '2026-01-15 10:00:00.000', 5),
+    ('acme', 'x',  'a', 2, 2.0, '2026-01-15', '2026-01-15', '2026-02-01', '2026-01-15 11:00:00.000', 7)`);
+  db.exec(`INSERT INTO ${mvDb}.metrics VALUES
+    ('acme', NULL, 'a', 3, 3.0, '2026-01-15', '2026-01-15', NULL, '2026-01-15 10:00:00.000', 3)`);
+
+  const expected = runRaw(db, qLive);
+  for (const mv of mvs) {
+    assert.deepEqual(db.query(mv.rollupReadSql), expected);
+  }
+
+  db.exec(`DROP DATABASE IF EXISTS ${mvDb}`);
+});
+
+test("§12.2, §12.5, L10 [fixture]: seal({ target: 'mv' }) preserves cacheTtlSeconds from .cached() in single- and multi-target manifests (#666)", () => {
+  const ev = tableRef("app", "events", { k: t.String, ts: t.DateTime64(3, "UTC"), v: t.Float64 });
+  const qCached = ev.groupBy("k").agg((r) => ({ s: r.v.sum() })).cached("5m");
+  const qQuant = ev.groupBy("k").agg((r) => ({ s: r.v.sum(), n: count() })).cached("5m", { quantize: "30s" });
+  const qResample = ev.resample("1m", { on: "ts", by: "k" }).agg((r) => ({ s: r.v.sum() })).cached("5m");
+  const qPlain = ev.groupBy("k").agg((r) => ({ s: r.v.sum(), m: r.v.max() }));
+
+  const sealed = seal({ qCached, qQuant, qResample, qPlain }, { target: "mv" });
+  const verified = verifyManifest(sealed.manifest);
+  const byAlias = new Map(verified.queries.map((q) => [q.alias, q]));
+  assert.equal(byAlias.get("qCached")!.cacheTtlSeconds, 300);
+  assert.equal(byAlias.get("qQuant")!.cacheTtlSeconds, 30);
+  assert.equal(byAlias.get("qResample")!.cacheTtlSeconds, 60);
+  assert.equal("cacheTtlSeconds" in byAlias.get("qPlain")!, false);
+
+  const dts = sealedTypesOf(verified, "MvManifest", "@chdf/chdf", { docs: true });
+  assert.match(dts, /ttl 300s/);
+  assert.match(dts, /ttl 30s/);
+  assert.match(dts, /ttl 60s/);
+
+  // Multi-target seal({ targets: ["endpoints", "mv"] }) preserves identical cacheTtlSeconds on both outputs
+  const multi = seal({ qCached }, { targets: ["endpoints", "mv"] });
+  assert.equal(multi.outputs!.mv!.manifest.queries[0]!.cacheTtlSeconds, 300);
+  assert.equal(multi.outputs!.endpoints!.manifest.queries[0]!.cacheTtlSeconds, 300);
+});
+
 

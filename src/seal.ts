@@ -311,6 +311,10 @@ function compileOne(
   }));
   const approximate = approximateColumns(resolved.node, resolved.cols);
 
+  const cacheTtlSeconds = plan.quantize?.ns
+    ? Math.max(1, Number(BigInt(plan.quantize.ns) / 1_000_000_000n))
+    : undefined;
+
   if (options.target === "mv") {
     const mv = synthesizeMv(resolved, {
       ...(options.mvDatabase !== undefined ? { database: options.mvDatabase } : {}),
@@ -328,6 +332,7 @@ function compileOne(
       settings: mvSettings,
       parameters: mvParams,
       columns: Object.freeze(columns),
+      ...(cacheTtlSeconds !== undefined ? { cacheTtlSeconds } : {}),
       ...(approximate.length > 0 ? { approximate } : {}),
       governance,
       mv,
@@ -341,10 +346,6 @@ function compileOne(
     const optHash = paramOptionHashes?.get(p.name);
     return Object.freeze({ ...p, ...(optHash ? { options: optHash } : {}) });
   });
-
-  const cacheTtlSeconds = plan.quantize?.ns
-    ? Math.max(1, Number(BigInt(plan.quantize.ns) / 1_000_000_000n))
-    : undefined;
 
   const detectedSearch = isOptionsQuery ? detectSearchParam(plan.root) : undefined;
   const searchParam =

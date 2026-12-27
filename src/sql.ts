@@ -4918,6 +4918,24 @@ function total(sql: Frag, rt: RType, fn = "sum"): Typed {
   return { sql: [CALL, `${fn}(`, bits > 64 && bits <= 127 ? ["toDecimal256(", sql, `, ${u8(scale)})`] : sql, ")", OVER], rt: nullable(t.Decimal(bits > 64 ? 76 : 38, scale).rt) };
 }
 
+/** Render an exact S13 decimal product expression over two SQL fragments (shared by `src/mv.ts`). */
+export function decimalExactMulSql(aSql: string, aRt: RType, bSql: string, bRt: RType, prodRt: RType): string {
+  return render(exact("*", { sql: aSql, rt: aRt }, { sql: bSql, rt: bRt }, prodRt)).sql;
+}
+
+/** Render an exact S13 decimal quotient expression over two SQL fragments (shared by `src/mv.ts`). */
+export function decimalQuotientSql(
+  numSql: string,
+  numRt: RType,
+  denSql: string,
+  denRt: RType,
+  scale: number,
+  out: 128 | 256,
+  truncate = false,
+): string {
+  return render(quotient({ sql: numSql, rt: numRt }, { sql: denSql, rt: denRt }, scale, truncate, out)).sql;
+}
+
 /**
  * `floordiv` and `mod` (S14): NULL on a zero divisor, and for the least value of a signed type by -1. Of an integer, by a divisor of
  * its type: the server's quotient rounds toward zero, and is one too many where the remainder is not zero and has not the
