@@ -162,6 +162,40 @@ export function formatIpv4(v: number): string {
   return `${(v >>> 24) & 255}.${(v >>> 16) & 255}.${(v >>> 8) & 255}.${v & 255}`;
 }
 
+/** Strict dotted-quad IPv4 pattern (no leading zeros, octets 0..255). */
+export const IPV4_RE: RegExp = /* @__PURE__ */ /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+
+/** RFC 5952: lower case, no leading zeros, the first longest run of zero groups as `::`, and an IPv4-mapped tail dotted. */
+export function canonicalIpv6(text: string): string | undefined {
+  let source = text.toLowerCase();
+  const dotted = /^(.*:)([\d.]+)$/.exec(source);
+  if (dotted?.[2]?.includes(".")) {
+    const quad = IPV4_RE.exec(dotted[2]);
+    if (!quad) return undefined;
+    source = `${dotted[1]}${((+quad[1]! << 8) | +quad[2]!).toString(16)}:${((+quad[3]! << 8) | +quad[4]!).toString(16)}`;
+  }
+  const halves = source.split("::");
+  const part = (half: string | undefined): string[] => (half ? half.split(":") : []);
+  const head = part(halves[0]);
+  const tail = part(halves[1]);
+  const missing = 8 - head.length - tail.length;
+  if (halves.length > 2 || (halves.length === 2 ? missing < 1 : missing !== 0)) return undefined;
+  const groups = [...head, ...new Array<string>(missing).fill("0"), ...tail];
+  if (!groups.every((group) => /^[0-9a-f]{1,4}$/.test(group))) return undefined;
+  const n = groups.map((group) => parseInt(group, 16));
+  let best = -1;
+  let length = 1;
+  for (let i = 0; i < 8; i++) {
+    let j = i;
+    while (n[j] === 0) j++;
+    if (j - i > length) [best, length] = [i, j - i];
+    if (j > i) i = j;
+  }
+  const out = n.map((group) => group.toString(16));
+  if (best === 0 && length === 5 && n[5] === 0xffff) out.splice(6, 2, `${n[6]! >> 8}.${n[6]! & 255}.${n[7]! >> 8}.${n[7]! & 255}`);
+  return best < 0 ? out.join(":") : `${out.slice(0, best).join(":")}::${out.slice(best + length).join(":")}`;
+}
+
 /** Parse dotted-quad IPv4 text into ClickHouse's unsigned 32-bit integer representation. */
 export function parseIpv4(text: string): number {
   const p = text.split(".");

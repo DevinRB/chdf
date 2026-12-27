@@ -1257,7 +1257,7 @@ test("§8.3, §9.3, §12.2 [fixture]: createSealedClient honors entry.cacheTtlSe
     fetch: (async (_input, init) => {
       noCacheCount++;
       const hdrs = (init?.headers ?? {}) as Record<string, string>;
-      assert.equal(hdrs["accept"], undefined);
+      assert.equal(hdrs["accept"], "application/octet-stream");
       return new Response(rbBytes, { status: 200 });
     }) as typeof globalThis.fetch,
   });
@@ -5245,6 +5245,469 @@ test("L10 [fixture]: sealedTypesOf() excludes internal __options__ aliases while
   assert.match(dts2, /readonly allSides:/);
   assert.match(dts2, /readonly options:\s*\{\s*readonly side:/);
   assert.ok(!dts2.includes("bySide__options__side"));
+});
+
+test("L4, L10, L11 [fixture]: #665 (H-29) Arrow-free sealed transport and { arrow: false } send Accept: application/octet-stream and succeed against ArrowStream-sealed createSealedHandler()", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const tbl = tableRef("app", "items", { id: t.UInt32, label: t.String });
+  const q = tbl.filter((r) => r.label.eq(param("label"))).select("id", "label");
+  const sealed = seal({ q }, { target: "endpoints", format: "arrow" });
+  assert.equal((JSON.parse(sealed.serverArtifact)[0] as { format: string }).format, "ArrowStream");
+
+  const sampleTbl = fromRows(
+    [{ id: 10, label: "fast" }, { id: 20, label: "arrow" }],
+    { columns: { id: t.UInt32, label: t.String } },
+  );
+  const arrowBytes = encodeArrowStream(sampleTbl) as Uint8Array<ArrayBuffer>;
+  const rbBytes = makeRowBinaryTwoCols([{ id: 10, label: "fast" }, { id: 20, label: "arrow" }]);
+
+  const upstreamFormats: string[] = [];
+  const gateway = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    fetch: (async (_input, init) => {
+      const bodyStr = typeof init?.body === "string" ? init.body : "";
+      const isArrow = /FORMAT\s+ArrowStream\s*$/i.test(bodyStr);
+      upstreamFormats.push(isArrow ? "ArrowStream" : "RowBinaryWithNamesAndTypes");
+      return new Response(isArrow ? arrowBytes : rbBytes, {
+        status: 200,
+        headers: {
+          "content-type": isArrow ? "application/vnd.apache.arrow.stream" : "application/octet-stream",
+          "x-clickhouse-format": isArrow ? "ArrowStream" : "RowBinaryWithNamesAndTypes",
+        },
+      });
+    }) as typeof globalThis.fetch,
+  });
+
+  // 1. Client with { arrow: false } explicitly sends Accept: application/octet-stream and negotiates RowBinary from ArrowStream-default gateway.
+  const seenAccept: (string | null)[] = [];
+  const rowBinaryClient = createSealedClient(sealed.manifest, {
+    url: "https://gw.example",
+    arrow: false,
+    cache: false,
+    fetch: (async (input, init) => {
+      const req = new Request(input, init);
+      seenAccept.push(req.headers.get("accept"));
+      return gateway(req);
+    }) as typeof globalThis.fetch,
+  });
+  const res = await rowBinaryClient.run("q", { label: "fast" });
+  assert.equal(res.numRows, 2);
+  assert.equal(res.col("id").get(0), 10);
+  assert.equal(res.col("label").get(1), "arrow");
+  assert.deepEqual(seenAccept, ["application/octet-stream"]);
+  assert.deepEqual(upstreamFormats, ["RowBinaryWithNamesAndTypes"]);
+
+  // 2. Caller-supplied Accept header is preserved even when { arrow: false }.
+  const customAccept: (string | null)[] = [];
+  const customTransport = createEndpointTransport({
+    manifest: sealed.manifest,
+    url: "https://gw.example",
+    arrow: false,
+    headers: { Accept: "application/octet-stream; q=0.9" },
+    fetch: (async (input, init) => {
+      const req = new Request(input, init);
+      customAccept.push(req.headers.get("accept"));
+      return gateway(req);
+    }) as typeof globalThis.fetch,
+  });
+  const customClient = createSealedClient(sealed.manifest, { transport: customTransport, cache: false });
+  assert.equal((await customClient.run("q", { label: "fast" })).numRows, 2);
+  assert.deepEqual(customAccept, ["application/octet-stream; q=0.9"]);
+
+  // 3. Handlers target still does not inject Accept when arrow: false.
+  const handlersSealed = seal({ q }, { target: "handlers" });
+  const handlerAccept: (string | undefined)[] = [];
+  const handlerClient = createSealedClient(handlersSealed.manifest, {
+    url: "https://ch.invalid",
+    arrow: false,
+    fetch: (async (_input, init) => {
+      handlerAccept.push((init?.headers as Record<string, string> | undefined)?.["accept"]);
+      return new Response(rbBytes, { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+  assert.equal((await handlerClient.run("q", { label: "fast" })).numRows, 2);
+  assert.deepEqual(handlerAccept, [undefined]);
+
+  // 4. Genuine Arrow-free @chdf/chdf/sealed subprocess (getArrowCodec() === undefined, default arrow: true) succeeds against ArrowStream-sealed gateway.
+  const probeScript = `
+    import { createSealedClient, createSealedHandler } from "./src/sealed.ts";
+    const manifest = ${JSON.stringify(sealed.manifest)};
+    const endpoints = ${JSON.stringify(sealed.serverArtifact)};
+    const rb = new Uint8Array(${JSON.stringify([...rbBytes])});
+    const arrow = new Uint8Array(${JSON.stringify([...arrowBytes])});
+    const seen = [];
+    const gw = createSealedHandler(endpoints, {
+      url: "https://ch.internal.invalid",
+      fetch: async (_input, init) => {
+        const body = typeof init?.body === "string" ? init.body : "";
+        const isArrow = /FORMAT\\s+ArrowStream\\s*$/i.test(body);
+        seen.push(isArrow ? "ArrowStream" : "RowBinaryWithNamesAndTypes");
+        return new Response(isArrow ? arrow : rb, {
+          status: 200,
+          headers: {
+            "content-type": isArrow ? "application/vnd.apache.arrow.stream" : "application/octet-stream",
+            "x-clickhouse-format": isArrow ? "ArrowStream" : "RowBinaryWithNamesAndTypes",
+          },
+        });
+      },
+    });
+    const accepts = [];
+    const client = createSealedClient(manifest, {
+      url: "https://gw.example",
+      fetch: async (input, init) => {
+        const req = new Request(input, init);
+        accepts.push(req.headers.get("accept"));
+        return gw(req);
+      },
+    });
+    const tbl = await client.run("q", { label: "fast" });
+    console.log(JSON.stringify({ rows: tbl.numRows, firstId: tbl.col("id").get(0), accepts, seen }));
+  `;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", probeScript], {
+    cwd: new URL("../", import.meta.url),
+    encoding: "utf8",
+  });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout.trim()), {
+    rows: 2,
+    firstId: 10,
+    accepts: ["application/octet-stream"],
+    seen: ["RowBinaryWithNamesAndTypes"],
+  });
+});
+
+test("S15, S23, L5, L11 [fixture]: #665 (H-30) canonicalScalar() matches src/value.ts across DateTime bounds, Date/Date32 precision & pre-1970, ISO .000Z/HH:MMZ instants, Decimal S23, LowCardinality(Nullable(T)), and strict IPv4/IPv6", async () => {
+  const { canonical } = await import("../src/value.ts");
+  const { t: tImpl } = await import("../src/types.ts");
+
+  const makeEntry = (type: string, many?: true) => ({
+    hash: "a".repeat(64),
+    planHash: "p1",
+    alias: "q",
+    compilerVersion: "0.0.0",
+    route: `/q/${"a".repeat(64)}`,
+    parameters: [{ name: "v", type, required: true, ...(many ? { many } : {}) }],
+    columns: [{ name: "n", type: "UInt32" }],
+  });
+  const bindVal = (type: string, value: unknown, many?: true) =>
+    bindSealedParams(makeEntry(type, many) as never, { v: value as never }).params[0]!.value;
+
+  // 1. Out-of-range DateTime and DateTime64 rejected with E-TYPE for strings, Dates, and InstantValues.
+  assert.equal(bindVal("DateTime('UTC')", "1970-01-01T00:00:00Z"), "0");
+  assert.equal(bindVal("DateTime('UTC')", "2106-02-07T06:28:15Z"), "4294967295");
+  assert.equal(bindVal("DateTime('UTC')", new Date("2106-02-07T06:28:15.000Z")), "4294967295");
+  for (const badDt of [
+    "1969-12-31T23:59:59Z",
+    "2106-02-07T06:28:16Z",
+    new Date("1969-12-31T23:59:59.000Z"),
+    new Date("2106-02-07T06:28:16.000Z"),
+  ]) {
+    assert.equal(refusal(() => bindVal("DateTime('UTC')", badDt)).code, "E-TYPE", `DateTime must reject ${String(badDt)}`);
+  }
+  assert.equal(refusal(() => bindVal("DateTime64(9, 'UTC')", "2300-01-01T00:00:00Z")).code, "E-TYPE");
+  assert.equal(refusal(() => bindVal("DateTime64(9, 'UTC')", "1677-01-01T00:00:00Z")).code, "E-TYPE");
+
+  // 2. No silent ms truncation or pre-1970 rounding toward zero on Date / Date32 / DateTime / DateTime64.
+  assert.equal(refusal(() => bindVal("DateTime('UTC')", new Date("2026-10-05T14:30:00.500Z"))).code, "E-TYPE");
+  assert.equal(refusal(() => bindVal("DateTime64(0, 'UTC')", new Date(-500))).code, "E-TYPE");
+  assert.equal(refusal(() => bindVal("DateTime64(1, 'UTC')", new Date(-1450))).code, "E-TYPE");
+  assert.equal(refusal(() => bindVal("DateTime64(1, 'UTC')", new Date("2026-10-05T14:30:00.123Z"))).code, "E-TYPE");
+  assert.equal(bindVal("DateTime64(0, 'UTC')", new Date(-1000)), "-1");
+  assert.equal(bindVal("DateTime64(1, 'UTC')", new Date(-1500)), "-15");
+  assert.equal(bindVal("DateTime64(3, 'UTC')", new Date(-1500)), "-1500");
+  assert.equal(bindVal("DateTime64(3, 'UTC')", "1969-12-31T23:59:59.500Z"), "-500");
+
+  assert.equal(bindVal("Date", new Date("2026-10-05T00:00:00.000Z")), "20731");
+  assert.equal(bindVal("Date32", new Date("1900-01-01T00:00:00.000Z")), "-25567");
+  assert.equal(bindVal("Date32", new Date("1969-12-31T00:00:00.000Z")), "-1");
+  for (const [dtType, badDate] of [
+    ["Date", new Date("2026-10-05T12:00:00.000Z")],
+    ["Date", new Date("2026-10-05T00:00:00.001Z")],
+    ["Date", new Date("1969-12-31T00:00:00.000Z")],
+    ["Date32", new Date("1969-12-31T23:59:59.500Z")],
+    ["Date32", new Date("1899-12-31T00:00:00.000Z")],
+    ["Date", "02026-10-05"],
+  ] as const) {
+    assert.equal(refusal(() => bindVal(dtType, badDate)).code, "E-TYPE", `${dtType} must reject ${String(badDate)}`);
+  }
+
+  // 3. Valid ISO instants with .000Z, trailing-zero fractions, HH:MMZ, and ±HHMM match src/value.ts (S15).
+  for (const iso of [
+    "2026-10-05T14:30:00Z",
+    "2026-10-05 14:30:00Z",
+    "2026-10-05T16:30:00+02:00",
+    "2026-10-05T16:30:00+0200",
+    "2026-10-05T14:30Z",
+    "2026-10-05T14:30+00:00",
+    "2026-10-05T14:30:00.000Z",
+  ]) {
+    assert.equal(bindVal("DateTime('UTC')", iso), canonical(iso, tImpl.DateTime("UTC").rt), `DateTime parity for ${iso}`);
+  }
+  for (const iso of [
+    "2026-10-05T14:30:00.250Z",
+    "2026-10-05T14:30:00.25Z",
+    "2026-10-05T09:30:00.2500-0500",
+  ]) {
+    assert.equal(bindVal("DateTime64(3, 'UTC')", iso), canonical(iso, tImpl.DateTime64(3, "UTC").rt), `DateTime64(3) parity for ${iso}`);
+  }
+  assert.equal(refusal(() => bindVal("DateTime('UTC')", "2026-10-05T14:30:00.5Z")).code, "E-TYPE");
+  assert.equal(refusal(() => bindVal("DateTime64(3, 'UTC')", "2026-10-05T14:30:00.0001Z")).code, "E-TYPE");
+  assert.equal(refusal(() => bindVal("DateTime('UTC')", "2026-10-05T14:30")).code, "E-TYPE");
+
+  // 4. Decimal enforces S23: rejects floats, unsafe ints, "+1", overflow; normalizes canonical text matching src/value.ts.
+  const decVal = { unscaled: -150n, scale: 2, toNumber: () => -1.5, toFixed: () => "-1.50", toJSON: () => "-1.50" };
+  for (const okDec of [7, 7n, "1.5", "01.500000", "-0.00", "0.00010", decVal]) {
+    assert.equal(bindVal("Decimal(18, 4)", okDec), canonical(okDec, tImpl.Decimal(18, 4).rt), `Decimal parity for ${String(okDec)}`);
+  }
+  for (const badDec of [1.5, 0.1, 2 ** 53, NaN, Infinity, "+1", "1e3", ".5", "1.", "1.00001", "100000000000000"]) {
+    assert.equal(refusal(() => bindVal("Decimal(18, 4)", badDec)).code, "E-TYPE", `Decimal must reject ${String(badDec)}`);
+  }
+
+  // 5. LowCardinality(Nullable(T)) accepts null while non-nullable LowCardinality(T) rejects null.
+  assert.equal(bindVal("LowCardinality(Nullable(String))", null), null);
+  assert.equal(bindVal("LowCardinality(Nullable(String))", "ok"), "ok");
+  assert.equal(bindVal("SimpleAggregateFunction(anyLast, Nullable(Int32))", null), null);
+  assert.deepEqual(bindVal("Array(LowCardinality(Nullable(String)))", ["a", null, "b"]), ["a", null, "b"]);
+  assert.equal(refusal(() => bindVal("LowCardinality(String)", null)).code, "E-TYPE");
+
+  // 6. Strict IPv4 & RFC 5952 IPv6 validation and canonicalization matching src/value.ts.
+  for (const okV6 of [
+    "2001:db8::1",
+    "2001:DB8::1",
+    "2001:0db8:0000:0000:0000:0000:0000:0001",
+    "0:0:0:0:0:0:0:0",
+    "::FFFF:102:304",
+    "::ffff:1.2.3.4",
+    "64:ff9b::1.2.3.4",
+  ]) {
+    assert.equal(bindVal("IPv6", okV6), canonical(okV6, tImpl.IPv6.rt), `IPv6 parity for ${okV6}`);
+  }
+  for (const badV6 of [
+    "1.2.3.4",
+    "1::2::3",
+    ":::",
+    "12345::",
+    "1:2:3:4:5:6:7",
+    "1:2:3:4:5:6:7:8:9",
+    "1:2:3:4:5:6:7:8::",
+    "::ffff:1.2.3.256",
+    "::g",
+    "::1%eth0",
+    "",
+  ]) {
+    assert.equal(refusal(() => bindVal("IPv6", badV6)).code, "E-TYPE", `IPv6 must reject ${JSON.stringify(badV6)}`);
+  }
+  assert.equal(bindVal("IPv4", "192.168.0.1"), "192.168.0.1");
+  assert.equal(refusal(() => bindVal("IPv4", "001.2.3.4")).code, "E-TYPE");
+  assert.equal(refusal(() => bindVal("IPv4", "256.0.0.1")).code, "E-TYPE");
+
+  // Gateway rejects JSON float for Decimal(10, 2) with HTTP 400 E-TYPE and accepts LowCardinality(Nullable(String)) null (both JSON and wire \N)!
+  const gwSql = "SELECT `id` FROM `app`.`orders` WHERE `px` <= {px:Decimal(10, 2)} AND (`tag` = {tag:LowCardinality(Nullable(String))} OR (isNull(`tag`) AND isNull({tag:LowCardinality(Nullable(String))})))";
+  const gwParams = [
+    { name: "px", type: "Decimal(10, 2)", required: true },
+    { name: "tag", type: "LowCardinality(Nullable(String))", required: true },
+  ] as const;
+  const gwHash = sha256Hex(JSON.stringify({ sql: gwSql, parameters: gwParams, settings: [] }));
+  const gwRoute = `/q/${gwHash}`;
+  const gwSpec = [{ hash: gwHash, alias: "gwQ", route: gwRoute, format: "RowBinaryWithNamesAndTypes", sql: gwSql, parameters: gwParams, settings: [] }];
+  const capturedParams: Record<string, string>[] = [];
+  const gw = createSealedHandler(gwSpec as never, {
+    url: "https://ch.internal.invalid",
+    fetch: (async (input) => {
+      const u = new URL(String(input));
+      const p: Record<string, string> = {};
+      for (const [k, v] of u.searchParams.entries()) if (k.startsWith("param_")) p[k.slice(6)] = v;
+      capturedParams.push(p);
+      return new Response(new Uint8Array([0]), { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+  const badFloatRes = await gw(
+    new Request(`https://app.example${gwRoute}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ px: 1.5, tag: null }),
+    }),
+  );
+  assert.equal(badFloatRes.status, 400);
+  assert.equal((await badFloatRes.json() as { code: string }).code, "E-TYPE");
+
+  const okNullRes = await gw(
+    new Request(`https://app.example${gwRoute}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ px: "1.5", tag: null }),
+    }),
+  );
+  assert.equal(okNullRes.status, 200);
+
+  const okWireNullRes = await gw(
+    new Request(`https://app.example${gwRoute}?param_px=1.5&param_tag=${encodeURIComponent("\\N")}`),
+  );
+  assert.equal(okWireNullRes.status, 200);
+  assert.deepEqual(capturedParams, [
+    { px: "1.50", tag: "\\N" },
+    { px: "1.50", tag: "\\N" },
+  ]);
+});
+
+test("L8, L11 [fixture]: #665 (M-24) createSealedHandler() handles Array(String) '[' query values, invokes onError on authorize() 500s, classifies logComment() throws as 500 E-INTERNAL, and blocks reserved key spoofing", async () => {
+  const tbl = tableRef("app", "items", {
+    id: t.UInt32,
+    tag: t.String,
+    num: t.UInt32,
+    status: t.Enum("open", "closed"),
+  });
+  const q = tbl
+    .filter((r) => [
+      r.tag.isIn(param.optional("tags")),
+      r.num.isIn(param.optional("nums")),
+      r.status.eq(param.optional("status")),
+    ])
+    .select("id");
+  const sealed = seal({ q }, { target: "endpoints" });
+  const ep = sealed.manifest.queries[0] as { readonly route: string; readonly hash: string };
+  const route = ep.route;
+
+  // 1. REST query param for Array(String) starting with '[' falls back to scalar string element when JSON.parse fails.
+  const seenUpstream: { params: Record<string, string>; logComment: string | null }[] = [];
+  const restHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    logComment: () => ({
+      chdf: "SPOOFED_CHDF",
+      endpoint: "SPOOFED_EP",
+      hash: "0".repeat(64),
+      trace: "ok-trace",
+    }),
+    fetch: (async (input) => {
+      const u = new URL(String(input));
+      const p: Record<string, string> = {};
+      for (const [k, v] of u.searchParams.entries()) if (k.startsWith("param_")) p[k.slice(6)] = v;
+      seenUpstream.push({ params: p, logComment: u.searchParams.get("log_comment") });
+      return new Response(new Uint8Array([0]), { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+
+  const rBracket = await restHandler(new Request(`https://app.example${route}?tags=${encodeURIComponent("[vip]")}`));
+  assert.equal(rBracket.status, 200);
+  assert.equal(seenUpstream[0]!.params["tags"], "['[vip]']");
+
+  // Reserved logComment keys chdf, endpoint, hash must NOT be spoofed while safe custom keys survive.
+  const lc = JSON.parse(seenUpstream[0]!.logComment!) as Record<string, unknown>;
+  assert.equal(lc["chdf"], "sealed");
+  assert.equal(lc["endpoint"], "q");
+  assert.equal(lc["hash"], ep.hash);
+  assert.equal(lc["trace"], "ok-trace");
+
+  // Valid JSON array and repeated params still work; invalid JSON array on non-string Array(UInt32) still fails 400 E-TYPE.
+  const rJsonArr = await restHandler(new Request(`https://app.example${route}?tags=${encodeURIComponent('["a","b"]')}`));
+  assert.equal(rJsonArr.status, 200);
+  assert.equal(seenUpstream[1]!.params["tags"], "['a','b']");
+
+  const rRepeated = await restHandler(new Request(`https://app.example${route}?tags=${encodeURIComponent("[vip]")}&tags=${encodeURIComponent("[pro]")}`));
+  assert.equal(rRepeated.status, 200);
+  assert.equal(seenUpstream[2]!.params["tags"], "['[vip]','[pro]']");
+
+  const rBadNums = await restHandler(new Request(`https://app.example${route}?nums=${encodeURIComponent("[abc]")}`));
+  assert.equal(rBadNums.status, 400);
+  assert.equal((await rBadNums.json() as { code: string }).code, "E-TYPE");
+
+  // 2. All authorize() 500 E-INTERNAL defect paths invoke onError (not onResponse) with status 500 and never call ClickHouse.
+  const badAuthReturns: unknown[] = [
+    "not-an-object",
+    JSON.parse('{"__proto__":"evil"}'),
+    { undeclared: "SECRET_UNDECLARED" },
+    { status: "SECRET_BAD_ENUM" },
+  ];
+  let leakedUpstreamCalls = 0;
+  for (const badReturn of badAuthReturns) {
+    const errEvents: unknown[] = [];
+    const resEvents: unknown[] = [];
+    const badAuthGw = createSealedHandler(sealed.serverArtifact, {
+      url: "https://ch.internal.invalid",
+      authorize: () => badReturn as never,
+      onError: (ev) => errEvents.push(ev),
+      onResponse: (ev) => resEvents.push(ev),
+      fetch: (async () => {
+        leakedUpstreamCalls++;
+        return new Response(new Uint8Array([0]), { status: 200 });
+      }) as typeof globalThis.fetch,
+    });
+    const res = await badAuthGw(new Request(`https://app.example${route}`));
+    assert.equal(res.status, 500);
+    const body = await res.text();
+    assert.equal((JSON.parse(body) as { code: string }).code, "E-INTERNAL");
+    assert.doesNotMatch(body, /SECRET_UNDECLARED|SECRET_BAD_ENUM/);
+    assert.equal(errEvents.length, 1, "authorize() 500 defect must invoke onError");
+    assert.equal((errEvents[0] as { status: number; error: unknown }).status, 500);
+    assert.ok((errEvents[0] as { error: unknown }).error instanceof Error);
+    assert.equal(resEvents.length, 0);
+  }
+
+  // 3. Throwing logComment() is classified as 500 E-INTERNAL (NEVER 502 E-NETWORK), invokes onError, sanitizes secrets, and makes 0 upstream calls.
+  const lcErrEvents: unknown[] = [];
+  const lcThrowGw = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    exposeUpstreamErrors: true, // Must STILL sanitize internal logComment() errors!
+    logComment: () => {
+      throw new Error("logComment exploded with SECRET_INTERNAL_TOKEN");
+    },
+    onError: (ev) => lcErrEvents.push(ev),
+    fetch: (async () => {
+      leakedUpstreamCalls++;
+      return new Response(new Uint8Array([0]), { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+  const rLcThrow = await lcThrowGw(new Request(`https://app.example${route}`));
+  assert.equal(rLcThrow.status, 500);
+  const lcBody = await rLcThrow.text();
+  assert.deepEqual(JSON.parse(lcBody), { code: "E-INTERNAL", message: "Failed to build log comment." });
+  assert.doesNotMatch(lcBody, /SECRET_INTERNAL_TOKEN|Upstream/);
+  assert.equal(lcErrEvents.length, 1);
+  assert.equal((lcErrEvents[0] as { status: number; error: Error }).status, 500);
+  assert.match((lcErrEvents[0] as { error: Error }).error.message, /SECRET_INTERNAL_TOKEN/);
+  assert.equal(leakedUpstreamCalls, 0);
+});
+
+test("L9, L11 [fixture]: #665 (L-10) createSealedHandler({ cacheableGet: 'wait' }) scopes wait_end_of_query=1 strictly to cacheable GET requests", async () => {
+  const tbl = tableRef("app", "events", { id: t.UInt32 });
+  const cachedQ = tbl.select("id").cached("2m");
+  const uncachedQ = tbl.select("id").limit(5);
+  const sealed = seal({ cachedQ, uncachedQ }, { target: "endpoints" });
+  const cachedRoute = (sealed.manifest.queries.find((q) => q.alias === "cachedQ") as { readonly route: string }).route;
+  const uncachedRoute = (sealed.manifest.queries.find((q) => q.alias === "uncachedQ") as { readonly route: string }).route;
+
+  const seenWait: (string | null)[] = [];
+  const gw = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    cacheableGet: "wait",
+    fetch: (async (input) => {
+      const u = new URL(String(input));
+      seenWait.push(u.searchParams.get("wait_end_of_query"));
+      return new Response(new Uint8Array([0]), { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+
+  // 1. Cacheable GET (has cacheTtlSeconds > 0): sends wait_end_of_query=1 and emits max-age.
+  const r1 = await gw(new Request(`https://app.example${cachedRoute}`, { method: "GET" }));
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get("cache-control"), "public, max-age=120");
+
+  // 2. Non-cacheable GET (no cacheTtlSeconds): must NOT send wait_end_of_query=1 and emits no-store.
+  const r2 = await gw(new Request(`https://app.example${uncachedRoute}`, { method: "GET" }));
+  assert.equal(r2.status, 200);
+  assert.equal(r2.headers.get("cache-control"), "no-store");
+
+  // 3. POST to cacheable endpoint: must NOT send wait_end_of_query=1 and emits no-store.
+  const r3 = await gw(new Request(`https://app.example${cachedRoute}`, { method: "POST" }));
+  assert.equal(r3.status, 200);
+  assert.equal(r3.headers.get("cache-control"), "no-store");
+
+  // 4. POST to non-cacheable endpoint: must NOT send wait_end_of_query=1 and emits no-store.
+  const r4 = await gw(new Request(`https://app.example${uncachedRoute}`, { method: "POST" }));
+  assert.equal(r4.status, 200);
+  assert.equal(r4.headers.get("cache-control"), "no-store");
+
+  assert.deepEqual(seenWait, ["1", null, null, null]);
 });
 
 

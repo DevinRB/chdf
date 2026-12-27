@@ -4,7 +4,7 @@
 
 import type { Duration, FixedDuration } from "../spec/contracts.ts";
 import { illFormed } from "./classify.ts";
-import { formatDecimal, isDateValue, isDecimalValue, isInstantValue, scaleInstantTicksExact } from "./dtype.ts";
+import { canonicalIpv6, formatDecimal, IPV4_RE, isDateValue, isDecimalValue, isInstantValue, scaleInstantTicksExact } from "./dtype.ts";
 import { fail, nearest } from "./errors.ts";
 import type { RType } from "./types.ts";
 
@@ -163,46 +163,12 @@ function day(value: unknown, rt: RType, what: string): string {
   return String(days);
 }
 
-const OCTET = "(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
-const IPV4 = new RegExp(`^${OCTET}\\.${OCTET}\\.${OCTET}\\.${OCTET}$`);
-
-/** RFC 5952: lower case, no leading zeros, the first longest run of zero groups as `::`, and an IPv4-mapped tail dotted. */
-function ipv6(text: string): string | undefined {
-  let source = text.toLowerCase();
-  const dotted = /^(.*:)([\d.]+)$/.exec(source);
-  if (dotted?.[2]?.includes(".")) {
-    const quad = IPV4.exec(dotted[2]);
-    if (!quad) return undefined;
-    source = `${dotted[1]}${((+quad[1]! << 8) | +quad[2]!).toString(16)}:${((+quad[3]! << 8) | +quad[4]!).toString(16)}`;
-  }
-  const halves = source.split("::");
-  const part = (half: string | undefined): string[] => (half ? half.split(":") : []);
-  const head = part(halves[0]);
-  const tail = part(halves[1]);
-  const missing = 8 - head.length - tail.length;
-  if (halves.length > 2 || (halves.length === 2 ? missing < 1 : missing !== 0)) return undefined;
-  const groups = [...head, ...new Array<string>(missing).fill("0"), ...tail];
-  if (!groups.every((group) => /^[0-9a-f]{1,4}$/.test(group))) return undefined;
-  const n = groups.map((group) => parseInt(group, 16));
-  let best = -1;
-  let length = 1;
-  for (let i = 0; i < 8; i++) {
-    let j = i;
-    while (n[j] === 0) j++;
-    if (j - i > length) [best, length] = [i, j - i];
-    if (j > i) i = j;
-  }
-  const out = n.map((group) => group.toString(16));
-  if (best === 0 && length === 5 && n[5] === 0xffff) out.splice(6, 2, `${n[6]! >> 8}.${n[6]! & 255}.${n[7]! >> 8}.${n[7]! & 255}`);
-  return best < 0 ? out.join(":") : `${out.slice(0, best).join(":")}::${out.slice(best + length).join(":")}`;
-}
-
 /** Text types. Each has one spelling too: a UUID in lower case, an address in its shortest form, a FixedString at its full width. */
 function text(value: unknown, rt: RType, what: string): string {
   if (typeof value !== "string") return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not a string.`);
   const refuse = (): never => fail("E-TYPE", `${what} has type ${rt.text}, but ${show(value)} is not a valid ${rt.text}.`);
   if (rt.kind === "uuid") return /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value) ? value.toLowerCase() : refuse();
-  if (rt.kind === "ip") return (rt.text === "IPv4" ? (IPV4.test(value) ? value : undefined) : ipv6(value)) ?? refuse();
+  if (rt.kind === "ip") return (rt.text === "IPv4" ? (IPV4_RE.test(value) ? value : undefined) : canonicalIpv6(value)) ?? refuse();
   if (illFormed(value)) fail("E-TYPE", `${what}: string contains an unpaired UTF-16 surrogate and cannot be encoded as UTF-8.`);
   const fixed = /^FixedString\((\d+)\)$/.exec(rt.text);
   if (!fixed) return value;
