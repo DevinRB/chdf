@@ -897,3 +897,221 @@ test("§4.5, L2, L14/observed [fixture]: Connection.observe() and connect({ obse
   await conn.disconnect();
   assert.equal((await refusalAsync(() => conn.observe([]))).code, "E-OFFLINE");
 });
+
+test("§11.1, L6 [fixture]: H-10 empty 0-part MergeTree EXPLAIN ESTIMATE reports 0 rows instead of unknown while non-MergeTree and malformed responses remain unknown (#656)", async () => {
+  const keys = { sorting: false, primary: false, partition: false, sampling: false };
+  const idCol = { name: "id", position: 1, typeText: "Int32", dtype: { kind: "int" as const, bits: 32 as const, signed: true }, keys, domain: {} };
+  const tables: CatalogSnapshot["tables"] = [
+    { database: "market", table: "mt_empty", engine: "MergeTree", sortingKey: ["id"], primaryKey: ["id"], rows: "0", columns: [idCol], constraints: [], roles: { inferred: {}, annotated: {} } },
+    { database: "market", table: "rmt_empty", engine: "ReplacingMergeTree", sortingKey: ["id"], primaryKey: ["id"], rows: "0", columns: [idCol], constraints: [], roles: { inferred: {}, annotated: {} } },
+    { database: "market", table: "mt_full", engine: "MergeTree", sortingKey: ["id"], primaryKey: ["id"], rows: "50", columns: [idCol], constraints: [], roles: { inferred: {}, annotated: {} } },
+    { database: "market", table: "mem_empty", engine: "Memory", sortingKey: [], primaryKey: [], rows: "0", columns: [idCol], constraints: [], roles: { inferred: {}, annotated: {} } },
+  ];
+  const snap: CatalogSnapshot = {
+    snapshotVersion: "0.5",
+    serverVersion: "26.12.0.0",
+    pulledAt: "2026-12-27T00:00:00Z",
+    catalogVersion: versionOf(tables),
+    tables,
+    dictionaries: [],
+  };
+
+  let estimatePayload: () => Uint8Array = () => rbEstimate([]);
+  const caps = defaultCapabilities({ codec: "row_binary" });
+  const tr: Transport = {
+    kind: "mock",
+    probe: async () => ({ capabilities: caps, catalog: snap }),
+    execute: async (req) => {
+      const q = req.query as CompiledQuery;
+      if (q.sql.startsWith("EXPLAIN ESTIMATE ")) {
+        return { codec: "row_binary", batches: oneChunk(estimatePayload()) };
+      }
+      return { codec: "row_binary", batches: oneChunk(rbInt32("id", [])) };
+    },
+  };
+  const conn = buildConnection(snap, caps, tr, { budget: { guardMode: "preflight", maxScanRows: 100, onUnknown: "deny" } });
+  const db = conn.db as unknown as Record<string, Record<string, any>>;
+
+  // 1. Empty 0-part MergeTree and ReplacingMergeTree with 0-row EXPLAIN ESTIMATE -> rows=0n, unknown=[], collect() allowed!
+  const estEmpty = await db["market"]!["mt_empty"]!.estimate();
+  assert.equal(estEmpty.rows, 0n);
+  assert.equal(estEmpty.parts, 0);
+  assert.equal(estEmpty.marks, 0n);
+  assert.deepEqual(estEmpty.unknown, []);
+  assert.equal((await db["market"]!["mt_empty"]!.collect()).numRows, 0);
+  assert.deepEqual((await db["market"]!["rmt_empty"]!.estimate()).unknown, []);
+  assert.equal((await db["market"]!["rmt_empty"]!.collect()).numRows, 0);
+
+  // 2. Empty Memory table (non-MergeTree, even with rows="0") stays unknown and is blocked by onUnknown: "deny"!
+  const estMem = await db["market"]!["mem_empty"]!.estimate();
+  assert.deepEqual(estMem.unknown, ["market.mem_empty"]);
+  assert.equal((await refusalAsync(() => db["market"]!["mem_empty"]!.collect())).code, "E-BUDGET");
+
+  // 3. Non-empty MergeTree returning 0 rows from EXPLAIN ESTIMATE remains unknown (never silently bypassed).
+  const estFullUnknown = await db["market"]!["mt_full"]!.estimate();
+  assert.deepEqual(estFullUnknown.unknown, ["market.mt_full"]);
+  assert.equal((await refusalAsync(() => db["market"]!["mt_full"]!.collect())).code, "E-BUDGET");
+
+  // 4. Join of empty MergeTree + non-empty MergeTree (EXPLAIN ESTIMATE emits only mt_full) -> unknown=[]!
+  estimatePayload = () => rbEstimate([{ db: "market", table: "mt_full", parts: 1, rows: 50n, marks: 1n }]);
+  const estJoinMt = await db["market"]!["mt_empty"]!.join(db["market"]!["mt_full"]!, { on: "id" }).estimate();
+  assert.deepEqual(estJoinMt.unknown, []);
+  assert.equal(estJoinMt.rows, 50n);
+
+  // 5. Join of empty MergeTree + Memory -> only Memory is listed in unknown.
+  estimatePayload = () => rbEstimate([]);
+  const estJoinMem = await db["market"]!["mt_empty"]!.join(db["market"]!["mem_empty"]!, { on: "id" }).estimate();
+  assert.deepEqual(estJoinMem.unknown, ["market.mem_empty"]);
+  assert.equal((await refusalAsync(() => db["market"]!["mt_empty"]!.join(db["market"]!["mem_empty"]!, { on: "id" }).collect())).code, "E-BUDGET");
+
+  // 6. Malformed EXPLAIN ESTIMATE schema (missing required 5 columns) treats even empty MergeTree as unknown!
+  estimatePayload = () => rbInt32("unexpected", []);
+  const estBad = await db["market"]!["mt_empty"]!.estimate();
+  assert.deepEqual(estBad.unknown, ["market.mt_empty"]);
+  assert.equal((await refusalAsync(() => db["market"]!["mt_empty"]!.collect({ cache: "bypass" }))).code, "E-BUDGET");
+  await conn.disconnect();
+
+  // 7. Live ClickHouse check (if server is reachable).
+  const liveUrl = process.env["CHDF_ENGINE_URL"] ?? "http://127.0.0.1:28123";
+  let reachable = false;
+  try {
+    reachable = (await fetch(`${liveUrl}/?query=SELECT+1`)).ok;
+  } catch {
+    reachable = false;
+  }
+  if (!reachable) return;
+
+  const dbName = `chdf_h10_656_${process.pid}`;
+  const execHttp = async (statement: string): Promise<void> => {
+    const res = await fetch(liveUrl, { method: "POST", body: statement });
+    if (!res.ok) throw new Error(`ClickHouse HTTP ${res.status}: ${await res.text()}`);
+  };
+  try {
+    await execHttp(`DROP DATABASE IF EXISTS ${dbName}`);
+    await execHttp(`CREATE DATABASE ${dbName}`);
+    await execHttp(`CREATE TABLE ${dbName}.mt_empty (id Int32, s String) ENGINE = MergeTree ORDER BY id`);
+    await execHttp(`CREATE TABLE ${dbName}.mem_empty (id Int32) ENGINE = Memory`);
+    await execHttp(`CREATE TABLE ${dbName}.mem_full (id Int32) ENGINE = Memory`);
+    await execHttp(`INSERT INTO ${dbName}.mem_full VALUES (1), (2)`);
+
+    const liveConn = await connect({
+      url: liveUrl,
+      databases: [dbName],
+      budget: { guardMode: "preflight", maxScanRows: 100, onUnknown: "deny" },
+    });
+    try {
+      const liveDb = liveConn.db as Record<string, Record<string, any>>;
+      const liveEstEmpty = await liveDb[dbName]!["mt_empty"]!.estimate();
+      assert.equal(liveEstEmpty.rows, 0n);
+      assert.equal(liveEstEmpty.parts, 0);
+      assert.deepEqual(liveEstEmpty.unknown, []);
+      assert.equal((await liveDb[dbName]!["mt_empty"]!.collect()).numRows, 0);
+
+      // Non-MergeTree tables remain blocked by onUnknown: "deny".
+      assert.equal((await refusalAsync(() => liveDb[dbName]!["mem_empty"]!.collect())).code, "E-BUDGET");
+      assert.equal((await refusalAsync(() => liveDb[dbName]!["mem_full"]!.collect())).code, "E-BUDGET");
+      assert.equal((await refusalAsync(() => liveConn.query(sql`SELECT number FROM system.numbers LIMIT 2`).collect())).code, "E-BUDGET");
+
+      // Inserting rows into previously empty MergeTree picks up live EXPLAIN ESTIMATE counts immediately.
+      await execHttp(`INSERT INTO ${dbName}.mt_empty VALUES (1, 'a'), (2, 'b'), (3, 'c')`);
+      const afterInsert = await liveDb[dbName]!["mt_empty"]!.estimate();
+      assert.equal(afterInsert.rows, 3n);
+      assert.deepEqual(afterInsert.unknown, []);
+      assert.equal(
+        (await refusalAsync(() => liveDb[dbName]!["mt_empty"]!.collect({ budget: { guardMode: "preflight", maxScanRows: 1, onUnknown: "deny" }, cache: "bypass" }))).code,
+        "E-BUDGET",
+      );
+    } finally {
+      await liveConn.disconnect();
+    }
+  } finally {
+    await execHttp(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+
+test("§9.7, §11.2, L6 [fixture]: M-06 concurrent in-flight dedup and MemoryCache hits give each caller an independent DetachState and transfer-safe buffers (#656)", async () => {
+  const snap = mockSnapshot("10");
+  const caps = defaultCapabilities({ codec: "row_binary" });
+  let execCount = 0;
+  let releaseExec: (() => void) | undefined;
+  let gate: Promise<void> | undefined;
+
+  const tr: Transport = {
+    kind: "mock",
+    probe: async () => ({ capabilities: caps, catalog: snap }),
+    execute: async () => {
+      execCount++;
+      const cur = execCount;
+      if (gate) await gate;
+      return { codec: "row_binary", batches: oneChunk(rbInt32("id", [cur * 10, cur * 10 + 1])) };
+    },
+  };
+
+  const conn = buildConnection(snap, caps, tr);
+  const trades = (conn.db as unknown as { market: { trades: any } }).market.trades;
+
+  // 1. Concurrent uncached in-flight dedup: Caller A detaches synchronously (and transfers ArrayBuffers!) without breaking Caller B.
+  gate = new Promise<void>((resolve) => {
+    releaseExec = resolve;
+  });
+  const qUncached = trades.select("id");
+  const pA = qUncached.collect().then((tblA: any) => {
+    const bufs = tblA.detach();
+    // Simulate Worker transfer neutering the returned ArrayBuffers.
+    structuredClone(bufs, { transfer: [...bufs] });
+    assert.throws(() => tblA.numRows, (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+    return tblA;
+  });
+  const pB = qUncached.collect();
+  releaseExec!();
+  const [tblA, tblB] = await Promise.all([pA, pB]);
+  assert.equal(execCount, 1, "concurrent callers must share one wire execution");
+  assert.equal(tblB.meta.cache, "inflight");
+  assert.equal(tblB.numRows, 2);
+  assert.deepEqual(tblB.col("id").toArray(), [10, 11]);
+  assert.throws(() => tblA.toObjects(), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+  const bufsB = tblB.detach();
+  assert.ok(bufsB.length > 0);
+  assert.throws(() => tblB.numRows, (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+
+  // 2. MemoryCache hits: detaching one hit evicts the cache entry & subtracts bytes, while peer handles stay live and readable!
+  gate = undefined;
+  const qCached = trades.select("id").cached("60s");
+  const r1 = await qCached.collect();
+  const r2 = await qCached.collect();
+  const r3 = await qCached.collect();
+  assert.equal(execCount, 2);
+  assert.equal(r1.meta.cache, "none");
+  assert.equal(r2.meta.cache, "memory");
+  assert.equal(r3.meta.cache, "memory");
+  assert.equal(conn.cache.stats().entries, 1);
+
+  const r2Bufs = r2.detach();
+  structuredClone(r2Bufs, { transfer: [...r2Bufs] });
+  assert.throws(() => r2.numRows, (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+  assert.equal(conn.cache.stats().entries, 0, "detaching a cached handle must evict the memory cache entry");
+  assert.equal(conn.cache.stats().bytes, 0, "detaching a cached handle must subtract its bytes immediately");
+
+  // Peers r1 and r3 remain completely live & unaffected!
+  assert.deepEqual(r1.col("id").toArray(), [20, 21]);
+  assert.deepEqual(r3.col("id").toArray(), [20, 21]);
+
+  // Re-populating the cache and detaching a stale peer (r3) must NOT evict the new entry (r4)!
+  const r4 = await qCached.collect();
+  assert.equal(execCount, 3);
+  assert.equal(r4.meta.cache, "none");
+  assert.equal(conn.cache.stats().entries, 1);
+  r3.detach();
+  assert.equal(conn.cache.stats().entries, 1, "detaching stale old handle must not evict refreshed cache entry");
+  const r5 = await qCached.collect();
+  assert.equal(r5.meta.cache, "memory");
+  assert.deepEqual(r5.col("id").toArray(), [30, 31]);
+
+  // Detaching r1 does not affect r4 or r5 either.
+  r1.detach();
+  assert.deepEqual(r4.col("id").toArray(), [30, 31]);
+  assert.deepEqual(r5.col("id").toArray(), [30, 31]);
+
+  await conn.disconnect();
+});
+

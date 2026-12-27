@@ -1574,4 +1574,160 @@ test("L1, L8, L10 [fixture]: Frame.exists()/count(), inline params on sql() and 
   }
 });
 
+test("L5, L8/wire [fixture]: M-03 conn.inline() formats unnamed, named, nested, and composite Tuple columns and reads sparse prototype-named keys with Object.hasOwn (#656)", async () => {
+  const { transport } = createChdbTransport("row_binary");
+  const conn = buildConnection(emptySnapshot(), defaultCapabilities({ codec: "row_binary" }), transport);
+
+  // 1. Unnamed, named (object, sparse nullable object, positional array), 1-elem, nested, Array(Tuple), Map(String, Tuple), Date/DateTime64/Decimal/Bool/Float64/Int64 & prototype-named tuple fields
+  const tupFrame = conn.inline(
+    [
+      {
+        id: 1,
+        u: [10, "hello tuple"] as const,
+        n: { x: 100, y: "named" },
+        one: [7] as const,
+        nested: [1, ["inner", 1.5] as const] as const,
+        arr: [[1, "p"] as const, [2, "q"] as const],
+        mp: new Map<string, readonly [number, string | null]>([["k1", [5, "v1"]], ["k2", [6, null]]]),
+        rich: ["2026-01-02", "2026-01-02T03:04:05.678Z", "12.34", true, 9007199254740993n] as const,
+        protoTup: { constructor: 11, toString: "own" },
+      },
+      {
+        id: 2,
+        u: [20, "ok"] as const,
+        n: { x: 200 } as unknown as { readonly x: number; readonly y: string | null },
+        one: [8] as const,
+        nested: [2, ["nan", Number.NaN] as const] as const,
+        arr: [],
+        mp: {},
+        rich: ["2026-01-03", "2026-01-03T00:00:00.000Z", "-0.50", false, -9007199254740993n] as const,
+        protoTup: { constructor: 22 } as unknown as { readonly constructor: number; readonly toString: string | null },
+      },
+      {
+        id: 3,
+        u: [30, "third"] as const,
+        n: [300, null] as const,
+        one: [9] as const,
+        nested: [3, ["inf", Number.POSITIVE_INFINITY] as const] as const,
+        arr: [[3, "r"] as const],
+        mp: { k3: [7, "v3"] as const },
+        rich: ["2026-01-04", "2026-01-04T12:00:00.000Z", "99.99", true, 0n] as const,
+        protoTup: [33, null] as const,
+      },
+    ],
+    {
+      id: t.Int32,
+      u: t.Tuple(t.Int32, t.String),
+      n: t.Tuple({ x: t.Int32, y: t.Nullable(t.String) }),
+      one: t.Tuple(t.Int32),
+      nested: t.Tuple(t.Int32, t.Tuple(t.String, t.Nullable(t.Float64))),
+      arr: t.Array(t.Tuple(t.Int32, t.String)),
+      mp: t.Map(t.String, t.Tuple(t.Int32, t.Nullable(t.String))),
+      rich: t.Tuple(t.Date32, t.DateTime64(3, "UTC"), t.Decimal(10, 2), t.Bool, t.Int64),
+      protoTup: t.Tuple({ constructor: t.Int32, toString: t.Nullable(t.String) }),
+    },
+  );
+  const res = await tupFrame.sortBy("id").collect();
+  assert.equal(res.numRows, 3);
+  assert.deepEqual(res.col("u").get(0), [10, "hello tuple"]);
+  assert.deepEqual(res.col("n").get(0), [100, "named"]);
+  assert.deepEqual(res.col("n").get(1), [200, null]);
+  assert.deepEqual(res.col("n").get(2), [300, null]);
+  assert.deepEqual(res.col("one").toArray(), [[7], [8], [9]]);
+  assert.deepEqual(res.col("nested").get(0), [1, ["inner", 1.5]]);
+  assert.equal(Number.isNaN((res.col("nested").get(1) as readonly [number, readonly [string, number | null]])[1][1]), true);
+  assert.equal((res.col("nested").get(2) as readonly [number, readonly [string, number | null]])[1][1], Number.POSITIVE_INFINITY);
+  assert.deepEqual(res.col("arr").toArray(), [[[1, "p"], [2, "q"]], [], [[3, "r"]]]);
+  assert.equal((res.col("rich").get(0) as readonly unknown[])[4], 9007199254740993n);
+  assert.equal((res.col("rich").get(1) as readonly unknown[])[4], -9007199254740993n);
+  assert.deepEqual(res.col("protoTup").toArray(), [[11, "own"], [22, null], [33, null]]);
+
+  // Hostile strings inside Tuple format with ClickHouse tuple parentheses and SQL escapes (never array brackets).
+  const hostileTup = conn.inline([{ u: [10, "a'b\\c\nd\te\0f"] as const }], { u: t.Tuple(t.Int32, t.String) });
+  assert.equal(hostileTup.sql().params[0]!.value, "[((10,'a\\'b\\\\c\\nd\\te\\0f'))]");
+  const liveUrl = LIVE_URL ?? "http://127.0.0.1:28123";
+  let liveOk = false;
+  try {
+    liveOk = (await fetch(`${liveUrl}/?query=SELECT+1`)).ok;
+  } catch {
+    liveOk = false;
+  }
+  if (liveOk) {
+    const httpConn = await connect({ url: liveUrl, databases: ["default"] });
+    try {
+      const liveTup = await httpConn
+        .inline(
+          [{ id: 1, u: [10, "a'b\\c\nd\te\0f"] as const, n: { x: 7 } as unknown as { readonly x: number; readonly y: string | null } }],
+          {
+            id: t.Int32,
+            u: t.Tuple(t.Int32, t.String),
+            n: t.Tuple({ x: t.Int32, y: t.Nullable(t.String) }),
+          },
+        )
+        .collect();
+      assert.deepEqual(liveTup.col("u").get(0), [10, "a'b\\c\nd\te\0f"]);
+      assert.deepEqual(liveTup.col("n").get(0), [7, null]);
+    } finally {
+      await httpConn.disconnect();
+    }
+  }
+
+  // 2. Tuple validation rejections (wrong arity, unexpected/missing fields including prototype-named field, non-plain object).
+  assert.throws(
+    () => conn.inline([{ u: [1] as never }], { u: t.Tuple(t.Int32, t.String) }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  assert.throws(
+    () => conn.inline([{ n: { x: 1, extra: 2 } as never }], { n: t.Tuple({ x: t.Int32 }) }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  assert.throws(
+    () => conn.inline([{ n: { toString: "ok" } as never }], { n: t.Tuple({ constructor: t.Int32, toString: t.Nullable(t.String) }) }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  assert.throws(
+    () => conn.inline([{ n: new Date() as never }], { n: t.Tuple({ x: t.Int32 }) }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+
+  // 3. Sparse rows with prototype keys ("toString", "constructor", "valueOf", "hasOwnProperty") in BOTH 1-arg inferred & 2-arg explicit conn.inline().
+  type SparseProtoRow = {
+    readonly id: number;
+    readonly toString?: string;
+    readonly constructor?: number;
+    readonly valueOf?: boolean;
+    readonly hasOwnProperty?: string;
+  };
+  const protoInferred = await conn
+    .inline<SparseProtoRow>([
+      { id: 1, toString: "hello", constructor: 42, valueOf: true, hasOwnProperty: "yes" },
+      { id: 2 } as SparseProtoRow,
+    ])
+    .sortBy("id")
+    .collect();
+  assert.deepEqual(protoInferred.col("toString").toArray(), ["hello", null]);
+  assert.deepEqual(protoInferred.col("constructor").toArray(), [42, null]);
+  assert.deepEqual(protoInferred.col("valueOf").toArray(), [true, null]);
+  assert.deepEqual(protoInferred.col("hasOwnProperty").toArray(), ["yes", null]);
+
+  const protoExplicit = await conn
+    .inline(
+      [{ id: 1 } as never, { id: 2, toString: "s", constructor: 9 }],
+      { id: t.Int32, toString: t.Nullable(t.String), constructor: t.Nullable(t.Int32) },
+    )
+    .sortBy("id")
+    .collect();
+  assert.deepEqual(protoExplicit.col("toString").toArray(), [null, "s"]);
+  assert.deepEqual(protoExplicit.col("constructor").toArray(), [null, 9]);
+
+  // Missing non-nullable prototype-named column fails with E-TYPE ("is not Nullable") rather than reading Object.prototype.toString.
+  assert.throws(
+    () => conn.inline([{ id: 1 } as never], { id: t.Int32, toString: t.String }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && /not Nullable/.test(e.message),
+  );
+
+  await conn.disconnect();
+});
+
+
 
