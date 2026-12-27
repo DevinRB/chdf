@@ -6,11 +6,12 @@
 import type {
   ChDtype,
   ColumnStorage,
+  DateTimePrecision,
   ResultColumn,
   ResultMeta,
   Table,
 } from "../spec/contracts.ts";
-import { formatIpv4, formatIpv6Bytes, formatUuidBytes, parseDtype } from "./dtype.ts";
+import { civilDate, formatDecimal, formatIpv4, formatIpv6Bytes, formatUuidBytes, instantWire, parseDtype, splitTopLevel } from "./dtype.ts";
 import { fail } from "./errors.ts";
 import { failResultRowsBudget } from "./http-wire.ts";
 import {
@@ -27,6 +28,59 @@ import {
 } from "./result.ts";
 
 export { formatIpv4, formatIpv6Bytes, formatUuidBytes, parseDtype };
+
+let utf8Enc: TextEncoder | undefined;
+
+type JsonWireType =
+  | Exclude<ChDtype, { readonly kind: "array" | "map" | "tuple" | "nullable" | "lowCardinality" | "simpleAggregateFunction" }>
+  | { readonly kind: "nullable" | "lowCardinality" | "simpleAggregateFunction"; readonly inner: JsonWireType }
+  | { readonly kind: "array"; readonly item: JsonWireType }
+  | { readonly kind: "map"; readonly key: JsonWireType; readonly value: JsonWireType }
+  | { readonly kind: "tuple"; readonly elements: readonly { readonly name?: string; readonly dtype: JsonWireType }[] }
+  | { readonly kind: "nothing" }
+  | { readonly kind: "dynamic" }
+  | { readonly kind: "variant"; readonly types: readonly JsonWireType[] }
+  | { readonly kind: "jsonObj"; readonly typed: ReadonlyMap<string, JsonWireType> };
+
+type JsonNode =
+  | null
+  | boolean
+  | number
+  | bigint
+  | string
+  | { readonly raw: string }
+  | readonly JsonNode[]
+  | Map<string, JsonNode>;
+
+function parseJsonTypedPaths(typeText?: string): ReadonlyMap<string, JsonWireType> {
+  const out = new Map<string, JsonWireType>();
+  if (!typeText) return out;
+  const m = /^JSON\((.*)\)$/s.exec(typeText.trim());
+  if (!m) return out;
+  for (const part of splitTopLevel(m[1]!)) {
+    if (!part || part.includes("=") || /^SKIP\b/i.test(part)) continue;
+    const pm = /^(`(?:``|[^`])*`|[A-Za-z_][\w.]*)\s+(.+)$/s.exec(part);
+    if (!pm) continue;
+    const raw = pm[1]!;
+    const name = raw.startsWith("`") ? raw.slice(1, -1).replace(/``/g, "`") : raw;
+    out.set(name, parseDtype(pm[2]!));
+  }
+  return out;
+}
+
+function stringifyJsonNode(node: JsonNode): string {
+  if (node === null) return "null";
+  if (typeof node === "boolean") return node ? "true" : "false";
+  if (typeof node === "number") return Number.isFinite(node) ? String(node) : "null";
+  if (typeof node === "bigint") return node.toString();
+  if (typeof node === "string") return JSON.stringify(node);
+  if (Array.isArray(node)) return `[${node.map(stringifyJsonNode).join(",")}]`;
+  if (node instanceof Map) {
+    const keys = [...node.keys()].sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${stringifyJsonNode(node.get(k)!)}`).join(",")}}`;
+  }
+  return (node as { readonly raw: string }).raw;
+}
 
 /** Grow a byte buffer to at least `need` bytes. */
 const grow = <T extends Uint8Array<ArrayBuffer> | Int32Array<ArrayBuffer>>(buf: T, need: number): T => {
@@ -108,6 +162,241 @@ export function decodeRowBinaryRaw(bytes: Uint8Array, maxRows?: number): Decoded
   const names = Array.from({ length: colCount }, readHeaderString);
   const types = Array.from({ length: colCount }, readHeaderString);
 
+  let dv: DataView | undefined;
+  const view = (): DataView => (dv ??= new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+  const readU8 = (): number => {
+    if (p >= end) truncated("unexpected end in JSON value");
+    return bytes[p++]!;
+  };
+  const readSpan = (n: number): number => {
+    if (p + n > end) truncated(`JSON value (${n} bytes)`);
+    const off = p;
+    p += n;
+    return off;
+  };
+  const readUtf8Str = (): string => {
+    const len = leb();
+    const off = readSpan(len);
+    return decodeUtf8Slice(bytes, off, off + len);
+  };
+  const readWideVal = (limbs: 2 | 4, signed: boolean): bigint => {
+    const off = readSpan(limbs * 8);
+    let value = 0n;
+    const v = view();
+    for (let i = limbs - 1; i >= 0; i--) value = (value << 64n) | v.getBigUint64(off + i * 8, true);
+    return signed ? BigInt.asIntN(limbs * 64, value) : value;
+  };
+
+  const readBinaryType = (depth: number): JsonWireType => {
+    if (depth > 64) truncated("JSON binary type nesting too deep");
+    const tag = readU8();
+    switch (tag) {
+      case 0x00: return { kind: "nothing" };
+      case 0x01: return { kind: "int", bits: 8, signed: false };
+      case 0x02: return { kind: "int", bits: 16, signed: false };
+      case 0x03: return { kind: "int", bits: 32, signed: false };
+      case 0x04: return { kind: "int", bits: 64, signed: false };
+      case 0x05: return { kind: "int", bits: 128, signed: false };
+      case 0x06: return { kind: "int", bits: 256, signed: false };
+      case 0x07: return { kind: "int", bits: 8, signed: true };
+      case 0x08: return { kind: "int", bits: 16, signed: true };
+      case 0x09: return { kind: "int", bits: 32, signed: true };
+      case 0x0a: return { kind: "int", bits: 64, signed: true };
+      case 0x0b: return { kind: "int", bits: 128, signed: true };
+      case 0x0c: return { kind: "int", bits: 256, signed: true };
+      case 0x0d: return { kind: "float", bits: 32 };
+      case 0x0e: return { kind: "float", bits: 64 };
+      case 0x0f: return { kind: "date", wide: false };
+      case 0x10: return { kind: "date", wide: true };
+      case 0x11: return { kind: "datetime" };
+      case 0x12: return { kind: "datetime", timezone: readUtf8Str() };
+      case 0x13: return { kind: "datetime64", precision: readU8() as DateTimePrecision };
+      case 0x14: return { kind: "datetime64", precision: readU8() as DateTimePrecision, timezone: readUtf8Str() };
+      case 0x15: return { kind: "string" };
+      case 0x16: return { kind: "string", fixed: leb() };
+      case 0x17: {
+        const n = leb();
+        const members: [string, number][] = [];
+        for (let i = 0; i < n; i++) members.push([readUtf8Str(), view().getInt8(readSpan(1))]);
+        return { kind: "enum", bits: 8, members };
+      }
+      case 0x18: {
+        const n = leb();
+        const members: [string, number][] = [];
+        for (let i = 0; i < n; i++) members.push([readUtf8Str(), view().getInt16(readSpan(2), true)]);
+        return { kind: "enum", bits: 16, members };
+      }
+      case 0x19:
+      case 0x1a:
+      case 0x1b:
+      case 0x1c: {
+        const precision = readU8();
+        const scale = readU8();
+        return { kind: "decimal", precision, scale };
+      }
+      case 0x1d: return { kind: "uuid" };
+      case 0x1e: return { kind: "array", item: readBinaryType(depth + 1) };
+      case 0x1f: {
+        const n = leb();
+        const elements: { readonly dtype: JsonWireType }[] = [];
+        for (let i = 0; i < n; i++) elements.push({ dtype: readBinaryType(depth + 1) });
+        return { kind: "tuple", elements };
+      }
+      case 0x20: {
+        const n = leb();
+        const elements: { readonly name: string; readonly dtype: JsonWireType }[] = [];
+        for (let i = 0; i < n; i++) elements.push({ name: readUtf8Str(), dtype: readBinaryType(depth + 1) });
+        return { kind: "tuple", elements };
+      }
+      case 0x23: return { kind: "nullable", inner: readBinaryType(depth + 1) };
+      case 0x26: return { kind: "lowCardinality", inner: readBinaryType(depth + 1) };
+      case 0x27: return { kind: "map", key: readBinaryType(depth + 1), value: readBinaryType(depth + 1) };
+      case 0x28: return { kind: "ipv4" };
+      case 0x29: return { kind: "ipv6" };
+      case 0x2a: {
+        const n = leb();
+        const typesList: JsonWireType[] = [];
+        for (let i = 0; i < n; i++) typesList.push(readBinaryType(depth + 1));
+        return { kind: "variant", types: typesList };
+      }
+      case 0x2b: {
+        readU8(); // max_types
+        return { kind: "dynamic" };
+      }
+      case 0x2d: return { kind: "bool" };
+      case 0x30: {
+        readU8(); // serialization version
+        leb(); // max_dynamic_paths
+        leb(); // max_dynamic_types
+        const nTyped = leb();
+        const typed = new Map<string, JsonWireType>();
+        for (let i = 0; i < nTyped; i++) {
+          const k = readUtf8Str();
+          typed.set(k, readBinaryType(depth + 1));
+        }
+        const nSkip = leb();
+        for (let i = 0; i < nSkip; i++) readUtf8Str();
+        const nSkipRe = leb();
+        for (let i = 0; i < nSkipRe; i++) readUtf8Str();
+        return { kind: "jsonObj", typed };
+      }
+      default:
+        truncated(`unsupported JSON binary type tag 0x${tag.toString(16)}`);
+    }
+  };
+
+  const readJsonObj = (typed: ReadonlyMap<string, JsonWireType>, depth: number): Map<string, JsonNode> => {
+    if (depth > 64) truncated("JSON object nesting too deep");
+    const root = new Map<string, JsonNode>();
+    const numPaths = leb();
+    for (let i = 0; i < numPaths; i++) {
+      const path = readUtf8Str();
+      const wt = typed.get(path) ?? readBinaryType(depth + 1);
+      const val = readJsonNode(wt, depth + 1);
+      const parts = path.split(".");
+      let cur = root;
+      for (let j = 0; j < parts.length - 1; j++) {
+        const seg = parts[j]!;
+        let next = cur.get(seg);
+        if (!(next instanceof Map)) {
+          next = new Map<string, JsonNode>();
+          cur.set(seg, next);
+        }
+        cur = next;
+      }
+      cur.set(parts[parts.length - 1]!, val);
+    }
+    return root;
+  };
+
+  const readJsonNode = (wt: JsonWireType, depth: number): JsonNode => {
+    if (depth > 64) truncated("JSON value nesting too deep");
+    switch (wt.kind) {
+      case "nothing": return null;
+      case "lowCardinality":
+      case "simpleAggregateFunction": return readJsonNode(wt.inner, depth);
+      case "nullable": return readU8() ? null : readJsonNode(wt.inner, depth);
+      case "dynamic": return readJsonNode(readBinaryType(depth + 1), depth + 1);
+      case "variant": {
+        const d = readU8();
+        if (d === 0xff) return null;
+        const inner = wt.types[d];
+        if (!inner) truncated(`invalid Variant discriminator ${d}`);
+        return readJsonNode(inner, depth + 1);
+      }
+      case "bool": return readU8() !== 0;
+      case "int": {
+        const v = view();
+        if (wt.bits === 8) return wt.signed ? v.getInt8(readSpan(1)) : readU8();
+        if (wt.bits === 16) return wt.signed ? v.getInt16(readSpan(2), true) : v.getUint16(readSpan(2), true);
+        if (wt.bits === 32) return wt.signed ? v.getInt32(readSpan(4), true) : v.getUint32(readSpan(4), true);
+        if (wt.bits === 64) return wt.signed ? v.getBigInt64(readSpan(8), true) : v.getBigUint64(readSpan(8), true);
+        return readWideVal(wt.bits === 128 ? 2 : 4, wt.signed);
+      }
+      case "float":
+        return wt.bits === 32 ? view().getFloat32(readSpan(4), true) : view().getFloat64(readSpan(8), true);
+      case "decimal": {
+        const w = wt.precision <= 9 ? 4 : wt.precision <= 18 ? 8 : wt.precision <= 38 ? 16 : 32;
+        const unscaled =
+          w === 4 ? BigInt(view().getInt32(readSpan(4), true))
+          : w === 8 ? view().getBigInt64(readSpan(8), true)
+          : readWideVal(w === 16 ? 2 : 4, true);
+        return { raw: formatDecimal(unscaled, wt.scale) };
+      }
+      case "string": {
+        if (wt.fixed !== undefined) {
+          const off = readSpan(wt.fixed);
+          return decodeUtf8Slice(bytes, off, off + wt.fixed);
+        }
+        return readUtf8Str();
+      }
+      case "date": {
+        const days = wt.wide ? view().getInt32(readSpan(4), true) : view().getUint16(readSpan(2), true);
+        return civilDate(BigInt(days)).text;
+      }
+      case "datetime":
+        return instantWire(BigInt(view().getUint32(readSpan(4), true)), 0);
+      case "datetime64":
+        return instantWire(view().getBigInt64(readSpan(8), true), wt.precision);
+      case "enum": {
+        const code = wt.bits === 8 ? view().getInt8(readSpan(1)) : view().getInt16(readSpan(2), true);
+        const found = wt.members.find(([, c]) => c === code);
+        return found ? found[0] : String(code);
+      }
+      case "uuid": return formatUuidBytes(bytes, readSpan(16));
+      case "ipv4": return formatIpv4(view().getUint32(readSpan(4), true));
+      case "ipv6": return formatIpv6Bytes(bytes, readSpan(16));
+      case "array": {
+        const n = leb();
+        const arr: JsonNode[] = new Array(n);
+        for (let i = 0; i < n; i++) arr[i] = readJsonNode(wt.item, depth + 1);
+        return arr;
+      }
+      case "map": {
+        const n = leb();
+        const map = new Map<string, JsonNode>();
+        for (let i = 0; i < n; i++) {
+          const k = readJsonNode(wt.key, depth + 1);
+          const val = readJsonNode(wt.value, depth + 1);
+          map.set(typeof k === "string" ? k : stringifyJsonNode(k), val);
+        }
+        return map;
+      }
+      case "tuple": {
+        const vals = wt.elements.map((el) => readJsonNode(el.dtype, depth + 1));
+        if (wt.elements.length > 0 && wt.elements.every((el) => el.name !== undefined)) {
+          const map = new Map<string, JsonNode>();
+          for (let i = 0; i < wt.elements.length; i++) map.set(wt.elements[i]!.name!, vals[i]!);
+          return map;
+        }
+        return vals;
+      }
+      case "json": return readJsonObj(parseJsonTypedPaths(wt.text), depth);
+      case "jsonObj": return readJsonObj(wt.typed, depth);
+      default: return readUtf8Str();
+    }
+  };
+
   const makeReader = (dtype: ChDtype, typeStr: string): Reader => {
     if (dtype.kind === "lowCardinality" || dtype.kind === "simpleAggregateFunction") return makeReader(dtype.inner, typeStr);
 
@@ -159,6 +448,39 @@ export function decodeRowBinaryRaw(bytes: Uint8Array, maxRows?: number): Decoded
         z() {
           if (n + 1 >= offsets.length) offsets = grow(offsets, n + 2);
           if (fixed !== undefined) { if (total + fixed > flat.length) flat = grow(flat, total + fixed); total += fixed; }
+          offsets[++n] = total;
+        },
+        finish(count) {
+          const finalOffsets = offsets.slice(0, count + 1), finalBytes = flat.slice(0, total);
+          let cached: string[] | undefined;
+          return {
+            storage: { kind: "utf8", offsets: finalOffsets, bytes: finalBytes },
+            nullCount: 0,
+            readValue: (row) => {
+              if (cached) return cached[row]!;
+              if (count <= 16) return decodeUtf8Slice(finalBytes, finalOffsets[row]!, finalOffsets[row + 1]!);
+              return (cached = stringsFromOffsets(finalBytes, finalOffsets, count))[row]!;
+            },
+          };
+        },
+      };
+    }
+
+    if (dtype.kind === "json") {
+      const typedPaths = parseJsonTypedPaths(dtype.text);
+      let offsets = new Int32Array(256), flat = new Uint8Array(1024), n = 0, total = 0;
+      const enc = (utf8Enc ??= new TextEncoder());
+      return {
+        r() {
+          const encoded = enc.encode(stringifyJsonNode(readJsonObj(typedPaths, 0)));
+          const len = encoded.byteLength;
+          if (n + 1 >= offsets.length) offsets = grow(offsets, n + 2);
+          if (total + len > flat.length) flat = grow(flat, total + len);
+          flat.set(encoded, total);
+          total += len; offsets[++n] = total;
+        },
+        z() {
+          if (n + 1 >= offsets.length) offsets = grow(offsets, n + 2);
           offsets[++n] = total;
         },
         finish(count) {

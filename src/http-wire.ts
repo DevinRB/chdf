@@ -363,22 +363,31 @@ const EXC_TAIL_BYTES = 131_072;
 export function findExceptionBlock(bytes: Uint8Array, tag: string | null): { readonly message: string; readonly lengthOk: boolean } | null {
   if (bytes.length === 0) return null;
   const tail = bytes.byteLength > EXC_TAIL_BYTES ? bytes.subarray(bytes.byteLength - EXC_TAIL_BYTES) : bytes;
+  // Scan in 1:1 Latin-1 so offsets and ClickHouse's byte-length trailer match exact byte slices in `tail`,
+  // then decode the extracted exception message bytes as UTF-8 so non-ASCII errors never mojibake (M-08).
   const text = decodeLatin1(tail);
   if (tag) {
     const marker = `${EXC_OPEN}${tag}\r\n`;
     const at = text.indexOf(marker);
     if (at < 0) return null;
-    const rest = text.slice(at + marker.length);
+    const msgStart = at + marker.length;
+    const rest = text.slice(msgStart);
     const close = `${tag}${EXC_OPEN}`;
     const m = rest.endsWith(close) ? /^([\s\S]*\n)(\d+) $/.exec(rest.slice(0, -close.length)) : null;
-    if (!m) return { message: rest.trim(), lengthOk: false };
-    return { message: m[1]!, lengthOk: Number(m[2]) === m[1]!.length };
+    if (!m) return { message: decodeUtf8(tail.subarray(msgStart)).trim(), lengthOk: false };
+    const msgByteLen = m[1]!.length;
+    return {
+      message: decodeUtf8(tail.subarray(msgStart, msgStart + msgByteLen)),
+      lengthOk: Number(m[2]) === msgByteLen,
+    };
   }
   if (!text.endsWith(EXC_OPEN)) return null;
   const m = /\r\n__exception__\r\n([A-Za-z0-9]{8,32})\r\n([\s\S]*?\n)(\d+) \1\r\n__exception__\r\n$/.exec(text);
   if (!m) return null;
-  if (Number(m[3]) !== m[2]!.length) return null;
-  return { message: m[2]!, lengthOk: true };
+  const msgByteLen = m[2]!.length;
+  if (Number(m[3]) !== msgByteLen) return null;
+  const msgStart = m.index + EXC_OPEN.length + m[1]!.length + 2;
+  return { message: decodeUtf8(tail.subarray(msgStart, msgStart + msgByteLen)), lengthOk: true };
 }
 
 /** Parse optional `X-ClickHouse-Summary` JSON header. */

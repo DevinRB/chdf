@@ -4976,6 +4976,83 @@ function guard(criteria: readonly (readonly string[])[], is: 0 | 1, joined: " AN
 /** Pass 1 lets nothing through that has no lowering here, so this is a defect of the compiler and never of a plan (spec §10). */
 const defect = (what: string): never => fail("E-INTERNAL", `Pass 1 let ${what} through to the printer.`);
 
+const formatTupleMember = (name: string): string =>
+  /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : `\`${name.replace(/`/g, "``")}\``;
+
+/** True when `rt` is `opaque` or `json`, or recursively contains one inside `Array`/`Map`/`Tuple` (H-01, §9.3). */
+export function needsWireCast(rt: RType): boolean {
+  if (rt.kind === "opaque" || rt.kind === "json") return true;
+  if (rt.kind === "array") return rt.item !== undefined && needsWireCast(rt.item);
+  if (rt.kind === "map") {
+    return (rt.key !== undefined && needsWireCast(rt.key)) || (rt.item !== undefined && needsWireCast(rt.item));
+  }
+  if (rt.kind === "tuple") return rt.elements !== undefined && rt.elements.some(needsWireCast);
+  return false;
+}
+
+/** Expected ClickHouse type text after Stage 5 `wireSql` projection (replaces `json`/`opaque` leaves with `String`). */
+export function wireTypeText(rt: RType): string | undefined {
+  if (rt.kind === "opaque" || rt.kind === "json") return rt.nullable ? "Nullable(String)" : "String";
+  if (rt.kind === "array") {
+    if (!rt.item) return undefined;
+    const inner = wireTypeText(rt.item);
+    return inner ? `Array(${inner})` : undefined;
+  }
+  if (rt.kind === "map") {
+    if (!rt.key || !rt.item) return undefined;
+    const k = wireTypeText(rt.key);
+    const v = wireTypeText(rt.item);
+    return k && v ? `Map(${k}, ${v})` : undefined;
+  }
+  if (rt.kind === "tuple") {
+    if (!rt.elements?.length) return undefined;
+    const parts: string[] = [];
+    for (let i = 0; i < rt.elements.length; i++) {
+      const et = wireTypeText(rt.elements[i]!);
+      if (!et) return undefined;
+      const nm = rt.elementNames?.[i];
+      parts.push(nm !== undefined ? `${formatTupleMember(nm)} ${et}` : et);
+    }
+    const body = `Tuple(${parts.join(", ")})`;
+    return rt.nullable ? `Nullable(${body})` : body;
+  }
+  if (!rt.text) return undefined;
+  return rt.nullable ? `Nullable(${rt.text})` : rt.text;
+}
+
+function wireProjectExpr(expr: string, rt: RType, depth = 0): string {
+  if (!needsWireCast(rt)) return expr;
+  if (rt.kind === "opaque" || rt.kind === "json") return `toString(${expr})`;
+  if (rt.kind === "array" && rt.item) {
+    const v = `${RESERVED}x${depth}`;
+    return `arrayMap(${v} -> ${wireProjectExpr(v, rt.item, depth + 1)}, ${expr})`;
+  }
+  if (rt.kind === "map" && rt.key && rt.item) {
+    const k = `${RESERVED}k${depth}`;
+    const v = `${RESERVED}v${depth}`;
+    const kExpr = needsWireCast(rt.key) ? wireProjectExpr(k, rt.key, depth + 1) : k;
+    const vExpr = needsWireCast(rt.item) ? wireProjectExpr(v, rt.item, depth + 1) : v;
+    return `mapApply((${k}, ${v}) -> (${kExpr}, ${vExpr}), ${expr})`;
+  }
+  if (rt.kind === "tuple" && rt.elements?.length) {
+    const base = rt.nullable ? `assumeNotNull(${expr})` : expr;
+    const elems = rt.elements.map((el, i) => {
+      const elemExpr = `tupleElement(${base}, ${i + 1})`;
+      return needsWireCast(el) ? wireProjectExpr(elemExpr, el, depth + 1) : elemExpr;
+    });
+    let built = `tuple(${elems.join(", ")})`;
+    if (rt.elementNames?.some((n) => n !== undefined)) {
+      const castType = wireTypeText({ ...rt, nullable: false });
+      if (castType) {
+        const escaped = castType.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+        built = `CAST(${built}, '${escaped}')`;
+      }
+    }
+    return rt.nullable ? `if(isNull(${expr}), NULL, ${built})` : built;
+  }
+  return expr;
+}
+
 /**
  * Passes 3 to 5, as far as they go: the SQL of a plan that pass 1 has bound. Nothing here refuses a plan. Where pass 2 rewrote
  * it, `written` is the plan as written, as pass 1 bound it: its hash and its ledger are the query's, and the source map speaks of it.
@@ -4993,12 +5070,13 @@ export function print(
   const printer = new Printer(bound, written?.bound.root, written?.origin, live, pushBounds);
   const { sql, spans } = render(printer.build(bound.root));
   const root = written?.bound.root ?? bound.root;
-  // Stage 5 transport projection (§9.3): cast opaque output columns to text; identical to `sql` when none is opaque.
-  const hasOpaque = bound.cols.some((c) => c.rt.kind === "opaque");
-  const wireSql = hasOpaque
+  // Stage 5 transport projection (§9.3, H-01): cast opaque and native JSON output columns (including inside Array/Map/Tuple) to text;
+  // identical to `sql` when no output column needs projection.
+  const hasWireCast = bound.cols.some((c) => needsWireCast(c.rt));
+  const wireSql = hasWireCast
     ? `SELECT ${bound.cols.map((c) => {
         const ref = `${RESERVED}w.${quote(c.name)}`;
-        return c.rt.kind === "opaque" ? `toString(${ref}) AS ${quote(c.name)}` : `${ref} AS ${quote(c.name)}`;
+        return `${wireProjectExpr(ref, c.rt)} AS ${quote(c.name)}`;
       }).join(", ")} FROM (${sql}) AS ${RESERVED}w`
     : sql;
   let map: readonly SourceMapEntry[] | undefined;

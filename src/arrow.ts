@@ -1086,7 +1086,7 @@ function resolveBase(arrowType: any, expBase?: ChDtype): ResolvedType {
       if (expBase?.kind === "uuid") {
         return { dtype: expBase, typeText: "UUID", matchedExpected: true };
       }
-      if (expBase?.kind === "opaque") {
+      if (expBase?.kind === "opaque" || expBase?.kind === "json") {
         return { dtype: { kind: "string" }, typeText: "String", matchedExpected: false };
       }
       return { dtype: { kind: "string" }, typeText: "String", matchedExpected: expBase?.kind === "string" && expBase.fixed === undefined };

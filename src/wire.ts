@@ -27,6 +27,29 @@ export function validateParamType(type: string): void {
 
 const RAW_WIRE = Symbol("rawWire");
 
+function unwrapDtype(d: ReturnType<typeof parseDtype>): ReturnType<typeof parseDtype> {
+  while (d.kind === "nullable" || d.kind === "lowCardinality" || d.kind === "simpleAggregateFunction") d = d.inner;
+  return d;
+}
+
+const isUnquotedWireLeaf = (d: ReturnType<typeof parseDtype>): boolean => {
+  const leaf = unwrapDtype(d);
+  return leaf.kind === "int" || leaf.kind === "float" || leaf.kind === "decimal" || leaf.kind === "bool";
+};
+
+function hasNullInFloat(value: Canonical, rawItemType: string): boolean {
+  if (!Array.isArray(value)) return false;
+  if (/^Float/.test(rawItemType)) return value.includes(null);
+  const sub = /^Array\((.*)\)$/.exec(rawItemType)?.[1];
+  return sub !== undefined && value.some((el) => hasNullInFloat(el, sub));
+}
+
+function formatUnquotedArray(value: Canonical): string {
+  if (value === null) return "NULL";
+  if (Array.isArray(value)) return `[${value.map(formatUnquotedArray).join(",")}]`;
+  return String(value);
+}
+
 function one(type: string, value: Canonical): unknown {
   validateParamType(type);
   if (value === null) return null;
@@ -34,16 +57,15 @@ function one(type: string, value: Canonical): unknown {
   const array = /^Array\((.*)\)$/.exec(type);
   if (typeof value !== "string") {
     const item = array ? array[1]! : type;
-    if (/^Float/.test(item) && value.includes(null)) notYet(`NULL in a list bound as ${type}`);
-    let itemD = parseDtype(item);
-    while (itemD.kind === "nullable" || itemD.kind === "lowCardinality" || itemD.kind === "simpleAggregateFunction") itemD = itemD.inner;
-    if (itemD.kind === "int" || itemD.kind === "float" || itemD.kind === "decimal" || itemD.kind === "bool") {
-      return `[${value.map((v) => (v === null ? "NULL" : String(v))).join(",")}]`;
+    if (hasNullInFloat(value, item)) notYet(`NULL in a list bound as ${type}`);
+    let leafD = parseDtype(item);
+    while (leafD.kind === "array") leafD = leafD.item;
+    if (isUnquotedWireLeaf(leafD)) {
+      return formatUnquotedArray(value);
     }
     return value.map((v) => one(item, v));
   }
-  let d = parseDtype(type);
-  while (d.kind === "nullable" || d.kind === "lowCardinality" || d.kind === "simpleAggregateFunction") d = d.inner;
+  const d = unwrapDtype(parseDtype(type));
   if (d.kind === "datetime64") return instantWire(BigInt(value), d.precision);
   if (d.kind === "datetime") return instantWire(BigInt(value), 0);
   if (d.kind === "date") {
@@ -61,8 +83,7 @@ function one(type: string, value: Canonical): unknown {
  */
 export function zeroWireValue(type: string): Canonical {
   if (type.startsWith("Array(")) return [];
-  let d = parseDtype(type);
-  while (d.kind === "nullable" || d.kind === "lowCardinality" || d.kind === "simpleAggregateFunction") d = d.inner;
+  const d = unwrapDtype(parseDtype(type));
   return d.kind === "enum" ? d.members[0]![0] : d.kind === "bool" ? "false" : d.kind === "string" ? "" : d.kind === "uuid" ? "00000000-0000-0000-0000-000000000000" : d.kind === "ipv4" ? "0.0.0.0" : d.kind === "ipv6" ? "::" : "0";
 }
 
@@ -96,6 +117,7 @@ const escapeWire = (text: string, quote: boolean): string =>
 
 const nestedWire = (value: unknown): string => {
   if (value === null || value === undefined) return "NULL";
+  if (typeof value === "object" && RAW_WIRE in (value as Record<symbol, unknown>)) return (value as Record<symbol, string>)[RAW_WIRE]!;
   if (Array.isArray(value)) return `[${value.map(nestedWire).join(",")}]`;
   if (value instanceof Map) {
     const entries = [...value.entries()].map(([k, v]) => `${nestedWire(k)}:${nestedWire(v)}`);
@@ -283,7 +305,7 @@ export async function encodeHttpRequest(options: {
   const paramEntries = options.params ? Object.entries(options.params) : [];
   for (const [k, v] of paramEntries) pairs.push([`param_${k}`, paramText(v)]);
 
-  const path = options.baseUrl.pathname.endsWith("/") ? options.baseUrl.pathname : `${options.baseUrl.pathname}/`;
+  const path = options.baseUrl.pathname || "/";
   const originPath = `${options.baseUrl.protocol}//${options.baseUrl.host}${path}`;
   const queryString = pairs.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&");
   const fullUrl = queryString ? `${originPath}?${queryString}` : originPath;

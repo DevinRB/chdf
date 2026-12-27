@@ -11,9 +11,10 @@ import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { connectLocal, createChdbTransport } from "../src/chdb.ts";
 import { runCli } from "../src/cli.ts";
-import { ago, ChdfError, count, sql, t } from "../src/index.ts";
+import { ago, ChdfError, count, param, sql, t, tableRef } from "../src/index.ts";
 import { fromRows } from "../src/io.ts";
 import { typesOf } from "../src/pull.ts";
+import { DateValueImpl, DecimalValueImpl, InstantValueImpl } from "../src/result.ts";
 import {
   deltaLake,
   deltaLakeExpr,
@@ -1320,6 +1321,125 @@ srv.listen(0, "127.0.0.1", () => console.log(srv.address().port));`,
   } finally {
     httpProc.kill();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("L4, L8, S15 [fixture]: connectLocal() executes query.wireSql for Variant/Point/Dynamic/JSON/nested JSON across collect/head/stream/describe/explain and binds Date params in exec() (#652)", async () => {
+  const conn = await connectLocal({ database: "w1a_652_chdb" });
+  try {
+    await conn.exec(`CREATE TABLE items (
+      id UInt32,
+      doc JSON,
+      docs Array(JSON),
+      mp Map(String, JSON),
+      tup Tuple(Int32, JSON),
+      ntup Tuple(k Int32, v JSON),
+      pt Point,
+      vr Variant(String, Int64),
+      dy Dynamic,
+      ts DateTime64(3, 'UTC'),
+      ts0 DateTime('UTC'),
+      d Date,
+      amt Decimal(10, 2)
+    ) ENGINE = Memory`);
+
+    // M-04: Date (with ms, whole seconds, pre-epoch), DateValue, InstantValue, and DecimalValue bind cleanly in exec().
+    await conn.exec(
+      `INSERT INTO items VALUES (1, '{"a":1,"b":"hi"}', ['{"x":1}', '{}'], map('k1', '{"m":10}'), (10, '{"t":1}'), (10, '{"t":1}'), (1.5, 2.5), CAST('hello', 'Variant(String, Int64)'), CAST('dyn1', 'Dynamic'), {ts:DateTime64(3, 'UTC')}, {ts0:DateTime('UTC')}, {d:Date}, {amt:Decimal(10, 2)})`,
+      {
+        ts: new Date("2026-01-15T12:34:56.789Z"),
+        ts0: new Date("2026-01-15T12:34:56.000Z"),
+        d: new DateValueImpl(20468),
+        amt: new DecimalValueImpl(1250n, 2),
+      },
+    );
+    await conn.exec(
+      `INSERT INTO items VALUES (2, '{}', [], map(), (20, '{}'), (20, '{}'), (0.0, 0.0), CAST(toInt64(42), 'Variant(String, Int64)'), CAST(toInt64(9), 'Dynamic'), {ts:DateTime64(3, 'UTC')}, {ts0:DateTime('UTC')}, {d:Date}, {amt:Decimal(10, 2)})`,
+      {
+        ts: new Date("1969-12-31T23:59:59.500Z"),
+        ts0: new InstantValueImpl(1768480496n, 0, "UTC"),
+        d: "2026-01-16",
+        amt: "-3.75",
+      },
+    );
+    // Invalid Date rejects cleanly with E-TYPE.
+    await assert.rejects(
+      () => conn.exec("SELECT {ts:DateTime64(3, 'UTC')}", { ts: new Date("invalid") }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+    );
+
+    await conn.refresh();
+    const f = conn.db.w1a_652_chdb!.items!.sortBy("id");
+
+    // H-07 + H-01: ArrowStream collect, RowBinary head, and ArrowStream stream() all use wireSql with zero schemaDrift and L4 parity.
+    const arrowTbl = await f.collect();
+    assert.equal(arrowTbl.meta.schemaDrift, undefined);
+    assert.equal(arrowTbl.numRows, 2);
+    assert.equal(arrowTbl.col("doc").get(0), '{"a":1,"b":"hi"}');
+    assert.equal(arrowTbl.col("doc").get(1), "{}");
+    assert.deepEqual(arrowTbl.col("docs").get(0), ['{"x":1}', "{}"]);
+    assert.deepEqual(arrowTbl.col("docs").get(1), []);
+    assert.equal((arrowTbl.col("mp").get(0) as Map<string, string>).get("k1"), '{"m":10}');
+    assert.deepEqual(arrowTbl.col("tup").get(0), [10, '{"t":1}']);
+    assert.deepEqual(arrowTbl.col("ntup").get(0), [10, '{"t":1}']);
+    assert.equal(arrowTbl.col("pt").get(0), "(1.5,2.5)");
+    assert.equal(arrowTbl.col("vr").get(0), "hello");
+    assert.equal(arrowTbl.col("vr").get(1), "42");
+    assert.equal(arrowTbl.col("dy").get(0), "dyn1");
+    assert.equal(arrowTbl.col("dy").get(1), "9");
+    assert.equal((arrowTbl.col("ts").get(0) as { toISOString(): string }).toISOString(), "2026-01-15T12:34:56.789Z");
+    assert.equal((arrowTbl.col("ts").get(1) as { toISOString(): string }).toISOString(), "1969-12-31T23:59:59.500Z");
+    assert.equal((arrowTbl.col("ts0").get(0) as { toISOString(): string }).toISOString(), "2026-01-15T12:34:56Z");
+    assert.equal((arrowTbl.col("d").get(0) as { toISOString(): string }).toISOString(), "2026-01-15");
+    assert.equal(String(arrowTbl.col("amt").get(0)), "12.50");
+    assert.equal(String(arrowTbl.col("amt").get(1)), "-3.75");
+
+    const rbTbl = await f.head(10);
+    assert.equal(rbTbl.meta.schemaDrift, undefined);
+    assert.deepEqual(
+      rbTbl.columns.map((c) => [c.name, c.typeText]),
+      arrowTbl.columns.map((c) => [c.name, c.typeText]),
+    );
+    assert.deepEqual(rbTbl.toObjects(), arrowTbl.toObjects());
+
+    const streamed: Record<string, unknown>[] = [];
+    for await (const batch of f.stream()) streamed.push(...batch.toObjects());
+    assert.deepEqual(streamed, arrowTbl.toObjects());
+
+    // explain(), schema(), and describe() stay intact alongside wireSql execution.
+    assert.ok((await f.explain()).length > 0);
+    const sch = await f.schema();
+    assert.equal(sch.find((c) => c.name === "doc")?.typeText, "JSON");
+    assert.equal(sch.find((c) => c.name === "vr")?.typeText, "Variant(Int64, String)");
+    const prof = await f.describe();
+    const docSum = prof.columns.find((c) => c.column === "doc");
+    assert.equal(docSum?.typeText, "JSON");
+    assert.equal(docSum?.distinct.count, 2n);
+    assert.ok(docSum?.top.some((entry) => entry.value === '{"a":1,"b":"hi"}' && entry.count === "1"));
+
+    // H-06: Nested array query params round-trip cleanly through connectLocal().
+    const nRef = tableRef("w1a_652_chdb", "items", { id: t.UInt32 });
+    const nested = await conn.attach(nRef)
+      .filter((r) => r.id.eq(1))
+      .select(() => ({
+        i2: param("i2", t.Array(t.Array(t.Int32))),
+        s2: param("s2", t.Array(t.Array(t.String))),
+        d2: param("d2", t.Array(t.Array(t.Date))),
+        i3: param("i3", t.Array(t.Array(t.Array(t.Nullable(t.Int32))))),
+      }))
+      .bind({
+        i2: [[1, 2], [3], []],
+        s2: [["a", "b'c"], ["d"]],
+        d2: [["2026-01-15"], ["1970-01-01"]],
+        i3: [[[1, null], []], [[3]]],
+      } as unknown as Record<string, never>)
+      .collect();
+    assert.deepEqual(nested.col("i2").get(0), [[1, 2], [3], []]);
+    assert.deepEqual(nested.col("s2").get(0), [["a", "b'c"], ["d"]]);
+    assert.deepEqual((nested.col("d2").get(0) as readonly (readonly { toISOString(): string }[])[]).map((r) => r.map((d) => d.toISOString())), [["2026-01-15"], ["1970-01-01"]]);
+    assert.deepEqual(nested.col("i3").get(0), [[[1, null], []], [[3]]]);
+  } finally {
+    await conn.disconnect();
   }
 });
 

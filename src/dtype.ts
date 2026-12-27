@@ -4,7 +4,7 @@
 import type { ChDtype, DateTimePrecision, DateValue, DecimalValue, InstantValue } from "../spec/contracts.ts";
 
 /** Split `a, b(c, d), e` at top-level commas, respecting single quotes and parentheses. */
-function splitTopLevel(args: string): string[] {
+export function splitTopLevel(args: string): string[] {
   const parts: string[] = [];
   let depth = 0;
   let quoted = false;

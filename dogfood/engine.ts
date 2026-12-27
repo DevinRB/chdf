@@ -402,6 +402,7 @@ export class Engine {
           throw new ChdfError("E-CAPABILITY", "Sealed queries require an endpoint transport.");
         }
         const query = request.query;
+        const execSql = (query.wireSql || query.sql).replace(/(?:\s+FORMAT\s+\S+)?\s*;?\s*$/i, "");
         const codec: Codec = query.codec;
         const format: "RowBinaryWithNamesAndTypes" | "ArrowStream" = codec === "row_binary" ? "RowBinaryWithNamesAndTypes" : "ArrowStream";
         const sessionSettings: Record<string, string> = {};
@@ -416,7 +417,7 @@ export class Engine {
         }
         let reply: BytesReply;
         try {
-          reply = await backend.selectBytes(query.sql, params, format, sessionOf(sessionSettings), request.signal);
+          reply = await backend.selectBytes(execSql, params, format, sessionOf(sessionSettings), request.signal);
         } catch (error) {
           if (error instanceof ChdfError) throw error;
           if (request.signal?.aborted) throw request.signal.reason ?? new DOMException("Query was aborted.", "AbortError");

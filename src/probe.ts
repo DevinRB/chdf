@@ -40,6 +40,7 @@ const FEATURE_SETTINGS: readonly string[] = [
   "framing_output_format",
   "output_format_arrow_compression_method",
   "output_format_arrow_low_cardinality_as_dictionary",
+  "output_format_json_quote_64bit_integers",
   "enable_http_compression",
   "use_query_cache",
   "cancel_http_readonly_queries_on_client_close",
