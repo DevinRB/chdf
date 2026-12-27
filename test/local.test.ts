@@ -8295,3 +8295,138 @@ test("S8, L9, L10 [fixture]: (#657) toLocal() withTotals() supports FixedString 
   assert.deepEqual(emptyTot.col("s").toArray(), [0n]);
   assert.deepEqual(emptyTot.col("n").toArray(), [0n]);
 });
+
+test("S3, S23, S27, L9 [fixture]: (#658) LocalFrame Tuple(Nullable) eqNullSafe/eq/isIn/law.notNull, composite float -0/NaN, when() composite literals, and keyword-named Tuple", () => {
+  const frame = toLocal(
+    [
+      {
+        id: 1,
+        nt: [null, "a"],
+        nt2: [null, "a"],
+        nested: [[null, -0], "a"],
+        named: { code: null, tag: "a" },
+        af: [-0],
+        tf: [-0, "a"],
+        tnf: [NaN, "a"],
+        mf: new Map([["k", -0]]),
+        kw: { Date: "2026-01-01", String: "hello" },
+      },
+      {
+        id: 2,
+        nt: [1, "a"],
+        nt2: [null, "a"],
+        nested: [[1, 0], "a"],
+        named: { code: 1, tag: "a" },
+        af: [0],
+        tf: [0, "a"],
+        tnf: [null, "a"],
+        mf: new Map([["k", 0]]),
+        kw: { Date: "2026-01-02", String: "world" },
+      },
+      {
+        id: 3,
+        nt: [1, "b"],
+        nt2: [1, "b"],
+        nested: [[1, 1], "b"],
+        named: { code: 1, tag: "b" },
+        af: [1],
+        tf: [NaN, "a"],
+        tnf: [1, "b"],
+        mf: new Map([["k", 1]]),
+        kw: { Date: "2026-01-03", String: "ok" },
+      },
+    ],
+    {
+      id: t.Int32,
+      nt: t.Tuple(t.Nullable(t.Int32), t.String),
+      nt2: t.Tuple(t.Nullable(t.Int32), t.String),
+      nested: t.Tuple(t.Tuple(t.Nullable(t.Int32), t.Float64), t.String),
+      named: t.Tuple({ code: t.Nullable(t.Int32), tag: t.String }),
+      af: t.Array(t.Float64),
+      tf: t.Tuple(t.Float64, t.String),
+      tnf: t.Tuple(t.Nullable(t.Float64), t.String),
+      mf: t.Map(t.String, t.Float64),
+      kw: t.Tuple({ Date: t.Date, String: t.String }),
+    },
+  );
+
+  // 1. H-13 + H-17 + M-09 + M-11 evaluation in LocalFrame
+  const out = frame
+    .select((r) => ({
+      id: r.id,
+      nt_ns_lit: r.nt.eqNullSafe([null, "a"]),
+      nt_ns_col: r.nt.eqNullSafe(r.nt2),
+      nt_eq_lit: r.nt.eq([null, "a"]),
+      nt_ne_lit: r.nt.ne([null, "a"]),
+      nt_in: r.nt.isIn([[null, "a"], [1, "b"]]),
+      nt_notin: r.nt.notIn([[null, "a"], [1, "b"]]),
+      nt_in_p: r.nt.isIn(param("p_nt")),
+      nested_ns: r.nested.eqNullSafe([[null, 0], "a"]),
+      tf_eq_self: r.tf.eq(r.tf),
+      tf_ns_self: r.tf.eqNullSafe(r.tf),
+      tnf_ns_self: r.tnf.eqNullSafe(r.tnf),
+      af_in_pos0: r.af.isIn([[0]]),
+      af_in_neg0: r.af.isIn([[-0]]),
+      tf_in_pos0: r.tf.isIn([[0, "a"]]),
+      mf_in_pos0: r.mf.isIn([{ k: 0 }]),
+      w_nt: when(r.id.eq(1), r.nt, [9, "other"]),
+      w_named: when(r.id.eq(1), r.named, { code: 9, tag: "other" }),
+      w_mf: when(r.id.eq(1), r.mf, new Map([["k", 9]])),
+      kw_d: r.kw.tupleField("Date"),
+      kw_s: r.kw.tupleField("String"),
+    }))
+    .bind({ p_nt: [[null, "a"], [1, "b"]] as never })
+    .expect(law.notNull("nt_ns_lit", "nt_ns_col", "nested_ns", "tf_ns_self", "tnf_ns_self"))
+    .sortBy("id")
+    .collect();
+
+  assert.deepEqual(out.col("nt_ns_lit").toArray(), [true, false, false]);
+  assert.deepEqual(out.col("nt_ns_col").toArray(), [true, false, true]);
+  assert.deepEqual(out.col("nt_eq_lit").toArray(), [null, null, false]);
+  assert.deepEqual(out.col("nt_ne_lit").toArray(), [null, null, true]);
+  assert.deepEqual(out.col("nt_in").toArray(), [null, null, true]);
+  assert.deepEqual(out.col("nt_notin").toArray(), [null, null, false]);
+  assert.deepEqual(out.col("nt_in_p").toArray(), [null, null, true]);
+  assert.deepEqual(out.col("nested_ns").toArray(), [true, false, false]);
+  // IEEE 754 NaN != NaN inside Tuple(Float64, String) and Tuple(Nullable(Float64), String) (S27)
+  assert.deepEqual(out.col("tf_eq_self").toArray(), [true, true, false]);
+  assert.deepEqual(out.col("tf_ns_self").toArray(), [true, true, false]);
+  assert.deepEqual(out.col("tnf_ns_self").toArray(), [false, true, true]);
+  // Composite -0 matches +0 and +0 matches -0 in isIn (S27)
+  assert.deepEqual(out.col("af_in_pos0").toArray(), [true, true, false]);
+  assert.deepEqual(out.col("af_in_neg0").toArray(), [true, true, false]);
+  assert.deepEqual(out.col("tf_in_pos0").toArray(), [true, true, false]);
+  assert.deepEqual(out.col("mf_in_pos0").toArray(), [true, true, false]);
+  // M-09 when() composite literal results & M-11 keyword-named tupleField
+  assert.deepEqual(out.toSerializableRows().map((r) => r["w_nt"]), [[null, "a"], [9, "other"], [9, "other"]]);
+  assert.deepEqual(out.toSerializableRows().map((r) => r["w_named"]), [[null, "a"], [9, "other"], [9, "other"]]);
+  assert.deepEqual(out.toSerializableRows().map((r) => r["w_mf"]), [{ k: 0 }, { k: 9 }, { k: 9 }]);
+  assert.deepEqual(out.toSerializableRows().map((r) => r["kw_d"]), ["2026-01-01", "2026-01-02", "2026-01-03"]);
+  assert.deepEqual(out.col("kw_s").toArray(), ["hello", "world", "ok"]);
+
+  // Nullable(Tuple(Nullable(...))) via any() on empty and non-empty groups
+  const emptyAgg = frame.filter((r) => r.id.eq(999)).agg((r) => ({
+    ns_lit: r.nt.any().eqNullSafe([null, "a"]),
+    ns_null: r.nt.any().eqNullSafe(null),
+    ns_self: r.nt.any().eqNullSafe(r.nt2.any()),
+  })).expect(law.notNull("ns_lit", "ns_null", "ns_self")).collect();
+  assert.deepEqual(emptyAgg.toSerializableRows(), [{ ns_lit: false, ns_null: true, ns_self: true }]);
+
+  // H-13 law.notNull refuses Tuple(Nullable) eq/ne/isIn/notIn in LocalFrame
+  for (const make of [
+    () => frame.select((r) => ({ x: r.nt.eq([null, "a"]) })).expect(law.notNull("x")).collect(),
+    () => frame.select((r) => ({ x: r.nt.isIn([[null, "a"]]) })).expect(law.notNull("x")).collect(),
+  ]) {
+    assert.throws(make, (err: unknown) => err instanceof ChdfError && err.code === "E-LAW");
+  }
+
+  // H-17 bound composite NaN parameters fail with E-TYPE in LocalFrame too (S27)
+  assert.throws(
+    () => frame.filter((r) => r.af.eq(param("p"))).bind({ p: [NaN] }).collect(),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE" && /isNaN\(\)/.test(err.suggestion),
+  );
+  assert.throws(
+    () => frame.filter((r) => r.af.isIn(param("ps"))).bind({ ps: [[NaN]] as never }).collect(),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE" && /isNaN\(\)/.test(err.suggestion),
+  );
+});

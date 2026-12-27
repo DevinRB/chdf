@@ -16,6 +16,7 @@ import { apart } from "../src/sql.ts";
 import { buildConnection } from "../src/connect.ts";
 import { defaultCapabilities } from "../src/probe.ts";
 import { stripLowCardinality } from "../src/result.ts";
+import { parseDtype } from "../src/dtype.ts";
 import { snapshotOf, table } from "./snapshots.ts";
 
 const db = engine();
@@ -11449,6 +11450,211 @@ test("L5, L8, L9, L10, S1, S2, S8 [fixture]: (#657) live ClickHouse verification
       assert.equal(rLcTot.meta.schemaDrift, undefined);
       assert.deepEqual(rLcTot.col("lc_code").toArray(), ["EU\0\0", "US\0\0", null]);
       assert.deepEqual(rLcTot.col("s").toArray(), [20n, 15n, 35n]);
+    } finally {
+      await conn.disconnect();
+    }
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+
+test("S3, S8, S23, S27, L8, L9 [fixture]: (#658) ClickHouse vs toLocal() parity for Tuple(Nullable) eqNullSafe/eq/isIn, composite float -0/NaN, bound composite params, when() composite literals, and keyword-named Tuple", async () => {
+  const dbName = `chdf_t658_${process.pid}`;
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  try {
+    db.exec(`
+      CREATE TABLE ${dbName}.comp (
+        id Int32,
+        nt Tuple(Nullable(Int32), String),
+        nt2 Tuple(Nullable(Int32), String),
+        nested Tuple(Tuple(Nullable(Int32), Float64), String),
+        arr_tup Tuple(Array(Nullable(Int32)), String),
+        named Tuple(code Nullable(Int32), tag String),
+        af Array(Float64),
+        af32 Array(Float32),
+        aaf Array(Array(Float64)),
+        tf Tuple(Float64, String),
+        tnf Tuple(Nullable(Float64), String),
+        mf Map(String, Float64),
+        kw Tuple(Date Date, String String, Int32 Int32, Array Array(Int32))
+      ) ENGINE = Memory
+    `);
+    db.exec(`
+      INSERT INTO ${dbName}.comp VALUES
+        (1, (NULL, 'a'), (NULL, 'a'), ((NULL, -0.0), 'a'), ([NULL, 1], 'a'), (NULL, 'a'), [-0.0], [toFloat32(-0.0)], [[-0.0]], (-0.0, 'a'), (nan, 'a'),  map('k', -0.0), (toDate('2026-01-01'), 's1', 10, [1, 2])),
+        (2, (1, 'a'),    (NULL, 'a'), ((1, 0.0), 'a'),     ([1, 2], 'a'),    (1, 'a'),    [0.0],  [toFloat32(0.0)],  [[0.0]],  (0.0, 'a'),  (NULL, 'a'), map('k', 0.0),  (toDate('2026-01-02'), 's2', 20, [3])),
+        (3, (1, 'b'),    (1, 'b'),    ((1, 1.0), 'b'),     ([NULL, 1], 'b'), (1, 'b'),    [1.0],  [toFloat32(1.0)],  [[1.0]],  (nan, 'a'),  (1.0, 'b'),  map('k', 1.0),  (toDate('2026-01-03'), 's3', 30, []))
+    `);
+
+    const compSchema = {
+      id: t.Int32,
+      nt: t.Tuple(t.Nullable(t.Int32), t.String),
+      nt2: t.Tuple(t.Nullable(t.Int32), t.String),
+      nested: t.Tuple(t.Tuple(t.Nullable(t.Int32), t.Float64), t.String),
+      arr_tup: t.Tuple(t.Array(t.Nullable(t.Int32)), t.String),
+      named: t.Tuple({ code: t.Nullable(t.Int32), tag: t.String }),
+      af: t.Array(t.Float64),
+      af32: t.Array(t.Float32),
+      aaf: t.Array(t.Array(t.Float64)),
+      tf: t.Tuple(t.Float64, t.String),
+      tnf: t.Tuple(t.Nullable(t.Float64), t.String),
+      mf: t.Map(t.String, t.Float64),
+      kw: t.Tuple({ Date: t.Date, String: t.String, Int32: t.Int32, Array: t.Array(t.Int32) }),
+    };
+    const compRef = tableRef(dbName, "comp", compSchema);
+
+    const localComp = toLocal(
+      [
+        {
+          id: 1,
+          nt: [null, "a"], nt2: [null, "a"],
+          nested: [[null, -0], "a"], arr_tup: [[null, 1], "a"], named: { code: null, tag: "a" },
+          af: [-0], af32: [-0], aaf: [[-0]], tf: [-0, "a"], tnf: [NaN, "a"], mf: new Map([["k", -0]]),
+          kw: { Date: "2026-01-01", String: "s1", Int32: 10, Array: [1, 2] },
+        },
+        {
+          id: 2,
+          nt: [1, "a"], nt2: [null, "a"],
+          nested: [[1, 0], "a"], arr_tup: [[1, 2], "a"], named: { code: 1, tag: "a" },
+          af: [0], af32: [0], aaf: [[0]], tf: [0, "a"], tnf: [null, "a"], mf: new Map([["k", 0]]),
+          kw: { Date: "2026-01-02", String: "s2", Int32: 20, Array: [3] },
+        },
+        {
+          id: 3,
+          nt: [1, "b"], nt2: [1, "b"],
+          nested: [[1, 1], "b"], arr_tup: [[null, 1], "b"], named: { code: 1, tag: "b" },
+          af: [1], af32: [1], aaf: [[1]], tf: [NaN, "a"], tnf: [1, "b"], mf: new Map([["k", 1]]),
+          kw: { Date: "2026-01-03", String: "s3", Int32: 30, Array: [] },
+        },
+      ],
+      compSchema,
+    );
+
+    const bindings = {
+      p_af: [[0]] as never,
+      p_tf: [[0, "a"]] as never,
+      p_mf: [new Map([["k", 0]])] as never,
+      p_nt: [[null, "a"], [1, "b"]] as never,
+      p_nt_one: [null, "a"] as never,
+    };
+
+    const project = (r: typeof compRef.c) => ({
+      id: r.id,
+      // H-13
+      nt_ns_lit: r.nt.eqNullSafe([null, "a"]),
+      nt_ns_col: r.nt.eqNullSafe(r.nt2),
+      nt_ns_param: r.nt.eqNullSafe(param("p_nt_one")),
+      nt_eq_lit: r.nt.eq([null, "a"]),
+      nt_ne_lit: r.nt.ne([null, "a"]),
+      nt_in: r.nt.isIn([[null, "a"], [1, "b"]]),
+      nt_notin: r.nt.notIn([[null, "a"], [1, "b"]]),
+      nt_in_param: r.nt.isIn(param("p_nt")),
+      nt_empty: r.nt.isIn([]),
+      nested_ns: r.nested.eqNullSafe([[null, 0], "a"]),
+      arr_tup_eq: r.arr_tup.eq([[null, 1], "a"]),
+      // H-17
+      af_in_pos0: r.af.isIn([[0], [9]]),
+      af_in_neg0: r.af.isIn([[-0], [9]]),
+      af_in_param: r.af.isIn(param("p_af")),
+      af32_in_pos0: r.af32.isIn([[0]]),
+      aaf_in_pos0: r.aaf.isIn([[[0]]]),
+      tf_in_pos0: r.tf.isIn([[0, "a"]]),
+      tf_in_neg0: r.tf.isIn([[-0, "a"]]),
+      tf_in_param: r.tf.isIn(param("p_tf")),
+      tf_eq_self: r.tf.eq(r.tf),
+      tf_ns_self: r.tf.eqNullSafe(r.tf),
+      tnf_ns_self: r.tnf.eqNullSafe(r.tnf),
+      mf_in_pos0: r.mf.isIn([{ k: 0 }]),
+      mf_in_neg0: r.mf.isIn([{ k: -0 }]),
+      mf_in_param: r.mf.isIn(param("p_mf")),
+      // M-09
+      w_nt: when(r.id.eq(1), r.nt, [9, "other"]),
+      w_named: when(r.id.eq(1), r.named, { code: 9, tag: "other" }),
+      w_mf: when(r.id.eq(1), r.mf, new Map([["k", 9]])),
+    });
+
+    const notNullCols = ["nt_ns_lit", "nt_ns_col", "nt_ns_param", "nt_empty", "nested_ns", "arr_tup_eq", "tf_ns_self", "tnf_ns_self"] as const;
+
+    const localMain = localComp
+      .select(project)
+      .bind(bindings)
+      .expect(law.notNull(...notNullCols))
+      .sortBy("id")
+      .collect();
+    const localEmptyAgg = localComp
+      .filter((r) => r.id.eq(999))
+      .agg((r) => ({
+        opt_ns_lit: r.nt.any().eqNullSafe([null, "a"]),
+        opt_ns_null: r.nt.any().eqNullSafe(null),
+        opt_ns_self: r.nt.any().eqNullSafe(r.nt2.any()),
+        opt_tf_in: r.tf.any().isIn(param("p_tf")),
+      }))
+      .bind({ p_tf: [[0, "a"]] as never })
+      .expect(law.notNull("opt_ns_lit", "opt_ns_null", "opt_ns_self"))
+      .collect();
+
+    const normalize = (v: unknown): unknown => {
+      if (typeof v === "number" && Object.is(v, -0)) return 0;
+      if (Array.isArray(v)) return v.map(normalize);
+      if (v !== null && typeof v === "object") {
+        return Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, val]) => [k, normalize(val)]));
+      }
+      return v;
+    };
+
+    const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: [dbName] });
+    try {
+      for (const tni of both) {
+        const remoteMain = await conn
+          .attach(compRef)
+          .select(project)
+          .bind(bindings)
+          .expect(law.notNull(...notNullCols))
+          .sortBy("id")
+          .collect({ settings: { transform_null_in: tni } });
+        assert.equal(remoteMain.meta.schemaDrift, undefined, `main schemaDrift (transform_null_in=${tni})`);
+        assert.deepEqual(
+          normalize(remoteMain.toSerializableRows()),
+          normalize(localMain.toSerializableRows()),
+          `ClickHouse vs toLocal() parity mismatch (transform_null_in=${tni})`,
+        );
+
+        const remoteEmptyAgg = await conn
+          .attach(compRef)
+          .filter((r) => r.id.eq(999))
+          .agg((r) => ({
+            opt_ns_lit: r.nt.any().eqNullSafe([null, "a"]),
+            opt_ns_null: r.nt.any().eqNullSafe(null),
+            opt_ns_self: r.nt.any().eqNullSafe(r.nt2.any()),
+            opt_tf_in: r.tf.any().isIn(param("p_tf")),
+          }))
+          .bind({ p_tf: [[0, "a"]] as never })
+          .expect(law.notNull("opt_ns_lit", "opt_ns_null", "opt_ns_self"))
+          .collect({ settings: { transform_null_in: tni } });
+        assert.equal(remoteEmptyAgg.meta.schemaDrift, undefined, `empty agg schemaDrift (transform_null_in=${tni})`);
+        assert.deepEqual(remoteEmptyAgg.toSerializableRows(), localEmptyAgg.toSerializableRows());
+      }
+
+      // M-11: live catalog discovery of Tuple(Date Date, String String, Int32 Int32, Array Array(Int32))
+      const liveTypeName = db.query(`SELECT toTypeName(kw) AS ty FROM ${dbName}.comp LIMIT 1`)[0]?.["ty"] ?? "";
+      assert.equal(parseDtype(liveTypeName).kind, "tuple", `live toTypeName(kw) must parse as tuple, got: ${liveTypeName}`);
+      const discovered = conn.db[dbName]!.comp!;
+      const kwTbl = await discovered
+        .select((r) => ({
+          id: r.id!,
+          d: r.kw!.tupleField("Date"),
+          s: r.kw!.tupleField("String"),
+          i: r.kw!.tupleField("Int32"),
+          a: r.kw!.tupleField("Array"),
+        }))
+        .sortBy("id")
+        .collect();
+      assert.deepEqual(kwTbl.toSerializableRows(), [
+        { id: 1, d: "2026-01-01", s: "s1", i: 10, a: [1, 2] },
+        { id: 2, d: "2026-01-02", s: "s2", i: 20, a: [3] },
+        { id: 3, d: "2026-01-03", s: "s3", i: 30, a: [] },
+      ]);
     } finally {
       await conn.disconnect();
     }

@@ -27,7 +27,7 @@ import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.t
 import { RULES, rewrite, testing } from "./rewrite.ts";
 import { derivedRoleAdvisories, report, type Facts } from "./roles.ts";
 import { ROOT_PLACE, isApart, keep, mentions, placePath, print, quote, rawQuerySourceKey, rollupOmittedOf, sidesOf, slotType, sourceKey, stepPlace, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Place, type ResolvedDict, type Seen, type UserParam } from "./sql.ts";
-import { ANY, BOOL, castOneSide, comparable, fullKeyType, isNumeric, joinKeys, nullable, t, temporalCastRefusal, zoneOf, type RType } from "./types.ts";
+import { ANY, BOOL, castOneSide, comparable, fullKeyType, isNumeric, joinKeys, nullable, t, temporalCastRefusal, tupleHasNullable, zoneOf, type RType } from "./types.ts";
 import { canonical, compareCanonical, compileSafeRegex, type Canonical } from "./value.ts";
 import cells from "../spec/data/cells.json" with { type: "json" };
 
@@ -1266,9 +1266,12 @@ class Binder {
           });
         }
         checkInScheme();
+        const outNull = arg.rt.nullable || (node.values.length > 0 && tupleHasNullable(arg.rt));
         return singleBound
-          ? new Ex(Object.freeze({ kind: "in", arg: arg.node, values: Object.freeze([singleBound]) }), arg.grain, nullable(BOOL, arg.rt.nullable), false)
-          : arg.isIn([]);
+          ? new Ex(Object.freeze({ kind: "in", arg: arg.node, values: Object.freeze([singleBound]) }), arg.grain, nullable(BOOL, outNull), false)
+          : node.values.length > 0 && tupleHasNullable(arg.rt)
+            ? new Ex(Object.freeze({ kind: "in", arg: arg.node, values: Object.freeze([]) }), arg.grain, nullable(BOOL, true), false)
+            : arg.isIn([]);
       }
       case "agg": {
         // The condition first: it is written first.

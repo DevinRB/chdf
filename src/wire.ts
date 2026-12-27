@@ -2,7 +2,7 @@
 // Canonical text becomes the escaped wire text the server parses; credentials
 // travel in headers only; large requests switch to multipart/form-data.
 
-import type { Auth } from "../spec/contracts.ts";
+import type { Auth, ChDtype } from "../spec/contracts.ts";
 import { typeText } from "./classify.ts";
 import { civilDate, daysFromCivil, instantISO, instantWire as rawInstantWire, parseDtype } from "./dtype.ts";
 import { ChdfError, fail, notYet } from "./errors.ts";
@@ -27,15 +27,11 @@ export function validateParamType(type: string): void {
 
 const RAW_WIRE = Symbol("rawWire");
 
-function unwrapDtype(d: ReturnType<typeof parseDtype>): ReturnType<typeof parseDtype> {
-  while (d.kind === "nullable" || d.kind === "lowCardinality" || d.kind === "simpleAggregateFunction") d = d.inner;
-  return d;
+function unwrapDtype(d: ChDtype): ChDtype {
+  let cur = d;
+  while (cur.kind === "nullable" || cur.kind === "lowCardinality" || cur.kind === "simpleAggregateFunction") cur = cur.inner;
+  return cur;
 }
-
-const isUnquotedWireLeaf = (d: ReturnType<typeof parseDtype>): boolean => {
-  const leaf = unwrapDtype(d);
-  return leaf.kind === "int" || leaf.kind === "float" || leaf.kind === "decimal" || leaf.kind === "bool";
-};
 
 function hasNullInFloat(value: Canonical, rawItemType: string): boolean {
   if (!Array.isArray(value)) return false;
@@ -44,28 +40,7 @@ function hasNullInFloat(value: Canonical, rawItemType: string): boolean {
   return sub !== undefined && value.some((el) => hasNullInFloat(el, sub));
 }
 
-function formatUnquotedArray(value: Canonical): string {
-  if (value === null) return "NULL";
-  if (Array.isArray(value)) return `[${value.map(formatUnquotedArray).join(",")}]`;
-  return String(value);
-}
-
-function one(type: string, value: Canonical): unknown {
-  validateParamType(type);
-  if (value === null) return null;
-  if (/^Array\(Tuple\(/.test(type) && typeof value === "string") return { [RAW_WIRE]: value };
-  const array = /^Array\((.*)\)$/.exec(type);
-  if (typeof value !== "string") {
-    const item = array ? array[1]! : type;
-    if (hasNullInFloat(value, item)) notYet(`NULL in a list bound as ${type}`);
-    let leafD = parseDtype(item);
-    while (leafD.kind === "array") leafD = leafD.item;
-    if (isUnquotedWireLeaf(leafD)) {
-      return formatUnquotedArray(value);
-    }
-    return value.map((v) => one(item, v));
-  }
-  const d = unwrapDtype(parseDtype(type));
+function scalarWire(d: ChDtype, value: string): string {
   if (d.kind === "datetime64") return instantWire(BigInt(value), d.precision);
   if (d.kind === "datetime") return instantWire(BigInt(value), 0);
   if (d.kind === "date") {
@@ -77,14 +52,64 @@ function one(type: string, value: Canonical): unknown {
   return value;
 }
 
+function compositeWire(d: ChDtype, value: Canonical): string {
+  if (value === null) return "NULL";
+  const base = unwrapDtype(d);
+  if (base.kind === "array") {
+    const items = value as readonly Canonical[];
+    return `[${items.map((el) => compositeWire(base.item, el)).join(",")}]`;
+  }
+  if (base.kind === "tuple") {
+    const items = value as readonly Canonical[];
+    return `(${items.map((el, i) => compositeWire(base.elements[i]!.dtype, el)).join(",")})`;
+  }
+  if (base.kind === "map") {
+    const entries = value as readonly (readonly [Canonical, Canonical])[];
+    return `{${entries.map(([k, v]) => `${compositeWire(base.key, k)}:${compositeWire(base.value, v)}`).join(",")}}`;
+  }
+  const text = scalarWire(base, value as string);
+  if (base.kind === "int" || base.kind === "float" || base.kind === "decimal" || base.kind === "bool") return text;
+  return `'${escapeWire(text, true)}'`;
+}
+
+function one(type: string, value: Canonical): unknown {
+  validateParamType(type);
+  if (value === null) return null;
+  if (/^Array\(Tuple\(/.test(type) && typeof value === "string") return { [RAW_WIRE]: value };
+  const d = unwrapDtype(parseDtype(type));
+  if (d.kind === "tuple" || d.kind === "map") return { [RAW_WIRE]: compositeWire(d, value) };
+  const array = /^Array\((.*)\)$/.exec(type);
+  if (typeof value !== "string") {
+    const item = array ? array[1]! : type;
+    if (hasNullInFloat(value, item)) notYet(`NULL in a list bound as ${type}`);
+    const itemD = unwrapDtype(parseDtype(item));
+    let leafD = itemD;
+    while (leafD.kind === "array") leafD = unwrapDtype(leafD.item);
+    if (leafD.kind === "int" || leafD.kind === "float" || leafD.kind === "decimal" || leafD.kind === "bool") {
+      return compositeWire(d, value);
+    }
+    if (leafD.kind === "tuple" || leafD.kind === "map") {
+      return { [RAW_WIRE]: compositeWire(d, value) };
+    }
+    return value.map((v) => one(item, v));
+  }
+  return scalarWire(d, value);
+}
+
+function zeroForDtype(d: ChDtype): Canonical {
+  const base = unwrapDtype(d);
+  if (base.kind === "array" || base.kind === "map") return [];
+  if (base.kind === "tuple") return base.elements.map((el) => zeroForDtype(el.dtype));
+  return base.kind === "enum" ? base.members[0]![0] : base.kind === "bool" ? "false" : base.kind === "string" ? "" : base.kind === "uuid" ? "00000000-0000-0000-0000-000000000000" : base.kind === "ipv4" ? "0.0.0.0" : base.kind === "ipv6" ? "::" : "0";
+}
+
 /**
  * A value the type holds, for a parameter that is omitted: the server reads every substitution, and uses this one
  * for nothing (spec §10).
  */
 export function zeroWireValue(type: string): Canonical {
   if (type.startsWith("Array(")) return [];
-  const d = unwrapDtype(parseDtype(type));
-  return d.kind === "enum" ? d.members[0]![0] : d.kind === "bool" ? "false" : d.kind === "string" ? "" : d.kind === "uuid" ? "00000000-0000-0000-0000-000000000000" : d.kind === "ipv4" ? "0.0.0.0" : d.kind === "ipv6" ? "::" : "0";
+  return zeroForDtype(parseDtype(type));
 }
 
 /**

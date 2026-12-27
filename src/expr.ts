@@ -10,8 +10,8 @@ import { fail, nearest, notYet } from "./errors.ts";
 import { INSPECT, formatExprSummary } from "./format.ts";
 import type { PlanNode } from "./plan.ts";
 import { frameData, localFrameData, registerLocalSubquery, registerSubqueryFrame } from "./semantics.ts";
-import { atMost, given, strict, takes } from "./takes.ts";
-import { ANY, BOOL, DATE_DIFF_UNITS, DAY, FLOAT, SCALAR_LIT, TIME_DIFF_UNITS, UINT64, UNIX_TIMESTAMP_UNITS, absoluteType, arithmeticType, arrayOf, bucketRt, castOneSide, comparable, fullKeyType, isBool, isCalendarDiffUnit, isNumeric, magnitude, negatedType, nullable, numbers, powerType, quotientType, sumType, t, tzName, zoneOf, widenedType, type RType, type TimeDiffUnit, type TypeSpecImpl, type UnixTimestampUnit } from "./types.ts";
+import { atMost, given, isPlainObject, strict, takes } from "./takes.ts";
+import { ANY, BOOL, DATE_DIFF_UNITS, DAY, FLOAT, SCALAR_LIT, TIME_DIFF_UNITS, UINT64, UNIX_TIMESTAMP_UNITS, absoluteType, arithmeticType, arrayOf, bucketRt, castOneSide, comparable, fullKeyType, isBool, isCalendarDiffUnit, isNumeric, magnitude, negatedType, nullable, numbers, powerType, quotientType, sumType, t, tupleHasNullable, tzName, zoneOf, widenedType, type RType, type TimeDiffUnit, type TypeSpecImpl, type UnixTimestampUnit } from "./types.ts";
 import { ZERO_FIXED_DURATION, canonical, duration, fixedDuration, nonNegativeFixedDuration, type Canonical } from "./value.ts";
 
 export type Grain = "row" | "agg";
@@ -878,9 +878,10 @@ export class Ex {
   /** The `or` of `eq` over the list: the empty list holds nothing, NULL included, and a zero in it is both zeros (S27). A single-column frame emits a semi-subquery over its non-NULL values (decision 0177). */
   isIn(values: unknown): Ex {
     if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).isIn(values), this.grain, BOOL);
+    const tupNull = tupleHasNullable(this.rt);
     if (values instanceof Placeholder) {
       const node: Node = freeze({ kind: "param", name: values.name, many: true, ...(values.required ? {} : { optional: true }) });
-      return this.#derive(freeze({ kind: "in", arg: this.node, values: freeze([node]) }), nullable(BOOL, this.rt.nullable));
+      return this.#derive(freeze({ kind: "in", arg: this.node, values: freeze([node]) }), nullable(BOOL, this.rt.nullable || tupNull));
     }
     const fd = frameData(values);
     if (fd) {
@@ -898,7 +899,7 @@ export class Ex {
       }
       const node: Node = freeze({ kind: "inSubquery", arg: this.node, plan: fd.node as PlanNode });
       registerSubqueryFrame(node, values);
-      return this.#derive(node, nullable(BOOL, this.rt.nullable));
+      return this.#derive(node, nullable(BOOL, this.rt.nullable || tupNull));
     }
     const ld = localFrameData(values);
     if (ld) {
@@ -914,7 +915,7 @@ export class Ex {
       }
       const node: Node = freeze({ kind: "inSubquery", arg: this.node, plan: LOCAL_SUBQUERY_PLAN });
       registerLocalSubquery(node, values as object);
-      return this.#derive(node, nullable(BOOL, this.rt.nullable));
+      return this.#derive(node, nullable(BOOL, this.rt.nullable || tupNull));
     }
     if (!Array.isArray(values)) fail("E-TYPE", "isIn() expects an array of values, a param() placeholder, or a single-column Frame.");
     const list = (values as unknown[]).map((value) => {
@@ -930,7 +931,7 @@ export class Ex {
       }
       return compared(lit(value, this.rt), this.rt);
     });
-    return this.#derive(freeze({ kind: "in", arg: this.node, values: freeze(list) }), nullable(BOOL, this.rt.nullable));
+    return this.#derive(freeze({ kind: "in", arg: this.node, values: freeze(list) }), nullable(BOOL, this.rt.nullable || (list.length > 0 && tupNull)));
   }
 
   /** Negated membership test (`NOT IN`), matching `isIn(values).not()` (S27, decision 0184). */
@@ -2394,7 +2395,7 @@ export class Ex {
     const nullSafe = op === "EQ_NULL_SAFE";
     if (other instanceof Placeholder) {
       const node: Node = freeze({ kind: "param", name: other.name, ...(other.required ? {} : { optional: true }) });
-      return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: node }), nullSafe ? BOOL : nullable(BOOL, this.rt.nullable));
+      return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: node }), nullSafe ? BOOL : nullable(BOOL, this.rt.nullable || tupleHasNullable(this.rt)));
     }
     const rhs = this.#operand(other);
     if (!comparable(this.rt, rhs.rt)) {
@@ -2407,7 +2408,11 @@ export class Ex {
     // A literal of another type beside a closed domain is still a value the domain must hold (S25).
     for (const [closed, { node }] of [[this, rhs], [rhs, this]] as const) if (closed.rt.kind === "enum" && node.kind === "lit" && node.value !== null && node.type !== closed.rt.text) canonical(node.value, closed.rt);
     const outGrain: Grain = this.grain === "agg" || rhs.grain === "agg" ? "agg" : "row";
-    return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: rhs.node }), nullSafe ? BOOL : nullable(BOOL, this.rt.nullable || rhs.rt.nullable), outGrain);
+    return this.#derive(
+      freeze({ kind: "bin", op, lhs: this.node, rhs: rhs.node }),
+      nullSafe ? BOOL : nullable(BOOL, this.rt.nullable || rhs.rt.nullable || tupleHasNullable(this.rt) || tupleHasNullable(rhs.rt)),
+      outGrain,
+    );
   }
 
   #ordered(op: BinOp, other: unknown): Ex {
@@ -2732,7 +2737,29 @@ function rankedType(rt: RType, what: string): RType {
  * Only a float can be one: the text "NaN" beside a string or as an Enum's label is a value like any other.
  */
 export function noNaN(value: unknown, rt: RType, what: string): void {
-  if (rt.kind === "float" && value === "NaN") fail("E-TYPE", `${what} is NaN; comparisons with NaN are always false (or always true for ne) (S27).`, { suggestion: "Test NaN with isNaN()." });
+  if (value === null || value === undefined) return;
+  if (rt.kind === "float" && value === "NaN") {
+    fail("E-TYPE", `${what} is NaN; comparisons with NaN are always false (or always true for ne) (S27).`, { suggestion: "Test NaN with isNaN()." });
+  }
+  if (rt.kind === "array" && rt.item && Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) noNaN(value[i], rt.item, `${what}[${i}]`);
+    return;
+  }
+  if (rt.kind === "tuple" && rt.elements && Array.isArray(value)) {
+    for (let i = 0; i < rt.elements.length; i++) {
+      const label = rt.elementNames?.[i] ? `${what}.${rt.elementNames[i]}` : `${what}[${i}]`;
+      noNaN(value[i], rt.elements[i]!, label);
+    }
+    return;
+  }
+  if (rt.kind === "map" && rt.key && rt.item && Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      const entry = value[i];
+      if (!Array.isArray(entry)) continue;
+      noNaN(entry[0], rt.key, `${what} key[${i}]`);
+      noNaN(entry[1], rt.item, `${what} value[${i}]`);
+    }
+  }
 }
 
 /** A literal of type `rt` that a comparison or a list holds. */
@@ -3110,8 +3137,8 @@ function whenArrayLiteralType(
   return { kind: "typed", rt: arrayOf(nullable(elemRt, elemNull)) };
 }
 
-/** Reconcile two outcome RTypes in `when()`: identical types, `ANY` reconciliation, or lossless numeric widening matching `fillNull()`/`coalesce()` (decision 0203). */
-function mergeWhenTypes(a: RType, b: RType): RType | string {
+/** Reconcile two outcome RTypes in `when()`: identical types, `ANY` reconciliation, or lossless numeric widening matching `fillNull()`/`coalesce()` (decision 0203). Returns a suggestion string or `null` on mismatch. */
+function mergeWhenTypes(a: RType, b: RType): RType | string | null {
   if (a.kind === "any" || a.text === "") return b.kind === "any" || b.text === "" ? ANY : nullable(b, false);
   if (b.kind === "any" || b.text === "") return nullable(a, false);
   const ba = nullable(a, false);
@@ -3119,10 +3146,16 @@ function mergeWhenTypes(a: RType, b: RType): RType | string {
   if (ba.text === bb.text) return ba;
   if (isNumeric(ba) && isNumeric(bb)) {
     const merged = fullKeyType(ba, bb);
-    if (typeof merged === "string") return merged.replaceAll("full join", "when()");
+    if (typeof merged === "string") {
+      if (merged.startsWith("Join on keys of one type:")) return "Cast one side to match the other branch's type in when().";
+      return merged
+        .replace(/^A full outer join merges its key into one column, and no type/, "No type")
+        .replaceAll("before the full join", "in when()")
+        .replaceAll("before the join", "in when()");
+    }
     return nullable(merged, false);
   }
-  return `All when() branches must have the same type: expected ${name(ba)}, got ${name(bb)}.`;
+  return null;
 }
 
 /** Compare two canonical non-null literal values of the same ordered RType (for build-time clamp bound checks). */
@@ -3251,9 +3284,9 @@ export function when(branches: unknown, otherwise?: unknown, elseValue?: unknown
         rt = ex.rt.kind === "any" || ex.rt.text === "" ? ANY : nullable(ex.rt, false);
       } else {
         const merged = mergeWhenTypes(rt, ex.rt);
-        if (typeof merged === "string") {
+        if (merged === null || typeof merged === "string") {
           return fail("E-TYPE", `All when() branches must have the same type: expected ${name(rt)}, got ${name(ex.rt)}.`, {
-            ...(merged.includes("when()") || merged.includes("Cast") || merged.includes("cast") ? { suggestion: merged } : {}),
+            ...(typeof merged === "string" ? { suggestion: merged } : {}),
           });
         }
         rt = merged;
@@ -3389,12 +3422,33 @@ export function when(branches: unknown, otherwise?: unknown, elseValue?: unknown
           suggestion: "Wrap with lit(value, t.Array(t.<Type>)), or give the frame a schema.",
         });
       }
-      if (baseRt.kind !== "array") {
+      if (baseRt.kind !== "array" && baseRt.kind !== "tuple") {
         return fail("E-TYPE", `${what} is an array literal, but other branches have type ${name(baseRt)}.`);
       }
       return lit(value, baseRt);
     }
-    if (!whenLiteralType(value)) return fail("E-TYPE", `${what} must be an expression or plain JavaScript value, not ${typeof value}.`);
+    if (value instanceof Map) {
+      if (baseRt.kind === "any" || !baseRt.text) {
+        return fail("E-TYPE", "Cannot use a bare Map literal beside a column of unknown type in when() (S23).", {
+          suggestion: "Wrap with lit(value, t.Map(...)), or give the frame a schema.",
+        });
+      }
+      if (baseRt.kind !== "map") {
+        return fail("E-TYPE", `${what} is a Map literal, but other branches have type ${name(baseRt)}.`);
+      }
+      return lit(value, baseRt);
+    }
+    if (!whenLiteralType(value)) {
+      if (isPlainObject(value)) {
+        if (baseRt.kind === "tuple" || baseRt.kind === "map") return lit(value, baseRt);
+        if (baseRt.kind === "any" || !baseRt.text) {
+          return fail("E-TYPE", "Cannot use a bare object literal beside a column of unknown type in when() (S23).", {
+            suggestion: "Wrap with lit(value, t.Tuple(...)) or lit(value, t.Map(...)), or give the frame a schema.",
+          });
+        }
+      }
+      return fail("E-TYPE", `${what} must be an expression or plain JavaScript value, not ${typeof value}.`);
+    }
     if (baseRt.kind === "any" || !baseRt.text) {
       return fail("E-TYPE", "Cannot use a bare literal beside a column of unknown type in when() (S23).", {
         suggestion: "Wrap with lit(value, type), or give the frame a schema.",

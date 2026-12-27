@@ -235,6 +235,21 @@ export const UINT64: RType = t.UInt64.rt;
 export const nullable = (rt: RType, on = true): RType => (rt.nullable === on ? rt : Object.freeze({ ...rt, nullable: on }));
 export const isNumeric = (rt: RType): boolean => rt.kind === "int" || rt.kind === "float" || rt.kind === "decimal" || rt.kind === "any";
 
+/** True when `rt` is a `Tuple` containing a `Nullable` element (directly or inside a nested `Tuple`), where ClickHouse `=` / `!=` propagate `NULL` and return `Nullable(UInt8)`. */
+export function tupleHasNullable(rt: RType): boolean {
+  if (rt.kind !== "tuple" || !rt.elements) return false;
+  return rt.elements.some((el) => el.nullable || tupleHasNullable(el));
+}
+
+/** True when `rt` is a float or a composite (`Array`, `Map`, `Tuple`) containing a float anywhere inside. */
+export function containsFloat(rt: RType): boolean {
+  if (rt.kind === "float") return true;
+  if (rt.kind === "array") return rt.item !== undefined && containsFloat(rt.item);
+  if (rt.kind === "map") return (rt.key !== undefined && containsFloat(rt.key)) || (rt.item !== undefined && containsFloat(rt.item));
+  if (rt.kind === "tuple") return rt.elements !== undefined && rt.elements.some(containsFloat);
+  return false;
+}
+
 /**
  * Whether two types may be compared (contracts: `Peer`). An integer compares with every number, but a decimal and a
  * float do not compare with each other, and a `Date` does not compare with a `DateTime` (S27): each needs a cast.

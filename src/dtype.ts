@@ -116,7 +116,7 @@ export function parseDtype(text: string): ChDtype {
     case "Tuple": {
       const elements = splitTopLevel(args).map((part) => {
         const named = /^(`(?:``|[^`])*`|[A-Za-z_]\w*)\s+(.+)$/s.exec(part);
-        if (named && !/^(Int|UInt|Float|Decimal|String|FixedString|Date|DateTime|Enum|JSON|Nullable|LowCardinality|SimpleAggregateFunction|Array|Map|Tuple|Bool|UUID|IPv4|IPv6)\b/.test(named[1]!)) {
+        if (named && !named[2]!.startsWith("(")) {
           const rawName = named[1]!;
           const cleanName = rawName.startsWith("`") ? rawName.slice(1, -1).replace(/``/g, "`") : rawName;
           return { name: cleanName, dtype: parseDtype(named[2]!) };

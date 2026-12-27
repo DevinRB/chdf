@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChdfError, aggFn, ago, asc, build, catalog, count, desc, expr, law, lit, loadPlan, now, nthValue, param, planHash, rowNumber, subquery, t, tableRef, wireParams, type CompiledQuery as Compiled, type Plan } from "../src/index.ts";
+import { ChdfError, aggFn, ago, asc, build, catalog, count, desc, expr, law, lit, loadPlan, now, nthValue, param, planHash, rowNumber, subquery, t, tableRef, type CompiledQuery as Compiled, type Plan, when, wireParams } from "../src/index.ts";
 import { formatSql } from "../src/format.ts";
 import { parseSource } from "../src/source.ts";
 import { compile } from "../src/bind.ts";
@@ -1966,4 +1966,78 @@ test("S1, S2, S8, L8, L9, L15 [fixture]: (#657) schemaless #closeKeepingOrder, t
   assert.equal(code(() => fs.select((r) => ({ x: r.s.cast(t.FixedString(4)) })).sql()), "E-CAPABILITY");
   assert.equal(code(() => fs.select((r) => ({ x: r.wide.cast(t.FixedString(4)) })).sql()), "E-CAPABILITY");
   assert.equal(code(() => fs.select((r) => ({ x: r.wide.cast(t.Nullable(t.FixedString(4))) })).sql()), "E-CAPABILITY");
+});
+
+test("S3, S27, L8, L9, L15 [fixture]: (#658) Tuple(Nullable) eqNullSafe() element-wise lowering, law.notNull soundness, composite float isIn() OR-tree lowering, and when() bare composite SQL", () => {
+  const tbl = tableRef("market", "sql_658", {
+    id: t.Int32,
+    nt: t.Tuple(t.Nullable(t.Int32), t.String),
+    nt2: t.Tuple(t.Nullable(t.Int32), t.String),
+    nested: t.Tuple(t.Tuple(t.Nullable(t.Int32), t.Float64), t.String),
+    named: t.Tuple({ code: t.Nullable(t.Int32), tag: t.String }),
+    af: t.Array(t.Float64),
+    tf: t.Tuple(t.Float64, t.String),
+    mf: t.Map(t.String, t.Float64),
+  });
+
+  // 1. H-13: eqNullSafe() on Tuple(Nullable) lowers element-wise with tupleElement + isNull/ifNull, returning non-null Bool and proving law.notNull
+  const nsFrame = tbl.select((r) => ({
+    ns_lit: r.nt.eqNullSafe([null, "a"]),
+    ns_col: r.nt.eqNullSafe(r.nt2),
+    ns_nested: r.nested.eqNullSafe([[null, -0], "a"]),
+  })).expect(law.notNull("ns_lit", "ns_col", "ns_nested"));
+  const nsSql = nsFrame.sql();
+  assert.match(nsSql.sql, /tupleElement\(_chdf_0\.`nt`, 1\)/);
+  assert.match(nsSql.sql, /isNull\(\(?tupleElement\(_chdf_0\.`nt`, 1\)\)?\)/);
+  assert.match(nsSql.sql, /tupleElement\(_chdf_0\.`nt`, 2\)/);
+  assert.deepEqual(mapFaults(nsSql, nsFrame.toIR()), []);
+
+  // Nullable(Tuple(Nullable(...))) from any() wraps outer isNull + assumeNotNull
+  const aggNs = tbl.agg((r) => ({
+    a_lit: r.nt.any().eqNullSafe([null, "a"]),
+    a_both: r.nt.any().eqNullSafe(r.nt2.any()),
+  })).expect(law.notNull("a_lit", "a_both"));
+  const aggSql = aggNs.sql();
+  assert.match(aggSql.sql, /assumeNotNull\(/);
+  assert.match(aggSql.sql, /tupleElement\(assumeNotNull\(/);
+  assert.deepEqual(mapFaults(aggSql, aggNs.toIR()), []);
+
+  // eq(), ne(), isIn(), notIn() on Tuple(Nullable) stay Nullable(Bool) and must NOT falsely prove law.notNull
+  const nullCmp = tbl.select((r) => ({
+    eq_v: r.nt.eq([null, "a"]),
+    ne_v: r.nt.ne([null, "a"]),
+    in_v: r.nt.isIn([[null, "a"], [1, "a"]]),
+    notin_v: r.nt.notIn([[null, "a"]]),
+  }));
+  for (const col of ["eq_v", "ne_v", "in_v", "notin_v"] as const) {
+    assert.equal(code(() => nullCmp.expect(law.notNull(col)).sql()), "E-LAW", `law.notNull(${col}) must refuse`);
+  }
+  // Tuple(Nullable) isIn() expands to binary OR of `=` (invariant to transform_null_in, L9)
+  assert.doesNotMatch(nullCmp.sql().sql, /`nt` IN \(/);
+  assert.match(nullCmp.sql().sql, /\(_chdf_0\.`nt` = tuple\(/);
+
+  // 2. H-17: Composite float isIn() expands to parenthesized binary OR of `=` (no raw-byte IN mismatch across CH 26.8/26.12)
+  const floatIn = tbl.select((r) => ({
+    af_in: r.af.isIn([[-0], [1], [2]]),
+    tf_in: r.tf.isIn([[-0, "a"], [1, "b"]]),
+    mf_in: r.mf.isIn([{ k: -0 }, { k: 1 }]),
+    af_param: r.af.isIn(param("p_af")),
+    nt_param: r.nt.isIn(param("p_nt")),
+  })).bind({ p_af: [[0]] as never, p_nt: [[null, "a"]] as never });
+  const floatInSql = floatIn.sql();
+  assert.doesNotMatch(floatInSql.sql, /\bIN\b/);
+  assert.match(floatInSql.sql, /\(\(\(_chdf_0\.`af` = \{_chdf_p\d+:Array\(Float64\)\}\) OR \(_chdf_0\.`af` = \{_chdf_p\d+:Array\(Float64\)\}\)\) OR \(_chdf_0\.`af` = \{_chdf_p\d+:Array\(Float64\)\}\)\)/);
+  assert.match(floatInSql.sql, /arrayExists\(_chdf_e -> \(_chdf_0\.`af` = _chdf_e\), \{p_af:Array\(Array\(Float64\)\)\}\)/);
+  assert.match(floatInSql.sql, /if\(arrayExists\(_chdf_e -> ifNull\(\(_chdf_0\.`nt` = _chdf_e\), 0\), \{p_nt:Array\(Tuple\(Nullable\(Int32\), String\)\)\}\)/);
+  assert.deepEqual(mapFaults(floatInSql, floatIn.toIR()), []);
+
+  // 3. M-09: when() bare Tuple / named Tuple / Map literals compile with L8 parameterized constructors
+  const whenComp = tbl.select((r) => ({
+    w_nt: when(r.id.eq(1), r.named, { code: null, tag: "'; DROP TABLE x; --" }),
+    w_mf: when(r.id.eq(1), r.mf, new Map([["a'b", 2.5]])),
+  }));
+  const whenSql = whenComp.sql();
+  assert.match(whenSql.sql, /multiIf\(/);
+  assert.doesNotMatch(whenSql.sql, /DROP TABLE/);
+  assert.deepEqual(mapFaults(whenSql, whenComp.toIR()), []);
 });

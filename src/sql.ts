@@ -26,7 +26,7 @@ import { IR_VERSION, canonicalText, planHash, type PlanNode, type SampleSpec } f
 import type { Origin } from "./rewrite.ts";
 import type { Facts } from "./roles.ts";
 import { ledgerOf, type Proof } from "./evidence.ts";
-import { ANY, BOOL, FLOAT, UINT64, arrayOf, fullKeyType, isNonScalarOuter, joinKeys, laterClockType, meetsNothing, nullable, quoteLabel, resolveUnionSchema, t, unionColType, type KeyForm, type RType } from "./types.ts";
+import { ANY, BOOL, FLOAT, UINT64, arrayOf, containsFloat, fullKeyType, isNonScalarOuter, joinKeys, laterClockType, meetsNothing, nullable, quoteLabel, resolveUnionSchema, t, tupleHasNullable, unionColType, type KeyForm, type RType } from "./types.ts";
 import type { Canonical } from "./value.ts";
 
 const escapeType = (s: string): string => s.replaceAll("\\", "\\\\").replaceAll("'", "\\'");
@@ -3386,8 +3386,22 @@ class Printer {
         const arg = this.expr(node.arg, below(at, "arg"), stage, true);
         const simple = this.#isSimple(node.arg, stage);
         const first = node.values[0];
+        const tupNull = tupleHasNullable(arg.rt);
+        const compositeFloat = arg.rt.kind !== "float" && containsFloat(arg.rt);
         if (first?.kind === "param" && first.many) {
           const list = this.expr(first, below(at, "values", 0), stage, true).sql;
+          if (compositeFloat || tupNull) {
+            if (!tupNull && !arg.rt.nullable) {
+              const exists = (x: Frag): Frag => ["arrayExists(_chdf_e -> (", x, " = _chdf_e), ", list, ")"];
+              return { sql: simple ? exists(arg.sql) : let1(exists, arg.sql), rt: BOOL, uint8Bool: true };
+            }
+            const exists3 = (x: Frag): Frag => [
+              "if(arrayExists(_chdf_e -> ifNull((", x, " = _chdf_e), 0), ", list,
+              "), toUInt8(1), if(arrayExists(_chdf_e -> isNull((", x, " = _chdf_e)), ", list,
+              "), NULL, toUInt8(0)))",
+            ];
+            return { sql: simple ? exists3(arg.sql) : let1(exists3, arg.sql), rt: nullable(BOOL, true), uint8Bool: true };
+          }
           return { sql: guarded(arg, list, simple), rt: nullable(BOOL, arg.rt.nullable), uint8Bool: true };
         }
         // The empty written list is written as a bound one is: a parameter of the printer's own, typed as a bound list beside this
@@ -3401,20 +3415,30 @@ class Printer {
           return { sql: guarded(arg, list, simple), rt: nullable(BOOL, arg.rt.nullable), uint8Bool: true };
         }
         const float = arg.rt.kind === "float";
+        // Composite floats (Array/Tuple/Map containing Float32/Float64) hash -0 vs +0 by raw bytes in 26.8 IN (H-17), and
+        // Tuple(Nullable(...)) IN depends on transform_null_in instead of 3-valued OR-of-eq (H-13, S27, L9): expand both
+        // to parenthesized binary OR trees of `=` so ClickHouse never rewrites them back to IN (#130).
+        const eqExpand = compositeFloat || tupNull;
         // A zero is both zeros, where the server's `IN` tells them apart: beside a float a written zero is followed by the other one.
         const zeros = new Set(node.values.flatMap((v) => (v.kind === "lit" && /^-?0$/.test(String(v.value)) ? [String(v.value)] : [])));
-        const values = node.values.flatMap((v, i): (readonly [Node, At])[] => {
-          const where = below(at, "values", i);
-          if (float && v.kind !== "lit") return [];
-          const twin = float && v.kind === "lit" && /^-?0$/.test(String(v.value)) ? (v.value === "0" ? "-0" : "0") : undefined;
-          if (!twin || zeros.has(twin)) return [[v, where]];
-          zeros.add(twin);
-          return [[v, where], [{ kind: "lit", type: arg.rt.text, value: twin }, where]];
-        });
-        const extra = float ? node.values.filter((v) => v.kind !== "lit").length : 0;
+        const values = eqExpand
+          ? []
+          : node.values.flatMap((v, i): (readonly [Node, At])[] => {
+              const where = below(at, "values", i);
+              if (float && v.kind !== "lit") return [];
+              const twin = float && v.kind === "lit" && /^-?0$/.test(String(v.value)) ? (v.value === "0" ? "-0" : "0") : undefined;
+              if (!twin || zeros.has(twin)) return [[v, where]];
+              zeros.add(twin);
+              return [[v, where], [{ kind: "lit", type: arg.rt.text, value: twin }, where]];
+            });
+        const extra = eqExpand ? node.values.length : float ? node.values.filter((v) => v.kind !== "lit").length : 0;
         const reuse = !simple && (arg.rt.nullable || (values.length > 0 && extra > 0) || extra > 1);
         const litSqls = values.map(([v, where]) => this.expr(v, where, stage, true, enumIn).sql);
-        const extraSqls = float ? node.values.flatMap((v, i) => (v.kind !== "lit" ? [this.expr(v, below(at, "values", i), stage, true).sql] : [])) : [];
+        const extraSqls = eqExpand
+          ? node.values.map((v, i) => this.expr(v, below(at, "values", i), stage, true, enumIn).sql)
+          : float
+            ? node.values.flatMap((v, i) => (v.kind !== "lit" ? [this.expr(v, below(at, "values", i), stage, true).sql] : []))
+            : [];
         const buildIn = (argX: Frag): Frag => {
           const terms: Frag[] = litSqls.length ? [["(", argX, " IN (", ...joined(litSqls, ", "), "))"]] : [];
           // Beside a float, an entry that is not a literal, which only a plan that arrived as data holds (a parameter, bound
@@ -3424,7 +3448,7 @@ class Printer {
           const combined = terms.reduce((all, term) => ["(", all, " OR ", term, ")"]);
           return arg.rt.nullable ? ["(", combined, " OR (isNull(", argX, ") AND NULL))"] : combined;
         };
-        const rt = arg.rt.nullable ? nullable(BOOL, true) : BOOL;
+        const rt = arg.rt.nullable || tupNull ? nullable(BOOL, true) : BOOL;
         return { sql: reuse ? let1(buildIn, arg.sql) : buildIn(arg.sql), rt, uint8Bool: true };
       }
       case "agg":
@@ -3702,24 +3726,68 @@ class Printer {
       return ["(", a.sql, ` ${symbol[op]} `, b.sql, ")"];
     };
     if (node.op === "EQ_NULL_SAFE") {
-      if (!left.rt.nullable && !rhs.rt.nullable) return { sql: eqSql(left, rhs, "EQ"), rt: BOOL, uint8Bool: true };
-      if (left.rt.nullable !== rhs.rt.nullable) return { sql: ["ifNull(", eqSql(left, rhs, "EQ"), ", 0)"], rt: BOOL, uint8Bool: true };
-      return {
-        sql: let2(
+      const tupleElems = (t1: RType, t2: RType): readonly [readonly RType[], readonly RType[]] | undefined => {
+        if (t1.kind === "tuple" && t2.kind === "tuple" && t1.elements?.length && t2.elements?.length && t1.elements.length === t2.elements.length) {
+          return [t1.elements, t2.elements];
+        }
+        if (t1.kind === "tuple" && t1.elements?.length && t2.kind === "any") {
+          return [t1.elements, t1.elements.map(() => ANY)];
+        }
+        if (t2.kind === "tuple" && t2.elements?.length && t1.kind === "any") {
+          return [t2.elements.map(() => ANY), t2.elements];
+        }
+        return undefined;
+      };
+      const eqNullSafeSql = (a: Typed, b: Typed, depth: number): Frag => {
+        const pair = tupleElems(a.rt, b.rt);
+        if (pair && (a.rt.nullable || b.rt.nullable || tupleHasNullable(a.rt) || tupleHasNullable(b.rt))) {
+          const [lElems, rElems] = pair;
+          return let2At(
+            depth,
+            true,
+            (x, y) => {
+              const ux: Frag = a.rt.nullable ? ["assumeNotNull(", x, ")"] : x;
+              const uy: Frag = b.rt.nullable ? ["assumeNotNull(", y, ")"] : y;
+              const terms: Frag[] = lElems.map((lEl, i) =>
+                eqNullSafeSql(
+                  { sql: ["tupleElement(", ux, `, ${i + 1})`], rt: lEl },
+                  { sql: ["tupleElement(", uy, `, ${i + 1})`], rt: rElems[i]! },
+                  depth + 1,
+                ),
+              );
+              const allEq = terms.reduce((acc, term) => ["(", acc, " AND ", term, ")"]);
+              if (!a.rt.nullable && !b.rt.nullable) return allEq;
+              if (a.rt.nullable && b.rt.nullable) {
+                return ["if((isNull(", x, ") AND isNull(", y, ")), 1, if((isNull(", x, ") OR isNull(", y, ")), 0, ", allEq, "))"];
+              }
+              return a.rt.nullable ? ["if(isNull(", x, "), 0, ", allEq, ")"] : ["if(isNull(", y, "), 0, ", allEq, ")"];
+            },
+            a.sql,
+            b.sql,
+          );
+        }
+        if (!a.rt.nullable && !b.rt.nullable) return eqSql(a, b, "EQ");
+        if (a.rt.nullable !== b.rt.nullable) return ["ifNull(", eqSql(a, b, "EQ"), ", 0)"];
+        return let2At(
+          depth,
+          false,
           (x, y) => {
-            const lx: Typed = { sql: x, rt: left.rt, ...(left.uint8Bool ? { uint8Bool: true as const } : {}) };
-            const ry: Typed = { sql: y, rt: rhs.rt, ...(rhs.uint8Bool ? { uint8Bool: true as const } : {}) };
+            const lx: Typed = { sql: x, rt: a.rt, ...(a.uint8Bool ? { uint8Bool: true as const } : {}) };
+            const ry: Typed = { sql: y, rt: b.rt, ...(b.uint8Bool ? { uint8Bool: true as const } : {}) };
             return ["if((isNull(", x, ") AND isNull(", y, ")), 1, ifNull(", eqSql(lx, ry, "EQ"), ", 0))"];
           },
-          left.sql,
-          rhs.sql,
-        ),
-        rt: BOOL,
-        uint8Bool: true,
+          a.sql,
+          b.sql,
+        );
       };
+      return { sql: eqNullSafeSql(left, rhs, 0), rt: BOOL, uint8Bool: true };
     }
     if (node.op === "EQ" || node.op === "NEQ") {
-      return { sql: eqSql(left, rhs, node.op), rt: nullable(BOOL, left.rt.nullable || rhs.rt.nullable), uint8Bool: true };
+      return {
+        sql: eqSql(left, rhs, node.op),
+        rt: nullable(BOOL, left.rt.nullable || rhs.rt.nullable || tupleHasNullable(left.rt) || tupleHasNullable(rhs.rt)),
+        uint8Bool: true,
+      };
     }
     // A decimal beside an integer, or beside a decimal of other places, is compared so that nothing is rescaled past its width (S27).
     const beside = compared ? decimalCompared(node.op as Comparison, left, rhs) : undefined;
@@ -4724,13 +4792,18 @@ function atom(frag: Frag): Frag {
  * runs vectorized without per-row `ColumnArray` wrapping (24–47% faster on 50M rows, E21),
  * falling back to `arrayMap` past `INLINE_MAX` so nested plans stay linear (L13).
  */
-function let2(body: (x: Frag, y: Frag) => Frag, x: Frag, y: Frag): Frag {
-  const ix = canInline(x);
-  const iy = canInline(y);
+function let2At(depth: number, forceBind: boolean, body: (x: Frag, y: Frag) => Frag, x: Frag, y: Frag): Frag {
+  const vx = depth === 0 ? X : `${X}${depth}`;
+  const vy = depth === 0 ? Y : `${Y}${depth}`;
+  const ix = forceBind ? isAtomic(x) : canInline(x);
+  const iy = forceBind ? isAtomic(y) : canInline(y);
   if (ix && iy) return body(atom(x), atom(y));
-  if (ix) return [`arrayMap(${Y} -> `, body(atom(x), Y), ", [", y, "])[1]"];
-  if (iy) return [`arrayMap(${X} -> `, body(X, atom(y)), ", [", x, "])[1]"];
-  return [`arrayMap((${X}, ${Y}) -> `, body(X, Y), ", [", x, "], [", y, "])[1]"];
+  if (ix) return [`arrayMap(${vy} -> `, body(atom(x), vy), ", [", y, "])[1]"];
+  if (iy) return [`arrayMap(${vx} -> `, body(vx, atom(y)), ", [", x, "])[1]"];
+  return [`arrayMap((${vx}, ${vy}) -> `, body(vx, vy), ", [", x, "], [", y, "])[1]"];
+}
+function let2(body: (x: Frag, y: Frag) => Frag, x: Frag, y: Frag): Frag {
+  return let2At(0, false, body, x, y);
 }
 /** The same over one operand. */
 function let1(body: (x: Frag) => Frag, x: Frag): Frag {

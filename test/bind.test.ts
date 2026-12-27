@@ -13,7 +13,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { bind, compile } from "../src/bind.ts";
-import { ChdfError, ago, canonicalize, catalog, count, expr, law, lit, loadPlan, param, t, tableRef, wireParams, type ErrorCode, type Plan } from "../src/index.ts";
+import { ChdfError, ago, canonicalize, catalog, count, expr, law, lit, loadPlan, param, t, tableRef, when, wireParams, type ErrorCode, type Plan } from "../src/index.ts";
 import { print, sourceKey, type Col } from "../src/sql.ts";
 import { trades } from "./fixture.ts";
 import { DATABASE, bindingsOf, frameOf, generateCase, show, shrink, tableOf, type Case } from "./generate.ts";
@@ -1262,4 +1262,77 @@ test("S13 [fixture]: (decision 0199, #600) advise() emits A-DECIMAL-SCALE on low
   // Calling advise() repeatedly on a frame never duplicates advisories.
   assert.equal(scaleAdvisories(fluentRatio).length, 1);
   assert.equal(scaleAdvisories(cat.frame(loadPlan(canonicalize(fluentRatio.toIR()), SAFE))).length, 1);
+});
+
+test("S3, S27, L11 [fixture]: (#658) bound composite NaN parameters and loaded IR NaN literals fail E-TYPE, and loaded Tuple(Nullable) plans keep law.notNull sound", () => {
+  const snap = snapshotOf([
+    table("market", "bind_658", [
+      ["id", "Int32"],
+      ["nt", "Tuple(Nullable(Int32), String)"],
+      ["af", "Array(Float64)"],
+      ["tf", "Tuple(Float64, String)"],
+      ["mf", "Map(String, Float64)"],
+      ["kw", "Tuple(Date Date, String String)"],
+    ]),
+  ]);
+  const cat = catalog(snap);
+  const discovered = cat.db.market!.bind_658!;
+  // M-11: catalog(snap) discovers Tuple(Date Date, String String) as a named tuple, not opaque
+  assert.doesNotThrow(() => discovered.select((r) => ({ d: r.kw!.tupleField("Date"), s: r.kw!.tupleField("String") })).sql());
+
+  const tbl = tableRef("market", "bind_658", {
+    id: t.Int32,
+    nt: t.Tuple(t.Nullable(t.Int32), t.String),
+    af: t.Array(t.Float64),
+    tf: t.Tuple(t.Float64, t.String),
+    mf: t.Map(t.String, t.Float64),
+    kw: t.Tuple({ Date: t.Date, String: t.String }),
+  });
+  const srcs = new Map([[sourceKey("market", "bind_658"), (tbl as unknown as { cols: readonly Col[] }).cols]]);
+
+  // 1. Bound composite parameters containing NaN fail with E-TYPE in eq() and isIn() (S27)
+  const paramNanCases: [string, () => unknown][] = [
+    ["Array(Float64) eq param", () => tbl.filter((r) => r.af.eq(param("p"))).bind({ p: [NaN] }).sql()],
+    ["Array(Float64) isIn param", () => tbl.filter((r) => r.af.isIn(param("ps"))).bind({ ps: [[1], [NaN]] as never }).sql()],
+    ["Tuple(Float64, String) eq param", () => tbl.filter((r) => r.tf.eq(param("p"))).bind({ p: [NaN, "a"] }).sql()],
+    ["Map(String, Float64) eq param", () => tbl.filter((r) => r.mf.eq(param("p"))).bind({ p: { k: NaN } as never }).sql()],
+  ];
+  for (const [label, fn] of paramNanCases) {
+    assert.throws(fn, (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE" && /isNaN\(\)/.test(err.suggestion), label);
+  }
+
+  // 2. Loaded IR plans with composite NaN literals fail with E-TYPE in Pass 1 (L11, S27)
+  const badEqIr = structuredClone(tbl.filter((r) => r.af.eq([1])).toIR()) as unknown as { root: { predicates: [{ rhs: { value: unknown } }] } };
+  badEqIr.root.predicates[0].rhs.value = ["NaN"];
+  assert.throws(
+    () => compile(loadPlan(badEqIr, SAFE).root, srcs, new Map()),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE" && /isNaN\(\)/.test(err.suggestion),
+  );
+
+  const badInIr = structuredClone(tbl.filter((r) => r.af.isIn([[1]])).toIR()) as unknown as { root: { predicates: [{ values: [{ value: unknown }] }] } };
+  badInIr.root.predicates[0].values[0].value = ["NaN"];
+  assert.throws(
+    () => compile(loadPlan(badInIr, SAFE).root, srcs, new Map()),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE" && /isNaN\(\)/.test(err.suggestion),
+  );
+
+  // 3. Loaded IR plans for Tuple(Nullable) eq/ne/isIn vs eqNullSafe and keyword-named Tuple when() keep law.notNull sound
+  const q = tbl.select((r) => ({
+    ns: r.nt.eqNullSafe([null, "a"]),
+    eq: r.nt.eq([null, "a"]),
+    in1: r.nt.isIn([[null, "a"]]),
+    in2: r.nt.isIn([[null, "a"], [1, "a"]]),
+    inParam: r.nt.isIn(param("ps")),
+    wKw: when(r.id.eq(1), r.kw, { Date: "2026-01-01", String: "x" }),
+  })).bind({ ps: [[null, "a"], [1, "a"]] as never });
+  const compiled = compile(loadPlan(q.toIR(), SAFE).root, srcs, new Map());
+  assert.equal(compiled.sql, q.sql().sql);
+  assert.doesNotThrow(() => compile(loadPlan(q.expect(law.notNull("ns")).toIR(), SAFE).root, srcs, new Map()));
+  for (const col of ["eq", "in1", "in2", "inParam"] as const) {
+    assert.throws(
+      () => compile(loadPlan(q.expect(law.notNull(col)).toIR(), SAFE).root, srcs, new Map()),
+      (err: unknown) => err instanceof ChdfError && err.code === "E-LAW",
+      `loaded law.notNull(${col}) must refuse`,
+    );
+  }
 });
