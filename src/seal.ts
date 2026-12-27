@@ -24,14 +24,15 @@ import type {
 } from "../spec/contracts.ts";
 import { catalog, versionOf } from "./catalog.ts";
 import { causalCheckOptions } from "./causal.ts";
+import { paramName } from "./classify.ts";
 import { parseDtype } from "./dtype.ts";
-import { fail, notYet } from "./errors.ts";
+import { ChdfError, fail, notYet } from "./errors.ts";
 import { approximateColumns } from "./evidence.ts";
 import { isFrame, sourceColsOf } from "./frame.ts";
 import { bakedLiteralSql, synthesizeMv } from "./mv.ts";
 import { signManifest, verifyManifest } from "./sealed.ts";
 import { sha256Hex } from "./sha256.ts";
-import { containsStaticKeyNode, quote, type Compiled } from "./sql.ts";
+import { containsStaticKeyNode, isSafeSourceNode, quote, type Compiled } from "./sql.ts";
 import { takes } from "./takes.ts";
 
 export { synthesizeMv };
@@ -60,7 +61,7 @@ const GUARDED_OPTIONAL_RE = /\{_chdf_set_[A-Za-z0-9_]+:UInt8\}\s*=\s*1|\(\(\{_ch
 const quoteIdent = (name: string): string => quote(name);
 const escapeRegex = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/** Walk a plan IR tree iteratively (L13) and return true if any `raw` or `rawQuery` node appears. */
+/** Walk a plan IR tree iteratively (L13) and return true if any unsafe `raw` or `rawQuery` node appears (skipping credential-safe external sources registered in `SAFE_SOURCE_NODES`; decision 0227). */
 function containsRawSql(root: unknown): boolean {
   const todo: unknown[] = [root];
   const seen = new WeakSet<object>();
@@ -69,7 +70,8 @@ function containsRawSql(root: unknown): boolean {
     if (cur === null || typeof cur !== "object" || seen.has(cur)) continue;
     seen.add(cur);
     const kind = (cur as { kind?: unknown }).kind;
-    if (kind === "raw" || kind === "rawQuery") return true;
+    if (kind === "raw") return true;
+    if (kind === "rawQuery" && !isSafeSourceNode(cur)) return true;
     for (const v of Array.isArray(cur) ? cur : Object.values(cur)) todo.push(v);
   }
   return false;
@@ -83,6 +85,7 @@ function finalizeSealedSql(compiled: Compiled, options: SealOptions): {
     readonly type: string;
     readonly required: boolean;
     readonly many?: true;
+    readonly serverOnly?: true;
   }[];
 } {
   let sql = compiled.sql;
@@ -146,12 +149,24 @@ function finalizeSealedSql(compiled: Compiled, options: SealOptions): {
 /** Deterministic SHA-256 identity hash over what the server runs (§12.2). */
 function sealedQueryHash(
   sql: string,
-  parameters: readonly { readonly name: string; readonly type: string; readonly required: boolean; readonly many?: true }[],
+  parameters: readonly {
+    readonly name: string;
+    readonly type: string;
+    readonly required: boolean;
+    readonly many?: true;
+    readonly serverOnly?: true;
+  }[],
   settings: readonly (readonly [string, string])[],
 ): string {
   const payload = JSON.stringify({
     sql,
-    parameters: parameters.map((p) => ({ name: p.name, type: p.type, required: p.required, ...(p.many ? { many: true } : {}) })),
+    parameters: parameters.map((p) => ({
+      name: p.name,
+      type: p.type,
+      required: p.required,
+      ...(p.many ? { many: true } : {}),
+      ...(p.serverOnly ? { serverOnly: true } : {}),
+    })),
     settings,
   });
   return sha256Hex(payload);
@@ -214,6 +229,7 @@ interface CompiledSealRecord {
     readonly required: boolean;
     readonly many?: true;
     readonly options?: string;
+    readonly serverOnly?: true;
   }[];
   readonly columns: readonly { readonly name: string; readonly type: string }[];
   readonly cacheTtlSeconds?: number;
@@ -223,6 +239,10 @@ interface CompiledSealRecord {
   readonly mv?: MvSynthesisResult;
 }
 
+type CompileOneResult =
+  | { readonly kind: "ok"; readonly record: CompiledSealRecord }
+  | { readonly kind: "skipped"; readonly alias: string; readonly reason: string };
+
 function compileOne(
   alias: string,
   rawFrame: SealableQuery,
@@ -230,7 +250,9 @@ function compileOne(
   options: SingleSealOptions,
   paramOptionHashes?: ReadonlyMap<string, string>,
   isOptionsQuery = false,
-): CompiledSealRecord {
+  serverParamSet?: ReadonlySet<string>,
+  allowPartialMv = false,
+): CompileOneResult {
   const resolved = typeof rawFrame === "function"
     ? (cat ? rawFrame(cat) : fail("E-TYPE", `Query ${JSON.stringify(alias)} is a factory function, so seal() requires { snapshot } or { catalog }.`))
     : rawFrame;
@@ -295,30 +317,44 @@ function compileOne(
     : undefined;
 
   if (options.target === "mv") {
-    const mv = synthesizeMv(resolved, {
-      ...(options.mvDatabase !== undefined ? { database: options.mvDatabase } : {}),
-      ...(cat ? { catalog: cat } : {}),
-    });
+    let mv: MvSynthesisResult;
+    try {
+      mv = synthesizeMv(resolved, {
+        ...(options.mvDatabase !== undefined ? { database: options.mvDatabase } : {}),
+        ...(cat ? { catalog: cat } : {}),
+      });
+    } catch (err) {
+      if (allowPartialMv && err instanceof ChdfError && err.code === "E-CAPABILITY") {
+        return { kind: "skipped", alias, reason: err.message };
+      }
+      throw err;
+    }
     const mvSettings: readonly (readonly [string, string])[] = Object.freeze([]);
     const mvParams: readonly { readonly name: string; readonly type: string; readonly required: boolean }[] = Object.freeze([]);
     const hash = sealedQueryHash(mv.rollupReadSql, mvParams, mvSettings);
     return {
-      alias,
-      hash,
-      planHash: mv.planHash,
-      compilerVersion: compiled.compilerVersion,
-      sql: mv.rollupReadSql,
-      settings: mvSettings,
-      parameters: mvParams,
-      columns: Object.freeze(columns),
-      ...(cacheTtlSeconds !== undefined ? { cacheTtlSeconds } : {}),
-      ...(approximate.length > 0 ? { approximate } : {}),
-      governance,
-      mv,
+      kind: "ok",
+      record: {
+        alias,
+        hash,
+        planHash: mv.planHash,
+        compilerVersion: compiled.compilerVersion,
+        sql: mv.rollupReadSql,
+        settings: mvSettings,
+        parameters: mvParams,
+        columns: Object.freeze(columns),
+        ...(cacheTtlSeconds !== undefined ? { cacheTtlSeconds } : {}),
+        ...(approximate.length > 0 ? { approximate } : {}),
+        governance,
+        mv,
+      },
     };
   }
 
-  const { sql, parameters: baseParams } = finalizeSealedSql(compiled, options);
+  const { sql, parameters: rawParams } = finalizeSealedSql(compiled, options);
+  const baseParams = rawParams.map((p) =>
+    serverParamSet?.has(p.name) ? { ...p, serverOnly: true as const } : p,
+  );
   const hash = sealedQueryHash(sql, baseParams, compiled.settings);
 
   const parameters = baseParams.map((p) => {
@@ -328,21 +364,24 @@ function compileOne(
 
   const detectedSearch = isOptionsQuery ? detectSearchParam(plan.root) : undefined;
   const searchParam =
-    detectedSearch && baseParams.some((p) => p.name === detectedSearch) ? detectedSearch : undefined;
+    detectedSearch && baseParams.some((p) => p.name === detectedSearch && !p.serverOnly) ? detectedSearch : undefined;
 
   return {
-    alias,
-    hash,
-    planHash: compiled.planHash,
-    compilerVersion: compiled.compilerVersion,
-    sql,
-    settings: compiled.settings,
-    parameters: Object.freeze(parameters),
-    columns: Object.freeze(columns),
-    ...(cacheTtlSeconds !== undefined ? { cacheTtlSeconds } : {}),
-    ...(searchParam !== undefined ? { searchParam } : {}),
-    ...(approximate.length > 0 ? { approximate } : {}),
-    governance,
+    kind: "ok",
+    record: {
+      alias,
+      hash,
+      planHash: compiled.planHash,
+      compilerVersion: compiled.compilerVersion,
+      sql,
+      settings: compiled.settings,
+      parameters: Object.freeze(parameters),
+      columns: Object.freeze(columns),
+      ...(cacheTtlSeconds !== undefined ? { cacheTtlSeconds } : {}),
+      ...(searchParam !== undefined ? { searchParam } : {}),
+      ...(approximate.length > 0 ? { approximate } : {}),
+      governance,
+    },
   };
 }
 
@@ -419,6 +458,29 @@ function renderServerArtifact(
   if (target === "handlers") {
     const rules = records.map((r) => {
       const cleanSql = r.sql.replace(/\s+FORMAT\s+[A-Za-z0-9_]+\s*;?\s*$/i, "").replace(/;\s*$/, "");
+      if (options.format === "negotiated") {
+        return [
+          "    <rule>",
+          `      <url>/q/${r.hash}</url>`,
+          "      <methods>POST</methods>",
+          "      <headers>",
+          "        <Accept>regex:(?i).*application/vnd\\.apache\\.arrow\\.stream.*</Accept>",
+          "      </headers>",
+          "      <handler>",
+          "        <type>predefined_query_handler</type>",
+          `        <query><![CDATA[${escapeCdata(cleanSql)}\nFORMAT ArrowStream]]></query>`,
+          "      </handler>",
+          "    </rule>",
+          "    <rule>",
+          `      <url>/q/${r.hash}</url>`,
+          "      <methods>POST</methods>",
+          "      <handler>",
+          "        <type>predefined_query_handler</type>",
+          `        <query><![CDATA[${escapeCdata(cleanSql)}\nFORMAT RowBinaryWithNamesAndTypes]]></query>`,
+          "      </handler>",
+          "    </rule>",
+        ].join("\n");
+      }
       return [
         "    <rule>",
         `      <url>/q/${r.hash}</url>`,
@@ -494,12 +556,37 @@ const DEFAULT_ARTIFACT_FILES: Readonly<Record<Exclude<SealTarget, "mv">, string>
   direct: "direct.sql",
 };
 
-function sealSingleTarget(queries: Readonly<Record<string, SealableQuery>>, options: SingleSealOptions): SealTargetOutput {
+function resolveServerParams(raw: unknown): ReadonlySet<string> {
+  if (raw === undefined) return new Set();
+  if (!Array.isArray(raw)) fail("E-TYPE", "seal({ serverParams }) must be an array of parameter names.");
+  const out = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string" || FORBIDDEN_KEYS.has(item)) {
+      fail("E-TYPE", `Invalid parameter name ${JSON.stringify(item)} in seal({ serverParams }).`);
+    }
+    out.add(paramName(item));
+  }
+  return out;
+}
+
+function sealSingleTarget(
+  queries: Readonly<Record<string, SealableQuery>>,
+  options: SingleSealOptions,
+  allowPartialMv = false,
+): SealTargetOutput {
   if (options.stripGovernance !== undefined && typeof options.stripGovernance !== "boolean") {
     fail("E-TYPE", "seal() stripGovernance must be a boolean.");
   }
   if (options.signKeyId !== undefined && options.signKey === undefined) {
     fail("E-TYPE", "seal() signKeyId requires signKey.");
+  }
+
+  const serverParamSet = resolveServerParams(options.serverParams);
+  if (serverParamSet.size > 0 && options.target !== "endpoints") {
+    fail(
+      "E-CAPABILITY",
+      `seal({ serverParams }) is only supported on the "endpoints" target (createSealedHandler({ authorize })), not ${JSON.stringify(options.target)}.`,
+    );
   }
 
   const cat = options.catalog ?? (options.snapshot ? (catalog(options.snapshot) as Catalog) : undefined);
@@ -512,6 +599,7 @@ function sealSingleTarget(queries: Readonly<Record<string, SealableQuery>>, opti
   const recordsByHash = new Map<string, number>();
   const userHashes = new Map<string, string>();
   const orderedRecords: CompiledSealRecord[] = [];
+  const skipped: { readonly alias: string; readonly reason: string }[] = [];
   const register = (rec: CompiledSealRecord, isUserQuery: boolean): void => {
     const existingIdx = recordsByHash.get(rec.hash);
     if (existingIdx === undefined) {
@@ -545,8 +633,13 @@ function sealSingleTarget(queries: Readonly<Record<string, SealableQuery>>, opti
       const map = new Map<string, string>();
       for (const [pName, optFrame] of Object.entries(paramMap)) {
         if (FORBIDDEN_KEYS.has(pName)) fail("E-IR", `Forbidden parameter key ${JSON.stringify(pName)} in parameterOptions.`);
+        if (serverParamSet.has(pName)) {
+          fail("E-TYPE", `Parameter ${JSON.stringify(pName)} on ${JSON.stringify(qAlias)} cannot be in both serverParams and parameterOptions.`);
+        }
         const optAlias = `${qAlias}__options__${pName}`;
-        const optRec = compileOne(optAlias, optFrame, cat, options, undefined, true);
+        const optRes = compileOne(optAlias, optFrame, cat, options, undefined, true, serverParamSet, false);
+        if (optRes.kind !== "ok") continue;
+        const optRec = optRes.record;
         if ((options.target === "endpoints" || options.target === "handlers") && !options.acknowledgeCountDisclosure) {
           if (optRec.columns.some((c) => c.name === "count")) {
             warnings.push(
@@ -565,8 +658,35 @@ function sealSingleTarget(queries: Readonly<Record<string, SealableQuery>>, opti
   if (!queryNames.length) fail("E-TYPE", "seal() requires at least one query.");
   for (const alias of queryNames) {
     if (FORBIDDEN_KEYS.has(alias)) fail("E-IR", `Forbidden query alias ${JSON.stringify(alias)}.`);
-    const rec = compileOne(alias, queries[alias]!, cat, options, optionHashesByQuery.get(alias));
-    register(rec, true);
+    const res = compileOne(alias, queries[alias]!, cat, options, optionHashesByQuery.get(alias), false, serverParamSet, allowPartialMv);
+    if (res.kind === "skipped") {
+      skipped.push(Object.freeze({ alias: res.alias, reason: res.reason }));
+      warnings.push(`Skipped MV synthesis for ${JSON.stringify(res.alias)}: ${res.reason}`);
+      continue;
+    }
+    register(res.record, true);
+  }
+
+  if (options.target === "mv" && orderedRecords.length === 0) {
+    const names = skipped.map((s) => s.alias).join(", ");
+    fail(
+      "E-CAPABILITY",
+      `seal() target "mv" found no MV-eligible queries (skipped ${skipped.length}: ${names}). First reason: ${skipped[0]?.reason ?? "unknown"}`,
+    );
+  }
+
+  if (serverParamSet.size > 0) {
+    const matched = new Set<string>();
+    for (const r of orderedRecords) {
+      for (const p of r.parameters) {
+        if (p.serverOnly) matched.add(p.name);
+      }
+    }
+    for (const name of serverParamSet) {
+      if (!matched.has(name)) {
+        fail("E-PARAM", `seal({ serverParams }) names unknown parameter ${JSON.stringify(name)} not declared by any sealed query.`);
+      }
+    }
   }
 
   const stripGov = options.stripGovernance === true;
@@ -632,6 +752,7 @@ function sealSingleTarget(queries: Readonly<Record<string, SealableQuery>>, opti
     ...(governance !== undefined ? { governance } : {}),
     ...(signature !== undefined ? { signature } : {}),
     ...(endpointsSignature !== undefined ? { endpointsSignature } : {}),
+    ...(skipped.length > 0 ? { skipped: Object.freeze(skipped) } : {}),
   });
 }
 
@@ -669,7 +790,7 @@ function resolveSealTargets(options: SealOptions): { readonly targets: readonly 
 /** Seal exported frames into a verified `SealManifest`, target server artifact(s), and security warnings (§12.2). */
 export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: SealOptions) => SealOutput = /* @__PURE__ */ takes(
   "seal",
-  "2 target targets snapshot catalog parameterOptions viewDatabase viewDefiner readerRole allowRaw allowUnsafeStaticKeys now publicOrigin acknowledgeCountDisclosure requireCausal noAssumptions failOnAdvisory format stripGovernance signKey signKeyId mvDatabase",
+  "2 target targets snapshot catalog parameterOptions serverParams viewDatabase viewDefiner readerRole allowRaw allowUnsafeStaticKeys now publicOrigin acknowledgeCountDisclosure requireCausal noAssumptions failOnAdvisory format stripGovernance signKey signKeyId mvDatabase",
   (queries: Readonly<Record<string, SealableQuery>>, options: SealOptions): SealOutput => {
     const { targets, multiRequested } = resolveSealTargets(options);
     if (options.format !== undefined && !FORMATS.has(options.format)) {
@@ -689,12 +810,12 @@ export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: S
     const mergedArtifacts = Object.create(null) as Record<string, string>;
 
     for (const t of targets) {
-      // When compiling `mv` alongside query targets, ignore parameterOptions unless `mv` was requested alone.
-      const singleOpts: SingleSealOptions =
-        t === "mv" && targets.length > 1
-          ? { ...options, target: t, parameterOptions: undefined }
-          : { ...options, target: t };
-      const out = sealSingleTarget(queries, singleOpts);
+      // When compiling `mv` alongside query targets, ignore parameterOptions/serverParams and skip MV-ineligible exports non-fatally (decision 0227).
+      const isPartialMv = t === "mv" && targets.length > 1;
+      const singleOpts: SingleSealOptions = isPartialMv
+        ? { ...options, target: t, parameterOptions: undefined, serverParams: undefined }
+        : { ...options, target: t };
+      const out = sealSingleTarget(queries, singleOpts, isPartialMv);
       outputsMap[t] = out;
       for (const w of out.warnings) {
         if (!seenWarnings.has(w)) {
@@ -921,9 +1042,21 @@ export const sealedTypesOf: (
     const entryByHash = new Map(verified.queries.map((q) => [q.hash, q] as const));
     const used = new Set<string>();
 
-    const renderParams = (parameters: readonly { readonly name: string; readonly type: string; readonly required: boolean; readonly many?: true; readonly options?: string }[], indent: string, searchParam?: string): string => {
-      if (parameters.length === 0) return "Readonly<Record<string, never>>";
-      const lines = parameters.map((p) => {
+    const renderParams = (
+      parameters: readonly {
+        readonly name: string;
+        readonly type: string;
+        readonly required: boolean;
+        readonly many?: true;
+        readonly options?: string;
+        readonly serverOnly?: true;
+      }[],
+      indent: string,
+      searchParam?: string,
+    ): string => {
+      const clientParams = parameters.filter((p) => !p.serverOnly);
+      if (clientParams.length === 0) return "Readonly<Record<string, never>>";
+      const lines = clientParams.map((p) => {
         const ts = sealedParamTs(p.type, p.many, used);
         const propLine = p.required
           ? `${indent}  readonly ${SEAL_TYPE_PROP(p.name)}: ${ts};`

@@ -1963,6 +1963,150 @@ test("L5, L8, L10, L11, S15 [fixture]: (#667) CLI fixes for --now agoDate (H-31)
   }
 });
 
+test("§12.2, §12.5, L8, L11 [fixture]: #675 (decision 0227) CLI seal --server-param, safe namedCollection without --allow-raw, negotiated handlers, selective endpoints,mv, and additive Enum diff exit code", async () => {
+  const work = mkdtempSync(join(tmpdir(), "chdf-cli-675-"));
+  try {
+    const idxEntry = join(ROOT, "src/index.ts");
+    const srcEntry = join(ROOT, "src/sources.ts");
+
+    // 1. --server-param stamps serverOnly in manifest/endpoints and strips from --types
+    const tenantMod = join(work, "tenant-queries.ts");
+    writeFileSync(
+      tenantMod,
+      [
+        `import { param, t, tableRef } from ${JSON.stringify(idxEntry)};`,
+        `const ev = tableRef("app", "events", { id: t.UInt32, tenant: t.String, status: t.String });`,
+        `export const byStatus = ev.filter((r) => [r.tenant.eq(param("tenant")), r.status.eq(param("status"))]).select("id");`,
+      ].join("\n"),
+      "utf8",
+    );
+    const tenantOut = join(work, "out-tenant");
+    const tenantDts = join(tenantOut, "queries.d.ts");
+    const tenantIo = captureIo();
+    assert.equal(
+      await runCli(
+        ["seal", tenantMod, "--target", "endpoints", "--server-param", "tenant", "--types", tenantDts, "--out", tenantOut, "--json"],
+        tenantIo.io,
+      ),
+      0,
+      tenantIo.err.join("\n"),
+    );
+    const tenantManifest = JSON.parse(readFileSync(join(tenantOut, "manifest.json"), "utf8")) as {
+      queries: { parameters: { name: string; serverOnly?: true }[] }[];
+    };
+    assert.equal(tenantManifest.queries[0]!.parameters.find((p) => p.name === "tenant")?.serverOnly, true);
+    const dtsText = readFileSync(tenantDts, "utf8");
+    assert.match(dtsText, /readonly status: string;/);
+    assert.doesNotMatch(dtsText, /\btenant\b/);
+
+    // 2. Credential-safe namedCollection seals cleanly without --allow-raw
+    const safeSrcMod = join(work, "safe-source.ts");
+    writeFileSync(
+      safeSrcMod,
+      [
+        `import { t } from ${JSON.stringify(idxEntry)};`,
+        `import { s3 } from ${JSON.stringify(srcEntry)};`,
+        `export const lake = s3({ namedCollection: "lake_nc", columns: { id: t.UInt32 } }).select("id");`,
+      ].join("\n"),
+      "utf8",
+    );
+    const safeOut = join(work, "out-safe");
+    const safeIo = captureIo();
+    assert.equal(await runCli(["seal", safeSrcMod, "--target", "endpoints", "--out", safeOut, "--json"], safeIo.io), 0, safeIo.err.join("\n"));
+
+    // 3. --target handlers --format negotiated emits two Accept-negotiated <rule> blocks
+    const negOut = join(work, "out-neg");
+    const negIo = captureIo();
+    assert.equal(
+      await runCli(["seal", safeSrcMod, "--target", "handlers", "--format", "negotiated", "--out", negOut, "--json"], negIo.io),
+      0,
+      negIo.err.join("\n"),
+    );
+    const handlersXml = readFileSync(join(negOut, "handlers.xml"), "utf8");
+    assert.equal((handlersXml.match(/<rule>/g) ?? []).length, 2);
+    assert.match(handlersXml, /<Accept>regex:\(\?i\)\.\*application\/vnd\\\.apache\\\.arrow\\\.stream\.\*<\/Accept>/);
+    assert.match(handlersXml, /FORMAT ArrowStream/);
+    assert.match(handlersXml, /FORMAT RowBinaryWithNamesAndTypes/);
+
+    // 4. --target endpoints,mv skips MV-ineligible exports and reports skipped.mv in --json
+    const mixedMod = join(work, "mixed-mv.ts");
+    writeFileSync(
+      mixedMod,
+      [
+        `import { count, param, t, tableRef } from ${JSON.stringify(idxEntry)};`,
+        `const ev = tableRef("app", "events", { tenant: t.String, v: t.Float64 });`,
+        `export const rollup = ev.groupBy("tenant").agg((r) => ({ total: r.v.sum(), n: count() })).sortBy("tenant");`,
+        `export const filtered = ev.filter((r) => r.tenant.eq(param("tenant"))).select("v");`,
+      ].join("\n"),
+      "utf8",
+    );
+    const mixedOut = join(work, "out-mixed");
+    const mixedIo = captureIo();
+    assert.equal(
+      await runCli(["seal", mixedMod, "--target", "endpoints,mv", "--out", mixedOut, "--json"], mixedIo.io),
+      0,
+      mixedIo.err.join("\n"),
+    );
+    const mixedJson = JSON.parse(mixedIo.out.join("\n")) as {
+      ok: boolean;
+      warnings: string[];
+      skipped?: { mv?: { alias: string; reason: string }[] };
+    };
+    assert.equal(mixedJson.ok, true);
+    assert.equal(mixedJson.skipped?.mv?.length, 1);
+    assert.equal(mixedJson.skipped!.mv![0]!.alias, "filtered");
+    assert.ok(existsSync(join(mixedOut, "endpoints.json")));
+    assert.ok(existsSync(join(mixedOut, "mv.sql")));
+
+    // 5. chdf diff exits 0 on additive Enum8 addition (and 1 with --fail-on-diff), exits 1 on breaking Enum8 removal
+    const mkEnumFile = (name: string, colType: string) => {
+      const snap = snapshotOf({
+        serverVersion: "26.8.1",
+        pulledAt: "2026-12-20T00:00:00Z",
+        tables: [
+          {
+            database: "app",
+            name: "orders",
+            engine: "MergeTree",
+            comment: "",
+            sorting_key: "id",
+            primary_key: "id",
+            partition_key: "",
+            sampling_key: "",
+            rows: "0",
+            bytes: "0",
+            definition: `CREATE TABLE app.orders (id UInt64, status ${colType}) ENGINE = MergeTree ORDER BY id`,
+          },
+        ],
+        columns: [
+          { database: "app", table: "orders", name: "id", ordinal: "1", type: "UInt64", comment: "", default_kind: "", sorting: "1", primary: "1", partition: "0", sampling: "0", compressed: "0" },
+          { database: "app", table: "orders", name: "status", ordinal: "2", type: colType, comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+        ],
+        stats: false,
+      });
+      const p = join(work, name);
+      writeFileSync(p, JSON.stringify(snap), "utf8");
+      return p;
+    };
+    const snapA = mkEnumFile("enum-a.json", "Enum8('open' = 1, 'closed' = 2)");
+    const snapBAdd = mkEnumFile("enum-b-add.json", "Enum8('open' = 1, 'closed' = 2, 'pending' = 3)");
+    const snapBRem = mkEnumFile("enum-b-rem.json", "Enum8('open' = 1)");
+
+    const diffAddIo = captureIo();
+    assert.equal(await runCli(["diff", snapA, snapBAdd], diffAddIo.io), 0);
+    assert.doesNotMatch(diffAddIo.out.join("\n"), /\[BREAKING\]/);
+
+    const diffAddStrictIo = captureIo();
+    assert.equal(await runCli(["diff", snapA, snapBAdd, "--fail-on-diff"], diffAddStrictIo.io), 1);
+
+    const diffRemIo = captureIo();
+    assert.equal(await runCli(["diff", snapA, snapBRem], diffRemIo.io), 1);
+    assert.match(diffRemIo.out.join("\n"), /\[BREAKING\]/);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
 
 
 

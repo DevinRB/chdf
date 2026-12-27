@@ -25,6 +25,7 @@ import type {
   ParamInfo,
   ResultColumn,
   ResultMeta,
+  SealedAuthorizeResult,
   SealedCall,
   SealedClient,
   SealedClientOptions,
@@ -119,6 +120,7 @@ export type {
   LegacyEndpointSpec,
   LegacySealManifest,
   ManifestSignature,
+  SealedAuthorizeResult,
   SealedClient,
   SealedClientOptions,
   SealedHandlerAuditEvent,
@@ -153,7 +155,7 @@ const MANIFEST_KEYS = new Set(["sealVersion", "target", "queries", "generatedAt"
 const SIG_KEYS = new Set(["alg", "sig", "keyId"]);
 const BASE_KEYS = new Set(["hash", "planHash", "alias", "compilerVersion", "parameters", "columns", "cacheTtlSeconds", "searchParam", "governance"]);
 const ENDPOINT_KEYS = new Set(["schemaVersion", "migratedFrom", "hash", "alias", "route", "format", "sql", "parameters", "settings", "cacheTtlSeconds"]);
-const PARAM_KEYS = new Set(["name", "type", "required", "many", "options"]);
+const PARAM_KEYS = new Set(["name", "type", "required", "many", "options", "serverOnly"]);
 const COL_KEYS = new Set(["name", "type"]);
 const GOV_KEYS = new Set(["ledger", "causal", "advisories", "roles"]);
 const LEDGER_KEYS = new Set(["laws", "entries"]);
@@ -285,8 +287,12 @@ function verifyParamList(
     if (parsed.kind === "opaque") fail("E-IR", `Parameter ${JSON.stringify(name)} has unsupported opaque type ${JSON.stringify(type)}.`);
     if (typeof p["required"] !== "boolean") fail("E-IR", `Parameter ${JSON.stringify(name)} required flag must be boolean.`);
     if (p["many"] !== undefined && p["many"] !== true) fail("E-IR", `Parameter ${JSON.stringify(name)} many flag must be true or omitted.`);
+    if (p["serverOnly"] !== undefined && p["serverOnly"] !== true) {
+      fail("E-IR", `Parameter ${JSON.stringify(name)} serverOnly flag must be true or omitted.`);
+    }
     let options: string | undefined;
     if (p["options"] !== undefined) {
+      if (p["serverOnly"]) fail("E-IR", `Parameter ${JSON.stringify(name)} cannot combine serverOnly with options.`);
       options = nonEmptyStr(p["options"], `parameter.options for ${alias}.${name}`);
       if (!HASH_RE.test(options)) fail("E-IR", `parameter.options must be a 64-char SHA-256 hash.`);
       optionRefs?.push(options);
@@ -297,6 +303,7 @@ function verifyParamList(
       required: p["required"],
       ...(p["many"] ? { many: true as const } : {}),
       ...(options ? { options } : {}),
+      ...(p["serverOnly"] ? { serverOnly: true as const } : {}),
     });
   });
   return { parameters: Object.freeze(parameters), names: pNames };
@@ -333,7 +340,13 @@ function verifySqlPayloadHash(
   const expectedHash = sha256Hex(
     JSON.stringify({
       sql,
-      parameters: parameters.map((p) => ({ name: p.name, type: p.type, required: p.required, ...(p.many ? { many: true } : {}) })),
+      parameters: parameters.map((p) => ({
+        name: p.name,
+        type: p.type,
+        required: p.required,
+        ...(p.many ? { many: true } : {}),
+        ...(p.serverOnly ? { serverOnly: true } : {}),
+      })),
       settings,
     }),
   );
@@ -634,6 +647,9 @@ function validateManifestCore(raw: unknown): SealManifest {
     }
 
     const { parameters, names: pNames } = verifyParamList(item["parameters"], alias, optionRefs);
+    if (target !== "endpoints" && parameters.some((p) => p.serverOnly)) {
+      fail("E-IR", `entry ${JSON.stringify(alias)} uses serverOnly parameters, which are only supported on target "endpoints".`);
+    }
 
     if (!Array.isArray(item["columns"])) fail("E-IR", `entry.columns for ${alias} must be an array.`);
     const columns = item["columns"].map((c) => {
@@ -645,6 +661,9 @@ function validateManifestCore(raw: unknown): SealManifest {
     const searchParam = item["searchParam"] !== undefined ? paramName(item["searchParam"]) : undefined;
     if (searchParam !== undefined && !pNames.has(searchParam)) {
       fail("E-IR", `entry.searchParam ${JSON.stringify(searchParam)} in ${alias} is not a declared parameter.`);
+    }
+    if (searchParam !== undefined && parameters.some((p) => p.name === searchParam && p.serverOnly)) {
+      fail("E-IR", `entry.searchParam ${JSON.stringify(searchParam)} in ${alias} cannot reference a serverOnly parameter.`);
     }
 
     let approximate: readonly string[] | undefined;
@@ -1247,19 +1266,28 @@ interface ParamBindTarget {
   readonly parameters: readonly SealedEntry["parameters"][number][];
 }
 
-function bindParamsForTarget(entry: ParamBindTarget, values?: Readonly<Record<string, BindValue>>): SealedCall {
+function bindParamsForTarget(
+  entry: ParamBindTarget,
+  values?: Readonly<Record<string, BindValue>>,
+  forServer = false,
+): SealedCall {
   if (values !== undefined && !isPlain(values)) fail("E-TYPE", "Sealed query parameters must be a plain object.");
   const known = new Set<string>(entry.parameters.map((p) => p.name));
+  const serverOnly = !forServer ? new Set<string>(entry.parameters.filter((p) => p.serverOnly).map((p) => p.name)) : undefined;
   if (values) {
     for (const k of Object.keys(values)) {
       if (FORBIDDEN_KEYS.has(k) || !known.has(k)) {
         fail("E-PARAM", `Sealed query ${JSON.stringify(entry.alias)} has no parameter ${JSON.stringify(k)}.`);
+      }
+      if (serverOnly?.has(k)) {
+        fail("E-PARAM", `Parameter ${JSON.stringify(k)} on ${JSON.stringify(entry.alias)} is server-only and cannot be supplied by clients.`);
       }
     }
   }
 
   const bound: BoundParam[] = [];
   for (const p of entry.parameters) {
+    if (!forServer && p.serverOnly) continue;
     const rawVal = values && Object.prototype.hasOwnProperty.call(values, p.name) ? values[p.name] : undefined;
     if (rawVal === undefined) {
       if (p.required) fail("E-UNBOUND", `Required parameter ${JSON.stringify(p.name)} is not bound for ${JSON.stringify(entry.alias)} (S26).`);
@@ -1291,11 +1319,12 @@ export const bindSealedParams: (entry: SealedEntry, values?: Readonly<Record<str
 /** Fresh random sealed `query_id` (#452); called only on Promise-returning paths (L10). */
 const nextQueryId = (): string => randomQueryId("chdf-s");
 
-function buildWireParamsForTarget(entry: ParamBindTarget, call: SealedCall): Record<string, unknown> {
+function buildWireParamsForTarget(entry: ParamBindTarget, call: SealedCall, forServer = false): Record<string, unknown> {
   const present = new Set<string>(call.params.map((p) => p.name));
   const extraFlags: BoundParam[] = [];
   const omitted: ParamInfo[] = [];
   for (const p of entry.parameters) {
+    if (!forServer && p.serverOnly) continue;
     if (!p.required) {
       if (present.has(p.name)) extraFlags.push({ name: `_chdf_set_${p.name}` as BoundParam["name"], type: "UInt8" as BoundParam["type"], value: "1" });
       else omitted.push({ name: p.name, type: p.type, required: false, many: Boolean(p.many) });
@@ -1505,8 +1534,9 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
             if (reqLogComment !== undefined && !("x-chdf-log-comment" in headers)) {
               headers["x-chdf-log-comment"] = reqLogComment;
             }
-            if (manifest.target === "endpoints" && !headers["accept"]) {
-              headers["accept"] = wantArrow ? `${ARROW_MIME}, application/octet-stream` : "application/octet-stream";
+            if (!headers["accept"]) {
+              if (wantArrow) headers["accept"] = `${ARROW_MIME}, application/octet-stream`;
+              else if (manifest.target === "endpoints") headers["accept"] = "application/octet-stream";
             }
             const pairs: [string, string][] = [["query_id", attemptQueryId]];
             for (const [k, v] of Object.entries(params)) pairs.push([`param_${k}`, paramText(v)]);
@@ -1922,17 +1952,25 @@ function scopeAuthPart(auth: SealedClientOptions["auth"]): string {
   return "custom";
 }
 
-function resolveCacheConfig(raw: SealedClientOptions["cache"]): {
+function resolveCacheConfig(
+  raw: SealedClientOptions["cache"],
+  defaultEnabled = true,
+  allowIdentity = true,
+): {
   readonly enabled: boolean;
   readonly maxEntries: number;
   readonly maxBytes: number;
   readonly identity?: string;
 } {
-  if (raw === false) return { enabled: false, maxEntries: 0, maxBytes: 0 };
+  if (raw === false || (raw === undefined && !defaultEnabled)) {
+    return { enabled: false, maxEntries: 0, maxBytes: 0 };
+  }
   if (raw === undefined || raw === true) {
     return { enabled: true, maxEntries: DEFAULT_CACHE_MAX_ENTRIES, maxBytes: DEFAULT_CACHE_MAX_BYTES };
   }
-  const obj = given(raw, "cache", "maxEntries", "maxBytes", "identity");
+  const obj = allowIdentity
+    ? given(raw, "cache", "maxEntries", "maxBytes", "identity")
+    : given(raw, "cache", "maxEntries", "maxBytes");
   const maxEntries = obj["maxEntries"] === undefined ? DEFAULT_CACHE_MAX_ENTRIES : obj["maxEntries"];
   if (typeof maxEntries !== "number" || !Number.isSafeInteger(maxEntries) || maxEntries < 1) {
     fail("E-TYPE", `cache.maxEntries must be a positive integer, got ${String(maxEntries)}.`);
@@ -1942,7 +1980,7 @@ function resolveCacheConfig(raw: SealedClientOptions["cache"]): {
     fail("E-TYPE", `cache.maxBytes must be a positive integer, got ${String(maxBytes)}.`);
   }
   let identity: string | undefined;
-  if (obj["identity"] !== undefined) {
+  if (allowIdentity && obj["identity"] !== undefined) {
     if (typeof obj["identity"] !== "string" || !obj["identity"]) {
       fail("E-TYPE", "cache.identity must be a non-empty string.");
     }
@@ -2293,15 +2331,36 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
       },
     );
 
+    const scalarOptSet = new Set([...EXEC_OPTS.split(" "), "column", "strict"]);
+
     const scalar = takes(
       "scalar",
       `3 ${EXEC_OPTS} column strict`,
       async (
         aliasOrHash: string,
-        params?: Readonly<Record<string, BindValue>>,
-        execOptions?: ExecOptions & { readonly column?: string; readonly strict?: boolean },
+        arg1?: string | Readonly<Record<string, BindValue>> | (ExecOptions & { readonly column?: string; readonly strict?: boolean }),
+        arg2?: ExecOptions & { readonly column?: string; readonly strict?: boolean },
       ): Promise<unknown> => {
         const entry = resolve(aliasOrHash);
+        let params: Readonly<Record<string, BindValue>> | undefined;
+        let execOptions: (ExecOptions & { readonly column?: string; readonly strict?: boolean }) | undefined;
+        if (typeof arg1 === "string") {
+          if (arg2?.column !== undefined) {
+            fail("E-TYPE", "scalar() cannot specify column both as the second argument and in options.");
+          }
+          execOptions = { ...(arg2 ?? {}), column: arg1 };
+        } else if (arg2 === undefined && isPlain(arg1)) {
+          const keys = Object.keys(arg1);
+          const clientParams = new Set<string>(entry.parameters.filter((p) => !p.serverOnly).map((p) => p.name));
+          if (keys.length > 0 && keys.every((k) => scalarOptSet.has(k)) && keys.some((k) => !clientParams.has(k))) {
+            execOptions = arg1 as ExecOptions & { readonly column?: string; readonly strict?: boolean };
+          } else {
+            params = arg1 as Readonly<Record<string, BindValue>>;
+          }
+        } else {
+          params = arg1 as Readonly<Record<string, BindValue>> | undefined;
+          execOptions = arg2;
+        }
         const column = execOptions?.column;
         if (column !== undefined && typeof column !== "string") {
           fail("E-TYPE", `scalar() column option must be a string, not ${typeof column}.`);
@@ -2927,7 +2986,7 @@ export const createSealedHandler: (
   options: SealedHandlerOptions,
 ) => (request: Request) => Promise<Response> = /* @__PURE__ */ takes(
   "createSealedHandler",
-  "2 url auth basePath fetch headers waitEndOfQuery arrow authorize maxBodyBytes maxResponseBytes exposeUpstreamErrors signature verifyKey publicKey keyId timeout headerTimeout idleTimeout timeoutMs headerTimeoutMs idleTimeoutMs logComment onRequest onResponse onError readonlyProfile cors cacheableGet",
+  "2 url auth basePath fetch headers waitEndOfQuery arrow authorize maxBodyBytes maxResponseBytes exposeUpstreamErrors signature verifyKey publicKey keyId timeout headerTimeout idleTimeout timeoutMs headerTimeoutMs idleTimeoutMs logComment onRequest onResponse onError readonlyProfile cors cacheableGet cache",
   (endpoints: readonly EndpointSpecInput[] | string, options: SealedHandlerOptions): ((request: Request) => Promise<Response>) => {
     const rawSpecs = parseEndpointSpecsRaw(endpoints);
     const sigPrep = prepareRuntimeSigVerifier(rawSpecs, options, "createSealedHandler()");
@@ -2947,6 +3006,16 @@ export const createSealedHandler: (
     ) {
       fail("E-TYPE", `createSealedHandler({ cacheableGet }) must be boolean, "buffer", or "wait", got ${String(cacheableGet)}.`);
     }
+    const gwCacheCfg = resolveCacheConfig(options.cache, false, false);
+    const gwCache = new Map<string, { readonly status: number; readonly body: Uint8Array<ArrayBuffer>; readonly fwdHeaders: readonly (readonly [string, string])[]; readonly expiresAt: number }>();
+    let gwCacheBytes = 0;
+    const evictGwCache = (k: string): void => {
+      const hit = gwCache.get(k);
+      if (hit) {
+        gwCacheBytes = Math.max(0, gwCacheBytes - hit.body.byteLength);
+        gwCache.delete(k);
+      }
+    };
     const corsCfg = resolveCorsConfig(options.cors);
     if (options.readonlyProfile !== undefined && typeof options.readonlyProfile !== "boolean") {
       fail("E-TYPE", "createSealedHandler({ readonlyProfile }) must be a boolean.");
@@ -2959,6 +3028,9 @@ export const createSealedHandler: (
     const authorize = options.authorize;
     if (authorize !== undefined && typeof authorize !== "function") {
       fail("E-TYPE", "createSealedHandler({ authorize }) must be a function.");
+    }
+    if (!authorize && specs.some((ep) => ep.parameters.some((p) => p.serverOnly))) {
+      fail("E-TYPE", "createSealedHandler() requires { authorize } when any endpoint declares serverOnly parameters.");
     }
     const maxBodyBytes = options.maxBodyBytes === undefined ? DEFAULT_MAX_BODY_BYTES : options.maxBodyBytes;
     if (typeof maxBodyBytes !== "number" || !Number.isSafeInteger(maxBodyBytes) || maxBodyBytes <= 0) {
@@ -3150,7 +3222,21 @@ export const createSealedHandler: (
       // 1. Authorization & server-injected tenant/auth params before touching ClickHouse.
       //    Validate serverParams separately so server defects return HTTP 500 without leaking secret values.
       let serverParams: Readonly<Record<string, BindValue>> | undefined;
-      const serverOwned = new Set<string>();
+      const serverOwned = new Set<string>(endpoint.parameters.filter((p) => p.serverOnly).map((p) => p.name));
+      let authVary: readonly string[] = [];
+      let authCache: "private" | "no-store" | undefined;
+      const failAuth500 = (message: string, err?: unknown): Response => {
+        emitAudit(onError, {
+          endpoint: endpoint.alias,
+          hash: endpoint.hash,
+          serverQueryId,
+          method,
+          status: 500,
+          durationMs: Date.now() - startMs,
+          error: err ?? new ChdfError("E-INTERNAL", message, { httpStatus: 500 }),
+        });
+        return jsonResponse(500, { code: "E-INTERNAL", message });
+      };
       if (authorize) {
         let authOut: Awaited<ReturnType<typeof authorize>>;
         try {
@@ -3192,40 +3278,65 @@ export const createSealedHandler: (
           return authOut;
         }
         if (authOut !== undefined) {
-          const failAuth500 = (message: string, err?: unknown): Response => {
-            emitAudit(onError, {
-              endpoint: endpoint.alias,
-              hash: endpoint.hash,
-              serverQueryId,
-              method,
-              status: 500,
-              durationMs: Date.now() - startMs,
-              error: err ?? new ChdfError("E-INTERNAL", message, { httpStatus: 500 }),
-            });
-            return jsonResponse(500, { code: "E-INTERNAL", message });
-          };
           if (!isPlain(authOut)) {
             return failAuth500("authorize() must return a plain object, Response, or void.");
           }
-          const validatedServer: Record<string, BindValue> = Object.create(null) as Record<string, BindValue>;
-          for (const [k, v] of Object.entries(authOut)) {
-            if (v === undefined) continue;
-            if (FORBIDDEN_KEYS.has(k)) {
-              return failAuth500("Server authorization returned an invalid parameter.");
+          const authKeys = Object.keys(authOut);
+          const isStructuredAuth =
+            authKeys.length > 0 &&
+            authKeys.every((k) => k === "params" || k === "vary" || k === "cache") &&
+            (("params" in authOut && !paramByName.has("params")) || authKeys.every((k) => !paramByName.has(k)));
+          let rawServerParams: Record<string, unknown> | undefined = authOut;
+          if (isStructuredAuth) {
+            if (authOut["vary"] !== undefined) {
+              const rawVary = authOut["vary"];
+              if (!Array.isArray(rawVary) || rawVary.some((h) => typeof h !== "string" || !HEADER_TOKEN_RE.test(h))) {
+                return failAuth500("authorize().vary must be an array of valid HTTP header names.");
+              }
+              authVary = rawVary;
             }
-            const spec = paramByName.get(k);
-            if (!spec) {
-              return failAuth500("Server authorization returned an undeclared parameter.");
+            if (authOut["cache"] !== undefined) {
+              const rawCache = authOut["cache"];
+              if (rawCache !== "private" && rawCache !== "no-store") {
+                return failAuth500('authorize().cache must be "private" or "no-store".');
+              }
+              authCache = rawCache;
             }
-            try {
-              validateServerParamValue(spec, v as BindValue);
-            } catch (err) {
-              return failAuth500("Server authorization returned an invalid parameter value.", err);
+            if (authOut["params"] !== undefined) {
+              if (!isPlain(authOut["params"])) {
+                return failAuth500("authorize().params must be a plain object.");
+              }
+              rawServerParams = authOut["params"];
+            } else {
+              rawServerParams = undefined;
             }
-            validatedServer[k] = v as BindValue;
-            serverOwned.add(k);
           }
-          serverParams = validatedServer;
+          if (rawServerParams !== undefined) {
+            const validatedServer: Record<string, BindValue> = Object.create(null) as Record<string, BindValue>;
+            for (const [k, v] of Object.entries(rawServerParams)) {
+              if (v === undefined) continue;
+              if (FORBIDDEN_KEYS.has(k)) {
+                return failAuth500("Server authorization returned an invalid parameter.");
+              }
+              const spec = paramByName.get(k);
+              if (!spec) {
+                return failAuth500("Server authorization returned an undeclared parameter.");
+              }
+              try {
+                validateServerParamValue(spec, v as BindValue);
+              } catch (err) {
+                return failAuth500("Server authorization returned an invalid parameter value.", err);
+              }
+              validatedServer[k] = v as BindValue;
+              serverOwned.add(k);
+            }
+            serverParams = validatedServer;
+          }
+        }
+      }
+      for (const p of endpoint.parameters) {
+        if (p.serverOnly && p.required && (!serverParams || !(p.name in serverParams))) {
+          return failAuth500("Server authorization omitted a required server-only parameter.");
         }
       }
 
@@ -3262,6 +3373,7 @@ export const createSealedHandler: (
         if (FORBIDDEN_KEYS.has(key)) fail("E-PARAM", `Forbidden parameter ${JSON.stringify(key)}.`);
         if (isWire && key.startsWith("_chdf_set_")) {
           const targetName = key.slice(10);
+          if (serverOwned.has(targetName)) return;
           const spec = paramByName.get(targetName);
           if (!spec || spec.required) {
             fail("E-PARAM", `Sealed query ${JSON.stringify(endpoint.alias)} has no optional parameter ${JSON.stringify(targetName)}.`);
@@ -3357,8 +3469,17 @@ export const createSealedHandler: (
             if (clHdr !== null) {
               const cl = Number(clHdr.trim());
               if (Number.isFinite(cl) && cl > maxBodyBytes) {
-                emitAudit(onResponse, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 413, durationMs: Date.now() - startMs });
-                return jsonResponse(413, { code: "E-BUDGET", message: `Request body exceeds maximum size of ${maxBodyBytes} bytes.` });
+                const bodyMsg = `Request body exceeds maximum size of ${maxBodyBytes} bytes.`;
+                emitAudit(onError, {
+                  endpoint: endpoint.alias,
+                  hash: endpoint.hash,
+                  serverQueryId,
+                  method,
+                  status: 413,
+                  durationMs: Date.now() - startMs,
+                  error: new ChdfError("E-BUDGET", bodyMsg, { httpStatus: 413 }),
+                });
+                return jsonResponse(413, { code: "E-BUDGET", message: bodyMsg });
               }
             }
           }
@@ -3435,12 +3556,15 @@ export const createSealedHandler: (
           }
         }
 
-        sealedCall = bindParamsForTarget(endpoint, merged);
+        sealedCall = bindParamsForTarget(endpoint, merged, true);
       } catch (err) {
         if (err instanceof ChdfError) {
-          const status = err.httpStatus === 413 ? 413 : 400;
-          emitAudit(onResponse, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status, durationMs: Date.now() - startMs });
-          return jsonResponse(status, { code: err.code, message: err.message });
+          if (err.httpStatus === 413) {
+            emitAudit(onError, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 413, durationMs: Date.now() - startMs, error: err });
+            return jsonResponse(413, { code: "E-BUDGET", message: `Request body exceeds maximum size of ${maxBodyBytes} bytes.` });
+          }
+          emitAudit(onResponse, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 400, durationMs: Date.now() - startMs });
+          return jsonResponse(400, { code: err.code, message: err.message });
         }
         emitAudit(onResponse, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 400, durationMs: Date.now() - startMs });
         return jsonResponse(400, { code: "E-TYPE", message: err instanceof Error ? err.message : String(err) });
@@ -3462,7 +3586,7 @@ export const createSealedHandler: (
 
       const baseSql = endpoint.sql.replace(/\s+FORMAT\s+[A-Za-z0-9_]+\s*;?\s*$/i, "").replace(/;\s*$/, "");
       const execSql = `${baseSql}\nFORMAT ${chosenFormat}`;
-      const chParams = buildWireParamsForTarget(endpoint, sealedCall);
+      const chParams = buildWireParamsForTarget(endpoint, sealedCall, true);
 
       if (request.signal?.aborted) {
         const abortErr = new ChdfError("E-ABORTED", "Client request aborted.");
@@ -3472,6 +3596,50 @@ export const createSealedHandler: (
 
       const ttl = endpoint.cacheTtlSeconds;
       const hasTtl = ttl !== undefined && ttl > 0;
+      const isCredentialed =
+        authorize !== undefined || request.headers.has("authorization") || request.headers.has("cookie");
+
+      const buildOkHeaders = (canCache: boolean, fwdHeaders: readonly (readonly [string, string])[]): Headers => {
+        const h = new Headers();
+        for (const [k, v] of fwdHeaders) h.set(k, v);
+        h.set("content-type", chosenFormat === "ArrowStream" ? ARROW_MIME : "application/octet-stream");
+        h.set("x-clickhouse-format", chosenFormat);
+        const allowHttpCache = canCache && authCache !== "no-store";
+        h.set("cache-control", allowHttpCache ? `${isCredentialed ? "private" : "public"}, max-age=${ttl}` : "no-store");
+        const varyParts: string[] = [];
+        if (allowArrow) varyParts.push("Accept");
+        if (isCredentialed || allowHttpCache) varyParts.push("Authorization", "Cookie");
+        if (varyParts.length) h.set("vary", varyParts.join(", "));
+        if (authVary.length) mergeVaryHeader(h, authVary);
+        return h;
+      };
+
+      const gwCacheKey =
+        gwCacheCfg.enabled && method === "GET" && hasTtl && cacheableGet !== false && authCache !== "no-store"
+          ? `${endpoint.hash}\0${chosenFormat}\0${JSON.stringify(sealedCall.params)}`
+          : undefined;
+      if (gwCacheKey !== undefined) {
+        const hit = gwCache.get(gwCacheKey);
+        if (hit) {
+          if (Date.now() < hit.expiresAt) {
+            gwCache.delete(gwCacheKey);
+            gwCache.set(gwCacheKey, hit);
+            const hitHeaders = buildOkHeaders(true, hit.fwdHeaders);
+            hitHeaders.set("x-chdf-cache", "hit");
+            emitAudit(onResponse, {
+              endpoint: endpoint.alias,
+              hash: endpoint.hash,
+              serverQueryId,
+              method,
+              status: hit.status,
+              durationMs: Date.now() - startMs,
+              bytes: hit.body.byteLength,
+            });
+            return new Response(hit.body, { status: hit.status, headers: hitHeaders });
+          }
+          evictGwCache(gwCacheKey);
+        }
+      }
 
       let resolvedLogComment: string | undefined;
       if (!blockedSettings.has("log_comment")) {
@@ -3753,27 +3921,18 @@ export const createSealedHandler: (
         );
       }
 
+      const fwdHeaders: (readonly [string, string])[] = [];
+      for (const name of FORWARD_CH_HEADERS) {
+        const v = chRes.headers.get(name);
+        if (v !== null) fwdHeaders.push([name, v]);
+      }
       const wantBufferCache =
-        isOk && method === "GET" && hasTtl && (cacheableGet === true || cacheableGet === "buffer");
-      const isCredentialed =
-        authorize !== undefined || request.headers.has("authorization") || request.headers.has("cookie");
+        isOk &&
+        method === "GET" &&
+        hasTtl &&
+        authCache !== "no-store" &&
+        (cacheableGet === true || cacheableGet === "buffer" || gwCacheKey !== undefined);
       const serverBuffered = finalSettings["wait_end_of_query"] === "1" || finalSettings["http_wait_end_of_query"] === "1";
-
-      const buildOkHeaders = (canCache: boolean): Headers => {
-        const h = new Headers();
-        for (const name of FORWARD_CH_HEADERS) {
-          const v = chRes.headers.get(name);
-          if (v !== null) h.set(name, v);
-        }
-        h.set("content-type", chosenFormat === "ArrowStream" ? ARROW_MIME : "application/octet-stream");
-        h.set("x-clickhouse-format", chosenFormat);
-        h.set("cache-control", canCache ? `${isCredentialed ? "private" : "public"}, max-age=${ttl}` : "no-store");
-        const varyParts: string[] = [];
-        if (allowArrow) varyParts.push("Accept");
-        if (isCredentialed || canCache) varyParts.push("Authorization", "Cookie");
-        if (varyParts.length) h.set("vary", varyParts.join(", "));
-        return h;
-      };
 
       const emitDone = (bytesCount: number, streamErr?: unknown): void => {
         if (!isOk || streamErr !== undefined) {
@@ -3910,7 +4069,7 @@ export const createSealedHandler: (
               bytes: bufferedBytes,
               error: err,
             });
-            return jsonResponse(413, { code: "E-BUDGET", message: err.message });
+            return jsonResponse(413, { code: "E-BUDGET", message: `Buffered response exceeds maximum size of ${maxResponseBytes} bytes.` });
           }
           if (idleTimedOut || timedOutMsg || (err instanceof ChdfError && err.code === "E-TIMEOUT")) {
             const timeoutErr = new ChdfError("E-TIMEOUT", timedOutMsg ?? (err as ChdfError).message);
@@ -3947,18 +4106,28 @@ export const createSealedHandler: (
 
         const bufCopy = new Uint8Array(buf.byteLength);
         bufCopy.set(buf);
-        const resHeaders = buildOkHeaders(true);
+        const resHeaders = buildOkHeaders(true, fwdHeaders);
+        if (gwCacheKey !== undefined) {
+          if (bufCopy.byteLength <= gwCacheCfg.maxBytes) {
+            evictGwCache(gwCacheKey);
+            gwCache.set(gwCacheKey, { status: chRes.status, body: bufCopy, fwdHeaders, expiresAt: Date.now() + ttl! * 1000 });
+            gwCacheBytes += bufCopy.byteLength;
+            while (gwCache.size > gwCacheCfg.maxEntries || gwCacheBytes > gwCacheCfg.maxBytes) {
+              const oldest = gwCache.keys().next().value;
+              if (oldest === undefined) break;
+              evictGwCache(oldest);
+            }
+          }
+          resHeaders.set("x-chdf-cache", "miss");
+        }
         emitDone(bufCopy.byteLength);
         return new Response(bufCopy, { status: chRes.status, headers: resHeaders });
       }
 
-      const canCache = isOk && method === "GET" && hasTtl && cacheableGet !== false && serverBuffered;
-      const resHeaders = isOk ? buildOkHeaders(canCache) : (() => {
+      const canCache = isOk && method === "GET" && hasTtl && cacheableGet !== false && authCache !== "no-store" && serverBuffered;
+      const resHeaders = isOk ? buildOkHeaders(canCache, fwdHeaders) : (() => {
         const h = new Headers();
-        for (const name of FORWARD_CH_HEADERS) {
-          const v = chRes.headers.get(name);
-          if (v !== null) h.set(name, v);
-        }
+        for (const [k, v] of fwdHeaders) h.set(k, v);
         h.set("content-type", chRes.headers.get("content-type") ?? "text/plain; charset=utf-8");
         h.set("cache-control", "no-store");
         return h;

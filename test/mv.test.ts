@@ -1291,4 +1291,68 @@ test("§12.2, §12.5, L10 [fixture]: seal({ target: 'mv' }) preserves cacheTtlSe
   assert.equal(multi.outputs!.endpoints!.manifest.queries[0]!.cacheTtlSeconds, 300);
 });
 
+test("§12.2, §12.5, L10, L11 [fixture]: #675 (decision 0227) multi-target seal({ targets: ['endpoints', 'mv'] }) skips MV-ineligible exports with warnings & metadata while keeping single-target mv and 0-eligible modules strict", () => {
+  const ev = tableRef("app", "events", {
+    tenant: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    v: t.Float64,
+    note: t.String,
+  });
+  const dailyTotals = ev.groupBy("tenant").agg((r) => ({ total: r.v.sum(), n: count() })).sortBy("tenant");
+  const byParam = ev.filter((r) => r.tenant.eq(param("tenant"))).select("ts", "v", "note");
+  const rawDetail = ev.filter((r) => r.v.gt(0)).sortBy("ts").limit(10);
+
+  // 1. Mixed module with targets: ["endpoints", "mv"] seals all 3 endpoints and synthesizes MV for dailyTotals while recording skipped metadata + warnings
+  const mixed = seal(
+    { dailyTotals, byParam, rawDetail },
+    {
+      targets: ["endpoints", "mv"],
+      mvDatabase: "rollups",
+      serverParams: ["tenant"],
+    },
+  );
+  assert.equal(mixed.manifest.queries.length, 3);
+  assert.equal(mixed.outputs!.endpoints!.manifest.queries.length, 3);
+  assert.equal(mixed.outputs!.endpoints!.skipped, undefined);
+  assert.equal(mixed.outputs!.endpoints!.manifest.queries.find((q) => q.alias === "byParam")?.parameters[0]?.serverOnly, true);
+  assert.equal(mixed.outputs!.mv!.manifest.queries.length, 1);
+  assert.equal(mixed.outputs!.mv!.manifest.queries[0]!.alias, "dailyTotals");
+  assert.equal(mixed.outputs!.mv!.skipped?.length, 2);
+  assert.deepEqual(
+    mixed.outputs!.mv!.skipped!.map((s) => s.alias).sort(),
+    ["byParam", "rawDetail"],
+  );
+  for (const s of mixed.outputs!.mv!.skipped!) {
+    assert.ok(s.reason.length > 0, `expected non-empty skip reason for ${s.alias}`);
+    assert.ok(
+      mixed.warnings.some((w) => w.includes(s.alias) && w.includes("Skipped MV synthesis")),
+      `expected warning mentioning skipped alias ${s.alias}`,
+    );
+  }
+  assert.ok(mixed.artifacts?.["endpoints.json"]);
+  assert.ok(mixed.artifacts?.["mv.sql"]?.includes("CREATE MATERIALIZED VIEW"));
+  assert.ok(mixed.artifacts?.["mv-reads.sql"]);
+  assert.ok(mixed.artifacts?.["mv-catalog.json"]);
+
+  // 2. Reversed target order ["mv", "endpoints"] preserves primary endpoints manifest while skipping MV-ineligible exports cleanly
+  const reversed = seal({ dailyTotals, byParam, rawDetail }, { targets: ["mv", "endpoints"], mvDatabase: "rollups" });
+  assert.equal(reversed.manifest.queries.length, 3);
+  assert.equal(reversed.outputs!.mv!.manifest.queries.length, 1);
+  assert.equal(reversed.outputs!.mv!.skipped?.length, 2);
+  assert.equal(reversed.outputs!.endpoints!.manifest.queries.length, 3);
+
+  // 3. Multi-target with 0 MV-eligible exports still fails with E-CAPABILITY
+  const zeroEligibleErr = refusal(() => seal({ byParam, rawDetail }, { targets: ["endpoints", "mv"] }));
+  assert.equal(zeroEligibleErr.code, "E-CAPABILITY");
+  assert.match(zeroEligibleErr.message, /found no MV-eligible queries/i);
+
+  // 4. Single-target target: "mv" remains strict and fails with E-CAPABILITY on non-MV exports
+  const singleMvErr = refusal(() => seal({ dailyTotals, byParam }, { target: "mv" }));
+  assert.equal(singleMvErr.code, "E-CAPABILITY");
+
+  // 5. Non-eligibility fatal errors (e.g. raw SQL without allowRaw) STILL fail multi-target sealing
+  const withRaw = ev.assign(() => ({ x: sql`1 + 1`.as(t.Int32) })).select("tenant", "x");
+  assert.equal(refusal(() => seal({ dailyTotals, withRaw }, { targets: ["endpoints", "mv"] })).code, "E-IR");
+});
+
 

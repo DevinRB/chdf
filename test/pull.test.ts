@@ -1569,6 +1569,90 @@ test("L10, L11 [fixture]: (#667 M-26, L-08, M-25) diffCatalogs() detects partiti
   assert.equal(diffCatalogs(withRoles, reordered).hasDiff, false);
 });
 
+test("L10, L11 [fixture]: #675 (decision 0227) diffCatalogs() classifies additive Enum8/Enum16 label additions as non-breaking while keeping removals, renames, renumberings, and width/nullability changes breaking", () => {
+  const mkEnumSnap = (colType: string, ddlExtra = "") =>
+    snapshotOf({
+      serverVersion: "26.8.1",
+      pulledAt: "2026-12-20T00:00:00Z",
+      tables: [
+        {
+          database: "app",
+          name: "orders",
+          engine: "MergeTree",
+          comment: "",
+          sorting_key: "id",
+          primary_key: "id",
+          partition_key: "",
+          sampling_key: "",
+          rows: "0",
+          bytes: "0",
+          definition: `CREATE TABLE app.orders (id UInt64, status ${colType}${ddlExtra}) ENGINE = MergeTree ORDER BY id`,
+        },
+      ],
+      columns: [
+        { database: "app", table: "orders", name: "id", ordinal: "1", type: "UInt64", comment: "", default_kind: "", sorting: "1", primary: "1", partition: "0", sampling: "0", compressed: "0" },
+        { database: "app", table: "orders", name: "status", ordinal: "2", type: colType, comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+      ],
+      stats: false,
+    });
+
+  // 1. Additive Enum8 / Enum16 label additions (appended, prepended/interleaved codes, and wrapped) -> hasDiff: true, hasBreaking: false!
+  const additivePairs: readonly [string, string, string][] = [
+    ["Enum8 direct", "Enum8('open' = 1, 'closed' = 2)", "Enum8('open' = 1, 'closed' = 2, 'pending' = 3)"],
+    ["Enum8 prepended + appended codes", "Enum8('open' = 1, 'closed' = 2)", "Enum8('draft' = 0, 'open' = 1, 'closed' = 2, 'pending' = 3)"],
+    ["Enum16 direct", "Enum16('a' = 1, 'b' = 2)", "Enum16('a' = 1, 'b' = 2, 'c' = 500)"],
+    ["Nullable(Enum8)", "Nullable(Enum8('open' = 1, 'closed' = 2))", "Nullable(Enum8('open' = 1, 'closed' = 2, 'pending' = 3))"],
+    ["LowCardinality(Enum8)", "LowCardinality(Enum8('open' = 1, 'closed' = 2))", "LowCardinality(Enum8('open' = 1, 'closed' = 2, 'pending' = 3))"],
+    ["Array(Enum8)", "Array(Enum8('open' = 1, 'closed' = 2))", "Array(Enum8('open' = 1, 'closed' = 2, 'pending' = 3))"],
+    ["Map(String, Enum8)", "Map(String, Enum8('open' = 1, 'closed' = 2))", "Map(String, Enum8('open' = 1, 'closed' = 2, 'pending' = 3))"],
+    ["Tuple(Int32, Enum8)", "Tuple(Int32, Enum8('open' = 1, 'closed' = 2))", "Tuple(Int32, Enum8('open' = 1, 'closed' = 2, 'pending' = 3))"],
+  ];
+  for (const [label, before, after] of additivePairs) {
+    const diff = diffCatalogs(mkEnumSnap(before), mkEnumSnap(after));
+    assert.equal(diff.hasDiff, true, `${label}: expected hasDiff=true`);
+    assert.equal(diff.hasBreaking, false, `${label}: expected hasBreaking=false`);
+    assert.equal(diff.changedTables[0]?.changedColumns[0]?.breakingReason, undefined, `${label}: expected no breakingReason`);
+    assert.doesNotMatch(formatCatalogDiff(diff), /\[BREAKING\]/, `${label}: formatted diff must not include [BREAKING]`);
+  }
+
+  // 2. Breaking Enum changes -> hasBreaking: true!
+  const breakingPairs: readonly [string, string, string][] = [
+    ["removed label", "Enum8('open' = 1, 'closed' = 2)", "Enum8('open' = 1)"],
+    ["renamed label", "Enum8('open' = 1, 'closed' = 2)", "Enum8('open' = 1, 'done' = 2)"],
+    ["renumbered code", "Enum8('open' = 1, 'closed' = 2)", "Enum8('open' = 1, 'closed' = 3)"],
+    ["Enum8 -> Enum16 width change", "Enum8('open' = 1, 'closed' = 2)", "Enum16('open' = 1, 'closed' = 2, 'pending' = 3)"],
+    ["Enum16 -> Enum8 width change", "Enum16('open' = 1, 'closed' = 2)", "Enum8('open' = 1, 'closed' = 2)"],
+    ["non-null -> Nullable", "Enum8('open' = 1, 'closed' = 2)", "Nullable(Enum8('open' = 1, 'closed' = 2, 'pending' = 3))"],
+    ["Nullable -> non-null", "Nullable(Enum8('open' = 1, 'closed' = 2))", "Enum8('open' = 1, 'closed' = 2, 'pending' = 3)"],
+    ["Enum -> String", "Enum8('open' = 1, 'closed' = 2)", "String"],
+    ["Array(Enum8) removed label", "Array(Enum8('open' = 1, 'closed' = 2))", "Array(Enum8('open' = 1))"],
+  ];
+  for (const [label, before, after] of breakingPairs) {
+    const diff = diffCatalogs(mkEnumSnap(before), mkEnumSnap(after));
+    assert.equal(diff.hasDiff, true, `${label}: expected hasDiff=true`);
+    assert.equal(diff.hasBreaking, true, `${label}: expected hasBreaking=true`);
+    assert.ok(diff.changedTables[0]?.changedColumns[0]?.breakingReason, `${label}: expected breakingReason`);
+    assert.match(formatCatalogDiff(diff), /\[BREAKING\]/, `${label}: formatted diff must include [BREAKING]`);
+  }
+
+  // 3. Additive Enum combined with closed-domain value removal remains breaking
+  const snapA = mkEnumSnap("Enum8('open' = 1, 'closed' = 2)");
+  const snapBAdd = mkEnumSnap("Enum8('open' = 1, 'closed' = 2, 'pending' = 3)");
+  const snapBNarrowedClosed: typeof snapBAdd = {
+    ...snapBAdd,
+    tables: snapBAdd.tables.map((tb) => ({
+      ...tb,
+      columns: tb.columns.map((c) =>
+        c.name === "status"
+          ? { ...c, domain: { list: { standing: "closed" as const, sources: ["type" as const], values: [{ value: "open" }] } } }
+          : c,
+      ),
+    })),
+  };
+  const narrowDiff = diffCatalogs(snapA, snapBNarrowedClosed);
+  assert.equal(narrowDiff.hasBreaking, true, "removing closed domain values must remain breaking even on additive Enum type");
+});
+
 
 
 
