@@ -4475,3 +4475,527 @@ test("L12 [fixture]: normalizeRelation() rejects unknown keys, createModel()/sem
     );
   }
 });
+
+// ---- Wave 3-D (#664): H-25, H-26, M-16, M-17, L-06 ----
+
+test("L8, L11 [fixture]: (#664 H-25) AnalyticalRequest.on enforces allowGroupDimensions and allowFilterDimensions alongside allowDimensions", () => {
+  const orders = tableRef("w3d", "orders", {
+    id: t.UInt32,
+    day: t.Date,
+    updated_at: t.DateTime64(3, "UTC"),
+    region: t.String,
+    amount: t.Float64,
+  }).withRoles({ eventTime: "day" });
+
+  const model = createModel(
+    { w3d: { orders } },
+    { w3d: { orders: { measures: (r) => ({ rev: r.amount.sum(), n: count() }) } } },
+  );
+
+  // 1. Split allow-list: day permitted only for grouping, updated_at permitted only for filtering.
+  const splitPolicy: RequestPolicy = {
+    allowGroupDimensions: ["day", "region"],
+    allowFilterDimensions: ["updated_at", "region"],
+  };
+  // Grouping on allowed group time col `day` succeeds; grouping on filter-only `updated_at` fails E-IR.
+  assert.doesNotThrow(() =>
+    validateRequest(model, { from: "w3d.orders", on: "day", every: "1d", measures: ["rev"] }, splitPolicy),
+  );
+  assert.equal(
+    codeOf(() => validateRequest(model, { from: "w3d.orders", on: "updated_at", every: "1d", measures: ["rev"] }, splitPolicy)),
+    "E-IR",
+  );
+  const safeGroupFail = safeValidateRequest(
+    model,
+    { from: "w3d.orders", on: "updated_at", every: "1d", measures: ["rev"] },
+    splitPolicy,
+  );
+  assert.equal(safeGroupFail.ok, false);
+  if (!safeGroupFail.ok) {
+    assert.ok(safeGroupFail.errors.some((e) => e.path === "on" && e.code === "E-IR"));
+  }
+
+  // Filtering via timeRange or last on allowed filter time col `updated_at` succeeds; on group-only `day` fails E-IR.
+  assert.doesNotThrow(() =>
+    validateRequest(
+      model,
+      { from: "w3d.orders", on: "updated_at", timeRange: { from: "2026-01-01T00:00:00Z", to: "2026-01-02T00:00:00Z" }, measures: ["rev"] },
+      splitPolicy,
+    ),
+  );
+  assert.doesNotThrow(() =>
+    validateRequest(model, { from: "w3d.orders", on: "updated_at", last: "7d", measures: ["rev"] }, splitPolicy),
+  );
+  assert.equal(
+    codeOf(() =>
+      validateRequest(
+        model,
+        { from: "w3d.orders", on: "day", timeRange: { from: "2026-01-01", to: "2026-01-02" }, measures: ["rev"] },
+        splitPolicy,
+      ),
+    ),
+    "E-IR",
+  );
+  assert.equal(
+    codeOf(() => validateRequest(model, { from: "w3d.orders", on: "day", last: "7d", measures: ["rev"] }, splitPolicy)),
+    "E-IR",
+  );
+  // compare uses `on` for both grouping (every) and prior-period filtering: requires BOTH allowGroupDimensions AND allowFilterDimensions.
+  assert.equal(
+    codeOf(() =>
+      validateRequest(
+        model,
+        { from: "w3d.orders", on: "day", every: "1d", compare: { shift: "7d" }, measures: ["rev"] },
+        splitPolicy,
+      ),
+    ),
+    "E-IR",
+  );
+  assert.doesNotThrow(() =>
+    validateRequest(
+      model,
+      { from: "w3d.orders", on: "day", every: "1d", compare: { shift: "7d" }, measures: ["rev"] },
+      { allowGroupDimensions: ["day"], allowFilterDimensions: ["day"] },
+    ),
+  );
+
+  // 2. ANDed with allowDimensions: even if in allowGroupDimensions/allowFilterDimensions, missing from allowDimensions fails E-IR.
+  assert.equal(
+    codeOf(() =>
+      validateRequest(
+        model,
+        { from: "w3d.orders", on: "updated_at", last: "7d", measures: ["rev"] },
+        { allowDimensions: ["day"], allowFilterDimensions: ["updated_at"] },
+      ),
+    ),
+    "E-IR",
+  );
+});
+
+test("L8, L11, L12, S8 [fixture]: (#664 H-26) validateRequest() and safeValidateRequest() reject every invalid request upfront with full fromRequest() parity", () => {
+  const customers = tableRef("w3d", "customers", {
+    cust_id: t.UInt32,
+    created_at: t.DateTime64(0, "UTC"),
+    tier: t.String,
+  });
+  const facts = tableRef("w3d", "facts", {
+    acct_id: t.UInt32,
+    cust_id: t.UInt32,
+    day: t.Date,
+    naive_ts: t.DateTime(),
+    region: t.String,
+    currency: t.String,
+    tags: t.Array(t.String),
+    amount: t.Float64,
+    cost: t.Float64,
+    unit_price: t.Float64,
+    balance: t.Float64,
+    rate: t.Float64,
+    rev: t.String,
+  }).withRoles({
+    eventTime: "day",
+    measures: [
+      ["amount", { kind: "additive", currencyColumn: "currency" }],
+      ["cost", { kind: "additive" }],
+      ["unit_price", { kind: "nonAdditive", reason: "price per unit" }],
+      ["balance", { kind: "snapshot", entityKey: ["acct_id"] }],
+      ["rate", { kind: "ratio", numerator: "amount", denominator: "cost" }],
+    ],
+  });
+  const plain = tableRef("w3d", "plain", {
+    id: t.UInt32,
+    label: t.String,
+  });
+
+  const model = createModel(
+    { w3d: { customers, facts, plain } },
+    {
+      w3d: {
+        customers: { unique: ["cust_id"] },
+        facts: {
+          unique: [["acct_id", "day"]],
+          relations: {
+            customer: { to: "customers", on: "cust_id", expect: "m:1" },
+          },
+          dimensions: {
+            day_pass: { expr: "day", description: "Direct day pass-through" },
+            day: { expr: "day", description: "Same-name pass-through" },
+            order_month: (r) => r.day.dt.floor("1mo"),
+          },
+          measures: {
+            rev: (r) => r.amount.sum(),
+            cost_sum: (r) => r.cost.sum(),
+            day: () => count(),
+            margin: { kind: "derived", expr: (m: any) => m.rev.sub(m.cost_sum) },
+            n: () => count(),
+          },
+        },
+        plain: {
+          measures: { n: () => count() },
+        },
+      },
+    },
+  );
+
+  const expectRejected = (label: string, req: Record<string, unknown>, expectedCode: string, policy?: RequestPolicy): void => {
+    const safe = safeValidateRequest(model, req, policy);
+    assert.equal(safe.ok, false, `${label}: safeValidateRequest must fail`);
+    if (!safe.ok) {
+      assert.ok(
+        safe.errors.some((e) => e.code === expectedCode),
+        `${label}: expected ${expectedCode} in safeValidateRequest, got ${JSON.stringify(safe.errors)}`,
+      );
+    }
+    assert.equal(codeOf(() => validateRequest(model, req, policy)), expectedCode, `${label}: validateRequest code`);
+    assert.equal(codeOf(() => fromRequest(model, req, policy)), expectedCode, `${label}: fromRequest code`);
+  };
+
+  // 1. Dotted and derived `on` rejected upfront; pass-through same-name column allowed.
+  expectRejected("dotted on", { from: "w3d.facts", on: "customer.created_at", every: "1d", measures: ["n"] }, "E-TYPE");
+  expectRejected("derived on", { from: "w3d.facts", on: "order_month", every: "1d", measures: ["n"] }, "E-TYPE");
+  expectRejected("alias dimension on", { from: "w3d.facts", on: "day_pass", every: "1d", measures: ["n"] }, "E-TYPE");
+  assert.doesNotThrow(() => fromRequest(model, { from: "w3d.facts", on: "day", every: "1d", measures: ["n"] }).sql());
+
+  // 2. Missing time column for every / last, unzoned >=1d resample without tz, and invalid tz.
+  expectRejected("every without eventTime", { from: "w3d.plain", every: "1d", measures: ["n"] }, "E-ROLE");
+  expectRejected("last without eventTime", { from: "w3d.plain", last: "7d", measures: ["n"] }, "E-ROLE");
+  expectRejected("unzoned DateTime every 1d without tz", { from: "w3d.facts", on: "naive_ts", every: "1d", measures: ["n"] }, "E-TYPE");
+  expectRejected("invalid tz on every", { from: "w3d.facts", every: "1d", tz: "Bad Zone!;", measures: ["n"] }, "E-TYPE");
+  assert.doesNotThrow(() => fromRequest(model, { from: "w3d.facts", on: "naive_ts", every: "1d", tz: "UTC", measures: ["n"] }).sql());
+
+  // 3. Invalid rollup measure roles (no roles, unroled column, nonAdditive, ungrouped snapshot, missing companion).
+  expectRejected("rollup: true with no measure roles", { from: "w3d.plain", rollup: true }, "E-ROLE");
+  expectRejected("rollup explicit unroled column", { from: "w3d.facts", rollup: ["region"] }, "E-ROLE");
+  expectRejected("rollup explicit nonAdditive", { from: "w3d.facts", rollup: ["unit_price"] }, "E-ROLE");
+  expectRejected("rollup: true including nonAdditive", { from: "w3d.facts", by: ["currency", "acct_id"], rollup: true }, "E-ROLE");
+  expectRejected("rollup snapshot without entityKey or pinned eventTime", { from: "w3d.facts", by: ["region"], rollup: ["balance"] }, "E-ROLE");
+  expectRejected(
+    "rollup snapshot with every even when eventTime pinned",
+    { from: "w3d.facts", every: "1d", where: [{ col: "day", op: "eq", value: "2026-01-01" }], rollup: ["balance"] },
+    "E-ROLE",
+  );
+  expectRejected("rollup additive missing companion currencyColumn", { from: "w3d.facts", by: ["region"], rollup: ["amount"] }, "E-ROLE");
+
+  // Valid rollups accepted by BOTH validateRequest() and fromRequest()!
+  for (const validReq of [
+    { from: "w3d.facts", by: ["acct_id"], rollup: ["balance"] },
+    { from: "w3d.facts", by: ["day"], rollup: ["balance"] },
+    { from: "w3d.facts", where: [{ col: "day", op: "eq", value: "2026-01-01" }], rollup: ["balance"] },
+    { from: "w3d.facts", by: ["currency"], rollup: ["amount"] },
+    { from: "w3d.facts", where: { currency: "USD" }, rollup: ["amount"] },
+    { from: "w3d.facts", by: ["currency", "acct_id", "unit_price"], rollup: true },
+  ]) {
+    assert.doesNotThrow(() => validateRequest(model, validReq));
+    assert.doesNotThrow(() => fromRequest(model, validReq).sql());
+  }
+  // Companion pinned via server RLS requiredFilters also passes both!
+  const rlsCurrencyPolicy: RequestPolicy = { requiredFilters: [{ col: "currency", op: "eq", value: "USD" }] };
+  assert.doesNotThrow(() => validateRequest(model, { from: "w3d.facts", by: ["region"], rollup: ["amount"] }, rlsCurrencyPolicy));
+  assert.doesNotThrow(() => fromRequest(model, { from: "w3d.facts", by: ["region"], rollup: ["amount"] }, rlsCurrencyPolicy).sql());
+
+  // 4. Duplicate and colliding output names across by, every, measures, and rollup.
+  expectRejected("duplicate by", { from: "w3d.facts", by: ["region", "region"], measures: ["n"] }, "E-DUPCOL");
+  expectRejected("duplicate measures", { from: "w3d.facts", measures: ["n", "n"] }, "E-DUPCOL");
+  expectRejected("duplicate rollup", { from: "w3d.facts", rollup: ["cost", "cost"] }, "E-DUPCOL");
+  expectRejected("by collides with every bucket", { from: "w3d.facts", by: ["day"], every: "1d", measures: ["n"] }, "E-DUPCOL");
+  expectRejected("measure collides with by", { from: "w3d.facts", by: ["rev"], measures: ["rev"] }, "E-DUPCOL");
+  expectRejected("measure collides with every bucket", { from: "w3d.facts", every: "1d", measures: ["day"] }, "E-DUPCOL");
+  expectRejected("derived measure hidden base collides with by", { from: "w3d.facts", by: ["rev"], measures: ["margin"] }, "E-DUPCOL");
+  expectRejected("rollup collides with by", { from: "w3d.facts", by: ["cost"], rollup: ["cost"] }, "E-DUPCOL");
+
+  // 5. totals: true with non-scalar Array group key rejected upfront (S8).
+  expectRejected("totals with Array group key", { from: "w3d.facts", by: ["tags"], measures: ["n"], totals: true }, "E-TYPE");
+});
+
+test("L8, L11 [fixture]: (#664 M-16) replayNode() replays composite lit() in arr.contains, arr.indexOf, and map.contains across snapshot round-trip on ClickHouse", () => {
+  const dbName = "m664_composite_lit";
+  eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  eng.exec(`CREATE DATABASE ${dbName}`);
+  eng.exec(
+    `CREATE TABLE ${dbName}.items (
+      id UInt32,
+      nested Array(Array(Int32)),
+      pairs Array(Tuple(String, Int32)),
+      maps Array(Map(String, Int32)),
+      pair_map Map(Tuple(String, Int32), Int32)
+    ) ENGINE = Memory`,
+  );
+  eng.exec(
+    `INSERT INTO ${dbName}.items VALUES
+      (1, [[1, 2], [3, 4]], [('a', 1), ('b', 2)], [map('k', 10)], map(('a', 1), 100)),
+      (2, [[5, 6]], [('c', 3)], [map('z', 99)], map(('c', 3), 200))`,
+  );
+
+  try {
+    const itemsRef = tableRef(dbName, "items", {
+      id: t.UInt32,
+      nested: t.Array(t.Array(t.Int32)),
+      pairs: t.Array(t.Tuple(t.String, t.Int32)),
+      maps: t.Array(t.Map(t.String, t.Int32)),
+      pair_map: t.Map(t.Tuple(t.String, t.Int32), t.Int32),
+    });
+
+    const liveModel = createModel(
+      { [dbName]: { items: itemsRef } },
+      {
+        [dbName]: {
+          items: {
+            dimensions: (r) => ({
+              has_arr: r.nested.arr.contains(lit([1, 2], t.Array(t.Int32))),
+              arr_idx: r.nested.arr.indexOf(lit([3, 4], t.Array(t.Int32))),
+              has_tuple: r.pairs.arr.contains(lit(["b", 2], t.Tuple(t.String, t.Int32))),
+              tuple_idx: r.pairs.arr.indexOf(lit(["b", 2], t.Tuple(t.String, t.Int32))),
+              has_map_el: r.maps.arr.contains(lit({ k: 10 }, t.Map(t.String, t.Int32))),
+              has_tuple_key: r.pair_map.map.contains(lit(["a", 1], t.Tuple(t.String, t.Int32))),
+              tuple_val: r.pair_map.map.at(lit(["a", 1], t.Tuple(t.String, t.Int32))),
+            }),
+            measures: (r) => ({
+              matched_arr: count().where(r.nested.arr.contains(lit([1, 2], t.Array(t.Int32)))),
+              matched_map_key: count().where(r.pair_map.map.contains(lit(["a", 1], t.Tuple(t.String, t.Int32)))),
+            }),
+          },
+        },
+      },
+    );
+
+    // Round-trip through toOverlay() -> snapshotOf() -> catalog() -> createModel() so replayNode() executes on JSON IR!
+    const snap: CatalogSnapshot = snapshotOf({
+      serverVersion: "26.8.1.1",
+      pulledAt: "2026-01-15T00:00:00Z",
+      tables: [
+        { database: dbName, name: "items", engine: "Memory", sorting_key: "", primary_key: "", partition_key: "", sampling_key: "", definition: "" },
+      ],
+      columns: [
+        { database: dbName, table: "items", name: "id", ordinal: "1", type: "UInt32", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+        { database: dbName, table: "items", name: "nested", ordinal: "2", type: "Array(Array(Int32))", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+        { database: dbName, table: "items", name: "pairs", ordinal: "3", type: "Array(Tuple(String, Int32))", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+        { database: dbName, table: "items", name: "maps", ordinal: "4", type: "Array(Map(String, Int32))", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+        { database: dbName, table: "items", name: "pair_map", ordinal: "5", type: "Map(Tuple(String, Int32), Int32)", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+      ],
+      semantics: liveModel.toOverlay(),
+    });
+    const replayedModel = createModel(catalog(JSON.parse(JSON.stringify(snap)) as CatalogSnapshot));
+
+    const liveSel = liveModel.db[dbName]!["items"]!.select("id", "has_arr", "arr_idx", "has_tuple", "tuple_idx", "has_map_el", "has_tuple_key", "tuple_val").sortBy("id");
+    const repSel = replayedModel.db[dbName]!["items"]!.select("id", "has_arr", "arr_idx", "has_tuple", "tuple_idx", "has_map_el", "has_tuple_key", "tuple_val").sortBy("id");
+    assert.equal(planHash(repSel.toIR()), planHash(liveSel.toIR()));
+    assert.deepEqual(eng.run(repSel), [
+      { id: "1", has_arr: "true", arr_idx: "2", has_tuple: "true", tuple_idx: "2", has_map_el: "true", has_tuple_key: "true", tuple_val: "100" },
+      { id: "2", has_arr: "false", arr_idx: "0", has_tuple: "false", tuple_idx: "0", has_map_el: "false", has_tuple_key: "false", tuple_val: null },
+    ]);
+
+    const repAgg = fromRequest(replayedModel, {
+      from: `${dbName}.items`,
+      measures: ["matched_arr", "matched_map_key"],
+    });
+    assert.deepEqual(eng.run(repAgg), [{ matched_arr: "1", matched_map_key: "1" }]);
+  } finally {
+    eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+
+test("L11, L12 [fixture]: (#664 M-17) layered createModel(baseModel, overlay).toOverlay() preserves and merges baseModel roles", () => {
+  const orders = tableRef("lay", "orders", {
+    id: t.UInt32,
+    ts: t.DateTime64(3, "UTC"),
+    ts2: t.DateTime64(3, "UTC"),
+    seq: t.UInt64,
+    region: t.String,
+    amount: t.Float64,
+    qty: t.UInt32,
+  });
+
+  const baseModel = createModel(
+    { lay: { orders } },
+    {
+      lay: {
+        orders: {
+          roles: {
+            eventTime: "ts",
+            tieBreakSeq: "seq",
+            entityKeys: ["id"],
+            measures: [["amount", { kind: "additive" }]],
+            dimensions: [["region", { enabled: true }]],
+            assumptions: ["base claim"],
+          },
+          measures: (r) => ({ rev: r.amount.sum() }),
+        },
+      },
+    },
+  );
+
+  // Layer 2 adds qty measure role, appendOnly, and a second assumption without repeating base roles: toOverlay() MUST keep base roles!
+  const layer2 = createModel(baseModel, {
+    lay: {
+      orders: {
+        roles: {
+          appendOnly: true,
+          measures: [["qty", { kind: "additive" }]],
+          assumptions: ["layer2 claim"],
+        },
+      },
+    },
+  });
+  const ov2 = layer2.toOverlay();
+  const o2 = ov2.find((tb) => tb.table === "orders")!;
+  assert.equal(o2.roles?.eventTime, "ts");
+  assert.equal(o2.roles?.tieBreakSeq, "seq");
+  assert.deepEqual(o2.roles?.entityKeys, ["id"]);
+  assert.equal(o2.roles?.appendOnly, true);
+  assert.deepEqual(o2.roles?.measures, [
+    ["amount", { kind: "additive" }],
+    ["qty", { kind: "additive" }],
+  ]);
+  assert.deepEqual(o2.roles?.dimensions, [["region", { enabled: true }]]);
+  assert.deepEqual(o2.roles?.assumptions, ["base claim", "layer2 claim"]);
+
+  // Round-trip layer2.toOverlay() through snapshotOf -> catalog -> createModel preserves identical Frame roles!
+  const snap2: CatalogSnapshot = snapshotOf({
+    serverVersion: "26.8.1.1",
+    pulledAt: "2026-01-15T00:00:00Z",
+    tables: [
+      { database: "lay", name: "orders", engine: "Memory", sorting_key: "", primary_key: "", partition_key: "", sampling_key: "", definition: "" },
+    ],
+    columns: [
+      { database: "lay", table: "orders", name: "id", ordinal: "1", type: "UInt32", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+      { database: "lay", table: "orders", name: "ts", ordinal: "2", type: "DateTime64(3, 'UTC')", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+      { database: "lay", table: "orders", name: "ts2", ordinal: "3", type: "DateTime64(3, 'UTC')", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+      { database: "lay", table: "orders", name: "seq", ordinal: "4", type: "UInt64", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+      { database: "lay", table: "orders", name: "region", ordinal: "5", type: "String", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+      { database: "lay", table: "orders", name: "amount", ordinal: "6", type: "Float64", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+      { database: "lay", table: "orders", name: "qty", ordinal: "7", type: "UInt32", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+    ],
+    semantics: ov2,
+  });
+  const restored2 = createModel(catalog(JSON.parse(JSON.stringify(snap2)) as CatalogSnapshot));
+  assert.deepEqual(restored2.db["lay"]!["orders"]!.frame.roles().roles, layer2.db.lay.orders.frame.roles().roles);
+
+  // Layer 3 replacing eventTime drops stale timed tieBreakSeq in merged overlay (matching roles.ts declare semantics).
+  const layer3 = createModel(layer2, {
+    lay: {
+      orders: {
+        roles: {
+          eventTime: "ts2",
+          measures: [["amount", { kind: "nonAdditive", reason: "overridden" }]],
+        },
+      },
+    },
+  });
+  const o3 = layer3.toOverlay().find((tb) => tb.table === "orders")!;
+  assert.equal(o3.roles?.eventTime, "ts2");
+  assert.equal(o3.roles?.tieBreakSeq, undefined);
+  assert.deepEqual(o3.roles?.entityKeys, ["id"]);
+  assert.equal(o3.roles?.appendOnly, true);
+  assert.deepEqual(o3.roles?.measures, [
+    ["amount", { kind: "nonAdditive", reason: "overridden" }],
+    ["qty", { kind: "additive" }],
+  ]);
+  assert.deepEqual(o3.roles?.assumptions, ["base claim", "layer2 claim"]);
+});
+
+test("L8, L11 [fixture]: (#664 L-06) validateRequest() rejects nonexistent relation keys and missing recordedAt columns in recordedAt map", () => {
+  const fx = tableRef("l06", "fx", {
+    ccy: t.String,
+    ts: t.DateTime64(0, "UTC"),
+    recorded_at: t.DateTime64(0, "UTC"),
+    rate: t.Float64,
+  });
+  const quotesNoRec = tableRef("l06", "quotes_no_rec", {
+    sym: t.String,
+    ts: t.DateTime64(0, "UTC"),
+    bid: t.Float64,
+  });
+  const accounts = tableRef("l06", "accounts", {
+    acct_id: t.UInt32,
+    ccy: t.String,
+    ts: t.DateTime64(0, "UTC"),
+  });
+  const trades = tableRef("l06", "trades", {
+    id: t.UInt32,
+    acct_id: t.UInt32,
+    sym: t.String,
+    ts: t.DateTime64(0, "UTC"),
+    qty: t.Float64,
+  });
+
+  const model = createModel(
+    { l06: { fx, quotes_no_rec: quotesNoRec, accounts, trades } },
+    {
+      l06: {
+        accounts: {
+          unique: ["acct_id"],
+          relations: {
+            fx: {
+              kind: "asof",
+              to: "fx",
+              on: ["ccy"],
+              time: ["ts", "ts"],
+              recordedAt: { right: "recorded_at" },
+            },
+          },
+        },
+        trades: {
+          relations: {
+            acct: { to: "accounts", on: "acct_id", expect: "m:1" },
+            quote: { kind: "asof", to: "quotes_no_rec", on: ["sym"], time: ["ts", "ts"] },
+          },
+          measures: (r) => ({ total_qty: r.qty.sum() }),
+        },
+      },
+    },
+  );
+
+  // Nonexistent relation key fails E-NAME (with near-match suggestion!) in both validateRequest and safeValidateRequest.
+  assert.equal(
+    codeOf(() => validateRequest(model, { from: "l06.trades", measures: ["total_qty"], recordedAt: { qoute: "2026-01-10T10:00:00Z" } })),
+    "E-NAME",
+  );
+  const safeBad = safeValidateRequest(model, {
+    from: "l06.trades",
+    measures: ["total_qty"],
+    recordedAt: { ghost: "2026-01-10T10:00:00Z", "acct.missing": "2026-01-10T10:00:00Z", ".acct": "2026-01-10T10:00:00Z" },
+  });
+  assert.equal(safeBad.ok, false);
+  if (!safeBad.ok) {
+    assert.equal(safeBad.errors.length, 3);
+    assert.ok(safeBad.errors.every((e) => e.code === "E-NAME"));
+  }
+
+  // Valid 1-hop and multi-hop relation keys pass, and enforce maxHops & cumulative allowRelations.
+  assert.doesNotThrow(() =>
+    validateRequest(model, { from: "l06.trades", measures: ["total_qty"], recordedAt: { "acct.fx": "2026-01-10T10:00:00Z" } }),
+  );
+  assert.equal(
+    codeOf(() =>
+      validateRequest(
+        model,
+        { from: "l06.trades", measures: ["total_qty"], recordedAt: { "acct.fx": "2026-01-10T10:00:00Z" } },
+        { maxHops: 1 },
+      ),
+    ),
+    "E-BUDGET",
+  );
+  assert.equal(
+    codeOf(() =>
+      validateRequest(
+        model,
+        { from: "l06.trades", measures: ["total_qty"], recordedAt: { "acct.fx": "2026-01-10T10:00:00Z" } },
+        { allowRelations: ["acct"] },
+      ),
+    ),
+    "E-IR",
+  );
+
+  // Referenced as-of relation without a recordedAt column fails E-ROLE upfront (parity with fromRequest).
+  assert.equal(
+    codeOf(() =>
+      validateRequest(model, {
+        from: "l06.trades",
+        select: ["id", "quote.bid"],
+        recordedAt: { quote: "2026-01-10T10:00:00Z" },
+      }),
+    ),
+    "E-ROLE",
+  );
+});
+
