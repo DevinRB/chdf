@@ -11,7 +11,8 @@ export interface WorkerEnv {
   readonly CLICKHOUSE_USER?: string;
   readonly CLICKHOUSE_PASSWORD?: string;
   readonly SEALED_ENDPOINTS_JSON: string;
-  readonly SEALED_MANIFEST_SIG?: string;
+  /** Detached signature from `endpoints.sig` (`seal().endpointsSignature`), NOT `manifest.sig`. */
+  readonly SEALED_ENDPOINTS_SIG?: string;
   readonly CHDF_SEAL_VERIFY_KEY?: string;
   readonly API_SHARED_SECRET?: string;
 }
@@ -24,7 +25,8 @@ function getHandler(env: WorkerEnv): (request: Request) => Promise<Response> {
     env.CLICKHOUSE_URL,
     env.CLICKHOUSE_USER ?? "",
     env.SEALED_ENDPOINTS_JSON.length,
-    env.SEALED_MANIFEST_SIG ?? "",
+    env.SEALED_ENDPOINTS_SIG ?? "",
+    env.CHDF_SEAL_VERIFY_KEY ?? "",
   ].join("|");
 
   if (cachedHandler && cachedKey === key) {
@@ -39,9 +41,8 @@ function getHandler(env: WorkerEnv): (request: Request) => Promise<Response> {
       ? { auth: { basic: { user: env.CLICKHOUSE_USER, password: env.CLICKHOUSE_PASSWORD ?? "" } } }
       : {}),
     basePath: "/api/chdf",
-    ...(env.SEALED_MANIFEST_SIG && env.CHDF_SEAL_VERIFY_KEY
-      ? { signature: env.SEALED_MANIFEST_SIG, verifyKey: env.CHDF_SEAL_VERIFY_KEY }
-      : {}),
+    ...(env.SEALED_ENDPOINTS_SIG ? { signature: env.SEALED_ENDPOINTS_SIG } : {}),
+    ...(env.CHDF_SEAL_VERIFY_KEY ? { verifyKey: env.CHDF_SEAL_VERIFY_KEY } : {}),
     timeout: "8s",
     headerTimeout: "2500ms",
     idleTimeout: "10s",

@@ -10,4 +10,4 @@ CLICKHOUSE_USER = "chdf_readonly"
 # - CLICKHOUSE_PASSWORD
 # - CHDF_SEAL_VERIFY_KEY
 # - SEALED_ENDPOINTS_JSON
-# - SEALED_MANIFEST_SIG
+# - SEALED_ENDPOINTS_SIG   # contents of endpoints.sig (from seal().endpointsSignature)

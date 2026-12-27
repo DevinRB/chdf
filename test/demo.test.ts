@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { findStaleDistReason } from "../demo/build.ts";
 import {
+  cleanTsHoverText,
   formatClockRole,
   formatDomainSummary,
   formatDurationLabel,
@@ -16,6 +17,7 @@ import {
   formatLawText,
   formatRmvSourceSummary,
   labelForPlanNode,
+  simplifyTypeSignature,
 } from "../demo/src/format.ts";
 import { createDevToolsRepl, decodeCodePermalink, encodeCodePermalink, evaluateOffline, executeLiveCode, seal } from "../demo/src/sandbox.ts";
 import type { Ident, ParamName, TypeText } from "../spec/contracts.ts";
@@ -285,7 +287,7 @@ test("§3.2, §4.4, §5.1, §8.3, L1 [fixture]: Playground editor env, globals, 
     const parsed = ts.convertCompilerOptionsFromJson(
       {
         target: "ES2022",
-        lib: ["ES2022", "DOM"],
+        lib: ["ES2022"],
         module: "ESNext",
         moduleResolution: "Node",
         strict: true,
@@ -764,7 +766,19 @@ test("§12.2, L1, L10 [fixture]: Playground seal() supports v1.1 approximate, mu
       const _dl = deltaLake({ namedCollection: "dl", columns: { id: t.UInt64 } });
       const _svr = safeValidateRequest;
       const _wf = db.default.stock.groupBy("symbol").agg((r) => ({ f: windowFunnel("1d", r.date, r.price.gt(10), r.price.gt(20)) }));
-      void [_ser, _json, _csv, _ndjson, _serFn, _mdFn, _roles, _vals, _adv, _cc, _f, _u, _sq, _pg, _my, _ic, _dl, _svr, _wf];
+      const _win = window({ by: "symbol", orderBy: "date" });
+      const _winFrame = db.default.stock.assign((r) => ({ rn: _win.rowNumber(), prev: r.price.lag(1, _win) }));
+      const _mv = synthesizeMv(db.default.stock.groupBy("symbol").agg((r) => ({ total: r.price.sum() })));
+      const _mdl = createModel(conn, {
+        default: {
+          uk_price_paid: {
+            measures: { sales: count() },
+            dimensions: (r) => ({ saleYear: r.date.dt.year() }),
+          },
+        },
+      });
+      const _sum = _mdl.db.default.uk_price_paid.summarize({ by: ["saleYear", "type"], measures: ["sales"] });
+      void [_ser, _json, _csv, _ndjson, _serFn, _mdFn, _roles, _vals, _adv, _cc, _f, _u, _sq, _pg, _my, _ic, _dl, _svr, _wf, _winFrame, _mv, _sum];
     `;
 
     const files = new Map<string, string>();
@@ -786,7 +800,7 @@ test("§12.2, L1, L10 [fixture]: Playground seal() supports v1.1 approximate, mu
     const parsed = ts.convertCompilerOptionsFromJson(
       {
         target: "ES2022",
-        lib: ["ES2022", "DOM"],
+        lib: ["ES2022"],
         module: "ESNext",
         moduleResolution: "Node",
         strict: true,
@@ -825,5 +839,217 @@ test("§12.2, L1, L10 [fixture]: Playground seal() supports v1.1 approximate, mu
       "Monaco virtual workspace should compile newly synced globals, Table serialization, and LocalFrame parity methods with 0 errors",
     );
   }
+});
+
+test("§4.1, §4.3, §5.7, §12.5, L1, L10 [fixture]: Playground scalar({ strict: true }), window()/synthesizeMv() globals, lazy LocalFrame preview, and Monaco createModel/hover sync (#670: H-38, H-39, M-33, M-34)", async () => {
+  const { snap, cat } = makeTestCatalog();
+
+  // ---- H-38: scalar({ strict: true }) offline LIMIT 2 + live single-options forwarding ----
+  const offScalarDefault = evaluateOffline(`db.default.quotes.select("price").scalar()`, (s) => s, cat);
+  assert.equal(offScalarDefault.ok, true, offScalarDefault.error?.message);
+  assert.match(offScalarDefault.rawSql ?? "", /LIMIT 1\b/);
+
+  const offScalarStrict = evaluateOffline(`db.default.quotes.select("price").scalar({ strict: true })`, (s) => s, cat);
+  assert.equal(offScalarStrict.ok, true, offScalarStrict.error?.message);
+  assert.match(offScalarStrict.rawSql ?? "", /LIMIT 2\b/);
+
+  const offScalarColStrict = evaluateOffline(`db.default.quotes.scalar("price", { strict: true })`, (s) => s, cat);
+  assert.equal(offScalarColStrict.ok, true, offScalarColStrict.error?.message);
+  assert.match(offScalarColStrict.rawSql ?? "", /LIMIT 2\b/);
+
+  const offScalarStrictFalse = evaluateOffline(`db.default.quotes.select("price").scalar({ strict: false })`, (s) => s, cat);
+  assert.equal(offScalarStrictFalse.ok, true, offScalarStrictFalse.error?.message);
+  assert.match(offScalarStrictFalse.rawSql ?? "", /LIMIT 1\b/);
+
+  const encodePriceRowBinary = (vals: readonly number[]): Uint8Array => {
+    const nameBytes = Buffer.from("price", "utf8");
+    const typeBytes = Buffer.from("Float64", "utf8");
+    const header = Uint8Array.from([1, nameBytes.length, ...nameBytes, typeBytes.length, ...typeBytes]);
+    const data = new Uint8Array(vals.length * 8);
+    const view = new DataView(data.buffer);
+    vals.forEach((v, i) => view.setFloat64(i * 8, v, true));
+    const out = new Uint8Array(header.length + data.length);
+    out.set(header, 0);
+    out.set(data, header.length);
+    return out;
+  };
+
+  let mockRows: readonly number[] = [42.5];
+  const capturedSqls: string[] = [];
+  const rbCaps = defaultCapabilities({ codec: "row_binary" });
+  const mockLiveConn = buildConnection(
+    snap,
+    rbCaps,
+    {
+      kind: "mock",
+      probe: async () => ({ capabilities: rbCaps }),
+      execute: async (req) => {
+        if ("sql" in req.query) capturedSqls.push(req.query.sql);
+        const payload = encodePriceRowBinary(mockRows);
+        return {
+          codec: "row_binary" as const,
+          batches: (async function* () {
+            yield payload;
+          })(),
+        };
+      },
+    },
+    { endpoint: "mock://localhost" },
+  );
+
+  // Live scalar({ strict: true }) with 1 row must succeed (never crash with E-TYPE double options)
+  const liveStrict1 = await executeLiveCode(
+    `db.default.quotes.select("price").scalar({ strict: true })`,
+    (s) => s,
+    mockLiveConn,
+    { budget: { maxResultRows: 100 } },
+  );
+  assert.equal(liveStrict1.ok, true, liveStrict1.error?.message);
+  assert.equal(liveStrict1.kind, "scalar");
+  assert.equal(liveStrict1.scalar, 42.5);
+  assert.match(capturedSqls.at(-1) ?? "", /LIMIT 2\b/);
+
+  // Live scalar("price", { strict: true }) with 1 row must also succeed
+  const liveColStrict1 = await executeLiveCode(
+    `db.default.quotes.scalar("price", { strict: true })`,
+    (s) => s,
+    mockLiveConn,
+    { budget: { maxResultRows: 100 } },
+  );
+  assert.equal(liveColStrict1.ok, true, liveColStrict1.error?.message);
+  assert.equal(liveColStrict1.kind, "scalar");
+  assert.equal(liveColStrict1.scalar, 42.5);
+
+  // Live scalar({ strict: true }) with >1 row must enforce strict E-LAW
+  mockRows = [42.5, 99.0];
+  const liveStrict2 = await executeLiveCode(
+    `db.default.quotes.select("price").scalar({ strict: true })`,
+    (s) => s,
+    mockLiveConn,
+  );
+  assert.equal(liveStrict2.ok, false);
+  assert.equal(liveStrict2.error?.code, "E-LAW");
+
+  // ---- H-39: window() (WindowSpec) & synthesizeMv() exposed, browser window still shadowed ----
+  const winOff = evaluateOffline(
+    `
+      if (typeof window !== "function" || "document" in window || "location" in window) {
+        throw new Error("window should be chdf WindowSpec builder, not browser Window");
+      }
+      const w = window({ by: "sym", orderBy: "ts" });
+      db.default.quotes
+        .withRoles({ uniqueOrder: true })
+        .assign((r) => ({ rn: w.rowNumber(), prev: r.price.lag(1, w) }))
+    `,
+    (s) => s,
+    cat,
+  );
+  assert.equal(winOff.ok, true, winOff.error?.message);
+  assert.match(winOff.rawSql ?? "", /row_number\(\)\s+OVER\s*\(PARTITION BY (?:\w+\.)?`sym` ORDER BY (?:\w+\.)?`ts`/i);
+  assert.match(winOff.rawSql ?? "", /lagInFrame\(/i);
+
+  const mvOff = evaluateOffline(
+    `synthesizeMv(db.default.quotes.groupBy("sym").agg((r) => ({ total: r.price.sum() })))`,
+    (s) => s,
+    cat,
+  );
+  assert.equal(mvOff.ok, true, mvOff.error?.message);
+  assert.equal(mvOff.action?.kind, "value");
+  assert.match(mvOff.consoleText ?? "", /AggregatingMergeTree/);
+  assert.match(mvOff.consoleText ?? "", /CREATE MATERIALIZED VIEW/);
+
+  const editorSrc = readFileSync(resolve(ROOT, "demo/src/editor.ts"), "utf8");
+  const envDts = extractSandboxEnvDts();
+  const repl = createDevToolsRepl(cat, {
+    getLiveConnection: async () => {
+      throw new Error("no live connection");
+    },
+    getLastTable: () => null,
+    getLastSql: () => null,
+    getLastPlan: () => null,
+    getCode: () => "",
+  });
+  for (const name of ["window", "synthesizeMv"] as const) {
+    assert.ok(editorSrc.includes(`"${name}"`), `CHDF_SANDBOX_GLOBALS must include ${name}`);
+    assert.match(envDts, new RegExp(`const\\s+${name}\\s*:\\s*typeof\\s+_${name}`), `SANDBOX_ENV_DTS must declare ${name}`);
+    assert.equal(typeof repl[name], "function", `createDevToolsRepl must expose ${name}`);
+  }
+
+  // ---- M-33: lazy LocalFrame renders cleanly in both offline and live modes ----
+  const localLazyOff = evaluateOffline(
+    `toLocal([{ sym: "AAPL", price: 180 }, { sym: "MSFT", price: 420 }]).filter((r) => r.price.gt(200))`,
+    (s) => s,
+    cat,
+  );
+  assert.equal(localLazyOff.ok, true, localLazyOff.error?.message);
+  assert.equal(localLazyOff.action?.kind, "local");
+  if (localLazyOff.action?.kind === "local") {
+    assert.equal(localLazyOff.action.table.numRows, 1);
+    assert.deepEqual(localLazyOff.action.table.toObjects(), [{ sym: "MSFT", price: 420 }]);
+  }
+  assert.match(localLazyOff.consoleText ?? "", /MSFT/);
+  assert.ok(!(localLazyOff.consoleText ?? "").includes('"rt"'), "offline LocalFrame must not dump raw internal AST JSON");
+  assert.deepEqual(
+    localLazyOff.info?.fields.map((f) => f.name),
+    ["sym", "price"],
+  );
+
+  // Lazy LocalFrame with unbound param degrades cleanly to summary (never dumps raw internal AST JSON)
+  const localUnboundOff = evaluateOffline(
+    `toLocal([{ sym: "AAPL", price: 180 }]).filter((r) => r.price.gt(param("minPrice", t.Float64)))`,
+    (s) => s,
+    cat,
+  );
+  assert.equal(localUnboundOff.ok, true, localUnboundOff.error?.message);
+  assert.match(localUnboundOff.consoleText ?? "", /LocalFrame \(/);
+  assert.match(localUnboundOff.consoleText ?? "", /E-UNBOUND/);
+  assert.ok(!(localUnboundOff.consoleText ?? "").includes('"rt"'));
+
+  const localLazyLive = await executeLiveCode(
+    `toLocal([{ sym: "AAPL", price: 180 }, { sym: "MSFT", price: 420 }]).filter((r) => r.price.gt(200))`,
+    (s) => s,
+    mockLiveConn,
+  );
+  assert.equal(localLazyLive.ok, true, localLazyLive.error?.message);
+  assert.equal(localLazyLive.kind, "table", "live lazy LocalFrame must render as kind: 'table', not 'scalar'");
+  assert.equal(localLazyLive.table?.numRows, 1);
+  assert.deepEqual(localLazyLive.rows, [{ sym: "MSFT", price: 420 }]);
+  assert.deepEqual(
+    localLazyLive.columns.map((c) => c.name),
+    ["sym", "price"],
+  );
+
+  // ---- M-34: SANDBOX_ENV_DTS uses live typeof _createModel + hover simplification matches ts-plugin ----
+  assert.match(envDts, /createModel as _createModel/);
+  assert.match(envDts, /const createModel:\s*typeof _createModel;/);
+  assert.match(envDts, /const defineModel:\s*typeof _createModel;/);
+  assert.ok(!envDts.includes("function createModel<"), "SANDBOX_ENV_DTS must not hardcode stale pre-#578 createModel overloads");
+
+  assert.equal(cleanTsHoverText('ColType<TStr<string, "OrderId">, false>'), 'String<"OrderId">');
+  assert.equal(cleanTsHoverText("ColType<TStr<string>, false>"), "String");
+  assert.equal(
+    simplifyTypeSignature("const lf: LocalFrame<{ sym: String; price: Float64 }>"),
+    "lf: LocalFrame",
+  );
+  assert.equal(
+    simplifyTypeSignature("const tbl: Table<{ sym: String }>"),
+    "tbl: Table",
+  );
+  assert.equal(
+    simplifyTypeSignature("function realizedVol<F extends FrameLike<S>, S extends Schema>(frame: F): SameFrame<F, { rv: Float64 }>"),
+    "realizedVol(frame: F): Frame",
+  );
+  assert.equal(
+    simplifyTypeSignature("const big: Frame<{ a: Int32; b: String; ... 14 more ..."),
+    "big: Frame",
+  );
+  assert.equal(
+    simplifyTypeSignature("const s: SchemaOfSpec<{ id: UInt64 }>"),
+    "s: Schema",
+  );
+  assert.equal(
+    simplifyTypeSignature("(property) town: RowExpr<String>"),
+    "town: String",
+  );
 });
 

@@ -11,6 +11,7 @@ export const runtime = "edge";
 
 export interface GatewayConfig {
   readonly endpoints: readonly EndpointSpec[] | string;
+  /** Detached signature from `endpoints.sig` (`seal().endpointsSignature`), NOT `manifest.sig`. */
   readonly signature?: ManifestSignature | string;
   readonly verifyKey?: string;
   readonly clickhouseUrl: string;

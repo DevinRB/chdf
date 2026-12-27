@@ -273,6 +273,7 @@ const OPS_MIXIN_NAMES = new Set([
   "StringKernels",
   "CommonKernels",
   "StringAccessors",
+  "BytesAccessors",
   "EnumAccessors",
   "TimeAccessors",
   "DateAccessors",
@@ -422,10 +423,20 @@ function cleanDTypeFragment(raw: string): string {
     return `Int${w}`;
   });
 
-  s = replaceGeneric(s, "TStr", ([hint]) => {
+  s = replaceGeneric(s, "TStr", ([hint, brand]) => {
     const h = (hint ?? "").trim();
-    if (!h || h === "string") return "String";
-    return `String (${summarizeUnion(h)})`;
+    const b = (brand ?? "").trim();
+    const hasBrand =
+      b.length > 0 &&
+      b !== "string" &&
+      b !== "any" &&
+      b !== "never" &&
+      b !== "unknown" &&
+      b !== '""' &&
+      b !== "''";
+    const base = hasBrand ? `String<${b}>` : "String";
+    if (!h || h === "string") return base;
+    return `${base} (${summarizeUnion(h)})`;
   });
 
   s = replaceGeneric(s, "TEnum", ([labels]) => {
@@ -503,6 +514,104 @@ export function cleanTsHoverText(raw: string): string {
 
   out = cleanDTypeFragment(out);
   return out;
+}
+
+function replaceBalancedGeneric(
+  text: string,
+  name: string,
+  formatInner: (inner: string) => string,
+): string {
+  const re = new RegExp(`\\b${name}<`, "g");
+  let out = "";
+  let pos = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const start = m.index;
+    const openIdx = start + name.length;
+    const closeIdx = findMatchingAngle(text, openIdx);
+    if (closeIdx < 0) {
+      // TypeScript truncates huge container types with `... N more ...` without a closing `>`.
+      out += text.slice(pos, start) + formatInner(text.slice(openIdx + 1));
+      return out;
+    }
+    out += text.slice(pos, start) + formatInner(text.slice(openIdx + 1, closeIdx));
+    pos = closeIdx + 1;
+    re.lastIndex = pos;
+  }
+  return out + text.slice(pos);
+}
+
+function stripMethodTypeParams(text: string): string {
+  const re = /(\b[A-Za-z_]\w*)\s*</g;
+  let out = "";
+  let pos = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const openIdx = m.index + m[0].length - 1;
+    const closeIdx = findMatchingAngle(text, openIdx);
+    if (closeIdx < 0) break;
+    // Strip generic parameter list only when immediately followed by `(` (function/method call signature)
+    if (text[closeIdx + 1] === "(" && closeIdx - openIdx >= 6) {
+      out += text.slice(pos, m.index + m[1]!.length);
+      pos = closeIdx + 1;
+      re.lastIndex = pos;
+    }
+  }
+  return out + text.slice(pos);
+}
+
+/**
+ * Simplify a cleaned TypeScript QuickInfo display string into a concise, human-legible
+ * signature matching `src/ts-plugin.ts`: unwraps `RowExpr`/`AggExpr`/`Expr`/`NoInfer`,
+ * collapses structural container generics (including TS-truncated ones), strips noisy method
+ * type parameters, and trims cleanly on token boundaries.
+ */
+export function simplifyTypeSignature(cleanedDisplay: string, maxLength = 400): string {
+  let s = cleanedDisplay.replace(/\s+/g, " ").trim();
+  if (!s) return "";
+  // Strip verbose TS declaration prefixes
+  s = s
+    .replace(/^\((?:property|parameter|local var|var|const|let)\)\s+/, "")
+    .replace(/^\(method\)\s+/, "")
+    .replace(/^(?:const|var|let|function)\s+/, "");
+  // Unwrap RowExpr<T> / AggExpr<T> / Expr<T> / NoInfer<T> wrappers into plain ClickHouse types
+  s = replaceBalancedGeneric(s, "RowExpr", (inner) => inner.trim());
+  s = replaceBalancedGeneric(s, "AggExpr", (inner) => inner.trim());
+  s = replaceBalancedGeneric(s, "Expr", (inner) => inner.trim());
+  s = replaceBalancedGeneric(s, "NoInfer", (inner) => inner.trim());
+  // Collapse huge structural container types into concise names (synced with src/ts-plugin.ts)
+  s = replaceBalancedGeneric(s, "LocalFrame", () => "LocalFrame");
+  s = replaceBalancedGeneric(s, "FrameLike", () => "FrameLike");
+  s = replaceBalancedGeneric(s, "SameFrame", () => "Frame");
+  s = replaceBalancedGeneric(s, "FrameFn", () => "FrameFn");
+  s = replaceBalancedGeneric(s, "Frame", () => "Frame");
+  s = replaceBalancedGeneric(s, "CatalogTable", () => "Table");
+  s = replaceBalancedGeneric(s, "UnopenedTable", () => "UnopenedTable");
+  s = replaceBalancedGeneric(s, "Table", () => "Table");
+  s = replaceBalancedGeneric(s, "SemanticTable", () => "SemanticTable");
+  s = replaceBalancedGeneric(s, "SemanticModel", () => "SemanticModel");
+  s = replaceBalancedGeneric(s, "ModelOverlay", () => "ModelOverlay");
+  s = replaceBalancedGeneric(s, "SchemaOfSpec", () => "Schema");
+  s = replaceBalancedGeneric(s, "InferredInlineSchema", () => "Schema");
+  s = replaceBalancedGeneric(s, "SummarizedSchema", () => "Schema");
+  s = replaceBalancedGeneric(s, "RollupSchema", () => "Schema");
+  s = replaceBalancedGeneric(s, "InferOverlaySemantics", () => "Semantics");
+  s = replaceBalancedGeneric(s, "ResolveModelSemantics", () => "Semantics");
+  s = replaceBalancedGeneric(s, "MergeSemantics", () => "Semantics");
+  s = replaceBalancedGeneric(s, "CatalogOfFrames", () => "Catalog");
+  s = replaceBalancedGeneric(s, "Catalog", () => "Catalog");
+  s = replaceBalancedGeneric(s, "Connection", () => "Connection");
+  s = replaceBalancedGeneric(s, "ModelRowOf", () => "Row");
+  s = replaceBalancedGeneric(s, "RowOf", () => "Row");
+  // Strip intimidating TypeScript generic parameter lists on verbs like `select<const K extends ...>(`
+  s = stripMethodTypeParams(s);
+  if (s.length > maxLength) {
+    const cut = s.slice(0, Math.max(1, maxLength - 3));
+    const boundary = Math.max(cut.lastIndexOf(", "), cut.lastIndexOf(" | "), cut.lastIndexOf(" "));
+    const minBoundary = Math.floor(maxLength * 0.75);
+    s = `${(boundary >= minBoundary ? cut.slice(0, boundary) : cut).trimEnd()}…`;
+  }
+  return s;
 }
 
 // ---- Cell display formatting (exact raw tooltip, calm aligned text) ---------

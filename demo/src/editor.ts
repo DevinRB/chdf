@@ -8,7 +8,7 @@
 import * as monaco from "monaco-editor";
 import "../../src/guide-packs.ts";
 import { lookupDoc, type FunctionDoc } from "../../src/guide.ts";
-import { cleanTsHoverText } from "./format.ts";
+import { cleanTsHoverText, simplifyTypeSignature } from "./format.ts";
 import { EXTRA_LIBS } from "./generated-libs.ts";
 
 // ---- Monaco worker environment ----------------------------------------------
@@ -48,14 +48,7 @@ function ensureMonacoEnvironment(): void {
 // ---- Ambient sandbox globals (matches demo/src/sandbox.ts 1:1) --------------
 
 export const SANDBOX_ENV_DTS = `import type {
-  AnyFrame,
-  Catalog,
-  CatalogOfFrames,
-  CatalogTypes,
   Connection,
-  ModelOverlay,
-  SemanticCatalogTypes,
-  SemanticModel,
   TypeSpecs,
   ParamBuilder,
   FnNamespace,
@@ -76,6 +69,7 @@ export const SANDBOX_ENV_DTS = `import type {
   law as _law,
   expr as _expr,
   where as _where,
+  window as _window,
   rowNumber as _rowNumber,
   rank as _rank,
   denseRank as _denseRank,
@@ -101,6 +95,7 @@ export const SANDBOX_ENV_DTS = `import type {
   ts as _ts,
   exact as _exact,
   toLocal as _toLocal,
+  createModel as _createModel,
   summarize as _summarize,
   rollup as _rollup,
   validateRequest as _validateRequest,
@@ -110,7 +105,7 @@ export const SANDBOX_ENV_DTS = `import type {
   toSource as _toSource,
   parseSource as _parseSource,
 } from "chdf";
-import type { seal as _seal } from "chdf/seal";
+import type { seal as _seal, synthesizeMv as _synthesizeMv } from "chdf/seal";
 import type { createSealedHandler as _createSealedHandler } from "chdf/sealed";
 import type {
   functionDocs as _functionDocs,
@@ -200,6 +195,8 @@ declare global {
   const law: typeof _law;
   const expr: typeof _expr;
   const where: typeof _where;
+  /** Build a frozen reusable window specification (\`window({ by, orderBy })\` or \`window({ on, window, by })\`) for \`.over()\`, \`.cum()\`, \`.roll()\`, and bound ranking helpers. */
+  const window: typeof _window;
   const rowNumber: typeof _rowNumber;
   const rank: typeof _rank;
   const denseRank: typeof _denseRank;
@@ -319,26 +316,10 @@ declare global {
   const toNdjson: typeof _toNdjson;
   /** Convert an immutable Table into JSON-serializable plain row objects without precision loss. */
   const toSerializableRows: typeof _toSerializableRows;
-  /** Define a reusable semantic model with governed measures, derived dimensions, and m:1 relations. */
-  function createModel<C extends CatalogTypes = CatalogTypes, Sem extends SemanticCatalogTypes = SemanticCatalogTypes>(
-    source: Catalog<C>,
-    overlay?: ModelOverlay<NoInfer<C>>,
-  ): SemanticModel<C, Sem>;
-  /** Define a reusable semantic model over a nested record of chdf frames. */
-  function createModel<
-    M extends Readonly<Record<string, Readonly<Record<string, AnyFrame>>>>,
-    Sem extends SemanticCatalogTypes = SemanticCatalogTypes,
-  >(source: M, overlay?: ModelOverlay<NoInfer<CatalogOfFrames<M>>>): SemanticModel<CatalogOfFrames<M>, Sem>;
-  /** Alias for \`createModel\`: define a reusable semantic model with governed measures, dimensions, and relations. */
-  function defineModel<C extends CatalogTypes = CatalogTypes, Sem extends SemanticCatalogTypes = SemanticCatalogTypes>(
-    source: Catalog<C>,
-    overlay?: ModelOverlay<NoInfer<C>>,
-  ): SemanticModel<C, Sem>;
-  /** Alias for \`createModel\`: define a reusable semantic model over a nested record of chdf frames. */
-  function defineModel<
-    M extends Readonly<Record<string, Readonly<Record<string, AnyFrame>>>>,
-    Sem extends SemanticCatalogTypes = SemanticCatalogTypes,
-  >(source: M, overlay?: ModelOverlay<NoInfer<CatalogOfFrames<M>>>): SemanticModel<CatalogOfFrames<M>, Sem>;
+  /** Define or extend a reusable semantic model with governed measures, derived dimensions, and m:1 relations (infers semantic catalog types from inline overlays). */
+  const createModel: typeof _createModel;
+  /** Alias for \`createModel\`: define or extend a reusable semantic model with governed measures, dimensions, and relations. */
+  const defineModel: typeof _createModel;
   /** Expand a declarative summary over a Frame or SemanticTable. */
   const summarize: typeof _summarize;
   /** Role-driven safe roll-up re-aggregating ratios as Σnum/Σden. */
@@ -353,6 +334,8 @@ declare global {
   const semanticOverlay: typeof _semanticOverlay;
   /** Seal named frames into a SHA-256 manifest and server artifact (\`chdf/seal\`). */
   const seal: typeof _seal;
+  /** Synthesize offline \`AggregatingMergeTree\` + \`MATERIALIZED VIEW\` DDL and \`...Merge()\` rollup read SQL from an aggregation frame (\`chdf/seal\`). */
+  const synthesizeMv: typeof _synthesizeMv;
   /** Create a zero-dependency Web-Fetch server gateway for \`chdf seal --target endpoints\` (\`chdf/sealed\`). */
   const createSealedHandler: typeof _createSealedHandler;
   const toSource: typeof _toSource;
@@ -529,95 +512,6 @@ function summarizeSemanticModelHover(cleanedDisplay: string): string | null {
   return lines.length > 1 ? lines.join("\n") : null;
 }
 
-function replaceBalancedGeneric(
-  text: string,
-  name: string,
-  formatInner: (inner: string) => string,
-): string {
-  const re = new RegExp(`\\b${name}<`, "g");
-  let out = "";
-  let pos = 0;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
-    const start = m.index;
-    const openIdx = start + name.length;
-    let depth = 0;
-    let i = openIdx;
-    for (; i < text.length; i++) {
-      const ch = text[i];
-      if (ch === "<") depth++;
-      else if (ch === ">") {
-        depth--;
-        if (depth === 0) break;
-      }
-    }
-    if (depth !== 0) break;
-    out += text.slice(pos, start) + formatInner(text.slice(openIdx + 1, i));
-    pos = i + 1;
-    re.lastIndex = pos;
-  }
-  return out + text.slice(pos);
-}
-
-function stripMethodTypeParams(text: string): string {
-  const re = /(\b[A-Za-z_]\w*)\s*</g;
-  let out = "";
-  let pos = 0;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
-    const openIdx = m.index + m[0].length - 1;
-    let depth = 0;
-    let i = openIdx;
-    for (; i < text.length; i++) {
-      const ch = text[i];
-      if (ch === "<") depth++;
-      else if (ch === ">") {
-        depth--;
-        if (depth === 0) break;
-      }
-    }
-    if (depth !== 0) break;
-    // Strip generic parameter list only when immediately followed by `(` (function/method call signature)
-    if (text[i + 1] === "(" && i - openIdx >= 6) {
-      out += text.slice(pos, m.index + m[1]!.length);
-      pos = i + 1;
-      re.lastIndex = pos;
-    }
-  }
-  return out + text.slice(pos);
-}
-
-function simplifyTypeSignature(cleanedDisplay: string): string {
-  let s = cleanedDisplay.replace(/\s+/g, " ").trim();
-  if (!s) return "";
-  // Strip verbose TS declaration prefixes
-  s = s
-    .replace(/^\((?:property|parameter|local var|var|const|let)\)\s+/, "")
-    .replace(/^\(method\)\s+/, "")
-    .replace(/^(?:const|var|let|function)\s+/, "");
-  // Unwrap RowExpr<T> / AggExpr<T> / Expr<T> / NoInfer<T> wrappers into plain ClickHouse types
-  s = replaceBalancedGeneric(s, "RowExpr", (inner) => inner.trim());
-  s = replaceBalancedGeneric(s, "AggExpr", (inner) => inner.trim());
-  s = replaceBalancedGeneric(s, "Expr", (inner) => inner.trim());
-  s = replaceBalancedGeneric(s, "NoInfer", (inner) => inner.trim());
-  // Collapse huge structural container types into concise names
-  s = replaceBalancedGeneric(s, "Frame", () => "Frame");
-  s = replaceBalancedGeneric(s, "CatalogTable", () => "Table");
-  s = replaceBalancedGeneric(s, "SemanticTable", () => "SemanticTable");
-  s = replaceBalancedGeneric(s, "SemanticModel", () => "SemanticModel");
-  s = replaceBalancedGeneric(s, "ModelOverlay", () => "ModelOverlay");
-  s = replaceBalancedGeneric(s, "CatalogOfFrames", () => "Catalog");
-  s = replaceBalancedGeneric(s, "Catalog", () => "Catalog");
-  s = replaceBalancedGeneric(s, "Connection", () => "Connection");
-  s = replaceBalancedGeneric(s, "RowOf", () => "Row");
-  // Strip intimidating TypeScript generic parameter lists on verbs like `select<const K extends ...>(`
-  s = stripMethodTypeParams(s);
-  if (s.length > 120) {
-    s = `${s.slice(0, 117)}…`;
-  }
-  return s;
-}
-
 function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | null {
   if (!symbolName) return null;
   // Never attach function docs onto catalog tables or plain table columns (`RowExpr<...>`)
@@ -629,6 +523,7 @@ function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | nul
     rawDisplay.includes("=>") ||
     rawDisplay.startsWith("(method)") ||
     rawDisplay.startsWith("function ") ||
+    /^(?:str|dt|arr|bytes|map|t|ts|exact|law|build|fn|aggFn|param|qf|macro|futures|otel|analytics|genai|ops)\./.test(symbolName) ||
     /\b(ts|exact|law|build|fn|aggFn|t|param|qf|macro|futures|otel|analytics|genai|ops)\b/.test(symbolName);
   if (!looksCallable) return null;
 
@@ -637,7 +532,7 @@ function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | nul
   if (hits.length === 1) return hits[0]!;
 
   // Disambiguate overloaded names (e.g. `count`, `last`, `distinct`, `where`, `sql`) by receiver context
-  if (/\bFrame</.test(rawDisplay) || /\(method\)\s+Frame\b/.test(rawDisplay)) {
+  if (/\b(?:Frame|LocalFrame)</.test(rawDisplay) || /\(method\)\s+(?:Frame|LocalFrame)\b/.test(rawDisplay)) {
     return hits.find((h) => h.category === "verb" || h.category === "terminal") ?? hits[0]!;
   }
   if (/\b(?:CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|StringKernels|AggOps|TimeAccessors)\b/.test(rawDisplay)) {
@@ -678,7 +573,7 @@ function registerCleanHoverProvider(): void {
           const linePrefix = model.getLineContent(startPosForWord.lineNumber).slice(0, startPosForWord.column - 1);
           const dottedPrefix = /([A-Za-z_]\w*)\.$/.exec(linePrefix)?.[1];
           const lookupKey =
-            dottedPrefix && ["str", "bytes", "dt", "arr", "ts", "exact", "law", "build", "param", "qf", "macro", "futures", "otel", "analytics", "genai", "ops"].includes(dottedPrefix)
+            dottedPrefix && ["str", "bytes", "dt", "arr", "map", "t", "ts", "exact", "law", "build", "param", "qf", "macro", "futures", "otel", "analytics", "genai", "ops"].includes(dottedPrefix)
               ? `${dottedPrefix}.${hoveredText}`
               : hoveredText;
           const fallback = pickGuideDoc(lookupKey, rawDisplay);
@@ -765,6 +660,7 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "law",
   "expr",
   "where",
+  "window",
   "rowNumber",
   "rank",
   "denseRank",
@@ -845,6 +741,7 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "fromRequest",
   "semanticOverlay",
   "seal",
+  "synthesizeMv",
   "createSealedHandler",
   "toSource",
   "parseSource",

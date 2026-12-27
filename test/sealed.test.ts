@@ -3,12 +3,14 @@
 // including live ClickHouse execution for `views`, `direct`, and XML-driven `handlers`.
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import { encodeArrowStream } from "../src/arrow.ts";
 import { ago, catalog, ChdfError, count, law, now, param, sql, subquery, t, tableRef } from "../src/index.ts";
@@ -5787,6 +5789,124 @@ test("L5, L10, L11 [fixture]: (#667 M-21, L-09) sealedTypesOf() preserves Array(
   }
   assert.equal(refusal(() => pruneHashes([sealed.manifest], [123 as never])).code, "E-TYPE");
   assert.equal(refusal(() => pruneHashes([sealed.manifest], [null as never])).code, "E-TYPE");
+});
+
+test("§12.2, §12.4, L10, L11 [fixture]: nextjs-sealed-gateway and cloudflare-worker examples emit and verify endpoints.sig instead of manifest.sig (#670: H-40)", async () => {
+  const rootDir = resolve(import.meta.dirname, "..");
+  const indexUrl = pathToFileURL(join(rootDir, "src/index.ts")).href;
+  const sealUrl = pathToFileURL(join(rootDir, "src/seal.ts")).href;
+  const sealedUrl = pathToFileURL(join(rootDir, "src/sealed.ts")).href;
+  const rewriteExampleImports = (src: string): string =>
+    src
+      .replaceAll('"@chdf/chdf/sealed"', JSON.stringify(sealedUrl))
+      .replaceAll('"@chdf/chdf/seal"', JSON.stringify(sealUrl))
+      .replaceAll('"@chdf/chdf"', JSON.stringify(indexUrl));
+
+  const wranglerToml = readFileSync(join(rootDir, "examples/cloudflare-worker/wrangler.toml"), "utf8");
+  assert.match(wranglerToml, /\bSEALED_ENDPOINTS_SIG\b/);
+  assert.doesNotMatch(wranglerToml, /\bSEALED_MANIFEST_SIG\b/);
+
+  const workDir = mkdtempSync(join(tmpdir(), "chdf-ex-sig-670-"));
+  try {
+    const sealCopy = join(workDir, "seal.ts");
+    const routeCopy = join(workDir, "route.ts");
+    const workerCopy = join(workDir, "worker.ts");
+    writeFileSync(sealCopy, rewriteExampleImports(readFileSync(join(rootDir, "examples/nextjs-sealed-gateway/seal.ts"), "utf8")), "utf8");
+    writeFileSync(routeCopy, rewriteExampleImports(readFileSync(join(rootDir, "examples/nextjs-sealed-gateway/route.ts"), "utf8")), "utf8");
+    writeFileSync(workerCopy, rewriteExampleImports(readFileSync(join(rootDir, "examples/cloudflare-worker/worker.ts"), "utf8")), "utf8");
+
+    const signKey = "example-gateway-secret-670";
+    execFileSync(process.execPath, [sealCopy], {
+      cwd: workDir,
+      env: { ...process.env, CHDF_SEAL_KEY: signKey },
+      encoding: "utf8",
+    });
+
+    assert.equal(existsSync(join(workDir, "manifest.json")), true);
+    assert.equal(existsSync(join(workDir, "endpoints.json")), true);
+    assert.equal(existsSync(join(workDir, "manifest.sig")), true);
+    assert.equal(existsSync(join(workDir, "endpoints.sig")), true);
+
+    const endpointsJson = readFileSync(join(workDir, "endpoints.json"), "utf8");
+    const manifestSigJson = readFileSync(join(workDir, "manifest.sig"), "utf8");
+    const endpointsSigJson = readFileSync(join(workDir, "endpoints.sig"), "utf8");
+    assert.notEqual(endpointsSigJson, manifestSigJson);
+
+    // 1. Next.js sealed gateway route verifies endpoints.sig and rejects manifest.sig with E-MANIFEST
+    const routeMod = (await import(pathToFileURL(routeCopy).href)) as {
+      createNextSealedRoute(config: {
+        readonly endpoints: string;
+        readonly signature?: string;
+        readonly verifyKey?: string;
+        readonly clickhouseUrl: string;
+        readonly verifySessionToken: (token: string) => Promise<{ readonly tenantId: string } | null>;
+      }): { GET(req: Request): Promise<Response>; POST(req: Request): Promise<Response> };
+    };
+    const nextRoute = routeMod.createNextSealedRoute({
+      endpoints: endpointsJson,
+      signature: endpointsSigJson,
+      verifyKey: signKey,
+      clickhouseUrl: "https://ch.internal.invalid",
+      verifySessionToken: async () => null,
+    });
+    const unauthResp = await nextRoute.GET(new Request("https://app.example/api/chdf/q/missing"));
+    assert.equal(unauthResp.status, 404);
+
+    const badNextErr = refusal(() =>
+      routeMod.createNextSealedRoute({
+        endpoints: endpointsJson,
+        signature: manifestSigJson,
+        verifyKey: signKey,
+        clickhouseUrl: "https://ch.internal.invalid",
+        verifySessionToken: async () => null,
+      }),
+    );
+    assert.equal(badNextErr.code, "E-MANIFEST");
+
+    // 2. Cloudflare Worker verifies SEALED_ENDPOINTS_SIG (endpoints.sig), rejects manifest.sig, and fails closed if key set without sig
+    const workerMod = (await import(pathToFileURL(workerCopy).href)) as {
+      default: {
+        fetch(
+          request: Request,
+          env: {
+            readonly CLICKHOUSE_URL: string;
+            readonly SEALED_ENDPOINTS_JSON: string;
+            readonly SEALED_ENDPOINTS_SIG?: string;
+            readonly CHDF_SEAL_VERIFY_KEY?: string;
+            readonly API_SHARED_SECRET?: string;
+          },
+        ): Promise<Response>;
+      };
+    };
+    const workerResp = await workerMod.default.fetch(new Request("https://worker.example/api/chdf/q/missing"), {
+      CLICKHOUSE_URL: "https://ch.internal.invalid",
+      SEALED_ENDPOINTS_JSON: endpointsJson,
+      SEALED_ENDPOINTS_SIG: endpointsSigJson,
+      CHDF_SEAL_VERIFY_KEY: signKey,
+    });
+    assert.equal(workerResp.status, 404);
+
+    const badWorkerErr = await refusalAsync(() =>
+      workerMod.default.fetch(new Request("https://worker.example/api/chdf/q/missing"), {
+        CLICKHOUSE_URL: "https://ch.internal.invalid",
+        SEALED_ENDPOINTS_JSON: endpointsJson,
+        SEALED_ENDPOINTS_SIG: manifestSigJson,
+        CHDF_SEAL_VERIFY_KEY: signKey,
+      }),
+    );
+    assert.equal(badWorkerErr.code, "E-MANIFEST");
+
+    const missingSigWorkerErr = await refusalAsync(() =>
+      workerMod.default.fetch(new Request("https://worker.example/api/chdf/q/missing"), {
+        CLICKHOUSE_URL: "https://ch.internal.invalid",
+        SEALED_ENDPOINTS_JSON: endpointsJson,
+        CHDF_SEAL_VERIFY_KEY: signKey,
+      }),
+    );
+    assert.equal(missingSigWorkerErr.code, "E-MANIFEST");
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
 });
 
 

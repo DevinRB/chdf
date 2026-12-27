@@ -21,6 +21,7 @@ import type {
   ExecOptions,
   FrameInfo,
   FrameRoles,
+  LocalFrame,
   ModelDescription,
   NodePath,
   Profile,
@@ -101,6 +102,7 @@ import {
   validateRequest,
   when,
   where,
+  window as windowBuilder,
   windowFunnel,
   wireParams,
 } from "../../src/index.ts";
@@ -157,9 +159,11 @@ import { qf } from "../../src/packs/qf.ts";
 import { defaultCapabilities } from "../../src/probe.ts";
 import type { PlanNode } from "../../src/plan.ts";
 import { unwrapDtype } from "../../src/result.ts";
-import { seal } from "../../src/seal.ts";
+import { seal, synthesizeMv } from "../../src/seal.ts";
 import { createSealedHandler } from "../../src/sealed.ts";
+import { localFrameData } from "../../src/semantics.ts";
 import { quote as quoteIdent, type Compiled } from "../../src/sql.ts";
+import { isPlainObject } from "../../src/takes.ts";
 import {
   annotateCanonicalSource,
   formatCell,
@@ -577,6 +581,19 @@ function isTableLike(v: unknown): v is Table {
   );
 }
 
+function isLocalFrameLike(v: unknown): v is LocalFrame {
+  return (
+    v !== null &&
+    typeof v === "object" &&
+    !(v instanceof Fr) &&
+    (localFrameData(v) !== undefined ||
+      (typeof (v as { collect?: unknown }).collect === "function" &&
+        typeof (v as { head?: unknown }).head === "function" &&
+        typeof (v as { info?: unknown }).info === "function" &&
+        typeof (v as { roles?: unknown }).roles === "function"))
+  );
+}
+
 function isValueListLike(v: unknown): v is ValueList {
   return (
     v !== null &&
@@ -825,8 +842,9 @@ function buildValuesPreviewFrame(frame: Fr, column: unknown, rawOptions?: Values
 
 // ---- Restricted Function Scope ----------------------------------------------
 
+// Note: browser global `window` is still shadowed by binding `"window"` to chdf's pure
+// `window()` WindowSpec builder below, so sandboxed code never sees the browser Window object.
 const SHADOWED_GLOBALS = [
-  "window",
   "document",
   "fetch",
   "XMLHttpRequest",
@@ -866,6 +884,7 @@ function buildSandboxBindings(
     ["law", law],
     ["expr", expr],
     ["where", where],
+    ["window", windowBuilder],
     ["t", t],
     ["ts", ts],
     ["exact", exact],
@@ -899,6 +918,7 @@ function buildSandboxBindings(
     ["fromRequest", fromRequest],
     ["semanticOverlay", semanticOverlay],
     ["seal", seal],
+    ["synthesizeMv", synthesizeMv],
     ["createSealedHandler", createSealedHandler],
     ["ago", ago],
     ["agoDate", agoDate],
@@ -1239,7 +1259,14 @@ export function evaluateOffline(
           return withModels(compileFrameDetails(target, catalogInfo, catalogVersion, action, startMs, boundParams));
         }
         case "scalar": {
-          return withModels(compileFrameDetails(baseFr.limit(1), catalogInfo, catalogVersion, action, startMs, boundParams));
+          const scalarOpts = (isPlainObject(args[0]) ? args[0] : isPlainObject(args[1]) ? args[1] : undefined) as
+            | { readonly strict?: unknown }
+            | undefined;
+          if (scalarOpts?.strict !== undefined && typeof scalarOpts.strict !== "boolean") {
+            fail("E-TYPE", `scalar() strict option must be a boolean, not ${typeof scalarOpts.strict}.`);
+          }
+          const limit = scalarOpts?.strict === true ? 2 : 1;
+          return withModels(compileFrameDetails(baseFr.limit(limit), catalogInfo, catalogVersion, action, startMs, boundParams));
         }
         case "estimate": {
           const { boundFrame: boundBase } = applyBoundParams(baseFr, baseFr.sql(), boundParams);
@@ -1292,6 +1319,43 @@ export function evaluateOffline(
         sealPreview: result,
         consoleText: JSON.stringify(result.manifest, null, 2),
       });
+    }
+
+    if (isLocalFrameLike(result)) {
+      const info = result.info();
+      const roles = result.roles();
+      const advisories = result.advise();
+      const causal = result.checkCausal();
+      const summary = String(result);
+      try {
+        const table = result.collect();
+        return withModels({
+          ok: true,
+          compileMs: nowMs() - startMs,
+          catalogVersion,
+          action: { kind: "local", table },
+          info,
+          roles,
+          advisories,
+          causal,
+          consoleText: formatTablePreview(table, { maxRows: Math.min(table.numRows, 25) }),
+        });
+      } catch (err) {
+        if (err instanceof ChdfError && (err.code === "E-UNBOUND" || err.code === "E-PARAM")) {
+          return withModels({
+            ok: true,
+            compileMs: nowMs() - startMs,
+            catalogVersion,
+            action: { kind: "value", value: result },
+            info,
+            roles,
+            advisories,
+            causal,
+            consoleText: `${summary}\n\n// ${err.code}: ${err.message}`,
+          });
+        }
+        throw err;
+      }
     }
 
     if (isTableLike(result)) {
@@ -1578,10 +1642,19 @@ export async function executeLiveCode(
         const uOpts = (args[0] as (DescribeOptions<Record<string, never>> & ExecOptions) | undefined) ?? {};
         return fnMethod.call(execFrame, { ...uOpts, ...mergeExecOpts(uOpts, cacheActive) });
       }
-      if (name === "head" || name === "show" || name === "scalar") {
+      if (name === "head" || name === "show") {
         const a0 = args[0];
         const uOpts = args[1] as ExecOptions | undefined;
         return fnMethod.call(execFrame, a0, mergeExecOpts(uOpts, cacheActive));
+      }
+      if (name === "scalar") {
+        if (isPlainObject(args[0])) {
+          const uOpts = args[0] as ExecOptions & { readonly strict?: boolean };
+          return fnMethod.call(execFrame, mergeExecOpts(uOpts, cacheActive));
+        }
+        const col = args[0];
+        const uOpts = args[1] as (ExecOptions & { readonly strict?: boolean }) | undefined;
+        return fnMethod.call(execFrame, col, mergeExecOpts(uOpts, cacheActive));
       }
       if (name === "one" || name === "maybeOne" || name === "count" || name === "exists") {
         const uOpts = args[0] as ExecOptions | undefined;
@@ -1617,11 +1690,13 @@ export async function executeLiveCode(
     const runner = new AsyncFunction(...names, `"use strict";\n${body}`);
     let result: unknown = await runner(...values);
 
-    // If user returned a lazy Frame, execute it via collect() with budget + optional cache
+    // If user returned a lazy Frame or LocalFrame, execute it via collect()
     if (result instanceof Fr) {
       const { execFrame, cacheActive } = prepareFrame(result);
       const execOpts = mergeExecOpts(undefined, cacheActive);
       result = await (execFrame as unknown as AnyFrame).collect(execOpts);
+    } else if (isLocalFrameLike(result)) {
+      result = result.collect();
     }
 
     const elapsedMs = nowMs() - startMs;
@@ -2007,6 +2082,7 @@ export function createDevToolsRepl(
     law,
     expr,
     where,
+    window: windowBuilder,
     rowNumber,
     rank,
     denseRank,
@@ -2089,6 +2165,7 @@ export function createDevToolsRepl(
     toSource,
     parseSource,
     seal,
+    synthesizeMv,
     createSealedHandler,
     help,
     guide,
