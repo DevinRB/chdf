@@ -11,7 +11,7 @@ import { INSPECT, formatExprSummary } from "./format.ts";
 import type { PlanNode } from "./plan.ts";
 import { frameData, localFrameData, registerLocalSubquery, registerSubqueryFrame } from "./semantics.ts";
 import { atMost, given, isPlainObject, strict, takes } from "./takes.ts";
-import { ANY, BOOL, DATE_DIFF_UNITS, DAY, FLOAT, SCALAR_LIT, TIME_DIFF_UNITS, UINT64, UNIX_TIMESTAMP_UNITS, absoluteType, arithmeticType, arrayOf, bucketRt, castOneSide, comparable, fullKeyType, isBool, isCalendarDiffUnit, isNumeric, magnitude, negatedType, nullable, numbers, powerType, quotientType, sumType, t, tupleHasNullable, tzName, zoneOf, widenedType, type RType, type TimeDiffUnit, type TypeSpecImpl, type UnixTimestampUnit } from "./types.ts";
+import { ANY, BOOL, DATE_DIFF_UNITS, DAY, FLOAT, SCALAR_LIT, TIME_DIFF_UNITS, UINT64, UNIX_TIMESTAMP_UNITS, absoluteType, arithmeticType, arrayOf, bucketRt, castOneSide, comparable, fullKeyType, isBool, isCalendarDiffUnit, isNumeric, magnitude, negatedType, nullable, numbers, powerType, quotientType, sumType, t, tupleHasNullable, tzName, unionColType, zoneOf, widenedType, type RType, type TimeDiffUnit, type TypeSpecImpl, type UnixTimestampUnit } from "./types.ts";
 import { ZERO_FIXED_DURATION, canonical, duration, fixedDuration, nonNegativeFixedDuration, type Canonical } from "./value.ts";
 
 export type Grain = "row" | "agg";
@@ -919,20 +919,42 @@ export class Ex {
       return this.#derive(node, nullable(BOOL, this.rt.nullable || tupNull));
     }
     if (!Array.isArray(values)) fail("E-TYPE", "isIn() expects an array of values, a param() placeholder, or a single-column Frame.");
+    let itemTupNull = false;
     const list = (values as unknown[]).map((value) => {
       if (value instanceof Placeholder) {
         fail("E-PARAM", `isIn() cannot accept parameter placeholder ${value.toString()} inside an array literal.`, {
           suggestion: 'Pass a single array parameter directly: .isIn(param("xs")).',
         });
       }
-      if (value instanceof Ex && value.node.kind === "param") {
-        fail("E-PARAM", `isIn() cannot accept parameter ${JSON.stringify(value.node.name)} inside an array literal.`, {
-          suggestion: 'Pass a single array parameter directly: .isIn(param("xs")).',
+      if (value instanceof Ex) {
+        if (value.node.kind === "param") {
+          fail("E-PARAM", `isIn() cannot accept parameter ${JSON.stringify(value.node.name)} inside an array literal.`, {
+            suggestion: 'Pass a single array parameter directly: .isIn(param("xs")).',
+          });
+        }
+        if (value.node.kind === "lit" || value.node.kind === "relativeTime") {
+          if (value.node.kind === "lit" && value.node.value === null) {
+            fail("E-TYPE", "isIn() cannot accept a NULL literal inside an array.", {
+              suggestion: "Test NULL with isNull() or eqNullSafe(null).",
+            });
+          }
+          if (!comparable(this.rt, value.rt)) {
+            const fix = castOneSide(this.rt, value.rt);
+            fail("E-TYPE", `${name(this.rt)} is not comparable with ${name(value.rt)}${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
+          }
+          if (value.node.kind === "relativeTime") return value.node;
+          // A literal of another type beside a closed domain is still a value the domain must hold (S25).
+          if (this.rt.kind === "enum" && value.node.type !== this.rt.text) canonical(value.node.value, this.rt);
+          if (tupleHasNullable(value.rt)) itemTupNull = true;
+          return compared(value.node, value.rt);
+        }
+        fail("E-TYPE", "isIn() array elements must be literal values or lit() expressions, not column or computed expressions.", {
+          suggestion: "Use lit(value, type) for typed literals, or combine expressions with any(...).",
         });
       }
       return compared(lit(value, this.rt), this.rt);
     });
-    return this.#derive(freeze({ kind: "in", arg: this.node, values: freeze(list) }), nullable(BOOL, this.rt.nullable || (list.length > 0 && tupNull)));
+    return this.#derive(freeze({ kind: "in", arg: this.node, values: freeze(list) }), nullable(BOOL, this.rt.nullable || (list.length > 0 && (tupNull || itemTupNull))));
   }
 
   /** Negated membership test (`NOT IN`), matching `isIn(values).not()` (S27, decision 0184). */
@@ -2911,7 +2933,7 @@ export function literal(value: unknown, type: unknown): Ex {
  * A relative time: "now" minus a length, sent as text in a slot typed `DateTime64(9, 'UTC')` (§11.3, decision 0068). Nanoseconds,
  * so that no length and no now given is rounded, and the server compares it with a time of any precision exactly.
  */
-export const INSTANT: RType = t.DateTime64(9, "UTC").rt;
+export const INSTANT: RType = /* @__PURE__ */ t.DateTime64(9, "UTC").rt;
 
 /** "Now" minus `back`: a node of the plan, bound when the query runs, so nothing here reads a clock (spec §11.3, L10). */
 export function ago(back: unknown): Ex {
@@ -2934,10 +2956,10 @@ export function agoDate(back: unknown, options?: unknown): Ex {
 }
 
 /** Now: a relative time of no length, the upper bound `last` writes (decisions/0037). `ago()` refuses a length of zero, as every length a user writes. */
-export const NOW = new Ex(freeze({ kind: "relativeTime", back: freeze({ kind: "fixed", ns: "0" }) }), "row", INSTANT, false);
+export const NOW = /* @__PURE__ */ new Ex(/* @__PURE__ */ freeze({ kind: "relativeTime", back: /* @__PURE__ */ freeze({ kind: "fixed", ns: "0" }) }), "row", INSTANT, false);
 
 /** The relative current instant ("now", zero offset). Stays relative in permalinks and sealed queries (§11.3, decision 0107). */
-export const now = takes("now", 0, (): Ex => NOW);
+export const now = /* @__PURE__ */ takes("now", 0, (): Ex => NOW);
 
 function combinePreds(kind: "all" | "any", preds: readonly unknown[]): Ex {
   const active: unknown[] = [];
@@ -3140,7 +3162,19 @@ function whenArrayLiteralType(
   return { kind: "typed", rt: arrayOf(nullable(elemRt, elemNull)) };
 }
 
-/** Reconcile two outcome RTypes in `when()`: identical types, `ANY` reconciliation, or lossless numeric widening matching `fillNull()`/`coalesce()` (decision 0203). Returns a suggestion string or `null` on mismatch. */
+/** Format a fullKeyType/unionColType refusal message for `when()`. */
+const whenMergeErr = (msg: string): string =>
+  msg.startsWith("Join on keys of one type:")
+    ? "Cast one side to match the other branch's type in when()."
+    : msg
+        .replace(/^A full outer join merges its key into one column, and no type/, "No type")
+        .replaceAll("before the full join", "in when()")
+        .replaceAll("before the join", "in when()")
+        .replaceAll("before the unionByName()", "in when()")
+        .replaceAll("before unionByName()", "in when()")
+        .replaceAll("unionByName()", "when()");
+
+/** Reconcile two outcome RTypes in `when()`: identical types, `ANY` reconciliation, or lossless numeric/Tuple widening (decisions 0203, 0224). Returns a suggestion string or `null` on mismatch. */
 function mergeWhenTypes(a: RType, b: RType): RType | string | null {
   if (a.kind === "any" || a.text === "") return b.kind === "any" || b.text === "" ? ANY : nullable(b, false);
   if (b.kind === "any" || b.text === "") return nullable(a, false);
@@ -3149,14 +3183,11 @@ function mergeWhenTypes(a: RType, b: RType): RType | string | null {
   if (ba.text === bb.text) return ba;
   if (isNumeric(ba) && isNumeric(bb)) {
     const merged = fullKeyType(ba, bb);
-    if (typeof merged === "string") {
-      if (merged.startsWith("Join on keys of one type:")) return "Cast one side to match the other branch's type in when().";
-      return merged
-        .replace(/^A full outer join merges its key into one column, and no type/, "No type")
-        .replaceAll("before the full join", "in when()")
-        .replaceAll("before the join", "in when()");
-    }
-    return nullable(merged, false);
+    return typeof merged === "string" ? whenMergeErr(merged) : nullable(merged, false);
+  }
+  if (ba.kind === "tuple" && bb.kind === "tuple" && ba.elements && bb.elements) {
+    const merged = unionColType(ba, bb);
+    return typeof merged === "string" ? whenMergeErr(merged) : nullable(merged, false);
   }
   return null;
 }
@@ -3895,48 +3926,74 @@ function buildRollFrame(
   });
 }
 
-export class WindowSpecImpl {
-  declare readonly by?: unknown;
-  declare readonly orderBy?: unknown;
-  declare readonly rows?: number;
-  declare readonly window?: unknown;
-  declare readonly preceding?: unknown;
-  declare readonly following?: unknown;
-  declare readonly on?: unknown;
-  declare readonly closed?: "right" | "both";
-  declare readonly minPeriods?: number;
-  declare readonly support?: Support;
+const WINDOW_SPECS = /* @__PURE__ */ new WeakSet<object>();
 
-  constructor(fields: Readonly<Record<string, unknown>>) {
-    for (const [key, value] of Object.entries(fields)) {
-      Object.defineProperty(this, key, { value, enumerable: true, writable: false, configurable: false });
+export interface WindowSpecImpl {
+  readonly by?: unknown;
+  readonly orderBy?: unknown;
+  readonly rows?: number;
+  readonly window?: unknown;
+  readonly preceding?: unknown;
+  readonly following?: unknown;
+  readonly on?: unknown;
+  readonly closed?: "right" | "both";
+  readonly minPeriods?: number;
+  readonly support?: Support;
+  rowNumber(): Ex;
+  rank(): Ex;
+  denseRank(): Ex;
+  ntile(n: unknown): Ex;
+  percentRank(): Ex;
+  cumeDist(): Ex;
+  nthValue(expr: unknown, n: unknown): Ex;
+  [INSPECT](): string;
+}
+
+export const WindowSpecImpl: { new (fields: Readonly<Record<string, unknown>>): WindowSpecImpl; readonly prototype: WindowSpecImpl } = /* @__PURE__ */ (() => {
+  class WindowSpecCtor {
+    declare readonly by?: unknown;
+    declare readonly orderBy?: unknown;
+    declare readonly rows?: number;
+    declare readonly window?: unknown;
+    declare readonly preceding?: unknown;
+    declare readonly following?: unknown;
+    declare readonly on?: unknown;
+    declare readonly closed?: "right" | "both";
+    declare readonly minPeriods?: number;
+    declare readonly support?: Support;
+
+    constructor(fields: Readonly<Record<string, unknown>>) {
+      for (const [key, value] of Object.entries(fields)) {
+        Object.defineProperty(this, key, { value, enumerable: true, writable: false, configurable: false });
+      }
+      WINDOW_SPECS.add(this);
+      Object.freeze(this);
     }
-    Object.freeze(this);
+
+    rowNumber(): Ex { return ranking("rowNumber").over(this); }
+    rank(): Ex { return ranking("rank").over(this); }
+    denseRank(): Ex { return ranking("denseRank").over(this); }
+    ntile(n: unknown): Ex { return ranking("ntile", undefined, n).over(this); }
+    percentRank(): Ex { return ranking("percentRank").over(this); }
+    cumeDist(): Ex { return ranking("cumeDist").over(this); }
+    nthValue(expr: unknown, n: unknown): Ex { return nthValue(expr, n).over(this); }
+
+    [INSPECT](): string {
+      const parts = Object.keys(this).map((k) => `${k}: ${JSON.stringify((this as unknown as Record<string, unknown>)[k])}`);
+      return `WindowSpec(${parts.join(", ")})`;
+    }
   }
-
-  rowNumber(): Ex { return ranking("rowNumber").over(this); }
-  rank(): Ex { return ranking("rank").over(this); }
-  denseRank(): Ex { return ranking("denseRank").over(this); }
-  ntile(n: unknown): Ex { return ranking("ntile", undefined, n).over(this); }
-  percentRank(): Ex { return ranking("percentRank").over(this); }
-  cumeDist(): Ex { return ranking("cumeDist").over(this); }
-  nthValue(expr: unknown, n: unknown): Ex { return nthValue(expr, n).over(this); }
-
-  [INSPECT](): string {
-    const parts = Object.keys(this).map((k) => `${k}: ${JSON.stringify((this as unknown as Record<string, unknown>)[k])}`);
-    return `WindowSpec(${parts.join(", ")})`;
+  for (const prop of ["by", "orderBy", "rows", "window", "preceding", "following", "on", "closed", "minPeriods", "support"] as const) {
+    Object.defineProperty(WindowSpecCtor.prototype, prop, { value: undefined, enumerable: false, writable: false, configurable: false });
   }
-}
-
-for (const prop of ["by", "orderBy", "rows", "window", "preceding", "following", "on", "closed", "minPeriods", "support"] as const) {
-  Object.defineProperty(WindowSpecImpl.prototype, prop, { value: undefined, enumerable: false, writable: false, configurable: false });
-}
-strict(WindowSpecImpl.prototype, { rowNumber: 0, rank: 0, denseRank: 0, ntile: 1, percentRank: 0, cumeDist: 0, nthValue: 2 });
-Object.freeze(WindowSpecImpl.prototype);
+  strict(WindowSpecCtor.prototype, { rowNumber: 0, rank: 0, denseRank: 0, ntile: 1, percentRank: 0, cumeDist: 0, nthValue: 2 });
+  Object.freeze(WindowSpecCtor.prototype);
+  return WindowSpecCtor;
+})();
 
 /** True only for genuine `WindowSpecImpl` instances built by `window(...)` (decision 0189). */
 export function isWindowSpec(value: unknown): value is WindowSpecImpl {
-  return value !== null && typeof value === "object" && Object.getPrototypeOf(value) === WindowSpecImpl.prototype;
+  return value !== null && typeof value === "object" && WINDOW_SPECS.has(value);
 }
 
 export function isRollingSpec(spec: WindowSpecImpl): boolean {
@@ -3988,9 +4045,14 @@ function extractPartitionOptions(
       suggestion: "Pass { by, orderBy, default } in a single options object, or pass a window() spec as the 2nd argument.",
     });
   }
-  const allowed = allowDefault ? ["by", "orderBy", "default", "window"] : what === "cum" ? ["by", "orderBy", "support"] : ["by", "orderBy"];
+  const allowWindow = allowDefault || what === "diff" || what === "pctChange";
+  const allowed = allowDefault
+    ? ["by", "orderBy", "default", "window"]
+    : what === "cum"
+      ? ["by", "orderBy", "support"]
+      : ["by", "orderBy", "window"];
   const opt = options === undefined ? {} : given(options, what, ...allowed);
-  if (allowDefault && opt["window"] !== undefined) {
+  if (allowWindow && opt["window"] !== undefined) {
     if (!isWindowSpec(opt["window"])) {
       fail("E-TYPE", `${what}({ window }) requires a partition WindowSpec created by window(...).`);
     }
@@ -4006,8 +4068,8 @@ function extractPartitionOptions(
       orderBy: w.orderBy,
       hasBy: Object.prototype.hasOwnProperty.call(w, "by") && w.by !== undefined,
       support: w.support,
-      hasDefault: opt["default"] !== undefined,
-      defaultVal: opt["default"],
+      hasDefault: allowDefault && opt["default"] !== undefined,
+      defaultVal: allowDefault ? opt["default"] : undefined,
     };
   }
   return {
@@ -4451,7 +4513,7 @@ export function stringTest(name: "str.startsWith" | "str.contains" | "str.iconta
 }
 
 /** A placeholder bound later with `frame.bind` (S25, S26). */
-export const param = Object.assign(takes("param", 2, makeParam(true)), { optional: takes("param.optional", 2, makeParam(false)) });
+export const param = /* @__PURE__ */ Object.assign(/* @__PURE__ */ takes("param", 2, makeParam(true)), { optional: /* @__PURE__ */ takes("param.optional", 2, makeParam(false)) });
 
 // What each method takes, as the contracts give it (`Shape`): `1` is one argument, `"2 by orderBy"` two, the last a
 // record of options with those keys. A member whose contract has a rest parameter is not here. The built-ins take

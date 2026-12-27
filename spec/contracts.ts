@@ -1816,6 +1816,7 @@ export type Peer<T extends ValidType> =
   T extends TDecimal ? TInt | TDecimal | TAny :
   T extends TStr<string, infer B> ? BrandPeer<B, TEnum> :
   T extends TEnum ? TStr | TStr<string, "*"> | TEnum | TAny :
+  T extends { readonly t: "tuple" } ? TTuple | TAny :
   T | TAny;
 
 /** What `lt`, `le`, `gt` and `ge` take beside `T`: its peers, less an Enum, which has no order to compare by (S2). */
@@ -2117,9 +2118,10 @@ export interface WindowPartitionOptions {
 }
 
 /**
- * Frozen reusable window specification built by `window(...)` (decision 0189).
- * Pass directly to `.over(w)`, `.cum(w)`, `.roll(w)`, `.shift(n, w)`, `.lag(n, w)`, `.lead(n, w)`,
- * `.diff(n, w)`, `.pctChange(n, w)`, spread `{ ...w, default }`, or call bound ranking helpers directly on `w`.
+ * Frozen reusable window specification built by `window(...)` (decisions 0189, 0219, 0224).
+ * Pass directly to `.over(w)`, `.cum(w)`, `.roll(w)`, `.shift(n, w, { default })`, `.lag(n, w, { default })`,
+ * `.lead(n, w, { default })`, `.diff(n, w)`, `.pctChange(n, w)`, wrap as `{ window: w }` / `{ window: w, default }`,
+ * or call bound ranking helpers directly on `w`.
  */
 export interface WindowSpec<K extends WindowKind = WindowKind> {
   readonly [windowSpecTag]: K;
@@ -2178,12 +2180,16 @@ export interface ShiftOptions<T extends ValidType = ValidType, D = ShiftDefault<
   readonly default?: D;
 }
 
-/** Options combining a reusable partition `WindowSpec` with an optional out-of-bounds `default` (decision 0219). */
-export interface ShiftWindowOptions<T extends ValidType = ValidType, D = ShiftDefault<T> | undefined> {
+/** Options passing a reusable partition `WindowSpec` without combining with `by`/`orderBy` (decision 0224). */
+export interface PartitionWindowOptions {
   /** Reusable partition/order `WindowSpec` created by `window({ by?, orderBy? })`. Cannot be combined with `by`/`orderBy`. */
   readonly window: WindowSpec<"partition">;
   readonly by?: never;
   readonly orderBy?: never;
+}
+
+/** Options combining a reusable partition `WindowSpec` with an optional out-of-bounds `default` (decision 0219). */
+export interface ShiftWindowOptions<T extends ValidType = ValidType, D = ShiftDefault<T> | undefined> extends PartitionWindowOptions {
   /** Fallback value used only when the shifted position falls past the partition edge (preserves actual in-partition NULLs). */
   readonly default?: D;
 }
@@ -2352,11 +2358,11 @@ export interface CoreOps<K extends Kind, T extends ValidType, N extends boolean>
   /** Inequality comparison (`!=`). */
   ne(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
   ne<N2 extends boolean, K2 extends PeerKind<K> = "scalar">(other: PeerArg<K, K2, Peer<T>, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
-  /** Membership test (`IN`). A placeholder here stands for a list: a multi-select control. A single-column frame emits a semi-subquery over its non-NULL values (decision 0177). */
-  isIn(values: readonly Lit<T>[] | Placeholder<string>): Val<K, TBool, N>;
+  /** Membership test (`IN`). Accepts literal values, `lit(...)` expressions, a list `param()` placeholder, or a single-column frame semi-subquery (decisions 0177, 0224). */
+  isIn(values: readonly (Lit<T> | ConstTyped<Peer<T>, false>)[] | Placeholder<string>): Val<K, TBool, N>;
   isIn<S extends Schema>(frame: SingleColFrame<S>): Val<K, TBool, N>;
-  /** Negated membership test (`NOT IN`), matching `isIn(values).not()` under S27 3-valued logic (decision 0184). */
-  notIn(values: readonly Lit<T>[] | Placeholder<string>): Val<K, TBool, N>;
+  /** Negated membership test (`NOT IN`), matching `isIn(values).not()` under S27 3-valued logic (decisions 0184, 0224). */
+  notIn(values: readonly (Lit<T> | ConstTyped<Peer<T>, false>)[] | Placeholder<string>): Val<K, TBool, N>;
   notIn<S extends Schema>(frame: SingleColFrame<S>): Val<K, TBool, N>;
   /** Tests NULL only. NaN is a value (S3). */
   isNull(): Val<K, TBool, false>;
@@ -2679,10 +2685,10 @@ export interface NumericKernels<T extends NumLike> {
   /** Exponentially weighted moving average parameterized by time or row `halflife`. */
   ewm(options: { readonly halflife: FixedDurationInput | { readonly rows: number }; readonly orderBy?: OrderSpec }): Agg<FloatOf<T>, true>;
   /** Difference from the value `n` rows earlier (`x - x.shift(n)`). */
-  diff(n?: number, options?: PartitionOrder): Expr<Arith<"sub", T, T> extends ValidType ? Arith<"sub", T, T> : TAny, true>;
+  diff(n?: number, options?: PartitionOrder | PartitionWindowOptions): Expr<Arith<"sub", T, T> extends ValidType ? Arith<"sub", T, T> : TAny, true>;
   diff(n: number, spec: WindowSpec<"partition">): Expr<Arith<"sub", T, T> extends ValidType ? Arith<"sub", T, T> : TAny, true>;
   /** `(x − prev) / prev`, where `prev` is `shift(n)`, as a `Float64`. */
-  pctChange(n?: number, options?: PartitionOrder): Expr<FloatOf<T>, true>;
+  pctChange(n?: number, options?: PartitionOrder | PartitionWindowOptions): Expr<FloatOf<T>, true>;
   pctChange(n: number, spec: WindowSpec<"partition">): Expr<FloatOf<T>, true>;
 }
 
@@ -3647,6 +3653,11 @@ type WidenNumericUnion<U extends ValidType> =
   TDecimal extends U ? TDecimal :
   WidenNonAny<Exclude<U, TAny>>;
 
+type WhenPeer<T extends ValidType> =
+  T extends { readonly t: "tuple" }
+    ? TTuple | TAny
+    : FillNullPeer<T>;
+
 type WhenExtractDType<V> = V extends Typed<Kind, infer U, boolean> ? U : never;
 type WhenMerge<A extends ValidType, B extends ValidType> =
   [B] extends [never] ? A :
@@ -3655,7 +3666,11 @@ type WhenMerge<A extends ValidType, B extends ValidType> =
   [A] extends [TFloat] ? TFloat :
   [A] extends [TDecimal] ? TDecimal :
   [A] extends [TInt] ? WidenNumericUnion<A | B> :
-  A;
+  [A] extends [{ readonly t: "tuple" }]
+    ? [Exclude<B, TAny>] extends [{ readonly t: "tuple" }]
+      ? UnionDType<A, Exclude<B, TAny>>
+      : A
+    : A;
 type WhenMergeDType<A extends ValidType, B> = WhenMerge<A, WhenExtractDType<B>>;
 
 type WhenLitScalar = string | boolean | bigint | number | Date | DateValue | InstantValue | DecimalValue;
@@ -3711,7 +3726,7 @@ type WhenLitDType<V extends WhenLitValue, Extra = undefined> =
   [V] extends [DecimalValue] ? TDecimal :
   V extends readonly (infer E)[] ? WhenArrElemDType<Exclude<E, null>, ArrElemNull<V | Extra>> : never;
 
-/** `if / else if / else` over row or aggregate expressions, bare JavaScript scalar/array literals, `null` branches, or untyped parameters, supporting both `when([[cond, val], ...], otherwise?)` and 3-arg `when(cond, thenVal, elseVal?)` (decisions 0118, 0182, 0184, 0203). */
+/** `if / else if / else` over row or aggregate expressions, bare JavaScript scalar/array literals, `null` branches, or untyped parameters, supporting both `when([[cond, val], ...], otherwise?)` and 3-arg `when(cond, thenVal, elseVal?)` (decisions 0118, 0182, 0184, 0203, 0224). */
 export declare function when<
   V extends WhenLitValue,
   B2 extends WhenLitPeer<V> | RequiredPlaceholder | null = never,
@@ -3733,7 +3748,7 @@ export declare function when<
 export declare function when<
   T extends ValidType,
   NO extends boolean,
-  B extends Typed<"row" | "scalar", FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null = never,
+  B extends Typed<"row" | "scalar", WhenPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null = never,
 >(
   branches: readonly (readonly [condition: BoolValue, value: B])[],
   otherwise: Typed<"row" | "scalar", T, NO>,
@@ -3741,8 +3756,8 @@ export declare function when<
 export declare function when<
   T extends ValidType,
   N1 extends boolean,
-  B2 extends Typed<"row" | "scalar", FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null = never,
-  O extends Typed<"row" | "scalar", FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null | undefined = undefined,
+  B2 extends Typed<"row" | "scalar", WhenPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null = never,
+  O extends Typed<"row" | "scalar", WhenPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null | undefined = undefined,
 >(
   branches: readonly [
     readonly [condition: BoolValue, value: Typed<"row" | "scalar", T, N1>],
@@ -3754,8 +3769,8 @@ export declare function when<
   T extends ValidType,
   N extends boolean,
   B1 extends Lit<NoInfer<T>> | RequiredPlaceholder | null,
-  B2 extends Typed<"row" | "scalar", FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null = never,
-  O extends Typed<"row" | "scalar", FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null | undefined = undefined,
+  B2 extends Typed<"row" | "scalar", WhenPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null = never,
+  O extends Typed<"row" | "scalar", WhenPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null | undefined = undefined,
 >(
   branches: readonly [
     readonly [condition: BoolValue, value: B1],
@@ -3767,7 +3782,7 @@ export declare function when<
 export declare function when<
   T extends ValidType,
   N extends boolean,
-  O extends Typed<"row" | "scalar", FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null | undefined = undefined,
+  O extends Typed<"row" | "scalar", WhenPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null | undefined = undefined,
 >(
   branches: readonly (readonly [condition: BoolValue, value: Typed<"row" | "scalar", T, N>])[],
   otherwise?: O,
@@ -3800,7 +3815,7 @@ export declare function when<
 export declare function when<
   T extends ValidType,
   N1 extends boolean,
-  O extends Typed<"row" | "scalar", FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null | undefined = undefined,
+  O extends Typed<"row" | "scalar", WhenPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null | undefined = undefined,
 >(
   condition: BoolValue,
   thenValue: Typed<"row" | "scalar", T, N1>,
@@ -3827,7 +3842,7 @@ export declare function when<
 export declare function when<
   T extends ValidType,
   NO extends boolean,
-  B extends AggOrConst<FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null = never,
+  B extends AggOrConst<WhenPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null = never,
 >(
   branches: readonly (readonly [condition: BoolAggOrConst, value: B])[],
   otherwise: AggOrConst<T, NO>,
@@ -3835,8 +3850,8 @@ export declare function when<
 export declare function when<
   T extends ValidType,
   N1 extends boolean,
-  B2 extends AggOrConst<FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null = never,
-  O extends AggOrConst<FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null | undefined = undefined,
+  B2 extends AggOrConst<WhenPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null = never,
+  O extends AggOrConst<WhenPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null | undefined = undefined,
 >(
   branches: readonly [
     readonly [condition: BoolAggOrConst, value: AggOrConst<T, N1>],
@@ -3848,8 +3863,8 @@ export declare function when<
   T extends ValidType,
   N extends boolean,
   B1 extends Lit<NoInfer<T>> | RequiredPlaceholder | null,
-  B2 extends AggOrConst<FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null = never,
-  O extends AggOrConst<FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null | undefined = undefined,
+  B2 extends AggOrConst<WhenPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null = never,
+  O extends AggOrConst<WhenPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null | undefined = undefined,
 >(
   branches: readonly [
     readonly [condition: BoolAggOrConst, value: B1],
@@ -3861,7 +3876,7 @@ export declare function when<
 export declare function when<
   T extends ValidType,
   N extends boolean,
-  O extends AggOrConst<FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null | undefined = undefined,
+  O extends AggOrConst<WhenPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null | undefined = undefined,
 >(
   branches: readonly (readonly [condition: BoolAggOrConst, value: AggOrConst<T, N>])[],
   otherwise?: O,
@@ -3894,7 +3909,7 @@ export declare function when<
 export declare function when<
   T extends ValidType,
   N1 extends boolean,
-  O extends AggOrConst<FillNullPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null | undefined = undefined,
+  O extends AggOrConst<WhenPeer<NoInfer<T>>, boolean> | Lit<NoInfer<T>> | RequiredPlaceholder | null | undefined = undefined,
 >(
   condition: BoolAggOrConst,
   thenValue: AggOrConst<T, N1>,
@@ -4206,11 +4221,16 @@ export type WithRoleHints<
  * single array literal expands to `eq` and a non-empty list of arrays expands to `isIn`.
  * Entries set to `undefined` are skipped. Excludes `Typed` and `Placeholder` via brand tags.
  */
+type FilterAtom<T extends ValidType> = Lit<T> | ConstTyped<Peer<T>, false>;
+
 export type FilterRecord<S extends Schema> = {
   readonly [kindTag]?: never;
   readonly [placeholderTag]?: never;
 } & {
-  readonly [K in keyof S]?: Lit<S[K]["dtype"]> | readonly Lit<S[K]["dtype"]>[] | Placeholder<string>;
+  readonly [K in keyof S]?:
+    | FilterAtom<S[K]["dtype"]>
+    | readonly FilterAtom<S[K]["dtype"]>[]
+    | Placeholder<string>;
 };
 
 export type PredicateValue = BoolValue | FormulaExpr<TAny, boolean>;
@@ -4715,6 +4735,83 @@ export interface UnionByNameOptions<AllowMissing extends boolean = true> {
   readonly allowMissing?: AllowMissing;
 }
 
+type SameTupleKeys<A, B> =
+  [keyof A] extends [never] ? false :
+  string extends keyof A ? false :
+  string extends keyof B ? false :
+  [keyof A] extends [keyof B]
+    ? [keyof B] extends [keyof A] ? true : false
+    : false;
+
+type UnionLeafCol<A extends ColType, B extends ColType> =
+  A extends ColType<infer AD, infer AN>
+    ? B extends ColType<infer BD, infer BN>
+      ? AD extends TAny ? ColType<TAny, boolean> :
+        BD extends TAny ? ColType<TAny, boolean> :
+        ColType<FullKeyDType<AD, BD>, AD extends { readonly t: "array" | "map" | "tuple" | "json" } ? false : Or<AN, BN>>
+      : ColType<TAny, boolean>
+    : ColType<TAny, boolean>;
+
+type UnionNestedTupleItems<A extends readonly ColType[], B extends readonly ColType[]> =
+  readonly ColType[] extends A ? readonly ColType[] :
+  readonly ColType[] extends B ? readonly ColType[] :
+  A extends readonly [infer AH extends ColType, ...infer AT extends readonly ColType[]]
+    ? B extends readonly [infer BH extends ColType, ...infer BT extends readonly ColType[]]
+      ? readonly [UnionLeafCol<AH, BH>, ...UnionNestedTupleItems<AT, BT>]
+      : readonly ColType[]
+    : B extends readonly [] ? readonly [] : readonly ColType[];
+
+type UnionNestedTupleFields<AF, BF> =
+  [NonNullable<AF>] extends [Readonly<Record<string, ColType>>]
+    ? [NonNullable<BF>] extends [Readonly<Record<string, ColType>>]
+      ? SameTupleKeys<NonNullable<AF>, NonNullable<BF>> extends true
+        ? { readonly [K in keyof NonNullable<AF> & keyof NonNullable<BF> & string]: UnionLeafCol<NonNullable<AF>[K], NonNullable<BF>[K]> }
+        : Readonly<Record<never, never>>
+      : Readonly<Record<never, never>>
+    : Readonly<Record<never, never>>;
+
+type UnionElemDType<A extends ValidType, B extends ValidType> =
+  A extends { readonly t: "array"; readonly item: infer AE extends ValidType; readonly itemNullable: infer AN extends boolean }
+    ? B extends { readonly t: "array"; readonly item: infer BE extends ValidType; readonly itemNullable: infer BN extends boolean }
+      ? TArray<FullKeyDType<AE, BE>, Or<AN, BN>>
+      : B extends TAny ? TAny : A
+    : A extends { readonly t: "map"; readonly key: infer AK extends ValidType; readonly value: infer AV extends ValidType; readonly valueNullable: infer AVN extends boolean }
+      ? B extends { readonly t: "map"; readonly key: infer BK extends ValidType; readonly value: infer BV extends ValidType; readonly valueNullable: infer BVN extends boolean }
+        ? TMap<FullKeyDType<AK, BK>, FullKeyDType<AV, BV>, Or<AVN, BVN>>
+        : B extends TAny ? TAny : A
+      : A extends { readonly t: "tuple"; readonly items: infer AI extends readonly ColType[]; readonly fields?: infer AF }
+        ? B extends { readonly t: "tuple"; readonly items: infer BI extends readonly ColType[]; readonly fields?: infer BF }
+          ? TTuple<UnionNestedTupleItems<AI, BI>, UnionNestedTupleFields<AF, BF>>
+          : B extends TAny ? TAny : A
+        : FullKeyDType<A, B>;
+
+type UnionElemCol<A extends ColType, B extends ColType> =
+  A extends ColType<infer AD, infer AN>
+    ? B extends ColType<infer BD, infer BN>
+      ? AD extends TAny ? ColType<TAny, boolean> :
+        BD extends TAny ? ColType<TAny, boolean> :
+        ColType<UnionElemDType<AD, BD>, AD extends { readonly t: "array" | "map" | "tuple" | "json" } ? false : Or<AN, BN>>
+      : ColType<TAny, boolean>
+    : ColType<TAny, boolean>;
+
+type UnionTupleItems<A extends readonly ColType[], B extends readonly ColType[]> =
+  readonly ColType[] extends A ? readonly ColType[] :
+  readonly ColType[] extends B ? readonly ColType[] :
+  A extends readonly [infer AH extends ColType, ...infer AT extends readonly ColType[]]
+    ? B extends readonly [infer BH extends ColType, ...infer BT extends readonly ColType[]]
+      ? readonly [UnionElemCol<AH, BH>, ...UnionTupleItems<AT, BT>]
+      : readonly ColType[]
+    : B extends readonly [] ? readonly [] : readonly ColType[];
+
+type UnionTupleFields<AF, BF> =
+  [NonNullable<AF>] extends [Readonly<Record<string, ColType>>]
+    ? [NonNullable<BF>] extends [Readonly<Record<string, ColType>>]
+      ? SameTupleKeys<NonNullable<AF>, NonNullable<BF>> extends true
+        ? { readonly [K in keyof NonNullable<AF> & keyof NonNullable<BF> & string]: UnionElemCol<NonNullable<AF>[K], NonNullable<BF>[K]> }
+        : Readonly<Record<never, never>>
+      : Readonly<Record<never, never>>
+    : Readonly<Record<never, never>>;
+
 type UnionDType<A extends ValidType, B extends ValidType> =
   A extends { readonly t: "array"; readonly item: infer AE extends ValidType; readonly itemNullable: infer AN extends boolean }
     ? B extends { readonly t: "array"; readonly item: infer BE extends ValidType; readonly itemNullable: infer BN extends boolean }
@@ -4724,16 +4821,21 @@ type UnionDType<A extends ValidType, B extends ValidType> =
       ? B extends { readonly t: "map"; readonly key: infer BK extends ValidType; readonly value: infer BV extends ValidType; readonly valueNullable: infer BVN extends boolean }
         ? TMap<FullKeyDType<AK, BK>, FullKeyDType<AV, BV>, Or<AVN, BVN>>
         : B extends TAny ? TAny : A
-      : FullKeyDType<A, B>;
+      : A extends { readonly t: "tuple"; readonly items: infer AI extends readonly ColType[]; readonly fields?: infer AF }
+        ? B extends { readonly t: "tuple"; readonly items: infer BI extends readonly ColType[]; readonly fields?: infer BF }
+          ? TTuple<UnionTupleItems<AI, BI>, UnionTupleFields<AF, BF>>
+          : B extends TAny ? TAny : A
+        : FullKeyDType<A, B>;
 
 type UnionCol<A extends ColType, B extends ColType> =
   A["dtype"] extends TAny
     ? ColType<TAny, boolean>
     : B["dtype"] extends TAny
       ? ColType<TAny, boolean>
-      : A["dtype"] extends { readonly t: "array" | "map" | "tuple" | "json" }
-        ? ColType<UnionDType<A["dtype"], B["dtype"]>, false>
-        : ColType<UnionDType<A["dtype"], B["dtype"]>, Or<A["nullable"], B["nullable"]>>;
+      : ColType<
+          UnionDType<A["dtype"], B["dtype"]>,
+          A["dtype"] extends { readonly t: "array" | "map" | "tuple" | "json" } ? false : Or<A["nullable"], B["nullable"]>
+        >;
 
 type SimplifySchema<T> = { readonly [K in keyof T]: T[K] } & {};
 
@@ -5219,13 +5321,15 @@ export type BindValue = BindScalar | readonly BindArrayItem[] | null | undefined
 /** Target table for compile-only `frame.insertInto(target, options?)` (decision 0150, #464). */
 export type InsertIntoTarget = AnyFrame | { readonly database?: string; readonly table: string };
 
-/** Compilation options for `frame.insertInto(target, options?)`. */
+/** Compilation options for `frame.insertInto(target, options?)` (decisions 0150, 0224). */
 export interface InsertIntoOptions {
   /** Target column list aligned positionally with the frame's output columns (defaults to output column names). */
   readonly columns?: readonly string[];
   readonly codec?: Codec;
   readonly now?: string;
   readonly rewrites?: boolean;
+  /** Bind parameter values inline without a separate `.bind(...)` call (S26, decision 0224). */
+  readonly params?: { readonly [param: string]: BindValue };
   readonly settings?: { readonly [name: string]: string | number | boolean };
 }
 

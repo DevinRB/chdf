@@ -354,3 +354,13 @@ TS2345  param.optional rejected in map.at (M-14f)
 TS2345  param.optional rejected in arr.at (M-14f)
 TS2769  param.optional rejected in shift default (M-14f)
 TS2322  param.optional rejected in asofJoin recordedAt cutoff (M-14f)
+TS2769  rolling WindowSpec rejected in diff({ window })
+TS2769  rolling WindowSpec rejected in pctChange({ window })
+TS2769  combining { window } with { by } rejected in diff()
+TS2769  diff() does not accept { default }
+TS2769  nullable lit(null, ...) rejected inside isIn([...])
+TS2769  incompatible LitExpr dtype rejected inside isIn([...])
+TS2769  non-constant column Expr rejected inside isIn([...])
+TS2769  non-constant column Expr rejected inside notIn([...])
+TS2345  named + unnamed Tuple union drops field names
+TS2345  named + unnamed Tuple branches in when() drop field names

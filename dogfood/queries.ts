@@ -1767,4 +1767,60 @@ export const questions: readonly Question[] = [
         .sortBy("issue");
     },
   },
+  {
+    id: "dsl-expr-frame-ergonomics",
+    asks: "Per completed CI run, what are its window-option duration diff/pctChange, typed-literal workflow membership, empty-frame nullable membership, and reconciled named/unnamed Tuple SLA status (alongside schemaless withTotals, expect-unwrapped final/sample, and inline insertInto params)?",
+    // Exercises #672 (decision 0224): { window: w } on diff()/pctChange(), col.isIn([lit(...)]),
+    // NULL-aligned isIn(emptyFrame), Tuple widening & named/unnamed reconciliation in when()/unionByName(),
+    // schemaless tableRef().groupBy().agg().withTotals(), expect().final()/sample(), and insertInto({ params }).
+    frame: () => {
+      // Pure L10 compilation checks for schemaless withTotals(), expect()-unwrapped final()/sample(), and insertInto({ params }).
+      tableRef("chdf", "runs").groupBy("workflow").agg({ n: count() }).withTotals().sql();
+      runs.expect(law.notNull("id")).final().sql();
+      runs.expect(law.notNull("id")).sample(0.5).sql();
+      runs
+        .filter((r) => r.workflow.eq(param("wf")))
+        .select("id", "workflow")
+        .insertInto({ database: "chdf", table: "runs_archive" }, { params: { wf: "ci" } });
+
+      const wWf = window({ by: "workflow", orderBy: ["created_at", "id"], support: "perLeaf" });
+      const emptyDur = issues.filter((r) => r.number.lt(0)).select((r) => ({ d: r.number.cast(t.Int64) }));
+      const coreWf = completedRuns()
+        .filter((r) => r.workflow.isIn([lit("ci", t.String), lit("dogfood", t.String)]))
+        .select((r) => ({
+          workflow: r.workflow,
+          id: r.id,
+          dur_diff: r.duration_s.diff(1, { window: wWf }),
+          dur_pct: r.duration_s.pctChange(1, { window: wWf }),
+          diff_in_empty: r.duration_s.diff(1, { window: wWf }).isIn(emptyDur),
+          sla_tuple: when(
+            r.duration_s.le(55),
+            lit({ tier: "fast", weight: 1 }, t.Tuple({ tier: t.String, weight: t.Int32 })),
+            lit([null, 0n], t.Tuple(t.Nullable(t.String), t.Int64)),
+          ),
+        }));
+      const extraRow = runs
+        .filter((r) => r.id.lt(0))
+        .select((r) => ({
+          workflow: r.workflow,
+          id: r.id,
+          dur_diff: lit(null, t.Nullable(t.Int64)),
+          dur_pct: lit(null, t.Nullable(t.Float64)),
+          diff_in_empty: lit(false, t.Nullable(t.Bool)),
+          sla_tuple: lit({ tier: "other", weight: 2 }, t.Tuple({ tier: t.String, weight: t.Int32 })),
+        }));
+      return coreWf
+        .unionByName(extraRow)
+        .select((r) => ({
+          workflow: r.workflow,
+          id: r.id,
+          dur_diff: r.dur_diff,
+          dur_pct: r.dur_pct,
+          diff_in_empty: r.diff_in_empty,
+          sla_tier: r.sla_tuple.tupleAt(1),
+          sla_weight: r.sla_tuple.tupleAt(2),
+        }))
+        .sortBy("workflow", "id");
+    },
+  },
 ];

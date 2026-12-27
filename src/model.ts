@@ -313,7 +313,7 @@ function replayNode(
         return arg.isIn(p.optional ? param.optional(p.name) : param(p.name));
       }
       const vals = node.values.map((v) => {
-        if (v.kind === "lit") return litToJs(v);
+        if (v.kind === "lit" || v.kind === "relativeTime") return ex(v);
         return fail("E-IR", "Unsupported non-literal entry in IN list of semantic expression.");
       });
       return arg.isIn(vals);

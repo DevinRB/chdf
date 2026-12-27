@@ -28,7 +28,7 @@ import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.t
 import { RULES, rewrite, testing } from "./rewrite.ts";
 import { derivedRoleAdvisories, report, type Facts } from "./roles.ts";
 import { ROOT_PLACE, isApart, keep, mentions, placePath, print, quote, rawQuerySourceKey, rollupOmittedOf, sidesOf, slotType, sourceKey, stepPlace, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Place, type ResolvedDict, type Seen, type UserParam } from "./sql.ts";
-import { ANY, BOOL, castOneSide, comparable, fullKeyType, isNumeric, joinKeys, nullable, t, temporalCastRefusal, tupleHasNullable, zoneOf, type RType } from "./types.ts";
+import { ANY, BOOL, castOneSide, comparable, fullKeyType, isNumeric, joinKeys, nullable, t, temporalCastRefusal, tupleHasNullable, unionColType, zoneOf, type RType } from "./types.ts";
 import { canonical, compareCanonical, compileSafeRegex, type Canonical } from "./value.ts";
 import cells from "../spec/data/cells.json" with { type: "json" };
 
@@ -951,9 +951,14 @@ class Binder {
           const base = nullable(rt, false);
           if (!peerRt) {
             peerRt = base;
-          } else if (peerRt.text !== base.text && isNumeric(peerRt) && isNumeric(base)) {
-            const merged = fullKeyType(peerRt, base);
-            if (typeof merged !== "string") peerRt = nullable(merged, false);
+          } else if (peerRt.text !== base.text) {
+            if (isNumeric(peerRt) && isNumeric(base)) {
+              const merged = fullKeyType(peerRt, base);
+              if (typeof merged !== "string") peerRt = nullable(merged, false);
+            } else if (peerRt.kind === "tuple" && base.kind === "tuple") {
+              const merged = unionColType(peerRt, base);
+              if (typeof merged !== "string") peerRt = nullable(merged, false);
+            }
           }
         };
         for (let i = 0; i < node.branches.length; i++) {
@@ -1272,13 +1277,17 @@ class Binder {
         }
         // Each value is compared with the argument, so it meets what a comparison meets.
         let singleBound: Node | undefined;
+        let itemTupNull = false;
         for (let i = 0; i < node.values.length; i++) {
           const value = node.values[i]!;
           this.#at(["values", i], () => {
             const bound = untyped(value)
               ? this.#use(value, arg.rt, criterion, false, argObs, argDomain, "IN")
               : ex(value, arg, argObs, argDomain, "IN");
-            if (!untyped(value)) arg.eq(bound);
+            if (!untyped(value)) {
+              arg.eq(bound);
+              if (bound instanceof Ex && tupleHasNullable(bound.rt)) itemTupNull = true;
+            }
             if (node.values.length === 1) {
               singleBound = bound instanceof Placeholder
                 ? Object.freeze({ kind: "param", name: bound.name, ...(bound.required ? {} : { optional: true as const }) })
@@ -1287,10 +1296,11 @@ class Binder {
           });
         }
         checkInScheme();
-        const outNull = arg.rt.nullable || (node.values.length > 0 && tupleHasNullable(arg.rt));
+        const tupNull = tupleHasNullable(arg.rt) || itemTupNull;
+        const outNull = arg.rt.nullable || (node.values.length > 0 && tupNull);
         return singleBound
           ? new Ex(Object.freeze({ kind: "in", arg: arg.node, values: Object.freeze([singleBound]) }), arg.grain, nullable(BOOL, outNull), false)
-          : node.values.length > 0 && tupleHasNullable(arg.rt)
+          : node.values.length > 0 && tupNull
             ? new Ex(Object.freeze({ kind: "in", arg: arg.node, values: Object.freeze([]) }), arg.grain, nullable(BOOL, true), false)
             : arg.isIn([]);
       }
@@ -2362,18 +2372,23 @@ function stageWindowExprs(node: PlanNode, omitted: ReadonlySet<string>): readonl
  * subplan, so `A-CTE-RESCAN` ignores the internal self-union while preserving L15 canonical IR round-tripping.
  */
 function withTotalsSkipParent(node: PlanNode, nodeId: ReadonlyMap<PlanNode, number>): PlanNode | undefined {
-  if (node.kind !== "union" || node.byName || node.inputs.length !== 2) return undefined;
+  if (node.kind !== "union" || node.inputs.length !== 2) return undefined;
   const [left, right] = node.inputs;
   if (!left || !right || left.kind !== "project" || left.mode !== "select" || right.kind !== "project" || right.mode !== "select") {
     return undefined;
   }
-  if (left.exprs.length !== right.exprs.length || left.exprs.length < 2) return undefined;
+  const dynamicTotals = node.byName === true && node.allowMissing !== false;
+  if (dynamicTotals) {
+    if (left.exprs.length <= right.exprs.length || right.exprs.length < 2) return undefined;
+  } else {
+    if (node.byName || left.exprs.length !== right.exprs.length || left.exprs.length < 2) return undefined;
+  }
   const lastL = left.exprs.at(-1)!;
   const lastR = right.exprs.at(-1)!;
   if (!/^__chdf_is_total_*$/.test(lastL[0]) || lastR[0] !== lastL[0]) return undefined;
   if (lastL[1].kind !== "lit" || lastL[1].type !== "UInt8" || lastL[1].value !== "0") return undefined;
   if (lastR[1].kind !== "lit" || lastR[1].type !== "UInt8" || lastR[1].value !== "1") return undefined;
-  if (!right.exprs.some(([, e]) => e.kind === "lit" && e.value === null)) return undefined;
+  if (!dynamicTotals && !right.exprs.some(([, e]) => e.kind === "lit" && e.value === null)) return undefined;
   let dCur: PlanNode = left.source;
   while (dCur.kind === "project" || dCur.kind === "filter" || dCur.kind === "sort" || dCur.kind === "limit" || dCur.kind === "annotate" || dCur.kind === "expect") {
     dCur = dCur.source;

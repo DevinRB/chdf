@@ -5940,3 +5940,98 @@ export {
   d222ReqFill, d222OptPreds, d222OptMapContains,
   d222Bind2d, d222Bind3d, d222BindNullArr, d222BoundFrame,
 };
+
+// ---------------------------------------------------------------------------
+// Decision 0224 (#672): Wave 6-A DSL, expression & frame ergonomics
+// ---------------------------------------------------------------------------
+const d224Tbl = tableRef("m", "d224", {
+  i32: t.Int32,
+  ni: t.Nullable(t.Int32),
+  sym: t.String,
+  ts: t.DateTime64(3, "UTC"),
+  ntup: t.Tuple({ a: t.Int32, b: t.String }),
+  ptup: t.Tuple(t.Int32, t.String),
+});
+const d224WPart = window({ by: "sym", orderBy: "ts", support: "perLeaf" });
+const d224WRoll = window({ by: "sym", orderBy: "ts", rows: 3 });
+
+// 1. diff() and pctChange() accept { window: WindowSpec<"partition"> }
+const d224DiffWin = d224Tbl.c.i32.diff(1, { window: d224WPart });
+const d224PctWin = d224Tbl.c.i32.pctChange(1, { window: d224WPart });
+assert<Equal<typeof d224DiffWin, Expr<TInt<64, true>, true>>>();
+assert<Equal<typeof d224PctWin, Expr<TFloat, true>>>();
+// @ts-expect-error rolling WindowSpec rejected in diff({ window })
+d224Tbl.c.i32.diff(1, { window: d224WRoll });
+// @ts-expect-error rolling WindowSpec rejected in pctChange({ window })
+d224Tbl.c.i32.pctChange(1, { window: d224WRoll });
+// @ts-expect-error combining { window } with { by } rejected in diff()
+d224Tbl.c.i32.diff(1, { window: d224WPart, by: "sym" });
+// @ts-expect-error diff() does not accept { default }
+d224Tbl.c.i32.diff(1, { window: d224WPart, default: 0 });
+
+// 2. isIn([lit(...)]) / notIn([lit(...)]) / filter({ col: [lit(...)] })
+const d224InLit = d224Tbl.c.i32.isIn([lit(1, t.Int32), lit(2n, t.Int64), 3]);
+const d224NotInLit = d224Tbl.c.i32.notIn([lit(1, t.Int32)]);
+const d224NiInLit = d224Tbl.c.ni.isIn([lit(1, t.Int32)]);
+const d224TsInRel = d224Tbl.c.ts.isIn([ago("1h"), now()]);
+const d224FilterLit = d224Tbl.filter({ i32: [lit(1, t.Int32), 2], sym: lit("AAPL", t.String) });
+assert<Equal<typeof d224InLit, Expr<TBool, false>>>();
+assert<Equal<typeof d224NotInLit, Expr<TBool, false>>>();
+assert<Equal<typeof d224NiInLit, Expr<TBool, true>>>();
+assert<Equal<typeof d224TsInRel, Expr<TBool, false>>>();
+assert<Equal<typeof d224FilterLit, typeof d224Tbl>>();
+// @ts-expect-error nullable lit(null, ...) rejected inside isIn([...])
+d224Tbl.c.i32.isIn([lit(null, t.Int32)]);
+// @ts-expect-error incompatible LitExpr dtype rejected inside isIn([...])
+d224Tbl.c.i32.isIn([lit("bad", t.String)]);
+// @ts-expect-error non-constant column Expr rejected inside isIn([...])
+d224Tbl.c.i32.isIn([d224Tbl.c.i32]);
+// @ts-expect-error non-constant column Expr rejected inside notIn([...])
+d224Tbl.c.i32.notIn([d224Tbl.c.i32]);
+
+// 4. insertInto({ params })
+const d224InsOpts: InsertIntoOptions = { params: { minId: 1, sym: "AAPL", opt: undefined }, settings: { max_threads: 2 } };
+const d224InsRes: CompiledQuery = d224Tbl.insertInto({ database: "m", table: "out" }, { params: { minId: 1 } });
+
+// 7. Recursive Tuple widening in unionByName() and named/unnamed reconciliation in when()
+const d224U1 = d224Tbl.select((r) => ({ p: r.ptup }));
+const d224U2 = d224Tbl.select(() => ({ p: lit([2n, null], t.Tuple(t.Int64, t.Nullable(t.String))) }));
+const d224U12 = d224U1.unionByName(d224U2);
+const d224U12El1 = d224U12.c.p.tupleAt(1);
+const d224U12El2 = d224U12.c.p.tupleAt(2);
+assert<Equal<typeof d224U12El1, Expr<TInt<64, true>, false>>>();
+assert<Equal<typeof d224U12El2, Expr<TStr, true>>>();
+
+const d224N1 = d224Tbl.select((r) => ({ p: r.ntup }));
+const d224N2 = d224Tbl.select(() => ({ p: lit({ a: 2n, b: null }, t.Tuple({ a: t.Int64, b: t.Nullable(t.String) })) }));
+const d224N12 = d224N1.unionByName(d224N2);
+const d224N12A = d224N12.c.p.tupleField("a");
+const d224N12B = d224N12.c.p.tupleField("b");
+assert<Equal<typeof d224N12A, Expr<TInt<64, true>, false>>>();
+assert<Equal<typeof d224N12B, Expr<TStr, true>>>();
+
+const d224MixedU = d224N1.unionByName(d224U2);
+// @ts-expect-error named + unnamed Tuple union drops field names
+d224MixedU.c.p.tupleField("a");
+
+const d224WPos = when(d224Tbl.c.i32.eq(1), d224Tbl.c.ptup, lit([2n, null], t.Tuple(t.Int64, t.Nullable(t.String))));
+const d224WPos1 = d224WPos.tupleAt(1);
+const d224WPos2 = d224WPos.tupleAt(2);
+assert<Equal<typeof d224WPos1, Expr<TInt<64, true>, false>>>();
+assert<Equal<typeof d224WPos2, Expr<TStr, true>>>();
+
+const d224WSame = when(d224Tbl.c.i32.eq(1), d224Tbl.c.ntup, lit({ a: 2n, b: null }, t.Tuple({ a: t.Int64, b: t.Nullable(t.String) })));
+const d224WSameA = d224WSame.tupleField("a");
+const d224WSameB = d224WSame.tupleField("b");
+assert<Equal<typeof d224WSameA, Expr<TInt<64, true>, false>>>();
+assert<Equal<typeof d224WSameB, Expr<TStr, true>>>();
+
+const d224WMixed = when(d224Tbl.c.i32.eq(1), d224Tbl.c.ntup, lit([2n, null], t.Tuple(t.Int64, t.Nullable(t.String))));
+// @ts-expect-error named + unnamed Tuple branches in when() drop field names
+d224WMixed.tupleField("a");
+
+export {
+  d224DiffWin, d224PctWin, d224InLit, d224NotInLit, d224NiInLit, d224TsInRel, d224FilterLit,
+  d224InsOpts, d224InsRes, d224U12El1, d224U12El2, d224N12A, d224N12B, d224MixedU,
+  d224WPos1, d224WPos2, d224WSameA, d224WSameB, d224WMixed,
+};

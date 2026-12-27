@@ -8640,3 +8640,133 @@ test("S8, L9, L10 [fixture]: #659 toLocal() preserves H-18 map.values() Nullable
     { grp: "c_null", named: [0, ""], named_a: 0, pos: [0, ""], mp: {} },
   ]);
 });
+
+test("L9, L10, S3, S27 [fixture]: (#672, decision 0224) LocalFrame diff/pctChange { window }, isIn([lit(...)]), isIn(emptyFrame) NULL alignment, expect().sample(), and Tuple widening/named reconciliation in when() & unionByName()", () => {
+  const frame = toLocal(
+    [
+      { id: 1, grp: "A", ni: 10, nf: 0.0, fs: "ab\0\0", ip4: "1.2.3.4", dec: "1.50", ts: "2026-06-01T12:00:00.000Z", tup: [1, "x"], ntup: [1, "x"], i128tup: [100n, "p"], arr: [1, 2] },
+      { id: 2, grp: "A", ni: null, nf: -0.0, fs: "cd\0\0", ip4: "5.6.7.8", dec: "2.00", ts: "2026-06-01T13:00:00.000Z", tup: [2, "y"], ntup: [2, "y"], i128tup: [200n, "q"], arr: [3, 4] },
+      { id: 3, grp: "B", ni: 20, nf: Number.NaN, fs: "efgh", ip4: "9.10.11.12", dec: "3.00", ts: "2026-06-01T14:00:00.000Z", tup: [3, "z"], ntup: [3, "z"], i128tup: [300n, "r"], arr: [1, 2] },
+      { id: 4, grp: "B", ni: 30, nf: null, fs: "ab\0\0", ip4: "1.2.3.4", dec: "4.00", ts: "2026-06-01T15:00:00.000Z", tup: [4, "w"], ntup: [4, "w"], i128tup: [400n, "s"], arr: [5] },
+    ],
+    {
+      id: t.Int32,
+      grp: t.String,
+      ni: t.Nullable(t.Int32),
+      nf: t.Nullable(t.Float64),
+      fs: t.FixedString(4),
+      ip4: t.IPv4,
+      dec: t.Decimal(10, 2),
+      ts: t.DateTime64(3, "UTC"),
+      tup: t.Tuple(t.Int32, t.String),
+      ntup: t.Tuple({ a: t.Int32, b: t.String }),
+      i128tup: t.Tuple(t.Int128, t.String),
+      arr: t.Array(t.Int32),
+    },
+  );
+
+  // 1. diff/pctChange with { window: w } where w carries support: "perLeaf"
+  const wGrp = window({ by: "grp", orderBy: "id", support: "perLeaf" });
+  const winRes = frame
+    .expect(law.unique("id"), { assume: true })
+    .select((r) => ({
+      id: r.id,
+      d: r.id.diff(1, { window: wGrp }),
+      p: r.id.pctChange(1, { window: wGrp }),
+    }))
+    .sortBy("id")
+    .collect();
+  assert.deepEqual(winRes.col("d").toArray(), [null, 1n, null, 1n]);
+  assert.deepEqual(winRes.col("p").toArray(), [null, 1, null, 1 / 3]);
+
+  // 2. isIn([lit(...)]) & filter map shorthand with [lit([...])]
+  const nowIso = "2026-06-01T14:00:00.000Z";
+  const litRes = frame
+    .select((r) => ({
+      id: r.id,
+      id_in: r.id.isIn([lit(1, t.Int32), lit(3n, t.Int64)]),
+      dec_in: r.dec.isIn([lit(2, t.Int32), lit("1.50", t.Decimal(10, 2))]),
+      fs_in: r.fs.isIn([lit("ab", t.String)]),
+      ip_in: r.ip4.isIn([lit("::ffff:1.2.3.4", t.IPv6)]),
+      nf_zero: r.nf.isIn([lit(0, t.Int32)]),
+      tup_null_item: r.tup.isIn([lit([1, "x"], t.Tuple(t.Int32, t.Nullable(t.String))), lit([2, null], t.Tuple(t.Int32, t.Nullable(t.String)))]),
+      ts_rel: r.ts.isIn([ago("1h"), now()]),
+    }))
+    .sortBy("id")
+    .collect({ now: nowIso });
+  assert.deepEqual(litRes.col("id_in").toArray(), [true, false, true, false]);
+  assert.deepEqual(litRes.col("dec_in").toArray(), [true, true, false, false]);
+  assert.deepEqual(litRes.col("fs_in").toArray(), [true, false, false, true]);
+  assert.deepEqual(litRes.col("ip_in").toArray(), [true, false, false, true]);
+  assert.deepEqual(litRes.col("nf_zero").toArray(), [true, true, false, null]);
+  assert.deepEqual(litRes.col("tup_null_item").toArray(), [true, null, false, false]);
+  assert.deepEqual(litRes.col("ts_rel").toArray(), [false, true, true, false]);
+  assert.deepEqual(
+    frame.filter({ arr: [lit([1, 2], t.Array(t.Int32))] }).sortBy("id").collect().col("id").toArray(),
+    [1, 3],
+  );
+
+  // 3. isIn(emptyFrame) & isIn(allNullFrame) align with isIn([]) (NULL -> false, .not() keeps NULL), while non-empty & only-NaN preserve NULL -> null
+  const emptySub = frame.filter((r) => r.id.lt(0)).select("id");
+  const allNullSub = frame.filter((r) => r.ni.isNull()).select("ni");
+  const nonEmptySub = frame.filter((r) => r.id.eq(1)).select("ni");
+  const onlyNaNSub = frame.filter((r) => r.nf.isNaN()).select("nf");
+  const subRes = frame
+    .select((r) => ({
+      id: r.id,
+      ni_arr: r.ni.isIn([]),
+      ni_empty: r.ni.isIn(emptySub),
+      ni_allnull: r.ni.isIn(allNullSub),
+      ni_nonempty: r.ni.isIn(nonEmptySub),
+      ni_empty_not: r.ni.isIn(emptySub).not(),
+      nf_onlynan: r.nf.isIn(onlyNaNSub),
+    }))
+    .sortBy("id")
+    .collect();
+  assert.deepEqual(subRes.col("ni_arr").toArray(), [false, false, false, false]);
+  assert.deepEqual(subRes.col("ni_empty").toArray(), [false, false, false, false]);
+  assert.deepEqual(subRes.col("ni_allnull").toArray(), [false, false, false, false]);
+  assert.deepEqual(subRes.col("ni_nonempty").toArray(), [true, null, false, false]);
+  assert.deepEqual(subRes.col("ni_empty_not").toArray(), [true, true, true, true]);
+  // For only-NaN subquery: 0.0 -> false, -0.0 -> false, NaN -> false, NULL -> null (1 non-NULL item exists)
+  assert.deepEqual(subRes.col("nf_onlynan").toArray(), [false, false, false, null]);
+  assert.deepEqual(
+    frame.filter((r) => r.ni.isIn(emptySub).not()).sortBy("id").collect().col("id").toArray(),
+    [1, 2, 3, 4],
+  );
+
+  // 6. LocalFrame expect().sample() works cleanly
+  const sampled = frame.expect(law.notNull("id")).sample(0.5).collect();
+  assert.ok(sampled.numRows >= 0 && sampled.numRows <= 4);
+
+  // 7. Tuple widening & named/unnamed reconciliation in when() and unionByName() (including Int128 -> Decimal & FixedString -> String)
+  const wRes = frame
+    .filter((r) => r.id.le(2))
+    .select((r) => ({
+      id: r.id,
+      mixed: when(r.id.eq(1), r.ntup, lit([99n, null], t.Tuple(t.Int64, t.Nullable(t.String)))),
+      same: when(r.id.eq(1), r.ntup, lit({ a: 99n, b: "alt" }, t.Tuple({ a: t.Int64, b: t.String }))),
+      diff: when(r.id.eq(1), r.ntup, lit({ x: 99, y: "alt" }, t.Tuple({ x: t.Int32, y: t.String }))),
+      i128dec: when(r.id.eq(1), r.i128tup, lit(["12.34", "d"], t.Tuple(t.Decimal(76, 2), t.String))),
+    }))
+    .sortBy("id")
+    .collect();
+  assert.equal(wRes.columns.find((c) => c.name === "mixed")?.typeText, "Tuple(Int64, Nullable(String))");
+  assert.equal(wRes.columns.find((c) => c.name === "same")?.typeText, "Tuple(a Int64, b String)");
+  assert.equal(wRes.columns.find((c) => c.name === "diff")?.typeText, "Tuple(Int32, String)");
+  assert.equal(wRes.columns.find((c) => c.name === "i128dec")?.typeText, "Tuple(Decimal(76, 2), String)");
+  assert.deepEqual(wRes.col("mixed").toArray(), [[1n, "x"], [99n, null]]);
+  assert.deepEqual(wRes.col("same").toArray(), [[1n, "x"], [99n, "alt"]]);
+  assert.deepEqual(wRes.col("diff").toArray(), [[1, "x"], [99, "alt"]]);
+  assert.deepEqual(wRes.toSerializableRows().map((r) => r["i128dec"]), [["100.00", "p"], ["12.34", "d"]]);
+
+  const uL = frame.filter((r) => r.id.eq(1)).select((r) => ({ id: r.id, pair: r.ntup, fst: lit(["ab", 1], t.Tuple(t.FixedString(4), t.Int32)) }));
+  const uR = frame.filter((r) => r.id.eq(2)).select((r) => ({ id: r.id, pair: lit([20n, null], t.Tuple(t.Int64, t.Nullable(t.String))), fst: lit(["xy", 2n], t.Tuple(t.String, t.Int64)) }));
+  const uRes = uL.unionByName(uR).sortBy("id").collect();
+  assert.equal(uRes.columns.find((c) => c.name === "pair")?.typeText, "Tuple(Int64, Nullable(String))");
+  assert.equal(uRes.columns.find((c) => c.name === "fst")?.typeText, "Tuple(String, Int64)");
+  assert.deepEqual(uRes.col("pair").toArray(), [[1n, "x"], [20n, null]]);
+  assert.deepEqual(uRes.col("fst").toArray(), [["ab", 1n], ["xy", 2n]]);
+  // Verify toArrow() succeeds on widened Tuple table
+  assert.ok(uRes.toArrow().byteLength > 0);
+});

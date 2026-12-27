@@ -3662,6 +3662,164 @@ test("S3, S23, S27, L10 [fixture]: (#658) Tuple(Nullable) nullability, composite
   });
 });
 
+test("L8, L10, L11, L12, S25, S26, S27 [fixture]: (#672, decision 0224) diff/pctChange { window }, isIn([lit(...)]), insertInto({ params }), schemaless withTotals(), expect-unwrapped final()/sample(), and Tuple unionColType/when reconciliation", () => {
+  const tbl = tableRef("m", "t672", {
+    id: t.Int32,
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    px: t.Float64,
+    ni: t.Nullable(t.Int32),
+    dec: t.Decimal(10, 2),
+    fs: t.FixedString(4),
+    ip4: t.IPv4,
+    e: t.Enum8("a", "b"),
+    tup: t.Tuple(t.Int32, t.String),
+    ntup: t.Tuple({ a: t.Int32, b: t.String }),
+    arr: t.Array(t.Int32),
+  }, { roles: { eventTime: "ts", entityKeys: ["sym"], uniqueOrder: true } });
+
+  // 1. diff() and pctChange() support { window: w } including specs with support: "perLeaf"
+  const wSup = chdf.window({ by: "sym", orderBy: ["ts", "id"], support: "perLeaf" });
+  const wRoll = chdf.window({ by: "sym", orderBy: "ts", rows: 3 });
+  const diffDirect = tbl.select((r) => ({ d: r.px.diff(1, wSup), p: r.px.pctChange(2, wSup) }));
+  const diffOpt = tbl.select((r) => ({ d: r.px.diff(1, { window: wSup }), p: r.px.pctChange(2, { window: wSup }) }));
+  assert.equal(planHash(diffDirect.toIR()), planHash(diffOpt.toIR()));
+  assert.equal(code(() => tbl.c.px.diff(1, { window: wRoll as never })), "E-TYPE");
+  assert.equal(code(() => tbl.c.px.pctChange(1, { window: wRoll as never })), "E-TYPE");
+  assert.equal(code(() => tbl.c.px.diff(1, { window: wSup, by: "sym" } as never)), "E-TYPE");
+  assert.equal(code(() => tbl.c.px.pctChange(1, { window: wSup, orderBy: "ts" } as never)), "E-TYPE");
+  assert.equal(code(() => tbl.c.px.diff(1, { window: wSup, default: 0 } as never)), "E-TYPE");
+  assert.equal(code(() => tbl.c.px.pctChange(1, { window: "bad" as never })), "E-TYPE");
+  assert.equal(code(() => tbl.c.px.shift(1, { ...wSup, default: 0 } as never)), "E-TYPE");
+
+  // 2. col.isIn([lit(...)]) and notIn([lit(...)]) accept LitExpr & relativeTime and validate S25/S27
+  const litIn = tbl.select((r) => ({
+    i_in: r.id.isIn([lit(1, t.Int32), lit(2n, t.Int64), 3]),
+    i_not: r.id.notIn([lit(1, t.Int32)]),
+    dec_in: r.dec.isIn([lit(2, t.Int32), lit("1.50", t.Decimal(10, 2))]),
+    fs_in: r.fs.isIn([lit("ab", t.String), lit("cdef", t.FixedString(4))]),
+    ip_in: r.ip4.isIn([lit("::ffff:1.2.3.4", t.IPv6), "5.6.7.8"]),
+    flt_in: r.px.isIn([lit(0, t.Int32), lit(1.5, t.Float64)]),
+    e_in: r.e.isIn([lit("a", t.Enum8("z", "a")), lit("b", t.String)]),
+    tup_null_item: r.tup.isIn([lit([1, null], t.Tuple(t.Int32, t.Nullable(t.String)))]),
+    ts_rel: r.ts.isIn([ago("1h"), now()]),
+  }));
+  assert.deepEqual(schema(litIn), [
+    "i_in: Bool",
+    "i_not: Bool",
+    "dec_in: Bool",
+    "fs_in: Bool",
+    "ip_in: Bool",
+    "flt_in: Bool",
+    "e_in: Bool",
+    "tup_null_item: Nullable(Bool)",
+    "ts_rel: Bool",
+  ]);
+  // Filter shorthand accepts [lit(...)] including Array columns
+  const filterLit = tbl.filter({ id: [lit(1, t.Int32), 2], arr: [lit([1, 2], t.Array(t.Int32))] });
+  assert.equal(planHash(loadPlan(filterLit.toIR(), { mode: "safe" })), planHash(filterLit.toIR()));
+  assert.equal(planHash(chdf.parseSource(chdf.toSource(litIn.toIR()), { mode: "safe" })), planHash(litIn.toIR()));
+  // Negative checks: null LitExpr, NaN LitExpr, wrong type, out-of-domain Enum, param inside array, column Ex
+  assert.equal(code(() => tbl.c.id.isIn([lit(null, t.Int32) as never])), "E-TYPE");
+  assert.equal(code(() => tbl.c.px.isIn([lit(NaN, t.Float64)])), "E-TYPE");
+  assert.equal(code(() => tbl.c.id.isIn([lit("bad", t.String) as never])), "E-TYPE");
+  assert.equal(code(() => tbl.c.dec.isIn([lit(1.5, t.Float64) as never])), "E-TYPE");
+  assert.equal(code(() => tbl.c.e.isIn([lit("z", t.String)])), "E-VALUE");
+  assert.equal(code(() => tbl.c.e.isIn([lit("z", t.Enum8("a", "z"))])), "E-VALUE");
+  assert.equal(code(() => tbl.c.id.isIn([param("p") as never])), "E-PARAM");
+  assert.equal(code(() => tbl.c.id.isIn([param("p", t.Int32) as never])), "E-PARAM");
+  assert.equal(code(() => tbl.c.id.isIn([tbl.c.id as never])), "E-TYPE");
+  assert.equal(code(() => tbl.c.id.isIn([tbl.c.id.add(1) as never])), "E-TYPE");
+
+  // 4. insertInto({ params }) matches .bind(params).insertInto() and validates S26
+  const tgt = tableRef("m", "tgt672", { id: t.Int32, sym: t.String });
+  const qParam = tbl
+    .filter((r) => r.id.ge(param("minId")).and(r.sym.eq(param.optional("onlySym"))))
+    .select("id", "sym");
+  const insInline = qParam.insertInto(tgt, { params: { minId: 5, onlySym: undefined } });
+  const insBound = qParam.bind({ minId: 5, onlySym: undefined }).insertInto(tgt);
+  assert.equal(insInline.sql, insBound.sql);
+  assert.deepEqual(insInline.params, insBound.params);
+  assert.deepEqual(insInline.unbound, []);
+  // Inline params override prior .bind()
+  const insOverride = qParam.bind({ minId: 1 }).insertInto(tgt, { params: { minId: 9, onlySym: "AAPL" } });
+  assert.equal(insOverride.params.find((p) => p.name === "minId")?.value, "9");
+  assert.equal(insOverride.params.find((p) => p.name === "onlySym")?.value, "AAPL");
+  assert.equal(code(() => qParam.insertInto(tgt, { params: { minId: 1, typo: "x" } })), "E-PARAM");
+  assert.equal(code(() => qParam.insertInto(tgt, { params: { minId: 1.5 } })), "E-TYPE");
+
+  // 5. Schemaless tableRef().groupBy().agg().withTotals() compiles & round-trips through loadPlan + source
+  const raw = tableRef("m", "raw672");
+  const rawWt1 = raw.groupBy("k").agg({ n: count(), total: raw.col("v").sum() }).withTotals();
+  const rawWt2 = raw.groupBy("k").withTotals().count("rows");
+  const rawWt3 = raw.groupBy("k").agg({ n: count() }).sortBy("k").withTotals();
+  for (const f of [rawWt1, rawWt2, rawWt3]) {
+    assert.equal(planHash(loadPlan(f.toIR(), { mode: "safe" })), planHash(f.toIR()));
+    assert.equal(planHash(chdf.parseSource(chdf.toSource(f.toIR()), { mode: "safe" })), planHash(f.toIR()));
+    assert.match(f.sql().sql, /UNION ALL/);
+  }
+
+  // 6. sample() and final() unwrap expect() and withRoles() in any order
+  const f1 = tbl.expect(law.notNull("id")).final();
+  const f2 = tbl.expect(law.notNull("id")).withRoles({ entityKeys: ["sym"] }).final();
+  const f3 = tbl.withRoles({ entityKeys: ["sym"] }).expect(law.notNull("id")).final();
+  const s1 = tbl.expect(law.notNull("id")).sample(0.25);
+  const s2 = tbl.expect(law.notNull("id")).withRoles({ entityKeys: ["sym"] }).sample(0.25, { offset: 0.5 });
+  const s3 = tbl.withRoles({ entityKeys: ["sym"] }).expect(law.notNull("id")).sample(0.25);
+  for (const f of [f1, f2, f3, s1, s2, s3]) {
+    assert.equal(planHash(loadPlan(f.toIR(), { mode: "safe" })), planHash(f.toIR()));
+    assert.equal(planHash(chdf.parseSource(chdf.toSource(f.toIR()), { mode: "safe" })), planHash(f.toIR()));
+  }
+  assert.match(f1.sql().sql, /\bFINAL\b/);
+  assert.match(s1.sql().sql, /\bSAMPLE 0\.25\b/);
+  assert.match(s2.sql().sql, /\bSAMPLE 0\.25 OFFSET 0\.5\b/);
+  // Still refuses after non-transparent verbs even if wrapped in expect()
+  assert.equal(code(() => tbl.filter((r) => r.id.gt(0)).expect(law.notNull("id")).final()), "E-TYPE");
+  assert.equal(code(() => tbl.filter((r) => r.id.gt(0)).expect(law.notNull("id")).sample(0.5)), "E-TYPE");
+
+  // 7. unionColType() recurses into Tuple & when() reconciles named/unnamed Tuple branches
+  const uA = tbl.select((r) => ({
+    pair: r.ntup,
+    nested: lit([1, { k: "a", v: 2 }], t.Tuple(t.Int32, t.Tuple({ k: t.String, v: t.Int16 }))),
+    sameNamed: r.ntup,
+    diffNamed: r.ntup,
+  }));
+  const uB = tbl.select(() => ({
+    pair: lit([10n, null], t.Tuple(t.Int64, t.Nullable(t.String))),
+    nested: lit([2n, [null, 3]], t.Tuple(t.Int64, t.Tuple(t.Nullable(t.String), t.Int32))),
+    sameNamed: lit({ a: 2n, b: "z" }, t.Tuple({ a: t.Int64, b: t.String })),
+    diffNamed: lit({ x: 2, y: "z" }, t.Tuple({ x: t.Int32, y: t.String })),
+  }));
+  const merged = uA.unionByName(uB);
+  assert.deepEqual(schema(merged), [
+    "pair: Tuple(Int64, Nullable(String))",
+    "nested: Tuple(Int64, Tuple(Nullable(String), Int32))",
+    "sameNamed: Tuple(a Int64, b String)",
+    "diffNamed: Tuple(Int32, String)",
+  ]);
+  assert.equal(planHash(loadPlan(merged.toIR(), { mode: "safe" })), planHash(merged.toIR()));
+  // Mismatched arity or incompatible Tuple elements still reject with E-TYPE
+  const uBadArity = tbl.select(() => ({ pair: lit([1, "a", 2], t.Tuple(t.Int32, t.String, t.Int32)) }));
+  const uBadElem = tbl.select(() => ({ pair: lit([1.5, "a"], t.Tuple(t.Float64, t.String)) }));
+  assert.equal(code(() => uA.select("pair").unionByName(uBadArity)), "E-TYPE");
+  assert.equal(code(() => tbl.select((r) => ({ pair: lit([1n, "a"], t.Tuple(t.Int64, t.String)) })).unionByName(uBadElem)), "E-TYPE");
+
+  const wTuples = tbl.select((r) => ({
+    mixed_fwd: when(r.id.eq(1), r.ntup, lit([9n, null], t.Tuple(t.Int64, t.Nullable(t.String)))),
+    mixed_rev: when(r.id.eq(1), lit([9n, null], t.Tuple(t.Int64, t.Nullable(t.String))), r.ntup),
+    same_names: when(r.id.eq(1), r.ntup, lit({ a: 9n, b: "y" }, t.Tuple({ a: t.Int64, b: t.String }))),
+    diff_names: when(r.id.eq(1), r.ntup, lit({ x: 9, y: "y" }, t.Tuple({ x: t.Int32, y: t.String }))),
+  }));
+  assert.deepEqual(schema(wTuples), [
+    "mixed_fwd: Tuple(Int64, Nullable(String))",
+    "mixed_rev: Tuple(Int64, Nullable(String))",
+    "same_names: Tuple(a Int64, b String)",
+    "diff_names: Tuple(Int32, String)",
+  ]);
+  assert.equal(planHash(loadPlan(wTuples.toIR(), { mode: "safe" })), planHash(wTuples.toIR()));
+  assert.equal(code(() => tbl.select((r) => ({ bad: when(r.id.eq(1), r.ntup, lit([1, "a", 2], t.Tuple(t.Int32, t.String, t.Int32)) as never) }))), "E-TYPE");
+});
+
 
 
 

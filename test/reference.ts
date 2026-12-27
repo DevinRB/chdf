@@ -1014,15 +1014,16 @@ class Machine {
           return refuse(`isIn(frame) over ${col.ty.text}`);
         }
         const itemTy = orNull(col.ty, false);
-        const items = rel.rows.map((r) => r[0]!).filter((v) => v !== null && !(typeof v === "number" && Number.isNaN(v)));
+        const items = rel.rows.map((r) => r[0]!).filter((v) => v !== null);
         return {
           ty: orNull(BOOL, arg.ty.nullable),
           reduced: arg.reduced === true,
           at: (row, group) => {
             const v = arg.at(row, group);
+            if (items.length === 0) return false;
             if (v === null) return null;
             if (typeof v === "number" && Number.isNaN(v)) return false;
-            return items.some((x) => this.#compare(v, arg.ty, x, itemTy, false) === 0);
+            return items.some((x) => !(typeof x === "number" && Number.isNaN(x)) && this.#compare(v, arg.ty, x, itemTy, false) === 0);
           },
         };
       }
@@ -2263,6 +2264,20 @@ class Machine {
           },
         };
       }
+      case "tupleAt": {
+        if (hay.ty.kind !== "tuple" || !hay.ty.elements) return refuse(`tupleAt of ${hay.ty.text}`);
+        const idx = (node.options.index ?? 0) - 1;
+        if (idx < 0 || idx >= hay.ty.elements.length) return refuse(`tupleAt(${String(node.options.index)}) out of bounds for ${hay.ty.text}`);
+        const elemTy = hay.ty.elements[idx]!;
+        return {
+          ty: isNonScalarOuterTy(elemTy) ? elemTy : orNull(elemTy, hay.ty.nullable || elemTy.nullable),
+          reduced: hay.reduced === true,
+          at: (row, group) => {
+            const v = hay.at(row, group) as readonly Value[] | null;
+            return v === null ? (isNonScalarOuterTy(elemTy) ? outerDefaultVal(elemTy) : null) : v[idx]!;
+          },
+        };
+      }
       case "jsonHas": {
         if (hay.ty.kind !== "string" && hay.ty.kind !== "json") return refuse(`jsonHas of ${hay.ty.text}`);
         const segs = node.options.path!.split(".");
@@ -2667,8 +2682,14 @@ class Machine {
     const argLoose = this.#loose(node.arg, cols);
     const first = node.values[0];
     const item = orNull(arg.ty, false);
-    const list: Value[] = first?.kind === "param" && first.many ? (this.#bound(first, item) as Value[]) : node.values.map((value) => this.prepare(value, cols, item).at(null, null));
-    if (list.some((x) => typeof x === "number" && Number.isNaN(x))) refuse("NaN in a list, which does not compile (S27)");
+    const list: readonly { readonly val: Value; readonly ty: Ty }[] =
+      first?.kind === "param" && first.many
+        ? (this.#bound(first, item) as Value[]).map((val) => ({ val, ty: item }))
+        : node.values.map((value) => {
+            const p = this.prepare(value, cols, item);
+            return { val: p.at(null, null), ty: p.ty };
+          });
+    if (list.some((x) => typeof x.val === "number" && Number.isNaN(x.val))) refuse("NaN in a list, which does not compile (S27)");
     return {
       ty: orNull(BOOL, arg.ty.nullable),
       reduced: arg.reduced === true,
@@ -2678,10 +2699,10 @@ class Machine {
         if (list.length === 0) return false;
         if (v === null) return null;
         if (typeof v === "number" && Number.isNaN(v)) return false;
-        if (argLoose && list.some((x) => x !== null && this.#nearStatistic(v, arg.ty, true, x, item, false))) {
+        if (argLoose && list.some((x) => x.val !== null && this.#nearStatistic(v, arg.ty, true, x.val, x.ty, false))) {
           this.indeterminate.add("float-statistic-step");
         }
-        return list.some((x) => x !== null && this.#compare(v, arg.ty, x, item, false) === 0);
+        return list.some((x) => x.val !== null && this.#compare(v, arg.ty, x.val, x.ty, false) === 0);
       },
     };
   }
@@ -3630,6 +3651,20 @@ class Machine {
             const v = unionTy(a.item, b.item);
             return parseType(`Map(${k.text}, ${v.nullable ? `Nullable(${v.text})` : v.text})`);
           }
+          if (a.kind === "tuple" && b.kind === "tuple" && a.elements && b.elements && a.elements.length === b.elements.length) {
+            const elems = a.elements.map((ea, i) => unionTy(ea, b.elements![i]!));
+            const sameNames =
+              a.elementNames !== undefined &&
+              b.elementNames !== undefined &&
+              a.elementNames.length === elems.length &&
+              b.elementNames.length === elems.length &&
+              a.elementNames.every((n, i) => n !== undefined && n === b.elementNames![i]);
+            const body = elems.map((el, i) => {
+              const tText = el.nullable ? `Nullable(${el.text})` : el.text;
+              return sameNames ? `${a.elementNames![i]!} ${tText}` : tText;
+            });
+            return parseType(`Tuple(${body.join(", ")})`);
+          }
           const kinds = `${a.kind} ${b.kind}`;
           if (kinds === "float float") return parseType(nulls ? "Nullable(Float64)" : "Float64");
           if (kinds === "int int") {
@@ -4082,6 +4117,20 @@ class Machine {
               const v = unionTy(a.item, b.item);
               return parseType(`Map(${k.text}, ${v.nullable ? `Nullable(${v.text})` : v.text})`);
             }
+            if (a.kind === "tuple" && b.kind === "tuple" && a.elements && b.elements && a.elements.length === b.elements.length) {
+              const elems = a.elements.map((ea, i) => unionTy(ea, b.elements![i]!));
+              const sameNames =
+                a.elementNames !== undefined &&
+                b.elementNames !== undefined &&
+                a.elementNames.length === elems.length &&
+                b.elementNames.length === elems.length &&
+                a.elementNames.every((n, i) => n !== undefined && n === b.elementNames![i]);
+              const body = elems.map((el, i) => {
+                const tText = el.nullable ? `Nullable(${el.text})` : el.text;
+                return sameNames ? `${a.elementNames![i]!} ${tText}` : tText;
+              });
+              return parseType(`Tuple(${body.join(", ")})`);
+            }
             const kinds = `${a.kind} ${b.kind}`;
             if (kinds === "float float") return parseType(nulls ? "Nullable(Float64)" : "Float64");
             if (kinds === "int int") {
@@ -4131,6 +4180,9 @@ class Machine {
             if (fromTy.kind === "array" && toTy.kind === "array") return (v as readonly Value[]).map((el) => castUnion(el, fromTy.item!, toTy.item!));
             if (fromTy.kind === "map" && toTy.kind === "map") {
               return (v as readonly (readonly [Value, Value])[]).map(([k, mv]) => [castUnion(k, fromTy.key!, toTy.key!), castUnion(mv, fromTy.item!, toTy.item!)] as const);
+            }
+            if (fromTy.kind === "tuple" && toTy.kind === "tuple" && fromTy.elements && toTy.elements && fromTy.elements.length === toTy.elements.length) {
+              return (v as readonly Value[]).map((el, i) => castUnion(el, fromTy.elements![i]!, toTy.elements![i]!));
             }
             return castValue(v, fromTy, toTy);
           };
@@ -4900,6 +4952,17 @@ function castValue(v: Value, from: Ty, target: Ty): Value {
     }
     return s.toLowerCase();
   }
+  if (target.kind === "tuple" && from.kind === "tuple" && target.elements && from.elements && target.elements.length === from.elements.length && Array.isArray(v)) {
+    return (v as readonly Value[]).map((el, i) => {
+      if (el === null) return null;
+      const fEl = from.elements![i]!;
+      const tEl = target.elements![i]!;
+      if (fEl.text === tEl.text) return el;
+      if (fEl.text.startsWith("FixedString") && tEl.text === "String") return (el as string).replace(/\0+$/, "");
+      if (fEl.text === "IPv4" && tEl.text === "IPv6") return `::ffff:${el as string}`;
+      return castValue(el, fEl, tEl);
+    });
+  }
   return refuse(`a cast of ${from.text} to ${target.text}`);
 }
 
@@ -5197,6 +5260,28 @@ function commonBuiltInTyRef(tys: readonly Ty[]): Ty {
     if (!signed) return INT(maxU, false);
     const bits = maxU >= maxS ? Math.min(256, maxU * 2) : maxS;
     return INT(Math.max(maxS, bits), true);
+  }
+  if (tys.every((t) => t.kind === "tuple" && t.elements !== undefined)) {
+    const len = first.elements!.length;
+    if (tys.every((t) => t.elements!.length === len)) {
+      const elems: Ty[] = [];
+      for (let i = 0; i < len; i++) {
+        const els = tys.map((t) => t.elements![i]!);
+        const merged = commonBuiltInTyRef(els);
+        elems.push(orNull(merged, els.some((e) => e.nullable)));
+      }
+      const firstNames = first.elementNames;
+      const keepNames =
+        firstNames !== undefined &&
+        firstNames.length === len &&
+        firstNames.every((n) => typeof n === "string" && n.length > 0) &&
+        tys.every((t) => t.elementNames !== undefined && t.elementNames.length === len && t.elementNames.every((n, i) => n === firstNames[i]));
+      const parts = elems.map((el, i) => {
+        const txt = el.nullable ? `Nullable(${el.text})` : el.text;
+        return keepNames ? `${firstNames![i]!} ${txt}` : txt;
+      });
+      return parseType(`Tuple(${parts.join(", ")})`);
+    }
   }
   return refuse(`cannot unify types ${tys.map((t) => t.text).join(", ")} in reference interpreter (${first.text})`);
 }

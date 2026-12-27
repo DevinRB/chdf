@@ -28,6 +28,7 @@ import {
   stepPrecision,
   sumType,
   t,
+  unionColType,
   zoneOf,
   type FixedTimeDiffUnit,
   type RType,
@@ -232,7 +233,7 @@ export function commonBuiltInType(rts: readonly RType[], unknown: RType): RType 
     const base = nullable(rt, false);
     if (out.kind === "any" || out.text === "") { out = base; continue; }
     if (out.text === base.text) continue;
-    const merged = fullKeyType(out, base);
+    const merged = out.kind === "tuple" && base.kind === "tuple" ? unionColType(out, base) : fullKeyType(out, base);
     if (typeof merged === "string") return unknown;
     out = nullable(merged, false);
   }

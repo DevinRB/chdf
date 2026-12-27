@@ -1,0 +1,35 @@
+-- dsl-expr-frame-ergonomics: Per completed CI run, what are its window-option duration diff/pctChange, typed-literal workflow membership, empty-frame nullable membership, and reconciled named/unnamed Tuple SLA status (alongside schemaless withTotals, expect-unwrapped final/sample, and inline insertInto params)?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .filter(workflow.isIn('ci':String, 'dogfood':String))
+--     .select(workflow: workflow, id: id, dur_diff: duration_s.sub(duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()])), dur_pct: duration_s.sub(duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()])).div(duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()])), diff_in_empty: duration_s.sub(duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()])).isIn(scan(chdf, issues).filter(number.lt(0:UInt32)).select(d: number.cast(Int64))), sla_tuple: case([duration_s.le(55:UInt32), ['fast', '1']:Tuple(tier String, weight Int32)], else: [null, '0']:Tuple(Nullable(String), Int64)))
+--     .unionByName(scan(chdf, runs).filter(id.lt(0:UInt64)).select(workflow: workflow, id: id, dur_diff: null:Nullable(Int64), dur_pct: null:Nullable(Float64), diff_in_empty: 'false':Bool, sla_tuple: ['other', '2']:Tuple(tier String, weight Int32)))
+--     .select(workflow: workflow, id: id, dur_diff: dur_diff, dur_pct: dur_pct, diff_in_empty: diff_in_empty, sla_tier: sla_tuple.tupleAt(index: 1), sla_weight: sla_tuple.tupleAt(index: 2))
+--     .sortBy(workflow.asc(), id.asc())
+-- plan 0f2ee1da11b3e0335e24fdc79b600039
+SELECT _chdf_5.`_chdf_u0` AS `workflow`, _chdf_5.`_chdf_u1` AS `id`, _chdf_5.`_chdf_u2` AS `dur_diff`, _chdf_5.`_chdf_u3` AS `dur_pct`, _chdf_5.`_chdf_u4` AS `diff_in_empty`, tupleElement(_chdf_5.`_chdf_u5`, 1) AS `sla_tier`, tupleElement(_chdf_5.`_chdf_u5`, 2) AS `sla_weight` FROM ((SELECT _chdf_0.`workflow` AS `_chdf_u0`, _chdf_0.`id` AS `_chdf_u1`, (_chdf_0.`duration_s` - lagInFrame(toNullable(_chdf_0.`duration_s`), 1, NULL) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) AS `_chdf_u2`, materialize((toFloat64((_chdf_0.`duration_s` - lagInFrame(toNullable(_chdf_0.`duration_s`), 1, NULL) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))) / toFloat64(lagInFrame(toNullable(_chdf_0.`duration_s`), 1, NULL) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)))) AS `_chdf_u3`, toBool(arrayMap((_chdf_x1, _chdf_s1) -> (((_chdf_x1 IN _chdf_s1) OR (isNull(_chdf_x1) AND NULL)) AND materialize(notEmpty(_chdf_s1))), [(_chdf_0.`duration_s` - lagInFrame(toNullable(_chdf_0.`duration_s`), 1, NULL) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))], [(SELECT groupUniqArray(_chdf_iv) FROM (SELECT accurateCast(_chdf_2.`number`, 'Int64') AS `_chdf_iv` FROM `chdf`.`issues` AS _chdf_2 WHERE (_chdf_2.`number` < {_chdf_p3:UInt32})) AS _chdf_is1)])[1]) AS `_chdf_u4`, multiIf((_chdf_0.`duration_s` <= {_chdf_p4:UInt32}), CAST(CAST(tuple({_chdf_p5:String}, {_chdf_p6:Int32}) AS Tuple(tier String, weight Int32)) AS Tuple(Nullable(String), Int64)), tuple(CAST(NULL AS Nullable(String)), {_chdf_p7:Int64})) AS `_chdf_u5` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) AND (_chdf_0.`workflow` IN ({_chdf_p1:String}, {_chdf_p2:String}))) UNION ALL (SELECT _chdf_4.`_chdf_b0` AS `_chdf_u0`, _chdf_4.`_chdf_b1` AS `_chdf_u1`, _chdf_4.`_chdf_b2` AS `_chdf_u2`, materialize(_chdf_4.`_chdf_b3`) AS `_chdf_u3`, toNullable(_chdf_4.`_chdf_b4`) AS `_chdf_u4`, CAST(_chdf_4.`_chdf_b5` AS Tuple(Nullable(String), Int64)) AS `_chdf_u5` FROM (SELECT _chdf_3.`workflow` AS `_chdf_b0`, _chdf_3.`id` AS `_chdf_b1`, CAST(NULL AS Nullable(Int64)) AS `_chdf_b2`, CAST(NULL AS Nullable(Float64)) AS `_chdf_b3`, {_chdf_p9:Bool} AS `_chdf_b4`, CAST(tuple({_chdf_p10:String}, {_chdf_p11:Int32}) AS Tuple(tier String, weight Int32)) AS `_chdf_b5` FROM `chdf`.`runs` AS _chdf_3 WHERE (_chdf_3.`id` < {_chdf_p8:UInt64})) AS _chdf_4)) AS _chdf_5 ORDER BY _chdf_5.`_chdf_u0` ASC NULLS LAST, _chdf_5.`_chdf_u1` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 String = "ci"
+-- _chdf_p2 String = "dogfood"
+-- _chdf_p3 UInt32 = "0"
+-- _chdf_p4 UInt32 = "55"
+-- _chdf_p5 String = "fast"
+-- _chdf_p6 Int32 = "1"
+-- _chdf_p7 Int64 = "0"
+-- _chdf_p8 UInt64 = "0"
+-- _chdf_p9 Bool = "false"
+-- _chdf_p10 String = "other"
+-- _chdf_p11 Int32 = "2"
+-- on the fixture:
+--   workflow	id	dur_diff	dur_pct	diff_in_empty	sla_tier	sla_weight
+--   ci	101	\N	\N	false	fast	1
+--   ci	102	4	0.08333333333333333	false	fast	1
+--   ci	103	18	0.34615384615384615	false	\N	0
+--   ci	104	-20	-0.2857142857142857	false	fast	1
+--   ci	110	12	0.24	false	\N	0
+--   ci	111	-13	-0.20967741935483872	false	fast	1
+--   dogfood	105	\N	\N	false	fast	1
+--   dogfood	106	4	0.13333333333333333	false	fast	1
