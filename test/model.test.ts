@@ -4999,3 +4999,90 @@ test("L8, L11 [fixture]: (#664 L-06) validateRequest() rejects nonexistent relat
   );
 });
 
+test("L12, S13 [fixture]: rollup() excludes ratio numerator/denominator from A-ROLLUP-DROPPED and summarize({ every, by: ['rel.col'], totals: true }) avoids false A-CTE-RESCAN (#663, M-20)", () => {
+  // 1. M-20 (#1): ratio numerator & denominator are consumed by rollup() and must not fire A-ROLLUP-DROPPED.
+  const ads = tableRef("m663", "ads", {
+    region: t.String,
+    clicks: t.UInt64,
+    impressions: t.UInt64,
+    ctr: t.Float64,
+  }).withRoles({
+    measures: [["ctr", { kind: "ratio", numerator: "clicks", denominator: "impressions" }]],
+  });
+  const rolledRatio = rollup(ads, { by: ["region"] });
+  assert.deepEqual(
+    rolledRatio.advise().filter((a) => a.code === "A-ROLLUP-DROPPED"),
+    [],
+    "ratio numerator/denominator consumed by rollup() must not emit A-ROLLUP-DROPPED",
+  );
+
+  // An unrelated unroled numeric column alongside the ratio still triggers A-ROLLUP-DROPPED naming ONLY that column.
+  const adsWithExtra = tableRef("m663", "ads_extra", {
+    region: t.String,
+    clicks: t.UInt64,
+    impressions: t.UInt64,
+    ctr: t.Float64,
+    untracked_score: t.Float64,
+  }).withRoles({
+    measures: [["ctr", { kind: "ratio", numerator: "clicks", denominator: "impressions" }]],
+  });
+  const droppedExtra = rollup(adsWithExtra, { by: ["region"] })
+    .advise()
+    .filter((a) => a.code === "A-ROLLUP-DROPPED");
+  assert.equal(droppedExtra.length, 1);
+  assert.match(droppedExtra[0]!.message, /"untracked_score"/);
+  assert.doesNotMatch(droppedExtra[0]!.message, /"clicks"/);
+  assert.doesNotMatch(droppedExtra[0]!.message, /"impressions"/);
+
+  // 2. M-20 (#2): summarize({ every, by: ["rel.col"], totals: true }) must not emit false A-CTE-RESCAN.
+  const orders = tableRef("m663", "orders", {
+    acct_id: t.UInt32,
+    ts: t.DateTime("UTC"),
+    amount: t.Float64,
+    code: t.String,
+  }).withRoles({ eventTime: "ts" });
+  const accounts = tableRef("m663", "accounts", {
+    acct_id: t.UInt32,
+    region: t.String,
+  }).withRoles({ entityKeys: ["acct_id"], uniqueKeys: true });
+
+  const mdl = createModel(
+    { m663: { orders, accounts } },
+    {
+      m663: {
+        orders: {
+          measures: { rev: (r) => r.amount.sum() },
+          dimensions: { region_dim: (r: any) => r["accounts.region"], code_upper: (r) => r.code.str.upper() },
+          relations: { accounts: { to: "m663.accounts", on: "acct_id", expect: "m:1" } },
+        },
+      },
+    },
+  );
+
+  for (const [label, frame] of [
+    ["every + by: ['accounts.region'] + totals", mdl.db.m663.orders.summarize({ every: "1d", by: ["accounts.region"], measures: ["rev"], totals: true })],
+    ["every + by: ['region_dim'] + totals", mdl.db.m663.orders.summarize({ every: "1d", by: ["region_dim"], measures: ["rev"], totals: true })],
+    ["every + by: ['code_upper'] + totals", mdl.db.m663.orders.summarize({ every: "1d", by: ["code_upper"], measures: ["rev"], totals: true })],
+    ["every + computed inline by + totals", mdl.db.m663.orders.summarize({ every: "1d", by: [{ c: expr`str.upper(code)` }], measures: ["rev"], totals: true })],
+  ] as const) {
+    assert.deepEqual(
+      frame.advise().filter((a) => a.code === "A-CTE-RESCAN"),
+      [],
+      `${label} must not emit false A-CTE-RESCAN`,
+    );
+  }
+
+  // Negative control: genuine self-join before summarize({ every, totals: true }) still emits A-CTE-RESCAN.
+  const selfJoined = orders.join(orders.select("acct_id", "amount"), { on: "acct_id", suffix: "_r" });
+  const selfSummary = summarize(selfJoined, {
+    every: "1d",
+    on: "ts",
+    by: [{ k: expr`str.upper(code)` }],
+    measures: { rev: expr`sum(amount)` },
+    totals: true,
+  });
+  assert.ok(
+    selfSummary.advise().some((a) => a.code === "A-CTE-RESCAN"),
+    "genuine self-join under summarize({ every, totals: true }) must still emit A-CTE-RESCAN",
+  );
+});

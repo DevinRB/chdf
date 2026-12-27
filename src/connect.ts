@@ -85,7 +85,7 @@ import {
 import { Ex, Placeholder, count as countImpl, dictGetImpl, lit, row } from "./expr.ts";
 import { INSPECT, formatEstimate, formatProfile, formatTablePreview, formatValueList } from "./format.ts";
 import { catalogSources } from "./info.ts";
-import { EXEC_OPT_KEYS, Fr, Table, UnopenedTable, adviseCapped, attachFrame, boundFrame, cacheOf, execOf, factsOf, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
+import { EXEC_OPT_KEYS, Fr, Table, UnopenedTable, adviseCapped, attachFrame, boundFrame, cacheOf, execOf, factsOf, proofOf, sourceColsOf, sourceFrame, type FrameExecutor } from "./frame.ts";
 import type { PlanNode } from "./plan.ts";
 import { OVERFLOW_SETTING_NAME, buildDoctorReport, defaultCapabilities, type DoctorDiagnostic } from "./probe.ts";
 import { STATEMENTS, snapshotOf, type Row as PullRow } from "./pull.ts";
@@ -1448,7 +1448,7 @@ export function buildConnection(
       complete: badModes.length ? "unknown" : true,
       ...(badModes.length ? { incomplete: { reason: "overflow" as const, modes: Object.freeze(badModes) } } : {}),
       order: proofOf(f).totalOrder ? "total" : "arbitrary",
-      approximate: approximateColumns(f.node, f.cols),
+      approximate: approximateColumns(f.node, f.cols, sourceColsOf(f)),
       ...(c.asOf ? { asOf: c.asOf } : {}),
       cache: "none",
       advice: capped ? adviseCapped(f, true) : f.advise(),
