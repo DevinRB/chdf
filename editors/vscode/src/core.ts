@@ -228,8 +228,66 @@ export interface RunPreviewOptions {
   readonly catalog?: string;
 }
 
-const CHDF_CHAIN_HINT =
-  /(?:\b(?:tableRef\s*\(|createModel\s*\(|db\.[A-Za-z_]\w*\.[A-Za-z_]\w*|summarize\s*\(|rollup\s*\(|fromRequest\s*\(|toLocal\s*\(|from(?:Csv|Tsv|Json|Ndjson|Rows|Arrow)\s*\(|(?:openSource|file|sqlite|url|s3|postgres|mysql|iceberg|deltaLake)\s*\()|\.(?:filter|select|assign|groupBy|agg|resample|sortBy|join|leftJoin|asofJoin|latestBy|limitBy|tap|pipe|roll|cum|distinct|union|final|explode|insertInto)\s*\()/;
+const PACK_FRAME_FNS = [
+  // qf
+  "withBsGreeks", "solveRoot", "impliedVol", "executionVsMid", "drawdown", "realizedVol",
+  "volRegime", "parkinsonVol", "bondYtm", "zSpread", "mertonInvert", "volTargetWeights",
+  "portfolioReturns", "rollingBeta", "cvar", "maxDrawdownDuration", "stressGrid",
+  "rollingSharpe", "rollingSortino", "portfolioExposure", "brinsonAttribution", "periodReturns",
+  // macro
+  "vintageAsOf", "periodEndSnapshot", "macroSurprise", "regimeAttribution", "maturityWall", "convertCurrency",
+  // futures
+  "continuousReturns", "panamaAdjust", "cheapestToDeliver", "seasonalZScore", "cotIndex",
+  // otel
+  "withDurationMs", "rootSpans", "errorSpans", "slowSpans", "redMetrics", "sloSummary",
+  "traceSummary", "serviceDependencies", "logSummary", "correlateLogs",
+  // analytics
+  "funnel", "retention", "sessionize", "dauMau", "attribution", "abTest",
+  // genai
+  "withGenAiAttrs", "tokenUsage", "costAttribution", "latencyMetrics", "evalSummary", "agentTraceTree",
+  // ops
+  "queryLogSummary", "slowQueries", "fullScanQueries", "partHealth", "columnCompression",
+  "stuckMutations", "activeMerges", "refreshableViewHealth",
+] as const;
+
+const PACK_FRAME_FN_SET = new Set<string>(PACK_FRAME_FNS);
+const TS_FRAME_FNS = ["rollingStats", "ohlcv", "returns", "zscore", "vwap", "lagFeatures"] as const;
+
+const CHDF_CHAIN_HINT = new RegExp(
+  `(?:\\b(?:tableRef\\s*\\(|createModel\\s*\\(|db\\.[A-Za-z_]\\w*\\.[A-Za-z_]\\w*|summarize\\s*\\(|rollup\\s*\\(|fromRequest\\s*\\(|toLocal\\s*\\(|from(?:Csv|Tsv|Json|Ndjson|Rows|Arrow)\\s*\\(|(?:openSource|frameFromSource|file|sqlite|url|s3|r2|s3Tables|catalogTable|postgres|mysql|iceberg|icebergS3|deltaLake)\\s*\\(|ts\\.(?:${TS_FRAME_FNS.join("|")})\\s*\\(|(?:${PACK_FRAME_FNS.join("|")})\\s*\\()|\\.(?:filter|qualify|select|selectMatching|drop|dropMatching|rename|renameWith|assign|assignEach|fillNull|dropNull|cast|explode|unpivot|sortBy|limit|limitBy|topN|distinct|distinctValues|valueCounts|countBy|nanToNull|last|groupBy|agg|withTotals|withRollup|withCube|pivot|resample|join|leftJoin|fullJoin|crossJoin|semiJoin|antiJoin|asofJoin|union|unionByName|dedup|latestBy|pipe|final|sample|tap|untyped|typed|bind|cached|expect|withRoles|roll|cum|over|insertInto|loadTable)\\s*\\()`,
+);
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Collect locally aliased direct-mode pack imports (e.g. `import { funnel as myFunnel } from "@chdf/chdf/packs/analytics"` or `import { ts as tsPack } from "@chdf/chdf"`). */
+function extractAliasedPackHint(sourceText: string): RegExp | null {
+  const fnAliases = new Set<string>();
+  const tsAliases = new Set<string>();
+  const importRe = /import\s+\{([^}]+)\}\s+from\s+["']([^"']+)["']/g;
+  let m: RegExpExecArray | null;
+  while ((m = importRe.exec(sourceText)) !== null) {
+    const body = m[1]!;
+    const spec = m[2]!;
+    const isPack = /(?:@chdf\/chdf\/packs\/|(?:^|\/)packs\/)(?:qf|macro|futures|otel|analytics|genai|ops)(?:\.[cm]?[jt]s)?$/.test(spec);
+    const isCore = /^@chdf\/chdf$/.test(spec) || /\/src\/index\.ts$/.test(spec) || /\/dist\/index\.js$/.test(spec);
+    if (!isPack && !isCore) continue;
+    for (const part of body.split(",")) {
+      const cleaned = part.replace(/^\s*type\s+/, "").trim();
+      const aliasMatch = /^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/.exec(cleaned);
+      if (!aliasMatch) continue;
+      const orig = aliasMatch[1]!;
+      const local = aliasMatch[2]!;
+      if (isPack && PACK_FRAME_FN_SET.has(orig)) fnAliases.add(local);
+      if (isCore && orig === "ts") tsAliases.add(local);
+    }
+  }
+  const parts: string[] = [];
+  if (fnAliases.size) parts.push(`\\b(?:${[...fnAliases].map(escapeRegExp).join("|")})\\s*\\(`);
+  if (tsAliases.size) parts.push(`\\b(?:${[...tsAliases].map(escapeRegExp).join("|")})\\.(?:${TS_FRAME_FNS.join("|")})\\s*\\(`);
+  return parts.length ? new RegExp(parts.join("|")) : null;
+}
 
 /**
  * Scan a TypeScript or JavaScript source file for exported `chdf` query declarations
@@ -238,6 +296,7 @@ const CHDF_CHAIN_HINT =
 export function findChdfChains(sourceText: string): DetectedChain[] {
   const lines = sourceText.split(/\r?\n/);
   const found: DetectedChain[] = [];
+  const aliasedHint = extractAliasedPackHint(sourceText);
   const declRe = /^export\s+(?:(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(.*)|(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\((.*))$/;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
@@ -254,7 +313,8 @@ export function findChdfChains(sourceText: string): DetectedChain[] {
         if (/;\s*(?:\/\/.*)?$/.test(next)) break;
       }
     }
-    if (!CHDF_CHAIN_HINT.test(stmtLines.join("\n"))) continue;
+    const stmt = stmtLines.join("\n");
+    if (!CHDF_CHAIN_HINT.test(stmt) && !(aliasedHint && aliasedHint.test(stmt))) continue;
     found.push({ name, line: i, character: line.indexOf(name) });
   }
   return found;
@@ -622,22 +682,58 @@ export function compileChainPreview(
 ${NODE_TS_VERSION_GUARD(filePath, symbolName ?? "")}
 ${SERIALIZE_PARAMS_SNIPPET}
 import { readFileSync as __readFileSync } from "node:fs";
+import { createRequire as __createRequire } from "node:module";
+import { pathToFileURL as __pathToFileURL } from "node:url";
 const mod = await import(${JSON.stringify(fileUrl)});
 const wanted = ${JSON.stringify(symbolName ?? "")};
 const catalogPath = ${JSON.stringify(catalogPath ?? "")};
 const fallbackChdfUrl = ${JSON.stringify(fallbackChdfUrl)};
+const isTable = (v) => v !== null && typeof v === "object" && typeof v.col === "function" && Array.isArray(v.columns) && typeof v.numRows === "number";
 const isFrame = (v) => v !== null && typeof v === "object" && typeof v.sql === "function" && typeof v.toIR === "function";
 const isCompiled = (v) => v !== null && typeof v === "object" && typeof v.sql === "string" && typeof v.planHash === "string" && Array.isArray(v.params);
+const isLocalFrame = (v) => v !== null && typeof v === "object" && !isFrame(v) && typeof v.head === "function" && typeof v.collect === "function";
 const isCompileTarget = (v) => isFrame(v) || isCompiled(v) || typeof v === "function";
 const loadChdf = async () => {
-  try { return await import("@chdf/chdf"); }
-  catch (err) {
-    if (fallbackChdfUrl) return await import(fallbackChdfUrl);
-    throw err;
+  const candidates = [];
+  try {
+    const req = __createRequire(${JSON.stringify(fileUrl)});
+    candidates.push(__pathToFileURL(req.resolve("@chdf/chdf")).href);
+  } catch {}
+  candidates.push("@chdf/chdf");
+  if (fallbackChdfUrl) candidates.push(fallbackChdfUrl);
+  let lastErr;
+  for (const spec of [...new Set(candidates)]) {
+    try { return await import(spec); } catch (err) { lastErr = err; }
+  }
+  throw lastErr;
+};
+const reportNonSqlTarget = (sym, val) => {
+  if (isLocalFrame(val)) {
+    console.log(JSON.stringify({
+      ok: false,
+      symbol: sym || "(none)",
+      fileName: ${JSON.stringify(filePath)},
+      error: "Exported value is a LocalFrame (in-memory execution), which does not compile to ClickHouse SQL.",
+      suggestion: "Use 'Preview Rows' to execute this LocalFrame in memory.",
+    }));
+    process.exit(0);
+  }
+  if (isTable(val)) {
+    console.log(JSON.stringify({
+      ok: false,
+      symbol: sym || "(none)",
+      fileName: ${JSON.stringify(filePath)},
+      error: "Exported value is a materialized Table, which does not compile to ClickHouse SQL.",
+      suggestion: "Use 'Preview Rows' to inspect this Table's rows.",
+    }));
+    process.exit(0);
   }
 };
 let name = wanted;
 let target = wanted ? mod[wanted] : undefined;
+if (wanted && Object.prototype.hasOwnProperty.call(mod, wanted)) {
+  reportNonSqlTarget(wanted, target);
+}
 if (!isCompileTarget(target)) {
   for (const [k, v] of Object.entries(mod)) {
     if (k === "parameterOptions") continue;
@@ -645,6 +741,10 @@ if (!isCompileTarget(target)) {
   }
 }
 if (!isCompileTarget(target)) {
+  for (const [k, v] of Object.entries(mod)) {
+    if (k === "parameterOptions") continue;
+    if (isLocalFrame(v) || isTable(v)) reportNonSqlTarget(k, v);
+  }
   console.log(JSON.stringify({ ok: false, symbol: name || "(none)", fileName: ${JSON.stringify(filePath)}, error: "No exported chdf Frame, CompiledQuery, or query factory found in this file." }));
   process.exit(0);
 }
@@ -669,6 +769,7 @@ try {
       }
     }
   }
+  reportNonSqlTarget(name, target);
   if (isCompiled(target)) {
     const params = serializeParams(target.params);
     const unbound = serializeUnbound(target.unbound);
@@ -764,6 +865,8 @@ export function runChainPreview(
 ${NODE_TS_VERSION_GUARD(filePath, symbolName ?? "", `\n      limit: ${JSON.stringify(limit)},`)}
 ${SERIALIZE_PARAMS_SNIPPET}
 import { readFileSync as __readFileSync } from "node:fs";
+import { createRequire as __createRequire } from "node:module";
+import { pathToFileURL as __pathToFileURL } from "node:url";
 const mod = await import(${JSON.stringify(fileUrl)});
 const wanted = ${JSON.stringify(symbolName ?? "")};
 const limit = ${JSON.stringify(limit)};
@@ -777,19 +880,229 @@ const isFrame = (v) => v !== null && typeof v === "object" && typeof v.sql === "
 const isCompiled = (v) => v !== null && typeof v === "object" && typeof v.sql === "string" && typeof v.planHash === "string" && Array.isArray(v.params);
 const isLocalFrame = (v) => v !== null && typeof v === "object" && !isFrame(v) && typeof v.head === "function" && typeof v.collect === "function";
 const isPreviewable = (v) => isTable(v) || isLocalFrame(v) || isFrame(v) || isCompiled(v) || typeof v === "function";
-const loadChdf = async () => {
-  try { return await import("@chdf/chdf"); }
-  catch (err) {
-    if (fallbackChdfUrl) return await import(fallbackChdfUrl);
-    throw err;
+
+const candidatePairs = (() => {
+  const pairs = [];
+  const seen = new Set();
+  const push = (indexSpec, chdbSpec) => {
+    if (!indexSpec || seen.has(indexSpec)) return;
+    seen.add(indexSpec);
+    pairs.push({ indexSpec, chdbSpec });
+  };
+  try {
+    const req = __createRequire(${JSON.stringify(fileUrl)});
+    const idx = __pathToFileURL(req.resolve("@chdf/chdf")).href;
+    let chdb = "@chdf/chdf/chdb";
+    try { chdb = __pathToFileURL(req.resolve("@chdf/chdf/chdb")).href; } catch {}
+    push(idx, chdb);
+  } catch {}
+  push("@chdf/chdf", "@chdf/chdf/chdb");
+  if (fallbackChdfUrl) push(fallbackChdfUrl, fallbackChdbUrl || "@chdf/chdf/chdb");
+  return pairs;
+})();
+
+const loadModulePair = async (frame) => {
+  let firstLoaded = null;
+  let lastErr;
+  for (const pair of candidatePairs) {
+    try {
+      const chdfMod = await import(pair.indexSpec);
+      if (!firstLoaded) firstLoaded = { chdfMod, chdbSpec: pair.chdbSpec };
+      if (!frame) return firstLoaded;
+      if (chdfMod.build && typeof chdfMod.build.planOf === "function") {
+        try {
+          chdfMod.build.planOf(frame);
+          return { chdfMod, chdbSpec: pair.chdbSpec };
+        } catch {}
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  if (firstLoaded) return firstLoaded;
+  throw lastErr ?? new Error("Could not load @chdf/chdf.");
+};
+
+const loadChdbFromPair = async (pair) => {
+  const specs = [pair?.chdbSpec, "@chdf/chdf/chdb", fallbackChdbUrl].filter(Boolean);
+  let lastErr;
+  for (const spec of [...new Set(specs)]) {
+    try { return await import(spec); } catch (err) { lastErr = err; }
+  }
+  throw lastErr ?? new Error("Could not load @chdf/chdf/chdb.");
+};
+
+const unwrapTypeWrapper = (t) => {
+  let cur = String(t || "").trim();
+  for (;;) {
+    const m = /^(?:LowCardinality|Nullable)\\((.*)\\)$/.exec(cur);
+    if (!m) return cur;
+    cur = m[1].trim();
   }
 };
-const loadChdb = async () => {
-  try { return await import("@chdf/chdf/chdb"); }
-  catch (err) {
-    if (fallbackChdbUrl) return await import(fallbackChdbUrl);
-    throw err;
+
+const parseChArrayItems = (text) => {
+  const s = text.trim();
+  if (!s.startsWith("[") || !s.endsWith("]")) return [];
+  const inner = s.slice(1, -1).trim();
+  if (!inner) return [];
+  const out = [];
+  let i = 0;
+  while (i < inner.length) {
+    while (i < inner.length && /\\s/.test(inner[i])) i++;
+    if (i >= inner.length) break;
+    if (inner[i] === "'") {
+      i++;
+      let val = "";
+      while (i < inner.length) {
+        if (inner[i] === "\\\\" && i + 1 < inner.length) {
+          const esc = inner[i + 1];
+          val += esc === "n" ? "\\n" : esc === "r" ? "\\r" : esc === "t" ? "\\t" : esc;
+          i += 2;
+        } else if (inner[i] === "'" && inner[i + 1] === "'") {
+          val += "'";
+          i += 2;
+        } else if (inner[i] === "'") {
+          i++;
+          break;
+        } else {
+          val += inner[i++];
+        }
+      }
+      out.push(val);
+    } else if (inner[i] === "[") {
+      const start = i;
+      let depth = 0;
+      let inStr = false;
+      while (i < inner.length) {
+        const ch = inner[i];
+        if (inStr) {
+          if (ch === "\\\\") i += 2;
+          else if (ch === "'") { inStr = false; i++; }
+          else i++;
+        } else {
+          if (ch === "'") { inStr = true; i++; }
+          else if (ch === "[") { depth++; i++; }
+          else if (ch === "]") { depth--; i++; if (depth === 0) break; }
+          else i++;
+        }
+      }
+      out.push(inner.slice(start, i));
+    } else {
+      const start = i;
+      while (i < inner.length && inner[i] !== ",") i++;
+      out.push(inner.slice(start, i).trim());
+    }
+    while (i < inner.length && /\\s/.test(inner[i])) i++;
+    if (inner[i] === ",") i++;
   }
+  return out;
+};
+
+const parseWireBoundValue = (rawVal, typeText) => {
+  if (rawVal === null || rawVal === undefined) return rawVal;
+  const rawType = String(typeText || "").trim();
+  if (/^Nullable\\(/.test(rawType) && (rawVal === "\\\\N" || rawVal === "NULL")) return null;
+  const base = unwrapTypeWrapper(rawType);
+  const arrMatch = /^Array\\((.*)\\)$/.exec(base);
+  if (arrMatch) {
+    if (Array.isArray(rawVal)) return rawVal.map((item) => parseWireBoundValue(item, arrMatch[1]));
+    if (typeof rawVal === "string") {
+      return parseChArrayItems(rawVal).map((item) => parseWireBoundValue(item, arrMatch[1]));
+    }
+    return rawVal;
+  }
+  if (base === "Bool") {
+    if (typeof rawVal === "boolean") return rawVal;
+    return rawVal === "1" || rawVal === "true";
+  }
+  if (/^U?Int(?:8|16|32)$/.test(base) || /^Float(?:32|64)$/.test(base)) {
+    const n = Number(rawVal);
+    return Number.isNaN(n) ? rawVal : n;
+  }
+  if (/^U?Int(?:64|128|256)$/.test(base)) {
+    if (typeof rawVal === "bigint") return rawVal;
+    try { return BigInt(String(rawVal)); } catch { return rawVal; }
+  }
+  return rawVal;
+};
+
+const collectPlanMetadata = (root) => {
+  const scans = [];
+  const seenScans = new Set();
+  const params = new Map();
+  const walk = (node) => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    if (node.kind === "scan" && typeof node.database === "string" && typeof node.table === "string") {
+      const key = node.database + "." + node.table;
+      if (!seenScans.has(key)) {
+        seenScans.add(key);
+        scans.push({ database: node.database, table: node.table });
+      }
+    } else if (node.kind === "param" && typeof node.name === "string") {
+      const prev = params.get(node.name);
+      params.set(node.name, { optional: Boolean(prev?.optional || node.optional) });
+    }
+    for (const v of Object.values(node)) walk(v);
+  };
+  walk(root);
+  return { scans, params };
+};
+
+const attachAndHead = async (activeConn, frame, chdfMod, compiled) => {
+  try {
+    return await activeConn.attach(frame).head(limit);
+  } catch (attachErr) {
+    const isCrossModule =
+      attachErr &&
+      typeof attachErr === "object" &&
+      attachErr.code === "E-TYPE" &&
+      typeof attachErr.message === "string" &&
+      attachErr.message.includes("attach() takes a Frame");
+    if (!isCrossModule) throw attachErr;
+  }
+  const ir = frame.toIR();
+  const plan = chdfMod.loadPlan(ir, { mode: "trusted" });
+  const { scans, params: planParams } = collectPlanMetadata(plan.root);
+  let bridged;
+  try {
+    bridged = activeConn.frame(plan);
+  } catch (frameErr) {
+    if (!scans.length || typeof chdfMod.tableRef !== "function" || !chdfMod.build || typeof chdfMod.build.frame !== "function") {
+      throw frameErr;
+    }
+    let seed = chdfMod.tableRef(scans[0].database, scans[0].table);
+    for (let i = 1; i < scans.length; i++) {
+      seed = seed.crossJoin(chdfMod.tableRef(scans[i].database, scans[i].table));
+    }
+    bridged = activeConn.attach(chdfMod.build.frame(plan.root, seed));
+  }
+  if (planParams.size > 0) {
+    const unboundNames = new Set((compiled.unbound ?? []).map((u) => u.name));
+    const compiledByName = new Map();
+    for (const p of Array.isArray(compiled.params) ? compiled.params : []) {
+      compiledByName.set(p.name, p);
+    }
+    const bindings = {};
+    let hasBindings = false;
+    for (const [pName, meta] of planParams) {
+      if (unboundNames.has(pName)) continue;
+      const hit = compiledByName.get(pName);
+      if (hit) {
+        bindings[pName] = parseWireBoundValue(hit.value, hit.type);
+        hasBindings = true;
+      } else if (meta.optional) {
+        bindings[pName] = undefined;
+        hasBindings = true;
+      }
+    }
+    if (hasBindings) bridged = bridged.bind(bindings);
+  }
+  return await bridged.head(limit);
 };
 
 let name = wanted;
@@ -892,19 +1205,21 @@ const extractTable = (table, mode, extra = {}) => {
 };
 
 let conn;
+let activePair;
 try {
   if (typeof target === "function") {
     if (previewUrl) {
-      const chdfMod = await loadChdf();
-      conn = await chdfMod.connect({ url: previewUrl });
+      activePair = await loadModulePair();
+      conn = await activePair.chdfMod.connect({ url: previewUrl });
       target = await target(conn);
     } else if (catalogPath) {
-      const chdfMod = await loadChdf();
+      activePair = await loadModulePair();
       const snap = JSON.parse(__readFileSync(catalogPath, "utf8"));
-      target = await target(chdfMod.catalog(snap));
+      target = await target(activePair.chdfMod.catalog(snap));
     } else if (useLocalChdb) {
       try {
-        const chdbMod = await loadChdb();
+        activePair = await loadModulePair();
+        const chdbMod = await loadChdbFromPair(activePair);
         conn = await chdbMod.connectLocal();
         target = await target(conn);
       } catch {
@@ -972,20 +1287,25 @@ try {
 
   if (previewUrl) {
     if (!conn) {
-      const chdfMod = await loadChdf();
-      conn = await chdfMod.connect({ url: previewUrl });
+      activePair = await loadModulePair(target);
+      conn = await activePair.chdfMod.connect({ url: previewUrl });
+    } else if (!activePair) {
+      activePair = await loadModulePair(target);
     }
-    const table = await conn.attach(target).head(limit);
+    const table = await attachAndHead(conn, target, activePair.chdfMod, compiled);
     console.log(JSON.stringify(extractTable(table, "remote", sqlExtra)));
     process.exit(0);
   }
   if (useLocalChdb) {
     try {
       if (!conn) {
-        const chdbMod = await loadChdb();
+        activePair = await loadModulePair(target);
+        const chdbMod = await loadChdbFromPair(activePair);
         conn = await chdbMod.connectLocal();
+      } else if (!activePair) {
+        activePair = await loadModulePair(target);
       }
-      const table = await conn.attach(target).head(limit);
+      const table = await attachAndHead(conn, target, activePair.chdfMod, compiled);
       console.log(JSON.stringify(extractTable(table, "chdb", sqlExtra)));
       process.exit(0);
     } catch (localErr) {

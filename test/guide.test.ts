@@ -613,7 +613,7 @@ test("L10 [fixture]: (#598) guide prints valid calls for the six fixed signature
     docsFile.verbs["asofJoin"]!.example,
     '.asofJoin(quotes, { on: { sym: "ticker" }, time: ["ts", "ts"], tieBreak: "unique", select: ["bid", "ask"] })',
   );
-  const asofOptLine = optionSection.find((l) => l.startsWith("asofJoin(right, opts):"));
+  const asofOptLine = optionSection.find((l) => l.startsWith("asofJoin(right, opts?):"));
   assert.ok(asofOptLine, "missing asofJoin option shape line");
   assert.ok(!asofOptLine.includes('"nearest"'), `asofJoin option line must not advertise "nearest": ${asofOptLine}`);
   assert.ok(asofOptLine.includes('direction?: "backward" | "forward"'), asofOptLine);
@@ -949,4 +949,46 @@ test("L10 [fixture]: (#622) docs.json fixes head/show/semanticOverlay drift, rem
   // Re-reset pack docs (importing ../src/guide-packs.ts registers packs on import)
   setPackDocs(Object.freeze({}));
 });
+
+test("L10 [fixture]: (#671, M-35) guide() Option Shapes, pack-docs.json, and docs.json document 0.4.0 optional role-defaulted options and dual-mode pack/ts signatures", () => {
+  const docsFile = file<DocsFile>("docs.json");
+  const packDocsFile = file<{ packs: Record<string, { summary: string; signature: string; example?: string }> }>("pack-docs.json");
+  const optionSection = under("Option Shapes");
+
+  // 1. Updated Option Shapes in src/guide.ts
+  const resampleLine = optionSection.find((l) => l.startsWith("resample(every, opts?):"));
+  assert.ok(resampleLine, "guide() Option Shapes must document resample(every, opts?)");
+  assert.ok(resampleLine.includes("on?,"), resampleLine);
+  assert.ok(resampleLine.includes("eventTime"), resampleLine);
+
+  const asofLine = optionSection.find((l) => l.startsWith("asofJoin(right, opts?):"));
+  assert.ok(asofLine, "guide() Option Shapes must document asofJoin(right, opts?)");
+  assert.ok(asofLine.includes("time?: col | [leftCol, rightCol]"), asofLine);
+  assert.ok(asofLine.includes("eventTime"), asofLine);
+
+  const rollLine = optionSection.find((l) => l.startsWith("roll(opts):"));
+  assert.ok(rollLine, "guide() Option Shapes must document roll(opts)");
+  assert.ok(rollLine.includes("preceding/following"), rollLine);
+
+  const cumLine = optionSection.find((l) => l.startsWith("cum(opts?):"));
+  assert.ok(cumLine, "guide() Option Shapes must document cum(opts?)");
+
+  // 2. All 6 ts.* helpers + summarize/rollup in docs.json document dual-mode signatures
+  for (const name of ["ts.rollingStats", "ts.ohlcv", "ts.returns", "ts.zscore", "ts.vwap", "ts.lagFeatures"] as const) {
+    const sig = docsFile.helpers[name]!.signature;
+    assert.ok(sig.startsWith(`${name}(frame, opts) | ${name}({`), `${name} signature must document dual-mode: ${sig}`);
+    assert.ok(sig.endsWith("=> FrameFn"), `${name} signature must end with => FrameFn: ${sig}`);
+  }
+  assert.ok(docsFile.helpers["ts.ohlcv"]!.signature.includes("on?,"), "ts.ohlcv must mark on? as optional (eventTime default)");
+  assert.ok(docsFile.helpers["summarize"]!.signature.includes("| summarize(spec) => FrameFn"));
+  assert.ok(docsFile.helpers["rollup"]!.signature.includes("| rollup(spec?) => FrameFn"));
+
+  // 3. All 56 single-frame dual-mode transforms in pack-docs.json document both direct and pipe forms
+  const dualEntries = Object.entries(packDocsFile.packs).filter(([, entry]) => entry.signature.includes("=> FrameFn"));
+  assert.equal(dualEntries.length, 59, `expected 56 single-frame + 3 multi-frame dual-mode entries, got ${dualEntries.length}`);
+  for (const [name, entry] of dualEntries) {
+    assert.ok(entry.signature.includes(" | ("), `${name} dual-mode signature must include direct | curried forms: ${entry.signature}`);
+  }
+});
+
 

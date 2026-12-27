@@ -330,6 +330,33 @@ function stripMethodTypeParams(text: string): string {
   return out + text.slice(pos);
 }
 
+function stripCallSigTypeParams(text: string): string {
+  const re = /(^|[{;]\s*)</g;
+  let out = "";
+  let pos = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const openIdx = m.index + m[0].length - 1;
+    let depth = 0;
+    let i = openIdx;
+    for (; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === "<") depth++;
+      else if (ch === ">") {
+        depth--;
+        if (depth === 0) break;
+      }
+    }
+    if (depth !== 0) break;
+    if (text[i + 1] === "(" && i - openIdx >= 6) {
+      out += text.slice(pos, m.index + m[1]!.length);
+      pos = i + 1;
+      re.lastIndex = pos;
+    }
+  }
+  return out + text.slice(pos);
+}
+
 function splitTopLevelArgs(text: string): string[] {
   const parts: string[] = [];
   let depth = 0;
@@ -445,7 +472,13 @@ function formatCompactSchemaHeader(columns: readonly FormulaColumnInfo[], maxInl
 
 function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | null {
   if (!symbolName) return null;
-  if (rawDisplay.includes("CatalogTable<") || rawDisplay.includes("SemanticModel<") || rawDisplay.includes("SemanticTable<")) {
+  if (
+    rawDisplay.includes("CatalogTable<") ||
+    rawDisplay.includes("TableHandle<") ||
+    rawDisplay.includes("UnopenedTable") ||
+    rawDisplay.includes("SemanticModel<") ||
+    rawDisplay.includes("SemanticTable<")
+  ) {
     return null;
   }
   const looksCallable =
@@ -471,10 +504,10 @@ function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | nul
   return hits.find((h) => h.category === "constructor" || h.category === "helper" || h.category === "pack") ?? hits[0]!;
 }
 
-const CHDF_TYPE_SIGNAL = /\b(?:Frame|LocalFrame|CatalogTable|SemanticTable|SemanticModel|RowExpr|AggExpr|Expr|ColType|CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|StringKernels|AggOps|StringAccessors|TimeAccessors|DateAccessors|ArrayAccessors|MapAccessors|BytesAccessors|JsonAccessors|TupleAccessors|FnNamespace|AggFnNamespace|QfNamespace|MacroNamespace|FuturesNamespace|OtelNamespace|AnalyticsNamespace|GenAiNamespace|OpsNamespace|TypeSpec|TypeSpecs|LawSpec|Val|Typed)\b/;
+const CHDF_TYPE_SIGNAL = /\b(?:Frame|LocalFrame|FrameLike|SameFrame|FrameFn|AnyFrame|SchemaOfFrame|CatalogTable|TableHandle|UnopenedTable|SemanticTable|SemanticModel|RowExpr|AggExpr|Expr|ColType|SchemaOfSpec|DynamicSchema|CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|StringKernels|AggOps|StringAccessors|TimeAccessors|DateAccessors|ArrayAccessors|MapAccessors|BytesAccessors|JsonAccessors|TupleAccessors|FnNamespace|AggFnNamespace|QfNamespace|MacroNamespace|FuturesNamespace|OtelNamespace|AnalyticsNamespace|GenAiNamespace|OpsNamespace|PackAssign|PackAggSchema|PackSingleFloat|PackFloatFields|PackSolverSchema|PackAsofSchema|PackNumExpr|PackIntExpr|PackFloatExpr|PackStrExpr|PackNumInput|WindowSpec|TypeSpec|TypeSpecs|LawSpec|Val|Typed)\b/;
 
 /**
- * Simplify verbose chdf TypeScript QuickInfo display text, format compact Frame/LocalFrame/Semantic
+ * Simplify verbose chdf TypeScript QuickInfo display text, format compact Frame/LocalFrame/Table/Semantic
  * schema cards when column types are provided, and enrich missing JSDoc from `chdf/guide`.
  * Returns `null` when the hover is unrelated to chdf types/symbols.
  */
@@ -487,6 +520,7 @@ export function simplifyChdfQuickInfo(
 ): { readonly display: string; readonly docs: string } | null {
   const isChdf =
     CHDF_TYPE_SIGNAL.test(rawDisplay) ||
+    Boolean(frameColumns && frameColumns.length > 0 && /\b(?:Table|TableHandle|UnopenedTable)\b/.test(rawDisplay)) ||
     Boolean(KNOWN_SCALAR_FN_DOCS[symbolName] && rawDisplay.includes("ScalarFnCall")) ||
     Boolean(KNOWN_AGG_FN_DOCS[symbolName] && rawDisplay.includes("AggFnCall"));
   if (!isChdf) return null;
@@ -495,7 +529,7 @@ export function simplifyChdfQuickInfo(
   const isFrameValue =
     isValueDisplay &&
     Boolean(frameColumns && frameColumns.length > 0) &&
-    /\b(?:Frame|LocalFrame|CatalogTable)</.test(rawDisplay);
+    /\b(?:Frame|LocalFrame|CatalogTable|TableHandle|UnopenedTable|Table)(?:<|\b)/.test(rawDisplay);
   const isSemanticTableValue =
     isValueDisplay && semanticInfo?.kind === "table" && /\bSemanticTable</.test(rawDisplay);
   const isSemanticModelValue =
@@ -506,6 +540,15 @@ export function simplifyChdfQuickInfo(
   s = replaceBalancedGeneric(s, "AggExpr", (inner) => inner.trim());
   s = replaceBalancedGeneric(s, "Expr", (inner) => inner.trim());
   s = replaceBalancedGeneric(s, "NoInfer", (inner) => inner.trim());
+  s = replaceBalancedGeneric(s, "SameFrame", () => "SameFrame");
+  s = replaceBalancedGeneric(s, "FrameFn", () => "FrameFn");
+  s = replaceBalancedGeneric(s, "SchemaOfFrame", () => "Schema");
+  s = replaceBalancedGeneric(s, "PackAggSchema", () => "Schema");
+  s = replaceBalancedGeneric(s, "PackAssign", () => "Schema");
+  s = replaceBalancedGeneric(s, "PackSingleFloat", () => "Schema");
+  s = replaceBalancedGeneric(s, "PackFloatFields", () => "Schema");
+  s = replaceBalancedGeneric(s, "PackSolverSchema", () => "Schema");
+  s = replaceBalancedGeneric(s, "PackAsofSchema", () => "Schema");
   s = replaceBalancedGeneric(s, "Frame", () =>
     isFrameValue && frameColumns ? `Frame ${formatCompactSchemaHeader(frameColumns)}` : "Frame",
   );
@@ -515,6 +558,18 @@ export function simplifyChdfQuickInfo(
   s = replaceBalancedGeneric(s, "CatalogTable", () =>
     isFrameValue && frameColumns ? `Table ${formatCompactSchemaHeader(frameColumns)}` : "Table",
   );
+  s = replaceBalancedGeneric(s, "TableHandle", () =>
+    isFrameValue && frameColumns ? `TableHandle ${formatCompactSchemaHeader(frameColumns)}` : "TableHandle",
+  );
+  s = replaceBalancedGeneric(s, "UnopenedTable", () =>
+    isFrameValue && frameColumns ? `UnopenedTable ${formatCompactSchemaHeader(frameColumns)}` : "UnopenedTable",
+  );
+  s = replaceBalancedGeneric(s, "Table", () =>
+    isFrameValue && frameColumns ? `Table ${formatCompactSchemaHeader(frameColumns)}` : "Table",
+  );
+  if (isFrameValue && frameColumns && /\b(?:TableHandle|UnopenedTable)$/.test(s)) {
+    s = `${s} ${formatCompactSchemaHeader(frameColumns)}`;
+  }
   s = replaceBalancedGeneric(s, "SemanticTable", () =>
     isSemanticTableValue && semanticInfo?.kind === "table" && semanticInfo.columns.length > 0
       ? `SemanticTable ${formatCompactSchemaHeader(semanticInfo.columns)}`
@@ -531,6 +586,7 @@ export function simplifyChdfQuickInfo(
   s = replaceBalancedGeneric(s, "Connection", () => "Connection");
   s = replaceBalancedGeneric(s, "RowOf", () => "Row");
   s = stripMethodTypeParams(s);
+  s = stripCallSigTypeParams(s);
   if (s.length > 400) {
     const cut = s.slice(0, 397);
     const boundary = Math.max(cut.lastIndexOf(", "), cut.lastIndexOf(" | "), cut.lastIndexOf(" "));
@@ -849,6 +905,62 @@ function columnsFromFrameType(checker: ts.TypeChecker, frameType: ts.Type, loc: 
   return [];
 }
 
+/** Extract column names, simplified ClickHouse types, and TS symbols from a `Schema` (`{ [col]: ColType<T, N> }`) type. */
+function columnsFromSchemaType(checker: ts.TypeChecker, schemaType: ts.Type, loc: ts.Node): FormulaColumnInfo[] {
+  if (schemaType.getStringIndexType()) return [];
+  const props = schemaType.getProperties();
+  if (!props.length) return [];
+  const out: FormulaColumnInfo[] = [];
+  for (const sym of props) {
+    if (sym.name.startsWith("__") || sym.name === "then") continue;
+    const colType = checker.getTypeOfSymbolAtLocation(sym, loc);
+    const dtypeSym = colType.getProperty("dtype");
+    if (!dtypeSym) continue;
+    const nullSym = colType.getProperty("nullable");
+    const dtStr = cleanChdfTypeAtoms(checker.typeToString(checker.getTypeOfSymbolAtLocation(dtypeSym, loc)));
+    const isNull = nullSym && checker.typeToString(checker.getTypeOfSymbolAtLocation(nullSym, loc)) === "true";
+    const typeText = isNull ? `Nullable(${dtStr})` : dtStr;
+    out.push({ name: sym.name, typeText, symbol: sym });
+  }
+  return out;
+}
+
+/** True when `type` structurally matches a chdf materialized `Table<S>` or `TableHandle<S>` / `UnopenedTable`. */
+function isChdfTableLike(type: ts.Type): boolean {
+  const isMaterializedTable = Boolean(
+    type.getProperty("numRows") && type.getProperty("columns") && type.getProperty("meta") && type.getProperty("toLocal"),
+  );
+  const isHandle = Boolean(type.getProperty("open") && type.getProperty("database") && type.getProperty("table"));
+  return isMaterializedTable || isHandle;
+}
+
+/** Extract column schema from `Frame`, `LocalFrame`, `CatalogTable`, `Table`, `TableHandle`, or `UnopenedTable` TS types. */
+function columnsFromHoverType(checker: ts.TypeChecker, type: ts.Type, loc: ts.Node): FormulaColumnInfo[] {
+  const direct = columnsFromFrameType(checker, type, loc);
+  if (direct.length) return direct;
+  if (!isChdfTableLike(type)) return [];
+
+  const openProp = type.getProperty("open");
+  if (openProp) {
+    const openType = checker.getTypeOfSymbolAtLocation(openProp, loc);
+    for (const sig of openType.getCallSignatures()) {
+      const ret = sig.getReturnType();
+      const promiseArgs = checker.getTypeArguments(ret as ts.TypeReference);
+      if (promiseArgs.length > 0 && promiseArgs[0]) {
+        const openedCols = columnsFromFrameType(checker, promiseArgs[0], loc);
+        if (openedCols.length) return openedCols;
+      }
+    }
+  }
+
+  const typeArgs = checker.getTypeArguments(type as ts.TypeReference);
+  if (typeArgs.length > 0 && typeArgs[0]) {
+    const schemaCols = columnsFromSchemaType(checker, typeArgs[0], loc);
+    if (schemaCols.length) return schemaCols;
+  }
+  return [];
+}
+
 function extractStringLiteralUnion(t: ts.Type): string[] {
   const out: string[] = [];
   const visit = (cur: ts.Type): void => {
@@ -1036,15 +1148,16 @@ export function getFormulaCompletions(
       ...(replacementSpan ? { replacementSpan } : {}),
     });
   }
-  if (tagKind === "expr") {
-    for (const r of REDUCTIONS) {
-      entries.push({
-        name: r,
-        kind: tsLib.ScriptElementKind.functionElement,
-        sortText: `2_${r}`,
-        ...(replacementSpan ? { replacementSpan } : {}),
-      });
-    }
+  // Windowed reductions (e.g. `rowNumber(desc(score)).over(sym) <= 3`, `sum(price).over(sym) > 100`)
+  // are valid inside both `expr` and `where` templates (spec/expr.ebnf, decision 0187).
+  void tagKind;
+  for (const r of REDUCTIONS) {
+    entries.push({
+      name: r,
+      kind: tsLib.ScriptElementKind.functionElement,
+      sortText: `2_${r}`,
+      ...(replacementSpan ? { replacementSpan } : {}),
+    });
   }
   for (const kw of FORMULA_KEYWORDS) {
     entries.push({
@@ -1490,8 +1603,8 @@ export function createChdfLanguageServiceProxy(
           semanticInfo = semanticModelInfoFromType(checker, checker.getTypeAtLocation(hit), hit);
         } else if (/\bSemanticTable</.test(rawDisplay)) {
           semanticInfo = semanticTableInfoFromType(checker, checker.getTypeAtLocation(hit), hit);
-        } else if (/\b(?:Frame|LocalFrame|CatalogTable)</.test(rawDisplay)) {
-          const cols = columnsFromFrameType(checker, checker.getTypeAtLocation(hit), hit);
+        } else if (/\b(?:Frame|LocalFrame|CatalogTable|TableHandle|UnopenedTable|Table)(?:<|\b)/.test(rawDisplay)) {
+          const cols = columnsFromHoverType(checker, checker.getTypeAtLocation(hit), hit);
           if (cols.length) frameColumns = cols;
         }
       }
@@ -1516,9 +1629,28 @@ export function createChdfLanguageServiceProxy(
       const hit = findNodeAtPosition(tsLib, sf, position);
       const formulaCtx = findEnclosingFormulaTemplate(tsLib, hit, position, checker);
       if (formulaCtx) {
+        const tplStart = formulaCtx.tagged.template.getStart() + 1;
+        const beforeCursor = sf.text.slice(tplStart, position);
+        const dotScopeMatch = /\)\s*\.\s*([A-Za-z0-9_]*)$/.exec(beforeCursor);
+        if (dotScopeMatch) {
+          const partial = dotScopeMatch[1] ?? "";
+          const scopeSpan: ts.TextSpan = { start: position - partial.length, length: partial.length };
+          const scopes = ["over", "cum", "roll", "where", "distinct"];
+          return {
+            isGlobalCompletion: false,
+            isMemberCompletion: true,
+            isNewIdentifierLocation: false,
+            entries: scopes.map((name) => ({
+              name,
+              kind: tsLib.ScriptElementKind.memberFunctionElement,
+              sortText: `0_${name}`,
+              replacementSpan: scopeSpan,
+            })),
+          };
+        }
         const columns = extractActiveColumns(tsLib, checker, formulaCtx.tagged);
         let start = position;
-        while (start > formulaCtx.tagged.template.getStart() + 1 && /[A-Za-z0-9_.]/.test(sf.text[start - 1] ?? "")) start--;
+        while (start > tplStart && /[A-Za-z0-9_.]/.test(sf.text[start - 1] ?? "")) start--;
         const replacementSpan: ts.TextSpan = { start, length: position - start };
         return {
           isGlobalCompletion: false,
