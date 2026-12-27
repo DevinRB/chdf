@@ -1,0 +1,26 @@
+-- roles-advisor-semantic-ergonomics: Which recent merged pull requests with milestones survive a lossless temporal DateTime64 cast with clock roles intact via SemanticTable.select() options?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, pulls)
+--     .join(scan(chdf, issues).select(number: number, milestone: milestone).rename(number: closes), on: ['closes'], expect: 'm:1', how: 'left', suffix: '__issue')
+--     .filter(state.eq('merged':Enum8('open' = 1, 'merged' = 2, 'closed' = 3)), milestone.isNull().not())
+--     .select(number: number, milestone: milestone, created_at: created_at)
+--     .sortBy(created_at.desc(), number.asc())
+--     .limit(10)
+--     .withRoles(eventTime: 'created_at', tieBreakSeq: 'number')
+--     .assign(created_at: created_at.cast(DateTime64(3, 'UTC')))
+--     .filter(created_at.ge(ago(365d)).and(created_at.lt(now())))
+--     .assign(milestone: case([milestone.isNull(), 'none':String], else: milestone))
+--     .sortBy(created_at.desc(), number.asc())
+-- plan dadfd7ed619ffa8ec992a1c0419f7863
+SELECT _chdf_5.`_chdf_a0` AS `number`, ifNull(_chdf_5.`_chdf_a1`, {_chdf_p2:String}) AS `milestone`, _chdf_5.`_chdf_a2` AS `created_at` FROM (SELECT _chdf_2.`_chdf_l0` AS `_chdf_a0`, if(_chdf_3.`_chdf_seen` = 1, _chdf_3.`_chdf_r1`, NULL) AS `_chdf_a1`, toDateTime64(_chdf_2.`_chdf_l1`, 3, {_chdf_p1:String}) AS `_chdf_a2`, _chdf_2.`_chdf_l1` AS `_chdf_a3`, _chdf_2.`_chdf_l0` AS `_chdf_a4` FROM (SELECT _chdf_0.`number` AS `_chdf_l0`, _chdf_0.`created_at` AS `_chdf_l1`, _chdf_0.`closes` AS `_chdf_l2` FROM `chdf`.`pulls` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String})) AS _chdf_2 ALL LEFT JOIN (SELECT _chdf_1.`number` AS `_chdf_r0`, _chdf_1.`milestone` AS `_chdf_r1`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`issues` AS _chdf_1) AS _chdf_3 ON (_chdf_2.`_chdf_l2` = _chdf_3.`_chdf_r0`) WHERE (NOT (if(_chdf_3.`_chdf_seen` = 1, _chdf_3.`_chdf_r1`, NULL) IS NULL)) ORDER BY _chdf_2.`_chdf_l1` DESC NULLS LAST, _chdf_2.`_chdf_l0` ASC NULLS LAST LIMIT 10) AS _chdf_5 WHERE ((_chdf_5.`_chdf_a2` >= {_chdf_ago0:DateTime64(9, 'UTC')}) AND (_chdf_5.`_chdf_a2` < {_chdf_now:DateTime64(9, 'UTC')})) ORDER BY _chdf_5.`_chdf_a2` DESC NULLS LAST, _chdf_5.`_chdf_a0` ASC NULLS LAST
+-- _chdf_p0 String = "merged"
+-- _chdf_p1 String = "UTC"
+-- _chdf_p2 String = "none"
+-- _chdf_ago0 DateTime64(9, 'UTC') = "1764072000000000000"
+-- _chdf_now DateTime64(9, 'UTC') = "1795608000000000000"
+-- on the fixture:
+--   number	milestone	created_at
+--   13	M0	2026-11-22 08:00:00.000
+--   12	M0	2026-11-21 09:00:00.000

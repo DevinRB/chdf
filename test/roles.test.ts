@@ -56,7 +56,7 @@ const NOT_BUILT: Readonly<Record<string, () => unknown>> = {};
 test("L12, L12/time [property]: generated role propagations match spec/data/verbs.json and report every dropped role once at the dropping verb", () => {
   const rows = [...verbs.verbs.map((row) => row.name), ...verbs.propagation.map((row) => row.name)];
   // The oracle was written against these words. When a cell of the table changes, update test/roles.ts first, then re-pin this hash.
-  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "eaf012df4593329f458c6d6b1a8ceea4", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
+  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "7c0f247e69f7d12c76e48dc73a8cd88f", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
 
   const reached: Record<string, number> = {};
   // What the cases held. Each is a way a rule can show, and a generator that stops reaching one fails below.
@@ -448,7 +448,11 @@ test("§8.1, §8.5: last() defaults to the frame's eventTime role and fails with
   assert.equal(bytes(frame.last("1h")), bytes(frame.last("1h", { on: "ts" })));
   // The role as the frame has it where the verb is called: under its new name after a rename, and gone after a drop.
   assert.equal(bytes(frame.rename({ ts: "at" }).last("1h")), bytes(frame.rename({ ts: "at" }).last("1h", { on: "at" })));
-  for (const none of [frame.drop("ts"), trades({}), tableRef("m", "t", { ts: t.DateTime64(3, "UTC") })]) {
+  assert.equal(
+    refusal(() => frame.drop("ts").last("1h"))?.message,
+    'E-ROLE: last() requires a time column, but no { on } option was passed and the frame has no eventTime role (eventTime "ts" was dropped at verb 1: "ts" is dropped). Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).',
+  );
+  for (const none of [trades({}), tableRef("m", "t", { ts: t.DateTime64(3, "UTC") })]) {
     assert.equal(refusal(() => none.last("1h"))?.message, "E-ROLE: last() requires a time column, but no { on } option was passed and the frame has no eventTime role. Pass { on }, or declare the eventTime role with withRoles({ eventTime: column }).");
   }
 });
@@ -2094,4 +2098,184 @@ test("L11, L12 [fixture]: (#661) qualify/filter/sortBy window expressions enforc
   assert.deepEqual(pinnedRenamed.roles().roles.measures, [["grand", { kind: "additive", unitMultiplier: 1 }]]);
 });
 
+test("§8.1, L11, L12 [fixture]: lossless temporal cast() preserves clock roles, tieBreakSeq, uniqueOrder, validInterval, assumedLag, and lateness across Frame, loadPlan, and LocalFrame while lossy casts drop them (#674, decision 0226)", () => {
+  const snap = snapshotOf([
+    {
+      ...table("m674", "events", [
+        ["sym", "String"],
+        ["d", "Date"],
+        ["ts", "DateTime('UTC')"],
+        ["ka", "DateTime64(3, 'UTC')"],
+        ["rec", "LowCardinality(Date)"],
+        ["seq", "UInt64"],
+        ["px", "Float64"],
+      ]),
+      roles: {
+        inferred: {},
+        annotated: {
+          entityKeys: ["sym"],
+          eventTime: "ts",
+          tieBreakSeq: "seq",
+          uniqueOrder: true,
+          knownAt: { column: "ka" },
+          recordedAt: { column: "rec" },
+          assumedLag: { kind: "fixed", ns: "60000000000" },
+          lateness: { kind: "fixed", ns: "300000000000" },
+        },
+      },
+    },
+  ]);
+  const cat = catalog(snap) as any;
+  const ev = cat.db.m674.events as any;
 
+  // 1. Lossless widening casts preserve all clock roles, tieBreakSeq, uniqueOrder, assumedLag, and lateness with zero drops.
+  const widened = ev
+    .cast({
+      ts: t.DateTime64(3, "UTC"),
+      ka: t.Nullable(t.DateTime64(6, "UTC")),
+      rec: t.Date32,
+    })
+    .assign((r: any) => ({ ts: r.ts.cast(t.DateTime64(6, "UTC")) }));
+  assert.equal(widened.roles().roles.eventTime, "ts");
+  assert.equal(widened.roles().roles.tieBreakSeq, "seq");
+  assert.equal(widened.roles().roles.uniqueOrder, true);
+  assert.deepEqual(widened.roles().roles.knownAt, { column: "ka" });
+  assert.deepEqual(widened.roles().roles.recordedAt, { column: "rec" });
+  assert.deepEqual(widened.roles().roles.assumedLag, { kind: "fixed", ns: "60000000000" });
+  assert.deepEqual(widened.roles().roles.lateness, { kind: "fixed", ns: "300000000000" });
+  assert.deepEqual(widened.roles().dropped, []);
+  // Downstream role-defaulted last() works without explicit { on } after lossless cast.
+  assert.doesNotThrow(() => widened.last("1h").sql({ now: "2026-01-02T00:00:00Z" }));
+
+  // Date -> Date32 direct cast preserves eventTime & uniqueOrder; resampled DateTime -> DateTime64(3) preserves eventTime & validInterval.
+  const dailyBase = tableRef("m674", "daily", { sym: t.String, d: t.Date, px: t.Float64 })
+    .withRoles({ entityKeys: ["sym"], eventTime: "d", uniqueOrder: true });
+  const dailyDate32 = dailyBase.select((r) => ({ sym: r.sym, d32: r.d.cast(t.Date32), px: r.px }));
+  assert.equal(dailyDate32.roles().roles.eventTime, "d32");
+  assert.equal(dailyDate32.roles().roles.uniqueOrder, true);
+  const resampled = dailyBase
+    .resample("1d", { on: "d", by: "sym" })
+    .agg((r) => ({ px: r.px.mean() }))
+    .select((r) => ({ sym: r.sym, d64: r.d.cast(t.DateTime64(3, "UTC")), px: r.px }));
+  assert.equal(resampled.roles().roles.eventTime, "d64");
+  assert.deepEqual(resampled.roles().roles.validInterval, { column: "d64", step: { kind: "fixed", ns: "86400000000000" }, label: "left" });
+
+  // L12 parity: loadPlan(q.toIR()) recovers exact same roles as builder.
+  const reloadedWidened = cat.frame(read(bytes(widened)));
+  assert.deepEqual(reloadedWidened.roles(), widened.roles());
+
+  // 2. Lossy casts MUST drop clock roles and dependent tieBreakSeq/uniqueOrder/assumedLag/lateness with RoleDrop entries.
+  const lossyCases: readonly [string, any, "eventTime" | "knownAt" | "recordedAt", boolean][] = [
+    ["DateTime64(3) -> DateTime", ev.cast({ ka: t.DateTime("UTC") }), "knownAt", false],
+    ["DateTime64(3) -> DateTime64(0)", ev.cast({ ka: t.DateTime64(0, "UTC") }), "knownAt", false],
+    ["DateTime -> Date32", ev.cast({ ts: t.Date32 }), "eventTime", true],
+    ["DateTime -> Date", ev.cast({ ts: t.Date }), "eventTime", false],
+    ["DateTime -> String", ev.cast({ ts: t.String }), "eventTime", true],
+    ["Date32 -> Date", ev.cast({ rec: t.Date32 }).cast({ rec: t.Date }), "recordedAt", false],
+    ["Nullable -> non-Nullable", ev.cast({ ka: t.Nullable(t.DateTime64(3, "UTC")) }).cast({ ka: t.DateTime64(3, "UTC") }), "knownAt", true],
+  ];
+  for (const [label, q, droppedRole, sqlValid] of lossyCases) {
+    const r = q.roles();
+    if (droppedRole === "eventTime") {
+      assert.equal(r.roles.eventTime, undefined, `${label}: must drop eventTime`);
+      assert.equal(r.roles.tieBreakSeq, undefined, `${label}: must drop tieBreakSeq`);
+      assert.equal(r.roles.uniqueOrder, undefined, `${label}: must drop uniqueOrder`);
+      assert.ok(r.dropped.some((d: any) => d.role === "eventTime"), `${label}: must record eventTime RoleDrop`);
+    } else if (droppedRole === "recordedAt") {
+      assert.equal(r.roles.recordedAt, undefined, `${label}: must drop recordedAt`);
+      assert.ok(r.dropped.some((d: any) => d.role === "recordedAt"), `${label}: must record recordedAt RoleDrop`);
+    } else {
+      assert.equal(r.roles.knownAt, undefined, `${label}: must drop knownAt`);
+      assert.ok(r.dropped.some((d: any) => d.role === "knownAt"), `${label}: must record knownAt RoleDrop`);
+    }
+    if (sqlValid) {
+      assert.deepEqual(cat.frame(read(bytes(q))).roles(), r, `${label}: loadPlan parity`);
+      assert.deepEqual(rolesOf(read(bytes(q)), snap), r, `${label}: loadPlan rolesOf parity`);
+    }
+  }
+
+  // 3. LocalFrame parity for lossless vs lossy temporal casts.
+  const localEv = toLocal(
+    fromRows(
+      [{ sym: "AAPL", ts: new Date("2026-01-01T00:00:00Z"), ka: new Date("2026-01-01T00:01:00Z"), seq: 1n, px: 100 }],
+      { columns: { sym: t.String, ts: t.DateTime("UTC"), ka: t.DateTime64(3, "UTC"), seq: t.UInt64, px: t.Float64 } },
+    ),
+  ).withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq", uniqueOrder: true, knownAt: { column: "ka" } });
+  const localWidened = localEv.cast({ ts: t.DateTime64(6, "UTC"), ka: t.Nullable(t.DateTime64(6, "UTC")) });
+  assert.equal(localWidened.roles().roles.eventTime, "ts");
+  assert.equal(localWidened.roles().roles.tieBreakSeq, "seq");
+  assert.equal(localWidened.roles().roles.uniqueOrder, true);
+  assert.deepEqual(localWidened.roles().roles.knownAt, { column: "ka" });
+  const localLossy = localEv.cast({ ts: t.Date32 });
+  assert.equal(localLossy.roles().roles.eventTime, undefined);
+  assert.ok(localLossy.roles().dropped.some((d) => d.role === "eventTime"));
+});
+
+test("§8.1, L12 [fixture]: E-ROLE diagnostics surface upstream RoleDrop verb index and reason across Frame and LocalFrame (#674, decision 0226)", () => {
+  const base = tableRef("m674", "t_drop", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    ka: t.DateTime64(3, "UTC"),
+    rec: t.DateTime64(3, "UTC"),
+    seq: t.UInt64,
+    bal: t.Float64,
+    px: t.Float64,
+  }).withRoles({
+    entityKeys: ["sym"],
+    eventTime: "ts",
+    tieBreakSeq: "seq",
+    knownAt: { column: "ka" },
+    recordedAt: { column: "rec" },
+    measures: [["bal", { kind: "snapshot", entityKey: ["sym"] }]],
+  });
+  const right = tableRef("m674", "r_drop", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    ka: t.DateTime64(3, "UTC"),
+    rec: t.DateTime64(3, "UTC"),
+  }).withRoles({ eventTime: "ts", knownAt: { column: "ka" }, recordedAt: { column: "rec" } });
+
+  const expectDropNote = (label: string, fn: () => unknown, roleRe: RegExp) => {
+    const err = refusal(fn);
+    assert.equal(err?.code, "E-ROLE", `${label}: expected E-ROLE, got ${err?.code}`);
+    assert.match(err!.message, roleRe, `${label}: message should surface upstream RoleDrop: ${err!.message}`);
+    assert.match(err!.message, /was dropped at verb \d+:/, `${label}: message should include verb index: ${err!.message}`);
+  };
+
+  expectDropNote("last() after drop(ts)", () => base.drop("ts").last("1h"), /eventTime "ts"/);
+  expectDropNote("resample() after lossy cast(ts -> Date32)", () => base.cast({ ts: t.Date32 }).resample("1h"), /eventTime "ts"/);
+  expectDropNote("latestBy() after drop(sym)", () => base.drop("sym").latestBy(), /entityKeys "sym"/);
+  expectDropNote("latestBy({ key }) after drop(ts)", () => base.drop("ts").latestBy({ key: "sym" }), /eventTime "ts"/);
+  expectDropNote("asofJoin() after drop(ts)", () => base.drop("ts").asofJoin(right, { on: "sym" }), /eventTime "ts"/);
+  expectDropNote("join({ knownAt: 'later' }) after drop(ka)", () => base.drop("ka").join(right, { on: "sym", knownAt: "later" }), /knownAt "ka"/);
+  expectDropNote("join({ recordedAt: 'later' }) after drop(rec)", () => base.drop("rec").join(right, { on: "sym", recordedAt: "later" }), /recordedAt "rec"/);
+  expectDropNote("roll({ window }) after drop(ts)", () => base.drop("ts").assign((r) => ({ s: r.px.sum().roll({ window: "1h" }) })), /eventTime "ts"/);
+  expectDropNote("windowFunnel() after drop(ts)", () => base.drop("ts").agg((r) => ({ wf: windowFunnel({ window: "1h", conditions: [r.px.gt(0), r.px.gt(1)] }) })), /eventTime "ts"/);
+  expectDropNote("snapshot sum() after drop(ts)", () => base.drop("ts").groupBy("sym").agg((r) => ({ s: r.bal.sum() })).sql(), /eventTime "ts"/);
+
+  // Never-declared frame MUST NOT invent a bogus "was dropped" parenthetical.
+  const plain = tableRef("m674", "plain", { sym: t.String, px: t.Float64 });
+  const plainErr = refusal(() => plain.last("1h"));
+  assert.equal(plainErr?.code, "E-ROLE");
+  assert.doesNotMatch(plainErr!.message, /was dropped at verb/);
+
+  // LocalFrame parity for upstream RoleDrop surfacing in E-ROLE.
+  const localBase = toLocal(
+    fromRows(
+      [{ sym: "AAPL", ts: new Date("2026-01-01T00:00:00Z"), ka: new Date("2026-01-01T00:01:00Z"), seq: 1n, px: 100 }],
+      { columns: { sym: t.String, ts: t.DateTime64(3, "UTC"), ka: t.DateTime64(3, "UTC"), seq: t.UInt64, px: t.Float64 } },
+    ),
+  ).withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq", knownAt: { column: "ka" } });
+  const localRight = toLocal(
+    fromRows(
+      [{ sym: "AAPL", ts: new Date("2026-01-01T00:00:00Z"), ka: new Date("2026-01-01T00:02:00Z") }],
+      { columns: { sym: t.String, ts: t.DateTime64(3, "UTC"), ka: t.DateTime64(3, "UTC") } },
+    ),
+  ).withRoles({ eventTime: "ts", knownAt: { column: "ka" } });
+
+  expectDropNote("LocalFrame.last after drop(ts)", () => localBase.drop("ts").last("1h"), /eventTime "ts"/);
+  expectDropNote("LocalFrame.resample after lossy cast", () => localBase.cast({ ts: t.Date32 }).resample("1h"), /eventTime "ts"/);
+  expectDropNote("LocalFrame.latestBy after drop(sym)", () => localBase.drop("sym").latestBy(), /entityKeys "sym"/);
+  expectDropNote("LocalFrame.asofJoin after drop(ts)", () => localBase.drop("ts").asofJoin(localRight, { on: "sym" }), /eventTime "ts"/);
+  expectDropNote("LocalFrame.join({ knownAt: 'later' }) after drop(ka)", () => localBase.drop("ka").join(localRight, { on: "sym", knownAt: "later" }), /knownAt "ka"/);
+});

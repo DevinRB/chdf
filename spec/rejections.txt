@@ -263,7 +263,7 @@ TS2769  TableSemanticDef.unique constrains column names to keyof S & string
 TS2322  inline createModel() catches misspelled measure name on summarize()
 TS2769  curried summarize() output rejects unknown columns
 TS2769  curried rollup() output rejects unlisted columns
-TS2345  SemanticTable.select() rejects unknown column/dimension/relation path
+TS2769  SemanticTable.select() rejects unknown column/dimension/relation path
 TS2345  AggValue is still rejected in where templates after widening WhereInterpolation
 TS2339  quantiles is numeric-only
 TS2339  unpivoted column is removed from output schema
@@ -319,3 +319,7 @@ TS2353  plain object is rejected for non-string Map key type Int64
 TS2322  wrong element type in positional Tuple literal
 TS2345  wrong arity in positional Tuple literal
 TS2345  missing field in named Tuple literal
+TS2769  SemanticTable.select() array form rejects unknown option keys
+TS2769  SemanticTable.select() variadic form rejects unknown option keys
+TS2769  SemanticTable.select() array form rejects unknown column/relation path
+TS2769  SemanticTable.select() rejects non-numeric limit option

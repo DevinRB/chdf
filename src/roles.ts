@@ -133,9 +133,12 @@ export function safeTemporalCastChain(fromRt: RType | undefined, castsOuterToInn
   return true;
 }
 
-type AllowTemporalCast = (fromCol: string, castsOuterToInner: readonly string[]) => boolean;
+export type AllowTemporalCast = (fromCol: string, castsOuterToInner: readonly string[]) => boolean;
 
-function makeAllowTemporalCast(inputCols?: readonly { readonly name: string; readonly rt: RType }[]): AllowTemporalCast | undefined {
+/** Clock and temporal-order roles preserved across lossless temporal `cast()` conversions (decision 0226). */
+const CLOCK_ROLES: ReadonlySet<Key> = new Set(["eventTime", "knownAt", "recordedAt", "tieBreakSeq", "validInterval"]);
+
+export function makeAllowTemporalCast(inputCols?: readonly { readonly name: string; readonly rt: RType }[]): AllowTemporalCast | undefined {
   return inputCols
     ? (fromCol, casts) => {
         const c = inputCols.find((x) => x.name === fromCol);
@@ -179,7 +182,7 @@ function peelColTemporal(value: Node, allowCast?: AllowTemporalCast): Node {
   return value;
 }
 
-function temporalColOf(value: Node | undefined, allowCast?: AllowTemporalCast): string | undefined {
+export function temporalColOf(value: Node | undefined, allowCast?: AllowTemporalCast): string | undefined {
   if (!value) return undefined;
   const peeled = peelColTemporal(value, allowCast);
   return peeled.kind === "col" ? peeled.name : undefined;
@@ -586,8 +589,8 @@ function fixed(root: Node): boolean {
 }
 
 /** The output that is `max` of `column` over every row of its group: when the group has all happened, and when all of it is known. */
-const latest = (measures: readonly Named[], column: string): string | undefined =>
-  measures.find(([, m]) => m.kind === "agg" && m.kernel === "max" && !m.where && columnOf(m.args[0]) === column)?.[0];
+const latest = (measures: readonly Named[], column: string, allowCast?: AllowTemporalCast): string | undefined =>
+  measures.find(([, m]) => m.kind === "agg" && m.kernel === "max" && !m.where && temporalColOf(m.args[0], allowCast) === column)?.[0];
 
 /** Companion and qualifier columns on `measure` must be either grouped or pinned when aggregating values (§8.1, `E-ROLE`). */
 export function checkCompanions(name: string, column: string, measure: Measure, allowedCols: ReadonlySet<string>): void {
@@ -599,12 +602,14 @@ export function checkCompanions(name: string, column: string, measure: Measure, 
 }
 
 /** A measure aggregated against its kind does not compile (§8.1, `E-ROLE`). */
-function admit(name: string, kernel: string, weight: Node | undefined, column: string, measure: Measure, instant: boolean, allowedCols: ReadonlySet<string>): void {
+function admit(name: string, kernel: string, weight: Node | undefined, column: string, measure: Measure, instant: boolean, allowedCols: ReadonlySet<string>, eventTimeDrop?: string): void {
   if (measure.kind === "nonAdditive" && /^(sum|mean|ewm|wavg)$/.test(kernel)) {
     fail("E-ROLE", `Measure ${quote(name)} cannot apply ${kernel}() to column ${quote(column)}, which is non-additive${measure.reason ? ` (${measure.reason})` : ""}.`);
   }
   // A level summed at one instant, the event time a group key, is a total across entities, and carries no role (decision 0057).
-  if (measure.kind === "snapshot" && kernel === "sum" && !instant) fail("E-ROLE", `Measure ${quote(name)} sums snapshot column ${quote(column)}: snapshots can only be summed at a single instant (with eventTime in the group keys).`);
+  if (measure.kind === "snapshot" && kernel === "sum" && !instant) {
+    fail("E-ROLE", `Measure ${quote(name)} sums snapshot column ${quote(column)}: snapshots can only be summed at a single instant (with eventTime in the group keys${eventTimeDrop ? `; ${eventTimeDrop}` : ""}).`);
+  }
   if (measure.kind === "ratio" && /^(sum|mean|ewm|wavg)$/.test(kernel) && !(kernel === "wavg" && columnOf(weight, "numeric") === measure.denominator)) {
     fail("E-ROLE", `Measure ${quote(name)} cannot apply ${kernel}() to ratio column ${quote(column)} (${quote(measure.numerator)} / ${quote(measure.denominator)}).`);
   }
@@ -612,7 +617,7 @@ function admit(name: string, kernel: string, weight: Node | undefined, column: s
 }
 
 /** Check every `agg` leaf inside `root` against `measures` for `E-ROLE` (§8.1, decision 0090). */
-function checkAggs(name: string, root: Node, measures: ReadonlyMap<string, Measure>, instant: boolean, allowedCols: ReadonlySet<string>): void {
+function checkAggs(name: string, root: Node, measures: ReadonlyMap<string, Measure>, instant: boolean, allowedCols: ReadonlySet<string>, eventTimeDrop?: string): void {
   if (!measures.size) return;
   const todo: unknown[] = [root];
   const seen = new WeakSet<object>();
@@ -630,7 +635,7 @@ function checkAggs(name: string, root: Node, measures: ReadonlyMap<string, Measu
       const [arg, weight] = n.args;
       const column = columnOf(arg, "any");
       const of = column === undefined ? undefined : measures.get(column);
-      if (of) admit(name, n.kernel, weight, column!, of, instant, allowedCols);
+      if (of) admit(name, n.kernel, weight, column!, of, instant, allowedCols, eventTimeDrop);
       else if (!/^(count|nunique)$/.test(n.kernel)) {
         const inner = unwrapNode(arg, "numeric");
         if (inner?.kind === "bin") {
@@ -817,7 +822,7 @@ export function derivedRoleAdvisories(node: PlanNode, from: Facts): readonly str
 }
 
 /** Check every `window` expression inside a projection, filter/qualify predicate, or sort key for `E-ROLE` (§8.1, decision 0090). */
-function checkWindowRoles(name: string, root: Node, measures: ReadonlyMap<string, Measure>, eventTime: string | undefined, pinned: ReadonlySet<string>): void {
+function checkWindowRoles(name: string, root: Node, measures: ReadonlyMap<string, Measure>, eventTime: string | undefined, pinned: ReadonlySet<string>, eventTimeDrop?: string): void {
   if (!measures.size) return;
   const todo: unknown[] = [root];
   const seen = new WeakSet<object>();
@@ -835,7 +840,7 @@ function checkWindowRoles(name: string, root: Node, measures: ReadonlyMap<string
       // Snapshot sum is admitted at one instant only: over({ by }) partitioned on eventTime (decision 0057, 0090).
       const byCols = n.scope.by.map((b) => columnOf(b)).filter((c): c is string => c !== undefined);
       const instant = n.scope.kind === "over" && eventTime !== undefined && (byCols.includes(eventTime) || pinned.has(eventTime));
-      checkAggs(name, n.body, measures, instant, new Set<string>([...pinned, ...byCols]));
+      checkAggs(name, n.body, measures, instant, new Set<string>([...pinned, ...byCols]), eventTimeDrop);
       continue;
     }
     for (const inner of Array.isArray(part) ? part : Object.values(part)) todo.push(inner);
@@ -847,19 +852,28 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
   const hasModifier = node.modifier !== undefined;
   const modLabel = node.modifier === "rollup" ? "withRollup()" : "withCube()";
   // A key that is a column and nothing else is that column, under the key's name.
+  // Lossless temporal casts also preserve clock-role group keys (decision 0226).
   const kept = new Map<string, string>();
+  const keptTemporal = new Map<string, string>();
   for (const [name, key] of node.keys) {
     const column = columnOf(key);
+    const temporalCol = temporalColOf(key, allowCast);
     if (column !== undefined && (!kept.has(column) || name === column)) kept.set(column, name);
+    if (temporalCol !== undefined && (!keptTemporal.has(temporalCol) || name === temporalCol)) keptTemporal.set(temporalCol, name);
   }
   const carriedKeys = hasModifier ? new Map<string, string>() : kept;
+  const carriedTemporalKeys = hasModifier ? new Map<string, string>() : keptTemporal;
   const bucket = node.bucket?.on.kind === "col" ? node.bucket.on.name : undefined;
   const { out, inferred, drops } = carry(
     from,
     verb,
-    (column, role) => (role === "eventTime" && bucket !== undefined ? bucket : carriedKeys.get(column) ?? (role === "eventTime" || role === "knownAt" || role === "recordedAt" ? latest(node.measures, column) : undefined)),
     (column, role) =>
-      hasModifier && kept.has(column)
+      role === "eventTime" && bucket !== undefined
+        ? bucket
+        : (CLOCK_ROLES.has(role) ? carriedTemporalKeys.get(column) : carriedKeys.get(column)) ??
+          (role === "eventTime" || role === "knownAt" || role === "recordedAt" ? latest(node.measures, column, allowCast) : undefined),
+    (column, role) =>
+      hasModifier && (kept.has(column) || (CLOCK_ROLES.has(role) && keptTemporal.has(column)))
         ? `${modLabel} null-fills group key ${quote(column)} in subtotal and grand-total rows.`
         : role === "eventTime" || role === "knownAt" || role === "recordedAt"
           ? `${quote(column)} is neither a group key nor aggregated with max().`
@@ -883,7 +897,7 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
     }
   }
   // Only as a key (without rollup/cube subtotals) is the event time the time of every row of the group.
-  const asKey = !hasModifier && bucket === undefined && roles.eventTime !== undefined && kept.has(roles.eventTime);
+  const asKey = !hasModifier && bucket === undefined && roles.eventTime !== undefined && keptTemporal.has(roles.eventTime);
   const singleInstant = asKey || (bucket === undefined && roles.eventTime !== undefined && from.pinned.has(roles.eventTime));
   for (const key of TIMED) {
     if (out[key] === undefined || asKey) continue;
@@ -900,10 +914,11 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
   }
   const before = new Map(roles.measures ?? []);
   const allowedCols = new Set<string>([...(hasModifier ? [] : kept.keys()), ...from.pinned]);
+  const eventTimeDrop = roles.eventTime === undefined ? roleDropNote(from, ["eventTime"]) : undefined;
   const carried = new Set<string>();
   const measures: (readonly [string, Measure])[] = [];
   for (const [name, m] of node.measures) {
-    checkAggs(name, m, before, singleInstant, allowedCols);
+    checkAggs(name, m, before, singleInstant, allowedCols, eventTimeDrop);
     if (hasModifier || m.kind !== "agg") continue;
     const [arg] = m.args;
     const column = columnOf(arg, "numeric");
@@ -937,37 +952,45 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
   if (!hasModifier) {
     for (const [name, key] of node.keys) {
       const srcCol = temporalColOf(key, allowCast);
+      if (srcCol !== undefined && from.pinned.has(srcCol)) nextPinned.add(name);
       if (srcCol !== undefined && from.boundedCols.has(srcCol)) nextBounded.add(name);
     }
   }
-  return after(from, verb, out, inferred, drops, from.bounded, from.folded, nextPinned, from.boundedRecorded, from.foldedRecorded, nextBounded);
+  return after(from, verb, out, inferred, drops, out.knownAt !== undefined && from.bounded, from.folded, nextPinned, out.recordedAt !== undefined && from.boundedRecorded, from.foldedRecorded, nextBounded);
 }
 
 function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb: number, allowCast?: AllowTemporalCast): Facts {
   const select = node.mode === "select";
   // In `select`, a column remains where an output is that column and nothing else: under its own name if one is, and else the
   // first. In `assign`, unless it is given a value that is not its own. Pure numeric casts preserve measure roles so casting
-  // a measure cannot bypass downstream `E-ROLE` checks; any cast preserves identifier scheme roles.
+  // a measure cannot bypass downstream `E-ROLE` checks; any cast preserves identifier scheme roles; lossless temporal casts
+  // (`safeTemporalCastChain`) preserve clock and temporal-order roles (decision 0226).
   const kept = new Map<string, string>();
   const keptMeasure = new Map<string, string>();
   const keptId = new Map<string, string>();
+  const keptTemporal = new Map<string, string>();
   const assigned = new Set<string>();
   const assignedMeasure = new Set<string>();
   const assignedId = new Set<string>();
+  const assignedTemporal = new Set<string>();
   const before = new Map(from.roles.measures ?? []);
+  const eventTimeDrop = from.roles.eventTime === undefined ? roleDropNote(from, ["eventTime"]) : undefined;
   for (const [name, value] of node.exprs) {
-    checkWindowRoles(name, value, before, from.roles.eventTime, from.pinned);
+    checkWindowRoles(name, value, before, from.roles.eventTime, from.pinned, eventTimeDrop);
     const column = columnOf(value);
     const measureCol = columnOf(value, "numeric");
     const idCol = columnOf(value, "any");
+    const temporalCol = temporalColOf(value, allowCast);
     if (!select) {
       if (column !== name) assigned.add(name);
       if (measureCol !== name) assignedMeasure.add(name);
       if (idCol !== name) assignedId.add(name);
+      if (temporalCol !== name) assignedTemporal.add(name);
     } else {
       if (column !== undefined && (!kept.has(column) || name === column)) kept.set(column, name);
       if (measureCol !== undefined && (!keptMeasure.has(measureCol) || name === measureCol)) keptMeasure.set(measureCol, name);
       if (idCol !== undefined && (!keptId.has(idCol) || name === idCol)) keptId.set(idCol, name);
+      if (temporalCol !== undefined && (!keptTemporal.has(temporalCol) || name === temporalCol)) keptTemporal.set(temporalCol, name);
     }
   }
   const to = (column: string, role: Key): string | undefined =>
@@ -975,7 +998,9 @@ function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb
       ? select ? keptMeasure.get(column) : assignedMeasure.has(column) ? undefined : column
       : role === "identifiers"
         ? select ? keptId.get(column) : assignedId.has(column) ? undefined : column
-        : select ? kept.get(column) : assigned.has(column) ? undefined : column;
+        : CLOCK_ROLES.has(role)
+          ? select ? keptTemporal.get(column) : assignedTemporal.has(column) ? undefined : column
+          : select ? kept.get(column) : assigned.has(column) ? undefined : column;
   const { out, inferred, drops } = carry(
     from,
     verb,
@@ -1013,9 +1038,10 @@ function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb
   }
   for (const [name, value] of node.exprs) {
     const srcCol = temporalColOf(value, allowCast);
+    if (srcCol !== undefined && from.pinned.has(srcCol)) nextPinned.add(name);
     if (srcCol !== undefined && from.boundedCols.has(srcCol)) nextBounded.add(name);
   }
-  return after(from, verb, out, inferred, drops, from.bounded, from.folded, nextPinned, from.boundedRecorded, from.foldedRecorded, nextBounded);
+  return after(from, verb, out, inferred, drops, out.knownAt !== undefined && from.bounded, from.folded, nextPinned, out.recordedAt !== undefined && from.boundedRecorded, from.foldedRecorded, nextBounded);
 }
 
 const sameVal = (a: unknown, b: unknown): boolean => canonicalText(a ?? null) === canonicalText(b ?? null);
@@ -1353,8 +1379,9 @@ export function step(
     case "filter": {
       const before = new Map(from.roles.measures ?? []);
       if (before.size) {
+        const eventTimeDrop = from.roles.eventTime === undefined ? roleDropNote(from, ["eventTime"]) : undefined;
         for (const predicate of node.predicates) {
-          checkWindowRoles("filter", predicate, before, from.roles.eventTime, from.pinned);
+          checkWindowRoles("filter", predicate, before, from.roles.eventTime, from.pinned, eventTimeDrop);
         }
       }
       const known = from.roles.knownAt && !from.roles.knownAt.offset ? from.roles.knownAt.column : undefined;
@@ -1486,8 +1513,9 @@ export function step(
     case "sort": {
       const before = new Map(from.roles.measures ?? []);
       if (before.size) {
+        const eventTimeDrop = from.roles.eventTime === undefined ? roleDropNote(from, ["eventTime"]) : undefined;
         for (const key of node.keys) {
-          checkWindowRoles("sortBy", key.expr, before, from.roles.eventTime, from.pinned);
+          checkWindowRoles("sortBy", key.expr, before, from.roles.eventTime, from.pinned, eventTimeDrop);
         }
       }
       return { ...from, verb };
@@ -1496,6 +1524,43 @@ export function step(
       // `expect` keeps the rows it is given, and says nothing of a column.
       return { ...from, verb };
   }
+}
+
+/** Find the most recent upstream `RoleDrop` matching one of `roles` (and optional `column`) on `Facts` or a `RoleDrop[]` list (decision 0226). */
+export function findRoleDrop(
+  source: Facts | readonly RoleDrop[],
+  roles: readonly (keyof Roles)[],
+  column?: string,
+): RoleDrop | undefined {
+  const wanted = new Set<keyof Roles>(roles);
+  if (Array.isArray(source)) {
+    for (let i = source.length - 1; i >= 0; i--) {
+      const drop = source[i]!;
+      if (wanted.has(drop.role) && (column === undefined || drop.column === column)) return drop;
+    }
+    return undefined;
+  }
+  for (let at = (source as Facts).dropped; at; at = at.before) {
+    for (let i = at.here.length - 1; i >= 0; i--) {
+      const drop = at.here[i]!;
+      if (wanted.has(drop.role) && (column === undefined || drop.column === column)) return drop;
+    }
+  }
+  return undefined;
+}
+
+/** Human-readable upstream `RoleDrop` cause for `E-ROLE` and `E-ORDER` diagnostics (decision 0226). */
+export function roleDropNote(
+  source: Facts | readonly RoleDrop[],
+  roles: readonly (keyof Roles)[],
+  column?: string,
+): string | undefined {
+  const drop = findRoleDrop(source, roles, column);
+  if (!drop) return undefined;
+  const label = drop.role === "measures" ? "measure" : drop.role;
+  const col = drop.column !== undefined ? ` ${quote(drop.column)}` : "";
+  const reason = drop.reason.endsWith(".") ? drop.reason.slice(0, -1) : drop.reason;
+  return `${label}${col} was dropped at verb ${drop.verb}: ${reason}`;
 }
 
 /** What `roles()` returns (contracts: `FrameRoles`): the roles, which of them rest on inference alone, and every drop on the way, oldest first. */

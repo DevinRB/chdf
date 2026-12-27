@@ -1,7 +1,7 @@
 // Human-legible console printers, table preview, and offset-preserving ClickHouse SQL pretty-printer.
 // Pure TypeScript with zero runtime or `node:*` imports (browser-safe, L10).
 
-import type { Advisory, CausalCertificate, ChDtype, Duration, ResultColumn, ResultMeta } from "../spec/contracts.ts";
+import type { Advisory, CausalCertificate, ChDtype, Duration, NodePath, ResultColumn, ResultMeta } from "../spec/contracts.ts";
 import { civilDate, instantISO } from "./dtype.ts";
 import type { Grain, Node } from "./expr.ts";
 import type { PlanNode } from "./plan.ts";
@@ -1158,12 +1158,69 @@ export function formatProfile(profile: ProfileLike): string {
 
 // ---- Advisories and causal certificate console summaries --------------------
 
-/** Render a human-readable summary of `frame.advise()` (decision 0191). */
+/** True when a `NodePath` passes through a composite multi-branch leg (`join`, `asofJoin`, `union`, or subquery). */
+export function hasBranchStep(path: NodePath): boolean {
+  for (const seg of path) {
+    if (seg === "left" || seg === "right" || seg === "inputs" || seg === "plan") return true;
+  }
+  return false;
+}
+
+/** Freeze `path` for advisory attribution when it points inside a multi-branch leg; omit on linear single-branch plans (decision 0226). */
+export function branchPathOf(path: NodePath | undefined): NodePath | undefined {
+  if (!path || !hasBranchStep(path)) return undefined;
+  const trimmed = path[0] === "root" ? path.slice(1) : path;
+  return trimmed.length ? Object.freeze([...trimmed]) : undefined;
+}
+
+/** Format a `NodePath` compactly for human-readable advisory summaries (`left`, `left.right`, `inputs[1].source`, `predicates[0].plan`). */
+export function formatBranchPath(path: NodePath): string {
+  let out = "";
+  for (const seg of path) {
+    if (typeof seg === "number") out += `[${seg}]`;
+    else out += out ? `.${seg}` : seg;
+  }
+  return out;
+}
+
+/**
+ * Deduplicate identical advisories in place (decision 0226):
+ * - Removes duplicate `(code, message, suggestion, path)` entries at the same location.
+ * - Removes duplicate `(code, message, suggestion, structuralOriginId)` entries emitted by the same structural subplan
+ *   reused across multiple branches (e.g. self-joins, `union`, `withTotals()`, or reused subqueries), preserving distinct
+ *   branch warnings with their `path` attribution.
+ */
+export function dedupeAdvisories(list: Advisory[], origins?: WeakMap<Advisory, string>): void {
+  const seenByPath = new Set<string>();
+  const seenByOrigin = new Set<string>();
+  let w = 0;
+  for (let i = 0; i < list.length; i++) {
+    const adv = list[i]!;
+    const base = `${adv.code}\0${adv.message}\0${adv.suggestion ?? ""}`;
+    const pathKey = adv.path?.length ? adv.path.join(".") : "";
+    const pk = `${base}\0${pathKey}`;
+    if (seenByPath.has(pk)) continue;
+    const origin = origins?.get(adv);
+    if (origin !== undefined) {
+      const ok = `${base}\0${origin}`;
+      if (seenByOrigin.has(ok)) continue;
+      seenByOrigin.add(ok);
+    }
+    seenByPath.add(pk);
+    list[w++] = adv;
+  }
+  list.length = w;
+}
+
+/** Render a human-readable summary of `frame.advise()` (decisions 0191, 0226). */
 export function formatAdvisories(advisories: readonly Advisory[]): string {
   if (advisories.length === 0) return "No advisories.";
   const lines: string[] = [`Advisories (${advisories.length}):`];
   for (const adv of advisories) {
-    lines.push(`  [${adv.code}]${adv.verb !== undefined ? ` (verb ${adv.verb})` : ""} ${adv.message}`);
+    const loc: string[] = [];
+    if (adv.path?.length) loc.push(formatBranchPath(adv.path));
+    if (adv.verb !== undefined) loc.push(`verb ${adv.verb}`);
+    lines.push(`  [${adv.code}]${loc.length ? ` (${loc.join(", ")})` : ""} ${adv.message}`);
     if (adv.suggestion) lines.push(`    suggestion: ${adv.suggestion}`);
   }
   return lines.join("\n");

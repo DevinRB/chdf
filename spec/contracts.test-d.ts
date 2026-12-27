@@ -142,6 +142,8 @@ import {
   type LocalValuesOptions,
   type ManifestSignature,
   type MeanCol,
+  type Measure,
+  type ModelColumnDescription,
   type ModelDescription,
   type NumericKey,
   type OptionalPlaceholder,
@@ -174,6 +176,7 @@ import {
   type SealedHandlerOptions,
   type EndpointTransportOptions,
   type SemanticModel,
+  type SemanticSelectOptions,
   type TableSemanticsOverlay,
   type SealManifest,
   type SealManifestInput,
@@ -5605,4 +5608,79 @@ export {
   d221MvTzOpts, d221MvTupleArrOpts, d221MvTupleStrOpts, d221MvRes,
   d221PosTup, d221NullTup, d221NamedTupObj, d221NamedTupArr,
   d221MapObj, d221MapEmpty, d221MapJs, d221NestedArr, d221ArrTup, d221ArrMap,
+};
+
+// ---------------------------------------------------------------------------
+// Decision 0226 (#674): SemanticTable.select() options & enriched ModelDescription
+// ---------------------------------------------------------------------------
+const d226SelArrOpts = dx578Model.db.market.orders.select(["symbol", "day", "ref.sector"], {
+  where: { "ref.sector": "Tech" },
+  recordedAt: "2026-01-01T00:00:00Z",
+  orderBy: [{ by: "symbol", dir: "asc" }],
+  limit: 10,
+});
+assert<Equal<typeof d226SelArrOpts.c.symbol, Expr<TStr<"AAPL" | "MSFT">, false>>>();
+assert<Equal<typeof d226SelArrOpts.c.day, Expr<TTime, false>>>();
+assert<Equal<typeof d226SelArrOpts.c["ref.sector"], Expr<TStr, true>>>();
+
+const d226SelVarOpts = dx578Model.db.market.orders.select("symbol", "ref.sector", {
+  where: (r) => r.px.gt(10).and(r["ref.sector"].fillNull("").ne("")),
+  orderBy: { by: "symbol", dir: "desc" },
+  limit: 5,
+});
+assert<Equal<typeof d226SelVarOpts.c.symbol, Expr<TStr<"AAPL" | "MSFT">, false>>>();
+assert<Equal<typeof d226SelVarOpts.c["ref.sector"], Expr<TStr, true>>>();
+
+const d226SelRecOpts = dx578Model.db.market.orders.select(
+  { sym: "symbol", sector: "ref.sector" },
+  {
+    where: [{ col: "ref.sector", op: "eq", value: "Tech" }, where`px > ${10}`],
+    orderBy: "sym",
+    limit: 3,
+  },
+);
+assert<Equal<typeof d226SelRecOpts.c.sym, Expr<TStr<"AAPL" | "MSFT">, false>>>();
+assert<Equal<typeof d226SelRecOpts.c.sector, Expr<TStr, true>>>();
+
+const d226SelCbOpts = dx578Model.db.market.orders.select(
+  (r) => ({ sym: r.symbol, sec: r["ref.sector"].fillNull("none") }),
+  {
+    where: (r) => [r.px.gt(0), r.side.eq("BUY")],
+    recordedAt: { ref: "2026-01-01T00:00:00Z" },
+    orderBy: (r) => ({ by: r["sym"]!, dir: "desc" }),
+    limit: 20,
+  },
+);
+assert<Equal<typeof d226SelCbOpts.c.sec, Expr<TStr, false>>>();
+
+const d226Desc: ModelDescription = dx578Model.describe();
+const d226Table = d226Desc.tables[0]!;
+const d226TableRoles: Roles | undefined = d226Table.roles;
+const d226ColMeta: ModelColumnDescription | undefined = d226Table.columnMeta?.[0];
+const d226ColDtype: ChDtype | undefined = d226ColMeta?.dtype;
+const d226ColMeasureRole: Measure | undefined = d226ColMeta?.measureRole;
+const d226Meas = d226Table.measures[0]!;
+const d226MeasType: string | undefined = d226Meas.typeText;
+const d226MeasDtype: ChDtype | undefined = d226Meas.dtype;
+const d226MeasNull: boolean | undefined = d226Meas.nullable;
+const d226Dim = d226Table.dimensions[0]!;
+const d226DimType: string | undefined = d226Dim.typeText;
+const d226DimDtype: ChDtype | undefined = d226Dim.dtype;
+const d226DimNull: boolean | undefined = d226Dim.nullable;
+const d226SelOpts: SemanticSelectOptions = { where: { symbol: "AAPL" }, orderBy: "symbol", limit: 5 };
+
+// @ts-expect-error SemanticTable.select() array form rejects unknown option keys
+dx578Model.db.market.orders.select(["symbol"], { bogus: 1 });
+// @ts-expect-error SemanticTable.select() variadic form rejects unknown option keys
+dx578Model.db.market.orders.select("symbol", "ref.sector", { bogus: 1 });
+// @ts-expect-error SemanticTable.select() array form rejects unknown column/relation path
+dx578Model.db.market.orders.select(["symbol", "ref.bogus"], { limit: 5 });
+// @ts-expect-error SemanticTable.select() rejects non-numeric limit option
+dx578Model.db.market.orders.select({ sym: "symbol" }, { limit: "five" });
+
+export {
+  d226SelArrOpts, d226SelVarOpts, d226SelRecOpts, d226SelCbOpts,
+  d226Desc, d226TableRoles, d226ColMeta, d226ColDtype, d226ColMeasureRole,
+  d226MeasType, d226MeasDtype, d226MeasNull, d226DimType, d226DimDtype, d226DimNull,
+  d226SelOpts,
 };

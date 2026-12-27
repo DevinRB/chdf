@@ -752,7 +752,7 @@ export function checkCausalPlan(
                 ...node.exprs.map(([name, e]) => ({ name, rt: inferExprRt(e, src.cols) })),
               ]
             : node.exprs.map(([name, e]) => ({ name, rt: inferExprRt(e, src.cols) }));
-        const proof = prove(node, [src.proof], [src.facts], outCols, facts.verb);
+        const proof = prove(node, [src.proof], [src.facts], outCols, facts.verb, undefined, undefined, src.cols);
         const colTaint = new Map<string, ColTaint>(node.mode === "assign" ? src.colTaint : []);
         node.exprs.forEach(([outName, e], i) => {
           const next = evalColumnTaint(outName, e, [...path, "exprs", i, 1], facts.verb, src, true);

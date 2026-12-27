@@ -553,7 +553,7 @@ function buildSemanticModelJsonSchema(
     const rawRollupCols = new Set<string>();
     const relDimInfos = new Map<string, RelDimInfo>();
 
-    let eventTimeCol = tableHint?.eventTime;
+    let eventTimeCol = tableHint?.eventTime ?? tb.roles?.eventTime;
     for (const c of tb.columns) dims.add(c);
     for (const d of tb.dimensions) dims.add(d.name);
     for (const cm of tb.columnMeta ?? []) {
@@ -565,7 +565,7 @@ function buildSemanticModelJsonSchema(
       }
       if (tableHint) {
         if (tableHint.rollupRoles.get(cm.name)?.rollable) rawRollupCols.add(cm.name);
-      } else if (cm.roles?.includes("measure")) {
+      } else if (cm.roles?.includes("measure") && cm.measureRole?.kind !== "nonAdditive" && cm.measureRole?.kind !== "none") {
         rawRollupCols.add(cm.name);
       }
     }

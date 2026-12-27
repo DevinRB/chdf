@@ -1698,6 +1698,33 @@ export const questions: readonly Question[] = [
         .sortBy("workflow", "created_at");
     },
   },
+  {
+    id: "roles-advisor-semantic-ergonomics",
+    asks: "Which recent merged pull requests with milestones survive a lossless temporal DateTime64 cast with clock roles intact via SemanticTable.select() options?",
+    // Exercises #674 (decision 0226): SemanticTable.select({ where, orderBy, limit }), ModelDescription dtype/role metadata,
+    // clean safeValidateRequest() diagnostics, and lossless temporal cast() clock-role preservation.
+    frame: () => {
+      const descModel = semantic.describe();
+      const pullsMeta = descModel.tables.find((tb) => tb.table === "pulls");
+      const createdDtype = pullsMeta?.columnMeta?.find((c) => c.name === "created_at")?.dtype?.kind;
+      const safeBad = safeValidateRequest(semantic, { from: "chdf.pulls", bogus: true });
+      if (createdDtype !== "datetime" || safeBad.ok) {
+        throw new Error("Expected structured ModelDescription dtype and clean safeValidateRequest rejection.");
+      }
+      return sdb.chdf.pulls
+        .select(
+          { number: "number", milestone: "issue.milestone", created_at: "created_at" },
+          {
+            where: [{ state: "merged" }, (r) => r["issue.milestone"].notNull()],
+            orderBy: [{ by: "created_at", dir: "desc" }, "number"],
+            limit: 10,
+          },
+        )
+        .withRoles({ eventTime: "created_at", tieBreakSeq: "number" })
+        .cast({ created_at: t.DateTime64(3, "UTC") })
+        .last("365d")
+        .assign((r) => ({ milestone: r.milestone.fillNull("none") }))
+        .sortBy({ by: "created_at", dir: "desc" }, "number");
+    },
+  },
 ];
-
-
