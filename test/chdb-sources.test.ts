@@ -1087,6 +1087,242 @@ test("L8, L10 [fixture]: M-03 chdb.loadTable() reads sparse rows with prototype 
   }
 });
 
+test("L8, S8 [fixture]: (#655 H-08, H-09) live file()/url() includeVirtualColumns: true and Parquet/NDJSON Tuple struct discovery with tupleAt(), tupleField(), and outer joins", async () => {
+  const { spawn } = await import("node:child_process");
+  const dir = mkdtempSync(join(tmpdir(), "chdf-655-"));
+  const httpProc = spawn(
+    process.execPath,
+    [
+      "-e",
+      `const http = require("node:http");
+const body = "id,label\\n1,http_a\\n2,http_b\\n";
+const srv = http.createServer((_req, res) => {
+  res.writeHead(200, {
+    "Content-Type": "text/csv",
+    "Content-Length": String(Buffer.byteLength(body)),
+    "Last-Modified": "Sun, 27 Dec 2026 00:00:00 GMT",
+  });
+  res.end(body);
+});
+srv.listen(0, "127.0.0.1", () => console.log(srv.address().port));`,
+    ],
+    { stdio: ["ignore", "pipe", "ignore"] },
+  );
+  const httpPort = await new Promise<number>((resolve, reject) => {
+    let buf = "";
+    httpProc.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      const nl = buf.indexOf("\n");
+      if (nl >= 0) resolve(Number(buf.slice(0, nl).trim()));
+    });
+    httpProc.once("error", reject);
+    httpProc.once("exit", (code) => reject(new Error(`helper http server exited early (${code})`)));
+  });
+
+  try {
+    const csvPath = join(dir, "orders.csv");
+    const clashCsvPath = join(dir, "clash.csv");
+    const pqStructPath = join(dir, "structs.parquet");
+    const ndjsonStructPath = join(dir, "nested.ndjson");
+
+    writeFileSync(csvPath, "id,amount\n1,10.5\n2,25.0\n", "utf8");
+    writeFileSync(clashCsvPath, "id,_file\n1,user_col\n", "utf8");
+    writeFileSync(
+      ndjsonStructPath,
+      [
+        JSON.stringify({ id: 1, meta: { env: "prod", retries: 3 }, tags: [{ k: "tier", v: 1 }] }),
+        JSON.stringify({ id: 2, meta: null, tags: [] }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const conn = await connectLocal();
+    try {
+      // Write a real Parquet file exercising named Tuple, unnamed Tuple (`1`/`2`), nested Tuple,
+      // Array(Tuple), Map(String, Tuple), and hyphen/space-named Tuple (`a-b`, `c d`).
+      await conn.exec(`
+        INSERT INTO FUNCTION file('${pqStructPath.replace(/'/g, "\\'")}', 'Parquet')
+        SELECT
+          toInt64(1) AS id,
+          CAST((10, 'north') AS Tuple(x Int64, region String)) AS named_pair,
+          CAST((100, 'u') AS Tuple(Int64, String)) AS unnamed_pair,
+          CAST(('outer', (7, 2.5)) AS Tuple(lbl String, inner Tuple(a Int32, b Float64))) AS nested_struct,
+          [CAST((1, 'a') AS Tuple(k Int32, v String)), CAST((2, 'b') AS Tuple(k Int32, v String))] AS arr_tuples,
+          map('m1', CAST((42, 'z') AS Tuple(score Int32, tag String))) AS map_tuples,
+          CAST((9, 'dash') AS Tuple(\`a-b\` Int32, \`c d\` String)) AS special_named
+      `);
+
+      // ---- H-08: includeVirtualColumns: true on file() (auto-discovered and explicit columns) ----
+      const fileVirtAuto = await file(conn, csvPath, { includeVirtualColumns: true });
+      const fileVirtRows = [...(await fileVirtAuto.sortBy("id").collect()).rows()];
+      assert.equal(fileVirtRows.length, 2);
+      assert.equal(fileVirtRows[0]!["_file"], "orders.csv");
+      assert.equal(fileVirtRows[0]!["_path"], csvPath);
+      assert.ok(BigInt(fileVirtRows[0]!["_size"] as bigint) > 0n);
+      assert.ok(fileVirtRows[0]!["_time"] !== null);
+      assert.equal(typeof fileVirtRows[0]!["_etag"], "string");
+
+      const fileVirtFiltered = await fileVirtAuto
+        .filter((r) => r._file!.eq("orders.csv"))
+        .select("id", "_file", "_size")
+        .sortBy("id")
+        .collect();
+      assert.equal(fileVirtFiltered.numRows, 2);
+
+      // Explicit columns + includeVirtualColumns: true via LocalConnection.file()
+      const fileVirtTyped = await conn.file(csvPath, {
+        columns: { id: t.Int64, amount: t.Float64 },
+        includeVirtualColumns: true,
+      });
+      const virtAgg = await fileVirtTyped
+        .groupBy("_file")
+        .agg((r) => ({ rows: count(), total: r.amount.sum(), max_size: r._size.max() }))
+        .one();
+      assert.equal(virtAgg._file, "orders.csv");
+      assert.equal(virtAgg.rows, 2n);
+      assert.equal(virtAgg.total, 35.5);
+      assert.ok((virtAgg.max_size ?? 0n) > 0n);
+
+      // Column-name clash: real CSV column named `_file` is preserved without duplicate projection
+      const clashFrame = await file(conn, clashCsvPath, { includeVirtualColumns: true });
+      assert.ok(!clashFrame.sql().sql.includes("`_file`, `_size`"), "existing _file column must not be duplicated in inner SELECT");
+      const clashRow = await clashFrame.one();
+      assert.equal(clashRow["_file"], "user_col");
+      assert.equal(clashRow["_path"], clashCsvPath);
+
+      // Live url() with includeVirtualColumns: true
+      const urlVirt = await url(conn, `http://127.0.0.1:${httpPort}/feed.csv`, { includeVirtualColumns: true });
+      const urlRows = [...(await urlVirt.sortBy("id").collect()).rows()];
+      assert.equal(urlRows.length, 2);
+      assert.equal(urlRows[0]!["_file"], "feed.csv");
+      assert.equal(urlRows[0]!["_path"], "/feed.csv");
+      assert.ok(BigInt(urlRows[0]!["_size"] as bigint) > 0n);
+
+      // ---- H-09: Parquet struct / Tuple discovery preserves Tuple RType instead of opaque ----
+      const pqStructs = await file(conn, pqStructPath);
+      const fieldType = (name: string) => pqStructs.info().fields.find((f) => f.name === name)?.typeText;
+      assert.match(fieldType("named_pair") ?? "", /^Tuple\(/);
+      assert.match(fieldType("unnamed_pair") ?? "", /^Tuple\(/);
+      assert.match(fieldType("nested_struct") ?? "", /^Tuple\(/);
+      assert.match(fieldType("arr_tuples") ?? "", /^Array\(Tuple\(/);
+      assert.match(fieldType("map_tuples") ?? "", /^Map\(String, Tuple\(/);
+      assert.match(fieldType("special_named") ?? "", /^Tuple\(/);
+
+      // tupleAt() and tupleField() on named, unnamed, nested, and backtick-named Tuples + keys() on Map(String, Tuple)
+      const extracted = await pqStructs
+        .select((r) => ({
+          id: r.id!,
+          x: r.named_pair!.tupleField("x"),
+          region: r.named_pair!.tupleField("region"),
+          u1: r.unnamed_pair!.tupleAt(1),
+          u2: r.unnamed_pair!.tupleAt(2),
+          nested_a: r.nested_struct!.tupleField("inner").tupleField("a"),
+          nested_b: r.nested_struct!.tupleField("inner").tupleAt(2),
+          map_keys: r.map_tuples!.map.keys(),
+          special_ab: r.special_named!.tupleField("a-b"),
+          special_cd: r.special_named!.tupleField("c d"),
+        }))
+        .one();
+      assert.deepEqual(
+        { ...extracted },
+        {
+          id: 1n,
+          x: 10n,
+          region: "north",
+          u1: 100n,
+          u2: "u",
+          nested_a: 7,
+          nested_b: 2.5,
+          map_keys: ["m1"],
+          special_ab: 9,
+          special_cd: "dash",
+        },
+      );
+
+      // explode() on discovered Array(Tuple(k Int32, v String)) preserves Tuple fields
+      const explodedArr = await pqStructs
+        .explode("arr_tuples")
+        .select((r) => ({
+          id: r.id!,
+          k: r.arr_tuples!.tupleField("k"),
+          v: r.arr_tuples!.tupleField("v"),
+        }))
+        .sortBy("k")
+        .collect();
+      assert.deepEqual(
+        [...explodedArr.rows()].map((row) => ({ ...row })),
+        [
+          { id: 1n, k: 1, v: "a" },
+          { id: 1n, k: 2, v: "b" },
+        ],
+      );
+
+      // Outer join (leftJoin) against discovered Parquet Tuple/Array(Tuple)/Map(String, Tuple) succeeds under S8
+      const ids = await conn.loadTable("probe_ids_655", [{ id: 1n }, { id: 2n }], { columns: { id: t.Int64 } });
+      const leftJoined = await ids
+        .leftJoin(pqStructs, { on: "id" })
+        .select((r) => ({
+          id: r.id,
+          x: r.named_pair!.tupleField("x"),
+          u1: r.unnamed_pair!.tupleAt(1),
+          nested_lbl: r.nested_struct!.tupleField("lbl"),
+          special_ab: r.special_named!.tupleField("a-b"),
+          arr_tuples: r.arr_tuples!,
+          map_tuples: r.map_tuples!,
+        }))
+        .sortBy("id")
+        .collect();
+      assert.equal(leftJoined.numRows, 2);
+      const joinRows = [...leftJoined.rows()];
+      assert.equal(joinRows[0]!["x"], 10n);
+      assert.equal(joinRows[0]!["u1"], 100n);
+      assert.equal(joinRows[0]!["nested_lbl"], "outer");
+      assert.equal(joinRows[0]!["special_ab"], 9);
+      assert.equal(joinRows[1]!["x"], 0n);
+      assert.equal(joinRows[1]!["u1"], 0n);
+      assert.equal(joinRows[1]!["nested_lbl"], "");
+      assert.equal(joinRows[1]!["special_ab"], 0);
+      assert.deepEqual(joinRows[1]!["arr_tuples"], []);
+
+      // NDJSON with Nullable(Tuple(...)) and Array(Nullable(Tuple(...)))
+      const ndStructs = await file(conn, ndjsonStructPath);
+      const ndRows = await ndStructs
+        .select((r) => ({
+          id: r.id!,
+          env: r.meta!.tupleField("env"),
+          retries: r.meta!.tupleAt(2),
+        }))
+        .sortBy("id")
+        .collect();
+      assert.deepEqual(
+        [...ndRows.rows()].map((row) => ({ ...row })),
+        [
+          { id: 1n, env: "prod", retries: 3n },
+          { id: 2n, env: null, retries: null },
+        ],
+      );
+
+      // Outer join on NDJSON Nullable(Tuple(...)) & Array(Nullable(Tuple(...)))
+      const ndJoined = await ids
+        .leftJoin(ndStructs, { on: "id" })
+        .select((r) => ({
+          id: r.id,
+          env: r.meta!.tupleField("env"),
+          tags: r.tags!,
+        }))
+        .sortBy("id")
+        .collect();
+      assert.equal(ndJoined.numRows, 2);
+      assert.equal([...ndJoined.rows()][0]!["env"], "prod");
+    } finally {
+      await conn.disconnect();
+    }
+  } finally {
+    httpProc.kill();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 
 

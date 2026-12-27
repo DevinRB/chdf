@@ -118,7 +118,10 @@ test("L8, L10 [fixture]: s3Expr and s3() support all ExternalAuth variants, extr
     .agg((r) => ({ total_notional: r.notional.sum(), source_files: r._file.nunique() }))
     .sql();
 
-  assert.match(compiled.sql, /FROM \(SELECT \* FROM s3\(s3_analytics, url = 'https:\/\/my-bucket\.s3\.us-east-1\.amazonaws\.com\/loans\/date=\*\/region=\*\/\*\.parquet', format = 'Parquet'\)\)/);
+  assert.match(
+    compiled.sql,
+    /FROM \(SELECT \*, `_path`, `_file`, `_size`, `_time`, `_etag` FROM s3\(s3_analytics, url = 'https:\/\/my-bucket\.s3\.us-east-1\.amazonaws\.com\/loans\/date=\*\/region=\*\/\*\.parquet', format = 'Parquet'\)\)/,
+  );
   assert.match(compiled.sql, /uniqExact\(_chdf_1\.`_file`\)/);
   assert.deepEqual(compiled.settings, [["use_hive_partitioning", "1"]]);
 });
@@ -677,3 +680,153 @@ test("L8, L10 [fixture]: openSource(), describeSource(), frame.schema(), and fra
     await conn.disconnect();
   }
 });
+
+test("L8, L10 [fixture]: (#655 H-08, L-01) includeVirtualColumns projects L8-quoted virtual columns on file/url/s3/r2, refuses RDBMS sources, and every sources.* entry point rejects invalid arguments with structured E-TYPE", async () => {
+  const sources = await import("../src/sources.ts");
+  const isEType = (e: unknown): boolean => e instanceof ChdfError && e.code === "E-TYPE";
+
+  // 1. Offline file(), url(), s3(), r2() with includeVirtualColumns: true project all 5 L8-quoted virtual columns
+  const fVirt = sources.file("/data/trades.parquet", {
+    columns: { id: t.UInt64 },
+    includeVirtualColumns: true,
+  });
+  assert.match(
+    fVirt.select("id", "_path", "_file", "_size", "_time", "_etag").sql().sql,
+    /FROM \(SELECT \*, `_path`, `_file`, `_size`, `_time`, `_etag` FROM file\('\/data\/trades\.parquet', 'Parquet'\)\)/,
+  );
+
+  const uVirt = sources.url("https://example.com/events.csv.gz", {
+    columns: { id: t.UInt64 },
+    includeVirtualColumns: true,
+  });
+  assert.match(
+    uVirt.select("id", "_file", "_etag").sql().sql,
+    /FROM \(SELECT \*, `_path`, `_file`, `_size`, `_time`, `_etag` FROM url\('https:\/\/example\.com\/events\.csv\.gz', 'CSVWithNames', 'auto', 'gzip'\)\)/,
+  );
+
+  const r2Virt = sources.r2({
+    accountId: "acct123",
+    bucket: "lake",
+    key: "events/*.parquet",
+    auth: { kind: "nosign" },
+    columns: { id: t.UInt64 },
+    includeVirtualColumns: true,
+  });
+  assert.match(
+    r2Virt.select("id", "_path").sql().sql,
+    /FROM \(SELECT \*, `_path`, `_file`, `_size`, `_time`, `_etag` FROM s3\('https:\/\/acct123\.r2\.cloudflarestorage\.com\/lake\/events\/\*\.parquet', NOSIGN, 'Parquet'\)\)/,
+  );
+
+  // Without columns, includeVirtualColumns: true exposes the 5 virtual columns and projects them explicitly
+  const s3VirtOnly = sources.s3("https://bucket.s3.amazonaws.com/raw/*.parquet", {
+    auth: { kind: "nosign" },
+    includeVirtualColumns: true,
+  });
+  assert.match(
+    s3VirtOnly.select("_path", "_file").sql().sql,
+    /FROM \(SELECT \*, `_path`, `_file`, `_size`, `_time`, `_etag` FROM s3\(/,
+  );
+
+  // RDBMS table functions (sqlite, postgres, mysql) refuse includeVirtualColumns: true with E-TYPE
+  assert.throws(
+    () => sources.frameFromSource(sources.sqliteExpr("/tmp/app.db", "users"), { includeVirtualColumns: true }),
+    isEType,
+  );
+  assert.throws(
+    () =>
+      sources.frameFromSource(
+        sources.postgresExpr({ namedCollection: "pg_ro", table: "users" }),
+        { includeVirtualColumns: true },
+      ),
+    isEType,
+  );
+  assert.throws(
+    () =>
+      sources.frameFromSource(
+        sources.mysqlExpr({ namedCollection: "my_ro", table: "users" }),
+        { includeVirtualColumns: true },
+      ),
+    isEType,
+  );
+
+  // 2. L-01: every synchronous sources.* entry point throws structured E-TYPE (never raw TypeError) on invalid/missing args
+  const badValues: readonly unknown[] = [undefined, null, 42, true, [], new Date()];
+  for (const bad of badValues) {
+    assert.throws(() => sources.s3(bad as never), isEType, `s3(${String(bad)})`);
+    assert.throws(() => sources.s3Expr(bad as never), isEType, `s3Expr(${String(bad)})`);
+    assert.throws(() => sources.r2(bad as never), isEType, `r2(${String(bad)})`);
+    assert.throws(() => sources.r2Expr(bad as never), isEType, `r2Expr(${String(bad)})`);
+    assert.throws(() => sources.file(bad as never), isEType, `file(${String(bad)})`);
+    assert.throws(() => sources.fileExpr(bad as never), isEType, `fileExpr(${String(bad)})`);
+    assert.throws(() => sources.url(bad as never), isEType, `url(${String(bad)})`);
+    assert.throws(() => sources.urlExpr(bad as never), isEType, `urlExpr(${String(bad)})`);
+    assert.throws(() => sources.sqlite(bad as never, "t"), isEType, `sqlite(${String(bad)}, "t")`);
+    assert.throws(() => sources.sqlite("/a.db", bad as never), isEType, `sqlite("/a.db", ${String(bad)})`);
+    assert.throws(() => sources.sqliteExpr(bad as never, "t"), isEType, `sqliteExpr(${String(bad)}, "t")`);
+    assert.throws(() => sources.postgres(bad as never), isEType, `postgres(${String(bad)})`);
+    assert.throws(() => sources.postgresExpr(bad as never), isEType, `postgresExpr(${String(bad)})`);
+    assert.throws(() => sources.mysql(bad as never), isEType, `mysql(${String(bad)})`);
+    assert.throws(() => sources.mysqlExpr(bad as never), isEType, `mysqlExpr(${String(bad)})`);
+    assert.throws(() => sources.iceberg(bad as never), isEType, `iceberg(${String(bad)})`);
+    assert.throws(() => sources.icebergExpr(bad as never), isEType, `icebergExpr(${String(bad)})`);
+    assert.throws(() => sources.icebergS3(bad as never), isEType, `icebergS3(${String(bad)})`);
+    assert.throws(() => sources.icebergS3Expr(bad as never), isEType, `icebergS3Expr(${String(bad)})`);
+    assert.throws(() => sources.deltaLake(bad as never), isEType, `deltaLake(${String(bad)})`);
+    assert.throws(() => sources.deltaLakeExpr(bad as never), isEType, `deltaLakeExpr(${String(bad)})`);
+    assert.throws(() => sources.s3Tables(bad as never), isEType, `s3Tables(${String(bad)})`);
+    assert.throws(() => sources.catalogTable(bad as never), isEType, `catalogTable(${String(bad)})`);
+    assert.throws(() => sources.s3TablesCatalogDDL(bad as never), isEType, `s3TablesCatalogDDL(${String(bad)})`);
+    assert.throws(() => sources.frameFromSource(bad as never), isEType, `frameFromSource(${String(bad)})`);
+    assert.throws(() => sources.detectFileFormat(bad as never), isEType, `detectFileFormat(${String(bad)})`);
+    assert.throws(() => sources.redactSourceSql(bad as never), isEType, `redactSourceSql(${String(bad)})`);
+  }
+
+  // Bad secondary options objects, auth, headers, extraHeaders, timeTravel, columns, booleans
+  assert.throws(() => sources.s3("https://bucket.s3.amazonaws.com/a.parquet", null as never), isEType);
+  assert.throws(() => sources.s3("https://bucket.s3.amazonaws.com/a.parquet", 123 as never), isEType);
+  assert.throws(() => sources.s3({ url: "https://bucket.s3.amazonaws.com/a.parquet", auth: null as never }), isEType);
+  assert.throws(() => sources.s3({ url: "https://bucket.s3.amazonaws.com/a.parquet", auth: { kind: "bogus" } as never }), isEType);
+  assert.throws(() => sources.s3({ url: "https://bucket.s3.amazonaws.com/a.parquet", extraHeaders: null as never }), isEType);
+  assert.throws(() => sources.s3({ url: "https://bucket.s3.amazonaws.com/a.parquet", includeVirtualColumns: "yes" as never }), isEType);
+  assert.throws(() => sources.file("/tmp/a.parquet", null as never), isEType);
+  assert.throws(() => sources.file("/tmp/a.parquet", { columns: null as never }), isEType);
+  assert.throws(() => sources.file("/tmp/a.parquet", { columns: {} as never, includeVirtualColumns: true }), isEType);
+  assert.throws(() => sources.url("https://example.com/a.csv", null as never), isEType);
+  assert.throws(() => sources.url("https://example.com/a.csv", { headers: null as never }), isEType);
+  assert.throws(() => sources.sqlite("/tmp/a.db", "users", null as never), isEType);
+  assert.throws(() => sources.icebergS3({ url: "https://bucket.s3.amazonaws.com/ice", timeTravel: null as never }), isEType);
+  assert.throws(() => sources.icebergS3({ url: "https://bucket.s3.amazonaws.com/ice", timeTravel: {} as never }), isEType);
+  assert.throws(() => sources.redactSourceSql("SELECT 1", null as never), isEType);
+  assert.throws(() => sources.frameFromSource(sources.fileExpr("/tmp/a.parquet"), null as never), isEType);
+
+  // Connected async overloads reject with structured E-TYPE (never raw TypeError)
+  const { connectLocal } = await import("../src/chdb.ts");
+  const ch = await connectLocal();
+  try {
+    await assert.rejects(sources.s3(ch, undefined as never), isEType);
+    await assert.rejects(sources.s3(ch, "https://bucket.s3.amazonaws.com/a.parquet", null as never), isEType);
+    await assert.rejects(sources.r2(ch, undefined as never), isEType);
+    await assert.rejects(sources.file(ch, undefined as never), isEType);
+    await assert.rejects(sources.file(ch, "/tmp/a.parquet", null as never), isEType);
+    await assert.rejects(sources.url(ch, undefined as never), isEType);
+    await assert.rejects(sources.sqlite(ch, undefined as never, "t"), isEType);
+    await assert.rejects(sources.postgres(ch, undefined as never), isEType);
+    await assert.rejects(sources.mysql(ch, undefined as never), isEType);
+    await assert.rejects(sources.iceberg(ch, undefined as never), isEType);
+    await assert.rejects(sources.icebergS3(ch, undefined as never), isEType);
+    await assert.rejects(sources.deltaLake(ch, undefined as never), isEType);
+    await assert.rejects(sources.s3Tables(ch, undefined as never), isEType);
+    await assert.rejects(sources.catalogTable(ch, undefined as never), isEType);
+    await assert.rejects(sources.openSource(undefined as never, sources.fileExpr("/tmp/a.parquet")), isEType);
+    await assert.rejects(sources.openSource(ch, undefined as never), isEType);
+    await assert.rejects(sources.openSource(ch, sources.sqliteExpr("/tmp/a.db", "t"), { includeVirtualColumns: true }), isEType);
+    await assert.rejects(sources.describeSource(undefined as never, sources.fileExpr("/tmp/a.parquet")), isEType);
+    await assert.rejects(sources.describeSource(ch, undefined as never), isEType);
+    await assert.rejects(sources.snapshotFromSource(undefined as never, sources.fileExpr("/tmp/a.parquet"), { table: "t" }), isEType);
+    await assert.rejects(sources.snapshotFromSource(ch, undefined as never, { table: "t" }), isEType);
+    await assert.rejects(sources.snapshotFromSource(ch, sources.fileExpr("/tmp/a.parquet"), undefined as never), isEType);
+  } finally {
+    await ch.disconnect();
+  }
+});
+

@@ -1448,9 +1448,14 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
     },
     tupleField: (node, ctx) => {
       const field = node.options.field!;
-      const idx = ctx.hay.rt.elementNames ? ctx.hay.rt.elementNames.indexOf(field) : -1;
+      const names = ctx.hay.rt.elementNames;
+      const idx = names ? names.indexOf(field) : -1;
       const elRt = idx >= 0 && ctx.hay.rt.elements?.[idx] ? ctx.hay.rt.elements[idx]! : ctx.unknown;
-      return { sql: ["tupleElement(", ctx.hay.sql, `, ${ctx.quoteLabel(field)})`], rt: nullable(elRt, elRt.nullable || ctx.hay.rt.nullable) };
+      const byIndex = idx >= 0 && names!.some((n) => n === undefined || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(n));
+      return {
+        sql: ["tupleElement(", ctx.hay.sql, `, ${byIndex ? idx + 1 : ctx.quoteLabel(field)})`],
+        rt: nullable(elRt, elRt.nullable || ctx.hay.rt.nullable),
+      };
     },
     keys: (_n, ctx) => sqlCall1("mapKeys", ctx.hay.sql, arrayOf(nullable(ctx.hay.rt.key ?? ctx.unknown, false))),
     plus: (node, ctx) => ctx.shiftTime(ctx.hay, node.options.length!, true),
