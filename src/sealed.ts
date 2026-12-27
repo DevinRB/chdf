@@ -2385,8 +2385,16 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
         }
         const target = column !== undefined ? table.col(column as never) : table.col(table.columns[0]!.name as never);
         if (strictMode) {
-          if (table.numRows === 0) fail("E-LAW", "scalar({ strict: true }) expected exactly 1 row, got 0 rows.");
-          if (table.numRows > 1) fail("E-LAW", "scalar({ strict: true }) expected 1 row, got multiple rows.");
+          if (table.numRows === 0) {
+            fail("E-LAW", "scalar({ strict: true }) expected exactly 1 row, got 0 rows.", {
+              suggestion: "Bind parameters that match a row, or call scalar() without { strict: true } to return null when empty.",
+            });
+          }
+          if (table.numRows > 1) {
+            fail("E-LAW", "scalar({ strict: true }) expected 1 row, got multiple rows.", {
+              suggestion: "Bind parameters that match a single row, seal an aggregated or .limit(1) query, or call scalar() without { strict: true } to take the first row.",
+            });
+          }
         }
         return table.numRows === 0 ? null : target.get(0);
       },

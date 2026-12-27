@@ -23,7 +23,9 @@ import { model as probeModel, snapshot as probeSnapshot } from "../dogfood/uses.
 import { discovery, orders, snapshot as discoverySnapshot, spec as discoverySpec, venues } from "../fixtures/discovery.ts";
 import { MAX_ENTRIES, specOf, versionOf } from "../src/catalog.ts";
 import { ChdfError, canonicalize, catalog, law, loadPlan, param, planHash, t, tableRef, type AnyFrame, type CatalogSnapshot, type ChDtype } from "../src/index.ts";
-import { syncMockConnection } from "../src/connect.ts";
+import { buildConnection, syncMockConnection } from "../src/connect.ts";
+import { defaultCapabilities } from "../src/probe.ts";
+import { createMockTransport } from "../src/transport.ts";
 import { MAX_SUGGESTIONS, constraintsOf, dtypeOf, recognise, snapshotOf as pulledSnapshot, typesOf } from "../src/pull.ts";
 import { seal } from "../src/seal.ts";
 import { pull } from "../tools/pull.ts";
@@ -1386,6 +1388,49 @@ test("decision 0191 (#577) [fixture]: Catalog.table(\"db.table\") and Connection
   assert.equal(refusal(() => unopened.expect([law.unique("id")]))?.code, "E-UNOPENED");
   assert.equal(refusal(() => unopened.withRoles({ eventTime: "ts", assumedLag: "5m" }))?.code, "E-UNOPENED");
 });
+
+test("L2 [fixture]: (decision 0225, #673) Connection.database exposes configured default database and unlocks unqualified conn.table(\"orders\")", () => {
+  const snap = shop();
+  const tr = createMockTransport({ execute: () => new Uint8Array(0) });
+  const connWithDb = buildConnection(snap, defaultCapabilities(), tr, { database: "shop" });
+
+  // Own property `database` is exposed both when configured and when undefined.
+  assert.equal(Object.hasOwn(connWithDb, "database"), true);
+  assert.equal(connWithDb.database, "shop");
+  assert.equal(connWithDb.table("orders"), connWithDb.table("shop.orders"));
+  assert.equal(connWithDb.table("orders"), connWithDb.table("shop", "orders"));
+  assert.equal(connWithDb.table("orders"), (connWithDb.db as any).shop.orders);
+
+  // annotate() preserves default database and unqualified lookup.
+  const annotated = connWithDb.annotate([]);
+  assert.equal(annotated.database, "shop");
+  assert.equal(annotated.table("orders"), annotated.table("shop.orders"));
+
+  // Unknown table in the configured default database returns an UnopenedTable scoped to that database (matching 2-arg conn.table("shop", "other_tbl")).
+  const unopenedHandle = connWithDb.table("other_tbl");
+  assert.equal(unopenedHandle.opened, false);
+  assert.equal(refusal(() => (unopenedHandle as any).select("id"))?.code, "E-UNOPENED");
+  assert.match(refusal(() => (unopenedHandle as any).select("id"))!.message, /shop\.other_tbl/);
+
+  // Malformed dotted names still fail with E-NAME even when default database is configured.
+  for (const bad of [".orders", "shop.", "a.b.c", ""]) {
+    assert.equal(refusal(() => connWithDb.table(bad))?.code, "E-NAME", `connWithDb.table(${JSON.stringify(bad)})`);
+  }
+
+  // Without configured database, conn.database is undefined and unqualified table() throws E-NAME with connect({ database }) suggestion.
+  const connNoDb = buildConnection(snap, defaultCapabilities(), tr);
+  assert.equal(Object.hasOwn(connNoDb, "database"), true);
+  assert.equal(connNoDb.database, undefined);
+  const noDbErr = refusal(() => connNoDb.table("orders"));
+  assert.equal(noDbErr?.code, "E-NAME");
+  assert.match(noDbErr!.message, /no default database/);
+  assert.match(noDbErr!.message, /connect\(\{ database \}\)/);
+
+  // Offline Catalog never resolves unqualified names.
+  const cat = load(snap);
+  assert.equal(refusal(() => (cat.table as any)("orders"))?.code, "E-NAME");
+});
+
 
 
 

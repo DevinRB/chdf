@@ -9344,7 +9344,7 @@ class LocalFrameImpl {
         typeof by === "string"
           ? this.#ns[this.#has(by).info.name]!.node
           : closed(assertRow(resolveDeferred(by, scope), "A sort key").node, "A sort key"),
-      );
+      "first");
       if (k.collate !== undefined) unsupported(`Sort collation ${JSON.stringify(k.collate)} is not supported in toLocal().`);
       validateNode(k.expr, false, false);
       return k;
@@ -9734,6 +9734,17 @@ class LocalFrameImpl {
     }).certificate;
   }
 
+  #readAt(nowNs?: bigint): string {
+    const effective = nowNs ?? this.#nowNs;
+    if (effective !== undefined) {
+      return effective % 1_000_000n === 0n
+        ? instantISO(effective / 1_000_000n, 3)
+        : instantISO(effective, 9);
+    }
+    const asOf = this.#source.meta.asOf;
+    return typeof asOf === "string" && asOf.length > 0 ? asOf : "";
+  }
+
   values(column: unknown, options?: unknown): ValueList {
     if (typeof column !== "string" || !column) {
       fail("E-TYPE", `values() takes a column name string, not ${typeof column}.`);
@@ -9798,7 +9809,7 @@ class LocalFrameImpl {
       domain: domainOf(col.rt),
       values: Object.freeze(items),
       complete,
-      readAt: "",
+      readAt: this.#readAt(nowNs),
       meta,
     };
     Object.defineProperty(out, INSPECT, { value: () => formatValueList(out) });
@@ -9926,7 +9937,7 @@ class LocalFrameImpl {
       columns: Object.freeze(summaries),
       complete: metaInfo.complete,
       approximate: Object.freeze([]),
-      readAt: "",
+      readAt: this.#readAt(nowNs),
       meta,
     };
     Object.defineProperty(profile, INSPECT, { value: () => formatProfile(profile) });
@@ -10207,8 +10218,16 @@ class LocalFrameImpl {
     }
     const target = column !== undefined ? t.col(column as never) : t.col(t.columns[0]!.name as never);
     if (strictMode) {
-      if (t.numRows === 0) fail("E-LAW", "scalar({ strict: true }) expected exactly 1 row, got 0 rows.");
-      if (t.numRows > 1) fail("E-LAW", "scalar({ strict: true }) expected 1 row, got multiple rows.");
+      if (t.numRows === 0) {
+        fail("E-LAW", "scalar({ strict: true }) expected exactly 1 row, got 0 rows.", {
+          suggestion: "Ensure the query produces a row, or call scalar() without { strict: true } to return null when empty.",
+        });
+      }
+      if (t.numRows > 1) {
+        fail("E-LAW", "scalar({ strict: true }) expected 1 row, got multiple rows.", {
+          suggestion: "Filter to a single row, aggregate with .agg(...), call .limit(1), or call scalar() without { strict: true } to take the first row.",
+        });
+      }
     }
     return t.numRows === 0 ? null : target.get(0);
   }

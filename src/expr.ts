@@ -278,16 +278,17 @@ function timeColumn(on: unknown): Node {
 const ref = (by: unknown): Node => (typeof by === "string" ? freeze({ kind: "col", name: ident(by) }) : row(by, "A key").node);
 
 /**
- * One sort key as a plan holds it. NULL placement is always explicit, last by default in both directions (S2).
+ * One sort key as a plan holds it. NULL placement is always explicit, last by default in both directions (S2);
+ * `latestBy()` passes `defaultNulls = "first"` so non-NULL values win over NULL (decision 0225).
  * `collate` is validated against `[A-Za-z][A-Za-z0-9_]*` (S19, L8) and restricted to String keys.
  */
-export function sortKey(key: unknown, resolve: (by: unknown) => Node = ref): SortKey {
+export function sortKey(key: unknown, resolve: (by: unknown) => Node = ref, defaultNulls: "first" | "last" = "last"): SortKey {
   const spec: { by?: unknown; dir?: unknown; nulls?: unknown; collate?: unknown } = key !== null && typeof key === "object" && !(key instanceof Ex) ? given(key, "A sort key", "by", "dir", "nulls", "collate") : { by: key };
   const collate = spec.collate === undefined ? undefined : collationName(spec.collate);
   if (collate !== undefined && spec.by instanceof Ex && spec.by.rt.kind !== "string" && spec.by.rt.kind !== "any") {
     fail("E-TYPE", `collate (${JSON.stringify(collate)}) requires a String sort key, not ${spec.by.rt.text || spec.by.rt.kind} (S19).`);
   }
-  return freeze({ expr: resolve(spec.by), dir: choice(spec.dir ?? "asc", "A sort direction", ...DIRS), nulls: choice(spec.nulls ?? "last", "NULL placement", ...NULLS), ...(collate === undefined ? {} : { collate }) });
+  return freeze({ expr: resolve(spec.by), dir: choice(spec.dir ?? "asc", "A sort direction", ...DIRS), nulls: choice(spec.nulls ?? defaultNulls, "NULL placement", ...NULLS), ...(collate === undefined ? {} : { collate }) });
 }
 
 const keys = (by: unknown): readonly Node[] => freeze(list(by).map(ref));

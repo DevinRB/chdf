@@ -5684,3 +5684,59 @@ export {
   d226MeasType, d226MeasDtype, d226MeasNull, d226DimType, d226DimDtype, d226DimNull,
   d226SelOpts,
 };
+
+// ---------------------------------------------------------------------------
+// Decision 0225 (#673): Connection.database, unqualified Connection.table(),
+// and zero-copy Table.slice() / Table.head()
+// ---------------------------------------------------------------------------
+const d225Db = conn577.database;
+assert<Equal<typeof d225Db, string | undefined>>();
+declare const d225AnyConn: AnyConnection;
+const d225AnyDb = d225AnyConn.database;
+assert<Equal<typeof d225AnyDb, string | undefined>>();
+
+const d225ConnUnqual = conn577.table("orders");
+const d225ConnQual = conn577.table("market.trades");
+const d225ConnTwoArg = conn577.table("market", "quotes");
+const d225DynStr: string = "orders";
+const d225ConnDyn = conn577.table(d225DynStr);
+assert<Equal<typeof d225ConnUnqual, TableHandle>>();
+assert<Equal<typeof d225ConnQual, CatalogTable<TradesSchema577>>>();
+assert<Equal<typeof d225ConnTwoArg, CatalogTable<QuotesSchema577>>>();
+assert<Equal<typeof d225ConnDyn, TableHandle>>();
+
+// @ts-expect-error offline Catalog.table() still requires a database-qualified name
+cat577.table("orders");
+// @ts-expect-error Connection.database is readonly
+conn577.database = "other";
+
+const d225Slice0 = localTblA.slice();
+const d225Slice1 = localTblA.slice(1);
+const d225Slice2 = localTblA.slice(1, -1);
+const d225Head0 = localTblA.head();
+const d225Head5 = localTblA.head(5);
+assert<Equal<typeof d225Slice0, typeof localTblA>>();
+assert<Equal<typeof d225Slice1, typeof localTblA>>();
+assert<Equal<typeof d225Slice2, typeof localTblA>>();
+assert<Equal<typeof d225Head0, typeof localTblA>>();
+assert<Equal<typeof d225Head5, typeof localTblA>>();
+
+const d225Upcast: AnyTable = d225Slice2;
+const d225AnySlice = anyTbl621.slice(0, 2);
+const d225AnyHead = anyTbl621.head(3);
+assert<Equal<typeof d225AnySlice, AnyTable>>();
+assert<Equal<typeof d225AnyHead, AnyTable>>();
+
+// @ts-expect-error Table.slice() rejects non-numeric start
+localTblA.slice("0");
+// @ts-expect-error Table.head() rejects non-numeric count
+localTblA.head("5");
+// @ts-expect-error AnyTable.slice() rejects non-numeric end
+anyTbl621.slice(0, "2");
+// @ts-expect-error AnyTable.head() rejects non-numeric count
+anyTbl621.head("5");
+
+export {
+  d225Db, d225AnyDb, d225ConnUnqual, d225ConnQual, d225ConnTwoArg, d225ConnDyn,
+  d225Slice0, d225Slice1, d225Slice2, d225Head0, d225Head5, d225Upcast, d225AnySlice, d225AnyHead,
+};

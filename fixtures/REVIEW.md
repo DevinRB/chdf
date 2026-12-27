@@ -591,7 +591,7 @@ The same rows under each of: `join_use_nulls = 0`; `join_use_nulls = 1`.
 quotes.latestBy({ key: "symbol", orderBy: ["ts", "seq"] }).sortBy("symbol")
 ```
 
-**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.51.4, 7 session profiles); newest: agreed (26.11.6.4, 9 session profiles); reference interpreter: agreed.
+**Computed: every source agrees.** embedded: agreed (26.11.1.1); 26.8: agreed (26.8.51.4); newest: agreed (26.12.3.7); reference interpreter: agreed.
 
 | symbol | ts | seq | bid | ask |
 | :-- | :-- | :-- | :-- | :-- |

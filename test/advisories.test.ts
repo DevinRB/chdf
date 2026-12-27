@@ -1627,3 +1627,21 @@ test("L11, L12, L13 [fixture]: advise() attributes branch paths and deduplicates
   assert.equal(lwtWraps.length, 1);
   assert.equal(lwtWraps[0]!.path, undefined);
 });
+
+test("§4.5, §13 [fixture]: (decision 0225, #673) internal discovery bound-limit suppresses A-NONUNIQUE-ORDER while user .limit() preserves it", async () => {
+  const { boundLimitFrame } = await import("../src/frame.ts");
+  const ev = tableRef("m", "events", { sym: t.String, px: t.Float64 });
+
+  // Internal bound-limit used by values() / describe() emits zero A-NONUNIQUE-ORDER.
+  const bounded = boundLimitFrame(ev as never, 100_000) as unknown as FrameLike;
+  assert.equal(codesOf(bounded).includes("A-NONUNIQUE-ORDER"), false);
+  // Downstream aggregation over the internal bound-limit (matching values() shape) also emits zero A-NONUNIQUE-ORDER.
+  const valuesShape = (bounded as any).groupBy("sym").agg((r: any) => ({ n: count(), p: r.px.max() })) as FrameLike;
+  assert.equal(codesOf(valuesShape).includes("A-NONUNIQUE-ORDER"), false);
+
+  // Explicit user .limit() without unique sortBy STILL emits A-NONUNIQUE-ORDER (both directly and under an internal bound-limit).
+  const userLimited = ev.limit(10);
+  assert.equal(codesOf(userLimited as unknown as FrameLike).includes("A-NONUNIQUE-ORDER"), true);
+  const userThenBounded = boundLimitFrame(userLimited as never, 100_000) as unknown as FrameLike;
+  assert.equal(codesOf(userThenBounded).includes("A-NONUNIQUE-ORDER"), true);
+});

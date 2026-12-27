@@ -6401,6 +6401,54 @@ test("L8, L11 [fixture]: #675 (decision 0227) createSealedHandler() redacts Clic
   );
 });
 
+test("§12.2 [fixture]: (decision 0225, #673) SealedClient.scalar({ strict: true }) returns actionable E-LAW suggestions for 0-row and multi-row results", async () => {
+  const tbl = tableRef("app", "items", { id: t.UInt32 });
+  const q = tbl.select("id");
+  const sealed = seal({ q }, { target: "endpoints" });
+
+  const makePayload = (ids: readonly number[]): Uint8Array => {
+    const enc = new TextEncoder();
+    const nameB = enc.encode("id");
+    const typeB = enc.encode("UInt32");
+    const buf = new Uint8Array(1 + 1 + nameB.length + 1 + typeB.length + ids.length * 4);
+    let off = 0;
+    buf[off++] = 1;
+    buf[off++] = nameB.length;
+    buf.set(nameB, off); off += nameB.length;
+    buf[off++] = typeB.length;
+    buf.set(typeB, off); off += typeB.length;
+    const view = new DataView(buf.buffer);
+    for (const id of ids) {
+      view.setUint32(off, id, true);
+      off += 4;
+    }
+    return buf;
+  };
+
+  let nextPayload: Uint8Array = makePayload([]);
+  const client = createSealedClient(sealed.manifest, {
+    url: "https://sealed.example.invalid",
+    arrow: false,
+    retry: false,
+    fetch: (async () => new Response(nextPayload as Uint8Array<ArrayBuffer>, { status: 200 })) as typeof globalThis.fetch,
+  });
+
+  // 0 rows -> E-LAW with suggestion
+  const zeroErr = await refusalAsync(() => client.scalar("q", {}, { strict: true }));
+  assert.equal(zeroErr.code, "E-LAW");
+  assert.match(zeroErr.suggestion, /strict: true/);
+
+  // >1 rows -> E-LAW with suggestion mentioning .limit(1) and scalar() without strict: true
+  nextPayload = makePayload([1, 2]);
+  const multiErr = await refusalAsync(() => client.scalar("q", {}, { strict: true }));
+  assert.equal(multiErr.code, "E-LAW");
+  assert.match(multiErr.suggestion, /\.limit\(1\)/);
+  assert.match(multiErr.suggestion, /strict: true/);
+
+  // 1 row -> succeeds
+  nextPayload = makePayload([7]);
+  assert.equal(await client.scalar("q", {}, { strict: true }), 7);
+});
 
 
 

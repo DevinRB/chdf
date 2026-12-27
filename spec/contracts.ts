@@ -5407,7 +5407,7 @@ export interface Frame<S extends Schema = DynamicSchema> {
   dedup<const K extends keyof S & string>(keys: K | readonly K[], options?: DedupOptions<S>): Frame<S>;
   dedup<const K extends keyof S & string>(...keys: readonly [K, K, ...K[]]): Frame<S>;
   dedup<const K extends keyof S & string>(...args: readonly [K, K, ...K[], DedupOptions<S>]): Frame<S>;
-  /** One row per key: the last by `orderBy`, with every column taken from that row (`key` defaults from `entityKeys` and `orderBy` from `[eventTime, tieBreakSeq]`, S10, decision 0218). */
+  /** One row per key: the last by `orderBy`, with every column taken from that row (`key` defaults from `entityKeys`, `orderBy` defaults from `[eventTime, tieBreakSeq]`, and omitted `nulls` defaults to `"first"` so non-NULL values win over NULL, S10, decisions 0218, 0225). */
   latestBy<const K extends keyof S & string = keyof S & string>(
     options?: { readonly key?: K | readonly K[]; readonly orderBy?: OrderSpec },
   ): Frame<S>;
@@ -5891,6 +5891,10 @@ export interface AnyTable {
   maybeOne(): Readonly<Record<string, unknown>> | undefined;
   map<U>(fn: (row: Readonly<Record<string, unknown>>, index: number) => U): U[];
   filter(fn: (row: Readonly<Record<string, unknown>>, index: number) => boolean): Readonly<Record<string, unknown>>[];
+  /** Zero-copy row slice view `[start, end)` (supports negative indices like `Array.prototype.slice`, decision 0225). */
+  slice(start?: number, end?: number): AnyTable;
+  /** Zero-copy view over the first `n` rows (default `10`, decision 0225). */
+  head(n?: number): AnyTable;
   toLocal(options?: LocalFrameOptions): LocalFrame<any>;
   toObjects(): Record<string, unknown>[];
   toArrays(): unknown[][];
@@ -5930,6 +5934,10 @@ export interface Table<S extends Schema = DynamicSchema> {
   map<U>(fn: (row: RowJs<S>, index: number) => U): U[];
   /** Return rows matching `fn(row, index)` as an array (decision 0186). */
   filter(fn: (row: RowJs<S>, index: number) => boolean): RowJs<S>[];
+  /** Zero-copy row slice view `[start, end)` sharing underlying column buffers with an independent detach lifecycle (supports negative indices, decision 0225). */
+  slice(start?: number, end?: number): Table<S>;
+  /** Zero-copy view over the first `n` rows (default `10`), equivalent to `slice(0, n)` (decision 0225). */
+  head(n?: number): Table<S>;
   /** Wrap this table in a synchronous in-memory `LocalFrame<S>` (throws `E-CAPABILITY` in compiler-free `chdf/sealed`, decision 0186). */
   toLocal<R extends Schema = S>(this: Table<R>, options?: LocalFrameOptions): LocalFrame<R>;
   /** Plain `{}` row objects suitable for charting/table libraries (`hasOwnProperty` works; decision 0212). */
@@ -6400,9 +6408,15 @@ export type InferredInlineSchema<Row extends object> =
     : { readonly [K in keyof Row & string]: InferredInlineCol<Row[K]> };
 
 export interface Connection<C extends CatalogTypes = DynamicCatalog> extends Catalog<C> {
+  /** Default database configured for this connection (e.g. via `connect({ database })` or `connectLocal()`), or `undefined` when unset (decision 0225). */
+  readonly database?: string;
   readonly capabilities: Capabilities;
   /** Runtime cache statistics, selective invalidation, and clear control (decision 0174). */
   readonly cache: CacheHandle;
+  /** Look up a table by `"database.table"`, `(database, table)`, or an unqualified `"table"` name resolved against `this.database` when configured (decisions 0191, 0225). */
+  table<const Q extends QualifiedTableName>(qualified: Q): LookupQualifiedTable<C, Q>;
+  table<const D extends string, const Tbl extends string>(database: D, table: Tbl): LookupCatalogTable<C, D, Tbl>;
+  table(table: string): TableHandle;
   /**
    * The same frame bound to this connection, for a frame built offline with
    * `tableRef` or `catalog`. Its bindings and options are kept (§4.1).
@@ -7944,7 +7958,7 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   dedup<const K extends keyof S & string>(keys: K | readonly K[], options?: DedupOptions<S>): LocalFrame<S>;
   dedup<const K extends keyof S & string>(...keys: readonly [K, K, ...K[]]): LocalFrame<S>;
   dedup<const K extends keyof S & string>(...args: readonly [K, K, ...K[], DedupOptions<S>]): LocalFrame<S>;
-  /** One row per key: the last by `orderBy`, with every column taken from that row (`key` defaults from `entityKeys` and `orderBy` from `[eventTime, tieBreakSeq]`, S10, decision 0218). */
+  /** One row per key: the last by `orderBy`, with every column taken from that row (`key` defaults from `entityKeys`, `orderBy` defaults from `[eventTime, tieBreakSeq]`, and omitted `nulls` defaults to `"first"` so non-NULL values win over NULL, S10, decisions 0218, 0225). */
   latestBy<const K extends keyof S & string = keyof S & string>(
     options?: { readonly key?: K | readonly K[]; readonly orderBy?: OrderSpec },
   ): LocalFrame<S>;

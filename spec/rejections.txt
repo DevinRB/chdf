@@ -323,3 +323,9 @@ TS2769  SemanticTable.select() array form rejects unknown option keys
 TS2769  SemanticTable.select() variadic form rejects unknown option keys
 TS2769  SemanticTable.select() array form rejects unknown column/relation path
 TS2769  SemanticTable.select() rejects non-numeric limit option
+TS2345  offline Catalog.table() still requires a database-qualified name
+TS2540  Connection.database is readonly
+TS2345  Table.slice() rejects non-numeric start
+TS2345  Table.head() rejects non-numeric count
+TS2345  AnyTable.slice() rejects non-numeric end
+TS2345  AnyTable.head() rejects non-numeric count

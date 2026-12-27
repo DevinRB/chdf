@@ -339,7 +339,7 @@
       "name": "latestBy",
       "schema": "same",
       "order": "none",
-      "notes": "S10. Omitting `key` defaults from `entityKeys` and omitting `orderBy` defaults from `[eventTime, tieBreakSeq]` (`E-ROLE` if unset, decision 0218).",
+      "notes": "S10. Omitting `key` defaults from `entityKeys`, omitting `orderBy` defaults from `[eventTime, tieBreakSeq]` (`E-ROLE` if unset, decision 0218), and omitted `nulls` defaults to `\"first\"` so non-NULL values win over NULL (decision 0225).",
       "clocks": "Kept, except `appendOnly` and `lateness`. `knownAt` and `recordedAt` are marked `collapsed` unless preceded by an upper-bound filter on that clock.",
       "measures": "Kept.",
       "staging": null

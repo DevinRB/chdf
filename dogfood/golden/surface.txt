@@ -486,6 +486,8 @@ built     Table.one
 built     Table.maybeOne
 built     Table.map
 built     Table.filter
+built     Table.slice
+built     Table.head
 built     Table.toLocal
 built     Table.toObjects
 built     Table.toArrays
@@ -510,8 +512,10 @@ built     Catalog.table
 built     Catalog.frame
 compiles  Catalog.annotate
 compiles  Catalog.info
+built     Connection.database
 built     Connection.capabilities
 built     Connection.cache
+built     Connection.table
 built     Connection.attach
 built     Connection.view
 built     Connection.query

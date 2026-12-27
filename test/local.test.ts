@@ -8430,3 +8430,120 @@ test("S3, S23, S27, L9 [fixture]: (#658) LocalFrame Tuple(Nullable) eqNullSafe/e
     (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE" && /isNaN\(\)/.test(err.suggestion),
   );
 });
+
+test("S10, L10 [fixture]: (decision 0225, #673) LocalFrame latestBy() prefers non-NULL over NULL with ClickHouse parity, scalar({ strict: true }) suggests fixes, and values()/describe() populate L10-pure readAt", async () => {
+  // 1. latestBy() nullable default parity with embedded ClickHouse (asc, desc, role-default, Float64 NaN/NULL, all-NULL group, explicit { nulls: "last" }).
+  db.exec("DROP TABLE IF EXISTS default.l673_latest");
+  db.exec(`
+    CREATE TABLE default.l673_latest (
+      k String,
+      ts Nullable(DateTime64(3, 'UTC')),
+      score Nullable(Float64),
+      seq UInt64,
+      tag String
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.l673_latest VALUES
+      ('a', '2026-01-01 00:00:00.000', 10.0, 1, 'early'),
+      ('a', '2026-01-02 00:00:00.000', 20.0, 2, 'latest'),
+      ('a', NULL,                      NULL, 3, 'null_row'),
+      ('b', NULL,                      nan,  1, 'b_nan'),
+      ('b', NULL,                      NULL, 2, 'b_null'),
+      ('b', '2026-01-03 00:00:00.000', 5.0,  3, 'b_real'),
+      ('c', NULL,                      NULL, 1, 'c_only1'),
+      ('c', NULL,                      NULL, 2, 'c_only2')
+  `);
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: ["default"] });
+  try {
+    const S = tableRef("default", "l673_latest", {
+      k: t.String,
+      ts: t.Nullable(t.DateTime64(3, "UTC")),
+      score: t.Nullable(t.Float64),
+      seq: t.UInt64,
+      tag: t.String,
+    }).withRoles({ entityKeys: ["k"], eventTime: "ts", tieBreakSeq: "seq" });
+    const localRaw = await conn.attach(S).collect();
+    const L = toLocal(localRaw).withRoles({ entityKeys: ["k"], eventTime: "ts", tieBreakSeq: "seq" });
+
+    const checkParity = async (label: string, buildQ: (f: any) => any) => {
+      const serverTbl = await conn.attach(buildQ(S)).collect();
+      const localTbl = buildQ(L).collect();
+      assert.deepEqual(canonicalRows(localTbl), canonicalRows(serverTbl), label);
+      return localTbl.toObjects();
+    };
+
+    const ascRows = await checkParity("asc default", (f) => f.latestBy({ key: "k", orderBy: ["ts", "seq"] }).select("k", "tag").sortBy("k"));
+    assert.deepEqual(ascRows, [{ k: "a", tag: "latest" }, { k: "b", tag: "b_real" }, { k: "c", tag: "c_only2" }]);
+
+    const descRows = await checkParity("desc default", (f) => f.latestBy({ key: "k", orderBy: [desc("ts"), "seq"] }).select("k", "tag").sortBy("k"));
+    assert.deepEqual(descRows, [{ k: "a", tag: "early" }, { k: "b", tag: "b_real" }, { k: "c", tag: "c_only2" }]);
+
+    const roleRows = await checkParity("role-defaulted latestBy()", (f) => f.latestBy().select("k", "tag").sortBy("k"));
+    assert.deepEqual(roleRows, [{ k: "a", tag: "latest" }, { k: "b", tag: "b_real" }, { k: "c", tag: "c_only2" }]);
+
+    // S10 places both NULL and NaN at the nulls side, so finite score 5.0 (b_real) beats both NaN (b_nan) and NULL (b_null) in ClickHouse and LocalFrame.
+    const floatRows = await checkParity("Nullable(Float64) NaN vs NULL", (f) => f.latestBy({ key: "k", orderBy: ["score", "seq"] }).select("k", "tag").sortBy("k"));
+    assert.deepEqual(floatRows, [{ k: "a", tag: "latest" }, { k: "b", tag: "b_real" }, { k: "c", tag: "c_only2" }]);
+
+    const explicitLastRows = await checkParity("explicit nulls: last", (f) =>
+      f.latestBy({ key: "k", orderBy: [{ by: "ts", nulls: "last" }, "seq"] }).select("k", "tag").sortBy("k"),
+    );
+    assert.deepEqual(explicitLastRows, [{ k: "a", tag: "null_row" }, { k: "b", tag: "b_null" }, { k: "c", tag: "c_only2" }]);
+
+    // 2. LocalFrame.scalar({ strict: true }) E-LAW suggestions for >1 rows and 0 rows.
+    assert.throws(
+      () => L.select("tag").scalar({ strict: true }),
+      (err: unknown) =>
+        err instanceof ChdfError &&
+        err.code === "E-LAW" &&
+        /\.limit\(1\)/.test(err.suggestion) &&
+        /agg\(\.\.\.\)/.test(err.suggestion) &&
+        /strict: true/.test(err.suggestion),
+    );
+    assert.throws(
+      () => L.filter((r) => r.k.eq("missing")).select("tag").scalar({ strict: true }),
+      (err: unknown) =>
+        err instanceof ChdfError &&
+        err.code === "E-LAW" &&
+        /strict: true/.test(err.suggestion),
+    );
+
+    // 3. LocalFrame.values() and describe() populate readAt purely from { now } or source.meta.asOf, and stay "" with zero clock calls (L10) when unset.
+    const localWithNow = toLocal(localRaw, { now: "2026-05-01T12:00:00Z" });
+    assert.equal(localWithNow.values("k").readAt, "2026-05-01T12:00:00.000Z");
+    assert.equal(localWithNow.describe().readAt, "2026-05-01T12:00:00.000Z");
+
+    // Per-call { now } overrides toLocal({ now }).
+    assert.equal(localWithNow.values("k", { now: "2026-06-02T03:04:05.678Z" }).readAt, "2026-06-02T03:04:05.678Z");
+    assert.equal(localWithNow.describe({ now: "2026-06-02T03:04:05.000000123Z" }).readAt, "2026-06-02T03:04:05.000000123Z");
+
+    // Fallback to source.meta.asOf when no { now } is supplied.
+    const { TableImpl } = await import("../src/result.ts");
+    const withAsOf = new TableImpl(
+      1,
+      [{ info: { name: "k", typeText: "String", dtype: { kind: "string" } }, length: 1, nullCount: 0, storage: { kind: "utf8", offsets: new Int32Array([0, 1]), bytes: new Uint8Array([97]) }, readValue: () => "a" }],
+      { ...localRaw.meta, asOf: "2026-04-10T00:00:00Z" },
+    );
+    assert.equal(toLocal(withAsOf).values("k").readAt, "2026-04-10T00:00:00Z");
+    assert.equal(toLocal(withAsOf).describe().readAt, "2026-04-10T00:00:00Z");
+
+    // Collected Table carries meta.asOf from server execution; pure fromRows() has no asOf -> "" — neither touches wall clock (L10).
+    const pureLocal = toLocal([{ k: "x" }], { k: t.String });
+    const realNow = Date.now;
+    Date.now = () => { throw new Error("L10 violation: clock read"); };
+    try {
+      assert.equal(L.values("k").readAt, localRaw.meta.asOf);
+      assert.equal(L.describe().readAt, localRaw.meta.asOf);
+      assert.equal(pureLocal.values("k").readAt, "");
+      assert.equal(pureLocal.describe().readAt, "");
+      assert.equal(localWithNow.values("k").readAt, "2026-05-01T12:00:00.000Z");
+    } finally {
+      Date.now = realNow;
+    }
+  } finally {
+    await conn.disconnect();
+    db.exec("DROP TABLE IF EXISTS default.l673_latest");
+  }
+});
+

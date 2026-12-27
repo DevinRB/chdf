@@ -415,6 +415,8 @@ export let execOf: (frame: Fr) => FrameExecutor | undefined;
 export let cacheOf: (frame: Fr) => Cache | undefined;
 /** Apply a row bound to every leaf source of a frame, under all criteria (decision 0030, §4.5). */
 export let boundFrame: (frame: Fr, bound: number) => Fr;
+/** Apply an internal discovery row cap to a windowed frame without triggering spurious `A-NONUNIQUE-ORDER` advice (decision 0225). */
+export let boundLimitFrame: (frame: Fr, bound: number) => Fr;
 /** Construct a frame over `node` carrying `like`'s sources, bindings, cache and executor (`build.frame`, §5.6, #237). */
 export let frameFromNode: (node: unknown, like: Fr) => Fr;
 /** Construct a frame over `node` combining sources, bindings, dictionaries, cache and executor across `frames` (used by `model` subquery replay). */
@@ -422,16 +424,27 @@ export let frameFromPlan: (node: unknown, frames: readonly Fr[]) => Fr;
 /** Compute offline advisories for a frame with an optional top-level scan cap (used by capped preview terminals like `head()`). */
 export let adviseCapped: (frame: Fr, capped: boolean) => AdvisoryList;
 
+const INTERNAL_BOUND_LIMITS = new WeakSet<PlanNode>();
+
+/** True for synthetic discovery-cap `limit(discoveryRows)` nodes injected internally by `values()` / `describe()` (decision 0225). */
+export const isInternalBoundLimit = (node: PlanNode): boolean => INTERNAL_BOUND_LIMITS.has(node);
+
+function makeBoundLimit(source: PlanNode, bound: number): PlanNode {
+  const lim: PlanNode = Object.freeze({ kind: "limit", source, n: bound, offset: 0 });
+  INTERNAL_BOUND_LIMITS.add(lim);
+  return lim;
+}
+
 function boundLeaves(node: PlanNode, bound: number): PlanNode {
   if (node.kind === "scan" || node.kind === "view" || node.kind === "inline" || node.kind === "rawQuery") {
-    return Object.freeze({ kind: "limit", source: node, n: bound, offset: 0 });
+    return makeBoundLimit(node, bound);
   }
   if (node.kind === "limit") {
     const s = node.source;
     if (s.kind === "scan" || s.kind === "view" || s.kind === "inline" || s.kind === "rawQuery") {
       return node.n <= bound && !node.offset
         ? node
-        : Object.freeze({ ...node, source: Object.freeze({ kind: "limit", source: s, n: bound, offset: 0 }) });
+        : Object.freeze({ ...node, source: makeBoundLimit(s, bound) });
     }
     return Object.freeze({ ...node, source: boundLeaves(s, bound) });
   }
@@ -520,6 +533,11 @@ export class Fr {
     cacheOf = (frame) => frame.#cache;
     adviseCapped = (frame, capped) => frame.#advise(capped);
     boundFrame = (frame, bound) => new Fr(boundLeaves(frame.node, bound), frame.cols, frame.#sources, frame.#bindings, frame.c, frame.#cache, frame.#facts, frame.#proof, frame.#exec, frame.#dicts);
+    boundLimitFrame = (frame, bound) => {
+      const next = frame.limit(bound);
+      INTERNAL_BOUND_LIMITS.add(next.node);
+      return next;
+    };
     frameFromNode = (node, like) => {
       const checked = loadPlan({ irVersion: IR_VERSION, root: node }, { mode: "trusted" }).root;
       const bound = bind(checked, like.#sources, like.#bindings, undefined, true, like.#dicts);
@@ -687,7 +705,7 @@ export class Fr {
   }
 
   /** Sort keys over this frame's columns. A name is checked here, where the schema is known. */
-  #order(keys: readonly unknown[]): readonly SortKey[] {
+  #order(keys: readonly unknown[], defaultNulls: "first" | "last" = "last"): readonly SortKey[] {
     const scope = this.#scope();
     return Object.freeze(
       keys.map((key) => {
@@ -705,7 +723,7 @@ export class Fr {
             fail("E-TYPE", `collate (${JSON.stringify(spec.collate)}) requires a String sort key, not ${resolved.rt.text || resolved.rt.kind} (S19).`);
           }
           return this.#ordered(closed(resolved.node, "A sort key"));
-        });
+        }, defaultNulls);
       }),
     );
   }
@@ -2407,7 +2425,7 @@ export class Fr {
       }
       let orderBy: readonly SortKey[];
       if (opts.orderBy !== undefined) {
-        orderBy = this.#order(list(opts.orderBy));
+        orderBy = this.#order(list(opts.orderBy), "first");
         if (!orderBy.length) fail("E-TYPE", "latestBy() requires at least one orderBy key.");
       } else {
         const { eventTime, tieBreakSeq } = this.#facts.roles;
@@ -2418,7 +2436,7 @@ export class Fr {
           });
         }
         const defaultOrderCols = tieBreakSeq !== undefined && tieBreakSeq !== eventTime ? [eventTime, tieBreakSeq] : [eventTime];
-        orderBy = this.#order(defaultOrderCols);
+        orderBy = this.#order(defaultOrderCols, "first");
       }
       return this.#make({ kind: "latestBy", source: this.node, key: Object.freeze(key.map((name) => this.col(name).node)), orderBy });
     });

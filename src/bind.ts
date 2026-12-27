@@ -20,7 +20,7 @@ import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, c
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { argByNonUnique, asofPicksUnique, atMostOneRow, ledgerOf, limitByTotal, limitTotal, meets, picksUnique, type Proof } from "./evidence.ts";
 import { branchPathOf, dedupeAdvisories } from "./format.ts";
-import { DECLARED, Fr, after, factsOf, listed, proofOf, runWithBinderLocation } from "./frame.ts";
+import { DECLARED, Fr, after, factsOf, isInternalBoundLimit, listed, proofOf, runWithBinderLocation } from "./frame.ts";
 import { bareKeyCol, extractRefs } from "./infer.ts";
 import { catalogSources, described, observed, scanOrigins, stepOrigins } from "./info.ts";
 import { typeOf } from "./load.ts";
@@ -1715,7 +1715,7 @@ class Binder {
       }
       case "limit": {
         const proof = proofOf(frame);
-        if (this.#advice && !limitTotal(proof, factsOf(frame))) {
+        if (this.#advice && !isInternalBoundLimit(node) && !limitTotal(proof, factsOf(frame))) {
           const sorted = proof.orderCols !== undefined;
           this.#emitAdvice({
             code: "A-NONUNIQUE-ORDER",
