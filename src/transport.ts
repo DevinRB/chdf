@@ -966,9 +966,15 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
         request.timeout !== undefined ? parseOptionalTimeoutMs(request.timeout) : defaultTotalTimeoutMs;
       const reqRetryOpts = resolveRetryOptions(request.retry, retryOpts);
 
-      const sqlWithFormat = /\bFORMAT\s+\w+\s*;?\s*$/i.test(q.wireSql)
-        ? q.wireSql.replace(/;\s*$/, "")
-        : `${q.wireSql.replace(/;\s*$/, "")}\nFORMAT ${format}`;
+      const isExplainAst = /^\s*EXPLAIN\s+AST\b/i.test(q.wireSql);
+      const sqlWithFormat = isExplainAst
+        ? q.wireSql.replace(/\s+FORMAT\s+\w+\s*;?\s*$/i, "").replace(/;\s*$/, "")
+        : /\bFORMAT\s+\w+\s*;?\s*$/i.test(q.wireSql)
+          ? q.wireSql.replace(/;\s*$/, "")
+          : `${q.wireSql.replace(/;\s*$/, "")}\nFORMAT ${format}`;
+      if (isExplainAst && settings["default_format"] === undefined) {
+        settings["default_format"] = format;
+      }
       const mapTarget: ServerErrorMapTarget = { query: q, executedSql: sqlWithFormat };
       const params = wireParams({ params: q.params, unbound: q.unbound });
       const observer = getRequestObserver(request);

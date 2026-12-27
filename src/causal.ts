@@ -13,7 +13,7 @@
 // Also lists every opaque node (`fn.*`, `aggFn.*`, `sql` fragment, `view`, `rawQuery`) as a NodePath.
 // Pure (L10) and single-pass O(n) over the plan tree (L13).
 
-import type { CausalCertificate, CausalFinding, Duration, FixedDuration, NodePath, Roles } from "../spec/contracts.ts";
+import type { CausalCertificate, CausalCheckOptions, CausalFinding, Duration, FixedDuration, Ledger, NodePath, Roles } from "../spec/contracts.ts";
 import type { Node } from "./expr.ts";
 import type { PlanNode } from "./plan.ts";
 import { NO_PROOF, meets, prove, type Proof } from "./evidence.ts";
@@ -1496,4 +1496,39 @@ export function scanInfoFrom(
     const cols = sources.get(sourceKey(database, table)) ?? [];
     return { cols, facts: declared.get(cols) ?? NONE };
   };
+}
+
+/**
+ * Derive `checkCausal()` options from a frame's ledger and output fields so `seal()` and `chdf check`
+ * apply identical semantics: pick the latest `causal` law and drop `allowLookahead`/`recordedAsOf`
+ * references to columns no longer present in the frame's output schema.
+ */
+export function causalCheckOptions(
+  ledger: Ledger,
+  infoFields: readonly { readonly name: string }[],
+): { readonly options: CausalCheckOptions; readonly allowLookahead: readonly string[] } {
+  const presentCols = infoFields.length > 0 ? new Set(infoFields.map((c) => c.name)) : undefined;
+  let causalLaw: Extract<(typeof ledger.laws)[number]["law"], { readonly kind: "causal" }> | undefined;
+  for (let i = ledger.laws.length - 1; i >= 0; i--) {
+    const entry = ledger.laws[i]!.law;
+    if (entry.kind === "causal") {
+      causalLaw = entry;
+      break;
+    }
+  }
+  const allowLookahead =
+    causalLaw?.allowLookahead?.length
+      ? Object.freeze(presentCols ? causalLaw.allowLookahead.filter((name) => presentCols.has(name)) : [...causalLaw.allowLookahead])
+      : Object.freeze([]);
+  const recordedAsOf =
+    causalLaw?.recordedAsOf !== undefined && (!presentCols || presentCols.has(causalLaw.recordedAsOf))
+      ? causalLaw.recordedAsOf
+      : undefined;
+  const options: CausalCheckOptions = {
+    granularity: causalLaw ? causalLaw.granularity : "time",
+    ...(allowLookahead.length ? { allowLookahead } : {}),
+    ...(recordedAsOf !== undefined ? { recordedAsOf } : {}),
+    ...(causalLaw?.vintagePolicy !== undefined ? { vintagePolicy: causalLaw.vintagePolicy } : {}),
+  };
+  return { options, allowLookahead };
 }

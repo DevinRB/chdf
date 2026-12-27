@@ -1318,6 +1318,10 @@ test("L8, L11, L15 [fixture]: (#618) chdf check --require-causal forwards record
         assert.match(seenUrls.at(-1) ?? "", /iceberg_snapshot_id=42/, `expected compiled.settings forwarded on --mode ${mode}`);
         assert.match(seenUrls.at(-1) ?? "", /use_iceberg_partition_pruning=1/, `expected partition pruning setting forwarded on --mode ${mode}`);
         assert.match(seenBodies.at(-1) ?? "", new RegExp(`^EXPLAIN ${mode.toUpperCase()} `));
+        if (mode === "ast") {
+          assert.match(seenUrls.at(-1) ?? "", /default_format=RowBinaryWithNamesAndTypes/);
+          assert.ok(!/\bFORMAT\s+\w+\s*$/i.test(seenBodies.at(-1) ?? ""), "EXPLAIN AST body must not end with FORMAT clause");
+        }
       }
     } finally {
       await new Promise<void>((r) => server.close(() => r()));
@@ -1581,6 +1585,380 @@ test("§4.1, §12.2, L8 [fixture]: chdf seal --allow-unsafe-static-keys & multi-
     assert.deepEqual(fileSnap.tables[0]!.roles.annotated.entityKeys, ["id"]);
     assert.equal(fileSnap.tables[0]!.measures?.[0]?.name, "revenue");
   } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("L5, L8, L10, L11, S15 [fixture]: (#667) CLI fixes for --now agoDate (H-31), explain clock params (H-32), check --require-causal parity (H-33), parseParamEntries (M-22), reserved --type-name (M-25), pull --check overlay drift (M-26), --prune E-TYPE (L-09), and --columns/format/--target flags (L-10)", async () => {
+  const work = mkdtempSync(join(tmpdir(), "chdf-cli-667-"));
+  const indexPath = resolve(ROOT, "src/index.ts");
+  const chdbPath = resolve(ROOT, "src/chdb.ts");
+  const sourcesPath = resolve(ROOT, "src/sources.ts");
+  let liveModConn: { disconnect(): Promise<void> } | undefined;
+  try {
+    // --- 1. H-31: chdf run --now and chdf explain --now on connected frames using agoDate() ---
+    const datesCsv = join(work, "dates.csv");
+    writeFileSync(
+      datesCsv,
+      [
+        "id,day_str,ts_str",
+        "1,2025-01-01,2025-01-01 12:00:00",
+        "2,2025-01-02,2025-01-02 12:00:00",
+        "3,2025-01-03,2025-01-03 12:00:00",
+        "4,2025-01-04,2025-01-04 12:00:00",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const agoDateMod = join(work, "agodate-connected.ts");
+    writeFileSync(
+      agoDateMod,
+      [
+        `import { agoDate, ago, now, t } from ${JSON.stringify(indexPath)};`,
+        `import { connectLocal } from ${JSON.stringify(chdbPath)};`,
+        `import { fileExpr, openSource } from ${JSON.stringify(sourcesPath)};`,
+        `export const _conn = await connectLocal();`,
+        `const src = await openSource(_conn, fileExpr(${JSON.stringify(datesCsv)}));`,
+        `const typed = src.select((r) => ({ id: r.id, d: r.day_str.cast(t.Date32), ts: r.ts_str.cast(t.DateTime("UTC")) }));`,
+        `export const utcCut = typed.filter((r) => r.d.ge(agoDate("7d", { tz: "UTC" }))).select("id").sortBy("id");`,
+        `export const nyCut = typed.filter((r) => r.d.ge(agoDate("7d", { tz: "America/New_York" }))).select("id").sortBy("id");`,
+        `export const withAgo = typed.filter((r) => r.ts.ge(ago("7d"))).select("id");`,
+        `export const withNow = typed.filter((r) => r.ts.le(now())).select("id");`,
+      ].join("\n"),
+      "utf8",
+    );
+    // Keep reference to disconnect cleanly in finally
+    const loadedAgoMod = (await import(agoDateMod)) as { _conn: { disconnect(): Promise<void> } };
+    liveModConn = loadedAgoMod._conn;
+
+    // 2025-01-10T00:00:00Z minus 7d = 2025-01-03T00:00:00Z -> exact UTC midnight -> Date32 "2025-01-03" -> ids 3, 4
+    const runUtcIo = captureIo();
+    assert.equal(
+      await runCli(["run", agoDateMod, "utcCut", "--now", "2025-01-10T00:00:00Z", "--json"], runUtcIo.io),
+      0,
+      runUtcIo.err.join("\n"),
+    );
+    assert.deepEqual(JSON.parse(runUtcIo.out.join("\n")).map((r: { id: number }) => r.id), [3, 4]);
+
+    // 2025-01-10T05:00:00Z is 2025-01-10 00:00:00 EST -> minus 7d = 2025-01-03 00:00:00 EST -> Date32 "2025-01-03" -> ids 3, 4
+    const runNyExactIo = captureIo();
+    assert.equal(
+      await runCli(["run", agoDateMod, "nyCut", "--now", "2025-01-10T05:00:00Z", "--json"], runNyExactIo.io),
+      0,
+      runNyExactIo.err.join("\n"),
+    );
+    assert.deepEqual(JSON.parse(runNyExactIo.out.join("\n")).map((r: { id: number }) => r.id), [3, 4]);
+
+    // 2025-01-10T05:00:01Z is 1s past EST midnight -> next NY date after 2025-01-03 00:00:00 -> Date32 "2025-01-04" -> id 4
+    const runNyAfterIo = captureIo();
+    assert.equal(
+      await runCli(["run", agoDateMod, "nyCut", "--now", "2025-01-10T05:00:01Z", "--json"], runNyAfterIo.io),
+      0,
+      runNyAfterIo.err.join("\n"),
+    );
+    assert.deepEqual(JSON.parse(runNyAfterIo.out.join("\n")).map((r: { id: number }) => r.id), [4]);
+
+    // chdf explain --now on connected agoDate() frame across plan, pipeline, ast, syntax
+    for (const mode of ["plan", "pipeline", "ast", "syntax"] as const) {
+      const expNowIo = captureIo();
+      assert.equal(
+        await runCli(["explain", agoDateMod, "utcCut", "--now", "2025-01-10T00:00:00Z", "--mode", mode, "--json"], expNowIo.io),
+        0,
+        `explain --now --mode ${mode} failed: ${expNowIo.err.join("\n")}`,
+      );
+      assert.ok(JSON.parse(expNowIo.out.join("\n")).output.length > 0);
+    }
+
+    // --- 2. H-32: chdf explain --mode pipeline|ast|syntax WITHOUT --now on ago()/now()/agoDate() ---
+    for (const exportName of ["withAgo", "withNow", "utcCut"] as const) {
+      for (const mode of ["pipeline", "ast", "syntax"] as const) {
+        const expNoNowIo = captureIo();
+        assert.equal(
+          await runCli(["explain", agoDateMod, exportName, "--mode", mode, "--json"], expNoNowIo.io),
+          0,
+          `explain ${exportName} --mode ${mode} without --now failed: ${expNoNowIo.err.join("\n")}`,
+        );
+        const parsed = JSON.parse(expNoNowIo.out.join("\n")) as { mode: string; output: string };
+        assert.equal(parsed.mode, mode);
+        assert.ok(parsed.output.length > 0);
+      }
+    }
+
+    // --- 3. H-33: chdf check --require-causal parity with chdf seal --require-causal ---
+    const causalParityMod = join(work, "causal-parity.ts");
+    writeFileSync(
+      causalParityMod,
+      [
+        `import { law, t, tableRef, window } from ${JSON.stringify(indexPath)};`,
+        `const bars = tableRef("mkt", "bars", { sym: t.String, ts: t.DateTime("UTC"), rec_at: t.DateTime("UTC"), px: t.Float64 })`,
+        `  .withRoles({ eventTime: "ts", entityKeys: ["sym"] })`,
+        `  .expect(law.unique("sym", "ts"), { assume: true });`,
+        `// First causal law on base frame (strict, no allowLookahead); then label stage adds future_px and records second causal law with allowLookahead -> MUST PASS in both check and seal!`,
+        `export const lastLawWins = bars`,
+        `  .expect(law.causal({ granularity: "time" }))`,
+        `  .assign((r) => ({ future_px: r.px.lead(1, window({ by: "sym", orderBy: "ts" })) }))`,
+        `  .expect(law.causal({ granularity: "time", allowLookahead: ["future_px"] }));`,
+        `// Causal law lists allowLookahead and recordedAsOf columns that are later dropped -> MUST PASS without E-NAME in both check and seal!`,
+        `export const droppedCols = bars`,
+        `  .assign((r) => ({ future_px: r.px.lead(1, window({ by: "sym", orderBy: "ts" })) }))`,
+        `  .expect(law.causal({ granularity: "time", allowLookahead: ["future_px"], recordedAsOf: "rec_at" }))`,
+        `  .select("sym", "ts", "px");`,
+      ].join("\n"),
+      "utf8",
+    );
+    const checkParityIo = captureIo();
+    assert.equal(
+      await runCli(["check", causalParityMod, "--require-causal", "--json"], checkParityIo.io),
+      0,
+      [...checkParityIo.out, ...checkParityIo.err].join("\n"),
+    );
+    const checkParityJson = JSON.parse(checkParityIo.out.join("\n")) as { ok: number; failed: number };
+    assert.equal(checkParityJson.ok, 2);
+    assert.equal(checkParityJson.failed, 0);
+
+    const sealParityIo = captureIo();
+    assert.equal(
+      await runCli(["seal", causalParityMod, "--target", "direct", "--out", join(work, "seal-parity"), "--require-causal", "--json"], sealParityIo.io),
+      0,
+      [...sealParityIo.out, ...sealParityIo.err].join("\n"),
+    );
+
+    // Reverse: earlier causal law allowed future_px, later stage adds unallowed future_px2 -> BOTH check and seal must FAIL!
+    const causalStricterLastMod = join(work, "causal-stricter-last.ts");
+    writeFileSync(
+      causalStricterLastMod,
+      [
+        `import { law, t, tableRef, window } from ${JSON.stringify(indexPath)};`,
+        `const bars = tableRef("mkt", "bars", { sym: t.String, ts: t.DateTime("UTC"), px: t.Float64 })`,
+        `  .withRoles({ eventTime: "ts", entityKeys: ["sym"] })`,
+        `  .expect(law.unique("sym", "ts"), { assume: true });`,
+        `export const stricterLast = bars`,
+        `  .assign((r) => ({ future_px: r.px.lead(1, window({ by: "sym", orderBy: "ts" })) }))`,
+        `  .expect(law.causal({ granularity: "time", allowLookahead: ["future_px"] }))`,
+        `  .assign((r) => ({ future_px2: r.px.lead(2, window({ by: "sym", orderBy: "ts" })) }));`,
+      ].join("\n"),
+      "utf8",
+    );
+    const checkFailIo = captureIo();
+    assert.equal(await runCli(["check", causalStricterLastMod, "--require-causal", "--json"], checkFailIo.io), 1);
+    assert.equal(JSON.parse(checkFailIo.out.join("\n")).queries[0].code, "E-LAW");
+    const sealFailIo = captureIo();
+    assert.equal(await runCli(["seal", causalStricterLastMod, "--target", "direct", "--out", join(work, "seal-fail-causal"), "--require-causal", "--json"], sealFailIo.io), 1);
+    assert.equal(JSON.parse(sealFailIo.err.join("\n")).error.code, "E-LAW");
+
+    // --- 4. M-22: parseParamEntries() >2^53 nullable Int64/UInt64 arrays, duplicate --param rejection, float NaN/Infinity ---
+    const parsedM22 = parseParamEntries(
+      [
+        "i64=[9007199254740993, null, -9007199254740995]",
+        "u64=[18446744073709551615, null]",
+        "nested=[[9007199254740993, null], [1]]",
+        'strs=["null", null, "a,b"]',
+        "fNan=NaN",
+        "fInf=Infinity",
+        "fNegInf=-Infinity",
+        "fLowNan=nan",
+        "fLowInf=-inf",
+        "fArr=[1.5, NaN, Infinity, -Infinity, null]",
+      ],
+      [
+        { name: "i64" as never, type: "Array(Nullable(Int64))" as never, required: true, many: false },
+        { name: "u64" as never, type: "Array(Nullable(UInt64))" as never, required: true, many: false },
+        { name: "nested" as never, type: "Array(Array(Nullable(Int64)))" as never, required: true, many: false },
+        { name: "strs" as never, type: "Array(Nullable(String))" as never, required: true, many: false },
+        { name: "fNan" as never, type: "Float64" as never, required: true, many: false },
+        { name: "fInf" as never, type: "Float64" as never, required: true, many: false },
+        { name: "fNegInf" as never, type: "Float32" as never, required: true, many: false },
+        { name: "fLowNan" as never, type: "Float64" as never, required: true, many: false },
+        { name: "fLowInf" as never, type: "Float64" as never, required: true, many: false },
+        { name: "fArr" as never, type: "Array(Nullable(Float64))" as never, required: true, many: false },
+      ],
+    );
+    assert.deepEqual(parsedM22["i64"], [9007199254740993n, null, -9007199254740995n]);
+    assert.deepEqual(parsedM22["u64"], [18446744073709551615n, null]);
+    assert.deepEqual(parsedM22["nested"], [[9007199254740993n, null], [1n]]);
+    assert.deepEqual(parsedM22["strs"], ["null", null, "a,b"]);
+    assert.ok(Number.isNaN(parsedM22["fNan"]));
+    assert.equal(parsedM22["fInf"], Infinity);
+    assert.equal(parsedM22["fNegInf"], -Infinity);
+    assert.ok(Number.isNaN(parsedM22["fLowNan"]));
+    assert.equal(parsedM22["fLowInf"], -Infinity);
+    const fArr = parsedM22["fArr"] as (number | null)[];
+    assert.equal(fArr[0], 1.5);
+    assert.ok(Number.isNaN(fArr[1]));
+    assert.equal(fArr[2], Infinity);
+    assert.equal(fArr[3], -Infinity);
+    assert.equal(fArr[4], null);
+
+    // Untyped nullable >2^53 array and special floats
+    const untypedM22 = parseParamEntries(["big=[9007199254740993, null]", "n=NaN", "p=Infinity", "m=-Infinity"]);
+    assert.deepEqual(untypedM22["big"], [9007199254740993n, null]);
+    assert.ok(Number.isNaN(untypedM22["n"]));
+    assert.equal(untypedM22["p"], Infinity);
+    assert.equal(untypedM22["m"], -Infinity);
+
+    // Duplicate --param key rejected with E-TYPE
+    assert.throws(
+      () => parseParamEntries(["x=1", "x=2"]),
+      (err: unknown) => err instanceof Error && /Duplicate --param "x"/.test(err.message),
+    );
+
+    const paramMod = join(work, "params-m22.ts");
+    writeFileSync(
+      paramMod,
+      [
+        `import { param, t, tableRef } from ${JSON.stringify(indexPath)};`,
+        `const tbl = tableRef("d", "t", { f: t.Float64, ids: t.Array(t.Nullable(t.Int64)) });`,
+        `export const q = tbl`,
+        `  .filter((r) => [r.f.ge(param("g")), r.ids.eq(param("ids"))])`,
+        `  .select((r) => ({ v: r.f.add(param("f", t.Float64)) }));`,
+      ].join("\n"),
+      "utf8",
+    );
+    const dupParamIo = captureIo();
+    assert.equal(
+      await runCli(["run", paramMod, "q", "--sql", "--param", "f=1.5", "--param", "f=2.5", "--json"], dupParamIo.io),
+      1,
+    );
+    assert.equal(JSON.parse(dupParamIo.err.join("\n")).error.code, "E-TYPE");
+
+    const floatNanCliIo = captureIo();
+    assert.equal(
+      await runCli(["run", paramMod, "q", "--sql", "--param", "f=NaN", "--param", "g=-Infinity", "--param", "ids=[9007199254740993,null]", "--json"], floatNanCliIo.io),
+      0,
+      floatNanCliIo.err.join("\n"),
+    );
+    const floatNanParams = JSON.parse(floatNanCliIo.out.join("\n")).params as { name: string; value: unknown }[];
+    assert.equal(floatNanParams.find((p) => p.name === "f")?.value, "NaN");
+    assert.equal(floatNanParams.find((p) => p.name === "g")?.value, "-Infinity");
+    assert.deepEqual(floatNanParams.find((p) => p.name === "ids")?.value, ["9007199254740993", null]);
+
+    // --- 5. M-25: chdf init / pull / seal --type-name reject reserved TS keywords ---
+    const initBadDir = join(work, "init-bad-kw");
+    const initKwIo = captureIo();
+    assert.equal(await runCli(["init", "--dir", initBadDir, "--type-name", "class", "--json"], initKwIo.io), 1);
+    assert.equal(JSON.parse(initKwIo.err.join("\n")).error.code, "E-TYPE");
+    assert.equal(existsSync(initBadDir), false, "failed chdf init --type-name must not scaffold files");
+
+    for (const kw of ["class", "default", "type", "interface", "enum", "function", "return", "import", "export", "bigint"]) {
+      const pullKwIo = captureIo();
+      assert.equal(
+        await runCli(["pull", "--file", datesCsv, "--out", join(work, `kw-${kw}.json`), "--types", join(work, `kw-${kw}.d.ts`), "--type-name", kw, "--json"], pullKwIo.io),
+        1,
+        `chdf pull --type-name ${kw} must fail`,
+      );
+      assert.equal(JSON.parse(pullKwIo.err.join("\n")).error.code, "E-TYPE");
+      assert.equal(existsSync(join(work, `kw-${kw}.d.ts`)), false);
+    }
+
+    const sealKwIo = captureIo();
+    assert.equal(
+      await runCli(["seal", paramMod, "--target", "endpoints", "--out", join(work, "seal-kw"), "--type-name", "class", "--json"], sealKwIo.io),
+      1,
+    );
+    assert.equal(JSON.parse(sealKwIo.err.join("\n")).error.code, "E-TYPE");
+
+    // --- 6. M-26 via CLI: chdf pull --check catches overlay drift ---
+    const overlayCsv = join(work, "ov.csv");
+    writeFileSync(overlayCsv, "id,amount\n1,10.5\n2,20.5\n", "utf8");
+    const ovRef = tableRef("ovdb", "ov", { id: t.Int64, amount: t.Float64 });
+    const ov1Path = join(work, "ov1.json");
+    const ov2Path = join(work, "ov2.json");
+    writeFileSync(ov1Path, JSON.stringify(semanticOverlay({ ovdb: { ov: ovRef } }, { ovdb: { ov: { measures: { m1: (r) => r.amount.sum() } } } })), "utf8");
+    writeFileSync(ov2Path, JSON.stringify(semanticOverlay({ ovdb: { ov: ovRef } }, { ovdb: { ov: { measures: { m1: (r) => r.amount.sum(), m2: (r) => r.amount.mean() } } } })), "utf8");
+    const ovSnapPath = join(work, "ov-snap.json");
+    assert.equal(
+      await runCli(["pull", "--file", overlayCsv, "--db", "ovdb", "--table", "ov", "--overlay", ov1Path, "--out", ovSnapPath], captureIo().io),
+      0,
+    );
+    const ovCheckSame = captureIo();
+    assert.equal(
+      await runCli(["pull", "--file", overlayCsv, "--db", "ovdb", "--table", "ov", "--overlay", ov1Path, "--out", ovSnapPath, "--check", "--json"], ovCheckSame.io),
+      0,
+      ovCheckSame.err.join("\n"),
+    );
+    const ovCheckDrift = captureIo();
+    assert.equal(
+      await runCli(["pull", "--file", overlayCsv, "--db", "ovdb", "--table", "ov", "--overlay", ov2Path, "--out", ovSnapPath, "--check", "--json"], ovCheckDrift.io),
+      1,
+    );
+    const ovDriftJson = JSON.parse(ovCheckDrift.out.join("\n"));
+    assert.equal(ovDriftJson.ok, false);
+    assert.deepEqual(ovDriftJson.diff.changedTables[0].overlaysChanged, { measures: true });
+
+    // --- 7. L-09 via CLI: chdf seal --prune rejects non-array / non-string JSON cleanly with E-TYPE ---
+    const badPruneObj = join(work, "bad-prune-obj.json");
+    writeFileSync(badPruneObj, JSON.stringify({ hashes: [] }), "utf8");
+    const badPruneIo1 = captureIo();
+    assert.equal(
+      await runCli(["seal", paramMod, "--target", "endpoints", "--out", join(work, "seal-prune1"), "--prune", badPruneObj, "--json"], badPruneIo1.io),
+      1,
+    );
+    assert.equal(JSON.parse(badPruneIo1.err.join("\n")).error.code, "E-TYPE");
+
+    const badPruneElem = join(work, "bad-prune-elem.json");
+    writeFileSync(badPruneElem, JSON.stringify([123]), "utf8");
+    const badPruneIo2 = captureIo();
+    assert.equal(
+      await runCli(["seal", paramMod, "--target", "endpoints", "--out", join(work, "seal-prune2"), "--prune", badPruneElem, "--json"], badPruneIo2.io),
+      1,
+    );
+    assert.equal(JSON.parse(badPruneIo2.err.join("\n")).error.code, "E-TYPE");
+
+    // --- 8. L-10: repeated --columns, conflicting --json/--csv/--ndjson, duplicate --target ---
+    const colsCsv = join(work, "cols.csv");
+    writeFileSync(colsCsv, "a,b,c\n1,10,100\n2,20,200\n", "utf8");
+
+    const headColsIo = captureIo();
+    assert.equal(
+      await runCli(["head", "--file", colsCsv, "--columns", "a", "--columns", "b", "--json"], headColsIo.io),
+      0,
+      headColsIo.err.join("\n"),
+    );
+    const headRows = JSON.parse(headColsIo.out.join("\n")) as Record<string, unknown>[];
+    assert.deepEqual(Object.keys(headRows[0]!), ["a", "b"]);
+
+    const descColsIo = captureIo();
+    assert.equal(
+      await runCli(["describe", "--file", colsCsv, "--columns", "a", "--columns", "b", "--json"], descColsIo.io),
+      0,
+      descColsIo.err.join("\n"),
+    );
+    const descCols = (JSON.parse(descColsIo.out.join("\n")) as { columns: { column: string }[] }).columns.map((c) => c.column);
+    assert.deepEqual(descCols, ["a", "b"]);
+
+    for (const conflictArgs of [
+      ["head", "--file", colsCsv, "--json", "--csv"],
+      ["head", "--file", colsCsv, "--csv", "--ndjson"],
+      ["head", "--file", colsCsv, "-j", "--ndjson"],
+      ["run", paramMod, "q", "--json", "--csv"],
+    ]) {
+      const confIo = captureIo();
+      assert.equal(await runCli(conflictArgs, confIo.io), 1, `conflicting format flags must fail: ${conflictArgs.join(" ")}`);
+      const combined = [...confIo.out, ...confIo.err].join("\n");
+      assert.match(combined, /E-TYPE/);
+      assert.match(combined, /mutually exclusive/);
+    }
+
+    const dupTgtSingleDir = join(work, "seal-dup-single");
+    const dupTgtSingleIo = captureIo();
+    assert.equal(
+      await runCli(["seal", paramMod, "--target", "endpoints", "--target", "endpoints", "--out", dupTgtSingleDir, "--json"], dupTgtSingleIo.io),
+      0,
+      dupTgtSingleIo.err.join("\n"),
+    );
+    const dupSingleJson = JSON.parse(dupTgtSingleIo.out.join("\n")) as { targets: string[] };
+    assert.deepEqual(dupSingleJson.targets, ["endpoints"]);
+    assert.equal(existsSync(join(dupTgtSingleDir, "manifest.endpoints.json")), false, "deduplicated single target must not enter multi-target mode");
+
+    const dupTgtMultiDir = join(work, "seal-dup-multi");
+    const dupTgtMultiIo = captureIo();
+    assert.equal(
+      await runCli(["seal", paramMod, "--target", "endpoints,views,endpoints", "--out", dupTgtMultiDir, "--json"], dupTgtMultiIo.io),
+      0,
+      dupTgtMultiIo.err.join("\n"),
+    );
+    assert.deepEqual(JSON.parse(dupTgtMultiIo.out.join("\n")).targets, ["endpoints", "views"]);
+  } finally {
+    if (liveModConn) await liveModConn.disconnect().catch(() => {});
     rmSync(work, { recursive: true, force: true });
   }
 });
