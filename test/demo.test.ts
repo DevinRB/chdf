@@ -1051,5 +1051,24 @@ test("§4.1, §4.3, §5.7, §12.5, L1, L10 [fixture]: Playground scalar({ strict
     simplifyTypeSignature("(property) town: RowExpr<String>"),
     "town: String",
   );
-});
 
+  // ---- #676 Item #30: demo/src/format.ts delegates directly to shared src/hover-format.ts ----
+  assert.equal(
+    simplifyTypeSignature(cleanTsHoverText('(property) price: CoreOps<"row", TFloat, false> & NumericOps<"row", TFloat, false> & SortOps')),
+    "price: Float64",
+  );
+  const dualCurriedRaw =
+    '(alias) const attribution: { <F extends FrameLike, R extends MatchingFrame<F>>(touches: F, conversions: R, opts?: AttributionOptions): SameFrame<F, PackAssign<SchemaOfFrame<F>, {}>>; <R extends FrameLike>(conversions: R, opts?: AttributionOptions): AttributionFn<R>; }';
+  const simplifiedDual = simplifyTypeSignature(dualCurriedRaw);
+  assert.ok(!simplifiedDual.includes("<F extends FrameLike"), `expected call-sig type params stripped, got: ${simplifiedDual}`);
+  assert.ok(!simplifiedDual.includes("PackAssign<"), `expected PackAssign collapsed, got: ${simplifiedDual}`);
+  assert.match(simplifiedDual, /Frame/);
+
+  // Guard against re-duplicating hover simplifier logic in demo/src/format.ts or src/ts-plugin.ts
+  const demoFormatSrc = readFileSync(resolve(ROOT, "demo/src/format.ts"), "utf8");
+  const tsPluginSrc = readFileSync(resolve(ROOT, "src/ts-plugin.ts"), "utf8");
+  assert.match(demoFormatSrc, /from "\.\.\/\.\.\/src\/hover-format\.ts"/);
+  assert.match(tsPluginSrc, /from "\.\/hover-format\.ts"/);
+  assert.ok(!demoFormatSrc.includes("function replaceBalancedGeneric("), "demo/src/format.ts must not duplicate replaceBalancedGeneric");
+  assert.ok(!tsPluginSrc.includes("function replaceBalancedGeneric("), "src/ts-plugin.ts must not duplicate replaceBalancedGeneric");
+});

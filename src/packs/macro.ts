@@ -2096,20 +2096,104 @@ export const fxCarry: (opts: FxCarryOptions) => FxCarryResult = /* @__PURE__ */ 
   },
 );
 
-/**
- * Multi-currency base-FX translation transform (`spec/financial-packs.md §4.4`, decision 0132):
- * backward-`asofJoin`s `base` (carrying monetary column `value`, `currency`, and `asOf`) to `fxRates`
- * (carrying `spot` quoted as `baseCurrency` per 1 unit of foreign currency, e.g. `EURUSD = 1.10`) on
- * `(currency)` and `time <= asOf`.
- *
- * - Rows already in `baseCurrency` short-circuit cleanly to `fx_rate = 1.0` and `value_base = value` with zero FX lookup miss.
- * - Optional `localReturn` emits `<prefix>local_return`, `<prefix>fx_return`, `<prefix>unhedged_return = (1 + r_loc) * (1 + r_fx) - 1`,
- *   and (when `carryRate` or `forward` is provided) `<prefix>hedged_return = local_return + carry`.
- * - Transitions the measure role on the output column to fixed `currency: baseCurrency` (preserving `snapshot` when the input
- *   column was `snapshot`, or declaring `additive` otherwise) so downstream sums across formerly mixed-currency rows succeed without `E-ROLE`.
- * - Certified causal by `checkCausal()`.
- */
-export const convertCurrency: <
+const CONVERT_CURRENCY_KEYS = [
+  "value",
+  "baseCurrency",
+  "currency",
+  "fxCurrency",
+  "on",
+  "asOf",
+  "time",
+  "spot",
+  "forward",
+  "carryRate",
+  "localReturn",
+  "by",
+  "direction",
+  "tolerance",
+  "allowExact",
+  "tieBreak",
+  "as",
+  "fxCol",
+  "prefix",
+] as const;
+
+interface ParsedConvertCurrencyOptions {
+  readonly valueCol: string;
+  readonly baseCurrency: string;
+  readonly currencyCol: string;
+  readonly fxCurrencyCol: string;
+  readonly explicitAsOf: string | undefined;
+  readonly spotCol: string;
+  readonly forwardCol: string | undefined;
+  readonly carryCol: string | undefined;
+  readonly localRetCol: string | undefined;
+  readonly byList: readonly string[];
+  readonly allowExact: boolean;
+  readonly tieBreak: "unique" | string | readonly string[];
+  readonly prefix: string;
+  readonly outCol: string;
+  readonly fxOutCol: string;
+}
+
+function parseConvertCurrencyOptions(opts: ConvertCurrencyOptions): ParsedConvertCurrencyOptions {
+  if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.convertCurrency() takes an options record.");
+  const valueCol = ident(opts.value);
+  if (typeof opts.baseCurrency !== "string" || opts.baseCurrency.trim().length === 0) {
+    fail("E-TYPE", "macro.convertCurrency({ baseCurrency }) must be a non-empty currency code string.");
+  }
+  const baseCurrency = opts.baseCurrency.trim();
+  const currencyCol = ident(opts.currency ?? "currency");
+  const fxCurrencyCol = ident(opts.fxCurrency ?? currencyCol);
+  const explicitAsOf = resolveTimeAlias(opts.on, opts.asOf, "macro.convertCurrency", "asOf");
+  if (opts.time !== undefined) ident(opts.time);
+  const spotCol = ident(opts.spot ?? "spot");
+  const forwardCol = opts.forward !== undefined ? ident(opts.forward) : undefined;
+  const carryCol = opts.carryRate !== undefined ? ident(opts.carryRate) : undefined;
+  if (forwardCol !== undefined && carryCol !== undefined) {
+    fail("E-TYPE", "macro.convertCurrency() accepts at most one of `carryRate` or `forward`.");
+  }
+  const localRetCol = opts.localReturn !== undefined ? ident(opts.localReturn) : undefined;
+  const byList = byListOf(opts.by);
+  const direction = opts.direction ?? "backward";
+  if (direction !== "backward") {
+    fail("E-TYPE", `macro.convertCurrency({ direction }) must be "backward", got ${JSON.stringify(direction)}.`);
+  }
+  const allowExact = opts.allowExact ?? true;
+  if (typeof allowExact !== "boolean") {
+    fail("E-TYPE", `macro.convertCurrency({ allowExact }) must be a boolean, got ${String(allowExact)}.`);
+  }
+  const tieBreak =
+    opts.tieBreak !== undefined
+      ? opts.tieBreak === "unique"
+        ? "unique"
+        : Array.isArray(opts.tieBreak)
+          ? opts.tieBreak.map(ident)
+          : ident(opts.tieBreak as string)
+      : "unique";
+  const prefix = requirePrefix(opts.prefix, "macro.convertCurrency");
+  const outCol = ident(opts.as ?? `${prefix}${valueCol}_${baseCurrency.toLowerCase()}`);
+  const fxOutCol = ident(opts.fxCol ?? `${prefix}fx_rate`);
+  return {
+    valueCol,
+    baseCurrency,
+    currencyCol,
+    fxCurrencyCol,
+    explicitAsOf,
+    spotCol,
+    forwardCol,
+    carryCol,
+    localRetCol,
+    byList,
+    allowExact,
+    tieBreak,
+    prefix,
+    outCol,
+    fxOutCol,
+  };
+}
+
+function buildConvertCurrency<
   L extends FrameLike,
   R extends MatchingFrame<L>,
   const Val extends string = string,
@@ -2124,7 +2208,7 @@ export const convertCurrency: <
   base: L,
   fxRates: R,
   opts: ConvertCurrencyOptions<Val, BaseCcy, As, FxCol, Prefix, LocalReturn, CarryCol, FwdCol>,
-) => SameFrame<
+): SameFrame<
   L,
   ConvertCurrencySchema<
     SchemaOfFrame<L>,
@@ -2134,75 +2218,28 @@ export const convertCurrency: <
     LocalReturn,
     [CarryCol] extends [string] ? true : [FwdCol] extends [string] ? true : false
   >
-> = /* @__PURE__ */ takes(
-  "macro.convertCurrency",
-  "3 value baseCurrency currency fxCurrency on asOf time spot forward carryRate localReturn by direction tolerance allowExact tieBreak as fxCol prefix",
-  <
-    L extends FrameLike,
-    R extends MatchingFrame<L>,
-    const Val extends string = string,
-    const BaseCcy extends string = string,
-    const As extends string | undefined = undefined,
-    const FxCol extends string | undefined = undefined,
-    const Prefix extends string = "",
-    const LocalReturn extends string | undefined = undefined,
-    const CarryCol extends string | undefined = undefined,
-    const FwdCol extends string | undefined = undefined,
-  >(
-    base: L,
-    fxRates: R,
-    opts: ConvertCurrencyOptions<Val, BaseCcy, As, FxCol, Prefix, LocalReturn, CarryCol, FwdCol>,
-  ): SameFrame<
-    L,
-    ConvertCurrencySchema<
-      SchemaOfFrame<L>,
-      ConvertCurrencyOutCol<Val, BaseCcy, As, Prefix>,
-      ConvertCurrencyFxCol<FxCol, Prefix>,
-      Prefix,
-      LocalReturn,
-      [CarryCol] extends [string] ? true : [FwdCol] extends [string] ? true : false
-    >
-  > => {
-    const baseFrame = requireFrame(base, "macro.convertCurrency", "base");
-    const fxFrame = requireFrame(fxRates, "macro.convertCurrency", "fxRates");
-    if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.convertCurrency() takes an options record.");
-    const valueCol = ident(opts.value);
-    if (typeof opts.baseCurrency !== "string" || opts.baseCurrency.trim().length === 0) {
-      fail("E-TYPE", "macro.convertCurrency({ baseCurrency }) must be a non-empty currency code string.");
-    }
-    const baseCurrency = opts.baseCurrency.trim();
-    const currencyCol = ident(opts.currency ?? "currency");
-    const fxCurrencyCol = ident(opts.fxCurrency ?? currencyCol);
-    const explicitAsOf = resolveTimeAlias(opts.on, opts.asOf, "macro.convertCurrency", "asOf");
-    const asOfCol = resolveTimeCol(baseFrame, explicitAsOf, "date");
-    const fxTimeCol = resolveTimeCol(fxFrame, opts.time, explicitAsOf ?? "date");
-    const spotCol = ident(opts.spot ?? "spot");
-    const forwardCol = opts.forward !== undefined ? ident(opts.forward) : undefined;
-    const carryCol = opts.carryRate !== undefined ? ident(opts.carryRate) : undefined;
-    if (forwardCol !== undefined && carryCol !== undefined) {
-      fail("E-TYPE", "macro.convertCurrency() accepts at most one of `carryRate` or `forward`.");
-    }
-    const localRetCol = opts.localReturn !== undefined ? ident(opts.localReturn) : undefined;
-    const byList = byListOf(opts.by);
-    const direction = opts.direction ?? "backward";
-    if (direction !== "backward") {
-      fail("E-TYPE", `macro.convertCurrency({ direction }) must be "backward", got ${JSON.stringify(direction)}.`);
-    }
-    const allowExact = opts.allowExact ?? true;
-    if (typeof allowExact !== "boolean") {
-      fail("E-TYPE", `macro.convertCurrency({ allowExact }) must be a boolean, got ${String(allowExact)}.`);
-    }
-    const tieBreak =
-      opts.tieBreak !== undefined
-        ? opts.tieBreak === "unique"
-          ? "unique"
-          : Array.isArray(opts.tieBreak)
-            ? opts.tieBreak.map(ident)
-            : ident(opts.tieBreak as string)
-        : "unique";
-    const prefix = requirePrefix(opts.prefix, "macro.convertCurrency");
-    const outCol = ident(opts.as ?? `${prefix}${valueCol}_${baseCurrency.toLowerCase()}`);
-    const fxOutCol = ident(opts.fxCol ?? `${prefix}fx_rate`);
+> {
+  const baseFrame = requireFrame(base, "macro.convertCurrency", "base");
+  const fxFrame = requireFrame(fxRates, "macro.convertCurrency", "fxRates");
+  const {
+    valueCol,
+    baseCurrency,
+    currencyCol,
+    fxCurrencyCol,
+    explicitAsOf,
+    spotCol,
+    forwardCol,
+    carryCol,
+    localRetCol,
+    byList,
+    allowExact,
+    tieBreak,
+    prefix,
+    outCol,
+    fxOutCol,
+  } = parseConvertCurrencyOptions(opts);
+  const asOfCol = resolveTimeCol(baseFrame, explicitAsOf, "date");
+  const fxTimeCol = resolveTimeCol(fxFrame, opts.time, explicitAsOf ?? "date");
 
     requireCol(baseFrame, valueCol, { numeric: true, caller: "macro.convertCurrency", label: "value" });
     requireCol(baseFrame, currencyCol, { caller: "macro.convertCurrency", label: "currency" });
@@ -2429,8 +2466,120 @@ export const convertCurrency: <
         [CarryCol] extends [string] ? true : [FwdCol] extends [string] ? true : false
       >
     >;
-  },
-);
+}
+
+export interface ConvertCurrencyFn {
+  <
+    L extends FrameLike,
+    R extends MatchingFrame<L>,
+    const Val extends string = string,
+    const BaseCcy extends string = string,
+    const As extends string | undefined = undefined,
+    const FxCol extends string | undefined = undefined,
+    const Prefix extends string = "",
+    const LocalReturn extends string | undefined = undefined,
+    const CarryCol extends string | undefined = undefined,
+    const FwdCol extends string | undefined = undefined,
+  >(
+    base: L,
+    fxRates: R,
+    opts: ConvertCurrencyOptions<Val, BaseCcy, As, FxCol, Prefix, LocalReturn, CarryCol, FwdCol>,
+  ): SameFrame<
+    L,
+    ConvertCurrencySchema<
+      SchemaOfFrame<L>,
+      ConvertCurrencyOutCol<Val, BaseCcy, As, Prefix>,
+      ConvertCurrencyFxCol<FxCol, Prefix>,
+      Prefix,
+      LocalReturn,
+      [CarryCol] extends [string] ? true : [FwdCol] extends [string] ? true : false
+    >
+  >;
+  <
+    R extends FrameLike,
+    const Val extends string = string,
+    const BaseCcy extends string = string,
+    const As extends string | undefined = undefined,
+    const FxCol extends string | undefined = undefined,
+    const Prefix extends string = "",
+    const LocalReturn extends string | undefined = undefined,
+    const CarryCol extends string | undefined = undefined,
+    const FwdCol extends string | undefined = undefined,
+  >(
+    fxRates: R,
+    opts: ConvertCurrencyOptions<Val, BaseCcy, As, FxCol, Prefix, LocalReturn, CarryCol, FwdCol>,
+  ): R extends { readonly sql: unknown }
+    ? <S extends Schema>(
+        base: Frame<S>,
+      ) => Frame<
+        ConvertCurrencySchema<
+          S,
+          ConvertCurrencyOutCol<Val, BaseCcy, As, Prefix>,
+          ConvertCurrencyFxCol<FxCol, Prefix>,
+          Prefix,
+          LocalReturn,
+          [CarryCol] extends [string] ? true : [FwdCol] extends [string] ? true : false
+        >
+      >
+    : <S extends Schema>(
+        base: LocalFrame<S>,
+      ) => LocalFrame<
+        ConvertCurrencySchema<
+          S,
+          ConvertCurrencyOutCol<Val, BaseCcy, As, Prefix>,
+          ConvertCurrencyFxCol<FxCol, Prefix>,
+          Prefix,
+          LocalReturn,
+          [CarryCol] extends [string] ? true : [FwdCol] extends [string] ? true : false
+        >
+      >;
+}
+
+/**
+ * Multi-currency base-FX translation transform (`spec/financial-packs.md §4.4`, decision 0132):
+ * backward-`asofJoin`s `base` (carrying monetary column `value`, `currency`, and `asOf`) to `fxRates`
+ * (carrying `spot` quoted as `baseCurrency` per 1 unit of foreign currency, e.g. `EURUSD = 1.10`) on
+ * `(currency)` and `time <= asOf`.
+ *
+ * - Rows already in `baseCurrency` short-circuit cleanly to `fx_rate = 1.0` and `value_base = value` with zero FX lookup miss.
+ * - Optional `localReturn` emits `<prefix>local_return`, `<prefix>fx_return`, `<prefix>unhedged_return = (1 + r_loc) * (1 + r_fx) - 1`,
+ *   and (when `carryRate` or `forward` is provided) `<prefix>hedged_return = local_return + carry`.
+ * - Transitions the measure role on the output column to fixed `currency: baseCurrency` (preserving `snapshot` when the input
+ *   column was `snapshot`, or declaring `additive` otherwise) so downstream sums across formerly mixed-currency rows succeed without `E-ROLE`.
+ * - Supports both direct `macro.convertCurrency(base, fxRates, opts)` and curried `base.pipe(macro.convertCurrency(fxRates, opts))` (decision 0228).
+ * - Certified causal by `checkCausal()`.
+ */
+export const convertCurrency: ConvertCurrencyFn = /* @__PURE__ */ takes(
+  "macro.convertCurrency",
+  "3 value baseCurrency currency fxCurrency on asOf time spot forward carryRate localReturn by direction tolerance allowExact tieBreak as fxCol prefix",
+  ((...args: unknown[]): unknown => {
+    if (args.length === 0) {
+      requireFrame(undefined, "macro.convertCurrency", "base");
+    }
+    if (args.length === 1) {
+      requireFrame(args[0], "macro.convertCurrency", "fxRates");
+      fail("E-TYPE", "macro.convertCurrency() takes an options record.");
+    }
+    if (args.length === 2) {
+      if (isFrameLike(args[1])) {
+        requireFrame(args[0], "macro.convertCurrency", "base");
+        fail("E-TYPE", "macro.convertCurrency() takes an options record.");
+      }
+      if (isPlainRecord(args[1])) {
+        const fxRates = requireFrame(args[0], "macro.convertCurrency", "fxRates");
+        const opts = given(args[1], "macro.convertCurrency", ...CONVERT_CURRENCY_KEYS) as unknown as ConvertCurrencyOptions;
+        parseConvertCurrencyOptions(opts);
+        return (base: AnyFrame) => buildConvertCurrency(base, fxRates, opts);
+      }
+      if (args[1] === undefined) {
+        requireFrame(args[0], "macro.convertCurrency", "fxRates");
+        fail("E-TYPE", "macro.convertCurrency() takes an options record.");
+      }
+      requireFrame(args[1], "macro.convertCurrency", "fxRates");
+    }
+    return buildConvertCurrency(args[0] as AnyFrame, args[1] as AnyFrame, args[2] as ConvertCurrencyOptions);
+  }) as (...args: never[]) => unknown,
+) as unknown as ConvertCurrencyFn;
 
 /** Namespace bundle mirroring `@chdf/chdf/packs/macro` named exports. */
 export const macro: MacroNamespace = /* @__PURE__ */ Object.freeze({

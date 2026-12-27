@@ -1142,3 +1142,153 @@ const qWhereScopePart = trades.qualify(where\`sum(price).ov\`);
   assert.equal(code.slice(overSpan.start, overSpan.start + overSpan.length), "ov");
 });
 
+test("L2 [fixture]: (decision 0228, #676) ts-plugin inlay hints cover all 14 0.4.0 schema-changing verbs, Grouped subtotal keys, and avoid expression/non-chdf false positives", () => {
+  const code = `
+import { t, tableRef } from "./src/index.ts";
+
+const base = tableRef("sales", "orders", {
+  dept: t.String,
+  region: t.String,
+  price: t.Float64,
+  qty: t.UInt32,
+  note: t.Nullable(t.String),
+  tags: t.Array(t.String),
+});
+
+const wide = tableRef("sales", "quarterly", {
+  dept: t.String,
+  q1: t.Float64,
+  q2: t.Float64,
+});
+
+const long = tableRef("sales", "long_q", {
+  dept: t.String,
+  quarter: t.String,
+  rev: t.Float64,
+});
+
+const other = tableRef("sales", "orders_extra", {
+  dept: t.String,
+  region: t.String,
+  price: t.Float64,
+  qty: t.UInt32,
+  note: t.Nullable(t.String),
+  tags: t.Array(t.String),
+  extra: t.String,
+});
+
+const lookup = tableRef("sales", "dept_meta", {
+  dept: t.String,
+  tier: t.String,
+});
+
+const h1 = base.selectMatching(/^p/);
+const h2 = base.dropMatching(/^t/);
+const h3a = base.renameWith({ prefix: "p_" });
+const h3b = base.renameWith((n) => n.toUpperCase());
+const h4a = base.assignEach(["qty"], (c) => c.cast(t.Float64));
+const h4b = base.assignEach(/^p/, (c) => c.mul(2));
+const h5 = base.fillNull({ note: "n/a" });
+const h6 = base.dropNull("note");
+const h7 = base.cast({ qty: t.Float64 });
+const h8 = wide.unpivot({ columns: ["q1", "q2"], nameAs: "quarter", valueAs: "rev" });
+const h9 = base.countBy("dept");
+const h10a = base.withTotals();
+const h10b = base.groupBy("dept").withTotals();
+const h11 = base.groupBy("dept").withRollup();
+const h12 = base.groupBy("dept", "region").withCube();
+const h13 = long.pivot({ by: "dept", on: "quarter", values: ["q1", "q2"], agg: (r) => r.rev.sum() });
+const h14 = base.unionByName(other);
+const hCount = base.groupBy("dept").count();
+const hDrop = base.drop("note");
+const hRename = base.rename({ qty: "units" });
+const hExplode = base.explode("tags");
+const hJoin = base.leftJoin(lookup, { on: "dept" });
+
+// Negative cases: expression-level .fillNull()/.cast(), Frame.count() Promise, and Array.join() must NOT emit hints
+const noExprHint = base.assign((r) => ({ cleaned: r.note.fillNull("x"), fQty: r.qty.cast(t.Float64) }));
+const noPromiseCount = base.count();
+const noArrayJoin = ["a", "b"].join(",");
+`;
+  const { fileName, service } = createWrappedService(code, { inlayHints: true });
+  const hints = service.provideInlayHints(fileName, { start: 0, length: code.length }, {});
+
+  const hintFor = (stmtPrefix: string): string | undefined => {
+    const start = code.indexOf(stmtPrefix);
+    assert.ok(start >= 0, `missing test statement: ${stmtPrefix}`);
+    const end = code.indexOf(";", start);
+    const matching = hints.filter((h) => h.position >= start && h.position <= end);
+    return matching.map((h) => String(h.text)).join(" | ") || undefined;
+  };
+
+  assert.equal(hintFor("const h1 = "), " → { dynamic }", "selectMatching should emit { dynamic }");
+  assert.equal(hintFor("const h2 = "), " → { dynamic }", "dropMatching should emit { dynamic }");
+  assert.match(hintFor("const h3a = ") ?? "", /p_dept: String/, "renameWith({ prefix }) should emit renamed columns");
+  assert.equal(hintFor("const h3b = "), " → { dynamic }", "renameWith(fn) should emit { dynamic }");
+  assert.match(hintFor("const h4a = ") ?? "", /~qty: Float64/, "assignEach(cols) should emit type-diff hint");
+  assert.equal(hintFor("const h4b = "), " → { dynamic }", "assignEach(regex) should emit { dynamic }");
+  assert.match(hintFor("const h5 = ") ?? "", /~note: String/, "fillNull should show narrowed non-nullable column");
+  assert.match(hintFor("const h6 = ") ?? "", /~note: String/, "dropNull should show narrowed non-nullable column");
+  assert.match(hintFor("const h7 = ") ?? "", /~qty: Float64/, "cast should show updated column dtype");
+  assert.match(hintFor("const h8 = ") ?? "", /quarter: String.*rev: Float64/, "unpivot should show melted columns");
+  assert.match(hintFor("const h9 = ") ?? "", /dept: String.*count: UInt64/, "countBy should show key and count");
+  assert.match(hintFor("const h10a = ") ?? "", /~dept: Nullable\(String\)/, "Frame.withTotals should show nullable columns");
+  assert.match(hintFor("const h10b = ") ?? "", /~dept: Nullable\(String\)/, "Grouped.withTotals should show nullable group keys");
+  assert.match(hintFor("const h11 = ") ?? "", /~dept: Nullable\(String\)/, "Grouped.withRollup should show nullable group keys");
+  assert.match(hintFor("const h12 = ") ?? "", /~dept: Nullable\(String\).*~region: Nullable\(String\)/, "Grouped.withCube should show nullable group keys");
+  assert.match(hintFor("const h13 = ") ?? "", /dept: String.*q1:.*q2:/, "pivot should show pivoted columns");
+  assert.match(hintFor("const h14 = ") ?? "", /\+extra: Nullable\(String\)/, "unionByName should show added columns");
+  assert.match(hintFor("const hCount = ") ?? "", /dept: String.*count: UInt64/, "Grouped.count should show key and count");
+  assert.match(hintFor("const hDrop = ") ?? "", /-note/, "drop should show removed column");
+  assert.match(hintFor("const hRename = ") ?? "", /\+units: UInt32.*-qty/, "rename should show added and removed columns");
+  assert.match(hintFor("const hExplode = ") ?? "", /~tags: String/, "explode should show element dtype");
+  assert.match(hintFor("const hJoin = ") ?? "", /\+tier: Nullable\(String\)/, "leftJoin should show joined right columns");
+
+  // Negative checks: inner expression calls, Frame.count(), and Array.join() must not produce spurious hints
+  const exprStart = code.indexOf('r.note.fillNull("x")');
+  const exprEnd = code.indexOf("r.qty.cast(t.Float64)") + "r.qty.cast(t.Float64)".length;
+  const innerExprHints = hints.filter((h) => h.position >= exprStart && h.position <= exprEnd);
+  assert.equal(innerExprHints.length, 0, `expression-level fillNull/cast must not emit inlay hints, got: ${innerExprHints.map((h) => h.text).join(" | ")}`);
+  assert.equal(hintFor("const noPromiseCount = "), undefined, "Frame.count() returning Promise<bigint> must not emit inlay hints");
+  assert.equal(hintFor("const noArrayJoin = "), undefined, "Array.join() must not emit inlay hints");
+});
+
+test("L2 [fixture]: (decision 0228, #676) ts-plugin and demo share src/hover-format.ts with zero duplicated simplifier drift", async () => {
+  const { cleanChdfTypeAtoms, pickGuideDoc, simplifyChdfTypeDisplay } = await import("../src/hover-format.ts");
+  const { cleanTsHoverText, simplifyTypeSignature } = await import("../demo/src/format.ts");
+
+  // Both ts-plugin and demo collapse CoreOps intersections, call-signature type params, and PackAssign cleanly
+  const raw =
+    '(alias) const executionVsMid: { <F extends FrameLike, R extends MatchingFrame<F>>(trades: F, quotes: R, opts?: ExecutionVsMidOptions<SchemaOfFrame<F>, SchemaOfFrame<R>>): SameFrame<F, PackAssign<SchemaOfFrame<F>, {}>>; <R extends FrameLike>(quotes: R, opts?: ExecutionVsMidOptions<DynamicSchema, SchemaOfFrame<R>>): ExecutionVsMidFn<R>; }';
+  const pluginHover = simplifyChdfQuickInfo(raw, "executionVsMid", "");
+  assert.ok(pluginHover);
+  assert.ok(!pluginHover.display.includes("<F extends FrameLike"));
+  assert.ok(!pluginHover.display.includes("PackAssign<"));
+  assert.match(pluginHover.display, /SameFrame/);
+
+  const demoSig = simplifyTypeSignature(raw);
+  assert.ok(!demoSig.includes("<F extends FrameLike"), `demo simplifyTypeSignature must strip call-sig type params via shared module, got: ${demoSig}`);
+  assert.ok(!demoSig.includes("PackAssign<"), `demo simplifyTypeSignature must collapse PackAssign via shared module, got: ${demoSig}`);
+  assert.match(demoSig, /Frame/);
+
+  // Shared helpers produce consistent cleaned atoms
+  assert.equal(cleanChdfTypeAtoms('ColType<TStr<string, "OrderId">, false>'), 'String<"OrderId">');
+  assert.equal(cleanTsHoverText('ColType<TStr<string, "OrderId">, false>'), 'String<"OrderId">');
+  assert.equal(
+    simplifyChdfTypeDisplay(cleanTsHoverText('const x: CoreOps<"row", TInt<64, false>, false> & NumericOps<"row", TInt<64, false>, false> & SortOps')),
+    "const x: UInt64",
+  );
+  assert.equal(
+    simplifyChdfQuickInfo('(property) price: CoreOps<"row", TFloat, false> & NumericOps<"row", TFloat, false> & SortOps', "price", "")?.display,
+    "(property) price: Float64",
+  );
+  assert.equal(
+    pickGuideDoc("executionVsMid", raw, (name) =>
+      name === "executionVsMid"
+        ? [{ name: "qf.executionVsMid", category: "pack", summary: "Compare trade execution prices to mid." }]
+        : [],
+    )?.name,
+    "qf.executionVsMid",
+  );
+});
+

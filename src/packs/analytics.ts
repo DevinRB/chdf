@@ -27,6 +27,7 @@ import type {
   FixedDurationInput,
   Frame,
   FrameFn,
+  LocalFrame,
   Measure,
   RowOf,
   Schema,
@@ -43,15 +44,16 @@ import type {
 import { ident } from "../classify.ts";
 import { fail } from "../errors.ts";
 import { ascSpec, count as countImpl, literal, when as whenImpl, windowFunnel as windowFunnelImpl, zoneOf } from "../expr.ts";
-import { takes } from "../takes.ts";
+import { given, takes } from "../takes.ts";
 import { t as tImpl, type RType } from "../types.ts";
 import { duration, fixedDuration } from "../value.ts";
-import { dualFrame, requireCol, requireFrame } from "./_cols.ts";
+import { dualFrame, isFrameLike, requireCol, requireFrame } from "./_cols.ts";
 import {
   DAY_NS,
   INV_SQRT_2,
   dedupeCols as dedupe,
   floorExpr,
+  isPlainRecord,
   requireBool,
   requireTemporalCol,
   requireTz,
@@ -1479,17 +1481,62 @@ export const dauMau: {
 
 const VALID_ATTR_MODELS = /* @__PURE__ */ new Set<AttributionModel>(["last_touch", "first_touch", "time_decay"]);
 
-/**
- * Causal marketing attribution joining `touches` to `conversions` within `window` (default `"30d"`):
- * - `"last_touch"` (default): causal backward `asofJoin` (`checkCausal().ok === true`) crediting the most recent prior touch.
- * - `"first_touch"`: credits the earliest qualifying prior touch within `[conv_time - window, conv_time]`.
- * - `"time_decay"`: exponential weights `exp(-ln(2) * (conv_time - touch_time) / halfLife)` normalized per conversion
- *   so credits sum to 100% of every attributed conversion and its value.
- *
- * Returns `[...by, channel, attributed_conversions, attributed_value, conversion_share]` with `conversion_share`
- * tagged `nonAdditive` via `withRoles()`.
- */
-export const attribution: <
+const ATTRIBUTION_KEYS = [
+  "model",
+  "window",
+  "halfLife",
+  "entity",
+  "touchTime",
+  "convTime",
+  "channel",
+  "value",
+  "by",
+] as const;
+
+interface ParsedAttributionOptions {
+  readonly model: AttributionModel;
+  readonly window: FixedDurationInput;
+  readonly windowSeconds: number;
+  readonly halfLifeSeconds: number;
+  readonly channelCol: string;
+  readonly valueCol: string | undefined;
+  readonly byCols: readonly string[];
+}
+
+function parseAttributionOptions(
+  opts: AttributionOptions<string, string | readonly string[] | undefined>,
+): ParsedAttributionOptions {
+  const model = opts.model ?? "last_touch";
+  if (!VALID_ATTR_MODELS.has(model)) {
+    fail(
+      "E-TYPE",
+      `analytics.attribution({ model }) must be "last_touch", "first_touch", or "time_decay", got ${JSON.stringify(model)}.`,
+    );
+  }
+
+  const window = opts.window ?? "30d";
+  const winDur = fixedDuration(window);
+  const winNs = BigInt(winDur.ns);
+  if (winNs <= 0n) fail("E-TYPE", "analytics.attribution({ window }) must be a positive duration.");
+  const windowSeconds = Number(winNs) / 1e9;
+
+  const halfLife = opts.halfLife ?? "7d";
+  const hlDur = fixedDuration(halfLife);
+  const hlNs = BigInt(hlDur.ns);
+  if (hlNs <= 0n) fail("E-TYPE", "analytics.attribution({ halfLife }) must be a positive duration.");
+  const halfLifeSeconds = Number(hlNs) / 1e9;
+
+  if (opts.entity !== undefined) ident(opts.entity);
+  if (opts.touchTime !== undefined) ident(opts.touchTime);
+  if (opts.convTime !== undefined) ident(opts.convTime);
+  const channelCol = ident(opts.channel ?? "channel");
+  const valueCol = opts.value !== undefined ? ident(opts.value) : undefined;
+  const byCols = dedupe(strListOf(opts.by, "analytics.attribution", "by"));
+
+  return { model, window, windowSeconds, halfLifeSeconds, channelCol, valueCol, byCols };
+}
+
+function buildAttribution<
   L extends FrameLike,
   R extends MatchingFrame<L>,
   const Channel extends string = "channel",
@@ -1497,10 +1544,194 @@ export const attribution: <
 >(
   touches: L,
   conversions: R,
-  opts?: AttributionOptions<Channel, By>,
-) => SameFrame<L, AttributionSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, Channel, By>> = /* @__PURE__ */ takes(
-  "analytics.attribution",
-  "3 model window halfLife entity touchTime convTime channel value by",
+  opts: AttributionOptions<Channel, By> = {},
+): SameFrame<L, AttributionSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, Channel, By>> {
+  const touchesFrame = requireFrame(touches, "analytics.attribution", "touches");
+  const convsFrame = requireFrame(conversions, "analytics.attribution", "conversions");
+  const { model, window, windowSeconds, halfLifeSeconds, channelCol, valueCol, byCols } = parseAttributionOptions(opts);
+
+  const entityCol = resolveSingleEntityCol(touchesFrame, opts.entity, resolveSingleEntityCol(convsFrame, opts.entity, "user_id"));
+  const touchTimeCol = resolveTimeCol(touchesFrame, opts.touchTime, "timestamp");
+  const convTimeCol = resolveTimeCol(convsFrame, opts.convTime, "timestamp");
+
+  requireCol(touchesFrame, entityCol, { caller: "analytics.attribution", label: "entity" });
+  const touchRt = requireTemporalCol(touchesFrame, touchTimeCol, "analytics.attribution", "touchTime");
+  requireCol(touchesFrame, channelCol, { caller: "analytics.attribution", label: "channel" });
+
+  requireCol(convsFrame, entityCol, { caller: "analytics.attribution", label: "entity" });
+  const convRt = requireTemporalCol(convsFrame, convTimeCol, "analytics.attribution", "convTime");
+  if (valueCol !== undefined) {
+    requireCol(convsFrame, valueCol, { numeric: true, caller: "analytics.attribution", label: "value" });
+  }
+  for (const c of byCols) requireCol(convsFrame, c, { caller: "analytics.attribution", label: "by" });
+
+  const sEntity = "__ana_attr_entity";
+  const sTouchTs = "__ana_attr_touch_ts";
+  const sConvTs = "__ana_attr_conv_ts";
+  const sChannel = "__ana_attr_channel";
+  const sVal = "__ana_attr_val";
+  const sConvCnt = "__ana_attr_conv_cnt";
+  const byAliases = byCols.map((_, i) => `__ana_attr_by_${i}`);
+
+  const tClean = touchesFrame
+    .untyped()
+    .select((r) => ({
+      [sEntity]: r[entityCol]!,
+      [sTouchTs]: r[touchTimeCol]!,
+      [sChannel]: r[channelCol]!,
+    }));
+
+  const cClean = convsFrame
+    .untyped()
+    .select((r) => {
+      const rec: Record<string, C.RowValue> = {
+        [sEntity]: r[entityCol]!,
+        [sConvTs]: r[convTimeCol]!,
+        [sVal]: valueCol !== undefined ? r[valueCol]!.cast(t.Float64) : lit(1, t.Float64),
+      };
+      for (let i = 0; i < byCols.length; i++) rec[byAliases[i]!] = r[byCols[i]!]!;
+      return rec;
+    });
+
+  const groupAliases = [...byAliases, sChannel];
+  let aggregated: Frame<DynamicSchema>;
+
+  if (model === "last_touch") {
+    const cRoled = withOptionalRoles(cClean, { eventTime: sConvTs });
+    const tRoled = withOptionalRoles(tClean, { eventTime: sTouchTs });
+    const matched = cRoled.asofJoin(tRoled, {
+      on: [sEntity],
+      time: [sConvTs, sTouchTs] as never,
+      direction: "backward",
+      allowExact: true,
+      tolerance: window,
+      how: "inner",
+      tieBreak: sChannel,
+    });
+
+    aggregated = matched.groupBy(groupAliases).agg((r) => ({
+      attributed_conversions: count().cast(t.Float64),
+      attributed_value: r[sVal]!.cast(t.Float64).sum(),
+    }));
+  } else {
+    // Group conversions by (entity, conv_ts, ...by) so each conversion key is statically proved unique (zero E-ORDER).
+    // Identical-timestamp conversions for the same entity share the exact same qualifying prior touches.
+    const perConvKeys = [sEntity, sConvTs, ...byAliases];
+    const cGrouped = cClean.groupBy(perConvKeys).agg((r) => ({
+      [sConvCnt]: count().cast(t.Float64),
+      [sVal]: r[sVal]!.cast(t.Float64).sum(),
+    }));
+
+    const matched = cGrouped.join(tClean, {
+      on: [sEntity],
+      how: "inner",
+      where: (l, r) => [
+        r[sTouchTs]!.le(l[sConvTs]! as never),
+        elapsedSecondsExpr(l[sConvTs]!, r[sTouchTs]!, convRt ?? touchRt).le(windowSeconds),
+      ],
+    });
+
+    if (model === "first_touch") {
+      const firstTouch = matched.groupBy(perConvKeys).agg((r) => ({
+        [sChannel]: r[sChannel]!.argMin([r[sTouchTs]!, r[sChannel]!] as never),
+        [sConvCnt]: r[sConvCnt]!.min(),
+        [sVal]: r[sVal]!.min(),
+      }));
+
+      aggregated = firstTouch.groupBy(groupAliases).agg((r) => ({
+        attributed_conversions: r[sConvCnt]!.cast(t.Float64).sum(),
+        attributed_value: r[sVal]!.cast(t.Float64).sum(),
+      }));
+    } else {
+      // time_decay: exponential weight exp(-ln(2) * age / halfLife), stabilized via per-conversion max-exponent shift
+      // exp(rawExp - maxExp) so large age/halfLife ratios never underflow to 0.0, then normalized to 100% per conversion.
+      const decayFactor = -Math.LN2 / halfLifeSeconds;
+      const sRawExp = "__ana_attr_exp";
+      const sMaxExp = "__ana_attr_max_exp";
+      const sRawW = "__ana_attr_w";
+      const sTotW = "__ana_attr_tot_w";
+      const sCredit = "__ana_attr_credit";
+      const sValCredit = "__ana_attr_val_credit";
+
+      const weighted = matched
+        .assign((r) => {
+          const age = elapsedSecondsExpr(r[sConvTs]!, r[sTouchTs]!, convRt ?? touchRt);
+          return {
+            [sRawExp]: age.mul(decayFactor),
+          };
+        })
+        .assign((r) => ({
+          [sMaxExp]: r[sRawExp]!.max().over({ by: perConvKeys }),
+        }))
+        .assign((r) => ({
+          [sRawW]: r[sRawExp]!.sub(r[sMaxExp]!).exp(),
+        }))
+        .assign((r) => ({
+          [sTotW]: r[sRawW]!.sum().over({ by: perConvKeys }),
+        }))
+        .assign((r) => {
+          const tot = r[sTotW]!.cast(t.Float64);
+          const share = when([[tot.gt(0), r[sRawW]!.cast(t.Float64).div(tot)]], lit(0, t.Float64));
+          return {
+            [sCredit]: share.mul(r[sConvCnt]!.cast(t.Float64)),
+            [sValCredit]: share.mul(r[sVal]!.cast(t.Float64)),
+          };
+        });
+
+      aggregated = weighted.groupBy(groupAliases).agg((r) => ({
+        attributed_conversions: r[sCredit]!.cast(t.Float64).sum(),
+        attributed_value: r[sValCredit]!.cast(t.Float64).sum(),
+      }));
+    }
+  }
+
+  const sTotConv = "__ana_attr_tot_conv";
+  const withShare = aggregated
+    .assign((r) => ({
+      [sTotConv]:
+        byAliases.length > 0
+          ? r["attributed_conversions"]!.cast(t.Float64).sum().over({ by: byAliases })
+          : r["attributed_conversions"]!.cast(t.Float64).sum().over(),
+    }))
+    .assign((r) => {
+      const tot = r[sTotConv]!.cast(t.Float64);
+      const conv = r["attributed_conversions"]!.cast(t.Float64);
+      return {
+        conversion_share: when([[tot.gt(0), conv.div(tot)]], lit(0, t.Float64)),
+      };
+    })
+    .drop(sTotConv);
+
+  const projected = withShare.select((r) => {
+    const rec: Record<string, C.RowValue> = {};
+    for (let i = 0; i < byCols.length; i++) rec[byCols[i]!] = r[byAliases[i]!]!;
+    rec[channelCol] = r[sChannel]!;
+    rec["attributed_conversions"] = r["attributed_conversions"]!;
+    rec["attributed_value"] = r["attributed_value"]!;
+    rec["conversion_share"] = r["conversion_share"]!;
+    return rec;
+  });
+
+  const sortKeys = [...byCols, channelCol];
+  return sortByAsc(
+    withOptionalRoles(projected, {
+      measures: Object.freeze([
+        Object.freeze(["attributed_conversions", Object.freeze({ kind: "additive" as const })] as const),
+        Object.freeze(["attributed_value", Object.freeze({ kind: "additive" as const })] as const),
+        Object.freeze([
+          "conversion_share",
+          Object.freeze({
+            kind: "nonAdditive" as const,
+            reason: "Channel attribution shares cannot be summed or averaged across strata.",
+          }),
+        ] as const),
+      ]),
+    }),
+    sortKeys,
+  ) as unknown as SameFrame<L, AttributionSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, Channel, By>>;
+}
+
+export interface AttributionFn {
   <
     L extends FrameLike,
     R extends MatchingFrame<L>,
@@ -1509,215 +1740,57 @@ export const attribution: <
   >(
     touches: L,
     conversions: R,
-    opts: AttributionOptions<Channel, By> = {},
-  ): SameFrame<L, AttributionSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, Channel, By>> => {
-    const touchesFrame = requireFrame(touches, "analytics.attribution", "touches");
-    const convsFrame = requireFrame(conversions, "analytics.attribution", "conversions");
+    opts?: AttributionOptions<Channel, By>,
+  ): SameFrame<L, AttributionSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, Channel, By>>;
+  <
+    R extends FrameLike,
+    const Channel extends string = "channel",
+    const By extends string | readonly string[] | undefined = undefined,
+  >(
+    conversions: R,
+    opts?: AttributionOptions<Channel, By>,
+  ): R extends { readonly sql: unknown }
+    ? <S extends Schema>(touches: Frame<S>) => Frame<AttributionSchema<S, SchemaOfFrame<R>, Channel, By>>
+    : <S extends Schema>(touches: LocalFrame<S>) => LocalFrame<AttributionSchema<S, SchemaOfFrame<R>, Channel, By>>;
+}
 
-    const model = opts.model ?? "last_touch";
-    if (!VALID_ATTR_MODELS.has(model)) {
-      fail(
-        "E-TYPE",
-        `analytics.attribution({ model }) must be "last_touch", "first_touch", or "time_decay", got ${JSON.stringify(model)}.`,
-      );
+/**
+ * Causal marketing attribution joining `touches` to `conversions` within `window` (default `"30d"`):
+ * - `"last_touch"` (default): causal backward `asofJoin` (`checkCausal().ok === true`) crediting the most recent prior touch.
+ * - `"first_touch"`: credits the earliest qualifying prior touch within `[conv_time - window, conv_time]`.
+ * - `"time_decay"`: exponential weights `exp(-ln(2) * (conv_time - touch_time) / halfLife)` normalized per conversion
+ *   so credits sum to 100% of every attributed conversion and its value.
+ *
+ * Supports both direct `analytics.attribution(touches, conversions, opts?)` and curried `touches.pipe(analytics.attribution(conversions, opts?))` (decision 0228).
+ * Returns `[...by, channel, attributed_conversions, attributed_value, conversion_share]` with `conversion_share`
+ * tagged `nonAdditive` via `withRoles()`.
+ */
+export const attribution: AttributionFn = /* @__PURE__ */ takes(
+  "analytics.attribution",
+  "3 model window halfLife entity touchTime convTime channel value by",
+  ((...args: unknown[]): unknown => {
+    if (args.length === 0) {
+      requireFrame(undefined, "analytics.attribution", "touches");
     }
-
-    const window = opts.window ?? "30d";
-    const winDur = fixedDuration(window);
-    const winNs = BigInt(winDur.ns);
-    if (winNs <= 0n) fail("E-TYPE", "analytics.attribution({ window }) must be a positive duration.");
-    const windowSeconds = Number(winNs) / 1e9;
-
-    const halfLife = opts.halfLife ?? "7d";
-    const hlDur = fixedDuration(halfLife);
-    const hlNs = BigInt(hlDur.ns);
-    if (hlNs <= 0n) fail("E-TYPE", "analytics.attribution({ halfLife }) must be a positive duration.");
-    const halfLifeSeconds = Number(hlNs) / 1e9;
-
-    const entityCol = resolveSingleEntityCol(touchesFrame, opts.entity, resolveSingleEntityCol(convsFrame, opts.entity, "user_id"));
-    const touchTimeCol = resolveTimeCol(touchesFrame, opts.touchTime, "timestamp");
-    const convTimeCol = resolveTimeCol(convsFrame, opts.convTime, "timestamp");
-    const channelCol = ident(opts.channel ?? "channel");
-    const valueCol = opts.value !== undefined ? ident(opts.value) : undefined;
-    const byCols = dedupe(strListOf(opts.by, "analytics.attribution", "by"));
-
-    requireCol(touchesFrame, entityCol, { caller: "analytics.attribution", label: "entity" });
-    const touchRt = requireTemporalCol(touchesFrame, touchTimeCol, "analytics.attribution", "touchTime");
-    requireCol(touchesFrame, channelCol, { caller: "analytics.attribution", label: "channel" });
-
-    requireCol(convsFrame, entityCol, { caller: "analytics.attribution", label: "entity" });
-    const convRt = requireTemporalCol(convsFrame, convTimeCol, "analytics.attribution", "convTime");
-    if (valueCol !== undefined) {
-      requireCol(convsFrame, valueCol, { numeric: true, caller: "analytics.attribution", label: "value" });
+    if (args.length === 1) {
+      const conversions = requireFrame(args[0], "analytics.attribution", "conversions");
+      return (touches: AnyFrame) => buildAttribution(touches, conversions, {});
     }
-    for (const c of byCols) requireCol(convsFrame, c, { caller: "analytics.attribution", label: "by" });
-
-    const sEntity = "__ana_attr_entity";
-    const sTouchTs = "__ana_attr_touch_ts";
-    const sConvTs = "__ana_attr_conv_ts";
-    const sChannel = "__ana_attr_channel";
-    const sVal = "__ana_attr_val";
-    const sConvCnt = "__ana_attr_conv_cnt";
-    const byAliases = byCols.map((_, i) => `__ana_attr_by_${i}`);
-
-    const tClean = touchesFrame
-      .untyped()
-      .select((r) => ({
-        [sEntity]: r[entityCol]!,
-        [sTouchTs]: r[touchTimeCol]!,
-        [sChannel]: r[channelCol]!,
-      }));
-
-    const cClean = convsFrame
-      .untyped()
-      .select((r) => {
-        const rec: Record<string, C.RowValue> = {
-          [sEntity]: r[entityCol]!,
-          [sConvTs]: r[convTimeCol]!,
-          [sVal]: valueCol !== undefined ? r[valueCol]!.cast(t.Float64) : lit(1, t.Float64),
-        };
-        for (let i = 0; i < byCols.length; i++) rec[byAliases[i]!] = r[byCols[i]!]!;
-        return rec;
-      });
-
-    const groupAliases = [...byAliases, sChannel];
-    let aggregated: Frame<DynamicSchema>;
-
-    if (model === "last_touch") {
-      const cRoled = withOptionalRoles(cClean, { eventTime: sConvTs });
-      const tRoled = withOptionalRoles(tClean, { eventTime: sTouchTs });
-      const matched = cRoled.asofJoin(tRoled, {
-        on: [sEntity],
-        time: [sConvTs, sTouchTs] as never,
-        direction: "backward",
-        allowExact: true,
-        tolerance: window,
-        how: "inner",
-        tieBreak: sChannel,
-      });
-
-      aggregated = matched.groupBy(groupAliases).agg((r) => ({
-        attributed_conversions: count().cast(t.Float64),
-        attributed_value: r[sVal]!.cast(t.Float64).sum(),
-      }));
-    } else {
-      // Group conversions by (entity, conv_ts, ...by) so each conversion key is statically proved unique (zero E-ORDER).
-      // Identical-timestamp conversions for the same entity share the exact same qualifying prior touches.
-      const perConvKeys = [sEntity, sConvTs, ...byAliases];
-      const cGrouped = cClean.groupBy(perConvKeys).agg((r) => ({
-        [sConvCnt]: count().cast(t.Float64),
-        [sVal]: r[sVal]!.cast(t.Float64).sum(),
-      }));
-
-      const matched = cGrouped.join(tClean, {
-        on: [sEntity],
-        how: "inner",
-        where: (l, r) => [
-          r[sTouchTs]!.le(l[sConvTs]! as never),
-          elapsedSecondsExpr(l[sConvTs]!, r[sTouchTs]!, convRt ?? touchRt).le(windowSeconds),
-        ],
-      });
-
-      if (model === "first_touch") {
-        const firstTouch = matched.groupBy(perConvKeys).agg((r) => ({
-          [sChannel]: r[sChannel]!.argMin([r[sTouchTs]!, r[sChannel]!] as never),
-          [sConvCnt]: r[sConvCnt]!.min(),
-          [sVal]: r[sVal]!.min(),
-        }));
-
-        aggregated = firstTouch.groupBy(groupAliases).agg((r) => ({
-          attributed_conversions: r[sConvCnt]!.cast(t.Float64).sum(),
-          attributed_value: r[sVal]!.cast(t.Float64).sum(),
-        }));
-      } else {
-        // time_decay: exponential weight exp(-ln(2) * age / halfLife), stabilized via per-conversion max-exponent shift
-        // exp(rawExp - maxExp) so large age/halfLife ratios never underflow to 0.0, then normalized to 100% per conversion.
-        const decayFactor = -Math.LN2 / halfLifeSeconds;
-        const sRawExp = "__ana_attr_exp";
-        const sMaxExp = "__ana_attr_max_exp";
-        const sRawW = "__ana_attr_w";
-        const sTotW = "__ana_attr_tot_w";
-        const sCredit = "__ana_attr_credit";
-        const sValCredit = "__ana_attr_val_credit";
-
-        const weighted = matched
-          .assign((r) => {
-            const age = elapsedSecondsExpr(r[sConvTs]!, r[sTouchTs]!, convRt ?? touchRt);
-            return {
-              [sRawExp]: age.mul(decayFactor),
-            };
-          })
-          .assign((r) => ({
-            [sMaxExp]: r[sRawExp]!.max().over({ by: perConvKeys }),
-          }))
-          .assign((r) => ({
-            [sRawW]: r[sRawExp]!.sub(r[sMaxExp]!).exp(),
-          }))
-          .assign((r) => ({
-            [sTotW]: r[sRawW]!.sum().over({ by: perConvKeys }),
-          }))
-          .assign((r) => {
-            const tot = r[sTotW]!.cast(t.Float64);
-            const share = when([[tot.gt(0), r[sRawW]!.cast(t.Float64).div(tot)]], lit(0, t.Float64));
-            return {
-              [sCredit]: share.mul(r[sConvCnt]!.cast(t.Float64)),
-              [sValCredit]: share.mul(r[sVal]!.cast(t.Float64)),
-            };
-          });
-
-        aggregated = weighted.groupBy(groupAliases).agg((r) => ({
-          attributed_conversions: r[sCredit]!.cast(t.Float64).sum(),
-          attributed_value: r[sValCredit]!.cast(t.Float64).sum(),
-        }));
+    if (args.length === 2) {
+      if (isFrameLike(args[1])) {
+        return buildAttribution(args[0] as AnyFrame, args[1], {});
       }
+      if (args[1] === undefined || isPlainRecord(args[1])) {
+        const conversions = requireFrame(args[0], "analytics.attribution", "conversions");
+        const opts = given(args[1], "analytics.attribution", ...ATTRIBUTION_KEYS) as AttributionOptions;
+        parseAttributionOptions(opts);
+        return (touches: AnyFrame) => buildAttribution(touches, conversions, opts);
+      }
+      requireFrame(args[1], "analytics.attribution", "conversions");
     }
-
-    const sTotConv = "__ana_attr_tot_conv";
-    const withShare = aggregated
-      .assign((r) => ({
-        [sTotConv]:
-          byAliases.length > 0
-            ? r["attributed_conversions"]!.cast(t.Float64).sum().over({ by: byAliases })
-            : r["attributed_conversions"]!.cast(t.Float64).sum().over(),
-      }))
-      .assign((r) => {
-        const tot = r[sTotConv]!.cast(t.Float64);
-        const conv = r["attributed_conversions"]!.cast(t.Float64);
-        return {
-          conversion_share: when([[tot.gt(0), conv.div(tot)]], lit(0, t.Float64)),
-        };
-      })
-      .drop(sTotConv);
-
-    const projected = withShare.select((r) => {
-      const rec: Record<string, C.RowValue> = {};
-      for (let i = 0; i < byCols.length; i++) rec[byCols[i]!] = r[byAliases[i]!]!;
-      rec[channelCol] = r[sChannel]!;
-      rec["attributed_conversions"] = r["attributed_conversions"]!;
-      rec["attributed_value"] = r["attributed_value"]!;
-      rec["conversion_share"] = r["conversion_share"]!;
-      return rec;
-    });
-
-    const sortKeys = [...byCols, channelCol];
-    return sortByAsc(
-      withOptionalRoles(projected, {
-        measures: Object.freeze([
-          Object.freeze(["attributed_conversions", Object.freeze({ kind: "additive" as const })] as const),
-          Object.freeze(["attributed_value", Object.freeze({ kind: "additive" as const })] as const),
-          Object.freeze([
-            "conversion_share",
-            Object.freeze({
-              kind: "nonAdditive" as const,
-              reason: "Channel attribution shares cannot be summed or averaged across strata.",
-            }),
-          ] as const),
-        ]),
-      }),
-      sortKeys,
-    ) as unknown as SameFrame<L, AttributionSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, Channel, By>>;
-  },
-);
+    return buildAttribution(args[0] as AnyFrame, args[1] as AnyFrame, (args[2] ?? {}) as AttributionOptions);
+  }) as (...args: never[]) => unknown,
+) as unknown as AttributionFn;
 
 // ---------------------------------------------------------------------------
 // 7. Two-Sample Proportion & Continuous Welch A/B Test (`abTest`)

@@ -1,9 +1,8 @@
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { connect, count, desc, t, tableRef } from "@chdf/chdf";
+import { connect, count, desc, t, tableRef, toLocal } from "@chdf/chdf";
 import "@chdf/chdf/arrow";
-import { fromRows } from "@chdf/chdf/io";
 import type { Table } from "@chdf/chdf";
 
 /**
@@ -46,20 +45,22 @@ export async function exportPlayQueryToArrow(outputPath: string): Promise<Uint8A
 }
 
 export function exportSampleTableToArrow(outputPath: string): Uint8Array {
-  const sample = fromRows(
+  // Build a typed in-memory LocalFrame directly from plain rows (`toLocal(rows, schema)`),
+  // sort with the same DSL verbs as ClickHouse queries, and export zero-copy Arrow IPC bytes.
+  const sample = toLocal(
     [
+      { town: "EDINBURGH", sales: 640, medianPrice: 445_000 },
       { town: "LONDON", sales: 1420, medianPrice: 925_000 },
       { town: "MANCHESTER", sales: 810, medianPrice: 380_000 },
-      { town: "EDINBURGH", sales: 640, medianPrice: 445_000 },
     ],
     {
-      columns: {
-        town: t.String,
-        sales: t.UInt32,
-        medianPrice: t.Float64,
-      },
+      town: t.String,
+      sales: t.UInt32,
+      medianPrice: t.Float64,
     },
-  );
+  )
+    .sortBy(desc("sales"))
+    .collect();
   return encodeTableAsArrowIpc(sample, outputPath);
 }
 

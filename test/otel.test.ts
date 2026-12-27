@@ -354,7 +354,7 @@ test("§5.6, L1 [fixture]: packs/otel rejects unknown/null options (#413), non-F
     expectErr(call, "E-TYPE");
   }
 
-  // 2. Direct Frame-taking exports reject non-Frame args with E-TYPE (#412, decision 0190)
+  // 2. Direct Frame-taking exports reject non-Frame args with E-TYPE (#412, decision 0190, decision 0228)
   const badFrames: unknown[] = [undefined, null, 123, "traces", {}, []];
   for (const bad of badFrames) {
     if (bad !== undefined && !(typeof bad === "object" && bad !== null && !Array.isArray(bad))) {
@@ -362,10 +362,13 @@ test("§5.6, L1 [fixture]: packs/otel rejects unknown/null options (#413), non-F
     }
     expectErr(() => serviceDependencies(bad as never, {}), "E-TYPE", /Frame/);
     expectErr(() => correlateLogs(bad as never, logs), "E-TYPE", /Frame/);
-    expectErr(() => correlateLogs(traces, bad as never), "E-TYPE", /Frame/);
+    if (bad !== undefined && !(typeof bad === "object" && bad !== null && !Array.isArray(bad))) {
+      expectErr(() => correlateLogs(traces, bad as never), "E-TYPE", /Frame/);
+    }
+    expectErr(() => correlateLogs(traces, bad as never, {}), "E-TYPE", /Frame/);
   }
 
-  // 3. All 9 returned FrameFn closures (including curried serviceDependencies()) reject non-Frame args with E-TYPE (#412, decision 0190)
+  // 3. All returned FrameFn closures (including curried serviceDependencies/correlateLogs) reject non-Frame args with E-TYPE (#412, decision 0190, decision 0228)
   const frameFns = [
     withDurationMs(),
     rootSpans(),
@@ -377,6 +380,8 @@ test("§5.6, L1 [fixture]: packs/otel rejects unknown/null options (#413), non-F
     serviceDependencies(),
     serviceDependencies({}),
     logSummary({ every: "1m" }),
+    correlateLogs(logs),
+    correlateLogs(logs, {}),
   ];
   for (const fn of frameFns) {
     for (const bad of badFrames) {
@@ -1074,6 +1079,74 @@ test("§5.6, §5.7, S15, L9, L11 [fixture]: (#669, decision 0223) otel sloSummar
   assert.equal(typeof _badCorrMix1, "function");
   assert.equal(typeof _badCorrMix2, "function");
 });
+
+test("§5.6, L1, L10 [fixture]: (#676, decision 0228) otel.correlateLogs supports curried spans.pipe(correlateLogs(logs, opts?)) on Frame and LocalFrame", () => {
+  const srvSpans = tableRef(DB, "otel676_spans", {
+    TraceId: t.String,
+    SpanId: t.String,
+    ServiceName: t.String,
+  });
+  const srvLogs = tableRef(DB, "otel676_logs", {
+    TraceId: t.String,
+    SpanId: t.String,
+    SeverityNumber: t.UInt8,
+  });
+
+  const directDefault = correlateLogs(srvSpans, srvLogs);
+  const pipedDefault = srvSpans.pipe(correlateLogs(srvLogs));
+  assert.deepEqual(directDefault.sql(), pipedDefault.sql());
+  assert.equal(planHash(directDefault.toIR()), planHash(pipedDefault.toIR()));
+
+  const directBySpan = correlateLogs(srvSpans, srvLogs, { bySpan: true });
+  const pipedBySpan = srvSpans.pipe(correlateLogs(srvLogs, { bySpan: true }));
+  assert.deepEqual(directBySpan.sql(), pipedBySpan.sql());
+  assert.equal(planHash(directBySpan.toIR()), planHash(pipedBySpan.toIR()));
+
+  const locSpans = toLocal(
+    fromRows(
+      [
+        { TraceId: "t1", SpanId: "s1", ServiceName: "api" },
+        { TraceId: "t1", SpanId: "s2", ServiceName: "db" },
+      ],
+      { columns: { TraceId: t.String, SpanId: t.String, ServiceName: t.String } },
+    ),
+  );
+  const locLogs = toLocal(
+    fromRows(
+      [
+        { TraceId: "t1", SpanId: "s1", SeverityNumber: 17 },
+        { TraceId: "t1", SpanId: "s2", SeverityNumber: 13 },
+      ],
+      { columns: { TraceId: t.String, SpanId: t.String, SeverityNumber: t.UInt8 } },
+    ),
+  );
+
+  const locPiped = locSpans.pipe(correlateLogs(locLogs));
+  const locPipedSpan = locSpans.pipe(correlateLogs(locLogs, { bySpan: true }));
+  const _checkLocPiped: LocalFrame<any> = locPiped;
+  const _checkLocPipedSpan: LocalFrame<any> = locPipedSpan;
+  void _checkLocPiped;
+  void _checkLocPipedSpan;
+  assert.deepEqual(correlateLogs(locSpans, locLogs).sortBy("SpanId").collect().toObjects(), locPiped.sortBy("SpanId").collect().toObjects());
+  assert.deepEqual(
+    correlateLogs(locSpans, locLogs, { bySpan: true }).sortBy("SpanId").collect().toObjects(),
+    locPipedSpan.sortBy("SpanId").collect().toObjects(),
+  );
+
+  // @ts-expect-error cannot pipe server Frame spans into LocalFrame curried correlateLogs
+  const _badCurriedMix = (): unknown => srvSpans.pipe(correlateLogs(locLogs, { bySpan: true }));
+  assert.equal(typeof _badCurriedMix, "function");
+
+  // Runtime validation in curried mode: non-Frame, unknown options, bad bySpan, extra args
+  assert.throws(() => (correlateLogs as (...a: unknown[]) => unknown)(), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (correlateLogs as (...a: unknown[]) => unknown)(42), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (correlateLogs as (...a: unknown[]) => unknown)(srvLogs, { bogus: 1 }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (correlateLogs as (...a: unknown[]) => unknown)(srvLogs, { bySpan: "yes" }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (correlateLogs as (...a: unknown[]) => unknown)(srvLogs, 42), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (correlateLogs as (...a: unknown[]) => unknown)(srvSpans, srvLogs, {}, "extra"), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (correlateLogs(srvLogs) as (...a: unknown[]) => unknown)(42), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+});
+
 
 
 

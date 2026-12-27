@@ -47,9 +47,9 @@
       "example": "opts.pipe(qf.impliedVol({ price: \"mid\", spot: \"spot\", strike: \"strike\", rate: 0.04, time: \"t\" }))"
     },
     "qf.executionVsMid": {
-      "summary": "Align trades to prior quotes via backward ASOF join and compute slippage bps.",
-      "signature": "(trades, quotes, { on, time, side, price, bid, ask, tolerance?, tieBreak?, suffix? })",
-      "example": "qf.executionVsMid(trades, quotes, { on: \"sym\", time: \"ts\", side: \"side\", price: \"px\", bid: \"bid\", ask: \"ask\" })"
+      "summary": "Align trades to prior quotes via backward ASOF join and compute slippage bps (direct or curried .pipe()).",
+      "signature": "(trades, quotes, opts?) | (quotes, { on?, time?, side?, price?, bid?, ask?, tolerance?, tieBreak?, suffix? }?) => FrameFn",
+      "example": "trades.pipe(qf.executionVsMid(quotes, { on: \"sym\", time: \"ts\", side: \"side\", price: \"px\", bid: \"bid\", ask: \"ask\" }))"
     },
     "qf.drawdown": {
       "summary": "Causal running peak, absolute drawdown, and pct drawdown.",
@@ -372,9 +372,9 @@
       "example": "fx.assign((r) => macro.fxCarry({ domesticRate: r.r_dom, foreignRate: r.r_for, spot: r.spot, forward: r.fwd, time: 0.25 }))"
     },
     "macro.convertCurrency": {
-      "summary": "Causal base-FX translation, return attribution, and base-currency role update.",
-      "signature": "(base, fxRates, { value, baseCurrency, currency?, asOf?, spot?, localReturn?, ... })",
-      "example": "macro.convertCurrency(pos, fx, { value: \"mv\", baseCurrency: \"USD\", currency: \"ccy\" })"
+      "summary": "Causal base-FX translation, return attribution, and base-currency role update (direct or curried .pipe()).",
+      "signature": "(base, fxRates, opts) | (fxRates, { value, baseCurrency, currency?, asOf?, spot?, localReturn?, ... }) => FrameFn",
+      "example": "pos.pipe(macro.convertCurrency(fx, { value: \"mv\", baseCurrency: \"USD\", currency: \"ccy\" }))"
     },
     "futures.rollYield": {
       "summary": "Annualized futures roll yield and backwardation/contango indicator.",
@@ -537,9 +537,9 @@
       "example": "logs.pipe(otel.logSummary({ every: \"5m\" }))"
     },
     "otel.correlateLogs": {
-      "summary": "Join OpenTelemetry spans with correlated log counts by TraceId or SpanId.",
-      "signature": "(spans, logs, { bySpan?, traceId?, spanId?, ... }?)",
-      "example": "otel.correlateLogs(spans, logs, { bySpan: true })"
+      "summary": "Join OpenTelemetry spans with correlated log counts by TraceId or SpanId (direct or curried .pipe()).",
+      "signature": "(spans, logs, opts?) | (logs, { bySpan?, traceId?, spanId?, ... }?) => FrameFn",
+      "example": "spans.pipe(otel.correlateLogs(logs, { bySpan: true }))"
     },
     "analytics.eventRoles": {
       "summary": "Semantic role overlay for event tables (eventTime, entityKeys, dimensions, measures).",
@@ -567,9 +567,9 @@
       "example": "events.pipe(analytics.dauMau({ by: \"platform\" }))"
     },
     "analytics.attribution": {
-      "summary": "Causal marketing attribution (last_touch asofJoin, first_touch, or time_decay).",
-      "signature": "(touches, conversions, { model?, window?, halfLife?, entity?, channel?, value?, by? }?)",
-      "example": "analytics.attribution(touches, convs, { model: \"time_decay\", window: \"14d\", halfLife: \"3d\" })"
+      "summary": "Causal marketing attribution (last_touch asofJoin, first_touch, or time_decay; direct or curried .pipe()).",
+      "signature": "(touches, conversions, opts?) | (conversions, { model?, window?, halfLife?, entity?, channel?, value?, by? }?) => FrameFn",
+      "example": "touches.pipe(analytics.attribution(convs, { model: \"time_decay\", window: \"14d\", halfLife: \"3d\" }))"
     },
     "analytics.abTest": {
       "summary": "Two-sample proportion or Welch continuous Student-t A/B test with lift, se, test score, p-value, and CI.",

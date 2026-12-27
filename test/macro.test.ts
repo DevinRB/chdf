@@ -2177,5 +2177,54 @@ test("§5.6, §5.7, L1 [fixture]: (#669, decision 0223) macro.vintageAsOf and ma
   assert.equal(typeof _badFxMix2, "function");
 });
 
+test("§5.6, L1, L10 [fixture]: (#676, decision 0228) macro.convertCurrency supports curried base.pipe(convertCurrency(fxRates, opts)) on Frame and LocalFrame", () => {
+  const srvBase = tableRef(DB, "m676_base", { country: t.String, date: t.Date, currency: t.String, nav: t.Float64 });
+  const srvFx = tableRef(DB, "m676_fx", { currency: t.String, date: t.Date, spot: t.Float64 });
+  const opts = { value: "nav", baseCurrency: "USD" } as const;
+
+  const directSrv = convertCurrency(srvBase, srvFx, opts);
+  const pipedSrv = srvBase.pipe(convertCurrency(srvFx, opts));
+  assert.deepEqual(directSrv.sql(), pipedSrv.sql());
+  assert.equal(planHash(directSrv.toIR()), planHash(pipedSrv.toIR()));
+
+  const locBase = toLocal(
+    fromRows(
+      [
+        { country: "US", date: "2026-01-15", currency: "USD", nav: 100 },
+        { country: "DE", date: "2026-01-15", currency: "EUR", nav: 100 },
+      ],
+      { columns: { country: t.String, date: t.Date, currency: t.String, nav: t.Float64 } },
+    ),
+  );
+  const locFx = toLocal(
+    fromRows([{ currency: "EUR", date: "2026-01-10", spot: 1.1 }], {
+      columns: { currency: t.String, date: t.Date, spot: t.Float64 },
+    }),
+  );
+
+  const locDirect = convertCurrency(locBase, locFx, opts);
+  const locPiped = locBase.pipe(convertCurrency(locFx, opts));
+  const _checkLocPiped: LocalFrame<any> = locPiped;
+  void _checkLocPiped;
+  assert.deepEqual(locDirect.sortBy("country").collect().toObjects(), locPiped.sortBy("country").collect().toObjects());
+
+  // @ts-expect-error cannot pipe server Frame base into LocalFrame curried convertCurrency
+  const _badCurriedMix = (): unknown => srvBase.pipe(convertCurrency(locFx, opts));
+  assert.equal(typeof _badCurriedMix, "function");
+
+  // Runtime validation in curried mode: missing opts, non-Frame, unknown options, bad options, extra args
+  assert.equal(codeOf(() => (convertCurrency as (...a: unknown[]) => unknown)()), "E-TYPE");
+  assert.equal(codeOf(() => (convertCurrency as (...a: unknown[]) => unknown)(srvFx)), "E-TYPE");
+  assert.equal(codeOf(() => (convertCurrency as (...a: unknown[]) => unknown)(srvBase, srvFx)), "E-TYPE");
+  assert.equal(codeOf(() => (convertCurrency as (...a: unknown[]) => unknown)(srvFx, undefined)), "E-TYPE");
+  assert.equal(codeOf(() => (convertCurrency as (...a: unknown[]) => unknown)(42, opts)), "E-TYPE");
+  assert.equal(codeOf(() => (convertCurrency as (...a: unknown[]) => unknown)(srvFx, { ...opts, bogus: 1 })), "E-TYPE");
+  assert.equal(codeOf(() => (convertCurrency as (...a: unknown[]) => unknown)(srvFx, { value: "nav", baseCurrency: "" })), "E-TYPE");
+  assert.equal(codeOf(() => (convertCurrency as (...a: unknown[]) => unknown)(srvFx, { ...opts, carryRate: "c", forward: "f" })), "E-TYPE");
+  assert.equal(codeOf(() => (convertCurrency as (...a: unknown[]) => unknown)(srvBase, srvFx, opts, "extra")), "E-TYPE");
+  assert.equal(codeOf(() => (convertCurrency(srvFx, opts) as (...a: unknown[]) => unknown)(42)), "E-TYPE");
+});
+
+
 
 

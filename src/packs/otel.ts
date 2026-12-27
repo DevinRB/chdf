@@ -24,6 +24,7 @@ import type {
   FixedDurationInput,
   Frame,
   FrameFn,
+  LocalFrame,
   Measure,
   Schema,
   ScopedRoles,
@@ -1307,75 +1308,129 @@ export const logSummary: {
   },
 );
 
-/**
- * Correlate OpenTelemetry `spans` with `logs` by aggregating log counts per `TraceId` (or `(TraceId, SpanId)` when `bySpan: true`)
- * and left-joining `log_count`, `error_log_count`, and `warn_log_count` onto `spans` with `0` defaults.
- */
-export const correlateLogs: <F extends FrameLike>(
+const CORRELATE_LOGS_KEYS = [
+  "bySpan",
+  "traceId",
+  "spanId",
+  "severityNumber",
+  "severityText",
+  "logTraceId",
+  "logSpanId",
+] as const;
+
+function validateCorrelateLogsOptions(opts: CorrelateLogsOptions): void {
+  requireBool(opts.bySpan, false, "otel.correlateLogs", "bySpan");
+  if (opts.traceId !== undefined) ident(opts.traceId);
+  if (opts.spanId !== undefined) ident(opts.spanId);
+  if (opts.severityNumber !== undefined) ident(opts.severityNumber);
+  if (opts.severityText !== undefined) ident(opts.severityText);
+  if (opts.logTraceId !== undefined) ident(opts.logTraceId);
+  if (opts.logSpanId !== undefined) ident(opts.logSpanId);
+}
+
+function buildCorrelateLogs<F extends FrameLike>(
   spans: F,
   logs: MatchingFrame<F>,
-  opts?: CorrelateLogsOptions,
-) => SameFrame<F, CorrelateLogsSchema<SchemaOfFrame<F>>> = /* @__PURE__ */ takes(
-  "otel.correlateLogs",
-  "3 bySpan traceId spanId severityNumber severityText logTraceId logSpanId",
+  opts: CorrelateLogsOptions = {},
+): SameFrame<F, CorrelateLogsSchema<SchemaOfFrame<F>>> {
+  const spansFrame = requireFrame(spans, "otel.correlateLogs", "spans");
+  const logsFrameArg = requireFrame(logs, "otel.correlateLogs", "logs");
+  const bySpan = requireBool(opts.bySpan, false, "otel.correlateLogs", "bySpan");
+  const { traceIdCol: spanTraceCol, spanIdCol } = resolveTraceEntityCols(spansFrame, opts.traceId, opts.spanId);
+  const logTraceCol = opts.logTraceId !== undefined ? ident(opts.logTraceId) : spanTraceCol;
+  const logSpanCol = opts.logSpanId !== undefined ? ident(opts.logSpanId) : spanIdCol;
+  const sevNumCol = opts.severityText && !opts.severityNumber ? undefined : ident(opts.severityNumber ?? "SeverityNumber");
+  const sevTextCol = opts.severityText ? ident(opts.severityText) : undefined;
+
+  const logsFrame = logsFrameArg.untyped();
+  const renamedLogs = logsFrame.select((r) => ({
+    [spanTraceCol]: r[logTraceCol]!,
+    ...(bySpan ? { [spanIdCol]: r[logSpanCol]! } : {}),
+    ...(sevNumCol ? { __sev_num: r[sevNumCol]! } : {}),
+    ...(sevTextCol ? { __sev_txt: r[sevTextCol]! } : {}),
+  }));
+
+  const joinKeys = bySpan ? [spanTraceCol, spanIdCol] : [spanTraceCol];
+  const logAgg = renamedLogs.groupBy(joinKeys).agg((r) => {
+    const { isErr, isWarn } = logSeverityPreds(
+      r as unknown as Readonly<Record<string, unknown>>,
+      sevNumCol ? "__sev_num" : undefined,
+      sevTextCol ? "__sev_txt" : undefined,
+    );
+    return {
+      __log_count: count(),
+      __error_log_count: count().where(isErr),
+      __warn_log_count: count().where(isWarn),
+    };
+  });
+
+  const joined = spansFrame
+    .untyped()
+    .join(logAgg, { on: joinKeys, how: "left" })
+    .assign((r) => ({
+      log_count: r["__log_count"]!.fillNull(0),
+      error_log_count: r["__error_log_count"]!.fillNull(0),
+      warn_log_count: r["__warn_log_count"]!.fillNull(0),
+    }))
+    .drop("__log_count", "__error_log_count", "__warn_log_count");
+
+  const logCountMeasure = bySpan
+    ? additiveRole()
+    : nonAdditiveRole("Trace-level log counts attached per span would double-count if summed across spans of the same trace.");
+  return withOptionalRoles(joined, {
+    measures: Object.freeze([
+      ["log_count", logCountMeasure],
+      ["error_log_count", logCountMeasure],
+      ["warn_log_count", logCountMeasure],
+    ] as const),
+  }) as unknown as SameFrame<F, CorrelateLogsSchema<SchemaOfFrame<F>>>;
+}
+
+export interface CorrelateLogsFn {
   <F extends FrameLike>(
     spans: F,
     logs: MatchingFrame<F>,
-    opts: CorrelateLogsOptions = {},
-  ): SameFrame<F, CorrelateLogsSchema<SchemaOfFrame<F>>> => {
-    const spansFrame = requireFrame(spans, "otel.correlateLogs", "spans");
-    const logsFrameArg = requireFrame(logs, "otel.correlateLogs", "logs");
-    const bySpan = requireBool(opts.bySpan, false, "otel.correlateLogs", "bySpan");
-    const { traceIdCol: spanTraceCol, spanIdCol } = resolveTraceEntityCols(spansFrame, opts.traceId, opts.spanId);
-    const logTraceCol = opts.logTraceId !== undefined ? ident(opts.logTraceId) : spanTraceCol;
-    const logSpanCol = opts.logSpanId !== undefined ? ident(opts.logSpanId) : spanIdCol;
-    const sevNumCol = opts.severityText && !opts.severityNumber ? undefined : ident(opts.severityNumber ?? "SeverityNumber");
-    const sevTextCol = opts.severityText ? ident(opts.severityText) : undefined;
+    opts?: CorrelateLogsOptions,
+  ): SameFrame<F, CorrelateLogsSchema<SchemaOfFrame<F>>>;
+  <R extends FrameLike>(
+    logs: R,
+    opts?: CorrelateLogsOptions,
+  ): R extends { readonly sql: unknown }
+    ? <S extends Schema>(spans: Frame<S>) => Frame<CorrelateLogsSchema<S>>
+    : <S extends Schema>(spans: LocalFrame<S>) => LocalFrame<CorrelateLogsSchema<S>>;
+}
 
-    const logsFrame = logsFrameArg.untyped();
-    const renamedLogs = logsFrame.select((r) => ({
-      [spanTraceCol]: r[logTraceCol]!,
-      ...(bySpan ? { [spanIdCol]: r[logSpanCol]! } : {}),
-      ...(sevNumCol ? { __sev_num: r[sevNumCol]! } : {}),
-      ...(sevTextCol ? { __sev_txt: r[sevTextCol]! } : {}),
-    }));
-
-    const joinKeys = bySpan ? [spanTraceCol, spanIdCol] : [spanTraceCol];
-    const logAgg = renamedLogs.groupBy(joinKeys).agg((r) => {
-      const { isErr, isWarn } = logSeverityPreds(
-        r as unknown as Readonly<Record<string, unknown>>,
-        sevNumCol ? "__sev_num" : undefined,
-        sevTextCol ? "__sev_txt" : undefined,
-      );
-      return {
-        __log_count: count(),
-        __error_log_count: count().where(isErr),
-        __warn_log_count: count().where(isWarn),
-      };
-    });
-
-    const joined = spansFrame
-      .untyped()
-      .join(logAgg, { on: joinKeys, how: "left" })
-      .assign((r) => ({
-        log_count: r["__log_count"]!.fillNull(0),
-        error_log_count: r["__error_log_count"]!.fillNull(0),
-        warn_log_count: r["__warn_log_count"]!.fillNull(0),
-      }))
-      .drop("__log_count", "__error_log_count", "__warn_log_count");
-
-    const logCountMeasure = bySpan
-      ? additiveRole()
-      : nonAdditiveRole("Trace-level log counts attached per span would double-count if summed across spans of the same trace.");
-    return withOptionalRoles(joined, {
-      measures: Object.freeze([
-        ["log_count", logCountMeasure],
-        ["error_log_count", logCountMeasure],
-        ["warn_log_count", logCountMeasure],
-      ] as const),
-    }) as unknown as SameFrame<F, CorrelateLogsSchema<SchemaOfFrame<F>>>;
-  },
-);
+/**
+ * Correlate OpenTelemetry `spans` with `logs` by aggregating log counts per `TraceId` (or `(TraceId, SpanId)` when `bySpan: true`)
+ * and left-joining `log_count`, `error_log_count`, and `warn_log_count` onto `spans` with `0` defaults.
+ * Supports both direct `otel.correlateLogs(spans, logs, opts?)` and curried `spans.pipe(otel.correlateLogs(logs, opts?))` (decision 0228).
+ */
+export const correlateLogs: CorrelateLogsFn = /* @__PURE__ */ takes(
+  "otel.correlateLogs",
+  "3 bySpan traceId spanId severityNumber severityText logTraceId logSpanId",
+  ((...args: unknown[]): unknown => {
+    if (args.length === 0) {
+      requireFrame(undefined, "otel.correlateLogs", "spans");
+    }
+    if (args.length === 1) {
+      const logs = requireFrame(args[0], "otel.correlateLogs", "logs");
+      return (spans: AnyFrame) => buildCorrelateLogs(spans, logs, {});
+    }
+    if (args.length === 2) {
+      if (isFrameLike(args[1])) {
+        return buildCorrelateLogs(args[0] as AnyFrame, args[1], {});
+      }
+      if (args[1] === undefined || isPlainRecord(args[1])) {
+        const logs = requireFrame(args[0], "otel.correlateLogs", "logs");
+        const opts = given(args[1], "otel.correlateLogs", ...CORRELATE_LOGS_KEYS) as CorrelateLogsOptions;
+        validateCorrelateLogsOptions(opts);
+        return (spans: AnyFrame) => buildCorrelateLogs(spans, logs, opts);
+      }
+      requireFrame(args[1], "otel.correlateLogs", "logs");
+    }
+    return buildCorrelateLogs(args[0] as AnyFrame, args[1] as AnyFrame, (args[2] ?? {}) as CorrelateLogsOptions);
+  }) as (...args: never[]) => unknown,
+) as unknown as CorrelateLogsFn;
 
 /** Namespace bundle mirroring `@chdf/chdf/packs/otel` named exports. */
 export const otel: OtelNamespace = /* @__PURE__ */ Object.freeze({

@@ -337,7 +337,7 @@ test("§14, #393: every ts.* entry in docs.json matches runtime takes() option k
   const docsFile = file<DocsFile>("docs.json");
   const tsSrc = read("src/packs/ts.ts");
   const takesByFn = new Map<string, readonly string[]>();
-  for (const m of tsSrc.matchAll(/(?:takes|dualTs)\(\s*"(ts\.\w+)",\s*"(?:1 )?([^"]+)"/g)) {
+  for (const m of tsSrc.matchAll(/(?:takes|dualFrame)\(\s*"(ts\.\w+)",\s*"(?:1 )?([^"]+)"/g)) {
     takesByFn.set(m[1]!, m[2]!.trim().split(/\s+/));
   }
   assert.equal(takesByFn.size, 6, "expected 6 ts.* option-key definitions");
@@ -983,9 +983,9 @@ test("L10 [fixture]: (#671, M-35) guide() Option Shapes, pack-docs.json, and doc
   assert.ok(docsFile.helpers["summarize"]!.signature.includes("| summarize(spec) => FrameFn"));
   assert.ok(docsFile.helpers["rollup"]!.signature.includes("| rollup(spec?) => FrameFn"));
 
-  // 3. All 56 single-frame dual-mode transforms in pack-docs.json document both direct and pipe forms
+  // 3. All 56 single-frame + 7 multi-frame dual-mode transforms in pack-docs.json document both direct and pipe forms
   const dualEntries = Object.entries(packDocsFile.packs).filter(([, entry]) => entry.signature.includes("=> FrameFn"));
-  assert.equal(dualEntries.length, 59, `expected 56 single-frame + 3 multi-frame dual-mode entries, got ${dualEntries.length}`);
+  assert.equal(dualEntries.length, 63, `expected 56 single-frame + 7 multi-frame dual-mode entries, got ${dualEntries.length}`);
   for (const [name, entry] of dualEntries) {
     assert.ok(entry.signature.includes(" | ("), `${name} dual-mode signature must include direct | curried forms: ${entry.signature}`);
   }

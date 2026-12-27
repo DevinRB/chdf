@@ -18,7 +18,7 @@
 // 4. Hover QuickInfo, Go-to-Definition, and 2020 semantic token highlighting inside `expr`/`where`.
 // 5. ClickHouse scalar & aggregate function completions + descriptions on `fn.<name>` and
 //    `aggFn.<name>`, with project-relative `catalog.json` auto-discovery and live `mtime` reload.
-// 6. Opt-in schema-diff inlay hints (`inlayHints: true`) on `.assign()`, `.agg()`, and `.select()`.
+// 6. Opt-in schema-diff inlay hints (`inlayHints: true`) on schema-changing verbs.
 
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
@@ -28,7 +28,13 @@ import { ChdfError, nearest } from "./errors.ts";
 import { BUILTINS } from "./expr.ts";
 import { FORMULA_HELPERS, REDUCTIONS, parseFormula, type Formula } from "./formula.ts";
 import "./guide-packs.ts";
-import { lookupDoc, type FunctionDoc } from "./guide.ts";
+import { lookupDoc } from "./guide.ts";
+import {
+  cleanChdfTypeAtoms,
+  cleanTsHoverText,
+  pickGuideDoc as pickSharedGuideDoc,
+  simplifyChdfTypeDisplay,
+} from "./hover-format.ts";
 
 export interface ChdfPluginConfig {
   /** Path to a `chdf pull` catalog.json snapshot (resolved relative to project root; auto-discovers `./catalog.json` when omitted). */
@@ -39,7 +45,7 @@ export interface ChdfPluginConfig {
   readonly disableHoverSimplification?: boolean;
   /** Disable `expr`/`where` formula diagnostics. Default false. */
   readonly disableFormulaDiagnostics?: boolean;
-  /** Enable schema-diff inlay hints on `.assign()`, `.agg()`, and `.select()` lines. Default false. */
+  /** Enable schema-diff inlay hints on schema-changing verbs (`.assign()`, `.agg()`, `.select()`, `.pivot()`, `.unpivot()`, `.fillNull()`, `.dropNull()`, `.cast()`, etc.). Default false. */
   readonly inlayHints?: boolean;
 }
 
@@ -273,154 +279,8 @@ const SEM_TOKEN_NAMESPACE = ((3 + 1) << 8) | (1 << 4); // namespace + defaultLib
 const SEM_TOKEN_KEYWORD = ((8 + 1) << 8) | (1 << 3); // enumMember + readonly (distinct from string)
 
 // ---- QuickInfo hover simplification + schema cards --------------------------
-
-function replaceBalancedGeneric(text: string, name: string, formatInner: (inner: string) => string): string {
-  const re = new RegExp(`\\b${name}<`, "g");
-  let out = "";
-  let pos = 0;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
-    const start = m.index;
-    const openIdx = start + name.length;
-    let depth = 0;
-    let i = openIdx;
-    for (; i < text.length; i++) {
-      const ch = text[i];
-      if (ch === "<") depth++;
-      else if (ch === ">") {
-        depth--;
-        if (depth === 0) break;
-      }
-    }
-    if (depth !== 0) {
-      out += text.slice(pos, start) + formatInner(text.slice(openIdx + 1));
-      return out;
-    }
-    out += text.slice(pos, start) + formatInner(text.slice(openIdx + 1, i));
-    pos = i + 1;
-    re.lastIndex = pos;
-  }
-  return out + text.slice(pos);
-}
-
-function stripMethodTypeParams(text: string): string {
-  const re = /(\b[A-Za-z_]\w*)\s*</g;
-  let out = "";
-  let pos = 0;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
-    const openIdx = m.index + m[0].length - 1;
-    let depth = 0;
-    let i = openIdx;
-    for (; i < text.length; i++) {
-      const ch = text[i];
-      if (ch === "<") depth++;
-      else if (ch === ">") {
-        depth--;
-        if (depth === 0) break;
-      }
-    }
-    if (depth !== 0) break;
-    if (text[i + 1] === "(" && i - openIdx >= 6) {
-      out += text.slice(pos, m.index + m[1]!.length);
-      pos = i + 1;
-      re.lastIndex = pos;
-    }
-  }
-  return out + text.slice(pos);
-}
-
-function stripCallSigTypeParams(text: string): string {
-  const re = /(^|[{;]\s*)</g;
-  let out = "";
-  let pos = 0;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
-    const openIdx = m.index + m[0].length - 1;
-    let depth = 0;
-    let i = openIdx;
-    for (; i < text.length; i++) {
-      const ch = text[i];
-      if (ch === "<") depth++;
-      else if (ch === ">") {
-        depth--;
-        if (depth === 0) break;
-      }
-    }
-    if (depth !== 0) break;
-    if (text[i + 1] === "(" && i - openIdx >= 6) {
-      out += text.slice(pos, m.index + m[1]!.length);
-      pos = i + 1;
-      re.lastIndex = pos;
-    }
-  }
-  return out + text.slice(pos);
-}
-
-function splitTopLevelArgs(text: string): string[] {
-  const parts: string[] = [];
-  let depth = 0;
-  let start = 0;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (ch === "<" || ch === "(" || ch === "[" || ch === "{") depth++;
-    else if (ch === ">" || ch === ")" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
-    else if (ch === "," && depth === 0) {
-      parts.push(text.slice(start, i).trim());
-      start = i + 1;
-    }
-  }
-  parts.push(text.slice(start).trim());
-  return parts;
-}
-
-function cleanChdfTypeAtoms(raw: string): string {
-  let s = raw;
-  s = replaceBalancedGeneric(s, "ColType", (inner) => splitTopLevelArgs(inner)[0] ?? inner.trim());
-  s = replaceBalancedGeneric(s, "TInt", (inner) => {
-    const parts = splitTopLevelArgs(inner);
-    const bits = parts[0] ?? "64";
-    const signed = parts[1] !== "false";
-    return `${signed ? "Int" : "UInt"}${bits}`;
-  });
-  s = replaceBalancedGeneric(s, "TStr", (inner) => {
-    const parts = splitTopLevelArgs(inner);
-    const brand = parts[1]?.trim();
-    if (
-      brand &&
-      brand !== "string" &&
-      brand !== "any" &&
-      brand !== "never" &&
-      brand !== "unknown" &&
-      brand !== '""' &&
-      brand !== "''"
-    ) {
-      return `String<${brand}>`;
-    }
-    return "String";
-  });
-  s = replaceBalancedGeneric(s, "TEnum", (inner) => `Enum(${inner.length > 36 ? `${inner.slice(0, 33)}…` : inner})`);
-  s = replaceBalancedGeneric(s, "TArray", (inner) => `Array(${splitTopLevelArgs(inner)[0] ?? inner.trim()})`);
-  s = replaceBalancedGeneric(s, "TMap", (inner) => `Map(${inner.trim()})`);
-  s = replaceBalancedGeneric(s, "TTuple", (inner) => {
-    const stripped = inner.trim().replace(/^readonly\s+/, "").replace(/^\[([\s\S]*)\]$/, "$1").trim();
-    return stripped ? `Tuple(${stripped})` : "Tuple";
-  });
-  s = s
-    .replace(/\bTStr\b/g, "String")
-    .replace(/\bTBool\b/g, "Bool")
-    .replace(/\bTFloat\b/g, "Float64")
-    .replace(/\bTDecimal\b/g, "Decimal")
-    .replace(/\bTDate\b/g, "Date")
-    .replace(/\bTTime\b/g, "DateTime")
-    .replace(/\bTUuid\b/g, "UUID")
-    .replace(/\bTIp\b/g, "IP")
-    .replace(/\bTJson\b/g, "JSON")
-    .replace(/\bTTuple\b/g, "Tuple")
-    .replace(/\bTOpaque\b/g, "Opaque")
-    .replace(/\bTAny\b/g, "Any");
-  return s;
-}
+// Core type-atom cleaning, generic collapsing, and guide-doc disambiguation live in
+// `src/hover-format.ts` (shared with `demo/src/format.ts` & `demo/src/editor.ts`).
 
 export type SemanticHoverInfo =
   | {
@@ -470,40 +330,6 @@ function formatCompactSchemaHeader(columns: readonly FormulaColumnInfo[], maxInl
   return `{ ${inline.join(", ")} }`;
 }
 
-function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | null {
-  if (!symbolName) return null;
-  if (
-    rawDisplay.includes("CatalogTable<") ||
-    rawDisplay.includes("TableHandle<") ||
-    rawDisplay.includes("UnopenedTable") ||
-    rawDisplay.includes("SemanticModel<") ||
-    rawDisplay.includes("SemanticTable<")
-  ) {
-    return null;
-  }
-  const looksCallable =
-    rawDisplay.includes("(") ||
-    rawDisplay.includes("=>") ||
-    rawDisplay.startsWith("(method)") ||
-    rawDisplay.startsWith("function ") ||
-    /^(?:str|dt|arr|bytes|ts|exact|law|build|fn|aggFn|t|param|qf|macro|futures|otel|analytics|genai|ops)\./.test(symbolName) ||
-    /\b(ts|exact|law|build|fn|aggFn|t|param|qf|macro|futures|otel|analytics|genai|ops)\b/.test(symbolName);
-  if (!looksCallable) return null;
-  const hits = lookupDoc(symbolName);
-  if (!hits.length) return null;
-  if (hits.length === 1) return hits[0]!;
-  if (/\bFrame</.test(rawDisplay) || /\(method\)\s+Frame\b/.test(rawDisplay)) {
-    return hits.find((h) => h.category === "verb" || h.category === "terminal") ?? hits[0]!;
-  }
-  if (/\b(?:CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|StringKernels|AggOps|TimeAccessors)\b/.test(rawDisplay)) {
-    return hits.find((h) => h.category === "operator") ?? hits[0]!;
-  }
-  if (/\b(?:StringAccessors|DateAccessors|ArrayAccessors|MapAccessors|BytesAccessors|JsonAccessors|TupleAccessors)\b/.test(rawDisplay) || symbolName.includes(".")) {
-    return hits.find((h) => h.category === "builtin" || h.category === "helper" || h.category === "pack") ?? hits[0]!;
-  }
-  return hits.find((h) => h.category === "constructor" || h.category === "helper" || h.category === "pack") ?? hits[0]!;
-}
-
 const CHDF_TYPE_SIGNAL = /\b(?:Frame|LocalFrame|FrameLike|SameFrame|FrameFn|AnyFrame|SchemaOfFrame|CatalogTable|TableHandle|UnopenedTable|SemanticTable|SemanticModel|RowExpr|AggExpr|Expr|ColType|SchemaOfSpec|DynamicSchema|CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|StringKernels|AggOps|StringAccessors|TimeAccessors|DateAccessors|ArrayAccessors|MapAccessors|BytesAccessors|JsonAccessors|TupleAccessors|FnNamespace|AggFnNamespace|QfNamespace|MacroNamespace|FuturesNamespace|OtelNamespace|AnalyticsNamespace|GenAiNamespace|OpsNamespace|PackAssign|PackAggSchema|PackSingleFloat|PackFloatFields|PackSolverSchema|PackAsofSchema|PackNumExpr|PackIntExpr|PackFloatExpr|PackStrExpr|PackNumInput|WindowSpec|TypeSpec|TypeSpecs|LawSpec|Val|Typed)\b/;
 
 /**
@@ -535,62 +361,31 @@ export function simplifyChdfQuickInfo(
   const isSemanticModelValue =
     isValueDisplay && semanticInfo?.kind === "model" && /\bSemanticModel</.test(rawDisplay);
 
-  let s = cleanChdfTypeAtoms(rawDisplay).replace(/\s+/g, " ").trim();
-  s = replaceBalancedGeneric(s, "RowExpr", (inner) => inner.trim());
-  s = replaceBalancedGeneric(s, "AggExpr", (inner) => inner.trim());
-  s = replaceBalancedGeneric(s, "Expr", (inner) => inner.trim());
-  s = replaceBalancedGeneric(s, "NoInfer", (inner) => inner.trim());
-  s = replaceBalancedGeneric(s, "SameFrame", () => "SameFrame");
-  s = replaceBalancedGeneric(s, "FrameFn", () => "FrameFn");
-  s = replaceBalancedGeneric(s, "SchemaOfFrame", () => "Schema");
-  s = replaceBalancedGeneric(s, "PackAggSchema", () => "Schema");
-  s = replaceBalancedGeneric(s, "PackAssign", () => "Schema");
-  s = replaceBalancedGeneric(s, "PackSingleFloat", () => "Schema");
-  s = replaceBalancedGeneric(s, "PackFloatFields", () => "Schema");
-  s = replaceBalancedGeneric(s, "PackSolverSchema", () => "Schema");
-  s = replaceBalancedGeneric(s, "PackAsofSchema", () => "Schema");
-  s = replaceBalancedGeneric(s, "Frame", () =>
-    isFrameValue && frameColumns ? `Frame ${formatCompactSchemaHeader(frameColumns)}` : "Frame",
-  );
-  s = replaceBalancedGeneric(s, "LocalFrame", () =>
-    isFrameValue && frameColumns ? `LocalFrame ${formatCompactSchemaHeader(frameColumns)}` : "LocalFrame",
-  );
-  s = replaceBalancedGeneric(s, "CatalogTable", () =>
-    isFrameValue && frameColumns ? `Table ${formatCompactSchemaHeader(frameColumns)}` : "Table",
-  );
-  s = replaceBalancedGeneric(s, "TableHandle", () =>
-    isFrameValue && frameColumns ? `TableHandle ${formatCompactSchemaHeader(frameColumns)}` : "TableHandle",
-  );
-  s = replaceBalancedGeneric(s, "UnopenedTable", () =>
-    isFrameValue && frameColumns ? `UnopenedTable ${formatCompactSchemaHeader(frameColumns)}` : "UnopenedTable",
-  );
-  s = replaceBalancedGeneric(s, "Table", () =>
-    isFrameValue && frameColumns ? `Table ${formatCompactSchemaHeader(frameColumns)}` : "Table",
-  );
+  const schemaSuffix = isFrameValue && frameColumns ? ` ${formatCompactSchemaHeader(frameColumns)}` : "";
+  const cleaned = cleanTsHoverText(rawDisplay, { includeStringHints: false });
+  let s = simplifyChdfTypeDisplay(cleaned, {
+    sameFrameLabel: "SameFrame",
+    containerLabels: {
+      ...(isFrameValue && frameColumns
+        ? {
+            Frame: `Frame${schemaSuffix}`,
+            LocalFrame: `LocalFrame${schemaSuffix}`,
+            CatalogTable: `Table${schemaSuffix}`,
+            TableHandle: `TableHandle${schemaSuffix}`,
+            UnopenedTable: `UnopenedTable${schemaSuffix}`,
+            Table: `Table${schemaSuffix}`,
+          }
+        : {}),
+      ...(isSemanticTableValue && semanticInfo?.kind === "table" && semanticInfo.columns.length > 0
+        ? { SemanticTable: `SemanticTable ${formatCompactSchemaHeader(semanticInfo.columns)}` }
+        : {}),
+      ...(isSemanticModelValue && semanticInfo?.kind === "model" && semanticInfo.tables.length > 0
+        ? { SemanticModel: `SemanticModel (${semanticInfo.tables.length} table${semanticInfo.tables.length === 1 ? "" : "s"})` }
+        : {}),
+    },
+  });
   if (isFrameValue && frameColumns && /\b(?:TableHandle|UnopenedTable)$/.test(s)) {
-    s = `${s} ${formatCompactSchemaHeader(frameColumns)}`;
-  }
-  s = replaceBalancedGeneric(s, "SemanticTable", () =>
-    isSemanticTableValue && semanticInfo?.kind === "table" && semanticInfo.columns.length > 0
-      ? `SemanticTable ${formatCompactSchemaHeader(semanticInfo.columns)}`
-      : "SemanticTable",
-  );
-  s = replaceBalancedGeneric(s, "SemanticModel", () =>
-    isSemanticModelValue && semanticInfo?.kind === "model" && semanticInfo.tables.length > 0
-      ? `SemanticModel (${semanticInfo.tables.length} table${semanticInfo.tables.length === 1 ? "" : "s"})`
-      : "SemanticModel",
-  );
-  s = replaceBalancedGeneric(s, "SchemaOfSpec", () => "Schema");
-  s = replaceBalancedGeneric(s, "CatalogOfFrames", () => "Catalog");
-  s = replaceBalancedGeneric(s, "Catalog", () => "Catalog");
-  s = replaceBalancedGeneric(s, "Connection", () => "Connection");
-  s = replaceBalancedGeneric(s, "RowOf", () => "Row");
-  s = stripMethodTypeParams(s);
-  s = stripCallSigTypeParams(s);
-  if (s.length > 400) {
-    const cut = s.slice(0, 397);
-    const boundary = Math.max(cut.lastIndexOf(", "), cut.lastIndexOf(" | "), cut.lastIndexOf(" "));
-    s = `${(boundary >= 300 ? cut.slice(0, boundary) : cut).trimEnd()}…`;
+    s = `${s}${schemaSuffix}`;
   }
 
   let docs = existingDocs.trim();
@@ -609,7 +404,7 @@ export function simplifyChdfQuickInfo(
     } else if (rawDisplay.includes("AggFnCall") && KNOWN_AGG_FN_DOCS[symbolName]) {
       docs = `ClickHouse aggregate function: ${KNOWN_AGG_FN_DOCS[symbolName]}`;
     } else {
-      const hit = pickGuideDoc(symbolName, rawDisplay);
+      const hit = pickSharedGuideDoc(symbolName, rawDisplay, lookupDoc);
       if (hit) docs = hit.example ? `${hit.summary}\n\nExample: \`${hit.example}\`` : hit.summary;
     }
   }
@@ -1517,6 +1312,95 @@ function formatCatalogColumnNote(
   return `Catalog matches (${annotated.length} tables):\n${shown.join("\n")}`;
 }
 
+const INLAY_FULL_SCHEMA_VERBS = new Set([
+  "agg",
+  "select",
+  "selectMatching",
+  "renameWith",
+  "unpivot",
+  "countBy",
+  "pivot",
+  "count",
+  "distinctValues",
+  "valueCounts",
+]);
+
+const INLAY_DIFF_SCHEMA_VERBS = new Set([
+  "assign",
+  "assignEach",
+  "fillNull",
+  "dropNull",
+  "cast",
+  "drop",
+  "dropMatching",
+  "rename",
+  "explode",
+  "nanToNull",
+  "withTotals",
+  "withRollup",
+  "withCube",
+  "unionByName",
+  "join",
+  "leftJoin",
+  "fullJoin",
+  "crossJoin",
+  "asofJoin",
+]);
+
+/** True when `type` is a `Frame<DynamicSchema>` or `LocalFrame<DynamicSchema>` (string-indexed `.c`). */
+function isDynamicFrameType(checker: ts.TypeChecker, type: ts.Type, loc: ts.Node): boolean {
+  if (!type.getProperty("assign") || !type.getProperty("untyped")) return false;
+  const cProp = type.getProperty("c");
+  if (!cProp) return false;
+  const cType = checker.getTypeOfSymbolAtLocation(cProp, loc);
+  return Boolean(cType.getStringIndexType());
+}
+
+/** Extract group-key column schema from `Grouped<S, Keys>` or `LocalGrouped<S, Keys>` (for `withTotals`/`withRollup`/`withCube`). */
+function groupedKeyColsFromType(checker: ts.TypeChecker, type: ts.Type, loc: ts.Node): FormulaColumnInfo[] {
+  if (!type.getProperty("withRollup") || !type.getProperty("withCube") || !type.getProperty("agg")) return [];
+  const typeArgs = checker.getTypeArguments(type as ts.TypeReference);
+  if (typeArgs.length < 2 || !typeArgs[0] || !typeArgs[1]) return [];
+  const keysArg = typeArgs[1];
+  const directSchema = columnsFromSchemaType(checker, keysArg, loc);
+  if (directSchema.length) return directSchema;
+  const keyNames = extractStringLiteralUnion(keysArg);
+  if (!keyNames.length) return [];
+  const keySet = new Set(keyNames);
+  return columnsFromSchemaType(checker, typeArgs[0], loc).filter((c) => keySet.has(c.name));
+}
+
+function formatColsPreview(cols: readonly FormulaColumnInfo[]): string {
+  const preview = cols.slice(0, 3).map((c) => `${c.name}: ${c.typeText}`).join(", ");
+  return ` → { ${preview}${cols.length > 3 ? `, +${cols.length - 3} more` : ""} }`;
+}
+
+function formatSchemaDiffHint(
+  inCols: readonly FormulaColumnInfo[],
+  outCols: readonly FormulaColumnInfo[],
+): string {
+  if (!inCols.length) return outCols.length ? formatColsPreview(outCols) : "";
+  const inMap = new Map(inCols.map((c) => [c.name, c.typeText]));
+  const outSet = new Set(outCols.map((c) => c.name));
+  const parts: string[] = [];
+  for (const c of outCols) {
+    const prev = inMap.get(c.name);
+    if (prev === undefined) {
+      parts.push(`+${c.name}: ${c.typeText}`);
+    } else if (prev !== c.typeText) {
+      parts.push(`~${c.name}: ${c.typeText}`);
+    }
+  }
+  for (const c of inCols) {
+    if (!outSet.has(c.name)) {
+      parts.push(`-${c.name}`);
+    }
+  }
+  if (!parts.length) return "";
+  const preview = parts.slice(0, 3).join(", ");
+  return ` → ${preview}${parts.length > 3 ? `, +${parts.length - 3} more` : ""}`;
+}
+
 /**
  * Wrap any TypeScript `LanguageService` with chdf's schema-card hovers, `expr`/`where` completions,
  * hover docs, Go-to-Definition, `Cmd+.` Quick Fixes, 2020 semantic tokens, opt-in inlay hints,
@@ -1885,7 +1769,7 @@ export function createChdfLanguageServiceProxy(
     };
   };
 
-  // 8. Opt-in schema-diff inlay hints (`inlayHints: true`) on `.assign()`, `.agg()`, `.select()`
+  // 8. Opt-in schema/diff inlay hints (`inlayHints: true`) across schema-changing Frame and Grouped verbs
   proxy.provideInlayHints = (fileName, span, preferences) => {
     const prior = ls.provideInlayHints(fileName, span, preferences);
     if (!config.inlayHints) return prior;
@@ -1900,29 +1784,43 @@ export function createChdfLanguageServiceProxy(
       if (node.getEnd() < span.start || node.getFullStart() > spanEnd) return;
       if (tsLib.isCallExpression(node) && tsLib.isPropertyAccessExpression(node.expression)) {
         const m = node.expression.name.text;
-        if (m === "assign" || m === "agg" || m === "select") {
-          const outCols = columnsFromFrameType(checker, checker.getTypeAtLocation(node), node);
-          if (outCols.length) {
-            let text = "";
-            if (m === "assign") {
-              const inCols = new Set(columnsFromFrameType(checker, checker.getTypeAtLocation(node.expression.expression), node).map((c) => c.name));
-              const added = outCols.filter((c) => !inCols.has(c.name));
-              if (added.length) {
-                const preview = added.slice(0, 3).map((c) => `+${c.name}: ${c.typeText}`).join(", ");
-                text = ` → ${preview}${added.length > 3 ? `, +${added.length - 3} more` : ""}`;
+        const isFull = INLAY_FULL_SCHEMA_VERBS.has(m);
+        const isDiff = !isFull && INLAY_DIFF_SCHEMA_VERBS.has(m);
+        if (isFull || isDiff) {
+          const outType = checker.getTypeAtLocation(node);
+          const outCols = columnsFromFrameType(checker, outType, node);
+          let text = "";
+          if (isFull) {
+            if (outCols.length) {
+              text = formatColsPreview(outCols);
+            } else if (isDynamicFrameType(checker, outType, node)) {
+              text = " → { dynamic }";
+            }
+          } else {
+            const inType = checker.getTypeAtLocation(node.expression.expression);
+            if (outCols.length) {
+              const inCols = columnsFromFrameType(checker, inType, node);
+              text = formatSchemaDiffHint(inCols, outCols);
+              if (!text && m === "withTotals") {
+                text = formatColsPreview(outCols);
               }
-            } else {
-              const preview = outCols.slice(0, 3).map((c) => `${c.name}: ${c.typeText}`).join(", ");
-              text = ` → { ${preview}${outCols.length > 3 ? `, +${outCols.length - 3} more` : ""} }`;
+            } else if (isDynamicFrameType(checker, outType, node)) {
+              text = " → { dynamic }";
+            } else if (m === "withTotals" || m === "withRollup" || m === "withCube") {
+              const outKeys = groupedKeyColsFromType(checker, outType, node);
+              if (outKeys.length) {
+                const inKeys = groupedKeyColsFromType(checker, inType, node);
+                text = formatSchemaDiffHint(inKeys, outKeys) || formatColsPreview(outKeys);
+              }
             }
-            if (text) {
-              hints.push({
-                text,
-                position: node.getEnd(),
-                kind: tsLib.InlayHintKind.Type,
-                whitespaceBefore: true,
-              });
-            }
+          }
+          if (text) {
+            hints.push({
+              text,
+              position: node.getEnd(),
+              kind: tsLib.InlayHintKind.Type,
+              whitespaceBefore: true,
+            });
           }
         }
       }
