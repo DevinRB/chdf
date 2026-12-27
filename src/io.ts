@@ -41,7 +41,8 @@ import {
   formatTableNdjson,
   serializeTableRows,
 } from "./result.ts";
-import { LOCAL_IO_META, buildTableFromRawColumns, rowsToTable } from "./rows.ts";
+import { LOCAL_IO_META, buildTableFromRawColumns, isTypeSpec, rowsToTable } from "./rows.ts";
+import { atMost, given, isPlainObject } from "./takes.ts";
 
 export { toJsonSchema };
 export type {
@@ -227,6 +228,33 @@ export function fromArrow<S extends Schema = DynamicSchema>(bytes: Uint8Array | 
   return codec.decode(u8, LOCAL_IO_META) as unknown as Table<S>;
 }
 
+function validateRowsReadOptions(options: unknown, what: string): SchemaSpec | undefined {
+  if (options === undefined) return undefined;
+  if (isPlainObject(options)) {
+    const keys = Object.keys(options);
+    if (keys.some((k) => k !== "columns" && isTypeSpec(options[k]))) {
+      fail("E-TYPE", `${what}() takes an options object { columns: schema }, not a bare column schema as its second argument.`, {
+        suggestion: `Wrap the schema in { columns }: ${what}(rows, { columns: { ... } }).`,
+      });
+    }
+    if ("columns" in options && isTypeSpec(options["columns"])) {
+      fail("E-TYPE", `${what}({ columns }) expects a schema object mapping column names to type specs from t, not a single TypeSpec.`, {
+        suggestion: `Wrap the schema in { columns }: ${what}(rows, { columns: { columns: ... } }).`,
+      });
+    }
+  }
+  const opts = given(options, what, "columns");
+  if (opts["columns"] !== undefined) {
+    if (!isPlainObject(opts["columns"])) {
+      fail("E-TYPE", `${what}({ columns }) must be a plain object mapping column names to type specs from t.`, {
+        suggestion: `Pass e.g. ${what}(rows, { columns: { id: t.Int64 } }).`,
+      });
+    }
+    return opts["columns"] as SchemaSpec;
+  }
+  return undefined;
+}
+
 /** Build an immutable `chdf` `Table` from JavaScript row objects with automatic or explicit schema. */
 export function fromRows<Spec extends SchemaSpec>(
   rows: readonly object[],
@@ -250,10 +278,12 @@ export function fromRows<S extends Schema = DynamicSchema>(
 ): Table<S>;
 export function fromRows(
   rows: readonly object[],
-  options: RowsReadOptions<SchemaSpec | undefined> = {},
+  options?: RowsReadOptions<SchemaSpec | undefined>,
 ): unknown {
+  atMost("fromRows", 2, arguments.length);
+  const columns = validateRowsReadOptions(options, "fromRows");
   return rowsToTable(rows, buildColumn, {
-    ...(options.columns ? { columns: options.columns } : {}),
+    ...(columns ? { columns } : {}),
     what: "fromRows()",
   });
 }
@@ -392,12 +422,16 @@ export function fromJson<S extends Schema = DynamicSchema>(
 ): Table<S>;
 export function fromJson(
   input: string | readonly Record<string, unknown>[],
-  options: RowsReadOptions<SchemaSpec | undefined> = {},
+  options?: RowsReadOptions<SchemaSpec | undefined>,
 ): unknown {
+  atMost("fromJson", 2, arguments.length);
+  const columns = validateRowsReadOptions(options, "fromJson");
   let parsed: unknown;
   if (typeof input === "string") {
     const trimmed = input.startsWith("\uFEFF") ? input.slice(1).trim() : input.trim();
-    if (trimmed === "") return fromRows([], options as never);
+    if (trimmed === "") {
+      return rowsToTable([], buildColumn, { ...(columns ? { columns } : {}), what: "fromJson()" });
+    }
     try {
       parsed = JSON.parse(trimmed);
     } catch (err) {
@@ -409,7 +443,10 @@ export function fromJson(
   if (!Array.isArray(parsed)) {
     fail("E-TYPE", "fromJson() expects a JSON array of row objects (use fromNdjson() for newline-delimited JSON).");
   }
-  return fromRows(parsed as readonly Record<string, unknown>[], options as never);
+  return rowsToTable(parsed as readonly Record<string, unknown>[], buildColumn, {
+    ...(columns ? { columns } : {}),
+    what: "fromJson()",
+  });
 }
 
 /** Parse newline-delimited JSON (NDJSON / JSONEachRow) into an immutable `chdf` `Table`. */
@@ -423,8 +460,10 @@ export function fromNdjson<S extends Schema = DynamicSchema>(
 ): Table<S>;
 export function fromNdjson(
   text: string,
-  options: RowsReadOptions<SchemaSpec | undefined> = {},
+  options?: RowsReadOptions<SchemaSpec | undefined>,
 ): unknown {
+  atMost("fromNdjson", 2, arguments.length);
+  const columns = validateRowsReadOptions(options, "fromNdjson");
   if (typeof text !== "string") fail("E-TYPE", "fromNdjson() expects a string.");
   const clean = text.startsWith("\uFEFF") ? text.slice(1) : text;
   const lines = clean.split(/\r?\n/);
@@ -443,7 +482,10 @@ export function fromNdjson(
     }
     rows.push(obj as Record<string, unknown>);
   }
-  return fromRows(rows, options as never);
+  return rowsToTable(rows, buildColumn, {
+    ...(columns ? { columns } : {}),
+    what: "fromNdjson()",
+  });
 }
 
 // ---- Writers <- Table -------------------------------------------------------

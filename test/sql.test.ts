@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ChdfError, aggFn, ago, asc, build, catalog, count, desc, expr, law, lit, loadPlan, now, nthValue, param, planHash, rowNumber, subquery, t, tableRef, type CompiledQuery as Compiled, type Plan, when, wireParams } from "../src/index.ts";
 import { formatSql } from "../src/format.ts";
-import { parseSource } from "../src/source.ts";
+import { parseSource, toSource } from "../src/source.ts";
 import { compile } from "../src/bind.ts";
 import { REWRITE_MOST, slotType, sourceKey, type Col } from "../src/sql.ts";
 import { trades } from "./fixture.ts";
@@ -2041,3 +2041,44 @@ test("S3, S27, L8, L9, L15 [fixture]: (#658) Tuple(Nullable) eqNullSafe() elemen
   assert.doesNotMatch(whenSql.sql, /DROP TABLE/);
   assert.deepEqual(mapFaults(whenSql, whenComp.toIR()), []);
 });
+
+test("S10, L11 [fixture]: (decision 0225, #673) latestBy() defaults omitted nulls to lowest winner priority (nullsFirst in sort order) so non-NULL beats NULL in both asc and desc", () => {
+  const ev = tableRef("m", "ev", {
+    k: t.String,
+    ts: t.Nullable(t.DateTime64(3, "UTC")),
+    seq: t.UInt64,
+    v: t.Int32,
+  }).withRoles({ entityKeys: ["k"], eventTime: "ts", tieBreakSeq: "seq" });
+
+  // 1. Default asc orderBy -> nulls: "first" -> argMax(..., tuple(isNotNull(ts), ts, ...))
+  const ascDefault = ev.latestBy({ key: "k", orderBy: "ts" });
+  const ascSql = ascDefault.sql();
+  assert.match(ascSql.sql, /argMax\(tuple\([^)]+\), tuple\(isNotNull\(_chdf_0\.`ts`\), _chdf_0\.`ts`[,)]/);
+  assert.match(toSource(ascDefault.toIR()), /latestBy\(key: \[k\], orderBy: \[ts\.asc\(\)\.nullsFirst\(\)\]\)/);
+  assert.deepEqual(mapFaults(ascSql, ascDefault.toIR()), []);
+
+  // 2. Default desc orderBy -> nulls: "first" -> argMin(..., tuple(isNull(ts), ts, ...)) (still prefers non-NULL!)
+  const descDefault = ev.latestBy({ key: "k", orderBy: desc("ts") });
+  const descSql = descDefault.sql();
+  assert.match(descSql.sql, /argMin\(tuple\([^)]+\), tuple\(isNull\(_chdf_0\.`ts`\), _chdf_0\.`ts`[,)]/);
+  assert.match(toSource(descDefault.toIR()), /latestBy\(key: \[k\], orderBy: \[ts\.desc\(\)\.nullsFirst\(\)\]\)/);
+  assert.deepEqual(mapFaults(descSql, descDefault.toIR()), []);
+
+  // 3. Explicit { nulls: "last" } opt-in still lets NULL win over non-NULL when requested (canonical source omits default .nullsLast()).
+  const explicitLast = ev.latestBy({ key: "k", orderBy: { by: "ts", nulls: "last" } });
+  const lastSql = explicitLast.sql();
+  assert.match(lastSql.sql, /argMax\(tuple\([^)]+\), tuple\(isNull\(_chdf_0\.`ts`\), _chdf_0\.`ts`[,)]/);
+  assert.match(toSource(explicitLast.toIR()), /latestBy\(key: \[k\], orderBy: \[ts\.asc\(\)\]\)/);
+
+  // 4. Role-defaulted latestBy() uses nullsFirst on [eventTime, tieBreakSeq].
+  const roleDefault = ev.latestBy();
+  assert.match(roleDefault.sql().sql, /argMax\(tuple\([^)]+\), tuple\(isNotNull\(_chdf_0\.`ts`\), _chdf_0\.`ts`, _chdf_0\.`seq`[,)]/);
+  assert.match(toSource(roleDefault.toIR()), /ts\.asc\(\)\.nullsFirst\(\)/);
+
+  // 5. Canonical source and plan round-trip preserve exact planHash and SQL.
+  const parsed = parseSource(toSource(ascDefault.toIR()), { mode: "safe" });
+  assert.equal(planHash(parsed), planHash(ascDefault.toIR()));
+  const loaded = loadPlan(JSON.stringify(ascDefault.toIR()), { mode: "safe" });
+  assert.equal(planHash(loaded), planHash(ascDefault.toIR()));
+});
+

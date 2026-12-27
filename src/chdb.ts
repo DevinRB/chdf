@@ -324,6 +324,7 @@ let cachedModulePromise: Promise<ChdbModuleLike> | undefined;
 let activeMemDir: string | undefined;
 let activeMemRefs = 0;
 let activeMemSeq = 0;
+const chdbTransportDatabase = new WeakMap<object, string>();
 
 async function loadChdb(override?: ChdbModuleLike): Promise<ChdbModuleLike> {
   if (override) return override;
@@ -361,6 +362,8 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
   const isMemory = !options.path || options.path === ":memory:";
   const baseDatabase = options.database !== undefined ? validateDatabaseName(options.database, "connectLocal({ database })") : undefined;
   const isolateMemory = isMemory && !options.chdbModule;
+  const isolatedMemDb = isolateMemory && baseDatabase === undefined ? `chdf_mem_${++activeMemSeq}` : undefined;
+  const activeDbName = isolatedMemDb ?? baseDatabase ?? "default";
   const baseSettings = sessionOf(options.settings ?? {});
   const probeSql = PROBE_SQL.replace(/\s+FORMAT\s+\S+\s*$/i, "");
 
@@ -411,11 +414,10 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
         session = isMemory ? new mod.Session() : new mod.Session(options.path);
       }
       if (!initialized) {
-        if (isolateMemory && baseDatabase === undefined) {
-          const isolatedDb = `chdf_mem_${++activeMemSeq}`;
-          session.query(`CREATE DATABASE IF NOT EXISTS ${quoteChdbIdent(isolatedDb)} ENGINE = Atomic`, "Null");
-          session.query(`USE ${quoteChdbIdent(isolatedDb)}`, "Null");
-          memDb = isolatedDb;
+        if (isolatedMemDb !== undefined) {
+          session.query(`CREATE DATABASE IF NOT EXISTS ${quoteChdbIdent(isolatedMemDb)} ENGINE = Atomic`, "Null");
+          session.query(`USE ${quoteChdbIdent(isolatedMemDb)}`, "Null");
+          memDb = isolatedMemDb;
         } else if (baseDatabase !== undefined) {
           if (!BUILTIN_CHDB_DATABASES.has(baseDatabase)) {
             session.query(`CREATE DATABASE IF NOT EXISTS ${quoteChdbIdent(baseDatabase)} ENGINE = Atomic`, "Null");
@@ -702,7 +704,9 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
   if (typeof Symbol !== "undefined" && "asyncDispose" in Symbol) {
     transportObj[Symbol.asyncDispose] = closeFn;
   }
-  return Object.freeze(transportObj) as unknown as ChdbTransport;
+  const frozenTransport = Object.freeze(transportObj) as unknown as ChdbTransport;
+  chdbTransportDatabase.set(frozenTransport, activeDbName);
+  return frozenTransport;
 }
 
 const isDecimalVal = (v: unknown): v is { readonly unscaled: bigint; readonly scale: number } =>
@@ -899,6 +903,12 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
     ...(chdbModule !== undefined ? { chdbModule } : {}),
     ...(validatedDatabase !== undefined ? { database: validatedDatabase } : {}),
   });
+  const effectiveDatabase =
+    validatedDatabase !== undefined
+      ? validatedDatabase
+      : validatedDatabases !== undefined
+        ? undefined
+        : chdbTransportDatabase.get(transport);
   let baseConn: Connection<C>;
   try {
     if (validatedDatabases) {
@@ -913,7 +923,7 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
         url: endpointUrl,
         transport,
         ...connectRest,
-        ...(validatedDatabase !== undefined ? { database: validatedDatabase } : {}),
+        ...(effectiveDatabase !== undefined ? { database: effectiveDatabase } : {}),
         ...(validatedDatabases !== undefined ? { databases: validatedDatabases } : {}),
       },
       undefined,
@@ -924,7 +934,7 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
     throw err;
   }
 
-  const introspectDbs = validatedDatabases ?? (validatedDatabase !== undefined ? [validatedDatabase] : undefined);
+  const introspectDbs = validatedDatabases ?? (effectiveDatabase !== undefined ? [effectiveDatabase] : undefined);
 
   let disconnected = false;
   const execStmt = takes("exec", 2, async (statement: unknown, params?: unknown) => {
@@ -1128,6 +1138,7 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
     const out: Record<PropertyKey, unknown> = {
       get db() { return currentConn.db; },
       get catalogVersion() { return currentConn.catalogVersion; },
+      get database() { return currentConn.database; },
       get capabilities() { return currentConn.capabilities; },
       get cache() { return currentConn.cache; },
       table: (...args: unknown[]) => (currentConn.table as (...a: unknown[]) => unknown)(...args),

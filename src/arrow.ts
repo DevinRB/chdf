@@ -2351,6 +2351,21 @@ function encodeStorage(
 
   // Plain Utf8
   if (storage.kind === "utf8") {
+    const baseOff = length > 0 ? Number(storage.offsets[0]!) : 0;
+    if (baseOff > 0) {
+      const endOff = Number(storage.offsets[length]!);
+      const isBig = storage.offsets instanceof BigInt64Array;
+      const rebased = isBig ? new BigInt64Array(length + 1) : new Int32Array(length + 1);
+      for (let i = 0; i <= length; i++) {
+        if (isBig) (rebased as BigInt64Array)[i] = (storage.offsets[i] as bigint) - BigInt(baseOff);
+        else (rebased as Int32Array)[i] = Number(storage.offsets[i]!) - baseOff;
+      }
+      return {
+        type,
+        nullable,
+        batch: { type, length, nullCount, validity: valBuf, offsets: rebased, values: storage.bytes.subarray(baseOff, endOff) },
+      };
+    }
     return { type, nullable, batch: { type, length, nullCount, validity: valBuf, offsets: storage.offsets, values: storage.bytes } };
   }
 

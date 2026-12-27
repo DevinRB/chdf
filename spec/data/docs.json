@@ -332,7 +332,7 @@
       "example": "trades.qualify((r) => rowNumber({ orderBy: desc(\"ts\") }).over({ by: r.symbol }).eq(1))"
     },
     "latestBy": {
-      "summary": "Keep the single latest row per entity key according to `orderBy` (`key` defaults from `entityKeys` and `orderBy` from `[eventTime, tieBreakSeq]` when omitted, decision 0218).",
+      "summary": "Keep the single latest row per entity key according to `orderBy` (`key` defaults from `entityKeys`, `orderBy` from `[eventTime, tieBreakSeq]`, and omitted `nulls` defaults to `\"first\"` so non-NULL values win over NULL, decisions 0218, 0225).",
       "example": ".latestBy({ key: \"symbol\", orderBy: asc(\"ts\") })"
     },
     "pipe(fn)": {

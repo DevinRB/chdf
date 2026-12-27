@@ -1,0 +1,25 @@
+-- connect-local-table-ergonomics: Using a sliced local SLA table and nullable-safe latestBy() per closing issue, which issues' preferred pull requests have merged timestamps and completed CI runs exceeding the local SLA?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, pulls)
+--     .filter(closes.isNull().not())
+--     .latestBy(key: [closes], orderBy: [merged_at.asc().nullsFirst(), number.asc().nullsFirst()])
+--     .select(issue: closes, pr_number: number, pr_state: state, merged_at: merged_at, head_sha: head_sha)
+--     .join(scan(chdf, runs).filter(status.eq('completed':String)).groupBy(head_sha: head_sha).agg(max_dur_s: duration_s.max()), on: ['head_sha'], how: 'left')
+--     .assign(over_sla: case([max_dur_s.isNull(), 0:UInt32], else: max_dur_s).gt($sla_s), sla_read_at: '2026-10-01T00:00:00.000Z':String)
+--     .select(issue: issue, pr_number: pr_number, pr_state: pr_state, merged_at: merged_at, max_dur_s: max_dur_s, over_sla: over_sla, sla_read_at: sla_read_at)
+--     .sortBy(issue.asc())
+-- plan e7840e4d3b831536a6d02b376de461ac
+SELECT _chdf_3.`_chdf_l0` AS `issue`, _chdf_3.`_chdf_l1` AS `pr_number`, _chdf_3.`_chdf_l2` AS `pr_state`, _chdf_3.`_chdf_l3` AS `merged_at`, if(_chdf_4.`_chdf_seen` = 1, _chdf_4.`_chdf_r1`, NULL) AS `max_dur_s`, toBool((ifNull(if(_chdf_4.`_chdf_seen` = 1, _chdf_4.`_chdf_r1`, NULL), {_chdf_p1:UInt32}) > {sla_s:UInt32})) AS `over_sla`, {_chdf_p2:String} AS `sla_read_at` FROM (SELECT tupleElement(_chdf_1.`_chdf_a0`, 8) AS `_chdf_l0`, assumeNotNull(tupleElement(_chdf_1.`_chdf_a0`, 1)) AS `_chdf_l1`, assumeNotNull(tupleElement(_chdf_1.`_chdf_a0`, 3)) AS `_chdf_l2`, tupleElement(_chdf_1.`_chdf_a0`, 6) AS `_chdf_l3`, assumeNotNull(tupleElement(_chdf_1.`_chdf_a0`, 9)) AS `_chdf_l4` FROM (SELECT argMax(tuple(_chdf_0.`number`, _chdf_0.`title`, _chdf_0.`state`, _chdf_0.`created_at`, _chdf_0.`updated_at`, _chdf_0.`merged_at`, _chdf_0.`closed_at`, _chdf_0.`closes`, _chdf_0.`head_sha`), tuple(isNotNull(_chdf_0.`merged_at`), _chdf_0.`merged_at`, _chdf_0.`number`)) AS `_chdf_a0` FROM `chdf`.`pulls` AS _chdf_0 WHERE (NOT (_chdf_0.`closes` IS NULL)) GROUP BY _chdf_0.`closes`) AS _chdf_1) AS _chdf_3 ALL LEFT JOIN (SELECT _chdf_2.`head_sha` AS `_chdf_r0`, maxOrNull(_chdf_2.`duration_s`) AS `_chdf_r1`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`runs` AS _chdf_2 WHERE (_chdf_2.`status` = {_chdf_p0:String}) GROUP BY _chdf_2.`head_sha`) AS _chdf_4 ON (_chdf_3.`_chdf_l4` = _chdf_4.`_chdf_r0`) ORDER BY _chdf_3.`_chdf_l0` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 UInt32 = "0"
+-- _chdf_p2 String = "2026-10-01T00:00:00.000Z"
+-- sla_s UInt32 = "60"
+-- on the fixture:
+--   issue	pr_number	pr_state	merged_at	max_dur_s	over_sla	sla_read_at
+--   1	12	merged	2026-11-21 11:00:00	\N	false	2026-10-01T00:00:00.000Z
+--   2	13	merged	2026-11-22 14:00:00	\N	false	2026-10-01T00:00:00.000Z
+--   3	14	open	\N	\N	false	2026-10-01T00:00:00.000Z
+--   4	23	open	\N	49	false	2026-10-01T00:00:00.000Z
+--   5	15	closed	\N	\N	false	2026-10-01T00:00:00.000Z

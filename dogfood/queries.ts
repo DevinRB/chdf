@@ -1727,4 +1727,44 @@ export const questions: readonly Question[] = [
         .sortBy({ by: "created_at", dir: "desc" }, "number");
     },
   },
+  {
+    id: "connect-local-table-ergonomics",
+    asks: "Using a sliced local SLA table and nullable-safe latestBy() per closing issue, which issues' preferred pull requests have merged timestamps and completed CI runs exceeding the local SLA?",
+    // Exercises #673 (decision 0225): validated fromRows(rows, { columns }), zero-copy Table.head()/Table.slice(),
+    // LocalFrame.values() readAt propagation (L10-pure via { now }), LocalFrame.scalar({ strict: true }),
+    // and latestBy({ orderBy: ["merged_at", "number"] }) preferring non-NULL merged_at over NULL by default.
+    frame: () => {
+      const slaTable = fromRows(
+        [
+          { workflow: "discard", sla_s: 9999 },
+          { workflow: "ci", sla_s: 60 },
+          { workflow: "nightly", sla_s: 300 },
+          { workflow: "tail", sla_s: 1200 },
+        ],
+        { columns: { workflow: t.String, sla_s: t.UInt32 } },
+      );
+      const activeSla = slaTable.head(3).slice(1);
+      const localSla = toLocal(activeSla, { now: "2026-10-01T00:00:00Z" });
+      const wfSummary = localSla.values("workflow");
+      const targetSlaS = localSla.sortBy("sla_s").limit(1).select("sla_s").scalar({ strict: true });
+      const latestClosingPr = pulls
+        .filter((r) => r.closes.notNull())
+        .latestBy({ key: "closes", orderBy: ["merged_at", "number"] })
+        .select({ issue: "closes", pr_number: "number", pr_state: "state", merged_at: "merged_at", head_sha: "head_sha" });
+      return latestClosingPr
+        .leftJoin(
+          completedRuns()
+            .groupBy("head_sha")
+            .agg((r) => ({ max_dur_s: r.duration_s.max() })),
+          { on: "head_sha" },
+        )
+        .assign((r) => ({
+          over_sla: r.max_dur_s.fillNull(0).gt(param("sla_s")),
+          sla_read_at: lit(wfSummary.readAt, t.String),
+        }))
+        .bind({ sla_s: targetSlaS })
+        .select("issue", "pr_number", "pr_state", "merged_at", "max_dur_s", "over_sla", "sla_read_at")
+        .sortBy("issue");
+    },
+  },
 ];

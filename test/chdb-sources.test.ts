@@ -1443,6 +1443,72 @@ test("L4, L8, S15 [fixture]: connectLocal() executes query.wireSql for Variant/P
   }
 });
 
+test("L2, L8 [fixture]: (decision 0225, #673) connectLocal() exposes conn.database and supports unqualified conn.table(\"orders\") across memory, persisted, explicit database, and multi-database modes", async () => {
+  // 1. Default :memory: mode gets isolated default database and resolves unqualified conn.table("orders") after loadTable / exec + refresh / annotate.
+  const memConn = await connectLocal();
+  try {
+    assert.ok(typeof memConn.database === "string" && /^chdf_mem_\d+$/.test(memConn.database), `unexpected memory db: ${String(memConn.database)}`);
+    await memConn.loadTable("orders", [{ id: 1, sym: "AAPL" }, { id: 2, sym: "MSFT" }], { columns: { id: t.Int32, sym: t.String } });
+    const fOrders = memConn.table("orders");
+    assert.equal(fOrders, memConn.table(`${memConn.database}.orders`));
+    assert.equal(fOrders, memConn.table(memConn.database, "orders"));
+    const rows = await (await fOrders.open()).sortBy("id").collect();
+    assert.deepEqual(rows.toObjects(), [{ id: 1, sym: "AAPL" }, { id: 2, sym: "MSFT" }]);
+
+    await memConn.exec("CREATE TABLE raw_t (k String, v Int32) ENGINE = Memory");
+    await memConn.exec("INSERT INTO raw_t VALUES ('x', 10)");
+    await memConn.refresh();
+    assert.equal(await (await memConn.table("raw_t").open()).scalar("v"), 10);
+
+    const ann = memConn.annotate([]);
+    assert.equal(ann.database, memConn.database);
+    assert.equal(await (await ann.table("raw_t").open()).scalar("k"), "x");
+  } finally {
+    await memConn.disconnect();
+  }
+
+  // 2. Persisted file-backed directory defaults conn.database to "default".
+  const persistDir = mkdtempSync(join(tmpdir(), "chdf-673-persist-"));
+  try {
+    const fileConn = await connectLocal(persistDir);
+    try {
+      assert.equal(fileConn.database, "default");
+      await fileConn.loadTable("items", [{ id: 7 }], { columns: { id: t.Int32 } });
+      assert.equal(await (await fileConn.table("items").open()).scalar("id"), 7);
+    } finally {
+      await fileConn.disconnect();
+    }
+  } finally {
+    rmSync(persistDir, { recursive: true, force: true });
+  }
+
+  // 3. Explicit { database } option exposes that database across refresh() and annotate().
+  const customConn = await connectLocal({ database: "w6b_673_custom" });
+  try {
+    assert.equal(customConn.database, "w6b_673_custom");
+    await customConn.loadTable("metrics", [{ id: 42 }], { columns: { id: t.Int32 } });
+    assert.equal(await (await customConn.table("metrics").open()).scalar("id"), 42);
+    await customConn.refresh();
+    assert.equal(customConn.database, "w6b_673_custom");
+    assert.equal(await (await customConn.annotate([]).table("metrics").open()).scalar("id"), 42);
+  } finally {
+    await customConn.disconnect();
+  }
+
+  // 4. Multi-database { databases: [...] } leaves conn.database undefined and refuses unqualified conn.table() with E-NAME.
+  const multiConn = await connectLocal({ databases: ["default"] });
+  try {
+    assert.equal(multiConn.database, undefined);
+    assert.throws(
+      () => multiConn.table("orders"),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-NAME" && /connect\(\{ database \}\)/.test(e.suggestion),
+    );
+  } finally {
+    await multiConn.disconnect();
+  }
+});
+
+
 
 
 

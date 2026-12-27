@@ -85,7 +85,7 @@ import {
 import { Ex, Placeholder, count as countImpl, dictGetImpl, lit, row } from "./expr.ts";
 import { INSPECT, formatEstimate, formatProfile, formatTablePreview, formatValueList } from "./format.ts";
 import { catalogSources } from "./info.ts";
-import { EXEC_OPT_KEYS, Fr, Table, UnopenedTable, adviseCapped, attachFrame, boundFrame, cacheOf, execOf, factsOf, proofOf, sourceColsOf, sourceFrame, type FrameExecutor } from "./frame.ts";
+import { EXEC_OPT_KEYS, Fr, Table, UnopenedTable, adviseCapped, attachFrame, boundFrame, boundLimitFrame, cacheOf, execOf, factsOf, proofOf, sourceColsOf, sourceFrame, type FrameExecutor } from "./frame.ts";
 import type { PlanNode } from "./plan.ts";
 import { OVERFLOW_SETTING_NAME, buildDoctorReport, defaultCapabilities, type DoctorDiagnostic } from "./probe.ts";
 import { STATEMENTS, snapshotOf, type Row as PullRow } from "./pull.ts";
@@ -2020,8 +2020,16 @@ export function buildConnection(
       }
       const target = column !== undefined ? table.col(column as never) : table.col(table.columns[0]!.name as never);
       if (strictMode) {
-        if (table.numRows === 0) fail("E-LAW", "scalar({ strict: true }) expected exactly 1 row, got 0 rows.");
-        if (table.numRows > 1) fail("E-LAW", "scalar({ strict: true }) expected 1 row, got multiple rows.");
+        if (table.numRows === 0) {
+          fail("E-LAW", "scalar({ strict: true }) expected exactly 1 row, got 0 rows.", {
+            suggestion: "Ensure the query produces a row, or call scalar() without { strict: true } to return null when empty.",
+          });
+        }
+        if (table.numRows > 1) {
+          fail("E-LAW", "scalar({ strict: true }) expected 1 row, got multiple rows.", {
+            suggestion: "Filter to a single row, aggregate with .agg(...), call .limit(1), or call scalar() without { strict: true } to take the first row.",
+          });
+        }
       }
       return table.numRows === 0 ? null : target.get(0);
     };
@@ -2693,7 +2701,7 @@ export function buildConnection(
     const fetchBudget = isBounded ? budget : probeRowBudget(budget, limit);
     const hasWindow = opts.window !== undefined;
     const windowed = hasWindow ? frame.last(opts.window) : frame;
-    const base = isBounded ? (hasWindow ? windowed.limit(discoveryRows) : boundFrame(frame, discoveryRows)) : windowed;
+    const base = isBounded ? (hasWindow ? boundLimitFrame(windowed, discoveryRows) : boundFrame(frame, discoveryRows)) : windowed;
 
     const searchOpts = {
       ...(opts.search !== undefined ? { search: opts.search } : {}),
@@ -2803,7 +2811,7 @@ export function buildConnection(
     const isBounded = scan === "bounded";
     const hasWindow = opts.window !== undefined;
     const windowed = hasWindow ? frame.last(opts.window) : frame;
-    const base = isBounded ? (hasWindow ? windowed.limit(discoveryRows) : boundFrame(frame, discoveryRows)) : windowed;
+    const base = isBounded ? (hasWindow ? boundLimitFrame(windowed, discoveryRows) : boundFrame(frame, discoveryRows)) : windowed;
 
     const nowIso = nowClock();
     const compiled = compileForExec(base, "row_binary", nowIso);
@@ -3253,9 +3261,11 @@ export function buildConnection(
     const openedTables = new Map<string, Table>();
     const openingTables = new Map<string, Promise<Table>>();
 
+    const defaultDatabase = options.database;
     const conn: Record<string, unknown> = {
       db: frozenDb,
       catalogVersion: cat.catalogVersion,
+      database: defaultDatabase,
       capabilities,
       cache: cacheHandle,
 
@@ -3263,14 +3273,29 @@ export function buildConnection(
         let database: unknown;
         let tableName: unknown;
         if (args.length === 1 && typeof args[0] === "string") {
-          const dot = args[0].indexOf(".");
-          if (dot <= 0 || dot === args[0].length - 1 || args[0].indexOf(".", dot + 1) >= 0) {
-            return fail("E-NAME", `Table name ${JSON.stringify(args[0])} must have "database.table" form (or pass database and table as two arguments).`, {
+          const raw = args[0];
+          const dot = raw.indexOf(".");
+          if (dot < 0) {
+            if (raw.length === 0) {
+              return fail("E-NAME", `Table name ${JSON.stringify(raw)} must have "database.table" form (or pass database and table as two arguments).`, {
+                suggestion: 'Pass connection.table("database.table") or connection.table("database", "table").',
+              });
+            }
+            if (defaultDatabase === undefined) {
+              return fail("E-NAME", `Table name ${JSON.stringify(raw)} is unqualified and this connection has no default database.`, {
+                suggestion: 'Pass connection.table("database.table"), connection.table("database", "table"), or configure connect({ database }).',
+              });
+            }
+            database = defaultDatabase;
+            tableName = raw;
+          } else if (dot === 0 || dot === raw.length - 1 || raw.indexOf(".", dot + 1) >= 0) {
+            return fail("E-NAME", `Table name ${JSON.stringify(raw)} must have "database.table" form (or pass database and table as two arguments).`, {
               suggestion: 'Pass connection.table("database.table") or connection.table("database", "table").',
             });
+          } else {
+            database = raw.slice(0, dot);
+            tableName = raw.slice(dot + 1);
           }
-          database = args[0].slice(0, dot);
-          tableName = args[0].slice(dot + 1);
         } else {
           [database, tableName] = args;
         }

@@ -2236,3 +2236,242 @@ test("L2, L5, L10, L11 [fixture]: (#664 H-27) SemanticModel.toJsonSchema() fixes
   }
 });
 
+test("L10 [fixture]: (decision 0225, #673) fromRows(), fromJson(), and fromNdjson() validate options and reject misplaced bare schemas, unknown keys, and excess arguments with E-TYPE", () => {
+  const sample = [{ id: 1, name: "a" }];
+  const sampleJson = JSON.stringify(sample);
+  const sampleNdjson = JSON.stringify(sample[0]);
+
+  // 1. Misplaced bare schema object `{ id: t.Int64 }` fails eagerly with E-TYPE suggesting `{ columns: ... }`.
+  for (const [label, run] of [
+    ["fromRows", () => fromRows(sample, { id: t.Int64, name: t.String } as never)],
+    ["fromJson", () => fromJson(sampleJson, { id: t.Int64, name: t.String } as never)],
+    ["fromNdjson", () => fromNdjson(sampleNdjson, { id: t.Int64, name: t.String } as never)],
+  ] as const) {
+    assert.throws(
+      run,
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && /\{ columns:/.test(e.suggestion),
+      `${label} bare schema`,
+    );
+  }
+
+  // 2. Misplaced TypeSpec under `{ columns: t.Int64 }` fails cleanly with E-TYPE.
+  assert.throws(
+    () => fromRows(sample, { columns: t.Int64 } as never),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && /columns/.test(e.message),
+  );
+
+  // 3. Unknown option keys / typos fail via given() naming "columns".
+  for (const badOpts of [
+    { column: { id: t.Int64 } },
+    { schema: { id: t.Int64 } },
+    { columns: { id: t.Int64 }, extra: true },
+  ]) {
+    assert.throws(
+      () => fromRows(sample, badOpts as never),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && /columns/.test(e.message),
+      `fromRows(${JSON.stringify(badOpts)})`,
+    );
+    assert.throws(
+      () => fromJson(sampleJson, badOpts as never),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+    );
+    assert.throws(
+      () => fromNdjson(sampleNdjson, badOpts as never),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+    );
+  }
+
+  // 4. Non-plain-object options and non-plain-object `{ columns }` fail with E-TYPE.
+  for (const bad of [null, [], "bad", 123, new Date()]) {
+    assert.throws(() => fromRows(sample, bad as never), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+    assert.throws(() => fromRows(sample, { columns: bad } as never), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  }
+
+  // 5. Excess arguments rejected with E-TYPE.
+  assert.throws(() => (fromRows as any)(sample, { columns: { id: t.Int32, name: t.String } }, "extra"), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (fromJson as any)(sampleJson, {}, "extra"), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (fromNdjson as any)(sampleNdjson, {}, "extra"), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+  // 6. Valid invocations remain intact (including empty rows without options, `{}` options, and explicit `{ columns }`).
+  assert.equal(fromRows([]).numRows, 0);
+  assert.equal(fromRows(sample, {}).numRows, 1);
+  assert.equal(fromRows(sample, { columns: { id: t.Int64, name: t.String } }).col("id").get(0), 1n);
+  assert.equal(fromJson(sampleJson, { columns: { id: t.Int64, name: t.String } }).col("id").get(0), 1n);
+  assert.equal(fromNdjson(sampleNdjson, { columns: { id: t.Int64, name: t.String } }).col("id").get(0), 1n);
+});
+
+test("L4, L5, L6, L10 [fixture]: (decision 0225, #673) Table.slice() and Table.head() are zero-copy across typed/utf8/dict/aligned-bitpacked columns, handle unaligned bitpacks, maintain L6 meta & independent detach(), and round-trip through Arrow/Local/IO", () => {
+  const schema = {
+    id: t.Int32,
+    big: t.Int64,
+    px: t.Float64,
+    w128: t.Int128,
+    dec: t.Decimal(18, 2),
+    flag: t.Bool,
+    opt_i: t.Nullable(t.Int32),
+    opt_f: t.Nullable(t.Float64),
+    txt: t.String,
+    lc: t.LowCardinality(t.String),
+    fs: t.FixedString(4),
+    uid: t.UUID,
+    ip6: t.IPv6,
+    arr: t.Array(t.Int32),
+    mp: t.Map(t.String, t.Int32),
+    tup: t.Tuple(t.Int32, t.String),
+  } as const;
+
+  const rawRows = Array.from({ length: 16 }, (_, i) => ({
+    id: i,
+    big: BigInt(i) * 1_000_000_000_000n,
+    px: i * 1.5,
+    w128: BigInt(i) * (1n << 70n),
+    dec: `${i}.25`,
+    flag: i % 3 === 0,
+    opt_i: i % 4 === 1 ? null : i * 10,
+    opt_f: i % 5 === 2 ? null : i + 0.5,
+    txt: `row_${i}`,
+    lc: i % 2 === 0 ? "even" : "odd",
+    fs: `f${String(i).padStart(2, "0")}`,
+    uid: `00000000-0000-0000-0000-${String(i).padStart(12, "0")}`,
+    ip6: `2001:db8::${(i + 1).toString(16)}`,
+    arr: [i, i + 1],
+    mp: new Map([["k", i]]),
+    tup: [i, `t${i}`] as const,
+  }));
+
+  const tbl = fromRows(rawRows, { columns: schema });
+  assert.equal(tbl.numRows, 16);
+  assert.equal(tbl.meta.complete, true);
+
+  // 1. Byte-aligned slice(8, 16) shares exact ArrayBuffer across every buffer-backed storage kind (including bool & validity!).
+  const aligned = tbl.slice(8, 16);
+  assert.equal(aligned.numRows, 8);
+  assert.equal(aligned.meta.complete, false);
+  assert.deepEqual(aligned.meta.incomplete, { reason: "limit" });
+  assert.equal((aligned.col("id").storage as { values: Int32Array }).values.buffer, (tbl.col("id").storage as { values: Int32Array }).values.buffer);
+  assert.equal((aligned.col("big").storage as { values: BigInt64Array }).values.buffer, (tbl.col("big").storage as { values: BigInt64Array }).values.buffer);
+  assert.equal((aligned.col("px").storage as { values: Float64Array }).values.buffer, (tbl.col("px").storage as { values: Float64Array }).values.buffer);
+  assert.equal((aligned.col("w128").storage as { limbs: BigUint64Array }).limbs.buffer, (tbl.col("w128").storage as { limbs: BigUint64Array }).limbs.buffer);
+  assert.equal((aligned.col("txt").storage as { offsets: Int32Array; bytes: Uint8Array }).offsets.buffer, (tbl.col("txt").storage as { offsets: Int32Array; bytes: Uint8Array }).offsets.buffer);
+  assert.equal((aligned.col("txt").storage as { offsets: Int32Array; bytes: Uint8Array }).bytes.buffer, (tbl.col("txt").storage as { offsets: Int32Array; bytes: Uint8Array }).bytes.buffer);
+  assert.equal((aligned.col("flag").storage as { bits: Uint8Array }).bits.buffer, (tbl.col("flag").storage as { bits: Uint8Array }).bits.buffer);
+  assert.equal(aligned.col("opt_i").validity?.buffer, tbl.col("opt_i").validity?.buffer);
+  assert.deepEqual(aligned.toObjects(), tbl.toObjects().slice(8, 16));
+
+  // Dictionary-encoded column storage slices `codes` zero-copy and round-trips through ArrowStream.
+  const dictOffsets = new Int32Array([0, 4, 7]);
+  const dictBytes = new TextEncoder().encode("evenodd");
+  const dictCodes = new Int32Array([0, 1, 0, 1, 0, 1]);
+  const dictTbl = new TableImpl(
+    6,
+    [{
+      info: { name: "lc", typeText: "LowCardinality(String)", dtype: { kind: "lowCardinality", inner: { kind: "string" } } },
+      length: 6,
+      nullCount: 0,
+      storage: { kind: "dictionary", codes: dictCodes, dictionary: { kind: "utf8", offsets: dictOffsets, bytes: dictBytes } },
+      readValue: (r: number) => (dictCodes[r] === 0 ? "even" : "odd"),
+    }],
+    tbl.meta,
+  );
+  const dictSlice = dictTbl.slice(2, 5);
+  assert.equal(dictSlice.col("lc").storage.kind, "dictionary");
+  assert.equal((dictSlice.col("lc").storage as { codes: Int32Array }).codes.buffer, dictCodes.buffer);
+  assert.deepEqual(dictSlice.col("lc").toArray(), ["even", "odd", "even"]);
+  assert.deepEqual(fromArrow(dictSlice.toArrow()).col("lc").toArray(), ["even", "odd", "even"]);
+
+  // 2. Non-byte-aligned bitpacked slice(3, 12): typed arrays remain zero-copy while bitpacked bool & validity match exact bit positions & toFloat64Array().
+  const unaligned = tbl.slice(3, 12);
+  assert.equal(unaligned.numRows, 9);
+  assert.equal((unaligned.col("id").storage as { values: Int32Array }).values.buffer, (tbl.col("id").storage as { values: Int32Array }).values.buffer);
+  assert.equal((unaligned.col("txt").storage as { bytes: Uint8Array }).bytes.buffer, (tbl.col("txt").storage as { bytes: Uint8Array }).bytes.buffer);
+  assert.deepEqual(unaligned.col("flag").toArray(), tbl.col("flag").toArray().slice(3, 12));
+  assert.deepEqual(unaligned.col("opt_i").toArray(), tbl.col("opt_i").toArray().slice(3, 12));
+  assert.deepEqual(unaligned.col("opt_f").toArray(), tbl.col("opt_f").toArray().slice(3, 12));
+  assert.equal(unaligned.col("opt_i").nullCount, tbl.col("opt_i").toArray().slice(3, 12).filter((v) => v === null).length);
+  assert.deepEqual([...unaligned.col("opt_f").toFloat64Array()], [...tbl.col("opt_f").toFloat64Array().subarray(3, 12)]);
+  assert.deepEqual(unaligned.toObjects(), tbl.toObjects().slice(3, 12));
+
+  // 3. ArrowStream round-trip on non-zero-start slice preserves all 16 column types (utf8 offset rebase, FixedString, UUID, IPv6, LowCardinality, Bool, Nullable, Array, Map, Tuple).
+  const rt = fromArrow(unaligned.toArrow());
+  assert.equal(rt.numRows, 9);
+  assert.deepEqual(rt.toSerializableRows(), unaligned.toSerializableRows());
+
+  // 4. LocalFrame, CSV, JSON, NDJSON, toArrays, and chained slices match identically.
+  assert.deepEqual(
+    unaligned.toLocal().select("id", "txt", "flag", "opt_i").collect().toObjects(),
+    tbl.toLocal().select("id", "txt", "flag", "opt_i").collect().toObjects().slice(3, 12),
+  );
+  assert.equal(unaligned.toLocal().filter((r) => r.id.ge(10)).collect().numRows, 2);
+  assert.equal(JSON.parse(unaligned.toJson()).length, 9);
+  assert.equal(unaligned.toNdjson().split("\n").length, 9);
+  assert.equal(unaligned.toCsv().split("\n").length, 10);
+  assert.equal(unaligned.toArrays().length, 9);
+
+  // Chained slice().slice().head()
+  const chained = tbl.slice(2, 14).slice(3, -2).head(3);
+  assert.deepEqual(chained.col("id").toArray(), [5, 6, 7]);
+  assert.deepEqual(chained.col("txt").toArray(), ["row_5", "row_6", "row_7"]);
+  assert.deepEqual(chained.col("flag").toArray(), tbl.col("flag").toArray().slice(5, 8));
+  assert.deepEqual(chained.col("opt_i").toArray(), tbl.col("opt_i").toArray().slice(5, 8));
+
+  // 5. Negative indices, clamping, empty slices, head() defaults & L6 metadata.
+  assert.deepEqual(tbl.slice(-3).col("id").toArray(), [13, 14, 15]);
+  assert.deepEqual(tbl.slice(-5, -2).col("id").toArray(), [11, 12, 13]);
+  assert.deepEqual(tbl.slice(5, 2).col("id").toArray(), []);
+  assert.equal(tbl.slice(5, 2).isEmpty, true);
+  assert.equal(tbl.slice(5, 2).meta.complete, false);
+  assert.deepEqual(tbl.slice(100, 200).col("id").toArray(), []);
+  assert.deepEqual(tbl.head().col("id").toArray(), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.equal(tbl.head(0).numRows, 0);
+  assert.equal(tbl.head(0).meta.complete, false);
+
+  // Full-span slice & oversized head() preserve meta.complete === true.
+  assert.equal(tbl.slice().meta.complete, true);
+  assert.equal(tbl.slice(0, 16).meta.complete, true);
+  assert.equal(tbl.slice(-99, 99).meta.complete, true);
+  assert.equal(tbl.head(99).meta.complete, true);
+
+  // Slicing an already-incomplete table preserves its original incomplete reason.
+  const preIncomplete = new TableImpl(
+    tbl.numRows,
+    tbl.columns.map((c) => ({
+      info: c,
+      length: tbl.numRows,
+      nullCount: tbl.col(c.name as never).nullCount,
+      storage: tbl.col(c.name as never).storage,
+      ...(tbl.col(c.name as never).validity ? { validity: tbl.col(c.name as never).validity } : {}),
+      readValue: (r: number) => tbl.col(c.name as never).get(r),
+    })),
+    { ...tbl.meta, complete: false, incomplete: { reason: "unverified" } },
+  );
+  assert.deepEqual(preIncomplete.head(2).meta.incomplete, { reason: "unverified" });
+
+  // 6. Independent detach() lifecycle: detaching parent keeps child readable (and clones detached buffers when shared); detaching child keeps parent readable.
+  const srcA = fromRows([{ id: 1 }, { id: 2 }, { id: 3 }], { columns: { id: t.Int32 } });
+  const viewA = srcA.slice(1, 3);
+  const viewB = srcA.head(2);
+  const parentBuf = (srcA.col("id").storage as { values: Int32Array }).values.buffer as ArrayBuffer;
+  const detachedFromParent = srcA.detach();
+  assert.equal(detachedFromParent.includes(parentBuf), false, "detaching shared parent must return cloned buffers so sibling views stay intact");
+  assert.throws(() => srcA.numRows, (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+  assert.deepEqual(viewA.col("id").toArray(), [2, 3]);
+  assert.deepEqual(viewB.col("id").toArray(), [1, 2]);
+  viewA.detach();
+  assert.throws(() => viewA.col("id"), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+  assert.deepEqual(viewB.col("id").toArray(), [1, 2]);
+  const lastDetached = viewB.detach();
+  assert.equal(lastDetached.includes(parentBuf), true, "detaching final live view transfers original underlying buffer");
+  assert.throws(() => viewB.slice(0, 1), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+
+  // 7. Validation errors (E-TYPE) on bad bounds, negative head(), and excess arguments.
+  for (const bad of [1.5, Number.NaN, Number.POSITIVE_INFINITY, "1", null, {}]) {
+    assert.throws(() => tbl.slice(bad as never), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+    assert.throws(() => tbl.slice(0, bad as never), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+    assert.throws(() => tbl.head(bad as never), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  }
+  assert.throws(() => tbl.head(-1), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (tbl.slice as any)(0, 1, 2), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (tbl.head as any)(1, 2), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+});
+
+

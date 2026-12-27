@@ -1729,5 +1729,65 @@ test("L5, L8/wire [fixture]: M-03 conn.inline() formats unnamed, named, nested, 
   await conn.disconnect();
 });
 
+test("§4.5, §13, L10 [fixture]: (decision 0225, #673) Frame.scalar({ strict: true }) suggests actionable fixes and values()/describe() suppress internal A-NONUNIQUE-ORDER noise while preserving user limit() advisories", async () => {
+  const { transport } = createChdbTransport("row_binary");
+  const conn = buildConnection(emptySnapshot(), defaultCapabilities({ codec: "row_binary" }), transport);
+  const f = conn.attach(itemsRef);
+
+  // 1. Frame.scalar({ strict: true }) suggestions for >1 rows and 0 rows.
+  await assert.rejects(
+    () => f.select("val").scalar({ strict: true }),
+    (e: unknown) =>
+      e instanceof ChdfError &&
+      e.code === "E-LAW" &&
+      /\.limit\(1\)/.test(e.suggestion) &&
+      /agg\(\.\.\.\)/.test(e.suggestion) &&
+      /strict: true/.test(e.suggestion),
+  );
+  await assert.rejects(
+    () => f.filter((r) => r.id.gt(999)).select("val").scalar({ strict: true }),
+    (e: unknown) =>
+      e instanceof ChdfError &&
+      e.code === "E-LAW" &&
+      /strict: true/.test(e.suggestion),
+  );
+
+  // 2. values() (default bounded, counts: false, order: "value", scan: "full", window) and describe() emit zero A-NONUNIQUE-ORDER noise.
+  const vDefault = await f.values("grp");
+  assert.deepEqual(vDefault.meta.advice.filter((a) => a.code === "A-NONUNIQUE-ORDER"), []);
+  const vNoCounts = await f.values("grp", { counts: false });
+  assert.deepEqual(vNoCounts.meta.advice.filter((a) => a.code === "A-NONUNIQUE-ORDER"), []);
+  const vByVal = await f.values("grp", { order: "value" });
+  assert.deepEqual(vByVal.meta.advice.filter((a) => a.code === "A-NONUNIQUE-ORDER"), []);
+  const vFull = await f.values("grp", { scan: "full" });
+  assert.deepEqual(vFull.meta.advice.filter((a) => a.code === "A-NONUNIQUE-ORDER"), []);
+  const prof = await f.describe();
+  assert.deepEqual(prof.meta.advice.filter((a) => a.code === "A-NONUNIQUE-ORDER"), []);
+
+  // Windowed discovery on an eventTime-roled inline table also emits zero A-NONUNIQUE-ORDER.
+  const timed = conn
+    .inline(
+      [
+        { k: "a", ts: "2026-12-26T00:00:00Z" },
+        { k: "b", ts: "2026-12-27T00:00:00Z" },
+      ],
+      { k: t.String, ts: t.DateTime64(3, "UTC") },
+    )
+    .withRoles({ eventTime: "ts" });
+  const vWin = await timed.values("k", { window: "7d" });
+  assert.deepEqual(vWin.meta.advice.filter((a) => a.code === "A-NONUNIQUE-ORDER"), []);
+  const dWin = await timed.describe({ window: "7d" });
+  assert.deepEqual(dWin.meta.advice.filter((a) => a.code === "A-NONUNIQUE-ORDER"), []);
+
+  // 3. Explicit user .limit() on an unordered frame STILL surfaces A-NONUNIQUE-ORDER in values() and describe().
+  const vUserLim = await f.limit(3).values("grp");
+  assert.equal(vUserLim.meta.advice.some((a) => a.code === "A-NONUNIQUE-ORDER"), true);
+  const dUserLim = await f.limit(3).describe();
+  assert.equal(dUserLim.meta.advice.some((a) => a.code === "A-NONUNIQUE-ORDER"), true);
+
+  await conn.disconnect();
+});
+
+
 
 

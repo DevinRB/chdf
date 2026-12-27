@@ -462,7 +462,26 @@ export const IS_DETACHED = Symbol("isDetached");
 export const BYTE_SIZE = Symbol("byteSize");
 export const ON_DETACH = Symbol("onDetach");
 
-function sliceStorage(storage: ColumnStorage, limit: number): ColumnStorage {
+function sliceBitpacked(src: Uint8Array, fromBit: number, count: number): Uint8Array {
+  if (count === 0) return new Uint8Array(0);
+  const byteLen = (count + 7) >> 3;
+  const byteOff = fromBit >> 3;
+  const bitOff = fromBit & 7;
+  if (bitOff === 0) return src.subarray(byteOff, byteOff + byteLen);
+  const out = new Uint8Array(byteLen);
+  const shiftUp = 8 - bitOff;
+  for (let i = 0; i < byteLen; i++) {
+    const lo = src[byteOff + i] ?? 0;
+    const hi = src[byteOff + i + 1] ?? 0;
+    out[i] = ((lo >> bitOff) | (hi << shiftUp)) & 0xff;
+  }
+  const rem = count & 7;
+  if (rem !== 0) out[byteLen - 1]! &= (1 << rem) - 1;
+  return out;
+}
+
+function sliceStorageRange(storage: ColumnStorage, from: number, to: number): ColumnStorage {
+  const count = Math.max(0, to - from);
   switch (storage.kind) {
     case "int8":
     case "int16":
@@ -474,20 +493,24 @@ function sliceStorage(storage: ColumnStorage, limit: number): ColumnStorage {
     case "uint64":
     case "float32":
     case "float64":
-      return { kind: storage.kind, values: storage.values.subarray(0, limit) } as ColumnStorage;
+      return { kind: storage.kind, values: storage.values.subarray(from, to) } as ColumnStorage;
     case "bool":
-      return { kind: "bool", bits: storage.bits.subarray(0, (limit + 7) >> 3) };
+      return { kind: "bool", bits: sliceBitpacked(storage.bits, from, count) };
     case "wide":
       return {
         kind: "wide",
-        limbs: storage.limbs.subarray(0, limit * storage.limbsPerValue),
+        limbs: storage.limbs.subarray(from * storage.limbsPerValue, to * storage.limbsPerValue),
         limbsPerValue: storage.limbsPerValue,
         signed: storage.signed,
       };
     case "utf8":
-      return { kind: "utf8", offsets: storage.offsets.subarray(0, limit + 1), bytes: storage.bytes };
+      return {
+        kind: "utf8",
+        offsets: storage.offsets.length > from ? storage.offsets.subarray(from, to + 1) : storage.offsets,
+        bytes: storage.bytes,
+      };
     case "dictionary":
-      return { kind: "dictionary", codes: storage.codes.subarray(0, limit), dictionary: storage.dictionary };
+      return { kind: "dictionary", codes: storage.codes.subarray(from, to), dictionary: storage.dictionary };
     case "nested":
       return storage;
   }
@@ -563,28 +586,38 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
     return new TableImpl<S>(this.#numRows, this.#inits, { ...this.#meta, ...patch }, nextState, this.#shared);
   }
 
-  /** @internal Zero-copy prefix view over the first `limit` rows, sharing buffers and detach state (§9.5, L6). */
-  [SLICE](limit: number, metaPatch?: Partial<ResultMeta>): TableImpl<S> {
+  #sliceRange(from: number, to: number, metaPatch: Partial<ResultMeta> | undefined, shareDetachState: boolean): TableImpl<S> {
     checkDetached(this.#state);
-    const n = Math.max(0, Math.min(limit, this.#numRows));
+    const n = Math.max(0, to - from);
     const sliced: ColumnInit[] = this.#inits.map((init) => {
       let nullCount = 0;
       let validity: Uint8Array | undefined;
       if (init.validity) {
-        for (let i = 0; i < n; i++) if (!isValidBit(init.validity, i)) nullCount++;
-        if (nullCount > 0) validity = init.validity.subarray(0, (n + 7) >> 3);
+        for (let i = from; i < to; i++) if (!isValidBit(init.validity, i)) nullCount++;
+        if (nullCount > 0) validity = sliceBitpacked(init.validity, from, n);
       }
       return {
         info: init.info,
         length: n,
         nullCount,
-        storage: sliceStorage(init.storage, n),
+        storage: sliceStorageRange(init.storage, from, to),
         ...(validity ? { validity } : {}),
-        readValue: init.readValue,
+        readValue: from === 0 ? init.readValue : (row: number) => init.readValue(row + from),
         ...(init.extraBuffers ? { extraBuffers: init.extraBuffers } : {}),
       };
     });
-    return new TableImpl<S>(n, sliced, metaPatch ? { ...this.#meta, ...metaPatch } : this.#meta, this.#state, this.#shared);
+    const nextMeta = metaPatch ? { ...this.#meta, ...metaPatch } : this.#meta;
+    if (shareDetachState) {
+      return new TableImpl<S>(n, sliced, nextMeta, this.#state, this.#shared);
+    }
+    this.#shared.refs++;
+    return new TableImpl<S>(n, sliced, nextMeta, { detached: false }, this.#shared);
+  }
+
+  /** @internal Zero-copy prefix view over the first `limit` rows, sharing buffers and detach state (§9.5, L6). */
+  [SLICE](limit: number, metaPatch?: Partial<ResultMeta>): TableImpl<S> {
+    const n = Math.max(0, Math.min(limit, this.#numRows));
+    return this.#sliceRange(0, n, metaPatch, true);
   }
 
   get numRows(): number { checkDetached(this.#state); return this.#numRows; }
@@ -684,6 +717,42 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
       if (fn(row, r)) out.push(row);
     }
     return out;
+  }
+
+  slice(start?: number, end?: number): TableImpl<S> {
+    checkDetached(this.#state);
+    if (start !== undefined && (typeof start !== "number" || !Number.isSafeInteger(start))) {
+      fail("E-TYPE", `slice() start must be an integer, got ${String(start)}.`);
+    }
+    if (end !== undefined && (typeof end !== "number" || !Number.isSafeInteger(end))) {
+      fail("E-TYPE", `slice() end must be an integer, got ${String(end)}.`);
+    }
+    const len = this.#numRows;
+    const rawStart = start === undefined ? 0 : start;
+    const from = rawStart < 0 ? Math.max(len + rawStart, 0) : Math.min(rawStart, len);
+    const rawEnd = end === undefined ? len : end;
+    const to = rawEnd < 0 ? Math.max(len + rawEnd, 0) : Math.min(rawEnd, len);
+    const clampedTo = Math.max(from, to);
+    const count = clampedTo - from;
+    const metaPatch: Partial<ResultMeta> | undefined =
+      count < len
+        ? {
+            complete: false,
+            incomplete:
+              this.#meta.complete === false && this.#meta.incomplete
+                ? this.#meta.incomplete
+                : Object.freeze({ reason: "limit" as const }),
+          }
+        : undefined;
+    return this.#sliceRange(from, clampedTo, metaPatch, false);
+  }
+
+  head(n?: number): TableImpl<S> {
+    checkDetached(this.#state);
+    if (n !== undefined && (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0)) {
+      fail("E-TYPE", `head() count must be a non-negative integer, got ${String(n)}.`);
+    }
+    return this.slice(0, n ?? 10);
   }
 
   toLocal<R extends Schema = S>(this: TableImpl<R>, options?: LocalFrameOptions): LocalFrame<R> {
@@ -806,6 +875,8 @@ strict(TableImpl.prototype, {
   maybeOne: 0,
   map: 1,
   filter: 1,
+  slice: 2,
+  head: 1,
   toLocal: "1 now",
   toObjects: 0,
   toArrays: 0,
