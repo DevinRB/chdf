@@ -603,6 +603,8 @@ interface Stage {
   sealed?: true;
   /** Unknown offline schema (dynamic tableRef, view, or rawQuery): emits `*` until a select narrows columns. */
   dynamic?: true;
+  /** Input column names excluded from `*` on a dynamic stage (melted by `unpivot`, or internal aliases from a closed inner stage). */
+  except?: ReadonlySet<string>;
   /** ClickHouse `FINAL` table scan modifier (emitted after `AS alias`, decision 0136). */
   final?: true;
   /** ClickHouse `SAMPLE <k> [OFFSET <m>]` table scan modifier (emitted after `FINAL`, decision 0193). */
@@ -1007,6 +1009,10 @@ class Printer {
   #close(stage: Stage, at: At): Stage {
     const next = this.#open(["(", this.#print(stage, true), ")"], stage.cols, at, (_, i) => inner(stage, i));
     next.verbs = 1;
+    if (stage.dynamic) {
+      next.dynamic = true;
+      if (next.cols.length) next.except = new Set(next.cols.map((c) => c.input!));
+    }
     if (stage.order || (stage.ordered && !stage.group && !stage.distinct)) next.ordered = true;
     return next;
   }
@@ -1048,10 +1054,14 @@ class Printer {
       apply(stage);
       return stage;
     }
-    const saved = { cols: stage.cols, where: stage.where.length, group: stage.group, distinct: stage.distinct, params: this.params.length, literals: this.#literals };
+    const saved = { cols: stage.cols, where: stage.where.length, group: stage.group, distinct: stage.distinct, dynamic: stage.dynamic, except: stage.except, params: this.params.length, literals: this.#literals };
     apply(stage);
     if (this.#hidden(stage) === undefined) return stage;
     Object.assign(stage, { cols: saved.cols, group: saved.group, distinct: saved.distinct, verbs: mark.verbs, last: mark.last });
+    if (saved.dynamic) stage.dynamic = true;
+    else delete stage.dynamic;
+    if (saved.except) stage.except = saved.except;
+    else delete stage.except;
     stage.where.length = saved.where;
     for (let i = saved.params; i < this.params.length; i++) {
       const p = this.params[i]!;
@@ -1168,7 +1178,7 @@ class Printer {
           : this.#join(stage, at, !stage.distinct && !stage.limitBy && this.#aggregates(stage, carried), uses(kept.map(([, expr]) => expr), 1), node.mode === "select" ? () => false : (c) => !replaced.has(c.name) && (!live || live.has(c.name)), inside, true);
         return this.#naming(joined, s0, mark, at, (s) => {
           const made = kept.map(([name, expr, i]) => this.#column(name, expr, below(at, "exprs", i, 1), at, s));
-          if (node.mode === "select") { s.cols = made; delete s.dynamic; }
+          if (node.mode === "select") { s.cols = made; delete s.dynamic; delete s.except; }
           else {
             const byName = new Map([...s.cols.map((c) => [c.name, c] as const), ...made.map((c) => [c.name, c] as const)]);
             const order = this.bound.seen.frames.get(node);
@@ -1270,6 +1280,7 @@ class Printer {
               s.group = { at, keys: [] };
               s.cols = slots.map((one) => ({ ...this.#column(one.name, one.expr, one.at, at, s), measure: true as const }));
               delete s.dynamic;
+              delete s.except;
             });
             const outer = this.#close(innerAgg, at);
             const colMap = new Map<Node, Column>();
@@ -1324,6 +1335,7 @@ class Printer {
           s.group = { at, keys: groupKeys, ...(node.modifier !== undefined ? { modifier: node.modifier } : {}) };
           s.cols = [...outKeys, ...measures];
           delete s.dynamic;
+          delete s.except;
         });
       }
       case "distinct":
@@ -1432,6 +1444,7 @@ class Printer {
         const nameCol: Column = { name: node.nameAs, rt: t.String.rt, sql: nameAlias, size: 1, named: at };
         const valCol: Column = { name: node.valueAs, rt: valRt, sql: valAlias, size: 1, named: at };
         s.cols = [...preserved, nameCol, valCol];
+        if (s.dynamic) s.except = new Set([...(s.except ?? []), ...node.columns]);
         return s;
       }
       case "limit": {
@@ -2748,10 +2761,16 @@ class Printer {
     if (s.group && s.group.keys.length === 0 && s.having.length) fail("E-INTERNAL", "A HAVING after a grouping with no key (decision 0039, point 10).");
     const parts: Frag[] = ["SELECT "];
     if (s.distinct) parts.push(span(s.distinct, "DISTINCT "));
+    const dynamicExcept = s.dynamic
+      ? [...new Set([...(s.except ?? []), ...s.cols.filter((c) => !c.name.startsWith(RESERVED)).map((c) => c.name)])]
+      : [];
+    const star: Frag = dynamicExcept.length
+      ? ["* EXCEPT (", ...joined(dynamicExcept.map(quote), ", "), ")"]
+      : "*";
     if (s.cols.length === 0) {
-      parts.push("*");
+      parts.push(star);
     } else {
-      if (s.dynamic) parts.push("*, ");
+      if (s.dynamic) parts.push(star, ", ");
       s.cols.forEach((c, i) => {
         const val = this.#value(c, s);
         const out: Frag = !within && c.rt.kind === "bool" && c.uint8Bool ? ["toBool(", val, ")"] : val;
@@ -3478,7 +3497,7 @@ class Printer {
           if (scope.minPeriods === 0) {
             const out: Frag = on?.rt.nullable
               ? ["if(isNull(", on.sql, "), NULL, ", body.sql, ")"]
-              : body.rt.nullable ? body.sql : ["toNullable(", body.sql, ")"];
+              : body.rt.nullable && body.rt.kind !== "any" ? body.sql : ["toNullable(", body.sql, ")"];
             return { sql: new Windowed(out, clause), rt: nullable(body.rt), ...u8b };
           }
           const sample = this.#sample(made, below(at, "body"), stage);
@@ -3508,7 +3527,7 @@ class Printer {
           ),
           " ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
         ];
-        const argNull: Frag = arg.rt.nullable ? arg.sql : ["toNullable(", arg.sql, ")"];
+        const argNull: Frag = arg.rt.nullable && arg.rt.kind !== "any" ? arg.sql : ["toNullable(", arg.sql, ")"];
         const fn = node.n >= 0 ? "lagInFrame" : "leadInFrame";
         const offset = Math.abs(node.n);
         return { sql: [fn, "(", argNull, `, ${offset}, NULL) OVER (`, ...partition, ...ordered, ")"], rt: nullable(arg.rt), ...(arg.uint8Bool ? { uint8Bool: true as const } : {}) };
@@ -3729,7 +3748,7 @@ class Printer {
         if (input.rt.kind !== "any" && !SCALAR.test(input.rt.kind)) {
           return notYet(`Compiling nthValue() on non-scalar ${input.rt.text || input.rt.kind}`);
         }
-        const val = input.rt.nullable ? input.sql : ["toNullable(", input.sql, ")"];
+        const val = input.rt.nullable && input.rt.kind !== "any" ? input.sql : ["toNullable(", input.sql, ")"];
         return {
           sql: [CALL, "nth_value(", val, ", ", this.#litParam("UInt64", String(node.options.n)), ")", new Over(order, "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING")],
           rt: nullable(input.rt, true),
@@ -4118,6 +4137,7 @@ class Printer {
     aggStage.group = { at, keys: groupKeys };
     aggStage.cols = [{ name: `${RESERVED}lb`, rt: UNKNOWN, sql: pickSql, size: 1, named: at, measure: true }];
     delete aggStage.dynamic;
+    delete aggStage.except;
 
     const alias = `${RESERVED}${this.#stages++}`;
     const pickCol = inner(aggStage, 0);
@@ -4447,6 +4467,7 @@ class Printer {
       s.group = { at, keys: [this.#value(headCol, s), ...groupedCols.map((key) => this.#value(key, s))] };
       s.cols = noFill ? [headCol, ...groupedCols, ...measureCols] : [headCol, ...groupedCols, ...measureCols, { name: `${RESERVED}p`, rt: t.UInt8.rt, sql: "toUInt8(1)", size: 1, named: at }];
       delete s.dynamic;
+      delete s.except;
     });
     if (noFill) return aggStage;
 
