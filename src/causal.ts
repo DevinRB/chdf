@@ -957,7 +957,7 @@ export function checkCausalPlan(
           });
         }
         const outCols: Col[] = [...leftOutCols, ...added, ...extra];
-        const proof = prove(node, [left.proof, right.proof], [left.facts, right.facts], outCols, facts.verb);
+        const proof = prove(node, [left.proof, right.proof], [left.facts, right.facts], outCols, facts.verb, undefined, taken);
 
         // A left join whose right side matches at most once (asofJoin or unique/validated join) preserves left rows
         // untouched: look-ahead from the right side only taints the added right-side columns (decision 0099).

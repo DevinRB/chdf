@@ -2471,6 +2471,13 @@ function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInte
         suggestion: "Declare measure roles with withRoles({ measures }) or catalog annotations.",
       });
     }
+    const consumedMeasureCols = new Set<string>();
+    for (const [, role] of targets) {
+      if (role.kind === "ratio") {
+        if (role.numerator in frame.c) consumedMeasureCols.add(role.numerator);
+        if (role.denominator in frame.c) consumedMeasureCols.add(role.denominator);
+      }
+    }
     omitted = frame.cols
       .filter(
         (c) =>
@@ -2479,7 +2486,8 @@ function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInte
           !byOutputNames.has(c.name) &&
           c.name !== timeCol &&
           !roleMap.has(c.name) &&
-          !nonMeasureRoleCols.has(c.name),
+          !nonMeasureRoleCols.has(c.name) &&
+          !consumedMeasureCols.has(c.name),
       )
       .map((c) => c.name);
   }

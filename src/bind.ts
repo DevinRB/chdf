@@ -2022,6 +2022,7 @@ class Binder {
             const schemes = new Set<string>();
             let hasUnbranded = false;
             for (const branch of branches) {
+              if (node.byName && !branch.cols.some((c) => c.name === col.name)) continue;
               const bRoles = factsOf(branch).roles;
               if (bRoles.concordance) continue;
               const id = bRoles.identifiers?.find(([c]) => c === col.name)?.[1];
@@ -2275,10 +2276,21 @@ function withTotalsSkipParent(node: PlanNode, nodeId: ReadonlyMap<PlanNode, numb
     gCur = gCur.source;
   }
   if (gCur.kind !== "aggregate" || gCur.keys.length !== 0 || gCur.bucket !== null) return undefined;
-  const dSrcId = nodeId.get(dCur.source);
-  if (dSrcId === undefined) return undefined;
-  if (nodeId.get(gCur.source) === dSrcId) return gCur;
-  if (dCur.dropNullKeys && gCur.source.kind === "filter" && nodeId.get(gCur.source.source) === dSrcId) return gCur.source;
+  const dSrcIds = new Set<number>();
+  const dDirectId = nodeId.get(dCur.source);
+  if (dDirectId !== undefined) dSrcIds.add(dDirectId);
+  // summarize({ every, by: ["rel.col" | computed], totals: true }) assigns computed group keys onto `preAgg` before resample().agg() on the detail branch only.
+  if (dCur.source.kind === "project" && dCur.source.mode === "assign" && !dCur.source.exprs.some(([, e]) => exprHasWindowOrShift(e))) {
+    const preAssignId = nodeId.get(dCur.source.source);
+    if (preAssignId !== undefined) dSrcIds.add(preAssignId);
+  }
+  if (dSrcIds.size === 0) return undefined;
+  const gSrcId = nodeId.get(gCur.source);
+  if (gSrcId !== undefined && dSrcIds.has(gSrcId)) return gCur;
+  if (dCur.dropNullKeys && gCur.source.kind === "filter") {
+    const gFilterSrcId = nodeId.get(gCur.source.source);
+    if (gFilterSrcId !== undefined && dSrcIds.has(gFilterSrcId)) return gCur.source;
+  }
   return undefined;
 }
 
@@ -2436,6 +2448,8 @@ function advisePlan(
       const childRows = maxRows.get(node.source);
       const lim = BigInt(node.n);
       rows = childRows !== undefined && childRows < lim ? childRows : lim;
+    } else if (node.kind === "aggregate" && node.keys.length === 0 && node.bucket === null) {
+      rows = 1n;
     } else if (node.kind === "union") {
       let sum = 0n;
       let any = false;
@@ -2893,8 +2907,10 @@ function wrapsKey(atom: Node, col: string, colRt?: RType, types?: WeakMap<Node, 
   }
   if (atom.kind === "in" || atom.kind === "inSubquery") return isWrappedKey(atom.arg, col, colRt, types);
   if (atom.kind === "unary" && atom.op === "NOT") return wrapsKey(atom.arg, col, colRt, types);
-  if (atom.kind === "builtin" && builtinKeyEffect(atom.name) === "wrapped" && atom.args.length >= 1) {
-    return exprMentionsCol(atom.args[0]!, col);
+  if (atom.kind === "builtin" && atom.args.length >= 1) {
+    const effect = builtinKeyEffect(atom.name);
+    if (effect === "wrapped") return exprMentionsCol(atom.args[0]!, col);
+    if (effect === "prefix") return isWrappedKey(atom.args[0]!, col, colRt, types);
   }
   if (atom.kind === "call" || atom.kind === "raw") return exprMentionsCol(atom, col);
   return false;
@@ -2948,6 +2964,21 @@ function activePredicates(
   return out;
 }
 
+function asofCutoffFilter(
+  node: Extract<PlanNode, { kind: "asofJoin" }>,
+  omitted: ReadonlySet<string>,
+  flagged: ReadonlySet<string>,
+): readonly Node[] {
+  if (!node.recordedAt || !("cutoff" in node.recordedAt)) return [];
+  const pred: Node = {
+    kind: "bin",
+    op: node.recordedAt.allowExact ? "LTE" : "LT",
+    lhs: { kind: "col", name: node.recordedAt.right },
+    rhs: node.recordedAt.cutoff,
+  };
+  return activePredicates([pred], omitted, flagged);
+}
+
 function rightUnfilteredScan(
   root: PlanNode,
   sources: ReadonlyMap<string, readonly Col[]>,
@@ -2989,8 +3020,13 @@ function rightUnfilteredScan(
       }
       continue;
     }
-    if (node.kind === "join" || node.kind === "asofJoin") {
+    if (node.kind === "join") {
       todo.push([node.right, limitCap], [node.left, limitCap]);
+      continue;
+    }
+    if (node.kind === "asofJoin") {
+      if (asofCutoffFilter(node, omitted, flagged).length === 0) todo.push([node.right, limitCap]);
+      todo.push([node.left, limitCap]);
       continue;
     }
     if (node.kind === "union") {
@@ -3471,7 +3507,8 @@ function adviseScansAndJoins(
       continue;
     }
     if (node.kind === "join" || node.kind === "asofJoin") {
-      const hit = rightUnfilteredScan(node.right, sources, omitted, flagged);
+      const rightInitFilters = node.kind === "asofJoin" ? asofCutoffFilter(node, omitted, flagged) : [];
+      const hit = rightInitFilters.length > 0 ? undefined : rightUnfilteredScan(node.right, sources, omitted, flagged);
       if (hit) {
         const dedup = `${hit.database}\0${hit.table}\0RIGHT`;
         if (!reported.has(dedup)) {
@@ -3544,7 +3581,7 @@ function adviseScansAndJoins(
         }
       }
       stack.push(
-        { node: node.right, filters: [], capped: false, needed: rNeeded, filterSort: rFS, nonGroup: rNG },
+        { node: node.right, filters: rightInitFilters, capped: false, needed: rNeeded, filterSort: rFS, nonGroup: rNG },
         { node: node.left, filters: [], capped: false, needed: lNeeded, filterSort: lFS, nonGroup: lNG },
       );
       continue;

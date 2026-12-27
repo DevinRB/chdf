@@ -4276,14 +4276,16 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
       case "union": {
         for (const inp of node.inputs) walkPlan(inp);
         const out = LOCAL_NODE_STATE.get(node);
-        const branchFacts = node.inputs.map((inp) => LOCAL_NODE_STATE.get(inp)?.facts);
+        const branchStates = node.inputs.map((inp) => LOCAL_NODE_STATE.get(inp));
         if (out) {
           for (const col of out.cols) {
             const schemes = new Set<string>();
             let hasUnbranded = false;
-            for (const bf of branchFacts) {
-              if (!bf || bf.roles.concordance) continue;
-              const id = bf.roles.identifiers?.find(([c]) => c === col.name)?.[1];
+            for (const bs of branchStates) {
+              if (!bs) continue;
+              if (node.byName && !bs.cols.some((c) => c.name === col.name)) continue;
+              if (bs.facts.roles.concordance) continue;
+              const id = bs.facts.roles.identifiers?.find(([c]) => c === col.name)?.[1];
               if (id && "scheme" in id) schemes.add(id.scheme);
               else hasUnbranded = true;
             }
@@ -6698,7 +6700,8 @@ class LocalFrameImpl {
       frozenNode.kind === "join" &&
       ((frozenNode.validate && frozenNode.expect !== "1:m") ||
         (baseProofs[1] !== undefined && inputFacts[1] !== undefined && meets(frozenNode, baseProofs[1], inputFacts[1]) !== undefined));
-    const nextFacts = opts?.facts ?? step(frozenNode, inputFacts, (name) => name in this.#ns, once, this.cols);
+    const taken = (name: string): boolean => name in this.#ns;
+    const nextFacts = opts?.facts ?? step(frozenNode, inputFacts, taken, once, this.cols);
     const causalCheck =
       frozenNode.kind === "expect" && frozenNode.laws.some((r) => r.law.kind === "causal")
         ? (law: Extract<Law, { kind: "causal" }>) => {
@@ -6711,7 +6714,7 @@ class LocalFrameImpl {
             }).certificate;
           }
         : undefined;
-    const nextProof = prove(frozenNode, allProofs, inputFacts, colSpecs, nextFacts.verb, causalCheck);
+    const nextProof = prove(frozenNode, allProofs, inputFacts, colSpecs, nextFacts.verb, causalCheck, taken);
     if (nextProof.refused) throw nextProof.refused;
     const oneRow = opts?.forceAtMostOneRow ?? atMostOneRow(nextProof, nextFacts);
     const nextNs = opts?.reuseNs ?? (nextCols === this.#cols ? this.#ns : makeNamespace(nextCols, undefined, this.#ns));
@@ -8303,7 +8306,8 @@ class LocalFrameImpl {
     const once =
       frozenJoin.kind === "join" &&
       ((frozenJoin.validate && frozenJoin.expect !== "1:m") || meets(frozenJoin, shadow.proof, shadow.facts) !== undefined);
-    const joinFacts = step(frozenJoin, [this.#facts, shadow.facts], (name) => name in this.#ns, once);
+    const taken = (name: string): boolean => name in this.#ns;
+    const joinFacts = step(frozenJoin, [this.#facts, shadow.facts], taken, once);
     const subFrames = collectSubqueryLocalFrames(frozenJoin);
     const joinProof = prove(
       frozenJoin,
@@ -8311,6 +8315,8 @@ class LocalFrameImpl {
       [this.#facts, shadow.facts],
       fullColSpecs,
       joinFacts.verb,
+      undefined,
+      taken,
     );
     if (joinProof.refused) throw joinProof.refused;
     LOCAL_NODE_STATE.set(frozenJoin, { localCols: Object.freeze(fullLocalCols), cols: fullColSpecs, facts: joinFacts, proof: joinProof });
@@ -8661,28 +8667,32 @@ class LocalFrameImpl {
       return fail("E-TYPE", 'asofJoin() requires time: "col" or [leftCol, rightCol] with comparable date or time columns (S20).');
     }
 
-    // Role-defaulted tieBreak when omitted (decision 0189, matching Frame.asofJoin).
+    // Role- and proof-defaulted tieBreak when omitted (decision 0189, L-07, matching Frame.asofJoin).
     let resolvedTieBreak: unknown = opts["tieBreak"];
     if (resolvedTieBreak === undefined) {
       const rr = rightFrame.#facts.roles;
-      if (rr.tieBreakSeq !== undefined) {
+      const rCoverCols = new Set([...seenRight, rTimeCol.info.name, ...rightFrame.#facts.pinned]);
+      const rightProvedUnique = rightFrame.#proof.unique.some((u) => u.verdict === "proved" && u.keys.every((k) => rCoverCols.has(k)));
+      if (rightProvedUnique) {
+        resolvedTieBreak = "unique";
+      } else if (rr.tieBreakSeq !== undefined) {
         resolvedTieBreak = rr.tieBreakSeq;
       } else if (
         rr.uniqueOrder === true &&
         !rightFrame.#facts.inferred.has("uniqueOrder") &&
         rr.eventTime === rTimeCol.info.name &&
-        (rr.entityKeys ?? []).every((k) => seenRight.has(k))
+        (rr.entityKeys ?? []).every((k) => seenRight.has(k) || rightFrame.#facts.pinned.has(k))
       ) {
         resolvedTieBreak = "unique";
       } else if (
         rr.uniqueKeys === true &&
         !rightFrame.#facts.inferred.has("uniqueKeys") &&
         (rr.entityKeys?.length ?? 0) > 0 &&
-        rr.entityKeys!.every((k) => seenRight.has(k))
+        rr.entityKeys!.every((k) => seenRight.has(k) || rightFrame.#facts.pinned.has(k))
       ) {
         resolvedTieBreak = "unique";
       } else {
-        fail("E-TYPE", "asofJoin() requires tieBreak (or a right frame with tieBreakSeq / matching uniqueOrder role).", {
+        fail("E-TYPE", "asofJoin() requires tieBreak (or a right frame with proved uniqueness, tieBreakSeq, or matching uniqueOrder role).", {
           suggestion: 'Pass tieBreak: "col" or "unique", or declare tieBreakSeq / uniqueOrder on the right frame.',
         });
       }

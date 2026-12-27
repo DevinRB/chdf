@@ -26,7 +26,7 @@ import { catalog, versionOf } from "./catalog.ts";
 import { parseDtype } from "./dtype.ts";
 import { fail, notYet } from "./errors.ts";
 import { approximateColumns } from "./evidence.ts";
-import { isFrame } from "./frame.ts";
+import { isFrame, sourceColsOf } from "./frame.ts";
 import { bakedLiteralSql, synthesizeMv } from "./mv.ts";
 import { signManifest, verifyManifest } from "./sealed.ts";
 import { sha256Hex } from "./sha256.ts";
@@ -309,7 +309,7 @@ function compileOne(
     name: c.name,
     type: c.rt.nullable ? `Nullable(${c.rt.text})` : c.rt.text,
   }));
-  const approximate = approximateColumns(resolved.node, resolved.cols);
+  const approximate = approximateColumns(resolved.node, resolved.cols, sourceColsOf(resolved));
 
   if (options.target === "mv") {
     const mv = synthesizeMv(resolved, {

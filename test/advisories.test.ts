@@ -17,11 +17,13 @@ import {
   subquery,
   t,
   tableRef,
+  toLocal,
   when,
   type AdvisoryCode,
   type Plan,
 } from "../src/index.ts";
 import { syncMockConnection } from "../src/connect.ts";
+import { fromRows } from "../src/io.ts";
 import { defaultCapabilities } from "../src/probe.ts";
 import { seal } from "../src/seal.ts";
 import { panamaAdjust } from "../src/packs/futures.ts";
@@ -1355,3 +1357,125 @@ test("S1, L15 [fixture]: A-NONUNIQUE-ORDER messages and suggestions are tailored
   assert.match(lbSorted[0]!.suggestion ?? "", /tie-breaking key to \.sortBy\(/);
 });
 
+test("S1, S20, L12 [fixture]: asofJoin recordedAt cutoff clears A-RIGHT-UNFILTERED/A-KEY-FILTER and static advisor fixes M-20 (#663, M-18, M-20)", () => {
+  // 1. M-18: asofJoin({ recordedAt: { right, cutoff } }) synthesizes a right-side WHERE filter.
+  const mkKeyed = (name: string, sortingKey: readonly string[], rows = "250000") => {
+    const raw = table("mkt", name, [
+      ["sym", "LowCardinality(String)"],
+      ["ts", "DateTime('UTC')"],
+      ["rec_at", "DateTime('UTC')"],
+      ["px", "Float64"],
+    ]);
+    return {
+      ...raw,
+      rows,
+      sortingKey: [...sortingKey],
+      primaryKey: [...sortingKey],
+      columns: raw.columns.map((c) => (sortingKey.includes(c.name) ? { ...c, keys: { ...c.keys, sorting: true, primary: true } } : c)),
+    };
+  };
+  const snap = snapshotOf([
+    mkKeyed("l_trades", ["sym", "ts"], "5000"),
+    mkKeyed("r_by_rec", ["rec_at", "sym"]),
+    mkKeyed("r_by_sym", ["sym", "rec_at"]),
+    mkKeyed("b_mid", ["sym", "ts"], "5000"),
+    mkKeyed("key_str", ["sym", "ts"]),
+    mkKeyed("key_ts_sym", ["ts", "sym"]),
+  ]);
+  const cat = catalog(snap) as unknown as { table(db: string, tbl: string): Row };
+  const lTrades = cat.table("mkt", "l_trades");
+  const rByRec = cat.table("mkt", "r_by_rec");
+  const rBySym = cat.table("mkt", "r_by_sym");
+  const bMid = cat.table("mkt", "b_mid");
+
+  // Cutoff on leading sorting key `rec_at` clears BOTH A-RIGHT-UNFILTERED and A-KEY-FILTER (both allowExact true/false and through rename).
+  for (const [label, q] of [
+    ["cutoff allowExact=true", lTrades.asofJoin(rByRec, { on: "sym", time: "ts", tieBreak: "unique", recordedAt: { right: "rec_at", cutoff: "2026-01-15T00:00:00Z" } })],
+    ["cutoff allowExact=false", lTrades.asofJoin(rByRec, { on: "sym", time: "ts", tieBreak: "unique", recordedAt: { right: "rec_at", cutoff: "2026-01-15T00:00:00Z", allowExact: false } })],
+    ["cutoff through rename", lTrades.asofJoin(rByRec.rename({ rec_at: "r_rec" }), { on: "sym", time: "ts", tieBreak: "unique", recordedAt: { right: "r_rec", cutoff: "2026-01-15T00:00:00Z" } })],
+  ] as const) {
+    const codes = codesOf(q as FrameLike);
+    assert.equal(codes.includes("A-RIGHT-UNFILTERED"), false, `${label}: must not emit A-RIGHT-UNFILTERED`);
+    assert.equal(codes.includes("A-KEY-FILTER"), false, `${label}: must not emit A-KEY-FILTER`);
+  }
+
+  // Cutoff on non-leading key `rec_at` (ORDER BY sym, rec_at): clears A-RIGHT-UNFILTERED, still flags A-KEY-FILTER on `sym`.
+  const nonLeadCodes = codesOf(
+    lTrades.asofJoin(rBySym, { on: "sym", time: "ts", tieBreak: "unique", recordedAt: { right: "rec_at", cutoff: "2026-01-15T00:00:00Z" } }) as FrameLike,
+  );
+  assert.equal(nonLeadCodes.includes("A-RIGHT-UNFILTERED"), false);
+  assert.equal(nonLeadCodes.includes("A-KEY-FILTER"), true);
+
+  // Column-to-column bitemporal recordedAt (no constant cutoff) still flags A-RIGHT-UNFILTERED and A-KEY-FILTER.
+  const bitempCodes = codesOf(
+    lTrades.asofJoin(rByRec, { on: "sym", time: "ts", tieBreak: "unique", recordedAt: { left: "rec_at", right: "rec_at" } }) as FrameLike,
+  );
+  assert.equal(bitempCodes.includes("A-RIGHT-UNFILTERED"), true);
+  assert.equal(bitempCodes.includes("A-KEY-FILTER"), true);
+
+  // Nested join whose right branch is an asofJoin with recordedAt cutoff does not falsely flag r_by_rec as unfiltered.
+  const nestedCodes = codesOf(
+    lTrades.join(
+      bMid.asofJoin(rByRec, { on: "sym", time: "ts", tieBreak: "unique", recordedAt: { right: "rec_at", cutoff: "2026-01-15T00:00:00Z" } }),
+      { on: "sym", suffix: "_m" },
+    ) as FrameLike,
+  );
+  assert.equal(nestedCodes.includes("A-RIGHT-UNFILTERED"), false);
+
+  // 2. M-20 (#3): A-SCHEME-MISMATCH must not fire on a column missing from another unionByName branch.
+  const uA = tableRef("m", "ua", { id: t.Int32, cusip: t.String }).withRoles({ identifiers: [["cusip", { scheme: "CUSIP" }]] });
+  const uB = tableRef("m", "ub", { id: t.Int32 });
+  const uC = tableRef("m", "uc", { id: t.Int32, cusip: t.String });
+  const uD = tableRef("m", "ud", { id: t.Int32, cusip: t.String }).withRoles({ identifiers: [["cusip", { scheme: "ISIN" }]] });
+  assert.deepEqual(codesOf(uA.unionByName(uB) as unknown as FrameLike).filter((c) => c === "A-SCHEME-MISMATCH"), []);
+  assert.deepEqual(codesOf(uA.unionByName(uC) as unknown as FrameLike).filter((c) => c === "A-SCHEME-MISMATCH"), ["A-SCHEME-MISMATCH"]);
+  assert.deepEqual(codesOf(uA.unionByName(uB, uD) as unknown as FrameLike).filter((c) => c === "A-SCHEME-MISMATCH"), ["A-SCHEME-MISMATCH"]);
+  // LocalFrame parity for M-20 (#3).
+  const luA = toLocal(fromRows([{ id: 1, cusip: "037833100" }], { columns: { id: t.Int32, cusip: t.String } })).withRoles({ identifiers: [["cusip", { scheme: "CUSIP" }]] });
+  const luB = toLocal(fromRows([{ id: 2 }], { columns: { id: t.Int32 } }));
+  const luC = toLocal(fromRows([{ id: 3, cusip: "raw" }], { columns: { id: t.Int32, cusip: t.String } }));
+  assert.deepEqual(luA.unionByName(luB).advise().filter((a) => a.code === "A-SCHEME-MISMATCH"), []);
+  assert.deepEqual(luA.unionByName(luC).advise().map((a) => a.code).filter((c) => c === "A-SCHEME-MISMATCH"), ["A-SCHEME-MISMATCH"]);
+
+  // 3. M-20 (#4): A-KEY-WRAPPED detects wrapped keys inside prefix builtins like str.lower().str.startsWith(...).
+  const keyStr = cat.table("mkt", "key_str");
+  const keyTsSym = cat.table("mkt", "key_ts_sym");
+  assert.deepEqual(codesOf(keyStr.filter((r: Row) => r.sym.str.lower().str.startsWith("aa")) as FrameLike).filter((c) => c === "A-KEY-WRAPPED"), ["A-KEY-WRAPPED"]);
+  assert.deepEqual(codesOf(keyStr.filter((r: Row) => r.sym.str.trim().str.startsWith("AA")) as FrameLike).filter((c) => c === "A-KEY-WRAPPED"), ["A-KEY-WRAPPED"]);
+  assert.deepEqual(
+    codesOf(keyTsSym.filter((r: Row) => [r.ts.ge("2026-01-01T00:00:00Z"), r.sym.str.lower().str.startsWith("aa")]) as FrameLike).filter((c) => c === "A-KEY-WRAPPED"),
+    ["A-KEY-WRAPPED"],
+  );
+  // Positive control: bare startsWith still prunes cleanly with no A-KEY-WRAPPED and no A-KEY-FILTER.
+  assert.deepEqual(
+    codesOf(keyStr.filter((r: Row) => r.sym.str.startsWith("AA")) as FrameLike).filter((c) => c === "A-KEY-WRAPPED" || c === "A-KEY-FILTER"),
+    [],
+  );
+
+  // 4. M-20 (#5): keyless agg() produces 1 row, so downstream exact nunique()/quantile() must not fire A-EXACT-LARGE.
+  const afterKeyless = rByRec.agg((r: Row) => ({ total: r.px.sum() })).agg((r: Row) => ({ u: r.total.nunique(), q: r.total.quantile(0.5) }));
+  assert.deepEqual(codesOf(afterKeyless as FrameLike).filter((c) => c === "A-EXACT-LARGE"), []);
+  const afterKeylessWin = rByRec.agg((r: Row) => ({ total: r.px.sum() })).select((r: Row) => ({ q: r.total.quantile(0.5).over() }));
+  assert.deepEqual(codesOf(afterKeylessWin as FrameLike).filter((c) => c === "A-EXACT-LARGE"), []);
+  // Negative control: direct exact agg or grouped agg followed by exact agg on >100k table still fires A-EXACT-LARGE.
+  assert.deepEqual(codesOf(rByRec.agg((r: Row) => ({ u: r.sym.nunique() })) as FrameLike).filter((c) => c === "A-EXACT-LARGE"), ["A-EXACT-LARGE"]);
+  assert.deepEqual(
+    codesOf(rByRec.groupBy("sym").agg((r: Row) => ({ s: r.px.sum() })).agg((r: Row) => ({ u: r.s.nunique() })) as FrameLike).filter((c) => c === "A-EXACT-LARGE"),
+    ["A-EXACT-LARGE"],
+  );
+
+  // 5. M-20 (#6): dedup() over an already-unique frame must not emit A-NONUNIQUE-ORDER.
+  const base = tableRef("m", "dedup_u", { id: t.UInt64, sym: t.String, ts: t.DateTime("UTC"), px: t.Float64 });
+  const nonUnique = (f: { advise(): readonly { readonly code: string }[] }) => f.advise().filter((a) => a.code === "A-NONUNIQUE-ORDER");
+  assert.deepEqual(nonUnique(base.groupBy("sym").agg((r) => ({ px: r.px.max() })).dedup("sym")), []);
+  assert.deepEqual(nonUnique(base.groupBy("sym").agg((r) => ({ px: r.px.max() })).dedup("sym", "px")), []);
+  assert.deepEqual(nonUnique(base.agg((r) => ({ px: r.px.max() })).dedup("px")), []);
+  assert.deepEqual(nonUnique(base.withRoles({ entityKeys: ["sym"], uniqueKeys: true }).dedup("sym")), []);
+  // Negative controls: non-unique dedup keys still advise A-NONUNIQUE-ORDER.
+  assert.equal(nonUnique(base.dedup("sym")).length, 1);
+  assert.equal(nonUnique(base.groupBy("sym", "ts").agg((r) => ({ px: r.px.max() })).dedup("sym")).length, 1);
+  // LocalFrame parity for M-20 (#6).
+  const localBase = toLocal(fromRows([{ sym: "AAPL", px: 10 }, { sym: "MSFT", px: 20 }], { columns: { sym: t.String, px: t.Float64 } }));
+  assert.deepEqual(nonUnique(localBase.groupBy("sym").agg((r) => ({ px: r.px.max() })).dedup("sym")), []);
+  assert.equal(nonUnique(localBase.dedup("sym")).length, 1);
+});

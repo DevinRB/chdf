@@ -29,6 +29,11 @@ import type { RType } from "./types.ts";
 /** Plan node that first originated a deferred `E-ORDER` or `E-LAW` refusal (used to resolve exact `NodePath` at compile/throw time). */
 export const refusedNode = new WeakMap<ChdfError, PlanNode>();
 
+const nodeCols = new WeakMap<PlanNode, readonly Col[]>();
+export function registerNodeCols(node: PlanNode, cols: readonly Col[]): void {
+  if (cols.length) nodeCols.set(node, cols);
+}
+
 type Strength = "proved" | "checked" | "assumed";
 /** A set of columns no two rows share, and how strongly that holds. */
 interface Unique {
@@ -308,18 +313,27 @@ export function picksUnique(node: Extract<PlanNode, { kind: "latestBy" }>, input
  * tie-break and raises `A-NONUNIQUE-ORDER`.
  */
 export function asofPicksUnique(node: Extract<PlanNode, { kind: "asofJoin" }>, right: Proof, facts: Facts): (Unique & { source?: RoleSource; what?: string }) | undefined {
-  if (node.tieBreak === "unique") return { keys: [...node.on, node.time[1]], verdict: "assumed" };
-  const columns = new Set([...node.on, node.time[1], ...node.tieBreak.flatMap((k) => columnOf(k.expr) ?? []), ...facts.pinned]);
+  const columns = new Set([
+    ...node.on,
+    node.time[1],
+    ...(node.tieBreak === "unique" ? [] : node.tieBreak.flatMap((k) => columnOf(k.expr) ?? [])),
+    ...facts.pinned,
+  ]);
   const sets = [...right.unique, ...declared(facts).map((one) => ({ ...one, verdict: "assumed" as const }))];
+  const found = cover<{ keys: readonly string[]; source?: RoleSource; what?: string }>(sets, columns);
+  if (found) return found;
+  return node.tieBreak === "unique" ? { keys: [...node.on, node.time[1]], verdict: "assumed" } : undefined;
+}
+
+function limitByCover(node: Extract<PlanNode, { kind: "limitBy" }>, input: Proof, facts: Facts): (Unique & { source?: RoleSource; what?: string }) | undefined {
+  const columns = new Set([...node.by, ...(input.orderCols ?? []), ...facts.pinned]);
+  const sets = [...input.unique, ...declared(facts).map((one) => ({ ...one, verdict: "assumed" as const }))];
   return cover<{ keys: readonly string[]; source?: RoleSource; what?: string }>(sets, columns);
 }
 
-/** Whether a `limitBy` has a total order within each `by` group (S1, §8.4, decision 0093). */
+/** Whether a `limitBy` has a total order within each `by` group, or each group already has at most one row (S1, §8.4, decision 0093). */
 export function limitByTotal(node: Extract<PlanNode, { kind: "limitBy" }>, input: Proof, facts: Facts): boolean {
-  if (input.orderCols === undefined) return false;
-  const columns = new Set([...node.by, ...input.orderCols, ...facts.pinned]);
-  const sets = [...input.unique, ...declared(facts).map((one) => ({ ...one, verdict: "assumed" as const }))];
-  return cover(sets, columns) !== undefined;
+  return limitByCover(node, input, facts) !== undefined;
 }
 
 /** Whether a `limit` is deterministic: either an explicit total order holds or pinned columns already cover a unique key set (e.g. keyless agg). */
@@ -373,8 +387,34 @@ function once(node: Extract<PlanNode, { kind: "join" }>, inputs: readonly Proof[
   return !stated ? found : !found ? stated : RANK[found] < RANK[stated] ? found : stated;
 }
 
+/** Map a right-side column of a join / asofJoin to its exact output column name (S9, H-20). */
+function mapRightJoinCol(
+  col: string,
+  onSet: ReadonlySet<string>,
+  rightSuffix: string,
+  cols: readonly Col[],
+  taken?: (name: string) => boolean,
+): string | undefined {
+  if (onSet.has(col)) return col;
+  if (taken) {
+    const outName = taken(col) ? col + rightSuffix : col;
+    return cols.length === 0 || cols.some((c) => c.name === outName) ? outName : undefined;
+  }
+  const idxBase = cols.findIndex((c) => c.name === col);
+  const idxSuf = cols.findIndex((c) => c.name === col + rightSuffix);
+  if (idxBase >= 0 && idxSuf > idxBase) return col + rightSuffix;
+  return cols.length === 0 || cols.some((c) => c.name === col) ? col : undefined;
+}
+
 /** What the algebra proves of a node's output, before laws: the key sets that tell its rows apart (§8.4). */
-function unique(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[], facts: readonly Facts[]): readonly Unique[] {
+function unique(
+  node: PlanNode,
+  inputs: readonly Proof[],
+  cols: readonly Col[],
+  facts: readonly Facts[],
+  taken?: (name: string) => boolean,
+  onLeftRole?: (found: Unique & { source?: RoleSource; what?: string }) => void,
+): readonly Unique[] {
   const from = inputs[0]?.unique ?? [];
   const oneRow = Boolean(inputs[0] && facts[0] && atMostOneRow(inputs[0], facts[0]));
   const keepOne = (out: readonly Unique[]): readonly Unique[] =>
@@ -424,10 +464,11 @@ function unique(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[], 
       if (node.how === "full") {
         const rVerdict = once(node, inputs, facts);
         const lStated: Strength | undefined = node.expect === "1:1" || node.expect === "1:m" ? (node.validate ? "checked" : "assumed") : undefined;
-        const lFound = inputs[0] && facts[0] ? meets(node, inputs[0], facts[0])?.verdict : undefined;
-        const lVerdict = !lStated ? lFound : !lFound ? lStated : RANK[lFound] < RANK[lStated] ? lFound : lStated;
+        const lFound = inputs[0] && facts[0] ? meets(node, inputs[0], facts[0]) : undefined;
+        const lVerdict = !lStated ? lFound?.verdict : !lFound ? lStated : RANK[lFound.verdict] < RANK[lStated] ? lFound.verdict : lStated;
         if (!lVerdict || !rVerdict) return [];
         const noNullDup = node.nullsEqual || node.on.every((k) => cols.find((c) => c.name === k)?.rt.nullable === false);
+        if (noNullDup && !lStated && lFound?.source) onLeftRole?.(lFound);
         return noNullDup ? [{ keys: [...node.on], verdict: weakest(lVerdict, rVerdict) }] : [];
       }
       if (node.how === "cross") {
@@ -439,27 +480,23 @@ function unique(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[], 
       }
       const rVerdict = once(node, inputs, facts);
       const out: Unique[] = rVerdict ? from.map((one) => ({ keys: one.keys, verdict: weakest(one.verdict, rVerdict) })) : [];
-      const addUnique = (keys: readonly string[], verdict: Strength): void => {
+      const addUnique = (keys: readonly string[], verdict: Strength): boolean => {
         if (!out.some((u) => RANK[u.verdict] <= RANK[verdict] && u.keys.every((k) => keys.includes(k)))) {
           out.push({ keys, verdict });
+          return true;
         }
+        return false;
       };
       const lStated: Strength | undefined = node.expect === "1:1" || node.expect === "1:m" ? (node.validate ? "checked" : "assumed") : undefined;
-      const lFound = inputs[0] && facts[0] ? meets(node, inputs[0], facts[0])?.verdict : undefined;
-      const lVerdict = !lStated ? lFound : !lFound ? lStated : RANK[lFound] < RANK[lStated] ? lFound : lStated;
+      const lFound = inputs[0] && facts[0] ? meets(node, inputs[0], facts[0]) : undefined;
+      const lVerdict = !lStated ? lFound?.verdict : !lFound ? lStated : RANK[lFound.verdict] < RANK[lStated] ? lFound.verdict : lStated;
+      const usedLeft = !lStated && lFound?.source !== undefined;
       if (node.how === "inner" && lVerdict) {
         const rightUnique = inputs[1]?.unique ?? [];
         const onSet = new Set(node.on);
-        const colNames = new Set(cols.map((c) => c.name));
-        const mapRight = (col: string): string | undefined => {
-          if (onSet.has(col)) return col;
-          const idxBase = cols.findIndex((c) => c.name === col);
-          const idxSuf = cols.findIndex((c) => c.name === col + node.rightSuffix);
-          if (idxBase >= 0 && idxSuf > idxBase) return col + node.rightSuffix;
-          return colNames.has(col) ? col : undefined;
-        };
+        const mapRight = (col: string): string | undefined => mapRightJoinCol(col, onSet, node.rightSuffix, cols, taken);
         for (const one of through(rightUnique, mapRight)) {
-          addUnique(one.keys, weakest(one.verdict, lVerdict));
+          if (addUnique(one.keys, weakest(one.verdict, lVerdict)) && usedLeft) onLeftRole?.(lFound!);
         }
       }
       if (lVerdict && rVerdict && node.on.length > 0) {
@@ -467,7 +504,7 @@ function unique(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[], 
           node.how === "inner" ||
           node.nullsEqual ||
           node.on.every((k) => cols.find((c) => c.name === k)?.rt.nullable === false);
-        if (noNullDup) addUnique([...node.on], weakest(lVerdict, rVerdict));
+        if (noNullDup && addUnique([...node.on], weakest(lVerdict, rVerdict)) && usedLeft) onLeftRole?.(lFound!);
       }
       const rightOne = Boolean(inputs[1] && facts[1] && atMostOneRow(inputs[1], facts[1]));
       return oneRow && (rVerdict === "proved" || rightOne) && !out.some((u) => u.verdict === "proved" && u.keys.length === 0)
@@ -913,7 +950,12 @@ export function allowedSatisfies(
   return provedAllowed.every(has);
 }
 
-function nextDomainProofs(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[]): ReadonlyMap<string, ColumnDomainProof> | undefined {
+function nextDomainProofs(
+  node: PlanNode,
+  inputs: readonly Proof[],
+  cols: readonly Col[],
+  taken?: (name: string) => boolean,
+): ReadonlyMap<string, ColumnDomainProof> | undefined {
   const from = inputs[0]?.domainProofs;
   const copy = (m?: ReadonlyMap<string, ColumnDomainProof>) => (m ? new Map(m) : new Map<string, ColumnDomainProof>());
   switch (node.kind) {
@@ -998,9 +1040,8 @@ function nextDomainProofs(node: PlanNode, inputs: readonly Proof[], cols: readon
       if (right) {
         for (const [col, p] of right) {
           if (onSet.has(col)) continue;
-          const idxBase = cols.findIndex((c) => c.name === col);
-          const idxSuf = cols.findIndex((c) => c.name === col + node.rightSuffix);
-          const outName = idxBase >= 0 && idxSuf > idxBase ? col + node.rightSuffix : col;
+          const outName = mapRightJoinCol(col, onSet, node.rightSuffix, cols, taken);
+          if (outName === undefined) continue;
           const kept = node.how === "left" || node.how === "full" ? stripNotNull(p) : p;
           if (kept) next.set(outName, kept);
         }
@@ -1031,9 +1072,8 @@ function nextDomainProofs(node: PlanNode, inputs: readonly Proof[], cols: readon
       if (right) {
         for (const [col, p] of right) {
           if (onSet.has(col)) continue;
-          const idxBase = cols.findIndex((c) => c.name === col);
-          const idxSuf = cols.findIndex((c) => c.name === col + node.rightSuffix);
-          const outName = idxBase >= 0 && idxSuf > idxBase ? col + node.rightSuffix : col;
+          const outName = mapRightJoinCol(col, onSet, node.rightSuffix, cols, taken);
+          if (outName === undefined) continue;
           const kept = node.how === "left" ? stripNotNull(p) : p;
           if (kept) next.set(outName, kept);
         }
@@ -1171,7 +1211,9 @@ export function prove(
   cols: readonly Col[],
   verb: number,
   causal?: (law: Extract<Law, { kind: "causal" }>) => CausalCertificate,
+  taken?: (name: string) => boolean,
 ): Proof {
+  if (cols.length) nodeCols.set(node, cols);
   const from = inputs[0] ?? NO_PROOF;
   const own = facts[0];
   let refused = inputs.find((input) => input.refused)?.refused;
@@ -1254,8 +1296,11 @@ export function prove(
     }
   }
 
-  const domainProofs = nextDomainProofs(node, inputs, cols);
-  let set = unique(node, inputs, cols, facts);
+  const domainProofs = nextDomainProofs(node, inputs, cols, taken);
+  let leftRoleUsed: (Unique & { source?: RoleSource; what?: string }) | undefined;
+  let set = unique(node, inputs, cols, facts, taken, (found) => {
+    leftRoleUsed ??= found;
+  });
   let before: Proof | undefined;
   switch (node.kind) {
     case "expect": {
@@ -1275,12 +1320,23 @@ export function prove(
       if (node.expect !== "m:m" && !node.validate) rely({ verdict: "assumed", source: "joinExpect", what: `Join on ${listed(node.on)} assumes ${node.expect} cardinality without runtime validation.`, verb });
       // Where the right side's roles are what say its keys tell its rows apart, the join relies on them, as an order does (S7).
       const found = node.how === "inner" || node.how === "left" || node.how === "full" ? (inputs[1] && facts[1] ? meets(node, inputs[1], facts[1]) : undefined) : undefined;
-      if (found?.source && node.expect !== "1:1" && node.expect !== "m:1") rely({ verdict: "assumed", source: found.source, what: found.what!, verb });
+      if (found?.source && node.expect !== "1:1" && node.expect !== "m:1" && !(node.validate && node.expect !== "1:m")) rely({ verdict: "assumed", source: found.source, what: found.what!, verb });
+      // Where the left side's roles are relied upon (full-join fan-out suppression or derived join uniqueness), record them in the ledger (H-28).
+      const leftFound =
+        leftRoleUsed ??
+        (node.how === "full" && inputs[0] && facts[0] && node.expect !== "1:1" && node.expect !== "1:m"
+          ? meets(node, inputs[0], facts[0])
+          : undefined);
+      if (leftFound?.source) rely({ verdict: "assumed", source: leftFound.source, what: leftFound.what!, verb });
       break;
     }
     case "asofJoin":
-      if (node.tieBreak === "unique") rely({ verdict: "assumed", source: "tieBreak", what: `asofJoin on ${listed(node.on)} assumes right-side rows are unique on join keys and time (tieBreak: "unique").`, verb });
-      else if (inputs[1] && facts[1]) {
+      if (node.tieBreak === "unique") {
+        const found = inputs[1] && facts[1] ? asofPicksUnique(node, inputs[1], facts[1]) : undefined;
+        if (found?.verdict !== "proved" && found?.verdict !== "checked") {
+          rely({ verdict: "assumed", source: "tieBreak", what: `asofJoin on ${listed(node.on)} assumes right-side rows are unique on join keys and time (tieBreak: "unique").`, verb });
+        }
+      } else if (inputs[1] && facts[1]) {
         const found = asofPicksUnique(node, inputs[1], facts[1]);
         if (found?.source) rely({ verdict: "assumed", source: found.source, what: found.what!, verb });
       }
@@ -1290,6 +1346,19 @@ export function prove(
       if (found?.source) rely({ verdict: "assumed", source: found.source, what: found.what!, verb });
       break;
     }
+    case "limit":
+      if (!from.totalOrder && own) {
+        const roles = declared(own).map((one) => ({ ...one, verdict: "assumed" as const }));
+        const found = cover<{ keys: readonly string[]; source?: RoleSource; what?: string }>([...from.unique, ...roles], own.pinned);
+        if (found?.source) rely({ verdict: "assumed", source: found.source, what: found.what!, verb });
+      }
+      break;
+    case "limitBy":
+      if (own) {
+        const found = limitByCover(node, from, own);
+        if (found?.source) rely({ verdict: "assumed", source: found.source, what: found.what!, verb });
+      }
+      break;
     case "annotate":
       for (const [col, measure] of node.roles.measures ?? []) {
         if (measure.kind === "none") {
@@ -1318,7 +1387,9 @@ export function prove(
     const sortCols = node.keys.flatMap((k) => columnOf(k.expr) ?? []);
     const roles = own ? declared(own).map((one) => ({ ...one, verdict: "assumed" as const })) : [];
     orderCols = Object.freeze(sortCols);
-    totalOrder = cover([...from.unique, ...roles], new Set([...sortCols, ...(own?.pinned ?? [])])) !== undefined;
+    const sortBest = cover<{ keys: readonly string[]; source?: RoleSource; what?: string }>([...from.unique, ...roles], new Set([...sortCols, ...(own?.pinned ?? [])]));
+    totalOrder = sortBest !== undefined;
+    if (sortBest?.source) rely({ verdict: "assumed", source: sortBest.source, what: sortBest.what!, verb });
   } else if (node.kind === "filter" || node.kind === "limit" || node.kind === "limitBy" || node.kind === "expect" || node.kind === "annotate") {
     totalOrder = from.totalOrder === true;
     orderCols = from.orderCols;
@@ -1419,37 +1490,178 @@ export function parseExpectArgs(args: readonly unknown[]): {
 export const exprIsApprox = (root: Node, approxInput: ReadonlySet<string>): boolean =>
   walkExpr(root, (n) => ((n as Node).kind === "agg" && (n as Extract<Node, { kind: "agg" }>).options.approx === true) || (n.kind === "col" && approxInput.has(n.name!)));
 
-/** Names of output columns produced by (or derived from) approximate reductions (L6, #595). */
-export function approximateColumns(root: PlanNode, cols: readonly Col[]): readonly string[] {
-  const walk = (node: PlanNode): Set<string> => {
+/** Names of output columns produced by (or derived from) approximate reductions (L6, #595, M-19). */
+export function approximateColumns(
+  root: PlanNode,
+  cols: readonly Col[],
+  lookupCols?: (node: PlanNode) => readonly Col[] | undefined,
+): readonly string[] {
+  const colsOf = (node: PlanNode): readonly string[] | undefined => {
+    const found = lookupCols?.(node) ?? nodeCols.get(node);
+    return found?.length ? found.map((c) => c.name) : undefined;
+  };
+  const isApproxExpr = (expr: Node, approxInput: ReadonlySet<string>): boolean =>
+    exprIsApprox(expr, approxInput) ||
+    walkExpr(expr, (n) => n.kind === "subquery" && walk((n as Extract<Node, { kind: "subquery" }>).plan).approx.size > 0);
+  const walk = (node: PlanNode, knownOutCols?: readonly string[]): { readonly approx: Set<string>; readonly cols: readonly string[] | undefined } => {
+    if (node.kind === "inline") {
+      return { approx: new Set(), cols: node.columns.map(([n]) => n) };
+    }
     if (node.kind === "aggregate") {
       const prev = walk(node.source);
-      return new Set([...node.keys, ...node.measures].filter(([, e]) => exprIsApprox(e, prev)).map(([n]) => n));
+      const outApprox = new Set<string>();
+      const outCols: string[] = [];
+      if (node.bucket) {
+        const bCol = columnOf(node.bucket.on);
+        if (bCol !== undefined) {
+          outCols.push(bCol);
+          if (isApproxExpr(node.bucket.on, prev.approx)) outApprox.add(bCol);
+        }
+      }
+      for (const [n, e] of [...node.keys, ...node.measures]) {
+        outCols.push(n);
+        if (isApproxExpr(e, prev.approx)) outApprox.add(n);
+      }
+      return { approx: outApprox, cols: outCols };
     }
     if (node.kind === "project") {
       const prev = walk(node.source);
-      if (node.mode !== "assign") return new Set(node.exprs.filter(([, e]) => exprIsApprox(e, prev)).map(([n]) => n));
-      const out = new Set(prev);
-      for (const [name, expr] of node.exprs) if (exprIsApprox(expr, prev)) out.add(name); else out.delete(name);
-      return out;
+      if (node.mode !== "assign") {
+        return {
+          approx: new Set(node.exprs.filter(([, e]) => isApproxExpr(e, prev.approx)).map(([n]) => n)),
+          cols: node.exprs.map(([n]) => n),
+        };
+      }
+      const outApprox = new Set(prev.approx);
+      for (const [name, expr] of node.exprs) {
+        if (isApproxExpr(expr, prev.approx)) outApprox.add(name);
+        else outApprox.delete(name);
+      }
+      const outCols = prev.cols
+        ? [...prev.cols, ...node.exprs.map(([n]) => n).filter((n) => !prev.cols!.includes(n))]
+        : colsOf(node) ?? knownOutCols;
+      return { approx: outApprox, cols: outCols };
     }
     if (node.kind === "drop") {
-      const out = walk(node.source);
-      for (const n of node.names) out.delete(n);
-      return out;
+      const prev = walk(node.source);
+      const gone = new Set(node.names);
+      const outApprox = new Set(prev.approx);
+      for (const n of node.names) outApprox.delete(n);
+      const outCols = prev.cols ? prev.cols.filter((c) => !gone.has(c)) : colsOf(node) ?? knownOutCols;
+      return { approx: outApprox, cols: outCols };
     }
     if (node.kind === "rename") {
+      const prev = walk(node.source);
       const m = new Map(node.pairs);
-      return new Set([...walk(node.source)].map((n) => m.get(n) ?? n));
+      return {
+        approx: new Set([...prev.approx].map((n) => m.get(n) ?? n)),
+        cols: prev.cols ? prev.cols.map((c) => m.get(c) ?? c) : colsOf(node) ?? knownOutCols,
+      };
+    }
+    if (node.kind === "explode") {
+      const prev = walk(node.source);
+      const outApprox = new Set(prev.approx);
+      if (prev.approx.has(node.column)) outApprox.add(node.as);
+      else outApprox.delete(node.as);
+      const outCols = prev.cols
+        ? (prev.cols.includes(node.as) ? prev.cols : [...prev.cols, node.as])
+        : colsOf(node) ?? knownOutCols;
+      return { approx: outApprox, cols: outCols };
+    }
+    if (node.kind === "unpivot") {
+      const prev = walk(node.source);
+      const melted = new Set(node.columns);
+      const anyApprox = node.columns.some((c) => prev.approx.has(c));
+      const outApprox = new Set(prev.approx);
+      for (const c of node.columns) outApprox.delete(c);
+      outApprox.delete(node.nameAs);
+      if (anyApprox) outApprox.add(node.valueAs);
+      else outApprox.delete(node.valueAs);
+      const outCols = prev.cols
+        ? [...prev.cols.filter((c) => !melted.has(c)), node.nameAs, node.valueAs]
+        : colsOf(node) ?? knownOutCols;
+      return { approx: outApprox, cols: outCols };
     }
     if (node.kind === "join" || node.kind === "asofJoin") {
-      const out = new Set(walk(node.left));
-      for (const n of walk(node.right)) if (!node.on.includes(n)) { out.add(n); out.add(`${n}${node.rightSuffix}`); }
-      return out;
+      if (node.kind === "join" && (node.how === "semi" || node.how === "anti")) {
+        return walk(node.left, colsOf(node) ?? knownOutCols);
+      }
+      const left = walk(node.left);
+      const right = walk(node.right);
+      const onSet = new Set(node.on);
+      const outApprox = new Set(left.approx);
+      if (node.kind === "join" && node.how === "full") {
+        for (const k of node.on) if (right.approx.has(k)) outApprox.add(k);
+      }
+      const leftCols = left.cols ?? colsOf(node.left);
+      const rightCols = right.cols ?? colsOf(node.right);
+      const leftSet = leftCols ? new Set(leftCols) : undefined;
+      const hereOutCols = colsOf(node) ?? knownOutCols;
+      if (right.approx.size > 0) {
+        if (leftSet !== undefined) {
+          for (const n of right.approx) {
+            if (!onSet.has(n)) outApprox.add(leftSet.has(n) ? `${n}${node.rightSuffix}` : n);
+          }
+        } else if (rightCols && hereOutCols) {
+          const rightNonOn = rightCols.filter((c) => !onSet.has(c));
+          const extraCount = node.kind === "asofJoin" && node.validate ? 1 : 0;
+          const leftCount = hereOutCols.length - rightNonOn.length - extraCount;
+          for (const n of right.approx) {
+            if (onSet.has(n)) continue;
+            const idx = rightNonOn.indexOf(n);
+            if (leftCount >= 0 && idx >= 0 && leftCount + idx < hereOutCols.length) {
+              outApprox.add(hereOutCols[leftCount + idx]!);
+            } else {
+              outApprox.add(n);
+            }
+          }
+        } else {
+          for (const n of right.approx) {
+            if (!onSet.has(n)) outApprox.add(n);
+          }
+        }
+      }
+      if (node.kind === "asofJoin" && node.validate && isApproxExpr(node.validate.valid, right.approx)) {
+        outApprox.add(node.validate.statusAs);
+      }
+      const outCols =
+        leftCols && rightCols
+          ? [
+              ...leftCols,
+              ...rightCols.filter((c) => !onSet.has(c)).map((c) => (leftSet!.has(c) ? `${c}${node.rightSuffix}` : c)),
+              ...(node.kind === "asofJoin" && node.validate ? [node.validate.statusAs] : []),
+            ]
+          : hereOutCols;
+      return { approx: outApprox, cols: outCols };
     }
-    if (node.kind === "union") return new Set(node.inputs.flatMap((inp) => [...walk(inp)]));
-    return "source" in node ? walk(node.source) : new Set();
+    if (node.kind === "union") {
+      const branches = node.inputs.map((inp) => walk(inp));
+      const outApprox = new Set(branches.flatMap((b) => [...b.approx]));
+      let outCols: readonly string[] | undefined;
+      if (node.byName) {
+        if (branches.every((b) => b.cols !== undefined)) {
+          const seen = new Set<string>();
+          const merged: string[] = [];
+          for (const b of branches) {
+            for (const c of b.cols!) {
+              if (!seen.has(c)) {
+                seen.add(c);
+                merged.push(c);
+              }
+            }
+          }
+          outCols = merged;
+        } else {
+          outCols = colsOf(node) ?? knownOutCols;
+        }
+      } else {
+        outCols = branches[0]?.cols ?? colsOf(node) ?? knownOutCols;
+      }
+      return { approx: outApprox, cols: outCols };
+    }
+    if ("source" in node) return walk(node.source, colsOf(node) ?? knownOutCols);
+    return { approx: new Set(), cols: colsOf(node) ?? knownOutCols };
   };
-  const approx = walk(root);
+  const approx = walk(root, cols.length ? cols.map((c) => c.name) : undefined).approx;
   return Object.freeze(approx.size ? (cols.length ? cols.map((c) => c.name).filter((n) => approx.has(n)) : [...approx]) : []);
 }

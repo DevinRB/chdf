@@ -25,7 +25,7 @@ import { catalogSources, described, frameInfo } from "./info.ts";
 import { known, loadPlan, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
 import { NONE, finalized, incoherent, named, report, scanned, step, type Facts } from "./roles.ts";
-import { NO_PROOF, boundValFromLaw, compareBoundVals, ledgerOf, meets, parseExpectArgs, prove, refusedNode, type Proof } from "./evidence.ts";
+import { NO_PROOF, boundValFromLaw, compareBoundVals, ledgerOf, meets, parseExpectArgs, prove, refusedNode, registerNodeCols, type Proof } from "./evidence.ts";
 import { FRAME_BRAND, isFrame as isFrameBrand, localSubquery, registerFrameData, registerFramePinned, subqueryFrame } from "./semantics.ts";
 import { ROOT_PLACE, placePath, quote, rawQuerySourceKey, sourceKey, stepPlace, userName, type Col, type Compiled, type Place } from "./sql.ts";
 import { atMost, given, isPlainObject, strict, takes } from "./takes.ts";
@@ -403,6 +403,8 @@ export interface FrameExecutor {
 
 /** What a frame proves, and what it relied on: its uniqueness evidence, its laws, its ledger, and a refusal to raise where it compiles. */
 export let proofOf: (frame: Fr) => Proof;
+/** Look up leaf source columns (`scan`, `view`, `rawQuery`) from a frame's known schemas. */
+export let sourceColsOf: (frame: Fr) => (node: PlanNode) => readonly Col[] | undefined;
 /** The frame `node` makes over `source`, with the columns given: for pass 1, which types the keys and the measures of an aggregation itself. */
 export let after: (source: Fr, node: PlanNode, cols: readonly Col[], others?: readonly Fr[]) => Fr;
 /** Attach an offline frame to a connection, keeping its bindings, cache, roles and proof (§4.1). */
@@ -495,6 +497,12 @@ export class Fr {
     });
     factsOf = (frame) => frame.#facts;
     proofOf = (frame) => frame.#proof;
+    sourceColsOf = (frame) => (node) => {
+      if (node.kind === "scan") return frame.#sources.get(sourceKey(node.database, node.table));
+      if (node.kind === "view") return frame.#sources.get(sourceKey(node.database, node.name));
+      if (node.kind === "rawQuery") return frame.#sources.get(rawQuerySourceKey(node.parts));
+      return undefined;
+    };
     after = (source, node, cols, others) => source.#make(node, cols, others);
     attachFrame = (frame, exec, dicts) => {
       const mergedDicts = dicts?.length ? dictsOfSources(frame.#sources, frame.#dicts, dicts) : frame.#dicts;
@@ -552,6 +560,7 @@ export class Fr {
     this.#groupOrigin = groupOrigin;
     registerFramePinned(this, this.#facts.pinned);
     registerFrameData(this, this.node, this.cols);
+    registerNodeCols(this.node, this.cols);
     // A table of a catalog has more to say of itself before it is frozen.
     if (new.target === Fr) Object.freeze(this);
   }
@@ -625,7 +634,8 @@ export class Fr {
     if (!cols.length && this.cols.length) fail("E-TYPE", "A frame needs at least one column.");
     // Where the right side's keys tell its rows apart, a join repeats no row of its left side (S7, §8.4).
     const once = node.kind === "join" && ((node.validate && node.expect !== "1:m") || meets(node, others[0]!.#proof, others[0]!.#facts) !== undefined);
-    facts ??= step(node, others.length ? [this.#facts, ...others.map((other) => other.#facts)] : [this.#facts], (name) => name in this.c, once, this.cols);
+    const taken = (name: string): boolean => name in this.c;
+    facts ??= step(node, others.length ? [this.#facts, ...others.map((other) => other.#facts)] : [this.#facts], taken, once, this.cols);
     // What the frames it reads prove, and what their roles say, is what the node is held to (spec §8.3, §8.4).
     const causalCheck =
       node.kind === "expect" && node.laws.some((r) => r.law.kind === "causal")
@@ -639,7 +649,7 @@ export class Fr {
         : undefined;
     const baseProofs = proofs ?? [this.#proof, ...others.map((other) => other.#proof)];
     const allProofs = subFrames.length ? [...baseProofs, ...subFrames.map((sub) => sub.#proof)] : baseProofs;
-    const proof = prove(node, allProofs, [this.#facts, ...others.map((other) => other.#facts)], cols, facts.verb, causalCheck);
+    const proof = prove(node, allProofs, [this.#facts, ...others.map((other) => other.#facts)], cols, facts.verb, causalCheck, taken);
     const nextDicts = contextOthers.length ? dictsOfSources(sources, extraDicts) : this.#dicts;
     const nextC = same && nextDicts === scopeDictionaries.get(this.c) ? this.c : namespace(cols, this.c, undefined, nextDicts);
     return new Fr(Object.freeze(node), same ? cols : Object.freeze(cols), sources, bindings, nextC, cache, facts, proof, exec, nextDicts, groupOrigin);
@@ -2024,29 +2034,33 @@ export class Fr {
       if (!/time|date|any/.test(minePre.rt.kind) || !comparable(minePre.rt, theirsPre.rt)) {
         return fail("E-TYPE", 'asofJoin() requires time: "col" or [leftCol, rightCol] with comparable date or time columns (S20).');
       }
-      // Role-defaulted tieBreak when omitted (decision 0189): tieBreakSeq, or "unique" if right's uniqueOrder/uniqueKeys covers (on, rightTime).
+      // Role- and proof-defaulted tieBreak when omitted (decision 0189, L-07): proved uniqueness, tieBreakSeq, or "unique" if right's uniqueOrder/uniqueKeys covers (on, rightTime).
       let resolvedTieBreak: unknown = opts.tieBreak;
       if (resolvedTieBreak === undefined) {
         const rr = right.#facts.roles;
         const rKeySet = new Set(mapped.map(([, rk]) => rk));
-        if (rr.tieBreakSeq !== undefined) {
+        const rCoverCols = new Set([...rKeySet, theirsPre.name, ...right.#facts.pinned]);
+        const rightProvedUnique = right.#proof.unique.some((u) => u.verdict === "proved" && u.keys.every((k) => rCoverCols.has(k)));
+        if (rightProvedUnique) {
+          resolvedTieBreak = "unique";
+        } else if (rr.tieBreakSeq !== undefined) {
           resolvedTieBreak = rr.tieBreakSeq;
         } else if (
           rr.uniqueOrder === true &&
           !right.#facts.inferred.has("uniqueOrder") &&
           rr.eventTime === theirsPre.name &&
-          (rr.entityKeys ?? []).every((k) => rKeySet.has(k))
+          (rr.entityKeys ?? []).every((k) => rKeySet.has(k) || right.#facts.pinned.has(k))
         ) {
           resolvedTieBreak = "unique";
         } else if (
           rr.uniqueKeys === true &&
           !right.#facts.inferred.has("uniqueKeys") &&
           (rr.entityKeys?.length ?? 0) > 0 &&
-          rr.entityKeys!.every((k) => rKeySet.has(k))
+          rr.entityKeys!.every((k) => rKeySet.has(k) || right.#facts.pinned.has(k))
         ) {
           resolvedTieBreak = "unique";
         } else {
-          fail("E-TYPE", "asofJoin() requires tieBreak (or a right frame with tieBreakSeq / matching uniqueOrder role).", {
+          fail("E-TYPE", "asofJoin() requires tieBreak (or a right frame with proved uniqueness, tieBreakSeq, or matching uniqueOrder role).", {
             suggestion: 'Pass tieBreak: "col" or "unique", or declare tieBreakSeq / uniqueOrder on the right frame.',
           });
         }

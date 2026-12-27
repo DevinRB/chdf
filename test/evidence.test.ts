@@ -4,7 +4,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Ledger, Roles, TableRoles } from "../spec/contracts.ts";
-import { ChdfError, canonicalize, catalog, cumeDist, denseRank, law, loadPlan, nthValue, ntile, percentRank, planHash, rank, rowNumber, subquery, t, tableRef, toSource } from "../src/index.ts";
+import { ChdfError, canonicalize, catalog, count, cumeDist, denseRank, law, loadPlan, nthValue, ntile, percentRank, planHash, rank, rowNumber, subquery, t, tableRef, toLocal, toSource } from "../src/index.ts";
+import { approximateColumns } from "../src/evidence.ts";
+import { sourceColsOf } from "../src/frame.ts";
+import { fromRows } from "../src/io.ts";
+import { seal } from "../src/seal.ts";
 import { snapshot, tablesOf } from "./roles.ts";
 import { snapshotOf } from "./snapshots.ts";
 
@@ -922,6 +926,283 @@ test("L7 [fixture]: (decision 0214, #620) inner join preserves right-side unique
   assert.equal(oneToOne.expect(law.unique("k")).ledger().laws[0]?.verdict, "proved");
 });
 
+test("S9, L7 [fixture]: join and asofJoin uniqueness and domain proofs map right columns without colliding onto existing _right columns (#663, H-20)", () => {
+  const left = tableRef("ev", "h20_l", { id: t.Int32, ts: t.DateTime("UTC"), x: t.String })
+    .sortBy("id")
+    .dedup("id");
+  const rightRaw = tableRef("ev", "h20_r", {
+    id: t.Int32,
+    ts: t.DateTime("UTC"),
+    code: t.Nullable(t.Int32),
+    code_right: t.Nullable(t.Int32),
+  });
+  const rightFiltered = rightRaw
+    .filter((r) => r.code.between(10, 20))
+    .sortBy("id", "ts")
+    .dedup("code");
 
+  // Inner join: right has BOTH `code` and `code_right`, left has neither -> proofs stay on `code`, NOT `code_right`.
+  const inner = left.join(rightFiltered, { on: "id" });
+  assert.equal(inner.expect(law.unique("code")).ledger().laws[0]?.verdict, "proved");
+  assert.equal(inner.expect(law.between("code", 10, 20)).ledger().laws[0]?.verdict, "proved");
+  assert.equal(inner.expect(law.notNull("code")).ledger().laws[0]?.verdict, "proved");
+  assert.equal(refusal(() => inner.expect(law.unique("code_right")).ledger())?.code, "E-LAW");
+  assert.equal(refusal(() => inner.expect(law.between("code_right", 10, 20)).ledger())?.code, "E-LAW");
+  assert.equal(refusal(() => inner.expect(law.notNull("code_right")).ledger())?.code, "E-LAW");
 
+  // Left join: `code` keeps bounds (notNull stripped by outer join), `code_right` gets no proof.
+  const leftJ = left.leftJoin(rightFiltered, { on: "id" });
+  assert.equal(leftJ.expect(law.between("code", 10, 20)).ledger().laws[0]?.verdict, "proved");
+  assert.equal(refusal(() => leftJ.expect(law.notNull("code")).ledger())?.code, "E-LAW");
+  assert.equal(refusal(() => leftJ.expect(law.between("code_right", 10, 20)).ledger())?.code, "E-LAW");
+  assert.equal(refusal(() => leftJ.expect(law.notNull("code_right")).ledger())?.code, "E-LAW");
 
+  // asofJoin (inner & left): `code` keeps its domain proofs; `code_right` gets none.
+  const asofInner = left.asofJoin(rightFiltered, { on: "id", time: "ts", how: "inner", tieBreak: "unique" });
+  assert.equal(asofInner.expect(law.between("code", 10, 20)).ledger().laws[0]?.verdict, "proved");
+  assert.equal(asofInner.expect(law.notNull("code")).ledger().laws[0]?.verdict, "proved");
+  assert.equal(refusal(() => asofInner.expect(law.between("code_right", 10, 20)).ledger())?.code, "E-LAW");
+  assert.equal(refusal(() => asofInner.expect(law.notNull("code_right")).ledger())?.code, "E-LAW");
+
+  const asofLeft = left.asofJoin(rightFiltered, { on: "id", time: "ts", how: "left", tieBreak: "unique" });
+  assert.equal(asofLeft.expect(law.between("code", 10, 20)).ledger().laws[0]?.verdict, "proved");
+  assert.equal(refusal(() => asofLeft.expect(law.between("code_right", 10, 20)).ledger())?.code, "E-LAW");
+
+  // asofJoin validateMatch statusAs literally named `code_right`: does not steal `code`'s domain proof.
+  const rightSingle = tableRef("ev", "h20_rs", { id: t.Int32, ts: t.DateTime("UTC"), code: t.String })
+    .filter((r) => r.code.eq("valid"));
+  const asofStatus = left.asofJoin(rightSingle, {
+    on: "id",
+    time: "ts",
+    how: "inner",
+    tieBreak: "unique",
+    validateMatch: { valid: (r) => r.code.eq("valid"), as: "code_right" },
+  });
+  assert.equal(asofStatus.expect(law.in("code", ["valid"])).ledger().laws[0]?.verdict, "proved");
+  assert.equal(refusal(() => asofStatus.expect(law.in("code_right", ["valid"])).ledger())?.code, "E-LAW");
+
+  // Positive control: when left DOES have `code`, right's `code` really maps to `code_right`.
+  const leftWithCode = tableRef("ev", "h20_lc", { id: t.Int32, code: t.Nullable(t.Int32) })
+    .sortBy("id")
+    .dedup("id");
+  const rightOnlyCode = tableRef("ev", "h20_rc", { id: t.Int32, code: t.Nullable(t.Int32) })
+    .filter((r) => r.code.between(10, 20))
+    .sortBy("id")
+    .dedup("code");
+  const collided = leftWithCode.join(rightOnlyCode, { on: "id" });
+  assert.equal(collided.expect(law.unique("code_right")).ledger().laws[0]?.verdict, "proved");
+  assert.equal(collided.expect(law.between("code_right", 10, 20)).ledger().laws[0]?.verdict, "proved");
+  assert.equal(collided.expect(law.notNull("code_right")).ledger().laws[0]?.verdict, "proved");
+  assert.equal(refusal(() => collided.expect(law.unique("code")).ledger())?.code, "E-LAW");
+  assert.equal(refusal(() => collided.expect(law.between("code", 10, 20)).ledger())?.code, "E-LAW");
+  assert.equal(refusal(() => collided.expect(law.notNull("code")).ledger())?.code, "E-LAW");
+
+  // LocalFrame parity for H-20.
+  const localL = toLocal(
+    fromRows([{ id: 1, x: "a" }], { columns: { id: t.Int32, x: t.String } }),
+  ).sortBy("id").dedup("id");
+  const localR = toLocal(
+    fromRows([{ id: 1, code: 15, code_right: null }], { columns: { id: t.Int32, code: t.Nullable(t.Int32), code_right: t.Nullable(t.Int32) } }),
+  ).filter((r) => r.code.between(10, 20)).sortBy("id").dedup("code");
+  const localInner = localL.join(localR, { on: "id" });
+  assert.equal(localInner.expect(law.unique("code")).ledger().laws[0]?.verdict, "proved");
+  assert.equal(localInner.expect(law.between("code", 10, 20)).ledger().laws[0]?.verdict, "proved");
+  assert.equal(refusal(() => localInner.expect(law.unique("code_right")))?.code, "E-LAW");
+  assert.equal(refusal(() => localInner.expect(law.between("code_right", 10, 20)))?.code, "E-LAW");
+  assert.equal(refusal(() => localInner.expect(law.notNull("code_right")))?.code, "E-LAW");
+});
+
+test("S1, S7, L7 [fixture]: ledger().entries records left-side assumed uniqueKeys/uniqueOrder in fullJoin, innerJoin, leftJoin, sortBy().limit(), limit(), and limitBy() (#663, H-28)", () => {
+  const keyedTrades = tables({ entityKeys: ["sym"], uniqueKeys: true }).trades;
+  const ordTrades = tables({ entityKeys: ["sym"], eventTime: "ts", uniqueOrder: true }).trades;
+  const seqTrades = tables(SEQUENCED).trades;
+  const { trades: plainTrades, quotes: plainQuotes } = tables();
+  const rightUniqSym = plainQuotes.groupBy("sym").agg((r: any) => ({ bid: r.bid.max() }));
+  const rightUniqSymTs = plainQuotes.groupBy(["sym", "ts"]).agg((r: any) => ({ bid: r.bid.max() }));
+  const rightUniqSeq = plainQuotes.groupBy(["sym", "seq"]).agg((r: any) => ({ bid: r.bid.max() }));
+
+  // 1. fullJoin: left-side uniqueKeys and uniqueOrder recorded in ledger().entries (both when right is unique and when right is not).
+  const fullKeyed = keyedTrades.select("sym", "px").fullJoin(rightUniqSym, { on: "sym" });
+  assert.ok(fullKeyed.ledger().entries.some((e: { source: string; verdict: string }) => e.verdict === "assumed" && e.source === "uniqueKeys"));
+  assert.deepEqual(fullKeyed.advise().filter((a: { code: string }) => a.code === "A-FANOUT"), []);
+  const fullKeyedUniqRightMissing = keyedTrades.select("sym", "px").fullJoin(plainQuotes.select("sym", "bid"), { on: "sym" });
+  assert.ok(fullKeyedUniqRightMissing.ledger().entries.some((e: { source: string; verdict: string }) => e.verdict === "assumed" && e.source === "uniqueKeys"));
+  const fullOrd = ordTrades.select("sym", "ts", "px").fullJoin(rightUniqSymTs, { on: ["sym", "ts"] });
+  assert.ok(fullOrd.ledger().entries.some((e: { source: string; verdict: string }) => e.verdict === "assumed" && e.source === "uniqueOrder"));
+
+  // 2. innerJoin: left-side uniqueKeys/uniqueOrder used to derive right-side or join-key uniqueness recorded in ledger().entries.
+  const innerRightKey = keyedTrades.select("sym", "px").join(rightUniqSeq, { on: "sym" });
+  assert.ok(innerRightKey.ledger().entries.some((e: { source: string; verdict: string }) => e.verdict === "assumed" && e.source === "uniqueKeys"));
+  assert.ok(innerRightKey.sortBy("sym", "seq").limit(5).ledger().entries.some((e: { source: string }) => e.source === "uniqueKeys"));
+  const innerOrd = ordTrades.select("sym", "ts", "px").join(rightUniqSymTs, { on: ["sym", "ts"] });
+  assert.ok(innerOrd.ledger().entries.some((e: { source: string; verdict: string }) => e.verdict === "assumed" && e.source === "uniqueOrder"));
+  // Negative control: innerJoin where right has no uniqueness & expect is m:m does not rely on left uniqueKeys.
+  const innerUnused = keyedTrades.select("sym", "px").join(plainQuotes.select("sym", "bid"), { on: "sym" });
+  assert.deepEqual(innerUnused.ledger().entries, []);
+
+  // 3. leftJoin: deriving join-key uniqueness from left uniqueKeys records uniqueKeys so downstream order verbs never see an empty ledger.
+  const leftDerives = keyedTrades.select("sym", "px").leftJoin(rightUniqSym, { on: "sym" });
+  assert.ok(leftDerives.ledger().entries.some((e: { source: string; verdict: string }) => e.verdict === "assumed" && e.source === "uniqueKeys"));
+  const leftDownstream = leftDerives.agg((r: any) => ({ f: r.px.first({ orderBy: "sym" }) }));
+  assert.equal(compiled(leftDownstream), "SQL");
+  assert.ok(leftDownstream.ledger().entries.some((e: { source: string; verdict: string }) => e.verdict === "assumed" && e.source === "uniqueKeys"));
+
+  // 4. sortBy().limit(), pinned limit(), and limitBy()/dedup() record assumed uniqueKeys/uniqueOrder/tieBreakSeq.
+  const sortLimKey = keyedTrades.sortBy("sym").limit(5);
+  assert.deepEqual(sortLimKey.advise().filter((a: { code: string }) => a.code === "A-NONUNIQUE-ORDER"), []);
+  assert.ok(sortLimKey.ledger().entries.some((e: { source: string; verdict: string }) => e.verdict === "assumed" && e.source === "uniqueKeys"));
+
+  const sortLimOrd = ordTrades.sortBy("sym", "ts").limit(5);
+  assert.deepEqual(sortLimOrd.advise().filter((a: { code: string }) => a.code === "A-NONUNIQUE-ORDER"), []);
+  assert.ok(sortLimOrd.ledger().entries.some((e: { source: string; verdict: string }) => e.verdict === "assumed" && e.source === "uniqueOrder"));
+
+  const sortLimSeq = seqTrades.sortBy("sym", "ts", "seq").limit(5);
+  assert.ok(sortLimSeq.ledger().entries.some((e: { source: string; verdict: string }) => e.verdict === "assumed" && e.source === "role"));
+
+  const pinnedLim = keyedTrades.filter((r: any) => r.sym.eq("AAPL")).limit(1);
+  assert.deepEqual(pinnedLim.advise().filter((a: { code: string }) => a.code === "A-NONUNIQUE-ORDER"), []);
+  assert.ok(pinnedLim.ledger().entries.some((e: { source: string; verdict: string }) => e.verdict === "assumed" && e.source === "uniqueKeys"));
+
+  const ordDedup = ordTrades.sortBy("ts").dedup("sym");
+  assert.deepEqual(ordDedup.advise().filter((a: { code: string }) => a.code === "A-NONUNIQUE-ORDER"), []);
+  assert.ok(ordDedup.ledger().entries.some((e: { source: string; verdict: string }) => e.verdict === "assumed" && e.source === "uniqueOrder"));
+
+  const roleAlreadyUniqueDedup = keyedTrades.dedup("sym");
+  assert.deepEqual(roleAlreadyUniqueDedup.advise().filter((a: { code: string }) => a.code === "A-NONUNIQUE-ORDER"), []);
+  assert.ok(roleAlreadyUniqueDedup.ledger().entries.some((e: { source: string; verdict: string }) => e.verdict === "assumed" && e.source === "uniqueKeys"));
+
+  // Proved unique frames record zero assumptions.
+  const provedSortLim = plainTrades.groupBy("sym").agg((r: any) => ({ qty: r.qty.sum() })).sortBy("sym").limit(5);
+  assert.deepEqual(provedSortLim.ledger().entries, []);
+  const provedDedup = plainTrades.groupBy("sym").agg((r: any) => ({ qty: r.qty.sum() })).dedup("sym");
+  assert.deepEqual(provedDedup.ledger().entries, []);
+
+  // Loaded IR round-trip preserves ledger entries identically.
+  const keyCat = catalog(snapshot({ inferred: {}, annotated: { entityKeys: ["sym"], uniqueKeys: true } }, NONE)) as any;
+  assert.deepEqual(keyCat.frame(read(sortLimKey)).ledger(), sortLimKey.ledger());
+  assert.deepEqual(keyCat.frame(read(fullKeyed)).ledger(), fullKeyed.ledger());
+  assert.deepEqual(keyCat.frame(read(innerRightKey)).ledger(), innerRightKey.ledger());
+});
+
+test("L6, S11 [fixture]: approximateColumns() accurately attributes approximation across join, semiJoin, antiJoin, asofJoin, unpivot, and explode (#663, M-19)", () => {
+  const approxOf = (f: any): readonly string[] => {
+    const a2 = approximateColumns(f.node, f.cols);
+    const a3 = approximateColumns(f.node, f.cols, sourceColsOf(f));
+    assert.deepEqual(a2, a3, "2-arg and 3-arg approximateColumns must agree");
+    const sealed = seal({ q: f }, { target: "handlers" });
+    assert.deepEqual(sealed.manifest.queries[0]!.approximate ?? [], a3, "seal() manifest approximate must match");
+    return a3;
+  };
+
+  const leftBase = tableRef("ap", "l", { id: t.Int32, ts: t.DateTime("UTC"), metric: t.UInt64, other: t.Int32 });
+  const rightSrc = tableRef("ap", "r", { id: t.Int32, ts: t.DateTime("UTC"), x: t.Float64, y: t.String });
+  const rightApproxSame = rightSrc.groupBy("id").agg((r) => ({ metric: r.y.nunique({ approx: true }) }));
+
+  // 1. Join collision: right's approximate `metric` becomes `metric_right`; left's exact `metric` is NOT tainted.
+  const joined = leftBase.join(rightApproxSame, { on: "id" });
+  assert.deepEqual(approxOf(joined), ["metric_right"]);
+  assert.deepEqual(approxOf(joined.select("id", "metric")), []);
+
+  // 2. Join where right has BOTH approx `code` and exact `code_right` (left has neither): ONLY `code` is approximate.
+  const leftNoCode = tableRef("ap", "l2", { id: t.Int32, other: t.Int32 });
+  const rightBothCodes = rightSrc.groupBy("id").agg((r) => ({
+    code: r.y.nunique({ approx: true }),
+    code_right: count(),
+  }));
+  assert.deepEqual(approxOf(leftNoCode.join(rightBothCodes, { on: "id" })), ["code"]);
+
+  // 3. semiJoin / antiJoin keep ONLY left-side approximate columns.
+  assert.deepEqual(approxOf(leftBase.semiJoin(rightApproxSame, { on: "id" })), []);
+  assert.deepEqual(approxOf(leftBase.antiJoin(rightApproxSame, { on: "id" })), []);
+  const leftApprox = rightSrc.groupBy("id").agg((r) => ({ l_approx: r.y.nunique({ approx: true }), exact_c: count() }));
+  assert.deepEqual(approxOf(leftApprox.semiJoin(rightApproxSame, { on: "id" })), ["l_approx"]);
+  assert.deepEqual(approxOf(leftApprox.antiJoin(rightApproxSame, { on: "id" })), ["l_approx"]);
+
+  // 4. fullJoin merges join keys: approximate right join key taints merged key, non-key still remaps accurately.
+  const leftFull = tableRef("ap", "lf", { k: t.UInt64, metric: t.UInt64 });
+  const rightFull = rightSrc.groupBy("id").agg((r) => ({ k: r.y.nunique({ approx: true }), metric: r.y.nunique({ approx: true }) }));
+  assert.deepEqual(approxOf(leftFull.fullJoin(rightFull, { on: "k" })), ["k", "metric_right"]);
+
+  // 5. asofJoin remaps colliding right approx column without tainting left's exact column.
+  const rightAsof = rightSrc.groupBy("id", "ts").agg((r) => ({ metric: r.y.nunique({ approx: true }) }));
+  assert.deepEqual(approxOf(leftBase.asofJoin(rightAsof, { on: "id", time: "ts" })), ["metric_right"]);
+
+  // 6. unpivot propagates approximation from any melted approx column to `valueAs`, never to `nameAs`, keeping untouched approx cols.
+  const aggWide = rightSrc.groupBy("id").agg((r) => ({
+    exact_a: r.x.mean(),
+    exact_b: r.x.max(),
+    approx_q: r.x.quantile(0.95, { approx: true }),
+    keep_approx: r.y.nunique({ approx: true }),
+  }));
+  assert.deepEqual(
+    approxOf(aggWide.unpivot({ columns: ["exact_a", "approx_q"], nameAs: "metric_name", valueAs: "metric_val" })),
+    ["keep_approx", "metric_val"],
+  );
+  assert.deepEqual(
+    approxOf(aggWide.unpivot({ columns: ["exact_a", "exact_b"], nameAs: "metric_name", valueAs: "metric_val" })),
+    ["approx_q", "keep_approx"],
+  );
+
+  // 7. explode propagates approximation from approximate array column to `as` and preserves unaffected columns.
+  const aggArr = rightSrc.groupBy("id").agg((r) => ({
+    qs: r.x.quantiles([0.5, 0.9], { approx: true }),
+    exact_arr: r.x.quantiles([0.5, 0.9]),
+    keep_approx: r.y.nunique({ approx: true }),
+  }));
+  assert.deepEqual(approxOf(aggArr.explode("qs", { as: "q" })), ["qs", "keep_approx", "q"]);
+  assert.deepEqual(approxOf(aggArr.explode("qs", { as: "q" }).drop("qs")), ["keep_approx", "q"]);
+  assert.deepEqual(approxOf(aggArr.explode("qs")), ["qs", "keep_approx"]);
+  assert.deepEqual(approxOf(aggArr.explode("exact_arr", { as: "eq" })), ["qs", "keep_approx"]);
+});
+
+test("S10, S20, L7 [fixture]: asofJoin() defaults tieBreak to unique from algebraically proved uniqueness and emits zero assumed ledger entries (#663, L-07)", () => {
+  const { trades, quotes } = tables();
+  const provedGrouped = quotes.groupBy(["sym", "ts"]).agg((r: any) => ({ bid: r.bid.max() }));
+  const provedDedup = quotes.select("sym", "ts", "bid").distinct().sortBy("sym", "ts", "bid").dedup("sym", "ts");
+  const provedLatest = quotes.select("sym", "ts", "bid").distinct().latestBy({ key: ["sym", "ts"], orderBy: "bid" });
+  const provedResampled = quotes.resample("1m", { on: "ts", by: "sym" }).agg((r: any) => ({ bid: r.bid.max() }));
+  const provedPinned = quotes.filter((r: any) => r.sym.eq("AAPL")).groupBy(["sym", "ts"]).agg((r: any) => ({ bid: r.bid.max() }));
+
+  // Omitted tieBreak defaults to "unique" with zero assumed ledger entries and zero A-NONUNIQUE-ORDER.
+  for (const [label, rightFrame, opts] of [
+    ["groupBy(sym, ts)", provedGrouped, { on: "sym", time: "ts", suffix: "_q" }],
+    ["dedup(sym, ts)", provedDedup, { on: "sym", time: "ts", suffix: "_q" }],
+    ["latestBy(sym, ts)", provedLatest, { on: "sym", time: "ts", suffix: "_q" }],
+    ["resample(1m, by: sym)", provedResampled, { on: "sym", time: "ts", suffix: "_q" }],
+    ["pinned sym + groupBy", provedPinned, { time: "ts", suffix: "_q" }],
+  ] as const) {
+    const joined = trades.asofJoin(rightFrame, opts);
+    assert.equal((joined.toIR().root as any).tieBreak, "unique", `${label}: defaults tieBreak to "unique"`);
+    assert.equal(compiled(joined), "SQL", `${label}: compiles`);
+    assert.deepEqual(joined.advise().filter((a: { code: string }) => a.code === "A-NONUNIQUE-ORDER"), [], `${label}: no A-NONUNIQUE-ORDER`);
+    assert.deepEqual(joined.ledger().entries, [], `${label}: zero assumed ledger entries`);
+    assert.doesNotThrow(() => seal({ q: joined }, { target: "handlers", noAssumptions: true }), `${label}: passes seal({ noAssumptions: true })`);
+    const reloaded = (catalog(snapshot(NONE, NONE)) as any).frame(read(joined));
+    assert.deepEqual(reloaded.ledger().entries, [], `${label}: reloaded IR keeps zero assumptions`);
+  }
+
+  // Explicit tieBreak: "unique" on proved or checked right frame logs zero assumed tieBreak entries.
+  const explicitProved = trades.asofJoin(provedGrouped, { on: "sym", time: "ts", tieBreak: "unique", suffix: "_q" });
+  assert.deepEqual(explicitProved.ledger().entries, []);
+  const checkedRight = quotes.expect(law.unique("sym", "ts"), { check: true });
+  const explicitChecked = trades.asofJoin(checkedRight, { on: "sym", time: "ts", tieBreak: "unique", suffix: "_q" });
+  assert.deepEqual(explicitChecked.ledger().entries, []);
+
+  // Unproved right frame with explicit tieBreak: "unique" or role-only uniqueOrder STILL records assumed tieBreak entry.
+  const unprovedExplicit = trades.asofJoin(quotes, { on: "sym", time: "ts", tieBreak: "unique", suffix: "_q" });
+  assert.deepEqual(unprovedExplicit.ledger().entries.map((e: { source: string }) => e.source), ["tieBreak"]);
+  const roleOrdQuotes = tables({}, {}, { inferred: {}, annotated: { entityKeys: ["sym"], eventTime: "ts", uniqueOrder: true } }).quotes;
+  const roleDefaulted = trades.asofJoin(roleOrdQuotes, { on: "sym", time: "ts", suffix: "_q" });
+  assert.deepEqual(roleDefaulted.ledger().entries.map((e: { source: string }) => e.source), ["tieBreak"]);
+
+  // LocalFrame parity for L-07.
+  const localT = toLocal(
+    fromRows([{ sym: "AAPL", ts: new Date("2026-01-01T00:01:00Z"), px: 100 }], { columns: { sym: t.String, ts: t.DateTime("UTC"), px: t.Float64 } }),
+  );
+  const localQ = toLocal(
+    fromRows([{ sym: "AAPL", ts: new Date("2026-01-01T00:00:00Z"), bid: 99 }], { columns: { sym: t.String, ts: t.DateTime("UTC"), bid: t.Float64 } }),
+  ).groupBy("sym", "ts").agg((r) => ({ bid: r.bid.max() }));
+  const localAsof = localT.asofJoin(localQ, { on: "sym", time: "ts", suffix: "_q" });
+  assert.deepEqual(localAsof.ledger().entries, []);
+  assert.deepEqual(localAsof.advise().filter((a) => a.code === "A-NONUNIQUE-ORDER"), []);
+});
