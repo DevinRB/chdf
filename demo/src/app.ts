@@ -1904,8 +1904,13 @@ class PlaygroundApp {
       return;
     }
 
-    const { key, entry } = pickSampleForOutcome(compile);
-    const sampleTable = buildSampleTable(entry, key);
+    const localTable = compile?.action?.kind === "local" ? compile.action.table : null;
+    const sampleTable =
+      localTable ??
+      (() => {
+        const { key, entry } = pickSampleForOutcome(compile);
+        return buildSampleTable(entry, key);
+      })();
     const rows: Record<string, unknown>[] = [];
     for (const r of sampleTable.rows()) rows.push(r);
 
@@ -1925,11 +1930,19 @@ class PlaygroundApp {
       consoleText: formatTablePreview(sampleTable, { maxRows: Math.min(sampleTable.numRows, 25) }),
     };
 
-    this.#setTelemetry({
-      mode: "offline",
-      sampleRows: sampleTable.numRows,
-      compileMs: compile?.compileMs ?? 0,
-    });
+    this.#setTelemetry(
+      localTable !== null
+        ? {
+            mode: "local",
+            resultRows: sampleTable.numRows,
+            elapsedMs: compile?.compileMs ?? 0,
+          }
+        : {
+            mode: "offline",
+            sampleRows: sampleTable.numRows,
+            compileMs: compile?.compileMs ?? 0,
+          },
+    );
     this.#renderResultsPanel();
     this.#renderConsolePanel();
     this.#checkActiveLessonCompletion();

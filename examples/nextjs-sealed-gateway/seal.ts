@@ -60,5 +60,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   if (output.signature) {
     writeFileSync(new URL("./manifest.sig", import.meta.url), `${JSON.stringify(output.signature, null, 2)}\n`, "utf8");
   }
-  console.log(`Sealed ${output.manifest.queries.length} endpoint(s) into manifest.json and endpoints.json.`);
+  if (output.endpointsSignature) {
+    writeFileSync(new URL("./endpoints.sig", import.meta.url), `${JSON.stringify(output.endpointsSignature, null, 2)}\n`, "utf8");
+  }
+  const sigNote = output.endpointsSignature ? " (plus manifest.sig and endpoints.sig)" : "";
+  console.log(`Sealed ${output.manifest.queries.length} endpoint(s) into manifest.json and endpoints.json${sigNote}.`);
 }
