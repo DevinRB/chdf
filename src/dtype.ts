@@ -141,9 +141,67 @@ export function formatUuidBytes(buf: Uint8Array, offset: number): string {
   return `${b(7)}${b(6)}${b(5)}${b(4)}-${b(3)}${b(2)}-${b(1)}${b(0)}-${b(15)}${b(14)}-${b(13)}${b(12)}${b(11)}${b(10)}${b(9)}${b(8)}`;
 }
 
+/** Standard RFC-4122 big-endian 16-byte UUID formatter (ArrowStream and local storage layout). */
+export function formatUuidBigEndian(buf: Uint8Array, offset: number): string {
+  const b = (i: number): string => HEX[buf[offset + i]!]!;
+  return `${b(0)}${b(1)}${b(2)}${b(3)}-${b(4)}${b(5)}-${b(6)}${b(7)}-${b(8)}${b(9)}-${b(10)}${b(11)}${b(12)}${b(13)}${b(14)}${b(15)}`;
+}
+
+/** Parse a canonical 36-char UUID string into 16 big-endian bytes at `out[offset..]`. */
+export function writeUuidBigEndian(uuid: string, out: Uint8Array, offset: number): void {
+  let idx = 0;
+  for (let i = 0; i < uuid.length && idx < 16; i++) {
+    if (uuid.charCodeAt(i) === 45) continue; // '-'
+    out[offset + idx++] = parseInt(uuid.slice(i, i + 2), 16);
+    i++;
+  }
+}
+
 /** Format a ClickHouse IPv4 UInt32 (little-endian on wire) as dotted quad. */
 export function formatIpv4(v: number): string {
   return `${(v >>> 24) & 255}.${(v >>> 16) & 255}.${(v >>> 8) & 255}.${v & 255}`;
+}
+
+/** Parse dotted-quad IPv4 text into ClickHouse's unsigned 32-bit integer representation. */
+export function parseIpv4(text: string): number {
+  const p = text.split(".");
+  return (((Number(p[0]) & 255) << 24) | ((Number(p[1]) & 255) << 16) | ((Number(p[2]) & 255) << 8) | (Number(p[3]) & 255)) >>> 0;
+}
+
+/** Parse an IPv6 string (canonical, expanded, compressed, or IPv4-mapped) into 16 big-endian bytes at `out[offset..]`. */
+export function writeIpv6Bytes(raw: string, out: Uint8Array, offset: number): void {
+  const [left, right] = raw.split("::");
+  const expand = (s: string | undefined): number[] => {
+    if (!s) return [];
+    const groups: number[] = [];
+    for (const part of s.split(":")) {
+      if (part.includes(".")) {
+        const q = part.split(".").map(Number);
+        groups.push(((q[0]! & 255) << 8) | (q[1]! & 255), ((q[2]! & 255) << 8) | (q[3]! & 255));
+      } else if (part) groups.push(parseInt(part, 16));
+    }
+    return groups;
+  };
+  const l = expand(left);
+  const r = right !== undefined ? expand(right) : [];
+  const pad = Math.max(0, 8 - l.length - r.length);
+  let g = 0;
+  for (const v of l) {
+    if (g >= 8) break;
+    out[offset + g * 2] = (v >>> 8) & 255;
+    out[offset + g * 2 + 1] = v & 255;
+    g++;
+  }
+  for (let k = 0; k < pad && g < 8; k++, g++) {
+    out[offset + g * 2] = 0;
+    out[offset + g * 2 + 1] = 0;
+  }
+  for (const v of r) {
+    if (g >= 8) break;
+    out[offset + g * 2] = (v >>> 8) & 255;
+    out[offset + g * 2 + 1] = v & 255;
+    g++;
+  }
 }
 
 /** Format 16 big-endian bytes as canonical RFC 5952 IPv6 string matching ClickHouse `toString(IPv6)`. */

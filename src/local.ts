@@ -64,7 +64,22 @@ import { BUILTIN_INFER, BUILTIN_LOCAL, commonBuiltInType } from "./builtins.ts";
 import { checkCausalPlan } from "./causal.ts";
 import { ident, userName } from "./classify.ts";
 import { registerToLocal, type ToLocalFactory } from "./codec.ts";
-import { civilDate, daysFromCivil, formatDecimal, instantISO, isDateValue, isDecimalValue, isInstantValue, parseDtype } from "./dtype.ts";
+import {
+  civilDate,
+  daysFromCivil,
+  formatDecimal,
+  formatIpv4,
+  formatIpv6Bytes,
+  formatUuidBigEndian,
+  instantISO,
+  isDateValue,
+  isDecimalValue,
+  isInstantValue,
+  parseDtype,
+  parseIpv4,
+  writeIpv6Bytes,
+  writeUuidBigEndian,
+} from "./dtype.ts";
 import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import {
   NO_PROOF,
@@ -1340,26 +1355,81 @@ export function buildColumn(info: ResultColumn, values: readonly unknown[]): Col
       readValue = (r) => new InstantValueImpl(arr[r]!, prec, tz);
       break;
     }
-    case "string":
-    case "enum":
-    case "uuid":
-    case "ipv4":
-    case "ipv6": {
-      const encoded: Uint8Array[] = new Array(n);
-      let total = 0;
-      const offsets = new Int32Array(n + 1);
+    case "enum": {
+      const labelToCode = new Map<string, number>(base.members.map(([l, c]) => [l, c]));
+      const codeToLabel = new Map<number, string>(base.members.map(([l, c]) => [c, l]));
+      const is8 = base.bits === 8;
+      const arr = is8 ? new Int8Array(n) : new Int16Array(n);
       for (let i = 0; i < n; i++) {
-        const s = values[i] === null ? "" : String(values[i]);
-        const b = encodeUtf8(s);
-        encoded[i] = b;
-        offsets[i] = total;
-        total += b.length;
+        if (values[i] !== null) {
+          const v = values[i];
+          arr[i] = typeof v === "number" ? v : (labelToCode.get(String(v)) ?? 0);
+        }
       }
-      offsets[n] = total;
-      const bytes = new Uint8Array(total);
-      for (let i = 0; i < n; i++) bytes.set(encoded[i]!, offsets[i]!);
-      storage = { kind: "utf8", offsets, bytes };
-      readValue = (r) => decodeUtf8Slice(bytes, offsets[r]!, offsets[r + 1]!);
+      storage = { kind: is8 ? "int8" : "int16", values: arr } as ColumnStorage;
+      readValue = (r) => codeToLabel.get(arr[r]!) ?? String(arr[r]!);
+      break;
+    }
+    case "ipv4": {
+      const arr = new Uint32Array(n);
+      for (let i = 0; i < n; i++) {
+        if (values[i] !== null) arr[i] = parseIpv4(String(values[i]));
+      }
+      storage = { kind: "uint32", values: arr };
+      readValue = (r) => formatIpv4(arr[r]!);
+      break;
+    }
+    case "ipv6": {
+      const data = new Uint8Array(n * 16);
+      for (let i = 0; i < n; i++) {
+        if (values[i] !== null) writeIpv6Bytes(String(values[i]), data, i * 16);
+      }
+      const limbs = new BigUint64Array(data.buffer);
+      storage = { kind: "wide", limbs, limbsPerValue: 2, signed: false };
+      readValue = (r) => formatIpv6Bytes(data, r * 16);
+      break;
+    }
+    case "uuid": {
+      const data = new Uint8Array(n * 16);
+      for (let i = 0; i < n; i++) {
+        if (values[i] !== null) writeUuidBigEndian(String(values[i]), data, i * 16);
+      }
+      const limbs = new BigUint64Array(data.buffer);
+      storage = { kind: "wide", limbs, limbsPerValue: 2, signed: false };
+      readValue = (r) => formatUuidBigEndian(data, r * 16);
+      break;
+    }
+    case "string": {
+      if (base.fixed !== undefined) {
+        const stride = base.fixed;
+        const bytes = new Uint8Array(n * stride);
+        const offsets = new Int32Array(n + 1);
+        for (let i = 0; i < n; i++) {
+          offsets[i + 1] = (i + 1) * stride;
+          if (values[i] !== null) {
+            const b = encodeUtf8(String(values[i]));
+            bytes.set(b.subarray(0, stride), i * stride);
+          }
+        }
+        storage = { kind: "utf8", offsets, bytes };
+        readValue = (r) => decodeUtf8Slice(bytes, offsets[r]!, offsets[r + 1]!);
+      } else {
+        const encoded: Uint8Array[] = new Array(n);
+        let total = 0;
+        const offsets = new Int32Array(n + 1);
+        for (let i = 0; i < n; i++) {
+          const s = values[i] === null ? "" : String(values[i]);
+          const b = encodeUtf8(s);
+          encoded[i] = b;
+          offsets[i] = total;
+          total += b.length;
+        }
+        offsets[n] = total;
+        const bytes = new Uint8Array(total);
+        for (let i = 0; i < n; i++) bytes.set(encoded[i]!, offsets[i]!);
+        storage = { kind: "utf8", offsets, bytes };
+        readValue = (r) => decodeUtf8Slice(bytes, offsets[r]!, offsets[r + 1]!);
+      }
       break;
     }
     default: {

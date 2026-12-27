@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import { Session } from "chdb";
 import type {
+  AnyTable,
   CatalogSnapshot,
   Codec,
   ResultColumn,
@@ -105,7 +106,7 @@ function cellKey(v: unknown): string {
 }
 
 /** Assert L4 equality of two Tables (columns name/order/typeText, numRows, every cell via get). */
-function assertTablesEqual(label: string, expected: Table, actual: Table, ordered = true): void {
+function assertTablesEqual(label: string, expected: AnyTable, actual: AnyTable, ordered = true): void {
   assert.equal(actual.numRows, expected.numRows, `${label}: numRows`);
   assert.equal(actual.columns.length, expected.columns.length, `${label}: column count`);
   for (let c = 0; c < expected.columns.length; c++) {
@@ -128,7 +129,7 @@ function assertTablesEqual(label: string, expected: Table, actual: Table, ordere
     return;
   }
   // Unordered multiset comparison.
-  const rowsOf = (tbl: Table): string[] => {
+  const rowsOf = (tbl: AnyTable): string[] => {
     const out: string[] = [];
     for (let r = 0; r < tbl.numRows; r++) {
       out.push(tbl.columns.map((c) => cellKey(tbl.col(c.name).get(r))).join("\x1f"));
@@ -1453,3 +1454,746 @@ test("L4, L5 [fixture]: Column.toFloat64Array() converts Arrow dictionary-encode
   assert.deepEqual(Array.from(unitTbl.col("huge_scale").toFloat64Array()), [1e-309, 0]);
 });
 
+test("L4, L5 [fixture]: Table.toArrow() round-trips locally-built IPv4, IPv6, Enum8, Enum16, FixedString(N), UUID, Nullable, and LowCardinality tables (#653 H-02)", async () => {
+  const { fromArrow, fromCsv, fromJson, fromNdjson, fromRows } = await import("../src/io.ts");
+  const { toLocal } = await import("../src/local.ts");
+  const { SLICE } = await import("../src/result.ts");
+
+  const schema = {
+    ip4: t.IPv4,
+    nip4: t.Nullable(t.IPv4),
+    lc_ip4: t.LowCardinality(t.IPv4),
+    lc_nip4: t.LowCardinality(t.Nullable(t.IPv4)),
+    ip6: t.IPv6,
+    nip6: t.Nullable(t.IPv6),
+    lc_ip6: t.LowCardinality(t.IPv6),
+    lc_nip6: t.LowCardinality(t.Nullable(t.IPv6)),
+    e8: t.Enum8({ a: -2, "it's, b": 0, "c)": 100 }),
+    ne8: t.Nullable(t.Enum8("open", "closed")),
+    e16: t.Enum16({ lo: -1000, hi: 1000 }),
+    ne16: t.Nullable(t.Enum16({ x: -500, y: 500 })),
+    fs: t.FixedString(4),
+    nfs: t.Nullable(t.FixedString(4)),
+    lc_fs: t.LowCardinality(t.FixedString(4)),
+    lc_nfs: t.LowCardinality(t.Nullable(t.FixedString(4))),
+    fs1: t.FixedString(1),
+    u: t.UUID,
+    nu: t.Nullable(t.UUID),
+    lc_u: t.LowCardinality(t.UUID),
+    lc_nu: t.LowCardinality(t.Nullable(t.UUID)),
+  } as const;
+
+  const inputRows = [
+    {
+      ip4: "127.0.0.1",
+      nip4: null,
+      lc_ip4: "127.0.0.1",
+      lc_nip4: null,
+      ip6: "2001:0db8:0000:0000:0000:0000:0000:0001",
+      nip6: null,
+      lc_ip6: "::1",
+      lc_nip6: null,
+      e8: "a",
+      ne8: null,
+      e16: "lo",
+      ne16: null,
+      fs: "a",
+      nfs: null,
+      lc_fs: "a",
+      lc_nfs: null,
+      fs1: "",
+      u: "550e8400-e29b-41d4-a716-446655440000",
+      nu: null,
+      lc_u: "550e8400-e29b-41d4-a716-446655440000",
+      lc_nu: null,
+    },
+    {
+      ip4: "0.0.0.0",
+      nip4: "192.168.1.10",
+      lc_ip4: "255.255.255.255",
+      lc_nip4: "10.0.0.2",
+      ip6: "::ffff:192.0.2.1",
+      nip6: "::",
+      lc_ip6: "2001:db8::",
+      lc_nip6: "fe80::1",
+      e8: "it's, b",
+      ne8: "open",
+      e16: "hi",
+      ne16: "x",
+      fs: "bc",
+      nfs: "é",
+      lc_fs: "wxyz",
+      lc_nfs: "a\0b",
+      fs1: "q",
+      u: "6BA7B810-9DAD-11D1-80B4-00C04FD430C8",
+      nu: "01020304-0506-0708-090a-0b0c0d0e0f10",
+      lc_u: "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+      lc_nu: "01020304-0506-0708-090a-0b0c0d0e0f10",
+    },
+    {
+      ip4: "255.255.255.255",
+      nip4: "127.0.0.1",
+      lc_ip4: "127.0.0.1",
+      lc_nip4: "10.0.0.2",
+      ip6: "2001:db8:1:2:3:4:5:6",
+      nip6: "2001:db8::8a2e:370:7334",
+      lc_ip6: "::1",
+      lc_nip6: "fe80::1",
+      e8: "c)",
+      ne8: "closed",
+      e16: "lo",
+      ne16: "y",
+      fs: "wxyz",
+      nfs: "",
+      lc_fs: "a",
+      lc_nfs: "z",
+      fs1: "\0",
+      u: "ffffffff-ffff-ffff-ffff-ffffffffffff",
+      nu: "550e8400-e29b-41d4-a716-446655440000",
+      lc_u: "550e8400-e29b-41d4-a716-446655440000",
+      lc_nu: null,
+    },
+  ];
+
+  // 1. fromRows -> toArrow -> fromArrow
+  const tbl = fromRows(inputRows, { columns: schema });
+  assert.equal(tbl.col("ip4").storage.kind, "uint32");
+  assert.equal(tbl.col("ip6").storage.kind, "wide");
+  assert.equal(tbl.col("e8").storage.kind, "int8");
+  assert.equal(tbl.col("e16").storage.kind, "int16");
+  assert.equal(tbl.col("u").storage.kind, "wide");
+
+  const rtRows = fromArrow(tbl.toArrow());
+  assertTablesEqual("fromRows->toArrow->fromArrow", tbl, rtRows, true);
+  assert.deepEqual(rtRows.col("ip4").toArray(), ["127.0.0.1", "0.0.0.0", "255.255.255.255"]);
+  assert.deepEqual(rtRows.col("nip4").toArray(), [null, "192.168.1.10", "127.0.0.1"]);
+  assert.deepEqual(rtRows.col("lc_ip4").toArray(), ["127.0.0.1", "255.255.255.255", "127.0.0.1"]);
+  assert.deepEqual(rtRows.col("lc_nip4").toArray(), [null, "10.0.0.2", "10.0.0.2"]);
+  assert.deepEqual(rtRows.col("ip6").toArray(), ["2001:db8::1", "::ffff:192.0.2.1", "2001:db8:1:2:3:4:5:6"]);
+  assert.deepEqual(rtRows.col("nip6").toArray(), [null, "::", "2001:db8::8a2e:370:7334"]);
+  assert.deepEqual(rtRows.col("lc_ip6").toArray(), ["::1", "2001:db8::", "::1"]);
+  assert.deepEqual(rtRows.col("lc_nip6").toArray(), [null, "fe80::1", "fe80::1"]);
+  assert.deepEqual(rtRows.col("e8").toArray(), ["a", "it's, b", "c)"]);
+  assert.deepEqual(rtRows.col("ne8").toArray(), [null, "open", "closed"]);
+  assert.deepEqual(rtRows.col("e16").toArray(), ["lo", "hi", "lo"]);
+  assert.deepEqual(rtRows.col("ne16").toArray(), [null, "x", "y"]);
+  assert.deepEqual(rtRows.col("fs").toArray(), ["a\0\0\0", "bc\0\0", "wxyz"]);
+  assert.deepEqual(rtRows.col("nfs").toArray(), [null, "é\0\0", "\0\0\0\0"]);
+  assert.deepEqual(rtRows.col("lc_fs").toArray(), ["a\0\0\0", "wxyz", "a\0\0\0"]);
+  assert.deepEqual(rtRows.col("lc_nfs").toArray(), [null, "a\0b\0", "z\0\0\0"]);
+  assert.deepEqual(rtRows.col("fs1").toArray(), ["\0", "q", "\0"]);
+  assert.deepEqual(rtRows.col("u").toArray(), [
+    "550e8400-e29b-41d4-a716-446655440000",
+    "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+    "ffffffff-ffff-ffff-ffff-ffffffffffff",
+  ]);
+  assert.deepEqual(rtRows.col("lc_nu").toArray(), [null, "01020304-0506-0708-090a-0b0c0d0e0f10", null]);
+
+  // 2. toLocal -> toArrow -> fromArrow (both direct toLocal(rows) and filtered/sorted LocalFrame)
+  const localDirect = fromArrow(toLocal(inputRows, schema).toArrow());
+  assertTablesEqual("toLocal(rows)->toArrow->fromArrow", tbl, localDirect, true);
+  const localQuery = toLocal(tbl).filter((r) => r.e8.ne("it's, b")).sortBy("ip4");
+  const localCollected = localQuery.collect();
+  const localRt = fromArrow(localQuery.toArrow());
+  assertTablesEqual("toLocal(tbl).filter.sortBy->toArrow->fromArrow", localCollected, localRt, true);
+
+  // 3. fromCsv / fromJson / fromNdjson -> toArrow -> fromArrow
+  const csvSchema = { ip4: t.IPv4, ip6: t.IPv6, e8: t.Enum8("a", "b"), fs: t.FixedString(4), lc_ip4: t.LowCardinality(t.IPv4) } as const;
+  const fromCsvTbl = fromCsv("ip4,ip6,e8,fs,lc_ip4\n127.0.0.1,2001:db8::1,a,hi,10.0.0.1\n192.0.2.5,::1,b,xy,127.0.0.1", { columns: csvSchema });
+  assertTablesEqual("fromCsv->toArrow->fromArrow", fromCsvTbl, fromArrow(fromCsvTbl.toArrow()), true);
+  const fromJsonTbl = fromJson(JSON.stringify(inputRows), { columns: schema });
+  assertTablesEqual("fromJson->toArrow->fromArrow", tbl, fromArrow(fromJsonTbl.toArrow()), true);
+  const fromNdjsonTbl = fromNdjson(inputRows.map((r) => JSON.stringify(r)).join("\n"), { columns: schema });
+  assertTablesEqual("fromNdjson->toArrow->fromArrow", tbl, fromArrow(fromNdjsonTbl.toArrow()), true);
+
+  // 4. Empty (0-row) table & SLICE prefix table round-trip
+  const emptyTbl = fromRows([], { columns: schema });
+  assertTablesEqual("empty->toArrow->fromArrow", emptyTbl, fromArrow(emptyTbl.toArrow()), true);
+  const slicedTbl = (tbl as unknown as Record<symbol, (n: number) => TableImpl>)[SLICE]!(2) as unknown as AnyTable;
+  assertTablesEqual("sliced->toArrow->fromArrow", slicedTbl, fromArrow(slicedTbl.toArrow()), true);
+
+  // 5. Defensive encodeStorage() fallback when TableImpl holds utf8 storage for IPv4/IPv6/Enum/FixedString/UUID (incl. dictionary)
+  const encUtf8 = (items: readonly string[]) => {
+    const te = new TextEncoder();
+    const parts = items.map((s) => te.encode(s));
+    const offsets = new Int32Array(items.length + 1);
+    let total = 0;
+    for (let i = 0; i < parts.length; i++) {
+      offsets[i] = total;
+      total += parts[i]!.length;
+    }
+    offsets[items.length] = total;
+    const bytes = new Uint8Array(total);
+    for (let i = 0; i < parts.length; i++) bytes.set(parts[i]!, offsets[i]!);
+    return { kind: "utf8" as const, offsets, bytes };
+  };
+  const legacyTbl = new TableImpl(2, [
+    {
+      info: { name: "ip4", typeText: "IPv4", dtype: { kind: "ipv4" } },
+      length: 2, nullCount: 0, storage: encUtf8(["127.0.0.1", "10.0.0.5"]),
+      readValue: (r) => (r === 0 ? "127.0.0.1" : "10.0.0.5"),
+    },
+    {
+      info: { name: "ip6", typeText: "IPv6", dtype: { kind: "ipv6" } },
+      length: 2, nullCount: 0, storage: encUtf8(["2001:db8::1", "::ffff:192.0.2.1"]),
+      readValue: (r) => (r === 0 ? "2001:db8::1" : "::ffff:192.0.2.1"),
+    },
+    {
+      info: { name: "e8", typeText: "Enum8('a' = -2, 'b' = 5)", dtype: { kind: "enum", bits: 8, members: [["a", -2], ["b", 5]] } },
+      length: 2, nullCount: 0, storage: encUtf8(["a", "b"]),
+      readValue: (r) => (r === 0 ? "a" : "b"),
+    },
+    {
+      info: { name: "fs", typeText: "FixedString(4)", dtype: { kind: "string", fixed: 4 } },
+      length: 2, nullCount: 0, storage: encUtf8(["a", "bc"]),
+      readValue: (r) => (r === 0 ? "a\0\0\0" : "bc\0\0"),
+    },
+    {
+      info: { name: "lc_u", typeText: "LowCardinality(UUID)", dtype: { kind: "lowCardinality", inner: { kind: "uuid" } } },
+      length: 2, nullCount: 0,
+      storage: { kind: "dictionary", codes: new Int8Array([0, 1]), dictionary: encUtf8(["550e8400-e29b-41d4-a716-446655440000", "6ba7b810-9dad-11d1-80b4-00c04fd430c8"]) },
+      readValue: (r) => (r === 0 ? "550e8400-e29b-41d4-a716-446655440000" : "6ba7b810-9dad-11d1-80b4-00c04fd430c8"),
+    },
+  ], META);
+  const legacyRt = decodeArrowStream(legacyTbl.toArrow(), META);
+  assertTablesEqual("legacy-utf8-storage->toArrow->decode", legacyTbl as unknown as AnyTable, legacyRt, true);
+});
+
+test("L4, L5 [fixture]: Table.toArrow() preserves LowCardinality(UUID), LowCardinality(Nullable(UUID)), and other LowCardinality(T) dictionary values from ClickHouse (#653 H-03)", async () => {
+  const lcSql = `
+    SELECT
+      toLowCardinality(reinterpretAsUUID(concat(reinterpretAsString(cityHash64(number % 5, 11)), reinterpretAsString(cityHash64(number % 5, 12))))) AS lc_uuid,
+      toLowCardinality(if(number % 3 = 0, CAST(NULL AS Nullable(UUID)), reinterpretAsUUID(concat(reinterpretAsString(cityHash64(number % 7, 13)), reinterpretAsString(cityHash64(number % 7, 14)))))) AS lc_nuuid,
+      toLowCardinality(CAST(NULL AS Nullable(UUID))) AS lc_all_null_uuid,
+      toLowCardinality(toIPv4(toUInt32(cityHash64(number % 5, 15)))) AS lc_ip4,
+      toLowCardinality(if(number % 4 = 0, NULL, toIPv4(toUInt32(cityHash64(number % 5, 16))))) AS lc_nip4,
+      toLowCardinality(toIPv6(concat('2001:db8::', lower(hex(toUInt16(cityHash64(number % 5, 17))))))) AS lc_ip6,
+      toLowCardinality(if(number % 4 = 0, NULL, toIPv6(concat('fe80::', lower(hex(toUInt16(cityHash64(number % 5, 18)))))))) AS lc_nip6,
+      toLowCardinality(toFixedString(substring(toString(cityHash64(number % 5, 19)), 1, number % 5), 4)) AS lc_fs,
+      toLowCardinality(if(number % 3 = 0, NULL, toFixedString(substring(toString(cityHash64(number % 5, 20)), 1, 2), 4))) AS lc_nfs,
+      toLowCardinality(toDate(19000 + (number % 5))) AS lc_date,
+      toLowCardinality(toDate32(toInt32(number % 5) * 100 - 1000)) AS lc_date32,
+      toLowCardinality(toDateTime(1700000000 + (number % 5) * 60, 'UTC')) AS lc_dt
+    FROM numbers(25)
+  `;
+
+  // 1. Multi-batch and single-batch with dictionary=1, plus dictionary=0 and 0-row table.
+  for (const rowCount of [25, 0]) {
+    const q = lcSql.replace("numbers(25)", `numbers(${rowCount})`);
+    const rbTbl = decodeRowBinary(await runner.queryBytes(q, "RowBinaryWithNamesAndTypes"), META);
+    for (const [label, settings] of [
+      ["dict_multibatch", { output_format_arrow_compression_method: "none", output_format_arrow_low_cardinality_as_dictionary: "1", max_block_size: "6" }],
+      ["dict_single", { output_format_arrow_compression_method: "none", output_format_arrow_low_cardinality_as_dictionary: "1" }],
+      ["no_dict", { output_format_arrow_compression_method: "none", output_format_arrow_low_cardinality_as_dictionary: "0" }],
+    ] as const) {
+      const arBytes = await runner.queryBytes(q, "ArrowStream", {}, settings);
+      const arTbl = decodeArrowStream(arBytes, META, rbTbl.columns);
+      if (label !== "no_dict") {
+        assert.equal(arTbl.col("lc_uuid").storage.kind, "dictionary", `${label} lc_uuid dictionary storage`);
+        assert.equal(arTbl.col("lc_nuuid").storage.kind, "dictionary", `${label} lc_nuuid dictionary storage`);
+      }
+      assertTablesEqual(`lc/${rowCount}/${label}`, rbTbl, arTbl, true);
+      const rtTbl = decodeArrowStream(arTbl.toArrow(), META);
+      assertTablesEqual(`lc/${rowCount}/${label}/toArrow`, rbTbl, rtTbl, true);
+      if (rowCount > 0) {
+        for (let r = 0; r < rowCount; r++) {
+          assert.notEqual(rtTbl.col("lc_uuid").get(r), "00000000-0000-0000-0000-000000000000", `${label} row ${r} must not be zeroed`);
+          if (r % 3 !== 0) {
+            assert.notEqual(rtTbl.col("lc_nuuid").get(r), "00000000-0000-0000-0000-000000000000", `${label} nullable row ${r} must not be zeroed`);
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Streaming createArrowBatchDecoder with delta dictionaries on LowCardinality(UUID) -> batch.toArrow().
+  const deltaBytes = await runner.queryBytes(lcSql, "ArrowStream", {}, {
+    output_format_arrow_compression_method: "none",
+    output_format_arrow_low_cardinality_as_dictionary: "1",
+    max_block_size: "5",
+  });
+  const rbFull = decodeRowBinary(await runner.queryBytes(lcSql, "RowBinaryWithNamesAndTypes"), META);
+  const streamDec = createArrowBatchDecoder(META, rbFull.columns);
+  const streamed: Table[] = [];
+  for (let off = 0; off < deltaBytes.byteLength; off += 64) {
+    streamed.push(...streamDec.push(deltaBytes.subarray(off, Math.min(off + 64, deltaBytes.byteLength))));
+  }
+  streamDec.finish();
+  assert.ok(streamed.length >= 2);
+  let rowOff = 0;
+  for (const batch of streamed) {
+    const rtBatch = decodeArrowStream(batch.toArrow(), META);
+    assertTablesEqual(`streamed-lc-batch-${rowOff}`, batch, rtBatch, true);
+    for (let r = 0; r < batch.numRows; r++, rowOff++) {
+      assert.equal(rtBatch.col("lc_uuid").get(r), rbFull.col("lc_uuid").get(rowOff));
+      assert.equal(rtBatch.col("lc_nuuid").get(r), rbFull.col("lc_nuuid").get(rowOff));
+    }
+  }
+  assert.equal(rowOff, 25);
+
+  // 3. Dictionary-encoded Enum8, Decimal(18, 4), and DateTime64(2, 'UTC') via Table.toArrow() round-trip.
+  const { Type, TimeUnit, tableToIPC } = await import("@uwdata/flechette");
+  const enumDictType = {
+    typeId: Type.Dictionary, id: 0,
+    dictionary: { typeId: Type.Int, bitWidth: 8, signed: true },
+    indices: { typeId: Type.Int, bitWidth: 8, signed: true },
+    ordered: false,
+  };
+  const decDictType = {
+    typeId: Type.Dictionary, id: 1,
+    dictionary: { typeId: Type.Decimal, precision: 18, scale: 4, bitWidth: 128 },
+    indices: { typeId: Type.Int, bitWidth: 8, signed: true },
+    ordered: false,
+  };
+  const tsDictType = {
+    typeId: Type.Dictionary, id: 2,
+    dictionary: { typeId: Type.Timestamp, unit: TimeUnit.MILLISECOND, timezone: "UTC" },
+    indices: { typeId: Type.Int, bitWidth: 8, signed: true },
+    ordered: false,
+  };
+  const decLimbs = new BigUint64Array(4);
+  decLimbs[0] = 123450n; decLimbs[1] = 0n;
+  const negDec = BigInt.asUintN(128, -50000n);
+  decLimbs[2] = BigInt.asUintN(64, negDec); decLimbs[3] = negDec >> 64n;
+  const customDictIpc = tableToIPC({
+    schema: {
+      fields: [
+        { name: "e", type: enumDictType, nullable: false, metadata: new Map([["chdf:type", "LowCardinality(Enum8('a' = -2, 'b' = 7))"]]) },
+        { name: "d", type: decDictType, nullable: false, metadata: new Map([["chdf:type", "LowCardinality(Decimal(18, 4))"]]) },
+        { name: "ts", type: tsDictType, nullable: false, metadata: new Map([["chdf:type", "LowCardinality(DateTime64(2, 'UTC'))"]]) },
+      ],
+      metadata: null,
+    },
+    children: [
+      {
+        type: enumDictType,
+        data: [{
+          type: enumDictType, length: 2, nullCount: 0, validity: new Uint8Array(0), values: new Int8Array([0, 1]),
+          dictionary: { type: enumDictType.dictionary, data: [{ type: enumDictType.dictionary, length: 2, nullCount: 0, validity: new Uint8Array(0), values: new Int8Array([-2, 7]) }] },
+        }],
+      },
+      {
+        type: decDictType,
+        data: [{
+          type: decDictType, length: 2, nullCount: 0, validity: new Uint8Array(0), values: new Int8Array([0, 1]),
+          dictionary: { type: decDictType.dictionary, data: [{ type: decDictType.dictionary, length: 2, nullCount: 0, validity: new Uint8Array(0), values: decLimbs }] },
+        }],
+      },
+      {
+        type: tsDictType,
+        data: [{
+          type: tsDictType, length: 2, nullCount: 0, validity: new Uint8Array(0), values: new Int8Array([0, 1]),
+          dictionary: { type: tsDictType.dictionary, data: [{ type: tsDictType.dictionary, length: 2, nullCount: 0, validity: new Uint8Array(0), values: new BigInt64Array([1_700_000_000_120n, 1_700_000_001_340n]) }] },
+        }],
+      },
+    ],
+  } as any, { format: "stream" })!;
+  const customDecoded = decodeArrowStream(customDictIpc, META);
+  const customRt = decodeArrowStream(customDecoded.toArrow(), META);
+  assertTablesEqual("custom-dict->toArrow->decode", customDecoded, customRt, true);
+  assert.deepEqual(customRt.col("e").toArray(), ["a", "b"]);
+  assert.deepEqual(customRt.col("d").toArray().map(String), ["12.3450", "-5.0000"]);
+  assert.deepEqual(customRt.col("ts").toArray().map(String), ["2023-11-14T22:13:20.12Z", "2023-11-14T22:13:21.34Z"]);
+});
+
+test("L4, L5 [fixture]: decodeArrowBatches() accurately decodes sliced Arrow IPC List, LargeList, and Map batches with offsets[0] > 0 (#653 H-04)", async () => {
+  const { Type, tableToIPC } = await import("@uwdata/flechette");
+  const EMPTY = new Uint8Array(0);
+  const te = new TextEncoder();
+
+  const makeUtf8Batch = (strings: readonly string[], validity?: Uint8Array, nullCount = 0) => {
+    const parts = strings.map((s) => te.encode(s));
+    const offsets = new Int32Array(strings.length + 1);
+    let total = 0;
+    for (let i = 0; i < parts.length; i++) {
+      offsets[i] = total;
+      total += parts[i]!.length;
+    }
+    offsets[strings.length] = total;
+    const values = new Uint8Array(total);
+    for (let i = 0; i < parts.length; i++) values.set(parts[i]!, offsets[i]!);
+    return { type: { typeId: Type.Utf8 }, length: strings.length, nullCount, validity: validity ?? EMPTY, offsets, values };
+  };
+
+  const int32Type = { typeId: Type.Int, bitWidth: 32, signed: true };
+  const utf8Type = { typeId: Type.Utf8 };
+  const boolType = { typeId: Type.Bool };
+  const fs4Type = { typeId: Type.FixedSizeBinary, stride: 4 };
+  const dec128Type = { typeId: Type.Decimal, precision: 18, scale: 2, bitWidth: 128 };
+  const dictStrType = {
+    typeId: Type.Dictionary, id: 0,
+    dictionary: utf8Type,
+    indices: { typeId: Type.Int, bitWidth: 8, signed: true },
+    ordered: false,
+  };
+  const structType = {
+    typeId: Type.Struct,
+    children: [
+      { name: "a", type: int32Type, nullable: false, metadata: null },
+      { name: "b", type: utf8Type, nullable: true, metadata: null },
+    ],
+  };
+
+  const listOf = (itemType: any, itemNullable = false) => ({
+    typeId: Type.List,
+    children: [{ name: "item", type: itemType, nullable: itemNullable, metadata: null }],
+  });
+  const largeListOf = (itemType: any, itemNullable = false) => ({
+    typeId: Type.LargeList,
+    children: [{ name: "item", type: itemType, nullable: itemNullable, metadata: null }],
+  });
+  const mapOf = (keyType: any, valType: any, valNullable = false) => ({
+    typeId: Type.Map,
+    keysSorted: false,
+    children: [{
+      name: "entries",
+      type: {
+        typeId: Type.Struct,
+        children: [
+          { name: "key", type: keyType, nullable: false, metadata: null },
+          { name: "value", type: valType, nullable: valNullable, metadata: null },
+        ],
+      },
+      nullable: false,
+      metadata: null,
+    }],
+  });
+
+  // 1. Single-batch sliced List (various child types + non-byte-aligned Bool/Nullable offsets), LargeList, and Map.
+  const listIntType = listOf(int32Type);
+  const listNullIntType = listOf(int32Type, true);
+  const listBoolType = listOf(boolType);
+  const listStrType = listOf(utf8Type);
+  const listFsType = listOf(fs4Type);
+  const listDecType = listOf(dec128Type);
+  const listDictType = listOf(dictStrType);
+  const listStructType = listOf(structType);
+  const largeListIntType = largeListOf(int32Type);
+  const mapStrIntType = mapOf(utf8Type, int32Type, true);
+
+  // Bool child with 11 bits: [F, T, F, T, F, T, T, F, T, F, T] -> sliced [3, 9) = [T, F, T, T, F, T]
+  const boolBits = new Uint8Array([0b01101010, 0b00000101]);
+  // Nullable Int32 child with 10 elements: valid bits [0, 1, 0, 1, 0, 1, 1, 0, 1, 0] -> sliced [3, 8) = [30, null, 50, 60, null]
+  const nullIntValid = new Uint8Array([0b01101010, 0b00000001]);
+  const decBuf = new BigUint64Array(10); // 5 Decimal(18, 2): 100, 200, 300, 400, 500
+  for (let i = 0; i < 5; i++) decBuf[i * 2] = BigInt((i + 1) * 100);
+  const dictValues = makeUtf8Batch(["d0", "d1", "d2"]);
+  const mapValValid = new Uint8Array([0b010110]); // 6 entries: valid at 1, 2, 4; null at 0, 3, 5 -> slice [2, 5) = valid, null, valid
+
+  const singleSlicedIpc = tableToIPC({
+    schema: {
+      fields: [
+        { name: "l_i32", type: listIntType, nullable: true, metadata: null },
+        { name: "l_ni32", type: listNullIntType, nullable: false, metadata: null },
+        { name: "l_bool", type: listBoolType, nullable: false, metadata: null },
+        { name: "l_str", type: listStrType, nullable: false, metadata: null },
+        { name: "l_fs", type: listFsType, nullable: false, metadata: null },
+        { name: "l_dec", type: listDecType, nullable: false, metadata: null },
+        { name: "l_dict", type: listDictType, nullable: false, metadata: null },
+        { name: "l_struct", type: listStructType, nullable: false, metadata: null },
+        { name: "ll_i32", type: largeListIntType, nullable: false, metadata: null },
+        { name: "m_si", type: mapStrIntType, nullable: true, metadata: null },
+      ],
+      metadata: null,
+    },
+    children: [
+      {
+        // 3 rows: [30], null (with non-empty underlying span [3, 4)!), [50, 60] from child [10..80]
+        type: listIntType,
+        data: [{
+          type: listIntType, length: 3, nullCount: 1, validity: new Uint8Array([0b101]),
+          offsets: new Int32Array([2, 3, 4, 6]),
+          children: [{ type: int32Type, length: 8, nullCount: 0, validity: EMPTY, values: new Int32Array([10, 20, 30, 40, 50, 60, 70, 80]) }],
+        }],
+      },
+      {
+        // Sliced at non-byte-aligned startOff = 3, endOff = 8
+        type: listNullIntType,
+        data: [{
+          type: listNullIntType, length: 3, nullCount: 0, validity: EMPTY,
+          offsets: new Int32Array([3, 5, 5, 8]),
+          children: [{ type: int32Type, length: 10, nullCount: 5, validity: nullIntValid, values: new Int32Array([0, 10, 20, 30, 40, 50, 60, 70, 80, 90]) }],
+        }],
+      },
+      {
+        // Bool child sliced at non-byte-aligned startOff = 3, endOff = 9
+        type: listBoolType,
+        data: [{
+          type: listBoolType, length: 3, nullCount: 0, validity: EMPTY,
+          offsets: new Int32Array([3, 5, 6, 9]),
+          children: [{ type: boolType, length: 11, nullCount: 0, validity: EMPTY, values: boolBits }],
+        }],
+      },
+      {
+        // Utf8 child sliced [2, 5)
+        type: listStrType,
+        data: [{
+          type: listStrType, length: 3, nullCount: 0, validity: EMPTY,
+          offsets: new Int32Array([2, 3, 5, 5]),
+          children: [makeUtf8Batch(["skip0", "skip1", "alpha", "beta", "gamma", "skip5"])],
+        }],
+      },
+      {
+        // FixedSizeBinary(4) child sliced [1, 4)
+        type: listFsType,
+        data: [{
+          type: listFsType, length: 3, nullCount: 0, validity: EMPTY,
+          offsets: new Int32Array([1, 2, 4, 4]),
+          children: [{ type: fs4Type, length: 5, nullCount: 0, validity: EMPTY, values: te.encode("0000aaaaBBBBcccc9999") }],
+        }],
+      },
+      {
+        // Decimal128 child sliced [2, 4)
+        type: listDecType,
+        data: [{
+          type: listDecType, length: 3, nullCount: 0, validity: EMPTY,
+          offsets: new Int32Array([2, 3, 4, 4]),
+          children: [{ type: dec128Type, length: 5, nullCount: 0, validity: EMPTY, values: decBuf }],
+        }],
+      },
+      {
+        // Dictionary child sliced [2, 5)
+        type: listDictType,
+        data: [{
+          type: listDictType, length: 3, nullCount: 0, validity: EMPTY,
+          offsets: new Int32Array([2, 4, 5, 5]),
+          children: [{
+            type: dictStrType, length: 6, nullCount: 0, validity: EMPTY, values: new Int8Array([0, 0, 2, 1, 0, 2]),
+            dictionary: { type: utf8Type, data: [dictValues] },
+          }],
+        }],
+      },
+      {
+        // Struct child sliced [1, 4) with nullable nested field
+        type: listStructType,
+        data: [{
+          type: listStructType, length: 3, nullCount: 0, validity: EMPTY,
+          offsets: new Int32Array([1, 3, 4, 4]),
+          children: [{
+            type: structType, length: 5, nullCount: 0, validity: EMPTY,
+            children: [
+              { type: int32Type, length: 5, nullCount: 0, validity: EMPTY, values: new Int32Array([0, 1, 2, 3, 4]) },
+              makeUtf8Batch(["s0", "s1", "s2", "s3", "s4"], new Uint8Array([0b11011]), 1), // index 2 is null
+            ],
+          }],
+        }],
+      },
+      {
+        // LargeList with 64-bit offsets starting at 2n
+        type: largeListIntType,
+        data: [{
+          type: largeListIntType, length: 3, nullCount: 0, validity: EMPTY,
+          offsets: new BigInt64Array([2n, 4n, 4n, 6n]),
+          children: [{ type: int32Type, length: 7, nullCount: 0, validity: EMPTY, values: new Int32Array([0, 1, 200, 300, 400, 500, 600]) }],
+        }],
+      },
+      {
+        // Nullable Map with offsets [2, 4, 4, 5] over 6 entries (row 1 is null)
+        type: mapStrIntType,
+        data: [{
+          type: mapStrIntType, length: 3, nullCount: 1, validity: new Uint8Array([0b101]),
+          offsets: new Int32Array([2, 4, 4, 5]),
+          children: [{
+            type: mapStrIntType.children[0]!.type, length: 6, nullCount: 0, validity: EMPTY,
+            children: [
+              makeUtf8Batch(["k0", "k1", "k2", "k3", "k4", "k5"]),
+              { type: int32Type, length: 6, nullCount: 3, validity: mapValValid, values: new Int32Array([0, 10, 20, 30, 40, 50]) },
+            ],
+          }],
+        }],
+      },
+    ],
+  } as any, { format: "stream" })!;
+
+  const sDec = decodeArrowStream(singleSlicedIpc, META);
+  assert.deepEqual(sDec.col("l_i32").toArray(), [[30], null, [50, 60]]);
+  assert.deepEqual(sDec.col("l_ni32").toArray(), [[30, null], [], [50, 60, null]]);
+  assert.deepEqual(sDec.col("l_bool").toArray(), [[true, false], [true], [true, false, true]]);
+  assert.deepEqual(sDec.col("l_str").toArray(), [["alpha"], ["beta", "gamma"], []]);
+  assert.deepEqual(sDec.col("l_fs").toArray(), [["aaaa"], ["BBBB", "cccc"], []]);
+  assert.deepEqual(sDec.col("l_dec").toArray().map((a: any) => a.map(String)), [["3.00"], ["4.00"], []]);
+  assert.deepEqual(sDec.col("l_dict").toArray(), [["d2", "d1"], ["d0"], []]);
+  assert.deepEqual(sDec.col("l_struct").toArray(), [[[1, "s1"], [2, null]], [[3, "s3"]], []]);
+  assert.deepEqual(sDec.col("ll_i32").toArray(), [[200, 300], [], [400, 500]]);
+  assert.deepEqual(sDec.col("m_si").get(0), new Map<string, number | null>([["k2", 20], ["k3", null]]));
+  assert.equal(sDec.col("m_si").get(1), null);
+  assert.deepEqual(sDec.col("m_si").get(2), new Map<string, number | null>([["k4", 40]]));
+
+  // Round-trip through Table.toArrow()
+  const sRt = decodeArrowStream(sDec.toArrow(), META);
+  assertTablesEqual("sliced-single->toArrow->decode", sDec, sRt, true);
+
+  // 2. Multi-batch stream mixing empty batch, all-empty-lists batch, prefix-slice, mid-slice, suffix-slice (List & Map).
+  const mbMapType = mapOf(utf8Type, int32Type, false);
+  const multiBatchIpc = tableToIPC({
+    schema: {
+      fields: [
+        { name: "l", type: listIntType, nullable: false, metadata: null },
+        { name: "m", type: mbMapType, nullable: false, metadata: null },
+      ],
+      metadata: null,
+    },
+    children: [
+      {
+        type: listIntType,
+        data: [
+          // Batch 0: empty batch (length 0)
+          { type: listIntType, length: 0, nullCount: 0, validity: EMPTY, offsets: new Int32Array([2]), children: [{ type: int32Type, length: 4, nullCount: 0, validity: EMPTY, values: new Int32Array([1, 2, 3, 4]) }] },
+          // Batch 1: all empty lists starting at offset 3
+          { type: listIntType, length: 2, nullCount: 0, validity: EMPTY, offsets: new Int32Array([3, 3, 3]), children: [{ type: int32Type, length: 5, nullCount: 0, validity: EMPTY, values: new Int32Array([9, 9, 9, 9, 9]) }] },
+          // Batch 2: prefix slice [0, 2) with trailing unused elements in child (child.length = 5)
+          { type: listIntType, length: 1, nullCount: 0, validity: EMPTY, offsets: new Int32Array([0, 2]), children: [{ type: int32Type, length: 5, nullCount: 0, validity: EMPTY, values: new Int32Array([10, 20, 999, 999, 999]) }] },
+          // Batch 3: mid slice [2, 5) of 7-elem child
+          { type: listIntType, length: 2, nullCount: 0, validity: EMPTY, offsets: new Int32Array([2, 4, 5]), children: [{ type: int32Type, length: 7, nullCount: 0, validity: EMPTY, values: new Int32Array([-1, -2, 30, 40, 50, -3, -4]) }] },
+          // Batch 4: suffix slice [1, 3) of 3-elem child
+          { type: listIntType, length: 1, nullCount: 0, validity: EMPTY, offsets: new Int32Array([1, 3]), children: [{ type: int32Type, length: 3, nullCount: 0, validity: EMPTY, values: new Int32Array([-9, 60, 70]) }] },
+        ],
+      },
+      {
+        type: mbMapType,
+        data: [
+          { type: mbMapType, length: 0, nullCount: 0, validity: EMPTY, offsets: new Int32Array([1]), children: [{ type: mbMapType.children[0]!.type, length: 2, nullCount: 0, validity: EMPTY, children: [makeUtf8Batch(["x", "y"]), { type: int32Type, length: 2, nullCount: 0, validity: EMPTY, values: new Int32Array([1, 2]) }] }] },
+          { type: mbMapType, length: 2, nullCount: 0, validity: EMPTY, offsets: new Int32Array([2, 2, 2]), children: [{ type: mbMapType.children[0]!.type, length: 4, nullCount: 0, validity: EMPTY, children: [makeUtf8Batch(["a", "b", "c", "d"]), { type: int32Type, length: 4, nullCount: 0, validity: EMPTY, values: new Int32Array([1, 2, 3, 4]) }] }] },
+          { type: mbMapType, length: 1, nullCount: 0, validity: EMPTY, offsets: new Int32Array([0, 2]), children: [{ type: mbMapType.children[0]!.type, length: 4, nullCount: 0, validity: EMPTY, children: [makeUtf8Batch(["p0", "p1", "unused0", "unused1"]), { type: int32Type, length: 4, nullCount: 0, validity: EMPTY, values: new Int32Array([1, 2, 99, 99]) }] }] },
+          { type: mbMapType, length: 2, nullCount: 0, validity: EMPTY, offsets: new Int32Array([2, 3, 5]), children: [{ type: mbMapType.children[0]!.type, length: 6, nullCount: 0, validity: EMPTY, children: [makeUtf8Batch(["u0", "u1", "m0", "m1", "m2", "u5"]), { type: int32Type, length: 6, nullCount: 0, validity: EMPTY, values: new Int32Array([0, 0, 3, 4, 5, 0]) }] }] },
+          { type: mbMapType, length: 1, nullCount: 0, validity: EMPTY, offsets: new Int32Array([1, 2]), children: [{ type: mbMapType.children[0]!.type, length: 2, nullCount: 0, validity: EMPTY, children: [makeUtf8Batch(["u0", "s0"]), { type: int32Type, length: 2, nullCount: 0, validity: EMPTY, values: new Int32Array([0, 6]) }] }] },
+        ],
+      },
+    ],
+  } as any, { format: "stream" })!;
+
+  const mbDec = decodeArrowStream(multiBatchIpc, META);
+  assert.deepEqual(mbDec.col("l").toArray(), [[], [], [10, 20], [30, 40], [50], [60, 70]]);
+  assert.deepEqual(mbDec.col("m").toArray(), [
+    new Map(),
+    new Map(),
+    new Map([["p0", 1], ["p1", 2]]),
+    new Map([["m0", 3]]),
+    new Map([["m1", 4], ["m2", 5]]),
+    new Map([["s0", 6]]),
+  ]);
+
+  // Streaming createArrowBatchDecoder over multi-batch sliced List & Map
+  const mbStreamDec = createArrowBatchDecoder(META);
+  const mbBatches: Table[] = [];
+  for (let off = 0; off < multiBatchIpc.byteLength; off += 37) {
+    mbBatches.push(...mbStreamDec.push(multiBatchIpc.subarray(off, Math.min(off + 37, multiBatchIpc.byteLength))));
+  }
+  mbStreamDec.finish();
+  assert.deepEqual(mbBatches.flatMap((b) => b.col("l").toArray()), [[], [], [10, 20], [30, 40], [50], [60, 70]]);
+  assert.deepEqual(mbBatches.flatMap((b) => b.col("m").toArray()), mbDec.col("m").toArray());
+
+  // 3. Nested sliced List<List<Int32>>, List<Map<String, Int32>>, and Map<String, List<Nullable(Int32)>> (BOTH outer and inner sliced!).
+  const listListType = listOf(listIntType);
+  const listMapType = listOf(mbMapType);
+  const mapListType = mapOf(utf8Type, listNullIntType, false);
+  const nestedSlicedIpc = tableToIPC({
+    schema: {
+      fields: [
+        { name: "ll", type: listListType, nullable: false, metadata: null },
+        { name: "lm", type: listMapType, nullable: false, metadata: null },
+        { name: "ml", type: mapListType, nullable: false, metadata: null },
+      ],
+      metadata: null,
+    },
+    children: [
+      {
+        // Outer offsets [1, 2, 4] -> inner [1..4) with inner offsets [10, 12, 13, 13, 15, 18] -> leaf [12..15) = 12, 13, 14
+        type: listListType,
+        data: [{
+          type: listListType, length: 2, nullCount: 0, validity: EMPTY,
+          offsets: new Int32Array([1, 2, 4]),
+          children: [{
+            type: listIntType, length: 5, nullCount: 0, validity: EMPTY,
+            offsets: new Int32Array([10, 12, 13, 13, 15, 18]),
+            children: [{ type: int32Type, length: 20, nullCount: 0, validity: EMPTY, values: Int32Array.from({ length: 20 }, (_, i) => i) }],
+          }],
+        }],
+      },
+      {
+        // Outer offsets [1, 2, 4] -> inner maps [1..4) with inner offsets [2, 3, 5, 5, 7, 8] -> entries [3..7)
+        type: listMapType,
+        data: [{
+          type: listMapType, length: 2, nullCount: 0, validity: EMPTY,
+          offsets: new Int32Array([1, 2, 4]),
+          children: [{
+            type: mbMapType, length: 5, nullCount: 0, validity: EMPTY,
+            offsets: new Int32Array([2, 3, 5, 5, 7, 8]),
+            children: [{
+              type: mbMapType.children[0]!.type, length: 8, nullCount: 0, validity: EMPTY,
+              children: [
+                makeUtf8Batch(["e0", "e1", "e2", "e3", "e4", "e5", "e6", "e7"]),
+                { type: int32Type, length: 8, nullCount: 0, validity: EMPTY, values: new Int32Array([0, 1, 2, 30, 40, 50, 60, 7]) },
+              ],
+            }],
+          }],
+        }],
+      },
+      {
+        // Outer Map offsets [2, 4, 5] -> entries [2..5) -> value List offsets [1, 3, 5, 7, 7, 10, 11] -> leaf [5..10)
+        type: mapListType,
+        data: [{
+          type: mapListType, length: 2, nullCount: 0, validity: EMPTY,
+          offsets: new Int32Array([2, 4, 5]),
+          children: [{
+            type: mapListType.children[0]!.type, length: 6, nullCount: 0, validity: EMPTY,
+            children: [
+              makeUtf8Batch(["skip0", "skip1", "a", "b", "c", "skip5"]),
+              {
+                type: listNullIntType, length: 6, nullCount: 0, validity: EMPTY,
+                offsets: new Int32Array([1, 3, 5, 7, 7, 10, 11]),
+                children: [{
+                  type: int32Type, length: 12, nullCount: 2,
+                  validity: new Uint8Array([0b10111111, 0b00001101]), // null at 6 and 9
+                  values: Int32Array.from({ length: 12 }, (_, i) => i * 10),
+                }],
+              },
+            ],
+          }],
+        }],
+      },
+    ],
+  } as any, { format: "stream" })!;
+
+  const nDec = decodeArrowStream(nestedSlicedIpc, META);
+  assert.deepEqual(nDec.col("ll").toArray(), [[[12]], [[], [13, 14]]]);
+  assert.deepEqual(nDec.col("lm").toArray(), [
+    [new Map([["e3", 30], ["e4", 40]])],
+    [new Map(), new Map([["e5", 50], ["e6", 60]])],
+  ]);
+  assert.deepEqual(nDec.col("ml").toArray(), [
+    new Map([["a", [50, null]], ["b", []]]),
+    new Map([["c", [70, 80, null]]]),
+  ]);
+  assertTablesEqual("nested-sliced->toArrow->decode", nDec, decodeArrowStream(nDec.toArrow(), META), true);
+
+  // 4. Out-of-bounds and non-monotonic offsets fail cleanly with E-STREAM-TRUNCATED.
+  const badOobList = tableToIPC({
+    schema: { fields: [{ name: "l", type: listIntType, nullable: false, metadata: null }], metadata: null },
+    children: [{
+      type: listIntType,
+      data: [{
+        type: listIntType, length: 1, nullCount: 0, validity: EMPTY,
+        offsets: new Int32Array([1, 9]),
+        children: [{ type: int32Type, length: 3, nullCount: 0, validity: EMPTY, values: new Int32Array([1, 2, 3]) }],
+      }],
+    }],
+  } as any, { format: "stream" })!;
+  assert.throws(() => decodeArrowStream(badOobList, META), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED");
+
+  const badNonMonoMap = tableToIPC({
+    schema: { fields: [{ name: "m", type: mbMapType, nullable: false, metadata: null }], metadata: null },
+    children: [{
+      type: mbMapType,
+      data: [{
+        type: mbMapType, length: 2, nullCount: 0, validity: EMPTY,
+        offsets: new Int32Array([2, 1, 3]),
+        children: [{
+          type: mbMapType.children[0]!.type, length: 3, nullCount: 0, validity: EMPTY,
+          children: [makeUtf8Batch(["a", "b", "c"]), { type: int32Type, length: 3, nullCount: 0, validity: EMPTY, values: new Int32Array([1, 2, 3]) }],
+        }],
+      }],
+    }],
+  } as any, { format: "stream" })!;
+  assert.throws(() => decodeArrowStream(badNonMonoMap, META), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED");
+});
