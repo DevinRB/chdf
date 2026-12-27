@@ -1418,7 +1418,7 @@ function buildCostAttribution(spans: AnyFrame, pricing: AnyFrame, parsed: Parsed
  */
 export const costAttribution: CostAttributionFn = /* @__PURE__ */ takes(
   "genai.costAttribution",
-  `3 ${COST_ATTR_OPTION_KEYS.join(" ")}`,
+  "3 model pricingModel time on effectiveAt inputTokens outputTokens cachedTokens cacheWriteTokens cacheSemantics inputPer1m outputPer1m cacheReadPer1m cacheWritePer1m how currency currencyColumn summarize by tieBreak",
   ((...args: readonly unknown[]): unknown => {
     if (args.length === 0) {
       requireFrame(undefined, "genai.costAttribution", "spans");

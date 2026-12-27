@@ -1265,7 +1265,7 @@ export interface StressGridFn {
  */
 export const stressGrid: StressGridFn = /* @__PURE__ */ takes(
   "qf.stressGrid",
-  `3 ${STRESS_GRID_KEYS.join(" ")}`,
+  "3 scenario marketValue notional dv01 convexity cs01 spreadDuration delta gamma vega fxExposure rateShockBps spreadShockBps equityShockPct volShockPts fxShockPct by groupBy prefix suffix",
   ((...args: unknown[]): unknown => {
     if (args.length === 0) {
       requireFrame(undefined, "qf.stressGrid", "holdings");

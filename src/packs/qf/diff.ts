@@ -17,7 +17,7 @@ import { t } from "./helpers.ts";
 
 // Symbolic differentiation over core ExprNode ASTs (with constant folding).
 
-const TWO_OVER_SQRT_PI = 2 / /* @__PURE__ */ Math.sqrt(Math.PI);
+const TWO_OVER_SQRT_PI = 1.1283791670955126; // 2 / Math.sqrt(Math.PI)
 const exprOf = (value: Typed<"row", ValidType, boolean>): ExprNode => {
   if (!(value instanceof Ex) || isDeferred(value)) fail("E-TYPE", "Expected a bound row expression.");
   return value.node as unknown as ExprNode;
