@@ -3011,3 +3011,352 @@ test("L8, L9, S23 [fixture]: constant Tuple, Map, and nested Array lit() execute
   }
 });
 
+test("§5.4, L8, L11, L15, S1, S17, S21, S25 [fixture]: formula parser handles roll(0, duration, ts), WindowSpec with support + default in shift/lag/lead, and by: on all 7 ranking functions (#660)", () => {
+  // 1. EBNF grammar (spec/expr.ebnf) and formula parser (src/formula.ts) agree on all #660 forms
+  const grammarForms = [
+    "mean(px).roll(0, '5m', ts)",
+    "mean(px).roll('5m', 0, ts)",
+    "mean(px).roll(0, 5, ts, id)",
+    "lag(px, 1, ${}, default: 0)",
+    "lead(px, 1, ${}, default: 0)",
+    "shift(px, 1, ${}, default: 0)",
+    "lag(px, ${}, default: 0)",
+    "rowNumber(by: grp, orderBy: ts)",
+    "rowNumber(by: [grp, region], orderBy: [desc(score), id])",
+    "rank(by: grp, orderBy: desc(score))",
+    "denseRank(by: [grp, region], orderBy: score)",
+    "percentRank(by: grp, orderBy: score)",
+    "cumeDist(by: grp, orderBy: score)",
+    "ntile(4, by: grp, orderBy: [ts, id])",
+    "nthValue(px, 2, by: grp, orderBy: [ts, id])",
+  ];
+  for (const form of grammarForms) {
+    assert.equal(grammarReads(form), true, `spec/expr.ebnf should accept ${form}`);
+    assert.equal(parserReads(form), true, `src/formula.ts should accept ${form}`);
+  }
+
+  const tbl = tableRef("m", "ticks_660", {
+    id: t.UInt32,
+    grp: t.String,
+    region: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    px: t.Float64,
+    opt_px: t.Nullable(t.Float64),
+    score: t.Int32,
+  }).withRoles({ entityKeys: ["grp"], eventTime: "ts", tieBreakSeq: "id", uniqueOrder: true });
+
+  const errorCode = (fn: () => unknown): string => {
+    try {
+      fn();
+      return "none";
+    } catch (e) {
+      assert.ok(e instanceof ChdfError, String(e));
+      return e.code;
+    }
+  };
+
+  // 2. Bug 1: roll(0, '5m', ts) and roll('5m', 0, ts) parse as time-range frames matching roll('0s', '5m', ts) / roll('5m', '0s', ts)
+  const wByGrp = window({ by: "grp" });
+  const wWithOrder = window({ by: "grp", orderBy: ["ts", "id"] });
+  const rollFormula = tbl.assign({
+    fwd_zero_on: typedExpr`mean(px).roll(0, '5m', ts)`,
+    fwd_0s_on: typedExpr`mean(px).roll('0s', '5m', ts)`,
+    bwd_zero_on: typedExpr`mean(px).roll('5m', 0, ts)`,
+    bwd_0s_on: typedExpr`mean(px).roll('5m', '0s', ts)`,
+    fwd_zero_role: typedExpr`mean(px).roll(0, '5m')`,
+    bwd_zero_role: typedExpr`mean(px).roll('5m', 0)`,
+    fwd_zero_named: typedExpr`mean(px).roll(0, '5m', ts, by: grp, closed: 'both', minPeriods: 1)`,
+    fwd_zero_spec: typedExpr`mean(px).roll(0, '5m', ${wByGrp}, on: ts)`,
+    bwd_zero_spec: typedExpr`mean(px).roll('5m', 0, ${wByGrp}, on: ts)`,
+    fwd_tuple: typedExpr`mean(px).roll(0, ${[5, "minute"]}, ts)`,
+    bwd_tuple: typedExpr`mean(px).roll(${[5, "minute"]}, 0, ts)`,
+    // Row-based bounds with two integers remain row-based
+    row_fwd_role: typedExpr`mean(px).roll(0, 5)`,
+    row_fwd_ord: typedExpr`mean(px).roll(0, 5, ts, id)`,
+    row_zero_zero: typedExpr`mean(px).roll(0, 0, ts, id)`,
+  });
+  const rollFluent = tbl.assign((r) => ({
+    fwd_zero_on: r.px.mean().roll({ preceding: "0s", following: "5m", on: r.ts }),
+    fwd_0s_on: r.px.mean().roll({ preceding: "0s", following: "5m", on: r.ts }),
+    bwd_zero_on: r.px.mean().roll({ preceding: "5m", following: "0s", on: r.ts }),
+    bwd_0s_on: r.px.mean().roll({ preceding: "5m", following: "0s", on: r.ts }),
+    fwd_zero_role: r.px.mean().roll({ preceding: "0s", following: "5m" }),
+    bwd_zero_role: r.px.mean().roll({ preceding: "5m", following: "0s" }),
+    fwd_zero_named: r.px.mean().roll({ preceding: "0s", following: "5m", on: r.ts, by: r.grp, closed: "both", minPeriods: 1 }),
+    fwd_zero_spec: r.px.mean().roll({ by: "grp", preceding: "0s", following: "5m", on: r.ts }),
+    bwd_zero_spec: r.px.mean().roll({ by: "grp", preceding: "5m", following: "0s", on: r.ts }),
+    fwd_tuple: r.px.mean().roll({ preceding: "0s", following: "5m", on: r.ts }),
+    bwd_tuple: r.px.mean().roll({ preceding: "5m", following: "0s", on: r.ts }),
+    row_fwd_role: r.px.mean().roll({ preceding: 0, following: 5 }),
+    row_fwd_ord: r.px.mean().roll({ preceding: 0, following: 5, orderBy: [r.ts, r.id] }),
+    row_zero_zero: r.px.mean().roll({ rows: 1, orderBy: [r.ts, r.id] }),
+  }));
+  assert.equal(planHash(rollFormula.toIR()), planHash(rollFluent.toIR()));
+  assert.equal(rollFormula.sql().sql, rollFluent.sql().sql);
+  // Direct pairwise equivalence between roll(0, '5m', ts) and roll('0s', '5m', ts), and roll('5m', 0, ts) and roll('5m', ts)
+  assert.equal(
+    planHash(tbl.assign({ v: typedExpr`mean(px).roll(0, '5m', ts)` }).toIR()),
+    planHash(tbl.assign({ v: typedExpr`mean(px).roll('0s', '5m', ts)` }).toIR()),
+  );
+  assert.equal(
+    planHash(tbl.assign({ v: typedExpr`mean(px).roll('5m', 0, ts)` }).toIR()),
+    planHash(tbl.assign({ v: typedExpr`mean(px).roll('5m', ts)` }).toIR()),
+  );
+  // Callback form matches standalone deferred form
+  assert.equal(
+    planHash(tbl.assign(() => ({ a: typedExpr`mean(px).roll(0, '5m', ts)`, b: typedExpr`mean(px).roll('5m', 0, ts)` })).toIR()),
+    planHash(tbl.assign({ a: typedExpr`mean(px).roll(0, '5m', ts)`, b: typedExpr`mean(px).roll('5m', 0, ts)` }).toIR()),
+  );
+  // Negative roll cases refuse cleanly with E-TYPE
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`mean(px).roll(2, '5m', ts)` })), "E-TYPE");
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`mean(px).roll('5m', 2, ts)` })), "E-TYPE");
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`mean(px).roll(0, '0s', ts)` })), "E-TYPE");
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`mean(px).roll('0s', 0, ts)` })), "E-TYPE");
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`mean(px).roll(0, '5m', ts, id)` })), "E-TYPE");
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`mean(px).roll(0, '5m', ts, on: ts)` })), "E-TYPE");
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`mean(px).roll(0, '5m', ${wWithOrder})` })), "E-TYPE");
+
+  // 3. Bug 2: lag/lead/shift accept interpolated WindowSpec carrying support (and by, orderBy, nulls) alongside default: or positional default
+  const wSupPerLeaf = window({ by: "grp", orderBy: [desc("ts", { nulls: "first" }), "id"], support: "perLeaf" });
+  const wSupJoint = window({ by: ["grp", "region"], orderBy: ["ts", "id"], support: "joint" });
+  const wSupOnly = window({ support: "perLeaf" });
+  const wSupDeferred = window({ by: [typedExpr`grp`], orderBy: [desc(typedExpr`ts`, { nulls: "first" }), typedExpr`id`], support: "perLeaf" });
+  const wRollSup = window({ by: "grp", orderBy: ["ts", "id"], rows: 3, support: "perLeaf" });
+  const pDef = param("p_def");
+
+  const shiftFormula = tbl.assign({
+    lg_named: typedExpr`lag(px, 1, ${wSupPerLeaf}, default: 0)`,
+    ld_named: typedExpr`lead(px, 1, ${wSupPerLeaf}, default: 0)`,
+    sh_named: typedExpr`shift(px, 1, ${wSupPerLeaf}, default: 0)`,
+    lg_2arg_named: typedExpr`lag(px, ${wSupPerLeaf}, default: 0)`,
+    ld_2arg_named: typedExpr`lead(px, ${wSupPerLeaf}, default: 0)`,
+    sh_2arg_named: typedExpr`shift(px, ${wSupPerLeaf}, default: 0)`,
+    lg_pos_def: typedExpr`lag(px, 1, 0, ${wSupPerLeaf})`,
+    ld_pos_def: typedExpr`lead(px, 1, 0, ${wSupPerLeaf})`,
+    sh_pos_def: typedExpr`shift(px, 1, 0, ${wSupPerLeaf})`,
+    lg_joint: typedExpr`lag(px, 1, ${wSupJoint}, default: -1)`,
+    lg_role_sup: typedExpr`lag(px, 1, ${wSupOnly}, default: 0)`,
+    lg_deferred_sup: typedExpr`lag(px, 1, ${wSupDeferred}, default: 0)`,
+    lg_param_sup: typedExpr`lag(px, 1, ${wSupPerLeaf}, default: ${pDef})`,
+    lg_nullable_sup: typedExpr`lag(opt_px, 1, ${wSupPerLeaf}, default: 0)`,
+  });
+  const shiftFluent = tbl.assign((r) => ({
+    lg_named: r.px.lag(1, wSupPerLeaf, { default: 0 }),
+    ld_named: r.px.lead(1, wSupPerLeaf, { default: 0 }),
+    sh_named: r.px.shift(1, wSupPerLeaf, { default: 0 }),
+    lg_2arg_named: r.px.lag(1, wSupPerLeaf, { default: 0 }),
+    ld_2arg_named: r.px.lead(1, wSupPerLeaf, { default: 0 }),
+    sh_2arg_named: r.px.shift(1, wSupPerLeaf, { default: 0 }),
+    lg_pos_def: r.px.lag(1, wSupPerLeaf, { default: 0 }),
+    ld_pos_def: r.px.lead(1, wSupPerLeaf, { default: 0 }),
+    sh_pos_def: r.px.shift(1, wSupPerLeaf, { default: 0 }),
+    lg_joint: r.px.lag(1, wSupJoint, { default: -1 }),
+    lg_role_sup: r.px.lag(1, wSupOnly, { default: 0 }),
+    lg_deferred_sup: r.px.lag(1, window({ by: [r.grp], orderBy: [desc(r.ts, { nulls: "first" }), r.id], support: "perLeaf" }), { default: 0 }),
+    lg_param_sup: r.px.lag(1, wSupPerLeaf, { default: pDef }),
+    lg_nullable_sup: r.opt_px.lag(1, wSupPerLeaf, { default: 0 }),
+  }));
+  assert.equal(planHash(shiftFormula.toIR()), planHash(shiftFluent.toIR()));
+  assert.equal(shiftFormula.sql().sql, shiftFluent.sql().sql);
+  assert.deepEqual(shiftFormula.sql().unbound.map((p) => [p.name, p.type]), [["p_def", "Float64"]]);
+  // Negative shift/lag/lead cases with support WindowSpec
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`lag(px, 1, ${wRollSup}, default: 0)` })), "E-TYPE");
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`lag(px, 1, ${wSupPerLeaf}, by: grp)` })), "E-TYPE");
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`lag(px, 1, ${wSupPerLeaf}, default: 0, by: grp)` })), "E-TYPE");
+
+  // 4. Bug 3: All 7 ranking functions accept by: (single col, array, empty array, with orderBy:, positional order keys, role default, and inside where``)
+  const rankFormula = tbl
+    .assign({
+      // Single column by: + orderBy:
+      rn_1: typedExpr`rowNumber(by: grp, orderBy: [ts, id])`,
+      rk_1: typedExpr`rank(by: grp, orderBy: desc(score))`,
+      dr_1: typedExpr`denseRank(by: grp, orderBy: desc(score))`,
+      pr_1: typedExpr`percentRank(by: grp, orderBy: score)`,
+      cd_1: typedExpr`cumeDist(by: grp, orderBy: score)`,
+      nt_1: typedExpr`ntile(2, by: grp, orderBy: [ts, id])`,
+      nv_1: typedExpr`nthValue(px, 2, by: grp, orderBy: [ts, id])`,
+      // Multi-column array by: + orderBy:
+      rn_m: typedExpr`rowNumber(by: [grp, region], orderBy: [desc(score), ts, id])`,
+      rk_m: typedExpr`rank(by: [grp, region], orderBy: desc(score))`,
+      dr_m: typedExpr`denseRank(by: [grp, region], orderBy: desc(score))`,
+      pr_m: typedExpr`percentRank(by: [grp, region], orderBy: score)`,
+      cd_m: typedExpr`cumeDist(by: [grp, region], orderBy: score)`,
+      nt_m: typedExpr`ntile(2, by: [grp, region], orderBy: [ts, id])`,
+      nv_m: typedExpr`nthValue(px, 2, by: [grp, region], orderBy: [ts, id])`,
+      // Empty array by: [] (unpartitioned)
+      rn_empty: typedExpr`rowNumber(by: [], orderBy: [grp, ts, id])`,
+      nv_empty: typedExpr`nthValue(px, 1, by: [], orderBy: [grp, ts, id])`,
+      // Positional order keys + named by:
+      rn_pos: typedExpr`rowNumber(ts, id, by: grp)`,
+      rk_pos: typedExpr`rank(desc(score), by: [grp, region])`,
+      nt_pos: typedExpr`ntile(2, ts, id, by: grp)`,
+      nv_pos: typedExpr`nthValue(px, 2, ts, id, by: grp)`,
+      // Role-default orderBy (eventTime + tieBreakSeq) with by:
+      rn_role: typedExpr`rowNumber(by: grp)`,
+      rk_role: typedExpr`rank(by: grp)`,
+      dr_role: typedExpr`denseRank(by: grp)`,
+      pr_role: typedExpr`percentRank(by: grp)`,
+      cd_role: typedExpr`cumeDist(by: grp)`,
+      nt_role: typedExpr`ntile(2, by: grp)`,
+      nv_role: typedExpr`nthValue(px, 2, by: grp)`,
+      // Deferred inner expression stays row-grain when by: is present
+      nv_deferred: typedExpr`nthValue(px * 2, 2, by: grp, orderBy: [ts, id])`,
+    })
+    .qualify(
+      where`rowNumber(by: grp, orderBy: [ts, id]) <= 3 and rank(by: grp, orderBy: desc(score)) <= 3 and denseRank(by: [grp, region], orderBy: desc(score)) <= 3 and percentRank(by: grp, orderBy: score) <= 1 and cumeDist(by: grp, orderBy: score) <= 1 and ntile(2, by: grp, orderBy: [ts, id]) >= 1 and nthValue(px * 2, 1, by: grp, orderBy: [ts, id]) > 0`,
+    );
+
+  const rankFluent = tbl
+    .assign((r) => ({
+      rn_1: rowNumber({ by: r.grp, orderBy: [r.ts, r.id] }),
+      rk_1: rank({ by: r.grp, orderBy: desc(r.score) }),
+      dr_1: denseRank({ by: r.grp, orderBy: desc(r.score) }),
+      pr_1: percentRank({ by: r.grp, orderBy: r.score }),
+      cd_1: cumeDist({ by: r.grp, orderBy: r.score }),
+      nt_1: ntile(2, { by: r.grp, orderBy: [r.ts, r.id] }),
+      nv_1: nthValue(r.px, 2, { by: r.grp, orderBy: [r.ts, r.id] }),
+      rn_m: rowNumber({ by: [r.grp, r.region], orderBy: [desc(r.score), r.ts, r.id] }),
+      rk_m: rank({ by: [r.grp, r.region], orderBy: desc(r.score) }),
+      dr_m: denseRank({ by: [r.grp, r.region], orderBy: desc(r.score) }),
+      pr_m: percentRank({ by: [r.grp, r.region], orderBy: r.score }),
+      cd_m: cumeDist({ by: [r.grp, r.region], orderBy: r.score }),
+      nt_m: ntile(2, { by: [r.grp, r.region], orderBy: [r.ts, r.id] }),
+      nv_m: nthValue(r.px, 2, { by: [r.grp, r.region], orderBy: [r.ts, r.id] }),
+      rn_empty: rowNumber({ by: [], orderBy: [r.grp, r.ts, r.id] }),
+      nv_empty: nthValue(r.px, 1, { by: [], orderBy: [r.grp, r.ts, r.id] }),
+      rn_pos: rowNumber({ by: r.grp, orderBy: [r.ts, r.id] }),
+      rk_pos: rank({ by: [r.grp, r.region], orderBy: desc(r.score) }),
+      nt_pos: ntile(2, { by: r.grp, orderBy: [r.ts, r.id] }),
+      nv_pos: nthValue(r.px, 2, { by: r.grp, orderBy: [r.ts, r.id] }),
+      rn_role: rowNumber({ by: r.grp }),
+      rk_role: rank({ by: r.grp }),
+      dr_role: denseRank({ by: r.grp }),
+      pr_role: percentRank({ by: r.grp }),
+      cd_role: cumeDist({ by: r.grp }),
+      nt_role: ntile(2, { by: r.grp }),
+      nv_role: nthValue(r.px, 2, { by: r.grp }),
+      nv_deferred: nthValue(r.px.mul(2), 2, { by: r.grp, orderBy: [r.ts, r.id] }),
+    }))
+    .qualify((r) =>
+      rowNumber({ by: r.grp, orderBy: [r.ts, r.id] })
+        .le(3)
+        .and(rank({ by: r.grp, orderBy: desc(r.score) }).le(3))
+        .and(denseRank({ by: [r.grp, r.region], orderBy: desc(r.score) }).le(3))
+        .and(percentRank({ by: r.grp, orderBy: r.score }).le(1))
+        .and(cumeDist({ by: r.grp, orderBy: r.score }).le(1))
+        .and(ntile(2, { by: r.grp, orderBy: [r.ts, r.id] }).ge(1))
+        .and(nthValue(r.px.mul(2), 1, { by: r.grp, orderBy: [r.ts, r.id] }).gt(0)),
+    );
+
+  assert.equal(planHash(rankFormula.toIR()), planHash(rankFluent.toIR()));
+  assert.equal(rankFormula.sql().sql, rankFluent.sql().sql);
+  // L11 safe-mode IR round-trip preserves canonical hash
+  const loaded = loadPlan(canonicalize(rankFormula.toIR()), { mode: "safe" });
+  assert.equal(planHash(loaded), planHash(rankFormula.toIR()));
+
+  // Negative ranking by: cases
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`rowNumber(by: grp, orderBy: [ts, id]).over(grp)` })), "E-COMBO");
+  assert.equal(errorCode(() => tbl.groupBy("grp").agg({ bad: typedExpr`rowNumber(by: grp, orderBy: [ts, id])` })), "E-COMBO");
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`rowNumber(${wWithOrder}, by: grp)` })), "E-TYPE");
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`ntile(2, ${wWithOrder}, by: grp)` })), "E-TYPE");
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`nthValue(px, 2, ${wWithOrder}, by: grp)` })), "E-TYPE");
+  assert.equal(errorCode(() => tbl.assign({ bad: typedExpr`rowNumber(ts, by: grp, orderBy: ts)` })), "E-TYPE");
+  assert.equal(errorCode(() => where`rowNumber(orderBy: ts) <= 2`), "E-COMBO");
+  assert.equal(errorCode(() => where`rowNumber(by: sum(px), orderBy: ts) <= 2`), "E-COMBO");
+});
+
+test("L8, L9, S1, S17, S21 [fixture]: ClickHouse and toLocal() execute roll(0, duration, ts), WindowSpec support+default lag/lead, and all 7 ranking functions with by: identically (#660)", async () => {
+  const engine = getEngine();
+  const dbName = "issue_660_live";
+  engine.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  engine.create(dbName);
+  try {
+    engine.exec(
+      `CREATE TABLE ${dbName}.ticks (
+        id UInt32,
+        grp String,
+        region String,
+        ts DateTime64(3, 'UTC'),
+        px Float64,
+        score Int32
+      ) ENGINE = MergeTree ORDER BY (grp, ts, id)`,
+    );
+    engine.exec(
+      `INSERT INTO ${dbName}.ticks VALUES
+        (1, 'a', 'us', '2025-01-01 00:00:00.000', 10.0, 100),
+        (2, 'a', 'us', '2025-01-01 00:03:00.000', 20.0, 100),
+        (3, 'a', 'eu', '2025-01-01 00:06:00.000', 40.0, 80),
+        (4, 'a', 'eu', '2025-01-01 00:20:00.000', 50.0, 60),
+        (5, 'b', 'us', '2025-01-01 00:00:00.000', 100.0, 90),
+        (6, 'b', 'us', '2025-01-01 00:04:00.000', 200.0, 70)`,
+    );
+
+    const ref = tableRef(dbName, "ticks", {
+      id: t.UInt32,
+      grp: t.String,
+      region: t.String,
+      ts: t.DateTime64(3, "UTC"),
+      px: t.Float64,
+      score: t.Int32,
+    }).withRoles({ entityKeys: ["grp"], eventTime: "ts", tieBreakSeq: "id", uniqueOrder: true });
+
+    const conn = await connect({ url: "http://127.0.0.1:8123", transport: engine.transport() });
+    const remote = conn.attach(ref);
+    const local = toLocal(await remote.sortBy("id").collect());
+    const wSup = window({ by: "grp", orderBy: ["ts", "id"], support: "perLeaf" });
+
+    const runQuery = (f: any) =>
+      f
+        .assign({
+          roll_fwd_0: typedExpr`mean(px).roll(0, '5m', ts, by: grp)`,
+          roll_fwd_0s: typedExpr`mean(px).roll('0s', '5m', ts, by: grp)`,
+          roll_bwd_0: typedExpr`mean(px).roll('5m', 0, ts, by: grp)`,
+          roll_bwd_0s: typedExpr`mean(px).roll('5m', '0s', ts, by: grp)`,
+          roll_row_0_1: typedExpr`mean(px).roll(0, 1, ts, id, by: grp)`,
+          lg_sup: typedExpr`lag(px, 1, ${wSup}, default: 0)`,
+          ld_sup: typedExpr`lead(px, 1, ${wSup}, default: -1)`,
+          sh_sup: typedExpr`shift(px, 1, ${wSup}, default: 0)`,
+          rn_by: typedExpr`rowNumber(by: grp, orderBy: [ts, id])`,
+          rk_by: typedExpr`rank(by: grp, orderBy: desc(score))`,
+          dr_by: typedExpr`denseRank(by: [grp, region], orderBy: desc(score))`,
+          pr_by: typedExpr`percentRank(by: grp, orderBy: score)`,
+          cd_by: typedExpr`cumeDist(by: grp, orderBy: score)`,
+          nt_by: typedExpr`ntile(2, by: grp, orderBy: [ts, id])`,
+          nv_by: typedExpr`nthValue(px, 2, by: grp, orderBy: [ts, id])`,
+        })
+        .qualify(where`rowNumber(by: grp, orderBy: [ts, id]) <= 4`)
+        .sortBy("id");
+
+    const remoteRes = await runQuery(remote).collect();
+    const localRes = runQuery(local).collect();
+
+    assert.deepEqual(remoteRes.col("roll_fwd_0").toArray(), remoteRes.col("roll_fwd_0s").toArray());
+    assert.deepEqual(remoteRes.col("roll_bwd_0").toArray(), remoteRes.col("roll_bwd_0s").toArray());
+    assert.deepEqual(remoteRes.col("roll_fwd_0").toArray(), [15, 30, 40, 50, 150, 200]);
+    assert.deepEqual(remoteRes.col("roll_bwd_0").toArray(), [10, 15, 30, 50, 100, 150]);
+    assert.deepEqual(remoteRes.col("roll_row_0_1").toArray(), [15, 30, 45, 50, 150, 200]);
+    assert.deepEqual(remoteRes.col("lg_sup").toArray(), [0, 10, 20, 40, 0, 100]);
+    assert.deepEqual(remoteRes.col("ld_sup").toArray(), [20, 40, 50, -1, 200, -1]);
+    assert.deepEqual(remoteRes.col("sh_sup").toArray(), [0, 10, 20, 40, 0, 100]);
+    assert.deepEqual(remoteRes.col("rn_by").toArray(), [1n, 2n, 3n, 4n, 1n, 2n]);
+    assert.deepEqual(remoteRes.col("rk_by").toArray(), [1n, 1n, 3n, 4n, 1n, 2n]);
+    assert.deepEqual(remoteRes.col("dr_by").toArray(), [1n, 1n, 1n, 2n, 1n, 2n]);
+    assert.deepEqual(remoteRes.col("nt_by").toArray(), [1n, 1n, 2n, 2n, 1n, 2n]);
+    assert.deepEqual(remoteRes.col("nv_by").toArray(), [20, 20, 20, 20, 200, 200]);
+
+    const cols = [
+      "roll_fwd_0", "roll_fwd_0s", "roll_bwd_0", "roll_bwd_0s", "roll_row_0_1",
+      "lg_sup", "ld_sup", "sh_sup",
+      "rn_by", "rk_by", "dr_by", "pr_by", "cd_by", "nt_by", "nv_by",
+    ] as const;
+    for (const col of cols) {
+      const rVals = remoteRes.col(col).toArray();
+      const lVals = localRes.col(col).toArray();
+      assert.deepEqual(lVals, rVals, `Column ${col} mismatch between toLocal() and ClickHouse`);
+    }
+  } finally {
+    engine.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+
+
