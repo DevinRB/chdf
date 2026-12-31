@@ -504,12 +504,18 @@ function sliceStorageRange(storage: ColumnStorage, from: number, to: number): Co
         limbsPerValue: storage.limbsPerValue,
         signed: storage.signed,
       };
-    case "utf8":
+    case "utf8": {
+      if (storage.offsets.length <= from) {
+        return { kind: "utf8", offsets: storage.offsets, bytes: storage.bytes };
+      }
+      const slicedOffsets = storage.offsets.subarray(from, to + 1);
+      const endByte = count === 0 ? 0 : slicedOffsets.length > 0 ? Number(slicedOffsets[slicedOffsets.length - 1]!) : 0;
       return {
         kind: "utf8",
-        offsets: storage.offsets.length > from ? storage.offsets.subarray(from, to + 1) : storage.offsets,
-        bytes: storage.bytes,
+        offsets: slicedOffsets,
+        bytes: endByte < storage.bytes.byteLength ? storage.bytes.subarray(0, endByte) : storage.bytes,
       };
+    }
     case "dictionary":
       return { kind: "dictionary", codes: storage.codes.subarray(from, to), dictionary: storage.dictionary };
     case "nested":

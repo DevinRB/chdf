@@ -2173,3 +2173,92 @@ test("L8, L9, L13, L15, S26, S27 [fixture]: (#672, decision 0224) cross-type isI
   assert.deepEqual(mapFaults(uSql, uLeft.unionByName(uRight).toIR()), []);
 });
 
+test("S8, L8, L9 [fixture]: unionColType() keeps Tuple/JSON nullability commutative and #castFullKey() avoids CAST(... AS Nullable(Tuple(...))) (#702, decision 0229)", async () => {
+  const { resolveUnionSchema, unionColType } = await import("../src/types.ts");
+  type Rt = import("../src/types.ts").RType;
+  const rtOf = (spec: unknown): Rt => (spec as { readonly rt: Rt }).rt;
+  const pos32 = rtOf(t.Tuple(t.Int32, t.String));
+  const pos64 = rtOf(t.Tuple(t.Int64, t.String));
+  const nPos32 = Object.freeze({ ...pos32, nullable: true });
+  const nPos64 = Object.freeze({ ...pos64, nullable: true });
+  const named32 = rtOf(t.Tuple({ a: t.Int32, b: t.String }));
+  const nNamed32 = Object.freeze({ ...named32, nullable: true });
+  const named64 = rtOf(t.Tuple({ a: t.Int64, b: t.String }));
+  const jsonRt = rtOf(t.JSON);
+  const nJson = Object.freeze({ ...jsonRt, nullable: true });
+  const arr32 = rtOf(t.Array(t.Int32));
+  const nArr = Object.freeze({ ...arr32, nullable: true });
+  const map32 = rtOf(t.Map(t.String, t.Int32));
+  const nMap = Object.freeze({ ...map32, nullable: true });
+
+  // Identical Tuple/JSON + Nullable(...) are commutative and keep RType.text unwrapped.
+  for (const [label, a, b, expectedText] of [
+    ["pos tuple", pos32, nPos32, "Tuple(Int32, String)"],
+    ["named tuple", named32, nNamed32, "Tuple(a Int32, b String)"],
+    ["json", jsonRt, nJson, "JSON"],
+  ] as const) {
+    const ab = unionColType(a, b);
+    const ba = unionColType(b, a);
+    assert.ok(typeof ab !== "string" && typeof ba !== "string", label);
+    assert.equal(ab.nullable, true, `${label} (non-null, null)`);
+    assert.equal(ba.nullable, true, `${label} (null, non-null)`);
+    assert.equal(ab.text, expectedText, `${label} text unwrapped`);
+    assert.equal(ba.text, expectedText, `${label} text unwrapped`);
+  }
+
+  // Widened Tuple + Nullable(Tuple) preserve nullable: true in both orders with unwrapped text.
+  for (const [a, b, expectedText] of [
+    [pos32, nPos64, "Tuple(Int64, String)"],
+    [nPos32, pos64, "Tuple(Int64, String)"],
+    [nNamed32, named64, "Tuple(a Int64, b String)"],
+    [named64, nNamed32, "Tuple(a Int64, b String)"],
+  ] as const) {
+    const m = unionColType(a, b);
+    assert.ok(typeof m !== "string");
+    assert.equal(m.nullable, true);
+    assert.equal(m.text, expectedText);
+  }
+
+  // Array and Map remain non-nullable even if one side carries nullable: true.
+  const arrM = unionColType(nArr, arr32);
+  assert.ok(typeof arrM !== "string" && arrM.nullable === false);
+  const mapM = unionColType(nMap, map32);
+  assert.ok(typeof mapM !== "string" && mapM.nullable === false);
+
+  // resolveUnionSchema preserves nullable: true even alongside a missing branch.
+  const resolved = resolveUnionSchema(
+    [[{ name: "p", rt: pos32 }], [{ name: "p", rt: nPos64 }], []],
+    true,
+  );
+  assert.equal(resolved[0]?.rt.nullable, true);
+  assert.equal(resolved[0]?.rt.text, "Tuple(Int64, String)");
+
+  // SQL lowering avoids CAST(... AS Nullable(Tuple(...))) so ClickHouse 26.8 default (enable_nullable_tuple_type=0) succeeds.
+  const src = tableRef("m", "u702", { id: t.Int32, keep: t.Bool, p: t.Tuple(t.Int32, t.String), np: t.Tuple(t.Int64, t.String), j: t.JSON });
+  const brNull = src.groupBy("id").agg((r) => ({ p: r.p.any().where(r.keep), j: r.j.any().where(r.keep) }));
+  const brNonNull = src.select((r) => ({ id: r.id, p: r.np, j: r.j }));
+  for (const [label, q] of [
+    ["null first", brNull.unionByName(brNonNull)],
+    ["non-null first", brNonNull.unionByName(brNull)],
+  ] as const) {
+    const compiled = q.sql();
+    assert.doesNotMatch(compiled.sql, /CAST\([^)]+ AS Nullable\(Tuple\(/, label);
+    assert.match(compiled.sql, /if\(isNull\(/, label);
+    assert.match(compiled.sql, /toNullable\(/, label);
+    assert.deepEqual(mapFaults(compiled, q.toIR()), [], label);
+    const fields = Object.fromEntries(q.info().fields.map((f) => [f.name, f]));
+    assert.equal(fields["p"]?.nullable, true, `${label} p nullable`);
+    assert.equal(fields["j"]?.nullable, true, `${label} j nullable`);
+  }
+
+  // Nested Tuple(Nullable(Tuple(...)), ...) cast (via catalog() + specOf()) also avoids explicit Nullable(Tuple(...)) inside CAST.
+  const { snapshotOf, table } = await import("./snapshots.ts");
+  const nestedCat = catalog(snapshotOf([
+    table("m", "u702_nested_a", [["id", "Int32"], ["wrap", "Tuple(Nullable(Tuple(Int32, String)), Int32)"]]),
+  ]));
+  const nestedA = (nestedCat as any).db.m.u702_nested_a;
+  const nestedB = tableRef("m", "u702_nested_b", { id: t.Int32, wrap: t.Tuple(t.Tuple(t.Int64, t.String), t.Int64) });
+  const nestedCompiled = nestedB.unionByName(nestedA).sql();
+  assert.doesNotMatch(nestedCompiled.sql, /CAST\([^)]+ AS Tuple\(Nullable\(Tuple\(/);
+  assert.deepEqual(mapFaults(nestedCompiled, nestedB.unionByName(nestedA).toIR()), []);
+});

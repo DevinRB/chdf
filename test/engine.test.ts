@@ -11826,3 +11826,98 @@ test("S8, L8, L9 [fixture]: #659 H-18 map.values() Nullable values, H-19 Nullabl
     db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
   }
 });
+
+test("S8, L4, L9 [fixture]: unionByName() over Nullable(Tuple)/Tuple and Nullable(JSON)/JSON in both orders succeeds with zero schemaDrift and matches toLocal() (#702, decision 0229)", async () => {
+  const dbName = "chdf_wave_a1_702";
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  try {
+    db.exec(`CREATE TABLE ${dbName}.br_a (id Int32, keep Bool, p Tuple(Int32, String), np Tuple(a Int32, b String), j JSON) ENGINE = Memory`);
+    db.exec(`INSERT INTO ${dbName}.br_a VALUES (1, true, (10, 'hit'), (10, 'hit'), '{"k":1}'), (2, false, (20, 'skip'), (20, 'skip'), '{"k":2}')`);
+    db.exec(`CREATE TABLE ${dbName}.br_b (id Int32, p Tuple(Int64, String), p_same Tuple(Int32, String), np Tuple(a Int64, b String), j JSON) ENGINE = Memory`);
+    db.exec(`INSERT INTO ${dbName}.br_b VALUES (3, (30, 'wide'), (31, 'same'), (30, 'wide'), '{"k":3}')`);
+    db.exec(`CREATE TABLE ${dbName}.br_c (id Int32) ENGINE = Memory`);
+    db.exec(`INSERT INTO ${dbName}.br_c VALUES (4)`);
+
+    const aRef = tableRef(dbName, "br_a", {
+      id: t.Int32,
+      keep: t.Bool,
+      p: t.Tuple(t.Int32, t.String),
+      np: t.Tuple({ a: t.Int32, b: t.String }),
+      j: t.JSON,
+    });
+    const bRef = tableRef(dbName, "br_b", {
+      id: t.Int32,
+      p: t.Tuple(t.Int64, t.String),
+      p_same: t.Tuple(t.Int32, t.String),
+      np: t.Tuple({ a: t.Int64, b: t.String }),
+      j: t.JSON,
+    });
+    const cRef = tableRef(dbName, "br_c", { id: t.Int32 });
+
+    const aAgg = aRef.groupBy("id").agg((r) => ({
+      p: r.p.any().where(r.keep),
+      p_same: r.p.any().where(r.keep),
+      np: r.np.any().where(r.keep),
+      j: r.j.any().where(r.keep),
+    }));
+    const bSel = bRef.select("id", "p", "p_same", "np", "j");
+
+    const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: [dbName] });
+    try {
+      const locA = toLocal(
+        [
+          { id: 1, keep: true, p: [10, "hit"] as const, np: [10, "hit"] as const, j: { k: 1 } },
+          { id: 2, keep: false, p: [20, "skip"] as const, np: [20, "skip"] as const, j: { k: 2 } },
+        ],
+        { id: t.Int32, keep: t.Bool, p: t.Tuple(t.Int32, t.String), np: t.Tuple({ a: t.Int32, b: t.String }), j: t.JSON },
+      ).groupBy("id").agg((r) => ({
+        p: r.p.any().where(r.keep),
+        p_same: r.p.any().where(r.keep),
+        np: r.np.any().where(r.keep),
+        j: r.j.any().where(r.keep),
+      }));
+      const locB = toLocal(
+        [{ id: 3, p: [30n, "wide"] as const, p_same: [31, "same"] as const, np: [30n, "wide"] as const, j: { k: 3 } }],
+        { id: t.Int32, p: t.Tuple(t.Int64, t.String), p_same: t.Tuple(t.Int32, t.String), np: t.Tuple({ a: t.Int64, b: t.String }), j: t.JSON },
+      ).select("id", "p", "p_same", "np", "j");
+      const locC = toLocal([{ id: 4 }], { id: t.Int32 });
+      const normalizeJson = (rows: readonly Record<string, unknown>[]) =>
+        rows.map((r) => ({ ...r, j: r["j"] !== null && typeof r["j"] === "object" ? JSON.stringify(r["j"]) : r["j"] }));
+
+      for (const [label, qRemote, qLocal] of [
+        ["null first", aAgg.unionByName(bSel).sortBy("id"), locA.unionByName(locB).sortBy("id")],
+        ["non-null first", bSel.unionByName(aAgg).sortBy("id"), locB.unionByName(locA).sortBy("id")],
+        ["with missing branch", bSel.unionByName(aAgg, cRef).sortBy("id"), locB.unionByName(locA, locC).sortBy("id")],
+      ] as const) {
+        const remote = await conn.attach(qRemote).collect();
+        assert.equal(remote.meta.schemaDrift, undefined, `${label} schemaDrift`);
+        const cols = Object.fromEntries(remote.columns.map((c) => [c.name, c.typeText]));
+        const infoFields = Object.fromEntries(qRemote.info().fields.map((f) => [f.name, { typeText: f.typeText, nullable: f.nullable }]));
+        assert.equal(infoFields["j"]?.typeText, "Nullable(JSON)", `${label} info j`);
+        assert.equal(infoFields["j"]?.nullable, true, `${label} info j nullable`);
+        assert.equal(cols["p"], "Nullable(Tuple(Int64, String))", `${label} p`);
+        assert.equal(cols["p_same"], "Nullable(Tuple(Int32, String))", `${label} p_same`);
+        assert.equal(cols["np"], "Nullable(Tuple(a Int64, b String))", `${label} np`);
+        assert.equal(cols["j"], "Nullable(String)", `${label} wire-projected j`);
+        const localRows = qLocal.collect().toSerializableRows();
+        assert.deepEqual(remote.toSerializableRows(), normalizeJson(localRows as readonly Record<string, unknown>[]), `${label} matches toLocal`);
+      }
+
+      // JIT execution check via conn.attach(...).collect({ settings: { min_count_to_compile_expression: 0 } })
+      const jitNullFirst = (await conn.attach(aAgg.unionByName(bSel).sortBy("id")).collect({ settings: { min_count_to_compile_expression: 0 } })).toSerializableRows();
+      const jitNonNullFirst = (await conn.attach(bSel.unionByName(aAgg).sortBy("id")).collect({ settings: { min_count_to_compile_expression: 0 } })).toSerializableRows();
+      assert.deepEqual(jitNullFirst, jitNonNullFirst);
+      assert.deepEqual(jitNullFirst, [
+        { id: 1, p: [10, "hit"], p_same: [10, "hit"], np: [10, "hit"], j: '{"k":1}' },
+        { id: 2, p: null, p_same: null, np: null, j: null },
+        { id: 3, p: [30, "wide"], p_same: [31, "same"], np: [30, "wide"], j: '{"k":3}' },
+      ]);
+    } finally {
+      await conn.disconnect();
+    }
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+

@@ -206,6 +206,7 @@ import {
   type TTime,
   type TTuple,
   type TypeText,
+  type UnionByName,
   type Val,
   type ValidatedAnalyticalRequest,
   type ValidationIssue,
@@ -6097,9 +6098,40 @@ assert<Equal<DelimitedHeaderSchema<",b\n1,2">, DynamicSchema>>();
 assert<Equal<DelimitedHeaderSchema<"a,a\n1,2">, DynamicSchema>>();
 assert<Equal<DelimitedHeaderSchema<"">, DynamicSchema>>();
 
+// Decision 0229 (#702): commutative Nullable(Tuple) and Nullable(JSON) unionByName nullability (Array/Map stay non-nullable)
+type D229NonNull = {
+  readonly ptup: ColType<TTuple<readonly [ColType<TInt<32, true>, false>, ColType<TStr, false>]>, false>;
+  readonly ntup: ColType<TTuple<readonly [ColType<TInt<32, true>, false>, ColType<TStr, false>], { readonly a: ColType<TInt<32, true>, false>; readonly b: ColType<TStr, false> }>, false>;
+  readonly j: ColType<TJson, false>;
+  readonly arr: ColType<TArray<TInt<32, true>, false>, false>;
+  readonly mp: ColType<TMap<TStr, TInt<32, true>, false>, false>;
+};
+type D229Null = {
+  readonly ptup: ColType<TTuple<readonly [ColType<TInt<64, true>, false>, ColType<TStr, false>]>, true>;
+  readonly ntup: ColType<TTuple<readonly [ColType<TInt<32, true>, false>, ColType<TStr, false>], { readonly a: ColType<TInt<32, true>, false>; readonly b: ColType<TStr, false> }>, true>;
+  readonly j: ColType<TJson, true>;
+  readonly arr: ColType<TArray<TInt<32, true>, false>, true>;
+  readonly mp: ColType<TMap<TStr, TInt<32, true>, false>, true>;
+};
+type D229AB = UnionByName<D229NonNull, D229Null>;
+type D229BA = UnionByName<D229Null, D229NonNull>;
+assert<Equal<D229AB["ptup"]["nullable"], true>>();
+assert<Equal<D229BA["ptup"]["nullable"], true>>();
+assert<Equal<D229AB["ntup"]["nullable"], true>>();
+assert<Equal<D229BA["ntup"]["nullable"], true>>();
+assert<Equal<D229AB["j"], ColType<TJson, true>>>();
+assert<Equal<D229BA["j"], ColType<TJson, true>>>();
+assert<Equal<D229AB["arr"]["nullable"], false>>();
+assert<Equal<D229BA["arr"]["nullable"], false>>();
+assert<Equal<D229AB["mp"]["nullable"], false>>();
+assert<Equal<D229BA["mp"]["nullable"], false>>();
+assert<Equal<UnionByName<D229NonNull, D229NonNull>["ptup"]["nullable"], false>>();
+assert<Equal<UnionByName<D229NonNull, D229NonNull>["j"], ColType<TJson, false>>>();
+
 export {
   d224DiffWin, d224PctWin, d224InLit, d224NotInLit, d224NiInLit, d224TsInRel, d224FilterLit,
   d224InsOpts, d224InsRes, d224U12El1, d224U12El2, d224N12A, d224N12B, d224MixedU,
   d224WPos1, d224WPos2, d224WSameA, d224WSameB, d224WMixed,
   d231Local, d231LocalOut,
 };
+

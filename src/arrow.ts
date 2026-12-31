@@ -35,6 +35,7 @@ import {
   isValidBit,
   readWide,
   stringsFromOffsets,
+  toJsonFriendly,
   unwrapDtype,
   type ColumnInit,
 } from "./result.ts";
@@ -2366,7 +2367,10 @@ function encodeStorage(
         batch: { type, length, nullCount, validity: valBuf, offsets: rebased, values: storage.bytes.subarray(baseOff, endOff) },
       };
     }
-    return { type, nullable, batch: { type, length, nullCount, validity: valBuf, offsets: storage.offsets, values: storage.bytes } };
+    const endOff = length > 0 ? Number(storage.offsets[length]!) : 0;
+    const offsets = storage.offsets.length > length + 1 ? storage.offsets.subarray(0, length + 1) : storage.offsets;
+    const values = endOff < storage.bytes.byteLength ? storage.bytes.subarray(0, endOff) : storage.bytes;
+    return { type, nullable, batch: { type, length, nullCount, validity: valBuf, offsets, values } };
   }
 
   // Bool
@@ -2589,12 +2593,16 @@ function encodeFromValues(values: readonly unknown[], dtype: ChDtype): EncodedAr
     }
     return { type, nullable, batch: { type, length: n, nullCount, validity: valBuf, values: out } };
   }
-  // Default: Utf8 string
+  // JSON and default Utf8 string
+  const isJson = base.kind === "json";
   const parts: Uint8Array[] = [];
   const offsets = new Int32Array(n + 1);
   let total = 0;
   for (let i = 0; i < n; i++) {
-    const b = values[i] == null ? EMPTY_U8 : encodeUtf8(String(values[i]));
+    const v = values[i];
+    const b = v == null
+      ? EMPTY_U8
+      : encodeUtf8(isJson ? (typeof v === "string" ? v : JSON.stringify(toJsonFriendly(v, "unsafe"))) : String(v));
     parts.push(b);
     total += b.length;
     offsets[i + 1] = total;

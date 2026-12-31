@@ -4748,7 +4748,7 @@ type UnionLeafCol<A extends ColType, B extends ColType> =
     ? B extends ColType<infer BD, infer BN>
       ? AD extends TAny ? ColType<TAny, boolean> :
         BD extends TAny ? ColType<TAny, boolean> :
-        ColType<FullKeyDType<AD, BD>, AD extends { readonly t: "array" | "map" | "tuple" | "json" } ? false : Or<AN, BN>>
+        ColType<FullKeyDType<AD, BD>, AD extends { readonly t: "array" | "map" } ? false : Or<AN, BN>>
       : ColType<TAny, boolean>
     : ColType<TAny, boolean>;
 
@@ -4790,7 +4790,7 @@ type UnionElemCol<A extends ColType, B extends ColType> =
     ? B extends ColType<infer BD, infer BN>
       ? AD extends TAny ? ColType<TAny, boolean> :
         BD extends TAny ? ColType<TAny, boolean> :
-        ColType<UnionElemDType<AD, BD>, AD extends { readonly t: "array" | "map" | "tuple" | "json" } ? false : Or<AN, BN>>
+        ColType<UnionElemDType<AD, BD>, AD extends { readonly t: "array" | "map" } ? false : Or<AN, BN>>
       : ColType<TAny, boolean>
     : ColType<TAny, boolean>;
 
@@ -4834,7 +4834,7 @@ type UnionCol<A extends ColType, B extends ColType> =
       ? ColType<TAny, boolean>
       : ColType<
           UnionDType<A["dtype"], B["dtype"]>,
-          A["dtype"] extends { readonly t: "array" | "map" | "tuple" | "json" } ? false : Or<A["nullable"], B["nullable"]>
+          A["dtype"] extends { readonly t: "array" | "map" } ? false : Or<A["nullable"], B["nullable"]>
         >;
 
 type SimplifySchema<T> = { readonly [K in keyof T]: T[K] } & {};

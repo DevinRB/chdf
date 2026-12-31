@@ -2348,7 +2348,7 @@ class Printer {
     const baseTo = nullable(to, false);
     const needsTupleElemCast = (a: RType, b: RType): boolean => {
       if (a.kind === "tuple" && b.kind === "tuple" && a.elements && b.elements && a.elements.length === b.elements.length) {
-        return a.elements.some((el, i) => needsTupleElemCast(el, b.elements![i]!));
+        return a.elements.some((el, i) => (el.kind === "tuple" && b.elements![i]!.nullable) || needsTupleElemCast(el, b.elements![i]!));
       }
       return b.kind === "decimal" && a.text !== b.text && a.kind === "int" && (a.bits ?? 0) >= 128;
     };
@@ -2359,6 +2359,12 @@ class Printer {
       // ClickHouse CAST/accurateCast refuses Int128/UInt128 -> Decimal(76, s) (Code 70, #485); toDecimalN works cleanly.
       const dec: Frag = [`toDecimal${magnitude(baseTo) + 1}(`, base, `, ${u8(baseTo.scale ?? 0)})`];
       out = to.nullable && !from.nullable ? ["toNullable(", dec, ")"] : dec;
+    } else if (from.kind === "tuple" && baseTo.kind === "tuple" && to.nullable) {
+      // ClickHouse 26.8 defaults enable_nullable_tuple_type=0 and rejects CAST(... AS Nullable(Tuple(...))) (Code 44);
+      // branch on isNull(...) with untyped NULL and wrap the non-null tuple cast in toNullable(...) (decision 0229).
+      out = from.nullable
+        ? let1((x) => ["if(isNull(", x, "), NULL, toNullable(", this.#castFullKey(["assumeNotNull(", x, ")"], nullable(from, false), baseTo), "))"], base)
+        : ["toNullable(", this.#castFullKey(base, from, baseTo), ")"];
     } else if (
       from.kind === "tuple" &&
       baseTo.kind === "tuple" &&

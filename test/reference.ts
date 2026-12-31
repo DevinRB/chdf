@@ -4109,8 +4109,7 @@ class Machine {
         if (node.byName) {
           const unionTy = (a: Ty, b: Ty): Ty => {
             const nulls = a.nullable || b.nullable;
-            if (isNonScalarOuterTy(a) && a.text === b.text) return a;
-            if (a.text === b.text) return orNull(a, nulls);
+            if (a.text === b.text) return a.kind === "array" || a.kind === "map" ? orNull(a, false) : orNull(a, nulls);
             if (a.kind === "array" && b.kind === "array" && a.item && b.item) return arrayTy(unionTy(a.item, b.item));
             if (a.kind === "map" && b.kind === "map" && a.key && b.key && a.item && b.item) {
               const k = unionTy(a.key, b.key);
@@ -4129,7 +4128,8 @@ class Machine {
                 const tText = el.nullable ? `Nullable(${el.text})` : el.text;
                 return sameNames ? `${a.elementNames![i]!} ${tText}` : tText;
               });
-              return parseType(`Tuple(${body.join(", ")})`);
+              const baseText = `Tuple(${body.join(", ")})`;
+              return parseType(nulls ? `Nullable(${baseText})` : baseText);
             }
             const kinds = `${a.kind} ${b.kind}`;
             if (kinds === "float float") return parseType(nulls ? "Nullable(Float64)" : "Float64");
