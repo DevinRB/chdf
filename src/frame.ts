@@ -20,7 +20,7 @@ import { civilDate, formatDecimal, instantISO, isDateValue, isDecimalValue, isIn
 import { ChdfError, attachErrorLocation, fail, nearest, notYet } from "./errors.ts";
 import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, RANKED, SCALAR_LIT, ago, bucketRt, choice, relativeDate, closed, count, isEx, lit, literal, list, natural, nodeType, preserveOmittedOn, resolveDeferred, row, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
 import { JOINED, within } from "./formula.ts";
-import { FRAME_META, INSPECT, formatAdvisories, formatCompiledSummary, formatFrameSummary } from "./format.ts";
+import { DENO_INSPECT, FRAME_META, INSPECT, JUPYTER_DISPLAY, attachCompiledDisplay, attachInspectHooks, formatAdvisories, formatFrameSummary, jupyterBundle } from "./format.ts";
 import { catalogSources, described, frameInfo } from "./info.ts";
 import { known, loadPlan, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
@@ -3067,7 +3067,7 @@ export class Fr {
       checks: compiled.checks,
       ledger: compiled.ledger,
     };
-    Object.defineProperty(out, INSPECT, { value: () => formatCompiledSummary(out) });
+    attachCompiledDisplay(out);
     return Object.freeze(out);
   }
 
@@ -3090,7 +3090,7 @@ export class Fr {
     bind(this.node, this.#sources, this.#bindings, advice, false, this.#dicts, capped);
     const text = formatAdvisories(advice);
     Object.defineProperty(advice, "text", { value: text, enumerable: false, writable: false, configurable: false });
-    Object.defineProperty(advice, INSPECT, { value: () => text });
+    attachInspectHooks(advice, () => text);
     return Object.freeze(advice) as unknown as AdvisoryList;
   }
 
@@ -3135,8 +3135,20 @@ export class Fr {
     }).certificate;
   }
 
+  toString(): string {
+    return formatFrameSummary(this);
+  }
+
   [INSPECT](): string {
     return formatFrameSummary(this);
+  }
+
+  [DENO_INSPECT](): string {
+    return formatFrameSummary(this);
+  }
+
+  [JUPYTER_DISPLAY](): { readonly "text/plain": string; readonly "text/html": string } {
+    return jupyterBundle(formatFrameSummary(this));
   }
 }
 
@@ -3194,8 +3206,20 @@ export class UnopenedTable {
     return this.#pending;
   }
 
-  [INSPECT](): string {
+  toString(): string {
     return `TableHandle(${this.database}.${this.table} · unopened — call .open())`;
+  }
+
+  [INSPECT](): string {
+    return this.toString();
+  }
+
+  [DENO_INSPECT](): string {
+    return this.toString();
+  }
+
+  [JUPYTER_DISPLAY](): { readonly "text/plain": string; readonly "text/html": string } {
+    return jupyterBundle(this.toString());
   }
 }
 

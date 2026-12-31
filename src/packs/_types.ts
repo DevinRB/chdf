@@ -20,6 +20,7 @@ import type {
   TStr,
   TTime,
   Typed,
+  entityKeysTag,
 } from "../../spec/contracts.ts";
 
 /** Any row integer expression across all concrete widths (`Int8`..`Int256`, `UInt8`..`UInt256`) and hints. */
@@ -65,6 +66,14 @@ export type SchemaOfFrame<F> =
       : [F] extends [LocalFrame<infer S>]
         ? S
         : DynamicSchema;
+
+/** Extracts static `entityKeys` role hint from a `Frame<S, GK, EK>` (returns `never` when unannotated/widened). */
+export type EntityKeysOfFrame<F> =
+  [F] extends [never]
+    ? never
+    : F extends { readonly [entityKeysTag]?: infer EK }
+      ? (string extends EK ? never : Extract<EK, string>)
+      : never;
 
 /** Preserves `Frame<Out>` for server frames and `LocalFrame<Out>` for local frames in O(1) (decision 0220). */
 export type SameFrame<F, Out extends Schema> =

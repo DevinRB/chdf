@@ -148,15 +148,15 @@ export type CvarSchema<
     ? DynamicSchema
     : string extends Prefix
       ? DynamicSchema
-      : AsSchema<
-          Simplify<
-            Pick<S, By> & {
-              readonly [K in `${Prefix}var` | `${Prefix}cvar` | `${Prefix}tail_obs`]: K extends `${Prefix}tail_obs`
-                ? CountCol
-                : ColType<TFloat, true>;
-            }
-          >
-        >;
+      : {
+          readonly [K in By | `${Prefix}var` | `${Prefix}cvar` | `${Prefix}tail_obs`]: K extends `${Prefix}tail_obs`
+            ? CountCol
+            : K extends `${Prefix}var` | `${Prefix}cvar`
+              ? ColType<TFloat, true>
+              : K extends keyof S
+                ? S[K]
+                : never;
+        };
 
 export type MaxDrawdownDurationSchema<S extends Schema, Prefix extends string = ""> =
   string extends Prefix

@@ -803,5 +803,108 @@ test("L5, L10 [fixture]: Table.toMarkdown() and Table.toString(options) format G
   assert.equal(mdTbl.toString({ maxRows: 1 }), "Table (detached)");
 });
 
+test("L8, L10 [fixture]: (ADR 0233, #708) formatSql options, CompiledQuery.format/toString, Frame/TypeSpec/ChDtype toString, Deno/Jupyter hooks, Table.toHtml/show/tail, and LocalFrame.tail", async () => {
+  const { formatSql, lit, tableRef, t, toLocal } = await import("../src/index.ts");
+  const { DENO_INSPECT, JUPYTER_DISPLAY } = await import("../src/format.ts");
+  const { parseDtype } = await import("../src/dtype.ts");
+  const { fromRows } = await import("../src/io.ts");
+
+  // 1. formatSql() options (indent & display-only inlineParams)
+  const raw = "SELECT `id`, `name`, `price` FROM `shop`.`orders` WHERE `price` > {p0:Float64} AND `name` = {p1:String}";
+  assert.match(formatSql(raw, { indent: 4 }), /SELECT\n {4}`id`,/);
+  const inlined = formatSql(raw, {
+    inlineParams: true,
+    params: [
+      { name: "p0", type: "Float64", value: "42.5" },
+      { name: "p1", type: "String", value: "O'Brien\\x" },
+    ],
+  });
+  assert.ok(inlined.includes("42.5"), inlined);
+  assert.ok(inlined.includes("'O\\'Brien\\\\x'"), inlined);
+  assert.equal(inlined.includes("{p0:Float64}"), false);
+  // Display-only: hostile value never breaks out of quotes and invalid indent rejects E-TYPE
+  assert.ok(formatSql("SELECT {x:String}", { inlineParams: true, params: [{ name: "x", type: "String", value: "' OR 1=1 --" }] }).includes("'\\' OR 1=1 --'"));
+  assert.throws(() => formatSql("SELECT 1", { indent: -1 }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+  // 2. CompiledQuery.format() / toString(), Frame.toString(), TypeSpec.toString(), ChDtype.toString()
+  const orders = tableRef("shop", "orders", { id: t.UInt32, name: t.String, price: t.Float64 });
+  const q = orders.filter((r) => r.price.gt(lit(10))).select("id", "name", "price");
+  const compiled = q.sql();
+  assert.equal(compiled.toString(), compiled.sql);
+  assert.equal(String(compiled), compiled.sql);
+  assert.equal(compiled.format(), formatSql(compiled.sql));
+  assert.match(compiled.format({ indent: 4 }), /\n {4}/);
+  assert.equal(compiled.format({ inlineParams: true }).includes("10"), true);
+  assert.equal(compiled.sql.includes("{"), true, "wire SQL remains parameterized (L8)");
+  assert.equal(Object.keys(compiled).includes("format"), false);
+  assert.equal(Object.keys(compiled).includes("toString"), false);
+  assert.throws(() => compiled.format({ bad: true } as never), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+  assert.equal(q.toString(), inspect(q));
+  assert.equal(t.Int64.toString(), "Int64");
+  assert.equal(String(t.Nullable(t.LowCardinality(t.String))), "Nullable(LowCardinality(String))");
+  assert.equal(t.Decimal(18, 4).toString(), "Decimal(18, 4)");
+  assert.equal(Object.keys(t.Int64).includes("toString"), false);
+  const parsed = parseDtype("Nullable(Array(UInt32))");
+  assert.equal(parsed.toString(), "Nullable(Array(UInt32))");
+  assert.equal(String(parsed), "Nullable(Array(UInt32))");
+  assert.equal(Object.keys(parsed).includes("toString"), false);
+
+  // 3. Deno.customInspect and Jupyter.display hooks
+  const tbl = fromRows([
+    { id: 1, label: "<b>alpha</b>" },
+    { id: 2, label: "beta & gamma" },
+    { id: 3, label: "delta" },
+  ]);
+  const lf = toLocal(tbl);
+  for (const val of [q, compiled, q.c.price, tbl, tbl.col("id"), lf, q.info(), q.advise(), q.checkCausal()]) {
+    const rec = val as unknown as Record<symbol, () => unknown>;
+    assert.equal(typeof rec[DENO_INSPECT], "function");
+    assert.equal(typeof rec[JUPYTER_DISPLAY], "function");
+    assert.equal(rec[DENO_INSPECT]!(), rec[INSPECT]!());
+    const bundle = rec[JUPYTER_DISPLAY]!() as Record<string, string>;
+    assert.equal(typeof bundle["text/plain"], "string");
+    assert.equal(typeof bundle["text/html"], "string");
+  }
+
+  // 4. Table.toHtml() escapes XSS, Table.show() prints & returns this, Table.tail() & LocalFrame.tail()
+  const html = tbl.toHtml({ maxRows: 2 });
+  assert.ok(html.includes("&lt;b&gt;alpha&lt;/b&gt;"), html);
+  assert.ok(html.includes("beta &amp; gamma"), html);
+  assert.equal(html.includes("<b>alpha</b>"), false);
+  assert.ok(html.includes("+1 more row"), html);
+  assert.equal((tbl as unknown as Record<symbol, () => Record<string, string>>)[JUPYTER_DISPLAY]!()["text/html"]!.includes("<table"), true);
+
+  const logged: string[] = [];
+  const origLog = console.log;
+  console.log = (...args: unknown[]) => logged.push(args.join(" "));
+  try {
+    const returned = tbl.show({ maxRows: 2 });
+    assert.equal(returned, tbl);
+  } finally {
+    console.log = origLog;
+  }
+  assert.ok(logged[0]?.includes("alpha") && logged[0]?.includes("+1 more row"));
+
+  const tTail = tbl.tail(2);
+  assert.deepEqual(tTail.toObjects().map((r) => r.id), [2, 3]);
+  assert.equal(tTail.meta.complete, false);
+  assert.deepEqual(tbl.tail(10).toObjects().map((r) => r.id), [1, 2, 3]);
+  assert.equal(tbl.tail(0).numRows, 0);
+  assert.throws(() => tbl.tail(-1), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+  const lfTail = lf.tail(2);
+  assert.deepEqual(lfTail.toObjects().map((r) => r.id), [2, 3]);
+  assert.equal(lfTail.meta.complete, false);
+  assert.deepEqual(lf.tail(0).numRows, 0);
+  assert.throws(() => lf.tail(-1), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+  // Detached guards
+  tbl.detach();
+  assert.throws(() => tbl.tail(1), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+  assert.throws(() => tbl.toHtml(), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+  assert.throws(() => tbl.show(), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+});
+
 
 

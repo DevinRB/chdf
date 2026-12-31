@@ -21,7 +21,7 @@ import { BUILTIN_SQL, commonBuiltInType, isExpensiveBuiltin, rtFromTypeText } fr
 import { fnName, ident, paramName, typeText, userName } from "./classify.ts";
 import { attachErrorLocation, fail, notYet } from "./errors.ts";
 import { INSTANT, UNKNOWN, absoluteType, arithmeticType, bucketRt, magnitude, negatedType, nodeType, powerType, quotientType, stepPrecision, sumType, widenedType, zoneOf, type Node, type SortKey } from "./expr.ts";
-import { INSPECT, formatCompiledSummary } from "./format.ts";
+import { attachCompiledDisplay } from "./format.ts";
 import { IR_VERSION, canonicalText, planHash, type PlanNode, type SampleSpec } from "./plan.ts";
 import type { Origin } from "./rewrite.ts";
 import type { Facts } from "./roles.ts";
@@ -5364,7 +5364,7 @@ export function print(
     checks: Object.freeze(checks),
     ledger: ledgerOf((written?.bound ?? bound).proof),
   };
-  Object.defineProperty(out, INSPECT, { value: () => formatCompiledSummary(out) });
+  attachCompiledDisplay(out);
   return Object.freeze(out);
 }
 

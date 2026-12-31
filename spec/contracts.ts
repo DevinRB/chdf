@@ -1837,6 +1837,8 @@ export interface TypeSpec<T extends ValidType = ValidType, N extends boolean = f
   readonly suggested?: readonly string[];
   /** Nominal identifier scheme, from `t.Brand` (§8.1). */
   readonly brand?: string;
+  /** Returns canonical ClickHouse type text (`this.text`, decision 0233). */
+  toString(): string;
   readonly [dtypeTag]: T;
   readonly [nullTag]: N;
 }
@@ -3541,7 +3543,15 @@ export declare function desc<const K extends ColumnRef>(by: K, options?: SortKey
 /** Value accepted by `lit(value, type)`: `null` is permitted only for scalar types (S8, decision 0222). */
 export type LitInput<T extends ValidType> = T extends ScalarCastType ? Lit<T> | null : Lit<T>;
 
-/** A typed literal, for the cases S23 refuses to guess: `lit("1.5", t.Decimal(18, 4))`, or typed NULL: `lit(null, t.Int64)` (decisions 0136, 0202, 0222). */
+/** Unambiguous 1-arg scalar literals (decision 0233), plus 2-arg typed `lit(value, type)` / `lit(null, type)` (decisions 0136, 0202, 0222). */
+export declare function lit(value: string): LitExpr<TStr, false>;
+export declare function lit(value: boolean): LitExpr<TBool, false>;
+export declare function lit(value: bigint): LitExpr<TInt<64, true>, false>;
+export declare function lit(value: number): LitExpr<TFloat, false>;
+export declare function lit(value: Date): LitExpr<TTime, false>;
+export declare function lit(value: DateValue): LitExpr<TDate, false>;
+export declare function lit(value: InstantValue): LitExpr<TTime, false>;
+export declare function lit(value: DecimalValue): LitExpr<TDecimal, false>;
 export declare function lit<T extends ValidType, N extends boolean, const V extends LitInput<T> = LitInput<T>>(
   value: V,
   type: TypeSpec<T, N>,
@@ -5375,14 +5385,27 @@ export type ExpectOptions =
   | { readonly check: true; readonly assume?: never }
   | { readonly assume: true; readonly check?: never };
 
+/** Phantom brand symbol carrying statically known `entityKeys` role columns on `Frame` (decision 0233). */
+export declare const entityKeysTag: unique symbol;
+
+type ExtractRoleEntityKeys<S extends Schema, R> =
+  R extends { readonly entityKeys: infer Raw }
+    ? (Raw extends readonly (infer K extends keyof S & string)[]
+        ? K
+        : Raw extends keyof S & string
+          ? Raw
+          : string)
+    : never;
+
 /**
  * An immutable query plan with a static schema.
  *
  * L1: a frame is not thenable, and only the terminals perform I/O.
  * L2: columns live under `c`; no verb shares a namespace with them.
  */
-export interface Frame<S extends Schema = DynamicSchema, GK extends string = any> {
+export interface Frame<S extends Schema = DynamicSchema, GK extends string = any, EK extends string = string> {
   readonly then?: never;
+  readonly [entityKeysTag]?: EK;
   /**
    * Frozen, null-prototype, own data properties only. Reused across
    * schema-preserving verbs, and a schema-changing verb shares the column
@@ -5394,9 +5417,9 @@ export interface Frame<S extends Schema = DynamicSchema, GK extends string = any
 
   // ---- verbs ----
   /** Keep only rows matching one or more typed predicates (combined with AND). */
-  filter(...predicates: readonly Predicate<S>[]): Frame<S>;
+  filter(...predicates: readonly Predicate<S>[]): Frame<S, GK, EK>;
   /** Filter rows using window (or mixed row/window) predicates without manual `assign -> filter -> drop` staging (decisions 0139, 0178). */
-  qualify(...predicates: readonly Predicate<S>[]): Frame<S>;
+  qualify(...predicates: readonly Predicate<S>[]): Frame<S, GK, EK>;
   /** Pick output columns, compute projected expressions, rename via `{ alias: "col" }`, or mix names and `{ alias: ... }` records. */
   select<const K extends keyof S & string>(...names: SelectNames<S, K>): Frame<DynamicPick<S, K>>;
   select<R extends ExprRecord>(build: (r: RowOf<S>) => R): Frame<KeepDynamic<S, Simplify<SchemaOf<R>>>>;
@@ -5424,41 +5447,41 @@ export interface Frame<S extends Schema = DynamicSchema, GK extends string = any
   renameWith(fn: (name: keyof S & string) => string): Frame<DynamicSchema>;
   renameWith(pattern: RegExp, replacement: string): Frame<DynamicSchema>;
   /** Add new computed columns or replace existing columns while keeping all others. */
-  assign<R extends ExprRecord>(build: ((r: RowOf<S>) => R) | R): Frame<Assigned<S, R>>;
+  assign<R extends ExprRecord>(build: ((r: RowOf<S>) => R) | R): Frame<Assigned<S, R>, GK, EK>;
   /** Apply a transform `(expr, name) => expr` across multiple columns in one call; desugars to `assign()` (decision 0188). */
   assignEach<const K extends keyof S & string = never, Out extends RowValue = RowValue>(
     cols: readonly K[],
     fn: (col: RowOf<S>[K], name: K) => Out,
-  ): Frame<AssignEachSchema<S, K, Out>>;
+  ): Frame<AssignEachSchema<S, K, Out>, GK, EK>;
   assignEach(
     pattern: RegExp | ((name: keyof S & string) => boolean),
     fn: (col: RowOf<DynamicSchema>[string], name: keyof S & string) => RowValue,
   ): Frame<DynamicSchema>;
   /** Replace SQL NULLs across one or more columns in a single call; desugars to `assign()` and narrows non-null fallbacks statically (decision 0188). */
-  fillNull<const R extends FillNullSpec<S>>(spec: R): Frame<FillNullSchema<S, R>>;
-  fillNull<R extends FillNullSpec<S>>(build: (r: RowOf<S>) => R): Frame<FillNullSchema<S, R>>;
+  fillNull<const R extends FillNullSpec<S>>(spec: R): Frame<FillNullSchema<S, R>, GK, EK>;
+  fillNull<R extends FillNullSpec<S>>(build: (r: RowOf<S>) => R): Frame<FillNullSchema<S, R>, GK, EK>;
   /** Drop rows where any nullable column (0 args, known schema) or any named column is NULL; desugars to `filter(col.notNull())`, proves `law.notNull`, and narrows nullability to `false` (decision 0188). */
-  dropNull(): Frame<DropNull<S>>;
-  dropNull<const K extends keyof S & string>(...cols: readonly [K, ...K[]]): Frame<DropNull<S, K>>;
+  dropNull(): Frame<DropNull<S>, GK, EK>;
+  dropNull<const K extends keyof S & string>(...cols: readonly [K, ...K[]]): Frame<DropNull<S, K>, GK, EK>;
   /** Cast one or more columns via `{ [col]: TypeSpec }`; desugars to `assign(r => ({ [col]: r[col].cast(typeSpec) }))` (decision 0188). */
-  cast<const R extends CastSpec<S>>(spec: R): Frame<CastSchema<S, R>>;
+  cast<const R extends CastSpec<S>>(spec: R): Frame<CastSchema<S, R>, GK, EK>;
   /** Order rows explicitly by column names or `asc()`/`desc()` specs (NULLs last by default, S2). */
-  sortBy(...keys: readonly SortSpec<S>[]): Frame<S, GK>;
+  sortBy(...keys: readonly SortSpec<S>[]): Frame<S, GK, EK>;
   /** Cap the output to at most `n` rows (with optional `offset`). */
-  limit(n: number, options?: { readonly offset?: number }): Frame<S>;
+  limit(n: number, options?: { readonly offset?: number }): Frame<S, GK, EK>;
   /**
    * First `n` rows of each group of `by` in the frame's order (`LIMIT n BY`, O-26, decision 0093).
    * Needs a total order within `by` or raises `A-NONUNIQUE-ORDER`; proves uniqueness on `by` when `n` is 1.
    */
-  limitBy<const K extends keyof S & string>(n: number, options: { readonly by: K | readonly K[]; readonly offset?: number }): Frame<S>;
+  limitBy<const K extends keyof S & string>(n: number, options: { readonly by: K | readonly K[]; readonly offset?: number }): Frame<S, GK, EK>;
   /** Keep top `n` rows globally or per `{ by }` group (with optional `{ ties: true }` via `rank().over().le(n)`, decision 0188). */
   topN<const K extends keyof S & string = never>(
     n: number,
     orderBy: TopNOrder<S>,
     options?: TopNOptions<K>,
-  ): Frame<S>;
+  ): Frame<S, GK, EK>;
   /** Deduplicate rows across all columns. */
-  distinct(): Frame<S>;
+  distinct(): Frame<S, GK, EK>;
   /**
    * Distinct values of `column` ordered by value, without counts (§4.4, §12.2).
    * Expands to `select`, `distinct` and `sortBy`, for count-free sealed option lists.
@@ -5492,13 +5515,13 @@ export interface Frame<S extends Schema = DynamicSchema, GK extends string = any
    * values in one call (S3). It expands to one assignment per float column,
    * so it needs the schema: on a dynamic frame it is `E-TYPE` (§6.2).
    */
-  nanToNull(): Frame<NanToNull<S>>;
+  nanToNull(): Frame<NanToNull<S>, GK, EK>;
   /**
    * Rows of the last `back` of time on the event-time column: the filter `now − back ≤ t < now`, of two relative times (§11.3).
    * On a `Date`, a date stands for the instant it begins at: 00:00 in `tz`, UTC unless given (decision 0069). On a time, a `tz`
    * is `E-TYPE`: an instant has no zone to begin in.
    */
-  last(back: FixedDurationInput, options?: { readonly on?: TemporalKey<S>; readonly tz?: string }): Frame<S>;
+  last(back: FixedDurationInput, options?: { readonly on?: TemporalKey<S>; readonly tz?: string }): Frame<S, GK, EK>;
   /** Group rows by key columns or expressions (supporting variadic and mixed computed keys), followed by `.agg(...)` or `.count()` (S4, S5, decision 0188). */
   groupBy<const K extends keyof S & string>(keys: K | readonly K[], options?: GroupByOptions): Grouped<S, K>;
   groupBy<K extends ExprRecord>(keys: (r: RowOf<S>) => K, options?: GroupByOptions): Grouped<S, SchemaOf<K>>;
@@ -5579,7 +5602,7 @@ export interface Frame<S extends Schema = DynamicSchema, GK extends string = any
   >(
     right: Frame<S2>,
     options: FilterJoinOptions<S, S2, On> & CheckJoinBrands<S, S2, On>,
-  ): Frame<S>;
+  ): Frame<S, GK, EK>;
   /** Sugar for `join(right, { ...options, how: "anti" })` (§3.1 rule 7, decision 0080). */
   antiJoin<
     S2 extends Schema,
@@ -5587,7 +5610,7 @@ export interface Frame<S extends Schema = DynamicSchema, GK extends string = any
   >(
     right: Frame<S2>,
     options: FilterJoinOptions<S, S2, On> & CheckJoinBrands<S, S2, On>,
-  ): Frame<S>;
+  ): Frame<S, GK, EK>;
   /** Join each left row to the nearest right row in time (backward by default to prevent look-ahead; `time` defaults from left/right `eventTime` roles or accepts a shared column name, S20, decisions 0189, 0218). */
   asofJoin<
     S2 extends Schema,
@@ -5617,13 +5640,13 @@ export interface Frame<S extends Schema = DynamicSchema, GK extends string = any
     ...others: Others
   ): Frame<UnionByNameMany<S, Others, true>>;
   /** Deduplicate rows keeping one whole row per key group (`LIMIT 1 BY`, with optional inline `{ orderBy, tieBreak }` sort, S10, decisions 0178, 0218). */
-  dedup<const K extends keyof S & string>(keys: K | readonly K[], options?: DedupOptions<S>): Frame<S>;
-  dedup<const K extends keyof S & string>(...keys: readonly [K, K, ...K[]]): Frame<S>;
-  dedup<const K extends keyof S & string>(...args: readonly [K, K, ...K[], DedupOptions<S>]): Frame<S>;
+  dedup<const K extends keyof S & string>(keys: K | readonly K[], options?: DedupOptions<S>): Frame<S, GK, EK>;
+  dedup<const K extends keyof S & string>(...keys: readonly [K, K, ...K[]]): Frame<S, GK, EK>;
+  dedup<const K extends keyof S & string>(...args: readonly [K, K, ...K[], DedupOptions<S>]): Frame<S, GK, EK>;
   /** One row per key: the last by `orderBy`, with every column taken from that row (`key` defaults from `entityKeys`, `orderBy` defaults from `[eventTime, tieBreakSeq]`, and omitted `nulls` defaults to `"first"` so non-NULL values win over NULL, S10, decisions 0218, 0225). */
   latestBy<const K extends keyof S & string = keyof S & string>(
     options?: { readonly key?: K | readonly K[]; readonly orderBy?: OrderSpec },
-  ): Frame<S>;
+  ): Frame<S, GK, EK>;
   /**
    * Expand an `Array(T)` column into one row per element (`ARRAY JOIN`, decision 0139).
    * Pass `{ as }` to emit a new column while keeping the original array; pass `{ outer: true }`
@@ -5632,7 +5655,7 @@ export interface Frame<S extends Schema = DynamicSchema, GK extends string = any
   explode<const K extends keyof S & string, const As extends string = K, const Outer extends boolean = false>(
     column: K,
     options?: ExplodeOptions<As, Outer>,
-  ): Frame<Exploded<S, K, As, Outer>>;
+  ): Frame<Exploded<S, K, As, Outer>, GK, EK>;
   /** Unpivot wide columns into long `(nameAs, valueAs)` rows via parallel ClickHouse `ARRAY JOIN`, unifying compatible column types (decision 0193). */
   unpivot<
     const Cols extends readonly [keyof S & string, ...(keyof S & string)[]] | readonly (keyof S & string)[],
@@ -5642,11 +5665,11 @@ export interface Frame<S extends Schema = DynamicSchema, GK extends string = any
     options: UnpivotOptions<S, Cols, NameAs, ValueAs>,
   ): Frame<UnpivotSchema<S, Cols, NameAs, ValueAs>>;
   /** The extension point (§5.6): `frame.pipe(ts.ohlcv({ ... }))`. */
-  pipe<Out>(fn: (frame: Frame<S>) => Out): Out;
+  pipe<Out>(fn: (frame: Frame<S, GK, EK>) => Out): Out;
   /** Apply ClickHouse `FINAL` to a direct table scan (ReplacingMergeTree/CollapsingMergeTree deduplication; fails with `E-TYPE` after other verbs, decision 0136). */
-  final(): Frame<S>;
+  final(): Frame<S, GK, EK>;
   /** Apply ClickHouse `SAMPLE rateOrRows [OFFSET offset]` to a direct table scan (fails with `E-TYPE` after other verbs or on views; emits `A-SAMPLE-NO-KEY` when a catalog snapshot lacks `samplingKey`, decision 0193). */
-  sample(rateOrRows: number, options?: SampleOptions): Frame<S>;
+  sample(rateOrRows: number, options?: SampleOptions): Frame<S, GK, EK>;
   /** Invoke `fn(this)` synchronously for inspection (e.g. `info()`, `roles()`, `checkCausal()`, `sql()`) and return `this` unchanged (L1, L10, decision 0133). */
   tap(fn: (frame: this) => void): this;
   /**
@@ -5669,9 +5692,9 @@ export interface Frame<S extends Schema = DynamicSchema, GK extends string = any
    * Where the plan is finished, `Plan.quantize` is `quantize`, or the smaller
    * of `ttl` and the fixed step of the outermost `resample`, or `ttl`.
    */
-  cached(ttl: FixedDurationInput, options?: { readonly quantize?: FixedDurationInput }): Frame<S, GK>;
+  cached(ttl: FixedDurationInput, options?: { readonly quantize?: FixedDurationInput }): Frame<S, GK, EK>;
   /** Binds parameters. A name the plan does not use is `E-PARAM`, so a misspelt name cannot silently drop a filter (S26). */
-  bind(values: { readonly [param: string]: BindValue }): Frame<S, GK>;
+  bind(values: { readonly [param: string]: BindValue }): Frame<S, GK, EK>;
 
   // ---- declarations: plan nodes (§3.1) ----
   /**
@@ -5685,13 +5708,13 @@ export interface Frame<S extends Schema = DynamicSchema, GK extends string = any
   expect(
     law: LawSpec<keyof S & string> | readonly LawSpec<keyof S & string>[],
     options?: ExpectOptions,
-  ): Frame<S>;
+  ): Frame<S, GK, EK>;
   expect(
     ...laws: readonly [LawSpec<keyof S & string>, LawSpec<keyof S & string>, ...LawSpec<keyof S & string>[]]
-  ): Frame<S>;
+  ): Frame<S, GK, EK>;
   expect(
     ...args: readonly [LawSpec<keyof S & string>, LawSpec<keyof S & string>, ...LawSpec<keyof S & string>[], ExpectOptions]
-  ): Frame<S>;
+  ): Frame<S, GK, EK>;
   /**
    * Declares roles for this frame from this point on, as an `annotate` node.
    * They count as annotated, and inline declared dimension `values` narrow
@@ -5699,9 +5722,11 @@ export interface Frame<S extends Schema = DynamicSchema, GK extends string = any
    */
   withRoles<const R extends ScopedRoles<keyof S & string> & CheckScopedRoleKeys<R, keyof S & string>>(
     roles: R,
-  ): Frame<WithRoleHints<S, R>>;
+  ): Frame<WithRoleHints<S, R>, GK, string extends keyof S ? string : ([ExtractRoleEntityKeys<S, R>] extends [never] ? EK : ExtractRoleEntityKeys<S, R>)>;
 
   // ---- inspection, no network ----
+  /** Compact human-readable frame summary (pipeline chain, column types, order, decision 0233). */
+  toString(): string;
   /**
    * Pure (L10): it never reads the clock. Without `now`, relative times stay
    * unresolved. `rewrites: false` skips pass 2, for differential testing.
@@ -5852,7 +5877,24 @@ export interface CompiledQuery {
   /** Run-time checks for laws that could not be proved, each a query of its own; `join` is set for `join({ validate: true })` checks. */
   readonly checks: readonly { readonly law: Law; readonly sql: string; readonly params: readonly BoundParam[]; readonly join?: { readonly side: "left" | "right"; readonly keys: readonly string[] } }[];
   readonly ledger: Ledger;
+  /** Pretty-print `this.sql` for human reading (display-only `inlineParams` never mutates wire SQL; L8, decision 0233). */
+  format(options?: { readonly indent?: number; readonly inlineParams?: boolean }): string;
+  /** Returns canonical `this.sql` (decision 0233). */
+  toString(): string;
 }
+
+/** Options accepted by `formatSql(sql, options?)` (decision 0233). */
+export interface FormatSqlOptions {
+  /** Spaces per indentation level (`0..16`, default `2`). */
+  readonly indent?: number;
+  /** Inline bound parameters for display only — never pass formatted output to execution (L8). */
+  readonly inlineParams?: boolean;
+  /** Bound parameters to substitute when `inlineParams: true`. */
+  readonly params?: readonly { readonly name: string; readonly type: string; readonly value: unknown }[];
+}
+
+/** Pretty-print ClickHouse SQL onto indented lines (L10, decision 0233). */
+export declare function formatSql(sql: string, options?: FormatSqlOptions): string;
 
 export type ErrorCode =
   | "E-NAME"
@@ -6151,6 +6193,10 @@ export interface Table<S extends Schema = DynamicSchema> {
   slice(start?: number, end?: number): Table<S>;
   /** Zero-copy view over the first `n` rows (default `10`), equivalent to `slice(0, n)` (decision 0225). */
   head(n?: number): Table<S>;
+  /** Zero-copy view over the last `n` rows (default `10`, decision 0233). */
+  tail(n?: number): Table<S>;
+  /** Print a human-readable preview via `console.log` and return `this` (decision 0233). */
+  show(options?: { readonly maxRows?: number; readonly showTypes?: boolean; readonly maxColWidth?: number }): this;
   /** Wrap this table in a synchronous in-memory `LocalFrame<S>` (throws `E-CAPABILITY` in compiler-free `chdf/sealed`, decision 0186). */
   toLocal<R extends Schema = S>(this: Table<R>, options?: LocalFrameOptions): LocalFrame<R>;
   /** Plain `{}` row objects suitable for charting/table libraries (`hasOwnProperty` works; decision 0212). */
@@ -6167,6 +6213,8 @@ export interface Table<S extends Schema = DynamicSchema> {
   toNdjson(options?: SerializableRowsOptions): string;
   /** GitHub-Flavored Markdown table formatting (L10). */
   toMarkdown(options?: { readonly maxRows?: number }): string;
+  /** Escaped HTML table formatting for Jupyter notebooks (L10, decision 0233). */
+  toHtml(options?: { readonly maxRows?: number; readonly showTypes?: boolean; readonly maxColWidth?: number }): string;
   toString(options?: { readonly maxRows?: number; readonly maxColWidth?: number }): string;
   toArrow(): Uint8Array;
   /**
@@ -6536,13 +6584,24 @@ export interface TableHandle<S extends Schema = DynamicSchema> {
  * `c` is empty and every verb and terminal throws `E-UNOPENED`. A table
  * described by a snapshot is always open.
  */
-export type CatalogTable<S extends Schema = DynamicSchema> = Frame<S> & TableHandle<S>;
+export type CatalogTable<S extends Schema = DynamicSchema, EK extends string = string> = Frame<S, any, EK> & TableHandle<S>;
 
 /** Static types of a catalog, as `chdf pull` generates them. */
 export type CatalogTypes = { readonly [database: string]: { readonly [table: string]: Schema } };
 export type DynamicCatalog = { readonly [database: string]: { readonly [table: string]: DynamicSchema } };
 
-type LookupCatalogTable<C extends CatalogTypes, D extends string, T extends string> =
+type TableEntityKeys<Sem, DB extends PropertyKey, T extends PropertyKey> =
+  [SemanticCatalogTypes] extends [Sem]
+    ? string
+    : DB extends keyof Sem
+      ? (T extends keyof Sem[DB]
+          ? ("entityKeys" extends keyof Sem[DB][T]
+              ? (NonNullable<Sem[DB][T]["entityKeys"]> extends infer EK extends string ? EK : string)
+              : string)
+          : string)
+      : string;
+
+type LookupCatalogTable<C extends CatalogTypes, D extends string, T extends string, Sem = SemanticCatalogTypes> =
   string extends keyof C
     ? TableHandle
     : string extends D
@@ -6551,15 +6610,15 @@ type LookupCatalogTable<C extends CatalogTypes, D extends string, T extends stri
         ? TableHandle
         : D extends keyof C
           ? T extends keyof C[D]
-            ? CatalogTable<C[D][T]>
+            ? CatalogTable<C[D][T], TableEntityKeys<Sem, D, T>>
             : TableHandle
           : TableHandle;
 
 /** Qualified `"database.table"` shorthand name accepted by `tableRef()` and `Catalog.table()` (decision 0191). */
 export type QualifiedTableName = `${string}.${string}`;
 
-type LookupQualifiedTable<C extends CatalogTypes, Q extends string> =
-  Q extends `${infer D}.${infer T}` ? LookupCatalogTable<C, D, T> : TableHandle;
+type LookupQualifiedTable<C extends CatalogTypes, Q extends string, Sem = SemanticCatalogTypes> =
+  Q extends `${infer D}.${infer T}` ? LookupCatalogTable<C, D, T, Sem> : TableHandle;
 
 /**
  * The offline half of a connection (§4.1, L10): the data model over a catalog
@@ -6567,15 +6626,15 @@ type LookupQualifiedTable<C extends CatalogTypes, Q extends string> =
  * and seal with no server; a terminal on one is `E-OFFLINE` until the frame
  * is attached to a connection.
  */
-export interface Catalog<C extends CatalogTypes = DynamicCatalog> {
+export interface Catalog<C extends CatalogTypes = DynamicCatalog, Sem = SemanticCatalogTypes> {
   /** Frozen, null-prototype namespaces: `db.<database>.<table>` is a `Frame`. Its columns are `frame.c.<col>` (L2). */
   readonly db: {
-    readonly [D in keyof C]: { readonly [Tbl in keyof C[D]]: CatalogTable<C[D][Tbl]> };
+    readonly [D in keyof C]: { readonly [Tbl in keyof C[D]]: CatalogTable<C[D][Tbl], TableEntityKeys<Sem, D, Tbl>> };
   };
   readonly catalogVersion: string;
   /** A table by `"database.table"` shorthand or `(database, table)`, preserving static table types for known catalog literals (decision 0191). */
-  table<const Q extends QualifiedTableName>(qualified: Q): LookupQualifiedTable<C, Q>;
-  table<const D extends string, const Tbl extends string>(database: D, table: Tbl): LookupCatalogTable<C, D, Tbl>;
+  table<const Q extends QualifiedTableName>(qualified: Q): LookupQualifiedTable<C, Q, Sem>;
+  table<const D extends string, const Tbl extends string>(database: D, table: Tbl): LookupCatalogTable<C, D, Tbl, Sem>;
   /**
    * A frame over a validated plan (L11, §12.3). Names resolve against this
    * catalog at compile.
@@ -6588,10 +6647,10 @@ export interface Catalog<C extends CatalogTypes = DynamicCatalog> {
 }
 
 /** The data model of a `chdf pull` snapshot, with no connection and no request (§4.1). */
-export declare function catalog<C extends CatalogTypes = DynamicCatalog>(
+export declare function catalog<C extends CatalogTypes = DynamicCatalog, Sem = SemanticCatalogTypes>(
   snapshot: CatalogSnapshotInput,
   options?: { readonly roles?: readonly RoleOverlayInput[] },
-): Catalog<C>;
+): Catalog<C, Sem>;
 
 /** Cell value accepted by `Connection.inline()` for a declared column type spec `TS` (decision 0186). */
 export type InlineInputOf<TS extends TypeSpec<ValidType, boolean>> =
@@ -6696,21 +6755,21 @@ export type DelimitedHeaderSchema<Text extends string, Delim extends string = ",
           : { readonly [K in Cols[number]]: ColType<TAny, boolean> }
         : DynamicSchema;
 
-export interface Connection<C extends CatalogTypes = DynamicCatalog> extends Catalog<C> {
+export interface Connection<C extends CatalogTypes = DynamicCatalog, Sem = SemanticCatalogTypes> extends Catalog<C, Sem> {
   /** Default database configured for this connection (e.g. via `connect({ database })` or `connectLocal()`), or `undefined` when unset (decision 0225). */
   readonly database?: string;
   readonly capabilities: Capabilities;
   /** Runtime cache statistics, selective invalidation, and clear control (decision 0174). */
   readonly cache: CacheHandle;
   /** Look up a table by `"database.table"`, `(database, table)`, or an unqualified `"table"` name resolved against `this.database` when configured (decisions 0191, 0225). */
-  table<const Q extends QualifiedTableName>(qualified: Q): LookupQualifiedTable<C, Q>;
-  table<const D extends string, const Tbl extends string>(database: D, table: Tbl): LookupCatalogTable<C, D, Tbl>;
+  table<const Q extends QualifiedTableName>(qualified: Q): LookupQualifiedTable<C, Q, Sem>;
+  table<const D extends string, const Tbl extends string>(database: D, table: Tbl): LookupCatalogTable<C, D, Tbl, Sem>;
   table(table: string): TableHandle;
   /**
    * The same frame bound to this connection, for a frame built offline with
    * `tableRef` or `catalog`. Its bindings and options are kept (§4.1).
    */
-  attach<S extends Schema>(frame: Frame<S>): Frame<S>;
+  attach<S extends Schema, GK extends string = any, EK extends string = string>(frame: Frame<S, GK, EK>): Frame<S, GK, EK>;
   /** A parameterized view. These have no schema in `system.columns`, so they are declared (§4). */
   view<S extends Schema = DynamicSchema>(
     name: string,
@@ -6734,7 +6793,7 @@ export interface Connection<C extends CatalogTypes = DynamicCatalog> extends Cat
   observe(
     tables: readonly TableName[],
     options?: ExecOptions & { readonly columns?: readonly string[] },
-  ): Promise<Connection<C>>;
+  ): Promise<Connection<C, Sem>>;
   /** Prints the capability table, the reason for each fallback, and the statement that would close it. */
   doctor(): DoctorReport;
   disconnect(): Promise<void>;
@@ -6745,15 +6804,15 @@ export interface Connection<C extends CatalogTypes = DynamicCatalog> extends Cat
 /** Any connection, whatever its catalog types: what a console or a helper library accepts. */
 export type AnyConnection = Connection<any>;
 
-export declare function connect<C extends CatalogTypes = DynamicCatalog>(options: ConnectOptions): Promise<Connection<C>>;
-export declare function connect<C extends CatalogTypes = DynamicCatalog>(url: string, options?: ConnectUrlOptions): Promise<Connection<C>>;
+export declare function connect<C extends CatalogTypes = DynamicCatalog, Sem = SemanticCatalogTypes>(options: ConnectOptions): Promise<Connection<C, Sem>>;
+export declare function connect<C extends CatalogTypes = DynamicCatalog, Sem = SemanticCatalogTypes>(url: string, options?: ConnectUrlOptions): Promise<Connection<C, Sem>>;
 
 /**
  * Connect to ClickHouse reading `CHDF_URL` (required unless `options.url` is given),
  * `CHDF_USER`, `CHDF_PASSWORD`, `CHDF_KEY`, `CHDF_TOKEN`, `CHDF_DATABASE` (comma-separated for multiple databases),
  * and `CHDF_SNAPSHOT` (path to a committed `CatalogSnapshot` JSON file) from the runtime environment (L10, decisions 0186, 0217).
  */
-export declare function connectFromEnv<C extends CatalogTypes = DynamicCatalog>(options?: ConnectFromEnvOptions): Promise<Connection<C>>;
+export declare function connectFromEnv<C extends CatalogTypes = DynamicCatalog, Sem = SemanticCatalogTypes>(options?: ConnectFromEnvOptions): Promise<Connection<C, Sem>>;
 
 /** Options accepted by `tableRef()` (decision 0191). */
 export interface TableRefOptions<Col extends string = string> {
@@ -6777,7 +6836,11 @@ export declare function tableRef<
   table: string,
   columns: Spec,
   options: { readonly roles: R },
-): Frame<WithRoleHints<SchemaOfSpec<Spec>, R>>;
+): Frame<
+  WithRoleHints<SchemaOfSpec<Spec>, R>,
+  any,
+  [ExtractRoleEntityKeys<SchemaOfSpec<Spec>, R>] extends [never] ? string : ExtractRoleEntityKeys<SchemaOfSpec<Spec>, R>
+>;
 export declare function tableRef<Spec extends SchemaSpec>(
   database: string,
   table: string,
@@ -6791,7 +6854,11 @@ export declare function tableRef<
   qualified: QualifiedTableName,
   columns: Spec,
   options: { readonly roles: R },
-): Frame<WithRoleHints<SchemaOfSpec<Spec>, R>>;
+): Frame<
+  WithRoleHints<SchemaOfSpec<Spec>, R>,
+  any,
+  [ExtractRoleEntityKeys<SchemaOfSpec<Spec>, R>] extends [never] ? string : ExtractRoleEntityKeys<SchemaOfSpec<Spec>, R>
+>;
 export declare function tableRef<Spec extends SchemaSpec>(
   qualified: QualifiedTableName,
   columns: Spec,
@@ -8133,6 +8200,8 @@ export interface LocalFrame<S extends Schema = DynamicSchema, GK extends string 
     options?: TopNOptions<K>,
   ): LocalFrame<S>;
   head(n?: number, options?: LocalFrameOptions): Table<S>;
+  /** Evaluate and return the last `n` rows (default `10`, decision 0233). */
+  tail(n?: number, options?: LocalFrameOptions): Table<S>;
   show(n?: number, options?: LocalFrameOptions): Table<S>;
   groupBy<const K extends keyof S & string>(keys: K | readonly K[], options?: GroupByOptions): LocalGrouped<S, K>;
   groupBy<K extends ExprRecord>(keys: (r: RowOf<S>) => K, options?: GroupByOptions): LocalGrouped<S, SchemaOf<K>>;
@@ -8595,6 +8664,7 @@ export interface TableSemanticDef<S extends Schema = Schema, M extends string = 
 export type SemanticCatalogTypes = {
   readonly [database: string]: {
     readonly [table: string]: {
+      readonly entityKeys?: string;
       readonly measures?: string;
       readonly dimensions?: string;
       readonly relations?: Readonly<Record<string, string>>;
@@ -9136,6 +9206,40 @@ type RelColsOf<C extends CatalogTypes, Sem, DB extends PropertyKey, T extends Pr
         : {}
       : {};
 
+type ModelTableKey<C extends CatalogTypes> = {
+  readonly [DB in keyof C & string]: `${DB}.${keyof C[DB] & string}` | (keyof C[DB] & string);
+}[keyof C & string];
+
+type ResolveModelTableDb<C extends CatalogTypes, T extends string> =
+  T extends `${infer DB}.${infer Tbl}`
+    ? (DB extends keyof C ? (Tbl extends keyof C[DB] ? DB : string) : string)
+    : { readonly [DB in keyof C & string]: T extends keyof C[DB] ? DB : never }[keyof C & string];
+
+type ResolveModelTableName<T extends string> =
+  T extends `${string}.${infer Tbl}` ? Tbl : T;
+
+type DerivedMeasureEntry =
+  | RowValue
+  | {
+      readonly expr: RowValue;
+      readonly description?: string;
+      readonly unit?: string;
+      readonly role?: Measure;
+    };
+
+type DerivedMeasureRecord = Readonly<Record<string, DerivedMeasureEntry>>;
+
+type DerivedOverlaySem<DB extends string, Tbl extends string, R extends DerivedMeasureRecord> = {
+  readonly [D in DB]: {
+    readonly [T in Tbl]: {
+      readonly measures: string extends keyof R ? string : keyof R & string;
+      readonly measureTypes: string extends keyof R
+        ? {}
+        : { readonly [K in keyof R & string]: InferMeasureEntryCol<R[K]> };
+    };
+  };
+};
+
 /** A semantic model over a `Catalog` (exported from `chdf`, decisions 0082, 0097, 0192). */
 export interface SemanticModel<C extends CatalogTypes = CatalogTypes, Sem = SemanticCatalogTypes> {
   readonly db: {
@@ -9151,6 +9255,22 @@ export interface SemanticModel<C extends CatalogTypes = CatalogTypes, Sem = Sema
       >;
     };
   };
+  /** Layer derived measure-over-measure formulas onto `table` with typed sibling accessors, returning a new immutable `SemanticModel` (L1, L2, decision 0233). */
+  withDerivedMeasures<
+    const T extends ModelTableKey<C>,
+    const R extends DerivedMeasureRecord,
+  >(
+    table: T,
+    build: (
+      m: DerivedMeasureRow<
+        TableMeasures<Sem, ResolveModelTableDb<C, T>, ResolveModelTableName<T>>,
+        TableMeasureTypes<Sem, ResolveModelTableDb<C, T>, ResolveModelTableName<T>>
+      >,
+    ) => R,
+  ): SemanticModel<
+    C,
+    MergeSemantics<Sem, DerivedOverlaySem<ResolveModelTableDb<C, T>, ResolveModelTableName<T>, R>>
+  >;
   summarize(table: string, spec: SummarizeSpec<Schema, string, string>): Frame<Schema>;
   rollup(table: string, spec?: RollupSpec<Schema>): Frame<Schema>;
   request(raw: unknown, policy?: RequestPolicy): Frame<Schema>;
@@ -9276,12 +9396,12 @@ type MergeSemantics<Base, Over> = {
   };
 };
 
-/** Declarative semantic model (§3.2, §4.3; exported from `chdf`, decisions 0082, 0097, 0098, 0192): build or extend a semantic model over a catalog, table map, or base `SemanticModel`, inferring `Sem` from inline overlays. */
+/** Declarative semantic model (§3.2, §4.3; exported from `chdf`, decisions 0082, 0097, 0098, 0192, 0233): build or extend a semantic model over a catalog, single `Frame`, table map, or base `SemanticModel`, inferring `Sem` from inline overlays. */
 export declare function createModel<
   C extends CatalogTypes = CatalogTypes,
   Sem extends SemanticCatalogTypes = SemanticCatalogTypes,
   const O extends ModelOverlay<NoInfer<C>, Sem> = ModelOverlay<NoInfer<C>, Sem>,
->(source: Catalog<C>, overlay?: O): SemanticModel<C, ResolveModelSemantics<C, Sem, O>>;
+>(source: Catalog<C, any>, overlay?: O): SemanticModel<C, ResolveModelSemantics<C, Sem, O>>;
 export declare function createModel<
   C extends CatalogTypes,
   Sem,
@@ -9290,6 +9410,18 @@ export declare function createModel<
   source: SemanticModel<C, Sem>,
   overlay?: O,
 ): SemanticModel<C, [ModelOverlay<C, Sem>] extends [O] ? Sem : MergeSemantics<Sem, InferOverlaySemantics<C, O>>>;
+export declare function createModel<
+  S extends Schema,
+  const Def extends TableSemanticDef<NoInfer<S>> = TableSemanticDef<NoInfer<S>>,
+>(
+  source: Frame<S, any, any>,
+  tableDef?: Def,
+): SemanticModel<
+  { readonly default: { readonly table: S } },
+  [TableSemanticDef<S>] extends [Def]
+    ? SemanticCatalogTypes
+    : { readonly default: { readonly table: InferTableSemantics<"default", S, Def> } }
+>;
 export declare function createModel<
   M extends Readonly<Record<string, Readonly<Record<string, AnyFrame>>>>,
   Sem extends SemanticCatalogTypes = SemanticCatalogTypes,

@@ -3,6 +3,7 @@
 
 import type { Advisory, CausalCertificate, ChDtype, Duration, NodePath, ResultColumn, ResultMeta } from "../spec/contracts.ts";
 import { civilDate, instantISO } from "./dtype.ts";
+import { fail } from "./errors.ts";
 import type { Grain, Node } from "./expr.ts";
 import type { PlanNode } from "./plan.ts";
 import type { Col } from "./sql.ts";
@@ -11,8 +12,50 @@ import type { RType } from "./types.ts";
 /** Node `util.inspect.custom` symbol without importing `node:util` (L10). */
 export const INSPECT = Symbol.for("nodejs.util.inspect.custom");
 
+/** Deno custom inspector symbol without importing Deno globals (L10). */
+export const DENO_INSPECT = Symbol.for("Deno.customInspect");
+
+/** Jupyter rich MIME bundle display symbol (L10). */
+export const JUPYTER_DISPLAY = Symbol.for("Jupyter.display");
+
 /** @internal Symbol hook on `Fr.prototype` so `formatFrameSummary` reads proof/order without circular imports. */
 export const FRAME_META = Symbol("chdf.frameMeta");
+
+/** Escape HTML special characters for safe Jupyter / notebook HTML rendering. */
+export function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/** Build a Jupyter MIME display bundle (`text/plain` and escaped `text/html`). */
+export function jupyterBundle(
+  plain: string,
+  html?: string,
+): { readonly "text/plain": string; readonly "text/html": string } {
+  return {
+    "text/plain": plain,
+    "text/html": html ?? `<pre><code>${escapeHtml(plain)}</code></pre>`,
+  };
+}
+
+/** Attach non-enumerable Node inspect, Deno inspect, and Jupyter display hooks onto an object (L10). */
+export function attachInspectHooks(
+  target: object,
+  plain: () => string,
+  html?: () => string,
+): void {
+  const display = (): { readonly "text/plain": string; readonly "text/html": string } => {
+    const p = plain();
+    return html ? { "text/plain": p, "text/html": html() } : jupyterBundle(p);
+  };
+  Object.defineProperty(target, INSPECT, { value: plain, writable: true, configurable: true });
+  Object.defineProperty(target, DENO_INSPECT, { value: plain, writable: true, configurable: true });
+  Object.defineProperty(target, JUPYTER_DISPLAY, { value: display, writable: true, configurable: true });
+}
 
 // ---- Human-readable counts & byte sizes -------------------------------------
 
@@ -384,6 +427,7 @@ interface SqlScope {
 export function formatSqlWithMap<M extends { readonly start: number; readonly end: number }>(
   sql: string,
   map?: readonly M[],
+  indentStep = 2,
 ): { readonly sql: string; readonly map: readonly M[] } {
   const tokens = tokenizeSql(sql);
   const parts: string[] = [];
@@ -441,7 +485,7 @@ export function formatSqlWithMap<M extends { readonly start: number; readonly en
     if (tok.kind === "lparen") {
       if (isSubqueryOpen(tokens, i)) {
         emitTok(i, "normal");
-        const childIndent = scope.indent + 2;
+        const childIndent = scope.indent + indentStep;
         scopes.push({
           indent: childIndent,
           isSubquery: true,
@@ -492,7 +536,7 @@ export function formatSqlWithMap<M extends { readonly start: number; readonly en
       if (tok.kind === "comma") {
         emitTok(i, "tight");
         if ((scope.clause === "SELECT" || scope.clause === "GROUP" || scope.clause === "ORDER") && scope.breakList) {
-          pendingIndent = scope.indent + 2;
+          pendingIndent = scope.indent + indentStep;
         } else if (scope.clause === "WITH") {
           pendingIndent = scope.indent;
         }
@@ -519,7 +563,7 @@ export function formatSqlWithMap<M extends { readonly start: number; readonly en
             emitTok(i, "space");
           }
           if (scope.breakList && i + 1 < tokens.length && !isClauseStop(tokens, i + 1)) {
-            pendingIndent = scope.indent + 2;
+            pendingIndent = scope.indent + indentStep;
           }
           continue;
         }
@@ -559,7 +603,7 @@ export function formatSqlWithMap<M extends { readonly start: number; readonly en
           i++;
           emitTok(i, "space");
           if (scope.breakList && i + 1 < tokens.length && !isClauseStop(tokens, i + 1)) {
-            pendingIndent = scope.indent + 2;
+            pendingIndent = scope.indent + indentStep;
           }
           continue;
         }
@@ -589,7 +633,7 @@ export function formatSqlWithMap<M extends { readonly start: number; readonly en
         if (scope.inBetween) {
           scope.inBetween = false;
         } else {
-          emitTok(i, "newline", scope.indent + 2);
+          emitTok(i, "newline", scope.indent + indentStep);
           continue;
         }
       }
@@ -644,9 +688,79 @@ export function formatSqlWithMap<M extends { readonly start: number; readonly en
   return { sql: formatted, map: remapped };
 }
 
-/** Pretty-print ClickHouse SQL onto clean, indented lines. */
-export function formatSql(sql: string): string {
-  return formatSqlWithMap(sql).sql;
+export interface FormatSqlOptions {
+  readonly indent?: number;
+  readonly inlineParams?: boolean;
+  readonly params?: readonly { readonly name: string; readonly type: string; readonly value: unknown }[];
+}
+
+const escapeSqlDisplayString = (s: string): string =>
+  `'${s.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+
+const NUMERIC_LITERAL_RE = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function formatSqlDisplayValue(type: string, value: unknown): string {
+  if (value === null || value === undefined) return "NULL";
+  const inner = type.replace(/^Nullable\((.*)\)$/, "$1").replace(/^LowCardinality\((.*)\)$/, "$1");
+  if (Array.isArray(value)) {
+    const itemType = inner.startsWith("Array(") && inner.endsWith(")") ? inner.slice(6, -1) : "String";
+    return `[${value.map((v) => formatSqlDisplayValue(itemType, v)).join(", ")}]`;
+  }
+  if (inner === "Bool" || typeof value === "boolean") {
+    return value === true || value === "true" || value === "1" ? "true" : "false";
+  }
+  if (/^(?:U?Int(?:8|16|32|64|128|256)|Float(?:32|64)|Decimal)/.test(inner)) {
+    const text = String(value);
+    if (NUMERIC_LITERAL_RE.test(text)) return text;
+    if (text === "NaN" || text === "Infinity" || text === "-Infinity" || text === "inf" || text === "-inf") return text;
+    return escapeSqlDisplayString(text);
+  }
+  if (typeof value === "string" && /^-?\d+$/.test(value)) {
+    try {
+      if (inner === "Date" || inner === "Date32") return escapeSqlDisplayString(civilDate(BigInt(value)).text);
+      const dt64 = /^DateTime64\((\d)/.exec(inner);
+      if (dt64) return escapeSqlDisplayString(instantISO(BigInt(value), Number(dt64[1])));
+      if (inner.startsWith("DateTime")) return escapeSqlDisplayString(instantISO(BigInt(value), 0));
+    } catch { /* fall through to escaped string */ }
+  }
+  return escapeSqlDisplayString(String(value));
+}
+
+function inlineSqlParams(
+  sql: string,
+  params: readonly { readonly name: string; readonly type: string; readonly value: unknown }[],
+): string {
+  if (params.length === 0) return sql;
+  const byName = new Map(params.map((p) => [p.name, p]));
+  const tokens = tokenizeSql(sql);
+  let out = "";
+  let cursor = 0;
+  for (const tok of tokens) {
+    if (tok.kind !== "param") continue;
+    const colon = tok.text.indexOf(":");
+    if (colon <= 1) continue;
+    const name = tok.text.slice(1, colon);
+    const param = byName.get(name);
+    if (!param) continue;
+    out += sql.slice(cursor, tok.start);
+    out += formatSqlDisplayValue(param.type, param.value);
+    cursor = tok.end;
+  }
+  return cursor === 0 ? sql : out + sql.slice(cursor);
+}
+
+/** Pretty-print ClickHouse SQL onto clean, indented lines. Display-only `inlineParams` never mutates wire SQL (L8). */
+export function formatSql(sql: string, options?: FormatSqlOptions): string {
+  if (typeof sql !== "string") fail("E-TYPE", "formatSql() expects a SQL string.");
+  const indent = options?.indent ?? 2;
+  if (typeof indent !== "number" || !Number.isInteger(indent) || indent < 0 || indent > 16) {
+    fail("E-TYPE", `formatSql() indent must be an integer between 0 and 16, got ${String(indent)}.`);
+  }
+  const formatted = formatSqlWithMap(sql, undefined, indent).sql;
+  if (options?.inlineParams === true && options.params?.length) {
+    return inlineSqlParams(formatted, options.params);
+  }
+  return formatted;
 }
 
 // ---- Cell & Table formatting ------------------------------------------------
@@ -887,6 +1001,58 @@ export function formatTableMarkdown(table: PreviewableTable, options?: TableMark
   return lines.join("\n");
 }
 
+/** Format a `PreviewableTable` as an escaped HTML table suitable for Jupyter notebooks (L10). */
+export function formatTableHtml(table: PreviewableTable, options?: TablePreviewOptions): string {
+  const maxRows = Math.max(0, options?.maxRows ?? 20);
+  const showTypes = options?.showTypes !== false;
+  const maxColWidth = Math.max(4, options?.maxColWidth ?? 48);
+  const colCount = table.columns.length;
+  const shown = Math.min(table.numRows, maxRows);
+  const parts: string[] = [];
+
+  if (table.meta.complete === false) {
+    parts.push(`<div class="chdf-warning">INCOMPLETE RESULT — truncated at ${table.numRows} row${table.numRows === 1 ? "" : "s"} (reason: limit).</div>`);
+  } else if (table.meta.complete === "unknown") {
+    const modes = table.meta.incomplete?.reason === "overflow" ? table.meta.incomplete.modes.join(", ") : "unknown";
+    parts.push(`<div class="chdf-warning">COMPLETENESS UNKNOWN — overflow mode(s) [${escapeHtml(modes)}].</div>`);
+  }
+
+  parts.push('<table class="chdf-table">');
+  if (colCount > 0) {
+    const right = table.columns.map((c) => isRightAligned(c.dtype));
+    const cols = table.columns.map((c) => table.col(c.name as never));
+    parts.push("<thead><tr>");
+    for (let ci = 0; ci < colCount; ci++) {
+      const c = table.columns[ci]!;
+      const align = right[ci] ? ' style="text-align:right"' : "";
+      const typeHtml = showTypes ? `<br><small>${escapeHtml(truncateCell(compactTypeLabel(c.typeText), maxColWidth))}</small>` : "";
+      parts.push(`<th${align}>${escapeHtml(truncateCell(c.name, maxColWidth))}${typeHtml}</th>`);
+    }
+    parts.push("</tr></thead><tbody>");
+    if (table.numRows === 0) {
+      parts.push(`<tr><td colspan="${colCount}"><em>(0 rows)</em></td></tr>`);
+    } else {
+      for (let r = 0; r < shown; r++) {
+        parts.push("<tr>");
+        for (let ci = 0; ci < colCount; ci++) {
+          const align = right[ci] ? ' style="text-align:right"' : "";
+          parts.push(`<td${align}>${escapeHtml(truncateCell(formatCell(cols[ci]!.get(r)), maxColWidth))}</td>`);
+        }
+        parts.push("</tr>");
+      }
+      if (table.numRows > shown) {
+        const more = table.numRows - shown;
+        parts.push(`<tr><td colspan="${colCount}"><em>… +${more} more row${more === 1 ? "" : "s"}</em></td></tr>`);
+      }
+    }
+    parts.push("</tbody>");
+  }
+  const status = table.meta.complete === true ? "complete" : table.meta.complete === false ? "incomplete (limit)" : "completeness unknown";
+  const footer = `${table.numRows} row${table.numRows === 1 ? "" : "s"} × ${colCount} col${colCount === 1 ? "" : "s"} · ${status}`;
+  parts.push(`<caption>${escapeHtml(footer)}</caption></table>`);
+  return parts.join("");
+}
+
 // ---- Frame, Expr & Compiled summaries ---------------------------------------
 
 function formatRType(rt: RType): string {
@@ -1043,6 +1209,43 @@ export function formatCompiledSummary(compiled: CompiledLike): string {
     lines.push(`Unbound: ${compiled.unbound.map((u) => `${u.name} (${compactTypeLabel(u.type)}${u.required ? "" : ", optional"})`).join(", ")}`);
   }
   return lines.join("\n");
+}
+
+/**
+ * Attach non-enumerable `format(options?)`, `toString()`, Node/Deno inspect, and Jupyter display
+ * hooks onto a `CompiledQuery` object while keeping enumerable shape and JSON output unchanged.
+ */
+export function attachCompiledDisplay(out: CompiledLike): void {
+  Object.defineProperty(out, "format", {
+    value: (options?: { readonly indent?: number; readonly inlineParams?: boolean }): string => {
+      if (options !== undefined) {
+        if (options === null || typeof options !== "object" || Array.isArray(options)) {
+          fail("E-TYPE", "CompiledQuery.format() expects an options object.");
+        }
+        for (const k of Object.keys(options)) {
+          if (k !== "indent" && k !== "inlineParams") {
+            fail("E-TYPE", `CompiledQuery.format() takes no option ${JSON.stringify(k)}: it takes indent, inlineParams.`);
+          }
+        }
+        if (options.inlineParams !== undefined && typeof options.inlineParams !== "boolean") {
+          fail("E-TYPE", "CompiledQuery.format({ inlineParams }) expects a boolean.");
+        }
+      }
+      return formatSql(out.sql, {
+        ...(options?.indent !== undefined ? { indent: options.indent } : {}),
+        ...(options?.inlineParams !== undefined ? { inlineParams: options.inlineParams } : {}),
+        params: out.params,
+      });
+    },
+    writable: true,
+    configurable: true,
+  });
+  Object.defineProperty(out, "toString", {
+    value: (): string => out.sql,
+    writable: true,
+    configurable: true,
+  });
+  attachInspectHooks(out, () => formatCompiledSummary(out));
 }
 
 // ---- Discovery, estimate, and column console summaries ----------------------

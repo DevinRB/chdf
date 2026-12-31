@@ -17,7 +17,7 @@ import type { CausalCertificate, CausalCheckOptions, CausalFinding, Duration, Fi
 import type { Node } from "./expr.ts";
 import type { PlanNode } from "./plan.ts";
 import { NO_PROOF, meets, prove, type Proof } from "./evidence.ts";
-import { INSPECT, formatCausalCertificate } from "./format.ts";
+import { attachInspectHooks, formatCausalCertificate } from "./format.ts";
 import { NONE, TEMPORAL_CAST, bounds, finalized, parseTemporalRt, peelTemporal, safeTemporalCastChain, step, type Facts } from "./roles.ts";
 import { sourceKey, type Col } from "./sql.ts";
 import { bucketRt, laterClockType, resolveUnionSchema, type RType } from "./types.ts";
@@ -1482,7 +1482,7 @@ export function checkCausalPlan(
   };
   const text = formatCausalCertificate(baseCert, [...inferredEventTimes].sort());
   const certificate: CausalCertificate = { ...baseCert, text };
-  Object.defineProperty(certificate, INSPECT, { value: () => certificate.text });
+  attachInspectHooks(certificate, () => certificate.text);
   Object.freeze(certificate);
   return { certificate, assumedLags: Object.freeze(assumedLags) };
 }

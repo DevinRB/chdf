@@ -40,6 +40,7 @@ import {
   type ColumnInit,
 } from "./result.ts";
 import {
+  formatDtype,
   formatIpv4,
   formatIpv6Bytes,
   formatUuidBigEndian,
@@ -48,8 +49,6 @@ import {
   writeIpv6Bytes,
   writeUuidBigEndian,
 } from "./dtype.ts";
-
-const quoteLabel = (label: string): string => `'${label.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
 
 // ---- §9.4 Rule 6: Arrow IPC Stream framing walk -----------------------------
 
@@ -906,35 +905,6 @@ function ensureCodecs(): void {
 }
 
 // ---- Formatting helpers -----------------------------------------------------
-
-const formatTupleMemberName = (name: string): string =>
-  /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : `\`${name.replace(/`/g, "``")}\``;
-
-function formatDtype(d: ChDtype): string {
-  switch (d.kind) {
-    case "bool": return "Bool";
-    case "int": return `${d.signed ? "Int" : "UInt"}${d.bits}`;
-    case "float": return `Float${d.bits}`;
-    case "decimal": return `Decimal(${d.precision}, ${d.scale})`;
-    case "string": return d.fixed !== undefined ? `FixedString(${d.fixed})` : "String";
-    case "date": return d.wide ? "Date32" : "Date";
-    case "datetime": return d.timezone ? `DateTime('${d.timezone}')` : "DateTime";
-    case "datetime64": return d.timezone ? `DateTime64(${d.precision}, '${d.timezone}')` : `DateTime64(${d.precision})`;
-    case "enum": return `Enum${d.bits}(${d.members.map(([l, v]) => `${quoteLabel(l)} = ${v}`).join(", ")})`;
-    case "uuid": return "UUID";
-    case "ipv4": return "IPv4";
-    case "ipv6": return "IPv6";
-    case "nullable": return `Nullable(${formatDtype(d.inner)})`;
-    case "lowCardinality": return `LowCardinality(${formatDtype(d.inner)})`;
-    case "simpleAggregateFunction": return `SimpleAggregateFunction(${d.fn}, ${formatDtype(d.inner)})`;
-    case "array": return `Array(${formatDtype(d.item)})`;
-    case "map": return `Map(${formatDtype(d.key)}, ${formatDtype(d.value)})`;
-    case "tuple":
-      return `Tuple(${d.elements.map((el) => (el.name ? `${formatTupleMemberName(el.name)} ${formatDtype(el.dtype)}` : formatDtype(el.dtype))).join(", ")})`;
-    case "json": return d.text ?? "JSON";
-    case "opaque": return d.text;
-  }
-}
 
 // ---- Arrow schema -> ClickHouse ChDtype reconciliation ----------------------
 

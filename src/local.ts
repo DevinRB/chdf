@@ -69,6 +69,7 @@ import {
   civilDate,
   daysFromCivil,
   formatDecimal,
+  formatDtype as dtypeToText,
   formatIpv4,
   formatIpv6Bytes,
   formatUuidBigEndian,
@@ -136,7 +137,7 @@ import {
   type Node,
   type SortKey,
 } from "./expr.ts";
-import { INSPECT, branchPathOf, dedupeAdvisories, formatAdvisories, formatProfile, formatTablePreview, formatValueList } from "./format.ts";
+import { DENO_INSPECT, INSPECT, JUPYTER_DISPLAY, branchPathOf, dedupeAdvisories, formatAdvisories, formatProfile, formatTablePreview, formatValueList, jupyterBundle } from "./format.ts";
 import { JOINED, within } from "./formula.ts";
 import { describeInferred } from "./infer.ts";
 import { domainOf, rolesOf, said, tabled } from "./info.ts";
@@ -184,7 +185,6 @@ import {
   nullable,
   powerType,
   quotientType,
-  quoteLabel,
   resolveUnionSchema,
   t,
   temporalCastRefusal,
@@ -1847,32 +1847,6 @@ function inferAggResultCol(name: string, node: Extract<Node, { kind: "agg" }>, c
     }
     default:
       return unsupported(`Reduction ${JSON.stringify(node.kernel)} is not supported in toLocal().`);
-  }
-}
-
-function dtypeToText(d: ChDtype): string {
-  switch (d.kind) {
-    case "bool": return "Bool";
-    case "int": return `${d.signed ? "" : "U"}Int${d.bits}`;
-    case "float": return `Float${d.bits}`;
-    case "decimal": return `Decimal(${d.precision}, ${d.scale})`;
-    case "string": return d.fixed === undefined ? "String" : `FixedString(${d.fixed})`;
-    case "date": return d.wide ? "Date32" : "Date";
-    case "datetime": return d.timezone ? `DateTime('${d.timezone}')` : "DateTime";
-    case "datetime64": return d.timezone ? `DateTime64(${d.precision}, '${d.timezone}')` : `DateTime64(${d.precision})`;
-    case "enum": return `Enum${d.bits}(${d.members.map(([l, v]) => `${quoteLabel(l)} = ${v}`).join(", ")})`;
-    case "uuid": return "UUID";
-    case "ipv4": return "IPv4";
-    case "ipv6": return "IPv6";
-    case "array": return `Array(${dtypeToText(d.item)})`;
-    case "map": return `Map(${dtypeToText(d.key)}, ${dtypeToText(d.value)})`;
-    case "tuple": return `Tuple(${d.elements.map((e) => (e.name ? `${e.name} ${dtypeToText(e.dtype)}` : dtypeToText(e.dtype))).join(", ")})`;
-    case "nullable": return `Nullable(${dtypeToText(d.inner)})`;
-    case "lowCardinality": return `LowCardinality(${dtypeToText(d.inner)})`;
-    case "simpleAggregateFunction": return `SimpleAggregateFunction(${d.fn}, ${dtypeToText(d.inner)})`;
-    case "json": return d.text ?? "JSON";
-    case "opaque": return d.text;
-    default: return "String";
   }
 }
 
@@ -10174,6 +10148,29 @@ class LocalFrameImpl {
     return this.#head(limit, nowNs);
   }
 
+  tail(n?: number, options?: unknown): Table {
+    const limit = n === undefined ? 10 : natural(n, "tail() count", 0);
+    const nowNs = this.#nowOption(options, "tail");
+    const data = this._run(nowNs);
+    const cut = Math.min(limit, data.numRows);
+    const from = data.numRows - cut;
+    const base = this.#resultMetaInfo();
+    const metaInfo: LocalResultMetaInfo = data.numRows > limit
+      ? {
+          complete: false,
+          incomplete: base.complete === false && base.incomplete ? base.incomplete : Object.freeze({ reason: "limit" as const }),
+          approximate: base.approximate,
+        }
+      : base;
+    const sliced: LocalData = {
+      cols: data.cols,
+      colData: data.colData.map((col) => col.slice(from)),
+      numRows: cut,
+      order: data.order,
+    };
+    return buildTable(sliced, metaInfo, this.#resolvedLedger(), { facts: this.#facts, proof: this.#proof });
+  }
+
   show(n?: number, options?: unknown): Table {
     const limit = n === undefined ? 20 : natural(n, "show() count", 0);
     const nowNs = this.#nowOption(options, "show");
@@ -10316,6 +10313,14 @@ class LocalFrameImpl {
     return this.#formatSummary();
   }
 
+  [DENO_INSPECT](): string {
+    return this.#formatSummary();
+  }
+
+  [JUPYTER_DISPLAY](): { readonly "text/plain": string; readonly "text/html": string } {
+    return jupyterBundle(this.#formatSummary());
+  }
+
   toString(): string {
     return this.#formatSummary();
   }
@@ -10350,6 +10355,7 @@ function sealLocalPrototypes(): void {
     limitBy: "2 by offset",
     topN: "3 by ties",
     head: "2 now",
+    tail: "2 now",
     show: "2 now",
     one: "1 now",
     maybeOne: "1 now",

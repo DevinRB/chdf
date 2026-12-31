@@ -7,7 +7,7 @@ import { BUILTINS, LAMBDAS, commonBuiltInType, resolveDtParseTargetRt } from "./
 import { collationName, dictName, exprDictionaries, fnName, ident, illFormed, jsonPathName, paramName, resolveDictionary, scopeDictionaries, type ResolvedDictionary } from "./classify.ts";
 import { civilDate, formatDecimal, instantISO, isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
 import { fail, nearest, notYet } from "./errors.ts";
-import { INSPECT, formatExprSummary } from "./format.ts";
+import { DENO_INSPECT, INSPECT, JUPYTER_DISPLAY, formatExprSummary, jupyterBundle } from "./format.ts";
 import type { PlanNode } from "./plan.ts";
 import { frameData, localFrameData, registerLocalSubquery, registerSubqueryFrame } from "./semantics.ts";
 import { atMost, given, isPlainObject, strict, takes } from "./takes.ts";
@@ -2726,6 +2726,14 @@ export class Ex {
   [INSPECT](): string {
     return formatExprSummary(this);
   }
+
+  [DENO_INSPECT](): string {
+    return formatExprSummary(this);
+  }
+
+  [JUPYTER_DISPLAY](): { readonly "text/plain": string; readonly "text/html": string } {
+    return jupyterBundle(formatExprSummary(this));
+  }
 }
 
 /** True only for genuine `Ex` / `Raw` instances, never `{ __proto__: ex }` plain objects (#51). */
@@ -2922,8 +2930,21 @@ export function rawFrom(written: readonly (string | Ex)[]): Ex {
   return new Raw(freeze({ kind: "raw", parts: freeze(parts.map((part) => (part instanceof Ex ? part.node : part))) }), grainOf(args, "A sql fragment"), UNKNOWN, false);
 }
 
-/** A typed literal, for the cases S23 refuses to guess: `lit("1.5", t.Decimal(18, 4))`, or typed NULL: `lit(null, t.Int64)` (decision 0136). */
-export function literal(value: unknown, type: unknown): Ex {
+/** A typed literal (`lit(value, type)` or `lit(null, type)`), or an unambiguous 1-arg scalar literal (`lit("a")`, `lit(1)`, `lit(1n)`, `lit(true)`, `lit(date)`). */
+export function literal(value: unknown, type?: unknown): Ex {
+  if (arguments.length < 2 || type === undefined) {
+    if (arguments.length >= 2 && type === undefined) {
+      fail("E-TYPE", "lit(value, type) requires a type spec from t when called with 2 arguments; omit the second argument to infer unambiguous scalar types.");
+    }
+    const inferred = whenLiteralType(value);
+    if (!inferred) {
+      const desc = value === null ? "null" : value === undefined ? "undefined" : Array.isArray(value) ? "array" : typeof value;
+      fail("E-TYPE", `lit(${desc}) requires an explicit type spec from t (S23).`, {
+        suggestion: "Pass a type as the second argument, e.g. lit(null, t.Int64) or lit([1, 2], t.Array(t.Int64)).",
+      });
+    }
+    return new Ex(lit(value, inferred, "lit()"), "row", nullable(inferred, false));
+  }
   const { rt } = typeSpec(type, "lit");
   if (value === null) return nullLit(rt, "lit");
   return new Ex(lit(value, rt, "lit()"), "row", nullable(rt, false));
@@ -3981,6 +4002,14 @@ export const WindowSpecImpl: { new (fields: Readonly<Record<string, unknown>>): 
     [INSPECT](): string {
       const parts = Object.keys(this).map((k) => `${k}: ${JSON.stringify((this as unknown as Record<string, unknown>)[k])}`);
       return `WindowSpec(${parts.join(", ")})`;
+    }
+
+    [DENO_INSPECT](): string {
+      return this[INSPECT]();
+    }
+
+    [JUPYTER_DISPLAY](): { readonly "text/plain": string; readonly "text/html": string } {
+      return jupyterBundle(this[INSPECT]());
     }
   }
   for (const prop of ["by", "orderBy", "rows", "window", "preceding", "following", "on", "closed", "minPeriods", "support"] as const) {

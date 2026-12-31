@@ -3451,4 +3451,51 @@ test("L10, L11, S27 [fixture]: (#672, decision 0224) formula diff/pctChange { wi
   );
 });
 
+test("L8, S23 [fixture]: (ADR 0233, #708) 1-arg lit() infers unambiguous JS scalar types and still rejects null/undefined/arrays", () => {
+  const frame = tableRef("default", "items", {
+    s: t.String,
+    b: t.Bool,
+    i: t.Int64,
+    f: t.Float64,
+    ts: t.DateTime64(3, "UTC"),
+    d: t.Date32,
+    dec: t.Decimal(18, 4),
+  });
+  const dv = new DateValueImpl(20089); // 2025-01-01
+  const iv = new InstantValueImpl(1_735_689_600_123_456n, 6, "UTC");
+  const dec = new DecimalValueImpl(123450n, 4);
+  const dt = new Date("2025-01-01T00:00:00.000Z");
+
+  const compiled = frame
+    .select({
+      cs: lit("hello"),
+      cb: lit(true),
+      ci: lit(42n),
+      cf: lit(3.5),
+      cdt: lit(dt),
+      cdv: lit(dv),
+      civ: lit(iv),
+      cdec: lit(dec),
+      c2: lit(7, t.UInt8),
+    })
+    .sql();
+  const types = Object.fromEntries(compiled.params.map((p) => [p.name, p.type]));
+  assert.deepEqual(Object.values(types), [
+    "String",
+    "Bool",
+    "Int64",
+    "Float64",
+    "DateTime64(3, 'UTC')",
+    "Date32",
+    "DateTime64(6, 'UTC')",
+    "Decimal(38, 4)",
+    "UInt8",
+  ]);
+  // 1-arg ambiguous values remain rejected (S23)
+  assert.throws(() => (lit as (v: unknown) => unknown)(null), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (lit as (v: unknown) => unknown)(undefined), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (lit as (v: unknown) => unknown)([1, 2]), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => (lit as (v: unknown, ty: unknown) => unknown)(1, undefined), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+});
+
 

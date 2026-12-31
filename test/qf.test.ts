@@ -3943,9 +3943,14 @@ test("§5.6, L9, L11, L12 [fixture]: (decision 0190, #573) qf curried stressGrid
     assert.equal(vtRole.checkCausal().ok, true);
     assert.deepEqual(db.run(vtRole), db.run(vtExplicit));
 
-    // 3. cvar defaults `by` from `entityKeys` and respects explicit `by: []` ungrouped
+    // 3. cvar defaults `by` from `entityKeys` and respects explicit `by: []` ungrouped (statically too, ADR 0233)
     const cvarRoleRows = db.run(barsTbl.pipe(cvar({ returns: "ret", confidence: 0.5 })));
     assert.equal(cvarRoleRows.length, 2, "cvar defaults by from entityKeys ['fund']");
+    const cvarDirectRole = cvar(barsTbl, { returns: "ret", confidence: 0.5 }).sortBy("fund");
+    assert.equal(db.run(cvarDirectRole).length, 2, "direct cvar keeps entityKeys ['fund'] statically and at runtime");
+    const cvarGlobal = cvar(barsTbl, { returns: "ret", confidence: 0.5, by: [] });
+    // @ts-expect-error explicit by: [] removes entityKeys column 'fund' from output schema (ADR 0233)
+    assert.throws(() => cvarGlobal.sortBy("fund"), /E-NAME/);
     const cvarGlobalRows = db.run(barsTbl.pipe(cvar({ returns: "ret", confidence: 0.5, by: [] })));
     assert.equal(cvarGlobalRows.length, 1, "cvar explicit by: [] aggregates globally");
 

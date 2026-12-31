@@ -5624,6 +5624,8 @@ test("L6/overflow [fixture]: PROBE_SQL reads outer-context max_result_rows and m
         compilerVersion: "0.0.0",
         sql: baseSql,
         wireSql: PROBE_SQL,
+        format: () => baseSql,
+        toString: () => baseSql,
         codec: "row_binary",
         params: [],
         unbound: [],

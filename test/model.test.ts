@@ -4388,17 +4388,9 @@ test("L12 [fixture]: normalizeRelation() rejects unknown keys, createModel()/sem
     },
   );
 
-  // Item 8b: createModel() & semanticOverlay() diagnose bare Frame, flat source map, and flat/table-level/dotted overlays clearly.
-  assert.throws(
-    () => createModel(orders as never),
-    (err) => {
-      assert.ok(err instanceof ChdfError);
-      assert.equal(err.code, "E-TYPE");
-      assert.match(err.message, /not a bare Frame/);
-      assert.match(err.suggestion, /mydb:/);
-      return true;
-    },
-  );
+  // Item 8b: ADR 0233 (#708) accepts bare createModel(orders) as single-table default.table; flat source map and flat/table-level/dotted overlays still diagnose clearly.
+  assert.equal(createModel(orders).db.default.table.table, "table");
+  assert.match(createModel(orders).db.default.table.frame.sql().sql, /`orders`/);
   assert.throws(
     () => createModel({ orders } as never),
     (err) => {
@@ -5646,4 +5638,52 @@ test("L12 [fixture]: (decision 0230, #704) createModel() unannotated sum()/count
   } finally {
     eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
   }
+});
+
+test("L1, L2, L10 [fixture]: (ADR 0233, #708) single-table createModel(frame, tableDef?) and model.withDerivedMeasures(table, fn)", () => {
+  const orders = tableRef("shop", "orders", {
+    region: t.String,
+    amount: t.Float64,
+    cost: t.Float64,
+  });
+
+  // Single-table createModel(frame, tableDef) registers under default.table while keeping SQL scanning shop.orders.
+  const m0 = createModel(orders, {
+    dimensions: { region: "region" },
+    measures: {
+      revenue: (r) => r.amount.sum(),
+      cost: (r) => r.cost.sum(),
+      orders: count(),
+    },
+  });
+  assert.deepEqual([...m0.db.default.table.measures].sort(), ["cost", "orders", "revenue"]);
+  const baseSql = m0.db.default.table.summarize({ by: ["region"], measures: ["revenue"] }).sql().sql;
+  assert.ok(baseSql.includes("`shop`.`orders`"), baseSql);
+
+  // model.withDerivedMeasures() layers derived sibling formulas immutably with zero bracket indexing or casts.
+  const m1 = m0.withDerivedMeasures("table", (m) => ({
+    margin: m.revenue.sub(m.cost),
+    aov: {
+      expr: m.revenue.div(m.orders.cast(t.Float64)),
+      description: "Average order value",
+      unit: "USD",
+    },
+  }));
+  assert.deepEqual([...m0.db.default.table.measures].sort(), ["cost", "orders", "revenue"]);
+  assert.deepEqual([...m1.db.default.table.measures].sort(), ["aov", "cost", "margin", "orders", "revenue"]);
+  const desc = m1.describe();
+  const aovMeta = desc.tables[0]?.measures.find((x) => x.name === "aov");
+  assert.equal(aovMeta?.kind, "derived");
+  assert.equal(aovMeta?.description, "Average order value");
+  assert.equal(aovMeta?.unit, "USD");
+  const derivedSql = m1.db.default.table.summarize({ by: ["region"], measures: ["margin", "aov"] }).sql().sql;
+  assert.ok(derivedSql.includes("`shop`.`orders`"), derivedSql);
+
+  // Invalid tableDef keys or unknown table fail cleanly.
+  assert.equal(codeOf(() => createModel(orders, { default: { table: {} } } as never)), "E-TYPE");
+  assert.equal(codeOf(() => m0.withDerivedMeasures("missing" as never, (m) => m as never)), "E-NAME");
+
+  // Single-table createModel(frame) with omitted tableDef works cleanly.
+  const bare = createModel(orders);
+  assert.deepEqual([...bare.db.default.table.measures], []);
 });

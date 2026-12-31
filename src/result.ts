@@ -29,7 +29,7 @@ import { getArrowCodec, getToLocal } from "./codec.ts";
 import { fail, notYet } from "./errors.ts";
 import { strict } from "./takes.ts";
 import { civilDate, formatDecimal, instantISO, isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
-import { INSPECT, formatColumnPreview, formatTableMarkdown, formatTablePreview, type TableMarkdownOptions, type TablePreviewOptions } from "./format.ts";
+import { DENO_INSPECT, INSPECT, JUPYTER_DISPLAY, formatColumnPreview, formatTableHtml, formatTableMarkdown, formatTablePreview, jupyterBundle, type TableMarkdownOptions, type TablePreviewOptions } from "./format.ts";
 
 const MAX_SAFE = 9_007_199_254_740_991n;
 const MIN_SAFE = -9_007_199_254_740_991n;
@@ -126,6 +126,14 @@ export class DecimalValueImpl implements DecimalValue {
   [INSPECT](): string {
     return `Decimal(${this.toString()})`;
   }
+
+  [DENO_INSPECT](): string {
+    return this[INSPECT]();
+  }
+
+  [JUPYTER_DISPLAY](): { readonly "text/plain": string; readonly "text/html": string } {
+    return jupyterBundle(this[INSPECT]());
+  }
 }
 
 export class InstantValueImpl implements InstantValue {
@@ -167,6 +175,14 @@ export class InstantValueImpl implements InstantValue {
   [INSPECT](): string {
     return `Instant(${this.toISOString()})`;
   }
+
+  [DENO_INSPECT](): string {
+    return this[INSPECT]();
+  }
+
+  [JUPYTER_DISPLAY](): { readonly "text/plain": string; readonly "text/html": string } {
+    return jupyterBundle(this[INSPECT]());
+  }
 }
 
 export class DateValueImpl implements DateValue {
@@ -199,6 +215,14 @@ export class DateValueImpl implements DateValue {
 
   [INSPECT](): string {
     return `Date(${this.toISOString()})`;
+  }
+
+  [DENO_INSPECT](): string {
+    return this[INSPECT]();
+  }
+
+  [JUPYTER_DISPLAY](): { readonly "text/plain": string; readonly "text/html": string } {
+    return jupyterBundle(this[INSPECT]());
   }
 }
 
@@ -451,6 +475,14 @@ export class ColumnImpl<C extends ColType = ColType> implements Column<C> {
   [INSPECT](): string {
     if (this.#state.detached) return `Column<${this.#info.name}: ${this.#info.typeText}> (detached)`;
     return formatColumnPreview(this);
+  }
+
+  [DENO_INSPECT](): string {
+    return this[INSPECT]();
+  }
+
+  [JUPYTER_DISPLAY](): { readonly "text/plain": string; readonly "text/html": string } {
+    return jupyterBundle(this[INSPECT]());
   }
 }
 
@@ -774,6 +806,15 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
     return this.slice(0, n ?? 10);
   }
 
+  tail(n?: number): TableImpl<S> {
+    checkDetached(this.#state);
+    if (n !== undefined && (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0)) {
+      fail("E-TYPE", `tail() count must be a non-negative integer, got ${String(n)}.`);
+    }
+    const count = n ?? 10;
+    return this.slice(Math.max(0, this.#numRows - count), this.#numRows);
+  }
+
   toLocal<R extends Schema = S>(this: TableImpl<R>, options?: LocalFrameOptions): LocalFrame<R> {
     checkDetached(this.#state);
     const factory = getToLocal();
@@ -836,6 +877,39 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
     return formatTableMarkdown(this as never, options);
   }
 
+  toHtml(options?: TablePreviewOptions): string {
+    checkDetached(this.#state);
+    if (options?.maxRows !== undefined && (typeof options.maxRows !== "number" || !Number.isInteger(options.maxRows) || options.maxRows < 0)) {
+      fail("E-TYPE", "toHtml() maxRows must be a non-negative integer.");
+    }
+    if (options?.showTypes !== undefined && typeof options.showTypes !== "boolean") {
+      fail("E-TYPE", "toHtml() showTypes must be a boolean.");
+    }
+    if (options?.maxColWidth !== undefined && (typeof options.maxColWidth !== "number" || !Number.isInteger(options.maxColWidth) || options.maxColWidth < 1)) {
+      fail("E-TYPE", "toHtml() maxColWidth must be a positive integer.");
+    }
+    return formatTableHtml(this as never, options);
+  }
+
+  show(options?: TablePreviewOptions): this {
+    checkDetached(this.#state);
+    if (options?.maxRows !== undefined && (typeof options.maxRows !== "number" || !Number.isInteger(options.maxRows) || options.maxRows < 0)) {
+      fail("E-TYPE", "show() maxRows must be a non-negative integer.");
+    }
+    if (options?.showTypes !== undefined && typeof options.showTypes !== "boolean") {
+      fail("E-TYPE", "show() showTypes must be a boolean.");
+    }
+    if (options?.maxColWidth !== undefined && (typeof options.maxColWidth !== "number" || !Number.isInteger(options.maxColWidth) || options.maxColWidth < 1)) {
+      fail("E-TYPE", "show() maxColWidth must be a positive integer.");
+    }
+    console.log(formatTablePreview(this as never, {
+      maxRows: options?.maxRows ?? 20,
+      ...(options?.showTypes !== undefined ? { showTypes: options.showTypes } : {}),
+      ...(options?.maxColWidth !== undefined ? { maxColWidth: options.maxColWidth } : {}),
+    }));
+    return this;
+  }
+
   toArrow(): Uint8Array {
     checkDetached(this.#state);
     const codec = getArrowCodec();
@@ -882,6 +956,18 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
   [INSPECT](): string {
     return this.#state.detached ? "Table (detached)" : formatTablePreview(this as never, { maxRows: 10 });
   }
+
+  [DENO_INSPECT](): string {
+    return this[INSPECT]();
+  }
+
+  [JUPYTER_DISPLAY](): { readonly "text/plain": string; readonly "text/html": string } {
+    if (this.#state.detached) return jupyterBundle("Table (detached)");
+    return jupyterBundle(
+      formatTablePreview(this as never, { maxRows: 20 }),
+      formatTableHtml(this as never, { maxRows: 20 }),
+    );
+  }
 }
 
 strict(TableImpl.prototype, {
@@ -896,6 +982,8 @@ strict(TableImpl.prototype, {
   filter: 1,
   slice: 2,
   head: 1,
+  tail: 1,
+  show: "1 maxRows showTypes maxColWidth",
   toLocal: "1 now",
   toObjects: 0,
   toArrays: 0,
@@ -904,6 +992,7 @@ strict(TableImpl.prototype, {
   toCsv: "1 delimiter header nullText lineEnding",
   toNdjson: "1 bigintAsString",
   toMarkdown: "1 maxRows",
+  toHtml: "1 maxRows showTypes maxColWidth",
   toArrow: 0,
   detach: 0,
   toString: "1 maxRows maxColWidth",

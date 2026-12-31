@@ -4432,10 +4432,14 @@ function mergeDeclaredRoles(base: Roles | undefined, over: Roles): Roles {
 function buildInternals(source: unknown, overlay?: unknown): ModelInternals {
   const baseInternals = source !== null && typeof source === "object" ? MODELS.get(source) : undefined;
   const isCatalog = !baseInternals && source !== null && typeof source === "object" && "db" in source && "catalogVersion" in source;
+  let effectiveSource = source;
+  let effectiveOverlay = overlay;
   if (!baseInternals && !isCatalog && isFrame(source)) {
-    fail("E-TYPE", "createModel() takes a Catalog, a SemanticModel, or a { database: { table: Frame } } map, not a bare Frame.", {
-      suggestion: "Wrap the Frame by database and table name, e.g. createModel({ mydb: { mytable: frame } }, { mydb: { mytable: { ... } } }).",
-    });
+    effectiveSource = { default: { table: source } };
+    if (overlay !== undefined) {
+      given(overlay, "createModel(frame, tableDef)", "measures", "dimensions", "relations", "unique", "roles");
+      effectiveOverlay = { default: { table: overlay } };
+    }
   }
   const dbMap: Record<string, Record<string, unknown>> = baseInternals
     ? (() => {
@@ -4443,12 +4447,13 @@ function buildInternals(source: unknown, overlay?: unknown): ModelInternals {
         for (const e of baseInternals.ordered) (m[e.database] ??= Object.create(null))[e.table] = e.frame;
         return m;
       })()
-    : ((isCatalog ? (source as { db: Record<string, Record<string, unknown>> }).db : source) as Record<string, Record<string, unknown>>);
+    : ((isCatalog ? (effectiveSource as { db: Record<string, Record<string, unknown>> }).db : effectiveSource) as Record<string, Record<string, unknown>>);
   if (dbMap === null || typeof dbMap !== "object" || Array.isArray(dbMap)) {
-    fail("E-TYPE", "createModel() takes a Catalog, a SemanticModel, or a { database: { table: Frame } } map.", {
-      suggestion: "Pass a catalog from catalog(), a SemanticModel, or { [database]: { [table]: frame } }.",
+    fail("E-TYPE", "createModel() takes a Catalog, a SemanticModel, a single Frame, or a { database: { table: Frame } } map.", {
+      suggestion: "Pass a catalog from catalog(), a SemanticModel, a Frame, or { [database]: { [table]: frame } }.",
     });
   }
+  overlay = effectiveOverlay;
 
   // Index known databases and tables first so flat overlay/source mistakes get exact actionable hints.
   const knownDbs = new Set<string>();
@@ -5216,6 +5221,40 @@ function createModelImpl(source: unknown, overlay?: unknown): SemanticModel<any,
     ),
     describe: takes("SemanticModel.describe", 0, () => describeInternals(internals)),
     toOverlay: takes("SemanticModel.toOverlay", 0, () => serializeInternals(internals)),
+    withDerivedMeasures: takes("SemanticModel.withDerivedMeasures", 2, (table: unknown, build: unknown) => {
+      if (typeof table !== "string") fail("E-TYPE", "SemanticModel.withDerivedMeasures() table must be a string.");
+      if (typeof build !== "function") fail("E-TYPE", "SemanticModel.withDerivedMeasures() expects a callback `(m) => ({ ... })`.");
+      const entry = resolveTable(internals, table as string);
+      const siblingNs: Record<string, Ex> = Object.create(null);
+      for (const [mName, m] of entry.measures) {
+        siblingNs[mName] = new Ex(Object.freeze({ kind: "col", name: mName }), "row", m.rt, false);
+      }
+      const raw = call(build as (m: Record<string, Ex>) => unknown, `withDerivedMeasures(${entry.database}.${entry.table})`, Object.freeze(siblingNs));
+      const derivedMeasures: Record<string, unknown> = Object.create(null);
+      for (const [name, val] of plainEntries(raw, `withDerivedMeasures(${entry.database}.${entry.table})`)) {
+        ident(name);
+        if (isEx(val) || typeof val === "object" && val !== null && !isMeasureDefObj(val)) {
+          derivedMeasures[name] = { kind: "derived", expr: () => val };
+        } else if (isMeasureDefObj(val)) {
+          given(val, `withDerivedMeasures(${entry.database}.${entry.table}).${name}`, "expr", "description", "unit", "role");
+          const exprVal = val["expr"];
+          derivedMeasures[name] = {
+            kind: "derived",
+            expr: () => exprVal,
+            ...(val["description"] !== undefined ? { description: val["description"] } : {}),
+            ...(val["unit"] !== undefined ? { unit: val["unit"] } : {}),
+            ...(val["role"] !== undefined ? { role: val["role"] } : {}),
+          };
+        } else {
+          derivedMeasures[name] = { kind: "derived", expr: () => val };
+        }
+      }
+      return createModelImpl(built, {
+        [entry.database]: {
+          [entry.table]: { measures: derivedMeasures },
+        },
+      });
+    }),
   });
   MODELS.set(built, internals);
   return built;
