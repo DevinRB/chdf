@@ -2700,5 +2700,161 @@ test("L4, L5, L10 [fixture]: (decision 0231, #706) fromRows, fromJson object arr
   );
 });
 
+test("L4, L5, L10 [fixture]: fromRows explicit-schema fast path, ASCII ISO-8601 parsing, batched UTF-8 buildColumn, and zero-ParsedCell CSV/TSV scanner preserve exact parity (#713)", () => {
+  // 1. Explicit-schema fromRows ignores extra keys, validates non-plain rows, and handles missing/__proto__ safely
+  const extraKeyTbl = fromRows(
+    [
+      { id: 1, extra: "drop", ts: "2024-02-29T23:59:59.125Z", d: "2024-02-29", s: "hi" },
+      { id: 2, bonus: 99, ts: "1969-12-31T23:59:59.500Z", d: "2000-02-29", s: "café 🚀" },
+      { id: 3, ts: "2026-06-15 08:30:00.123456789Z", d: "2026-06-15", s: "" },
+      { id: 4, ts: "2026-06-15T10:30:00+02:00", d: "2026-06-15", s: "a".repeat(200) },
+      { id: 5, ts: "2026-06-15T06:00:00-02:30", d: "2026-06-15", s: "ok" },
+    ],
+    {
+      columns: {
+        id: t.Int32,
+        ts: t.DateTime64(9, "UTC"),
+        d: t.Date32,
+        s: t.String,
+        missing: t.Nullable(t.String),
+      },
+    },
+  );
+  assert.equal(extraKeyTbl.numRows, 5);
+  assert.deepEqual(extraKeyTbl.columns.map((c) => c.name), ["id", "ts", "d", "s", "missing"]);
+  assert.equal(String(extraKeyTbl.col("ts").get(0)), "2024-02-29T23:59:59.125000000Z");
+  assert.equal(String(extraKeyTbl.col("ts").get(1)), "1969-12-31T23:59:59.500000000Z");
+  assert.equal(String(extraKeyTbl.col("ts").get(2)), "2026-06-15T08:30:00.123456789Z");
+  assert.equal(String(extraKeyTbl.col("ts").get(3)), "2026-06-15T08:30:00.000000000Z");
+  assert.equal(String(extraKeyTbl.col("ts").get(4)), "2026-06-15T08:30:00.000000000Z");
+  assert.equal(String(extraKeyTbl.col("d").get(0)), "2024-02-29");
+  assert.equal(String(extraKeyTbl.col("d").get(1)), "2000-02-29");
+  assert.equal(extraKeyTbl.col("s").get(1), "café 🚀");
+  assert.equal(extraKeyTbl.col("s").get(2), "");
+  assert.equal(extraKeyTbl.col("s").get(3), "a".repeat(200));
+  assert.equal(extraKeyTbl.col("missing").get(0), null);
+
+  for (const badTs of [
+    "2026-02-29T00:00:00Z",
+    "2026-01-01T24:00:00Z",
+    "2026-01-01T00:60:00Z",
+    "2026-01-01T00:00:00.Z",
+    "2026-01-01T00:00:00.1234567890Z",
+    "2026-01-01X00:00:00Z",
+  ]) {
+    assert.throws(
+      () => fromRows([{ ts: badTs }], { columns: { ts: t.DateTime64(3, "UTC") } }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+    );
+  }
+  assert.throws(
+    () => fromRows([{ d: "2026-02-29" }], { columns: { d: t.Date32 } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  const negYear = fromRows([{ d: "-0001-12-31", ts: "-0001-12-31T00:00:00Z" }], {
+    columns: { d: t.Date32, ts: t.DateTime64(0, "UTC") },
+  });
+  assert.equal(negYear.numRows, 1);
+  assert.ok((negYear.col("d").get(0) as DateValueImpl).days < 0);
+
+  for (const badRow of [null, 42, "str", [1]]) {
+    assert.throws(
+      () => fromRows([badRow as never], { columns: { id: t.Int32 } }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+    );
+  }
+
+  const utf8Rows = Array.from({ length: 160 }, (_, i) => ({
+    s: i % 10 === 0 ? null : i % 3 === 0 ? `row-${i}-é-🚀` : `ascii-${i}-payload`,
+    fs: i % 5 === 0 ? "ab" : "é!",
+  }));
+  const utf8Tbl = fromRows(utf8Rows, {
+    columns: { s: t.Nullable(t.String), fs: t.FixedString(4) },
+  });
+  assert.equal(utf8Tbl.numRows, 160);
+  assert.equal(utf8Tbl.col("s").get(0), null);
+  assert.equal(utf8Tbl.col("s").get(3), "row-3-é-🚀");
+  assert.equal(utf8Tbl.col("s").get(157), "ascii-157-payload");
+  assert.equal(utf8Tbl.col("fs").get(0), "ab\0\0");
+  assert.equal(utf8Tbl.col("fs").get(1), "é!\0");
+
+  // 2. Zero-ParsedCell CSV/TSV scanner + single-pass untyped inference cache
+  const csvAllTypes = [
+    "b,i32,i64,f64,d,dt,s",
+    "true,1,9007199254740993,1.5,2026-01-01,2026-01-01T12:00:00.5Z,\"he\"\"llo\"",
+    "",
+    "false,-42,-9007199254740995,2e3,2026-01-02,2026-01-02T12:00:00.125Z,\"\"",
+    "NULL, ,\\N,3.25,,2026-01-03T00:00:00Z,NULL",
+    "",
+    "",
+  ].join("\n");
+  const inferred = fromCsv(csvAllTypes, { trim: true });
+  assert.equal(inferred.numRows, 4);
+  assert.deepEqual(
+    inferred.columns.map((c) => [c.name, c.typeText]),
+    [
+      ["b", "Nullable(Bool)"],
+      ["i32", "Nullable(Int32)"],
+      ["i64", "Nullable(Int64)"],
+      ["f64", "Nullable(Float64)"],
+      ["d", "Nullable(Date32)"],
+      ["dt", "Nullable(DateTime64(3, 'UTC'))"],
+      ["s", "Nullable(String)"],
+    ],
+  );
+  assert.equal(inferred.col("b").get(0), true);
+  assert.equal(inferred.col("b").get(1), null);
+  assert.equal(inferred.col("b").get(2), false);
+  assert.equal(inferred.col("i32").get(3), null);
+  assert.equal(inferred.col("i64").get(0), 9_007_199_254_740_993n);
+  assert.equal(inferred.col("i64").get(2), -9_007_199_254_740_995n);
+  assert.equal(inferred.col("f64").get(2), 2000);
+  assert.equal(String(inferred.col("dt").get(0)), "2026-01-01T12:00:00.500Z");
+  assert.equal(String(inferred.col("dt").get(2)), "2026-01-02T12:00:00.125Z");
+  assert.equal(inferred.col("s").get(0), 'he"llo');
+  assert.equal(inferred.col("s").get(2), "");
+  assert.equal(inferred.col("s").get(3), null);
+
+  const explicitCsv = fromCsv("id,extra,val\n1,ignored,10.5\n2,ignored,20.5\n\n\n", {
+    columns: { id: t.Int32, val: t.Float64, absent: t.Nullable(t.String) },
+  });
+  assert.equal(explicitCsv.numRows, 2);
+  assert.deepEqual(explicitCsv.columns.map((c) => c.name), ["id", "val", "absent"]);
+  assert.equal(explicitCsv.col("val").get(1), 20.5);
+  assert.equal(explicitCsv.col("absent").get(0), null);
+
+  assert.throws(
+    () => fromCsv("id\n1\n", { columns: { id: t.Int32, req: t.String } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+
+  const noNulls = fromCsv("a,b\n1,\n2,NA\n", { nullValues: ["NA"] });
+  assert.equal(noNulls.col("b").get(0), "");
+  assert.equal(noNulls.col("b").get(1), null);
+  const keepEmpty = fromCsv("a\n\nfoo\n", { nullValues: [] });
+  assert.equal(keepEmpty.numRows, 2);
+  assert.equal(keepEmpty.col("a").get(0), "");
+
+  const dup = fromCsv("x,x,x\n1,2,3");
+  assert.deepEqual(dup.columns.map((c) => c.name), ["x", "x_2", "x_3"]);
+  const trailingDelim = fromCsv("a,b\n1,");
+  assert.equal(trailingDelim.numRows, 1);
+  assert.equal(trailingDelim.col("b").get(0), null);
+  const jagged = fromCsv("1,2\n3,4,5\n6", { header: false });
+  assert.equal(jagged.numRows, 3);
+  assert.deepEqual(jagged.columns.map((c) => c.name), ["c1", "c2", "c3"]);
+  assert.equal(jagged.col("c3").get(0), null);
+  assert.equal(jagged.col("c3").get(1), 5);
+  assert.equal(jagged.col("c2").get(2), null);
+  assert.throws(
+    () => fromCsv('a,b\n"ok"bad,2'),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && /unexpected character/.test(e.message),
+  );
+  assert.equal(fromCsv("\n\n\n", { columns: { id: t.Int32 } }).numRows, 0);
+  const oneColTrailing = fromCsv("k\nv1\n\n");
+  assert.equal(oneColTrailing.numRows, 2);
+  assert.equal(oneColTrailing.col("k").get(1), null);
+});
+
 
 

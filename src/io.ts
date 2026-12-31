@@ -12,6 +12,7 @@
 
 import type {
   AnyTable,
+  ChDtype,
   DelimitedHeaderSchema,
   DelimitedWriteOptions,
   DynamicSchema,
@@ -41,8 +42,9 @@ import {
   formatTableJson,
   formatTableNdjson,
   serializeTableRows,
+  type ColumnInit,
 } from "./result.ts";
-import { LOCAL_IO_META, buildTableFromRawColumns, isTypeSpec, resolveSchemaSpec, rowsToTable } from "./rows.ts";
+import { LOCAL_IO_META, buildTableFromRawColumns, coerceValue, isTypeSpec, resolveSchemaSpec, rowsToTable } from "./rows.ts";
 import { atMost, given, isPlainObject } from "./takes.ts";
 
 export { toJsonSchema };
@@ -93,114 +95,155 @@ export interface FromArrowOptions<Spec extends SchemaSpec | undefined = undefine
   readonly columns?: Spec;
 }
 
-const DEFAULT_NULL_TOKENS: readonly string[] = Object.freeze(["", "NULL", "null", "\\N"]);
-
 // ---- RFC-4180 CSV / TSV parser ----------------------------------------------
 
-interface ParsedCell {
-  readonly value: string;
-  readonly quoted: boolean;
+function isDefaultNullToken(raw: string): boolean {
+  const len = raw.length;
+  if (len === 0) return true;
+  if (len === 2) return raw.charCodeAt(0) === 92 && raw.charCodeAt(1) === 78; // "\\N"
+  if (len === 4) return raw === "NULL" || raw === "null";
+  return false;
 }
 
-function parseDelimitedRecords(input: string, delimiter: string, trim = false): ParsedCell[][] {
+/**
+ * Zero-`ParsedCell` RFC-4180 CSV/TSV scanner using `charCodeAt`.
+ * Invokes `onField(colIdx, value, quoted)` for each field and `onRowEnd(fieldCount, wasBlank)` after each record.
+ */
+function scanDelimited(
+  input: string,
+  delimiter: string,
+  trim: boolean,
+  onField: (colIdx: number, value: string, quoted: boolean) => void,
+  onRowEnd: (fieldCount: number, wasBlank: boolean) => void,
+): void {
   if (delimiter.length !== 1 || delimiter === '"' || delimiter === "\r" || delimiter === "\n") {
     fail("E-TYPE", `Delimiter must be a single character other than quote or newline, got ${JSON.stringify(delimiter)}.`);
   }
-  const text = input.startsWith("\uFEFF") ? input.slice(1) : input;
-  if (text.length === 0) return [];
+  const delimCode = delimiter.charCodeAt(0);
+  const startOffset = input.length > 0 && input.charCodeAt(0) === 0xfeff ? 1 : 0;
+  const len = input.length;
+  if (startOffset === len) return;
 
-  const isTrimSpace = (ch: string): boolean => ch !== delimiter && (ch === " " || ch === "\t");
-  const records: ParsedCell[][] = [];
-  let row: ParsedCell[] = [];
-  let i = 0;
-  const len = text.length;
+  let i = startOffset;
+  let recordNum = 1;
+  let colIdx = 0;
+  let rowSingleUnquotedEmpty = true;
 
   while (i < len) {
     let fieldStart = i;
     if (trim) {
-      while (fieldStart < len && isTrimSpace(text[fieldStart]!)) fieldStart++;
+      while (fieldStart < len) {
+        const c = input.charCodeAt(fieldStart);
+        if ((c === 32 || c === 9) && c !== delimCode) fieldStart++;
+        else break;
+      }
     }
-    if (fieldStart < len && text[fieldStart] === '"') {
-      // Quoted field (allowing leading/trailing ASCII spaces/tabs outside quotes when trim is enabled)
+
+    if (fieldStart < len && input.charCodeAt(fieldStart) === 34) {
+      // Quoted field: slice contiguous runs between quotes instead of char-by-char concatenation.
       i = fieldStart + 1;
-      let field = "";
+      let segStart = i;
+      let parts: string[] | undefined;
       let closed = false;
       while (i < len) {
-        const ch = text[i]!;
-        if (ch === '"') {
-          if (i + 1 < len && text[i + 1] === '"') {
-            field += '"';
+        if (input.charCodeAt(i) === 34) {
+          if (i + 1 < len && input.charCodeAt(i + 1) === 34) {
+            if (!parts) parts = [input.slice(segStart, i)];
+            else parts.push(input.slice(segStart, i));
             i += 2;
+            segStart = i;
           } else {
+            const endSeg = input.slice(segStart, i);
+            const value = parts ? (parts.push(endSeg), parts.join('"')) : endSeg;
             i++;
             closed = true;
+            if (trim) {
+              while (i < len) {
+                const c = input.charCodeAt(i);
+                if ((c === 32 || c === 9) && c !== delimCode) i++;
+                else break;
+              }
+            }
+            onField(colIdx++, value, true);
+            rowSingleUnquotedEmpty = false;
+            if (i < len) {
+              const next = input.charCodeAt(i);
+              if (next === delimCode) {
+                i++;
+                if (i === len) {
+                  onField(colIdx++, "", false);
+                  onRowEnd(colIdx, false);
+                }
+              } else if (next === 13 || next === 10) {
+                if (next === 13 && i + 1 < len && input.charCodeAt(i + 1) === 10) i += 2;
+                else i++;
+                onRowEnd(colIdx, false);
+                recordNum++;
+                colIdx = 0;
+                rowSingleUnquotedEmpty = true;
+              } else {
+                fail("E-TYPE", `Malformed delimited input: unexpected character ${JSON.stringify(input[i]!)} after closing quote on record ${recordNum}.`);
+              }
+            } else {
+              onRowEnd(colIdx, false);
+            }
             break;
           }
         } else {
-          field += ch;
           i++;
         }
       }
       if (!closed) {
-        fail("E-TYPE", `Malformed delimited input: unclosed quoted field on record ${records.length + 1}.`);
-      }
-      if (trim) {
-        while (i < len && isTrimSpace(text[i]!)) i++;
-      }
-      row.push({ value: field, quoted: true });
-      if (i < len) {
-        const next = text[i]!;
-        if (next === delimiter) {
-          i++;
-          if (i === len) {
-            row.push({ value: "", quoted: false });
-            records.push(row);
-            row = [];
-          }
-        } else if (next === "\r" || next === "\n") {
-          if (next === "\r" && i + 1 < len && text[i + 1] === "\n") i += 2;
-          else i++;
-          records.push(row);
-          row = [];
-        } else {
-          fail("E-TYPE", `Malformed delimited input: unexpected character ${JSON.stringify(next)} after closing quote on record ${records.length + 1}.`);
-        }
-      } else {
-        records.push(row);
-        row = [];
+        fail("E-TYPE", `Malformed delimited input: unclosed quoted field on record ${recordNum}.`);
       }
     } else {
       // Unquoted field
       const start = i;
       while (i < len) {
-        const ch = text[i]!;
-        if (ch === delimiter || ch === "\r" || ch === "\n") break;
+        const c = input.charCodeAt(i);
+        if (c === delimCode || c === 13 || c === 10) break;
         i++;
       }
-      row.push({ value: text.slice(start, i), quoted: false });
+      let fs = start;
+      let fe = i;
+      if (trim) {
+        while (fs < fe) {
+          const c = input.charCodeAt(fs);
+          if ((c === 32 || c === 9) && c !== delimCode) fs++;
+          else break;
+        }
+        while (fe > fs) {
+          const c = input.charCodeAt(fe - 1);
+          if ((c === 32 || c === 9) && c !== delimCode) fe--;
+          else break;
+        }
+      }
+      const value = fs === fe ? "" : input.slice(fs, fe);
+      if (colIdx === 0) rowSingleUnquotedEmpty = value.length === 0;
+      else rowSingleUnquotedEmpty = false;
+      onField(colIdx++, value, false);
+
       if (i < len) {
-        const next = text[i]!;
-        if (next === delimiter) {
+        const next = input.charCodeAt(i);
+        if (next === delimCode) {
           i++;
           if (i === len) {
-            row.push({ value: "", quoted: false });
-            records.push(row);
-            row = [];
+            onField(colIdx++, "", false);
+            onRowEnd(colIdx, false);
           }
         } else {
-          if (next === "\r" && i + 1 < len && text[i + 1] === "\n") i += 2;
+          if (next === 13 && i + 1 < len && input.charCodeAt(i + 1) === 10) i += 2;
           else i++;
-          records.push(row);
-          row = [];
+          onRowEnd(colIdx, colIdx === 1 && rowSingleUnquotedEmpty);
+          recordNum++;
+          colIdx = 0;
+          rowSingleUnquotedEmpty = true;
         }
       } else {
-        records.push(row);
-        row = [];
+        onRowEnd(colIdx, colIdx === 1 && rowSingleUnquotedEmpty);
       }
     }
   }
-
-  return records;
 }
 
 // ---- Readers -> Table -------------------------------------------------------
@@ -335,16 +378,14 @@ function readDelimited(
   if (typeof text !== "string") fail("E-TYPE", "Expected a string input.");
   const delimiter = options.delimiter ?? defaultDelimiter;
   const headerOpt = options.header ?? true;
-  const nullSet = new Set(options.nullValues ?? DEFAULT_NULL_TOKENS);
+  const hasCustomNulls = options.nullValues !== undefined;
+  const nullSet = hasCustomNulls ? new Set(options.nullValues!) : undefined;
+  const isNullToken = hasCustomNulls ? (raw: string): boolean => nullSet!.has(raw) : isDefaultNullToken;
+  const emptyIsNull = isNullToken("");
   const infer = options.infer ?? true;
   const trim = options.trim ?? false;
 
-  const isBlankRecord = (rec: readonly ParsedCell[]): boolean =>
-    rec.length === 1 && !rec[0]!.quoted && (trim ? rec[0]!.value.trim() : rec[0]!.value) === "";
-
-  const records = parseDelimitedRecords(text, delimiter, trim);
-  const allBlank = records.length > 0 && records.every(isBlankRecord) && (!Array.isArray(headerOpt) || headerOpt.length > 1);
-  if (records.length === 0 || allBlank) {
+  const emptyResult = (): Table<DynamicSchema> => {
     if (options.columns) {
       return buildTableFromRawColumns([], [], 0, buildColumn, { columns: options.columns, parseStrings: true, infer });
     }
@@ -352,66 +393,267 @@ function readDelimited(
       return buildTableFromRawColumns(headerOpt, headerOpt.map(() => []), 0, buildColumn, { parseStrings: true, infer: false });
     }
     return new TableImpl(0, [], LOCAL_IO_META) as unknown as Table<DynamicSchema>;
-  }
+  };
 
-  let names: string[];
-  let dataStart: number;
-  if (headerOpt === true) {
-    names = records[0]!.map((cell, idx) => {
-      const n = !cell.quoted && trim ? cell.value.trim() : cell.value;
-      return n.length > 0 ? n : `c${idx + 1}`;
-    });
-    dataStart = 1;
-  } else if (headerOpt === false) {
-    const width = records.reduce((max, r) => Math.max(max, r.length), 0);
-    names = Array.from({ length: width }, (_, idx) => `c${idx + 1}`);
-    dataStart = 0;
-  } else {
-    names = [...headerOpt];
-    dataStart = 0;
-  }
-
-  // Ensure unique column names
-  const usedNames = new Set<string>();
-  for (let i = 0; i < names.length; i++) {
-    let candidate = names[i]!;
-    if (usedNames.has(candidate)) {
-      let suffix = 2;
-      while (usedNames.has(`${candidate}_${suffix}`)) suffix++;
-      candidate = `${candidate}_${suffix}`;
-      names[i] = candidate;
-    }
-    usedNames.add(candidate);
-  }
-
-  // Strip trailing blank lines on multi-column inputs so extra EOF newlines do not emit phantom null rows
-  // (1-column CSVs preserve trailing empty lines as RFC-4180 trailing null records, matching toCsv()).
-  let recordEnd = records.length;
-  if (names.length > 1) {
-    while (recordEnd > dataStart && isBlankRecord(records[recordEnd - 1]!)) recordEnd--;
-  }
-
-  const numRows = recordEnd - dataStart;
-  const rawCols: unknown[][] = names.map(() => new Array<unknown>(numRows));
-
-  for (let r = 0; r < numRows; r++) {
-    const rec = records[dataStart + r]!;
-    for (let c = 0; c < names.length; c++) {
-      const cell = rec[c];
-      if (!cell) {
-        rawCols[c]![r] = null;
-        continue;
+  const dedupeNames = (rawNames: string[]): string[] => {
+    const usedNames = new Set<string>();
+    for (let i = 0; i < rawNames.length; i++) {
+      let candidate = rawNames[i]!;
+      if (usedNames.has(candidate)) {
+        let suffix = 2;
+        while (usedNames.has(`${candidate}_${suffix}`)) suffix++;
+        candidate = `${candidate}_${suffix}`;
+        rawNames[i] = candidate;
       }
-      const rawText = !cell.quoted && trim ? cell.value.trim() : cell.value;
-      if (!cell.quoted && nullSet.has(rawText)) {
-        rawCols[c]![r] = null;
+      usedNames.add(candidate);
+    }
+    return rawNames;
+  };
+
+  // Fast path: header row (`true`) or explicit header names (`string[]`) stream straight into columns.
+  if (headerOpt === true || Array.isArray(headerOpt)) {
+    let names: string[] | undefined = Array.isArray(headerOpt) ? dedupeNames([...headerOpt]) : undefined;
+    let numCols = names ? names.length : 0;
+    let seenAnyNonBlank = false;
+    let seenAnyRecord = false;
+    let headerCaptured = Array.isArray(headerOpt);
+    let headerDraft: string[] | undefined = headerOpt === true ? [] : undefined;
+    let rawCols: (string | null)[][] | undefined;
+
+    // Explicit schema fast path: coerce mapped columns directly and drop unmapped CSV columns.
+    const infos = options.columns ? resolveSchemaSpec(options.columns) : undefined;
+    let targetOfCol: Int32Array | undefined;
+    let missingTargets: number[] | undefined;
+    let schemaNames: string[] | undefined;
+    let schemaDtypes: ChDtype[] | undefined;
+    let coercedCols: unknown[][] | undefined;
+
+    const initColumnBuffers = (resolvedNames: string[]): void => {
+      numCols = resolvedNames.length;
+      if (infos) {
+        const sLen = infos.length;
+        schemaNames = new Array<string>(sLen);
+        schemaDtypes = new Array<ChDtype>(sLen);
+        coercedCols = new Array(sLen);
+        const mapped = new Uint8Array(sLen);
+        const nameToTarget = new Map<string, number>();
+        for (let i = 0; i < sLen; i++) {
+          const info = infos[i]!;
+          schemaNames[i] = info.name;
+          schemaDtypes[i] = info.dtype;
+          coercedCols[i] = [];
+          nameToTarget.set(info.name, i);
+        }
+        targetOfCol = new Int32Array(numCols);
+        for (let c = 0; c < numCols; c++) {
+          const t = nameToTarget.get(resolvedNames[c]!) ?? -1;
+          targetOfCol[c] = t;
+          if (t >= 0) mapped[t] = 1;
+        }
+        const missing: number[] = [];
+        for (let t = 0; t < sLen; t++) if (mapped[t] === 0) missing.push(t);
+        missingTargets = missing;
       } else {
-        rawCols[c]![r] = rawText;
+        rawCols = new Array(numCols);
+        for (let c = 0; c < numCols; c++) rawCols[c] = [];
       }
+    };
+
+    if (names) initColumnBuffers(names);
+
+    let pendingBlanks = 0;
+    let rowIdx = 0;
+    let writtenCols = 0;
+
+    const flushPendingBlanks = (): void => {
+      if (pendingBlanks === 0) return;
+      const blankFirst = emptyIsNull ? null : "";
+      if (infos && coercedCols && targetOfCol) {
+        const sLen = infos.length;
+        const firstTarget = numCols > 0 ? targetOfCol[0]! : -1;
+        while (pendingBlanks > 0) {
+          pendingBlanks--;
+          const r = rowIdx++;
+          for (let t = 0; t < sLen; t++) {
+            coercedCols[t]![r] = t === firstTarget ? blankFirst : null;
+          }
+        }
+      } else if (rawCols) {
+        while (pendingBlanks > 0) {
+          pendingBlanks--;
+          const r = rowIdx++;
+          if (numCols > 0) rawCols[0]![r] = blankFirst;
+          for (let c = 1; c < numCols; c++) rawCols[c]![r] = null;
+        }
+      }
+    };
+
+    const fillMissingInRow = (r: number, count: number): void => {
+      if (infos && targetOfCol && coercedCols && missingTargets) {
+        for (let c = count; c < numCols; c++) {
+          const t = targetOfCol[c]!;
+          if (t >= 0) coercedCols[t]![r] = null;
+        }
+        for (let i = 0; i < missingTargets.length; i++) {
+          coercedCols[missingTargets[i]!]![r] = null;
+        }
+      } else if (rawCols) {
+        for (let c = count; c < numCols; c++) {
+          rawCols[c]![r] = null;
+        }
+      }
+    };
+
+    let deferredFirstField: string | null = null;
+    let hasDeferredFirst = false;
+
+    scanDelimited(
+      text,
+      delimiter,
+      trim,
+      (colIdx, value, quoted) => {
+        if (!headerCaptured) {
+          headerDraft!.push(value.length > 0 ? value : `c${colIdx + 1}`);
+          return;
+        }
+        if (colIdx >= numCols) return;
+        const val = !quoted && isNullToken(value) ? null : value;
+        if (colIdx === 0 && numCols > 1 && !quoted && value.length === 0) {
+          // Defer writing until we know whether this is a blank multi-column line (possibly trailing EOF blank).
+          deferredFirstField = val;
+          hasDeferredFirst = true;
+          writtenCols = 1;
+          return;
+        }
+        if (pendingBlanks > 0) flushPendingBlanks();
+        if (hasDeferredFirst) {
+          hasDeferredFirst = false;
+          if (infos && targetOfCol && coercedCols) {
+            const t0 = targetOfCol[0]!;
+            if (t0 >= 0) coercedCols[t0]![rowIdx] = deferredFirstField;
+          } else if (rawCols) {
+            rawCols[0]![rowIdx] = deferredFirstField;
+          }
+          deferredFirstField = null;
+        }
+        if (infos && targetOfCol && coercedCols) {
+          const t = targetOfCol[colIdx]!;
+          if (t >= 0) coercedCols[t]![rowIdx] = val;
+        } else if (rawCols) {
+          rawCols[colIdx]![rowIdx] = val;
+        }
+        writtenCols = colIdx + 1;
+      },
+      (fieldCount, wasBlank) => {
+        seenAnyRecord = true;
+        if (!wasBlank) seenAnyNonBlank = true;
+        if (!headerCaptured) {
+          headerCaptured = true;
+          names = dedupeNames(headerDraft!);
+          headerDraft = undefined;
+          initColumnBuffers(names);
+          writtenCols = 0;
+          return;
+        }
+        // Buffer blank lines on multi-column inputs so trailing EOF blanks are discarded without coercing.
+        if (wasBlank && numCols > 1) {
+          hasDeferredFirst = false;
+          deferredFirstField = null;
+          pendingBlanks++;
+          writtenCols = 0;
+          return;
+        }
+        if (pendingBlanks > 0) flushPendingBlanks();
+        const r = rowIdx++;
+        if (hasDeferredFirst) {
+          hasDeferredFirst = false;
+          if (infos && targetOfCol && coercedCols) {
+            const t0 = targetOfCol[0]!;
+            if (t0 >= 0) coercedCols[t0]![r] = deferredFirstField;
+          } else if (rawCols) {
+            rawCols[0]![r] = deferredFirstField;
+          }
+          deferredFirstField = null;
+        } else if (wasBlank && numCols === 1) {
+          if (infos && targetOfCol && coercedCols) {
+            const t0 = targetOfCol[0]!;
+            if (t0 >= 0) coercedCols[t0]![r] = emptyIsNull ? null : "";
+          } else if (rawCols) {
+            rawCols[0]![r] = emptyIsNull ? null : "";
+          }
+        }
+        const count = wasBlank && numCols === 1 ? 1 : Math.min(writtenCols, fieldCount);
+        if (count < numCols || (missingTargets && missingTargets.length > 0)) {
+          fillMissingInRow(r, count);
+        }
+        writtenCols = 0;
+      },
+    );
+
+    if (!seenAnyRecord || (!seenAnyNonBlank && (!Array.isArray(headerOpt) || headerOpt.length > 1))) {
+      return emptyResult();
     }
+
+    if (infos && coercedCols && schemaDtypes && schemaNames) {
+      // Coerce homogeneously column-by-column so V8 keeps each loop monomorphic.
+      const sLen = infos.length;
+      const inits = new Array<ColumnInit>(sLen);
+      for (let i = 0; i < sLen; i++) {
+        const col = coercedCols[i]!;
+        const dt = schemaDtypes[i]!;
+        const name = schemaNames[i]!;
+        for (let r = 0; r < rowIdx; r++) {
+          col[r] = coerceValue(col[r], dt, name);
+        }
+        inits[i] = buildColumn(infos[i]!, col);
+      }
+      return new TableImpl(rowIdx, inits, LOCAL_IO_META) as unknown as Table<DynamicSchema>;
+    }
+
+    return buildTableFromRawColumns(names!, rawCols!, rowIdx, buildColumn, {
+      parseStrings: true,
+      infer,
+    });
   }
 
-  return buildTableFromRawColumns(names, rawCols, numRows, buildColumn, {
+  // `header: false`: collect zero-ParsedCell row arrays so width = max(row.length).
+  const rows: (string | null)[][] = [];
+  const blanks: boolean[] = [];
+  let curRow: (string | null)[] = [];
+  let width = 0;
+  let allBlank = true;
+
+  scanDelimited(
+    text,
+    delimiter,
+    trim,
+    (_colIdx, value, quoted) => {
+      curRow.push(!quoted && isNullToken(value) ? null : value);
+    },
+    (fieldCount, wasBlank) => {
+      if (!wasBlank) allBlank = false;
+      if (fieldCount > width) width = fieldCount;
+      rows.push(curRow);
+      blanks.push(wasBlank);
+      curRow = [];
+    },
+  );
+
+  if (rows.length === 0 || allBlank) return emptyResult();
+
+  const names = Array.from({ length: width }, (_, idx) => `c${idx + 1}`);
+  let recordEnd = rows.length;
+  if (width > 1) {
+    while (recordEnd > 0 && blanks[recordEnd - 1]) recordEnd--;
+  }
+  const rawCols: (string | null)[][] = names.map(() => new Array<string | null>(recordEnd));
+  for (let r = 0; r < recordEnd; r++) {
+    const rec = rows[r]!;
+    for (let c = 0; c < width; c++) {
+      rawCols[c]![r] = c < rec.length ? rec[c]! : null;
+    }
+  }
+  return buildTableFromRawColumns(names, rawCols, recordEnd, buildColumn, {
     ...(options.columns ? { columns: options.columns } : {}),
     parseStrings: true,
     infer,

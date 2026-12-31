@@ -150,6 +150,7 @@ import {
   InstantValueImpl,
   TableImpl,
   decodeUtf8Slice,
+  isValidBit,
   readWide,
   unwrapDtype,
   type ColumnInit,
@@ -1230,17 +1231,82 @@ function groupKeyIdentity(v: unknown, base?: ChDtype): string {
 
 // ---- Materialized local dataset & columnar TableImpl reconstruction --------
 
+interface RawColRef {
+  readonly storage: ColumnStorage;
+  readonly validity?: Uint8Array;
+  readonly base: ChDtype;
+  readonly getAt: (row: number) => unknown;
+}
+
 interface LocalData {
   readonly cols: readonly LocalCol[];
   readonly colData: readonly (readonly unknown[])[];
   readonly numRows: number;
   readonly order: "total" | "arbitrary";
+  readonly rawCols?: readonly RawColRef[];
+  readonly selection?: Int32Array;
+}
+
+function makeLazyLocalData(
+  cols: readonly LocalCol[],
+  rawCols: readonly RawColRef[],
+  numRows: number,
+  order: "total" | "arbitrary",
+  selection?: Int32Array,
+): LocalData {
+  let materialized: (readonly unknown[])[] | undefined;
+  const materialize = (): readonly (readonly unknown[])[] => {
+    if (materialized) return materialized;
+    materialized = new Array(cols.length);
+    for (let c = 0; c < cols.length; c++) {
+      const raw = rawCols[c]!;
+      const out = new Array<unknown>(numRows);
+      if (selection) {
+        for (let i = 0; i < numRows; i++) out[i] = toInternal(raw.getAt(selection[i]!), raw.base);
+      } else {
+        for (let i = 0; i < numRows; i++) out[i] = toInternal(raw.getAt(i), raw.base);
+      }
+      materialized[c] = out;
+    }
+    return materialized;
+  };
+  return {
+    cols,
+    get colData(): readonly (readonly unknown[])[] {
+      return materialize();
+    },
+    numRows,
+    order,
+    rawCols,
+    ...(selection ? { selection } : {}),
+  };
 }
 
 function readTableData(table: Table): LocalData {
   // Touching numRows / columns / col() immediately enforces E-DETACHED.
   const n = table.numRows;
   const cols = table.columns.map(toLocalCol);
+  const rawCols: RawColRef[] = new Array(cols.length);
+  let allHaveStorage = true;
+  for (let c = 0; c < cols.length; c++) {
+    const lc = cols[c]!;
+    const col = table.col(lc.info.name);
+    const storage = (col as { readonly storage?: ColumnStorage }).storage;
+    if (!storage) {
+      allHaveStorage = false;
+      break;
+    }
+    const validity = (col as { readonly validity?: Uint8Array }).validity;
+    rawCols[c] = {
+      storage,
+      ...(validity ? { validity } : {}),
+      base: lc.base,
+      getAt: (row: number) => col.get(row),
+    };
+  }
+  if (allHaveStorage) {
+    return makeLazyLocalData(cols, rawCols, n, table.meta.order);
+  }
   const colData: unknown[][] = cols.map((c) => {
     const col = table.col(c.info.name);
     const out = new Array<unknown>(n);
@@ -1248,6 +1314,447 @@ function readTableData(table: Table): LocalData {
     return out;
   });
   return { cols, colData, numRows: n, order: table.meta.order };
+}
+
+type NumericStorage =
+  | Extract<ColumnStorage, { kind: "int8" | "int16" | "int32" | "uint8" | "uint16" | "uint32" | "int64" | "uint64" | "float32" | "float64" }>;
+
+function isNumericTypedStorage(st: ColumnStorage, base: ChDtype): st is NumericStorage {
+  if (base.kind !== "int" && base.kind !== "float") return false;
+  switch (st.kind) {
+    case "int8":
+    case "int16":
+    case "int32":
+    case "uint8":
+    case "uint16":
+    case "uint32":
+    case "int64":
+    case "uint64":
+    case "float32":
+    case "float64":
+      return true;
+    default:
+      return false;
+  }
+}
+
+type VecCmpOp = "LT" | "LTE" | "GT" | "GTE" | "EQ" | "NEQ";
+
+interface VecFilterSpec {
+  readonly colIdx: number;
+  readonly op: VecCmpOp;
+  readonly isBigInt: boolean;
+  readonly numVal: number;
+  readonly bigVal: bigint;
+}
+
+const FLIP_CMP: Record<VecCmpOp, VecCmpOp> = {
+  LT: "GT",
+  LTE: "GTE",
+  GT: "LT",
+  GTE: "LTE",
+  EQ: "EQ",
+  NEQ: "NEQ",
+};
+
+function resolveConstScalar(node: Node): TypedVal | undefined {
+  if (node.kind === "lit") return fromLiteral(node.type, node.value);
+  if (node.kind === "param") return activeParams?.get(node.name);
+  return undefined;
+}
+
+function compileVecFilterSpec(
+  pred: Node,
+  data: LocalData,
+  colIndex: ReadonlyMap<string, number>,
+): VecFilterSpec | undefined {
+  if (!data.rawCols || pred.kind !== "bin") return undefined;
+  const op = pred.op;
+  if (op !== "LT" && op !== "LTE" && op !== "GT" && op !== "GTE" && op !== "EQ" && op !== "NEQ") return undefined;
+  let colNode: Extract<Node, { kind: "col" }>;
+  let constNode: Node;
+  let effOp: VecCmpOp;
+  if (pred.lhs.kind === "col" && (pred.rhs.kind === "lit" || pred.rhs.kind === "param")) {
+    colNode = pred.lhs;
+    constNode = pred.rhs;
+    effOp = op;
+  } else if (pred.rhs.kind === "col" && (pred.lhs.kind === "lit" || pred.lhs.kind === "param")) {
+    colNode = pred.rhs;
+    constNode = pred.lhs;
+    effOp = FLIP_CMP[op];
+  } else {
+    return undefined;
+  }
+  const idx = colIndex.get(colNode.name);
+  if (idx === undefined) return undefined;
+  const raw = data.rawCols[idx]!;
+  if (!isNumericTypedStorage(raw.storage, raw.base)) return undefined;
+  const rhs = resolveConstScalar(constNode);
+  if (!rhs || rhs.v === null) return undefined;
+  if (rhs.base.kind !== "int" && rhs.base.kind !== "float") return undefined;
+
+  const isColBig = raw.storage.kind === "int64" || raw.storage.kind === "uint64";
+  if (isColBig) {
+    if (rhs.base.kind !== "int") return undefined;
+    return { colIdx: idx, op: effOp, isBigInt: true, numVal: 0, bigVal: rhs.v as bigint };
+  }
+  // For int8/16/32, uint8/16/32, float32, float64:
+  if (rhs.base.kind === "float") {
+    return { colIdx: idx, op: effOp, isBigInt: false, numVal: rhs.v as number, bigVal: 0n };
+  }
+  // Column is float or 32-bit-or-less int, RHS is bigint: exact whenever RHS fits in safe integer
+  // (or for 32-bit-or-less int, any bigint outside safe range compares cleanly via Number).
+  if (raw.base.kind === "float") {
+    const bi = rhs.v as bigint;
+    if (bi < -9_007_199_254_740_991n || bi > 9_007_199_254_740_991n) return undefined;
+    return { colIdx: idx, op: effOp, isBigInt: false, numVal: Number(bi), bigVal: 0n };
+  }
+  return { colIdx: idx, op: effOp, isBigInt: false, numVal: Number(rhs.v as bigint), bigVal: 0n };
+}
+
+function testVecCmp(v: number, rhs: number, op: VecCmpOp): boolean {
+  switch (op) {
+    case "GT": return v > rhs;
+    case "GTE": return v >= rhs;
+    case "LT": return v < rhs;
+    case "LTE": return v <= rhs;
+    case "EQ": return v === rhs;
+    case "NEQ": return v !== rhs;
+  }
+}
+
+function testVecCmpBig(v: bigint, rhs: bigint, op: VecCmpOp): boolean {
+  switch (op) {
+    case "GT": return v > rhs;
+    case "GTE": return v >= rhs;
+    case "LT": return v < rhs;
+    case "LTE": return v <= rhs;
+    case "EQ": return v === rhs;
+    case "NEQ": return v !== rhs;
+  }
+}
+
+function tryVectorFilter(
+  preds: readonly Node[],
+  data: LocalData,
+  colIndex: ReadonlyMap<string, number>,
+): LocalData | undefined {
+  if (!data.rawCols) return undefined;
+  const specs: VecFilterSpec[] = new Array(preds.length);
+  for (let i = 0; i < preds.length; i++) {
+    const spec = compileVecFilterSpec(preds[i]!, data, colIndex);
+    if (!spec) return undefined;
+    specs[i] = spec;
+  }
+  const n = data.numRows;
+  const sel = data.selection;
+  const rawCols = data.rawCols;
+  const kept = new Int32Array(n);
+  let outLen = 0;
+
+  if (specs.length === 1) {
+    const sp = specs[0]!;
+    const raw = rawCols[sp.colIdx]!;
+    const valid = raw.validity;
+    const op = sp.op;
+    if (sp.isBigInt) {
+      const vals = (raw.storage as Extract<ColumnStorage, { kind: "int64" | "uint64" }>).values;
+      const rhs = sp.bigVal;
+      if (!sel && !valid) {
+        for (let r = 0; r < n; r++) if (testVecCmpBig(vals[r]!, rhs, op)) kept[outLen++] = r;
+      } else {
+        for (let i = 0; i < n; i++) {
+          const r = sel ? sel[i]! : i;
+          if (isValidBit(valid, r) && testVecCmpBig(vals[r]!, rhs, op)) kept[outLen++] = r;
+        }
+      }
+    } else {
+      const vals = (raw.storage as Exclude<NumericStorage, { kind: "int64" | "uint64" }>).values;
+      const rhs = sp.numVal;
+      if (!sel && !valid) {
+        for (let r = 0; r < n; r++) if (testVecCmp(vals[r]!, rhs, op)) kept[outLen++] = r;
+      } else {
+        for (let i = 0; i < n; i++) {
+          const r = sel ? sel[i]! : i;
+          if (isValidBit(valid, r) && testVecCmp(vals[r]!, rhs, op)) kept[outLen++] = r;
+        }
+      }
+    }
+  } else {
+    for (let i = 0; i < n; i++) {
+      const r = sel ? sel[i]! : i;
+      let pass = true;
+      for (let p = 0; p < specs.length; p++) {
+        const sp = specs[p]!;
+        const raw = rawCols[sp.colIdx]!;
+        if (!isValidBit(raw.validity, r)) { pass = false; break; }
+        if (sp.isBigInt) {
+          const vals = (raw.storage as Extract<ColumnStorage, { kind: "int64" | "uint64" }>).values;
+          if (!testVecCmpBig(vals[r]!, sp.bigVal, sp.op)) { pass = false; break; }
+        } else {
+          const vals = (raw.storage as Exclude<NumericStorage, { kind: "int64" | "uint64" }>).values;
+          if (!testVecCmp(vals[r]!, sp.numVal, sp.op)) { pass = false; break; }
+        }
+      }
+      if (pass) kept[outLen++] = r;
+    }
+  }
+
+  return makeLazyLocalData(data.cols, rawCols, outLen, data.order, kept.subarray(0, outLen));
+}
+
+function decodeShortAsciiUtf8(bytes: Uint8Array, start: number, end: number): string {
+  const len = end - start;
+  if (len === 0) return "";
+  if (len <= 24) {
+    let ascii = true;
+    for (let i = start; i < end; i++) {
+      if (bytes[i]! >= 0x80) { ascii = false; break; }
+    }
+    if (ascii) {
+      let s = "";
+      for (let i = start; i < end; i++) s += String.fromCharCode(bytes[i]!);
+      return s;
+    }
+  }
+  return decodeUtf8Slice(bytes, start, end);
+}
+
+const MAX_EXACT_FLOAT_SUM_ROWS = 2_097_151; // 2_097_151 * (2^32 - 1) < 2^53
+
+interface VecAggMeasurePlan {
+  readonly kind: "countAll" | "countCol" | "sum" | "min" | "max" | "mean";
+  readonly raw?: RawColRef;
+  readonly isBig?: boolean;
+  readonly isUnsigned?: boolean;
+  readonly isFloat?: boolean;
+  readonly useFloatExact?: boolean;
+  readonly sumF64?: number[];
+  readonly sumBig?: bigint[];
+  readonly bestF64?: number[];
+  readonly bestBig?: bigint[];
+  readonly nn?: number[];
+  readonly seenState?: number[];
+}
+
+function tryVectorSingleKeyAgg(
+  step: Extract<LocalStep, { kind: "agg" }>,
+  data: LocalData,
+  colIndex: ReadonlyMap<string, number>,
+): LocalData | undefined {
+  if (!data.rawCols || step.modifier !== undefined || step.keys.length !== 1) return undefined;
+  const [kName, kNode] = step.keys[0]!;
+  if (kNode.kind !== "col") return undefined;
+  const kIdx = colIndex.get(kNode.name);
+  if (kIdx === undefined) return undefined;
+  const kSrcCol = data.cols[kIdx]!;
+  const kRaw = data.rawCols[kIdx]!;
+  const kSt = kRaw.storage;
+  const kBase = kSrcCol.base;
+  const isKeyNum = isNumericTypedStorage(kSt, kBase);
+  const isKeyUtf8 = kSt.kind === "utf8" && kBase.kind === "string";
+  if (!isKeyNum && !isKeyUtf8) return undefined;
+
+  const numMeasures = step.measures.length;
+  const plans: VecAggMeasurePlan[] = new Array(numMeasures);
+  for (let m = 0; m < numMeasures; m++) {
+    const [, mNode] = step.measures[m]!;
+    if (
+      mNode.kind !== "agg" ||
+      mNode.where !== null ||
+      mNode.distinct ||
+      mNode.options.minCount !== undefined
+    ) {
+      return undefined;
+    }
+    const kernel = mNode.kernel;
+    if (kernel === "count" && mNode.args.length === 0) {
+      plans[m] = { kind: "countAll" };
+      continue;
+    }
+    if (
+      (kernel !== "count" && kernel !== "sum" && kernel !== "min" && kernel !== "max" && kernel !== "mean") ||
+      mNode.args.length !== 1 ||
+      mNode.args[0]!.kind !== "col"
+    ) {
+      return undefined;
+    }
+    const mIdx = colIndex.get(mNode.args[0]!.name);
+    if (mIdx === undefined) return undefined;
+    const mRaw = data.rawCols[mIdx]!;
+    if (!isNumericTypedStorage(mRaw.storage, mRaw.base)) return undefined;
+    const isFloat = mRaw.base.kind === "float";
+    const isBig = mRaw.storage.kind === "int64" || mRaw.storage.kind === "uint64";
+    const isUnsigned = mRaw.base.kind === "int" && !mRaw.base.signed;
+    const useFloatExact = !isFloat && !isBig && data.numRows <= MAX_EXACT_FLOAT_SUM_ROWS;
+    if (!isFloat && !isBig && !useFloatExact && (kernel === "sum" || kernel === "mean")) {
+      return undefined;
+    }
+    if (kernel === "count") {
+      plans[m] = { kind: "countCol", raw: mRaw, nn: [] };
+    } else if (kernel === "sum") {
+      plans[m] = isFloat || useFloatExact
+        ? { kind: "sum", raw: mRaw, isFloat, isBig: false, isUnsigned, useFloatExact, sumF64: [] }
+        : { kind: "sum", raw: mRaw, isFloat: false, isBig: true, isUnsigned, useFloatExact: false, sumBig: [] };
+    } else if (kernel === "mean") {
+      plans[m] = isFloat || useFloatExact
+        ? { kind: "mean", raw: mRaw, isFloat, isBig: false, useFloatExact, sumF64: [], nn: [] }
+        : { kind: "mean", raw: mRaw, isFloat: false, isBig: true, useFloatExact: false, sumBig: [], nn: [] };
+    } else {
+      plans[m] = isBig
+        ? { kind: kernel, raw: mRaw, isFloat: false, isBig: true, bestBig: [], seenState: [] }
+        : { kind: kernel, raw: mRaw, isFloat, isBig: false, bestF64: [], seenState: [] };
+    }
+  }
+
+  const keyOutCol = kName === kSrcCol.info.name ? kSrcCol : toLocalCol(Object.freeze({ ...kSrcCol.info, name: kName }));
+  const outCols: LocalCol[] = [
+    keyOutCol,
+    ...step.measures.map(([, , info]) => toLocalCol(info)),
+  ];
+
+  const n = data.numRows;
+  if (n === 0) {
+    return { cols: outCols, colData: outCols.map(() => []), numRows: 0, order: "arbitrary" };
+  }
+
+  const sel = data.selection;
+  const kValid = kRaw.validity;
+  const kIsBig = isKeyNum && (kSt.kind === "int64" || kSt.kind === "uint64");
+  const keyMap = new Map<unknown, number>();
+  const groupKeys: unknown[] = [];
+  const groupCounts: number[] = [];
+
+  for (let i = 0; i < n; i++) {
+    const r = sel ? sel[i]! : i;
+    let key: unknown;
+    if (!isValidBit(kValid, r)) {
+      if (step.dropNull) continue;
+      key = null;
+    } else if (isKeyUtf8) {
+      const u = kSt as Extract<ColumnStorage, { kind: "utf8" }>;
+      key = decodeShortAsciiUtf8(u.bytes, Number(u.offsets[r]!), Number(u.offsets[r + 1]!));
+    } else if (kIsBig) {
+      key = (kSt as Extract<ColumnStorage, { kind: "int64" | "uint64" }>).values[r]!;
+    } else {
+      const v = (kSt as Exclude<NumericStorage, { kind: "int64" | "uint64" }>).values[r]!;
+      // JS Map SameValueZero canonicalizes -0 to +0 and merges all NaNs, matching S5 groupKeyIdentity.
+      key = Object.is(v, -0) ? 0 : v;
+    }
+
+    let gid = keyMap.get(key);
+    if (gid === undefined) {
+      gid = groupKeys.length;
+      keyMap.set(key, gid);
+      groupKeys.push(key === null ? null : kBase.kind === "int" && !kIsBig ? BigInt(key as number) : key);
+      groupCounts.push(0);
+      for (let m = 0; m < numMeasures; m++) {
+        const pl = plans[m]!;
+        if (pl.nn) pl.nn.push(0);
+        if (pl.sumF64) pl.sumF64.push(0);
+        if (pl.sumBig) pl.sumBig.push(0n);
+        if (pl.bestF64) pl.bestF64.push(0);
+        if (pl.bestBig) pl.bestBig.push(0n);
+        if (pl.seenState) pl.seenState.push(0);
+      }
+    }
+    groupCounts[gid] = groupCounts[gid]! + 1;
+
+    for (let m = 0; m < numMeasures; m++) {
+      const pl = plans[m]!;
+      if (pl.kind === "countAll") continue;
+      const mRaw = pl.raw!;
+      if (!isValidBit(mRaw.validity, r)) continue;
+      if (pl.kind === "countCol") {
+        pl.nn![gid] = pl.nn![gid]! + 1;
+        continue;
+      }
+      if (pl.isBig) {
+        const v = (mRaw.storage as Extract<ColumnStorage, { kind: "int64" | "uint64" }>).values[r]!;
+        if (pl.kind === "sum") {
+          pl.sumBig![gid] = pl.sumBig![gid]! + v;
+        } else if (pl.kind === "mean") {
+          pl.sumBig![gid] = pl.sumBig![gid]! + v;
+          pl.nn![gid] = pl.nn![gid]! + 1;
+        } else {
+          const st = pl.seenState![gid]!;
+          if (st === 0 || (pl.kind === "max" ? v > pl.bestBig![gid]! : v < pl.bestBig![gid]!)) {
+            pl.seenState![gid] = 1;
+            pl.bestBig![gid] = v;
+          }
+        }
+      } else {
+        const v = (mRaw.storage as Exclude<NumericStorage, { kind: "int64" | "uint64" }>).values[r]!;
+        if (pl.kind === "sum") {
+          pl.sumF64![gid] = pl.sumF64![gid]! + v;
+        } else if (pl.kind === "mean") {
+          pl.sumF64![gid] = pl.sumF64![gid]! + v;
+          pl.nn![gid] = pl.nn![gid]! + 1;
+        } else {
+          if (pl.isFloat && Number.isNaN(v)) {
+            if (pl.seenState![gid] === 0) pl.seenState![gid] = 2;
+          } else {
+            const st = pl.seenState![gid]!;
+            if (st !== 1 || (pl.kind === "max" ? v > pl.bestF64![gid]! : v < pl.bestF64![gid]!)) {
+              pl.seenState![gid] = 1;
+              pl.bestF64![gid] = v;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const G = groupKeys.length;
+  const outData: unknown[][] = new Array(1 + numMeasures);
+  outData[0] = groupKeys;
+  for (let m = 0; m < numMeasures; m++) {
+    const pl = plans[m]!;
+    const col = new Array<unknown>(G);
+    if (pl.kind === "countAll") {
+      for (let g = 0; g < G; g++) col[g] = BigInt(groupCounts[g]!);
+    } else if (pl.kind === "countCol") {
+      for (let g = 0; g < G; g++) col[g] = BigInt(pl.nn![g]!);
+    } else if (pl.kind === "sum") {
+      if (pl.isFloat) {
+        for (let g = 0; g < G; g++) col[g] = pl.sumF64![g]!;
+      } else if (pl.useFloatExact) {
+        for (let g = 0; g < G; g++) col[g] = BigInt(pl.sumF64![g]!);
+      } else {
+        const signed = !pl.isUnsigned;
+        for (let g = 0; g < G; g++) col[g] = wrapInt(pl.sumBig![g]!, 64, signed);
+      }
+    } else if (pl.kind === "mean") {
+      if (pl.isFloat) {
+        for (let g = 0; g < G; g++) {
+          const cnt = pl.nn![g]!;
+          col[g] = cnt === 0 ? null : pl.sumF64![g]! / cnt;
+        }
+      } else if (pl.useFloatExact) {
+        for (let g = 0; g < G; g++) {
+          const cnt = pl.nn![g]!;
+          col[g] = cnt === 0 ? null : exactRatioToFloat64(BigInt(pl.sumF64![g]!), BigInt(cnt));
+        }
+      } else {
+        for (let g = 0; g < G; g++) {
+          const cnt = pl.nn![g]!;
+          col[g] = cnt === 0 ? null : exactRatioToFloat64(pl.sumBig![g]!, BigInt(cnt));
+        }
+      }
+    } else if (pl.isBig) {
+      for (let g = 0; g < G; g++) col[g] = pl.seenState![g] === 0 ? null : pl.bestBig![g]!;
+    } else if (pl.isFloat) {
+      for (let g = 0; g < G; g++) {
+        const st = pl.seenState![g]!;
+        col[g] = st === 0 ? null : st === 2 ? Number.NaN : pl.bestF64![g]!;
+      }
+    } else {
+      for (let g = 0; g < G; g++) col[g] = pl.seenState![g] === 0 ? null : BigInt(pl.bestF64![g]!);
+    }
+    outData[1 + m] = col;
+  }
+
+  return { cols: outCols, colData: outData, numRows: G, order: "arbitrary" };
 }
 
 function fitsSignedBits(v: bigint, bits: number): boolean {
@@ -1271,18 +1778,33 @@ function writeWide(limbs: BigUint64Array, row: number, limbsPerValue: 2 | 4, val
   }
 }
 
+function ensureUtf8Capacity(buf: Uint8Array<ArrayBuffer>, needed: number): Uint8Array<ArrayBuffer> {
+  if (needed <= buf.length) return buf;
+  let nextLen = buf.length > 0 ? buf.length * 2 : 64;
+  while (nextLen < needed) nextLen *= 2;
+  const grown = new Uint8Array(nextLen);
+  grown.set(buf);
+  return grown;
+}
+
 export function buildColumn(info: ResultColumn, values: readonly unknown[]): ColumnInit {
   const n = values.length;
   const base = unwrapDtype(info.dtype);
   let nullCount = 0;
   let validity: Uint8Array | undefined;
   for (let i = 0; i < n; i++) {
-    if (values[i] === null) nullCount++;
-  }
-  if (nullCount > 0) {
-    validity = new Uint8Array((n + 7) >> 3);
-    for (let i = 0; i < n; i++) {
-      if (values[i] !== null) validity[i >> 3]! |= 1 << (i & 7);
+    if (values[i] === null) {
+      if (validity === undefined) {
+        validity = new Uint8Array((n + 7) >> 3);
+        // Backfill all preceding non-null rows [0..i-1] with 1 bits.
+        const fullBytes = i >> 3;
+        if (fullBytes > 0) validity.fill(0xff, 0, fullBytes);
+        const rem = i & 7;
+        if (rem > 0) validity[fullBytes] = (1 << rem) - 1;
+      }
+      nullCount++;
+    } else if (validity !== undefined) {
+      validity[i >> 3]! |= 1 << (i & 7);
     }
   }
 
@@ -1293,28 +1815,28 @@ export function buildColumn(info: ResultColumn, values: readonly unknown[]): Col
     case "int": {
       if (base.bits === 8) {
         const arr = base.signed ? new Int8Array(n) : new Uint8Array(n);
-        for (let i = 0; i < n; i++) if (values[i] !== null) arr[i] = Number(values[i] as bigint);
+        for (let i = 0; i < n; i++) { const v = values[i]; if (v !== null) arr[i] = Number(v as bigint); }
         storage = { kind: base.signed ? "int8" : "uint8", values: arr } as ColumnStorage;
         readValue = (r) => arr[r]!;
       } else if (base.bits === 16) {
         const arr = base.signed ? new Int16Array(n) : new Uint16Array(n);
-        for (let i = 0; i < n; i++) if (values[i] !== null) arr[i] = Number(values[i] as bigint);
+        for (let i = 0; i < n; i++) { const v = values[i]; if (v !== null) arr[i] = Number(v as bigint); }
         storage = { kind: base.signed ? "int16" : "uint16", values: arr } as ColumnStorage;
         readValue = (r) => arr[r]!;
       } else if (base.bits === 32) {
         const arr = base.signed ? new Int32Array(n) : new Uint32Array(n);
-        for (let i = 0; i < n; i++) if (values[i] !== null) arr[i] = Number(values[i] as bigint);
+        for (let i = 0; i < n; i++) { const v = values[i]; if (v !== null) arr[i] = Number(v as bigint); }
         storage = { kind: base.signed ? "int32" : "uint32", values: arr } as ColumnStorage;
         readValue = (r) => arr[r]!;
       } else if (base.bits === 64) {
         const arr = base.signed ? new BigInt64Array(n) : new BigUint64Array(n);
-        for (let i = 0; i < n; i++) if (values[i] !== null) arr[i] = values[i] as bigint;
+        for (let i = 0; i < n; i++) { const v = values[i]; if (v !== null) arr[i] = v as bigint; }
         storage = { kind: base.signed ? "int64" : "uint64", values: arr } as ColumnStorage;
         readValue = (r) => arr[r]!;
       } else {
         const limbsPerValue = base.bits === 128 ? 2 : 4;
         const limbs = new BigUint64Array(n * limbsPerValue);
-        for (let i = 0; i < n; i++) if (values[i] !== null) writeWide(limbs, i, limbsPerValue, values[i] as bigint);
+        for (let i = 0; i < n; i++) { const v = values[i]; if (v !== null) writeWide(limbs, i, limbsPerValue, v as bigint); }
         storage = { kind: "wide", limbs, limbsPerValue, signed: base.signed };
         readValue = (r) => readWide(limbs, r, limbsPerValue, base.signed);
       }
@@ -1322,7 +1844,7 @@ export function buildColumn(info: ResultColumn, values: readonly unknown[]): Col
     }
     case "float": {
       const arr = base.bits === 32 ? new Float32Array(n) : new Float64Array(n);
-      for (let i = 0; i < n; i++) if (values[i] !== null) arr[i] = values[i] as number;
+      for (let i = 0; i < n; i++) { const v = values[i]; if (v !== null) arr[i] = v as number; }
       storage = { kind: base.bits === 32 ? "float32" : "float64", values: arr } as ColumnStorage;
       readValue = (r) => arr[r]!;
       break;
@@ -1338,18 +1860,18 @@ export function buildColumn(info: ResultColumn, values: readonly unknown[]): Col
       const { precision, scale } = base;
       if (precision <= 9) {
         const arr = new Int32Array(n);
-        for (let i = 0; i < n; i++) if (values[i] !== null) arr[i] = Number(checkDecimalBits(values[i] as bigint, base, "Decimal value"));
+        for (let i = 0; i < n; i++) { const v = values[i]; if (v !== null) arr[i] = Number(checkDecimalBits(v as bigint, base, "Decimal value")); }
         storage = { kind: "int32", values: arr };
         readValue = (r) => new DecimalValueImpl(BigInt(arr[r]!), scale);
       } else if (precision <= 18) {
         const arr = new BigInt64Array(n);
-        for (let i = 0; i < n; i++) if (values[i] !== null) arr[i] = checkDecimalBits(values[i] as bigint, base, "Decimal value");
+        for (let i = 0; i < n; i++) { const v = values[i]; if (v !== null) arr[i] = checkDecimalBits(v as bigint, base, "Decimal value"); }
         storage = { kind: "int64", values: arr };
         readValue = (r) => new DecimalValueImpl(arr[r]!, scale);
       } else {
         const limbsPerValue = precision <= 38 ? 2 : 4;
         const limbs = new BigUint64Array(n * limbsPerValue);
-        for (let i = 0; i < n; i++) if (values[i] !== null) writeWide(limbs, i, limbsPerValue, checkDecimalBits(values[i] as bigint, base, "Decimal value"));
+        for (let i = 0; i < n; i++) { const v = values[i]; if (v !== null) writeWide(limbs, i, limbsPerValue, checkDecimalBits(v as bigint, base, "Decimal value")); }
         storage = { kind: "wide", limbs, limbsPerValue, signed: true };
         readValue = (r) => new DecimalValueImpl(readWide(limbs, r, limbsPerValue, true), scale);
       }
@@ -1358,12 +1880,12 @@ export function buildColumn(info: ResultColumn, values: readonly unknown[]): Col
     case "date": {
       if (base.wide) {
         const arr = new Int32Array(n);
-        for (let i = 0; i < n; i++) if (values[i] !== null) arr[i] = Number(values[i] as bigint);
+        for (let i = 0; i < n; i++) { const v = values[i]; if (v !== null) arr[i] = Number(v as bigint); }
         storage = { kind: "int32", values: arr };
         readValue = (r) => new DateValueImpl(arr[r]!);
       } else {
         const arr = new Uint16Array(n);
-        for (let i = 0; i < n; i++) if (values[i] !== null) arr[i] = Number(values[i] as bigint);
+        for (let i = 0; i < n; i++) { const v = values[i]; if (v !== null) arr[i] = Number(v as bigint); }
         storage = { kind: "uint16", values: arr };
         readValue = (r) => new DateValueImpl(arr[r]!);
       }
@@ -1372,8 +1894,9 @@ export function buildColumn(info: ResultColumn, values: readonly unknown[]): Col
     case "datetime": {
       const arr = new Uint32Array(n);
       for (let i = 0; i < n; i++) {
-        if (values[i] !== null) {
-          const secs = values[i] as bigint;
+        const v = values[i];
+        if (v !== null) {
+          const secs = v as bigint;
           if (secs < 0n || secs > 4_294_967_295n) {
             fail("E-TYPE", `Column ${JSON.stringify(info.name)}: DateTime value is outside 1970-01-01T00:00:00Z..2106-02-07T06:28:15Z (use DateTime64 for wider timestamps).`);
           }
@@ -1387,7 +1910,7 @@ export function buildColumn(info: ResultColumn, values: readonly unknown[]): Col
     }
     case "datetime64": {
       const arr = new BigInt64Array(n);
-      for (let i = 0; i < n; i++) if (values[i] !== null) arr[i] = values[i] as bigint;
+      for (let i = 0; i < n; i++) { const v = values[i]; if (v !== null) arr[i] = v as bigint; }
       storage = { kind: "int64", values: arr };
       const prec = base.precision as DateTimePrecision;
       const tz = base.timezone;
@@ -1400,8 +1923,8 @@ export function buildColumn(info: ResultColumn, values: readonly unknown[]): Col
       const is8 = base.bits === 8;
       const arr = is8 ? new Int8Array(n) : new Int16Array(n);
       for (let i = 0; i < n; i++) {
-        if (values[i] !== null) {
-          const v = values[i];
+        const v = values[i];
+        if (v !== null) {
           arr[i] = typeof v === "number" ? v : (labelToCode.get(String(v)) ?? 0);
         }
       }
@@ -1412,7 +1935,8 @@ export function buildColumn(info: ResultColumn, values: readonly unknown[]): Col
     case "ipv4": {
       const arr = new Uint32Array(n);
       for (let i = 0; i < n; i++) {
-        if (values[i] !== null) arr[i] = parseIpv4(String(values[i]));
+        const v = values[i];
+        if (v !== null) arr[i] = parseIpv4(String(v));
       }
       storage = { kind: "uint32", values: arr };
       readValue = (r) => formatIpv4(arr[r]!);
@@ -1421,7 +1945,8 @@ export function buildColumn(info: ResultColumn, values: readonly unknown[]): Col
     case "ipv6": {
       const data = new Uint8Array(n * 16);
       for (let i = 0; i < n; i++) {
-        if (values[i] !== null) writeIpv6Bytes(String(values[i]), data, i * 16);
+        const v = values[i];
+        if (v !== null) writeIpv6Bytes(String(v), data, i * 16);
       }
       const limbs = new BigUint64Array(data.buffer);
       storage = { kind: "wide", limbs, limbsPerValue: 2, signed: false };
@@ -1431,7 +1956,8 @@ export function buildColumn(info: ResultColumn, values: readonly unknown[]): Col
     case "uuid": {
       const data = new Uint8Array(n * 16);
       for (let i = 0; i < n; i++) {
-        if (values[i] !== null) writeUuidBigEndian(String(values[i]), data, i * 16);
+        const v = values[i];
+        if (v !== null) writeUuidBigEndian(String(v), data, i * 16);
       }
       const limbs = new BigUint64Array(data.buffer);
       storage = { kind: "wide", limbs, limbsPerValue: 2, signed: false };
@@ -1444,30 +1970,62 @@ export function buildColumn(info: ResultColumn, values: readonly unknown[]): Col
         const bytes = new Uint8Array(n * stride);
         const offsets = new Int32Array(n + 1);
         for (let i = 0; i < n; i++) {
-          offsets[i + 1] = (i + 1) * stride;
-          if (values[i] !== null) {
-            const b = encodeUtf8(String(values[i]));
-            bytes.set(b.subarray(0, stride), i * stride);
+          const baseOff = i * stride;
+          offsets[i + 1] = baseOff + stride;
+          const raw = values[i];
+          if (raw !== null) {
+            const s = typeof raw === "string" ? raw : String(raw);
+            const slen = s.length;
+            let ascii = slen <= stride;
+            if (ascii) {
+              for (let j = 0; j < slen; j++) {
+                const c = s.charCodeAt(j);
+                if (c >= 0x80) { ascii = false; break; }
+                bytes[baseOff + j] = c;
+              }
+            }
+            if (!ascii) {
+              const b = encodeUtf8(s);
+              bytes.set(b.length > stride ? b.subarray(0, stride) : b, baseOff);
+            }
           }
         }
         storage = { kind: "utf8", offsets, bytes };
         readValue = (r) => decodeUtf8Slice(bytes, offsets[r]!, offsets[r + 1]!);
       } else {
-        const encoded: Uint8Array[] = new Array(n);
-        let total = 0;
+        // Single-pass batched UTF-8 encoding: inline ASCII bytes directly into a growing
+        // Uint8Array and fall back to TextEncoder.encodeInto() only for non-ASCII tails.
         const offsets = new Int32Array(n + 1);
+        let bytes: Uint8Array<ArrayBuffer> = n === 0 ? new Uint8Array(0) : new Uint8Array(Math.max(64, n * 8));
+        let total = 0;
+        let enc: TextEncoder | undefined;
         for (let i = 0; i < n; i++) {
-          const s = values[i] === null ? "" : String(values[i]);
-          const b = encodeUtf8(s);
-          encoded[i] = b;
           offsets[i] = total;
-          total += b.length;
+          const raw = values[i];
+          if (raw === null) continue;
+          const s = typeof raw === "string" ? raw : String(raw);
+          const slen = s.length;
+          if (slen === 0) continue;
+          if (total + slen > bytes.length) bytes = ensureUtf8Capacity(bytes, total + slen * 3);
+          let j = 0;
+          while (j < slen) {
+            const c = s.charCodeAt(j);
+            if (c >= 0x80) break;
+            bytes[total++] = c;
+            j++;
+          }
+          if (j < slen) {
+            const tail = j === 0 ? s : s.slice(j);
+            enc ??= new TextEncoder();
+            bytes = ensureUtf8Capacity(bytes, total + tail.length * 3);
+            const res = enc.encodeInto(tail, bytes.subarray(total));
+            total += res.written;
+          }
         }
         offsets[n] = total;
-        const bytes = new Uint8Array(total);
-        for (let i = 0; i < n; i++) bytes.set(encoded[i]!, offsets[i]!);
-        storage = { kind: "utf8", offsets, bytes };
-        readValue = (r) => decodeUtf8Slice(bytes, offsets[r]!, offsets[r + 1]!);
+        const tight = total === bytes.length ? bytes : total === 0 ? new Uint8Array(0) : bytes.slice(0, total);
+        storage = { kind: "utf8", offsets, bytes: tight };
+        readValue = (r) => decodeUtf8Slice(tight, offsets[r]!, offsets[r + 1]!);
       }
       break;
     }
@@ -5408,6 +5966,8 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
         ? step.predicates.map((p) => keep(p, activeOmittedParams!)).filter((p): p is Node => p !== null)
         : step.predicates;
       if (preds.length === 0) return data;
+      const vec = tryVectorFilter(preds, data, colIndex);
+      if (vec) return vec;
       const caches = preds.map((pred) => evalWindowsForExpr(pred, data, colIndex));
       const kept: number[] = [];
       for (let r = 0; r < data.numRows; r++) {
@@ -5425,6 +5985,15 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
     }
     case "select": {
       const idxs = step.names.map((name) => colIndex.get(name)!);
+      if (data.rawCols) {
+        return makeLazyLocalData(
+          idxs.map((i) => data.cols[i]!),
+          idxs.map((i) => data.rawCols![i]!),
+          data.numRows,
+          data.order,
+          data.selection,
+        );
+      }
       return {
         cols: idxs.map((i) => data.cols[i]!),
         colData: idxs.map((i) => data.colData[i]!),
@@ -5710,6 +6279,8 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
       return { cols: data.cols, colData, numRows: kept.length, order: "arbitrary" };
     }
     case "agg": {
+      const vecAgg = tryVectorSingleKeyAgg(step, data, colIndex);
+      if (vecAgg) return vecAgg;
       const keyColVals: (readonly unknown[])[] = [];
       const keyColsOut: LocalCol[] = [];
       for (const [kName, kNode, kInfo] of step.keys) {
