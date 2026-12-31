@@ -55,7 +55,7 @@ export function createNextSealedRoute(config: GatewayConfig) {
           headers: { "content-type": "application/json" },
         });
       }
-      // Server-bound parameter: always overrides any `tenant_id` sent by the client.
+      // Server-only parameter declared via `seal({ serverParams: ["tenant_id"] })`: injected exclusively here.
       return { tenant_id: session.tenantId };
     },
   });

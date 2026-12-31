@@ -9,6 +9,7 @@ import type {
   BindValue,
   BoundParam,
   Catalog,
+  CatalogSnapshot,
   CausalCertificate,
   ChDtype,
   Codec,
@@ -157,6 +158,7 @@ import { ops } from "../../src/packs/ops.ts";
 import { otel } from "../../src/packs/otel.ts";
 import { qf } from "../../src/packs/qf.ts";
 import { defaultCapabilities } from "../../src/probe.ts";
+import { typesOf } from "../../src/pull.ts";
 import type { PlanNode } from "../../src/plan.ts";
 import { unwrapDtype } from "../../src/result.ts";
 import { seal, synthesizeMv } from "../../src/seal.ts";
@@ -267,6 +269,7 @@ export interface LiveExecOptions {
   readonly useCache?: boolean;
   readonly signal?: AbortSignal;
   readonly onProgress?: (p: QueryProgress) => void;
+  readonly uploadedTable?: Table | null;
 }
 
 export interface LiveRunOutcome {
@@ -315,6 +318,77 @@ export function sealFramePreview(
   } catch (err) {
     return { error: err instanceof Error ? err.message : String(err) };
   }
+}
+
+// ---- Dynamic Monaco Catalog & Uploaded Table Type Declarations --------------
+
+const escapeJsDocComment = (text: string): string =>
+  text.replace(/\*\//g, "*\\/").replace(/[\r\n\u2028\u2029]+/g, " ");
+
+/**
+ * Render ambient TypeScript declarations (`export type <typeName> = { ... }`) for any
+ * introspected `CatalogSnapshot` using pure `typesOf()` from `src/pull.ts` (L10).
+ */
+export function formatCatalogTypesDts(
+  snapshot: CatalogSnapshot,
+  options?: { readonly typeName?: string; readonly contracts?: string; readonly docs?: boolean },
+): string {
+  return typesOf(
+    snapshot,
+    options?.typeName ?? "Playground",
+    options?.contracts ?? "chdf",
+    { docs: options?.docs ?? true },
+  );
+}
+
+/**
+ * Render ambient Monaco `.d.ts` declarations exposing `uploaded: Table<S>` and
+ * `uploadedFrame: LocalFrame<S>` for a dropped or uploaded local file table (L10).
+ */
+export function formatUploadedTypesDts(table: Table, fileName?: string): string {
+  const synthTables = [
+    {
+      database: "local",
+      table: "uploaded",
+      engine: "Memory",
+      sortingKey: [] as const,
+      primaryKey: [] as const,
+      columns: table.columns.map((c, idx) => ({
+        name: c.name,
+        position: idx + 1,
+        typeText: c.typeText,
+        dtype: c.dtype ?? parseDtype(c.typeText),
+        keys: { sorting: false, primary: false, partition: false, sampling: false },
+        domain: {},
+      })),
+      constraints: [] as const,
+      roles: { inferred: {}, annotated: {} },
+    },
+  ];
+  const synthSnapshot: CatalogSnapshot = {
+    snapshotVersion: "0.5",
+    serverVersion: "local",
+    pulledAt: "1970-01-01T00:00:00Z",
+    catalogVersion: versionOf(synthTables),
+    tables: synthTables,
+    dictionaries: [],
+  };
+  const catalogDts = typesOf(synthSnapshot, "UploadedCatalog", "chdf", { docs: false });
+  const label = fileName ? `${escapeJsDocComment(fileName)}, ${table.numRows} rows` : `${table.numRows} rows`;
+  return [
+    `import type { LocalFrame, Table } from "chdf";`,
+    catalogDts.trimEnd(),
+    ``,
+    `declare global {`,
+    `  /** Uploaded local file table (${label}). */`,
+    `  const uploaded: Table<UploadedCatalog["local"]["uploaded"]>;`,
+    `  /** Zero-network LocalFrame over the uploaded file (${label}). */`,
+    `  const uploadedFrame: LocalFrame<UploadedCatalog["local"]["uploaded"]>;`,
+    `}`,
+    ``,
+    `export {};`,
+    ``,
+  ].join("\n");
 }
 
 // ---- TypeScript/JS statement preparer ---------------------------------------
@@ -859,6 +933,7 @@ function buildSandboxBindings(
   db: unknown,
   conn: unknown,
   onModel?: (desc: ModelDescription) => void,
+  uploadedTable?: Table | null,
 ): { readonly names: readonly string[]; readonly values: readonly unknown[] } {
   const createModelWrapped = onModel
     ? (...args: Parameters<typeof createModel>) => {
@@ -874,6 +949,12 @@ function buildSandboxBindings(
   const entries: readonly (readonly [string, unknown])[] = [
     ["db", db],
     ["conn", conn],
+    ...(uploadedTable
+      ? ([
+          ["uploaded", uploadedTable],
+          ["uploadedFrame", toLocal(uploadedTable)],
+        ] as const)
+      : []),
     ["count", count],
     ["desc", desc],
     ["asc", asc],
@@ -1143,6 +1224,7 @@ export function evaluateOffline(
   transpile: (ts: string) => string,
   offlineCatalog: Catalog,
   boundParams?: Readonly<Record<string, unknown>>,
+  uploadedTable?: Table | null,
 ): CompileOutcome {
   const startMs = nowMs();
   const catalogVersion = offlineCatalog.catalogVersion;
@@ -1169,9 +1251,14 @@ export function evaluateOffline(
     });
 
     const capturedModels: ModelDescription[] = [];
-    const { names, values } = buildSandboxBindings(wrappedDb, offlineConnProxy, (descObj) => {
-      capturedModels.push(descObj);
-    });
+    const { names, values } = buildSandboxBindings(
+      wrappedDb,
+      offlineConnProxy,
+      (descObj) => {
+        capturedModels.push(descObj);
+      },
+      uploadedTable,
+    );
     const runner = new Function(...names, `"use strict";\n${body}`);
     const result: unknown = runner(...values);
     const catalogInfo = offlineCatalog.info();
@@ -1686,7 +1773,7 @@ export async function executeLiveCode(
       },
     });
 
-    const { names, values } = buildSandboxBindings(proxiedDb, proxiedConn);
+    const { names, values } = buildSandboxBindings(proxiedDb, proxiedConn, undefined, options?.uploadedTable);
     const runner = new AsyncFunction(...names, `"use strict";\n${body}`);
     let result: unknown = await runner(...values);
 

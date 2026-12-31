@@ -19,7 +19,17 @@ import {
   labelForPlanNode,
   simplifyTypeSignature,
 } from "../demo/src/format.ts";
-import { createDevToolsRepl, decodeCodePermalink, encodeCodePermalink, evaluateOffline, executeLiveCode, seal } from "../demo/src/sandbox.ts";
+import {
+  createDevToolsRepl,
+  decodeCodePermalink,
+  encodeCodePermalink,
+  evaluateOffline,
+  executeLiveCode,
+  formatCatalogTypesDts,
+  formatUploadedTypesDts,
+  seal,
+} from "../demo/src/sandbox.ts";
+import { fromCsv } from "../src/io.ts";
 import type { Ident, ParamName, TypeText } from "../spec/contracts.ts";
 import { versionOf } from "../src/catalog.ts";
 import { buildConnection } from "../src/connect.ts";
@@ -1072,3 +1082,225 @@ test("§4.1, §4.3, §5.7, §12.5, L1, L10 [fixture]: Playground scalar({ strict
   assert.ok(!demoFormatSrc.includes("function replaceBalancedGeneric("), "demo/src/format.ts must not duplicate replaceBalancedGeneric");
   assert.ok(!tsPluginSrc.includes("function replaceBalancedGeneric("), "src/ts-plugin.ts must not duplicate replaceBalancedGeneric");
 });
+
+test("§4.6, §12.2, L1, L10 [fixture]: dynamic catalog snapshot sync, uploaded/uploadedFrame ambient types & sandbox bindings, and sealed/chdb example hygiene (#705)", async () => {
+  // 1. Uploaded CSV table -> ambient .d.ts with escaped JSDoc filename + exact column types
+  const csvTable = fromCsv("sym,px,note\nAAPL,190.5,ok\nMSFT,420.25,\n");
+  const uploadedDts = formatUploadedTypesDts(csvTable, "bad*/name\nfile.csv");
+  assert.match(uploadedDts, /const uploaded: Table<UploadedCatalog\["local"\]\["uploaded"\]>;/);
+  assert.match(uploadedDts, /const uploadedFrame: LocalFrame<UploadedCatalog\["local"\]\["uploaded"\]>;/);
+  assert.match(uploadedDts, /readonly sym: ColType<TStr, false>;/);
+  assert.match(uploadedDts, /readonly px: ColType<TFloat, false>;/);
+  assert.match(uploadedDts, /bad\*\\\/name file\.csv/);
+  assert.ok(!uploadedDts.includes("bad*/name"), "JSDoc comment terminator must be escaped in uploaded.d.ts");
+
+  // 2. Sandbox binds uploaded/uploadedFrame only when uploadedTable is provided
+  const { cat, snap } = makeTestCatalog();
+  const offlineWithout = evaluateOffline(`uploadedFrame.limit(1)`, (s) => s, cat);
+  assert.equal(offlineWithout.ok, false, "uploadedFrame must not exist before a file is uploaded");
+
+  const offlineWith = evaluateOffline(
+    `uploadedFrame.filter((r) => r.px.gt(200)).select("sym", "px")`,
+    (s) => s,
+    cat,
+    undefined,
+    csvTable,
+  );
+  assert.equal(offlineWith.ok, true, offlineWith.ok ? "" : offlineWith.error?.message);
+  assert.equal(offlineWith.action?.kind, "local");
+  if (offlineWith.action?.kind === "local") {
+    assert.deepEqual(offlineWith.action.table.toObjects(), [{ sym: "MSFT", px: 420.25 }]);
+  }
+
+  const offlineRawTable = evaluateOffline(`uploaded`, (s) => s, cat, undefined, csvTable);
+  assert.equal(offlineRawTable.ok, true, offlineRawTable.ok ? "" : offlineRawTable.error?.message);
+  assert.equal(offlineRawTable.action?.kind, "local");
+  if (offlineRawTable.action?.kind === "local") {
+    assert.equal(offlineRawTable.action.table.numRows, 2);
+  }
+
+  const mockConn = buildConnection(
+    snap,
+    defaultCapabilities(),
+    {
+      kind: "mock",
+      probe: async () => ({ capabilities: defaultCapabilities() }),
+      execute: async () => {
+        throw new Error("no network expected for uploadedFrame");
+      },
+    },
+    { endpoint: "mock://local" },
+  );
+  const liveWithUploaded = await executeLiveCode(
+    `uploadedFrame.filter((r) => r.px.gt(200)).select("sym", "px")`,
+    (s) => s,
+    mockConn,
+    { uploadedTable: csvTable },
+  );
+  assert.equal(liveWithUploaded.ok, true, liveWithUploaded.ok ? "" : liveWithUploaded.error?.message);
+  assert.equal(liveWithUploaded.kind, "table");
+  assert.deepEqual(liveWithUploaded.rows, [{ sym: "MSFT", px: 420.25 }]);
+
+  // 3. Dynamic custom-server catalog snapshot DTS generation (non-default database)
+  const customTables = [
+    {
+      database: "analytics",
+      table: "custom_events",
+      engine: "MergeTree",
+      sortingKey: ["tenant_id", "ts"],
+      primaryKey: ["tenant_id", "ts"],
+      rows: "1234",
+      columns: [
+        {
+          name: "tenant_id",
+          position: 1,
+          typeText: "String",
+          dtype: { kind: "string" as const },
+          keys: { sorting: true, primary: true, partition: false, sampling: false },
+          domain: {},
+        },
+        {
+          name: "amount",
+          position: 2,
+          typeText: "Float64",
+          dtype: { kind: "float" as const, bits: 64 as const },
+          keys: { sorting: false, primary: false, partition: false, sampling: false },
+          domain: {},
+        },
+      ],
+      constraints: [],
+      roles: { inferred: {}, annotated: {} },
+    },
+  ];
+  const customSnap = {
+    snapshotVersion: "0.5" as const,
+    serverVersion: "26.8.1.1",
+    pulledAt: "2026-12-31T00:00:00Z",
+    catalogVersion: versionOf(customTables),
+    tables: customTables,
+    dictionaries: [],
+  };
+  const customDts = formatCatalogTypesDts(customSnap);
+  assert.match(customDts, /export type Playground = \{/);
+  assert.match(customDts, /\banalytics: \{/);
+  assert.match(customDts, /\bcustom_events: \{/);
+  assert.match(customDts, /readonly tenant_id: ColType<TStr, false>;/);
+  assert.match(customDts, /readonly amount: ColType<TFloat, false>;/);
+
+  // 4. Verify virtual Monaco TS compilation switches cleanly between custom snapshot + uploaded file and restored Playground
+  const genLibsPath = resolve(ROOT, "demo/src/generated-libs.ts");
+  if (existsSync(genLibsPath)) {
+    const { EXTRA_LIBS } = (await import(pathToFileURL(genLibsPath).href)) as {
+      readonly EXTRA_LIBS: Readonly<Record<string, string>>;
+    };
+    const envDts = extractSandboxEnvDts();
+    const ts = (await import("ts-floor")).default;
+
+    const checkVirtual = (catalogDts: string, extraUploadedDts: string | null, code: string): readonly string[] => {
+      const files = new Map<string, string>();
+      for (const [uri, content] of Object.entries(EXTRA_LIBS)) {
+        files.set(uri.replace(/^file:\/\//, "/virtual"), content);
+      }
+      files.set("/virtual/playground.catalog.d.ts", catalogDts);
+      files.set("/virtual/env.d.ts", envDts);
+      if (extraUploadedDts) files.set("/virtual/uploaded.d.ts", extraUploadedDts);
+      files.set("/virtual/user.ts", code);
+      const dirs = new Set<string>([
+        "/",
+        "/virtual",
+        "/virtual/node_modules",
+        "/virtual/node_modules/chdf",
+        "/virtual/node_modules/chdf/packs",
+        "/virtual/node_modules/chdf/guide",
+      ]);
+      const parsed = ts.convertCompilerOptionsFromJson(
+        {
+          target: "ES2022",
+          lib: ["ES2022"],
+          module: "ESNext",
+          moduleResolution: "Node",
+          strict: true,
+          noEmit: true,
+          skipLibCheck: true,
+          types: [],
+          baseUrl: "/virtual",
+          paths: {
+            chdf: ["/virtual/node_modules/chdf/index.d.ts"],
+            "chdf/*": ["/virtual/node_modules/chdf/*.d.ts"],
+          },
+        },
+        "/virtual",
+      );
+      const defaultHost = ts.createCompilerHost(parsed.options, true);
+      const host = {
+        ...defaultHost,
+        fileExists: (fileName: string) => files.has(fileName) || defaultHost.fileExists(fileName),
+        directoryExists: (dirName: string) => dirs.has(dirName) || defaultHost.directoryExists?.(dirName) || false,
+        readFile: (fileName: string) => files.get(fileName) ?? defaultHost.readFile(fileName),
+        getSourceFile: (fileName: string, lang: Parameters<typeof ts.createSourceFile>[2]) => {
+          const text = files.get(fileName);
+          if (text !== undefined) return ts.createSourceFile(fileName, text, lang, true);
+          return defaultHost.getSourceFile(fileName, lang);
+        },
+      };
+      const roots = [
+        "/virtual/env.d.ts",
+        ...(extraUploadedDts ? ["/virtual/uploaded.d.ts"] : []),
+        "/virtual/user.ts",
+      ];
+      const prog = ts.createProgram(roots, parsed.options, host);
+      return [
+        ...ts.getPreEmitDiagnostics(prog, prog.getSourceFile("/virtual/env.d.ts")),
+        ...(extraUploadedDts ? ts.getPreEmitDiagnostics(prog, prog.getSourceFile("/virtual/uploaded.d.ts")) : []),
+        ...ts.getPreEmitDiagnostics(prog, prog.getSourceFile("/virtual/user.ts")),
+      ].map((d) => `TS${d.code}: ${ts.flattenDiagnosticMessageText(d.messageText, " ")}`);
+    };
+
+    const customDiags = checkVirtual(
+      customDts,
+      uploadedDts,
+      `
+      const _q = db.analytics.custom_events.filter((r) => r.amount.gt(10)).select("tenant_id", "amount");
+      const _u = uploadedFrame.filter((r) => r.px.gt(200)).select("sym", "px");
+      const _rawCols = uploaded.columns;
+      const _bad = uploadedFrame.select("does_not_exist");
+      `,
+    );
+    assert.equal(customDiags.length, 1, `Expected exactly 1 diagnostic for does_not_exist, got: ${customDiags.join("; ")}`);
+    assert.match(customDiags[0]!, /does_not_exist/);
+
+    const restoredOk = checkVirtual(
+      EXTRA_LIBS["file:///playground.catalog.d.ts"]!,
+      null,
+      `const _ok = db.default.uk_price_paid.select("town", "price");`,
+    );
+    assert.deepEqual(restoredOk, [], `Expected restored Playground catalog to compile cleanly, got: ${restoredOk.join("; ")}`);
+  }
+
+  // 5. Wiring checks in app.ts, editor.ts, and modernized examples
+  const appSrc = readFileSync(resolve(ROOT, "demo/src/app.ts"), "utf8");
+  const editorSrc = readFileSync(resolve(ROOT, "demo/src/editor.ts"), "utf8");
+  assert.match(editorSrc, /setCatalogTypes\(dts: string \| null\): void/);
+  assert.match(editorSrc, /setUploadedTypes\(dts: string \| null\): void/);
+  assert.match(appSrc, /connectionSnapshot\(conn\)/);
+  assert.match(appSrc, /setCatalogTypes\(/);
+  assert.match(appSrc, /setUploadedTypes\(/);
+  assert.match(appSrc, /query-uploaded-btn/);
+  assert.match(appSrc, /clear-uploaded-btn/);
+
+  const chdbEx = readFileSync(resolve(ROOT, "examples/chdb-parquet/index.ts"), "utf8");
+  assert.ok(!chdbEx.includes("${c.dtype}"), "chdb-parquet example must not interpolate c.dtype");
+  assert.match(chdbEx, /\$\{c\.typeText\}/);
+
+  const sealEx = readFileSync(resolve(ROOT, "examples/nextjs-sealed-gateway/seal.ts"), "utf8");
+  const clientEx = readFileSync(resolve(ROOT, "examples/nextjs-sealed-gateway/client.ts"), "utf8");
+  const grafanaEx = readFileSync(resolve(ROOT, "examples/grafana-and-dbt/grafana-proxy.ts"), "utf8");
+  assert.match(sealEx, /serverParams:\s*\["tenant_id"\]/);
+  assert.match(sealEx, /sealedTypesOf\(/);
+  assert.match(clientEx, /createSealedClient<SealedQueries>/);
+  assert.ok(!/\btenant_id\s*:/.test(clientEx), "client.ts must not pass tenant_id");
+  assert.ok(!/\btenantId\b/.test(clientEx), "client.ts must not require tenantId");
+  assert.match(grafanaEx, /createSealedClient<SealedQueries>/);
+  assert.ok(!grafanaEx.includes("resolved-server-side"), "grafana-proxy.ts must not pass dummy tenant_id");
+});
+

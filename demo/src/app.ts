@@ -44,6 +44,7 @@ import {
   unwrapDtype,
   type ColumnInit,
 } from "../../src/result.ts";
+import { connectionSnapshot } from "../../src/connect.ts";
 import { createDirectTransport } from "../../src/transport.ts";
 import { paramText } from "../../src/wire.ts";
 
@@ -85,6 +86,8 @@ import {
   evaluateSafeOffline,
   executeLiveCode,
   executeSafeLive,
+  formatCatalogTypesDts,
+  formatUploadedTypesDts,
   sealFramePreview,
   type CompileOutcome,
   type FormattedSqlSpan,
@@ -747,6 +750,11 @@ class PlaygroundApp {
   #localPassword = "";
   #localUseProxy = isLocalHttpOrigin();
 
+  // Active catalog snapshot (restored to playgroundSnapshot when leaving Local ClickHouse)
+  #activeSnapshot: CatalogSnapshot = playgroundSnapshot;
+  #activeCatalog: Catalog = offlineCatalog;
+  #activeTableMap: ReadonlyMap<string, TableInfo> = snapshotTableMap;
+
   // Lazy connection cache
   #liveConn: Connection | null = null;
   #liveConnKey = "";
@@ -766,6 +774,7 @@ class PlaygroundApp {
   #diagnostics: readonly EditorDiagnostic[] = [];
   #compileOutcome: CompileOutcome | undefined;
   #liveOutcome: LiveRunOutcome | undefined;
+  #uploadedFile: { readonly name: string; readonly table: Table } | null = null;
   #baseTable: Table | null = null;
   #displayTable: Table | null = null;
   #localFilterCol = "";
@@ -882,7 +891,7 @@ class PlaygroundApp {
         this.#compileOutcome = {
           ok: false,
           compileMs: 0,
-          catalogVersion: offlineCatalog.catalogVersion,
+          catalogVersion: this.#activeCatalog.catalogVersion,
           error: { code: "E-IR", message: msg, kind: "chdf" },
         };
         this.#setTelemetryRaw(`Permalink rejected in Safe Mode · ${msg}`, "error");
@@ -1210,6 +1219,8 @@ class PlaygroundApp {
         rows.push(r);
         if (rows.length >= 2000) break;
       }
+      this.#uploadedFile = { name: file.name, table };
+      this.#editor.setUploadedTypes(formatUploadedTypesDts(table, file.name));
       this.#baseTable = table;
       this.#displayTable = table;
       this.#lastQueryTelemetry = null;
@@ -1222,13 +1233,14 @@ class PlaygroundApp {
         rows,
         columns: table.columns,
         meta: table.meta,
-        consoleText: `Loaded ${file.name} locally (${table.numRows} rows × ${table.columns.length} cols, 0 B network)\n${formatTablePreview(table, { maxRows: Math.min(table.numRows, 25) })}`,
+        consoleText: `Loaded ${file.name} locally (${table.numRows} rows × ${table.columns.length} cols, 0 B network) — globals \`uploaded\` and \`uploadedFrame\` ready in editor\n${formatTablePreview(table, { maxRows: Math.min(table.numRows, 25) })}`,
       };
       this.#setTelemetry({
         mode: "local",
         resultRows: table.numRows,
         elapsedMs,
       });
+      this.#compileOffline();
       this.#setActiveTab("results");
       this.#renderResultsPanel();
       this.#renderConsolePanel();
@@ -1486,6 +1498,30 @@ class PlaygroundApp {
 
   // ---- Target & Lazy Connection Management ----------------------------------
 
+  #setActiveSnapshot(next: CatalogSnapshot): void {
+    const isPlayground = next === playgroundSnapshot;
+    if (this.#activeSnapshot === next) return;
+    this.#activeSnapshot = next;
+    this.#activeCatalog = isPlayground ? offlineCatalog : catalog(next);
+    this.#activeTableMap = isPlayground
+      ? snapshotTableMap
+      : new Map(next.tables.map((tb) => [`${tb.database}.${tb.table}`, tb]));
+    this.#editor?.setCatalogTypes(
+      isPlayground ? null : formatCatalogTypesDts(next, { typeName: "Playground", contracts: "chdf", docs: true }),
+    );
+    if (!isPlayground && !next.tables.some((tb) => this.#expandedTables.has(`${tb.database}.${tb.table}`))) {
+      this.#expandedTables.clear();
+      const first = next.tables[0];
+      if (first) this.#expandedTables.add(`${first.database}.${first.table}`);
+    }
+    this.#exposeDevToolsConsole(true);
+    this.#compileOffline();
+    this.#renderRail();
+    if (!this.#elAvailableModal.classList.contains("hidden")) {
+      this.#renderAvailableBody(this.#elAvailableSearch.value);
+    }
+  }
+
   #setTarget(next: TargetKind): void {
     this.#target = next;
     const select = this.#elTopbar.querySelector<HTMLSelectElement>("#target-select")!;
@@ -1495,12 +1531,18 @@ class PlaygroundApp {
       next === "offline"
         ? `Run Snapshot <span class="kbd-hint">${SHORTCUT_RUN}</span>`
         : `Run Live <span class="kbd-hint">${SHORTCUT_RUN}</span>`;
+    if (next === "playground" || next === "offline") {
+      this.#setActiveSnapshot(playgroundSnapshot);
+    }
   }
 
   async #getLiveConnection(): Promise<Connection> {
     if (this.#target === "playground") {
       const key = `playground:${PLAYGROUND_URL}`;
-      if (this.#liveConn && this.#liveConnKey === key) return this.#liveConn;
+      if (this.#liveConn && this.#liveConnKey === key) {
+        this.#setActiveSnapshot(playgroundSnapshot);
+        return this.#liveConn;
+      }
       if (this.#liveConn) {
         await this.#liveConn.disconnect().catch(() => {});
         this.#liveConn = null;
@@ -1515,12 +1557,17 @@ class PlaygroundApp {
       this.#liveConn = conn;
       this.#liveConnKey = key;
       this.#doctorReport = conn.doctor();
+      this.#setActiveSnapshot(playgroundSnapshot);
       return conn;
     }
 
     // Local ClickHouse target
     const key = `local:${this.#localUrl}:${this.#localUser}:${this.#localDatabase}:${this.#localPassword}:${this.#localUseProxy}`;
-    if (this.#liveConn && this.#liveConnKey === key) return this.#liveConn;
+    if (this.#liveConn && this.#liveConnKey === key) {
+      const snap = connectionSnapshot(this.#liveConn);
+      if (snap) this.#setActiveSnapshot(snap);
+      return this.#liveConn;
+    }
     if (this.#liveConn) {
       await this.#liveConn.disconnect().catch(() => {});
       this.#liveConn = null;
@@ -1559,8 +1606,14 @@ class PlaygroundApp {
     this.#liveConnKey = key;
     this.#doctorReport = conn.doctor();
 
+    const snap = connectionSnapshot(conn);
+    if (snap) this.#setActiveSnapshot(snap);
+
     const note = this.#elLocalConnBar.querySelector("#local-conn-note");
-    if (note) note.textContent = `Connected · ClickHouse ${conn.capabilities.serverVersion}`;
+    if (note) {
+      const tblPart = snap ? ` · ${snap.tables.length} tables` : "";
+      note.textContent = `Connected · ClickHouse ${conn.capabilities.serverVersion}${tblPart}`;
+    }
     return conn;
   }
 
@@ -1670,19 +1723,20 @@ class PlaygroundApp {
     const code = this.#editor.getValue();
     const outcome =
       this.#mode === "safe"
-        ? evaluateSafeOffline(code, offlineCatalog, this.#paramValues)
+        ? evaluateSafeOffline(code, this.#activeCatalog, this.#paramValues)
         : evaluateOffline(
             code,
             (tsCode) => this.#editor.transpileSync(tsCode),
-            offlineCatalog,
+            this.#activeCatalog,
             this.#paramValues,
+            this.#uploadedFile?.table ?? null,
           );
     this.#compileOutcome = outcome;
 
     // Update editor caption strip (table + MergeTree sorting key — avoids repeating row count from telemetry)
     if (outcome.primaryTable) {
       const fullName = `${outcome.primaryTable.database}.${outcome.primaryTable.table}`;
-      const tblInfo = snapshotTableMap.get(fullName);
+      const tblInfo = this.#activeTableMap.get(fullName);
       const keyPart = tblInfo?.sortingKey.length ? ` · ORDER BY (${tblInfo.sortingKey.join(", ")})` : "";
       const safePart = this.#mode === "safe" ? " · Safe Mode (no eval)" : "";
       this.#elDatasetLabel.innerHTML = `${escHtml(fullName)}${keyPart ? `<span class="dataset-key">${escHtml(keyPart)}</span>` : ""}${safePart ? `<span class="dataset-key">${escHtml(safePart)}</span>` : ""}`;
@@ -1692,7 +1746,7 @@ class PlaygroundApp {
       this.#elDatasetLabel.title = "Safe Mode (§12.3): no JS eval";
     } else if (this.#mode === "walkthrough") {
       const l = this.#activeLesson();
-      const tblInfo = snapshotTableMap.get(l.table);
+      const tblInfo = this.#activeTableMap.get(l.table);
       const keyPart = tblInfo?.sortingKey.length ? ` · ORDER BY (${tblInfo.sortingKey.join(", ")})` : "";
       this.#elDatasetLabel.innerHTML = `${escHtml(l.table)}${keyPart ? `<span class="dataset-key">${escHtml(keyPart)}</span>` : ""}`;
       this.#elDatasetLabel.title = `${l.table}${keyPart}`;
@@ -1795,6 +1849,7 @@ class PlaygroundApp {
           budget,
           useCache: this.#cacheEnabled,
           signal: this.#abortCtrl.signal,
+          uploadedTable: this.#uploadedFile?.table ?? null,
           onProgress: (p) => {
             lastProgress = p;
             updateStreamingBar();
@@ -2253,7 +2308,7 @@ class PlaygroundApp {
     } else {
       this.#elRailHeader.innerHTML = `
         <span style="font-size:12px;font-weight:500;color:var(--ink-primary)">Catalog &amp; Recipes</span>
-        <span class="rail-progress">${playgroundSnapshot.tables.length} tables</span>
+        <span class="rail-progress">${this.#activeSnapshot.tables.length} tables</span>
       `;
     }
 
@@ -2426,18 +2481,24 @@ class PlaygroundApp {
 
   #renderSchemaAndRecipesBody(): void {
     this.#elRailBody.className = "rail-body rail-body-scroll";
-    const tables: readonly TableInfo[] = [...playgroundSnapshot.tables].sort((a, b) => {
+    const tables: readonly TableInfo[] = [...this.#activeSnapshot.tables].sort((a, b) => {
       const ra = a.rows ? BigInt(a.rows) : 0n;
       const rb = b.rows ? BigInt(b.rows) : 0n;
-      return rb > ra ? 1 : rb < ra ? -1 : a.table.localeCompare(b.table);
+      return rb > ra ? 1 : rb < ra ? -1 : a.database.localeCompare(b.database) || a.table.localeCompare(b.table);
     });
+    const isPlayground = this.#activeSnapshot === playgroundSnapshot;
+    const formatDbProp = (name: string): string =>
+      /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) ? `.${name}` : `[${JSON.stringify(name)}]`;
 
-    const tablesHtml = tables
+    const tablesHtml = tables.length === 0
+      ? `<div class="prov-empty">No tables found in this catalog.</div>`
+      : tables
       .map((tbl) => {
         const key = `${tbl.database}.${tbl.table}`;
         const open = this.#expandedTables.has(key);
         const rowsLabel = formatTableRowCount(tbl.rows);
         const sk = tbl.sortingKey.length ? `ORDER BY (${tbl.sortingKey.join(", ")})` : tbl.engine;
+        const displayName = isPlayground && tbl.database === "default" ? tbl.table : `${tbl.database}.${tbl.table}`;
         const colsHtml = open
           ? `
             <div class="schema-cols">
@@ -2445,7 +2506,7 @@ class PlaygroundApp {
             </div>
             <div class="schema-starter-row">
               <span class="schema-col-count">${tbl.columns.length} cols</span>
-              <button type="button" class="btn btn-sm" data-table-starter="${escHtml(tbl.table)}">Open starter query</button>
+              <button type="button" class="btn btn-sm" data-table-db="${escHtml(tbl.database)}" data-table-starter="${escHtml(tbl.table)}">Open starter query</button>
             </div>
           `
           : "";
@@ -2454,7 +2515,7 @@ class PlaygroundApp {
           <div class="schema-table-item">
             <button type="button" class="schema-table-head" data-toggle-table="${escHtml(key)}" aria-expanded="${open}">
               <span class="schema-table-top">
-                <span class="schema-table-name">${escHtml(tbl.table)}</span>
+                <span class="schema-table-name">${escHtml(displayName)}</span>
                 <span class="schema-table-rows">${escHtml(rowsLabel)}</span>
               </span>
               <span class="schema-table-key" title="${escHtml(sk)}">${escHtml(sk)}</span>
@@ -2477,8 +2538,12 @@ class PlaygroundApp {
       `,
     ).join("");
 
+    const tablesHeading = isPlayground
+      ? "Playground Tables"
+      : `Connected Tables (${escHtml(this.#activeSnapshot.serverVersion)})`;
+
     this.#elRailBody.innerHTML = `
-      <div class="rail-section-title">Playground Tables</div>
+      <div class="rail-section-title">${tablesHeading}</div>
       <div class="schema-table-list">${tablesHtml}</div>
       <div class="rail-section-title" style="margin-top:8px">Starter Recipes</div>
       <div class="recipe-list">${recipesHtml}</div>
@@ -2497,8 +2562,9 @@ class PlaygroundApp {
       el.addEventListener("click", () => {
         const col = el.dataset["insertCol"]!;
         const tbl = el.dataset["insertTable"]!;
+        const dbName = el.dataset["insertDb"] ?? "default";
         if (!this.#editor.getValue().trim()) {
-          this.#editor.setValue(`db.default.${tbl}\n  .select(${JSON.stringify(col)})\n  .limit(10)`);
+          this.#editor.setValue(`db${formatDbProp(dbName)}${formatDbProp(tbl)}\n  .select(${JSON.stringify(col)})\n  .limit(10)`);
           this.#compileOffline();
         } else {
           this.#editor.insertText(col);
@@ -2509,9 +2575,10 @@ class PlaygroundApp {
     this.#elRailBody.querySelectorAll<HTMLButtonElement>("[data-table-starter]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const tblName = btn.dataset["tableStarter"]!;
-        const tblInfo = playgroundSnapshot.tables.find((tb) => tb.table === tblName);
+        const dbName = btn.dataset["tableDb"] ?? "default";
+        const tblInfo = this.#activeSnapshot.tables.find((tb) => tb.database === dbName && tb.table === tblName);
         const firstCols = (tblInfo?.columns.slice(0, 5).map((c) => JSON.stringify(c.name)) ?? []).join(", ");
-        this.#editor.setValue(`db.default.${tblName}\n  .select(${firstCols})\n  .limit(10)`);
+        this.#editor.setValue(`db${formatDbProp(dbName)}${formatDbProp(tblName)}\n  .select(${firstCols})\n  .limit(10)`);
         this.#compileOffline();
       });
     });
@@ -2535,7 +2602,7 @@ class PlaygroundApp {
           .join(" · ")}${closedVals.length > 5 ? ` · +${closedVals.length - 5}` : ""}</div>`
       : "";
     return `
-      <div class="schema-col-row" data-insert-col="${escHtml(col.name)}" data-insert-table="${escHtml(tbl.table)}" title="${escHtml(`${col.name}: ${col.typeText}`)} — click to insert">
+      <div class="schema-col-row" data-insert-db="${escHtml(tbl.database)}" data-insert-col="${escHtml(col.name)}" data-insert-table="${escHtml(tbl.table)}" title="${escHtml(`${col.name}: ${col.typeText}`)} — click to insert">
         <div class="schema-col-line">
           <span class="schema-col-name">${escHtml(col.name)}${keyTag}</span>
           <span class="schema-col-type">${escHtml(badge.short)}</span>
@@ -2712,17 +2779,58 @@ class PlaygroundApp {
 
   // ---- Results Panel --------------------------------------------------------
 
+  #renderUploadBannerHtml(): string {
+    if (!this.#uploadedFile) return "";
+    const { name, table } = this.#uploadedFile;
+    return `<div class="discovery-banner upload-banner" data-testid="upload-banner">
+      <span>uploaded: <code>${escHtml(name)}</code></span>
+      <span>·</span>
+      <span>${table.numRows.toLocaleString("en-US")} rows × ${table.columns.length} cols</span>
+      <span>·</span>
+      <span>globals: <code>uploaded</code>, <code>uploadedFrame</code></span>
+      <span style="margin-left:auto;display:inline-flex;gap:8px;align-items:center">
+        <button type="button" class="btn btn-sm" data-testid="query-uploaded-btn" id="query-uploaded-btn">Query uploaded file</button>
+        <button type="button" class="link-btn" data-testid="clear-uploaded-btn" id="clear-uploaded-btn">Clear</button>
+      </span>
+    </div>`;
+  }
+
+  #wireUploadBanner(): void {
+    this.#elPanelResults.querySelector("#query-uploaded-btn")?.addEventListener("click", () => {
+      if (!this.#uploadedFile) return;
+      if (this.#mode === "safe") {
+        this.#setWorkspaceMode("scratchpad", false);
+      }
+      const cols = this.#uploadedFile.table.columns.slice(0, 6).map((c) => JSON.stringify(c.name));
+      const snippet = cols.length > 0
+        ? `uploadedFrame\n  .select(${cols.join(", ")})\n  .limit(25)`
+        : `uploadedFrame.limit(25)`;
+      this.#editor.setValue(snippet);
+      this.#editor.focus();
+      this.#compileOffline();
+    });
+    this.#elPanelResults.querySelector("#clear-uploaded-btn")?.addEventListener("click", () => {
+      this.#uploadedFile = null;
+      this.#editor.setUploadedTypes(null);
+      this.#compileOffline();
+      this.#renderResultsPanel();
+    });
+  }
+
   #renderResultsPanel(): void {
     const live = this.#liveOutcome;
     const compile = this.#compileOutcome;
+    const uploadBannerHtml = this.#renderUploadBannerHtml();
 
     if (!live) {
       if (compile && !compile.ok && compile.error) {
-        this.#elPanelResults.innerHTML = this.#renderErrorBox(compile.error, false);
+        this.#elPanelResults.innerHTML = `${uploadBannerHtml}${this.#renderErrorBox(compile.error, false)}`;
+        if (uploadBannerHtml) this.#wireUploadBanner();
         return;
       }
       const modeAction = this.#target === "offline" ? "Run Snapshot" : `Run Live (${SHORTCUT_RUN})`;
       this.#elPanelResults.innerHTML = `
+        ${uploadBannerHtml}
         <div class="empty-state">
           <div class="empty-title">Compiled offline with zero network traffic.</div>
           <div class="empty-sub">Inspect the generated ClickHouse SQL, schema strip, and guardrails right away — press <strong>${escHtml(modeAction)}</strong> to execute against ${this.#target === "playground" ? "play.clickhouse.com" : this.#target === "local" ? escHtml(this.#localUrl) : "the offline snapshot"}, or drop a local <code>.csv</code>, <code>.tsv</code>, <code>.json</code>, <code>.ndjson</code>, or <code>.arrow</code> file here for client-side <code>toLocal()</code> analysis.</div>
@@ -2732,6 +2840,7 @@ class PlaygroundApp {
           </div>
         </div>
       `;
+      if (uploadBannerHtml) this.#wireUploadBanner();
       this.#elPanelResults.querySelector("#empty-run-btn")?.addEventListener("click", () => void this.#runCurrent());
       this.#elPanelResults.querySelector("#empty-import-btn")?.addEventListener("click", () => this.#openLocalFilePicker());
       return;
@@ -2740,7 +2849,8 @@ class PlaygroundApp {
     if (!live.ok && live.error) {
       const showOfflineSwitch =
         this.#target !== "offline" && isTransientOrRateLimitError(live.error.code, live.error.message);
-      this.#elPanelResults.innerHTML = this.#renderErrorBox(live.error, showOfflineSwitch);
+      this.#elPanelResults.innerHTML = `${uploadBannerHtml}${this.#renderErrorBox(live.error, showOfflineSwitch)}`;
+      if (uploadBannerHtml) this.#wireUploadBanner();
       this.#elPanelResults.querySelector("#switch-offline-btn")?.addEventListener("click", () => {
         this.#setTarget("offline");
         this.#runOfflineSnapshot();
@@ -2749,7 +2859,8 @@ class PlaygroundApp {
     }
 
     if (live.kind === "explain" && live.text !== undefined) {
-      this.#elPanelResults.innerHTML = `<pre class="console-pre">${escHtml(live.text)}</pre>`;
+      this.#elPanelResults.innerHTML = `${uploadBannerHtml}<pre class="console-pre">${escHtml(live.text)}</pre>`;
+      if (uploadBannerHtml) this.#wireUploadBanner();
       return;
     }
 
@@ -2781,11 +2892,13 @@ class PlaygroundApp {
     const localBarHtml = showLocalBar ? this.#renderLocalBarHtml() : `<div class="local-bar hidden" data-testid="local-bar"></div>`;
 
     this.#elPanelResults.innerHTML = `
+      ${uploadBannerHtml}
       ${bannerHtml}
       ${localBarHtml}
       <div class="table-scroll" id="results-table-scroll"></div>
     `;
 
+    if (uploadBannerHtml) this.#wireUploadBanner();
     if (showLocalBar) this.#wireLocalBar();
     this.#renderResultsTableOnly();
   }
@@ -3997,7 +4110,7 @@ class PlaygroundApp {
 
     // 3. Catalog Tables & their columns
     const primaryTbl = this.#compileOutcome?.primaryTable?.table;
-    const sortedTables = [...playgroundSnapshot.tables].sort((a, b) => {
+    const sortedTables = [...this.#activeSnapshot.tables].sort((a, b) => {
       if (a.table === primaryTbl) return -1;
       if (b.table === primaryTbl) return 1;
       const ra = a.rows ? BigInt(a.rows) : 0n;
@@ -4212,8 +4325,8 @@ class PlaygroundApp {
 
   // ---- Browser DevTools Console REPL (`window.chdf` + top-level globals) ----
 
-  #exposeDevToolsConsole(): void {
-    const repl = createDevToolsRepl(offlineCatalog, {
+  #exposeDevToolsConsole(quiet = false): void {
+    const repl = createDevToolsRepl(this.#activeCatalog, {
       getLiveConnection: async () => {
         if (this.#target === "offline") {
           throw new Error(
@@ -4240,10 +4353,11 @@ class PlaygroundApp {
     win["chdf"] = repl;
 
     // Attach convenient top-level globals without overwriting any existing browser Window properties.
+    // On quiet snapshot refreshes, also update `db` and `conn` so DevTools matches the active server.
     const skipTopLevel = new Set(["lastTable", "lastSql", "lastPlan", "code"]);
     for (const [key, value] of Object.entries(repl)) {
       if (skipTopLevel.has(key)) continue;
-      if (!(key in win)) {
+      if (!(key in win) || (quiet && (key === "db" || key === "conn"))) {
         try {
           win[key] = value;
         } catch {
@@ -4252,7 +4366,7 @@ class PlaygroundApp {
       }
     }
 
-    if (typeof console !== "undefined" && typeof console.info === "function") {
+    if (!quiet && typeof console !== "undefined" && typeof console.info === "function") {
       console.info(
         [
           `chdf ${CHDF_VERSION} DevTools Console ready (frames are lazy per L1 — await a terminal to run live):`,
