@@ -5296,6 +5296,18 @@ function wireProjectExpr(expr: string, rt: RType, depth = 0): string {
   return expr;
 }
 
+/** Internal capture populated by `print()` when caching compiled plan templates (Wave C2, #711). */
+export interface PrintCapture {
+  printerParams: readonly BoundParam[];
+  relativeResolved: readonly BoundParam[];
+}
+
+const freezeVal = (v: unknown): unknown => (Array.isArray(v) ? Object.freeze(v.map(freezeVal)) : v);
+export const freezeParam = (p: BoundParam): BoundParam =>
+  Object.isFrozen(p) && (!Array.isArray(p.value) || Object.isFrozen(p.value))
+    ? p
+    : Object.freeze({ ...p, value: freezeVal(p.value) as Canonical });
+
 /**
  * Passes 3 to 5, as far as they go: the SQL of a plan that pass 1 has bound. Nothing here refuses a plan. Where pass 2 rewrote
  * it, `written` is the plan as written, as pass 1 bound it: its hash and its ledger are the query's, and the source map speaks of it.
@@ -5309,6 +5321,7 @@ export function print(
   checks: readonly CompiledCheck[] = [],
   live?: ReadonlyMap<PlanNode, ReadonlySet<string>>,
   pushBounds = true,
+  capture?: PrintCapture,
 ): Compiled {
   const printer = new Printer(bound, written?.bound.root, written?.origin, live, pushBounds);
   const { sql, spans } = render(printer.build(bound.root));
@@ -5326,11 +5339,14 @@ export function print(
   // Ordered by name, so that the bytes depend on the plan and not on the order the printer met its parts in (L15).
   const relative = [...printer.relative.values()].sort((a, b) => (a.name < b.name ? -1 : 1));
   const asOf = now === undefined ? undefined : snapped(now, quantize);
-  const freezeVal = (v: unknown): unknown => (Array.isArray(v) ? Object.freeze(v.map(freezeVal)) : v);
-  const freezeParam = (p: BoundParam): BoundParam =>
-    Object.isFrozen(p) && (!Array.isArray(p.value) || Object.isFrozen(p.value))
-      ? p
-      : Object.freeze({ ...p, value: freezeVal(p.value) as Canonical });
+  const frozenPrinterParams = capture ? Object.freeze(printer.params.map(freezeParam)) : undefined;
+  const frozenRelativeResolved = capture
+    ? Object.freeze((asOf === undefined ? [] : relative.map((one) => resolved(one, asOf))).map(freezeParam))
+    : undefined;
+  if (capture) {
+    capture.printerParams = frozenPrinterParams!;
+    capture.relativeResolved = frozenRelativeResolved!;
+  }
   const sourceSettings = collectSourceSettings(root);
   const hashInput = quantize || sourceSettings.length
     ? {
@@ -5340,6 +5356,7 @@ export function print(
         ...(sourceSettings.length ? { settings: sourceSettings } : {}),
       }
     : { irVersion: IR_VERSION, root };
+  const baseBoundParams = (written?.bound ?? bound).params;
   const out: Compiled = {
     // The hash of the plan as `toIR()` finishes it: a cached frame's grid (spec §11.3) and hoisted source settings (decision 0180) are in it.
     planHash: planHash(hashInput),
@@ -5350,7 +5367,9 @@ export function print(
     codec,
     // The parameters a user named, in the order of the plan as written: pass 2 changes no more than where they stand (`confirm`).
     params: Object.freeze(
-      [...printer.params, ...(written?.bound ?? bound).params, ...(asOf === undefined ? [] : relative.map((one) => resolved(one, asOf)))].map(freezeParam),
+      capture
+        ? [...frozenPrinterParams!, ...baseBoundParams.map(freezeParam), ...frozenRelativeResolved!]
+        : [...printer.params, ...baseBoundParams, ...(asOf === undefined ? [] : relative.map((one) => resolved(one, asOf)))].map(freezeParam),
     ),
     unbound: Object.freeze((written?.bound ?? bound).unbound.map((u) => (Object.isFrozen(u) ? u : Object.freeze(u)))),
     settings: sourceSettings,
