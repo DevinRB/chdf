@@ -2175,22 +2175,27 @@ test("L8, L9, L13, L15, S26, S27 [fixture]: (#672, decision 0224) cross-type isI
 
 test("S8, L8, L9 [fixture]: unionColType() keeps Tuple/JSON nullability commutative and #castFullKey() avoids CAST(... AS Nullable(Tuple(...))) (#702, decision 0229)", async () => {
   const { resolveUnionSchema, unionColType } = await import("../src/types.ts");
-  const pos32 = t.Tuple(t.Int32, t.String).rt;
-  const pos64 = t.Tuple(t.Int64, t.String).rt;
+  type Rt = import("../src/types.ts").RType;
+  const rtOf = (spec: unknown): Rt => (spec as { readonly rt: Rt }).rt;
+  const pos32 = rtOf(t.Tuple(t.Int32, t.String));
+  const pos64 = rtOf(t.Tuple(t.Int64, t.String));
   const nPos32 = Object.freeze({ ...pos32, nullable: true });
   const nPos64 = Object.freeze({ ...pos64, nullable: true });
-  const named32 = t.Tuple({ a: t.Int32, b: t.String }).rt;
+  const named32 = rtOf(t.Tuple({ a: t.Int32, b: t.String }));
   const nNamed32 = Object.freeze({ ...named32, nullable: true });
-  const named64 = t.Tuple({ a: t.Int64, b: t.String }).rt;
-  const nJson = Object.freeze({ ...t.JSON.rt, nullable: true });
-  const nArr = Object.freeze({ ...t.Array(t.Int32).rt, nullable: true });
-  const nMap = Object.freeze({ ...t.Map(t.String, t.Int32).rt, nullable: true });
+  const named64 = rtOf(t.Tuple({ a: t.Int64, b: t.String }));
+  const jsonRt = rtOf(t.JSON);
+  const nJson = Object.freeze({ ...jsonRt, nullable: true });
+  const arr32 = rtOf(t.Array(t.Int32));
+  const nArr = Object.freeze({ ...arr32, nullable: true });
+  const map32 = rtOf(t.Map(t.String, t.Int32));
+  const nMap = Object.freeze({ ...map32, nullable: true });
 
   // Identical Tuple/JSON + Nullable(...) are commutative and keep RType.text unwrapped.
   for (const [label, a, b, expectedText] of [
     ["pos tuple", pos32, nPos32, "Tuple(Int32, String)"],
     ["named tuple", named32, nNamed32, "Tuple(a Int32, b String)"],
-    ["json", t.JSON.rt, nJson, "JSON"],
+    ["json", jsonRt, nJson, "JSON"],
   ] as const) {
     const ab = unionColType(a, b);
     const ba = unionColType(b, a);
@@ -2215,9 +2220,9 @@ test("S8, L8, L9 [fixture]: unionColType() keeps Tuple/JSON nullability commutat
   }
 
   // Array and Map remain non-nullable even if one side carries nullable: true.
-  const arrM = unionColType(nArr, t.Array(t.Int32).rt);
+  const arrM = unionColType(nArr, arr32);
   assert.ok(typeof arrM !== "string" && arrM.nullable === false);
-  const mapM = unionColType(nMap, t.Map(t.String, t.Int32).rt);
+  const mapM = unionColType(nMap, map32);
   assert.ok(typeof mapM !== "string" && mapM.nullable === false);
 
   // resolveUnionSchema preserves nullable: true even alongside a missing branch.

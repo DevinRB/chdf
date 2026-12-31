@@ -206,6 +206,7 @@ import {
   type TTime,
   type TTuple,
   type TypeText,
+  type UnionByName,
   type Val,
   type ValidatedAnalyticalRequest,
   type ValidationIssue,

@@ -254,8 +254,7 @@ export function specOf(d: ChDtype): TypeSpecImpl | undefined {
     case "nullable": {
       const inner = specOf(d.inner);
       if (!inner) return undefined;
-      if (inner.rt.nullable) return inner;
-      if (inner.rt.kind === "tuple" || inner.rt.kind === "json") {
+      if (!inner.rt.nullable && (inner.rt.kind === "tuple" || inner.rt.kind === "json")) {
         return Object.freeze({ text: `Nullable(${inner.text})`, rt: nullable(inner.rt, true) });
       }
       return t.Nullable(inner as never);
