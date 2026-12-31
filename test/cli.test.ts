@@ -29,7 +29,7 @@ function captureIo(): { readonly io: CliIo; readonly out: string[]; readonly err
 }
 
 function typecheckScaffold(dir: string): readonly ts.Diagnostic[] {
-  const tsconfigPath = join(dir, "tsconfig.chdf.json");
+  const tsconfigPath = join(dir, "tsconfig.json");
   const rawConfig = JSON.parse(readFileSync(tsconfigPath, "utf8")) as {
     readonly compilerOptions: Record<string, unknown>;
     readonly include: readonly string[];
@@ -44,17 +44,20 @@ function typecheckScaffold(dir: string): readonly ts.Diagnostic[] {
   );
   assert.deepEqual(parsed.errors, []);
   const exampleFile = join(dir, "chdf.example.ts");
-  const typesFile = join(dir, "catalog.d.ts");
-  const program = ts.createProgram([exampleFile, typesFile], {
+  const catalogFile = join(dir, "catalog.ts");
+  const program = ts.createProgram([exampleFile, catalogFile], {
     ...parsed.options,
     skipLibCheck: true,
     typeRoots: [resolve(ROOT, "node_modules/@types")],
     types: ["node"],
   });
-  return ts.getPreEmitDiagnostics(program, program.getSourceFile(exampleFile));
+  return [
+    ...ts.getPreEmitDiagnostics(program, program.getSourceFile(catalogFile)),
+    ...ts.getPreEmitDiagnostics(program, program.getSourceFile(exampleFile)),
+  ];
 }
 
-test("§3.2, §4.6 [fixture]: chdf init scaffolds catalog.json, catalog.d.ts, chdf.example.ts, and tsconfig.chdf.json offline", async () => {
+test("§3.2, §4.6 [fixture]: chdf init scaffolds catalog.ts, chdf.example.ts, and tsconfig.json offline", async () => {
   const work = mkdtempSync(join(tmpdir(), "chdf-init-"));
   const targetDir = join(work, "starter");
   try {
@@ -63,52 +66,53 @@ test("§3.2, §4.6 [fixture]: chdf init scaffolds catalog.json, catalog.d.ts, ch
     assert.equal(code, 0, res.err.join("\n"));
     const stdout = res.out.join("\n");
     assert.match(stdout, /Initialized chdf starter project/);
-    assert.match(stdout, /wrote catalog\.json/);
-    assert.match(stdout, /wrote catalog\.d\.ts/);
+    assert.match(stdout, /wrote catalog\.ts/);
     assert.match(stdout, /wrote chdf\.example\.ts/);
-    assert.match(stdout, /wrote tsconfig\.chdf\.json/);
+    assert.match(stdout, /wrote tsconfig\.json/);
+    assert.equal(existsSync(join(targetDir, "catalog.json")), false);
+    assert.equal(existsSync(join(targetDir, "catalog.d.ts")), false);
+    assert.equal(existsSync(join(targetDir, "tsconfig.chdf.json")), false);
 
-    // 1. catalog.json is a valid CatalogSnapshot accepted synchronously by catalog()
-    const snapshot = JSON.parse(readFileSync(join(targetDir, "catalog.json"), "utf8")) as CatalogSnapshot;
-    assert.equal(snapshot.pulledAt, "2026-12-13T00:00:00Z");
-    assert.equal(snapshot.tables.length, 1);
-    assert.equal(snapshot.tables[0]!.database, "default");
-    assert.equal(snapshot.tables[0]!.table, "uk_price_paid");
-    const cat = catalog(snapshot);
-    assert.ok(cat.info().tables.some((tb) => tb.table === "uk_price_paid"));
+    // 1. catalog.ts is a self-contained module exporting Chdf, snapshot, db, and connectCatalog()
+    const catalogTs = readFileSync(join(targetDir, "catalog.ts"), "utf8");
+    assert.match(catalogTs, /export type Chdf =/);
+    assert.match(catalogTs, /uk_price_paid:/);
+    assert.match(catalogTs, /readonly town:/);
+    assert.match(catalogTs, /readonly price:/);
+    assert.match(catalogTs, /"pulledAt": "2026-12-13T00:00:00Z"/);
+    assert.match(catalogTs, /export const snapshot: CatalogSnapshot =/);
+    assert.match(catalogTs, /export const db: Catalog<Chdf>\["db"\] =/);
+    assert.match(catalogTs, /export function connectCatalog\(/);
 
-    // 2. catalog.d.ts declares Chdf with uk_price_paid column types
-    const dts = readFileSync(join(targetDir, "catalog.d.ts"), "utf8");
-    assert.match(dts, /export type Chdf =/);
-    assert.match(dts, /uk_price_paid:/);
-    assert.match(dts, /readonly town:/);
-    assert.match(dts, /readonly price:/);
-
-    // 3. tsconfig.chdf.json wires @chdf/chdf/ts-plugin
-    const tsconfig = JSON.parse(readFileSync(join(targetDir, "tsconfig.chdf.json"), "utf8")) as {
-      readonly compilerOptions: { readonly plugins: readonly { readonly name: string; readonly catalog: string }[] };
+    // 2. tsconfig.json enables strict mode and wires @chdf/chdf/ts-plugin
+    const tsconfig = JSON.parse(readFileSync(join(targetDir, "tsconfig.json"), "utf8")) as {
+      readonly compilerOptions: {
+        readonly strict: boolean;
+        readonly plugins: readonly { readonly name: string }[];
+      };
       readonly include: readonly string[];
     };
+    assert.equal(tsconfig.compilerOptions.strict, true);
     assert.equal(tsconfig.compilerOptions.plugins[0]!.name, "@chdf/chdf/ts-plugin");
-    assert.equal(tsconfig.compilerOptions.plugins[0]!.catalog, "./catalog.json");
-    assert.deepEqual(tsconfig.include, ["./chdf.example.ts", "./catalog.d.ts"]);
+    assert.deepEqual(tsconfig.include, ["./chdf.example.ts", "./catalog.ts"]);
 
-    // 4. chdf.example.ts has complete imports, type-checks against src/index.ts + catalog.d.ts, and compiles via chdf check
+    // 3. chdf.example.ts imports catalog.ts, demonstrates .sql().format() and .show(), type-checks, and compiles via chdf check
     const exampleSrc = readFileSync(join(targetDir, "chdf.example.ts"), "utf8");
+    assert.match(exampleSrc, /from "\.\/catalog\.ts"/);
     assert.match(exampleSrc, /https:\/\/play\.clickhouse\.com/);
-    assert.match(exampleSrc, /connect<Chdf>/);
-    assert.match(exampleSrc, /catalog<Chdf>/);
-    assert.match(exampleSrc, /\.collect\(\)/);
+    assert.match(exampleSrc, /connectCatalog\(/);
+    assert.match(exampleSrc, /\.sql\(\)\.format\(\)/);
+    assert.match(exampleSrc, /table\.show\(\)/);
 
     const diags = typecheckScaffold(targetDir).map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n"));
     assert.deepEqual(diags, [], `Expected starter project to type-check without errors:\n${diags.join("\n")}`);
 
-    const checkCopy = join(targetDir, "chdf.check.ts");
-    writeFileSync(
-      checkCopy,
-      exampleSrc.replaceAll('"@chdf/chdf"', JSON.stringify(resolve(ROOT, "src/index.ts").replace(/\\/g, "/"))),
-      "utf8",
-    );
+    const indexSpec = JSON.stringify(resolve(ROOT, "src/index.ts").replace(/\\/g, "/"));
+    const checkDir = join(work, "check-copy");
+    mkdirSync(checkDir, { recursive: true });
+    writeFileSync(join(checkDir, "catalog.ts"), catalogTs.replaceAll('"@chdf/chdf"', indexSpec), "utf8");
+    const checkCopy = join(checkDir, "chdf.example.ts");
+    writeFileSync(checkCopy, exampleSrc.replaceAll('"@chdf/chdf"', indexSpec), "utf8");
     const checkRes = captureIo();
     assert.equal(await runCli(["check", checkCopy, "--json"], checkRes.io), 0, checkRes.err.join("\n"));
     const checkJson = JSON.parse(checkRes.out.join("\n")) as { readonly ok: number; readonly failed: number; readonly queries: readonly { readonly alias: string }[] };
@@ -116,7 +120,7 @@ test("§3.2, §4.6 [fixture]: chdf init scaffolds catalog.json, catalog.d.ts, ch
     assert.equal(checkJson.failed, 0);
     assert.equal(checkJson.queries[0]!.alias, "topTowns");
 
-    // 5. Positional directory + custom --url and --type-name work cleanly offline
+    // 4. Positional directory + custom --url and --type-name work cleanly offline with scoped npx @chdf/chdf next steps
     const customDir = join(work, "custom");
     const customRes = captureIo();
     assert.equal(
@@ -124,13 +128,16 @@ test("§3.2, §4.6 [fixture]: chdf init scaffolds catalog.json, catalog.d.ts, ch
       0,
       customRes.err.join("\n"),
     );
-    assert.match(readFileSync(join(customDir, "catalog.d.ts"), "utf8"), /export type Warehouse =/);
+    const customCatalog = readFileSync(join(customDir, "catalog.ts"), "utf8");
+    assert.match(customCatalog, /export type Warehouse =/);
+    assert.match(customCatalog, /Promise<Connection<Warehouse>>/);
     const customExample = readFileSync(join(customDir, "chdf.example.ts"), "utf8");
     assert.match(customExample, /https:\/\/analytics\.example\.com:8443/);
-    assert.match(customExample, /connect<Warehouse>/);
-    assert.match(customRes.out.join("\n"), /npx chdf pull --url https:\/\/analytics\.example\.com:8443/);
+    assert.match(customExample, /connectCatalog\(/);
+    assert.match(customRes.out.join("\n"), /npx @chdf\/chdf pull --url https:\/\/analytics\.example\.com:8443 --module catalog\.ts --type-name Warehouse/);
+    assert.match(customRes.out.join("\n"), /npx @chdf\/chdf check /);
 
-    // 6. Invalid --type-name fails cleanly with E-TYPE
+    // 5. Invalid --type-name fails cleanly with E-TYPE
     const badType = captureIo();
     assert.equal(await runCli(["init", "--dir", join(work, "bad"), "--type-name", "not-valid"], badType.io), 1);
     assert.match(badType.err.join("\n"), /E-TYPE.*--type-name/);
@@ -139,7 +146,7 @@ test("§3.2, §4.6 [fixture]: chdf init scaffolds catalog.json, catalog.d.ts, ch
   }
 });
 
-test("§3.2 [fixture]: chdf init refuses to overwrite existing files unless --force, and --dry-run writes nothing", async () => {
+test("§3.2 [fixture]: chdf init preserves existing tsconfig.json, refuses to overwrite catalog.ts unless --force, and --dry-run writes nothing", async () => {
   const work = mkdtempSync(join(tmpdir(), "chdf-init-guard-"));
   const targetDir = join(work, "proj");
   const untouchedDir = join(work, "preview");
@@ -149,41 +156,84 @@ test("§3.2 [fixture]: chdf init refuses to overwrite existing files unless --fo
     assert.equal(await runCli(["init", "--dir", untouchedDir, "--dry-run"], dryRes.io), 0, dryRes.err.join("\n"));
     const dryOut = dryRes.out.join("\n");
     assert.match(dryOut, /Dry run \(no files written\)/);
-    assert.match(dryOut, /create\s+.*catalog\.json/);
+    assert.match(dryOut, /create\s+.*catalog\.ts/);
     assert.match(dryOut, /create\s+.*chdf\.example\.ts/);
+    assert.match(dryOut, /create\s+.*tsconfig\.json/);
     assert.equal(existsSync(untouchedDir), false, "--dry-run must not create directories or files");
 
-    // 2. Partial collision refuses without overwriting or creating remaining files
+    // 2. Existing tsconfig.json alone is skipped/preserved (not overwritten or rejected)
+    const existingTsconfig = '{\n  "compilerOptions": { "strict": true, "customFlag": true }\n}\n';
     mkdirSync(targetDir, { recursive: true });
-    writeFileSync(join(targetDir, "catalog.json"), '{"keep":true}\n', "utf8");
+    writeFileSync(join(targetDir, "tsconfig.json"), existingTsconfig, "utf8");
+
+    const withTsconfig = captureIo();
+    assert.equal(await runCli(["init", "--dir", targetDir], withTsconfig.io), 0, withTsconfig.err.join("\n"));
+    assert.match(withTsconfig.out.join("\n"), /skipped tsconfig\.json \(already exists\)/);
+    assert.equal(readFileSync(join(targetDir, "tsconfig.json"), "utf8"), existingTsconfig);
+    assert.equal(existsSync(join(targetDir, "catalog.ts")), true);
+    assert.equal(existsSync(join(targetDir, "chdf.example.ts")), true);
+
+    // 3. Existing catalog.ts refuses without overwriting unless --force
+    rmSync(join(targetDir, "chdf.example.ts"));
+    writeFileSync(join(targetDir, "catalog.ts"), "// keep me\n", "utf8");
 
     const blocked = captureIo();
     assert.equal(await runCli(["init", "--dir", targetDir], blocked.io), 1);
-    assert.match(blocked.err.join("\n"), /E-TYPE.*Refusing to overwrite.*catalog\.json/);
+    assert.match(blocked.err.join("\n"), /E-TYPE.*Refusing to overwrite.*catalog\.ts/);
     assert.match(blocked.err.join("\n"), /--force/);
-    assert.equal(readFileSync(join(targetDir, "catalog.json"), "utf8"), '{"keep":true}\n');
+    assert.equal(readFileSync(join(targetDir, "catalog.ts"), "utf8"), "// keep me\n");
     assert.equal(existsSync(join(targetDir, "chdf.example.ts")), false);
 
-    // 3. --dry-run also reports collision unless --force
+    // 4. --dry-run also reports collision unless --force
     const dryBlocked = captureIo();
     assert.equal(await runCli(["init", "--dir", targetDir, "--dry-run"], dryBlocked.io), 1);
-    assert.match(dryBlocked.err.join("\n"), /Refusing to overwrite.*catalog\.json/);
+    assert.match(dryBlocked.err.join("\n"), /Refusing to overwrite.*catalog\.ts/);
 
-    // 4. --dry-run with --force previews overwrite without modifying catalog.json
+    // 5. --dry-run with --force previews overwrite for catalog.ts and skip for tsconfig.json
     const dryForce = captureIo();
     assert.equal(await runCli(["init", "--dir", targetDir, "--force", "--dry-run"], dryForce.io), 0, dryForce.err.join("\n"));
-    assert.match(dryForce.out.join("\n"), /overwrite\s+.*catalog\.json/);
+    assert.match(dryForce.out.join("\n"), /overwrite\s+.*catalog\.ts/);
     assert.match(dryForce.out.join("\n"), /create\s+.*chdf\.example\.ts/);
-    assert.equal(readFileSync(join(targetDir, "catalog.json"), "utf8"), '{"keep":true}\n');
+    assert.match(dryForce.out.join("\n"), /skip\s+.*tsconfig\.json/);
+    assert.equal(readFileSync(join(targetDir, "catalog.ts"), "utf8"), "// keep me\n");
 
-    // 5. --force overwrites existing files cleanly
+    // 6. --force overwrites catalog.ts and chdf.example.ts while still preserving existing tsconfig.json
     const forced = captureIo();
     assert.equal(await runCli(["init", "--dir", targetDir, "--force", "--url", "http://127.0.0.1:8123"], forced.io), 0, forced.err.join("\n"));
     assert.match(readFileSync(join(targetDir, "chdf.example.ts"), "utf8"), /http:\/\/127\.0\.0\.1:8123/);
-    assert.notEqual(readFileSync(join(targetDir, "catalog.json"), "utf8"), '{"keep":true}\n');
+    assert.notEqual(readFileSync(join(targetDir, "catalog.ts"), "utf8"), "// keep me\n");
+    assert.equal(readFileSync(join(targetDir, "tsconfig.json"), "utf8"), existingTsconfig);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
+});
+
+test("§3.2 [fixture]: primary docs, site generator, demo, and CLI contain zero unscoped npx chdf invocations", async () => {
+  const { readdirSync } = await import("node:fs");
+  const docsFiles = readdirSync(join(ROOT, "docs"))
+    .filter((name) => name.endsWith(".md"))
+    .map((name) => join("docs", name));
+  const targets = [
+    "README.md",
+    "site/generate.ts",
+    ...docsFiles,
+    "examples/grafana-and-dbt/README.md",
+    "demo/src/app.ts",
+    "src/cli.ts",
+  ];
+  const unscoped = /\bnpx\s+(?:--\S+\s+)?chdf\b/g;
+  const hits: string[] = [];
+  for (const rel of targets) {
+    const text = readFileSync(join(ROOT, rel), "utf8");
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      if (unscoped.test(lines[i]!)) {
+        hits.push(`${rel}:${i + 1}: ${lines[i]!.trim()}`);
+      }
+      unscoped.lastIndex = 0;
+    }
+  }
+  assert.deepEqual(hits, [], `Found unscoped npx chdf invocations:\n${hits.join("\n")}`);
 });
 
 test("§3.2 [fixture]: chdf <subcommand> --help/-h prints descriptions and usage examples for all 12 subcommands", async () => {

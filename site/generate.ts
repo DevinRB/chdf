@@ -331,18 +331,6 @@ function escHtml(text: string): string {
     .replace(/'/g, "&#39;");
 }
 
-function formatSpecimenSql(rawSql: string): string {
-  return rawSql
-    .replace(/^SELECT /, "SELECT ")
-    .replace(/, (count\(\)|\(toFloat64\()/g, ",\n       $1")
-    .replace(/ FROM /g, "\nFROM ")
-    .replace(/ WHERE /g, "\nWHERE ")
-    .replace(/ AND \(/g, "\n  AND (")
-    .replace(/ GROUP BY /g, "\nGROUP BY ")
-    .replace(/ ORDER BY /g, "\nORDER BY ")
-    .replace(/ LIMIT /g, "\nLIMIT ");
-}
-
 const SPECIMEN_SQL_KEYWORDS = new Set([
   "SELECT", "FROM", "WHERE", "GROUP", "BY", "ORDER", "LIMIT",
   "AS", "AND", "OR", "NOT", "IN", "ASC", "DESC", "NULLS", "FIRST", "LAST",
@@ -986,45 +974,42 @@ export async function generateDocs(): Promise<{
   // ---- 1. Home (`index.md`) -------------------------------------------------
   const readmeQuickstart = /## 5-minute quickstart[\s\S]*?(```ts\n[\s\S]*?```)/.exec(readFileSync(resolve(ROOT, "README.md"), "utf8"))?.[1] ?? "";
 
-  const specimenTrades = tableRef("market", "trades", {
-    symbol: t.LowCardinality(t.String),
-    side: t.Enum("BUY", "SELL"),
-    ts: t.DateTime64(3, "UTC"),
-    price: t.Float64,
-    qty: t.UInt32,
+  const specimenPrices = tableRef("default", "uk_price_paid", {
+    town: t.LowCardinality(t.String),
+    type: t.Enum("other", "terraced", "semi-detached", "detached", "flat"),
+    date: t.Date,
+    price: t.UInt32,
   });
-  const specimenChain = specimenTrades
-    .filter((r) => [r.side.eq("BUY"), r.ts.ge(param("since")), r.symbol.isIn(param.optional("symbols"))])
-    .groupBy("symbol")
-    .agg((r) => ({ trades: count(), vwap: r.price.mul(r.qty).sum().div(r.qty.sum()) }))
-    .sortBy(desc("vwap"))
+  const specimenChain = specimenPrices
+    .filter((r) => [r.date.ge(param("since")), r.type.eq("detached"), r.town.isIn(param.optional("towns"))])
+    .groupBy("town")
+    .agg((r) => ({ sales: count(), medianPrice: r.price.quantile(0.5) }))
+    .sortBy(desc("sales"))
     .limit(10);
-  const specimenCompiled = specimenChain.bind({ since: "2026-01-01T00:00:00Z", symbols: undefined }).sql();
+  const specimenCompiled = specimenChain.bind({ since: "2024-01-01", towns: undefined }).sql();
   const specimenCausal = specimenChain.checkCausal();
 
   const specimenTs = [
-    `const trades = tableRef("market", "trades", {`,
-    `  symbol: t.LowCardinality(t.String),`,
-    `  side: t.Enum("BUY", "SELL"),`,
-    `  ts: t.DateTime64(3, "UTC"),`,
-    `  price: t.Float64, qty: t.UInt32,`,
-    `});`,
+    `// npx @chdf/chdf pull --url https://play.clickhouse.com --user play --module catalog.ts`,
+    `import { connectCatalog } from "./catalog.ts";`,
     ``,
-    `const compiled = trades`,
+    `const ch = await connectCatalog({ url: "https://play.clickhouse.com" });`,
+    `const compiled = ch.db.default.uk_price_paid`,
     `  .filter((r) => [`,
-    `    r.side.eq("BUY"),`,
-    `    r.ts.ge(param("since")),         // DateTime64(3, 'UTC')`,
-    `    r.symbol.isIn(param.optional("symbols")),`,
+    `    r.date.ge(param("since")),          // Date`,
+    `    r.type.eq("detached"),              // Enum8 checked statically`,
+    `    r.town.isIn(param.optional("towns")),`,
     `  ])`,
-    `  .groupBy("symbol")`,
+    `  .groupBy("town")`,
     `  .agg((r) => ({`,
-    `    trades: count(),`,
-    `    vwap: r.price.mul(r.qty).sum().div(r.qty.sum()),`,
+    `    sales: count(),`,
+    `    medianPrice: r.price.quantile(0.5),`,
     `  }))`,
-    `  .sortBy(desc("vwap"))`,
+    `  .sortBy(desc("sales"))`,
     `  .limit(10)`,
-    `  .bind({ since: "2026-01-01T00:00:00Z", symbols: undefined })`,
+    `  .bind({ since: "2024-01-01", towns: undefined })`,
     `  .sql();`,
+    `console.log(compiled.format());`,
   ].join("\n");
 
   const specimenTelemetry = [
@@ -1035,20 +1020,34 @@ export async function generateDocs(): Promise<{
     `ClickHouse ${serverVersionsLabel}`,
   ];
 
-  const specimenPlaygroundCode = specimenTs
-    .replace("const compiled = trades", "trades")
-    .replace(/\n\s*\.sql\(\);$/, ";");
+  const specimenPlaygroundCode = [
+    `db.default.uk_price_paid`,
+    `  .filter((r) => [`,
+    `    r.date.ge(param("since")),`,
+    `    r.type.eq("detached"),`,
+    `    r.town.isIn(param.optional("towns")),`,
+    `  ])`,
+    `  .groupBy("town")`,
+    `  .agg((r) => ({`,
+    `    sales: count(),`,
+    `    medianPrice: r.price.quantile(0.5),`,
+    `  }))`,
+    `  .sortBy(desc("sales"))`,
+    `  .limit(10)`,
+    `  .bind({ since: "2024-01-01", towns: undefined });`,
+  ].join("\n");
   const specimenCodeToken = Buffer.from(specimenPlaygroundCode, "utf8").toString("base64url");
 
   const specimenPayload = {
-    eyebrow: "One chain → One deterministic SELECT",
+    eyebrow: "3 lines from ClickHouse schema → One deterministic SELECT",
     tryLabel: "Open in Playground →",
     tryHref: `/play/#code=${specimenCodeToken}`,
-    leftLabel: "TypeScript chain",
-    rightLabel: "Compiled ClickHouse SQL",
+    leftLabel: "Auto-hydrated TypeScript chain",
+    rightLabel: "compiled.format() ClickHouse SQL",
     tsHtml: tintSpecimenTs(specimenTs),
-    sqlHtml: tintSpecimenSql(formatSpecimenSql(specimenCompiled.sql)),
+    sqlHtml: tintSpecimenSql(specimenCompiled.format()),
     guarantees: [
+      "Zero-ceremony catalog.ts",
       "L8 parameterized",
       "S25/S26 typed & optional params",
       "EXPLAIN ESTIMATE guarded",
@@ -1069,7 +1068,7 @@ title: chdf — Typed analytics over ClickHouse
 hero:
   name: chdf
   text: Typed analytics over ClickHouse
-  tagline: One fluent TypeScript chain compiles to one deterministic ClickHouse SELECT — with static catalog types, causal checks, Arrow streaming, and sealed browser bundles.
+  tagline: Hydrate ClickHouse schemas into one catalog.ts (or slice arrays, CSV, and local files in 1 line) — with compile-time causal checks, formatted SQL, Arrow streaming, and sealed browser bundles.
   actions:
     - theme: brand
       text: 5-Minute Quickstart
@@ -1084,14 +1083,14 @@ hero:
 telemetry: ${JSON.stringify(specimenTelemetry)}
 specimen: ${JSON.stringify(specimenPayload)}
 features:
-  - title: Static Catalog Types & Scan Budgets
-    details: chdf pull generates .d.ts declarations directly from ClickHouse catalogs, while EXPLAIN ESTIMATE stops unindexed scans (E-BUDGET) before reading data parts.
+  - title: 3-Line Schema Hydration (catalog.ts)
+    details: npx @chdf/chdf pull --module catalog.ts generates types, snapshot, db, and connectCatalog() in one file — with EXPLAIN ESTIMATE scan budgets (E-BUDGET) before reading data parts.
+  - title: 1-Line Zero-Schema Data Hydration
+    details: "Slice typed rows via toLocal([{ price: 185.5, qty: 10 }]), parse CSV/JSON/Arrow with fromCsv(), or run npx @chdf/chdf query --file trades.csv directly in the terminal."
   - title: Compile-Time Causality & Role Algebra
     details: Catch look-ahead leakage (checkCausal), unproved join fan-out (A-FANOUT), and ratio-averaging bugs (rollup) at compile time instead of shipping plausible wrong numbers.
-  - title: Exploration to Sealed Production
-    details: Prototype with connect() and ArrowStream + LZ4/Zstd, then run chdf seal so browser apps import only @chdf/chdf/sealed (~${sealedKb} gzipped, zero SQL or compiler).
-  - title: 7 Domain Packs, Embedded chDB & MV Synthesis
-    details: Optional subpaths for qf, macro, futures, otel, analytics, genai, and ops, local analytics via @chdf/chdf/chdb and @chdf/chdf/io, and offline AggregatingMergeTree MV synthesis.
+  - title: Sealed Production & 7 Domain Packs
+    details: Freeze reviewed chains into @chdf/chdf/sealed (~${sealedKb} gzipped, zero SQL or compiler), plus optional packs for qf, macro, futures, otel, analytics, genai, and ops.
 ---
 
 ## Entry Points & Bundle Footprint
@@ -1106,7 +1105,7 @@ ${homeEntryRows}
 
 \`\`\`bash
 npm install @chdf/chdf
-npx chdf init --url https://play.clickhouse.com --user play --pull
+npx @chdf/chdf init --url https://play.clickhouse.com --user play --pull
 \`\`\`
 
 ${readmeQuickstart}
@@ -1135,13 +1134,12 @@ npm install @chdf/chdf
 
 ## 2. Scaffold or Pull Your Catalog
 
-Use \`chdf init\` to scaffold \`catalog.json\`, \`catalog.d.ts\`, \`chdf.example.ts\`, and \`tsconfig.chdf.json\` (pass \`--pull\` to pull live, or run \`chdf pull\` directly):
+Use \`chdf init\` to scaffold \`catalog.ts\`, \`chdf.example.ts\`, and \`tsconfig.json\` (when absent; pass \`--pull\` to pull live, or run \`chdf pull --module catalog.ts\` directly):
 
 \`\`\`bash
-npx chdf init
-# Or pull a fresh snapshot + declarations directly:
-npx chdf pull --url https://play.clickhouse.com --user play \\
-  --out catalog.json --types catalog.d.ts --type-name Chdf
+npx @chdf/chdf init
+# Or pull a single self-contained catalog module directly:
+npx @chdf/chdf pull --url https://play.clickhouse.com --user play --module catalog.ts
 \`\`\`
 
 ## 3. Compile Offline & Execute Typed Queries (\`query.ts\`)
@@ -1672,7 +1670,7 @@ Typed query compilation against offline \`catalog.json\` + \`catalog.d.ts\` and 
 ${readExample("node-quickstart/index.ts")}
 \`\`\`
 
-- Generate \`catalog.json\` and \`catalog.d.ts\` for your own server via \`npx chdf init\` or \`npx chdf pull --types catalog.d.ts\`.
+- Generate \`catalog.json\` (+ default \`catalog.d.ts\`) or a single-file \`catalog.ts\` via \`npx @chdf/chdf pull --out catalog.json\`, \`npx @chdf/chdf pull --module catalog.ts\`, or \`npx @chdf/chdf init\`.
 - Source directory: [\`examples/node-quickstart/\`](https://github.com/DevinRB/chdf/tree/main/examples/node-quickstart).
 `,
   );

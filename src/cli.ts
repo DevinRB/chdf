@@ -1430,12 +1430,11 @@ const STARTER_TSCONFIG = `${JSON.stringify(
       plugins: [
         {
           name: "@chdf/chdf/ts-plugin",
-          catalog: "./catalog.json",
           inlayHints: false,
         },
       ],
     },
-    include: ["./chdf.example.ts", "./catalog.d.ts"],
+    include: ["./chdf.example.ts", "./catalog.ts"],
   },
   null,
   2,
@@ -1445,30 +1444,24 @@ function buildStarterExampleTs(options: {
   readonly url: string;
   readonly isPlay: boolean;
   readonly snapshot: CatalogSnapshot;
-  readonly typeName: string;
   readonly user?: string;
 }): string {
-  const { url, isPlay, snapshot, typeName, user } = options;
+  const { url, isPlay, snapshot, user } = options;
   const authLine = isPlay
-    ? `  auth: { basic: { user: "play", password: "" } },`
+    ? `    auth: { basic: { user: "play", password: "" } },`
     : user
-      ? `  auth: { basic: { user: ${JSON.stringify(user)}, password: process.env["CHDF_PASSWORD"] ?? "" } },`
-      : `  // auth: { basic: { user: process.env["CHDF_USER"] ?? "default", password: process.env["CHDF_PASSWORD"] ?? "" } },`;
+      ? `    auth: { basic: { user: ${JSON.stringify(user)}, password: process.env["CHDF_PASSWORD"] ?? "" } },`
+      : `    // auth: { basic: { user: process.env["CHDF_USER"] ?? "default", password: process.env["CHDF_PASSWORD"] ?? "" } },`;
 
   const hasUkPricePaid = snapshot.tables.some((tb) => tb.database === "default" && tb.table === "uk_price_paid");
   if (hasUkPricePaid) {
     return [
-      `import { readFileSync } from "node:fs";`,
       `import { resolve } from "node:path";`,
       `import { pathToFileURL } from "node:url";`,
-      `import { catalog, connect, count, desc } from "@chdf/chdf";`,
-      `import type { CatalogSnapshot } from "@chdf/chdf";`,
-      `import type { ${typeName} } from "./catalog.d.ts";`,
+      `import { count, desc } from "@chdf/chdf";`,
+      `import { connectCatalog, db } from "./catalog.ts";`,
       ``,
-      `const snapshot = JSON.parse(readFileSync(new URL("./catalog.json", import.meta.url), "utf8")) as CatalogSnapshot;`,
-      ``,
-      `export const topTowns = catalog<${typeName}>(snapshot)`,
-      `  .db.default.uk_price_paid`,
+      `export const topTowns = db.default.uk_price_paid`,
       `  .filter((r) => [r.date.ge("2024-01-01"), r.type.eq("detached")])`,
       `  .groupBy("town")`,
       `  .agg((r) => ({`,
@@ -1479,14 +1472,16 @@ function buildStarterExampleTs(options: {
       `  .limit(10);`,
       ``,
       `if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {`,
-      `  const ch = await connect<${typeName}>({`,
+      `  // Pure offline SQL preview (zero I/O):`,
+      `  console.log(topTowns.sql().format());`,
+      ``,
+      `  const ch = await connectCatalog({`,
       `    url: ${JSON.stringify(url)},`,
       authLine,
-      `    snapshot,`,
       `  });`,
       `  try {`,
       `    const table = await ch.attach(topTowns).collect();`,
-      `    console.table([...table.rows()]);`,
+      `    table.show();`,
       `  } finally {`,
       `    await ch.disconnect();`,
       `  }`,
@@ -1499,28 +1494,24 @@ function buildStarterExampleTs(options: {
   const dbProp = first?.database ?? "default";
   const tableProp = first?.table ?? "table";
   return [
-    `import { readFileSync } from "node:fs";`,
     `import { resolve } from "node:path";`,
     `import { pathToFileURL } from "node:url";`,
-    `import { catalog, connect } from "@chdf/chdf";`,
-    `import type { CatalogSnapshot } from "@chdf/chdf";`,
-    `import type { ${typeName} } from "./catalog.d.ts";`,
+    `import { connectCatalog, db } from "./catalog.ts";`,
     ``,
-    `const snapshot = JSON.parse(readFileSync(new URL("./catalog.json", import.meta.url), "utf8")) as CatalogSnapshot;`,
-    ``,
-    `export const sampleRows = catalog<${typeName}>(snapshot)`,
-    `  .db[${JSON.stringify(dbProp)}][${JSON.stringify(tableProp)}]`,
+    `export const sampleRows = db[${JSON.stringify(dbProp)}][${JSON.stringify(tableProp)}]`,
     `  .limit(10);`,
     ``,
     `if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {`,
-    `  const ch = await connect<${typeName}>({`,
+    `  // Pure offline SQL preview (zero I/O):`,
+    `  console.log(sampleRows.sql().format());`,
+    ``,
+    `  const ch = await connectCatalog({`,
     `    url: ${JSON.stringify(url)},`,
     authLine,
-    `    snapshot,`,
     `  });`,
     `  try {`,
     `    const table = await ch.attach(sampleRows).collect();`,
-    `    console.table([...table.rows()]);`,
+    `    table.show();`,
     `  } finally {`,
     `    await ch.disconnect();`,
     `  }`,
@@ -1700,9 +1691,9 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
   init: [
     "Usage: chdf init [--dir <path>] [--url <url>] [--pull] [--type-name <name>] [--force] [--dry-run] [--json]",
     "",
-    "Scaffold a starter chdf project (`catalog.json`, `catalog.d.ts`, `chdf.example.ts`,",
-    "and `tsconfig.chdf.json` configured with `@chdf/chdf/ts-plugin`). Offline and",
-    "non-destructive by default; refuses to overwrite existing files unless `--force`.",
+    "Scaffold a starter chdf project (`catalog.ts` via `moduleOf()`, `chdf.example.ts`,",
+    "and `tsconfig.json` when absent, configured with `@chdf/chdf/ts-plugin`). Offline",
+    "and non-destructive by default; refuses to overwrite `catalog.ts` or `chdf.example.ts` unless `--force`.",
     "",
     "Examples:",
     "  chdf init",
@@ -1954,14 +1945,16 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const doPull = flags["pull"] === true;
       const asJson = flags["json"] === true;
 
-      const paths = [
-        { rel: "catalog.json", path: join(targetDir, "catalog.json") },
-        { rel: "catalog.d.ts", path: join(targetDir, "catalog.d.ts") },
+      const corePaths = [
+        { rel: "catalog.ts", path: join(targetDir, "catalog.ts") },
         { rel: "chdf.example.ts", path: join(targetDir, "chdf.example.ts") },
-        { rel: "tsconfig.chdf.json", path: join(targetDir, "tsconfig.chdf.json") },
       ] as const;
+      const tsconfigEntry = { rel: "tsconfig.json", path: join(targetDir, "tsconfig.json") } as const;
+      const hasTsconfig = existsSync(tsconfigEntry.path);
+      const writePaths = hasTsconfig ? corePaths : [...corePaths, tsconfigEntry];
+      const skippedPaths = hasTsconfig ? [tsconfigEntry] : [];
 
-      const existing = paths.filter((entry) => existsSync(entry.path));
+      const existing = corePaths.filter((entry) => existsSync(entry.path));
       if (existing.length > 0 && !force) {
         fail("E-TYPE", `Refusing to overwrite existing file(s) in ${targetDir}: ${existing.map((e) => e.rel).join(", ")}.`, {
           suggestion: "Pass --force to overwrite existing files or --dir <path> to scaffold in a separate directory.",
@@ -1977,7 +1970,10 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
                 dryRun: true,
                 dir: targetDir,
                 source: doPull ? url : "offline-starter",
-                files: paths.map((entry) => ({ rel: entry.rel, path: entry.path, action: existsSync(entry.path) ? "overwrite" : "create" })),
+                files: [
+                  ...writePaths.map((entry) => ({ rel: entry.rel, path: entry.path, action: existsSync(entry.path) ? "overwrite" : "create" })),
+                  ...skippedPaths.map((entry) => ({ rel: entry.rel, path: entry.path, action: "skip" })),
+                ],
               },
               jsonReplacer,
               2,
@@ -1987,7 +1983,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         }
         const lines = [
           `Dry run (no files written) in ${targetDir}:`,
-          ...paths.map((entry) => `  ${existsSync(entry.path) ? "overwrite" : "create"}  ${entry.path}`),
+          ...writePaths.map((entry) => `  ${existsSync(entry.path) ? "overwrite" : "create"}  ${entry.path}`),
+          ...skippedPaths.map((entry) => `  skip    ${entry.path} (already exists)`),
           `Source: ${doPull ? `live pull from ${url}` : "offline starter snapshot (default.uk_price_paid)"}`,
         ];
         io.stdout(lines.join("\n"));
@@ -2005,22 +2002,20 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         snapshot = starterPlaySnapshot(pulledAt);
       }
 
-      const contents: Record<(typeof paths)[number]["rel"], string> = {
-        "catalog.json": `${JSON.stringify(snapshot, null, 2)}\n`,
-        "catalog.d.ts": typesOf(snapshot, typeName, "@chdf/chdf", { docs: true }),
+      const contents: Readonly<Record<string, string>> = {
+        "catalog.ts": moduleOf(snapshot, { typeName, contracts: "@chdf/chdf", docs: true }),
         "chdf.example.ts": buildStarterExampleTs({
           url,
           isPlay,
           snapshot,
-          typeName,
           user: strFlag(flags, "user") ?? process.env["CHDF_USER"],
         }),
-        "tsconfig.chdf.json": STARTER_TSCONFIG,
+        "tsconfig.json": STARTER_TSCONFIG,
       };
 
       mkdirSync(targetDir, { recursive: true });
-      for (const entry of paths) {
-        writeFileSync(entry.path, contents[entry.rel], "utf8");
+      for (const entry of writePaths) {
+        writeFileSync(entry.path, contents[entry.rel]!, "utf8");
       }
 
       if (asJson) {
@@ -2033,7 +2028,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
               source: doPull ? url : "offline-starter",
               catalogVersion: snapshot.catalogVersion,
               tables: snapshot.tables.length,
-              files: paths.map((entry) => entry.path),
+              files: writePaths.map((entry) => entry.path),
+              ...(skippedPaths.length > 0 ? { skipped: skippedPaths.map((entry) => entry.path) } : {}),
             },
             jsonReplacer,
             2,
@@ -2044,15 +2040,16 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
       const nextSteps = [
         `Initialized chdf starter project in ${targetDir} (${doPull ? `pulled ${snapshot.tables.length} table(s) from ${url}` : "offline starter schema"}):`,
-        ...paths.map((entry) => `  wrote ${entry.rel}`),
+        ...writePaths.map((entry) => `  wrote ${entry.rel}`),
+        ...skippedPaths.map((entry) => `  skipped ${entry.rel} (already exists)`),
         "",
         "Next steps:",
         ...(doPull || isPlay
           ? []
           : [
-              `  npx chdf pull --url ${url} --out catalog.json --types catalog.d.ts${typeName !== "Chdf" ? ` --type-name ${typeName}` : ""}`,
+              `  npx @chdf/chdf pull --url ${url} --module catalog.ts${typeName !== "Chdf" ? ` --type-name ${typeName}` : ""}`,
             ]),
-        `  npx chdf check ${join(targetDir === resolve(".") ? "." : targetDir, "chdf.example.ts")}`,
+        `  npx @chdf/chdf check ${join(targetDir === resolve(".") ? "." : targetDir, "chdf.example.ts")}`,
         `  node ${join(targetDir === resolve(".") ? "." : targetDir, "chdf.example.ts")}`,
       ];
       io.stdout(nextSteps.join("\n"));

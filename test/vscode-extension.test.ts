@@ -109,12 +109,20 @@ test("decision 0119 (#368) [fixture]: VS Code extension core helpers inspect cat
   assert.match(summary.tooltip, /ClickHouse:/);
   assert.equal(inspectCatalogFile(ROOT, "nonexistent_catalog.json"), null);
 
-  // 2. findChdfChains detects exported chdf chains (Frame, LocalFrame, Table I/O) and ignores plain exports
+  // 2. findChdfChains detects exported and column-0 top-level const chdf chains (Frame, LocalFrame, Table I/O),
+  //    while ignoring plain exports and indented function/block-scoped const declarations
   const sampleSrc = [
     'import { count, t, tableRef, toLocal } from "@chdf/chdf";',
     'import { fromCsv } from "@chdf/chdf/io";',
     "export const VERSION = 1;",
     'export const trades = tableRef("market", "trades", { symbol: t.String, price: t.Float64 });',
+    'const topQ = trades.filter((r) => r.price.gt(10));',
+    'const on = trades.limit(5);',
+    'function inside() {',
+    '  const nested = trades.filter((r) => r.price.gt(0));',
+    '\tconst tabbed = trades.limit(1);',
+    '  return nested ?? tabbed;',
+    '}',
     'export const topSymbols = trades.groupBy("symbol").agg((r) => ({ n: count(), avg: r.price.mean() }));',
     'export const localCsv = fromCsv("a,b\\n1,2");',
     'export const filtered = toLocal(localCsv).filter((r) => r.a.gt(0));',
@@ -122,16 +130,17 @@ test("decision 0119 (#368) [fixture]: VS Code extension core helpers inspect cat
   const chains = findChdfChains(sampleSrc);
   assert.deepEqual(
     chains.map((c) => c.name),
-    ["trades", "topSymbols", "localCsv", "filtered"],
+    ["trades", "topQ", "on", "topSymbols", "localCsv", "filtered"],
   );
+  assert.equal(chains.find((c) => c.name === "on")?.character, "const ".length);
 
-  // 3. buildCliCommand formats --url, --local, and --file cleanly
+  // 3. buildCliCommand formats --url, --local, and --file cleanly with scoped npx @chdf/chdf
   assert.equal(
     buildCliCommand("pull", { target: "https://play.clickhouse.com", out: "catalog.json", types: "catalog.d.ts" }),
-    "npx chdf pull --url https://play.clickhouse.com --out catalog.json --types catalog.d.ts",
+    "npx @chdf/chdf pull --url https://play.clickhouse.com --out catalog.json --types catalog.d.ts",
   );
-  assert.equal(buildCliCommand("pull", { file: "./trades.parquet", out: "catalog.json" }), "npx chdf pull --file ./trades.parquet --out catalog.json");
-  assert.equal(buildCliCommand("doctor", { local: true }), "npx chdf doctor --local");
+  assert.equal(buildCliCommand("pull", { file: "./trades.parquet", out: "catalog.json" }), "npx @chdf/chdf pull --file ./trades.parquet --out catalog.json");
+  assert.equal(buildCliCommand("doctor", { local: true }), "npx @chdf/chdf doctor --local");
 
   // 4. compileChainPreview and runChainPreview evaluate real temporary chdf modules in an isolated subprocess
   const tmpDir = mkdtempSync(join(tmpdir(), "chdf-vscode-test-"));
@@ -753,11 +762,11 @@ test("decision 0119, 0176 (#538) [fixture]: VS Code tmLanguage covers all bare b
   // 2. buildCliCommand respects catalog setting cleanly
   assert.equal(
     buildCliCommand("pull", { target: "https://play.clickhouse.com", catalog: "schema/prod.json" }),
-    "npx chdf pull --url https://play.clickhouse.com --out schema/prod.json --types schema/prod.d.ts",
+    "npx @chdf/chdf pull --url https://play.clickhouse.com --out schema/prod.json --types schema/prod.d.ts",
   );
   assert.equal(
     buildCliCommand("pull", { local: true, catalog: "custom/my.json", types: "custom/types.d.ts" }),
-    "npx chdf pull --local --out custom/my.json --types custom/types.d.ts",
+    "npx @chdf/chdf pull --local --out custom/my.json --types custom/types.d.ts",
   );
 
   // 3. findChdfChains detects insertInto() and exported factory functions

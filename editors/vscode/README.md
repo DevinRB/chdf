@@ -26,7 +26,7 @@ Zero-config IDE extension for [`@chdf/chdf`](https://github.com/DevinRB/chdf) â€
 | `chdf.inlayHints` | `false` | Show inline schema-diff hints (`â†’ +col: Type`) on `.assign()`, `.agg()`, `.select()` |
 | `chdf.hoverSimplification` | `true` | Collapse verbose `Frame`/`Expr` hover types into compact schema cards |
 | `chdf.formulaDiagnostics` | `true` | Show inline diagnostics & `Cmd+.` Quick Fixes inside ``expr`...` `` / ``where`...` `` |
-| `chdf.codeLens` | `true` | Show `Preview SQL` and `Preview Rows` CodeLenses above exported chdf chains |
+| `chdf.codeLens` | `true` | Show `Preview SQL` and `Preview Rows` CodeLenses above exported and top-level `const` chdf chains |
 | `chdf.previewUrl` | `""` | Optional ClickHouse URL for `Preview Result Rows` on detached frames (falls back to `CHDF_URL` or `chdb`) |
 | `chdf.previewRowsLimit` | `20` | Maximum number of rows fetched and rendered by `Preview Result Rows` |
 | `chdf.previewLocalChdb` | `true` | Allow `Preview Result Rows` to execute detached frames locally via `chdb` when no URL is configured |

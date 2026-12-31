@@ -3845,7 +3845,7 @@ class PlaygroundApp {
             <span class="seal-target-label">Seal Target</span>
             ${targetSwitchHtml}
           </div>
-          <span class="prov-empty"><code>npx chdf seal queries.ts --target ${escHtml(this.#sealTarget)}</code></span>
+          <span class="prov-empty"><code>npx @chdf/chdf seal queries.ts --target ${escHtml(this.#sealTarget)}</code></span>
         </div>
         ${stampHtml}
         ${bodyHtml}
