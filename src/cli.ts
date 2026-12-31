@@ -2223,7 +2223,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         if (watchFlag === true) {
           watchMs = 2000;
         } else {
-          const parsed = /^\d+$/.test(watchFlag) ? Number(watchFlag) : NaN;
+          const parsed = typeof watchFlag === "string" && /^\d+$/.test(watchFlag) ? Number(watchFlag) : NaN;
           if (!Number.isSafeInteger(parsed) || parsed < 10) {
             fail("E-TYPE", `chdf pull --watch expects an interval in milliseconds (>= 10), got ${JSON.stringify(watchFlag)}.`);
           }

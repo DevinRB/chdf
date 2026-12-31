@@ -1653,7 +1653,7 @@ test("L10, L11 [fixture]: #675 (decision 0227) diffCatalogs() classifies additiv
   assert.equal(narrowDiff.hasBreaking, true, "removing closed domain values must remain breaking even on additive Enum type");
 });
 
-test("§4.1, §4.6, L10 [unit]: Wave B2 parses ParameterizedView parameters, emits dictionary types, moduleOf, fromDdl, sameSnapshotContent, and mergeSnapshots", () => {
+test("§4.1, §4.6, L10 [fixture]: Wave B2 parses ParameterizedView parameters, emits dictionary types, moduleOf, fromDdl, sameSnapshotContent, and mergeSnapshots", () => {
   // 1. ParameterizedView parameter extraction (ignores JSON literals, deduplicates, handles nested types)
   const pvDef =
     "CREATE VIEW analytics.user_events AS " +

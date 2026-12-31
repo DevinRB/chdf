@@ -12,7 +12,7 @@ import {
   typesOf,
 } from "../src/sources.ts";
 
-test("L10, §4.6 [unit]: @chdf/chdf/sources exports typesOf, typesDirOf, moduleOf, and fromDdl with options and legacy overloads", () => {
+test("L10, §4.6 [fixture]: @chdf/chdf/sources exports typesOf, typesDirOf, moduleOf, and fromDdl with options and legacy overloads", () => {
   const snap = fromDdl(
     `
       CREATE TABLE shop.orders (
@@ -65,7 +65,7 @@ test("L10, §4.6 [unit]: @chdf/chdf/sources exports typesOf, typesDirOf, moduleO
   assert.match(mod, /export type ShopCatalogDictionaries =/);
 });
 
-test("L10, §4.6 [unit]: fromStandardSchema converts Standard JSON Schema v1, plain JSON Schema, Zod-like, and Valibot-like schemas into typed Frames without runtime Zod", () => {
+test("L10, §4.6 [fixture]: fromStandardSchema converts Standard JSON Schema v1, plain JSON Schema, Zod-like, and Valibot-like schemas into typed Frames without runtime Zod", () => {
   // 1. Standard JSON Schema v1 (`~standard.jsonSchema.output` / `input`)
   const stdSchema = {
     "~standard": {

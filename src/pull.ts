@@ -2836,7 +2836,8 @@ function splitDdlStatements(list: readonly Token[]): Token[][] {
 
 function readQualifiedName(list: readonly Token[], at: number, defaultDb: string): { readonly database: string; readonly name: string; readonly next: number } {
   const first = list[at];
-  if (!isName(first)) fail("E-TYPE", `fromDdl() expected identifier at offset ${first?.from ?? 0}.`);
+  const offset = first?.from ?? 0;
+  if (!isName(first)) fail("E-TYPE", `fromDdl() expected identifier at offset ${offset}.`);
   if (isPunct(list[at + 1], ".") && isName(list[at + 2])) {
     return { database: first.value, name: list[at + 2]!.value, next: at + 3 };
   }
