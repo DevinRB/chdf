@@ -1243,6 +1243,7 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       return { verb, pairs: from.map((name) => [name, fresh()] as const) };
     }
     case "sortBy": return { verb, by: column(), ...(next() < 0.4 ? { desc: true as const } : {}) };
+    case "after": return { verb, by: column(scalars.length ? scalars : names) };
     case "topN": return { verb, orderBy: column(scalars), ...(next() < 0.5 ? { by: some(names, 2) } : {}), ties: next() < 0.5 };
     // With no column given it takes the event time, and now and then it is asked that of a frame with none.
     case "last": return next() < (model.claims.some((claim) => claim.role === "eventTime") ? 0.6 : plain ? 0.08 : 0.2) ? { verb } : { verb, on: column(times) };
