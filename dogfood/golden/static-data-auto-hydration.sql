@@ -1,0 +1,17 @@
+-- static-data-auto-hydration: Using auto-hydrated local SLA weights, literal-header CSV targets, and schema-validated Arrow bytes, which completed CI runs exceed their workflow target?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .filter(duration_s.gt($ci_target))
+--     .select(id: id, workflow: workflow, duration_s: duration_s)
+--     .sortBy(workflow.asc(), id.asc())
+-- plan 30a6e3883eecffd9c9713f6333df8406
+SELECT _chdf_0.`id` AS `id`, _chdf_0.`workflow` AS `workflow`, _chdf_0.`duration_s` AS `duration_s` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) AND (_chdf_0.`duration_s` > {ci_target:UInt32}) ORDER BY _chdf_0.`workflow` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- ci_target UInt32 = "60"
+-- on the fixture:
+--   id	workflow	duration_s
+--   103	ci	70
+--   110	ci	62

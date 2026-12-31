@@ -12,9 +12,10 @@
 
 import type {
   AnyTable,
-  ColType,
+  DelimitedHeaderSchema,
   DelimitedWriteOptions,
   DynamicSchema,
+  InferredInlineSchema,
   JsonSchema,
   JsonSchemaInput,
   JsonSchemaObject,
@@ -25,7 +26,6 @@ import type {
   SchemaOfSpec,
   SchemaSpec,
   SerializableRowsOptions,
-  TAny,
   Table,
 } from "../spec/contracts.ts";
 import "./arrow.ts";
@@ -35,13 +35,14 @@ import { formatTableMarkdown, type TableMarkdownOptions } from "./format.ts";
 import { toJsonSchema } from "./jsonschema.ts";
 import { buildColumn } from "./local.ts";
 import {
+  PROJECT_COLUMNS,
   TableImpl,
   formatTableDelimited,
   formatTableJson,
   formatTableNdjson,
   serializeTableRows,
 } from "./result.ts";
-import { LOCAL_IO_META, buildTableFromRawColumns, isTypeSpec, rowsToTable } from "./rows.ts";
+import { LOCAL_IO_META, buildTableFromRawColumns, isTypeSpec, resolveSchemaSpec, rowsToTable } from "./rows.ts";
 import { atMost, given, isPlainObject } from "./takes.ts";
 
 export { toJsonSchema };
@@ -84,6 +85,11 @@ export interface DelimitedReadOptions<Spec extends SchemaSpec | undefined = unde
 
 export interface RowsReadOptions<Spec extends SchemaSpec | undefined = undefined> {
   /** Optional explicit static schema spec (`t.*`); skips inference and types the returned `Table`. */
+  readonly columns?: Spec;
+}
+
+export interface FromArrowOptions<Spec extends SchemaSpec | undefined = undefined> {
+  /** Optional explicit static schema spec (`t.*`); validates Arrow fields (`E-NAME` / `E-TYPE`) and aligns column order. */
   readonly columns?: Spec;
 }
 
@@ -201,9 +207,24 @@ function parseDelimitedRecords(input: string, delimiter: string, trim = false): 
 
 /**
  * Decode an Apache Arrow IPC stream (`ArrowStream`) or Arrow IPC File (`.arrow` / `.feather`, `ARROW1` magic)
- * into an immutable `chdf` `Table`. Pure and synchronous (L10).
+ * into an immutable `chdf` `Table`. Pass `{ columns }` to validate Arrow fields (`E-NAME` / `E-TYPE`)
+ * and align column order zero-copy into `Table<SchemaOfSpec<Spec>>`. Pure and synchronous (L10).
  */
-export function fromArrow<S extends Schema = DynamicSchema>(bytes: Uint8Array | ArrayBuffer): Table<S> {
+export function fromArrow<Spec extends SchemaSpec>(
+  bytes: Uint8Array | ArrayBuffer,
+  options: FromArrowOptions<Spec> & { readonly columns: Spec },
+): Table<SchemaOfSpec<Spec>>;
+export function fromArrow<S extends Schema = DynamicSchema>(
+  bytes: Uint8Array | ArrayBuffer,
+  options?: FromArrowOptions<undefined>,
+): Table<S>;
+export function fromArrow(
+  bytes: Uint8Array | ArrayBuffer,
+  options?: FromArrowOptions<SchemaSpec | undefined>,
+): unknown {
+  atMost("fromArrow", 2, arguments.length);
+  const columns = validateRowsReadOptions(options, "fromArrow");
+  const expected = columns ? resolveSchemaSpec(columns) : undefined;
   const u8 = bytes instanceof Uint8Array ? bytes : bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : fail("E-TYPE", "fromArrow() expects a Uint8Array or ArrayBuffer.");
   const codec = getArrowCodec();
   if (!codec) notYet("fromArrow()", 'Import "@chdf/chdf/arrow" to enable ArrowStream decoding.');
@@ -215,17 +236,43 @@ export function fromArrow<S extends Schema = DynamicSchema>(bytes: Uint8Array | 
     u8[3] === 0x4f &&
     u8[4] === 0x57 &&
     u8[5] === 0x31;
+  let decoded: Table;
   if (isArrowFile) {
     if (!codec.decodeFile) {
       fail("E-CAPABILITY", "Arrow IPC File (.arrow/.feather) decoding is not supported by the registered Arrow codec.", {
         suggestion: 'Import "@chdf/chdf/arrow" or pass an Arrow IPC Stream (ArrowStream) buffer.',
       });
     }
-    return codec.decodeFile(u8, LOCAL_IO_META) as unknown as Table<S>;
+    decoded = codec.decodeFile(u8, LOCAL_IO_META, expected);
+  } else {
+    const err = codec.checkFraming(u8);
+    if (err) fail("E-STREAM-TRUNCATED", err);
+    decoded = codec.decode(u8, LOCAL_IO_META, expected);
   }
-  const err = codec.checkFraming(u8);
-  if (err) fail("E-STREAM-TRUNCATED", err);
-  return codec.decode(u8, LOCAL_IO_META) as unknown as Table<S>;
+  if (!expected) return decoded;
+  const byName = new Map(decoded.columns.map((c) => [c.name, c]));
+  for (const exp of expected) {
+    if (!byName.has(exp.name)) {
+      fail("E-NAME", `fromArrow({ columns }) column ${JSON.stringify(exp.name)} not found in Arrow schema (available: ${decoded.columns.map((c) => c.name).join(", ") || "none"}).`, {
+        suggestion: "Check column names in { columns } against the Arrow schema.",
+      });
+    }
+  }
+  const drift = decoded.meta.schemaDrift;
+  if (drift && drift.length > 0) {
+    const summary = drift.map((d) => `${d.column} (expected ${d.expected}, got ${d.actual})`).join(", ");
+    fail("E-TYPE", `fromArrow({ columns }) schema mismatch: ${summary}.`, {
+      suggestion: "Align { columns } types with the Arrow schema.",
+    });
+  }
+  if (decoded instanceof TableImpl) {
+    const names = expected.map((c) => c.name);
+    const aligned =
+      decoded.columns.length === names.length &&
+      names.every((n, i) => decoded.columns[i]!.name === n);
+    return aligned ? decoded : decoded[PROJECT_COLUMNS](names);
+  }
+  return decoded;
 }
 
 function validateRowsReadOptions(options: unknown, what: string): SchemaSpec | undefined {
@@ -260,18 +307,10 @@ export function fromRows<Spec extends SchemaSpec>(
   rows: readonly object[],
   options: RowsReadOptions<Spec> & { readonly columns: Spec },
 ): Table<SchemaOfSpec<Spec>>;
-export function fromRows<Row extends object>(
+export function fromRows<const Row extends object>(
   rows: readonly Row[],
   options?: RowsReadOptions<undefined>,
-): Table<
-  [Row] extends [never]
-    ? DynamicSchema
-    : Row extends Schema
-      ? Row
-      : string extends keyof Row
-        ? DynamicSchema
-        : { readonly [K in keyof Row & string]: ColType<TAny, boolean> }
->;
+): Table<InferredInlineSchema<Row>>;
 export function fromRows<S extends Schema = DynamicSchema>(
   rows: readonly object[],
   options?: RowsReadOptions<undefined>,
@@ -384,6 +423,10 @@ export function fromCsv<Spec extends SchemaSpec>(
   text: string,
   options: DelimitedReadOptions<Spec> & { readonly columns: Spec },
 ): Table<SchemaOfSpec<Spec>>;
+export function fromCsv<const Text extends string>(
+  text: Text,
+  options?: DelimitedReadOptions<undefined> & { readonly header?: true; readonly delimiter?: "," },
+): Table<DelimitedHeaderSchema<Text, ",">>;
 export function fromCsv<S extends Schema = DynamicSchema>(
   text: string,
   options?: DelimitedReadOptions<undefined>,
@@ -400,6 +443,10 @@ export function fromTsv<Spec extends SchemaSpec>(
   text: string,
   options: DelimitedReadOptions<Spec> & { readonly columns: Spec },
 ): Table<SchemaOfSpec<Spec>>;
+export function fromTsv<const Text extends string>(
+  text: Text,
+  options?: DelimitedReadOptions<undefined> & { readonly header?: true; readonly delimiter?: "\t" },
+): Table<DelimitedHeaderSchema<Text, "\t">>;
 export function fromTsv<S extends Schema = DynamicSchema>(
   text: string,
   options?: DelimitedReadOptions<undefined>,
@@ -413,15 +460,19 @@ export function fromTsv(
 
 /** Parse a JSON array of row objects (string or already parsed array) into an immutable `chdf` `Table`. */
 export function fromJson<Spec extends SchemaSpec>(
-  input: string | readonly Record<string, unknown>[],
+  input: string | readonly object[],
   options: RowsReadOptions<Spec> & { readonly columns: Spec },
 ): Table<SchemaOfSpec<Spec>>;
+export function fromJson<const Row extends object>(
+  input: readonly Row[],
+  options?: RowsReadOptions<undefined>,
+): Table<InferredInlineSchema<Row>>;
 export function fromJson<S extends Schema = DynamicSchema>(
-  input: string | readonly Record<string, unknown>[],
+  input: string | readonly object[],
   options?: RowsReadOptions<undefined>,
 ): Table<S>;
 export function fromJson(
-  input: string | readonly Record<string, unknown>[],
+  input: string | readonly object[],
   options?: RowsReadOptions<SchemaSpec | undefined>,
 ): unknown {
   atMost("fromJson", 2, arguments.length);
@@ -443,7 +494,7 @@ export function fromJson(
   if (!Array.isArray(parsed)) {
     fail("E-TYPE", "fromJson() expects a JSON array of row objects (use fromNdjson() for newline-delimited JSON).");
   }
-  return rowsToTable(parsed as readonly Record<string, unknown>[], buildColumn, {
+  return rowsToTable(parsed as readonly object[], buildColumn, {
     ...(columns ? { columns } : {}),
     what: "fromJson()",
   });

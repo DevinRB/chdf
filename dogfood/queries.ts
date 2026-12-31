@@ -9,7 +9,7 @@
 // (either the fixture timestamp or the live run's timestamp).
 
 import { aggFn, ago, agoDate, all, any, coalesce, concat, concatWs, count, createModel, desc, dictGet, expr, fromRequest, greatest, law, lit, now, ntile, param, rank, rollup, rowNumber, safeValidateRequest, subquery, summarize, t, tableRef, toLocal, validateRequest, when, where, window, windowFunnel, type AnyFrame, type TFloat } from "../src/index.ts";
-import { fromRows } from "../src/io.ts";
+import { fromArrow, fromCsv, fromJson, fromRows } from "../src/io.ts";
 import { synthesizeMv } from "../src/seal.ts";
 import { analytics } from "../src/packs/analytics.ts";
 import { qf } from "../src/packs/qf.ts";
@@ -1820,6 +1820,35 @@ export const questions: readonly Question[] = [
           sla_tier: r.sla_tuple.tupleAt(1),
           sla_weight: r.sla_tuple.tupleAt(2),
         }))
+        .sortBy("workflow", "id");
+    },
+  },
+  {
+    id: "static-data-auto-hydration",
+    asks: "Using auto-hydrated local SLA weights, literal-header CSV targets, and schema-validated Arrow bytes, which completed CI runs exceed their workflow target?",
+    // Exercises #706 (decision 0231): inferred fromRows() (number/Array/union-optional),
+    // object-array fromJson() without JSON round-trip, literal-header fromCsv(), and fromArrow(bytes, { columns }).
+    frame: () => {
+      const weights = fromRows([
+        { workflow: "ci", weight: 1.5, tags: ["core"] },
+        { workflow: "nightly", weight: 2.0, tags: ["matrix"], note: "slow" },
+      ]);
+      const targets = fromCsv("workflow,target_s\nci,60\nnightly,300");
+      const targetsLocal = toLocal(targets).filter((r) => r.target_s.gt(0));
+      const directJson = fromJson([{ workflow: "ci", target_s: 60 }]);
+      const validatedArrow = fromArrow(directJson.toArrow(), {
+        columns: { workflow: t.String, target_s: t.Int32 },
+      });
+      const ciTarget = validatedArrow.col("target_s").get(0);
+      const weightedLocal = toLocal(weights)
+        .assign((r) => ({ tag_count: r.tags.arr.len(), score: r.weight.mul(2) }))
+        .collect();
+      void weightedLocal;
+      void targetsLocal;
+      return completedRuns()
+        .filter((r) => r.duration_s.gt(param("ci_target")))
+        .bind({ ci_target: ciTarget })
+        .select("id", "workflow", "duration_s")
         .sortBy("workflow", "id");
     },
   },

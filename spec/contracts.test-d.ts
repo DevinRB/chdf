@@ -97,6 +97,7 @@ import {
   type CausalCertificate,
   type CausalCheckOptions,
   type ChdfError,
+  type DelimitedHeaderSchema,
   type DelimitedWriteOptions,
   type JsonWriteOptions,
   type RoleOverlayInput,
@@ -128,6 +129,8 @@ import {
   type FrameRoles,
   type FrameSourceInfo,
   type GuardMode,
+  type InferredInlineCol,
+  type InferredInlineSchema,
   type InsertIntoOptions,
   type InsertIntoTarget,
   type InstantValue,
@@ -6030,8 +6033,73 @@ const d224WMixed = when(d224Tbl.c.i32.eq(1), d224Tbl.c.ntup, lit([2n, null], t.T
 // @ts-expect-error named + unnamed Tuple branches in when() drop field names
 d224WMixed.tupleField("a");
 
+// ---------------------------------------------------------------------------
+// Decision 0231 (#706): Static data auto-hydration (InferredInlineCol,
+// InferredInlineSchema union keys, 1-level Array/Map, TJson, DelimitedHeaderSchema)
+// ---------------------------------------------------------------------------
+assert<Equal<InferredInlineCol<any>, ColType<TAny, boolean>>>();
+assert<Equal<InferredInlineCol<unknown>, ColType<TAny, boolean>>>();
+assert<Equal<InferredInlineCol<never>, ColType<TStr, true>>>();
+assert<Equal<InferredInlineCol<null>, ColType<TStr, true>>>();
+assert<Equal<InferredInlineCol<undefined>, ColType<TStr, true>>>();
+assert<Equal<InferredInlineCol<number>, ColType<TFloat, false>>>();
+assert<Equal<InferredInlineCol<number | null>, ColType<TFloat, true>>>();
+assert<Equal<InferredInlineCol<number | undefined>, ColType<TFloat, true>>>();
+assert<Equal<InferredInlineCol<string[]>, ColType<TArray<TStr, false>, false>>>();
+assert<Equal<InferredInlineCol<readonly []>, ColType<TArray<TStr, false>, false>>>();
+assert<Equal<InferredInlineCol<(number | null)[]>, ColType<TArray<TFloat, true>, false>>>();
+assert<Equal<InferredInlineCol<number[][]>, ColType<TArray<TAny, false>, false>>>();
+assert<Equal<InferredInlineCol<unknown[]>, ColType<TArray<TAny, true>, false>>>();
+assert<Equal<InferredInlineCol<Map<string, number>>, ColType<TMap<TStr, TFloat, false>, false>>>();
+assert<Equal<InferredInlineCol<ReadonlyMap<bigint, DecimalValue | null>>, ColType<TMap<TInt<64, true>, TDecimal, true>, false>>>();
+assert<Equal<InferredInlineCol<ReadonlyMap<string, number[]>>, ColType<TMap<TStr, TAny, false>, false>>>();
+assert<Equal<InferredInlineCol<{ a: number; b: string }>, ColType<TJson, false>>>();
+assert<Equal<InferredInlineCol<{ a: number } | undefined>, ColType<TJson, true>>>();
+assert<Equal<InferredInlineCol<Date>, ColType<TTime, false>>>();
+assert<Equal<InferredInlineCol<string | number>, ColType<TAny, boolean>>>();
+assert<Equal<InferredInlineCol<Uint8Array>, ColType<TAny, boolean>>>();
+
+type D231UnionSchema = InferredInlineSchema<{ id: number; tag: string } | { id: number; note: string }>;
+assert<Equal<D231UnionSchema["id"], ColType<TFloat, false>>>();
+assert<Equal<D231UnionSchema["tag"], ColType<TStr, true>>>();
+assert<Equal<D231UnionSchema["note"], ColType<TStr, true>>>();
+assert<Equal<InferredInlineSchema<Record<string, unknown>>, DynamicSchema>>();
+assert<Equal<InferredInlineSchema<never>, DynamicSchema>>();
+
+const d231Local = toLocal([{ price: 185.5, qty: 10, tags: ["a"] }]);
+const d231LocalOut = d231Local.assign((r) => ({ notional: r.price.mul(r.qty), nTags: r.tags.arr.len() }));
+type D231LocalSchema = typeof d231LocalOut extends LocalFrame<infer S> ? S : never;
+assert<Equal<D231LocalSchema["price"], ColType<TFloat, false>>>();
+assert<Equal<D231LocalSchema["qty"], ColType<TFloat, false>>>();
+assert<Equal<D231LocalSchema["tags"], ColType<TArray<TStr, false>, false>>>();
+assert<Equal<D231LocalSchema["notional"], ColType<TFloat, false>>>();
+assert<Equal<D231LocalSchema["nTags"], ColType<TInt<64, false>, false>>>();
+
+// DelimitedHeaderSchema literal parsing, CRLF/LF/BOM, 32-col bound, and fallbacks
+type D231Csv = DelimitedHeaderSchema<"type,sales\ndetached,250">;
+assert<Equal<keyof D231Csv, "type" | "sales">>();
+assert<Equal<D231Csv["sales"], ColType<TAny, boolean>>>();
+type D231Tsv = DelimitedHeaderSchema<"\uFEFFsym\tpx\r\nAAPL\t190.5", "\t">;
+assert<Equal<keyof D231Tsv, "sym" | "px">>();
+type D231Single = DelimitedHeaderSchema<"id\n1">;
+assert<Equal<keyof D231Single, "id">>();
+type D231MixedEol = DelimitedHeaderSchema<"a,b\n1,2\r\n3,4">;
+assert<Equal<keyof D231MixedEol, "a" | "b">>();
+type D231Cols32 = DelimitedHeaderSchema<"c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11,c12,c13,c14,c15,c16,c17,c18,c19,c20,c21,c22,c23,c24,c25,c26,c27,c28,c29,c30,c31,c32\n1">;
+assert<Equal<keyof D231Cols32, "c1" | "c2" | "c3" | "c4" | "c5" | "c6" | "c7" | "c8" | "c9" | "c10" | "c11" | "c12" | "c13" | "c14" | "c15" | "c16" | "c17" | "c18" | "c19" | "c20" | "c21" | "c22" | "c23" | "c24" | "c25" | "c26" | "c27" | "c28" | "c29" | "c30" | "c31" | "c32">>();
+type D231Cols33 = DelimitedHeaderSchema<"c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11,c12,c13,c14,c15,c16,c17,c18,c19,c20,c21,c22,c23,c24,c25,c26,c27,c28,c29,c30,c31,c32,c33\n1">;
+assert<Equal<D231Cols33, DynamicSchema>>();
+assert<Equal<DelimitedHeaderSchema<string>, DynamicSchema>>();
+assert<Equal<DelimitedHeaderSchema<"a,b\n1,2" | "c,d\n3,4">, DynamicSchema>>();
+assert<Equal<DelimitedHeaderSchema<'"a,b",c\n1,2'>, DynamicSchema>>();
+assert<Equal<DelimitedHeaderSchema<"a, b\n1,2">, DynamicSchema>>();
+assert<Equal<DelimitedHeaderSchema<",b\n1,2">, DynamicSchema>>();
+assert<Equal<DelimitedHeaderSchema<"a,a\n1,2">, DynamicSchema>>();
+assert<Equal<DelimitedHeaderSchema<"">, DynamicSchema>>();
+
 export {
   d224DiffWin, d224PctWin, d224InLit, d224NotInLit, d224NiInLit, d224TsInRel, d224FilterLit,
   d224InsOpts, d224InsRes, d224U12El1, d224U12El2, d224N12A, d224N12B, d224MixedU,
   d224WPos1, d224WPos2, d224WSameA, d224WSameB, d224WMixed,
+  d231Local, d231LocalOut,
 };

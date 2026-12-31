@@ -458,6 +458,7 @@ strict(ColumnImpl.prototype, { get: 1, toFloat64Array: "1 allowPrecisionLoss", t
 
 export const WITH_META = Symbol("withMeta");
 export const SLICE = Symbol("slice");
+export const PROJECT_COLUMNS = Symbol("projectColumns");
 export const IS_DETACHED = Symbol("isDetached");
 export const BYTE_SIZE = Symbol("byteSize");
 export const ON_DETACH = Symbol("onDetach");
@@ -618,6 +619,18 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
   [SLICE](limit: number, metaPatch?: Partial<ResultMeta>): TableImpl<S> {
     const n = Math.max(0, Math.min(limit, this.#numRows));
     return this.#sliceRange(0, n, metaPatch, true);
+  }
+
+  /** @internal Zero-copy column projection and reordering, reusing buffers and detach state. */
+  [PROJECT_COLUMNS](names: readonly string[]): TableImpl<S> {
+    checkDetached(this.#state);
+    const byName = new Map(this.#inits.map((init) => [init.info.name, init]));
+    const projected = names.map((name) => {
+      const init = byName.get(name);
+      if (!init) fail("E-NAME", `Column ${JSON.stringify(name)} not found.`);
+      return init;
+    });
+    return new TableImpl<S>(this.#numRows, projected, this.#meta, this.#state, this.#shared);
   }
 
   get numRows(): number { checkDetached(this.#state); return this.#numRows; }
