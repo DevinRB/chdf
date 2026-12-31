@@ -1267,7 +1267,7 @@ function foldDictValidity(
   return nulls === 0 ? { nullCount: 0 } : { validity: out, nullCount: nulls };
 }
 
-const EMPTY_U8 = new Uint8Array(0);
+const EMPTY_U8 = /* @__PURE__ */ new Uint8Array(0);
 
 function sliceBitmap(src: Uint8Array, start: number, len: number): Uint8Array {
   if (len === 0) return EMPTY_U8;
@@ -2176,47 +2176,34 @@ function encodeStorage(
     return encodeFromValues(vals, dtype);
   }
 
-  // UUID: always emit RFC-4122 big-endian FixedSizeBinary(16) regardless of RowBinary vs Arrow vs dictionary source.
-  if (base.kind === "uuid") {
-    if (readCell) {
+  const fixed16 = (writeFn: (s: string, out: Uint8Array, off: number) => void): EncodedArrowCol | undefined => {
+    if (readCell && base.kind === "uuid") {
       const out = new Uint8Array(length * 16);
       for (let i = 0; i < length; i++) {
         if (validity && !isValidBit(validity, i)) continue;
         const s = readCell(i) as string;
-        if (s) writeUuidBigEndian(s, out, i * 16);
+        if (s) writeFn(s, out, i * 16);
       }
       return { type, nullable, batch: { type, length, nullCount, validity: valBuf, values: out } };
     }
     if (storage.kind === "wide") {
-      const raw = new Uint8Array(storage.limbs.buffer, storage.limbs.byteOffset, length * 16);
-      return { type, nullable, batch: { type, length, nullCount, validity: valBuf, values: raw } };
+      return { type, nullable, batch: { type, length, nullCount, validity: valBuf, values: new Uint8Array(storage.limbs.buffer, storage.limbs.byteOffset, length * 16) } };
     }
     if (storage.kind === "utf8") {
       const out = new Uint8Array(length * 16);
       for (let i = 0; i < length; i++) {
         if (validity && !isValidBit(validity, i)) continue;
         const s = decodeUtf8Slice(storage.bytes, Number(storage.offsets[i]!), Number(storage.offsets[i + 1]!));
-        if (s) writeUuidBigEndian(s, out, i * 16);
+        if (s) writeFn(s, out, i * 16);
       }
       return { type, nullable, batch: { type, length, nullCount, validity: valBuf, values: out } };
     }
-  }
-
-  // IPv6: FixedSizeBinary(16) big-endian (accepts both wide limbs and utf8 text storage).
-  if (base.kind === "ipv6") {
-    if (storage.kind === "wide") {
-      const raw = new Uint8Array(storage.limbs.buffer, storage.limbs.byteOffset, length * 16);
-      return { type, nullable, batch: { type, length, nullCount, validity: valBuf, values: raw } };
-    }
-    if (storage.kind === "utf8") {
-      const out = new Uint8Array(length * 16);
-      for (let i = 0; i < length; i++) {
-        if (validity && !isValidBit(validity, i)) continue;
-        const s = decodeUtf8Slice(storage.bytes, Number(storage.offsets[i]!), Number(storage.offsets[i + 1]!));
-        if (s) writeIpv6Bytes(s, out, i * 16);
-      }
-      return { type, nullable, batch: { type, length, nullCount, validity: valBuf, values: out } };
-    }
+    return undefined;
+  };
+  // UUID / IPv6: RFC-4122 / big-endian FixedSizeBinary(16).
+  if (base.kind === "uuid" || base.kind === "ipv6") {
+    const enc = fixed16(base.kind === "uuid" ? writeUuidBigEndian : writeIpv6Bytes);
+    if (enc) return enc;
   }
 
   // Wide integers (Int128/UInt128/Int256/UInt256) stored as BigUint64Array limbs -> FixedSizeBinary.

@@ -88,7 +88,7 @@ import { catalogSources } from "./info.ts";
 import { EXEC_OPT_KEYS, Fr, Table, UnopenedTable, adviseCapped, attachFrame, boundFrame, boundLimitFrame, cacheOf, execOf, factsOf, proofOf, sourceColsOf, sourceFrame, type FrameExecutor } from "./frame.ts";
 import type { PlanNode } from "./plan.ts";
 import { OVERFLOW_SETTING_NAME, buildDoctorReport, defaultCapabilities, type DoctorDiagnostic } from "./probe.ts";
-import { STATEMENTS, snapshotOf, type Row as PullRow } from "./pull.ts";
+import type { Row as PullRow } from "./pull.ts";
 import { BYTE_SIZE, IS_DETACHED, SLICE, WITH_META, unwrapDtype, type TableImpl } from "./result.ts";
 import { decodeRowBinary, decodeRowBinaryRaw, parseDtype } from "./rowbinary.ts";
 import { registerTableSemantics } from "./semantics.ts";
@@ -685,6 +685,7 @@ export async function introspectSnapshot(
   includeFunctions = true,
   sequential = false,
 ): Promise<CatalogSnapshot> {
+  const { STATEMENTS, snapshotOf } = await import("./pull-runtime.ts");
   const targetDbs = databases?.length
     ? [...databases]
     : [await runMetadataQuery(transport, "SELECT currentDatabase() AS db", [], signal).then((r) => (r.rows > 0 ? String(r.columns[0]!.readValue(0)) : "default"))];

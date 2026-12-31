@@ -1,11 +1,13 @@
 // What `chdf pull` does with what the server says (spec §3.2, §4.1, §4.2, §4.6):
 // metadata rows in, a `CatalogSnapshot` and its static types out.
 //
-// This is not part of the core entry point, and nothing in `index.ts` imports
-// it: a page that loads a snapshot does not carry what wrote it. It is the body
-// of the `chdf` command, which is not built; until it is, `tools/pull.ts` is
-// what runs it. Nothing here performs I/O (L10): the caller sends the two
-// statements below and hands over the rows, the server's version and the time.
+// This is not statically imported by `index.ts` or `connect.ts`: a page that
+// loads a snapshot does not carry what wrote it. `connect.ts` loads it lazily
+// via dynamic `import("./pull.ts")` only inside `introspectSnapshot()` during
+// snapshot-less live DDL introspection, while `chdf pull` (`src/cli.ts`,
+// `tools/pull.ts`) and `src/sources.ts` import it directly. Nothing here
+// performs I/O (L10): the caller sends the statements below and hands over the
+// rows, the server's version and the time.
 //
 // Constraints are read out of the table definition (`create_table_query`), on
 // every server and for every identity: the system table of constraints is
