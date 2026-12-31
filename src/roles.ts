@@ -847,7 +847,55 @@ function checkWindowRoles(name: string, root: Node, measures: ReadonlyMap<string
   }
 }
 
-function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, verb: number, allowCast?: AllowTemporalCast): Facts {
+const SYNTH_ADDITIVE: Measure = Object.freeze({ kind: "additive" });
+
+/**
+ * True when `sum(arg)` can safely synthesize an inferred `{ kind: "additive" }` measure role (§8.1, decision 0230):
+ * no referenced column carries an existing measure role in `before` (preserving decision 0057 for single-instant
+ * snapshots, mismatched-unit `additive + additive`, and explicit companions), and bare columns have numeric/bool/`any` type.
+ */
+function canSynthesizeSumAdditive(
+  arg: Node,
+  before: ReadonlyMap<string, Measure>,
+  inputCols?: readonly { readonly name: string; readonly rt: RType }[],
+): boolean {
+  const column = columnOf(arg, "numeric");
+  if (column !== undefined) {
+    if (before.has(column)) return false;
+    if (inputCols) {
+      const col = inputCols.find((c) => c.name === column);
+      if (col && !/^(int|float|decimal|bool|any)$/.test(col.rt.kind)) return false;
+    }
+    return true;
+  }
+  const todo: unknown[] = [arg];
+  const seen = new WeakSet<object>();
+  while (todo.length) {
+    const part = todo.pop();
+    if (part === null || typeof part !== "object" || seen.has(part)) continue;
+    seen.add(part);
+    const n = part as Node;
+    if (n.kind === "lambda" || n.kind === "window" || n.kind === "subquery") continue;
+    if (n.kind === "inSubquery") {
+      todo.push(n.arg);
+      continue;
+    }
+    if (n.kind === "col") {
+      if (before.has(n.name)) return false;
+      continue;
+    }
+    for (const inner of Array.isArray(part) ? part : Object.values(part)) todo.push(inner);
+  }
+  return true;
+}
+
+function aggregate(
+  node: Extract<PlanNode, { kind: "aggregate" }>,
+  from: Facts,
+  verb: number,
+  allowCast?: AllowTemporalCast,
+  inputCols?: readonly { readonly name: string; readonly rt: RType }[],
+): Facts {
   const { roles } = from;
   const hasModifier = node.modifier !== undefined;
   const modLabel = node.modifier === "rollup" ? "withRollup()" : "withCube()";
@@ -927,11 +975,21 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
     const sum = m.kernel === "sum" && !m.distinct && arg ? additive(arg, before, leaves) : undefined;
     const level = of?.kind === "snapshot" && /^(mean|first|last|argMax|argMin)$/.test(m.kernel) && !m.distinct && of.entityKey.every((key) => kept.has(key)) ? of : undefined;
     if (level) leaves.push(column!);
-    const keptMeasure = sum ?? level;
+    let keptMeasure = sum ?? level;
+    let synthesized = false;
+    if (!keptMeasure && !m.distinct) {
+      if (m.kernel === "count") {
+        keptMeasure = SYNTH_ADDITIVE;
+        synthesized = true;
+      } else if (m.kernel === "sum" && arg && m.options?.minCount === undefined && canSynthesizeSumAdditive(arg, before, inputCols)) {
+        keptMeasure = SYNTH_ADDITIVE;
+        synthesized = true;
+      }
+    }
     if (!keptMeasure) continue;
-    measures.push(Object.freeze([name, carriedMeasure(keptMeasure, kept)] as const));
-    // It rests on inference alone where everything it is made of does.
-    if (leaves.every((leaf) => from.inferred.has(mark("measures", leaf)))) inferred.add(mark("measures", name));
+    measures.push(Object.freeze([name, synthesized ? keptMeasure : carriedMeasure(keptMeasure, kept)] as const));
+    // Synthesized count()/sum() roles and measures built solely from inferred inputs carry inferred standing (§8.1).
+    if (synthesized || leaves.every((leaf) => from.inferred.has(mark("measures", leaf)))) inferred.add(mark("measures", name));
     for (const leaf of leaves) carried.add(leaf);
   }
   const dropMeasureReason = hasModifier
@@ -1253,9 +1311,9 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
   );
 }
 
-/** True when `node` is the internal `union()` / `unionByName()` emitted by `withTotals()` or `summarize({ totals: true })` (decisions 0188, 0224). */
-function isWithTotalsUnion(node: Extract<PlanNode, { kind: "union" }>): boolean {
-  if (node.inputs.length !== 2) return false;
+/** True when `node` is the internal `union()` / `unionByName()` emitted by `withTotals()` or `summarize({ totals: true })` (decisions 0188, 0224, 0230). */
+export function isWithTotalsUnion(node: PlanNode): boolean {
+  if (node.kind !== "union" || node.inputs.length !== 2) return false;
   const [left, right] = node.inputs;
   if (!left || !right || left.kind !== "project" || left.mode !== "select" || right.kind !== "project" || right.mode !== "select") {
     return false;
@@ -1364,7 +1422,7 @@ export function step(
   const folds = node.kind === "latestBy" || (node.kind === "limitBy" && node.n > 0);
   // Nothing in, nothing out: only a declaration, filter (which can pin/bound columns), and bucket make facts where there were none. A frame with no role is
   // folded all the same by a pick of the latest row (latestBy/limitBy/dedup), for the `knownAt` / `recordedAt` it may be given later.
-  if (inputs.every((input) => input.roles === NO_ROLES && input.pinned.size === 0 && input.boundedCols.size === 0) && node.kind !== "annotate" && node.kind !== "filter" && !(node.kind === "aggregate" && node.bucket)) {
+  if (inputs.every((input) => input.roles === NO_ROLES && input.pinned.size === 0 && input.boundedCols.size === 0) && node.kind !== "annotate" && node.kind !== "filter" && node.kind !== "aggregate") {
     return {
       ...from,
       folded: folds || inputs.some((input) => input.folded),
@@ -1423,7 +1481,7 @@ export function step(
       return after(from, verb, made.out, made.inferred, made.drops, from.bounded, from.folded, pinned, from.boundedRecorded, from.foldedRecorded, boundedCols);
     }
     case "aggregate":
-      return aggregate(node, from, verb, allowCast);
+      return aggregate(node, from, verb, allowCast, inputCols);
     case "limit":
       return without("limit()/limitBy() can evict existing rows as new rows arrive.");
     case "limitBy":

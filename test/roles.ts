@@ -458,11 +458,16 @@ function aggregated(m: Model, keys: readonly string[], measures: readonly Reduct
       const columns = plain(r.of) !== undefined ? [plain(r.of)!] : pair(r.of) ? [...pair(r.of)!] : [];
       const first = columns[0] === undefined ? undefined : measureOf(m, columns[0]);
       let made: Claim | undefined;
+      let synthesized = false;
       if (r.kernel === "sum") made = columns.length === 2 ? summed(m, r.name, columns as [string, string]) : first?.m.kind === "additive" ? measureClaim(r.name, first.m, first.inferred) : undefined;
       else if (/^(mean|first|last|argMax|argMin)$/.test(r.kernel) && columns.length === 1 && first?.m.kind === "snapshot" && first.m.entityKey.every(key)) made = measureClaim(r.name, first.m, first.inferred);
+      if (!made && (r.kernel === "count" || (r.kernel === "sum" && columns.every((col) => measureOf(m, col) === undefined)))) {
+        made = measureClaim(r.name, { kind: "additive" }, true);
+        synthesized = true;
+      }
       if (!made) continue;
       carried.push(made);
-      for (const column of columns) carriers.add(column);
+      if (!synthesized) for (const column of columns) carriers.add(column);
     }
   }
   // A measure follows no key: it is carried by an output, or it is lost. Under resample, eventTime and validInterval are set by the bucket.

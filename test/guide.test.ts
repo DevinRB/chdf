@@ -816,7 +816,7 @@ test("L10 [fixture]: (#598) every verb and built-in example in docs.json compile
   assert.deepEqual(failures, [], `docs.json examples failed to compile:\n${failures.join("\n")}`);
 });
 
-test("§3.2 [fixture]: (decision 0198, #599) guide() / lookupDoc() explain when summarize() measures carry a role, that count() gets none, and A-ROLLUP-DROPPED on rollup()", () => {
+test("§3.2 [fixture]: (decisions 0198, 0230, #599, #704) guide() / lookupDoc() explain synthesized additive roles for count()/sum() and A-ROLLUP-DROPPED on rollup()", () => {
   const sumHits = lookupDoc("summarize");
   const rollHits = lookupDoc("rollup");
   assert.ok(sumHits.length >= 1, "expected lookupDoc('summarize') hit");
@@ -824,11 +824,12 @@ test("§3.2 [fixture]: (decision 0198, #599) guide() / lookupDoc() explain when 
 
   const sumSummary = sumHits.map((h) => h.summary).join(" ");
   const rollSummary = rollHits.map((h) => h.summary).join(" ");
-  assert.match(sumSummary, /measure role/i);
+  assert.match(sumSummary, /additive/i);
   assert.match(sumSummary, /count\(\)/);
+  assert.match(sumSummary, /sumOrNull\(\)/);
   assert.match(sumSummary, /orderBy/); // preserves #598 sort-order sentence
   assert.match(rollSummary, /A-ROLLUP-DROPPED/);
-  assert.match(rollSummary, /measure role/i);
+  assert.match(rollSummary, /additive/i);
   assert.match(rollSummary, /count\(\)/);
 });
 

@@ -2161,18 +2161,19 @@ function summarizeImpl(
   // 6. Propagate explicit model measure roles & derived measure roles onto output frame (zero overhead when none declared).
   if (entry && (explicitRoledMeasures.length > 0 || graph.derivedOrder.length > 0)) {
     const outColSet = new Set(current.cols.map((c) => c.name));
-    const existingRoles = new Map<string, Measure>(current.roles().roles.measures ?? []);
     const propagated: (readonly [string, Measure])[] = [];
     for (const req of requestedOrder) {
       if (req.kind !== "named") continue;
       const def = entry.measures.get(req.name)!;
       if (def.role) {
-        const adapted = adaptRoleForOutput(def.role, outColSet);
-        if (adapted) propagated.push(Object.freeze([req.name, adapted] as const));
+        if (def.role.kind === "none") {
+          propagated.push(Object.freeze([req.name, def.role] as const));
+        } else {
+          const adapted = adaptRoleForOutput(def.role, outColSet);
+          if (adapted) propagated.push(Object.freeze([req.name, adapted] as const));
+        }
       } else if (def.kind === "derived") {
         propagated.push(Object.freeze([req.name, inferDerivedRole(def.node, outColSet)] as const));
-      } else if (existingRoles.has(req.name)) {
-        propagated.push(Object.freeze([req.name, existingRoles.get(req.name)!] as const));
       }
     }
     if (propagated.length) {

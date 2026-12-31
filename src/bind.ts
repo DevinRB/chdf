@@ -26,7 +26,7 @@ import { catalogSources, described, observed, scanOrigins, stepOrigins } from ".
 import { typeOf } from "./load.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
 import { RULES, rewrite, testing } from "./rewrite.ts";
-import { derivedRoleAdvisories, report, type Facts } from "./roles.ts";
+import { derivedRoleAdvisories, isWithTotalsUnion, report, type Facts } from "./roles.ts";
 import { ROOT_PLACE, isApart, keep, mentions, placePath, print, quote, rawQuerySourceKey, rollupOmittedOf, sidesOf, slotType, sourceKey, stepPlace, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Place, type ResolvedDict, type Seen, type UserParam } from "./sql.ts";
 import { ANY, BOOL, castOneSide, comparable, fullKeyType, isNumeric, joinKeys, nullable, t, temporalCastRefusal, tupleHasNullable, unionColType, zoneOf, type RType } from "./types.ts";
 import { canonical, compareCanonical, compileSafeRegex, type Canonical } from "./value.ts";
@@ -1460,7 +1460,7 @@ class Binder {
         curPlace = stepPlace(curPlace, "left");
         curAdvPlace = stepPlace(curAdvPlace, "left");
       } else {
-        const transparent = isSyntheticTotalsUnion(node);
+        const transparent = isWithTotalsUnion(node);
         node = node.inputs[0]!;
         curPlace = stepPlace(stepPlace(curPlace, "inputs"), 0);
         if (!transparent) curAdvPlace = stepPlace(stepPlace(curAdvPlace, "inputs"), 0);
@@ -2048,7 +2048,7 @@ class Binder {
         return frame.unpivot({ columns: node.columns, nameAs: node.nameAs, valueAs: node.valueAs });
       case "union": {
         const inputsPlace = stepPlace(nodePlace, "inputs");
-        const transparent = isSyntheticTotalsUnion(node);
+        const transparent = isWithTotalsUnion(node);
         const inputsAdvPlace = transparent ? nodeAdvPlace : stepPlace(nodeAdvPlace, "inputs");
         const others = node.inputs.slice(1).map((inp, i) => this.frame(inp, stepPlace(inputsPlace, i + 1), transparent ? nodeAdvPlace : stepPlace(inputsAdvPlace, i + 1)));
         const made = node.byName
@@ -2058,7 +2058,7 @@ class Binder {
               ? frame.unionByName(...others, { allowMissing: false })
               : frame.unionByName(...others)
           : frame.union(...others);
-        if (this.#advice) {
+        if (this.#advice && !transparent) {
           const branches = [frame, ...others];
           for (const col of made.cols) {
             const schemes = new Set<string>();
@@ -2223,29 +2223,11 @@ function planChildren(node: PlanNode): readonly PlanNode[] {
   return [];
 }
 
-/** True when `node` is the internal 2-branch `union()` emitted by `withTotals()` / `summarize({ totals: true })` (decision 0188). */
-function isSyntheticTotalsUnion(node: PlanNode): boolean {
-  if (node.kind !== "union" || node.byName || node.inputs.length !== 2) return false;
-  const [left, right] = node.inputs;
-  if (!left || !right || left.kind !== "project" || left.mode !== "select" || right.kind !== "project" || right.mode !== "select") {
-    return false;
-  }
-  if (left.exprs.length !== right.exprs.length || left.exprs.length < 2) return false;
-  const lastL = left.exprs.at(-1)!;
-  const lastR = right.exprs.at(-1)!;
-  if (!/^__chdf_is_total_*$/.test(lastL[0]) || lastR[0] !== lastL[0]) return false;
-  return (
-    lastL[1].kind === "lit" && lastL[1].type === "UInt8" && lastL[1].value === "0" &&
-    lastR[1].kind === "lit" && lastR[1].type === "UInt8" && lastR[1].value === "1" &&
-    right.exprs.some(([, e]) => e.kind === "lit" && e.value === null)
-  );
-}
-
 function planChildSteps(node: PlanNode, path: NodePath): readonly (readonly [PlanNode, NodePath])[] {
   if ("source" in node) return [[node.source, [...path, "source"]]];
   if (node.kind === "join" || node.kind === "asofJoin") return [[node.left, [...path, "left"]], [node.right, [...path, "right"]]];
   if (node.kind === "union") {
-    if (isSyntheticTotalsUnion(node)) return node.inputs.map((inp) => [inp, path] as const);
+    if (isWithTotalsUnion(node)) return node.inputs.map((inp) => [inp, path] as const);
     return node.inputs.map((inp, i) => [inp, [...path, "inputs", i]] as const);
   }
   return [];
@@ -3795,7 +3777,7 @@ function adviseScansAndJoins(
       continue;
     }
     if (node.kind === "union") {
-      const transparent = isSyntheticTotalsUnion(node);
+      const transparent = isWithTotalsUnion(node);
       for (let i = node.inputs.length - 1; i >= 0; i--) {
         const inp = node.inputs[i]!;
         stack.push({

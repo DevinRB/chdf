@@ -56,7 +56,7 @@ const NOT_BUILT: Readonly<Record<string, () => unknown>> = {};
 test("L12, L12/time [property]: generated role propagations match spec/data/verbs.json and report every dropped role once at the dropping verb", () => {
   const rows = [...verbs.verbs.map((row) => row.name), ...verbs.propagation.map((row) => row.name)];
   // The oracle was written against these words. When a cell of the table changes, update test/roles.ts first, then re-pin this hash.
-  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "7c0f247e69f7d12c76e48dc73a8cd88f", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
+  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "3279bc6c38891b621c7ecc04d38b5a28", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
 
   const reached: Record<string, number> = {};
   // What the cases held. Each is a way a rule can show, and a generator that stops reaching one fails below.
@@ -233,7 +233,7 @@ test("§8.1: aggregations preserve group-key clocks/dimensions, max-derived even
     entityKeys: ["sym"],
     eventTime: "ts",
     knownAt: { column: "known" },
-    measures: [["shares", { kind: "additive", unit: "shares" }], ["both", { kind: "additive", unit: "shares" }]],
+    measures: [["shares", { kind: "additive", unit: "shares" }], ["both", { kind: "additive", unit: "shares" }], ["n", { kind: "additive" }]],
     dimensions: [["sym", {}], ["venue", { values: ["XNAS", "XNYS"] }]],
     lateness: hour,
     uniqueOrder: true,
@@ -247,7 +247,7 @@ test("§8.1: aggregations preserve group-key clocks/dimensions, max-derived even
   assert.deepEqual(levels, { measures: [["mean", { kind: "snapshot", entityKey: ["acct"] }], ["first", { kind: "snapshot", entityKey: ["acct"] }]] });
   assert.deepEqual(frame.groupBy("sym").agg((r: any) => ({ mean: r.bal.mean() })).roles().roles.measures, undefined);
   // The verbs that are an aggregation or a distinct of one column: `value` is that column.
-  assert.deepEqual(frame.valueCounts("sym").roles().roles, { entityKeys: ["value"], dimensions: [["value", {}]] });
+  assert.deepEqual(frame.valueCounts("sym").roles().roles, { entityKeys: ["value"], measures: [["count", { kind: "additive" }]], dimensions: [["value", {}]] });
   assert.deepEqual(frame.distinctValues("ts").roles().roles, { eventTime: "value", lateness: hour, appendOnly: true });
 });
 
@@ -482,12 +482,14 @@ test("§8.1, L12/time: resample sets eventTime, validInterval, and bucket-end kn
     eventTime: "ts",
     validInterval: { column: "ts", step: step1h, label: "left" },
     knownAt: { column: "ts", offset: step1h },
+    measures: [["n", { kind: "additive" }]],
   });
   const plainRight = tableRef("m", "t", { ts: t.DateTime64(3, "UTC") }).resample("1h", { on: "ts", label: "right" }).agg(() => ({ n: count() })).roles();
   assert.deepEqual(plainRight.roles, {
     eventTime: "ts",
     validInterval: { column: "ts", step: step1h, label: "right" },
     knownAt: { column: "ts" },
+    measures: [["n", { kind: "additive" }]],
   });
   // Downstream rename/drop follow validInterval and knownAt.offset; join({ knownAt: "later" }) refuses offset knownAt.
   const renamed = tableRef("m", "t", { ts: t.DateTime64(3, "UTC"), sym: t.String }).resample("1h", { on: "ts", by: ["sym"] }).agg(() => ({ n: count() })).rename({ ts: "bar" });
@@ -495,6 +497,7 @@ test("§8.1, L12/time: resample sets eventTime, validInterval, and bucket-end kn
     eventTime: "bar",
     validInterval: { column: "bar", step: step1h, label: "left" },
     knownAt: { column: "bar", offset: step1h },
+    measures: [["n", { kind: "additive" }]],
   });
   const rightSide = trades({ knownAt: { column: "t2" } });
   assert.equal(refusal(() => trades({}).resample("1h", { on: "ts", by: ["sym"] }).agg(() => ({ n: count() })).join(rightSide, { on: "sym", knownAt: "later" }))?.code, "E-ROLE");
@@ -538,9 +541,9 @@ test("§8.1: rolesOf() and catalog.frame() recover the exact builder-chain roles
   const twice = keyed({ k: "sym", k2: "sym", day: "ts" });
   assert.deepEqual(twice.roles, { entityKeys: ["k"], eventTime: "day", measures: shares, dimensions: [["k", {}]], lateness: hour, uniqueOrder: true });
   assert.equal(dropped(twice).includes("dimensions venue @1"), true);
-  // The same plan over a snapshot that says nothing of its table has what the plan itself declares, and no more.
+  // The same plan over a snapshot that says nothing of its table has what the plan itself declares, plus synthesized inferred additive roles for count()/sum().
   const bare = snapshot(NONE, NONE);
-  assert.deepEqual(rolesOf(read(bytes(chains["an aggregation"])), bare), { roles: {}, inferred: [], dropped: [] });
+  assert.deepEqual(rolesOf(read(bytes(chains["an aggregation"])), bare), { roles: { measures: [["shares", { kind: "additive" }]] }, inferred: ["measures"], dropped: [] });
   assert.deepEqual(rolesOf(read(bytes(chains["a declaration in the chain"])), bare).roles, { eventTime: "ts", tieBreakSeq: "seq", measures: [["qty", { kind: "additive", unit: "lots" }]] });
   // It takes a plan and a snapshot, and what is neither is refused as each is anywhere.
   assert.equal(refusal(() => (rolesOf as any)(table.toIR(), {}))?.code, "E-IR");
@@ -2278,4 +2281,124 @@ test("§8.1, L12 [fixture]: E-ROLE diagnostics surface upstream RoleDrop verb in
   expectDropNote("LocalFrame.latestBy after drop(sym)", () => localBase.drop("sym").latestBy(), /entityKeys "sym"/);
   expectDropNote("LocalFrame.asofJoin after drop(ts)", () => localBase.drop("ts").asofJoin(localRight, { on: "sym" }), /eventTime "ts"/);
   expectDropNote("LocalFrame.join({ knownAt: 'later' }) after drop(ka)", () => localBase.drop("ka").join(localRight, { on: "sym", knownAt: "later" }), /knownAt "ka"/);
+});
+
+test("L12 [fixture]: (decision 0230, #704) non-distinct count() and plain numeric sum() synthesize inferred additive roles while preserving qualifiers and safety drops", () => {
+  const raw = tableRef("m704", "orders", {
+    region: t.String,
+    ts: t.DateTime("UTC"),
+    amount: t.Float64,
+    qty: t.Int32,
+    ccy_amt: t.Float64,
+    bal: t.Float64,
+    unit_px: t.Float64,
+  });
+  const roled = raw.withRoles({
+    eventTime: "ts",
+    measures: [
+      ["ccy_amt", { kind: "additive", currency: "USD" }],
+      ["bal", { kind: "snapshot", entityKey: ["region"] }],
+      ["unit_px", { kind: "nonAdditive", reason: "unit price" }],
+    ],
+  });
+
+  // 1. Plain unannotated count(), count(col), count().where(), sum(), and sum().where() synthesize inferred additive.
+  const agg = raw.groupBy("region").agg((r) => ({
+    n: count(),
+    n_amt: r.amount.count(),
+    n_pos: count().where(r.amount.gt(0)),
+    total: r.amount.sum(),
+    pos_total: r.amount.sum().where(r.amount.gt(0)),
+    avg_amt: r.amount.mean(),
+    s_or_null: r.amount.sumOrNull(),
+    s_min2: r.amount.sum({ minCount: 2 }),
+    uniq_amt: r.amount.nunique(),
+  }));
+  assert.deepEqual(agg.roles(), {
+    roles: {
+      measures: [
+        ["n", { kind: "additive" }],
+        ["n_amt", { kind: "additive" }],
+        ["n_pos", { kind: "additive" }],
+        ["total", { kind: "additive" }],
+        ["pos_total", { kind: "additive" }],
+      ],
+    },
+    inferred: ["measures"],
+    dropped: [],
+  });
+
+  // 2. Preserves declared currency/unit; does NOT synthesize for snapshot single-instant or withRollup()/withCube().
+  const withQual = roled.groupBy("region").agg((r) => ({
+    usd_total: r.ccy_amt.sum(),
+    n: count(),
+  }));
+  assert.deepEqual(withQual.roles().roles.measures, [
+    ["usd_total", { kind: "additive", currency: "USD" }],
+    ["n", { kind: "additive" }],
+  ]);
+  assert.deepEqual(withQual.roles().inferred, [], "mixed declared + inferred measures do not report inferred standing");
+
+  const snapInstant = roled.groupBy("ts").agg((r) => ({ total_bal: r.bal.sum() }));
+  assert.equal(snapInstant.roles().roles.measures, undefined, "single-instant snapshot sum stays unroled (decision 0057)");
+
+  assert.equal(refusal(() => roled.groupBy("region").agg((r) => ({ bad: r.unit_px.sum() })))?.code, "E-ROLE");
+
+  const withRoll = raw.groupBy("region").withRollup().agg((r) => ({ n: count(), total: r.amount.sum() }));
+  assert.equal(withRoll.roles().roles.measures, undefined);
+
+  // Mismatched-unit additive + additive sum must NOT synthesize an un-united additive role.
+  const mismatched = raw
+    .withRoles({
+      measures: [
+        ["amount", { kind: "additive", unit: "usd" }],
+        ["qty", { kind: "additive", unit: "shares" }],
+      ],
+    })
+    .groupBy("region")
+    .agg((r) => ({ mixed: r.amount.add(r.qty).sum() }));
+  assert.equal(mismatched.roles().roles.measures, undefined);
+
+  // 3. Downstream safety drops: withTotals(), distinct(), and 1:m join all drop synthesized additive roles.
+  const wt = agg.withTotals();
+  assert.equal(wt.roles().roles.measures, undefined);
+  assert.ok(wt.roles().dropped.some((d) => d.role === "measures" && d.column === "n"));
+  assert.ok(wt.roles().dropped.some((d) => d.role === "measures" && d.column === "total"));
+
+  const dist = agg.distinct();
+  assert.equal(dist.roles().roles.measures, undefined);
+  assert.ok(dist.roles().dropped.some((d) => d.role === "measures" && d.column === "n"));
+
+  const fanout = agg.join(tableRef("m704", "dim", { region: t.String, tag: t.String }), { on: "region", expect: "1:m" });
+  assert.equal(fanout.roles().roles.measures, undefined);
+  assert.ok(fanout.roles().dropped.some((d) => d.role === "measures" && d.column === "total"));
+
+  // 4. LocalFrame parity for synthesized roles & withTotals() drop.
+  const localRaw = toLocal(
+    fromRows(
+      [{ region: "US", amount: 10 }, { region: "EU", amount: 20 }],
+      { columns: { region: t.String, amount: t.Float64 } },
+    ),
+  );
+  const localAgg = localRaw.groupBy("region").agg((r) => ({ n: count(), total: r.amount.sum(), avg: r.amount.mean() }));
+  assert.deepEqual(localAgg.roles().roles.measures, [
+    ["n", { kind: "additive" }],
+    ["total", { kind: "additive" }],
+  ]);
+  assert.deepEqual(localAgg.roles().inferred, ["measures"]);
+  assert.equal(localAgg.withTotals().roles().roles.measures, undefined);
+
+  // 5. Serialized IR round-trip parity (L11/L15).
+  const snap = snapshotOf([
+    table("m704", "orders", [
+      ["region", "String"],
+      ["ts", "DateTime('UTC')"],
+      ["amount", "Float64"],
+      ["qty", "Int32"],
+      ["ccy_amt", "Float64"],
+      ["bal", "Float64"],
+      ["unit_px", "Float64"],
+    ]),
+  ]);
+  assert.deepEqual(rolesOf(read(bytes(agg)), snap), agg.roles());
 });
