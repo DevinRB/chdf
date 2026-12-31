@@ -8770,3 +8770,121 @@ test("L9, L10, S3, S27 [fixture]: (#672, decision 0224) LocalFrame diff/pctChang
   // Verify toArrow() succeeds on widened Tuple table
   assert.ok(uRes.toArrow().byteLength > 0);
 });
+
+test("L1, L4, L5, L10, S3, S5, S14 [fixture]: vectorized LocalFrame filter and single-key groupBy/agg match row evaluator bit-for-bit across NaN, -0.0, null, Int64 wrap/mean, and detach safety (#713)", async () => {
+  const { fromRows } = await import("../src/io.ts");
+  const INT64_MAX = (1n << 63n) - 1n;
+  const tbl = fromRows(
+    [
+      { sym: "A", fk: 0, i32: 10, i64: INT64_MAX, f: 1.5 },
+      { sym: "A", fk: -0, i32: 20, i64: 2n, f: Number.NaN },
+      { sym: "A", fk: Number.NaN, i32: null, i64: null, f: -0 },
+      { sym: "B", fk: Number.NaN, i32: -5, i64: 100n, f: Number.NaN },
+      { sym: "B", fk: null, i32: null, i64: null, f: null },
+      { sym: null, fk: null, i32: 7, i64: -3n, f: 2.5 },
+      { sym: "café🚀", fk: 1.25, i32: 3, i64: 1n, f: -4.0 },
+    ],
+    {
+      columns: {
+        sym: t.Nullable(t.String),
+        fk: t.Nullable(t.Float64),
+        i32: t.Nullable(t.Int32),
+        i64: t.Nullable(t.Int64),
+        f: t.Nullable(t.Float64),
+      },
+    },
+  );
+
+  // 1. Vectorized filter parity (including chained selection vectors, flipped operand, param, NaN, -0.0, null)
+  const vecFilt = toLocal(tbl)
+    .filter((r) => [r.f.ne(999), r.i32.gt(param("minI32"))])
+    .filter((r) => lit(100).gt(r.i32))
+    .bind({ minI32: 0 })
+    .collect();
+  // Compare against non-vectorizable equivalent (r.f.add(0) forces row evaluator fallback)
+  const fbFilt = toLocal(tbl)
+    .filter((r) => [r.f.add(0).ne(999), r.i32.add(0).gt(param("minI32"))])
+    .filter((r) => lit(100).gt(r.i32.add(0)))
+    .bind({ minI32: 0 })
+    .collect();
+  assert.deepEqual(vecFilt.toObjects(), fbFilt.toObjects());
+
+  // NaN equality & inequality parity + -0.0 equality parity
+  const neNaN = toLocal(tbl).filter((r) => r.f.ne(1.5)).collect();
+  assert.equal(neNaN.numRows, 5); // excludes row 0 (1.5) and row 4 (null); keeps both NaNs, -0, 2.5, -4
+  const eqZero = toLocal(tbl).filter((r) => r.fk.eq(0)).collect();
+  assert.equal(eqZero.numRows, 2); // matches both +0 and -0
+
+  // 2. Vectorized single-key groupBy/agg parity (UTF-8 short ASCII + multi-byte + null key, Int64 wrap sum vs exact mean)
+  const vecAgg = toLocal(tbl)
+    .groupBy("sym")
+    .agg((r) => ({
+      n: count(),
+      ni32: r.i32.count(),
+      si32: r.i32.sum(),
+      mi32: r.i32.mean(),
+      si64: r.i64.sum(),
+      mi64: r.i64.mean(),
+      fsum: r.f.sum(),
+      fmin: r.f.min(),
+      fmax: r.f.max(),
+      fmean: r.f.mean(),
+      i64min: r.i64.min(),
+      i64max: r.i64.max(),
+    }))
+    .collect()
+    .toObjects();
+  const bySym = new Map(vecAgg.map((r) => [r["sym"], r]));
+  const gA = bySym.get("A")!;
+  assert.equal(gA["n"], 3n);
+  assert.equal(gA["ni32"], 2n);
+  assert.equal(gA["si32"], 30n);
+  assert.equal(gA["mi32"], 15);
+  // INT64_MAX + 2 wraps modulo 2^64 to INT64_MIN + 1 in sum() (S14), whereas mean() uses unbounded bigint ratio
+  assert.equal(gA["si64"], -(1n << 63n) + 1n);
+  assert.equal(gA["mi64"], Number(((1n << 63n) + 1n) / 2n));
+  assert.ok(Number.isNaN(gA["fsum"] as number));
+  // S3: min/max skip NaN when non-NaN exists
+  assert.equal(gA["fmin"], -0);
+  assert.equal(gA["fmax"], 1.5);
+  assert.ok(Number.isNaN(gA["fmean"] as number));
+
+  const gB = bySym.get("B")!;
+  assert.equal(gB["n"], 2n);
+  // S3: all non-null values in group B are NaN -> min/max return NaN
+  assert.ok(Number.isNaN(gB["fmin"] as number));
+  assert.ok(Number.isNaN(gB["fmax"] as number));
+  assert.equal(gB["i64min"], 100n);
+  assert.equal(gB["i64max"], 100n);
+  assert.equal(bySym.get(null)!["si32"], 7n);
+  assert.equal(bySym.get("café🚀")!["fmin"], -4);
+
+  // 3. Float64 group key canonicalizes -0 to +0 and merges all NaNs (S5), and dropNull excludes NULL group
+  const fkAgg = toLocal(tbl)
+    .groupBy("fk", { dropNull: true })
+    .agg((r) => ({ n: count(), si32: r.i32.sum() }))
+    .collect()
+    .toObjects();
+  assert.equal(fkAgg.length, 3); // 0 (-0/+0 merged), NaN (both merged), 1.25
+  const fkZero = fkAgg.find((r) => r["fk"] === 0)!;
+  assert.ok(Object.is(fkZero["fk"], 0));
+  assert.equal(fkZero["n"], 2n);
+  const fkNaN = fkAgg.find((r) => Number.isNaN(r["fk"] as number))!;
+  assert.equal(fkNaN["n"], 2n);
+
+  // 4. Empty table grouped by single key returns 0 rows, and lazy select preserves vectorization
+  const emptyTbl = fromRows([], { columns: { sym: t.String, x: t.Float64 } });
+  assert.equal(toLocal(emptyTbl).groupBy("sym").agg((r) => ({ n: count(), s: r.x.sum() })).collect().numRows, 0);
+  const lazySel = toLocal(tbl).select("sym", "i32").filter((r) => r.i32.ge(7)).groupBy("sym").agg((r) => ({ s: r.i32.sum() })).collect();
+  assert.equal(lazySel.numRows, 2);
+
+  // 5. Detach safety: detaching source Table before collect() still throws E-DETACHED (L1, L10)
+  const detachable = fromRows([{ k: "x", v: 1 }], { columns: { k: t.String, v: t.Int32 } });
+  const lazyFrame = toLocal(detachable).filter((r) => r.v.gt(0));
+  detachable.detach();
+  assert.throws(
+    () => lazyFrame.collect(),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED",
+  );
+});
+

@@ -3249,11 +3249,100 @@ export interface SortOps {
 type AggOrConst<T extends ValidType = ValidType, N extends boolean = boolean> = Typed<"agg" | "scalar", T, N> | ConstTyped<T, N>;
 type BoolAggOrConst = Typed<"agg" | "scalar", TBool | TAny, boolean> | ConstTyped<TBool | TAny, boolean>;
 
+// ---- Nominal expression sub-interfaces (decision 0236) ----------------------
+//
+// Exposes named interfaces in vanilla TypeScript and TS 7 (tsgo, where ts-plugin
+// cannot load) instead of expanding 7- to 8-way anonymous mixin intersections,
+// while preserving full structural and `Equal<...>` compatibility via `Val`/`Expr`/`Agg`.
+
+/** Nominal per-row integer expression. */
+export interface RowIntExpr<T extends TInt = TInt, N extends boolean = boolean>
+  extends CoreOps<"row", T, N>, NumericOps<"row", T, N>, OrderOps<"row", T, N>, NumericKernels<T>, OrderKernels<T>, CommonKernels<T, N>, SortOps {}
+
+/** Nominal per-row float expression (`Float32` / `Float64`). */
+export interface RowFloatExpr<N extends boolean = boolean>
+  extends CoreOps<"row", TFloat, N>, NumericOps<"row", TFloat, N>, OrderOps<"row", TFloat, N>, FloatOps<"row", N>, NumericKernels<TFloat>, OrderKernels<TFloat>, CommonKernels<TFloat, N>, SortOps {}
+
+/** Nominal per-row decimal expression. */
+export interface RowDecimalExpr<N extends boolean = boolean>
+  extends CoreOps<"row", TDecimal, N>, NumericOps<"row", TDecimal, N>, OrderOps<"row", TDecimal, N>, NumericKernels<TDecimal>, OrderKernels<TDecimal>, CommonKernels<TDecimal, N>, SortOps {}
+
+/** Nominal per-row boolean expression. */
+export interface RowBoolExpr<N extends boolean = boolean>
+  extends CoreOps<"row", TBool, N>, BoolOps<"row", N>, BoolKernels, CommonKernels<TBool, N>, SortOps {}
+
+/** Nominal per-row string expression. */
+export interface RowStringExpr<T extends TStr<string, string> = TStr, N extends boolean = boolean>
+  extends CoreOps<"row", T, N>, OrderOps<"row", T, N>, OrderKernels<T>, StringKernels, StringAccessors<N>, JsonAccessors<N>, CommonKernels<T, N>, SortOps {}
+
+/** Nominal per-row hinted string expression (carrying closed/hinted value labels). */
+export interface RowHintedStringExpr<H extends string = string, B extends string = "", N extends boolean = boolean>
+  extends RowStringExpr<TStr<H, B>, N>, EnumAccessors<H, N> {}
+
+/** Nominal per-row date expression (`Date` / `Date32`). */
+export interface RowDateExpr<N extends boolean = boolean>
+  extends CoreOps<"row", TDate, N>, OrderOps<"row", TDate, N>, OrderKernels<TDate>, DateAccessors<N>, CommonKernels<TDate, N>, SortOps {}
+
+/** Nominal per-row timestamp expression (`DateTime` / `DateTime64`). */
+export interface RowTimeExpr<N extends boolean = boolean>
+  extends CoreOps<"row", TTime, N>, OrderOps<"row", TTime, N>, OrderKernels<TTime>, TimeAccessors<TTime, N>, CommonKernels<TTime, N>, SortOps {}
+
+/** Nominal aggregate integer expression. */
+export interface AggIntExpr<T extends TInt = TInt, N extends boolean = boolean>
+  extends CoreOps<"agg", T, N>, NumericOps<"agg", T, N>, OrderOps<"agg", T, N>, AggOps<T, N> {}
+
+/** Nominal aggregate float expression. */
+export interface AggFloatExpr<N extends boolean = boolean>
+  extends CoreOps<"agg", TFloat, N>, NumericOps<"agg", TFloat, N>, OrderOps<"agg", TFloat, N>, FloatOps<"agg", N>, AggOps<TFloat, N> {}
+
+/** Nominal aggregate decimal expression. */
+export interface AggDecimalExpr<N extends boolean = boolean>
+  extends CoreOps<"agg", TDecimal, N>, NumericOps<"agg", TDecimal, N>, OrderOps<"agg", TDecimal, N>, AggOps<TDecimal, N> {}
+
+/** Nominal aggregate boolean expression. */
+export interface AggBoolExpr<N extends boolean = boolean>
+  extends CoreOps<"agg", TBool, N>, BoolOps<"agg", N>, AggOps<TBool, N> {}
+
+/** Nominal aggregate string expression. */
+export interface AggStringExpr<T extends TStr<string, string> = TStr, N extends boolean = boolean>
+  extends CoreOps<"agg", T, N>, OrderOps<"agg", T, N>, AggOps<T, N> {}
+
+/** Nominal aggregate date expression. */
+export interface AggDateExpr<N extends boolean = boolean>
+  extends CoreOps<"agg", TDate, N>, OrderOps<"agg", TDate, N>, AggOps<TDate, N> {}
+
+/** Nominal aggregate timestamp expression. */
+export interface AggTimeExpr<N extends boolean = boolean>
+  extends CoreOps<"agg", TTime, N>, OrderOps<"agg", TTime, N>, AggOps<TTime, N> {}
+
 export type Val<K extends Kind, T extends DType, N extends boolean> =
   [T] extends [TInvalid<infer Msg>]
     ? InvalidVal<Msg>
     : T extends ValidType
-      ? CoreOps<K, T, N> & OpsFor<K, T, N> & (K extends "row" ? CommonKernels<T, N> & SortOps : K extends "agg" ? AggOps<T, N> : unknown)
+      ? [K] extends ["row"]
+        ? [T] extends [TAny]
+          ? CoreOps<"row", TAny, N> & OpsFor<"row", TAny, N> & CommonKernels<TAny, N> & SortOps
+          : T extends TFloat ? RowFloatExpr<N>
+          : T extends TInt ? RowIntExpr<T, N>
+          : T extends TDecimal ? RowDecimalExpr<N>
+          : T extends TBool ? RowBoolExpr<N>
+          : T extends TStr<infer H, infer B>
+            ? string extends H ? RowStringExpr<TStr<H, B>, N> : RowHintedStringExpr<H, B, N>
+          : T extends TDate ? RowDateExpr<N>
+          : T extends TTime ? RowTimeExpr<N>
+          : CoreOps<"row", T, N> & OpsFor<"row", T, N> & CommonKernels<T, N> & SortOps
+        : [K] extends ["agg"]
+          ? [T] extends [TAny]
+            ? CoreOps<"agg", TAny, N> & OpsFor<"agg", TAny, N> & AggOps<TAny, N>
+            : T extends TFloat ? AggFloatExpr<N>
+            : T extends TInt ? AggIntExpr<T, N>
+            : T extends TDecimal ? AggDecimalExpr<N>
+            : T extends TBool ? AggBoolExpr<N>
+            : T extends TStr<string, string> ? AggStringExpr<T, N>
+            : T extends TDate ? AggDateExpr<N>
+            : T extends TTime ? AggTimeExpr<N>
+            : CoreOps<"agg", T, N> & OpsFor<"agg", T, N> & AggOps<T, N>
+          : CoreOps<K, T, N> & OpsFor<K, T, N> & (K extends "row" ? CommonKernels<T, N> & SortOps : K extends "agg" ? AggOps<T, N> : unknown)
       : never;
 
 /** A per-row expression. */
@@ -3314,7 +3403,7 @@ type LitAggOps<T extends ValidType, N extends boolean> =
  * Assignable to `Expr<T, N>` (so ternaries like `cond ? r.col : param("x", t.Float64)` collapse cleanly to `Expr<T, N>`)
  * while also composing with aggregate reductions (`Agg`) on either side.
  */
-export type LitExpr<T extends ValidType = ValidType, N extends boolean = boolean> = Expr<T, N> & LitAggOps<T, N> & ConstExpr;
+export type LitExpr<T extends ValidType = ValidType, N extends boolean = boolean> = LitAggOps<T, N> & Expr<T, N> & ConstExpr;
 
 // ---- Free-standing constructors ---------------------------------------------
 
