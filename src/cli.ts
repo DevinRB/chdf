@@ -13,6 +13,7 @@ import { causalCheckOptions } from "./causal.ts";
 import { connectLocal, createChdbTransport } from "./chdb.ts";
 import { ident } from "./classify.ts";
 import { buildConnection, connectImpl as connect, connectionSnapshot, connectionTransport, frameTransport } from "./connect.ts";
+import { executeDdlStatements, planMigration, seedCatalog, snapshotToDdl } from "./ddl.ts";
 import { ChdfError, fail, nearest } from "./errors.ts";
 import { Ex, ago, agoDate, all, any, ascSpec as asc, coalesce, concat, concatWs, count, descSpec as desc, greatest, least, literal as lit, now, nthValue, param, ranking, when, windowFunnel, windowSpec as window } from "./expr.ts";
 import { INSPECT, attachCompiledDisplay, formatHumanCount, formatSql, formatTablePreview } from "./format.ts";
@@ -142,6 +143,8 @@ const BOOLEAN_FLAGS = new Set([
   "check",
   "indexes",
   "allow-safe-plans",
+  "apply",
+  "allow-destructive",
 ]);
 
 const OPTIONAL_VALUE_FLAGS = new Set(["watch"]);
@@ -158,6 +161,8 @@ const ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
   describe: ["help", "url", "local", "path", ...SOURCE_FLAGS, "table", "snapshot", "db", "databases", "columns", "top", "exact", "scan", "window", "json", ...AUTH_FLAGS],
   pull: ["help", "url", "local", "path", ...SOURCE_FLAGS, ...REMOTE_PULL_FLAGS, "ddl", "db", "databases", "table", "exclude", "overlay", "profile", "profile-rows", "out", "types", "no-types", "types-dir", "module", "type-name", "contracts", "now", "no-stats", "no-docs", "merge", "watch", "check", "json", ...AUTH_FLAGS],
   diff: ["help", "fail-on-diff", "json"],
+  migrate: ["help", "from", "to", "url", "local", "path", "db", "databases", "apply", "allow-destructive", "json", ...AUTH_FLAGS],
+  seed: ["help", "catalog", "url", "local", "path", "database", "db", "dry-run", "json", ...AUTH_FLAGS],
   seal: ["help", "target", "snapshot", "out", "types", "type-name", "contracts", "no-docs", "format", "view-db", "view-definer", "reader-role", "mv-db", "server-param", "now", "allow-raw", "allow-unsafe-static-keys", "public-origin", "acknowledge-count-disclosure", "require-causal", "no-assumptions", "fail-on-advisory", "strip-governance", "prune", "sign-key-env", "sign-ed25519-env", "sign-algorithm", "sign-key-id", "json"],
   check: ["help", "snapshot", "now", "require-causal", "no-assumptions", "fail-on-advisory", "json"],
   head: ["help", "url", "local", "path", ...SOURCE_FLAGS, "table", "snapshot", "db", "databases", "columns", "limit", "max-width", "json", "csv", "ndjson", ...AUTH_FLAGS],
@@ -1880,6 +1885,31 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
     "  npx @chdf/chdf mcp --local --file trades.parquet --max-scan-rows 1000000",
     "  npx @chdf/chdf mcp --url http://127.0.0.1:8123 --model ./model.ts --require-causal",
   ].join("\n"),
+  migrate: [
+    "Usage: chdf migrate --from <prev.json|url|ddl.sql> --to <next.json|url|ddl.sql> [--apply --url <ch-url> | --local [--path <dir>]] [--db <d1,d2>] [--allow-destructive] [--json]",
+    "",
+    "Generate deterministic, L8-quoted CREATE/ALTER TABLE migration SQL between two",
+    "catalog snapshots, DDL files, or live ClickHouse servers. Destructive changes",
+    "(DROP TABLE/COLUMN, narrowing MODIFY COLUMN) are blocked unless `--allow-destructive`",
+    "is passed.",
+    "",
+    "Examples:",
+    "  chdf migrate --from ./catalog.prev.json --to ./catalog.json",
+    "  chdf migrate --from http://127.0.0.1:8123 --to ./schema.sql --apply --url http://127.0.0.1:8123",
+    "  chdf migrate --from ./prev.json --to ./next.json --allow-destructive --json",
+  ].join("\n"),
+  seed: [
+    "Usage: chdf seed --catalog <catalog.json|ddl.sql> [--url <ch-url> | --local [--path <dir>]] [--database <db>] [--dry-run] [--json]",
+    "",
+    "Create empty schema-identical databases and tables from a pulled `catalog.json` or",
+    "DDL file. ClickHouse Cloud and cluster engines (`Shared*`, `Replicated*`, `Distributed`)",
+    "are mapped automatically to local single-node equivalents.",
+    "",
+    "Examples:",
+    "  chdf seed --catalog ./catalog.json --dry-run",
+    "  chdf seed --catalog ./catalog.json --local --path ./dev.chdb",
+    "  chdf seed --catalog ./catalog.json --url http://127.0.0.1:8123 --database local_twin",
+  ].join("\n"),
 };
 
 const USAGE = [
@@ -1889,6 +1919,8 @@ const USAGE = [
   "  init     [--dir <path>] [--url <url>] [--pull] [--type-name <name>] [--force] [--dry-run] [--json]",
   "  pull     (--url <url> | --local | --ddl <schema.sql> | --file <path> | --s3/--r2/--gcs/--iceberg/--delta-lake/--source-url <url>) [--out <catalog.json>] [--types <d.ts> | --no-types | --types-dir <dir>] [--module <catalog.ts>] [--merge] [--watch [ms]] [--check] [--json]",
   "  diff     <a.json> <b.json> [--fail-on-diff] [--json]",
+  "  migrate  --from <prev.json|url|ddl.sql> --to <next.json|url|ddl.sql> [--apply --url <ch> | --local] [--allow-destructive] [--json]",
+  "  seed     --catalog <catalog.json|ddl.sql> [--url <ch-url> | --local [--path <dir>]] [--database <db>] [--dry-run] [--json]",
   "  seal     <module> --target <handlers|endpoints|views|direct|mv> [--snapshot <catalog.json>] [--out <dir>] [--format <row_binary|arrow|negotiated>] [--mv-db <db>] [--strip-governance] [--sign-key-env <VAR>] [--sign-key-id <id>] [--prune <deployed.json>] [--require-causal] [--no-assumptions] [--fail-on-advisory] [--json]",
   "  check    <module> [--snapshot <catalog.json>] [--now <iso>] [--require-causal] [--no-assumptions] [--fail-on-advisory] [--json]",
   "  doctor   (--url <url> | --local [--path <dir>]) [--json]",
@@ -4181,6 +4213,176 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       } finally {
         if (conn) await conn.disconnect();
       }
+    }
+
+    if (cmd === "migrate") {
+      const fromSrc = strFlag(flags, "from");
+      const toSrc = strFlag(flags, "to");
+      if (!fromSrc || !toSrc) {
+        fail("E-TYPE", "chdf migrate requires both --from <prev.json|url|ddl.sql> and --to <next.json|url|ddl.sql>.");
+      }
+      const allowDestructive = flags["allow-destructive"] === true;
+      const apply = flags["apply"] === true;
+      const asJson = flags["json"] === true;
+      const explicitUrl = strFlag(flags, "url");
+      const envUrl = !flags["local"] ? process.env["CHDF_URL"] : undefined;
+      const targetUrl = explicitUrl ?? envUrl;
+      const explicitLocal = flags["local"] === true || Boolean(explicitUrl?.startsWith("chdb://"));
+      const databases = dbListFromFlags(multiFlags) ?? envDatabaseList();
+      const auth = await authFromFlags(flags, io);
+
+      if (apply && !explicitLocal && !targetUrl) {
+        fail("E-TYPE", "chdf migrate --apply requires --url <ch-url> (or CHDF_URL) or --local [--path <dir>].");
+      }
+
+      const loadSnapshotSource = async (src: string): Promise<CatalogSnapshot> => {
+        if (/^https?:\/\//i.test(src)) {
+          const liveConn = await connect({
+            url: src,
+            ...(auth ? { auth } : {}),
+            ...(databases?.length ? { databases } : {}),
+          });
+          try {
+            const snap = connectionSnapshot(liveConn);
+            if (!snap) fail("E-CAPABILITY", `Could not introspect catalog snapshot from ${src}.`);
+            return snap;
+          } finally {
+            await liveConn.disconnect();
+          }
+        }
+        const abs = resolve(src);
+        const text = readFileSync(abs, "utf8");
+        if (/\.(?:sql|ddl)$/i.test(abs)) {
+          return fromDdl(text, databases?.length ? { database: databases[0]! } : {});
+        }
+        return JSON.parse(text) as CatalogSnapshot;
+      };
+
+      const prevSnap = await loadSnapshotSource(fromSrc);
+      const nextSnap = await loadSnapshotSource(toSrc);
+      const plan = planMigration(prevSnap, nextSnap, {
+        allowDestructive,
+        ...(databases?.length ? { databases } : {}),
+      });
+
+      let executed = 0;
+      if (apply && plan.statements.length > 0) {
+        if (explicitLocal) {
+          const localConn = await connectLocal({ path: chdbPathFromFlags(flags, targetUrl) });
+          try {
+            executed = await executeDdlStatements(localConn, plan.statements);
+          } finally {
+            await localConn.disconnect();
+          }
+        } else {
+          const transport = createDirectTransport({ url: targetUrl!, ...(auth ? { auth } : {}) });
+          try {
+            await transport.probe();
+            executed = await executeDdlStatements(transport, plan.statements);
+          } finally {
+            if ("close" in transport && typeof transport.close === "function") {
+              await (transport as { close(): Promise<void> }).close().catch(() => {});
+            }
+          }
+        }
+      }
+
+      if (asJson) {
+        io.stdout(JSON.stringify(apply ? { ...plan, applied: true, executed } : plan, jsonReplacer, 2));
+      } else {
+        if (plan.sql) {
+          io.stdout(plan.sql.trimEnd());
+        } else {
+          io.stdout("-- No schema changes.");
+        }
+        if (plan.blocked.length > 0) {
+          io.stderr(`Blocked ${plan.blocked.length} destructive change(s) (re-run with --allow-destructive to emit):`);
+          for (const item of plan.blocked) io.stderr(`  - [${item.kind}] ${item.target}: ${item.reason}`);
+        }
+        if (plan.advisories.length > 0) {
+          io.stderr(`Advisories (${plan.advisories.length}):`);
+          for (const item of plan.advisories) io.stderr(`  - [${item.kind}] ${item.target}: ${item.reason}`);
+        }
+        if (apply) {
+          io.stderr(`Applied ${executed} statement(s).`);
+        }
+      }
+      return 0;
+    }
+
+    if (cmd === "seed") {
+      const catalogPath = strFlag(flags, "catalog");
+      if (!catalogPath) {
+        fail("E-TYPE", "chdf seed requires --catalog <catalog.json|ddl.sql>.");
+      }
+      const dryRun = flags["dry-run"] === true;
+      const asJson = flags["json"] === true;
+      const targetDatabase = strFlag(flags, "database") ?? strFlag(flags, "db");
+      const explicitUrl = strFlag(flags, "url");
+      const envUrl = !flags["local"] ? process.env["CHDF_URL"] : undefined;
+      const targetUrl = explicitUrl ?? envUrl;
+      const explicitLocal = flags["local"] === true || Boolean(explicitUrl?.startsWith("chdb://"));
+      const auth = await authFromFlags(flags, io);
+
+      if (!dryRun && !explicitLocal && !targetUrl) {
+        fail("E-TYPE", "chdf seed requires --url <ch-url> (or CHDF_URL), --local [--path <dir>], or --dry-run.");
+      }
+
+      const absCatalog = resolve(catalogPath);
+      const rawText = readFileSync(absCatalog, "utf8");
+      const snap: CatalogSnapshot = /\.(?:sql|ddl)$/i.test(absCatalog)
+        ? fromDdl(rawText, targetDatabase ? { database: targetDatabase } : {})
+        : (JSON.parse(rawText) as CatalogSnapshot);
+
+      const seedOpts = {
+        localEngines: true,
+        ...(targetDatabase ? { targetDatabase } : {}),
+      };
+
+      if (dryRun) {
+        const plan = snapshotToDdl(snap, seedOpts);
+        if (asJson) {
+          io.stdout(JSON.stringify({ ...plan, executed: 0, dryRun: true }, jsonReplacer, 2));
+        } else {
+          io.stdout(plan.sql ? plan.sql.trimEnd() : "-- Nothing to seed.");
+          if (plan.skipped.length > 0) {
+            io.stderr(`Skipped ${plan.skipped.length} item(s):`);
+            for (const s of plan.skipped) io.stderr(`  - ${s.name}: ${s.reason}`);
+          }
+        }
+        return 0;
+      }
+
+      let result;
+      if (explicitLocal) {
+        const localConn = await connectLocal({ path: chdbPathFromFlags(flags, targetUrl) });
+        try {
+          result = await seedCatalog(localConn, snap, seedOpts);
+        } finally {
+          await localConn.disconnect();
+        }
+      } else {
+        const transport = createDirectTransport({ url: targetUrl!, ...(auth ? { auth } : {}) });
+        try {
+          await transport.probe();
+          result = await seedCatalog(transport, snap, seedOpts);
+        } finally {
+          if ("close" in transport && typeof transport.close === "function") {
+            await (transport as { close(): Promise<void> }).close().catch(() => {});
+          }
+        }
+      }
+
+      if (asJson) {
+        io.stdout(JSON.stringify(result, jsonReplacer, 2));
+      } else {
+        io.stdout(`Seeded ${result.tables.length} table(s) across ${result.databases.length} database(s) (${result.executed} statement(s)).`);
+        if (result.skipped.length > 0) {
+          io.stderr(`Skipped ${result.skipped.length} item(s):`);
+          for (const s of result.skipped) io.stderr(`  - ${s.name}: ${s.reason}`);
+        }
+      }
+      return 0;
     }
 
     if (wantsJsonError) {

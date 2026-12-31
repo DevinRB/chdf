@@ -1797,6 +1797,41 @@
       "summary": "Execute an OpenAI, Anthropic, or Gemini tool call in-process through the identical guardrailed MCP dispatcher (`@chdf/chdf/mcp`).",
       "signature": "executeLlmToolCall(mcpOptions, call)",
       "example": "await executeLlmToolCall({ conn, model, policy }, toolCall)"
+    },
+    "defineTable": {
+      "summary": "Define a ClickHouse table once as typed schema-as-code (`@chdf/chdf/ddl`, decision 0239), returning a queryable `Frame` with `.toDDL()`, `.toTableInfo()`, and `.tableDef`.",
+      "signature": "defineTable({ database, name, columns, engine?, orderBy?, primaryKey?, partitionBy?, sampleBy?, ttl?, codecs?, defaults?, comments?, constraints?, indexes?, projections?, settings?, tableComment?, roles? })",
+      "example": "const trades = defineTable({ database: \"market\", name: \"trades\", columns: { ts: t.DateTime64(3), sym: t.String() }, engine: \"ReplacingMergeTree\", orderBy: [\"sym\", \"ts\"] })"
+    },
+    "snapshotFromTables": {
+      "summary": "Build a validated `CatalogSnapshot` from `DefinedTable[]` while retaining physical DDL metadata (engine parameters, defaults, codecs, TTL, settings) (`@chdf/chdf/ddl`).",
+      "signature": "snapshotFromTables(tables, { pulledAt?, serverVersion? }?)",
+      "example": "const snap = snapshotFromTables([trades, quotes])"
+    },
+    "mapToLocalEngine": {
+      "summary": "Map ClickHouse Cloud or cluster engines (`Shared*`, `Replicated*`, `Distributed`) to local single-node `MergeTree`-family equivalents (`@chdf/chdf/ddl`).",
+      "signature": "mapToLocalEngine(engine)",
+      "example": "mapToLocalEngine(\"ReplicatedReplacingMergeTree\") // \"ReplacingMergeTree\""
+    },
+    "snapshotToDdl": {
+      "summary": "Convert a `CatalogSnapshot` into ordered L8-quoted `CREATE DATABASE IF NOT EXISTS` and `CREATE TABLE IF NOT EXISTS` statements, mapping Cloud/cluster engines to local equivalents by default (`@chdf/chdf/ddl`).",
+      "signature": "snapshotToDdl(snapshot, { localEngines?, ifNotExists?, databases?, targetDatabase?, onCluster?, fallbackEngine? }?)",
+      "example": "const ddl = snapshotToDdl(snapshot, { localEngines: true })"
+    },
+    "planMigration": {
+      "summary": "Generate a deterministic, L8-quoted `CREATE`/`ALTER TABLE` migration plan between two `CatalogSnapshot`s or `DefinedTable[]` arrays, blocking destructive drops unless `allowDestructive: true` (`@chdf/chdf/ddl`).",
+      "signature": "planMigration(prev, next, { allowDestructive?, ifNotExists?, localEngines?, onCluster?, databases? }?)",
+      "example": "const plan = planMigration(prevSnap, nextSnap, { allowDestructive: false })"
+    },
+    "executeDdlStatements": {
+      "summary": "Execute an ordered array of DDL statements sequentially against any connection exposing `.exec()`, a registered `Transport`, or a `chdb` `Session` (`@chdf/chdf/ddl`).",
+      "signature": "executeDdlStatements(conn, statements)",
+      "example": "await executeDdlStatements(localConn, plan.statements)"
+    },
+    "seedCatalog": {
+      "summary": "Stand up empty schema-identical databases and tables from a `CatalogSnapshot` against any `LocalConnection`, `Connection`, `Transport`, or `chdb` `Session` (`@chdf/chdf/ddl`).",
+      "signature": "seedCatalog(conn, snapshot, { localEngines?, targetDatabase?, dryRun? }?)",
+      "example": "await seedCatalog(localConn, snapshot)"
     }
   }
 }

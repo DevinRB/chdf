@@ -42,6 +42,7 @@ The following entry points remain **`0.x`-style experimental** in `1.0.0`. Minor
 - **External table-function builders:** `@chdf/chdf/sources`
 - **IDE language service plugin:** `@chdf/chdf/ts-plugin` (and the companion VS Code extension under [`editors/vscode/`](../editors/vscode/README.md))
 - **Guardrailed MCP server & LLM tool adapters:** `@chdf/chdf/mcp`
+- **Schema-as-code DDL, migrations & catalog seeding:** `@chdf/chdf/ddl`
 
 ---
 
@@ -76,8 +77,8 @@ Because sealed hashes intentionally track exact server SQL (`spec/spec.md` §12.
 
 ### Module formats (ESM & CommonJS)
 
-- **ESM (`import`):** All 18 entry points in [`package.json`](../package.json) expose `"types"` and `"import"` conditions (`"type": "module"`).
-- **CommonJS (`require()` on Node `>= 22.18`):** All 17 ESM entry points have zero top-level `await` and expose a `"default"` condition beside `"import"` (and `@chdf/chdf/ts-plugin` also ships `"require": "./dist/ts-plugin.cjs"`), so `require("@chdf/chdf")`, `require("@chdf/chdf/sealed")`, and all subpath exports load synchronously in CommonJS on Node `>= 22.18` (checked with TypeScript `>= 5.8` `"module": "NodeNext"` and TypeScript 7 `"module": "NodeNext"` or `"CommonJS"`).
+- **ESM (`import`):** All 19 entry points in [`package.json`](../package.json) expose `"types"` and `"import"` conditions (`"type": "module"`).
+- **CommonJS (`require()` on Node `>= 22.18`):** All 18 ESM entry points have zero top-level `await` and expose a `"default"` condition beside `"import"` (and `@chdf/chdf/ts-plugin` also ships `"require": "./dist/ts-plugin.cjs"`), so `require("@chdf/chdf")`, `require("@chdf/chdf/sealed")`, and all subpath exports load synchronously in CommonJS on Node `>= 22.18` (checked with TypeScript `>= 5.8` `"module": "NodeNext"` and TypeScript 7 `"module": "NodeNext"` or `"CommonJS"`).
 - **Universal fallback (`await import(...)`):** Dynamic `await import("@chdf/chdf")` / `await import("@chdf/chdf/sealed")` works across all CommonJS Node environments and older TypeScript configurations (`< 5.8` or `"moduleResolution": "node16"`).
 
 ---

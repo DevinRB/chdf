@@ -290,6 +290,13 @@ const SUBPATH_META: Readonly<
     defaultSize: "optional subpath",
     summary: "Zero-dependency MCP JSON-RPC 2.0 server (`createMcpServer`, `serveMcpStdio`, `createMcpHandler`) and LLM function-calling adapters (`toLlmTools`, `executeLlmToolCall`) with RequestPolicy, causal checks, scan budgets, redaction, and safe-by-default IR execution (`chdf mcp`).",
   },
+  "./ddl": {
+    stability: "Experimental",
+    runtime: "Node 22.18+, Browsers, Edge",
+    role: "Schema-as-code DDL definitions, migrations & local catalog seeding",
+    defaultSize: "optional subpath",
+    summary: "Zero-dependency schema-as-code DDL builders (`defineTable`, `snapshotFromTables`), L8-quoted migration planner (`planMigration`), Cloud-to-local engine mapper (`mapToLocalEngine`, `snapshotToDdl`), and sequential catalog seeder (`seedCatalog`, `executeDdlStatements`) paired with `chdf migrate` and `chdf seed`.",
+  },
 };
 
 function parseBudgetBytes(budgetsMd: string): ReadonlyMap<string, number> {
