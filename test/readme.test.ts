@@ -10,13 +10,26 @@ const example = /(?:^|\n)## Example\n([\s\S]*?)(?:\n## |$)/.exec(readme)?.[1] ??
 const block = (language: string): string => new RegExp("```" + language + "\\n([\\s\\S]*?)```").exec(example)?.[1] ?? "";
 
 test("README: example query compiles to the documented SQL", async () => {
-  const code = block("ts").replace(/\nbought\.bind\(/, "\nexport default bought.bind(");
-  assert.match(code, /export default/, "the example should end by compiling the chain");
+  const code = block("ts").replace(/\nconst compiled =/, "\nexport const compiled =");
+  assert.match(code, /export const compiled =/, "the example should bind and compile the chain");
   const dir = new URL("../.scratch/", import.meta.url);
   mkdirSync(dir, { recursive: true });
   writeFileSync(new URL("readme-example.ts", dir), code);
-  const compiled = ((await import(new URL("readme-example.ts", dir).href)) as { default: { sql: string } }).default;
-  assert.equal(compiled.sql, block("sql").trim().replace(/\s*\n\s*/g, " "));
+  const logs: string[] = [];
+  const origLog = console.log;
+  console.log = (...args: unknown[]) => {
+    logs.push(args.map(String).join(" "));
+  };
+  let compiled: { sql: string; format(): string };
+  try {
+    compiled = ((await import(new URL("readme-example.ts", dir).href)) as { compiled: { sql: string; format(): string } }).compiled;
+  } finally {
+    console.log = origLog;
+  }
+  const documentedSql = block("sql").trim();
+  assert.equal(compiled.format(), documentedSql);
+  assert.deepEqual(logs, [documentedSql]);
+  assert.equal(compiled.sql, documentedSql.replace(/\s*\n\s*/g, " "));
 });
 
 test("README: documented error examples match thrown ChdfErrors", () => {
@@ -39,7 +52,7 @@ test("README: documented error examples match thrown ChdfErrors", () => {
   shown.forEach((line, i) => assert.ok(raised[i]!.startsWith(line), `${raised[i]} does not start with ${line}`));
 });
 
-test("§3.2, §4.6 [fixture]: README 5-minute quickstart compiles and type-checks against src/index.ts and generated catalog.d.ts", async () => {
+test("§3.2, §4.6 [fixture]: README 5-minute quickstart compiles and type-checks against src/index.ts and generated catalog.ts", async () => {
   const { mkdtempSync, rmSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join, resolve } = await import("node:path");
@@ -49,15 +62,17 @@ test("§3.2, §4.6 [fixture]: README 5-minute quickstart compiles and type-check
   const quickstart = /(?:^|\n)## 5-minute quickstart\n([\s\S]*?)(?:\n## |$)/.exec(readme)?.[1] ?? "";
   const snippet = /```ts\n([\s\S]*?)```/.exec(quickstart)?.[1] ?? "";
   assert.match(snippet, /play\.clickhouse\.com/);
-  assert.match(snippet, /connect<Chdf>/);
-  assert.match(snippet, /catalog<Chdf>/);
+  assert.match(snippet, /from "\.\/catalog\.ts"/);
+  assert.match(snippet, /connectCatalog\(/);
+  assert.match(snippet, /\.sql\(\)\.format\(\)/);
   assert.match(snippet, /\.collect\(\)/);
-  assert.match(snippet, /table\.rows\(\)/);
+  assert.match(snippet, /table\.show\(\)/);
 
   const dir = mkdtempSync(join(tmpdir(), "chdf-readme-qs-"));
   try {
     const ROOT = resolve(import.meta.dirname, "..");
     assert.equal(await runCli(["init", "--dir", dir, "--now", "2026-12-13T00:00:00Z"], { stdout: () => {}, stderr: () => {} }), 0);
+    const catalogFile = join(dir, "catalog.ts");
     const queryFile = join(dir, "query.ts");
     writeFileSync(queryFile, snippet, "utf8");
     const parsed = ts.convertCompilerOptionsFromJson(
@@ -77,10 +92,11 @@ test("§3.2, §4.6 [fixture]: README 5-minute quickstart compiles and type-check
       dir,
     );
     assert.deepEqual(parsed.errors, []);
-    const program = ts.createProgram([queryFile, join(dir, "catalog.d.ts")], parsed.options);
-    const diags = ts.getPreEmitDiagnostics(program, program.getSourceFile(queryFile)).map((d) =>
-      ts.flattenDiagnosticMessageText(d.messageText, "\n"),
-    );
+    const program = ts.createProgram([queryFile, catalogFile], parsed.options);
+    const diags = [
+      ...ts.getPreEmitDiagnostics(program, program.getSourceFile(catalogFile)),
+      ...ts.getPreEmitDiagnostics(program, program.getSourceFile(queryFile)),
+    ].map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n"));
     assert.deepEqual(diags, [], `README quickstart failed type-checking:\n${diags.join("\n")}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
