@@ -1508,6 +1508,66 @@ test("L2, L8 [fixture]: (decision 0225, #673) connectLocal() exposes conn.databa
   }
 });
 
+test("L8, L11 [fixture]: #715 connectLocal() supports insert() (rows, Table, AsyncIterable, ArrowStream bytes, Enum/schema validation, cache invalidation) and exec(CompiledQuery | { sql, params })", async () => {
+  const { encodeArrowStream } = await import("../src/arrow.ts");
+  const conn = await connectLocal({ database: "w715_chdb_writes" });
+  try {
+    // 1. Legacy string exec() remains untouched.
+    await conn.exec("CREATE TABLE orders (id Int32, side Enum8('buy' = 1, 'sell' = 2), note Nullable(String)) ENGINE = MergeTree ORDER BY id");
+    await conn.exec("CREATE TABLE orders_copy (id Int32, side Enum8('buy' = 1, 'sell' = 2), note Nullable(String)) ENGINE = MergeTree ORDER BY id");
+    await conn.refresh();
+
+    // 2. Seed cache on orders.
+    const ordersRef = await conn.table("orders").open();
+    const copyRef = await conn.table("orders_copy").open();
+    const cachedCount = ordersRef.agg((r) => ({ n: r.id!.count() })).cached("1m");
+    assert.equal(String((await cachedCount.scalar("n"))), "0");
+    assert.ok(conn.cache.stats().entries >= 1);
+
+    // 3. insert() rows -> invalidates client cache!
+    const r1 = await conn.insert("orders", [
+      { id: 1, side: "buy", note: "first" },
+      { id: 2, side: "sell", note: null },
+    ]);
+    assert.equal(r1.format, "json");
+    assert.equal(r1.rowsWritten, 2n);
+    assert.equal(conn.cache.stats().entries, 0, "insert() must evict client cache entry");
+    assert.equal(String(await cachedCount.scalar("n", { settings: { use_query_cache: 0 } })), "2");
+
+    // 4. insert() Table & ArrowStream Uint8Array & AsyncIterable
+    const tbl = await ordersRef.filter((r) => r.id!.eq(1)).collect();
+    await conn.insert("orders_copy", tbl);
+    const arrowBytes = encodeArrowStream(tbl);
+    await conn.insert("orders_copy", arrowBytes);
+    async function* gen() {
+      yield [{ id: 3, side: "buy", note: "streamed" }];
+    }
+    await conn.insert("orders_copy", gen());
+    assert.equal(String(await copyRef.count()), "3");
+
+    // 5. Validation rejections before write.
+    await assert.rejects(() => conn.insert("orders", [{ id: 9, side: "bad" }] as never), (e: unknown) => e instanceof ChdfError && e.code === "E-VALUE");
+    await assert.rejects(() => conn.insert("orders", [{ id: 9, side: "buy", extra: 1 }] as never), (e: unknown) => e instanceof ChdfError && e.code === "E-NAME");
+    await assert.rejects(() => conn.insert("orders", [{ id: null, side: "buy" }] as never), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+    // 6. exec(CompiledQuery) from frame.insertInto() and exec({ sql, params })
+    const insCompiled = ordersRef.filter((r) => r.id!.eq(2)).insertInto(copyRef);
+    const execRes = await conn.exec(insCompiled);
+    assert.deepEqual(execRes.invalidatedTables, ["w715_chdb_writes.orders_copy"]);
+    assert.equal(String(await copyRef.count()), "4");
+
+    await conn.exec({
+      sql: "INSERT INTO `w715_chdb_writes`.`orders_copy` (`id`, `side`, `note`) VALUES ({id:Int32}, {side:String}, {note:Nullable(String)})",
+      params: { id: 99, side: "sell", note: "param'd" },
+    });
+    assert.equal(String(await copyRef.count()), "5");
+  } finally {
+    await conn.exec("DROP DATABASE IF EXISTS w715_chdb_writes").catch(() => {});
+    await conn.disconnect();
+  }
+});
+
+
 
 
 

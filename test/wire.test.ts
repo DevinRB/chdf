@@ -7,6 +7,7 @@ import { Session } from "chdb";
 import {
   ChdfError,
   connect,
+  lit,
   param,
   sql,
   t,
@@ -1390,3 +1391,303 @@ test("L8/wire [fixture]: encodeHttpRequest skips encodeURIComponent on oversized
     globalThis.encodeURIComponent = origEncode;
   }
 });
+
+// ---- Wave D2 (ADR 0238): Connection.insert() & Connection.exec() -------------
+
+test("L8, L11 [fixture]: #715 Connection.insert() encodes ArrowStream/JSONEachRow, batches, quotes identifiers, validates schema/Enum, never auto-retries, and invalidates table cache tags", async () => {
+  const { encodeArrowStream, checkArrowFraming } = await import("../src/arrow.ts");
+
+  const snap = await snapshotOfWriteTest();
+  const requests: { url: string; headers: Headers; body: unknown }[] = [];
+  let failNextWith: { status: number; text: string } | "network" | undefined;
+  let failOnInsertNum = 0;
+  let insertCallCount = 0;
+
+  const mkProbeReply = () => {
+    const row = (cols: readonly { name: string; type: string; write: () => Uint8Array }[]) => {
+      const enc = new TextEncoder();
+      const varint = (n: number): number[] => {
+        const out: number[] = [];
+        let v = n >>> 0;
+        while (v >= 0x80) { out.push((v & 0x7f) | 0x80); v >>>= 7; }
+        out.push(v);
+        return out;
+      };
+      const str = (s: string): number[] => {
+        const b = enc.encode(s);
+        return [...varint(b.length), ...b];
+      };
+      const parts: number[] = [...varint(cols.length)];
+      for (const c of cols) parts.push(...str(c.name));
+      for (const c of cols) parts.push(...str(c.type));
+      for (const c of cols) parts.push(...c.write());
+      return new Uint8Array(parts);
+    };
+    const enc = new TextEncoder();
+    const s = (v: string) => () => {
+      const b = enc.encode(v);
+      return new Uint8Array([b.length, ...b]);
+    };
+    return row([
+      { name: "v", type: "String", write: s("26.8.51.4") },
+      { name: "tz", type: "String", write: s("UTC") },
+      { name: "settings", type: "Array(Tuple(String, String, UInt8))", write: () => new Uint8Array([0]) },
+    ]);
+  };
+
+  const mkSelectReply = (n: number) => {
+    const enc = new TextEncoder();
+    const name = enc.encode("c");
+    const type = enc.encode("UInt64");
+    const buf = new Uint8Array(1 + 1 + name.length + 1 + type.length + 8);
+    let o = 0;
+    buf[o++] = 1;
+    buf[o++] = name.length; buf.set(name, o); o += name.length;
+    buf[o++] = type.length; buf.set(type, o); o += type.length;
+    new DataView(buf.buffer).setBigUint64(o, BigInt(n), true);
+    return buf;
+  };
+
+  const events: string[] = [];
+  const conn = await connect({
+    url: "http://mock-ch.invalid:8123",
+    snapshot: snap,
+    auth: { basic: { user: "writer", password: "secret" } },
+    retry: { maxAttempts: 4, baseDelayMs: 1, maxDelayMs: 2 },
+    onEvent: (ev) => { events.push(`${ev.type}:${ev.operation ?? ""}`); },
+    fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = String(input);
+      const headers = new Headers(init?.headers);
+      const body = init?.body;
+      requests.push({ url: urlStr, headers, body });
+
+      if (typeof body === "string" && /SELECT version\(\)/i.test(body)) {
+        return new Response(mkProbeReply(), { status: 200 });
+      }
+      const u = new URL(urlStr);
+      const qParam = u.searchParams.get("query") ?? "";
+      if (/^INSERT INTO /i.test(qParam)) {
+        insertCallCount++;
+        if (failNextWith === "network") {
+          failNextWith = undefined;
+          throw new TypeError("socket hang up");
+        }
+        if (failNextWith) {
+          const f = failNextWith;
+          failNextWith = undefined;
+          return new Response(f.text, { status: f.status });
+        }
+        if (failOnInsertNum > 0 && insertCallCount === failOnInsertNum) {
+          failOnInsertNum = 0;
+          return new Response("Code: 241. DB::Exception: MEMORY_LIMIT_EXCEEDED", { status: 500 });
+        }
+        const isAsyncNoWait = u.searchParams.get("async_insert") === "1" && u.searchParams.get("wait_for_async_insert") === "0";
+        return new Response("", {
+          status: 200,
+          headers: {
+            "x-clickhouse-query-id": u.searchParams.get("query_id") ?? "qid",
+            "x-clickhouse-summary": JSON.stringify({
+              written_rows: isAsyncNoWait ? "0" : "2",
+              written_bytes: isAsyncNoWait ? "0" : "64",
+              elapsed_ns: "1200000",
+            }),
+          },
+        });
+      }
+      if (typeof body === "string" && /^SELECT /i.test(body.trim())) {
+        const isArrow = /FORMAT\s+ArrowStream/i.test(body);
+        const payload = isArrow
+          ? encodeArrowStream(
+              new TableImpl(
+                1,
+                [{
+                  info: { name: "c", typeText: "UInt64", dtype: parseDtype("UInt64") },
+                  length: 1,
+                  nullCount: 0,
+                  storage: { kind: "uint64", values: new BigUint64Array([42n]) },
+                  readValue: () => 42n,
+                }],
+                emptyMeta(),
+              ),
+            )
+          : mkSelectReply(42);
+        return new Response(new Uint8Array(payload), {
+          status: 200,
+          headers: { "x-clickhouse-summary": JSON.stringify({ result_rows: "1" }) },
+        });
+      }
+      // exec() DDL / DML / insertInto
+      if (failNextWith && failNextWith !== "network") {
+        const f = failNextWith;
+        failNextWith = undefined;
+        return new Response(f.text, { status: f.status });
+      }
+      return new Response("", {
+        status: 200,
+        headers: {
+          "x-clickhouse-query-id": u.searchParams.get("query_id") ?? "exec-qid",
+          "x-clickhouse-summary": JSON.stringify({ written_rows: "5", written_bytes: "128", elapsed_ns: "2000000" }),
+        },
+      });
+    }) as typeof globalThis.fetch,
+  });
+
+  // 1. Seed cache entries for BOTH target table and an unrelated table.
+  const cachedOrders = conn.db["app"]!["orders"]!.agg((r) => ({ c: r.id!.count() })).cached("1m");
+  const cachedOther = conn.db["app"]!["other"]!.agg((r) => ({ c: r.id!.count() })).cached("1m");
+  await cachedOrders.collect();
+  await cachedOther.collect();
+  assert.equal(conn.cache.stats().entries, 2);
+
+  // 2. ArrowStream insert with batchRows: 2 across 3 rows -> 2 HTTP POSTs, L8 quoted identifiers, auth in header only, cache invalidated!
+  const insRes = await conn.insert(
+    "app.orders",
+    [
+      { id: 1, side: "buy", note: "a" },
+      { id: 2, side: "sell", note: null },
+      { id: 3, side: "buy" },
+    ],
+    { batchRows: 2, asyncInsert: true, waitForAsyncInsert: true, queryId: "ins-test-1" },
+  );
+  assert.equal(insRes.table, "app.orders");
+  assert.equal(insRes.format, "arrow");
+  assert.equal(insRes.batches, 2);
+  assert.equal(insRes.rowsWritten, 4n); // mock returns written_rows: "2" per batch
+  assert.deepEqual(insRes.queryIds, ["ins-test-1", "ins-test-1-b2"]);
+  const arrowReq = requests.find((r) => r.url.includes("FORMAT+ArrowStream") || r.url.includes("FORMAT%20ArrowStream"));
+  assert.ok(arrowReq, "expected ArrowStream INSERT request");
+  assert.equal(arrowReq.headers.get("content-type"), "application/octet-stream");
+  assert.ok(arrowReq.headers.get("authorization")?.startsWith("Basic "));
+  assert.ok(!arrowReq.url.includes("secret"), "credentials must never appear in URL (L8/§9.2)");
+  assert.ok(arrowReq.url.includes("async_insert=1") && arrowReq.url.includes("wait_for_async_insert=1"));
+  assert.equal(checkArrowFraming(arrowReq.body as Uint8Array), null, "body must be valid ArrowStream with EOS");
+  assert.ok(decodeURIComponent(arrowReq.url.replace(/\+/g, " ")).includes("INSERT INTO `app`.`orders` (`id`, `side`, `note`) FORMAT ArrowStream"));
+  assert.equal(conn.cache.stats().entries, 1, "only app.orders cache entry should be invalidated");
+  assert.ok(events.includes("start:insert") && events.includes("end:insert"));
+
+  // 3. JSONEachRow fallback + AsyncIterable streaming + asyncInsert without wait fallback.
+  async function* rowStream() {
+    yield [{ id: 10, side: "buy", note: "x" }];
+    yield [{ id: 11, side: "sell", note: null }];
+  }
+  const jsonRes = await conn.insert(["app", "orders"], rowStream(), { format: "json", batchRows: 1, asyncInsert: true, waitForAsyncInsert: false });
+  assert.equal(jsonRes.format, "json");
+  assert.equal(jsonRes.batches, 2);
+  assert.equal(jsonRes.rowsWritten, 0n); // mock returns written_rows: "0" for async_insert=1&wait_for_async_insert=0
+  assert.ok(jsonRes.bytesSent > 0n);
+
+  // 4. Pre-send validation: unknown column (E-NAME), Enum violation (E-VALUE), nullability (E-TYPE), duplicate columns (E-DUPCOL), truncated ArrowStream (E-STREAM-TRUNCATED).
+  const reqBeforeValidation = requests.length;
+  await assert.rejects(
+    () => conn.insert("app.orders", [{ id: 1, side: "buy", bogus: 1 }] as never),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-NAME",
+  );
+  await assert.rejects(
+    () => conn.insert("app.orders", [{ id: 1, side: "short" }] as never),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-VALUE",
+  );
+  await assert.rejects(
+    () => conn.insert("app.orders", [{ id: null, side: "buy" }] as never),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  await assert.rejects(
+    () => conn.insert("app.orders", [{ id: 1, side: "buy" }], { columns: ["id", "id"] }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-DUPCOL",
+  );
+  const validArrow = encodeArrowStream(
+    new TableImpl(
+      1,
+      [{
+        info: { name: "id", typeText: "Int32", dtype: parseDtype("Int32") },
+        length: 1,
+        nullCount: 0,
+        storage: { kind: "int32", values: new Int32Array([7]) },
+        readValue: () => 7,
+      }],
+      emptyMeta(),
+    ),
+  );
+  await assert.rejects(
+    () => conn.insert("app.orders", validArrow.subarray(0, validArrow.byteLength - 8)),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED",
+  );
+  assert.equal(requests.length, reqBeforeValidation, "invalid inserts must be rejected before sending HTTP requests");
+
+  // 5. ZERO auto-retry on HTTP 503 or network errors for BOTH insert() and exec()!
+  const beforeRetryCheck = requests.length;
+  failNextWith = { status: 503, text: "Service Unavailable" };
+  await assert.rejects(() => conn.insert("app.orders", [{ id: 1, side: "buy" }]), (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER");
+  assert.equal(requests.length - beforeRetryCheck, 1, "insert() must NEVER auto-retry on HTTP 503");
+
+  failNextWith = "network";
+  await assert.rejects(() => conn.insert("app.orders", [{ id: 1, side: "buy" }]), (e: unknown) => e instanceof ChdfError && e.code === "E-NETWORK" && e.retryable === false);
+  assert.equal(requests.length - beforeRetryCheck, 2, "insert() must NEVER auto-retry on network failure");
+
+  failNextWith = { status: 503, text: "Service Unavailable" };
+  await assert.rejects(() => conn.exec({ sql: "INSERT INTO `app`.`orders` (`id`, `side`) VALUES ({id:Int32}, {side:String})", params: { id: 1, side: "buy" } }), (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER");
+  assert.equal(requests.length - beforeRetryCheck, 3, "exec() must NEVER auto-retry on HTTP 503");
+
+  // 6. Partial multi-batch failure STILL invalidates table cache tag for committed batch 1!
+  await cachedOrders.collect();
+  assert.equal(conn.cache.stats().entries, 2);
+  insertCallCount = 0;
+  failOnInsertNum = 2;
+  await assert.rejects(
+    () => conn.insert("app.orders", [{ id: 1, side: "buy" }, { id: 2, side: "sell" }], { batchRows: 1 }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER",
+  );
+  assert.equal(conn.cache.stats().entries, 1, "committed batch 1 must invalidate app.orders cache tag even when batch 2 fails");
+
+  // 7. exec(CompiledInsert) & exec({ sql, params }) L8 binding, E-UNBOUND, E-PARAM, cache invalidation!
+  await cachedOrders.collect();
+  assert.equal(conn.cache.stats().entries, 2);
+  const compiledIns = conn.db["app"]!["other"]!
+    .filter((r) => r.id!.gt(param("minId", t.Int32)))
+    .select((r) => ({ id: r.id!, side: lit("buy", t.Enum8("buy", "sell")), note: lit(null, t.Nullable(t.String)) }))
+    .insertInto(conn.db["app"]!["orders"]!);
+  await assert.rejects(() => conn.exec(compiledIns), (e: unknown) => e instanceof ChdfError && e.code === "E-UNBOUND");
+
+  const execIns = await conn.exec(
+    conn.db["app"]!["other"]!
+      .select((r) => ({ id: r.id!, side: lit("buy", t.Enum8("buy", "sell")), note: lit(null, t.Nullable(t.String)) }))
+      .insertInto(conn.db["app"]!["orders"]!),
+    { queryId: "exec-ins-1" },
+  );
+  assert.equal(execIns.queryId, "exec-ins-1");
+  assert.equal(execIns.rowsWritten, 5n);
+  assert.equal(execIns.bytesWritten, 128n);
+  assert.deepEqual(execIns.invalidatedTables, ["app.orders"]);
+  assert.equal(conn.cache.stats().entries, 1, "exec(insertInto) must invalidate target table cache tag");
+
+  await assert.rejects(
+    () => conn.exec({ sql: "SELECT {x:Int32}", params: { y: 1 } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-PARAM",
+  );
+  await assert.rejects(
+    () => conn.exec({ sql: "SELECT {x:Int32}" }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-UNBOUND",
+  );
+  const execParamRes = await conn.exec({
+    sql: "DELETE FROM `app`.`orders` WHERE `id` = {id:Int32}",
+    params: { id: 7 },
+  });
+  assert.equal(execParamRes.rowsWritten, 5n);
+  const lastExecReq = requests[requests.length - 1]!;
+  assert.ok(lastExecReq.url.includes("param_id=7"), `expected L8 param_id=7, got ${lastExecReq.url}`);
+
+  await conn.disconnect();
+});
+
+async function snapshotOfWriteTest() {
+  const { snapshotOf, table } = await import("./snapshots.ts");
+  return snapshotOf([
+    table("app", "orders", [
+      ["id", "Int32"],
+      ["side", "Enum8('buy' = 1, 'sell' = 2)"],
+      ["note", "Nullable(String)"],
+    ]),
+    table("app", "other", [
+      ["id", "Int32"],
+    ]),
+  ]);
+}

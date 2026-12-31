@@ -10,11 +10,14 @@ import type {
   CatalogSnapshot,
   CatalogTypes,
   Codec,
+  CompiledQuery,
   ConnectOptions,
   Connection,
   DynamicCatalog,
   DynamicSchema,
   ExecOptions,
+  ExecResult,
+  ExecStatement,
   Frame,
   InferredInlineSchema,
   InlineRowOf,
@@ -27,6 +30,7 @@ import type {
   Transport,
   TransportRequest,
   TransportResponse,
+  WriteOptions,
 } from "../spec/contracts.ts";
 import { specOf } from "./catalog.ts";
 import {
@@ -36,6 +40,7 @@ import {
   introspectSnapshot,
   rebuildConnectionCatalog,
   registerConnectionTransport,
+  registerTransportWriter,
 } from "./connect.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { PROBE_SQL, buildCapabilities } from "./probe.ts";
@@ -63,7 +68,7 @@ import {
 } from "./sources.ts";
 import { quote as quoteChdbIdent, userName } from "./sql.ts";
 import { given, takes } from "./takes.ts";
-import { HTTP_SESSION_PARAMS, mapServerErrorLocation, parseServerException, responseMeta, validateUserSettings } from "./transport.ts";
+import { HTTP_SESSION_PARAMS, mapServerErrorLocation, parseServerException, responseMeta, validateUserSettings, type TransportWriter } from "./transport.ts";
 import { t, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical } from "./value.ts";
 import { civilDate, instantWire, paramText as wireParamText, validateDatabaseName, wireParams } from "./wire.ts";
@@ -103,6 +108,19 @@ export interface ChdbSessionLike {
     params: Record<string, unknown>,
     opts?: { readonly format?: string; readonly signal?: AbortSignal },
   ): ChdbQueryStreamLike;
+  insert?(params: {
+    readonly table: string;
+    readonly values: Uint8Array | string;
+    readonly format: "JSONEachRow";
+    readonly columns?: readonly string[];
+    readonly settings?: Readonly<Record<string, string | number | boolean>>;
+    readonly signal?: AbortSignal;
+  }): Promise<{
+    readonly rowsWritten: number;
+    readonly bytesWritten?: number;
+    readonly bytesSent?: number;
+    readonly elapsed: number;
+  }>;
   close?(): void;
   cleanup?(): void;
 }
@@ -229,6 +247,7 @@ export type LocalConnection<C extends CatalogTypes = DynamicCatalog> = {
   ): Promise<LocalConnection<C>>;
   /** Execute an async (optionally `{name:Type}` parameterized, L8-safe) DDL/DML statement on the embedded session. */
   exec(statement: string, params?: Readonly<Record<string, unknown>>): Promise<void>;
+  exec(statement: CompiledQuery | ExecStatement, options?: WriteOptions): Promise<ExecResult>;
   /** Open a local file (Parquet, CSV, TSV, JSON/NDJSON, Arrow, ORC, Avro, Native) as an attached `Frame` via `@chdf/chdf/sources`. */
   file<S extends Schema = DynamicSchema>(path: string, options?: FileSourceOptions<undefined>): Promise<Frame<S>>;
   file<Spec extends SchemaSpec>(path: string, options: FileSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
@@ -706,6 +725,178 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
   }
   const frozenTransport = Object.freeze(transportObj) as unknown as ChdbTransport;
   chdbTransportDatabase.set(frozenTransport, activeDbName);
+
+  const unquoteIdent = (raw: string): string => {
+    const s = raw.trim();
+    if (s.startsWith("`") && s.endsWith("`")) return s.slice(1, -1).replace(/``/g, "`");
+    return s;
+  };
+  const parseInsertHeader = (insertSql: string): { readonly rawTable: string; readonly safeTable?: string; readonly columns: readonly string[] } => {
+    const m = /^INSERT\s+INTO\s+((?:`(?:[^`]|``)*`|[A-Za-z0-9_]+)(?:\.(?:`(?:[^`]|``)*`|[A-Za-z0-9_]+))?)(?:\s+\((.+)\))?\s+FORMAT\s+JSONEachRow$/is.exec(insertSql);
+    if (!m) fail("E-INTERNAL", `Unexpected chdb insert SQL header: ${insertSql}`);
+    const rawTable = m[1]!;
+    const segs: string[] = [];
+    {
+      let p = 0;
+      while (p < rawTable.length) {
+        if (rawTable[p] === "`") {
+          let j = p + 1;
+          while (j < rawTable.length) {
+            if (rawTable[j] === "`") {
+              if (rawTable[j + 1] === "`") { j += 2; continue; }
+              break;
+            }
+            j++;
+          }
+          segs.push(unquoteIdent(rawTable.slice(p, j + 1)));
+          p = j + 1;
+          if (rawTable[p] === ".") p++;
+        } else {
+          const dot = rawTable.indexOf(".", p);
+          const end = dot < 0 ? rawTable.length : dot;
+          segs.push(rawTable.slice(p, end));
+          p = dot < 0 ? rawTable.length : dot + 1;
+        }
+      }
+    }
+    const safeTable = segs.every((s) => /^[A-Za-z0-9_]+$/.test(s)) ? segs.join(".") : undefined;
+    const rawCols = m[2];
+    const columns: string[] = [];
+    if (rawCols) {
+      let i = 0;
+      while (i < rawCols.length) {
+        while (i < rawCols.length && (rawCols[i] === " " || rawCols[i] === ",")) i++;
+        if (i >= rawCols.length) break;
+        if (rawCols[i] === "`") {
+          let j = i + 1;
+          while (j < rawCols.length) {
+            if (rawCols[j] === "`") {
+              if (rawCols[j + 1] === "`") { j += 2; continue; }
+              break;
+            }
+            j++;
+          }
+          columns.push(unquoteIdent(rawCols.slice(i, j + 1)));
+          i = j + 1;
+        } else {
+          let j = i;
+          while (j < rawCols.length && rawCols[j] !== "," && rawCols[j] !== " ") j++;
+          columns.push(rawCols.slice(i, j));
+          i = j;
+        }
+      }
+    }
+    return { rawTable, ...(safeTable !== undefined ? { safeTable } : {}), columns };
+  };
+
+  const chdbWriter: TransportWriter = {
+    preferredInsertFormat: "json",
+
+    async exec(req) {
+      if (req.signal?.aborted) throw req.signal.reason ?? new DOMException("Query was aborted.", "AbortError");
+      const startMs = Date.now();
+      const params: Record<string, unknown> = {};
+      if (req.params) {
+        for (const [k, v] of Object.entries(req.params)) {
+          params[k] = typeof v === "object" && v !== null && !Array.isArray(v) ? wireParamText(v) : v;
+        }
+      }
+      const perQuery: Record<string, string> = {};
+      if (req.settings) {
+        for (const [k, v] of Object.entries(req.settings)) {
+          if (!HTTP_ONLY_SETTINGS.has(k) && !HTTP_SESSION_PARAMS.has(k) && SETTING_NAME.test(k)) perQuery[k] = String(v);
+        }
+      }
+      return await enqueue(async () => {
+        if (req.signal?.aborted) throw req.signal.reason ?? new DOMException("Query was aborted.", "AbortError");
+        const session = await getSession();
+        const applied = Object.keys(perQuery);
+        for (const name of applied) session.query(`SET ${name} = ${formatSettingLiteral(perQuery[name]!)}`, "Null");
+        try {
+          const opts = req.signal ? { format: "Null", signal: req.signal } : { format: "Null" };
+          if (Object.keys(params).length > 0) {
+            await session.queryBindAsync(req.sql, params, opts);
+          } else {
+            await session.queryAsync(req.sql, opts);
+          }
+          return {
+            queryId: req.queryId,
+            rowsWritten: 0n,
+            bytesWritten: 0n,
+            elapsedMs: Math.max(0, Date.now() - startMs),
+          };
+        } catch (error) {
+          if (error instanceof ChdfError) throw error;
+          if (req.signal?.aborted) throw req.signal.reason ?? new DOMException("Query was aborted.", "AbortError");
+          const exc = parseServerException(error instanceof Error ? error.message : String(error));
+          throw new ChdfError("E-SERVER", exc.message, {
+            server: { code: exc.code, message: exc.message, queryId: req.queryId },
+          });
+        } finally {
+          resetSettingsBestEffort(session, applied);
+        }
+      });
+    },
+
+    async insert(req) {
+      if (req.signal?.aborted) throw req.signal.reason ?? new DOMException("Query was aborted.", "AbortError");
+      const startMs = Date.now();
+      const { safeTable, columns } = parseInsertHeader(req.insertSql);
+      const perQuery: Record<string, string> = {};
+      if (req.settings) {
+        for (const [k, v] of Object.entries(req.settings)) {
+          if (!HTTP_ONLY_SETTINGS.has(k) && !HTTP_SESSION_PARAMS.has(k) && SETTING_NAME.test(k)) perQuery[k] = String(v);
+        }
+      }
+      return await enqueue(async () => {
+        if (req.signal?.aborted) throw req.signal.reason ?? new DOMException("Query was aborted.", "AbortError");
+        const session = await getSession();
+        const colsSafe = columns.every((c) => /^[A-Za-z0-9_]+$/.test(c));
+        try {
+          if (safeTable && colsSafe && typeof session.insert === "function") {
+            const summary = await session.insert({
+              table: safeTable,
+              values: req.body,
+              format: "JSONEachRow",
+              ...(columns.length > 0 ? { columns } : {}),
+              ...(Object.keys(perQuery).length > 0 ? { settings: perQuery } : {}),
+              ...(req.signal ? { signal: req.signal } : {}),
+            });
+            return {
+              queryId: req.queryId,
+              rowsWritten: BigInt(summary.rowsWritten ?? req.rowCount),
+              bytesWritten: BigInt(summary.bytesWritten ?? summary.bytesSent ?? req.body.byteLength),
+              elapsedMs: Number.isFinite(summary.elapsed) ? summary.elapsed * 1000 : Math.max(0, Date.now() - startMs),
+            };
+          }
+          const applied = Object.keys(perQuery);
+          for (const name of applied) session.query(`SET ${name} = ${formatSettingLiteral(perQuery[name]!)}`, "Null");
+          try {
+            const sqlPayload = `${req.insertSql}\n${new TextDecoder().decode(req.body)}`;
+            const opts = req.signal ? { format: "Null", signal: req.signal } : { format: "Null" };
+            await session.queryAsync(sqlPayload, opts);
+          } finally {
+            resetSettingsBestEffort(session, applied);
+          }
+          return {
+            queryId: req.queryId,
+            rowsWritten: BigInt(req.rowCount),
+            bytesWritten: BigInt(req.body.byteLength),
+            elapsedMs: Math.max(0, Date.now() - startMs),
+          };
+        } catch (error) {
+          if (error instanceof ChdfError) throw error;
+          if (req.signal?.aborted) throw req.signal.reason ?? new DOMException("Query was aborted.", "AbortError");
+          const exc = parseServerException(error instanceof Error ? error.message : String(error));
+          throw new ChdfError("E-SERVER", exc.message, {
+            server: { code: exc.code, message: exc.message, queryId: req.queryId },
+          });
+        }
+      });
+    },
+  };
+  registerTransportWriter(frozenTransport, Object.freeze(chdbWriter));
+
   return frozenTransport;
 }
 
@@ -1149,7 +1340,15 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
       query: (...args: unknown[]) => (currentConn.query as (...a: unknown[]) => unknown)(...args),
       inline: (...args: unknown[]) => (currentConn.inline as (...a: unknown[]) => unknown)(...args),
       doctor: () => currentConn.doctor(),
-      exec: execStmt,
+      exec: async (...args: unknown[]) => {
+        if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+        if (typeof args[0] === "string") return execStmt(args[0], args[1]);
+        return (currentConn.exec as (...a: unknown[]) => unknown)(...args);
+      },
+      insert: async (...args: unknown[]) => {
+        if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+        return (currentConn.insert as (...a: unknown[]) => unknown)(...args);
+      },
       file: async (path: string, fileOpts?: FileSourceOptions<SchemaSpec | undefined>) => {
         if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
         return openFile(currentConn as unknown as AnyConnection, path, fileOpts as never);

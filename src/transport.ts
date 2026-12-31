@@ -50,7 +50,7 @@ import {
 } from "./http-wire.ts";
 import { buildCapabilities, buildProbeSql, defaultCapabilities, inspectProbeHeaders } from "./probe.ts";
 import { fixedDuration } from "./value.ts";
-import { encodeHttpRequest, fetchWithRedirectBlock, validateBaseUrl, validateDatabaseName, validateHeaders, wireParams } from "./wire.ts";
+import { authHeaders, encodeHttpRequest, fetchWithRedirectBlock, validateBaseUrl, validateDatabaseName, validateHeaders, wireParams } from "./wire.ts";
 
 export {
   concatBytes,
@@ -63,6 +63,64 @@ export {
   type ResolvedRetryOptions,
   type ServerExceptionInfo,
 };
+
+export interface WriterExecRequest {
+  readonly queryId: string;
+  readonly sql: string;
+  readonly params?: Readonly<Record<string, unknown>>;
+  readonly settings?: Readonly<Record<string, string>>;
+  readonly signal?: AbortSignal;
+  readonly headerTimeout?: FixedDurationInput;
+  readonly timeout?: FixedDurationInput;
+  readonly logComment?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly traceparent?: string;
+  readonly planHash?: string;
+}
+
+export interface WriterExecResponse {
+  readonly queryId: string;
+  readonly rowsWritten: bigint;
+  readonly bytesWritten: bigint;
+  readonly elapsedMs: number;
+  readonly httpStatus?: number;
+}
+
+export interface WriterInsertRequest {
+  readonly queryId: string;
+  readonly insertSql: string;
+  readonly format: "ArrowStream" | "JSONEachRow";
+  readonly body: Uint8Array;
+  readonly rowCount: number;
+  readonly settings?: Readonly<Record<string, string>>;
+  readonly signal?: AbortSignal;
+  readonly headerTimeout?: FixedDurationInput;
+  readonly timeout?: FixedDurationInput;
+  readonly logComment?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly traceparent?: string;
+}
+
+export interface WriterInsertResponse {
+  readonly queryId: string;
+  readonly rowsWritten: bigint;
+  readonly bytesWritten: bigint;
+  readonly elapsedMs: number;
+  readonly httpStatus?: number;
+}
+
+export interface TransportWriter {
+  readonly preferredInsertFormat: "arrow" | "json";
+  exec(request: WriterExecRequest): Promise<WriterExecResponse>;
+  insert(request: WriterInsertRequest): Promise<WriterInsertResponse>;
+}
+
+const directWriters = new WeakMap<object, TransportWriter>();
+
+/** @internal Retrieve the non-retrying HTTP writer registered for a direct transport (ADR 0238). */
+export function getDirectWriter(transport: object): TransportWriter | undefined {
+  return directWriters.get(transport);
+}
 
 /** Strict base64 decode without Node Buffer (throws on malformed characters). */
 export function decodeBase64Strict(b64: string): Uint8Array | null {
@@ -849,7 +907,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
     }
   }
 
-  return Object.freeze({
+  const directTransport: Transport = Object.freeze({
     kind: "direct" as const,
 
     async probe(signal?: AbortSignal): Promise<{ readonly capabilities: Capabilities; readonly catalog?: CatalogSnapshot }> {
@@ -1225,6 +1283,180 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
       }
     },
   });
+  const runSingleWrite = async (cfg: {
+    readonly queryId: string;
+    readonly url: string;
+    readonly headers: Readonly<Record<string, string>>;
+    readonly body: string | FormData | Uint8Array;
+    readonly settings?: Readonly<Record<string, string>>;
+    readonly signal?: AbortSignal;
+    readonly headerTimeout?: FixedDurationInput;
+    readonly timeout?: FixedDurationInput;
+    readonly rowCountFallback?: bigint;
+    readonly bytesSentFallback?: bigint;
+  }): Promise<{ readonly queryId: string; readonly rowsWritten: bigint; readonly bytesWritten: bigint; readonly elapsedMs: number; readonly httpStatus: number }> => {
+    const startMs = nowTimer();
+    const headerTimeoutMs = cfg.headerTimeout !== undefined ? parseOptionalTimeoutMs(cfg.headerTimeout) : defaultHeaderTimeoutMs;
+    const totalTimeoutMs = cfg.timeout !== undefined ? parseOptionalTimeoutMs(cfg.timeout) : defaultTotalTimeoutMs;
+    if (cfg.signal?.aborted) throw toAbortError(cfg.signal.reason, "Write request was cancelled by AbortSignal.");
+
+    const totalCtrl = new AbortController();
+    const onOuterAbort = () => totalCtrl.abort(cfg.signal?.reason);
+    if (cfg.signal) cfg.signal.addEventListener("abort", onOuterAbort, { once: true });
+    const totalTimer =
+      totalTimeoutMs !== undefined
+        ? setTimeout(() => {
+            totalCtrl.abort(new ChdfError("E-NETWORK", `Write request exceeded total timeout of ${totalTimeoutMs}ms.`, { retryable: false }));
+          }, totalTimeoutMs)
+        : undefined;
+    const attemptCtrl = new AbortController();
+    const onTotalAbort = () => attemptCtrl.abort(totalCtrl.signal.reason);
+    if (totalCtrl.signal.aborted) attemptCtrl.abort(totalCtrl.signal.reason);
+    else totalCtrl.signal.addEventListener("abort", onTotalAbort, { once: true });
+    const headerTimer =
+      headerTimeoutMs !== undefined
+        ? setTimeout(() => {
+            attemptCtrl.abort(new ChdfError("E-NETWORK", `Timed out waiting ${headerTimeoutMs}ms for write response headers.`, { retryable: false }));
+          }, headerTimeoutMs)
+        : undefined;
+
+    const releaseSession = await acquireSessionLock(cfg.settings?.["session_id"], cfg.signal);
+    try {
+      let res: Response;
+      try {
+        res = await fetchWithRedirectBlock(doFetch, cfg.url, {
+          method: "POST",
+          headers: cfg.headers,
+          body: cfg.body as BodyInit,
+          signal: attemptCtrl.signal,
+        });
+      } catch (err) {
+        if (headerTimer !== undefined) clearTimeout(headerTimer);
+        const classified = classifyFetchError(err, cfg.signal, attemptCtrl.signal, totalCtrl.signal);
+        if (classified.code === "E-ABORTED") throw classified;
+        throw new ChdfError(classified.code, classified.message, {
+          retryable: false,
+          ...(classified.httpStatus !== undefined ? { httpStatus: classified.httpStatus } : {}),
+          cause: classified.cause ?? err,
+        });
+      }
+      if (headerTimer !== undefined) clearTimeout(headerTimer);
+      const tag = res.headers.get("x-clickhouse-exception-tag");
+      const excCode = res.headers.get("x-clickhouse-exception-code");
+      const sumHdr = res.headers.get("x-clickhouse-summary");
+      const body = await readBodyWithIdleTimeout(res, idleTimeoutMs, cfg.queryId, tag, attemptCtrl, false, cfg.signal, totalCtrl.signal);
+      if (res.status >= 400 || excCode !== null) {
+        throwServer(decodeUtf8(body), cfg.queryId, excCode, `HTTP ${res.status}`, res.status);
+      }
+      const excBlock = findExceptionBlock(body, tag);
+      if (excBlock) throwServer(excBlock.message, cfg.queryId);
+      const parsedSum = parseSummaryHeader(sumHdr);
+      const elapsedMs = parsedSum?.summary.elapsedMs ?? Math.max(0, nowTimer() - startMs);
+      const rowsWritten = parsedSum?.writtenRows ?? cfg.rowCountFallback ?? 0n;
+      const bytesWritten = parsedSum?.writtenBytes ?? cfg.bytesSentFallback ?? 0n;
+      return { queryId: res.headers.get("x-clickhouse-query-id") ?? cfg.queryId, rowsWritten, bytesWritten, elapsedMs, httpStatus: res.status };
+    } finally {
+      if (headerTimer !== undefined) clearTimeout(headerTimer);
+      if (totalTimer !== undefined) clearTimeout(totalTimer);
+      totalCtrl.signal.removeEventListener("abort", onTotalAbort);
+      if (cfg.signal) cfg.signal.removeEventListener("abort", onOuterAbort);
+      releaseSession();
+    }
+  };
+
+  const mergeWriteSettings = (reqSettings?: Readonly<Record<string, string>>, reqComment?: string, planHash?: string): Record<string, string> => {
+    const out: Record<string, string> = {};
+    const caps = probedCaps;
+    const canSet = (name: string) => {
+      const found = caps?.settings.find((s) => s.name === name);
+      if (found) return found.changeable;
+      return caps?.settings.find((s) => s.name === "readonly")?.value === "0";
+    };
+    if (baseSettings) {
+      for (const [k, v] of Object.entries(baseSettings)) {
+        if (HTTP_SESSION_PARAMS.has(k) || canSet(k)) out[k] = v;
+      }
+    }
+    if (reqSettings) {
+      for (const [k, v] of Object.entries(reqSettings)) out[k] = v;
+    }
+    const comment = reqComment !== undefined ? validateLogComment(reqComment) : baseLogComment;
+    if (canSet("log_comment")) {
+      if (planHash && comment) out["log_comment"] = `chdf:${planHash} ${comment}`;
+      else if (planHash) out["log_comment"] = `chdf:${planHash}`;
+      else if (comment) out["log_comment"] = comment;
+    }
+    return out;
+  };
+
+  directWriters.set(directTransport, Object.freeze({
+    preferredInsertFormat: "arrow" as const,
+
+    async exec(req: WriterExecRequest): Promise<WriterExecResponse> {
+      const settings = mergeWriteSettings(req.settings, req.logComment, req.planHash);
+      const mergedHeaders = req.headers !== undefined ? Object.freeze({ ...(baseHeaders ?? {}), ...validateHeaders(req.headers) }) : baseHeaders;
+      const traceparent = req.traceparent !== undefined ? validateTraceparent(req.traceparent) : undefined;
+      const encoded = await encodeHttpRequest({
+        baseUrl,
+        sql: req.sql,
+        ...(req.params ? { params: req.params } : {}),
+        settings,
+        ...(baseDatabase !== undefined ? { database: baseDatabase } : {}),
+        queryId: req.queryId,
+        auth: options.auth,
+        ...(paramsInBody ? { paramsInBody: true } : {}),
+        ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+        ...(traceparent !== undefined ? { traceparent } : {}),
+      });
+      return runSingleWrite({
+        queryId: req.queryId,
+        url: encoded.url,
+        headers: encoded.headers,
+        body: encoded.body,
+        settings,
+        ...(req.signal ? { signal: req.signal } : {}),
+        ...(req.headerTimeout !== undefined ? { headerTimeout: req.headerTimeout } : {}),
+        ...(req.timeout !== undefined ? { timeout: req.timeout } : {}),
+      });
+    },
+
+    async insert(req: WriterInsertRequest): Promise<WriterInsertResponse> {
+      const settings = mergeWriteSettings(req.settings, req.logComment);
+      const mergedHeaders = req.headers !== undefined ? Object.freeze({ ...(baseHeaders ?? {}), ...validateHeaders(req.headers) }) : baseHeaders;
+      const authHdrs = await authHeaders(options.auth, false);
+      const headers: Record<string, string> = {
+        ...(mergedHeaders ?? {}),
+        ...authHdrs,
+        "content-type": req.format === "ArrowStream" ? "application/octet-stream" : "application/x-ndjson; charset=utf-8",
+      };
+      if (req.traceparent !== undefined) headers["traceparent"] = validateTraceparent(req.traceparent)!;
+      const pairs: [string, string][] = [];
+      if (baseDatabase !== undefined) {
+        const db = validateDatabaseName(baseDatabase, "connect({ database })");
+        headers["x-clickhouse-database"] = db;
+        pairs.push(["database", db]);
+      }
+      pairs.push(["query_id", req.queryId]);
+      for (const [k, v] of Object.entries(settings)) pairs.push([k, v]);
+      pairs.push(["query", req.insertSql]);
+      const path = baseUrl.pathname || "/";
+      const url = `${baseUrl.protocol}//${baseUrl.host}${path}?${pairs.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&")}`;
+      const isAsyncNoWait = settings["async_insert"] === "1" && settings["wait_for_async_insert"] === "0";
+      return runSingleWrite({
+        queryId: req.queryId,
+        url,
+        headers,
+        body: req.body,
+        settings,
+        ...(req.signal ? { signal: req.signal } : {}),
+        ...(req.headerTimeout !== undefined ? { headerTimeout: req.headerTimeout } : {}),
+        ...(req.timeout !== undefined ? { timeout: req.timeout } : {}),
+        ...(isAsyncNoWait ? { rowCountFallback: BigInt(req.rowCount), bytesSentFallback: BigInt(req.body.byteLength) } : {}),
+      });
+    },
+  }));
+
+  return directTransport;
 }
 
 // ---- Mock Transport (for zero-network tests, §9) ----------------------------

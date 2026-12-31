@@ -490,9 +490,14 @@ export declare const createSealedHandler: typeof C.createSealedHandler;
     `import type * as C from "./contracts.js";
 export type {
   AnyFrame,
+  BackfillPartitionSpec,
+  BackfillStep,
+  BackfillSynthesisOptions,
+  BackfillSynthesisResult,
   Catalog,
   EndpointSpec,
   ManifestSignature,
+  MvRefreshOptions,
   MvSynthesisOptions,
   MvSynthesisResult,
   ParameterOptions,
@@ -509,6 +514,7 @@ export type {
 export declare const seal: typeof C.seal;
 export declare const pruneHashes: typeof C.pruneHashes;
 export declare const synthesizeMv: typeof C.synthesizeMv;
+export declare const synthesizeBackfill: typeof C.synthesizeBackfill;
 export declare const sealedTypesOf: typeof C.sealedTypesOf;
 `,
   );
@@ -599,11 +605,14 @@ export default init;
     resolve(DIST, "chdb.d.ts"),
     `import type {
   CatalogTypes,
+  CompiledQuery,
   ConnectOptions,
   Connection,
   DynamicCatalog,
   DynamicSchema,
   ExecOptions,
+  ExecResult,
+  ExecStatement,
   Frame,
   InferredInlineSchema,
   InlineRowOf,
@@ -614,6 +623,7 @@ export default init;
   Table,
   TableName,
   Transport,
+  WriteOptions,
 } from "./contracts.js";
 import type {
   FileSourceOptions,
@@ -646,6 +656,19 @@ export interface ChdbSessionLike {
     readonly elapsed: number;
     readonly rowsRead: number;
     readonly bytesRead: number;
+  }>;
+  insert?(params: {
+    readonly table: string;
+    readonly values: Uint8Array | string;
+    readonly format: "JSONEachRow";
+    readonly columns?: readonly string[];
+    readonly settings?: Readonly<Record<string, string | number | boolean>>;
+    readonly signal?: AbortSignal;
+  }): Promise<{
+    readonly rowsWritten: number;
+    readonly bytesWritten?: number;
+    readonly bytesSent?: number;
+    readonly elapsed: number;
   }>;
   close?(): void;
   cleanup?(): void;
@@ -686,6 +709,7 @@ export type LocalConnection<C extends CatalogTypes = DynamicCatalog> = {
     options?: ExecOptions & { readonly columns?: readonly string[] },
   ): Promise<LocalConnection<C>>;
   exec(statement: string, params?: Readonly<Record<string, unknown>>): Promise<void>;
+  exec(statement: CompiledQuery | ExecStatement, options?: WriteOptions): Promise<ExecResult>;
   file<S extends Schema = DynamicSchema>(path: string, options?: FileSourceOptions<undefined>): Promise<Frame<S>>;
   file<Spec extends SchemaSpec>(path: string, options: FileSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
   file<Spec extends SchemaSpec>(path: string, options: FileSourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;

@@ -3,11 +3,16 @@
 
 import type {
   AnyFrame,
+  BackfillPartitionSpec,
+  BackfillStep,
+  BackfillSynthesisOptions,
+  BackfillSynthesisResult,
   Catalog,
   CatalogSnapshot,
   ChDtype,
   EndpointSpec,
   ManifestSignature,
+  MvRefreshOptions,
   MvSynthesisOptions,
   MvSynthesisResult,
   SealedDirectEntry,
@@ -29,16 +34,21 @@ import { parseDtype } from "./dtype.ts";
 import { ChdfError, fail, notYet } from "./errors.ts";
 import { approximateColumns } from "./evidence.ts";
 import { isFrame, sourceColsOf } from "./frame.ts";
-import { bakedLiteralSql, synthesizeMv } from "./mv.ts";
+import { bakedLiteralSql, synthesizeBackfill, synthesizeMv } from "./mv.ts";
 import { signManifest, verifyManifest } from "./sealed.ts";
 import { sha256Hex } from "./sha256.ts";
 import { containsStaticKeyNode, isSafeSourceNode, quote, type Compiled } from "./sql.ts";
 import { takes } from "./takes.ts";
 
-export { synthesizeMv };
+export { synthesizeBackfill, synthesizeMv };
 export type {
+  BackfillPartitionSpec,
+  BackfillStep,
+  BackfillSynthesisOptions,
+  BackfillSynthesisResult,
   EndpointSpec,
   ManifestSignature,
+  MvRefreshOptions,
   MvSynthesisOptions,
   MvSynthesisResult,
   SealedTypesOptions,

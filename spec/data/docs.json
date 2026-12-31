@@ -1329,9 +1329,14 @@
       "example": "pruneHashes([manifest], deployed)"
     },
     "synthesizeMv": {
-      "summary": "Synthesize offline ClickHouse `AggregatingMergeTree` + `MATERIALIZED VIEW` DDL and L9-normalized `...Merge()` rollup read SQL from an aggregation frame (`@chdf/chdf/seal`).",
-      "signature": "synthesizeMv(frame, { database?, tableName?, viewName?, partitionBy?, orderBy?, catalog?, onCluster? }?)",
-      "example": "const mv = synthesizeMv(frame, { database: \"rollups\", partitionBy: \"toYYYYMM(ts)\" })"
+      "summary": "Synthesize offline ClickHouse `AggregatingMergeTree` (incremental) or `MergeTree` (`REFRESH EVERY/AFTER`) + `MATERIALIZED VIEW` DDL and read SQL from a frame (`@chdf/chdf/seal`).",
+      "signature": "synthesizeMv(frame, { mode?, refresh?, database?, tableName?, viewName?, partitionBy?, orderBy?, catalog?, onCluster? }?)",
+      "example": "const mv = synthesizeMv(frame, { mode: \"refreshable\", refresh: { every: \"5 MINUTE\" } })"
+    },
+    "synthesizeBackfill": {
+      "summary": "Emit deterministic L8-parameterized partition-chunked `INSERT` or atomic staging-table `REPLACE PARTITION` backfill SQL plans (`@chdf/chdf/seal`).",
+      "signature": "synthesizeBackfill(frame, target, { partitionColumn, partitions, mode?, columns?, partitionBy?, stagingDatabase?, stagingTablePrefix?, settings?, onCluster?, parameterized? })",
+      "example": "const bf = synthesizeBackfill(src, \"analytics.daily\", { partitionColumn: \"d\", partitions: [\"2026-01-01\", \"2026-01-02\"] })"
     },
     "sealedTypesOf": {
       "summary": "Generate a TypeScript `.d.ts` declaration mapping sealed query aliases to parameter, row, and option contracts (`@chdf/chdf/seal`).",

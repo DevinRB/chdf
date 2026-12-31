@@ -4,18 +4,26 @@
 
 import type {
   AnyFrame,
+  BackfillPartitionSpec,
+  BackfillStep,
+  BackfillSynthesisOptions,
+  BackfillSynthesisResult,
+  BindValue,
   BoundParam,
   Catalog,
   ColumnInfo,
+  ExecStatement,
   FixedDuration,
+  InsertIntoTarget,
+  MvRefreshOptions,
   MvSynthesisOptions,
   MvSynthesisResult,
   TableInfo,
 } from "../spec/contracts.ts";
 import { bind, compile } from "./bind.ts";
 import { ident, typeText } from "./classify.ts";
-import { civilDate, instantWire, parseDtype } from "./dtype.ts";
-import { fail } from "./errors.ts";
+import { civilDate, daysFromCivil, instantWire, parseDtype } from "./dtype.ts";
+import { fail, nearest } from "./errors.ts";
 import {
   WINDOW_FUNNEL_MODES,
   arithmeticType,
@@ -24,10 +32,10 @@ import {
   sumType,
   type Node,
 } from "./expr.ts";
-import { Fr, frameFromNode, isFrame } from "./frame.ts";
+import { Fr, frameFromNode, isFrame, sourceFrame } from "./frame.ts";
 import type { Bucket, Named, PlanNode } from "./plan.ts";
-import { decimalExactMulSql, decimalQuotientSql, quote, sourceKey, type Col, type Compiled } from "./sql.ts";
-import { takes } from "./takes.ts";
+import { decimalExactMulSql, decimalQuotientSql, quote, sourceKey, userName, type Col, type Compiled } from "./sql.ts";
+import { given, takes } from "./takes.ts";
 import { FLOAT, UINT64, arrayOf, nullable, t, tzName, type RType } from "./types.ts";
 
 const escapeSqlString = (s: string): string =>
@@ -440,16 +448,26 @@ function resolveCatalogScanCols(cat: Catalog<any> | undefined, database: string,
 }
 
 /**
- * Synthesize offline ClickHouse `AggregatingMergeTree` + `MATERIALIZED VIEW` DDL and L9-normalized
- * `...Merge()` rollup read SQL from a chdf aggregation `Frame` (spec §12.5, ADR 0143).
+ * Synthesize offline ClickHouse `AggregatingMergeTree` (incremental) or `MergeTree` (`REFRESH EVERY/AFTER`)
+ * + `MATERIALIZED VIEW` DDL and read SQL from a chdf `Frame` (spec §12.5, decisions 0143, 0238).
  *
  * Pure and synchronous (L10): emits administrator-applied DDL text only and never runs DDL at runtime.
  */
 export const synthesizeMv: (frame: AnyFrame, options?: MvSynthesisOptions) => MvSynthesisResult = /* @__PURE__ */ takes(
   "synthesizeMv",
-  "2 database tableName viewName partitionBy orderBy catalog onCluster",
+  "2 mode refresh database tableName viewName partitionBy orderBy catalog onCluster",
   (rawFrame: AnyFrame, options?: MvSynthesisOptions): MvSynthesisResult => {
     if (!isFrame(rawFrame)) fail("E-TYPE", "synthesizeMv() requires a chdf Frame.");
+    const mode = options?.mode ?? "incremental";
+    if (mode !== "incremental" && mode !== "refreshable") {
+      fail("E-TYPE", `synthesizeMv({ mode }) must be "incremental" or "refreshable", not ${JSON.stringify(mode)}.`);
+    }
+    if (mode === "refreshable") {
+      return synthesizeRefreshableMv(rawFrame as Fr, options ?? {});
+    }
+    if (options?.refresh !== undefined) {
+      fail("E-TYPE", 'synthesizeMv({ refresh }) is only valid when mode is "refreshable".');
+    }
     const frame = rawFrame as Fr;
 
     const plan = frame.toIR();
@@ -1901,6 +1919,7 @@ export const synthesizeMv: (frame: AnyFrame, options?: MvSynthesisOptions) => Mv
     });
 
     return Object.freeze({
+      mode: "incremental" as const,
       planHash: pHash,
       source: Object.freeze({ database: scan.database, table: scan.table }),
       target: Object.freeze({ database: targetDb, table: targetTable, view: targetView }),
@@ -1911,6 +1930,740 @@ export const synthesizeMv: (frame: AnyFrame, options?: MvSynthesisOptions) => Mv
       rollupReadSql,
       columns,
       tableSpec,
+    });
+  },
+);
+
+// ---- Wave D2 (ADR 0238): Refreshable Materialized Views & Partition Backfills ----
+
+const RMV_INTERVAL_POS_RE = /^([1-9]\d*)\s+(SECOND|MINUTE|HOUR|DAY|WEEK|MONTH|QUARTER|YEAR)S?$/i;
+const RMV_INTERVAL_ZERO_RE = /^(\d+)\s+(SECOND|MINUTE|HOUR|DAY|WEEK|MONTH|QUARTER|YEAR)S?$/i;
+const DDL_SETTING_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const FORBIDDEN_SETTING_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function validateIntervalLiteral(raw: unknown, label: string, allowZero = false): string {
+  if (typeof raw !== "string") {
+    fail("E-TYPE", `${label} must be a ClickHouse interval string (e.g. "5 MINUTE", "1 HOUR").`);
+  }
+  const trimmed = raw.trim();
+  const m = (allowZero ? RMV_INTERVAL_ZERO_RE : RMV_INTERVAL_POS_RE).exec(trimmed);
+  if (!m) {
+    fail("E-TYPE", `${label} ${JSON.stringify(raw)} is not a valid ClickHouse interval (expected "${allowZero ? "0+" : "1+"} SECOND|MINUTE|HOUR|DAY|WEEK|MONTH|QUARTER|YEAR").`);
+  }
+  return `${m[1]!} ${m[2]!.toUpperCase()}`;
+}
+
+function formatDdlSettingsClause(raw: unknown, label: string): string | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    fail("E-TYPE", `${label} must be a plain object mapping setting names to string, number, or boolean values.`);
+  }
+  const pairs: string[] = [];
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (v === undefined) continue;
+    if (FORBIDDEN_SETTING_KEYS.has(k) || !DDL_SETTING_NAME_RE.test(k) || k.startsWith("param_")) {
+      fail("E-TYPE", `Invalid setting name ${JSON.stringify(k)} in ${label}.`);
+    }
+    if (typeof v === "boolean") pairs.push(`${k} = ${v ? 1 : 0}`);
+    else if (typeof v === "number") {
+      if (!Number.isFinite(v)) fail("E-TYPE", `Setting ${JSON.stringify(k)} in ${label} must be a finite number.`);
+      pairs.push(`${k} = ${String(v)}`);
+    } else if (typeof v === "string") {
+      if (/[\0\r\n]/.test(v)) fail("E-TYPE", `Setting ${JSON.stringify(k)} in ${label} must be a single-line string without CR, LF, or NUL.`);
+      pairs.push(`${k} = '${escapeSqlString(v)}'`);
+    } else {
+      fail("E-TYPE", `Setting ${JSON.stringify(k)} in ${label} must be a string, number, or boolean.`);
+    }
+  }
+  return pairs.length > 0 ? pairs.join(", ") : undefined;
+}
+
+function parsePartitionExprForCols(
+  rawPartOpt: string | readonly string[],
+  colByName: ReadonlyMap<string, { readonly name: string; readonly rt: RType; readonly typeText: string }>,
+  caller: string,
+): { readonly sql: string; readonly cols: readonly string[]; readonly firstCol: string; readonly fn?: string } {
+  const avail = [...colByName.keys()].join(", ") || "none";
+  const parseRef = (raw: string): string | undefined => {
+    const s = raw.trim();
+    if (colByName.has(s)) return s;
+    if (s.length >= 2 && s.startsWith("`") && s.endsWith("`")) {
+      const inner = s.slice(1, -1);
+      let unescaped = "";
+      for (let i = 0; i < inner.length; i++) {
+        const ch = inner[i]!;
+        if (ch === "`") {
+          if (inner[i + 1] !== "`") return undefined;
+          unescaped += "`";
+          i++;
+        } else unescaped += ch;
+      }
+      if (colByName.has(unescaped)) return unescaped;
+    }
+    return undefined;
+  };
+  const parseTzArg = (raw: string, ctx: string): string => {
+    const m = /^'([^'\\]+)'$/.exec(raw.trim());
+    if (!m) fail("E-TYPE", `${caller} partitionBy ${JSON.stringify(ctx)} timezone argument must be a single-quoted IANA time-zone name.`);
+    return tzName(m[1]!);
+  };
+  const checkTemporal = (fn: string, col: string, hasTz: boolean, ctx: string): void => {
+    const info = colByName.get(col)!;
+    const kind = info.rt.kind;
+    if (fn === "toStartOfHour") {
+      if (kind !== "time") fail("E-TYPE", `${caller} partitionBy ${JSON.stringify(ctx)} requires DateTime/DateTime64 column, got ${info.typeText}.`);
+      return;
+    }
+    if (kind !== "date" && kind !== "time") {
+      fail("E-TYPE", `${caller} partitionBy ${JSON.stringify(ctx)} requires temporal column (Date/Date32/DateTime/DateTime64), got ${info.typeText}.`);
+    }
+    if (hasTz && kind === "date" && DATE_NO_TZ_PARTITION_FNS.has(fn)) {
+      fail("E-TYPE", `${caller} partitionBy ${JSON.stringify(ctx)} forbids timezone on ${info.typeText} column ${JSON.stringify(col)}.`);
+    }
+  };
+  const parseItem = (raw: string): { readonly sql: string; readonly col: string; readonly fn?: string } => {
+    const s = raw.trim();
+    if (!s) fail("E-TYPE", `${caller} partitionBy element must be non-empty.`);
+    const direct = parseRef(s);
+    if (direct !== undefined) return { sql: quote(direct), col: direct };
+    const fm = /^([A-Za-z_][A-Za-z0-9_]*)\((.*)\)$/.exec(s);
+    const fn = fm?.[1];
+    const args = fm ? splitPartitionArgs(fm[2]!) : undefined;
+    if (!fn || !args) {
+      fail("E-TYPE", `${caller} partitionBy ${JSON.stringify(s)} must be a column name or valid time-partitioning function (available: ${avail}).`);
+    }
+    if (fn === "toStartOfWeek") {
+      const col = parseRef(args[0]!);
+      if (!col) fail("E-TYPE", `${caller} partitionBy ${JSON.stringify(s)} references unknown column ${JSON.stringify(args[0]!)}.`);
+      if (args.length === 1) { checkTemporal(fn, col, false, s); return { sql: `toStartOfWeek(${quote(col)})`, col, fn }; }
+      if (args.length === 2 || args.length === 3) {
+        if (!/^[0-9]$/.test(args[1]!)) fail("E-TYPE", `${caller} partitionBy ${JSON.stringify(s)} invalid week mode ${JSON.stringify(args[1]!)}.`);
+        if (args.length === 2) { checkTemporal(fn, col, false, s); return { sql: `toStartOfWeek(${quote(col)}, ${args[1]!})`, col, fn }; }
+        const tz = parseTzArg(args[2]!, s);
+        checkTemporal(fn, col, true, s);
+        return { sql: `toStartOfWeek(${quote(col)}, ${args[1]!}, '${tz}')`, col, fn };
+      }
+      fail("E-TYPE", `${caller} partitionBy toStartOfWeek takes 1 to 3 arguments.`);
+    }
+    if (TZ_PARTITION_FNS.has(fn) && (args.length === 1 || args.length === 2)) {
+      const col = parseRef(args[0]!);
+      if (!col) fail("E-TYPE", `${caller} partitionBy ${JSON.stringify(s)} references unknown column ${JSON.stringify(args[0]!)}.`);
+      if (args.length === 1) { checkTemporal(fn, col, false, s); return { sql: `${fn}(${quote(col)})`, col, fn }; }
+      const tz = parseTzArg(args[1]!, s);
+      checkTemporal(fn, col, true, s);
+      return { sql: `${fn}(${quote(col)}, '${tz}')`, col, fn };
+    }
+    return fail("E-TYPE", `${caller} partitionBy ${JSON.stringify(s)} must be a column name or valid time-partitioning function (available: ${avail}).`);
+  };
+
+  if (Array.isArray(rawPartOpt)) {
+    if (rawPartOpt.length === 0 || !rawPartOpt.every((el) => typeof el === "string" && el.trim().length > 0)) {
+      fail("E-TYPE", `${caller} partitionBy array must contain non-empty strings.`);
+    }
+    const parsed = rawPartOpt.map(parseItem);
+    return {
+      sql: parsed.length === 1 ? parsed[0]!.sql : `tuple(${parsed.map((p) => p.sql).join(", ")})`,
+      cols: parsed.map((p) => p.col),
+      firstCol: parsed[0]!.col,
+      ...(parsed.length === 1 && parsed[0]!.fn ? { fn: parsed[0]!.fn } : {}),
+    };
+  }
+  if (typeof rawPartOpt === "string") {
+    const s = rawPartOpt.trim();
+    if (!s) fail("E-TYPE", `${caller} partitionBy must be non-empty.`);
+    const direct = parseRef(s);
+    if (direct !== undefined) return { sql: quote(direct), cols: [direct], firstCol: direct };
+    const tm = /^(?:tuple\s*)?\((.*)\)$/.exec(s);
+    if (tm) {
+      const parts = splitPartitionArgs(tm[1]!);
+      if (!parts || parts.length === 0) fail("E-TYPE", `${caller} partitionBy ${JSON.stringify(s)} is not a valid tuple expression.`);
+      const parsed = parts.map(parseItem);
+      return {
+        sql: parsed.length === 1 ? parsed[0]!.sql : `tuple(${parsed.map((p) => p.sql).join(", ")})`,
+        cols: parsed.map((p) => p.col),
+        firstCol: parsed[0]!.col,
+        ...(parsed.length === 1 && parsed[0]!.fn ? { fn: parsed[0]!.fn } : {}),
+      };
+    }
+    const parsed = parseItem(s);
+    return { sql: parsed.sql, cols: [parsed.col], firstCol: parsed.col, ...(parsed.fn ? { fn: parsed.fn } : {}) };
+  }
+  return fail("E-TYPE", `${caller} partitionBy must be a non-empty string or string array.`);
+}
+
+function synthesizeRefreshableMv(frame: Fr, options: MvSynthesisOptions): MvSynthesisResult {
+  const rawRefresh = options.refresh;
+  if (!rawRefresh || typeof rawRefresh !== "object" || Array.isArray(rawRefresh)) {
+    fail("E-TYPE", 'synthesizeMv({ mode: "refreshable" }) requires a { refresh } options object.');
+  }
+  const ref = given(rawRefresh, "synthesizeMv refresh", "every", "after", "offset", "randomize", "dependsOn", "settings", "append", "empty") as MvRefreshOptions;
+  const hasEvery = ref.every !== undefined;
+  const hasAfter = ref.after !== undefined;
+  if (hasEvery === hasAfter) {
+    fail("E-TYPE", "synthesizeMv({ refresh }) requires exactly one of 'every' or 'after' (ClickHouse forbids combining EVERY and AFTER).");
+  }
+  if (hasAfter && ref.offset !== undefined) {
+    fail("E-TYPE", "synthesizeMv({ refresh }) allows 'offset' only with 'every', not 'after'.");
+  }
+  if (ref.append !== undefined && typeof ref.append !== "boolean") {
+    fail("E-TYPE", "synthesizeMv({ refresh: { append } }) must be a boolean.");
+  }
+  if (ref.empty !== undefined && typeof ref.empty !== "boolean") {
+    fail("E-TYPE", "synthesizeMv({ refresh: { empty } }) must be a boolean.");
+  }
+  const everySql = hasEvery ? validateIntervalLiteral(ref.every, "refresh.every", false) : undefined;
+  const afterSql = hasAfter ? validateIntervalLiteral(ref.after, "refresh.after", false) : undefined;
+  const offsetSql = ref.offset !== undefined ? validateIntervalLiteral(ref.offset, "refresh.offset", true) : undefined;
+  const randomizeSql = ref.randomize !== undefined ? validateIntervalLiteral(ref.randomize, "refresh.randomize", true) : undefined;
+  const settingsClause = formatDdlSettingsClause(ref.settings, "refresh.settings");
+
+  // Walk plan iteratively (L13): collect scans and refuse raw SQL nodes.
+  const plan = frame.toIR();
+  const scans: Extract<PlanNode, { kind: "scan" }>[] = [];
+  const todo: unknown[] = [plan.root];
+  const seen = new WeakSet<object>();
+  while (todo.length) {
+    const cur = todo.pop();
+    if (cur === null || typeof cur !== "object" || seen.has(cur)) continue;
+    seen.add(cur);
+    const kind = (cur as { kind?: unknown }).kind;
+    if (kind === "scan") scans.push(cur as Extract<PlanNode, { kind: "scan" }>);
+    if (kind === "raw" || kind === "rawQuery") {
+      fail("E-CAPABILITY", `synthesizeMv({ mode: "refreshable" }) does not support raw SQL (${String(kind)}) in a materialized view definition.`);
+    }
+    for (const v of Array.isArray(cur) ? cur : Object.values(cur)) todo.push(v);
+  }
+  const primaryScan = scans[0];
+  if (!primaryScan) {
+    fail("E-CAPABILITY", 'synthesizeMv({ mode: "refreshable" }) requires at least one table scan source.');
+  }
+
+  // Compile full query SQL and inline author-baked params (refusing unbound params loudly).
+  const compiled = frame.sql();
+  if (compiled.unbound.length > 0) {
+    fail(
+      "E-CAPABILITY",
+      `synthesizeMv({ mode: "refreshable" }) forbids unbound query parameters (${compiled.unbound.map((p) => p.name).join(", ")}): ClickHouse MATERIALIZED VIEW definitions forbid query parameters.`,
+    );
+  }
+  const selectSql = inlineBakedParams(compiled);
+  const pHash = compiled.planHash;
+  const shortHash = pHash.slice(0, 8);
+
+  const targetDb = options.database !== undefined ? ident(options.database) : ident(primaryScan.database);
+  const targetTable = options.tableName !== undefined ? ident(options.tableName) : ident(`${primaryScan.table}_mv_${shortHash}_target`);
+  const targetView = options.viewName !== undefined ? ident(options.viewName) : ident(`${primaryScan.table}_mv_${shortHash}`);
+  const clusterName = options.onCluster !== undefined ? ident(options.onCluster) : undefined;
+
+  let dependsOnSql: string | undefined;
+  if (ref.dependsOn !== undefined) {
+    if (!Array.isArray(ref.dependsOn)) {
+      fail("E-TYPE", "synthesizeMv({ refresh: { dependsOn } }) must be an array of table/view names.");
+    }
+    const deps: string[] = [];
+    for (const dep of ref.dependsOn) {
+      if (typeof dep !== "string" || !dep.trim()) {
+        fail("E-TYPE", "synthesizeMv({ refresh: { dependsOn } }) entries must be non-empty strings.");
+      }
+      const dot = dep.indexOf(".");
+      if (dot < 0) deps.push(`${quote(targetDb)}.${quote(ident(dep))}`);
+      else if (dot === 0 || dot === dep.length - 1 || dep.indexOf(".", dot + 1) >= 0) {
+        fail("E-NAME", `Invalid refresh.dependsOn name ${JSON.stringify(dep)}: expected "database.name" or "name".`);
+      } else {
+        deps.push(`${quote(ident(dep.slice(0, dot)))}.${quote(ident(dep.slice(dot + 1)))}`);
+      }
+    }
+    if (deps.length > 0) dependsOnSql = deps.join(", ");
+  }
+
+  // Require concrete output types for the MergeTree target table.
+  if (frame.cols.length === 0) {
+    fail("E-TYPE", 'synthesizeMv({ mode: "refreshable" }) requires known output columns and types.');
+  }
+  const outCols = frame.cols.map((c) => ({
+    name: c.name,
+    rt: c.rt,
+    typeText: rtSqlType(c.rt),
+  }));
+  const outColByName = new Map(outCols.map((c) => [c.name, c]));
+
+  let orderByCols: string[];
+  if (options.orderBy !== undefined) {
+    if (!Array.isArray(options.orderBy) || !options.orderBy.every((k) => typeof k === "string")) {
+      fail("E-TYPE", "synthesizeMv() orderBy must be an array of output column names.");
+    }
+    const seenOrd = new Set<string>();
+    for (const k of options.orderBy) {
+      if (!outColByName.has(k)) {
+        fail("E-TYPE", `synthesizeMv() orderBy column ${JSON.stringify(k)} is not an output column (available: ${outCols.map((c) => c.name).join(", ")}).`);
+      }
+      if (seenOrd.has(k)) fail("E-TYPE", `synthesizeMv() orderBy contains duplicate column ${JSON.stringify(k)}.`);
+      seenOrd.add(k);
+    }
+    orderByCols = [...options.orderBy];
+  } else {
+    orderByCols = [];
+  }
+  const orderBySet = new Set(orderByCols);
+  const hasNullableOrderKey = orderByCols.some((n) => outColByName.get(n)?.rt.nullable === true);
+
+  let partitionBySql: string | undefined;
+  const partitionColNames = new Set<string>();
+  if (options.partitionBy !== undefined) {
+    const parsedPart = parsePartitionExprForCols(options.partitionBy, outColByName, "synthesizeMv()");
+    partitionBySql = parsedPart.sql;
+    for (const c of parsedPart.cols) partitionColNames.add(c);
+  }
+
+  const clusterClause = clusterName ? ` ON CLUSTER ${quote(clusterName)}` : "";
+  const fqTarget = `${quote(targetDb)}.${quote(targetTable)}`;
+  const fqView = `${quote(targetDb)}.${quote(targetView)}`;
+  const orderByClause = orderByCols.length > 0 ? `(${orderByCols.map((c) => quote(c)).join(", ")})` : "tuple()";
+
+  const tableLines = [
+    `CREATE TABLE IF NOT EXISTS ${fqTarget}${clusterClause} (`,
+    outCols.map((c) => `  ${quote(c.name)} ${c.typeText}`).join(",\n"),
+    ")",
+    "ENGINE = MergeTree()",
+    ...(partitionBySql ? [`PARTITION BY ${partitionBySql}`] : []),
+    `ORDER BY ${orderByClause}`,
+    ...(hasNullableOrderKey ? ["SETTINGS allow_nullable_key = 1"] : []),
+  ];
+  const tableDdl = `${tableLines.join("\n")};`;
+
+  const refreshLine = everySql
+    ? `REFRESH EVERY ${everySql}${offsetSql ? ` OFFSET ${offsetSql}` : ""}`
+    : `REFRESH AFTER ${afterSql!}`;
+  const viewLines = [
+    `CREATE MATERIALIZED VIEW IF NOT EXISTS ${fqView}${clusterClause}`,
+    refreshLine,
+    ...(randomizeSql ? [`RANDOMIZE FOR ${randomizeSql}`] : []),
+    ...(dependsOnSql ? [`DEPENDS ON ${dependsOnSql}`] : []),
+    ...(settingsClause ? [`SETTINGS ${settingsClause}`] : []),
+    ...(ref.append ? ["APPEND"] : []),
+    `TO ${fqTarget}${ref.empty ? "\nEMPTY" : ""}`,
+    "AS",
+    `${selectSql};`,
+  ];
+  const viewDdl = viewLines.join("\n");
+  const backfillSql = `INSERT INTO ${fqTarget}\n${selectSql};`;
+  const ddl = [
+    `-- Synthesized by chdf synthesizeMv (mode: refreshable, planHash: ${pHash})`,
+    "-- Administrator-applied offline DDL; chdf never executes DDL at runtime (SECURITY.md, L10).",
+    tableDdl,
+    "",
+    viewDdl,
+    "",
+    "-- Optional initial backfill (review before running against production tables):",
+    ...backfillSql.split("\n").map((line) => `-- ${line}`),
+    "",
+  ].join("\n");
+
+  const rollupReadSql = `SELECT ${outCols.map((c) => quote(c.name)).join(", ")} FROM ${fqTarget}`;
+
+  const columns = Object.freeze(
+    outCols.map((c) =>
+      Object.freeze({
+        name: c.name,
+        stateType: c.typeText,
+        outputType: c.typeText,
+        role: (orderBySet.has(c.name) ? "key" : "value") as "key" | "value",
+      }),
+    ),
+  );
+
+  const tableSpecColumns: ColumnInfo[] = outCols.map((col, idx) =>
+    Object.freeze({
+      name: col.name,
+      position: idx + 1,
+      typeText: col.typeText,
+      dtype: parseDtype(col.typeText),
+      keys: Object.freeze({
+        primary: orderBySet.has(col.name),
+        sorting: orderBySet.has(col.name),
+        partition: partitionColNames.has(col.name),
+        sampling: false,
+      }),
+      domain: Object.freeze({}),
+    }),
+  );
+
+  const tableSpec: TableInfo = Object.freeze({
+    database: targetDb,
+    table: targetTable,
+    engine: "MergeTree",
+    comment: `Synthesized Refreshable MV target for ${primaryScan.database}.${primaryScan.table} (planHash: ${pHash})`,
+    sortingKey: Object.freeze([...orderByCols]),
+    primaryKey: Object.freeze([...orderByCols]),
+    ...(partitionBySql ? { partitionKey: partitionBySql } : {}),
+    columns: Object.freeze(tableSpecColumns),
+    constraints: Object.freeze([]),
+    roles: Object.freeze({
+      inferred: Object.freeze(orderByCols.length ? { entityKeys: Object.freeze([...orderByCols]) } : {}),
+      annotated: Object.freeze({}),
+    }),
+  });
+
+  const readFrame = sourceFrame(
+    { kind: "scan", database: targetDb, table: targetTable, final: false },
+    outCols.map((c) => Object.freeze({ name: c.name, rt: c.rt })),
+    new Map(),
+  ) as unknown as AnyFrame;
+
+  return Object.freeze({
+    mode: "refreshable" as const,
+    planHash: pHash,
+    source: Object.freeze({ database: primaryScan.database, table: primaryScan.table }),
+    target: Object.freeze({ database: targetDb, table: targetTable, view: targetView }),
+    tableDdl,
+    viewDdl,
+    backfillSql,
+    ddl,
+    rollupReadSql,
+    columns,
+    tableSpec,
+    readFrame,
+  });
+}
+
+function partitionExprOutputType(fn: string | undefined, baseRt: RType): string {
+  if (!fn) return rtSqlType(baseRt);
+  switch (fn) {
+    case "toYYYYMM":
+    case "toYYYYMMDD":
+      return "UInt32";
+    case "toYear":
+      return "UInt16";
+    case "toMonth":
+      return "UInt8";
+    case "toDate":
+    case "toStartOfMonth":
+    case "toStartOfYear":
+    case "toStartOfWeek":
+      return "Date";
+    case "toStartOfDay":
+    case "toStartOfHour":
+      return "DateTime";
+    default:
+      return rtSqlType(baseRt);
+  }
+}
+
+function isDateValueLike(v: unknown): v is { readonly days: number; toISOString(): string } {
+  return (
+    v !== null &&
+    typeof v === "object" &&
+    typeof (v as { days?: unknown }).days === "number" &&
+    typeof (v as { toISOString?: unknown }).toISOString === "function" &&
+    !("ticks" in v)
+  );
+}
+
+function isInstantValueLike(v: unknown): v is { readonly ticks: bigint; readonly precision: number; toISOString(): string } {
+  return (
+    v !== null &&
+    typeof v === "object" &&
+    typeof (v as { ticks?: unknown }).ticks === "bigint" &&
+    typeof (v as { precision?: unknown }).precision === "number" &&
+    typeof (v as { toISOString?: unknown }).toISOString === "function"
+  );
+}
+
+function formatPartitionValue(v: unknown, sqlType: string, label: string): { readonly bindVal: BindValue; readonly literalSql: string; readonly display: string } {
+  if (isDateValueLike(v)) {
+    const text = civilDate(BigInt(v.days)).text;
+    return { bindVal: text, literalSql: `CAST('${escapeSqlString(text)}' AS ${sqlType})`, display: text };
+  }
+  if (isInstantValueLike(v)) {
+    const precMatch = /DateTime64\((\d)/.exec(sqlType);
+    const text = instantWire(v.ticks, precMatch ? Number(precMatch[1]) : v.precision);
+    return { bindVal: text, literalSql: `CAST('${escapeSqlString(text)}' AS ${sqlType})`, display: text };
+  }
+  if (typeof v === "bigint") {
+    const s = v.toString();
+    return { bindVal: v, literalSql: `CAST('${escapeSqlString(s)}' AS ${sqlType})`, display: s };
+  }
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) fail("E-TYPE", `${label} must be a finite number.`);
+    const s = String(v);
+    return { bindVal: v, literalSql: `CAST('${escapeSqlString(s)}' AS ${sqlType})`, display: s };
+  }
+  if (typeof v === "string") {
+    if (/[\0\r\n]/.test(v)) fail("E-TYPE", `${label} must be a single-line string without CR, LF, or NUL.`);
+    // Validate calendar date literals when slicing Date/Date32 columns.
+    if (/^(?:Date|Date32)$/.test(sqlType)) {
+      const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v);
+      if (!m || civilDate(daysFromCivil(BigInt(m[1]!), BigInt(m[2]!), BigInt(m[3]!))).text !== v) {
+        fail("E-TYPE", `${label} ${JSON.stringify(v)} is not a valid YYYY-MM-DD date.`);
+      }
+    }
+    return { bindVal: v, literalSql: `CAST('${escapeSqlString(v)}' AS ${sqlType})`, display: v };
+  }
+  return fail("E-TYPE", `${label} must be a string, number, bigint, DateValue, or InstantValue.`);
+}
+
+function formatReplacePartitionId(raw: string): string {
+  if (/^\d+$/.test(raw)) return raw;
+  if (/^[A-Za-z0-9_-]{1,64}$/.test(raw)) return `'${raw}'`;
+  return fail(
+    "E-VALUE",
+    `REPLACE PARTITION id ${JSON.stringify(raw)} contains unsafe characters (allowed: digits, ASCII letters, '_', '-').`,
+  );
+}
+
+/**
+ * Emit deterministic partition-chunked `INSERT` or atomic staging-table `REPLACE PARTITION`
+ * backfill SQL plans from a chdf `Frame` (`@chdf/chdf/seal`, spec §12.5, decision 0238).
+ *
+ * Pure and synchronous (L10): zero I/O; emits L8-parameterized `ExecStatement[]` executable via `Connection.exec()`.
+ */
+export const synthesizeBackfill: (
+  frame: AnyFrame,
+  target: InsertIntoTarget | `${string}.${string}`,
+  options: BackfillSynthesisOptions,
+) => BackfillSynthesisResult = /* @__PURE__ */ takes(
+  "synthesizeBackfill",
+  "3 partitionColumn partitions mode columns partitionBy stagingDatabase stagingTablePrefix settings onCluster parameterized",
+  (
+    rawFrame: AnyFrame,
+    rawTarget: InsertIntoTarget | `${string}.${string}`,
+    rawOptions: BackfillSynthesisOptions,
+  ): BackfillSynthesisResult => {
+    if (!isFrame(rawFrame)) fail("E-TYPE", "synthesizeBackfill() requires a chdf Frame.");
+    const frame = rawFrame as Fr;
+    const opts = given(
+      rawOptions,
+      "synthesizeBackfill",
+      "partitionColumn",
+      "partitions",
+      "mode",
+      "columns",
+      "partitionBy",
+      "stagingDatabase",
+      "stagingTablePrefix",
+      "settings",
+      "onCluster",
+      "parameterized",
+    ) as unknown as BackfillSynthesisOptions;
+
+    const mode = opts.mode ?? "insert";
+    if (mode !== "insert" && mode !== "replacePartition") {
+      fail("E-TYPE", `synthesizeBackfill({ mode }) must be "insert" or "replacePartition", not ${JSON.stringify(mode)}.`);
+    }
+    const parameterized = opts.parameterized ?? true;
+    if (typeof parameterized !== "boolean") {
+      fail("E-TYPE", "synthesizeBackfill({ parameterized }) must be a boolean.");
+    }
+
+    // Resolve target database & table (L8).
+    let targetDb: string | undefined;
+    let targetTable: string;
+    if (isFrame(rawTarget)) {
+      let node: PlanNode | undefined = (rawTarget as Fr).node;
+      while (node?.kind === "annotate") node = node.source;
+      if (!node || node.kind !== "scan" || node.final || node.sample !== undefined) {
+        fail("E-TYPE", "synthesizeBackfill() frame target must be a base table reference.");
+      }
+      targetDb = ident(node.database);
+      targetTable = ident(node.table);
+    } else if (typeof rawTarget === "string") {
+      const dot = rawTarget.indexOf(".");
+      if (dot <= 0 || dot === rawTarget.length - 1 || rawTarget.indexOf(".", dot + 1) >= 0) {
+        fail("E-NAME", `synthesizeBackfill() target ${JSON.stringify(rawTarget)} must have "database.table" form.`);
+      }
+      targetDb = ident(rawTarget.slice(0, dot));
+      targetTable = ident(rawTarget.slice(dot + 1));
+    } else if (rawTarget !== null && typeof rawTarget === "object" && !Array.isArray(rawTarget)) {
+      const spec = given(rawTarget, "synthesizeBackfill target", "database", "table") as { database?: unknown; table?: unknown };
+      if (spec.table === undefined) fail("E-TYPE", "synthesizeBackfill() target requires 'table'.");
+      targetTable = ident(userName(spec.table, "synthesizeBackfill target table"));
+      targetDb = spec.database === undefined ? undefined : ident(userName(spec.database, "synthesizeBackfill target database"));
+    } else {
+      return fail("E-TYPE", 'synthesizeBackfill() target must be a base table Frame, "database.table", or { database?, table }.');
+    }
+    const fqTarget = targetDb !== undefined ? `${quote(targetDb)}.${quote(targetTable)}` : quote(targetTable);
+
+    // Validate frame columns & partitionColumn.
+    if (frame.cols.length === 0) {
+      fail("E-TYPE", "synthesizeBackfill() requires known output columns on the source frame.");
+    }
+    const colInfoMap = new Map(frame.cols.map((c) => [c.name, { name: c.name, rt: c.rt, typeText: rtSqlType(c.rt) }]));
+    const partCol = userName(opts.partitionColumn, "synthesizeBackfill({ partitionColumn })");
+    const partColMeta = colInfoMap.get(partCol);
+    if (!partColMeta) {
+      const near = nearest(partCol, frame.cols.map((c) => c.name));
+      fail("E-NAME", `Source frame has no partitionColumn ${JSON.stringify(partCol)}.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
+    }
+
+    let targetCols: readonly string[];
+    if (opts.columns !== undefined) {
+      if (!Array.isArray(opts.columns) || opts.columns.length !== frame.cols.length) {
+        fail("E-TYPE", `synthesizeBackfill({ columns }) must match the source frame's ${frame.cols.length} columns.`);
+      }
+      const seenCols = new Set<string>();
+      targetCols = opts.columns.map((c) => {
+        const clean = userName(c, "synthesizeBackfill column");
+        if (seenCols.has(clean)) fail("E-DUPCOL", `synthesizeBackfill({ columns }) contains duplicate column ${JSON.stringify(clean)}.`);
+        seenCols.add(clean);
+        return clean;
+      });
+    } else {
+      targetCols = frame.cols.map((c) => c.name);
+    }
+
+    let partExprTemplate = `\`_chdf_bf\`.${quote(partCol)}`;
+    let partParamType = partColMeta.typeText;
+    if (opts.partitionBy !== undefined) {
+      const parsed = parsePartitionExprForCols(opts.partitionBy, colInfoMap, "synthesizeBackfill()");
+      if (parsed.cols.length !== 1 || parsed.firstCol !== partCol) {
+        fail("E-TYPE", `synthesizeBackfill({ partitionBy }) must reference partitionColumn ${JSON.stringify(partCol)}.`);
+      }
+      partExprTemplate = parsed.sql.replace(quote(partCol), `\`_chdf_bf\`.${quote(partCol)}`);
+      partParamType = partitionExprOutputType(parsed.fn, partColMeta.rt);
+    }
+
+    if (!Array.isArray(opts.partitions) || opts.partitions.length === 0) {
+      fail("E-TYPE", "synthesizeBackfill({ partitions }) must be a non-empty array.");
+    }
+    const clusterName = opts.onCluster !== undefined ? ident(opts.onCluster) : undefined;
+    const clusterClause = clusterName ? ` ON CLUSTER ${quote(clusterName)}` : "";
+    const settingsClause = formatDdlSettingsClause(opts.settings, "synthesizeBackfill({ settings })");
+    const stgDb = opts.stagingDatabase !== undefined ? ident(opts.stagingDatabase) : targetDb;
+    const stgPrefix = opts.stagingTablePrefix !== undefined ? ident(opts.stagingTablePrefix) : ident(`${targetTable}_backfill_stg`);
+
+    const compiled = frame.sql();
+    if (compiled.unbound.length > 0) {
+      fail("E-UNBOUND", `synthesizeBackfill() requires all frame parameters to be bound (unbound: ${compiled.unbound.map((p) => p.name).join(", ")}).`);
+    }
+    const sourceSql = inlineBakedParams(compiled);
+    const selectList = frame.cols.map((c) => `\`_chdf_bf\`.${quote(c.name)}`).join(", ");
+    const colList = targetCols.map((c) => quote(c)).join(", ");
+
+    const seenPartIds = new Set<string>();
+    const steps: BackfillStep[] = [];
+
+    for (let idx = 0; idx < opts.partitions.length; idx++) {
+      const rawSpec = opts.partitions[idx] as BackfillPartitionSpec;
+      let partId: string;
+      let whereSql: string;
+      const stepParams: Record<string, BindValue> = {};
+
+      if (rawSpec !== null && typeof rawSpec === "object" && !isDateValueLike(rawSpec) && !isInstantValueLike(rawSpec)) {
+        const spec = given(rawSpec, "synthesizeBackfill partition", "id", "value", "from", "to") as {
+          id?: unknown;
+          value?: unknown;
+          from?: unknown;
+          to?: unknown;
+        };
+        if (typeof spec.id !== "string" || !spec.id.trim()) {
+          fail("E-TYPE", `synthesizeBackfill() partition[${idx}].id must be a non-empty string.`);
+        }
+        partId = spec.id.trim();
+        const hasVal = spec.value !== undefined;
+        const hasFrom = spec.from !== undefined;
+        const hasTo = spec.to !== undefined;
+        if (hasVal && (hasFrom || hasTo)) {
+          fail("E-TYPE", `synthesizeBackfill() partition ${JSON.stringify(partId)} cannot combine 'value' with 'from'/'to'.`);
+        }
+        if (!hasVal && !hasFrom && !hasTo) {
+          fail("E-TYPE", `synthesizeBackfill() partition ${JSON.stringify(partId)} requires 'value' or at least one of 'from'/'to'.`);
+        }
+        if (hasVal) {
+          const fv = formatPartitionValue(spec.value, partParamType, `partition[${idx}].value`);
+          if (parameterized) {
+            whereSql = `${partExprTemplate} = {bf_0:${partParamType}}`;
+            stepParams["bf_0"] = fv.bindVal;
+          } else {
+            whereSql = `${partExprTemplate} = ${fv.literalSql}`;
+          }
+        } else {
+          const conds: string[] = [];
+          if (hasFrom) {
+            const ff = formatPartitionValue(spec.from, partParamType, `partition[${idx}].from`);
+            if (parameterized) {
+              conds.push(`${partExprTemplate} >= {bf_from:${partParamType}}`);
+              stepParams["bf_from"] = ff.bindVal;
+            } else {
+              conds.push(`${partExprTemplate} >= ${ff.literalSql}`);
+            }
+          }
+          if (hasTo) {
+            const ft = formatPartitionValue(spec.to, partParamType, `partition[${idx}].to`);
+            if (parameterized) {
+              conds.push(`${partExprTemplate} < {bf_to:${partParamType}}`);
+              stepParams["bf_to"] = ft.bindVal;
+            } else {
+              conds.push(`${partExprTemplate} < ${ft.literalSql}`);
+            }
+          }
+          whereSql = conds.join(" AND ");
+        }
+      } else {
+        const fv = formatPartitionValue(rawSpec, partParamType, `partitions[${idx}]`);
+        partId = fv.display;
+        if (parameterized) {
+          whereSql = `${partExprTemplate} = {bf_0:${partParamType}}`;
+          stepParams["bf_0"] = fv.bindVal;
+        } else {
+          whereSql = `${partExprTemplate} = ${fv.literalSql}`;
+        }
+      }
+
+      if (seenPartIds.has(partId)) {
+        fail("E-VALUE", `synthesizeBackfill() contains duplicate partition ${JSON.stringify(partId)}.`);
+      }
+      seenPartIds.add(partId);
+
+      const frozenParams = Object.freeze(stepParams);
+      const settingsSuffix = settingsClause ? `\nSETTINGS ${settingsClause}` : "";
+      const statements: ExecStatement[] = [];
+      let stepSql: string;
+
+      if (mode === "insert") {
+        const insSql = `INSERT INTO ${fqTarget} (${colList})\nSELECT ${selectList}\nFROM (${sourceSql}) AS \`_chdf_bf\`\nWHERE ${whereSql}${settingsSuffix}`;
+        statements.push(Object.freeze({ sql: insSql, ...(Object.keys(stepParams).length > 0 ? { params: frozenParams } : {}) }));
+        stepSql = `${insSql};`;
+      } else {
+        const safePartIdSql = formatReplacePartitionId(partId);
+        const safeStgSuffix = partId.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 48) || String(idx);
+        const stgName = ident(`${stgPrefix}_${safeStgSuffix}`);
+        const fqStg = stgDb !== undefined ? `${quote(stgDb)}.${quote(stgName)}` : quote(stgName);
+        const dropSql = `DROP TABLE IF EXISTS ${fqStg}${clusterClause}`;
+        const createSql = `CREATE TABLE ${fqStg}${clusterClause} AS ${fqTarget}`;
+        const insSql = `INSERT INTO ${fqStg} (${colList})\nSELECT ${selectList}\nFROM (${sourceSql}) AS \`_chdf_bf\`\nWHERE ${whereSql}${settingsSuffix}`;
+        const replaceSql = `ALTER TABLE ${fqTarget}${clusterClause} REPLACE PARTITION ${safePartIdSql} FROM ${fqStg}`;
+        statements.push(
+          Object.freeze({ sql: dropSql }),
+          Object.freeze({ sql: createSql }),
+          Object.freeze({ sql: insSql, ...(Object.keys(stepParams).length > 0 ? { params: frozenParams } : {}) }),
+          Object.freeze({ sql: replaceSql }),
+          Object.freeze({ sql: dropSql }),
+        );
+        stepSql = `${dropSql};\n${createSql};\n${insSql};\n${replaceSql};\n${dropSql};`;
+      }
+
+      steps.push(Object.freeze({
+        index: idx,
+        partition: partId,
+        sql: stepSql,
+        statements: Object.freeze(statements),
+        params: frozenParams,
+      }));
+    }
+
+    const script = [
+      `-- Synthesized by chdf synthesizeBackfill (mode: ${mode}, planHash: ${compiled.planHash})`,
+      ...steps.map((s) => `-- Partition ${s.index + 1}/${steps.length}: ${s.partition}\n${s.sql}`),
+      "",
+    ].join("\n\n");
+
+    return Object.freeze({
+      planHash: compiled.planHash,
+      mode,
+      target: Object.freeze({ ...(targetDb !== undefined ? { database: targetDb } : {}), table: targetTable }),
+      partitionColumn: partCol,
+      steps: Object.freeze(steps),
+      script,
     });
   },
 );
