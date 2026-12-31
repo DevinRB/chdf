@@ -2,15 +2,17 @@ import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { count, desc, param, t, tableRef } from "@chdf/chdf";
-import { seal } from "@chdf/chdf/seal";
+import { seal, sealedTypesOf } from "@chdf/chdf/seal";
 
 /**
  * Build-time seal script for the Next.js App Router gateway.
  *
- * Notice `tenant_id` is declared as a required parameter so the compiled query
- * always enforces tenant isolation in ClickHouse SQL (`WHERE tenant_id = {param_tenant_id:String}`).
+ * Notice `tenant_id` is declared as a required parameter and marked server-only via
+ * `serverParams: ["tenant_id"]` so the compiled query always enforces tenant isolation
+ * in ClickHouse SQL (`WHERE tenant_id = {param_tenant_id:String}`) while excluding
+ * `tenant_id` from client bindings and generated `sealed.d.ts` types.
  * At request time, `route.ts` verifies the caller's session inside `authorize()` and
- * forcibly overwrites `tenant_id` server-side so clients cannot spoof another tenant.
+ * injects `tenant_id` exclusively server-side.
  */
 const events = tableRef("analytics", "events", {
   tenant_id: t.String,
@@ -45,6 +47,7 @@ export function buildSealedArtifacts(signKey?: string) {
     {
       target: "endpoints",
       format: "row_binary",
+      serverParams: ["tenant_id"],
       requireCausal: true,
       noAssumptions: true,
       ...(signKey ? { signKey, signKeyId: "gw-v1" } : {}),
@@ -57,6 +60,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const output = buildSealedArtifacts(signKey);
   writeFileSync(new URL("./manifest.json", import.meta.url), `${JSON.stringify(output.manifest, null, 2)}\n`, "utf8");
   writeFileSync(new URL("./endpoints.json", import.meta.url), `${output.serverArtifact}\n`, "utf8");
+  writeFileSync(
+    new URL("./sealed.d.ts", import.meta.url),
+    sealedTypesOf(output.manifest, "SealedQueries", "@chdf/chdf", { docs: true }),
+    "utf8",
+  );
   if (output.signature) {
     writeFileSync(new URL("./manifest.sig", import.meta.url), `${JSON.stringify(output.signature, null, 2)}\n`, "utf8");
   }
@@ -64,5 +72,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     writeFileSync(new URL("./endpoints.sig", import.meta.url), `${JSON.stringify(output.endpointsSignature, null, 2)}\n`, "utf8");
   }
   const sigNote = output.endpointsSignature ? " (plus manifest.sig and endpoints.sig)" : "";
-  console.log(`Sealed ${output.manifest.queries.length} endpoint(s) into manifest.json and endpoints.json${sigNote}.`);
+  console.log(`Sealed ${output.manifest.queries.length} endpoint(s) into manifest.json, endpoints.json, and sealed.d.ts${sigNote}.`);
 }

@@ -614,6 +614,8 @@ interface CleanCompletionItem extends monaco.languages.CompletionItem {
 const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "db",
   "conn",
+  "uploaded",
+  "uploadedFrame",
   "t",
   "param",
   "count",
@@ -1040,6 +1042,11 @@ function registerCleanCompletionProvider(): void {
   });
 }
 
+let catalogExtraLib: monaco.IDisposable | null = null;
+let uploadedExtraLib: monaco.IDisposable | null = null;
+let currentCatalogDts = "";
+let currentUploadedDts = "";
+
 function initMonacoOnce(): void {
   if (monacoInitialized) return;
   monacoInitialized = true;
@@ -1083,7 +1090,11 @@ function initMonacoOnce(): void {
   });
 
   for (const [uri, content] of Object.entries(EXTRA_LIBS)) {
-    tsDefaults.addExtraLib(content, uri);
+    const disp = tsDefaults.addExtraLib(content, uri);
+    if (uri === "file:///playground.catalog.d.ts") {
+      catalogExtraLib = disp;
+      currentCatalogDts = content;
+    }
   }
   tsDefaults.addExtraLib(SANDBOX_ENV_DTS, "file:///env.d.ts");
 
@@ -1219,6 +1230,8 @@ export interface PlaygroundEditor {
   revealPosition(line: number, column: number): void;
   triggerSuggest(): void;
   setTheme(theme: "light" | "dark"): void;
+  setCatalogTypes(dts: string | null): void;
+  setUploadedTypes(dts: string | null): void;
   layout(): void;
   getDiagnostics(): readonly EditorDiagnostic[];
   validateCurrent(): Promise<readonly EditorDiagnostic[]>;
@@ -1419,6 +1432,29 @@ export function createEditor(container: HTMLElement, options: CreateEditorOption
 
     setTheme(theme: "light" | "dark"): void {
       monaco.editor.setTheme(theme === "dark" ? "chdf-dark" : "chdf-light");
+    },
+
+    setCatalogTypes(dts: string | null): void {
+      const nextDts = dts ?? (EXTRA_LIBS["file:///playground.catalog.d.ts"] ?? "");
+      if (nextDts === currentCatalogDts) return;
+      catalogExtraLib?.dispose();
+      catalogExtraLib = monaco.typescript.typescriptDefaults.addExtraLib(
+        nextDts,
+        "file:///playground.catalog.d.ts",
+      );
+      currentCatalogDts = nextDts;
+      warmEmit();
+    },
+
+    setUploadedTypes(dts: string | null): void {
+      const nextDts = dts ?? "";
+      if (nextDts === currentUploadedDts) return;
+      uploadedExtraLib?.dispose();
+      uploadedExtraLib = nextDts
+        ? monaco.typescript.typescriptDefaults.addExtraLib(nextDts, "file:///uploaded.d.ts")
+        : null;
+      currentUploadedDts = nextDts;
+      warmEmit();
     },
 
     layout(): void {

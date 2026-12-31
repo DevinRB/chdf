@@ -1,10 +1,10 @@
 import { createSealedClient } from "@chdf/chdf/sealed";
-import type { SealManifestInput, SealedClient } from "@chdf/chdf/sealed";
+import type { SealManifestInput } from "@chdf/chdf/sealed";
+import type { SealedQueries } from "./sealed.d.ts";
 
 export interface DailyRevenueRequest {
   readonly manifest: SealManifestInput;
   readonly token: string;
-  readonly tenantId: string;
   readonly fromTs: string;
   readonly toTs: string;
   readonly country?: string;
@@ -13,12 +13,11 @@ export interface DailyRevenueRequest {
 /**
  * Browser / React client calling the sealed Next.js route via `@chdf/chdf/sealed`.
  *
- * Notice the client passes `tenantId` solely so client-side caching isolates tenants;
- * `route.ts` still validates the bearer token and forcibly overwrites `tenant_id`
- * server-side before hitting ClickHouse.
+ * `tenant_id` is declared in `seal({ serverParams: ["tenant_id"] })`, so it is excluded
+ * from `SealedQueries["dailyRevenue"]["params"]` and injected exclusively by `route.ts`.
  */
-export async function fetchDailyRevenue(req: DailyRevenueRequest): ReturnType<SealedClient["run"]> {
-  const client = createSealedClient(req.manifest, {
+export async function fetchDailyRevenue(req: DailyRevenueRequest) {
+  const client = createSealedClient<SealedQueries>(req.manifest, {
     url: "/api/chdf",
     headers: { authorization: `Bearer ${req.token}` },
     cache: { maxEntries: 32, maxBytes: 4 * 1024 * 1024 },
@@ -27,7 +26,6 @@ export async function fetchDailyRevenue(req: DailyRevenueRequest): ReturnType<Se
   });
 
   return client.run("dailyRevenue", {
-    tenant_id: req.tenantId,
     fromTs: req.fromTs,
     toTs: req.toTs,
     country: req.country,

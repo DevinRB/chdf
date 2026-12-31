@@ -58,7 +58,7 @@ export async function queryLocalParquet(parquetPath: string) {
       rows: [...summary.rows()],
       bars5m: [...bars5m.rows()],
       latestBySymbol: [...latestBySymbol.rows()],
-      columnsDiscovered: (snapshot.tables[0]?.columns ?? []).map((c) => `${c.name}: ${c.dtype}`),
+      columnsDiscovered: (snapshot.tables[0]?.columns ?? []).map((c) => `${c.name}: ${c.typeText}`),
     };
   } finally {
     await ch.disconnect();
