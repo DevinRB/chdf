@@ -1282,6 +1282,23 @@ test("L2 [fixture]: (decision 0228, #676) ts-plugin and demo share src/hover-for
     simplifyChdfQuickInfo('(property) price: CoreOps<"row", TFloat, false> & NumericOps<"row", TFloat, false> & SortOps', "price", "")?.display,
     "(property) price: Float64",
   );
+  // Nominal Row*Expr / Agg*Expr sub-interfaces (decision 0236, #713) unwrap to plain ClickHouse types
+  assert.equal(simplifyTypeSignature(cleanTsHoverText('RowStringExpr<String, false>')), "String");
+  assert.equal(simplifyTypeSignature(cleanTsHoverText('RowStringExpr<TStr<string, "">, false>')), "String");
+  assert.equal(simplifyTypeSignature(cleanTsHoverText('RowHintedStringExpr<"BUY" | "SELL", "", true>')), 'Nullable(String ("BUY" | "SELL"))');
+  assert.equal(simplifyTypeSignature(cleanTsHoverText('RowIntExpr<TInt<32, true, number>, false>')), "Int32");
+  assert.equal(simplifyTypeSignature(cleanTsHoverText('RowFloatExpr<true>')), "Nullable(Float64)");
+  assert.equal(simplifyTypeSignature(cleanTsHoverText('AggIntExpr<TInt<64, true, number>, false>')), "Int64");
+  assert.equal(simplifyTypeSignature(cleanTsHoverText('AggBoolExpr<true>')), "Nullable(Bool)");
+  assert.equal(simplifyTypeSignature(cleanTsHoverText('AggTimeExpr<false>')), "DateTime");
+  assert.equal(
+    simplifyChdfQuickInfo('(property) town: RowStringExpr<TStr<string, "">, false>', "town", "")?.display,
+    "(property) town: String",
+  );
+  assert.equal(
+    simplifyChdfQuickInfo('(property) vol: AggFloatExpr<false>', "vol", "")?.display,
+    "(property) vol: Float64",
+  );
   assert.equal(
     pickGuideDoc("executionVsMid", raw, (name) =>
       name === "executionVsMid"

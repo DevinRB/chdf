@@ -364,6 +364,26 @@ export function cleanChdfTypeAtoms(
   return s;
 }
 
+const NOMINAL_EXPR_SCALAR: readonly (readonly [name: string, wrapper: "RowExpr" | "AggExpr", atom: string])[] = [
+  ["RowFloatExpr", "RowExpr", "Float64"],
+  ["RowDecimalExpr", "RowExpr", "Decimal"],
+  ["RowBoolExpr", "RowExpr", "Bool"],
+  ["RowDateExpr", "RowExpr", "Date"],
+  ["RowTimeExpr", "RowExpr", "DateTime"],
+  ["AggFloatExpr", "AggExpr", "Float64"],
+  ["AggDecimalExpr", "AggExpr", "Decimal"],
+  ["AggBoolExpr", "AggExpr", "Bool"],
+  ["AggDateExpr", "AggExpr", "Date"],
+  ["AggTimeExpr", "AggExpr", "DateTime"],
+];
+
+const NOMINAL_EXPR_TYPED: readonly (readonly [name: string, wrapper: "RowExpr" | "AggExpr"])[] = [
+  ["RowIntExpr", "RowExpr"],
+  ["RowStringExpr", "RowExpr"],
+  ["AggIntExpr", "AggExpr"],
+  ["AggStringExpr", "AggExpr"],
+];
+
 /**
  * Clean verbose TypeScript QuickInfo strings into calm, readable ClickHouse / chdf type
  * signatures (`UInt32`, `Nullable(Float64)`, `Enum(...)`, `RowExpr<...>`, `AggExpr<...>`).
@@ -374,6 +394,21 @@ export function cleanTsHoverText(
 ): string {
   if (!raw) return raw;
   let out = collapseCoreOpsIntersections(raw, options);
+
+  for (const [name, wrapper, atom] of NOMINAL_EXPR_SCALAR) {
+    out = replaceGeneric(out, name, ([nArg]) => `${wrapper}<${applyNullable(atom, nArg)}>`);
+  }
+  for (const [name, wrapper] of NOMINAL_EXPR_TYPED) {
+    out = replaceGeneric(out, name, ([tArg, nArg]) => {
+      if (!tArg) return null;
+      return `${wrapper}<${applyNullable(cleanChdfTypeAtoms(tArg, options), nArg)}>`;
+    });
+  }
+  out = replaceGeneric(out, "RowHintedStringExpr", ([hArg, bArg, nArg]) => {
+    if (!hArg) return null;
+    const strAtom = cleanChdfTypeAtoms(`TStr<${hArg}, ${bArg ?? '""'}>`, options);
+    return `RowExpr<${applyNullable(strAtom, nArg)}>`;
+  });
 
   out = replaceGeneric(out, "Val", ([kArg, tArg, nArg]) => {
     if (!kArg || !tArg) return null;
@@ -542,7 +577,7 @@ export function pickGuideDoc<D extends GuideDocCandidate>(
   if (/\b(?:Frame|LocalFrame)</.test(rawDisplay) || /\(method\)\s+(?:Frame|LocalFrame)\b/.test(rawDisplay)) {
     return hits.find((h) => h.category === "verb" || h.category === "terminal") ?? hits[0]!;
   }
-  if (/\b(?:CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|StringKernels|AggOps|TimeAccessors)\b/.test(rawDisplay)) {
+  if (/\b(?:CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|StringKernels|AggOps|TimeAccessors|RowIntExpr|RowFloatExpr|RowDecimalExpr|RowBoolExpr|RowStringExpr|RowHintedStringExpr|RowDateExpr|RowTimeExpr|AggIntExpr|AggFloatExpr|AggDecimalExpr|AggBoolExpr|AggStringExpr|AggDateExpr|AggTimeExpr)\b/.test(rawDisplay)) {
     return hits.find((h) => h.category === "operator") ?? hits[0]!;
   }
   if (/\b(?:StringAccessors|DateAccessors|ArrayAccessors|MapAccessors|BytesAccessors|JsonAccessors|TupleAccessors)\b/.test(rawDisplay) || symbolName.includes(".")) {
