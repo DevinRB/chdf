@@ -74,6 +74,7 @@ import {
   withOptionalRoles,
 } from "./_shared.ts";
 import type {
+  EntityKeysOfFrame,
   FrameLike,
   KeysOf,
   MatchingFrame,
@@ -84,6 +85,7 @@ import type {
   QuantileCols,
   SameFrame,
   SchemaOfFrame,
+  SingleLiteralKey,
 } from "./_types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
@@ -535,21 +537,33 @@ export type EvalSummarySchema<
   ColType<TStr, false>
 >;
 
-type GenAiTraceKey<S extends Schema, TraceId extends string | undefined> =
-  [TraceId] extends [undefined]
+type GenAiTraceKey<
+  S extends Schema,
+  TraceId extends string | undefined,
+  EK extends string = never,
+> = [TraceId] extends [undefined]
+  ? [keyof S & EK] extends [never]
     ? "TraceId" extends keyof S
       ? "TraceId"
       : string
-    : [TraceId] extends [string]
-      ? TraceId
-      : string;
+    : [SingleLiteralKey<keyof S & EK>] extends [never]
+      ? "TraceId" extends keyof S & EK
+        ? "TraceId"
+        : string
+      : "TraceId" extends keyof S
+        ? "TraceId"
+        : string
+  : [TraceId] extends [string]
+    ? TraceId
+    : string;
 
 export type AgentTraceTreeSchema<
   S extends Schema,
   TraceId extends string | undefined = undefined,
+  EK extends string = never,
 > = PackAggSchema<
   S,
-  GenAiTraceKey<S, TraceId>,
+  GenAiTraceKey<S, TraceId, EK>,
   {
     readonly span_count: CountCol;
     readonly llm_calls: CountCol;
@@ -1846,7 +1860,7 @@ export const agentTraceTree: {
   <F extends FrameLike, const TraceId extends string | undefined = undefined>(
     frame: F,
     opts?: AgentTraceTreeOptions<TraceId>,
-  ): SameFrame<F, AgentTraceTreeSchema<SchemaOfFrame<F>, TraceId>>;
+  ): SameFrame<F, AgentTraceTreeSchema<SchemaOfFrame<F>, TraceId, EntityKeysOfFrame<F>>>;
   <S extends Schema = DynamicSchema, const TraceId extends string | undefined = undefined>(
     opts?: AgentTraceTreeOptions<TraceId>,
   ): FrameFn<S, AgentTraceTreeSchema<S, TraceId>>;

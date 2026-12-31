@@ -2228,3 +2228,94 @@ test("§5.6, L1, L10 [fixture]: (#676, decision 0228) macro.convertCurrency supp
 
 
 
+
+test("L12 [fixture]: (Wave E2, #735) macro role-defaulted transforms preserve entityKeys statically when by is omitted and drop them on by: []", () => {
+  db.exec(`DROP TABLE IF EXISTS ${DB}.m735_reg`);
+  db.exec(`DROP TABLE IF EXISTS ${DB}.m735_mw`);
+  db.exec(`CREATE TABLE ${DB}.m735_reg (desk String, book String, regime String, ret Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.m735_reg VALUES
+    ('D1', 'B1', 'Goldilocks', 0.01), ('D1', 'B1', 'Goldilocks', 0.02),
+    ('D2', 'B2', 'Goldilocks', -0.01), ('D2', 'B2', 'Goldilocks', -0.02)`);
+  db.exec(`CREATE TABLE ${DB}.m735_mw (issuer String, desk String, bucket String, principal Float64, coupon Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.m735_mw VALUES
+    ('A', 'D1', '2026', 100, 0.04), ('A', 'D1', '2027', 300, 0.05),
+    ('B', 'D2', '2026', 200, 0.06)`);
+
+  try {
+    // 1. macro.regimeAttribution: omitted by inherits entityKeys; by: [] drops it; explicit by overrides; plain frame stays ungrouped
+    const regPlain = tableRef(DB, "m735_reg", { desk: t.String, book: t.String, regime: t.String, ret: t.Float64 });
+    const regRoled = regPlain.withRoles({ entityKeys: ["desk"] });
+
+    const regRole = regimeAttribution(regRoled, { regime: "regime", returns: "ret" })
+      .select("desk", "regime", "sharpe")
+      .sortBy("desk", "regime");
+    assert.equal(db.run(regRole).length, 2);
+    assert.equal(
+      planHash(regimeAttribution(regRoled, { regime: "regime", returns: "ret" }).toIR()),
+      planHash(regimeAttribution(regRoled, { regime: "regime", returns: "ret", by: "desk" }).toIR()),
+    );
+    const regEmpty = regimeAttribution(regRoled, { regime: "regime", returns: "ret", by: [] });
+    // @ts-expect-error explicit by: [] drops entityKeys column 'desk'
+    assert.throws(() => regEmpty.sortBy("desk"), /E-NAME/);
+    assert.equal(db.run(regEmpty).length, 1);
+    const regBook = regimeAttribution(regRoled, { regime: "regime", returns: "ret", by: "book" }).sortBy("book", "regime");
+    // @ts-expect-error explicit by: 'book' replaces entityKeys column 'desk'
+    assert.throws(() => regBook.sortBy("desk"), /E-NAME/);
+    assert.equal(db.run(regBook).length, 2);
+    const regPlainOut = regimeAttribution(regPlain, { regime: "regime", returns: "ret" });
+    // @ts-expect-error unannotated frame remains ungrouped by desk when by is omitted
+    assert.throws(() => regPlainOut.sortBy("desk"), /E-NAME/);
+    assert.equal(db.run(regPlainOut).length, 1);
+
+    // 2. macro.maturityWall: omitted by inherits entityKeys; by: [] drops it; explicit by overrides; plain frame stays ungrouped
+    const mwPlain = tableRef(DB, "m735_mw", {
+      issuer: t.String,
+      desk: t.String,
+      bucket: t.String,
+      principal: t.Float64,
+      coupon: t.Float64,
+    });
+    const mwRoled = mwPlain.withRoles({ entityKeys: ["issuer"] });
+
+    const mwRole = maturityWall(mwRoled, { bucket: "bucket", principal: "principal", coupon: "coupon" })
+      .select("issuer", "bucket", "maturing_principal")
+      .sortBy("issuer", "bucket");
+    assert.equal(db.run(mwRole).length, 3);
+    assert.equal(
+      planHash(maturityWall(mwRoled, { bucket: "bucket", principal: "principal", coupon: "coupon" }).toIR()),
+      planHash(maturityWall(mwRoled, { bucket: "bucket", principal: "principal", coupon: "coupon", by: "issuer" }).toIR()),
+    );
+    const mwEmpty = maturityWall(mwRoled, { bucket: "bucket", principal: "principal", coupon: "coupon", by: [] });
+    // @ts-expect-error explicit by: [] drops entityKeys column 'issuer'
+    assert.throws(() => mwEmpty.sortBy("issuer"), /E-NAME/);
+    assert.equal(db.run(mwEmpty).length, 2);
+    const mwDesk = maturityWall(mwRoled, { bucket: "bucket", principal: "principal", coupon: "coupon", by: "desk" }).sortBy("desk", "bucket");
+    // @ts-expect-error explicit by: 'desk' replaces entityKeys column 'issuer'
+    assert.throws(() => mwDesk.sortBy("issuer"), /E-NAME/);
+    assert.equal(db.run(mwDesk).length, 3);
+    const mwPlainOut = maturityWall(mwPlain, { bucket: "bucket", principal: "principal", coupon: "coupon" });
+    // @ts-expect-error unannotated frame remains ungrouped by issuer when by is omitted
+    assert.throws(() => mwPlainOut.sortBy("issuer"), /E-NAME/);
+    assert.equal(db.run(mwPlainOut).length, 2);
+
+    // 3. macro.vintageAsOf: shared entityKeys deduplicate join column statically; explicit by: [] keeps _right suffix
+    const baseTbl = tableRef(DB, "m735_base", { country: t.String, dt: t.Date, px: t.Float64 })
+      .withRoles({ entityKeys: ["country"], eventTime: "dt", uniqueOrder: true });
+    const vintTbl = tableRef(DB, "m735_vint", { country: t.String, period_date: t.Date, pub: t.Date, val: t.Float64 })
+      .withRoles({ entityKeys: ["country"], knownAt: { column: "pub" } });
+    const vRole = vintageAsOf(baseTbl, vintTbl).select("country", "dt", "val");
+    // @ts-expect-error inherited join key 'country' is deduplicated, so 'country_right' is not emitted
+    assert.throws(() => vintageAsOf(baseTbl, vintTbl).select("country_right"), /E-NAME/);
+    assert.equal(
+      planHash(vintageAsOf(baseTbl, vintTbl).toIR()),
+      planHash(vintageAsOf(baseTbl, vintTbl, { by: "country" }).toIR()),
+    );
+    const vUngrouped = vintageAsOf(baseTbl, vintTbl, { by: [] }).select("country", "country_right", "val");
+    assert.equal(vRole.checkCausal().ok, true);
+    assert.ok(vRole.sql().sql.includes("AS `country`"));
+    assert.ok(vUngrouped.sql().sql.includes("country_right"));
+  } finally {
+    db.exec(`DROP TABLE IF EXISTS ${DB}.m735_reg`);
+    db.exec(`DROP TABLE IF EXISTS ${DB}.m735_mw`);
+  }
+});

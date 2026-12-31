@@ -1312,3 +1312,39 @@ test("L10, L15 [fixture]: (#717) ops.replicaHealth, ops.diskCacheHealth, and ops
   }
   assert.throws(() => diskCacheHealth(dRef, { minFreeRatio: 2 }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
 });
+
+test("L12 [fixture]: (Wave E2, #735) ops queryLogSummary({ by: 'user' }) resolves single entityKeys statically", () => {
+  const qlBase = tableRef(DB, "ops735_ql", {
+    type: t.String,
+    event_time: t.DateTime("UTC"),
+    normalized_query_hash: t.UInt64,
+    query_duration_ms: t.UInt64,
+    read_rows: t.UInt64,
+    read_bytes: t.UInt64,
+    memory_usage: t.UInt64,
+    actor: t.String,
+    db_user: t.String,
+    user: t.String,
+    log_comment: t.String,
+  });
+  const qlRoled = qlBase.withRoles({ entityKeys: ["actor"], eventTime: "event_time" });
+
+  const qRole = queryLogSummary(qlRoled, { by: "user" }).select("actor", "executions").sortBy("actor");
+  // @ts-expect-error single entityKey 'actor' takes precedence over 'user'
+  assert.throws(() => queryLogSummary(qlRoled, { by: "user" }).sortBy("user"), /E-NAME/);
+  assert.equal(
+    planHash(queryLogSummary(qlRoled, { by: "user" }).toIR()),
+    planHash(queryLogSummary(qlRoled, { by: "user", user: "actor" }).toIR()),
+  );
+  assert.ok(qRole.sql().sql.includes("actor"));
+
+  const qOverride = queryLogSummary(qlRoled, { by: "user", user: "db_user" }).sortBy("db_user");
+  // @ts-expect-error explicit user: 'db_user' replaces entityKeys column 'actor'
+  assert.throws(() => qOverride.sortBy("actor"), /E-NAME/);
+  assert.ok(qOverride.sql().sql.includes("db_user"));
+
+  const qPlain = queryLogSummary(qlBase, { by: "user" }).sortBy("user");
+  // @ts-expect-error unannotated frame defaults to 'user', not 'actor'
+  assert.throws(() => qPlain.sortBy("actor"), /E-NAME/);
+  assert.ok(qPlain.sql().sql.includes("user"));
+});

@@ -70,6 +70,7 @@ import {
   type PackQuantileSpec,
 } from "./_shared.ts";
 import type {
+  EntityKeysOfFrame,
   FrameLike,
   KeysOf,
   MatchingFrame,
@@ -83,6 +84,8 @@ import type {
   QuantilePctName,
   SameFrame,
   SchemaOfFrame,
+  SingleEntityKeyOfFrame,
+  SingleLiteralKey,
 } from "./_types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
@@ -268,15 +271,36 @@ type OtelServiceGroupKeys<
   S extends Schema,
   By extends string | readonly string[] | undefined,
   Service extends string | undefined,
+  SingleEK extends string = never,
 > = [By] extends [undefined]
   ? [Service] extends [undefined]
-    ? "ServiceName" extends keyof S
-      ? "ServiceName"
-      : string
+    ? [keyof S & SingleEK] extends [never]
+      ? "ServiceName" extends keyof S
+        ? "ServiceName"
+        : string
+      : keyof S & SingleEK
     : [Service] extends [string]
       ? Service
       : string
   : KeysOf<By>;
+
+type OtelTraceGroupKey<
+  S extends Schema,
+  TraceId extends string | undefined,
+  EK extends string = never,
+> = [TraceId] extends [undefined]
+  ? [SingleLiteralKey<keyof S & EK>] extends [never]
+    ? [keyof S & EK] extends [never]
+      ? "TraceId" extends keyof S
+        ? "TraceId"
+        : string
+      : "TraceId" extends keyof S & EK
+        ? "TraceId"
+        : string
+    : SingleLiteralKey<keyof S & EK>
+  : [TraceId] extends [string]
+    ? TraceId
+    : string;
 
 type SloQuantiles<
   Quantiles extends readonly number[] | undefined,
@@ -293,11 +317,12 @@ export type RedMetricsSchema<
   BucketAs extends string = "bucket",
   Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
   Service extends string | undefined = undefined,
+  SingleEK extends string = never,
 > = string extends BucketAs
   ? DynamicSchema
   : PackAggSchema<
       S,
-      OtelServiceGroupKeys<S, By, Service>,
+      OtelServiceGroupKeys<S, By, Service, SingleEK>,
       {
         readonly [K in BucketAs]: ColType<TTime, false>;
       } & {
@@ -316,9 +341,10 @@ export type SloSummarySchema<
   Quantiles extends readonly number[] | undefined = undefined,
   Service extends string | undefined = undefined,
   Approx extends boolean | undefined = undefined,
+  SingleEK extends string = never,
 > = PackAggSchema<
   S,
-  OtelServiceGroupKeys<S, By, Service>,
+  OtelServiceGroupKeys<S, By, Service, SingleEK>,
   {
     readonly total: CountCol;
     readonly good: CountCol;
@@ -337,9 +363,10 @@ export type TraceSummarySchema<
   S extends Schema,
   TraceId extends string | undefined = undefined,
   SpanName extends string | undefined = undefined,
+  EK extends string = never,
 > = PackAggSchema<
   S,
-  [TraceId] extends [undefined] ? ("TraceId" extends keyof S ? "TraceId" : string) : [TraceId] extends [string] ? TraceId : string,
+  OtelTraceGroupKey<S, TraceId, EK>,
   {
     readonly span_count: CountCol;
     readonly error_spans: CountCol;
@@ -376,11 +403,12 @@ export type LogSummarySchema<
   By extends string | readonly string[] | undefined = undefined,
   BucketAs extends string = "bucket",
   Service extends string | undefined = undefined,
+  SingleEK extends string = never,
 > = string extends BucketAs
   ? DynamicSchema
   : PackAggSchema<
       S,
-      OtelServiceGroupKeys<S, By, Service>,
+      OtelServiceGroupKeys<S, By, Service, SingleEK>,
       {
         readonly [K in BucketAs]: ColType<TTime, false>;
       } & {
@@ -784,7 +812,7 @@ export const redMetrics: {
   >(
     frame: F,
     opts?: RedMetricsOptions<By, BucketAs, Quantiles, Service>,
-  ): SameFrame<F, RedMetricsSchema<SchemaOfFrame<F>, By, BucketAs, Quantiles, Service>>;
+  ): SameFrame<F, RedMetricsSchema<SchemaOfFrame<F>, By, BucketAs, Quantiles, Service, SingleEntityKeyOfFrame<F>>>;
   <
     S extends Schema = DynamicSchema,
     const By extends string | readonly string[] | undefined = undefined,
@@ -940,7 +968,7 @@ export const sloSummary: {
   >(
     frame: F,
     opts?: SloSummaryOptions<By, Quantiles, Service, Approx>,
-  ): SameFrame<F, SloSummarySchema<SchemaOfFrame<F>, By, Quantiles, Service, Approx>>;
+  ): SameFrame<F, SloSummarySchema<SchemaOfFrame<F>, By, Quantiles, Service, Approx, SingleEntityKeyOfFrame<F>>>;
   <
     S extends Schema = DynamicSchema,
     const By extends string | readonly string[] | undefined = undefined,
@@ -1063,7 +1091,7 @@ export const traceSummary: {
   >(
     frame: F,
     opts?: TraceSummaryOptions<TraceId, SpanName>,
-  ): SameFrame<F, TraceSummarySchema<SchemaOfFrame<F>, TraceId, SpanName>>;
+  ): SameFrame<F, TraceSummarySchema<SchemaOfFrame<F>, TraceId, SpanName, EntityKeysOfFrame<F>>>;
   <
     S extends Schema = DynamicSchema,
     const TraceId extends string | undefined = undefined,
@@ -1301,7 +1329,7 @@ export const logSummary: {
   >(
     frame: F,
     opts?: LogSummaryOptions<By, BucketAs, Service>,
-  ): SameFrame<F, LogSummarySchema<SchemaOfFrame<F>, By, BucketAs, Service>>;
+  ): SameFrame<F, LogSummarySchema<SchemaOfFrame<F>, By, BucketAs, Service, SingleEntityKeyOfFrame<F>>>;
   <
     S extends Schema = DynamicSchema,
     const By extends string | readonly string[] | undefined = undefined,

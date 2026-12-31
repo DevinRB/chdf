@@ -1966,3 +1966,48 @@ test("§5.6, L1, L10 [fixture]: dual-mode futures transforms match pipe SQL, pre
 
 
 
+
+test("L12 [fixture]: (Wave E2, #735) futures row-preserving transforms retain declared entityKeys statically and at runtime", () => {
+  const barTbl = tableRef(DB, "f735_bars", {
+    root: t.String,
+    dt: t.Date,
+    contract: t.String,
+    close: t.Float64,
+    prev_close: t.Nullable(t.Float64),
+  }).withRoles({ entityKeys: ["root"], eventTime: "dt", uniqueOrder: true });
+
+  const crRole = continuousReturns(barTbl, { close: "close", contract: "contract" }).select("root", "dt", "return").sortBy("root", "dt");
+  const crUngrouped = continuousReturns(barTbl, { close: "close", contract: "contract", by: [] }).select("root", "dt", "return").sortBy("root", "dt");
+  const panRole = panamaAdjust(barTbl, { close: "close", contract: "contract", prevContractClose: "prev_close" }).select("root", "dt", "panama_close").sortBy("root", "dt");
+  assert.equal(
+    planHash(continuousReturns(barTbl, { close: "close", contract: "contract" }).toIR()),
+    planHash(continuousReturns(barTbl, { close: "close", contract: "contract", by: "root", on: "dt" }).toIR()),
+  );
+  assert.notEqual(planHash(crRole.toIR()), planHash(crUngrouped.toIR()));
+  assert.ok(panRole.sql().sql.includes("panama_close"));
+
+  const seasTbl = tableRef(DB, "f735_seas", {
+    root: t.String,
+    dt: t.Date,
+    week: t.UInt8,
+    val: t.Float64,
+  }).withRoles({ entityKeys: ["root"], eventTime: "dt", uniqueOrder: true });
+  const seasRole = seasonalZScore(seasTbl, { value: "val", seasonKey: "week" }).select("root", "dt", "seasonal_z").sortBy("root", "dt");
+  assert.equal(
+    planHash(seasonalZScore(seasTbl, { value: "val", seasonKey: "week" }).toIR()),
+    planHash(seasonalZScore(seasTbl, { value: "val", seasonKey: "week", by: "root" }).toIR()),
+  );
+  assert.ok(seasRole.sql().sql.includes("seasonal_z"));
+
+  const cotTbl = tableRef(DB, "f735_cot", {
+    market: t.String,
+    dt: t.Date,
+    long_pos: t.Float64,
+    short_pos: t.Float64,
+    oi: t.Float64,
+  }).withRoles({ entityKeys: ["market"], eventTime: "dt", uniqueOrder: true });
+  const cotRole = cotIndex(cotTbl, { long: "long_pos", short: "short_pos", openInterest: "oi" })
+    .select("market", "dt", "cot_index")
+    .sortBy("market", "dt");
+  assert.ok(cotRole.sql().sql.includes("cot_index"));
+});

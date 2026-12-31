@@ -436,14 +436,48 @@ export const portfolioReturns: {
     const W extends NumericKey<SchemaOfFrame<F>> = NumericKey<SchemaOfFrame<F>>,
     const On extends TemporalKey<SchemaOfFrame<F>> | undefined = undefined,
     const Order extends OrderSpec | undefined = undefined,
+    const Prefix extends string = "",
+    const VolRows extends number | undefined = undefined,
+    const Asset extends keyof SchemaOfFrame<F> & string = keyof SchemaOfFrame<F> & string,
+  >(
+    frame: F,
+    opts: PortfolioReturnsOptions<SchemaOfFrame<F>, Ret, W, On, Order, never, Prefix, VolRows, Asset> & {
+      readonly by: readonly [];
+    },
+  ): SameFrame<
+    F,
+    PortfolioReturnsSchema<
+      SchemaOfFrame<F>,
+      PortfolioReturnsTimeCol<SchemaOfFrame<F>, On, Order>,
+      never,
+      Prefix,
+      [VolRows] extends [number] ? true : false
+    >
+  >;
+  <
+    F extends FrameLike,
+    const Ret extends NumericKey<SchemaOfFrame<F>> = NumericKey<SchemaOfFrame<F>>,
+    const W extends NumericKey<SchemaOfFrame<F>> = NumericKey<SchemaOfFrame<F>>,
+    const On extends TemporalKey<SchemaOfFrame<F>> | undefined = undefined,
+    const Order extends OrderSpec | undefined = undefined,
     const By extends keyof SchemaOfFrame<F> & string = never,
     const Prefix extends string = "",
     const VolRows extends number | undefined = undefined,
+    const Asset extends keyof SchemaOfFrame<F> & string = keyof SchemaOfFrame<F> & string,
   >(
     frame: F,
-    opts: PortfolioReturnsOptions<SchemaOfFrame<F>, Ret, W, On, Order, By, Prefix, VolRows>,
-  ): SameFrame<F, 
-    PortfolioReturnsSchema<SchemaOfFrame<F>, PortfolioReturnsTimeCol<SchemaOfFrame<F>, On, Order>, By, Prefix, [VolRows] extends [number] ? true : false>
+    opts: PortfolioReturnsOptions<SchemaOfFrame<F>, Ret, W, On, Order, By, Prefix, VolRows, Asset>,
+  ): SameFrame<
+    F,
+    PortfolioReturnsSchema<
+      SchemaOfFrame<F>,
+      PortfolioReturnsTimeCol<SchemaOfFrame<F>, On, Order>,
+      [By] extends [never]
+        ? Exclude<keyof SchemaOfFrame<F> & EntityKeysOfFrame<F>, Asset>
+        : Exclude<By, Asset>,
+      Prefix,
+      [VolRows] extends [number] ? true : false
+    >
   >;
   <
     S extends Schema = DynamicSchema,

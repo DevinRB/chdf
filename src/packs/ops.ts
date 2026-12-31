@@ -72,6 +72,7 @@ import type {
   QuantileCols,
   SameFrame,
   SchemaOfFrame,
+  SingleEntityKeyOfFrame,
 } from "./_types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
@@ -423,6 +424,7 @@ export type QueryLogSummarySchema<
   Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
   Hash extends string = "normalized_query_hash",
   User extends string | undefined = undefined,
+  SingleEK extends string = never,
 > = [By] extends ["chdf"]
   ? PackAggSchema<
       S,
@@ -434,7 +436,11 @@ export type QueryLogSummarySchema<
     : [By] extends ["user"]
       ? PackAggSchema<
           S,
-          OpsOptionalDefaultKey<S, User, "user">,
+          [User] extends [undefined]
+            ? [keyof S & SingleEK] extends [never]
+              ? OpsOptionalDefaultKey<S, User, "user">
+              : keyof S & SingleEK
+            : OpsOptionalDefaultKey<S, User, "user">,
           QueryLogMetrics<Quantiles>,
           ColType<TStr, false>
         >
@@ -805,7 +811,7 @@ export const queryLogSummary: {
   >(
     frame: F,
     opts?: QueryLogSummaryOptions<By, Quantiles, Hash, User>,
-  ): SameFrame<F, QueryLogSummarySchema<SchemaOfFrame<F>, By, Quantiles, Hash, User>>;
+  ): SameFrame<F, QueryLogSummarySchema<SchemaOfFrame<F>, By, Quantiles, Hash, User, SingleEntityKeyOfFrame<F>>>;
   <
     S extends Schema = DynamicSchema,
     const By extends "hash" | "chdf" | "user" | string | readonly string[] = "hash",

@@ -23,7 +23,6 @@
 import type * as C from "../../spec/contracts.ts";
 import type {
   AnyFrame,
-  AsSchema,
   ColType,
   CountCol,
   DynamicSchema,
@@ -37,7 +36,6 @@ import type {
   OrderSpec,
   Schema,
   ScopedRoles,
-  Simplify,
   SumCol,
   TDate,
   TFloat,
@@ -74,6 +72,7 @@ import {
   withOptionalRoles,
 } from "./_shared.ts";
 import type {
+  EntityKeysOfFrame,
   FrameLike,
   MatchingFrame,
   PackAsofSchema,
@@ -125,19 +124,28 @@ export type RegimeAttributionSchema<
       ? DynamicSchema
       : string extends Prefix
         ? DynamicSchema
-        : AsSchema<
-            Simplify<
-              Pick<S, Regime | By> & {
-                readonly [K in
-                  | `${Prefix}obs`
-                  | `${Prefix}hit_rate`
-                  | `${Prefix}ann_return`
-                  | `${Prefix}cagr`
-                  | `${Prefix}ann_vol`
-                  | `${Prefix}sharpe`]: K extends `${Prefix}obs` ? CountCol : ColType<TFloat, true>;
-              }
-            >
-          >;
+        : {
+            readonly [K in
+              | Regime
+              | By
+              | `${Prefix}obs`
+              | `${Prefix}hit_rate`
+              | `${Prefix}ann_return`
+              | `${Prefix}cagr`
+              | `${Prefix}ann_vol`
+              | `${Prefix}sharpe`]: K extends `${Prefix}obs`
+              ? CountCol
+              : K extends
+                    | `${Prefix}hit_rate`
+                    | `${Prefix}ann_return`
+                    | `${Prefix}cagr`
+                    | `${Prefix}ann_vol`
+                    | `${Prefix}sharpe`
+                ? ColType<TFloat, true>
+                : K extends keyof S
+                  ? S[K]
+                  : never;
+          };
 
 export type MaturityWallSchema<
   S extends Schema,
@@ -151,15 +159,25 @@ export type MaturityWallSchema<
     ? DynamicSchema
     : string extends By
       ? DynamicSchema
-      : AsSchema<
-          Simplify<
-            Pick<S, By | Bucket> & {
-              readonly maturing_principal: SumCol<S, P>;
-              readonly share_of_total: ColType<TFloat, true>;
-              readonly weighted_avg_coupon: ColType<TFloat, true>;
-            } & ([RefiRate] extends [undefined] ? {} : { readonly rate_reset_shock: ColType<TFloat, true> })
-          >
-        >;
+      : {
+          readonly [K in
+            | By
+            | Bucket
+            | "maturing_principal"
+            | "share_of_total"
+            | "weighted_avg_coupon"
+            | ([RefiRate] extends [undefined] ? never : "rate_reset_shock")]: K extends "maturing_principal"
+            ? SumCol<S, P>
+            : K extends (
+                  | "share_of_total"
+                  | "weighted_avg_coupon"
+                  | ([RefiRate] extends [undefined] ? never : "rate_reset_shock")
+                )
+              ? ColType<TFloat, true>
+              : K extends keyof S
+                ? S[K]
+                : never;
+        };
 
 export type ConvertCurrencyOutCol<
   Val extends string,
@@ -985,7 +1003,32 @@ function buildVintageAsOf<
   return joined.typed<VintageAsOfSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, By, How, RS>>();
 }
 
+type VintageAsOfDefaultBy<L, R> =
+  [EntityKeysOfFrame<L>] extends [never]
+    ? [EntityKeysOfFrame<R>] extends [never]
+      ? never
+      : EntityKeysOfFrame<R> extends keyof SchemaOfFrame<L>
+        ? EntityKeysOfFrame<R>
+        : never
+    : EntityKeysOfFrame<L> extends keyof SchemaOfFrame<R>
+      ? EntityKeysOfFrame<L>
+      : [EntityKeysOfFrame<R>] extends [never]
+        ? never
+        : EntityKeysOfFrame<R> extends keyof SchemaOfFrame<L>
+          ? EntityKeysOfFrame<R>
+          : never;
+
 export interface VintageAsOfFn {
+  <
+    L extends FrameLike,
+    R extends MatchingFrame<L>,
+    const How extends "left" | "inner" = "left",
+    const RS extends string = "_right",
+  >(
+    base: L,
+    macroSeries: R,
+    opts: VintageAsOfOptions<never, How, RS> & { readonly by: readonly [] },
+  ): SameFrame<L, VintageAsOfSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, never, How, RS>>;
   <
     L extends FrameLike,
     R extends MatchingFrame<L>,
@@ -996,7 +1039,16 @@ export interface VintageAsOfFn {
     base: L,
     macroSeries: R,
     opts?: VintageAsOfOptions<By, How, RS>,
-  ): SameFrame<L, VintageAsOfSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, By, How, RS>>;
+  ): SameFrame<
+    L,
+    VintageAsOfSchema<
+      SchemaOfFrame<L>,
+      SchemaOfFrame<R>,
+      [By] extends [never] ? VintageAsOfDefaultBy<L, R> : By,
+      How,
+      RS
+    >
+  >;
   <
     R extends FrameLike,
     const By extends string = never,
@@ -1452,12 +1504,28 @@ export const regimeAttribution: {
   <
     F extends FrameLike,
     const Regime extends keyof SchemaOfFrame<F> & string = keyof SchemaOfFrame<F> & string,
+    const Prefix extends string = "",
+  >(
+    frame: F,
+    opts: RegimeAttributionOptions<SchemaOfFrame<F>, Regime, never, Prefix> & { readonly by: readonly [] },
+  ): SameFrame<F, RegimeAttributionSchema<SchemaOfFrame<F>, Regime, never, Prefix>>;
+  <
+    F extends FrameLike,
+    const Regime extends keyof SchemaOfFrame<F> & string = keyof SchemaOfFrame<F> & string,
     const By extends keyof SchemaOfFrame<F> & string = never,
     const Prefix extends string = "",
   >(
     frame: F,
     opts: RegimeAttributionOptions<SchemaOfFrame<F>, Regime, By, Prefix>,
-  ): SameFrame<F, RegimeAttributionSchema<SchemaOfFrame<F>, Regime, By, Prefix>>;
+  ): SameFrame<
+    F,
+    RegimeAttributionSchema<
+      SchemaOfFrame<F>,
+      Regime,
+      [By] extends [never] ? Exclude<keyof SchemaOfFrame<F> & EntityKeysOfFrame<F>, Regime> : By,
+      Prefix
+    >
+  >;
   <
     S extends Schema = DynamicSchema,
     const Regime extends keyof S & string = keyof S & string,
@@ -1704,12 +1772,30 @@ export const maturityWall: {
     F extends FrameLike,
     const Bucket extends keyof SchemaOfFrame<F> & string = keyof SchemaOfFrame<F> & string,
     const P extends NumericKey<SchemaOfFrame<F>> = NumericKey<SchemaOfFrame<F>>,
+    const RefiRate extends number | (keyof SchemaOfFrame<F> & string) | undefined = undefined,
+  >(
+    frame: F,
+    opts: MaturityWallOptions<SchemaOfFrame<F>, Bucket, P, never, RefiRate> & { readonly by: readonly [] },
+  ): SameFrame<F, MaturityWallSchema<SchemaOfFrame<F>, Bucket, P, never, RefiRate>>;
+  <
+    F extends FrameLike,
+    const Bucket extends keyof SchemaOfFrame<F> & string = keyof SchemaOfFrame<F> & string,
+    const P extends NumericKey<SchemaOfFrame<F>> = NumericKey<SchemaOfFrame<F>>,
     const By extends keyof SchemaOfFrame<F> & string = never,
     const RefiRate extends number | (keyof SchemaOfFrame<F> & string) | undefined = undefined,
   >(
     frame: F,
     opts: MaturityWallOptions<SchemaOfFrame<F>, Bucket, P, By, RefiRate>,
-  ): SameFrame<F, MaturityWallSchema<SchemaOfFrame<F>, Bucket, P, By, RefiRate>>;
+  ): SameFrame<
+    F,
+    MaturityWallSchema<
+      SchemaOfFrame<F>,
+      Bucket,
+      P,
+      [By] extends [never] ? Exclude<keyof SchemaOfFrame<F> & EntityKeysOfFrame<F>, Bucket> : By,
+      RefiRate
+    >
+  >;
   <
     S extends Schema = DynamicSchema,
     const Bucket extends keyof S & string = keyof S & string,

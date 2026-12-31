@@ -1518,3 +1518,47 @@ test("L10, L15 [fixture]: (#717) genai.retrievalMetrics and genai.conversationSu
   assert.throws(() => retrievalMetrics(ragRef, { bogus: 1 } as never), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
   assert.throws(() => conversationSummary(convRef, { bogus: 1 } as never), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
 });
+
+test("L12 [fixture]: (Wave E2, #735) genai agentTraceTree handles entityKeys safely and preserves TraceId on single/unannotated frames", () => {
+  const baseCols = {
+    Timestamp: t.DateTime64(3, "UTC"),
+    TraceId: t.String,
+    SpanId: t.String,
+    ParentSpanId: t.String,
+    tid: t.String,
+    sid: t.String,
+    model: t.String,
+    Duration: t.Int64,
+    operation: t.String,
+  };
+  const plain = tableRef(DB, "g735_spans", baseCols);
+
+  // 1. Standard (TraceId, SpanId) entityKeys preserves TraceId statically
+  const stdRoled = plain.withRoles({ entityKeys: ["TraceId", "SpanId"], eventTime: "Timestamp" });
+  const stdTree = agentTraceTree(stdRoled).select("TraceId", "span_count").sortBy("TraceId");
+  // @ts-expect-error SpanId is aggregated away, not in trace tree output
+  assert.throws(() => agentTraceTree(stdRoled).sortBy("SpanId"), /E-NAME/);
+  assert.ok(stdTree.sql().sql.includes("GROUP BY"));
+
+  // 2. Single-column entityKeys falls back to TraceId at runtime and statically
+  const singleRoled = plain.withRoles({ entityKeys: ["model"], eventTime: "Timestamp" });
+  const singleTree = agentTraceTree(singleRoled).select("TraceId", "span_count").sortBy("TraceId");
+  // @ts-expect-error single entityKey 'model' is ignored by agentTraceTree (requires 2+ keys)
+  assert.throws(() => singleTree.sortBy("model"), /E-NAME/);
+  assert.ok(singleTree.sql().sql.includes("TraceId"));
+
+  // 3. Explicit traceId overrides statically
+  const explicitTree = agentTraceTree(stdRoled, { traceId: "tid", spanId: "sid" }).select("tid", "span_count").sortBy("tid");
+  // @ts-expect-error explicit traceId: 'tid' replaces TraceId
+  assert.throws(() => explicitTree.sortBy("TraceId"), /E-NAME/);
+  assert.ok(explicitTree.sql().sql.includes("tid"));
+
+  // 4. Multi-column custom entityKeys without TraceId degrades safely (does not falsely pin TraceId)
+  const customPair = plain.withRoles({ entityKeys: ["tid", "sid"], eventTime: "Timestamp" });
+  const customTree = agentTraceTree(customPair).sortBy("tid");
+  assert.equal(
+    planHash(agentTraceTree(customPair).toIR()),
+    planHash(agentTraceTree(customPair, { traceId: "tid", spanId: "sid" }).toIR()),
+  );
+  assert.ok(customTree.sql().sql.includes("tid"));
+});

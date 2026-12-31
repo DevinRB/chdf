@@ -1228,3 +1228,112 @@ test("L10, L15 [fixture]: (#717) otel.counterRate and otel.histogramQuantiles wo
   assert.throws(() => histogramQuantiles(histRef, { bounds: [50, 10] }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
   assert.throws(() => histogramQuantiles(histRef, { mode: "cubic" as never }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
 });
+
+test("L12 [fixture]: (Wave E2, #735) otel role-defaulted transforms preserve single entityKeys statically and drop them on by: []", () => {
+  db.exec(`DROP TABLE IF EXISTS ${DB}.o735_spans`);
+  db.exec(`DROP TABLE IF EXISTS ${DB}.o735_logs`);
+  db.exec(`CREATE TABLE ${DB}.o735_spans (Timestamp DateTime64(3, 'UTC'), svc String, env String, tid String, Duration Int64, StatusCode String) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.o735_spans VALUES
+    ('2026-10-05 14:30:05.000', 'api', 'prod', 't1', 50000000, 'STATUS_CODE_OK'),
+    ('2026-10-05 14:30:10.000', 'api', 'prod', 't1', 150000000, 'STATUS_CODE_ERROR'),
+    ('2026-10-05 14:30:12.000', 'worker', 'staging', 't2', 20000000, 'STATUS_CODE_OK')`);
+  db.exec(`CREATE TABLE ${DB}.o735_logs (Timestamp DateTime64(3, 'UTC'), svc String, env String, SeverityNumber Int32) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.o735_logs VALUES
+    ('2026-10-05 14:30:05.000', 'api', 'prod', 17),
+    ('2026-10-05 14:30:12.000', 'worker', 'staging', 9)`);
+
+  try {
+    const spansCustom = tableRef(DB, "o735_spans", {
+      Timestamp: t.DateTime64(3, "UTC"),
+      svc: t.String,
+      env: t.String,
+      tid: t.String,
+      Duration: t.Int64,
+      StatusCode: t.String,
+    }).withRoles({ entityKeys: ["svc"], eventTime: "Timestamp" });
+
+    // 1. otel.redMetrics: single entityKeys resolves svc statically; by: [] drops it; explicit by / service overrides
+    const redRole = redMetrics(spansCustom, { every: "1m" }).select("bucket", "svc", "requests").sortBy("svc");
+    assert.equal(db.run(redRole).length, 2);
+    assert.equal(
+      planHash(redMetrics(spansCustom, { every: "1m" }).toIR()),
+      planHash(redMetrics(spansCustom, { every: "1m", service: "svc" }).toIR()),
+    );
+    const redEmpty = redMetrics(spansCustom, { every: "1m", by: [] });
+    // @ts-expect-error explicit by: [] drops entityKeys column 'svc'
+    assert.throws(() => redEmpty.sortBy("svc"), /E-NAME/);
+    assert.equal(db.run(redEmpty).length, 1);
+    const redEnv = redMetrics(spansCustom, { every: "1m", by: "env" }).sortBy("env");
+    // @ts-expect-error explicit by: 'env' replaces entityKeys column 'svc'
+    assert.throws(() => redEnv.sortBy("svc"), /E-NAME/);
+    assert.equal(db.run(redEnv).length, 2);
+
+    // 2. otel.sloSummary: single entityKeys resolves svc statically; by: [] drops it; explicit by overrides
+    const sloRole = sloSummary(spansCustom).select("svc", "sli", "total").sortBy("svc");
+    assert.equal(db.run(sloRole).length, 2);
+    const sloEmpty = sloSummary(spansCustom, { by: [] });
+    // @ts-expect-error explicit by: [] drops entityKeys column 'svc'
+    assert.throws(() => sloEmpty.sortBy("svc"), /E-NAME/);
+    assert.equal(db.run(sloEmpty).length, 1);
+    const sloEnv = sloSummary(spansCustom, { by: "env" }).sortBy("env");
+    // @ts-expect-error explicit by: 'env' replaces entityKeys column 'svc'
+    assert.throws(() => sloEnv.sortBy("svc"), /E-NAME/);
+    assert.equal(db.run(sloEnv).length, 2);
+
+    // 3. Single entityKeys beats ServiceName when both exist; multi-column entityKeys falls back to ServiceName
+    const spansBoth = tableRef(DB, "o735_both", {
+      Timestamp: t.DateTime64(3, "UTC"),
+      svc: t.String,
+      ServiceName: t.String,
+      TraceId: t.String,
+      SpanId: t.String,
+      Duration: t.Int64,
+      StatusCode: t.String,
+    });
+    const redSingleOverride = redMetrics(spansBoth.withRoles({ entityKeys: ["svc"] })).sortBy("svc");
+    // @ts-expect-error single entityKey 'svc' takes precedence over 'ServiceName'
+    assert.throws(() => redSingleOverride.sortBy("ServiceName"), /E-NAME/);
+    const redMultiFallback = redMetrics(spansBoth.withRoles({ entityKeys: ["TraceId", "SpanId"] })).sortBy("ServiceName");
+    // @ts-expect-error multi-column entityKeys falls back to 'ServiceName', not 'TraceId'
+    assert.throws(() => redMultiFallback.sortBy("TraceId"), /E-NAME/);
+    const redPlain = redMetrics(spansBoth).sortBy("ServiceName");
+    // @ts-expect-error unannotated frame defaults to 'ServiceName', not 'svc'
+    assert.throws(() => redPlain.sortBy("svc"), /E-NAME/);
+
+    // 4. otel.logSummary: single entityKeys resolves svc statically; by: [] drops it; explicit by overrides
+    const logsCustom = tableRef(DB, "o735_logs", {
+      Timestamp: t.DateTime64(3, "UTC"),
+      svc: t.String,
+      env: t.String,
+      SeverityNumber: t.Int32,
+    }).withRoles({ entityKeys: ["svc"], eventTime: "Timestamp" });
+    const logRole = logSummary(logsCustom, { every: "1m" }).select("bucket", "svc", "total_logs").sortBy("svc");
+    assert.equal(db.run(logRole).length, 2);
+    const logEmpty = logSummary(logsCustom, { every: "1m", by: [] });
+    // @ts-expect-error explicit by: [] drops entityKeys column 'svc'
+    assert.throws(() => logEmpty.sortBy("svc"), /E-NAME/);
+    assert.equal(db.run(logEmpty).length, 1);
+    const logEnv = logSummary(logsCustom, { every: "1m", by: "env" }).sortBy("env");
+    // @ts-expect-error explicit by: 'env' replaces entityKeys column 'svc'
+    assert.throws(() => logEnv.sortBy("svc"), /E-NAME/);
+    assert.equal(db.run(logEnv).length, 2);
+
+    // 5. otel.traceSummary: single entityKeys resolves traceIdCol statically; explicit traceId overrides
+    const spansTid = tableRef(DB, "o735_spans", {
+      Timestamp: t.DateTime64(3, "UTC"),
+      svc: t.String,
+      env: t.String,
+      tid: t.String,
+      Duration: t.Int64,
+      StatusCode: t.String,
+    }).withRoles({ entityKeys: ["tid"], eventTime: "Timestamp" });
+    const tsRole = traceSummary(spansTid, { service: "svc" }).select("tid", "span_count").sortBy("tid");
+    assert.equal(db.run(tsRole).length, 2);
+    const tsOverride = traceSummary(spansTid, { traceId: "env", service: "svc" }).sortBy("env");
+    // @ts-expect-error explicit traceId: 'env' replaces entityKeys column 'tid'
+    assert.throws(() => tsOverride.sortBy("tid"), /E-NAME/);
+  } finally {
+    db.exec(`DROP TABLE IF EXISTS ${DB}.o735_spans`);
+    db.exec(`DROP TABLE IF EXISTS ${DB}.o735_logs`);
+  }
+});

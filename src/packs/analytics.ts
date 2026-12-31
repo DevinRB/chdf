@@ -67,6 +67,7 @@ import {
   withOptionalRoles,
 } from "./_shared.ts";
 import type {
+  EntityKeysOfFrame,
   FrameLike,
   KeysOf,
   MatchingFrame,
@@ -195,39 +196,80 @@ export interface RetentionOptions<
   readonly by?: By;
 }
 
+type SessionizeEntityKeys<
+  S extends Schema,
+  Entity extends string | undefined,
+  EK extends string,
+> = [Entity] extends [string]
+  ? Entity
+  : [Entity] extends [undefined]
+    ? [keyof S & EK] extends [never]
+      ? "user_id" extends keyof S
+        ? "user_id"
+        : string
+      : keyof S & EK
+    : string;
+
 export type SessionizeSchema<
   S extends Schema,
   SessionNumCol extends string = "session_num",
   SessionIdCol extends string = "session_id",
   Summarize extends boolean = false,
-> = Summarize extends true
-  ? DynamicSchema
-  : string extends SessionNumCol
+  Entity extends string | undefined = undefined,
+  By extends string | readonly string[] | undefined = undefined,
+  Time extends string | undefined = undefined,
+  EK extends string = never,
+> = [Summarize] extends [true]
+  ? string extends SessionNumCol
     ? DynamicSchema
     : string extends SessionIdCol
       ? DynamicSchema
-      : PackAssign<
+      : PackAggSchema<
           S,
+          SessionizeEntityKeys<S, Entity, EK> | KeysOf<By>,
           {
             readonly [K in SessionNumCol | SessionIdCol]: K extends SessionNumCol
               ? ColType<TInt<64, false>, false>
               : ColType<TStr, false>;
-          }
-        >;
+          } & {
+            readonly session_start: RetentionCohortCol<S, Time>;
+            readonly session_end: RetentionCohortCol<S, Time>;
+            readonly event_count: CountCol;
+            readonly duration_s: ColType<TFloat, true>;
+          },
+          ColType<TStr, false>
+        >
+  : [Summarize] extends [false]
+    ? string extends SessionNumCol
+      ? DynamicSchema
+      : string extends SessionIdCol
+        ? DynamicSchema
+        : PackAssign<
+            S,
+            {
+              readonly [K in SessionNumCol | SessionIdCol]: K extends SessionNumCol
+                ? ColType<TInt<64, false>, false>
+                : ColType<TStr, false>;
+            }
+          >
+    : DynamicSchema;
 
 export interface SessionizeOptions<
   SessionNumCol extends string = "session_num",
   SessionIdCol extends string = "session_id",
   Summarize extends boolean = false,
+  Entity extends string | undefined = string | undefined,
+  By extends string | readonly string[] | undefined = string | readonly string[] | undefined,
+  Time extends string | undefined = string | undefined,
 > {
   /** Inactivity gap threshold starting a new session when `(ts - prev_ts) > gap` (default `"30m"`). */
   readonly gap?: FixedDurationInput;
   /** Entity / user key column name (default `"user_id"`). */
-  readonly entity?: string;
+  readonly entity?: Entity;
   /** Event timestamp column name (alias `on`; default annotated `eventTime` or `"timestamp"`). */
-  readonly time?: string;
+  readonly time?: Time;
   /** Alias for `time`: event timestamp column name (default annotated `eventTime` or `"timestamp"`). */
-  readonly on?: string;
+  readonly on?: Time;
   /** Output deterministic session identifier column name (default `"session_id"`). */
   readonly sessionIdCol?: SessionIdCol;
   /** Output causal 1-based per-entity session number column name (default `"session_num"`). */
@@ -235,7 +277,7 @@ export interface SessionizeOptions<
   /** When `true`, aggregates rows into per-session `session_start`, `session_end`, `duration_s`, and `event_count` (default `false`). */
   readonly summarize?: Summarize;
   /** Optional additional partition key(s) alongside `entity` (e.g. `"tenant_id"`). */
-  readonly by?: string | readonly string[];
+  readonly by?: By;
   /** Optional tie-break column(s) ordering same-timestamp events within each partition. */
   readonly tieBreak?: string | readonly string[];
 }
@@ -1216,18 +1258,27 @@ export const sessionize: {
     const SessionNumCol extends string = "session_num",
     const SessionIdCol extends string = "session_id",
     const Summarize extends boolean = false,
+    const Entity extends string | undefined = undefined,
+    const By extends string | readonly string[] | undefined = undefined,
+    const Time extends string | undefined = undefined,
   >(
     frame: F,
-    opts?: SessionizeOptions<SessionNumCol, SessionIdCol, Summarize>,
-  ): SameFrame<F, SessionizeSchema<SchemaOfFrame<F>, SessionNumCol, SessionIdCol, Summarize>>;
+    opts?: SessionizeOptions<SessionNumCol, SessionIdCol, Summarize, Entity, By, Time>,
+  ): SameFrame<
+    F,
+    SessionizeSchema<SchemaOfFrame<F>, SessionNumCol, SessionIdCol, Summarize, Entity, By, Time, EntityKeysOfFrame<F>>
+  >;
   <
     S extends Schema = DynamicSchema,
     const SessionNumCol extends string = "session_num",
     const SessionIdCol extends string = "session_id",
     const Summarize extends boolean = false,
+    const Entity extends string | undefined = undefined,
+    const By extends string | readonly string[] | undefined = undefined,
+    const Time extends string | undefined = undefined,
   >(
-    opts?: SessionizeOptions<SessionNumCol, SessionIdCol, Summarize>,
-  ): FrameFn<S, SessionizeSchema<S, SessionNumCol, SessionIdCol, Summarize>>;
+    opts?: SessionizeOptions<SessionNumCol, SessionIdCol, Summarize, Entity, By, Time>,
+  ): FrameFn<S, SessionizeSchema<S, SessionNumCol, SessionIdCol, Summarize, Entity, By, Time>>;
 } = /* @__PURE__ */ dualFrame(
   "analytics.sessionize",
   "gap entity time on sessionIdCol sessionNumCol summarize by tieBreak",
@@ -1236,9 +1287,12 @@ export const sessionize: {
     const SessionNumCol extends string = "session_num",
     const SessionIdCol extends string = "session_id",
     const Summarize extends boolean = false,
+    const Entity extends string | undefined = undefined,
+    const By extends string | readonly string[] | undefined = undefined,
+    const Time extends string | undefined = undefined,
   >(
-    opts: SessionizeOptions<SessionNumCol, SessionIdCol, Summarize> = {},
-  ): FrameFn<S, SessionizeSchema<S, SessionNumCol, SessionIdCol, Summarize>> => {
+    opts: SessionizeOptions<SessionNumCol, SessionIdCol, Summarize, Entity, By, Time> = {},
+  ): FrameFn<S, SessionizeSchema<S, SessionNumCol, SessionIdCol, Summarize, Entity, By, Time>> => {
     const gap = opts.gap ?? "30m";
     const dur = fixedDuration(gap);
     const gapNs = BigInt(dur.ns);
@@ -1363,7 +1417,7 @@ export const sessionize: {
       }
 
       if (!summarize) {
-        return tagged.typed<SessionizeSchema<S, SessionNumCol, SessionIdCol, Summarize>>();
+        return tagged.typed<SessionizeSchema<S, SessionNumCol, SessionIdCol, Summarize, Entity, By, Time>>();
       }
 
       const summaryKeys = [...partKeys, sessionNumCol, sessionIdCol];
@@ -1393,9 +1447,9 @@ export const sessionize: {
         },
       );
       return sortByAsc(summarized, [...partKeys, sessionNumCol]).typed<
-        SessionizeSchema<S, SessionNumCol, SessionIdCol, Summarize>
+        SessionizeSchema<S, SessionNumCol, SessionIdCol, Summarize, Entity, By, Time>
       >();
-    }) as FrameFn<S, SessionizeSchema<S, SessionNumCol, SessionIdCol, Summarize>>;
+    }) as FrameFn<S, SessionizeSchema<S, SessionNumCol, SessionIdCol, Summarize, Entity, By, Time>>;
   },
 );
 
