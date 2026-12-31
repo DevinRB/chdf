@@ -1646,7 +1646,7 @@ test("§4.5, §13 [fixture]: (decision 0225, #673) internal discovery bound-limi
   assert.equal(codesOf(userThenBounded).includes("A-NONUNIQUE-ORDER"), true);
 });
 
-test("L12, §8.1 [fixture]: (decision 0230, #704) withTotals() suppresses spurious A-SCHEME-MISMATCH and synthetic inputs paths, and qf.realizedVol aggregates with max()", async () => {
+test("L12 [fixture]: (§8.1, decision 0230, #704) withTotals() suppresses spurious A-SCHEME-MISMATCH and synthetic inputs paths, and qf.realizedVol aggregates with max()", async () => {
   const qf = await import("../src/packs/qf.ts");
 
   // 1. Branded identifier group key: withTotals() emits zero bogus A-SCHEME-MISMATCH on Frame and LocalFrame.

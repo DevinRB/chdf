@@ -3498,7 +3498,7 @@ test("L12 [fixture]: (decision 0198, #599) rollup() emits A-ROLLUP-DROPPED for o
     assert.doesNotMatch(dropped[0]!.message, /"day"/);
     assert.doesNotMatch(dropped[0]!.message, /"units"/);
     assert.ok(dropped[0]!.suggestion && dropped[0]!.suggestion.length > 0);
-    assert.deepEqual(rolled.cols.map((c) => c.name), ["region", "orders", "units", "revenue"]);
+    assert.deepEqual(rolled.info().fields.map((c) => c.name), ["region", "orders", "units", "revenue"]);
 
     // Chained verbs preserve the advisory (emitted once).
     const chainedAdv = rolled.sortBy("region").advise().filter((a) => a.code === "A-ROLLUP-DROPPED");
@@ -5571,7 +5571,7 @@ test("L12 [fixture]: (decision 0230, #704) createModel() unannotated sum()/count
               orders: () => count(),
               revenue: (r) => r.revenue.sum(),
               margin: (r) => r.margin.sum(),
-              suppressed_sum: { expr: (r) => r.revenue.sum(), role: { kind: "none" } },
+              suppressed_sum: { expr: salesTbl.c.revenue.sum(), role: { kind: "none" } },
               margin_pct: { kind: "derived", expr: (m) => m.margin.div(m.revenue).mul(100) },
             },
           },
@@ -5590,7 +5590,7 @@ test("L12 [fixture]: (decision 0230, #704) createModel() unannotated sum()/count
     assert.deepEqual(s1Roles.get("margin_pct"), { kind: "ratio", numerator: "margin", denominator: "revenue", scale: 100 });
 
     const r1 = rollup(s1, { by: "region", orderBy: "region" });
-    assert.deepEqual(r1.cols.map((c) => c.name), ["region", "orders", "revenue", "margin", "margin_pct"]);
+    assert.deepEqual(r1.info().fields.map((c) => c.name), ["region", "orders", "revenue", "margin", "margin_pct"]);
     assert.deepEqual(r1.advise().filter((a) => a.code === "A-ROLLUP-DROPPED"), []);
     const rows1 = eng.run(r1);
     assert.equal(rows1.length, 2);
@@ -5628,7 +5628,7 @@ test("L12 [fixture]: (decision 0230, #704) createModel() unannotated sum()/count
       dropped: [],
     });
     const plainRoll = plainAgg.pipe(rollup({ by: ["type"], orderBy: "type" }));
-    assert.deepEqual(plainRoll.cols.map((c) => c.name), ["type", "sales", "total"]);
+    assert.deepEqual(plainRoll.info().fields.map((c) => c.name), ["type", "sales", "total"]);
     assert.deepEqual(plainRoll.advise().filter((a) => a.code === "A-ROLLUP-DROPPED"), []);
     const rows2 = eng.run(plainRoll);
     assert.deepEqual(
