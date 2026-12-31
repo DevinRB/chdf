@@ -56,7 +56,7 @@ const NOT_BUILT: Readonly<Record<string, () => unknown>> = {};
 test("L12, L12/time [property]: generated role propagations match spec/data/verbs.json and report every dropped role once at the dropping verb", () => {
   const rows = [...verbs.verbs.map((row) => row.name), ...verbs.propagation.map((row) => row.name)];
   // The oracle was written against these words. When a cell of the table changes, update test/roles.ts first, then re-pin this hash.
-  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "3279bc6c38891b621c7ecc04d38b5a28", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
+  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "4d99a44d4b6941b23c938d6b8144878d", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
 
   const reached: Record<string, number> = {};
   // What the cases held. Each is a way a rule can show, and a generator that stops reaching one fails below.
@@ -2402,3 +2402,29 @@ test("L12 [fixture]: (decision 0230, #704) non-distinct count() and plain numeri
   ]);
   assert.deepEqual(rolesOf(read(bytes(agg)), snap), agg.roles());
 });
+
+test("L11, L12 [fixture]: (decision 0241, #734) Frame.after() works after join(), aligns builder verb indices with reloaded IR, and tracks descending knownAt bounds", () => {
+  const { trades: left, quotes } = tablesOf({
+    trades: { inferred: {}, annotated: DECLARED },
+    quotes: { inferred: {}, annotated: { eventTime: "ts" } },
+  });
+  // Previously crashed inside #make(sortNode.source) when sortNode.source was a join node.
+  const joinedAfter = (left as any)
+    .join(quotes, { on: "sym", expect: "m:1", suffix: "_q" })
+    .sortBy("ts")
+    .after({ ts: "2026-01-01T00:00:00Z" })
+    .drop("ts");
+  const snap = snapshot({ inferred: {}, annotated: DECLARED }, { inferred: {}, annotated: { eventTime: "ts" } });
+  const reloaded = (catalog(snap) as unknown as { frame(plan: unknown): { roles(): FrameRoles } }).frame(read(bytes(joinedAfter))).roles();
+  assert.deepEqual(reloaded, joinedAfter.roles());
+  assert.ok(joinedAfter.roles().dropped.some((d: { role: string; verb: number }) => d.role === "eventTime" && d.verb === 4));
+
+  // Ascending after() does not upper-bound knownAt (latestBy folds); descending single-key after() does upper-bound non-nullable knownAt.
+  const ascPick = (left as any).sortBy("t2").after({ t2: "2026-01-01T00:00:00Z" }).latestBy({ key: "sym", orderBy: "seq" });
+  const descPick = (left as any).sortBy(desc("t2")).after({ t2: "2026-01-01T00:00:00Z" }).latestBy({ key: "sym", orderBy: "seq" });
+  assert.deepEqual(ascPick.roles().roles.knownAt, { column: "t2", collapsed: true });
+  assert.deepEqual(descPick.roles().roles.knownAt, { column: "t2" });
+  assert.deepEqual(rolesOf(read(bytes(ascPick)), snap), ascPick.roles());
+  assert.deepEqual(rolesOf(read(bytes(descPick)), snap), descPick.roles());
+});
+

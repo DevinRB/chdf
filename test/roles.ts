@@ -10,7 +10,7 @@
 
 import type { CatalogSnapshot, Dimension, Duration, FixedDuration, FrameRoles, Measure, RoleDrop, Roles, TableRoles } from "../spec/contracts.ts";
 import { ChdfError } from "../src/errors.ts";
-import { count, fn, lit, param, sql, t } from "../src/index.ts";
+import { count, desc, fn, lit, param, sql, t } from "../src/index.ts";
 import { catalog } from "../src/catalog.ts";
 import type { Fr } from "../src/frame.ts";
 import { snapshotOf, table, type Columns } from "./snapshots.ts";
@@ -81,7 +81,8 @@ export type Step =
   | { readonly verb: "unpivot"; readonly columns: readonly string[]; readonly nameAs: string; readonly valueAs: string }
   | { readonly verb: "drop" | "dropMatching"; readonly names: readonly string[] }
   | { readonly verb: "rename" | "renameWith"; readonly pairs: readonly (readonly [string, string])[] }
-  | { readonly verb: "sortBy"; readonly by: string }
+  | { readonly verb: "sortBy"; readonly by: string; readonly desc?: boolean }
+  | { readonly verb: "after"; readonly by: string; readonly desc?: boolean }
   | { readonly verb: "final" | "sample" | "limit" | "distinct" | "nanToNull" | "tap" | "untyped" | "typed" | "cached" | "bind" }
   | { readonly verb: "limitBy" | "dedup"; readonly by: readonly string[] }
   | { readonly verb: "topN"; readonly orderBy: string; readonly by?: readonly string[]; readonly ties: boolean }
@@ -175,7 +176,11 @@ export function apply(frame: Fr, step: Step, quotes: Fr, base: Fr): Fr {
     case "dropMatching": return f.dropMatching((col: string) => step.names.includes(col));
     case "rename": return f.rename(Object.fromEntries(step.pairs));
     case "renameWith": return f.renameWith((col: string) => step.pairs.find(([from]) => from === col)?.[1] ?? col);
-    case "sortBy": return f.sortBy(step.by);
+    case "sortBy": return f.sortBy(step.desc ? desc(step.by) : step.by);
+    case "after": {
+      const [bound] = BOUND[f.c[step.by].rt.kind as string] ?? [5];
+      return f.after({ [step.by]: bound });
+    }
     case "final": return f.final();
     case "sample": return f.sample(0.5);
     case "limit": return f.limit(3);
@@ -773,6 +778,21 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
     }
     case "sortBy":
       return same(m);
+    case "after": {
+      const upper = Boolean(step.desc) && !nullableCols.has(step.by);
+      const nextBounded = new Set(m.boundedCols);
+      if (upper) nextBounded.add(step.by);
+      return next(
+        m,
+        m.claims,
+        [],
+        m.bounded || (known === step.by && upper),
+        m.folded,
+        m.boundedRecorded || (rec === step.by && upper),
+        m.foldedRecorded,
+        nextBounded,
+      );
+    }
     // `final` modifies the scan node in place (verb 0): drops appendOnly/lateness and marks knownAt/recordedAt collapsed.
     case "final": {
       const kept = m.claims.filter((claim) => !ARRIVING.includes(claim.role));
@@ -1050,7 +1070,7 @@ export function drawRoles(next: () => number, columns: Columns, plenty = 1): Tab
 
 /** The rows of spec/data/verbs.json a step of this file exercises, by the verb a step is. */
 export const ROW_OF: Readonly<Record<Step["verb"], string>> = {
-  filter: "filter", qualify: "qualify", select: "select", selectAs: "select", selectMatching: "selectMatching", assign: "assign", assignEach: "assignEach", fillNull: "fillNull", dropNull: "dropNull", cast: "cast", explode: "explode", unpivot: "unpivot", drop: "drop", dropMatching: "dropMatching", rename: "rename", renameWith: "renameWith", sortBy: "sortBy", final: "final", sample: "sample", limit: "limit", limitBy: "limitBy", dedup: "dedup", topN: "topN", distinct: "distinct",
+  filter: "filter", qualify: "qualify", select: "select", selectAs: "select", selectMatching: "selectMatching", assign: "assign", assignEach: "assignEach", fillNull: "fillNull", dropNull: "dropNull", cast: "cast", explode: "explode", unpivot: "unpivot", drop: "drop", dropMatching: "dropMatching", rename: "rename", renameWith: "renameWith", sortBy: "sortBy", after: "after", final: "final", sample: "sample", limit: "limit", limitBy: "limitBy", dedup: "dedup", topN: "topN", distinct: "distinct",
   nanToNull: "nanToNull", tap: "tap", untyped: "untyped", typed: "typed", cached: "cached", bind: "bind", last: "last", distinctValues: "distinctValues", valueCounts: "valueCounts", countBy: "countBy",
   groupBy: "groupBy().agg()", agg: "agg", withTotals: "withTotals", withRollup: "withRollup", withCube: "withCube", pivot: "pivot", resample: "resample().agg()", join: "join", asofJoin: "asofJoin", union: "union", unionByName: "unionByName", latestBy: "latestBy", pipe: "pipe(fn)", withRoles: "withRoles", expect: "expect",
 };
@@ -1154,7 +1174,7 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
   if (!inner) verbs.push("pipe");
   // A join needs its keys on both sides, and names of the result that do not collide.
   if (["sym", "ts"].every((name) => kinds.has(name)) && !names.some((name) => /_q$|^(bid|size|src)$/.test(name))) {
-    verbs.push("join", "join", ...(!plain && model.claims.some((claim) => claim.role === "knownAt") ? (["join"] as const) : []), "asofJoin");
+    verbs.push("join", "join", ...(!plain && model.claims.some((claim) => claim.role === "knownAt") ? (["join", "join"] as const) : []), "asofJoin");
   }
   const verb = prefer && verbs.includes(prefer) ? prefer : pick(verbs);
   const known = model.claims.find((claim) => claim.role === "knownAt")?.names[0];
@@ -1222,7 +1242,7 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       const from = some(names, 2).map((name) => (next() < 0.7 ? column() : name)).filter((name, i, all) => all.indexOf(name) === i);
       return { verb, pairs: from.map((name) => [name, fresh()] as const) };
     }
-    case "sortBy": return { verb, by: column() };
+    case "sortBy": return { verb, by: column(), ...(next() < 0.4 ? { desc: true as const } : {}) };
     case "topN": return { verb, orderBy: column(scalars), ...(next() < 0.5 ? { by: some(names, 2) } : {}), ties: next() < 0.5 };
     // With no column given it takes the event time, and now and then it is asked that of a frame with none.
     case "last": return next() < (model.claims.some((claim) => claim.role === "eventTime") ? 0.6 : plain ? 0.08 : 0.2) ? { verb } : { verb, on: column(times) };
@@ -1414,6 +1434,18 @@ function scripted(next: () => number, trades: TableRoles, quotes: TableRoles): P
       steps: [{ verb: "asofJoin", how: pick(["left", "inner"] as const), on: ["sym"], suffix: "_q", time: [known, rKnown], direction: "backward", recordedAt: [lRec, rRec] }],
     };
   }
+  if (roll < 0.225) {
+    const col = known !== undefined && next() < 0.5 ? known : pick(["ts", "seq", "qty", "sym", "note"] as const);
+    const isDesc = next() < 0.5;
+    const tail: Step = next() < 0.5 ? latest : { verb: "drop", names: [col] };
+    return {
+      steps: [
+        { verb: "sortBy", by: col, ...(isDesc ? { desc: true as const } : {}) },
+        { verb: "after", by: col, ...(isDesc ? { desc: true as const } : {}) },
+        tail,
+      ],
+    };
+  }
   return undefined;
 }
 
@@ -1440,12 +1472,21 @@ export function drawCase(next: () => number, plain = false): Case {
   for (let wanted = 1 + Math.floor(next() * 4), tries = 0; steps.length < wanted && tries < 50; tries++) {
     const kinds = new Map(frame.cols.map((col) => [col.name, col.rt.kind]));
     const hint = next();
+    const singleSortCol =
+      frame.node.kind === "sort" &&
+      frame.node.keys.length === 1 &&
+      frame.node.keys[0]!.expr.kind === "col" &&
+      kinds.get(frame.node.keys[0]!.expr.name) !== "array"
+        ? { by: frame.node.keys[0]!.expr.name, desc: frame.node.keys[0]!.dir === "desc" }
+        : undefined;
     const step: Step =
       steps.length === 0 && frame.node.kind === "scan" && !frame.node.final && hint < 0.04
         ? { verb: "final" }
         : steps.length === 0 && frame.node.kind === "scan" && !frame.node.sample && hint >= 0.04 && hint < 0.08
           ? { verb: "sample" }
-          : drawStep(next, kinds, model, fresh, false, pending > 0 && !plain ? (hint < 0.5 ? "latestBy" : hint < 0.75 ? "filter" : undefined) : undefined, plain);
+          : singleSortCol && hint < 0.65
+            ? { verb: "after", by: singleSortCol.by, ...(singleSortCol.desc ? { desc: true as const } : {}) }
+            : drawStep(next, kinds, model, fresh, false, pending > 0 && !plain ? (hint < 0.5 ? "latestBy" : hint < 0.75 ? "filter" : undefined) : undefined, plain);
     const want = expected(model, step, kinds, right, scanned(trades), new Set(frame.cols.filter((col) => col.rt.nullable).map((col) => col.name)));
     let after: Fr;
     try {
