@@ -1,0 +1,15 @@
+{
+  "name": "chdf-example-ddl-and-writes",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node index.ts"
+  },
+  "dependencies": {
+    "@chdf/chdf": "^0.4.0-beta.1"
+  },
+  "optionalDependencies": {
+    "chdb": "^3.6.0"
+  }
+}

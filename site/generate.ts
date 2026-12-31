@@ -124,25 +124,25 @@ const PACK_META: Readonly<
     title: "OpenTelemetry Traces & Logs (otel)",
     subtitle: "@chdf/chdf/packs/otel",
     intro:
-      "RED metrics, latency quantiles, slow/error span queries, SLO error budgets & Apdex, trace summaries, service dependency call graphs, and trace-correlated log diagnostics over ClickHouse OpenTelemetry schemas.",
+      "RED metrics, latency quantiles, slow/error span queries, SLO error budgets & Apdex, trace summaries, service dependency call graphs, trace-correlated logs, cumulative `counterRate`, and `histogramQuantiles` over ClickHouse OpenTelemetry schemas.",
   },
   analytics: {
     title: "Product & Event Analytics (analytics)",
     subtitle: "@chdf/chdf/packs/analytics",
     intro:
-      "Multi-step windowFunnel conversion funnels, N-period cohort retention matrices, causal inactivity-gap sessionization, DAU/WAU/MAU stickiness ratios, marketing attribution, and two-sample proportion / Welch t-test A/B analysis.",
+      "Multi-step windowFunnel conversion funnels, N-period cohort retention matrices, causal inactivity-gap sessionization, DAU/WAU/MAU stickiness ratios, marketing attribution, two-sample proportion / Welch t-test A/B analysis, `userPaths`, and `cohortLtv`.",
   },
   genai: {
     title: "GenAI & LLM Telemetry (genai)",
     subtitle: "@chdf/chdf/packs/genai",
     intro:
-      "OTel GenAI SpanAttributes extraction, token usage & cache-hit ratios, causal backward-asofJoin pricing/cost attribution, TTFT/TPS latency metrics, evaluation score summaries, and agent trace tree rollups.",
+      "OTel GenAI SpanAttributes extraction, token usage & cache-hit ratios, causal backward-asofJoin pricing/cost attribution, TTFT/TPS latency metrics, evaluation score summaries, agent trace tree rollups, `retrievalMetrics`, and `conversationSummary`.",
   },
   ops: {
     title: "ClickHouse Operational Diagnostics (ops)",
     subtitle: "@chdf/chdf/packs/ops",
     intro:
-      "Operational health and query diagnostics over system.query_log, system.parts, system.columns, system.mutations, and system.merges — also powering `chdf top` and `chdf audit`.",
+      "Operational health and query diagnostics over system.query_log, system.parts, system.columns, system.mutations, system.merges, system.replicas (`replicaHealth`), disk caches (`diskCacheHealth`), and dictionaries (`dictionaryHealth`) — also powering `chdf top` and `chdf audit`.",
   },
 };
 
@@ -165,15 +165,15 @@ const SUBPATH_META: Readonly<
     role: "Core DSL, SQL compiler, Arrow/LZ4, Semantic Layer v2, toLocal",
     budgetKey: "core.typical.gzip",
     summary:
-      "Core typed query DSL (`Frame`, `Expr`, `Agg`), SQL compiler, `connect()`, `ArrowStream` + LZ4/Zstd codec, Semantic Layer v2 (`createModel`, `summarize`, `rollup`, `fromRequest`), `toLocal`, `toSource`/`parseSource`, `ts`, `exact`, and causal/role verification.",
+      "Core typed query DSL (`Frame`, `Expr`, `Agg`, `.after(cursor)`, `encodeCursor`/`decodeCursor`), SQL compiler (`compiled.format()`), `connect()` (with `.insert()` & `.exec()`), `ArrowStream` + LZ4/Zstd codec, Semantic Layer v2 (`createModel`, `summarize`, `rollup`, `fromRequest`), `toLocal`, `toSource`/`parseSource`, `ts`, `exact`, and causal/role verification.",
   },
   "./sealed": {
     stability: "Stable",
     runtime: "Browsers, Edge, Node 22.18+",
-    role: "Compiler-free sealed client & Web-Fetch gateway",
+    role: "Compiler-free sealed client, cursors & JSON/NDJSON Web-Fetch gateway",
     budgetKey: "sealed.gzip",
     summary:
-      "Compiler-free, Arrow-free, Node-free runtime for verified `1.0` / `1.1` (and migrated `0.5`) manifests, HMAC-SHA256 / Ed25519 signature checks (`verifyKey` / `publicKey`), parameter binding, sealed client (`assumeThrowOverflow`), and zero-dependency Web-Fetch server gateway (`createSealedHandler` with `cors`, `cacheableGet`, `maxResponseBytes`).",
+      "Compiler-free, Arrow-free, Node-free runtime for verified `1.0` / `1.1` (and migrated `0.5`) manifests, HMAC-SHA256 / Ed25519 signature checks (`verifyKey` / `publicKey`), lossless `encodeCursor`/`decodeCursor`, incremental `RowBinary` `SealedClient.stream()`, and zero-dependency Web-Fetch server gateway (`createSealedHandler` with JSON/NDJSON REST negotiation, `cors`, `cacheableGet`, `maxResponseBytes`).",
   },
   "./arrow": {
     stability: "Stable",
@@ -186,10 +186,10 @@ const SUBPATH_META: Readonly<
   "./seal": {
     stability: "Stable",
     runtime: "Node 22.18+, Edge, Browsers",
-    role: "Build-time sealing & AggregatingMergeTree MV synthesis",
+    role: "Build-time sealing, Incremental/Refreshable MVs & Backfills",
     defaultSize: "build-time",
     summary:
-      "Build-time sealing (`seal`, `pruneHashes`, `sealedTypesOf`) emitting `1.0` / `1.1` manifests, single or multi-target (`targets`) artifacts (`handlers`, `endpoints`, `views`, `direct`, `mv`), and detached `signature` / `endpointsSignature`, plus offline `AggregatingMergeTree` + `MATERIALIZED VIEW` synthesis (`synthesizeMv`).",
+      "Build-time sealing (`seal`, `pruneHashes`, `sealedTypesOf`) emitting `1.0` / `1.1` manifests, single or multi-target (`targets`) artifacts (`handlers`, `endpoints`, `views`, `direct`, `mv`), and detached `signature` / `endpointsSignature`, plus offline incremental `AggregatingMergeTree` & Refreshable `MergeTree` MV synthesis (`synthesizeMv`) and partition-chunked backfill plans (`synthesizeBackfill`).",
   },
   "./guide": {
     stability: "Stable",
@@ -229,28 +229,28 @@ const SUBPATH_META: Readonly<
   "./packs/otel": {
     stability: "Experimental",
     runtime: "Node 22.18+, Browsers, Edge",
-    role: "RED metrics, latency quantiles, SLO budgets, dependency maps",
+    role: "RED metrics, latency quantiles, SLO budgets, counterRate & histograms",
     budgetKey: "packs.otel.gzip",
     summary: PACK_META.otel!.intro,
   },
   "./packs/analytics": {
     stability: "Experimental",
     runtime: "Node 22.18+, Browsers, Edge",
-    role: "windowFunnel, cohort retention, sessionize, DAU/MAU, A/B tests",
+    role: "windowFunnel, cohort retention, sessionize, DAU/MAU, userPaths & cohortLtv",
     budgetKey: "packs.analytics.gzip",
     summary: PACK_META.analytics!.intro,
   },
   "./packs/genai": {
     stability: "Experimental",
     runtime: "Node 22.18+, Browsers, Edge",
-    role: "GenAI span attrs, token usage, asofJoin cost, TTFT/TPS, traces",
+    role: "GenAI span attrs, token usage, cost, TTFT/TPS, retrieval & conversations",
     budgetKey: "packs.genai.gzip",
     summary: PACK_META.genai!.intro,
   },
   "./packs/ops": {
     stability: "Experimental",
     runtime: "Node 22.18+, Browsers, Edge",
-    role: "Diagnostics over system.query_log, parts, mutations & merges",
+    role: "Diagnostics over query_log, parts, mutations, replicas, caches & dicts",
     budgetKey: "packs.ops.gzip",
     summary: PACK_META.ops!.intro,
   },
@@ -267,21 +267,21 @@ const SUBPATH_META: Readonly<
     runtime: "Node 22.18+ (optional peer `chdb`)",
     role: "Embedded in-process ClickHouse transport via optional peer chdb",
     defaultSize: "optional peer",
-    summary: "Embedded in-process ClickHouse transport (`createChdbTransport`, `connectLocal` with `.loadTable()`, `.file()`, `.s3()`, `.sqlite()`, `.exec()`, `.refresh()`) via optional peer dependency `chdb` for zero-server local analytics.",
+    summary: "Embedded in-process ClickHouse transport (`createChdbTransport`, `connectLocal` with `.loadTable()`, `.seedCatalog()`, `.file()`, `.s3()`, `.sqlite()`, `.insert()`, `.exec()`, `.refresh()`) via optional peer dependency `chdb` for zero-server local analytics.",
   },
   "./sources": {
     stability: "Experimental",
     runtime: "Node 22.18+, Browsers, Edge",
-    role: "L8-safe file, url, s3, sqlite, postgres, iceberg & delta builders",
+    role: "L8-safe file, url, s3, sqlite, iceberg, fromDdl & fromStandardSchema",
     defaultSize: "optional subpath",
-    summary: "L8-safe, schema-discovering external file, object-storage, and federated database builders (`file`, `url`, `s3`, `r2`, `s3Tables`, `catalogTable`, `icebergS3`, `sqlite`, `postgres`, `mysql`, `iceberg`, `deltaLake`, `*Expr`, `openSource`, `describeSource`, `snapshotFromSource`).",
+    summary: "L8-safe, schema-discovering external file, object-storage, and federated database builders (`file`, `url`, `s3`, `r2`, `s3Tables`, `catalogTable`, `icebergS3`, `sqlite`, `postgres`, `mysql`, `iceberg`, `deltaLake`, `*Expr`, `openSource`, `describeSource`, `snapshotFromSource`), plus offline schema hydration (`fromDdl`, `fromStandardSchema`, `moduleOf`, `typesOf`, `typesDirOf`).",
   },
   "./io": {
     stability: "Experimental",
     runtime: "Browsers, Edge, Node 22.18+",
     role: "Pure synchronous CSV, TSV, JSON, NDJSON, Arrow & JSON Schema I/O",
     defaultSize: "optional subpath",
-    summary: "Pure synchronous (`L10`) client-side Table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`, `toMarkdown`, `toSerializableRows`, `toJsonSchema`) for `toLocal()`, lossless export, and JSON Schema emission.",
+    summary: "Pure synchronous (`L10`) client-side Table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`, `toMarkdown`, `toSerializableRows`, `toJsonSchema`) with static type inference for `toLocal()`, lossless export, and JSON Schema emission.",
   },
   "./mcp": {
     stability: "Experimental",
@@ -593,6 +593,12 @@ const SITE_DOC_ROUTE: Readonly<Record<string, string>> = {
   "examples/arrow-python": "/examples/arrow-python",
   "examples/grafana-and-dbt": "/examples/grafana-and-dbt",
   "examples/grafana-and-dbt/README.md": "/examples/grafana-and-dbt",
+  "examples/mcp-analytics-agent": "/examples/mcp-analytics-agent",
+  "examples/mcp-analytics-agent/README.md": "/examples/mcp-analytics-agent",
+  "examples/ddl-and-writes": "/examples/ddl-and-writes",
+  "examples/ddl-and-writes/README.md": "/examples/ddl-and-writes",
+  "examples/react-sealed-cursors": "/examples/react-sealed-cursors",
+  "examples/react-sealed-cursors/README.md": "/examples/react-sealed-cursors",
 };
 
 function mapRepoTarget(rawTarget: string, repoSourceFile: string): string {
@@ -1132,7 +1138,8 @@ npx @chdf/chdf init --url https://play.clickhouse.com --user play --pull
 ${readmeQuickstart}
 
 - Browse all [${subpaths.length} subpath API references](/api/) generated from \`dist/*.d.ts\`
-- Explore runnable [Examples & Integration Guides](/examples/) (Node.js, Next.js, Cloudflare Workers, \`chdb\`, Arrow + Python, Grafana, \`dbt\`)
+- Read the [Narrative Guides](/guide/concepts) covering [Auto-Hydration](/guide/auto-hydration), [Guardrailed AI & MCP](/guide/mcp-and-ai), [Writes & Refreshable MVs](/guide/writes-and-materialized-views), [Schema-as-Code DDL](/guide/ddl-and-migrations), and [Sealed REST, Streaming & React](/guide/sealed-rest-streaming-react)
+- Explore runnable [Examples & Integration Guides](/examples/) (Node.js, MCP Agents, DDL & Writes, React Sealed Cursors, Next.js, Cloudflare Workers, \`chdb\`, Arrow + Python, Grafana, \`dbt\`)
 - Explore all [${Object.keys(errorsFile.codes).length} error & advisory codes](/errors/) with stable per-code URLs
 - Launch the [Interactive Playground](/chdf/play/){target=_self} directly in your browser (zero install)
 `,
@@ -1143,7 +1150,7 @@ ${readmeQuickstart}
     "guide/quickstart.md",
     `# 5-Minute Quickstart
 
-Go from zero to typed ClickHouse query results against the public [ClickHouse Playground](https://play.clickhouse.com) or embedded [chDB](/api/chdb).
+Go from zero to typed ClickHouse query results against the public [ClickHouse Playground](https://play.clickhouse.com), embedded [chDB](/api/chdb), or pure in-memory arrays and CSV files.
 
 ## 1. Install \`@chdf/chdf\`
 
@@ -1155,7 +1162,7 @@ npm install @chdf/chdf
 
 ## 2. Scaffold or Pull Your Catalog
 
-Use \`chdf init\` to scaffold \`catalog.ts\`, \`chdf.example.ts\`, and \`tsconfig.json\` (when absent; pass \`--pull\` to pull live, or run \`chdf pull --module catalog.ts\` directly):
+Use \`npx @chdf/chdf init\` to scaffold \`catalog.ts\`, \`chdf.example.ts\`, and \`tsconfig.json\` (when absent; pass \`--pull\` to pull live, or run \`npx @chdf/chdf pull --module catalog.ts\` directly):
 
 \`\`\`bash
 npx @chdf/chdf init
@@ -1173,26 +1180,44 @@ Run directly with Node 22.18+:
 node query.ts
 \`\`\`
 
-## 4. Try Local Embedded Analytics (Zero Server)
+## 4. Try Local Embedded Analytics & Zero-Schema Hydration
 
-Install the optional \`chdb\` peer dependency to run ClickHouse queries in-process over local Parquet, CSV, JSON, Arrow, or SQLite files:
+Slice plain arrays or CSV/JSON strings in memory with zero server, or install the optional \`chdb\` peer dependency to auto-DESCRIBE local Parquet, CSV, JSON, Arrow, or SQLite files in-process:
 
 \`\`\`bash
 npm install chdb
 \`\`\`
 
 \`\`\`ts
+import { count, desc } from "@chdf/chdf";
 import { connectLocal } from "@chdf/chdf/chdb";
-import { file } from "@chdf/chdf/sources";
+import { fromRows } from "@chdf/chdf/io";
 
 const ch = await connectLocal();
 try {
-  const trades = await file(ch, "./trades.parquet");
-  const summary = await trades.groupBy("symbol").agg((r) => ({ n: r.symbol.count() })).collect();
-  console.table([...summary.rows()]);
+  // Auto-DESCRIBE a local Parquet file with zero manual schema:
+  const trades = await ch.file("./trades.parquet");
+  const query = trades
+    .groupBy("symbol")
+    .agg((r) => ({ trades: count(), volume: r.qty!.sum() }))
+    .sortBy(desc("volume"));
+
+  console.log(query.sql().format());
+  (await query.collect()).show();
+
+  // Or hydrate inline JS rows directly into an in-memory chdb table:
+  const sample = await ch.loadTable("sample", fromRows([{ symbol: "SPY", price: 580.25 }]));
+  (await sample.collect()).show();
 } finally {
   await ch.disconnect();
 }
+\`\`\`
+
+You can also evaluate one-liners or open an interactive session directly from your terminal:
+
+\`\`\`bash
+npx @chdf/chdf query --file trades.csv "df.filter(r => r.price.gt(10)).limit(10)"
+npx @chdf/chdf repl --local
 \`\`\`
 
 ## CommonJS & ESM
@@ -1204,12 +1229,17 @@ All \`@chdf/chdf\` subpath entry points are shipped as pure ESM modules with zer
 
 ## Next Steps
 
+- Prototype without boilerplate in [Zero-Schema Auto-Hydration & Local Prototyping](/guide/auto-hydration)
+- Expose your catalog safely to LLMs in [Guardrailed AI & MCP Analytics](/guide/mcp-and-ai)
+- Ingest rows, synthesize Refreshable MVs, and plan backfills in [Typed Writes, Refreshable MVs & Backfills](/guide/writes-and-materialized-views)
+- Manage tables as code in [Schema-as-Code DDL, Migrations & Seeding](/guide/ddl-and-migrations)
+- Ship JSON/NDJSON REST APIs, cursors, streaming, and React apps in [Sealed JSON/NDJSON REST, Streaming, Cursors & React](/guide/sealed-rest-streaming-react)
 - Query [S3, Cloudflare R2, Amazon S3 Tables, and Apache Iceberg](/guide/object-storage-and-iceberg) in place
 - Follow the [ClickHouse Cloud & Bitemporal Finance Cookbook](/guide/cloud-bitemporal-cookbook)
 - Migrate existing queries with the [Raw SQL & \`@clickhouse/client\` Migration Guide](/guide/migration-from-sql)
-- Browse CI-typechecked [Examples & Integration Guides](/examples/) (Next.js App Router, Cloudflare Workers, \`chdb\` Parquet, Arrow + Python, Grafana, \`dbt\`)
-- Understand [Core Concepts](/guide/concepts) (Frames, Semantic Layer v2, Causal Checks, Sealed Queries, MV Synthesis)
-- Explore the [CLI Reference](/guide/cli) (\`init\`, \`pull\`, \`diff\`, \`check\`, \`seal\`, \`top\`, \`audit\`, \`run\`, \`explain\`, \`head\`, \`describe\`)
+- Browse CI-typechecked [Examples & Integration Guides](/examples/) (Node.js, MCP Agents, DDL & Writes, React Sealed Cursors, Next.js App Router, Cloudflare Workers, \`chdb\` Parquet, Arrow + Python, Grafana, \`dbt\`)
+- Understand [Core Concepts](/guide/concepts) (Frames, Semantic Layer v2, Causal Checks, Sealed Queries, Writes, DDL, MCP, and React)
+- Explore the [CLI Reference](/guide/cli) (\`init\`, \`pull\`, \`diff\`, \`migrate\`, \`seed\`, \`seal\`, \`check\`, \`doctor\`, \`info\`, \`describe\`, \`head\`, \`run\`, \`query\`, \`repl\`, \`mcp\`, \`explain\`, \`top\`, \`audit\`, \`guide\`)
 - Configure IDE IntelliSense via [IDE & TypeScript 7 Support](/guide/ide)
 - Try chains live in the [Interactive Playground](/chdf/play/){target=_self}
 `,
@@ -1219,28 +1249,32 @@ All \`@chdf/chdf\` subpath entry points are shipped as pure ESM modules with zer
     "guide/concepts.md",
     `# Core Concepts
 
-## 1. Frames & Explicit Execution (\`L1\`)
+## 1. Frames, Explicit Execution (\`L1\`) & Zero-Schema Auto-Hydration
 
 Every \`Frame\` is immutable and lazy: calling \`.filter()\`, \`.assign()\`, \`.groupBy()\`, or even \`await frame\` performs **zero network requests** (\`L1\`). Execution happens only when you invoke an async terminal (\`.collect()\`, \`.head()\`, \`.show()\`, \`.scalar()\`, \`.stream()\`, \`.toArrow()\`).
 
-- **Offline SQL inspection:** \`.sql()\` is a pure function (\`L15\`) of the plan, catalog snapshot, parameter bindings, capability set, codec, \`now\` timestamp, and compiler version — returning a single deterministic line of ClickHouse SQL alongside typed parameters (\`L8\`).
-- **Materialized \`Table\` serialization:** Call \`table.toSerializableRows()\`, \`table.toJson()\`, \`table.toCsv()\`, \`table.toNdjson()\`, \`table.toMarkdown()\`, or \`table.toArrow()\` directly on any \`Table\` without importing \`@chdf/chdf/io\`.
-- **In-memory local execution:** Wrap any materialized \`Table\` (from ClickHouse or \`@chdf/chdf/io\`) or plain JS row array with \`toLocal(table, { now? })\` or \`toLocal(rows, schema?, { now? })\` to run \`.c\`/\`.col()\`, \`filter\`, \`qualify\`, \`select\`/\`selectMatching\`, \`drop\`/\`dropMatching\`, \`rename\`/\`renameWith\`, \`assign\`/\`assignEach\`, \`fillNull\`, \`dropNull\`, \`cast\`, \`explode\`, \`unpivot\`, \`sample\`, \`distinct\`, \`distinctValues\`, \`valueCounts\`, \`countBy\`, \`nanToNull\`, \`sortBy\`, \`limit\`/\`limitBy\`/\`topN\`, \`dedup\`, \`last\`, \`withRoles\`, \`roles\`, \`bind\` (\`param()\`/\`param.optional()\`), \`advise\`, \`checkCausal\`, \`info\`, \`values\`, \`describe\`, \`head\` (default \`10\`), \`show\` (default \`20\`), \`one\`, \`maybeOne\`, \`scalar\`, \`exists\`, \`count\`, \`toArrow\`, \`union\`, \`unionByName\`, \`latestBy\`, \`ledger\`, \`expect\` (\`unique\`, \`notNull\`, \`between\`, \`in\`, \`matches\`, \`causal\`), \`agg\` / \`groupBy\` (\`.agg()\`/\`.count()\`/\`.withTotals()\`/\`.withRollup()\`/\`.withCube()\`), \`pivot\`, \`resample().agg()\`, \`quantiles\`, \`topK\`, \`windowFunnel\`, windows (\`over\`, \`shift\`, \`cum\`, \`roll\`) including \`ewm\`, all \`101\` core built-ins, \`Map.at\`, \`relativeTime\` (with explicit \`{ now }\` per \`L10\`), \`join\`/\`leftJoin\`/\`fullJoin\`/\`crossJoin\`/\`semiJoin\`/\`antiJoin\` (\`expect\`/\`validate\`/\`where\`), and \`asofJoin\` with zero network traffic.
+- **Single-file schema hydration:** Run \`npx @chdf/chdf pull --url ... --module catalog.ts\` (or \`moduleOf()\` in [\`@chdf/chdf/sources\`](/api/sources)) to emit one self-contained \`catalog.ts\` exporting static types, \`snapshot\`, \`db\`, and \`connectCatalog()\`. Parse DDL offline with \`fromDdl()\` or derive typed frames from Zod / Valibot / JSON Schema via \`fromStandardSchema()\`.
+- **Zero-schema local prototyping:** Infer static schemas directly from plain arrays, CSV/TSV headers, JSON, or validated Arrow IPC via [\`@chdf/chdf/io\`](/api/io) (\`fromRows\`, \`fromCsv\`, \`fromTsv\`, \`fromJson\`, \`fromNdjson\`, \`fromArrow({ columns })\`), auto-DESCRIBE local files with \`ch.file(...)\` or seed local twins via \`localConn.seedCatalog()\` in [\`@chdf/chdf/chdb\`](/api/chdb). See [Zero-Schema Auto-Hydration](/guide/auto-hydration).
+- **Offline SQL inspection & formatted output:** \`.sql()\` is a pure function (\`L15\`) of the plan, catalog snapshot, parameter bindings, capability set, codec, \`now\` timestamp, and compiler version — returning a single deterministic line in \`compiled.sql\`, pretty-printed via \`compiled.format()\` alongside typed parameters (\`L8\`).
+- **Materialized \`Table\` display & serialization:** Call \`table.show()\`, \`table.toSerializableRows()\`, \`table.toJson()\`, \`table.toCsv()\`, \`table.toNdjson()\`, \`table.toMarkdown()\`, \`table.toHtml()\`, \`table.nextCursor()\`, or \`table.toArrow()\` directly on any \`Table\` without importing \`@chdf/chdf/io\`.
+- **In-memory local execution:** Wrap any materialized \`Table\` (from ClickHouse or \`@chdf/chdf/io\`) or plain JS row array with \`toLocal(table, { now? })\` or \`toLocal(rows, schema?, { now? })\` to run \`.c\`/\`.col()\`, \`filter\`, \`qualify\`, \`select\`/\`selectMatching\`, \`drop\`/\`dropMatching\`, \`rename\`/\`renameWith\`, \`assign\`/\`assignEach\`, \`fillNull\`, \`dropNull\`, \`cast\`, \`explode\`, \`unpivot\`, \`sample\`, \`distinct\`, \`distinctValues\`, \`valueCounts\`, \`countBy\`, \`nanToNull\`, \`sortBy\`, \`after\`, \`limit\`/\`limitBy\`/\`topN\`, \`dedup\`, \`last\`, \`withRoles\`, \`roles\`, \`bind\` (\`param()\`/\`param.optional()\`), \`advise\`, \`checkCausal\`, \`info\`, \`values\`, \`describe\`, \`head\` (default \`10\`), \`show\` (default \`20\`), \`one\`, \`maybeOne\`, \`scalar\`, \`exists\`, \`count\`, \`toArrow\`, \`union\`, \`unionByName\`, \`latestBy\`, \`ledger\`, \`expect\` (\`unique\`, \`notNull\`, \`between\`, \`in\`, \`matches\`, \`causal\`), \`agg\` / \`groupBy\` (\`.agg()\`/\`.count()\`/\`.withTotals()\`/\`.withRollup()\`/\`.withCube()\`), \`pivot\`, \`resample().agg()\`, \`quantiles\`, \`topK\`, \`windowFunnel\`, windows (\`over\`, \`shift\`, \`cum\`, \`roll\`) including \`ewm\`, all \`101\` core built-ins, \`Map.at\`, \`relativeTime\` (with explicit \`{ now }\` per \`L10\`), \`join\`/\`leftJoin\`/\`fullJoin\`/\`crossJoin\`/\`semiJoin\`/\`antiJoin\` (\`expect\`/\`validate\`/\`where\`), and \`asofJoin\` with zero network traffic.
 
-## 2. Expressions, Formulas & Parameters
+## 2. Expressions, Formulas, Parameters & Keyset Cursors
 
 - **Typed accessors:** Column references on \`r\` expose ClickHouse-type-checked methods (\`r.price.mul(r.qty)\`, \`r.date.dt.year()\`, \`r.tags.arr.exists(...)\`, \`r.payload.jsonPath(...)\`).
 - **Analytical reductions:** Exact or approximate multi-level \`quantiles([0.5, 0.95, 0.99])\` (returning \`Array(Float64)\`), \`topK(k)\` (returning \`Array(T)\`), and \`windowFunnel(window, ts, ...conditions)\` (or \`{ window, on?, conditions, mode? }\`) work across ClickHouse SQL, formula templates, and \`LocalFrame\`.
-- **Formula templates:** Use \`expr\\\`sum(price) / count()\\\`\` and \`where\\\`type = 'detached' and price >= \${minPrice}\\\`\` for concise SQL-like expressions validated by \`@chdf/chdf/ts-plugin\`.
+- **Formula templates:** Use \`expr\\\`sum(price) / count()\\\`\` and \`where\\\`type = 'detached' and price >= \${minPrice}\\\`\` for concise SQL-like expressions validated by [\`@chdf/chdf/ts-plugin\`](/api/ts-plugin).
 - **Typed & optional parameters (\`S25\`, \`S26\`):** \`param("name")\` inherits the type and closed enum domain of the column it meets. \`param.optional("name")\` drops its enclosing predicate cleanly when omitted (\`undefined\`), while \`null\` is never treated as omission.
+- **Parameterized keyset pagination (\`.after(cursor)\`):** Call \`.sortBy(...).after(cursor)\` with a base64url cursor token from \`table.nextCursor(keys)\` / \`encodeCursor()\` or with \`param.optional()\` slots so keyset pagination compiles to S2-safe filter + sort SQL and seals cleanly in \`chdf seal\`.
 
-## 3. Semantic Layer v2 & Multi-Tenant RLS
+## 3. Semantic Layer v2, Multi-Tenant RLS & Guardrailed AI / MCP
 
 Promote shared dimensions, measures, and relations with \`createModel()\`, then query safely with \`summarize()\`, \`rollup()\`, \`validateRequest()\`, \`safeValidateRequest()\`, and \`fromRequest()\`:
 
 - **Ratio-safe \`rollup()\`:** \`ratio\` measures store numerator and denominator roles so re-aggregating computes \`sum(num) / sum(den)\` rather than averaging averages.
-- **Row-Level Security (\`requiredFilters\`):** \`RequestPolicy\` enforces non-overridable server-side \`requiredFilters\`, separate \`allowFilterDimensions\` / \`allowGroupDimensions\`, \`requireTimeRange\` / \`maxWindow\`, and complexity caps before compiling SQL.
-- **Portable overlays (\`semanticOverlay()\`):** Export TypeScript definitions as \`TableSemanticsOverlay[]\` for \`chdf pull --overlay\` (accepted directly or wrapped in a \`core-chdf-overlay/v1\` envelope).
+- **Row-Level Security (\`requiredFilters\`):** \`RequestPolicy\` enforces non-overridable server-side \`requiredFilters\`, separate \`allowFilterDimensions\` / \`allowGroupDimensions\`, \`requireTimeRange\` / \`maxWindow\`, and complexity caps (\`maxGroupBy\`, \`maxLimit\`, \`maxHops\`, \`maxWhereClauses\`) before compiling SQL.
+- **Portable overlays (\`semanticOverlay()\`):** Export TypeScript definitions as \`TableSemanticsOverlay[]\` for \`npx @chdf/chdf pull --overlay\` (accepted directly or wrapped in a \`core-chdf-overlay/v1\` envelope).
+- **Guardrailed AI & MCP (\`@chdf/chdf/mcp\`):** Serve your catalog, semantic models, and sealed manifests over MCP JSON-RPC 2.0 (\`createMcpServer\`, \`serveMcpStdio\`, \`createMcpHandler\`, \`npx @chdf/chdf mcp\`) or emit OpenAI / Anthropic / Gemini tool definitions (\`toLlmTools\`, \`executeLlmToolCall\`) with \`RequestPolicy\`, \`maxScanRows\`, \`requireCausal\`, \`redactColumns\`, and disabled-by-default \`query_safe_plan\`. See [Guardrailed AI & MCP Analytics](/guide/mcp-and-ai).
 
 ## 4. Roles, Laws & Proof Ledger (\`L12\`, \`checkCausal\`)
 
@@ -1248,29 +1282,682 @@ Promote shared dimensions, measures, and relations with \`createModel()\`, then 
 
 - **Role-defaulted ergonomics:** Declared roles automatically fill omitted options — \`latestBy()\` defaults \`key\` from \`entityKeys\` and \`orderBy\` from \`[eventTime, tieBreakSeq]\`, \`resample(every)\` defaults \`on\` from \`eventTime\`, and \`asofJoin(right, opts?)\` defaults \`time\` from \`eventTime\` (or accepts a shared single-string \`time: "ts"\`) and \`tieBreak\` from \`tieBreakSeq\` / \`uniqueOrder\` / \`uniqueKeys\`.
 - **Look-ahead & vintage detection:** \`checkCausal()\` and \`.expect(law.causal())\` reject forward shifts (\`shift(-1)\`), forward \`asofJoin\`, post-event \`knownAt\` leakage, and point-in-time \`recordedAt\` violations (\`recordedAsOf\`, \`vintagePolicy\`) unless explicitly overridden with \`allowLookahead\`.
-- **Proof & assumption ledger:** \`.expect(law.unique(...))\`, \`law.notNull(...)\`, \`law.between(...)\`, \`law.matches(...)\`, and \`.ledger()\` record static proofs, runtime checks, declared \`CHECK\` domain bounds/patterns, and explicit modeling assumptions (\`A-MODEL-ASSUMPTION\`, \`A-NONCAUSAL\`), enforceable via \`chdf check --require-causal --no-assumptions\`.
+- **Proof & assumption ledger:** \`.expect(law.unique(...))\`, \`law.notNull(...)\`, \`law.between(...)\`, \`law.matches(...)\`, and \`.ledger()\` record static proofs, runtime checks, declared \`CHECK\` domain bounds/patterns, and explicit modeling assumptions (\`A-MODEL-ASSUMPTION\`, \`A-NONCAUSAL\`), enforceable via \`npx @chdf/chdf check --require-causal --no-assumptions\`.
 
-## 5. Sealed Queries (\`@chdf/chdf/seal\` & \`@chdf/chdf/sealed\`)
+## 5. Sealed Queries, JSON/NDJSON REST, Streaming & React
 
-Freeze reviewed queries at build time with \`seal()\` / \`chdf seal\` targeting one or multiple targets (\`targets: ["endpoints", "mv"]\`, plus \`handlers\`, \`views\`, \`direct\`):
+Freeze reviewed queries at build time with \`seal()\` / \`npx @chdf/chdf seal\` targeting one or multiple targets (\`targets: ["endpoints", "mv"]\`, plus \`handlers\`, \`views\`, \`direct\`):
 
-- Emits \`sealVersion: "1.0"\` or \`"1.1"\` (when queries carry approximate reductions), optional detached HMAC-SHA256 \`signature\` (\`manifest.sig\`) and \`endpointsSignature\` (\`endpoints.sig\`), or Ed25519 signatures via \`signManifestAsync()\` / \`chdf seal --sign-ed25519-env\`.
-- Browser bundles import only [\`@chdf/chdf/sealed\`](/api/sealed) (~${sealedKb} gzipped, zero SQL generator, zero compiler, zero Arrow codec by default), with \`createSealedClient()\` supporting \`verifyKey\` / Ed25519 \`publicKey\` and \`assumeThrowOverflow\` for L6 \`meta.complete\`.
-- \`createSealedHandler()\` provides a zero-dependency Web-Fetch gateway with \`authorize()\` tenant parameter injection, built-in \`cors\`, \`cacheableGet\` (\`"buffer"\` capped by \`maxResponseBytes\`, default 16 MiB, or \`"wait"\`), \`maxBodyBytes\` limits, sanitized errors, and HMAC-SHA256 / Ed25519 \`endpoints.sig\` verification.
+- Emits \`sealVersion: "1.0"\` or \`"1.1"\` (when queries carry approximate reductions), optional detached HMAC-SHA256 \`signature\` (\`manifest.sig\`) and \`endpointsSignature\` (\`endpoints.sig\`), or Ed25519 signatures via \`signManifestAsync()\` / \`npx @chdf/chdf seal --sign-ed25519-env\`.
+- Browser and Edge bundles import only [\`@chdf/chdf/sealed\`](/api/sealed) (~${sealedKb} gzipped, zero SQL generator, zero compiler, zero Arrow codec by default; opt into Arrow via [\`@chdf/chdf/arrow\`](/api/arrow)), with \`createSealedClient()\` supporting incremental chunked \`RowBinary\` \`.stream()\`, \`verifyKey\` / Ed25519 \`publicKey\`, and \`assumeThrowOverflow\` for L6 \`meta.complete\`.
+- \`createSealedHandler()\` provides a zero-dependency Web-Fetch gateway with \`authorize()\` tenant parameter injection, lossless **JSON** (\`Accept: application/json\`) and streaming **NDJSON** (\`Accept: application/x-ndjson\`) REST negotiation with \`Vary: Accept\`, built-in \`cors\`, \`cacheableGet\` (\`"buffer"\` capped by \`maxResponseBytes\`, default 16 MiB, or \`"wait"\`), bounded response \`cache\`, \`maxBodyBytes\`, and HMAC-SHA256 / Ed25519 \`endpoints.sig\` verification.
+- [\`@chdf/chdf/react\`](/api/react) supplies zero-dependency structural factories (\`sealedQueryKey\`, \`sealedQueryOptions\`, \`sealedInfiniteQueryOptions\`, \`createSealedResource\`) for TanStack Query v5, SWR, and React 19 \`use()\`. See [Sealed JSON/NDJSON REST, Streaming, Cursors & React](/guide/sealed-rest-streaming-react).
 
-## 6. Offline Materialized View Synthesis (\`synthesizeMv\`)
+## 6. Typed Writes, Materialized Views, Backfills & Schema-as-Code DDL
 
-\`synthesizeMv()\` in [\`@chdf/chdf/seal\`](/api/seal) (and \`chdf seal --target mv\`) converts aggregation queries and \`createModel().summarize()\` frames into offline ClickHouse DDL:
+- **Typed writes (\`Connection.insert\`, \`frame.insertInto\`, \`Connection.exec\`):** Stream validated rows, \`Table\`s, \`AsyncIterable\`s, or raw \`ArrowStream\` bytes via \`conn.insert()\` (HTTP \`ArrowStream\` / \`JSONEachRow\` / \`chdb\`, zero auto-retry, automatic \`conn.cache\` invalidation) and execute compiled \`frame.insertInto(target)\` or parameterized \`{ sql, params }\` statements via \`conn.exec()\`.
+- **Incremental & Refreshable MVs + Backfills (\`@chdf/chdf/seal\`):** \`synthesizeMv()\` converts aggregation queries into incremental \`AggregatingMergeTree\` \`*State\`/\`*Merge\` rollups, or accepts \`{ mode: "refreshable", refresh: { every | after, ... } }\` for arbitrary joins, windows, \`asofJoin\`, and domain-pack frames. Pair with \`synthesizeBackfill()\` for deterministic partition-chunked \`INSERT\` or atomic \`REPLACE PARTITION\` scripts. See [Typed Writes, Refreshable MVs & Backfills](/guide/writes-and-materialized-views).
+- **Schema-as-Code DDL, Migrations & Seeding (\`@chdf/chdf/ddl\`):** Declare tables once with \`defineTable()\` (simultaneously a typed \`Frame\` and validated DDL), diff schemas with \`planMigration()\` (destructive drops blocked by default), convert Cloud \`Shared*\`/\`Replicated*\` snapshots via \`snapshotToDdl()\`, and stand up local twins via \`seedCatalog()\` / \`localConn.seedCatalog()\` or \`npx @chdf/chdf migrate\` and \`npx @chdf/chdf seed\`. See [Schema-as-Code DDL, Migrations & Seeding](/guide/ddl-and-migrations).
 
-- \`mv.sql\`: \`CREATE TABLE ... ENGINE = AggregatingMergeTree()\`, \`CREATE MATERIALIZED VIEW ... TO ...\`, and commented backfill \`INSERT INTO ... SELECT\`.
-- \`mv-reads.sql\`: L9-normalized \`...Merge()\` queries matching \`Frame.sql()\` semantics (empty \`sum = 0\`, ratio division post-merge, \`ddof\` guards).
-- \`mv-catalog.json\`: ready-to-load \`CatalogSnapshot\` for querying the synthesized rollup table in \`chdf\`.
-- **View & Refreshable MV lineage:** \`CatalogSnapshot\` captures \`viewKind\` (\`"view" | "materialized" | "refreshable" | "live" | "window"\`), \`viewMeta\`, and \`rmvSourceView\` cadence/source dependencies, surfaced offline via \`frame.info().sources\`.
+## 7. Optional Domain Packs & Introspection Tooling
+
+- **7 Domain Analytics Packs (\`@chdf/chdf/packs/*\`):** Tree-shakable, dual-mode (direct & \`.pipe()\`) transforms for [\`qf\`](/packs/qf), [\`macro\`](/packs/macro), [\`futures\`](/packs/futures), [\`otel\`](/packs/otel) (including \`counterRate\` & \`histogramQuantiles\`), [\`analytics\`](/packs/analytics) (including \`userPaths\` & \`cohortLtv\`), [\`genai\`](/packs/genai) (including \`retrievalMetrics\` & \`conversationSummary\`), and [\`ops\`](/packs/ops) (including \`replicaHealth\`, \`diskCacheHealth\` & \`dictionaryHealth\`).
+- **Programmatic Reference & IDE Plugin:** Load [\`@chdf/chdf/guide\`](/api/guide) and [\`@chdf/chdf/guide/packs\`](/api/guide-packs) for offline \`guide()\` / \`help()\` / \`searchDocs()\`, and enable [\`@chdf/chdf/ts-plugin\`](/api/ts-plugin) (or the VS Code extension) for formula IntelliSense and schema-card hovers.
+`,
+  );
+
+  write(
+    "guide/auto-hydration.md",
+    `# Zero-Schema Auto-Hydration & Local Prototyping
+
+Go from raw files, JavaScript arrays, DDL files, or existing Zod/Valibot/JSON Schemas to typed, checkable ClickHouse analytics without writing boilerplate \`tableRef()\` schemas by hand.
+
+## 1. Single-File Schema Hydration (\`catalog.ts\`)
+
+Instead of maintaining separate \`catalog.json\` and \`catalog.d.ts\` files, pull your ClickHouse schema into one self-contained TypeScript module using \`--module\`:
+
+\`\`\`bash
+npx @chdf/chdf pull --url https://play.clickhouse.com --user play --module catalog.ts
+\`\`\`
+
+The generated \`catalog.ts\` exports static table types, the frozen \`snapshot\`, an offline \`db\` namespace, and a typed \`connectCatalog()\` helper:
+
+\`\`\`ts
+import { count, desc } from "@chdf/chdf";
+import { connectCatalog, db } from "./catalog.ts";
+
+const query = db.default.uk_price_paid
+  .filter((r) => [r.date.ge("2024-01-01"), r.type.eq("detached")])
+  .groupBy("town")
+  .agg((r) => ({ sales: count(), medianPrice: r.price.quantile(0.5) }))
+  .sortBy(desc("sales"))
+  .limit(10);
+
+// Inspect formatted SQL purely offline (zero I/O, L15):
+console.log(query.sql().format());
+
+const ch = await connectCatalog({
+  url: "https://play.clickhouse.com",
+  auth: { basic: { user: "play", password: "" } },
+});
+try {
+  const table = await ch.attach(query).collect();
+  table.show();
+} finally {
+  await ch.disconnect();
+}
+\`\`\`
+
+Programmatically, [\`@chdf/chdf/sources\`](/api/sources) exports \`moduleOf()\`, \`typesOf()\`, and \`typesDirOf()\` to emit these artifacts from any \`CatalogSnapshot\`.
+
+## 2. Static Auto-Hydration from Arrays, CSV, JSON & Arrow (\`@chdf/chdf/io\`)
+
+[\`@chdf/chdf/io\`](/api/io) infers column names and scalar/array/map/JSON ClickHouse types statically at compile time with zero manual \`t.*\` declarations:
+
+\`\`\`ts
+import { count, desc, t, toLocal } from "@chdf/chdf";
+import { fromArrow, fromCsv, fromJson, fromRows } from "@chdf/chdf/io";
+
+// 1. Plain JS objects -> typed Table<InferredInlineSchema<Row>>
+const trades = fromRows([
+  { symbol: "AAPL", price: 228.4, qty: 120, tags: ["tech", "mega"] },
+  { symbol: "MSFT", price: 441.5, qty: 80, tags: ["tech", "cloud"] },
+]);
+toLocal(trades).filter((r) => r.qty.ge(100)).sortBy(desc("price")).show();
+
+// 2. Literal CSV / TSV strings -> autocompleted header column names (up to 32 columns)
+const csvTable = fromCsv("type,sales\\ndetached,250\\nflat,90");
+toLocal(csvTable)
+  .groupBy("type")
+  .agg((r) => ({ n: count(), total: r.sales.sum() }))
+  .show();
+
+// 3. JSON arrays or strings -> direct hydration
+const jsonTable = fromJson([{ town: "LONDON", sales: 1420 }]);
+
+// 4. Validate & reconcile Arrow IPC bytes against an explicit schema contract:
+const ipcBytes = trades.toArrow();
+const validated = fromArrow(ipcBytes, {
+  columns: { symbol: t.String, price: t.Float64, qty: t.Float64 },
+});
+validated.show();
+\`\`\`
+
+## 3. Offline DDL & Standard Schema Hydration (\`@chdf/chdf/sources\`)
+
+When you already have ClickHouse \`CREATE TABLE\` DDL or application validators (Standard JSON Schema v1, plain JSON Schema, Zod, or Valibot), hydrate typed frames with zero network calls and zero extra runtime dependencies:
+
+\`\`\`ts
+import { catalog } from "@chdf/chdf";
+import { fromDdl, fromStandardSchema } from "@chdf/chdf/sources";
+
+// Parse ClickHouse DDL purely offline into a CatalogSnapshot:
+const snap = fromDdl(\`
+  CREATE TABLE analytics.events (
+    event_id UInt64,
+    ts DateTime64(3, 'UTC'),
+    kind LowCardinality(String)
+  ) ENGINE = MergeTree() ORDER BY (ts, event_id);
+\`);
+const db = catalog(snap).db;
+
+// Or derive a typed Frame directly from JSON Schema / Standard Schema v1 / Zod / Valibot:
+const usersFrame = fromStandardSchema("app", "users", {
+  type: "object",
+  properties: {
+    id: { type: "integer" },
+    email: { type: "string" },
+    active: { type: "boolean" },
+  },
+  required: ["id", "email", "active"],
+});
+console.log(usersFrame.limit(5).sql().format());
+\`\`\`
+
+You can also pull a catalog snapshot directly from a DDL file via \`npx @chdf/chdf pull --ddl schema.sql --module catalog.ts\`.
+
+## 4. Embedded \`chdb\` Auto-DESCRIBE & Local Twins (\`@chdf/chdf/chdb\`)
+
+With optional peer \`chdb\` installed (\`npm install chdb\`), \`connectLocal()\` opens local Parquet, CSV, JSON, Arrow, and SQLite files with automatic \`DESCRIBE TABLE\` schema discovery, loads in-memory rows, and stands up empty schema-identical local twins from any pulled Cloud snapshot:
+
+\`\`\`ts
+import { connectLocal } from "@chdf/chdf/chdb";
+import { fromDdl } from "@chdf/chdf/sources";
+
+const ch = await connectLocal();
+try {
+  // Zero-schema auto-DESCRIBE over local Parquet:
+  const parquetFrame = await ch.file("./trades.parquet");
+  console.log(parquetFrame.limit(5).sql().format());
+  (await parquetFrame.limit(5).collect()).show();
+
+  // Stand up local MergeTree twins from a pulled snapshot (Shared*/Replicated* auto-mapped):
+  const snap = fromDdl("CREATE TABLE dev.metrics (ts DateTime, v Float64) ENGINE = SharedMergeTree ORDER BY ts");
+  await ch.seedCatalog(snap);
+  await ch.insert("dev.metrics", [{ ts: "2026-01-05 12:00:00", v: 42.5 }]);
+  (await ch.table("dev.metrics").collect()).show();
+} finally {
+  await ch.disconnect();
+}
+\`\`\`
+
+## 5. Instant Terminal Exploration (\`chdf query\` & \`chdf repl\`)
+
+Explore files, snapshots, \`chdb\`, or live ClickHouse clusters directly in your shell without creating a script:
+
+\`\`\`bash
+# One-shot expression against a local CSV, Parquet, or JSON file:
+npx @chdf/chdf query --file trades.csv "df.filter(r => r.price.gt(100)).sortBy(desc('price')).limit(5)"
+
+# Interactive REPL preloaded with DSL builders, fromCsv/fromRows/toLocal, and formatSql:
+npx @chdf/chdf repl --file trades.csv
+\`\`\`
+
+- See runnable examples: [Node.js Quickstart](/examples/node-quickstart), [Embedded chDB & Parquet](/examples/chdb-parquet), and [Arrow IPC to Python](/examples/arrow-python).
+`,
+  );
+
+  write(
+    "guide/mcp-and-ai.md",
+    `# Guardrailed AI & MCP Analytics (\`@chdf/chdf/mcp\`)
+
+Expose ClickHouse catalogs, semantic models, and sealed queries to AI coding agents and LLM applications through a zero-dependency, default-closed Model Context Protocol (MCP) server and native function-calling tool adapters.
+
+> **Subpath:** [\`@chdf/chdf/mcp\`](/api/mcp) · Zero runtime dependencies · Zero \`node:*\` imports · Runs in Node.js, Deno, Bun, Cloudflare Workers, and browsers.
+
+## Why Guardrailed Analytics Instead of Raw Text-to-SQL
+
+Giving an LLM raw ClickHouse SQL access risks prompt-injected SQL, cross-tenant data leaks, full-table scans over billions of rows, look-ahead bias, and accidental PII disclosure. \`@chdf/chdf/mcp\` routes every agent action through \`chdf\`'s verified safety layers:
+
+1. **Semantic Layer & Tenant RLS (\`SemanticModel\` + \`RequestPolicy\`):** Non-overridable \`requiredFilters\` inject tenant isolation before user filters; \`allowTables\`, \`allowMeasures\`, \`allowGroupDimensions\`, \`allowFilterDimensions\`, \`maxGroupBy\`, \`maxLimit\`, \`requireTimeRange\`, and \`maxWindow\` bound every query before SQL compilation.
+2. **Pre-Flight Scan Budgets (\`maxScanRows\`, \`maxScanBytes\`):** Runs \`EXPLAIN ESTIMATE\` prior to executing queries and refuses unbounded MergeTree scans with \`E-BUDGET\`.
+3. **Causal Verification & Redaction (\`requireCausal\`, \`redactColumns\`):** Rejects look-ahead leakage (\`E-LAW\`) and scrubs sensitive columns (e.g. \`customer_email\`) from samples, profiles, and query outputs.
+4. **Safe-Mode IR Disabled by Default (\`allowSafePlans: false\`):** \`query_safe_plan\` is **off** unless explicitly opted in; when enabled, it loads plans exclusively via \`loadPlan(ir, { mode: "safe", allowFunctions })\`, refusing \`raw\`, \`rawQuery\`, and non-allowlisted functions while binding all values with L8 parameterization.
+
+## 1. Create an In-Process MCP Server (\`createMcpServer\`)
+
+\`\`\`ts
+import { count, createModel, t, tableRef } from "@chdf/chdf";
+import type { RequestPolicy } from "@chdf/chdf";
+import { createMcpServer, createMcpHandler, serveMcpStdio } from "@chdf/chdf/mcp";
+
+const orders = tableRef("analytics", "orders", {
+  order_id: t.UInt64,
+  tenant_id: t.LowCardinality(t.String),
+  order_date: t.Date,
+  region: t.LowCardinality(t.String),
+  customer_email: t.String,
+  revenue: t.Float64,
+});
+
+const model = createModel(
+  { analytics: { orders } },
+  {
+    analytics: {
+      orders: {
+        roles: { eventTime: "order_date" },
+        measures: (r) => ({
+          revenue: { expr: r.revenue.sum(), role: { kind: "additive", currency: "USD" } },
+          orders: { expr: count(), role: { kind: "additive" } },
+        }),
+      },
+    },
+  },
+);
+
+const policy: RequestPolicy = {
+  allowTables: ["analytics.orders"],
+  allowGroupDimensions: ["region", "order_date"],
+  allowMeasures: ["revenue", "orders"],
+  requiredFilters: [{ col: "tenant_id", op: "eq", value: "acme" }],
+  maxGroupBy: 2,
+  maxLimit: 50,
+  maxWindow: "90d",
+};
+
+const mcpOptions = {
+  conn,                    // live Connection or LocalConnection (optional for offline discovery)
+  model,
+  policy,
+  maxScanRows: 10_000_000, // EXPLAIN ESTIMATE scan circuit breaker
+  maxRows: 50,             // hard result row cap
+  requireCausal: true,     // reject look-ahead leakage
+  redactColumns: ["customer_email"],
+  allowSafePlans: false,   // default-closed safe IR execution
+};
+
+// Pure JSON-RPC 2.0 dispatcher:
+const server = createMcpServer(mcpOptions);
+const response = await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+
+// Or expose over Streamable HTTP (Next.js / Cloudflare Workers / Node):
+export const POST = createMcpHandler({ ...mcpOptions, cors: true });
+
+// Or serve newline-delimited JSON-RPC over stdio:
+// await serveMcpStdio(mcpOptions);
+\`\`\`
+
+### Built-In MCP Tools & Resources
+
+| Tool | Purpose & Guardrails |
+| :-- | :-- |
+| \`list_tables\` | List policy-allowed tables from the catalog or semantic model |
+| \`describe_table\` | Inspect columns, types, keys, roles, and domains (redacting \`redactColumns\`) |
+| \`sample_column_values\` | Bounded top/distinct sample values capped by \`maxRows\` |
+| \`profile_table\` | Bounded column profiling over live or local connections |
+| \`search_chdf_guide\` | Search plain-English DSL & pack documentation offline |
+| \`query_semantic_model\` | Validate & execute \`AnalyticalRequest\` under \`RequestPolicy\`, \`maxScanRows\`, and \`requireCausal\` |
+| \`run_sealed_query\` | Execute a manifest-verified sealed query alias with typed parameter binding |
+| \`query_safe_plan\` | **Disabled by default** (\`allowSafePlans: true\` opt-in); runs \`loadPlan(ir, { mode: "safe" })\` only |
+
+MCP resources exposed via \`resources/list\` and \`resources/read\`: \`chdf://catalog/schema\`, \`chdf://guide/summary\`, \`chdf://models/<name>\`, and \`chdf://manifest/queries\`.
+
+## 2. Native LLM Tool Adapters (\`toLlmTools\` & \`executeLlmToolCall\`)
+
+Generate provider-specific tool definitions for **OpenAI**, **Anthropic**, and **Gemini** directly from a \`SemanticModel\`, \`SealManifest\`, or \`McpServerOptions\`, and execute returned tool calls through the exact same guardrailed dispatcher:
+
+\`\`\`ts
+import { executeLlmToolCall, toLlmTools } from "@chdf/chdf/mcp";
+
+const openAiTools = toLlmTools(model, { provider: "openai", policy });
+const anthropicTools = toLlmTools(model, { provider: "anthropic", policy });
+const geminiTools = toLlmTools(model, { provider: "gemini", policy });
+
+const result = await executeLlmToolCall(mcpOptions, {
+  id: "call_1",
+  type: "function",
+  function: {
+    name: "query_semantic_model",
+    arguments: JSON.stringify({
+      from: "analytics.orders",
+      by: ["region"],
+      measures: ["revenue", "orders"],
+      last: "30d",
+      limit: 10,
+    }),
+  },
+});
+\`\`\`
+
+## 3. CLI Stdio Server (\`npx @chdf/chdf mcp\`)
+
+Launch a ready-to-use MCP server for Claude Desktop, Cursor, or any MCP-compatible IDE directly from the CLI:
+
+\`\`\`bash
+npx @chdf/chdf mcp \\
+  --url https://play.clickhouse.com --user play \\
+  --max-scan-rows 10000000 --max-rows 100 --require-causal
+\`\`\`
+
+Pass \`--model ./model.ts\`, \`--manifest ./manifest.json\`, \`--local\`, or \`--file ./data.parquet\` as needed.
+
+- See the complete runnable offline example: [Guardrailed MCP Analytics Agent](/examples/mcp-analytics-agent).
+- Full API reference: [\`@chdf/chdf/mcp\`](/api/mcp).
+`,
+  );
+
+  write(
+    "guide/writes-and-materialized-views.md",
+    `# Typed Writes, Refreshable MVs & Backfills
+
+\`chdf\` combines read-only pure compilation (\`L10\`) with an explicit, schema-validated write path on live connections (\`Connection.insert\`, \`Connection.exec\`, \`frame.insertInto\`) and offline DDL synthesis for incremental MVs, Refreshable Materialized Views, and deterministic partition backfills.
+
+## 1. Typed Row, Table & Stream Inserts (\`Connection.insert\`)
+
+\`conn.insert(table, data, options?)\` validates column names (\`E-NAME\`), duplicate columns (\`E-DUPCOL\`), nullability (\`E-TYPE\`), \`Enum8\`/\`Enum16\` domains (\`E-VALUE\`), and raw \`ArrowStream\` framing (\`E-STREAM-TRUNCATED\`) **before** transmitting bytes:
+
+- **Wire formats:** Streams batches (\`batchRows\`, default \`10_000\`) over HTTP using \`ArrowStream\` (when the Arrow codec is registered) or lossless \`JSONEachRow\` (\`format: "json"\` or embedded \`chdb\`).
+- **Async inserts:** Toggle ClickHouse server-side batching via \`{ asyncInsert: true, waitForAsyncInsert: true }\`.
+- **Zero auto-retry & cache coherence:** Writes are never silently retried on network/5xx errors, and any committed batch immediately invalidates matching target table tags in \`conn.cache\`.
+
+\`\`\`ts
+const result = await ch.insert(
+  ch.db.analytics.orders,
+  [
+    { order_id: 1n, day: "2026-01-10", region: "US", amount: 120.5 },
+    { order_id: 2n, day: "2026-01-10", region: "EU", amount: 195.25 },
+  ],
+  { batchRows: 5_000, asyncInsert: true, waitForAsyncInsert: true },
+);
+console.log(result.rowsWritten, result.batches, result.format);
+\`\`\`
+
+\`data\` may be a typed row array, a materialized \`Table\`, an \`AsyncIterable\` of batches, or pre-encoded \`ArrowStream\` \`Uint8Array\` bytes.
+
+## 2. Compiled \`INSERT INTO ... SELECT\` & Parameterized \`Connection.exec\`
+
+Compile any transformation chain into an L8-quoted, L8-parameterized \`INSERT INTO ... SELECT\` with \`frame.insertInto(target)\` (pure offline, \`L10\`), inspect it via \`.format()\`, and execute it via \`conn.exec()\` (automatically invalidating target table tags in \`conn.cache\`):
+
+\`\`\`ts
+const dailySummary = ch.db.analytics.orders
+  .groupBy(["day", "region"])
+  .agg((r) => ({ orders: count(), revenue: r.amount.sum() }));
+
+const compiledInsert = dailySummary.insertInto(ch.db.analytics.daily_region_stats);
+console.log(compiledInsert.format());
+
+const execRes = await ch.exec(compiledInsert);
+console.log("Invalidated cache tags:", execRes.invalidatedTables);
+
+// Explicit parameterized DDL/DML statements also run safely via conn.exec():
+await ch.exec({
+  sql: "ALTER TABLE \`analytics\`.\`orders\` DROP PARTITION {part:String}",
+  params: { part: "202501" },
+});
+\`\`\`
+
+## 3. Incremental vs. Refreshable Materialized Views (\`synthesizeMv\`)
+
+[\`@chdf/chdf/seal\`](/api/seal) synthesizes both ClickHouse MV architectures offline from typed frames:
+
+- **Incremental (\`mode: "incremental"\`, default):** Emits \`AggregatingMergeTree()\` \`*State\`/\`*Merge\` DDL (\`tableDdl\`, \`viewDdl\`, \`rollupReadSql\`, \`backfillSql\`, \`tableSpec\`) for streaming rollups and \`windowFunnel()\`.
+- **Refreshable (\`mode: "refreshable"\`):** Emits \`MergeTree()\` + \`CREATE MATERIALIZED VIEW ... REFRESH EVERY|AFTER ... TO ...\` DDL plus a typed \`readFrame\` for complex analytics that incremental MVs cannot express — including multi-table joins, \`asofJoin\`, windows, \`latestBy\`, \`qualify\`, \`resample({ fill })\`, and all 7 domain packs:
+
+\`\`\`ts
+import { synthesizeMv } from "@chdf/chdf/seal";
+
+const rmv = synthesizeMv(dailySummary, {
+  mode: "refreshable",
+  refresh: {
+    every: "5 MINUTE",
+    randomize: "30 SECOND",
+    dependsOn: ["analytics.upstream_mv"],
+    append: false,
+    empty: false,
+  },
+  database: "analytics",
+  tableName: "daily_region_rmv_target",
+  viewName: "daily_region_rmv",
+  orderBy: ["day", "region"],
+});
+
+console.log(rmv.ddl);            // CREATE TABLE + CREATE MATERIALIZED VIEW REFRESH EVERY ...
+console.log(rmv.rollupReadSql);  // Direct SELECT over target MergeTree
+// rmv.readFrame is a typed Frame pointing at the synthesized target table
+\`\`\`
+
+\`every\` and \`after\` are mutually exclusive (matching ClickHouse server grammar); \`offset\` is valid with \`every\`; all intervals, identifiers, and \`settings\` are strictly validated (L8).
+
+## 4. Partition-Chunked Historical Backfills (\`synthesizeBackfill\`)
+
+Generate deterministic, L8-parameterized backfill plans across discrete partitions or \`{ id, from, to }\` ranges in either \`mode: "insert"\` or atomic staging-table \`mode: "replacePartition"\`:
+
+\`\`\`ts
+import { synthesizeBackfill } from "@chdf/chdf/seal";
+
+const plan = synthesizeBackfill(dailySummary, "analytics.daily_region_stats", {
+  partitionColumn: "day",
+  partitionBy: "toYYYYMM(day)",
+  partitions: [202601, 202602],
+  mode: "replacePartition",
+  stagingDatabase: "analytics",
+  stagingTablePrefix: "daily_region_stg",
+});
+
+// Review the full combined script or execute each step via conn.exec(stmt):
+console.log(plan.script);
+for (const step of plan.steps) {
+  for (const stmt of step.statements) {
+    await ch.exec(stmt);
+  }
+}
+\`\`\`
+
+- See runnable examples: [Schema-as-Code DDL & Writes](/examples/ddl-and-writes) and [Grafana & dbt](/examples/grafana-and-dbt).
+- Full API reference: [\`@chdf/chdf/seal\`](/api/seal).
+`,
+  );
+
+  write(
+    "guide/ddl-and-migrations.md",
+    `# Schema-as-Code DDL, Migrations & Seeding (\`@chdf/chdf/ddl\`)
+
+Define ClickHouse tables once in TypeScript as both validated DDL and queryable \`Frame\`s, compute safe L8-quoted \`ALTER TABLE\` migrations with destructive-change gating, and seed schema-identical local \`chdb\` or dev twins straight from production snapshots.
+
+> **Subpath:** [\`@chdf/chdf/ddl\`](/api/ddl) · Zero runtime dependencies · Zero \`node:*\` imports · Paired with \`npx @chdf/chdf migrate\` and \`npx @chdf/chdf seed\`.
+
+## 1. Define Tables Once (\`defineTable\`)
+
+\`defineTable()\` returns a frozen \`DefinedTable<S>\` that **is** a full \`Frame<SchemaOfSpec<S>>\` — you can filter, group, join, and compile queries on it directly, while also emitting validated \`CREATE TABLE\` DDL via \`.toDDL()\` and metadata via \`.toTableInfo()\`:
+
+\`\`\`ts
+import { t } from "@chdf/chdf";
+import { defineTable } from "@chdf/chdf/ddl";
+
+export const orders = defineTable({
+  database: "analytics",
+  name: "orders",
+  engine: { name: "ReplacingMergeTree", version: "updated_at" },
+  partitionBy: "toYYYYMM(day)",
+  orderBy: ["day", "region", "order_id"],
+  codecs: { amount: "ZSTD(3)" },
+  indexes: [{ name: "idx_region", expression: "region", type: "set(100)", granularity: 4 }],
+  roles: { eventTime: "day", entityKeys: ["order_id"] },
+  columns: {
+    order_id: t.UInt64,
+    day: t.Date,
+    region: t.LowCardinality(t.String),
+    amount: t.Float64,
+    updated_at: t.DateTime64(3, "UTC"),
+  },
+});
+
+console.log(orders.toDDL({ ifNotExists: true }));
+console.log(orders.filter((r) => r.region.eq("US")).limit(10).sql().format());
+\`\`\`
+
+Supported engines: \`MergeTree\`, \`ReplacingMergeTree\`, \`SummingMergeTree\`, \`AggregatingMergeTree\`, \`CollapsingMergeTree\`, \`VersionedCollapsingMergeTree\`, and \`Memory\`. Column references in \`orderBy\`, \`primaryKey\`, \`codecs\`, and \`roles\` are validated statically and at runtime (\`E-NAME\`), and every identifier is L8-quoted.
+
+## 2. Plan Safe Migrations (\`planMigration\`)
+
+Compare two \`CatalogSnapshot\`s or two \`DefinedTable[]\` arrays with \`planMigration(prev, next, options?)\`:
+
+- **Safe additive operations** (\`CREATE DATABASE\`, \`CREATE TABLE\`, \`ADD COLUMN\`, safe widening/comment/codec \`MODIFY COLUMN\`, \`ADD CONSTRAINT\`/\`INDEX\`/\`PROJECTION\`) are emitted in \`plan.statements\` and \`plan.sql\`.
+- **Destructive operations** (\`DROP TABLE\`, \`DROP COLUMN\`, narrowing \`MODIFY COLUMN\`, key-column nullability changes, \`DROP INDEX\`/\`PROJECTION\`/\`CONSTRAINT\`) are **blocked by default** in \`plan.blocked\` until \`{ allowDestructive: true }\` is explicitly passed.
+- **Non-ALTERable physical changes** (engine, sorting key, primary key, partition key, view/dictionary changes) are surfaced in \`plan.advisories\`.
+
+\`\`\`ts
+import { planMigration } from "@chdf/chdf/ddl";
+
+const plan = planMigration([ordersV1], [ordersV2]);
+console.log(plan.sql);       // safe ADD COLUMN / MODIFY COLUMN statements
+console.log(plan.blocked);   // blocked destructive changes requiring allowDestructive: true
+console.log(plan.advisories);
+\`\`\`
+
+## 3. Cloud-to-Local Seeding (\`snapshotToDdl\`, \`seedCatalog\`, \`localConn.seedCatalog\`)
+
+ClickHouse Cloud and clustered deployments use \`SharedMergeTree\`, \`ReplicatedMergeTree\`, or \`Distributed\` engines that cannot be created unchanged on a single-node local \`chdb\` instance. \`snapshotToDdl()\` (powered by \`mapToLocalEngine()\`) converts them automatically to local \`MergeTree\`-family equivalents so any pulled \`catalog.json\` stands up an instant local twin:
+
+\`\`\`ts
+import { connectLocal } from "@chdf/chdf/chdb";
+import { seedCatalog, snapshotFromTables, snapshotToDdl } from "@chdf/chdf/ddl";
+
+const snapshot = snapshotFromTables([orders]);
+const ddlPlan = snapshotToDdl(snapshot, { localEngines: true });
+console.log(ddlPlan.sql);
+
+// Dry-run anywhere (zero I/O):
+const dry = await seedCatalog({}, snapshot, { dryRun: true });
+
+// Or seed directly on an embedded LocalConnection (auto-refreshes ch.db):
+const ch = await connectLocal();
+try {
+  await ch.seedCatalog(snapshot);
+  await ch.insert(orders, [
+    { order_id: 1n, day: "2026-01-10", region: "US", amount: 99.5, updated_at: "2026-01-10T12:00:00.000Z" },
+  ]);
+  (await ch.attach(orders).collect()).show();
+} finally {
+  await ch.disconnect();
+}
+\`\`\`
+
+## 4. CLI Workflow (\`chdf migrate\` & \`chdf seed\`)
+
+\`\`\`bash
+# Preview migration SQL between two pulled snapshots (or live URL / DDL file):
+npx @chdf/chdf migrate --from prev-catalog.json --to next-catalog.json
+
+# Apply safe additive migrations against a target server (add --allow-destructive to include drops):
+npx @chdf/chdf migrate --from prev-catalog.json --to next-catalog.json --apply --url "$CHDF_URL"
+
+# Seed empty local chdb or dev ClickHouse tables straight from a production catalog.json:
+npx @chdf/chdf seed --catalog catalog.json --local --path ./local-dev-db
+\`\`\`
+
+- See the end-to-end runnable example: [Schema-as-Code DDL & Writes](/examples/ddl-and-writes).
+- Full API reference: [\`@chdf/chdf/ddl\`](/api/ddl).
+`,
+  );
+
+  write(
+    "guide/sealed-rest-streaming-react.md",
+    `# Sealed JSON/NDJSON REST, Streaming, Cursors & React
+
+Ship compiler-free, content-addressed ClickHouse endpoints that serve both typed \`SealedClient\` apps and plain JSON/NDJSON REST consumers, stream incremental \`RowBinary\` batches, paginate deterministically with keyset cursors, and drop straight into TanStack Query, SWR, and React 19 \`use()\`.
+
+## 1. Parameterized Keyset Cursors (\`Frame.after\`, \`encodeCursor\`, \`decodeCursor\`)
+
+Offset pagination (\`LIMIT ... OFFSET ...\`) degrades on large MergeTree tables and drifts under concurrent inserts. Use \`.sortBy(...).after(cursor)\` to compile S2-aware null-safe lexicographic keyset predicates — accepting either a literal/token cursor or \`param.optional()\` slots that freeze cleanly with \`seal()\`:
+
+\`\`\`ts
+import { decodeCursor, encodeCursor, param, t, tableRef } from "@chdf/chdf";
+
+const events = tableRef("analytics", "events", {
+  seq: t.UInt64,
+  event_id: t.UInt64,
+  kind: t.String,
+});
+
+export const eventsPage = events
+  .select("seq", "event_id", "kind")
+  .sortBy("seq", "event_id")
+  .after({
+    seq: param.optional("after_seq", t.UInt64),
+    event_id: param.optional("after_id", t.UInt64),
+  })
+  .limit(50);
+
+// Lossless base64url cursor tokens (preserves bigint, Date, DecimalValue, InstantValue, DateValue):
+const token = encodeCursor({ seq: 100n, event_id: 9007199254740994n });
+const decoded = decodeCursor(token);
+// Any fetched Table also exposes table.nextCursor(["seq", "event_id"]) -> string | null
+\`\`\`
+
+Both \`encodeCursor\` and \`decodeCursor\` are re-exported from [\`@chdf/chdf/sealed\`](/api/sealed) with zero compiler weight for browser bundles.
+
+## 2. Sealed JSON & NDJSON REST Negotiation (\`createSealedHandler\`)
+
+[\`@chdf/chdf/sealed\`](/api/sealed)'s Web-Fetch gateway serves the exact same sealed endpoint to binary \`SealedClient\` callers **and** standard HTTP/REST clients (\`curl\`, Grafana, webhooks, mobile apps) via content negotiation:
+
+- **Lossless JSON (\`Accept: application/json\` or \`?format=json\`):** Returns \`{ columns, rows, rowCount, meta }\` decoded from \`RowBinaryWithNamesAndTypes\` via \`toSerializableRows()\` so 64-bit integers and \`Decimal\` values never lose precision to IEEE-754 floats.
+- **Streaming NDJSON (\`Accept: application/x-ndjson\` or \`?format=ndjson\`):** Streams one JSON object per line incrementally as ClickHouse chunks arrive.
+- **Cache safety:** Always emits \`Vary: Accept\`, keys the bounded in-handler LRU \`cache\` by response format, and enforces \`maxResponseBytes\` on both upstream binary bodies and encoded JSON/NDJSON payloads.
+
+\`\`\`ts
+import { createSealedHandler } from "@chdf/chdf/sealed";
+
+export const handler = createSealedHandler(endpoints, {
+  url: process.env.CLICKHOUSE_URL!,
+  cacheableGet: true,
+  cache: { maxEntries: 256, maxBytes: 16 * 1024 * 1024 },
+  cors: true,
+});
+\`\`\`
+
+\`\`\`bash
+# Query the sealed endpoint directly with curl as JSON or streaming NDJSON:
+curl -H "Accept: application/json" "https://api.example.com/chdf/eventsPage?after_seq=100&after_id=9007199254740994"
+curl -H "Accept: application/x-ndjson" "https://api.example.com/chdf/eventsPage"
+\`\`\`
+
+## 3. Incremental \`RowBinary\` Streaming (\`SealedClient.stream()\`)
+
+When running without the optional [\`@chdf/chdf/arrow\`](/api/arrow) codec (or when sealed with \`format: "row_binary"\`), \`SealedClient.stream()\` decodes \`RowBinaryWithNamesAndTypes\` chunks progressively as network frames arrive — reducing time-to-first-row while preserving \`maxResultRows\`, \`maxResultBytes\`, and mid-stream \`__exception__\` checks (\`L6\`):
+
+\`\`\`ts
+import { createSealedClient } from "@chdf/chdf/sealed";
+
+const client = createSealedClient(manifest, { url: "/api/chdf" });
+for await (const chunk of client.stream("eventsPage")) {
+  console.log(\`Received \${chunk.numRows} rows\`);
+}
+\`\`\`
+
+## 4. Zero-Dependency React, TanStack Query, SWR & Suspense (\`@chdf/chdf/react\`)
+
+[\`@chdf/chdf/react\`](/api/react) ships zero React runtime imports, zero compiler code, and zero Arrow bytes (~4.9 kB gzipped). Its pure structural factories plug straight into TanStack Query v5, SWR, and React 19 \`use()\`:
+
+\`\`\`ts
+import { decodeCursor } from "@chdf/chdf/sealed";
+import {
+  createSealedResource,
+  sealedInfiniteQueryOptions,
+  sealedQueryKey,
+  sealedQueryOptions,
+} from "@chdf/chdf/react";
+
+// 1. Deterministic JSON-safe cache keys (sorted params, tags bigint/Date/Decimal):
+const key = sealedQueryKey("eventsSummary", { tenant: "acme" });
+
+// 2. TanStack Query v5 useQuery(...) / SWR compatible descriptor:
+const summaryOptions = sealedQueryOptions(client, "eventsSummary", undefined, {
+  staleTime: 30_000,
+});
+
+// 3. TanStack Query v5 useInfiniteQuery(...) cursor pagination descriptor:
+const feedOptions = sealedInfiniteQueryOptions(client, "eventsPage", {
+  cursorKeys: ["seq", "event_id"],
+  mapCursorParams: (token) => {
+    if (!token) return undefined;
+    const c = decodeCursor(token);
+    return { after_seq: c["seq"]!, after_id: c["event_id"]! };
+  },
+});
+
+// 4. Lazy L10-pure Suspense / React 19 use(resource.promise) resource:
+const summaryResource = createSealedResource(client, "eventsSummary");
+\`\`\`
+
+## 5. Expanded Domain Pack Macros (\`ops\`, \`otel\`, \`genai\`, \`analytics\`)
+
+All 9 Wave D4 domain pack transforms support both direct and curried \`.pipe()\` calling, propagate semantic roles, and run cleanly in \`loadPlan({ mode: "safe" })\`:
+
+| Pack | New Transforms | Focus |
+| :-- | :-- | :-- |
+| [\`@chdf/chdf/packs/ops\`](/packs/ops) | \`ops.replicaHealth\`, \`ops.diskCacheHealth\`, \`ops.dictionaryHealth\` | Replication lag & queue checks, filesystem cache hit rates, dictionary memory & load status |
+| [\`@chdf/chdf/packs/otel\`](/packs/otel) | \`otel.counterRate\`, \`otel.histogramQuantiles\` | Counter-reset-safe per-second rates and bucketed histogram quantile estimates |
+| [\`@chdf/chdf/packs/genai\`](/packs/genai) | \`genai.retrievalMetrics\`, \`genai.conversationSummary\` | RAG retrieval recall/latency quality and multi-turn conversation cost/token rollups |
+| [\`@chdf/chdf/packs/analytics\`](/packs/analytics) | \`analytics.userPaths\`, \`analytics.cohortLtv\` | Ordered N-step user event path discovery and cumulative cohort lifetime value |
+
+- See the end-to-end runnable example: [Sealed REST, Cursors & React](/examples/react-sealed-cursors).
+- Full API references: [\`@chdf/chdf/sealed\`](/api/sealed) and [\`@chdf/chdf/react\`](/api/react).
 `,
   );
 
   // CLI Reference extracted live from `src/cli.ts`
-  const cliCommands = ["init", "pull", "diff", "info", "describe", "head", "run", "explain", "top", "audit", "check", "seal", "doctor", "guide"] as const;
+  const cliCommands = [
+    "init",
+    "pull",
+    "diff",
+    "migrate",
+    "seed",
+    "info",
+    "describe",
+    "head",
+    "query",
+    "repl",
+    "mcp",
+    "run",
+    "explain",
+    "top",
+    "audit",
+    "check",
+    "seal",
+    "doctor",
+    "guide",
+  ] as const;
   const globalHelp = getCliHelp(["--help"]);
   const cmdSections = cliCommands.map((cmd) => {
     const usage = getCliHelp([cmd, "--help"]);
@@ -1280,7 +1967,7 @@ Freeze reviewed queries at build time with \`seal()\` / \`chdf seal\` targeting 
     "guide/cli.md",
     `# CLI Reference
 
-Run via installed binary \`chdf <command>\` or \`npx @chdf/chdf <command>\`. Output captured directly from \`src/cli.ts\`.
+Run via installed binary \`chdf <command>\` or \`npx @chdf/chdf <command>\`. Output captured directly from \`src/cli.ts\` across all ${cliCommands.length} commands.
 
 ## Global Usage
 
@@ -1683,7 +2370,7 @@ ${advisoryEntries.map(([code, e]) => `| [\`${code}\`](/errors/${code}) | ${escap
     "examples/node-quickstart.md",
     `# Node.js Quickstart (\`play.clickhouse.com\`)
 
-Typed query compilation against offline \`catalog.json\` + \`catalog.d.ts\` and live execution against [ClickHouse Playground](https://play.clickhouse.com).
+Typed query compilation against a single-file \`catalog.ts\` module (\`connectCatalog\`, \`db\`, \`compiled.format()\`, \`table.show()\`) and live execution against [ClickHouse Playground](https://play.clickhouse.com).
 
 ## \`examples/node-quickstart/index.ts\`
 
@@ -1691,8 +2378,50 @@ Typed query compilation against offline \`catalog.json\` + \`catalog.d.ts\` and 
 ${readExample("node-quickstart/index.ts")}
 \`\`\`
 
-- Generate \`catalog.json\` (+ default \`catalog.d.ts\`) or a single-file \`catalog.ts\` via \`npx @chdf/chdf pull --out catalog.json\`, \`npx @chdf/chdf pull --module catalog.ts\`, or \`npx @chdf/chdf init\`.
+- Generate a single-file \`catalog.ts\` module via \`npx @chdf/chdf pull --url https://play.clickhouse.com --user play --module catalog.ts\` (or scaffold offline via \`npx @chdf/chdf init\`).
 - Source directory: [\`examples/node-quickstart/\`](https://github.com/DevinRB/chdf/tree/main/examples/node-quickstart).
+`,
+  );
+
+  write(
+    "examples/mcp-analytics-agent.md",
+    `${adaptRepoMarkdown(readExample("mcp-analytics-agent/README.md"), "examples/mcp-analytics-agent/README.md")}
+
+## \`examples/mcp-analytics-agent/index.ts\`
+
+\`\`\`ts
+${readExample("mcp-analytics-agent/index.ts")}
+\`\`\`
+
+- Source directory: [\`examples/mcp-analytics-agent/\`](https://github.com/DevinRB/chdf/tree/main/examples/mcp-analytics-agent).
+`,
+  );
+
+  write(
+    "examples/ddl-and-writes.md",
+    `${adaptRepoMarkdown(readExample("ddl-and-writes/README.md"), "examples/ddl-and-writes/README.md")}
+
+## \`examples/ddl-and-writes/index.ts\`
+
+\`\`\`ts
+${readExample("ddl-and-writes/index.ts")}
+\`\`\`
+
+- Source directory: [\`examples/ddl-and-writes/\`](https://github.com/DevinRB/chdf/tree/main/examples/ddl-and-writes).
+`,
+  );
+
+  write(
+    "examples/react-sealed-cursors.md",
+    `${adaptRepoMarkdown(readExample("react-sealed-cursors/README.md"), "examples/react-sealed-cursors/README.md")}
+
+## \`examples/react-sealed-cursors/index.ts\`
+
+\`\`\`ts
+${readExample("react-sealed-cursors/index.ts")}
+\`\`\`
+
+- Source directory: [\`examples/react-sealed-cursors/\`](https://github.com/DevinRB/chdf/tree/main/examples/react-sealed-cursors).
 `,
   );
 
@@ -1750,7 +2479,7 @@ ${readExample("cloudflare-worker/wrangler.toml")}
     "examples/chdb-parquet.md",
     `# Embedded \`chdb\` over Local Parquet
 
-Run ClickHouse queries in-process over local Parquet files with \`@chdf/chdf/chdb\` and \`@chdf/chdf/sources\`.
+Run ClickHouse queries in-process over local Parquet files and in-memory rows using zero-schema \`ch.file()\` auto-DESCRIBE, \`fromRows()\` auto-hydration, \`compiled.format()\`, and \`table.show()\` with \`@chdf/chdf/chdb\`, \`@chdf/chdf/io\`, and \`@chdf/chdf/sources\`.
 
 ## \`examples/chdb-parquet/index.ts\`
 
@@ -1766,7 +2495,7 @@ ${readExample("chdb-parquet/index.ts")}
     "examples/arrow-python.md",
     `# Apache Arrow IPC to Python (\`pyarrow\` / \`polars\` / \`pandas\`)
 
-Export any materialized \`chdf\` \`Table\` via \`table.toArrow()\` (Arrow IPC Stream) and load it zero-copy in Python.
+Auto-hydrate plain JS rows via \`fromRows()\` + \`toLocal()\` (or query ClickHouse live), preview formatted SQL and tables via \`compiled.format()\` / \`table.show()\`, and export zero-copy Apache Arrow IPC Stream bytes via \`table.toArrow()\` for Python.
 
 ## 1. TypeScript Arrow Export (\`export-arrow.ts\`)
 
@@ -1990,10 +2719,15 @@ Instead of exposing ad-hoc SQL builders in an API route, seal your named queries
       text: "Guide",
       items: [
         { text: "5-Minute Quickstart", link: "/guide/quickstart" },
+        { text: "Zero-Schema Auto-Hydration", link: "/guide/auto-hydration" },
+        { text: "Core Concepts", link: "/guide/concepts" },
+        { text: "Guardrailed AI & MCP", link: "/guide/mcp-and-ai" },
+        { text: "Writes, Refreshable MVs & Backfills", link: "/guide/writes-and-materialized-views" },
+        { text: "Schema-as-Code DDL & Migrations", link: "/guide/ddl-and-migrations" },
+        { text: "Sealed REST, Streaming & React", link: "/guide/sealed-rest-streaming-react" },
         { text: "Object Storage & Iceberg", link: "/guide/object-storage-and-iceberg" },
         { text: "Cloud & Bitemporal Cookbook", link: "/guide/cloud-bitemporal-cookbook" },
         { text: "Migrating from Raw SQL", link: "/guide/migration-from-sql" },
-        { text: "Core Concepts", link: "/guide/concepts" },
         { text: "CLI Reference", link: "/guide/cli" },
         { text: "Laws & Semantic Rules", link: "/guide/laws" },
         { text: "IDE & TypeScript 7", link: "/guide/ide" },
@@ -2010,6 +2744,9 @@ Instead of exposing ad-hoc SQL builders in an API route, seal your named queries
       items: [
         { text: "Overview", link: "/examples/" },
         { text: "Node.js Quickstart", link: "/examples/node-quickstart" },
+        { text: "Guardrailed MCP Analytics Agent", link: "/examples/mcp-analytics-agent" },
+        { text: "Schema-as-Code DDL & Writes", link: "/examples/ddl-and-writes" },
+        { text: "Sealed REST, Cursors & React", link: "/examples/react-sealed-cursors" },
         { text: "S3, R2, S3 Tables & Iceberg", link: "/examples/object-storage" },
         { text: "Next.js Sealed Gateway", link: "/examples/nextjs-sealed-gateway" },
         { text: "Cloudflare Worker", link: "/examples/cloudflare-worker" },

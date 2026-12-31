@@ -135,11 +135,15 @@ test("L19 [fixture]: VitePress docs generator and build cover all 20 subpaths, 7
 
   const exampleSlugs = [
     "node-quickstart",
+    "mcp-analytics-agent",
+    "ddl-and-writes",
+    "react-sealed-cursors",
     "nextjs-sealed-gateway",
     "cloudflare-worker",
     "chdb-parquet",
     "arrow-python",
     "grafana-and-dbt",
+    "object-storage",
   ];
   const examplesIndexMd = read("site/generated/examples/index.md");
   for (const slug of exampleSlugs) {
@@ -147,15 +151,70 @@ test("L19 [fixture]: VitePress docs generator and build cover all 20 subpaths, 7
     assert.ok(existsSync(resolve(rootDir, `site/generated/examples/${slug}.md`)), `missing examples/${slug}.md`);
   }
 
-  // M-35 (#671): generated guide & pack docs stay in sync with 0.4.0-beta.1
+  // M-35 (#671) + Wave E4 (#737): generated guide, CLI, sidebar & pack docs stay in sync with Waves B–D
+  const allCliCommands = [
+    "init",
+    "pull",
+    "diff",
+    "migrate",
+    "seed",
+    "seal",
+    "check",
+    "doctor",
+    "info",
+    "describe",
+    "head",
+    "run",
+    "query",
+    "repl",
+    "mcp",
+    "explain",
+    "top",
+    "audit",
+    "guide",
+  ];
   const quickstartMd = read("site/generated/guide/quickstart.md");
-  assert.match(quickstartMd, /`diff`/);
-  assert.match(quickstartMd, /`explain`/);
   const cliMd = read("site/generated/guide/cli.md");
-  assert.ok(cliMd.includes("## `chdf diff`"), "guide/cli.md missing `chdf diff` section");
-  assert.ok(cliMd.includes("## `chdf explain`"), "guide/cli.md missing `chdf explain` section");
+  for (const cmd of allCliCommands) {
+    assert.ok(quickstartMd.includes(`\`${cmd}\``), `guide/quickstart.md missing CLI command \`${cmd}\``);
+    assert.ok(cliMd.includes(`## \`chdf ${cmd}\``), `guide/cli.md missing \`chdf ${cmd}\` section`);
+  }
+  assert.doesNotMatch(quickstartMd, /\bnpx\s+chdf\b/, "guide/quickstart.md must not use unscoped npx chdf");
+  assert.doesNotMatch(cliMd, /\bnpx\s+chdf\b/, "guide/cli.md must not use unscoped npx chdf");
+
+  const waveGuideSlugs = [
+    "auto-hydration",
+    "mcp-and-ai",
+    "writes-and-materialized-views",
+    "ddl-and-migrations",
+    "sealed-rest-streaming-react",
+  ];
+  const sidebarJson = read("site/generated/sidebar.json");
+  for (const slug of waveGuideSlugs) {
+    assert.ok(existsSync(resolve(rootDir, `site/generated/guide/${slug}.md`)), `missing guide/${slug}.md`);
+    assert.ok(sidebarJson.includes(`"/guide/${slug}"`), `sidebar.json missing /guide/${slug}`);
+    const md = read(`site/generated/guide/${slug}.md`);
+    assert.doesNotMatch(md, /\bnpx\s+chdf\b/, `guide/${slug}.md must not use unscoped npx chdf`);
+  }
+  for (const slug of exampleSlugs) {
+    assert.ok(sidebarJson.includes(`"/examples/${slug}"`), `sidebar.json missing /examples/${slug}`);
+  }
+
   const conceptsMd = read("site/generated/guide/concepts.md");
-  for (const term of ["toLocal(rows", "quantiles", "topK", "windowFunnel", "latestBy()", "asofJoin(right, opts?)"]) {
+  for (const term of [
+    "toLocal(rows",
+    "quantiles",
+    "topK",
+    "windowFunnel",
+    "latestBy()",
+    "asofJoin(right, opts?)",
+    "@chdf/chdf/mcp",
+    "@chdf/chdf/ddl",
+    "@chdf/chdf/react",
+    ".after(cursor)",
+    "Connection.insert",
+    "synthesizeBackfill",
+  ]) {
     assert.ok(conceptsMd.includes(term), `guide/concepts.md missing ${term}`);
   }
   const migrationMd = read("site/generated/guide/migration-from-sql.md");
@@ -172,6 +231,12 @@ test("L19 [fixture]: VitePress docs generator and build cover all 20 subpaths, 7
     assert.ok(existsSync(resolve(rootDir, "site/dist/errors/index.html")), "site/dist/errors/index.html missing");
     assert.ok(existsSync(resolve(rootDir, "site/dist/api/index.html")), "site/dist/api/index.html missing");
     assert.ok(existsSync(resolve(rootDir, "site/dist/examples/index.html")), "site/dist/examples/index.html missing");
+    for (const slug of waveGuideSlugs) {
+      assert.ok(
+        existsSync(resolve(rootDir, `site/dist/guide/${slug}.html`)),
+        `built HTML missing for guide ${slug}: site/dist/guide/${slug}.html`,
+      );
+    }
     for (const slug of exampleSlugs) {
       assert.ok(
         existsSync(resolve(rootDir, `site/dist/examples/${slug}.html`)),

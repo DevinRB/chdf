@@ -31,9 +31,20 @@ function collectOfflineRunnableExamples(): string[] {
       }
     }
   }
-  const mvSynthesis = join(EXAMPLES_DIR, "grafana-and-dbt/mv-synthesis.ts");
-  if (existsSync(mvSynthesis)) {
-    out.push(mvSynthesis);
+  const runnableFiles = [
+    "arrow-python/export-arrow.ts",
+    "chdb-parquet/index.ts",
+    "ddl-and-writes/index.ts",
+    "grafana-and-dbt/mv-synthesis.ts",
+    "mcp-analytics-agent/index.ts",
+    "node-quickstart/index.ts",
+    "react-sealed-cursors/index.ts",
+  ];
+  for (const rel of runnableFiles) {
+    const full = join(EXAMPLES_DIR, rel);
+    if (existsSync(full)) {
+      out.push(full);
+    }
   }
   return out.sort();
 }
