@@ -251,8 +251,9 @@ const preserveArrowSideEffectPlugin: Plugin = {
       "./sources.ts": "./sources.js",
       "./packs/ops.ts": "./packs/ops.js",
       "./mcp.ts": "./mcp.js",
+      "./ddl.ts": "./ddl.js",
     };
-    b.onResolve({ filter: /^\.\/(?:io|guide|guide-packs|seal|chdb|sources|mcp|packs\/ops)\.ts$/ }, (args) => {
+    b.onResolve({ filter: /^\.\/(?:io|guide|guide-packs|seal|chdb|sources|mcp|ddl|packs\/ops)\.ts$/ }, (args) => {
       if (!args.importer.endsWith("/src/cli.ts") && !args.importer.endsWith("\\src\\cli.ts")) return null;
       const mapped = CLI_ROOT_SUBPATHS[args.path];
       return mapped ? { path: mapped, external: true } : null;
@@ -1383,6 +1384,251 @@ export declare function executeLlmToolCall(
 ): Promise<LlmToolCallExecutionResult>;
 `,
   );
+
+  // 14. \`chdf/ddl\`
+  writeFileSync(
+    resolve(DIST, "ddl.d.ts"),
+    `import type {
+  CatalogSnapshot,
+  Frame,
+  Roles,
+  SchemaOfSpec,
+  SchemaSpec,
+  ScopedRoles,
+  TableInfo,
+} from "./contracts.js";
+
+export type TableEngineName =
+  | "MergeTree"
+  | "ReplacingMergeTree"
+  | "SummingMergeTree"
+  | "AggregatingMergeTree"
+  | "CollapsingMergeTree"
+  | "VersionedCollapsingMergeTree"
+  | "Memory";
+
+export type TableEngineSpec =
+  | { readonly name: "MergeTree" }
+  | { readonly name: "ReplacingMergeTree"; readonly version?: string; readonly isDeleted?: string }
+  | { readonly name: "SummingMergeTree"; readonly columns?: readonly string[] }
+  | { readonly name: "AggregatingMergeTree" }
+  | { readonly name: "CollapsingMergeTree"; readonly sign: string }
+  | { readonly name: "VersionedCollapsingMergeTree"; readonly sign: string; readonly version: string }
+  | { readonly name: "Memory" };
+
+export interface TableColumnDefault {
+  readonly kind: "DEFAULT" | "MATERIALIZED" | "ALIAS";
+  readonly expression: string;
+}
+
+export interface TableConstraintSpec {
+  readonly name: string;
+  readonly kind?: "check" | "assume";
+  readonly expression: string;
+}
+
+export interface TableSkipIndexSpec {
+  readonly name: string;
+  readonly expression: string;
+  readonly type: string;
+  readonly granularity?: number;
+}
+
+export interface TableProjectionSpec {
+  readonly name: string;
+  readonly select?: string;
+  readonly groupBy?: readonly string[];
+  readonly orderBy: readonly string[];
+}
+
+export interface DefineTableSpec<S extends SchemaSpec = SchemaSpec> {
+  readonly database: string;
+  readonly name: string;
+  readonly columns: S;
+  readonly engine?: TableEngineName | TableEngineSpec;
+  readonly orderBy?: string | readonly string[];
+  readonly primaryKey?: string | readonly string[];
+  readonly partitionBy?: string;
+  readonly sampleBy?: string;
+  readonly ttl?: string;
+  readonly codecs?: Readonly<Partial<Record<keyof S & string, string>>>;
+  readonly defaults?: Readonly<Partial<Record<keyof S & string, string | TableColumnDefault>>>;
+  readonly comments?: Readonly<Partial<Record<keyof S & string, string>>>;
+  readonly constraints?: readonly TableConstraintSpec[];
+  readonly indexes?: readonly TableSkipIndexSpec[];
+  readonly projections?: readonly TableProjectionSpec[];
+  readonly settings?: Readonly<Record<string, string | number | boolean>>;
+  readonly tableComment?: string;
+  readonly roles?: ScopedRoles<keyof S & string>;
+}
+
+export interface NormalizedTableDef {
+  readonly database: string;
+  readonly name: string;
+  readonly columns: readonly {
+    readonly name: string;
+    readonly typeText: string;
+    readonly codec?: string;
+    readonly default?: TableColumnDefault;
+    readonly comment?: string;
+  }[];
+  readonly engine: TableEngineSpec;
+  readonly orderBy: readonly string[];
+  readonly primaryKey: readonly string[];
+  readonly partitionBy?: string;
+  readonly sampleBy?: string;
+  readonly ttl?: string;
+  readonly constraints: readonly { readonly name: string; readonly kind: "check" | "assume"; readonly expression: string }[];
+  readonly indexes: readonly TableSkipIndexSpec[];
+  readonly projections: readonly TableProjectionSpec[];
+  readonly settings: Readonly<Record<string, string | number | boolean>>;
+  readonly tableComment?: string;
+  readonly roles?: Roles;
+}
+
+export interface ToDdlOptions {
+  readonly ifNotExists?: boolean;
+  readonly onCluster?: string;
+}
+
+export interface DefinedTable<S extends SchemaSpec = SchemaSpec> extends Frame<SchemaOfSpec<S>> {
+  readonly database: string;
+  readonly table: string;
+  readonly tableDef: NormalizedTableDef;
+  toDDL(options?: ToDdlOptions): string;
+  toTableInfo(): TableInfo;
+}
+
+export interface SnapshotFromTablesOptions {
+  readonly pulledAt?: string;
+  readonly serverVersion?: string;
+}
+
+export interface SnapshotToDdlOptions {
+  readonly localEngines?: boolean;
+  readonly ifNotExists?: boolean;
+  readonly databases?: readonly string[];
+  readonly targetDatabase?: string;
+  readonly onCluster?: string;
+  readonly fallbackEngine?: TableEngineName;
+}
+
+export interface SnapshotDdlPlan {
+  readonly statements: readonly string[];
+  readonly sql: string;
+  readonly databases: readonly string[];
+  readonly tables: readonly string[];
+  readonly dictionaries: readonly string[];
+  readonly skipped: readonly { readonly name: string; readonly reason: string }[];
+}
+
+export type MigrationOperationKind =
+  | "create_database"
+  | "create_table"
+  | "add_column"
+  | "modify_column"
+  | "add_constraint"
+  | "add_index"
+  | "add_projection"
+  | "drop_constraint"
+  | "drop_index"
+  | "drop_projection"
+  | "modify_column_narrowing"
+  | "drop_column"
+  | "drop_table";
+
+export interface MigrationStatement {
+  readonly kind: MigrationOperationKind;
+  readonly target: string;
+  readonly sql: string;
+  readonly destructive: boolean;
+}
+
+export type MigrationAdvisoryKind =
+  | "drop_table"
+  | "drop_column"
+  | "drop_index"
+  | "drop_projection"
+  | "drop_constraint"
+  | "narrowing_column"
+  | "engine_change"
+  | "sorting_key_change"
+  | "primary_key_change"
+  | "partition_key_change"
+  | "sampling_key_change"
+  | "dictionary_change"
+  | "view_change";
+
+export interface MigrationAdvisory {
+  readonly kind: MigrationAdvisoryKind;
+  readonly target: string;
+  readonly reason: string;
+  readonly sql?: string;
+}
+
+export interface PlanMigrationOptions {
+  readonly allowDestructive?: boolean;
+  readonly ifNotExists?: boolean;
+  readonly localEngines?: boolean;
+  readonly onCluster?: string;
+  readonly databases?: readonly string[];
+}
+
+export interface MigrationPlan {
+  readonly fromVersion: string;
+  readonly toVersion: string;
+  readonly statements: readonly string[];
+  readonly operations: readonly MigrationStatement[];
+  readonly blocked: readonly MigrationAdvisory[];
+  readonly advisories: readonly MigrationAdvisory[];
+  readonly sql: string;
+  readonly hasChanges: boolean;
+  readonly hasDestructive: boolean;
+  readonly diff: unknown;
+}
+
+export interface DdlExecutable {
+  exec?(statement: string): Promise<unknown> | unknown;
+  queryAsync?(sql: string, opts?: { readonly format?: string }): Promise<unknown>;
+  query?(sql: string, format?: string): unknown;
+  execute?(request: unknown): Promise<{ readonly batches: AsyncIterable<Uint8Array> }>;
+}
+
+export interface SeedCatalogOptions extends SnapshotToDdlOptions {
+  readonly dryRun?: boolean;
+}
+
+export interface SeedCatalogResult {
+  readonly statements: readonly string[];
+  readonly executed: number;
+  readonly databases: readonly string[];
+  readonly tables: readonly string[];
+  readonly dictionaries: readonly string[];
+  readonly skipped: readonly { readonly name: string; readonly reason: string }[];
+}
+
+export type MigrationInput = CatalogSnapshot | readonly DefinedTable<any>[];
+
+export declare function mapToLocalEngine(engine: string): string;
+export declare function defineTable<S extends SchemaSpec>(spec: DefineTableSpec<S>): DefinedTable<S>;
+export declare function snapshotFromTables(
+  tables: readonly DefinedTable<any>[],
+  options?: SnapshotFromTablesOptions,
+): CatalogSnapshot;
+export declare function snapshotToDdl(snapshot: CatalogSnapshot, options?: SnapshotToDdlOptions): SnapshotDdlPlan;
+export declare function planMigration(
+  prevInput: MigrationInput,
+  nextInput: MigrationInput,
+  options?: PlanMigrationOptions,
+): MigrationPlan;
+export declare function executeDdlStatements(conn: unknown, statements: readonly string[]): Promise<number>;
+export declare function seedCatalog(
+  conn: unknown,
+  snapshot: CatalogSnapshot,
+  options?: SeedCatalogOptions,
+): Promise<SeedCatalogResult>;
+`,
+  );
 }
 
 const SEALED_FORBIDDEN_COMPILER = [
@@ -1428,6 +1674,7 @@ export async function buildDist(): Promise<{
       sources: resolve(ROOT, "src/sources.ts"),
       io: resolve(ROOT, "src/io.ts"),
       mcp: resolve(ROOT, "src/mcp.ts"),
+      ddl: resolve(ROOT, "src/ddl.ts"),
       cli: resolve(ROOT, "src/cli.ts"),
     },
     outdir: DIST,
@@ -1541,6 +1788,19 @@ export async function buildDist(): Promise<{
   }
   if (badMcpArrow.length > 0) {
     throw new Error(`dist/mcp.js pulled in Arrow/Flechette modules: ${badMcpArrow.join(", ")}`);
+  }
+
+  const ddlGraph = walkGraph("dist/ddl.js");
+  const badDdlNode = [...ddlGraph.externals].filter((p) => p.startsWith("node:"));
+  const badDdlArrow = [
+    ...[...ddlGraph.inputs].filter((inp) => inp.endsWith("src/arrow.ts") || /flechette/i.test(inp)),
+    ...[...ddlGraph.externals].filter((p) => p === "./arrow.js" || /arrow|flechette/i.test(p)),
+  ];
+  if (badDdlNode.length > 0) {
+    throw new Error(`dist/ddl.js pulled in Node built-ins: ${badDdlNode.join(", ")}`);
+  }
+  if (badDdlArrow.length > 0) {
+    throw new Error(`dist/ddl.js pulled in Arrow/Flechette modules: ${badDdlArrow.join(", ")}`);
   }
 
   return { files: Object.keys(outputs), sealedCompilerFree, sealedArrowFree };
@@ -1704,6 +1964,7 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
     const sourcesSpecifier = resolve(DIST, "sources.js").replace(/\\/g, "/");
     const ioSpecifier = resolve(DIST, "io.js").replace(/\\/g, "/");
     const mcpSpecifier = resolve(DIST, "mcp.js").replace(/\\/g, "/");
+    const ddlSpecifier = resolve(DIST, "ddl.js").replace(/\\/g, "/");
     const qfSpecifier = resolve(DIST, "packs/qf.js").replace(/\\/g, "/");
     writeFileSync(
       join(tmpDir, "check.ts"),
@@ -1761,6 +2022,19 @@ import {
   type McpServer,
   type McpServerOptions,
 } from ${JSON.stringify(mcpSpecifier)};
+import {
+  defineTable,
+  executeDdlStatements,
+  mapToLocalEngine,
+  planMigration,
+  seedCatalog,
+  snapshotFromTables,
+  snapshotToDdl,
+  type DefinedTable,
+  type MigrationPlan,
+  type SeedCatalogResult,
+  type SnapshotDdlPlan,
+} from ${JSON.stringify(ddlSpecifier)};
 import { sharpe, calmar, bsGreeks, skewness, kurtosis, diff, impliedVol, portfolioReturns, stressGrid, qf, type SharpeOptions, type CalmarOptions, type QfNamespace } from ${JSON.stringify(qfSpecifier)};
 
 const tNow = now();
@@ -1881,7 +2155,21 @@ const mcpCheck = () => {
   const call: LlmToolCall = { name: "list_tables", arguments: {} };
   return [srv2, httpHandler, serveMcpStdio, executeLlmToolCall, tools, call];
 };
-void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck, jsonSchemaCheck, mcpCheck];
+const ddlCheck = () => {
+  const tbl: DefinedTable<{ ts: ReturnType<typeof t.DateTime64>; sym: typeof t.String }> = defineTable({
+    database: "m",
+    name: "e",
+    columns: { ts: t.DateTime64(3), sym: t.String },
+    engine: "MergeTree",
+    orderBy: ["sym", "ts"],
+  });
+  const snap = snapshotFromTables([tbl]);
+  const ddlPlan: SnapshotDdlPlan = snapshotToDdl(snap);
+  const migPlan: MigrationPlan = planMigration(snap, [tbl]);
+  const seedFn: (conn: unknown, s: typeof snap) => Promise<SeedCatalogResult> = seedCatalog;
+  return [tbl, snap, ddlPlan, migPlan, mapToLocalEngine("SharedMergeTree"), executeDdlStatements, seedFn];
+};
+void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck, jsonSchemaCheck, mcpCheck, ddlCheck];
 `,
       "utf8",
     );

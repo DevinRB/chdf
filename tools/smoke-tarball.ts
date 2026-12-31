@@ -1,7 +1,7 @@
 // End-to-end smoke test for the packed `@chdf/chdf` npm release tarball.
 //
 // Verifies in an isolated temporary ESM project (with `--offline` and zero network/runtime deps):
-//   1. All 18 subpath exports in `package.json` resolve and export non-empty runtime values.
+//   1. All 19 subpath exports in `package.json` resolve and export non-empty runtime values.
 //   2. Core DSL compile/bind (`sql()`), source round-trip (`toSource`/`parseSource`), local execution
 //      (`toLocal` + `@chdf/chdf/io`), Arrow IPC (`@chdf/chdf/arrow`), sealing + Web-Fetch handler
 //      (`@chdf/chdf/seal` + `@chdf/chdf/sealed`), docs (`@chdf/chdf/guide` + `@chdf/chdf/guide/packs`),
@@ -97,7 +97,7 @@ const rootPkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as 
   readonly exports: Readonly<Record<string, unknown>>;
 };
 const exportKeys = Object.keys(rootPkg.exports).sort();
-assert.equal(exportKeys.length, 18, `Expected 18 exports in package.json, got ${exportKeys.length}`);
+assert.equal(exportKeys.length, 19, `Expected 19 exports in package.json, got ${exportKeys.length}`);
 
 const work = mkdtempSync(join(realpathSync(tmpdir()), "chdf-smoke-tarball-"));
 try {
@@ -287,6 +287,20 @@ assert.ok(!listedTools.result.tools.some((tool) => tool.name === "query_safe_pla
 const llmTools = mcpMod.toLlmTools({ model: undefined }, { provider: "openai" });
 assert.ok(Array.isArray(llmTools) && llmTools.length > 0);
 
+// 10. Schema-as-code DDL, migrations & catalog seeding
+const ddlMod = loaded.get("@chdf/chdf/ddl");
+const defTbl = ddlMod.defineTable({
+  database: "smoke",
+  name: "events",
+  columns: { ts: chdf.t.DateTime64(3), sym: chdf.t.String },
+  engine: "ReplacingMergeTree",
+  orderBy: ["sym", "ts"],
+});
+assert.ok(defTbl.toDDL().includes("CREATE TABLE IF NOT EXISTS"));
+assert.equal(ddlMod.mapToLocalEngine("SharedReplacingMergeTree"), "ReplacingMergeTree");
+const snapTbl = ddlMod.snapshotFromTables([defTbl]);
+assert.equal(ddlMod.planMigration(snapTbl, snapTbl).hasChanges, false);
+
 console.log(JSON.stringify({ subpaths: subpaths.length, chdbOutcome, sqlOk: true, tsPluginOk: true }));
 `,
     "utf8",
@@ -297,9 +311,9 @@ console.log(JSON.stringify({ subpaths: subpaths.length, chdbOutcome, sqlOk: true
     encoding: "utf8",
   }).trim();
   const parsed = JSON.parse(esmOut) as { readonly subpaths: number; readonly chdbOutcome: string };
-  assert.equal(parsed.subpaths, 18);
+  assert.equal(parsed.subpaths, 19);
 
-  // Also test CJS loading (`require()` and `await import()`) across all 18 subpaths in standalone `.cjs` files.
+  // Also test CJS loading (`require()` and `await import()`) across all 19 subpaths in standalone `.cjs` files.
   writeFileSync(
     join(consumer, "smoke-plugin.cjs"),
     `const assert = require("node:assert/strict");
@@ -336,6 +350,7 @@ require("@chdf/chdf/guide/packs");
 const sources = require("@chdf/chdf/sources");
 const chdbMod = require("@chdf/chdf/chdb");
 const mcpMod = require("@chdf/chdf/mcp");
+const ddlMod = require("@chdf/chdf/ddl");
 const tsPlugin = require("@chdf/chdf/ts-plugin");
 
 const trades = chdf.tableRef("market", "trades", {
@@ -396,6 +411,13 @@ assert.equal(typeof mcpMod.createMcpHandler, "function");
 assert.equal(typeof mcpMod.serveMcpStdio, "function");
 assert.equal(typeof mcpMod.toLlmTools, "function");
 assert.equal(typeof mcpMod.executeLlmToolCall, "function");
+assert.equal(typeof ddlMod.defineTable, "function");
+assert.equal(typeof ddlMod.snapshotFromTables, "function");
+assert.equal(typeof ddlMod.mapToLocalEngine, "function");
+assert.equal(typeof ddlMod.snapshotToDdl, "function");
+assert.equal(typeof ddlMod.planMigration, "function");
+assert.equal(typeof ddlMod.executeDdlStatements, "function");
+assert.equal(typeof ddlMod.seedCatalog, "function");
 assert.equal(typeof tsPlugin, "function");
 assert.equal(typeof tsPlugin({ typescript: {} }).create, "function");
 
@@ -415,7 +437,7 @@ async function main() {
     assert.equal(err.code, "E-CAPABILITY");
   }
 
-  // Dynamic await import(...) from CJS across all 18 subpaths shares the same runtime module graph
+  // Dynamic await import(...) from CJS across all 19 subpaths shares the same runtime module graph
   for (const spec of subpaths) {
     const esmMod = await import(spec);
     assert.ok(Object.keys(esmMod).length > 0, \`CJS await import(\${spec}) must be non-empty\`);
@@ -438,7 +460,7 @@ main().catch((err) => {
   );
   const cjsOut = execFileSync(process.execPath, [join(consumer, "smoke-cjs.cjs")], { cwd: consumer, encoding: "utf8" }).trim();
   const cjsParsed = JSON.parse(cjsOut) as { readonly cjsSubpaths: number };
-  assert.equal(cjsParsed.cjsSubpaths, 18);
+  assert.equal(cjsParsed.cjsSubpaths, 19);
 
   // CLI checks via `npx --no-install chdf` from the installed package.
   const helpOut = runNpx(["--no-install", "chdf", "--help"], consumer);
