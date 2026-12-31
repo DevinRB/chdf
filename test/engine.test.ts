@@ -11904,14 +11904,14 @@ test("S8, L4, L9 [fixture]: unionByName() over Nullable(Tuple)/Tuple and Nullabl
         assert.deepEqual(remote.toSerializableRows(), normalizeJson(localRows as readonly Record<string, unknown>[]), `${label} matches toLocal`);
       }
 
-      // JIT execution check via db.run(..., { min_count_to_compile_expression: 0 })
-      const jitNullFirst = db.run(aAgg.unionByName(bSel).sortBy("id"), { min_count_to_compile_expression: 0 });
-      const jitNonNullFirst = db.run(bSel.unionByName(aAgg).sortBy("id"), { min_count_to_compile_expression: 0 });
+      // JIT execution check via conn.attach(...).collect({ settings: { min_count_to_compile_expression: 0 } })
+      const jitNullFirst = (await conn.attach(aAgg.unionByName(bSel).sortBy("id")).collect({ settings: { min_count_to_compile_expression: 0 } })).toSerializableRows();
+      const jitNonNullFirst = (await conn.attach(bSel.unionByName(aAgg).sortBy("id")).collect({ settings: { min_count_to_compile_expression: 0 } })).toSerializableRows();
       assert.deepEqual(jitNullFirst, jitNonNullFirst);
       assert.deepEqual(jitNullFirst, [
-        { id: "1", p: "(10,'hit')", p_same: "(10,'hit')", np: "(10,'hit')", j: '{"k":1}' },
-        { id: "2", p: null, p_same: null, np: null, j: null },
-        { id: "3", p: "(30,'wide')", p_same: "(31,'same')", np: "(30,'wide')", j: '{"k":3}' },
+        { id: 1, p: [10, "hit"], p_same: [10, "hit"], np: [10, "hit"], j: '{"k":1}' },
+        { id: 2, p: null, p_same: null, np: null, j: null },
+        { id: 3, p: [30, "wide"], p_same: [31, "same"], np: [30, "wide"], j: '{"k":3}' },
       ]);
     } finally {
       await conn.disconnect();
