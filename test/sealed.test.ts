@@ -6471,10 +6471,174 @@ test("L8, L10, S8 [fixture]: #659 sealedTypesOf() preserves TMap value nullabili
   assert.throws(() => bindSealedParams(entry, { mat: [1, 2] as never }), { code: "E-TYPE" });
 });
 
+test("L8, L11 [fixture]: #703 createSealedHandler() partitions gwCache by authVary and credentialed Authorization/Cookie headers", async () => {
+  const tbl = tableRef("app", "prices_703", { id: t.UInt32, label: t.String });
+  const q = tbl.select("id", "label").cached("2m");
+  const sealed = seal({ q }, { target: "endpoints" });
+  const route = sealed.endpoints![0]!.route;
 
+  // 1. authorize().vary header values (including absent vs empty "", and case-insensitive/deduplicated/sorted normalization)
+  let varyCalls = 0;
+  let varyList: readonly string[] = ["X-Currency"];
+  const varyHandler = createSealedHandler(sealed.endpoints!, {
+    url: "https://ch.internal.invalid",
+    cache: { maxEntries: 16, maxBytes: 1_048_576 },
+    authorize: () => ({ vary: varyList }),
+    fetch: (async (_input, _init) => {
+      varyCalls += 1;
+      return new Response(
+        makeRowBinaryTwoCols([{ id: varyCalls, label: `c-${varyCalls}` }]),
+        { status: 200, headers: { "x-clickhouse-format": "RowBinaryWithNamesAndTypes" } },
+      );
+    }) as typeof globalThis.fetch,
+  });
 
+  const getBody = async (res: Response): Promise<string> => new TextDecoder().decode(await res.arrayBuffer());
 
+  // USD vs EUR -> independent entries and distinct responses
+  const rUsd1 = await varyHandler(new Request(`https://gw.example${route}`, { headers: { "X-Currency": "USD" } }));
+  const rEur1 = await varyHandler(new Request(`https://gw.example${route}`, { headers: { "X-Currency": "EUR" } }));
+  assert.equal(rUsd1.status, 200);
+  assert.equal(rEur1.status, 200);
+  assert.equal(rUsd1.headers.get("x-chdf-cache"), "miss");
+  assert.equal(rEur1.headers.get("x-chdf-cache"), "miss");
+  assert.equal(varyCalls, 2);
+  const usdBody = await getBody(rUsd1);
+  const eurBody = await getBody(rEur1);
+  assert.notEqual(usdBody, eurBody);
 
+  // Repeat USD and EUR hit their respective cache entries
+  const rUsd2 = await varyHandler(new Request(`https://gw.example${route}`, { headers: { "x-currency": "USD" } }));
+  const rEur2 = await varyHandler(new Request(`https://gw.example${route}`, { headers: { "X-CURRENCY": "EUR" } }));
+  assert.equal(rUsd2.headers.get("x-chdf-cache"), "hit");
+  assert.equal(rEur2.headers.get("x-chdf-cache"), "hit");
+  assert.equal(await getBody(rUsd2), usdBody);
+  assert.equal(await getBody(rEur2), eurBody);
+  assert.equal(varyCalls, 2);
 
+  // Absent X-Currency (null) vs empty X-Currency ("") must NOT collide with each other or with USD/EUR
+  const rAbsent1 = await varyHandler(new Request(`https://gw.example${route}`));
+  const rEmpty1 = await varyHandler(new Request(`https://gw.example${route}`, { headers: { "X-Currency": "" } }));
+  assert.equal(rAbsent1.headers.get("x-chdf-cache"), "miss");
+  assert.equal(rEmpty1.headers.get("x-chdf-cache"), "miss");
+  assert.equal(varyCalls, 4);
+  const absentBody = await getBody(rAbsent1);
+  const emptyBody = await getBody(rEmpty1);
+  assert.notEqual(absentBody, emptyBody);
+  assert.notEqual(absentBody, usdBody);
+  assert.notEqual(emptyBody, usdBody);
 
+  const rAbsent2 = await varyHandler(new Request(`https://gw.example${route}`));
+  const rEmpty2 = await varyHandler(new Request(`https://gw.example${route}`, { headers: { "X-Currency": "" } }));
+  assert.equal(rAbsent2.headers.get("x-chdf-cache"), "hit");
+  assert.equal(rEmpty2.headers.get("x-chdf-cache"), "hit");
+  assert.equal(await getBody(rAbsent2), absentBody);
+  assert.equal(await getBody(rEmpty2), emptyBody);
+  assert.equal(varyCalls, 4);
 
+  // Case-insensitive, deduplicated, deterministically sorted vary header lists share cache entry
+  varyList = ["X-Region", "X-Currency", "x-currency"];
+  const rNorm1 = await varyHandler(
+    new Request(`https://gw.example${route}`, { headers: { "X-Currency": "GBP", "X-Region": "eu" } }),
+  );
+  assert.equal(rNorm1.headers.get("x-chdf-cache"), "miss");
+  const normBody = await getBody(rNorm1);
+  varyList = ["x-CURRENCY", "x-region"];
+  const rNorm2 = await varyHandler(
+    new Request(`https://gw.example${route}`, { headers: { "X-Currency": "GBP", "X-Region": "eu" } }),
+  );
+  assert.equal(rNorm2.headers.get("x-chdf-cache"), "hit");
+  assert.equal(await getBody(rNorm2), normBody);
+  assert.equal(varyCalls, 5);
+
+  // 2. Credentialed requests without authorize() partition by Authorization and Cookie (and absent vs empty "")
+  let authCalls = 0;
+  const noAuthHandler = createSealedHandler(sealed.endpoints!, {
+    url: "https://ch.internal.invalid",
+    cache: { maxEntries: 16, maxBytes: 1_048_576 },
+    fetch: (async () => {
+      authCalls += 1;
+      return new Response(
+        makeRowBinaryTwoCols([{ id: authCalls, label: `a-${authCalls}` }]),
+        { status: 200, headers: { "x-clickhouse-format": "RowBinaryWithNamesAndTypes" } },
+      );
+    }) as typeof globalThis.fetch,
+  });
+
+  // Uncredentialed baseline
+  const rPub1 = await noAuthHandler(new Request(`https://gw.example${route}`));
+  assert.equal(rPub1.headers.get("x-chdf-cache"), "miss");
+  assert.equal(rPub1.headers.get("cache-control"), "public, max-age=120");
+  const pubBody = await getBody(rPub1);
+
+  // Distinct Authorization headers never share gwCache with each other or with uncredentialed
+  const rAuthA1 = await noAuthHandler(new Request(`https://gw.example${route}`, { headers: { authorization: "Bearer alice" } }));
+  const rAuthB1 = await noAuthHandler(new Request(`https://gw.example${route}`, { headers: { authorization: "Bearer bob" } }));
+  const rAuthEmpty1 = await noAuthHandler(new Request(`https://gw.example${route}`, { headers: { authorization: "" } }));
+  assert.equal(rAuthA1.headers.get("x-chdf-cache"), "miss");
+  assert.equal(rAuthB1.headers.get("x-chdf-cache"), "miss");
+  assert.equal(rAuthEmpty1.headers.get("x-chdf-cache"), "miss");
+  assert.equal(rAuthA1.headers.get("cache-control"), "private, max-age=120");
+  assert.equal(authCalls, 4);
+  const authABody = await getBody(rAuthA1);
+  const authBBody = await getBody(rAuthB1);
+  const authEmptyBody = await getBody(rAuthEmpty1);
+  assert.notEqual(authABody, authBBody);
+  assert.notEqual(authABody, pubBody);
+  assert.notEqual(authEmptyBody, pubBody);
+
+  // Distinct Cookie headers (including absent vs empty "") never share gwCache
+  const rCkA1 = await noAuthHandler(new Request(`https://gw.example${route}`, { headers: { cookie: "sid=1" } }));
+  const rCkB1 = await noAuthHandler(new Request(`https://gw.example${route}`, { headers: { cookie: "sid=2" } }));
+  const rCkEmpty1 = await noAuthHandler(new Request(`https://gw.example${route}`, { headers: { cookie: "" } }));
+  assert.equal(rCkA1.headers.get("x-chdf-cache"), "miss");
+  assert.equal(rCkB1.headers.get("x-chdf-cache"), "miss");
+  assert.equal(rCkEmpty1.headers.get("x-chdf-cache"), "miss");
+  assert.equal(authCalls, 7);
+  const ckABody = await getBody(rCkA1);
+  const ckBBody = await getBody(rCkB1);
+  assert.notEqual(ckABody, ckBBody);
+
+  // Repeat Authorization/Cookie requests hit their isolated entries without leaking x-chdf-cache
+  const rAuthA2 = await noAuthHandler(new Request(`https://gw.example${route}`, { headers: { authorization: "Bearer alice" } }));
+  const rCkB2 = await noAuthHandler(new Request(`https://gw.example${route}`, { headers: { cookie: "sid=2" } }));
+  assert.equal(rAuthA2.headers.get("x-chdf-cache"), "hit");
+  assert.equal(rCkB2.headers.get("x-chdf-cache"), "hit");
+  assert.equal(await getBody(rAuthA2), authABody);
+  assert.equal(await getBody(rCkB2), ckBBody);
+  assert.equal(authCalls, 7);
+});
+
+test("L8, L10, L11 [fixture]: #703 invalid string options throw E-TYPE while malformed manifest/endpoint strings throw E-IR", () => {
+  const tbl = tableRef("app", "opts_703", { id: t.UInt32 });
+  const q = tbl.select("id");
+  const sealed = seal({ q }, { target: "endpoints" });
+
+  // User-facing option errors throw E-TYPE (never E-IR with catalog snapshot boilerplate)
+  for (const badBasePath of ["", "/api\nbad", "/api\0bad", 123 as never]) {
+    const err = refusal(() =>
+      createSealedHandler(sealed.endpoints!, { url: "https://ch.invalid", basePath: badBasePath }),
+    );
+    assert.equal(err.code, "E-TYPE", `expected E-TYPE for basePath=${JSON.stringify(badBasePath)}`);
+    assert.doesNotMatch(err.suggestion, /catalog snapshot/i);
+  }
+  assert.equal(refusal(() => createSealedHandler(sealed.endpoints!, { url: "" })).code, "E-TYPE");
+  assert.equal(refusal(() => createSealedHandler(sealed.endpoints!, { url: "https://ch.invalid", headers: { "": "v" } })).code, "E-TYPE");
+  assert.equal(refusal(() => createSealedClient(sealed.manifest, { url: "" })).code, "E-TYPE");
+  assert.equal(refusal(() => createSealedClient(sealed.manifest, { url: "https://ch.invalid", headers: { "": "v" } })).code, "E-TYPE");
+  assert.equal(refusal(() => createEndpointTransport({ manifest: sealed.manifest, url: "" })).code, "E-TYPE");
+  assert.equal(
+    refusal(() => createEndpointTransport({ manifest: sealed.manifest, url: "https://ch.invalid", headers: { "": "v" } })).code,
+    "E-TYPE",
+  );
+
+  // Malformed manifest/endpoint artifact strings still throw E-IR
+  const badManifest = {
+    ...sealed.manifest,
+    queries: [{ ...sealed.manifest.queries[0]!, alias: "" }],
+  };
+  assert.equal(refusal(() => verifyManifest(badManifest as never)).code, "E-IR");
+
+  const badEndpoint = [{ ...sealed.endpoints![0]!, alias: "" }];
+  assert.equal(refusal(() => createSealedHandler(badEndpoint as never, { url: "https://ch.invalid" })).code, "E-IR");
+});
