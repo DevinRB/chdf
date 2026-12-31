@@ -250,8 +250,9 @@ const preserveArrowSideEffectPlugin: Plugin = {
       "./chdb.ts": "./chdb.js",
       "./sources.ts": "./sources.js",
       "./packs/ops.ts": "./packs/ops.js",
+      "./mcp.ts": "./mcp.js",
     };
-    b.onResolve({ filter: /^\.\/(?:io|guide|guide-packs|seal|chdb|sources|packs\/ops)\.ts$/ }, (args) => {
+    b.onResolve({ filter: /^\.\/(?:io|guide|guide-packs|seal|chdb|sources|mcp|packs\/ops)\.ts$/ }, (args) => {
       if (!args.importer.endsWith("/src/cli.ts") && !args.importer.endsWith("\\src\\cli.ts")) return null;
       const mapped = CLI_ROOT_SUBPATHS[args.path];
       return mapped ? { path: mapped, external: true } : null;
@@ -1169,6 +1170,219 @@ export declare function toNdjson(table: AnyTable, options?: SerializableRowsOpti
 export declare function toJsonSchema(input: JsonSchemaInput, options?: JsonSchemaOptions): QueryJsonSchema;
 `,
   );
+
+  // 13. \`chdf/mcp\`
+  writeFileSync(
+    resolve(DIST, "mcp.d.ts"),
+    `import type {
+  BindValue,
+  Catalog,
+  CatalogSnapshot,
+  Connection,
+  CorsOptions,
+  CustomDocs,
+  EndpointSpecInput,
+  RequestPolicy,
+  SealedCall,
+  SealedClient,
+  SealedEntry,
+  SealManifest,
+  SealManifestInput,
+  SemanticModel,
+  Table,
+  VerifyManifestOptions,
+} from "./contracts.js";
+
+export type JsonRpcId = string | number | null;
+
+export interface JsonRpcRequest {
+  readonly jsonrpc: "2.0";
+  readonly id?: JsonRpcId;
+  readonly method: string;
+  readonly params?: unknown;
+}
+
+export interface JsonRpcError {
+  readonly code: number;
+  readonly message: string;
+  readonly data?: unknown;
+}
+
+export interface JsonRpcResponse {
+  readonly jsonrpc: "2.0";
+  readonly id: JsonRpcId;
+  readonly result?: unknown;
+  readonly error?: JsonRpcError;
+}
+
+export interface McpToolDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: Record<string, unknown>;
+}
+
+export interface McpToolContent {
+  readonly type: "text";
+  readonly text: string;
+}
+
+export interface McpToolResult {
+  readonly content: readonly McpToolContent[];
+  readonly structuredContent?: Record<string, unknown>;
+  readonly isError?: true;
+}
+
+export interface McpResource {
+  readonly uri: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly mimeType?: string;
+}
+
+export interface McpResourceContent {
+  readonly uri: string;
+  readonly mimeType?: string;
+  readonly text: string;
+}
+
+export type McpSealedExecutor = (
+  entry: SealedEntry,
+  params: Readonly<Record<string, BindValue>>,
+  call: SealedCall,
+) => Promise<Table | readonly Record<string, unknown>[]>;
+
+export interface McpServerOptions {
+  readonly name?: string;
+  readonly version?: string;
+  readonly protocolVersion?: string;
+  readonly conn?: Connection<any>;
+  readonly catalog?: Catalog<any> | CatalogSnapshot;
+  readonly model?: SemanticModel<any, any>;
+  readonly models?: Readonly<Record<string, SemanticModel<any, any>>>;
+  readonly manifest?: SealManifest | SealManifestInput | readonly EndpointSpecInput[];
+  readonly verifyManifest?: VerifyManifestOptions;
+  readonly sealedClient?: SealedClient<any>;
+  readonly sealedUrl?: string;
+  readonly sealedFetch?: typeof globalThis.fetch;
+  readonly sealedExecutor?: McpSealedExecutor;
+  readonly policy?: RequestPolicy;
+  readonly allowSafePlans?: boolean;
+  readonly allowFunctions?: readonly string[];
+  readonly requireCausal?: boolean;
+  readonly maxScanRows?: number | bigint;
+  readonly maxScanBytes?: number | bigint;
+  readonly maxRows?: number;
+  readonly maxResultRows?: number;
+  readonly redactColumns?: readonly string[];
+  readonly maxNodes?: number;
+  readonly maxDepth?: number;
+  readonly now?: () => string;
+  readonly table?: string;
+  readonly extraDocs?: CustomDocs;
+}
+
+export interface McpServer {
+  readonly handleMessage: (message: unknown) => Promise<JsonRpcResponse | null>;
+  readonly listTools: () => readonly McpToolDefinition[];
+  readonly callTool: (name: string, args?: unknown) => Promise<McpToolResult>;
+  readonly listResources: () => readonly McpResource[];
+  readonly readResource: (uri: string) => McpResourceContent;
+}
+
+export interface McpStdioInputLike {
+  [Symbol.asyncIterator]?: () => AsyncIterator<unknown>;
+  getReader?: () => ReadableStreamDefaultReader<Uint8Array>;
+  on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+  off?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+  removeListener?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+}
+
+export interface McpStdioOutputLike {
+  write?: (chunk: string | Uint8Array) => unknown;
+  getWriter?: () => WritableStreamDefaultWriter<Uint8Array>;
+}
+
+export interface McpStdioOptions extends McpServerOptions {
+  readonly input?: McpStdioInputLike;
+  readonly output?: McpStdioOutputLike;
+  readonly signal?: AbortSignal;
+}
+
+export interface McpHandlerOptions extends McpServerOptions {
+  readonly path?: string;
+  readonly cors?: boolean | CorsOptions;
+  readonly maxBodyBytes?: number;
+  readonly authorize?: (request: Request) => Promise<void | Response> | void | Response;
+}
+
+export type LlmProvider = "openai" | "anthropic" | "gemini";
+
+export interface LlmToolsOptions {
+  readonly provider?: LlmProvider;
+  readonly policy?: RequestPolicy;
+  readonly table?: string;
+  readonly tools?: readonly string[];
+  readonly allowSafePlans?: boolean;
+}
+
+export interface OpenAiToolDefinition {
+  readonly type: "function";
+  readonly function: {
+    readonly name: string;
+    readonly description: string;
+    readonly parameters: Record<string, unknown>;
+  };
+}
+
+export interface AnthropicToolDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly input_schema: Record<string, unknown>;
+}
+
+export interface GeminiToolDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly parameters: Record<string, unknown>;
+}
+
+export type LlmToolDefinition = OpenAiToolDefinition | AnthropicToolDefinition | GeminiToolDefinition;
+
+export interface LlmToolCall {
+  readonly id?: string;
+  readonly type?: "function";
+  readonly name?: string;
+  readonly arguments?: Record<string, unknown> | string;
+  readonly input?: Record<string, unknown>;
+  readonly args?: Record<string, unknown>;
+  readonly function?: {
+    readonly name: string;
+    readonly arguments?: Record<string, unknown> | string;
+  };
+}
+
+export interface LlmToolCallExecutionResult {
+  readonly ok: boolean;
+  readonly name: string;
+  readonly id?: string;
+  readonly data?: Record<string, unknown>;
+  readonly error?: { readonly code: string; readonly message: string; readonly [k: string]: unknown };
+  readonly result: McpToolResult;
+}
+
+export declare function createMcpServer(options?: McpServerOptions): McpServer;
+export declare function serveMcpStdio(options?: McpStdioOptions): Promise<void>;
+export declare function createMcpHandler(options?: McpHandlerOptions): (request: Request) => Promise<Response>;
+export declare function toLlmTools(
+  target: SemanticModel<any, any> | SealManifestInput | readonly EndpointSpecInput[] | McpServerOptions,
+  options?: LlmToolsOptions,
+): readonly LlmToolDefinition[];
+export declare function executeLlmToolCall(
+  options: McpServerOptions,
+  call: LlmToolCall,
+): Promise<LlmToolCallExecutionResult>;
+`,
+  );
 }
 
 const SEALED_FORBIDDEN_COMPILER = [
@@ -1193,8 +1407,8 @@ export async function buildDist(): Promise<{
   rmSync(DIST, { recursive: true, force: true });
   mkdirSync(DIST, { recursive: true });
 
-  // 1. Shared ESM build (`splitting: true` shares singletons like Fr, ChdfError & codec registry
-  //    across every subpath AND `dist/cli.js`, #414).
+  // 1. Shared ESM build (\`splitting: true\` shares singletons like Fr, ChdfError & codec registry
+  //    across every subpath AND \`dist/cli.js\`, #414).
   const shared = await build({
     entryPoints: {
       index: resolve(ROOT, "src/index.ts"),
@@ -1213,6 +1427,7 @@ export async function buildDist(): Promise<{
       chdb: resolve(ROOT, "src/chdb.ts"),
       sources: resolve(ROOT, "src/sources.ts"),
       io: resolve(ROOT, "src/io.ts"),
+      mcp: resolve(ROOT, "src/mcp.ts"),
       cli: resolve(ROOT, "src/cli.ts"),
     },
     outdir: DIST,
@@ -1313,6 +1528,19 @@ export async function buildDist(): Promise<{
   const badSealNode = [...sealGraph.externals].filter((p) => p.startsWith("node:"));
   if (badSealNode.length > 0) {
     throw new Error(`dist/seal.js pulled in Node built-ins: ${badSealNode.join(", ")}`);
+  }
+
+  const mcpGraph = walkGraph("dist/mcp.js");
+  const badMcpNode = [...mcpGraph.externals].filter((p) => p.startsWith("node:"));
+  const badMcpArrow = [
+    ...[...mcpGraph.inputs].filter((inp) => inp.endsWith("src/arrow.ts") || /flechette/i.test(inp)),
+    ...[...mcpGraph.externals].filter((p) => p === "./arrow.js" || /arrow|flechette/i.test(p)),
+  ];
+  if (badMcpNode.length > 0) {
+    throw new Error(`dist/mcp.js pulled in Node built-ins: ${badMcpNode.join(", ")}`);
+  }
+  if (badMcpArrow.length > 0) {
+    throw new Error(`dist/mcp.js pulled in Arrow/Flechette modules: ${badMcpArrow.join(", ")}`);
   }
 
   return { files: Object.keys(outputs), sealedCompilerFree, sealedArrowFree };
@@ -1475,6 +1703,7 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
     const sealSpecifier = resolve(DIST, "seal.js").replace(/\\/g, "/");
     const sourcesSpecifier = resolve(DIST, "sources.js").replace(/\\/g, "/");
     const ioSpecifier = resolve(DIST, "io.js").replace(/\\/g, "/");
+    const mcpSpecifier = resolve(DIST, "mcp.js").replace(/\\/g, "/");
     const qfSpecifier = resolve(DIST, "packs/qf.js").replace(/\\/g, "/");
     writeFileSync(
       join(tmpDir, "check.ts"),
@@ -1520,6 +1749,18 @@ import {
   type SerializableRowsOptions,
   type TableMarkdownOptions,
 } from ${JSON.stringify(ioSpecifier)};
+import {
+  createMcpHandler,
+  createMcpServer,
+  executeLlmToolCall,
+  serveMcpStdio,
+  toLlmTools,
+  type LlmToolCall,
+  type LlmToolDefinition,
+  type McpHandlerOptions,
+  type McpServer,
+  type McpServerOptions,
+} from ${JSON.stringify(mcpSpecifier)};
 import { sharpe, calmar, bsGreeks, skewness, kurtosis, diff, impliedVol, portfolioReturns, stressGrid, qf, type SharpeOptions, type CalmarOptions, type QfNamespace } from ${JSON.stringify(qfSpecifier)};
 
 const tNow = now();
@@ -1631,7 +1872,16 @@ const jsonSchemaCheck = (): readonly [QueryJsonSchema, JsonSchemaObject, JsonSch
   const node: JsonSchema = qSchema.row;
   return [qSchema, obj, node, compiled, sOpts];
 };
-void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck, jsonSchemaCheck];
+const mcpCheck = () => {
+  const mOpts: McpServerOptions = { maxRows: 50, maxScanRows: 10000, requireCausal: true, allowSafePlans: false };
+  const srv2: McpServer = createMcpServer(mOpts);
+  const hOpts2: McpHandlerOptions = { ...mOpts, path: "/mcp", cors: true };
+  const httpHandler: (req: Request) => Promise<Response> = createMcpHandler(hOpts2);
+  const tools: readonly LlmToolDefinition[] = toLlmTools(mOpts, { provider: "openai" });
+  const call: LlmToolCall = { name: "list_tables", arguments: {} };
+  return [srv2, httpHandler, serveMcpStdio, executeLlmToolCall, tools, call];
+};
+void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck, jsonSchemaCheck, mcpCheck];
 `,
       "utf8",
     );

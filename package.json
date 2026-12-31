@@ -130,6 +130,11 @@
       "types": "./dist/io.d.ts",
       "import": "./dist/io.js",
       "default": "./dist/io.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp.d.ts",
+      "import": "./dist/mcp.js",
+      "default": "./dist/mcp.js"
     }
   },
   "peerDependencies": {

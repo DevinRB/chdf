@@ -283,6 +283,13 @@ const SUBPATH_META: Readonly<
     defaultSize: "optional subpath",
     summary: "Pure synchronous (`L10`) client-side Table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`, `toMarkdown`, `toSerializableRows`, `toJsonSchema`) for `toLocal()`, lossless export, and JSON Schema emission.",
   },
+  "./mcp": {
+    stability: "Experimental",
+    runtime: "Node 22.18+, Browsers, Edge",
+    role: "Guardrailed MCP JSON-RPC 2.0 server & OpenAI/Anthropic/Gemini tool adapters",
+    defaultSize: "optional subpath",
+    summary: "Zero-dependency MCP JSON-RPC 2.0 server (`createMcpServer`, `serveMcpStdio`, `createMcpHandler`) and LLM function-calling adapters (`toLlmTools`, `executeLlmToolCall`) with RequestPolicy, causal checks, scan budgets, redaction, and safe-by-default IR execution (`chdf mcp`).",
+  },
 };
 
 function parseBudgetBytes(budgetsMd: string): ReadonlyMap<string, number> {
@@ -1110,7 +1117,7 @@ npx @chdf/chdf init --url https://play.clickhouse.com --user play --pull
 
 ${readmeQuickstart}
 
-- Browse all [17 subpath API references](/api/) generated from \`dist/*.d.ts\`
+- Browse all [${subpaths.length} subpath API references](/api/) generated from \`dist/*.d.ts\`
 - Explore runnable [Examples & Integration Guides](/examples/) (Node.js, Next.js, Cloudflare Workers, \`chdb\`, Arrow + Python, Grafana, \`dbt\`)
 - Explore all [${Object.keys(errorsFile.codes).length} error & advisory codes](/errors/) with stable per-code URLs
 - Launch the [Interactive Playground](/chdf/play/){target=_self} directly in your browser (zero install)
@@ -2009,7 +2016,7 @@ Instead of exposing ad-hoc SQL builders in an API route, seal your named queries
       text: "API Reference",
       collapsed: false,
       items: [
-        { text: "Overview (17 Subpaths)", link: "/api/" },
+        { text: `Overview (${subpaths.length} Subpaths)`, link: "/api/" },
         { text: "Core DSL Quick Reference", link: "/api/dsl" },
         ...subpaths.map((sp) => ({ text: sp.importPath, link: `/api/${sp.slug}` })),
       ],

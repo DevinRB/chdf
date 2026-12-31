@@ -1,7 +1,7 @@
 // End-to-end smoke test for the packed `@chdf/chdf` npm release tarball.
 //
 // Verifies in an isolated temporary ESM project (with `--offline` and zero network/runtime deps):
-//   1. All 17 subpath exports in `package.json` resolve and export non-empty runtime values.
+//   1. All 18 subpath exports in `package.json` resolve and export non-empty runtime values.
 //   2. Core DSL compile/bind (`sql()`), source round-trip (`toSource`/`parseSource`), local execution
 //      (`toLocal` + `@chdf/chdf/io`), Arrow IPC (`@chdf/chdf/arrow`), sealing + Web-Fetch handler
 //      (`@chdf/chdf/seal` + `@chdf/chdf/sealed`), docs (`@chdf/chdf/guide` + `@chdf/chdf/guide/packs`),
@@ -97,7 +97,7 @@ const rootPkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as 
   readonly exports: Readonly<Record<string, unknown>>;
 };
 const exportKeys = Object.keys(rootPkg.exports).sort();
-assert.equal(exportKeys.length, 17, `Expected 17 exports in package.json, got ${exportKeys.length}`);
+assert.equal(exportKeys.length, 18, `Expected 18 exports in package.json, got ${exportKeys.length}`);
 
 const work = mkdtempSync(join(realpathSync(tmpdir()), "chdf-smoke-tarball-"));
 try {
@@ -276,6 +276,17 @@ assert.equal(typeof tsPluginCjs, "function");
 assert.equal(typeof tsPluginCjs.init, "function");
 assert.equal(typeof tsPluginCjs({ typescript: {} }).create, "function");
 
+// 9. MCP server & LLM tool adapters
+const mcpMod = loaded.get("@chdf/chdf/mcp");
+const mcpSrv = mcpMod.createMcpServer();
+const initRes = await mcpSrv.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+assert.equal(initRes.result.protocolVersion, "2025-03-26");
+const listedTools = await mcpSrv.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+assert.ok(listedTools.result.tools.some((tool) => tool.name === "search_chdf_guide"));
+assert.ok(!listedTools.result.tools.some((tool) => tool.name === "query_safe_plan"));
+const llmTools = mcpMod.toLlmTools({ model: undefined }, { provider: "openai" });
+assert.ok(Array.isArray(llmTools) && llmTools.length > 0);
+
 console.log(JSON.stringify({ subpaths: subpaths.length, chdbOutcome, sqlOk: true, tsPluginOk: true }));
 `,
     "utf8",
@@ -286,9 +297,9 @@ console.log(JSON.stringify({ subpaths: subpaths.length, chdbOutcome, sqlOk: true
     encoding: "utf8",
   }).trim();
   const parsed = JSON.parse(esmOut) as { readonly subpaths: number; readonly chdbOutcome: string };
-  assert.equal(parsed.subpaths, 17);
+  assert.equal(parsed.subpaths, 18);
 
-  // Also test CJS loading (`require()` and `await import()`) across all 17 subpaths in standalone `.cjs` files.
+  // Also test CJS loading (`require()` and `await import()`) across all 18 subpaths in standalone `.cjs` files.
   writeFileSync(
     join(consumer, "smoke-plugin.cjs"),
     `const assert = require("node:assert/strict");
@@ -324,6 +335,7 @@ const guideMod = require("@chdf/chdf/guide");
 require("@chdf/chdf/guide/packs");
 const sources = require("@chdf/chdf/sources");
 const chdbMod = require("@chdf/chdf/chdb");
+const mcpMod = require("@chdf/chdf/mcp");
 const tsPlugin = require("@chdf/chdf/ts-plugin");
 
 const trades = chdf.tableRef("market", "trades", {
@@ -379,6 +391,11 @@ assert.equal(typeof require("@chdf/chdf/packs/analytics").analytics.funnel, "fun
 assert.equal(typeof require("@chdf/chdf/packs/genai").genai.tokenUsage, "function");
 assert.equal(typeof require("@chdf/chdf/packs/ops").ops.queryLogSummary, "function");
 assert.equal(sources.fileExpr("events.parquet").format, "Parquet");
+assert.equal(typeof mcpMod.createMcpServer, "function");
+assert.equal(typeof mcpMod.createMcpHandler, "function");
+assert.equal(typeof mcpMod.serveMcpStdio, "function");
+assert.equal(typeof mcpMod.toLlmTools, "function");
+assert.equal(typeof mcpMod.executeLlmToolCall, "function");
 assert.equal(typeof tsPlugin, "function");
 assert.equal(typeof tsPlugin({ typescript: {} }).create, "function");
 
@@ -398,7 +415,7 @@ async function main() {
     assert.equal(err.code, "E-CAPABILITY");
   }
 
-  // Dynamic await import(...) from CJS across all 17 subpaths shares the same runtime module graph
+  // Dynamic await import(...) from CJS across all 18 subpaths shares the same runtime module graph
   for (const spec of subpaths) {
     const esmMod = await import(spec);
     assert.ok(Object.keys(esmMod).length > 0, \`CJS await import(\${spec}) must be non-empty\`);
@@ -421,7 +438,7 @@ main().catch((err) => {
   );
   const cjsOut = execFileSync(process.execPath, [join(consumer, "smoke-cjs.cjs")], { cwd: consumer, encoding: "utf8" }).trim();
   const cjsParsed = JSON.parse(cjsOut) as { readonly cjsSubpaths: number };
-  assert.equal(cjsParsed.cjsSubpaths, 17);
+  assert.equal(cjsParsed.cjsSubpaths, 18);
 
   // CLI checks via `npx --no-install chdf` from the installed package.
   const helpOut = runNpx(["--no-install", "chdf", "--help"], consumer);

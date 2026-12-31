@@ -1772,6 +1772,31 @@
       "summary": "Overflow-free weighted average over integer values and weights using exact Int256 intermediate sums.",
       "signature": "exact.wavg(value, weight)",
       "example": "exact.wavg(r.price, r.qty)"
+    },
+    "createMcpServer": {
+      "summary": "Create a pure, zero-dependency MCP JSON-RPC 2.0 server dispatcher with guardrailed tools and resources (`@chdf/chdf/mcp`, decision 0237).",
+      "signature": "createMcpServer({ conn?, catalog?, model?, models?, manifest?, policy?, allowSafePlans?, requireCausal?, maxScanRows?, maxScanBytes?, maxRows?, redactColumns? })",
+      "example": "createMcpServer({ conn, model, maxScanRows: 10_000_000, requireCausal: true })"
+    },
+    "serveMcpStdio": {
+      "summary": "Serve an MCP server over newline-delimited JSON-RPC stdio or custom Node/Web streams with clean EOF and AbortSignal shutdown (`@chdf/chdf/mcp`).",
+      "signature": "serveMcpStdio({ input?, output?, signal?, ...mcpOptions })",
+      "example": "await serveMcpStdio({ conn, model, maxRows: 100 })"
+    },
+    "createMcpHandler": {
+      "summary": "Create a WinterCG Web-Fetch Streamable HTTP MCP handler supporting POST JSON-RPC, CORS preflight, authorization, and body-size caps (`@chdf/chdf/mcp`).",
+      "signature": "createMcpHandler({ path?, cors?, maxBodyBytes?, authorize?, ...mcpOptions })",
+      "example": "export default { fetch: createMcpHandler({ model, conn, cors: true }) }"
+    },
+    "toLlmTools": {
+      "summary": "Emit OpenAI, Anthropic, or Gemini function-calling tool definitions from a SemanticModel, SealManifest, or McpServerOptions (`@chdf/chdf/mcp`).",
+      "signature": "toLlmTools(modelOrManifestOrOptions, { provider?: \"openai\" | \"anthropic\" | \"gemini\", policy?, table?, tools? }?)",
+      "example": "toLlmTools(model, { provider: \"anthropic\", policy })"
+    },
+    "executeLlmToolCall": {
+      "summary": "Execute an OpenAI, Anthropic, or Gemini tool call in-process through the identical guardrailed MCP dispatcher (`@chdf/chdf/mcp`).",
+      "signature": "executeLlmToolCall(mcpOptions, call)",
+      "example": "await executeLlmToolCall({ conn, model, policy }, toolCall)"
     }
   }
 }
