@@ -399,12 +399,14 @@ export interface RefreshMeta {
   readonly dependsOn?: readonly TableName[];
 }
 
-/** Query target, source lineage, and refresh metadata parsed from view DDL (§4.1). */
+/** Query target, source lineage, refresh metadata, and view parameters parsed from view DDL (§4.1). */
 export interface ViewMeta {
   readonly target?: TableName;
   readonly sources?: readonly TableName[];
   readonly refresh?: RefreshMeta;
   readonly populate?: boolean;
+  /** Declared `{name:Type}` parameters extracted from a `ParameterizedView` query definition (§4.1). */
+  readonly parameters?: readonly (readonly [name: string, typeText: string])[];
 }
 
 /** Back-reference onto a target storage table populated by a Refreshable Materialized View (§4.1). */

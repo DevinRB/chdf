@@ -1,0 +1,19 @@
+-- schema-hydration-wave-b2: Which completed CI runs exist alongside offline DDL/Standard Schema hydration checks (fromDdl, fromStandardSchema, typesOf, moduleOf)?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .select(id: id, workflow: workflow, duration_s: duration_s)
+--     .sortBy(id.asc())
+--     .limit(5)
+-- plan f884ef104a735bc3e0cefd72c4a08f2d
+SELECT _chdf_0.`id` AS `id`, _chdf_0.`workflow` AS `workflow`, _chdf_0.`duration_s` AS `duration_s` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) ORDER BY _chdf_0.`id` ASC NULLS LAST LIMIT 5
+-- _chdf_p0 String = "completed"
+-- on the fixture:
+--   id	workflow	duration_s
+--   101	ci	48
+--   102	ci	52
+--   103	ci	70
+--   104	ci	50
+--   105	dogfood	30

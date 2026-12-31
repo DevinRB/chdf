@@ -160,7 +160,7 @@ const REFRESH_META = shape(
     dependsOn: many(TABLE_NAME),
   },
 );
-const VIEW_META = shape({}, { target: TABLE_NAME, sources: many(TABLE_NAME), refresh: REFRESH_META, populate: flag });
+const VIEW_META = shape({}, { target: TABLE_NAME, sources: many(TABLE_NAME), refresh: REFRESH_META, populate: flag, parameters: PAIRS });
 const RMV_SOURCE = shape(
   { database: name, view: name },
   { cadence: nonEmpty("RMV cadence"), append: flag, sources: many(TABLE_NAME) },

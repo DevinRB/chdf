@@ -2397,6 +2397,7 @@ assert<Equal<typeof frameSrcMeta.viewKind, ViewKind | undefined>>();
 assert<Equal<typeof frameSrcMeta.rmvSourceView, RmvSourceInfo | undefined>>();
 assert<Equal<typeof viewMetaVal.target, TableName | undefined>>();
 assert<Equal<typeof viewMetaVal.sources, readonly TableName[] | undefined>>();
+assert<Equal<typeof viewMetaVal.parameters, readonly (readonly [name: string, typeText: string])[] | undefined>>();
 assert<Equal<typeof viewMetaVal.refresh, RefreshMeta | undefined>>();
 assert<Equal<typeof viewMetaVal.populate, boolean | undefined>>();
 assert<Equal<typeof refreshMetaVal.mode, "every" | "after">>();

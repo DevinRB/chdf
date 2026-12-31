@@ -11,6 +11,7 @@
 import { aggFn, ago, agoDate, all, any, coalesce, concat, concatWs, count, createModel, desc, dictGet, expr, fromRequest, greatest, law, lit, now, ntile, param, rank, rollup, rowNumber, safeValidateRequest, subquery, summarize, t, tableRef, toLocal, validateRequest, when, where, window, windowFunnel, type AnyFrame, type TFloat } from "../src/index.ts";
 import { fromArrow, fromCsv, fromJson, fromRows } from "../src/io.ts";
 import { synthesizeMv } from "../src/seal.ts";
+import { fromDdl, fromStandardSchema, moduleOf, typesOf } from "../src/sources.ts";
 import { analytics } from "../src/packs/analytics.ts";
 import { qf } from "../src/packs/qf.ts";
 import { ts } from "../src/packs/ts.ts";
@@ -1850,6 +1851,31 @@ export const questions: readonly Question[] = [
         .bind({ ci_target: ciTarget })
         .select("id", "workflow", "duration_s")
         .sortBy("workflow", "id");
+    },
+  },
+  {
+    id: "schema-hydration-wave-b2",
+    asks: "Which completed CI runs exist alongside offline DDL/Standard Schema hydration checks (fromDdl, fromStandardSchema, typesOf, moduleOf)?",
+    frame: () => {
+      // Pure L10 schema hydration checks (#707, decision 0232).
+      const ddlSnap = fromDdl(`
+        CREATE TABLE chdf.events_ddl (
+          id UInt64,
+          status Enum8('open' = 1, 'closed' = 2)
+        ) ENGINE = MergeTree ORDER BY id;
+        CREATE DICTIONARY chdf.status_dict (
+          code UInt8,
+          label String
+        ) PRIMARY KEY code SOURCE(NULL()) LAYOUT(FLAT()) LIFETIME(0);
+      `);
+      typesOf(ddlSnap, { typeName: "DogfoodHydrated" });
+      moduleOf(ddlSnap, { typeName: "DogfoodHydrated" });
+      fromStandardSchema("chdf", "issues_schema", {
+        type: "object",
+        properties: { id: { type: "integer" }, state: { enum: ["open", "closed"] } },
+        required: ["id"],
+      }).sql();
+      return completedRuns().select("id", "workflow", "duration_s").sortBy("id").limit(5);
     },
   },
 ];
