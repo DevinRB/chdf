@@ -1574,9 +1574,9 @@
       "example": "fromRows([{ id: 1, price: 12.5 }])"
     },
     "fromArrow": {
-      "summary": "Decode an Apache Arrow IPC stream (`ArrowStream`) into an immutable `Table`, round-tripping `table.toArrow()` (`@chdf/chdf/io`).",
-      "signature": "fromArrow(bytes)",
-      "example": "fromArrow(table.toArrow())"
+      "summary": "Decode an Apache Arrow IPC stream (`ArrowStream`) or Arrow IPC File (`.arrow`/`.feather`) into an immutable `Table`, optionally validating and aligning `{ columns }` (`@chdf/chdf/io`).",
+      "signature": "fromArrow(bytes, { columns? }?)",
+      "example": "fromArrow(table.toArrow(), { columns: { sym: t.String, px: t.Float64 } })"
     },
     "toCsv": {
       "summary": "Serialize an immutable `Table` to RFC-4180 CSV text without precision loss (also `table.toCsv()`, `@chdf/chdf/io`).",

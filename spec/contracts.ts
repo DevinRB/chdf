@@ -6602,21 +6602,97 @@ export type InlineRowOf<Spec extends SchemaSpec> =
   { readonly [K in keyof Spec as Spec[K] extends TypeSpec<ValidType, true> ? never : K]: InlineInputOf<Spec[K]> } &
   { readonly [K in keyof Spec as Spec[K] extends TypeSpec<ValidType, true> ? K : never]?: InlineInputOf<Spec[K]> };
 
-type InferredInlineCol<V> =
+type IsNullableValue<V> = null extends V ? true : undefined extends V ? true : false;
+
+type InferredInlineScalar<V> =
+  0 extends 1 & V ? TAny :
+  unknown extends V ? TAny :
+  [NonNullable<V>] extends [never] ? TStr :
+  [NonNullable<V>] extends [boolean] ? TBool :
+  [NonNullable<V>] extends [bigint] ? TInt<64, true> :
+  [NonNullable<V>] extends [number] ? TFloat :
+  [NonNullable<V>] extends [string] ? TStr :
+  [NonNullable<V>] extends [Date | InstantValue] ? TTime :
+  [NonNullable<V>] extends [DateValue] ? TDate :
+  [NonNullable<V>] extends [DecimalValue] ? TDecimal :
+  [NonNullable<V>] extends [readonly unknown[]] ? TAny :
+  [NonNullable<V>] extends [ReadonlyMap<unknown, unknown>] ? TAny :
+  [NonNullable<V>] extends [Readonly<Record<string, unknown>>] ? TJson :
+  TAny;
+
+/** Column type inferred statically from a JS row cell value `V` (1-level non-recursive, decisions 0186, 0219, 0231). */
+export type InferredInlineCol<V> =
+  0 extends 1 & V ? ColType<TAny, boolean> :
+  unknown extends V ? ColType<TAny, boolean> :
   [NonNullable<V>] extends [never] ? ColType<TStr, true> :
-  [NonNullable<V>] extends [boolean] ? ColType<TBool, null extends V ? true : undefined extends V ? true : false> :
-  [NonNullable<V>] extends [bigint] ? ColType<TInt<64, true>, null extends V ? true : undefined extends V ? true : false> :
-  [NonNullable<V>] extends [string] ? ColType<TStr, null extends V ? true : undefined extends V ? true : false> :
-  [NonNullable<V>] extends [Date | InstantValue] ? ColType<TTime, null extends V ? true : undefined extends V ? true : false> :
-  [NonNullable<V>] extends [DateValue] ? ColType<TDate, null extends V ? true : undefined extends V ? true : false> :
-  [NonNullable<V>] extends [DecimalValue] ? ColType<TDecimal, null extends V ? true : undefined extends V ? true : false> :
+  [NonNullable<V>] extends [boolean] ? ColType<TBool, IsNullableValue<V>> :
+  [NonNullable<V>] extends [bigint] ? ColType<TInt<64, true>, IsNullableValue<V>> :
+  [NonNullable<V>] extends [number] ? ColType<TFloat, IsNullableValue<V>> :
+  [NonNullable<V>] extends [string] ? ColType<TStr, IsNullableValue<V>> :
+  [NonNullable<V>] extends [Date | InstantValue] ? ColType<TTime, IsNullableValue<V>> :
+  [NonNullable<V>] extends [DateValue] ? ColType<TDate, IsNullableValue<V>> :
+  [NonNullable<V>] extends [DecimalValue] ? ColType<TDecimal, IsNullableValue<V>> :
+  [NonNullable<V>] extends [readonly (infer E)[]] ? ColType<TArray<InferredInlineScalar<E>, IsNullableValue<E>>, IsNullableValue<V>> :
+  [NonNullable<V>] extends [ReadonlyMap<infer K, infer MV>] ? ColType<TMap<InferredInlineScalar<K>, InferredInlineScalar<MV>, IsNullableValue<MV>>, IsNullableValue<V>> :
+  [NonNullable<V>] extends [Readonly<Record<string, unknown>>] ? ColType<TJson, IsNullableValue<V>> :
   ColType<TAny, boolean>;
 
-/** Schema inferred statically by 1-argument `Connection.inline(rows)` from JS row objects (decision 0186). */
+type UnionKeys<T> = T extends object ? keyof T & string : never;
+type UnionProp<T, K extends PropertyKey> = T extends object ? (K extends keyof T ? T[K] : undefined) : never;
+
+/** Schema inferred statically by `Connection.inline(rows)`, `toLocal(rows)`, `fromRows(rows)`, and `fromJson(rows)` (decisions 0186, 0219, 0231). */
 export type InferredInlineSchema<Row extends object> =
   [Row] extends [never]
     ? DynamicSchema
-    : { readonly [K in keyof Row & string]: InferredInlineCol<Row[K]> };
+    : string extends UnionKeys<Row>
+      ? DynamicSchema
+      : { readonly [K in UnionKeys<Row>]: InferredInlineCol<UnionProp<Row, K>> };
+
+type StripBom<S extends string> = S extends `\uFEFF${infer R}` ? R : S;
+type FirstLine<S extends string> =
+  S extends `${infer L}\n${string}`
+    ? (L extends `${infer R}\r${string}` ? R : L)
+    : (S extends `${infer R}\r${string}` ? R : S);
+type BadHeaderChar = '"' | "'" | " " | "\t" | "\r" | "\n" | "\\";
+type IsValidHeaderName<S extends string> =
+  S extends "" ? false :
+  S extends `${string}${BadHeaderChar}${string}` ? false :
+  true;
+type IsUnionString<T, U = T> = T extends U ? ([U] extends [T] ? false : true) : never;
+type SplitHeaderCols<
+  Line extends string,
+  Delim extends string,
+  Acc extends readonly string[] = [],
+> =
+  Acc["length"] extends 32
+    ? readonly []
+    : Line extends `${infer Head}${Delim}${infer Tail}`
+      ? IsValidHeaderName<Head> extends true
+        ? Head extends Acc[number]
+          ? readonly []
+          : SplitHeaderCols<Tail, Delim, readonly [...Acc, Head]>
+        : readonly []
+      : IsValidHeaderName<Line> extends true
+        ? Line extends Acc[number]
+          ? readonly []
+          : readonly [...Acc, Line]
+        : readonly [];
+
+/**
+ * Bounded (≤ 32 unique unquoted simple header names) literal schema extracted from the
+ * first line of CSV/TSV text (decision 0231). Falls back to `DynamicSchema` for widened
+ * `string`, literal unions, quoted/spaced/empty/duplicate headers, or > 32 columns.
+ */
+export type DelimitedHeaderSchema<Text extends string, Delim extends string = ","> =
+  string extends Text
+    ? DynamicSchema
+    : IsUnionString<Text> extends true
+      ? DynamicSchema
+      : SplitHeaderCols<FirstLine<StripBom<Text>>, Delim> extends infer Cols extends readonly string[]
+        ? Cols["length"] extends 0
+          ? DynamicSchema
+          : { readonly [K in Cols[number]]: ColType<TAny, boolean> }
+        : DynamicSchema;
 
 export interface Connection<C extends CatalogTypes = DynamicCatalog> extends Catalog<C> {
   /** Default database configured for this connection (e.g. via `connect({ database })` or `connectLocal()`), or `undefined` when unset (decision 0225). */

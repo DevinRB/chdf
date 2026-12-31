@@ -2474,4 +2474,231 @@ test("L4, L5, L6, L10 [fixture]: (decision 0225, #673) Table.slice() and Table.h
   assert.throws(() => (tbl.head as any)(1, 2), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
 });
 
+test("L4, L5, L10 [fixture]: (decision 0231, #706) fromRows, fromJson object arrays, literal fromCsv/fromTsv headers, and fromArrow({ columns }) preserve static types and validate runtime schemas", async () => {
+  type Eq<A, B> = (<X>() => X extends A ? 1 : 2) extends (<X>() => X extends B ? 1 : 2) ? true : false;
+  const assertType = <T extends true>(): void => { void (0 as unknown as T); };
+
+  // 1. fromRows() static auto-hydration: number -> TFloat, 1-level Array/Map, plain object -> TJson, union/optional keys -> nullable
+  const inferredRows = fromRows([
+    {
+      sym: "AAPL",
+      price: 185.5,
+      qty: 10,
+      ok: true,
+      big: 9_007_199_254_740_993n,
+      tags: ["tech", "mega"],
+      scores: new Map<string, number>([["q1", 1.5]]),
+      meta: { exchange: "NASDAQ" },
+      at: new Date("2026-01-15T10:00:00Z"),
+      note: "open",
+    },
+    {
+      sym: "MSFT",
+      price: 420.25,
+      qty: 5,
+      ok: false,
+      big: 42n,
+      tags: ["cloud"],
+      scores: new Map<string, number>([["q1", 2.5]]),
+      meta: { exchange: "NASDAQ" },
+      at: new Date("2026-01-16T10:00:00Z"),
+      extra: true,
+    },
+  ]);
+  assertType<Eq<ReturnType<ReturnType<typeof inferredRows.col<"price">>["get"]>, number>>();
+  assertType<Eq<ReturnType<ReturnType<typeof inferredRows.col<"qty">>["get"]>, number>>();
+  assertType<Eq<ReturnType<ReturnType<typeof inferredRows.col<"tags">>["get"]>, readonly string[]>>();
+  assertType<Eq<ReturnType<ReturnType<typeof inferredRows.col<"scores">>["get"]>, ReadonlyMap<string, number>>>();
+  assertType<Eq<ReturnType<ReturnType<typeof inferredRows.col<"meta">>["get"]>, string>>();
+  assertType<Eq<ReturnType<ReturnType<typeof inferredRows.col<"note">>["get"]>, string | null>>();
+  assertType<Eq<ReturnType<ReturnType<typeof inferredRows.col<"extra">>["get"]>, boolean | null>>();
+  assert.equal(inferredRows.numRows, 2);
+  assert.equal(inferredRows.col("price").get(0), 185.5);
+  assert.deepEqual(inferredRows.col("tags").get(0), ["tech", "mega"]);
+  assert.equal(inferredRows.col("scores").get(0).get("q1"), 1.5);
+  assert.equal(inferredRows.col("meta").get(0), '{"exchange":"NASDAQ"}');
+  assert.equal(inferredRows.col("note").get(1), null);
+  assert.equal(inferredRows.col("extra").get(0), null);
+  assert.equal(inferredRows.col("extra").get(1), true);
+  // Typed arithmetic & array ops flow directly into toLocal()
+  const notionals = toLocal(inferredRows)
+    .assign((r) => ({ notional: r.price.mul(r.qty), tagCount: r.tags.arr.len() }))
+    .collect();
+  assert.deepEqual(notionals.col("notional").toArray(), [1855, 2101.25]);
+  assert.deepEqual(notionals.col("tagCount").toArray(), [2n, 1n]);
+
+  assert.throws(() => {
+    // @ts-expect-error unknown column rejected on fromRows inferred schema
+    inferredRows.col("does_not_exist");
+  }, (e: unknown) => e instanceof ChdfError && e.code === "E-NAME");
+
+  // 2. fromJson(rows) shares InferredInlineSchema and bypasses JSON round-trip (preserving bigint, Date, Map)
+  const jsonRows = fromJson([
+    { id: 9_007_199_254_740_995n, px: 12.5, ts: new Date("2026-01-15T00:00:00Z"), kv: new Map([["a", 1.25]]) },
+  ]);
+  assertType<Eq<ReturnType<ReturnType<typeof jsonRows.col<"id">>["get"]>, bigint>>();
+  assertType<Eq<ReturnType<ReturnType<typeof jsonRows.col<"px">>["get"]>, number>>();
+  assertType<Eq<ReturnType<ReturnType<typeof jsonRows.col<"kv">>["get"]>, ReadonlyMap<string, number>>>();
+  assert.equal(jsonRows.col("id").get(0), 9_007_199_254_740_995n);
+  assert.equal(jsonRows.col("kv").get(0).get("a"), 1.25);
+  assert.ok(jsonRows.col("ts").get(0) !== null);
+
+  assert.throws(() => {
+    // @ts-expect-error unknown column rejected on fromJson object-array inferred schema
+    jsonRows.col("missing_key");
+  }, (e: unknown) => e instanceof ChdfError && e.code === "E-NAME");
+
+  // String JSON input still falls back to DynamicSchema (unknown columns allowed dynamically)
+  const jsonStrTbl = fromJson('[{"a":1}]');
+  assert.equal(jsonStrTbl.col("a").get(0), 1);
+
+  // 3. Literal fromCsv / fromTsv header extraction and safe DynamicSchema fallbacks
+  const csvLit = fromCsv("type,sales\ndetached,250\nsemi,100");
+  assertType<Eq<Parameters<typeof csvLit.col>[0], "type" | "sales">>();
+  assert.deepEqual(toLocal(csvLit).filter((r) => r.sales.gt(150)).collect().col("type").toArray(), ["detached"]);
+  assert.throws(() => {
+    // @ts-expect-error unknown column rejected on literal fromCsv header schema
+    csvLit.col("nope");
+  }, (e: unknown) => e instanceof ChdfError && e.code === "E-NAME");
+
+  const tsvLit = fromTsv("\uFEFFsym\tpx\r\nAAPL\t190.5\nMSFT\t420.0");
+  assertType<Eq<Parameters<typeof tsvLit.col>[0], "sym" | "px">>();
+  assert.equal(tsvLit.col("sym").get(0), "AAPL");
+  assert.throws(() => {
+    // @ts-expect-error unknown column rejected on literal fromTsv header schema
+    tsvLit.col("missing");
+  }, (e: unknown) => e instanceof ChdfError && e.code === "E-NAME");
+
+  // Fallbacks stay DynamicSchema (accept any string column key)
+  const widened: string = "a,b\n1,2";
+  const csvWidened = fromCsv(widened);
+  assertType<Eq<Parameters<typeof csvWidened.col>[0], string>>();
+  const csvQuoted = fromCsv('"a,b",c\n1,2');
+  assertType<Eq<Parameters<typeof csvQuoted.col>[0], string>>();
+  const csvNoHeader = fromCsv("1,2\n3,4", { header: false });
+  assertType<Eq<Parameters<typeof csvNoHeader.col>[0], string>>();
+  const csvCustomHeader = fromCsv("1,2\n3,4", { header: ["x", "y"] });
+  assertType<Eq<Parameters<typeof csvCustomHeader.col>[0], string>>();
+  const csvSemi = fromCsv("a;b\n1;2", { delimiter: ";" });
+  assertType<Eq<Parameters<typeof csvSemi.col>[0], string>>();
+  const csvDup = fromCsv("a,a\n1,2");
+  assertType<Eq<Parameters<typeof csvDup.col>[0], string>>();
+  assert.deepEqual(csvDup.columns.map((c) => c.name), ["a", "a_2"]);
+
+  // 4. fromArrow(bytes, { columns }) validates, reconciles ClickHouse types, projects/reorders zero-copy, and reports E-NAME / E-TYPE
+  const srcArrowTbl = fromRows(
+    [
+      {
+        extra: "drop-me",
+        tag: "open",
+        day: "2026-01-15",
+        id: 9_007_199_254_740_995n,
+        lc: "hot",
+        note: null,
+      },
+      {
+        extra: "drop-me-2",
+        tag: "closed",
+        day: "2026-01-16",
+        id: -42n,
+        lc: "cold",
+        note: "settled",
+      },
+    ],
+    {
+      columns: {
+        extra: t.String,
+        tag: t.Enum("open", "closed"),
+        day: t.Date32,
+        id: t.Int64,
+        lc: t.LowCardinality(t.String),
+        note: t.Nullable(t.String),
+      },
+    },
+  );
+  const streamBytes = srcArrowTbl.toArrow();
+  const typedArrow = fromArrow(streamBytes, {
+    columns: {
+      id: t.Int64,
+      tag: t.Enum("open", "closed"),
+      day: t.Date32,
+      lc: t.LowCardinality(t.String),
+      note: t.Nullable(t.String),
+    },
+  });
+  assertType<Eq<ReturnType<ReturnType<typeof typedArrow.col<"id">>["get"]>, bigint>>();
+  assertType<Eq<ReturnType<ReturnType<typeof typedArrow.col<"tag">>["get"]>, "open" | "closed">>();
+  assertType<Eq<ReturnType<ReturnType<typeof typedArrow.col<"note">>["get"]>, string | null>>();
+  assert.deepEqual(typedArrow.columns.map((c) => c.name), ["id", "tag", "day", "lc", "note"]);
+  assert.equal(typedArrow.col("id").get(0), 9_007_199_254_740_995n);
+  assert.equal(typedArrow.col("tag").get(1), "closed");
+  assert.equal(String(typedArrow.col("day").get(0)), "2026-01-15");
+  assert.equal(typedArrow.col("lc").get(0), "hot");
+  assert.equal(typedArrow.col("note").get(0), null);
+  assert.equal(typedArrow.col("note").get(1), "settled");
+  assert.equal(typedArrow.meta.schemaDrift, undefined);
+  assert.throws(() => {
+    // @ts-expect-error projected-out extra column is absent from typedArrow schema
+    typedArrow.col("extra");
+  }, (e: unknown) => e instanceof ChdfError && e.code === "E-NAME");
+
+  // Projected table detaches cleanly
+  const detachedBufs = typedArrow.detach();
+  assert.ok(detachedBufs.length > 0);
+  assert.throws(() => typedArrow.numRows, (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+
+  // Empty options object behaves like 1-arg fromArrow
+  assert.equal(fromArrow(streamBytes, {}).numRows, 2);
+
+  // Arrow IPC File (.arrow / ARROW1) with { columns }
+  const { tableFromIPC, tableToIPC } = await import("@uwdata/flechette");
+  const flTable = tableFromIPC(streamBytes, { useBigInt: true, useDecimalInt: true, useDate: false });
+  const ipcFileBytes = tableToIPC(flTable, { format: "file" });
+  assert.ok(ipcFileBytes);
+  const typedFile = fromArrow(ipcFileBytes, { columns: { id: t.Int64, tag: t.Enum("open", "closed") } });
+  assert.deepEqual(typedFile.columns.map((c) => c.name), ["id", "tag"]);
+  assert.equal(typedFile.col("id").get(1), -42n);
+
+  // E-NAME on missing column
+  assert.throws(
+    () => fromArrow(streamBytes, { columns: { id: t.Int64, missing_col: t.String } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-NAME" && /missing_col/.test(e.message),
+  );
+  // E-TYPE on incompatible dtype & nullability mismatch
+  assert.throws(
+    () => fromArrow(streamBytes, { columns: { id: t.Int32 } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && /schema mismatch/.test(e.message),
+  );
+  assert.throws(
+    () => fromArrow(streamBytes, { columns: { note: t.String } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && /Nullable\(String\)/.test(e.message),
+  );
+  assert.throws(
+    () => fromArrow(streamBytes, { columns: { id: t.Nullable(t.Int64) } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && /schema mismatch/.test(e.message),
+  );
+  // E-TYPE on bare schema, non-object columns, unknown option key, empty columns, and excess args
+  assert.throws(
+    () => fromArrow(streamBytes, { id: t.Int64 } as never),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  assert.throws(
+    () => fromArrow(streamBytes, { columns: t.Int64 } as never),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  assert.throws(
+    () => fromArrow(streamBytes, { columns: {} } as never),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  assert.throws(
+    () => fromArrow(streamBytes, { bogus: true } as never),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  assert.throws(
+    () => (fromArrow as any)(streamBytes, {}, "extra"),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+});
+
+
 
