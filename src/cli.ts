@@ -7,7 +7,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { createContext, runInContext } from "node:vm";
-import type { Auth, Capabilities, Catalog, CatalogInfo, CatalogSnapshot, CompiledQuery, Connection, FixedDurationInput, FrameInfo, Observations, ParameterOptions, ParamInfo, Profile, SealTarget, Table, Transport } from "../spec/contracts.ts";
+import type { Auth, Capabilities, Catalog, CatalogInfo, CatalogSnapshot, CompiledQuery, Connection, FixedDurationInput, FrameInfo, Observations, ParameterOptions, ParamInfo, Profile, SealTarget, SemanticModel, Table, Transport } from "../spec/contracts.ts";
 import { catalog, versionOf } from "./catalog.ts";
 import { causalCheckOptions } from "./causal.ts";
 import { connectLocal, createChdbTransport } from "./chdb.ts";
@@ -22,6 +22,7 @@ import { functionDocs, guide, help, lookupDoc, searchDocs } from "./guide.ts";
 import { said } from "./info.ts";
 import { fromArrow, fromCsv, fromJson, fromNdjson, fromRows, fromTsv, toCsv, toJson, toNdjson } from "./io.ts";
 import { toLocal } from "./local.ts";
+import { serveMcpStdio } from "./mcp.ts";
 import { partHealth, queryLogSummary, stuckMutations } from "./packs/ops.ts";
 import { buildDoctorReport, defaultCapabilities } from "./probe.ts";
 import { buildPullQueries, compileTableFilter, diffCatalogs, formatCatalogDiff, fromDdl, globToLikePattern, isValidTsTypeName, mergeSnapshots, moduleOf, parseOverlay, parseTablePatterns, sameSnapshotContent, snapshotOf, STATEMENTS, typesDirOf, typesOf, type Row, type TableFilter } from "./pull.ts";
@@ -140,6 +141,7 @@ const BOOLEAN_FLAGS = new Set([
   "pull",
   "check",
   "indexes",
+  "allow-safe-plans",
 ]);
 
 const OPTIONAL_VALUE_FLAGS = new Set(["watch"]);
@@ -162,6 +164,7 @@ const ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
   run: ["help", "export", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "db", "databases", "param", "limit", "max-width", "now", "sql", "dry-run", "json", "csv", "ndjson", ...AUTH_FLAGS],
   query: ["help", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "catalog", "db", "databases", "param", "limit", "max-width", "now", "sql", "json", "csv", "ndjson", ...AUTH_FLAGS],
   repl: ["help", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "catalog", "db", "databases", ...AUTH_FLAGS],
+  mcp: ["help", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "db", "databases", "model", "manifest", "allow-safe-plans", "max-scan-rows", "max-scan-bytes", "max-rows", "require-causal", ...AUTH_FLAGS],
   explain: ["help", "export", "mode", "indexes", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "db", "databases", "param", "now", "json", ...AUTH_FLAGS],
   top: ["help", "url", "local", "path", "table", "window", "limit", "by", "chdf-only", "max-width", "json", ...AUTH_FLAGS],
   audit: ["help", "url", "local", "path", "database", "db", "warn-parts", "limit", "max-width", "json", ...AUTH_FLAGS],
@@ -1865,6 +1868,18 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
     "catalog/connection/file bindings (`cat`, `db`, `conn`, `table`, `df`).",
     "Supports `.help`, `.tables`, `.sql <expr>`, and `.exit`.",
   ].join("\n"),
+  mcp: [
+    "Usage: chdf mcp [--url <url> | --local [--path <dir>] | --file <path>] [--snapshot <catalog.json>] [--db <d1,d2>] [--model <module>] [--manifest <manifest.json>] [--allow-safe-plans] [--max-scan-rows <n>] [--max-scan-bytes <n>] [--max-rows <n>] [--require-causal]",
+    "",
+    "Start a guardrailed Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.",
+    "Exposes catalog discovery, bounded column profiling, guide search, semantic model",
+    "queries, sealed query execution, and opt-in safe-mode IR plans (`--allow-safe-plans`).",
+    "",
+    "Examples:",
+    "  npx @chdf/chdf mcp --url https://play.clickhouse.com --user play",
+    "  npx @chdf/chdf mcp --local --file trades.parquet --max-scan-rows 1000000",
+    "  npx @chdf/chdf mcp --url http://127.0.0.1:8123 --model ./model.ts --require-causal",
+  ].join("\n"),
 };
 
 const USAGE = [
@@ -1883,6 +1898,7 @@ const USAGE = [
   "  run      <module> [export] [--export <name>] [--url <url> | --local | --file <path>] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--sql | --dry-run] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson]",
   "  query    <expr|module> [--file <path> | --url <url> | --local] [--catalog <catalog.json>] [--format <table|markdown|csv|json|sql>] [--param <k=v> ...] [--limit <n>] [--now <iso>]",
   "  repl     [--file <path> | --url <url> | --local] [--catalog <catalog.json>] [--db <d1,d2>]",
+  "  mcp      [--url <url> | --local | --file <path>] [--snapshot <catalog.json>] [--model <module>] [--manifest <manifest.json>] [--allow-safe-plans] [--max-scan-rows <n>] [--max-scan-bytes <n>] [--max-rows <n>] [--require-causal]",
   "  explain  <module> [export] [--export <name>] [--mode <plan|pipeline|ast|syntax|estimate>] [--indexes] [--url <url> | --local | --file <path>] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--json]",
   "  top      (--url <url> | --local [--path <dir>]) [--window 1h] [--limit 20] [--by hash|chdf|user] [--chdf-only] [--json]",
   "  audit    (--url <url> | --local [--path <dir>]) [--database <db>] [--warn-parts 300] [--limit 20] [--json]",
@@ -4059,6 +4075,108 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         }
 
         io.stdout(outFmt === "json" ? JSON.stringify(result, jsonReplacer, 2) : formatValue(result));
+        return 0;
+      } finally {
+        if (conn) await conn.disconnect();
+      }
+    }
+
+    if (cmd === "mcp") {
+      const fileFlag = strFlag(flags, "file");
+      const explicitUrl = strFlag(flags, "url");
+      const envUrl = !flags["local"] && !fileFlag ? process.env["CHDF_URL"] : undefined;
+      const url = explicitUrl ?? envUrl;
+      const explicitLocal = flags["local"] === true || Boolean(explicitUrl?.startsWith("chdb://"));
+      const resolvedSnap = !fileFlag ? resolveCliSnapshot(flags, { allowAuto: !explicitUrl && !explicitLocal }) : undefined;
+      const snap = resolvedSnap ? loadCliSnapshot(resolvedSnap) : undefined;
+      const databases = dbListFromFlags(multiFlags) ?? envDatabaseList();
+      const auth = await authFromFlags(flags, io);
+
+      const maxScanRowsRaw = strFlag(flags, "max-scan-rows");
+      const maxScanBytesRaw = strFlag(flags, "max-scan-bytes");
+      const maxRowsRaw = strFlag(flags, "max-rows");
+      const parsePosInt = (raw: string | undefined, flagName: string): number | undefined => {
+        if (raw === undefined) return undefined;
+        if (!/^\d+$/.test(raw)) fail("E-TYPE", `chdf mcp ${flagName} must be a positive integer.`);
+        const n = Number(raw);
+        if (!Number.isSafeInteger(n) || n < 1) fail("E-TYPE", `chdf mcp ${flagName} must be a positive integer.`);
+        return n;
+      };
+      const maxScanRows = parsePosInt(maxScanRowsRaw, "--max-scan-rows");
+      const maxScanBytes = parsePosInt(maxScanBytesRaw, "--max-scan-bytes");
+      const maxRows = parsePosInt(maxRowsRaw, "--max-rows");
+      const allowSafePlans = flags["allow-safe-plans"] === true;
+      const requireCausal = flags["require-causal"] === true;
+
+      let loadedModel: SemanticModel<any, any> | undefined;
+      const modelPath = strFlag(flags, "model");
+      if (modelPath) {
+        const mod = await importUserModule(modelPath);
+        const candidate = (mod["model"] ?? mod["default"]) as Record<string, unknown> | undefined;
+        if (
+          !candidate ||
+          typeof candidate !== "object" ||
+          typeof candidate["describe"] !== "function" ||
+          typeof candidate["safeValidateRequest"] !== "function" ||
+          typeof candidate["request"] !== "function"
+        ) {
+          fail("E-TYPE", `Model module ${JSON.stringify(modelPath)} must export a SemanticModel (named \`model\` or default export).`);
+        }
+        loadedModel = candidate as unknown as SemanticModel<any, any>;
+      }
+
+      let loadedManifest: unknown;
+      const manifestPath = strFlag(flags, "manifest");
+      if (manifestPath) {
+        const absManifest = resolve(manifestPath);
+        if (absManifest.toLowerCase().endsWith(".json")) {
+          loadedManifest = JSON.parse(readFileSync(absManifest, "utf8")) as unknown;
+        } else {
+          const mod = await importUserModule(manifestPath);
+          loadedManifest = mod["manifest"] ?? mod["default"];
+        }
+      }
+
+      let conn: Connection | undefined;
+      let cat: Catalog | undefined;
+      try {
+        if (fileFlag) {
+          const { descriptor, label } = fileSourceFromFlags(flags);
+          const isRemoteOrLocalTarget = explicitUrl || explicitLocal;
+          conn = isRemoteOrLocalTarget && explicitUrl && !explicitLocal
+            ? await connect({ url: explicitUrl, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) })
+            : await connectLocal({ path: chdbPathFromFlags(flags, url), ...(databases?.length ? { databases } : {}) });
+          const frame = await openSource(conn, descriptor);
+          if (!snap) {
+            io.stderr(`Note: loaded file source ${label}; use --snapshot or a ClickHouse table for full catalog discovery.`);
+            void frame;
+          }
+        } else if (explicitUrl || explicitLocal) {
+          if (snap) {
+            conn = await openSnapshotConnection(snap, explicitLocal, chdbPathFromFlags(flags, url), url, auth);
+          } else if (explicitLocal) {
+            conn = await connectLocal({ path: chdbPathFromFlags(flags, url), ...(databases?.length ? { databases } : {}) });
+          } else {
+            conn = await connect({ url: url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) });
+          }
+        } else if (snap) {
+          cat = catalog(snap) as Catalog;
+        }
+
+        await serveMcpStdio({
+          ...(conn ? { conn } : cat ? { catalog: cat } : {}),
+          ...(loadedModel ? { model: loadedModel } : {}),
+          ...(loadedManifest !== undefined ? { manifest: loadedManifest as never } : {}),
+          ...(allowSafePlans ? { allowSafePlans: true } : {}),
+          ...(requireCausal ? { requireCausal: true } : {}),
+          ...(maxScanRows !== undefined ? { maxScanRows } : {}),
+          ...(maxScanBytes !== undefined ? { maxScanBytes } : {}),
+          ...(maxRows !== undefined ? { maxRows } : {}),
+          ...(url ? { sealedUrl: url } : {}),
+          ...(io.input ? { input: io.input as never } : {}),
+          ...(io.output ? { output: io.output as never } : {}),
+          ...(io.signal ? { signal: io.signal } : {}),
+        });
         return 0;
       } finally {
         if (conn) await conn.disconnect();
