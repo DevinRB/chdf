@@ -186,14 +186,23 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
     }
     return false;
   };
-  const sortOrWindow = (offset: number) => (r: Resolved) => planKind("sort")(r) || ((!r.isPlan || planKind("aggregate", "asofJoin")(r)) && inWindow(offset));
+  const sortOrWindow = (offset: number) => (r: Resolved) =>
+    planKind("sort")(r) ||
+    (planKind("aggregate")(r) && /\bWITH FILL STEP 1\b/.test(text.slice(offset, offset + 200))) ||
+    ((!r.isPlan || planKind("aggregate", "asofJoin")(r)) && inWindow(offset));
   for (const [re, what, skip] of [[/\bORDER BY\b/, "ORDER BY", 0], [/ (?:ASC|DESC) NULLS (?:FIRST|LAST)\b/, "the direction of a sort key", 1]] as const) {
     for (const m of text.matchAll(new RegExp(re.source, "g"))) {
       const r = kindAt(m.index + skip);
       if (!r || !sortOrWindow(m.index)(r)) fault(`${what} at ${m.index} maps to ${r ? `${String(r.node["kind"])} (verb ${r.verb})` : "nothing"}: ${JSON.stringify(sql.slice(m.index, m.index + 40))}`);
     }
   }
-  scan(/\bLIMIT\b/, planKind("limit", "limitBy"), "LIMIT");
+  for (const m of text.matchAll(/\bLIMIT\b/g)) {
+    const r = kindAt(m.index);
+    const isSubEmptyProbe = r?.isPlan === true && /FROM _chdf_is\d+ LIMIT 1\)/.test(text.slice(Math.max(0, m.index - 24), m.index + 10));
+    if (!r || (!planKind("limit", "limitBy")(r) && !isSubEmptyProbe)) {
+      fault(`LIMIT at ${m.index} maps to ${r ? `${String(r.node["kind"])} (verb ${r.verb})` : "nothing"}: ${JSON.stringify(sql.slice(m.index, m.index + 40))}`);
+    }
+  }
   scan(/FROM `_*`\.`_*`/, planKind("scan"), "the table", 5);
   scan(/ AS `_*`/, (r) => r.isPlan, "an output's alias", 4);
   scan(/_chdf_\d+\.`/, (r) => r.isPlan || r.node["kind"] === "col", "a qualified column");

@@ -11921,3 +11921,271 @@ test("S8, L4, L9 [fixture]: unionByName() over Nullable(Tuple)/Tuple and Nullabl
   }
 });
 
+test("S15/buckets, S16, S27, L8, L9, L13 [fixture]: (#712, ADR 0235) EXPLAIN primary-key pruning for Nullable isIn(subquery), full 3VL truth table under transform_null_in=0/1 & JIT, pre-1970/post-2106/DST monotonic resample(), and single-scan WITH FILL incl. Enum8 & Tuple(Enum8)", async () => {
+  const dbName = `chdf_712_${process.pid}`;
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  try {
+    db.exec(`CREATE TABLE ${dbName}.pk_nk (nk Nullable(Int32), v Int32) ENGINE = MergeTree ORDER BY nk SETTINGS allow_nullable_key = 1, index_granularity = 100`);
+    db.exec(`INSERT INTO ${dbName}.pk_nk SELECT if(number >= 9000, NULL, toInt32(number)), toInt32(number) FROM numbers(10000)`);
+    db.exec(`CREATE TABLE ${dbName}.pk_sub (s Nullable(Int32)) ENGINE = MergeTree ORDER BY tuple()`);
+    db.exec(`INSERT INTO ${dbName}.pk_sub VALUES (150), (151), (NULL)`);
+
+    db.exec(`CREATE TABLE ${dbName}.xs (id Int32, x Nullable(Int32), f Nullable(Float64)) ENGINE = MergeTree ORDER BY id`);
+    db.exec(`INSERT INTO ${dbName}.xs VALUES (1, NULL, NULL), (2, 1, 0.0), (3, 2, -0.0), (4, 3, nan), (5, 4, 5.0)`);
+    db.exec(`CREATE TABLE ${dbName}.s_empty (v Nullable(Int32), f Nullable(Float64)) ENGINE = MergeTree ORDER BY tuple()`);
+    db.exec(`CREATE TABLE ${dbName}.s_null (v Nullable(Int32), f Nullable(Float64)) ENGINE = MergeTree ORDER BY tuple()`);
+    db.exec(`INSERT INTO ${dbName}.s_null VALUES (NULL, NULL)`);
+    db.exec(`CREATE TABLE ${dbName}.s_nan (v Nullable(Int32), f Nullable(Float64)) ENGINE = MergeTree ORDER BY tuple()`);
+    db.exec(`INSERT INTO ${dbName}.s_nan VALUES (99, nan)`);
+    db.exec(`CREATE TABLE ${dbName}.s_mix (v Nullable(Int32), f Nullable(Float64)) ENGINE = MergeTree ORDER BY tuple()`);
+    db.exec(`INSERT INTO ${dbName}.s_mix VALUES (1, 0.0), (NULL, NULL)`);
+    db.exec(`CREATE TABLE ${dbName}.s_miss (v Nullable(Int32), f Nullable(Float64)) ENGINE = MergeTree ORDER BY tuple()`);
+    db.exec(`INSERT INTO ${dbName}.s_miss VALUES (99, 99.0), (NULL, NULL)`);
+
+    db.exec(`CREATE TABLE ${dbName}.ts_mono (ts DateTime64(3, 'UTC'), ts_s DateTime('UTC'), ts_ny DateTime64(3, 'America/New_York'), d Date, d32 Date32, g Nullable(String), e Enum8('a' = 1, 'b' = 2), te Tuple(Enum8('a' = 1, 'b' = 2), Int32), v Int64) ENGINE = MergeTree ORDER BY ts SETTINGS index_granularity = 100`);
+    db.exec(`INSERT INTO ${dbName}.ts_mono SELECT toDateTime64('2026-01-01 00:00:00.000', 3, 'UTC') + toIntervalSecond(number * 10), toDateTime('2026-01-01 00:00:00', 'UTC') + toIntervalSecond(number * 10), toDateTime64('2026-01-01 00:00:00.000', 3, 'America/New_York') + toIntervalSecond(number * 10), toDate('2026-01-01') + toIntervalDay(number % 30), toDate32('1969-12-25') + toIntervalDay(number % 30), if(number % 3 = 0, NULL, 's'), CAST(if(number % 2 = 0, 'a', 'b') AS Enum8('a' = 1, 'b' = 2)), tuple(CAST(if(number % 2 = 0, 'a', 'b') AS Enum8('a' = 1, 'b' = 2)), toInt32(number)), number FROM numbers(5000)`);
+
+    db.exec(`CREATE TABLE ${dbName}.ts_edges (ts DateTime64(3, 'UTC'), ts_ny DateTime64(3, 'America/New_York'), d Date, d32 Date32, e Enum8('a' = 1, 'b' = 2), te Tuple(Enum8('a' = 1, 'b' = 2), Int32), v Int64) ENGINE = MergeTree ORDER BY ts`);
+    db.exec(`INSERT INTO ${dbName}.ts_edges VALUES
+      (toDateTime64('1969-12-31 23:59:59.500', 3, 'UTC'), toDateTime64('1969-12-31 22:30:00.000', 3, 'America/New_York'), toDate('1970-01-01'), toDate32('1969-12-31'), 'a', ('a', 1), 10),
+      (toDateTime64('1970-01-01 00:00:00.500', 3, 'UTC'), toDateTime64('2026-03-08 06:59:59.500', 3, 'UTC'), toDate('1970-01-08'), toDate32('1970-01-01'), 'b', ('b', 2), 20),
+      (toDateTime64('1970-01-01 02:00:00.000', 3, 'UTC'), toDateTime64('2026-03-08 07:00:00.500', 3, 'UTC'), toDate('2026-06-15'), toDate32('2026-06-15'), 'a', ('a', 3), 30),
+      (toDateTime64('2260-06-15 12:34:56.789', 3, 'UTC'), toDateTime64('2026-11-01 05:30:00.000', 3, 'UTC'), toDate('2149-06-06'), toDate32('2149-06-06'), 'b', ('b', 4), 40)`);
+
+    const pkNk = tableRef(dbName, "pk_nk", { nk: t.Nullable(t.Int32), v: t.Int32 });
+    const pkSub = tableRef(dbName, "pk_sub", { s: t.Nullable(t.Int32) });
+    const xs = tableRef(dbName, "xs", { id: t.Int32, x: t.Nullable(t.Int32), f: t.Nullable(t.Float64) });
+    const tsMono = tableRef(dbName, "ts_mono", {
+      ts: t.DateTime64(3, "UTC"),
+      ts_s: t.DateTime("UTC"),
+      ts_ny: t.DateTime64(3, "America/New_York"),
+      d: t.Date,
+      d32: t.Date32,
+      g: t.Nullable(t.String),
+      e: t.Enum8("a", "b"),
+      te: t.Tuple(t.Enum8("a", "b"), t.Int32),
+      v: t.Int64,
+    });
+    const tsEdges = tableRef(dbName, "ts_edges", {
+      ts: t.DateTime64(3, "UTC"),
+      ts_ny: t.DateTime64(3, "America/New_York"),
+      d: t.Date,
+      d32: t.Date32,
+      e: t.Enum8("a", "b"),
+      te: t.Tuple(t.Enum8("a", "b"), t.Int32),
+      v: t.Int64,
+    });
+
+    const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: [dbName] });
+    try {
+      // 1. EXPLAIN indexes = 1 proves MergeTree primary-key pruning on Nullable isIn(subquery) filter
+      const pkQuery = pkNk.filter((r) => r.nk.isIn(pkSub.select("s"))).agg(() => ({ n: count() }));
+      const pkExplain = await conn.attach(pkQuery).explain({ indexes: true });
+      const pkGran = /Granules:\s*(\d+)\/(\d+)/.exec(pkExplain.slice(pkExplain.indexOf("PrimaryKey")));
+      assert.ok(pkGran && Number(pkGran[1]) < Number(pkGran[2]) && Number(pkGran[1]) <= 2, `expected primary-key pruning on Nullable isIn(subquery):\n${pkExplain}`);
+
+      // 2. Full 3VL & 2VL truth table across transform_null_in = 0/1 & JIT default/0
+      const expected3vl: Readonly<Record<string, readonly { id: number; xi: boolean | null; xn: boolean | null; fi: boolean | null; fn: boolean | null; w_in: boolean; w_not: boolean }[]>> = {
+        s_empty: [
+          { id: 1, xi: false, xn: true, fi: false, fn: true, w_in: false, w_not: true },
+          { id: 2, xi: false, xn: true, fi: false, fn: true, w_in: false, w_not: true },
+          { id: 3, xi: false, xn: true, fi: false, fn: true, w_in: false, w_not: true },
+          { id: 4, xi: false, xn: true, fi: false, fn: true, w_in: false, w_not: true },
+          { id: 5, xi: false, xn: true, fi: false, fn: true, w_in: false, w_not: true },
+        ],
+        s_null: [
+          { id: 1, xi: false, xn: true, fi: false, fn: true, w_in: false, w_not: true },
+          { id: 2, xi: false, xn: true, fi: false, fn: true, w_in: false, w_not: true },
+          { id: 3, xi: false, xn: true, fi: false, fn: true, w_in: false, w_not: true },
+          { id: 4, xi: false, xn: true, fi: false, fn: true, w_in: false, w_not: true },
+          { id: 5, xi: false, xn: true, fi: false, fn: true, w_in: false, w_not: true },
+        ],
+        s_nan: [
+          { id: 1, xi: null, xn: null, fi: null, fn: null, w_in: false, w_not: false },
+          { id: 2, xi: false, xn: true, fi: false, fn: true, w_in: false, w_not: true },
+          { id: 3, xi: false, xn: true, fi: false, fn: true, w_in: false, w_not: true },
+          { id: 4, xi: false, xn: true, fi: false, fn: true, w_in: false, w_not: true },
+          { id: 5, xi: false, xn: true, fi: false, fn: true, w_in: false, w_not: true },
+        ],
+        s_mix: [
+          { id: 1, xi: null, xn: null, fi: null, fn: null, w_in: false, w_not: false },
+          { id: 2, xi: true, xn: false, fi: true, fn: false, w_in: true, w_not: false },
+          { id: 3, xi: false, xn: true, fi: true, fn: false, w_in: false, w_not: true },
+          { id: 4, xi: false, xn: true, fi: false, fn: true, w_in: false, w_not: true },
+          { id: 5, xi: false, xn: true, fi: false, fn: true, w_in: false, w_not: true },
+        ],
+        s_miss: [
+          { id: 1, xi: null, xn: null, fi: null, fn: null, w_in: false, w_not: false },
+          { id: 2, xi: false, xn: true, fi: false, fn: true, w_in: false, w_not: true },
+          { id: 3, xi: false, xn: true, fi: false, fn: true, w_in: false, w_not: true },
+          { id: 4, xi: false, xn: true, fi: false, fn: true, w_in: false, w_not: true },
+          { id: 5, xi: false, xn: true, fi: false, fn: true, w_in: false, w_not: true },
+        ],
+      };
+
+      for (const sName of Object.keys(expected3vl)) {
+        const sRef = tableRef(dbName, sName, { v: t.Nullable(t.Int32), f: t.Nullable(t.Float64) });
+        const q3 = xs
+          .select((r) => ({
+            id: r.id,
+            xi: r.x.isIn(sRef.select("v")),
+            xn: r.x.notIn(sRef.select("v")),
+            fi: r.f.isIn(sRef.select("f")),
+            fn: r.f.notIn(sRef.select("f")),
+          }))
+          .sortBy("id");
+        const qWin = xs.filter((r) => r.x.isIn(sRef.select("v"))).select("id").sortBy("id");
+        const qWnot = xs.filter((r) => r.x.notIn(sRef.select("v"))).select("id").sortBy("id");
+        const qWorNot = xs.filter((r) => r.x.isIn(sRef.select("v")).or(r.id.eq(99)).not()).select("id").sortBy("id");
+        const exp = expected3vl[sName]!;
+        for (const transform_null_in of [0, 1]) {
+          for (const min_count_to_compile_expression of [1000, 0]) {
+            const settings = { transform_null_in, min_count_to_compile_expression };
+            const rows3 = (await conn.attach(q3).collect({ settings })).toSerializableRows();
+            assert.deepEqual(
+              rows3,
+              exp.map(({ id, xi, xn, fi, fn }) => ({ id, xi, xn, fi, fn })),
+              `${sName} 3VL tni=${transform_null_in} jit=${min_count_to_compile_expression}`,
+            );
+            const inIds = (await conn.attach(qWin).collect({ settings })).toSerializableRows().map((r) => r["id"]);
+            const notIds = (await conn.attach(qWnot).collect({ settings })).toSerializableRows().map((r) => r["id"]);
+            const orNotIds = (await conn.attach(qWorNot).collect({ settings })).toSerializableRows().map((r) => r["id"]);
+            assert.deepEqual(inIds, exp.filter((e) => e.w_in).map((e) => e.id), `${sName} WHERE isIn tni=${transform_null_in}`);
+            assert.deepEqual(notIds, exp.filter((e) => e.w_not).map((e) => e.id), `${sName} WHERE notIn tni=${transform_null_in}`);
+            assert.deepEqual(orNotIds, exp.filter((e) => e.w_not).map((e) => e.id), `${sName} WHERE NOT(isIn OR false) tni=${transform_null_in}`);
+          }
+        }
+      }
+
+      // Agg, GROUP BY, and nested isIn(subquery) under transform_null_in = 1 & JIT
+      const sMix = tableRef(dbName, "s_mix", { v: t.Nullable(t.Int32) });
+      const sEmpty = tableRef(dbName, "s_empty", { v: t.Nullable(t.Int32) });
+      const grpQ = xs
+        .assign((r) => ({ b: r.x.isIn(sMix.select("v")) }))
+        .groupBy("b")
+        .agg(() => ({ n: count() }))
+        .sortBy("b");
+      assert.deepEqual(
+        (await conn.attach(grpQ).collect({ settings: { transform_null_in: 1, min_count_to_compile_expression: 0 } })).toSerializableRows(),
+        [{ b: false, n: 3 }, { b: true, n: 1 }, { b: null, n: 1 }],
+      );
+      const nestedHit = xs
+        .select((r) => ({
+          id: r.id,
+          h: r.x.isIn(xs.filter((y) => y.x.isIn(sMix.select("v"))).select("x")),
+          e: r.x.isIn(xs.filter((y) => y.x.isIn(sEmpty.select("v"))).select("x")),
+        }))
+        .sortBy("id");
+      assert.deepEqual(
+        (await conn.attach(nestedHit).collect({ settings: { transform_null_in: 1, min_count_to_compile_expression: 0 } })).toSerializableRows(),
+        [
+          { id: 1, h: null, e: false },
+          { id: 2, h: true, e: false },
+          { id: 3, h: false, e: false },
+          { id: 4, h: false, e: false },
+          { id: 5, h: false, e: false },
+        ],
+      );
+
+      // 3. Monotonic resample() unlocks AggregatingInOrderTransform and single-scan WITH FILL (ReadFromMergeTree = 1)
+      const qMono = tsMono.resample("1m", { on: "ts" }).agg((r) => ({ s: r.v.sum() }));
+      const qMonoSql = qMono.sql();
+      const pipe = db.query(`EXPLAIN PIPELINE ${qMonoSql.sql}`, wireParams(qMonoSql), { optimize_aggregation_in_order: "1" }).map((r) => Object.values(r)[0] ?? "").join("\n");
+      assert.match(pipe, /AggregatingInOrderTransform/, pipe);
+
+      const qFillMono = tsMono.resample("5m", { on: "ts", fill: "zero" }).agg((r) => ({ s: r.v.sum() }));
+      const qFillSql = qFillMono.sql();
+      const fillPlan = db.query(`EXPLAIN ${qFillSql.sql}`, wireParams(qFillSql)).map((r) => Object.values(r)[0] ?? "").join("\n");
+      assert.equal((fillPlan.match(/ReadFromMergeTree/g) ?? []).length, 1, fillPlan);
+      const fillPipe = db.query(`EXPLAIN PIPELINE ${qFillSql.sql}`, wireParams(qFillSql), { optimize_aggregation_in_order: "1" }).map((r) => Object.values(r)[0] ?? "").join("\n");
+      assert.match(fillPipe, /AggregatingInOrderTransform/, fillPipe);
+
+      // 4. Pre-1970, post-2106, DST, non-nullable Enum8 (no value 0), and Tuple(Enum8, Int32) fallback correctness
+      const utcHour = (await conn.attach(tsEdges.resample("1h", { on: "ts" }).agg((r) => ({ s: r.v.sum() })).sortBy("ts")).collect()).toSerializableRows();
+      assert.deepEqual(utcHour.map((r) => [String(r["ts"]), r["s"]]), [
+        ["1969-12-31T23:00:00.000Z", 10],
+        ["1970-01-01T00:00:00.000Z", 20],
+        ["1970-01-01T02:00:00.000Z", 30],
+        ["2260-06-15T12:00:00.000Z", 40],
+      ]);
+
+      const nyHour = (await conn.attach(tsEdges.resample("1h", { on: "ts_ny" }).agg((r) => ({ s: r.v.sum() })).sortBy("ts_ny")).collect()).toSerializableRows();
+      assert.deepEqual(nyHour.map((r) => [String(r["ts_ny"]), r["s"]]), [
+        ["1970-01-01T03:00:00.000Z", 10],
+        ["2026-03-08T06:00:00.000Z", 20],
+        ["2026-03-08T07:00:00.000Z", 30],
+        ["2026-11-01T05:00:00.000Z", 40],
+      ]);
+
+      const dWeek = (await conn.attach(tsEdges.resample("1w", { on: "d" }).agg((r) => ({ s: r.v.sum() })).sortBy("d")).collect()).toSerializableRows();
+      assert.deepEqual(dWeek.map((r) => [String(r["d"]), r["s"]]), [
+        ["1970-01-01T00:00:00Z", 10],
+        ["1970-01-08T00:00:00Z", 20],
+        ["2026-06-11T00:00:00Z", 30],
+        ["2149-06-05T00:00:00Z", 40],
+      ]);
+
+      const dMonth = (await conn.attach(tsEdges.resample("1mo", { on: "d", tz: "America/New_York" }).agg((r) => ({ s: r.v.sum() })).sortBy("d")).collect()).toSerializableRows();
+      assert.deepEqual(dMonth.map((r) => [String(r["d"]), r["s"]]), [
+        ["1970-01-01T05:00:00Z", 30],
+        ["2026-06-01T04:00:00Z", 30],
+        ["2149-06-01T04:00:00Z", 40],
+      ]);
+
+      const d32Week = (await conn.attach(tsEdges.resample("1w", { on: "d32" }).agg((r) => ({ s: r.v.sum() })).sortBy("d32")).collect()).toSerializableRows();
+      assert.deepEqual(d32Week.map((r) => [String(r["d32"]), r["s"]]), [
+        ["1969-12-25T00:00:00Z", 10],
+        ["1970-01-01T00:00:00Z", 20],
+        ["2026-06-11T00:00:00Z", 30],
+        ["2149-06-05T00:00:00Z", 40],
+      ]);
+
+      // Non-nullable Enum8 (values 1, 2 — no 0!) via WITH FILL + locf AND Tuple(Enum8, Int32) via CTE fallback
+      const enumLocf = (
+        await conn
+          .attach(
+            tsEdges
+              .filter((r) => r.ts.lt("1970-01-02T00:00:00.000Z"))
+              .resample("1h", { on: "ts", fill: "locf" })
+              .agg((r) => ({
+                e: r.e.any().coalesce(lit("a", t.Enum8("a", "b"))),
+                te: r.te.any().coalesce(lit(["a", 0] as const, t.Tuple(t.Enum8("a", "b"), t.Int32))),
+              }))
+              .sortBy("ts"),
+          )
+          .collect({ settings: { min_count_to_compile_expression: 0 } })
+      ).toSerializableRows();
+      assert.deepEqual(enumLocf.map((r) => [String(r["ts"]), r["e"], r["te"]]), [
+        ["1969-12-31T23:00:00.000Z", "a", ["a", 1]],
+        ["1970-01-01T00:00:00.000Z", "b", ["b", 2]],
+        ["1970-01-01T01:00:00.000Z", "b", ["b", 2]],
+        ["1970-01-01T02:00:00.000Z", "a", ["a", 3]],
+      ]);
+
+      const enumOnlyLocf = (
+        await conn
+          .attach(
+            tsEdges
+              .filter((r) => r.ts.lt("1970-01-02T00:00:00.000Z"))
+              .resample("1h", { on: "ts", fill: "locf" })
+              .agg((r) => ({ e: r.e.any().coalesce(lit("a", t.Enum8("a", "b"))) }))
+              .sortBy("ts"),
+          )
+          .collect({ settings: { min_count_to_compile_expression: 0 } })
+      ).toSerializableRows();
+      assert.deepEqual(enumOnlyLocf.map((r) => [String(r["ts"]), r["e"]]), [
+        ["1969-12-31T23:00:00.000Z", "a"],
+        ["1970-01-01T00:00:00.000Z", "b"],
+        ["1970-01-01T01:00:00.000Z", "b"],
+        ["1970-01-01T02:00:00.000Z", "a"],
+      ]);
+    } finally {
+      await conn.disconnect();
+    }
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+
+

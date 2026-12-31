@@ -116,16 +116,16 @@ test("S15/buckets, S16 [property]: on generated tables of dates and times, resam
   const resamples = sampleOf(resampleSample);
   const verdicts = { agree: 0, open: 0, disagree: 0 };
   const shapes: Readonly<Record<string, RegExp>> = {
-    "direct group (fill none)": /^(?!.*WITH _chdf_r).* GROUP BY /s,
-    "grid CTE (filled)": /\bWITH _chdf_r\d+ AS \(/,
-    "dense range": /\barrayJoin\(range\(toUInt64\(/,
+    "direct group (fill none)": /^(?!.*WITH FILL).* GROUP BY /s,
+    "single-scan WITH FILL (filled)": /\bWITH FILL STEP 1\b/,
+    "monotonic toStartOfInterval": /\btoStartOfInterval\(/,
+    "INTERPOLATE presence flag": /\bINTERPOLATE \(_chdf_[ab]\d+ AS toUInt8\(0\)\)/,
     "locf/linear argMaxIf": /\bargMaxIf\(tuple\(/,
     "linear argMinIf": /\bargMinIf\(tuple\(/,
     "stalenessCap guard": /\bmaxIf\(/,
     "date bucket cast": /\btoDateTime64\(toDate32\(/,
     "calendar step": /\baddMonths\(/,
-    "by-partitioned join": /tuple\(_chdf_g\d+\./,
-    "HAVING count() > 0": /\bHAVING count\(\) > 0\b/,
+    "by-partitioned WITH FILL": /\bORDER BY _chdf_[ab]\d+ ASC NULLS LAST, (?:_chdf_k|_chdf_[ab]\d+) ASC WITH FILL STEP 1\b/,
   };
   const held: Record<string, number> = Object.fromEntries(Object.keys(shapes).map((what) => [what, 0]));
   for (const [seed, c] of resamples) {

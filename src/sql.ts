@@ -640,6 +640,8 @@ interface Stage {
   verbs: number;
   /** A window is written in its projection: a filter after it is a filter of the window's output, and opens a stage (S18). */
   windowed?: true;
+  /** Uncorrelated stage-level CTEs (e.g. single-emit 3VL Nullable `isIn(subquery)` sets, L13). */
+  ctes?: { readonly name: string; readonly sql: Span }[];
 }
 
 /** Emit direction, explicit NULL placement (S2), and optional ClickHouse `COLLATE 'name'` (S19, L8). */
@@ -1064,7 +1066,7 @@ class Printer {
       apply(stage);
       return stage;
     }
-    const saved = { cols: stage.cols, where: stage.where.length, group: stage.group, distinct: stage.distinct, dynamic: stage.dynamic, except: stage.except, params: this.params.length, literals: this.#literals };
+    const saved = { cols: stage.cols, where: stage.where.length, ctes: stage.ctes?.length ?? 0, group: stage.group, distinct: stage.distinct, dynamic: stage.dynamic, except: stage.except, params: this.params.length, literals: this.#literals };
     apply(stage);
     if (this.#hidden(stage) === undefined) return stage;
     Object.assign(stage, { cols: saved.cols, group: saved.group, distinct: saved.distinct, verbs: mark.verbs, last: mark.last });
@@ -1073,6 +1075,10 @@ class Printer {
     if (saved.except) stage.except = saved.except;
     else delete stage.except;
     stage.where.length = saved.where;
+    if (stage.ctes) {
+      stage.ctes.length = saved.ctes;
+      if (saved.ctes === 0) delete stage.ctes;
+    }
     for (let i = saved.params; i < this.params.length; i++) {
       const p = this.params[i]!;
       this.#litSlots.delete(`${p.type}\0${JSON.stringify(p.value)}`);
@@ -2796,7 +2802,9 @@ class Printer {
     // A table read under unsafe names is only moved; and no HAVING follows a grouping with no key (point 10).
     if (s.sealed && (s.where.length || s.group || s.having.length || s.distinct || s.order || s.limitBy || s.limit || s.cols.some((c) => c.sql !== undefined))) fail("E-INTERNAL", "A stage that reads a table with a column named as an expression could be does more than move its columns (decision 0039, point 10).");
     if (s.group && s.group.keys.length === 0 && s.having.length) fail("E-INTERNAL", "A HAVING after a grouping with no key (decision 0039, point 10).");
-    const parts: Frag[] = ["SELECT "];
+    const parts: Frag[] = s.ctes?.length
+      ? ["WITH ", ...joined(s.ctes.map((cte): Frag => [cte.name, " AS (", cte.sql, ")"]), ", "), " SELECT "]
+      : ["SELECT "];
     if (s.distinct) parts.push(span(s.distinct, "DISTINCT "));
     const dynamicExcept = s.dynamic
       ? [...new Set([...(s.except ?? []), ...s.cols.filter((c) => !c.name.startsWith(RESERVED)).map((c) => c.name)])]
@@ -2872,7 +2880,18 @@ class Printer {
 
   /** A predicate where it restricts, a filter or the `where` of a reduction, once what is omitted is removed (`#kept`). */
   #restrict([node, at]: readonly [Node, At], stage: Stage): Frag {
-    return this.bound.flagged.size ? this.#flag(node, at, stage)[0] : this.expr(node, at, stage).sql;
+    return this.bound.flagged.size ? this.#flag(node, at, stage)[0] : this.#restrictExpr(node, at, stage);
+  }
+
+  /** Positive 2VL filter lowering: lets Nullable `isIn(subquery)` use primary-key pruning and hash `Set` lookup without altering 3VL under `NOT` (ADR 0235). */
+  #restrictExpr(node: Node, at: At, stage: Stage): Frag {
+    if (node.kind === "inSubquery") return span(at, this.#inSubquery(node, at, stage, true).sql);
+    if (node.kind === "bin" && (node.op === "AND" || node.op === "OR") && hasInSubquery(node)) {
+      const l = this.#restrictExpr(node.lhs, this.#child(node, at, "lhs"), stage);
+      const r = this.#restrictExpr(node.rhs, this.#child(node, at, "rhs"), stage);
+      return span(at, "(", l, ` ${node.op} `, r, ")");
+    }
+    return this.expr(node, at, stage).sql;
   }
 
   /**
@@ -2909,7 +2928,7 @@ class Printer {
       return [goes ? span(at, "(", guard(goes, 0, " AND "), " OR ", body, ")") : body, body];
     }
     // A criterion, or a predicate no flag is in: written as it is, behind the flags of the parameters it mentions.
-    const { sql } = this.expr(node, at, stage);
+    const sql = not ? this.expr(node, at, stage).sql : this.#restrictExpr(node, at, stage);
     const criterion = not ? span(not, "(NOT ", sql, ")") : sql;
     if (!flags.length) return [criterion, criterion];
     return [
@@ -3673,108 +3692,149 @@ class Printer {
           };
         });
       }
-      case "inSubquery": {
-        const lhs = this.expr(node.arg, below(at, "arg"), stage);
-        const subAt = below(at, "plan");
-        const setId = lhs.rt.nullable ? this.#stages++ : 0;
-        const ivCol = `${RESERVED}iv`;
-        const { subSql, floatPair, colRt } = this.#withSubStage(node.plan, subAt, (initial, rootAt) => {
-          let subStage = initial;
-          const col = subStage.cols[0]!;
-          const hasFloat = lhs.rt.kind === "float" || col.rt.kind === "float";
-          const needToStr =
-            (lhs.rt.kind === "enum" && col.rt.kind !== "enum") ||
-            (lhs.rt.kind !== "enum" && col.rt.kind === "enum") ||
-            (lhs.rt.kind === "enum" && col.rt.kind === "enum" && nullable(lhs.rt, false).text !== nullable(col.rt, false).text);
-          const needTrimFixed =
-            (lhs.rt.text.startsWith("FixedString") || col.rt.text.startsWith("FixedString")) &&
-            nullable(lhs.rt, false).text !== nullable(col.rt, false).text;
-          const needIp6 = lhs.rt.kind === "ip" && col.rt.kind === "ip" && nullable(lhs.rt, false).text !== nullable(col.rt, false).text;
-          const needSubTransform =
-            (col.rt.nullable && !lhs.rt.nullable) ||
-            (hasFloat && col.rt.kind === "float") ||
-            (needToStr && col.rt.kind === "enum") ||
-            (needTrimFixed && col.rt.text.startsWith("FixedString")) ||
-            (needIp6 && col.rt.text === "IPv4");
-          if (needSubTransform) {
-            if (subStage.sealed || subStage.group || subStage.limit || subStage.limitBy || subStage.distinct || subStage.having.length || subStage.windowed) {
-              subStage = this.#close(subStage, rootAt);
-            }
-            const inner = subStage.cols[0]!;
-            const val = this.#value(inner, subStage);
-            if (inner.rt.nullable && !lhs.rt.nullable) {
-              subStage.where.push({ at: subStage.where.at(-1)?.at ?? at, sql: ["isNotNull(", val, ")"] });
-            }
-            let nextSql: Frag | undefined;
-            if (hasFloat && inner.rt.kind === "float") nextSql = identity(val, inner.rt);
-            else if (needTrimFixed && inner.rt.text.startsWith("FixedString")) nextSql = ["trimRight(toString(", val, "), char(0))"];
-            else if (needToStr && inner.rt.kind === "enum") nextSql = needTrimFixed ? ["trimRight(toString(", val, "), char(0))"] : ["toString(", val, ")"];
-            else if (needIp6 && inner.rt.text === "IPv4") nextSql = ["toIPv6(", val, ")"];
-            if (nextSql !== undefined) {
-              subStage.cols = [{ ...inner, sql: nextSql, size: inner.size + 1 }];
-            }
-          }
-          const printed = lhs.rt.nullable
-            ? new Isolated([
-                "(",
-                span(rootAt, [
-                  `SELECT groupUniqArray(${ivCol}) FROM (`,
-                  this.#print(subStage, true, () => ivCol),
-                  `) AS ${RESERVED}is${setId}`,
-                ]),
-                ")",
-              ])
-            : new Isolated(["(", this.#print(subStage, true), ")"]);
-          return {
-            subSql: printed as Frag,
-            floatPair: hasFloat,
-            colRt: col.rt,
-          };
-        });
-        const needToStr =
-          (lhs.rt.kind === "enum" && colRt.kind !== "enum") ||
-          (lhs.rt.kind !== "enum" && colRt.kind === "enum") ||
-          (lhs.rt.kind === "enum" && colRt.kind === "enum" && nullable(lhs.rt, false).text !== nullable(colRt, false).text);
-        const needTrimFixed =
-          (lhs.rt.text.startsWith("FixedString") || colRt.text.startsWith("FixedString")) &&
-          nullable(lhs.rt, false).text !== nullable(colRt, false).text;
-        const needIp6 = lhs.rt.kind === "ip" && colRt.kind === "ip" && nullable(lhs.rt, false).text !== nullable(colRt, false).text;
-        const adaptLhs = (x: Frag): Frag => {
-          if (floatPair && lhs.rt.kind === "float") return identity(x, lhs.rt);
-          if (needTrimFixed && lhs.rt.text.startsWith("FixedString")) return ["trimRight(toString(", x, "), char(0))"];
-          if (needToStr && lhs.rt.kind === "enum") return needTrimFixed ? ["trimRight(toString(", x, "), char(0))"] : ["toString(", x, ")"];
-          if (needIp6 && lhs.rt.text === "IPv4") return ["toIPv6(", x, ")"];
-          return x;
-        };
-        if (lhs.rt.nullable) {
-          // Align NULL semantics with isIn([]) (S27, decision 0224): when the subquery produces zero non-NULL values,
-          // `NULL.isIn(emptyFrame)` returns `false` (not `NULL`), evaluating both `lhs` and `subSql` once via 2-arg arrayMap (L9, L13).
-          const xVar = `${RESERVED}x${setId}`;
-          const sVar = `${RESERVED}s${setId}`;
-          const argX = adaptLhs(xVar);
-          let body: Frag = ["(((", argX, " IN ", sVar, ") OR (isNull(", xVar, ") AND NULL)) AND materialize(notEmpty(", sVar, ")))"];
-          if (lhs.rt.kind === "float") body = ["if(isNaN(", xVar, "), 0, ", body, ")"];
-          return {
-            sql: [`arrayMap((${xVar}, ${sVar}) -> `, body, ", [", lhs.sql, "], [", subSql, "])[1]"],
-            rt: nullable(BOOL, true),
-            uint8Bool: true,
-          };
+      case "inSubquery":
+        return this.#inSubquery(node, at, stage, false);
+      default:
+        return defect(node.kind);
+    }
+  }
+
+  /**
+   * Lower `col.isIn(singleColFrame)` using ClickHouse hash `Set` `IN` (ADR 0235, revising decision 0224's `groupUniqArray` scan):
+   * - Filter context (`filter2vl = true`, strictly positive 2VL positions): emits `(isNotNull(x) AND (x IN (<nonNullSub>)))`
+   *   (with `assumeNotNull` only when `adaptLhs` or float `isNaN` guards apply), enabling `MergeTree` primary-key granule pruning
+   *   and `O(1)` `Set` lookup without wrapping `x` in `arrayMap`.
+   * - Expression context (`filter2vl = false`, 3VL `.assign`/`SELECT`/`when`/`notIn`/`OR`/`NOT`): hoists the filtered non-NULL
+   *   subquery once into a stage-level CTE `_chdf_isN` (preserving L13 linear size), then checks
+   *   `if(isNull(x), if(isNotNull((SELECT toUInt8(1) FROM _chdf_isN LIMIT 1)), NULL, toUInt8(0)), toUInt8(argX IN _chdf_isN))`,
+   *   preserving exact S27 empty-set (`false` for `NULL`), non-empty `NULL` (even under `transform_null_in = 1`), and `NaN` semantics (L9).
+   */
+  #inSubquery(node: Extract<Node, { kind: "inSubquery" }>, at: At, stage: Stage, filter2vl: boolean): Typed {
+    const lhs = this.expr(node.arg, below(at, "arg"), stage);
+    const subAt = below(at, "plan");
+    const useCte = lhs.rt.nullable && !filter2vl;
+    const setId = useCte ? this.#stages++ : 0;
+    const ivCol = `${RESERVED}iv`;
+    const cteName = `${RESERVED}is${setId}`;
+    const { subSql, floatPair, colRt, rootAt: subRootAt } = this.#withSubStage(node.plan, subAt, (initial, rootAt) => {
+      let subStage = initial;
+      const col = subStage.cols[0]!;
+      const hasFloat = lhs.rt.kind === "float" || col.rt.kind === "float";
+      const needToStr =
+        (lhs.rt.kind === "enum" && col.rt.kind !== "enum") ||
+        (lhs.rt.kind !== "enum" && col.rt.kind === "enum") ||
+        (lhs.rt.kind === "enum" && col.rt.kind === "enum" && nullable(lhs.rt, false).text !== nullable(col.rt, false).text);
+      const needTrimFixed =
+        (lhs.rt.text.startsWith("FixedString") || col.rt.text.startsWith("FixedString")) &&
+        nullable(lhs.rt, false).text !== nullable(col.rt, false).text;
+      const needIp6 = lhs.rt.kind === "ip" && col.rt.kind === "ip" && nullable(lhs.rt, false).text !== nullable(col.rt, false).text;
+      const needSubTransform =
+        col.rt.nullable ||
+        (hasFloat && col.rt.kind === "float") ||
+        (needToStr && col.rt.kind === "enum") ||
+        (needTrimFixed && col.rt.text.startsWith("FixedString")) ||
+        (needIp6 && col.rt.text === "IPv4");
+      if (needSubTransform) {
+        if (subStage.sealed || subStage.group || subStage.limit || subStage.limitBy || subStage.distinct || subStage.having.length || subStage.windowed) {
+          subStage = this.#close(subStage, rootAt);
         }
-        const buildIn = (x: Frag): Frag => {
-          const argX = adaptLhs(x);
-          let expr: Frag = ["(", argX, " IN ", subSql, ")"];
-          if (lhs.rt.kind === "float") expr = ["if(isNaN(", x, "), 0, ", expr, ")"];
-          return expr;
+        const inner = subStage.cols[0]!;
+        const val = this.#value(inner, subStage);
+        // Unwrap plain column-ref Span(s) emitted by a later select() so pushing isNotNull onto an earlier filter() WHERE keeps monotonic source-map ownership.
+        let innerVal: Frag = val;
+        while (true) {
+          if (innerVal instanceof Span) innerVal = innerVal.body;
+          else if (Array.isArray(innerVal) && innerVal.length === 1) innerVal = innerVal[0]!;
+          else break;
+        }
+        const bareVal: Frag = innerVal instanceof Ref ? innerVal : val;
+        if (inner.rt.nullable) {
+          subStage.where.push({ at: subStage.where.at(-1)?.at ?? at, sql: ["isNotNull(", bareVal, ")"] });
+        }
+        const valNn: Frag = inner.rt.nullable ? ["assumeNotNull(", val, ")"] : val;
+        let nextSql: Frag | undefined;
+        if (hasFloat && inner.rt.kind === "float") nextSql = identity(valNn, nullable(inner.rt, false));
+        else if (needTrimFixed && inner.rt.text.startsWith("FixedString")) nextSql = ["trimRight(toString(", valNn, "), char(0))"];
+        else if (needToStr && inner.rt.kind === "enum") nextSql = needTrimFixed ? ["trimRight(toString(", valNn, "), char(0))"] : ["toString(", valNn, ")"];
+        else if (needIp6 && inner.rt.text === "IPv4") nextSql = ["toIPv6(", valNn, ")"];
+        else if (inner.rt.nullable) nextSql = valNn;
+        if (nextSql !== undefined) {
+          subStage.cols = [{ ...inner, sql: nextSql, size: inner.size + 1 }];
+        }
+      }
+      if (useCte) {
+        const cteSql = span(rootAt, this.#print(subStage, true, () => ivCol));
+        (stage.ctes ??= []).push({ name: cteName, sql: cteSql });
+        return { subSql: cteName as Frag, floatPair: hasFloat, colRt: col.rt, rootAt };
+      }
+      const printed = new Isolated(["(", this.#print(subStage, true), ")"]);
+      return {
+        subSql: printed as Frag,
+        floatPair: hasFloat,
+        colRt: col.rt,
+        rootAt,
+      };
+    });
+    const needToStr =
+      (lhs.rt.kind === "enum" && colRt.kind !== "enum") ||
+      (lhs.rt.kind !== "enum" && colRt.kind === "enum") ||
+      (lhs.rt.kind === "enum" && colRt.kind === "enum" && nullable(lhs.rt, false).text !== nullable(colRt, false).text);
+    const needTrimFixed =
+      (lhs.rt.text.startsWith("FixedString") || colRt.text.startsWith("FixedString")) &&
+      nullable(lhs.rt, false).text !== nullable(colRt, false).text;
+    const needIp6 = lhs.rt.kind === "ip" && colRt.kind === "ip" && nullable(lhs.rt, false).text !== nullable(colRt, false).text;
+    const needAdapt =
+      (floatPair && lhs.rt.kind === "float") ||
+      (needTrimFixed && lhs.rt.text.startsWith("FixedString")) ||
+      (needToStr && lhs.rt.kind === "enum") ||
+      (needIp6 && lhs.rt.text === "IPv4");
+    const adaptLhs = (x: Frag): Frag => {
+      if (floatPair && lhs.rt.kind === "float") return identity(x, lhs.rt);
+      if (needTrimFixed && lhs.rt.text.startsWith("FixedString")) return ["trimRight(toString(", x, "), char(0))"];
+      if (needToStr && lhs.rt.kind === "enum") return needTrimFixed ? ["trimRight(toString(", x, "), char(0))"] : ["toString(", x, ")"];
+      if (needIp6 && lhs.rt.text === "IPv4") return ["toIPv6(", x, ")"];
+      return x;
+    };
+    if (lhs.rt.nullable) {
+      if (filter2vl) {
+        const build2vl = (x: Frag): Frag => {
+          if (!needAdapt) return ["(isNotNull(", x, ") AND (", x, " IN ", subSql, "))"];
+          const xNn: Frag = ["assumeNotNull(", x, ")"];
+          const test: Frag = ["(", adaptLhs(xNn), " IN ", subSql, ")"];
+          const body: Frag = lhs.rt.kind === "float" ? ["if(isNaN(", xNn, "), 0, ", test, ")"] : test;
+          return ["(isNotNull(", x, ") AND ", body, ")"];
         };
         return {
-          sql: let1(buildIn, lhs.sql),
+          sql: this.#isSimple(node.arg, stage) ? build2vl(lhs.sql) : let1(build2vl, lhs.sql),
           rt: BOOL,
           uint8Bool: true,
         };
       }
-      default:
-        return defect(node.kind);
+      // 3VL expression context: single-emit stage CTE `_chdf_isN` gives O(1) hash `Set` lookup and O(1) LIMIT-1 emptiness check (L9, L13, S27).
+      const hasAny: Frag = new Isolated(["isNotNull((", span(subRootAt, `SELECT toUInt8(1) FROM ${cteName} LIMIT 1`), "))"]);
+      const build3vl = (x: Frag): Frag => {
+        const xNn: Frag = ["assumeNotNull(", x, ")"];
+        const hit: Frag = ["toUInt8((", adaptLhs(xNn), " IN ", subSql, "))"];
+        const nonNull: Frag = lhs.rt.kind === "float" ? ["if(isNaN(", xNn, "), toUInt8(0), ", hit, ")"] : hit;
+        return ["if(isNull(", x, "), if(", hasAny, ", NULL, toUInt8(0)), ", nonNull, ")"];
+      };
+      return {
+        sql: let1(build3vl, lhs.sql),
+        rt: nullable(BOOL, true),
+        uint8Bool: true,
+      };
     }
+    const buildIn = (x: Frag): Frag => {
+      const argX = adaptLhs(x);
+      let expr: Frag = ["(", argX, " IN ", subSql, ")"];
+      if (lhs.rt.kind === "float") expr = ["if(isNaN(", x, "), 0, ", expr, ")"];
+      return expr;
+    };
+    return {
+      sql: let1(buildIn, lhs.sql),
+      rt: BOOL,
+      uint8Bool: true,
+    };
   }
 
   #withSubStage<T>(plan: PlanNode, subAt: At, fn: (subStage: Stage, rootAt: At) => T): T {
@@ -4509,6 +4569,8 @@ class Printer {
     directLabel(): Frag;
     indexExpr(): Frag;
     labelFromIndex(kRef: Frag): Frag;
+    monoBucket?: () => Frag;
+    indexFromBucket?: (bRef: Frag) => Frag;
   } {
     const colTz = src.rt.kind === "date" ? (tzOpt ?? "UTC") : zoneOf(src.rt);
     const tz = tzOpt ?? colTz ?? "UTC";
@@ -4536,6 +4598,41 @@ class Printer {
 
     const isCal = step.kind === "calendar";
     const ns = isCal ? 0n : BigInt(step.ns);
+    // On both CH 26.8 and 26.12, 2-arg `toStartOfInterval(ts, toInterval<Unit>(n))` preserves exact DateTime/DateTime64(3|6|9)
+    // types without pre-1970 clamping, matches S16's Thursday epoch anchor for multi-day UTC steps, and unlocks
+    // AggregatingInOrderTransform + primary-key granule pruning (ADR 0235).
+    const utcUnit =
+      !isCal && colTz === "UTC" && tz === "UTC" && outRt.text === src.rt.text
+        ? src.rt.text === "DateTime('UTC')" && ns % 1_000_000_000n === 0n && ns / 1_000_000_000n <= INT64_MAX
+          ? { fn: "toIntervalSecond", units: ns / 1_000_000_000n, isDT64: false }
+          : src.rt.text === "DateTime64(3, 'UTC')" && ns % 1_000_000n === 0n && ns / 1_000_000n <= INT64_MAX
+            ? { fn: "toIntervalMillisecond", units: ns / 1_000_000n, isDT64: true }
+            : src.rt.text === "DateTime64(6, 'UTC')" && ns % 1_000n === 0n && ns / 1_000n <= INT64_MAX
+              ? { fn: "toIntervalMicrosecond", units: ns / 1_000n, isDT64: true }
+              : src.rt.text === "DateTime64(9, 'UTC')" && ns <= INT64_MAX
+                ? { fn: "toIntervalNanosecond", units: ns, isDT64: true }
+                : undefined
+        : undefined;
+    const monoHooks = utcUnit
+      ? {
+          monoBucket: (): Frag => ["toStartOfInterval(", src.sql, `, ${utcUnit.fn}(`, this.#litParam("Int64", utcUnit.units.toString()), "))"],
+          indexFromBucket: (bRef: Frag): Frag => [
+            "intDiv(",
+            utcUnit.isDT64 ? ["reinterpretAsInt64(", bRef, ")"] : ["toInt64(", bRef, ")"],
+            ", ",
+            this.#litParam("Int64", utcUnit.units.toString()),
+            ")",
+          ],
+        }
+      : {};
+    const utcDirectLabel = utcUnit
+      ? (): Frag => {
+          const stepLit: Frag = [`${utcUnit.fn}(`, this.#litParam("Int64", utcUnit.units.toString()), ")"];
+          const floored: Frag = ["toStartOfInterval(", src.sql, ", ", stepLit, ")"];
+          return label === "left" ? floored : ["plus(", floored, ", ", stepLit, ")"];
+        }
+      : undefined;
+
     if (isCal || ns % DAY_NS === 0n) {
       const unit = isCal ? BigInt(step.months) : ns / DAY_NS;
       const toIdx = (d32: Frag): Frag =>
@@ -4544,7 +4641,13 @@ class Printer {
         isCal ? ["addMonths(toDate32(toInt32(0)), ", target, ")"] : ["toDate32(toInt32(", target, "))"];
       return {
         directLabel: () => {
+          if (utcDirectLabel) return utcDirectLabel();
           const tzSlot = this.#litParam("String", tz);
+          // For 16-bit `Date` (never pre-1970), `toStartOfInterval(..., toIntervalMonth(n))` returns `Date` (no 2106 clamping)
+          // and keeps AggregatingInOrderTransform across all zones. Multi-day `toIntervalDay` clamps past 2106-02-07 on CH 26.8 (ADR 0235).
+          if (src.rt.text === "Date" && label === "left" && isCal && unit <= INT64_MAX) {
+            return ["toDateTime64(toStartOfInterval(", src.sql, ", toIntervalMonth(", this.#litParam("Int64", unit.toString()), ")), 0, ", tzSlot, ")"];
+          }
           const d32 = d32Of(tzSlot);
           if (!isCal && unit === 1n && label === "left") return midnight(d32, tzSlot);
           const idx = toIdx(d32);
@@ -4571,6 +4674,7 @@ class Printer {
           const target: Frag = unit === 1n ? kAdj : ["(", kAdj, " * ", this.#litParam("Int64", unit.toString()), ")"];
           return midnight(fromIdx(target), tzSlot);
         },
+        ...monoHooks,
       };
     }
 
@@ -4589,6 +4693,7 @@ class Printer {
     const originExpr = (): Frag => ["toInt128(reinterpretAsInt64(toDateTime64(toDate32(toInt32(0)), ", String(prec), ", ", this.#litParam("String", tz), ")))"];
     return {
       directLabel: () => {
+        if (utcDirectLabel) return utcDirectLabel();
         if (label === "left" && outTickNs % ns === 0n) {
           if (src.rt.kind === "date") {
             const tzSlot = this.#litParam("String", tz);
@@ -4617,13 +4722,17 @@ class Printer {
         const ticks: Frag = tz === "UTC" ? ["toInt64(", kAdj, " * ", stepSlot, ")"] : ["toInt64(", originExpr(), " + ", kAdj, " * ", stepSlot, ")"];
         return fromTicks(ticks);
       },
+      ...monoHooks,
     };
   }
 
   /**
-   * Lower `resample(every, { on, by, tz, label, fill }).agg(measures)` (T2, S15/buckets, S16, decision 0085).
-   * - `fill: "none"`: direct `GROUP BY` on bucket label and S5-keyed `by` keys.
-   * - `fill: "zero" | "locf" | "linear"`: integer bucket-index CTE + per-series `range()` grid + `LEFT JOIN` + window fill.
+   * Lower `resample(every, { on, by, tz, label, fill }).agg(measures)` (T2, S15/buckets, S16, decisions 0085 & 0235).
+   * - `fill: "none"`: direct `GROUP BY` on bucket label (monotonic `toStartOfInterval` for UTC fixed steps and `Date`) and S5-keyed `by` keys.
+   * - `fill: "zero" | "locf" | "linear"`: single-scan `ORDER BY ... k ASC WITH FILL STEP 1 INTERPOLATE (p AS toUInt8(0))`
+   *   (eliminating the unmaterialized CTE double-scan on CH 26.8 while preserving `AggregatingInOrderTransform` on monotonic buckets),
+   *   falling back to the `WITH cte AS (...) LEFT JOIN` shape only for non-nullable `Tuple` measures containing non-nullable `Enum`
+   *   (CH 26.8 Code 691 on default gap row) or `map`/`opaque` `by` keys.
    */
   #resample(
     stage: Stage,
@@ -4647,15 +4756,19 @@ class Printer {
     let groupedCols: Column[] = [];
     let measureCols: Column[] = [];
     let labelFromIndex!: (kRef: Frag) => Frag;
+    let indexFromBucket: ((bRef: Frag) => Frag) | undefined;
     const aggStage = this.#naming(joined, s1, mark, at, (s) => {
       const onRaw = this.expr(b.on, below(at, "bucket", "on"), s);
       if (onRaw.rt.nullable) s.where.push({ at, sql: span(at, "(", onRaw.sql, " IS NOT NULL)") });
       const onSrc: Typed = onRaw.rt.nullable ? { sql: ["assumeNotNull(", onRaw.sql, ")"], rt: nullable(onRaw.rt, false) } : onRaw;
       const plan = this.#bucketPlan(onSrc, outRt, b.every, b.tz, b.label);
       labelFromIndex = plan.labelFromIndex;
+      indexFromBucket = !noFill ? plan.indexFromBucket : undefined;
       const headCol: Column = noFill
         ? { name: onName, rt: outRt, sql: span(at, plan.directLabel()), size: 1, named: at }
-        : { name: `${RESERVED}k`, rt: t.Int64.rt, sql: span(at, plan.indexExpr()), size: 1, named: at };
+        : plan.monoBucket
+          ? { name: `${RESERVED}b`, rt: outRt, sql: span(at, plan.monoBucket()), size: 1, named: at }
+          : { name: `${RESERVED}k`, rt: t.Int64.rt, sql: span(at, plan.indexExpr()), size: 1, named: at };
       const keys = node.keys.map(([name, expr], i) => this.#column(name, expr, below(at, "keys", i, 1), at, s));
       if (node.dropNullKeys) for (const key of keys) if (key.rt.nullable) s.where.push({ at, sql: span(at, "(", this.#value(key, s), " IS NOT NULL)") });
       measureCols = keptMeasures.map(([name, expr, i]): Column => {
@@ -4670,7 +4783,8 @@ class Printer {
     });
     if (noFill) return aggStage;
 
-    const kAlias = inner(aggStage, 0);
+    const headAlias = inner(aggStage, 0);
+    const kOutAlias = indexFromBucket ? `${RESERVED}k` : headAlias;
     const bAliases = groupedCols.map((_, i) => inner(aggStage, 1 + i));
     const mAliases = measureCols.map((_, i) => inner(aggStage, 1 + groupedCols.length + i));
     const pAlias = inner(aggStage, 1 + groupedCols.length + measureCols.length);
@@ -4690,65 +4804,143 @@ class Printer {
       ...measureCols.map((c) => ({ name: c.name, rt: filledRt(c.rt), ...(fill.policy !== "linear" && c.uint8Bool ? { uint8Bool: true as const } : {}) })),
     ];
     const outAliases = outCols.map((_, i) => `${RESERVED}f${i}`);
-    const cte = `${RESERVED}r${this.#stages++}`;
-    const g = `${RESERVED}g${this.#stages++}`;
-    const r = `${RESERVED}j${this.#stages++}`;
-    const gridSql = bAliases.length
-      ? `SELECT ${bAliases.join(", ")}, assumeNotNull(min(${kAlias})) + toInt64(arrayJoin(range(toUInt64(assumeNotNull(max(${kAlias})) - assumeNotNull(min(${kAlias})) + 1)))) AS ${kAlias} FROM ${cte} GROUP BY ${bAliases.join(", ")}`
-      : `SELECT assumeNotNull(min(${kAlias})) + toInt64(arrayJoin(range(toUInt64(assumeNotNull(max(${kAlias})) - assumeNotNull(min(${kAlias})) + 1)))) AS ${kAlias} FROM ${cte} HAVING count() > 0`;
-    const joinOn = bAliases.length
-      ? `(${g}.${kAlias} = ${r}.${kAlias}) AND (tuple(${bAliases.map((a) => `${g}.${a}`).join(", ")}) = tuple(${bAliases.map((a) => `${r}.${a}`).join(", ")}))`
-      : `(${g}.${kAlias} = ${r}.${kAlias})`;
-    const rawM = (alias: string, rt: RType, qual: string): string =>
-      !/^(array|map|opaque)$/.test(rt.kind) && !rt.nullable ? `assumeNotNull(${qual}.${alias})` : `${qual}.${alias}`;
-
     const comma = (items: readonly Frag[]): Frag => items.flatMap((x, i) => (i ? [", ", x] : [x]));
-    const ctePrefix: Frag = ["WITH ", cte, " AS (", this.#print(aggStage, true), ") SELECT "];
-    let fillFrag: Frag;
-    if (measureCols.length === 0 || (fill.policy === "zero" && !cap)) {
-      const items: Frag[] = [
-        [labelFromIndex(`${g}.${kAlias}`), ` AS ${outAliases[0]!}`],
-        ...bAliases.map((a, i): Frag => `${g}.${a} AS ${outAliases[1 + i]!}`),
-        ...measureCols.map((m, i): Frag => {
-          const z = m.rt.nullable ? ["toNullable(", this.#zeroLit(m.rt), ")"] : this.#zeroLit(m.rt);
-          return [`if(ifNull(${r}.${pAlias}, 0) = 1, ${rawM(mAliases[i]!, m.rt, r)}, `, z, `) AS ${outAliases[1 + bAliases.length + i]!}`];
-        }),
-      ];
-      fillFrag = [ctePrefix, comma(items), ` FROM (${gridSql}) AS ${g}${measureCols.length ? ` LEFT JOIN ${cte} AS ${r} ON ${joinOn}` : ""}`];
-    } else {
-      const s = `${RESERVED}s${this.#stages++}`, tAlias = `${RESERVED}t`;
-      const innerItems: Frag[] = [
-        `${g}.${kAlias} AS ${kAlias}`,
-        [labelFromIndex(`${g}.${kAlias}`), ` AS ${tAlias}`],
-        ...bAliases.map((a): Frag => `${g}.${a} AS ${a}`),
-        `ifNull(${r}.${pAlias}, 0) AS ${pAlias}`,
-        ...measureCols.map((m, i): Frag => `${rawM(mAliases[i]!, m.rt, r)} AS ${mAliases[i]!}`),
-      ];
-      const innerJoin: Frag = ["SELECT ", comma(innerItems), ` FROM (${gridSql}) AS ${g} LEFT JOIN ${cte} AS ${r} ON ${joinOn}`];
-      const part = bAliases.length ? `PARTITION BY ${bAliases.map((a) => `${s}.${a}`).join(", ")} ` : "";
-      const wp = `OVER (${part}ORDER BY ${s}.${kAlias} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`;
-      const wn = `OVER (${part}ORDER BY ${s}.${kAlias} ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)`;
-      const present = `${s}.${pAlias} = 1`;
-      const withinCap: Frag | undefined = cap ? (() => { const tNs = this.#instantNs(`${s}.${tAlias}`, outRt); return ["(", tNs, " - assumeNotNull(maxIf(", tNs, `, ${present}) ${wp})) <= `, this.#litParam("Int128", cap.ns)]; })() : undefined;
+    const canWithFill =
+      groupedCols.every((c) => c.rt.kind !== "map" && c.rt.kind !== "opaque") &&
+      measureCols.every((m) => !hasNonNullEnumInTuple(m.rt));
+    const wrappedEnum = (m: Column): boolean => m.rt.kind === "enum" && !m.rt.nullable;
 
-      const outerItems: Frag[] = [
-        `${s}.${tAlias} AS ${outAliases[0]!}`,
-        ...bAliases.map((a, i): Frag => `${s}.${a} AS ${outAliases[1 + i]!}`),
-        ...measureCols.map((m, i): Frag => {
-          const ref = `${s}.${mAliases[i]!}`, alias = outAliases[1 + bAliases.length + i]!;
-          const wrapNull = (expr: Frag): Frag => (m.rt.nullable ? expr : ["toNullable(", expr, ")"]);
-          const emit = (cur: Frag, filled: Frag, nullableZero = false): Frag =>
-            !cap ? [`if(${present}, `, cur, ", ", filled, `) AS ${alias}`] : [`if(${present}, `, wrapNull(cur), ", if(", withinCap!, ", ", nullableZero ? filled : wrapNull(filled), `, NULL)) AS ${alias}`];
-          if (fill.policy === "zero") return emit(ref, ["toNullable(", this.#zeroLit(m.rt), ")"], true);
-          const unwrap = (expr: string): string => (!m.rt.nullable && !/^(array|map|opaque)$/.test(m.rt.kind) ? `assumeNotNull(${expr})` : expr);
-          const pickEdge = (fn: "argMaxIf" | "argMinIf", w: string): string => unwrap(`tupleElement(${fn}(tuple(${ref}), ${s}.${kAlias}, ${present}) ${w}, 1)`);
-          if (fill.policy === "locf") return emit(ref, pickEdge("argMaxIf", wp));
-          const prevM = `toFloat64(${pickEdge("argMaxIf", wp)})`, nextM = `toFloat64(${pickEdge("argMinIf", wn)})`;
-          const prevK = `assumeNotNull(maxIf(${s}.${kAlias}, ${present}) ${wp})`, nextK = `assumeNotNull(minIf(${s}.${kAlias}, ${present}) ${wn})`;
-          return emit(`toFloat64(${ref})`, `(${prevM} + (${nextM} - ${prevM}) * (toFloat64(${s}.${kAlias} - ${prevK}) / toFloat64(${nextK} - ${prevK})))`);
-        }),
+    let fillFrag: Frag;
+    if (canWithFill) {
+      const a = `${RESERVED}a${this.#stages++}`;
+      const kExpr: Frag = indexFromBucket ? indexFromBucket(`${a}.${headAlias}`) : `${a}.${headAlias}`;
+      const fillItems: Frag[] = [
+        [kExpr, ` AS ${kOutAlias}`],
+        ...bAliases.map((ba): Frag => `${a}.${ba} AS ${ba}`),
+        ...measureCols.map((m, i): Frag =>
+          wrappedEnum(m) ? `toNullable(${a}.${mAliases[i]!}) AS ${mAliases[i]!}` : `${a}.${mAliases[i]!} AS ${mAliases[i]!}`,
+        ),
+        ...(measureCols.length ? [`${a}.${pAlias} AS ${pAlias}`] : []),
       ];
-      fillFrag = [ctePrefix, comma(outerItems), " FROM (", innerJoin, `) AS ${s}`];
+      const orderKeys = [...bAliases.map((ba) => `${ba} ASC NULLS LAST`), `${kOutAlias} ASC WITH FILL STEP 1`].join(", ");
+      const interp = measureCols.length ? ` INTERPOLATE (${pAlias} AS toUInt8(0))` : "";
+      const filledSql: Frag = ["SELECT ", comma(fillItems), " FROM (", this.#print(aggStage, true), `) AS ${a} ORDER BY ${orderKeys}${interp}`];
+      if (measureCols.length === 0 || (fill.policy === "zero" && !cap)) {
+        const s = `${RESERVED}s${this.#stages++}`;
+        const items: Frag[] = [
+          [labelFromIndex(`${s}.${kOutAlias}`), ` AS ${outAliases[0]!}`],
+          ...bAliases.map((ba, i): Frag => `${s}.${ba} AS ${outAliases[1 + i]!}`),
+          ...measureCols.map((m, i): Frag => {
+            const z = m.rt.nullable ? ["toNullable(", this.#zeroLit(m.rt), ")"] : this.#zeroLit(m.rt);
+            return [`if(${s}.${pAlias} = 1, ${s}.${mAliases[i]!}, `, z, `) AS ${outAliases[1 + bAliases.length + i]!}`];
+          }),
+        ];
+        fillFrag = ["SELECT ", comma(items), " FROM (", filledSql, `) AS ${s}`];
+      } else {
+        const s0 = `${RESERVED}g${this.#stages++}`, s = `${RESERVED}s${this.#stages++}`, tAlias = `${RESERVED}t`;
+        const innerItems: Frag[] = [
+          `${s0}.${kOutAlias} AS ${kOutAlias}`,
+          [labelFromIndex(`${s0}.${kOutAlias}`), ` AS ${tAlias}`],
+          ...bAliases.map((ba): Frag => `${s0}.${ba} AS ${ba}`),
+          `${s0}.${pAlias} AS ${pAlias}`,
+          ...measureCols.map((m, i): Frag => `${s0}.${mAliases[i]!} AS ${mAliases[i]!}`),
+        ];
+        const innerJoin: Frag = ["SELECT ", comma(innerItems), " FROM (", filledSql, `) AS ${s0}`];
+        const part = bAliases.length ? `PARTITION BY ${bAliases.map((ba) => `${s}.${ba}`).join(", ")} ` : "";
+        const wp = `OVER (${part}ORDER BY ${s}.${kOutAlias} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`;
+        const wn = `OVER (${part}ORDER BY ${s}.${kOutAlias} ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)`;
+        const present = `${s}.${pAlias} = 1`;
+        const withinCap: Frag | undefined = cap ? (() => { const tNs = this.#instantNs(`${s}.${tAlias}`, outRt); return ["(", tNs, " - assumeNotNull(maxIf(", tNs, `, ${present}) ${wp})) <= `, this.#litParam("Int128", cap.ns)]; })() : undefined;
+
+        const outerItems: Frag[] = [
+          `${s}.${tAlias} AS ${outAliases[0]!}`,
+          ...bAliases.map((ba, i): Frag => `${s}.${ba} AS ${outAliases[1 + i]!}`),
+          ...measureCols.map((m, i): Frag => {
+            const ref = `${s}.${mAliases[i]!}`, alias = outAliases[1 + bAliases.length + i]!;
+            const wrapNull = (expr: Frag): Frag => (m.rt.nullable || wrappedEnum(m) ? expr : ["toNullable(", expr, ")"]);
+            const emit = (cur: Frag, filled: Frag, nullableZero = false): Frag =>
+              !cap ? [`if(${present}, `, cur, ", ", filled, `) AS ${alias}`] : [`if(${present}, `, wrapNull(cur), ", if(", withinCap!, ", ", nullableZero ? filled : wrapNull(filled), `, NULL)) AS ${alias}`];
+            if (fill.policy === "zero") return emit(ref, ["toNullable(", this.#zeroLit(m.rt), ")"], true);
+            const unwrap = (expr: string): string => (!m.rt.nullable && !/^(array|map|opaque)$/.test(m.rt.kind) ? `assumeNotNull(${expr})` : expr);
+            const pickEdge = (fn: "argMaxIf" | "argMinIf", w: string): string => unwrap(`tupleElement(${fn}(tuple(${ref}), ${s}.${kOutAlias}, ${present}) ${w}, 1)`);
+            if (fill.policy === "locf") return emit(!cap && wrappedEnum(m) ? `assumeNotNull(${ref})` : ref, pickEdge("argMaxIf", wp));
+            const prevM = `toFloat64(${pickEdge("argMaxIf", wp)})`, nextM = `toFloat64(${pickEdge("argMinIf", wn)})`;
+            const prevK = `assumeNotNull(maxIf(${s}.${kOutAlias}, ${present}) ${wp})`, nextK = `assumeNotNull(minIf(${s}.${kOutAlias}, ${present}) ${wn})`;
+            return emit(`toFloat64(${ref})`, `(${prevM} + (${nextM} - ${prevM}) * (toFloat64(${s}.${kOutAlias} - ${prevK}) / toFloat64(${nextK} - ${prevK})))`);
+          }),
+        ];
+        fillFrag = ["SELECT ", comma(outerItems), " FROM (", innerJoin, `) AS ${s}`];
+      }
+    } else {
+      const cte = `${RESERVED}r${this.#stages++}`;
+      const g = `${RESERVED}g${this.#stages++}`;
+      const r = `${RESERVED}j${this.#stages++}`;
+      const cteBody: Frag = indexFromBucket
+        ? (() => {
+            const a = `${RESERVED}a${this.#stages++}`;
+            const cols: Frag[] = [
+              [indexFromBucket(`${a}.${headAlias}`), ` AS ${kOutAlias}`],
+              ...bAliases.map((ba): Frag => `${a}.${ba} AS ${ba}`),
+              ...measureCols.map((_, i): Frag => `${a}.${mAliases[i]!} AS ${mAliases[i]!}`),
+              `${a}.${pAlias} AS ${pAlias}`,
+            ];
+            return ["SELECT ", comma(cols), " FROM (", this.#print(aggStage, true), `) AS ${a}`];
+          })()
+        : this.#print(aggStage, true);
+      const gridSql = bAliases.length
+        ? `SELECT ${bAliases.join(", ")}, assumeNotNull(min(${kOutAlias})) + toInt64(arrayJoin(range(toUInt64(assumeNotNull(max(${kOutAlias})) - assumeNotNull(min(${kOutAlias})) + 1)))) AS ${kOutAlias} FROM ${cte} GROUP BY ${bAliases.join(", ")}`
+        : `SELECT assumeNotNull(min(${kOutAlias})) + toInt64(arrayJoin(range(toUInt64(assumeNotNull(max(${kOutAlias})) - assumeNotNull(min(${kOutAlias})) + 1)))) AS ${kOutAlias} FROM ${cte} HAVING count() > 0`;
+      const joinOn = bAliases.length
+        ? `(${g}.${kOutAlias} = ${r}.${kOutAlias}) AND (tuple(${bAliases.map((ba) => `${g}.${ba}`).join(", ")}) = tuple(${bAliases.map((ba) => `${r}.${ba}`).join(", ")}))`
+        : `(${g}.${kOutAlias} = ${r}.${kOutAlias})`;
+      const rawM = (alias: string, rt: RType, qual: string): string =>
+        !/^(array|map|opaque)$/.test(rt.kind) && !rt.nullable ? `assumeNotNull(${qual}.${alias})` : `${qual}.${alias}`;
+      const ctePrefix: Frag = ["WITH ", cte, " AS (", cteBody, ") SELECT "];
+      if (measureCols.length === 0 || (fill.policy === "zero" && !cap)) {
+        const items: Frag[] = [
+          [labelFromIndex(`${g}.${kOutAlias}`), ` AS ${outAliases[0]!}`],
+          ...bAliases.map((ba, i): Frag => `${g}.${ba} AS ${outAliases[1 + i]!}`),
+          ...measureCols.map((m, i): Frag => {
+            const z = m.rt.nullable ? ["toNullable(", this.#zeroLit(m.rt), ")"] : this.#zeroLit(m.rt);
+            return [`if(ifNull(${r}.${pAlias}, 0) = 1, ${rawM(mAliases[i]!, m.rt, r)}, `, z, `) AS ${outAliases[1 + bAliases.length + i]!}`];
+          }),
+        ];
+        fillFrag = [ctePrefix, comma(items), ` FROM (${gridSql}) AS ${g}${measureCols.length ? ` LEFT JOIN ${cte} AS ${r} ON ${joinOn}` : ""}`];
+      } else {
+        const s = `${RESERVED}s${this.#stages++}`, tAlias = `${RESERVED}t`;
+        const innerItems: Frag[] = [
+          `${g}.${kOutAlias} AS ${kOutAlias}`,
+          [labelFromIndex(`${g}.${kOutAlias}`), ` AS ${tAlias}`],
+          ...bAliases.map((ba): Frag => `${g}.${ba} AS ${ba}`),
+          `ifNull(${r}.${pAlias}, 0) AS ${pAlias}`,
+          ...measureCols.map((m, i): Frag => `${rawM(mAliases[i]!, m.rt, r)} AS ${mAliases[i]!}`),
+        ];
+        const innerJoin: Frag = ["SELECT ", comma(innerItems), ` FROM (${gridSql}) AS ${g} LEFT JOIN ${cte} AS ${r} ON ${joinOn}`];
+        const part = bAliases.length ? `PARTITION BY ${bAliases.map((ba) => `${s}.${ba}`).join(", ")} ` : "";
+        const wp = `OVER (${part}ORDER BY ${s}.${kOutAlias} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`;
+        const wn = `OVER (${part}ORDER BY ${s}.${kOutAlias} ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)`;
+        const present = `${s}.${pAlias} = 1`;
+        const withinCap: Frag | undefined = cap ? (() => { const tNs = this.#instantNs(`${s}.${tAlias}`, outRt); return ["(", tNs, " - assumeNotNull(maxIf(", tNs, `, ${present}) ${wp})) <= `, this.#litParam("Int128", cap.ns)]; })() : undefined;
+
+        const outerItems: Frag[] = [
+          `${s}.${tAlias} AS ${outAliases[0]!}`,
+          ...bAliases.map((ba, i): Frag => `${s}.${ba} AS ${outAliases[1 + i]!}`),
+          ...measureCols.map((m, i): Frag => {
+            const ref = `${s}.${mAliases[i]!}`, alias = outAliases[1 + bAliases.length + i]!;
+            const wrapNull = (expr: Frag): Frag => (m.rt.nullable ? expr : ["toNullable(", expr, ")"]);
+            const emit = (cur: Frag, filled: Frag, nullableZero = false): Frag =>
+              !cap ? [`if(${present}, `, cur, ", ", filled, `) AS ${alias}`] : [`if(${present}, `, wrapNull(cur), ", if(", withinCap!, ", ", nullableZero ? filled : wrapNull(filled), `, NULL)) AS ${alias}`];
+            if (fill.policy === "zero") return emit(ref, ["toNullable(", this.#zeroLit(m.rt), ")"], true);
+            const unwrap = (expr: string): string => (!m.rt.nullable && !/^(array|map|opaque)$/.test(m.rt.kind) ? `assumeNotNull(${expr})` : expr);
+            const pickEdge = (fn: "argMaxIf" | "argMinIf", w: string): string => unwrap(`tupleElement(${fn}(tuple(${ref}), ${s}.${kOutAlias}, ${present}) ${w}, 1)`);
+            if (fill.policy === "locf") return emit(ref, pickEdge("argMaxIf", wp));
+            const prevM = `toFloat64(${pickEdge("argMaxIf", wp)})`, nextM = `toFloat64(${pickEdge("argMinIf", wn)})`;
+            const prevK = `assumeNotNull(maxIf(${s}.${kOutAlias}, ${present}) ${wp})`, nextK = `assumeNotNull(minIf(${s}.${kOutAlias}, ${present}) ${wn})`;
+            return emit(`toFloat64(${ref})`, `(${prevM} + (${nextM} - ${prevM}) * (toFloat64(${s}.${kOutAlias} - ${prevK}) / toFloat64(${nextK} - ${prevK})))`);
+          }),
+        ];
+        fillFrag = [ctePrefix, comma(outerItems), " FROM (", innerJoin, `) AS ${s}`];
+      }
     }
 
     const next = this.#open(["(", span(at, fillFrag), ")"], outCols, at, (_, i) => outAliases[i]!);
@@ -5469,6 +5661,18 @@ function hasFloat(rt: RType): boolean {
   if (rt.kind === "tuple") return rt.elements !== undefined && rt.elements.some(hasFloat);
   if (rt.kind === "opaque") return /\bFloat(?:32|64)\b/.test(rt.text);
   return false;
+}
+
+/** Whether a positive boolean `AND`/`OR` tree contains an `inSubquery` leaf eligible for 2VL filter lowering (ADR 0235). */
+function hasInSubquery(node: Node): boolean {
+  if (node.kind === "inSubquery") return true;
+  if (node.kind === "bin" && (node.op === "AND" || node.op === "OR")) return hasInSubquery(node.lhs) || hasInSubquery(node.rhs);
+  return false;
+}
+
+/** Whether `rt` is a non-nullable Tuple containing a non-nullable Enum (CH 26.8 `WITH FILL` emits Code 691 on default value `0`, ADR 0235). */
+function hasNonNullEnumInTuple(rt: RType): boolean {
+  return rt.kind === "tuple" && !rt.nullable && (rt.elements?.some((el) => (el.kind === "enum" && !el.nullable) || hasNonNullEnumInTuple(el)) ?? false);
 }
 
 /** The length of a chain: down its sources, down the left side of a join, and down the first input of a union. A loop (L13). */
