@@ -180,6 +180,13 @@ const nonEmptyStr = (v: unknown, what: string): string => {
   return v;
 };
 
+const nonEmptyOptionStr = (value: unknown, what: string, suggestion?: string): string => {
+  if (typeof value !== "string" || !value || /[\0\r\n]/.test(value)) {
+    fail("E-TYPE", `${what} must be a non-empty single-line string.`, suggestion ? { suggestion } : undefined);
+  }
+  return value;
+};
+
 /** Clone and deeply freeze untrusted plain JSON data iteratively (L11, L13), rejecting non-plain prototypes and forbidden keys. */
 function cloneFreezeJson(root: unknown, what: string, maxNodes = 4096): unknown {
   let count = 0;
@@ -3191,7 +3198,11 @@ export const createSealedHandler: (
 
     let basePath: string | undefined;
     if (options.basePath !== undefined) {
-      const bp = nonEmptyStr(options.basePath, "basePath");
+      const bp = nonEmptyOptionStr(
+        options.basePath,
+        "createSealedHandler({ basePath })",
+        'Pass a non-empty leading "/" path prefix (e.g. "/api/chdf"), or omit basePath.',
+      );
       if (!bp.startsWith("/") || /[?#%]|\.\.|\/\//.test(bp)) {
         fail("E-TYPE", `Invalid basePath ${JSON.stringify(bp)}; expected a clean leading "/" path prefix.`);
       }
@@ -3628,10 +3639,22 @@ export const createSealedHandler: (
         return h;
       };
 
-      const gwCacheKey =
-        gwCacheCfg.enabled && method === "GET" && hasTtl && cacheableGet !== false && authCache !== "no-store"
-          ? `${endpoint.hash}\0${chosenFormat}\0${JSON.stringify(sealedCall.params)}`
-          : undefined;
+      const gwCacheKey = (() => {
+        if (!(gwCacheCfg.enabled && method === "GET" && hasTtl && cacheableGet !== false && authCache !== "no-store")) {
+          return undefined;
+        }
+        const varyNames = new Set<string>();
+        for (const h of authVary) varyNames.add(h.toLowerCase());
+        if (isCredentialed && authorize === undefined) {
+          varyNames.add("authorization");
+          varyNames.add("cookie");
+        }
+        const varyKey =
+          varyNames.size > 0
+            ? JSON.stringify([...varyNames].sort().map((h) => [h, request.headers.get(h)]))
+            : "";
+        return `${endpoint.hash}\0${chosenFormat}\0${JSON.stringify(sealedCall.params)}\0${varyKey}`;
+      })();
       if (gwCacheKey !== undefined) {
         const hit = gwCache.get(gwCacheKey);
         if (hit) {
