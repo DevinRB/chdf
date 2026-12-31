@@ -1645,3 +1645,96 @@ test("§4.5, §13 [fixture]: (decision 0225, #673) internal discovery bound-limi
   const userThenBounded = boundLimitFrame(userLimited as never, 100_000) as unknown as FrameLike;
   assert.equal(codesOf(userThenBounded).includes("A-NONUNIQUE-ORDER"), true);
 });
+
+test("L12 [fixture]: (§8.1, decision 0230, #704) withTotals() suppresses spurious A-SCHEME-MISMATCH and synthetic inputs paths, and qf.realizedVol aggregates with max()", async () => {
+  const qf = await import("../src/packs/qf.ts");
+
+  // 1. Branded identifier group key: withTotals() emits zero bogus A-SCHEME-MISMATCH on Frame and LocalFrame.
+  const branded = tableRef("m704", "orders", {
+    cust_id: t.String,
+    amount: t.Float64,
+  }).withRoles({
+    identifiers: [["cust_id", { scheme: "crm" }]],
+  });
+  const brandedWt = branded.groupBy("cust_id").withTotals().agg((r) => ({ total: r.amount.sum(), n: count() }));
+  assert.deepEqual(
+    brandedWt.advise().filter((a) => a.code === "A-SCHEME-MISMATCH"),
+    [],
+    "Frame withTotals() must not warn A-SCHEME-MISMATCH against its own NULL grand-total branch",
+  );
+  const brandedWtAfter = branded.groupBy("cust_id").agg((r) => ({ total: r.amount.sum(), n: count() })).withTotals();
+  assert.deepEqual(
+    brandedWtAfter.advise().filter((a) => a.code === "A-SCHEME-MISMATCH"),
+    [],
+    "GroupedFrame.withTotals() must not warn A-SCHEME-MISMATCH against its own NULL grand-total branch",
+  );
+
+  const localBranded = toLocal(
+    fromRows(
+      [{ cust_id: "c1", amount: 10 }, { cust_id: "c2", amount: 20 }],
+      { columns: { cust_id: t.String, amount: t.Float64 } },
+    ),
+  ).withRoles({ identifiers: [["cust_id", { scheme: "crm" }]] });
+  const localWt = localBranded.groupBy("cust_id").withTotals().agg((r) => ({ total: r.amount.sum(), n: count() }));
+  assert.deepEqual(
+    localWt.advise().filter((a) => a.code === "A-SCHEME-MISMATCH"),
+    [],
+    "LocalFrame withTotals() must not warn A-SCHEME-MISMATCH against its own NULL grand-total branch",
+  );
+
+  // Real user union combining branded and unbranded columns STILL emits A-SCHEME-MISMATCH.
+  const unbranded = tableRef("m704", "other_orders", { cust_id: t.String, amount: t.Float64 });
+  assert.ok(
+    branded.union(unbranded).advise().some((a) => a.code === "A-SCHEME-MISMATCH"),
+    "user union() with branded vs unbranded identifier must still emit A-SCHEME-MISMATCH",
+  );
+
+  // 2. Schemaless withTotals() (byName: true) does not leak synthetic ["inputs", ...] path segments in advise().
+  const raw = tableRef("m704", "raw_events", {
+    roles: { identifiers: [["cust_id", { scheme: "crm" }]] },
+  });
+  const rawWt = raw
+    .filter(() => raw.col("cust_id").eq(raw.col("other_id")))
+    .groupBy("cust_id")
+    .agg(() => ({ total: raw.col("v").sum(), n: count() }))
+    .withTotals();
+  const rawAdv = rawWt.advise();
+  assert.equal(rawAdv.some((a) => a.code === "A-SCHEME-MISMATCH" && a.message.includes("Union column")), false);
+  for (const adv of rawAdv) {
+    assert.equal(adv.path?.includes("inputs") ?? false, false, `schemaless withTotals() leaked synthetic union path: ${JSON.stringify(adv)}`);
+  }
+
+  // 3. Local schemaless/dynamic-like parity: LocalFrame withTotals() over Int64 sum emits no synthetic "inputs" path.
+  const rawLocal = toLocal(
+    fromRows(
+      [{ cust_id: "c1", other_id: "c2", v: 1n }],
+      { columns: { cust_id: t.String, other_id: t.String, v: t.Int64 } },
+    ),
+  ).withRoles({ identifiers: [["cust_id", { scheme: "crm" }]] });
+  const rawLocalWt = rawLocal
+    .filter((r) => r.cust_id.eq(r.other_id))
+    .groupBy("cust_id")
+    .agg((r) => ({ total: r.v.sum(), n: count() }))
+    .withTotals();
+  for (const adv of rawLocalWt.advise()) {
+    assert.equal(adv.path?.includes("inputs") ?? false, false, `LocalFrame withTotals() leaked synthetic union path: ${JSON.stringify(adv)}`);
+  }
+
+  // 4. Smoke check for tools/bench.ts makeQfFrame() fix: qf.realizedVol aggregates cleanly with max().
+  const bars = tableRef("mkt", "bars", {
+    symbol: t.LowCardinality(t.String),
+    ts: t.DateTime64(3, "UTC"),
+    px: t.Float64,
+    ret: t.Float64,
+  });
+  const qfFrame = bars
+    .expect(law.unique("symbol", "ts"), { assume: true })
+    .pipe(qf.realizedVol({ price: "px", by: ["symbol"], orderBy: "ts", rows: 20 }))
+    .groupBy("symbol")
+    .agg((r) => ({
+      sharpe: qf.sharpe({ returns: r.ret }),
+      max_vol: r.realized_vol.max(),
+      n: count(),
+    }));
+  assert.doesNotThrow(() => qfFrame.sql());
+});

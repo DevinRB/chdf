@@ -157,7 +157,7 @@ function makeQfFrame() {
     .groupBy("symbol")
     .agg((r) => ({
       sharpe: qf.sharpe({ returns: r.ret }),
-      avg_vol: r.realized_vol.mean(),
+      max_vol: r.realized_vol.max(),
       n: count(),
     }));
 }

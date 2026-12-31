@@ -153,7 +153,7 @@ import {
   type ColumnInit,
 } from "./result.ts";
 import { walkExpr } from "./rewrite.ts";
-import { NONE, derivedRoleAdvisories, incoherent, named, report, roleDropNote, step, type Facts } from "./roles.ts";
+import { NONE, derivedRoleAdvisories, incoherent, isWithTotalsUnion, named, report, roleDropNote, step, type Facts } from "./roles.ts";
 import { isTypeSpec, resolveSchemaSpec, rowsToTable } from "./rows.ts";
 import {
   localFrameData,
@@ -3608,23 +3608,6 @@ interface LocalResolvedParams {
 const isUntypedParam = (n: Node): n is Extract<Node, { kind: "param" }> =>
   n.kind === "param" && n.type === undefined && !nodeType.has(n);
 
-function isLocalSyntheticTotalsUnion(node: PlanNode): boolean {
-  if (node.kind !== "union" || node.byName || node.inputs.length !== 2) return false;
-  const [left, right] = node.inputs;
-  if (!left || !right || left.kind !== "project" || left.mode !== "select" || right.kind !== "project" || right.mode !== "select") {
-    return false;
-  }
-  if (left.exprs.length !== right.exprs.length || left.exprs.length < 2) return false;
-  const lastL = left.exprs.at(-1)!;
-  const lastR = right.exprs.at(-1)!;
-  if (!/^__chdf_is_total_*$/.test(lastL[0]) || lastR[0] !== lastL[0]) return false;
-  return (
-    lastL[1].kind === "lit" && lastL[1].type === "UInt8" && lastL[1].value === "0" &&
-    lastR[1].kind === "lit" && lastR[1].type === "UInt8" && lastR[1].value === "1" &&
-    right.exprs.some(([, e]) => e.kind === "lit" && e.value === null)
-  );
-}
-
 function localPlanChildren(node: PlanNode): readonly PlanNode[] {
   if ("source" in node) return [node.source];
   if (node.kind === "join" || node.kind === "asofJoin") return [node.left, node.right];
@@ -4065,7 +4048,7 @@ function resolveLocalParams(
           return;
         }
         case "union": {
-          const transparent = isLocalSyntheticTotalsUnion(node);
+          const transparent = isWithTotalsUnion(node);
           for (let i = 0; i < node.inputs.length; i++) {
             walkPlan(node.inputs[i]!, transparent ? path : [...path, "inputs", i]);
           }
@@ -4567,13 +4550,13 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
         return;
       }
       case "union": {
-        const transparent = isLocalSyntheticTotalsUnion(node);
+        const transparent = isWithTotalsUnion(node);
         for (let i = 0; i < node.inputs.length; i++) {
           walkPlan(node.inputs[i]!, transparent ? path : [...path, "inputs", i]);
         }
         const out = LOCAL_NODE_STATE.get(node);
         const branchStates = node.inputs.map((inp) => LOCAL_NODE_STATE.get(inp));
-        if (out) {
+        if (out && !transparent) {
           for (const col of out.cols) {
             const schemes = new Set<string>();
             let hasUnbranded = false;

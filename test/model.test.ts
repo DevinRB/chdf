@@ -3482,20 +3482,23 @@ test("L12 [fixture]: (decision 0198, #599) rollup() emits A-ROLLUP-DROPPED for o
 
     const byDay = summarize(orders, {
       by: ["region", "day"],
-      measures: { orders: expr`count()`, units: expr`sum(qty)`, revenue: expr`sum(amount)` },
+      measures: { orders: expr`count()`, units: expr`sum(qty)`, revenue: expr`sum(amount)`, avg_amount: expr`mean(amount)` },
     });
 
-    // Exact #599 repro: orders (count) and revenue (sum of unannotated amount) have no role; units is additive.
+    // ADR 0230: orders (count) and revenue (sum of unannotated amount) synthesize inferred additive roles;
+    // units preserves its declared additive role; avg_amount (mean) stays unroled and triggers A-ROLLUP-DROPPED.
     const rolled = rollup(byDay, { by: ["region"] });
     const adv = rolled.advise();
     const dropped = adv.filter((a) => a.code === "A-ROLLUP-DROPPED");
     assert.equal(dropped.length, 1);
-    assert.match(dropped[0]!.message, /"orders"/);
-    assert.match(dropped[0]!.message, /"revenue"/);
+    assert.match(dropped[0]!.message, /"avg_amount"/);
+    assert.doesNotMatch(dropped[0]!.message, /"orders"/);
+    assert.doesNotMatch(dropped[0]!.message, /"revenue"/);
     assert.doesNotMatch(dropped[0]!.message, /"region"/);
     assert.doesNotMatch(dropped[0]!.message, /"day"/);
     assert.doesNotMatch(dropped[0]!.message, /"units"/);
     assert.ok(dropped[0]!.suggestion && dropped[0]!.suggestion.length > 0);
+    assert.deepEqual(rolled.info().fields.map((c) => c.name), ["region", "orders", "units", "revenue"]);
 
     // Chained verbs preserve the advisory (emitted once).
     const chainedAdv = rolled.sortBy("region").advise().filter((a) => a.code === "A-ROLLUP-DROPPED");
@@ -3515,8 +3518,7 @@ test("L12 [fixture]: (decision 0198, #599) rollup() emits A-ROLLUP-DROPPED for o
       assert.equal(table.numRows, 2);
       const metaDropped = table.meta.advice.filter((a) => a.code === "A-ROLLUP-DROPPED");
       assert.equal(metaDropped.length, 1);
-      assert.match(metaDropped[0]!.message, /"orders"/);
-      assert.match(metaDropped[0]!.message, /"revenue"/);
+      assert.match(metaDropped[0]!.message, /"avg_amount"/);
     } finally {
       await conn.disconnect();
     }
@@ -3557,7 +3559,7 @@ test("L12 [fixture]: (decision 0198, #599) rollup() emits A-ROLLUP-DROPPED for o
       tableRef(dbName, "orders", { region: t.String, day: t.Date, qty: t.UInt32, amount: t.Float64 }),
       {
         by: ["region", "day"],
-        measures: { orders: expr`count()`, revenue: expr`sum(amount)` },
+        measures: { avg_amount: expr`mean(amount)`, max_qty: expr`max(qty)` },
       },
     );
     let caught: ChdfError | undefined;
@@ -3568,8 +3570,8 @@ test("L12 [fixture]: (decision 0198, #599) rollup() emits A-ROLLUP-DROPPED for o
     }
     assert.ok(caught instanceof ChdfError);
     assert.equal(caught.code, "E-ROLE");
-    assert.match(caught.message, /"orders"/);
-    assert.match(caught.message, /"revenue"/);
+    assert.match(caught.message, /"avg_amount"/);
+    assert.match(caught.message, /"max_qty"/);
     assert.doesNotMatch(caught.message, /summarize\(\)/);
     assert.doesNotMatch(caught.suggestion ?? "", /summarize\(\)/);
   } finally {
@@ -5536,6 +5538,111 @@ test("L8, L10, L11, S3 [fixture]: SemanticTable.select() supports { where, recor
     assert.ok(rollupProp.includes('"qty"'));
     assert.ok(rollupProp.includes('"unit_px"'));
     assert.equal(rollupProp.includes('"score"'), false, `nonAdditive score should be excluded from cloned toJsonSchema rollup: ${rollupProp}`);
+  } finally {
+    eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+
+test("L12 [fixture]: (decision 0230, #704) createModel() unannotated sum()/count() measures stay in rollup() alongside derived ratios, plain agg().pipe(rollup()) works, and role: { kind: 'none' } suppresses synthesis", () => {
+  const dbName = "m704_rollup_add";
+  eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  eng.exec(`CREATE DATABASE ${dbName}`);
+  eng.exec(`CREATE TABLE ${dbName}.sales (region String, day Date, county String, type String, revenue Float64, margin Float64, price Float64) ENGINE = Memory`);
+  eng.exec(`INSERT INTO ${dbName}.sales VALUES ('US', '2026-01-01', 'A', 'det', 100, 30, 100), ('US', '2026-01-02', 'B', 'det', 200, 50, 200), ('EU', '2026-01-01', 'A', 'flat', 50, 10, 50)`);
+
+  try {
+    const salesTbl = tableRef(dbName, "sales", {
+      region: t.String,
+      day: t.Date,
+      county: t.String,
+      type: t.String,
+      revenue: t.Float64,
+      margin: t.Float64,
+      price: t.Float64,
+    });
+
+    // 1. createModel with unannotated revenue/margin sums + derived margin_pct ratio.
+    const model = createModel(
+      { [dbName]: { sales: salesTbl } },
+      {
+        [dbName]: {
+          sales: {
+            measures: {
+              orders: () => count(),
+              revenue: (r) => r.revenue.sum(),
+              margin: (r) => r.margin.sum(),
+              suppressed_sum: { expr: salesTbl.c.revenue.sum(), role: { kind: "none" } },
+              margin_pct: { kind: "derived", expr: (m) => m.margin.div(m.revenue).mul(100) },
+            },
+          },
+        },
+      },
+    );
+
+    const s1 = model.db[dbName]!.sales!.summarize({
+      by: ["region", "day"],
+      measures: ["orders", "revenue", "margin", "margin_pct"],
+    });
+    const s1Roles = new Map(s1.roles().roles.measures ?? []);
+    assert.deepEqual(s1Roles.get("orders"), { kind: "additive" });
+    assert.deepEqual(s1Roles.get("revenue"), { kind: "additive" });
+    assert.deepEqual(s1Roles.get("margin"), { kind: "additive" });
+    assert.deepEqual(s1Roles.get("margin_pct"), { kind: "ratio", numerator: "margin", denominator: "revenue", scale: 100 });
+
+    const r1 = rollup(s1, { by: "region", orderBy: "region" });
+    assert.deepEqual(r1.info().fields.map((c) => c.name), ["region", "orders", "revenue", "margin", "margin_pct"]);
+    assert.deepEqual(r1.advise().filter((a) => a.code === "A-ROLLUP-DROPPED"), []);
+    const rows1 = eng.run(r1);
+    assert.equal(rows1.length, 2);
+    assert.equal(rows1[0]!["region"], "EU");
+    assert.equal(rows1[0]!["orders"], "1");
+    assert.equal(Number(rows1[0]!["revenue"]), 50);
+    assert.equal(Number(rows1[0]!["margin"]), 10);
+    assert.ok(Math.abs(Number(rows1[0]!["margin_pct"]) - 20) < 1e-9);
+    assert.equal(rows1[1]!["region"], "US");
+    assert.equal(rows1[1]!["orders"], "2");
+    assert.equal(Number(rows1[1]!["revenue"]), 300);
+    assert.equal(Number(rows1[1]!["margin"]), 80);
+    assert.ok(Math.abs(Number(rows1[1]!["margin_pct"]) - (80 / 300) * 100) < 1e-9);
+
+    // Explicit role: { kind: "none" } clears synthesized additive role.
+    const sSuppressed = model.db[dbName]!.sales!.summarize({
+      by: ["region", "day"],
+      measures: ["suppressed_sum"],
+    });
+    assert.equal(sSuppressed.roles().roles.measures, undefined);
+    assert.equal(codeOf(() => rollup(sSuppressed, { by: "region" })), "E-ROLE");
+
+    // 2. Plain frame.groupBy(...).agg({ sales: count(), total: r.price.sum() }).pipe(rollup({ by: ["type"] })).
+    const plainAgg = salesTbl
+      .groupBy("county", "type")
+      .agg((r) => ({ sales: count(), total: r.price.sum() }));
+    assert.deepEqual(plainAgg.roles(), {
+      roles: {
+        measures: [
+          ["sales", { kind: "additive" }],
+          ["total", { kind: "additive" }],
+        ],
+      },
+      inferred: ["measures"],
+      dropped: [],
+    });
+    const plainRoll = plainAgg.pipe(rollup({ by: ["type"], orderBy: "type" }));
+    assert.deepEqual(plainRoll.info().fields.map((c) => c.name), ["type", "sales", "total"]);
+    assert.deepEqual(plainRoll.advise().filter((a) => a.code === "A-ROLLUP-DROPPED"), []);
+    const rows2 = eng.run(plainRoll);
+    assert.deepEqual(
+      rows2.map((r) => [r["type"], r["sales"], Number(r["total"])]),
+      [
+        ["det", "2", 300],
+        ["flat", "1", 50],
+      ],
+    );
+
+    // 3. withTotals() still drops synthesized additive roles so downstream rollup() refuses with E-ROLE.
+    const plainWt = plainAgg.withTotals();
+    assert.equal(plainWt.roles().roles.measures, undefined);
+    assert.equal(codeOf(() => plainWt.pipe(rollup({ by: ["type"] }))), "E-ROLE");
   } finally {
     eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
   }

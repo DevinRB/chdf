@@ -188,7 +188,7 @@
       "order": "total by `value`",
       "notes": "One row per distinct value of a column, without counts. NULL is included unless `dropNull` is set (S5). (§4.4, §12.2)",
       "clocks": "Roles that reference only the target column are kept on `value`, matching the underlying `select` plus `distinct` or aggregation (§3.1). All other clocks are dropped.",
-      "measures": "`value` keeps its dimension role and drops any measure role; `count` has no roles.",
+      "measures": "`value` keeps its dimension role and drops any measure role; `count` (in `valueCounts`) synthesizes an inferred `additive` measure (decision 0230).",
       "staging": null
     },
     {
@@ -197,7 +197,7 @@
       "order": "total: count, then value",
       "notes": "Like pandas `value_counts`: one row per distinct value with its row count. Expands to `groupBy`, `count`, and `sortBy`. NULL is included (S5). (§4.4)",
       "clocks": "Roles that reference only the target column are kept on `value`, matching the underlying `select` plus `distinct` or aggregation (§3.1). All other clocks are dropped.",
-      "measures": "`value` keeps its dimension role and drops any measure role; `count` has no roles.",
+      "measures": "`value` keeps its dimension role and drops any measure role; `count` (in `valueCounts`) synthesizes an inferred `additive` measure (decision 0230).",
       "staging": null
     },
     {
@@ -206,7 +206,7 @@
       "order": "descending count, then scalar keys (when `sort: true`)",
       "notes": "Sugar for `groupBy(keys, { dropNull }).count(as)` with optional descending sort (defaults `{ as: \"count\", sort: true, dropNull: false }`, decision 0188).",
       "clocks": "Kept when every column the role names is a group key. `eventTime`, `knownAt`, and `recordedAt` are also preserved on an output computed as the `max` of that column. Roles tied to `eventTime` are kept only when `eventTime` is a group key; `appendOnly` is always dropped. All other clocks are dropped.",
-      "measures": "`sum` of an additive measure stays additive. A snapshot allows `first`, `last`, `argMax`, `argMin`, and `mean` (remaining a snapshot when its entity key is in the group keys) and allows `sum` only at a single instant when `eventTime` is a group key (producing an unroled output); summing a snapshot otherwise fails with `E-ROLE`. A ratio must aggregate its numerator and denominator separately: `sum`, `mean`, and `ewm` fail with `E-ROLE`, as does `wavg` unless weighted by its denominator.",
+      "measures": "`sum` of an additive measure stays additive. Non-distinct `count()` and plain numeric `sum()` (without `minCount`) over unroled expressions synthesize an inferred `additive` measure (decision 0230). A snapshot allows `first`, `last`, `argMax`, `argMin`, and `mean` (remaining a snapshot when its entity key is in the group keys) and allows `sum` only at a single instant when `eventTime` is a group key (producing an unroled output); summing a snapshot otherwise fails with `E-ROLE`. A ratio must aggregate its numerator and denominator separately: `sum`, `mean`, and `ewm` fail with `E-ROLE`, as does `wavg` unless weighted by its denominator.",
       "staging": null
     },
     {
@@ -224,7 +224,7 @@
       "order": "none",
       "notes": "S4, S5",
       "clocks": "Kept when every column the role names is a group key. `eventTime`, `knownAt`, and `recordedAt` are also preserved on an output computed as the `max` of that column. Roles tied to `eventTime` are kept only when `eventTime` is a group key; `appendOnly` is always dropped. All other clocks are dropped.",
-      "measures": "`sum` of an additive measure stays additive. A snapshot allows `first`, `last`, `argMax`, `argMin`, and `mean` (remaining a snapshot when its entity key is in the group keys) and allows `sum` only at a single instant when `eventTime` is a group key (producing an unroled output); summing a snapshot otherwise fails with `E-ROLE`. A ratio must aggregate its numerator and denominator separately: `sum`, `mean`, and `ewm` fail with `E-ROLE`, as does `wavg` unless weighted by its denominator.",
+      "measures": "`sum` of an additive measure stays additive. Non-distinct `count()` and plain numeric `sum()` (without `minCount`) over unroled expressions synthesize an inferred `additive` measure (decision 0230). A snapshot allows `first`, `last`, `argMax`, `argMin`, and `mean` (remaining a snapshot when its entity key is in the group keys) and allows `sum` only at a single instant when `eventTime` is a group key (producing an unroled output); summing a snapshot otherwise fails with `E-ROLE`. A ratio must aggregate its numerator and denominator separately: `sum`, `mean`, and `ewm` fail with `E-ROLE`, as does `wavg` unless weighted by its denominator.",
       "staging": null
     },
     {
@@ -233,7 +233,7 @@
       "order": "one row",
       "notes": "Treats the whole frame as one group, equivalent to `groupBy` with no keys (S4).",
       "clocks": "Kept when every column the role names is a group key. `eventTime`, `knownAt`, and `recordedAt` are also preserved on an output computed as the `max` of that column. Roles tied to `eventTime` are kept only when `eventTime` is a group key; `appendOnly` is always dropped. All other clocks are dropped.",
-      "measures": "`sum` of an additive measure stays additive. A snapshot allows `first`, `last`, `argMax`, `argMin`, and `mean` (remaining a snapshot when its entity key is in the group keys) and allows `sum` only at a single instant when `eventTime` is a group key (producing an unroled output); summing a snapshot otherwise fails with `E-ROLE`. A ratio must aggregate its numerator and denominator separately: `sum`, `mean`, and `ewm` fail with `E-ROLE`, as does `wavg` unless weighted by its denominator.",
+      "measures": "`sum` of an additive measure stays additive. Non-distinct `count()` and plain numeric `sum()` (without `minCount`) over unroled expressions synthesize an inferred `additive` measure (decision 0230). A snapshot allows `first`, `last`, `argMax`, `argMin`, and `mean` (remaining a snapshot when its entity key is in the group keys) and allows `sum` only at a single instant when `eventTime` is a group key (producing an unroled output); summing a snapshot otherwise fails with `E-ROLE`. A ratio must aggregate its numerator and denominator separately: `sum`, `mean`, and `ewm` fail with `E-ROLE`, as does `wavg` unless weighted by its denominator.",
       "staging": null
     },
     {
@@ -269,7 +269,7 @@
       "order": "none",
       "notes": "Sugar for `groupBy(by).agg(...)` using conditional `.where(r[on].eq(val))` reductions (auto-inferring `values` for closed `Enum`; `agg` defaults to `count()`, decision 0188).",
       "clocks": "Kept when every column the role names is a group key. `eventTime`, `knownAt`, and `recordedAt` are also preserved on an output computed as the `max` of that column. Roles tied to `eventTime` are kept only when `eventTime` is a group key; `appendOnly` is always dropped. All other clocks are dropped.",
-      "measures": "`sum` of an additive measure stays additive. A snapshot allows `first`, `last`, `argMax`, `argMin`, and `mean` (remaining a snapshot when its entity key is in the group keys) and allows `sum` only at a single instant when `eventTime` is a group key (producing an unroled output); summing a snapshot otherwise fails with `E-ROLE`. A ratio must aggregate its numerator and denominator separately: `sum`, `mean`, and `ewm` fail with `E-ROLE`, as does `wavg` unless weighted by its denominator.",
+      "measures": "`sum` of an additive measure stays additive. Non-distinct `count()` and plain numeric `sum()` (without `minCount`) over unroled expressions synthesize an inferred `additive` measure (decision 0230). A snapshot allows `first`, `last`, `argMax`, `argMin`, and `mean` (remaining a snapshot when its entity key is in the group keys) and allows `sum` only at a single instant when `eventTime` is a group key (producing an unroled output); summing a snapshot otherwise fails with `E-ROLE`. A ratio must aggregate its numerator and denominator separately: `sum`, `mean`, and `ewm` fail with `E-ROLE`, as does `wavg` unless weighted by its denominator.",
       "staging": null
     },
     {
