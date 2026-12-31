@@ -11,8 +11,8 @@ import { test } from "node:test";
 import { build } from "esbuild";
 import { Engine } from "../dogfood/engine.ts";
 import { runCli } from "../src/cli.ts";
-import { ago, catalog, ChdfError, count, createModel, law, lit, param, sql, subquery, t, tableRef, windowFunnel } from "../src/index.ts";
-import { seal, sealedTypesOf, synthesizeMv } from "../src/seal.ts";
+import { ago, catalog, ChdfError, count, createModel, desc, law, lit, param, rowNumber, sql, subquery, t, tableRef, windowFunnel } from "../src/index.ts";
+import { seal, sealedTypesOf, synthesizeBackfill, synthesizeMv } from "../src/seal.ts";
 import { verifyManifest, verifyManifestSignature } from "../src/sealed.ts";
 
 function refusal(fn: () => unknown): ChdfError {
@@ -1354,5 +1354,196 @@ test("§12.2, §12.5, L10, L11 [fixture]: #675 (decision 0227) multi-target seal
   const withRaw = ev.assign(() => ({ x: sql`1 + 1`.as(t.Int32) })).select("tenant", "x");
   assert.equal(refusal(() => seal({ dailyTotals, withRaw }, { targets: ["endpoints", "mv"] })).code, "E-IR");
 });
+
+test("L8, L10, L11 [fixture]: #715 synthesizeMv({ mode: 'refreshable' }) synthesizes RMV DDL for joins, asofJoin, windows, latestBy, qualify, and domain packs with strict clause validation", async () => {
+  const { qf } = await import("../src/packs/qf.ts");
+  const { rollYield } = await import("../src/packs/futures.ts");
+  const { redMetrics } = await import("../src/packs/otel.ts");
+  const { tokenUsage } = await import("../src/packs/genai.ts");
+  const { retention } = await import("../src/packs/analytics.ts");
+
+  const orders = tableRef("rmv_db", "orders", {
+    id: t.Int32,
+    user_id: t.Int32,
+    ts: t.DateTime64(3, "UTC"),
+    amount: t.Float64,
+  });
+  const users = tableRef("rmv_db", "users", {
+    user_id: t.Int32,
+    tier: t.String,
+  });
+  const quotes = tableRef("rmv_db", "quotes", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    px: t.Float64,
+    bid: t.Float64,
+  });
+  const bars = tableRef("rmv_db", "bars", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    close: t.Float64,
+  });
+  const spans = tableRef("rmv_db", "spans", {
+    service: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    dur_ms: t.Float64,
+    status: t.String,
+  });
+  const llm = tableRef("rmv_db", "llm", {
+    model: t.String,
+    prompt_tokens: t.UInt64,
+    completion_tokens: t.UInt64,
+  });
+  const curve = tableRef("rmv_db", "curve", {
+    root: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    front_px: t.Float64,
+    back_px: t.Float64,
+    dte_gap: t.Float64,
+  });
+  const events = tableRef("rmv_db", "events", {
+    user_id: t.Int32,
+    ts: t.DateTime64(3, "UTC"),
+    ev: t.String,
+  });
+
+  // 1. Multi-table join + window + qualify + full RMV options
+  const joined = orders
+    .join(users, { on: ["user_id"] })
+    .expect(law.unique("id"), { assume: true })
+    .assign((r) => ({
+      rn: rowNumber({ orderBy: [desc(r.ts), desc(r.id)] }).over({ by: r.tier }),
+    }))
+    .qualify((r) => r.rn.eq(1))
+    .select("id", "tier", "amount", "ts");
+
+  const rmv = synthesizeMv(joined, {
+    mode: "refreshable",
+    database: "rollups",
+    tableName: "top_order_by_tier",
+    viewName: "top_order_by_tier_rmv",
+    orderBy: ["tier", "id"],
+    partitionBy: "toYYYYMM(ts, 'UTC')",
+    onCluster: "analytics_cluster",
+    refresh: {
+      every: "5 minute",
+      offset: "30 second",
+      randomize: "10 second",
+      dependsOn: ["rmv_db.orders", "users"],
+      settings: { refresh_retries: 2, refresh_retry_initial_backoff_ms: 500 },
+      append: true,
+      empty: true,
+    },
+  });
+  assert.equal(rmv.mode, "refreshable");
+  assert.equal(rmv.tableSpec.engine, "MergeTree");
+  assert.ok(rmv.readFrame, "expected typed readFrame on refreshable MV result");
+  assert.ok(rmv.tableDdl.includes("ENGINE = MergeTree()"));
+  assert.ok(rmv.tableDdl.includes("PARTITION BY toYYYYMM(`ts`, 'UTC')"));
+  assert.ok(rmv.tableDdl.includes("ORDER BY (`tier`, `id`)"));
+  assert.ok(rmv.tableDdl.includes("ON CLUSTER `analytics_cluster`"));
+  assert.ok(rmv.viewDdl.includes("REFRESH EVERY 5 MINUTE OFFSET 30 SECOND"));
+  assert.ok(rmv.viewDdl.includes("RANDOMIZE FOR 10 SECOND"));
+  assert.ok(rmv.viewDdl.includes("DEPENDS ON `rmv_db`.`orders`, `rollups`.`users`"));
+  assert.ok(rmv.viewDdl.includes("SETTINGS refresh_retries = 2, refresh_retry_initial_backoff_ms = 500"));
+  assert.ok(rmv.viewDdl.includes("APPEND"));
+  assert.ok(rmv.viewDdl.includes("TO `rollups`.`top_order_by_tier`\nEMPTY"));
+  assert.equal(rmv.rollupReadSql, "SELECT `id`, `tier`, `amount`, `ts` FROM `rollups`.`top_order_by_tier`");
+  assert.equal(rmv.readFrame!.sql().sql, "SELECT _chdf_0.`id` AS `id`, _chdf_0.`tier` AS `tier`, _chdf_0.`amount` AS `amount`, _chdf_0.`ts` AS `ts` FROM `rollups`.`top_order_by_tier` AS _chdf_0");
+
+  // 2. REFRESH AFTER syntax
+  const rmvAfter = synthesizeMv(orders.latestBy({ key: "user_id", orderBy: ["ts", "id"] }), {
+    mode: "refreshable",
+    refresh: { after: "1 hour", empty: true },
+  });
+  assert.ok(rmvAfter.viewDdl.includes("REFRESH AFTER 1 HOUR"));
+
+  // 3. asofJoin + bound param inlining + domain packs (qf, futures, otel, genai, analytics)
+  const asof = orders
+    .filter((r) => r.amount.gt(param("minAmt", t.Float64)))
+    .bind({ minAmt: 10 })
+    .asofJoin(quotes, { on: [], time: "ts", tieBreak: "bid" });
+  const rmvAsof = synthesizeMv(asof, { mode: "refreshable", refresh: { every: "1 HOUR" } });
+  assert.ok(rmvAsof.viewDdl.includes("CAST('10' AS Float64)"));
+
+  for (const [name, f] of [
+    ["qf.drawdown", qf.drawdown(bars.expect(law.unique("sym", "ts"), { assume: true }), { value: "close", on: "ts", by: "sym" })],
+    ["futures.rollYield", curve.assign((r) => ({ ry: rollYield({ frontPrice: r.front_px, backPrice: r.back_px, dt: r.dte_gap }).annualizedRollYield }))],
+    ["otel.redMetrics", redMetrics(spans, { time: "ts", service: "service", duration: "dur_ms", durationUnit: "ms", status: "status" })],
+    ["genai.tokenUsage", tokenUsage(llm, { model: "model", inputTokens: "prompt_tokens", outputTokens: "completion_tokens" })],
+    ["analytics.retention", retention(events, { periods: 2, entity: "user_id", on: "ts", event: "ev", startEvent: "signup", returnEvent: "active" })],
+  ] as const) {
+    const out = synthesizeMv(f as never, { mode: "refreshable", refresh: { every: "10 MINUTE" } });
+    assert.equal(out.mode, "refreshable", name);
+    assert.ok(out.viewDdl.includes("REFRESH EVERY 10 MINUTE"), name);
+  }
+
+  // 4. Validation refusals: EVERY+AFTER, neither, offset with AFTER, hostile interval, unbound param, raw SQL, refresh on incremental.
+  assert.equal(refusal(() => synthesizeMv(orders, { mode: "refreshable", refresh: { every: "1 HOUR", after: "5 MINUTE" } })).code, "E-TYPE");
+  assert.equal(refusal(() => synthesizeMv(orders, { mode: "refreshable", refresh: {} })).code, "E-TYPE");
+  assert.equal(refusal(() => synthesizeMv(orders, { mode: "refreshable", refresh: { after: "1 HOUR", offset: "5 MINUTE" } })).code, "E-TYPE");
+  assert.equal(refusal(() => synthesizeMv(orders, { mode: "refreshable", refresh: { every: "1 HOUR; DROP TABLE x" } })).code, "E-TYPE");
+  assert.equal(refusal(() => synthesizeMv(orders.filter((r) => r.amount.gt(param("x", t.Float64))), { mode: "refreshable", refresh: { every: "1 HOUR" } })).code, "E-CAPABILITY");
+  assert.equal(refusal(() => synthesizeMv(orders.assign(() => ({ z: sql`1 + 1`.as(t.Int32) })), { mode: "refreshable", refresh: { every: "1 HOUR" } })).code, "E-CAPABILITY");
+  assert.equal(refusal(() => synthesizeMv(orders.groupBy("user_id").agg((r) => ({ s: r.amount.sum() })), { refresh: { every: "1 HOUR" } })).code, "E-TYPE");
+});
+
+test("L8, L10 [fixture]: #715 synthesizeBackfill() emits deterministic L8-parameterized insert & atomic replacePartition plans and rejects hostile IDs", () => {
+  const src = tableRef("raw", "events", {
+    d: t.Date,
+    sym: t.String,
+    v: t.Int64,
+  });
+
+  // 1. mode: "insert" with partitionBy + Date/numeric values
+  const insPlan = synthesizeBackfill(src, "mart.events_daily", {
+    partitionColumn: "d",
+    partitionBy: "toYYYYMM(d)",
+    partitions: [202601, 202602],
+    settings: { max_insert_threads: 2 },
+  });
+  assert.equal(insPlan.mode, "insert");
+  assert.equal(insPlan.steps.length, 2);
+  assert.ok(insPlan.steps[0]!.sql.includes("INSERT INTO `mart`.`events_daily` (`d`, `sym`, `v`)"));
+  assert.ok(insPlan.steps[0]!.sql.includes("toYYYYMM(`_chdf_bf`.`d`) = {bf_0:UInt32}"));
+  assert.ok(insPlan.steps[0]!.sql.includes("SETTINGS max_insert_threads = 2"));
+  assert.deepEqual(insPlan.steps[0]!.params, { bf_0: 202601 });
+  assert.deepEqual(insPlan.steps[1]!.params, { bf_0: 202602 });
+
+  // 2. Range slices with { id, from, to }
+  const rangePlan = synthesizeBackfill(src, { database: "mart", table: "events_daily" }, {
+    partitionColumn: "d",
+    partitions: [
+      { id: "2026-01", from: "2026-01-01", to: "2026-02-01" },
+      { id: "2026-02", from: "2026-02-01", to: "2026-03-01" },
+    ],
+  });
+  assert.ok(rangePlan.steps[0]!.sql.includes("{bf_from:Date}") && rangePlan.steps[0]!.sql.includes("{bf_to:Date}"));
+  assert.deepEqual(rangePlan.steps[0]!.params, { bf_from: "2026-01-01", bf_to: "2026-02-01" });
+
+  // 3. mode: "replacePartition" emits DROP / CREATE / INSERT / ALTER TABLE REPLACE PARTITION / DROP
+  const rpPlan = synthesizeBackfill(src, "mart.events_daily", {
+    partitionColumn: "d",
+    partitionBy: "toYYYYMM(d)",
+    mode: "replacePartition",
+    stagingDatabase: "tmp_stg",
+    stagingTablePrefix: "ev_stg",
+    partitions: [202601],
+  });
+  assert.equal(rpPlan.steps[0]!.statements.length, 5);
+  assert.ok(rpPlan.steps[0]!.statements[0]!.sql.includes("DROP TABLE IF EXISTS `tmp_stg`.`ev_stg_202601`"));
+  assert.ok(rpPlan.steps[0]!.statements[1]!.sql.includes("CREATE TABLE `tmp_stg`.`ev_stg_202601` AS `mart`.`events_daily`"));
+  assert.ok(rpPlan.steps[0]!.statements[2]!.sql.includes("INSERT INTO `tmp_stg`.`ev_stg_202601`"));
+  assert.equal(rpPlan.steps[0]!.statements[3]!.sql, "ALTER TABLE `mart`.`events_daily` REPLACE PARTITION 202601 FROM `tmp_stg`.`ev_stg_202601`");
+  assert.ok(rpPlan.steps[0]!.statements[4]!.sql.includes("DROP TABLE IF EXISTS `tmp_stg`.`ev_stg_202601`"));
+
+  // 4. Rejections: empty partitions, duplicate IDs, missing partitionColumn, hostile REPLACE PARTITION id, unbound params
+  assert.equal(refusal(() => synthesizeBackfill(src, "mart.t", { partitionColumn: "d", partitions: [] })).code, "E-TYPE");
+  assert.equal(refusal(() => synthesizeBackfill(src, "mart.t", { partitionColumn: "d", partitions: ["2026-01-01", "2026-01-01"] })).code, "E-VALUE");
+  assert.equal(refusal(() => synthesizeBackfill(src, "mart.t", { partitionColumn: "missing", partitions: ["2026-01-01"] })).code, "E-NAME");
+  assert.equal(refusal(() => synthesizeBackfill(src, "mart.t", { partitionColumn: "d", mode: "replacePartition", partitions: [{ id: "202601; DROP TABLE x", from: "2026-01-01" }] })).code, "E-VALUE");
+  assert.equal(refusal(() => synthesizeBackfill(src.filter((r) => r.v.gt(param("minV", t.Int64))), "mart.t", { partitionColumn: "d", partitions: ["2026-01-01"] })).code, "E-UNBOUND");
+});
+
 
 

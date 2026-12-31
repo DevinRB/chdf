@@ -12190,4 +12190,158 @@ test("S15/buckets, S16, S27, L8, L9, L13 [fixture]: (#712, ADR 0235) EXPLAIN pri
   }
 });
 
+test("L8, L9, L11 [fixture]: #715 Wave D2 live HTTP Connection.insert(), Connection.exec(), Refreshable MV synthesis, and synthesizeBackfill round-trip cleanly", async () => {
+  const url = process.env["CHDF_ENGINE_URL"];
+  if (!url) return;
+  const { encodeArrowStream } = await import("../src/arrow.ts");
+  const { synthesizeBackfill, synthesizeMv } = await import("../src/seal.ts");
+  const dbName = `chdf_w715_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  try {
+    const ch = await connect({ url, database: dbName });
+    try {
+      // 1. Create schema via exec({ sql, params? }) including hostile column name and Enum8.
+      await ch.exec({
+        sql: `CREATE TABLE \`${dbName}\`.\`orders\` (
+          \`d\` Date,
+          \`id\` Int32,
+          \`user_id\` Int32,
+          \`side\` Enum8('buy' = 1, 'sell' = 2),
+          \`amount\` Float64,
+          \`note\` Nullable(String)
+        ) ENGINE = MergeTree PARTITION BY toYYYYMM(d) ORDER BY (d, id)`,
+      });
+      await ch.exec({
+        sql: `CREATE TABLE \`${dbName}\`.\`users\` (
+          \`user_id\` Int32,
+          \`tier\` String
+        ) ENGINE = MergeTree ORDER BY user_id`,
+      });
+      await ch.exec({
+        sql: `CREATE TABLE \`${dbName}\`.\`orders_copy\` AS \`${dbName}\`.\`orders\``,
+      });
+
+      // 2. ch.insert() with rows (ArrowStream), Table, AsyncIterable, and raw ArrowStream Uint8Array bytes!
+      const insRows = await ch.insert(`${dbName}.orders`, [
+        { d: "2026-01-15", id: 1, user_id: 10, side: "buy", amount: 100.5, note: "row1" },
+        { d: "2026-01-16", id: 2, user_id: 20, side: "sell", amount: 50.0, note: null },
+        { d: "2026-02-10", id: 3, user_id: 10, side: "buy", amount: 200.0, note: "feb" },
+      ], { batchRows: 2 });
+      assert.equal(insRows.format, "arrow");
+      assert.equal(insRows.batches, 2);
+      assert.equal(insRows.rowsWritten, 3n);
+
+      await ch.insert([dbName, "users"], [
+        { user_id: 10, tier: "gold" },
+        { user_id: 20, tier: "silver" },
+      ]);
+
+      // Reject Enum / unknown col / nullability loudly before write.
+      await assert.rejects(() => ch.insert(`${dbName}.orders`, [{ d: "2026-01-15", id: 9, user_id: 10, side: "invalid", amount: 1 }] as never), (e: unknown) => e instanceof ChdfError && e.code === "E-VALUE");
+      await assert.rejects(() => ch.insert(`${dbName}.orders`, [{ d: "2026-01-15", id: 9, user_id: 10, side: "buy", amount: 1, nope: 1 }] as never), (e: unknown) => e instanceof ChdfError && e.code === "E-NAME");
+
+      // Verify client-side cache invalidation on live HTTP insert (separate from ClickHouse server-side use_query_cache).
+      const ordersTbl = await ch.table(dbName, "orders").open();
+      const usersTbl = await ch.table(dbName, "users").open();
+      const copyTbl = await ch.table(dbName, "orders_copy").open();
+      const cachedCnt = ordersTbl.agg((r) => ({ n: count() })).cached("1m");
+      assert.equal(String(await cachedCnt.scalar("n")), "3");
+      assert.equal(ch.cache.stats().entries, 1);
+      const missesBeforeIns = ch.cache.stats().misses;
+      await ch.insert(ordersTbl, [{ d: "2026-02-11", id: 4, user_id: 20, side: "sell", amount: 75.0, note: "new" }]);
+      assert.equal(ch.cache.stats().entries, 0, "insert() must evict client-side cache entry for target table");
+      assert.equal(String(await ordersTbl.count()), "4");
+      assert.equal(String(await cachedCnt.scalar("n", { settings: { use_query_cache: 0 } })), "4");
+      assert.ok(ch.cache.stats().misses > missesBeforeIns, "re-reading after insert() must miss client cache");
+
+      // Insert Table, AsyncIterable, and raw ArrowStream bytes (into orders_copy).
+      const collected = await ordersTbl.filter((r) => r.id!.eq(1)).collect();
+      await ch.insert(copyTbl, collected);
+      await ch.insert(copyTbl, encodeArrowStream(collected));
+      async function* stream() {
+        yield [{ d: "2026-01-20", id: 5, user_id: 10, side: "buy", amount: 10, note: "async" }];
+      }
+      await ch.insert(`${dbName}.orders_copy`, stream());
+      // JSONEachRow fallback + asyncInsert + waitForAsyncInsert.
+      await ch.insert(`${dbName}.orders_copy`, [{ d: "2026-01-21", id: 6, user_id: 20, side: "sell", amount: 20, note: "json" }], {
+        format: "json",
+        asyncInsert: true,
+        waitForAsyncInsert: true,
+      });
+      assert.equal(String(await copyTbl.count()), "4");
+
+      // 3. ch.exec(frame.insertInto(target)) + client cache invalidation + parameterized exec.
+      const cachedCopyCnt = copyTbl.agg((r) => ({ n: count() })).cached("1m");
+      assert.equal(String(await cachedCopyCnt.scalar("n", { settings: { use_query_cache: 0 } })), "4");
+      const entriesBeforeExec = ch.cache.stats().entries;
+      assert.ok(entriesBeforeExec >= 1);
+      const execIns = await ch.exec(ordersTbl.filter((r) => r.id!.eq(3)).insertInto(copyTbl));
+      assert.deepEqual(execIns.invalidatedTables, [`${dbName}.orders_copy`]);
+      assert.ok(ch.cache.stats().entries < entriesBeforeExec, "exec(insertInto) must evict target table client cache tag");
+      assert.equal(String(await cachedCopyCnt.scalar("n", { settings: { use_query_cache: 0 } })), "5");
+
+      await ch.exec({
+        sql: `INSERT INTO \`${dbName}\`.\`orders_copy\` (\`d\`, \`id\`, \`user_id\`, \`side\`, \`amount\`, \`note\`) VALUES ({d:Date}, {id:Int32}, {uid:Int32}, {side:String}, {amt:Float64}, {note:Nullable(String)})`,
+        params: { d: "2026-02-12", id: 7, uid: 10, side: "buy", amt: 30.25, note: "bound'val" },
+      });
+      assert.equal(String(await copyTbl.count()), "6");
+
+      // 4. Refreshable MV synthesis on multi-table join + window + qualify, created & refreshed live!
+      const joinedTop = ordersTbl
+        .join(usersTbl, { on: ["user_id"] })
+        .expect(law.unique("id"), { assume: true })
+        .assign((r) => ({ rn: rowNumber({ orderBy: [desc(r.amount!), desc(r.id!)] }).over({ by: r.tier }) }))
+        .qualify((r) => r.rn!.eq(1))
+        .select("id", "tier", "amount");
+      const rmv = synthesizeMv(joinedTop, {
+        mode: "refreshable",
+        database: dbName,
+        tableName: "top_by_tier",
+        viewName: "top_by_tier_rmv",
+        orderBy: ["tier", "id"],
+        refresh: { every: "1 HOUR", empty: true },
+      });
+      await ch.exec({ sql: rmv.tableDdl });
+      await ch.exec({ sql: rmv.viewDdl });
+      await ch.exec({ sql: `SYSTEM REFRESH VIEW \`${dbName}\`.\`top_by_tier_rmv\`` });
+      await ch.exec({ sql: `SYSTEM WAIT VIEW \`${dbName}\`.\`top_by_tier_rmv\`` });
+      const rmvRows = (await ch.attach(rmv.readFrame! as never).sortBy("tier").collect()).toSerializableRows();
+      assert.deepEqual(rmvRows, [
+        { id: 3, tier: "gold", amount: 200 },
+        { id: 4, tier: "silver", amount: 75 },
+      ]);
+
+      // 5. synthesizeBackfill: insert & replacePartition executed step-by-step via ch.exec!
+      await ch.exec({ sql: `CREATE TABLE \`${dbName}\`.\`orders_bf\` AS \`${dbName}\`.\`orders\`` });
+      const bfInsert = synthesizeBackfill(ordersTbl, `${dbName}.orders_bf`, {
+        partitionColumn: "d",
+        partitionBy: "toYYYYMM(d)",
+        partitions: [202601, 202602],
+      });
+      for (const step of bfInsert.steps) {
+        for (const stmt of step.statements) await ch.exec(stmt);
+      }
+      assert.equal(String(await (await ch.table(dbName, "orders_bf").open()).count()), "4");
+
+      const bfReplace = synthesizeBackfill(ordersTbl, `${dbName}.orders_bf`, {
+        partitionColumn: "d",
+        partitionBy: "toYYYYMM(d)",
+        mode: "replacePartition",
+        partitions: [202601],
+      });
+      for (const step of bfReplace.steps) {
+        for (const stmt of step.statements) await ch.exec(stmt);
+      }
+      // Atomic replacement keeps count === 4 (no duplicates in partition 202601!).
+      assert.equal(String(await (await ch.table(dbName, "orders_bf").open()).count()), "4");
+    } finally {
+      await ch.disconnect();
+    }
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+
+
 

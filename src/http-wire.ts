@@ -393,6 +393,8 @@ export function findExceptionBlock(bytes: Uint8Array, tag: string | null): { rea
 /** Parse optional `X-ClickHouse-Summary` JSON header. */
 export function parseSummaryHeader(header: string | null): {
   readonly resultRows?: number;
+  readonly writtenRows?: bigint;
+  readonly writtenBytes?: bigint;
   readonly summary: { readonly elapsedMs?: number; readonly rowsRead?: bigint; readonly bytesRead?: bigint };
 } | undefined {
   if (!header) return undefined;
@@ -401,6 +403,8 @@ export function parseSummaryHeader(header: string | null): {
     if (parsed === null || typeof parsed !== "object") return undefined;
     return {
       ...(parsed["result_rows"] !== undefined ? { resultRows: Number(parsed["result_rows"]) } : {}),
+      ...(parsed["written_rows"] !== undefined ? { writtenRows: BigInt(parsed["written_rows"]) } : {}),
+      ...(parsed["written_bytes"] !== undefined ? { writtenBytes: BigInt(parsed["written_bytes"]) } : {}),
       summary: Object.freeze({
         ...(parsed["elapsed_ns"] !== undefined ? { elapsedMs: Number(parsed["elapsed_ns"]) / 1e6 } : {}),
         ...(parsed["read_rows"] !== undefined ? { rowsRead: BigInt(parsed["read_rows"]) } : {}),

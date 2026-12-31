@@ -192,11 +192,11 @@ What the compiler guarantees here:
 
 ## Entry points and CLI
 
-All 670 / 670 contract members are built with zero runtime dependencies across the core entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md), [0101](decisions/0101-scoped-npm-package-name.md)) and optional subpath packs/plugins ([0119](decisions/0119-pull-metadata-and-ts-plugin.md)–[0225](decisions/0225-connect-local-table-ergonomics.md)). Gzipped sizes below match [`BUDGETS.md`](BUDGETS.md).
+All 673 / 673 contract members are built with zero runtime dependencies across the core entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md), [0101](decisions/0101-scoped-npm-package-name.md)) and optional subpath packs/plugins ([0119](decisions/0119-pull-metadata-and-ts-plugin.md)–[0225](decisions/0225-connect-local-table-ergonomics.md)). Gzipped sizes below match [`BUDGETS.md`](BUDGETS.md).
 
 | Entry point | Purpose | Gzipped |
 | :-- | :-- | --: |
-| `@chdf/chdf` | Core typed query DSL, SQL compiler, `connect()`, `ArrowStream` + LZ4/Zstd codec, `createModel`/`summarize`/`rollup`/`safeValidateRequest`/`fromRequest`, `toLocal`, `toSource`/`parseSource`, `ts` & `exact` packs, `dictGet`, causal checks, and query ledger | ~448.6 kB full / ~305.4 kB typical (tree-shaken) |
+| `@chdf/chdf` | Core typed query DSL, SQL compiler, `connect()`, `ArrowStream` + LZ4/Zstd codec, `createModel`/`summarize`/`rollup`/`safeValidateRequest`/`fromRequest`, `toLocal`, `toSource`/`parseSource`, `ts` & `exact` packs, `dictGet`, causal checks, and query ledger | ~495.2 kB full / ~321.3 kB typical (tree-shaken) |
 | `@chdf/chdf/sealed` | Compiler-free, Arrow-free, Node-free runtime for v1.0/v1.1 sealed manifests, typed `createSealedClient<Manifest>()` (`assumeThrowOverflow`), built-in `cors` & `cacheableGet` (`maxResponseBytes`), HMAC/Ed25519 verification (`verifyKey`/`publicKey`), endpoint transport, and Web-Fetch server gateway (`createSealedHandler`) | ~49.4 kB |
 | `@chdf/chdf/arrow` | Standalone `ArrowStream` codec (`@uwdata/flechette`) with framing checks and pure-TS LZ4 & Zstd decompression for opting `@chdf/chdf/sealed` into Arrow without pulling the compiler | ~41.0 kB |
 | `@chdf/chdf/seal` | Build-time sealing (`seal`, `pruneHashes`, `sealedTypesOf`, `synthesizeMv`) emitting v1.0/v1.1 manifests, single or multi-target artifacts (`handlers`, `endpoints`, `views`, `direct`, `mv`), and detached `signature`/`endpointsSignature` (zero `node:*`) | build-time |

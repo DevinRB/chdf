@@ -24,6 +24,10 @@ import type {
   DomainValue,
   Estimate,
   ExecOptions,
+  ExecResult,
+  ExecStatement,
+  InsertOptions,
+  InsertResult,
   Ledger,
   Observations,
   OverflowMode,
@@ -45,6 +49,7 @@ import type {
   ValueItem,
   ValueList,
   ValuesOptions,
+  WriteOptions,
 } from "../spec/contracts.ts";
 import {
   DEFAULT_DISCOVERY_ROWS,
@@ -85,7 +90,21 @@ import {
 import { Ex, Placeholder, count as countImpl, dictGetImpl, lit, row } from "./expr.ts";
 import { attachCompiledDisplay, attachInspectHooks, formatEstimate, formatProfile, formatTablePreview, formatValueList } from "./format.ts";
 import { catalogSources } from "./info.ts";
-import { EXEC_OPT_KEYS, Fr, Table, UnopenedTable, adviseCapped, attachFrame, boundFrame, boundLimitFrame, cacheOf, execOf, factsOf, proofOf, sourceColsOf, sourceFrame, type FrameExecutor } from "./frame.ts";
+import { EXEC_OPT_KEYS, Fr, Table, UnopenedTable, adviseCapped, attachFrame, boundFrame, boundLimitFrame, cacheOf, compiledInsertTarget, execOf, factsOf, proofOf, sourceColsOf, sourceFrame, type FrameExecutor } from "./frame.ts";
+import {
+  bindExecStatement,
+  buildInsertSql,
+  columnInfosToSchema,
+  encodeJsonEachRow,
+  isAsyncIterable,
+  isResultTable,
+  resolveInsertColumns,
+  resolveInsertTarget,
+  validateAndPackRows,
+  validateTableBatch,
+  type ResolvedInsertTarget,
+  type TargetSchemaCol,
+} from "./insert.ts";
 import type { PlanNode } from "./plan.ts";
 import { OVERFLOW_SETTING_NAME, buildDoctorReport, defaultCapabilities, type DoctorDiagnostic } from "./probe.ts";
 import type { Row as PullRow } from "./pull.ts";
@@ -99,15 +118,17 @@ import {
   Scheduler,
   concatBytes,
   createDirectTransport,
+  getDirectWriter,
   parseOptionalTimeoutMs,
   responseMeta,
   validateLogComment,
   validateRetryOptions,
   validateUserSettings,
+  type TransportWriter,
 } from "./transport.ts";
 import { t, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical } from "./value.ts";
-import { civilDate, instantWire, validateBaseUrl, validateDatabaseName, validateHeaders } from "./wire.ts";
+import { civilDate, instantWire, validateBaseUrl, validateDatabaseName, validateHeaders, wireParams } from "./wire.ts";
 
 const F = Object.freeze;
 /** Fresh random `query_id` per execution (#452); called only on Promise-returning paths (L10). */
@@ -1520,7 +1541,9 @@ export function buildConnection(
       ...overflowThrowSettings(capabilities, isBounded),
       ...budgetServerSettings(budget, capabilities, isBounded),
     ];
-    if (frameCache?.ttl && capabilities.serverQueryCache) guard.push(["use_query_cache", "1"]);
+    if (frameCache?.ttl && capabilities.serverQueryCache && !user.some(([k]) => k === "use_query_cache")) {
+      guard.push(["use_query_cache", "1"]);
+    }
     if (framed) guard.push(["framing_output_format", "JSONEachPacketBase64"]);
     if (compiled.wireSql !== compiled.sql && canChangeSetting("output_format_json_quote_64bit_integers")) {
       guard.push(["output_format_json_quote_64bit_integers", "0"]);
@@ -3422,6 +3445,318 @@ export function buildConnection(
         );
       }),
 
+      insert: takes("insert", "3 batchRows columns asyncInsert waitForAsyncInsert format signal queryId settings headers headerTimeout timeout logComment traceparent", async (
+        rawTarget: unknown,
+        data: unknown,
+        rawOptions?: unknown,
+      ): Promise<InsertResult> => {
+        checkConnected();
+        const opts = (rawOptions === undefined ? {} : given(rawOptions, "insert", "batchRows", "columns", "asyncInsert", "waitForAsyncInsert", "format", "signal", "queryId", "settings", "headers", "headerTimeout", "timeout", "logComment", "traceparent")) as InsertOptions;
+        const writer = transportWriters.get(transport) ?? getDirectWriter(transport);
+        if (!writer) {
+          return fail("E-CAPABILITY", "This transport does not support Connection.insert().", {
+            suggestion: "Use connect({ url }) or connectLocal() for writes.",
+          });
+        }
+        const batchRows = opts.batchRows ?? 10_000;
+        if (!Number.isInteger(batchRows) || batchRows < 1) {
+          fail("E-TYPE", "insert({ batchRows }) must be a positive integer.");
+        }
+        if (opts.format !== undefined && opts.format !== "arrow" && opts.format !== "json") {
+          fail("E-TYPE", 'insert({ format }) must be "arrow" or "json".');
+        }
+        if (opts.asyncInsert !== undefined && typeof opts.asyncInsert !== "boolean") {
+          fail("E-TYPE", "insert({ asyncInsert }) must be a boolean.");
+        }
+        if (opts.waitForAsyncInsert !== undefined && typeof opts.waitForAsyncInsert !== "boolean") {
+          fail("E-TYPE", "insert({ waitForAsyncInsert }) must be a boolean.");
+        }
+        const reqQueryId = validateQueryId(opts.queryId);
+        const reqSettings: Record<string, string> = opts.settings ? { ...validateUserSettings(opts.settings, "insert({ settings })") } : {};
+        if (opts.asyncInsert !== undefined) reqSettings["async_insert"] = opts.asyncInsert ? "1" : "0";
+        if (opts.waitForAsyncInsert !== undefined) reqSettings["wait_for_async_insert"] = opts.waitForAsyncInsert ? "1" : "0";
+        const customHeaders = opts.headers !== undefined ? validateHeaders(opts.headers, "insert({ headers })") : undefined;
+        const reqLogComment = validateLogComment(opts.logComment, "insert({ logComment })");
+        const reqTraceparent = opts.traceparent !== undefined ? validateTraceparent(opts.traceparent) : undefined;
+        if (opts.headerTimeout !== undefined) parseOptionalTimeoutMs(opts.headerTimeout);
+        if (opts.timeout !== undefined) parseOptionalTimeoutMs(opts.timeout);
+
+        const lookupSnapshotCols = (db: string | undefined, tbl: string): readonly TargetSchemaCol[] | undefined => {
+          const fq = db !== undefined ? `${db}.${tbl}` : undefined;
+          const info = (fq ? activeSnapshot.tables.find((tb) => `${tb.database}.${tb.table}` === fq) ?? openedTableInfos.get(fq) : undefined)
+            ?? (db === undefined ? activeSnapshot.tables.find((tb) => tb.table === tbl) : undefined);
+          return info ? columnInfosToSchema(info.columns) : undefined;
+        };
+
+        let target: ResolvedInsertTarget = resolveInsertTarget(rawTarget, defaultDatabase, lookupSnapshotCols);
+        if (!target.schemaCols) {
+          // Table created after connect(): fetch live column definitions once so E-NAME/nullability/Enum checks always hold.
+          const desc = await runMetadataQuery(transport, `DESCRIBE TABLE ${target.sqlName}`, [], opts.signal);
+          const cols: TargetSchemaCol[] = [];
+          for (let r = 0; r < desc.rows; r++) {
+            const name = String(desc.columns[0]!.readValue(r));
+            const typeTextStr = String(desc.columns[1]!.readValue(r));
+            const defType = desc.columns.length > 2 ? desc.columns[2]!.readValue(r) : "";
+            const hasDefault = typeof defType === "string" && defType.length > 0;
+            cols.push(Object.freeze({ name, typeText: typeTextStr, dtype: parseDtype(typeTextStr), ...(hasDefault ? { hasDefault: true } : {}) }));
+          }
+          target = { ...target, schemaCols: cols };
+        }
+
+        const arrowCodec = getArrowCodec();
+        const chosenFormat: "arrow" | "json" =
+          opts.format === "json"
+            ? "json"
+            : opts.format === "arrow"
+              ? (arrowCodec && writer.preferredInsertFormat === "arrow"
+                  ? "arrow"
+                  : writer.preferredInsertFormat === "json"
+                    ? "json"
+                    : fail("E-CAPABILITY", 'ArrowStream insert requested but "@chdf/chdf/arrow" codec is not registered.'))
+              : arrowCodec && writer.preferredInsertFormat === "arrow"
+                ? "arrow"
+                : "json";
+        const wireFormat: "ArrowStream" | "JSONEachRow" = chosenFormat === "arrow" ? "ArrowStream" : "JSONEachRow";
+        const writeMetaBase = {
+          ...(Object.keys(reqSettings).length ? { settings: reqSettings } : {}),
+          ...(opts.signal ? { signal: opts.signal } : {}),
+          ...(opts.headerTimeout !== undefined ? { headerTimeout: opts.headerTimeout } : {}),
+          ...(opts.timeout !== undefined ? { timeout: opts.timeout } : {}),
+          ...(reqLogComment !== undefined ? { logComment: reqLogComment } : {}),
+          ...(customHeaders ? { headers: customHeaders } : {}),
+          ...(reqTraceparent !== undefined ? { traceparent: reqTraceparent } : {}),
+        };
+
+        let rowsWritten = 0n;
+        let bytesSent = 0n;
+        let batches = 0;
+        const queryIds: string[] = [];
+
+        const nextBatchQueryId = (): string => {
+          if (!reqQueryId) return makeQueryId();
+          return batches === 0 ? reqQueryId : `${reqQueryId}-b${batches + 1}`;
+        };
+
+        const sendPayload = async (columns: readonly string[], body: Uint8Array, rowCount: number, formatUsed: "ArrowStream" | "JSONEachRow"): Promise<void> => {
+          const qid = nextBatchQueryId();
+          const insertSql = buildInsertSql(target.sqlName, columns, formatUsed);
+          const tracker = startTracked(qid, undefined, "insert", "none");
+          try {
+            const resp = await writer.insert({
+              queryId: qid,
+              insertSql,
+              format: formatUsed,
+              body,
+              rowCount,
+              ...writeMetaBase,
+            });
+            rowsWritten += resp.rowsWritten;
+            bytesSent += BigInt(body.byteLength);
+            batches += 1;
+            queryIds.push(resp.queryId);
+            tracker.queryId = resp.queryId;
+            tracker.codec = formatUsed === "ArrowStream" ? "arrow_uncompressed" : "json_each_row";
+            if (resp.httpStatus !== undefined) tracker.httpStatus = resp.httpStatus;
+            finishTracked(tracker, undefined, body.byteLength, Number(resp.rowsWritten), "none");
+          } catch (err) {
+            throw failTracked(tracker, err);
+          }
+        };
+
+        const sendTable = async (tbl: ResultTable): Promise<void> => {
+          if (tbl.numRows === 0) return;
+          for (let start = 0; start < tbl.numRows; start += batchRows) {
+            const end = Math.min(tbl.numRows, start + batchRows);
+            const slice = start === 0 && end === tbl.numRows ? tbl : tbl.slice(start, end);
+            const packed = validateTableBatch(slice, target, opts.columns);
+            if (wireFormat === "ArrowStream") {
+              const bytes = arrowCodec!.encode(packed.table);
+              await sendPayload(packed.columns, bytes, slice.numRows, "ArrowStream");
+            } else {
+              const dtypes = packed.columns.map((n) => target.schemaCols?.find((c) => c.name === n)?.dtype ?? parseDtype("String"));
+              const bytes = encodeJsonEachRow(packed.columns, packed.normalizedCols, slice.numRows, dtypes);
+              await sendPayload(packed.columns, bytes, slice.numRows, "JSONEachRow");
+            }
+          }
+        };
+
+        const sendRows = async (rows: readonly unknown[]): Promise<void> => {
+          if (rows.length === 0) return;
+          for (let start = 0; start < rows.length; start += batchRows) {
+            const end = Math.min(rows.length, start + batchRows);
+            const slice = start === 0 && end === rows.length ? rows : rows.slice(start, end);
+            const packed = validateAndPackRows(slice, target, opts.columns);
+            if (wireFormat === "ArrowStream") {
+              const bytes = arrowCodec!.encode(packed.table);
+              await sendPayload(packed.columns, bytes, slice.length, "ArrowStream");
+            } else {
+              const dtypes = packed.columns.map((n) => target.schemaCols?.find((c) => c.name === n)?.dtype ?? parseDtype("String"));
+              const bytes = encodeJsonEachRow(packed.columns, packed.normalizedCols, slice.length, dtypes);
+              await sendPayload(packed.columns, bytes, slice.length, "JSONEachRow");
+            }
+          }
+        };
+
+        const sendArrowBytes = async (rawBytes: Uint8Array): Promise<void> => {
+          if (rawBytes.byteLength === 0) fail("E-STREAM-TRUNCATED", "ArrowStream insert payload is empty.");
+          if (!arrowCodec) fail("E-CAPABILITY", 'ArrowStream insert requires "@chdf/chdf/arrow" codec.');
+          const framingErr = arrowCodec.checkFraming(rawBytes);
+          if (framingErr) fail("E-STREAM-TRUNCATED", framingErr);
+          const cols = opts.columns !== undefined ? resolveInsertColumns(opts.columns, target.schemaCols, [], target.label).names : [];
+          if (writer.preferredInsertFormat === "json" || opts.format === "json") {
+            const decoded = arrowCodec.decode(rawBytes, {
+              queryId: "arrow-insert",
+              planHash: "arrow-insert",
+              complete: true,
+              order: "arbitrary",
+              approximate: [],
+              cache: "none",
+              advice: [],
+              ledger: { laws: [], entries: [] },
+            });
+            await sendTable(decoded);
+            return;
+          }
+          await sendPayload(cols, rawBytes, 0, "ArrowStream");
+        };
+
+        try {
+          if (data instanceof Uint8Array) {
+            await sendArrowBytes(data);
+          } else if (isResultTable(data)) {
+            await sendTable(data);
+          } else if (Array.isArray(data)) {
+            await sendRows(data);
+          } else if (isAsyncIterable(data)) {
+            let pendingRows: unknown[] = [];
+            for await (const chunk of data) {
+              if (chunk instanceof Uint8Array) {
+                if (pendingRows.length > 0) {
+                  await sendRows(pendingRows);
+                  pendingRows = [];
+                }
+                await sendArrowBytes(chunk);
+              } else if (isResultTable(chunk)) {
+                if (pendingRows.length > 0) {
+                  await sendRows(pendingRows);
+                  pendingRows = [];
+                }
+                await sendTable(chunk);
+              } else if (Array.isArray(chunk)) {
+                for (let i = 0; i < chunk.length; i++) {
+                  pendingRows.push(chunk[i]);
+                  if (pendingRows.length >= batchRows) {
+                    await sendRows(pendingRows);
+                    pendingRows = [];
+                  }
+                }
+              } else {
+                fail("E-TYPE", "insert() AsyncIterable must yield rows arrays, Tables, or ArrowStream Uint8Array chunks.");
+              }
+            }
+            if (pendingRows.length > 0) await sendRows(pendingRows);
+          } else {
+            fail("E-TYPE", "insert() data must be a row array, Table, AsyncIterable, or ArrowStream Uint8Array.");
+          }
+        } finally {
+          if (batches > 0) {
+            cacheHandle.invalidate({ alias: target.label });
+          }
+        }
+
+        return Object.freeze({
+          table: target.label,
+          rowsWritten,
+          bytesSent,
+          batches,
+          format: chosenFormat,
+          queryIds: Object.freeze(queryIds),
+          ...(queryIds.length === 1 ? { queryId: queryIds[0]! } : {}),
+        });
+      }),
+
+      exec: takes("exec", "2 signal queryId settings headers headerTimeout timeout logComment traceparent", async (
+        rawStmt: unknown,
+        rawOptions?: unknown,
+      ): Promise<ExecResult> => {
+        checkConnected();
+        const opts = (rawOptions === undefined ? {} : given(rawOptions, "exec", "signal", "queryId", "settings", "headers", "headerTimeout", "timeout", "logComment", "traceparent")) as WriteOptions;
+        const writer = transportWriters.get(transport) ?? getDirectWriter(transport);
+        if (!writer) {
+          return fail("E-CAPABILITY", "This transport does not support Connection.exec().", {
+            suggestion: "Use connect({ url }) or connectLocal() for writes/DDL.",
+          });
+        }
+        const customQueryId = validateQueryId(opts.queryId);
+        const queryId = customQueryId ?? makeQueryId();
+        const customHeaders = opts.headers !== undefined ? validateHeaders(opts.headers, "exec({ headers })") : undefined;
+        const reqLogComment = validateLogComment(opts.logComment, "exec({ logComment })");
+        const reqTraceparent = opts.traceparent !== undefined ? validateTraceparent(opts.traceparent) : undefined;
+        if (opts.headerTimeout !== undefined) parseOptionalTimeoutMs(opts.headerTimeout);
+        if (opts.timeout !== undefined) parseOptionalTimeoutMs(opts.timeout);
+
+        let sqlText: string;
+        let params: Readonly<Record<string, unknown>> | undefined;
+        let mergedSettings: Record<string, string> = {};
+        let planHash: string | undefined;
+        const invalidatedTables: string[] = [];
+
+        if (rawStmt !== null && typeof rawStmt === "object" && "wireSql" in rawStmt && "unbound" in rawStmt) {
+          const compiled = rawStmt as Compiled;
+          const missingReq = compiled.unbound.filter((p) => p.required);
+          if (missingReq.length > 0) {
+            fail("E-UNBOUND", `Required parameter${missingReq.length > 1 ? "s" : ""} not bound: ${missingReq.map((p) => p.name).join(", ")} (S26).`);
+          }
+          sqlText = (compiled.wireSql || compiled.sql).replace(/;\s*$/, "");
+          params = wireParams({ params: compiled.params, unbound: compiled.unbound });
+          for (const [k, v] of compiled.settings) mergedSettings[k] = v;
+          if (opts.settings) Object.assign(mergedSettings, validateUserSettings(opts.settings, "exec({ settings })"));
+          planHash = compiled.planHash;
+          const tgt = compiledInsertTarget(compiled);
+          if (tgt) {
+            const alias = tgt.database !== undefined ? `${tgt.database}.${tgt.table}` : defaultDatabase !== undefined ? `${defaultDatabase}.${tgt.table}` : tgt.table;
+            invalidatedTables.push(alias);
+          }
+        } else if (rawStmt !== null && typeof rawStmt === "object" && "sql" in rawStmt && typeof (rawStmt as { sql: unknown }).sql === "string") {
+          const bound = bindExecStatement(rawStmt as ExecStatement);
+          sqlText = bound.sql;
+          params = Object.keys(bound.wireParams).length > 0 ? bound.wireParams : undefined;
+          if (opts.settings) mergedSettings = { ...validateUserSettings(opts.settings, "exec({ settings })") };
+        } else {
+          return fail("E-TYPE", "exec() requires a CompiledQuery (from frame.insertInto()) or an { sql, params? } object.");
+        }
+
+        const tracker = startTracked(queryId, planHash, "exec", "none");
+        try {
+          const resp = await writer.exec({
+            queryId,
+            sql: sqlText,
+            ...(params ? { params } : {}),
+            ...(Object.keys(mergedSettings).length ? { settings: mergedSettings } : {}),
+            ...(planHash !== undefined ? { planHash } : {}),
+            ...(opts.signal ? { signal: opts.signal } : {}),
+            ...(opts.headerTimeout !== undefined ? { headerTimeout: opts.headerTimeout } : {}),
+            ...(opts.timeout !== undefined ? { timeout: opts.timeout } : {}),
+            ...(reqLogComment !== undefined ? { logComment: reqLogComment } : {}),
+            ...(customHeaders ? { headers: customHeaders } : {}),
+            ...(reqTraceparent !== undefined ? { traceparent: reqTraceparent } : {}),
+          });
+          for (const alias of invalidatedTables) cacheHandle.invalidate({ alias });
+          tracker.queryId = resp.queryId;
+          if (resp.httpStatus !== undefined) tracker.httpStatus = resp.httpStatus;
+          finishTracked(tracker, undefined, Number(resp.bytesWritten), Number(resp.rowsWritten), "none");
+          return Object.freeze({
+            queryId: resp.queryId,
+            rowsWritten: resp.rowsWritten,
+            bytesWritten: resp.bytesWritten,
+            elapsedMs: resp.elapsedMs,
+            invalidatedTables: Object.freeze(invalidatedTables),
+          });
+        } catch (err) {
+          throw failTracked(tracker, err);
+        }
+      }),
+
       observe: takes("observe", "2 signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent cache retry params columns", async (rawTables: unknown, rawOptions?: ExecOptions & { readonly columns?: readonly string[] }): Promise<Connection> => {
         checkConnected();
         if (!Array.isArray(rawTables)) fail("E-TYPE", "observe() takes an array of { database, table } entries.");
@@ -3495,8 +3830,14 @@ export function buildConnection(
 
 const connSnapshots = new WeakMap<object, CatalogSnapshot>();
 const connTransports = new WeakMap<object, Transport>();
+const transportWriters = new WeakMap<object, TransportWriter>();
 const execTransports = new WeakMap<FrameExecutor, Transport>();
 const connRebuilders = new WeakMap<object, (nextSnapshot: CatalogSnapshot, nextRoles?: readonly RoleOverlayInput[]) => Connection>();
+
+/** @internal Register a non-retrying write implementation for a transport (e.g. `chdb`; ADR 0238). */
+export function registerTransportWriter(transport: object, writer: TransportWriter): void {
+  transportWriters.set(transport, writer);
+}
 
 /** @internal Read the underlying `CatalogSnapshot` for a `Connection` (used by `chdf pull --profile` and `connectLocal().refresh()`). */
 export function connectionSnapshot(conn: Connection): CatalogSnapshot | undefined {

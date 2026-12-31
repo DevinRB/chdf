@@ -6439,7 +6439,8 @@ export type QueryOperation =
   | "values"
   | "check"
   | "introspect"
-  | "exec";
+  | "exec"
+  | "insert";
 
 /** Parsed summary fields extracted from `X-ClickHouse-Summary` (or framed terminal progress). */
 export interface QuerySummary {
@@ -6844,6 +6845,93 @@ export type DelimitedHeaderSchema<Text extends string, Delim extends string = ",
           : { readonly [K in Cols[number]]: ColType<TAny, boolean> }
         : DynamicSchema;
 
+/** Options shared by `Connection.insert()` and `Connection.exec()` write operations (decision 0238). */
+export interface WriteOptions {
+  /** Cancellation signal for the write request. */
+  readonly signal?: AbortSignal;
+  /** Explicit ClickHouse `query_id` (single-line safe ASCII token). */
+  readonly queryId?: string;
+  /** Per-request ClickHouse settings (L8/L9 validated). */
+  readonly settings?: Readonly<Record<string, string | number | boolean>>;
+  /** Per-request HTTP headers merged over transport headers (direct HTTP transport). */
+  readonly headers?: Readonly<Record<string, string>>;
+  /** Per-request pre-header timeout. */
+  readonly headerTimeout?: FixedDurationInput;
+  /** Per-request total wall-clock timeout. */
+  readonly timeout?: FixedDurationInput;
+  /** Per-request `log_comment` attribution string. */
+  readonly logComment?: string;
+  /** Optional validated lowercase W3C Trace Context `traceparent` header. */
+  readonly traceparent?: string;
+}
+
+/** Options for `Connection.insert(table, data, options?)` (decision 0238). */
+export interface InsertOptions extends WriteOptions {
+  /** Maximum rows per batch when inserting rows, a `Table`, or an `AsyncIterable`. Default `10000`. */
+  readonly batchRows?: number;
+  /** Explicit target column list aligned with row/table columns (validated against target schema). */
+  readonly columns?: readonly string[];
+  /** Enable ClickHouse asynchronous inserts (`async_insert = 1` / `0`). */
+  readonly asyncInsert?: boolean;
+  /** Wait for asynchronous insert flush (`wait_for_async_insert = 1` / `0`). */
+  readonly waitForAsyncInsert?: boolean;
+  /** Override wire format (`"arrow"` default for HTTP when Arrow codec is registered; `"json"` fallback). */
+  readonly format?: "arrow" | "json";
+}
+
+/** Summary returned by `Connection.insert()` (decision 0238). */
+export interface InsertResult {
+  readonly table: string;
+  readonly rowsWritten: bigint;
+  readonly bytesSent: bigint;
+  readonly batches: number;
+  readonly format: "arrow" | "json";
+  readonly queryIds: readonly string[];
+  readonly queryId?: string;
+}
+
+/** Explicit parameterized SQL statement accepted by `Connection.exec()` (decision 0238). */
+export interface ExecStatement {
+  readonly sql: string;
+  readonly params?: Readonly<Record<string, BindValue>>;
+}
+
+/** Summary returned by `Connection.exec()` (decision 0238). */
+export interface ExecResult {
+  readonly queryId: string;
+  readonly rowsWritten: bigint;
+  readonly bytesWritten: bigint;
+  readonly elapsedMs: number;
+  readonly invalidatedTables: readonly string[];
+}
+
+/** Row object shape accepted by `Connection.insert()` for a typed schema `S` (decision 0238). */
+export type InsertRowOf<S extends Schema> =
+  string extends keyof S
+    ? Readonly<Record<string, unknown>>
+    : { readonly [K in keyof S as S[K]["nullable"] extends true ? never : K]: JsOf<S[K]> } &
+      { readonly [K in keyof S as S[K]["nullable"] extends true ? K : never]?: JsOf<S[K]> | undefined };
+
+/** Payload accepted by `Connection.insert()` (decision 0238). */
+export type InsertData<S extends Schema = DynamicSchema> =
+  | Table<S>
+  | AnyTable
+  | readonly InsertRowOf<S>[]
+  | AsyncIterable<Table<S> | AnyTable | readonly InsertRowOf<S>[] | Uint8Array>
+  | Uint8Array;
+
+type SchemaOfCatalogTable<C extends CatalogTypes, D extends string, T extends string> =
+  string extends keyof C
+    ? DynamicSchema
+    : D extends keyof C
+      ? T extends keyof C[D]
+        ? C[D][T]
+        : DynamicSchema
+      : DynamicSchema;
+
+type SchemaOfQualified<C extends CatalogTypes, Q extends string> =
+  Q extends `${infer D}.${infer T}` ? SchemaOfCatalogTable<C, D, T> : DynamicSchema;
+
 export interface Connection<C extends CatalogTypes = DynamicCatalog, Sem = SemanticCatalogTypes> extends Catalog<C, Sem> {
   /** Default database configured for this connection (e.g. via `connect({ database })` or `connectLocal()`), or `undefined` when unset (decision 0225). */
   readonly database?: string;
@@ -6874,6 +6962,35 @@ export interface Connection<C extends CatalogTypes = DynamicCatalog, Sem = Seman
   inline<Row extends object>(
     rows: readonly Row[],
   ): Frame<InferredInlineSchema<Row>>;
+  /**
+   * Insert typed rows, a `Table`, an `AsyncIterable` of batches, or raw `ArrowStream` bytes
+   * into a ClickHouse table (no auto-retry; validates schema/`Enum` domains; invalidates table cache tags; decision 0238).
+   */
+  insert<S extends Schema>(
+    table: Frame<S>,
+    data: InsertData<S>,
+    options?: InsertOptions,
+  ): Promise<InsertResult>;
+  insert<const Q extends QualifiedTableName>(
+    table: Q,
+    data: InsertData<SchemaOfQualified<C, Q>>,
+    options?: InsertOptions,
+  ): Promise<InsertResult>;
+  insert<const D extends string, const Tbl extends string>(
+    table: readonly [D, Tbl],
+    data: InsertData<SchemaOfCatalogTable<C, D, Tbl>>,
+    options?: InsertOptions,
+  ): Promise<InsertResult>;
+  insert(
+    table: TableName | TableInfo | string,
+    data: InsertData<DynamicSchema>,
+    options?: InsertOptions,
+  ): Promise<InsertResult>;
+  /**
+   * Execute a compiled `frame.insertInto(target)` query or an explicit parameterized `{ sql, params }`
+   * DDL/DML statement (no auto-retry; invalidates target cache tags on `CompiledQuery`; decision 0238).
+   */
+  exec(statement: CompiledQuery | ExecStatement, options?: WriteOptions): Promise<ExecResult>;
   /**
    * Reads the dimension columns of the named tables, one bounded request per
    * table, and returns a connection whose catalog includes what it found
@@ -7576,21 +7693,45 @@ export interface SealedTypesOptions {
   readonly docs?: boolean;
 }
 
-/** Options for offline `AggregatingMergeTree` and `MATERIALIZED VIEW` synthesis (`chdf/seal`, §12.5, decision 0143). */
+/** Schedule and execution options for ClickHouse Refreshable Materialized Views (`mode: "refreshable"`, decision 0238). */
+export interface MvRefreshOptions {
+  /** Refresh cadence as a ClickHouse interval literal (e.g. `"5 MINUTE"`, `"1 HOUR"`, `"1 DAY"`). Mutually exclusive with `after`. */
+  readonly every?: string;
+  /** Delay after the previous refresh completes before starting the next (e.g. `"10 MINUTE"`). Mutually exclusive with `every`. */
+  readonly after?: string;
+  /** Offset added to `EVERY` schedule ticks (e.g. `"2 MINUTE"`). Valid only with `every`. */
+  readonly offset?: string;
+  /** Maximum random jitter added to refresh start time (`RANDOMIZE FOR <interval>`, e.g. `"30 SECOND"`). */
+  readonly randomize?: string;
+  /** Upstream view/table names (`"db.tbl"` or `"tbl"`) this RMV depends on (`DEPENDS ON ...`). */
+  readonly dependsOn?: readonly string[];
+  /** ClickHouse RMV settings emitted in the `SETTINGS ...` clause (L8-validated). */
+  readonly settings?: Readonly<Record<string, string | number | boolean>>;
+  /** Append refreshed rows instead of atomically replacing the target table (`APPEND`). Default `false`. */
+  readonly append?: boolean;
+  /** Create the target table empty until the first refresh fires (`EMPTY`). Default `false`. */
+  readonly empty?: boolean;
+}
+
+/** Options for offline `AggregatingMergeTree` / Refreshable `MergeTree` and `MATERIALIZED VIEW` synthesis (`chdf/seal`, §12.5, decisions 0143, 0238). */
 export interface MvSynthesisOptions {
+  /** Synthesis mode: `"incremental"` (`AggregatingMergeTree` `State`/`Merge`, default) or `"refreshable"` (`MergeTree` + `REFRESH EVERY/AFTER`, decision 0238). */
+  readonly mode?: "incremental" | "refreshable";
+  /** Schedule and execution options required when `mode: "refreshable"` (decision 0238). */
+  readonly refresh?: MvRefreshOptions;
   /** Target database for the rollup table and materialized view (default: source table's database). */
   readonly database?: string;
-  /** Target `AggregatingMergeTree` table name (default: `"<source>_mv_<shortHash>_target"`). */
+  /** Target `AggregatingMergeTree` / `MergeTree` table name (default: `"<source>_mv_<shortHash>_target"`). */
   readonly tableName?: string;
   /** Materialized view name (default: `"<source>_mv_<shortHash>"`). */
   readonly viewName?: string;
   /**
-   * Optional `PARTITION BY` group key column name, time-partitioning expression over a group key
+   * Optional `PARTITION BY` group key column name, time-partitioning expression over a group/output key
    * (with optional timezone, e.g. `"toYYYYMM(ts, 'UTC')"`), or tuple of partition expressions
    * (`["toYYYYMM(ts)", "tenant"]` or `"tuple(toYYYYMM(ts), tenant)"`).
    */
   readonly partitionBy?: string | readonly string[];
-  /** Optional explicit `ORDER BY` subset/permutation of group keys (default: all group keys, or `tuple()` for keyless aggregation). */
+  /** Optional explicit `ORDER BY` subset/permutation of group keys (incremental) or output columns (refreshable). */
   readonly orderBy?: readonly string[];
   /** Optional catalog for resolving source table schema when the frame carries an untyped `tableRef`. */
   readonly catalog?: Catalog<any>;
@@ -7598,29 +7739,89 @@ export interface MvSynthesisOptions {
   readonly onCluster?: string;
 }
 
-/** Result of offline `AggregatingMergeTree` + `MATERIALIZED VIEW` synthesis (`chdf/seal`, §12.5, decision 0143). */
+/** Result of offline `AggregatingMergeTree` or Refreshable `MergeTree` `MATERIALIZED VIEW` synthesis (`chdf/seal`, §12.5, decisions 0143, 0238). */
 export interface MvSynthesisResult {
+  readonly mode?: "incremental" | "refreshable";
   readonly planHash: string;
   readonly source: { readonly database: string; readonly table: string };
   readonly target: { readonly database: string; readonly table: string; readonly view: string };
-  /** `CREATE TABLE IF NOT EXISTS ... ENGINE = AggregatingMergeTree() ...` DDL statement. */
+  /** `CREATE TABLE IF NOT EXISTS ... ENGINE = AggregatingMergeTree() | MergeTree() ...` DDL statement. */
   readonly tableDdl: string;
-  /** `CREATE MATERIALIZED VIEW IF NOT EXISTS ... TO ... AS SELECT ...` DDL statement. */
+  /** `CREATE MATERIALIZED VIEW IF NOT EXISTS ... [REFRESH ...] TO ... AS SELECT ...` DDL statement. */
   readonly viewDdl: string;
   /** `INSERT INTO ... SELECT ...` historical backfill template (emitted commented in `ddl`, never run by chdf). */
   readonly backfillSql: string;
   /** Combined administrator-applied offline DDL (`tableDdl` + `viewDdl` + commented `backfillSql`). */
   readonly ddl: string;
-  /** L9-normalized `SELECT <keys>, <fn>Merge(...) ... FROM <target> [GROUP BY <keys>]` rollup read query. */
+  /** L9-normalized rollup read query (`*Merge()` for incremental MVs, direct `SELECT` for refreshable MVs). */
   readonly rollupReadSql: string;
   readonly columns: readonly {
     readonly name: string;
     readonly stateType: string;
     readonly outputType: string;
-    readonly role: "key" | "state";
+    readonly role: "key" | "state" | "value";
   }[];
-  /** Catalog `TableInfo` descriptor for the synthesized `AggregatingMergeTree` rollup table. */
+  /** Catalog `TableInfo` descriptor for the synthesized target table. */
   readonly tableSpec: TableInfo;
+  /** Typed read `Frame` referencing the synthesized target table (emitted for `mode: "refreshable"`, decision 0238). */
+  readonly readFrame?: AnyFrame;
+}
+
+/** Partition slice specification accepted by `synthesizeBackfill()` (decision 0238). */
+export type BackfillPartitionSpec =
+  | string
+  | number
+  | bigint
+  | DateValue
+  | {
+      readonly id: string;
+      readonly value?: string | number | bigint | DateValue;
+      readonly from?: string | number | bigint | DateValue | InstantValue;
+      readonly to?: string | number | bigint | DateValue | InstantValue;
+    };
+
+/** Options for deterministic partition-chunked backfill SQL synthesis (`chdf/seal`, §12.5, decision 0238). */
+export interface BackfillSynthesisOptions {
+  /** Column name used to slice the source frame into partition chunks (e.g. `"trade_date"` or `"ts"`). */
+  readonly partitionColumn: string;
+  /** Ordered list of partition slices (exact scalar values or `{ id, value? | from?, to? }` objects). */
+  readonly partitions: readonly BackfillPartitionSpec[];
+  /** Strategy: `"insert"` (default) or atomic staging-table `"replacePartition"`. */
+  readonly mode?: "insert" | "replacePartition";
+  /** Optional explicit target column list aligned positionally with the frame output. */
+  readonly columns?: readonly string[];
+  /** Optional pure ClickHouse partition expression over `partitionColumn` (e.g. `"toYYYYMM(d)"`). */
+  readonly partitionBy?: string;
+  /** Optional staging table database for `mode: "replacePartition"` (defaults to target database). */
+  readonly stagingDatabase?: string;
+  /** Optional staging table prefix for `mode: "replacePartition"` (defaults to `"<target>_backfill_stg"`). */
+  readonly stagingTablePrefix?: string;
+  /** Optional ClickHouse `SETTINGS` emitted on backfill `INSERT` statements (L8-validated). */
+  readonly settings?: Readonly<Record<string, string | number | boolean>>;
+  /** Optional `ON CLUSTER` identifier (L8-quoted). */
+  readonly onCluster?: string;
+  /** Emit statements with L8-bound `{param:Type}` placeholders (default `true`). */
+  readonly parameterized?: boolean;
+}
+
+/** One deterministic partition step emitted by `synthesizeBackfill()` (decision 0238). */
+export interface BackfillStep {
+  readonly index: number;
+  readonly partition: string;
+  readonly sql: string;
+  readonly statements: readonly ExecStatement[];
+  readonly params: Readonly<Record<string, BindValue>>;
+}
+
+/** Result of deterministic partition backfill synthesis (`chdf/seal`, §12.5, decision 0238). */
+export interface BackfillSynthesisResult {
+  readonly planHash: string;
+  readonly mode: "insert" | "replacePartition";
+  readonly target: { readonly database?: string; readonly table: string };
+  readonly partitionColumn: string;
+  readonly steps: readonly BackfillStep[];
+  /** Combined reviewable SQL script joining all steps deterministically. */
+  readonly script: string;
 }
 
 export type SealableQuery = AnyFrame | ((cat: Catalog<any>) => AnyFrame);
@@ -7684,8 +7885,15 @@ export declare function seal(queries: Readonly<Record<string, SealableQuery>>, o
 /** `chdf/seal` (§12.2, decision 0083): list deployed hashes not referenced by any manifest (`chdf seal --prune`). */
 export declare function pruneHashes(manifests: readonly SealManifestInput[], deployedHashes: readonly string[]): readonly string[];
 
-/** `chdf/seal` (§12.5, L8, L9, L10, decision 0143): synthesize offline `AggregatingMergeTree` + `MATERIALIZED VIEW` DDL and `...Merge()` rollup read SQL from an aggregation frame. */
+/** `chdf/seal` (§12.5, L8, L9, L10, decisions 0143, 0238): synthesize offline `AggregatingMergeTree` or Refreshable `MergeTree` `MATERIALIZED VIEW` DDL and read SQL from a frame. */
 export declare function synthesizeMv(frame: AnyFrame, options?: MvSynthesisOptions): MvSynthesisResult;
+
+/** `chdf/seal` (§12.5, L8, L10, decision 0238): emit deterministic partition-chunked `INSERT` or atomic `REPLACE PARTITION` backfill SQL plans. */
+export declare function synthesizeBackfill(
+  frame: AnyFrame,
+  target: InsertIntoTarget | QualifiedTableName,
+  options: BackfillSynthesisOptions,
+): BackfillSynthesisResult;
 
 /** `chdf/seal` (§12.2, L10, decisions 0170, 0217): generate a TypeScript `.d.ts` declaration mapping top-level sealed query aliases (excluding internal `${alias}__options__${param}` aliases, which are nested under `options`) to parameter, row, and options contracts for `createSealedClient<Manifest>()`. */
 export declare function sealedTypesOf(

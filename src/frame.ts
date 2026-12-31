@@ -413,6 +413,18 @@ export interface FrameExecutor {
 /** What a frame proves, and what it relied on: its uniqueness evidence, its laws, its ledger, and a refusal to raise where it compiles. */
 export let proofOf: (frame: Fr) => Proof;
 /** Look up leaf source columns (`scan`, `view`, `rawQuery`) from a frame's known schemas. */
+export interface InsertTargetMeta {
+  readonly database?: string;
+  readonly table: string;
+}
+
+const insertTargets = new WeakMap<object, InsertTargetMeta>();
+
+/** @internal Target database/table recorded by `frame.insertInto(target)` for cache invalidation (ADR 0238). */
+export function compiledInsertTarget(compiled: unknown): InsertTargetMeta | undefined {
+  return compiled !== null && typeof compiled === "object" ? insertTargets.get(compiled) : undefined;
+}
+
 export let sourceColsOf: (frame: Fr) => (node: PlanNode) => readonly Col[] | undefined;
 /** The frame `node` makes over `source`, with the columns given: for pass 1, which types the keys and the measures of an aggregation itself. */
 export let after: (source: Fr, node: PlanNode, cols: readonly Col[], others?: readonly Fr[]) => Fr;
@@ -3008,6 +3020,8 @@ export class Fr {
     };
     let targetSql: string;
     let targetLabel: string;
+    let targetDbName: string | undefined;
+    let targetTblName: string;
     let targetCols: readonly Col[] | undefined;
     if (isFrame(target)) {
       let targetNode: PlanNode | undefined = (target as Fr).node;
@@ -3015,6 +3029,8 @@ export class Fr {
       if (!targetNode || targetNode.kind !== "scan" || targetNode.final || targetNode.sample !== undefined) {
         fail("E-TYPE", "insertInto() frame target must be a base table reference from tableRef() or catalog().");
       }
+      targetDbName = targetNode.database;
+      targetTblName = targetNode.table;
       targetLabel = `${targetNode.database}.${targetNode.table}`;
       targetSql = `${quote(targetNode.database)}.${quote(targetNode.table)}`;
       targetCols = (target as Fr).cols;
@@ -3030,6 +3046,8 @@ export class Fr {
       if (spec.table === undefined) fail("E-TYPE", "insertInto() target requires a 'table' name.");
       const tbl = userName(spec.table, "insertInto target table");
       const db = spec.database === undefined ? undefined : userName(spec.database, "insertInto target database");
+      targetDbName = db;
+      targetTblName = tbl;
       targetLabel = db === undefined ? tbl : `${db}.${tbl}`;
       targetSql = db === undefined ? quote(tbl) : `${quote(db)}.${quote(tbl)}`;
     }
@@ -3136,6 +3154,11 @@ export class Fr {
       checks: compiled.checks,
       ledger: compiled.ledger,
     };
+    const insertTargetMeta: InsertTargetMeta = Object.freeze({
+      ...(targetDbName !== undefined ? { database: targetDbName } : {}),
+      table: targetTblName,
+    });
+    insertTargets.set(out, insertTargetMeta);
     attachCompiledDisplay(out);
     return Object.freeze(out);
   }
