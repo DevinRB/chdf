@@ -14,6 +14,7 @@
 
 import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { relative } from "node:path";
 import { gzipSync } from "node:zlib";
 import { build, type Metafile, type Plugin } from "esbuild";
 import { hintUnions, wideCatalog, wideTable } from "./widecatalog.ts";
@@ -218,12 +219,14 @@ export async function bundlePackSingle(): Promise<{ readonly code: Uint8Array; r
   return { code: bundle.outputFiles[0]!.contents, metafile: bundle.metafile };
 }
 
-/** Bundles a realistic tree-shaken app import (`tableRef`, `connect`, `t`, `fn`, `aggFn`, `count`) from `chdf` core (decision 0145). */
+/** Bundles a realistic tree-shaken app import (`tableRef`, `connect`, `t`, `fn`, `aggFn`, `count`) from `chdf` core (decisions 0145, 0234). */
 export async function bundleCoreTypical(): Promise<{ readonly code: Uint8Array; readonly metafile: Metafile }> {
   const bundle = await build({
     stdin: { contents: 'export { tableRef, connect, t, fn, aggFn, count } from "./src/index.ts";\n', resolveDir: process.cwd(), loader: "ts" },
     bundle: true,
     minify: true,
+    splitting: true,
+    outdir: "out",
     format: "esm",
     target: "es2022",
     platform: "neutral",
@@ -233,7 +236,30 @@ export async function bundleCoreTypical(): Promise<{ readonly code: Uint8Array; 
     metafile: true,
     logLevel: "silent",
   });
-  return { code: bundle.outputFiles[0]!.contents, metafile: bundle.metafile };
+  const byPath = new Map(bundle.outputFiles.map((file) => [relative(process.cwd(), file.path).replaceAll("\\", "/"), file.contents]));
+  const entry = Object.entries(bundle.metafile.outputs).find(([, meta]) => meta.entryPoint)?.[0];
+  if (!entry) throw new Error("bundleCoreTypical: missing entry output in esbuild metafile.");
+  const visited = new Set<string>();
+  const queue = [entry];
+  const staticChunks: Uint8Array[] = [];
+  while (queue.length > 0) {
+    const cur = queue.pop()!;
+    if (visited.has(cur)) continue;
+    visited.add(cur);
+    const bytes = byPath.get(cur);
+    if (bytes) staticChunks.push(bytes);
+    for (const imp of bundle.metafile.outputs[cur]?.imports ?? []) {
+      if (imp.kind === "import-statement" && !imp.external) queue.push(imp.path);
+    }
+  }
+  const totalLen = staticChunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  const code = new Uint8Array(totalLen);
+  let offset = 0;
+  for (const chunk of staticChunks) {
+    code.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { code, metafile: bundle.metafile };
 }
 
 /** Bundles the core `chdf` entry point. */

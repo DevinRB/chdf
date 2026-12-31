@@ -44,11 +44,11 @@ interface NodeTemplateBucket {
   readonly schema: ParamSchema;
   readonly templates: Map<string, CompiledPlanTemplate>;
 }
-const sqlCache = new WeakMap<Fr, Map<string, Compiled>>();
-const templateCache = new WeakMap<PlanNode, NodeTemplateBucket[]>();
+const sqlCache = /* @__PURE__ */ new WeakMap<Fr, Map<string, Compiled>>();
+const templateCache = /* @__PURE__ */ new WeakMap<PlanNode, NodeTemplateBucket[]>();
 const SETTING_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const FORBIDDEN_SETTING_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const RESERVED_SETTINGS = new Set([
+const FORBIDDEN_SETTING_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+const RESERVED_SETTINGS = /* @__PURE__ */ new Set([
   "query", "query_id", "database", "user", "password", "readonly",
   "framing_output_format", "output_format_arrow_compression_method",
   "output_format_arrow_low_cardinality_as_dictionary",
@@ -112,7 +112,7 @@ function entries(record: unknown, what: string): [string, unknown][] {
   return Object.entries(record);
 }
 
-const LISTED = new WeakSet<object>();
+const LISTED = /* @__PURE__ */ new WeakSet<object>();
 /**
  * A record as the list of its entries, for pass 1: a plan holds its names in an order of its own, which may
  * hold one twice, and a record can say neither.
@@ -385,13 +385,13 @@ function grid(root: PlanNode, cache: Cache | undefined): FixedDuration | undefin
   }
   return cache.ttl;
 }
-const STATUS = t.Enum("valid", "invalid", "unmatched").rt;
+const STATUS = /* @__PURE__ */ t.Enum("valid", "invalid", "unmatched").rt;
 
 /**
  * The roles a catalog gives a table, by the columns it made for that table: a scan of those columns starts from them
  * (spec §8). A table nothing declared roles for, and every `tableRef`, starts from none.
  */
-export const DECLARED = new WeakMap<readonly Col[], Facts>();
+export const DECLARED = /* @__PURE__ */ new WeakMap<readonly Col[], Facts>();
 /** Declares them, and says why they do not fit the table if they do not: a column it does not have, or roles that do not hold together. */
 export function declareRoles(cols: readonly Col[], names: ReadonlySet<string>, table: TableRoles, overlays: readonly Roles[] = []): string | undefined {
   for (const roles of [table.inferred, table.annotated, ...overlays]) {
@@ -433,7 +433,7 @@ export let frameFromPlan: (node: unknown, frames: readonly Fr[]) => Fr;
 /** Compute offline advisories for a frame with an optional top-level scan cap (used by capped preview terminals like `head()`). */
 export let adviseCapped: (frame: Fr, capped: boolean) => AdvisoryList;
 
-const INTERNAL_BOUND_LIMITS = new WeakSet<PlanNode>();
+const INTERNAL_BOUND_LIMITS = /* @__PURE__ */ new WeakSet<PlanNode>();
 
 /** True for synthetic discovery-cap `limit(discoveryRows)` nodes injected internally by `values()` / `describe()` (decision 0225). */
 export const isInternalBoundLimit = (node: PlanNode): boolean => INTERNAL_BOUND_LIMITS.has(node);
@@ -3421,7 +3421,7 @@ export function sourceFrame(node: PlanNode, cols: readonly Col[], bindings: Read
 }
 
 const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent cache retry params";
-export const EXEC_OPT_KEYS: readonly string[] = Object.freeze(EXEC_OPTS.split(" "));
+export const EXEC_OPT_KEYS: readonly string[] = /* @__PURE__ */ Object.freeze(EXEC_OPTS.split(" "));
 
 // A terminal on a frame with no connection is E-OFFLINE (spec §4.1).
 // On an attached frame, built terminals delegate to the connection's FrameExecutor; M3 discovery terminals wait.

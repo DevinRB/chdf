@@ -183,7 +183,7 @@ export class Placeholder {
 }
 
 /** The run-time type of a typed parameter or a literal node, which the node's type text alone does not carry. */
-export const nodeType = new WeakMap<Node, RType>();
+export const nodeType = /* @__PURE__ */ new WeakMap<Node, RType>();
 
 const freeze = <T extends object>(value: T): T => Object.freeze(value);
 
@@ -210,9 +210,9 @@ export function typeSpec(type: unknown, what: string): TypeSpecImpl {
 /** Scope passed to deferred formula binders: a frame's columns, a join sentinel, or undefined (schemaless). */
 export type FormulaScope = Readonly<Record<string, unknown>> | symbol | undefined;
 
-const DEFERRED = new WeakMap<Ex, (scope: FormulaScope) => Ex>();
-const UNBOUND = new WeakSet<Ex>();
-const UNBOUND_NODE: Node = freeze({ kind: "col", name: "" });
+const DEFERRED = /* @__PURE__ */ new WeakMap<Ex, (scope: FormulaScope) => Ex>();
+const UNBOUND = /* @__PURE__ */ new WeakSet<Ex>();
+const UNBOUND_NODE: Node = /* @__PURE__ */ freeze({ kind: "col", name: "" });
 
 /** True if `value` carries a pure deferred formula binder (decision 0081). */
 export const isDeferred = (value: unknown): boolean => value instanceof Ex && DEFERRED.has(value);
@@ -349,9 +349,9 @@ export function withKernelOrder(target: Ex, orderBy: unknown): Ex {
 }
 
 /** Shift nodes and ordered window scopes (`cum`, `roll`) built with `by` omitted so the projection verb can fill `entityKeys` without overwriting explicit `by: []` (§8.5, decision 0090). */
-const OMITTED_BY = new WeakSet<object>();
+const OMITTED_BY = /* @__PURE__ */ new WeakSet<object>();
 /** Time-roll frames and windowFunnel calls built with `on` omitted so the verb can fill `eventTime` before storing into a plan (§8.5, decision 0087, 0193). */
-const OMITTED_ON = new WeakSet<object>();
+const OMITTED_ON = /* @__PURE__ */ new WeakSet<object>();
 
 /** Copy omitted-`on` tracking when cloning an aggregate node (e.g. `.where()` or `pivot()`). */
 export function preserveOmittedOn(from: object, to: object): void {
@@ -517,10 +517,10 @@ const canonicalOf = (node: Node): string => (node as { value: string }).value;
 /** The variable of each lambda being built, innermost last. Pushed and popped within one call of `arr.map` or `arr.filter`. */
 const ACTIVE: Node[] = [];
 /** The variables each lambda the builder made binds, by identity. Its names are given where it stands in a plan. */
-const BINDS = new WeakMap<object, readonly Node[]>();
+const BINDS = /* @__PURE__ */ new WeakMap<object, readonly Node[]>();
 /** The nodes the builder made that hold a lambda or a variable somewhere inside them, and those that hold none. */
-const SCOPED = new WeakSet<object>();
-const CLOSED = new WeakSet<object>();
+const SCOPED = /* @__PURE__ */ new WeakSet<object>();
+const CLOSED = /* @__PURE__ */ new WeakSet<object>();
 
 /**
  * Whether a value holds a lambda or a variable. A node the builder made is known; anything else is looked into, by a
@@ -818,9 +818,7 @@ export class Ex {
       fail("E-TYPE", `clamp() requires an orderable expression, not ${name(this.rt)}.`);
     }
     const readBound = (v: unknown, label: string): { readonly node: Node; readonly ex?: Ex } => {
-      if (v instanceof Placeholder) {
-        return { node: freeze({ kind: "param", name: v.name, ...(v.required ? {} : { optional: true }) }) };
-      }
+      if (v instanceof Placeholder) return { node: paramNode(v) };
       const ex = this.#operand(v);
       if (ex.rt.kind === "enum" || /^(bool|array|map|json|tuple|opaque|uuid|ip)$/.test(ex.rt.kind)) {
         fail("E-TYPE", `clamp() ${label} must be an orderable expression, not ${name(ex.rt)}.`);
@@ -1023,8 +1021,7 @@ export class Ex {
       fail("E-TYPE", `nullIf() requires a scalar expression, not ${name(this.rt)}.`);
     }
     if (sentinel instanceof Placeholder) {
-      const node: Node = freeze({ kind: "param", name: sentinel.name, ...(sentinel.required ? {} : { optional: true }) });
-      return this.#derive(freeze({ kind: "builtin", name: "nullIf", args: freeze([this.node, node]), options: freeze({}) }), nullable(this.rt, true));
+      return this.#derive(freeze({ kind: "builtin", name: "nullIf", args: freeze([this.node, paramNode(sentinel)]), options: freeze({}) }), nullable(this.rt, true));
     }
     const rhs = this.#operand(sentinel);
     if (!comparable(this.rt, rhs.rt)) {
@@ -1290,8 +1287,7 @@ export class Ex {
     }
     const outRt = this.rt.kind === "any" ? ANY : nullable(this.rt.item!);
     if (key instanceof Placeholder) {
-      const kNode: Node = freeze({ kind: "param", name: key.name, ...(key.required ? {} : { optional: true }) });
-      return this.#derive(freeze({ kind: "at", base: this.node, key: kNode }), outRt);
+      return this.#derive(freeze({ kind: "at", base: this.node, key: paramNode(key) }), outRt);
     }
     if (key instanceof Ex) {
       checkBound(key);
@@ -1314,13 +1310,47 @@ export class Ex {
   // ---- built-ins: one node each, named by chdf's name (spec §5.1) --------------
   /** Explicitly erase any declared identifier scheme brand (zero-cost SQL identity, §8.1). */
   unbrand(): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).unbrand(), this.grain, this.rt);
+    if (isDeferred(this)) return this.#def("unbrand");
     return this.#builtin("unbrand", "string", "a string", this.rt);
   }
   /** Shorthand for `str.match(pattern)` on string expressions (contracts: `StringAccessors.matches`). */
   matches(pattern: unknown): Ex {
     if (isDeferred(this) || isDeferred(pattern)) return defer((s) => resolveDeferred(this, s).matches(resolveDeferred(pattern, s)), "row", BOOL);
     return (this.str["match"] as (p: unknown) => Ex)(pattern);
+  }
+
+  #strPatArg(fnName: Builtin, value: unknown, withSuggestion: boolean, index = 1): Node {
+    if (value instanceof Placeholder) return paramNode(value, "String");
+    if (value instanceof Ex) {
+      if (value.node.kind === "param") {
+        if (value.rt.text === "String" && !value.rt.nullable) return value.node;
+        const got = value.rt.nullable ? `Nullable(${value.rt.text})` : value.rt.text || value.rt.kind;
+        return fail(
+          "E-TYPE",
+          `${fnName} expects a string or String parameter, not param(${JSON.stringify(value.node.name)}, ${got}).`,
+          withSuggestion ? { suggestion: `Pass a string literal or an untyped param(${JSON.stringify(value.node.name)}) (S25).` } : {},
+        );
+      }
+      return fail(
+        "E-TYPE",
+        `${fnName} requires a string literal or String parameter${withSuggestion ? " here" : " pattern here"}, not an expression.`,
+        withSuggestion ? { suggestion: "Pass a plain JavaScript string, param(name), or param.optional(name) (spec §5.1)." } : {},
+      );
+    }
+    return argument(fnName, index, value);
+  }
+
+  #strArr(fnName: "str.split" | "str.extractAll", arg: unknown): Ex {
+    if (this.grain !== "row") fail("E-COMBO", `${fnName} applies to a row expression.`);
+    if (this.rt.kind !== "string" && this.rt.kind !== "any") fail("E-TYPE", `${fnName} needs a string, not ${this.rt.text || this.rt.kind}.`);
+    return this.#derive(freeze({ kind: "builtin", name: fnName, args: freeze([this.node, this.#strPatArg(fnName, arg, true)]), options: freeze({}) }), arrayOf(t.String.rt));
+  }
+
+  #needJson(fnName: string): void {
+    if (this.grain !== "row") fail("E-COMBO", `${fnName} applies to a row expression.`);
+    if (this.rt.kind !== "json" && this.rt.kind !== "string" && this.rt.kind !== "opaque" && this.rt.kind !== "any") {
+      fail("E-TYPE", `${fnName}() requires a JSON, String, or opaque column, not ${this.rt.text || this.rt.kind}.`);
+    }
   }
 
   #deferNs(ns: "str" | "bytes" | "dt" | "arr" | "map"): Readonly<Record<string, (...args: never[]) => Ex>> {
@@ -1344,31 +1374,9 @@ export class Ex {
   get str(): Readonly<Record<string, (...args: never[]) => Ex>> {
     if (isDeferred(this)) return this.#deferNs("str");
     const of = (name: Builtin, rt: RType, ...args: readonly Node[]): Ex => this.#builtin(name, "string", "a string", rt, args);
-    const paramOrLit = (name: Builtin, value: unknown, index = 1): Node => {
-      if (value instanceof Placeholder) {
-        const node: Node = paramNode(value, "String");
-        return node;
-      }
-      if (value instanceof Ex) {
-        if (value.node.kind === "param") {
-          if (value.rt.text === "String" && !value.rt.nullable) return value.node;
-          const got = value.rt.nullable ? `Nullable(${value.rt.text})` : value.rt.text || value.rt.kind;
-          return fail("E-TYPE", `${name} expects a string or String parameter, not param(${JSON.stringify(value.node.name)}, ${got}).`, {
-            suggestion: `Pass a string literal or an untyped param(${JSON.stringify(value.node.name)}) (S25).`,
-          });
-        }
-        return fail("E-TYPE", `${name} requires a string literal or String parameter here, not an expression.`, {
-          suggestion: "Pass a plain JavaScript string, param(name), or param.optional(name) (spec §5.1).",
-        });
-      }
-      return argument(name, index, value);
-    };
     const strExpr = (fnName: Builtin, value: unknown): { node: Node; nullable: boolean } => {
       if (typeof value === "string") return { node: lit(value, t.String.rt), nullable: false };
-      if (value instanceof Placeholder) {
-        const node: Node = paramNode(value, "String");
-        return { node, nullable: false };
-      }
+      if (value instanceof Placeholder) return { node: paramNode(value, "String"), nullable: false };
       if (value instanceof Ex) {
         checkBound(value);
         if (value.grain !== "row") fail("E-COMBO", `${fnName}() applies to row expressions.`);
@@ -1385,10 +1393,15 @@ export class Ex {
       }
       return fail("E-TYPE", `${fnName}() expects a string literal, String parameter, or string expression, not ${typeof value}.`);
     };
-    const strPred = (fnName: Builtin, value: unknown): Ex => {
-      const a = strExpr(fnName, value);
+    const strPred = (fnName: Builtin) => takes(fnName, 1, (needle: unknown): Ex => {
+      const a = strExpr(fnName, needle);
       return this.#builtin(fnName, "string", "a string", nullable(BOOL, a.nullable), [a.node]);
-    };
+    });
+    const strBin = (fnName: Builtin) => takes(fnName, 2, (first: unknown, second: unknown): Ex => {
+      const a = strExpr(fnName, first);
+      const b = strExpr(fnName, second);
+      return this.#builtin(fnName, "string", "a string", nullable(t.String.rt, a.nullable || b.nullable), [a.node, b.node]);
+    });
     const padFn = (name: "str.padLeft" | "str.padRight") => takes(name, 2, (length: unknown, pad?: unknown): Ex => {
       if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0) {
         fail("E-TYPE", `${name}() length must be a non-negative integer, got ${String(length)}.`);
@@ -1403,12 +1416,12 @@ export class Ex {
       lower: takes("str.lower", 0, () => of("str.lower", t.String.rt)),
       upper: takes("str.upper", 0, () => of("str.upper", t.String.rt)),
       slice: takes("str.slice", 2, (start: unknown, length?: unknown) => of("str.slice", t.String.rt, ...slice("str.slice", start, length))),
-      contains: takes("str.contains", 1, (needle: unknown) => strPred("str.contains", needle)),
-      icontains: takes("str.icontains", 1, (needle: unknown) => strPred("str.icontains", needle)),
-      startsWith: takes("str.startsWith", 1, (prefix: unknown) => strPred("str.startsWith", prefix)),
-      endsWith: takes("str.endsWith", 1, (suffix: unknown) => strPred("str.endsWith", suffix)),
-      like: takes("str.like", 1, (pattern: unknown) => strPred("str.like", pattern)),
-      ilike: takes("str.ilike", 1, (pattern: unknown) => strPred("str.ilike", pattern)),
+      contains: strPred("str.contains"),
+      icontains: strPred("str.icontains"),
+      startsWith: strPred("str.startsWith"),
+      endsWith: strPred("str.endsWith"),
+      like: strPred("str.like"),
+      ilike: strPred("str.ilike"),
       concat: (...parts: unknown[]): Ex => {
         if (parts.length === 0) fail("E-TYPE", "str.concat() requires at least one string argument.");
         const nodes: Node[] = [];
@@ -1420,36 +1433,16 @@ export class Ex {
         }
         return this.#builtin("str.concat", "string", "a string", nullable(t.String.rt, nulls), nodes);
       },
-      replace: takes("str.replace", 2, (find: unknown, replacement: unknown): Ex => {
-        const a = strExpr("str.replace", find);
-        const b = strExpr("str.replace", replacement);
-        return this.#builtin("str.replace", "string", "a string", nullable(t.String.rt, a.nullable || b.nullable), [a.node, b.node]);
-      }),
-      replaceOne: takes("str.replaceOne", 2, (find: unknown, replacement: unknown): Ex => {
-        const a = strExpr("str.replaceOne", find);
-        const b = strExpr("str.replaceOne", replacement);
-        return this.#builtin("str.replaceOne", "string", "a string", nullable(t.String.rt, a.nullable || b.nullable), [a.node, b.node]);
-      }),
+      replace: strBin("str.replace"),
+      replaceOne: strBin("str.replaceOne"),
       trim: takes("str.trim", 0, () => of("str.trim", t.String.rt)),
       trimLeft: takes("str.trimLeft", 0, () => of("str.trimLeft", t.String.rt)),
       trimRight: takes("str.trimRight", 0, () => of("str.trimRight", t.String.rt)),
-      split: takes("str.split", 1, (separator: unknown): Ex => {
-        if (this.grain !== "row") fail("E-COMBO", "str.split applies to a row expression.");
-        if (this.rt.kind !== "string" && this.rt.kind !== "any") fail("E-TYPE", `str.split needs a string, not ${this.rt.text || this.rt.kind}.`);
-        return this.#derive(freeze({ kind: "builtin", name: "str.split", args: freeze([this.node, paramOrLit("str.split", separator)]), options: freeze({}) }), arrayOf(t.String.rt));
-      }),
-      match: takes("str.match", 1, (pattern: unknown) => strPred("str.match", pattern)),
-      extract: takes("str.extract", 1, (pattern: unknown) => of("str.extract", t.String.rt, paramOrLit("str.extract", pattern))),
-      extractAll: takes("str.extractAll", 1, (pattern: unknown): Ex => {
-        if (this.grain !== "row") fail("E-COMBO", "str.extractAll applies to a row expression.");
-        if (this.rt.kind !== "string" && this.rt.kind !== "any") fail("E-TYPE", `str.extractAll needs a string, not ${this.rt.text || this.rt.kind}.`);
-        return this.#derive(freeze({ kind: "builtin", name: "str.extractAll", args: freeze([this.node, paramOrLit("str.extractAll", pattern)]), options: freeze({}) }), arrayOf(t.String.rt));
-      }),
-      replaceRegex: takes("str.replaceRegex", 2, (pattern: unknown, replacement: unknown): Ex => {
-        const a = strExpr("str.replaceRegex", pattern);
-        const b = strExpr("str.replaceRegex", replacement);
-        return this.#builtin("str.replaceRegex", "string", "a string", nullable(t.String.rt, a.nullable || b.nullable), [a.node, b.node]);
-      }),
+      split: takes("str.split", 1, (separator: unknown): Ex => this.#strArr("str.split", separator)),
+      match: strPred("str.match"),
+      extract: takes("str.extract", 1, (pattern: unknown) => of("str.extract", t.String.rt, this.#strPatArg("str.extract", pattern, true))),
+      extractAll: takes("str.extractAll", 1, (pattern: unknown): Ex => this.#strArr("str.extractAll", pattern)),
+      replaceRegex: strBin("str.replaceRegex"),
       padLeft: padFn("str.padLeft"),
       padRight: padFn("str.padRight"),
       position: takes("str.position", 1, (needle: unknown): Ex => {
@@ -1490,21 +1483,6 @@ export class Ex {
       }
       return this.#builtin(name, "time", "a date or a time", rt, [], tz !== undefined ? { tz: tzName(tz) } : {});
     });
-    const patArg = (name: Builtin, value: unknown): Node => {
-      if (value instanceof Placeholder) {
-        const node: Node = paramNode(value, "String");
-        return node;
-      }
-      if (value instanceof Ex) {
-        if (value.node.kind === "param") {
-          if (value.rt.text === "String" && !value.rt.nullable) return value.node;
-          const got = value.rt.nullable ? `Nullable(${value.rt.text})` : value.rt.text || value.rt.kind;
-          return fail("E-TYPE", `${name} expects a string or String parameter, not param(${JSON.stringify(value.node.name)}, ${got}).`);
-        }
-        return fail("E-TYPE", `${name} requires a string literal or String parameter pattern here, not an expression.`);
-      }
-      return argument(name, 1, value);
-    };
     return freeze({
       floor: takes("dt.floor", 2, (every: unknown, options?: unknown): Ex => {
         const step = duration(every);
@@ -1594,7 +1572,7 @@ export class Ex {
         if (this.rt.kind !== "time" && this.rt.kind !== "date" && this.rt.kind !== "any") {
           fail("E-TYPE", `dt.format needs a date or a time, not ${this.rt.text || this.rt.kind}.`);
         }
-        const pat = patArg("dt.format", pattern);
+        const pat = this.#strPatArg("dt.format", pattern, false);
         const { tz } = given(options, "dt.format", ...(this.rt.kind === "date" ? [] : ["tz"]));
         if (tz === undefined && this.rt.kind === "time" && zoneOf(this.rt) === undefined) {
           fail("E-TYPE", `dt.format() requires a time zone, but ${this.rt.text} has none (S15).`, { suggestion: 'Pass a time zone, such as { tz: "UTC" }.' });
@@ -1638,11 +1616,7 @@ export class Ex {
     if (isDeferred(this)) return this.#deferNs("arr");
     const item = this.rt.item ?? ANY;
     const intArg = (op: string, value: unknown, what: string): Node => {
-      if (value instanceof Placeholder) {
-        const node: Node = freeze({ kind: "param", name: value.name, type: "Int64", ...(value.required ? {} : { optional: true as const }) });
-        nodeType.set(node, t.Int64.rt);
-        return node;
-      }
+      if (value instanceof Placeholder) return paramNode(value, "Int64");
       if (value instanceof Ex) {
         checkBound(value);
         if (value.grain !== "row") fail("E-COMBO", `${op}() ${what} must be a row expression.`);
@@ -1660,49 +1634,45 @@ export class Ex {
         }
         return this.#builtin(op, "array", "an array", nullable(item, true));
       });
-    return freeze({
-      len: takes("arr.len", 0, () => this.#builtin("arr.len", "array", "an array", UINT64)),
-      at: takes("arr.at", 1, (index: unknown) => this.#builtin("arr.at", "array", "an array", item.kind === "array" || item.kind === "map" ? item : nullable(item), [intArg("arr.at", index, "index")])),
-      contains: takes("arr.contains", 1, (value: unknown) => {
-        if (this.grain !== "row") fail("E-COMBO", "arr.contains applies to a row expression.");
-        if (this.rt.kind !== "array" && this.rt.kind !== "any") fail("E-TYPE", `arr.contains needs an array, not ${this.rt.text || this.rt.kind}.`);
+    const arrBoolCb = (op: "arr.filter" | "arr.exists" | "arr.all", outRt: RType) =>
+      takes(op, 1, (fn: unknown) => {
+        const { lambda, body } = this.#lambda(op, fn);
+        if (!isBool(body.rt)) fail("E-TYPE", `${op}() callback must return a boolean expression, not ${name(body.rt)}.`);
+        return this.#builtin(op, "array", "an array", outRt, [lambda]);
+      });
+    const arrSearch = (op: "arr.contains" | "arr.indexOf", outRt: RType) =>
+      takes(op, 1, (value: unknown) => {
+        if (this.grain !== "row") fail("E-COMBO", `${op} applies to a row expression.`);
+        if (this.rt.kind !== "array" && this.rt.kind !== "any") fail("E-TYPE", `${op} needs an array, not ${this.rt.text || this.rt.kind}.`);
         let valNode: Node;
         if (value instanceof Placeholder) {
-          valNode = freeze({ kind: "param", name: value.name, ...(value.required ? {} : { optional: true as const }) });
+          valNode = paramNode(value);
         } else if (value instanceof Ex) {
           checkBound(value);
-          if (value.grain !== "row") fail("E-COMBO", "arr.contains() value must be a row expression.");
+          if (value.grain !== "row") fail("E-COMBO", `${op}() value must be a row expression.`);
           if (this.rt.kind === "array" && !comparable(item, value.rt)) {
-            fail("E-TYPE", `arr.contains() value must be comparable with ${name(item)}, not ${name(value.rt)}.`);
+            fail("E-TYPE", `${op}() value must be comparable with ${name(item)}, not ${name(value.rt)}.`);
           }
           valNode = value.node;
         } else if (value === null) {
-          if (item.kind === "any" || !item.text) fail("E-TYPE", "arr.contains(null) requires a known scalar array element type.");
-          valNode = nullLit(item, "arr.contains").node;
+          if (item.kind === "any" || !item.text) fail("E-TYPE", `${op}(null) requires a known scalar array element type.`);
+          valNode = nullLit(item, op).node;
         } else {
           valNode = lit(value, item);
         }
-        return this.#builtin("arr.contains", "array", "an array", BOOL, [valNode]);
-      }),
+        return this.#builtin(op, "array", "an array", outRt, [valNode]);
+      });
+    return freeze({
+      len: takes("arr.len", 0, () => this.#builtin("arr.len", "array", "an array", UINT64)),
+      at: takes("arr.at", 1, (index: unknown) => this.#builtin("arr.at", "array", "an array", item.kind === "array" || item.kind === "map" ? item : nullable(item), [intArg("arr.at", index, "index")])),
+      contains: arrSearch("arr.contains", BOOL),
       map: takes("arr.map", 1, (fn: unknown) => {
         const { lambda, body } = this.#lambda("arr.map", fn);
         return this.#builtin("arr.map", "array", "an array", arrayOf(body.rt), [lambda]);
       }),
-      filter: takes("arr.filter", 1, (fn: unknown) => {
-        const { lambda, body } = this.#lambda("arr.filter", fn);
-        if (!isBool(body.rt)) fail("E-TYPE", `arr.filter() callback must return a boolean expression, not ${name(body.rt)}.`);
-        return this.#builtin("arr.filter", "array", "an array", this.rt, [lambda]);
-      }),
-      exists: takes("arr.exists", 1, (fn: unknown) => {
-        const { lambda, body } = this.#lambda("arr.exists", fn);
-        if (!isBool(body.rt)) fail("E-TYPE", `arr.exists() callback must return a boolean expression, not ${name(body.rt)}.`);
-        return this.#builtin("arr.exists", "array", "an array", BOOL, [lambda]);
-      }),
-      all: takes("arr.all", 1, (fn: unknown) => {
-        const { lambda, body } = this.#lambda("arr.all", fn);
-        if (!isBool(body.rt)) fail("E-TYPE", `arr.all() callback must return a boolean expression, not ${name(body.rt)}.`);
-        return this.#builtin("arr.all", "array", "an array", BOOL, [lambda]);
-      }),
+      filter: arrBoolCb("arr.filter", this.rt),
+      exists: arrBoolCb("arr.exists", BOOL),
+      all: arrBoolCb("arr.all", BOOL),
       distinct: takes("arr.distinct", 0, () => this.#builtin("arr.distinct", "array", "an array", this.rt.kind === "array" ? arrayOf(nullable(item, false)) : this.rt)),
       sort: takes("arr.sort", "1 dir", (options?: unknown) => {
         const { dir } = given(options, "arr.sort", "dir");
@@ -1727,15 +1697,11 @@ export class Ex {
           fail("E-TYPE", `arr.join() requires an Array of scalar elements, not ${name(this.rt)}.`);
         }
         if (separator === undefined) return this.#builtin("arr.join", "array", "an array", t.String.rt);
-        let sepNode: Node;
-        if (separator instanceof Placeholder) {
-          sepNode = freeze({ kind: "param", name: separator.name, type: "String", ...(separator.required ? {} : { optional: true as const }) });
-          nodeType.set(sepNode, t.String.rt);
-        } else if (separator instanceof Ex && separator.node.kind === "param" && separator.rt.text === "String" && !separator.rt.nullable) {
-          sepNode = separator.node;
-        } else {
-          sepNode = argument("arr.join", 1, separator);
-        }
+        const sepNode: Node = separator instanceof Placeholder
+          ? paramNode(separator, "String")
+          : separator instanceof Ex && separator.node.kind === "param" && separator.rt.text === "String" && !separator.rt.nullable
+            ? separator.node
+            : argument("arr.join", 1, separator);
         return this.#builtin("arr.join", "array", "an array", t.String.rt, [sepNode]);
       }),
       reverse: takes("arr.reverse", 0, () => this.#builtin("arr.reverse", "array", "an array", this.rt)),
@@ -1744,27 +1710,7 @@ export class Ex {
         if (length !== undefined) args.push(intArg("arr.slice", length, "length"));
         return this.#builtin("arr.slice", "array", "an array", this.rt, args);
       }),
-      indexOf: takes("arr.indexOf", 1, (value: unknown) => {
-        if (this.grain !== "row") fail("E-COMBO", "arr.indexOf applies to a row expression.");
-        if (this.rt.kind !== "array" && this.rt.kind !== "any") fail("E-TYPE", `arr.indexOf needs an array, not ${this.rt.text || this.rt.kind}.`);
-        let valNode: Node;
-        if (value instanceof Placeholder) {
-          valNode = freeze({ kind: "param", name: value.name, ...(value.required ? {} : { optional: true as const }) });
-        } else if (value instanceof Ex) {
-          checkBound(value);
-          if (value.grain !== "row") fail("E-COMBO", "arr.indexOf() value must be a row expression.");
-          if (this.rt.kind === "array" && !comparable(item, value.rt)) {
-            fail("E-TYPE", `arr.indexOf() value must be comparable with ${name(item)}, not ${name(value.rt)}.`);
-          }
-          valNode = value.node;
-        } else if (value === null) {
-          if (item.kind === "any" || !item.text) fail("E-TYPE", "arr.indexOf(null) requires a known scalar array element type.");
-          valNode = nullLit(item, "arr.indexOf").node;
-        } else {
-          valNode = lit(value, item);
-        }
-        return this.#builtin("arr.indexOf", "array", "an array", UINT64, [valNode]);
-      }),
+      indexOf: arrSearch("arr.indexOf", UINT64),
       min: arrExtreme("arr.min"),
       max: arrExtreme("arr.max"),
     });
@@ -1784,7 +1730,7 @@ export class Ex {
         let kNode: Node;
         let kNull = false;
         if (key instanceof Placeholder) {
-          kNode = freeze({ kind: "param", name: key.name, ...(key.required ? {} : { optional: true }) });
+          kNode = paramNode(key);
         } else if (key instanceof Ex) {
           checkBound(key);
           if (key.grain !== "row") fail("E-COMBO", "map.contains() key must be a row expression.");
@@ -1807,13 +1753,23 @@ export class Ex {
     });
   }
 
+  #calCall(
+    pubName: string,
+    name: "lastDayOfMonth" | "isEndOfMonth" | "startOfQuarter" | "startOfMonth" | "startOfYear" | "startOfWeek" | "endOfWeek" | "endOfQuarter" | "endOfYear",
+    mode: "bool" | "preserveDate" | "date32",
+    args: IArguments,
+  ): Ex {
+    return takes(pubName, this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar(name, mode, o))(...(args as unknown as never[]));
+  }
+
+  #shiftCall(name: "addMonths" | "addDays" | "addYears" | "addWeeks", args: IArguments): Ex {
+    return (takes(name, this.rt.kind === "date" ? 1 : "2 tz", (off: unknown, o?: unknown) => this.#shiftCalendar(name, off, o)) as (...a: unknown[]) => Ex)(...(args as unknown as unknown[]));
+  }
+
   /** Extracts a typed subcolumn along a dot-separated JSON path (L8-validated). */
   jsonPath(path: unknown, type: unknown): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).jsonPath(path, type), "row", ANY);
-    if (this.grain !== "row") fail("E-COMBO", "jsonPath applies to a row expression.");
-    if (this.rt.kind !== "json" && this.rt.kind !== "string" && this.rt.kind !== "opaque" && this.rt.kind !== "any") {
-      fail("E-TYPE", `jsonPath() requires a JSON, String, or opaque column, not ${this.rt.text || this.rt.kind}.`);
-    }
+    if (isDeferred(this)) return this.#def("jsonPath", [path, type], ANY);
+    this.#needJson("jsonPath");
     const cleanPath = jsonPathName(path);
     const target = typeSpec(type, "jsonPath");
     const outRt = SCALAR_LIT.test(target.rt.kind) ? nullable(target.rt, true) : target.rt;
@@ -1822,29 +1778,23 @@ export class Ex {
 
   /** True when the dot-separated identifier path exists in the JSON document (`JSONHas`, L8-validated). */
   jsonHas(path: unknown): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).jsonHas(path), "row", BOOL);
-    if (this.grain !== "row") fail("E-COMBO", "jsonHas applies to a row expression.");
-    if (this.rt.kind !== "json" && this.rt.kind !== "string" && this.rt.kind !== "opaque" && this.rt.kind !== "any") {
-      fail("E-TYPE", `jsonHas() requires a JSON, String, or opaque column, not ${this.rt.text || this.rt.kind}.`);
-    }
+    if (isDeferred(this)) return this.#def("jsonHas", [path], BOOL);
+    this.#needJson("jsonHas");
     const cleanPath = jsonPathName(path);
     return this.#derive(freeze({ kind: "builtin", name: "jsonHas", args: freeze([this.node]), options: freeze({ path: cleanPath }) }), nullable(BOOL, this.rt.nullable));
   }
 
   /** Keys of the JSON object at root or at dot-separated `path` (`JSONExtractKeys`, L8-validated; `[]` when absent or NULL). */
   jsonKeys(path?: unknown): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).jsonKeys(path), "row", arrayOf(t.String.rt));
-    if (this.grain !== "row") fail("E-COMBO", "jsonKeys applies to a row expression.");
-    if (this.rt.kind !== "json" && this.rt.kind !== "string" && this.rt.kind !== "opaque" && this.rt.kind !== "any") {
-      fail("E-TYPE", `jsonKeys() requires a JSON, String, or opaque column, not ${this.rt.text || this.rt.kind}.`);
-    }
+    if (isDeferred(this)) return this.#def("jsonKeys", [path], arrayOf(t.String.rt));
+    this.#needJson("jsonKeys");
     const options: BuiltinOptions = path === undefined ? {} : { path: jsonPathName(path) };
     return this.#derive(freeze({ kind: "builtin", name: "jsonKeys", args: freeze([this.node]), options: freeze(options) }), arrayOf(t.String.rt));
   }
 
   /** 1-based positional element lookup on a ClickHouse `Tuple(...)` column (`tupleElement(col, index)`). */
   tupleAt(index: unknown): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).tupleAt(index), "row", ANY);
+    if (isDeferred(this)) return this.#def("tupleAt", [index], ANY);
     if (this.grain !== "row") fail("E-COMBO", "tupleAt applies to a row expression.");
     if (this.rt.kind !== "tuple" && this.rt.kind !== "any") {
       fail("E-TYPE", `tupleAt() requires a Tuple column, not ${this.rt.text || this.rt.kind}.`);
@@ -1865,7 +1815,7 @@ export class Ex {
 
   /** Named field lookup on a named ClickHouse `Tuple(a T1, b T2)` column (`tupleElement(col, 'field')`). */
   tupleField(field: unknown): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).tupleField(field), "row", ANY);
+    if (isDeferred(this)) return this.#def("tupleField", [field], ANY);
     if (this.grain !== "row") fail("E-COMBO", "tupleField applies to a row expression.");
     if (this.rt.kind !== "tuple" && this.rt.kind !== "any") {
       fail("E-TYPE", `tupleField() requires a Tuple column, not ${this.rt.text || this.rt.kind}.`);
@@ -1895,93 +1845,62 @@ export class Ex {
 
   /** The keys of a map, in its order. */
   keys(): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).keys(), "row", arrayOf(ANY));
+    if (isDeferred(this)) return this.#def("keys", [], arrayOf(ANY), "row");
     return this.#builtin("keys", "map", "a Map", arrayOf(nullable(this.rt.key ?? ANY, false)));
   }
 
   /** A time moved by a length: a fixed length, or a calendar length counted in the column's zone (S15). */
   plus(length: unknown): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).plus(length), "row", ANY);
+    if (isDeferred(this)) return this.#def("plus", [length], ANY, "row");
     return this.#moved("plus", length);
   }
   minus(length: unknown): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).minus(length), "row", ANY);
+    if (isDeferred(this)) return this.#def("minus", [length], ANY, "row");
     return this.#moved("minus", length);
   }
   /** Last day of the calendar month (`Date` for `Date`, `Date32` for `Date32` or zoned timestamp). */
-  lastDayOfMonth(options?: unknown): Ex {
-    return takes("lastDayOfMonth", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("lastDayOfMonth", "preserveDate", o))(...(arguments as unknown as never[]));
-  }
+  lastDayOfMonth(_options?: unknown): Ex { return this.#calCall("lastDayOfMonth", "lastDayOfMonth", "preserveDate", arguments); }
   /** True when the calendar date is the last day of its month (`toDayOfMonth(addDays(toDate32(...), 1)) = 1`). */
-  isEndOfMonth(options?: unknown): Ex {
-    return takes("isEndOfMonth", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("isEndOfMonth", "bool", o))(...(arguments as unknown as never[]));
-  }
+  isEndOfMonth(_options?: unknown): Ex { return this.#calCall("isEndOfMonth", "isEndOfMonth", "bool", arguments); }
   /** Shifts forward or backward by `n` calendar months (`addMonths`, S15). */
-  addMonths(n: unknown, options?: unknown): Ex {
-    return (takes("addMonths", this.rt.kind === "date" ? 1 : "2 tz", (off: unknown, o?: unknown) => this.#shiftCalendar("addMonths", off, o)) as (...args: unknown[]) => Ex)(...(arguments as unknown as unknown[]));
-  }
+  addMonths(_n: unknown, _options?: unknown): Ex { return this.#shiftCall("addMonths", arguments); }
   /** Shifts forward or backward by `n` calendar days (`addDays`, S15). */
-  addDays(n: unknown, options?: unknown): Ex {
-    return (takes("addDays", this.rt.kind === "date" ? 1 : "2 tz", (off: unknown, o?: unknown) => this.#shiftCalendar("addDays", off, o)) as (...args: unknown[]) => Ex)(...(arguments as unknown as unknown[]));
-  }
+  addDays(_n: unknown, _options?: unknown): Ex { return this.#shiftCall("addDays", arguments); }
   /** First day of the calendar quarter (`Date` for `Date`, `Date32` for `Date32` or zoned timestamp). */
-  startOfQuarter(options?: unknown): Ex {
-    return takes("startOfQuarter", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("startOfQuarter", "preserveDate", o))(...(arguments as unknown as never[]));
-  }
+  startOfQuarter(_options?: unknown): Ex { return this.#calCall("startOfQuarter", "startOfQuarter", "preserveDate", arguments); }
   /** First day of the calendar month (`Date` for `Date`, `Date32` for `Date32` or zoned timestamp). */
-  startOfMonth(options?: unknown): Ex {
-    return takes("startOfMonth", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("startOfMonth", "preserveDate", o))(...(arguments as unknown as never[]));
-  }
+  startOfMonth(_options?: unknown): Ex { return this.#calCall("startOfMonth", "startOfMonth", "preserveDate", arguments); }
   /** First day of the calendar year (`Date` for `Date`, `Date32` for `Date32` or zoned timestamp). */
-  startOfYear(options?: unknown): Ex {
-    return takes("startOfYear", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("startOfYear", "preserveDate", o))(...(arguments as unknown as never[]));
-  }
+  startOfYear(_options?: unknown): Ex { return this.#calCall("startOfYear", "startOfYear", "preserveDate", arguments); }
   /** ISO Monday start of the calendar week (`Date32`). */
-  startOfWeek(options?: unknown): Ex {
-    return takes("startOfWeek", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("startOfWeek", "date32", o))(...(arguments as unknown as never[]));
-  }
+  startOfWeek(_options?: unknown): Ex { return this.#calCall("startOfWeek", "startOfWeek", "date32", arguments); }
   /** Last day of the calendar month (alias of `lastDayOfMonth`; `Date` for `Date`, `Date32` for `Date32` or zoned timestamp). */
-  endOfMonth(options?: unknown): Ex {
-    return takes("endOfMonth", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("lastDayOfMonth", "preserveDate", o))(...(arguments as unknown as never[]));
-  }
+  endOfMonth(_options?: unknown): Ex { return this.#calCall("endOfMonth", "lastDayOfMonth", "preserveDate", arguments); }
   /** ISO Sunday end of the calendar week (`Date32`). */
-  endOfWeek(options?: unknown): Ex {
-    return takes("endOfWeek", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("endOfWeek", "date32", o))(...(arguments as unknown as never[]));
-  }
+  endOfWeek(_options?: unknown): Ex { return this.#calCall("endOfWeek", "endOfWeek", "date32", arguments); }
   /** Last day of the calendar quarter (`Date32`). */
-  endOfQuarter(options?: unknown): Ex {
-    return takes("endOfQuarter", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("endOfQuarter", "date32", o))(...(arguments as unknown as never[]));
-  }
+  endOfQuarter(_options?: unknown): Ex { return this.#calCall("endOfQuarter", "endOfQuarter", "date32", arguments); }
   /** Last day of the calendar year (Dec 31, `Date32`). */
-  endOfYear(options?: unknown): Ex {
-    return takes("endOfYear", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("endOfYear", "date32", o))(...(arguments as unknown as never[]));
-  }
+  endOfYear(_options?: unknown): Ex { return this.#calCall("endOfYear", "endOfYear", "date32", arguments); }
   /** Shifts forward or backward by `n` calendar years (`addYears`, S15). */
-  addYears(n: unknown, options?: unknown): Ex {
-    return (takes("addYears", this.rt.kind === "date" ? 1 : "2 tz", (off: unknown, o?: unknown) => this.#shiftCalendar("addYears", off, o)) as (...args: unknown[]) => Ex)(...(arguments as unknown as unknown[]));
-  }
+  addYears(_n: unknown, _options?: unknown): Ex { return this.#shiftCall("addYears", arguments); }
   /** Shifts forward or backward by `n` calendar weeks (`addWeeks`, S15). */
-  addWeeks(n: unknown, options?: unknown): Ex {
-    return (takes("addWeeks", this.rt.kind === "date" ? 1 : "2 tz", (off: unknown, o?: unknown) => this.#shiftCalendar("addWeeks", off, o)) as (...args: unknown[]) => Ex)(...(arguments as unknown as unknown[]));
-  }
+  addWeeks(_n: unknown, _options?: unknown): Ex { return this.#shiftCall("addWeeks", arguments); }
 
   // ---- reductions: offered on row expressions --------------------------------
   /** Counts non-NULL values. The free function `count()` counts rows (S3). */
   count(): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).count(), "agg", UINT64);
+    if (isDeferred(this)) return this.#def("count", [], UINT64, "agg");
     return this.#reduce("count", UINT64);
   }
   /** Exact unless `approx` (S11). */
   nunique(options?: { approx?: unknown }): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).nunique(options), "agg", UINT64);
+    if (isDeferred(this)) return this.#def("nunique", [options], UINT64, "agg");
     return this.#reduce("nunique", UINT64, approx(options));
   }
   /** 0 for no rows; with `minCount`, NULL below that many values (S4). */
   sum(options?: { minCount?: unknown }): Ex {
-    if (isDeferred(this)) {
-      const hasOpt = arguments.length > 0;
-      return defer((s) => (hasOpt ? resolveDeferred(this, s).sum(options) : resolveDeferred(this, s).sum()), "agg", ANY);
-    }
+    if (isDeferred(this)) return this.#def("sum", arguments.length > 0 ? [options] : [], ANY, "agg");
     if (this.rt.kind === "bool") {
       atMost("sum", 0, arguments.length);
       return this.#reduce("sum", sumType(this.rt));
@@ -1992,17 +1911,17 @@ export class Ex {
   }
   /** NULL for no values. */
   sumOrNull(): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).sumOrNull(), "agg", ANY);
+    if (isDeferred(this)) return this.#def("sumOrNull", [], ANY, "agg");
     if (this.rt.kind === "bool") fail("E-TYPE", "sumOrNull() requires a numeric column, not Bool.");
     return this.sum({ minCount: 1 });
   }
   /** The first and the last value in the order given, or in the frame's own (S1). */
   first(options?: { orderBy?: unknown }): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).first(options), "agg", aggRt(this.rt));
+    if (isDeferred(this)) return this.#def("first", [options], aggRt(this.rt), "agg");
     return this.#reduce("first", aggRt(this.rt), ordered(options, "first"));
   }
   last(options?: { orderBy?: unknown }): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).last(options), "agg", aggRt(this.rt));
+    if (isDeferred(this)) return this.#def("last", [options], aggRt(this.rt), "agg");
     return this.#reduce("last", aggRt(this.rt), ordered(options, "last"));
   }
   /** Value at the row maximizing `by` (single comparable key, priority tuple, or sort-key specs). */
@@ -2011,17 +1930,17 @@ export class Ex {
   argMin(...by: readonly unknown[]): Ex { return this.#argBy("argMin", by); }
   /** Collects non-NULL values into a non-nullable `Array(T)` (`[]` on empty/all-NULL; decision 0177). */
   groupArray(): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).groupArray(), "agg", arrayOf(nullable(this.rt, false)));
+    if (isDeferred(this)) return this.#def("groupArray", [], arrayOf(nullable(this.rt, false)), "agg");
     return this.#reduce("groupArray", arrayOf(nullable(this.rt, false)));
   }
   /** Collects distinct non-NULL values into a non-nullable `Array(T)` under S5 equality (decision 0177). */
   groupUniqArray(): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).groupUniqArray(), "agg", arrayOf(nullable(this.rt, false)));
+    if (isDeferred(this)) return this.#def("groupUniqArray", [], arrayOf(nullable(this.rt, false)), "agg");
     return this.#reduce("groupUniqArray", arrayOf(nullable(this.rt, false)));
   }
   /** Top `k` most frequent non-NULL values as `Array(T)` (ClickHouse `topK(k[, loadFactor])`; `[]` on empty/all-NULL groups, decision 0193). */
   topK(k: unknown, options?: { loadFactor?: unknown }): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).topK(k, options), "agg", arrayOf(nullable(this.rt, false)));
+    if (isDeferred(this)) return this.#def("topK", [k, options], arrayOf(nullable(this.rt, false)), "agg");
     const n = natural(k, "topK() k", 1);
     const opt = options === undefined ? {} : given(options, "topK", "loadFactor");
     const lf = opt["loadFactor"] === undefined ? undefined : natural(opt["loadFactor"], "topK() loadFactor", 1);
@@ -2029,7 +1948,7 @@ export class Ex {
   }
   /** Concatenates non-NULL string or Enum values with `sep`; NULL on empty or all-NULL groups (S3, S4, decision 0177). */
   stringAgg(sep: unknown): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).stringAgg(sep), "agg", nullable(t.String.rt));
+    if (isDeferred(this)) return this.#def("stringAgg", [sep], nullable(t.String.rt), "agg");
     if (this.rt.kind !== "string" && this.rt.kind !== "enum" && this.rt.kind !== "any") {
       fail("E-TYPE", `stringAgg() requires a String or Enum expression, not ${name(this.rt)}.`);
     }
@@ -2040,12 +1959,12 @@ export class Ex {
   }
   /** Arbitrary non-NULL value from the group or window (ClickHouse `anyOrNull`; decision 0177). */
   any(): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).any(), "agg", aggRt(this.rt));
+    if (isDeferred(this)) return this.#def("any", [], aggRt(this.rt), "agg");
     return this.#reduce("any", aggRt(this.rt));
   }
   /** Arbitrary last non-NULL value from the group or window (ClickHouse `anyLastOrNull`; decision 0177). */
   anyLast(): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).anyLast(), "agg", aggRt(this.rt));
+    if (isDeferred(this)) return this.#def("anyLast", [], aggRt(this.rt), "agg");
     return this.#reduce("anyLast", aggRt(this.rt));
   }
   /** The value `n` rows earlier in the partition's order; a negative `n` looks ahead. Optional `default` fills only out-of-bounds edges and supports untyped `param()` and lossless numeric widening (decisions 0189, 0219). */
@@ -2079,7 +1998,7 @@ export class Ex {
       if (!this.rt.nullable && this.rt.kind !== "any") {
         return shifted.fillNull(opt.defaultVal);
       }
-      const pNode: Node = freeze({ kind: "param", name: opt.defaultVal.name, ...(opt.defaultVal.required ? {} : { optional: true }) });
+      const pNode: Node = paramNode(opt.defaultVal);
       const markerNode: Node = freeze({ kind: "shift", arg: lit(1, t.UInt8.rt), n: offset, by: byNodes, orderBy: orderNodes });
       if (!opt.hasBy) OMITTED_BY.add(markerNode);
       const isOob: Node = freeze({ kind: "unary", op: "IS_NULL", arg: markerNode });
@@ -2138,7 +2057,7 @@ export class Ex {
   /** This row less the one `n` rows earlier. */
   diff(n?: unknown, options?: unknown): Ex {
     extractPartitionOptions(options, "diff", false);
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).diff(n, options), "row", ANY);
+    if (isDeferred(this)) return this.#def("diff", [n, options], ANY, "row");
     return this.sub(this.shift(n, options));
   }
   /**
@@ -2148,7 +2067,7 @@ export class Ex {
    */
   pctChange(n?: unknown, options?: unknown): Ex {
     extractPartitionOptions(options, "pctChange", false);
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).pctChange(n, options), "row", nullable(FLOAT));
+    if (isDeferred(this)) return this.#def("pctChange", [n, options], nullable(FLOAT), "row");
     if (!isNumeric(this.rt)) fail("E-TYPE", `pctChange() requires a numeric expression, not ${name(this.rt)}.`);
     const prev = this.shift(n, options);
     const change = this.sub(prev);
@@ -2156,22 +2075,22 @@ export class Ex {
   }
   /** NULL for no rows (S4). The mean of a decimal is a decimal, at the widest precision of its size, with the places of its input (S13). */
   mean(): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).mean(), "agg", nullable(FLOAT));
+    if (isDeferred(this)) return this.#def("mean", [], nullable(FLOAT), "agg");
     if (!isNumeric(this.rt) && this.rt.kind !== "bool") fail("E-TYPE", `mean() requires a numeric or Bool expression, not ${this.rt.text}.`);
     return this.#reduce("mean", nullable(this.rt.kind === "decimal" ? sumType(this.rt) : FLOAT));
   }
   /** Over the values that are not NaN, and NaN when there is nothing else (S3). A type with no order has neither (contracts: types.json). */
   min(): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).min(), "agg", nullable(this.rt));
+    if (isDeferred(this)) return this.#def("min", [], nullable(this.rt), "agg");
     return this.#reduce("min", rankedType(this.rt, "min"));
   }
   max(): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).max(), "agg", nullable(this.rt));
+    if (isDeferred(this)) return this.#def("max", [], nullable(this.rt), "agg");
     return this.#reduce("max", rankedType(this.rt, "max"));
   }
   /** R-7 interpolation, exact unless `approx` (S11, O-5). */
   quantile(p: number, options?: { approx?: unknown }): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).quantile(p, options), "agg", nullable(FLOAT));
+    if (isDeferred(this)) return this.#def("quantile", [p, options], nullable(FLOAT), "agg");
     const opt = approx(options);
     if (!isNumeric(this.rt)) fail("E-TYPE", `quantile() requires a numeric expression, not ${this.rt.text}.`);
     if (typeof p !== "number" || !(p >= 0 && p <= 1)) fail("E-TYPE", `Quantile level p must be between 0 and 1, got ${String(p)}.`);
@@ -2179,7 +2098,7 @@ export class Ex {
   }
   /** Multiple quantiles in one pass (R-7 interpolation, exact unless `approx`; `[]` on empty/all-NULL groups, S11, decision 0193). */
   quantiles(levels: unknown, options?: { approx?: unknown }): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).quantiles(levels, options), "agg", arrayOf(FLOAT));
+    if (isDeferred(this)) return this.#def("quantiles", [levels, options], arrayOf(FLOAT), "agg");
     const opt = approx(options);
     if (!isNumeric(this.rt)) fail("E-TYPE", `quantiles() requires a numeric expression, not ${this.rt.text}.`);
     if (!Array.isArray(levels) || levels.length === 0) fail("E-TYPE", "quantiles() requires a non-empty array of quantile levels in [0, 1].");
@@ -2190,16 +2109,16 @@ export class Ex {
     return this.#reduce("quantiles", arrayOf(FLOAT), { ps: freeze(ps), ...opt });
   }
   median(options?: { approx?: unknown }): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).median(options), "agg", nullable(FLOAT));
+    if (isDeferred(this)) return this.#def("median", [options], nullable(FLOAT), "agg");
     return this.quantile(0.5, options);
   }
   /** Sample statistics unless `ddof: 0`; NULL for fewer than ddof + 1 values (S12). */
   std(options?: { ddof?: unknown }): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).std(options), "agg", nullable(FLOAT));
+    if (isDeferred(this)) return this.#def("std", [options], nullable(FLOAT), "agg");
     return this.#stat("std", ddof(options));
   }
   var(options?: { ddof?: unknown }): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).var(options), "agg", nullable(FLOAT));
+    if (isDeferred(this)) return this.#def("var", [options], nullable(FLOAT), "agg");
     return this.#stat("var", ddof(options));
   }
   cov(other: unknown, options?: { ddof?: unknown }): Ex {
@@ -2226,7 +2145,7 @@ export class Ex {
     return this.#reduce("wavg", nullable(decimalResult(this.rt.scale ?? 0, "wavg", this.rt, by.rt)), {}, by.node);
   }
   ewm(options: { halflife?: unknown; orderBy?: unknown }): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).ewm(options), "agg", nullable(FLOAT));
+    if (isDeferred(this)) return this.#def("ewm", [options], nullable(FLOAT), "agg");
     const half = options?.halflife as { rows?: unknown } | undefined;
     const halflife = half !== null && typeof half === "object" && !Array.isArray(half) ? freeze({ rows: natural(given(half, "A halflife in rows", "rows")["rows"], "A halflife in rows", 1) }) : fixedDuration(half);
     // A halflife in time is measured on the first key of the order, which is a time (decision 0058). A key given by name has its
@@ -2256,7 +2175,7 @@ export class Ex {
     return this.#derive(nextNode, this.rt);
   }
   distinct(): Ex {
-    if (isDeferred(this)) return defer((scope) => resolveDeferred(this, scope).distinct(), "agg", this.rt);
+    if (isDeferred(this)) return this.#def("distinct", [], this.rt, "agg");
     if (this.node.kind !== "agg") return fail("E-COMBO", "distinct() can only be applied to a single aggregate reduction.");
     if (RANKED.test(this.node.kernel)) return fail("E-COMBO", `${this.node.kernel}() is a ranking function and does not support distinct() (spec §5.3).`, { suggestion: "Use denseRank() to assign consecutive ranks across distinct values." });
     // The reduction over the distinct values of its argument, or the distinct tuples of its arguments, under S5's equality (decision 0041).
@@ -2277,7 +2196,7 @@ export class Ex {
    * gives what S4 gives over those rows.
    */
   roll(options: unknown): Ex {
-    if (isDeferred(this)) return defer((scope) => resolveDeferred(this, scope).roll(options), "row", aggRt(this.rt));
+    if (isDeferred(this)) return this.#def("roll", [options], aggRt(this.rt), "row");
     const all = isWindowSpec(options)
       ? ({ ...options } as Record<string, unknown>)
       : given(options, "roll", "window", "on", "closed", "rows", "orderBy", "preceding", "following", "by", "minPeriods", "support");
@@ -2288,7 +2207,7 @@ export class Ex {
   }
   cum(options?: unknown): Ex {
     const opt = extractPartitionOptions(options, "cum", false);
-    if (isDeferred(this)) return defer((scope) => resolveDeferred(this, scope).cum(options), "row", this.rt);
+    if (isDeferred(this)) return this.#def("cum", [options], this.rt, "row");
     const scope: Scope = { kind: "cum", by: keys(opt.by), orderBy: order(opt.orderBy), support: support(opt) };
     if (!opt.hasBy) OMITTED_BY.add(scope);
     return this.#scope(scope);
@@ -2539,45 +2458,37 @@ export class Ex {
     return this.#builtin(name, "time", "a date or a time", rt, [], { length: by });
   }
 
+  #checkDateTz(method: string, options: unknown, callHint: string): string | undefined {
+    if (this.grain !== "row") fail("E-COMBO", `${method} applies to a row expression.`);
+    if (this.rt.kind !== "date" && this.rt.kind !== "time" && this.rt.kind !== "any") {
+      fail("E-TYPE", `${method} needs a date or a time, not ${this.rt.text || this.rt.kind}.`);
+    }
+    if (this.rt.kind === "date") {
+      if (options !== undefined) {
+        if (given(options, method, "tz").tz !== undefined) {
+          fail("E-TYPE", `${method}() on ${this.rt.text} cannot take tz: dates have no time zone.`, { suggestion: callHint });
+        }
+        fail("E-TYPE", `${method}() on ${this.rt.text} takes no options.`);
+      }
+      return undefined;
+    }
+    const { tz } = given(options, method, "tz");
+    if (tz === undefined && this.rt.kind === "time" && zoneOf(this.rt) === undefined) {
+      failNeedsTz(`${method}()`, this.rt);
+    }
+    return tz !== undefined ? tzName(tz) : undefined;
+  }
+
   /** Calendar period-boundary helpers (`lastDayOfMonth`, `isEndOfMonth`, `startOfQuarter`, `startOfMonth`, `startOfYear`, `startOfWeek`, `endOfWeek`, `endOfQuarter`, `endOfYear`). */
   #calendar(
     name: "lastDayOfMonth" | "isEndOfMonth" | "startOfQuarter" | "startOfMonth" | "startOfYear" | "startOfWeek" | "endOfWeek" | "endOfQuarter" | "endOfYear",
     mode: "bool" | "preserveDate" | "date32",
     options?: unknown,
   ): Ex {
-    if (isDeferred(this)) {
-      return defer(
-        (s) => {
-          const resolved = resolveDeferred(this, s) as unknown as Record<string, (...a: unknown[]) => Ex>;
-          return options === undefined ? resolved[name]!() : resolved[name]!(options);
-        },
-        "row",
-        mode === "bool" ? BOOL : t.Date32.rt,
-      );
-    }
-    if (this.grain !== "row") fail("E-COMBO", `${name} applies to a row expression.`);
-    if (this.rt.kind !== "date" && this.rt.kind !== "time" && this.rt.kind !== "any") {
-      fail("E-TYPE", `${name} needs a date or a time, not ${this.rt.text || this.rt.kind}.`);
-    }
-    if (this.rt.kind === "date") {
-      if (options !== undefined) {
-        const opts = given(options, name, "tz");
-        if (opts.tz !== undefined) {
-          fail("E-TYPE", `${name}() on ${this.rt.text} cannot take tz: dates have no time zone.`, {
-            suggestion: `Call ${name}() with no arguments on a Date or Date32.`,
-          });
-        }
-        fail("E-TYPE", `${name}() on ${this.rt.text} takes no options.`);
-      }
-      const outRt = mode === "bool" ? BOOL : mode === "preserveDate" && this.rt.text === "Date" ? t.Date.rt : t.Date32.rt;
-      return this.#builtin(name, "time", "a date or a time", outRt);
-    }
-    const { tz } = given(options, name, "tz");
-    if (tz === undefined && this.rt.kind === "time" && zoneOf(this.rt) === undefined) {
-      failNeedsTz(`${name}()`, this.rt);
-    }
-    const outRt = mode === "bool" ? BOOL : t.Date32.rt;
-    return this.#builtin(name, "time", "a date or a time", outRt, [], tz !== undefined ? { tz: tzName(tz) } : {});
+    if (isDeferred(this)) return this.#def(name, options === undefined ? [] : [options], mode === "bool" ? BOOL : t.Date32.rt, "row");
+    const tz = this.#checkDateTz(name, options, `Call ${name}() with no arguments on a Date or Date32.`);
+    const outRt = mode === "bool" ? BOOL : mode === "preserveDate" && this.rt.kind === "date" && this.rt.text === "Date" ? t.Date.rt : t.Date32.rt;
+    return this.#builtin(name, "time", "a date or a time", outRt, [], tz !== undefined ? { tz } : {});
   }
 
   /** Integer calendar shifts (`addMonths`, `addDays`, `addYears`, `addWeeks`) accepting literals, parameters, or <=64-bit integer row expressions. */
@@ -2593,33 +2504,13 @@ export class Ex {
         ANY,
       );
     }
-    if (this.grain !== "row") fail("E-COMBO", `${method} applies to a row expression.`);
-    if (this.rt.kind !== "date" && this.rt.kind !== "time" && this.rt.kind !== "any") {
-      fail("E-TYPE", `${method} needs a date or a time, not ${this.rt.text || this.rt.kind}.`);
-    }
-    if (this.rt.kind === "date") {
-      if (options !== undefined) {
-        const opts = given(options, method, "tz");
-        if (opts.tz !== undefined) {
-          fail("E-TYPE", `${method}() on ${this.rt.text} cannot take tz: dates have no time zone.`, {
-            suggestion: `Call ${method}(n) with no options on a Date or Date32.`,
-          });
-        }
-        fail("E-TYPE", `${method}() on ${this.rt.text} takes no options.`);
-      }
-    }
-    const tzOpt = this.rt.kind === "date" ? undefined : given(options, method, "tz").tz;
-    if (this.rt.kind === "time" && tzOpt === undefined && zoneOf(this.rt) === undefined) {
-      fail("E-TYPE", `${method}() requires a time zone, but ${this.rt.text} has none (S15).`, { suggestion: 'Pass a time zone, such as { tz: "UTC" }.' });
-    }
+    const tz = this.#checkDateTz(method, options, `Call ${method}(n) with no options on a Date or Date32.`);
     let argNode: Node;
     let argNull = false;
     if (typeof offset === "number" || typeof offset === "bigint") {
       argNode = lit(offset, t.Int64.rt);
     } else if (offset instanceof Placeholder) {
-      const node: Node = freeze({ kind: "param", name: offset.name, type: "Int64", ...(offset.required ? {} : { optional: true as const }) });
-      nodeType.set(node, t.Int64.rt);
-      argNode = node;
+      argNode = paramNode(offset, "Int64");
     } else if (offset instanceof Ex) {
       checkBound(offset);
       if (offset.grain !== "row") fail("E-COMBO", `${method}() offset must be a row expression.`);
@@ -2634,7 +2525,7 @@ export class Ex {
     } else {
       return fail("E-TYPE", `${method}() expects an integer literal, integer parameter, or integer expression, not ${typeof offset}.`);
     }
-    return this.#builtin(method, "time", "a date or a time", nullable(this.rt, this.rt.nullable || argNull), [argNode], tzOpt !== undefined ? { tz: tzName(tzOpt) } : {});
+    return this.#builtin(method, "time", "a date or a time", nullable(this.rt, this.rt.nullable || argNull), [argNode], tz !== undefined ? { tz } : {});
   }
 
   /** Ascending sort key for `sortBy` and `orderBy` (§5.2, decision 0080). */
@@ -2990,11 +2881,7 @@ function coerceConcatPart(what: "concat" | "concatWs", part: unknown, outGrain: 
   if (part === null) {
     return { node: nullLit(t.String.rt, what).node, nullable: true };
   }
-  if (part instanceof Placeholder) {
-    const node: Node = freeze({ kind: "param", name: part.name, type: "String", ...(part.required ? {} : { optional: true as const }) });
-    nodeType.set(node, t.String.rt);
-    return { node, nullable: false };
-  }
+  if (part instanceof Placeholder) return { node: paramNode(part, "String"), nullable: false };
   if (part instanceof Ex) {
     checkBound(part);
     if (part.rt === UNKNOWN) {
@@ -3051,8 +2938,7 @@ export function concatWs(sep: unknown, ...parts: readonly unknown[]): Ex {
     if (illFormed(sep)) fail("E-TYPE", "concatWs() separator contains unpaired surrogates.");
     sepNode = lit(sep, t.String.rt);
   } else if (sep instanceof Placeholder) {
-    sepNode = freeze({ kind: "param", name: sep.name, type: "String", ...(sep.required ? {} : { optional: true as const }) });
-    nodeType.set(sepNode, t.String.rt);
+    sepNode = paramNode(sep, "String");
   } else if (sep instanceof Ex && sep.node.kind === "param" && sep.rt.text === "String" && !sep.rt.nullable) {
     sepNode = sep.node;
   } else {
@@ -3597,7 +3483,7 @@ export function dictGetImpl(dictionary: unknown, attribute: unknown, key: unknow
       return raw;
     }
     if (raw instanceof Placeholder) {
-      return new Ex(freeze({ kind: "param", name: raw.name, ...(raw.required ? {} : { optional: true }) }), "row", target ?? ANY, false);
+      return new Ex(paramNode(raw), "row", target ?? ANY, false);
     }
     if (target && target.kind !== "any" && target.kind !== "opaque") {
       return new Ex(lit(raw, target), "row", nullable(target, false), false);
@@ -4333,7 +4219,7 @@ export function multiBuiltin(op: "coalesce" | "greatest" | "least", rawArgs: rea
         if (!a.rt.nullable && a.rt.kind !== "any") outNullable = false;
         else if (a.rt.kind === "any" && !a.rt.nullable) outNullable = false;
       } else if (a instanceof Placeholder) {
-        nodes.push(freeze({ kind: "param", name: a.name, ...(a.required ? {} : { optional: true }) }));
+        nodes.push(paramNode(a));
         outNullable = false;
       } else if (a === null) {
         if (!common.text) {
@@ -4351,7 +4237,7 @@ export function multiBuiltin(op: "coalesce" | "greatest" | "least", rawArgs: rea
     outNullable = exs.some((e) => e.rt.nullable);
     for (const a of rawArgs) {
       if (a instanceof Ex) nodes.push(a.node);
-      else if (a instanceof Placeholder) nodes.push(freeze({ kind: "param", name: a.name, ...(a.required ? {} : { optional: true }) }));
+      else if (a instanceof Placeholder) nodes.push(paramNode(a));
       else nodes.push(lit(a, common));
     }
   }
@@ -4370,7 +4256,7 @@ export function coalesce(...args: readonly unknown[]): Ex { return multiBuiltin(
 export function greatest(...args: readonly unknown[]): Ex { return multiBuiltin("greatest", args); }
 export function least(...args: readonly unknown[]): Ex { return multiBuiltin("least", args); }
 
-const LOCAL_SUBQUERY_PLAN = freeze({ kind: "inline", param: "_chdf_local_subquery", columns: freeze([]) }) as unknown as PlanNode;
+const LOCAL_SUBQUERY_PLAN = /* @__PURE__ */ freeze({ kind: "inline", param: "_chdf_local_subquery", columns: /* @__PURE__ */ freeze([]) }) as unknown as PlanNode;
 
 /** Build an uncorrelated scalar subquery node from a single-column Frame or LocalFrame. */
 export function subqueryImpl(frame: unknown): Ex {
