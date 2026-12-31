@@ -29,7 +29,7 @@ import { hashOf, type Plan } from "./plan.ts";
 import { registerCatalogSemantics } from "./semantics.ts";
 import { sourceKey, type Col } from "./sql.ts";
 import { takes } from "./takes.ts";
-import { enumOf, t, type RType, type TypeSpecImpl } from "./types.ts";
+import { enumOf, nullable, t, type RType, type TypeSpecImpl } from "./types.ts";
 
 /**
  * How much a snapshot may hold: its tables, columns, types and parts of types, Enum members, listed
@@ -251,7 +251,15 @@ export function specOf(d: ChDtype): TypeSpecImpl | undefined {
     case "datetime": return t.DateTime(d.timezone);
     case "datetime64": return t.DateTime64(d.precision, d.timezone);
     case "enum": return enumOf(d.members, d.bits);
-    case "nullable": return of("Nullable", d.inner);
+    case "nullable": {
+      const inner = specOf(d.inner);
+      if (!inner) return undefined;
+      if (inner.rt.nullable) return inner;
+      if (inner.rt.kind === "tuple" || inner.rt.kind === "json") {
+        return Object.freeze({ text: `Nullable(${inner.text})`, rt: nullable(inner.rt, true) });
+      }
+      return t.Nullable(inner as never);
+    }
     case "lowCardinality": return of("LowCardinality", d.inner);
     case "simpleAggregateFunction": {
       const inner = specOf(d.inner);

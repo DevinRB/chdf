@@ -1431,6 +1431,59 @@ test("L2 [fixture]: (decision 0225, #673) Connection.database exposes configured
   assert.equal(refusal(() => (cat.table as any)("orders"))?.code, "E-NAME");
 });
 
+test("§4.1, L2, L8 [fixture]: specOf() and catalog load() preserve Nullable(Tuple(...)) and Nullable(JSON) without degrading to TOpaque (#702, decision 0229)", () => {
+  const nPosTup = specOf(dtypeOf("Nullable(Tuple(Int32, String))"));
+  assert.ok(nPosTup);
+  assert.equal(nPosTup.text, "Nullable(Tuple(Int32, String))");
+  assert.equal(nPosTup.rt.kind, "tuple");
+  assert.equal(nPosTup.rt.nullable, true);
+  assert.equal(nPosTup.rt.text, "Tuple(Int32, String)");
+  assert.equal(nPosTup.rt.elements?.length, 2);
+
+  const nNamedTup = specOf(dtypeOf("Nullable(Tuple(a Int64, b String))"));
+  assert.ok(nNamedTup);
+  assert.equal(nNamedTup.text, "Nullable(Tuple(a Int64, b String))");
+  assert.equal(nNamedTup.rt.kind, "tuple");
+  assert.equal(nNamedTup.rt.nullable, true);
+  assert.equal(nNamedTup.rt.text, "Tuple(a Int64, b String)");
+  assert.deepEqual(nNamedTup.rt.elementNames, ["a", "b"]);
+
+  const nJson = specOf(dtypeOf("Nullable(JSON)"));
+  assert.ok(nJson);
+  assert.equal(nJson.text, "Nullable(JSON)");
+  assert.equal(nJson.rt.kind, "json");
+  assert.equal(nJson.rt.nullable, true);
+  assert.equal(nJson.rt.text, "JSON");
+
+  const nJsonParam = specOf(dtypeOf("Nullable(JSON(max_dynamic_paths=8))"));
+  assert.ok(nJsonParam);
+  assert.equal(nJsonParam.text, "Nullable(JSON(max_dynamic_paths=8))");
+  assert.equal(nJsonParam.rt.kind, "json");
+  assert.equal(nJsonParam.rt.nullable, true);
+  assert.equal(nJsonParam.rt.text, "JSON(max_dynamic_paths=8)");
+
+  // Snapshot round-trip through catalog() keeps modeled Nullable(Tuple) and Nullable(JSON) columns (not opaque).
+  const snap = snapshotOf([
+    table("m", "composites", [
+      ["id", "Int32"],
+      ["ntup", "Nullable(Tuple(a Int64, b String))"],
+      ["njson", "Nullable(JSON)"],
+    ]),
+  ]);
+  const cat = load(snap);
+  const tbl = cat.db["m"]!["composites"]! as unknown as Built;
+  const ntupCol = tbl.cols.find((c) => c.name === "ntup")!;
+  const njsonCol = tbl.cols.find((c) => c.name === "njson")!;
+  assert.equal(ntupCol.rt["kind"], "tuple");
+  assert.equal(ntupCol.rt["nullable"], true);
+  assert.equal(ntupCol.rt["text"], "Tuple(a Int64, b String)");
+  assert.equal(njsonCol.rt["kind"], "json");
+  assert.equal(njsonCol.rt["nullable"], true);
+  assert.equal(njsonCol.rt["text"], "JSON");
+  const q = (tbl as any).select((r: any) => ({ id: r.id, a: r.ntup.tupleField("a") }));
+  assert.match(q.sql().sql, /tupleElement\(_chdf_0\.`ntup`, 'a'\)/);
+});
+
 
 
 

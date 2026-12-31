@@ -418,8 +418,9 @@ export const outerRt = (rt: RType): RType => (isNonScalarOuter(rt) ? rt : nullab
 /** Lossless common ClickHouse type uniting two columns by name (`unionByName`, decision 0178), or a refusal message. */
 export function unionColType(a: RType, b: RType): RType | string {
   if (a.kind === "any" || b.kind === "any") return ANY;
-  if (isNonScalarOuter(a) && a.text === b.text && a.text) return a;
-  if (a.text === b.text && a.text) return isNonScalarOuter(a) ? a : nullable(a, a.nullable || b.nullable);
+  if (a.text === b.text && a.text) {
+    return a.kind === "array" || a.kind === "map" ? nullable(a, false) : nullable(a, a.nullable || b.nullable);
+  }
   if (a.kind === "array" && b.kind === "array" && a.item && b.item) {
     const elem = unionColType(a.item, b.item);
     if (typeof elem === "string") return elem;
@@ -460,9 +461,10 @@ export function unionColType(a: RType, b: RType): RType | string {
       const elText = el.nullable ? `Nullable(${el.text})` : el.text;
       return keepNames ? `${aNames![i]!} ${elText}` : elText;
     });
+    const outNull = a.nullable || b.nullable;
     return Object.freeze({
       kind: "tuple",
-      nullable: false,
+      nullable: outNull,
       text: `Tuple(${parts.join(", ")})`,
       elements: Object.freeze(elems),
       ...(keepNames ? { elementNames: Object.freeze([...aNames!]) } : {}),

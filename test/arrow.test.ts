@@ -29,8 +29,10 @@ import {
   sql,
   t,
   tableRef,
+  toLocal,
   wireParams,
 } from "../src/index.ts";
+import { fromArrow, fromRows } from "../src/io.ts";
 import { buildCapabilities } from "../src/probe.ts";
 import { DecimalValueImpl, TableImpl } from "../src/result.ts";
 import { decodeRowBinary } from "../src/rowbinary.ts";
@@ -2196,4 +2198,116 @@ test("L4, L5 [fixture]: decodeArrowBatches() accurately decodes sliced Arrow IPC
     }],
   } as any, { format: "stream" })!;
   assert.throws(() => decodeArrowStream(badNonMonoMap, META), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED");
+});
+
+test("L4, L5 [fixture]: Table.toArrow() serializes top-level and nested t.JSON objects cleanly and bounds head()/slice() UTF-8 payloads (#702, decision 0229)", () => {
+  const big = 9007199254740993n;
+  const rows = [
+    {
+      id: 1,
+      j: { a: 1, b: "x", big },
+      arr_j: [{ c: 2 }, { d: "ok" }],
+      map_j: new Map<string, unknown>([["m", { e: true }]]),
+      tup_j: [{ f: 3 }, "tag"] as const,
+      j_str: '{"pre":1}',
+    },
+    {
+      id: 2,
+      j: { nested: { z: [1, 2] } },
+      arr_j: [],
+      map_j: new Map<string, unknown>(),
+      tup_j: [{ g: 4 }, "end"] as const,
+      j_str: '{"pre":2}',
+    },
+  ];
+  const schema = {
+    id: t.Int32,
+    j: t.JSON,
+    arr_j: t.Array(t.JSON),
+    map_j: t.Map(t.String, t.JSON),
+    tup_j: t.Tuple(t.JSON, t.String),
+    j_str: t.JSON,
+  };
+
+  for (const [label, tbl] of [
+    ["fromRows", fromRows(rows as never, { columns: schema })],
+    ["toLocal", toLocal(rows as never, schema as never).collect()],
+  ] as const) {
+    const ab = tbl.toArrow();
+    const rt = fromArrow(ab);
+    assert.equal(rt.numRows, 2, label);
+    const out0 = rt.toSerializableRows()[0] as Record<string, any>;
+    assert.deepEqual(JSON.parse(out0["j"]), { a: 1, b: "x", big: "9007199254740993" }, `${label} top-level j`);
+    assert.deepEqual((out0["arr_j"] as string[]).map((s) => JSON.parse(s)), [{ c: 2 }, { d: "ok" }], `${label} Array(JSON)`);
+    assert.deepEqual(JSON.parse(out0["map_j"]["m"]), { e: true }, `${label} Map(String, JSON)`);
+    assert.deepEqual(JSON.parse(out0["tup_j"][0]), { f: 3 }, `${label} Tuple(JSON, String)`);
+    assert.equal(out0["tup_j"][1], "tag", `${label} Tuple string element`);
+    assert.equal(out0["j_str"], '{"pre":1}', `${label} pre-serialized JSON string`);
+    assert.equal(new TextDecoder().decode(ab).includes("[object Object]"), false, `${label} no [object Object]`);
+  }
+
+  // Nullable(JSON) via toLocal() groupBy/agg also serializes cleanly with NULL preserved.
+  const nLoc = toLocal(
+    [
+      { g: "hit", keep: true, j: { ok: 1 } },
+      { g: "miss", keep: false, j: { no: 2 } },
+    ],
+    { g: t.String, keep: t.Bool, j: t.JSON },
+  )
+    .groupBy("g")
+    .agg((r) => ({ nj: r.j.any().where(r.keep) }))
+    .sortBy("g")
+    .collect();
+  const nRt = fromArrow(nLoc.toArrow()).toSerializableRows() as Record<string, any>[];
+  assert.deepEqual(nRt, [
+    { g: "hit", nj: '{"ok":1}' },
+    { g: "miss", nj: null },
+  ]);
+
+  // UTF-8 byte isolation: head(1), slice(0, 1), head(0), slice(1, 2), and direct baseOff === 0 oversized storage.
+  const secretTbl = fromRows(
+    [
+      { id: 1, s: "KEEP_FIRST" },
+      { id: 2, s: "SECRET_SECOND_ROW" },
+      { id: 3, s: "SECRET_THIRD_ROW" },
+    ],
+    { columns: { id: t.Int32, s: t.String } },
+  );
+  const td = new TextDecoder();
+  const head1Bytes = secretTbl.head(1).toArrow();
+  assert.equal(td.decode(head1Bytes).includes("KEEP_FIRST"), true);
+  assert.equal(td.decode(head1Bytes).includes("SECRET_SECOND_ROW"), false);
+  assert.equal(td.decode(head1Bytes).includes("SECRET_THIRD_ROW"), false);
+  assert.deepEqual(fromArrow(head1Bytes).toSerializableRows(), [{ id: 1, s: "KEEP_FIRST" }]);
+
+  const slice01Bytes = secretTbl.slice(0, 1).toArrow();
+  assert.equal(td.decode(slice01Bytes).includes("SECRET_SECOND_ROW"), false);
+  assert.equal(td.decode(slice01Bytes).includes("SECRET_THIRD_ROW"), false);
+
+  const head0Bytes = secretTbl.head(0).toArrow();
+  assert.equal(td.decode(head0Bytes).includes("KEEP_FIRST"), false);
+  assert.equal(td.decode(head0Bytes).includes("SECRET_SECOND_ROW"), false);
+
+  const slice12Bytes = secretTbl.slice(1, 2).toArrow();
+  assert.equal(td.decode(slice12Bytes).includes("KEEP_FIRST"), false);
+  assert.equal(td.decode(slice12Bytes).includes("SECRET_SECOND_ROW"), true);
+  assert.equal(td.decode(slice12Bytes).includes("SECRET_THIRD_ROW"), false);
+  assert.deepEqual(fromArrow(slice12Bytes).toSerializableRows(), [{ id: 2, s: "SECRET_SECOND_ROW" }]);
+
+  // Direct TableImpl with baseOff === 0 and oversized offsets/bytes (simulating unsliced storage passed to encodeStorage).
+  const rawBytes = new TextEncoder().encode("keepSECRET_OVER");
+  const oversizedTbl = new TableImpl(
+    1,
+    [{
+      info: { name: "s", typeText: "String", dtype: { kind: "string" } },
+      length: 1,
+      nullCount: 0,
+      storage: { kind: "utf8", offsets: new Int32Array([0, 4, 15]), bytes: rawBytes },
+      readValue: () => "keep",
+    }],
+    META,
+  );
+  const oversizedArrow = oversizedTbl.toArrow();
+  assert.equal(td.decode(oversizedArrow).includes("keep"), true);
+  assert.equal(td.decode(oversizedArrow).includes("SECRET_OVER"), false);
 });
