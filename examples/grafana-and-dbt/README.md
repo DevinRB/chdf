@@ -17,7 +17,7 @@ Let `dbt` own ingestion, staging, schema tests, and warehouse DDL in ClickHouse,
 1. Run your `dbt build` models in ClickHouse (e.g. `analytics.fct_orders`).
 2. Introspect the built tables with `chdf pull`:
    ```bash
-   npx chdf pull --url "$CHDF_URL" --databases analytics \
+   npx @chdf/chdf pull --url "$CHDF_URL" --databases analytics \
      --out catalog.json --types catalog.d.ts --type-name Analytics
    ```
 3. Commit `catalog.json` + `catalog.d.ts` so CI catches schema drift between `dbt` migrations and TypeScript query callers (`chdf check`).

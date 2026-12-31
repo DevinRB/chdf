@@ -290,19 +290,20 @@ function extractAliasedPackHint(sourceText: string): RegExp | null {
 }
 
 /**
- * Scan a TypeScript or JavaScript source file for exported `chdf` query declarations
- * suitable for CodeLens `Preview SQL` / `Preview Rows` actions.
+ * Scan a TypeScript or JavaScript source file for exported declarations or top-level (column-0)
+ * `const` `chdf` query chains suitable for CodeLens `Preview SQL` / `Preview Rows` actions.
  */
 export function findChdfChains(sourceText: string): DetectedChain[] {
   const lines = sourceText.split(/\r?\n/);
   const found: DetectedChain[] = [];
   const aliasedHint = extractAliasedPackHint(sourceText);
-  const declRe = /^export\s+(?:(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(.*)|(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\((.*))$/;
+  const declRe =
+    /^(?:export\s+(?:(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(.*)|(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\((.*))|const\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(.*))$/;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     const m = declRe.exec(line);
     if (!m) continue;
-    const name = m[1] ?? m[3]!;
+    const name = m[1] ?? m[3] ?? m[5]!;
     // Collect lines belonging to this declaration (stop after a trailing `;` or before the next top-level declaration).
     const stmtLines: string[] = [line];
     if (!/;\s*(?:\/\/.*)?$/.test(line)) {
@@ -315,7 +316,9 @@ export function findChdfChains(sourceText: string): DetectedChain[] {
     }
     const stmt = stmtLines.join("\n");
     if (!CHDF_CHAIN_HINT.test(stmt) && !(aliasedHint && aliasedHint.test(stmt))) continue;
-    found.push({ name, line: i, character: line.indexOf(name) });
+    const kwMatch = /^(?:export\s+)?(?:(?:async\s+)?function|const|let|var)\s+/.exec(line);
+    const character = kwMatch ? kwMatch[0].length : line.indexOf(name);
+    found.push({ name, line: i, character });
   }
   return found;
 }
@@ -333,7 +336,7 @@ export function buildCliCommand(
   },
 ): string {
   const quoteArg = (v: string): string => (/^[A-Za-z0-9_./:@=-]+$/.test(v) ? v : JSON.stringify(v));
-  const parts = ["npx", "chdf", action];
+  const parts = ["npx", "@chdf/chdf", action];
   if (opts.file) {
     parts.push("--file", quoteArg(opts.file));
   } else if (opts.local || !opts.target) {

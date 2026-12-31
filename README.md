@@ -2,22 +2,30 @@
 
 Typed data models and analytics over ClickHouse in TypeScript and JavaScript.
 
-- **Autocomplete with a schema that comes from ClickHouse with typed declarations.** `chdf pull` generates `.d.ts` declarations directly from ClickHouse catalogs, and `EXPLAIN ESTIMATE` stops unindexed scans (`E-BUDGET`) before data parts are opened:
+- **3-line zero-ceremony schema hydration.** Pull your ClickHouse schema into a single self-contained `catalog.ts` (`npx @chdf/chdf pull --url ... --module catalog.ts`), connect with `connectCatalog()`, and get full autocomplete, JSDoc, `.format()`, and `.show()` — plus `EXPLAIN ESTIMATE` scan budgets (`E-BUDGET`):
 
   ```ts
-  db.default.uk_price_paid.filter((r) => r.type.eq("condo"));
-  // Type error + E-VALUE: "condo" is not a label (other, terraced, semi-detached, detached, flat)
+  // npx @chdf/chdf pull --url https://play.clickhouse.com --user play --module catalog.ts
+  import { connectCatalog } from "./catalog.ts";
+  const ch = await connectCatalog({ url: "https://play.clickhouse.com", auth: { basic: { user: "play", password: "" } } });
+  (await ch.db.default.uk_price_paid.filter((r) => r.type.eq("detached")).limit(5).collect()).show();
   ```
 
-- **Bugs fail at compile time instead of returning plausible wrong numbers.** Static checks catch look-ahead leakage (`checkCausal()`) and unproved join fan-out (`advise()` → `A-FANOUT`), while role-aware `rollup()` recomputes ratios as `sum(price) / count()` instead of averaging averages:
+- **1-line zero-schema data hydration.** Slice typed JavaScript arrays, CSV/JSON/Arrow strings, or local files with zero boilerplate — in memory or directly from the terminal:
+
+  ```ts
+  toLocal([{ price: 185.5, qty: 10 }, { price: 420.25, qty: 4 }]).filter((r) => r.qty.ge(5)).show();
+  toLocal(fromCsv("type,sales\ndetached,250\nflat,90")).groupBy("type").agg((r) => ({ total: r.sales.sum() })).show();
+  // Or from the shell: npx @chdf/chdf query --file trades.csv "df.filter(r => r.price.gt(10))"
+  ```
+
+- **Semantic correctness & sealed production.** Static checks catch look-ahead leakage (`checkCausal()`), unproved join fan-out (`advise()` → `A-FANOUT`), and ratio-averaging bugs (`rollup()`), then `chdf seal` freezes reviewed chains so browser apps import only `@chdf/chdf/sealed` (~49.4 kB gzipped, zero SQL or compiler):
 
   ```ts
   stock.assign((r) => ({ next: r.price.shift(-1, { by: "symbol", orderBy: "date" }) })).checkCausal();
   // { ok: false, violations: [{ reason: "shift(-1) reads 1 row(s) forward." }] }
   byCounty.pipe(rollup({ by: ["type"] })); // recomputes sum(price) / count(), not avg(avgPrice)
   ```
-
-- **One query moves from exploration to a sealed production bundle.** Prototype with `db.default.uk_price_paid...collect()`, promote shared metrics with `createModel()`, and run `chdf seal` so browser apps import only `@chdf/chdf/sealed` (~49.4 kB gzipped, zero SQL or compiler in the client).
 
 `0.4.0-beta.1` · beta · zero runtime dependencies · Node 22.18+ and browsers · [Documentation](https://devinrb.github.io/chdf/) · [Interactive Playground](https://devinrb.github.io/chdf/play/) · [S3, R2, S3 Tables & Iceberg Guide](docs/object-storage-and-iceberg.md)
 
@@ -29,43 +37,39 @@ npm install @chdf/chdf
 
 Go from zero to typed ClickHouse query results against the public [ClickHouse Playground](https://play.clickhouse.com):
 
-1. **Pull schema metadata and static TypeScript declarations** (or run `npx chdf init` to scaffold `catalog.json`, `catalog.d.ts`, `chdf.example.ts`, and `tsconfig.chdf.json` offline — pass `--pull` to pull live):
+1. **Hydrate a single-file `catalog.ts` module** (or run `npx @chdf/chdf init` to scaffold `catalog.ts`, `chdf.example.ts`, and `tsconfig.json` offline — pass `--pull` to pull live):
 
    ```bash
-   npx chdf pull --url https://play.clickhouse.com --user play --out catalog.json --types catalog.d.ts --type-name Chdf
+   npx @chdf/chdf pull --url https://play.clickhouse.com --user play --module catalog.ts
    ```
 
 2. **Compile offline and run a typed query (`query.ts`):**
 
    ```ts
-   import { readFileSync } from "node:fs";
-   import { catalog, connect, count, desc, type CatalogSnapshot } from "@chdf/chdf";
-   import type { Chdf } from "./catalog.d.ts";
+   import { count, desc } from "@chdf/chdf";
+   import { connectCatalog, db } from "./catalog.ts";
 
-   const snapshot = JSON.parse(readFileSync("./catalog.json", "utf8")) as CatalogSnapshot;
+   const topTowns = db.default.uk_price_paid
+     .filter((r) => [r.date.ge("2024-01-01"), r.type.eq("detached")])
+     .groupBy("town")
+     .agg((r) => ({
+       sales: count(),
+       medianPrice: r.price.quantile(0.5),
+     }))
+     .sortBy(desc("sales"))
+     .limit(10);
 
    // Pure offline compile check (zero I/O):
-   console.log(catalog<Chdf>(snapshot).db.default.uk_price_paid.limit(1).sql().sql);
+   console.log(topTowns.sql().format());
 
-   const ch = await connect<Chdf>({
+   const ch = await connectCatalog({
      url: "https://play.clickhouse.com",
      auth: { basic: { user: "play", password: "" } },
-     snapshot,
    });
 
    try {
-     const table = await ch.db.default.uk_price_paid
-       .filter((r) => [r.date.ge("2024-01-01"), r.type.eq("detached")])
-       .groupBy("town")
-       .agg((r) => ({
-         sales: count(),
-         medianPrice: r.price.quantile(0.5),
-       }))
-       .sortBy(desc("sales"))
-       .limit(10)
-       .collect();
-
-     console.table([...table.rows()]);
+     const table = await ch.attach(topTowns).collect();
+     table.show();
    } finally {
      await ch.disconnect();
    }
@@ -107,16 +111,21 @@ const bought = trades
     vwap: r.price.mul(r.qty).sum().div(r.qty.sum()),
   }));
 
-bought.bind({ from: "2026-10-05T00:00:00Z", to: "2026-10-06T00:00:00Z", symbols: undefined }).sql();
+const compiled = bought
+  .bind({ from: "2026-10-05T00:00:00Z", to: "2026-10-06T00:00:00Z", symbols: undefined })
+  .sql();
+
+console.log(compiled.format());
 ```
 
-`sql()` is pure: it performs no network or I/O calls, returns a single deterministic line in `.sql` alongside bound parameters (L15), and pretty-prints with bound parameters when inspected in Node's console.
+`sql()` is pure: it performs no network or I/O calls, returns a single canonical deterministic line in `.sql` alongside bound parameters (L15), and pretty-prints via `compiled.format()` (or automatically when inspected in Node, Deno, or Jupyter):
 
 ```sql
-SELECT _chdf_0.`symbol` AS `symbol`,
-       count() AS `trades`,
-       ifNull(sum(_chdf_0.`qty`), 0) AS `volume`,
-       (toFloat64(ifNull(sum((_chdf_0.`price` * _chdf_0.`qty`)), 0)) / toFloat64(ifNull(sum(_chdf_0.`qty`), 0))) AS `vwap`
+SELECT
+  _chdf_0.`symbol` AS `symbol`,
+  count() AS `trades`,
+  ifNull(sum(_chdf_0.`qty`), 0) AS `volume`,
+  (toFloat64(ifNull(sum((_chdf_0.`price` * _chdf_0.`qty`)), 0)) / toFloat64(ifNull(sum(_chdf_0.`qty`), 0))) AS `vwap`
 FROM `market`.`trades` AS _chdf_0
 WHERE (_chdf_0.`side` = {_chdf_p0:String})
   AND ((_chdf_0.`ts` >= {from:DateTime64(3, 'UTC')}) AND (_chdf_0.`ts` < {to:DateTime64(3, 'UTC')}))
@@ -137,20 +146,17 @@ What the compiler guarantees here:
   E-CAPABILITY: Compiling a join on the key "tags", which is Array(String) is specified but not implemented yet.
   ```
 
-Line breaks in the SQL above are for reading; `compiled.sql` is a single canonical line.
+`compiled.sql` stays a single canonical line for wire execution and cache keys; `compiled.format()` pretty-prints it for reading (pass `{ inlineParams: true }` for display-only parameter interpolation).
 
 ## What sets chdf apart
 
-- **Live catalog types and pre-flight scan budgets.** `chdf pull` reads `system.tables`, `system.columns`, dictionaries, and table constraints into a verified snapshot and JSDoc-annotated `.d.ts` declarations (with optional `--profile` bounded observations); `connect()` runs `EXPLAIN ESTIMATE` before touching MergeTree data parts and stops unbounded scans with `E-BUDGET`:
+- **Live catalog types and pre-flight scan budgets.** `chdf pull` reads `system.tables`, `system.columns`, dictionaries, parameterized views, and table constraints into a self-contained `catalog.ts` module (`--module catalog.ts`) or `catalog.json` + `.d.ts` declarations (emitted by default with `--out`; optional `--profile` bounded observations); `connectCatalog()` / `connect()` runs `EXPLAIN ESTIMATE` before touching MergeTree data parts and stops unbounded scans with `E-BUDGET`:
 
   ```ts
-  // chdf pull --url https://play.clickhouse.com --user play --out catalog.json --types catalog.d.ts
-  import { readFileSync } from "node:fs";
-  import { connect, type CatalogSnapshot } from "@chdf/chdf";
-  import type { Catalog } from "./catalog.d.ts";
+  // npx @chdf/chdf pull --url https://play.clickhouse.com --user play --module catalog.ts
+  import { connectCatalog } from "./catalog.ts";
 
-  const snapshot = JSON.parse(readFileSync("./catalog.json", "utf8")) as CatalogSnapshot;
-  const ch = await connect<Catalog>({ url: "https://play.clickhouse.com", snapshot, budget: { maxScanRows: 50_000_000 } });
+  const ch = await connectCatalog({ url: "https://play.clickhouse.com", budget: { maxScanRows: 50_000_000 } });
   ```
 
 - **Compile-time causality, uniqueness, and role-safe roll-ups.** Provenance and static proofs propagate across joins, windows, and aggregations (L12), with explicit overrides (such as `allowLookahead` for hindsight analysis) recorded in `ledger()`:
@@ -162,15 +168,16 @@ Line breaks in the SQL above are for reading; `compiled.sql` is a single canonic
   const byType = byCounty.pipe(rollup({ by: ["type"] })); // recomputes sum(num) / sum(den), not avg(avg)
   ```
 
-- **Zero-copy Arrow streaming, local files, and client-side slicing.** Importing `"@chdf/chdf"` negotiates `ArrowStream` + LZ4 out of the box with lossless integers and decimals (L5). Query local Parquet, CSV, TSV, NDJSON, Arrow, or SQLite files directly in-process via `@chdf/chdf/chdb` + `@chdf/chdf/sources`, or load CSV/JSON/NDJSON/Arrow purely client-side via `@chdf/chdf/io` and slice, assign, join, and aggregate in memory with `toLocal()` (0 B network):
+- **Zero-copy Arrow streaming, local files, and client-side slicing.** Importing `"@chdf/chdf"` negotiates `ArrowStream` + LZ4 out of the box with lossless integers and decimals (L5). Query local Parquet, CSV, TSV, NDJSON, Arrow, or SQLite files directly in-process via `@chdf/chdf/chdb` + `@chdf/chdf/sources` (or `npx @chdf/chdf query --file <path>`), or hydrate inline arrays and CSV/JSON/NDJSON/Arrow purely client-side with `toLocal()` (0 B network):
 
   ```ts
   import { count, toLocal } from "@chdf/chdf";
-  import { fromCsv, toCsv } from "@chdf/chdf/io";
+  import { fromCsv } from "@chdf/chdf/io";
 
-  const summary = toLocal(fromCsv("type,sales\ndetached,250\nflat,90"))
+  toLocal([{ price: 185.5, qty: 10 }, { price: 420.25, qty: 4 }]).filter((r) => r.qty.ge(5)).show();
+  toLocal(fromCsv("type,sales\ndetached,250\nflat,90"))
     .filter((r) => r.sales.gt(100))
-    .groupBy("type").agg((r) => ({ n: count(), total: r.sales.sum() })).collect();
+    .groupBy("type").agg((r) => ({ n: count(), total: r.sales.sum() })).show();
   ```
 
 - **Consistent results across ClickHouse settings (L9).** Lowered `SELECT` queries normalize empty sums (`0`), floating-point division, NULL ordering, and join nullability regardless of session settings — verified weekly (and on demand for SQL-changing branches) across the 22 active server/profile cells covering ClickHouse 26.8 LTS and the newest release.
@@ -178,7 +185,7 @@ Line breaks in the SQL above are for reading; `compiled.sql` is a single canonic
 - **Exploration to sealed production.** Promote shared metrics with `createModel()`, freeze reviewed chains at build time with `chdf seal`, and execute content-addressed queries from `@chdf/chdf/sealed` (~49.4 kB gzipped, zero SQL or compiler in browser bundles):
 
   ```ts
-  // chdf seal ./queries.ts --target endpoints --out ./sealed
+  // npx @chdf/chdf seal ./queries.ts --target endpoints --out ./sealed
   import { createSealedClient } from "@chdf/chdf/sealed";
   const rows = await createSealedClient(manifest, { url: "/api/chdf" }).run("salesByType", { since: "2024-01-01" });
   ```
@@ -240,12 +247,14 @@ CLI commands (`src/cli.ts`, shipped as `chdf`, or run via `npx @chdf/chdf <comma
 
 | Command | Purpose |
 | :-- | :-- |
-| `chdf init [--dir <path>] [--url <url>] [--pull] [--force] [--dry-run]` | Scaffold a starter project (`catalog.json`, `catalog.d.ts`, `chdf.example.ts`, and `tsconfig.chdf.json` with `@chdf/chdf/ts-plugin`); offline and non-destructive by default |
-| `chdf pull (--url <url> \| --local \| --file <path>) [--table <db.t>] [--exclude <pat>]` | Pull a catalog snapshot (`catalog.json`) and JSDoc `.d.ts` declarations (`--types catalog.d.ts`) from ClickHouse, embedded `chdb`, or a local file, with optional `--table`/`--exclude`, `--overlay`, and `--profile` |
+| `chdf init [--dir <path>] [--url <url>] [--pull] [--force] [--dry-run]` | Scaffold a starter project (`catalog.ts`, `chdf.example.ts`, and `tsconfig.json` when absent, with `@chdf/chdf/ts-plugin`); offline and non-destructive by default |
+| `chdf pull (--url <url> \| --local \| --ddl <file> \| --file <path>) [--module <catalog.ts>]` | Pull a single-file `catalog.ts` module (`--module`) or `catalog.json` + default `.d.ts` declarations (`--no-types` to disable) from ClickHouse, DDL, embedded `chdb`, remote sources, or local files (`--table`/`--exclude`, `--merge`, `--watch`, `--overlay`, `--profile`) |
 | `chdf diff <old> <new> [--json]` | Diff two catalog snapshots or pulled schemas to report added, removed, and changed tables and columns |
 | `chdf info [--snapshot <file> \| --url <url> \| --local \| --file <path>]` | Inspect databases, tables, columns, roles, and domains from a snapshot, live server, local `chdb`, or local file (`--table`, `--json`) |
 | `chdf describe (--url <url> \| --local \| --file <path>) [--table <db.table>]` | Run bounded column profiling (nulls, distinct counts, min/max, top values) with `--columns`, `--top`, `--window`, `--scan`, and `--json` |
 | `chdf head (--url <url> \| --local \| --file <path>) [--table <db.table>]` | Pretty-print sample rows (`--limit`, `--columns`, `--max-width`, `--json`, `--csv`, `--ndjson`) from a ClickHouse table, local `chdb`, or local file |
+| `chdf query <expr\|module> [--file <path> \| --url <url> \| --local]` | Evaluate a JS/chdf expression or module export against a local file, snapshot, `chdb`, or ClickHouse server (`--format table\|markdown\|csv\|json\|sql`, `--param`, `--limit`) |
+| `chdf repl [--file <path> \| --url <url> \| --local] [--catalog <file>]` | Start an interactive chdf REPL preloaded with DSL builders, `fromCsv`/`fromRows`/`toLocal`, `formatSql`, and optional catalog/file bindings (`.help`, `.tables`, `.sql`, `.exit`) |
 | `chdf run <module> [export]` | Execute an exported `Frame`, `LocalFrame`, or `Table` from a `.ts`/`.js` module and pretty-print results (`--url`, `--local`, `--param k=v`, `--limit`, `--json`, `--csv`, `--ndjson`) |
 | `chdf explain <module> [export] [--snapshot <file>] [--url <url>] [--json]` | Compile an exported query offline (or run `EXPLAIN` against ClickHouse) showing SQL, plan hash, advisories, and optional server plan output |
 | `chdf top (--url <url> \| --local)` | Summarize hottest ClickHouse queries from `system.query_log` via `ops.queryLogSummary()` (`--window`, `--limit`, `--by hash\|chdf\|user`, `--chdf-only`, `--json`) |
