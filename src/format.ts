@@ -21,15 +21,10 @@ export const JUPYTER_DISPLAY = Symbol.for("Jupyter.display");
 /** @internal Symbol hook on `Fr.prototype` so `formatFrameSummary` reads proof/order without circular imports. */
 export const FRAME_META = Symbol("chdf.frameMeta");
 
+const HTML_ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+
 /** Escape HTML special characters for safe Jupyter / notebook HTML rendering. */
-export function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
+export const escapeHtml = (s: string): string => s.replace(/[&<>"']/g, (c) => HTML_ESC[c]!);
 
 /** Build a Jupyter MIME display bundle (`text/plain` and escaped `text/html`). */
 export function jupyterBundle(
@@ -1217,7 +1212,8 @@ export function formatCompiledSummary(compiled: CompiledLike): string {
  */
 export function attachCompiledDisplay(out: CompiledLike): void {
   Object.defineProperty(out, "format", {
-    value: (options?: { readonly indent?: number; readonly inlineParams?: boolean }): string => {
+    value(options?: { readonly indent?: number; readonly inlineParams?: boolean }): string {
+      if (arguments.length > 1) fail("E-TYPE", `CompiledQuery.format takes at most 1 argument, and was given ${arguments.length}.`, { suggestion: "Pass at most 1 argument to CompiledQuery.format." });
       if (options !== undefined) {
         if (options === null || typeof options !== "object" || Array.isArray(options)) {
           fail("E-TYPE", "CompiledQuery.format() expects an options object.");
@@ -1241,7 +1237,10 @@ export function attachCompiledDisplay(out: CompiledLike): void {
     configurable: true,
   });
   Object.defineProperty(out, "toString", {
-    value: (): string => out.sql,
+    value(): string {
+      if (arguments.length > 0) fail("E-TYPE", `CompiledQuery.toString takes no argument, and was given ${arguments.length}.`, { suggestion: "Call CompiledQuery.toString with no arguments." });
+      return out.sql;
+    },
     writable: true,
     configurable: true,
   });

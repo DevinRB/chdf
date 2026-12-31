@@ -3860,15 +3860,21 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           const lines: string[] = [];
           await new Promise<void>((resolveDone) => {
             let processing = Promise.resolve();
-            rl.prompt();
+            let closed = false;
+            let exited = false;
+            const prompt = (): void => { if (!closed) rl.prompt(); };
+            prompt();
             rl.on("line", (line) => {
               processing = processing.then(async () => {
+                if (exited) return;
                 const trimmed = line.trim();
                 if (!trimmed) {
-                  rl.prompt();
+                  prompt();
                   return;
                 }
                 if (trimmed === ".exit" || trimmed === ".quit") {
+                  exited = true;
+                  closed = true;
                   rl.close();
                   return;
                 }
@@ -3879,7 +3885,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
                     ...(loadedFrame ? ["File bindings: table, df"] : []),
                     "Dot commands: .help, .tables, .sql <expr>, .exit",
                   ].join("\n"));
-                  rl.prompt();
+                  prompt();
                   return;
                 }
                 if (trimmed === ".tables") {
@@ -3891,7 +3897,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
                   } else {
                     writeOut("(no catalog or file loaded; pass --catalog, --file, --url, or --local)");
                   }
-                  rl.prompt();
+                  prompt();
                   return;
                 }
                 if (trimmed.startsWith(".sql ")) {
@@ -3908,7 +3914,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
                   } catch (err) {
                     io.stderr(err instanceof Error ? err.message : String(err));
                   }
-                  rl.prompt();
+                  prompt();
                   return;
                 }
                 lines.push(line);
@@ -3920,10 +3926,11 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
                   lines.length = 0;
                   io.stderr(err instanceof Error ? err.message : String(err));
                 }
-                rl.prompt();
+                prompt();
               });
             });
             rl.on("close", () => {
+              closed = true;
               void processing.then(() => resolveDone());
             });
           });

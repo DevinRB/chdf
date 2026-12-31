@@ -297,8 +297,9 @@ test("§14: xref gate fails when spec tables and spec/data/ JSON files disagree"
     writeFileSync(fixes, fixesWas);
     writeFileSync(source, sourceWas.replace(stale, "Rename one."));
     const moved = xrefProblems(copy);
-    assert.equal(moved.length, 2);
+    assert.equal(moved.length, 3);
     assert.match(moved.join("\n"), /fixes\.json: the fix of E-DUPCOL is "Give each output column a unique name.*", and errors\.json gives "Rename one\."/);
+    assert.match(moved.join("\n"), /error-fixes\.json: the fix of E-DUPCOL is "Give each output column a unique name.*", and errors\.json gives "Rename one\."/);
     // Also disagrees with spec §13's Fix column (decision 0027).
     assert.match(moved.join("\n"), /errors\.json: the fix of E-DUPCOL is "Rename one\.", and spec §13 says "Give each output column a unique name/);
     writeFileSync(source, sourceWas);

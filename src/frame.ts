@@ -3206,20 +3206,16 @@ export class UnopenedTable {
     return this.#pending;
   }
 
-  toString(): string {
+  [INSPECT](): string {
     return `TableHandle(${this.database}.${this.table} · unopened — call .open())`;
   }
 
-  [INSPECT](): string {
-    return this.toString();
-  }
-
   [DENO_INSPECT](): string {
-    return this.toString();
+    return this[INSPECT]();
   }
 
   [JUPYTER_DISPLAY](): { readonly "text/plain": string; readonly "text/html": string } {
-    return jupyterBundle(this.toString());
+    return jupyterBundle(this[INSPECT]());
   }
 }
 
@@ -3227,7 +3223,7 @@ for (const name of [
   "col", "filter", "qualify", "select", "selectMatching", "drop", "dropMatching", "rename", "renameWith", "assign", "assignEach", "fillNull", "dropNull", "cast", "explode", "unpivot", "sortBy", "limit", "limitBy", "topN", "distinct", "distinctValues",
   "valueCounts", "countBy", "nanToNull", "last", "groupBy", "agg", "withTotals", "pivot", "resample", "join", "leftJoin", "fullJoin", "crossJoin", "semiJoin", "antiJoin",
   "asofJoin", "union", "unionByName", "dedup", "latestBy", "pipe", "final", "sample", "tap", "untyped", "typed", "cached", "bind", "expect", "withRoles",
-  "checkCausal", "sql", "insertInto", "toIR", "advise", "roles", "ledger", "info", "collect", "head", "show", "one", "maybeOne", "scalar", "exists", "count",
+  "checkCausal", "toString", "sql", "insertInto", "toIR", "advise", "roles", "ledger", "info", "collect", "head", "show", "one", "maybeOne", "scalar", "exists", "count",
   "stream", "toArrow", "schema", "estimate", "explain", "values", "describe",
 ]) {
   Object.defineProperty(UnopenedTable.prototype, name, {
@@ -3386,7 +3382,7 @@ for (const name of ["collect", "head", "show", "one", "maybeOne", "scalar", "exi
 // What each verb and built terminal takes, as the contracts give it (`Shape` in takes.ts). `filter`, `select`, `drop`,
 // `dropNull`, `sortBy`, `countBy`, `groupBy`, `union`, `unionByName`, `dedup`, and `expect` take many: their contracts have a rest parameter.
 strict(Fr.prototype, {
-  col: 1, selectMatching: 1, dropMatching: 1, rename: 1, renameWith: 2, assign: 1, assignEach: 2, fillNull: 1, cast: 1,
+  toString: 0, col: 1, selectMatching: 1, dropMatching: 1, rename: 1, renameWith: 2, assign: 1, assignEach: 2, fillNull: 1, cast: 1,
   limit: "2 offset", limitBy: "2 by offset", topN: "3 by ties", distinct: 0, distinctValues: "2 search match ignoreCase dropNull",
   valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on tz", agg: 1, withTotals: 0,
   pivot: "1 by on values agg total",

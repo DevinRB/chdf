@@ -61,6 +61,8 @@ async function queryTextRows(
     compilerVersion: "0.0.0",
     sql,
     wireSql: `${sql} FORMAT RowBinaryWithNamesAndTypes`,
+    format: () => sql,
+    toString: () => sql,
     codec: "row_binary",
     params: params as CompiledQuery["params"],
     unbound: [],

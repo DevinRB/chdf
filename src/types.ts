@@ -48,6 +48,7 @@ export interface TypeSpecImpl {
 }
 
 function typeSpecToString(this: TypeSpecImpl): string {
+  if (arguments.length > 0) fail("E-TYPE", `TypeSpec.toString takes no argument, and was given ${arguments.length}.`, { suggestion: "Call TypeSpec.toString with no arguments." });
   return this.text;
 }
 
