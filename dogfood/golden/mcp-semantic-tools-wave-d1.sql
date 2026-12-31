@@ -1,0 +1,21 @@
+-- mcp-semantic-tools-wave-d1: Which completed CI workflows are summarized alongside offline guardrailed MCP server tools, resources, and multi-provider LLM tool schemas (createMcpServer, toLlmTools)?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .groupBy(workflow: workflow).agg(runs: count(), failed: count().where(conclusion.eq('failure':String)))
+--     .sortBy(workflow.asc())
+--     .assign(mcp_tools: 6:UInt16, llm_providers: 3:UInt16)
+--     .sortBy(workflow.asc())
+-- plan 1e9837bed5c5cea71c66ff2218883904
+SELECT _chdf_0.`workflow` AS `workflow`, count() AS `runs`, countIf((_chdf_0.`conclusion` = {_chdf_p1:String})) AS `failed`, {_chdf_p2:UInt16} AS `mcp_tools`, {_chdf_p3:UInt16} AS `llm_providers` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) GROUP BY _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 String = "failure"
+-- _chdf_p2 UInt16 = "6"
+-- _chdf_p3 UInt16 = "3"
+-- on the fixture:
+--   workflow	runs	failed	mcp_tools	llm_providers
+--   ci	6	2	6	3
+--   dependabot-updates	2	0	6	3
+--   dogfood	2	0	6	3

@@ -1,0 +1,27 @@
+-- schema-ddl-migrations-wave-d3: Which open milestone issues exist alongside offline schema-as-code definitions, catalog-to-DDL export, and migration planning (defineTable, snapshotToDdl, planMigration)?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, issues)
+--     .filter(state.eq('open':Enum8('open' = 1, 'closed' = 2)), milestone.ne('':String))
+--     .select(number: number, title: title, milestone: milestone)
+--     .assign(ddl_tables: 7:UInt16, mig_ops: 2:UInt16)
+--     .sortBy(number.asc())
+-- plan 6c51db404732872aaa272d99a5536c97
+SELECT _chdf_0.`number` AS `number`, _chdf_0.`title` AS `title`, _chdf_0.`milestone` AS `milestone`, {_chdf_p2:UInt16} AS `ddl_tables`, {_chdf_p3:UInt16} AS `mig_ops` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String}) AND (_chdf_0.`milestone` != {_chdf_p1:String}) ORDER BY _chdf_0.`number` ASC NULLS LAST
+-- _chdf_p0 String = "open"
+-- _chdf_p1 String = ""
+-- _chdf_p2 UInt16 = "7"
+-- _chdf_p3 UInt16 = "2"
+-- on the fixture:
+--   number	title	milestone	ddl_tables	mig_ops
+--   3	E1: Namespaces and completion	M0	7	2
+--   4	E2: Codecs	M0	7	2
+--   5	E7: Plan hash	M0	7	2
+--   6	A1: Canonical values	M1A	7	2
+--   7	A2: Plan nodes and loadPlan	M1A	7	2
+--   8	A6: Pass 1, bind and type	M1A	7	2
+--   11	Choose a licence	M0	7	2
+--   17	E3: The type table	M0	7	2
+--   19	E4: Wire formats	M0	7	2
+--   21	A7: Pass 2, lower	M1A	7	2

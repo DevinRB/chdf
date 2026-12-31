@@ -8,13 +8,20 @@
 // clock. The report passes one fixed timestamp to every query via `sql({ now })`
 // (either the fixture timestamp or the live run's timestamp).
 
-import { aggFn, ago, agoDate, all, any, coalesce, concat, concatWs, count, createModel, desc, dictGet, expr, fromRequest, greatest, law, lit, now, ntile, param, rank, rollup, rowNumber, safeValidateRequest, subquery, summarize, t, tableRef, toLocal, validateRequest, when, where, window, windowFunnel, type AnyFrame, type TFloat } from "../src/index.ts";
+import { aggFn, ago, agoDate, all, any, coalesce, concat, concatWs, count, createModel, decodeCursor, desc, dictGet, encodeCursor, expr, formatSql, fromRequest, greatest, law, lit, now, ntile, param, rank, rollup, rowNumber, safeValidateRequest, subquery, summarize, t, tableRef, toLocal, validateRequest, when, where, window, windowFunnel, type AnyFrame, type CatalogSnapshot, type TFloat } from "../src/index.ts";
+import { defineTable, planMigration, snapshotToDdl } from "../src/ddl.ts";
 import { fromArrow, fromCsv, fromJson, fromRows } from "../src/io.ts";
-import { synthesizeMv } from "../src/seal.ts";
+import { createMcpServer, toLlmTools } from "../src/mcp.ts";
+import { sealedInfiniteQueryOptions, sealedQueryOptions } from "../src/react.ts";
+import { synthesizeBackfill, synthesizeMv } from "../src/seal.ts";
 import { fromDdl, fromStandardSchema, moduleOf, typesOf } from "../src/sources.ts";
 import { analytics } from "../src/packs/analytics.ts";
+import { genai } from "../src/packs/genai.ts";
+import { ops } from "../src/packs/ops.ts";
+import { otel } from "../src/packs/otel.ts";
 import { qf } from "../src/packs/qf.ts";
 import { ts } from "../src/packs/ts.ts";
+import snapshot from "./catalog.json" with { type: "json" };
 import { db, model, sdb, semantic } from "./model.ts";
 
 const { issues, members, needs, pulls, run_daily, runs } = db.chdf;
@@ -1876,6 +1883,164 @@ export const questions: readonly Question[] = [
         required: ["id"],
       }).sql();
       return completedRuns().select("id", "workflow", "duration_s").sortBy("id").limit(5);
+    },
+  },
+  {
+    id: "mcp-semantic-tools-wave-d1",
+    asks: "Which completed CI workflows are summarized alongside offline guardrailed MCP server tools, resources, and multi-provider LLM tool schemas (createMcpServer, toLlmTools)?",
+    // Exercises Wave D1 (#714, decision 0237): @chdf/chdf/mcp createMcpServer + toLlmTools (OpenAI/Anthropic/Gemini) over the dogfood SemanticModel (L10-pure).
+    frame: () => {
+      const mcp = createMcpServer({
+        name: "chdf-dogfood-mcp",
+        model: semantic,
+        catalog: snapshot as unknown as CatalogSnapshot,
+        maxRows: 50,
+      });
+      const mcpTools = mcp.listTools();
+      const mcpResources = mcp.listResources();
+      const openaiTools = toLlmTools(semantic, { provider: "openai" });
+      const anthropicTools = toLlmTools(semantic, { provider: "anthropic" });
+      const geminiTools = toLlmTools(semantic, { provider: "gemini" });
+      if (mcpTools.length === 0 || mcpResources.length === 0 || openaiTools.length === 0 || anthropicTools.length === 0 || geminiTools.length === 0) {
+        throw new Error("Expected non-empty MCP tools/resources and LLM tool definitions.");
+      }
+      return sdb.chdf.runs
+        .summarize({ where: { status: "completed" }, by: "workflow", measures: ["runs", "failed"] })
+        .assign({
+          mcp_tools: lit(mcpTools.length, t.UInt16),
+          llm_providers: lit(openaiTools.length + anthropicTools.length + geminiTools.length, t.UInt16),
+        })
+        .sortBy("workflow");
+    },
+  },
+  {
+    id: "refreshable-mv-backfill-wave-d2",
+    asks: "Per workflow and UTC day, what are the completed run rollups alongside offline refreshable MV, partition backfill, and typed insertInto synthesis?",
+    // Exercises Wave D2 (#715, decision 0238): synthesizeMv({ mode: "refreshable", refresh }), synthesizeBackfill(), and frame.insertInto() (L10-pure).
+    frame: () => {
+      const dailyRollup = completedRuns()
+        .resample("1d", { on: "created_at", by: ["workflow"] })
+        .agg((r) => ({
+          runs: count(),
+          total_s: r.duration_s.sum(),
+          slowest_s: r.duration_s.max(),
+        }));
+      const rmv = synthesizeMv(dailyRollup, {
+        mode: "refreshable",
+        refresh: { every: "15 MINUTE", offset: "1 MINUTE", append: false },
+        database: "chdf",
+        tableName: "runs_daily_rmv_tgt",
+        viewName: "runs_daily_rmv",
+        orderBy: ["workflow", "created_at"],
+      });
+      const backfill = synthesizeBackfill(dailyRollup, "chdf.runs_daily_rmv_tgt", {
+        partitionColumn: "created_at",
+        partitions: [{ id: "202611", from: "2026-11-01T00:00:00Z", to: "2026-12-01T00:00:00Z" }],
+        mode: "replacePartition",
+        partitionBy: "toYYYYMM(created_at)",
+      });
+      const ins = dailyRollup.insertInto({ database: "chdf", table: "runs_daily_rmv_tgt" });
+      if (!rmv.viewDdl.includes("REFRESH EVERY") || backfill.steps.length !== 1 || !ins.sql.includes("INSERT INTO")) {
+        throw new Error("Expected refreshable MV DDL, partition backfill plan, and INSERT INTO statement.");
+      }
+      return dailyRollup.sortBy("workflow", "created_at");
+    },
+  },
+  {
+    id: "schema-ddl-migrations-wave-d3",
+    asks: "Which open milestone issues exist alongside offline schema-as-code definitions, catalog-to-DDL export, and migration planning (defineTable, snapshotToDdl, planMigration)?",
+    // Exercises Wave D3 (#716, decision 0239): @chdf/chdf/ddl defineTable(), snapshotToDdl(), and planMigration() (L10-pure).
+    frame: () => {
+      const runsV1 = defineTable({
+        database: "chdf",
+        name: "runs_audit",
+        columns: {
+          id: t.UInt64,
+          workflow: t.LowCardinality(t.String),
+          duration_s: t.UInt32,
+        },
+        engine: "MergeTree",
+        orderBy: ["workflow", "id"],
+      });
+      const runsV2 = defineTable({
+        database: "chdf",
+        name: "runs_audit",
+        columns: {
+          id: t.UInt64,
+          workflow: t.LowCardinality(t.String),
+          duration_s: t.UInt64,
+          event: t.LowCardinality(t.String),
+        },
+        engine: "MergeTree",
+        orderBy: ["workflow", "id"],
+      });
+      const ddlPlan = snapshotToDdl(snapshot as unknown as CatalogSnapshot, { localEngines: true, databases: ["chdf"] });
+      const migration = planMigration([runsV1], [runsV2]);
+      if (!runsV1.toDDL().includes("CREATE TABLE") || ddlPlan.tables.length === 0 || migration.operations.length < 2) {
+        throw new Error("Expected valid defineTable DDL, snapshotToDdl plan, and non-empty migration plan.");
+      }
+      return issues
+        .filter((r) => [r.state.is.open, r.milestone.ne("")])
+        .select("number", "title", "milestone")
+        .assign({
+          ddl_tables: lit(ddlPlan.tables.length, t.UInt16),
+          mig_ops: lit(migration.operations.length, t.UInt16),
+        })
+        .sortBy("number");
+    },
+  },
+  {
+    id: "cursors-react-packs-wave-d4",
+    asks: "After a lossless keyset cursor over completed CI runs, what are the next runs alongside React sealed query descriptors and Wave D4 pack macros (ops.replicaHealth, otel.counterRate, analytics.userPaths, genai.conversationSummary)?",
+    // Exercises Wave D4 (#717, decision 0240): encodeCursor()/decodeCursor(), Frame.after(cursor), formatSql(),
+    // @chdf/chdf/react sealedQueryOptions()/sealedInfiniteQueryOptions(), and Wave D4 pack macros (L10-pure).
+    frame: () => {
+      const cursorToken = encodeCursor({ workflow: "ci", id: 102n });
+      const decoded = decodeCursor(cursorToken);
+      if (decoded["workflow"] !== "ci" || decoded["id"] !== 102n) {
+        throw new Error("Expected lossless bigint keyset cursor round-trip.");
+      }
+      const offlineRunner = {
+        run: async () => {
+          throw new Error("offline");
+        },
+      };
+      const qOpts = sealedQueryOptions(offlineRunner, "runs_page", { workflow: "ci" });
+      const infOpts = sealedInfiniteQueryOptions(offlineRunner, "runs_page", {
+        cursorKeys: ["workflow", "id"],
+        mapCursorParams: (cursor) => (cursor ? { after: cursor } : undefined),
+      });
+      if (qOpts.queryKey[2] !== "runs_page" || infOpts.initialPageParam !== null) {
+        throw new Error("Expected deterministic React sealed query option descriptors.");
+      }
+      const replicaSql = ops
+        .replicaHealth(
+          tableRef("system", "replicas", {
+            database: t.String,
+            table: t.String,
+            is_readonly: t.UInt8,
+            is_session_expired: t.UInt8,
+            queue_size: t.UInt32,
+            absolute_delay: t.UInt64,
+            total_replicas: t.UInt8,
+            active_replicas: t.UInt8,
+          }),
+        )
+        .sql().sql;
+      const hourlySeries = completedRuns()
+        .resample("1h", { on: "created_at", by: ["workflow"] })
+        .agg((r) => ({ cum_s: r.duration_s.sum() }));
+      const counterSql = otel.counterRate(hourlySeries, { value: "cum_s", on: "created_at", by: "workflow", per: "minute" }).sql().sql;
+      const pathsSql = analytics.userPaths(completedRuns(), { entity: "workflow", on: "created_at", event: "conclusion", tieBreak: "id", maxSteps: 3 }).sql().sql;
+      const convSql = genai.conversationSummary(completedRuns(), { sessionId: "workflow", on: "created_at", totalTokens: "duration_s" }).sql().sql;
+      if (!formatSql(replicaSql).includes("FROM") || !counterSql.includes("lagInFrame") || !pathsSql.includes("leadInFrame") || !convSql.includes("argMax")) {
+        throw new Error("Expected Wave D4 pack macros and formatSql() to compile cleanly.");
+      }
+      return completedRuns()
+        .select("workflow", "id", "created_at", "duration_s", "conclusion")
+        .sortBy("workflow", "id")
+        .after(cursorToken)
+        .limit(5);
     },
   },
 ];

@@ -55,8 +55,11 @@ export const SANDBOX_ENV_DTS = `import type {
   FnNamespace,
   AggFnNamespace,
   count as _count,
+  decodeCursor as _decodeCursor,
   desc as _desc,
   asc as _asc,
+  encodeCursor as _encodeCursor,
+  formatSql as _formatSql,
   lit as _lit,
   ago as _ago,
   agoDate as _agoDate,
@@ -106,6 +109,7 @@ export const SANDBOX_ENV_DTS = `import type {
   toSource as _toSource,
   parseSource as _parseSource,
 } from "chdf";
+import type { defineTable as _defineTable } from "chdf/ddl";
 import type { seal as _seal, synthesizeMv as _synthesizeMv } from "chdf/seal";
 import type { createSealedHandler as _createSealedHandler } from "chdf/sealed";
 import type {
@@ -143,6 +147,8 @@ import type {
   deltaLakeExpr as _deltaLakeExpr,
   file as _file,
   fileExpr as _fileExpr,
+  fromDdl as _fromDdl,
+  fromStandardSchema as _fromStandardSchema,
   iceberg as _iceberg,
   icebergExpr as _icebergExpr,
   icebergS3 as _icebergS3,
@@ -218,7 +224,19 @@ declare global {
   const fn: FnNamespace;
   const aggFn: AggFnNamespace;
   const sql: typeof _sql;
+  /** Pretty-print compiled ClickHouse SQL with clause indentation and optional inline bound parameters. */
+  const formatSql: typeof _formatSql;
+  /** Encode a keyset pagination cursor map into a lossless URL-safe base64url token for \`.after(cursor)\`. */
+  const encodeCursor: typeof _encodeCursor;
+  /** Decode a base64url keyset pagination cursor token back to lossless scalar values. */
+  const decodeCursor: typeof _decodeCursor;
   const tableRef: typeof _tableRef;
+  /** Declare a ClickHouse MergeTree table schema as code with typed \`.toDDL()\` and queryable \`Frame\` support (\`chdf/ddl\`). */
+  const defineTable: typeof _defineTable;
+  /** Parse ClickHouse \`CREATE TABLE\` / \`CREATE DICTIONARY\` DDL offline into a \`CatalogSnapshot\` (\`chdf/sources\`). */
+  const fromDdl: typeof _fromDdl;
+  /** Hydrate a typed \`Frame\` from a Standard Schema / JSON Schema / Zod / Valibot object schema (\`chdf/sources\`). */
+  const fromStandardSchema: typeof _fromStandardSchema;
   /** Typed local file source builder (\`file("trades.parquet", { columns })\`). */
   const file: typeof _file;
   /** Typed HTTP/HTTPS URL source builder (\`url("https://.../data.parquet", { columns })\`). */
@@ -650,7 +668,13 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "fn",
   "aggFn",
   "sql",
+  "formatSql",
+  "encodeCursor",
+  "decodeCursor",
   "tableRef",
+  "defineTable",
+  "fromDdl",
+  "fromStandardSchema",
   "file",
   "url",
   "s3",
