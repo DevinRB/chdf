@@ -10,11 +10,13 @@ import {
   abTest,
   analytics,
   attribution,
+  cohortLtv,
   dauMau,
   eventRoles,
   funnel,
   retention,
   sessionize,
+  userPaths,
 } from "../src/packs/analytics.ts";
 
 const DB = "analytics_pack_test";
@@ -1718,3 +1720,62 @@ test("§5.6, L1, L10 [fixture]: (#676, decision 0228) analytics.attribution supp
 
 
 
+
+test("L10, L15 [fixture]: (#717) analytics.userPaths and analytics.cohortLtv work dual-mode, safe-mode, and on LocalFrame", () => {
+  const events = fromRows(
+    [
+      { user_id: "u1", ts: "2026-01-01T00:00:00.000Z", event: "home" },
+      { user_id: "u1", ts: "2026-01-01T00:01:00.000Z", event: "search" },
+      { user_id: "u1", ts: "2026-01-01T00:02:00.000Z", event: "buy" },
+      { user_id: "u2", ts: "2026-01-01T00:00:00.000Z", event: "home" },
+      { user_id: "u2", ts: "2026-01-01T00:01:00.000Z", event: "search" },
+      { user_id: "u2", ts: "2026-01-01T00:02:00.000Z", event: "buy" },
+      { user_id: "u3", ts: "2026-01-01T00:00:00.000Z", event: "home" },
+      { user_id: "u3", ts: "2026-01-01T00:01:00.000Z", event: "exit" },
+    ],
+    { columns: { user_id: t.String, ts: t.DateTime64(3, "UTC"), event: t.String } },
+  );
+  const paths = userPaths(
+    toLocal(events).withRoles({ entityKeys: ["user_id"], eventTime: "ts", uniqueOrder: true }),
+    { maxSteps: 3, topN: 5 },
+  ).collect().toObjects();
+  assert.equal(paths.length, 2);
+  assert.equal(paths[0]!["path"], "home -> search -> buy");
+  assert.equal(paths[0]!["entity_count"], 2n);
+  assert.ok(Math.abs(Number(paths[0]!["share"]) - 2 / 3) < 1e-9);
+  assert.equal(paths[1]!["path"], "home -> exit");
+  assert.equal(paths[1]!["entity_count"], 1n);
+
+  const evRef = tableRef("analytics", "events", { user_id: t.String, ts: t.DateTime64(3, "UTC"), event: t.String })
+    .withRoles({ entityKeys: ["user_id"], eventTime: "ts", uniqueOrder: true });
+  const upPlan = evRef.pipe(analytics.userPaths({ maxSteps: 3, topN: 5 }));
+  assert.equal(planHash(loadPlan(upPlan.toIR(), { mode: "safe", allowFunctions: [] })), planHash(upPlan.toIR()));
+
+  const orders = fromRows(
+    [
+      { user_id: "u1", ts: "2026-01-05T00:00:00.000Z", revenue: 10 },
+      { user_id: "u1", ts: "2026-02-05T00:00:00.000Z", revenue: 30 },
+      { user_id: "u2", ts: "2026-01-10T00:00:00.000Z", revenue: 20 },
+    ],
+    { columns: { user_id: t.String, ts: t.DateTime64(3, "UTC"), revenue: t.Float64 } },
+  );
+  const ltvRows = cohortLtv(toLocal(orders), { unit: "month", maxAge: 2 }).collect().toObjects();
+  assert.equal(ltvRows.length, 2);
+  assert.equal(ltvRows[0]!["age"], 0);
+  assert.equal(ltvRows[0]!["cohort_size"], 2);
+  assert.equal(ltvRows[0]!["period_value"], 30);
+  assert.equal(ltvRows[0]!["cumulative_value"], 30);
+  assert.equal(ltvRows[0]!["ltv"], 15);
+  assert.equal(ltvRows[1]!["age"], 1);
+  assert.equal(ltvRows[1]!["period_value"], 30);
+  assert.equal(ltvRows[1]!["cumulative_value"], 60);
+  assert.equal(ltvRows[1]!["ltv"], 30);
+
+  const ordRef = tableRef("analytics", "orders", { user_id: t.String, ts: t.DateTime64(3, "UTC"), revenue: t.Float64 });
+  const ltvPlan = ordRef.pipe(analytics.cohortLtv({ unit: "month", maxAge: 6 }));
+  assert.equal(planHash(loadPlan(ltvPlan.toIR(), { mode: "safe", allowFunctions: [] })), planHash(ltvPlan.toIR()));
+  assert.equal(ltvPlan.roles().roles.measures?.find(([k]) => k === "ltv")?.[1].kind, "nonAdditive");
+  assert.equal(ltvPlan.roles().roles.measures?.find(([k]) => k === "period_value")?.[1].kind, "additive");
+  assert.throws(() => userPaths(evRef, { maxSteps: 1 }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => cohortLtv(ordRef, { unit: "year" as never }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+});

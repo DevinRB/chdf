@@ -270,6 +270,7 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "Frame.last": () => probe.last("7d", { on: "ts" }),
   // The grid is the smaller of the ttl and the step of the resample (spec §11.3): 1 minute.
   "Frame.cached": () => probe.cached("1m").resample("5m", { on: "ts" }).agg(() => ({ rows: count() })),
+  "Frame.after": () => probe.sortBy("ts", "n").after({ ts: param.optional("after_ts", t.DateTime64(3, "UTC")), n: param.optional("after_n", t.UInt32) }),
 
   // ---- expressions ------------------------------------------------------------
   "CoreOps.eq": criterion((r) => r.n.eq(1)),

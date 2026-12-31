@@ -401,6 +401,67 @@ export type CorrelateLogsSchema<S extends Schema> = PackAssign<
   }
 >;
 
+export interface CounterRateOptions {
+  /** Cumulative counter value column (default `"value"`). */
+  readonly value?: string;
+  /** Timestamp column (alias for `time`, default `eventTime` role or `"timestamp"`). */
+  readonly on?: string;
+  /** Timestamp column (default `eventTime` role or `"timestamp"`). */
+  readonly time?: string;
+  /** Series partition key column(s) (default non-inferred `entityKeys` role or unpartitioned). */
+  readonly by?: string | readonly string[];
+  /** Rate unit denominator: `"second"` (default), `"minute"`, or `"hour"`. */
+  readonly per?: "second" | "minute" | "hour";
+}
+
+export interface HistogramQuantilesOptions<
+  Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
+  By extends string | readonly string[] | undefined = undefined,
+> {
+  /** Explicit upper bounds array column for OTel wide histograms (default `"explicit_bounds"`). */
+  readonly boundsCol?: string;
+  /** Bucket counts array column for OTel wide histograms (default `"bucket_counts"`). */
+  readonly countsCol?: string;
+  /** Optional statically known ascending explicit upper bounds (avoids probing `explicit_bounds` dynamically). */
+  readonly bounds?: readonly number[];
+  /** Long-format upper bound column (`le`); when set, switches to Prometheus-style row-per-bucket mode. */
+  readonly le?: string;
+  /** Long-format count column (default `"count"` when `le` is set). */
+  readonly countCol?: string;
+  /** Lower bound of the first finite bucket (default `0`). */
+  readonly minBound?: number;
+  /** Interpolation mode within the matching bucket: `"linear"` (default) or `"exponential"`. */
+  readonly mode?: "linear" | "exponential";
+  /** Maximum wide histogram buckets scanned when `bounds` is omitted (default `16`, max `64`). */
+  readonly maxBuckets?: number;
+  /** Quantiles in `(0, 1]` to compute (default `[0.5, 0.95, 0.99]`). */
+  readonly quantiles?: Quantiles;
+  /** Grouping columns (default `[]` for global summary). */
+  readonly by?: By;
+}
+
+export type CounterRateSchema<S extends Schema = DynamicSchema> = PackAssign<
+  S,
+  {
+    readonly increase: ColType<TFloat, true>;
+    readonly rate: ColType<TFloat, true>;
+    readonly dt_s: ColType<TFloat, true>;
+    readonly is_reset: ColType<TBool, false>;
+  }
+>;
+
+export type HistogramQuantilesSchema<
+  S extends Schema = DynamicSchema,
+  Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
+  By extends string | readonly string[] | undefined = undefined,
+> = PackAggSchema<
+  S,
+  KeysOf<By>,
+  {
+    readonly count: ColType<TFloat, false>;
+  } & QuantileCols<Quantiles, "p", "">
+>;
+
 export interface OtelNamespace {
   readonly traceRoles: typeof traceRoles;
   readonly logRoles: typeof logRoles;
@@ -415,6 +476,8 @@ export interface OtelNamespace {
   readonly serviceDependencies: typeof serviceDependencies;
   readonly logSummary: typeof logSummary;
   readonly correlateLogs: typeof correlateLogs;
+  readonly counterRate: typeof counterRate;
+  readonly histogramQuantiles: typeof histogramQuantiles;
 }
 
 const DEFAULT_ENTRY_SPAN_KINDS: readonly string[] = /* @__PURE__ */ Object.freeze([
@@ -1432,6 +1495,346 @@ export const correlateLogs: CorrelateLogsFn = /* @__PURE__ */ takes(
   }) as (...args: never[]) => unknown,
 ) as unknown as CorrelateLogsFn;
 
+// ---------------------------------------------------------------------------
+// 7. Cumulative OTel Counter Rate & Explicit-Bounds Histogram Quantiles (ADR 0240)
+// ---------------------------------------------------------------------------
+
+const RATE_SCALE: Readonly<Record<"second" | "minute" | "hour", number>> = /* @__PURE__ */ Object.freeze({
+  second: 1,
+  minute: 60,
+  hour: 3600,
+});
+
+/**
+ * Compute monotonic reset-aware PromQL-style `increase`, `rate`, `dt_s`, and `is_reset` over cumulative OTel counters.
+ * When `current < previous`, treats the counter as having reset to `0` (`increase = current`, `is_reset = true`).
+ * Supports both direct `otel.counterRate(frame, opts?)` and curried `frame.pipe(otel.counterRate(opts?))`.
+ */
+export const counterRate: {
+  <F extends FrameLike>(frame: F, opts?: CounterRateOptions): SameFrame<F, CounterRateSchema<SchemaOfFrame<F>>>;
+  <S extends Schema = DynamicSchema>(opts?: CounterRateOptions): FrameFn<S, CounterRateSchema<S>>;
+} = /* @__PURE__ */ dualFrame(
+  "otel.counterRate",
+  "value on time by per",
+  <S extends Schema = DynamicSchema>(opts: CounterRateOptions = {}): FrameFn<S, CounterRateSchema<S>> => {
+    const valCol = ident(opts.value ?? "value");
+    const explicitTime = resolveTimeAlias(opts.on, opts.time, "otel.counterRate", "time");
+    const per = opts.per ?? "second";
+    if (!(per in RATE_SCALE)) {
+      fail("E-TYPE", `otel.counterRate({ per }) must be "second", "minute", or "hour", got ${JSON.stringify(per)}.`);
+    }
+    const scale = RATE_SCALE[per];
+    const explicitBy = opts.by !== undefined ? byListOf(opts.by) : undefined;
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "otel.counterRate");
+      const timeCol = resolveTimeCol(frame, explicitTime, "timestamp");
+      requireCol(frame, valCol, { numeric: true, caller: "otel.counterRate", label: "value" });
+      requireCol(frame, timeCol, { caller: "otel.counterRate", label: "time" });
+      const byCols = explicitBy ?? nonInferredEntityKeys(frame) ?? [];
+      for (const c of byCols) requireCol(frame, c, { caller: "otel.counterRate", label: "by" });
+      const timeRt = frameColsOf(frame).find((c) => c.name === timeCol)?.rt;
+      const isTime = timeRt?.kind === "time" || timeRt?.kind === "date";
+      const win = { ...(byCols.length ? { by: byCols } : {}), orderBy: [asc(timeCol)] };
+
+      const prevValTmp = "__otel_cr_prev_v";
+      const prevTsTmp = "__otel_cr_prev_t";
+      const nullF64 = lit(null, t.Nullable(t.Float64));
+
+      const staged = (frame as Frame<S>).untyped()
+        .assign((r) => ({
+          [prevValTmp]: r[valCol]!.cast(t.Float64).shift(1, win),
+          [prevTsTmp]: r[timeCol]!.shift(1, win),
+        }))
+        .assign((r) => {
+          const cur = r[valCol]!.cast(t.Float64);
+          const prev = r[prevValTmp]!.cast(t.Float64);
+          const curT = r[timeCol]!;
+          const prevT = r[prevTsTmp]!;
+          const isReset = prev.notNull().and(cur.lt(prev));
+          const increase = when(
+            [
+              [prev.isNull(), nullF64],
+              [cur.lt(prev), cur],
+            ],
+            cur.sub(prev),
+          );
+          const dtS = isTime
+            ? when(
+                [[prevT.isNull(), nullF64]],
+                (curT as unknown as { dt: { diff(o: unknown, u: string): Expr<TFloat, boolean> } }).dt
+                  .diff(prevT, "ms")
+                  .cast(t.Float64)
+                  .div(1000),
+              )
+            : when([[prevT.isNull(), nullF64]], curT.cast(t.Float64).sub(prevT.cast(t.Float64)));
+          return {
+            is_reset: isReset,
+            increase,
+            dt_s: dtS,
+          };
+        })
+        .assign((r) => {
+          const inc = r["increase"]!.cast(t.Float64);
+          const dt = r["dt_s"]!.cast(t.Float64);
+          return {
+            rate: when(
+              [[inc.notNull().and(dt.notNull()).and(dt.gt(0)), inc.div(dt).mul(scale)]],
+              nullF64,
+            ),
+          };
+        })
+        .drop(prevValTmp, prevTsTmp);
+
+      return withOptionalRoles(staged, {
+        measures: Object.freeze([
+          Object.freeze(["increase", additiveRole()] as const),
+          Object.freeze(["rate", nonAdditiveRole("Counter rate cannot be summed across uneven intervals.")] as const),
+          Object.freeze(["dt_s", nonAdditiveRole("Interval duration is not additive across series.", "s")] as const),
+        ]),
+      }) as unknown as Frame<CounterRateSchema<S>>;
+    }) as unknown as FrameFn<S, CounterRateSchema<S>>;
+  },
+);
+
+function parseHistogramQuantiles(raw: readonly number[] | undefined): readonly PackQuantileSpec[] {
+  const qs = raw ?? [0.5, 0.95, 0.99];
+  if (!Array.isArray(qs) || qs.length === 0) {
+    fail("E-TYPE", "otel.histogramQuantiles({ quantiles }) must be a non-empty array of numbers in (0, 1].");
+  }
+  const seen = new Set<string>();
+  const out: PackQuantileSpec[] = [];
+  for (const q of qs) {
+    if (typeof q !== "number" || !Number.isFinite(q) || q <= 0 || q > 1) {
+      fail("E-TYPE", `otel.histogramQuantiles() quantile must be in (0, 1], got ${String(q)}.`);
+    }
+    const pct = String(Math.round(q * 10000) / 100).replace(".", "_");
+    const label = `p${pct}`;
+    if (seen.has(label)) fail("E-TYPE", `Duplicate quantile ${String(q)} in otel.histogramQuantiles().`);
+    seen.add(label);
+    out.push({ q, label });
+  }
+  return out;
+}
+
+function interpExpr(
+  lower: Expr<TFloat, boolean>,
+  upper: Expr<TFloat, boolean>,
+  prevCum: Expr<TFloat, boolean>,
+  bucketCount: Expr<TFloat, boolean>,
+  target: Expr<TFloat, boolean>,
+  mode: "linear" | "exponential",
+): Expr<TFloat, boolean> {
+  const frac = target.sub(prevCum).div(bucketCount);
+  const linear = lower.add(upper.sub(lower).mul(frac));
+  if (mode === "exponential") {
+    return when(
+      [[bucketCount.gt(0).and(lower.gt(0)).and(upper.gt(0)), lower.mul(upper.div(lower).pow(frac))]],
+      when([[bucketCount.gt(0), linear]], lower),
+    );
+  }
+  return when([[bucketCount.gt(0), linear]], lower);
+}
+
+/**
+ * Compute linear or exponential quantile estimates from explicit-bounds OTel histograms.
+ * Supports both wide OTel array histograms (`explicit_bounds`, `bucket_counts`, optionally with static `bounds`)
+ * and Prometheus-style long row-per-bucket histograms (when `le` is provided).
+ * Zero `fn.*` escape hatches; round-trips through `loadPlan({ mode: "safe" })` with empty `allowFunctions`.
+ */
+export const histogramQuantiles: {
+  <
+    F extends FrameLike,
+    const Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
+    const By extends string | readonly string[] | undefined = undefined,
+  >(
+    frame: F,
+    opts?: HistogramQuantilesOptions<Quantiles, By>,
+  ): SameFrame<F, HistogramQuantilesSchema<SchemaOfFrame<F>, Quantiles, By>>;
+  <
+    S extends Schema = DynamicSchema,
+    const Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
+    const By extends string | readonly string[] | undefined = undefined,
+  >(
+    opts?: HistogramQuantilesOptions<Quantiles, By>,
+  ): FrameFn<S, HistogramQuantilesSchema<S, Quantiles, By>>;
+} = /* @__PURE__ */ dualFrame(
+  "otel.histogramQuantiles",
+  "boundsCol countsCol bounds le countCol minBound mode maxBuckets quantiles by",
+  <
+    S extends Schema = DynamicSchema,
+    const Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
+    const By extends string | readonly string[] | undefined = undefined,
+  >(
+    opts: HistogramQuantilesOptions<Quantiles, By> = {},
+  ): FrameFn<S, HistogramQuantilesSchema<S, Quantiles, By>> => {
+    const mode = opts.mode ?? "linear";
+    if (mode !== "linear" && mode !== "exponential") {
+      fail("E-TYPE", `otel.histogramQuantiles({ mode }) must be "linear" or "exponential", got ${JSON.stringify(mode)}.`);
+    }
+    const minBound = opts.minBound ?? 0;
+    if (typeof minBound !== "number" || !Number.isFinite(minBound)) {
+      fail("E-TYPE", `otel.histogramQuantiles({ minBound }) must be a finite number, got ${String(minBound)}.`);
+    }
+    const maxBuckets = opts.maxBuckets ?? 16;
+    if (!Number.isSafeInteger(maxBuckets) || maxBuckets < 1 || maxBuckets > 64) {
+      fail("E-TYPE", `otel.histogramQuantiles({ maxBuckets }) must be an integer in [1, 64], got ${String(maxBuckets)}.`);
+    }
+    const quantiles = parseHistogramQuantiles(opts.quantiles);
+    const byCols = byListOf(opts.by);
+    const staticBounds = opts.bounds;
+    if (staticBounds !== undefined) {
+      if (!Array.isArray(staticBounds) || staticBounds.length === 0) {
+        fail("E-TYPE", "otel.histogramQuantiles({ bounds }) must be a non-empty ascending array of finite numbers.");
+      }
+      for (let i = 0; i < staticBounds.length; i++) {
+        const b = staticBounds[i]!;
+        if (typeof b !== "number" || !Number.isFinite(b) || (i > 0 && b <= staticBounds[i - 1]!)) {
+          fail("E-TYPE", "otel.histogramQuantiles({ bounds }) must be strictly ascending finite numbers.");
+        }
+      }
+    }
+    const leCol = opts.le !== undefined ? ident(opts.le) : undefined;
+    const longCountCol = ident(opts.countCol ?? "count");
+    const boundsCol = ident(opts.boundsCol ?? "explicit_bounds");
+    const countsCol = ident(opts.countsCol ?? "bucket_counts");
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "otel.histogramQuantiles");
+      for (const c of byCols) requireCol(frame, c, { caller: "otel.histogramQuantiles", label: "by" });
+      const nullF64 = lit(null, t.Nullable(t.Float64));
+      const zeroF64 = lit(0, t.Float64);
+
+      if (leCol !== undefined) {
+        requireCol(frame, leCol, { numeric: true, caller: "otel.histogramQuantiles", label: "le" });
+        requireCol(frame, longCountCol, { numeric: true, caller: "otel.histogramQuantiles", label: "countCol" });
+        const grpKeys = [...byCols, leCol];
+        const win = { ...(byCols.length ? { by: byCols } : {}), orderBy: [asc(leCol)] };
+        const byBucket = (frame as Frame<S>).untyped()
+          .groupBy(grpKeys)
+          .agg((r) => ({ __hq_cnt: r[longCountCol]!.cast(t.Float64).sum() }))
+          .assign((r) => ({
+            __hq_cum: r["__hq_cnt"]!.cast(t.Float64).sum().cum(win),
+            __hq_prev_cum: r["__hq_cnt"]!.cast(t.Float64).sum().cum(win).sub(r["__hq_cnt"]!.cast(t.Float64)),
+            __hq_total: r["__hq_cnt"]!.cast(t.Float64).sum().over(byCols.length ? { by: byCols } : undefined),
+            __hq_prev_le: r[leCol]!.cast(t.Float64).shift(1, win).fillNull(minBound),
+          }));
+        const out = byBucket
+          .groupBy(byCols)
+          .agg((r) => {
+            const le = r[leCol]!.cast(t.Float64);
+            const prevLe = r["__hq_prev_le"]!.cast(t.Float64);
+            const cnt = r["__hq_cnt"]!.cast(t.Float64);
+            const cum = r["__hq_cum"]!.cast(t.Float64);
+            const prevCum = r["__hq_prev_cum"]!.cast(t.Float64);
+            const total = r["__hq_total"]!.cast(t.Float64);
+            const rec: Record<string, C.AggValue> = {
+              count: cnt.sum(),
+            };
+            for (const qc of quantiles) {
+              const target = total.mul(qc.q);
+              const val = interpExpr(prevLe, le, prevCum, cnt, target, mode);
+              rec[qc.label] = when(
+                [[total.gt(0).and(cum.ge(target)).and(prevCum.lt(target).or(target.eq(0))), val]],
+                nullF64,
+              ).min();
+            }
+            return rec;
+          });
+        const measures: (readonly [string, Measure])[] = [
+          Object.freeze(["count", additiveRole()] as const),
+          ...quantiles.map((qc) =>
+            Object.freeze([qc.label, nonAdditiveRole(`Histogram quantile ${qc.label} cannot be summed or averaged across groups.`)] as const),
+          ),
+        ];
+        const sorted = byCols.length ? (out as unknown as { sortBy(...s: unknown[]): Frame<DynamicSchema> }).sortBy(...byCols.map((c) => asc(c))) : out;
+        return withOptionalRoles(sorted, { measures: Object.freeze(measures) }) as unknown as Frame<HistogramQuantilesSchema<S, Quantiles, By>>;
+      }
+
+      requireCol(frame, countsCol, { caller: "otel.histogramQuantiles", label: "countsCol" });
+      if (staticBounds === undefined) {
+        requireCol(frame, boundsCol, { caller: "otel.histogramQuantiles", label: "boundsCol" });
+      }
+      const numBounds = staticBounds !== undefined ? staticBounds.length : maxBuckets;
+      const numCounts = staticBounds !== undefined ? staticBounds.length + 1 : maxBuckets + 1;
+      const base = (frame as Frame<S>).untyped();
+
+      const aggFn = (r: C.RowOf<DynamicSchema>) => {
+        const counts = r[countsCol] as unknown as { arr: { at(i: number): Expr<TFloat, boolean> } };
+        const rec: Record<string, C.AggValue> = {};
+        for (let i = 0; i < numCounts; i++) {
+          rec[`__hc_${i}`] = counts.arr.at(i + 1).cast(t.Float64).fillNull(0).sum();
+        }
+        if (staticBounds === undefined) {
+          const bounds = r[boundsCol] as unknown as { arr: { at(i: number): Expr<TFloat, boolean>; len(): Expr<TInt, boolean>; max(): Expr<TFloat, boolean> } };
+          rec["__hb_len"] = bounds.arr.len().cast(t.Float64).max();
+          rec["__hb_max"] = bounds.arr.max().cast(t.Float64).max();
+          for (let i = 0; i < numBounds; i++) {
+            rec[`__hb_${i}`] = bounds.arr.at(i + 1).cast(t.Float64).max();
+          }
+        }
+        return rec;
+      };
+
+      const grouped = byCols.length ? base.groupBy(byCols).agg(aggFn) : base.agg(aggFn);
+      const dropNames: string[] = [];
+      for (let i = 0; i < numCounts; i++) dropNames.push(`__hc_${i}`);
+      if (staticBounds === undefined) {
+        dropNames.push("__hb_len", "__hb_max");
+        for (let i = 0; i < numBounds; i++) dropNames.push(`__hb_${i}`);
+      }
+
+      const withQuantiles = grouped.assign((r) => {
+        const cnts: Expr<TFloat, boolean>[] = [];
+        const cums: Expr<TFloat, boolean>[] = [];
+        let running: Expr<TFloat, boolean> = zeroF64;
+        for (let i = 0; i < numCounts; i++) {
+          const c = r[`__hc_${i}`]!.cast(t.Float64).fillNull(0);
+          cnts.push(c);
+          running = running.add(c);
+          cums.push(running);
+        }
+        const total = running;
+        const bnds: Expr<TFloat, boolean>[] = [];
+        for (let i = 0; i < numBounds; i++) {
+          bnds.push(
+            staticBounds !== undefined
+              ? lit(staticBounds[i]!, t.Float64)
+              : r[`__hb_${i}`]!.cast(t.Float64).fillNull(0),
+          );
+        }
+        const bLen = staticBounds === undefined ? r["__hb_len"]!.cast(t.Float64).fillNull(0) : undefined;
+        const rec: Record<string, C.RowValue> = { count: total };
+        for (const qc of quantiles) {
+          const target = total.mul(qc.q);
+          const branches: [Expr<TBool, boolean>, Expr<TFloat, boolean>][] = [];
+          for (let i = 0; i < numBounds; i++) {
+            const lower = i === 0 ? lit(minBound, t.Float64) : bnds[i - 1]!;
+            const upper = bnds[i]!;
+            const prevCum = i === 0 ? zeroF64 : cums[i - 1]!;
+            const cond = bLen !== undefined
+              ? cums[i]!.ge(target).and(bLen.ge(i + 1))
+              : cums[i]!.ge(target);
+            branches.push([cond, interpExpr(lower, upper, prevCum, cnts[i]!, target, mode)]);
+          }
+          const lastBound = staticBounds !== undefined ? bnds[numBounds - 1]! : r["__hb_max"]!.cast(t.Float64);
+          rec[qc.label] = when([[total.le(0), nullF64]], when(branches, lastBound));
+        }
+        return rec;
+      }).drop(...dropNames);
+
+      const measures: (readonly [string, Measure])[] = [
+        Object.freeze(["count", additiveRole()] as const),
+        ...quantiles.map((qc) =>
+          Object.freeze([qc.label, nonAdditiveRole(`Histogram quantile ${qc.label} cannot be summed or averaged across groups.`)] as const),
+        ),
+      ];
+      const sorted = byCols.length ? (withQuantiles as unknown as { sortBy(...s: unknown[]): Frame<DynamicSchema> }).sortBy(...byCols.map((c) => asc(c))) : withQuantiles;
+      return withOptionalRoles(sorted, { measures: Object.freeze(measures) }) as unknown as Frame<HistogramQuantilesSchema<S, Quantiles, By>>;
+    }) as unknown as FrameFn<S, HistogramQuantilesSchema<S, Quantiles, By>>;
+  },
+);
+
 /** Namespace bundle mirroring `@chdf/chdf/packs/otel` named exports. */
 export const otel: OtelNamespace = /* @__PURE__ */ Object.freeze({
   traceRoles,
@@ -1447,4 +1850,6 @@ export const otel: OtelNamespace = /* @__PURE__ */ Object.freeze({
   serviceDependencies,
   logSummary,
   correlateLogs,
+  counterRate,
+  histogramQuantiles,
 });

@@ -97,8 +97,9 @@ import {
   validateRetryOptions,
   validateTraceparent,
 } from "./http-wire.ts";
+import { decodeCursor as decodeCursorImpl, encodeCursor as encodeCursorImpl } from "./cursor.ts";
 import { BYTE_SIZE, IS_DETACHED, ON_DETACH, WITH_META, type TableImpl } from "./result.ts";
-import { decodeRowBinary } from "./rowbinary.ts";
+import { createRowBinaryDecoder, decodeRowBinary } from "./rowbinary.ts";
 import { constantTimeEqualHex, hmacSha256Hex, sha256Hex } from "./sha256.ts";
 import { given, takes } from "./takes.ts";
 import {
@@ -137,6 +138,8 @@ export type {
   VerifyManifestSignatureOptions,
 };
 export type SealedEntry = SealedRouteEntry | SealedViewEntry | SealedDirectEntry;
+export const encodeCursor = /* @__PURE__ */ takes("encodeCursor", 1, encodeCursorImpl);
+export const decodeCursor = /* @__PURE__ */ takes("decodeCursor", 1, decodeCursorImpl);
 
 const TARGETS: readonly SealTarget[] = ["endpoints", "handlers", "views", "direct"];
 const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent cache retry params";
@@ -148,6 +151,8 @@ const ISO_INSTANT_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?
 const WIRE_UTC_INSTANT_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?$/;
 const DECIMAL_RE = /^-?\d+(?:\.\d+)?$/;
 const ARROW_MIME = "application/vnd.apache.arrow.stream";
+const JSON_MIME = "application/json";
+const NDJSON_MIME = "application/x-ndjson";
 const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
 const DEFAULT_CACHE_MAX_ENTRIES = 64;
 const DEFAULT_CACHE_MAX_BYTES = 16 * 1024 * 1024;
@@ -1796,7 +1801,12 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
               if (request.signal) request.signal.removeEventListener("abort", onOuter);
             };
 
-            if (!request.small && codec === "arrow_uncompressed" && arrow?.createBatchDecoder && res.body && typeof res.body.getReader === "function") {
+            if (
+              !request.small &&
+              ((codec === "arrow_uncompressed" && arrow?.createBatchDecoder) || codec === "row_binary") &&
+              res.body &&
+              typeof res.body.getReader === "function"
+            ) {
               keepCleanup = true;
               const liveRes = res;
               const reader = liveRes.body!.getReader();
@@ -2030,7 +2040,6 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
       fail("E-TYPE", "createSealedClient() cannot specify both idleTimeout and deprecated idleTimeoutMs.");
     }
     const cacheCfg = resolveCacheConfig(options.cache);
-    const allowArrow = options.arrow !== false;
     const transport =
       options.transport ??
       (options.url
@@ -2433,11 +2442,10 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
           const startMs = Date.now();
           const queryId = customQueryId ?? nextQueryId();
           const arrow = getArrowCodec();
-          const useChunkedArrow = allowArrow && arrow?.createBatchDecoder !== undefined;
           const req: TransportRequest = {
             queryId,
             query: sealedCall,
-            small: !useChunkedArrow,
+            small: false,
             ...(execOptions?.signal ? { signal: execOptions.signal } : {}),
             ...(execOptions?.headerTimeout !== undefined ? { headerTimeout: execOptions.headerTimeout } : {}),
             ...(execOptions?.timeout !== undefined ? { timeout: execOptions.timeout } : {}),
@@ -2512,23 +2520,23 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
             return;
           }
 
-          const chunks: Uint8Array[] = [];
+          const decoder = createRowBinaryDecoder(meta, expectedCols, budget?.maxResultRows);
           let totalBytes = 0;
+          let totalRows = 0;
           for await (const chunk of response.batches) {
             if (!chunk.length) continue;
             totalBytes += chunk.byteLength;
             if (budget?.maxResultBytes !== undefined && totalBytes > budget.maxResultBytes) {
               failResultBytesBudget(totalBytes, budget.maxResultBytes);
             }
-            chunks.push(chunk);
+            for (const batchTable of decoder.push(chunk)) {
+              totalRows += batchTable.numRows;
+              execOptions?.onProgress?.(Object.freeze({ source: "client", elapsedMs: Date.now() - startMs, rowsReceived: totalRows }));
+              if (batchTable.numRows > 0) yield batchTable;
+            }
           }
-          const table = decodeRowBinary(concatBytes(chunks), meta, expectedCols, budget?.maxResultRows);
-          verifyExpectedRowCount(sealedResponseMeta.get(response) ?? wireInfo, table.numRows);
-          if (budget?.maxResultRows !== undefined && table.numRows > budget.maxResultRows) {
-            failResultRowsBudget(table.numRows, budget.maxResultRows);
-          }
-          execOptions?.onProgress?.(Object.freeze({ source: "client", elapsedMs: Date.now() - startMs, rowsReceived: table.numRows }));
-          if (table.numRows > 0) yield table;
+          decoder.finish();
+          verifyExpectedRowCount(sealedResponseMeta.get(response) ?? wireInfo, totalRows);
         })();
       },
     );
@@ -3371,10 +3379,10 @@ export const createSealedHandler: (
       const omittedOptional = new Set<string>();
       const jsonValues: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
       let hasJsonValues = false;
-      let explicitFormat: "RowBinaryWithNamesAndTypes" | "ArrowStream" | undefined;
+      let explicitFormat: "RowBinaryWithNamesAndTypes" | "ArrowStream" | "json" | "ndjson" | undefined;
 
-      const parseFormatValue = (val: unknown): "RowBinaryWithNamesAndTypes" | "ArrowStream" => {
-        if (val !== "RowBinaryWithNamesAndTypes" && val !== "ArrowStream") {
+      const parseFormatValue = (val: unknown): "RowBinaryWithNamesAndTypes" | "ArrowStream" | "json" | "ndjson" => {
+        if (val !== "RowBinaryWithNamesAndTypes" && val !== "ArrowStream" && val !== "json" && val !== "ndjson") {
           fail("E-TYPE", `Unsupported format ${JSON.stringify(val)}.`);
         }
         return val;
@@ -3595,22 +3603,68 @@ export const createSealedHandler: (
         return jsonResponse(400, { code: "E-TYPE", message: err instanceof Error ? err.message : String(err) });
       }
 
-      // 3. Negotiate format (ArrowStream or RowBinaryWithNamesAndTypes via format/Accept, otherwise endpoint default).
-      let chosenFormat: "RowBinaryWithNamesAndTypes" | "ArrowStream" = endpoint.format;
-      if (allowArrow) {
-        if (explicitFormat) {
-          chosenFormat = explicitFormat;
-        } else {
-          const accept = (request.headers.get("accept") ?? "").toLowerCase();
-          if (accept.includes(ARROW_MIME)) chosenFormat = "ArrowStream";
-          else if (accept.includes("application/octet-stream")) chosenFormat = "RowBinaryWithNamesAndTypes";
+      // 3. Negotiate response format (ArrowStream, RowBinaryWithNamesAndTypes, json, or ndjson via format/Accept).
+      const negotiateAcceptFormat = (
+        acceptHeader: string,
+      ): "RowBinaryWithNamesAndTypes" | "ArrowStream" | "json" | "ndjson" | undefined => {
+        if (!acceptHeader) return undefined;
+        let bestQ = 0;
+        let bestPri = -1;
+        let bestFmt: "RowBinaryWithNamesAndTypes" | "ArrowStream" | "json" | "ndjson" | undefined;
+        const consider = (
+          fmt: "RowBinaryWithNamesAndTypes" | "ArrowStream" | "json" | "ndjson",
+          q: number,
+          pri: number,
+        ): void => {
+          if (q <= 0) return;
+          if (q > bestQ || (q === bestQ && pri > bestPri)) {
+            bestQ = q;
+            bestPri = pri;
+            bestFmt = fmt;
+          }
+        };
+        for (const rawPart of acceptHeader.split(",")) {
+          const segs = rawPart.trim().toLowerCase().split(";");
+          const media = segs[0]!.trim();
+          if (!media) continue;
+          let q = 1;
+          for (let i = 1; i < segs.length; i++) {
+            const p = segs[i]!.trim();
+            if (p.startsWith("q=")) {
+              const parsed = Number(p.slice(2).trim());
+              q = Number.isFinite(parsed) && parsed >= 0 && parsed <= 1 ? parsed : 0;
+              break;
+            }
+          }
+          if (media === ARROW_MIME) {
+            consider(allowArrow ? "ArrowStream" : "RowBinaryWithNamesAndTypes", q, 4);
+          } else if (media === "application/octet-stream") {
+            consider("RowBinaryWithNamesAndTypes", q, 3);
+          } else if (media === NDJSON_MIME || media === "application/ndjson") {
+            consider("ndjson", q, 2);
+          } else if (media === JSON_MIME) {
+            consider("json", q, 1);
+          }
         }
+        return bestFmt;
+      };
+
+      let responseFormat: "RowBinaryWithNamesAndTypes" | "ArrowStream" | "json" | "ndjson";
+      if (explicitFormat !== undefined) {
+        responseFormat = !allowArrow && explicitFormat === "ArrowStream" ? "RowBinaryWithNamesAndTypes" : explicitFormat;
       } else {
-        chosenFormat = "RowBinaryWithNamesAndTypes";
+        const negotiated = negotiateAcceptFormat(request.headers.get("accept") ?? "");
+        if (negotiated !== undefined) {
+          responseFormat = negotiated;
+        } else {
+          responseFormat = allowArrow ? endpoint.format : "RowBinaryWithNamesAndTypes";
+        }
       }
+      const upstreamFormat: "RowBinaryWithNamesAndTypes" | "ArrowStream" =
+        responseFormat === "ArrowStream" ? "ArrowStream" : "RowBinaryWithNamesAndTypes";
 
       const baseSql = endpoint.sql.replace(/\s+FORMAT\s+[A-Za-z0-9_]+\s*;?\s*$/i, "").replace(/;\s*$/, "");
-      const execSql = `${baseSql}\nFORMAT ${chosenFormat}`;
+      const execSql = `${baseSql}\nFORMAT ${upstreamFormat}`;
       const chParams = buildWireParamsForTarget(endpoint, sealedCall, true);
 
       if (request.signal?.aborted) {
@@ -3623,18 +3677,26 @@ export const createSealedHandler: (
       const hasTtl = ttl !== undefined && ttl > 0;
       const isCredentialed =
         authorize !== undefined || request.headers.has("authorization") || request.headers.has("cookie");
+      const contentTypeForFormat =
+        responseFormat === "ArrowStream"
+          ? ARROW_MIME
+          : responseFormat === "json"
+            ? `${JSON_MIME}; charset=utf-8`
+            : responseFormat === "ndjson"
+              ? `${NDJSON_MIME}; charset=utf-8`
+              : "application/octet-stream";
 
       const buildOkHeaders = (canCache: boolean, fwdHeaders: readonly (readonly [string, string])[]): Headers => {
         const h = new Headers();
         for (const [k, v] of fwdHeaders) h.set(k, v);
-        h.set("content-type", chosenFormat === "ArrowStream" ? ARROW_MIME : "application/octet-stream");
-        h.set("x-clickhouse-format", chosenFormat);
+        h.set("content-type", contentTypeForFormat);
+        h.set("x-clickhouse-format", upstreamFormat);
+        if (responseFormat === "json" || responseFormat === "ndjson") h.set("x-chdf-format", responseFormat);
         const allowHttpCache = canCache && authCache !== "no-store";
         h.set("cache-control", allowHttpCache ? `${isCredentialed ? "private" : "public"}, max-age=${ttl}` : "no-store");
-        const varyParts: string[] = [];
-        if (allowArrow) varyParts.push("Accept");
+        const varyParts: string[] = ["Accept"];
         if (isCredentialed || allowHttpCache) varyParts.push("Authorization", "Cookie");
-        if (varyParts.length) h.set("vary", varyParts.join(", "));
+        h.set("vary", varyParts.join(", "));
         if (authVary.length) mergeVaryHeader(h, authVary);
         return h;
       };
@@ -3653,7 +3715,7 @@ export const createSealedHandler: (
           varyNames.size > 0
             ? JSON.stringify([...varyNames].sort().map((h) => [h, request.headers.get(h)]))
             : "";
-        return `${endpoint.hash}\0${chosenFormat}\0${JSON.stringify(sealedCall.params)}\0${varyKey}`;
+        return `${endpoint.hash}\0${responseFormat}\0${JSON.stringify(sealedCall.params)}\0${varyKey}`;
       })();
       if (gwCacheKey !== undefined) {
         const hit = gwCache.get(gwCacheKey);
@@ -3963,13 +4025,56 @@ export const createSealedHandler: (
         const v = chRes.headers.get(name);
         if (v !== null) fwdHeaders.push([name, v]);
       }
+      const isJsonRest = isOk && responseFormat === "json";
+      const isNdjsonRest = isOk && responseFormat === "ndjson";
       const wantBufferCache =
         isOk &&
         method === "GET" &&
         hasTtl &&
         authCache !== "no-store" &&
         (cacheableGet === true || cacheableGet === "buffer" || gwCacheKey !== undefined);
+      const wantBufferBody = wantBufferCache || isJsonRest;
       const serverBuffered = finalSettings["wait_end_of_query"] === "1" || finalSettings["http_wait_end_of_query"] === "1";
+
+      const buildRbDecodeMeta = (): ResultMeta => {
+        const hdr = parseSummaryHeader(chRes.headers.get("x-clickhouse-summary"));
+        const rawQid = chRes.headers.get("x-clickhouse-query-id");
+        const qid = rawQid !== null && SERVER_QUERY_ID_RE.test(rawQid) ? rawQid : serverQueryId;
+        return Object.freeze({
+          queryId: qid,
+          planHash: endpoint.hash,
+          complete: "unknown" as const,
+          incomplete: Object.freeze({ reason: "unverified" as const }),
+          order: "arbitrary" as const,
+          approximate: Object.freeze([]),
+          cache: "none" as const,
+          advice: Object.freeze([]),
+          ...(hdr?.summary ? { stats: Object.freeze({ source: "server" as const, ...hdr.summary }) } : {}),
+          ledger: Object.freeze({ laws: Object.freeze([]), entries: Object.freeze([]) }),
+        });
+      };
+
+      const encodeRestPayload = (rbBytes: Uint8Array): Uint8Array<ArrayBuffer> => {
+        const rbMeta = buildRbDecodeMeta();
+        const tbl = decodeRowBinary(rbBytes, rbMeta);
+        if (isJsonRest) {
+          const payload = {
+            columns: tbl.columns.map((c) => ({ name: c.name, type: c.typeText })),
+            rows: tbl.toSerializableRows(),
+            rowCount: tbl.numRows,
+            meta: {
+              queryId: rbMeta.queryId,
+              endpoint: endpoint.alias,
+              hash: endpoint.hash,
+              format: "json",
+              ...(rbMeta.stats ? { stats: rbMeta.stats } : {}),
+            },
+          };
+          return encodeUtf8Buf(JSON.stringify(payload, (_k, v) => (typeof v === "bigint" ? v.toString() : v)));
+        }
+        const rows = tbl.toSerializableRows();
+        return encodeUtf8Buf(rows.length ? `${rows.map((r) => JSON.stringify(r)).join("\n")}\n` : "");
+      };
 
       const emitDone = (bytesCount: number, streamErr?: unknown): void => {
         if (!isOk || streamErr !== undefined) {
@@ -3998,9 +4103,9 @@ export const createSealedHandler: (
         }
       };
 
-      // Handler-side buffering for cacheable GET (compatible with strict readonly=1 profiles):
+      // Handler-side buffering for cacheable GET (and JSON REST envelope):
       // drains the full body up to maxResponseBytes and rejects mid-stream __exception__ blocks before returning HTTP 200.
-      if (wantBufferCache) {
+      if (wantBufferBody) {
         let buf: Uint8Array;
         let bufferedBytes = 0;
         let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -4141,10 +4246,26 @@ export const createSealedHandler: (
           });
         }
 
-        const bufCopy = new Uint8Array(buf.byteLength);
-        bufCopy.set(buf);
-        const resHeaders = buildOkHeaders(true, fwdHeaders);
-        if (gwCacheKey !== undefined) {
+        let bufCopy: Uint8Array<ArrayBuffer>;
+        if (isJsonRest || isNdjsonRest) {
+          try {
+            bufCopy = encodeRestPayload(buf);
+          } catch (err) {
+            emitAudit(onError, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 502, durationMs: Date.now() - startMs, bytes: buf.byteLength, error: err });
+            return jsonResponse(502, { code: err instanceof ChdfError ? err.code : "E-SERVER", message: exposeUpstreamErrors ? (err instanceof Error ? err.message : String(err)) : "Failed to encode query response." });
+          }
+          if (bufCopy.byteLength > maxResponseBytes) {
+            const err = responseBudgetErr();
+            emitAudit(onError, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 413, durationMs: Date.now() - startMs, bytes: bufCopy.byteLength, error: err });
+            return jsonResponse(413, { code: "E-BUDGET", message: `Buffered response exceeds maximum size of ${maxResponseBytes} bytes.` });
+          }
+        } else {
+          bufCopy = new Uint8Array(buf.byteLength);
+          bufCopy.set(buf);
+        }
+        const canCacheThis = wantBufferCache && authCache !== "no-store";
+        const resHeaders = buildOkHeaders(canCacheThis, fwdHeaders);
+        if (gwCacheKey !== undefined && wantBufferCache) {
           if (bufCopy.byteLength <= gwCacheCfg.maxBytes) {
             evictGwCache(gwCacheKey);
             gwCache.set(gwCacheKey, { status: chRes.status, body: bufCopy, fwdHeaders, expiresAt: Date.now() + ttl! * 1000 });
@@ -4169,6 +4290,163 @@ export const createSealedHandler: (
         h.set("cache-control", "no-store");
         return h;
       })();
+
+      if (isNdjsonRest) {
+        if (!chRes.headers.get("content-encoding")) {
+          const clHdr = chRes.headers.get("content-length");
+          if (clHdr !== null) {
+            const cl = Number(clHdr.trim());
+            if (Number.isFinite(cl) && cl > maxResponseBytes) {
+              if (totalTimer !== undefined) clearTimeout(totalTimer);
+              detachAbort();
+              const err = new ChdfError("E-BUDGET", `Streamed response exceeds maximum size of ${maxResponseBytes} bytes.`, { httpStatus: 413 });
+              fireKillQuery();
+              upstreamCtrl.abort(err);
+              try { await chRes.body?.cancel(err); } catch { /* ignore */ }
+              emitAudit(onError, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 413, durationMs: Date.now() - startMs, error: err });
+              return jsonResponse(413, { code: "E-BUDGET", message: err.message });
+            }
+          }
+        }
+        const excTag = chRes.headers.get("x-clickhouse-exception-tag");
+        const ndDecoder = createRowBinaryDecoder(buildRbDecodeMeta());
+        const rawNdBody = chRes.body;
+        if (!rawNdBody) {
+          if (totalTimer !== undefined) clearTimeout(totalTimer);
+          detachAbort();
+          const rbBuf = new Uint8Array(await chRes.arrayBuffer());
+          const outBytes = encodeRestPayload(rbBuf);
+          if (outBytes.byteLength > maxResponseBytes) {
+            const err = new ChdfError("E-BUDGET", `Streamed response exceeds maximum size of ${maxResponseBytes} bytes.`, { httpStatus: 413 });
+            emitAudit(onError, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 413, durationMs: Date.now() - startMs, bytes: outBytes.byteLength, error: err });
+            return jsonResponse(413, { code: "E-BUDGET", message: err.message });
+          }
+          emitDone(outBytes.byteLength);
+          return new Response(outBytes, { status: chRes.status, headers: resHeaders });
+        }
+        const ndReader = rawNdBody.getReader();
+        let ndTail: Uint8Array = new Uint8Array(0);
+        let ndInBytes = 0;
+        let ndOutBytes = 0;
+        let ndIdleTimer: ReturnType<typeof setTimeout> | undefined;
+        const clearNdIdle = (): void => {
+          if (ndIdleTimer !== undefined) {
+            clearTimeout(ndIdleTimer);
+            ndIdleTimer = undefined;
+          }
+        };
+        const cleanupNd = (): void => {
+          clearNdIdle();
+          if (totalTimer !== undefined) clearTimeout(totalTimer);
+          detachAbort();
+        };
+        const ndStream = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            for (;;) {
+              if (upstreamCtrl.signal.aborted || timedOutMsg !== undefined) {
+                cleanupNd();
+                const reason = timedOutMsg
+                  ? new ChdfError("E-TIMEOUT", timedOutMsg)
+                  : new ChdfError("E-ABORTED", "Client request aborted.");
+                emitDone(ndOutBytes, reason);
+                try { await ndReader.cancel(reason); } catch { /* ignore */ }
+                controller.error(reason);
+                return;
+              }
+              let idleTimedOut = false;
+              if (idleTimeoutMs !== undefined) {
+                clearNdIdle();
+                ndIdleTimer = setTimeout(() => {
+                  idleTimedOut = true;
+                  timedOutMsg ??= `Upstream response body stalled for ${idleTimeoutMs}ms.`;
+                  fireKillQuery();
+                  const err = new ChdfError("E-TIMEOUT", timedOutMsg);
+                  upstreamCtrl.abort(err);
+                  void ndReader.cancel(err).catch(() => {});
+                }, idleTimeoutMs);
+              }
+              try {
+                const { done, value } = await ndReader.read();
+                clearNdIdle();
+                if (idleTimedOut || timedOutMsg !== undefined || upstreamCtrl.signal.aborted) {
+                  cleanupNd();
+                  const finalErr = timedOutMsg !== undefined
+                    ? new ChdfError("E-TIMEOUT", timedOutMsg)
+                    : new ChdfError("E-ABORTED", "Client request aborted.");
+                  emitDone(ndOutBytes, finalErr);
+                  try { await ndReader.cancel(finalErr); } catch { /* ignore */ }
+                  controller.error(finalErr);
+                  return;
+                }
+                if (done) {
+                  const block = findExceptionBlock(ndTail, excTag);
+                  if (block) {
+                    cleanupNd();
+                    const err = new ChdfError("E-SERVER", exposeUpstreamErrors ? block.message : "Upstream query execution failed.", { httpStatus: 502 });
+                    emitDone(ndOutBytes, err);
+                    controller.error(err);
+                    return;
+                  }
+                  ndDecoder.finish();
+                  cleanupNd();
+                  emitDone(ndOutBytes);
+                  controller.close();
+                  return;
+                }
+                if (!value || !value.byteLength) continue;
+                ndInBytes += value.byteLength;
+                if (ndInBytes > maxResponseBytes) {
+                  const err = new ChdfError("E-BUDGET", `Streamed response exceeds maximum size of ${maxResponseBytes} bytes.`, { httpStatus: 413 });
+                  cleanupNd();
+                  fireKillQuery();
+                  upstreamCtrl.abort(err);
+                  try { await ndReader.cancel(err); } catch { /* ignore */ }
+                  emitDone(ndOutBytes, err);
+                  controller.error(err);
+                  return;
+                }
+                ndTail = appendTailBytes(ndTail, value);
+                const tables = ndDecoder.push(value);
+                if (tables.length === 0) continue;
+                const lines: string[] = [];
+                for (const tbl of tables) {
+                  for (const row of tbl.toSerializableRows()) lines.push(JSON.stringify(row));
+                }
+                if (lines.length === 0) continue;
+                const encoded = encodeUtf8Buf(`${lines.join("\n")}\n`);
+                ndOutBytes += encoded.byteLength;
+                if (ndOutBytes > maxResponseBytes) {
+                  const err = new ChdfError("E-BUDGET", `Streamed response exceeds maximum size of ${maxResponseBytes} bytes.`, { httpStatus: 413 });
+                  cleanupNd();
+                  fireKillQuery();
+                  upstreamCtrl.abort(err);
+                  try { await ndReader.cancel(err); } catch { /* ignore */ }
+                  emitDone(ndOutBytes, err);
+                  controller.error(err);
+                  return;
+                }
+                controller.enqueue(encoded);
+                return;
+              } catch (err) {
+                cleanupNd();
+                const finalErr =
+                  idleTimedOut || timedOutMsg !== undefined
+                    ? new ChdfError("E-TIMEOUT", timedOutMsg ?? "Upstream stream timed out.")
+                    : err;
+                emitDone(ndOutBytes, finalErr);
+                controller.error(finalErr);
+                return;
+              }
+            }
+          },
+          async cancel(reason) {
+            cleanupNd();
+            fireKillQuery();
+            try { await ndReader.cancel(reason); } catch { /* ignore */ }
+          },
+        });
+        return new Response(ndStream, { status: chRes.status, headers: resHeaders });
+      }
 
       const rawBody = chRes.body;
       if (!rawBody || (prefetchedErr && (!prefetchedErr.reader || prefetchedErr.done))) {

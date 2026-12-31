@@ -98,7 +98,7 @@ interface Finished {
   readonly readValue: (row: number) => unknown;
   readonly extraBuffers?: readonly ArrayBuffer[];
 }
-interface Reader { r(): void; z(): void; finish(count: number): Finished }
+interface Reader { r(): void; z(): void; mark(): void; rollback(): void; finish(count: number): Finished }
 
 const readOpt = (fin: Finished, row: number): unknown =>
   fin.validity && ((fin.validity[row >> 3]! >> (row & 7)) & 1) === 0 ? null : fin.readValue(row);
@@ -118,6 +118,9 @@ const INT_ARR = {
   uint8: Uint8Array, uint16: Uint16Array, uint32: Uint32Array, uint64: BigUint64Array,
 } as const;
 
+const NEED_MORE = Symbol("needMore");
+const EMPTY_BYTES = new Uint8Array(0);
+
 function truncated(why: string): never {
   fail("E-STREAM-TRUNCATED", `RowBinary stream truncated: ${why}.`);
 }
@@ -129,18 +132,30 @@ export interface DecodedRowBinary {
   readonly columns: readonly ColumnInit[];
 }
 
-/**
- * Decode a complete `RowBinaryWithNamesAndTypes` payload into lossless column initializers.
- * Throws `E-STREAM-TRUNCATED` on any truncated header, string, fixed value, or mid-row EOF.
- */
-export function decodeRowBinaryRaw(bytes: Uint8Array, maxRows?: number): DecodedRowBinary {
-  const end = bytes.length;
+export interface RowBinaryBatchDecoder {
+  push(chunk: Uint8Array): Table[];
+  finish(): Table[];
+}
+
+function createRowBinaryCore(onUnderflow: (why: string) => never) {
+  let bytes: Uint8Array = EMPTY_BYTES;
+  let end = 0;
   let p = 0;
+  let dv: DataView | undefined;
+
+  const setBuffer = (buf: Uint8Array): void => {
+    bytes = buf;
+    end = buf.length;
+    p = 0;
+    dv = undefined;
+  };
+
+  const view = (): DataView => (dv ??= new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength));
 
   const leb = (): number => {
     let value = 0, scale = 1;
     for (let shift = 0; shift < 56; shift += 7) {
-      if (p >= end) truncated("unexpected end while reading varint");
+      if (p >= end) onUnderflow("unexpected end while reading varint");
       const byte = bytes[p++]!;
       value += (byte & 127) * scale;
       if (byte < 128) return value;
@@ -151,25 +166,18 @@ export function decodeRowBinaryRaw(bytes: Uint8Array, maxRows?: number): Decoded
 
   const readHeaderString = (): string => {
     const len = leb();
-    if (p + len > end) truncated("header string extends past end of payload");
+    if (p + len > end) onUnderflow("header string extends past end of payload");
     const s = decodeUtf8Slice(bytes, p, p + len);
     p += len;
     return s;
   };
 
-  if (end === 0) truncated("empty payload (missing column count header)");
-  const colCount = leb();
-  const names = Array.from({ length: colCount }, readHeaderString);
-  const types = Array.from({ length: colCount }, readHeaderString);
-
-  let dv: DataView | undefined;
-  const view = (): DataView => (dv ??= new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength));
   const readU8 = (): number => {
-    if (p >= end) truncated("unexpected end in JSON value");
+    if (p >= end) onUnderflow("unexpected end in JSON value");
     return bytes[p++]!;
   };
   const readSpan = (n: number): number => {
-    if (p + n > end) truncated(`JSON value (${n} bytes)`);
+    if (p + n > end) onUnderflow(`JSON value (${n} bytes)`);
     const off = p;
     p += n;
     return off;
@@ -403,15 +411,22 @@ export function decodeRowBinaryRaw(bytes: Uint8Array, maxRows?: number): Decoded
     if (dtype.kind === "nullable") {
       const inner = makeReader(dtype.inner, typeStr);
       let validBits = new Uint8Array(128), n = 0, nullCount = 0;
+      let savedN = 0, savedNull = 0;
       const ensure = () => { if ((n >> 3) >= validBits.length) validBits = grow(validBits, (n >> 3) + 1); };
       return {
         r() {
-          if (p >= end) truncated(`missing null flag for ${typeStr}`);
+          if (p >= end) onUnderflow(`missing null flag for ${typeStr}`);
           ensure();
           if (bytes[p++]!) { nullCount++; n++; inner.z(); }
           else { validBits[n >> 3]! |= 1 << (n & 7); n++; inner.r(); }
         },
         z() { ensure(); nullCount++; n++; inner.z(); },
+        mark() { savedN = n; savedNull = nullCount; inner.mark(); },
+        rollback() {
+          while (n > savedN) { n--; validBits[n >> 3]! &= ~(1 << (n & 7)); }
+          nullCount = savedNull;
+          inner.rollback();
+        },
         finish(count) {
           const fin = inner.finish(count);
           const validity = nullCount > 0 ? validBits.slice(0, (count + 7) >> 3) : undefined;
@@ -421,11 +436,13 @@ export function decodeRowBinaryRaw(bytes: Uint8Array, maxRows?: number): Decoded
     }
 
     if (dtype.kind === "bool") {
-      let bits = new Uint8Array(128), n = 0;
+      let bits = new Uint8Array(128), n = 0, savedN = 0;
       const ensure = () => { if ((n >> 3) >= bits.length) bits = grow(bits, (n >> 3) + 1); };
       return {
-        r() { if (p >= end) truncated("Bool value"); ensure(); if (bytes[p++]!) bits[n >> 3]! |= 1 << (n & 7); n++; },
+        r() { if (p >= end) onUnderflow("Bool value"); ensure(); if (bytes[p++]!) bits[n >> 3]! |= 1 << (n & 7); n++; },
         z() { ensure(); n++; },
+        mark() { savedN = n; },
+        rollback() { while (n > savedN) { n--; bits[n >> 3]! &= ~(1 << (n & 7)); } },
         finish(count) {
           const packed = bits.slice(0, (count + 7) >> 3);
           return { storage: { kind: "bool", bits: packed }, nullCount: 0, readValue: (row) => ((packed[row >> 3]! >> (row & 7)) & 1) === 1 };
@@ -436,10 +453,11 @@ export function decodeRowBinaryRaw(bytes: Uint8Array, maxRows?: number): Decoded
     if (dtype.kind === "string") {
       const fixed = dtype.fixed;
       let offsets = new Int32Array(256), flat = new Uint8Array(fixed !== undefined ? Math.max(256, fixed * 64) : 1024), n = 0, total = 0;
+      let savedN = 0, savedTotal = 0;
       return {
         r() {
           const len = fixed ?? leb();
-          if (p + len > end) truncated(fixed !== undefined ? `FixedString(${fixed})` : `String of length ${len}`);
+          if (p + len > end) onUnderflow(fixed !== undefined ? `FixedString(${fixed})` : `String of length ${len}`);
           if (n + 1 >= offsets.length) offsets = grow(offsets, n + 2);
           if (total + len > flat.length) flat = grow(flat, total + len);
           flat.set(bytes.subarray(p, p + len), total);
@@ -450,6 +468,8 @@ export function decodeRowBinaryRaw(bytes: Uint8Array, maxRows?: number): Decoded
           if (fixed !== undefined) { if (total + fixed > flat.length) flat = grow(flat, total + fixed); total += fixed; }
           offsets[++n] = total;
         },
+        mark() { savedN = n; savedTotal = total; },
+        rollback() { n = savedN; total = savedTotal; },
         finish(count) {
           const finalOffsets = offsets.slice(0, count + 1), finalBytes = flat.slice(0, total);
           let cached: string[] | undefined;
@@ -469,6 +489,7 @@ export function decodeRowBinaryRaw(bytes: Uint8Array, maxRows?: number): Decoded
     if (dtype.kind === "json") {
       const typedPaths = parseJsonTypedPaths(dtype.text);
       let offsets = new Int32Array(256), flat = new Uint8Array(1024), n = 0, total = 0;
+      let savedN = 0, savedTotal = 0;
       const enc = (utf8Enc ??= new TextEncoder());
       return {
         r() {
@@ -483,6 +504,8 @@ export function decodeRowBinaryRaw(bytes: Uint8Array, maxRows?: number): Decoded
           if (n + 1 >= offsets.length) offsets = grow(offsets, n + 2);
           offsets[++n] = total;
         },
+        mark() { savedN = n; savedTotal = total; },
+        rollback() { n = savedN; total = savedTotal; },
         finish(count) {
           const finalOffsets = offsets.slice(0, count + 1), finalBytes = flat.slice(0, total);
           let cached: string[] | undefined;
@@ -504,6 +527,7 @@ export function decodeRowBinaryRaw(bytes: Uint8Array, maxRows?: number): Decoded
         ? [makeReader(dtype.item, `${typeStr} item`)]
         : [makeReader(dtype.key, `${typeStr} key`), makeReader(dtype.value, `${typeStr} value`)];
       let offsets = new Int32Array(256), n = 0, total = 0;
+      let savedN = 0, savedTotal = 0;
       return {
         r() {
           const len = leb();
@@ -513,6 +537,8 @@ export function decodeRowBinaryRaw(bytes: Uint8Array, maxRows?: number): Decoded
           offsets[++n] = total;
         },
         z() { if (n + 1 >= offsets.length) offsets = grow(offsets, n + 2); offsets[++n] = total; },
+        mark() { savedN = n; savedTotal = total; for (const c of children) c.mark(); },
+        rollback() { n = savedN; total = savedTotal; for (const c of children) c.rollback(); },
         finish(count) {
           const fins = children.map((c) => c.finish(total));
           const finalOffsets = offsets.slice(0, count + 1);
@@ -540,6 +566,8 @@ export function decodeRowBinaryRaw(bytes: Uint8Array, maxRows?: number): Decoded
       return {
         r() { for (const c of children) c.r(); },
         z() { for (const c of children) c.z(); },
+        mark() { for (const c of children) c.mark(); },
+        rollback() { for (const c of children) c.rollback(); },
         finish(count) {
           const fins = children.map((c) => c.finish(count));
           const extraBuffers = collectBuffers(fins);
@@ -630,31 +658,46 @@ export function decodeRowBinaryRaw(bytes: Uint8Array, maxRows?: number): Decoded
       return makeReader({ kind: "string" }, typeStr);
     }
 
-    let data = new Uint8Array(Math.max(256, width * 64)), n = 0;
+    let data = new Uint8Array(Math.max(256, width * 64)), n = 0, savedN = 0;
     return {
       r() {
-        if (p + width > end) truncated(`${typeStr} (${width} bytes)`);
+        if (p + width > end) onUnderflow(`${typeStr} (${width} bytes)`);
         if (n + width > data.length) data = grow(data, n + width);
         for (let i = 0; i < width; i++) data[n + i] = bytes[p + i]!;
         n += width; p += width;
       },
       z() { if (n + width > data.length) data = grow(data, n + width); n += width; },
+      mark() { savedN = n; },
+      rollback() { n = savedN; },
       finish(count) { return { ...build(data, count), nullCount: 0 }; },
     };
   };
 
-  const dtypes = types.map(parseDtype);
-  const readers = dtypes.map((dt, i) => makeReader(dt, types[i]!));
-  if (colCount === 0 && p < end) truncated("unexpected data after 0-column header");
-  let rows = 0;
-  while (p < end) {
-    for (let i = 0; i < colCount; i++) readers[i]!.r();
-    rows++;
-    if (maxRows !== undefined && rows > maxRows) failResultRowsBudget(rows, maxRows);
-  }
-  if (p !== end) truncated("payload ends inside a row");
+  const readHeader = (): { readonly colCount: number; readonly names: string[]; readonly types: string[] } => {
+    if (p >= end) onUnderflow("empty payload (missing column count header)");
+    const colCount = leb();
+    const names = Array.from({ length: colCount }, readHeaderString);
+    const types = Array.from({ length: colCount }, readHeaderString);
+    return { colCount, names, types };
+  };
 
-  const columns: ColumnInit[] = readers.map((reader, i) => {
+  return {
+    setBuffer,
+    getPos: () => p,
+    getEnd: () => end,
+    readHeader,
+    makeReader,
+  };
+}
+
+function finalizeColumns(
+  readers: readonly Reader[],
+  names: readonly string[],
+  types: readonly string[],
+  dtypes: readonly ChDtype[],
+  rows: number,
+): ColumnInit[] {
+  return readers.map((reader, i) => {
     const fin = reader.finish(rows);
     const info: ResultColumn = {
       name: names[i]!,
@@ -671,8 +714,121 @@ export function decodeRowBinaryRaw(bytes: Uint8Array, maxRows?: number): Decoded
       ...(fin.extraBuffers ? { extraBuffers: fin.extraBuffers } : {}),
     };
   });
+}
 
-  return { names, types, rows, columns };
+/**
+ * Decode a complete `RowBinaryWithNamesAndTypes` payload into lossless column initializers.
+ * Throws `E-STREAM-TRUNCATED` on any truncated header, string, fixed value, or mid-row EOF.
+ */
+export function decodeRowBinaryRaw(bytes: Uint8Array, maxRows?: number): DecodedRowBinary {
+  const core = createRowBinaryCore(truncated);
+  core.setBuffer(bytes);
+  const { colCount, names, types } = core.readHeader();
+  const dtypes = types.map(parseDtype);
+  const readers = dtypes.map((dt, i) => core.makeReader(dt, types[i]!));
+  if (colCount === 0 && core.getPos() < core.getEnd()) truncated("unexpected data after 0-column header");
+  let rows = 0;
+  while (core.getPos() < core.getEnd()) {
+    for (let i = 0; i < colCount; i++) readers[i]!.r();
+    rows++;
+    if (maxRows !== undefined && rows > maxRows) failResultRowsBudget(rows, maxRows);
+  }
+  if (core.getPos() !== core.getEnd()) truncated("payload ends inside a row");
+  return { names, types, rows, columns: finalizeColumns(readers, names, types, dtypes, rows) };
+}
+
+/**
+ * Create an incremental chunked `RowBinaryWithNamesAndTypes` decoder that yields immutable `Table`
+ * batches as soon as complete rows arrive across arbitrary byte boundaries (L4, L5, ADR 0240).
+ */
+export function createRowBinaryDecoder(
+  meta: ResultMeta,
+  expected?: readonly ResultColumn[],
+  maxRows?: number,
+): RowBinaryBatchDecoder {
+  const core = createRowBinaryCore(() => { throw NEED_MORE; });
+  let pending: Uint8Array = EMPTY_BYTES;
+  let headerParsed = false;
+  let colCount = 0;
+  let names: string[] = [];
+  let types: string[] = [];
+  let dtypes: ChDtype[] = [];
+  let finalMeta: ResultMeta = meta;
+  let totalRows = 0;
+
+  return {
+    push(chunk: Uint8Array): Table[] {
+      if (!chunk.length) return [];
+      let work: Uint8Array;
+      if (pending.length === 0) {
+        work = chunk;
+      } else {
+        work = new Uint8Array(pending.length + chunk.length);
+        work.set(pending, 0);
+        work.set(chunk, pending.length);
+      }
+      core.setBuffer(work);
+
+      if (!headerParsed) {
+        try {
+          const hdr = core.readHeader();
+          colCount = hdr.colCount;
+          names = hdr.names;
+          types = hdr.types;
+          dtypes = types.map(parseDtype);
+          const actualCols: ResultColumn[] = names.map((name, i) => ({ name, typeText: types[i]!, dtype: dtypes[i]! }));
+          const drift = computeSchemaDrift(expected, actualCols);
+          finalMeta = drift ? { ...meta, schemaDrift: drift } : meta;
+          headerParsed = true;
+        } catch (err) {
+          if (err === NEED_MORE) {
+            pending = work === chunk ? chunk.slice() : work;
+            return [];
+          }
+          throw err;
+        }
+      }
+
+      if (colCount === 0) {
+        if (core.getPos() < core.getEnd()) truncated("unexpected data after 0-column header");
+        pending = EMPTY_BYTES;
+        return [];
+      }
+
+      const readers = dtypes.map((dt, i) => core.makeReader(dt, types[i]!));
+      let batchRows = 0;
+      let consumedPos = core.getPos();
+
+      while (core.getPos() < core.getEnd()) {
+        for (let i = 0; i < colCount; i++) readers[i]!.mark();
+        try {
+          for (let i = 0; i < colCount; i++) readers[i]!.r();
+          batchRows++;
+          consumedPos = core.getPos();
+          if (maxRows !== undefined && totalRows + batchRows > maxRows) {
+            failResultRowsBudget(totalRows + batchRows, maxRows);
+          }
+        } catch (err) {
+          if (err === NEED_MORE) {
+            for (let i = 0; i < colCount; i++) readers[i]!.rollback();
+            break;
+          }
+          throw err;
+        }
+      }
+
+      pending = consumedPos < work.length ? work.slice(consumedPos) : EMPTY_BYTES;
+      if (batchRows === 0) return [];
+      totalRows += batchRows;
+      const columns = finalizeColumns(readers, names, types, dtypes, batchRows);
+      return [new TableImpl(batchRows, columns, finalMeta) as unknown as Table];
+    },
+    finish(): Table[] {
+      if (!headerParsed) truncated("empty or incomplete header before EOF");
+      if (pending.length > 0) truncated("payload ends inside a row");
+      return [];
+    },
+  };
 }
 
 /** Decode a `RowBinaryWithNamesAndTypes` payload into an immutable `Table`. */

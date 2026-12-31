@@ -21,6 +21,7 @@ import type * as C from "../spec/contracts.ts";
 import { catalog as catalogImpl } from "./catalog.ts";
 import { fnName, ident } from "./classify.ts";
 import { CONNECT_URL_OPTS, connectFromEnvImpl, connectImpl } from "./connect.ts";
+import { decodeCursor as decodeCursorImpl, encodeCursor as encodeCursorImpl } from "./cursor.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { Ex, ago as agoImpl, agoDate as agoDateImpl, all as allImpl, any as anyImpl, ascSpec, coalesce as coalesceImpl, concat as concatImpl, concatWs as concatWsImpl, count as countImpl, descSpec, dictGetImpl, greatest as greatestImpl, isDeferred, law as lawImpl, least as leastImpl, literal, now as nowImpl, nthValue as nthValueImpl, param as paramImpl, ranking, rawSql, serverCall, subqueryImpl, typeSpec, when as whenImpl, windowFunnel as windowFunnelImpl, windowSpec } from "./expr.ts";
 import { formatSql as formatSqlImpl } from "./format.ts";
@@ -141,6 +142,8 @@ export const parseSource = parseSourceImpl as unknown as typeof C.parseSource;
 export const ts = tsImpl as unknown as typeof C.ts;
 export const exact = exactImpl as unknown as typeof C.exact;
 export const formatSql = /* @__PURE__ */ takes("formatSql", "2 indent inlineParams params", formatSqlImpl) as unknown as typeof C.formatSql;
+export const encodeCursor = /* @__PURE__ */ takes("encodeCursor", 1, encodeCursorImpl) as unknown as typeof C.encodeCursor;
+export const decodeCursor = /* @__PURE__ */ takes("decodeCursor", 1, decodeCursorImpl) as unknown as typeof C.decodeCursor;
 
 export { ChdfError, wireParams };
 export type * from "../spec/contracts.ts";

@@ -968,6 +968,11 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "Table.toHtml": [() => new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }), { maxRows: 5 }],
     "LocalFrame.tail": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), 1, {}],
     "SemanticModel.withDerivedMeasures": [() => semModel, "listed", (m: Record<string, any>) => ({ doubled: m["rows"]!.mul(2) })],
+    encodeCursor: [() => lib, { ts: 1n }],
+    decodeCursor: [() => lib, chdf.encodeCursor({ ts: 1n })],
+    "Frame.after": [() => probe.sortBy("ts", "n"), { ts: param.optional("after_ts", t.DateTime64(3, "UTC")), n: param.optional("after_n", t.UInt32) }],
+    "Table.nextCursor": [() => new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }), ["n"]],
+    "LocalFrame.after": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never).sortBy("n"), { n: 1 }],
   };
   // chdf/guide lives in its own zero-runtime-dependency entry point (decisions 0022, 0100).
   const apart = new Set([

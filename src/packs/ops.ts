@@ -642,6 +642,55 @@ export type RefreshableViewHealthSchema<
       >
   : DynamicSchema;
 
+export interface ReplicaHealthOptions {
+  readonly maxDelaySeconds?: number;
+  readonly maxQueueSize?: number;
+  readonly onlyUnhealthy?: boolean;
+  readonly limit?: number;
+  readonly databaseCol?: string;
+  readonly tableCol?: string;
+  readonly isReadonlyCol?: string;
+  readonly isSessionExpiredCol?: string;
+  readonly futurePartsCol?: string;
+  readonly partsToCheckCol?: string;
+  readonly queueSizeCol?: string;
+  readonly insertsInQueueCol?: string;
+  readonly mergesInQueueCol?: string;
+  readonly absoluteDelayCol?: string;
+  readonly totalReplicasCol?: string;
+  readonly activeReplicasCol?: string;
+  readonly zookeeperExceptionCol?: string;
+}
+
+export interface DiskCacheHealthOptions {
+  readonly minFreeRatio?: number;
+  readonly onlyUnhealthy?: boolean;
+  readonly limit?: number;
+  readonly nameCol?: string;
+  readonly freeSpaceCol?: string;
+  readonly totalSpaceCol?: string;
+  readonly unreservedSpaceCol?: string;
+  readonly keepFreeSpaceCol?: string;
+  readonly typeCol?: string;
+  readonly cacheHitsCol?: string;
+  readonly cacheMissesCol?: string;
+}
+
+export interface DictionaryHealthOptions {
+  readonly staleAfterSeconds?: number;
+  readonly onlyUnhealthy?: boolean;
+  readonly limit?: number;
+  readonly databaseCol?: string;
+  readonly nameCol?: string;
+  readonly statusCol?: string;
+  readonly bytesAllocatedCol?: string;
+  readonly elementCountCol?: string;
+  readonly loadFactorCol?: string;
+  readonly loadingDurationCol?: string;
+  readonly lastUpdateCol?: string;
+  readonly lastExceptionCol?: string;
+}
+
 export interface OpsNamespace {
   readonly queryLogSummary: typeof queryLogSummary;
   readonly slowQueries: typeof slowQueries;
@@ -651,6 +700,9 @@ export interface OpsNamespace {
   readonly stuckMutations: typeof stuckMutations;
   readonly activeMerges: typeof activeMerges;
   readonly refreshableViewHealth: typeof refreshableViewHealth;
+  readonly replicaHealth: typeof replicaHealth;
+  readonly diskCacheHealth: typeof diskCacheHealth;
+  readonly dictionaryHealth: typeof dictionaryHealth;
 }
 
 // ---------------------------------------------------------------------------
@@ -1916,6 +1968,274 @@ export const refreshableViewHealth: {
     },
   );
 
+// ---------------------------------------------------------------------------
+// 8. Replica, Disk/Cache & Dictionary Health Monitors (ADR 0240)
+// ---------------------------------------------------------------------------
+
+/**
+ * Inspect ClickHouse `system.replicas` for readonly replicas, expired ZooKeeper/Keeper sessions,
+ * degraded active replica ratios, replication delay lag, and elevated queue sizes.
+ */
+export const replicaHealth: {
+  <F extends FrameLike>(frame: F, opts?: ReplicaHealthOptions): SameFrame<F, DynamicSchema>;
+  <S extends Schema = DynamicSchema>(opts?: ReplicaHealthOptions): FrameFn<S, DynamicSchema>;
+} = /* @__PURE__ */ dualFrame(
+  "ops.replicaHealth",
+  "maxDelaySeconds maxQueueSize onlyUnhealthy limit databaseCol tableCol isReadonlyCol isSessionExpiredCol futurePartsCol partsToCheckCol queueSizeCol insertsInQueueCol mergesInQueueCol absoluteDelayCol totalReplicasCol activeReplicasCol zookeeperExceptionCol",
+  <S extends Schema = DynamicSchema>(opts: ReplicaHealthOptions = {}): FrameFn<S, DynamicSchema> => {
+    const maxDelaySeconds = opts.maxDelaySeconds !== undefined
+      ? requireNonNegNumber(opts.maxDelaySeconds, "ops.replicaHealth", "maxDelaySeconds")
+      : 300;
+    const maxQueueSize = opts.maxQueueSize !== undefined
+      ? requireNonNegNumber(opts.maxQueueSize, "ops.replicaHealth", "maxQueueSize")
+      : 100;
+    const onlyUnhealthy = requireBool(opts.onlyUnhealthy, false, "ops.replicaHealth", "onlyUnhealthy");
+    const limit = requirePositiveInt(opts.limit, "ops.replicaHealth", "limit");
+
+    const dbCol = ident(opts.databaseCol ?? "database");
+    const tableCol = ident(opts.tableCol ?? "table");
+    const roCol = ident(opts.isReadonlyCol ?? "is_readonly");
+    const expCol = ident(opts.isSessionExpiredCol ?? "is_session_expired");
+    const qCol = ident(opts.queueSizeCol ?? "queue_size");
+    const delayCol = ident(opts.absoluteDelayCol ?? "absolute_delay");
+    const totalCol = ident(opts.totalReplicasCol ?? "total_replicas");
+    const activeCol = ident(opts.activeReplicasCol ?? "active_replicas");
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "ops.replicaHealth");
+      for (const c of [dbCol, tableCol, roCol, expCol, qCol, delayCol, totalCol, activeCol]) {
+        requireCol(frame, c, { caller: "ops.replicaHealth", label: c });
+      }
+      const futCol = optionalCol(frame, opts.futurePartsCol, "future_parts", { caller: "ops.replicaHealth", label: "futurePartsCol", numeric: true });
+      const checkCol = optionalCol(frame, opts.partsToCheckCol, "parts_to_check", { caller: "ops.replicaHealth", label: "partsToCheckCol", numeric: true });
+      const insQCol = optionalCol(frame, opts.insertsInQueueCol, "inserts_in_queue", { caller: "ops.replicaHealth", label: "insertsInQueueCol", numeric: true });
+      const mrgQCol = optionalCol(frame, opts.mergesInQueueCol, "merges_in_queue", { caller: "ops.replicaHealth", label: "mergesInQueueCol", numeric: true });
+      const zkExcCol = optionalCol(frame, opts.zookeeperExceptionCol, "zookeeper_exception", { caller: "ops.replicaHealth", label: "zookeeperExceptionCol" });
+
+      let out = (frame as Frame<S>).untyped()
+        .select((r) => {
+          const ro = r[roCol]!.cast(t.Float64).gt(0);
+          const exp = r[expCol]!.cast(t.Float64).gt(0);
+          const q = r[qCol]!.cast(t.Float64);
+          const delay = r[delayCol]!.cast(t.Float64);
+          const tot = r[totalCol]!.cast(t.Float64);
+          const act = r[activeCol]!.cast(t.Float64);
+          const isDegraded = act.lt(tot);
+          const isLagging = delay.gt(maxDelaySeconds);
+          const isQueueHigh = q.gt(maxQueueSize);
+          const rec: Record<string, C.RowValue> = {
+            database: r[dbCol]!,
+            table: r[tableCol]!,
+            is_readonly_flag: ro,
+            is_expired_flag: exp,
+            total_replicas: tot,
+            active_replicas: act,
+            replica_ratio: when([[tot.gt(0), act.div(tot)]], lit(0, t.Float64)),
+            queue_size: q,
+            absolute_delay: delay,
+            is_degraded: isDegraded,
+            is_lagging: isLagging,
+            is_queue_high: isQueueHigh,
+            is_unhealthy: ro.or(exp).or(isDegraded).or(isLagging).or(isQueueHigh),
+          };
+          if (futCol !== undefined) rec["future_parts"] = r[futCol]!.cast(t.Float64);
+          if (checkCol !== undefined) rec["parts_to_check"] = r[checkCol]!.cast(t.Float64);
+          if (insQCol !== undefined) rec["inserts_in_queue"] = r[insQCol]!.cast(t.Float64);
+          if (mrgQCol !== undefined) rec["merges_in_queue"] = r[mrgQCol]!.cast(t.Float64);
+          if (zkExcCol !== undefined) rec["zookeeper_exception"] = r[zkExcCol]!;
+          return rec;
+        });
+
+      if (onlyUnhealthy) out = out.filter((r) => r["is_unhealthy"]!);
+      out = withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze(["replica_ratio", nonAdditiveRole("Replica availability ratio cannot be summed or re-averaged.")] as const),
+          Object.freeze(["absolute_delay", nonAdditiveRole("Replication delay seconds cannot be summed across tables.", "s")] as const),
+          Object.freeze(["queue_size", additiveRole()] as const),
+          Object.freeze(["total_replicas", nonAdditiveRole("Replica topology counts are non-additive across tables.")] as const),
+          Object.freeze(["active_replicas", nonAdditiveRole("Active replica counts are non-additive across tables.")] as const),
+        ]),
+      });
+      out = sortBySpecs(out, [desc("is_unhealthy"), desc("absolute_delay"), desc("queue_size"), asc("database"), asc("table")]);
+      if (limit !== undefined) out = out.limit(limit);
+      return out;
+    }) as unknown as FrameFn<S, DynamicSchema>;
+  },
+);
+
+/**
+ * Inspect ClickHouse `system.disks` (and optional filesystem cache hit/miss counters)
+ * computing free/used/unreserved space ratios, low-space alerts, and optional `cache_hit_ratio`.
+ */
+export const diskCacheHealth: {
+  <F extends FrameLike>(frame: F, opts?: DiskCacheHealthOptions): SameFrame<F, DynamicSchema>;
+  <S extends Schema = DynamicSchema>(opts?: DiskCacheHealthOptions): FrameFn<S, DynamicSchema>;
+} = /* @__PURE__ */ dualFrame(
+  "ops.diskCacheHealth",
+  "minFreeRatio onlyUnhealthy limit nameCol freeSpaceCol totalSpaceCol unreservedSpaceCol keepFreeSpaceCol typeCol cacheHitsCol cacheMissesCol",
+  <S extends Schema = DynamicSchema>(opts: DiskCacheHealthOptions = {}): FrameFn<S, DynamicSchema> => {
+    const minFreeRatio = opts.minFreeRatio ?? 0.15;
+    if (typeof minFreeRatio !== "number" || !Number.isFinite(minFreeRatio) || minFreeRatio < 0 || minFreeRatio > 1) {
+      fail("E-TYPE", `ops.diskCacheHealth({ minFreeRatio }) must be in [0, 1], got ${String(minFreeRatio)}.`);
+    }
+    const onlyUnhealthy = requireBool(opts.onlyUnhealthy, false, "ops.diskCacheHealth", "onlyUnhealthy");
+    const limit = requirePositiveInt(opts.limit, "ops.diskCacheHealth", "limit");
+
+    const nameCol = ident(opts.nameCol ?? "name");
+    const freeCol = ident(opts.freeSpaceCol ?? "free_space");
+    const totalCol = ident(opts.totalSpaceCol ?? "total_space");
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "ops.diskCacheHealth");
+      for (const c of [nameCol, freeCol, totalCol]) {
+        requireCol(frame, c, { caller: "ops.diskCacheHealth", label: c });
+      }
+      const unresCol = optionalCol(frame, opts.unreservedSpaceCol, "unreserved_space", { caller: "ops.diskCacheHealth", label: "unreservedSpaceCol", numeric: true });
+      const keepCol = optionalCol(frame, opts.keepFreeSpaceCol, "keep_free_space", { caller: "ops.diskCacheHealth", label: "keepFreeSpaceCol", numeric: true });
+      const typeCol = optionalCol(frame, opts.typeCol, "type", { caller: "ops.diskCacheHealth", label: "typeCol" });
+      const hitsCol = optionalCol(frame, opts.cacheHitsCol, "cache_hits", { caller: "ops.diskCacheHealth", label: "cacheHitsCol", numeric: true });
+      const missesCol = optionalCol(frame, opts.cacheMissesCol, "cache_misses", { caller: "ops.diskCacheHealth", label: "cacheMissesCol", numeric: true });
+      const hasCache = hitsCol !== undefined && missesCol !== undefined;
+
+      let out = (frame as Frame<S>).untyped()
+        .select((r) => {
+          const free = r[freeCol]!.cast(t.Float64);
+          const tot = r[totalCol]!.cast(t.Float64);
+          const used = tot.sub(free);
+          const freeRatio = when([[tot.gt(0), free.div(tot)]], lit(0, t.Float64));
+          const usedRatio = when([[tot.gt(0), used.div(tot)]], lit(0, t.Float64));
+          const rec: Record<string, C.RowValue> = {
+            name: r[nameCol]!,
+            free_space: free,
+            total_space: tot,
+            used_space: used,
+            free_ratio: freeRatio,
+            used_ratio: usedRatio,
+            is_low_space: freeRatio.lt(minFreeRatio),
+          };
+          if (typeCol !== undefined) rec["type"] = r[typeCol]!;
+          if (unresCol !== undefined) {
+            const unres = r[unresCol]!.cast(t.Float64);
+            rec["unreserved_space"] = unres;
+            rec["unreserved_ratio"] = when([[tot.gt(0), unres.div(tot)]], lit(0, t.Float64));
+          }
+          if (keepCol !== undefined) rec["keep_free_space"] = r[keepCol]!.cast(t.Float64);
+          if (hasCache) {
+            const hits = r[hitsCol!]!.cast(t.Float64);
+            const misses = r[missesCol!]!.cast(t.Float64);
+            const all = hits.add(misses);
+            rec["cache_hits"] = hits;
+            rec["cache_misses"] = misses;
+            rec["cache_hit_ratio"] = when([[all.gt(0), hits.div(all)]], lit(null, t.Nullable(t.Float64)));
+          }
+          return rec;
+        });
+
+      if (onlyUnhealthy) out = out.filter((r) => r["is_low_space"]!);
+      out = withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze(["free_space", additiveRole({ unit: "bytes" })] as const),
+          Object.freeze(["total_space", additiveRole({ unit: "bytes" })] as const),
+          Object.freeze(["used_space", additiveRole({ unit: "bytes" })] as const),
+          Object.freeze(["free_ratio", nonAdditiveRole("Disk free ratio cannot be summed or re-averaged.")] as const),
+          Object.freeze(["used_ratio", nonAdditiveRole("Disk used ratio cannot be summed or re-averaged.")] as const),
+          ...(hasCache ? [Object.freeze(["cache_hit_ratio", nonAdditiveRole("Filesystem cache hit ratio cannot be summed or re-averaged.")] as const)] : []),
+        ]),
+      });
+      out = sortBySpecs(out, [desc("is_low_space"), asc("free_ratio"), asc("name")]);
+      if (limit !== undefined) out = out.limit(limit);
+      return out;
+    }) as unknown as FrameFn<S, DynamicSchema>;
+  },
+);
+
+/**
+ * Inspect ClickHouse `system.dictionaries` for load status, exceptions, allocated MiB,
+ * average bytes per element, and optional staleness.
+ */
+export const dictionaryHealth: {
+  <F extends FrameLike>(frame: F, opts?: DictionaryHealthOptions): SameFrame<F, DynamicSchema>;
+  <S extends Schema = DynamicSchema>(opts?: DictionaryHealthOptions): FrameFn<S, DynamicSchema>;
+} = /* @__PURE__ */ dualFrame(
+  "ops.dictionaryHealth",
+  "staleAfterSeconds onlyUnhealthy limit databaseCol nameCol statusCol bytesAllocatedCol elementCountCol loadFactorCol loadingDurationCol lastUpdateCol lastExceptionCol",
+  <S extends Schema = DynamicSchema>(opts: DictionaryHealthOptions = {}): FrameFn<S, DynamicSchema> => {
+    const staleAfterSeconds = opts.staleAfterSeconds !== undefined
+      ? requireNonNegNumber(opts.staleAfterSeconds, "ops.dictionaryHealth", "staleAfterSeconds")
+      : undefined;
+    const onlyUnhealthy = requireBool(opts.onlyUnhealthy, false, "ops.dictionaryHealth", "onlyUnhealthy");
+    const limit = requirePositiveInt(opts.limit, "ops.dictionaryHealth", "limit");
+
+    const dbCol = ident(opts.databaseCol ?? "database");
+    const nameCol = ident(opts.nameCol ?? "name");
+    const statusCol = ident(opts.statusCol ?? "status");
+    const bytesCol = ident(opts.bytesAllocatedCol ?? "bytes_allocated");
+    const elemCol = ident(opts.elementCountCol ?? "element_count");
+    const excCol = ident(opts.lastExceptionCol ?? "last_exception");
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "ops.dictionaryHealth");
+      for (const c of [dbCol, nameCol, statusCol, bytesCol, elemCol, excCol]) {
+        requireCol(frame, c, { caller: "ops.dictionaryHealth", label: c });
+      }
+      const lfCol = optionalCol(frame, opts.loadFactorCol, "load_factor", { caller: "ops.dictionaryHealth", label: "loadFactorCol", numeric: true });
+      const ldCol = optionalCol(frame, opts.loadingDurationCol, "loading_duration", { caller: "ops.dictionaryHealth", label: "loadingDurationCol", numeric: true });
+      const updCol = optionalCol(frame, opts.lastUpdateCol, "last_successful_update_time", { caller: "ops.dictionaryHealth", label: "lastUpdateCol" });
+
+      let out = (frame as Frame<S>).untyped()
+        .select((r) => {
+          const status = r[statusCol]!.cast(t.String);
+          const bytes = r[bytesCol]!.cast(t.Float64);
+          const elems = r[elemCol]!.cast(t.Float64);
+          const exc = r[excCol]!.cast(t.String);
+          const isLoaded = status.str.upper().eq("LOADED");
+          const hasExc = exc.ne("");
+          let isStale = lit(false, t.Bool) as Expr<TBool, boolean>;
+          const rec: Record<string, C.RowValue> = {
+            database: r[dbCol]!,
+            name: r[nameCol]!,
+            status,
+            is_loaded: isLoaded,
+            has_exception: hasExc,
+            bytes_allocated: bytes,
+            allocated_mib: bytes.div(1_048_576),
+            element_count: elems,
+            avg_bytes_per_element: when([[elems.gt(0), bytes.div(elems)]], lit(null, t.Nullable(t.Float64))),
+            last_exception: exc,
+          };
+          if (lfCol !== undefined) rec["load_factor"] = r[lfCol]!.cast(t.Float64);
+          if (ldCol !== undefined) rec["loading_duration"] = r[ldCol]!.cast(t.Float64);
+          if (updCol !== undefined) {
+            const upd = r[updCol]!;
+            const ageS = now().dt.diff(upd as never, "s").cast(t.Float64);
+            rec["last_successful_update_time"] = upd;
+            rec["last_update_age_s"] = ageS;
+            if (staleAfterSeconds !== undefined) {
+              isStale = ageS.gt(staleAfterSeconds);
+            }
+          }
+          rec["is_stale"] = isStale;
+          rec["is_unhealthy"] = isLoaded.not().or(hasExc).or(isStale);
+          return rec;
+        });
+
+      if (onlyUnhealthy) out = out.filter((r) => r["is_unhealthy"]!);
+      out = withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze(["bytes_allocated", additiveRole({ unit: "bytes" })] as const),
+          Object.freeze(["allocated_mib", additiveRole({ unit: "MiB" })] as const),
+          Object.freeze(["element_count", additiveRole()] as const),
+          Object.freeze(["avg_bytes_per_element", nonAdditiveRole("Average bytes per dictionary element cannot be re-averaged.")] as const),
+          ...(updCol !== undefined ? [Object.freeze(["last_update_age_s", nonAdditiveRole("Dictionary age cannot be summed across dictionaries.", "s")] as const)] : []),
+        ]),
+      });
+      out = sortBySpecs(out, [desc("is_unhealthy"), desc("has_exception"), desc("bytes_allocated"), asc("database"), asc("name")]);
+      if (limit !== undefined) out = out.limit(limit);
+      return out;
+    }) as unknown as FrameFn<S, DynamicSchema>;
+  },
+);
+
 /** ClickHouse `system.*` operational diagnostics pack (`@chdf/chdf/packs/ops`). */
 export const ops: OpsNamespace = /* @__PURE__ */ Object.freeze({
   queryLogSummary,
@@ -1926,4 +2246,7 @@ export const ops: OpsNamespace = /* @__PURE__ */ Object.freeze({
   stuckMutations,
   activeMerges,
   refreshableViewHealth,
+  replicaHealth,
+  diskCacheHealth,
+  dictionaryHealth,
 });

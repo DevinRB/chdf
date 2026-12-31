@@ -1837,6 +1837,36 @@
       "summary": "Stand up empty schema-identical databases and tables from a `CatalogSnapshot` against any `LocalConnection`, `Connection`, `Transport`, or `chdb` `Session` (`@chdf/chdf/ddl`).",
       "signature": "seedCatalog(conn, snapshot, { localEngines?, targetDatabase?, dryRun? }?)",
       "example": "await seedCatalog(localConn, snapshot)"
+    },
+    "encodeCursor": {
+      "summary": "Encode a flat keyset cursor map into a lossless URL-safe base64url token preserving `bigint`, `Date`, `DecimalValue`, `InstantValue`, and `DateValue` (L5, L10, ADR 0240).",
+      "signature": "encodeCursor(values)",
+      "example": "const token = encodeCursor({ ts: row.ts, id: row.id })"
+    },
+    "decodeCursor": {
+      "summary": "Decode a versioned base64url cursor token back to a flat plain object with lossless scalar types and prototype-pollution checks (L5, L10, L11, ADR 0240).",
+      "signature": "decodeCursor(token)",
+      "example": "const cur = decodeCursor(token)"
+    },
+    "sealedQueryKey": {
+      "summary": "Produce a deterministic, JSON-safe query key tuple for TanStack Query v5 and SWR from a sealed query alias/hash and params (`@chdf/chdf/react`, ADR 0240).",
+      "signature": "sealedQueryKey(id, params?)",
+      "example": "const key = sealedQueryKey(\"ordersByDay\", { tenant: \"acme\" })"
+    },
+    "sealedQueryOptions": {
+      "summary": "Create a structural query descriptor (`{ queryKey, queryFn }`) compatible with `@tanstack/react-query` v5 `queryOptions()` and SWR (`@chdf/chdf/react`).",
+      "signature": "sealedQueryOptions(client, id, params?, opts?)",
+      "example": "useQuery(sealedQueryOptions(client, \"ordersByDay\", { tenant: \"acme\" }, { staleTime: 30_000 }))"
+    },
+    "sealedInfiniteQueryOptions": {
+      "summary": "Create a structural cursor-pagination descriptor (`{ queryKey, initialPageParam, queryFn, getNextPageParam }`) compatible with `@tanstack/react-query` v5 `infiniteQueryOptions()` (`@chdf/chdf/react`).",
+      "signature": "sealedInfiniteQueryOptions(client, id, { params?, cursorKeys, mapCursorParams, initialPageParam? }, opts?)",
+      "example": "useInfiniteQuery(sealedInfiniteQueryOptions(client, \"eventsPage\", { cursorKeys: [\"ts\", \"id\"], mapCursorParams: (c) => c ? decodeCursor(c) : {} }))"
+    },
+    "createSealedResource": {
+      "summary": "Create a lazy, L10-pure Suspense / React 19 `use()` resource over a `SealedClient` that performs zero I/O until `.read()`, `.preload()`, or `.promise` access (`@chdf/chdf/react`).",
+      "signature": "createSealedResource(client, id, params?, { execOptions? }?)",
+      "example": "const resource = createSealedResource(client, \"ordersByDay\"); const table = resource.read()"
     }
   }
 }

@@ -140,6 +140,11 @@
       "types": "./dist/ddl.d.ts",
       "import": "./dist/ddl.js",
       "default": "./dist/ddl.js"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "import": "./dist/react.js",
+      "default": "./dist/react.js"
     }
   },
   "peerDependencies": {

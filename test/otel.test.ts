@@ -10,7 +10,9 @@ import { fromRows } from "../src/io.ts";
 import {
   apdex,
   correlateLogs,
+  counterRate,
   errorSpans,
+  histogramQuantiles,
   logRoles,
   logSummary,
   otel,
@@ -1152,3 +1154,77 @@ test("§5.6, L1, L10 [fixture]: (#676, decision 0228) otel.correlateLogs support
 
 
 
+
+test("L10, L15 [fixture]: (#717) otel.counterRate and otel.histogramQuantiles work dual-mode, safe-mode, and on LocalFrame", () => {
+  const counters = fromRows(
+    [
+      { service: "api", timestamp: "2026-01-01T00:00:00.000Z", value: 100 },
+      { service: "api", timestamp: "2026-01-01T00:00:10.000Z", value: 150 },
+      { service: "api", timestamp: "2026-01-01T00:00:20.000Z", value: 20 },
+    ],
+    { columns: { service: t.String, timestamp: t.DateTime64(3, "UTC"), value: t.Float64 } },
+  );
+  const crTbl = counterRate(
+    toLocal(counters).withRoles({ entityKeys: ["service"], eventTime: "timestamp", uniqueOrder: true }),
+    { by: "service", per: "second" },
+  ).sortBy("timestamp").collect();
+  assert.deepEqual(
+    crTbl.toObjects().map((r) => [r["increase"], r["rate"], r["is_reset"]]),
+    [
+      [null, null, false],
+      [50, 5, false],
+      [20, 2, true],
+    ],
+  );
+  assert.deepEqual(
+    toLocal(counters)
+      .withRoles({ entityKeys: ["service"], eventTime: "timestamp", uniqueOrder: true })
+      .pipe(otel.counterRate({ by: "service", per: "minute" }))
+      .sortBy("timestamp")
+      .collect()
+      .toObjects()
+      .map((r) => r["rate"]),
+    [null, 300, 120],
+  );
+
+  // Safe-mode IR round-trip (empty allowFunctions)
+  const crRef = tableRef("otel", "counters", { service: t.String, timestamp: t.DateTime64(3, "UTC"), value: t.Float64 })
+    .withRoles({ entityKeys: ["service"], eventTime: "timestamp", uniqueOrder: true });
+  const crPlan = crRef.pipe(counterRate({ by: "service" }));
+  assert.equal(planHash(loadPlan(crPlan.toIR(), { mode: "safe", allowFunctions: [] })), planHash(crPlan.toIR()));
+  assert.equal(crPlan.roles().roles.measures?.find(([k]) => k === "increase")?.[1].kind, "additive");
+  assert.equal(crPlan.roles().roles.measures?.find(([k]) => k === "rate")?.[1].kind, "nonAdditive");
+
+  // Histogram quantiles: wide static bounds (linear + exponential) and long le/count format
+  const wide = fromRows(
+    [{ service: "api", explicit_bounds: [10, 50, 100], bucket_counts: [2, 6, 2, 0] }],
+    { columns: { service: t.String, explicit_bounds: t.Array(t.Float64), bucket_counts: t.Array(t.UInt64) } },
+  );
+  const hqLin = histogramQuantiles(toLocal(wide), { bounds: [10, 50, 100], by: "service", quantiles: [0.5, 0.9] }).collect().one();
+  assert.equal(hqLin["count"], 10);
+  assert.equal(hqLin["p50"], 30);
+  assert.equal(hqLin["p90"], 75);
+
+  const hqExp = histogramQuantiles(toLocal(wide), { bounds: [10, 50, 100], mode: "exponential", minBound: 1, by: "service", quantiles: [0.5] }).collect().one();
+  assert.ok(Math.abs(Number(hqExp["p50"]) - Math.sqrt(10 * 50)) < 1e-6);
+
+  const long = fromRows(
+    [
+      { service: "api", le: 10, count: 2 },
+      { service: "api", le: 50, count: 6 },
+      { service: "api", le: 100, count: 2 },
+    ],
+    { columns: { service: t.String, le: t.Float64, count: t.Float64 } },
+  );
+  const hqLong = toLocal(long).pipe(otel.histogramQuantiles({ le: "le", countCol: "count", by: "service", quantiles: [0.5, 0.9] })).collect().one();
+  assert.equal(hqLong["count"], 10);
+  assert.equal(hqLong["p50"], 30);
+  assert.equal(hqLong["p90"], 75);
+
+  const histRef = tableRef("otel", "hist", { service: t.String, explicit_bounds: t.Array(t.Float64), bucket_counts: t.Array(t.UInt64) });
+  const hqPlan = histRef.pipe(histogramQuantiles({ bounds: [10, 50, 100], by: "service" }));
+  assert.equal(planHash(loadPlan(hqPlan.toIR(), { mode: "safe", allowFunctions: [] })), planHash(hqPlan.toIR()));
+  assert.throws(() => counterRate(crRef, { per: "day" as never }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => histogramQuantiles(histRef, { bounds: [50, 10] }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => histogramQuantiles(histRef, { mode: "cubic" as never }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+});

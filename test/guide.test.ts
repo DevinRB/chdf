@@ -327,6 +327,7 @@ test("§3.2: chdf/guide exports are isolated from core chdf", () => {
     "./io": { types: "./dist/io.d.ts", import: "./dist/io.js", default: "./dist/io.js" },
     "./mcp": { types: "./dist/mcp.d.ts", import: "./dist/mcp.js", default: "./dist/mcp.js" },
     "./ddl": { types: "./dist/ddl.d.ts", import: "./dist/ddl.js", default: "./dist/ddl.js" },
+    "./react": { types: "./dist/react.d.ts", import: "./dist/react.js", default: "./dist/react.js" },
   });
   assert.deepEqual(Object.keys(entry).sort(), ["functionDocs", "guide", "help", "lookupDoc", "searchDocs"]);
   for (const name of ["guide", "functionDocs", "lookupDoc", "searchDocs", "help"]) {
@@ -944,6 +945,7 @@ test("L10 [fixture]: (#622) docs.json fixes head/show/semanticOverlay drift, rem
     ["@chdf/chdf/io", "../src/io.ts"],
     ["@chdf/chdf/mcp", "../src/mcp.ts"],
     ["@chdf/chdf/ddl", "../src/ddl.ts"],
+    ["@chdf/chdf/react", "../src/react.ts"],
   ] as const;
   for (const [label, specPath] of subpaths) {
     const mod = (await import(specPath)) as Record<string, unknown>;
@@ -988,9 +990,9 @@ test("L10 [fixture]: (#671, M-35) guide() Option Shapes, pack-docs.json, and doc
   assert.ok(docsFile.helpers["summarize"]!.signature.includes("| summarize(spec) => FrameFn"));
   assert.ok(docsFile.helpers["rollup"]!.signature.includes("| rollup(spec?) => FrameFn"));
 
-  // 3. All 56 single-frame + 7 multi-frame dual-mode transforms in pack-docs.json document both direct and pipe forms
+  // 3. All 65 single-frame + 7 multi-frame dual-mode transforms in pack-docs.json document both direct and pipe forms
   const dualEntries = Object.entries(packDocsFile.packs).filter(([, entry]) => entry.signature.includes("=> FrameFn"));
-  assert.equal(dualEntries.length, 63, `expected 56 single-frame + 7 multi-frame dual-mode entries, got ${dualEntries.length}`);
+  assert.equal(dualEntries.length, 72, `expected 65 single-frame + 7 multi-frame dual-mode entries, got ${dualEntries.length}`);
   for (const [name, entry] of dualEntries) {
     assert.ok(entry.signature.includes(" | ("), `${name} dual-mode signature must include direct | curried forms: ${entry.signature}`);
   }

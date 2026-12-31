@@ -8,6 +8,7 @@ import type {
   ColType,
   Column,
   ColumnStorage,
+  CursorValue,
   DateTimePrecision,
   DateValue,
   DecimalValue,
@@ -29,6 +30,7 @@ import { getArrowCodec, getToLocal } from "./codec.ts";
 import { fail, notYet } from "./errors.ts";
 import { strict } from "./takes.ts";
 import { civilDate, formatDecimal, instantISO, isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
+import { encodeCursor, registerCursorFactories } from "./cursor.ts";
 import { DENO_INSPECT, INSPECT, JUPYTER_DISPLAY, formatColumnPreview, formatTableHtml, formatTableMarkdown, formatTablePreview, jupyterBundle, type TableMarkdownOptions, type TablePreviewOptions } from "./format.ts";
 
 const MAX_SAFE = 9_007_199_254_740_991n;
@@ -917,6 +919,32 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
     return codec.encode(this as unknown as Table);
   }
 
+  nextCursor(keys: readonly string[]): string | null {
+    checkDetached(this.#state);
+    if (!Array.isArray(keys) || keys.length === 0) {
+      fail("E-TYPE", "Table.nextCursor() requires a non-empty array of sort key column names.");
+    }
+    const cols: Column<ColType>[] = [];
+    for (const k of keys) {
+      if (typeof k !== "string" || !k) {
+        fail("E-TYPE", `Table.nextCursor() key names must be non-empty strings, got ${String(k)}.`);
+      }
+      cols.push(this.col(k as keyof S & string) as unknown as Column<ColType>);
+    }
+    if (this.#numRows === 0) return null;
+    const lastIdx = this.#numRows - 1;
+    const cursor: Record<string, CursorValue> = {};
+    for (let i = 0; i < keys.length; i++) {
+      Object.defineProperty(cursor, keys[i]!, {
+        value: cols[i]!.get(lastIdx) as CursorValue,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return encodeCursor(cursor);
+  }
+
   detach(): readonly ArrayBuffer[] {
     checkDetached(this.#state);
     const buffers = new Set<ArrayBuffer>();
@@ -994,8 +1022,15 @@ strict(TableImpl.prototype, {
   toMarkdown: "1 maxRows",
   toHtml: "1 maxRows showTypes maxColWidth",
   toArrow: 0,
+  nextCursor: 1,
   detach: 0,
   toString: "1 maxRows maxColWidth",
+});
+
+registerCursorFactories({
+  makeDecimal: (unscaled, scale) => new DecimalValueImpl(unscaled, scale),
+  makeInstant: (ticks, precision, tz) => new InstantValueImpl(ticks, precision as DateTimePrecision, tz),
+  makeDate: (days) => new DateValueImpl(days),
 });
 
 // ---- Pure Table serialization helpers (shared by TableImpl and src/io.ts; L5, L10, decision 0212) ----

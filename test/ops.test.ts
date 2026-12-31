@@ -10,11 +10,14 @@ import { fromRows } from "../src/io.ts";
 import {
   activeMerges,
   columnCompression,
+  dictionaryHealth,
+  diskCacheHealth,
   fullScanQueries,
   ops,
   partHealth,
   queryLogSummary,
   refreshableViewHealth,
+  replicaHealth,
   slowQueries,
   stuckMutations,
 } from "../src/packs/ops.ts";
@@ -1242,3 +1245,70 @@ test("§5.6, L1, L10 [fixture]: dual-mode ops transforms match pipe SQL, preserv
 
 
 
+
+test("L10, L15 [fixture]: (#717) ops.replicaHealth, ops.diskCacheHealth, and ops.dictionaryHealth work dual-mode, safe-mode, and on LocalFrame", () => {
+  const replicas = fromRows(
+    [
+      { database: "prod", table: "ok_tbl", is_readonly: 0, is_session_expired: 0, queue_size: 2, absolute_delay: 0, total_replicas: 3, active_replicas: 3 },
+      { database: "prod", table: "lag_tbl", is_readonly: 0, is_session_expired: 0, queue_size: 200, absolute_delay: 600, total_replicas: 3, active_replicas: 2 },
+    ],
+    {
+      columns: {
+        database: t.String,
+        table: t.String,
+        is_readonly: t.UInt8,
+        is_session_expired: t.UInt8,
+        queue_size: t.UInt32,
+        absolute_delay: t.UInt32,
+        total_replicas: t.UInt8,
+        active_replicas: t.UInt8,
+      },
+    },
+  );
+  const repRows = replicaHealth(toLocal(replicas), { maxDelaySeconds: 300, maxQueueSize: 100 }).collect().toObjects();
+  assert.equal(repRows[0]!["table"], "lag_tbl");
+  assert.equal(repRows[0]!["is_unhealthy"], true);
+  assert.equal(repRows[0]!["is_degraded"], true);
+  assert.equal(repRows[0]!["is_lagging"], true);
+  assert.equal(repRows[0]!["is_queue_high"], true);
+  assert.equal(repRows[1]!["is_unhealthy"], false);
+  assert.equal(toLocal(replicas).pipe(ops.replicaHealth({ onlyUnhealthy: true })).collect().numRows, 1);
+
+  const disks = fromRows(
+    [
+      { name: "default", free_space: 500, total_space: 1000, cache_hits: 80, cache_misses: 20 },
+      { name: "cold", free_space: 50, total_space: 1000, cache_hits: 10, cache_misses: 90 },
+    ],
+    { columns: { name: t.String, free_space: t.UInt64, total_space: t.UInt64, cache_hits: t.UInt64, cache_misses: t.UInt64 } },
+  );
+  const dskRows = diskCacheHealth(toLocal(disks), { minFreeRatio: 0.15 }).collect().toObjects();
+  assert.equal(dskRows[0]!["name"], "cold");
+  assert.equal(dskRows[0]!["is_low_space"], true);
+  assert.equal(dskRows[0]!["cache_hit_ratio"], 0.1);
+  assert.equal(dskRows[1]!["is_low_space"], false);
+  assert.equal(dskRows[1]!["cache_hit_ratio"], 0.8);
+
+  const dicts = fromRows(
+    [
+      { database: "default", name: "good_dict", status: "LOADED", bytes_allocated: 1_048_576, element_count: 1024, last_exception: "" },
+      { database: "default", name: "bad_dict", status: "FAILED", bytes_allocated: 0, element_count: 0, last_exception: "boom" },
+    ],
+    { columns: { database: t.String, name: t.String, status: t.String, bytes_allocated: t.UInt64, element_count: t.UInt64, last_exception: t.String } },
+  );
+  const dctRows = dictionaryHealth(toLocal(dicts)).collect().toObjects();
+  assert.equal(dctRows[0]!["name"], "bad_dict");
+  assert.equal(dctRows[0]!["is_unhealthy"], true);
+  assert.equal(dctRows[0]!["has_exception"], true);
+  assert.equal(dctRows[1]!["allocated_mib"], 1);
+  assert.equal(dctRows[1]!["avg_bytes_per_element"], 1024);
+  assert.equal(dctRows[1]!["is_unhealthy"], false);
+
+  // Safe-mode IR round-trip (empty allowFunctions)
+  const rRef = tableRef("system", "replicas", { database: t.String, table: t.String, is_readonly: t.UInt8, is_session_expired: t.UInt8, queue_size: t.UInt32, absolute_delay: t.UInt32, total_replicas: t.UInt8, active_replicas: t.UInt8 });
+  const dRef = tableRef("system", "disks", { name: t.String, free_space: t.UInt64, total_space: t.UInt64, cache_hits: t.UInt64, cache_misses: t.UInt64 });
+  const xRef = tableRef("system", "dictionaries", { database: t.String, name: t.String, status: t.String, bytes_allocated: t.UInt64, element_count: t.UInt64, last_exception: t.String });
+  for (const p of [rRef.pipe(replicaHealth()), dRef.pipe(diskCacheHealth()), xRef.pipe(dictionaryHealth())]) {
+    assert.equal(planHash(loadPlan(p.toIR(), { mode: "safe", allowFunctions: [] })), planHash(p.toIR()));
+  }
+  assert.throws(() => diskCacheHealth(dRef, { minFreeRatio: 2 }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+});
