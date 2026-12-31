@@ -2107,6 +2107,285 @@ test("§12.2, §12.5, L8, L11 [fixture]: #675 (decision 0227) CLI seal --server-
   }
 });
 
+test("§4.1, §4.6, L8, L10 [fixture]: (Wave B2 #707) chdf pull emits .d.ts by default, supports --no-types/--module/--merge/--watch/--ddl, preserves pulledAt, handles remote flags, and falls back to pure-TS --file inference", async () => {
+  const work = mkdtempSync(join(tmpdir(), "chdf-cli-b2-"));
+  try {
+    // 1. Offline --ddl emits catalog.json AND catalog.d.ts by default (with dictionary declarations)
+    const ddlPath = join(work, "schema.sql");
+    writeFileSync(
+      ddlPath,
+      [
+        "CREATE TABLE app.events (id UInt64, kind Enum8('a' = 1, 'b' = 2)) ENGINE = MergeTree ORDER BY id;",
+        "CREATE DICTIONARY app.labels (id UInt8, label String) PRIMARY KEY id SOURCE(NULL()) LAYOUT(FLAT()) LIFETIME(0);",
+      ].join("\n"),
+      "utf8",
+    );
+    const outJson = join(work, "catalog.json");
+    const defaultDts = join(work, "catalog.d.ts");
+    const io1 = captureIo();
+    assert.equal(await runCli(["pull", "--ddl", ddlPath, "--out", outJson], io1.io), 0, io1.err.join("\n"));
+    assert.ok(existsSync(outJson));
+    assert.ok(existsSync(defaultDts), "chdf pull must emit <out-stem>.d.ts by default");
+    const dtsText = readFileSync(defaultDts, "utf8");
+    assert.match(dtsText, /export type Chdf =/);
+    assert.match(dtsText, /export type ChdfDictionaries =/);
+
+    // 2. Stable pulledAt preserved when canonical schema content is unchanged (even without --now)
+    const firstSnap = JSON.parse(readFileSync(outJson, "utf8")) as CatalogSnapshot;
+    const pinnedSnap: CatalogSnapshot = { ...firstSnap, pulledAt: "2025-01-01T00:00:00Z" };
+    writeFileSync(outJson, `${JSON.stringify(pinnedSnap, null, 2)}\n`, "utf8");
+    const io2 = captureIo();
+    assert.equal(await runCli(["pull", "--ddl", ddlPath, "--out", outJson, "--json"], io2.io), 0, io2.err.join("\n"));
+    const res2 = JSON.parse(io2.out.join("\n")) as { ok: boolean; unchanged: boolean };
+    assert.equal(res2.ok, true);
+    assert.equal(res2.unchanged, true);
+    const afterSnap = JSON.parse(readFileSync(outJson, "utf8")) as CatalogSnapshot;
+    assert.equal(afterSnap.pulledAt, "2025-01-01T00:00:00Z", "unchanged pull must preserve existing pulledAt");
+
+    // 3. --no-types skips .d.ts emission; --types + --no-types fails with E-TYPE
+    const noTypesOut = join(work, "notypes.json");
+    const ioNoTypes = captureIo();
+    assert.equal(await runCli(["pull", "--ddl", ddlPath, "--out", noTypesOut, "--no-types"], ioNoTypes.io), 0, ioNoTypes.err.join("\n"));
+    assert.ok(existsSync(noTypesOut));
+    assert.equal(existsSync(join(work, "notypes.d.ts")), false);
+    const badConflict = captureIo();
+    assert.equal(await runCli(["pull", "--ddl", ddlPath, "--types", join(work, "x.d.ts"), "--no-types"], badConflict.io), 1);
+    assert.match(badConflict.err.join("\n"), /E-TYPE/);
+
+    // 4. --module without --out writes ONLY the self-contained catalog.ts module and passes strict TS check
+    const modDir = join(work, "mod");
+    const modPath = join(modDir, "catalog.ts");
+    const ioMod = captureIo();
+    assert.equal(await runCli(["pull", "--ddl", ddlPath, "--module", modPath, "--type-name", "AppCatalog"], ioMod.io), 0, ioMod.err.join("\n"));
+    assert.ok(existsSync(modPath));
+    assert.equal(existsSync(join(modDir, "catalog.json")), false);
+    assert.equal(existsSync(join(modDir, "catalog.d.ts")), false);
+    const modSrc = readFileSync(modPath, "utf8");
+    assert.match(modSrc, /export type AppCatalog =/);
+    assert.match(modSrc, /export type AppCatalogDictionaries =/);
+    assert.match(modSrc, /export const snapshot: CatalogSnapshot =/);
+    assert.match(modSrc, /export const db: Catalog<AppCatalog>\["db"\] =/);
+    assert.match(modSrc, /export function connectCatalog\(/);
+
+    const tsOpts = ts.convertCompilerOptionsFromJson(
+      {
+        target: "ES2022",
+        module: "ESNext",
+        moduleResolution: "Bundler",
+        strict: true,
+        noEmit: true,
+        noUnusedLocals: true,
+        noUnusedParameters: true,
+        baseUrl: modDir,
+        paths: { "@chdf/chdf": [resolve(ROOT, "src/index.ts")] },
+      },
+      modDir,
+    );
+    const prog = ts.createProgram([modPath], {
+      ...tsOpts.options,
+      skipLibCheck: true,
+      typeRoots: [resolve(ROOT, "node_modules/@types")],
+      types: ["node"],
+    });
+    const diags = ts.getPreEmitDiagnostics(prog, prog.getSourceFile(modPath)).map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n"));
+    assert.deepEqual(diags, [], `Generated catalog.ts failed strict TS check:\n${diags.join("\n")}`);
+
+    // 5. --merge preserves unrelated databases/tables
+    const ddl2 = join(work, "schema2.sql");
+    writeFileSync(ddl2, "CREATE TABLE billing.invoices (inv_id UInt64, total Float64) ENGINE = MergeTree ORDER BY inv_id;", "utf8");
+    const ioMerge = captureIo();
+    assert.equal(await runCli(["pull", "--ddl", ddl2, "--out", outJson, "--merge"], ioMerge.io), 0, ioMerge.err.join("\n"));
+    const mergedSnap = JSON.parse(readFileSync(outJson, "utf8")) as CatalogSnapshot;
+    assert.deepEqual(
+      mergedSnap.tables.map((tb) => `${tb.database}.${tb.table}`),
+      ["app.events", "billing.invoices"],
+    );
+    assert.equal(mergedSnap.dictionaries.length, 1);
+
+    // 6. --watch polls --ddl, picks up edits, and stops cleanly on AbortSignal
+    const watchDdl = join(work, "watch.sql");
+    const watchOut = join(work, "watch.json");
+    writeFileSync(watchDdl, "CREATE TABLE w.items (id UInt64) ENGINE = MergeTree ORDER BY id;", "utf8");
+    const ac = new AbortController();
+    const watchOutLines: string[] = [];
+    const watchIo: CliIo = {
+      signal: ac.signal,
+      stdout: (line) => {
+        watchOutLines.push(line);
+        if (watchOutLines.length === 1) {
+          writeFileSync(watchDdl, "CREATE TABLE w.items (id UInt64, qty Int32) ENGINE = MergeTree ORDER BY id;", "utf8");
+        } else {
+          ac.abort();
+        }
+      },
+      stderr: () => {},
+    };
+    const watchTimer = setTimeout(() => ac.abort(), 3000);
+    try {
+      const watchRc = await runCli(["pull", "--ddl", watchDdl, "--out", watchOut, "--watch", "20"], watchIo);
+      assert.equal(watchRc, 0);
+    } finally {
+      clearTimeout(watchTimer);
+    }
+    const watchedSnap = JSON.parse(readFileSync(watchOut, "utf8")) as CatalogSnapshot;
+    assert.deepEqual(watchedSnap.tables[0]!.columns.map((c) => c.name), ["id", "qty"]);
+
+    // 7. Pure-TS --file fallback (disableChdb: true) for CSV, TSV, JSON, JSONL, Arrow; Parquet errors with actionable hint
+    const csvFile = join(work, "trades.csv");
+    const tsvFile = join(work, "regions.tsv");
+    const jsonFile = join(work, "rows.json");
+    const jsonlFile = join(work, "events.jsonl");
+    const arrowFile = join(work, "frame.arrow");
+    const parquetFile = join(work, "trades.parquet");
+    writeFileSync(csvFile, "id,symbol,price\n1,AAPL,185.5\n2,MSFT,420.0\n", "utf8");
+    writeFileSync(tsvFile, "code\tlabel\nUS\tUnited States\nGB\tUnited Kingdom\n", "utf8");
+    writeFileSync(jsonFile, JSON.stringify([{ id: 1, ok: true }, { id: 2, ok: false }]), "utf8");
+    writeFileSync(jsonlFile, '{"id":1,"msg":"hi"}\n{"id":2,"msg":"bye"}\n', "utf8");
+    writeFileSync(parquetFile, "PAR1", "utf8");
+
+    const { fromCsv } = await import("../src/io.ts");
+    const arrowBytes = fromCsv("id,val\n1,10.5\n2,20.0\n").toArrow();
+    writeFileSync(arrowFile, arrowBytes);
+
+    for (const [srcFile, expectedCols] of [
+      [csvFile, ["id", "symbol", "price"]],
+      [tsvFile, ["code", "label"]],
+      [jsonFile, ["id", "ok"]],
+      [jsonlFile, ["id", "msg"]],
+      [arrowFile, ["id", "val"]],
+    ] as const) {
+      const targetOut = `${srcFile}.catalog.json`;
+      const fbIo = captureIo();
+      const rc = await runCli(["pull", "--file", srcFile, "--out", targetOut], { ...fbIo.io, disableChdb: true });
+      assert.equal(rc, 0, `${srcFile} fallback failed: ${fbIo.err.join("\n")}`);
+      const fbSnap = JSON.parse(readFileSync(targetOut, "utf8")) as CatalogSnapshot;
+      assert.deepEqual(fbSnap.tables[0]!.columns.map((c) => c.name), expectedCols);
+      assert.ok(existsSync(targetOut.replace(/\.json$/, ".d.ts")));
+    }
+
+    const pqIo = captureIo();
+    assert.equal(await runCli(["pull", "--file", parquetFile, "--out", join(work, "pq.json")], { ...pqIo.io, disableChdb: true }), 1);
+    assert.match(pqIo.err.join("\n"), /E-CAPABILITY.*chdb.*--url/s);
+
+    // 8. Remote source flags route DESCRIBE SQL safely via --url mock server (L8) & reject conflicting combos
+    const encStr = (s: string) => {
+      const b = Buffer.from(s, "utf8");
+      return Buffer.concat([Buffer.from([b.length]), b]);
+    };
+    const seenSql: string[] = [];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const body = Buffer.concat(chunks).toString("utf8");
+        seenSql.push(body);
+        res.writeHead(200, { "content-type": "application/octet-stream" });
+        if (/SELECT version\(\)/i.test(body)) {
+          // PROBE_SQL: v String, tz String, settings Array(Tuple(String, String, UInt8))
+          res.end(
+            Buffer.concat([
+              Buffer.from([3]),
+              encStr("v"), encStr("tz"), encStr("settings"),
+              encStr("String"), encStr("String"), encStr("Array(Tuple(String, String, UInt8))"),
+              encStr("26.8.1"), encStr("UTC"), Buffer.from([0]),
+            ]),
+          );
+          return;
+        }
+        if (/FROM system\.tables/i.test(body)) {
+          res.end(
+            Buffer.concat([
+              Buffer.from([11]),
+              ...["database", "name", "engine", "comment", "sorting_key", "primary_key", "partition_key", "sampling_key", "rows", "bytes", "definition"].map(encStr),
+              ...Array.from({ length: 11 }, () => encStr("String")),
+            ]),
+          );
+          return;
+        }
+        if (/FROM system\.columns/i.test(body)) {
+          res.end(
+            Buffer.concat([
+              Buffer.from([12]),
+              ...["database", "table", "name", "ordinal", "type", "comment", "default_kind", "sorting", "primary", "partition", "sampling", "compressed"].map(encStr),
+              ...Array.from({ length: 12 }, () => encStr("String")),
+            ]),
+          );
+          return;
+        }
+        if (/DESCRIBE/i.test(body)) {
+          res.end(
+            Buffer.concat([
+              Buffer.from([2]),
+              encStr("name"), encStr("type"),
+              encStr("String"), encStr("String"),
+              encStr("id"), encStr("UInt64"),
+            ]),
+          );
+          return;
+        }
+        // system.functions / system.aggregate_function_combinators / fallback
+        res.end(
+          Buffer.concat([
+            Buffer.from([1]),
+            encStr("name"),
+            encStr("String"),
+          ]),
+        );
+      });
+    });
+    await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", () => resolveListen()));
+    try {
+      const addr = server.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      const mockUrl = `http://127.0.0.1:${port}`;
+      const cases: readonly (readonly [string[], RegExp])[] = [
+        [["--s3", "s3://my-bucket/events/part'0.parquet", "--nosign"], /s3\('s3:\/\/my-bucket\/events\/part\\'0\.parquet', NOSIGN, 'Parquet'\)/],
+        [["--r2", "r2://acct123/my-bucket/data/*.parquet", "--named-collection", "r2_creds"], /s3\(r2_creds, url = 'https:\/\/acct123\.r2\.cloudflarestorage\.com\/my-bucket\/data\/\*\.parquet'\)/],
+        [["--gcs", "gs://my-gcs/events.parquet", "--nosign"], /s3\('https:\/\/storage\.googleapis\.com\/my-gcs\/events\.parquet', NOSIGN, 'Parquet'\)/],
+        [["--iceberg", "https://lake.example/warehouse/orders", "--nosign"], /iceberg\('https:\/\/lake\.example\/warehouse\/orders', NOSIGN\)/],
+        [["--delta-lake", "https://lake.example/delta/orders", "--nosign"], /deltaLake\('https:\/\/lake\.example\/delta\/orders', NOSIGN\)/],
+        [["--source-url", "https://example.com/data.csv"], /url\('https:\/\/example\.com\/data\.csv', 'CSVWithNames'\)/],
+      ];
+      for (const [srcArgs, sqlPat] of cases) {
+        seenSql.length = 0;
+        const outFile = join(work, `remote-${srcArgs[0]!.slice(2)}.json`);
+        const rIo = captureIo();
+        const rc = await runCli(["pull", ...srcArgs, "--url", mockUrl, "--out", outFile], rIo.io);
+        assert.equal(rc, 0, `${srcArgs.join(" ")} failed: ${rIo.err.join("\n")}`);
+        const descSql = seenSql.find((s) => /DESCRIBE/i.test(s)) ?? "";
+        assert.match(descSql, sqlPat, `unexpected DESCRIBE SQL for ${srcArgs.join(" ")}: ${descSql}`);
+        const rSnap = JSON.parse(readFileSync(outFile, "utf8")) as CatalogSnapshot;
+        assert.equal(rSnap.tables[0]?.columns[0]?.name, "id");
+        assert.ok(existsSync(outFile.replace(/\.json$/, ".d.ts")));
+      }
+    } finally {
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    }
+
+    // Verify mutually exclusive remote flags reject cleanly with E-TYPE
+    const multiRemote = captureIo();
+    assert.equal(await runCli(["pull", "--s3", "s3://b/a.parquet", "--gcs", "gs://b/a.parquet"], multiRemote.io), 1);
+    assert.match(multiRemote.err.join("\n"), /E-TYPE.*multiple remote source flags/);
+    const conflictAuth = captureIo();
+    assert.equal(await runCli(["pull", "--s3", "s3://b/a.parquet", "--named-collection", "nc", "--nosign"], conflictAuth.io), 1);
+    assert.match(conflictAuth.err.join("\n"), /E-TYPE.*--named-collection/);
+    const ddlWithUrl = captureIo();
+    assert.equal(await runCli(["pull", "--ddl", ddlPath, "--url", "http://127.0.0.1:8123"], ddlWithUrl.io), 1);
+    assert.match(ddlWithUrl.err.join("\n"), /E-TYPE.*--ddl/);
+
+    // Verify help text advertises all new Wave B2 flags
+    const helpIo = captureIo();
+    assert.equal(await runCli(["pull", "--help"], helpIo.io), 0);
+    const helpText = helpIo.out.join("\n");
+    for (const flag of ["--no-types", "--module", "--merge", "--watch", "--ddl", "--s3", "--r2", "--gcs", "--iceberg", "--delta-lake", "--source-url"]) {
+      assert.ok(helpText.includes(flag), `chdf pull --help missing ${flag}`);
+    }
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+
 
 
 

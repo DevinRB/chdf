@@ -16,7 +16,7 @@
 // constraint that names a column the pulling identity cannot read is dropped,
 // and so is the domain it would declare: `shownConstraints`.
 
-import type { Catalog, CatalogSnapshot, CatalogTypes, ChDtype, ColumnInfo, ConstraintInfo, DictionaryInfo, Domain, DomainSource, Field, ProjectionInfo, RoleOverlay, Roles, SemanticTable, SkipIndexInfo, TableInfo, TableSemanticsOverlay } from "../spec/contracts.ts";
+import type { Catalog, CatalogSnapshot, CatalogTypes, ChDtype, ColumnInfo, ConstraintInfo, DictionaryInfo, Domain, DomainSource, Field, Observations, ProjectionInfo, RoleOverlay, Roles, SemanticTable, SkipIndexInfo, TableInfo, TableSemanticsOverlay } from "../spec/contracts.ts";
 import { catalog, specOf, versionOf } from "./catalog.ts";
 import { typeText } from "./classify.ts";
 import { parseDtype } from "./dtype.ts";
@@ -1620,6 +1620,9 @@ function tableJsDoc(table: TableInfo): string {
     } else {
       lines.push("View");
     }
+    if (meta?.parameters?.length) {
+      lines.push(`Parameters: ${meta.parameters.map(([pName, pType]) => escapeJsDocInline(`${pName}: ${pType}`)).join(", ")}`);
+    }
     if (meta?.sources?.length) {
       lines.push(`Sources: ${meta.sources.map((s) => escapeJsDocInline(`${s.database}.${s.table}`)).join(", ")}`);
     }
@@ -1815,29 +1818,96 @@ export function isValidTsTypeName(name: string): boolean {
   return typeof name === "string" && TS_TYPE_NAME_RE.test(name) && !RESERVED_TS_TYPE_NAMES.has(name);
 }
 
-/**
- * The static types of a snapshot (contracts: `CatalogTypes`), as the text of a module that exports
- * the type `name`: what `catalog<name>(snapshot)` is given. `contracts` is where the contracts'
- * types are imported from. A closed domain is a union the compiler enforces; a declared or observed
- * list is a union that suggests (spec §4.4, decision 0119). When any table carries named measures,
- * derived dimensions, or declared relations, also emits `<name>Semantics` for `createModel<name, nameSemantics>`
- * (decision 0082, 0192). Pass `{ functions: true }` to also emit `<name>Functions` from `snapshot.functions`.
- */
-export function typesOf(
+export interface PullTypesOptions {
+  readonly docs?: boolean;
+  readonly functions?: boolean;
+  readonly observed?: boolean;
+}
+
+export interface EmitTypesOptions extends PullTypesOptions {
+  readonly typeName?: string;
+  readonly contracts?: string;
+}
+
+export interface ModuleOfOptions extends EmitTypesOptions {}
+
+function dictionaryJsDoc(dict: DictionaryInfo, indent: string): string {
+  const header = [`\`${escapeJsDocInline(`${dict.database}.${dict.name}`)}\``, "Dictionary"];
+  if (dict.keys.length) {
+    header.push(`keys: ${dict.keys.map(([k, ty]) => escapeJsDocInline(`${k} (${ty})`)).join(", ")}`);
+  }
+  const lines = [header.join(" · "), ...splitCommentLines(dict.comment)];
+  return formatJsDocBlock(lines, indent);
+}
+
+function resolveTypesArgs(
+  nameOrOptions?: string | EmitTypesOptions,
+  contracts?: string,
+  options?: PullTypesOptions,
+): {
+  readonly name: string;
+  readonly contractsSpec: string;
+  readonly docs: boolean;
+  readonly functions: boolean;
+  readonly observed: boolean;
+} {
+  if (typeof nameOrOptions === "string") {
+    return {
+      name: nameOrOptions,
+      contractsSpec: contracts ?? "@chdf/chdf",
+      docs: options?.docs === true,
+      functions: options?.functions === true,
+      observed: options?.observed === true,
+    };
+  }
+  const opts = nameOrOptions ?? {};
+  return {
+    name: opts.typeName ?? "Chdf",
+    contractsSpec: opts.contracts ?? "@chdf/chdf",
+    docs: opts.docs ?? true,
+    functions: opts.functions === true,
+    observed: opts.observed === true,
+  };
+}
+
+function renderDictionaryBlock(
+  dict: DictionaryInfo,
+  used: Set<string>,
+  docs: boolean,
+  indent: string,
+): string {
+  const fieldIndent = `${indent}  `;
+  const leafIndent = `${fieldIndent}  `;
+  const keys = dict.keys.map(([k, ty]) => `${leafIndent}readonly ${property(k)}: ${staticType(dtypeOf(ty), undefined, used)};`);
+  const attrs = dict.attributes.map(([k, ty]) => `${leafIndent}readonly ${property(k)}: ${staticType(dtypeOf(ty), undefined, used)};`);
+  const lines = [
+    `${indent}${property(dict.name)}: {`,
+    keys.length ? `${fieldIndent}readonly keys: {\n${keys.join("\n")}\n${fieldIndent}};` : `${fieldIndent}readonly keys: {};`,
+    attrs.length ? `${fieldIndent}readonly attributes: {\n${attrs.join("\n")}\n${fieldIndent}};` : `${fieldIndent}readonly attributes: {};`,
+    `${indent}};`,
+  ];
+  const block = lines.join("\n");
+  return docs ? `${dictionaryJsDoc(dict, indent)}\n${block}` : block;
+}
+
+function renderTypesDeclarations(
   snapshot: CatalogSnapshot,
   name: string,
-  contracts: string,
-  options?: { readonly docs?: boolean; readonly functions?: boolean; readonly observed?: boolean },
-): string {
-  if (!isValidTsTypeName(name)) {
-    fail("E-TYPE", `typesOf() typeName must be a valid non-reserved TypeScript identifier, got ${JSON.stringify(name)}.`);
-  }
-  const docs = options?.docs === true;
+  opts: { readonly docs: boolean; readonly functions: boolean; readonly observed: boolean },
+): {
+  readonly used: Set<string>;
+  readonly declarations: string[];
+  readonly hasSemantics: boolean;
+  readonly hasDictionaries: boolean;
+  readonly hasFunctions: boolean;
+} {
+  const { docs } = opts;
   const used = new Set<string>();
   const databases = new Map<string, string[]>();
   const semDatabases = new Map<string, string[]>();
+  const dictDatabases = new Map<string, string[]>();
   const obsByCol = new Map<string, readonly string[]>();
-  if (options?.observed === true) {
+  if (opts.observed) {
     for (const obs of snapshot.observations ?? []) {
       const vals = (obs.values ?? []).flatMap((v) => (v.value === null ? [] : [v.value]));
       if (vals.length) obsByCol.set(`${obs.database}\0${obs.table}\0${obs.column}`, vals);
@@ -1881,23 +1951,31 @@ export function typesOf(
       semLines.push(`    ${property(table.table)}: {\n${entries.join("\n")}\n    };`);
     }
   }
+  const hasDictionaries = snapshot.dictionaries.length > 0;
+  for (const dict of snapshot.dictionaries) {
+    const dLines = dictDatabases.get(dict.database) ?? [];
+    dictDatabases.set(dict.database, dLines);
+    dLines.push(renderDictionaryBlock(dict, used, docs, "    "));
+  }
   const body = [...databases].map(([database, lines]) => `  ${property(database)}: {\n${lines.join("\n")}\n  };`);
-  const out = [
-    `// Written by chdf pull: the static types of a catalog snapshot (catalogVersion ${snapshot.catalogVersion}). Do not edit: pull again.`,
-    "",
-    ...(used.size ? [`import type { ${[...used].sort().join(", ")} } from ${JSON.stringify(contracts)};`, ""] : []),
+  const declarations = [
     `export type ${name} = {`,
     ...body,
     "};",
   ];
   if (hasSemantics) {
     const semBody = [...semDatabases].map(([database, lines]) => `  ${property(database)}: {\n${lines.join("\n")}\n  };`);
-    out.push("", `export type ${name}Semantics = {`, ...semBody, "};");
+    declarations.push("", `export type ${name}Semantics = {`, ...semBody, "};");
   }
-  if (options?.functions === true && snapshot.functions) {
-    const scalar = snapshot.functions.scalar.length ? union(snapshot.functions.scalar) : "never";
-    const aggregate = snapshot.functions.aggregate.length ? union(snapshot.functions.aggregate) : "never";
-    out.push(
+  if (hasDictionaries) {
+    const dictBody = [...dictDatabases].map(([database, lines]) => `  ${property(database)}: {\n${lines.join("\n")}\n  };`);
+    declarations.push("", `export type ${name}Dictionaries = {`, ...dictBody, "};");
+  }
+  const hasFunctions = opts.functions && snapshot.functions !== undefined;
+  if (hasFunctions) {
+    const scalar = snapshot.functions!.scalar.length ? union(snapshot.functions!.scalar) : "never";
+    const aggregate = snapshot.functions!.aggregate.length ? union(snapshot.functions!.aggregate) : "never";
+    declarations.push(
       "",
       `export type ${name}Functions = {`,
       `  readonly scalar: ${scalar};`,
@@ -1905,7 +1983,38 @@ export function typesOf(
       "};",
     );
   }
-  out.push("");
+  return { used, declarations, hasSemantics, hasDictionaries, hasFunctions };
+}
+
+/**
+ * The static types of a snapshot (contracts: `CatalogTypes`), as the text of a module that exports
+ * the type `name` (default `"Chdf"` when called as `typesOf(snapshot, options?)`): what
+ * `catalog<name>(snapshot)` is given. A closed domain is a union the compiler enforces; a declared
+ * or observed list is a union that suggests (spec §4.4, decision 0119). When any table carries
+ * named measures, derived dimensions, or declared relations, also emits `<name>Semantics` for
+ * `createModel<name, nameSemantics>` (decisions 0082, 0192). When dictionaries are present, emits
+ * `<name>Dictionaries` (decision 0232). Pass `{ functions: true }` to also emit `<name>Functions`.
+ */
+export function typesOf(snapshot: CatalogSnapshot, options?: EmitTypesOptions): string;
+export function typesOf(snapshot: CatalogSnapshot, name: string, contracts: string, options?: PullTypesOptions): string;
+export function typesOf(
+  snapshot: CatalogSnapshot,
+  nameOrOptions?: string | EmitTypesOptions,
+  contracts?: string,
+  options?: PullTypesOptions,
+): string {
+  const { name, contractsSpec, docs, functions, observed } = resolveTypesArgs(nameOrOptions, contracts, options);
+  if (!isValidTsTypeName(name)) {
+    fail("E-TYPE", `typesOf() typeName must be a valid non-reserved TypeScript identifier, got ${JSON.stringify(name)}.`);
+  }
+  const rendered = renderTypesDeclarations(snapshot, name, { docs, functions, observed });
+  const out = [
+    `// Written by chdf pull: the static types of a catalog snapshot (catalogVersion ${snapshot.catalogVersion}). Do not edit: pull again.`,
+    "",
+    ...(rendered.used.size ? [`import type { ${[...rendered.used].sort().join(", ")} } from ${JSON.stringify(contractsSpec)};`, ""] : []),
+    ...rendered.declarations,
+    "",
+  ];
   return out.join("\n");
 }
 
@@ -1933,21 +2042,28 @@ function safeDbTypeIdent(prefix: string, stem: string, usedIdents: Set<string>):
 
 /**
  * Emit per-database `.d.ts` modules plus an `index.d.ts` barrel re-exporting `<name>`
- * (and optional `<name>Semantics` / `<name>Functions`) for large multi-database catalogs (500+ tables; decision 0176).
- * Pure and deterministic (L10).
+ * (and optional `<name>Semantics` / `<name>Dictionaries` / `<name>Functions`) for large
+ * multi-database catalogs (500+ tables; decisions 0176, 0232). Pure and deterministic (L10).
  */
+export function typesDirOf(snapshot: CatalogSnapshot, options?: EmitTypesOptions): Readonly<Record<string, string>>;
 export function typesDirOf(
   snapshot: CatalogSnapshot,
   name: string,
   contracts: string,
-  options?: { readonly docs?: boolean; readonly functions?: boolean; readonly observed?: boolean },
+  options?: PullTypesOptions,
+): Readonly<Record<string, string>>;
+export function typesDirOf(
+  snapshot: CatalogSnapshot,
+  nameOrOptions?: string | EmitTypesOptions,
+  contracts?: string,
+  options?: PullTypesOptions,
 ): Readonly<Record<string, string>> {
+  const { name, contractsSpec, docs, functions, observed } = resolveTypesArgs(nameOrOptions, contracts, options);
   if (!isValidTsTypeName(name)) {
     fail("E-TYPE", `typesDirOf() typeName must be a valid non-reserved TypeScript identifier, got ${JSON.stringify(name)}.`);
   }
-  const docs = options?.docs === true;
   const obsByCol = new Map<string, readonly string[]>();
-  if (options?.observed === true) {
+  if (observed) {
     for (const obs of snapshot.observations ?? []) {
       const vals = (obs.values ?? []).flatMap((v) => (v.value === null ? [] : [v.value]));
       if (vals.length) obsByCol.set(`${obs.database}\0${obs.table}\0${obs.column}`, vals);
@@ -1956,37 +2072,50 @@ export function typesDirOf(
   const semFieldTypes = semanticFieldMap(snapshot);
 
   const tablesByDb = new Map<string, TableInfo[]>();
+  const dictsByDb = new Map<string, DictionaryInfo[]>();
+  const allDbs = new Set<string>();
   for (const table of snapshot.tables) {
+    allDbs.add(table.database);
     let list = tablesByDb.get(table.database);
     if (!list) tablesByDb.set(table.database, (list = []));
     list.push(table);
   }
+  for (const dict of snapshot.dictionaries) {
+    allDbs.add(dict.database);
+    let list = dictsByDb.get(dict.database);
+    if (!list) dictsByDb.set(dict.database, (list = []));
+    list.push(dict);
+  }
 
   const files: Record<string, string> = {};
   const usedStems = new Set<string>();
-  const usedIdents = new Set<string>([name, `${name}Semantics`, `${name}Functions`]);
+  const usedIdents = new Set<string>([name, `${name}Semantics`, `${name}Dictionaries`, `${name}Functions`]);
   const dbEntries: {
     readonly database: string;
     readonly stem: string;
     readonly typeIdent: string;
     readonly hasSemantics: boolean;
+    readonly hasDictionaries: boolean;
   }[] = [];
 
-  for (const [database, dbTables] of tablesByDb) {
+  for (const database of allDbs) {
+    const dbTables = tablesByDb.get(database) ?? [];
+    const dbDicts = dictsByDb.get(database) ?? [];
     const stem = safeDbStem(database, usedStems);
     const typeIdent = safeDbTypeIdent(name, stem, usedIdents);
     const used = new Set<string>();
     const tableBlocks: string[] = [];
     const semBlocks: string[] = [];
+    const dictBlocks: string[] = [];
 
     for (const table of dbTables) {
       const idBrands = effectiveIdBrands(table);
       const isConcordance = table.roles.annotated.concordance === true;
       const columns = table.columns.map((column) => {
-        const observed = obsByCol.get(`${table.database}\0${table.table}\0${column.name}`);
+        const obsVals = obsByCol.get(`${table.database}\0${table.table}\0${column.name}`);
         const brand = idBrands.get(column.name) ?? (isConcordance ? "*" : undefined);
-        const line = `    readonly ${property(column.name)}: ${staticType(column.dtype, column.domain, used, observed, brand)};`;
-        return docs ? `${columnJsDoc(column, observed, brand).replace(/^ {2}/gm, "")}\n${line}` : line;
+        const line = `    readonly ${property(column.name)}: ${staticType(column.dtype, column.domain, used, obsVals, brand)};`;
+        return docs ? `${columnJsDoc(column, obsVals, brand).replace(/^ {2}/gm, "")}\n${line}` : line;
       });
       const tableBlock = `  ${property(table.table)}: {\n${columns.join("\n")}\n  };`;
       tableBlocks.push(docs ? `${tableJsDoc(table).replace(/^ {2}/gm, "")}\n${tableBlock}` : tableBlock);
@@ -2012,10 +2141,14 @@ export function typesDirOf(
       }
     }
 
+    for (const dict of dbDicts) {
+      dictBlocks.push(renderDictionaryBlock(dict, used, docs, "  "));
+    }
+
     const dbOut = [
       `// Written by chdf pull --types-dir: database ${JSON.stringify(database)} (catalogVersion ${snapshot.catalogVersion}). Do not edit: pull again.`,
       "",
-      ...(used.size ? [`import type { ${[...used].sort().join(", ")} } from ${JSON.stringify(contracts)};`, ""] : []),
+      ...(used.size ? [`import type { ${[...used].sort().join(", ")} } from ${JSON.stringify(contractsSpec)};`, ""] : []),
       `export type ${typeIdent} = {`,
       ...tableBlocks,
       "};",
@@ -2023,24 +2156,37 @@ export function typesDirOf(
     if (semBlocks.length) {
       dbOut.push("", `export type ${typeIdent}Semantics = {`, ...semBlocks, "};");
     }
+    if (dictBlocks.length) {
+      dbOut.push("", `export type ${typeIdent}Dictionaries = {`, ...dictBlocks, "};");
+    }
     dbOut.push("");
     files[`${stem}.d.ts`] = dbOut.join("\n");
-    dbEntries.push({ database, stem, typeIdent, hasSemantics: semBlocks.length > 0 });
+    dbEntries.push({
+      database,
+      stem,
+      typeIdent,
+      hasSemantics: semBlocks.length > 0,
+      hasDictionaries: dictBlocks.length > 0,
+    });
   }
 
   const indexOut: string[] = [
     `// Written by chdf pull --types-dir: barrel index (catalogVersion ${snapshot.catalogVersion}). Do not edit: pull again.`,
     "",
   ];
+  const entryNames = (entry: (typeof dbEntries)[number]): string =>
+    [
+      entry.typeIdent,
+      ...(entry.hasSemantics ? [`${entry.typeIdent}Semantics`] : []),
+      ...(entry.hasDictionaries ? [`${entry.typeIdent}Dictionaries`] : []),
+    ].join(", ");
   for (const entry of dbEntries) {
-    const names = entry.hasSemantics ? `${entry.typeIdent}, ${entry.typeIdent}Semantics` : entry.typeIdent;
-    indexOut.push(`import type { ${names} } from ${JSON.stringify(`./${entry.stem}.js`)};`);
+    indexOut.push(`import type { ${entryNames(entry)} } from ${JSON.stringify(`./${entry.stem}.js`)};`);
   }
   if (dbEntries.length) {
     indexOut.push("");
     for (const entry of dbEntries) {
-      const names = entry.hasSemantics ? `${entry.typeIdent}, ${entry.typeIdent}Semantics` : entry.typeIdent;
-      indexOut.push(`export type { ${names} } from ${JSON.stringify(`./${entry.stem}.js`)};`);
+      indexOut.push(`export type { ${entryNames(entry)} } from ${JSON.stringify(`./${entry.stem}.js`)};`);
     }
   }
   indexOut.push("", `export type ${name} = {`);
@@ -2057,7 +2203,15 @@ export function typesDirOf(
     }
     indexOut.push("};");
   }
-  if (options?.functions === true && snapshot.functions) {
+  const dictEntries = dbEntries.filter((e) => e.hasDictionaries);
+  if (dictEntries.length) {
+    indexOut.push("", `export type ${name}Dictionaries = {`);
+    for (const entry of dictEntries) {
+      indexOut.push(`  ${property(entry.database)}: ${entry.typeIdent}Dictionaries;`);
+    }
+    indexOut.push("};");
+  }
+  if (functions && snapshot.functions) {
     const scalar = snapshot.functions.scalar.length ? union(snapshot.functions.scalar) : "never";
     const aggregate = snapshot.functions.aggregate.length ? union(snapshot.functions.aggregate) : "never";
     indexOut.push(
@@ -2071,6 +2225,44 @@ export function typesDirOf(
   indexOut.push("");
   files["index.d.ts"] = indexOut.join("\n");
   return Object.freeze(files);
+}
+
+/**
+ * Emit a single self-contained TypeScript catalog module (`catalog.ts`) exporting the static
+ * catalog types (`<Name>`, plus `<Name>Semantics`, `<Name>Dictionaries`, `<Name>Functions` when present),
+ * `snapshot`, `db`, and `connectCatalog()` (decision 0232). Pure and deterministic (L10).
+ */
+export function moduleOf(snapshot: CatalogSnapshot, options?: ModuleOfOptions): string {
+  const { name, contractsSpec, docs, functions, observed } = resolveTypesArgs(options);
+  if (!isValidTsTypeName(name)) {
+    fail("E-TYPE", `moduleOf() typeName must be a valid non-reserved TypeScript identifier, got ${JSON.stringify(name)}.`);
+  }
+  const rendered = renderTypesDeclarations(snapshot, name, { docs, functions, observed });
+  const typeImports = new Set<string>(rendered.used);
+  typeImports.add("Catalog");
+  typeImports.add("CatalogSnapshot");
+  typeImports.add("ConnectOptions");
+  typeImports.add("Connection");
+  const jsonLiteral = JSON.stringify(snapshot, null, 2)
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+  return [
+    `// Written by chdf pull --module: self-contained catalog module (catalogVersion ${snapshot.catalogVersion}). Do not edit: pull again.`,
+    "",
+    `import { catalog, connect } from ${JSON.stringify(contractsSpec)};`,
+    `import type { ${[...typeImports].sort().join(", ")} } from ${JSON.stringify(contractsSpec)};`,
+    "",
+    ...rendered.declarations,
+    "",
+    `export const snapshot: CatalogSnapshot = ${jsonLiteral} as unknown as CatalogSnapshot;`,
+    "",
+    `export const db: Catalog<${name}>["db"] = catalog<${name}>(snapshot).db;`,
+    "",
+    `export function connectCatalog(options: Omit<ConnectOptions, "snapshot">): Promise<Connection<${name}>> {`,
+    `  return connect<${name}>({ ...options, snapshot });`,
+    `}`,
+    "",
+  ].join("\n");
 }
 
 // ---- Catalog snapshot diffing (CI schema-drift detection, decision 0176) --------------------
@@ -2465,4 +2657,505 @@ export function formatCatalogDiff(diff: CatalogDiff): string {
   for (const d of diff.removedDictionaries) lines.push(`  - dictionary ${d} [BREAKING]`);
   for (const d of diff.changedDictionaries) lines.push(`  ~ dictionary ${d} [BREAKING]`);
   return lines.join("\n");
+}
+
+// ---- Snapshot comparison, merging & offline DDL parsing (decision 0232) --------------------
+
+/** True when two snapshots have identical canonical content ignoring `pulledAt` (L10). */
+export function sameSnapshotContent(a: CatalogSnapshot, b: CatalogSnapshot): boolean {
+  return stableJson({ ...a, pulledAt: "" }) === stableJson({ ...b, pulledAt: "" });
+}
+
+/**
+ * Merge newly pulled tables, dictionaries, and observations into an existing `CatalogSnapshot`
+ * without discarding unrelated databases/tables (decision 0232). Pure and deterministic (L10).
+ */
+export function mergeSnapshots(existing: CatalogSnapshot, incoming: CatalogSnapshot): CatalogSnapshot {
+  const byTable = new Map<string, TableInfo>();
+  for (const tb of existing.tables) byTable.set(`${tb.database}\0${tb.table}`, tb);
+  for (const tb of incoming.tables) byTable.set(`${tb.database}\0${tb.table}`, tb);
+  const cmpStr = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+  const tables = [...byTable.values()].sort((a, b) => cmpStr(a.database, b.database) || cmpStr(a.table, b.table));
+
+  const byDict = new Map<string, DictionaryInfo>();
+  for (const d of existing.dictionaries) byDict.set(`${d.database}\0${d.name}`, d);
+  for (const d of incoming.dictionaries) byDict.set(`${d.database}\0${d.name}`, d);
+  const dictionaries = [...byDict.values()].sort((a, b) => cmpStr(a.database, b.database) || cmpStr(a.name, b.name));
+
+  const incomingObsKeys = new Set((incoming.observations ?? []).map((o) => `${o.database}\0${o.table}`));
+  const mergedObs: Observations[] = [];
+  for (const o of existing.observations ?? []) {
+    if (!incomingObsKeys.has(`${o.database}\0${o.table}`)) mergedObs.push(o);
+  }
+  for (const o of incoming.observations ?? []) mergedObs.push(o);
+  mergedObs.sort(
+    (a, b) => cmpStr(a.database, b.database) || cmpStr(a.table, b.table) || cmpStr(a.column, b.column),
+  );
+
+  const functions = incoming.functions ?? existing.functions;
+  return {
+    snapshotVersion: "0.5",
+    serverVersion: incoming.serverVersion,
+    pulledAt: incoming.pulledAt,
+    catalogVersion: versionOf(tables),
+    tables,
+    dictionaries,
+    ...(functions ? { functions } : {}),
+    ...(mergedObs.length ? { observations: mergedObs } : {}),
+  };
+}
+
+export interface FromDdlOptions {
+  /** Default database for unqualified table, view, and dictionary names (default `"default"`). */
+  readonly database?: string;
+  /** UTC ISO-8601 timestamp for `pulledAt` (default `"1970-01-01T00:00:00Z"`, pure L10). */
+  readonly pulledAt?: string;
+  /** Server version recorded in the snapshot (default `"offline-ddl"`). */
+  readonly serverVersion?: string;
+  /** Optional role annotations overlaid onto parsed tables. */
+  readonly annotations?: readonly RoleOverlay[];
+  /** Optional semantic overlays applied to parsed tables. */
+  readonly semantics?: readonly TableSemanticsOverlay[];
+}
+
+const DDL_DEFAULT_PULLED_AT = "1970-01-01T00:00:00Z";
+const DDL_TABLE_CLAUSES = new Set(["ENGINE", "PARTITION", "PRIMARY", "ORDER", "SAMPLE", "TTL", "SETTINGS", "COMMENT", "AS"]);
+const DDL_COL_OPTIONS = new Set(["DEFAULT", "MATERIALIZED", "ALIAS", "EPHEMERAL", "COMMENT", "CODEC", "TTL", "AUTO_INCREMENT", "COMPRESSION"]);
+
+function renderTokensSql(list: readonly Token[]): string {
+  let out = "";
+  for (let i = 0; i < list.length; i++) {
+    const prev = list[i - 1];
+    const tok = list[i]!;
+    if (prev) {
+      const noSpaceAfter = prev.kind === "punct" && (prev.text === "(" || prev.text === "[" || prev.text === "{" || prev.text === "." || prev.text === "::" || prev.text === "->" || prev.text === ":");
+      const noSpaceBefore = tok.kind === "punct" && (tok.text === ")" || tok.text === "]" || tok.text === "}" || tok.text === "," || tok.text === ";" || tok.text === "." || tok.text === "::" || tok.text === ":");
+      const callOpen = isPunct(tok, "(") && (prev.kind === "word" || prev.kind === "quoted") &&
+        !["CHECK", "ASSUME", "CONSTRAINT", "INDEX", "PROJECTION", "KEY", "BY", "IN", "AND", "OR", "NOT", "AS", "ENGINE", "WHERE", "ON", "FROM", "JOIN", "VALUES", "SELECT", "USING", "OVER", "TABLE", "VIEW", "DICTIONARY", "CREATE", "ATTACH"].includes(prev.text.toUpperCase());
+      const bracketOpen = isPunct(tok, "[") && (prev.kind === "word" || prev.kind === "quoted" || isPunct(prev, ")"));
+      if (!noSpaceAfter && !noSpaceBefore && !callOpen && !bracketOpen) out += " ";
+    }
+    out += tok.text;
+  }
+  return out;
+}
+
+function normalizeDdlType(list: readonly Token[], source: string): string {
+  if (!list.length) return "";
+  let out = "";
+  for (let i = 0; i < list.length; i++) {
+    const prev = list[i - 1];
+    const tok = list[i]!;
+    if (prev) {
+      if (isPunct(prev, "(") || isPunct(prev, "[") || isPunct(prev, ".") || (isPunct(prev, "-") && tok.kind === "number")) {
+        // no space
+      } else if (isPunct(tok, "(") || isPunct(tok, ")") || isPunct(tok, "[") || isPunct(tok, "]") || isPunct(tok, ",") || isPunct(tok, ".")) {
+        // no space
+      } else {
+        out += " ";
+      }
+    }
+    out += source.slice(tok.from, tok.to);
+  }
+  const sortEnums = (d: ChDtype): ChDtype => {
+    switch (d.kind) {
+      case "enum":
+        return { ...d, members: [...d.members].sort((a, b) => a[1] - b[1]) };
+      case "nullable":
+      case "lowCardinality":
+        return { ...d, inner: sortEnums(d.inner) };
+      case "simpleAggregateFunction":
+        return { ...d, inner: sortEnums(d.inner) };
+      case "array":
+        return { ...d, item: sortEnums(d.item) };
+      case "map":
+        return { ...d, key: sortEnums(d.key), value: sortEnums(d.value) };
+      case "tuple":
+        return { ...d, elements: d.elements.map((el) => ({ ...el, dtype: sortEnums(el.dtype) })) };
+      default:
+        return d;
+    }
+  };
+  try {
+    const parsed = typeFrom(tokens(out));
+    if (parsed) {
+      const canon = printed(sortEnums(parsed));
+      try {
+        return typeText(canon);
+      } catch {
+        return canon;
+      }
+    }
+  } catch {
+    // Fall back to formatted raw type text for types outside the core model (e.g. JSON(...), AggregateFunction(...)).
+  }
+  try {
+    return typeText(out);
+  } catch {
+    return out;
+  }
+}
+
+function stripOuterParens(list: readonly Token[]): readonly Token[] {
+  if (list.length >= 2 && isPunct(list[0], "(") && closing(list, 0) === list.length - 1) {
+    return list.slice(1, list.length - 1);
+  }
+  return list;
+}
+
+function collectKeyIdents(exprTokens: readonly Token[] | undefined): Set<string> {
+  const out = new Set<string>();
+  if (!exprTokens) return out;
+  for (let i = 0; i < exprTokens.length; i++) {
+    const tok = exprTokens[i]!;
+    if (tok.kind !== "word" && tok.kind !== "quoted") continue;
+    if (tok.kind === "word" && isPunct(exprTokens[i + 1], "(")) continue;
+    if (tok.kind === "word" && KEY_SYNTAX.has(tok.text.toUpperCase())) continue;
+    out.add(tok.value);
+  }
+  return out;
+}
+
+function splitDdlStatements(list: readonly Token[]): Token[][] {
+  const stmts: Token[][] = [];
+  let start = 0;
+  for (let i = 0; i < list.length; i++) {
+    const tok = list[i]!;
+    if (tok.kind === "punct" && OPEN[tok.text]) {
+      i = closing(list, i);
+      continue;
+    }
+    if (isPunct(tok, ";")) {
+      if (i > start) stmts.push(list.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (start < list.length) stmts.push(list.slice(start));
+  return stmts;
+}
+
+function readQualifiedName(list: readonly Token[], at: number, defaultDb: string): { readonly database: string; readonly name: string; readonly next: number } {
+  const first = list[at];
+  const offset = first?.from ?? 0;
+  if (!isName(first)) fail("E-TYPE", `fromDdl() expected identifier at offset ${offset}.`);
+  if (isPunct(list[at + 1], ".") && isName(list[at + 2])) {
+    return { database: first.value, name: list[at + 2]!.value, next: at + 3 };
+  }
+  return { database: defaultDb, name: first.value, next: at + 1 };
+}
+
+/**
+ * Parse ClickHouse DDL (`CREATE TABLE`, `CREATE [MATERIALIZED|LIVE|WINDOW] VIEW`, `CREATE DICTIONARY`,
+ * `USE <db>`) into a validated `CatalogSnapshot` offline with zero network or clock I/O (L10, decision 0232).
+ *
+ * Defaults `pulledAt` to `"1970-01-01T00:00:00Z"` so repeated calls on the same DDL are deterministic.
+ * `EPHEMERAL` columns are parsed without error and omitted from readable `TableInfo.columns`.
+ * Views without an explicit column list are scanned for RMV cross-linking and otherwise omitted
+ * from `snapshot.tables` (matching ClickHouse `system.columns` and decision 0033).
+ */
+export function fromDdl(ddlSql: string, options: FromDdlOptions = {}): CatalogSnapshot {
+  if (typeof ddlSql !== "string") {
+    fail("E-TYPE", "fromDdl() requires a DDL SQL string.");
+  }
+  let allTokens: Token[];
+  try {
+    allTokens = tokens(ddlSql, true);
+  } catch (err) {
+    fail("E-TYPE", `fromDdl() failed to tokenize DDL: ${err instanceof Error ? err.message : String(err)}.`);
+  }
+  let activeDb = options.database ?? "default";
+  const tableRows: Row[] = [];
+  const columnRows: Row[] = [];
+
+  for (const stmt of splitDdlStatements(allTokens)) {
+    if (!stmt.length) continue;
+    try {
+      for (let i = 0; i < stmt.length; i++) {
+        if (stmt[i]!.kind === "punct" && OPEN[stmt[i]!.text]) i = closing(stmt, i);
+      }
+    } catch (err) {
+      fail("E-TYPE", `fromDdl() unbalanced brackets in DDL: ${err instanceof Error ? err.message : String(err)}.`);
+    }
+
+    if (isWord(stmt[0], "USE")) {
+      const target = stmt[1];
+      if (!isName(target)) fail("E-TYPE", "fromDdl() USE requires a database name.");
+      activeDb = target.value;
+      continue;
+    }
+    if (isWord(stmt[0], "SET")) continue;
+    if (!(isWord(stmt[0], "CREATE") || isWord(stmt[0], "ATTACH"))) continue;
+
+    let cur = 1;
+    if (isWord(stmt[cur], "OR") && isWord(stmt[cur + 1], "REPLACE")) cur += 2;
+    if (isWord(stmt[cur], "TEMPORARY")) cur++;
+
+    if (isWord(stmt[cur], "DATABASE")) continue;
+
+    if (isWord(stmt[cur], "DICTIONARY")) {
+      cur++;
+      if (isWord(stmt[cur], "IF") && isWord(stmt[cur + 1], "NOT") && isWord(stmt[cur + 2], "EXISTS")) cur += 3;
+      const ident = readQualifiedName(stmt, cur, activeDb);
+      cur = ident.next;
+      if (isWord(stmt[cur], "UUID") && stmt[cur + 1]?.kind === "string") cur += 2;
+      if (isWord(stmt[cur], "ON") && isWord(stmt[cur + 1], "CLUSTER")) {
+        cur += 2;
+        if (stmt[cur] && (isName(stmt[cur]) || stmt[cur]!.kind === "string")) cur++;
+      }
+      let comment = "";
+      for (let k = cur; k < stmt.length; k = after(stmt, k)) {
+        if (isWord(stmt[k], "COMMENT") && stmt[k + 1]?.kind === "string") {
+          comment = stmt[k + 1]!.value;
+        }
+      }
+      const normDef = `CREATE DICTIONARY ${quoteName(ident.database)}.${quoteName(ident.name)} ${renderTokensSql(stmt.slice(cur))}`;
+      tableRows.push({
+        database: ident.database,
+        name: ident.name,
+        engine: "Dictionary",
+        comment,
+        sorting_key: "",
+        primary_key: "",
+        partition_key: "",
+        sampling_key: "",
+        definition: normDef,
+      });
+      continue;
+    }
+
+    let isMatView = false;
+    let isLiveView = false;
+    let isWindowView = false;
+    let isPlainView = false;
+    if (isWord(stmt[cur], "MATERIALIZED") && isWord(stmt[cur + 1], "VIEW")) {
+      isMatView = true;
+      cur += 2;
+    } else if (isWord(stmt[cur], "LIVE") && isWord(stmt[cur + 1], "VIEW")) {
+      isLiveView = true;
+      cur += 2;
+    } else if (isWord(stmt[cur], "WINDOW") && isWord(stmt[cur + 1], "VIEW")) {
+      isWindowView = true;
+      cur += 2;
+    } else if (isWord(stmt[cur], "VIEW")) {
+      isPlainView = true;
+      cur++;
+    } else if (isWord(stmt[cur], "TABLE")) {
+      cur++;
+    } else {
+      continue;
+    }
+
+    const isView = isMatView || isLiveView || isWindowView || isPlainView;
+    if (isWord(stmt[cur], "IF") && isWord(stmt[cur + 1], "NOT") && isWord(stmt[cur + 2], "EXISTS")) cur += 3;
+    const ident = readQualifiedName(stmt, cur, activeDb);
+    cur = ident.next;
+    if (isWord(stmt[cur], "UUID") && stmt[cur + 1]?.kind === "string") cur += 2;
+    if (isWord(stmt[cur], "ON") && isWord(stmt[cur + 1], "CLUSTER")) {
+      cur += 2;
+      if (stmt[cur] && (isName(stmt[cur]) || stmt[cur]!.kind === "string")) cur++;
+    }
+
+    const bodyStart = cur;
+    let open = -1;
+    let close = -1;
+    if (isPunct(stmt[cur], "(")) {
+      open = cur;
+      close = closing(stmt, open);
+      cur = close + 1;
+    }
+
+    // Parse table-level clauses after column list.
+    let engine = isMatView ? "MaterializedView" : isLiveView ? "LiveView" : isWindowView ? "WindowView" : isPlainView ? "View" : "";
+    let partitionExprTokens: Token[] | undefined;
+    let primaryExprTokens: Token[] | undefined;
+    let orderExprTokens: Token[] | undefined;
+    let sampleExprTokens: Token[] | undefined;
+    let tableComment = "";
+
+    const readClauseExpr = (from: number): { readonly expr: Token[]; readonly next: number } => {
+      let end = from;
+      while (end < stmt.length) {
+        const t = stmt[end]!;
+        if (t.kind === "word" && DDL_TABLE_CLAUSES.has(t.text.toUpperCase())) break;
+        end = after(stmt, end);
+      }
+      return { expr: stmt.slice(from, end), next: end };
+    };
+
+    for (let k = cur; k < stmt.length; ) {
+      const tok = stmt[k]!;
+      if (isWord(tok, "ENGINE")) {
+        k++;
+        if (isPunct(stmt[k], "=")) k++;
+        const engTok = stmt[k];
+        if (engTok?.kind === "word") {
+          engine = engTok.text;
+          k++;
+          if (isPunct(stmt[k], "(")) k = closing(stmt, k) + 1;
+        }
+        continue;
+      }
+      if (isWord(tok, "PARTITION") && isWord(stmt[k + 1], "BY")) {
+        const res = readClauseExpr(k + 2);
+        partitionExprTokens = res.expr;
+        k = res.next;
+        continue;
+      }
+      if (isWord(tok, "PRIMARY") && isWord(stmt[k + 1], "KEY")) {
+        const res = readClauseExpr(k + 2);
+        primaryExprTokens = res.expr;
+        k = res.next;
+        continue;
+      }
+      if (isWord(tok, "ORDER") && isWord(stmt[k + 1], "BY")) {
+        const res = readClauseExpr(k + 2);
+        orderExprTokens = res.expr;
+        k = res.next;
+        continue;
+      }
+      if (isWord(tok, "SAMPLE") && isWord(stmt[k + 1], "BY")) {
+        const res = readClauseExpr(k + 2);
+        sampleExprTokens = res.expr;
+        k = res.next;
+        continue;
+      }
+      if (isWord(tok, "COMMENT") && stmt[k + 1]?.kind === "string") {
+        tableComment = stmt[k + 1]!.value;
+        k += 2;
+        continue;
+      }
+      if (isWord(tok, "AS") && isView) {
+        break;
+      }
+      k = after(stmt, k);
+    }
+
+    const headerKind = isMatView ? "MATERIALIZED VIEW" : isLiveView ? "LIVE VIEW" : isWindowView ? "WINDOW VIEW" : isPlainView ? "VIEW" : "TABLE";
+    const normDef = `CREATE ${headerKind} ${quoteName(ident.database)}.${quoteName(ident.name)} ${renderTokensSql(stmt.slice(bodyStart))}`;
+    if (isPlainView) {
+      const vm = parseViewMeta(ident.database, normDef, "View");
+      if (vm?.parameters?.length) engine = "ParameterizedView";
+    }
+    if (!engine) engine = "MergeTree";
+
+    const cleanKeyText = (exprTokens: readonly Token[] | undefined): string => {
+      if (!exprTokens?.length) return "";
+      const inner = stripOuterParens(exprTokens);
+      if (inner.length === 2 && isWord(inner[0], "tuple") && isPunct(inner[1], "(")) return "";
+      if (inner.length === 3 && isWord(inner[0], "tuple") && isPunct(inner[1], "(") && isPunct(inner[2], ")")) return "";
+      return renderTokensSql(inner);
+    };
+
+    const parsedCols: { readonly name: string; readonly ordinal: number; readonly type: string; readonly comment: string; readonly defaultKind: string }[] = [];
+    if (open >= 0) {
+      let ordinal = 1;
+      for (const element of parts(stmt, open + 1, close)) {
+        if (!element.length) continue;
+        if (isWord(element[0], "CONSTRAINT") || isWord(element[0], "INDEX") || isWord(element[0], "PROJECTION")) {
+          continue;
+        }
+        if (isWord(element[0], "PRIMARY") && isWord(element[1], "KEY")) {
+          if (!primaryExprTokens) primaryExprTokens = element.slice(2);
+          continue;
+        }
+        const colNameTok = element[0];
+        const typeHead = element[1];
+        if (!isName(colNameTok)) {
+          fail("E-TYPE", `fromDdl() expected column name in ${ident.database}.${ident.name}.`);
+        }
+        if (!typeHead || typeHead.kind !== "word") {
+          fail("E-TYPE", `fromDdl() column ${JSON.stringify(colNameTok.value)} in ${ident.database}.${ident.name} is missing a type.`);
+        }
+        const typeEnd = isPunct(element[2], "(") ? closing(element, 2) + 1 : 2;
+        const typeStr = normalizeDdlType(element.slice(1, typeEnd), ddlSql);
+
+        let defaultKind = "";
+        let colComment = "";
+        let isEphemeral = false;
+        for (let m = typeEnd; m < element.length; ) {
+          const opt = element[m]!;
+          if (isWord(opt, "DEFAULT")) {
+            defaultKind = "DEFAULT";
+            m++;
+            while (m < element.length && !(element[m]!.kind === "word" && DDL_COL_OPTIONS.has(element[m]!.text.toUpperCase()))) {
+              m = after(element, m);
+            }
+          } else if (isWord(opt, "MATERIALIZED")) {
+            defaultKind = "MATERIALIZED";
+            m++;
+            while (m < element.length && !(element[m]!.kind === "word" && DDL_COL_OPTIONS.has(element[m]!.text.toUpperCase()))) {
+              m = after(element, m);
+            }
+          } else if (isWord(opt, "ALIAS")) {
+            defaultKind = "ALIAS";
+            m++;
+            while (m < element.length && !(element[m]!.kind === "word" && DDL_COL_OPTIONS.has(element[m]!.text.toUpperCase()))) {
+              m = after(element, m);
+            }
+          } else if (isWord(opt, "EPHEMERAL")) {
+            isEphemeral = true;
+            m++;
+            while (m < element.length && !(element[m]!.kind === "word" && DDL_COL_OPTIONS.has(element[m]!.text.toUpperCase()))) {
+              m = after(element, m);
+            }
+          } else if (isWord(opt, "COMMENT") && element[m + 1]?.kind === "string") {
+            colComment = element[m + 1]!.value;
+            m += 2;
+          } else {
+            m = after(element, m);
+          }
+        }
+        if (isEphemeral) continue;
+        parsedCols.push({ name: colNameTok.value, ordinal: ordinal++, type: typeStr, comment: colComment, defaultKind });
+      }
+    }
+
+    const sortingKeyText = cleanKeyText(orderExprTokens);
+    const primaryKeyText = primaryExprTokens ? cleanKeyText(primaryExprTokens) : sortingKeyText;
+    const partitionKeyText = partitionExprTokens ? renderTokensSql(partitionExprTokens) : "";
+    const samplingKeyText = sampleExprTokens ? renderTokensSql(sampleExprTokens) : "";
+
+    const sortingSet = collectKeyIdents(orderExprTokens ? stripOuterParens(orderExprTokens) : undefined);
+    const primarySet = primaryExprTokens ? collectKeyIdents(stripOuterParens(primaryExprTokens)) : sortingSet;
+    const partitionSet = collectKeyIdents(partitionExprTokens);
+    const samplingSet = collectKeyIdents(sampleExprTokens);
+
+    for (const col of parsedCols) {
+      columnRows.push({
+        database: ident.database,
+        table: ident.name,
+        name: col.name,
+        ordinal: String(col.ordinal),
+        type: col.type,
+        comment: col.comment,
+        default_kind: col.defaultKind,
+        sorting: sortingSet.has(col.name) ? "1" : "0",
+        primary: primarySet.has(col.name) ? "1" : "0",
+        partition: partitionSet.has(col.name) ? "1" : "0",
+        sampling: samplingSet.has(col.name) ? "1" : "0",
+      });
+    }
+
+    tableRows.push({
+      database: ident.database,
+      name: ident.name,
+      engine,
+      comment: tableComment,
+      sorting_key: sortingKeyText,
+      primary_key: primaryKeyText,
+      partition_key: partitionKeyText,
+      sampling_key: samplingKeyText,
+      definition: normDef,
+    });
+  }
+
+  return snapshotOf({
+    serverVersion: options.serverVersion ?? "offline-ddl",
+    pulledAt: options.pulledAt ?? DDL_DEFAULT_PULLED_AT,
+    tables: tableRows,
+    columns: columnRows,
+    ...(options.annotations ? { annotations: options.annotations } : {}),
+    ...(options.semantics ? { semantics: options.semantics } : {}),
+    stats: false,
+  });
 }

@@ -181,3 +181,8 @@ _format
 fromCsv
 fromTsv
 fromArrow
+# Schema hydration helpers exported from @chdf/chdf/sources cited in spec/spec.md §4.6 (decision 0232).
+fromDdl
+typesDirOf
+moduleOf
+fromStandardSchema

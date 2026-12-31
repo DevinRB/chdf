@@ -19,6 +19,7 @@ import type {
   DynamicSchema,
   Frame,
   ResultColumn,
+  Roles,
   Schema,
   SchemaOfSpec,
   SchemaSpec,
@@ -30,9 +31,22 @@ import { fail } from "./errors.ts";
 import { rawFrom } from "./expr.ts";
 import { sourceFrame, tableRef } from "./frame.ts";
 import type { PlanNode } from "./plan.ts";
+import {
+  fromDdl,
+  moduleOf,
+  typesDirOf,
+  typesOf,
+  type EmitTypesOptions,
+  type FromDdlOptions,
+  type ModuleOfOptions,
+  type PullTypesOptions,
+} from "./pull.ts";
 import { quote, registerSafeSourceNode, registerSourceSettings, registerStaticKeyNode, type Col } from "./sql.ts";
 import { isPlainObject } from "./takes.ts";
 import { enumOf, nullable, t, type RType, type TypeSpecImpl } from "./types.ts";
+
+export { fromDdl, moduleOf, typesDirOf, typesOf };
+export type { EmitTypesOptions, FromDdlOptions, ModuleOfOptions, PullTypesOptions };
 
 /** Descriptors built with credential-safe `namedCollection` or `iamRole` auth and zero inline secrets (decision 0227). */
 const SAFE_SEAL_DESCRIPTORS = new WeakSet<SourceDescriptor>();
@@ -1849,4 +1863,450 @@ export async function snapshotFromSource(
     tables,
     dictionaries: Object.freeze([]),
   });
+}
+
+// ---- Standard Schema v1 / JSON Schema / Zod / Valibot -> typed Frame (decision 0232) ----
+
+export interface FromStandardSchemaOptions {
+  /** Optional role annotations applied to the resulting `Frame` via `tableRef()`. */
+  readonly roles?: Roles;
+  /** Prefer `"output"` (default) or `"input"` schema when `~standard.jsonSchema` exposes both. */
+  readonly io?: "input" | "output";
+  /** Map nested objects with `properties` / `shape` / `entries` to `t.JSON` instead of `t.Tuple(...)`. */
+  readonly objectsAsJson?: boolean;
+}
+
+const CLICKHOUSE_NON_NULLABLE_KINDS = new Set(["array", "map", "tuple", "json", "opaque"]);
+
+function wrapNullableSpec(spec: TypeSpecImpl): TypeSpecImpl {
+  if (spec.rt.nullable || CLICKHOUSE_NON_NULLABLE_KINDS.has(spec.rt.kind)) return spec;
+  return t.Nullable(spec as never) as unknown as TypeSpecImpl;
+}
+
+function enumSpecFromStrings(labels: readonly string[]): TypeSpecImpl {
+  const unique = [...new Set(labels)];
+  if (!unique.length) return t.String;
+  const bits: 8 | 16 = unique.length <= 127 ? 8 : 16;
+  return enumOf(unique.map((label, i) => [label, i + 1] as const), bits);
+}
+
+function literalSpecOf(value: unknown): { readonly spec: TypeSpecImpl; readonly nullable: boolean } {
+  if (value === null || value === undefined) return { spec: t.String, nullable: true };
+  if (typeof value === "boolean") return { spec: t.Bool, nullable: false };
+  if (typeof value === "bigint") return { spec: t.Int64, nullable: false };
+  if (typeof value === "number") return { spec: Number.isInteger(value) ? t.Int64 : t.Float64, nullable: false };
+  if (value instanceof Date) return { spec: t.DateTime64(3, "UTC"), nullable: false };
+  return { spec: t.String, nullable: false };
+}
+
+function tupleOrJsonObject(
+  fields: readonly (readonly [string, TypeSpecImpl])[],
+  objectsAsJson: boolean,
+  isNullable: boolean,
+): TypeSpecImpl {
+  if (objectsAsJson || isNullable || !fields.length) return t.JSON;
+  const seen = new Set<string>();
+  const record: Record<string, TypeSpecImpl> = Object.create(null) as Record<string, TypeSpecImpl>;
+  for (const [k, v] of fields) {
+    if (!SAFE_IDENT.test(k) || seen.has(k)) return t.JSON;
+    seen.add(k);
+    record[k] = v;
+  }
+  return (t.Tuple as unknown as (shape: Record<string, TypeSpecImpl>) => TypeSpecImpl)(record);
+}
+
+function convertJsonSchemaField(raw: unknown, objectsAsJson: boolean): TypeSpecImpl {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return t.JSON;
+  const node = raw as Record<string, unknown>;
+  let isNullable = false;
+
+  const unionList = Array.isArray(node["anyOf"])
+    ? (node["anyOf"] as unknown[])
+    : Array.isArray(node["oneOf"])
+      ? (node["oneOf"] as unknown[])
+      : undefined;
+  if (unionList && unionList.length > 0) {
+    const nonNull = unionList.filter((item) => {
+      if (item && typeof item === "object" && (item as Record<string, unknown>)["type"] === "null") {
+        isNullable = true;
+        return false;
+      }
+      return true;
+    });
+    if (nonNull.length === 1) {
+      const inner = convertJsonSchemaField(nonNull[0], objectsAsJson);
+      return isNullable ? wrapNullableSpec(inner) : inner;
+    }
+    if (nonNull.length > 1) {
+      const types = new Set(nonNull.map((item) => (item && typeof item === "object" ? (item as Record<string, unknown>)["type"] : undefined)));
+      if (types.size === 1 && types.has("string")) return isNullable ? wrapNullableSpec(t.String) : t.String;
+      if (types.size === 1 && types.has("integer")) return isNullable ? wrapNullableSpec(t.Int64) : t.Int64;
+      if ([...types].every((ty) => ty === "integer" || ty === "number")) return isNullable ? wrapNullableSpec(t.Float64) : t.Float64;
+      return t.JSON;
+    }
+    return wrapNullableSpec(t.String);
+  }
+
+  if (Array.isArray(node["enum"])) {
+    const vals = node["enum"] as unknown[];
+    if (vals.some((v) => v === null)) isNullable = true;
+    const nonNull = vals.filter((v) => v !== null);
+    let inner: TypeSpecImpl;
+    if (nonNull.length && nonNull.every((v) => typeof v === "string")) {
+      inner = enumSpecFromStrings(nonNull as string[]);
+    } else if (nonNull.length && nonNull.every((v) => typeof v === "boolean")) {
+      inner = t.Bool;
+    } else if (nonNull.length && nonNull.every((v) => typeof v === "number" && Number.isInteger(v))) {
+      inner = t.Int64;
+    } else if (nonNull.length && nonNull.every((v) => typeof v === "number")) {
+      inner = t.Float64;
+    } else {
+      inner = t.String;
+    }
+    return isNullable ? wrapNullableSpec(inner) : inner;
+  }
+
+  if ("const" in node) {
+    const lit = literalSpecOf(node["const"]);
+    return lit.nullable ? wrapNullableSpec(lit.spec) : lit.spec;
+  }
+
+  let ty = node["type"];
+  if (Array.isArray(ty)) {
+    const list = ty.filter((item): item is string => typeof item === "string");
+    if (list.includes("null")) isNullable = true;
+    const rest = list.filter((item) => item !== "null");
+    if (rest.length === 1) ty = rest[0];
+    else if (rest.length === 2 && rest.includes("integer") && rest.includes("number")) ty = "number";
+    else return t.JSON;
+  }
+
+  let spec: TypeSpecImpl;
+  switch (ty) {
+    case "string": {
+      const fmt = node["format"];
+      if (fmt === "date") spec = t.Date32;
+      else if (fmt === "date-time") spec = t.DateTime64(3, "UTC");
+      else if (fmt === "uuid") spec = t.UUID;
+      else if (fmt === "ipv4") spec = t.IPv4;
+      else if (fmt === "ipv6") spec = t.IPv6;
+      else spec = t.String;
+      break;
+    }
+    case "integer":
+      spec = t.Int64;
+      break;
+    case "number":
+      spec = t.Float64;
+      break;
+    case "boolean":
+      spec = t.Bool;
+      break;
+    case "array": {
+      const itemSpec = node["items"] ? convertJsonSchemaField(node["items"], objectsAsJson) : t.String;
+      spec = t.Array(itemSpec as never);
+      break;
+    }
+    case "object": {
+      const props = node["properties"];
+      if (props && typeof props === "object" && !Array.isArray(props) && Object.keys(props).length > 0) {
+        const reqSet = new Set(Array.isArray(node["required"]) ? (node["required"] as unknown[]).filter((k): k is string => typeof k === "string") : []);
+        const entries = Object.entries(props as Record<string, unknown>).map(([k, v]) => {
+          const inner = convertJsonSchemaField(v, objectsAsJson);
+          return [k, reqSet.has(k) ? inner : wrapNullableSpec(inner)] as const;
+        });
+        spec = tupleOrJsonObject(entries, objectsAsJson, isNullable);
+      } else if (node["additionalProperties"] && typeof node["additionalProperties"] === "object") {
+        spec = t.Map(t.String, convertJsonSchemaField(node["additionalProperties"], objectsAsJson) as never);
+      } else {
+        spec = t.JSON;
+      }
+      break;
+    }
+    case "null":
+      return wrapNullableSpec(t.String);
+    default:
+      if (node["properties"] && typeof node["properties"] === "object" && !Array.isArray(node["properties"])) {
+        const reqSet = new Set(Array.isArray(node["required"]) ? (node["required"] as unknown[]).filter((k): k is string => typeof k === "string") : []);
+        const entries = Object.entries(node["properties"] as Record<string, unknown>).map(([k, v]) => {
+          const inner = convertJsonSchemaField(v, objectsAsJson);
+          return [k, reqSet.has(k) ? inner : wrapNullableSpec(inner)] as const;
+        });
+        spec = tupleOrJsonObject(entries, objectsAsJson, isNullable);
+      } else {
+        spec = t.JSON;
+      }
+      break;
+  }
+  return isNullable ? wrapNullableSpec(spec) : spec;
+}
+
+function getZodDef(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Record<string, unknown>;
+  const zodMeta = obj["_zod"];
+  if (zodMeta && typeof zodMeta === "object" && typeof (zodMeta as Record<string, unknown>)["def"] === "object" && (zodMeta as Record<string, unknown>)["def"] !== null) {
+    return (zodMeta as Record<string, unknown>)["def"] as Record<string, unknown>;
+  }
+  if (obj["_def"] && typeof obj["_def"] === "object") return obj["_def"] as Record<string, unknown>;
+  if (obj["def"] && typeof obj["def"] === "object") return obj["def"] as Record<string, unknown>;
+  return undefined;
+}
+
+function readZodShape(raw: Record<string, unknown>, def: Record<string, unknown>): Record<string, unknown> | undefined {
+  const shapeVal = def["shape"] ?? raw["shape"];
+  if (typeof shapeVal === "function") {
+    const res = (shapeVal as () => unknown)();
+    return res && typeof res === "object" && !Array.isArray(res) ? (res as Record<string, unknown>) : undefined;
+  }
+  return shapeVal && typeof shapeVal === "object" && !Array.isArray(shapeVal) ? (shapeVal as Record<string, unknown>) : undefined;
+}
+
+function convertZodOrValibotField(raw: unknown, objectsAsJson: boolean): { readonly spec: TypeSpecImpl; readonly nullable: boolean } {
+  if (!raw || typeof raw !== "object") return { spec: t.JSON, nullable: false };
+  const obj = raw as Record<string, unknown>;
+  const def = getZodDef(obj);
+  const tag = String(def?.["typeName"] ?? def?.["type"] ?? obj["type"] ?? "");
+  let isNullable = false;
+
+  switch (tag) {
+    case "ZodOptional":
+    case "optional":
+    case "ZodDefault":
+    case "default":
+    case "ZodPrefault":
+    case "prefault":
+    case "ZodNullable":
+    case "nullable":
+    case "nullish": {
+      const innerRaw = def?.["innerType"] ?? obj["wrapped"];
+      const inner = convertZodOrValibotField(innerRaw, objectsAsJson);
+      return { spec: inner.spec, nullable: true };
+    }
+    case "ZodReadonly":
+    case "readonly":
+    case "non_optional":
+    case "non_nullable": {
+      const innerRaw = def?.["innerType"] ?? obj["wrapped"];
+      return convertZodOrValibotField(innerRaw, objectsAsJson);
+    }
+    case "ZodEffects":
+    case "ZodPipe":
+    case "pipe":
+    case "transform": {
+      const innerRaw = def?.["schema"] ?? def?.["in"] ?? (Array.isArray(obj["pipe"]) ? obj["pipe"][0] : undefined);
+      const inner = convertZodOrValibotField(innerRaw, objectsAsJson);
+      const pipeItems = Array.isArray(obj["pipe"]) ? (obj["pipe"] as unknown[]) : [];
+      if (pipeItems.length > 1 && inner.spec === t.String) {
+        const actions = pipeItems.slice(1).map((p) => (p && typeof p === "object" ? String((p as Record<string, unknown>)["type"] ?? "") : ""));
+        if (actions.includes("uuid")) return { spec: t.UUID, nullable: inner.nullable };
+        if (actions.includes("iso_date")) return { spec: t.Date32, nullable: inner.nullable };
+        if (actions.includes("iso_date_time") || actions.includes("iso_timestamp")) return { spec: t.DateTime64(3, "UTC"), nullable: inner.nullable };
+      }
+      if (pipeItems.length > 1 && inner.spec === t.Float64) {
+        const actions = pipeItems.slice(1).map((p) => (p && typeof p === "object" ? String((p as Record<string, unknown>)["type"] ?? "") : ""));
+        if (actions.includes("integer")) return { spec: t.Int64, nullable: inner.nullable };
+      }
+      return inner;
+    }
+    case "ZodString":
+    case "string": {
+      const format = String(obj["format"] ?? def?.["format"] ?? "");
+      const checks = Array.isArray(def?.["checks"]) ? (def!["checks"] as unknown[]) : [];
+      const checkKinds = checks.map((c) => {
+        if (!c || typeof c !== "object") return "";
+        const rec = c as Record<string, unknown>;
+        return String(rec["kind"] ?? (rec["_zod"] && typeof rec["_zod"] === "object" ? ((rec["_zod"] as Record<string, unknown>)["def"] as Record<string, unknown> | undefined)?.["check"] ?? ((rec["_zod"] as Record<string, unknown>)["def"] as Record<string, unknown> | undefined)?.["format"] : "") ?? "");
+      });
+      if (format === "uuid" || checkKinds.includes("uuid")) return { spec: t.UUID, nullable: false };
+      if (format === "date" || checkKinds.includes("date")) return { spec: t.Date32, nullable: false };
+      if (format === "datetime" || checkKinds.includes("datetime")) return { spec: t.DateTime64(3, "UTC"), nullable: false };
+      return { spec: t.String, nullable: false };
+    }
+    case "ZodNumber":
+    case "number": {
+      const checks = Array.isArray(def?.["checks"]) ? (def!["checks"] as unknown[]) : [];
+      const isInt = Boolean(obj["isInt"]) || checks.some((c) => {
+        if (!c || typeof c !== "object") return false;
+        const rec = c as Record<string, unknown>;
+        const zodDef = rec["_zod"] && typeof rec["_zod"] === "object" ? (rec["_zod"] as Record<string, unknown>)["def"] as Record<string, unknown> | undefined : undefined;
+        return rec["kind"] === "int" || zodDef?.["format"] === "safeint" || zodDef?.["format"] === "int32" || zodDef?.["format"] === "int64";
+      });
+      return { spec: isInt ? t.Int64 : t.Float64, nullable: false };
+    }
+    case "ZodBigInt":
+    case "bigint":
+      return { spec: t.Int64, nullable: false };
+    case "ZodBoolean":
+    case "boolean":
+      return { spec: t.Bool, nullable: false };
+    case "ZodDate":
+    case "date":
+      return { spec: t.DateTime64(3, "UTC"), nullable: false };
+    case "ZodEnum":
+    case "enum":
+    case "picklist": {
+      const vals = def?.["values"] ?? obj["options"] ?? obj["values"];
+      if (Array.isArray(vals) && vals.every((v) => typeof v === "string")) {
+        return { spec: enumSpecFromStrings(vals as string[]), nullable: false };
+      }
+      const entries = def?.["entries"] ?? obj["enum"];
+      if (entries && typeof entries === "object" && !Array.isArray(entries)) {
+        const valsList = Object.values(entries as Record<string, unknown>);
+        if (valsList.length && valsList.every((v) => typeof v === "string")) {
+          return { spec: enumSpecFromStrings(valsList as string[]), nullable: false };
+        }
+        if (valsList.length && valsList.every((v) => typeof v === "number" && Number.isInteger(v))) {
+          return { spec: t.Int64, nullable: false };
+        }
+      }
+      return { spec: t.String, nullable: false };
+    }
+    case "ZodNativeEnum": {
+      const values = def?.["values"];
+      if (values && typeof values === "object" && !Array.isArray(values)) {
+        const all = Object.values(values as Record<string, unknown>);
+        if (all.length && all.every((v) => typeof v === "string")) return { spec: enumSpecFromStrings(all as string[]), nullable: false };
+        if (all.length && all.some((v) => typeof v === "number")) return { spec: t.Int64, nullable: false };
+      }
+      return { spec: t.String, nullable: false };
+    }
+    case "ZodLiteral":
+    case "literal": {
+      const litVal = def?.["value"] ?? (Array.isArray(def?.["values"]) ? def!["values"][0] : undefined) ?? obj["literal"];
+      return literalSpecOf(litVal);
+    }
+    case "ZodArray":
+    case "array": {
+      const elemRaw = def?.["type"] !== "array" && def?.["type"] !== undefined
+        ? def["type"]
+        : def?.["element"] ?? obj["item"] ?? obj["element"];
+      const elem = convertZodOrValibotField(elemRaw, objectsAsJson);
+      const elemSpec = elem.nullable ? wrapNullableSpec(elem.spec) : elem.spec;
+      return { spec: t.Array(elemSpec as never), nullable: false };
+    }
+    case "ZodRecord":
+    case "record": {
+      const valRaw = def?.["valueType"] ?? obj["value"];
+      const val = convertZodOrValibotField(valRaw, objectsAsJson);
+      const valSpec = val.nullable ? wrapNullableSpec(val.spec) : val.spec;
+      return { spec: t.Map(t.String, valSpec as never), nullable: false };
+    }
+    case "ZodObject":
+    case "object": {
+      const shapeMap = def ? readZodShape(obj, def) : (obj["entries"] && typeof obj["entries"] === "object" && !Array.isArray(obj["entries"]) ? (obj["entries"] as Record<string, unknown>) : undefined);
+      if (shapeMap && Object.keys(shapeMap).length > 0) {
+        const fields = Object.entries(shapeMap).map(([k, v]) => {
+          const inner = convertZodOrValibotField(v, objectsAsJson);
+          return [k, inner.nullable ? wrapNullableSpec(inner.spec) : inner.spec] as const;
+        });
+        return { spec: tupleOrJsonObject(fields, objectsAsJson, isNullable), nullable: false };
+      }
+      return { spec: t.JSON, nullable: false };
+    }
+    default:
+      isNullable = false;
+      return { spec: t.JSON, nullable: isNullable };
+  }
+}
+
+function tryStandardJsonSchema(schema: Record<string, unknown>, io: "input" | "output"): Record<string, unknown> | undefined {
+  const std = schema["~standard"];
+  if (!std || typeof std !== "object") return undefined;
+  const js = (std as Record<string, unknown>)["jsonSchema"];
+  if (!js || typeof js !== "object") return undefined;
+  const jsRec = js as Record<string, unknown>;
+  const fn = jsRec[io] ?? jsRec[io === "output" ? "input" : "output"];
+  if (typeof fn !== "function") return undefined;
+  for (const target of ["draft-2020-12", "draft-07"] as const) {
+    try {
+      const out = (fn as (opts: { readonly target: string }) => unknown)({ target });
+      if (out && typeof out === "object" && !Array.isArray(out)) return out as Record<string, unknown>;
+    } catch {
+      // Try next supported JSON Schema draft target.
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Convert a Standard JSON Schema v1 (`~standard.jsonSchema`), plain JSON Schema object,
+ * Zod v3/v4 object schema, or Valibot object schema into a typed offline `Frame` via `tableRef()`.
+ * Zero runtime dependencies; pure and synchronous (L10, decision 0232).
+ */
+export function fromStandardSchema<S extends Schema = DynamicSchema>(
+  database: string,
+  name: string,
+  schema: unknown,
+  options: FromStandardSchemaOptions = {},
+): Frame<S> {
+  const dbName = checkCleanText(database, "database");
+  const tableName = checkCleanText(name, "table name");
+  const opts = optionalOptionsObject<FromStandardSchemaOptions>(options, "fromStandardSchema");
+  const ioPref = opts.io ?? "output";
+  if (ioPref !== "input" && ioPref !== "output") {
+    fail("E-TYPE", `fromStandardSchema() \`io\` must be "input" or "output", got ${JSON.stringify(ioPref)}.`);
+  }
+  const objectsAsJson = checkOptionalBoolean(opts.objectsAsJson, "fromStandardSchema", "objectsAsJson") ?? false;
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) {
+    fail("E-TYPE", "fromStandardSchema() requires a schema object (Standard Schema v1 with jsonSchema, JSON Schema, Zod, or Valibot object schema).");
+  }
+  const obj = schema as Record<string, unknown>;
+  const cols: Record<string, TypeSpecImpl> = {};
+
+  // 1. Standard JSON Schema v1 (`~standard.jsonSchema`).
+  const stdJsonSchema = tryStandardJsonSchema(obj, ioPref);
+  const jsonSchema =
+    stdJsonSchema ??
+    ((obj["type"] === "object" && obj["properties"] && typeof obj["properties"] === "object" && !Array.isArray(obj["properties"])) ||
+    (obj["properties"] && typeof obj["properties"] === "object" && !Array.isArray(obj["properties"]))
+      ? obj
+      : undefined);
+
+  if (jsonSchema) {
+    const props = jsonSchema["properties"];
+    if (!props || typeof props !== "object" || Array.isArray(props) || Object.keys(props).length === 0) {
+      fail("E-TYPE", "fromStandardSchema() object JSON Schema must define a non-empty `properties` map.");
+    }
+    const reqSet = new Set(
+      Array.isArray(jsonSchema["required"])
+        ? (jsonSchema["required"] as unknown[]).filter((k): k is string => typeof k === "string")
+        : [],
+    );
+    for (const [k, v] of Object.entries(props as Record<string, unknown>)) {
+      const inner = convertJsonSchemaField(v, objectsAsJson);
+      cols[k] = reqSet.has(k) ? inner : wrapNullableSpec(inner);
+    }
+  } else {
+    // 2. Zod v3/v4 object schema or Valibot object schema (no runtime dependency).
+    const def = getZodDef(obj);
+    const zodTag = String(def?.["typeName"] ?? def?.["type"] ?? "");
+    const zodShape = (zodTag === "ZodObject" || zodTag === "object") && def ? readZodShape(obj, def) : undefined;
+    const valibotEntries =
+      obj["type"] === "object" && obj["entries"] && typeof obj["entries"] === "object" && !Array.isArray(obj["entries"])
+        ? (obj["entries"] as Record<string, unknown>)
+        : undefined;
+    const fields = zodShape ?? valibotEntries;
+    if (!fields || Object.keys(fields).length === 0) {
+      fail(
+        "E-TYPE",
+        "fromStandardSchema() could not introspect object fields from the supplied schema.",
+        {
+          suggestion:
+            "Provide a schema with ~standard.jsonSchema (Standard JSON Schema v1), a plain JSON Schema object with properties, or a Zod/Valibot object schema with shape/entries.",
+        },
+      );
+    }
+    for (const [k, v] of Object.entries(fields)) {
+      const converted = convertZodOrValibotField(v, objectsAsJson);
+      cols[k] = converted.nullable ? wrapNullableSpec(converted.spec) : converted.spec;
+    }
+  }
+
+  return tableRef(
+    dbName,
+    tableName,
+    cols as never,
+    opts.roles ? ({ roles: opts.roles } as never) : undefined,
+  ) as unknown as Frame<S>;
 }

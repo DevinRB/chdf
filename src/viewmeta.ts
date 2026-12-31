@@ -435,6 +435,29 @@ function extractQuerySources(list: readonly Token[], start: number, defaultDb: s
   return dedupeTables(found.map((entry) => entry.name));
 }
 
+function extractViewParameters(definition: string, list: readonly Token[], start: number): [string, string][] {
+  const seen = new Set<string>();
+  const out: [string, string][] = [];
+  for (let i = start; i < list.length; i++) {
+    if (!isPunct(list[i], "{")) continue;
+    const end = closing(list, i);
+    const nameTok = list[i + 1];
+    const colonTok = list[i + 2];
+    const typeFirst = list[i + 3];
+    if (isIdent(nameTok) && isPunct(colonTok, ":") && typeFirst?.kind === "word" && end > i + 3) {
+      const paramName = nameTok.value;
+      const typeEndTok = list[end - 1]!;
+      const paramType = definition.slice(typeFirst.from, typeEndTok.to).trim();
+      if (paramType && !seen.has(paramName)) {
+        seen.add(paramName);
+        out.push([paramName, paramType]);
+      }
+      i = end;
+    }
+  }
+  return out;
+}
+
 /**
  * Parses View / Materialized View / Refreshable Materialized View metadata purely from a server's
  * `create_table_query` DDL string. Returns `undefined` for empty/withheld definitions or non-view DDL.
@@ -606,6 +629,10 @@ export function parseViewMeta(defaultDb: string, definition: string | null | und
   }
 
   const sources = selectAt > 0 && selectAt < list.length ? extractQuerySources(list, selectAt, defaultDb) : [];
+  const parameters =
+    selectAt > 0 && selectAt < list.length && (!engine || engine === "ParameterizedView" || engine === "View")
+      ? extractViewParameters(definition, list, selectAt)
+      : [];
   const refresh: RefreshMeta | undefined = refreshMode && refreshInterval
     ? {
         mode: refreshMode,
@@ -621,6 +648,7 @@ export function parseViewMeta(defaultDb: string, definition: string | null | und
   return {
     ...(target ? { target } : {}),
     ...(sources.length ? { sources } : {}),
+    ...(parameters.length ? { parameters } : {}),
     ...(refresh ? { refresh } : {}),
     ...(populate ? { populate: true } : {}),
   };

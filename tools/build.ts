@@ -749,9 +749,12 @@ export declare function connectLocal<C extends CatalogTypes = DynamicCatalog>(
   DynamicSchema,
   Frame,
   ResultColumn,
+  RoleOverlay,
+  Roles,
   Schema,
   SchemaOfSpec,
   SchemaSpec,
+  TableSemanticsOverlay,
   TypeSpecs,
 } from "./contracts.js";
 
@@ -1002,6 +1005,46 @@ export declare function snapshotFromSource(
   source: SourceDescriptor,
   options: { readonly database?: string; readonly table: string; readonly pulledAt?: string; readonly signal?: AbortSignal },
 ): Promise<CatalogSnapshot>;
+
+export interface PullTypesOptions {
+  readonly docs?: boolean;
+  readonly functions?: boolean;
+  readonly observed?: boolean;
+}
+
+export interface EmitTypesOptions extends PullTypesOptions {
+  readonly typeName?: string;
+  readonly contracts?: string;
+}
+
+export interface ModuleOfOptions extends EmitTypesOptions {}
+
+export interface FromDdlOptions {
+  readonly database?: string;
+  readonly pulledAt?: string;
+  readonly serverVersion?: string;
+  readonly annotations?: readonly RoleOverlay[];
+  readonly semantics?: readonly TableSemanticsOverlay[];
+}
+
+export interface FromStandardSchemaOptions {
+  readonly roles?: Roles;
+  readonly io?: "input" | "output";
+  readonly objectsAsJson?: boolean;
+}
+
+export declare function typesOf(snapshot: CatalogSnapshot, options?: EmitTypesOptions): string;
+export declare function typesOf(snapshot: CatalogSnapshot, name: string, contracts: string, options?: PullTypesOptions): string;
+export declare function typesDirOf(snapshot: CatalogSnapshot, options?: EmitTypesOptions): Readonly<Record<string, string>>;
+export declare function typesDirOf(snapshot: CatalogSnapshot, name: string, contracts: string, options?: PullTypesOptions): Readonly<Record<string, string>>;
+export declare function moduleOf(snapshot: CatalogSnapshot, options?: ModuleOfOptions): string;
+export declare function fromDdl(ddlSql: string, options?: FromDdlOptions): CatalogSnapshot;
+export declare function fromStandardSchema<S extends Schema = DynamicSchema>(
+  database: string,
+  name: string,
+  schema: unknown,
+  options?: FromStandardSchemaOptions,
+): Frame<S>;
 `,
   );
 

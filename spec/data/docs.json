@@ -1478,6 +1478,31 @@
       "signature": "snapshotFromSource(conn, descriptor, { database?, table })",
       "example": "await snapshotFromSource(ch, fileExpr(\"./trades.parquet\"), { table: \"trades\" })"
     },
+    "typesOf": {
+      "summary": "Emit static `.d.ts` declarations (`<Name>`, `<Name>Semantics`, `<Name>Dictionaries`, and optional `<Name>Functions`) from a `CatalogSnapshot` (`@chdf/chdf/sources`).",
+      "signature": "typesOf(snapshot, { typeName?, contracts?, docs?, functions?, observed? }?)",
+      "example": "typesOf(snapshot, { typeName: \"Warehouse\" })"
+    },
+    "typesDirOf": {
+      "summary": "Emit per-database `.d.ts` modules plus an `index.d.ts` barrel (including dictionary-only databases) from a `CatalogSnapshot` (`@chdf/chdf/sources`).",
+      "signature": "typesDirOf(snapshot, { typeName?, contracts?, docs?, functions?, observed? }?)",
+      "example": "typesDirOf(snapshot, { typeName: \"Warehouse\" })"
+    },
+    "moduleOf": {
+      "summary": "Emit a single self-contained `catalog.ts` module exporting static types, `snapshot`, `db`, and `connectCatalog()` (`@chdf/chdf/sources`).",
+      "signature": "moduleOf(snapshot, { typeName?, contracts?, docs?, functions?, observed? }?)",
+      "example": "moduleOf(snapshot, { typeName: \"Warehouse\" })"
+    },
+    "fromDdl": {
+      "summary": "Parse ClickHouse `CREATE TABLE`, `CREATE [MATERIALIZED|LIVE|WINDOW] VIEW`, and `CREATE DICTIONARY` DDL purely offline into a deterministic `CatalogSnapshot` (`@chdf/chdf/sources`).",
+      "signature": "fromDdl(ddlSql, { database?, pulledAt?, serverVersion?, annotations?, semantics? }?)",
+      "example": "fromDdl(\"CREATE TABLE app.events (id UInt64) ENGINE = MergeTree ORDER BY id;\")"
+    },
+    "fromStandardSchema": {
+      "summary": "Convert a Standard JSON Schema v1 (`~standard.jsonSchema`), plain JSON Schema, Zod v3/v4 shape, or Valibot object schema into a typed offline `Frame` with zero runtime dependencies (`@chdf/chdf/sources`).",
+      "signature": "fromStandardSchema(database, name, schema, { roles?, io?, objectsAsJson? }?)",
+      "example": "fromStandardSchema(\"app\", \"orders\", orderSchema)"
+    },
     "fileExpr": {
       "summary": "Build an L8-safe `SourceDescriptor` for ClickHouse `file(...)` with format/compression inference (`@chdf/chdf/sources`).",
       "signature": "fileExpr(path, { format?, compression?, structure? }?)",

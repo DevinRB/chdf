@@ -20,7 +20,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
 import { ChdfError, catalog } from "../src/index.ts";
-import { STATEMENTS, constraintsOf, dictionaryOf, diffCatalogs, domainOf, formatCatalogDiff, projectionsOf, recognise, shownConstraints, shownProjections, shownSkipIndexes, skipIndexesOf, snapshotOf, typesDirOf, typesOf, viewMetaOf, type Pulled, type Row } from "../src/pull.ts";
+import { STATEMENTS, constraintsOf, dictionaryOf, diffCatalogs, domainOf, formatCatalogDiff, fromDdl, mergeSnapshots, moduleOf, projectionsOf, recognise, sameSnapshotContent, shownConstraints, shownProjections, shownSkipIndexes, skipIndexesOf, snapshotOf, typesDirOf, typesOf, viewMetaOf, type Pulled, type Row } from "../src/pull.ts";
 
 const column = (name: string, ordinal: number, type: string, key: boolean): Row => ({
   database: "r8", table: "accounts", name, ordinal: String(ordinal), type, comment: "", default_kind: "", sorting: key ? "1" : "0", primary: key ? "1" : "0", partition: "0", sampling: "0", compressed: "0",
@@ -1652,6 +1652,141 @@ test("L10, L11 [fixture]: #675 (decision 0227) diffCatalogs() classifies additiv
   const narrowDiff = diffCatalogs(snapA, snapBNarrowedClosed);
   assert.equal(narrowDiff.hasBreaking, true, "removing closed domain values must remain breaking even on additive Enum type");
 });
+
+test("§4.1, §4.6, L10 [fixture]: Wave B2 parses ParameterizedView parameters, emits dictionary types, moduleOf, fromDdl, sameSnapshotContent, and mergeSnapshots", () => {
+  // 1. ParameterizedView parameter extraction (ignores JSON literals, deduplicates, handles nested types)
+  const pvDef =
+    "CREATE VIEW analytics.user_events AS " +
+    "SELECT id, user_id, {'k': 'v'} AS meta FROM analytics.events " +
+    "WHERE user_id = {user_id:UInt64} AND ts >= {since:DateTime64(3, 'UTC')} " +
+    "AND hasAny(tags, {tags:Array(String)}) AND user_id != {user_id:UInt64}";
+  const pvMeta = viewMetaOf("analytics", pvDef, "ParameterizedView");
+  assert.deepEqual(pvMeta?.parameters, [
+    ["user_id", "UInt64"],
+    ["since", "DateTime64(3, 'UTC')"],
+    ["tags", "Array(String)"],
+  ]);
+  assert.deepEqual(pvMeta?.sources, [{ database: "analytics", table: "events" }]);
+
+  // 2. fromDdl() offline parsing: complex types, DEFAULT/MATERIALIZED/ALIAS/EPHEMERAL, comments, keys, dict, parameterized view
+  const ddl = `
+    -- Initial setup
+    SET allow_experimental_object_type = 1;
+    CREATE DATABASE IF NOT EXISTS analytics;
+    USE analytics;
+    CREATE OR REPLACE TABLE events (
+      id UInt64 COMMENT 'Primary event id',
+      ts DateTime64(3,'UTC') DEFAULT now64(3),
+      day Date MATERIALIZED toDate(ts),
+      label String ALIAS concat('ev:', toString(id)),
+      secret_in String EPHEMERAL,
+      amount Decimal(18,2),
+      kind Enum8('click'=1,'refund'=-1),
+      region LowCardinality(Nullable(String)),
+      tags Array(String),
+      props Map(String,Int64),
+      coord Tuple(x Float64, y Float64),
+      payload JSON(max_dynamic_paths = 64),
+      INDEX idx_region region TYPE bloom_filter GRANULARITY 2,
+      CONSTRAINT amount_pos CHECK amount >= 0
+    ) ENGINE = MergeTree()
+    PARTITION BY toYYYYMM(ts)
+    PRIMARY KEY (id)
+    ORDER BY (id, ts)
+    COMMENT 'Core events table';
+
+    /* Dictionary with flat key */
+    CREATE OR REPLACE DICTIONARY IF NOT EXISTS ref.country_dict (
+      code UInt8,
+      name String DEFAULT 'unknown'
+    ) PRIMARY KEY code
+    SOURCE(NULL())
+    LAYOUT(FLAT())
+    LIFETIME(0)
+    COMMENT 'ISO country lookup';
+
+    CREATE VIEW events_by_kind (id UInt64, kind Enum8('click'=1,'refund'=-1)) AS
+    SELECT id, kind FROM analytics.events WHERE kind = {target_kind:String};
+  `;
+  const snap1 = fromDdl(ddl);
+  const snap2 = fromDdl(ddl);
+  assert.equal(snap1.pulledAt, "1970-01-01T00:00:00Z", "fromDdl() default pulledAt must be deterministic (L10)");
+  assert.equal(snap1.catalogVersion, snap2.catalogVersion);
+  assert.equal(sameSnapshotContent(snap1, { ...snap2, pulledAt: "2026-12-31T08:00:00Z" }), true);
+
+  const events = snap1.tables.find((tb) => tb.database === "analytics" && tb.table === "events")!;
+  assert.ok(events);
+  assert.equal(events.engine, "MergeTree");
+  assert.equal(events.comment, "Core events table");
+  assert.equal(events.partitionKey, "toYYYYMM(ts)");
+  assert.deepEqual(events.primaryKey, ["id"]);
+  assert.deepEqual(events.sortingKey, ["id", "ts"]);
+  assert.equal(events.columns.some((c) => c.name === "secret_in"), false, "EPHEMERAL column must be omitted from readable columns");
+  assert.equal(events.columns.find((c) => c.name === "ts")?.defaultKind, "DEFAULT");
+  assert.equal(events.columns.find((c) => c.name === "day")?.defaultKind, "MATERIALIZED");
+  assert.equal(events.columns.find((c) => c.name === "label")?.defaultKind, "ALIAS");
+  assert.equal(events.columns.find((c) => c.name === "amount")?.dtype.kind, "decimal");
+  assert.equal(events.columns.find((c) => c.name === "kind")?.dtype.kind, "enum");
+  assert.equal(events.columns.find((c) => c.name === "ts")?.dtype.kind, "datetime64");
+  assert.equal(events.columns.find((c) => c.name === "region")?.dtype.kind, "lowCardinality");
+  assert.equal(events.columns.find((c) => c.name === "tags")?.dtype.kind, "array");
+  assert.equal(events.columns.find((c) => c.name === "props")?.dtype.kind, "map");
+  assert.equal(events.columns.find((c) => c.name === "coord")?.dtype.kind, "tuple");
+  assert.equal(events.columns.find((c) => c.name === "payload")?.dtype.kind, "json");
+  assert.equal(events.skipIndexes?.length, 1);
+  assert.equal(events.constraints.length, 1);
+
+  const pv = snap1.tables.find((tb) => tb.database === "analytics" && tb.table === "events_by_kind")!;
+  assert.equal(pv.engine, "ParameterizedView");
+  assert.equal(pv.isView, true);
+  assert.deepEqual(pv.viewMeta?.parameters, [["target_kind", "String"]]);
+  assert.equal(snap1.dictionaries.length, 1);
+  assert.equal(snap1.dictionaries[0]!.database, "ref");
+  assert.equal(snap1.dictionaries[0]!.name, "country_dict");
+  assert.deepEqual(snap1.dictionaries[0]!.keys, [["code", "UInt8"]]);
+  // Validated by catalog() runtime loader (verifies ViewMeta.parameters + catalogVersion)
+  catalog(snap1);
+
+  // 3. Dictionary declarations + ParameterizedView parameters in typesOf(), typesDirOf(), and moduleOf()
+  const dts = typesOf(snap1, { typeName: "AppDb", contracts: "@chdf/chdf" });
+  assert.match(dts, /export type AppDbDictionaries =/);
+  assert.match(dts, /country_dict:/);
+  assert.match(dts, /readonly code: ColType<TInt<8, false>, false>;/);
+  assert.match(dts, /readonly name: ColType<TStr, false>;/);
+  assert.match(dts, /Parameters: target_kind: String/);
+  assert.match(dts, /`ref\.country_dict` · Dictionary · keys: code \(UInt8\)/);
+
+  const dirFiles = typesDirOf(snap1, { typeName: "AppDb", contracts: "@chdf/chdf" });
+  assert.ok(dirFiles["ref.d.ts"], "dictionary-only database must emit its own .d.ts module");
+  assert.match(dirFiles["ref.d.ts"]!, /export type AppDb_refDictionaries =/);
+  assert.match(dirFiles["index.d.ts"]!, /export type AppDbDictionaries =/);
+  assert.match(dirFiles["index.d.ts"]!, /ref: AppDb_refDictionaries;/);
+
+  const modText = moduleOf(snap1, { typeName: "AppDb", contracts: "@chdf/chdf" });
+  assert.match(modText, /import \{ catalog, connect \} from "@chdf\/chdf";/);
+  assert.match(modText, /export type AppDb =/);
+  assert.match(modText, /export type AppDbDictionaries =/);
+  assert.match(modText, /export const snapshot: CatalogSnapshot =/);
+  assert.match(modText, /export const db: Catalog<AppDb>\["db"\] = catalog<AppDb>\(snapshot\)\.db;/);
+  assert.match(modText, /export function connectCatalog\(options: Omit<ConnectOptions, "snapshot">\): Promise<Connection<AppDb>>/);
+
+  // 4. Inline PRIMARY KEY inside CREATE TABLE column list
+  const inlinePk = fromDdl("CREATE TABLE default.kv (k String, v Int32, PRIMARY KEY (k)) ENGINE = MergeTree ORDER BY k;");
+  assert.deepEqual(inlinePk.tables[0]!.primaryKey, ["k"]);
+  assert.equal(inlinePk.tables[0]!.columns.find((c) => c.name === "k")?.keys.primary, true);
+
+  // 5. mergeSnapshots() preserves unrelated databases and updates matching tables
+  const extra = fromDdl("CREATE TABLE billing.invoices (inv_id UInt64, total Float64) ENGINE = MergeTree ORDER BY inv_id;");
+  const merged = mergeSnapshots(snap1, extra);
+  assert.deepEqual(
+    merged.tables.map((tb) => `${tb.database}.${tb.table}`),
+    ["analytics.events", "analytics.events_by_kind", "billing.invoices"],
+  );
+  assert.equal(merged.dictionaries.length, 1);
+  assert.equal(sameSnapshotContent(snap1, merged), false);
+  catalog(merged);
+});
+
 
 
 
