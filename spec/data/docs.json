@@ -223,6 +223,10 @@
       "summary": "Order rows explicitly by one or more columns or sort specs (`asc`/`desc`) with deterministic NULL placement.",
       "example": ".sortBy(desc(\"price\"), asc(\"date\"))"
     },
+    "after": {
+      "summary": "Resume keyset cursor pagination after an active `sortBy()` using a base64url token from `table.nextCursor()`/`encodeCursor()` or a cursor record of literals/`param()` slots (L8, S2, S26).",
+      "example": ".sortBy(\"ts\", \"id\").after({ ts: \"2026-01-01T00:00:00.000Z\", id: 100n }).limit(50)"
+    },
     "limit": {
       "summary": "Return at most `n` rows (with an optional row `offset`).",
       "example": ".limit(20)"
@@ -1399,7 +1403,7 @@
       "example": "export const POST = createSealedHandler(endpoints, { url, cors: true, cacheableGet: \"buffer\", maxResponseBytes: 16_777_216, authorize: async (req) => ({ tenant: user.org }) })"
     },
     "connectLocal": {
-      "summary": "Connect to an embedded in-process ClickHouse engine (`@chdf/chdf/chdb`, optional peer `chdb`) for zero-server local analytics with `.loadTable()`, `.file()`, `.s3()`, `.sqlite()`, `.exec()`, and `.refresh()` helpers.",
+      "summary": "Connect to an embedded in-process ClickHouse engine (`@chdf/chdf/chdb`, optional peer `chdb`) for zero-server local analytics with `.loadTable()`, `.seedCatalog()`, `.file()`, `.s3()`, `.sqlite()`, `.exec()`, and `.refresh()` helpers.",
       "signature": "connectLocal({ path?, databases?, database?, settings?, budget?, cache?, roles? }?)",
       "example": "const ch = await connectLocal(); const trades = await ch.loadTable(\"trades\", [{ sym: \"AAPL\", px: 190.5 }])"
     },
@@ -1834,9 +1838,44 @@
       "example": "await executeDdlStatements(localConn, plan.statements)"
     },
     "seedCatalog": {
-      "summary": "Stand up empty schema-identical databases and tables from a `CatalogSnapshot` against any `LocalConnection`, `Connection`, `Transport`, or `chdb` `Session` (`@chdf/chdf/ddl`).",
-      "signature": "seedCatalog(conn, snapshot, { localEngines?, targetDatabase?, dryRun? }?)",
-      "example": "await seedCatalog(localConn, snapshot)"
+      "summary": "Stand up empty schema-identical databases and tables from a `CatalogSnapshot` against any `LocalConnection` (also `localConn.seedCatalog(snapshot, options?)`, refreshing `ch.db`), `Connection`, `Transport`, or `chdb` `Session` (`@chdf/chdf/ddl`).",
+      "signature": "seedCatalog(conn, snapshot, { localEngines?, targetDatabase?, dryRun? }?) | localConn.seedCatalog(snapshot, options?)",
+      "example": "await localConn.seedCatalog(snapshot)"
+    },
+    "insert": {
+      "summary": "Insert typed row objects, a `Table`, or an async iterable batch into ClickHouse via `Connection.insert()` (`ArrowStream` or `JSONEachRow` with L8 quoting and column/Enum validation).",
+      "signature": "conn.insert(table, data, { batchRows?, columns?, asyncInsert?, waitForAsyncInsert?, format?, settings?, timeout?, signal? }?)",
+      "example": "await conn.insert(db.analytics.orders, [{ id: 1n, sym: \"AAPL\", price: 190.5 }])"
+    },
+    "exec": {
+      "summary": "Execute a compiled write (`frame.insertInto(...)`) or parameterized DDL/DML statement (`{ sql, params }`, or raw string on `LocalConnection`) via `Connection.exec()` (L8).",
+      "signature": "conn.exec(compiledOrStmt, { settings?, timeout?, signal? }?)",
+      "example": "await conn.exec(frame.insertInto(db.analytics.rollup))"
+    },
+    "tail": {
+      "summary": "Return a zero-copy view over the last `n` rows of a `Table` or `LocalFrame` (default `10`).",
+      "signature": "table.tail(n?) | localFrame.tail(n?, options?)",
+      "example": "table.tail(5)"
+    },
+    "toHtml": {
+      "summary": "Format an immutable `Table` as an escaped HTML table for Jupyter notebooks and rich previews (L10).",
+      "signature": "table.toHtml({ maxRows?, showTypes?, maxColWidth? }?)",
+      "example": "table.toHtml({ maxRows: 20, showTypes: true })"
+    },
+    "nextCursor": {
+      "summary": "Encode the last row's values for `keys` on a `Table` into a lossless base64url cursor token (`null` when empty; pairs with `.after()`, L5).",
+      "signature": "table.nextCursor(keys)",
+      "example": "const cursor = page.nextCursor([\"ts\", \"id\"])"
+    },
+    "withDerivedMeasures": {
+      "summary": "Return a new `SemanticModel` adding derived measures computed from sibling measures via `(m) => ({ ... })` without mutating the base model (L10).",
+      "signature": "model.withDerivedMeasures(table, (m) => ({ ... }))",
+      "example": "model.withDerivedMeasures(\"default.orders\", (m) => ({ margin: m.profit.div(m.revenue) }))"
+    },
+    "format": {
+      "summary": "Pretty-print a `CompiledQuery`'s SQL onto clean indented lines (`compiled.format()`, display-only `inlineParams` never mutates wire SQL; L8).",
+      "signature": "compiled.format({ indent?, inlineParams? }?)",
+      "example": "frame.sql().format({ indent: 2 })"
     },
     "encodeCursor": {
       "summary": "Encode a flat keyset cursor map into a lossless URL-safe base64url token preserving `bigint`, `Date`, `DecimalValue`, `InstantValue`, and `DateValue` (L5, L10, ADR 0240).",

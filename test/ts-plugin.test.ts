@@ -1309,3 +1309,65 @@ test("L2 [fixture]: (decision 0228, #676) ts-plugin and demo share src/hover-for
   );
 });
 
+test("L2 [fixture]: (#734, decision 0241) ts-plugin handles .after() and .tail() hover docs, formula completion context, and inlay hints", () => {
+  const code = `
+import { expr, t, tableRef, toLocal, where } from "./src/index.ts";
+
+const trades = tableRef("market", "trades", {
+  ts: t.DateTime64(3, "UTC"),
+  id: t.Int64,
+  price: t.Float64,
+  qty: t.UInt32,
+});
+
+const paged = trades
+  .sortBy("ts", "id")
+  .after({ ts: "2026-01-01T00:00:00.000Z", id: 100n })
+  .filter(where\`pr\`)
+  .assign({ gross: expr\`price * qty\` });
+
+const localTail = toLocal([{ ts: new Date(), id: 1n, price: 10.5 }]).tail(5);
+const afterOnly = trades.sortBy("ts", "id").after({ ts: "2026-01-01T00:00:00.000Z", id: 100n });
+`;
+  const { fileName, service } = createWrappedService(code, { inlayHints: true });
+
+  // 1. Formula completion inside .after(...).filter(where`pr`) still resolves active columns
+  const whereCursor = code.indexOf("where`pr`") + "where`pr".length;
+  const comps = service.getCompletionsAtPosition(fileName, whereCursor, undefined);
+  assert.ok(comps);
+  const compNames = new Set(comps.entries.map((e) => e.name));
+  assert.ok(compNames.has("price") && compNames.has("id") && compNames.has("ts"), "expected active columns after .after()");
+
+  // 2. QuickInfo hover on .after() and .tail() preserves chdf docs & schema cards
+  const afterPos = code.indexOf(".after(") + 2;
+  const afterHover = service.getQuickInfoAtPosition(fileName, afterPos);
+  assert.ok(afterHover, "expected QuickInfo on .after()");
+  const afterDocs = (afterHover.documentation ?? []).map((p) => p.text).join("");
+  assert.match(afterDocs, /cursor/i, `expected cursor docs on .after(), got: ${afterDocs}`);
+
+  const tailPos = code.indexOf(".tail(") + 2;
+  const tailHover = service.getQuickInfoAtPosition(fileName, tailPos);
+  assert.ok(tailHover, "expected QuickInfo on .tail()");
+  const tailDocs = (tailHover.documentation ?? []).map((p) => p.text).join("");
+  assert.match(tailDocs, /last/i, `expected tail docs on .tail(), got: ${tailDocs}`);
+
+  // 3. simplifyChdfQuickInfo enriches .after() and .tail() from chdf/guide when JSDoc is absent
+  const synthAfter = simplifyChdfQuickInfo("(method) Frame<S>.after(cursor: string | CursorInput<S>): Frame<S>", "after", "");
+  assert.ok(synthAfter);
+  assert.match(synthAfter.docs, /keyset cursor/i);
+  const synthTail = simplifyChdfQuickInfo("(method) LocalFrame<S>.tail(n?: number): Table<S>", "tail", "");
+  assert.ok(synthTail);
+  assert.match(synthTail.docs, /last `n` rows/i);
+
+  // 4. Inlay hints: .assign() after .after() emits +gross hint, while schema-preserving .after() and .tail() emit no spurious schema-diff hints
+  const hints = service.provideInlayHints(fileName, { start: 0, length: code.length }, {});
+  assert.ok(hints.some((h) => String(h.text).includes("+gross:")), `expected +gross inlay hint after .after(), got: ${hints.map((h) => h.text).join(" | ")}`);
+  const tailStart = code.indexOf("const localTail");
+  const tailEnd = code.indexOf(";", tailStart);
+  assert.equal(hints.filter((h) => h.position >= tailStart && h.position <= tailEnd).length, 0, ".tail() must not emit spurious schema-diff inlay hints");
+  const afterOnlyStart = code.indexOf("const afterOnly");
+  const afterOnlyEnd = code.indexOf(";", afterOnlyStart);
+  assert.equal(hints.filter((h) => h.position >= afterOnlyStart && h.position <= afterOnlyEnd).length, 0, ".after() must not emit spurious schema-diff inlay hints");
+});
+
+

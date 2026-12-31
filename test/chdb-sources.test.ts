@@ -1567,6 +1567,96 @@ test("L8, L11 [fixture]: #715 connectLocal() supports insert() (rows, Table, Asy
   }
 });
 
+test("L8 [fixture]: (#734, decision 0241) localConn.seedCatalog() creates local MergeTree tables from a Cloud/Replicated snapshot, refreshes ch.db immediately, and supports insert() + typed queries", async () => {
+  const { defineTable, snapshotFromTables } = await import("../src/ddl.ts");
+  const ordersDef = defineTable({
+    database: "prod_seed_734",
+    name: "orders",
+    columns: {
+      id: t.UInt32,
+      sym: t.String,
+      qty: t.UInt32,
+      price: t.Float64,
+    },
+    engine: "MergeTree",
+    orderBy: ["sym", "id"],
+  });
+  const baseSnap = snapshotFromTables([ordersDef]);
+  const prodCloudSnapshot = {
+    ...baseSnap,
+    tables: baseSnap.tables.map((tb) => ({ ...tb, engine: "SharedReplacingMergeTree" })),
+  };
+
+  const ch = await connectLocal();
+  try {
+    // 1. dryRun plans DDL without mutating chdb or ch.db
+    const dry = await ch.seedCatalog(prodCloudSnapshot, { dryRun: true });
+    assert.equal(dry.executed, 0);
+    assert.deepEqual(dry.tables, ["prod_seed_734.orders"]);
+    assert.ok(dry.statements.some((s) => /ENGINE = ReplacingMergeTree/.test(s)));
+    assert.equal((ch.db as Record<string, unknown>)["prod_seed_734"], undefined, "dryRun must not mutate ch.db");
+
+    // 2. Live seedCatalog() creates local MergeTree tables and refreshes ch.db automatically
+    const seeded = await ch.seedCatalog(prodCloudSnapshot);
+    assert.equal(seeded.executed, 2);
+    assert.deepEqual(seeded.databases, ["prod_seed_734"]);
+    assert.deepEqual(seeded.tables, ["prod_seed_734.orders"]);
+
+    const seededDb = (ch.db as Record<string, Record<string, ReturnType<typeof tableRef>>>)["prod_seed_734"];
+    assert.ok(seededDb?.["orders"], "seeded table must be immediately visible on ch.db after seedCatalog()");
+
+    // 3. Immediate insert() + typed query via ch.db without manual refresh()
+    const ins = await ch.insert(seededDb["orders"]!, [
+      { id: 1, sym: "AAPL", qty: 10, price: 185.5 },
+      { id: 2, sym: "MSFT", qty: 20, price: 420.0 },
+      { id: 3, sym: "AAPL", qty: 5, price: 190.0 },
+    ]);
+    assert.equal(ins.rowsWritten, 3n);
+
+    const agg = await seededDb["orders"]!
+      .groupBy("sym")
+      .agg((r) => ({ trades: count(), shares: r["qty"]!.sum() }))
+      .sortBy("sym")
+      .collect();
+    assert.deepEqual(
+      [...agg.rows()].map((row) => [row["sym"], Number(row["trades"]), Number(row["shares"])]),
+      [
+        ["AAPL", 2, 15],
+        ["MSFT", 1, 20],
+      ],
+    );
+
+    // 4. targetDatabase override seeds into a custom local database and refreshes ch.db
+    const devSeeded = await ch.seedCatalog(prodCloudSnapshot, { targetDatabase: "dev_seed_734" });
+    assert.equal(devSeeded.executed, 2);
+    assert.deepEqual(devSeeded.databases, ["dev_seed_734"]);
+    assert.deepEqual(devSeeded.tables, ["dev_seed_734.orders"]);
+    const devTable = (ch.db as Record<string, Record<string, unknown>>)["dev_seed_734"]?.["orders"];
+    assert.ok(devTable, "targetDatabase table must appear on ch.db immediately");
+
+    // 5. Validation errors: unknown option (sync via takes()) and invalid snapshot
+    assert.throws(
+      () => ch.seedCatalog(prodCloudSnapshot, { bogusOption: true } as never),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+    );
+    await assert.rejects(
+      () => ch.seedCatalog(null as never),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+    );
+  } finally {
+    await ch.exec("DROP DATABASE IF EXISTS prod_seed_734").catch(() => {});
+    await ch.exec("DROP DATABASE IF EXISTS dev_seed_734").catch(() => {});
+    await ch.disconnect();
+  }
+
+  // 6. Calling seedCatalog() after disconnect throws E-OFFLINE
+  await assert.rejects(
+    () => ch.seedCatalog(prodCloudSnapshot),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-OFFLINE",
+  );
+});
+
+
 
 
 

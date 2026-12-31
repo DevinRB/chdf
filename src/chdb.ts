@@ -72,6 +72,7 @@ import { HTTP_SESSION_PARAMS, mapServerErrorLocation, parseServerException, resp
 import { t, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical } from "./value.ts";
 import { civilDate, instantWire, paramText as wireParamText, validateDatabaseName, wireParams } from "./wire.ts";
+import type { SeedCatalogOptions, SeedCatalogResult } from "./ddl.ts";
 
 export interface ChdbStreamChunkLike {
   raw(): Uint8Array;
@@ -287,6 +288,12 @@ export type LocalConnection<C extends CatalogTypes = DynamicCatalog> = {
   deltaLake<Spec extends SchemaSpec>(options: LakeSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
   /** Re-introspect the embedded catalog so `conn.db`, `conn.catalogVersion`, and `conn.info()` reflect newly created or dropped tables (decision 0186). */
   refresh(): Promise<void>;
+  /**
+   * Stand up empty schema-identical local databases and tables from a pulled `CatalogSnapshot`
+   * (mapping Cloud/cluster `Shared*`/`Replicated*`/`Distributed` engines to local `MergeTree` equivalents by default),
+   * and refresh `conn.db` so seeded tables are immediately queryable (decisions 0239, 0241).
+   */
+  seedCatalog(snapshot: CatalogSnapshot, options?: SeedCatalogOptions): Promise<SeedCatalogResult>;
   /** Create (or replace) a `Memory` table in embedded `chdb` from a `Table` or JS row objects, refresh `conn.db`, and return its `Frame` (decision 0186). */
   loadTable<S extends Schema>(
     name: string,
@@ -1126,6 +1133,7 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
   }
 
   const introspectDbs = validatedDatabases ?? (effectiveDatabase !== undefined ? [effectiveDatabase] : undefined);
+  const trackedDbs = new Set<string>(introspectDbs ?? []);
 
   let disconnected = false;
   const execStmt = takes("exec", 2, async (statement: unknown, params?: unknown) => {
@@ -1138,7 +1146,8 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
 
     const refreshInternal = async (replacedTarget?: { readonly database?: string; readonly table: string }): Promise<void> => {
       if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
-      const rawNextSnap = await introspectSnapshot(transport, currentConn.capabilities, introspectDbs, undefined, true, true);
+      const dbsToIntrospect = trackedDbs.size > 0 ? [...trackedDbs] : undefined;
+      const rawNextSnap = await introspectSnapshot(transport, currentConn.capabilities, dbsToIntrospect, undefined, true, true);
       const prevSnap = connectionSnapshot(currentConn as unknown as Connection);
       let nextSnap: CatalogSnapshot = rawNextSnap;
       if (prevSnap?.observations?.length) {
@@ -1175,6 +1184,25 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
     };
 
     const refreshFn = takes("refresh", 0, (): Promise<void> => refreshInternal());
+
+    const seedCatalogFn = takes(
+      "seedCatalog",
+      "2 localEngines ifNotExists databases targetDatabase onCluster fallbackEngine dryRun",
+      async (rawSnapshot: unknown, rawOptions?: unknown): Promise<SeedCatalogResult> => {
+        if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+        if (!rawSnapshot || typeof rawSnapshot !== "object" || !Array.isArray((rawSnapshot as CatalogSnapshot).tables)) {
+          fail("E-TYPE", "seedCatalog() requires a CatalogSnapshot with a tables array.");
+        }
+        const opts = rawOptions as SeedCatalogOptions | undefined;
+        const { seedCatalog: runSeedCatalog } = await import("./ddl.ts");
+        const result = await runSeedCatalog(transport, rawSnapshot as CatalogSnapshot, opts);
+        if (opts?.dryRun !== true && result.executed > 0) {
+          for (const dbName of result.databases) trackedDbs.add(dbName);
+          await refreshInternal();
+        }
+        return result;
+      },
+    );
 
     const loadTableFn = takes("loadTable", "3 database replace columns", async (
       rawName: unknown,
@@ -1396,6 +1424,7 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
         return openDeltaLake(currentConn as unknown as AnyConnection, lakeOpts as never);
       },
       refresh: refreshFn,
+      seedCatalog: seedCatalogFn,
       loadTable: loadTableFn,
       annotate: takes("annotate", 1, (overlays: readonly RoleOverlayInput[]) =>
         wrapLocal(currentConn.annotate(overlays), [...(activeRoles ?? []), ...overlays]),

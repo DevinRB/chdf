@@ -1022,7 +1022,8 @@ export class Fr {
       const sortNode = this.node;
       const pred = buildAfterPredicate(sortNode.keys, (name) => this.col(name), cursor);
       const srcOrigin = this.#groupOrigin ? Object.freeze({ ...this.#groupOrigin, sortKeys: undefined }) : undefined;
-      const src = this.#make(sortNode.source, this.cols, [], this.#facts, [this.#proof], srcOrigin);
+      const srcFacts = this.#facts.verb > 0 ? Object.freeze({ ...this.#facts, verb: this.#facts.verb - 1 }) : this.#facts;
+      const src = new Fr(sortNode.source, this.cols, this.#sources, this.#bindings, this.c, this.#cache, srcFacts, this.#proof, this.#exec, this.#dicts, srcOrigin);
       const filtered = src.filter(pred);
       return filtered.#make({ kind: "sort", source: filtered.node, keys: sortNode.keys }, filtered.cols, [], undefined, undefined, this.#groupOrigin);
     });

@@ -138,6 +138,15 @@
       "staging": null
     },
     {
+      "name": "after",
+      "schema": "same",
+      "order": "kept",
+      "notes": "Keyset cursor pagination after an active `sortBy()` (`E-ORDER` if unordered); accepts a base64url cursor token string or cursor record of literals/`param()` slots, expanding to S2-aware lexicographic `filter` + `sortBy` (L8, S2, S26, decisions 0240, 0241).",
+      "clocks": "Kept.",
+      "measures": "Kept.",
+      "staging": null
+    },
+    {
       "name": "limit",
       "schema": "same",
       "order": "kept",

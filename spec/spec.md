@@ -445,6 +445,7 @@ Each verb is defined by four properties: output schema, effect on row order, eff
 | `explode` | replaces or adds element column | none | Expands an `Array(T)` column into one row per element (`ARRAY JOIN`; `{ outer: true }` preserves empty arrays with `NULL` for scalar elements regardless of `join_use_nulls`, L9, decision 0139). |
 | `unpivot` | drops unpivoted columns, adds `nameAs` + `valueAs` | none | Melts wide compatible columns into long `(nameAs, valueAs)` rows (`ARRAY JOIN` over parameterized column names and widened values, L8/L9, decision 0193). |
 | `sortBy` | same | total if keys are unique | S2. Window sort keys auto-stage into an inner projection (decision 0139). ClickHouse sorts UUIDs by their second 8 bytes first, so time-prefixed UUIDs do not sort chronologically. |
+| `after` | same | kept | Keyset cursor pagination after an active `sortBy()` (`E-ORDER` if unordered); accepts a base64url cursor token string or cursor record of literals/`param()` slots, expanding to S2-aware lexicographic `filter` + `sortBy` (L8, S2, S26, decisions 0240, 0241). |
 | `limit` | same | kept | On an unordered frame, the result is arbitrary and raises `A-NONUNIQUE-ORDER`. The terminal `head(n)` lowers to `limit(n)` with a truncation probe (§9.5). |
 | `limitBy` | same | kept | First `n` rows of each `by` group in the frame's order (`LIMIT n BY`, O-26, decision 0093). NULL keys form one group (S5). Requires a total order within `by` or raises `A-NONUNIQUE-ORDER`; proves uniqueness on `by` when `n` is 1. |
 | `topN` | same | kept | Sugar for `sortBy().limit(n)` / `sortBy().limitBy(n, { by })`, or `qualify(rank({ orderBy }).over(...).le(n))` when `{ ties: true }` (decision 0188). |
@@ -754,7 +755,7 @@ Roles describe what a column *means*—which clock it represents or what kind of
 
 | Verb | Clocks | Measures |
 | :-- | :-- | :-- |
-| `filter`, `qualify`, `dropNull`, `sortBy`, `last`, `nanToNull`, `sample` | Kept. | Kept. |
+| `filter`, `qualify`, `dropNull`, `sortBy`, `after`, `last`, `nanToNull`, `sample` | Kept. | Kept. |
 | `select`, `selectMatching` | Kept for retained columns. Roles tied to `eventTime` are dropped if `eventTime` is dropped. | Kept for retained columns. `additive ± additive` stays additive, as in `assign`. |
 | `limit`, `limitBy`, `dedup` | Kept, except `appendOnly` and `lateness`. | Kept. |
 | `topN` | Kept, except `appendOnly` and `lateness` when `ties` is false (matching `sortBy` + `limit`/`limitBy`); kept when `ties: true` (matching `qualify`). | Kept. |

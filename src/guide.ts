@@ -260,6 +260,9 @@ function candidateNames(raw: string): readonly string[] {
     const last = parts[parts.length - 1]!;
     const lastTwo = parts.slice(-2).join(".");
     out.add(lastTwo);
+    // Namespace wildcards like `t.String` -> `t.*`, `law.unique` -> `law.*`, `build.planOf` -> `build.*`
+    if (head === "t" || head === "law" || head === "build") out.add(`${head}.*`);
+    if (head === "fn" || head === "aggFn") out.add("fn.* / aggFn.*");
     // Preserve qualified pack/helper lookups (`qf.diff`, `macro.vintageAsOf`, `ts.ohlcv`) without matching bare core operators.
     const isQualifiedPack =
       parts.length === 2 &&
@@ -268,9 +271,6 @@ function candidateNames(raw: string): readonly string[] {
       out.add(last);
       if (VERB_ALIASES[last]) out.add(VERB_ALIASES[last]!);
     }
-    // Namespace wildcards like `t.String` -> `t.*`, `law.unique` -> `law.*`, `build.planOf` -> `build.*`
-    if (head === "t" || head === "law" || head === "build") out.add(`${head}.*`);
-    if (head === "fn" || head === "aggFn") out.add("fn.* / aggFn.*");
   }
   return [...out];
 }
@@ -419,11 +419,15 @@ export const lookupDoc: typeof C.lookupDoc = (name, extra) => {
   const candidates = candidateNames(name);
   if (!candidates.length) return Object.freeze([]);
   const catalog = buildCatalog(extra);
-  const lowerCandidates = new Set(candidates.map((c) => c.toLowerCase()));
-  const exact = catalog.filter((entry) => candidates.includes(entry.name));
-  if (exact.length) return Object.freeze(exact);
-  const ci = catalog.filter((entry) => lowerCandidates.has(entry.name.toLowerCase()));
-  if (ci.length) return Object.freeze(ci);
+  for (const candidate of candidates) {
+    const exact = catalog.filter((entry) => entry.name === candidate);
+    if (exact.length) return Object.freeze(exact);
+  }
+  for (const candidate of candidates) {
+    const lower = candidate.toLowerCase();
+    const ci = catalog.filter((entry) => entry.name.toLowerCase() === lower);
+    if (ci.length) return Object.freeze(ci);
+  }
 
   const cleaned = candidates[0]!;
   // Pack/helper wildcard lookup such as `qf.*`, `macro.*`, `futures.*`, `otel.*`, `ts.*`, `exact.*` (or bare `ts` / `exact`)

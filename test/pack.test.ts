@@ -876,12 +876,19 @@ export { walkArrowStream } from "@chdf/chdf/arrow";
   toLocal,
   toSource,
   ts,
+  type ColType,
   type CompiledQuery,
   type LocalFrame,
   type SchemaOfSpec,
+  type TArray,
+  type TFloat,
+  type TInt,
+  type TStr,
   type Table,
 } from "@chdf/chdf";
-import type { ChdbModuleLike, ChdbSessionLike, ChdbTransportOptions, ConnectLocalOptions } from "@chdf/chdf/chdb";
+import type { ChdbModuleLike, ChdbSessionLike, ChdbTransportOptions, ConnectLocalOptions, LocalConnection } from "@chdf/chdf/chdb";
+import { snapshotFromTables, type SeedCatalogResult } from "@chdf/chdf/ddl";
+import { fromArrow, fromCsv, fromJson, fromRows, fromTsv } from "@chdf/chdf/io";
 import { guide } from "@chdf/chdf/guide";
 import {
   arrowCodec,
@@ -1606,9 +1613,30 @@ const chdbSess: ChdbSessionLike | undefined = undefined;
 const chdbTOpts: ChdbTransportOptions = { chdbModule: chdbMod };
 const chdbCOpts: ConnectLocalOptions = { chdbModule: chdbMod };
 
+// #734 (ADR 0241): packed tarball @chdf/chdf/io declaration parity & LocalConnection.seedCatalog()
+type Exact<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : never;
+type TblSchema<Tbl> = Tbl extends Table<infer S> ? S : never;
+const ioParityTarball = (bytes: Uint8Array, conn: LocalConnection) => {
+  const rTbl = fromRows([{ price: 185.5, qty: 10, tags: ["a"] }]);
+  const _rPrice: Exact<TblSchema<typeof rTbl>["price"], ColType<TFloat, false>> = true;
+  const _rTags: Exact<TblSchema<typeof rTbl>["tags"], ColType<TArray<TStr, false>, false>> = true;
+  const jTbl = fromJson([{ price: 185.5 }]);
+  const _jPrice: Exact<TblSchema<typeof jTbl>["price"], ColType<TFloat, false>> = true;
+  const cTbl = fromCsv("type,sales\\ndetached,250");
+  const _cKeys: Exact<keyof TblSchema<typeof cTbl>, "type" | "sales"> = true;
+  // @ts-expect-error packed fromCsv rejects unknown column
+  cTbl.col("typo");
+  const tTbl = fromTsv("type\\tsales\\ndetached\\t250");
+  const _tKeys: Exact<keyof TblSchema<typeof tTbl>, "type" | "sales"> = true;
+  const aTbl = fromArrow(bytes, { columns: { id: t.Int64 } });
+  const _aId: Exact<TblSchema<typeof aTbl>["id"], ColType<TInt<64, true>, false>> = true;
+  const seededP: Promise<SeedCatalogResult> = conn.seedCatalog(snapshotFromTables([]), { localEngines: true });
+  return [_rPrice, _rTags, _jPrice, _cKeys, _tKeys, _aId, seededP];
+};
+
 void [
   ChdfError, compiled, bars, g, m, arrowCodec, useLocal, end, at, framingErr, createArrowBatchDecoder,
-  nowExpr, errSuggestion, errServer, errExpr, errVerb, errPath, errEst, errNoFix, chdbSess, chdbTOpts, chdbCOpts,
+  nowExpr, errSuggestion, errServer, errExpr, errVerb, errPath, errEst, errNoFix, chdbSess, chdbTOpts, chdbCOpts, ioParityTarball,
   qf, qfCheck, qfPiped, otel, otelCheck, macro, macroCheck, futures, futuresCheck,
   wideExprCheck, otelWide,
   _qfStaticOk, qfDownstream, _qfTailAggsOk, qfTailAggs, _qfCvarOk, qfCvarDown, _qfPortOk, qfPortDown, _qfStressOk, qfStressDown, _qfExecOk, qfExecDown,
