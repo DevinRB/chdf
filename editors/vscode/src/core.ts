@@ -2,8 +2,9 @@
 // Kept free of `vscode` imports so every helper is directly unit-tested in Node.
 
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { formatSql } from "../../../src/format.ts";
 import "../../../src/guide-packs.ts";
@@ -241,20 +242,24 @@ const PACK_FRAME_FNS = [
   // otel
   "withDurationMs", "rootSpans", "errorSpans", "slowSpans", "redMetrics", "sloSummary",
   "traceSummary", "serviceDependencies", "logSummary", "correlateLogs",
+  "counterRate", "histogramQuantiles",
   // analytics
   "funnel", "retention", "sessionize", "dauMau", "attribution", "abTest",
+  "userPaths", "cohortLtv",
   // genai
   "withGenAiAttrs", "tokenUsage", "costAttribution", "latencyMetrics", "evalSummary", "agentTraceTree",
+  "retrievalMetrics", "conversationSummary",
   // ops
   "queryLogSummary", "slowQueries", "fullScanQueries", "partHealth", "columnCompression",
   "stuckMutations", "activeMerges", "refreshableViewHealth",
+  "replicaHealth", "diskCacheHealth", "dictionaryHealth",
 ] as const;
 
 const PACK_FRAME_FN_SET = new Set<string>(PACK_FRAME_FNS);
 const TS_FRAME_FNS = ["rollingStats", "ohlcv", "returns", "zscore", "vwap", "lagFeatures"] as const;
 
 const CHDF_CHAIN_HINT = new RegExp(
-  `(?:\\b(?:tableRef\\s*\\(|createModel\\s*\\(|db\\.[A-Za-z_]\\w*\\.[A-Za-z_]\\w*|summarize\\s*\\(|rollup\\s*\\(|fromRequest\\s*\\(|toLocal\\s*\\(|from(?:Csv|Tsv|Json|Ndjson|Rows|Arrow)\\s*\\(|(?:openSource|frameFromSource|file|sqlite|url|s3|r2|s3Tables|catalogTable|postgres|mysql|iceberg|icebergS3|deltaLake)\\s*\\(|ts\\.(?:${TS_FRAME_FNS.join("|")})\\s*\\(|(?:${PACK_FRAME_FNS.join("|")})\\s*\\()|\\.(?:filter|qualify|select|selectMatching|drop|dropMatching|rename|renameWith|assign|assignEach|fillNull|dropNull|cast|explode|unpivot|sortBy|limit|limitBy|topN|distinct|distinctValues|valueCounts|countBy|nanToNull|last|groupBy|agg|withTotals|withRollup|withCube|pivot|resample|join|leftJoin|fullJoin|crossJoin|semiJoin|antiJoin|asofJoin|union|unionByName|dedup|latestBy|pipe|final|sample|tap|untyped|typed|bind|cached|expect|withRoles|roll|cum|over|insertInto|loadTable)\\s*\\()`,
+  `(?:\\b(?:tableRef\\s*\\(|defineTable\\s*\\(|fromStandardSchema\\s*\\(|createModel\\s*\\(|db\\.[A-Za-z_]\\w*\\.[A-Za-z_]\\w*|summarize\\s*\\(|rollup\\s*\\(|fromRequest\\s*\\(|toLocal\\s*\\(|from(?:Csv|Tsv|Json|Ndjson|Rows|Arrow)\\s*\\(|(?:openSource|frameFromSource|file|sqlite|url|s3|r2|s3Tables|catalogTable|postgres|mysql|iceberg|icebergS3|deltaLake)\\s*\\(|ts\\.(?:${TS_FRAME_FNS.join("|")})\\s*\\(|(?:${PACK_FRAME_FNS.join("|")})\\s*\\()|\\.(?:filter|qualify|select|selectMatching|drop|dropMatching|rename|renameWith|assign|assignEach|fillNull|dropNull|cast|explode|unpivot|sortBy|after|limit|limitBy|topN|distinct|distinctValues|valueCounts|countBy|nanToNull|last|groupBy|agg|withTotals|withRollup|withCube|pivot|resample|join|leftJoin|fullJoin|crossJoin|semiJoin|antiJoin|asofJoin|union|unionByName|dedup|latestBy|pipe|final|sample|tap|untyped|typed|bind|cached|expect|withRoles|roll|cum|over|insertInto|loadTable)\\s*\\()`,
 );
 
 function escapeRegExp(s: string): string {
@@ -663,8 +668,61 @@ function findLocalChdfEntry(startDir: string): string | undefined {
   return undefined;
 }
 
+const VALID_JS_IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const JS_RESERVED_WORDS = new Set([
+  "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete",
+  "do", "else", "enum", "export", "extends", "false", "finally", "for", "function", "if", "import",
+  "in", "instanceof", "new", "null", "return", "super", "switch", "this", "throw", "true", "try",
+  "typeof", "var", "void", "while", "with", "yield",
+]);
+
+function isSafeJsIdentifier(name: string): boolean {
+  return VALID_JS_IDENT.test(name) && !JS_RESERVED_WORDS.has(name);
+}
+
+function hasTopLevelNonExportedBinding(absFile: string, symbolName?: string): boolean {
+  if (!symbolName || !isSafeJsIdentifier(symbolName) || !existsSync(absFile)) return false;
+  try {
+    const sourceText = readFileSync(absFile, "utf8");
+    if (findChdfChains(sourceText).some((c) => c.name === symbolName)) return true;
+    return new RegExp(`^(?:const|let|var|(?:async\\s+)?function)\\s+${escapeRegExp(symbolName)}\\b`, "m").test(sourceText);
+  } catch {
+    return false;
+  }
+}
+
+function makePreviewSiblingPath(absFile: string): string {
+  const ext = extname(absFile) || ".mjs";
+  return join(
+    dirname(absFile),
+    `.chdf-preview-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}${ext}`,
+  );
+}
+
+const NON_EXPORTED_LOADER_SNIPPET = (absFile: string, tempSiblingPath: string, allowNonExported: boolean): string => `
+const __allowNonExported = ${JSON.stringify(allowNonExported)};
+const __tempSiblingPath = ${JSON.stringify(tempSiblingPath)};
+const __loadNonExportedTarget = async (sym) => {
+  if (!__allowNonExported || !__tempSiblingPath || !sym || !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(sym)) {
+    return { found: false, value: undefined };
+  }
+  const origSrc = __readFileSync(${JSON.stringify(absFile)}, "utf8");
+  const wrappedSrc = origSrc + "\\nexport { " + sym + " as __chdf_preview_target__ };\\n";
+  __writeFileSync(__tempSiblingPath, wrappedSrc, "utf8");
+  try {
+    const tmpMod = await import(__pathToFileURL(__tempSiblingPath).href);
+    return {
+      found: Object.prototype.hasOwnProperty.call(tmpMod, "__chdf_preview_target__"),
+      value: tmpMod.__chdf_preview_target__,
+    };
+  } finally {
+    try { __unlinkSync(__tempSiblingPath); } catch {}
+  }
+};
+`;
+
 /**
- * Compile an exported chdf query from `filePath` in an isolated Node subprocess (`--input-type=module`)
+ * Compile an exported or top-level `const` chdf query from `filePath` in an isolated Node subprocess (`--input-type=module`)
  * so user module errors never crash the VS Code extension host.
  * Supports `Frame`, `CompiledQuery` (e.g. `insertInto()`), and factory exports `(cat) => Frame | CompiledQuery`.
  */
@@ -681,16 +739,19 @@ export function compileChainPreview(
   const cwd = opts.cwd ?? dirname(absFile);
   const catalogPath = resolveCatalogPathForPreview(cwd, dirname(absFile), opts.catalog);
   const fallbackChdfUrl = findLocalChdfEntry(cwd) ?? findLocalChdfEntry(process.cwd()) ?? "";
+  const allowNonExported = hasTopLevelNonExportedBinding(absFile, symbolName);
+  const tempSiblingPath = allowNonExported ? makePreviewSiblingPath(absFile) : "";
   const script = `
 ${NODE_TS_VERSION_GUARD(filePath, symbolName ?? "")}
 ${SERIALIZE_PARAMS_SNIPPET}
-import { readFileSync as __readFileSync } from "node:fs";
+import { readFileSync as __readFileSync, unlinkSync as __unlinkSync, writeFileSync as __writeFileSync } from "node:fs";
 import { createRequire as __createRequire } from "node:module";
 import { pathToFileURL as __pathToFileURL } from "node:url";
 const mod = await import(${JSON.stringify(fileUrl)});
 const wanted = ${JSON.stringify(symbolName ?? "")};
 const catalogPath = ${JSON.stringify(catalogPath ?? "")};
 const fallbackChdfUrl = ${JSON.stringify(fallbackChdfUrl)};
+${NON_EXPORTED_LOADER_SNIPPET(absFile, tempSiblingPath, allowNonExported)}
 const isTable = (v) => v !== null && typeof v === "object" && typeof v.col === "function" && Array.isArray(v.columns) && typeof v.numRows === "number";
 const isFrame = (v) => v !== null && typeof v === "object" && typeof v.sql === "function" && typeof v.toIR === "function";
 const isCompiled = (v) => v !== null && typeof v === "object" && typeof v.sql === "string" && typeof v.planHash === "string" && Array.isArray(v.params);
@@ -734,7 +795,15 @@ const reportNonSqlTarget = (sym, val) => {
 };
 let name = wanted;
 let target = wanted ? mod[wanted] : undefined;
-if (wanted && Object.prototype.hasOwnProperty.call(mod, wanted)) {
+let wantedResolved = Boolean(wanted && Object.prototype.hasOwnProperty.call(mod, wanted));
+if (wanted && !wantedResolved && __allowNonExported) {
+  const resolved = await __loadNonExportedTarget(wanted);
+  if (resolved.found) {
+    target = resolved.value;
+    wantedResolved = true;
+  }
+}
+if (wanted && wantedResolved) {
   reportNonSqlTarget(wanted, target);
 }
 if (!isCompileTarget(target)) {
@@ -822,6 +891,13 @@ try {
       ["--input-type=module", "-e", script],
       { cwd, env: invocation.env, timeout: 10_000, maxBuffer: 2 * 1024 * 1024 },
       (err, stdout, stderr) => {
+        if (tempSiblingPath) {
+          try {
+            rmSync(tempSiblingPath, { force: true });
+          } catch {
+            // ignore cleanup errors
+          }
+        }
         const line = stdout.trim().split(/\r?\n/).pop() ?? "";
         if (line.startsWith("{")) {
           try {
@@ -845,7 +921,7 @@ try {
 }
 
 /**
- * Execute an exported `Table`, `LocalFrame`, `Frame`, or query factory `(cat) => Frame` from `filePath`
+ * Execute an exported or top-level `const` `Table`, `LocalFrame`, `Frame`, or query factory `(cat) => Frame` from `filePath`
  * in an isolated Node subprocess and return up to `limit` formatted rows plus ClickHouse types and telemetry.
  */
 export function runChainPreview(
@@ -863,11 +939,13 @@ export function runChainPreview(
   const catalogPath = resolveCatalogPathForPreview(cwd, dirname(absFile), opts?.catalog);
   const fallbackChdfUrl = findLocalChdfEntry(cwd) ?? findLocalChdfEntry(process.cwd()) ?? "";
   const fallbackChdbUrl = fallbackChdfUrl ? fallbackChdfUrl.replace(/\/src\/index\.ts$/, "/src/chdb.ts") : "";
+  const allowNonExported = hasTopLevelNonExportedBinding(absFile, symbolName);
+  const tempSiblingPath = allowNonExported ? makePreviewSiblingPath(absFile) : "";
 
   const script = `
 ${NODE_TS_VERSION_GUARD(filePath, symbolName ?? "", `\n      limit: ${JSON.stringify(limit)},`)}
 ${SERIALIZE_PARAMS_SNIPPET}
-import { readFileSync as __readFileSync } from "node:fs";
+import { readFileSync as __readFileSync, unlinkSync as __unlinkSync, writeFileSync as __writeFileSync } from "node:fs";
 import { createRequire as __createRequire } from "node:module";
 import { pathToFileURL as __pathToFileURL } from "node:url";
 const mod = await import(${JSON.stringify(fileUrl)});
@@ -878,6 +956,7 @@ const useLocalChdb = ${JSON.stringify(useLocalChdb)};
 const catalogPath = ${JSON.stringify(catalogPath ?? "")};
 const fallbackChdfUrl = ${JSON.stringify(fallbackChdfUrl)};
 const fallbackChdbUrl = ${JSON.stringify(fallbackChdbUrl)};
+${NON_EXPORTED_LOADER_SNIPPET(absFile, tempSiblingPath, allowNonExported)}
 const isTable = (v) => v !== null && typeof v === "object" && typeof v.col === "function" && Array.isArray(v.columns) && typeof v.numRows === "number";
 const isFrame = (v) => v !== null && typeof v === "object" && typeof v.sql === "function" && typeof v.toIR === "function";
 const isCompiled = (v) => v !== null && typeof v === "object" && typeof v.sql === "string" && typeof v.planHash === "string" && Array.isArray(v.params);
@@ -1110,6 +1189,14 @@ const attachAndHead = async (activeConn, frame, chdfMod, compiled) => {
 
 let name = wanted;
 let target = wanted ? mod[wanted] : undefined;
+let wantedResolved = Boolean(wanted && Object.prototype.hasOwnProperty.call(mod, wanted));
+if (wanted && !wantedResolved && __allowNonExported) {
+  const resolved = await __loadNonExportedTarget(wanted);
+  if (resolved.found) {
+    target = resolved.value;
+    wantedResolved = true;
+  }
+}
 if (!isPreviewable(target)) {
   for (const [k, v] of Object.entries(mod)) {
     if (k === "parameterOptions") continue;
@@ -1353,6 +1440,13 @@ try {
       ["--input-type=module", "-e", script],
       { cwd, env: invocation.env, timeout: 30_000, maxBuffer: 4 * 1024 * 1024 },
       (err, stdout, stderr) => {
+        if (tempSiblingPath) {
+          try {
+            rmSync(tempSiblingPath, { force: true });
+          } catch {
+            // ignore cleanup errors
+          }
+        }
         const line = stdout.trim().split(/\r?\n/).pop() ?? "";
         if (line.startsWith("{")) {
           try {

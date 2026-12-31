@@ -23,6 +23,7 @@ const MONACO_VS = resolve(DEMO, "node_modules/monaco-editor/esm/vs");
 const CHDF_ENTRY_MAP: Readonly<Record<string, string>> = {
   chdf: resolve(ROOT, "src/index.ts"),
   "chdf/arrow": resolve(ROOT, "src/arrow.ts"),
+  "chdf/ddl": resolve(ROOT, "src/ddl.ts"),
   "chdf/guide": resolve(ROOT, "src/guide.ts"),
   "chdf/guide/packs": resolve(ROOT, "src/guide-packs.ts"),
   "chdf/io": resolve(ROOT, "src/io.ts"),
@@ -59,6 +60,7 @@ function generateExtraLibs(): { readonly outPath: string; readonly count: number
     ["file:///node_modules/chdf/contracts.d.ts", resolve(DIST, "contracts.d.ts")],
     ["file:///node_modules/chdf/index.d.ts", resolve(DIST, "index.d.ts")],
     ["file:///node_modules/chdf/arrow.d.ts", resolve(DIST, "arrow.d.ts")],
+    ["file:///node_modules/chdf/ddl.d.ts", resolve(DIST, "ddl.d.ts")],
     ["file:///node_modules/chdf/io.d.ts", resolve(DIST, "io.d.ts")],
     ["file:///node_modules/chdf/packs/qf.d.ts", resolve(DIST, "packs/qf.d.ts")],
     ["file:///node_modules/chdf/packs/otel.d.ts", resolve(DIST, "packs/otel.d.ts")],
@@ -200,6 +202,7 @@ const REQUIRED_DIST_DTS: readonly string[] = [
   "contracts.d.ts",
   "index.d.ts",
   "arrow.d.ts",
+  "ddl.d.ts",
   "io.d.ts",
   "packs/qf.d.ts",
   "packs/otel.d.ts",

@@ -1,0 +1,22 @@
+-- cursors-react-packs-wave-d4: After a lossless keyset cursor over completed CI runs, what are the next runs alongside React sealed query descriptors and Wave D4 pack macros (ops.replicaHealth, otel.counterRate, analytics.userPaths, genai.conversationSummary)?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .select(workflow: workflow, id: id, created_at: created_at, duration_s: duration_s, conclusion: conclusion)
+--     .filter(workflow.gt('ci':String).or(workflow.eq('ci':String).and(id.gt(102:UInt64))))
+--     .sortBy(workflow.asc(), id.asc())
+--     .limit(5)
+-- plan b8aa1af78fd7af1358a02bcf50af2a6c
+SELECT _chdf_0.`workflow` AS `workflow`, _chdf_0.`id` AS `id`, _chdf_0.`created_at` AS `created_at`, _chdf_0.`duration_s` AS `duration_s`, _chdf_0.`conclusion` AS `conclusion` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) AND ((_chdf_0.`workflow` > {_chdf_p1:String}) OR ((_chdf_0.`workflow` = {_chdf_p1:String}) AND (_chdf_0.`id` > {_chdf_p2:UInt64}))) ORDER BY _chdf_0.`workflow` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST LIMIT 5
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 String = "ci"
+-- _chdf_p2 UInt64 = "102"
+-- on the fixture:
+--   workflow	id	created_at	duration_s	conclusion
+--   ci	103	2026-11-22 08:00:00	70	failure
+--   ci	104	2026-11-22 13:00:00	50	success
+--   ci	110	2026-11-23 10:00:00	62	failure
+--   ci	111	2026-11-25 08:00:00	49	success
+--   dependabot-updates	108	2026-11-24 07:00:00	55	success

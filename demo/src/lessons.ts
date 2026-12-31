@@ -2226,4 +2226,124 @@ parts.pipe(ops.partHealth({ warnParts: 3 }))`,
   .sortBy(desc("score"), "id")
   .limit(15)`,
   },
+  {
+    id: "zero-schema-auto-hydration",
+    title: "Zero-Schema fromRows / fromCsv + toLocal",
+    table: "local.portfolio",
+    badge: "Zero-Schema",
+    description: "Infer static schemas directly from literal rows and CSV headers via `fromRows()` / `fromCsv()`, then join, compute, and sort client-side via `toLocal()` with 0 B network.",
+    code: `// Zero-schema auto-hydration: fromRows() and fromCsv() infer column types automatically,
+// and toLocal() runs joins, expressions, and sorting client-side with 0 B network.
+const portfolio = fromRows([
+  { ticker: "AAPL", shares: 40, tags: ["tech", "core"] },
+  { ticker: "MSFT", shares: 25, tags: ["tech", "cloud"], note: "core" },
+  { ticker: "XOM",  shares: 60, tags: ["energy"] },
+]);
+
+const quotes = fromCsv("ticker,price\\nAAPL,195.5\\nMSFT,428.0\\nXOM,114.25");
+
+toLocal(portfolio)
+  .leftJoin(toLocal(quotes), { on: "ticker" })
+  .assign((r) => ({
+    notional: r.price.mul(r.shares).round(2),
+    tagCount: r.tags.arr.len(),
+  }))
+  .sortBy(desc("notional"))`,
+  },
+  {
+    id: "keyset-cursor-pagination",
+    title: "Keyset Cursor Pagination (.after + encodeCursor)",
+    table: "default.hackernews",
+    badge: "Keyset Cursor",
+    description: "Page cleanly through 37.2M Hacker News stories without `OFFSET` drift using `encodeCursor()` and `.after(cursor)` aligned to `sortBy()`.",
+    code: `// Lossless keyset cursor pagination over Hacker News (37.2M rows)
+// encodeCursor() encodes exact sort keys into a URL-safe base64url token,
+// and .after(cursor) emits an L8-parameterized keyset predicate matching sortBy().
+const cursor = encodeCursor({ score: 800, id: 39_500_000 });
+
+db.default.hackernews
+  .filter(
+    (r) => r.id.ge(35_000_000),
+    (r) => r.type.eq("story"),
+    (r) => r.score.ge(500),
+  )
+  .select("id", "time", "by", "score", "title")
+  .sortBy(desc("score"), "id")
+  .after(cursor)
+  .limit(20)`,
+  },
+  {
+    id: "otel-counter-rate",
+    title: "OTel Reset-Aware Counter Rate",
+    table: "inline.otel_counters",
+    badge: "otel.counterRate",
+    description: "Compute PromQL-style monotonic `increase`, `rate`, `dt_s`, and `is_reset` over cumulative OpenTelemetry counters with automatic reset handling.",
+    code: `// Reset-aware cumulative OTel counter rate (handles process/pod counter resets cleanly)
+const counters = conn.inline(
+  [
+    { timestamp: "2026-10-05T10:00:00Z", service: "gateway", value: 1000 },
+    { timestamp: "2026-10-05T10:01:00Z", service: "gateway", value: 1420 },
+    { timestamp: "2026-10-05T10:02:00Z", service: "gateway", value:  180 },
+    { timestamp: "2026-10-05T10:03:00Z", service: "gateway", value:  630 },
+  ],
+  { timestamp: t.DateTime("UTC"), service: t.String, value: t.UInt64 },
+);
+
+counters
+  .withRoles({ entityKeys: ["service"], eventTime: "timestamp", uniqueOrder: true })
+  .pipe(otel.counterRate({ value: "value", on: "timestamp", by: "service", per: "second" }))
+  .sortBy("service", "timestamp")`,
+  },
+  {
+    id: "genai-conversation-summary",
+    title: "GenAI Multi-Turn Conversation Summary",
+    table: "inline.genai_turns",
+    badge: "genai.conversation",
+    description: "Summarize multi-turn LLM threads: turn count, wall-clock duration, first-to-last token growth ratio, total cost, and error exit flag.",
+    code: `// Multi-turn LLM conversation summary: turns, duration, token growth, cost & error exit
+const turns = conn.inline(
+  [
+    { session_id: "thr_1", timestamp: "2026-10-05T10:00:00Z", input_tokens:  800, output_tokens: 250, cost_usd: 0.006, status: "OK" },
+    { session_id: "thr_1", timestamp: "2026-10-05T10:00:18Z", input_tokens: 1400, output_tokens: 420, cost_usd: 0.011, status: "OK" },
+    { session_id: "thr_1", timestamp: "2026-10-05T10:00:45Z", input_tokens: 2200, output_tokens: 510, cost_usd: 0.015, status: "OK" },
+    { session_id: "thr_2", timestamp: "2026-10-05T10:01:00Z", input_tokens:  950, output_tokens: 120, cost_usd: 0.005, status: "ERROR" },
+  ],
+  {
+    session_id: t.String,
+    timestamp: t.DateTime("UTC"),
+    input_tokens: t.UInt32,
+    output_tokens: t.UInt32,
+    cost_usd: t.Float64,
+    status: t.String,
+  },
+);
+
+turns.pipe(genai.conversationSummary({ on: "timestamp" }))`,
+  },
+  {
+    id: "analytics-user-paths",
+    title: "Top User Journey Paths",
+    table: "inline.user_events",
+    badge: "analytics.userPaths",
+    description: "Extract top-N deterministic multi-step user transition sequences (`landing -> pricing -> signup`) with entity counts and shares.",
+    code: `// Deterministic top-N ordered user journey paths (zero groupArray ordering ambiguity)
+const events = conn.inline(
+  [
+    { user_id: "u1", ts: "2026-10-05T10:00:00Z", event: "landing" },
+    { user_id: "u1", ts: "2026-10-05T10:02:00Z", event: "pricing" },
+    { user_id: "u1", ts: "2026-10-05T10:05:00Z", event: "signup" },
+    { user_id: "u2", ts: "2026-10-05T10:01:00Z", event: "landing" },
+    { user_id: "u2", ts: "2026-10-05T10:03:00Z", event: "pricing" },
+    { user_id: "u2", ts: "2026-10-05T10:06:00Z", event: "signup" },
+    { user_id: "u3", ts: "2026-10-05T10:00:30Z", event: "landing" },
+    { user_id: "u3", ts: "2026-10-05T10:04:00Z", event: "docs" },
+    { user_id: "u3", ts: "2026-10-05T10:07:00Z", event: "playground" },
+  ],
+  { user_id: t.String, ts: t.DateTime("UTC"), event: t.String },
+);
+
+events
+  .withRoles({ entityKeys: ["user_id"], eventTime: "ts", uniqueOrder: true })
+  .pipe(analytics.userPaths({ maxSteps: 3, topN: 10 }))`,
+  },
 ];

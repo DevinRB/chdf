@@ -1,0 +1,21 @@
+-- refreshable-mv-backfill-wave-d2: Per workflow and UTC day, what are the completed run rollups alongside offline refreshable MV, partition backfill, and typed insertInto synthesis?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .resample(every: 1d, fill: { policy: 'none' }, label: 'left', on: created_at).groupBy(workflow: workflow).agg(runs: count(), total_s: duration_s.sum(), slowest_s: duration_s.max())
+--     .sortBy(workflow.asc(), created_at.asc())
+-- plan beacfb26ebe68b3bf89dc8c666cd1f81
+SELECT toStartOfInterval(_chdf_0.`created_at`, toIntervalSecond({_chdf_p1:Int64})) AS `created_at`, _chdf_0.`workflow` AS `workflow`, count() AS `runs`, ifNull(sum(_chdf_0.`duration_s`), 0) AS `total_s`, maxOrNull(_chdf_0.`duration_s`) AS `slowest_s` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) GROUP BY toStartOfInterval(_chdf_0.`created_at`, toIntervalSecond({_chdf_p1:Int64})), _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST, toStartOfInterval(_chdf_0.`created_at`, toIntervalSecond({_chdf_p1:Int64})) ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 Int64 = "86400"
+-- on the fixture:
+--   created_at	workflow	runs	total_s	slowest_s
+--   2026-11-21 00:00:00	ci	2	100	52
+--   2026-11-22 00:00:00	ci	2	120	70
+--   2026-11-23 00:00:00	ci	1	62	62
+--   2026-11-25 00:00:00	ci	1	49	49
+--   2026-11-24 00:00:00	dependabot-updates	2	108	55
+--   2026-11-23 00:00:00	dogfood	1	30	30
+--   2026-11-24 00:00:00	dogfood	1	34	34

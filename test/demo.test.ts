@@ -44,6 +44,7 @@ const REQUIRED_DIST_DTS = [
   "contracts.d.ts",
   "index.d.ts",
   "arrow.d.ts",
+  "ddl.d.ts",
   "io.d.ts",
   "packs/qf.d.ts",
   "packs/otel.d.ts",
@@ -1302,5 +1303,177 @@ test("§4.6, §12.2, L1, L10 [fixture]: dynamic catalog snapshot sync, uploaded/
   assert.ok(!/\btenantId\b/.test(clientEx), "client.ts must not require tenantId");
   assert.match(grafanaEx, /createSealedClient<SealedQueries>/);
   assert.ok(!grafanaEx.includes("resolved-server-side"), "grafana-proxy.ts must not pass dummy tenant_id");
+});
+
+test("L1, L8, L10 [fixture]: Playground exposes formatSql, encodeCursor/decodeCursor, fromDdl, fromStandardSchema, defineTable, auto-hydrated io types, and Wave E3 recipes (#736)", async () => {
+  const editorSrc = readFileSync(resolve(ROOT, "demo/src/editor.ts"), "utf8");
+  const envDts = extractSandboxEnvDts();
+  const { cat } = makeTestCatalog();
+  const repl = createDevToolsRepl(cat, {
+    getLiveConnection: async () => {
+      throw new Error("no live connection in offline test");
+    },
+    getLastTable: () => null,
+    getLastSql: () => null,
+    getLastPlan: () => null,
+    getCode: () => "",
+  });
+
+  const waveE3Globals = [
+    "formatSql",
+    "encodeCursor",
+    "decodeCursor",
+    "fromDdl",
+    "fromStandardSchema",
+    "defineTable",
+  ] as const;
+
+  for (const name of waveE3Globals) {
+    assert.ok(editorSrc.includes(`"${name}"`), `CHDF_SANDBOX_GLOBALS must include ${name}`);
+    assert.match(envDts, new RegExp(`const\\s+${name}\\s*:\\s*typeof\\s+_${name}`), `SANDBOX_ENV_DTS must declare ${name}`);
+    assert.equal(typeof repl[name], "function", `createDevToolsRepl must expose ${name}`);
+  }
+
+  // Verify offline execution of all 6 new sandbox globals (zero network, browser-safe)
+  const offlineGlobals = evaluateOffline(
+    `
+      const tok = encodeCursor({ sym: "AAPL", price: 185.5 });
+      const dec = decodeCursor(tok);
+      if (dec.sym !== "AAPL" || dec.price !== 185.5) throw new Error("cursor round-trip failed");
+      const ddlSnap = fromDdl("CREATE TABLE app.events (id UInt64, kind String) ENGINE = MergeTree ORDER BY id;");
+      if (ddlSnap.tables.length !== 1) throw new Error("fromDdl failed");
+      const stdFrame = fromStandardSchema("app", "users", {
+        type: "object",
+        properties: { id: { type: "integer" }, role: { enum: ["admin", "user"] } },
+        required: ["id", "role"],
+      });
+      const defTbl = defineTable({
+        database: "app",
+        name: "metrics",
+        columns: { ts: t.DateTime("UTC"), name: t.String, val: t.Float64 },
+        engine: "MergeTree",
+        orderBy: ["name", "ts"],
+      });
+      const pretty = formatSql(defTbl.select("name", "val").sql().sql);
+      if (!pretty.includes("\\nFROM") || !defTbl.toDDL().includes("CREATE TABLE")) {
+        throw new Error("formatSql / defineTable failed");
+      }
+      void stdFrame.sql();
+      db.default.quotes.select("sym", "price").sortBy("sym", "price").after(tok).limit(5)
+    `,
+    (s) => s,
+    cat,
+  );
+  assert.equal(offlineGlobals.ok, true, offlineGlobals.ok ? "" : (offlineGlobals.error?.message ?? "compile failed"));
+  assert.match(offlineGlobals.rawSql ?? "", /LIMIT 5\b/);
+
+  // Verify all 5 new Wave E3 recipes in demo/src/lessons.ts compile cleanly offline
+  const playgroundSnap = JSON.parse(readFileSync(resolve(ROOT, "demo/catalog/playground.catalog.json"), "utf8"));
+  const playgroundCat = catalog(playgroundSnap);
+  const lessonsSrc = readFileSync(resolve(ROOT, "demo/src/lessons.ts"), "utf8");
+  const extractRecipeCode = (id: string): string => {
+    const re = new RegExp(`id:\\s*"${id}"[\\s\\S]*?code:\\s*\`([\\s\\S]*?)\`,`);
+    const m = re.exec(lessonsSrc);
+    assert.ok(m?.[1], `Recipe ${id} must exist in demo/src/lessons.ts`);
+    return m[1].replace(/\\([`$\\])/g, "$1");
+  };
+
+  for (const id of [
+    "zero-schema-auto-hydration",
+    "keyset-cursor-pagination",
+    "otel-counter-rate",
+    "genai-conversation-summary",
+    "analytics-user-paths",
+  ] as const) {
+    const code = extractRecipeCode(id);
+    const out = evaluateOffline(code, (s) => s, playgroundCat);
+    assert.equal(out.ok, true, `Recipe ${id} failed offline compile: ${out.error?.message}`);
+  }
+
+  // Verify Monaco virtual workspace type-checks all 6 new globals, Wave E1 auto-hydrated io.d.ts, and all 5 recipes with 0 errors
+  const genLibsPath = resolve(ROOT, "demo/src/generated-libs.ts");
+  if (existsSync(genLibsPath)) {
+    const { EXTRA_LIBS } = (await import(pathToFileURL(genLibsPath).href)) as {
+      readonly EXTRA_LIBS: Readonly<Record<string, string>>;
+    };
+    assert.ok("file:///node_modules/chdf/ddl.d.ts" in EXTRA_LIBS, "EXTRA_LIBS must include chdf/ddl.d.ts");
+
+    const userCode = `
+      const _autoRows = fromRows([{ ticker: "AAPL", shares: 40, tags: ["tech"] }]);
+      const _autoCsv = fromCsv("ticker,price\\nAAPL,195.5");
+      const _joined = toLocal(_autoRows).leftJoin(toLocal(_autoCsv), { on: "ticker" }).assign((r) => ({
+        n: r.shares.mul(2),
+        tc: r.tags.arr.len(),
+      }));
+      const _cur = encodeCursor({ score: 800, id: 39_500_000 });
+      const _dec = decodeCursor(_cur);
+      const _paged = db.default.hackernews.select("id", "score").sortBy(desc("score"), "id").after(_cur).limit(10);
+      const _pretty: string = formatSql(_paged.sql().sql);
+      const _snap = fromDdl("CREATE TABLE app.t (id UInt64) ENGINE = MergeTree ORDER BY id;");
+      const _std = fromStandardSchema("app", "u", { type: "object", properties: { id: { type: "integer" } }, required: ["id"] });
+      const _def = defineTable({ database: "app", name: "m", columns: { id: t.UInt64, v: t.Float64 }, orderBy: "id" });
+      const _ddl: string = _def.toDDL();
+      const _q = _def.filter((r) => r.v.gt(0));
+      void [_joined, _dec, _pretty, _snap, _std, _ddl, _q];
+    `;
+
+    const files = new Map<string, string>();
+    const dirs = new Set<string>([
+      "/",
+      "/virtual",
+      "/virtual/node_modules",
+      "/virtual/node_modules/chdf",
+      "/virtual/node_modules/chdf/packs",
+      "/virtual/node_modules/chdf/guide",
+    ]);
+    for (const [uri, content] of Object.entries(EXTRA_LIBS)) {
+      files.set(uri.replace(/^file:\/\//, "/virtual"), content);
+    }
+    files.set("/virtual/env.d.ts", envDts);
+    files.set("/virtual/user.ts", userCode);
+
+    const ts = (await import("ts-floor")).default;
+    const parsed = ts.convertCompilerOptionsFromJson(
+      {
+        target: "ES2022",
+        lib: ["ES2022"],
+        module: "ESNext",
+        moduleResolution: "Node",
+        strict: true,
+        noEmit: true,
+        skipLibCheck: true,
+        types: [],
+        baseUrl: "/virtual",
+        paths: {
+          chdf: ["/virtual/node_modules/chdf/index.d.ts"],
+          "chdf/*": ["/virtual/node_modules/chdf/*.d.ts"],
+        },
+      },
+      "/virtual",
+    );
+    assert.deepEqual(parsed.errors, []);
+    const defaultHost = ts.createCompilerHost(parsed.options, true);
+    const host = {
+      ...defaultHost,
+      fileExists: (p: string) => files.has(p) || defaultHost.fileExists(p),
+      directoryExists: (d: string) => dirs.has(d) || defaultHost.directoryExists?.(d) || false,
+      readFile: (p: string) => files.get(p) ?? defaultHost.readFile(p),
+      getSourceFile: (p: string, lang: Parameters<typeof ts.createSourceFile>[2]) => {
+        const text = files.get(p);
+        if (text !== undefined) return ts.createSourceFile(p, text, lang, true);
+        return defaultHost.getSourceFile(p, lang);
+      },
+    };
+    const program = ts.createProgram(["/virtual/env.d.ts", "/virtual/user.ts"], parsed.options, host);
+    const diags = [
+      ...ts.getPreEmitDiagnostics(program, program.getSourceFile("/virtual/env.d.ts")),
+      ...ts.getPreEmitDiagnostics(program, program.getSourceFile("/virtual/user.ts")),
+    ];
+    assert.deepEqual(
+      diags.map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n")),
+      [],
+      "Monaco virtual workspace must type-check Wave E3 globals and auto-hydrated io types with 0 errors",
+    );
+  }
 });
 

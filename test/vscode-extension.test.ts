@@ -4,7 +4,7 @@
 // bundle + bundled tsserver plugin staging, and extension activation against a stub VS Code host.
 
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -980,5 +980,160 @@ test("decision 0119 (#671, M-30, M-31) [fixture]: VS Code CHDF_CHAIN_HINT covers
   }
 });
 
+test("L8, L10 [fixture]: VS Code preview compiles and executes non-exported top-level const chains without mutating files, cleans up sibling temp files, and detects Wave D4 pack functions (#736)", async () => {
+  // 1. All 9 Wave D4 pack frame functions + .after() + defineTable() + fromStandardSchema() detected by findChdfChains
+  const d4Src = [
+    'import { counterRate as myCounterRate } from "@chdf/chdf/packs/otel";',
+    'const pReplica = ops.replicaHealth(replicas);',
+    'const pDisk = ops.diskCacheHealth(disks);',
+    'const pDict = dictionaryHealth(dicts);',
+    'const pCounter = otel.counterRate(metrics);',
+    'const pCounterAlias = myCounterRate(metrics);',
+    'const pHist = histogramQuantiles(hist);',
+    'const pConv = genai.conversationSummary(spans);',
+    'const pRetr = retrievalMetrics(ragSpans);',
+    'const pPaths = analytics.userPaths(events);',
+    'const pLtv = cohortLtv(orders);',
+    'const pAfter = base.sortBy("id").after(cursor);',
+    'const pDdl = defineTable({ database: "app", name: "t", columns: { id: t.UInt64 } });',
+    'const pStd = fromStandardSchema("app", "t", schema);',
+  ].join("\n");
+  assert.deepEqual(
+    findChdfChains(d4Src).map((c) => c.name),
+    [
+      "pReplica",
+      "pDisk",
+      "pDict",
+      "pCounter",
+      "pCounterAlias",
+      "pHist",
+      "pConv",
+      "pRetr",
+      "pPaths",
+      "pLtv",
+      "pAfter",
+      "pDdl",
+      "pStd",
+    ],
+  );
 
+  // 2. Non-exported top-level const chains (Frame, LocalFrame, relative imports, mixed with exports, and error cleanup)
+  const tmpDir = mkdtempSync(join(tmpdir(), "chdf-vscode-736-"));
+  try {
+    const indexPath = resolve(ROOT, "src/index.ts").replace(/\\/g, "/");
+    const ioPath = resolve(ROOT, "src/io.ts").replace(/\\/g, "/");
+    const helperFile = join(tmpDir, "helper.ts");
+    writeFileSync(
+      helperFile,
+      [
+        `import { t, tableRef } from ${JSON.stringify(indexPath)};`,
+        `export const sharedTrades = tableRef("market", "trades", { symbol: t.String, price: t.Float64 });`,
+        `export const MIN_PRICE = 25;`,
+      ].join("\n"),
+      "utf8",
+    );
 
+    const queryFile = join(tmpDir, "non-exported.ts");
+    const originalSource = [
+      `import { count, desc, t, tableRef, toLocal } from ${JSON.stringify(indexPath)};`,
+      `import { fromCsv } from ${JSON.stringify(ioPath)};`,
+      `import { MIN_PRICE, sharedTrades } from "./helper.ts";`,
+      `export const exportedOther = sharedTrades.select("symbol").limit(1);`,
+      `const privateRemote = sharedTrades.filter((r) => r.price.gt(MIN_PRICE)).groupBy("symbol").agg((r) => ({ n: count(), hi: r.price.max() }));`,
+      `const privateLocal = toLocal(fromCsv("symbol,price\\nAAPL,185.5\\nMSFT,420.25\\n")).sortBy(desc("price"));`,
+      `const privateChdb = tableRef("system", "numbers", { number: t.UInt64 }).filter((r) => r.number.lt(3n)).select("number");`,
+      `const privateCompileErr = tableRef("market", "dec", { d: t.Decimal(10, 2) }).select((r) => ({ q: r.d.floordiv(2) }));`,
+      `// trailing comment without final newline`,
+    ].join("\n");
+    writeFileSync(queryFile, originalSource, "utf8");
+
+    const assertCleanDir = () => {
+      assert.equal(readFileSync(queryFile, "utf8"), originalSource, "original source file must never be mutated");
+      const leftover = readdirSync(tmpDir).filter((f) => f.startsWith(".chdf-preview-"));
+      assert.deepEqual(leftover, [], `expected zero leftover temp files, found: ${leftover.join(", ")}`);
+    };
+
+    // 2a. compileChainPreview succeeds on non-exported top-level const with relative import (does NOT fall back to exportedOther)
+    const sqlRes = await compileChainPreview(queryFile, "privateRemote", { cwd: tmpDir });
+    assert.equal(sqlRes.ok, true, `expected privateRemote SQL preview ok, got: ${sqlRes.error}`);
+    assert.equal(sqlRes.symbol, "privateRemote");
+    assert.match(sqlRes.sql ?? "", /GROUP BY/i);
+    assert.match(sqlRes.sql ?? "", /FROM `market`\.`trades`/);
+    assert.ok(sqlRes.planHash && sqlRes.planHash.length >= 16);
+    assertCleanDir();
+
+    // 2b. runChainPreview succeeds on non-exported LocalFrame (in-memory, zero network)
+    const localRes = await runChainPreview(queryFile, "privateLocal", { cwd: tmpDir, limit: 10 });
+    assert.equal(localRes.ok, true, `expected privateLocal rows preview ok, got: ${localRes.error}`);
+    assert.equal(localRes.symbol, "privateLocal");
+    assert.equal(localRes.mode, "local");
+    assert.deepEqual(localRes.rows, [["MSFT", "420.25"], ["AAPL", "185.5"]]);
+    assertCleanDir();
+
+    // 2c. compileChainPreview on non-exported LocalFrame gives clear LocalFrame guidance instead of silently picking exportedOther
+    const localCompile = await compileChainPreview(queryFile, "privateLocal", { cwd: tmpDir });
+    assert.equal(localCompile.ok, false);
+    assert.equal(localCompile.symbol, "privateLocal");
+    assert.match(localCompile.error ?? "", /LocalFrame/i);
+    assertCleanDir();
+
+    // 2d. runChainPreview executes non-exported Frame against local chdb
+    const chdbRes = await runChainPreview(queryFile, "privateChdb", { cwd: tmpDir, limit: 10, useLocalChdb: true });
+    assert.equal(chdbRes.ok, true, `expected privateChdb rows preview ok, got: ${chdbRes.error}`);
+    assert.equal(chdbRes.symbol, "privateChdb");
+    assert.equal(chdbRes.mode, "chdb");
+    assert.deepEqual(chdbRes.rows, [["0"], ["1"], ["2"]]);
+    assertCleanDir();
+
+    // 2e. Compile-time error in non-exported const returns clean error AND leaves no temp files behind
+    const brokenRes = await compileChainPreview(queryFile, "privateCompileErr", { cwd: tmpDir });
+    assert.equal(brokenRes.ok, false);
+    assert.equal(brokenRes.symbol, "privateCompileErr");
+    assert.match(brokenRes.error ?? "", /floordiv|E-CAPABILITY/i);
+    assertCleanDir();
+
+    // 2e-ii. Import-time throw inside temp wrapper also cleans up sibling temp file in finally
+    const brokenImportFile = join(tmpDir, "broken-import.ts");
+    const brokenImportSrc = [
+      `import { t, tableRef } from ${JSON.stringify(indexPath)};`,
+      `const onlyOnSecondImport = (() => { if (import.meta.url.includes(".chdf-preview-")) throw new Error("boom-on-wrapper"); return tableRef("m", "t", { x: t.Int32 }); })();`,
+    ].join("\n");
+    writeFileSync(brokenImportFile, brokenImportSrc, "utf8");
+    const brokenImportRes = await compileChainPreview(brokenImportFile, "onlyOnSecondImport", { cwd: tmpDir });
+    assert.equal(brokenImportRes.ok, false);
+    assert.match(brokenImportRes.error ?? "", /boom-on-wrapper/);
+    assert.equal(readFileSync(brokenImportFile, "utf8"), brokenImportSrc, "broken file must remain unmodified");
+    assertCleanDir();
+
+    // 2f. Invalid/injected symbolName is rejected cleanly without writing a temp sibling file
+    const injectedRes = await compileChainPreview(queryFile, "x; process.exit(99)", { cwd: tmpDir });
+    assert.equal(injectedRes.ok, true);
+    assert.equal(injectedRes.symbol, "exportedOther", "invalid identifier must not trigger non-exported temp wrapper");
+    assertCleanDir();
+
+    // 2g. Non-exported-only file (zero exports at all) works for both compileChainPreview and runChainPreview
+    const zeroExportFile = join(tmpDir, "no-exports.ts");
+    const zeroExportSrc = [
+      `import { t, tableRef, toLocal } from ${JSON.stringify(indexPath)};`,
+      `const onlyFrame = tableRef("analytics", "events", { id: t.UInt64 }).filter((r) => r.id.gt(0n));`,
+      `const onlyLocal = toLocal([{ k: "ok", n: 7 }]);`,
+    ].join("\n");
+    writeFileSync(zeroExportFile, zeroExportSrc, "utf8");
+
+    const zeSql = await compileChainPreview(zeroExportFile, "onlyFrame", { cwd: tmpDir });
+    assert.equal(zeSql.ok, true, `expected zero-export compileChainPreview ok, got: ${zeSql.error}`);
+    assert.equal(zeSql.symbol, "onlyFrame");
+    assert.match(zeSql.sql ?? "", /FROM `analytics`\.`events`/);
+
+    const zeRows = await runChainPreview(zeroExportFile, "onlyLocal", { cwd: tmpDir });
+    assert.equal(zeRows.ok, true, `expected zero-export runChainPreview ok, got: ${zeRows.error}`);
+    assert.equal(zeRows.symbol, "onlyLocal");
+    assert.equal(zeRows.mode, "local");
+    assert.deepEqual(zeRows.rows, [["ok", "7"]]);
+
+    assert.equal(readFileSync(zeroExportFile, "utf8"), zeroExportSrc, "zero-export file must remain unmodified");
+    assert.deepEqual(readdirSync(tmpDir).filter((f) => f.startsWith(".chdf-preview-")), []);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
