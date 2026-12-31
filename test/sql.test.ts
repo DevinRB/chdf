@@ -773,20 +773,20 @@ test("S15/buckets, S16, L8 [fixture]: resample() SQL structure, parameters, sour
   assert.match(qNull.sql, /assumeNotNull\(_chdf_0\.`nts`\)/);
   assert.deepEqual(mapFaults(qNull, nullableOn.toIR()), []);
 
-  // Date column lifts via toDateTime64(..., p, {tz:String}) defaulting to UTC (parameterized, L8).
+  // Date weekly keeps toDate32 calendar math because CH 26.8's toStartOfInterval(Date, toIntervalDay) clamps past 2106-02-07 (ADR 0235).
   const dateWeekly = tbl.resample("1w", { on: "d" }).agg(() => ({ n: count() }));
   const qDate = dateWeekly.sql();
   assert.match(qDate.sql, /toDateTime64\(.*toDate32\(/);
   assert.ok(qDate.params.some((p) => p.type === "String" && p.value === "UTC"));
   assert.deepEqual(mapFaults(qDate, dateWeekly.toIR()), []);
 
-  // Filled policies emit SELECT ... FROM (WITH _chdf_rN AS (...) ...) + dense range + HAVING count() > 0 + clean source map.
+  // Filled policies emit single-scan ORDER BY ... WITH FILL STEP 1 (no WITH CTE double-scan, ADR 0235) + clean source map.
   for (const fill of ["zero", "locf", "linear", { policy: "locf", stalenessCap: "10m" }, { policy: "linear", stalenessCap: "10m" }] as const) {
     const f = tbl.resample("5m", { on: "ts", fill }).agg((r) => ({ n: count(), vol: r.qty.sum(), px: r.px.mean(), dec: r.dec.sum() }));
     const compiled = f.sql();
-    assert.match(compiled.sql, /^SELECT .* FROM \(WITH _chdf_r\d+ AS \(/);
-    assert.match(compiled.sql, /\barrayJoin\(range\(toUInt64\(/);
-    assert.match(compiled.sql, /\bHAVING count\(\) > 0\b/);
+    assert.doesNotMatch(compiled.sql, /\bWITH _chdf_r\d+ AS \(/);
+    assert.match(compiled.sql, /\bORDER BY _chdf_k ASC WITH FILL STEP 1 INTERPOLATE \(_chdf_[a-z]\d+ AS toUInt8\(0\)\)/);
+    assert.match(compiled.sql, /\btoStartOfInterval\(/);
     assert.deepEqual(mapFaults(compiled, f.toIR()), [], JSON.stringify(fill));
   }
 
@@ -2112,7 +2112,7 @@ test("L8, L9, L13, L15, S26, S27 [fixture]: (#672, decision 0224) cross-type isI
   assert.match(crossSql.sql, /toString\(_chdf_0\.`e`\)/);
   assert.deepEqual(mapFaults(crossSql, crossIn.toIR()), []);
 
-  // 2. Nullable isIn(subquery) materializes deduplicated non-NULL set once via groupUniqArray inside 2-arg arrayMap with notEmpty guard (L9, L13)
+  // 2. Nullable isIn(subquery) in 3VL SELECT hoists the non-NULL subquery once into a stage-level CTE `_chdf_isN` with Set-backed IN and LIMIT 1 emptiness check (L9, L13, ADR 0235)
   const sub = tbl.filter((r) => r.id.lt(0)).select("id");
   const subFlt = tbl.filter((r) => r.id.lt(0)).select("nf");
   const subQ = tbl.select((r) => ({
@@ -2121,9 +2121,11 @@ test("L8, L9, L13, L15, S26, S27 [fixture]: (#672, decision 0224) cross-type isI
     id_sub: r.id.isIn(sub),
   }));
   const subSql = subQ.sql();
-  assert.match(subSql.sql, /arrayMap\(\(_chdf_x\d+, _chdf_s\d+\) -> \(\(\(_chdf_x\d+ IN _chdf_s\d+\) OR \(isNull\(_chdf_x\d+\) AND NULL\)\) AND materialize\(notEmpty\(_chdf_s\d+\)\)\)/);
-  assert.match(subSql.sql, /SELECT groupUniqArray\(_chdf_iv\) FROM \(/);
-  assert.match(subSql.sql, /if\(isNaN\(_chdf_x\d+\), 0,/);
+  assert.doesNotMatch(subSql.sql, /groupUniqArray\(/);
+  assert.match(subSql.sql, /^WITH _chdf_is\d+ AS \(SELECT .* AS `_chdf_iv` FROM /);
+  assert.match(subSql.sql, /isNotNull\(\(SELECT toUInt8\(1\) FROM _chdf_is\d+ LIMIT 1\)\)/);
+  assert.match(subSql.sql, /toUInt8\(\(assumeNotNull\(_chdf_0\.`ni`\) IN _chdf_is\d+\)\)/);
+  assert.match(subSql.sql, /if\(isNaN\(assumeNotNull\(_chdf_0\.`nf`\)\), toUInt8\(0\),/);
   // Non-nullable operand stays simple `(x IN (SELECT ...))`
   assert.match(subSql.sql, /\(_chdf_0\.`id` IN \(SELECT _chdf_\d+\.`id` AS `_chdf_[ab]\d+` FROM/);
   assert.deepEqual(mapFaults(subSql, subQ.toIR()), []);
@@ -2464,3 +2466,100 @@ test("S25, S26, L8, L10, L15 [property]: plan-template sqlCache matches fresh un
     );
   }
 });
+
+test("S15/buckets, S16, S27, L8, L9, L13 [fixture]: (#712, ADR 0235) indexed 2VL Nullable isIn(subquery), single-emit 3VL CTE, monotonic toStartOfInterval resample, and WITH FILL with Enum Tuple CTE fallback", () => {
+  const tbl = tableRef("market", "wave_c3_712", {
+    nk: t.Nullable(t.Int32),
+    nf: t.Nullable(t.Float64),
+    k: t.Int32,
+    ts: t.DateTime64(3, "UTC"),
+    ts6: t.DateTime64(6, "UTC"),
+    ts9: t.DateTime64(9, "UTC"),
+    ts0: t.DateTime64(0, "UTC"),
+    ts_s: t.DateTime("UTC"),
+    ts_ny: t.DateTime64(3, "America/New_York"),
+    d: t.Date,
+    d32: t.Date32,
+    e: t.Enum8("a", "b"),
+    te: t.Tuple(t.Enum8("a", "b"), t.Int32),
+  });
+  const sub = tbl.filter((r) => r.k.gt(0)).select("nk");
+
+  // 1. Strictly positive 2VL filter positions emit (isNotNull(nk) AND (nk IN (...))) with NO CTE and NO arrayMap
+  const posFilter = tbl.filter((r) => r.nk.isIn(sub)).select("k");
+  const posSql = posFilter.sql();
+  assert.doesNotMatch(posSql.sql, /\bWITH\b|arrayMap|groupUniqArray/);
+  assert.match(posSql.sql, /WHERE \(isNotNull\(_chdf_0\.`nk`\) AND \(_chdf_0\.`nk` IN \(SELECT assumeNotNull\(_chdf_1\.`nk`\)/);
+  assert.deepEqual(mapFaults(posSql, posFilter.toIR()), []);
+
+  // Positive AND / OR inside WHERE also uses 2VL indexed lowering
+  const orFilter = tbl.filter((r) => r.nk.isIn(sub).or(r.k.eq(1))).select("k");
+  assert.doesNotMatch(orFilter.sql().sql, /\bWITH\b|arrayMap|groupUniqArray/);
+  assert.match(orFilter.sql().sql, /\(isNotNull\(_chdf_0\.`nk`\) AND \(_chdf_0\.`nk` IN \(/);
+  assert.deepEqual(mapFaults(orFilter.sql(), orFilter.toIR()), []);
+
+  // Negated WHERE NOT / notIn() / OR-under-NOT MUST stay on 3VL CTE lowering so NULL.isIn(empty).not() remains true
+  for (const negFilter of [
+    tbl.filter((r) => r.nk.notIn(sub)).select("k"),
+    tbl.filter((r) => r.nk.isIn(sub).or(r.k.eq(1)).not()).select("k"),
+  ]) {
+    const negSql = negFilter.sql();
+    assert.match(negSql.sql, /^WITH _chdf_is\d+ AS \(/);
+    assert.match(negSql.sql, /isNotNull\(\(SELECT toUInt8\(1\) FROM _chdf_is\d+ LIMIT 1\)\)/);
+    assert.doesNotMatch(negSql.sql, /groupUniqArray/);
+    assert.deepEqual(mapFaults(negSql, negFilter.toIR()), []);
+  }
+
+  // Optional presence-flagged parameter: positive keeps 2VL, negated switches to 3VL
+  const flaggedPos = tbl.filter((r) => [r.k.eq(param.optional("p")), r.nk.isIn(sub)]).select("k").sql();
+  assert.doesNotMatch(flaggedPos.sql, /\bWITH\b|groupUniqArray/);
+  const flaggedNeg = tbl.filter((r) => r.k.eq(param.optional("p")).and(r.nk.isIn(sub)).not()).select("k").sql();
+  assert.match(flaggedNeg.sql, /^WITH _chdf_is\d+ AS \(/);
+
+  // Nested 3VL inSubquery emits each subquery exactly once via stage CTEs (L13 linear size)
+  const sub2 = tbl.filter((r) => r.nk.isIn(sub)).select("nk");
+  const nested = tbl.select((r) => ({ hit: r.nk.isIn(sub2) }));
+  const nestedSql = nested.sql();
+  assert.equal((nestedSql.sql.match(/`market`\.`wave_c3_712`/g) ?? []).length, 3);
+  assert.deepEqual(mapFaults(nestedSql, nested.toIR()), []);
+
+  // 2. Monotonic toStartOfInterval buckets for UTC DateTime / DateTime64(3|6|9) and Date, exact fallback elsewhere
+  for (const [label, q, expected] of [
+    ["DT64(3) 5m left", tbl.resample("5m", { on: "ts" }).agg(() => ({ n: count() })), /toStartOfInterval\(_chdf_0\.`ts`, toIntervalMillisecond\(/],
+    ["DT64(3) 1d right", tbl.resample("1d", { on: "ts", label: "right" }).agg(() => ({ n: count() })), /plus\(toStartOfInterval\(_chdf_0\.`ts`, toIntervalMillisecond\(/],
+    ["DT64(6) 500us", tbl.resample("500us", { on: "ts6" }).agg(() => ({ n: count() })), /toStartOfInterval\(_chdf_0\.`ts6`, toIntervalMicrosecond\(/],
+    ["DT64(9) 100ns", tbl.resample("100ns", { on: "ts9" }).agg(() => ({ n: count() })), /toStartOfInterval\(_chdf_0\.`ts9`, toIntervalNanosecond\(/],
+    ["DT UTC 1w", tbl.resample("1w", { on: "ts_s" }).agg(() => ({ n: count() })), /toStartOfInterval\(_chdf_0\.`ts_s`, toIntervalSecond\(/],
+    ["Date 1mo NY", tbl.resample("1mo", { on: "d", tz: "America/New_York" }).agg(() => ({ n: count() })), /toDateTime64\(toStartOfInterval\(_chdf_0\.`d`, toIntervalMonth\(/],
+  ] as const) {
+    const compiled = q.sql();
+    assert.match(compiled.sql, expected, label);
+    assert.doesNotMatch(compiled.sql, /reinterpretAsInt64/, label);
+    assert.deepEqual(mapFaults(compiled, q.toIR()), [], label);
+  }
+  for (const [label, q] of [
+    ["DT64(0) UTC", tbl.resample("1h", { on: "ts0" }).agg(() => ({ n: count() }))],
+    ["DT64(3) NY", tbl.resample("1h", { on: "ts_ny" }).agg(() => ({ n: count() }))],
+    ["Date 1w UTC", tbl.resample("1w", { on: "d" }).agg(() => ({ n: count() }))],
+    ["Date32 1w UTC", tbl.resample("1w", { on: "d32" }).agg(() => ({ n: count() }))],
+  ] as const) {
+    const compiled = q.sql();
+    assert.doesNotMatch(compiled.sql, /toStartOfInterval/, label);
+    assert.deepEqual(mapFaults(compiled, q.toIR()), [], label);
+  }
+
+  // 3. Single-scan WITH FILL wraps top-level non-nullable Enum8 with toNullable/assumeNotNull; Tuple containing non-nullable Enum falls back to CTE
+  const enumFill = tbl.resample("1h", { on: "ts", fill: "locf" }).agg((r) => ({ e: r.e.any().coalesce(lit("a", t.Enum8("a", "b"))) }));
+  const enumFillSql = enumFill.sql();
+  assert.doesNotMatch(enumFillSql.sql, /\bWITH _chdf_r\d+ AS \(/);
+  assert.match(enumFillSql.sql, /toNullable\(_chdf_a\d+\._chdf_[ab]\d+\)/);
+  assert.match(enumFillSql.sql, /WITH FILL STEP 1/);
+  assert.deepEqual(mapFaults(enumFillSql, enumFill.toIR()), []);
+
+  const tupEnumFill = tbl.resample("1h", { on: "ts", fill: "locf" }).agg((r) => ({ te: r.te.any().coalesce(lit(["a", 0] as const, t.Tuple(t.Enum8("a", "b"), t.Int32))) }));
+  const tupEnumFillSql = tupEnumFill.sql();
+  assert.match(tupEnumFillSql.sql, /WITH _chdf_r\d+ AS \(/);
+  assert.match(tupEnumFillSql.sql, /toStartOfInterval\(/);
+  assert.deepEqual(mapFaults(tupEnumFillSql, tupEnumFill.toIR()), []);
+});
+

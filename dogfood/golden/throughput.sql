@@ -7,10 +7,9 @@
 --     .resample(every: 1w, fill: { policy: 'none' }, label: 'left', on: closed_at, tz: 'UTC').agg(closed: count())
 --     .sortBy(closed_at.asc())
 -- plan ba659f7c071518ecd6338532618e58a4
-SELECT toDateTime(toDate32(toInt32((toInt64(toDate32(assumeNotNull(_chdf_0.`closed_at`), {_chdf_p1:String}))) - toInt64(positiveModulo((toInt64(toDate32(assumeNotNull(_chdf_0.`closed_at`), {_chdf_p1:String}))), {_chdf_p2:Int64})))), {_chdf_p1:String}) AS `closed_at`, count() AS `closed` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String}) AND (_chdf_0.`closed_at` IS NOT NULL) GROUP BY toDateTime(toDate32(toInt32((toInt64(toDate32(assumeNotNull(_chdf_0.`closed_at`), {_chdf_p1:String}))) - toInt64(positiveModulo((toInt64(toDate32(assumeNotNull(_chdf_0.`closed_at`), {_chdf_p1:String}))), {_chdf_p2:Int64})))), {_chdf_p1:String}) ORDER BY toDateTime(toDate32(toInt32((toInt64(toDate32(assumeNotNull(_chdf_0.`closed_at`), {_chdf_p1:String}))) - toInt64(positiveModulo((toInt64(toDate32(assumeNotNull(_chdf_0.`closed_at`), {_chdf_p1:String}))), {_chdf_p2:Int64})))), {_chdf_p1:String}) ASC NULLS LAST
+SELECT toStartOfInterval(assumeNotNull(_chdf_0.`closed_at`), toIntervalSecond({_chdf_p1:Int64})) AS `closed_at`, count() AS `closed` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String}) AND (_chdf_0.`closed_at` IS NOT NULL) GROUP BY toStartOfInterval(assumeNotNull(_chdf_0.`closed_at`), toIntervalSecond({_chdf_p1:Int64})) ORDER BY toStartOfInterval(assumeNotNull(_chdf_0.`closed_at`), toIntervalSecond({_chdf_p1:Int64})) ASC NULLS LAST
 -- _chdf_p0 String = "closed"
--- _chdf_p1 String = "UTC"
--- _chdf_p2 Int64 = "7"
+-- _chdf_p1 Int64 = "604800"
 -- on the fixture:
 --   closed_at	closed
 --   2026-11-12 00:00:00	2

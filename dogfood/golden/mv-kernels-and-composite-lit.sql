@@ -8,26 +8,25 @@
 --     .assign(conclusions_all: conclusions_all.arr.sort(), conclusions_uniq: conclusions_uniq.arr.sort(), top_weight: [['success', '1'], ['failure', '-1'], ['cancelled', '0']]:Map(String, Int64).at(case([top_conclusions.arr.at(1:Int64).isNull(), 'cancelled':String], else: top_conclusions.arr.at(1:Int64))), sla_tier: ['ci', '300']:Tuple(tier String, target_s Int64).tupleField(field: 'tier'), sla_target_s: ['ci', '300']:Tuple(tier String, target_s Int64).tupleField(field: 'target_s'), in_core_group: [['ci', 'gates'], ['nightly']]:Array(Array(String)).arr.flatten().arr.contains(workflow))
 --     .sortBy(workflow.asc(), created_at.asc())
 -- plan 2b472ba78960c3b1a18eda876d52a080
-SELECT toDateTime(toInt64((toInt128(toInt64(_chdf_0.`created_at`))) - toInt128(positiveModulo((toInt128(toInt64(_chdf_0.`created_at`))), {_chdf_p1:Int128}))), {_chdf_p2:String}) AS `created_at`, _chdf_0.`workflow` AS `workflow`, if(count(_chdf_0.`duration_s`) = 0, CAST([] AS Array(Float64)), quantilesExactInclusive({_chdf_p3:Float64}, {_chdf_p4:Float64})(_chdf_0.`duration_s`)) AS `qs_s`, topK({_chdf_p5:UInt64})(_chdf_0.`conclusion`) AS `top_conclusions`, arraySort(groupArray(_chdf_0.`conclusion`)) AS `conclusions_all`, arraySort(groupUniqArray(_chdf_0.`conclusion`)) AS `conclusions_uniq`, arrayMap(_chdf_x -> if(empty(_chdf_x), CAST(NULL AS Nullable(String)), arrayStringConcat(_chdf_x, {_chdf_p6:String})), [groupUniqArray(_chdf_0.`status`)])[1] AS `status_agg`, anyOrNull(_chdf_0.`status`) AS `any_status`, anyLastOrNull(_chdf_0.`status`) AS `last_status`, ifNull(windowFunnel({_chdf_p9:UInt64})(_chdf_0.`created_at`, (_chdf_0.`event` = {_chdf_p7:String}), (_chdf_0.`conclusion` = {_chdf_p8:String})), toUInt8(0)) AS `pr_to_pass`, arrayMap(_chdf_y -> if(mapContains((map({_chdf_p8:String}, {_chdf_p10:Int64}, {_chdf_p11:String}, {_chdf_p12:Int64}, {_chdf_p13:String}, {_chdf_p14:Int64})), _chdf_y), toNullable((map({_chdf_p8:String}, {_chdf_p10:Int64}, {_chdf_p11:String}, {_chdf_p12:Int64}, {_chdf_p13:String}, {_chdf_p14:Int64}))[_chdf_y]), NULL), [ifNull(arrayElementOrNull(topK({_chdf_p5:UInt64})(_chdf_0.`conclusion`), {_chdf_p10:Int64}), {_chdf_p13:String})])[1] AS `top_weight`, tupleElement(CAST(tuple({_chdf_p15:String}, {_chdf_p16:Int64}) AS Tuple(tier String, target_s Int64)), 'tier') AS `sla_tier`, tupleElement(CAST(tuple({_chdf_p15:String}, {_chdf_p16:Int64}) AS Tuple(tier String, target_s Int64)), 'target_s') AS `sla_target_s`, toBool(has(arrayFlatten([[{_chdf_p15:String}, {_chdf_p17:String}], [{_chdf_p18:String}]]), _chdf_0.`workflow`)) AS `in_core_group` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) GROUP BY toDateTime(toInt64((toInt128(toInt64(_chdf_0.`created_at`))) - toInt128(positiveModulo((toInt128(toInt64(_chdf_0.`created_at`))), {_chdf_p1:Int128}))), {_chdf_p2:String}), _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST, toDateTime(toInt64((toInt128(toInt64(_chdf_0.`created_at`))) - toInt128(positiveModulo((toInt128(toInt64(_chdf_0.`created_at`))), {_chdf_p1:Int128}))), {_chdf_p2:String}) ASC NULLS LAST
+SELECT toStartOfInterval(_chdf_0.`created_at`, toIntervalSecond({_chdf_p1:Int64})) AS `created_at`, _chdf_0.`workflow` AS `workflow`, if(count(_chdf_0.`duration_s`) = 0, CAST([] AS Array(Float64)), quantilesExactInclusive({_chdf_p2:Float64}, {_chdf_p3:Float64})(_chdf_0.`duration_s`)) AS `qs_s`, topK({_chdf_p4:UInt64})(_chdf_0.`conclusion`) AS `top_conclusions`, arraySort(groupArray(_chdf_0.`conclusion`)) AS `conclusions_all`, arraySort(groupUniqArray(_chdf_0.`conclusion`)) AS `conclusions_uniq`, arrayMap(_chdf_x -> if(empty(_chdf_x), CAST(NULL AS Nullable(String)), arrayStringConcat(_chdf_x, {_chdf_p5:String})), [groupUniqArray(_chdf_0.`status`)])[1] AS `status_agg`, anyOrNull(_chdf_0.`status`) AS `any_status`, anyLastOrNull(_chdf_0.`status`) AS `last_status`, ifNull(windowFunnel({_chdf_p8:UInt64})(_chdf_0.`created_at`, (_chdf_0.`event` = {_chdf_p6:String}), (_chdf_0.`conclusion` = {_chdf_p7:String})), toUInt8(0)) AS `pr_to_pass`, arrayMap(_chdf_y -> if(mapContains((map({_chdf_p7:String}, {_chdf_p9:Int64}, {_chdf_p10:String}, {_chdf_p11:Int64}, {_chdf_p12:String}, {_chdf_p13:Int64})), _chdf_y), toNullable((map({_chdf_p7:String}, {_chdf_p9:Int64}, {_chdf_p10:String}, {_chdf_p11:Int64}, {_chdf_p12:String}, {_chdf_p13:Int64}))[_chdf_y]), NULL), [ifNull(arrayElementOrNull(topK({_chdf_p4:UInt64})(_chdf_0.`conclusion`), {_chdf_p9:Int64}), {_chdf_p12:String})])[1] AS `top_weight`, tupleElement(CAST(tuple({_chdf_p14:String}, {_chdf_p15:Int64}) AS Tuple(tier String, target_s Int64)), 'tier') AS `sla_tier`, tupleElement(CAST(tuple({_chdf_p14:String}, {_chdf_p15:Int64}) AS Tuple(tier String, target_s Int64)), 'target_s') AS `sla_target_s`, toBool(has(arrayFlatten([[{_chdf_p14:String}, {_chdf_p16:String}], [{_chdf_p17:String}]]), _chdf_0.`workflow`)) AS `in_core_group` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) GROUP BY toStartOfInterval(_chdf_0.`created_at`, toIntervalSecond({_chdf_p1:Int64})), _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST, toStartOfInterval(_chdf_0.`created_at`, toIntervalSecond({_chdf_p1:Int64})) ASC NULLS LAST
 -- _chdf_p0 String = "completed"
--- _chdf_p1 Int128 = "3600"
--- _chdf_p2 String = "UTC"
--- _chdf_p3 Float64 = "0.5"
--- _chdf_p4 Float64 = "0.9"
--- _chdf_p5 UInt64 = "1"
--- _chdf_p6 String = ","
--- _chdf_p7 String = "pull_request"
--- _chdf_p8 String = "success"
--- _chdf_p9 UInt64 = "86400"
--- _chdf_p10 Int64 = "1"
--- _chdf_p11 String = "failure"
--- _chdf_p12 Int64 = "-1"
--- _chdf_p13 String = "cancelled"
--- _chdf_p14 Int64 = "0"
--- _chdf_p15 String = "ci"
--- _chdf_p16 Int64 = "300"
--- _chdf_p17 String = "gates"
--- _chdf_p18 String = "nightly"
+-- _chdf_p1 Int64 = "3600"
+-- _chdf_p2 Float64 = "0.5"
+-- _chdf_p3 Float64 = "0.9"
+-- _chdf_p4 UInt64 = "1"
+-- _chdf_p5 String = ","
+-- _chdf_p6 String = "pull_request"
+-- _chdf_p7 String = "success"
+-- _chdf_p8 UInt64 = "86400"
+-- _chdf_p9 Int64 = "1"
+-- _chdf_p10 String = "failure"
+-- _chdf_p11 Int64 = "-1"
+-- _chdf_p12 String = "cancelled"
+-- _chdf_p13 Int64 = "0"
+-- _chdf_p14 String = "ci"
+-- _chdf_p15 Int64 = "300"
+-- _chdf_p16 String = "gates"
+-- _chdf_p17 String = "nightly"
 -- on the fixture:
 --   created_at	workflow	qs_s	top_conclusions	conclusions_all	conclusions_uniq	status_agg	any_status	last_status	pr_to_pass	top_weight	sla_tier	sla_target_s	in_core_group
 --   2026-11-21 09:00:00	ci	[48,48]	['success']	['success']	['success']	completed	completed	completed	2	1	ci	300	true
