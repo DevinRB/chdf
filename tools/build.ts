@@ -357,6 +357,7 @@ export declare const toSource: typeof C.toSource;
 export declare const parseSource: typeof C.parseSource;
 export declare const ts: typeof C.ts;
 export declare const exact: typeof C.exact;
+export declare const formatSql: typeof C.formatSql;
 export declare function wireParams(compiled: C.CompiledQuery): Readonly<Record<string, unknown>>;
 `,
   );

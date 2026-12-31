@@ -83,7 +83,7 @@ import {
   type CacheEntryTags,
 } from "./http-wire.ts";
 import { Ex, Placeholder, count as countImpl, dictGetImpl, lit, row } from "./expr.ts";
-import { INSPECT, formatEstimate, formatProfile, formatTablePreview, formatValueList } from "./format.ts";
+import { attachCompiledDisplay, attachInspectHooks, formatEstimate, formatProfile, formatTablePreview, formatValueList } from "./format.ts";
 import { catalogSources } from "./info.ts";
 import { EXEC_OPT_KEYS, Fr, Table, UnopenedTable, adviseCapped, attachFrame, boundFrame, boundLimitFrame, cacheOf, execOf, factsOf, proofOf, sourceColsOf, sourceFrame, type FrameExecutor } from "./frame.ts";
 import type { PlanNode } from "./plan.ts";
@@ -452,12 +452,13 @@ async function runMetadataQueryRaw(
   queryIdOverride?: string,
   prepareReq?: (req: TransportRequest) => void,
 ) {
-  const query: CompiledQuery = {
+  const query = {
     planHash: "meta", irVersion: "0.5.0", compilerVersion: "0.0.0", sql,
     wireSql: `${sql} FORMAT RowBinaryWithNamesAndTypes`, codec: "row_binary",
     params: params as CompiledQuery["params"], unbound: [], settings,
     opaque: [], map: [], relative: [], checks: [], ledger: { laws: [], entries: [] },
-  };
+  } as unknown as CompiledQuery;
+  attachCompiledDisplay(query);
   const req: TransportRequest = { queryId: queryIdOverride ?? makeQueryId(), query, small: true, ...(signal ? { signal } : {}), ...(extras ?? {}) };
   prepareReq?.(req);
   const response = await transport.execute(req);
@@ -2467,7 +2468,7 @@ export function buildConnection(
   }
 
   function withInspect<T extends object>(obj: T, format: (v: T) => string): T {
-    Object.defineProperty(obj, INSPECT, { value: () => format(obj) });
+    attachInspectHooks(obj, () => format(obj));
     return Object.freeze(obj);
   }
 
@@ -3470,10 +3471,11 @@ export function buildConnection(
         value: (): Promise<void> => (conn["disconnect"] as () => Promise<void>)(),
       });
     }
-    Object.defineProperty(conn, INSPECT, {
-      value: () =>
+    attachInspectHooks(
+      conn,
+      () =>
         `Connection(ClickHouse ${capabilities.serverVersion} · ${curSnapshot.tables.length} table${curSnapshot.tables.length === 1 ? "" : "s"} · ${capabilities.codec}${disconnected ? " · disconnected" : ""})`,
-    });
+    );
     const frozenConn = Object.freeze(conn) as unknown as Connection;
     connSnapshots.set(frozenConn, curSnapshot);
     connTransports.set(frozenConn, transport);

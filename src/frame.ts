@@ -20,7 +20,7 @@ import { civilDate, formatDecimal, instantISO, isDateValue, isDecimalValue, isIn
 import { ChdfError, attachErrorLocation, fail, nearest, notYet } from "./errors.ts";
 import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, RANKED, SCALAR_LIT, ago, bucketRt, choice, relativeDate, closed, count, isEx, lit, literal, list, natural, nodeType, preserveOmittedOn, resolveDeferred, row, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
 import { JOINED, within } from "./formula.ts";
-import { FRAME_META, INSPECT, formatAdvisories, formatCompiledSummary, formatFrameSummary } from "./format.ts";
+import { DENO_INSPECT, FRAME_META, INSPECT, JUPYTER_DISPLAY, attachCompiledDisplay, attachInspectHooks, formatAdvisories, formatFrameSummary, jupyterBundle } from "./format.ts";
 import { catalogSources, described, frameInfo } from "./info.ts";
 import { known, loadPlan, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
@@ -3136,7 +3136,7 @@ export class Fr {
       checks: compiled.checks,
       ledger: compiled.ledger,
     };
-    Object.defineProperty(out, INSPECT, { value: () => formatCompiledSummary(out) });
+    attachCompiledDisplay(out);
     return Object.freeze(out);
   }
 
@@ -3159,7 +3159,7 @@ export class Fr {
     bind(this.node, this.#sources, this.#bindings, advice, false, this.#dicts, capped);
     const text = formatAdvisories(advice);
     Object.defineProperty(advice, "text", { value: text, enumerable: false, writable: false, configurable: false });
-    Object.defineProperty(advice, INSPECT, { value: () => text });
+    attachInspectHooks(advice, () => text);
     return Object.freeze(advice) as unknown as AdvisoryList;
   }
 
@@ -3204,8 +3204,20 @@ export class Fr {
     }).certificate;
   }
 
+  toString(): string {
+    return formatFrameSummary(this);
+  }
+
   [INSPECT](): string {
     return formatFrameSummary(this);
+  }
+
+  [DENO_INSPECT](): string {
+    return formatFrameSummary(this);
+  }
+
+  [JUPYTER_DISPLAY](): { readonly "text/plain": string; readonly "text/html": string } {
+    return jupyterBundle(formatFrameSummary(this));
   }
 }
 
@@ -3266,13 +3278,21 @@ export class UnopenedTable {
   [INSPECT](): string {
     return `TableHandle(${this.database}.${this.table} · unopened — call .open())`;
   }
+
+  [DENO_INSPECT](): string {
+    return this[INSPECT]();
+  }
+
+  [JUPYTER_DISPLAY](): { readonly "text/plain": string; readonly "text/html": string } {
+    return jupyterBundle(this[INSPECT]());
+  }
 }
 
 for (const name of [
   "col", "filter", "qualify", "select", "selectMatching", "drop", "dropMatching", "rename", "renameWith", "assign", "assignEach", "fillNull", "dropNull", "cast", "explode", "unpivot", "sortBy", "limit", "limitBy", "topN", "distinct", "distinctValues",
   "valueCounts", "countBy", "nanToNull", "last", "groupBy", "agg", "withTotals", "pivot", "resample", "join", "leftJoin", "fullJoin", "crossJoin", "semiJoin", "antiJoin",
   "asofJoin", "union", "unionByName", "dedup", "latestBy", "pipe", "final", "sample", "tap", "untyped", "typed", "cached", "bind", "expect", "withRoles",
-  "checkCausal", "sql", "insertInto", "toIR", "advise", "roles", "ledger", "info", "collect", "head", "show", "one", "maybeOne", "scalar", "exists", "count",
+  "checkCausal", "toString", "sql", "insertInto", "toIR", "advise", "roles", "ledger", "info", "collect", "head", "show", "one", "maybeOne", "scalar", "exists", "count",
   "stream", "toArrow", "schema", "estimate", "explain", "values", "describe",
 ]) {
   Object.defineProperty(UnopenedTable.prototype, name, {
@@ -3431,7 +3451,7 @@ for (const name of ["collect", "head", "show", "one", "maybeOne", "scalar", "exi
 // What each verb and built terminal takes, as the contracts give it (`Shape` in takes.ts). `filter`, `select`, `drop`,
 // `dropNull`, `sortBy`, `countBy`, `groupBy`, `union`, `unionByName`, `dedup`, and `expect` take many: their contracts have a rest parameter.
 strict(Fr.prototype, {
-  col: 1, selectMatching: 1, dropMatching: 1, rename: 1, renameWith: 2, assign: 1, assignEach: 2, fillNull: 1, cast: 1,
+  toString: 0, col: 1, selectMatching: 1, dropMatching: 1, rename: 1, renameWith: 2, assign: 1, assignEach: 2, fillNull: 1, cast: 1,
   limit: "2 offset", limitBy: "2 by offset", topN: "3 by ties", distinct: 0, distinctValues: "2 search match ignoreCase dropNull",
   valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on tz", agg: 1, withTotals: 0,
   pivot: "1 by on values agg total",

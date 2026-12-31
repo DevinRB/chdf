@@ -69,6 +69,7 @@ import {
   civilDate,
   daysFromCivil,
   formatDecimal,
+  formatDtype as dtypeToText,
   formatIpv4,
   formatIpv6Bytes,
   formatUuidBigEndian,
@@ -81,7 +82,8 @@ import {
   writeIpv6Bytes,
   writeUuidBigEndian,
 } from "./dtype.ts";
-import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
+import { advisoryFixFor } from "./advisory-fixes.ts";
+import { ChdfError, fail, nearest, notYet } from "./errors.ts";
 import {
   NO_PROOF,
   argByNonUnique,
@@ -136,7 +138,7 @@ import {
   type Node,
   type SortKey,
 } from "./expr.ts";
-import { INSPECT, branchPathOf, dedupeAdvisories, formatAdvisories, formatProfile, formatTablePreview, formatValueList } from "./format.ts";
+import { DENO_INSPECT, INSPECT, JUPYTER_DISPLAY, branchPathOf, dedupeAdvisories, formatAdvisories, formatProfile, formatTablePreview, formatValueList, jupyterBundle } from "./format.ts";
 import { JOINED, within } from "./formula.ts";
 import { describeInferred } from "./infer.ts";
 import { domainOf, rolesOf, said, tabled } from "./info.ts";
@@ -184,7 +186,6 @@ import {
   nullable,
   powerType,
   quotientType,
-  quoteLabel,
   resolveUnionSchema,
   t,
   temporalCastRefusal,
@@ -1847,32 +1848,6 @@ function inferAggResultCol(name: string, node: Extract<Node, { kind: "agg" }>, c
     }
     default:
       return unsupported(`Reduction ${JSON.stringify(node.kernel)} is not supported in toLocal().`);
-  }
-}
-
-function dtypeToText(d: ChDtype): string {
-  switch (d.kind) {
-    case "bool": return "Bool";
-    case "int": return `${d.signed ? "" : "U"}Int${d.bits}`;
-    case "float": return `Float${d.bits}`;
-    case "decimal": return `Decimal(${d.precision}, ${d.scale})`;
-    case "string": return d.fixed === undefined ? "String" : `FixedString(${d.fixed})`;
-    case "date": return d.wide ? "Date32" : "Date";
-    case "datetime": return d.timezone ? `DateTime('${d.timezone}')` : "DateTime";
-    case "datetime64": return d.timezone ? `DateTime64(${d.precision}, '${d.timezone}')` : `DateTime64(${d.precision})`;
-    case "enum": return `Enum${d.bits}(${d.members.map(([l, v]) => `${quoteLabel(l)} = ${v}`).join(", ")})`;
-    case "uuid": return "UUID";
-    case "ipv4": return "IPv4";
-    case "ipv6": return "IPv6";
-    case "array": return `Array(${dtypeToText(d.item)})`;
-    case "map": return `Map(${dtypeToText(d.key)}, ${dtypeToText(d.value)})`;
-    case "tuple": return `Tuple(${d.elements.map((e) => (e.name ? `${e.name} ${dtypeToText(e.dtype)}` : dtypeToText(e.dtype))).join(", ")})`;
-    case "nullable": return `Nullable(${dtypeToText(d.inner)})`;
-    case "lowCardinality": return `LowCardinality(${dtypeToText(d.inner)})`;
-    case "simpleAggregateFunction": return `SimpleAggregateFunction(${d.fn}, ${dtypeToText(d.inner)})`;
-    case "json": return d.text ?? "JSON";
-    case "opaque": return d.text;
-    default: return "String";
   }
 }
 
@@ -3718,7 +3693,7 @@ function adviseHintValue(
     code: "A-VALUE-OUTSIDE",
     message: `${JSON.stringify(value)} is not in the column's declared value list (S25).`,
     ...(bp ? { path: bp } : {}),
-    suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : fixFor("A-VALUE-OUTSIDE"),
+    suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : advisoryFixFor("A-VALUE-OUTSIDE"),
   });
   if (originId !== undefined && adviceOrigins) adviceOrigins.set(frozen, originId);
   advice.push(frozen);
@@ -4160,7 +4135,7 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
           {
             code: "A-SCHEME-MISMATCH",
             message: `${label} key ${JSON.stringify(key)} pairs ${detail} (§8.1).`,
-            suggestion: fixFor("A-SCHEME-MISMATCH"),
+            suggestion: advisoryFixFor("A-SCHEME-MISMATCH"),
           },
           path,
           originNode,
@@ -4211,7 +4186,7 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
                 {
                   code: "A-SCHEME-MISMATCH",
                   message: `Comparison (${n.op === "EQ" ? "eq" : n.op === "EQ_NULL_SAFE" ? "eqNullSafe" : "ne"}) pairs ${detail} (§8.1).`,
-                  suggestion: fixFor("A-SCHEME-MISMATCH"),
+                  suggestion: advisoryFixFor("A-SCHEME-MISMATCH"),
                 },
                 curPath,
                 originNode,
@@ -4227,7 +4202,7 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
                 {
                   code: "A-INT-WRAP",
                   message: `64-bit integer ${sym} (${lRt.text || lRt.kind}, ${rRt.text || rRt.kind}) can wrap silently on overflow in ClickHouse (S14).`,
-                  suggestion: fixFor("A-INT-WRAP"),
+                  suggestion: advisoryFixFor("A-INT-WRAP"),
                 },
                 curPath,
                 originNode,
@@ -4247,7 +4222,7 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
                 {
                   code: "A-DECIMAL-SCALE",
                   message: `Decimal division (${numRt.text} / ${denRt.text}) keeps only ${n.scale} decimal place${n.scale === 1 ? "" : "s"} (S13), which can round ratios or shares.`,
-                  suggestion: fixFor("A-DECIMAL-SCALE"),
+                  suggestion: advisoryFixFor("A-DECIMAL-SCALE"),
                 },
                 curPath,
                 originNode,
@@ -4277,7 +4252,7 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
                   {
                     code: "A-SCHEME-MISMATCH",
                     message: `Comparison (isIn) pairs ${detail} (§8.1).`,
-                    suggestion: fixFor("A-SCHEME-MISMATCH"),
+                    suggestion: advisoryFixFor("A-SCHEME-MISMATCH"),
                   },
                   curPath,
                   originNode,
@@ -4324,7 +4299,7 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
                 {
                   code: "A-INT-WRAP",
                   message: `sum() over 64-bit integer (${argRt.text || argRt.kind}) stays 64-bit and can wrap silently on overflow in ClickHouse (S14).`,
-                  suggestion: fixFor("A-INT-WRAP"),
+                  suggestion: advisoryFixFor("A-INT-WRAP"),
                 },
                 curPath,
                 originNode,
@@ -4382,10 +4357,10 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
         if (prev) {
           for (let i = 0; i < node.predicates.length; i++) inspectExpr(node.predicates[i]!, prev.localCols, prev.facts, [...path, "predicates", i], node);
           for (const message of argByNonUnique(node, prev.proof, prev.facts)) {
-            emitAdv({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }, path, node);
+            emitAdv({ code: "A-NONUNIQUE-ORDER", message, suggestion: advisoryFixFor("A-NONUNIQUE-ORDER") }, path, node);
           }
           for (const message of derivedRoleAdvisories(node, prev.facts)) {
-            emitAdv({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") }, path, node);
+            emitAdv({ code: "A-ROLE-DERIVED", message, suggestion: advisoryFixFor("A-ROLE-DERIVED") }, path, node);
           }
         }
         return;
@@ -4396,10 +4371,10 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
         if (prev) {
           for (let i = 0; i < node.exprs.length; i++) inspectExpr(node.exprs[i]![1], prev.localCols, prev.facts, [...path, "exprs", i, 1], node);
           for (const message of argByNonUnique(node, prev.proof, prev.facts)) {
-            emitAdv({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }, path, node);
+            emitAdv({ code: "A-NONUNIQUE-ORDER", message, suggestion: advisoryFixFor("A-NONUNIQUE-ORDER") }, path, node);
           }
           for (const message of derivedRoleAdvisories(node, prev.facts)) {
-            emitAdv({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") }, path, node);
+            emitAdv({ code: "A-ROLE-DERIVED", message, suggestion: advisoryFixFor("A-ROLE-DERIVED") }, path, node);
           }
         }
         return;
@@ -4411,10 +4386,10 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
           for (let i = 0; i < node.keys.length; i++) inspectExpr(node.keys[i]![1], prev.localCols, prev.facts, [...path, "keys", i, 1], node);
           for (let i = 0; i < node.measures.length; i++) inspectExpr(node.measures[i]![1], prev.localCols, prev.facts, [...path, "measures", i, 1], node);
           for (const message of argByNonUnique(node, prev.proof, prev.facts)) {
-            emitAdv({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }, path, node);
+            emitAdv({ code: "A-NONUNIQUE-ORDER", message, suggestion: advisoryFixFor("A-NONUNIQUE-ORDER") }, path, node);
           }
           for (const message of derivedRoleAdvisories(node, prev.facts)) {
-            emitAdv({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") }, path, node);
+            emitAdv({ code: "A-ROLE-DERIVED", message, suggestion: advisoryFixFor("A-ROLE-DERIVED") }, path, node);
           }
         }
         return;
@@ -4425,10 +4400,10 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
         if (prev) {
           for (let i = 0; i < node.keys.length; i++) inspectExpr(node.keys[i]!.expr, prev.localCols, prev.facts, [...path, "keys", i, "expr"], node);
           for (const message of argByNonUnique(node, prev.proof, prev.facts)) {
-            emitAdv({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }, path, node);
+            emitAdv({ code: "A-NONUNIQUE-ORDER", message, suggestion: advisoryFixFor("A-NONUNIQUE-ORDER") }, path, node);
           }
           for (const message of derivedRoleAdvisories(node, prev.facts)) {
-            emitAdv({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") }, path, node);
+            emitAdv({ code: "A-ROLE-DERIVED", message, suggestion: advisoryFixFor("A-ROLE-DERIVED") }, path, node);
           }
         }
         return;
@@ -4493,7 +4468,7 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
             {
               code: "A-NONUNIQUE-ORDER",
               message: `latestBy() key ${localListedText(keyNames)} and orderBy have no uniqueness proof; all output columns are appended as a deterministic fallback tie-break (S10).`,
-              suggestion: fixFor("A-NONUNIQUE-ORDER"),
+              suggestion: advisoryFixFor("A-NONUNIQUE-ORDER"),
             },
             path,
             node,
@@ -4516,11 +4491,11 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
               const rightFanout = node.expect !== "1:1" && node.expect !== "m:1" && !validatesRight && !meets(node, right.proof, right.facts);
               const leftFanout = (node.how === "full" ? node.expect !== "1:1" : node.expect === "1:m") && !validatesLeft && !meets(node, left.proof, left.facts);
               if (rightFanout && leftFanout) {
-                emitAdv({ code: "A-FANOUT", message: `Join keys ${localListedText(node.on)} have no uniqueness evidence on either side, so both left- and right-side rows may be duplicated on fan-out (S7).`, suggestion: fixFor("A-FANOUT") }, path, node);
+                emitAdv({ code: "A-FANOUT", message: `Join keys ${localListedText(node.on)} have no uniqueness evidence on either side, so both left- and right-side rows may be duplicated on fan-out (S7).`, suggestion: advisoryFixFor("A-FANOUT") }, path, node);
               } else if (rightFanout) {
-                emitAdv({ code: "A-FANOUT", message: `Right-side join keys ${localListedText(node.on)} have no uniqueness evidence, so left-side rows may be duplicated on fan-out (S7).`, suggestion: fixFor("A-FANOUT") }, path, node);
+                emitAdv({ code: "A-FANOUT", message: `Right-side join keys ${localListedText(node.on)} have no uniqueness evidence, so left-side rows may be duplicated on fan-out (S7).`, suggestion: advisoryFixFor("A-FANOUT") }, path, node);
               } else if (leftFanout) {
-                emitAdv({ code: "A-FANOUT", message: `Left-side join keys ${localListedText(node.on)} have no uniqueness evidence, so right-side rows may be duplicated on fan-out (S7).`, suggestion: fixFor("A-FANOUT") }, path, node);
+                emitAdv({ code: "A-FANOUT", message: `Left-side join keys ${localListedText(node.on)} have no uniqueness evidence, so right-side rows may be duplicated on fan-out (S7).`, suggestion: advisoryFixFor("A-FANOUT") }, path, node);
               }
             }
           }
@@ -4540,7 +4515,7 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
               {
                 code: "A-NONUNIQUE-ORDER",
                 message: `asofJoin() keys ${localListedText([...node.on, node.time[1]])} and tieBreak have no uniqueness proof on the right side; all right columns are appended as a deterministic fallback tie-break (S10, S20).`,
-                suggestion: fixFor("A-NONUNIQUE-ORDER"),
+                suggestion: advisoryFixFor("A-NONUNIQUE-ORDER"),
               },
               path,
               node,
@@ -4577,7 +4552,7 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
                 {
                   code: "A-SCHEME-MISMATCH",
                   message: `Union column ${JSON.stringify(col.name)} aligns ${detail} (§8.1).`,
-                  suggestion: fixFor("A-SCHEME-MISMATCH"),
+                  suggestion: advisoryFixFor("A-SCHEME-MISMATCH"),
                 },
                 path,
                 node,
@@ -4603,7 +4578,7 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
               {
                 code: "A-ASSUMED-LAG",
                 message: `Causal check (${law.granularity}) relies on assumedLag (${localDurationText(lag)}) rather than an explicit knownAt column (§8.2).`,
-                suggestion: fixFor("A-ASSUMED-LAG"),
+                suggestion: advisoryFixFor("A-ASSUMED-LAG"),
               },
               path,
               node,
@@ -4615,7 +4590,7 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
               {
                 code: "A-NONCAUSAL",
                 message: `Assumed law.causal(${JSON.stringify(law.granularity)}) bypasses causality finding: ${why}`,
-                suggestion: fixFor("A-NONCAUSAL"),
+                suggestion: advisoryFixFor("A-NONCAUSAL"),
               },
               path,
               node,
@@ -4641,7 +4616,7 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
         message: entry.what,
         ...(bp ? { path: bp } : {}),
         ...(entry.verb !== undefined ? { verb: entry.verb } : {}),
-        suggestion: fixFor("A-MODEL-ASSUMPTION"),
+        suggestion: advisoryFixFor("A-MODEL-ASSUMPTION"),
       }),
     );
     if (/\bnon-?causal\b/i.test(entry.what)) {
@@ -4651,7 +4626,7 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
           message: entry.what,
           ...(bp ? { path: bp } : {}),
           ...(entry.verb !== undefined ? { verb: entry.verb } : {}),
-          suggestion: fixFor("A-NONCAUSAL"),
+          suggestion: advisoryFixFor("A-NONCAUSAL"),
         }),
       );
     }
@@ -10174,6 +10149,29 @@ class LocalFrameImpl {
     return this.#head(limit, nowNs);
   }
 
+  tail(n?: number, options?: unknown): Table {
+    const limit = n === undefined ? 10 : natural(n, "tail() count", 0);
+    const nowNs = this.#nowOption(options, "tail");
+    const data = this._run(nowNs);
+    const cut = Math.min(limit, data.numRows);
+    const from = data.numRows - cut;
+    const base = this.#resultMetaInfo();
+    const metaInfo: LocalResultMetaInfo = data.numRows > limit
+      ? {
+          complete: false,
+          incomplete: base.complete === false && base.incomplete ? base.incomplete : Object.freeze({ reason: "limit" as const }),
+          approximate: base.approximate,
+        }
+      : base;
+    const sliced: LocalData = {
+      cols: data.cols,
+      colData: data.colData.map((col) => col.slice(from)),
+      numRows: cut,
+      order: data.order,
+    };
+    return buildTable(sliced, metaInfo, this.#resolvedLedger(), { facts: this.#facts, proof: this.#proof });
+  }
+
   show(n?: number, options?: unknown): Table {
     const limit = n === undefined ? 20 : natural(n, "show() count", 0);
     const nowNs = this.#nowOption(options, "show");
@@ -10316,6 +10314,14 @@ class LocalFrameImpl {
     return this.#formatSummary();
   }
 
+  [DENO_INSPECT](): string {
+    return this.#formatSummary();
+  }
+
+  [JUPYTER_DISPLAY](): { readonly "text/plain": string; readonly "text/html": string } {
+    return jupyterBundle(this.#formatSummary());
+  }
+
   toString(): string {
     return this.#formatSummary();
   }
@@ -10350,6 +10356,7 @@ function sealLocalPrototypes(): void {
     limitBy: "2 by offset",
     topN: "3 by ties",
     head: "2 now",
+    tail: "2 now",
     show: "2 now",
     one: "1 now",
     maybeOne: "1 now",

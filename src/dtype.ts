@@ -59,8 +59,53 @@ const hasBalancedParens = (args: string): boolean => {
   return !quoted && depth === 0;
 };
 
-/** Parse ClickHouse type text into `ChDtype`. */
+const formatTupleMemberName = (name: string): string =>
+  /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : `\`${name.replace(/`/g, "``")}\``;
+
+const quoteEnumLabel = (label: string): string => `'${label.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+
+/** Format a `ChDtype` as canonical ClickHouse type text. */
+export function formatDtype(d: ChDtype): string {
+  switch (d.kind) {
+    case "bool": return "Bool";
+    case "int": return `${d.signed ? "Int" : "UInt"}${d.bits}`;
+    case "float": return `Float${d.bits}`;
+    case "decimal": return `Decimal(${d.precision}, ${d.scale})`;
+    case "string": return d.fixed !== undefined ? `FixedString(${d.fixed})` : "String";
+    case "date": return d.wide ? "Date32" : "Date";
+    case "datetime": return d.timezone ? `DateTime('${d.timezone}')` : "DateTime";
+    case "datetime64": return d.timezone ? `DateTime64(${d.precision}, '${d.timezone}')` : `DateTime64(${d.precision})`;
+    case "enum": return `Enum${d.bits}(${d.members.map(([l, v]) => `${quoteEnumLabel(l)} = ${v}`).join(", ")})`;
+    case "uuid": return "UUID";
+    case "ipv4": return "IPv4";
+    case "ipv6": return "IPv6";
+    case "nullable": return `Nullable(${formatDtype(d.inner)})`;
+    case "lowCardinality": return `LowCardinality(${formatDtype(d.inner)})`;
+    case "simpleAggregateFunction": return `SimpleAggregateFunction(${d.fn}, ${formatDtype(d.inner)})`;
+    case "array": return `Array(${formatDtype(d.item)})`;
+    case "map": return `Map(${formatDtype(d.key)}, ${formatDtype(d.value)})`;
+    case "tuple":
+      return `Tuple(${d.elements.map((el) => (el.name ? `${formatTupleMemberName(el.name)} ${formatDtype(el.dtype)}` : formatDtype(el.dtype))).join(", ")})`;
+    case "json": return d.text ?? "JSON";
+    case "opaque": return d.text;
+  }
+}
+
+function dtypeToString(this: ChDtype): string {
+  return formatDtype(this);
+}
+
+const withDtypeToString = (d: ChDtype): ChDtype => {
+  Object.defineProperty(d, "toString", { value: dtypeToString, writable: true, configurable: true });
+  return d;
+};
+
+/** Parse ClickHouse type text into `ChDtype` (with non-enumerable `toString()` returning canonical type text). */
 export function parseDtype(text: string): ChDtype {
+  return withDtypeToString(parseDtypeRaw(text));
+}
+
+function parseDtypeRaw(text: string): ChDtype {
   const trimmed = text.trim();
   const m = /^(\w+)(?:\((.*)\))?$/s.exec(trimmed);
   if (!m) return { kind: "opaque", text: trimmed };

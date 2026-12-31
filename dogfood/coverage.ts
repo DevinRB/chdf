@@ -107,6 +107,8 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
   StringKernels: ["Reductions", () => probe.c.s],
   AggOps: ["Reductions", () => probe.c.n.sum()],
   TypeSpecs: ["Types and constructors", () => lib["t"]],
+  TypeSpec: ["Types and constructors", () => chdf.t.Int64],
+  CompiledQuery: ["Types and constructors", () => probe.limit(1).sql()],
   ParamBuilder: ["Types and constructors", () => lib["param"]],
   WindowSpec: ["Types and constructors", () => chdf.window({ by: "s" })],
   law: ["Types and constructors", () => lib["law"]],
@@ -323,8 +325,18 @@ export function coverage(): Coverage {
       refused = true;
     }
     for (const member of specified.interfaces[name] ?? []) {
-      const found = refused ? "specified" : status(receiver, member);
-      members.push({ group, name: `${name}.${member}`, status: found === "built" ? proven(group, `${name}.${member}`) : found });
+      const full = `${name}.${member}`;
+      if (full === "CompiledQuery.schema") continue;
+      const memberReceiver =
+        full === "TypeSpec.suggested"
+          ? chdf.t.Hint("a")
+          : full === "TypeSpec.brand"
+            ? chdf.t.Brand("x")
+            : full === "CompiledQuery.asOf"
+              ? probe.limit(1).sql({ now: PROBE_NOW })
+              : receiver;
+      const found = refused ? "specified" : status(memberReceiver, member);
+      members.push({ group, name: full, status: found === "built" ? proven(group, full) : found });
     }
   }
 

@@ -6,7 +6,7 @@
 // and the domain of its type.
 
 import type { CatalogInfo, CatalogSnapshot, ColumnOrigin, Domain, Field, FieldRole, FrameInfo, FrameSourceInfo, Observations, Roles } from "../spec/contracts.ts";
-import { INSPECT } from "./format.ts";
+import { attachInspectHooks } from "./format.ts";
 import { describeInferred } from "./infer.ts";
 import type { PlanNode } from "./plan.ts";
 import type { Facts } from "./roles.ts";
@@ -382,7 +382,7 @@ export function frameInfo(root: PlanNode, cols: readonly Col[], sources: Readonl
     ...(frameSources ? { sources: frameSources } : {}),
     text,
   };
-  Object.defineProperty(info, INSPECT, { value: () => info.text });
+  attachInspectHooks(info, () => info.text);
   return Object.freeze(info);
 }
 
@@ -441,6 +441,6 @@ export function catalogInfo(
   }
   const text = sections.join("\n");
   const info: CatalogInfo = { tables: Object.freeze(summaries), dictionaries: Object.freeze([...dictionaries]), text };
-  Object.defineProperty(info, INSPECT, { value: () => info.text });
+  attachInspectHooks(info, () => info.text);
   return Object.freeze(info);
 }

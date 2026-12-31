@@ -14,6 +14,7 @@
 
 import type { Advisory, Builtin, Codec, ColumnOrigin, Domain, Duration, FixedDuration, NodePath, SourceMapEntry, TableInfo } from "../spec/contracts.ts";
 import { BUILTIN_BIND, builtinKeyEffect, hasBuiltin } from "./builtins.ts";
+import { advisoryFixFor } from "./advisory-fixes.ts";
 import { attachErrorLocation, ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, catalogDictionaries, checkFunction, ident, resolveDictionary, serverFunctions, type Functions, type ResolvedDictionary } from "./classify.ts";
 import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, concat, concatWs, count, noNaN, nodeType, nthValue, ranking, rawFrom, serverCall, stringTest, when, widenedType, windowFunnel, type Grain, type Node } from "./expr.ts";
@@ -636,7 +637,7 @@ class Binder {
         this.#emitAdvice({
           code: "A-SCHEME-MISMATCH",
           message: `${verb} key ${JSON.stringify(key)} pairs ${detail} (§8.1).`,
-          suggestion: fixFor("A-SCHEME-MISMATCH"),
+          suggestion: advisoryFixFor("A-SCHEME-MISMATCH"),
         });
       }
     }
@@ -693,7 +694,7 @@ class Binder {
           if (typeof one !== "string" || list.includes(one)) continue;
           const near = nearest(one, list);
           this.#emitAdvice(
-            { code: "A-VALUE-OUTSIDE", message: `${JSON.stringify(one)} is not in the column's ${kind} value list (S25).`, suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : fixFor("A-VALUE-OUTSIDE") },
+            { code: "A-VALUE-OUTSIDE", message: `${JSON.stringify(one)} is not in the column's ${kind} value list (S25).`, suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : advisoryFixFor("A-VALUE-OUTSIDE") },
             originNode,
             explicitPlace,
           );
@@ -1163,7 +1164,7 @@ class Binder {
           this.#emitAdvice({
             code: "A-DECIMAL-SCALE",
             message: `Decimal division (${num.rt.text} / ${den.rt.text}) keeps only ${made.node.scale} decimal place${made.node.scale === 1 ? "" : "s"} (S13), which can round ratios or shares.`,
-            suggestion: fixFor("A-DECIMAL-SCALE"),
+            suggestion: advisoryFixFor("A-DECIMAL-SCALE"),
           });
         }
         return made;
@@ -1219,7 +1220,7 @@ class Binder {
             this.#emitAdvice({
               code: "A-SCHEME-MISMATCH",
               message: `Comparison (${node.op === "EQ" ? "eq" : node.op === "EQ_NULL_SAFE" ? "eqNullSafe" : "ne"}) pairs ${detail} (§8.1).`,
-              suggestion: fixFor("A-SCHEME-MISMATCH"),
+              suggestion: advisoryFixFor("A-SCHEME-MISMATCH"),
             });
           }
         }
@@ -1235,7 +1236,7 @@ class Binder {
           this.#emitAdvice({
             code: "A-INT-WRAP",
             message: `64-bit integer ${sym} (${lhs.rt.text || lhs.rt.kind}, ${rhs.rt.text || rhs.rt.kind}) can wrap silently on overflow in ClickHouse (S14).`,
-            suggestion: fixFor("A-INT-WRAP"),
+            suggestion: advisoryFixFor("A-INT-WRAP"),
           });
         }
         // `div` writes a decimal quotient as a node of its own. A plain division that turns out to have a decimal on either side
@@ -1264,7 +1265,7 @@ class Binder {
               this.#emitAdvice({
                 code: "A-SCHEME-MISMATCH",
                 message: `Comparison (isIn) pairs ${detail} (§8.1).`,
-                suggestion: fixFor("A-SCHEME-MISMATCH"),
+                suggestion: advisoryFixFor("A-SCHEME-MISMATCH"),
               });
               break;
             }
@@ -1359,7 +1360,7 @@ class Binder {
           this.#emitAdvice({
             code: "A-INT-WRAP",
             message: `sum() over 64-bit integer (${arg.rt.text || arg.rt.kind}) stays 64-bit and can wrap silently on overflow in ClickHouse (S14).`,
-            suggestion: fixFor("A-INT-WRAP"),
+            suggestion: advisoryFixFor("A-INT-WRAP"),
           });
         }
         return node.distinct ? restricted.distinct() : restricted;
@@ -1543,7 +1544,7 @@ class Binder {
               {
                 code: "A-ROLLUP-DROPPED",
                 message: `rollup() omitted numeric column(s) without a measure role: ${omitted.map((c) => JSON.stringify(c)).join(", ")} (§8.1).`,
-                suggestion: fixFor("A-ROLLUP-DROPPED"),
+                suggestion: advisoryFixFor("A-ROLLUP-DROPPED"),
               },
               at,
             );
@@ -1597,10 +1598,10 @@ class Binder {
         const out = frame.filter(...node.predicates.map((predicate, i) => this.#at(["predicates", i], () => ex(predicate, true))));
         if (this.#advice && out !== frame) {
           for (const message of argByNonUnique(out.node, proofOf(frame), factsOf(frame))) {
-            this.#emitAdvice({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") });
+            this.#emitAdvice({ code: "A-NONUNIQUE-ORDER", message, suggestion: advisoryFixFor("A-NONUNIQUE-ORDER") });
           }
           for (const message of derivedRoleAdvisories(out.node, factsOf(frame))) {
-            this.#emitAdvice({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") });
+            this.#emitAdvice({ code: "A-ROLE-DERIVED", message, suggestion: advisoryFixFor("A-ROLE-DERIVED") });
           }
         }
         return out;
@@ -1610,10 +1611,10 @@ class Binder {
         const out = after(frame, node, made.cols);
         if (this.#advice && made !== frame) {
           for (const message of argByNonUnique(made.node, proofOf(frame), factsOf(frame))) {
-            this.#emitAdvice({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") });
+            this.#emitAdvice({ code: "A-NONUNIQUE-ORDER", message, suggestion: advisoryFixFor("A-NONUNIQUE-ORDER") });
           }
           for (const message of derivedRoleAdvisories(made.node, factsOf(frame))) {
-            this.#emitAdvice({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") });
+            this.#emitAdvice({ code: "A-ROLE-DERIVED", message, suggestion: advisoryFixFor("A-ROLE-DERIVED") });
           }
         }
         return out;
@@ -1624,10 +1625,10 @@ class Binder {
         const auditArg = (target: PlanNode): void => {
           if (!this.#advice) return;
           for (const message of argByNonUnique(target, proofOf(frame), factsOf(frame))) {
-            this.#emitAdvice({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") });
+            this.#emitAdvice({ code: "A-NONUNIQUE-ORDER", message, suggestion: advisoryFixFor("A-NONUNIQUE-ORDER") });
           }
           for (const message of derivedRoleAdvisories(target, factsOf(frame))) {
-            this.#emitAdvice({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") });
+            this.#emitAdvice({ code: "A-ROLE-DERIVED", message, suggestion: advisoryFixFor("A-ROLE-DERIVED") });
           }
         };
         if (node.bucket) {
@@ -1715,10 +1716,10 @@ class Binder {
         })));
         if (this.#advice && out !== frame) {
           for (const message of argByNonUnique(out.node, proofOf(frame), factsOf(frame))) {
-            this.#emitAdvice({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") });
+            this.#emitAdvice({ code: "A-NONUNIQUE-ORDER", message, suggestion: advisoryFixFor("A-NONUNIQUE-ORDER") });
           }
           for (const message of derivedRoleAdvisories(out.node, factsOf(frame))) {
-            this.#emitAdvice({ code: "A-ROLE-DERIVED", message, suggestion: fixFor("A-ROLE-DERIVED") });
+            this.#emitAdvice({ code: "A-ROLE-DERIVED", message, suggestion: advisoryFixFor("A-ROLE-DERIVED") });
           }
         }
         return out;
@@ -1784,7 +1785,7 @@ class Binder {
               this.#emitAdvice({
                 code: "A-ASSUMED-LAG",
                 message: `Causal check (${law.granularity}) relies on assumedLag (${durationText(lag)}) rather than an explicit knownAt column (§8.2).`,
-                suggestion: fixFor("A-ASSUMED-LAG"),
+                suggestion: advisoryFixFor("A-ASSUMED-LAG"),
               });
             }
             if (atLeast === "assumed" && !res.certificate.ok) {
@@ -1792,7 +1793,7 @@ class Binder {
               this.#emitAdvice({
                 code: "A-NONCAUSAL",
                 message: `Assumed law.causal(${JSON.stringify(law.granularity)}) bypasses causality finding: ${why}`,
-                suggestion: fixFor("A-NONCAUSAL"),
+                suggestion: advisoryFixFor("A-NONCAUSAL"),
               });
             }
           }
@@ -1864,11 +1865,11 @@ class Binder {
           const rightFanout = node.expect !== "1:1" && node.expect !== "m:1" && !validatesRight && !meets(node, proofOf(right), factsOf(right));
           const leftFanout = (node.how === "full" ? node.expect !== "1:1" : node.expect === "1:m") && !validatesLeft && !meets(node, proofOf(frame), factsOf(frame));
           if (rightFanout && leftFanout) {
-            this.#emitAdvice({ code: "A-FANOUT", message: `Join keys ${listed(node.on)} have no uniqueness evidence on either side, so both left- and right-side rows may be duplicated on fan-out (S7).`, suggestion: fixFor("A-FANOUT") });
+            this.#emitAdvice({ code: "A-FANOUT", message: `Join keys ${listed(node.on)} have no uniqueness evidence on either side, so both left- and right-side rows may be duplicated on fan-out (S7).`, suggestion: advisoryFixFor("A-FANOUT") });
           } else if (rightFanout) {
-            this.#emitAdvice({ code: "A-FANOUT", message: `Right-side join keys ${listed(node.on)} have no uniqueness evidence, so left-side rows may be duplicated on fan-out (S7).`, suggestion: fixFor("A-FANOUT") });
+            this.#emitAdvice({ code: "A-FANOUT", message: `Right-side join keys ${listed(node.on)} have no uniqueness evidence, so left-side rows may be duplicated on fan-out (S7).`, suggestion: advisoryFixFor("A-FANOUT") });
           } else if (leftFanout) {
-            this.#emitAdvice({ code: "A-FANOUT", message: `Left-side join keys ${listed(node.on)} have no uniqueness evidence, so right-side rows may be duplicated on fan-out (S7).`, suggestion: fixFor("A-FANOUT") });
+            this.#emitAdvice({ code: "A-FANOUT", message: `Left-side join keys ${listed(node.on)} have no uniqueness evidence, so right-side rows may be duplicated on fan-out (S7).`, suggestion: advisoryFixFor("A-FANOUT") });
           }
         }
         if (validatesLeft) {
@@ -1999,7 +2000,7 @@ class Binder {
           this.#emitAdvice({
             code: "A-NONUNIQUE-ORDER",
             message: `asofJoin() keys ${listed([...node.on, node.time[1]])} and tieBreak have no uniqueness proof on the right side; all right columns are appended as a deterministic fallback tie-break (S10, S20).`,
-            suggestion: fixFor("A-NONUNIQUE-ORDER"),
+            suggestion: advisoryFixFor("A-NONUNIQUE-ORDER"),
           });
         }
         return joined;
@@ -2033,7 +2034,7 @@ class Binder {
           this.#emitAdvice({
             code: "A-NONUNIQUE-ORDER",
             message: `latestBy() key ${listed(keyNames)} and orderBy have no uniqueness proof; all output columns are appended as a deterministic fallback tie-break (S10).`,
-            suggestion: fixFor("A-NONUNIQUE-ORDER"),
+            suggestion: advisoryFixFor("A-NONUNIQUE-ORDER"),
           });
         }
         const built = frame.latestBy({ key: keyNames, orderBy: orderKeys });
@@ -2079,7 +2080,7 @@ class Binder {
               this.#emitAdvice({
                 code: "A-SCHEME-MISMATCH",
                 message: `Union column ${JSON.stringify(col.name)} aligns ${detail} (§8.1).`,
-                suggestion: fixFor("A-SCHEME-MISMATCH"),
+                suggestion: advisoryFixFor("A-SCHEME-MISMATCH"),
               });
             }
           }
@@ -2259,7 +2260,7 @@ function bindWithSchema(root: PlanNode, sources: ReadonlyMap<string, readonly Co
           message: entry.what,
           ...(bp ? { path: bp } : {}),
           ...(entry.verb !== undefined ? { verb: entry.verb } : {}),
-          suggestion: fixFor("A-MODEL-ASSUMPTION"),
+          suggestion: advisoryFixFor("A-MODEL-ASSUMPTION"),
         }),
       );
       if (/\bnon-?causal\b/i.test(entry.what)) {
@@ -2269,7 +2270,7 @@ function bindWithSchema(root: PlanNode, sources: ReadonlyMap<string, readonly Co
             message: entry.what,
             ...(bp ? { path: bp } : {}),
             ...(entry.verb !== undefined ? { verb: entry.verb } : {}),
-            suggestion: fixFor("A-NONCAUSAL"),
+            suggestion: advisoryFixFor("A-NONCAUSAL"),
           }),
         );
       }
@@ -2708,7 +2709,7 @@ function advisePlan(
         {
           code: "A-CTE-RESCAN",
           message: "A subplan is referenced more than once; ClickHouse executes each CTE reference separately without materialization (E9, §3.1).",
-          suggestion: fixFor("A-CTE-RESCAN"),
+          suggestion: advisoryFixFor("A-CTE-RESCAN"),
         },
         basePath,
         node,
@@ -2721,7 +2722,7 @@ function advisePlan(
           {
             code: "A-LC-REDUNDANT-KEY",
             message: `Filter combines eq with another comparison on LowCardinality key column ${JSON.stringify(origin.column)} (${origin.database}.${origin.table}), which disables ClickHouse primary-key index pruning (§17).`,
-            suggestion: fixFor("A-LC-REDUNDANT-KEY"),
+            suggestion: advisoryFixFor("A-LC-REDUNDANT-KEY"),
           },
           path,
           node,
@@ -2742,7 +2743,7 @@ function advisePlan(
             {
               code: "A-CTE-RESCAN",
               message: `Self-join reads ${listed(shared)} more than once; ClickHouse executes each branch separately without CTE materialization (E9, §3.1).`,
-              suggestion: fixFor("A-CTE-RESCAN"),
+              suggestion: advisoryFixFor("A-CTE-RESCAN"),
             },
             path,
             node,
@@ -2758,7 +2759,7 @@ function advisePlan(
             {
               code: "A-EWM-LARGE",
               message: "Unpartitioned ewm() buffers and sorts every row of its input in memory (§17).",
-              suggestion: fixFor("A-EWM-LARGE"),
+              suggestion: advisoryFixFor("A-EWM-LARGE"),
             },
             path,
             node,
@@ -2771,7 +2772,7 @@ function advisePlan(
             {
               code: "A-EWM-LARGE",
               message: `ewm() over an input estimated at ${srcRows} rows buffers and sorts every row of each group in memory (§17).`,
-              suggestion: fixFor("A-EWM-LARGE"),
+              suggestion: advisoryFixFor("A-EWM-LARGE"),
             },
             path,
             node,
@@ -2820,7 +2821,7 @@ function advisePlan(
           {
             code: "A-EXACT-LARGE",
             message: `Exact ${kernel}() over an input estimated at ${srcRows} rows keeps exact state in memory (§13).`,
-            suggestion: fixFor("A-EXACT-LARGE"),
+            suggestion: advisoryFixFor("A-EXACT-LARGE"),
           },
           path,
           node,
@@ -3452,7 +3453,7 @@ function adviseScansAndJoins(
       ? `Query materialized target table ${candidates.slice(0, 2).map((c) => `${c.target} (${c.note})`).join(" or ")} instead, or query the underlying MergeTree table directly.`
       : baseSources.length > 0
         ? `Query underlying source table(s) ${listed(baseSources.slice(0, 4))} directly with sorting-key filters, or materialize this view via a Refreshable Materialized View.`
-        : fixFor("A-VIEW-SCAN");
+        : advisoryFixFor("A-VIEW-SCAN");
     pushAdv({ code: "A-VIEW-SCAN", message, suggestion }, advPath, originKey);
   };
 
@@ -3497,7 +3498,7 @@ function adviseScansAndJoins(
             {
               code: "A-FINAL-LARGE",
               message: `Scan of ${desc.database}.${desc.table} (~${desc.rows} rows) uses FINAL, which merges parts at query time (§13).`,
-              suggestion: fixFor("A-FINAL-LARGE"),
+              suggestion: advisoryFixFor("A-FINAL-LARGE"),
             },
             path,
             originKey,
@@ -3512,7 +3513,7 @@ function adviseScansAndJoins(
             {
               code: "A-SAMPLE-NO-KEY",
               message: `Scan of ${desc.database}.${desc.table} uses sample(), but the catalog snapshot records no SAMPLE BY key on this table (§13).`,
-              suggestion: fixFor("A-SAMPLE-NO-KEY"),
+              suggestion: advisoryFixFor("A-SAMPLE-NO-KEY"),
             },
             path,
             originKey,
@@ -3554,7 +3555,7 @@ function adviseScansAndJoins(
                 {
                   code: "A-KEY-WRAPPED",
                   message: `Filter wraps sorting-key column ${JSON.stringify(col)} (${desc.database}.${desc.table}) in a non-monotonic expression, preventing primary-key granule pruning (§13).`,
-                  suggestion: fixFor("A-KEY-WRAPPED"),
+                  suggestion: advisoryFixFor("A-KEY-WRAPPED"),
                 },
                 path,
                 originKey,
@@ -3579,7 +3580,7 @@ function adviseScansAndJoins(
                 {
                   code: "A-KEY-FILTER",
                   message: `Scan of ${desc.database}.${desc.table} does not filter on leading sorting-key column ${JSON.stringify(leadCol)} (ORDER BY ${desc.sortingKey.join(", ")}), preventing primary-key granule pruning (§13).`,
-                  suggestion: fixFor("A-KEY-FILTER"),
+                  suggestion: advisoryFixFor("A-KEY-FILTER"),
                 },
                 path,
                 originKey,
@@ -3605,7 +3606,7 @@ function adviseScansAndJoins(
               {
                 code: "A-WIDE-STRING",
                 message: `Scan of ${desc.database}.${desc.table} (~${desc.rows} rows) reads wide String column(s) ${listed(wideCols.slice(0, 4))} without a key-column filter or scan limit (§13).`,
-                suggestion: fixFor("A-WIDE-STRING"),
+                suggestion: advisoryFixFor("A-WIDE-STRING"),
               },
               path,
               originKey,
@@ -3784,7 +3785,7 @@ function adviseScansAndJoins(
             {
               code: "A-RIGHT-UNFILTERED",
               message: `Join reads right-hand table ${hit.database}.${hit.table} (~${hit.rows} rows) without filtering it first (§13).`,
-              suggestion: fixFor("A-RIGHT-UNFILTERED"),
+              suggestion: advisoryFixFor("A-RIGHT-UNFILTERED"),
             },
             rightPath,
             `${rightBranchId}\0RIGHT`,

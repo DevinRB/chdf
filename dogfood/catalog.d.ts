@@ -231,6 +231,7 @@ export type Chdf = {
 export type ChdfSemantics = {
   chdf: {
     issues: {
+      readonly entityKeys: "number";
       readonly measures: "open" | "closed" | "opened";
       readonly measureTypes: { readonly open: ColType<TInt<64, false>, false>; readonly closed: ColType<TInt<64, false>, false>; readonly opened: ColType<TInt<64, false>, false> };
       readonly dimensions: "week";
@@ -241,11 +242,13 @@ export type ChdfSemantics = {
       readonly measureTypes: { readonly checked: ColType<TInt<64, false>, false>; readonly rows: ColType<TInt<64, false>, false> };
     };
     pulls: {
+      readonly entityKeys: "number";
       readonly measures: "merged" | "median_hours" | "slowest_hours";
       readonly measureTypes: { readonly merged: ColType<TInt<64, false>, false>; readonly median_hours: ColType<TFloat, true>; readonly slowest_hours: ColType<TFloat, true> };
       readonly relations: { readonly issue: "chdf.issues"; readonly latest_run: "chdf.runs" };
     };
     runs: {
+      readonly entityKeys: "workflow";
       readonly measures: "runs" | "failed" | "fail_rate" | "mean_s" | "p95_s" | "slowest_s" | "range_ratio";
       readonly measureTypes: { readonly runs: ColType<TInt<64, false>, false>; readonly failed: ColType<TInt<64, false>, false>; readonly fail_rate: ColType<TFloat, false>; readonly mean_s: ColType<TFloat, true>; readonly p95_s: ColType<TFloat, true>; readonly slowest_s: ColType<TInt<32, false>, true>; readonly range_ratio: ColType<TFloat, true> };
       readonly dimensions: "hour";

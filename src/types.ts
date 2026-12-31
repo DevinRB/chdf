@@ -47,8 +47,18 @@ export interface TypeSpecImpl {
   readonly rt: RType;
 }
 
+function typeSpecToString(this: TypeSpecImpl): string {
+  if (arguments.length > 0) fail("E-TYPE", `TypeSpec.toString takes no argument, and was given ${arguments.length}.`, { suggestion: "Call TypeSpec.toString with no arguments." });
+  return this.text;
+}
+
+const freezeSpec = (obj: TypeSpecImpl): TypeSpecImpl => {
+  Object.defineProperty(obj, "toString", { value: typeSpecToString, writable: true, configurable: true });
+  return Object.freeze(obj);
+};
+
 const spec = (text: string, rt: Omit<RType, "nullable" | "text">, suggested?: readonly string[], brand?: string): TypeSpecImpl =>
-  Object.freeze({ text, ...(suggested ? { suggested } : {}), ...(brand ? { brand } : {}), rt: Object.freeze({ nullable: false, text, ...rt }) });
+  freezeSpec({ text, ...(suggested ? { suggested } : {}), ...(brand ? { brand } : {}), rt: Object.freeze({ nullable: false, text, ...rt }) });
 
 const int = (bits: number, signed: boolean) => spec(`${signed ? "Int" : "UInt"}${bits}`, { kind: "int", bits, signed });
 
@@ -166,11 +176,11 @@ const specs = {
   Nullable(inner: TypeSpecImpl): TypeSpecImpl {
     if (inner.rt.nullable) fail("E-TYPE", "The server has no Nullable(Nullable(T)).");
     if (inner.rt.kind === "array" || inner.rt.kind === "map" || inner.rt.kind === "tuple" || inner.rt.kind === "json") fail("E-TYPE", `The server has no Nullable(${inner.text}).`);
-    return Object.freeze({ ...inner, text: `Nullable(${inner.text})`, rt: Object.freeze({ ...inner.rt, nullable: true }) });
+    return freezeSpec({ ...inner, text: `Nullable(${inner.text})`, rt: Object.freeze({ ...inner.rt, nullable: true }) });
   },
   /** Changes storage, not values: the client type is the inner one. */
   LowCardinality(inner: TypeSpecImpl): TypeSpecImpl {
-    return Object.freeze({ ...inner, text: `LowCardinality(${inner.text})` });
+    return freezeSpec({ ...inner, text: `LowCardinality(${inner.text})` });
   },
   Array(item: TypeSpecImpl): TypeSpecImpl {
     return spec(`Array(${item.text})`, { kind: "array", item: item.rt });

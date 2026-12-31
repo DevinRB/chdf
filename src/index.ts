@@ -23,6 +23,7 @@ import { fnName, ident } from "./classify.ts";
 import { CONNECT_URL_OPTS, connectFromEnvImpl, connectImpl } from "./connect.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { Ex, ago as agoImpl, agoDate as agoDateImpl, all as allImpl, any as anyImpl, ascSpec, coalesce as coalesceImpl, concat as concatImpl, concatWs as concatWsImpl, count as countImpl, descSpec, dictGetImpl, greatest as greatestImpl, isDeferred, law as lawImpl, least as leastImpl, literal, now as nowImpl, nthValue as nthValueImpl, param as paramImpl, ranking, rawSql, serverCall, subqueryImpl, typeSpec, when as whenImpl, windowFunnel as windowFunnelImpl, windowSpec } from "./expr.ts";
+import { formatSql as formatSqlImpl } from "./format.ts";
 import { formula, whereFormula } from "./formula.ts";
 import { Fr, frameFromNode, tableRef as tableRefImpl } from "./frame.ts";
 import { loadExpr, loadPlan as loadPlanImpl } from "./load.ts";
@@ -139,6 +140,7 @@ export const toSource = toSourceImpl as unknown as typeof C.toSource;
 export const parseSource = parseSourceImpl as unknown as typeof C.parseSource;
 export const ts = tsImpl as unknown as typeof C.ts;
 export const exact = exactImpl as unknown as typeof C.exact;
+export const formatSql = /* @__PURE__ */ takes("formatSql", "2 indent inlineParams params", formatSqlImpl) as unknown as typeof C.formatSql;
 
 export { ChdfError, wireParams };
 export type * from "../spec/contracts.ts";

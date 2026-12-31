@@ -114,16 +114,20 @@ export type FixesFile = Readonly<Record<string, string>>;
 
 /** What the core needs of errors.json at run time: each code's fix (decision 0022). */
 export const fixesTable = (errors: ErrorsFile): FixesFile => Object.fromEntries(Object.entries(errors.codes).map(([code, entry]) => [code, entry.fix]));
+export const errorFixesTable = (errors: ErrorsFile): FixesFile =>
+  Object.fromEntries(Object.entries(errors.codes).filter(([code]) => code.startsWith("E-")).map(([code, entry]) => [code, entry.fix]));
+export const advisoryFixesTable = (errors: ErrorsFile): FixesFile =>
+  Object.fromEntries(Object.entries(errors.codes).filter(([code]) => code.startsWith("A-")).map(([code, entry]) => [code, entry.fix]));
 
 /** The file is what errors.json generates: every code, its fix word for word, in the same order, and nothing more. */
-export function fixesProblems(file: unknown, generated: FixesFile): string[] {
+export function fixesProblems(file: unknown, generated: FixesFile, fileName = "fixes.json"): string[] {
   if (same(file, generated)) return [];
   const was = (file !== null && typeof file === "object" ? file : {}) as Record<string, unknown>;
   const code = [...new Set([...Object.keys(generated), ...Object.keys(was)])].find((key) => was[key] !== generated[key]);
   const what = code
     ? `the fix of ${code} is ${code in was ? JSON.stringify(was[code]) : "missing"}, and errors.json gives ${code in generated ? JSON.stringify(generated[code]) : "no such code"}`
     : "its codes are not in the order of errors.json";
-  return [`fixes.json: ${what}. It is generated: node tools/data.ts --write`];
+  return [`${fileName}: ${what}. It is generated: node tools/data.ts --write`];
 }
 
 // ---- verbs.json (§5.2, §8.1) ------------------------------------------------
@@ -1039,6 +1043,8 @@ export function dataProblems(baseDir: string | URL = root): string[] {
     ...functionsProblems(functionsFile, functionsTable(contracts, types)),
     ...rulesProblems(file("rules.json"), rulesTable(readAt("LAWS.md"))),
     ...fixesProblems(file("fixes.json"), fixesTable(file("errors.json") as ErrorsFile)),
+    ...fixesProblems(file("error-fixes.json"), errorFixesTable(file("errors.json") as ErrorsFile), "error-fixes.json"),
+    ...fixesProblems(file("advisory-fixes.json"), advisoryFixesTable(file("errors.json") as ErrorsFile), "advisory-fixes.json"),
     ...cellsProblems(file("cells.json"), cellsTable(file("reductions.json") as ReductionsFile)),
     ...signaturesProblems(signaturesFile, signaturesTable(contracts, readAt("package.json"), readAt("dogfood/golden/surface.txt"), contractsPath)),
     ...docsProblems(file("docs.json") as DocsFile, signaturesFile, verbsFile, functionsFile),
@@ -1060,8 +1066,11 @@ if (import.meta.main) {
     const reductions = { source: "spec/contracts.ts (Kernel, ReductionCell), by tools/data.ts", version: "0", servers: was.servers, cells: was.cells, unknown: reductionCells(contracts).filter((cell) => !established.has(id(cell))).map((cell) => ({ ...cell, waits: waitsFor(cell) })) };
     writeFileSync(new URL("spec/data/reductions.json", root), `${render(reductions)}\n`);
     writeFileSync(new URL("spec/data/cells.json", root), `${JSON.stringify(cellsTable(reductions), null, 2)}\n`);
-    // Before the library is loaded: it imports this file.
-    writeFileSync(new URL("spec/data/fixes.json", root), `${JSON.stringify(fixesTable(JSON.parse(read("spec/data/errors.json")) as ErrorsFile), null, 2)}\n`);
+    // Before the library is loaded: it imports these files.
+    const errorsData = JSON.parse(read("spec/data/errors.json")) as ErrorsFile;
+    writeFileSync(new URL("spec/data/fixes.json", root), `${JSON.stringify(fixesTable(errorsData), null, 2)}\n`);
+    writeFileSync(new URL("spec/data/error-fixes.json", root), `${JSON.stringify(errorFixesTable(errorsData), null, 2)}\n`);
+    writeFileSync(new URL("spec/data/advisory-fixes.json", root), `${JSON.stringify(advisoryFixesTable(errorsData), null, 2)}\n`);
     writeFileSync(new URL("spec/data/signatures.json", root), `${render(signaturesTable(contracts, read("package.json"), read("dogfood/golden/surface.txt")))}\n`);
     // The walk needs the library and an engine, which the checks above must not: the gate reads this file alone.
     const [{ Engine }, { census, prepare }] = await Promise.all([import("../dogfood/engine.ts"), import("../test/typetable.ts")]);

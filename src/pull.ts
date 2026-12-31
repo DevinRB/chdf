@@ -1928,10 +1928,14 @@ function renderTypesDeclarations(
     databases.set(table.database, lines);
     const tableBlock = `    ${property(table.table)}: {\n${columns.join("\n")}\n    };`;
     lines.push(docs ? `${tableJsDoc(table)}\n${tableBlock}` : tableBlock);
-    if (table.measures?.length || table.dimensions?.length || table.relations?.length) {
+    const annotatedEntityKeys = table.roles.annotated.entityKeys;
+    if (table.measures?.length || table.dimensions?.length || table.relations?.length || annotatedEntityKeys?.length) {
       hasSemantics = true;
       const semFields = semFieldTypes.get(`${table.database}\0${table.table}`);
       const entries: string[] = [];
+      if (annotatedEntityKeys?.length) {
+        entries.push(`      readonly entityKeys: ${union(annotatedEntityKeys)};`);
+      }
       if (table.measures?.length) {
         entries.push(`      readonly measures: ${union(table.measures.map((m) => m.name))};`);
         const mTypes = table.measures.map((m) => `readonly ${property(m.name)}: ${staticFieldType(semFields?.measures.get(m.name), used)}`);
@@ -2120,9 +2124,13 @@ export function typesDirOf(
       const tableBlock = `  ${property(table.table)}: {\n${columns.join("\n")}\n  };`;
       tableBlocks.push(docs ? `${tableJsDoc(table).replace(/^ {2}/gm, "")}\n${tableBlock}` : tableBlock);
 
-      if (table.measures?.length || table.dimensions?.length || table.relations?.length) {
+      const annotatedEntityKeys = table.roles.annotated.entityKeys;
+      if (table.measures?.length || table.dimensions?.length || table.relations?.length || annotatedEntityKeys?.length) {
         const semFields = semFieldTypes.get(`${table.database}\0${table.table}`);
         const entries: string[] = [];
+        if (annotatedEntityKeys?.length) {
+          entries.push(`    readonly entityKeys: ${union(annotatedEntityKeys)};`);
+        }
         if (table.measures?.length) {
           entries.push(`    readonly measures: ${union(table.measures.map((m) => m.name))};`);
           const mTypes = table.measures.map((m) => `readonly ${property(m.name)}: ${staticFieldType(semFields?.measures.get(m.name), used)}`);

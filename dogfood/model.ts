@@ -8,7 +8,7 @@ import { createModel } from "../src/model.ts";
 import type { Chdf, ChdfSemantics } from "./catalog.d.ts";
 import snapshot from "./catalog.json" with { type: "json" };
 
-export const model = catalog<Chdf>(snapshot);
+export const model = catalog<Chdf, ChdfSemantics>(snapshot);
 export const db = model.db;
 
 /** Declarative semantic model loaded from the same catalog snapshot (spec §4.3, decision 0082). */

@@ -466,8 +466,8 @@ test("O-19: guide() text and bundle sizes stay within 10% of measured baselines 
   near(size.entry, MEASURED.entry, "chdf/guide gzip bytes");
   near(size.both - size.core, MEASURED.besideCore, "incremental gzip bytes of importing chdf/guide alongside chdf");
   assert.equal(size.tokens, Math.round(size.chars / 4));
-  // Verify via esbuild metafile that core bundles only cells.json and fixes.json, while guide bundles the seven spec/data files.
-  assert.deepEqual(size.coreData, ["cells.json", "fixes.json"]);
+  // Verify via esbuild metafile that core bundles only cells.json, error-fixes.json, and advisory-fixes.json, while guide bundles the seven spec/data files.
+  assert.deepEqual(size.coreData, ["advisory-fixes.json", "cells.json", "error-fixes.json"]);
   assert.deepEqual(size.entryData, ["docs.json", "errors.json", "functions.json", "rules.json", "signatures.json", "types.json", "verbs.json"]);
   // Core and guide bundles share virtually no code, so combined size is bounded by their sum.
   assert.ok(size.both > size.core && size.both <= size.core + size.entry);

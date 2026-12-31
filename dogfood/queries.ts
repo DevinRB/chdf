@@ -1478,8 +1478,8 @@ export const questions: readonly Question[] = [
       const bars = ts.ohlcv(completedRuns(), { every: "1d", price: "duration_s", by: "workflow", orderBy: ["created_at", "id"] })
         .groupBy("workflow")
         .agg((r) => ({ bar_days: count(), max_close_s: r.close.max() }));
-      // `workflow` group key is inherited at runtime from `completedRuns()`'s `entityKeys` role (decision 0190).
-      const tail = qf.cvar(completedRuns(), { returns: "duration_s", confidence: 0.95 }).untyped();
+      // `workflow` group key is inherited statically & at runtime from `completedRuns()`'s `entityKeys` role (decisions 0190, 0233).
+      const tail = qf.cvar(completedRuns(), { returns: "duration_s", confidence: 0.95 });
       const activeDays = analytics.dauMau(completedRuns(), { on: "created_at" })
         .agg({ active_days: count() });
       return bars

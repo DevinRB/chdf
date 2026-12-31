@@ -18,8 +18,8 @@
       "example": "await using conn = await connectFromEnv()"
     },
     "lit": {
-      "summary": "Create a typed literal expression (scalar, Tuple, Map, or nested Array) bound as safe query parameters, or a typed scalar NULL via `lit(null, type)`.",
-      "example": "lit([1, \"a\"], t.Tuple(t.Int64, t.String)) // or lit({ a: 1 }, t.Map(t.String, t.Int64))"
+      "summary": "Create an unambiguous 1-arg scalar literal (`string`, `boolean`, `bigint`, `number`, `Date`, `DateValue`, `InstantValue`, `DecimalValue`) or a typed 2-arg literal (scalar, Tuple, Map, nested Array, or typed NULL via `lit(null, type)`), bound as safe query parameters.",
+      "example": "lit(\"ok\"); lit(42); lit([1, \"a\"], t.Tuple(t.Int64, t.String))"
     },
     "ago": {
       "summary": "Represent a relative point in time back from query execution (`now - back`).",
@@ -1264,9 +1264,14 @@
   },
   "helpers": {
     "createModel": {
-      "summary": "Define or extend a declarative semantic model with reusable measures (`additive`, `nonAdditive`, `ratio`, `snapshot`), derived dimensions (`expr`, column names, or `{ expr, description }`), `m:1`/`1:1`/`asof` relations, constrained `unique` keys, inline static `Sem` inference, `SemanticTable.select()` drill-through, and `model.toJsonSchema()`.",
-      "signature": "createModel(sourceOrBaseModel, overlay?)",
+      "summary": "Define or extend a declarative semantic model over a catalog, table map, single `Frame` (normalized to `default.table`), or base `SemanticModel`, with reusable measures (`additive`, `nonAdditive`, `ratio`, `snapshot`), derived dimensions, `m:1`/`1:1`/`asof` relations, constrained `unique` keys, inline static `Sem` inference, `model.withDerivedMeasures()`, `SemanticTable.select()`, and `model.toJsonSchema()`.",
+      "signature": "createModel(sourceOrFrameOrBaseModel, overlayOrTableDef?)",
       "example": "createModel(conn, { default: { uk_price_paid: { measures: { sales: count() } } } })"
+    },
+    "formatSql": {
+      "summary": "Pretty-print ClickHouse SQL onto clean indented lines (display-only `inlineParams` never mutates wire SQL; L8).",
+      "signature": "formatSql(sql, { indent?, inlineParams?, params? }?)",
+      "example": "formatSql(frame.sql().sql, { indent: 2 })"
     },
     "summarize": {
       "summary": "Query a semantic table or frame (directly or as a typed pipeable pack function) by named dimensions and measures with static measure/dimension return types, `having`, keyset `cursor`, `totals`, and period `compare`. Preserves declared measure roles and synthesizes an inferred `additive` measure role for non-distinct `count()` and plain numeric `sum()` (without `minCount`); `sumOrNull()`, `mean()`, and `distinct` reductions stay unroled unless declared. When `orderBy` is omitted, sorts ascending (`NULLS LAST`) by its `by` columns (and time bucket when `every` is set).",

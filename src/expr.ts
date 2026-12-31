@@ -7,7 +7,7 @@ import { BUILTINS, LAMBDAS, commonBuiltInType, resolveDtParseTargetRt } from "./
 import { collationName, dictName, exprDictionaries, fnName, ident, illFormed, jsonPathName, paramName, resolveDictionary, scopeDictionaries, type ResolvedDictionary } from "./classify.ts";
 import { civilDate, formatDecimal, instantISO, isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
 import { fail, nearest, notYet } from "./errors.ts";
-import { INSPECT, formatExprSummary } from "./format.ts";
+import { DENO_INSPECT, INSPECT, JUPYTER_DISPLAY, formatExprSummary, jupyterBundle } from "./format.ts";
 import type { PlanNode } from "./plan.ts";
 import { frameData, localFrameData, registerLocalSubquery, registerSubqueryFrame } from "./semantics.ts";
 import { atMost, given, isPlainObject, strict, takes } from "./takes.ts";
@@ -812,9 +812,7 @@ export class Ex {
     }
     checkBound(this);
     if (this.rt === UNKNOWN) {
-      fail("E-TYPE", "The result of a server function or raw SQL fragment has an unknown type until declared with .as(type) (§5.5, §6.2).", {
-        suggestion: "Declare its return type with .as(type).",
-      });
+      failUnknownType();
     }
     if (/^(bool|array|map|json|tuple|opaque|uuid|ip|enum)$/.test(this.rt.kind)) {
       fail("E-TYPE", `clamp() requires an orderable expression, not ${name(this.rt)}.`);
@@ -981,11 +979,9 @@ export class Ex {
     if (value instanceof Placeholder) {
       checkBound(this);
       if (this.rt === UNKNOWN) {
-        fail("E-TYPE", "The result of a server function or raw SQL fragment has an unknown type until declared with .as(type) (§5.5, §6.2).", {
-          suggestion: "Declare its return type with .as(type).",
-        });
+        failUnknownType();
       }
-      const pNode: Node = freeze({ kind: "param", name: value.name, ...(value.required ? {} : { optional: true }) });
+      const pNode: Node = paramNode(value);
       const isNull: Node = freeze({ kind: "unary", op: "IS_NULL", arg: this.node });
       return this.#derive(freeze({ kind: "case", branches: freeze([freeze([isNull, pNode] as const)]), otherwise: this.node }), nullable(this.rt, false), this.grain);
     }
@@ -1021,9 +1017,7 @@ export class Ex {
     }
     checkBound(this);
     if (this.rt === UNKNOWN) {
-      fail("E-TYPE", "The result of a server function or raw SQL fragment has an unknown type until declared with .as(type) (§5.5, §6.2).", {
-        suggestion: "Declare its return type with .as(type).",
-      });
+      failUnknownType();
     }
     if (this.rt.kind !== "any" && !SCALAR_LIT.test(this.rt.kind)) {
       fail("E-TYPE", `nullIf() requires a scalar expression, not ${name(this.rt)}.`);
@@ -1034,8 +1028,7 @@ export class Ex {
     }
     const rhs = this.#operand(sentinel);
     if (!comparable(this.rt, rhs.rt)) {
-      const fix = castOneSide(this.rt, rhs.rt);
-      fail("E-TYPE", `${name(this.rt)} is not comparable with ${name(rhs.rt)}${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
+      failNotComparable(this.rt, rhs.rt);
     }
     if (this.rt.kind === "enum" && rhs.node.kind === "lit" && rhs.node.value !== null && rhs.node.type !== this.rt.text) {
       canonical(rhs.node.value, this.rt);
@@ -1107,9 +1100,7 @@ export class Ex {
     if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).tryCast(to), this.grain, nullable(base, true));
     checkBound(this);
     if (this.rt === UNKNOWN) {
-      fail("E-TYPE", "The result of a server function or raw SQL fragment has an unknown type until declared with .as(type) (§5.5, §6.2).", {
-        suggestion: "Declare its return type with .as(type).",
-      });
+      failUnknownType();
     }
     return this.#derive(freeze({ kind: "builtin", name: "tryCast", args: freeze([this.node]), options: freeze({ type: base.text }) }), nullable(base, true));
   }
@@ -1214,17 +1205,20 @@ export class Ex {
     if (isDeferred(this) || isDeferred(other)) return defer((s) => resolveDeferred(this, s).mod(resolveDeferred(other, s)), mergedGrain(this, other), ANY);
     return this.#division("MOD_OR_NULL", "mod", other);
   }
+  #def(m: string, args: readonly unknown[] = [], rt: RType = this.rt, grain: Grain = this.grain): Ex {
+    return defer((s) => (resolveDeferred(this, s) as unknown as Record<string, (...a: unknown[]) => Ex>)[m]!(...args), grain, rt);
+  }
   neg(): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).neg(), this.grain, ANY);
+    if (isDeferred(this)) return this.#def("neg", [], ANY);
     return this.#derive(freeze({ kind: "unary", op: "NEG", arg: this.node }), negatedType(this.rt));
   }
   abs(): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).abs(), this.grain, ANY);
+    if (isDeferred(this)) return this.#def("abs", [], ANY);
     return this.#derive(freeze({ kind: "unary", op: "ABS", arg: this.node }), absoluteType(this.rt));
   }
   /** The next wider type, for arithmetic that could wrap (S14). A conversion, so it needs to know the type (§6.2). */
   widen(): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).widen(), this.grain, ANY);
+    if (isDeferred(this)) return this.#def("widen", [], ANY);
     const rt = widenedType(this.rt);
     if (rt.kind === "any") fail("E-TYPE", "widen() requires a known numeric type.");
     return this.#derive(freeze({ kind: "cast", arg: this.node, to: rt.text }), rt);
@@ -1242,42 +1236,24 @@ export class Ex {
       }
       d = decimals + 0;
     }
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).round(decimals), this.grain, this.rt);
+    if (isDeferred(this)) return this.#def("round", [decimals]);
     if (this.rt.kind !== "any" && !isNumeric(this.rt)) fail("E-TYPE", `round() requires a numeric expression, not ${name(this.rt)}.`);
     return this.#derive(freeze({ kind: "builtin", name: "round", args: freeze([this.node]), options: freeze(d === 0 ? {} : { decimals: d }) }), this.rt);
   }
 
-  #math(op: "ln" | "log2" | "log10" | "exp" | "sqrt" | "erf" | "erfc"): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s)[op](), this.grain, nullable(FLOAT, this.rt.nullable));
+  #math(op: "ln" | "log2" | "log10" | "exp" | "sqrt" | "erf" | "erfc" | "floor" | "ceil" | "sign", outRt: RType = nullable(FLOAT, this.rt.nullable)): Ex {
+    if (isDeferred(this)) return this.#def(op, [], outRt);
     return this.#derive(
       freeze({ kind: "builtin", name: op, args: freeze([this.node]), options: freeze({}) }),
-      numbers(op, this.rt) ? nullable(FLOAT, this.rt.nullable) : ANY,
+      numbers(op, this.rt) ? outRt : ANY,
     );
   }
   /** Largest integer <= x, preserving numeric type and nullability. */
-  floor(): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).floor(), this.grain, this.rt);
-    return this.#derive(
-      freeze({ kind: "builtin", name: "floor", args: freeze([this.node]), options: freeze({}) }),
-      numbers("floor", this.rt) ? this.rt : ANY,
-    );
-  }
+  floor(): Ex { return this.#math("floor", this.rt); }
   /** Smallest integer >= x, preserving numeric type and nullability. */
-  ceil(): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).ceil(), this.grain, this.rt);
-    return this.#derive(
-      freeze({ kind: "builtin", name: "ceil", args: freeze([this.node]), options: freeze({}) }),
-      numbers("ceil", this.rt) ? this.rt : ANY,
-    );
-  }
+  ceil(): Ex { return this.#math("ceil", this.rt); }
   /** Sign of x (`-1`, `0`, or `1` as `Int8`; preserves nullability). */
-  sign(): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).sign(), this.grain, nullable(t.Int8.rt, this.rt.nullable));
-    return this.#derive(
-      freeze({ kind: "builtin", name: "sign", args: freeze([this.node]), options: freeze({}) }),
-      numbers("sign", this.rt) ? nullable(t.Int8.rt, this.rt.nullable) : ANY,
-    );
-  }
+  sign(): Ex { return this.#math("sign", nullable(t.Int8.rt, this.rt.nullable)); }
   /** Natural logarithm (`ln(x)` -> `Float64`, decision 0127). */
   ln(): Ex { return this.#math("ln"); }
   /** Base-2 logarithm (`log2(x)` -> `Float64`). */
@@ -1294,26 +1270,16 @@ export class Ex {
   erfc(): Ex { return this.#math("erfc"); }
 
   // ---- floats: NaN is a value, and NULL the only missing marker (S3) ------------
-  isNaN(): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).isNaN(), this.grain, BOOL);
-    return this.#derive(this.#float("IS_NAN", "isNaN"), nullable(BOOL, this.rt.nullable));
+  #floatOp(op: "IS_NAN" | "NAN_TO_NULL" | "IS_FINITE" | "IS_INFINITE" | "FINITE_OR_NULL", method: string, predicate: boolean): Ex {
+    const rt = predicate ? nullable(BOOL, this.rt.nullable) : nullable(this.rt);
+    if (isDeferred(this)) return this.#def(method, [], predicate ? BOOL : rt);
+    return this.#derive(this.#float(op, method), rt);
   }
-  nanToNull(): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).nanToNull(), this.grain, nullable(this.rt));
-    return this.#derive(this.#float("NAN_TO_NULL", "nanToNull"), nullable(this.rt));
-  }
-  isFinite(): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).isFinite(), this.grain, BOOL);
-    return this.#derive(this.#float("IS_FINITE", "isFinite"), nullable(BOOL, this.rt.nullable));
-  }
-  isInfinite(): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).isInfinite(), this.grain, BOOL);
-    return this.#derive(this.#float("IS_INFINITE", "isInfinite"), nullable(BOOL, this.rt.nullable));
-  }
-  finiteOrNull(): Ex {
-    if (isDeferred(this)) return defer((s) => resolveDeferred(this, s).finiteOrNull(), this.grain, nullable(this.rt));
-    return this.#derive(this.#float("FINITE_OR_NULL", "finiteOrNull"), nullable(this.rt));
-  }
+  isNaN(): Ex { return this.#floatOp("IS_NAN", "isNaN", true); }
+  nanToNull(): Ex { return this.#floatOp("NAN_TO_NULL", "nanToNull", false); }
+  isFinite(): Ex { return this.#floatOp("IS_FINITE", "isFinite", true); }
+  isInfinite(): Ex { return this.#floatOp("IS_INFINITE", "isInfinite", true); }
+  finiteOrNull(): Ex { return this.#floatOp("FINITE_OR_NULL", "finiteOrNull", false); }
 
   /** NULL when the key is absent or NULL. Accepts literals, parameters, or key-typed row expressions. */
   at(key: unknown): Ex {
@@ -1380,8 +1346,7 @@ export class Ex {
     const of = (name: Builtin, rt: RType, ...args: readonly Node[]): Ex => this.#builtin(name, "string", "a string", rt, args);
     const paramOrLit = (name: Builtin, value: unknown, index = 1): Node => {
       if (value instanceof Placeholder) {
-        const node: Node = freeze({ kind: "param", name: value.name, type: "String", ...(value.required ? {} : { optional: true as const }) });
-        nodeType.set(node, t.String.rt);
+        const node: Node = paramNode(value, "String");
         return node;
       }
       if (value instanceof Ex) {
@@ -1401,8 +1366,7 @@ export class Ex {
     const strExpr = (fnName: Builtin, value: unknown): { node: Node; nullable: boolean } => {
       if (typeof value === "string") return { node: lit(value, t.String.rt), nullable: false };
       if (value instanceof Placeholder) {
-        const node: Node = freeze({ kind: "param", name: value.name, type: "String", ...(value.required ? {} : { optional: true as const }) });
-        nodeType.set(node, t.String.rt);
+        const node: Node = paramNode(value, "String");
         return { node, nullable: false };
       }
       if (value instanceof Ex) {
@@ -1522,14 +1486,13 @@ export class Ex {
       }
       const { tz } = given(options, name, ...(zoned ? ["tz"] : []));
       if (zoned && tz === undefined && this.rt.kind === "time" && zoneOf(this.rt) === undefined) {
-        fail("E-TYPE", `${name}() requires a time zone, but ${this.rt.text} has none (S15).`, { suggestion: 'Pass a time zone, such as { tz: "UTC" }.' });
+        failNeedsTz(`${name}()`, this.rt);
       }
       return this.#builtin(name, "time", "a date or a time", rt, [], tz !== undefined ? { tz: tzName(tz) } : {});
     });
     const patArg = (name: Builtin, value: unknown): Node => {
       if (value instanceof Placeholder) {
-        const node: Node = freeze({ kind: "param", name: value.name, type: "String", ...(value.required ? {} : { optional: true as const }) });
-        nodeType.set(node, t.String.rt);
+        const node: Node = paramNode(value, "String");
         return node;
       }
       if (value instanceof Ex) {
@@ -1598,7 +1561,7 @@ export class Ex {
           rhsNull = other.rt.nullable;
           rhsTz = other.rt.kind === "any" ? zoneOf(this.rt) : zoneOf(other.rt);
         } else if (other instanceof Placeholder) {
-          rhsNode = freeze({ kind: "param", name: other.name, ...(other.required ? {} : { optional: true }) });
+          rhsNode = paramNode(other);
         } else {
           const targetRt = this.rt.kind === "any" ? (isDateValue(other) || (typeof other === "string" && /^\d{4}-\d{2}-\d{2}$/.test(other)) ? t.Date32.rt : INSTANT) : this.rt;
           rhsNode = lit(other, targetRt);
@@ -2093,11 +2056,7 @@ export class Ex {
         (s) =>
           resolveDeferred(this, s).shift(
             n,
-            opt.hasDefault
-              ? { ...(opt.hasBy ? { by: opt.by } : {}), ...(opt.orderBy !== undefined ? { orderBy: opt.orderBy } : {}), default: resolveDeferred(opt.defaultVal, s) }
-              : opt.hasBy || opt.orderBy !== undefined
-                ? { ...(opt.hasBy ? { by: opt.by } : {}), ...(opt.orderBy !== undefined ? { orderBy: opt.orderBy } : {}) }
-                : undefined,
+            forwardShiftOpts(opt, s),
           ),
         "row",
         nullable(this.rt),
@@ -2115,9 +2074,7 @@ export class Ex {
     if (opt.defaultVal instanceof Placeholder) {
       checkBound(this);
       if (this.rt === UNKNOWN) {
-        fail("E-TYPE", "The result of a server function or raw SQL fragment has an unknown type until declared with .as(type) (§5.5, §6.2).", {
-          suggestion: "Declare its return type with .as(type).",
-        });
+        failUnknownType();
       }
       if (!this.rt.nullable && this.rt.kind !== "any") {
         return shifted.fillNull(opt.defaultVal);
@@ -2159,57 +2116,25 @@ export class Ex {
     return this.#derive(freeze({ kind: "case", branches: freeze([freeze([isOob, rhs.node] as const)]), otherwise: shifted.node }), outRt);
   }
   /** Causal backward alias for `shift(n, options)` (`n >= 0`, default `1`, decisions 0189, 0219). */
-  lag(n: unknown = 1, options?: unknown, extra?: unknown): Ex {
-    const opt = extractPartitionOptions(options, "lag", true, extra);
+  #shiftDir(dir: "lag" | "lead", n: unknown, options?: unknown, extra?: unknown): Ex {
+    const opt = extractPartitionOptions(options, dir, true, extra);
     if (isDeferred(this) || (opt.hasDefault && isDeferred(opt.defaultVal))) {
-      return defer(
-        (s) =>
-          resolveDeferred(this, s).lag(
-            n,
-            opt.hasDefault
-              ? { ...(opt.hasBy ? { by: opt.by } : {}), ...(opt.orderBy !== undefined ? { orderBy: opt.orderBy } : {}), default: resolveDeferred(opt.defaultVal, s) }
-              : opt.hasBy || opt.orderBy !== undefined
-                ? { ...(opt.hasBy ? { by: opt.by } : {}), ...(opt.orderBy !== undefined ? { orderBy: opt.orderBy } : {}) }
-                : undefined,
-          ),
-        "row",
-        nullable(this.rt),
-      );
+      return defer((s) => resolveDeferred(this, s)[dir](n, forwardShiftOpts(opt, s)), "row", nullable(this.rt));
     }
-    if (this.grain !== "row") fail("E-COMBO", "lag() can only be called on a row expression.");
+    if (this.grain !== "row") fail("E-COMBO", `${dir}() can only be called on a row expression.`);
     if (!Number.isSafeInteger(n) || (n as number) < 0) {
-      fail("E-TYPE", `lag() requires a non-negative integer row offset >= 0, got ${String(n)}.`, {
-        ...(typeof n === "number" && Number.isSafeInteger(n) && n < 0 ? { suggestion: `Use lead(${-n}) to look forward.` } : {}),
+      const opp = dir === "lag" ? "lead" : "lag";
+      const hint = dir === "lag" ? "forward" : "backward";
+      fail("E-TYPE", `${dir}() requires a non-negative integer row offset >= 0, got ${String(n)}.`, {
+        ...(typeof n === "number" && Number.isSafeInteger(n) && n < 0 ? { suggestion: `Use ${opp}(${-n}) to look ${hint}.` } : {}),
       });
     }
-    return this.shift(n, options, extra);
+    return this.shift(dir === "lag" ? n : -(n as number), options, extra);
   }
+  /** Causal backward alias for `shift(n, options)` (`n >= 0`, default `1`, decisions 0189, 0219). */
+  lag(n: unknown = 1, options?: unknown, extra?: unknown): Ex { return this.#shiftDir("lag", n, options, extra); }
   /** Forward look-ahead alias for `shift(-n, options)` (`n >= 0`, default `1`; flagged by `checkCausal`, decisions 0189, 0219). */
-  lead(n: unknown = 1, options?: unknown, extra?: unknown): Ex {
-    const opt = extractPartitionOptions(options, "lead", true, extra);
-    if (isDeferred(this) || (opt.hasDefault && isDeferred(opt.defaultVal))) {
-      return defer(
-        (s) =>
-          resolveDeferred(this, s).lead(
-            n,
-            opt.hasDefault
-              ? { ...(opt.hasBy ? { by: opt.by } : {}), ...(opt.orderBy !== undefined ? { orderBy: opt.orderBy } : {}), default: resolveDeferred(opt.defaultVal, s) }
-              : opt.hasBy || opt.orderBy !== undefined
-                ? { ...(opt.hasBy ? { by: opt.by } : {}), ...(opt.orderBy !== undefined ? { orderBy: opt.orderBy } : {}) }
-                : undefined,
-          ),
-        "row",
-        nullable(this.rt),
-      );
-    }
-    if (this.grain !== "row") fail("E-COMBO", "lead() can only be called on a row expression.");
-    if (!Number.isSafeInteger(n) || (n as number) < 0) {
-      fail("E-TYPE", `lead() requires a non-negative integer row offset >= 0, got ${String(n)}.`, {
-        ...(typeof n === "number" && Number.isSafeInteger(n) && n < 0 ? { suggestion: `Use lag(${-n}) to look backward.` } : {}),
-      });
-    }
-    return this.shift(-(n as number), options, extra);
-  }
+  lead(n: unknown = 1, options?: unknown, extra?: unknown): Ex { return this.#shiftDir("lead", n, options, extra); }
   /** This row less the one `n` rows earlier. */
   diff(n?: unknown, options?: unknown): Ex {
     extractPartitionOptions(options, "diff", false);
@@ -2400,7 +2325,7 @@ export class Ex {
   /** An expression of the same grain, a literal or agg-neutral scalar subquery beside an agg, or a literal of this expression's type. */
   #operand(other: unknown): Ex {
     checkBound(this);
-    if (this.rt === UNKNOWN) fail("E-TYPE", "The result of a server function or raw SQL fragment has an unknown type until declared with .as(type) (§5.5, §6.2).", { suggestion: "Declare its return type with .as(type)." });
+    if (this.rt === UNKNOWN) failUnknownType();
     if (other instanceof Ex) {
       checkBound(other);
       if (other.grain !== this.grain) {
@@ -2419,14 +2344,13 @@ export class Ex {
   #compare(op: BinOp, other: unknown): Ex {
     const nullSafe = op === "EQ_NULL_SAFE";
     if (other instanceof Placeholder) {
-      const node: Node = freeze({ kind: "param", name: other.name, ...(other.required ? {} : { optional: true }) });
+      const node: Node = paramNode(other);
       return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: node }), nullSafe ? BOOL : nullable(BOOL, this.rt.nullable || tupleHasNullable(this.rt)));
     }
     const rhs = this.#operand(other);
     if (!comparable(this.rt, rhs.rt)) {
       // S27 names two pairs, and each has a fix of its own. Any other pair is the contracts' `Peer`, as it was.
-      const fix = castOneSide(this.rt, rhs.rt);
-      fail("E-TYPE", `${name(this.rt)} is not comparable with ${name(rhs.rt)}${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
+      failNotComparable(this.rt, rhs.rt);
     }
     compared(this.node, this.rt);
     compared(rhs.node, rhs.rt);
@@ -2650,7 +2574,7 @@ export class Ex {
     }
     const { tz } = given(options, name, "tz");
     if (tz === undefined && this.rt.kind === "time" && zoneOf(this.rt) === undefined) {
-      fail("E-TYPE", `${name}() requires a time zone, but ${this.rt.text} has none (S15).`, { suggestion: 'Pass a time zone, such as { tz: "UTC" }.' });
+      failNeedsTz(`${name}()`, this.rt);
     }
     const outRt = mode === "bool" ? BOOL : t.Date32.rt;
     return this.#builtin(name, "time", "a date or a time", outRt, [], tz !== undefined ? { tz: tzName(tz) } : {});
@@ -2726,7 +2650,44 @@ export class Ex {
   [INSPECT](): string {
     return formatExprSummary(this);
   }
+
+  [DENO_INSPECT](): string {
+    return formatExprSummary(this);
+  }
+
+  [JUPYTER_DISPLAY](): { readonly "text/plain": string; readonly "text/html": string } {
+    return jupyterBundle(formatExprSummary(this));
+  }
 }
+
+const failUnknownType = (): never =>
+  fail("E-TYPE", "The result of a server function or raw SQL fragment has an unknown type until declared with .as(type) (§5.5, §6.2).", {
+    suggestion: "Declare its return type with .as(type).",
+  });
+
+const failNeedsTz = (label: string, rt: RType): never =>
+  fail("E-TYPE", `${label} requires a time zone, but ${rt.text} has none (S15).`, { suggestion: 'Pass a time zone, such as { tz: "UTC" }.' });
+
+const failNotComparable = (a: RType, b: RType): never => {
+  const fix = castOneSide(a, b);
+  return fail("E-TYPE", `${name(a)} is not comparable with ${name(b)}${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
+};
+
+function paramNode(p: Placeholder, type?: "String" | "Int64"): Node {
+  const node: Node = freeze({ kind: "param", name: p.name, ...(type ? { type } : {}), ...(p.required ? {} : { optional: true as const }) });
+  if (type) nodeType.set(node, type === "String" ? t.String.rt : t.Int64.rt);
+  return node;
+}
+
+const forwardShiftOpts = (
+  opt: { readonly hasBy: boolean; readonly by: unknown; readonly orderBy: unknown; readonly hasDefault: boolean; readonly defaultVal: unknown },
+  s: FormulaScope,
+): Record<string, unknown> | undefined =>
+  opt.hasDefault
+    ? { ...(opt.hasBy ? { by: opt.by } : {}), ...(opt.orderBy !== undefined ? { orderBy: opt.orderBy } : {}), default: resolveDeferred(opt.defaultVal, s) }
+    : opt.hasBy || opt.orderBy !== undefined
+      ? { ...(opt.hasBy ? { by: opt.by } : {}), ...(opt.orderBy !== undefined ? { orderBy: opt.orderBy } : {}) }
+      : undefined;
 
 /** True only for genuine `Ex` / `Raw` instances, never `{ __proto__: ex }` plain objects (#51). */
 export function isEx(value: unknown): value is Ex {
@@ -2922,8 +2883,21 @@ export function rawFrom(written: readonly (string | Ex)[]): Ex {
   return new Raw(freeze({ kind: "raw", parts: freeze(parts.map((part) => (part instanceof Ex ? part.node : part))) }), grainOf(args, "A sql fragment"), UNKNOWN, false);
 }
 
-/** A typed literal, for the cases S23 refuses to guess: `lit("1.5", t.Decimal(18, 4))`, or typed NULL: `lit(null, t.Int64)` (decision 0136). */
-export function literal(value: unknown, type: unknown): Ex {
+/** A typed literal (`lit(value, type)` or `lit(null, type)`), or an unambiguous 1-arg scalar literal (`lit("a")`, `lit(1)`, `lit(1n)`, `lit(true)`, `lit(date)`). */
+export function literal(value: unknown, type?: unknown): Ex {
+  if (arguments.length < 2 || type === undefined) {
+    if (arguments.length >= 2 && type === undefined) {
+      fail("E-TYPE", "lit(value, type) requires a type spec from t.");
+    }
+    const inferred = whenLiteralType(value);
+    if (!inferred) {
+      const desc = value === null ? "null" : value === undefined ? "undefined" : Array.isArray(value) ? "array" : typeof value;
+      fail("E-TYPE", `lit(${desc}) requires a type spec (S23).`, {
+        suggestion: "Pass e.g. lit(null, t.Int64).",
+      });
+    }
+    return new Ex(lit(value, inferred, "lit()"), "row", nullable(inferred, false));
+  }
   const { rt } = typeSpec(type, "lit");
   if (value === null) return nullLit(rt, "lit");
   return new Ex(lit(value, rt, "lit()"), "row", nullable(rt, false));
@@ -3024,9 +2998,7 @@ function coerceConcatPart(what: "concat" | "concatWs", part: unknown, outGrain: 
   if (part instanceof Ex) {
     checkBound(part);
     if (part.rt === UNKNOWN) {
-      fail("E-TYPE", "The result of a server function or raw SQL fragment has an unknown type until declared with .as(type) (§5.5, §6.2).", {
-        suggestion: "Declare its return type with .as(type).",
-      });
+      failUnknownType();
     }
     if (outGrain === "agg" && part.grain !== "agg" && !isAggCompatible(part.node)) {
       fail("E-COMBO", `Cannot mix an aggregate reduction with a row expression in ${what}().`);
@@ -3277,9 +3249,7 @@ export function when(branches: unknown, otherwise?: unknown, elseValue?: unknown
     } else if (value instanceof Ex) {
       checkBound(value);
       if (value.rt === UNKNOWN) {
-        fail("E-TYPE", "The result of a server function or raw SQL fragment has an unknown type until declared with .as(type) (§5.5, §6.2).", {
-          suggestion: "Declare its return type with .as(type).",
-        });
+        failUnknownType();
       }
       allExs.push(value);
       outcomeExs.push(value);
@@ -3289,9 +3259,7 @@ export function when(branches: unknown, otherwise?: unknown, elseValue?: unknown
   if (otherwise instanceof Ex) {
     checkBound(otherwise);
     if (otherwise.rt === UNKNOWN) {
-      fail("E-TYPE", "The result of a server function or raw SQL fragment has an unknown type until declared with .as(type) (§5.5, §6.2).", {
-        suggestion: "Declare its return type with .as(type).",
-      });
+      failUnknownType();
     }
     allExs.push(otherwise);
     outcomeExs.push(otherwise);
@@ -3437,7 +3405,7 @@ export function when(branches: unknown, otherwise?: unknown, elseValue?: unknown
   const coerce = (value: unknown, what: string): Node => {
     if (value instanceof Ex) return value.node;
     if (value instanceof Placeholder) {
-      return freeze({ kind: "param", name: value.name, ...(value.required ? {} : { optional: true }) });
+      return paramNode(value);
     }
     if (value === null) {
       if (baseRt.kind === "any" || !baseRt.text) {
@@ -3982,6 +3950,14 @@ export const WindowSpecImpl: { new (fields: Readonly<Record<string, unknown>>): 
       const parts = Object.keys(this).map((k) => `${k}: ${JSON.stringify((this as unknown as Record<string, unknown>)[k])}`);
       return `WindowSpec(${parts.join(", ")})`;
     }
+
+    [DENO_INSPECT](): string {
+      return this[INSPECT]();
+    }
+
+    [JUPYTER_DISPLAY](): { readonly "text/plain": string; readonly "text/html": string } {
+      return jupyterBundle(this[INSPECT]());
+    }
   }
   for (const prop of ["by", "orderBy", "rows", "window", "preceding", "following", "on", "closed", "minPeriods", "support"] as const) {
     Object.defineProperty(WindowSpecCtor.prototype, prop, { value: undefined, enumerable: false, writable: false, configurable: false });
@@ -4323,9 +4299,7 @@ export function multiBuiltin(op: "coalesce" | "greatest" | "least", rawArgs: rea
     if (a instanceof Ex) {
       checkBound(a);
       if (a.rt === UNKNOWN) {
-        fail("E-TYPE", "The result of a server function or raw SQL fragment has an unknown type until declared with .as(type) (§5.5, §6.2).", {
-          suggestion: "Declare its return type with .as(type).",
-        });
+        failUnknownType();
       }
       exs.push(a);
     } else if (a instanceof Placeholder) {

@@ -186,3 +186,6 @@ fromDdl
 typesDirOf
 moduleOf
 fromStandardSchema
+# Platform inspect hook and rowbinary helper cited in spec/spec.md §6.3 (decision 0233).
+parseDtype
+customInspect

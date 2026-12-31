@@ -466,6 +466,8 @@ test("§12.2 [fixture]: Dogfood sealed status page — chdf check/seal work on d
             compilerVersion: "0.0.0",
             sql: sqlNoFormat,
             wireSql: sqlWithFormat,
+            format: () => sqlNoFormat,
+            toString: () => sqlNoFormat,
             codec: "row_binary",
             params: params as never,
             unbound: [],

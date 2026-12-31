@@ -16,6 +16,7 @@ import type {
   TemporalKey,
 } from "../../../spec/contracts.ts";
 import type {
+  EntityKeysOfFrame,
   FrameLike,
   MatchingFrame,
   SameFrame,
@@ -102,12 +103,27 @@ export const cvar: {
   <
     F extends FrameLike,
     const K extends NumericKey<SchemaOfFrame<F>> = NumericKey<SchemaOfFrame<F>>,
+    const Prefix extends string = "",
+  >(
+    frame: F,
+    opts: CvarOptions<SchemaOfFrame<F>, K, never, Prefix> & { readonly by: readonly [] },
+  ): SameFrame<F, CvarSchema<SchemaOfFrame<F>, never, Prefix>>;
+  <
+    F extends FrameLike,
+    const K extends NumericKey<SchemaOfFrame<F>> = NumericKey<SchemaOfFrame<F>>,
     const By extends keyof SchemaOfFrame<F> & string = never,
     const Prefix extends string = "",
   >(
     frame: F,
     opts: CvarOptions<SchemaOfFrame<F>, K, By, Prefix>,
-  ): SameFrame<F, CvarSchema<SchemaOfFrame<F>, By, Prefix>>;
+  ): SameFrame<
+    F,
+    CvarSchema<
+      SchemaOfFrame<F>,
+      [By] extends [never] ? (keyof SchemaOfFrame<F> & EntityKeysOfFrame<F>) : By,
+      Prefix
+    >
+  >;
   <
     S extends Schema = DynamicSchema,
     const K extends NumericKey<S> = NumericKey<S>,

@@ -2385,6 +2385,90 @@ test("§4.1, §4.6, L8, L10 [fixture]: (Wave B2 #707) chdf pull emits .d.ts by d
   }
 });
 
+test("L8, L10 [fixture]: (ADR 0233, #708) chdf query executes expressions/files/catalogs in all formats and chdf repl runs interactively", async () => {
+  const { PassThrough } = await import("node:stream");
+  const work = mkdtempSync(join(tmpdir(), "chdf-cli-b3-"));
+  try {
+    const csvPath = join(work, "sales.csv");
+    writeFileSync(csvPath, "region,amount\nUS,100\nEU,50\nUS,200\n", "utf8");
+
+    // 1. chdf query against --file with table/markdown/csv/json formats
+    const mdIo = captureIo();
+    assert.equal(
+      await runCli(["query", "--file", csvPath, "--format", "markdown", "df.filter(col('region').eq(lit('US')))"], mdIo.io),
+      0,
+      mdIo.err.join("\n"),
+    );
+    assert.ok(mdIo.out.join("\n").includes("| region | amount |"), mdIo.out.join("\n"));
+    assert.ok(mdIo.out.join("\n").includes("| US | 100 |"), mdIo.out.join("\n"));
+
+    const jsonIo = captureIo();
+    assert.equal(
+      await runCli(["query", "--file", csvPath, "--format", "json", "df.filter(col('region').eq(lit('EU')))"], jsonIo.io),
+      0,
+      jsonIo.err.join("\n"),
+    );
+    assert.deepEqual(JSON.parse(jsonIo.out.join("\n")), [{ region: "EU", amount: 50 }]);
+
+    const csvOutIo = captureIo();
+    assert.equal(
+      await runCli(["query", "--file", csvPath, "--format", "csv", "fromRows([{ a: 1, b: 'x' }, { a: 2, b: 'y' }])"], csvOutIo.io),
+      0,
+      csvOutIo.err.join("\n"),
+    );
+    assert.equal(csvOutIo.out.join("\n"), "a,b\n1,x\n2,y");
+
+    // 2. chdf query against --catalog with --format sql
+    const sqlIo = captureIo();
+    assert.equal(
+      await runCli(["query", "--catalog", "dogfood/catalog.json", "--format", "sql", "db.chdf.runs.filter(col('duration_s').gt(lit(60))).limit(5)"], sqlIo.io),
+      0,
+      sqlIo.err.join("\n"),
+    );
+    const sqlOut = sqlIo.out.join("\n");
+    assert.ok(sqlOut.includes("SELECT") && sqlOut.includes("\nFROM `chdf`.`runs`") && sqlOut.includes("LIMIT 5"), sqlOut);
+
+    // 3. chdf query rejects invalid --format cleanly
+    const badFmt = captureIo();
+    assert.equal(await runCli(["query", "--format", "xml", "fromRows([{ a: 1 }])"], badFmt.io), 1);
+    assert.match(badFmt.err.join("\n"), /E-TYPE.*--format/);
+
+    // 4. chdf repl interactive session with preloaded bindings, persistence, .help, .tables, .sql, and .exit
+    const inp = new PassThrough();
+    const outChunks: string[] = [];
+    const out = new PassThrough();
+    out.on("data", (c) => outChunks.push(c.toString("utf8")));
+    const errLines: string[] = [];
+    const replPromise = runCli(["repl", "--catalog", "dogfood/catalog.json"], {
+      stdout: (t) => outChunks.push(`${t}\n`),
+      stderr: (t) => errLines.push(t),
+      input: inp,
+      output: out,
+    });
+    inp.write(".help\n");
+    inp.write(".tables\n");
+    inp.write("const x = fromRows([{ k: 'a', v: 10 }, { k: 'b', v: 20 }])\n");
+    inp.write("toLocal(x).tail(1)\n");
+    inp.write(".sql db.chdf.runs.limit(3)\n");
+    inp.write("formatSql('SELECT 1 FROM t WHERE a = 1 AND b = 2')\n");
+    inp.write(".exit\n");
+    inp.end();
+    assert.equal(await replPromise, 0, errLines.join("\n"));
+    const transcript = outChunks.join("");
+    assert.ok(transcript.includes("Preloaded: t, col, lit, param"), transcript);
+    assert.ok(transcript.includes("chdf.runs"), transcript);
+    // Isolate output from `toLocal(x).tail(1)` (after the `const x = ...` echo, which shows both 10 and 20).
+    const firstTableEnd = transcript.indexOf("20");
+    const tailSection = transcript.slice(transcript.indexOf("20", firstTableEnd + 2) - 40);
+    assert.ok(tailSection.includes("20") && !tailSection.includes("10"), tailSection);
+    assert.ok(transcript.includes("SELECT") && transcript.includes("LIMIT 3"), transcript);
+    assert.ok(transcript.includes("WHERE a = 1\n  AND b = 2"), transcript);
+    assert.deepEqual(errLines, []);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
 
 
 

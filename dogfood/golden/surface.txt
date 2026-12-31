@@ -34,6 +34,7 @@ compiles  where
 compiles  fn
 compiles  aggFn
 compiles  sql
+built     formatSql
 compiles  catalog
 built     connect
 built     connectFromEnv
@@ -86,6 +87,10 @@ built     DateValue.epochMs
 built     DateValue.toISOString
 built     DateValue.toDate
 built     DateValue.toJSON
+built     TypeSpec.text
+built     TypeSpec.suggested
+built     TypeSpec.brand
+built     TypeSpec.toString
 built     TypeSpecs.Bool
 built     TypeSpecs.Int8
 built     TypeSpecs.Int16
@@ -442,6 +447,7 @@ compiles  Frame.cached
 compiles  Frame.bind
 compiles  Frame.expect
 compiles  Frame.withRoles
+compiles  Frame.toString
 compiles  Frame.sql
 compiles  Frame.insertInto
 compiles  Frame.toIR
@@ -465,6 +471,23 @@ built     Frame.exists
 built     Frame.count
 built     Frame.stream
 built     Frame.toArrow
+built     CompiledQuery.planHash
+built     CompiledQuery.irVersion
+built     CompiledQuery.compilerVersion
+built     CompiledQuery.sql
+built     CompiledQuery.wireSql
+built     CompiledQuery.codec
+built     CompiledQuery.params
+built     CompiledQuery.unbound
+built     CompiledQuery.settings
+built     CompiledQuery.opaque
+built     CompiledQuery.map
+built     CompiledQuery.asOf
+built     CompiledQuery.relative
+built     CompiledQuery.checks
+built     CompiledQuery.ledger
+built     CompiledQuery.format
+built     CompiledQuery.toString
 built     Column.info
 built     Column.length
 built     Column.nullCount
@@ -488,6 +511,8 @@ built     Table.map
 built     Table.filter
 built     Table.slice
 built     Table.head
+built     Table.tail
+built     Table.show
 built     Table.toLocal
 built     Table.toObjects
 built     Table.toArrays
@@ -496,6 +521,7 @@ built     Table.toJson
 built     Table.toCsv
 built     Table.toNdjson
 built     Table.toMarkdown
+built     Table.toHtml
 built     Table.toString
 built     Table.toArrow
 built     Table.detach
@@ -584,6 +610,7 @@ built     LocalFrame.limit
 built     LocalFrame.limitBy
 built     LocalFrame.topN
 built     LocalFrame.head
+built     LocalFrame.tail
 built     LocalFrame.show
 built     LocalFrame.groupBy
 built     LocalFrame.agg
@@ -632,6 +659,7 @@ built     SemanticTable.select
 built     SemanticTable.summarize
 built     SemanticTable.rollup
 built     SemanticModel.db
+built     SemanticModel.withDerivedMeasures
 built     SemanticModel.summarize
 built     SemanticModel.rollup
 built     SemanticModel.request

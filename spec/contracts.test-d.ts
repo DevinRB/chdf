@@ -36,6 +36,7 @@ import {
   dictGet,
   expr,
   fn,
+  formatSql,
   fromRequest,
   greatest,
   law,
@@ -122,6 +123,7 @@ import {
   type RetryOptions,
   type ExprNode,
   type FloatCol,
+  type FormatSqlOptions,
   type FormulaExpr,
   type Frame,
   type FrameFn,
@@ -6135,4 +6137,84 @@ export {
   d224WPos1, d224WPos2, d224WSameA, d224WSameB, d224WMixed,
   d231Local, d231LocalOut,
 };
+
+// ---------------------------------------------------------------------------
+// Decision 0233 (#708): Wave B3 DSL, REPL, notebook, and CLI ergonomics
+// ---------------------------------------------------------------------------
+const d233FmtOpts: FormatSqlOptions = { indent: 4, inlineParams: true, params: [] };
+const d233FmtOut: string = formatSql("SELECT 1", d233FmtOpts);
+const d233Orders = tableRef("shop", "orders", {
+  id: t.UInt32,
+  sym: t.String,
+  amt: t.Float64,
+  ts: t.DateTime64(3, "UTC"),
+}, { roles: { entityKeys: ["sym"], eventTime: "ts" } });
+const d233Compiled = d233Orders.sql();
+const d233CompiledFmt: string = d233Compiled.format({ indent: 4, inlineParams: true });
+const d233CompiledStr: string = d233Compiled.toString();
+const d233FrameStr: string = d233Orders.toString();
+const d233SpecStr: string = t.Int64.toString();
+
+// Phantom entityKeys role hint propagates through row-preserving verbs
+const d233Filtered = d233Orders.filter((r) => r.amt.gt(0)).assign((r) => ({ twice: r.amt.mul(2) }));
+type D233EK = typeof d233Filtered extends Frame<infer _S, infer _GK, infer EK> ? EK : never;
+assert<Equal<D233EK, "sym">>();
+
+// Catalog<C, Sem> preserves entityKeys on table frames
+type D233Cat = { readonly shop: { readonly orders: { readonly id: ColType<TInt<32, false>, false>; readonly sym: ColType<TStr, false>; readonly amt: ColType<TFloat, false> } } };
+type D233Sem = { readonly shop: { readonly orders: { readonly entityKeys: "sym" } } };
+declare const d233Cat: ReturnType<typeof catalog<D233Cat, D233Sem>>;
+type D233CatEK = typeof d233Cat.db.shop.orders extends Frame<infer _S, infer _GK, infer EK> ? EK : never;
+assert<Equal<D233CatEK, "sym">>();
+
+// 1-arg lit() overloads infer unambiguous scalar types; ambiguous values are rejected
+declare const d233DateVal: DateValue;
+declare const d233InstVal: InstantValue;
+declare const d233DecVal: DecimalValue;
+const d233LitS = lit("hi");
+const d233LitB = lit(true);
+const d233LitI = lit(42n);
+const d233LitF = lit(3.5);
+const d233LitD = lit(new Date());
+const d233LitDV = lit(d233DateVal);
+const d233LitIV = lit(d233InstVal);
+const d233LitDec = lit(d233DecVal);
+assert<Equal<typeof d233LitS, LitExpr<TStr, false>>>();
+assert<Equal<typeof d233LitB, LitExpr<TBool, false>>>();
+assert<Equal<typeof d233LitI, LitExpr<TInt<64, true>, false>>>();
+assert<Equal<typeof d233LitF, LitExpr<TFloat, false>>>();
+assert<Equal<typeof d233LitD, LitExpr<TTime, false>>>();
+assert<Equal<typeof d233LitDV, LitExpr<TDate, false>>>();
+assert<Equal<typeof d233LitIV, LitExpr<TTime, false>>>();
+assert<Equal<typeof d233LitDec, LitExpr<TDecimal, false>>>();
+// @ts-expect-error 1-arg lit(null) rejected statically (ADR 0233, S23)
+lit(null);
+// @ts-expect-error 1-arg lit([1, 2]) rejected statically (ADR 0233, S23)
+lit([1, 2]);
+
+// Single-table createModel(frame, tableDef) and model.withDerivedMeasures()
+const d233Model = createModel(d233Orders, {
+  measures: {
+    revenue: (r) => r.amt.sum(),
+    orders: count(),
+  },
+}).withDerivedMeasures("table", (m) => ({
+  aov: m.revenue.div(m.orders),
+}));
+const d233ModelQ = d233Model.db.default.table.summarize({ measures: ["revenue", "orders", "aov"] });
+const d233ModelSel = d233ModelQ.sql();
+
+// Table.tail/show/toHtml and LocalFrame.tail
+declare const d233Table: Table<{ readonly id: ColType<TInt<32, false>, false> }>;
+const d233Tail: Table<{ readonly id: ColType<TInt<32, false>, false> }> = d233Table.tail(5);
+const d233Shown: Table<{ readonly id: ColType<TInt<32, false>, false> }> = d233Table.show({ maxRows: 5, showTypes: true, maxColWidth: 32 });
+const d233Html: string = d233Table.toHtml({ maxRows: 5, showTypes: true, maxColWidth: 32 });
+const d233LfTail: Table<{ readonly price: ColType<TFloat, false>; readonly qty: ColType<TFloat, false>; readonly tags: ColType<TArray<TStr, false>, false> }> = d231Local.tail(5);
+
+export {
+  d233FmtOut, d233CompiledFmt, d233CompiledStr, d233FrameStr, d233SpecStr,
+  d233Filtered, d233LitS, d233LitB, d233LitI, d233LitF, d233LitD, d233LitDV, d233LitIV, d233LitDec,
+  d233Model, d233ModelSel, d233Tail, d233Shown, d233Html, d233LfTail,
+};
+
 
