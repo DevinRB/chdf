@@ -1801,15 +1801,15 @@ function resolveDdlRunner(conn: unknown): (sql: string) => Promise<void> {
   if (conn === null || typeof conn !== "object") {
     fail("E-CAPABILITY", "seedCatalog() requires a connection with exec(), a registered Transport, or a chdb Session.");
   }
+  const transport = isTransportLike(conn) ? conn : connectionTransport(conn);
+  if (transport) {
+    return (sql: string) => runViaTransport(transport as Transport & { exec?(sql: string): Promise<unknown> }, sql);
+  }
   const obj = conn as DdlExecutable;
   if (typeof obj.exec === "function") {
     return async (sql: string) => {
       await obj.exec!(sql);
     };
-  }
-  const transport = isTransportLike(conn) ? conn : connectionTransport(conn);
-  if (transport) {
-    return (sql: string) => runViaTransport(transport as Transport & { exec?(sql: string): Promise<unknown> }, sql);
   }
   if (typeof obj.queryAsync === "function") {
     return async (sql: string) => {

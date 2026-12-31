@@ -254,6 +254,9 @@ const preserveArrowSideEffectPlugin: Plugin = {
       "./ddl.ts": "./ddl.js",
     };
     b.onResolve({ filter: /^\.\/(?:io|guide|guide-packs|seal|chdb|sources|mcp|ddl|packs\/ops)\.ts$/ }, (args) => {
+      if (args.path === "./ddl.ts" && (args.importer.endsWith("/src/chdb.ts") || args.importer.endsWith("\\src\\chdb.ts"))) {
+        return { path: "./ddl.js", external: true };
+      }
       if (!args.importer.endsWith("/src/cli.ts") && !args.importer.endsWith("\\src\\cli.ts")) return null;
       const mapped = CLI_ROOT_SUBPATHS[args.path];
       return mapped ? { path: mapped, external: true } : null;
@@ -418,12 +421,18 @@ export interface ArrowBatchDecoder {
   finish(): void;
 }
 
+export interface ArrowRowCounter {
+  push(chunk: Uint8Array): number;
+}
+
 export interface ArrowCodec {
   readonly decode: (bytes: Uint8Array, meta: ResultMeta, expected?: readonly ResultColumn[]) => Table;
+  readonly decodeFile?: (bytes: Uint8Array, meta: ResultMeta, expected?: readonly ResultColumn[]) => Table;
   readonly encode: (table: Table) => Uint8Array;
   readonly checkFraming: (bytes: Uint8Array) => string | null;
   readonly supportsCompression?: (kind: "lz4" | "zstd") => boolean;
   readonly createBatchDecoder?: (meta: ResultMeta, expected?: readonly ResultColumn[]) => ArrowBatchDecoder;
+  readonly createRowCounter?: () => ArrowRowCounter;
 }
 
 export declare function decompressZstd(src: Uint8Array, expectedSize?: number): Uint8Array;
@@ -452,6 +461,7 @@ export type {
   ManifestSignature,
   SealManifest,
   SealManifestInput,
+  SealedAuthorizeResult,
   SealedCall,
   SealedClient,
   SealedClientOptions,
@@ -553,6 +563,23 @@ export interface FormulaDiagnostic {
   readonly replacement?: { readonly title: string; readonly newText: string; readonly spanStart?: number; readonly spanLength?: number };
 }
 
+export type SemanticHoverInfo =
+  | {
+      readonly kind: "table";
+      readonly columns: readonly FormulaColumnInfo[];
+      readonly measures: readonly string[];
+      readonly dimensions: readonly string[];
+    }
+  | {
+      readonly kind: "model";
+      readonly tables: readonly {
+        readonly name: string;
+        readonly columns: number;
+        readonly measures: number;
+        readonly dimensions: number;
+      }[];
+    };
+
 export declare const CHDF_DIAG_FORMULA_SYNTAX: 98001;
 export declare const CHDF_DIAG_FORMULA_REDUCTION_IN_WHERE: 98002;
 export declare const CHDF_DIAG_FORMULA_UNKNOWN_COLUMN: 98003;
@@ -564,6 +591,7 @@ export declare function simplifyChdfQuickInfo(
   symbolName: string,
   existingDocs: string,
   frameColumns?: readonly FormulaColumnInfo[],
+  semanticInfo?: SemanticHoverInfo,
 ): { readonly display: string; readonly docs: string } | null;
 
 export declare function analyzeFormulaTemplate(
@@ -608,6 +636,7 @@ export default init;
   writeFileSync(
     resolve(DIST, "chdb.d.ts"),
     `import type {
+  CatalogSnapshot,
   CatalogTypes,
   CompiledQuery,
   ConnectOptions,
@@ -629,6 +658,7 @@ export default init;
   Transport,
   WriteOptions,
 } from "./contracts.js";
+import type { SeedCatalogOptions, SeedCatalogResult } from "./ddl.js";
 import type {
   FileSourceOptions,
   IcebergS3SourceOptions,
@@ -641,6 +671,15 @@ import type {
   SqliteSourceOptions,
   UrlSourceOptions,
 } from "./sources.js";
+
+export interface ChdbStreamChunkLike {
+  raw(): Uint8Array;
+}
+
+export interface ChdbQueryStreamLike extends AsyncIterable<ChdbStreamChunkLike> {
+  readonly closed: boolean;
+  cancel(): void;
+}
 
 export interface ChdbSessionLike {
   query(sql: string, format?: string): string;
@@ -661,6 +700,12 @@ export interface ChdbSessionLike {
     readonly rowsRead: number;
     readonly bytesRead: number;
   }>;
+  queryStream?(sql: string, opts?: { readonly format?: string; readonly signal?: AbortSignal }): ChdbQueryStreamLike;
+  queryStreamBind?(
+    sql: string,
+    params: Record<string, unknown>,
+    opts?: { readonly format?: string; readonly signal?: AbortSignal },
+  ): ChdbQueryStreamLike;
   insert?(params: {
     readonly table: string;
     readonly values: Uint8Array | string;
@@ -742,6 +787,7 @@ export type LocalConnection<C extends CatalogTypes = DynamicCatalog> = {
   deltaLake<S extends Schema = DynamicSchema>(options: LakeSourceOptions<undefined>): Promise<Frame<S>>;
   deltaLake<Spec extends SchemaSpec>(options: LakeSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
   refresh(): Promise<void>;
+  seedCatalog(snapshot: CatalogSnapshot, options?: SeedCatalogOptions): Promise<SeedCatalogResult>;
   loadTable<S extends Schema>(
     name: string,
     table: Table<S>,
@@ -1084,9 +1130,10 @@ export declare function fromStandardSchema<S extends Schema = DynamicSchema>(
     resolve(DIST, "io.d.ts"),
     `import type {
   AnyTable,
-  ColType,
+  DelimitedHeaderSchema,
   DelimitedWriteOptions,
   DynamicSchema,
+  InferredInlineSchema,
   JsonSchema,
   JsonSchemaInput,
   JsonSchemaObject,
@@ -1097,7 +1144,6 @@ export declare function fromStandardSchema<S extends Schema = DynamicSchema>(
   SchemaOfSpec,
   SchemaSpec,
   SerializableRowsOptions,
-  TAny,
   Table,
 } from "./contracts.js";
 
@@ -1125,24 +1171,27 @@ export interface RowsReadOptions<Spec extends SchemaSpec | undefined = undefined
   readonly columns?: Spec;
 }
 
-export declare function fromArrow<S extends Schema = DynamicSchema>(bytes: Uint8Array | ArrayBuffer): Table<S>;
+export interface FromArrowOptions<Spec extends SchemaSpec | undefined = undefined> {
+  readonly columns?: Spec;
+}
+
+export declare function fromArrow<Spec extends SchemaSpec>(
+  bytes: Uint8Array | ArrayBuffer,
+  options: FromArrowOptions<Spec> & { readonly columns: Spec },
+): Table<SchemaOfSpec<Spec>>;
+export declare function fromArrow<S extends Schema = DynamicSchema>(
+  bytes: Uint8Array | ArrayBuffer,
+  options?: FromArrowOptions<undefined>,
+): Table<S>;
 
 export declare function fromRows<Spec extends SchemaSpec>(
   rows: readonly object[],
   options: RowsReadOptions<Spec> & { readonly columns: Spec },
 ): Table<SchemaOfSpec<Spec>>;
-export declare function fromRows<Row extends object>(
+export declare function fromRows<const Row extends object>(
   rows: readonly Row[],
   options?: RowsReadOptions<undefined>,
-): Table<
-  [Row] extends [never]
-    ? DynamicSchema
-    : Row extends Schema
-      ? Row
-      : string extends keyof Row
-        ? DynamicSchema
-        : { readonly [K in keyof Row & string]: ColType<TAny, boolean> }
->;
+): Table<InferredInlineSchema<Row>>;
 export declare function fromRows<S extends Schema = DynamicSchema>(
   rows: readonly object[],
   options?: RowsReadOptions<undefined>,
@@ -1152,6 +1201,10 @@ export declare function fromCsv<Spec extends SchemaSpec>(
   text: string,
   options: DelimitedReadOptions<Spec> & { readonly columns: Spec },
 ): Table<SchemaOfSpec<Spec>>;
+export declare function fromCsv<const Text extends string>(
+  text: Text,
+  options?: DelimitedReadOptions<undefined> & { readonly header?: true; readonly delimiter?: "," },
+): Table<DelimitedHeaderSchema<Text, ",">>;
 export declare function fromCsv<S extends Schema = DynamicSchema>(
   text: string,
   options?: DelimitedReadOptions<undefined>,
@@ -1161,17 +1214,25 @@ export declare function fromTsv<Spec extends SchemaSpec>(
   text: string,
   options: DelimitedReadOptions<Spec> & { readonly columns: Spec },
 ): Table<SchemaOfSpec<Spec>>;
+export declare function fromTsv<const Text extends string>(
+  text: Text,
+  options?: DelimitedReadOptions<undefined> & { readonly header?: true; readonly delimiter?: "\\t" },
+): Table<DelimitedHeaderSchema<Text, "\\t">>;
 export declare function fromTsv<S extends Schema = DynamicSchema>(
   text: string,
   options?: DelimitedReadOptions<undefined>,
 ): Table<S>;
 
 export declare function fromJson<Spec extends SchemaSpec>(
-  input: string | readonly Record<string, unknown>[],
+  input: string | readonly object[],
   options: RowsReadOptions<Spec> & { readonly columns: Spec },
 ): Table<SchemaOfSpec<Spec>>;
+export declare function fromJson<const Row extends object>(
+  input: readonly Row[],
+  options?: RowsReadOptions<undefined>,
+): Table<InferredInlineSchema<Row>>;
 export declare function fromJson<S extends Schema = DynamicSchema>(
-  input: string | readonly Record<string, unknown>[],
+  input: string | readonly object[],
   options?: RowsReadOptions<undefined>,
 ): Table<S>;
 
@@ -2074,7 +2135,7 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
     const qfSpecifier = resolve(DIST, "packs/qf.js").replace(/\\/g, "/");
     writeFileSync(
       join(tmpDir, "check.ts"),
-      `import { now, ChdfError, tableRef, t, count } from ${JSON.stringify(indexSpecifier)};
+      `import { now, ChdfError, tableRef, t, count, type ColType, type TArray, type TFloat, type TInt, type TStr, type Table } from ${JSON.stringify(indexSpecifier)};
 import type { ChdbModuleLike, ChdbSessionLike, ChdbTransportOptions, ConnectLocalOptions, LocalConnection } from ${JSON.stringify(chdbSpecifier)};
 import {
   createSealedClient,
@@ -2087,6 +2148,7 @@ import {
   type EndpointSpec,
   type EndpointSpecInput,
   type ManifestSignature,
+  type SealedAuthorizeResult,
   type SealedClient,
   type SealedHandlerOptions,
 } from ${JSON.stringify(sealedSpecifier)};
@@ -2105,9 +2167,15 @@ import {
   url,
 } from ${JSON.stringify(sourcesSpecifier)};
 import {
+  fromArrow,
+  fromCsv,
+  fromJson,
+  fromRows,
+  fromTsv,
   toJsonSchema,
   toMarkdown,
   toSerializableRows,
+  type FromArrowOptions,
   type JsonSchema,
   type JsonSchemaInput,
   type JsonSchemaObject,
@@ -2138,6 +2206,7 @@ import {
   snapshotToDdl,
   type DefinedTable,
   type MigrationPlan,
+  type SeedCatalogOptions,
   type SeedCatalogResult,
   type SnapshotDdlPlan,
 } from ${JSON.stringify(ddlSpecifier)};
@@ -2152,6 +2221,9 @@ import {
   type SealedResource,
 } from ${JSON.stringify(reactSpecifier)};
 import { sharpe, calmar, bsGreeks, skewness, kurtosis, diff, impliedVol, portfolioReturns, stressGrid, qf, type SharpeOptions, type CalmarOptions, type QfNamespace } from ${JSON.stringify(qfSpecifier)};
+
+type AssertExact<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : never;
+type SchemaOfTable<Tbl> = Tbl extends Table<infer S> ? S : never;
 
 const tNow = now();
 const err = new ChdfError("E-SERVER", "boom", {
@@ -2186,7 +2258,9 @@ const localConnCheck = async (c: LocalConnection): Promise<void> => {
   const f10 = await c.iceberg({ namedCollection: "ic", columns: { id: t.UInt64 } });
   const f11 = await c.icebergS3({ url: "https://bucket.s3.amazonaws.com/ice", auth: { kind: "nosign" }, columns: { id: t.UInt64 } });
   const f12 = await c.deltaLake({ namedCollection: "dl", columns: { id: t.UInt64 } });
-  void [f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12];
+  const seedOpts: SeedCatalogOptions = { localEngines: true, targetDatabase: "dev_local" };
+  const seeded: SeedCatalogResult = await c.seedCatalog(snapshotFromTables([]), seedOpts);
+  void [f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, seeded];
 };
 const offlineSourcesCheck = () => [
   file("trades.parquet", { columns: { id: t.UInt64 } }),
@@ -2203,9 +2277,52 @@ void [localConnCheck, offlineSourcesCheck];
 const srOpts: SerializableRowsOptions = { bigintAsString: "always" };
 const mdOpts: TableMarkdownOptions = { maxRows: 20 };
 const ioCheck: [typeof toSerializableRows, typeof toMarkdown] = [toSerializableRows, toMarkdown];
+const ioParityCheck = (bytes: Uint8Array) => {
+  // ADR 0231 / ADR 0241: dist/io.d.ts must preserve inferred row/CSV/TSV/JSON/Arrow schemas (never drift to TAny/DynamicSchema)
+  const rowsTbl = fromRows([{ price: 185.5, qty: 10, tags: ["a"] }]);
+  type RowsSchema = SchemaOfTable<typeof rowsTbl>;
+  const _rowsPrice: AssertExact<RowsSchema["price"], ColType<TFloat, false>> = true;
+  const _rowsQty: AssertExact<RowsSchema["qty"], ColType<TFloat, false>> = true;
+  const _rowsTags: AssertExact<RowsSchema["tags"], ColType<TArray<TStr, false>, false>> = true;
+  // @ts-expect-error fromRows infers closed keys and rejects unknown columns
+  rowsTbl.col("typo");
+
+  const jsonTbl = fromJson([{ price: 185.5 }]);
+  type JsonSchemaInferred = SchemaOfTable<typeof jsonTbl>;
+  const _jsonPrice: AssertExact<JsonSchemaInferred["price"], ColType<TFloat, false>> = true;
+  // @ts-expect-error fromJson infers closed keys from row arrays and rejects unknown columns
+  jsonTbl.col("typo");
+
+  const csvTbl = fromCsv("type,sales\\ndetached,250");
+  type CsvKeys = keyof SchemaOfTable<typeof csvTbl>;
+  const _csvKeys: AssertExact<CsvKeys, "type" | "sales"> = true;
+  const _csvType = csvTbl.col("type");
+  const _csvSales = csvTbl.col("sales");
+  // @ts-expect-error fromCsv infers header keys and rejects unknown columns
+  csvTbl.col("typo");
+
+  const tsvTbl = fromTsv("type\\tsales\\ndetached\\t250");
+  type TsvKeys = keyof SchemaOfTable<typeof tsvTbl>;
+  const _tsvKeys: AssertExact<TsvKeys, "type" | "sales"> = true;
+  // @ts-expect-error fromTsv infers header keys and rejects unknown columns
+  tsvTbl.col("typo");
+
+  const arrowOpts: FromArrowOptions<{ readonly id: typeof t.Int64 }> = { columns: { id: t.Int64 } };
+  const arrowTbl = fromArrow(bytes, { columns: { id: t.Int64 } });
+  type ArrowSchema = SchemaOfTable<typeof arrowTbl>;
+  const _arrowId: AssertExact<ArrowSchema["id"], ColType<TInt<64, true>, false>> = true;
+  const _arrowVal: bigint = arrowTbl.col("id").get(0);
+  // @ts-expect-error fromArrow({ columns }) rejects unknown columns
+  arrowTbl.col("typo");
+
+  return [_rowsPrice, _rowsQty, _rowsTags, _jsonPrice, _csvKeys, _csvType, _csvSales, _tsvKeys, arrowOpts, _arrowId, _arrowVal];
+};
 void srOpts;
 void mdOpts;
 void ioCheck;
+void ioParityCheck;
+const authResCheck: SealedAuthorizeResult | undefined = undefined;
+void authResCheck;
 const eps: readonly EndpointSpecInput[] = [];
 const corsCfg: CorsOptions = { origin: "https://app.example.com", credentials: true };
 const hOpts: SealedHandlerOptions = {

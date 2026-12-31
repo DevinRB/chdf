@@ -41,7 +41,7 @@ const TOLERANCE = 0.1;
 test("§3.2: guide() documents every verb in verbs.json with schema, order, explanation, and role effects", () => {
   const { verbs, propagation } = file<VerbsFile>("verbs.json");
   const docsFile = file<DocsFile>("docs.json");
-  assert.equal(verbs.length, 44);
+  assert.equal(verbs.length, 45);
   const section = under("Verbs");
   for (const verb of verbs) {
     const line = section.find((l) => l.startsWith(`${verb.name}: `));
@@ -997,5 +997,58 @@ test("L10 [fixture]: (#671, M-35) guide() Option Shapes, pack-docs.json, and doc
     assert.ok(entry.signature.includes(" | ("), `${name} dual-mode signature must include direct | curried forms: ${entry.signature}`);
   }
 });
+
+test("L10 [fixture]: (#734, decision 0241) guide(), lookupDoc(), searchDocs(), and help() cover after verb, Wave B-D methods, localConn.seedCatalog(), and disambiguate dt.format vs CompiledQuery.format", () => {
+  const docsFile = file<DocsFile>("docs.json");
+  const sigs = file<SignaturesFile>("signatures.json");
+
+  // 1. after verb in verbs.json, signatures.json, docs.json, guide(), lookupDoc(), and help()
+  assert.ok("after" in sigs.verbs, "signatures.json must include verbs.after");
+  assert.ok("after" in docsFile.verbs, "docs.json must include verbs.after");
+  const afterHits = lookupDoc("after");
+  assert.equal(afterHits.length, 1);
+  assert.equal(afterHits[0]!.category, "verb");
+  assert.match(afterHits[0]!.summary, /keyset cursor/i);
+  assert.deepEqual(lookupDoc("Frame.after"), afterHits);
+  assert.ok(help("after").includes("after (verb)"));
+  assert.ok(text.includes("after: same; order kept."));
+
+  // 2. Wave B-D method helpers resolve cleanly by bare and qualified names
+  const methodLookups = [
+    ["insert", "Connection.insert", /Connection\.insert/],
+    ["exec", "Connection.exec", /Connection\.exec/],
+    ["tail", "Table.tail", /last `n` rows/i],
+    ["toHtml", "Table.toHtml", /HTML table/i],
+    ["nextCursor", "Table.nextCursor", /cursor token/i],
+    ["withDerivedMeasures", "SemanticModel.withDerivedMeasures", /derived measures/i],
+    ["format", "CompiledQuery.format", /CompiledQuery/],
+  ] as const;
+  for (const [bare, qualified, pattern] of methodLookups) {
+    assert.ok(bare in docsFile.helpers, `docs.json missing helpers.${bare}`);
+    const bareHits = lookupDoc(bare);
+    assert.equal(bareHits.length, 1, `expected 1 lookupDoc(${JSON.stringify(bare)}) hit`);
+    assert.equal(bareHits[0]!.category, "helper");
+    assert.match(bareHits[0]!.summary, pattern);
+    assert.deepEqual(lookupDoc(qualified), bareHits, `qualified lookup ${qualified} must match ${bare}`);
+    assert.ok(help(bare).includes(`${bare} (helper)`));
+  }
+  assert.deepEqual(lookupDoc("LocalFrame.tail"), lookupDoc("tail"));
+
+  // 3. Qualified dt.format resolves exclusively to builtin dt.format (no collision with CompiledQuery.format)
+  const dtFmtHits = lookupDoc("dt.format");
+  assert.equal(dtFmtHits.length, 1);
+  assert.equal(dtFmtHits[0]!.name, "dt.format");
+  assert.equal(dtFmtHits[0]!.category, "builtin");
+  assert.deepEqual(lookupDoc("r.ts.dt.format"), dtFmtHits);
+
+  // 4. searchDocs() finds Wave B-D docs and localConn.seedCatalog()
+  assert.ok(searchDocs("cursor pagination").some((d) => d.name === "after"));
+  assert.ok(searchDocs("nextCursor").some((d) => d.name === "nextCursor"));
+  assert.ok(searchDocs("derived measures").some((d) => d.name === "withDerivedMeasures"));
+  assert.ok(searchDocs("HTML table").some((d) => d.name === "toHtml"));
+  assert.match(docsFile.helpers["connectLocal"]!.summary, /\.seedCatalog\(\)/);
+  assert.match(docsFile.helpers["seedCatalog"]!.summary, /localConn\.seedCatalog/);
+});
+
 
 
