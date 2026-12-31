@@ -13,7 +13,7 @@
 // (experiments/E1).
 
 import type { Advisory, AdvisoryList, CausalCertificate, Codec, ExecOptions, FixedDuration, FrameInfo, FrameRoles, Law, Ledger, NodePath, Roles, SourceMapEntry, Table as ResultTable, TableRoles } from "../spec/contracts.ts";
-import { bind, compile, isDefaultCompiler } from "./bind.ts";
+import { bind, compile, compileTemplate, instantiateTemplate, isDefaultCompiler, optionalPresenceKey, type CompiledPlanTemplate, type ParamSchema } from "./bind.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { catalogDictionaries, exprDictionaries, illFormed, scopeDictionaries, type ResolvedDictionary } from "./classify.ts";
 import { civilDate, formatDecimal, instantISO, isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
@@ -36,7 +36,16 @@ import { canonical, duration, fixedDuration, parseSample } from "./value.ts";
 export const isFrame = (value: unknown): value is Fr => value instanceof Fr || isFrameBrand(value);
 
 const SQL_CACHE_LIMIT = 8;
+const TEMPLATE_NODE_LIMIT = 8;
+const TEMPLATE_CACHE_LIMIT = 32;
+interface NodeTemplateBucket {
+  readonly sources: ReadonlyMap<string, readonly Col[]>;
+  readonly dicts: readonly ResolvedDictionary[] | undefined;
+  readonly schema: ParamSchema;
+  readonly templates: Map<string, CompiledPlanTemplate>;
+}
 const sqlCache = new WeakMap<Fr, Map<string, Compiled>>();
+const templateCache = new WeakMap<PlanNode, NodeTemplateBucket[]>();
 const SETTING_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const FORBIDDEN_SETTING_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const RESERVED_SETTINGS = new Set([
@@ -2846,8 +2855,19 @@ export class Fr {
 
   // ---- execution options: beside the plan ------------------------------------
   bind(values: Record<string, unknown>): Fr {
-    const next = new Map(this.#bindings);
-    for (const [name, value] of entries(values, "bind")) next.set(name, value);
+    const next = this.#bindings.size === 0 ? new Map<string, unknown>() : new Map(this.#bindings);
+    if (values !== null && typeof values === "object" && !LISTED.has(values)) {
+      const proto: unknown = Object.getPrototypeOf(values);
+      if (proto === Object.prototype || proto === null) {
+        for (const name in values) {
+          if (Object.prototype.hasOwnProperty.call(values, name)) next.set(name, values[name]);
+        }
+      } else {
+        for (const [name, value] of entries(values, "bind")) next.set(name, value);
+      }
+    } else {
+      for (const [name, value] of entries(values, "bind")) next.set(name, value);
+    }
     const origin = this.#groupOrigin
       ? Object.freeze({
           ...this.#groupOrigin,
@@ -2891,33 +2911,82 @@ export class Fr {
       : choice(options.codec, "codec", "row_binary", "arrow_uncompressed", "arrow_lz4_worker", "arrow_zstd_worker", "json_compact") as Codec;
     if (codec === "json_compact") notYet('sql({ codec: "json_compact" })', "JSON is not a result codec of chdf (decision 0029); use row_binary or an Arrow codec.");
     const rewrites = options?.rewrites !== false;
+    const quantize = grid(this.node, this.#cache);
     const useCache = isDefaultCompiler();
-    const key = `${codec}\0${rewrites ? 1 : 0}\0${now === undefined ? "" : now}`;
+    const baseKey = `${codec}\0${rewrites ? 1 : 0}\0${now === undefined ? "" : now}\0${quantize === undefined ? "" : quantize.ns}`;
     let cache = useCache ? sqlCache.get(this) : undefined;
     if (cache) {
-      const hit = cache.get(key);
+      const hit = cache.get(baseKey);
       if (hit) {
-        cache.delete(key);
-        cache.set(key, hit);
+        cache.delete(baseKey);
+        cache.set(baseKey, hit);
         return hit;
       }
     }
-    const compiled = compile(this.node, this.#sources, this.#bindings, grid(this.node, this.#cache), {
+    if (!useCache) {
+      return compile(this.node, this.#sources, this.#bindings, quantize, {
+        rewrites,
+        ...(now === undefined ? {} : { now }),
+        codec,
+        ...(this.#dicts ? { dicts: this.#dicts } : {}),
+      });
+    }
+    let bucket: NodeTemplateBucket | undefined;
+    const buckets = templateCache.get(this.node);
+    if (buckets) {
+      for (let i = 0; i < buckets.length; i++) {
+        const candidate = buckets[i]!;
+        if (candidate.sources === this.#sources && candidate.dicts === this.#dicts) {
+          bucket = candidate;
+          if (i > 0) {
+            buckets.splice(i, 1);
+            buckets.unshift(candidate);
+          }
+          break;
+        }
+      }
+    }
+    if (bucket) {
+      const tplKey = `${baseKey}\0${optionalPresenceKey(bucket.schema.optionalNames, this.#bindings)}`;
+      const tpl = bucket.templates.get(tplKey);
+      if (tpl) {
+        bucket.templates.delete(tplKey);
+        bucket.templates.set(tplKey, tpl);
+        return instantiateTemplate(tpl, this.#bindings);
+      }
+    }
+    const { compiled, template } = compileTemplate(this.node, this.#sources, this.#bindings, quantize, {
       rewrites,
       ...(now === undefined ? {} : { now }),
       codec,
       ...(this.#dicts ? { dicts: this.#dicts } : {}),
     });
-    if (useCache) {
-      if (!cache) {
-        cache = new Map();
-        sqlCache.set(this, cache);
+    if (template) {
+      if (!bucket) {
+        let list = templateCache.get(this.node);
+        if (!list) {
+          list = [];
+          templateCache.set(this.node, list);
+        } else if (list.length >= TEMPLATE_NODE_LIMIT) {
+          list.pop();
+        }
+        bucket = { sources: this.#sources, dicts: this.#dicts, schema: template.schema, templates: new Map() };
+        list.unshift(bucket);
       }
-      if (cache.size >= SQL_CACHE_LIMIT) {
-        cache.delete(cache.keys().next().value!);
+      const tplKey = `${baseKey}\0${optionalPresenceKey(bucket.schema.optionalNames, this.#bindings)}`;
+      if (bucket.templates.size >= TEMPLATE_CACHE_LIMIT) {
+        bucket.templates.delete(bucket.templates.keys().next().value!);
       }
-      cache.set(key, compiled);
+      bucket.templates.set(tplKey, template);
     }
+    if (!cache) {
+      cache = new Map();
+      sqlCache.set(this, cache);
+    }
+    if (cache.size >= SQL_CACHE_LIMIT) {
+      cache.delete(cache.keys().next().value!);
+    }
+    cache.set(baseKey, compiled);
     return compiled;
   }
 

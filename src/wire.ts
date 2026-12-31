@@ -332,12 +332,25 @@ export async function encodeHttpRequest(options: {
 
   const path = options.baseUrl.pathname || "/";
   const originPath = `${options.baseUrl.protocol}//${options.baseUrl.host}${path}`;
-  const queryString = pairs.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&");
-  const fullUrl = queryString ? `${originPath}?${queryString}` : originPath;
   const threshold = options.multipartThreshold ?? MULTIPART_THRESHOLD;
   const forceMultipart = options.paramsInBody === true && paramEntries.length > 0;
+  // encodeURIComponent never shortens a valid UTF-16 string, so raw length + delimiter bytes is an exact lower bound.
+  let minUrlLength = originPath.length;
+  if (pairs.length > 0) {
+    minUrlLength += 2 * pairs.length;
+    for (let i = 0; i < pairs.length; i++) {
+      minUrlLength += pairs[i]![0].length + pairs[i]![1].length;
+    }
+  }
+  let fullUrl = "";
+  let useMultipart = forceMultipart || minUrlLength > threshold;
+  if (!useMultipart) {
+    const queryString = pairs.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&");
+    fullUrl = queryString ? `${originPath}?${queryString}` : originPath;
+    useMultipart = fullUrl.length > threshold;
+  }
 
-  if (forceMultipart || fullUrl.length > threshold) {
+  if (useMultipart) {
     // Switch to multipart/form-data: query + settings + params in form fields (ClickHouse HTTP multipart protocol).
     // Keep one lightweight parameter on the URL so servers with a `/play` redirect on bare `POST /` do not 302.
     let multipartUrl = originPath;

@@ -2262,3 +2262,205 @@ test("S8, L8, L9 [fixture]: unionColType() keeps Tuple/JSON nullability commutat
   assert.doesNotMatch(nestedCompiled.sql, /CAST\([^)]+ AS Tuple\(Nullable\(Tuple\(/);
   assert.deepEqual(mapFaults(nestedCompiled, nestedB.unionByName(nestedA).toIR()), []);
 });
+
+test("S25, S26, L8, L10, L15 [property]: plan-template sqlCache matches fresh unmemoized compile() byte-for-byte across random bindings, options, checks, and errors (#711)", async () => {
+  const { rng } = await import("./generate.ts");
+  const random = rng(20261231);
+
+  const tbl = tableRef("market", "tpl_cache_711", {
+    symbol: t.LowCardinality(t.String),
+    tag: t.String,
+    side: t.Enum("BUY", "SELL"),
+    ts: t.DateTime64(3, "UTC"),
+    price: t.Decimal(18, 2),
+    qty: t.UInt32,
+    score: t.Float64,
+  });
+  const sources = new Map([[sourceKey("market", "tpl_cache_711"), (tbl as unknown as { cols: readonly Col[] }).cols]]);
+
+  const template = tbl
+    .filter((r) => [
+      r.side.is.BUY,
+      r.ts.inRange(param("from"), param("to")),
+      r.price.ge(param("minPrice")),
+      r.qty.le(param("maxQty")),
+      r.score.ge(param("minScore")),
+      r.symbol.isIn(param.optional("symbols")),
+      r.tag.eq(param.optional("tag")),
+    ])
+    .filter((r) => r.ts.ge(ago("1h")))
+    .groupBy("symbol")
+    .agg((r) => ({ n: count(), vol: r.qty.sum() }));
+
+  const ir = template.toIR();
+  const assertSameCompiled = (actual: Compiled | ReturnType<typeof compile>, fresh: ReturnType<typeof compile>, label: string): void => {
+    assert.equal(actual.planHash, fresh.planHash, `${label} planHash`);
+    assert.equal(actual.irVersion, fresh.irVersion, `${label} irVersion`);
+    assert.equal(actual.compilerVersion, fresh.compilerVersion, `${label} compilerVersion`);
+    assert.equal(actual.sql, fresh.sql, `${label} sql`);
+    assert.equal(actual.wireSql, fresh.wireSql, `${label} wireSql`);
+    assert.equal(actual.codec, fresh.codec, `${label} codec`);
+    assert.deepEqual(actual.params, fresh.params, `${label} params`);
+    assert.deepEqual(actual.unbound, fresh.unbound, `${label} unbound`);
+    assert.deepEqual(actual.settings, fresh.settings, `${label} settings`);
+    assert.deepEqual(actual.opaque, fresh.opaque, `${label} opaque`);
+    assert.deepEqual(actual.map, fresh.map, `${label} map`);
+    assert.equal(actual.asOf, fresh.asOf, `${label} asOf`);
+    assert.deepEqual(actual.relative, fresh.relative, `${label} relative`);
+    assert.deepEqual(actual.checks, fresh.checks, `${label} checks`);
+    assert.deepEqual(actual.ledger, fresh.ledger, `${label} ledger`);
+    assert.deepEqual(Object.keys(actual), Object.keys(fresh), `${label} keys`);
+    assert.equal(Object.isFrozen(actual), true, `${label} frozen`);
+    assert.equal(Object.isFrozen(actual.params), true, `${label} params frozen`);
+    assert.equal(Object.isFrozen(actual.unbound), true, `${label} unbound frozen`);
+  };
+
+  const hostile = ["SPY", "a'b", "\\N", "'; DROP TABLE x; --", "café 😀\0\n\t", ""];
+  const codecs = ["row_binary", "arrow_uncompressed"] as const;
+  const nows = [undefined, "2026-10-15T12:34:56.789Z"] as const;
+
+  for (let i = 0; i < 80; i++) {
+    const p: Record<string, unknown> = {
+      from: `2026-10-0${1 + (i % 9)}T00:00:00Z`,
+      to: `2026-10-1${i % 9}T00:00:00Z`,
+      minPrice: `${Math.floor(random() * 500)}.${String(Math.floor(random() * 100)).padStart(2, "0")}`,
+      maxQty: i % 3 === 0 ? BigInt(100 + i) : 100 + i,
+      minScore: i % 5 === 0 ? -0 : random() * 10,
+    };
+    const symState = Math.floor(random() * 3);
+    const symArr = symState === 2
+      ? Array.from({ length: Math.floor(random() * 4) }, () => hostile[Math.floor(random() * hostile.length)]!)
+      : undefined;
+    if (symState === 1) p["symbols"] = undefined;
+    else if (symState === 2) p["symbols"] = symArr;
+
+    const tagState = Math.floor(random() * 3);
+    if (tagState === 1) p["tag"] = undefined;
+    else if (tagState === 2) p["tag"] = hostile[Math.floor(random() * hostile.length)]!;
+
+    const codec = codecs[i % codecs.length]!;
+    const rewrites = i % 4 !== 0;
+    const nowIso = nows[i % nows.length];
+    const nowNs = nowIso === undefined ? undefined : BigInt(Date.parse(nowIso)) * 1_000_000n;
+    const opts = { codec, rewrites, ...(nowIso === undefined ? {} : { now: nowIso }) };
+
+    const viaBind = i % 2 === 0 ? template.bind(p as never).sql(opts) : template.sql({ ...opts, params: p as never });
+    if (symArr) symArr.push("MUTATED_AFTER_COMPILE");
+    const freshBindings = new Map<string, unknown>(Object.entries(p));
+    if (symArr) freshBindings.set("symbols", symArr.slice(0, -1));
+    const fresh = compile(ir.root as never, sources, freshBindings, undefined, {
+      codec,
+      rewrites,
+      ...(nowNs === undefined ? {} : { now: nowNs }),
+    });
+    assertSameCompiled(viaBind, fresh, `iter ${i}`);
+  }
+
+  // Required param omitted vs bound to undefined vs bound to value, plus cached() quantize key isolation.
+  const baseP = { from: "2026-10-05T00:00:00Z", to: "2026-10-06T00:00:00Z", minPrice: "1.50", maxQty: 10, minScore: 0 };
+  const uncachedQ = template.bind(baseP).sql({ now: "2026-10-06T01:07:30Z" });
+  const cachedQ = template.cached("5m").bind(baseP).sql({ now: "2026-10-06T01:07:30Z" });
+  assert.notEqual(uncachedQ.asOf, cachedQ.asOf);
+  assert.notEqual(uncachedQ.planHash, cachedQ.planHash);
+  assert.equal(cachedQ.asOf, "2026-10-06T01:05:00Z");
+
+  // Override previously bound optional value back to undefined (omitted) and absent (flagged).
+  const boundOpt = template.bind({ ...baseP, symbols: ["AAPL"], tag: "desk" });
+  assert.equal(boundOpt.sql().sql.includes("IN {symbols:Array(String)}"), true);
+  assert.equal(boundOpt.bind({ symbols: undefined }).sql().sql.includes("IN {symbols:Array(String)}"), false);
+  const flaggedOpt = template.bind(baseP).sql();
+  assertSameCompiled(
+    flaggedOpt,
+    compile(ir.root as never, sources, new Map(Object.entries(baseP))),
+    "flagged optional",
+  );
+
+  // Error parity on cache hits (E-PARAM unknown + suggestion, E-TYPE null, E-TYPE non-array many, E-VALUE range, E-VALUE NaN).
+  const errorCases: [string, Record<string, unknown>][] = [
+    ["unknown param", { ...baseP, symblos: ["SPY"] }],
+    ["null required", { ...baseP, minPrice: null }],
+    ["null optional", { ...baseP, symbols: null }],
+    ["non-array many", { ...baseP, symbols: "SPY" }],
+    ["negative uint", { ...baseP, maxQty: -1 }],
+    ["NaN float", { ...baseP, minScore: Number.NaN }],
+    ["bad timestamp", { ...baseP, from: "not-a-timestamp" }],
+    ["bad decimal", { ...baseP, minPrice: "abc" }],
+  ];
+  // Warm template first so all error checks exercise the cache-hit path.
+  template.bind({ ...baseP, symbols: ["SPY"], tag: "a" }).sql();
+  for (const [label, badParams] of errorCases) {
+    let cachedErr: ChdfError | undefined;
+    let freshErr: ChdfError | undefined;
+    try { template.bind(badParams as never).sql(); } catch (e) { cachedErr = e as ChdfError; }
+    try { compile(ir.root as never, sources, new Map(Object.entries(badParams))); } catch (e) { freshErr = e as ChdfError; }
+    assert.ok(cachedErr instanceof ChdfError && freshErr instanceof ChdfError, `${label} must throw ChdfError`);
+    assert.equal(cachedErr.code, freshErr.code, `${label} code`);
+    assert.equal(cachedErr.message, freshErr.message, `${label} message`);
+    assert.equal(cachedErr.suggestion, freshErr.suggestion, `${label} suggestion`);
+    assert.equal(cachedErr.verb, freshErr.verb, `${label} verb`);
+    assert.deepEqual(cachedErr.path, freshErr.path, `${label} path`);
+  }
+
+  // Runtime check queries (unique, notNull, between, in, matches) keep exact check params across .bind() hits.
+  const checked = tbl
+    .filter((r) => [r.qty.ge(param("lo")), r.tag.eq(param.optional("tag"))])
+    .expect(
+      [
+        law.unique("symbol", "ts"),
+        law.notNull("qty"),
+        law.between("qty", { min: 1, max: 1000 }),
+        law.in("side", ["BUY", "SELL"]),
+        law.matches("tag", "^[a-z]+$"),
+      ],
+      { check: true },
+    );
+  const checkedIr = checked.toIR();
+  for (const p of [{ lo: 5, tag: "alpha" }, { lo: 42, tag: "beta" }, { lo: 99, tag: undefined }, { lo: 7 }]) {
+    assertSameCompiled(
+      checked.bind(p).sql(),
+      compile(checkedIr.root as never, sources, new Map(Object.entries(p))),
+      `checked ${JSON.stringify(p)}`,
+    );
+  }
+
+  // Defense-in-depth: even if internal trusted IR carries a reserved _chdf_chk0 param colliding with law.matches check,
+  // compileTemplate declines to cache it (template === undefined) so check SQL stays exact for both bound and unbound states.
+  const { compileTemplate } = await import("../src/bind.ts");
+  const collidingNode = {
+    kind: "expect",
+    source: {
+      kind: "filter",
+      source: { kind: "scan", database: "market", table: "tpl_cache_711", final: false },
+      predicates: [{ kind: "bin", op: "GTE", lhs: { kind: "col", name: "qty" }, rhs: { kind: "param", name: "_chdf_chk0" } }],
+    },
+    laws: [{ law: { kind: "matches", column: "tag", pattern: "^[a-z]+$" }, atLeast: "checked" }],
+  };
+  const cBoundRes = compileTemplate(collidingNode as never, sources, new Map([["_chdf_chk0", 10]]));
+  const cUnboundRes = compileTemplate(collidingNode as never, sources, new Map());
+  assert.equal(cBoundRes.template, undefined, "colliding _chdf_chk0 param must not be cached");
+  assert.equal(cUnboundRes.template, undefined, "colliding _chdf_chk0 param must not be cached");
+  assert.notEqual(cBoundRes.compiled.checks[0]!.sql, cUnboundRes.compiled.checks[0]!.sql);
+
+  // Bounded LRU eviction: 6 optional params -> 64+ distinct keys (> TEMPLATE_CACHE_LIMIT=32) all stay exact.
+  const manyOpt = tbl.filter((r) => [
+    r.tag.eq(param.optional("p0")),
+    r.tag.eq(param.optional("p1")),
+    r.tag.eq(param.optional("p2")),
+    r.tag.eq(param.optional("p3")),
+    r.tag.eq(param.optional("p4")),
+    r.tag.eq(param.optional("p5")),
+  ]);
+  const manyOptIr = manyOpt.toIR();
+  for (let mask = 0; mask < 64; mask++) {
+    const mp: Record<string, unknown> = {};
+    for (let b = 0; b < 6; b++) {
+      if ((mask >> b) & 1) mp[`p${b}`] = `v${b}_${mask}`;
+      else mp[`p${b}`] = undefined;
+    }
+    assertSameCompiled(
+      manyOpt.bind(mp as never).sql(),
+      compile(manyOptIr.root as never, sources, new Map(Object.entries(mp))),
+      `mask ${mask}`,
+    );
+  }
+});

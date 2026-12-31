@@ -12,14 +12,14 @@
 // parameter takes (S25); where an optional one may stand, and what the
 // bindings make of each (S26).
 
-import type { Advisory, Builtin, Codec, ColumnOrigin, Domain, Duration, FixedDuration, NodePath, TableInfo } from "../spec/contracts.ts";
+import type { Advisory, Builtin, Codec, ColumnOrigin, Domain, Duration, FixedDuration, NodePath, SourceMapEntry, TableInfo } from "../spec/contracts.ts";
 import { BUILTIN_BIND, builtinKeyEffect, hasBuiltin } from "./builtins.ts";
 import { attachErrorLocation, ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, catalogDictionaries, checkFunction, ident, resolveDictionary, serverFunctions, type Functions, type ResolvedDictionary } from "./classify.ts";
 import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, concat, concatWs, count, noNaN, nodeType, nthValue, ranking, rawFrom, serverCall, stringTest, when, widenedType, windowFunnel, type Grain, type Node } from "./expr.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { argByNonUnique, asofPicksUnique, atMostOneRow, ledgerOf, limitByTotal, limitTotal, meets, picksUnique, type Proof } from "./evidence.ts";
-import { branchPathOf, dedupeAdvisories } from "./format.ts";
+import { INSPECT, branchPathOf, dedupeAdvisories, formatCompiledSummary } from "./format.ts";
 import { DECLARED, Fr, after, factsOf, isInternalBoundLimit, listed, proofOf, runWithBinderLocation } from "./frame.ts";
 import { bareKeyCol, extractRefs } from "./infer.ts";
 import { catalogSources, described, observed, scanOrigins, stepOrigins } from "./info.ts";
@@ -27,7 +27,7 @@ import { typeOf } from "./load.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
 import { RULES, rewrite, testing } from "./rewrite.ts";
 import { derivedRoleAdvisories, isWithTotalsUnion, report, type Facts } from "./roles.ts";
-import { ROOT_PLACE, isApart, keep, mentions, placePath, print, quote, rawQuerySourceKey, rollupOmittedOf, sidesOf, slotType, sourceKey, stepPlace, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Place, type ResolvedDict, type Seen, type UserParam } from "./sql.ts";
+import { ROOT_PLACE, freezeParam, isApart, keep, mentions, placePath, print, quote, rawQuerySourceKey, rollupOmittedOf, sidesOf, slotType, sourceKey, stepPlace, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Place, type PrintCapture, type ResolvedDict, type Seen, type UserParam } from "./sql.ts";
 import { ANY, BOOL, castOneSide, comparable, fullKeyType, isNumeric, joinKeys, nullable, t, temporalCastRefusal, tupleHasNullable, unionColType, zoneOf, type RType } from "./types.ts";
 import { canonical, compareCanonical, compileSafeRegex, type Canonical } from "./value.ts";
 import cells from "../spec/data/cells.json" with { type: "json" };
@@ -2091,12 +2091,105 @@ class Binder {
   }
 }
 
-/**
- * Pass 1 (spec §10): the plan bound to the schemas of its tables and to its bindings, and typed. Every error a
- * plan can have is found here, with the code spec §13 names for it, and what has no lowering yet refuses here
- * by name. `advice`, when given, is filled with what `advise()` reports. It changes nothing that is bound.
- */
-export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, advice?: Advisory[], allowUnused = false, extraDicts?: readonly ResolvedDictionary[], initialCapped = false): Bound {
+/** Parameter schema and validation metadata extracted by Pass 1 for plan-template caching (#711). */
+export interface ParamSchema {
+  readonly user: ReadonlyMap<string, UserParam>;
+  readonly inlineParams: ReadonlyMap<string, string>;
+  readonly compared: ReadonlySet<string>;
+  readonly paramAt: ReadonlyMap<string, { readonly verb?: number; readonly place: Place; readonly advPlace: Place; readonly node?: PlanNode }>;
+  readonly optionalNames: readonly string[];
+}
+
+/** Compact collision-free presence signature for optional parameters (S26): 0=absent/flagged, 1=undefined/omitted, 2=bound. */
+export function optionalPresenceKey(optionalNames: readonly string[], bindings: ReadonlyMap<string, unknown>): string {
+  if (optionalNames.length === 0) return "";
+  let key = "";
+  for (let i = 0; i < optionalNames.length; i++) {
+    const name = optionalNames[i]!;
+    if (!bindings.has(name)) key += "0";
+    else if (bindings.get(name) === undefined) key += "1";
+    else key += "2";
+  }
+  return key;
+}
+
+function resolveBindings(
+  schema: ParamSchema,
+  bindings: ReadonlyMap<string, unknown>,
+  allowUnused: boolean,
+  onBound?: (
+    name: string,
+    info: UserParam,
+    value: BoundParam["value"],
+    loc: { readonly verb?: number; readonly place: Place; readonly advPlace: Place; readonly node?: PlanNode } | undefined,
+  ) => void,
+  freeze = false,
+): {
+  readonly omitted: Set<string>;
+  readonly flagged: Set<string>;
+  readonly params: BoundParam[];
+  readonly unbound: ParamInfo[];
+  readonly inlineCount: number;
+} {
+  const { user, inlineParams, compared, paramAt } = schema;
+  if (!allowUnused) {
+    for (const name of bindings.keys()) {
+      if (!user.has(name) && !inlineParams.has(name)) {
+        const near = nearest(name, [...user.keys(), ...inlineParams.keys()]);
+        fail("E-PARAM", `Unknown parameter ${JSON.stringify(name)}: the plan does not reference it (S26).`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
+      }
+    }
+  }
+  const omitted = new Set<string>();
+  const flagged = new Set<string>();
+  const params: BoundParam[] = [];
+  const unbound: ParamInfo[] = [];
+  const pushParam = (name: string, type: string, value: BoundParam["value"]): void => {
+    const p: BoundParam = { name, type, value };
+    params.push(freeze ? freezeParam(p) : p);
+  };
+  const pushUnbound = (info: ParamInfo): void => {
+    unbound.push(freeze ? Object.freeze(info) : info);
+  };
+  for (const [name, type] of inlineParams) {
+    const value = bindings.get(name);
+    if (value === undefined) pushUnbound({ name, type, required: true, many: false });
+    else pushParam(name, type, String(value));
+  }
+  const inlineCount = params.length;
+  for (const [name, info] of user) {
+    const value = bindings.get(name);
+    const what = `Parameter ${JSON.stringify(name)}`;
+    const loc = paramAt.get(name);
+    try {
+      if (value === null) fail("E-TYPE", `Cannot bind null to parameter ${JSON.stringify(name)}; test for NULL with isNull() instead (S26).`);
+      if (value === undefined) {
+        // Bound to `undefined`, an optional parameter is omitted here. Left unbound, it is omitted or not by whoever runs the query.
+        if (info.optional && bindings.has(name)) omitted.add(name);
+        else {
+          if (info.optional) flagged.add(name);
+          pushUnbound({ name, type: info.type, required: !info.optional, many: info.many });
+        }
+      } else if (info.many) {
+        if (!Array.isArray(value)) fail("E-TYPE", `${what} expects an array of values.`);
+        const items = (value as unknown[]).map((item) => canonical(item, info.rt, what));
+        for (const item of items) noNaN(item, info.rt, `Element of parameter ${JSON.stringify(name)}`);
+        pushParam(name, info.type, info.rt.kind === "float" ? bothZeros(items as string[]) : items);
+      } else {
+        const canon = canonical(value, info.rt, what);
+        pushParam(name, info.type, canon);
+        if (compared.has(name)) noNaN(canon, info.rt, what);
+      }
+      if (value !== undefined && onBound) onBound(name, info, params.at(-1)!.value, loc);
+    } catch (err) {
+      attachErrorLocation(err, loc?.verb, loc && placePath(loc.place));
+      throw err;
+    }
+  }
+  return { omitted, flagged, params, unbound, inlineCount };
+}
+
+function bindWithSchema(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, advice?: Advisory[], allowUnused = false, extraDicts?: readonly ResolvedDictionary[], initialCapped = false): { readonly bound: Bound; readonly schema: ParamSchema } {
   compiles(root, true);
   placesWindows(root);
   const adviceOrigins = advice ? new WeakMap<Advisory, string>() : undefined;
@@ -2130,58 +2223,32 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
   compiles(root, false, binder.uniqueOrdered);
   const { cols } = frame;
   const { user } = binder;
-  if (!allowUnused) {
-    for (const name of bindings.keys()) {
-      if (!user.has(name) && !binder.inlineParams.has(name)) {
-        const near = nearest(name, [...user.keys(), ...binder.inlineParams.keys()]);
-        fail("E-PARAM", `Unknown parameter ${JSON.stringify(name)}: the plan does not reference it (S26).`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
-      }
-    }
-  }
-  const omitted = new Set<string>();
-  const flagged = new Set<string>();
-  const params: BoundParam[] = [];
-  const unbound: ParamInfo[] = [];
-  for (const [name, type] of binder.inlineParams) {
-    const value = bindings.get(name);
-    if (value === undefined) unbound.push({ name, type, required: true, many: false });
-    else params.push({ name, type, value: String(value) });
-  }
+  const optionalNames: string[] = [];
   for (const [name, info] of user) {
-    const value = bindings.get(name);
-    const what = `Parameter ${JSON.stringify(name)}`;
-    const loc = binder.paramAt.get(name);
-    try {
-      if (value === null) fail("E-TYPE", `Cannot bind null to parameter ${JSON.stringify(name)}; test for NULL with isNull() instead (S26).`);
-      if (value === undefined) {
-        // Bound to `undefined`, an optional parameter is omitted here. Left unbound, it is omitted or not by whoever runs the query.
-        if (info.optional && bindings.has(name)) omitted.add(name);
-        else {
-          if (info.optional) flagged.add(name);
-          unbound.push({ name, type: info.type, required: !info.optional, many: info.many });
-        }
-      } else if (info.many) {
-        if (!Array.isArray(value)) fail("E-TYPE", `${what} expects an array of values.`);
-        const items = (value as unknown[]).map((item) => canonical(item, info.rt, what));
-        for (const item of items) noNaN(item, info.rt, `Element of parameter ${JSON.stringify(name)}`);
-        params.push({ name, type: info.type, value: info.rt.kind === "float" ? bothZeros(items as string[]) : items });
-      } else {
-        params.push({ name, type: info.type, value: canonical(value, info.rt, what) });
-        if (binder.compared.has(name)) noNaN(params.at(-1)!.value, info.rt, what);
-      }
-      if (value !== undefined) {
-        const val = params.at(-1)!.value;
-        const obsEntry = binder.paramObs.get(name);
-        binder.declared(info.rt, val, obsEntry?.list, undefined, undefined, false, obsEntry?.advPlace ?? loc?.advPlace, obsEntry?.node ?? loc?.node);
-        for (const check of binder.paramDomains.get(name) ?? []) {
-          binder.declared(info.rt, val, undefined, check.domain, check.op, true, check.advPlace, check.node);
-        }
-      }
-    } catch (err) {
-      attachErrorLocation(err, loc?.verb, loc && placePath(loc.place));
-      throw err;
-    }
+    if (info.optional) optionalNames.push(name);
   }
+  optionalNames.sort();
+  const schema: ParamSchema = Object.freeze({
+    user,
+    inlineParams: binder.inlineParams,
+    compared: binder.compared,
+    paramAt: binder.paramAt,
+    optionalNames: Object.freeze(optionalNames),
+  });
+  const { omitted, flagged, params, unbound } = resolveBindings(
+    schema,
+    bindings,
+    allowUnused,
+    advice
+      ? (name, info, val, loc) => {
+          const obsEntry = binder.paramObs.get(name);
+          binder.declared(info.rt, val, obsEntry?.list, undefined, undefined, false, obsEntry?.advPlace ?? loc?.advPlace, obsEntry?.node ?? loc?.node);
+          for (const check of binder.paramDomains.get(name) ?? []) {
+            binder.declared(info.rt, val, undefined, check.domain, check.op, true, check.advPlace, check.node);
+          }
+        }
+      : undefined,
+  );
   if (advice) {
     for (const entry of proof.entries) {
       if (entry.source !== "model") continue;
@@ -2210,7 +2277,19 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
     advisePlan(root, sources, advice, omitted, flagged, binder.seen, undefined, initialCapped, [], adviceOrigins, structIds);
     dedupeAdvisories(advice, adviceOrigins);
   }
-  return { root, sources, cols, user, omitted, flagged, params, unbound, facts: factsOf(frame), proof, seen: binder.seen, pendingChecks: binder.pendingChecks, fallbackTieBreak: binder.fallbackTieBreak, dicts: binder.dicts };
+  return {
+    bound: { root, sources, cols, user, omitted, flagged, params, unbound, facts: factsOf(frame), proof, seen: binder.seen, pendingChecks: binder.pendingChecks, fallbackTieBreak: binder.fallbackTieBreak, dicts: binder.dicts },
+    schema,
+  };
+}
+
+/**
+ * Pass 1 (spec §10): the plan bound to the schemas of its tables and to its bindings, and typed. Every error a
+ * plan can have is found here, with the code spec §13 names for it, and what has no lowering yet refuses here
+ * by name. `advice`, when given, is filled with what `advise()` reports. It changes nothing that is bound.
+ */
+export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, advice?: Advisory[], allowUnused = false, extraDicts?: readonly ResolvedDictionary[], initialCapped = false): Bound {
+  return bindWithSchema(root, sources, bindings, advice, allowUnused, extraDicts, initialCapped).bound;
 }
 
 const EWM_LARGE_ROWS = 100_000n;
@@ -3809,6 +3888,29 @@ export function bothZeros(items: readonly string[]): readonly string[] {
   return out;
 }
 
+const CHK_PARAM_RE = /^_chdf_chk\d+$/;
+
+interface CompiledCheckTemplate {
+  readonly law: PendingCheckSpec["laws"][number];
+  readonly sql: string;
+  readonly join?: { readonly side: "left" | "right"; readonly keys: readonly string[] };
+  readonly printerParams: readonly BoundParam[];
+  readonly relativeResolved: readonly BoundParam[];
+  readonly inlineOrder: readonly string[];
+  readonly userOrder: readonly string[];
+  readonly extraParams: readonly BoundParam[];
+}
+
+/** Reusable compiled plan template independent of bound parameter values (Wave C2, #711). */
+export interface CompiledPlanTemplate {
+  readonly schema: ParamSchema;
+  readonly compiled: Compiled;
+  readonly printerParams: readonly BoundParam[];
+  readonly relativeResolved: readonly BoundParam[];
+  readonly checks: readonly CompiledCheckTemplate[];
+  readonly hasNoParams: boolean;
+}
+
 /** Compile each pending `expect(..., { check: true })` and `join({ validate: true })` into a runtime check query (§8.3, §8.4, decision 0049). */
 function compileChecks(
   pending: readonly PendingCheckSpec[],
@@ -3816,16 +3918,68 @@ function compileChecks(
   bindings: ReadonlyMap<string, unknown>,
   quantize: FixedDuration | undefined,
   options: { readonly rewrites?: boolean; readonly now?: bigint; readonly codec: Codec; readonly dicts?: readonly ResolvedDictionary[] },
-): readonly CompiledCheck[] {
-  if (!pending.length) return [];
-  const subCache = new Map<PlanNode, Compiled>();
+  checkTemplatesOut?: CompiledCheckTemplate[],
+): { readonly checks: readonly CompiledCheck[]; readonly cacheable: boolean } {
+  if (!pending.length) return { checks: [], cacheable: true };
+  interface SubEntry {
+    readonly compiled: Compiled;
+    readonly schema: ParamSchema;
+    readonly capture?: PrintCapture;
+    readonly inlineOrder: readonly string[];
+    readonly userOrder: readonly string[];
+    readonly hasChkParam: boolean;
+  }
+  const subCache = new Map<PlanNode, SubEntry>();
   const checks: CompiledCheck[] = [];
+  let cacheable = true;
   for (const spec of pending) {
-    let sub = subCache.get(spec.source);
-    if (!sub) {
-      sub = compile(spec.source, sources, bindings, quantize, { ...options, skipChecks: true, allowUnused: true });
-      subCache.set(spec.source, sub);
+    let entry = subCache.get(spec.source);
+    if (!entry) {
+      const subCapture: PrintCapture | undefined = checkTemplatesOut
+        ? { printerParams: [], relativeResolved: [] }
+        : undefined;
+      const { compiled, schema } = compileCore(
+        spec.source,
+        sources,
+        bindings,
+        quantize,
+        { ...options, skipChecks: true, allowUnused: true },
+        subCapture,
+      );
+      const inlineOrder = checkTemplatesOut ? Object.freeze([...schema.inlineParams.keys()]) : [];
+      const userOrder = checkTemplatesOut ? Object.freeze([...schema.user.keys()]) : [];
+      const hasChkParam = checkTemplatesOut
+        ? inlineOrder.some((n) => CHK_PARAM_RE.test(n)) || userOrder.some((n) => CHK_PARAM_RE.test(n))
+        : false;
+      entry = { compiled, schema, ...(subCapture ? { capture: subCapture } : {}), inlineOrder, userOrder, hasChkParam };
+      subCache.set(spec.source, entry);
     }
+    const sub = entry.compiled;
+    const recordCheck = (
+      law: PendingCheckSpec["laws"][number],
+      sql: string,
+      params: readonly BoundParam[],
+      extraParams: readonly BoundParam[],
+      join?: { readonly side: "left" | "right"; readonly keys: readonly string[] },
+    ): void => {
+      checks.push(Object.freeze({ law, sql, params, ...(join ? { join } : {}) }));
+      if (checkTemplatesOut) {
+        if (entry!.hasChkParam && (law.kind === "between" || law.kind === "in" || law.kind === "matches")) {
+          // Extra check param names (_chdf_chk0, _chdf_chk1, ...) depend on whether the colliding user param is bound.
+          cacheable = false;
+        }
+        checkTemplatesOut.push(Object.freeze({
+          law,
+          sql,
+          ...(join ? { join } : {}),
+          printerParams: entry!.capture!.printerParams,
+          relativeResolved: entry!.capture!.relativeResolved,
+          inlineOrder: entry!.inlineOrder,
+          userOrder: entry!.userOrder,
+          extraParams: Object.freeze(extraParams),
+        }));
+      }
+    };
     for (const law of spec.laws) {
       if (law.kind === "unique") {
         const keyRefs = law.keys.map((k) => `_chdf_chk.${quote(k)}`);
@@ -3833,11 +3987,11 @@ function compileChecks(
           ? ` WHERE ${keyRefs.map((r) => `(${r} IS NOT NULL)`).join(" AND ")}`
           : "";
         const sql = `SELECT toUInt64(count()) AS _chdf_bad FROM (SELECT 1 FROM (${sub.sql}) AS _chdf_chk${notNullWhere} GROUP BY ${keyRefs.join(", ")} HAVING count() > 1 LIMIT 1) AS _chdf_dup`;
-        checks.push(Object.freeze({ law, sql, params: sub.params, ...(spec.join ? { join: spec.join } : {}) }));
+        recordCheck(law, sql, sub.params, [], spec.join);
       } else if (law.kind === "notNull") {
         const pred = law.columns.map((c) => `(_chdf_chk.${quote(c)} IS NULL)`).join(" OR ");
         const sql = `SELECT toUInt64(count()) AS _chdf_bad FROM (SELECT 1 FROM (${sub.sql}) AS _chdf_chk WHERE ${pred} LIMIT 1) AS _chdf_nul`;
-        checks.push(Object.freeze({ law, sql, params: sub.params }));
+        recordCheck(law, sql, sub.params, []);
       } else if (law.kind === "between") {
         const usedNames = new Set(sub.params.map((p) => p.name));
         let seq = 0;
@@ -3893,13 +4047,7 @@ function compileChecks(
         }
         const pred = `(${colRef} IS NOT NULL) AND NOT coalesce((${conds.join(" AND ")}), 0)`;
         const sql = `SELECT toUInt64(count()) AS _chdf_bad FROM (SELECT 1 FROM (${sub.sql}) AS _chdf_chk WHERE ${pred} LIMIT 1) AS _chdf_rng`;
-        checks.push(
-          Object.freeze({
-            law,
-            sql,
-            params: Object.freeze([...sub.params, ...extraParams]),
-          }),
-        );
+        recordCheck(law, sql, Object.freeze([...sub.params, ...extraParams]), extraParams);
       } else if (law.kind === "in") {
         const usedNames = new Set(sub.params.map((p) => p.name));
         let seq = 0;
@@ -3938,14 +4086,14 @@ function compileChecks(
           ? `(${colRef} IS NOT NULL)`
           : `(${colRef} IS NOT NULL) AND NOT coalesce((${cmpCol} IN {${pIn}:${arrType}}), 0)`;
         const sql = `SELECT toUInt64(count()) AS _chdf_bad FROM (SELECT 1 FROM (${sub.sql}) AS _chdf_chk WHERE ${pred} LIMIT 1) AS _chdf_in`;
-        checks.push(
-          Object.freeze({
-            law,
-            sql,
-            params: items.length === 0
-              ? sub.params
-              : Object.freeze([...sub.params, Object.freeze({ name: pIn, type: arrType, value: Object.freeze(items) })]),
-          }),
+        const extraParams: BoundParam[] = items.length === 0
+          ? []
+          : [Object.freeze({ name: pIn, type: arrType, value: Object.freeze(items) })];
+        recordCheck(
+          law,
+          sql,
+          items.length === 0 ? sub.params : Object.freeze([...sub.params, ...extraParams]),
+          extraParams,
         );
       } else if (law.kind === "matches") {
         const usedNames = new Set(sub.params.map((p) => p.name));
@@ -3958,39 +4106,38 @@ function compileChecks(
         const textRef = baseText.includes("FixedString(") ? `toString(${colRef})` : colRef;
         const pred = `(${colRef} IS NOT NULL) AND NOT coalesce(match(${textRef}, {${pPat}:String}), 0)`;
         const sql = `SELECT toUInt64(count()) AS _chdf_bad FROM (SELECT 1 FROM (${sub.sql}) AS _chdf_chk WHERE ${pred} LIMIT 1) AS _chdf_rx`;
-        checks.push(
-          Object.freeze({
-            law,
-            sql,
-            params: Object.freeze([...sub.params, Object.freeze({ name: pPat, type: "String", value: law.pattern })]),
-          }),
-        );
+        const extraParams: BoundParam[] = [Object.freeze({ name: pPat, type: "String", value: law.pattern })];
+        recordCheck(law, sql, Object.freeze([...sub.params, ...extraParams]), extraParams);
       }
     }
   }
-  return checks;
+  return { checks, cacheable };
 }
 
 export const isDefaultCompiler = (): boolean => !isApart() && testing.rules === undefined;
 
-/**
- * The whole compiler: pass 1, pass 2 unless `rewrites` is false, and the SQL of what they give (spec §10). Every plan pass 1 binds
- * has a lowering, so nothing refuses after it but the kernel, which refuses a rewrite that changed what none may (`confirm`).
- */
-export function compile(
+function compileCore(
   root: PlanNode,
   sources: ReadonlyMap<string, readonly Col[]>,
   bindings: ReadonlyMap<string, unknown>,
   quantize?: FixedDuration,
   options?: { readonly rewrites?: boolean; readonly now?: bigint; readonly codec?: Codec; readonly skipChecks?: boolean; readonly allowUnused?: boolean; readonly dicts?: readonly ResolvedDictionary[] },
-): Compiled {
+  capture?: PrintCapture,
+  checkTemplatesOut?: CompiledCheckTemplate[],
+): { readonly compiled: Compiled; readonly schema: ParamSchema; readonly cacheable: boolean } {
   const now = options?.now;
   const codec = options?.codec ?? "row_binary";
-  const bound = bind(root, sources, bindings, undefined, options?.allowUnused === true, options?.dicts);
-  const checks = options?.skipChecks
-    ? []
-    : compileChecks(bound.pendingChecks, sources, bindings, quantize, { rewrites: options?.rewrites, now, codec, dicts: options?.dicts });
-  if (options?.rewrites === false) return print(bound, quantize, undefined, now, codec, checks, undefined, false);
+  const { bound, schema } = bindWithSchema(root, sources, bindings, undefined, options?.allowUnused === true, options?.dicts);
+  const { checks, cacheable } = options?.skipChecks
+    ? { checks: [] as readonly CompiledCheck[], cacheable: true }
+    : compileChecks(bound.pendingChecks, sources, bindings, quantize, { rewrites: options?.rewrites, now, codec, dicts: options?.dicts }, checkTemplatesOut);
+  if (options?.rewrites === false) {
+    return {
+      compiled: print(bound, quantize, undefined, now, codec, checks, undefined, false, capture),
+      schema,
+      cacheable,
+    };
+  }
   // The kernel binds what pass 2 gave, as it bound what it was given, and confirms what a result-preserving rewrite cannot change.
   // Pass 2 reads only parts of a plan pass 1 bound, and what it made: whatever refuses on the way is a refusal of what it made.
   // A rule asks what pass 1 found, and is never answered by binding a part of the plan again: under other rules than the plan's,
@@ -4037,9 +4184,120 @@ export function compile(
     if (!(error instanceof ChdfError) || error.code === "E-INTERNAL") throw error;
     return fail("E-INTERNAL", `Rewrite pass produced an invalid plan rejected by the binder: ${error.message}`, { suggestion: fixFor("E-INTERNAL") });
   }
-  if (again === bound) return print(bound, quantize, undefined, now, codec, checks, rewritten.live, true);
+  if (again === bound) {
+    return {
+      compiled: print(bound, quantize, undefined, now, codec, checks, rewritten.live, true, capture),
+      schema,
+      cacheable,
+    };
+  }
   confirm(bound, again);
-  return print(again, quantize, { bound, origin: rewritten.origin }, now, codec, checks, rewritten.live, true);
+  return {
+    compiled: print(again, quantize, { bound, origin: rewritten.origin }, now, codec, checks, rewritten.live, true, capture),
+    schema,
+    cacheable,
+  };
+}
+
+/**
+ * The whole compiler: pass 1, pass 2 unless `rewrites` is false, and the SQL of what they give (spec §10). Every plan pass 1 binds
+ * has a lowering, so nothing refuses after it but the kernel, which refuses a rewrite that changed what none may (`confirm`).
+ */
+export function compile(
+  root: PlanNode,
+  sources: ReadonlyMap<string, readonly Col[]>,
+  bindings: ReadonlyMap<string, unknown>,
+  quantize?: FixedDuration,
+  options?: { readonly rewrites?: boolean; readonly now?: bigint; readonly codec?: Codec; readonly skipChecks?: boolean; readonly allowUnused?: boolean; readonly dicts?: readonly ResolvedDictionary[] },
+): Compiled {
+  return compileCore(root, sources, bindings, quantize, options).compiled;
+}
+
+/** Compile once and capture a reusable `CompiledPlanTemplate` for repeated `.bind()` calls (Wave C2, #711). */
+export function compileTemplate(
+  root: PlanNode,
+  sources: ReadonlyMap<string, readonly Col[]>,
+  bindings: ReadonlyMap<string, unknown>,
+  quantize?: FixedDuration,
+  options?: { readonly rewrites?: boolean; readonly now?: bigint; readonly codec?: Codec; readonly dicts?: readonly ResolvedDictionary[] },
+): { readonly compiled: Compiled; readonly template?: CompiledPlanTemplate } {
+  const capture: PrintCapture = { printerParams: [], relativeResolved: [] };
+  const checkTemplates: CompiledCheckTemplate[] = [];
+  const { compiled, schema, cacheable } = compileCore(root, sources, bindings, quantize, options, capture, checkTemplates);
+  if (!cacheable) return { compiled };
+  const template: CompiledPlanTemplate = Object.freeze({
+    schema,
+    compiled,
+    printerParams: capture.printerParams,
+    relativeResolved: capture.relativeResolved,
+    checks: Object.freeze(checkTemplates),
+    hasNoParams: schema.user.size === 0 && schema.inlineParams.size === 0,
+  });
+  return { compiled, template };
+}
+
+/**
+ * Validate and canonicalize only bound parameter values against a cached `CompiledPlanTemplate`,
+ * returning a fresh frozen `Compiled` result matching unmemoized `compile()` byte-for-byte (S25, S26, L10, L15).
+ */
+export function instantiateTemplate(tpl: CompiledPlanTemplate, bindings: ReadonlyMap<string, unknown>): Compiled {
+  if (tpl.hasNoParams && bindings.size === 0 && tpl.checks.length === 0) return tpl.compiled;
+  const { params, unbound, inlineCount } = resolveBindings(tpl.schema, bindings, false, undefined, true);
+  const base = tpl.compiled;
+  let checks: readonly CompiledCheck[] = base.checks;
+  if (tpl.checks.length > 0) {
+    const inlineBound = new Map<string, BoundParam>();
+    for (let i = 0; i < inlineCount; i++) inlineBound.set(params[i]!.name, params[i]!);
+    const userBound = new Map<string, BoundParam>();
+    for (let i = inlineCount; i < params.length; i++) userBound.set(params[i]!.name, params[i]!);
+    const rebuilt: CompiledCheck[] = [];
+    for (let i = 0; i < tpl.checks.length; i++) {
+      const ct = tpl.checks[i]!;
+      const checkParams: BoundParam[] = [];
+      for (let j = 0; j < ct.printerParams.length; j++) checkParams.push(ct.printerParams[j]!);
+      for (let j = 0; j < ct.inlineOrder.length; j++) {
+        const p = inlineBound.get(ct.inlineOrder[j]!);
+        if (p) checkParams.push(p);
+      }
+      for (let j = 0; j < ct.userOrder.length; j++) {
+        const p = userBound.get(ct.userOrder[j]!);
+        if (p) checkParams.push(p);
+      }
+      for (let j = 0; j < ct.relativeResolved.length; j++) checkParams.push(ct.relativeResolved[j]!);
+      for (let j = 0; j < ct.extraParams.length; j++) checkParams.push(ct.extraParams[j]!);
+      rebuilt.push(Object.freeze({
+        law: ct.law,
+        sql: ct.sql,
+        params: Object.freeze(checkParams),
+        ...(ct.join ? { join: ct.join } : {}),
+      }));
+    }
+    checks = Object.freeze(rebuilt);
+  }
+  const outParams = tpl.printerParams.length === 0 && tpl.relativeResolved.length === 0
+    ? Object.freeze(params)
+    : Object.freeze([...tpl.printerParams, ...params, ...tpl.relativeResolved]);
+  const out: Compiled = {
+    planHash: base.planHash,
+    irVersion: base.irVersion,
+    compilerVersion: base.compilerVersion,
+    sql: base.sql,
+    wireSql: base.wireSql,
+    codec: base.codec,
+    params: outParams,
+    unbound: Object.freeze(unbound),
+    settings: base.settings,
+    opaque: base.opaque,
+    get map(): readonly SourceMapEntry[] {
+      return base.map;
+    },
+    ...(base.asOf === undefined ? {} : { asOf: base.asOf }),
+    relative: base.relative,
+    checks,
+    ledger: base.ledger,
+  };
+  Object.defineProperty(out, INSPECT, { value: () => formatCompiledSummary(out) });
+  return Object.freeze(out);
 }
 
 /**

@@ -94,7 +94,7 @@ function measure(
 
 // ---- Frame builders ---------------------------------------------------------
 
-function makeReadmeFrame() {
+function makeReadmeTemplate() {
   const trades = tableRef("market", "trades", {
     symbol: t.LowCardinality(t.String),
     side: t.Enum("BUY", "SELL"),
@@ -113,8 +113,11 @@ function makeReadmeFrame() {
       trades: count(),
       volume: r.qty.sum(),
       vwap: r.price.mul(r.qty).sum().div(r.qty.sum()),
-    }))
-    .bind({ from: "2026-10-05T00:00:00Z", to: "2026-10-06T00:00:00Z", symbols: undefined });
+    }));
+}
+
+function makeReadmeFrame() {
+  return makeReadmeTemplate().bind({ from: "2026-10-05T00:00:00Z", to: "2026-10-06T00:00:00Z", symbols: undefined });
 }
 
 function makeWide200Frame() {
@@ -329,8 +332,27 @@ for (let off = 0; off < decodeData.arrowBytes.byteLength; off += 65_536) {
   arrowChunks64k.push(decodeData.arrowBytes.subarray(off, Math.min(off + 65_536, decodeData.arrowBytes.byteLength)));
 }
 
+const readmeTemplate = makeReadmeTemplate();
+const readmeBindSets = [
+  { from: "2026-10-05T00:00:00Z", to: "2026-10-06T00:00:00Z", symbols: undefined },
+  { from: "2026-10-07T00:00:00Z", to: "2026-10-08T00:00:00Z", symbols: undefined },
+  { from: "2026-10-09T00:00:00Z", to: "2026-10-10T00:00:00Z", symbols: ["SPY", "QQQ"] },
+  { from: "2026-10-11T00:00:00Z", to: "2026-10-12T00:00:00Z", symbols: ["NVDA", "AAPL", "MSFT"] },
+];
+// Warm both optional-presence variants (omitted vs bound).
+readmeTemplate.bind(readmeBindSets[0]!).sql({ codec: "arrow_uncompressed" });
+readmeTemplate.bind(readmeBindSets[2]!).sql({ codec: "arrow_uncompressed" });
+
 const results: BenchRow[] = [
   ...runCompileBench("compile/readme", makeReadmeFrame, quickMode ? 12 : 30, 15),
+  measure(
+    "Compile parameterized template (.bind per call)",
+    "compile",
+    3,
+    15,
+    quickMode ? 500 : 2_000,
+    (_s, op) => readmeTemplate.bind(readmeBindSets[op & 3]!).sql({ codec: "arrow_uncompressed" }).sql.length,
+  ),
   ...runCompileBench("compile/wide-200", makeWide200Frame, quickMode ? 8 : 20, 15),
   ...runCompileBench("compile/pack-qf", makeQfFrame, quickMode ? 10 : 25, 15),
   ...runCompileBench("compile/pack-analytics", makeAnalyticsFrame, quickMode ? 10 : 25, 15),

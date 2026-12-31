@@ -66,6 +66,7 @@ function float(value: unknown, rt: RType, what: string): string {
   return Object.is(n, -0) ? "-0" : String(n);
 }
 
+const POW10: readonly bigint[] = [1n, 10n, 100n, 1_000n, 10_000n, 100_000n, 1_000_000n, 10_000_000n, 100_000_000n, 1_000_000_000n];
 const INSTANT = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:?\d{2})?$/;
 
 /** Ticks since the epoch at the type's precision. A string must carry a zone designator (S15). */
@@ -74,7 +75,7 @@ function instant(value: unknown, rt: RType, what: string): string {
   // `DateTime` is unsigned 32-bit seconds and `DateTime64` signed 64-bit ticks. Past either the server saturates, and
   // it clamps a text outside the range without a word, so the refusal is made here. An instant is sent as text with a
   // four-digit year (src/wire.ts), so a `DateTime64` is also held to the years 1 to 9999.
-  const second = 10n ** BigInt(rt.precision ?? 0);
+  const second = POW10[rt.precision ?? 0] ?? 10n ** BigInt(rt.precision ?? 0);
   const least = (a: bigint, b: bigint): bigint => (a < b ? a : b);
   const [min, max] = rt.text.startsWith("DateTime64") ? [-least(1n << 63n, 62_135_596_800n * second), least((1n << 63n) - 1n, 253_402_300_800n * second - 1n)] : [0n, (1n << 32n) - 1n];
   if (ticks < min || ticks > max) fail("E-TYPE", `${show(value)} is outside the range of ${rt.text}.`);
@@ -83,7 +84,7 @@ function instant(value: unknown, rt: RType, what: string): string {
 
 function instantTicks(value: unknown, rt: RType, what: string): bigint {
   const precision = rt.precision ?? 0;
-  const scale = 10n ** BigInt(precision);
+  const scale = POW10[precision] ?? 10n ** BigInt(precision);
   if (isInstantValue(value)) {
     const scaled = scaleInstantTicksExact(value.ticks, value.precision, precision);
     if (scaled === undefined) {
@@ -119,13 +120,26 @@ function instantTicks(value: unknown, rt: RType, what: string): bigint {
       suggestion: `Append "Z" for UTC, e.g. ${JSON.stringify(`${value}Z`)}.`,
     });
   }
-  // `Date.UTC` reads a year from 0 to 99 as 1900 to 1999, so the date is set with the year in full (issue #140).
-  const utc = new Date(Date.UTC(2000, 0, 1, +h!, +mi!, +s)).setUTCFullYear(+y!, +mo! - 1, +d!);
-  if (!Number.isFinite(utc) || new Date(utc).toISOString().slice(0, 19) !== `${y}-${mo}-${d}T${h}:${mi}:${s}`) {
+  // Exact Gregorian calendar check + Howard Hinnant's days-from-civil (handles years 0000..9999 without Date allocation).
+  const yy = +y!;
+  const moNum = +mo!;
+  const dd = +d!;
+  const hh = +h!;
+  const miNum = +mi!;
+  const ss = +s;
+  const leap = (yy % 4 === 0 && yy % 100 !== 0) || yy % 400 === 0;
+  const dim = moNum === 2 ? (leap ? 29 : 28) : (moNum === 4 || moNum === 6 || moNum === 9 || moNum === 11 ? 30 : 31);
+  if (moNum < 1 || moNum > 12 || dd < 1 || dd > dim || hh > 23 || miNum > 59 || ss > 59) {
     fail("E-TYPE", `${show(value)} is not a calendar date and time.`);
   }
+  const adjY = yy - (moNum <= 2 ? 1 : 0);
+  const era = Math.floor(adjY / 400);
+  const yoe = adjY - era * 400;
+  const doy = Math.floor((153 * (moNum + (moNum > 2 ? -3 : 9)) + 2) / 5) + dd - 1;
+  const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
+  const utcSeconds = (era * 146_097 + doe - 719_468) * 86_400 + hh * 3600 + miNum * 60 + ss;
   const offsetMinutes = zone === "Z" ? 0 : (zone[0] === "-" ? -1 : 1) * (+zone.slice(1, 3) * 60 + +zone.slice(-2));
-  const seconds = BigInt(utc / 1000) - BigInt(offsetMinutes * 60);
+  const seconds = BigInt(utcSeconds) - BigInt(offsetMinutes * 60);
   if (fraction.length > precision && /[1-9]/.test(fraction.slice(precision))) {
     const needed = Math.min(9, fraction.replace(/0+$/, "").length);
     fail("E-TYPE", `${show(value)} has more precision than ${rt.text}.`, {

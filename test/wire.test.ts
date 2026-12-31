@@ -1315,3 +1315,78 @@ test("L8/wire [fixture]: #659 wireParams() and paramText() encode nested 2D/3D n
   assert.equal(paramText(wp["m3"]), "[[[1,NULL]],[]]");
   assert.equal(paramText(wp["sm"]), "[['a\\'b','c\\\\d'],[]]");
 });
+
+test("L8/wire [fixture]: encodeHttpRequest skips encodeURIComponent on oversized payloads and paramsInBody while keeping exact 4096-byte boundary behavior (#711)", async () => {
+  const baseUrl = validateBaseUrl("http://127.0.0.1:8123");
+  const prefixLen = "http://127.0.0.1:8123/?param_s=".length;
+  const origEncode = globalThis.encodeURIComponent;
+  let encodeCalls = 0;
+  let encodedChars = 0;
+  globalThis.encodeURIComponent = ((value: string | number | boolean) => {
+    encodeCalls++;
+    encodedChars += String(value).length;
+    return origEncode(value);
+  }) as typeof encodeURIComponent;
+  try {
+    // 1. Massive oversized inline tuple payload takes multipart without calling encodeURIComponent at all.
+    encodeCalls = 0;
+    encodedChars = 0;
+    const huge = "x".repeat(128_000);
+    const hugeReq = await encodeHttpRequest({ baseUrl, sql: "SELECT {s:String}", params: { s: huge } });
+    assert.equal(hugeReq.multipart, true);
+    assert.equal(encodeCalls, 0, "oversized payload must skip encodeURIComponent completely");
+    assert.equal((hugeReq.body as FormData).get("param_s"), huge);
+
+    // 2. Oversized payload with hoisted queryId encodes only the short queryId, never the huge param.
+    encodeCalls = 0;
+    encodedChars = 0;
+    const hugeWithId = await encodeHttpRequest({ baseUrl, sql: "SELECT {s:String}", params: { s: huge }, queryId: "q1" });
+    assert.equal(hugeWithId.multipart, true);
+    assert.equal(encodeCalls, 1);
+    assert.equal(encodedChars, 2);
+
+    // 3. paramsInBody: true skips encodeURIComponent on pairs even for small params.
+    encodeCalls = 0;
+    const bodyReq = await encodeHttpRequest({ baseUrl, sql: "SELECT {s:String}", params: { s: "small" }, paramsInBody: true });
+    assert.equal(bodyReq.multipart, true);
+    assert.equal(encodeCalls, 0);
+
+    // 4. Exact boundary: raw length === MULTIPART_THRESHOLD (4096) all unreserved ASCII -> stays inline POST (multipart: false).
+    encodeCalls = 0;
+    const exactFit = "a".repeat(MULTIPART_THRESHOLD - prefixLen);
+    const fitReq = await encodeHttpRequest({ baseUrl, sql: "SELECT {s:String}", params: { s: exactFit } });
+    assert.equal(fitReq.multipart, false);
+    assert.equal(fitReq.url.length, MULTIPART_THRESHOLD);
+    assert.ok(encodeCalls > 0);
+
+    // 5. Exact boundary: raw length === MULTIPART_THRESHOLD (4096) with one space -> encoded 4098 > 4096 -> switches to multipart.
+    encodeCalls = 0;
+    const rawFitWithSpace = "a".repeat(MULTIPART_THRESHOLD - prefixLen - 1) + " ";
+    const spaceReq = await encodeHttpRequest({ baseUrl, sql: "SELECT {s:String}", params: { s: rawFitWithSpace } });
+    assert.equal(spaceReq.multipart, true);
+    assert.ok(encodeCalls > 0);
+
+    // 6. Exact boundary: raw length === MULTIPART_THRESHOLD + 1 (4097) -> skips encodeURIComponent immediately.
+    encodeCalls = 0;
+    const oneOver = "a".repeat(MULTIPART_THRESHOLD - prefixLen + 1);
+    const overReq = await encodeHttpRequest({ baseUrl, sql: "SELECT {s:String}", params: { s: oneOver } });
+    assert.equal(overReq.multipart, true);
+    assert.equal(encodeCalls, 0);
+
+    // 7. Raw length below threshold with many percent-encoded bytes -> encoded length exceeds threshold -> multipart.
+    encodeCalls = 0;
+    const manySpaces = " ".repeat(1500);
+    const encOverReq = await encodeHttpRequest({ baseUrl, sql: "SELECT {s:String}", params: { s: manySpaces } });
+    assert.equal(encOverReq.multipart, true);
+    assert.ok(encodeCalls > 0);
+
+    // 8. Astral UTF-16 surrogate pairs exceeding threshold in raw length -> skips encodeURIComponent safely.
+    encodeCalls = 0;
+    const emojiOver = "😀".repeat(2100);
+    const emojiReq = await encodeHttpRequest({ baseUrl, sql: "SELECT {s:String}", params: { s: emojiOver } });
+    assert.equal(emojiReq.multipart, true);
+    assert.equal(encodeCalls, 0);
+  } finally {
+    globalThis.encodeURIComponent = origEncode;
+  }
+});
