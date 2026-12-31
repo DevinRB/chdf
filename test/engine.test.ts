@@ -12414,9 +12414,22 @@ test("L4, L5, L8, L9, S2, S26 [fixture]: (#717) live sealed JSON/NDJSON REST, st
       ];
       for (const settings of settingsList) {
         if (!serverUrl) {
-          // Run via embedded chdb helper for non-HTTP runs.
-          const cr = db.query(`${tableRef(dbName, "counters", { service: t.String, timestamp: t.DateTime64(3, "UTC"), value: t.Float64 }).withRoles({ entityKeys: ["service"], eventTime: "timestamp", uniqueOrder: true }).pipe(counterRate({ by: "service" })).sortBy("timestamp").sql().sql}`);
-          assert.equal(cr.length, 3);
+          // Run via connected embedded chdb transport so bound parameters are passed (L8).
+          const cr = await conn.attach(
+            tableRef(dbName, "counters", { service: t.String, timestamp: t.DateTime64(3, "UTC"), value: t.Float64 })
+              .withRoles({ entityKeys: ["service"], eventTime: "timestamp", uniqueOrder: true })
+              .pipe(counterRate({ by: "service" }))
+              .sortBy("timestamp"),
+          ).collect();
+          assert.equal(cr.numRows, 3);
+          const p1 = await conn.attach(itemsRef.sortBy("ts", "id").limit(2)).collect();
+          assert.equal(p1.numRows, 2);
+          const c1 = p1.nextCursor(["ts", "id"])!;
+          const d1 = decodeCursor(c1);
+          assert.equal(d1["id"], 9007199254740994n);
+          const p2 = await conn.attach(itemsRef.sortBy("ts", "id").after(d1 as never).limit(2)).collect();
+          assert.equal(p2.numRows, 2);
+          assert.deepEqual(p2.col("id").toArray(), [9007199254740995n, 9007199254740996n]);
           break;
         }
         const opt = settings ? { settings } : {};
