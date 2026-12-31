@@ -1779,3 +1779,59 @@ test("L10, L15 [fixture]: (#717) analytics.userPaths and analytics.cohortLtv wor
   assert.throws(() => userPaths(evRef, { maxSteps: 1 }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
   assert.throws(() => cohortLtv(ordRef, { unit: "year" as never }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
 });
+
+test("L12 [fixture]: (Wave E2, #735) analytics sessionize(summarize: true) preserves entityKeys statically and respects explicit entity/by", () => {
+  db.exec(`DROP TABLE IF EXISTS ${DB}.a735_ev`);
+  db.exec(`CREATE TABLE ${DB}.a735_ev (account_id String, tenant_id String, ts DateTime64(3, 'UTC'), event String) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.a735_ev VALUES
+    ('a1', 't1', '2026-01-01 00:00:00.000', 'view'),
+    ('a1', 't1', '2026-01-01 00:10:00.000', 'click'),
+    ('a1', 't1', '2026-01-01 02:00:00.000', 'buy'),
+    ('a2', 't2', '2026-01-01 00:05:00.000', 'view')`);
+
+  try {
+    const evBase = tableRef(DB, "a735_ev", {
+      account_id: t.String,
+      tenant_id: t.String,
+      ts: t.DateTime64(3, "UTC"),
+      event: t.String,
+    });
+    const evSingle = evBase.withRoles({ entityKeys: ["account_id"], eventTime: "ts" });
+    const evMulti = evBase.withRoles({ entityKeys: ["tenant_id", "account_id"], eventTime: "ts" });
+
+    // 1. Single entityKeys propagated statically into sessionize({ summarize: true })
+    const sumSingle = sessionize(evSingle, { gap: "30m", summarize: true })
+      .select("account_id", "session_num", "session_id", "event_count")
+      .sortBy("account_id", "session_num");
+    // @ts-expect-error non-entity column 'tenant_id' is not in summarized output when by is omitted
+    assert.throws(() => sessionize(evSingle, { gap: "30m", summarize: true }).sortBy("tenant_id"), /E-NAME/);
+    assert.equal(db.run(sumSingle).length, 3);
+
+    // 2. Explicit entity overrides entityKeys statically
+    const sumOverride = sessionize(evSingle, { gap: "30m", entity: "tenant_id", summarize: true }).sortBy("tenant_id", "session_num");
+    // @ts-expect-error explicit entity: 'tenant_id' replaces entityKeys column 'account_id'
+    assert.throws(() => sumOverride.sortBy("account_id"), /E-NAME/);
+    assert.equal(db.run(sumOverride).length, 3);
+
+    // 3. Explicit by adds extra partition key alongside inherited entityKeys
+    const sumWithBy = sessionize(evSingle, { gap: "30m", by: "tenant_id", summarize: true })
+      .select("tenant_id", "account_id", "session_num", "event_count")
+      .sortBy("tenant_id", "account_id", "session_num");
+    assert.equal(db.run(sumWithBy).length, 3);
+
+    // 4. Multi-column entityKeys propagated statically
+    const sumMulti = sessionize(evMulti, { gap: "30m", summarize: true })
+      .select("tenant_id", "account_id", "session_num", "event_count")
+      .sortBy("tenant_id", "account_id", "session_num");
+    assert.equal(db.run(sumMulti).length, 3);
+
+    // 5. Unannotated standard frame defaults statically to user_id
+    const plainEv = tableRef(DB, "a735_plain", { user_id: t.String, timestamp: t.DateTime("UTC"), event: t.String });
+    const sumPlain = sessionize(plainEv, { gap: "30m", summarize: true }).select("user_id", "session_num", "event_count");
+    // @ts-expect-error unannotated frame does not expose unrelated column 'event' in summarized output
+    assert.throws(() => sessionize(plainEv, { gap: "30m", summarize: true }).sortBy("event"), /E-NAME/);
+    assert.ok(sumPlain.sql().sql.includes("GROUP BY"));
+  } finally {
+    db.exec(`DROP TABLE IF EXISTS ${DB}.a735_ev`);
+  }
+});

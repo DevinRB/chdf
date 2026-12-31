@@ -9,6 +9,7 @@ import type {
   TFloat,
 } from "../../../spec/contracts.ts";
 import type {
+  EntityKeysOfFrame,
   FrameLike,
   MatchingFrame,
   SameFrame,
@@ -207,11 +208,30 @@ function buildExecutionVsMid<
   >;
 }
 
+type ExecutionVsMidDefaultOn<L, R> =
+  [EntityKeysOfFrame<L>] extends [never]
+    ? "sym"
+    : EntityKeysOfFrame<L> extends keyof SchemaOfFrame<R>
+      ? EntityKeysOfFrame<L>
+      : "sym";
+
 export interface ExecutionVsMidFn {
   <
     L extends FrameLike,
     R extends MatchingFrame<L>,
-    const On extends string = "sym",
+    const RS extends string = "_right",
+    const P extends string = "px",
+    const B extends string = "bid",
+    const A extends string = "ask",
+  >(
+    trades: L,
+    quotes: R,
+    opts: ExecutionVsMidOptions<never, RS, P, B, A> & { readonly on: readonly [] },
+  ): SameFrame<L, ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, never, RS, P, B, A>>;
+  <
+    L extends FrameLike,
+    R extends MatchingFrame<L>,
+    const On extends string = never,
     const RS extends string = "_right",
     const P extends string = "px",
     const B extends string = "bid",
@@ -220,7 +240,18 @@ export interface ExecutionVsMidFn {
     trades: L,
     quotes: R,
     opts?: ExecutionVsMidOptions<On, RS, P, B, A>,
-  ): SameFrame<L, ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>>;
+  ): SameFrame<
+    L,
+    ExecutionVsMidSchema<
+      SchemaOfFrame<L>,
+      SchemaOfFrame<R>,
+      [On] extends [never] ? ExecutionVsMidDefaultOn<L, R> : On,
+      RS,
+      P,
+      B,
+      A
+    >
+  >;
   <
     R extends FrameLike,
     const On extends string = "sym",

@@ -7,7 +7,7 @@ import type {
   Schema,
   TFloat,
 } from "../../../spec/contracts.ts";
-import type { FrameLike, SameFrame, SchemaOfFrame } from "../_types.ts";
+import type { EntityKeysOfFrame, FrameLike, SameFrame, SchemaOfFrame } from "../_types.ts";
 import type {
   BrinsonAttributionOptions,
   BrinsonAttributionSchema,
@@ -911,12 +911,28 @@ export const brinsonAttribution: {
   <
     F extends FrameLike,
     const Sector extends keyof SchemaOfFrame<F> & string = keyof SchemaOfFrame<F> & string,
+    const Prefix extends string = "",
+  >(
+    frame: F,
+    opts: BrinsonAttributionOptions<SchemaOfFrame<F>, Sector, never, Prefix> & { readonly by: readonly [] },
+  ): SameFrame<F, BrinsonAttributionSchema<SchemaOfFrame<F>, Sector, never, Prefix>>;
+  <
+    F extends FrameLike,
+    const Sector extends keyof SchemaOfFrame<F> & string = keyof SchemaOfFrame<F> & string,
     const By extends keyof SchemaOfFrame<F> & string = never,
     const Prefix extends string = "",
   >(
     frame: F,
     opts: BrinsonAttributionOptions<SchemaOfFrame<F>, Sector, By, Prefix>,
-  ): SameFrame<F, BrinsonAttributionSchema<SchemaOfFrame<F>, Sector, By, Prefix>>;
+  ): SameFrame<
+    F,
+    BrinsonAttributionSchema<
+      SchemaOfFrame<F>,
+      Sector,
+      [By] extends [never] ? Exclude<keyof SchemaOfFrame<F> & EntityKeysOfFrame<F>, Sector> : By,
+      Prefix
+    >
+  >;
   <
     S extends Schema = DynamicSchema,
     const Sector extends keyof S & string = keyof S & string,
@@ -1060,13 +1076,29 @@ export const brinsonAttribution: {
 export const periodReturns: {
   <
     F extends FrameLike,
+    const PeriodCol extends string = "period_end",
+    const As extends string = "period_return",
+  >(
+    frame: F,
+    opts: PeriodReturnsOptions<SchemaOfFrame<F>, never, PeriodCol, As> & { readonly by: readonly [] },
+  ): SameFrame<F, PeriodReturnsSchema<SchemaOfFrame<F>, never, PeriodCol, As>>;
+  <
+    F extends FrameLike,
     const By extends keyof SchemaOfFrame<F> & string = never,
     const PeriodCol extends string = "period_end",
     const As extends string = "period_return",
   >(
     frame: F,
     opts: PeriodReturnsOptions<SchemaOfFrame<F>, By, PeriodCol, As>,
-  ): SameFrame<F, PeriodReturnsSchema<SchemaOfFrame<F>, By, PeriodCol, As>>;
+  ): SameFrame<
+    F,
+    PeriodReturnsSchema<
+      SchemaOfFrame<F>,
+      [By] extends [never] ? Exclude<keyof SchemaOfFrame<F> & EntityKeysOfFrame<F>, PeriodCol> : Exclude<By, PeriodCol>,
+      PeriodCol,
+      As
+    >
+  >;
   <
     S extends Schema = DynamicSchema,
     const By extends keyof S & string = never,

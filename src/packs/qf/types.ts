@@ -197,23 +197,29 @@ export type PortfolioReturnsSchema<
         ? DynamicSchema
         : string extends Prefix
           ? DynamicSchema
-          : AsSchema<
-              Simplify<
-                Pick<S, By | TimeCol> & {
-                  readonly [K in
-                    | `${Prefix}gross_return`
-                    | `${Prefix}turnover`
-                    | `${Prefix}cost`
-                    | `${Prefix}net_return`
-                    | `${Prefix}nav`
-                    | `${Prefix}gross_leverage`
-                    | (HasVol extends true ? `${Prefix}realized_vol` | `${Prefix}diversification_ratio` : never)]: ColType<
-                    TFloat,
-                    true
-                  >;
-                }
-              >
-            >
+          : {
+              readonly [K in
+                | By
+                | TimeCol
+                | `${Prefix}gross_return`
+                | `${Prefix}turnover`
+                | `${Prefix}cost`
+                | `${Prefix}net_return`
+                | `${Prefix}nav`
+                | `${Prefix}gross_leverage`
+                | (HasVol extends true ? `${Prefix}realized_vol` | `${Prefix}diversification_ratio` : never)]: K extends
+                | `${Prefix}gross_return`
+                | `${Prefix}turnover`
+                | `${Prefix}cost`
+                | `${Prefix}net_return`
+                | `${Prefix}nav`
+                | `${Prefix}gross_leverage`
+                | (HasVol extends true ? `${Prefix}realized_vol` | `${Prefix}diversification_ratio` : never)
+                ? ColType<TFloat, true>
+                : K extends keyof S
+                  ? S[K]
+                  : never;
+            }
       : DynamicSchema;
 
 export type MertonInvertSchema<S extends Schema, Prefix extends string = ""> =
@@ -1000,13 +1006,14 @@ export interface PortfolioReturnsOptions<
   By extends keyof S & string = keyof S & string,
   Prefix extends string = string,
   VolRows extends number | undefined = number | undefined,
+  Asset extends keyof S & string = keyof S & string,
 > {
   /** Per-asset periodic return column. */
   readonly returns: Ret;
   /** Per-asset portfolio weight column (shifted causally by `lagWeights` before applying to `returns`). */
   readonly weight: W;
   /** Asset / instrument key column(s) identifying each sleeve inside the portfolio. */
-  readonly asset: (keyof S & string) | readonly (keyof S & string)[];
+  readonly asset: Asset | readonly Asset[];
   /** Time column (alternative to `orderBy`). */
   readonly on?: On;
   /** Optional portfolio / strategy grouping key(s) preserved alongside the time column. */
@@ -1155,23 +1162,35 @@ export type BrinsonAttributionSchema<
       ? DynamicSchema
       : string extends Prefix
         ? DynamicSchema
-        : AsSchema<
-            Simplify<
-              Pick<S, By | Sector> & {
-                readonly [K in
-                  | `${Prefix}portfolio_weight`
-                  | `${Prefix}benchmark_weight`
-                  | `${Prefix}active_weight`
-                  | `${Prefix}portfolio_return`
-                  | `${Prefix}benchmark_return`
-                  | `${Prefix}active_return`
-                  | `${Prefix}allocation`
-                  | `${Prefix}selection`
-                  | `${Prefix}interaction`
-                  | `${Prefix}total_effect`]: ColType<TFloat, true>;
-              }
-            >
-          >;
+        : {
+            readonly [K in
+              | By
+              | Sector
+              | `${Prefix}portfolio_weight`
+              | `${Prefix}benchmark_weight`
+              | `${Prefix}active_weight`
+              | `${Prefix}portfolio_return`
+              | `${Prefix}benchmark_return`
+              | `${Prefix}active_return`
+              | `${Prefix}allocation`
+              | `${Prefix}selection`
+              | `${Prefix}interaction`
+              | `${Prefix}total_effect`]: K extends
+              | `${Prefix}portfolio_weight`
+              | `${Prefix}benchmark_weight`
+              | `${Prefix}active_weight`
+              | `${Prefix}portfolio_return`
+              | `${Prefix}benchmark_return`
+              | `${Prefix}active_return`
+              | `${Prefix}allocation`
+              | `${Prefix}selection`
+              | `${Prefix}interaction`
+              | `${Prefix}total_effect`
+              ? ColType<TFloat, true>
+              : K extends keyof S
+                ? S[K]
+                : never;
+          };
 
 export type PeriodReturnsSchema<
   S extends Schema,
@@ -1186,17 +1205,17 @@ export type PeriodReturnsSchema<
       ? DynamicSchema
       : string extends As
         ? DynamicSchema
-        : AsSchema<
-            Simplify<
-              Pick<S, By> & {
-                readonly [K in PeriodCol]: ColType<TDate, false>;
-              } & {
-                readonly obs: CountCol;
-              } & {
-                readonly [K in As]: ColType<TFloat, true>;
-              }
-            >
-          >;
+        : {
+            readonly [K in By | PeriodCol | "obs" | As]: K extends PeriodCol
+              ? ColType<TDate, false>
+              : K extends "obs"
+                ? CountCol
+                : K extends As
+                  ? ColType<TFloat, true>
+                  : K extends keyof S
+                    ? S[K]
+                    : never;
+          };
 
 export interface RollingSharpeOptions<
   S extends Schema = DynamicSchema,

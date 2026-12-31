@@ -4316,3 +4316,151 @@ test("§5.6, L1, L10 [fixture]: (#676, decision 0228) qf.executionVsMid supports
 
 
 
+
+test("L12 [fixture]: (Wave E2, #735) qf role-defaulted transforms preserve entityKeys statically when by is omitted and drop them on by: []", () => {
+  db.exec(`DROP TABLE IF EXISTS ${DB}.qf735_bars`);
+  db.exec(`DROP TABLE IF EXISTS ${DB}.qf735_port`);
+  db.exec(`DROP TABLE IF EXISTS ${DB}.qf735_br`);
+  db.exec(`CREATE TABLE ${DB}.qf735_bars (fund String, desk String, dt Date, ret Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.qf735_bars VALUES
+    ('F1', 'D1', '2025-01-02', 0.01), ('F1', 'D1', '2025-01-03', -0.02),
+    ('F2', 'D2', '2025-01-02', 0.03), ('F2', 'D2', '2025-01-03', -0.04)`);
+  db.exec(`CREATE TABLE ${DB}.qf735_port (book String, desk String, sym String, dt Date, ret Float64, w Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.qf735_port VALUES
+    ('B1', 'D1', 'AAPL', '2025-01-02', 0.01, 0.5), ('B1', 'D1', 'MSFT', '2025-01-02', 0.02, 0.5),
+    ('B1', 'D1', 'AAPL', '2025-01-03', 0.03, 0.5), ('B1', 'D1', 'MSFT', '2025-01-03', -0.01, 0.5),
+    ('B2', 'D2', 'GOOG', '2025-01-02', -0.01, 1.0), ('B2', 'D2', 'GOOG', '2025-01-03', 0.02, 1.0)`);
+  db.exec(`CREATE TABLE ${DB}.qf735_br (fund String, desk String, sector String, wp Float64, wb Float64, rp Float64, rb Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.qf735_br VALUES
+    ('F1', 'D1', 'Tech', 0.6, 0.5, 0.04, 0.03), ('F1', 'D1', 'Health', 0.4, 0.5, 0.01, 0.02),
+    ('F2', 'D2', 'Tech', 0.3, 0.5, 0.02, 0.03), ('F2', 'D2', 'Health', 0.7, 0.5, 0.05, 0.02)`);
+
+  try {
+    const barsPlain = tableRef(DB, "qf735_bars", { fund: t.String, desk: t.String, dt: t.Date, ret: t.Float64 });
+    const barsRoled = barsPlain.withRoles({ entityKeys: ["fund"], eventTime: "dt", uniqueOrder: true });
+
+    // 1. qf.cvar: omitted by inherits entityKeys; by: [] drops it; explicit by overrides; plain frame stays ungrouped
+    const cvarRole = cvar(barsRoled, { returns: "ret", confidence: 0.5 }).select("fund", "var", "cvar", "tail_obs").sortBy("fund");
+    assert.equal(db.run(cvarRole).length, 2);
+    assert.equal(
+      planHash(cvar(barsRoled, { returns: "ret", confidence: 0.5 }).toIR()),
+      planHash(cvar(barsRoled, { returns: "ret", confidence: 0.5, by: "fund" }).toIR()),
+    );
+    const cvarEmpty = cvar(barsRoled, { returns: "ret", confidence: 0.5, by: [] });
+    // @ts-expect-error explicit by: [] drops entityKeys column 'fund'
+    assert.throws(() => cvarEmpty.sortBy("fund"), /E-NAME/);
+    assert.equal(db.run(cvarEmpty).length, 1);
+    const cvarDesk = cvar(barsRoled, { returns: "ret", confidence: 0.5, by: "desk" }).sortBy("desk");
+    // @ts-expect-error explicit by: 'desk' replaces entityKeys column 'fund'
+    assert.throws(() => cvarDesk.sortBy("fund"), /E-NAME/);
+    assert.equal(db.run(cvarDesk).length, 2);
+    const cvarPlain = cvar(barsPlain, { returns: "ret", confidence: 0.5 });
+    // @ts-expect-error unannotated frame remains ungrouped when by is omitted
+    assert.throws(() => cvarPlain.sortBy("fund"), /E-NAME/);
+    assert.equal(db.run(cvarPlain).length, 1);
+
+    // 2. qf.portfolioReturns: inherits entityKeys excluding asset; by: [] drops entityKeys; explicit by overrides; plain frame stays ungrouped
+    const portPlain = tableRef(DB, "qf735_port", {
+      book: t.String,
+      desk: t.String,
+      sym: t.String,
+      dt: t.Date,
+      ret: t.Float64,
+      w: t.Float64,
+    }).expect(law.unique("sym", "dt"), { assume: true });
+    const portRoled = portPlain.withRoles({ entityKeys: ["book", "sym"], eventTime: "dt" });
+    const prRole = portfolioReturns(portRoled, { returns: "ret", weight: "w", asset: "sym", on: "dt", lagWeights: 0 })
+      .select("book", "dt", "net_return")
+      .sortBy("book", "dt");
+    // @ts-expect-error asset column 'sym' is excluded from inherited entityKeys
+    assert.throws(() => portfolioReturns(portRoled, { returns: "ret", weight: "w", asset: "sym", on: "dt", lagWeights: 0 }).sortBy("sym"), /E-NAME/);
+    assert.equal(db.run(prRole).length, 4);
+    assert.equal(
+      planHash(portfolioReturns(portRoled, { returns: "ret", weight: "w", asset: "sym", on: "dt", lagWeights: 0 }).toIR()),
+      planHash(portfolioReturns(portRoled, { returns: "ret", weight: "w", asset: "sym", on: "dt", by: "book", lagWeights: 0 }).toIR()),
+    );
+    const prEmpty = portfolioReturns(portRoled, { returns: "ret", weight: "w", asset: "sym", on: "dt", by: [], lagWeights: 0 });
+    // @ts-expect-error explicit by: [] drops entityKeys column 'book'
+    assert.throws(() => prEmpty.sortBy("book"), /E-NAME/);
+    assert.equal(db.run(prEmpty).length, 2);
+    const prDesk = portfolioReturns(portRoled, { returns: "ret", weight: "w", asset: "sym", on: "dt", by: "desk", lagWeights: 0 }).sortBy("desk", "dt");
+    // @ts-expect-error explicit by: 'desk' replaces entityKeys column 'book'
+    assert.throws(() => prDesk.sortBy("book"), /E-NAME/);
+    assert.equal(db.run(prDesk).length, 4);
+    const prPlain = portfolioReturns(portPlain, { returns: "ret", weight: "w", asset: "sym", on: "dt", lagWeights: 0 });
+    // @ts-expect-error unannotated frame remains ungrouped by book when by is omitted
+    assert.throws(() => prPlain.sortBy("book"), /E-NAME/);
+    assert.equal(db.run(prPlain).length, 2);
+
+    // 3. qf.brinsonAttribution: inherits entityKeys (excluding sector); by: [] drops it; explicit by overrides; plain frame stays ungrouped
+    const brPlain = tableRef(DB, "qf735_br", {
+      fund: t.String,
+      desk: t.String,
+      sector: t.String,
+      wp: t.Float64,
+      wb: t.Float64,
+      rp: t.Float64,
+      rb: t.Float64,
+    });
+    const brRoled = brPlain.withRoles({ entityKeys: ["fund"] });
+    const brOpts = { sector: "sector", portfolioWeight: "wp", benchmarkWeight: "wb", portfolioReturn: "rp", benchmarkReturn: "rb" } as const;
+    const brRole = brinsonAttribution(brRoled, brOpts).select("fund", "sector", "total_effect").sortBy("fund", "sector");
+    assert.equal(db.run(brRole).length, 4);
+    assert.equal(
+      planHash(brinsonAttribution(brRoled, brOpts).toIR()),
+      planHash(brinsonAttribution(brRoled, { ...brOpts, by: "fund" }).toIR()),
+    );
+    const brEmpty = brinsonAttribution(brRoled, { ...brOpts, by: [] });
+    // @ts-expect-error explicit by: [] drops entityKeys column 'fund'
+    assert.throws(() => brEmpty.sortBy("fund"), /E-NAME/);
+    assert.equal(db.run(brEmpty).length, 2);
+    const brDesk = brinsonAttribution(brRoled, { ...brOpts, by: "desk" }).sortBy("desk", "sector");
+    // @ts-expect-error explicit by: 'desk' replaces entityKeys column 'fund'
+    assert.throws(() => brDesk.sortBy("fund"), /E-NAME/);
+    assert.equal(db.run(brDesk).length, 4);
+    const brPlainOut = brinsonAttribution(brPlain, brOpts);
+    // @ts-expect-error unannotated frame omits 'fund' when by is omitted
+    assert.throws(() => brPlainOut.sortBy("fund"), /E-NAME/);
+    assert.equal(db.run(brPlainOut).length, 2);
+
+    // 4. qf.periodReturns: inherits entityKeys when by is omitted; by: [] drops it; explicit by overrides; plain frame stays ungrouped
+    const perRole = periodReturns(barsRoled, { returns: "ret", period: "month" })
+      .select("fund", "period_end", "period_return")
+      .sortBy("fund", "period_end");
+    assert.equal(db.run(perRole).length, 2);
+    assert.equal(
+      planHash(periodReturns(barsRoled, { returns: "ret", period: "month" }).toIR()),
+      planHash(periodReturns(barsRoled, { on: "dt", returns: "ret", by: "fund", period: "month" }).toIR()),
+    );
+    const perEmpty = periodReturns(barsRoled, { on: "dt", returns: "ret", by: [], period: "month" });
+    // @ts-expect-error explicit by: [] drops entityKeys column 'fund'
+    assert.throws(() => perEmpty.sortBy("fund"), /E-NAME/);
+    assert.equal(db.run(perEmpty).length, 1);
+    const perDesk = periodReturns(barsRoled, { on: "dt", returns: "ret", by: "desk", period: "month" }).sortBy("desk", "period_end");
+    // @ts-expect-error explicit by: 'desk' replaces entityKeys column 'fund'
+    assert.throws(() => perDesk.sortBy("fund"), /E-NAME/);
+    assert.equal(db.run(perDesk).length, 2);
+    const perPlain = periodReturns(barsPlain, { on: "dt", returns: "ret", period: "month" });
+    // @ts-expect-error unannotated frame omits 'fund' when by is omitted
+    assert.throws(() => perPlain.sortBy("fund"), /E-NAME/);
+    assert.equal(db.run(perPlain).length, 1);
+
+    // 5. qf.executionVsMid: inherits trades entityKeys as join key when present on quotes (no duplicate _right column)
+    const tradesRoled = tableRef(DB, "qf735_trades", { ticker: t.String, ts: t.DateTime64(3, "UTC"), px: t.Float64 })
+      .withRoles({ entityKeys: ["ticker"], eventTime: "ts" });
+    const quotesTbl = tableRef(DB, "qf735_quotes", { ticker: t.String, ts: t.DateTime64(3, "UTC"), bid: t.Float64, ask: t.Float64 })
+      .withRoles({ eventTime: "ts" });
+    const evmRole = executionVsMid(tradesRoled, quotesTbl).select("ticker", "mid", "slippage_bps");
+    // @ts-expect-error inherited join key 'ticker' is deduplicated, so 'ticker_right' is not emitted
+    assert.throws(() => executionVsMid(tradesRoled, quotesTbl).select("ticker_right"), /E-NAME/);
+    assert.equal(
+      planHash(executionVsMid(tradesRoled, quotesTbl).toIR()),
+      planHash(executionVsMid(tradesRoled, quotesTbl, { on: "ticker" }).toIR()),
+    );
+    assert.ok(evmRole.sql().sql.includes("ASOF LEFT JOIN"));
+  } finally {
+    db.exec(`DROP TABLE IF EXISTS ${DB}.qf735_bars`);
+    db.exec(`DROP TABLE IF EXISTS ${DB}.qf735_port`);
+    db.exec(`DROP TABLE IF EXISTS ${DB}.qf735_br`);
+  }
+});

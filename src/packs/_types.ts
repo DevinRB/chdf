@@ -75,6 +75,19 @@ export type EntityKeysOfFrame<F> =
       ? (string extends EK ? never : Extract<EK, string>)
       : never;
 
+/** Returns `K` when `K` is a single string literal, or `never` for `never`, unions of 2+ literals, or widened `string`. */
+export type SingleLiteralKey<K extends string, Full extends string = K> =
+  [K] extends [never]
+    ? never
+    : string extends K
+      ? never
+      : K extends string
+        ? ([Full] extends [K] ? K : never)
+        : never;
+
+/** Extracts a single statically known `entityKeys` column from `F` (returns `never` when unannotated, widened, or multi-column). */
+export type SingleEntityKeyOfFrame<F> = SingleLiteralKey<EntityKeysOfFrame<F>>;
+
 /** Preserves `Frame<Out>` for server frames and `LocalFrame<Out>` for local frames in O(1) (decision 0220). */
 export type SameFrame<F, Out extends Schema> =
   F extends { readonly sql: unknown } ? Frame<Out> : LocalFrame<Out>;
