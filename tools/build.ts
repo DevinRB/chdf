@@ -360,6 +360,8 @@ export declare const parseSource: typeof C.parseSource;
 export declare const ts: typeof C.ts;
 export declare const exact: typeof C.exact;
 export declare const formatSql: typeof C.formatSql;
+export declare const encodeCursor: typeof C.encodeCursor;
+export declare const decodeCursor: typeof C.decodeCursor;
 export declare function wireParams(compiled: C.CompiledQuery): Readonly<Record<string, unknown>>;
 `,
   );
@@ -481,6 +483,8 @@ export declare const bindSealedParams: typeof C.bindSealedParams;
 export declare const createEndpointTransport: typeof C.createEndpointTransport;
 export declare const createSealedClient: typeof C.createSealedClient;
 export declare const createSealedHandler: typeof C.createSealedHandler;
+export declare const encodeCursor: typeof C.encodeCursor;
+export declare const decodeCursor: typeof C.decodeCursor;
 `,
   );
 
@@ -1653,6 +1657,62 @@ export declare function seedCatalog(
 ): Promise<SeedCatalogResult>;
 `,
   );
+
+  // 15. `chdf/react`
+  writeFileSync(
+    resolve(DIST, "react.d.ts"),
+    `import type {
+  BindValue,
+  ExecOptions,
+  SealedInfiniteQueryConfig,
+  SealedInfiniteQueryOptions,
+  SealedQueryKey,
+  SealedQueryOptions,
+  SealedQueryOptionsExtras,
+  SealedQueryRunner,
+  SealedResource,
+  SealedResourceStatus,
+  Table,
+} from "./contracts.js";
+
+export type {
+  SealedInfiniteQueryConfig,
+  SealedInfiniteQueryOptions,
+  SealedQueryKey,
+  SealedQueryOptions,
+  SealedQueryOptionsExtras,
+  SealedQueryRunner,
+  SealedResource,
+  SealedResourceStatus,
+};
+
+export declare const sealedQueryKey: (
+  id: string,
+  params?: Readonly<Record<string, BindValue>>,
+) => SealedQueryKey;
+
+export declare const sealedQueryOptions: <TTable extends Table = Table>(
+  client: SealedQueryRunner,
+  id: string,
+  params?: Readonly<Record<string, BindValue>>,
+  opts?: SealedQueryOptionsExtras<TTable>,
+) => SealedQueryOptions<TTable>;
+
+export declare const sealedInfiniteQueryOptions: <TTable extends Table = Table>(
+  client: SealedQueryRunner,
+  id: string,
+  config: SealedInfiniteQueryConfig,
+  opts?: SealedQueryOptionsExtras<TTable>,
+) => SealedInfiniteQueryOptions<TTable>;
+
+export declare const createSealedResource: <TTable extends Table = Table>(
+  client: SealedQueryRunner,
+  id: string,
+  params?: Readonly<Record<string, BindValue>>,
+  opts?: { readonly execOptions?: ExecOptions },
+) => SealedResource<TTable>;
+`,
+  );
 }
 
 const SEALED_FORBIDDEN_COMPILER = [
@@ -1699,6 +1759,7 @@ export async function buildDist(): Promise<{
       io: resolve(ROOT, "src/io.ts"),
       mcp: resolve(ROOT, "src/mcp.ts"),
       ddl: resolve(ROOT, "src/ddl.ts"),
+      react: resolve(ROOT, "src/react.ts"),
       cli: resolve(ROOT, "src/cli.ts"),
     },
     outdir: DIST,
@@ -1825,6 +1886,26 @@ export async function buildDist(): Promise<{
   }
   if (badDdlArrow.length > 0) {
     throw new Error(`dist/ddl.js pulled in Arrow/Flechette modules: ${badDdlArrow.join(", ")}`);
+  }
+
+  const reactGraph = walkGraph("dist/react.js");
+  const badReactNode = [...reactGraph.externals].filter((p) => p.startsWith("node:"));
+  const badReactDep = [
+    ...[...reactGraph.externals].filter((p) => /^react($|\/)/.test(p)),
+    ...[...reactGraph.inputs].filter((inp) => /node_modules\/react/.test(inp)),
+  ];
+  const badReactArrow = [
+    ...[...reactGraph.inputs].filter((inp) => inp.endsWith("src/arrow.ts") || /flechette/i.test(inp)),
+    ...[...reactGraph.externals].filter((p) => p === "./arrow.js" || /arrow|flechette/i.test(p)),
+  ];
+  if (badReactNode.length > 0) {
+    throw new Error(`dist/react.js pulled in Node built-ins: ${badReactNode.join(", ")}`);
+  }
+  if (badReactDep.length > 0) {
+    throw new Error(`dist/react.js pulled in React runtime: ${badReactDep.join(", ")}`);
+  }
+  if (badReactArrow.length > 0) {
+    throw new Error(`dist/react.js pulled in Arrow/Flechette modules: ${badReactArrow.join(", ")}`);
   }
 
   return { files: Object.keys(outputs), sealedCompilerFree, sealedArrowFree };
@@ -1989,6 +2070,7 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
     const ioSpecifier = resolve(DIST, "io.js").replace(/\\/g, "/");
     const mcpSpecifier = resolve(DIST, "mcp.js").replace(/\\/g, "/");
     const ddlSpecifier = resolve(DIST, "ddl.js").replace(/\\/g, "/");
+    const reactSpecifier = resolve(DIST, "react.js").replace(/\\/g, "/");
     const qfSpecifier = resolve(DIST, "packs/qf.js").replace(/\\/g, "/");
     writeFileSync(
       join(tmpDir, "check.ts"),
@@ -2059,6 +2141,16 @@ import {
   type SeedCatalogResult,
   type SnapshotDdlPlan,
 } from ${JSON.stringify(ddlSpecifier)};
+import {
+  createSealedResource,
+  sealedInfiniteQueryOptions,
+  sealedQueryKey,
+  sealedQueryOptions,
+  type SealedInfiniteQueryOptions,
+  type SealedQueryKey,
+  type SealedQueryOptions,
+  type SealedResource,
+} from ${JSON.stringify(reactSpecifier)};
 import { sharpe, calmar, bsGreeks, skewness, kurtosis, diff, impliedVol, portfolioReturns, stressGrid, qf, type SharpeOptions, type CalmarOptions, type QfNamespace } from ${JSON.stringify(qfSpecifier)};
 
 const tNow = now();
@@ -2193,7 +2285,18 @@ const ddlCheck = () => {
   const seedFn: (conn: unknown, s: typeof snap) => Promise<SeedCatalogResult> = seedCatalog;
   return [tbl, snap, ddlPlan, migPlan, mapToLocalEngine("SharedMergeTree"), executeDdlStatements, seedFn];
 };
-void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck, jsonSchemaCheck, mcpCheck, ddlCheck];
+const reactCheck = () => {
+  const k: SealedQueryKey = sealedQueryKey("q", { n: 1n });
+  const runner = { run: async () => { throw new Error("unused"); } };
+  const qo: SealedQueryOptions = sealedQueryOptions(runner, "q", { a: "x" }, { staleTime: 1000 });
+  const iqo: SealedInfiniteQueryOptions = sealedInfiniteQueryOptions(runner, "q", {
+    cursorKeys: ["id"],
+    mapCursorParams: () => undefined,
+  });
+  const res: SealedResource = createSealedResource(runner, "q");
+  return [k, qo, iqo, res];
+};
+void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck, jsonSchemaCheck, mcpCheck, ddlCheck, reactCheck];
 `,
       "utf8",
     );

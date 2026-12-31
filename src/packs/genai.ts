@@ -597,6 +597,107 @@ export interface CostAttributionFn {
       ) => LocalFrame<CostAttributionSchema<S, Model, Summarize, By, CacheWriteTok, CurrencyCol>>;
 }
 
+export interface RetrievalMetricsOptions<
+  Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
+  By extends string | readonly string[] | undefined = undefined,
+  Every extends FixedDurationInput | undefined = undefined,
+> {
+  /** Grouping columns (default `[]` for global summary). */
+  readonly by?: By;
+  /** Optional time bucket duration (e.g. `"5m"`, `"1h"`). */
+  readonly every?: Every;
+  /** Timestamp column (alias for `time`). */
+  readonly on?: string;
+  /** Timestamp column (default `eventTime` role or `"Timestamp"`). */
+  readonly time?: string;
+  /** Optional IANA timezone for bucketing. */
+  readonly tz?: string;
+  /** Retrieval latency column in milliseconds (default `"retrieval_latency_ms"`). */
+  readonly latencyMs?: string;
+  /** Number of chunks retrieved column (default `"chunks_retrieved"`). */
+  readonly chunks?: string;
+  /** Context tokens column (default `"context_tokens"`). */
+  readonly contextTokens?: string;
+  /** Optional max context window tokens column (auto-detected if `"max_context_tokens"` exists). */
+  readonly maxContextTokens?: string;
+  /** Optional top-1/k similarity score column (auto-detected if `"top_score"` exists). */
+  readonly topScore?: string;
+  /** Optional retrieval hit boolean/0-1 column (auto-detected if `"hit"` exists). */
+  readonly hit?: string;
+  /** Latency quantiles in `(0, 1]` (default `[0.5, 0.95, 0.99]`). */
+  readonly quantiles?: Quantiles;
+}
+
+export interface ConversationSummaryOptions<
+  SessionId extends string = "session_id",
+  By extends string | readonly string[] | undefined = undefined,
+> {
+  /** Conversation/thread/session ID column (default `"session_id"`). */
+  readonly sessionId?: SessionId;
+  /** Extra grouping columns alongside `sessionId`. */
+  readonly by?: By;
+  /** Timestamp column (alias for `time`, default `eventTime` role or `"timestamp"`). */
+  readonly on?: string;
+  /** Timestamp column (default `eventTime` role or `"timestamp"`). */
+  readonly time?: string;
+  /** Optional input token count column (auto-detected if `"input_tokens"` exists). */
+  readonly inputTokens?: string;
+  /** Optional output token count column (auto-detected if `"output_tokens"` exists). */
+  readonly outputTokens?: string;
+  /** Optional total token count column (auto-detected if `"total_tokens"` exists). */
+  readonly totalTokens?: string;
+  /** Optional cost column (auto-detected if `"cost_usd"` exists). */
+  readonly cost?: string;
+  /** Optional status/error column (auto-detected if `"status"` exists). */
+  readonly status?: string;
+  /** Error status values for `ended_with_error` (default `["ERROR", "STATUS_CODE_ERROR", "Error"]`). */
+  readonly errorCode?: string | readonly string[];
+}
+
+export type RetrievalMetricsSchema<
+  S extends Schema = DynamicSchema,
+  Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
+  By extends string | readonly string[] | undefined = undefined,
+  Every extends FixedDurationInput | undefined = undefined,
+> = PackAggSchema<
+  S,
+  KeysOf<By>,
+  OptionalBucketCol<Every> & {
+    readonly retrieval_count: CountCol;
+    readonly total_chunks: ColType<TFloat, true>;
+    readonly avg_chunks: ColType<TFloat, true>;
+    readonly avg_context_tokens: ColType<TFloat, true>;
+  } & QuantileCols<Quantiles, "p", "_latency_ms"> & {
+    readonly avg_context_utilization?: ColType<TFloat, true>;
+    readonly avg_top_score?: ColType<TFloat, true>;
+    readonly p50_top_score?: ColType<TFloat, true>;
+    readonly hit_rate?: ColType<TFloat, true>;
+  }
+>;
+
+export type ConversationSummarySchema<
+  S extends Schema = DynamicSchema,
+  SessionId extends string = "session_id",
+  By extends string | readonly string[] | undefined = undefined,
+> = PackAggSchema<
+  S,
+  SessionId | KeysOf<By>,
+  {
+    readonly turn_count: CountCol;
+    readonly first_ts: ColType<TTime, true>;
+    readonly last_ts: ColType<TTime, true>;
+    readonly duration_s: ColType<TFloat, true>;
+    readonly is_single_turn: ColType<TBool, false>;
+    readonly total_tokens?: ColType<TFloat, true>;
+    readonly first_turn_tokens?: ColType<TFloat, true>;
+    readonly last_turn_tokens?: ColType<TFloat, true>;
+    readonly token_growth?: ColType<TFloat, true>;
+    readonly token_growth_ratio?: ColType<TFloat, true>;
+    readonly total_cost?: ColType<TFloat, true>;
+    readonly ended_with_error?: ColType<TBool, false>;
+  }
+>;
+
 export interface GenAiNamespace {
   readonly genaiRoles: typeof genaiRoles;
   readonly withGenAiAttrs: typeof withGenAiAttrs;
@@ -605,6 +706,8 @@ export interface GenAiNamespace {
   readonly latencyMetrics: typeof latencyMetrics;
   readonly evalSummary: typeof evalSummary;
   readonly agentTraceTree: typeof agentTraceTree;
+  readonly retrievalMetrics: typeof retrievalMetrics;
+  readonly conversationSummary: typeof conversationSummary;
 }
 
 // ---------------------------------------------------------------------------
@@ -1896,6 +1999,261 @@ export const agentTraceTree: {
   },
 );
 
+// ---------------------------------------------------------------------------
+// 8. RAG Retrieval & Multi-Turn Conversation Analytics (ADR 0240)
+// ---------------------------------------------------------------------------
+
+/**
+ * Summarize RAG retrieval latency, chunk counts, context token utilization, top-k similarity scores,
+ * and optional hit rates grouped by `by` and optional `every` time buckets.
+ */
+export const retrievalMetrics: {
+  <
+    F extends FrameLike,
+    const Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
+    const By extends string | readonly string[] | undefined = undefined,
+    const Every extends FixedDurationInput | undefined = undefined,
+  >(
+    frame: F,
+    opts?: RetrievalMetricsOptions<Quantiles, By, Every>,
+  ): SameFrame<F, RetrievalMetricsSchema<SchemaOfFrame<F>, Quantiles, By, Every>>;
+  <
+    S extends Schema = DynamicSchema,
+    const Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
+    const By extends string | readonly string[] | undefined = undefined,
+    const Every extends FixedDurationInput | undefined = undefined,
+  >(
+    opts?: RetrievalMetricsOptions<Quantiles, By, Every>,
+  ): FrameFn<S, RetrievalMetricsSchema<S, Quantiles, By, Every>>;
+} = /* @__PURE__ */ dualFrame(
+  "genai.retrievalMetrics",
+  "by every on time tz latencyMs chunks contextTokens maxContextTokens topScore hit quantiles",
+  <
+    S extends Schema = DynamicSchema,
+    const Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
+    const By extends string | readonly string[] | undefined = undefined,
+    const Every extends FixedDurationInput | undefined = undefined,
+  >(
+    opts: RetrievalMetricsOptions<Quantiles, By, Every> = {},
+  ): FrameFn<S, RetrievalMetricsSchema<S, Quantiles, By, Every>> => {
+    const byCols = dedupe(strListOf(opts.by, "genai.retrievalMetrics", "by"));
+    const explicitTime = resolveTimeAlias(opts.on, opts.time, "genai.retrievalMetrics", "time");
+    const tz = requireTz(opts.tz, "genai.retrievalMetrics");
+    const dur = opts.every !== undefined ? fixedDuration(opts.every) : undefined;
+    const latencyCol = ident(opts.latencyMs ?? "retrieval_latency_ms");
+    const chunksCol = ident(opts.chunks ?? "chunks_retrieved");
+    const ctxTokCol = ident(opts.contextTokens ?? "context_tokens");
+    const quantiles = resolveQuantileSpecs(opts.quantiles, [0.5, 0.95, 0.99], "genai.retrievalMetrics", "_latency_ms");
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "genai.retrievalMetrics");
+      for (const c of byCols) requireCol(frame, c, { caller: "genai.retrievalMetrics", label: "by" });
+      requireCol(frame, latencyCol, { numeric: true, caller: "genai.retrievalMetrics", label: "latencyMs" });
+      requireCol(frame, chunksCol, { numeric: true, caller: "genai.retrievalMetrics", label: "chunks" });
+      requireCol(frame, ctxTokCol, { numeric: true, caller: "genai.retrievalMetrics", label: "contextTokens" });
+      const maxCtxCol = optionalCol(frame, opts.maxContextTokens, "max_context_tokens", { caller: "genai.retrievalMetrics", label: "maxContextTokens", numeric: true });
+      const topScoreCol = optionalCol(frame, opts.topScore, "top_score", { caller: "genai.retrievalMetrics", label: "topScore", numeric: true });
+      const hitCol = optionalCol(frame, opts.hit, "hit", { caller: "genai.retrievalMetrics", label: "hit" });
+
+      let staged = (frame as Frame<S>).untyped();
+      const groupKeys = [...byCols];
+      if (opts.every !== undefined && dur !== undefined) {
+        const durNs = BigInt(dur.ns);
+        const timeCol = resolveTimeCol(staged, explicitTime, "Timestamp");
+        const timeRt = requireTemporalCol(staged, timeCol, "genai.retrievalMetrics", "time");
+        const effTz = tz ?? (timeRt?.kind === "time" && durNs >= DAY_NS ? "UTC" : undefined);
+        staged = staged.assign((r) => ({ bucket: floorExpr(r[timeCol]!, opts.every!, durNs, timeRt, effTz) }));
+        groupKeys.unshift("bucket");
+      }
+
+      const aggSpec = (r: C.RowOf<DynamicSchema>) => {
+        const lat = r[latencyCol]!.cast(t.Float64);
+        const chunks = r[chunksCol]!.cast(t.Float64);
+        const ctxTok = r[ctxTokCol]!.cast(t.Float64);
+        const rec: Record<string, C.AggValue> = {
+          retrieval_count: count(),
+          total_chunks: chunks.sum(),
+          avg_chunks: chunks.mean(),
+          avg_context_tokens: ctxTok.mean(),
+        };
+        for (const qc of quantiles) {
+          rec[qc.label] = lat.quantile(qc.q);
+        }
+        if (maxCtxCol !== undefined) {
+          const maxCtx = r[maxCtxCol]!.cast(t.Float64);
+          rec["avg_context_utilization"] = when([[maxCtx.gt(0), ctxTok.div(maxCtx)]], lit(null, t.Nullable(t.Float64))).mean();
+        }
+        if (topScoreCol !== undefined) {
+          const sc = r[topScoreCol]!.cast(t.Float64);
+          rec["avg_top_score"] = sc.mean();
+          rec["p50_top_score"] = sc.quantile(0.5);
+        }
+        if (hitCol !== undefined) {
+          const hitExpr = r[hitCol]!;
+          const hitRt = frameColsOf(staged).find((c) => c.name === hitCol)?.rt;
+          const isHit = hitRt?.kind === "bool" ? hitExpr : hitExpr.cast(t.Float64).gt(0);
+          rec["hit_rate"] = when([[isHit, lit(1, t.Float64)]], lit(0, t.Float64)).mean();
+        }
+        return rec;
+      };
+
+      const grouped = groupKeys.length ? staged.groupBy(groupKeys).agg(aggSpec) : staged.agg(aggSpec);
+      const measures: (readonly [string, Measure])[] = [
+        Object.freeze(["retrieval_count", additiveRole()] as const),
+        Object.freeze(["total_chunks", additiveRole()] as const),
+        Object.freeze(["avg_chunks", nonAdditiveRole("Average chunk count cannot be re-averaged across groups.")] as const),
+        Object.freeze(["avg_context_tokens", nonAdditiveRole("Average context tokens cannot be re-averaged across groups.", "tokens")] as const),
+        ...quantiles.map((qc) =>
+          Object.freeze([qc.label, nonAdditiveRole(`Retrieval latency quantile ${qc.label} cannot be re-averaged.`, "ms")] as const),
+        ),
+        ...(maxCtxCol !== undefined ? [Object.freeze(["avg_context_utilization", nonAdditiveRole("Context utilization ratio cannot be re-averaged.")] as const)] : []),
+        ...(topScoreCol !== undefined
+          ? [
+              Object.freeze(["avg_top_score", nonAdditiveRole("Average similarity score cannot be re-averaged.")] as const),
+              Object.freeze(["p50_top_score", nonAdditiveRole("Similarity score quantile cannot be re-averaged.")] as const),
+            ]
+          : []),
+        ...(hitCol !== undefined ? [Object.freeze(["hit_rate", nonAdditiveRole("Retrieval hit rate cannot be re-averaged.")] as const)] : []),
+      ];
+      const roled = withOptionalRoles(grouped, { measures: Object.freeze(measures) });
+      return (groupKeys.length ? sortBySpecs(roled, groupKeys.map((c) => asc(c))) : roled) as unknown as Frame<RetrievalMetricsSchema<S, Quantiles, By, Every>>;
+    }) as unknown as FrameFn<S, RetrievalMetricsSchema<S, Quantiles, By, Every>>;
+  },
+);
+
+/**
+ * Summarize multi-turn LLM conversations/threads by `sessionId` (and optional `by`):
+ * turn count, duration, multi-turn token growth (`first_turn_tokens`, `last_turn_tokens`, `token_growth`, `token_growth_ratio`),
+ * total cost, single-turn drop-off indicator, and optional error exit flag.
+ */
+export const conversationSummary: {
+  <
+    F extends FrameLike,
+    const SessionId extends string = "session_id",
+    const By extends string | readonly string[] | undefined = undefined,
+  >(
+    frame: F,
+    opts?: ConversationSummaryOptions<SessionId, By>,
+  ): SameFrame<F, ConversationSummarySchema<SchemaOfFrame<F>, SessionId, By>>;
+  <
+    S extends Schema = DynamicSchema,
+    const SessionId extends string = "session_id",
+    const By extends string | readonly string[] | undefined = undefined,
+  >(
+    opts?: ConversationSummaryOptions<SessionId, By>,
+  ): FrameFn<S, ConversationSummarySchema<S, SessionId, By>>;
+} = /* @__PURE__ */ dualFrame(
+  "genai.conversationSummary",
+  "sessionId by on time inputTokens outputTokens totalTokens cost status errorCode",
+  <
+    S extends Schema = DynamicSchema,
+    const SessionId extends string = "session_id",
+    const By extends string | readonly string[] | undefined = undefined,
+  >(
+    opts: ConversationSummaryOptions<SessionId, By> = {},
+  ): FrameFn<S, ConversationSummarySchema<S, SessionId, By>> => {
+    const sessionCol = ident(opts.sessionId ?? "session_id");
+    const byCols = dedupe([...strListOf(opts.by, "genai.conversationSummary", "by"), sessionCol]);
+    const explicitTime = resolveTimeAlias(opts.on, opts.time, "genai.conversationSummary", "time");
+    const errCodes = opts.errorCode === undefined
+      ? (["ERROR", "STATUS_CODE_ERROR", "Error"] as const)
+      : requireErrorCode(opts.errorCode, "genai.conversationSummary");
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "genai.conversationSummary");
+      for (const c of byCols) requireCol(frame, c, { caller: "genai.conversationSummary", label: "sessionId/by" });
+      const timeCol = resolveTimeCol(frame, explicitTime, "timestamp");
+      const timeRt = requireTemporalCol(frame, timeCol, "genai.conversationSummary", "time");
+      const inCol = optionalCol(frame, opts.inputTokens, "input_tokens", { caller: "genai.conversationSummary", label: "inputTokens", numeric: true });
+      const outCol = optionalCol(frame, opts.outputTokens, "output_tokens", { caller: "genai.conversationSummary", label: "outputTokens", numeric: true });
+      const totCol = optionalCol(frame, opts.totalTokens, "total_tokens", { caller: "genai.conversationSummary", label: "totalTokens", numeric: true });
+      const costCol = optionalCol(frame, opts.cost, "cost_usd", { caller: "genai.conversationSummary", label: "cost", numeric: true });
+      const statusCol = optionalCol(frame, opts.status, "status", { caller: "genai.conversationSummary", label: "status" });
+
+      const hasTokens = totCol !== undefined || inCol !== undefined || outCol !== undefined;
+      const tokTmp = "__genai_cs_tok";
+      const nullF64 = lit(null, t.Nullable(t.Float64));
+
+      let staged = (frame as Frame<S>).untyped();
+      if (hasTokens) {
+        staged = staged.assign((r) => {
+          const val = totCol !== undefined
+            ? r[totCol]!.cast(t.Float64)
+            : (inCol !== undefined ? r[inCol]!.cast(t.Float64).fillNull(0) : lit(0, t.Float64))
+                .add(outCol !== undefined ? r[outCol]!.cast(t.Float64).fillNull(0) : lit(0, t.Float64));
+          return { [tokTmp]: val };
+        });
+      }
+
+      const grouped = staged.groupBy(byCols).agg((r) => {
+        const ts = r[timeCol]!;
+        const rec: Record<string, C.AggValue> = {
+          turn_count: count(),
+          first_ts: ts.min(),
+          last_ts: ts.max(),
+        };
+        if (hasTokens) {
+          const tok = r[tokTmp]!.cast(t.Float64);
+          rec["total_tokens"] = tok.sum();
+          rec["first_turn_tokens"] = tok.argMin(ts);
+          rec["last_turn_tokens"] = tok.argMax(ts);
+        }
+        if (costCol !== undefined) {
+          rec["total_cost"] = r[costCol]!.cast(t.Float64).sum();
+        }
+        if (statusCol !== undefined) {
+          const errs = count().where(errorPred(r as unknown as Readonly<Record<string, unknown>>, statusCol, errCodes));
+          rec["__genai_cs_errs"] = errs;
+        }
+        return rec;
+      });
+
+      const dropNames: string[] = [];
+      if (statusCol !== undefined) dropNames.push("__genai_cs_errs");
+
+      const derived = grouped.assign((r) => {
+        const isDate = timeRt?.kind === "date";
+        const firstT = r["first_ts"]!;
+        const lastT = r["last_ts"]!;
+        const durationS = isDate
+          ? (lastT as unknown as { dt: { diff(o: unknown, u: string): Expr<TFloat, boolean> } }).dt.diff(firstT, "d").cast(t.Float64).mul(86400)
+          : (lastT as unknown as { dt: { diff(o: unknown, u: string): Expr<TFloat, boolean> } }).dt.diff(firstT, "ms").cast(t.Float64).div(1000);
+        const rec: Record<string, C.RowValue> = {
+          duration_s: durationS,
+          is_single_turn: r["turn_count"]!.eq(1),
+        };
+        if (hasTokens) {
+          const ft = r["first_turn_tokens"]!.cast(t.Float64);
+          const lt = r["last_turn_tokens"]!.cast(t.Float64);
+          rec["token_growth"] = lt.sub(ft);
+          rec["token_growth_ratio"] = when([[ft.notNull().and(ft.gt(0)), lt.div(ft)]], nullF64);
+        }
+        if (statusCol !== undefined) {
+          rec["ended_with_error"] = r["__genai_cs_errs"]!.gt(0);
+        }
+        return rec;
+      });
+
+      const finalFrame = dropNames.length ? derived.drop(...dropNames) : derived;
+      const measures: (readonly [string, Measure])[] = [
+        Object.freeze(["turn_count", additiveRole()] as const),
+        Object.freeze(["duration_s", nonAdditiveRole("Conversation wall-clock duration cannot be summed blindly across overlapping threads.", "s")] as const),
+        ...(hasTokens
+          ? [
+              Object.freeze(["total_tokens", additiveRole({ unit: "tokens" })] as const),
+              Object.freeze(["first_turn_tokens", nonAdditiveRole("Snapshot turn token count is non-additive.", "tokens")] as const),
+              Object.freeze(["last_turn_tokens", nonAdditiveRole("Snapshot turn token count is non-additive.", "tokens")] as const),
+              Object.freeze(["token_growth", nonAdditiveRole("Per-thread token delta is non-additive across unequal lengths.", "tokens")] as const),
+              Object.freeze(["token_growth_ratio", nonAdditiveRole("Per-thread token growth ratio cannot be summed or re-averaged.")] as const),
+            ]
+          : []),
+        ...(costCol !== undefined ? [Object.freeze(["total_cost", additiveRole()] as const)] : []),
+      ];
+      return sortBySpecs(withOptionalRoles(finalFrame, { measures: Object.freeze(measures) }), byCols.map((c) => asc(c))) as unknown as Frame<ConversationSummarySchema<S, SessionId, By>>;
+    }) as unknown as FrameFn<S, ConversationSummarySchema<S, SessionId, By>>;
+  },
+);
+
 /** OpenTelemetry GenAI / LLM telemetry analytics pack (`@chdf/chdf/packs/genai`). */
 export const genai: GenAiNamespace = /* @__PURE__ */ Object.freeze({
   genaiRoles,
@@ -1905,4 +2263,6 @@ export const genai: GenAiNamespace = /* @__PURE__ */ Object.freeze({
   latencyMetrics,
   evalSummary,
   agentTraceTree,
+  retrievalMetrics,
+  conversationSummary,
 });

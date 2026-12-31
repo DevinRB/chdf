@@ -20,19 +20,25 @@ import "../src/arrow.ts";
 import { checkArrowFraming, encodeArrowStream } from "../src/arrow.ts";
 import { versionOf } from "../src/catalog.ts";
 import { buildConnection } from "../src/connect.ts";
+import { fromRows } from "../src/io.ts";
 import { decodeRowBinary } from "../src/rowbinary.ts";
 import {
   ChdfError,
   catalog,
   connect,
   count,
+  decodeCursor,
+  desc,
+  encodeCursor,
   law,
   param,
   sql,
   t,
   tableRef,
+  toLocal,
   wireParams,
 } from "../src/index.ts";
+import { seal } from "../src/seal.ts";
 import { PROBE_SQL, buildCapabilities, defaultCapabilities } from "../src/probe.ts";
 import { SLICE, type TableImpl } from "../src/result.ts";
 import { createDirectTransport, createMockTransport } from "../src/transport.ts";
@@ -1791,3 +1797,78 @@ test("§4.5, §13, L10 [fixture]: (decision 0225, #673) Frame.scalar({ strict: t
 
 
 
+
+test("L5, L8, L10, L11, S2, S26 [fixture]: (#717) encodeCursor/decodeCursor, Table.nextCursor, Frame.after, LocalFrame.after, and seal() compatibility", () => {
+  // 1. Lossless cursor round-trip across bigint, Date, DecimalValue, InstantValue, DateValue, null, string, number, boolean.
+  const tbl = fromRows(
+    [
+      { ts: new Date("2026-01-01T00:00:00.123Z"), id: 9007199254740995n, amt: "123.45", note: "a" },
+      { ts: new Date("2026-01-01T00:00:00.456Z"), id: 9007199254740996n, amt: "99.90", note: null },
+    ],
+    { columns: { ts: t.DateTime64(3, "UTC"), id: t.UInt64, amt: t.Decimal(18, 2), note: t.Nullable(t.String) } },
+  );
+  const tok = tbl.nextCursor(["ts", "id", "amt", "note"]);
+  assert.equal(typeof tok, "string");
+  const dec = decodeCursor(tok!);
+  assert.equal(dec["id"], 9007199254740996n);
+  assert.equal(String(dec["amt"]), "99.90");
+  assert.equal(dec["note"], null);
+  assert.equal(encodeCursor(dec), tok);
+
+  const empty = fromRows([], { columns: { id: t.UInt64 } });
+  assert.equal(empty.nextCursor(["id"]), null);
+
+  // 2. Reject prototype pollution and malformed tokens (L11).
+  const evilJson = '{"v":1,"k":{"__proto__":{"polluted":true}}}';
+  const evilToken = Buffer.from(evilJson, "utf8").toString("base64url");
+  assert.throws(() => decodeCursor(evilToken), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => decodeCursor("!!!not-base64url!!!"), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => encodeCursor({}), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+  // 3. Unsorted Frame / LocalFrame throws E-ORDER on .after().
+  const ref = tableRef("default", "events", { ts: t.DateTime64(3, "UTC"), id: t.UInt64, note: t.Nullable(t.String) });
+  assert.throws(() => ref.after({ ts: new Date(), id: 1n }), (e: unknown) => e instanceof ChdfError && e.code === "E-ORDER");
+  const localData = fromRows(
+    [
+      { ts: 10n, id: 1n, v: "a" },
+      { ts: 10n, id: 2n, v: "b" },
+      { ts: 10n, id: 3n, v: "c" },
+      { ts: 20n, id: 1n, v: "d" },
+    ],
+    { columns: { ts: t.Int64, id: t.UInt64, v: t.String } },
+  );
+  assert.throws(() => toLocal(localData).after({ ts: 10n, id: 1n }), (e: unknown) => e instanceof ChdfError && e.code === "E-ORDER");
+
+  // 4. LocalFrame.after() pagination with token strings and desc/asc mixed keys.
+  const page1 = toLocal(localData).sortBy("ts", "id").limit(2).collect();
+  assert.deepEqual(page1.toObjects().map((r) => r["v"]), ["a", "b"]);
+  const cur1 = page1.nextCursor(["ts", "id"])!;
+  const page2 = toLocal(localData).sortBy("ts", "id").after(cur1).limit(2).collect();
+  assert.deepEqual(page2.toObjects().map((r) => r["v"]), ["c", "d"]);
+  const descPage1 = toLocal(localData).sortBy(desc("ts"), "id").limit(2).collect();
+  assert.deepEqual(descPage1.toObjects().map((r) => r["v"]), ["d", "a"]);
+  const descPage2 = toLocal(localData).sortBy(desc("ts"), "id").after(descPage1.nextCursor(["ts", "id"])!).limit(2).collect();
+  assert.deepEqual(descPage2.toObjects().map((r) => r["v"]), ["b", "c"]);
+
+  // 5. Parameterized .after() with param.optional() seals cleanly in chdf seal (S26)!
+  const pagedQ = ref
+    .sortBy("ts", "id")
+    .after({
+      ts: param.optional("after_ts", t.DateTime64(3, "UTC")),
+      id: param.optional("after_id", t.UInt64),
+    })
+    .limit(25);
+  const sealed = seal({ eventsPage: pagedQ }, { target: "endpoints" });
+  assert.equal(sealed.manifest.queries.length, 1);
+  assert.deepEqual(
+    sealed.manifest.queries[0]!.parameters.map((p) => [p.name, p.required]),
+    [
+      ["after_ts", false],
+      ["after_id", false],
+    ],
+  );
+  // Both omitted -> no WHERE filter in compiled SQL!
+  const sqlFirst = pagedQ.bind({ after_ts: undefined, after_id: undefined }).sql().sql;
+  assert.doesNotMatch(sqlFirst, /\bWHERE\b/);
+  assert.match(sqlFirst, /\bORDER BY\b/);
+});

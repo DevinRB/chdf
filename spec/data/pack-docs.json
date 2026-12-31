@@ -541,6 +541,16 @@
       "signature": "(spans, logs, opts?) | (logs, { bySpan?, traceId?, spanId?, ... }?) => FrameFn",
       "example": "spans.pipe(otel.correlateLogs(logs, { bySpan: true }))"
     },
+    "otel.counterRate": {
+      "summary": "Monotonic reset-aware PromQL-style increase, rate, dt_s, and is_reset over cumulative OTel counters.",
+      "signature": "(frame, opts?) | ({ value?, time?, on?, by?, per? }?) => FrameFn",
+      "example": "metrics.pipe(otel.counterRate({ by: \"service\", per: \"second\" }))"
+    },
+    "otel.histogramQuantiles": {
+      "summary": "Explicit-bounds OTel histogram linear or exponential quantile interpolation (wide arrays or long le/count rows).",
+      "signature": "(frame, opts?) | ({ boundsCol?, countsCol?, bounds?, le?, countCol?, minBound?, mode?, maxBuckets?, quantiles?, by? }?) => FrameFn",
+      "example": "hist.pipe(otel.histogramQuantiles({ bounds: [10, 50, 100, 500], by: \"service\" }))"
+    },
     "analytics.eventRoles": {
       "summary": "Semantic role overlay for event tables (eventTime, entityKeys, dimensions, measures).",
       "signature": "({ time?, on?, entity?, event?, channel?, variant?, dimensions?, measure?, measures?, ... }?)",
@@ -576,6 +586,16 @@
       "signature": "(frame, opts?) | ({ variant?, control?, converted?, metric?, by?, alpha? }?) => FrameFn",
       "example": "exp.pipe(analytics.abTest({ variant: \"arm\", control: \"ctrl\", metric: \"revenue\" }))"
     },
+    "analytics.userPaths": {
+      "summary": "Top-N ordered multi-step event transition sequences (step_1 -> step_2 -> ...) per entity/session using deterministic rowNumber and shift leads.",
+      "signature": "(frame, opts?) | ({ entity?, time?, on?, event?, tieBreak?, maxSteps?, topN?, separator?, minCount? }?) => FrameFn",
+      "example": "events.pipe(analytics.userPaths({ maxSteps: 3, topN: 10 }))"
+    },
+    "analytics.cohortLtv": {
+      "summary": "Cumulative revenue/metric LTV across age buckets 0..maxAge per acquired cohort with nonAdditive snapshot guards.",
+      "signature": "(frame, opts?) | ({ entity?, time?, on?, value?, cohortTime?, unit?, maxAge?, by?, tz? }?) => FrameFn",
+      "example": "orders.pipe(analytics.cohortLtv({ unit: \"month\", maxAge: 6 }))"
+    },
     "genai.genaiRoles": {
       "summary": "Semantic role preset for OTel GenAI/LLM span tables (eventTime, entityKeys, dimensions, tokens, cost, TTFT/TPS/eval).",
       "signature": "({ time?, on?, traceId?, spanId?, entity?, model?, inputTokens?, outputTokens?, cost?, currency?, ttft?, tps?, evalScore?, ... }?)",
@@ -610,6 +630,16 @@
       "summary": "Roll up multi-step agent/tool-call spans per TraceId into span/LLM/tool counts, max_depth, root_operation, tokens, and duration.",
       "signature": "(frame, opts?) | ({ traceId?, spanId?, parentSpanId?, time?, on?, duration?, operation?, depth?, llmOperations?, toolOperations?, ... }?) => FrameFn",
       "example": "spans.pipe(genai.agentTraceTree())"
+    },
+    "genai.retrievalMetrics": {
+      "summary": "Summarize RAG retrieval latency quantiles, chunk counts, context utilization, top-k similarity scores, and hit rate.",
+      "signature": "(frame, opts?) | ({ by?, every?, on?, time?, tz?, latencyMs?, chunks?, contextTokens?, maxContextTokens?, topScore?, hit?, quantiles? }?) => FrameFn",
+      "example": "rag.pipe(genai.retrievalMetrics({ by: \"index_name\" }))"
+    },
+    "genai.conversationSummary": {
+      "summary": "Roll up multi-turn LLM sessions/threads with turn_count, duration_s, token_growth, token_growth_ratio, total_cost, and drop-off indicators.",
+      "signature": "(frame, opts?) | ({ sessionId?, by?, on?, time?, inputTokens?, outputTokens?, totalTokens?, cost?, status?, errorCode? }?) => FrameFn",
+      "example": "turns.pipe(genai.conversationSummary({ sessionId: \"session_id\" }))"
     },
     "ops.queryLogSummary": {
       "summary": "Group system.query_log (or clusterAllReplicas('default', system.query_log) with initialOnly: true) with event_date PK pruning, configurable quantiles/approx, and error rate.",
@@ -650,6 +680,21 @@
       "summary": "Audit system.view_refreshes status, last_refresh_result, exception, overdue next_refresh_time, last_success_age_s, and progress.",
       "signature": "(frame, opts?) | ({ database?, view?, onlyUnhealthy?, onlyFailed?, overdueGraceSeconds?, maxAgeSeconds?, limit?, ... }?) => FrameFn",
       "example": "refreshes.pipe(ops.refreshableViewHealth({ onlyUnhealthy: true }))"
+    },
+    "ops.replicaHealth": {
+      "summary": "Audit system.replicas for readonly replicas, expired sessions, active replica ratio, delay lag, and queue size.",
+      "signature": "(frame, opts?) | ({ maxDelaySeconds?, maxQueueSize?, onlyUnhealthy?, limit?, ... }?) => FrameFn",
+      "example": "replicas.pipe(ops.replicaHealth({ onlyUnhealthy: true }))"
+    },
+    "ops.diskCacheHealth": {
+      "summary": "Audit system.disks free/used/unreserved space ratios, low-space alerts, and optional filesystem cache hit ratios.",
+      "signature": "(frame, opts?) | ({ minFreeRatio?, onlyUnhealthy?, limit?, cacheHitsCol?, cacheMissesCol?, ... }?) => FrameFn",
+      "example": "disks.pipe(ops.diskCacheHealth({ minFreeRatio: 0.15 }))"
+    },
+    "ops.dictionaryHealth": {
+      "summary": "Audit system.dictionaries load status, last_exception, allocated_mib, avg_bytes_per_element, and optional staleness.",
+      "signature": "(frame, opts?) | ({ staleAfterSeconds?, onlyUnhealthy?, limit?, ... }?) => FrameFn",
+      "example": "dicts.pipe(ops.dictionaryHealth({ onlyUnhealthy: true }))"
     }
   }
 }

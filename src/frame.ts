@@ -18,7 +18,7 @@ import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { catalogDictionaries, exprDictionaries, illFormed, scopeDictionaries, type ResolvedDictionary } from "./classify.ts";
 import { civilDate, formatDecimal, instantISO, isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
 import { ChdfError, attachErrorLocation, fail, nearest, notYet } from "./errors.ts";
-import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, RANKED, SCALAR_LIT, ago, bucketRt, choice, relativeDate, closed, count, isEx, lit, literal, list, natural, nodeType, preserveOmittedOn, resolveDeferred, row, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
+import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, RANKED, SCALAR_LIT, ago, bucketRt, buildAfterPredicate, choice, relativeDate, closed, count, isEx, lit, literal, list, natural, nodeType, preserveOmittedOn, resolveDeferred, row, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
 import { JOINED, within } from "./formula.ts";
 import { DENO_INSPECT, FRAME_META, INSPECT, JUPYTER_DISPLAY, attachCompiledDisplay, attachInspectHooks, formatAdvisories, formatFrameSummary, jupyterBundle } from "./format.ts";
 import { catalogSources, described, frameInfo } from "./info.ts";
@@ -1009,6 +1009,22 @@ export class Fr {
         ? Object.freeze({ ...this.#groupOrigin, detail: this.#groupOrigin.detail ?? this, sortKeys: ordered })
         : undefined;
       return this.#make({ kind: "sort", source: this.node, keys: ordered }, this.cols, [], undefined, undefined, nextOrigin);
+    });
+  }
+
+  after(cursor: unknown): Fr {
+    return this.#atVerb(() => {
+      if (this.node.kind !== "sort") {
+        fail("E-ORDER", "after() requires an active sortBy() on the frame.", {
+          suggestion: "Call .sortBy(...keys) ending with a unique tie-breaking key before .after(cursor).",
+        });
+      }
+      const sortNode = this.node;
+      const pred = buildAfterPredicate(sortNode.keys, (name) => this.col(name), cursor);
+      const srcOrigin = this.#groupOrigin ? Object.freeze({ ...this.#groupOrigin, sortKeys: undefined }) : undefined;
+      const src = this.#make(sortNode.source, this.cols, [], this.#facts, [this.#proof], srcOrigin);
+      const filtered = src.filter(pred);
+      return filtered.#make({ kind: "sort", source: filtered.node, keys: sortNode.keys }, filtered.cols, [], undefined, undefined, this.#groupOrigin);
     });
   }
 
@@ -3312,7 +3328,7 @@ export class UnopenedTable {
 }
 
 for (const name of [
-  "col", "filter", "qualify", "select", "selectMatching", "drop", "dropMatching", "rename", "renameWith", "assign", "assignEach", "fillNull", "dropNull", "cast", "explode", "unpivot", "sortBy", "limit", "limitBy", "topN", "distinct", "distinctValues",
+  "col", "filter", "qualify", "select", "selectMatching", "drop", "dropMatching", "rename", "renameWith", "assign", "assignEach", "fillNull", "dropNull", "cast", "explode", "unpivot", "sortBy", "after", "limit", "limitBy", "topN", "distinct", "distinctValues",
   "valueCounts", "countBy", "nanToNull", "last", "groupBy", "agg", "withTotals", "pivot", "resample", "join", "leftJoin", "fullJoin", "crossJoin", "semiJoin", "antiJoin",
   "asofJoin", "union", "unionByName", "dedup", "latestBy", "pipe", "final", "sample", "tap", "untyped", "typed", "cached", "bind", "expect", "withRoles",
   "checkCausal", "toString", "sql", "insertInto", "toIR", "advise", "roles", "ledger", "info", "collect", "head", "show", "one", "maybeOne", "scalar", "exists", "count",
@@ -3475,7 +3491,7 @@ for (const name of ["collect", "head", "show", "one", "maybeOne", "scalar", "exi
 // `dropNull`, `sortBy`, `countBy`, `groupBy`, `union`, `unionByName`, `dedup`, and `expect` take many: their contracts have a rest parameter.
 strict(Fr.prototype, {
   toString: 0, col: 1, selectMatching: 1, dropMatching: 1, rename: 1, renameWith: 2, assign: 1, assignEach: 2, fillNull: 1, cast: 1,
-  limit: "2 offset", limitBy: "2 by offset", topN: "3 by ties", distinct: 0, distinctValues: "2 search match ignoreCase dropNull",
+  limit: "2 offset", after: 1, limitBy: "2 by offset", topN: "3 by ties", distinct: 0, distinctValues: "2 search match ignoreCase dropNull",
   valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on tz", agg: 1, withTotals: 0,
   pivot: "1 by on values agg total",
   resample: "2 on by tz label fill", join: "2 on how where suffix nullsEqual expect validate knownAt recordedAt select",

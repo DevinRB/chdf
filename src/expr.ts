@@ -5,6 +5,7 @@
 import type { Duration, FixedDuration, WindowFunnelMode } from "../spec/contracts.ts";
 import { BUILTINS, LAMBDAS, commonBuiltInType, resolveDtParseTargetRt } from "./builtins.ts";
 import { collationName, dictName, exprDictionaries, fnName, ident, illFormed, jsonPathName, paramName, resolveDictionary, scopeDictionaries, type ResolvedDictionary } from "./classify.ts";
+import { decodeCursor } from "./cursor.ts";
 import { civilDate, formatDecimal, instantISO, isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
 import { fail, nearest, notYet } from "./errors.ts";
 import { DENO_INSPECT, INSPECT, JUPYTER_DISPLAY, formatExprSummary, jupyterBundle } from "./format.ts";
@@ -4374,6 +4375,79 @@ export function stringTest(name: "str.startsWith" | "str.contains" | "str.iconta
 
 /** A placeholder bound later with `frame.bind` (S25, S26). */
 export const param = /* @__PURE__ */ Object.assign(/* @__PURE__ */ takes("param", 2, makeParam(true)), { optional: /* @__PURE__ */ takes("param.optional", 2, makeParam(false)) });
+
+const CURSOR_FORBIDDEN = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+
+/** Build an S2-aware strict lexicographic keyset pagination predicate supporting literals, cursor tokens, and `param`/`param.optional` slots (L8, S2, S26, ADR 0240). */
+export function buildAfterPredicate(
+  keys: readonly { readonly expr: Node; readonly dir: "asc" | "desc"; readonly nulls: "first" | "last" }[],
+  getCol: (name: string) => Ex,
+  cursor: unknown,
+): Ex {
+  if (!keys.length) fail("E-ORDER", "after() requires an active sortBy() on the frame.", { suggestion: "Call .sortBy(...keys) ending with a unique tie-breaking key before .after(cursor)." });
+  let curObj: Record<string, unknown>;
+  if (typeof cursor === "string") {
+    curObj = decodeCursor(cursor);
+  } else if (isPlainObject(cursor)) {
+    curObj = {};
+    for (const k of Object.keys(cursor)) {
+      if (CURSOR_FORBIDDEN.has(k)) fail("E-TYPE", `after() cursor rejects forbidden key ${JSON.stringify(k)}.`);
+      const d = Object.getOwnPropertyDescriptor(cursor, k);
+      if (d && "value" in d && d.value !== undefined) curObj[k] = d.value;
+    }
+  } else {
+    fail("E-TYPE", "after() expects a base64url cursor token string or a plain object mapping sort keys to values or param() slots.");
+  }
+  const keyCols: { readonly name: string; readonly dir: "asc" | "desc"; readonly nulls: "first" | "last" }[] = [];
+  const expected = new Set<string>();
+  for (const k of keys) {
+    if (k.expr.kind !== "col") fail("E-TYPE", "after() cursor pagination requires column sort keys in sortBy().");
+    keyCols.push({ name: k.expr.name, dir: k.dir, nulls: k.nulls });
+    expected.add(k.expr.name);
+    if (!Object.hasOwn(curObj, k.expr.name)) {
+      fail("E-TYPE", `after() cursor is missing sort key ${JSON.stringify(k.expr.name)}.`, {
+        suggestion: `Provide cursor values for all sortBy() columns: [${keys.map((sk) => (sk.expr.kind === "col" ? sk.expr.name : "?")).join(", ")}].`,
+      });
+    }
+  }
+  for (const k of Object.keys(curObj)) {
+    if (!expected.has(k)) {
+      fail("E-TYPE", `after() cursor contains unexpected key ${JSON.stringify(k)} not present in sortBy().`);
+    }
+  }
+
+  const eqs: Ex[] = [];
+  const terms: Ex[] = [];
+  for (const kc of keyCols) {
+    const col = getCol(kc.name);
+    const val = curObj[kc.name];
+    let strictAfter: Ex | undefined;
+    let eqHere: Ex;
+    if (val === null) {
+      if (!col.rt.nullable) {
+        fail("E-TYPE", `after() cursor key ${JSON.stringify(kc.name)} cannot be null for non-nullable column of type ${col.rt.text || col.rt.kind}.`);
+      }
+      eqHere = col.isNull();
+      if (kc.nulls === "first") strictAfter = col.notNull();
+    } else if (col.rt.nullable && isEx(val) && val.node.kind === "param" && val.rt.nullable) {
+      fail("E-PARAM", `after() cannot bind a nullable parameter slot for nullable sort key ${JSON.stringify(kc.name)} because chdf S26 wire parameters are non-nullable.`, {
+        suggestion: `Pass a literal/decoded cursor token ({ ${kc.name}: null, ... }) via .after(token), coalesce the sort key before sortBy(), or pass a non-nullable param(${JSON.stringify(val.node.name)}, type).`,
+      });
+    } else {
+      eqHere = col.eq(val);
+      const cmp = kc.dir === "asc" ? col.gt(val) : col.lt(val);
+      strictAfter = col.rt.nullable && kc.nulls === "last" ? cmp.or(col.isNull()) : cmp;
+    }
+    if (strictAfter !== undefined) {
+      let term = strictAfter;
+      for (let j = eqs.length - 1; j >= 0; j--) term = eqs[j]!.and(term);
+      terms.push(term);
+    }
+    eqs.push(eqHere);
+  }
+  if (!terms.length) return literal(false, t.Bool);
+  return terms.reduce((a, b) => a.or(b));
+}
 
 // What each method takes, as the contracts give it (`Shape`): `1` is one argument, `"2 by orderBy"` two, the last a
 // record of options with those keys. A member whose contract has a rest parameter is not here. The built-ins take

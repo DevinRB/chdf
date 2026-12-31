@@ -118,6 +118,7 @@ import {
   RANKED,
   SCALAR_LIT,
   ago,
+  buildAfterPredicate,
   choice,
   closed,
   count,
@@ -8325,6 +8326,31 @@ class LocalFrameImpl {
     ) as unknown as LocalFrame;
   }
 
+  after(cursor: unknown): LocalFrame {
+    const lastStep = this.#steps[this.#steps.length - 1];
+    if (this.#plan.kind !== "sort" || lastStep?.kind !== "sort") {
+      fail("E-ORDER", "after() requires an active sortBy() on the frame.", {
+        suggestion: "Call .sortBy(...keys) ending with a unique tie-breaking key before .after(cursor).",
+      });
+    }
+    const sortNode = this.#plan;
+    const pred = buildAfterPredicate(sortNode.keys, (name) => this.#ns[this.#has(name).info.name]!, cursor);
+    const predNode = this.#ordered(closed(pred.node, "A predicate"));
+    validateNode(predNode, false, true, undefined, true);
+    checkTemporalCasts(predNode, this.#cols);
+    const frozenPreds = Object.freeze([predNode]);
+    const filterStep: LocalStep = { kind: "filter", predicates: frozenPreds };
+    const filterPlan: PlanNode = Object.freeze({ kind: "filter", source: sortNode.source, predicates: frozenPreds });
+    const nextPlan: PlanNode = Object.freeze({ kind: "sort", source: filterPlan, keys: sortNode.keys });
+    return this.#advance(
+      nextPlan,
+      this.#cols,
+      [...this.#steps.slice(0, -1), filterStep, lastStep],
+      [],
+      { facts: this.#facts, proofs: [this.#proof], groupOrigin: this.#groupOrigin, reuseNs: this.#ns },
+    ) as unknown as LocalFrame;
+  }
+
   limit(n: unknown, options?: unknown): LocalFrame {
     const count = natural(n, "limit() count", 0);
     let offset = 0;
@@ -10924,6 +10950,7 @@ function sealLocalPrototypes(): void {
     unpivot: "1 columns nameAs valueAs",
     sample: "2 offset",
     limit: "2 offset",
+    after: 1,
     limitBy: "2 by offset",
     topN: "3 by ties",
     head: "2 now",

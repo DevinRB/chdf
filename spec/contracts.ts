@@ -5556,6 +5556,12 @@ export interface Frame<S extends Schema = DynamicSchema, GK extends string = any
   cast<const R extends CastSpec<S>>(spec: R): Frame<CastSchema<S, R>, GK, EK>;
   /** Order rows explicitly by column names or `asc()`/`desc()` specs (NULLs last by default, S2). */
   sortBy(...keys: readonly SortSpec<S>[]): Frame<S, GK, EK>;
+  /**
+   * Lexicographic keyset cursor seek over the active `sortBy()` keys (throws `E-ORDER` if unsorted; ADR 0240).
+   * Accepts a base64url cursor token string (from `table.nextCursor()` / `encodeCursor()`) or a plain object mapping
+   * every sort key to a scalar value, `null`, `param()`, or `param.optional()` slot so paginated queries seal cleanly (L8, S2, S26).
+   */
+  after(cursor: string | CursorInput<S>): Frame<S, GK, EK>;
   /** Cap the output to at most `n` rows (with optional `offset`). */
   limit(n: number, options?: { readonly offset?: number }): Frame<S, GK, EK>;
   /**
@@ -6306,6 +6312,11 @@ export interface Table<S extends Schema = DynamicSchema> {
   toHtml(options?: { readonly maxRows?: number; readonly showTypes?: boolean; readonly maxColWidth?: number }): string;
   toString(options?: { readonly maxRows?: number; readonly maxColWidth?: number }): string;
   toArrow(): Uint8Array;
+  /**
+   * Encode the last row's values for `keys` into a lossless base64url cursor token (`null` when empty, L5, ADR 0240).
+   * Works on core, local, and compiler-free `@chdf/chdf/sealed` results.
+   */
+  nextCursor<K extends keyof S & string>(keys: readonly [K, ...K[]] | readonly K[]): string | null;
   /**
    * Hands the underlying buffers to the caller, for transfer to another
    * thread, and invalidates this table: any later use is `E-DETACHED`. A
@@ -8488,6 +8499,8 @@ export interface LocalFrame<S extends Schema = DynamicSchema, GK extends string 
   /** Pure deterministic row-hash sampling matching `Frame.sample()` options without randomness (L10, decision 0193). */
   sample(rateOrRows: number, options?: SampleOptions): LocalFrame<S>;
   sortBy(...keys: readonly SortSpec<S>[]): LocalFrame<S, GK>;
+  /** Lexicographic keyset cursor seek over the active `sortBy()` keys (throws `E-ORDER` if unsorted; ADR 0240). */
+  after(cursor: string | CursorInput<S>): LocalFrame<S, GK>;
   limit(n: number, options?: { readonly offset?: number }): LocalFrame<S>;
   limitBy<const K extends keyof S & string>(n: number, options: { readonly by: K | readonly K[]; readonly offset?: number }): LocalFrame<S>;
   /** Keep top `n` rows globally or per `{ by }` group (with optional `{ ties: true }` via `rank().over().le(n)`, decision 0188). */
@@ -9827,4 +9840,90 @@ export interface FixtureLab<Inputs = unknown, Params = unknown> {
   reference(inputs: Inputs, params: Params): readonly FixtureRow[];
   /** The plan under test. */
   plan(params: Params): AnyFrame;
+}
+
+// ============================================================================
+// 11. Keyset cursor pagination & zero-dep `@chdf/chdf/react` adapters (ADR 0240)
+// ============================================================================
+
+/** Lossless scalar value accepted by `encodeCursor()` / returned by `decodeCursor()`. */
+export type CursorValue = string | number | bigint | boolean | Date | DecimalValue | InstantValue | DateValue | null;
+
+/** Value accepted per sort key in `.after(cursor)`: literal, `null`, `param()`, or `param.optional()` slot. */
+export type CursorSlotValue = CursorValue | Placeholder | Typed<"row", ValidType, boolean>;
+
+/** Plain object mapping sort keys to cursor values or parameter slots for `.after()`. */
+export type CursorInput<S extends Schema = DynamicSchema> =
+  string extends keyof S
+    ? Readonly<Record<string, CursorSlotValue>>
+    : { readonly [K in keyof S & string]?: CursorSlotValue };
+
+/** Encode a flat keyset cursor map into a lossless URL-safe base64url token (L5, L10, ADR 0240). */
+export declare function encodeCursor(values: Readonly<Record<string, CursorValue>>): string;
+
+/** Decode a base64url cursor token back to a flat plain object with lossless scalar types (L5, L10, L11, ADR 0240). */
+export declare function decodeCursor(token: string): Record<string, CursorValue>;
+
+/** Minimal structural runner satisfied by `SealedClient<M>` for `@chdf/chdf/react` (zero React coupling). */
+export interface SealedQueryRunner {
+  run(
+    aliasOrHash: string,
+    params?: Readonly<Record<string, BindValue>>,
+    options?: ExecOptions,
+  ): Promise<Table>;
+}
+
+/** Deterministic, JSON-safe query key tuple for TanStack Query v5 and SWR. */
+export type SealedQueryKey =
+  | readonly ["chdf", "sealed", string]
+  | readonly ["chdf", "sealed", string, Readonly<Record<string, unknown>>];
+
+/** Additional query options passed through to TanStack Query v5 / SWR descriptors. */
+export interface SealedQueryOptionsExtras<TTable extends Table = Table> {
+  readonly execOptions?: ExecOptions;
+  readonly staleTime?: number;
+  readonly gcTime?: number;
+  readonly enabled?: boolean;
+  readonly refetchInterval?: number | false;
+  readonly retry?: boolean | number;
+  readonly maxPages?: number;
+  readonly select?: (data: TTable) => unknown;
+  readonly [key: string]: unknown;
+}
+
+/** Structural descriptor compatible with `@tanstack/react-query` v5 `queryOptions()` and SWR. */
+export interface SealedQueryOptions<TTable extends Table = Table> {
+  readonly queryKey: SealedQueryKey;
+  readonly queryFn: (ctx?: { readonly signal?: AbortSignal }) => Promise<TTable>;
+  readonly [key: string]: unknown;
+}
+
+/** Configuration for `sealedInfiniteQueryOptions()`. */
+export interface SealedInfiniteQueryConfig {
+  readonly params?: Readonly<Record<string, BindValue>>;
+  readonly cursorKeys: readonly [string, ...string[]] | readonly string[];
+  readonly mapCursorParams: (cursor: string | null) => Readonly<Record<string, BindValue>> | undefined;
+  readonly initialPageParam?: string | null;
+}
+
+/** Structural descriptor compatible with `@tanstack/react-query` v5 `infiniteQueryOptions()`. */
+export interface SealedInfiniteQueryOptions<TTable extends Table = Table> {
+  readonly queryKey: readonly ["chdf", "sealed", "infinite", string] | readonly ["chdf", "sealed", "infinite", string, Readonly<Record<string, unknown>>];
+  readonly initialPageParam: string | null;
+  readonly queryFn: (ctx?: { readonly pageParam?: string | null; readonly signal?: AbortSignal }) => Promise<TTable>;
+  readonly getNextPageParam: (lastPage: TTable) => string | null;
+  readonly [key: string]: unknown;
+}
+
+/** Status returned by `SealedResource.status()`. */
+export type SealedResourceStatus = "pending" | "fulfilled" | "rejected";
+
+/** Lazy, L10-pure Suspense / React 19 `use()` resource wrapper over a `SealedClient`. */
+export interface SealedResource<TTable extends Table = Table> {
+  readonly queryKey: SealedQueryKey;
+  readonly promise: Promise<TTable>;
+  preload(): Promise<TTable>;
+  read(): TTable;
+  status(): SealedResourceStatus;
+  reset(): void;
 }

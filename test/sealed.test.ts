@@ -23,6 +23,8 @@ import {
   createEndpointTransport,
   createSealedClient,
   createSealedHandler,
+  decodeCursor,
+  encodeCursor,
   migrateManifest,
   signManifest,
   signManifestAsync,
@@ -30,6 +32,7 @@ import {
   verifyManifestSignature,
   verifyManifestSignatureAsync,
 } from "../src/sealed.ts";
+import { createRowBinaryDecoder } from "../src/rowbinary.ts";
 import { constantTimeEqualHex, hmacSha256Hex, sha256Bytes, sha256Hex } from "../src/sha256.ts";
 import { deltaLake, iceberg, mysql, postgres, r2, s3, s3Tables } from "../src/sources.ts";
 import { questions } from "../dogfood/queries.ts";
@@ -6641,4 +6644,241 @@ test("L8, L10, L11 [fixture]: #703 invalid string options throw E-TYPE while mal
 
   const badEndpoint = [{ ...sealed.endpoints![0]!, alias: "" }];
   assert.equal(refusal(() => createSealedHandler(badEndpoint as never, { url: "https://ch.invalid" })).code, "E-IR");
+});
+
+function encodeVarint(n: number): number[] {
+  const out: number[] = [];
+  let v = n;
+  do {
+    let b = v & 0x7f;
+    v = Math.floor(v / 128);
+    if (v > 0) b |= 0x80;
+    out.push(b);
+  } while (v > 0);
+  return out;
+}
+
+function encodeRbString(s: string): number[] {
+  const b = new TextEncoder().encode(s);
+  return [...encodeVarint(b.length), ...b];
+}
+
+function makeRbSamplePayload(rows: readonly (readonly [bigint, string | null, bigint])[]): {
+  readonly header: Uint8Array;
+  readonly rowBytes: readonly Uint8Array[];
+  readonly full: Uint8Array;
+} {
+  const h: number[] = [
+    ...encodeVarint(3),
+    ...encodeRbString("id"),
+    ...encodeRbString("label"),
+    ...encodeRbString("dec"),
+    ...encodeRbString("UInt64"),
+    ...encodeRbString("Nullable(String)"),
+    ...encodeRbString("Decimal(18, 2)"),
+  ];
+  const header = new Uint8Array(h);
+  const rowBytes = rows.map(([id, label, dec]) => {
+    const idBuf = new ArrayBuffer(8);
+    new DataView(idBuf).setBigUint64(0, id, true);
+    const decBuf = new ArrayBuffer(8);
+    new DataView(decBuf).setBigInt64(0, dec, true);
+    const parts: number[] = [...new Uint8Array(idBuf)];
+    if (label === null) {
+      parts.push(1);
+    } else {
+      parts.push(0, ...encodeRbString(label));
+    }
+    parts.push(...new Uint8Array(decBuf));
+    return new Uint8Array(parts);
+  });
+  const total = header.length + rowBytes.reduce((a, b) => a + b.length, 0);
+  const full = new Uint8Array(total);
+  full.set(header, 0);
+  let off = header.length;
+  for (const r of rowBytes) {
+    full.set(r, off);
+    off += r.length;
+  }
+  return { header, rowBytes, full };
+}
+
+test("L4, L5, L8, L10 [fixture]: (#717) createSealedHandler negotiates lossless JSON/NDJSON REST with Vary: Accept, isolated gwCache, maxResponseBytes, and streaming NDJSON", async () => {
+  const sample = makeRbSamplePayload([
+    [9007199254740993n, "alpha", 12345n],
+    [9007199254740994n, null, -50n],
+  ]);
+  const q = tableRef("default", "metrics", { id: t.UInt64, label: t.Nullable(t.String), dec: t.Decimal(18, 2) })
+    .select("id", "label", "dec")
+    .cached("60s");
+  const sealed = seal({ metrics: q }, { target: "endpoints" });
+  const route = sealed.endpoints![0]!.route;
+
+  let upstreamCalls = 0;
+  const mockFetch = async (_url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    upstreamCalls++;
+    const bodyText = typeof init?.body === "string" ? init.body : "";
+    if (bodyText.includes("FORMAT ArrowStream")) {
+      const tbl = fromRows([{ id: 1n, label: "a", dec: "1.00" }], { columns: { id: t.UInt64, label: t.Nullable(t.String), dec: t.String } });
+      return new Response(Buffer.from(encodeArrowStream(tbl as never)), { status: 200, headers: { "content-type": "application/vnd.apache.arrow.stream" } });
+    }
+    const stream = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        ctrl.enqueue(sample.header);
+        ctrl.enqueue(sample.rowBytes[0]!);
+        ctrl.enqueue(sample.rowBytes[1]!);
+        ctrl.close();
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { "content-type": "application/octet-stream", "x-clickhouse-format": "RowBinaryWithNamesAndTypes" },
+    });
+  };
+
+  const handler = createSealedHandler(sealed.endpoints!, {
+    url: "https://ch.invalid",
+    fetch: mockFetch as typeof globalThis.fetch,
+    cacheableGet: true,
+    cache: true,
+  });
+
+  // 1. Accept: application/json -> lossless JSON envelope with BigInt/Decimal strings!
+  const rJson1 = await handler(new Request(`https://app.invalid${route}`, { method: "GET", headers: { accept: "application/json" } }));
+  assert.equal(rJson1.status, 200);
+  assert.match(rJson1.headers.get("content-type") ?? "", /^application\/json/);
+  assert.match(rJson1.headers.get("vary") ?? "", /\bAccept\b/);
+  assert.equal(rJson1.headers.get("x-chdf-format"), "json");
+  assert.equal(rJson1.headers.get("x-chdf-cache"), "miss");
+  const jsonBody = (await rJson1.json()) as { columns: unknown[]; rows: Record<string, unknown>[]; rowCount: number; meta: Record<string, unknown> };
+  assert.equal(jsonBody.rowCount, 2);
+  assert.equal(jsonBody.columns.length, 3);
+  assert.equal(jsonBody.rows[0]!["id"], "9007199254740993");
+  assert.equal(jsonBody.rows[0]!["dec"], "123.45");
+  assert.equal(jsonBody.rows[1]!["label"], null);
+  assert.equal(jsonBody.rows[1]!["dec"], "-0.50");
+  assert.equal(jsonBody.meta["format"], "json");
+
+  // 2. Second JSON GET hits gwCache.
+  const rJson2 = await handler(new Request(`https://app.invalid${route}`, { method: "GET", headers: { accept: "application/json" } }));
+  assert.equal(rJson2.headers.get("x-chdf-cache"), "hit");
+  assert.equal(upstreamCalls, 1);
+
+  // 3. Accept: application/x-ndjson misses JSON cache entry (gwCache keyed by responseFormat!) and returns NDJSON!
+  const rNd = await handler(new Request(`https://app.invalid${route}`, { method: "GET", headers: { accept: "application/x-ndjson" } }));
+  assert.equal(rNd.status, 200);
+  assert.match(rNd.headers.get("content-type") ?? "", /^application\/x-ndjson/);
+  assert.match(rNd.headers.get("vary") ?? "", /\bAccept\b/);
+  assert.equal(rNd.headers.get("x-chdf-cache"), "miss");
+  assert.equal(upstreamCalls, 2);
+  const ndLines = (await rNd.text()).trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+  assert.equal(ndLines.length, 2);
+  assert.equal(ndLines[0]!["id"], "9007199254740993");
+  assert.equal(ndLines[1]!["id"], "9007199254740994");
+
+  // 4. q-value negotiation: Accept: application/json;q=0.4, application/x-ndjson;q=0.9 -> ndjson!
+  const rQ = await handler(new Request(`https://app.invalid${route}?format=ndjson`, { method: "GET" }));
+  assert.match(rQ.headers.get("content-type") ?? "", /^application\/x-ndjson/);
+  const rQHdr = await handler(new Request(`https://app.invalid${route}`, { method: "GET", headers: { accept: "application/json;q=0.4, application/x-ndjson;q=0.9" } }));
+  assert.match(rQHdr.headers.get("content-type") ?? "", /^application\/x-ndjson/);
+
+  // 5. RowBinary GET misses JSON/NDJSON cache entries.
+  const rRb = await handler(new Request(`https://app.invalid${route}`, { method: "GET", headers: { accept: "application/octet-stream" } }));
+  assert.match(rRb.headers.get("content-type") ?? "", /^application\/octet-stream/);
+  assert.equal(upstreamCalls, 3);
+
+  // 6. maxResponseBytes enforced on encoded JSON payload.
+  const tightHandler = createSealedHandler(sealed.endpoints!, {
+    url: "https://ch.invalid",
+    fetch: mockFetch as typeof globalThis.fetch,
+    maxResponseBytes: 120,
+  });
+  const r413 = await tightHandler(new Request(`https://app.invalid${route}`, { method: "GET", headers: { accept: "application/json" } }));
+  assert.equal(r413.status, 413);
+
+  // 7. Cursor helpers exported directly from compiler-free chdf/sealed.
+  assert.deepEqual(decodeCursor(encodeCursor({ id: 9007199254740993n })), { id: 9007199254740993n });
+});
+
+test("L4, L5 [fixture]: (#717) SealedClient.stream() decodes multi-chunk RowBinary progressively before final chunk arrives, handles 1-byte splits, and detects truncation", async () => {
+  const sample = makeRbSamplePayload([
+    [1n, "first", 100n],
+    [2n, null, 200n],
+    [3n, "third", 300n],
+  ]);
+
+  // 1. 1-byte split test across header + Nullable(String) + Decimal(18, 2).
+  const oneByteDecoder = createRowBinaryDecoder({
+    queryId: "rb-1b",
+    planHash: "p",
+    complete: true,
+    order: "arbitrary",
+    approximate: [],
+    cache: "none",
+    advice: [],
+    ledger: { laws: [], entries: [] },
+  });
+  const oneByteRows: Record<string, unknown>[] = [];
+  for (let i = 0; i < sample.full.length; i++) {
+    for (const tbl of oneByteDecoder.push(sample.full.subarray(i, i + 1))) {
+      oneByteRows.push(...tbl.toObjects());
+    }
+  }
+  oneByteDecoder.finish();
+  assert.equal(oneByteRows.length, 3);
+  assert.equal(oneByteRows[0]!["id"], 1n);
+  assert.equal(oneByteRows[1]!["label"], null);
+  assert.equal(String(oneByteRows[2]!["dec"]), "3.00");
+
+  // 2. Truncated mid-row payload throws E-STREAM-TRUNCATED on finish().
+  const truncDecoder = createRowBinaryDecoder({
+    queryId: "rb-tr",
+    planHash: "p",
+    complete: true,
+    order: "arbitrary",
+    approximate: [],
+    cache: "none",
+    advice: [],
+    ledger: { laws: [], entries: [] },
+  });
+  truncDecoder.push(sample.full.subarray(0, sample.full.length - 3));
+  assert.throws(() => truncDecoder.finish(), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED");
+
+  // 3. True progressive streaming: first Table batch MUST arrive BEFORE the final byte chunk is enqueued!
+  const q = tableRef("default", "metrics", { id: t.UInt64, label: t.Nullable(t.String), dec: t.Decimal(18, 2) }).select("id", "label", "dec");
+  const sealed = seal({ metrics: q }, { target: "endpoints" });
+  let streamCtrl!: ReadableStreamDefaultController<Uint8Array>;
+  let finalChunkEnqueued = false;
+  const progressiveFetch = async (): Promise<Response> =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          streamCtrl = ctrl;
+          ctrl.enqueue(sample.header);
+          ctrl.enqueue(sample.rowBytes[0]!);
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/octet-stream", "x-clickhouse-format": "RowBinaryWithNamesAndTypes" } },
+    );
+
+  const client = createSealedClient(sealed.manifest, {
+    url: "https://ch.invalid",
+    fetch: progressiveFetch as typeof globalThis.fetch,
+    arrow: false,
+  });
+
+  const gotBatches: number[] = [];
+  let sawFirstBeforeFinal = false;
+  for await (const batch of client.stream("metrics")) {
+    gotBatches.push(batch.numRows);
+    if (gotBatches.length === 1) {
+      sawFirstBeforeFinal = !finalChunkEnqueued;
+      streamCtrl.enqueue(sample.rowBytes[1]!);
+      streamCtrl.enqueue(sample.rowBytes[2]!);
+      finalChunkEnqueued = true;
+      streamCtrl.close();
+    }
+  }
+  assert.equal(sawFirstBeforeFinal, true, "first Table batch must yield before final chunk is enqueued");
+  assert.deepEqual(gotBatches, [1, 1, 1]);
 });

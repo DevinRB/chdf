@@ -297,6 +297,13 @@ const SUBPATH_META: Readonly<
     defaultSize: "optional subpath",
     summary: "Zero-dependency schema-as-code DDL builders (`defineTable`, `snapshotFromTables`), L8-quoted migration planner (`planMigration`), Cloud-to-local engine mapper (`mapToLocalEngine`, `snapshotToDdl`), and sequential catalog seeder (`seedCatalog`, `executeDdlStatements`) paired with `chdf migrate` and `chdf seed`.",
   },
+  "./react": {
+    stability: "Experimental",
+    runtime: "Node 22.18+, Browsers, Edge",
+    role: "Zero-dependency React / TanStack Query / SWR / Suspense adapters",
+    defaultSize: "optional subpath",
+    summary: "Pure structural descriptor factories compatible with `@tanstack/react-query` v5, SWR, and React 19 `use()` (`sealedQueryKey`, `sealedQueryOptions`, `sealedInfiniteQueryOptions`, `createSealedResource`) with zero React runtime dependency.",
+  },
 };
 
 function parseBudgetBytes(budgetsMd: string): ReadonlyMap<string, number> {

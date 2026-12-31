@@ -1,7 +1,7 @@
 // End-to-end smoke test for the packed `@chdf/chdf` npm release tarball.
 //
 // Verifies in an isolated temporary ESM project (with `--offline` and zero network/runtime deps):
-//   1. All 19 subpath exports in `package.json` resolve and export non-empty runtime values.
+//   1. All 20 subpath exports in `package.json` resolve and export non-empty runtime values.
 //   2. Core DSL compile/bind (`sql()`), source round-trip (`toSource`/`parseSource`), local execution
 //      (`toLocal` + `@chdf/chdf/io`), Arrow IPC (`@chdf/chdf/arrow`), sealing + Web-Fetch handler
 //      (`@chdf/chdf/seal` + `@chdf/chdf/sealed`), docs (`@chdf/chdf/guide` + `@chdf/chdf/guide/packs`),
@@ -97,7 +97,7 @@ const rootPkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as 
   readonly exports: Readonly<Record<string, unknown>>;
 };
 const exportKeys = Object.keys(rootPkg.exports).sort();
-assert.equal(exportKeys.length, 19, `Expected 19 exports in package.json, got ${exportKeys.length}`);
+assert.equal(exportKeys.length, 20, `Expected 20 exports in package.json, got ${exportKeys.length}`);
 
 const work = mkdtempSync(join(realpathSync(tmpdir()), "chdf-smoke-tarball-"));
 try {
@@ -301,6 +301,12 @@ assert.equal(ddlMod.mapToLocalEngine("SharedReplacingMergeTree"), "ReplacingMerg
 const snapTbl = ddlMod.snapshotFromTables([defTbl]);
 assert.equal(ddlMod.planMigration(snapTbl, snapTbl).hasChanges, false);
 
+// 11. Zero-dependency React / TanStack Query / SWR adapters
+const reactMod = loaded.get("@chdf/chdf/react");
+assert.deepEqual(reactMod.sealedQueryKey("q", { tenant: "acme" }), ["chdf", "sealed", "q", { tenant: "acme" }]);
+const reactRes = reactMod.createSealedResource({ run: async () => { throw new Error("lazy"); } }, "q");
+assert.equal(reactRes.status(), "pending");
+
 console.log(JSON.stringify({ subpaths: subpaths.length, chdbOutcome, sqlOk: true, tsPluginOk: true }));
 `,
     "utf8",
@@ -311,9 +317,9 @@ console.log(JSON.stringify({ subpaths: subpaths.length, chdbOutcome, sqlOk: true
     encoding: "utf8",
   }).trim();
   const parsed = JSON.parse(esmOut) as { readonly subpaths: number; readonly chdbOutcome: string };
-  assert.equal(parsed.subpaths, 19);
+  assert.equal(parsed.subpaths, 20);
 
-  // Also test CJS loading (`require()` and `await import()`) across all 19 subpaths in standalone `.cjs` files.
+  // Also test CJS loading (`require()` and `await import()`) across all 20 subpaths in standalone `.cjs` files.
   writeFileSync(
     join(consumer, "smoke-plugin.cjs"),
     `const assert = require("node:assert/strict");
@@ -351,6 +357,7 @@ const sources = require("@chdf/chdf/sources");
 const chdbMod = require("@chdf/chdf/chdb");
 const mcpMod = require("@chdf/chdf/mcp");
 const ddlMod = require("@chdf/chdf/ddl");
+const reactMod = require("@chdf/chdf/react");
 const tsPlugin = require("@chdf/chdf/ts-plugin");
 
 const trades = chdf.tableRef("market", "trades", {
@@ -418,6 +425,10 @@ assert.equal(typeof ddlMod.snapshotToDdl, "function");
 assert.equal(typeof ddlMod.planMigration, "function");
 assert.equal(typeof ddlMod.executeDdlStatements, "function");
 assert.equal(typeof ddlMod.seedCatalog, "function");
+assert.equal(typeof reactMod.sealedQueryKey, "function");
+assert.equal(typeof reactMod.sealedQueryOptions, "function");
+assert.equal(typeof reactMod.sealedInfiniteQueryOptions, "function");
+assert.equal(typeof reactMod.createSealedResource, "function");
 assert.equal(typeof tsPlugin, "function");
 assert.equal(typeof tsPlugin({ typescript: {} }).create, "function");
 
@@ -437,7 +448,7 @@ async function main() {
     assert.equal(err.code, "E-CAPABILITY");
   }
 
-  // Dynamic await import(...) from CJS across all 19 subpaths shares the same runtime module graph
+  // Dynamic await import(...) from CJS across all 20 subpaths shares the same runtime module graph
   for (const spec of subpaths) {
     const esmMod = await import(spec);
     assert.ok(Object.keys(esmMod).length > 0, \`CJS await import(\${spec}) must be non-empty\`);
@@ -460,7 +471,7 @@ main().catch((err) => {
   );
   const cjsOut = execFileSync(process.execPath, [join(consumer, "smoke-cjs.cjs")], { cwd: consumer, encoding: "utf8" }).trim();
   const cjsParsed = JSON.parse(cjsOut) as { readonly cjsSubpaths: number };
-  assert.equal(cjsParsed.cjsSubpaths, 19);
+  assert.equal(cjsParsed.cjsSubpaths, 20);
 
   // CLI checks via `npx --no-install chdf` from the installed package.
   const helpOut = runNpx(["--no-install", "chdf", "--help"], consumer);

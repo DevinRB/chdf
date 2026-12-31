@@ -43,7 +43,7 @@ import type {
 } from "../../spec/contracts.ts";
 import { ident } from "../classify.ts";
 import { fail } from "../errors.ts";
-import { ascSpec, count as countImpl, literal, when as whenImpl, windowFunnel as windowFunnelImpl, zoneOf } from "../expr.ts";
+import { ascSpec, count as countImpl, descSpec, literal, ranking, when as whenImpl, windowFunnel as windowFunnelImpl, zoneOf } from "../expr.ts";
 import { given, takes } from "../takes.ts";
 import { t as tImpl, type RType } from "../types.ts";
 import { duration, fixedDuration } from "../value.ts";
@@ -81,6 +81,8 @@ const count = countImpl as unknown as typeof C.count;
 const lit = literal as unknown as typeof C.lit;
 const when = whenImpl as unknown as typeof C.when;
 const asc = ascSpec as unknown as typeof C.asc;
+const desc = descSpec as unknown as typeof C.desc;
+const rowNumber = ((options?: unknown) => ranking("rowNumber", options)) as unknown as typeof C.rowNumber;
 const windowFunnel = windowFunnelImpl as unknown as typeof C.windowFunnel;
 
 const WEEK_NS = 604_800_000_000_000n;
@@ -463,6 +465,73 @@ export type AbTestSchema<
   ColType<TStr, false>
 >;
 
+export interface UserPathsOptions {
+  /** Entity/session identifier column (default non-inferred single `entityKeys` or `"user_id"`). */
+  readonly entity?: string;
+  /** Timestamp column (alias for `time`). */
+  readonly on?: string;
+  /** Timestamp column (default `eventTime` role or `"ts"`). */
+  readonly time?: string;
+  /** Event name column (default `"event"`). */
+  readonly event?: string;
+  /** Optional tie-breaking column when two events share the exact same timestamp. */
+  readonly tieBreak?: string;
+  /** Maximum ordered transition steps per entity/session (default `3`, range `2..10`). */
+  readonly maxSteps?: number;
+  /** Maximum top paths returned (default `20`). */
+  readonly topN?: number;
+  /** Path step delimiter (default `" -> "`). */
+  readonly separator?: string;
+  /** Minimum entity count threshold (default `1`). */
+  readonly minCount?: number;
+}
+
+export interface CohortLtvOptions<
+  By extends string | readonly string[] | undefined = undefined,
+> {
+  /** Entity/user identifier column (default non-inferred single `entityKeys` or `"user_id"`). */
+  readonly entity?: string;
+  /** Event timestamp column (alias for `time`). */
+  readonly on?: string;
+  /** Event timestamp column (default `eventTime` role or `"ts"`). */
+  readonly time?: string;
+  /** Revenue / value metric column (default `"revenue"`). */
+  readonly value?: string;
+  /** Optional explicit cohort acquisition timestamp column (defaults to `min(time)` per entity). */
+  readonly cohortTime?: string;
+  /** Cohort age bucket unit: `"day"`, `"week"`, or `"month"` (default `"month"`). */
+  readonly unit?: "day" | "week" | "month";
+  /** Maximum cohort age bucket emitted inclusively (`0..maxAge`, default `12`, max `120`). */
+  readonly maxAge?: number;
+  /** Optional extra grouping dimensions alongside `cohort` and `age`. */
+  readonly by?: By;
+  /** Optional IANA timezone for calendar cohort bucketing. */
+  readonly tz?: string;
+}
+
+export type UserPathsSchema = AsSchema<{
+  readonly path: ColType<TStr, false>;
+  readonly entity_count: CountCol;
+  readonly share: ColType<TFloat, true>;
+}>;
+
+export type CohortLtvSchema<
+  S extends Schema = DynamicSchema,
+  By extends string | readonly string[] | undefined = undefined,
+> = PackAggSchema<
+  S,
+  KeysOf<By>,
+  {
+    readonly cohort: ColType<TTime | TDate, false>;
+    readonly age: ColType<TFloat, false>;
+    readonly cohort_size: ColType<TFloat, true>;
+    readonly active_entities: CountCol;
+    readonly period_value: ColType<TFloat, true>;
+    readonly cumulative_value: ColType<TFloat, true>;
+    readonly ltv: ColType<TFloat, true>;
+  }
+>;
+
 export interface AnalyticsNamespace {
   readonly eventRoles: typeof eventRoles;
   readonly funnel: typeof funnel;
@@ -471,6 +540,8 @@ export interface AnalyticsNamespace {
   readonly dauMau: typeof dauMau;
   readonly attribution: typeof attribution;
   readonly abTest: typeof abTest;
+  readonly userPaths: typeof userPaths;
+  readonly cohortLtv: typeof cohortLtv;
 }
 
 // ---------------------------------------------------------------------------
@@ -2161,6 +2232,216 @@ export const abTest: {
 // Namespace Export
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// 8. Ordered User Paths & Cumulative Cohort LTV (ADR 0240)
+// ---------------------------------------------------------------------------
+
+const COHORT_UNIT_MAP = /* @__PURE__ */ Object.freeze({
+  day: { every: "1d" as DurationInput, stepSeconds: 86_400, calMonths: 0 },
+  week: { every: "1w" as DurationInput, stepSeconds: 604_800, calMonths: 0 },
+  month: { every: "1mo" as DurationInput, stepSeconds: 0, calMonths: 1 },
+});
+
+/**
+ * Top-N ordered multi-step event transition sequences (`"step_1 -> step_2 -> ..."`) per entity/session.
+ * Uses deterministic `rowNumber()` + `shift(-k)` lead steps (zero `groupArray` ordering ambiguity, safe-mode IR).
+ */
+export const userPaths: {
+  <F extends FrameLike>(frame: F, opts?: UserPathsOptions): SameFrame<F, UserPathsSchema>;
+  <S extends Schema = DynamicSchema>(opts?: UserPathsOptions): FrameFn<S, UserPathsSchema>;
+} = /* @__PURE__ */ dualFrame(
+  "analytics.userPaths",
+  "entity on time event tieBreak maxSteps topN separator minCount",
+  <S extends Schema = DynamicSchema>(opts: UserPathsOptions = {}): FrameFn<S, UserPathsSchema> => {
+    const explicitTime = resolveTimeAlias(opts.on, opts.time, "analytics.userPaths", "time");
+    const eventCol = ident(opts.event ?? "event");
+    const tieBreakCol = opts.tieBreak !== undefined ? ident(opts.tieBreak) : undefined;
+    const maxSteps = opts.maxSteps ?? 3;
+    if (!Number.isSafeInteger(maxSteps) || maxSteps < 2 || maxSteps > 10) {
+      fail("E-TYPE", `analytics.userPaths({ maxSteps }) must be an integer in [2, 10], got ${String(maxSteps)}.`);
+    }
+    const topN = opts.topN ?? 20;
+    if (!Number.isSafeInteger(topN) || topN < 1) {
+      fail("E-TYPE", `analytics.userPaths({ topN }) must be a positive integer, got ${String(topN)}.`);
+    }
+    const minCount = opts.minCount ?? 1;
+    if (!Number.isSafeInteger(minCount) || minCount < 1) {
+      fail("E-TYPE", `analytics.userPaths({ minCount }) must be a positive integer, got ${String(minCount)}.`);
+    }
+    const sep = opts.separator ?? " -> ";
+    if (typeof sep !== "string" || sep.length === 0) {
+      fail("E-TYPE", "analytics.userPaths({ separator }) must be a non-empty string.");
+    }
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "analytics.userPaths");
+      const entityCol = resolveSingleEntityCol(frame, opts.entity, "user_id");
+      const timeCol = resolveTimeCol(frame, explicitTime, "ts");
+      requireCol(frame, entityCol, { caller: "analytics.userPaths", label: "entity" });
+      requireCol(frame, timeCol, { caller: "analytics.userPaths", label: "time" });
+      requireCol(frame, eventCol, { caller: "analytics.userPaths", label: "event" });
+      if (tieBreakCol !== undefined) requireCol(frame, tieBreakCol, { caller: "analytics.userPaths", label: "tieBreak" });
+
+      const orderBy = tieBreakCol !== undefined ? [asc(timeCol), asc(tieBreakCol)] : [asc(timeCol)];
+      const win = { by: [entityCol], orderBy };
+      const staged = (frame as Frame<S>).untyped()
+        .assign((r) => {
+          const ev = r[eventCol]!.cast(t.String);
+          const rec: Record<string, C.RowValue> = {
+            __up_rn: rowNumber(win),
+            __up_s0: ev,
+          };
+          for (let k = 1; k < maxSteps; k++) {
+            rec[`__up_s${k}`] = ev.shift(-k, win);
+          }
+          return rec;
+        })
+        .filter((r) => r["__up_rn"]!.eq(1))
+        .assign((r) => {
+          let pathExpr = r["__up_s0"]!.cast(t.String);
+          for (let k = 1; k < maxSteps; k++) {
+            const sk = r[`__up_s${k}`]!.cast(t.String);
+            pathExpr = when(
+              [[sk.notNull(), pathExpr.str.concat(sep, sk)]],
+              pathExpr,
+            );
+          }
+          return { path: pathExpr };
+        })
+        .groupBy("path")
+        .agg(() => ({ entity_count: count() }))
+        .filter((r) => r["entity_count"]!.ge(minCount))
+        .assign((r) => {
+          const cnt = r["entity_count"]!.cast(t.Float64);
+          const total = cnt.sum().over();
+          return { share: when([[total.gt(0), cnt.div(total)]], lit(0, t.Float64)) };
+        });
+
+      const roled = withOptionalRoles(staged, {
+        measures: Object.freeze([
+          Object.freeze(["entity_count", Object.freeze({ kind: "additive" as const })] as const),
+          Object.freeze(["share", Object.freeze({ kind: "nonAdditive" as const, reason: "Path share cannot be summed without care across overlapping filters." })] as const),
+        ]),
+      });
+      return sortBySpecs(roled, [desc("entity_count"), asc("path")]).limit(topN) as unknown as Frame<UserPathsSchema>;
+    }) as unknown as FrameFn<S, UserPathsSchema>;
+  },
+);
+
+/**
+ * Cumulative revenue/value LTV per acquired cohort across age buckets `0..maxAge`.
+ * Tags `period_value` additive and `cohort_size`, `active_entities`, `cumulative_value`, and `ltv` non-additive.
+ */
+export const cohortLtv: {
+  <F extends FrameLike, const By extends string | readonly string[] | undefined = undefined>(
+    frame: F,
+    opts?: CohortLtvOptions<By>,
+  ): SameFrame<F, CohortLtvSchema<SchemaOfFrame<F>, By>>;
+  <S extends Schema = DynamicSchema, const By extends string | readonly string[] | undefined = undefined>(
+    opts?: CohortLtvOptions<By>,
+  ): FrameFn<S, CohortLtvSchema<S, By>>;
+} = /* @__PURE__ */ dualFrame(
+  "analytics.cohortLtv",
+  "entity on time value cohortTime unit maxAge by tz",
+  <S extends Schema = DynamicSchema, const By extends string | readonly string[] | undefined = undefined>(
+    opts: CohortLtvOptions<By> = {},
+  ): FrameFn<S, CohortLtvSchema<S, By>> => {
+    const explicitTime = resolveTimeAlias(opts.on, opts.time, "analytics.cohortLtv", "time");
+    const valueCol = ident(opts.value ?? "revenue");
+    const explicitCohortTime = opts.cohortTime !== undefined ? ident(opts.cohortTime) : undefined;
+    const unit = opts.unit ?? "month";
+    if (!(unit in COHORT_UNIT_MAP)) {
+      fail("E-TYPE", `analytics.cohortLtv({ unit }) must be "day", "week", or "month", got ${JSON.stringify(unit)}.`);
+    }
+    const maxAge = opts.maxAge ?? 12;
+    if (!Number.isSafeInteger(maxAge) || maxAge < 0 || maxAge > 120) {
+      fail("E-TYPE", `analytics.cohortLtv({ maxAge }) must be an integer in [0, 120], got ${String(maxAge)}.`);
+    }
+    const byCols = dedupe(strListOf(opts.by, "analytics.cohortLtv", "by"));
+    const tz = requireTz(opts.tz, "analytics.cohortLtv");
+    const cfg = COHORT_UNIT_MAP[unit];
+    const dur = duration(cfg.every);
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "analytics.cohortLtv");
+      const entityCol = resolveSingleEntityCol(frame, opts.entity, "user_id");
+      const timeCol = resolveTimeCol(frame, explicitTime, "ts");
+      requireCol(frame, entityCol, { caller: "analytics.cohortLtv", label: "entity" });
+      const timeRt = requireTemporalCol(frame, timeCol, "analytics.cohortLtv", "time");
+      requireCol(frame, valueCol, { numeric: true, caller: "analytics.cohortLtv", label: "value" });
+      for (const c of byCols) requireCol(frame, c, { caller: "analytics.cohortLtv", label: "by" });
+      if (explicitCohortTime !== undefined) {
+        requireTemporalCol(frame, explicitCohortTime, "analytics.cohortLtv", "cohortTime");
+      }
+
+      const base = retractNonAdditiveMeasure((frame as Frame<S>).untyped(), valueCol);
+      const bucketKey = "__cltv_bucket";
+      const staged = base.assign((r) => ({
+        [bucketKey]: retentionBucketExpr(r[timeCol]!, cfg.every, dur, timeRt, tz, "monday"),
+      }));
+
+      const cohortSource = explicitCohortTime !== undefined
+        ? base
+            .select((r) => {
+              const rec: Record<string, C.RowValue> = { [entityCol]: r[entityCol]! };
+              for (const k of byCols) rec[k] = r[k]!;
+              rec["cohort"] = retentionBucketExpr(r[explicitCohortTime]!, cfg.every, dur, timeRt, tz, "monday");
+              return rec;
+            })
+            .groupBy([entityCol, ...byCols])
+            .agg((r) => ({ cohort: r["cohort"]!.min() }))
+        : staged
+            .groupBy([entityCol, ...byCols])
+            .agg((r) => ({ cohort: r[bucketKey]!.min() }));
+
+      const cohortGroupKeys = [...byCols, "cohort"];
+      const cohortSizes = cohortSource
+        .groupBy(cohortGroupKeys)
+        .agg((r) => ({ cohort_size: r[entityCol]!.nunique().cast(t.Float64) }));
+
+      const joinKeys = [entityCol, ...byCols];
+      const withAge = staged
+        .leftJoin(cohortSource, { on: joinKeys, nullsEqual: true })
+        .assign((r) => ({
+          age: cfg.calMonths > 0
+            ? calendarOffsetExpr(r[bucketKey]!, r["cohort"]!, cfg.calMonths, timeRt, tz).cast(t.Float64)
+            : elapsedSecondsExpr(r[bucketKey]!, r["cohort"]!, timeRt).div(cfg.stepSeconds).round(0).cast(t.Float64),
+        }))
+        .filter((r) => r["age"]!.ge(0).and(r["age"]!.le(maxAge)));
+
+      const groupKeys = [...byCols, "cohort", "age"];
+      const byAge = withAge
+        .groupBy(groupKeys)
+        .agg((r) => ({
+          active_entities: r[entityCol]!.nunique(),
+          period_value: r[valueCol]!.cast(t.Float64).sum(),
+        }))
+        .leftJoin(cohortSizes, { on: cohortGroupKeys, nullsEqual: true });
+
+      const win = { by: cohortGroupKeys, orderBy: [asc("age")] };
+      const out = byAge.assign((r) => {
+        const cumVal = r["period_value"]!.cast(t.Float64).sum().cum(win);
+        const sz = r["cohort_size"]!.cast(t.Float64);
+        return {
+          cumulative_value: cumVal,
+          ltv: when([[sz.notNull().and(sz.gt(0)), cumVal.div(sz)]], lit(0, t.Float64)),
+        };
+      });
+
+      const roled = withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze(["period_value", Object.freeze({ kind: "additive" as const })] as const),
+          Object.freeze(["cohort_size", Object.freeze({ kind: "nonAdditive" as const, reason: "Cohort size repeats on every age row and cannot be summed across ages." })] as const),
+          Object.freeze(["active_entities", Object.freeze({ kind: "nonAdditive" as const, reason: "Active entities across age buckets overlap and cannot be summed." })] as const),
+          Object.freeze(["cumulative_value", Object.freeze({ kind: "nonAdditive" as const, reason: "Cumulative snapshot values cannot be summed across age buckets." })] as const),
+          Object.freeze(["ltv", Object.freeze({ kind: "nonAdditive" as const, reason: "Cohort LTV cannot be summed or re-averaged across cohorts." })] as const),
+        ]),
+      });
+      return sortByAsc(roled, groupKeys) as unknown as Frame<CohortLtvSchema<S, By>>;
+    }) as unknown as FrameFn<S, CohortLtvSchema<S, By>>;
+  },
+);
+
 /** Product, web & event analytics pack (`@chdf/chdf/packs/analytics`). */
 export const analytics: AnalyticsNamespace = /* @__PURE__ */ Object.freeze({
   eventRoles,
@@ -2170,4 +2451,6 @@ export const analytics: AnalyticsNamespace = /* @__PURE__ */ Object.freeze({
   dauMau,
   attribution,
   abTest,
+  userPaths,
+  cohortLtv,
 });

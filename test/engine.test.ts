@@ -12345,3 +12345,186 @@ test("L8, L9, L11 [fixture]: #715 Wave D2 live HTTP Connection.insert(), Connect
 
 
 
+
+test("L4, L5, L8, L9, S2, S26 [fixture]: (#717) live sealed JSON/NDJSON REST, streaming RowBinary, parameterized .after(cursor), and 9 domain pack expansions", async () => {
+  const { seal } = await import("../src/seal.ts");
+  const { createSealedHandler, createSealedClient, decodeCursor } = await import("../src/sealed.ts");
+  const { counterRate, histogramQuantiles } = await import("../src/packs/otel.ts");
+  const { retrievalMetrics, conversationSummary } = await import("../src/packs/genai.ts");
+  const { userPaths, cohortLtv } = await import("../src/packs/analytics.ts");
+  const { replicaHealth, diskCacheHealth, dictionaryHealth } = await import("../src/packs/ops.ts");
+
+  const dbName = `chdf_w717_${process.pid}_${Math.floor(Math.random() * 1e6)}`;
+  const serverUrl = process.env["CHDF_ENGINE_URL"];
+  db.exec(`CREATE DATABASE IF NOT EXISTS ${dbName}`);
+  try {
+    db.exec(`CREATE TABLE ${dbName}.items (ts DateTime64(3, 'UTC'), id UInt64, note Nullable(String), amt Decimal(18, 2)) ENGINE = MergeTree ORDER BY (ts, id)`);
+    db.exec(`INSERT INTO ${dbName}.items VALUES
+      ('2026-01-01 00:00:00.000', 9007199254740993, NULL, 10.50),
+      ('2026-01-01 00:00:00.000', 9007199254740994, 'b', 20.25),
+      ('2026-01-01 00:00:01.000', 9007199254740995, 'c', 30.00),
+      ('2026-01-01 00:00:02.000', 9007199254740996, NULL, 40.75)`);
+
+    db.exec(`CREATE TABLE ${dbName}.counters (service String, timestamp DateTime64(3, 'UTC'), value Float64) ENGINE = MergeTree ORDER BY (service, timestamp)`);
+    db.exec(`INSERT INTO ${dbName}.counters VALUES
+      ('api', '2026-01-01 00:00:00.000', 100),
+      ('api', '2026-01-01 00:00:10.000', 150),
+      ('api', '2026-01-01 00:00:20.000', 20)`);
+
+    db.exec(`CREATE TABLE ${dbName}.hist (service String, explicit_bounds Array(Float64), bucket_counts Array(UInt64)) ENGINE = MergeTree ORDER BY service`);
+    db.exec(`INSERT INTO ${dbName}.hist VALUES ('api', [10, 50, 100], [2, 6, 2, 0])`);
+
+    db.exec(`CREATE TABLE ${dbName}.rag (index_name String, retrieval_latency_ms Float64, chunks_retrieved UInt32, context_tokens UInt32, max_context_tokens UInt32, top_score Float64, hit UInt8) ENGINE = MergeTree ORDER BY index_name`);
+    db.exec(`INSERT INTO ${dbName}.rag VALUES ('docs', 10, 4, 400, 1000, 0.9, 1), ('docs', 30, 6, 600, 1000, 0.7, 0)`);
+
+    db.exec(`CREATE TABLE ${dbName}.turns (session_id String, timestamp DateTime64(3, 'UTC'), input_tokens UInt32, output_tokens UInt32, cost_usd Float64, status String) ENGINE = MergeTree ORDER BY (session_id, timestamp)`);
+    db.exec(`INSERT INTO ${dbName}.turns VALUES
+      ('s1', '2026-01-01 00:00:00.000', 100, 20, 0.01, 'OK'),
+      ('s1', '2026-01-01 00:00:30.000', 200, 40, 0.02, 'ERROR'),
+      ('s2', '2026-01-01 00:01:00.000', 50, 10, 0.005, 'OK')`);
+
+    db.exec(`CREATE TABLE ${dbName}.events (user_id String, ts DateTime64(3, 'UTC'), event String) ENGINE = MergeTree ORDER BY (user_id, ts)`);
+    db.exec(`INSERT INTO ${dbName}.events VALUES
+      ('u1', '2026-01-01 00:00:00.000', 'home'),
+      ('u1', '2026-01-01 00:01:00.000', 'search'),
+      ('u1', '2026-01-01 00:02:00.000', 'buy'),
+      ('u2', '2026-01-01 00:00:00.000', 'home'),
+      ('u2', '2026-01-01 00:01:00.000', 'exit')`);
+
+    db.exec(`CREATE TABLE ${dbName}.orders (user_id String, ts DateTime64(3, 'UTC'), revenue Float64) ENGINE = MergeTree ORDER BY (user_id, ts)`);
+    db.exec(`INSERT INTO ${dbName}.orders VALUES
+      ('u1', '2026-01-05 00:00:00.000', 10),
+      ('u1', '2026-02-05 00:00:00.000', 30),
+      ('u2', '2026-01-10 00:00:00.000', 20)`);
+
+    const itemsRef = tableRef(dbName, "items", {
+      ts: t.DateTime64(3, "UTC"),
+      id: t.UInt64,
+      note: t.Nullable(t.String),
+      amt: t.Decimal(18, 2),
+    });
+
+    const conn = serverUrl
+      ? await connect({ url: serverUrl })
+      : await connect({ url: "http://engine.invalid", transport: db.transport() });
+    try {
+      const settingsList: readonly (Readonly<Record<string, string | number | boolean>> | undefined)[] = [
+        undefined,
+        { min_count_to_compile_expression: 0 },
+      ];
+      for (const settings of settingsList) {
+        if (!serverUrl) {
+          // Run via embedded chdb helper for non-HTTP runs.
+          const cr = db.query(`${tableRef(dbName, "counters", { service: t.String, timestamp: t.DateTime64(3, "UTC"), value: t.Float64 }).withRoles({ entityKeys: ["service"], eventTime: "timestamp", uniqueOrder: true }).pipe(counterRate({ by: "service" })).sortBy("timestamp").sql().sql}`);
+          assert.equal(cr.length, 3);
+          break;
+        }
+        const opt = settings ? { settings } : {};
+        const qExec = (f: unknown) => conn.attach(f as never);
+
+        // 1. Sealed parameterized .after(cursor) with nullable & composite sort keys!
+        const pagedQ = itemsRef
+          .sortBy("ts", "id")
+          .after({ ts: param.optional("after_ts", t.DateTime64(3, "UTC")), id: param.optional("after_id", t.UInt64) })
+          .limit(2);
+        const sealed = seal({ itemsPage: pagedQ }, { target: "endpoints" });
+        const handler = createSealedHandler(sealed.endpoints!, { url: serverUrl });
+        const client = createSealedClient(sealed.manifest, {
+          url: "http://gw.invalid",
+          fetch: ((input: RequestInfo | URL, init?: RequestInit) => handler(new Request(input, init))) as typeof globalThis.fetch,
+          arrow: false,
+        });
+
+        const p1 = await client.run("itemsPage", {}, opt);
+        assert.equal(p1.numRows, 2);
+        const c1 = p1.nextCursor(["ts", "id"])!;
+        const d1 = decodeCursor(c1);
+        assert.equal(d1["id"], 9007199254740994n);
+        const p2 = await client.run("itemsPage", { after_ts: d1["ts"] as never, after_id: d1["id"] as never }, opt);
+        assert.equal(p2.numRows, 2);
+        assert.deepEqual(p2.col("id").toArray(), [9007199254740995n, 9007199254740996n]);
+
+        // 2. REST JSON lossless BigInt/Decimal + NDJSON streaming through createSealedHandler!
+        const route = sealed.endpoints![0]!.route;
+        const rJson = await handler(new Request(`http://gw.invalid${route}`, { headers: { accept: "application/json" } }));
+        assert.equal(rJson.status, 200);
+        const jBody = (await rJson.json()) as { rowCount: number; rows: Record<string, unknown>[] };
+        assert.equal(jBody.rowCount, 2);
+        assert.equal(jBody.rows[0]!["id"], "9007199254740993");
+        assert.equal(jBody.rows[0]!["amt"], "10.50");
+
+        const rNd = await handler(new Request(`http://gw.invalid${route}`, { headers: { accept: "application/x-ndjson" } }));
+        assert.equal(rNd.status, 200);
+        const ndLines = (await rNd.text()).trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+        assert.equal(ndLines.length, 2);
+        assert.equal(ndLines[1]!["id"], "9007199254740994");
+
+        // 3. Incremental RowBinary streaming in SealedClient.stream().
+        const streamedIds: unknown[] = [];
+        for await (const batch of client.stream("itemsPage", {}, opt)) {
+          streamedIds.push(...batch.col("id").toArray());
+        }
+        assert.deepEqual(streamedIds, [9007199254740993n, 9007199254740994n]);
+
+        // 4. All 9 domain pack macros live on ClickHouse 26.8 & latest!
+        const crRows = (await qExec(tableRef(dbName, "counters", { service: t.String, timestamp: t.DateTime64(3, "UTC"), value: t.Float64 }).withRoles({ entityKeys: ["service"], eventTime: "timestamp", uniqueOrder: true }).pipe(counterRate({ by: "service" })).sortBy("timestamp")).collect(opt)).toObjects();
+        assert.deepEqual(crRows.map((r) => [r["increase"], r["rate"], r["is_reset"]]), [[null, null, false], [50, 5, false], [20, 2, true]]);
+
+        const hqRow = (await qExec(tableRef(dbName, "hist", { service: t.String, explicit_bounds: t.Array(t.Float64), bucket_counts: t.Array(t.UInt64) }).pipe(histogramQuantiles({ bounds: [10, 50, 100], by: "service", quantiles: [0.5, 0.9] }))).collect(opt)).one();
+        assert.equal(hqRow["count"], 10);
+        assert.equal(hqRow["p50"], 30);
+        assert.equal(hqRow["p90"], 75);
+
+        const ragRow = (await qExec(tableRef(dbName, "rag", { index_name: t.String, retrieval_latency_ms: t.Float64, chunks_retrieved: t.UInt32, context_tokens: t.UInt32, max_context_tokens: t.UInt32, top_score: t.Float64, hit: t.UInt8 }).pipe(retrievalMetrics({ by: "index_name", quantiles: [0.5] }))).collect(opt)).one();
+        assert.equal(ragRow["retrieval_count"], 2n);
+        assert.equal(ragRow["hit_rate"], 0.5);
+
+        const convRows = (await qExec(tableRef(dbName, "turns", { session_id: t.String, timestamp: t.DateTime64(3, "UTC"), input_tokens: t.UInt32, output_tokens: t.UInt32, cost_usd: t.Float64, status: t.String }).pipe(conversationSummary())).collect(opt)).toObjects();
+        assert.equal(convRows.length, 2);
+        assert.equal(convRows[0]!["token_growth"], 120);
+        assert.equal(convRows[0]!["ended_with_error"], true);
+
+        const upRows = (await qExec(tableRef(dbName, "events", { user_id: t.String, ts: t.DateTime64(3, "UTC"), event: t.String }).withRoles({ entityKeys: ["user_id"], eventTime: "ts", uniqueOrder: true }).pipe(userPaths({ maxSteps: 3, topN: 5 }))).collect(opt)).toObjects();
+        assert.equal(upRows[0]!["path"], "home -> exit");
+        assert.equal(upRows[1]!["path"], "home -> search -> buy");
+
+        const ltvRows = (await qExec(tableRef(dbName, "orders", { user_id: t.String, ts: t.DateTime64(3, "UTC"), revenue: t.Float64 }).pipe(cohortLtv({ unit: "month", maxAge: 2 }))).collect(opt)).toObjects();
+        assert.equal(ltvRows[0]!["ltv"], 15);
+        assert.equal(ltvRows[1]!["ltv"], 30);
+
+        // Live system.* checks (0 rows okay for system.replicas / system.dictionaries on fresh single-node container).
+        await qExec(tableRef("system", "replicas", { database: t.String, table: t.String, is_readonly: t.UInt8, is_session_expired: t.UInt8, queue_size: t.UInt32, absolute_delay: t.UInt32, total_replicas: t.UInt8, active_replicas: t.UInt8 }).pipe(replicaHealth())).collect(opt);
+        const disks = await qExec(tableRef("system", "disks", { name: t.String, free_space: t.UInt64, total_space: t.UInt64, unreserved_space: t.UInt64, keep_free_space: t.UInt64, type: t.String }).pipe(diskCacheHealth())).collect(opt);
+        assert.ok(disks.numRows >= 1);
+        await qExec(tableRef("system", "dictionaries", { database: t.String, name: t.String, status: t.String, bytes_allocated: t.UInt64, element_count: t.UInt64, last_exception: t.String }).pipe(dictionaryHealth())).collect(opt);
+
+        // Nullable sort key pagination with nullsFirst & nullsLast via cursor tokens (S2),
+        // and verify S26 rejects nullable param.optional() slots clearly with E-PARAM.
+        assert.throws(
+          () =>
+            itemsRef
+              .sortBy(asc("note", { nulls: "first" }), "id")
+              .after({ note: param.optional("after_note", t.Nullable(t.String)), id: param.optional("after_id", t.UInt64) }),
+          (e: unknown) => e instanceof ChdfError && e.code === "E-PARAM",
+        );
+        const nf1 = await qExec(itemsRef.sortBy(asc("note", { nulls: "first" }), "id").limit(2)).collect(opt);
+        assert.deepEqual(nf1.col("note").toArray(), [null, null]);
+        const nf2 = await qExec(
+          itemsRef.sortBy(asc("note", { nulls: "first" }), "id").after(nf1.nextCursor(["note", "id"])!).limit(2),
+        ).collect(opt);
+        assert.deepEqual(nf2.col("note").toArray(), ["b", "c"]);
+
+        const nl1 = await qExec(itemsRef.sortBy(asc("note", { nulls: "last" }), "id").limit(2)).collect(opt);
+        assert.deepEqual(nl1.col("note").toArray(), ["b", "c"]);
+        const nl2 = await qExec(
+          itemsRef.sortBy(asc("note", { nulls: "last" }), "id").after(nl1.nextCursor(["note", "id"])!).limit(2),
+        ).collect(opt);
+        assert.deepEqual(nl2.col("note").toArray(), [null, null]);
+      }
+    } finally {
+      await conn.disconnect();
+    }
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});

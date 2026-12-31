@@ -70,6 +70,8 @@ built     validateRequest
 built     safeValidateRequest
 built     fromRequest
 built     semanticOverlay
+built     encodeCursor
+built     decodeCursor
 built     DecimalValue.unscaled
 built     DecimalValue.scale
 built     DecimalValue.toString
@@ -411,6 +413,7 @@ compiles  Frame.fillNull
 compiles  Frame.dropNull
 compiles  Frame.cast
 compiles  Frame.sortBy
+compiles  Frame.after
 compiles  Frame.limit
 compiles  Frame.limitBy
 compiles  Frame.topN
@@ -525,6 +528,7 @@ built     Table.toMarkdown
 built     Table.toHtml
 built     Table.toString
 built     Table.toArrow
+built     Table.nextCursor
 built     Table.detach
 built     CacheHandle.stats
 built     CacheHandle.invalidate
@@ -609,6 +613,7 @@ built     LocalFrame.explode
 built     LocalFrame.unpivot
 built     LocalFrame.sample
 built     LocalFrame.sortBy
+built     LocalFrame.after
 built     LocalFrame.limit
 built     LocalFrame.limitBy
 built     LocalFrame.topN

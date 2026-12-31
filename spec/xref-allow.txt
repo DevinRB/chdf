@@ -189,3 +189,11 @@ fromStandardSchema
 # Platform inspect hook and rowbinary helper cited in spec/spec.md §6.3 (decision 0233).
 parseDtype
 customInspect
+# REST JSON envelope field, streaming decoder helper, and @chdf/chdf/react exports cited in spec/spec.md §12.2 (decision 0240).
+rowCount
+createRowBinaryDecoder
+sealedQueryKey
+sealedQueryOptions
+sealedInfiniteQueryOptions
+createSealedResource
+

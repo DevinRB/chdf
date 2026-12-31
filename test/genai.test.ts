@@ -8,11 +8,13 @@ import { canonicalize, ChdfError, connect, loadPlan, planHash, rollup, t, tableR
 import { fromRows } from "../src/io.ts";
 import {
   agentTraceTree,
+  conversationSummary,
   costAttribution,
   evalSummary,
   genai,
   genaiRoles,
   latencyMetrics,
+  retrievalMetrics,
   tokenUsage,
   withGenAiAttrs,
 } from "../src/packs/genai.ts";
@@ -1429,3 +1431,90 @@ test("§5.6, L1, L10 [fixture]: dual-mode genai transforms match pipe SQL, prese
 
 
 
+
+test("L10, L15 [fixture]: (#717) genai.retrievalMetrics and genai.conversationSummary work dual-mode, safe-mode, and on LocalFrame", () => {
+  const rag = fromRows(
+    [
+      { index_name: "docs", retrieval_latency_ms: 10, chunks_retrieved: 4, context_tokens: 400, max_context_tokens: 1000, top_score: 0.9, hit: 1 },
+      { index_name: "docs", retrieval_latency_ms: 30, chunks_retrieved: 6, context_tokens: 600, max_context_tokens: 1000, top_score: 0.7, hit: 0 },
+    ],
+    {
+      columns: {
+        index_name: t.String,
+        retrieval_latency_ms: t.Float64,
+        chunks_retrieved: t.UInt32,
+        context_tokens: t.UInt32,
+        max_context_tokens: t.UInt32,
+        top_score: t.Float64,
+        hit: t.UInt8,
+      },
+    },
+  );
+  const rRow = retrievalMetrics(toLocal(rag), { by: "index_name", quantiles: [0.5] }).collect().one();
+  assert.equal(rRow["retrieval_count"], 2n);
+  assert.equal(rRow["total_chunks"], 10);
+  assert.equal(rRow["avg_chunks"], 5);
+  assert.equal(rRow["avg_context_utilization"], 0.5);
+  assert.equal(rRow["avg_top_score"], 0.8);
+  assert.equal(rRow["hit_rate"], 0.5);
+  assert.deepEqual(toLocal(rag).pipe(genai.retrievalMetrics({ by: "index_name", quantiles: [0.5] })).collect().toObjects(), [rRow]);
+
+  const ragRef = tableRef("genai", "rag", {
+    index_name: t.String,
+    Timestamp: t.DateTime64(3, "UTC"),
+    retrieval_latency_ms: t.Float64,
+    chunks_retrieved: t.UInt32,
+    context_tokens: t.UInt32,
+    max_context_tokens: t.UInt32,
+    top_score: t.Float64,
+    hit: t.UInt8,
+  });
+  const ragPlan = ragRef.pipe(retrievalMetrics({ by: "index_name", every: "5m" }));
+  assert.equal(planHash(loadPlan(ragPlan.toIR(), { mode: "safe", allowFunctions: [] })), planHash(ragPlan.toIR()));
+  assert.equal(ragPlan.roles().roles.measures?.find(([k]) => k === "hit_rate")?.[1].kind, "nonAdditive");
+
+  const turns = fromRows(
+    [
+      { session_id: "s1", timestamp: "2026-01-01T00:00:00.000Z", input_tokens: 100, output_tokens: 20, cost_usd: 0.01, status: "OK" },
+      { session_id: "s1", timestamp: "2026-01-01T00:00:30.000Z", input_tokens: 200, output_tokens: 40, cost_usd: 0.02, status: "ERROR" },
+      { session_id: "s2", timestamp: "2026-01-01T00:01:00.000Z", input_tokens: 50, output_tokens: 10, cost_usd: 0.005, status: "OK" },
+    ],
+    {
+      columns: {
+        session_id: t.String,
+        timestamp: t.DateTime64(3, "UTC"),
+        input_tokens: t.UInt32,
+        output_tokens: t.UInt32,
+        cost_usd: t.Float64,
+        status: t.String,
+      },
+    },
+  );
+  const cRows = conversationSummary(toLocal(turns)).collect().toObjects();
+  assert.equal(cRows.length, 2);
+  assert.equal(cRows[0]!["session_id"], "s1");
+  assert.equal(cRows[0]!["turn_count"], 2n);
+  assert.equal(cRows[0]!["duration_s"], 30);
+  assert.equal(cRows[0]!["total_tokens"], 360);
+  assert.equal(cRows[0]!["first_turn_tokens"], 120);
+  assert.equal(cRows[0]!["last_turn_tokens"], 240);
+  assert.equal(cRows[0]!["token_growth"], 120);
+  assert.equal(cRows[0]!["token_growth_ratio"], 2);
+  assert.equal(cRows[0]!["is_single_turn"], false);
+  assert.equal(cRows[0]!["ended_with_error"], true);
+  assert.equal(cRows[1]!["is_single_turn"], true);
+  assert.equal(cRows[1]!["ended_with_error"], false);
+
+  const convRef = tableRef("genai", "turns", {
+    session_id: t.String,
+    timestamp: t.DateTime64(3, "UTC"),
+    input_tokens: t.UInt32,
+    output_tokens: t.UInt32,
+    cost_usd: t.Float64,
+    status: t.String,
+  });
+  const convPlan = convRef.pipe(genai.conversationSummary());
+  assert.equal(planHash(loadPlan(convPlan.toIR(), { mode: "safe", allowFunctions: [] })), planHash(convPlan.toIR()));
+  assert.throws(() => retrievalMetrics(ragRef, { bogus: 1 } as never), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => conversationSummary(convRef, { bogus: 1 } as never), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+});
