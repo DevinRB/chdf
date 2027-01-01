@@ -97,7 +97,7 @@ const rootPkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as 
   readonly exports: Readonly<Record<string, unknown>>;
 };
 const exportKeys = Object.keys(rootPkg.exports).sort();
-assert.equal(exportKeys.length, 26, `Expected 26 exports in package.json, got ${exportKeys.length}`);
+assert.equal(exportKeys.length, 27, `Expected 27 exports in package.json, got ${exportKeys.length}`);
 
 const work = mkdtempSync(join(realpathSync(tmpdir()), "chdf-smoke-tarball-"));
 try {
@@ -344,6 +344,14 @@ assert.ok(audienceMod.renderAudienceHtml(audView, { q: [{ rev: 42 }] }).includes
 const lakeMod = loaded.get("@chdf/chdf/lake");
 assert.equal(typeof lakeMod.openIcebergTable, "function");
 assert.equal(typeof lakeMod.adaptiveExecute, "function");
+
+// 17. Cryptographic analytical receipts subpath
+const receiptMod = loaded.get("@chdf/chdf/receipt");
+assert.equal(typeof receiptMod.createReceipt, "function");
+assert.equal(typeof receiptMod.verifyReceiptChain, "function");
+const smokeLedger = receiptMod.createReceiptLedger({ key: "smoke-key" });
+smokeLedger.append({ payload: { q: "smoke" }, issuedAt: "2027-01-01T00:00:00.000Z", decision: "ALLOW", tool: "run_sealed_query" });
+assert.equal(smokeLedger.verify().ok, true);
 
 console.log(JSON.stringify({ subpaths: subpaths.length, chdbOutcome, sqlOk: true, tsPluginOk: true }));
 `,

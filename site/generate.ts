@@ -349,6 +349,13 @@ const SUBPATH_META: Readonly<
     defaultSize: "optional subpath",
     summary: "Pure-JS edge/browser Apache Iceberg v1–v3 engine (`openIcebergTable`, `adaptiveExecute`) over HTTP Range with REST catalog + WebCrypto SigV4 auth, time travel, manifest/partition/row-group pruning, and transparent ClickHouse `icebergS3()`/`s3Tables()` escalation.",
   },
+  "./receipt": {
+    stability: "Experimental",
+    runtime: "Browsers, Edge, Node 22.18+",
+    role: "Cryptographic analytical receipts & hash-chained audit ledger",
+    defaultSize: "optional subpath",
+    summary: "Pure-TS, zero-dependency cryptographic analytical receipts (`createReceipt`, `verifyReceipt`, `verifyReceiptChain`, `createReceiptLedger`, WebCrypto Ed25519 async variants, and canonical JSON hashing) paired with opt-in MCP audit receipts (`chdf://receipts/chain`) and `chdf verify-receipt`.",
+  },
 };
 
 function parseBudgetBytes(budgetsMd: string): ReadonlyMap<string, number> {

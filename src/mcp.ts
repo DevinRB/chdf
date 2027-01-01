@@ -52,9 +52,20 @@ import {
 } from "./mcp-app-ui.ts";
 import { fromRequest, safeValidateRequest } from "./model.ts";
 import { planHash } from "./plan.ts";
+import {
+  createReceiptLedger,
+  type AnalyticalReceipt,
+  type Ed25519PublicJwk,
+  type ReceiptAlgorithm,
+  type ReceiptLedger,
+} from "./receipt.ts";
 import { NONE } from "./roles.ts";
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
 import { bindSealedParams, createSealedClient, verifyManifest } from "./sealed.ts";
+import { sha256Hex } from "./sha256.ts";
+
+/** MCP resource URI exposing the hash-chained ALLOW/REFUSE analytical receipts ledger when `receipts` is enabled. */
+export const MCP_RECEIPTS_RESOURCE_URI = "chdf://receipts/chain" as const;
 
 export {
   buildMcpAppExplorerHtml,
@@ -251,6 +262,29 @@ export type McpSealedExecutor = (
   call: SealedCall,
 ) => Promise<Table | readonly Record<string, unknown>[]>;
 
+export interface McpReceiptOptions {
+  /** Pre-created append-only receipt ledger (shared externally or across per-request handlers). */
+  readonly ledger?: ReceiptLedger;
+  /** Genesis anchor hash for a new ledger (defaults to `GENESIS_RECEIPT_HASH`). */
+  readonly genesisHash?: string;
+  /** Receipt signing algorithm (`"none"`, `"hmac-sha256"`, or `"ed25519"`). */
+  readonly algorithm?: ReceiptAlgorithm;
+  /** Shared secret key for `"hmac-sha256"` receipts. */
+  readonly key?: string | Uint8Array;
+  /** WebCrypto Ed25519 private key for `"ed25519"` receipts. */
+  readonly privateKey?: CryptoKey;
+  /** Ed25519 public key used when verifying `"ed25519"` receipts via `ledger.verifyAsync()`. */
+  readonly publicKey?: CryptoKey | Ed25519PublicJwk | string | Uint8Array;
+  /** Optional key identifier included in receipt metadata and signatures. */
+  readonly keyId?: string;
+  /** Maximum retained receipts in the internal ledger (oldest pruned if exceeded). */
+  readonly maxEntries?: number;
+  /** Optional clock returning ISO-8601 timestamps (defaults to `options.now` or `() => new Date().toISOString()`). */
+  readonly clock?: () => string;
+  /** Optional callback invoked after each receipt is appended. */
+  readonly onReceipt?: (receipt: AnalyticalReceipt) => void;
+}
+
 export interface McpServerOptions {
   readonly name?: string;
   readonly version?: string;
@@ -299,6 +333,8 @@ export interface McpServerOptions {
   readonly now?: () => string;
   /** Enable SEP-1865 MCP Apps UI capability, `ui://chdf/explorer`, `_meta.ui` annotations, and `chdf_app_drilldown` (default `true`). */
   readonly enableMcpApps?: boolean;
+  /** Opt-in cryptographic audit receipts emitting hash-chained ALLOW/REFUSE records and `chdf://receipts/chain` (disabled by default). */
+  readonly receipts?: McpReceiptOptions;
   readonly table?: string;
   readonly extraDocs?: CustomDocs;
 }
@@ -1643,6 +1679,89 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
   const enableMcpApps = options.enableMcpApps !== false;
   const effectivePolicy = buildEffectivePolicy(options.policy, maxRows);
 
+  const receiptOpts = options.receipts;
+  if (receiptOpts !== undefined && !isPlain(receiptOpts as unknown)) {
+    fail("E-TYPE", "createMcpServer({ receipts }) must be a plain object.");
+  }
+  const receiptLedger: ReceiptLedger | undefined = receiptOpts
+    ? (receiptOpts.ledger ??
+      createReceiptLedger({
+        ...(receiptOpts.genesisHash !== undefined ? { genesisHash: receiptOpts.genesisHash } : {}),
+        ...(receiptOpts.algorithm !== undefined ? { algorithm: receiptOpts.algorithm } : {}),
+        ...(receiptOpts.key !== undefined ? { key: receiptOpts.key } : {}),
+        ...(receiptOpts.privateKey !== undefined ? { privateKey: receiptOpts.privateKey } : {}),
+        ...(receiptOpts.publicKey !== undefined ? { publicKey: receiptOpts.publicKey } : {}),
+        ...(receiptOpts.keyId !== undefined ? { keyId: receiptOpts.keyId } : {}),
+        ...(receiptOpts.maxEntries !== undefined ? { maxEntries: receiptOpts.maxEntries } : {}),
+      }))
+    : undefined;
+  const receiptClock: () => string = receiptOpts?.clock ?? options.now ?? (() => new Date().toISOString());
+  const onReceipt = receiptOpts?.onReceipt;
+  if (onReceipt !== undefined && typeof onReceipt !== "function") {
+    fail("E-TYPE", "createMcpServer({ receipts: { onReceipt } }) must be a function.");
+  }
+  const AUDITED_RECEIPT_TOOLS = new Set([
+    "query_semantic_model",
+    "run_sealed_query",
+    "query_safe_plan",
+    "chdf_app_drilldown",
+  ]);
+  const recordToolReceipt = async (
+    toolName: string,
+    decision: "ALLOW" | "REFUSE",
+    args: unknown,
+    resultOrError: Record<string, unknown>,
+  ): Promise<void> => {
+    if (!receiptLedger || !AUDITED_RECEIPT_TOOLS.has(toolName)) return;
+    const payload: Record<string, unknown> = { tool: toolName, decision };
+    if (decision === "ALLOW") {
+      if (typeof resultOrError["model"] === "string") payload["model"] = resultOrError["model"];
+      if (typeof resultOrError["query"] === "string") payload["query"] = resultOrError["query"];
+      if (typeof resultOrError["hash"] === "string") payload["queryHash"] = resultOrError["hash"];
+      if (typeof resultOrError["planHash"] === "string") payload["planHash"] = resultOrError["planHash"];
+      if (typeof resultOrError["sql"] === "string") payload["sqlHash"] = sha256Hex(resultOrError["sql"]);
+      if (typeof resultOrError["rowCount"] === "number") payload["rowCount"] = resultOrError["rowCount"];
+      if (typeof resultOrError["truncated"] === "boolean") payload["truncated"] = resultOrError["truncated"];
+      if (Array.isArray(resultOrError["redactedColumns"])) {
+        payload["redactedColumns"] = resultOrError["redactedColumns"].filter((c) => typeof c === "string");
+      }
+      if (isPlain(resultOrError["causal"]) && typeof resultOrError["causal"]["ok"] === "boolean") {
+        payload["causalOk"] = resultOrError["causal"]["ok"];
+      }
+      if (isPlain(resultOrError["drilldown"])) {
+        const dd = resultOrError["drilldown"];
+        payload["drilldown"] = toJsonSafe({
+          ...(typeof dd["source"] === "string" ? { source: dd["source"] } : {}),
+          ...(Array.isArray(dd["appliedFilters"])
+            ? { filterColumns: dd["appliedFilters"].map((f) => (isPlain(f) && typeof f["col"] === "string" ? f["col"] : "")).filter(Boolean) }
+            : {}),
+        });
+      }
+    } else {
+      if (typeof resultOrError["code"] === "string") payload["errorCode"] = resultOrError["code"];
+      if (typeof resultOrError["message"] === "string") payload["reason"] = resultOrError["message"].slice(0, 500);
+      if (isPlain(args)) {
+        if (Object.hasOwn(args, "model") && typeof args["model"] === "string") payload["model"] = args["model"];
+        if (Object.hasOwn(args, "query") && typeof args["query"] === "string") payload["query"] = args["query"];
+        if (Object.hasOwn(args, "source") && typeof args["source"] === "string") payload["source"] = args["source"];
+      }
+    }
+    const receipt = await receiptLedger.appendAsync({
+      payload,
+      issuedAt: receiptClock(),
+      decision,
+      tool: toolName,
+      ...(tenantId !== undefined ? { tenantId } : {}),
+    });
+    if (onReceipt) {
+      try {
+        onReceipt(receipt);
+      } catch {
+        // Keep audit callback failures from breaking tool responses.
+      }
+    }
+  };
+
   const serverParams = options.serverParams;
   if (serverParams !== undefined) {
     if (!isPlain(serverParams)) fail("E-TYPE", "serverParams must be a plain object.");
@@ -2856,6 +2975,14 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
         mimeType: "application/json",
       });
     }
+    if (receiptLedger) {
+      out.push({
+        uri: MCP_RECEIPTS_RESOURCE_URI,
+        name: "Analytical Receipts Chain",
+        description: "Hash-chained ALLOW/REFUSE audit receipts and verification status for guarded query executions.",
+        mimeType: "application/json",
+      });
+    }
     return Object.freeze(out);
   };
 
@@ -2914,6 +3041,19 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       const payload = handleListVerifiedQueries({});
       return { uri, mimeType: "application/json", text: JSON.stringify(toJsonSafe(payload), null, 2) };
     }
+    if (uri === MCP_RECEIPTS_RESOURCE_URI) {
+      if (!receiptLedger) fail("E-NAME", `Resource ${JSON.stringify(uri)} is not available (receipts option is not enabled).`);
+      const exported = receiptLedger.export();
+      const hasEd25519 = exported.receipts.some((r) => r.algorithm === "ed25519");
+      const verification = hasEd25519
+        ? { ok: null, asyncVerificationRequired: true, count: exported.count, headHash: exported.headHash }
+        : receiptLedger.verify();
+      return {
+        uri,
+        mimeType: "application/json",
+        text: JSON.stringify(toJsonSafe({ ...exported, verification }), null, 2),
+      };
+    }
     fail("E-NAME", `Unknown MCP resource ${JSON.stringify(uri)}.`);
   };
 
@@ -2966,20 +3106,32 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
           return makeToolSuccess(await handleProfileTable(args));
         case "search_chdf_guide":
           return makeToolSuccess(handleSearchChdfGuide(args));
-        case "query_semantic_model":
-          return makeToolSuccess(await handleQuerySemanticModel(args));
-        case "query_safe_plan":
-          return makeToolSuccess(await handleQuerySafePlan(args));
-        case "run_sealed_query":
-          return makeToolSuccess(await handleRunSealedQuery(args));
+        case "query_semantic_model": {
+          const payload = await handleQuerySemanticModel(args);
+          await recordToolReceipt(name, "ALLOW", args, payload);
+          return makeToolSuccess(payload);
+        }
+        case "query_safe_plan": {
+          const payload = await handleQuerySafePlan(args);
+          await recordToolReceipt(name, "ALLOW", args, payload);
+          return makeToolSuccess(payload);
+        }
+        case "run_sealed_query": {
+          const payload = await handleRunSealedQuery(args);
+          await recordToolReceipt(name, "ALLOW", args, payload);
+          return makeToolSuccess(payload);
+        }
         case "list_verified_queries":
           if (!hasVerifiedQueries) fail("E-CAPABILITY", "No verifiedQueries are configured on this MCP server.");
           return makeToolSuccess(handleListVerifiedQueries(args));
         case "match_verified_query":
           if (!hasVerifiedQueries) fail("E-CAPABILITY", "No verifiedQueries are configured on this MCP server.");
           return makeToolSuccess(handleMatchVerifiedQuery(args));
-        case "chdf_app_drilldown":
-          return makeToolSuccess(await handleAppDrilldown(args));
+        case "chdf_app_drilldown": {
+          const payload = await handleAppDrilldown(args);
+          await recordToolReceipt(name, "ALLOW", args, payload);
+          return makeToolSuccess(payload);
+        }
         default:
           return makeToolError({
             code: "E-NAME",
@@ -2988,10 +3140,14 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
           });
       }
     } catch (err) {
-      if (err && typeof err === "object" && "_mcpPayload" in err) {
-        return makeToolError((err as { _mcpPayload: Record<string, unknown> })._mcpPayload);
+      const errorPayload =
+        err && typeof err === "object" && "_mcpPayload" in err
+          ? (err as { _mcpPayload: Record<string, unknown> })._mcpPayload
+          : formatErrorPayload(err);
+      if (typeof name === "string" && AUDITED_RECEIPT_TOOLS.has(name)) {
+        await recordToolReceipt(name, "REFUSE", rawArgs, errorPayload);
       }
-      return makeToolError(formatErrorPayload(err));
+      return makeToolError(errorPayload);
     }
   };
 
@@ -3571,7 +3727,25 @@ function formatOAuthWwwAuthenticate(
 
 /** Create a WinterCG Web-Fetch Streamable HTTP MCP handler (`(req: Request) => Promise<Response>`, decisions 0237, 0244). */
 export function createMcpHandler(options: McpHandlerOptions = {}): (request: Request) => Promise<Response> {
-  const server = createMcpServer(options);
+  const effectiveOptions: McpHandlerOptions =
+    options.receipts && !options.receipts.ledger
+      ? {
+          ...options,
+          receipts: {
+            ...options.receipts,
+            ledger: createReceiptLedger({
+              ...(options.receipts.genesisHash !== undefined ? { genesisHash: options.receipts.genesisHash } : {}),
+              ...(options.receipts.algorithm !== undefined ? { algorithm: options.receipts.algorithm } : {}),
+              ...(options.receipts.key !== undefined ? { key: options.receipts.key } : {}),
+              ...(options.receipts.privateKey !== undefined ? { privateKey: options.receipts.privateKey } : {}),
+              ...(options.receipts.publicKey !== undefined ? { publicKey: options.receipts.publicKey } : {}),
+              ...(options.receipts.keyId !== undefined ? { keyId: options.receipts.keyId } : {}),
+              ...(options.receipts.maxEntries !== undefined ? { maxEntries: options.receipts.maxEntries } : {}),
+            }),
+          },
+        }
+      : options;
+  const server = createMcpServer(effectiveOptions);
   const cors = resolveCors(options.cors);
   const oauth = validateOAuthOptions(options.oauth);
   const maxBodyBytes = options.maxBodyBytes !== undefined
@@ -3711,7 +3885,7 @@ export function createMcpHandler(options: McpHandlerOptions = {}): (request: Req
             throw new Error("authorize() must return void, a Response, or a plain McpAuthContext object.");
           }
           if (hasAuthContextOverrides(authOut)) {
-            activeServer = createMcpServer(mergeAuthServerOptions(options, authOut));
+            activeServer = createMcpServer(mergeAuthServerOptions(effectiveOptions, authOut));
           }
         }
       } catch (err) {

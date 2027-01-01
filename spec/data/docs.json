@@ -2121,6 +2121,50 @@
       "summary": "Run an Iceberg query on the edge within budget or escalate to ClickHouse (`@chdf/chdf/lake`, ADR 0252).",
       "signature": "adaptiveExecute(target, planOrBuild?, options?)",
       "example": "const res = await adaptiveExecute(target, (f) => f.limit(10), { connection })"
+    },
+    "GENESIS_RECEIPT_HASH": {
+      "summary": "64-zero genesis `prevHash` anchor for analytical receipt chains (`@chdf/chdf/receipt`).",
+      "signature": "GENESIS_RECEIPT_HASH: string"
+    },
+    "canonicalJson": {
+      "summary": "Sorted-key JSON serializer rejecting forbidden keys and cycles (`@chdf/chdf/receipt`).",
+      "signature": "canonicalJson(value)"
+    },
+    "hashPayload": {
+      "summary": "Domain-separated SHA-256 hex digest of a canonical payload (`@chdf/chdf/receipt`).",
+      "signature": "hashPayload(payload)"
+    },
+    "createReceipt": {
+      "summary": "Create an immutable unsigned or HMAC-SHA256 receipt (L10, `@chdf/chdf/receipt`).",
+      "signature": "createReceipt(input)"
+    },
+    "createReceiptAsync": {
+      "summary": "Create a receipt signed with WebCrypto Ed25519 or HMAC-SHA256 (`@chdf/chdf/receipt`).",
+      "signature": "createReceiptAsync(input)"
+    },
+    "verifyReceipt": {
+      "summary": "Verify receipt structure, hashes, and HMAC signature (`@chdf/chdf/receipt`).",
+      "signature": "verifyReceipt(receipt, options?)"
+    },
+    "verifyReceiptAsync": {
+      "summary": "Verify a receipt including WebCrypto Ed25519 signatures (`@chdf/chdf/receipt`).",
+      "signature": "verifyReceiptAsync(receipt, options?)"
+    },
+    "verifyReceiptChain": {
+      "summary": "Verify hash linkage and HMAC signatures across a receipt array (`@chdf/chdf/receipt`).",
+      "signature": "verifyReceiptChain(receipts, options?)"
+    },
+    "verifyReceiptChainAsync": {
+      "summary": "Verify a receipt chain including Ed25519 signatures (`@chdf/chdf/receipt`).",
+      "signature": "verifyReceiptChainAsync(receipts, options?)"
+    },
+    "createReceiptLedger": {
+      "summary": "Create an append-only hash-chained receipt ledger helper (`@chdf/chdf/receipt`).",
+      "signature": "createReceiptLedger(options?)"
+    },
+    "MCP_RECEIPTS_RESOURCE_URI": {
+      "summary": "Resource URI for opt-in MCP audit receipts (`chdf://receipts/chain`).",
+      "signature": "MCP_RECEIPTS_RESOURCE_URI: \"chdf://receipts/chain\""
     }
   }
 }

@@ -256,8 +256,9 @@ const preserveArrowSideEffectPlugin: Plugin = {
       "./mosaic.ts": "./mosaic.js",
       "./sealed.ts": "./sealed.js",
       "./audience.ts": "./audience.js",
+      "./receipt.ts": "./receipt.js",
     };
-    b.onResolve({ filter: /^\.\/(?:io|guide|guide-packs|seal|chdb|sources|mcp|ddl|mosaic|sealed|audience|packs\/ops)\.ts$/ }, (args) => {
+    b.onResolve({ filter: /^\.\/(?:io|guide|guide-packs|seal|chdb|sources|mcp|ddl|mosaic|sealed|audience|receipt|packs\/ops)\.ts$/ }, (args) => {
       if (args.path === "./ddl.ts" && (args.importer.endsWith("/src/chdb.ts") || args.importer.endsWith("\\src\\chdb.ts"))) {
         return { path: "./ddl.js", external: true };
       }
@@ -1726,9 +1727,11 @@ export declare function toJsonSchema(input: JsonSchemaInput, options?: JsonSchem
   Table,
   VerifyManifestOptions,
 } from "./contracts.js";
+import type { AnalyticalReceipt, Ed25519PublicJwk, ReceiptAlgorithm, ReceiptLedger } from "./receipt.js";
 
 export type JsonRpcId = string | number | null;
 
+export declare const MCP_RECEIPTS_RESOURCE_URI = "chdf://receipts/chain";
 export declare const MCP_APP_EXTENSION_ID = "io.modelcontextprotocol/ui";
 export declare const MCP_APP_EXPLORER_URI = "ui://chdf/explorer";
 export declare const MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
@@ -1967,8 +1970,22 @@ export interface McpServerOptions {
   readonly maxDepth?: number;
   readonly now?: () => string;
   readonly enableMcpApps?: boolean;
+  readonly receipts?: McpReceiptOptions;
   readonly table?: string;
   readonly extraDocs?: CustomDocs;
+}
+
+export interface McpReceiptOptions {
+  readonly ledger?: ReceiptLedger;
+  readonly genesisHash?: string;
+  readonly algorithm?: ReceiptAlgorithm;
+  readonly key?: string | Uint8Array;
+  readonly privateKey?: CryptoKey;
+  readonly publicKey?: CryptoKey | Ed25519PublicJwk | string | Uint8Array;
+  readonly keyId?: string;
+  readonly maxEntries?: number;
+  readonly clock?: () => string;
+  readonly onReceipt?: (receipt: AnalyticalReceipt) => void;
 }
 
 export interface McpServer {
@@ -2990,10 +3007,11 @@ export declare const createExploreHandler: (
         resolve(ROOT, "src/contracts-odcs.ts"),
         resolve(ROOT, "src/audience.ts"),
         resolve(ROOT, "src/lake.ts"),
+        resolve(ROOT, "src/receipt.ts"),
       ],
       { cwd: ROOT, encoding: "utf8", stdio: "pipe" },
     );
-    for (const modName of ["ossie", "contracts-odcs", "audience", "lake"] as const) {
+    for (const modName of ["ossie", "contracts-odcs", "audience", "lake", "receipt"] as const) {
       const raw = readFileSync(join(tmpSubDts, `src/${modName}.d.ts`), "utf8");
       const rewritten = raw
         .replace(/(from\s+["'])\.\.\/spec\/contracts\.(?:ts|js)(["'])/g, "$1./contracts.js$2")
@@ -3062,6 +3080,7 @@ export async function buildDist(): Promise<{
       "contracts-odcs": resolve(ROOT, "src/contracts-odcs.ts"),
       audience: resolve(ROOT, "src/audience.ts"),
       lake: resolve(ROOT, "src/lake.ts"),
+      receipt: resolve(ROOT, "src/receipt.ts"),
       cli: resolve(ROOT, "src/cli.ts"),
     },
     outdir: DIST,
@@ -3310,6 +3329,19 @@ export async function buildDist(): Promise<{
   if (badLakeAws.length > 0) throw new Error(`dist/lake.js pulled in @aws-sdk modules: ${badLakeAws.join(", ")}`);
   if (badLakeArrow.length > 0) throw new Error(`dist/lake.js pulled in Arrow/Flechette modules: ${badLakeArrow.join(", ")}`);
 
+  const receiptGraph = walkGraph("dist/receipt.js");
+  const badReceiptNode = [...receiptGraph.externals].filter((p) => p.startsWith("node:") || p === "fs");
+  const badReceiptCompiler = [...receiptGraph.inputs].filter((inp) => SEALED_FORBIDDEN_COMPILER.some((c) => inp.endsWith(c)));
+  const badReceiptArrow = [
+    ...[...receiptGraph.inputs].filter((inp) => inp.endsWith("src/arrow.ts") || /flechette/i.test(inp)),
+    ...[...receiptGraph.externals].filter((p) => p === "./arrow.js" || /arrow|flechette/i.test(p)),
+  ];
+  const badReceiptLake = [...receiptGraph.inputs].filter((inp) => /hyparquet|icebird/i.test(inp));
+  if (badReceiptNode.length > 0) throw new Error(`dist/receipt.js pulled in Node built-ins: ${badReceiptNode.join(", ")}`);
+  if (badReceiptCompiler.length > 0) throw new Error(`dist/receipt.js pulled in compiler modules: ${badReceiptCompiler.join(", ")}`);
+  if (badReceiptArrow.length > 0) throw new Error(`dist/receipt.js pulled in Arrow/Flechette modules: ${badReceiptArrow.join(", ")}`);
+  if (badReceiptLake.length > 0) throw new Error(`dist/receipt.js pulled in hyparquet/icebird modules: ${badReceiptLake.join(", ")}`);
+
   return { files: Object.keys(outputs), sealedCompilerFree, sealedArrowFree };
 }
 
@@ -3478,6 +3510,7 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
     const contractsSpecifier = resolve(DIST, "contracts-odcs.js").replace(/\\/g, "/");
     const audienceSpecifier = resolve(DIST, "audience.js").replace(/\\/g, "/");
     const lakeSpecifier = resolve(DIST, "lake.js").replace(/\\/g, "/");
+    const receiptSpecifier = resolve(DIST, "receipt.js").replace(/\\/g, "/");
     const qfSpecifier = resolve(DIST, "packs/qf.js").replace(/\\/g, "/");
     writeFileSync(
       join(tmpDir, "check.ts"),
@@ -3487,6 +3520,7 @@ import { fromOssie, toOssie, type OssieDocument, type OssieImportResult } from $
 import { compileDataChecks, fromOdcs, runDataChecks, toOdcs, type DataCheck, type DataCheckReport, type OdcsDocument, type OdcsImportResult } from ${JSON.stringify(contractsSpecifier)};
 import { defineAudienceView, defineChdfExploreElement, renderAudienceHtml, type AudienceView, type AudienceViewSpec, type DefineChdfExploreResult, type RenderAudienceOptions } from ${JSON.stringify(audienceSpecifier)};
 import { adaptiveExecute, openIcebergTable, type AdaptiveExecuteResult, type IcebergLocalFrame, type IcebergScanStats } from ${JSON.stringify(lakeSpecifier)};
+import { GENESIS_RECEIPT_HASH, canonicalJson, createReceipt, createReceiptAsync, createReceiptLedger, hashPayload, verifyReceipt, verifyReceiptAsync, verifyReceiptChain, verifyReceiptChainAsync, type AnalyticalReceipt, type ReceiptChainVerificationResult, type ReceiptLedger, type ReceiptVerificationResult } from ${JSON.stringify(receiptSpecifier)};
 import {
   createSealedClient,
   createSealedHandler,
@@ -3847,7 +3881,20 @@ const audienceCheck = (): readonly [AudienceView, string, DefineChdfExploreResul
 const lakeCheck = async (): Promise<readonly [typeof openIcebergTable, typeof adaptiveExecute, IcebergLocalFrame | undefined, IcebergScanStats | undefined, AdaptiveExecuteResult | undefined]> => {
   return [openIcebergTable, adaptiveExecute, undefined, undefined, undefined];
 };
-void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck, jsonSchemaCheck, mcpCheck, ddlCheck, reactCheck, varianceCheck, parquetCheck, ossieContractsCheck, audienceCheck, lakeCheck];
+const receiptCheck = async (): Promise<readonly [string, string, AnalyticalReceipt<{ ok: true }>, ReceiptVerificationResult, ReceiptChainVerificationResult, ReceiptLedger]> => {
+  const j = canonicalJson({ b: 2, a: 1 });
+  const h = hashPayload({ ok: true });
+  const r = createReceipt({ payload: { ok: true as const }, issuedAt: "2027-01-01T00:00:00.000Z", prevHash: GENESIS_RECEIPT_HASH, key: "k", decision: "ALLOW" });
+  const rAsync = await createReceiptAsync({ payload: { ok: true as const }, issuedAt: "2027-01-01T00:00:00.000Z", key: "k" });
+  const v = verifyReceipt(r, { key: "k" });
+  const vAsync = await verifyReceiptAsync(rAsync, { key: "k" });
+  const vc = verifyReceiptChain([r], { key: "k" });
+  const vcAsync = await verifyReceiptChainAsync([rAsync], { key: "k" });
+  const ledger = createReceiptLedger({ key: "k" });
+  void [h, vAsync, vcAsync];
+  return [j, h, r, v, vc, ledger];
+};
+void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck, jsonSchemaCheck, mcpCheck, ddlCheck, reactCheck, varianceCheck, parquetCheck, ossieContractsCheck, audienceCheck, lakeCheck, receiptCheck];
 `,
       "utf8",
     );
@@ -3910,6 +3957,7 @@ import { fromOssie, toOssie } from "@chdf/chdf/ossie";
 import { compileDataChecks, fromOdcs, toOdcs } from "@chdf/chdf/contracts";
 import { defineAudienceView, defineChdfExploreElement, renderAudienceHtml } from "@chdf/chdf/audience";
 import { adaptiveExecute, openIcebergTable } from "@chdf/chdf/lake";
+import { createReceipt, verifyReceiptChain } from "@chdf/chdf/receipt";
 import type { ChdbModuleLike } from "@chdf/chdf/chdb";
 
 const f = tableRef("d", "t", { k: t.String, x: t.Float64 }).groupBy("k").agg((r) => ({ n: count(), s: r.x.sum() }));
@@ -3924,7 +3972,7 @@ const pq = writeParquet(tbl);
 const doc = help("wavg");
 const expr = fileExpr("a.parquet");
 const mod: ChdbModuleLike | undefined = undefined;
-void [compiled, client, handler, json, ipc, pq, doc, sharpe, expr, mod, fromOssie, toOssie, fromOdcs, toOdcs, compileDataChecks, defineAudienceView, renderAudienceHtml, defineChdfExploreElement, openIcebergTable, adaptiveExecute];
+void [compiled, client, handler, json, ipc, pq, doc, sharpe, expr, mod, fromOssie, toOssie, fromOdcs, toOdcs, compileDataChecks, defineAudienceView, renderAudienceHtml, defineChdfExploreElement, openIcebergTable, adaptiveExecute, createReceipt, verifyReceiptChain];
 `,
       "utf8",
     );
@@ -3944,6 +3992,7 @@ import ossie = require("@chdf/chdf/ossie");
 import contracts = require("@chdf/chdf/contracts");
 import audience = require("@chdf/chdf/audience");
 import lake = require("@chdf/chdf/lake");
+import receipt = require("@chdf/chdf/receipt");
 import chdb = require("@chdf/chdf/chdb");
 
 const f = chdf.tableRef("d", "t", { k: chdf.t.String });
@@ -3953,7 +4002,7 @@ const ipc = arrow.encodeArrowStream(tbl);
 const pq = parquet.writeParquet(tbl);
 const out = sealMod.seal({ q: f }, { target: "endpoints" });
 const client: sealed.SealedClient = sealed.createSealedClient(out.manifest, { url: "https://example.invalid" });
-void [q, ipc, pq, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.createChdbTransport, ossie.fromOssie, contracts.fromOdcs, audience.defineAudienceView, lake.openIcebergTable];
+void [q, ipc, pq, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.createChdbTransport, ossie.fromOssie, contracts.fromOdcs, audience.defineAudienceView, lake.openIcebergTable, receipt.createReceipt];
 `,
       "utf8",
     );
@@ -3975,6 +4024,7 @@ void [q, ipc, pq, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.creat
   const contracts = await import("@chdf/chdf/contracts");
   const audience = await import("@chdf/chdf/audience");
   const lake = await import("@chdf/chdf/lake");
+  const receipt = await import("@chdf/chdf/receipt");
   const chdb = await import("@chdf/chdf/chdb");
 
   const f = chdf.tableRef("d", "t", { k: chdf.t.String });
@@ -3985,7 +4035,7 @@ void [q, ipc, pq, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.creat
   const ipc = arrow.encodeArrowStream(tbl);
   const pq = parquet.writeParquet(tbl);
   const tr = chdb.createChdbTransport({} as Parameters<typeof chdb.createChdbTransport>[0]);
-  return [compiled, client, ipc, pq, guide.help("wavg"), qfMod.sharpe, sources.fileExpr("a.parquet"), tr, ossie.fromOssie, contracts.fromOdcs, audience.defineAudienceView, lake.openIcebergTable];
+  return [compiled, client, ipc, pq, guide.help("wavg"), qfMod.sharpe, sources.fileExpr("a.parquet"), tr, ossie.fromOssie, contracts.fromOdcs, audience.defineAudienceView, lake.openIcebergTable, receipt.createReceipt];
 }
 `,
       "utf8",
@@ -4260,6 +4310,14 @@ try {
   const ossie = await import(distBase + "ossie.js");
   const contracts = await import(distBase + "contracts-odcs.js");
   const audience = await import(distBase + "audience.js");
+  const receipt = await import(distBase + "receipt.js");
+
+  const r1 = receipt.createReceipt({ payload: { b: 2, a: 1 }, issuedAt: "2027-01-01T00:00:00.000Z", decision: "ALLOW", key: "edge-secret" });
+  const r2 = receipt.createReceipt({ payload: { ok: false }, issuedAt: "2027-01-01T00:01:00.000Z", prevHash: r1.receiptHash, decision: "REFUSE", key: "edge-secret" });
+  const rCheck = receipt.verifyReceiptChain([r1, r2], { key: "edge-secret", requireSignature: true });
+  if (!rCheck.ok || rCheck.count !== 2 || rCheck.headHash !== r2.receiptHash) {
+    throw new Error("receipt.js chain verification failed in edge smoke test");
+  }
 
   const audView = audience.defineAudienceView({
     title: "Edge Report",
