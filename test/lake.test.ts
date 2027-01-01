@@ -1162,3 +1162,378 @@ test("L4, L10 [fixture]: openIcebergTable() reads deflate-compressed Avro manife
     (err: unknown) => err instanceof ChdfError && err.code === "E-CAPABILITY",
   );
 });
+
+test("L8, L10 [fixture]: #785 adaptiveExecute() forwards timeTravel, partitionPruning, filter, columns, and row slice on s3Tables() & icebergS3() escalation and maps Iceberg structs to Tuple", async () => {
+  const store = createMockStore();
+  const tableUrl = "s3://test-bucket/warehouse/escalate_pin";
+  const { meta2, snap1Id } = await seedPartitionedV2Table(store, tableUrl);
+  const metaPath = [...store.files.keys()].filter((k) => k.endsWith(".metadata.json")).sort().at(-1)!;
+
+  const restFetch: typeof globalThis.fetch = async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/v1/config")) return new Response(JSON.stringify({}), { status: 200 });
+    if (url.includes("/tables/sales")) {
+      return new Response(
+        JSON.stringify({
+          "metadata-location": metaPath,
+          metadata: JSON.parse(JSON.stringify(meta2, (_k, v) => (typeof v === "bigint" ? Number(v) : v))),
+        }),
+        { status: 200 },
+      );
+    }
+    return store.fetch(input);
+  };
+
+  // 1. s3Tables() escalation with explicit snapshotId forwards iceberg_snapshot_id & use_iceberg_partition_pruning.
+  const snapSql: string[] = [];
+  const snapRes = await adaptiveExecute(
+    { catalogUrl: "https://catalog.example.invalid", namespace: "analytics", table: "sales" },
+    (f) => f.select("id"),
+    {
+      fetch: restFetch,
+      connection: makeMockConnection(snapSql),
+      clickhouseDatabase: "iceberg_db",
+      preferEdge: false,
+      snapshotId: snap1Id,
+    },
+  );
+  assert.equal(snapRes.mode, "clickhouse");
+  assert.match(snapRes.escalationSql ?? "", /`iceberg_db`\.`analytics\.sales`/);
+  assert.deepEqual(snapRes.escalationSettings, [
+    ["iceberg_snapshot_id", snap1Id.toString()],
+    ["use_iceberg_partition_pruning", "1"],
+  ]);
+
+  // 2. s3Tables() escalation with asOfMs forwards iceberg_timestamp_ms & transfers edge filter + columns + row slice.
+  const snap1Ts = Number(meta2.snapshots![0]!["timestamp-ms"]);
+  const asOfSql: string[] = [];
+  const asOfRes = await adaptiveExecute(
+    { catalogUrl: "https://catalog.example.invalid", namespace: "analytics", table: "sales" },
+    undefined,
+    {
+      fetch: restFetch,
+      connection: makeMockConnection(asOfSql),
+      clickhouseDatabase: "iceberg_db",
+      preferEdge: false,
+      asOfMs: snap1Ts,
+      filter: { region: "US", amount: { $gte: 15, $lte: 30 } },
+      columns: ["id", "amount"],
+      rowStart: 1,
+      rowEnd: 5,
+    },
+  );
+  assert.equal(asOfRes.mode, "clickhouse");
+  assert.deepEqual(asOfRes.escalationSettings, [
+    ["iceberg_timestamp_ms", String(snap1Ts)],
+    ["use_iceberg_partition_pruning", "1"],
+  ]);
+  assert.match(asOfRes.escalationSql ?? "", /WHERE/i);
+  assert.match(asOfRes.escalationSql ?? "", /`region`/);
+  assert.match(asOfRes.escalationSql ?? "", /`amount`/);
+  assert.match(asOfRes.escalationSql ?? "", /LIMIT 4 OFFSET 1/i);
+  assert.doesNotMatch(asOfRes.escalationSql ?? "", /'US'/); // L8 parameterized, never interpolated
+
+  // 3. Unsupported filter operator fails loudly with E-CAPABILITY on escalation rather than silently dropping filter.
+  await assert.rejects(
+    () =>
+      adaptiveExecute(
+        { catalogUrl: "https://catalog.example.invalid", namespace: "analytics", table: "sales" },
+        undefined,
+        {
+          fetch: restFetch,
+          connection: makeMockConnection([]),
+          clickhouseDatabase: "iceberg_db",
+          preferEdge: false,
+          filter: { region: { $regex: "^US" } },
+        },
+      ),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-CAPABILITY",
+  );
+
+  // 4. Iceberg struct column (e.g. GeoParquet bbox) maps to Tuple in escalated frame schema and supports dotted filter pushdown.
+  const structStore = createMockStore();
+  const structUrl = "s3://test-bucket/warehouse/bbox_tbl";
+  const structSchema = {
+    type: "struct",
+    "schema-id": 0,
+    fields: [
+      { id: 1, name: "id", required: true, type: "int" },
+      {
+        id: 2,
+        name: "bbox",
+        required: true,
+        type: {
+          type: "struct",
+          fields: [
+            { id: 3, name: "xmin", required: true, type: "double" },
+            { id: 4, name: "ymin", required: true, type: "double" },
+            { id: 5, name: "xmax", required: true, type: "double" },
+            { id: 6, name: "ymax", required: true, type: "double" },
+          ],
+        },
+      },
+    ],
+  };
+  const structMetaUrl = `${structUrl}/metadata/v1.metadata.json`;
+  structStore.files.set(
+    structMetaUrl,
+    new TextEncoder().encode(
+      JSON.stringify({
+        "format-version": 2,
+        "table-uuid": "55555555-5555-5555-5555-555555555555",
+        location: structUrl,
+        "last-sequence-number": 0,
+        "last-updated-ms": 1700000000000,
+        "last-column-id": 6,
+        "current-schema-id": 0,
+        schemas: [structSchema],
+        "default-spec-id": 0,
+        "partition-specs": [{ "spec-id": 0, fields: [] }],
+        "last-partition-id": 999,
+        "default-sort-order-id": 0,
+        "sort-orders": [{ "order-id": 0, fields: [] }],
+      }),
+    ),
+  );
+  const structSql: string[] = [];
+  const structRes = await adaptiveExecute(
+    structMetaUrl,
+    (f) => f.select("id"),
+    {
+      fetch: structStore.fetch,
+      connection: makeMockConnection(structSql),
+      preferEdge: false,
+      filter: { "bbox.xmax": { $gte: -122.5 }, "bbox.xmin": { $lte: -122.3 } },
+    },
+  );
+  assert.equal(structRes.mode, "clickhouse");
+  assert.match(structRes.escalationSql ?? "", /tupleElement\([^,]+`bbox`, 3\)/);
+  assert.match(structRes.escalationSql ?? "", /tupleElement\([^,]+`bbox`, 1\)/);
+});
+
+test("L10 [fixture]: #785 compacted Iceberg edge budget uses manifest column_sizes and Parquet footer row-group pruning before escalating", async () => {
+  // Build a multi-row-group Parquet file (2 row groups of 20 rows each) with distinct id ranges [1..20] and [101..120].
+  const ids = [...Array.from({ length: 20 }, (_, i) => i + 1), ...Array.from({ length: 20 }, (_, i) => i + 101)];
+  const payloads = ids.map((i) => `payload-${i}-${"x".repeat(60)}`);
+  const schema: IcebergSchema = {
+    type: "struct",
+    "schema-id": 0,
+    fields: [
+      { id: 1, name: "id", required: true, type: "int" },
+      { id: 2, name: "payload", required: true, type: "string" },
+    ],
+  };
+  const pqBuf = parquetWriteBuffer({
+    columnData: [
+      { name: "id", data: Int32Array.from(ids), type: "INT32", nullable: false },
+      { name: "payload", data: payloads, type: "STRING", nullable: false },
+    ],
+    codec: "UNCOMPRESSED",
+    rowGroupSize: 20,
+    kvMetadata: [{ key: "iceberg.schema", value: JSON.stringify(schema) }],
+  });
+  const pqBytes = new Uint8Array(pqBuf);
+
+  // Case A: Manifest reports compacted whole-file size exceeding maxBytes,
+  // while column_sizes for projected `id` is tiny -> runs on edge with budgetBasis = "column-sizes".
+  {
+    const store = createMockStore();
+    const tableUrl = "s3://test-bucket/warehouse/compacted_cols";
+    const dataPath = `${tableUrl}/data/part-000.parquet`;
+    const manifestPath = `${tableUrl}/metadata/m1.avro`;
+    const mlPath = `${tableUrl}/metadata/snap-1.avro`;
+    store.files.set(dataPath, pqBytes);
+
+    const idColBytes = 200n;
+    const payloadColBytes = BigInt(Math.max(1, pqBytes.byteLength - 200));
+    const tightMaxBytes = Math.floor(pqBytes.byteLength * 0.5);
+
+    const mWriter = new ByteWriter();
+    await writeDataManifest({
+      writer: mWriter,
+      schema,
+      partitionSpec: { "spec-id": 0, fields: [] },
+      snapshotId: 99n,
+      dataFiles: [
+        {
+          content: 0,
+          file_path: dataPath,
+          file_format: "parquet",
+          partition: {},
+          record_count: 40n,
+          file_size_in_bytes: BigInt(pqBytes.byteLength),
+          column_sizes: { 1: idColBytes, 2: payloadColBytes },
+        },
+      ],
+      formatVersion: 2,
+    });
+    const mBytes = mWriter.getBytes();
+    store.files.set(manifestPath, mBytes);
+    const mlWriter = new ByteWriter();
+    await writeManifestList({
+      writer: mlWriter,
+      snapshotId: 99n,
+      sequenceNumber: 1n,
+      manifests: [
+        {
+          manifest_path: manifestPath,
+          manifest_length: BigInt(mBytes.byteLength),
+          partition_spec_id: 0,
+          content: 0,
+          sequence_number: 1n,
+          min_sequence_number: 1n,
+          added_snapshot_id: 99n,
+          added_files_count: 1,
+          existing_files_count: 0,
+          deleted_files_count: 0,
+          added_rows_count: 40n,
+          existing_rows_count: 0n,
+          deleted_rows_count: 0n,
+        },
+      ],
+      formatVersion: 2,
+    });
+    store.files.set(mlPath, mlWriter.getBytes());
+    const metaUrl = `${tableUrl}/metadata/v1.metadata.json`;
+    store.files.set(
+      metaUrl,
+      new TextEncoder().encode(
+        JSON.stringify({
+          "format-version": 2,
+          "table-uuid": "66666666-6666-6666-6666-666666666666",
+          location: tableUrl,
+          "last-sequence-number": 1,
+          "last-updated-ms": 1700000000000,
+          "last-column-id": 2,
+          "current-schema-id": 0,
+          schemas: [schema],
+          "default-spec-id": 0,
+          "partition-specs": [{ "spec-id": 0, fields: [] }],
+          "last-partition-id": 999,
+          "default-sort-order-id": 0,
+          "sort-orders": [{ "order-id": 0, fields: [] }],
+          "current-snapshot-id": "99",
+          snapshots: [
+            { "snapshot-id": "99", "sequence-number": 1, "timestamp-ms": 1700000000000, "manifest-list": mlPath, summary: { operation: "append" } },
+          ],
+        }),
+      ),
+    );
+
+    // Without projection, whole-file size exceeds tightMaxBytes -> actionable E-BUDGET mentioning whole-file size.
+    await assert.rejects(
+      () => adaptiveExecute(metaUrl, undefined, { fetch: store.fetch, onEscalate: "error", budget: { maxBytes: tightMaxBytes } }),
+      (err: unknown) => err instanceof ChdfError && err.code === "E-BUDGET" && /whole-file/i.test(err.message),
+    );
+
+    // Projecting only `id` uses manifest column_sizes (~200 B + 5% footer << tightMaxBytes) -> executes on edge!
+    const res = await adaptiveExecute(
+      metaUrl,
+      (f) => f.filter((r: any) => r.id.le(5)),
+      { fetch: store.fetch, columns: ["id"], budget: { maxBytes: tightMaxBytes } },
+    );
+    assert.equal(res.mode, "edge");
+    assert.equal(res.stats.budgetBasis, "column-sizes");
+    assert.equal(res.stats.wholeFileBytes, pqBytes.byteLength);
+    assert.ok((res.stats.estimatedScanBytes ?? Infinity) <= tightMaxBytes);
+    assert.equal(res.table.numRows, 5);
+  }
+
+  // Case B: No column_sizes in manifest, whole file exceeds tight maxBytes & maxRows,
+  // but Parquet footer row-group pruning skips row group 1 (`id <= 20`) and fits within budget!
+  {
+    const store = createMockStore();
+    const tableUrl = "s3://test-bucket/warehouse/footer_prune";
+    const dataPath = `${tableUrl}/data/part-000.parquet`;
+    const manifestPath = `${tableUrl}/metadata/m1.avro`;
+    const mlPath = `${tableUrl}/metadata/snap-1.avro`;
+    store.files.set(dataPath, pqBytes);
+
+    const mWriter = new ByteWriter();
+    await writeDataManifest({
+      writer: mWriter,
+      schema,
+      partitionSpec: { "spec-id": 0, fields: [] },
+      snapshotId: 100n,
+      dataFiles: [
+        {
+          content: 0,
+          file_path: dataPath,
+          file_format: "parquet",
+          partition: {},
+          record_count: 40n,
+          file_size_in_bytes: BigInt(pqBytes.byteLength),
+        },
+      ],
+      formatVersion: 2,
+    });
+    const mBytes = mWriter.getBytes();
+    store.files.set(manifestPath, mBytes);
+    const mlWriter = new ByteWriter();
+    await writeManifestList({
+      writer: mlWriter,
+      snapshotId: 100n,
+      sequenceNumber: 1n,
+      manifests: [
+        {
+          manifest_path: manifestPath,
+          manifest_length: BigInt(mBytes.byteLength),
+          partition_spec_id: 0,
+          content: 0,
+          sequence_number: 1n,
+          min_sequence_number: 1n,
+          added_snapshot_id: 100n,
+          added_files_count: 1,
+          existing_files_count: 0,
+          deleted_files_count: 0,
+          added_rows_count: 40n,
+          existing_rows_count: 0n,
+          deleted_rows_count: 0n,
+        },
+      ],
+      formatVersion: 2,
+    });
+    store.files.set(mlPath, mlWriter.getBytes());
+    const metaUrl = `${tableUrl}/metadata/v1.metadata.json`;
+    store.files.set(
+      metaUrl,
+      new TextEncoder().encode(
+        JSON.stringify({
+          "format-version": 2,
+          "table-uuid": "77777777-7777-7777-7777-777777777777",
+          location: tableUrl,
+          "last-sequence-number": 1,
+          "last-updated-ms": 1700000000000,
+          "last-column-id": 2,
+          "current-schema-id": 0,
+          schemas: [schema],
+          "default-spec-id": 0,
+          "partition-specs": [{ "spec-id": 0, fields: [] }],
+          "last-partition-id": 999,
+          "default-sort-order-id": 0,
+          "sort-orders": [{ "order-id": 0, fields: [] }],
+          "current-snapshot-id": "100",
+          snapshots: [
+            { "snapshot-id": "100", "sequence-number": 1, "timestamp-ms": 1700000000000, "manifest-list": mlPath, summary: { operation: "append" } },
+          ],
+        }),
+      ),
+    );
+
+    // Whole file has 40 rows (> maxRows: 25), but filtering id <= 20 prunes the second row group via Parquet footer!
+    const res = await adaptiveExecute(
+      metaUrl,
+      undefined,
+      {
+        fetch: store.fetch,
+        filter: { id: { $lte: 20 } },
+        budget: { maxRows: 25, maxBytes: pqBytes.byteLength - 10 },
+        initialFetchSize: 4096,
+      },
+    );
+    assert.equal(res.mode, "edge");
+    assert.equal(res.stats.budgetBasis, "parquet-footer");
+    assert.equal(res.table.numRows, 20);
+  }
+});
+
