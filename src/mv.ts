@@ -1,6 +1,7 @@
-// Offline AggregatingMergeTree & MATERIALIZED VIEW DDL synthesis (spec §12.5, ADR 0143).
-// Imported ONLY by `src/seal.ts` (`@chdf/chdf/seal`) — never by `src/index.ts` or `src/sealed.ts`.
-// Zero `node:*` imports, 100% L10-pure, emits administrator-applied DDL text only (never executes DDL at runtime).
+// Offline AggregatingMergeTree & MATERIALIZED VIEW DDL synthesis, virtual data environments,
+// and non-destructive deploy latency guard (spec §12.5, ADR 0143, 0248).
+// Imported by `src/seal.ts` (`@chdf/chdf/seal`) and `src/ddl.ts` (`@chdf/chdf/ddl`) — never by `src/index.ts` or `src/sealed.ts`.
+// Zero `node:*` imports, zero Arrow imports; synthesis functions are 100% L10-pure and never execute DDL at runtime.
 
 import type {
   AnyFrame,
@@ -19,9 +20,11 @@ import type {
   MvSynthesisOptions,
   MvSynthesisResult,
   TableInfo,
+  Transport,
 } from "../spec/contracts.ts";
 import { bind, compile } from "./bind.ts";
 import { ident, typeText } from "./classify.ts";
+import { connectionTransport } from "./connect.ts";
 import { civilDate, daysFromCivil, instantWire, parseDtype } from "./dtype.ts";
 import { fail, nearest } from "./errors.ts";
 import {
@@ -33,8 +36,10 @@ import {
   type Node,
 } from "./expr.ts";
 import { Fr, frameFromNode, isFrame, sourceFrame } from "./frame.ts";
-import type { Bucket, Named, PlanNode } from "./plan.ts";
-import { decimalExactMulSql, decimalQuotientSql, quote, sourceKey, userName, type Col, type Compiled } from "./sql.ts";
+import { randomQueryId } from "./http-wire.ts";
+import { IR_VERSION, type Bucket, type Named, type PlanNode } from "./plan.ts";
+import { decodeRowBinaryRaw } from "./rowbinary.ts";
+import { COMPILER_VERSION, decimalExactMulSql, decimalQuotientSql, quote, sourceKey, userName, type Col, type Compiled } from "./sql.ts";
 import { given, takes } from "./takes.ts";
 import { FLOAT, UINT64, arrayOf, nullable, t, tzName, type RType } from "./types.ts";
 
@@ -2671,6 +2676,484 @@ export const synthesizeBackfill: (
       partitionColumn: partCol,
       steps: Object.freeze(steps),
       script,
+    });
+  },
+);
+
+// ---------------------------------------------------------------------------
+// MV Deploy Latency Guard (`checkMvLatencyGuard`) & Virtual Data Environments (`planMvVde`)
+// (Wave F6, ADR 0248)
+// ---------------------------------------------------------------------------
+
+/** Input accepted by `checkMvLatencyGuard()`: either a synthesized MV result or a raw `viewSelectSql` descriptor. */
+export type MvLatencyGuardSpec =
+  | MvSynthesisResult
+  | {
+      readonly viewSelectSql: string;
+      readonly targetTable?: string;
+      readonly settings?: Readonly<Record<string, string | number | boolean>>;
+    };
+
+/** Sample probe accepted by `checkMvLatencyGuard()`: local row array or bounded SQL probe query. */
+export type MvLatencyGuardSample =
+  | readonly Readonly<Record<string, unknown>>[]
+  | { readonly sql: string; readonly params?: readonly BoundParam[] }
+  | string;
+
+/** Limits enforced by `checkMvLatencyGuard()`. */
+export interface MvLatencyGuardLimits {
+  /** Maximum rows permitted during the probe (default `2000`). */
+  readonly maxRows?: number;
+  /** Maximum probe latency in milliseconds (default `1000`). */
+  readonly maxElapsedMs?: number;
+  /** ClickHouse `max_threads` setting enforced during the probe (default `2`). */
+  readonly maxThreads?: number;
+  /** Throw `ChdfError("E-BUDGET")` when violations are detected (default `false`). */
+  readonly throwOnViolation?: boolean;
+  /** Optional cancellation signal forwarded to the underlying connection. */
+  readonly signal?: AbortSignal;
+}
+
+/** Structured outcome returned by `checkMvLatencyGuard()`. */
+export interface MvLatencyGuardResult {
+  readonly ok: boolean;
+  readonly elapsedMs: number;
+  readonly rowsEvaluated: number;
+  readonly maxRows: number;
+  readonly maxElapsedMs: number;
+  readonly maxThreads: number;
+  readonly violations: readonly string[];
+}
+
+/** Options for SQLMesh-style MV virtual data environments (`planMvVde()`). */
+export interface MvVdeOptions extends Omit<MvSynthesisOptions, "tableName" | "viewName"> {
+  /** Logical MV environment base name (`mv_<name>__<hash8>`). */
+  readonly name: string;
+  /** Reader-facing view alias name (defaults to `options.name`). */
+  readonly alias?: string;
+  /** Optional prior canonical hash (8–64 hex chars) used to synthesize atomic `rollbackSql`. */
+  readonly previousHash?: string;
+  /** Optional retired canonical hashes (8–64 hex chars) to emit `DROP VIEW/TABLE IF EXISTS` cleanup SQL. */
+  readonly retireHashes?: readonly string[];
+}
+
+/** Pure offline SQL plan for versioned MV creation, atomic view promotion, rollback, and cleanup. */
+export interface MvVdePlan {
+  readonly name: string;
+  readonly alias: string;
+  readonly database: string;
+  readonly hash: string;
+  readonly hash8: string;
+  readonly versionedTable: string;
+  readonly versionedView: string;
+  readonly fqVersionedTable: string;
+  readonly fqVersionedView: string;
+  readonly fqAliasView: string;
+  readonly tableDdl: string;
+  readonly viewDdl: string;
+  readonly promoteSql: string;
+  readonly rollbackSql: string | undefined;
+  readonly cleanupSql: readonly string[];
+  readonly statements: readonly string[];
+  readonly mv: MvSynthesisResult;
+}
+
+const GUARD_SETTING_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const GUARD_RESERVED_SETTINGS = new Set(["query", "query_id", "database", "user", "password", "readonly"]);
+const VDE_HASH_RE = /^[0-9a-f]{8,64}$/i;
+
+function isTransportLike(v: unknown): v is Transport {
+  return (
+    v !== null &&
+    typeof v === "object" &&
+    typeof (v as { execute?: unknown }).execute === "function" &&
+    typeof (v as { probe?: unknown }).probe === "function"
+  );
+}
+
+async function readStreamBytes(batches: AsyncIterable<Uint8Array>): Promise<Uint8Array> {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for await (const chunk of batches) {
+    chunks.push(chunk);
+    total += chunk.byteLength;
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
+function validateGuardSettings(
+  raw: Readonly<Record<string, string | number | boolean>> | undefined,
+  maxThreads: number,
+): readonly (readonly [string, string])[] {
+  const map = new Map<string, string>();
+  if (raw !== undefined) {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      fail("E-TYPE", "checkMvLatencyGuard() mvSpec.settings must be a plain object.");
+    }
+    for (const [k, v] of Object.entries(raw)) {
+      if (!GUARD_SETTING_NAME_RE.test(k) || k.startsWith("param_") || GUARD_RESERVED_SETTINGS.has(k)) {
+        fail("E-TYPE", `Invalid or reserved ClickHouse setting ${JSON.stringify(k)} in checkMvLatencyGuard().`);
+      }
+      if (typeof v === "boolean") {
+        map.set(k, v ? "1" : "0");
+      } else if (typeof v === "number") {
+        if (!Number.isFinite(v)) fail("E-TYPE", `Setting ${JSON.stringify(k)} must be a finite number.`);
+        map.set(k, String(v));
+      } else if (typeof v === "string") {
+        if (/[\0\r\n]/.test(v)) fail("E-TYPE", `Setting ${JSON.stringify(k)} cannot contain control characters.`);
+        map.set(k, v);
+      } else {
+        fail("E-TYPE", `Setting ${JSON.stringify(k)} must be a string, number, or boolean.`);
+      }
+    }
+  }
+  // Always enforce the guard's max_threads ceiling (overrides any caller-supplied max_threads).
+  map.set("max_threads", String(maxThreads));
+  return [...map.entries()].map(([k, v]) => Object.freeze([k, v] as const));
+}
+
+function formatGuardSettingSql(name: string, value: string): string {
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)) return `${name} = ${value}`;
+  return `${name} = '${escapeSqlString(value)}'`;
+}
+
+function stripTrailingSemi(sql: string, what: string): string {
+  if (typeof sql !== "string" || /\0/.test(sql)) fail("E-TYPE", `${what} must be a non-empty SQL string.`);
+  const trimmed = sql.trim().replace(/;\s*$/, "").trim();
+  if (!trimmed) fail("E-TYPE", `${what} must be a non-empty SQL string.`);
+  return trimmed;
+}
+
+function assertSingleSelectSql(sql: string, what: string): string {
+  const clean = stripTrailingSemi(sql, what);
+  if (!/^(?:SELECT|WITH)\b/i.test(clean)) {
+    fail("E-IR", `${what} must be a read-only SELECT or WITH query.`);
+  }
+  let inSingle = false;
+  let inBacktick = false;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i]!;
+    if (inSingle) {
+      if (ch === "\\") { i++; continue; }
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === "`") {
+        if (clean[i + 1] === "`") i++;
+        else inBacktick = false;
+      }
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === "`") inBacktick = true;
+    else if (ch === ";") fail("E-IR", `${what} must contain a single read-only statement (found ';').`);
+  }
+  return clean;
+}
+
+function validateQualifiedName(raw: string, what: string): string {
+  const trimmed = raw.trim();
+  const dot = trimmed.indexOf(".");
+  if (dot < 0) return quote(ident(trimmed));
+  if (dot === 0 || dot === trimmed.length - 1 || trimmed.indexOf(".", dot + 1) >= 0) {
+    fail("E-NAME", `${what} ${JSON.stringify(raw)} must be "table" or "database.table".`);
+  }
+  return `${quote(ident(trimmed.slice(0, dot)))}.${quote(ident(trimmed.slice(dot + 1)))}`;
+}
+
+function extractSelectFromViewDdl(viewDdl: string): string {
+  const m = /\bAS\s+((?:WITH|SELECT)\b[\s\S]*)$/i.exec(viewDdl);
+  if (!m) fail("E-IR", "Could not extract SELECT query from MvSynthesisResult.viewDdl.");
+  return assertSingleSelectSql(m[1]!, "checkMvLatencyGuard() viewDdl SELECT");
+}
+
+function inlineGuardParams(sql: string, params: readonly BoundParam[] | undefined): string {
+  if (!params || params.length === 0) return sql;
+  let out = sql;
+  for (const p of params) {
+    const slot = `{${p.name}:${p.type}}`;
+    const lit = bakedLiteralSql(p.type, p.value);
+    out = out.split(slot).join(lit);
+  }
+  return out;
+}
+
+async function runGuardQueryRows(
+  conn: unknown,
+  sql: string,
+  settings: readonly (readonly [string, string])[],
+  params: readonly BoundParam[],
+  signal?: AbortSignal,
+): Promise<number> {
+  if (conn === null || typeof conn !== "object") {
+    fail("E-CAPABILITY", "checkMvLatencyGuard() requires a live Connection, LocalConnection, Transport, or queryable session.");
+  }
+  const transport = isTransportLike(conn) ? conn : connectionTransport(conn);
+  if (transport) {
+    const wireSql = `${sql}\nFORMAT RowBinaryWithNamesAndTypes`;
+    const resp = await transport.execute({
+      queryId: randomQueryId("chdf-mv-guard"),
+      small: true,
+      ...(signal ? { signal } : {}),
+      query: {
+        sql,
+        wireSql,
+        params,
+        unbound: [],
+        schema: [],
+        codec: "row_binary",
+        settings,
+        planHash: "mvGuard",
+        compilerVersion: COMPILER_VERSION,
+        irVersion: IR_VERSION,
+        opaque: [],
+        map: [],
+        relative: [],
+        checks: [],
+        ledger: { laws: [], entries: [] },
+        format: () => sql,
+      } as never,
+    });
+    const decoded = decodeRowBinaryRaw(await readStreamBytes(resp.batches));
+    return decoded.rows;
+  }
+  const obj = conn as {
+    queryAsync?(sql: string, opts?: { readonly format?: string; readonly signal?: AbortSignal }): Promise<unknown>;
+    query?(sql: string, format?: string): unknown;
+  };
+  const finalSql = inlineGuardParams(sql, params);
+  if (typeof obj.queryAsync === "function") {
+    const res = await obj.queryAsync(finalSql, signal ? { format: "JSON", signal } : { format: "JSON" });
+    if (typeof res === "string") {
+      const parsed = JSON.parse(res) as { data?: unknown[]; rows?: number };
+      return Array.isArray(parsed.data) ? parsed.data.length : Number(parsed.rows ?? 0);
+    }
+    if (res && typeof res === "object" && "data" in res && Array.isArray((res as { data: unknown[] }).data)) {
+      return (res as { data: unknown[] }).data.length;
+    }
+    if (Array.isArray(res)) return res.length;
+    return 0;
+  }
+  if (typeof obj.query === "function") {
+    const res = await obj.query(finalSql, "JSON");
+    if (typeof res === "string") {
+      const parsed = JSON.parse(res) as { data?: unknown[]; rows?: number };
+      return Array.isArray(parsed.data) ? parsed.data.length : Number(parsed.rows ?? 0);
+    }
+    if (Array.isArray(res)) return res.length;
+    return 0;
+  }
+  return fail("E-CAPABILITY", "checkMvLatencyGuard() requires a live Connection, LocalConnection, Transport, or queryable session.");
+}
+
+/**
+ * Run a non-destructive read-only deploy latency probe against a ClickHouse connection before
+ * installing a materialized view (ADR 0248). Enforces `max_threads` (default `2`), `maxRows`
+ * (default `2000`), and `maxElapsedMs` (default `1000`). Throws only when `throwOnViolation: true`.
+ */
+export async function checkMvLatencyGuard(
+  conn: unknown,
+  mvSpec: MvLatencyGuardSpec,
+  sampleRows: MvLatencyGuardSample,
+  limits?: MvLatencyGuardLimits,
+): Promise<MvLatencyGuardResult> {
+  if (!mvSpec || typeof mvSpec !== "object" || Array.isArray(mvSpec)) {
+    fail("E-TYPE", "checkMvLatencyGuard() requires an MvSynthesisResult or { viewSelectSql } object.");
+  }
+  const lim = limits === undefined ? {} : (given(limits, "checkMvLatencyGuard limits", "maxRows", "maxElapsedMs", "maxThreads", "throwOnViolation", "signal") as MvLatencyGuardLimits);
+  const maxRows = lim.maxRows ?? 2000;
+  const maxElapsedMs = lim.maxElapsedMs ?? 1000;
+  const maxThreads = lim.maxThreads ?? 2;
+  const throwOnViolation = lim.throwOnViolation === true;
+  if (!Number.isSafeInteger(maxRows) || maxRows < 1) {
+    fail("E-TYPE", `checkMvLatencyGuard({ maxRows }) must be a positive integer, got ${String(maxRows)}.`);
+  }
+  if (typeof maxElapsedMs !== "number" || !Number.isFinite(maxElapsedMs) || maxElapsedMs <= 0) {
+    fail("E-TYPE", `checkMvLatencyGuard({ maxElapsedMs }) must be a positive finite number, got ${String(maxElapsedMs)}.`);
+  }
+  if (!Number.isSafeInteger(maxThreads) || maxThreads < 1) {
+    fail("E-TYPE", `checkMvLatencyGuard({ maxThreads }) must be a positive integer, got ${String(maxThreads)}.`);
+  }
+
+  let selectSql: string;
+  let rawSettings: Readonly<Record<string, string | number | boolean>> | undefined;
+  if ("viewDdl" in mvSpec && typeof mvSpec.viewDdl === "string") {
+    selectSql = extractSelectFromViewDdl(mvSpec.viewDdl);
+  } else if ("viewSelectSql" in mvSpec && typeof mvSpec.viewSelectSql === "string") {
+    selectSql = assertSingleSelectSql(mvSpec.viewSelectSql, "checkMvLatencyGuard() mvSpec.viewSelectSql");
+    if (mvSpec.targetTable !== undefined) {
+      validateQualifiedName(mvSpec.targetTable, "checkMvLatencyGuard() mvSpec.targetTable");
+    }
+    rawSettings = mvSpec.settings;
+  } else {
+    return fail("E-TYPE", "checkMvLatencyGuard() mvSpec must be an MvSynthesisResult or { viewSelectSql }.");
+  }
+
+  const settingsPairs = validateGuardSettings(rawSettings, maxThreads);
+  const settingsClause = settingsPairs.map(([k, v]) => formatGuardSettingSql(k, v)).join(", ");
+  const violations: string[] = [];
+
+  let probeSql: string;
+  let probeParams: readonly BoundParam[] = [];
+  let localRowCount: number | undefined;
+  if (Array.isArray(sampleRows)) {
+    localRowCount = sampleRows.length;
+    if (localRowCount > maxRows) {
+      violations.push(`Sample row count ${localRowCount} exceeds maxRows (${maxRows}).`);
+    }
+    const probeLimit = Math.max(0, Math.min(localRowCount, maxRows + 1));
+    probeSql = `SELECT toUInt8(1) AS \`_chdf_ok\` FROM (${selectSql}) AS \`_chdf_mv_guard\` LIMIT ${probeLimit}\nSETTINGS ${settingsClause}`;
+  } else if (typeof sampleRows === "string") {
+    const cleanProbe = assertSingleSelectSql(sampleRows, "checkMvLatencyGuard() sampleRows SQL");
+    probeSql = `SELECT toUInt8(1) AS \`_chdf_ok\` FROM (${cleanProbe}) AS \`_chdf_mv_guard\` LIMIT ${maxRows + 1}\nSETTINGS ${settingsClause}`;
+  } else if (sampleRows && typeof sampleRows === "object" && "sql" in sampleRows && typeof sampleRows.sql === "string") {
+    const cleanProbe = assertSingleSelectSql(sampleRows.sql, "checkMvLatencyGuard() sampleRows.sql");
+    probeParams = sampleRows.params ?? [];
+    probeSql = `SELECT toUInt8(1) AS \`_chdf_ok\` FROM (${cleanProbe}) AS \`_chdf_mv_guard\` LIMIT ${maxRows + 1}\nSETTINGS ${settingsClause}`;
+  } else {
+    return fail("E-TYPE", "checkMvLatencyGuard() sampleRows must be an array of rows, a SELECT SQL string, or { sql, params? }.");
+  }
+
+  const nowMs = (): number => (typeof globalThis.performance?.now === "function" ? globalThis.performance.now() : Date.now());
+  const start = nowMs();
+  const returnedRows = await runGuardQueryRows(conn, probeSql, settingsPairs, probeParams, lim.signal);
+  const elapsedMs = Math.max(0, Math.round((nowMs() - start) * 100) / 100);
+  const rowsEvaluated = localRowCount !== undefined ? Math.max(localRowCount, returnedRows) : returnedRows;
+
+  if (localRowCount === undefined && rowsEvaluated > maxRows) {
+    violations.push(`Rows evaluated ${rowsEvaluated} exceeds maxRows (${maxRows}).`);
+  }
+  if (elapsedMs > maxElapsedMs) {
+    violations.push(`Elapsed latency ${elapsedMs}ms exceeds maxElapsedMs (${maxElapsedMs}ms).`);
+  }
+
+  const result: MvLatencyGuardResult = Object.freeze({
+    ok: violations.length === 0,
+    elapsedMs,
+    rowsEvaluated,
+    maxRows,
+    maxElapsedMs,
+    maxThreads,
+    violations: Object.freeze(violations),
+  });
+
+  if (throwOnViolation && !result.ok) {
+    fail("E-BUDGET", `MV deploy latency guard failed: ${violations.join(" ")}`, {
+      suggestion: "Reduce view scan complexity, add a selective partition/filter key, or adjust guard limits.",
+    });
+  }
+  return result;
+}
+
+function normalizeVdeHash8(raw: string, label: string): string {
+  if (typeof raw !== "string" || !VDE_HASH_RE.test(raw.trim())) {
+    fail("E-TYPE", `planMvVde() ${label} must be an 8–64 character lowercase/uppercase hex hash, got ${JSON.stringify(raw)}.`);
+  }
+  return raw.trim().slice(0, 8).toLowerCase();
+}
+
+/**
+ * Synthesize a SQLMesh-style virtual data environment plan for a ClickHouse materialized view
+ * (`mv_<name>__<hash8>` versioned target table & MV, atomic `CREATE OR REPLACE VIEW <alias>` promotion,
+ * optional `rollbackSql` targeting `previousHash`, and optional `DROP` cleanup statements; L10, ADR 0248).
+ */
+export const planMvVde: (mvFrame: AnyFrame, options: MvVdeOptions) => MvVdePlan = /* @__PURE__ */ takes(
+  "planMvVde",
+  "2 name alias previousHash retireHashes mode refresh database partitionBy orderBy catalog onCluster populateAtomically",
+  (rawFrame: AnyFrame, options: MvVdeOptions): MvVdePlan => {
+    if (!isFrame(rawFrame)) fail("E-TYPE", "planMvVde() requires a chdf Frame.");
+    if (!options || typeof options !== "object" || Array.isArray(options)) {
+      fail("E-TYPE", "planMvVde() requires an options object with { name }.");
+    }
+    const baseName = ident(options.name);
+    const aliasName = ident(options.alias ?? options.name);
+    const compiled = (rawFrame as Fr).sql();
+    const hash = compiled.planHash;
+    const hash8 = normalizeVdeHash8(hash, "planHash");
+
+    const versionedView = ident(`mv_${baseName}__${hash8}`);
+    const versionedTable = ident(`mv_${baseName}__${hash8}_target`);
+
+    const mvOpts: MvSynthesisOptions = {
+      ...(options.mode !== undefined ? { mode: options.mode } : {}),
+      ...(options.refresh !== undefined ? { refresh: options.refresh } : {}),
+      ...(options.database !== undefined ? { database: options.database } : {}),
+      ...(options.partitionBy !== undefined ? { partitionBy: options.partitionBy } : {}),
+      ...(options.orderBy !== undefined ? { orderBy: options.orderBy } : {}),
+      ...(options.catalog !== undefined ? { catalog: options.catalog } : {}),
+      ...(options.onCluster !== undefined ? { onCluster: options.onCluster } : {}),
+      ...(options.populateAtomically !== undefined ? { populateAtomically: options.populateAtomically } : {}),
+      tableName: versionedTable,
+      viewName: versionedView,
+    };
+    const mv = synthesizeMv(rawFrame, mvOpts);
+
+    const db = mv.target.database;
+    const clusterClause = options.onCluster !== undefined ? ` ON CLUSTER ${quote(ident(options.onCluster))}` : "";
+    const fqDb = quote(db);
+    const fqVersionedTable = `${fqDb}.${quote(versionedTable)}`;
+    const fqVersionedView = `${fqDb}.${quote(versionedView)}`;
+    const fqAliasView = `${fqDb}.${quote(aliasName)}`;
+    const readSqlClean = mv.rollupReadSql.replace(/;\s*$/, "");
+
+    const promoteSql = `CREATE OR REPLACE VIEW ${fqAliasView}${clusterClause} AS\n${readSqlClean}`;
+
+    let rollbackSql: string | undefined;
+    if (options.previousHash !== undefined) {
+      const prevHash8 = normalizeVdeHash8(options.previousHash, "previousHash");
+      const prevTable = ident(`mv_${baseName}__${prevHash8}_target`);
+      const fqPrevTable = `${fqDb}.${quote(prevTable)}`;
+      const prevReadSql = readSqlClean.split(fqVersionedTable).join(fqPrevTable);
+      rollbackSql = `CREATE OR REPLACE VIEW ${fqAliasView}${clusterClause} AS\n${prevReadSql}`;
+    }
+
+    const cleanupSql: string[] = [];
+    if (options.retireHashes !== undefined) {
+      if (!Array.isArray(options.retireHashes)) {
+        fail("E-TYPE", "planMvVde({ retireHashes }) must be an array of hex hashes.");
+      }
+      const seenRetired = new Set<string>();
+      for (const rawRetired of options.retireHashes) {
+        const r8 = normalizeVdeHash8(rawRetired, "retireHashes[]");
+        if (r8 === hash8) {
+          fail("E-IR", `planMvVde({ retireHashes }) cannot retire active version hash ${hash8}.`);
+        }
+        if (seenRetired.has(r8)) continue;
+        seenRetired.add(r8);
+        const oldView = `${fqDb}.${quote(ident(`mv_${baseName}__${r8}`))}`;
+        const oldTable = `${fqDb}.${quote(ident(`mv_${baseName}__${r8}_target`))}`;
+        cleanupSql.push(`DROP VIEW IF EXISTS ${oldView}${clusterClause}`);
+        cleanupSql.push(`DROP TABLE IF EXISTS ${oldTable}${clusterClause}`);
+      }
+    }
+
+    const tableDdl = mv.tableDdl.replace(/;\s*$/, "");
+    const viewDdl = mv.viewDdl.replace(/;\s*$/, "");
+    return Object.freeze({
+      name: baseName,
+      alias: aliasName,
+      database: db,
+      hash,
+      hash8,
+      versionedTable,
+      versionedView,
+      fqVersionedTable,
+      fqVersionedView,
+      fqAliasView,
+      tableDdl: mv.tableDdl,
+      viewDdl: mv.viewDdl,
+      promoteSql,
+      rollbackSql,
+      cleanupSql: Object.freeze(cleanupSql),
+      statements: Object.freeze([tableDdl, viewDdl, promoteSql]),
+      mv,
     });
   },
 );

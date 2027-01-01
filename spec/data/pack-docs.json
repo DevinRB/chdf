@@ -695,6 +695,11 @@
       "summary": "Audit system.dictionaries load status, last_exception, allocated_mib, avg_bytes_per_element, and optional staleness.",
       "signature": "(frame, opts?) | ({ staleAfterSeconds?, onlyUnhealthy?, limit?, ... }?) => FrameFn",
       "example": "dicts.pipe(ops.dictionaryHealth({ onlyUnhealthy: true }))"
+    },
+    "ops.sealedQueryStats": {
+      "summary": "Aggregate sealed handler traffic from system.query_log (JSONExtractString(log_comment, 'chdf') = 'sealed') per (queryId, hash) with RPS, p50/p95/p99 latency, bytes/rows read, and error counts.",
+      "signature": "sealedQueryStats(connOrCatalog, { window?, limit?, table?, queryId?, hash?, initialOnly?, approx? }?)",
+      "example": "await ops.sealedQueryStats(conn, { window: \"1h\", limit: 20 })"
     }
   }
 }

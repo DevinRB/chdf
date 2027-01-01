@@ -40,7 +40,8 @@ import type {
 } from "../../spec/contracts.ts";
 import { ident } from "../classify.ts";
 import { fail } from "../errors.ts";
-import { ago as agoImpl, ascSpec, count as countImpl, descSpec, literal, now as nowImpl, relativeDate, when as whenImpl, zoneOf } from "../expr.ts";
+import { ago as agoImpl, ascSpec, count as countImpl, descSpec, literal, now as nowImpl, rawSql, relativeDate, when as whenImpl, zoneOf } from "../expr.ts";
+import { takes } from "../takes.ts";
 import { t as tImpl, type RType } from "../types.ts";
 import { fixedDuration } from "../value.ts";
 import { dualFrame, requireCol, requireFrame } from "./_cols.ts";
@@ -697,6 +698,42 @@ export interface DictionaryHealthOptions {
   readonly lastExceptionCol?: string;
 }
 
+export interface SealedQueryStatsOptions {
+  /** Relative lookback window (e.g. `"15m"`, `"1h"`, `"24h"`). Default `"1h"`. */
+  readonly window?: FixedDurationInput;
+  /** Maximum number of `(queryId, hash)` rows returned (default `50`). */
+  readonly limit?: number;
+  /** Source table (default `"system.query_log"`). Accepts `"table"` or `"database.table"`. */
+  readonly table?: string;
+  /** Optional filter matching `queryId` (falling back to legacy `endpoint`). */
+  readonly queryId?: string;
+  /** Optional filter matching the sealed query SHA-256 `hash`. */
+  readonly hash?: string;
+  /** Restrict to `is_initial_query = 1` (default `true`). Set `false` for fixtures lacking `is_initial_query`. */
+  readonly initialOnly?: boolean;
+  /** Use approximate ClickHouse `quantile()` instead of `quantileExact()` (default `true`). */
+  readonly approx?: boolean;
+}
+
+export interface SealedQueryStatRow {
+  readonly queryId: string;
+  readonly hash: string;
+  readonly requests: number;
+  readonly rps: number;
+  readonly p50Ms: number;
+  readonly p95Ms: number;
+  readonly p99Ms: number;
+  readonly totalReadRows: number;
+  readonly totalReadBytes: number;
+  readonly errors: number;
+}
+
+export interface SealedQueryStatsResult {
+  readonly rows: readonly SealedQueryStatRow[];
+  readonly windowSeconds: number;
+  readonly sql: string;
+}
+
 export interface OpsNamespace {
   readonly queryLogSummary: typeof queryLogSummary;
   readonly slowQueries: typeof slowQueries;
@@ -709,6 +746,7 @@ export interface OpsNamespace {
   readonly replicaHealth: typeof replicaHealth;
   readonly diskCacheHealth: typeof diskCacheHealth;
   readonly dictionaryHealth: typeof dictionaryHealth;
+  readonly sealedQueryStats: typeof sealedQueryStats;
 }
 
 // ---------------------------------------------------------------------------
@@ -2242,6 +2280,193 @@ export const dictionaryHealth: {
   },
 );
 
+const SEALED_QUERY_TYPES_SQL = "'QueryFinish', 'ExceptionBeforeStart', 'ExceptionWhileProcessing'";
+
+function escapeOpsSqlString(s: string): string {
+  return s.replace(/[\\\t\n\r\0\b\f']/g, (c) => ({ "\\": "\\\\", "\t": "\\t", "\n": "\\n", "\r": "\\r", "\0": "\\0", "\b": "\\b", "\f": "\\f", "'": "\\'" })[c]!);
+}
+
+function quoteOpsTable(raw: string): string {
+  const trimmed = raw.trim();
+  const dot = trimmed.indexOf(".");
+  if (dot < 0) return `\`${ident(trimmed).replace(/`/g, "``")}\``;
+  if (dot === 0 || dot === trimmed.length - 1 || trimmed.indexOf(".", dot + 1) >= 0) {
+    fail("E-NAME", `ops.sealedQueryStats({ table }) ${JSON.stringify(raw)} must be "table" or "database.table".`);
+  }
+  const db = ident(trimmed.slice(0, dot));
+  const tbl = ident(trimmed.slice(dot + 1));
+  return `\`${db.replace(/`/g, "``")}\`.\`${tbl.replace(/`/g, "``")}\``;
+}
+
+function tableColumnArray(table: C.Table, name: string): readonly unknown[] {
+  const col = table.col(name);
+  const out: unknown[] = new Array(table.numRows);
+  for (let i = 0; i < table.numRows; i++) out[i] = col.get(i);
+  return out;
+}
+
+function normalizeStatRows(rawRows: readonly Record<string, unknown>[]): readonly SealedQueryStatRow[] {
+  return Object.freeze(
+    rawRows.map((r) =>
+      Object.freeze({
+        queryId: String(r["query_id"] ?? ""),
+        hash: String(r["hash"] ?? ""),
+        requests: Number(r["requests"] ?? 0),
+        rps: Number(r["rps"] ?? 0),
+        p50Ms: Number(r["p50_ms"] ?? 0),
+        p95Ms: Number(r["p95_ms"] ?? 0),
+        p99Ms: Number(r["p99_ms"] ?? 0),
+        totalReadRows: Number(r["total_read_rows"] ?? 0),
+        totalReadBytes: Number(r["total_read_bytes"] ?? 0),
+        errors: Number(r["errors"] ?? 0),
+      }),
+    ),
+  );
+}
+
+/**
+ * Query ClickHouse `system.query_log` for sealed gateway traffic tagged with
+ * `JSONExtractString(log_comment, 'chdf') = 'sealed'`, aggregating per `(queryId, hash)`:
+ * request count, RPS, p50/p95/p99 `query_duration_ms`, total `read_rows`, `read_bytes`, and errors (ADR 0248).
+ */
+export const sealedQueryStats: (
+  connOrCatalog: unknown,
+  options?: SealedQueryStatsOptions,
+) => Promise<SealedQueryStatsResult> = /* @__PURE__ */ takes(
+  "ops.sealedQueryStats",
+  "2 window limit table queryId hash initialOnly approx",
+  async (connOrCatalog: unknown, options: SealedQueryStatsOptions = {}): Promise<SealedQueryStatsResult> => {
+    if (connOrCatalog === null || typeof connOrCatalog !== "object") {
+      fail("E-CAPABILITY", "ops.sealedQueryStats() requires a live Connection, LocalConnection, Transport, or queryable session.");
+    }
+    const windowInput = options.window ?? "1h";
+    const dur = fixedDuration(requirePositiveWindow(windowInput, "ops.sealedQueryStats")!);
+    const windowSeconds = Math.max(1, Math.ceil(Number(BigInt(dur.ns)) / 1_000_000_000));
+    const limit = requirePositiveInt(options.limit ?? 50, "ops.sealedQueryStats", "limit") ?? 50;
+    const rawTable = options.table ?? "system.query_log";
+    const tableSql = quoteOpsTable(rawTable);
+    const queryIdFilter = requireOptionalString(options.queryId, "ops.sealedQueryStats", "queryId");
+    const hashFilter = requireOptionalString(options.hash, "ops.sealedQueryStats", "hash");
+    if (queryIdFilter !== undefined && /[\0\r\n]/.test(queryIdFilter)) {
+      fail("E-TYPE", "ops.sealedQueryStats({ queryId }) cannot contain control characters.");
+    }
+    if (hashFilter !== undefined && /[\0\r\n]/.test(hashFilter)) {
+      fail("E-TYPE", "ops.sealedQueryStats({ hash }) cannot contain control characters.");
+    }
+    const initialOnly = requireBool(options.initialOnly, true, "ops.sealedQueryStats", "initialOnly");
+    const approx = requireBool(options.approx, true, "ops.sealedQueryStats", "approx");
+    const qFn = approx ? "quantile" : "quantileExact";
+
+    const isDefaultQueryLog = rawTable.trim() === "system.query_log";
+    const qidExpr = "coalesce(nullIf(JSONExtractString(`log_comment`, 'queryId'), ''), JSONExtractString(`log_comment`, 'endpoint'))";
+    const hashExpr = "JSONExtractString(`log_comment`, 'hash')";
+
+    const whereParts: string[] = [
+      "JSONExtractString(`log_comment`, 'chdf') = 'sealed'",
+      `\`type\` IN (${SEALED_QUERY_TYPES_SQL})`,
+      `\`event_time\` >= now() - toIntervalSecond(${windowSeconds})`,
+    ];
+    if (isDefaultQueryLog) {
+      whereParts.push(`\`event_date\` >= toDate(now() - toIntervalSecond(${windowSeconds + 86_400}))`);
+    }
+    if (initialOnly) {
+      whereParts.push("`is_initial_query` = 1");
+    }
+    if (queryIdFilter !== undefined) {
+      whereParts.push(`${qidExpr} = '${escapeOpsSqlString(queryIdFilter)}'`);
+    }
+    if (hashFilter !== undefined) {
+      whereParts.push(`${hashExpr} = '${escapeOpsSqlString(hashFilter)}'`);
+    }
+
+    const sql =
+      "SELECT\n" +
+      `  ${qidExpr} AS \`query_id\`,\n` +
+      `  ${hashExpr} AS \`hash\`,\n` +
+      "  toUInt64(count()) AS `requests`,\n" +
+      `  round(toFloat64(count()) / toFloat64(${windowSeconds}), 6) AS \`rps\`,\n` +
+      `  toFloat64(${qFn}(0.5)(\`query_duration_ms\`)) AS \`p50_ms\`,\n` +
+      `  toFloat64(${qFn}(0.95)(\`query_duration_ms\`)) AS \`p95_ms\`,\n` +
+      `  toFloat64(${qFn}(0.99)(\`query_duration_ms\`)) AS \`p99_ms\`,\n` +
+      "  toUInt64(sum(`read_rows`)) AS `total_read_rows`,\n" +
+      "  toUInt64(sum(`read_bytes`)) AS `total_read_bytes`,\n" +
+      "  toUInt64(countIf(`type` != 'QueryFinish' OR `exception_code` != 0)) AS `errors`\n" +
+      `FROM ${tableSql}\n` +
+      `WHERE ${whereParts.join("\n  AND ")}\n` +
+      "GROUP BY `query_id`, `hash`\n" +
+      "ORDER BY `requests` DESC, `p95_ms` DESC, `query_id` ASC, `hash` ASC\n" +
+      `LIMIT ${limit}`;
+
+    const target = connOrCatalog as {
+      query?(arg: unknown, format?: string): unknown;
+      queryAsync?(sqlText: string, opts?: { readonly format?: string }): Promise<unknown>;
+      execute?(req: unknown): Promise<{ readonly batches: AsyncIterable<Uint8Array> }>;
+      probe?(signal?: AbortSignal): Promise<unknown>;
+    };
+
+    // 1. Live `Connection` / `LocalConnection` exposing `conn.query(sql\`...\`).collect()`
+    if (typeof target.query === "function" && "db" in target) {
+      const tpl = Object.assign([sql], { raw: [sql] }) as unknown as TemplateStringsArray;
+      const frame = target.query(rawSql(tpl, [])) as { collect(): Promise<C.Table> };
+      const tbl = await frame.collect();
+      const qids = tableColumnArray(tbl, "query_id");
+      const hashes = tableColumnArray(tbl, "hash");
+      const reqs = tableColumnArray(tbl, "requests");
+      const rpsCol = tableColumnArray(tbl, "rps");
+      const p50Col = tableColumnArray(tbl, "p50_ms");
+      const p95Col = tableColumnArray(tbl, "p95_ms");
+      const p99Col = tableColumnArray(tbl, "p99_ms");
+      const rrCol = tableColumnArray(tbl, "total_read_rows");
+      const rbCol = tableColumnArray(tbl, "total_read_bytes");
+      const errCol = tableColumnArray(tbl, "errors");
+      const rows: SealedQueryStatRow[] = [];
+      for (let i = 0; i < tbl.numRows; i++) {
+        rows.push(
+          Object.freeze({
+            queryId: String(qids[i] ?? ""),
+            hash: String(hashes[i] ?? ""),
+            requests: Number(reqs[i] ?? 0),
+            rps: Number(rpsCol[i] ?? 0),
+            p50Ms: Number(p50Col[i] ?? 0),
+            p95Ms: Number(p95Col[i] ?? 0),
+            p99Ms: Number(p99Col[i] ?? 0),
+            totalReadRows: Number(rrCol[i] ?? 0),
+            totalReadBytes: Number(rbCol[i] ?? 0),
+            errors: Number(errCol[i] ?? 0),
+          }),
+        );
+      }
+      return Object.freeze({ rows: Object.freeze(rows), windowSeconds, sql });
+    }
+
+    // 2. Async/sync session (`chdb.Session` or test fake) returning JSON
+    if (typeof target.queryAsync === "function") {
+      const res = await target.queryAsync(sql, { format: "JSON" });
+      const data =
+        typeof res === "string"
+          ? ((JSON.parse(res) as { data?: Record<string, unknown>[] }).data ?? [])
+          : res && typeof res === "object" && "data" in res
+            ? ((res as { data: Record<string, unknown>[] }).data)
+            : Array.isArray(res)
+              ? (res as Record<string, unknown>[])
+              : [];
+      return Object.freeze({ rows: normalizeStatRows(data), windowSeconds, sql });
+    }
+    if (typeof target.query === "function") {
+      const res = await target.query(sql, "JSON");
+      const data =
+        typeof res === "string"
+          ? ((JSON.parse(res) as { data?: Record<string, unknown>[] }).data ?? [])
+          : Array.isArray(res)
+            ? (res as Record<string, unknown>[])
+            : [];
+      return Object.freeze({ rows: normalizeStatRows(data), windowSeconds, sql });
+    }
+
+    return fail("E-CAPABILITY", "ops.sealedQueryStats() requires a live Connection, LocalConnection, or queryable session (query/queryAsync).");
+  },
+);
+
 /** ClickHouse `system.*` operational diagnostics pack (`@chdf/chdf/packs/ops`). */
 export const ops: OpsNamespace = /* @__PURE__ */ Object.freeze({
   queryLogSummary,
@@ -2255,4 +2480,5 @@ export const ops: OpsNamespace = /* @__PURE__ */ Object.freeze({
   replicaHealth,
   diskCacheHealth,
   dictionaryHealth,
+  sealedQueryStats,
 });
