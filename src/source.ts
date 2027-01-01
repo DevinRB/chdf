@@ -845,7 +845,7 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
         const hasPrec = "preceding" in opts;
         const hasFoll = "following" in opts;
         const extraOf = (allowed: RegExp): Obj => {
-          const out: Obj = {};
+          const out: Record<string, Json> = {};
           for (const k of Object.keys(opts)) if (!allowed.test(k)) out[k] = opts[k]!;
           return out;
         };
