@@ -2,6 +2,13 @@
 
 All notable changes to the **chdf — ClickHouse Typed Analytics** VS Code / OpenVSX extension are documented in this file.
 
+## [0.5.0-beta.0] — 2027-01-01
+
+### Added
+
+- **Top-level non-exported `const` previews (`#709`, `#736`):** `Preview SQL` and `Preview Rows` CodeLenses now detect, compile, and execute both exported and top-level non-exported `const` chdf query chains cleanly in an isolated subprocess without mutating workspace files.
+- **Zero-ceremony `catalog.ts` & Wave D4 pack support (`#734`, `#736`, `#744`):** Added `workspaceContains:**/catalog.ts` activation, Wave D4 pack macro detection across `ops`/`otel`/`genai`/`analytics`, `after()`/`tail()` verb recognition in `@chdf/chdf/ts-plugin`, `defineTable()`/`fromStandardSchema()` chain hints, nominal `Row*Expr`/`Agg*Expr` hover formatting (`#713`), and refreshed offline bundled `@chdf/chdf/guide` + `@chdf/chdf/guide/packs` docs.
+
 ## [0.4.0-beta.1] — 2026-12-26
 
 ### Added

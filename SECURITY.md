@@ -6,7 +6,7 @@ During the pre-1.0 beta period, security fixes are delivered on the latest `0.x`
 
 | Version | Supported |
 | :-- | :-- |
-| Latest `0.x` beta (`0.4.0-beta.1`+) & `main` | Yes |
+| Latest `0.x` beta (`0.5.0-beta.0`+) & `main` | Yes |
 | Older `0.x` beta releases | No — upgrade to the latest release |
 
 ## Reporting a vulnerability

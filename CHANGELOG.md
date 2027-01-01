@@ -6,6 +6,49 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0-beta.0] — 2027-01-01
+
+### Added
+
+- **Guardrailed AI & MCP server (`@chdf/chdf/mcp`, `chdf mcp`, `#714`, `#742`, [`decisions/0237`](decisions/0237-guardrailed-mcp-server-and-llm-tools.md), [`decisions/0242`](decisions/0242-widen-catalog-and-connection-variance.md)):**
+  - Zero-dependency, runtime-neutral MCP JSON-RPC 2.0 server (`createMcpServer`, `serveMcpStdio`, `createMcpHandler`) and multi-provider LLM function-calling adapters (`toLlmTools`, `executeLlmToolCall` for OpenAI, Anthropic, and Gemini).
+  - Exposes `chdf://catalog/schema`, `chdf://guide/summary`, `chdf://models/<name>`, and `chdf://manifest/queries` resources alongside guardrailed tools enforcing `maxScanRows`/`maxScanBytes`, `maxRows`, `requireCausal`, `redactColumns`, `RequestPolicy`, `authorize()`, and disabled-by-default `query_safe_plan` (`allowSafePlans: false`).
+- **Typed writes, refreshable MVs & partition backfills (`#715`, [`decisions/0238`](decisions/0238-typed-inserts-exec-refreshable-mv-and-backfill.md)):**
+  - Added `Connection.insert()` (L8-quoted, chunked, typed `RowBinary` / `JSONEachRow` writes), `Connection.exec()` (for `CompiledQuery`, `Frame.insertInto()`, and `ExecStatement` with automatic affected-table cache invalidation), `synthesizeMv({ mode: "refreshable", refresh })` (`REFRESH EVERY|AFTER`, `OFFSET`, `RANDOMIZE`, `DEPENDS ON`, `APPEND`, `EMPTY`, `SETTINGS`), and `synthesizeBackfill()` (`insertSelect` and `replacePartition` modes).
+- **Schema-as-code DDL, migrations & catalog seeding (`@chdf/chdf/ddl`, `chdf migrate`, `chdf seed`, `#716`, `#734`, [`decisions/0239`](decisions/0239-schema-as-code-ddl-migrations-and-seeding.md), [`decisions/0241`](decisions/0241-declaration-parity-local-seed-and-guide-integration.md)):**
+  - Zero-dependency `defineTable()`, `snapshotFromTables()`, L8-quoted `planMigration()` (gating destructive drops behind `--allow-destructive`), Cloud-to-local engine mapping (`mapToLocalEngine()`, `snapshotToDdl()`), `seedCatalog()`, `executeDdlStatements()`, and `localConn.seedCatalog(snapshot, options?)` refreshing `ch.db` in place.
+- **Sealed JSON/NDJSON REST, incremental streaming, keyset cursors, `@chdf/chdf/react` & 9 domain pack macros (`#717`, `#734`, `#735`, [`decisions/0240`](decisions/0240-sealed-rest-streaming-cursors-react-and-packs.md), [`decisions/0241`](decisions/0241-declaration-parity-local-seed-and-guide-integration.md)):**
+  - Content-negotiated JSON (`application/json`) and NDJSON (`application/x-ndjson`) REST responses with `Vary: Accept` on `createSealedHandler()` and `createSealedClient()`.
+  - Incremental `RowBinary` streaming (`streamRows()` / `streamBatches()`) without whole-response buffering.
+  - S2-aware keyset cursor pagination via `Frame.after(cursor)` / `LocalFrame.after(cursor)`, `encodeCursor()` / `decodeCursor()`, and `Table.nextCursor(keys)`.
+  - Zero-dependency `@chdf/chdf/react` (~`4.9 kB` gzipped) exporting `sealedQueryKey`, `sealedQueryOptions`, `sealedInfiniteQueryOptions`, and `createSealedResource` for TanStack Query v5, SWR, and React 19 `use()`.
+  - 9 new dual-mode safe-IR pack transforms (`ops.replicaHealth`, `ops.diskCacheHealth`, `ops.dictionaryHealth`, `otel.counterRate`, `otel.histogramQuantiles`, `genai.retrievalMetrics`, `genai.conversationSummary`, `analytics.userPaths`, `analytics.cohortLtv` — `63 → 72` transforms across 7 packs) plus static `EntityKeysOfFrame<F>` / `SingleEntityKeyOfFrame<F>` propagation across role-defaulted pack transforms (`#735`).
+- **Zero-ceremony auto-hydration & daily DSL/CLI ergonomics (`638 → 678` contract members, `17 → 20` subpaths, `#672`–`#676`, `#706`–`#709`, [`decisions/0224`](decisions/0224-dsl-expr-frame-ergonomics.md)–[`decisions/0233`](decisions/0233-dsl-repl-notebook-cli-ergonomics.md)):**
+  - Static TypeScript schema inference for `fromRows()`, `fromCsv()`, `fromTsv()`, `fromJson()`, `fromNdjson()`, `toLocal()`, and `fromArrow({ columns })`.
+  - Single-file self-contained `catalog.ts` generation via `chdf pull --module catalog.ts` (`moduleOf()`, `typesOf()`, `typesDirOf()`), offline DDL & Standard Schema hydration (`fromDdl()`, `fromStandardSchema()`, `chdf pull --ddl`), `ch.file()` auto-DESCRIBE, and `chdf init` scaffolding `catalog.ts` + `chdf.example.ts` + `tsconfig.json`.
+  - `compiled.format()` / `formatSql()`, custom Node/Deno/Jupyter pretty-inspection, `chdf query <expr|module>`, interactive `chdf repl`, `Frame.tail()`, `Expr.pctOfTotal()`, `Frame.assertUnique()`, and curried multi-frame packs.
+- **Documentation, Playground, IDE & agent hooks (`#736`, `#737`, `#744`):**
+  - Published `llms.txt` & `llms-full.txt` alongside 5 new VitePress narrative guides (Auto-Hydration, Guardrailed AI & MCP, Writes & Refreshable MVs, Schema-as-Code DDL, Sealed REST/Streaming/React), modernized `examples/`, and 3 new CI-checked examples (`mcp-analytics-agent`, `ddl-and-writes`, `react-sealed-cursors`).
+  - Expanded Interactive Playground to **30 standalone recipes** with browser-safe Wave B–D globals (`formatSql`, `encodeCursor`/`decodeCursor`, `fromDdl`, `fromStandardSchema`, `defineTable`, `planMigration`, `snapshotToDdl`, `synthesizeBackfill`, `createMcpServer`, `toLlmTools`, and `@chdf/chdf/react`) and refreshed UI cheat-sheet palette.
+  - Added isolated non-exported top-level `const` preview execution (`Preview SQL` / `Preview Rows`), `catalog.ts` workspace activation, and Wave D4 pack detection in `editors/vscode/`.
+
+### Performance
+
+- **Core headroom & lazy pull chunk (`#710`, [`decisions/0234`](decisions/0234-connect-pull-decoupling-and-bundle-headroom.md)):** Decoupled `src/pull-runtime.ts` and split `error-fixes.json`/`advisory-fixes.json`, preserving every hard ceiling in `BUDGETS.md` (`core.gzip` < `512 kB`, `packs.qf.single.gzip` `38.5 kB` < `40 kB`).
+- **Compiler, I/O, LocalFrame & TypeScript throughput (`#711`, `#713`, [`decisions/0236`](decisions/0236-io-local-throughput-and-nominal-expr-hovers.md)):** Plan-template `.bind()` compilation cache (`3.59 ms → 21.7 µs`, **165× faster**), `instantTicks()` (~**4× faster**), steady-state `fromRows()` (**4.0×**, `1.09M rows/s`) & `fromCsv()` (**2.85×**, `527k rows/s`), vectorized `LocalFrame` 50k `filter.groupBy.agg` (**24.5× faster**, `510 ms → 20.8 ms`), and nominal `Row*Expr`/`Agg*Expr` sub-interfaces cutting wide-catalog TS 7.0 instantiations by `-13.1%` (`788k → 685k`) and `spec/` instantiations by `-31%`.
+- **ClickHouse SQL index pruning (`#712`, [`decisions/0235`](decisions/0235-indexed-nullable-isin-and-monotonic-resample.md)):** Indexed `Nullable` `isIn(subquery)` (`Granules: 100/100 → 1/100` on `MergeTree ORDER BY`), monotonic `resample()` bucket expressions, and single-scan `WITH FILL` (`ReadFromMergeTree=1` + `AggregatingInOrderTransform=true`).
+
+### Changed
+
+- **Widened `Catalog` / `Connection` variance (`#742`, [`decisions/0242`](decisions/0242-widen-catalog-and-connection-variance.md)):** Widened accepting `Catalog` and `Connection` positions (`AnyConnection`, `SealOptions.catalog`, `MvSynthesisOptions.catalog`, `SealableQuery`, `semanticOverlay`, `McpServerOptions.conn` / `.catalog`) to `<any, any>` / `<C, any>` so typed-semantics catalogs pass without casts.
+- **Intrinsic additive roles (`#704`, [`decisions/0230`](decisions/0230-intrinsic-rollup-additivity-and-totals-advisories.md)):** Non-distinct `count()` and plain numeric `sum()` synthesize inferred additive roles while preserving qualifiers and safety drops (`withTotals`, `distinct`, duplicating joins).
+
+### Fixed
+
+- **Pre-0.5 audit & Wave A–E hardening (`#652`–`#670`, `#702`, `#703`, `#705`, `#734`):**
+  - Preserved `Nullable(Tuple/JSON)` in `union()` & `specOf`, serialized JSON in `toArrow()`, bounded sliced UTF-8 decoding (`#702`); fixed `gwCache` `Vary`/auth isolation and `basePath` `E-TYPE` error code (`#703`); fixed `resolveDdlRunner()` HTTP `Connection.exec()` dispatch and `Frame.after()` crash/verb-index drift after `join()` (`#734`); enforced strict TS 5.0 & TS 7.0 `dist/*.d.ts` parity in `verifyDist()`.
+  - Eliminated published `dist/packs/*.js` tree-shaking leaks (`#668`), closed `checkCausal()` soundness bypasses on `dedup`/`limitBy`/lossy casts (`#662`), fixed `RequestPolicy`/`toJsonSchema`/`replayNode` (`#664`), `synthesizeMv()` DDL soundness (`#666`), `RowBinary` negotiation for Arrow-free sealed clients (`#665`), native JSON wireSql/RowBinary/UTF-8 exceptions (`#652`), Arrow `LowCardinality(UUID)`/sliced List decoding (`#653`), `LocalFrame` `topK`/`groupArray`/pre-1970 timestamps (`#654`), source virtual columns (`#655`), empty MergeTree estimates & OPFS cache races (`#656`), schemaless compiler edge cases (`#657`–`#660`), window roles in `filter`/`sortBy` (`#661`), advisor/ledger proofs (`#663`), CLI flags (`#667`), pack correctness (`#669`), and Playground/Monaco sync (`#670`, `#705`).
+
 ## [0.4.0-beta.1] — 2026-12-26
 
 ### Added

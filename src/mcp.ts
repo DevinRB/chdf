@@ -237,7 +237,7 @@ export interface LlmToolCallExecutionResult {
 // ---- Constants & Low-Level Helpers -------------------------------------------------------------
 
 const DEFAULT_SERVER_NAME = "chdf-mcp";
-const DEFAULT_SERVER_VERSION = "0.4.0-beta.1";
+const DEFAULT_SERVER_VERSION = "0.5.0-beta.0";
 const SUPPORTED_PROTOCOLS = ["2025-03-26", "2024-11-05"] as const;
 const DEFAULT_PROTOCOL = SUPPORTED_PROTOCOLS[0];
 const DEFAULT_MAX_ROWS = 100;
