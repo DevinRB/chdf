@@ -74,12 +74,27 @@ import {
   type MvVdeOptions,
   type MvVdePlan,
 } from "./mv.ts";
+import {
+  emitFelderaSql,
+  planIncrementalization,
+  type FelderaConnectorSpec,
+  type FelderaSqlOptions,
+  type FelderaSqlProgram,
+  type FelderaTableDdl,
+  type IncrementalizationBlocker,
+  type IncrementalizationEngine,
+  type IncrementalizationOptions,
+  type IncrementalizationPlan,
+  type IncrementalizationPreference,
+  type InferredLateness,
+  type StatefulFeature,
+} from "./incremental.ts";
 import { signManifest, verifyManifest } from "./sealed.ts";
 import { sha256Hex } from "./sha256.ts";
 import { containsExternalTable, containsStaticKeyNode, isSafeSourceNode, quote, type Compiled } from "./sql.ts";
 import { takes } from "./takes.ts";
 
-export { checkMvLatencyGuard, lineageOf, planDiff, planMvVde, synthesizeBackfill, synthesizeMv, tableDiff };
+export { checkMvLatencyGuard, emitFelderaSql, lineageOf, planDiff, planIncrementalization, planMvVde, synthesizeBackfill, synthesizeMv, tableDiff };
 export type {
   BackfillPartitionSpec,
   BackfillStep,
@@ -88,6 +103,16 @@ export type {
   ColumnProvenance,
   ColumnTypeChange,
   EndpointSpec,
+  FelderaConnectorSpec,
+  FelderaSqlOptions,
+  FelderaSqlProgram,
+  FelderaTableDdl,
+  IncrementalizationBlocker,
+  IncrementalizationEngine,
+  IncrementalizationOptions,
+  IncrementalizationPlan,
+  IncrementalizationPreference,
+  InferredLateness,
   LineageAggregationRef,
   LineageFilterRef,
   LineageInput,
@@ -115,6 +140,7 @@ export type {
   SealOutput,
   SealTarget,
   SealTargetOutput,
+  StatefulFeature,
   StaticSealBundle,
   StaticSealedDataset,
   TableDiffConnection,

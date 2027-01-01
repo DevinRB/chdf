@@ -1882,6 +1882,16 @@
       "signature": "planMvVde(mvFrame, { name, alias?, previousHash?, retireHashes?, mode?, refresh?, database?, partitionBy?, orderBy?, catalog?, onCluster?, populateAtomically? })",
       "example": "const vde = planMvVde(mvFrame, { name: \"hourly_sales\", previousHash })"
     },
+    "planIncrementalization": {
+      "summary": "Route a frame to ClickHouse incremental MV, ClickHouse refreshable MV, or Feldera/DBSP with role-inferred lateness (L10, `@chdf/chdf/seal`, ADR 0257).",
+      "signature": "planIncrementalization(frame, { prefer?, lateness?, latenessColumn?, database?, tableName?, viewName?, refresh?, partitionBy?, orderBy?, catalog?, onCluster?, populateAtomically?, connectors? }?)",
+      "example": "const plan = planIncrementalization(frame, { prefer: \"auto\" })"
+    },
+    "emitFelderaSql": {
+      "summary": "Emit L8 double-quoted Feldera/DBSP ANSI/Calcite `CREATE TABLE` (with `LATENESS`/connectors) and `CREATE MATERIALIZED VIEW` SQL (L10, `@chdf/chdf/seal`, ADR 0257).",
+      "signature": "emitFelderaSql(frame, { viewName?, lateness?, latenessColumn?, connectors?, catalog?, materialize? }?)",
+      "example": "const prog = emitFelderaSql(frame, { viewName: \"live_pnl\", lateness: \"5 MINUTE\" })"
+    },
     "insert": {
       "summary": "Insert typed row objects, a `Table`, or an async iterable batch into ClickHouse via `Connection.insert()` (`ArrowStream` or `JSONEachRow` with L8 quoting and column/Enum validation).",
       "signature": "conn.insert(table, data, { batchRows?, columns?, asyncInsert?, waitForAsyncInsert?, format?, settings?, timeout?, signal? }?)",
