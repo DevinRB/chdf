@@ -371,6 +371,7 @@ export declare const formatSql: typeof C.formatSql;
 export declare const encodeCursor: typeof C.encodeCursor;
 export declare const decodeCursor: typeof C.decodeCursor;
 export declare const fromStandardSchema: typeof C.fromStandardSchema;
+export declare const externalTable: typeof C.externalTable;
 export declare function wireParams(compiled: C.CompiledQuery): Readonly<Record<string, unknown>>;
 `,
   );
@@ -945,8 +946,25 @@ export interface ChdbSessionLike {
   cleanup?(): void;
 }
 
+export interface ChdbArrowColumnInput {
+  readonly name: string;
+  readonly type: "Int32" | "Int64" | "Float64" | "Bool" | "String";
+  readonly data: Int32Array | BigInt64Array | Float64Array | readonly boolean[] | readonly string[];
+  readonly nulls?: readonly boolean[] | null;
+}
+
+export interface ChdbArrowTableHandleLike {
+  close(): void;
+  refresh?(): void;
+}
+
 export interface ChdbModuleLike {
   readonly Session: new (path?: string) => ChdbSessionLike;
+  readonly registerArrowTable?: (
+    name: string,
+    columns: readonly ChdbArrowColumnInput[],
+    opts?: { readonly session?: ChdbSessionLike },
+  ) => ChdbArrowTableHandleLike;
 }
 
 export interface ChdbTransportOptions {

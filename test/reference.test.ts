@@ -526,6 +526,10 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "SemanticModel.requestSchema": "Standard Schema v1.1 validator/JSON-Schema view over AnalyticalRequest (L10, #746, ADR 0243): test/standard-schema.test.ts holds it",
   "TypeSpec.~standard": "lazy Standard Schema v1.1 descriptor attached to TypeSpec (L10, #746, ADR 0243): test/standard-schema.test.ts holds it",
   fromStandardSchema: "pure Standard Schema v1.1 to SchemaSpec adapter, not a part of a plan (L10, #746, ADR 0243): test/standard-schema.test.ts holds it",
+  externalTable: "in-memory external table source with multipart/chdb/local payload, not a standalone plan combinator (#750, ADR 0247): test/dual-exec.test.ts holds it",
+  "Frame.joinLocal": "sugar over externalTable() + join/semiJoin/antiJoin/asofJoin (#750, ADR 0247): test/dual-exec.test.ts holds it",
+  "LocalFrame.joinLocal": "in-memory parity sugar over LocalFrame joins (#750, ADR 0247): test/dual-exec.test.ts holds it",
+  "CompiledQuery.externalTables": "optional compiled multipart external-table payload metadata (#750, ADR 0247): test/dual-exec.test.ts holds it",
 };
 
 /**

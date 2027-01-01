@@ -56,6 +56,7 @@ built     synthesizeMv (chdf/seal)
 built     synthesizeBackfill (chdf/seal)
 built     sealedTypesOf (chdf/seal)
 built     toLocal
+built     externalTable
 built     toSource
 built     parseSource
 built     guide (chdf/guide)
@@ -436,6 +437,7 @@ compiles  Frame.fullJoin
 compiles  Frame.crossJoin
 compiles  Frame.semiJoin
 compiles  Frame.antiJoin
+compiles  Frame.joinLocal
 compiles  Frame.asofJoin
 compiles  Frame.union
 compiles  Frame.unionByName
@@ -492,6 +494,7 @@ built     CompiledQuery.asOf
 built     CompiledQuery.relative
 built     CompiledQuery.checks
 built     CompiledQuery.ledger
+built     CompiledQuery.externalTables
 built     CompiledQuery.format
 built     CompiledQuery.toString
 built     Column.info
@@ -634,6 +637,7 @@ built     LocalFrame.fullJoin
 built     LocalFrame.crossJoin
 built     LocalFrame.semiJoin
 built     LocalFrame.antiJoin
+built     LocalFrame.joinLocal
 built     LocalFrame.asofJoin
 built     LocalFrame.union
 built     LocalFrame.unionByName

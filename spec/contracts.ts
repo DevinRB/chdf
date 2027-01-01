@@ -5714,6 +5714,22 @@ export interface Frame<S extends Schema = DynamicSchema, GK extends string = any
     right: Frame<S2>,
     options: FilterJoinOptions<S, S2, On> & CheckJoinBrands<S, S2, On>,
   ): Frame<S, GK, EK>;
+  /** Join this frame with in-memory local data via an HTTP multipart external table (or zero-IPC/temp table in `chdb`, ADR 0247). */
+  joinLocal<S2 extends Schema>(
+    localData: Table<S2> | LocalFrame<S2> | ExternalTable<S2>,
+    on: string | Readonly<Record<string, string>> | readonly (string | Readonly<Record<string, string>>)[],
+    options?: JoinLocalOptions<S2>,
+  ): Frame<DynamicSchema>;
+  joinLocal<Spec extends SchemaSpec>(
+    localData: readonly InlineRowOf<Spec>[],
+    on: string | Readonly<Record<string, string>> | readonly (string | Readonly<Record<string, string>>)[],
+    options: JoinLocalOptions<SchemaOfSpec<Spec>> & { readonly schema: Spec },
+  ): Frame<DynamicSchema>;
+  joinLocal<Row extends object>(
+    localData: readonly Row[],
+    on: string | Readonly<Record<string, string>> | readonly (string | Readonly<Record<string, string>>)[],
+    options?: JoinLocalOptions<InferredInlineSchema<Row>>,
+  ): Frame<DynamicSchema>;
   /** Join each left row to the nearest right row in time (backward by default to prevent look-ahead; `time` defaults from left/right `eventTime` roles or accepts a shared column name, S20, decisions 0189, 0218). */
   asofJoin<
     S2 extends Schema,
@@ -5980,6 +5996,8 @@ export interface CompiledQuery {
   /** Run-time checks for laws that could not be proved, each a query of its own; `join` is set for `join({ validate: true })` checks. */
   readonly checks: readonly { readonly law: Law; readonly sql: string; readonly params: readonly BoundParam[]; readonly join?: { readonly side: "left" | "right"; readonly keys: readonly string[] } }[];
   readonly ledger: Ledger;
+  /** External temporary table payloads attached by `externalTable()` / `joinLocal()` for HTTP multipart or `chdb` execution (ADR 0247). */
+  readonly externalTables?: readonly ExternalTablePart[];
   /** Pretty-print `this.sql` for human reading (display-only `inlineParams` never mutates wire SQL; L8, decision 0233). */
   format(options?: { readonly indent?: number; readonly inlineParams?: boolean }): string;
   /** Returns canonical `this.sql` (decision 0233). */
@@ -6630,6 +6648,10 @@ export interface ConnectUrlOptions {
   readonly paramsInBody?: boolean;
   /** Default ClickHouse database for direct HTTP requests and introspection (§9.2, L8, decision 0169). */
   readonly database?: string;
+  /** Maximum cumulative serialized byte size of HTTP multipart external tables (default 16 MiB, throws `E-BUDGET`, ADR 0247). */
+  readonly maxExternalBytes?: number;
+  /** Maximum cumulative row count of HTTP multipart external tables (default 100,000, throws `E-BUDGET`, ADR 0247). */
+  readonly maxExternalRows?: number;
 }
 
 export interface ConnectOptions extends ConnectUrlOptions {
@@ -8664,7 +8686,7 @@ export interface LocalFrame<S extends Schema = DynamicSchema, GK extends string 
     RS extends string = "_right",
     const Sel extends JoinSelect<S2> | undefined = undefined,
   >(
-    right: LocalFrame<S2> | Table<S2>,
+    right: LocalFrame<S2> | Table<S2> | ExternalTable<S2>,
     options: LocalJoinOptions<S, S2, On, How, RS, Sel> & CheckJoinBrands<S, S2, On>,
   ): LocalFrame<Joined<S, S2, On, How, RS, Sel>>;
   leftJoin<
@@ -8673,7 +8695,7 @@ export interface LocalFrame<S extends Schema = DynamicSchema, GK extends string 
     RS extends string = "_right",
     const Sel extends JoinSelect<S2> | undefined = undefined,
   >(
-    right: LocalFrame<S2> | Table<S2>,
+    right: LocalFrame<S2> | Table<S2> | ExternalTable<S2>,
     options: LocalLeftJoinOptions<S, S2, On, RS, Sel> & CheckJoinBrands<S, S2, On>,
   ): LocalFrame<Joined<S, S2, On, "left", RS, Sel>>;
   /** Sugar for `join(right, { ...options, how: "full" })` (§3.1 rule 7, decision 0189). */
@@ -8683,7 +8705,7 @@ export interface LocalFrame<S extends Schema = DynamicSchema, GK extends string 
     RS extends string = "_right",
     const Sel extends JoinSelect<S2> | undefined = undefined,
   >(
-    right: LocalFrame<S2> | Table<S2>,
+    right: LocalFrame<S2> | Table<S2> | ExternalTable<S2>,
     options: LocalFullJoinOptions<S, S2, On, RS, Sel> & CheckJoinBrands<S, S2, On>,
   ): LocalFrame<Joined<S, S2, On, "full", RS, Sel>>;
   /** Cartesian product (`CROSS JOIN`) with optional `where` filter, `suffix`, and inline right-column `select` (decision 0189). */
@@ -8692,7 +8714,7 @@ export interface LocalFrame<S extends Schema = DynamicSchema, GK extends string 
     RS extends string = "_right",
     const Sel extends JoinSelect<S2> | undefined = undefined,
   >(
-    right: LocalFrame<S2> | Table<S2>,
+    right: LocalFrame<S2> | Table<S2> | ExternalTable<S2>,
     options?: LocalCrossJoinOptions<S, S2, RS, Sel>,
   ): LocalFrame<Joined<S, S2, never, "inner", RS, Sel>>;
   /** Sugar for `join(right, { ...options, how: "semi" })` (§3.1 rule 7, decision 0183). */
@@ -8700,7 +8722,7 @@ export interface LocalFrame<S extends Schema = DynamicSchema, GK extends string 
     S2 extends Schema,
     const On extends JoinOn<S, S2>,
   >(
-    right: LocalFrame<S2> | Table<S2>,
+    right: LocalFrame<S2> | Table<S2> | ExternalTable<S2>,
     options: LocalFilterJoinOptions<S, S2, On> & CheckJoinBrands<S, S2, On>,
   ): LocalFrame<S>;
   /** Sugar for `join(right, { ...options, how: "anti" })` (§3.1 rule 7, decision 0183). */
@@ -8708,9 +8730,25 @@ export interface LocalFrame<S extends Schema = DynamicSchema, GK extends string 
     S2 extends Schema,
     const On extends JoinOn<S, S2>,
   >(
-    right: LocalFrame<S2> | Table<S2>,
+    right: LocalFrame<S2> | Table<S2> | ExternalTable<S2>,
     options: LocalFilterJoinOptions<S, S2, On> & CheckJoinBrands<S, S2, On>,
   ): LocalFrame<S>;
+  /** Join this local frame with local data in-memory with identical semantics to `Frame.joinLocal()` (ADR 0247). */
+  joinLocal<S2 extends Schema>(
+    localData: Table<S2> | LocalFrame<S2> | ExternalTable<S2>,
+    on: string | Readonly<Record<string, string>> | readonly (string | Readonly<Record<string, string>>)[],
+    options?: JoinLocalOptions<S2>,
+  ): LocalFrame<DynamicSchema>;
+  joinLocal<Spec extends SchemaSpec>(
+    localData: readonly InlineRowOf<Spec>[],
+    on: string | Readonly<Record<string, string>> | readonly (string | Readonly<Record<string, string>>)[],
+    options: JoinLocalOptions<SchemaOfSpec<Spec>> & { readonly schema: Spec },
+  ): LocalFrame<DynamicSchema>;
+  joinLocal<Row extends object>(
+    localData: readonly Row[],
+    on: string | Readonly<Record<string, string>> | readonly (string | Readonly<Record<string, string>>)[],
+    options?: JoinLocalOptions<InferredInlineSchema<Row>>,
+  ): LocalFrame<DynamicSchema>;
   /** Join each left row to the nearest right row in time (`time` defaults from left/right `eventTime` roles or accepts a shared column name, S20, decisions 0189, 0218). */
   asofJoin<
     S2 extends Schema,
@@ -8720,7 +8758,7 @@ export interface LocalFrame<S extends Schema = DynamicSchema, GK extends string 
     Status extends string = never,
     const Sel extends JoinSelect<S2> | undefined = undefined,
   >(
-    right: LocalFrame<S2> | Table<S2>,
+    right: LocalFrame<S2> | Table<S2> | ExternalTable<S2>,
     options?: AsofOptions<S, S2, On, How, RS, Status, Sel> & CheckJoinBrands<S, S2, On>,
   ): LocalFrame<AsofJoined<S, S2, On, How, RS, Status, Sel>>;
   union(...others: readonly (LocalFrame<S> | Table<S>)[]): LocalFrame<S>;
@@ -8823,6 +8861,7 @@ export interface LocalFrame<S extends Schema = DynamicSchema, GK extends string 
   toArrow(options?: LocalFrameOptions): Uint8Array;
 }
 export declare function toLocal<S extends Schema>(table: Table<S>, options?: LocalFrameOptions): LocalFrame<S>;
+export declare function toLocal<S extends Schema>(frame: ExternalTable<S>, options?: LocalFrameOptions): LocalFrame<S>;
 export declare function toLocal(table: AnyTable, options?: LocalFrameOptions): LocalFrame<DynamicSchema>;
 export declare function toLocal<Row extends object>(rows: readonly Row[], options?: LocalFrameOptions): LocalFrame<InferredInlineSchema<Row>>;
 export declare function toLocal<Spec extends SchemaSpec>(
@@ -8830,6 +8869,76 @@ export declare function toLocal<Spec extends SchemaSpec>(
   schema: Spec,
   options?: LocalFrameOptions,
 ): LocalFrame<SchemaOfSpec<Spec>>;
+
+declare const EXTERNAL_TABLE_BRAND: unique symbol;
+
+/** Serialized HTTP multipart external temporary table attachment (ADR 0247). */
+export interface ExternalTablePart {
+  readonly name: string;
+  readonly structure: string;
+  readonly format: "JSONEachRow";
+  readonly body: Uint8Array;
+  readonly rowCount: number;
+  readonly hash: string;
+}
+
+/** Optional payload size caps for `externalTable()` / `joinLocal()` (ADR 0247). */
+export interface ExternalTableOptions {
+  /** Maximum serialized byte length (default 16 MiB, throws `E-BUDGET`). */
+  readonly maxExternalBytes?: number;
+  /** Maximum row count (default 100,000, throws `E-BUDGET`). */
+  readonly maxExternalRows?: number;
+}
+
+/** A `Frame` backed by an in-memory external temporary table payload (HTTP multipart / `chdb` / `toLocal()`, ADR 0247). */
+export interface ExternalTable<S extends Schema = DynamicSchema> extends Frame<S> {
+  readonly [EXTERNAL_TABLE_BRAND]: true;
+}
+
+/** Options accepted by `frame.joinLocal(localData, on, options?)` (ADR 0247). */
+export interface JoinLocalOptions<_S2 extends Schema = DynamicSchema> extends ExternalTableOptions {
+  readonly how?: JoinHow;
+  readonly kind?: JoinHow | "asof";
+  readonly schema?: SchemaSpec;
+  readonly name?: string;
+  readonly suffix?: string;
+  readonly nullsEqual?: boolean;
+  readonly where?: (...args: readonly any[]) => any;
+  readonly select?: readonly string[] | Readonly<Record<string, string>>;
+  readonly expect?: JoinCardinality;
+  readonly validate?: boolean;
+  readonly knownAt?: "later";
+  readonly recordedAt?: "later" | { readonly right?: string; readonly cutoff?: any; readonly allowExact?: boolean };
+  readonly time?: string | readonly [string, string];
+  readonly direction?: "backward" | "forward";
+  readonly allowExact?: boolean;
+  readonly tolerance?: FixedDurationInput;
+  readonly tieBreak?: "unique" | readonly any[];
+  readonly validateMatch?: { readonly valid: any; readonly as: string };
+}
+
+/**
+ * Create a typed external temporary table frame from a `Table`, `LocalFrame`, or JS row array (ADR 0247).
+ * Lowers to HTTP `multipart/form-data` external tables on remote ClickHouse (zero `CREATE TABLE` DDL; works
+ * with `readonly=1` users), zero-IPC `chdb.registerArrowTable` (or temp table fallback) on `connectLocal()`,
+ * and in-memory execution under `toLocal()`.
+ */
+export declare function externalTable<S extends Schema>(
+  name: string,
+  data: Table<S> | LocalFrame<S> | ExternalTable<S>,
+  options?: ExternalTableOptions,
+): ExternalTable<S>;
+export declare function externalTable<Spec extends SchemaSpec>(
+  name: string,
+  rows: readonly InlineRowOf<Spec>[],
+  schema: Spec,
+  options?: ExternalTableOptions,
+): ExternalTable<SchemaOfSpec<Spec>>;
+export declare function externalTable<Row extends object>(
+  name: string,
+  rows: readonly Row[],
+  options?: ExternalTableOptions,
+): ExternalTable<InferredInlineSchema<Row>>;
 
 /**
  * Canonical source (§3.2, §5.4; exported from `chdf`, decisions 0060, 0066,

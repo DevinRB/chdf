@@ -31,6 +31,7 @@ import { ROOT_PLACE, placePath, quote, rawQuerySourceKey, sourceKey, stepPlace, 
 import { atMost, given, isPlainObject, strict, takes } from "./takes.ts";
 import { ANY, castOneSide, comparable, fullKeyType, isNumeric, laterClockType, nullable, outerRt, resolveUnionSchema, t, tzName, unionColType, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical, duration, fixedDuration, parseSample } from "./value.ts";
+import { joinLocalImpl } from "./external.ts";
 
 /** Cross-realm Frame brand guard using `Symbol.for("chdf.frame")` alongside `instanceof Fr`. */
 export const isFrame = (value: unknown): value is Fr => value instanceof Fr || isFrameBrand(value);
@@ -2030,6 +2031,11 @@ export class Fr {
     return this.#atVerb(() => this.join(right, { ...given(options, "antiJoin", "on", "where", "nullsEqual", "expect", "validate"), how: "anti" }));
   }
 
+  /** Join a remote/local frame with in-memory local data via an external temporary table (ADR 0247). */
+  joinLocal(localData: unknown, on: unknown, options?: Record<string, unknown>): Fr {
+    return this.#atVerb(() => joinLocalImpl(this, localData, on, options));
+  }
+
   /**
    * `join({ knownAt: "later" })` / `join({ recordedAt: "later" })` (§8.1, decisions 0057, 0062, and 0159):
    * the declared timestamp columns of the two sides, which must both be there and of one type, NULL or not alike.
@@ -3331,7 +3337,7 @@ export class UnopenedTable {
 for (const name of [
   "col", "filter", "qualify", "select", "selectMatching", "drop", "dropMatching", "rename", "renameWith", "assign", "assignEach", "fillNull", "dropNull", "cast", "explode", "unpivot", "sortBy", "after", "limit", "limitBy", "topN", "distinct", "distinctValues",
   "valueCounts", "countBy", "nanToNull", "last", "groupBy", "agg", "withTotals", "pivot", "resample", "join", "leftJoin", "fullJoin", "crossJoin", "semiJoin", "antiJoin",
-  "asofJoin", "union", "unionByName", "dedup", "latestBy", "pipe", "final", "sample", "tap", "untyped", "typed", "cached", "bind", "expect", "withRoles",
+  "asofJoin", "joinLocal", "union", "unionByName", "dedup", "latestBy", "pipe", "final", "sample", "tap", "untyped", "typed", "cached", "bind", "expect", "withRoles",
   "checkCausal", "toString", "sql", "insertInto", "toIR", "advise", "roles", "ledger", "info", "collect", "head", "show", "one", "maybeOne", "scalar", "exists", "count",
   "stream", "toArrow", "schema", "estimate", "explain", "values", "describe",
 ]) {
@@ -3501,7 +3507,7 @@ strict(Fr.prototype, {
   crossJoin: "2 where suffix select",
   semiJoin: "2 on where nullsEqual expect validate",
   antiJoin: "2 on where nullsEqual expect validate",
-  asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix select", latestBy: "1 key orderBy", explode: "2 as outer", unpivot: "1 columns nameAs valueAs", pipe: 1, final: 0, sample: "2 offset", tap: 1,
+  asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix select", joinLocal: "3 how kind schema name suffix nullsEqual where select expect validate knownAt recordedAt time direction allowExact tolerance tieBreak validateMatch maxExternalBytes maxExternalRows", latestBy: "1 key orderBy", explode: "2 as outer", unpivot: "1 columns nameAs valueAs", pipe: 1, final: 0, sample: "2 offset", tap: 1,
   untyped: 0, typed: 0, cached: "2 quantize", bind: 1, withRoles: 1, checkCausal: "1 asOf recordedAsOf granularity vintagePolicy allowLookahead", sql: "1 codec now rewrites params", insertInto: "2 columns codec now rewrites params settings", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
   collect: `1 ${EXEC_OPTS} maxRows`, head: `2 ${EXEC_OPTS}`, show: `2 ${EXEC_OPTS}`, one: `1 ${EXEC_OPTS}`, maybeOne: `1 ${EXEC_OPTS}`, scalar: `2 ${EXEC_OPTS} strict`,
   exists: `1 ${EXEC_OPTS}`, count: `1 ${EXEC_OPTS}`,

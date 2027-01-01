@@ -50,7 +50,7 @@ import {
 } from "./http-wire.ts";
 import { buildCapabilities, buildProbeSql, defaultCapabilities, inspectProbeHeaders } from "./probe.ts";
 import { fixedDuration } from "./value.ts";
-import { authHeaders, encodeHttpRequest, fetchWithRedirectBlock, validateBaseUrl, validateDatabaseName, validateHeaders, wireParams } from "./wire.ts";
+import { authHeaders, checkExternalBudgets, encodeHttpRequest, fetchWithRedirectBlock, validateBaseUrl, validateDatabaseName, validateExternalCap, validateHeaders, wireParams } from "./wire.ts";
 
 export {
   concatBytes,
@@ -550,6 +550,8 @@ export interface DirectTransportOptions {
   readonly fetch?: typeof globalThis.fetch;
   readonly paramsInBody?: boolean;
   readonly arrowCompression?: ArrowCompressionMode;
+  readonly maxExternalBytes?: number;
+  readonly maxExternalRows?: number;
 }
 
 const nowTimer = (): number =>
@@ -577,6 +579,8 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
   if (options.paramsInBody !== undefined && typeof options.paramsInBody !== "boolean") {
     fail("E-TYPE", "connect({ paramsInBody }) must be a boolean.");
   }
+  const maxExternalBytes = options.maxExternalBytes === undefined ? undefined : validateExternalCap(options.maxExternalBytes, "connect({ maxExternalBytes })");
+  const maxExternalRows = options.maxExternalRows === undefined ? undefined : validateExternalCap(options.maxExternalRows, "connect({ maxExternalRows })");
   const arrowCompression = validateArrowCompression(options.arrowCompression);
   const baseDatabase = options.database !== undefined ? validateDatabaseName(options.database, "connect({ database })") : undefined;
   const paramsInBody = options.paramsInBody === true;
@@ -1035,6 +1039,8 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
       }
       const mapTarget: ServerErrorMapTarget = { query: q, executedSql: sqlWithFormat };
       const params = wireParams({ params: q.params, unbound: q.unbound });
+      const extTables = q.externalTables;
+      if (extTables?.length) checkExternalBudgets(extTables, maxExternalBytes, maxExternalRows);
       const observer = getRequestObserver(request);
       const maxResultBytes = getRequestLimits(request)?.maxResultBytes;
 
@@ -1054,6 +1060,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
             ...(paramsInBody ? { paramsInBody: true } : {}),
             ...(mergedHeaders ? { headers: mergedHeaders } : {}),
             ...(reqTraceparent !== undefined ? { traceparent: reqTraceparent } : {}),
+            ...(extTables?.length ? { externalTables: extTables, ...(maxExternalBytes !== undefined ? { maxExternalBytes } : {}), ...(maxExternalRows !== undefined ? { maxExternalRows } : {}) } : {}),
           });
 
         const serverBuffered =

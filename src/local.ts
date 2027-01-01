@@ -198,6 +198,7 @@ import {
   type TypeSpecImpl,
 } from "./types.ts";
 import { canonical, duration, fixedDuration, parseSample } from "./value.ts";
+import { JOIN_LOCAL_OPTS, dispatchJoinLocal } from "./external.ts";
 
 export type { LocalFrame };
 
@@ -9457,6 +9458,16 @@ class LocalFrameImpl {
     return this.#applyJoin(right, options, "anti");
   }
 
+  joinLocal(localData: unknown, on: unknown, options?: unknown): LocalFrame {
+    return dispatchJoinLocal(this, localData, on, options, (data, opts) =>
+      data instanceof LocalFrameImpl
+        ? data
+        : Array.isArray(data) && opts["schema"] !== undefined
+          ? (toLocal(data, opts["schema"] as SchemaSpec) as unknown as LocalFrameImpl)
+          : (toLocal(data as Table) as unknown as LocalFrameImpl),
+    ) as LocalFrame;
+  }
+
   asofJoin(rightArg: unknown, options?: unknown): LocalFrame {
     const rightFrame = rightArg instanceof LocalFrameImpl ? rightArg : (toLocal(rightArg as Table) as unknown as LocalFrameImpl);
     const opts = given(options, "asofJoin", "on", "time", "how", "direction", "allowExact", "tolerance", "tieBreak", "validateMatch", "recordedAt", "suffix", "select");
@@ -10971,6 +10982,7 @@ function sealLocalPrototypes(): void {
     crossJoin: "2 where suffix select",
     semiJoin: "2 on where nullsEqual expect validate",
     antiJoin: "2 on where nullsEqual expect validate",
+    joinLocal: `3 ${JOIN_LOCAL_OPTS}`,
     asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix select",
     latestBy: "1 key orderBy",
     withRoles: 1,
@@ -11080,6 +11092,15 @@ export function toLocal(tableOrRows: unknown, schemaOrOptions?: unknown, maybeOp
       false,
       nowNs,
     ) as unknown as LocalFrame<any>;
+  }
+
+  if (
+    tableOrRows !== null &&
+    typeof tableOrRows === "object" &&
+    !(tableOrRows instanceof LocalFrameImpl)
+  ) {
+    const lfd = localFrameData(tableOrRows);
+    if (lfd) return toLocal(lfd.run() as Table, schemaOrOptions as LocalFrameOptions);
   }
 
   const tbl = tableOrRows as unknown as Partial<Table>;

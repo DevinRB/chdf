@@ -151,6 +151,7 @@ const sources = new Map<string, readonly Col[]>(([
   ["probe.listed", cols(model.db.probe.listed)],
   ["probe.dynamic", cols(tableRef("probe", "dynamic"))],
   ["x.y", cols(tableRef("x", "y", { then: t.String, constructor: t.String, ["__proto__"]: t.String, c: t.String, filter: t.Float64, join: t.String, "http.route": t.String, "2024": t.UInt8, is: t.String }))],
+  ["_temporary_and_external_tables.ext_4daefb934737", cols(tableRef("_temporary_and_external_tables", "ext_4daefb934737", { n: t.Int32, tag: t.String }))],
 ] as const).map(([name, columns]) => [sourceKey(...(name.split(".") as [string, string])), columns]));
 
 test("L11 [fixture]: every built plan round-trips through loadPlan frozen with identical bytes, planHash, and SQL compilation", () => {
@@ -986,6 +987,9 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "Frame.after": [() => probe.sortBy("ts", "n"), { ts: param.optional("after_ts", t.DateTime64(3, "UTC")), n: param.optional("after_n", t.UInt32) }],
     "Table.nextCursor": [() => new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }), ["n"]],
     "LocalFrame.after": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never).sortBy("n"), { n: 1 }],
+    externalTable: [() => lib, "meta", [{ n: 1, tag: "a" }], { n: t.Int32, tag: t.String }],
+    "Frame.joinLocal": [() => probe, [{ n: 1, tag: "a" }], "n", { how: "left" }],
+    "LocalFrame.joinLocal": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), [{ n: 1, tag: "a" }], "n", { how: "left" }],
   };
   // chdf/guide lives in its own zero-runtime-dependency entry point (decisions 0022, 0100).
   const apart = new Set([

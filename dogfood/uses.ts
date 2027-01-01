@@ -205,6 +205,7 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "Frame.crossJoin": () => probe.crossJoin(other, { where: (l, r) => l.x.lt(r.x) }),
   "Frame.semiJoin": () => probe.semiJoin(other, { on: "n" }),
   "Frame.antiJoin": () => probe.antiJoin(other, { on: "n" }),
+  "Frame.joinLocal": () => probe.joinLocal([{ n: 1, tag: "a" }], "n"),
   "Frame.asofJoin": () => probe.asofJoin(other, { on: "n", time: ["ts", "ts"], tieBreak: "seq" }),
   "Frame.union": () => probe.union(probe.filter((r) => r.b), probe.limit(1)),
   "Frame.unionByName": () => probe.unionByName(probe.filter((r) => r.b), { allowMissing: false }),

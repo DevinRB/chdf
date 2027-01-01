@@ -66,12 +66,12 @@ import {
   type SqliteSourceOptions,
   type UrlSourceOptions,
 } from "./sources.ts";
-import { quote as quoteChdbIdent, userName } from "./sql.ts";
+import { getExternalPartTable, quote as quoteChdbIdent, userName, type ExternalTablePart } from "./sql.ts";
 import { given, takes } from "./takes.ts";
 import { HTTP_SESSION_PARAMS, mapServerErrorLocation, parseServerException, responseMeta, validateUserSettings, type TransportWriter } from "./transport.ts";
 import { t, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical } from "./value.ts";
-import { civilDate, instantWire, paramText as wireParamText, validateDatabaseName, wireParams } from "./wire.ts";
+import { checkExternalBudgets, civilDate, instantWire, paramText as wireParamText, validateDatabaseName, validateExternalTableName, wireParams } from "./wire.ts";
 import type { SeedCatalogOptions, SeedCatalogResult } from "./ddl.ts";
 
 export interface ChdbStreamChunkLike {
@@ -126,8 +126,25 @@ export interface ChdbSessionLike {
   cleanup?(): void;
 }
 
+export interface ChdbArrowColumnInput {
+  readonly name: string;
+  readonly type: "Int32" | "Int64" | "Float64" | "Bool" | "String";
+  readonly data: Int32Array | BigInt64Array | Float64Array | readonly boolean[] | readonly string[];
+  readonly nulls?: readonly boolean[] | null;
+}
+
+export interface ChdbArrowTableHandleLike {
+  close(): void;
+  refresh?(): void;
+}
+
 export interface ChdbModuleLike {
   readonly Session: new (path?: string) => ChdbSessionLike;
+  readonly registerArrowTable?: (
+    name: string,
+    columns: readonly ChdbArrowColumnInput[],
+    opts?: { readonly session?: ChdbSessionLike },
+  ) => ChdbArrowTableHandleLike;
 }
 
 export interface ChdbTransportOptions {
@@ -480,12 +497,195 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
     }
   };
 
+  const unwrapExtBase = (d: ResultTable["columns"][number]["dtype"]): ResultTable["columns"][number]["dtype"] => {
+    let cur = d;
+    while (cur.kind === "nullable" || cur.kind === "lowCardinality") cur = cur.inner;
+    return cur;
+  };
+
+  const tryBuildArrowColumns = (part: ExternalTablePart): ChdbArrowColumnInput[] | null => {
+    if (part.rowCount === 0) return null;
+    const tbl = getExternalPartTable(part) as ResultTable | undefined;
+    if (!tbl || tbl.numRows !== part.rowCount || tbl.columns.length === 0) return null;
+    const out: ChdbArrowColumnInput[] = [];
+    for (const colInfo of tbl.columns) {
+      const base = unwrapExtBase(colInfo.dtype);
+      const col = tbl.col(colInfo.name as never);
+      const hasNulls = col.nullCount > 0;
+      const nulls = hasNulls ? new Array<boolean>(tbl.numRows) : null;
+      if (base.kind === "int" && base.bits === 32 && base.signed) {
+        const data = new Int32Array(tbl.numRows);
+        for (let r = 0; r < tbl.numRows; r++) {
+          const v = col.get(r);
+          if (v === null || v === undefined) { if (nulls) nulls[r] = false; data[r] = 0; }
+          else { if (nulls) nulls[r] = true; data[r] = Number(v); }
+        }
+        out.push({ name: colInfo.name, type: "Int32", data, ...(nulls ? { nulls } : {}) });
+      } else if (base.kind === "int" && base.bits === 64 && base.signed) {
+        const data = new BigInt64Array(tbl.numRows);
+        for (let r = 0; r < tbl.numRows; r++) {
+          const v = col.get(r);
+          if (v === null || v === undefined) { if (nulls) nulls[r] = false; data[r] = 0n; }
+          else { if (nulls) nulls[r] = true; data[r] = typeof v === "bigint" ? v : BigInt(v as number); }
+        }
+        out.push({ name: colInfo.name, type: "Int64", data, ...(nulls ? { nulls } : {}) });
+      } else if (base.kind === "float" && base.bits === 64) {
+        const data = new Float64Array(tbl.numRows);
+        for (let r = 0; r < tbl.numRows; r++) {
+          const v = col.get(r);
+          if (v === null || v === undefined) { if (nulls) nulls[r] = false; data[r] = 0; }
+          else { if (nulls) nulls[r] = true; data[r] = Number(v); }
+        }
+        out.push({ name: colInfo.name, type: "Float64", data, ...(nulls ? { nulls } : {}) });
+      } else if (base.kind === "bool") {
+        const data = new Array<boolean>(tbl.numRows);
+        for (let r = 0; r < tbl.numRows; r++) {
+          const v = col.get(r);
+          if (v === null || v === undefined) { if (nulls) nulls[r] = false; data[r] = false; }
+          else { if (nulls) nulls[r] = true; data[r] = Boolean(v); }
+        }
+        out.push({ name: colInfo.name, type: "Bool", data, ...(nulls ? { nulls } : {}) });
+      } else if (base.kind === "string" && base.fixed === undefined) {
+        const data = new Array<string>(tbl.numRows);
+        for (let r = 0; r < tbl.numRows; r++) {
+          const v = col.get(r);
+          if (v === null || v === undefined) { if (nulls) nulls[r] = false; data[r] = ""; }
+          else if (typeof v === "string") { if (nulls) nulls[r] = true; data[r] = v; }
+          else return null;
+        }
+        out.push({ name: colInfo.name, type: "String", data, ...(nulls ? { nulls } : {}) });
+      } else {
+        return null;
+      }
+    }
+    return out;
+  };
+
+  /** Token-aware scan of bare backtick table references following FROM or JOIN (L8). */
+  const scanExtTableRefs = (sqlText: string, targets: ReadonlySet<string>, rewrite?: ReadonlySet<string>): { readonly counts: Map<string, number>; readonly sql: string } => {
+    const counts = new Map<string, number>();
+    let out = "";
+    let last = 0;
+    let prevKw = "";
+    let i = 0;
+    const n = sqlText.length;
+    while (i < n) {
+      const ch = sqlText[i]!;
+      if (ch === "'") {
+        i++;
+        while (i < n) {
+          if (sqlText[i] === "\\") { i += 2; continue; }
+          if (sqlText[i] === "'") {
+            if (sqlText[i + 1] === "'") { i += 2; continue; }
+            i++;
+            break;
+          }
+          i++;
+        }
+        prevKw = "";
+        continue;
+      }
+      if (ch === "-" && sqlText[i + 1] === "-") {
+        while (i < n && sqlText[i] !== "\n") i++;
+        continue;
+      }
+      if (ch === "/" && sqlText[i + 1] === "*") {
+        i += 2;
+        while (i < n && !(sqlText[i] === "*" && sqlText[i + 1] === "/")) i++;
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        const start = i;
+        i++;
+        let ident = "";
+        while (i < n) {
+          if (sqlText[i] === "`") {
+            if (sqlText[i + 1] === "`") { ident += "`"; i += 2; continue; }
+            i++;
+            break;
+          }
+          ident += sqlText[i]!;
+          i++;
+        }
+        if ((prevKw === "FROM" || prevKw === "JOIN") && targets.has(ident)) {
+          counts.set(ident, (counts.get(ident) ?? 0) + 1);
+          if (rewrite?.has(ident)) {
+            out += `${sqlText.slice(last, start)}arrowstream('${ident}')`;
+            last = i;
+          }
+        }
+        prevKw = "";
+        continue;
+      }
+      if (/[A-Za-z_]/.test(ch)) {
+        const start = i;
+        while (i < n && /[A-Za-z0-9_]/.test(sqlText[i]!)) i++;
+        prevKw = sqlText.slice(start, i).toUpperCase();
+        continue;
+      }
+      if (!/\s/.test(ch)) prevKw = "";
+      i++;
+    }
+    return { counts, sql: rewrite?.size ? `${out}${sqlText.slice(last)}` : sqlText };
+  };
+
+  const mountExternalTables = async (
+    session: ChdbSessionLike,
+    sqlText: string,
+    extTables: readonly ExternalTablePart[] | undefined,
+  ): Promise<{ readonly sql: string; readonly cleanup: () => void }> => {
+    if (!extTables?.length) return { sql: sqlText, cleanup: () => {} };
+    checkExternalBudgets(extTables);
+    const mod = await loadChdb(options.chdbModule);
+    const names = new Set(extTables.map((e) => { validateExternalTableName(e.name); return e.name; }));
+    const { counts } = scanExtTableRefs(sqlText, names);
+    const handles: ChdbArrowTableHandleLike[] = [];
+    const tempNames: string[] = [];
+    const arrowNames = new Set<string>();
+    const cleanup = (): void => {
+      for (const h of handles) {
+        try { h.close(); } catch { /* ignore */ }
+      }
+      for (const t of tempNames) {
+        try { session.query(`DROP TEMPORARY TABLE IF EXISTS ${quoteChdbIdent(t)}`, "Null"); } catch { /* ignore */ }
+      }
+    };
+    try {
+      for (const part of extTables) {
+        const refs = counts.get(part.name) ?? 0;
+        const arrowCols = mod.registerArrowTable && refs <= 1 ? tryBuildArrowColumns(part) : null;
+        if (arrowCols && mod.registerArrowTable) {
+          handles.push(mod.registerArrowTable(part.name, arrowCols, { session }));
+          arrowNames.add(part.name);
+        } else {
+          session.query(`CREATE TEMPORARY TABLE ${quoteChdbIdent(part.name)} (${part.structure}) ENGINE = Memory`, "Null");
+          tempNames.push(part.name);
+          if (part.rowCount > 0) {
+            if (typeof session.insert === "function") {
+              await session.insert({ table: part.name, values: part.body, format: "JSONEachRow" });
+            } else {
+              const payload = new TextDecoder().decode(part.body);
+              session.query(`INSERT INTO ${quoteChdbIdent(part.name)} FORMAT JSONEachRow\n${payload}`, "Null");
+            }
+          }
+        }
+      }
+      const rewritten = arrowNames.size > 0 ? scanExtTableRefs(sqlText, names, arrowNames).sql : sqlText;
+      return { sql: rewritten, cleanup };
+    } catch (err) {
+      cleanup();
+      throw err;
+    }
+  };
+
   const runBytes = (
     sqlText: string,
     params: Record<string, unknown>,
     format: "RowBinaryWithNamesAndTypes" | "ArrowStream",
     extraSettings: Record<string, string>,
     signal?: AbortSignal,
+    extTables?: readonly ExternalTablePart[],
   ) =>
     enqueue(async () => {
       if (signal?.aborted) throw signal.reason ?? new DOMException("Query was aborted.", "AbortError");
@@ -494,11 +694,12 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
       for (const name of applied) {
         session.query(`SET ${name} = ${formatSettingLiteral(extraSettings[name]!)}`, "Null");
       }
+      const mounted = await mountExternalTables(session, sqlText, extTables);
       try {
         const opts = signal ? { format, signal } : { format };
         const res = Object.keys(params).length
-          ? await session.queryBindAsync(sqlText, params, opts)
-          : await session.queryAsync(sqlText, opts);
+          ? await session.queryBindAsync(mounted.sql, params, opts)
+          : await session.queryAsync(mounted.sql, opts);
         return {
           bytes: res.bytes(),
           elapsed: res.elapsed,
@@ -506,6 +707,7 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
           bytesRead: res.bytesRead,
         };
       } finally {
+        mounted.cleanup();
         resetSettingsBestEffort(session, applied);
       }
     });
@@ -604,30 +806,24 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
             const session = await getSession();
             const canStream =
               typeof session.queryStream === "function" && (!hasParams || typeof session.queryStreamBind === "function");
-            if (!canStream) {
-              const opts = request.signal ? { format, signal: request.signal } : { format };
-              const applied = Object.keys(perQuery);
-              for (const name of applied) session.query(`SET ${name} = ${formatSettingLiteral(perQuery[name]!)}`, "Null");
-              try {
-                const res = hasParams
-                  ? await session.queryBindAsync(execSql, params, opts)
-                  : await session.queryAsync(execSql, opts);
-                yield res.bytes();
-              } finally {
-                resetSettingsBestEffort(session, applied);
-              }
-              return;
-            }
-
             const applied = Object.keys(perQuery);
             for (const name of applied) session.query(`SET ${name} = ${formatSettingLiteral(perQuery[name]!)}`, "Null");
+            const mounted = await mountExternalTables(session, execSql, query.externalTables);
             let stream: ChdbQueryStreamLike | undefined;
             let completed = false;
             try {
+              if (!canStream) {
+                const opts = request.signal ? { format, signal: request.signal } : { format };
+                const res = hasParams
+                  ? await session.queryBindAsync(mounted.sql, params, opts)
+                  : await session.queryAsync(mounted.sql, opts);
+                yield res.bytes();
+                return;
+              }
               const streamOpts = request.signal ? { format, signal: request.signal } : { format };
               stream = hasParams
-                ? session.queryStreamBind!(execSql, params, streamOpts)
-                : session.queryStream!(execSql, streamOpts);
+                ? session.queryStreamBind!(mounted.sql, params, streamOpts)
+                : session.queryStream!(mounted.sql, streamOpts);
               for await (const chunk of stream) {
                 if (request.signal?.aborted) {
                   throw request.signal.reason ?? new DOMException("Query was aborted.", "AbortError");
@@ -641,7 +837,7 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
               if (error instanceof ChdfError) throw error;
               if (request.signal?.aborted) throw request.signal.reason ?? new DOMException("Query was aborted.", "AbortError");
               const exc = parseServerException(error instanceof Error ? error.message : String(error));
-              const loc = mapServerErrorLocation(exc.message, query, execSql);
+              const loc = mapServerErrorLocation(exc.message, query, mounted.sql);
               throw new ChdfError("E-SERVER", exc.message, {
                 server: { code: exc.code, message: exc.message, queryId: request.queryId },
                 ...(loc?.verb !== undefined ? { verb: loc.verb } : {}),
@@ -651,6 +847,7 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
               if (stream && !stream.closed) {
                 try { stream.cancel(); } catch { /* ignore */ }
               }
+              mounted.cleanup();
               resetSettingsBestEffort(session, applied);
             }
             if (completed) {
@@ -665,7 +862,7 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
 
       let reply: { readonly bytes: Uint8Array; readonly elapsed: number; readonly rowsRead: number; readonly bytesRead: number };
       try {
-        reply = await runBytes(execSql, params, format, perQuery, request.signal);
+        reply = await runBytes(execSql, params, format, perQuery, request.signal, query.externalTables);
       } catch (error) {
         if (error instanceof ChdfError) throw error;
         if (request.signal?.aborted) throw request.signal.reason ?? new DOMException("Query was aborted.", "AbortError");

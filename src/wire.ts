@@ -168,6 +168,39 @@ export function paramText(value: unknown): string {
 /** Maximum encoded URL length before switching to multipart/form-data (§9.2). */
 export const MULTIPART_THRESHOLD = 4096;
 
+/** Default HTTP multipart external table payload limits (bytes and rows; ADR 0247). */
+export const DEFAULT_MAX_EXTERNAL_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_MAX_EXTERNAL_ROWS = 100_000;
+
+export interface ExternalTableWirePart {
+  readonly name: string;
+  readonly structure: string;
+  readonly format: "JSONEachRow";
+  readonly body: Uint8Array;
+  readonly rowCount: number;
+  readonly hash: string;
+}
+
+const EXT_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+const EXT_BAD_RE = /^(?:query(?:_id)?|database|user|password|readonly|session_(?:id|check|timeout)|quota_key|role|(?:default_)?format|extremes|__proto__|constructor|prototype|param_.*)|_(?:structure|format|types)$/;
+
+/** Strictly validate an external table name for HTTP multipart and SQL identifier safety (L8). */
+export const validateExternalTableName = (raw: unknown): string =>
+  typeof raw === "string" && EXT_NAME_RE.test(raw) && !EXT_BAD_RE.test(raw) ? raw : fail("E-NAME", `Invalid external table name ${JSON.stringify(raw)}.`);
+
+/** Validate non-negative safe integer external table cap. */
+export const validateExternalCap = (raw: unknown, label: string): number =>
+  typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? raw : fail("E-TYPE", `${label} must be a non-negative integer.`);
+
+/** Enforce external table byte and row budgets, throwing E-BUDGET when exceeded (ADR 0247). */
+export function checkExternalBudgets(parts: readonly ExternalTableWirePart[], maxBytes = DEFAULT_MAX_EXTERNAL_BYTES, maxRows = DEFAULT_MAX_EXTERNAL_ROWS): void {
+  let bytes = 0, rows = 0;
+  for (const p of parts) {
+    if ((rows += p.rowCount) > maxRows) fail("E-BUDGET", `External table rows (${rows}) > ${maxRows}.`);
+    if ((bytes += p.body.byteLength) > maxBytes) fail("E-BUDGET", `External table bytes (${bytes}) > ${maxBytes}.`);
+  }
+}
+
 /** Browser-safe UTF-8 to base64 without Node Buffer. */
 function base64Utf8(text: string): string {
   const bytes = new TextEncoder().encode(text);
@@ -309,7 +342,15 @@ export async function encodeHttpRequest(options: {
   readonly forceRefresh?: boolean;
   readonly paramsInBody?: boolean;
   readonly multipartThreshold?: number;
+  readonly externalTables?: readonly ExternalTableWirePart[];
+  readonly maxExternalBytes?: number;
+  readonly maxExternalRows?: number;
 }): Promise<EncodedHttpRequest> {
+  const extTables = options.externalTables;
+  if (extTables?.length) {
+    for (const ext of extTables) validateExternalTableName(ext.name);
+    checkExternalBudgets(extTables, options.maxExternalBytes, options.maxExternalRows);
+  }
   const custom = options.headers ? validateHeaders(options.headers) : undefined;
   const authHdrs = await authHeaders(options.auth, options.forceRefresh);
   const headers: Record<string, string> = { ...(custom ?? {}), ...authHdrs };
@@ -333,7 +374,7 @@ export async function encodeHttpRequest(options: {
   const path = options.baseUrl.pathname || "/";
   const originPath = `${options.baseUrl.protocol}//${options.baseUrl.host}${path}`;
   const threshold = options.multipartThreshold ?? MULTIPART_THRESHOLD;
-  const forceMultipart = options.paramsInBody === true && paramEntries.length > 0;
+  const forceMultipart = (options.paramsInBody === true && paramEntries.length > 0) || Boolean(extTables?.length);
   // encodeURIComponent never shortens a valid UTF-16 string, so raw length + delimiter bytes is an exact lower bound.
   let minUrlLength = originPath.length;
   if (pairs.length > 0) {
@@ -371,6 +412,13 @@ export async function encodeHttpRequest(options: {
     for (const [k, v] of pairs) {
       if (k === hoistedKey) continue;
       form.append(k, v);
+    }
+    if (extTables?.length) {
+      for (const ext of extTables) {
+        form.append(`${ext.name}_structure`, ext.structure);
+        form.append(`${ext.name}_format`, ext.format);
+        form.append(ext.name, new Blob([ext.body as BlobPart], { type: "application/octet-stream" }), ext.name);
+      }
     }
     return { url: multipartUrl, method: "POST", headers, body: form, redirect: "error", multipart: true };
   }
