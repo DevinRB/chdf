@@ -7196,7 +7196,7 @@ export declare function tableRef(
 // 11. Sealing
 // ============================================================================
 
-export type SealTarget = "endpoints" | "handlers" | "views" | "direct" | "mv";
+export type SealTarget = "endpoints" | "handlers" | "views" | "direct" | "mv" | "static";
 
 interface SealedEntryBase {
   /**
@@ -7272,7 +7272,15 @@ export interface SealedDirectEntry extends SealedEntryBase {
   readonly settings: readonly (readonly [name: string, value: string])[];
 }
 
-/** Frozen v1.0 / v1.1 sealed query manifest (§12.2, §12.4, decisions 0142, 0195). */
+/** Precomputed static bundle entry: zero server or DDL required at runtime (ADR 0249). */
+export interface SealedStaticEntry extends SealedEntryBase {
+  /** Relative artifact path inside the static bundle (e.g. `"data/<hash>.json"` or `"data/<hash>.arrow"`). */
+  readonly artifact: string;
+  readonly format: "json" | "arrow";
+  readonly rowCount?: number;
+}
+
+/** Frozen v1.0 / v1.1 sealed query manifest (§12.2, §12.4, decisions 0142, 0195, 0249). */
 export type SealManifest =
   | {
       readonly sealVersion: "1.0" | "1.1";
@@ -7299,6 +7307,13 @@ export type SealManifest =
       readonly sealVersion: "1.0" | "1.1";
       readonly target: "direct";
       readonly queries: readonly SealedDirectEntry[];
+      readonly generatedAt?: string;
+      readonly migratedFrom?: "0.5";
+    }
+  | {
+      readonly sealVersion: "1.0" | "1.1";
+      readonly target: "static";
+      readonly queries: readonly SealedStaticEntry[];
       readonly generatedAt?: string;
       readonly migratedFrom?: "0.5";
     };
@@ -7424,6 +7439,8 @@ export interface SealTargetOutput {
   readonly endpointsSignature?: ManifestSignature;
   /** Exports skipped as ineligible for this target during multi-target sealing (e.g. non-MV exports skipped by `"mv"` alongside `"endpoints"`; decision 0227). */
   readonly skipped?: readonly { readonly alias: string; readonly reason: string }[];
+  /** Self-contained static bundle descriptor emitted when sealing `target: "static"` (ADR 0249). */
+  readonly staticBundle?: StaticSealBundle;
 }
 
 /** What `chdf seal` writes. The runtime never applies `serverArtifact`; an administrator does. */
@@ -7443,11 +7460,52 @@ export interface SealOutput {
   readonly signature?: ManifestSignature;
   /** Detached HMAC-SHA256 signature over `endpoints` (`chdf-endpoints-v1`) emitted when `"endpoints"` is sealed with `signKey` (sibling `endpoints.sig`, decision 0208). */
   readonly endpointsSignature?: ManifestSignature;
+  /** Self-contained static bundle descriptor emitted when `"static"` is sealed (ADR 0249). */
+  readonly staticBundle?: StaticSealBundle;
   /** Per-target outputs when sealing multiple targets (`SealOptions.targets` or array `target`, decision 0170). */
   readonly outputs?: Partial<Record<SealTarget, SealTargetOutput>>;
 }
 
-export type SealedEntry = SealedRouteEntry | SealedViewEntry | SealedDirectEntry;
+/** Precomputed dataset payload stored inside a `StaticSealBundle` (zero server or DDL required, ADR 0249). */
+export type StaticSealedDataset =
+  | {
+      readonly format: "json";
+      readonly rows: readonly Readonly<Record<string, unknown>>[];
+      readonly variants?: Readonly<Record<string, readonly Readonly<Record<string, unknown>>[]>>;
+    }
+  | {
+      readonly format: "arrow";
+      readonly encoding: "base64";
+      readonly data: string;
+      readonly variants?: Readonly<Record<string, string>>;
+    };
+
+/** Verified static bundle produced by `seal(..., { target: "static" })` and consumed by `createStaticSealedClient()` (ADR 0249). */
+export interface StaticSealBundle {
+  readonly bundleVersion: "1.0";
+  readonly manifest: Extract<SealManifest, { readonly target: "static" }>;
+  /** Keyed by query SHA-256 hash (`entry.hash`). May omit entries fetched lazily via `baseUrl`. */
+  readonly datasets: Readonly<Record<string, StaticSealedDataset>>;
+  /** Deterministic SHA-256 digest over canonical `{ manifest, datasets }`. */
+  readonly bundleHash: string;
+  readonly signature?: ManifestSignature;
+  readonly generatedAt?: string;
+}
+
+/** Options for `createStaticSealedClient()` in `@chdf/chdf/sealed` (compiler-free, Arrow-free, Node-free; ADR 0249). */
+export interface StaticSealedClientOptions {
+  /** Base URL used to lazily fetch missing static dataset artifacts (e.g. `"https://cdn.example/sealed"`). */
+  readonly baseUrl?: string;
+  readonly fetch?: typeof globalThis.fetch;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly signature?: ManifestSignature | string;
+  readonly verifyKey?: string | Uint8Array;
+  readonly publicKey?: CryptoKey | string | Uint8Array;
+  readonly keyId?: string;
+  readonly cache?: boolean | { readonly maxEntries?: number; readonly maxBytes?: number; readonly identity?: string };
+}
+
+export type SealedEntry = SealedRouteEntry | SealedViewEntry | SealedDirectEntry | SealedStaticEntry;
 
 export interface EndpointTransportOptions {
   readonly manifest: SealManifestInput;
@@ -7826,6 +7884,10 @@ export interface SealOptions {
   readonly signKeyId?: string;
   /** Target database for synthesized rollup tables and materialized views when `target === "mv"` (decision 0143). */
   readonly mvDatabase?: string;
+  /** Precomputed query results keyed by alias when sealing `target: "static"` (ADR 0249). */
+  readonly staticData?: Readonly<Record<string, readonly Readonly<Record<string, unknown>>[] | Table | Uint8Array>>;
+  /** Artifact payload format for `target: "static"` (`"json"` default, or `"arrow"` IPC bytes; ADR 0249). */
+  readonly staticFormat?: "json" | "arrow";
 }
 
 /** Options for `sealedTypesOf()` TypeScript manifest declaration generation (`chdf/seal`, decision 0170). */

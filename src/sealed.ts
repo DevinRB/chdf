@@ -40,6 +40,7 @@ import type {
   SealedQueriesMap,
   SealedQuerySpec,
   SealedRouteEntry,
+  SealedStaticEntry,
   SealedViewEntry,
   SealManifest,
   SealManifestInput,
@@ -49,6 +50,9 @@ import type {
   StandardJSONSchemaV1,
   StandardSchemaV1,
   StandardSchemaV1Issue,
+  StaticSealBundle,
+  StaticSealedClientOptions,
+  StaticSealedDataset,
   Table,
   Transport,
   TransportRequest,
@@ -103,7 +107,17 @@ import {
   validateTraceparent,
 } from "./http-wire.ts";
 import { decodeCursor as decodeCursorImpl, encodeCursor as encodeCursorImpl } from "./cursor.ts";
-import { BYTE_SIZE, IS_DETACHED, ON_DETACH, WITH_META, type TableImpl } from "./result.ts";
+import {
+  BYTE_SIZE,
+  DateValueImpl,
+  DecimalValueImpl,
+  IS_DETACHED,
+  InstantValueImpl,
+  ON_DETACH,
+  TableImpl,
+  WITH_META,
+  type ColumnInit,
+} from "./result.ts";
 import { createRowBinaryDecoder, decodeRowBinary } from "./rowbinary.ts";
 import { constantTimeEqualHex, hmacSha256Hex, sha256Hex } from "./sha256.ts";
 import { checkJsonSchemaTarget, dtypeToStandardJsonSchema, makeStandardProps } from "./standard-schema.ts";
@@ -138,20 +152,24 @@ export type {
   SealedOptionSpec,
   SealedQueriesMap,
   SealedQuerySpec,
+  SealedStaticEntry,
   SealManifestInput,
   SignManifestAsyncOptions,
   SignManifestOptions,
   StandardJSONSchemaV1,
   StandardSchemaV1,
+  StaticSealBundle,
+  StaticSealedClientOptions,
+  StaticSealedDataset,
   VerifyManifestOptions,
   VerifyManifestSignatureAsyncOptions,
   VerifyManifestSignatureOptions,
 };
-export type SealedEntry = SealedRouteEntry | SealedViewEntry | SealedDirectEntry;
+export type SealedEntry = SealedRouteEntry | SealedViewEntry | SealedDirectEntry | SealedStaticEntry;
 export const encodeCursor = /* @__PURE__ */ takes("encodeCursor", 1, encodeCursorImpl);
 export const decodeCursor = /* @__PURE__ */ takes("decodeCursor", 1, decodeCursorImpl);
 
-const TARGETS: readonly SealTarget[] = ["endpoints", "handlers", "views", "direct"];
+const TARGETS: readonly SealTarget[] = ["endpoints", "handlers", "views", "direct", "static"];
 const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent cache retry params";
 const HASH_RE = /^[0-9a-f]{64}$/;
 const B64URL_RE = /^[A-Za-z0-9_-]+$/;
@@ -631,7 +649,13 @@ function validateManifestCore(raw: unknown): SealManifest {
   if (!Array.isArray(raw["queries"])) fail("E-IR", "Seal manifest queries must be an array.");
 
   const targetExtra =
-    target === "direct" ? ["sql", "settings"] : target === "views" ? ["view"] : ["route"];
+    target === "direct"
+      ? ["sql", "settings"]
+      : target === "views"
+        ? ["view"]
+        : target === "static"
+          ? ["artifact", "format", "rowCount"]
+          : ["route"];
   const allowedEntryKeys = new Set([
     ...BASE_KEYS,
     ...(rawVersion === "1.1" ? ["approximate"] : []),
@@ -741,6 +765,23 @@ function validateManifestCore(raw: unknown): SealManifest {
         name: nonEmptyStr(item["view"]["name"], "view.name"),
       });
       entries.push(Object.freeze({ ...base, view }));
+    } else if (target === "static") {
+      const artifact = nonEmptyStr(item["artifact"], "entry.artifact");
+      if (artifact.startsWith("/") || artifact.includes("\\") || /[?#]/.test(artifact) || /(?:^|\/)\.\.(?:\/|$)/.test(artifact)) {
+        fail("E-IR", `Invalid static artifact path ${JSON.stringify(artifact)} in ${alias}.`);
+      }
+      const format = item["format"];
+      if (format !== "json" && format !== "arrow") {
+        fail("E-IR", `entry.format in ${alias} must be "json" or "arrow", got ${JSON.stringify(format)}.`);
+      }
+      let rowCount: number | undefined;
+      if (item["rowCount"] !== undefined) {
+        if (typeof item["rowCount"] !== "number" || !Number.isSafeInteger(item["rowCount"]) || item["rowCount"] < 0) {
+          fail("E-IR", `entry.rowCount in ${alias} must be a non-negative integer.`);
+        }
+        rowCount = item["rowCount"];
+      }
+      entries.push(Object.freeze({ ...base, artifact, format, ...(rowCount !== undefined ? { rowCount } : {}) }));
     } else {
       const sql = item["sql"];
       if (typeof sql !== "string" || !sql.trim() || /\0/.test(sql)) fail("E-IR", `entry.sql in ${alias} must be a non-empty SQL string.`);
@@ -1463,6 +1504,9 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
     const manifest = sigPrep.hmacOptions
       ? verifyManifest(options.manifest, sigPrep.hmacOptions)
       : verifyManifest(options.manifest);
+    if (manifest.target === "static") {
+      fail("E-CAPABILITY", 'createEndpointTransport() does not support target "static" manifests; use createStaticSealedClient().');
+    }
     const ensureVerified = sigPrep.ensureEd25519Verified;
     const baseUrl = validateBaseUrl(options.url);
     const doFetch = options.fetch ?? globalThis.fetch;
@@ -2022,6 +2066,194 @@ function resolveCacheConfig(
   return { enabled: true, maxEntries, maxBytes, ...(identity !== undefined ? { identity } : {}) };
 }
 
+function buildSealedClientCommon(
+  resolve: (aliasOrHash: string) => SealedEntry,
+  execFn: (entry: SealedEntry, params?: Readonly<Record<string, BindValue>>, execOptions?: ExecOptions) => Promise<Table>,
+) {
+  const scalarOptSet = new Set([...EXEC_OPTS.split(" "), "column", "strict"]);
+  const paramSchemaCache = new Map<string, ChdfStandardSchema<any, any>>();
+
+  return {
+    call: takes("call", 2, (aliasOrHash: string, params?: Readonly<Record<string, BindValue>>): SealedCall =>
+      bindSealedParams(resolve(aliasOrHash), params),
+    ),
+    run: takes(
+      "run",
+      `3 ${EXEC_OPTS}`,
+      (aliasOrHash: string, params?: Readonly<Record<string, BindValue>>, execOptions?: ExecOptions): Promise<Table> =>
+        execFn(resolve(aliasOrHash), params, execOptions),
+    ),
+    one: takes(
+      "one",
+      `3 ${EXEC_OPTS}`,
+      async (aliasOrHash: string, params?: Readonly<Record<string, BindValue>>, execOptions?: ExecOptions): Promise<Readonly<Record<string, unknown>>> => {
+        const table = await execFn(resolve(aliasOrHash), params, execOptions);
+        if (table.numRows === 0) fail("E-LAW", "one() expected exactly 1 row, got 0 rows.");
+        if (table.numRows > 1) fail("E-LAW", "one() expected 1 row, got multiple rows.");
+        return table.toObjects()[0]!;
+      },
+    ),
+    maybeOne: takes(
+      "maybeOne",
+      `3 ${EXEC_OPTS}`,
+      async (aliasOrHash: string, params?: Readonly<Record<string, BindValue>>, execOptions?: ExecOptions): Promise<Readonly<Record<string, unknown>> | undefined> => {
+        const table = await execFn(resolve(aliasOrHash), params, execOptions);
+        if (table.numRows === 0) return undefined;
+        if (table.numRows > 1) fail("E-LAW", "maybeOne() expected at most 1 row, got multiple rows.");
+        return table.toObjects()[0]!;
+      },
+    ),
+    scalar: takes(
+      "scalar",
+      `3 ${EXEC_OPTS} column strict`,
+      async (
+        aliasOrHash: string,
+        arg1?: string | Readonly<Record<string, BindValue>> | (ExecOptions & { readonly column?: string; readonly strict?: boolean }),
+        arg2?: ExecOptions & { readonly column?: string; readonly strict?: boolean },
+      ): Promise<unknown> => {
+        const entry = resolve(aliasOrHash);
+        let params: Readonly<Record<string, BindValue>> | undefined;
+        let execOptions: (ExecOptions & { readonly column?: string; readonly strict?: boolean }) | undefined;
+        if (typeof arg1 === "string") {
+          if (arg2?.column !== undefined) fail("E-TYPE", "scalar() cannot specify column both as the second argument and in options.");
+          execOptions = { ...(arg2 ?? {}), column: arg1 };
+        } else if (arg2 === undefined && isPlain(arg1)) {
+          const keys = Object.keys(arg1);
+          const clientParams = new Set<string>(entry.parameters.filter((p) => !p.serverOnly).map((p) => p.name));
+          if (keys.length > 0 && keys.every((k) => scalarOptSet.has(k)) && keys.some((k) => !clientParams.has(k))) {
+            execOptions = arg1 as ExecOptions & { readonly column?: string; readonly strict?: boolean };
+          } else {
+            params = arg1 as Readonly<Record<string, BindValue>>;
+          }
+        } else {
+          params = arg1 as Readonly<Record<string, BindValue>> | undefined;
+          execOptions = arg2;
+        }
+        const column = execOptions?.column;
+        if (column !== undefined && typeof column !== "string") fail("E-TYPE", `scalar() column option must be a string, not ${typeof column}.`);
+        const strictMode = execOptions?.strict;
+        if (strictMode !== undefined && typeof strictMode !== "boolean") fail("E-TYPE", `scalar() strict option must be a boolean, not ${typeof strictMode}.`);
+        if (entry.columns.length > 0) {
+          if (column === undefined && entry.columns.length !== 1) {
+            fail("E-TYPE", `scalar() requires a single-column query or an explicit column name (query ${JSON.stringify(entry.alias)} has ${entry.columns.length} columns).`);
+          }
+          if (column !== undefined && !entry.columns.some((c) => c.name === column)) {
+            fail("E-NAME", `Sealed query ${JSON.stringify(entry.alias)} has no column ${JSON.stringify(column)}.`, {
+              suggestion: `Available columns: ${entry.columns.map((c) => c.name).join(", ")}.`,
+            });
+          }
+        }
+        const table = await execFn(entry, params, execOptions);
+        if (column === undefined && table.columns.length !== 1) {
+          fail("E-TYPE", `scalar() requires a single-column result or an explicit column name (result has ${table.columns.length} columns).`);
+        }
+        const target = column !== undefined ? table.col(column as never) : table.col(table.columns[0]!.name as never);
+        if (strictMode) {
+          if (table.numRows === 0) {
+            fail("E-LAW", "scalar({ strict: true }) expected exactly 1 row, got 0 rows.", {
+              suggestion: "Bind parameters that match a row, or call scalar() without { strict: true } to return null when empty.",
+            });
+          }
+          if (table.numRows > 1) {
+            fail("E-LAW", "scalar({ strict: true }) expected 1 row, got multiple rows.", {
+              suggestion: "Bind parameters that match a single row, seal an aggregated or .limit(1) query, or call scalar() without { strict: true } to take the first row.",
+            });
+          }
+        }
+        return table.numRows === 0 ? null : target.get(0);
+      },
+    ),
+    options: takes(
+      "options",
+      `4 ${EXEC_OPTS}`,
+      (aliasOrHash: string, param: string, params?: Readonly<Record<string, BindValue>>, execOptions?: ExecOptions): Promise<Table> => {
+        const entry = resolve(aliasOrHash);
+        const p = entry.parameters.find((x) => x.name === param);
+        if (!p) fail("E-PARAM", `Sealed query ${JSON.stringify(entry.alias)} has no parameter ${JSON.stringify(param)}.`);
+        if (!p.options) fail("E-NAME", `Parameter ${JSON.stringify(param)} on ${JSON.stringify(entry.alias)} has no sealed options query (§12.2).`);
+        return execFn(resolve(p.options), params, execOptions);
+      },
+    ),
+    paramSchema: takes("paramSchema", 1, (aliasOrHash: string): ChdfStandardSchema<any, any> => {
+      const entry = resolve(aliasOrHash);
+      const cached = paramSchemaCache.get(entry.hash);
+      if (cached) return cached;
+      const clientParams = entry.parameters.filter((p) => !p.serverOnly);
+      const known = new Set<string>(entry.parameters.map((p) => p.name));
+      const serverOnly = new Set<string>(entry.parameters.filter((p) => p.serverOnly).map((p) => p.name));
+      const buildJson = (io: "input" | "output", opts: { readonly target: string }): Record<string, unknown> => {
+        const target = checkJsonSchemaTarget(opts);
+        const properties: Record<string, unknown> = {};
+        const required: string[] = [];
+        for (const p of clientParams) {
+          const parsed = parseDtype(p.type);
+          const many = p.many === true;
+          const itemDtype = many && parsed.kind === "array" ? parsed.item : parsed;
+          const itemSchema = dtypeToStandardJsonSchema(itemDtype, "param", io, target);
+          properties[p.name] = many ? { type: "array", items: itemSchema } : itemSchema;
+          if (p.required) required.push(p.name);
+        }
+        return { type: "object", properties, ...(required.length ? { required } : {}), additionalProperties: false };
+      };
+      const std = makeStandardProps<any, any>(
+        (raw: unknown) => {
+          const issues: StandardSchemaV1Issue[] = [];
+          if (raw === undefined) {
+            for (const p of clientParams) {
+              if (p.required) issues.push({ message: `Required parameter ${JSON.stringify(p.name)} is missing.`, path: [p.name] });
+            }
+            return issues.length ? { issues } : { value: {} };
+          }
+          if (!isPlain(raw)) return { issues: [{ message: "Sealed query parameters must be a plain object." }] };
+          for (const k of Object.keys(raw)) {
+            if (FORBIDDEN_KEYS.has(k) || !known.has(k)) {
+              issues.push({ message: `Sealed query ${JSON.stringify(entry.alias)} has no parameter ${JSON.stringify(k)}.`, path: [k] });
+            } else if (serverOnly.has(k)) {
+              issues.push({ message: `Parameter ${JSON.stringify(k)} on ${JSON.stringify(entry.alias)} is server-only.`, path: [k] });
+            }
+          }
+          for (const p of clientParams) {
+            const val = Object.prototype.hasOwnProperty.call(raw, p.name) ? raw[p.name] : undefined;
+            if (val === undefined) {
+              if (p.required) issues.push({ message: `Required parameter ${JSON.stringify(p.name)} is missing.`, path: [p.name] });
+              continue;
+            }
+            const dtype = parseDtype(p.type);
+            const what = `Parameter ${JSON.stringify(p.name)}`;
+            if (p.many || dtype.kind === "array") {
+              if (!Array.isArray(val)) {
+                issues.push({ message: `${what} (${p.type}) expects an array.`, path: [p.name] });
+                continue;
+              }
+              const itemDtype = dtype.kind === "array" ? dtype.item : dtype;
+              const itemText = /^Array\((.*)\)$/.exec(p.type)?.[1] ?? p.type;
+              for (let i = 0; i < val.length; i++) {
+                try {
+                  canonicalScalar(val[i], itemDtype, itemText, what);
+                } catch (err) {
+                  issues.push({ message: err instanceof Error ? err.message : String(err), path: [p.name, i] });
+                }
+              }
+            } else {
+              try {
+                canonicalScalar(val, dtype, p.type, what);
+              } catch (err) {
+                issues.push({ message: err instanceof Error ? err.message : String(err), path: [p.name] });
+              }
+            }
+          }
+          return issues.length ? { issues } : { value: raw };
+        },
+        (opts) => buildJson("input", opts),
+        (opts) => buildJson("output", opts),
+      );
+      const schemaObj = Object.freeze({ "~standard": std });
+      paramSchemaCache.set(entry.hash, schemaObj);
+      return schemaObj;
+    }),
+  };
+}
+
 /** Create a compiler-free client over a verified `SealManifest` (§12.2). */
 export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQueries>(
   manifest: SealManifestInput,
@@ -2180,9 +2412,6 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
       return entry;
     };
 
-    const call = takes("call", 2, (aliasOrHash: string, params?: Readonly<Record<string, BindValue>>): SealedCall =>
-      bindSealedParams(resolve(aliasOrHash), params),
-    );
 
     const buildExpectedCols = (entry: SealedEntry): readonly ResultColumn[] =>
       entry.columns.map((c) => ({
@@ -2326,111 +2555,7 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
       return table;
     };
 
-    const run = takes(
-      "run",
-      `3 ${EXEC_OPTS}`,
-      (aliasOrHash: string, params?: Readonly<Record<string, BindValue>>, execOptions?: ExecOptions): Promise<Table> =>
-        execSealed(resolve(aliasOrHash), params, execOptions),
-    );
-
-    const one = takes(
-      "one",
-      `3 ${EXEC_OPTS}`,
-      async (
-        aliasOrHash: string,
-        params?: Readonly<Record<string, BindValue>>,
-        execOptions?: ExecOptions,
-      ): Promise<Readonly<Record<string, unknown>>> => {
-        const table = await execSealed(resolve(aliasOrHash), params, execOptions);
-        if (table.numRows === 0) fail("E-LAW", "one() expected exactly 1 row, got 0 rows.");
-        if (table.numRows > 1) fail("E-LAW", "one() expected 1 row, got multiple rows.");
-        return table.toObjects()[0]!;
-      },
-    );
-
-    const maybeOne = takes(
-      "maybeOne",
-      `3 ${EXEC_OPTS}`,
-      async (
-        aliasOrHash: string,
-        params?: Readonly<Record<string, BindValue>>,
-        execOptions?: ExecOptions,
-      ): Promise<Readonly<Record<string, unknown>> | undefined> => {
-        const table = await execSealed(resolve(aliasOrHash), params, execOptions);
-        if (table.numRows === 0) return undefined;
-        if (table.numRows > 1) fail("E-LAW", "maybeOne() expected at most 1 row, got multiple rows.");
-        return table.toObjects()[0]!;
-      },
-    );
-
-    const scalarOptSet = new Set([...EXEC_OPTS.split(" "), "column", "strict"]);
-
-    const scalar = takes(
-      "scalar",
-      `3 ${EXEC_OPTS} column strict`,
-      async (
-        aliasOrHash: string,
-        arg1?: string | Readonly<Record<string, BindValue>> | (ExecOptions & { readonly column?: string; readonly strict?: boolean }),
-        arg2?: ExecOptions & { readonly column?: string; readonly strict?: boolean },
-      ): Promise<unknown> => {
-        const entry = resolve(aliasOrHash);
-        let params: Readonly<Record<string, BindValue>> | undefined;
-        let execOptions: (ExecOptions & { readonly column?: string; readonly strict?: boolean }) | undefined;
-        if (typeof arg1 === "string") {
-          if (arg2?.column !== undefined) {
-            fail("E-TYPE", "scalar() cannot specify column both as the second argument and in options.");
-          }
-          execOptions = { ...(arg2 ?? {}), column: arg1 };
-        } else if (arg2 === undefined && isPlain(arg1)) {
-          const keys = Object.keys(arg1);
-          const clientParams = new Set<string>(entry.parameters.filter((p) => !p.serverOnly).map((p) => p.name));
-          if (keys.length > 0 && keys.every((k) => scalarOptSet.has(k)) && keys.some((k) => !clientParams.has(k))) {
-            execOptions = arg1 as ExecOptions & { readonly column?: string; readonly strict?: boolean };
-          } else {
-            params = arg1 as Readonly<Record<string, BindValue>>;
-          }
-        } else {
-          params = arg1 as Readonly<Record<string, BindValue>> | undefined;
-          execOptions = arg2;
-        }
-        const column = execOptions?.column;
-        if (column !== undefined && typeof column !== "string") {
-          fail("E-TYPE", `scalar() column option must be a string, not ${typeof column}.`);
-        }
-        const strictMode = execOptions?.strict;
-        if (strictMode !== undefined && typeof strictMode !== "boolean") {
-          fail("E-TYPE", `scalar() strict option must be a boolean, not ${typeof strictMode}.`);
-        }
-        if (entry.columns.length > 0) {
-          if (column === undefined && entry.columns.length !== 1) {
-            fail("E-TYPE", `scalar() requires a single-column query or an explicit column name (query ${JSON.stringify(entry.alias)} has ${entry.columns.length} columns).`);
-          }
-          if (column !== undefined && !entry.columns.some((c) => c.name === column)) {
-            fail("E-NAME", `Sealed query ${JSON.stringify(entry.alias)} has no column ${JSON.stringify(column)}.`, {
-              suggestion: `Available columns: ${entry.columns.map((c) => c.name).join(", ")}.`,
-            });
-          }
-        }
-        const table = await execSealed(entry, params, execOptions);
-        if (column === undefined && table.columns.length !== 1) {
-          fail("E-TYPE", `scalar() requires a single-column result or an explicit column name (result has ${table.columns.length} columns).`);
-        }
-        const target = column !== undefined ? table.col(column as never) : table.col(table.columns[0]!.name as never);
-        if (strictMode) {
-          if (table.numRows === 0) {
-            fail("E-LAW", "scalar({ strict: true }) expected exactly 1 row, got 0 rows.", {
-              suggestion: "Bind parameters that match a row, or call scalar() without { strict: true } to return null when empty.",
-            });
-          }
-          if (table.numRows > 1) {
-            fail("E-LAW", "scalar({ strict: true }) expected 1 row, got multiple rows.", {
-              suggestion: "Bind parameters that match a single row, seal an aggregated or .limit(1) query, or call scalar() without { strict: true } to take the first row.",
-            });
-          }
-        }
-        return table.numRows === 0 ? null : target.get(0);
-      },
-    );
+    const common = buildSealedClientCommon(resolve, execSealed);
 
     const stream = takes(
       "stream",
@@ -2551,120 +2676,11 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
       },
     );
 
-    const optionsQuery = takes(
-      "options",
-      `4 ${EXEC_OPTS}`,
-      (
-        aliasOrHash: string,
-        param: string,
-        params?: Readonly<Record<string, BindValue>>,
-        execOptions?: ExecOptions,
-      ): Promise<Table> => {
-        const entry = resolve(aliasOrHash);
-        const p = entry.parameters.find((x) => x.name === param);
-        if (!p) fail("E-PARAM", `Sealed query ${JSON.stringify(entry.alias)} has no parameter ${JSON.stringify(param)}.`);
-        if (!p.options) {
-          fail("E-NAME", `Parameter ${JSON.stringify(param)} on ${JSON.stringify(entry.alias)} has no sealed options query (§12.2).`);
-        }
-        return execSealed(resolve(p.options), params, execOptions);
-      },
-    );
-
-    const paramSchemaCache = new Map<string, ChdfStandardSchema<any, any>>();
-    const paramSchema = takes("paramSchema", 1, (aliasOrHash: string): ChdfStandardSchema<any, any> => {
-      const entry = resolve(aliasOrHash);
-      const cached = paramSchemaCache.get(entry.hash);
-      if (cached) return cached;
-      const clientParams = entry.parameters.filter((p) => !p.serverOnly);
-      const known = new Set<string>(entry.parameters.map((p) => p.name));
-      const serverOnly = new Set<string>(entry.parameters.filter((p) => p.serverOnly).map((p) => p.name));
-      const buildJson = (io: "input" | "output", opts: { readonly target: string }): Record<string, unknown> => {
-        const target = checkJsonSchemaTarget(opts);
-        const properties: Record<string, unknown> = {};
-        const required: string[] = [];
-        for (const p of clientParams) {
-          const parsed = parseDtype(p.type);
-          const many = p.many === true;
-          const itemDtype = many && parsed.kind === "array" ? parsed.item : parsed;
-          const itemSchema = dtypeToStandardJsonSchema(itemDtype, "param", io, target);
-          properties[p.name] = many ? { type: "array", items: itemSchema } : itemSchema;
-          if (p.required) required.push(p.name);
-        }
-        return {
-          type: "object",
-          properties,
-          ...(required.length ? { required } : {}),
-          additionalProperties: false,
-        };
-      };
-      const std = makeStandardProps<any, any>(
-        (raw: unknown) => {
-          const issues: StandardSchemaV1Issue[] = [];
-          if (raw === undefined) {
-            for (const p of clientParams) {
-              if (p.required) issues.push({ message: `Required parameter ${JSON.stringify(p.name)} is missing.`, path: [p.name] });
-            }
-            return issues.length ? { issues } : { value: {} };
-          }
-          if (!isPlain(raw)) return { issues: [{ message: "Sealed query parameters must be a plain object." }] };
-          for (const k of Object.keys(raw)) {
-            if (FORBIDDEN_KEYS.has(k) || !known.has(k)) {
-              issues.push({ message: `Sealed query ${JSON.stringify(entry.alias)} has no parameter ${JSON.stringify(k)}.`, path: [k] });
-            } else if (serverOnly.has(k)) {
-              issues.push({ message: `Parameter ${JSON.stringify(k)} on ${JSON.stringify(entry.alias)} is server-only.`, path: [k] });
-            }
-          }
-          for (const p of clientParams) {
-            const val = Object.prototype.hasOwnProperty.call(raw, p.name) ? raw[p.name] : undefined;
-            if (val === undefined) {
-              if (p.required) issues.push({ message: `Required parameter ${JSON.stringify(p.name)} is missing.`, path: [p.name] });
-              continue;
-            }
-            const dtype = parseDtype(p.type);
-            const what = `Parameter ${JSON.stringify(p.name)}`;
-            if (p.many || dtype.kind === "array") {
-              if (!Array.isArray(val)) {
-                issues.push({ message: `${what} (${p.type}) expects an array.`, path: [p.name] });
-                continue;
-              }
-              const itemDtype = dtype.kind === "array" ? dtype.item : dtype;
-              const itemText = /^Array\((.*)\)$/.exec(p.type)?.[1] ?? p.type;
-              for (let i = 0; i < val.length; i++) {
-                try {
-                  canonicalScalar(val[i], itemDtype, itemText, what);
-                } catch (err) {
-                  issues.push({ message: err instanceof Error ? err.message : String(err), path: [p.name, i] });
-                }
-              }
-            } else {
-              try {
-                canonicalScalar(val, dtype, p.type, what);
-              } catch (err) {
-                issues.push({ message: err instanceof Error ? err.message : String(err), path: [p.name] });
-              }
-            }
-          }
-          return issues.length ? { issues } : { value: raw };
-        },
-        (opts) => buildJson("input", opts),
-        (opts) => buildJson("output", opts),
-      );
-      const schemaObj = Object.freeze({ "~standard": std });
-      paramSchemaCache.set(entry.hash, schemaObj);
-      return schemaObj;
-    });
-
     const clientObj: Record<PropertyKey, unknown> = {
       manifest,
       queries,
-      call,
-      run,
-      one,
-      maybeOne,
-      scalar,
+      ...common,
       stream,
-      options: optionsQuery,
-      paramSchema,
       cache: cacheHandle,
     };
     if (typeof Symbol !== "undefined" && "asyncDispose" in Symbol) {
@@ -4670,3 +4686,389 @@ export const createSealedHandler: (
     };
   },
 );
+
+// ---- Static bundle client (`target: "static"`, compiler-free, Arrow-free, Node-free; ADR 0249) ----
+
+function decodeBase64Strict(text: string): Uint8Array {
+  const clean = text.replace(/\s+/g, "");
+  if (!clean.length) return new Uint8Array(0);
+  if (clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) {
+    fail("E-IR", "Invalid base64 payload in static Arrow dataset.");
+  }
+  const url = clean.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const bytes = base64UrlToBytes(url);
+  if (!bytes) fail("E-IR", "Invalid base64 payload in static Arrow dataset.");
+  return bytes;
+}
+
+let staticUtf8Encoder: TextEncoder | undefined;
+
+function coerceStaticCell(raw: unknown, dtype: ChDtype, colName: string): unknown {
+  if (raw === null || raw === undefined) return null;
+  const { inner } = unwrapScalarDtype(dtype);
+  if (inner.kind === "int") {
+    if (inner.bits > 32) return typeof raw === "bigint" ? raw : BigInt(String(raw));
+    const n = typeof raw === "number" ? raw : Number(raw);
+    return Number.isFinite(n) ? Math.trunc(n) : 0;
+  }
+  if (inner.kind === "float") return typeof raw === "number" ? raw : Number(raw);
+  if (inner.kind === "bool") return typeof raw === "boolean" ? raw : raw === 1 || raw === "true" || raw === "1";
+  if (inner.kind === "decimal") {
+    if (isDecimalValue(raw)) return raw;
+    const text = String(raw);
+    const neg = text.startsWith("-");
+    const body = neg ? text.slice(1) : text;
+    const dot = body.indexOf(".");
+    const intPart = dot >= 0 ? body.slice(0, dot) : body;
+    const fracRaw = dot >= 0 ? body.slice(dot + 1) : "";
+    const frac = fracRaw.slice(0, inner.scale).padEnd(inner.scale, "0");
+    const digits = `${intPart}${frac}` || "0";
+    const u = BigInt(digits);
+    return new DecimalValueImpl(neg ? -u : u, inner.scale);
+  }
+  if (inner.kind === "date") {
+    if (isDateValue(raw)) return raw;
+    const m = ISO_DATE_RE.exec(String(raw));
+    if (m) return new DateValueImpl(Number(daysFromCivil(BigInt(m[1]!), BigInt(m[2]!), BigInt(m[3]!))));
+    fail("E-IR", `Invalid static Date value in column ${JSON.stringify(colName)}.`);
+  }
+  if (inner.kind === "datetime" || inner.kind === "datetime64") {
+    if (isInstantValue(raw)) return raw;
+    const precision = inner.kind === "datetime64" ? inner.precision : 0;
+    const tz = inner.timezone;
+    const s = String(raw);
+    const iso = s.endsWith("Z") || /[+-]\d{2}:?\d{2}$/.test(s) ? s : `${s.replace(" ", "T")}Z`;
+    return new InstantValueImpl(parseInstantTicks(iso, precision, `static column ${colName}`), precision, tz);
+  }
+  return raw;
+}
+
+function buildStaticColumnInit(colSpec: { readonly name: string; readonly type: string }, rows: readonly Readonly<Record<string, unknown>>[]): ColumnInit {
+  const dtype = parseDtype(colSpec.type);
+  const { inner } = unwrapScalarDtype(dtype);
+  const n = rows.length;
+  const info: ResultColumn = { name: colSpec.name, typeText: colSpec.type, dtype };
+  let nullCount = 0;
+  let validity: Uint8Array | undefined;
+  const values = new Array<unknown>(n);
+
+  for (let i = 0; i < n; i++) {
+    const raw = Object.prototype.hasOwnProperty.call(rows[i]!, colSpec.name) ? rows[i]![colSpec.name] : null;
+    const v = coerceStaticCell(raw, dtype, colSpec.name);
+    values[i] = v;
+    if (v === null) {
+      if (!validity) {
+        validity = new Uint8Array((n + 7) >> 3);
+        const fullBytes = i >> 3;
+        if (fullBytes > 0) validity.fill(0xff, 0, fullBytes);
+        if ((i & 7) > 0) validity[fullBytes] = (1 << (i & 7)) - 1;
+      }
+      nullCount++;
+    } else if (validity) {
+      validity[i >> 3]! |= 1 << (i & 7);
+    }
+  }
+
+  if (inner.kind === "int" && inner.bits <= 32) {
+    const arr =
+      inner.bits === 8
+        ? inner.signed ? new Int8Array(n) : new Uint8Array(n)
+        : inner.bits === 16
+          ? inner.signed ? new Int16Array(n) : new Uint16Array(n)
+          : inner.signed ? new Int32Array(n) : new Uint32Array(n);
+    for (let i = 0; i < n; i++) if (values[i] !== null) arr[i] = values[i] as number;
+    const kind = `${inner.signed ? "int" : "uint"}${inner.bits}` as "int8" | "int16" | "int32" | "uint8" | "uint16" | "uint32";
+    return { info, length: n, nullCount, storage: { kind, values: arr } as never, ...(validity ? { validity } : {}), readValue: (r) => arr[r]! };
+  }
+  if (inner.kind === "int" && inner.bits === 64) {
+    const arr = inner.signed ? new BigInt64Array(n) : new BigUint64Array(n);
+    for (let i = 0; i < n; i++) if (values[i] !== null) arr[i] = values[i] as bigint;
+    return { info, length: n, nullCount, storage: { kind: inner.signed ? "int64" : "uint64", values: arr } as never, ...(validity ? { validity } : {}), readValue: (r) => arr[r]! };
+  }
+  if (inner.kind === "float") {
+    const arr = inner.bits === 32 ? new Float32Array(n) : new Float64Array(n);
+    for (let i = 0; i < n; i++) if (values[i] !== null) arr[i] = values[i] as number;
+    return { info, length: n, nullCount, storage: { kind: inner.bits === 32 ? "float32" : "float64", values: arr } as never, ...(validity ? { validity } : {}), readValue: (r) => arr[r]! };
+  }
+  if (inner.kind === "bool") {
+    const bits = new Uint8Array((n + 7) >> 3);
+    for (let i = 0; i < n; i++) if (values[i] === true) bits[i >> 3]! |= 1 << (i & 7);
+    return { info, length: n, nullCount, storage: { kind: "bool", bits }, ...(validity ? { validity } : {}), readValue: (r) => ((bits[r >> 3]! >> (r & 7)) & 1) === 1 };
+  }
+  if (inner.kind === "string" || inner.kind === "enum" || inner.kind === "uuid" || inner.kind === "ipv4" || inner.kind === "ipv6") {
+    const enc = (staticUtf8Encoder ??= new TextEncoder());
+    const encoded = values.map((v) => (v === null ? undefined : enc.encode(String(v))));
+    const offsets = new Uint32Array(n + 1);
+    let total = 0;
+    for (let i = 0; i < n; i++) {
+      offsets[i] = total;
+      total += encoded[i]?.byteLength ?? 0;
+    }
+    offsets[n] = total;
+    const bytes = new Uint8Array(total);
+    for (let i = 0; i < n; i++) {
+      const part = encoded[i];
+      if (part) bytes.set(part, offsets[i]!);
+    }
+    return { info, length: n, nullCount, storage: { kind: "utf8", offsets: new Int32Array(offsets.buffer), bytes }, ...(validity ? { validity } : {}), readValue: (r) => String(values[r]!) };
+  }
+  return {
+    info,
+    length: n,
+    nullCount,
+    storage: { kind: "nested" },
+    ...(validity ? { validity } : {}),
+    readValue: (r) => values[r],
+  };
+}
+
+function rowsToStaticTable(entry: SealedStaticEntry, rows: readonly Readonly<Record<string, unknown>>[], queryId: string): Table {
+  const cols =
+    entry.columns.length > 0
+      ? entry.columns
+      : rows.length > 0
+        ? Object.keys(rows[0]!).map((name) => ({ name, type: "String" }))
+        : [];
+  const inits = cols.map((c) => buildStaticColumnInit(c, rows));
+  const meta: ResultMeta = Object.freeze({
+    queryId,
+    planHash: entry.planHash,
+    complete: true,
+    order: "arbitrary",
+    approximate: entry.approximate ?? Object.freeze([]),
+    cache: "none",
+    advice: Object.freeze([]),
+    ledger: entry.governance?.ledger ?? Object.freeze({ laws: Object.freeze([]), entries: Object.freeze([]) }),
+  });
+  return new TableImpl(rows.length, inits, meta) as unknown as Table;
+}
+
+function canonicalStaticParamKey(call: SealedCall): string {
+  const rec: Record<string, unknown> = {};
+  for (const p of call.params) rec[p.name] = p.value;
+  return canonicalJson(rec);
+}
+
+/**
+ * Create a compiler-free, Arrow-free, Node-free `SealedClient` backed by a `StaticSealBundle`
+ * emitted by `seal(..., { target: "static" })` or `chdf seal --target static` (ADR 0249).
+ */
+export const createStaticSealedClient: <M extends SealedQueriesMap = DynamicSealedQueries>(
+  bundle: StaticSealBundle | string,
+  options?: StaticSealedClientOptions,
+) => SealedClient<M> = /* @__PURE__ */ takes(
+  "createStaticSealedClient",
+  2,
+  <M extends SealedQueriesMap = DynamicSealedQueries>(
+    rawBundle: StaticSealBundle | string,
+    options?: StaticSealedClientOptions,
+  ): SealedClient<M> => {
+    let parsed: unknown = rawBundle;
+    if (typeof rawBundle === "string") {
+      try {
+        parsed = JSON.parse(rawBundle);
+      } catch {
+        fail("E-MANIFEST", "Static seal bundle JSON is malformed.");
+      }
+    }
+    if (!isPlain(parsed)) fail("E-MANIFEST", "createStaticSealedClient() expects a StaticSealBundle object or JSON string.");
+    if (parsed["bundleVersion"] !== "1.0") {
+      fail("E-MANIFEST", `Unsupported static bundleVersion ${JSON.stringify(parsed["bundleVersion"])}; expected "1.0".`);
+    }
+    const opts = (options ?? {}) as StaticSealedClientOptions;
+    if (!isPlain(opts)) fail("E-TYPE", "createStaticSealedClient() options must be a plain object.");
+    const rawManifest = parsed["manifest"];
+    const sigInput = (opts as StaticSealedClientOptions).signature ?? (parsed["signature"] as ManifestSignature | undefined);
+    const sigPrep = prepareRuntimeSigVerifier(
+      rawManifest,
+      {
+        ...(sigInput !== undefined ? { signature: sigInput } : {}),
+        ...((opts as StaticSealedClientOptions).verifyKey !== undefined ? { verifyKey: (opts as StaticSealedClientOptions).verifyKey } : {}),
+        ...((opts as StaticSealedClientOptions).publicKey !== undefined ? { publicKey: (opts as StaticSealedClientOptions).publicKey } : {}),
+        ...((opts as StaticSealedClientOptions).keyId !== undefined ? { keyId: (opts as StaticSealedClientOptions).keyId } : {}),
+      },
+      "createStaticSealedClient()",
+    );
+    const manifest = sigPrep.hmacOptions ? verifyManifest(rawManifest, sigPrep.hmacOptions) : verifyManifest(rawManifest);
+    if (manifest.target !== "static") {
+      fail("E-MANIFEST", `createStaticSealedClient() requires a target "static" manifest, got ${JSON.stringify(manifest.target)}.`);
+    }
+    const rawDatasets = parsed["datasets"];
+    if (!isPlain(rawDatasets)) fail("E-MANIFEST", "Static seal bundle datasets must be a plain object.");
+    for (const k of Object.keys(rawDatasets)) {
+      if (FORBIDDEN_KEYS.has(k)) fail("E-MANIFEST", `Forbidden dataset key ${JSON.stringify(k)} in static seal bundle.`);
+    }
+    const bundleHash = parsed["bundleHash"];
+    if (typeof bundleHash !== "string" || !HASH_RE.test(bundleHash)) {
+      fail("E-MANIFEST", "Static seal bundle bundleHash must be a 64-character lowercase SHA-256 hex digest.");
+    }
+    const expectedHash = sha256Hex(`chdf-static-bundle-v1\n${canonicalJson({ manifest: rawManifest, datasets: rawDatasets })}`);
+    if (!constantTimeEqualHex(bundleHash, expectedHash)) {
+      fail("E-MANIFEST", "Static seal bundle hash mismatch (tampered manifest or dataset payload).");
+    }
+
+    const typedOpts = opts as StaticSealedClientOptions;
+    const baseUrl = typedOpts.baseUrl !== undefined ? validateBaseUrl(typedOpts.baseUrl) : undefined;
+    const doFetch = typedOpts.fetch ?? globalThis.fetch;
+    const baseHeaders = typedOpts.headers !== undefined ? validateHeaders(typedOpts.headers, "createStaticSealedClient({ headers })") : undefined;
+    const ensureVerified = sigPrep.ensureEd25519Verified;
+
+    const byAlias = Object.create(null) as Record<string, SealedStaticEntry>;
+    const byHash = new Map<string, SealedStaticEntry>();
+    for (const entry of manifest.queries) {
+      byAlias[entry.alias] = entry;
+      byHash.set(entry.hash, entry);
+    }
+    const queries = Object.freeze(byAlias);
+    const datasets = rawDatasets as Readonly<Record<string, StaticSealedDataset>>;
+    const cacheCfg = resolveCacheConfig(typedOpts.cache);
+    const fetchedCache = new Map<string, Table>();
+    let hits = 0;
+    let misses = 0;
+
+    const cacheHandle: CacheHandle = Object.freeze({
+      stats: (): CacheStats => ({
+        hits,
+        misses,
+        entries: fetchedCache.size,
+        bytes: 0,
+        maxBytes: cacheCfg.maxBytes,
+        persistentEnabled: false,
+      }),
+      invalidate: (): number => {
+        const n = fetchedCache.size;
+        fetchedCache.clear();
+        return n;
+      },
+      clear: (): void => {
+        fetchedCache.clear();
+      },
+    });
+
+    const resolve = (aliasOrHash: string): SealedStaticEntry => {
+      const entry = byHash.get(aliasOrHash) ?? (Object.prototype.hasOwnProperty.call(queries, aliasOrHash) ? queries[aliasOrHash] : undefined);
+      if (!entry) fail("E-NAME", `Unknown static sealed query ${JSON.stringify(aliasOrHash)}.`);
+      return entry;
+    };
+
+    const decodeArrowBytes = (entry: SealedStaticEntry, bytes: Uint8Array, queryId: string): Table => {
+      const arrow = getArrowCodec();
+      if (!arrow) {
+        fail("E-CAPABILITY", `Static query ${JSON.stringify(entry.alias)} uses Arrow IPC, but @chdf/chdf/arrow is not imported.`, {
+          suggestion: 'Import "@chdf/chdf/arrow" before running Arrow static bundles.',
+        });
+      }
+      const expectedCols = entry.columns.map((c) => ({ name: c.name, typeText: c.type, dtype: parseDtype(c.type) }));
+      const meta: ResultMeta = Object.freeze({
+        queryId,
+        planHash: entry.planHash,
+        complete: true,
+        order: "arbitrary",
+        approximate: entry.approximate ?? Object.freeze([]),
+        cache: "none",
+        advice: Object.freeze([]),
+        ledger: entry.governance?.ledger ?? Object.freeze({ laws: Object.freeze([]), entries: Object.freeze([]) }),
+      });
+      return arrow.decode(bytes, meta, expectedCols);
+    };
+
+    const execStatic = async (entry: SealedStaticEntry, params?: Readonly<Record<string, BindValue>>, execOptions?: ExecOptions): Promise<Table> => {
+      const sealedCall = bindSealedParams(entry, params);
+      const queryId = validateQueryId(execOptions?.queryId) ?? randomQueryId("chdf-static");
+      if (ensureVerified) await ensureVerified();
+      const paramKey = canonicalStaticParamKey(sealedCall);
+      const cacheKey = `${entry.hash}\0${paramKey}`;
+      if (cacheCfg.enabled && execOptions?.cache !== "bypass" && execOptions?.cache !== false) {
+        const hit = fetchedCache.get(cacheKey);
+        if (hit && (!(IS_DETACHED in (hit as unknown as Record<symbol, unknown>)) || !(hit as unknown as TableImpl)[IS_DETACHED]())) {
+          hits++;
+          return hit;
+        }
+      }
+      misses++;
+
+      let table: Table;
+      const ds = Object.prototype.hasOwnProperty.call(datasets, entry.hash) ? datasets[entry.hash] : undefined;
+      if (ds) {
+        if (ds.format === "json") {
+          let rows: readonly Readonly<Record<string, unknown>>[];
+          if (ds.variants !== undefined) {
+            if (!Object.prototype.hasOwnProperty.call(ds.variants, paramKey)) {
+              fail("E-NAME", `Static bundle for ${JSON.stringify(entry.alias)} has no precomputed variant for those parameters (L11).`);
+            }
+            rows = ds.variants[paramKey]!;
+          } else {
+            rows = ds.rows;
+          }
+          table = rowsToStaticTable(entry, rows, queryId);
+        } else {
+          let b64: string;
+          if (ds.variants !== undefined) {
+            if (!Object.prototype.hasOwnProperty.call(ds.variants, paramKey)) {
+              fail("E-NAME", `Static bundle for ${JSON.stringify(entry.alias)} has no precomputed Arrow variant for those parameters (L11).`);
+            }
+            b64 = ds.variants[paramKey]!;
+          } else {
+            b64 = ds.data;
+          }
+          table = decodeArrowBytes(entry, decodeBase64Strict(b64), queryId);
+        }
+      } else {
+        if (!baseUrl) {
+          fail("E-OFFLINE", `Static bundle has no embedded dataset for ${JSON.stringify(entry.alias)} and no { baseUrl } was configured.`, {
+            suggestion: "Bake datasets with seal(..., { target: \"static\", staticData }) or pass { baseUrl } to createStaticSealedClient().",
+          });
+        }
+        if (typeof doFetch !== "function") fail("E-CAPABILITY", "No fetch implementation available.");
+        const url = `${baseUrl.href.replace(/\/+$/, "")}/${entry.artifact}`;
+        const res = await fetchWithRedirectBlock(doFetch, url, {
+          method: "GET",
+          headers: { ...(baseHeaders ?? {}) },
+          ...(execOptions?.signal ? { signal: execOptions.signal } : {}),
+        });
+        if (!res.ok) fail("E-NETWORK", `Failed to fetch static artifact ${entry.artifact}: HTTP ${res.status}.`, { httpStatus: res.status });
+        if (entry.format === "arrow") {
+          table = decodeArrowBytes(entry, new Uint8Array(await res.arrayBuffer()), queryId);
+        } else {
+          const payload = (await res.json()) as unknown;
+          const rows = Array.isArray(payload) ? payload : isPlain(payload) && Array.isArray(payload["rows"]) ? payload["rows"] : fail("E-IR", `Static JSON artifact ${entry.artifact} must be an array of rows.`);
+          table = rowsToStaticTable(entry, rows as readonly Readonly<Record<string, unknown>>[], queryId);
+        }
+      }
+      if (cacheCfg.enabled) {
+        if (fetchedCache.size >= cacheCfg.maxEntries) {
+          const oldest = fetchedCache.keys().next().value;
+          if (oldest !== undefined) fetchedCache.delete(oldest);
+        }
+        fetchedCache.set(cacheKey, table);
+      }
+      return table;
+    };
+
+    const common = buildSealedClientCommon(
+      resolve,
+      (entry, params, execOpts) => execStatic(entry as SealedStaticEntry, params, execOpts),
+    );
+
+    const clientObj: Record<PropertyKey, unknown> = {
+      manifest,
+      queries,
+      cache: cacheHandle,
+      ...common,
+      stream: takes("stream", `3 ${EXEC_OPTS}`, (id: string, params?: Readonly<Record<string, BindValue>>, execOpts?: ExecOptions): AsyncIterable<Table> => {
+        const entry = resolve(id);
+        return (async function* (): AsyncIterable<Table> {
+          const tbl = await execStatic(entry, params, execOpts);
+          if (tbl.numRows > 0) yield tbl;
+        })();
+      }),
+    };
+    if (typeof Symbol !== "undefined" && "asyncDispose" in Symbol) {
+      clientObj[Symbol.asyncDispose] = async (): Promise<void> => {
+        cacheHandle.clear();
+      };
+    }
+    return Object.freeze(clientObj) as unknown as SealedClient<M>;
+  },
+);
+

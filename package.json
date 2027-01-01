@@ -150,6 +150,11 @@
       "types": "./dist/parquet.d.ts",
       "import": "./dist/parquet.js",
       "default": "./dist/parquet.js"
+    },
+    "./mosaic": {
+      "types": "./dist/mosaic.d.ts",
+      "import": "./dist/mosaic.js",
+      "default": "./dist/mosaic.js"
     }
   },
   "peerDependencies": {

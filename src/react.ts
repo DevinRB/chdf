@@ -2,8 +2,11 @@
 // Imports zero React runtime code, zero `node:*` built-ins, zero compiler modules, and zero Arrow/Flechette bytes.
 
 import type {
+  AnalyticalRequest,
   BindValue,
   ExecOptions,
+  ModelDescription,
+  RequestPolicy,
   SealedClient,
   SealedInfiniteQueryConfig,
   SealedInfiniteQueryOptions,
@@ -390,3 +393,469 @@ export const createSealedResource: {
     return Object.freeze(resource);
   },
 );
+
+// ---- TanStack DB zero-dependency structural collection descriptors (ADR 0249) ----
+
+/** Structural TanStack DB sync transaction handle passed to `collection.sync(params)`. */
+export interface TanStackDbSyncParams<TRow extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>> {
+  readonly begin: () => void;
+  readonly write: (message: { readonly type: "insert" | "update" | "delete"; readonly value: TRow }) => void;
+  readonly commit: () => void;
+  readonly markReady: () => void;
+  readonly truncate?: () => void;
+}
+
+/** Structural schema metadata attached to a TanStack DB collection descriptor. */
+export interface TanStackDbSchemaMeta {
+  readonly source: "sealed" | "semantic";
+  readonly name: string;
+  readonly primaryKey?: readonly string[];
+  readonly columns: readonly {
+    readonly name: string;
+    readonly type?: string;
+    readonly nullable?: boolean;
+  }[];
+  readonly measures?: readonly {
+    readonly name: string;
+    readonly kind?: string;
+    readonly roleKind?: string;
+  }[];
+}
+
+/** Incremental cursor pagination metadata attached to a TanStack DB collection descriptor. */
+export interface TanStackDbCursorConfig<TTable extends Table = Table> {
+  readonly cursorKeys: readonly string[];
+  readonly initialPageParam: string | null;
+  readonly getNextPageParam: (lastPage: TTable) => string | null;
+}
+
+/** Structural collection configuration compatible with TanStack DB (`createCollection(...)`) with zero runtime dependency. */
+export interface TanStackDbCollectionOptions<
+  TRow extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>,
+  TTable extends Table = Table,
+> {
+  readonly id: string;
+  readonly queryKey: readonly unknown[];
+  readonly getKey: (item: TRow) => string | number;
+  readonly queryFn: (ctx?: { readonly signal?: AbortSignal }) => Promise<readonly TRow[]>;
+  readonly sync: (params: TanStackDbSyncParams<TRow>) => () => void;
+  readonly cursor?: TanStackDbCursorConfig<TTable>;
+  readonly schema: TanStackDbSchemaMeta;
+  readonly [extra: string]: unknown;
+}
+
+/** Configuration for `sealedCollectionOptions()` (ADR 0249). */
+export interface SealedCollectionConfig<TRow extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>> {
+  /** Collection identifier (defaults to `id` / alias). */
+  readonly id?: string;
+  /** Row key selector or column name(s) producing a stable unique string or number key. */
+  readonly getKey?: ((item: TRow) => string | number) | string | readonly string[];
+  /** Static bound parameters passed to `client.run()`. */
+  readonly params?: Readonly<Record<string, BindValue>>;
+  /** Optional incremental cursor pagination keys matching the query's sort order. */
+  readonly cursorKeys?: readonly string[];
+  /** Map a page cursor (or `null` for the first page) to parameter overrides. */
+  readonly mapCursorParams?: (cursor: string | null) => Readonly<Record<string, BindValue>> | undefined;
+  /** Initial cursor page token (default `null`). */
+  readonly initialPageParam?: string | null;
+  /** Optional maximum incremental pages fetched per sync cycle (default `50`). */
+  readonly maxPages?: number;
+  /** Optional execution options forwarded to `client.run()`. */
+  readonly execOptions?: ExecOptions;
+}
+
+/** Structural semantic model or executor accepted by `semanticCollectionOptions()` (zero compiler import). */
+export interface SemanticCollectionSource {
+  describe?(): ModelDescription;
+  request?(req: AnalyticalRequest, policy?: RequestPolicy): { collect(options?: ExecOptions): Promise<Table> };
+  execute?(req: AnalyticalRequest, policy?: RequestPolicy, options?: ExecOptions): Promise<Table>;
+}
+
+/** Configuration for `semanticCollectionOptions()` (ADR 0249). */
+export interface SemanticCollectionConfig<TRow extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>> {
+  /** Collection identifier (defaults to `request.from`). */
+  readonly id?: string;
+  /** Validated `AnalyticalRequest` driving the collection sync. */
+  readonly request: AnalyticalRequest;
+  /** Optional least-authority `RequestPolicy` forwarded to `model.request()`. */
+  readonly policy?: RequestPolicy;
+  /** Row key selector or column name(s) producing a stable unique string or number key. */
+  readonly getKey?: ((item: TRow) => string | number) | string | readonly string[];
+  /** Optional incremental cursor pagination keys matching the request's `orderBy`. */
+  readonly cursorKeys?: readonly string[];
+  /** Optional maximum incremental pages fetched per sync cycle (default `50`). */
+  readonly maxPages?: number;
+  /** Optional execution options forwarded to `.collect()`. */
+  readonly execOptions?: ExecOptions;
+}
+
+function keyScalarToString(val: unknown): string {
+  if (val === null || val === undefined) return "";
+  if (typeof val === "string") return val;
+  if (typeof val === "number" || typeof val === "boolean" || typeof val === "bigint") return String(val);
+  if (val instanceof Date) return val.toISOString();
+  if (isDecimalValue(val) || isInstantValue(val) || isDateValue(val)) return val.toString();
+  return JSON.stringify(val);
+}
+
+function resolveGetKey<TRow extends Readonly<Record<string, unknown>>>(
+  rawGetKey: ((item: TRow) => string | number) | string | readonly string[] | undefined,
+  fallbackCols: readonly string[],
+  caller: string,
+): { readonly getKey: (item: TRow) => string | number; readonly primaryKey?: readonly string[] } {
+  if (typeof rawGetKey === "function") {
+    return { getKey: rawGetKey };
+  }
+  if (typeof rawGetKey === "string") {
+    if (!rawGetKey || FORBIDDEN_KEYS.has(rawGetKey)) {
+      fail("E-TYPE", `${caller} getKey column name must be a non-empty safe identifier.`);
+    }
+    return {
+      primaryKey: Object.freeze([rawGetKey]),
+      getKey: (item: TRow): string | number => {
+        const v = item[rawGetKey];
+        if (typeof v === "number" && Number.isFinite(v)) return v;
+        if (typeof v === "string") return v;
+        return keyScalarToString(v);
+      },
+    };
+  }
+  const cols = rawGetKey ?? fallbackCols;
+  if (!Array.isArray(cols) || cols.length === 0 || cols.some((c) => typeof c !== "string" || !c || FORBIDDEN_KEYS.has(c))) {
+    fail("E-TYPE", `${caller} requires getKey (function, column name, or non-empty column name array).`);
+  }
+  const frozenCols = Object.freeze([...cols]);
+  if (frozenCols.length === 1) {
+    const col = frozenCols[0]!;
+    return {
+      primaryKey: frozenCols,
+      getKey: (item: TRow): string | number => {
+        const v = item[col];
+        if (typeof v === "number" && Number.isFinite(v)) return v;
+        if (typeof v === "string") return v;
+        return keyScalarToString(v);
+      },
+    };
+  }
+  return {
+    primaryKey: frozenCols,
+    getKey: (item: TRow): string => frozenCols.map((c) => keyScalarToString(item[c])).join("\0"),
+  };
+}
+
+function tableToPlainRows<TRow extends Readonly<Record<string, unknown>>>(table: Table): readonly TRow[] {
+  if (table === null || typeof table !== "object") {
+    fail("E-TYPE", "Expected a chdf Table result.");
+  }
+  if (typeof table.toObjects === "function") return Object.freeze(table.toObjects()) as readonly TRow[];
+  if (typeof table.rows === "function") return Object.freeze([...table.rows()]) as readonly TRow[];
+  fail("E-TYPE", "Expected a chdf Table with .toObjects() or .rows().");
+}
+
+function buildSyncFn<TRow extends Readonly<Record<string, unknown>>>(
+  loadPages: (signal: AbortSignal, emit: (rows: readonly TRow[]) => void) => Promise<void>,
+): (params: TanStackDbSyncParams<TRow>) => () => void {
+  return (syncParams: TanStackDbSyncParams<TRow>): (() => void) => {
+    const controller = new AbortController();
+    let disposed = false;
+    void (async () => {
+      try {
+        syncParams.begin();
+        syncParams.truncate?.();
+        await loadPages(controller.signal, (rows) => {
+          if (disposed || controller.signal.aborted) return;
+          for (const row of rows) syncParams.write({ type: "insert", value: row });
+        });
+        if (!disposed && !controller.signal.aborted) {
+          syncParams.commit();
+          syncParams.markReady();
+        }
+      } catch {
+        if (!disposed && !controller.signal.aborted) {
+          syncParams.markReady();
+        }
+      }
+    })();
+    return () => {
+      disposed = true;
+      controller.abort();
+    };
+  };
+}
+
+function extractCollectionExtras(opts: unknown, caller: string): Record<string, unknown> {
+  if (opts === undefined) return {};
+  if (!isPlainRecord(opts)) fail("E-TYPE", `${caller} expects extras to be a plain object.`);
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(opts)) {
+    if (FORBIDDEN_KEYS.has(k)) fail("E-TYPE", `${caller} rejects forbidden option key ${JSON.stringify(k)}.`);
+    if (k === "id" || k === "getKey" || k === "queryKey" || k === "queryFn" || k === "sync" || k === "cursor" || k === "schema") {
+      fail("E-TYPE", `${caller} manages ${JSON.stringify(k)} automatically and does not accept it in extras.`);
+    }
+    const v = opts[k];
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
+/**
+ * Pure structural TanStack DB collection descriptor backed by a `SealedClient` (L10, ADR 0249).
+ * Imports zero React or TanStack DB runtime code and performs zero I/O at construction time.
+ */
+export const sealedCollectionOptions: <TRow extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>>(
+  client: SealedQueryRunner,
+  id: string,
+  config?: SealedCollectionConfig<TRow>,
+  opts?: Readonly<Record<string, unknown>>,
+) => TanStackDbCollectionOptions<TRow> = /* @__PURE__ */ takes(
+  "sealedCollectionOptions",
+  4,
+  <TRow extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>>(
+    client: SealedQueryRunner,
+    id: string,
+    config?: SealedCollectionConfig<TRow>,
+    opts?: Readonly<Record<string, unknown>>,
+  ): TanStackDbCollectionOptions<TRow> => {
+    const runner = assertRunner(client, "sealedCollectionOptions()");
+    const qid = assertQueryId(id, "sealedCollectionOptions()");
+    if (config !== undefined && !isPlainRecord(config)) {
+      fail("E-TYPE", "sealedCollectionOptions() config must be a plain object.");
+    }
+    const cfg = config as SealedCollectionConfig<TRow> | undefined;
+    const collectionId = cfg?.id !== undefined ? assertQueryId(cfg.id, "sealedCollectionOptions({ id })") : qid;
+    const baseParams = cfg?.params;
+    const norm = normalizeParamsRecord(baseParams, "sealedCollectionOptions()");
+    const queryKey: readonly unknown[] = norm === undefined
+      ? Object.freeze(["chdf", "sealed", "collection", qid] as const)
+      : Object.freeze(["chdf", "sealed", "collection", qid, norm] as const);
+    const frozenBase = baseParams === undefined ? undefined : Object.freeze({ ...baseParams });
+    const execOptions = cfg?.execOptions;
+    if (execOptions !== undefined && !isPlainRecord(execOptions)) {
+      fail("E-TYPE", "sealedCollectionOptions({ execOptions }) must be a plain object.");
+    }
+    const maxPages = cfg?.maxPages ?? 50;
+    if (!Number.isSafeInteger(maxPages) || maxPages < 1) {
+      fail("E-TYPE", "sealedCollectionOptions({ maxPages }) must be a positive integer.");
+    }
+
+    const maybeManifest = (runner as { readonly manifest?: { readonly queries?: readonly { readonly alias: string; readonly hash: string; readonly columns: readonly { readonly name: string; readonly type: string }[] }[] } }).manifest;
+    const manifestEntry = maybeManifest?.queries?.find((q) => q.alias === qid || q.hash === qid);
+    const schemaCols = Object.freeze(
+      (manifestEntry?.columns ?? []).map((c) => Object.freeze({ name: c.name, type: c.type })),
+    );
+
+    const cursorKeys = cfg?.cursorKeys;
+    const mapCursorParams = cfg?.mapCursorParams;
+    let cursorCfg: TanStackDbCursorConfig<Table> | undefined;
+    if (cursorKeys !== undefined || mapCursorParams !== undefined) {
+      if (!Array.isArray(cursorKeys) || cursorKeys.length === 0 || cursorKeys.some((k) => typeof k !== "string" || !k)) {
+        fail("E-TYPE", "sealedCollectionOptions({ cursorKeys }) must be a non-empty array of column names.");
+      }
+      if (typeof mapCursorParams !== "function") {
+        fail("E-TYPE", "sealedCollectionOptions({ mapCursorParams }) must be a function when cursorKeys is set.");
+      }
+      const frozenCursorKeys = Object.freeze([...cursorKeys]);
+      const initialPageParam = cfg?.initialPageParam ?? null;
+      if (initialPageParam !== null && typeof initialPageParam !== "string") {
+        fail("E-TYPE", "sealedCollectionOptions({ initialPageParam }) must be a cursor string or null.");
+      }
+      cursorCfg = Object.freeze({
+        cursorKeys: frozenCursorKeys,
+        initialPageParam,
+        getNextPageParam: (lastPage: Table): string | null => {
+          if (lastPage === null || typeof lastPage !== "object" || typeof lastPage.nextCursor !== "function") {
+            fail("E-TYPE", "sealedCollectionOptions() getNextPageParam expects a chdf Table with .nextCursor().");
+          }
+          return lastPage.nextCursor(frozenCursorKeys);
+        },
+      });
+    }
+
+    const fallbackKeyCols = cursorCfg ? cursorCfg.cursorKeys : schemaCols.length > 0 ? [schemaCols[0]!.name] : ["id"];
+    const { getKey, primaryKey } = resolveGetKey<TRow>(cfg?.getKey, fallbackKeyCols, "sealedCollectionOptions()");
+    const extras = extractCollectionExtras(opts, "sealedCollectionOptions()");
+
+    const schema: TanStackDbSchemaMeta = Object.freeze({
+      source: "sealed" as const,
+      name: manifestEntry?.alias ?? qid,
+      ...(primaryKey ? { primaryKey } : {}),
+      columns: schemaCols,
+    });
+
+    const mergeParams = (cursorToken: string | null): Readonly<Record<string, BindValue>> | undefined => {
+      if (!mapCursorParams) return frozenBase;
+      const pageParams = mapCursorParams(cursorToken);
+      if (pageParams !== undefined && !isPlainRecord(pageParams)) {
+        fail("E-TYPE", "sealedCollectionOptions() mapCursorParams() must return a plain object or undefined.");
+      }
+      if (frozenBase === undefined) return pageParams;
+      if (pageParams === undefined) return frozenBase;
+      return { ...frozenBase, ...pageParams };
+    };
+
+    const queryFn = async (ctx?: { readonly signal?: AbortSignal }): Promise<readonly TRow[]> => {
+      const table = await runner.run(qid, mergeParams(cursorCfg?.initialPageParam ?? null), mergeExecOptions(execOptions, ctx?.signal));
+      return tableToPlainRows<TRow>(table);
+    };
+
+    const sync = buildSyncFn<TRow>(async (signal, emit) => {
+      let pageToken: string | null = cursorCfg?.initialPageParam ?? null;
+      for (let page = 0; page < maxPages; page++) {
+        if (signal.aborted) break;
+        const table = await runner.run(qid, mergeParams(pageToken), mergeExecOptions(execOptions, signal));
+        emit(tableToPlainRows<TRow>(table));
+        if (!cursorCfg) break;
+        const next = cursorCfg.getNextPageParam(table);
+        if (!next || next === pageToken) break;
+        pageToken = next;
+      }
+    });
+
+    return Object.freeze({
+      ...extras,
+      id: collectionId,
+      queryKey,
+      getKey,
+      queryFn,
+      sync,
+      ...(cursorCfg ? { cursor: cursorCfg } : {}),
+      schema,
+    }) as TanStackDbCollectionOptions<TRow>;
+  },
+);
+
+/**
+ * Pure structural TanStack DB collection descriptor backed by a `SemanticModel` request (L10, ADR 0249).
+ * Imports zero React, TanStack DB, or compiler runtime code and performs zero I/O at construction time.
+ */
+export const semanticCollectionOptions: <TRow extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>>(
+  source: SemanticCollectionSource,
+  config: SemanticCollectionConfig<TRow>,
+  opts?: Readonly<Record<string, unknown>>,
+) => TanStackDbCollectionOptions<TRow> = /* @__PURE__ */ takes(
+  "semanticCollectionOptions",
+  3,
+  <TRow extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>>(
+    source: SemanticCollectionSource,
+    config: SemanticCollectionConfig<TRow>,
+    opts?: Readonly<Record<string, unknown>>,
+  ): TanStackDbCollectionOptions<TRow> => {
+    if (
+      source === null ||
+      typeof source !== "object" ||
+      (typeof source.request !== "function" && typeof source.execute !== "function")
+    ) {
+      fail("E-TYPE", "semanticCollectionOptions() expects a SemanticModel (with .request()) or executor (with .execute()).");
+    }
+    if (!isPlainRecord(config) || !isPlainRecord(config.request)) {
+      fail("E-TYPE", "semanticCollectionOptions() expects config with a plain AnalyticalRequest { request: { from, ... } }.");
+    }
+    const req = config.request;
+    const fromName = assertQueryId(req.from, "semanticCollectionOptions({ request.from })");
+    const collectionId = config.id !== undefined ? assertQueryId(config.id, "semanticCollectionOptions({ id })") : fromName;
+    const execOptions = config.execOptions;
+    if (execOptions !== undefined && !isPlainRecord(execOptions)) {
+      fail("E-TYPE", "semanticCollectionOptions({ execOptions }) must be a plain object.");
+    }
+    const maxPages = config.maxPages ?? 50;
+    if (!Number.isSafeInteger(maxPages) || maxPages < 1) {
+      fail("E-TYPE", "semanticCollectionOptions({ maxPages }) must be a positive integer.");
+    }
+
+    const modelDesc = typeof source.describe === "function" ? source.describe() : undefined;
+    const tableDesc = modelDesc?.tables.find((tbl) => `${tbl.database}.${tbl.table}` === fromName || tbl.table === fromName);
+    const metaByCol = new Map((tableDesc?.columnMeta ?? []).map((cm) => [cm.name, cm]));
+    const requestedCols = req.select ?? [...(req.by ?? []), ...(req.measures ?? [])];
+    const schemaCols = Object.freeze(
+      (requestedCols.length > 0 ? requestedCols : (tableDesc?.columns ?? [])).map((colName) => {
+        const cm = metaByCol.get(colName);
+        return Object.freeze({
+          name: colName,
+          ...(cm?.typeText ? { type: cm.typeText } : {}),
+          ...(cm?.nullable !== undefined ? { nullable: cm.nullable } : {}),
+        });
+      }),
+    );
+    const measureMeta = Object.freeze(
+      (tableDesc?.measures ?? []).map((m) =>
+        Object.freeze({
+          name: m.name,
+          ...(m.kind ? { kind: m.kind } : {}),
+          ...(m.role?.kind ? { roleKind: m.role.kind } : {}),
+        }),
+      ),
+    );
+
+    const reqSnapshot = JSON.parse(
+      JSON.stringify(req, (_k, v) => (typeof v === "bigint" ? { $t: "i", v: v.toString() } : v)),
+    ) as Record<string, unknown>;
+    const queryKey: readonly unknown[] = Object.freeze(["chdf", "semantic", "collection", fromName, Object.freeze(reqSnapshot)] as const);
+
+    const fallbackCols =
+      config.cursorKeys ??
+      (req.by && req.by.length > 0 ? req.by : schemaCols.length > 0 ? [schemaCols[0]!.name] : ["id"]);
+    const { getKey, primaryKey } = resolveGetKey<TRow>(config.getKey, fallbackCols, "semanticCollectionOptions()");
+    const extras = extractCollectionExtras(opts, "semanticCollectionOptions()");
+
+    const cursorCfg: TanStackDbCursorConfig<Table> | undefined =
+      config.cursorKeys !== undefined && config.cursorKeys.length > 0
+        ? Object.freeze({
+            cursorKeys: Object.freeze([...config.cursorKeys]),
+            initialPageParam: null,
+            getNextPageParam: (lastPage: Table): string | null => {
+              if (lastPage === null || typeof lastPage !== "object" || typeof lastPage.nextCursor !== "function") {
+                fail("E-TYPE", "semanticCollectionOptions() getNextPageParam expects a chdf Table with .nextCursor().");
+              }
+              return lastPage.nextCursor(config.cursorKeys!);
+            },
+          })
+        : undefined;
+
+    const schema: TanStackDbSchemaMeta = Object.freeze({
+      source: "semantic" as const,
+      name: tableDesc ? `${tableDesc.database}.${tableDesc.table}` : fromName,
+      ...(primaryKey ? { primaryKey } : {}),
+      columns: schemaCols,
+      ...(measureMeta.length > 0 ? { measures: measureMeta } : {}),
+    });
+
+    const runReq = async (pageReq: AnalyticalRequest, signal?: AbortSignal): Promise<Table> => {
+      const merged = mergeExecOptions(execOptions, signal);
+      if (typeof source.execute === "function") {
+        return source.execute(pageReq, config.policy, merged);
+      }
+      return source.request!(pageReq, config.policy).collect(merged);
+    };
+
+    const queryFn = async (ctx?: { readonly signal?: AbortSignal }): Promise<readonly TRow[]> => {
+      const table = await runReq(req, ctx?.signal);
+      return tableToPlainRows<TRow>(table);
+    };
+
+    const sync = buildSyncFn<TRow>(async (signal, emit) => {
+      let pageReq: AnalyticalRequest = req;
+      let prevRows = -1;
+      for (let page = 0; page < maxPages; page++) {
+        if (signal.aborted) break;
+        const table = await runReq(pageReq, signal);
+        emit(tableToPlainRows<TRow>(table));
+        if (!cursorCfg || !req.limit || table.numRows < req.limit || table.numRows === 0 || table.numRows === prevRows) break;
+        prevRows = table.numRows;
+        const nextOffset = (pageReq.offset ?? 0) + table.numRows;
+        pageReq = { ...req, offset: nextOffset };
+      }
+    });
+
+    return Object.freeze({
+      ...extras,
+      id: collectionId,
+      queryKey,
+      getKey,
+      queryFn,
+      sync,
+      ...(cursorCfg ? { cursor: cursorCfg } : {}),
+      schema,
+    }) as TanStackDbCollectionOptions<TRow>;
+  },
+);
+

@@ -3261,6 +3261,7 @@ test("issue #535 [fixture]: sealedTypesOf() emits valid TypeScript manifest type
     },
   );
   // Also accept legacy "0.5" manifests in sealedTypesOf().
+  if (sealed.manifest.target !== "endpoints") throw new Error("expected endpoints manifest");
   const legacyM = { ...sealed.manifest, sealVersion: "0.5" as const };
   delete (legacyM as Record<string, unknown>)["migratedFrom"];
   const dts = sealedTypesOf(legacyM, "AppQueries", join(process.cwd(), "spec/contracts.ts"), { docs: true });

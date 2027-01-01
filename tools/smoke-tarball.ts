@@ -97,7 +97,7 @@ const rootPkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as 
   readonly exports: Readonly<Record<string, unknown>>;
 };
 const exportKeys = Object.keys(rootPkg.exports).sort();
-assert.equal(exportKeys.length, 21, `Expected 21 exports in package.json, got ${exportKeys.length}`);
+assert.equal(exportKeys.length, 22, `Expected 22 exports in package.json, got ${exportKeys.length}`);
 
 const work = mkdtempSync(join(realpathSync(tmpdir()), "chdf-smoke-tarball-"));
 try {
@@ -310,6 +310,13 @@ const reactMod = loaded.get("@chdf/chdf/react");
 assert.deepEqual(reactMod.sealedQueryKey("q", { tenant: "acme" }), ["chdf", "sealed", "q", { tenant: "acme" }]);
 const reactRes = reactMod.createSealedResource({ run: async () => { throw new Error("lazy"); } }, "q");
 assert.equal(reactRes.status(), "pending");
+
+// 12. Zero-dependency Mosaic connector, URL state & Explore handler
+const mosaicMod = loaded.get("@chdf/chdf/mosaic");
+assert.equal(typeof mosaicMod.createHybridPreaggConnector, "function");
+assert.equal(typeof mosaicMod.requestToSearchParams, "function");
+assert.equal(typeof mosaicMod.searchParamsToRequest, "function");
+assert.equal(typeof mosaicMod.createExploreHandler, "function");
 
 console.log(JSON.stringify({ subpaths: subpaths.length, chdbOutcome, sqlOk: true, tsPluginOk: true }));
 `,
