@@ -2,7 +2,7 @@
 // (L8, L10, L11, L12, L13; decision 0237, #714).
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -15,6 +15,7 @@ import {
   count,
   createModel,
   param,
+  planHash,
   t,
   tableRef,
   type Catalog,
@@ -29,8 +30,10 @@ import {
 import {
   createMcpHandler,
   createMcpServer,
+  evaluateVerifiedQueries,
   executeLlmToolCall,
   serveMcpStdio,
+  toAiTools,
   toLlmTools,
   type JsonRpcResponse,
 } from "../src/mcp.ts";
@@ -112,6 +115,8 @@ function buildCausalViolationModel() {
 async function openTestLocalConn() {
   const conn = await connectLocal({ databases: ["analytics"] });
   await conn.exec("CREATE DATABASE IF NOT EXISTS analytics");
+  await conn.exec("DROP TABLE IF EXISTS analytics.trades");
+  await conn.exec("DROP TABLE IF EXISTS analytics.secrets");
   await conn.exec(`
     CREATE TABLE analytics.trades (
       symbol LowCardinality(String),
@@ -167,7 +172,7 @@ test("L10, L11 [fixture]: MCP JSON-RPC 2.0 initialize, notifications/initialized
     params: { protocolVersion: "2024-11-05" },
   });
   assert.equal((init24?.result as { protocolVersion: string }).protocolVersion, "2024-11-05");
-  assert.deepEqual((init24?.result as { capabilities: unknown }).capabilities, { tools: {}, resources: {} });
+  assert.deepEqual((init24?.result as { capabilities: unknown }).capabilities, { tools: {}, resources: {}, prompts: {} });
   assert.deepEqual((init24?.result as { serverInfo: unknown }).serverInfo, { name: "test-chdf", version: "1.0.0" });
 
   const init25 = await server.handleMessage({
@@ -177,6 +182,22 @@ test("L10, L11 [fixture]: MCP JSON-RPC 2.0 initialize, notifications/initialized
     params: { protocolVersion: "2025-03-26" },
   });
   assert.equal((init25?.result as { protocolVersion: string }).protocolVersion, "2025-03-26");
+
+  const init2511 = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 201,
+    method: "initialize",
+    params: { protocolVersion: "2025-11-25" },
+  });
+  assert.equal((init2511?.result as { protocolVersion: string }).protocolVersion, "2025-11-25");
+
+  const init26Default = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 202,
+    method: "initialize",
+    params: {},
+  });
+  assert.equal((init26Default?.result as { protocolVersion: string }).protocolVersion, "2026-07-28");
 
   // Notification produces NO response
   const notif = await server.handleMessage({ jsonrpc: "2.0", method: "notifications/initialized" });
@@ -813,3 +834,644 @@ test("L10 [fixture]: createMcpServer accepts typed Catalog<C, Sem> and Connectio
   }
 });
 
+test("L8, L11, L12 [fixture]: createMcpHandler enforces strict concurrent per-request tenant isolation via McpAuthContext (ADR 0244)", async () => {
+  const baseConn = await openTestLocalConn();
+  let connAAttaches = 0;
+  let connBAttaches = 0;
+  const connA = {
+    ...baseConn,
+    attach: (frame: any) => {
+      connAAttaches++;
+      return baseConn.attach(frame);
+    },
+  } as unknown as typeof baseConn;
+  const connB = {
+    ...baseConn,
+    attach: (frame: any) => {
+      connBAttaches++;
+      return baseConn.attach(frame);
+    },
+  } as unknown as typeof baseConn;
+  try {
+    const model = buildTradesModel();
+    const seenSealedParams: { tenant: string; symbol: string }[] = [];
+    const sealed = seal(
+      {
+        byTenant: tableRef("analytics", "trades", { symbol: t.String, qty: t.UInt32 })
+          .filter((r) => r.symbol.eq(param("symbol")))
+          .agg((r) => ({ totalQty: r.qty.sum() })),
+      },
+      { target: "endpoints", serverParams: ["symbol"] },
+    );
+
+    const handler = createMcpHandler({
+      path: "/mcp",
+      model,
+      manifest: sealed.manifest,
+      policy: { allowTables: ["analytics.trades"] },
+      sealedExecutor: async (_entry, params) => {
+        seenSealedParams.push({ tenant: String(params["tenant"] ?? ""), symbol: String(params["symbol"] ?? "") });
+        return [{ totalQty: params["symbol"] === "AAPL" ? 14 : 8 }];
+      },
+      authorize: async (req) => {
+        const tok = req.headers.get("authorization");
+        if (tok === "Bearer tenant-a") {
+          await new Promise((r) => setTimeout(r, 15));
+          return {
+            tenantId: "tenant-a",
+            conn: connA,
+            policy: {
+              allowTables: ["analytics.trades", "analytics.secrets"], // must NOT widen base allowTables!
+              requiredFilters: [{ col: "symbol", op: "eq", value: "AAPL" }],
+            },
+            serverParams: { symbol: "AAPL" },
+            redact: ["trader_email"],
+            meta: { secretTrace: "internal-a" },
+          };
+        }
+        if (tok === "Bearer tenant-b") {
+          return {
+            tenantId: "tenant-b",
+            conn: connB,
+            policy: {
+              allowTables: ["analytics.trades"],
+              requiredFilters: [{ col: "symbol", op: "eq", value: "MSFT" }],
+            },
+            serverParams: { symbol: "MSFT" },
+            redact: (rows, ctx) => rows.map((row) => ({ ...row, price: -1, _seenTenant: ctx.tenantId === "tenant-b" })),
+          };
+        }
+        if (tok === "Bearer shared") {
+          return undefined;
+        }
+        return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+      },
+    });
+
+    const post = (token: string, body: unknown) =>
+      handler(
+        new Request("https://mcp.example.com/mcp", {
+          method: "POST",
+          headers: { authorization: token, "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+      );
+
+    // Fire concurrent requests for Tenant A and Tenant B
+    const [resA, resB, resASecret, resSpoof, resShared] = await Promise.all([
+      post("Bearer tenant-a", {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "query_semantic_model",
+          arguments: { request: { from: "analytics.trades", select: ["symbol", "price", "trader_email"] } },
+        },
+      }),
+      post("Bearer tenant-b", {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "query_semantic_model",
+          arguments: { request: { from: "analytics.trades", select: ["symbol", "price", "trader_email"] } },
+        },
+      }),
+      post("Bearer tenant-a", {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "describe_table", arguments: { table: "analytics.secrets" } },
+      }),
+      post("Bearer tenant-a", {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "run_sealed_query", arguments: { query: "byTenant", params: { symbol: "MSFT" } } },
+      }),
+      post("Bearer shared", { jsonrpc: "2.0", id: 5, method: "ping" }),
+    ]);
+
+    const bodyA = (await resA.json()) as JsonRpcResponse;
+    const scA = (bodyA.result as { structuredContent: Record<string, unknown> }).structuredContent;
+    assert.equal(scA["tenantId"], "tenant-a");
+    assert.ok((scA["rows"] as Record<string, unknown>[]).length > 0);
+    for (const row of scA["rows"] as Record<string, unknown>[]) {
+      assert.equal(row["symbol"], "AAPL");
+      assert.equal(row["trader_email"], "[REDACTED]");
+    }
+    assert.ok(scA["ledger"] !== null && typeof scA["ledger"] === "object");
+    assert.equal("meta" in scA, false); // internal meta must never leak to clients
+
+    const bodyB = (await resB.json()) as JsonRpcResponse;
+    const scB = (bodyB.result as { structuredContent: Record<string, unknown> }).structuredContent;
+    assert.equal(scB["tenantId"], "tenant-b");
+    assert.ok((scB["rows"] as Record<string, unknown>[]).length > 0);
+    for (const row of scB["rows"] as Record<string, unknown>[]) {
+      assert.equal(row["symbol"], "MSFT");
+      assert.equal(row["price"], -1);
+      assert.equal(row["_seenTenant"], true);
+    }
+    assert.ok(scB["ledger"] !== null && typeof scB["ledger"] === "object");
+
+    // Tenant A cannot widen base policy.allowTables to analytics.secrets
+    const secretBody = (await resASecret.json()) as JsonRpcResponse;
+    assert.equal((secretBody.result as { isError?: boolean }).isError, true);
+    assert.equal((secretBody.result as { structuredContent: { code: string } }).structuredContent.code, "E-ROLE");
+
+    // Client cannot spoof serverParams-owned parameter
+    const spoofBody = (await resSpoof.json()) as JsonRpcResponse;
+    assert.equal((spoofBody.result as { isError?: boolean }).isError, true);
+    assert.equal((spoofBody.result as { structuredContent: { code: string } }).structuredContent.code, "E-PARAM");
+
+    // Fast shared path when authorize returns undefined
+    assert.equal(resShared.status, 200);
+    assert.deepEqual(await resShared.json(), { jsonrpc: "2.0", id: 5, result: {} });
+
+    // Valid sealed calls inject tenant-scoped serverParams cleanly
+    const sealedA = (await (await post("Bearer tenant-a", {
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: { name: "run_sealed_query", arguments: { query: "byTenant", params: {} } },
+    })).json()) as JsonRpcResponse;
+    const sealedB = (await (await post("Bearer tenant-b", {
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: { name: "run_sealed_query", arguments: { query: "byTenant", params: {} } },
+    })).json()) as JsonRpcResponse;
+    assert.equal(((sealedA.result as { structuredContent: { rows: { totalQty: number }[] } }).structuredContent.rows[0]?.totalQty), 14);
+    assert.equal(((sealedB.result as { structuredContent: { rows: { totalQty: number }[] } }).structuredContent.rows[0]?.totalQty), 8);
+    assert.deepEqual(seenSealedParams.map((p) => p.symbol).sort(), ["AAPL", "MSFT"]);
+    assert.equal(connAAttaches, 1);
+    assert.equal(connBAttaches, 1);
+  } finally {
+    await baseConn.disconnect();
+  }
+});
+
+test("L10, L11 [fixture]: MCP annotations, prompts/list + prompts/get, ledger in query_safe_plan, and RFC 9728 OAuth 2.1 metadata (ADR 0244)", async () => {
+  const conn = await openTestLocalConn();
+  try {
+    const model = buildTradesModel();
+    const server = createMcpServer({
+      conn,
+      model,
+      allowSafePlans: true,
+      prompts: [
+        {
+          name: "daily_brief",
+          description: "Custom brief prompt",
+          arguments: [{ name: "desk", description: "Trading desk", required: true }],
+          render: (args) => ({
+            description: `Brief for ${args["desk"]}`,
+            messages: [{ role: "user", content: { type: "text", text: `Summarize ${args["desk"]} activity.` } }],
+          }),
+        },
+      ],
+    });
+
+    // All tools carry read-only safety annotations
+    const tools = server.listTools();
+    assert.ok(tools.length >= 7);
+    for (const tool of tools) {
+      assert.deepEqual(tool.annotations, {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      });
+    }
+
+    // query_safe_plan includes ledger
+    const safeIr = (conn.db["analytics"]!["trades"]! as unknown as ReturnType<typeof tableRef>)
+      .select("symbol", "price")
+      .limit(2)
+      .toIR();
+    const safeRes = await server.callTool("query_safe_plan", { plan: safeIr });
+    assert.equal(safeRes.isError, undefined, JSON.stringify(safeRes.structuredContent));
+    assert.ok(safeRes.structuredContent?.["ledger"] !== null && typeof safeRes.structuredContent?.["ledger"] === "object");
+
+    // prompts/list + prompts/get
+    const pList = await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "prompts/list" });
+    const promptNames = ((pList?.result as { prompts: { name: string }[] }).prompts).map((p) => p.name);
+    assert.ok(promptNames.includes("explore_model"));
+    assert.ok(promptNames.includes("check_governance"));
+    assert.ok(promptNames.includes("inspect_verified_queries"));
+    assert.ok(promptNames.includes("daily_brief"));
+
+    const pGov = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "prompts/get",
+      params: { name: "check_governance", arguments: { table: "analytics.trades" } },
+    });
+    assert.match(((pGov?.result as { messages: { content: { text: string } }[] }).messages[0]!.content.text), /ledger\.entries/);
+
+    const pCustom = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "prompts/get",
+      params: { name: "daily_brief", arguments: { desk: "equities" } },
+    });
+    assert.equal(((pCustom?.result as { messages: { content: { text: string } }[] }).messages[0]!.content.text), "Summarize equities activity.");
+
+    const pMissingArg = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "prompts/get",
+      params: { name: "daily_brief", arguments: {} },
+    });
+    assert.equal(pMissingArg?.error?.code, -32602);
+
+    const pUnknown = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "prompts/get",
+      params: { name: "missing_prompt" },
+    });
+    assert.equal(pUnknown?.error?.code, -32602);
+
+    // OAuth 2.1 RFC 9728 protected-resource metadata + WWW-Authenticate on 401
+    const handler = createMcpHandler({
+      path: "/mcp",
+      cors: true,
+      oauth: {
+        authorizationServers: ["https://auth.example.com"],
+        scopesSupported: ["chdf:read", "chdf:query"],
+        resourceDocumentation: "https://docs.example.com/mcp",
+      },
+      authorize: (req) => {
+        if (req.headers.get("authorization") === "Bearer throw401") {
+          throw Object.assign(new Error("expired"), { httpStatus: 401 });
+        }
+        if (req.headers.get("authorization") !== "Bearer valid") {
+          return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+        }
+      },
+    });
+
+    const metaRes = await handler(new Request("https://api.example.com/.well-known/oauth-protected-resource/mcp"));
+    assert.equal(metaRes.status, 200);
+    const metaJson = (await metaRes.json()) as Record<string, unknown>;
+    assert.equal(metaJson["resource"], "https://api.example.com/mcp");
+    assert.deepEqual(metaJson["authorization_servers"], ["https://auth.example.com"]);
+    assert.deepEqual(metaJson["bearer_methods_supported"], ["header"]);
+    assert.deepEqual(metaJson["scopes_supported"], ["chdf:read", "chdf:query"]);
+    assert.equal(metaJson["resource_documentation"], "https://docs.example.com/mcp");
+
+    const rootMetaRes = await handler(new Request("https://api.example.com/.well-known/oauth-protected-resource"));
+    assert.equal(rootMetaRes.status, 200);
+
+    const preflightMeta = await handler(
+      new Request("https://api.example.com/.well-known/oauth-protected-resource", { method: "OPTIONS" }),
+    );
+    assert.equal(preflightMeta.status, 204);
+
+    const unauthRes = await handler(
+      new Request("https://api.example.com/mcp", {
+        method: "POST",
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      }),
+    );
+    assert.equal(unauthRes.status, 401);
+    assert.match(
+      unauthRes.headers.get("www-authenticate") ?? "",
+      /^Bearer resource_metadata="https:\/\/api\.example\.com\/\.well-known\/oauth-protected-resource\/mcp", scope="chdf:read chdf:query"$/,
+    );
+
+    const thrown401 = await handler(
+      new Request("https://api.example.com/mcp", {
+        method: "POST",
+        headers: { authorization: "Bearer throw401" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+      }),
+    );
+    assert.equal(thrown401.status, 401);
+    assert.match(thrown401.headers.get("www-authenticate") ?? "", /resource_metadata="https:\/\/api\.example\.com\/\.well-known\/oauth-protected-resource\/mcp"/);
+  } finally {
+    await conn.disconnect();
+  }
+});
+
+test("L10, L11, L13 [fixture]: toAiTools emits Vercel AI SDK v5/v6 Standard JSON Schema tools with compact toModelOutput and needsApproval (ADR 0244)", async () => {
+  const conn = await openTestLocalConn();
+  try {
+    const model = buildTradesModel();
+    const policy = { allowTables: ["analytics.trades"] };
+
+    const aiTools = toAiTools(model, {
+      conn,
+      policy,
+      modelPreviewRows: 2,
+      softScanRows: 1000,
+    });
+    const qTool = aiTools["query_semantic_model"]!;
+    assert.ok(qTool);
+    assert.ok(qTool.description.length > 0);
+
+    // Standard JSON Schema v1 shape
+    const std = qTool.inputSchema["~standard"];
+    assert.equal(std.version, 1);
+    assert.equal(std.vendor, "chdf");
+    assert.equal(std.jsonSchema.input()["type"], "object");
+    assert.equal(std.jsonSchema.output()["type"], "object");
+    const validRes = std.validate({ request: { from: "analytics.trades" } });
+    assert.ok(!validRes.issues && validRes.value);
+    assert.ok(std.validate({}).issues?.length);
+    assert.ok(std.validate({ request: {}, extra: 1 }).issues?.length);
+    assert.ok(std.validate(JSON.parse('{"__proto__":{"x":1},"request":{}}')).issues?.length);
+
+    // execute keeps full rows + ledger; toModelOutput compacts previewRows
+    const rawOut = await qTool.execute({
+      from: "analytics.trades",
+      by: ["symbol"],
+      measures: ["trades", "volume"],
+      orderBy: [{ by: "symbol", dir: "asc" }],
+    });
+    assert.equal((rawOut["rows"] as unknown[]).length, 3);
+    assert.ok(rawOut["ledger"] !== null && typeof rawOut["ledger"] === "object");
+
+    const modelOut = qTool.toModelOutput(rawOut);
+    assert.equal(modelOut.type, "json");
+    assert.equal((modelOut.value["previewRows"] as unknown[]).length, 2);
+    assert.equal(modelOut.value["previewTruncated"], true);
+    assert.equal(modelOut.value["rowCount"], 3);
+    assert.ok(modelOut.value["planHash"]);
+    assert.ok(modelOut.value["causal"]);
+    assert.ok(modelOut.value["ledgerSummary"]);
+
+    // Policy error throws ChdfError
+    await assert.rejects(
+      () => qTool.execute({ request: { from: "analytics.secrets", measures: ["trades"] } }),
+      /validation failed/i,
+    );
+
+    // needsApproval returns true when EXPLAIN ESTIMATE exceeds softScanRows / softScanBytes without calling collect()
+    let collectCalled = false;
+    const estMockConn = {
+      db: conn.db,
+      info: () => conn.info(),
+      attach: () => ({
+        estimate: async () => ({ rows: 5_000n, marks: 2n, parts: 1, unknown: [], bytes: 8_000_000n }),
+        collect: async () => {
+          collectCalled = true;
+          throw new Error("collect() must not run during needsApproval()");
+        },
+      }),
+    } as unknown as typeof conn;
+
+    const approvalRowsTools = toAiTools(model, { conn: estMockConn, softScanRows: 1000 });
+    assert.equal(
+      await approvalRowsTools["query_semantic_model"]!.needsApproval({
+        request: { from: "analytics.trades", by: ["symbol"], measures: ["trades"] },
+      }),
+      true,
+    );
+    const approvalBytesTools = toAiTools(model, { conn: estMockConn, softScanBytes: 1_000_000 });
+    assert.equal(
+      await approvalBytesTools["query_semantic_model"]!.needsApproval({
+        request: { from: "analytics.trades", by: ["symbol"], measures: ["trades"] },
+      }),
+      true,
+    );
+    const approvalHighTools = toAiTools(model, { conn: estMockConn, softScanRows: 100_000, softScanBytes: 100_000_000 });
+    assert.equal(
+      await approvalHighTools["query_semantic_model"]!.needsApproval({
+        request: { from: "analytics.trades", by: ["symbol"], measures: ["trades"] },
+      }),
+      false,
+    );
+    const approvalDisabled = toAiTools(model, { conn: estMockConn });
+    assert.equal(
+      await approvalDisabled["query_semantic_model"]!.needsApproval({
+        request: { from: "analytics.trades", by: ["symbol"], measures: ["trades"] },
+      }),
+      false,
+    );
+    assert.equal(collectCalled, false);
+  } finally {
+    await conn.disconnect();
+  }
+});
+
+test("L10, L11, L12 [fixture]: VQR tools, drift refusal, chdf eval CLI, and chdf init --skills (ADR 0244)", async () => {
+  const cat = catalog(tradesSnapshot);
+  const model = buildTradesModel();
+  const leakyModel = buildCausalViolationModel();
+
+  const validIr = (cat.db["analytics"]!["trades"]! as unknown as ReturnType<typeof tableRef>)
+    .select("symbol", "qty")
+    .limit(5)
+    .toIR();
+  const validIrHash = planHash(validIr);
+
+  const secretIr = (cat.db["analytics"]!["secrets"]! as unknown as ReturnType<typeof tableRef>)
+    .select("id")
+    .limit(1)
+    .toIR();
+
+  const vqrEntries = [
+    {
+      id: "top_trades",
+      question: "Total trading volume and notional by symbol",
+      model: "default",
+      request: { from: "analytics.trades", by: ["symbol"], measures: ["volume", "notional"] },
+      causal: true,
+      tags: ["trades", "volume"],
+    },
+    {
+      id: "recent_qty_ir",
+      question: "Sample quantities from trades",
+      ir: validIr as unknown as Record<string, unknown>,
+      planHash: validIrHash,
+      causal: true,
+      tags: ["sample", "trades"],
+    },
+    {
+      id: "restricted_secrets",
+      question: "List secret token IDs",
+      ir: secretIr as unknown as Record<string, unknown>,
+      tags: ["internal"],
+    },
+  ];
+
+  // MCP server exposes list_verified_queries, match_verified_query, and chdf://vqr/queries filtered by policy
+  const srv = createMcpServer({
+    catalog: cat,
+    model,
+    policy: { allowTables: ["analytics.trades"] },
+    verifiedQueries: vqrEntries,
+  });
+  const toolNames = srv.listTools().map((t) => t.name);
+  assert.ok(toolNames.includes("list_verified_queries"));
+  assert.ok(toolNames.includes("match_verified_query"));
+  assert.ok(srv.listResources().some((r) => r.uri === "chdf://vqr/queries"));
+
+  const listed = await srv.callTool("list_verified_queries", {});
+  assert.equal(listed.isError, undefined);
+  assert.deepEqual(
+    (listed.structuredContent?.["queries"] as { id: string }[]).map((q) => q.id),
+    ["top_trades", "recent_qty_ir"], // restricted_secrets hidden by allowTables
+  );
+
+  const matched = await srv.callTool("match_verified_query", { question: "notional volume per symbol" });
+  assert.equal(matched.isError, undefined);
+  assert.equal((matched.structuredContent?.["bestMatch"] as { id: string }).id, "top_trades");
+
+  // Drift / causal failure fails closed in createMcpServer
+  assert.throws(
+    () =>
+      createMcpServer({
+        catalog: cat,
+        verifiedQueries: [{ id: "drifted", question: "bad hash", ir: validIr as unknown as Record<string, unknown>, planHash: "0".repeat(32) }],
+      }),
+    /planHash mismatch/i,
+  );
+  assert.throws(
+    () =>
+      createMcpServer({
+        catalog: cat,
+        model: leakyModel,
+        verifiedQueries: [
+          {
+            id: "leaky",
+            question: "future price",
+            request: { from: "analytics.trades", by: ["symbol"], measures: ["future_price"] },
+            causal: true,
+          },
+        ],
+      }),
+    /causal/i,
+  );
+
+  // evaluateVerifiedQueries reports errors cleanly without throwing
+  const evalBad = evaluateVerifiedQueries(
+    [
+      { id: "drifted", question: "bad hash", ir: validIr as unknown as Record<string, unknown>, planHash: "0".repeat(32) },
+      { id: "leaky", question: "future price", request: { from: "analytics.trades", by: ["symbol"], measures: ["future_price"] }, causal: true },
+    ],
+    { catalog: cat, model: leakyModel },
+  );
+  assert.equal(evalBad[0]!.ok, false);
+  assert.equal(evalBad[0]!.planHashMatch, false);
+  assert.equal(evalBad[1]!.ok, false);
+  assert.equal(evalBad[1]!.causalPass, false);
+
+  const work = mkdtempSync(join(tmpdir(), "chdf-f2-cli-"));
+  try {
+    const snapPath = join(work, "catalog.json");
+    writeFileSync(snapPath, JSON.stringify(tradesSnapshot, null, 2), "utf8");
+
+    const okSuitePath = join(work, "vqr-ok.json");
+    writeFileSync(okSuitePath, JSON.stringify(vqrEntries, null, 2), "utf8");
+
+    const modelPath = join(work, "model.ts");
+    const indexUrl = new URL("../src/index.ts", import.meta.url).href;
+    writeFileSync(
+      modelPath,
+      `import { catalog, count, createModel } from ${JSON.stringify(indexUrl)};
+const snap = ${JSON.stringify(tradesSnapshot)};
+const cat = catalog(snap);
+export const model = createModel(cat, {
+  analytics: {
+    trades: {
+      roles: { eventTime: "ts", entityKeys: ["symbol"] },
+      dimensions: { symbol: (r) => r.symbol },
+      measures: {
+        trades: () => count(),
+        volume: (r) => r.qty.sum(),
+        notional: (r) => r.price.mul(r.qty).sum(),
+      },
+    },
+  },
+});
+`,
+      "utf8",
+    );
+
+    // chdf eval passes (table and --json)
+    const evalOut: string[] = [];
+    const evalErr: string[] = [];
+    const evalCode = await runCli(["eval", okSuitePath, "--snapshot", snapPath, "--model", modelPath], {
+      stdout: (s) => evalOut.push(s),
+      stderr: (s) => evalErr.push(s),
+    });
+    assert.equal(evalCode, 0, evalErr.join("\n"));
+    assert.match(evalOut.join("\n"), /Evaluated 3 verified query\(ies\): 3 passed, 0 failed\./);
+
+    const evalJsonOut: string[] = [];
+    const evalJsonCode = await runCli(["eval", okSuitePath, "--snapshot", snapPath, "--model", modelPath, "--json"], {
+      stdout: (s) => evalJsonOut.push(s),
+      stderr: () => {},
+    });
+    assert.equal(evalJsonCode, 0);
+    assert.equal((JSON.parse(evalJsonOut.join("\n")) as { ok: boolean; passed: number }).passed, 3);
+
+    // chdf eval fails (exit 1) on pinned hash mismatch
+    const badSuitePath = join(work, "vqr-bad.json");
+    writeFileSync(
+      badSuitePath,
+      JSON.stringify([{ id: "bad", question: "bad", ir: validIr, planHash: "f".repeat(32) }]),
+      "utf8",
+    );
+    const badEvalOut: string[] = [];
+    const badEvalCode = await runCli(["eval", badSuitePath, "--snapshot", snapPath], {
+      stdout: (s) => badEvalOut.push(s),
+      stderr: () => {},
+    });
+    assert.equal(badEvalCode, 1);
+    assert.match(badEvalOut.join("\n"), /FAIL/);
+
+    // chdf eval works with a .ts suite module
+    const tsSuitePath = join(work, "vqr-suite.ts");
+    writeFileSync(tsSuitePath, `export const verifiedQueries = ${JSON.stringify(vqrEntries)};\n`, "utf8");
+    const tsEvalCode = await runCli(["eval", tsSuitePath, "--snapshot", snapPath, "--model", modelPath, "--json"], {
+      stdout: () => {},
+      stderr: () => {},
+    });
+    assert.equal(tsEvalCode, 0);
+
+    // chdf init --skills emits SKILL.md for single agent and all agents, guarding overwrite without --force
+    const skillsDir = join(work, "skills-proj");
+    const claudeOut: string[] = [];
+    const claudeCode = await runCli(["init", "--skills", "--agent", "claude", "--dir", skillsDir], {
+      stdout: (s) => claudeOut.push(s),
+      stderr: () => {},
+    });
+    assert.equal(claudeCode, 0);
+    const claudeSkill = join(skillsDir, ".claude/skills/chdf/SKILL.md");
+    assert.equal(existsSync(claudeSkill), true);
+    const skillText = readFileSync(claudeSkill, "utf8");
+    assert.match(skillText, /^---\nname: chdf\ndescription: .+\n---/);
+    assert.match(skillText, /checkCausal\(\)/);
+    assert.match(skillText, /ledger\(\)/);
+    assert.match(skillText, /guide\(\)/);
+    assert.match(skillText, /toAiTools/);
+
+    // Refuses overwrite without --force
+    const blockErr: string[] = [];
+    const blockCode = await runCli(["init", "--skills", "--agent", "claude", "--dir", skillsDir], {
+      stdout: () => {},
+      stderr: (s) => blockErr.push(s),
+    });
+    assert.equal(blockCode, 1);
+    assert.match(blockErr.join("\n"), /Refusing to overwrite/);
+
+    // --agent all --force emits all 3 agent packs
+    const allOut: string[] = [];
+    const allCode = await runCli(["init", "--skills", "--agent", "all", "--dir", skillsDir, "--force", "--json"], {
+      stdout: (s) => allOut.push(s),
+      stderr: () => {},
+    });
+    assert.equal(allCode, 0);
+    const allParsed = JSON.parse(allOut.join("\n")) as { ok: boolean; files: string[] };
+    assert.equal(allParsed.ok, true);
+    assert.equal(allParsed.files.length, 3);
+    assert.equal(existsSync(join(skillsDir, ".cursor/skills/chdf/SKILL.md")), true);
+    assert.equal(existsSync(join(skillsDir, ".codex/skills/chdf/SKILL.md")), true);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});

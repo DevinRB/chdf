@@ -23,7 +23,7 @@ import { functionDocs, guide, help, lookupDoc, searchDocs } from "./guide.ts";
 import { said } from "./info.ts";
 import { fromArrow, fromCsv, fromJson, fromNdjson, fromRows, fromTsv, toCsv, toJson, toNdjson } from "./io.ts";
 import { toLocal } from "./local.ts";
-import { serveMcpStdio } from "./mcp.ts";
+import { evaluateVerifiedQueries, serveMcpStdio, type VerifiedQueryEntry } from "./mcp.ts";
 import { partHealth, queryLogSummary, stuckMutations } from "./packs/ops.ts";
 import { buildDoctorReport, defaultCapabilities } from "./probe.ts";
 import { buildPullQueries, compileTableFilter, diffCatalogs, formatCatalogDiff, fromDdl, globToLikePattern, isValidTsTypeName, mergeSnapshots, moduleOf, parseOverlay, parseTablePatterns, sameSnapshotContent, snapshotOf, STATEMENTS, typesDirOf, typesOf, type Row, type TableFilter } from "./pull.ts";
@@ -145,6 +145,7 @@ const BOOLEAN_FLAGS = new Set([
   "allow-safe-plans",
   "apply",
   "allow-destructive",
+  "skills",
 ]);
 
 const OPTIONAL_VALUE_FLAGS = new Set(["watch"]);
@@ -154,7 +155,8 @@ const SOURCE_FLAGS = ["file", "sqlite-table", "format", "compression"] as const;
 const REMOTE_PULL_FLAGS = ["s3", "r2", "gcs", "iceberg", "delta-lake", "source-url", "named-collection", "nosign"] as const;
 
 const ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
-  init: ["help", "dir", "url", "db", "databases", "type-name", "pull", "force", "dry-run", "now", "json", ...AUTH_FLAGS],
+  init: ["help", "dir", "url", "db", "databases", "type-name", "pull", "skills", "agent", "force", "dry-run", "now", "json", ...AUTH_FLAGS],
+  eval: ["help", "snapshot", "model", "require-causal", "allow-safe-plans", "allow-functions", "json"],
   guide: ["help", "search", "json"],
   doctor: ["help", "url", "local", "path", "json", ...AUTH_FLAGS],
   info: ["help", "snapshot", "url", "local", "path", ...SOURCE_FLAGS, "db", "databases", "table", "json", ...AUTH_FLAGS],
@@ -1697,17 +1699,31 @@ async function pullServerSnapshot(options: {
 
 const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
   init: [
-    "Usage: chdf init [--dir <path>] [--url <url>] [--pull] [--type-name <name>] [--force] [--dry-run] [--json]",
+    "Usage: chdf init [--dir <path>] [--url <url>] [--pull] [--type-name <name>] [--skills [--agent claude|cursor|codex|all]] [--force] [--dry-run] [--json]",
     "",
     "Scaffold a starter chdf project (`catalog.ts` via `moduleOf()`, `chdf.example.ts`,",
     "and `tsconfig.json` when absent, configured with `@chdf/chdf/ts-plugin`). Offline",
-    "and non-destructive by default; refuses to overwrite `catalog.ts` or `chdf.example.ts` unless `--force`.",
+    "and non-destructive by default; refuses to overwrite existing files unless `--force`.",
+    "Pass `--skills` to emit portable `SKILL.md` packs for Claude Code, Cursor, and/or Codex.",
     "",
     "Examples:",
     "  chdf init",
     "  chdf init --dir ./analytics --url https://play.clickhouse.com",
     "  chdf init --url https://play.clickhouse.com --user play --pull",
+    "  chdf init --skills --agent claude --dir .",
     "  chdf init --dry-run --json",
+  ].join("\n"),
+  eval: [
+    "Usage: chdf eval <suite.json|suite.ts> [--snapshot <catalog.json>] [--model <module>] [--require-causal] [--allow-functions <f1,f2>] [--json]",
+    "",
+    "Evaluate a Verified Query Repository (VQR) or golden eval suite offline against an",
+    "optional catalog snapshot and semantic model. Verifies canonical safe-IR / request",
+    "compilation, pinned `planHash` equality, and `checkCausal()` invariants. Exits `1`",
+    "if any query fails.",
+    "",
+    "Examples:",
+    "  chdf eval ./vqr.json --snapshot ./catalog.json --model ./model.ts",
+    "  chdf eval ./eval/queries.ts --require-causal --json",
   ].join("\n"),
   pull: [
     "Usage: chdf pull (--url <url> | --local [--path <dir>] | --ddl <schema.sql> | --file <path> | --s3 <url> | --r2 <url|r2://...> | --gcs <url|gs://...> | --iceberg <url> | --delta-lake <url> | --source-url <url>) [--format <fmt>] [--compression <c>] [--sqlite-table <t>] [--named-collection <name> | --nosign] [--db <d1,d2>] [--table <pat1,pat2>] [--exclude <pat1,pat2>] [--overlay <overlay.json>] [--profile] [--profile-rows <n>] [--out <catalog.json>] [--types <catalog.d.ts> | --no-types | --types-dir <dir>] [--module <catalog.ts>] [--type-name <name>] [--contracts <pkg>] [--now <iso>] [--no-stats] [--no-docs] [--merge] [--watch [ms]] [--check] [--json]",
@@ -1916,7 +1932,8 @@ const USAGE = [
   "Usage: chdf <command> [options]",
   "",
   "Commands:",
-  "  init     [--dir <path>] [--url <url>] [--pull] [--type-name <name>] [--force] [--dry-run] [--json]",
+  "  init     [--dir <path>] [--url <url>] [--pull] [--type-name <name>] [--skills [--agent claude|cursor|codex|all]] [--force] [--dry-run] [--json]",
+  "  eval     <suite.json|suite.ts> [--snapshot <catalog.json>] [--model <module>] [--require-causal] [--allow-functions <f1,f2>] [--json]",
   "  pull     (--url <url> | --local | --ddl <schema.sql> | --file <path> | --s3/--r2/--gcs/--iceberg/--delta-lake/--source-url <url>) [--out <catalog.json>] [--types <d.ts> | --no-types | --types-dir <dir>] [--module <catalog.ts>] [--merge] [--watch [ms]] [--check] [--json]",
   "  diff     <a.json> <b.json> [--fail-on-diff] [--json]",
   "  migrate  --from <prev.json|url|ddl.sql> --to <next.json|url|ddl.sql> [--apply --url <ch> | --local] [--allow-destructive] [--json]",
@@ -1948,6 +1965,50 @@ const USAGE = [
   "  --user <u> (--password-stdin | --password <p>) | --user <u> --key <k> | --token-stdin | --token <t>",
 ].join("\n");
 
+type SkillAgent = "claude" | "cursor" | "codex";
+
+const SKILL_TARGETS: Readonly<Record<SkillAgent, { readonly rel: string; readonly label: string }>> = {
+  claude: { rel: ".claude/skills/chdf/SKILL.md", label: "Claude Code" },
+  cursor: { rel: ".cursor/skills/chdf/SKILL.md", label: "Cursor" },
+  codex: { rel: ".codex/skills/chdf/SKILL.md", label: "Codex" },
+};
+
+function buildAgentSkillMarkdown(agent: SkillAgent): string {
+  const host = SKILL_TARGETS[agent].label;
+  return `---
+name: chdf
+description: Build ClickHouse-native analytics with @chdf/chdf using fluent typed Frames, semantic models, sealed queries, checkCausal(), ledger(), guide(), and guardrailed MCP tools.
+---
+
+# chdf Skill (${host})
+
+Use \`@chdf/chdf\` instead of hand-concatenated ClickHouse SQL strings. One fluent TypeScript chain compiles to one deterministic, parameterized ClickHouse \`SELECT\`.
+
+## Core Workflow
+
+1. **Discover before coding.** Run \`npx @chdf/chdf guide\` (or call \`guide()\` / \`searchDocs()\` / \`help("wavg")\`) and pull schema snapshots with \`npx @chdf/chdf pull --url <url> --out catalog.json --module catalog.ts\`.
+2. **Parameterize values & quote identifiers (L8).** Never interpolate untrusted strings into SQL. Always pass runtime values via \`param("name")\` and bind them with \`.bind({ name })\` or sealed manifests.
+3. **Prefer semantic models for agentic queries.** Define governed dimensions, measures, relations, and \`RequestPolicy\` allow-lists/RLS predicates via \`createModel()\`, \`safeValidateRequest()\`, and \`fromRequest()\`.
+4. **Verify causality and proof ledger.** Inspect \`frame.roles()\`, \`frame.advise()\`, \`frame.checkCausal()\`, and \`frame.ledger()\` before trusting time-series metrics or backtests. Eliminate look-ahead violations and review any \`assumed\` / \`opaque\` ledger verdicts.
+5. **Evaluate & freeze production queries.**
+   - Run \`npx @chdf/chdf check <queries.ts> --require-causal\` for offline compilation and governance audits.
+   - Curate a Verified Query Repository (VQR) and gate CI with \`npx @chdf/chdf eval <vqr.json> --snapshot catalog.json --model model.ts\`.
+   - Freeze approved queries into content-addressed manifests with \`seal()\` / \`npx @chdf/chdf seal --target endpoints --server-param tenant_id\`, then serve them via \`createSealedHandler()\`.
+6. **Expose safely to agents via MCP & AI SDK tools.**
+   - Import from \`@chdf/chdf/mcp\` (zero runtime dependencies, zero \`core.gzip\` cost).
+   - Use \`createMcpHandler({ authorize, oauth })\` for per-tenant isolated HTTP hosting with RFC 9728 OAuth 2.1 metadata, MCP \`2026-07-28\`, safety \`annotations\`, \`prompts/list\`, and VQR tools (\`list_verified_queries\`, \`match_verified_query\`).
+   - Use \`toAiTools(target, { softScanRows, softScanBytes })\` for Vercel AI SDK v5/v6 and Mastra tools with Standard JSON Schema v1, compact \`toModelOutput()\`, and async \`needsApproval()\`.
+   - Run \`npx @chdf/chdf mcp --snapshot catalog.json --model model.ts --require-causal\` for local stdio MCP sessions.
+
+## ClickHouse-Native Idioms
+
+- Filter on sorting-key columns (\`frame.info()\`) first so granule pruning stays effective.
+- Leave \`query_safe_plan\` disabled unless explicitly needed (\`allowSafePlans: true\`, strict \`allowFunctions\`).
+- Keep \`core\` imports pure (L10): inspect SQL/IR/ledger synchronously via \`.sql()\`, \`.toIR()\`, \`.ledger()\`, and \`.checkCausal()\`.
+- Never bypass \`RequestPolicy.requiredFilters\` or pass client values into \`serverParams\`.
+`;
+}
+
 /** Programmatic entry point for the `chdf` CLI. Returns process exit code (`0` on success). */
 export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): Promise<number> {
   const [cmd, ...rest] = argv;
@@ -1973,6 +2034,83 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       }
       validateCommandFlags(cmd, flags, params, unknownShort, missingValues, invalidBools);
     }
+    if (cmd === "eval") {
+      const suitePath = positional[0];
+      if (!suitePath) fail("E-TYPE", "chdf eval requires a VQR / golden eval suite path: chdf eval <suite.json|suite.ts>.");
+      if (positional.length > 1) fail("E-TYPE", `chdf eval accepts one suite path (got ${positional.length}).`);
+      const asJson = flags["json"] === true;
+      const requireCausal = flags["require-causal"] === true;
+      const allowFunctionsRaw = strFlag(flags, "allow-functions");
+      const allowFunctions = allowFunctionsRaw
+        ? allowFunctionsRaw.split(",").map((s) => s.trim()).filter(Boolean)
+        : [];
+      const resolvedSnap = resolveCliSnapshot(flags);
+      const loadedSnap = resolvedSnap ? loadCliSnapshot(resolvedSnap) : undefined;
+      const cat = loadedSnap ? (catalog(loadedSnap) as Catalog) : undefined;
+
+      let loadedModel: SemanticModel<any, any> | undefined;
+      const modelPath = strFlag(flags, "model");
+      if (modelPath) {
+        const mod = await importUserModule(modelPath);
+        const candidate = (mod["model"] ?? mod["default"]) as Record<string, unknown> | undefined;
+        if (
+          !candidate ||
+          typeof candidate !== "object" ||
+          typeof candidate["describe"] !== "function" ||
+          typeof candidate["safeValidateRequest"] !== "function" ||
+          typeof candidate["request"] !== "function"
+        ) {
+          fail("E-TYPE", `Model module ${JSON.stringify(modelPath)} must export a SemanticModel (named \`model\` or default export).`);
+        }
+        loadedModel = candidate as unknown as SemanticModel<any, any>;
+      }
+
+      const absSuite = resolve(suitePath);
+      let rawSuite: unknown;
+      if (absSuite.toLowerCase().endsWith(".json")) {
+        rawSuite = JSON.parse(readFileSync(absSuite, "utf8")) as unknown;
+      } else {
+        const mod = await importUserModule(suitePath);
+        rawSuite = mod["verifiedQueries"] ?? mod["queries"] ?? mod["cases"] ?? mod["suite"] ?? mod["default"];
+      }
+      let entries: readonly VerifiedQueryEntry[];
+      if (Array.isArray(rawSuite)) {
+        entries = rawSuite as readonly VerifiedQueryEntry[];
+      } else if (rawSuite && typeof rawSuite === "object") {
+        const rec = rawSuite as Record<string, unknown>;
+        const arr = rec["verifiedQueries"] ?? rec["queries"] ?? rec["cases"];
+        if (!Array.isArray(arr)) {
+          fail("E-TYPE", `Eval suite ${JSON.stringify(suitePath)} must be an array or an object containing \`verifiedQueries\`, \`queries\`, or \`cases\`.`);
+        }
+        entries = arr as readonly VerifiedQueryEntry[];
+      } else {
+        fail("E-TYPE", `Eval suite ${JSON.stringify(suitePath)} must export an array of VerifiedQueryEntry items.`);
+      }
+
+      const results = evaluateVerifiedQueries(entries, {
+        ...(cat ? { catalog: cat } : {}),
+        ...(loadedModel ? { model: loadedModel } : {}),
+        allowFunctions,
+        requireCausal,
+      });
+      const passed = results.filter((r) => r.ok).length;
+      const failed = results.length - passed;
+      if (asJson) {
+        io.stdout(JSON.stringify({ ok: failed === 0, passed, failed, total: results.length, results }, jsonReplacer, 2));
+      } else {
+        const rows = results.map((r) => [
+          r.id,
+          r.ok ? "PASS" : "FAIL",
+          r.planHash ? r.planHash.slice(0, 12) : "-",
+          r.planHashMatch === null ? "-" : r.planHashMatch ? "match" : "mismatch",
+          r.causal === null ? "-" : r.causal.ok ? "ok" : "fail",
+          r.errors.join("; "),
+        ]);
+        io.stdout(formatAlignedTable(["id", "status", "planHash", "hashMatch", "causal", "notes"], rows));
+        io.stdout(`Evaluated ${results.length} verified query(ies): ${passed} passed, ${failed} failed.`);
+      }
+      return failed === 0 ? 0 : 1;
+    }
     if (cmd === "init") {
       if (positional.length > 1) {
         fail("E-TYPE", `chdf init accepts at most one directory argument (got ${positional.length}).`, {
@@ -1980,6 +2118,87 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         });
       }
       const targetDir = resolve(strFlag(flags, "dir") ?? positional[0] ?? ".");
+      const force = flags["force"] === true;
+      const dryRun = flags["dry-run"] === true;
+      const asJson = flags["json"] === true;
+
+      if (flags["skills"] === true) {
+        const rawAgent = strFlag(flags, "agent") ?? "all";
+        let agents: readonly SkillAgent[];
+        if (rawAgent === "all") agents = ["claude", "cursor", "codex"];
+        else if (rawAgent === "claude" || rawAgent === "cursor" || rawAgent === "codex") agents = [rawAgent];
+        else fail("E-TYPE", `Invalid --agent ${JSON.stringify(rawAgent)}; expected claude, cursor, codex, or all.`);
+
+        const skillTargets = agents.map((agent) => ({
+          agent,
+          rel: SKILL_TARGETS[agent].rel,
+          path: join(targetDir, SKILL_TARGETS[agent].rel),
+        }));
+        const existingSkills = skillTargets.filter((entry) => existsSync(entry.path));
+        if (existingSkills.length > 0 && !force) {
+          fail("E-TYPE", `Refusing to overwrite existing skill file(s) in ${targetDir}: ${existingSkills.map((e) => e.rel).join(", ")}.`, {
+            suggestion: "Pass --force to overwrite existing SKILL.md files or --dir <path> to write elsewhere.",
+          });
+        }
+        if (dryRun) {
+          if (asJson) {
+            io.stdout(
+              JSON.stringify(
+                {
+                  ok: true,
+                  dryRun: true,
+                  dir: targetDir,
+                  agent: rawAgent,
+                  files: skillTargets.map((entry) => ({
+                    agent: entry.agent,
+                    rel: entry.rel,
+                    path: entry.path,
+                    action: existsSync(entry.path) ? "overwrite" : "create",
+                  })),
+                },
+                jsonReplacer,
+                2,
+              ),
+            );
+            return 0;
+          }
+          io.stdout(
+            [
+              `Dry run (no skill files written) in ${targetDir}:`,
+              ...skillTargets.map((entry) => `  ${existsSync(entry.path) ? "overwrite" : "create"}  ${entry.path}`),
+            ].join("\n"),
+          );
+          return 0;
+        }
+        for (const entry of skillTargets) {
+          mkdirSync(dirname(entry.path), { recursive: true });
+          writeFileSync(entry.path, buildAgentSkillMarkdown(entry.agent), "utf8");
+        }
+        if (asJson) {
+          io.stdout(
+            JSON.stringify(
+              {
+                ok: true,
+                dryRun: false,
+                dir: targetDir,
+                agent: rawAgent,
+                files: skillTargets.map((entry) => entry.path),
+              },
+              jsonReplacer,
+              2,
+            ),
+          );
+          return 0;
+        }
+        io.stdout(
+          [
+            `Emitted ${skillTargets.length} chdf agent skill pack(s) in ${targetDir}:`,
+            ...skillTargets.map((entry) => `  wrote ${entry.rel}`),
+          ].join("\n"),
+        );
+        return 0;
+      }
+
       const rawUrl = strFlag(flags, "url") ?? process.env["CHDF_URL"] ?? "https://play.clickhouse.com";
       const url = rawUrl.replace(/\/+$/, "") || rawUrl;
       const isPlay = url === "https://play.clickhouse.com";
@@ -1988,10 +2207,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         fail("E-TYPE", `chdf init --type-name must be a valid non-reserved TypeScript identifier (got ${JSON.stringify(typeName)}).`);
       }
       const pulledAt = strFlag(flags, "now") ?? new Date().toISOString().replace(/\.\d+Z$/, "Z");
-      const force = flags["force"] === true;
-      const dryRun = flags["dry-run"] === true;
       const doPull = flags["pull"] === true;
-      const asJson = flags["json"] === true;
 
       const corePaths = [
         { rel: "catalog.ts", path: join(targetDir, "catalog.ts") },

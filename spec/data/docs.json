@@ -1807,6 +1807,16 @@
       "signature": "executeLlmToolCall(mcpOptions, call)",
       "example": "await executeLlmToolCall({ conn, model, policy }, toolCall)"
     },
+    "toAiTools": {
+      "summary": "Emit zero-dependency Vercel AI SDK v5/v6 and Mastra-compatible tool definitions with Standard JSON Schema `inputSchema`, `execute`, token-saving `toModelOutput`, and `needsApproval` scan gating (`@chdf/chdf/mcp`, decision 0244).",
+      "signature": "toAiTools(modelOrManifestOrOptions, { policy?, table?, tools?, softScanRows?, softScanBytes?, previewRows? }?)",
+      "example": "toAiTools(model, { conn, policy, softScanRows: 100_000 })"
+    },
+    "evaluateVerifiedQueries": {
+      "summary": "Validate Verified Query Repository (VQR) entries against a model or catalog, checking canonical IR compilation, pinned `planHash` equality, and `checkCausal()` invariants (`@chdf/chdf/mcp`, decision 0244).",
+      "signature": "evaluateVerifiedQueries(entries, { model?, catalog?, snapshot?, requireCausal?, allowSafePlans?, allowFunctions? })",
+      "example": "evaluateVerifiedQueries(vqrEntries, { model, requireCausal: true })"
+    },
     "defineTable": {
       "summary": "Define a ClickHouse table once as typed schema-as-code (`@chdf/chdf/ddl`, decision 0239), returning a queryable `Frame` with `.toDDL()`, `.toTableInfo()`, and `.tableDef`.",
       "signature": "defineTable({ database, name, columns, engine?, orderBy?, primaryKey?, partitionBy?, sampleBy?, ttl?, codecs?, defaults?, comments?, constraints?, indexes?, projections?, settings?, tableComment?, roles? })",
