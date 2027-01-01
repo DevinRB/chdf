@@ -22,12 +22,18 @@ import { buildDist, verifyDist } from "../tools/build.ts";
 const ROOT = resolve(import.meta.dirname, "..");
 const PKG_VERSION = (JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string }).version;
 
+const SUBPATHS_MANIFEST = (
+  JSON.parse(readFileSync(join(ROOT, "spec", "data", "subpaths.json"), "utf8")) as {
+    readonly subpaths: readonly { readonly subpath: string; readonly pack?: string; readonly kind: string }[];
+  }
+).subpaths;
+
 test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ESM, browser esbuild (with tree-shaking), CLI, TS 5.0, and TS 7.0", async () => {
   const built = await buildDist();
   assert.equal(built.sealedCompilerFree, true, "dist/sealed.js must carry zero compiler modules");
   assert.equal(built.sealedArrowFree, true, "dist/sealed.js must carry zero Arrow/Flechette modules");
   const verified = await verifyDist();
-  assert.equal(verified.subpathsChecked, 27, "verifyDist() must verify all 27 package.json subpath exports");
+  assert.equal(verified.subpathsChecked, SUBPATHS_MANIFEST.length, "verifyDist() must verify all package.json subpath exports in subpaths.json");
 
   const work = mkdtempSync(join(realpathSync(tmpdir()), "chdf-pack-smoke-"));
   try {
@@ -83,7 +89,7 @@ test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ES
     assert.equal(pkgJson.version, PKG_VERSION);
     assert.equal(Object.keys(pkgJson.dependencies ?? {}).length, 0, "zero runtime dependencies");
     assert.deepEqual(pkgJson.sideEffects, ["./dist/arrow.js", "./src/arrow.ts", "./dist/guide/packs.js", "./src/guide-packs.ts"]);
-    assert.deepEqual(Object.keys(pkgJson.exports ?? {}).sort(), [".", "./arrow", "./audience", "./chdb", "./contracts", "./ddl", "./guide", "./guide/packs", "./io", "./lake", "./mcp", "./mosaic", "./ossie", "./packs/analytics", "./packs/futures", "./packs/genai", "./packs/macro", "./packs/ops", "./packs/otel", "./packs/qf", "./parquet", "./react", "./receipt", "./seal", "./sealed", "./sources", "./ts-plugin"]);
+    assert.deepEqual(Object.keys(pkgJson.exports ?? {}).sort(), SUBPATHS_MANIFEST.map((s) => s.subpath).sort());
 
     // Verify auto-generated pack declarations preserve JSDoc, emit zero stray internal .d.ts files, and only import from ../contracts.js.
     for (const helper of ["_types.d.ts", "_cols.d.ts"]) {

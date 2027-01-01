@@ -4,7 +4,7 @@
 // Imported ONLY by `src/seal.ts` (`@chdf/chdf/seal`) — never by `src/index.ts` or `src/sealed.ts`.
 // Zero `node:*` imports, zero Arrow/Flechette imports; `lineageOf` and `planDiff` are 100% pure and synchronous (L10).
 
-import type { AnyFrame, Transport } from "../spec/contracts.ts";
+import type { AnyFrame, Plan as ContractPlan, PlanNode as ContractPlanNode, Transport } from "../spec/contracts.ts";
 import { ident } from "./classify.ts";
 import { connectionTransport } from "./connect.ts";
 import { fail } from "./errors.ts";
@@ -18,7 +18,7 @@ import { COMPILER_VERSION, quote, userName } from "./sql.ts";
 
 // ---- Public Types ------------------------------------------------------------------------------
 
-export type LineageInput = AnyFrame | Plan | PlanNode;
+export type LineageInput = AnyFrame | ContractPlan | ContractPlanNode;
 
 export interface LineageSource {
   readonly kind: "table" | "view" | "inline" | "rawQuery";

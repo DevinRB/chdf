@@ -25,6 +25,19 @@ import { isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
 import { fail } from "./errors.ts";
 import { takes } from "./takes.ts";
 
+export type {
+  SealedInfiniteQueryConfig,
+  SealedInfiniteQueryOptions,
+  SealedOptionalAliases,
+  SealedQueryKey,
+  SealedQueryOptions,
+  SealedQueryOptionsExtras,
+  SealedQueryRunner,
+  SealedResource,
+  SealedResourceStatus,
+  SealedTypedInfiniteQueryConfig,
+};
+
 const FORBIDDEN_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
 
 function isPlainRecord(v: unknown): v is Record<string, unknown> {

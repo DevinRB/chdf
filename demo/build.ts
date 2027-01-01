@@ -20,34 +20,29 @@ const DEMO_DIST = resolve(DEMO, "dist");
 const DEMO_ASSETS = resolve(DEMO_DIST, "assets");
 const MONACO_VS = resolve(DEMO, "node_modules/monaco-editor/esm/vs");
 
-const CHDF_ENTRY_MAP: Readonly<Record<string, string>> = {
-  chdf: resolve(ROOT, "src/index.ts"),
-  "chdf/arrow": resolve(ROOT, "src/arrow.ts"),
-  "chdf/audience": resolve(ROOT, "src/audience.ts"),
-  "chdf/contracts": resolve(ROOT, "src/contracts-odcs.ts"),
-  "chdf/contracts-odcs": resolve(ROOT, "src/contracts-odcs.ts"),
-  "chdf/ddl": resolve(ROOT, "src/ddl.ts"),
-  "chdf/guide": resolve(ROOT, "src/guide.ts"),
-  "chdf/guide/packs": resolve(ROOT, "src/guide-packs.ts"),
-  "chdf/io": resolve(ROOT, "src/io.ts"),
-  "chdf/lake": resolve(ROOT, "src/lake.ts"),
-  "chdf/mcp": resolve(ROOT, "src/mcp.ts"),
-  "chdf/mosaic": resolve(ROOT, "src/mosaic.ts"),
-  "chdf/ossie": resolve(ROOT, "src/ossie.ts"),
-  "chdf/packs/qf": resolve(ROOT, "src/packs/qf.ts"),
-  "chdf/packs/otel": resolve(ROOT, "src/packs/otel.ts"),
-  "chdf/packs/macro": resolve(ROOT, "src/packs/macro.ts"),
-  "chdf/packs/futures": resolve(ROOT, "src/packs/futures.ts"),
-  "chdf/packs/analytics": resolve(ROOT, "src/packs/analytics.ts"),
-  "chdf/packs/genai": resolve(ROOT, "src/packs/genai.ts"),
-  "chdf/packs/ops": resolve(ROOT, "src/packs/ops.ts"),
-  "chdf/parquet": resolve(ROOT, "src/parquet.ts"),
-  "chdf/react": resolve(ROOT, "src/react.ts"),
-  "chdf/receipt": resolve(ROOT, "src/receipt.ts"),
-  "chdf/seal": resolve(ROOT, "src/seal.ts"),
-  "chdf/sealed": resolve(ROOT, "src/sealed.ts"),
-  "chdf/sources": resolve(ROOT, "src/sources.ts"),
-};
+interface SubpathsManifestEntry {
+  readonly subpath: string;
+  readonly src: string;
+  readonly distDts: string;
+  readonly demo: boolean;
+  readonly demoAliases?: readonly string[];
+}
+
+const SUBPATHS_MANIFEST = (
+  JSON.parse(readFileSync(resolve(ROOT, "spec/data/subpaths.json"), "utf8")) as {
+    readonly subpaths: readonly SubpathsManifestEntry[];
+  }
+).subpaths;
+
+const CHDF_ENTRY_MAP: Readonly<Record<string, string>> = Object.fromEntries(
+  SUBPATHS_MANIFEST.filter((sp) => sp.demo).flatMap((sp) => {
+    const bareKey = sp.subpath === "." ? "chdf" : `chdf/${sp.subpath.slice(2)}`;
+    const absSrc = resolve(ROOT, sp.src);
+    const pairs: [string, string][] = [[bareKey, absSrc]];
+    for (const alias of sp.demoAliases ?? []) pairs.push([alias, absSrc]);
+    return pairs;
+  }),
+);
 
 /** Resolve bare `"chdf"` / `"chdf/*"` imports directly to `src/` so every import shares one singleton graph. */
 const chdfAliasPlugin: Plugin = {
@@ -88,39 +83,18 @@ const chdfAliasPlugin: Plugin = {
   },
 };
 
-/** Rewrite relative `"./contracts.js"` / `"../contracts.js"` specifiers so Monaco resolves `.d.ts` under any ModuleResolutionKind. */
+/** Rewrite relative `"./*.js"` / `"../*.js"` specifiers so Monaco resolves `.d.ts` under any ModuleResolutionKind. */
 function normalizeDtsImports(content: string): string {
-  return content.replace(/(from\s+["'])(\.\.?\/contracts)\.js(["'])/g, "$1$2$3");
+  return content.replace(/(from\s+["'])(\.\.?\/[A-Za-z0-9_./-]+)\.js(["'])/g, "$1$2$3");
 }
 
 function generateExtraLibs(): { readonly outPath: string; readonly count: number; readonly bytes: number } {
   const entries: readonly (readonly [uri: string, srcPath: string])[] = [
     ["file:///node_modules/chdf/contracts.d.ts", resolve(DIST, "contracts.d.ts")],
-    ["file:///node_modules/chdf/index.d.ts", resolve(DIST, "index.d.ts")],
-    ["file:///node_modules/chdf/arrow.d.ts", resolve(DIST, "arrow.d.ts")],
-    ["file:///node_modules/chdf/audience.d.ts", resolve(DIST, "audience.d.ts")],
-    ["file:///node_modules/chdf/contracts-odcs.d.ts", resolve(DIST, "contracts-odcs.d.ts")],
-    ["file:///node_modules/chdf/ddl.d.ts", resolve(DIST, "ddl.d.ts")],
-    ["file:///node_modules/chdf/io.d.ts", resolve(DIST, "io.d.ts")],
-    ["file:///node_modules/chdf/lake.d.ts", resolve(DIST, "lake.d.ts")],
-    ["file:///node_modules/chdf/mcp.d.ts", resolve(DIST, "mcp.d.ts")],
-    ["file:///node_modules/chdf/mosaic.d.ts", resolve(DIST, "mosaic.d.ts")],
-    ["file:///node_modules/chdf/ossie.d.ts", resolve(DIST, "ossie.d.ts")],
-    ["file:///node_modules/chdf/parquet.d.ts", resolve(DIST, "parquet.d.ts")],
-    ["file:///node_modules/chdf/packs/qf.d.ts", resolve(DIST, "packs/qf.d.ts")],
-    ["file:///node_modules/chdf/packs/otel.d.ts", resolve(DIST, "packs/otel.d.ts")],
-    ["file:///node_modules/chdf/packs/macro.d.ts", resolve(DIST, "packs/macro.d.ts")],
-    ["file:///node_modules/chdf/packs/futures.d.ts", resolve(DIST, "packs/futures.d.ts")],
-    ["file:///node_modules/chdf/packs/analytics.d.ts", resolve(DIST, "packs/analytics.d.ts")],
-    ["file:///node_modules/chdf/packs/genai.d.ts", resolve(DIST, "packs/genai.d.ts")],
-    ["file:///node_modules/chdf/packs/ops.d.ts", resolve(DIST, "packs/ops.d.ts")],
-    ["file:///node_modules/chdf/react.d.ts", resolve(DIST, "react.d.ts")],
-    ["file:///node_modules/chdf/receipt.d.ts", resolve(DIST, "receipt.d.ts")],
-    ["file:///node_modules/chdf/seal.d.ts", resolve(DIST, "seal.d.ts")],
-    ["file:///node_modules/chdf/sealed.d.ts", resolve(DIST, "sealed.d.ts")],
-    ["file:///node_modules/chdf/sources.d.ts", resolve(DIST, "sources.d.ts")],
-    ["file:///node_modules/chdf/guide.d.ts", resolve(DIST, "guide.d.ts")],
-    ["file:///node_modules/chdf/guide/packs.d.ts", resolve(DIST, "guide/packs.d.ts")],
+    ...SUBPATHS_MANIFEST.filter((sp) => sp.demo).map((sp) => {
+      const rel = sp.distDts.replace(/^dist\//, "");
+      return [`file:///node_modules/chdf/${rel}`, resolve(DIST, rel)] as const;
+    }),
     ["file:///playground.catalog.d.ts", resolve(DEMO, "catalog/playground.catalog.d.ts")],
   ];
 
@@ -247,30 +221,7 @@ async function emitStandaloneHtml(): Promise<{ readonly outPath: string; readonl
 
 const REQUIRED_DIST_DTS: readonly string[] = [
   "contracts.d.ts",
-  "index.d.ts",
-  "arrow.d.ts",
-  "audience.d.ts",
-  "contracts-odcs.d.ts",
-  "ddl.d.ts",
-  "io.d.ts",
-  "lake.d.ts",
-  "mcp.d.ts",
-  "mosaic.d.ts",
-  "ossie.d.ts",
-  "parquet.d.ts",
-  "packs/qf.d.ts",
-  "packs/otel.d.ts",
-  "packs/macro.d.ts",
-  "packs/futures.d.ts",
-  "packs/analytics.d.ts",
-  "packs/genai.d.ts",
-  "packs/ops.d.ts",
-  "react.d.ts",
-  "seal.d.ts",
-  "sealed.d.ts",
-  "sources.d.ts",
-  "guide.d.ts",
-  "guide/packs.d.ts",
+  ...SUBPATHS_MANIFEST.filter((sp) => sp.demo).map((sp) => sp.distDts.replace(/^dist\//, "")),
 ];
 
 function collectFilesRecursive(dir: string, out: string[] = []): string[] {

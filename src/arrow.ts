@@ -24,7 +24,8 @@ import type {
   ResultMeta,
   Table,
 } from "../spec/contracts.ts";
-import { registerArrowCodec, type ArrowCodec } from "./codec.ts";
+import { registerArrowCodec, type ArrowBatchDecoder, type ArrowCodec, type ArrowRowCounter } from "./codec.ts";
+export type { ArrowBatchDecoder, ArrowCodec, ArrowRowCounter };
 import { decodeLz4Frame, decodeZstd } from "./compress.ts";
 import { ChdfError, fail } from "./errors.ts";
 import {

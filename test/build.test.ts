@@ -243,3 +243,52 @@ test("L10 [fixture]: synchronous manifest migration and HMAC-SHA256 signing/veri
     Math.random = saved.random;
   }
 });
+
+test("L17, L20 [fixture]: verifyDtsParity catches missing union members, unknown widening, missing/extra exported types, and arity drift", async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { verifyDtsParity } = await import("../tools/build.ts");
+
+  const dir = mkdtempSync(join(tmpdir(), "chdf-dts-parity-test-"));
+  try {
+    const raw = join(dir, "raw.d.ts");
+    const good = join(dir, "good.d.ts");
+    const bad = join(dir, "bad.d.ts");
+    const baseSrc = [
+      `export type ObjectFormat = "Parquet" | "CSV" | "Vortex";`,
+      `export interface CatalogDiff { readonly added: readonly string[]; }`,
+      `export interface MigrationPlan { readonly diff: CatalogDiff; }`,
+      `export interface ExtraOk { readonly id: string; }`,
+      `export declare function analyzeFormula(a: string, b: number, c?: boolean): string[];`,
+      `export {};`,
+    ].join("\n");
+    writeFileSync(raw, baseSrc, "utf8");
+    writeFileSync(good, baseSrc, "utf8");
+    writeFileSync(
+      bad,
+      [
+        `export type ObjectFormat = "Parquet" | "CSV";`,
+        `export interface CatalogDiff { readonly added: readonly string[]; }`,
+        `export interface MigrationPlan { readonly diff: unknown; }`,
+        `export interface PhantomLeak { readonly x: number; }`,
+        `export declare function analyzeFormula(a: string, b: number): string[];`,
+        `export {};`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    const ok = verifyDtsParity([{ label: "good", rawDts: raw, distDts: good }]);
+    assert.deepEqual(ok.problems, []);
+
+    const drift = verifyDtsParity([{ label: "bad", rawDts: raw, distDts: bad }]).problems.join("\n");
+    assert.match(drift, /literal union "ObjectFormat" drifted/);
+    assert.match(drift, /property "MigrationPlan\.diff" widened to unknown/);
+    assert.match(drift, /missing type exports in dist \.d\.ts: \[ExtraOk\]/);
+    assert.match(drift, /extra type exports in dist \.d\.ts: \[PhantomLeak\]/);
+    assert.match(drift, /value "analyzeFormula" call signature arities drifted/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

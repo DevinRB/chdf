@@ -8,7 +8,6 @@ import {
   parquetMetadataAsync,
   parquetRead,
   parquetSchema,
-  type AsyncBuffer,
   type Compressors,
   type FileMetaData,
   type KeyValue,
@@ -47,7 +46,25 @@ import { isPlainObject } from "./takes.ts";
 
 // ---- Public types -----------------------------------------------------------
 
-export type { AsyncBuffer };
+/** Structural byte-slice buffer interface (compatible with `hyparquet`'s `AsyncBuffer`). */
+export interface AsyncBuffer {
+  readonly byteLength: number;
+  slice(start: number, end?: number): ArrayBuffer | Promise<ArrayBuffer>;
+}
+
+/** Structural Parquet block compressor map (zero `hyparquet` import in `.d.ts`). */
+export type ParquetCompressors = Readonly<Record<string, ((input: Uint8Array, outputLength: number) => Uint8Array) | undefined>>;
+
+/** Structural view of the raw parsed Parquet `FileMetaData` footer (pass back via `options.metadata`). */
+export interface ParquetRawMetadata {
+  readonly version: number;
+  readonly schema: readonly Record<string, any>[];
+  readonly num_rows: bigint;
+  readonly row_groups: readonly Record<string, any>[];
+  readonly key_value_metadata?: readonly { readonly key: string; readonly value?: string }[];
+  readonly created_by?: string;
+  readonly metadata_length: number;
+}
 
 export type ParquetSource = Uint8Array | ArrayBuffer | ArrayBufferView | string | AsyncBuffer;
 
@@ -101,8 +118,8 @@ export interface ParquetFileMetadata {
   readonly keyValueMetadata?: Readonly<Record<string, string>>;
   readonly columns: readonly ParquetColumnMeta[];
   readonly rowGroups: readonly ParquetRowGroupMeta[];
-  /** Underlying `hyparquet` metadata object (pass back via `options.metadata` to skip footer re-read). */
-  readonly raw: FileMetaData;
+  /** Underlying parsed Parquet footer metadata (pass back via `options.metadata` to skip footer re-read). */
+  readonly raw: ParquetRawMetadata;
 }
 
 export interface ParquetWriteOptions {
@@ -125,7 +142,7 @@ export interface ParquetWriteOptions {
  * Built-in `UNCOMPRESSED` and `SNAPPY` are supplied by `hyparquet`; `ZSTD`, `LZ4_RAW`,
  * `LZ4`, and `GZIP` (RFC 1952) are decoded synchronously via `src/compress.ts`.
  */
-export const PARQUET_COMPRESSORS: Compressors = Object.freeze({
+export const PARQUET_COMPRESSORS: ParquetCompressors = Object.freeze({
   ZSTD: (input: Uint8Array, outputLength: number): Uint8Array => decodeZstd(input, outputLength),
   LZ4_RAW: (input: Uint8Array, outputLength: number): Uint8Array => decodeLz4Block(input, outputLength),
   LZ4: (input: Uint8Array, outputLength: number): Uint8Array => decodeLz4Hadoop(input, outputLength),
@@ -820,7 +837,7 @@ export async function readParquet(
   if (colNames.length > 0 && rowStart < Math.min(rowEnd, fileMeta.numRows)) {
     const { readFile, readMetadata } = await prepareReadInputs(
       asyncBuf,
-      fileMeta.raw,
+      fileMeta.raw as unknown as FileMetaData,
       colNames,
       rowStart,
       rowEnd,
@@ -835,7 +852,7 @@ export async function readParquet(
         rowEnd,
         rowFormat: "object",
         utf8: true,
-        compressors: PARQUET_COMPRESSORS,
+        compressors: PARQUET_COMPRESSORS as Compressors,
         parsers: {
           dateFromDays: (days: number): number => days,
           timestampFromMilliseconds: (millis: bigint): bigint => millis,

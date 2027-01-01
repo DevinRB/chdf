@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { ChdfError, t, tableRef } from "../src/index.ts";
 import { fixFor } from "../src/errors.ts";
 import { BUILTINS } from "../src/expr.ts";
-import { type ErrorsFile, type FixesFile, type FunctionsFile, type ReductionsFile, type VerbsFile, errorsProblems, fixesProblems, fixesTable, functionsProblems, functionsTable, opaqueProblems, reductionCells, reductionsProblems, typeCells, typesProblems, typesTable, verbsProblems } from "../tools/data.ts";
+import { type ErrorsFile, type FixesFile, type FunctionsFile, type PackDocsFile, type ReductionsFile, type SubpathsFile, type VerbsFile, errorsProblems, fixesProblems, fixesTable, functionsProblems, functionsTable, opaqueProblems, packDocsProblems, reductionCells, reductionsProblems, subpathsProblems, typeCells, typesProblems, typesTable, verbsProblems } from "../tools/data.ts";
 import { xrefProblems } from "../tools/xref.ts";
 
 const root = new URL("../", import.meta.url);
@@ -372,3 +372,37 @@ test("§13: ChdfError defaults to the errors.json fix unless the throw site give
   assert.equal(exact.suggestion, 'Did you mean "price"?');
   assert.ok(!exact.message.includes(errors.codes["E-NAME"]!.fix));
 });
+
+test("L17, L20 [fixture]: subpaths.json and pack-docs.json stay 1:1 with package.json, docs/semver.md, src/guide.ts, and src/packs/*.ts", () => {
+  const subpaths = file<SubpathsFile>("subpaths.json");
+  const packDocs = file<PackDocsFile>("pack-docs.json");
+  const pkgText = read("package.json");
+  const semverMd = read("docs/semver.md");
+  const guideSrc = read("src/guide.ts");
+
+  assert.deepEqual(subpathsProblems(subpaths, pkgText, semverMd, guideSrc), []);
+  assert.deepEqual(packDocsProblems(packDocs, subpaths, read), []);
+
+  // Drift: missing export in subpaths.json
+  const dropped = { ...subpaths, subpaths: subpaths.subpaths.slice(1) };
+  assert.match(subpathsProblems(dropped, pkgText, semverMd, guideSrc).join("\n"), /package\.json: export \. is missing from spec\/data\/subpaths\.json/);
+
+  // Drift: stability tier mismatch in docs/semver.md
+  const flipped = {
+    ...subpaths,
+    subpaths: subpaths.subpaths.map((sp) => (sp.subpath === "./io" ? { ...sp, tier: "experimental" as const } : sp)),
+  };
+  assert.match(subpathsProblems(flipped, pkgText, semverMd, guideSrc).join("\n"), /docs\/semver\.md: experimental subpath @chdf\/chdf\/io missing from ### Experimental section/);
+
+  // Drift: missing subpath in src/guide.ts
+  assert.match(subpathsProblems(subpaths, pkgText, semverMd, guideSrc.replace("@chdf/chdf/receipt, ", "")).join("\n"), /src\/guide\.ts: missing subpath @chdf\/chdf\/receipt/);
+
+  // Drift: missing or extra pack export in pack-docs.json
+  const { "qf.sharpe": _removed, ...restPacks } = packDocs.packs;
+  assert.match(packDocsProblems({ ...packDocs, packs: restPacks }, subpaths, read).join("\n"), /pack-docs\.json: missing entry for pack export qf\.sharpe/);
+  assert.match(
+    packDocsProblems({ ...packDocs, packs: { ...packDocs.packs, "qf.nonexistent": { summary: "Fake.", signature: "qf.nonexistent()" } } }, subpaths, read).join("\n"),
+    /pack-docs\.json: unknown entry qf\.nonexistent not exported by src\/packs\/\*\.ts/,
+  );
+});
+

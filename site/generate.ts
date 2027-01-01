@@ -149,6 +149,18 @@ const PACK_META: Readonly<
   },
 };
 
+const SUBPATHS_DATA = JSON.parse(readFileSync(resolve(ROOT, "spec/data/subpaths.json"), "utf8")) as {
+  readonly subpaths: readonly {
+    readonly subpath: string;
+    readonly tier: "stable" | "experimental";
+    readonly runtime: string;
+    readonly role: string;
+    readonly budgetKey?: string;
+    readonly defaultSize?: string;
+    readonly summary: string;
+  }[];
+};
+
 const SUBPATH_META: Readonly<
   Record<
     string,
@@ -161,202 +173,19 @@ const SUBPATH_META: Readonly<
       readonly summary: string;
     }
   >
-> = {
-  ".": {
-    stability: "Stable",
-    runtime: "Node 22.18+, Browsers, Edge",
-    role: "Core DSL, SQL compiler, Arrow/LZ4, Semantic Layer v2, toLocal",
-    budgetKey: "core.typical.gzip",
-    summary:
-      "Core typed query DSL (`Frame`, `Expr`, `Agg`, `.after(cursor)`, `encodeCursor`/`decodeCursor`), SQL compiler (`compiled.format()`), `connect()` (with `.insert()` & `.exec()`), `ArrowStream` + LZ4/Zstd codec, Semantic Layer v2 (`createModel`, `summarize`, `rollup`, `fromRequest`), `toLocal`, `toSource`/`parseSource`, `ts`, `exact`, and causal/role verification.",
-  },
-  "./sealed": {
-    stability: "Stable",
-    runtime: "Browsers, Edge, Node 22.18+",
-    role: "Compiler-free sealed client, cursors & JSON/NDJSON Web-Fetch gateway",
-    budgetKey: "sealed.gzip",
-    summary:
-      "Compiler-free, Arrow-free, Node-free runtime for verified `1.0` / `1.1` (and migrated `0.5`) manifests, HMAC-SHA256 / Ed25519 signature checks (`verifyKey` / `publicKey`), lossless `encodeCursor`/`decodeCursor`, incremental `RowBinary` `SealedClient.stream()`, and zero-dependency Web-Fetch server gateway (`createSealedHandler` with JSON/NDJSON REST negotiation, `cors`, `cacheableGet`, `maxResponseBytes`).",
-  },
-  "./arrow": {
-    stability: "Stable",
-    runtime: "Browsers, Edge, Node 22.18+",
-    role: "Standalone ArrowStream codec + LZ4/Zstd for sealed",
-    budgetKey: "arrow.gzip",
-    summary:
-      "Standalone `ArrowStream` codec (`@uwdata/flechette`) with framing checks and pure-TS LZ4 & Zstd decompression for opting `@chdf/chdf/sealed` into Arrow without pulling the compiler.",
-  },
-  "./seal": {
-    stability: "Stable",
-    runtime: "Node 22.18+, Edge, Browsers",
-    role: "Build-time sealing, Incremental/Refreshable MVs & Backfills",
-    defaultSize: "build-time",
-    summary:
-      "Build-time sealing (`seal`, `pruneHashes`, `sealedTypesOf`) emitting `1.0` / `1.1` manifests, single or multi-target (`targets`) artifacts (`handlers`, `endpoints`, `views`, `direct`, `mv`), and detached `signature` / `endpointsSignature`, plus offline incremental `AggregatingMergeTree` & Refreshable `MergeTree` MV synthesis (`synthesizeMv`) and partition-chunked backfill plans (`synthesizeBackfill`).",
-  },
-  "./guide": {
-    stability: "Stable",
-    runtime: "Node 22.18+, Browsers, Edge",
-    role: "Programmatic DSL reference (guide, help, searchDocs)",
-    budgetKey: "guide.gzip",
-    summary: "Programmatic DSL reference (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs`) rendered from `spec/data/` with zero bytes in core `@chdf/chdf`.",
-  },
-  "./guide/packs": {
-    stability: "Stable",
-    runtime: "Node 22.18+, Browsers, Edge",
-    role: "Registers all 7 domain packs into guide() & help()",
-    defaultSize: "optional catalog",
-    summary: "Optional pack documentation catalog registering all 7 domain packs (`qf`, `macro`, `futures`, `otel`, `analytics`, `genai`, `ops`) into `@chdf/chdf/guide`.",
-  },
-  "./packs/qf": {
-    stability: "Experimental",
-    runtime: "Node 22.18+, Browsers, Edge",
-    role: "Black-Scholes Greeks, IV/YTM solvers, vol, credit, portfolio",
-    budgetKey: "packs.qf.gzip",
-    summary: PACK_META.qf!.intro,
-  },
-  "./packs/macro": {
-    stability: "Experimental",
-    runtime: "Node 22.18+, Browsers, Edge",
-    role: "Bitemporal vintages, macro regimes, debt dynamics, FedWatch, FX",
-    budgetKey: "packs.macro.gzip",
-    summary: PACK_META.macro!.intro,
-  },
-  "./packs/futures": {
-    stability: "Experimental",
-    runtime: "Node 22.18+, Browsers, Edge",
-    role: "Term structure, roll yield, CME spreads, SOFR/CTD basis, COT",
-    budgetKey: "packs.futures.gzip",
-    summary: PACK_META.futures!.intro,
-  },
-  "./packs/otel": {
-    stability: "Experimental",
-    runtime: "Node 22.18+, Browsers, Edge",
-    role: "RED metrics, latency quantiles, SLO budgets, counterRate & histograms",
-    budgetKey: "packs.otel.gzip",
-    summary: PACK_META.otel!.intro,
-  },
-  "./packs/analytics": {
-    stability: "Experimental",
-    runtime: "Node 22.18+, Browsers, Edge",
-    role: "windowFunnel, cohort retention, sessionize, DAU/MAU, userPaths & cohortLtv",
-    budgetKey: "packs.analytics.gzip",
-    summary: PACK_META.analytics!.intro,
-  },
-  "./packs/genai": {
-    stability: "Experimental",
-    runtime: "Node 22.18+, Browsers, Edge",
-    role: "GenAI span attrs, token usage, cost, TTFT/TPS, retrieval & conversations",
-    budgetKey: "packs.genai.gzip",
-    summary: PACK_META.genai!.intro,
-  },
-  "./packs/ops": {
-    stability: "Experimental",
-    runtime: "Node 22.18+, Browsers, Edge",
-    role: "Diagnostics over query_log, parts, mutations, replicas, caches & dicts",
-    budgetKey: "packs.ops.gzip",
-    summary: PACK_META.ops!.intro,
-  },
-  "./ts-plugin": {
-    stability: "Experimental",
-    runtime: "Node 22.18+ (`tsserver` 5.x/6.x)",
-    role: "TypeScript LS plugin for schema cards, completions & Quick Fixes",
-    defaultSize: "IDE plugin",
-    summary:
-      "TypeScript Language Service plugin (ESM & CJS) providing schema-card hovers, `expr`/`where` completions, diagnostics, `Cmd+.` Quick Fixes, semantic tokens, inlay hints, and live-reloading `catalog.json` function docs.",
-  },
-  "./chdb": {
-    stability: "Experimental",
-    runtime: "Node 22.18+ (optional peer `chdb`)",
-    role: "Embedded in-process ClickHouse transport via optional peer chdb",
-    defaultSize: "optional peer",
-    summary: "Embedded in-process ClickHouse transport (`createChdbTransport`, `connectLocal` with `.loadTable()`, `.seedCatalog()`, `.file()`, `.s3()`, `.sqlite()`, `.insert()`, `.exec()`, `.refresh()`) via optional peer dependency `chdb` for zero-server local analytics.",
-  },
-  "./sources": {
-    stability: "Experimental",
-    runtime: "Node 22.18+, Browsers, Edge",
-    role: "L8-safe file, url, s3, sqlite, iceberg, fromDdl & fromStandardSchema",
-    defaultSize: "optional subpath",
-    summary: "L8-safe, schema-discovering external file, object-storage, and federated database builders (`file`, `url`, `s3`, `r2`, `s3Tables`, `catalogTable`, `icebergS3`, `sqlite`, `postgres`, `mysql`, `iceberg`, `deltaLake`, `*Expr`, `openSource`, `describeSource`, `snapshotFromSource`), plus offline schema hydration (`fromDdl`, `fromStandardSchema`, `moduleOf`, `typesOf`, `typesDirOf`).",
-  },
-  "./io": {
-    stability: "Experimental",
-    runtime: "Browsers, Edge, Node 22.18+",
-    role: "Pure synchronous CSV, TSV, JSON, NDJSON, Arrow & JSON Schema I/O",
-    defaultSize: "optional subpath",
-    summary: "Pure synchronous (`L10`) client-side Table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`, `toMarkdown`, `toSerializableRows`, `toJsonSchema`) with static type inference for `toLocal()`, lossless export, and JSON Schema emission.",
-  },
-  "./mcp": {
-    stability: "Experimental",
-    runtime: "Node 22.18+, Browsers, Edge",
-    role: "Guardrailed MCP JSON-RPC 2.0 server & OpenAI/Anthropic/Gemini tool adapters",
-    defaultSize: "optional subpath",
-    summary: "Zero-dependency MCP JSON-RPC 2.0 server (`createMcpServer`, `serveMcpStdio`, `createMcpHandler`) and LLM function-calling adapters (`toLlmTools`, `executeLlmToolCall`) with RequestPolicy, causal checks, scan budgets, redaction, and safe-by-default IR execution (`chdf mcp`).",
-  },
-  "./ddl": {
-    stability: "Experimental",
-    runtime: "Node 22.18+, Browsers, Edge",
-    role: "Schema-as-code DDL definitions, migrations & local catalog seeding",
-    defaultSize: "optional subpath",
-    summary: "Zero-dependency schema-as-code DDL builders (`defineTable`, `snapshotFromTables`), L8-quoted migration planner (`planMigration`), Cloud-to-local engine mapper (`mapToLocalEngine`, `snapshotToDdl`), and sequential catalog seeder (`seedCatalog`, `executeDdlStatements`) paired with `chdf migrate` and `chdf seed`.",
-  },
-  "./react": {
-    stability: "Experimental",
-    runtime: "Node 22.18+, Browsers, Edge",
-    role: "Zero-dependency React / TanStack Query / SWR / Suspense adapters",
-    defaultSize: "optional subpath",
-    summary: "Pure structural descriptor factories compatible with `@tanstack/react-query` v5, SWR, and React 19 `use()` (`sealedQueryKey`, `sealedQueryOptions`, `sealedInfiniteQueryOptions`, `createSealedResource`) with zero React runtime dependency.",
-  },
-  "./parquet": {
-    stability: "Experimental",
-    runtime: "Browsers, Edge, Node 22.18+",
-    role: "Zero-dependency Parquet reader/writer + HTTP Range pruning",
-    defaultSize: "optional (~63 kB gz)",
-    summary: "Pure-JS Parquet reader and writer (`readParquet`, `readParquetMetadata`, `parquetToLocal`, `writeParquet`) supporting HTTP Range pruning with `HEAD` 403 fallback, Web `DecompressionStream(\"gzip\")` async pass, LZ4/Zstd via shared codec, and zero runtime dependencies.",
-  },
-  "./mosaic": {
-    stability: "Experimental",
-    runtime: "Browsers, Edge, Node 22.18+",
-    role: "Mosaic hybrid pre-agg connector, URL state & zero-CDN Explore UI",
-    defaultSize: "optional subpath",
-    summary: "Zero-dependency structural `@uwdata/mosaic-core` connector and hybrid pre-aggregated cube (`createHybridPreaggConnector`, honoring `Measure.kind`), pure URL state serialization (`requestToSearchParams`, `searchParamsToRequest`), and zero-CDN CSP-safe Tufte-slate Explore UI handler (`createExploreHandler`).",
-  },
-  "./ossie": {
-    stability: "Experimental",
-    runtime: "Browsers, Edge, Node 22.18+",
-    role: "Bidirectional Apache Ossie / OSI semantic model converter",
-    defaultSize: "optional subpath",
-    summary: "Zero-dependency, pure synchronous bidirectional Apache Ossie / Open Semantic Interchange (`fromOssie`, `toOssie`) converter mapping datasets, dimensions, time dimensions, measure roles, relationships, and metadata.",
-  },
-  "./contracts": {
-    stability: "Experimental",
-    runtime: "Browsers, Edge, Node 22.18+",
-    role: "ODCS v3.2 data contracts & single-SELECT vectorized checks",
-    defaultSize: "optional subpath",
-    summary: "Zero-dependency Open Data Contract Standard v3.2 converter (`fromOdcs`, `toOdcs`) and single-`SELECT` vectorized data checks (`compileDataChecks`, `runDataChecks`: null-rate, uniqueness, range, regex, `quantileTDigest`, `welchTTest`, `mannWhitneyUTest`).",
-  },
-  "./audience": {
-    stability: "Experimental",
-    runtime: "Browsers, Edge, Node 22.18+",
-    role: "Provenance-linked HTML reports & <chdf-explore> Web Component",
-    defaultSize: "optional subpath",
-    summary: "Zero-dependency audience views (`defineAudienceView`, `renderAudienceHtml`) emitting zero-CDN, CSP-strict Tufte-slate HTML with clickable provenance drawers, plus SSR-safe `<chdf-explore>` Shadow-DOM Custom Element (`defineChdfExploreElement`).",
-  },
-  "./lake": {
-    stability: "Experimental",
-    runtime: "Browsers, Edge, Node 22.18+",
-    role: "Pure-JS Apache Iceberg v1–v3 reader & adaptive ClickHouse escalation",
-    defaultSize: "optional subpath",
-    summary: "Pure-JS edge/browser Apache Iceberg v1–v3 engine (`openIcebergTable`, `adaptiveExecute`) over HTTP Range with REST catalog + WebCrypto SigV4 auth, time travel, manifest/partition/row-group pruning, and transparent ClickHouse `icebergS3()`/`s3Tables()` escalation.",
-  },
-  "./receipt": {
-    stability: "Experimental",
-    runtime: "Browsers, Edge, Node 22.18+",
-    role: "Cryptographic analytical receipts & hash-chained audit ledger",
-    defaultSize: "optional subpath",
-    summary: "Pure-TS, zero-dependency cryptographic analytical receipts (`createReceipt`, `verifyReceipt`, `verifyReceiptChain`, `createReceiptLedger`, WebCrypto Ed25519 async variants, and canonical JSON hashing) paired with opt-in MCP audit receipts (`chdf://receipts/chain`) and `chdf verify-receipt`.",
-  },
-};
+> = Object.fromEntries(
+  SUBPATHS_DATA.subpaths.map((sp) => [
+    sp.subpath,
+    {
+      stability: sp.tier === "stable" ? "Stable" : "Experimental",
+      runtime: sp.runtime,
+      role: sp.role,
+      ...(sp.budgetKey ? { budgetKey: sp.budgetKey } : {}),
+      ...(sp.defaultSize ? { defaultSize: sp.defaultSize } : {}),
+      summary: sp.summary,
+    },
+  ]),
+);
 
 function parseBudgetBytes(budgetsMd: string): ReadonlyMap<string, number> {
   const out = new Map<string, number>();
