@@ -34,23 +34,55 @@ import { parseDtype } from "./dtype.ts";
 import { ChdfError, fail, notYet } from "./errors.ts";
 import { approximateColumns } from "./evidence.ts";
 import { isFrame, sourceColsOf } from "./frame.ts";
+import {
+  lineageOf,
+  planDiff,
+  tableDiff,
+  type ColumnProvenance,
+  type ColumnTypeChange,
+  type LineageAggregationRef,
+  type LineageFilterRef,
+  type LineageInput,
+  type LineageJoinRef,
+  type LineageMeasureRef,
+  type LineageSource,
+  type PlanDiffClassification,
+  type PlanDiffResult,
+  type PlanLineage,
+  type TableDiffConnection,
+  type TableDiffOptions,
+  type TableDiffResult,
+  type TableDiffSample,
+  type TableDiffSide,
+} from "./lineage.ts";
 import { bakedLiteralSql, synthesizeBackfill, synthesizeMv } from "./mv.ts";
 import { signManifest, verifyManifest } from "./sealed.ts";
 import { sha256Hex } from "./sha256.ts";
 import { containsStaticKeyNode, isSafeSourceNode, quote, type Compiled } from "./sql.ts";
 import { takes } from "./takes.ts";
 
-export { synthesizeBackfill, synthesizeMv };
+export { lineageOf, planDiff, synthesizeBackfill, synthesizeMv, tableDiff };
 export type {
   BackfillPartitionSpec,
   BackfillStep,
   BackfillSynthesisOptions,
   BackfillSynthesisResult,
+  ColumnProvenance,
+  ColumnTypeChange,
   EndpointSpec,
+  LineageAggregationRef,
+  LineageFilterRef,
+  LineageInput,
+  LineageJoinRef,
+  LineageMeasureRef,
+  LineageSource,
   ManifestSignature,
   MvRefreshOptions,
   MvSynthesisOptions,
   MvSynthesisResult,
+  PlanDiffClassification,
+  PlanDiffResult,
+  PlanLineage,
   SealableQuery,
   SealedTypesOptions,
   SealManifestInput,
@@ -58,6 +90,11 @@ export type {
   SealOutput,
   SealTarget,
   SealTargetOutput,
+  TableDiffConnection,
+  TableDiffOptions,
+  TableDiffResult,
+  TableDiffSample,
+  TableDiffSide,
 };
 
 type SingleSealOptions = Omit<SealOptions, "target" | "targets"> & { readonly target: SealTarget };

@@ -2311,3 +2311,107 @@ test("L4, L5 [fixture]: Table.toArrow() serializes top-level and nested t.JSON o
   assert.equal(td.decode(oversizedArrow).includes("keep"), true);
   assert.equal(td.decode(oversizedArrow).includes("SECRET_OVER"), false);
 });
+
+test("L4, L5, L10 [fixture]: Arrow IPC File encodeArrowFile/decodeArrowFile/readArrowFileMeta round-trip and clickhouse.opaque preservation (ADR 0245)", async () => {
+  const arrowMod = await import("../src/arrow.ts");
+  const { binary, tableFromArrays, tableToIPC } = await import("@uwdata/flechette");
+  const src = fromRows(
+    [
+      { id: 1n, name: "alpha", note: "ok" as string | null, score: 1.5 },
+      { id: 2n, name: "beta", note: null, score: 2.25 },
+      { id: 3n, name: "gamma", note: "hi", score: 3.75 },
+    ],
+    { columns: { id: t.UInt64, name: t.String, note: t.Nullable(t.String), score: t.Float64 } },
+  );
+
+  // 1. encodeArrowFile emits ARROW1 header + trailing footer magic; matches arrowCodec.encodeFile
+  const fileBytes = arrowMod.encodeArrowFile(src);
+  assert.equal(new TextDecoder().decode(fileBytes.subarray(0, 6)), "ARROW1");
+  assert.equal(new TextDecoder().decode(fileBytes.subarray(-6)), "ARROW1");
+  assert.deepEqual(arrowMod.arrowCodec.encodeFile?.(src), fileBytes);
+
+  // 2. readArrowFileMeta inspects schema/counts without decoding payloads
+  const fileMeta = arrowMod.readArrowFileMeta(fileBytes);
+  assert.equal(fileMeta.numRows, 3);
+  assert.equal(fileMeta.recordBatchCount, 1);
+  assert.equal(fileMeta.dictionaryBatchCount, 0);
+  assert.deepEqual(
+    fileMeta.columns.map((c) => [c.name, c.typeText, c.nullable]),
+    [
+      ["id", "UInt64", false],
+      ["name", "String", false],
+      ["note", "Nullable(String)", true],
+      ["score", "Float64", false],
+    ],
+  );
+
+  // 3. decodeArrowFile round-trips rows losslessly and rejects truncated files
+  const decoded = arrowMod.decodeArrowFile(fileBytes, META, [
+    { name: "id", typeText: "UInt64", dtype: { kind: "int", bits: 64, signed: false } },
+    { name: "name", typeText: "String", dtype: { kind: "string" } },
+    { name: "note", typeText: "Nullable(String)", dtype: { kind: "nullable", inner: { kind: "string" } } },
+    { name: "score", typeText: "Float64", dtype: { kind: "float", bits: 64 } },
+  ]);
+  assert.equal(decoded.numRows, 3);
+  assert.deepEqual(decoded.col("id").toArray(), [1n, 2n, 3n]);
+  assert.deepEqual(decoded.col("name").toArray(), ["alpha", "beta", "gamma"]);
+  assert.deepEqual(decoded.col("note").toArray(), ["ok", null, "hi"]);
+  assert.deepEqual(decoded.col("score").toArray(), [1.5, 2.25, 3.75]);
+  assert.equal(decoded.meta.schemaDrift, undefined);
+  assert.throws(
+    () => arrowMod.decodeArrowFile(fileBytes.subarray(0, fileBytes.length - 8), META),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED",
+  );
+  assert.throws(
+    () => arrowMod.readArrowFileMeta(fileBytes.subarray(0, 12)),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED",
+  );
+
+  // 4. Empty table Arrow IPC File round-trip
+  const empty = src.head(0);
+  const emptyFile = arrowMod.encodeArrowFile(empty);
+  assert.equal(arrowMod.readArrowFileMeta(emptyFile).numRows, 0);
+  assert.equal(arrowMod.decodeArrowFile(emptyFile, META).numRows, 0);
+
+  // 5. clickhouse.opaque extension metadata preserved without throwing or dropping columns
+  const opqTable = tableFromArrays(
+    {
+      agg_state: [new Uint8Array([1, 0, 0, 0, 0, 0, 0, 0])],
+      doc_shared: [new Uint8Array([2, 1, 97, 1])],
+      no_meta: [new Uint8Array([9])],
+    },
+    { types: { agg_state: binary(), doc_shared: binary(), no_meta: binary() } },
+  );
+  (opqTable.schema.fields[0] as { metadata: Map<string, string> | null; nullable: boolean }).metadata = new Map([
+    ["ARROW:extension:name", "clickhouse.opaque"],
+    ["ARROW:extension:metadata", "AggregateFunction(sum, UInt64)"],
+  ]);
+  (opqTable.schema.fields[0] as { nullable: boolean }).nullable = false;
+  (opqTable.schema.fields[1] as { metadata: Map<string, string> | null; nullable: boolean }).metadata = new Map([
+    ["ARROW:extension:name", "clickhouse.opaque"],
+    ["ARROW:extension:metadata", "JSON(SHARED a UInt64, b String)"],
+  ]);
+  (opqTable.schema.fields[1] as { nullable: boolean }).nullable = true;
+  (opqTable.schema.fields[2] as { metadata: Map<string, string> | null; nullable: boolean }).metadata = new Map([
+    ["ARROW:extension:name", "clickhouse.opaque"],
+  ]);
+  (opqTable.schema.fields[2] as { nullable: boolean }).nullable = false;
+  const opqFile = tableToIPC(opqTable, { format: "file" })!;
+  const opqMeta = arrowMod.readArrowFileMeta(opqFile);
+  assert.equal(opqMeta.columns[0]!.extension, "clickhouse.opaque");
+  assert.equal(opqMeta.columns[0]!.typeText, "AggregateFunction(sum, UInt64)");
+  assert.deepEqual(opqMeta.columns[0]!.dtype, { kind: "opaque", text: "AggregateFunction(sum, UInt64)" });
+  assert.equal(opqMeta.columns[1]!.typeText, "Nullable(JSON(SHARED a UInt64, b String))");
+  assert.deepEqual(opqMeta.columns[1]!.dtype, { kind: "nullable", inner: { kind: "opaque", text: "JSON(SHARED a UInt64, b String)" } });
+  assert.equal(opqMeta.columns[2]!.typeText, "clickhouse.opaque");
+
+  const opqDecoded = arrowMod.decodeArrowFile(opqFile, META, [
+    { name: "agg_state", typeText: "AggregateFunction(sum, UInt64)", dtype: { kind: "opaque", text: "AggregateFunction(sum, UInt64)" } },
+    { name: "doc_shared", typeText: "Nullable(JSON(SHARED a UInt64, b String))", dtype: { kind: "nullable", inner: { kind: "opaque", text: "JSON(SHARED a UInt64, b String)" } } },
+    { name: "no_meta", typeText: "clickhouse.opaque", dtype: { kind: "opaque", text: "clickhouse.opaque" } },
+  ]);
+  assert.equal(opqDecoded.columns.length, 3);
+  assert.equal(opqDecoded.numRows, 1);
+  assert.equal(opqDecoded.meta.schemaDrift, undefined);
+});
+

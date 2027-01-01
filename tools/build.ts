@@ -401,7 +401,7 @@ export declare function registerPackDocs(extra?: Readonly<Record<string, PackDoc
   // 4. `chdf/arrow`
   writeFileSync(
     resolve(DIST, "arrow.d.ts"),
-    `import type { ResultColumn, ResultMeta, Table } from "./contracts.js";
+    `import type { ChDtype, ResultColumn, ResultMeta, Table } from "./contracts.js";
 
 export interface ArrowMessageSpan {
   readonly at: number;
@@ -417,6 +417,24 @@ export interface ArrowWalkResult {
   readonly at: number;
 }
 
+export interface ArrowFileColumnMeta {
+  readonly name: string;
+  readonly typeText: string;
+  readonly dtype: ChDtype;
+  readonly nullable: boolean;
+  readonly extension?: string;
+  readonly metadata?: Readonly<Record<string, string>>;
+}
+
+export interface ArrowFileMeta {
+  readonly version: number;
+  readonly columns: readonly ArrowFileColumnMeta[];
+  readonly schemaMetadata?: Readonly<Record<string, string>>;
+  readonly dictionaryBatchCount: number;
+  readonly recordBatchCount: number;
+  readonly numRows: number;
+}
+
 export interface ArrowBatchDecoder {
   push(chunk: Uint8Array): readonly Table[];
   finish(): void;
@@ -430,6 +448,7 @@ export interface ArrowCodec {
   readonly decode: (bytes: Uint8Array, meta: ResultMeta, expected?: readonly ResultColumn[]) => Table;
   readonly decodeFile?: (bytes: Uint8Array, meta: ResultMeta, expected?: readonly ResultColumn[]) => Table;
   readonly encode: (table: Table) => Uint8Array;
+  readonly encodeFile?: (table: Table) => Uint8Array;
   readonly checkFraming: (bytes: Uint8Array) => string | null;
   readonly supportsCompression?: (kind: "lz4" | "zstd") => boolean;
   readonly createBatchDecoder?: (meta: ResultMeta, expected?: readonly ResultColumn[]) => ArrowBatchDecoder;
@@ -440,7 +459,10 @@ export declare function decompressZstd(src: Uint8Array, expectedSize?: number): 
 export declare function walkArrowStream(bytes: Uint8Array): ArrowWalkResult;
 export declare function checkArrowFraming(bytes: Uint8Array): string | null;
 export declare function decodeArrowStream(bytes: Uint8Array, meta: ResultMeta, expected?: readonly ResultColumn[]): Table;
+export declare function decodeArrowFile(bytes: Uint8Array, meta: ResultMeta, expected?: readonly ResultColumn[]): Table;
+export declare function readArrowFileMeta(bytes: Uint8Array): ArrowFileMeta;
 export declare function encodeArrowStream(table: Table): Uint8Array;
+export declare function encodeArrowFile(table: Table): Uint8Array;
 export declare function createArrowBatchDecoder(meta: ResultMeta, expected?: readonly ResultColumn[]): ArrowBatchDecoder;
 export declare const arrowCodec: ArrowCodec;
 `,
@@ -530,11 +552,136 @@ export type {
   SealTargetOutput,
   SealableQuery,
 } from "./contracts.js";
+
+export type LineageInput = C.AnyFrame | { readonly irVersion: string; readonly root: { readonly kind: string; readonly [k: string]: unknown }; readonly quantize?: unknown } | { readonly kind: string; readonly [k: string]: unknown };
+
+export interface LineageSource {
+  readonly kind: "table" | "view" | "inline" | "rawQuery";
+  readonly id: string;
+  readonly database?: string;
+  readonly table?: string;
+  readonly final?: boolean;
+  readonly columnsRead: readonly string[];
+}
+
+export interface ColumnProvenance {
+  readonly source: string;
+  readonly column: string;
+  readonly transform?: string;
+}
+
+export interface LineageFilterRef {
+  readonly stage: "filter" | "join" | "aggWhere";
+  readonly columns: readonly { readonly source: string; readonly column: string }[];
+  readonly expression: string;
+}
+
+export interface LineageJoinRef {
+  readonly kind: "join" | "asofJoin";
+  readonly how: string;
+  readonly leftSources: readonly string[];
+  readonly rightSources: readonly string[];
+  readonly on: readonly string[];
+  readonly time?: readonly [string, string];
+  readonly hasWhere: boolean;
+}
+
+export interface LineageMeasureRef {
+  readonly name: string;
+  readonly kernels: readonly string[];
+  readonly inputs: readonly ColumnProvenance[];
+}
+
+export interface LineageAggregationRef {
+  readonly groupKeys: readonly string[];
+  readonly bucketOn?: readonly { readonly source: string; readonly column: string }[];
+  readonly measures: readonly LineageMeasureRef[];
+  readonly modifier?: "rollup" | "cube";
+}
+
+export interface PlanLineage {
+  readonly planHash: string;
+  readonly tables: readonly LineageSource[];
+  readonly columns: Readonly<Record<string, readonly ColumnProvenance[]>>;
+  readonly filters: readonly LineageFilterRef[];
+  readonly joins: readonly LineageJoinRef[];
+  readonly aggregations: readonly LineageAggregationRef[];
+  readonly hasRaw: boolean;
+  readonly parameters: readonly string[];
+}
+
+export type PlanDiffClassification = "identical" | "non-breaking" | "breaking";
+
+export interface ColumnTypeChange {
+  readonly column: string;
+  readonly before: string;
+  readonly after: string;
+}
+
+export interface PlanDiffResult {
+  readonly classification: PlanDiffClassification;
+  readonly hashBefore: string;
+  readonly hashAfter: string;
+  readonly hashChanged: boolean;
+  readonly addedColumns: readonly string[];
+  readonly removedColumns: readonly string[];
+  readonly changedTypes: readonly ColumnTypeChange[];
+  readonly changedFilters: readonly string[];
+  readonly changedJoins: readonly string[];
+  readonly changedOrder: boolean;
+  readonly orderBefore: readonly string[];
+  readonly orderAfter: readonly string[];
+  readonly changedSources: readonly string[];
+  readonly sourcesBefore: readonly string[];
+  readonly sourcesAfter: readonly string[];
+  readonly summary: string;
+}
+
+export interface TableDiffOptions {
+  readonly keys: readonly string[];
+  readonly columns?: readonly string[];
+  readonly sampleLimit?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface TableDiffSample {
+  readonly kind: "onlyInLeft" | "onlyInRight" | "valueDiff";
+  readonly keys: Readonly<Record<string, unknown>>;
+  readonly leftHash?: string;
+  readonly rightHash?: string;
+}
+
+export interface TableDiffResult {
+  readonly equal: boolean;
+  readonly onlyInLeft: number;
+  readonly onlyInRight: number;
+  readonly valueDiffs: number;
+  readonly rowCountLeft: number;
+  readonly rowCountRight: number;
+  readonly sql: string;
+  readonly samples?: readonly TableDiffSample[];
+}
+
+export type TableDiffSide = C.AnyFrame | string;
+
+export interface TableDiffConnection {
+  queryAsync?(sql: string, opts?: { readonly format?: string }): Promise<unknown>;
+  query?(sql: string, format?: string): unknown;
+}
+
 export declare const seal: typeof C.seal;
 export declare const pruneHashes: typeof C.pruneHashes;
 export declare const synthesizeMv: typeof C.synthesizeMv;
 export declare const synthesizeBackfill: typeof C.synthesizeBackfill;
 export declare const sealedTypesOf: typeof C.sealedTypesOf;
+export declare function lineageOf(frameOrIr: LineageInput): PlanLineage;
+export declare function planDiff(before: LineageInput, after: LineageInput): PlanDiffResult;
+export declare function tableDiff(
+  conn: unknown,
+  left: TableDiffSide,
+  right: TableDiffSide,
+  options: TableDiffOptions,
+): Promise<TableDiffResult>;
 `,
   );
 
@@ -1670,8 +1817,19 @@ export declare function executeLlmToolCall(
   StandardSchemaV1Props,
   TableDefaultsSpec,
   TableInfo,
+  TJson,
+  TypeSpec,
+  ValidType,
   WireRowOf,
 } from "./contracts.js";
+
+export interface JsonTypeOptions {
+  readonly shared?: Readonly<Record<string, TypeSpec<ValidType, boolean>>>;
+  readonly maxDynamicPaths?: number;
+  readonly maxDynamicTypes?: number;
+}
+
+export declare function json(options?: JsonTypeOptions): TypeSpec<TJson, false>;
 
 export type TableEngineName =
   | "MergeTree"

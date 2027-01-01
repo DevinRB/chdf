@@ -940,6 +940,25 @@ interface ResolvedType {
  */
 function resolveField(field: FlField, expected?: ChDtype): ResolvedType {
   const arrowType = field.type;
+  const extName = field.metadata?.get("ARROW:extension:name");
+  if (extName === "clickhouse.opaque") {
+    const extMeta = field.metadata?.get("ARROW:extension:metadata");
+    const opaqueText = extMeta && extMeta.length > 0 ? extMeta : "clickhouse.opaque";
+    const expBase = expected?.kind === "nullable" ? expected.inner : expected;
+    const dtype: ChDtype = { kind: "opaque", text: opaqueText };
+    if (field.nullable) {
+      return {
+        dtype: { kind: "nullable", inner: dtype },
+        typeText: `Nullable(${opaqueText})`,
+        matchedExpected: expBase?.kind === "opaque" && expBase.text === opaqueText && expected?.kind === "nullable",
+      };
+    }
+    return {
+      dtype,
+      typeText: opaqueText,
+      matchedExpected: expBase?.kind === "opaque" && expBase.text === opaqueText && expected?.kind !== "nullable",
+    };
+  }
   const metaHint = !expected && field.metadata?.get("chdf:type");
   const hint = expected ?? (metaHint ? parseDtype(metaHint) : undefined);
 
@@ -2027,8 +2046,118 @@ export function decodeArrowStream(
   return decodeArrowIpc(bytes, meta, expected, "ArrowStream");
 }
 
+export interface ArrowFileColumnMeta {
+  readonly name: string;
+  readonly typeText: string;
+  readonly dtype: ChDtype;
+  readonly nullable: boolean;
+  readonly extension?: string;
+  readonly metadata?: Readonly<Record<string, string>>;
+}
+
+export interface ArrowFileMeta {
+  readonly version: number;
+  readonly columns: readonly ArrowFileColumnMeta[];
+  readonly schemaMetadata?: Readonly<Record<string, string>>;
+  readonly dictionaryBatchCount: number;
+  readonly recordBatchCount: number;
+  readonly numRows: number;
+}
+
+/** Read footer and schema metadata from an Apache Arrow IPC File (`ARROW1`) without decoding row payloads. */
+export function readArrowFileMeta(bytes: Uint8Array): ArrowFileMeta {
+  const bad = checkArrowFileFraming(bytes);
+  if (bad) fail("E-STREAM-TRUNCATED", bad);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const footerLen = view.getInt32(bytes.byteLength - 10, true);
+  const footerStart = bytes.byteLength - 10 - footerLen;
+  const footerEnd = footerStart + footerLen;
+  if (footerStart < 8 || footerEnd > bytes.byteLength) {
+    fail("E-STREAM-TRUNCATED", "Arrow IPC file footer extends outside buffer.");
+  }
+  const tableRel = view.getUint32(footerStart, true);
+  const table = footerStart + tableRel;
+  if (table < footerStart || table + 4 > footerEnd) fail("E-STREAM-TRUNCATED", "Arrow IPC file footer table is invalid.");
+  const vtable = table - view.getInt32(table, true);
+  if (vtable < footerStart || vtable + 4 > footerEnd) fail("E-STREAM-TRUNCATED", "Arrow IPC file footer vtable is invalid.");
+  const vtableLen = view.getUint16(vtable, true);
+  const fieldOff = (idx: number): number => (4 + 2 * idx < vtableLen ? view.getUint16(vtable + 4 + 2 * idx, true) : 0);
+  const verOff = fieldOff(0);
+  const version = verOff && table + verOff + 2 <= footerEnd ? view.getInt16(table + verOff, true) : 0;
+
+  const readBlocks = (idx: number): { readonly count: number; readonly rows: number } => {
+    const off = fieldOff(idx);
+    if (!off || table + off + 4 > footerEnd) return { count: 0, rows: 0 };
+    const vec = table + off + view.getUint32(table + off, true);
+    if (vec < footerStart || vec + 4 > footerEnd) return { count: 0, rows: 0 };
+    const count = view.getUint32(vec, true);
+    let rows = 0;
+    const elemStart = vec + 4;
+    if (elemStart + count * 24 > footerEnd) return { count, rows: 0 };
+    if (idx === 3) {
+      for (let i = 0; i < count; i++) {
+        const bPos = elemStart + i * 24;
+        const blockOffBig = view.getBigInt64(bPos, true);
+        const metaLen = view.getInt32(bPos + 8, true);
+        if (blockOffBig < 0n || metaLen < 4) continue;
+        const blockOff = Number(blockOffBig);
+        if (blockOff + metaLen > bytes.byteLength) continue;
+        const hasCont = blockOff + 8 <= bytes.byteLength && view.getUint32(blockOff, true) === 0xffffffff;
+        const msgStart = blockOff + (hasCont ? 8 : 4);
+        const msgLen = hasCont ? view.getInt32(blockOff + 4, true) : metaLen - 4;
+        if (msgLen > 0 && msgStart + msgLen <= bytes.byteLength) {
+          const hdr = parseArrowMessageHeader(view, msgStart, msgLen);
+          if (hdr?.batchRows !== undefined) rows += hdr.batchRows;
+        }
+      }
+    }
+    return { count, rows };
+  };
+
+  const dicts = readBlocks(2);
+  const batches = readBlocks(3);
+
+  // Extract schema message from start of file (right after 8-byte `ARROW1\0\0` magic header).
+  if (bytes.byteLength < 16 || view.getUint32(8, true) !== 0xffffffff) {
+    fail("E-STREAM-TRUNCATED", "Arrow IPC file is missing initial schema message.");
+  }
+  const schemaMetaLen = view.getInt32(12, true);
+  if (schemaMetaLen <= 0 || 16 + schemaMetaLen > bytes.byteLength) {
+    fail("E-STREAM-TRUNCATED", "Arrow IPC file schema message is truncated.");
+  }
+  const schemaMsg = bytes.subarray(8, 16 + schemaMetaLen);
+  const flTable = parseArrowParts([schemaMsg], "Arrow IPC file");
+  const fields = flTable.schema.fields as unknown as readonly FlField[];
+  const columns: ArrowFileColumnMeta[] = fields.map((f) => {
+    const resolved = resolveField(f);
+    const metaObj = f.metadata && f.metadata.size > 0 ? Object.fromEntries(f.metadata.entries()) : undefined;
+    const ext = f.metadata?.get("ARROW:extension:name");
+    return Object.freeze({
+      name: f.name,
+      typeText: resolved.typeText,
+      dtype: resolved.dtype,
+      nullable: f.nullable,
+      ...(ext ? { extension: ext } : {}),
+      ...(metaObj ? { metadata: Object.freeze(metaObj) } : {}),
+    });
+  });
+  const schemaMetaMap = (flTable.schema as { readonly metadata?: Map<string, string> | null }).metadata;
+  const schemaMetadata = schemaMetaMap && schemaMetaMap.size > 0
+    ? Object.freeze(Object.fromEntries(schemaMetaMap.entries()))
+    : undefined;
+
+  return Object.freeze({
+    version,
+    columns: Object.freeze(columns),
+    ...(schemaMetadata ? { schemaMetadata } : {}),
+    dictionaryBatchCount: dicts.count,
+    recordBatchCount: batches.count,
+    numRows: batches.rows,
+  });
+}
+
 /** Decode an Apache Arrow IPC File (`.arrow` / `.feather`, `ARROW1` magic) into an immutable chdf `Table`. */
-function decodeArrowFile(
+export function decodeArrowFile(
   bytes: Uint8Array,
   meta: ResultMeta,
   expected?: readonly ResultColumn[],
@@ -2573,8 +2702,7 @@ function encodeFromValues(values: readonly unknown[], dtype: ChDtype): EncodedAr
   return { type: { typeId: Type.Utf8 }, nullable, batch: { type: { typeId: Type.Utf8 }, length: n, nullCount, validity: valBuf, offsets, values: bytes } };
 }
 
-/** Encode a chdf `Table` into standard Arrow IPC Stream bytes (with EOS marker). */
-export function encodeArrowStream(table: Table): Uint8Array {
+function encodeArrowIpc(table: Table, format: "stream" | "file"): Uint8Array {
   const numRows = table.numRows;
   let dictSeq = 0;
   const nextDictId = (): number => dictSeq++;
@@ -2605,9 +2733,19 @@ export function encodeArrowStream(table: Table): Uint8Array {
     });
   }
 
-  const ipc = tableToIPC({ schema: { fields, metadata: null }, children } as any, { format: "stream" });
-  if (!ipc) fail("E-INTERNAL", "ArrowStream encoding returned no bytes.");
+  const ipc = tableToIPC({ schema: { fields, metadata: null }, children } as any, { format });
+  if (!ipc) fail("E-INTERNAL", `Arrow ${format} encoding returned no bytes.`);
   return ipc;
+}
+
+/** Encode a chdf `Table` into standard Arrow IPC Stream bytes (with EOS marker). */
+export function encodeArrowStream(table: Table): Uint8Array {
+  return encodeArrowIpc(table, "stream");
+}
+
+/** Encode a chdf `Table` into an Apache Arrow IPC File (`.arrow` / `.feather`, `ARROW1` magic). */
+export function encodeArrowFile(table: Table): Uint8Array {
+  return encodeArrowIpc(table, "file");
 }
 
 // ---- Streaming Arrow IPC batch decoder (§9.4 rule 6) ------------------------
@@ -3147,6 +3285,7 @@ export const arrowCodec: ArrowCodec = Object.freeze({
   decode: decodeArrowStream,
   decodeFile: decodeArrowFile,
   encode: encodeArrowStream,
+  encodeFile: encodeArrowFile,
   checkFraming: checkArrowFraming,
   supportsCompression: (kind: "lz4" | "zstd") => kind === "lz4" || kind === "zstd",
   createBatchDecoder: createArrowBatchDecoder,

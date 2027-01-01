@@ -45,10 +45,14 @@ export const STATEMENTS = {
     "SELECT database, table, name, toString(position) AS ordinal, type, comment, default_kind, toString(is_in_sorting_key) AS sorting, toString(is_in_primary_key) AS `primary`, " +
     "toString(is_in_partition_key) AS `partition`, toString(is_in_sampling_key) AS sampling, toString(data_compressed_bytes) AS compressed " +
     "FROM system.columns WHERE database IN {databases:Array(String)} ORDER BY database, table, position",
-  // What `fn` and `aggFn` are checked against (§5.5). These two do not read the databases: a function is the server's.
+  // What `fn` and `aggFn` are checked against (§5.5). These do not read the databases: a function is the server's.
   functions: "SELECT name, toString(is_aggregate) AS aggregate FROM system.functions ORDER BY name",
   combinators: "SELECT name FROM system.aggregate_function_combinators ORDER BY name",
 } as const;
+
+/** ClickHouse 26.11+ `system.functions` query including `signature` (fall back to `STATEMENTS.functions` on older servers). */
+export const FUNCTIONS_WITH_SIGNATURE_SQL =
+  "SELECT name, toString(is_aggregate) AS aggregate, signature FROM system.functions ORDER BY name";
 
 export interface TablePattern {
   readonly database?: string;
@@ -980,7 +984,10 @@ function printed(d: ChDtype): string {
     case "array": return `Array(${printed(d.item)})`;
     case "map": return `Map(${printed(d.key)}, ${printed(d.value)})`;
     case "tuple": return `Tuple(${d.elements.map((element) => `${element.name === undefined ? "" : `${quoteName(element.name)} `}${printed(element.dtype)}`).join(", ")})`;
-    case "json": return d.text ?? "JSON";
+    case "json":
+      if (d.text) return d.text;
+      if (d.shared?.length) return `JSON(SHARED ${d.shared.map((s) => `${quoteName(s.path)} ${printed(s.dtype)}`).join(", ")})`;
+      return "JSON";
     case "opaque": return d.text;
     default: return specOf(d)!.text;
   }
@@ -1004,6 +1011,7 @@ const hasOpaque = (d: ChDtype): boolean => {
     case "array": return hasOpaque(d.item);
     case "map": return hasOpaque(d.key) || hasOpaque(d.value);
     case "tuple": return d.elements.some((el) => hasOpaque(el.dtype));
+    case "json": return d.shared?.some((s) => hasOpaque(s.dtype)) ?? false;
     default: return false;
   }
 };
@@ -1459,7 +1467,21 @@ export function snapshotOf(pulled: Pulled): CatalogSnapshot {
   for (const key of annotations.keys()) if (!used.has(key)) throw new Error(`the annotation of ${key} is of a table the server did not list with a column`);
   for (const key of semantics.keys()) if (!used.has(key)) throw new Error(`the semantic overlay of ${key} is of a table the server did not list with a column`);
   const listed = (aggregate: string): string[] => (pulled.functions ?? []).filter((row) => row["aggregate"] === aggregate).map((row) => need(row, "name"));
-  const functions = pulled.functions && { scalar: listed("0"), aggregate: listed("1"), combinators: (pulled.combinators ?? []).map((row) => need(row, "name")) };
+  let signatures: Record<string, string> | undefined;
+  if (pulled.functions) {
+    for (const row of pulled.functions) {
+      const sig = row["signature"];
+      if (typeof sig === "string" && sig.length > 0) {
+        (signatures ??= {})[need(row, "name")] = sig;
+      }
+    }
+  }
+  const functions = pulled.functions && {
+    scalar: listed("0"),
+    aggregate: listed("1"),
+    combinators: (pulled.combinators ?? []).map((row) => need(row, "name")),
+    ...(signatures ? { signatures } : {}),
+  };
   return { snapshotVersion: "0.5", serverVersion: pulled.serverVersion, pulledAt: pulled.pulledAt, catalogVersion: versionOf(tables), tables, dictionaries, ...(functions ? { functions: functions as never } : {}) };
 }
 
@@ -1981,11 +2003,21 @@ function renderTypesDeclarations(
   if (hasFunctions) {
     const scalar = snapshot.functions!.scalar.length ? union(snapshot.functions!.scalar) : "never";
     const aggregate = snapshot.functions!.aggregate.length ? union(snapshot.functions!.aggregate) : "never";
+    const sigEntries = snapshot.functions!.signatures
+      ? Object.entries(snapshot.functions!.signatures).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      : [];
     declarations.push(
       "",
       `export type ${name}Functions = {`,
       `  readonly scalar: ${scalar};`,
       `  readonly aggregate: ${aggregate};`,
+      ...(sigEntries.length > 0
+        ? [
+            "  readonly signatures: {",
+            ...sigEntries.map(([fn, sig]) => `    readonly ${property(fn)}: ${JSON.stringify(sig)};`),
+            "  };",
+          ]
+        : []),
       "};",
     );
   }
@@ -2224,11 +2256,21 @@ export function typesDirOf(
   if (functions && snapshot.functions) {
     const scalar = snapshot.functions.scalar.length ? union(snapshot.functions.scalar) : "never";
     const aggregate = snapshot.functions.aggregate.length ? union(snapshot.functions.aggregate) : "never";
+    const sigEntries = snapshot.functions.signatures
+      ? Object.entries(snapshot.functions.signatures).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      : [];
     indexOut.push(
       "",
       `export type ${name}Functions = {`,
       `  readonly scalar: ${scalar};`,
       `  readonly aggregate: ${aggregate};`,
+      ...(sigEntries.length > 0
+        ? [
+            "  readonly signatures: {",
+            ...sigEntries.map(([fn, sig]) => `    readonly ${property(fn)}: ${JSON.stringify(sig)};`),
+            "  };",
+          ]
+        : []),
       "};",
     );
   }

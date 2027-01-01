@@ -156,7 +156,7 @@ export type ChDtype =
   | { readonly kind: "datetime"; readonly timezone?: string }
   | { readonly kind: "datetime64"; readonly precision: DateTimePrecision; readonly timezone?: string }
   | { readonly kind: "enum"; readonly bits: 8 | 16; readonly members: readonly (readonly [label: string, value: number])[] }
-  | { readonly kind: "json"; readonly text?: string }
+  | { readonly kind: "json"; readonly text?: string; readonly shared?: readonly { readonly path: string; readonly dtype: ChDtype }[] }
   | { readonly kind: "uuid" }
   | { readonly kind: "ipv4" }
   | { readonly kind: "ipv6" }
@@ -549,6 +549,7 @@ export interface CatalogSnapshotLike {
     readonly scalar: readonly string[];
     readonly aggregate: readonly string[];
     readonly combinators: readonly string[];
+    readonly signatures?: Readonly<Record<string, string>>;
   };
   readonly observations?: readonly object[];
 }
@@ -562,6 +563,8 @@ export interface ServerFunctions {
   readonly aggregate: readonly FnName[];
   /** What may follow an aggregate's name and make another (`If`, `State`). */
   readonly combinators: readonly string[];
+  /** Optional function signatures from ClickHouse 26.11+ `system.functions.signature` (ADR 0245). */
+  readonly signatures?: Readonly<Record<string, string>>;
 }
 
 /** Names a table. A catalog table handle is one, so it can be passed directly. */
@@ -7843,6 +7846,8 @@ export interface MvSynthesisOptions {
   readonly catalog?: Catalog<any, any>;
   /** Optional `ON CLUSTER` identifier (L8-quoted). */
   readonly onCluster?: string;
+  /** Emit `SETTINGS materialized_views_populate_atomically = 1` on `CREATE MATERIALIZED VIEW` DDL (ClickHouse 26.8+, ADR 0245). */
+  readonly populateAtomically?: boolean;
 }
 
 /** Result of offline `AggregatingMergeTree` or Refreshable `MergeTree` `MATERIALIZED VIEW` synthesis (`chdf/seal`, §12.5, decisions 0143, 0238). */

@@ -26,7 +26,7 @@ import { toLocal } from "./local.ts";
 import { evaluateVerifiedQueries, serveMcpStdio, type VerifiedQueryEntry } from "./mcp.ts";
 import { partHealth, queryLogSummary, stuckMutations } from "./packs/ops.ts";
 import { buildDoctorReport, defaultCapabilities } from "./probe.ts";
-import { buildPullQueries, compileTableFilter, diffCatalogs, formatCatalogDiff, fromDdl, globToLikePattern, isValidTsTypeName, mergeSnapshots, moduleOf, parseOverlay, parseTablePatterns, sameSnapshotContent, snapshotOf, STATEMENTS, typesDirOf, typesOf, type Row, type TableFilter } from "./pull.ts";
+import { buildPullQueries, compileTableFilter, diffCatalogs, formatCatalogDiff, fromDdl, FUNCTIONS_WITH_SIGNATURE_SQL, globToLikePattern, isValidTsTypeName, mergeSnapshots, moduleOf, parseOverlay, parseTablePatterns, sameSnapshotContent, snapshotOf, STATEMENTS, typesDirOf, typesOf, type Row, type TableFilter } from "./pull.ts";
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
 import { pruneHashes, seal, sealedTypesOf, type SealableQuery } from "./seal.ts";
 import { signManifestAsync } from "./sealed.ts";
@@ -1620,11 +1620,27 @@ async function pullServerSnapshot(options: {
         return undefined;
       }
     };
+    const pullFunctions = async (): Promise<readonly Row[] | undefined> => {
+      const label = "system.functions (fn.*/aggFn.* calls will not compile against this snapshot)";
+      try {
+        return await queryTextRows(transport, FUNCTIONS_WITH_SIGNATURE_SQL);
+      } catch (err) {
+        if (isDenied(err)) {
+          warnings.push(`Warning: could not read ${label} (ACCESS_DENIED 497); omitted from snapshot.`);
+          return undefined;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/\b47\b|UNKNOWN_IDENTIFIER|Unknown expression identifier.*signature/i.test(msg)) {
+          return optionalRows(STATEMENTS.functions, label);
+        }
+        throw err;
+      }
+    };
     const pullQueries = buildPullQueries(databases, tableFilter);
     const [rawTables, rawColumns, functions, combinators] = await Promise.all([
       queryTextRows(transport, pullQueries.tables.sql, pullQueries.tables.params),
       queryTextRows(transport, pullQueries.columns.sql, pullQueries.columns.params),
-      optionalRows(STATEMENTS.functions, "system.functions (fn.*/aggFn.* calls will not compile against this snapshot)"),
+      pullFunctions(),
       optionalRows(STATEMENTS.combinators, "system.aggregate_function_combinators"),
     ]);
     const matchesFilter = tableFilter ? compileTableFilter(tableFilter) : undefined;

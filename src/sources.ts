@@ -114,6 +114,7 @@ export type ObjectFormat =
   | "Avro"
   | "TabSeparatedWithNames"
   | "Native"
+  | "Vortex"
   | (string & {});
 
 export type IcebergTimeTravel =
@@ -507,6 +508,7 @@ const FORMAT_EXT: Readonly<Record<string, string>> = Object.freeze({
   ".orc": "ORC",
   ".avro": "Avro",
   ".native": "Native",
+  ".vortex": "Vortex",
 });
 
 /** Infer ClickHouse format and compression from a file path or URL. */

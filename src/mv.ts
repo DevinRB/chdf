@@ -455,9 +455,12 @@ function resolveCatalogScanCols(cat: Catalog<any, any> | undefined, database: st
  */
 export const synthesizeMv: (frame: AnyFrame, options?: MvSynthesisOptions) => MvSynthesisResult = /* @__PURE__ */ takes(
   "synthesizeMv",
-  "2 mode refresh database tableName viewName partitionBy orderBy catalog onCluster",
+  "2 mode refresh database tableName viewName partitionBy orderBy catalog onCluster populateAtomically",
   (rawFrame: AnyFrame, options?: MvSynthesisOptions): MvSynthesisResult => {
     if (!isFrame(rawFrame)) fail("E-TYPE", "synthesizeMv() requires a chdf Frame.");
+    if (options?.populateAtomically !== undefined && typeof options.populateAtomically !== "boolean") {
+      fail("E-TYPE", "synthesizeMv({ populateAtomically }) must be a boolean.");
+    }
     const mode = options?.mode ?? "incremental";
     if (mode !== "incremental" && mode !== "refreshable") {
       fail("E-TYPE", `synthesizeMv({ mode }) must be "incremental" or "refreshable", not ${JSON.stringify(mode)}.`);
@@ -1804,7 +1807,8 @@ export const synthesizeMv: (frame: AnyFrame, options?: MvSynthesisOptions) => Mv
       : "";
     const mvSelectSql = `SELECT\n${mvSelectItems.join(",\n")}\nFROM (${preSql}) AS \`_mv_s\`${mvGroupBy}`;
 
-    const viewDdl = `CREATE MATERIALIZED VIEW IF NOT EXISTS ${fqView}${clusterClause} TO ${fqTarget} AS\n${mvSelectSql};`;
+    const mvAtomicClause = options?.populateAtomically ? "\nSETTINGS materialized_views_populate_atomically = 1" : "";
+    const viewDdl = `CREATE MATERIALIZED VIEW IF NOT EXISTS ${fqView}${clusterClause} TO ${fqTarget} AS\n${mvSelectSql}${mvAtomicClause};`;
     const backfillSql = `INSERT INTO ${fqTarget}\n${mvSelectSql};`;
     const commentedBackfill = backfillSql
       .split("\n")
@@ -2115,7 +2119,10 @@ function synthesizeRefreshableMv(frame: Fr, options: MvSynthesisOptions): MvSynt
   const afterSql = hasAfter ? validateIntervalLiteral(ref.after, "refresh.after", false) : undefined;
   const offsetSql = ref.offset !== undefined ? validateIntervalLiteral(ref.offset, "refresh.offset", true) : undefined;
   const randomizeSql = ref.randomize !== undefined ? validateIntervalLiteral(ref.randomize, "refresh.randomize", true) : undefined;
-  const settingsClause = formatDdlSettingsClause(ref.settings, "refresh.settings");
+  const mergedSettings = options.populateAtomically
+    ? { ...(ref.settings ?? {}), materialized_views_populate_atomically: 1 }
+    : ref.settings;
+  const settingsClause = formatDdlSettingsClause(mergedSettings, "refresh.settings");
 
   // Walk plan iteratively (L13): collect scans and refuse raw SQL nodes.
   const plan = frame.toIR();

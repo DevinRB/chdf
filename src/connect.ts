@@ -706,7 +706,7 @@ export async function introspectSnapshot(
   includeFunctions = true,
   sequential = false,
 ): Promise<CatalogSnapshot> {
-  const { STATEMENTS, snapshotOf } = await import("./pull-runtime.ts");
+  const { FUNCTIONS_WITH_SIGNATURE_SQL, STATEMENTS, snapshotOf } = await import("./pull-runtime.ts");
   const targetDbs = databases?.length
     ? [...databases]
     : [await runMetadataQuery(transport, "SELECT currentDatabase() AS db", [], signal).then((r) => (r.rows > 0 ? String(r.columns[0]!.readValue(0)) : "default"))];
@@ -734,6 +734,22 @@ export async function introspectSnapshot(
     }
   };
 
+  const fetchFunctions = async (): Promise<PullRow[] | undefined> => {
+    if (!includeFunctions) return undefined;
+    try {
+      const res = await runMetadataQuery(transport, FUNCTIONS_WITH_SIGNATURE_SQL, [], signal);
+      const colNames = new Set(res.columns.map((c) => c.info.name));
+      if (!colNames.has("name") || !colNames.has("aggregate")) return undefined;
+      return rawToPullRows(res);
+    } catch (err) {
+      if (err instanceof ChdfError && err.code === "E-SERVER" && (err.server?.code === 47 || /UNKNOWN_IDENTIFIER|Missing columns.*signature/i.test(err.message))) {
+        return optionalSystemMeta(STATEMENTS.functions, ["name", "aggregate"]);
+      }
+      if (isDeniedOrMissing(err) || isTooManyRows(err)) return undefined;
+      throw err;
+    }
+  };
+
   let rawTables: PullRow[];
   let rawColumns: PullRow[];
   let functions: PullRow[] | undefined;
@@ -741,13 +757,13 @@ export async function introspectSnapshot(
   if (sequential) {
     rawTables = await fetchTables();
     rawColumns = await runMetadataQuery(transport, STATEMENTS.columns, dbsParam, signal).then(rawToPullRows);
-    functions = includeFunctions ? await optionalSystemMeta(STATEMENTS.functions, ["name", "aggregate"]) : undefined;
+    functions = await fetchFunctions();
     combinators = includeFunctions ? await optionalSystemMeta(STATEMENTS.combinators, ["name"]) : undefined;
   } else {
     [rawTables, rawColumns, functions, combinators] = await Promise.all([
       fetchTables(),
       runMetadataQuery(transport, STATEMENTS.columns, dbsParam, signal).then(rawToPullRows),
-      includeFunctions ? optionalSystemMeta(STATEMENTS.functions, ["name", "aggregate"]) : Promise.resolve(undefined),
+      fetchFunctions(),
       includeFunctions ? optionalSystemMeta(STATEMENTS.combinators, ["name"]) : Promise.resolve(undefined),
     ]);
   }
