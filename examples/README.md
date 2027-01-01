@@ -18,6 +18,8 @@ Every `.ts` file under `examples/` is type-checked against the built `dist/*.d.t
 | [`arrow-python/`](arrow-python/) | TypeScript -> Python (`pyarrow` / `polars` / `pandas`) | `@chdf/chdf/io` (`fromRows()`), `toLocal()`, `compiled.format()`, `table.show()`, `@chdf/chdf/arrow`, `table.toArrow()` (Arrow IPC stream), `pyarrow.ipc.open_stream()`, `polars.read_ipc_stream()` |
 | [`grafana-and-dbt/`](grafana-and-dbt/) | Grafana Infinity JSON + `dbt` | `createSealedHandler()` for Grafana, `chdf pull` on dbt marts, `windowFunnel()`, `synthesizeMv()`, `createModel()`, `summarize()`, `rollup()` |
 | [`object-storage/`](object-storage/) | Amazon S3, Cloudflare R2, S3 Tables & Iceberg | `@chdf/chdf/sources` (`s3()`, `r2()`, `s3Tables()`, `icebergS3()`), role-defaulted `latestBy()` & `asofJoin()`, curried `macro.convertCurrency()` |
+| [`edge-lakehouse-parquet/`](edge-lakehouse-parquet/) | Edge / Browser Lakehouse, Parquet, Dual-Exec & Contracts | `@chdf/chdf/parquet` (`writeParquet`, `readParquetMetadata`, `parquetToLocal`), `@chdf/chdf/lake` (`openIcebergTable`, `adaptiveExecute`), `externalTable()`, `Frame.joinLocal()`, `@chdf/chdf/ossie`, `@chdf/chdf/contracts` (`toOdcs`, `fromOdcs`, `compileDataChecks`) |
+| [`audience-and-mcp-apps/`](audience-and-mcp-apps/) | Audience Views, Mosaic, Static Bundles & MCP Apps | `@chdf/chdf/audience` (`defineAudienceView`, `renderAudienceHtml`), `@chdf/chdf/mosaic` (`createHybridPreaggConnector`, URL state), `seal({ target: "static" })` + `createStaticSealedClient()`, `@chdf/chdf/mcp` (`ui://chdf/explorer`, `toAiTools()`) |
 
 ## Type-Checking & Running Locally
 
@@ -35,6 +37,8 @@ node examples/node-quickstart/index.ts          # offline SQL preview (pass --li
 node examples/mcp-analytics-agent/index.ts      # offline MCP JSON-RPC + LLM tool schemas + RLS SQL
 node examples/ddl-and-writes/index.ts           # DDL, migrations, RMV, backfill & in-memory chdb writes
 node examples/react-sealed-cursors/index.ts     # .after(cursor), JSON/NDJSON REST, RowBinary stream & React adapters
+node examples/edge-lakehouse-parquet/index.ts   # pure-JS Parquet, Iceberg v2 edge reader, joinLocal & ODCS checks
+node examples/audience-and-mcp-apps/index.ts    # static bundle, Audience HTML, Mosaic hybrid & MCP Apps
 ```
 
 See also the [Documentation Site](https://devinrb.github.io/chdf/) and the [Interactive Browser Playground](https://devinrb.github.io/chdf/play/).

@@ -644,6 +644,10 @@ const SITE_DOC_ROUTE: Readonly<Record<string, string>> = {
   "examples/ddl-and-writes/README.md": "/examples/ddl-and-writes",
   "examples/react-sealed-cursors": "/examples/react-sealed-cursors",
   "examples/react-sealed-cursors/README.md": "/examples/react-sealed-cursors",
+  "examples/edge-lakehouse-parquet": "/examples/edge-lakehouse-parquet",
+  "examples/edge-lakehouse-parquet/README.md": "/examples/edge-lakehouse-parquet",
+  "examples/audience-and-mcp-apps": "/examples/audience-and-mcp-apps",
+  "examples/audience-and-mcp-apps/README.md": "/examples/audience-and-mcp-apps",
 };
 
 function mapRepoTarget(rawTarget: string, repoSourceFile: string): string {
@@ -1183,8 +1187,8 @@ npx @chdf/chdf init --url https://play.clickhouse.com --user play --pull
 ${readmeQuickstart}
 
 - Browse all [${subpaths.length} subpath API references](/api/) generated from \`dist/*.d.ts\`
-- Read the [Narrative Guides](/guide/concepts) covering [Auto-Hydration](/guide/auto-hydration), [Guardrailed AI & MCP](/guide/mcp-and-ai), [Writes & Refreshable MVs](/guide/writes-and-materialized-views), [Schema-as-Code DDL](/guide/ddl-and-migrations), and [Sealed REST, Streaming & React](/guide/sealed-rest-streaming-react)
-- Explore runnable [Examples & Integration Guides](/examples/) (Node.js, MCP Agents, DDL & Writes, React Sealed Cursors, Next.js, Cloudflare Workers, \`chdb\`, Arrow + Python, Grafana, \`dbt\`)
+- Read the [Narrative Guides](/guide/concepts) covering [Auto-Hydration](/guide/auto-hydration), [Guardrailed AI & MCP Apps](/guide/mcp-and-ai), [Writes & Refreshable MVs](/guide/writes-and-materialized-views), [Schema-as-Code DDL](/guide/ddl-and-migrations), [Sealed REST, Streaming & React](/guide/sealed-rest-streaming-react), and [Lakehouse, Contracts & Audience Views](/guide/lakehouse-and-audience)
+- Explore runnable [Examples & Integration Guides](/examples/) (Node.js, MCP Agents, DDL & Writes, React Sealed Cursors, Next.js, Cloudflare Workers, \`chdb\`, Arrow + Python, Grafana, \`dbt\`, Edge Lakehouse & Parquet, Audience Views & MCP Apps)
 - Explore all [${Object.keys(errorsFile.codes).length} error & advisory codes](/errors/) with stable per-code URLs
 - Give AI coding agents a concise index via [\`llms.txt\`](/chdf/llms.txt){target=_self} or the complete single-read reference [\`llms-full.txt\`](/chdf/llms-full.txt){target=_self}
 - Launch the [Interactive Playground](/chdf/play/){target=_self} directly in your browser (zero install)
@@ -1280,12 +1284,13 @@ All \`@chdf/chdf\` subpath entry points are shipped as pure ESM modules with zer
 - Ingest rows, synthesize Refreshable MVs, and plan backfills in [Typed Writes, Refreshable MVs & Backfills](/guide/writes-and-materialized-views)
 - Manage tables as code in [Schema-as-Code DDL, Migrations & Seeding](/guide/ddl-and-migrations)
 - Ship JSON/NDJSON REST APIs, cursors, streaming, and React apps in [Sealed JSON/NDJSON REST, Streaming, Cursors & React](/guide/sealed-rest-streaming-react)
-- Query [S3, Cloudflare R2, Amazon S3 Tables, and Apache Iceberg](/guide/object-storage-and-iceberg) in place
+- Query [S3, Cloudflare R2, Amazon S3 Tables, and Apache Iceberg](/guide/object-storage-and-iceberg) in place (or on the edge via \`@chdf/chdf/lake\`)
+- Explore [Edge Lakehouse, Dual Execution, Contracts & Audience Views](/guide/lakehouse-and-audience)
 - Follow the [ClickHouse Cloud & Bitemporal Finance Cookbook](/guide/cloud-bitemporal-cookbook)
 - Migrate existing queries with the [Raw SQL & \`@clickhouse/client\` Migration Guide](/guide/migration-from-sql)
-- Browse CI-typechecked [Examples & Integration Guides](/examples/) (Node.js, MCP Agents, DDL & Writes, React Sealed Cursors, Next.js App Router, Cloudflare Workers, \`chdb\` Parquet, Arrow + Python, Grafana, \`dbt\`)
-- Understand [Core Concepts](/guide/concepts) (Frames, Semantic Layer v2, Causal Checks, Sealed Queries, Writes, DDL, MCP, and React)
-- Explore the [CLI Reference](/guide/cli) (\`init\`, \`pull\`, \`diff\`, \`migrate\`, \`seed\`, \`seal\`, \`check\`, \`doctor\`, \`info\`, \`describe\`, \`head\`, \`run\`, \`query\`, \`repl\`, \`mcp\`, \`explain\`, \`top\`, \`audit\`, \`guide\`)
+- Browse CI-typechecked [Examples & Integration Guides](/examples/) (Node.js, MCP Agents, DDL & Writes, React Sealed Cursors, Next.js App Router, Cloudflare Workers, \`chdb\` Parquet, Arrow + Python, Grafana, \`dbt\`, Edge Lakehouse & Parquet, Audience Views & MCP Apps)
+- Understand [Core Concepts](/guide/concepts) (Frames, Semantic Layer v2, Causal Checks, Sealed Queries, Writes, DDL, MCP Apps, and React)
+- Explore the [CLI Reference](/guide/cli) (\`init\`, \`eval\`, \`pull\`, \`diff\`, \`migrate\`, \`seed\`, \`seal\`, \`check\`, \`doctor\`, \`info\`, \`describe\`, \`head\`, \`run\`, \`query\`, \`repl\`, \`dev\`, \`explore\`, \`studio\`, \`audience\`, \`mcp\`, \`explain\`, \`top\`, \`audit\`, \`guide\`)
 - Configure IDE IntelliSense via [IDE & TypeScript 7 Support](/guide/ide)
 - Try chains live in the [Interactive Playground](/chdf/play/){target=_self}
 `,
@@ -1595,19 +1600,25 @@ export const POST = createMcpHandler({ ...mcpOptions, cors: true });
 | \`query_semantic_model\` | Validate & execute \`AnalyticalRequest\` under \`RequestPolicy\`, \`maxScanRows\`, and \`requireCausal\` |
 | \`run_sealed_query\` | Execute a manifest-verified sealed query alias with typed parameter binding |
 | \`query_safe_plan\` | **Disabled by default** (\`allowSafePlans: true\` opt-in); runs \`loadPlan(ir, { mode: "safe" })\` only |
+| \`chdf_app_drilldown\` | **App-only** (\`visibility: ["app"]\`) proof-carrying drilldown for \`ui://chdf/explorer\`, enforcing identical per-request tenant RLS, column redaction, causality, and scan budgets |
 
-MCP resources exposed via \`resources/list\` and \`resources/read\`: \`chdf://catalog/schema\`, \`chdf://guide/summary\`, \`chdf://models/<name>\`, and \`chdf://manifest/queries\`.
+MCP resources exposed via \`resources/list\` and \`resources/read\`: \`chdf://catalog/schema\`, \`chdf://guide/summary\`, \`chdf://models/<name>\`, \`chdf://manifest/queries\`, and the SEP-1865 MCP App UI resource \`ui://chdf/explorer\` (\`text/html;profile=mcp-app\`).
 
-## 2. Native LLM Tool Adapters (\`toLlmTools\` & \`executeLlmToolCall\`)
+### SEP-1865 MCP Apps (\`io.modelcontextprotocol/ui\`), \`2026-07-28\` & Auth Context
 
-Generate provider-specific tool definitions for **OpenAI**, **Anthropic**, and **Gemini** directly from a \`SemanticModel\`, \`SealManifest\`, or \`McpServerOptions\`, and execute returned tool calls through the exact same guardrailed dispatcher:
+When negotiating MCP \`2026-07-28\`, \`2025-11-25\`, or \`2025-03-26\`, \`createMcpServer()\` advertises \`io.modelcontextprotocol/ui\` (\`enableMcpApps: true\` by default) with a zero-network CSP, inline Governance Ribbon, \`postMessage\` bridge, and \`_meta.ui.resourceUri = "ui://chdf/explorer"\` on analytical tool responses. Pass per-request \`McpAuthContext\` into \`handleMessage()\` or \`createMcpHandler()\` to bind tenant RLS dynamically.
+
+## 2. Native LLM & Vercel AI SDK Tool Adapters (\`toLlmTools\`, \`toAiTools\`, \`executeLlmToolCall\`)
+
+Generate provider-specific tool definitions for **OpenAI**, **Anthropic**, and **Gemini** (\`toLlmTools\`) or **Vercel AI SDK** tool maps (\`toAiTools\`) directly from a \`SemanticModel\`, \`SealManifest\`, or \`McpServerOptions\`, and execute returned tool calls through the exact same guardrailed dispatcher:
 
 \`\`\`ts
-import { executeLlmToolCall, toLlmTools } from "@chdf/chdf/mcp";
+import { executeLlmToolCall, toAiTools, toLlmTools } from "@chdf/chdf/mcp";
 
 const openAiTools = toLlmTools(model, { provider: "openai", policy });
 const anthropicTools = toLlmTools(model, { provider: "anthropic", policy });
 const geminiTools = toLlmTools(model, { provider: "gemini", policy });
+const aiSdkTools = toAiTools({ model, policy });
 
 const result = await executeLlmToolCall(mcpOptions, {
   id: "call_1",
@@ -1625,11 +1636,18 @@ const result = await executeLlmToolCall(mcpOptions, {
 });
 \`\`\`
 
-## 3. CLI Stdio Server (\`npx @chdf/chdf mcp\`)
+## 3. CLI Stdio Server, Agent Skills & VQR Evals
 
-Launch a ready-to-use MCP server for Claude Desktop, Cursor, or any MCP-compatible IDE directly from the CLI:
+Launch a ready-to-use MCP server for Claude Desktop, Cursor, or any MCP-compatible IDE directly from the CLI, scaffold agent skills, and evaluate Verified Query Repository (VQR) golden suites offline:
 
 \`\`\`bash
+# Scaffold project + Claude/Cursor/Codex skill files:
+npx @chdf/chdf init --skills --agent all
+
+# Run a Verified Query Repository (VQR) eval suite offline:
+npx @chdf/chdf eval ./evals/suite.json --snapshot ./catalog.json --require-causal
+
+# Start the guardrailed MCP stdio server:
 npx @chdf/chdf mcp \\
   --url https://play.clickhouse.com --user play \\
   --max-scan-rows 10000000 --max-rows 100 --require-causal
@@ -1641,10 +1659,10 @@ Pass \`--model ./model.ts\`, \`--manifest ./manifest.json\`, \`--local\`, or \`-
 
 Point coding agents, documentation indexers, or prompt contexts directly at the generated plain-text agent files:
 
-- [\`llms.txt\`](/chdf/llms.txt){target=_self} (\`https://devinrb.github.io/chdf/llms.txt\`) — concise llmstxt.org index covering core guarantees (\`L8\`, \`L10\`, \`L11\`, \`L12\`, \`L15\`), quick CLI commands, all narrative guides, all ${subpaths.length} subpaths, all 10 examples, the error catalog, and the Interactive Playground.
-- [\`llms-full.txt\`](/chdf/llms-full.txt){target=_self} (\`https://devinrb.github.io/chdf/llms-full.txt\`) — complete single-read agent reference combining subpath summaries, all 19 CLI commands, and the full \`guide()\` reference with all 7 domain packs pre-loaded (the same DSL reference surfaced via MCP resource \`chdf://guide/summary\`).
+- [\`llms.txt\`](/chdf/llms.txt){target=_self} (\`https://devinrb.github.io/chdf/llms.txt\`) — concise llmstxt.org index covering core guarantees (\`L8\`, \`L10\`, \`L11\`, \`L12\`, \`L15\`), quick CLI commands, all narrative guides, all ${subpaths.length} subpaths, all 12 examples, the error catalog, and the Interactive Playground.
+- [\`llms-full.txt\`](/chdf/llms-full.txt){target=_self} (\`https://devinrb.github.io/chdf/llms-full.txt\`) — complete single-read agent reference combining subpath summaries, all CLI commands, and the full \`guide()\` reference with all 7 domain packs pre-loaded (the same DSL reference surfaced via MCP resource \`chdf://guide/summary\`).
 
-- See the complete runnable offline example: [Guardrailed MCP Analytics Agent](/examples/mcp-analytics-agent).
+- See runnable offline examples: [Guardrailed MCP Analytics Agent](/examples/mcp-analytics-agent) and [Audience Views, Mosaic & MCP Apps](/examples/audience-and-mcp-apps).
 - Full API reference: [\`@chdf/chdf/mcp\`](/api/mcp).
 `,
   );
@@ -1660,6 +1678,7 @@ Point coding agents, documentation indexers, or prompt contexts directly at the 
 \`conn.insert(table, data, options?)\` validates column names (\`E-NAME\`), duplicate columns (\`E-DUPCOL\`), nullability (\`E-TYPE\`), \`Enum8\`/\`Enum16\` domains (\`E-VALUE\`), and raw \`ArrowStream\` framing (\`E-STREAM-TRUNCATED\`) **before** transmitting bytes:
 
 - **Wire formats:** Streams batches (\`batchRows\`, default \`10_000\`) over HTTP using \`ArrowStream\` (when the Arrow codec is registered) or lossless \`JSONEachRow\` (\`format: "json"\` or embedded \`chdb\`).
+- **Strict/lax validation, aliases & quarantine/DLQ:** Enforce column aliases, pure-JS \`CHECK\` constraints, and multi-cell error reporting, routing invalid rows via skip/quarantine/DLQ policies rather than dropping batches silently.
 - **Async inserts:** Toggle ClickHouse server-side batching via \`{ asyncInsert: true, waitForAsyncInsert: true }\`.
 - **Zero auto-retry & cache coherence:** Writes are never silently retried on network/5xx errors, and any committed batch immediately invalidates matching target table tags in \`conn.cache\`.
 
@@ -1729,7 +1748,7 @@ console.log(rmv.rollupReadSql);  // Direct SELECT over target MergeTree
 // rmv.readFrame is a typed Frame pointing at the synthesized target table
 \`\`\`
 
-\`every\` and \`after\` are mutually exclusive (matching ClickHouse server grammar); \`offset\` is valid with \`every\`; all intervals, identifiers, and \`settings\` are strictly validated (L8).
+\`every\` and \`after\` are mutually exclusive (matching ClickHouse server grammar); \`offset\` is valid with \`every\`; all intervals, identifiers, and \`settings\` are strictly validated (L8). Pass \`populateAtomically\` on supported ClickHouse 26.11+ builds, validate MV staleness budgets with \`checkMvLatencyGuard()\`, and plan VDE/rollup placement with \`planMvVde()\` (all exported from [\`@chdf/chdf/seal\`](/api/seal)).
 
 ## 4. Partition-Chunked Historical Backfills (\`synthesizeBackfill\`)
 
@@ -1986,12 +2005,53 @@ All 9 Wave D4 domain pack transforms support both direct and curried \`.pipe()\`
 
 - See the end-to-end runnable example: [Sealed REST, Cursors & React](/examples/react-sealed-cursors).
 - Full API references: [\`@chdf/chdf/sealed\`](/api/sealed) and [\`@chdf/chdf/react\`](/api/react).
+
+## 6. Typed Clients, Static Bundles, Mosaic & Local Explorer
+
+- **Typed \`createSealedClient<Manifest>()\`:** Pass \`--types ./sealed/manifest.d.ts\` to \`chdf seal\` (or call \`sealedTypesOf()\` in [\`@chdf/chdf/seal\`](/api/seal)) to type-check query aliases, parameter shapes, and result rows end-to-end.
+- **Zero-backend static bundles:** Freeze query outputs at build time with \`chdf seal ./queries.ts --target static --static-data ./data.json --out ./sealed\` and run them offline via \`createStaticSealedClient()\` in [\`@chdf/chdf/sealed\`](/api/sealed).
+- **TanStack DB descriptors:** [\`@chdf/chdf/react\`](/api/react) includes TanStack DB collection descriptor factories alongside TanStack Query v5, SWR, and React 19 \`use()\`.
+- **Cross-filtering & local studio:** Build ratio-safe hybrid pre-agg UIs with [\`@chdf/chdf/mosaic\`](/api/mosaic) (\`createHybridPreaggConnector\`, \`requestToSearchParams\`, \`searchParamsToRequest\`, \`createExploreHandler\`) or run \`npx @chdf/chdf explore\` / \`npx @chdf/chdf studio\` locally.
+`,
+  );
+
+  write(
+    "guide/lakehouse-and-audience.md",
+    `# Edge Lakehouse, Dual Execution, Contracts & Audience Views
+
+Combine pure-JS Parquet and Iceberg v1–v3 edge reads with seamless ClickHouse escalation, dual execution against in-memory rows, open semantic/contract standards, expressive query sugar, and CSP-strict provenance-linked reports.
+
+## 1. Pure-JS Parquet & Edge Iceberg (\`@chdf/chdf/parquet\`, \`@chdf/chdf/lake\`)
+
+Read, inspect, and write Parquet purely in JavaScript with zero \`node:*\` imports and zero Wasm via [\`@chdf/chdf/parquet\`](/api/parquet) (\`writeParquet\`, \`readParquetMetadata\`, \`readParquet\`, \`parquetToLocal\`).
+
+For Apache Iceberg v1–v3 tables on object storage or REST catalogs, [\`@chdf/chdf/lake\`](/api/lake) executes manifest, partition, min/max bounds, column projection, and row-group pruning directly over HTTP Range requests with WebCrypto AWS SigV4 / Bearer / OAuth2 auth and lossless \`bigint\` time travel — escalating cleanly to ClickHouse \`icebergS3()\` / \`s3Tables()\` via \`adaptiveExecute()\` whenever edge budgets (\`maxFiles: 16\`, \`maxBytes: 64 MiB\`, \`maxRows: 500k\`) are exceeded.
+
+## 2. Dual Execution (\`externalTable\`, \`joinLocal\`) & Connection Plugins
+
+Join live ClickHouse frames against inline JavaScript arrays, \`Table\`s, or \`LocalFrame\`s using \`externalTable()\` and \`Frame.joinLocal()\` (or \`LocalFrame.joinLocal()\`). Virtual external tables compile cleanly under L8/L11 round-tripping (\`_temporary_and_external_tables\`). Register \`camelCasePlugin()\` or \`tenantRlsPlugin()\` via \`conn.withPlugin()\` to transform identifiers or enforce row-level tenant filters centrally.
+
+## 3. Expressive Query Sugar (\`cols.*\`, \`nest()\`, Multi-Fact CTEs)
+
+Select or transform groups of columns cleanly with \`cols.numeric()\`, \`cols.match()\`, and \`.exclude()\` across \`select()\` and \`assignEach()\`. Roll up nested arrays in a single \`SELECT\` with Malloy-style \`nest()\` (\`groupArrayIf(accurateCast(tuple(...)))\`), and join multiple fact tables safely via fanout-safe multi-fact CTE compilation.
+
+## 4. Open Semantic & Contract Standards (\`@chdf/chdf/ossie\`, \`@chdf/chdf/contracts\`)
+
+- **Apache Ossie / OSI v0.1–v0.2 ([\`@chdf/chdf/ossie\`](/api/ossie)):** Bidirectional \`toOssie()\` / \`fromOssie()\` semantic-layer interchange preserving clock roles, dialects, and \`chdf\` extensions.
+- **ODCS v3.2 Data Contracts ([\`@chdf/chdf/contracts\`](/api/contracts)):** Bidirectional \`toOdcs()\` / \`fromOdcs()\` import/export plus single-\`SELECT\` statistical data-quality checks (\`compileDataChecks()\`, \`runDataChecks()\`).
+
+## 5. Provenance-Linked Audience Views (\`@chdf/chdf/audience\`)
+
+Render self-contained, zero-CDN, SHA-256 CSP-strict (zero \`'unsafe-inline'\`) HTML reports with embedded provenance JSON using \`defineAudienceView()\`, \`renderAudienceHtml()\`, or \`npx @chdf/chdf audience build\`. Embed interactive Shadow-DOM exploration with zero \`innerHTML\` via \`defineChdfExploreElement()\` (\`<chdf-explore>\`).
+
+- See runnable examples: [Edge Lakehouse, Parquet, Dual-Exec & Contracts](/examples/edge-lakehouse-parquet) and [Audience Views, Mosaic & MCP Apps](/examples/audience-and-mcp-apps).
 `,
   );
 
   // CLI Reference extracted live from `src/cli.ts`
   const cliCommands = [
     "init",
+    "eval",
     "pull",
     "diff",
     "migrate",
@@ -2001,6 +2061,10 @@ All 9 Wave D4 domain pack transforms support both direct and curried \`.pipe()\`
     "head",
     "query",
     "repl",
+    "dev",
+    "explore",
+    "studio",
+    "audience",
     "mcp",
     "run",
     "explain",
@@ -2630,6 +2694,34 @@ ${readExample("object-storage/iceberg-s3-timetravel.ts")}
 `,
   );
 
+  write(
+    "examples/edge-lakehouse-parquet.md",
+    `${adaptRepoMarkdown(readExample("edge-lakehouse-parquet/README.md"), "examples/edge-lakehouse-parquet/README.md")}
+
+## \`examples/edge-lakehouse-parquet/index.ts\`
+
+\`\`\`ts
+${readExample("edge-lakehouse-parquet/index.ts")}
+\`\`\`
+
+- Source directory: [\`examples/edge-lakehouse-parquet/\`](https://github.com/DevinRB/chdf/tree/main/examples/edge-lakehouse-parquet).
+`,
+  );
+
+  write(
+    "examples/audience-and-mcp-apps.md",
+    `${adaptRepoMarkdown(readExample("audience-and-mcp-apps/README.md"), "examples/audience-and-mcp-apps/README.md")}
+
+## \`examples/audience-and-mcp-apps/index.ts\`
+
+\`\`\`ts
+${readExample("audience-and-mcp-apps/index.ts")}
+\`\`\`
+
+- Source directory: [\`examples/audience-and-mcp-apps/\`](https://github.com/DevinRB/chdf/tree/main/examples/audience-and-mcp-apps).
+`,
+  );
+
   // ---- 7b. Cookbooks (#540) -------------------------------------------------
   write(
     "guide/cloud-bitemporal-cookbook.md",
@@ -2779,6 +2871,7 @@ Instead of exposing ad-hoc SQL builders in an API route, seal your named queries
         { text: "Schema-as-Code DDL & Migrations", link: "/guide/ddl-and-migrations" },
         { text: "Sealed REST, Streaming & React", link: "/guide/sealed-rest-streaming-react" },
         { text: "Object Storage & Iceberg", link: "/guide/object-storage-and-iceberg" },
+        { text: "Lakehouse, Contracts & Audience Views", link: "/guide/lakehouse-and-audience" },
         { text: "Cloud & Bitemporal Cookbook", link: "/guide/cloud-bitemporal-cookbook" },
         { text: "Migrating from Raw SQL", link: "/guide/migration-from-sql" },
         { text: "CLI Reference", link: "/guide/cli" },
@@ -2801,6 +2894,8 @@ Instead of exposing ad-hoc SQL builders in an API route, seal your named queries
         { text: "Schema-as-Code DDL & Writes", link: "/examples/ddl-and-writes" },
         { text: "Sealed REST, Cursors & React", link: "/examples/react-sealed-cursors" },
         { text: "S3, R2, S3 Tables & Iceberg", link: "/examples/object-storage" },
+        { text: "Edge Lakehouse, Parquet & Contracts", link: "/examples/edge-lakehouse-parquet" },
+        { text: "Audience Views, Mosaic & MCP Apps", link: "/examples/audience-and-mcp-apps" },
         { text: "Next.js Sealed Gateway", link: "/examples/nextjs-sealed-gateway" },
         { text: "Cloudflare Worker", link: "/examples/cloudflare-worker" },
         { text: "Embedded chDB & Parquet", link: "/examples/chdb-parquet" },
@@ -2858,7 +2953,7 @@ Instead of exposing ad-hoc SQL builders in an API route, seal your named queries
     "## Core Guarantees",
     "",
     "- **L8 (Parameterized values & quoted identifiers):** User-supplied values travel out-of-band as typed ClickHouse parameters (`{name:Type}`); every identifier is validated and backtick-quoted — never interpolated into SQL.",
-    "- **L10 (Pure synchronous APIs):** Every non-Promise API (builders, `.sql()`, `toLocal()`, `seal()`, `@chdf/chdf/io`, `@chdf/chdf/ddl`, `@chdf/chdf/react`) performs zero network, clock, randomness, or storage I/O; network execution happens only on explicit async terminals (`L1`).",
+    "- **L10 (Pure synchronous APIs):** Every non-Promise API (builders, `.sql()`, `toLocal()`, `seal()`, `@chdf/chdf/io`, `@chdf/chdf/ddl`, `@chdf/chdf/react`, `@chdf/chdf/audience`) performs zero network, clock, randomness, or storage I/O; network execution happens only on explicit async terminals (`L1`).",
     "- **L11 (Safe untrusted plan loading):** `loadPlan(ir, { mode: \"safe\" })` and `parseSource(text, { mode: \"safe\" })` validate closed IR vocabularies without executing raw SQL; `@chdf/chdf/mcp` keeps `allowSafePlans: false` by default.",
     "- **L12 (Role & causality propagation):** Clock roles (`eventTime`, `knownAt`, `recordedAt`, `entityKeys`), uniqueness proofs, and measure additivity (`additive`, `ratio`, `nonAdditive`) propagate across every verb (`checkCausal()`, `rollup()`, `ledger()`).",
     "- **L15 (Deterministic offline compilation):** `.sql()` is a pure deterministic function of the plan, catalog snapshot, bindings, capabilities, codec, and compiler version (`compiled.format()`).",
@@ -2867,18 +2962,23 @@ Instead of exposing ad-hoc SQL builders in an API route, seal your named queries
     "",
     "```bash",
     "npm install @chdf/chdf",
-    "npx @chdf/chdf init                                                      # scaffold catalog.ts, chdf.example.ts, tsconfig.json",
+    "npx @chdf/chdf init --skills --agent all                                 # scaffold project + Claude/Cursor/Codex skills",
+    "npx @chdf/chdf eval ./evals/suite.json --snapshot ./catalog.json         # evaluate VQR / golden eval suite offline",
     "npx @chdf/chdf pull --url https://play.clickhouse.com --user play --module catalog.ts",
+    "npx @chdf/chdf pull --iceberg-rest https://catalog.example.com/v1 --warehouse analytics --out catalog.json",
     "npx @chdf/chdf query --file trades.csv \"df.filter(r => r.price.gt(10))\"   # one-shot query over files, chdb, or ClickHouse",
     "npx @chdf/chdf repl --local                                              # interactive chdf REPL",
-    "npx @chdf/chdf mcp --url https://play.clickhouse.com --user play         # guardrailed MCP JSON-RPC 2.0 server over stdio",
+    "npx @chdf/chdf dev --ddl ./schema.sql --queries ./queries.ts --mcp       # local watch loop + embedded chdb proxy",
+    "npx @chdf/chdf explore --local                                           # zero-CDN Tufte-slate interactive explorer",
+    "npx @chdf/chdf audience build ./view.ts --data ./bundle.json --out ./report.html",
+    "npx @chdf/chdf mcp --url https://play.clickhouse.com --user play         # guardrailed MCP JSON-RPC 2.0 + SEP-1865 Apps",
     "npx @chdf/chdf migrate --from prev.json --to next.json [--apply]         # L8-quoted DDL migration plan / apply",
     "npx @chdf/chdf seed --catalog catalog.json --local                       # seed empty local chdb or dev twins",
-    "npx @chdf/chdf seal ./queries.ts --target endpoints --out ./sealed       # freeze SHA-256 content-addressed queries",
+    "npx @chdf/chdf seal ./queries.ts --target static --static-data ./data.json --out ./sealed",
     "npx @chdf/chdf guide [name] [--search <query>]                           # offline DSL & domain-pack documentation",
     "```",
     "",
-    "Guardrailed MCP resources (`@chdf/chdf/mcp`, `npx @chdf/chdf mcp`): `chdf://guide/summary`, `chdf://catalog/schema`, `chdf://models/<name>`, and `chdf://manifest/queries`.",
+    "Guardrailed MCP resources (`@chdf/chdf/mcp`, `npx @chdf/chdf mcp`): `chdf://guide/summary`, `chdf://catalog/schema`, `chdf://models/<name>`, `chdf://manifest/queries`, and SEP-1865 MCP App UI `ui://chdf/explorer` (`text/html;profile=mcp-app`).",
   ].join("\n");
 
   const llmsTxt = [
@@ -2887,7 +2987,7 @@ Instead of exposing ad-hoc SQL builders in an API route, seal your named queries
     "## Full Agent Reference & Playground",
     "",
     `- [Complete Single-Read Reference (llms-full.txt)](${BASE_URL}/llms-full.txt): All ${subpaths.length} subpath summaries, all ${cliCommands.length} CLI commands, and the full \`guide()\` reference with all ${packNames.length} domain packs included.`,
-    `- [Interactive Playground](${BASE_URL}/play/): Zero-install browser Playground with Monaco TypeScript autocomplete, 11 lessons, 30 standalone recipes, local file import, and DevTools Console REPL.`,
+    `- [Interactive Playground](${BASE_URL}/play/): Zero-install browser Playground with Monaco TypeScript autocomplete, 11 lessons, 34 standalone recipes, local file import (including \`.parquet\`), and DevTools Console REPL.`,
     "",
     "## Narrative Guides",
     "",
