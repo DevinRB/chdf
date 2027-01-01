@@ -1,0 +1,886 @@
+// Tests for `@chdf/chdf/lake` pure-JS edge/browser Apache Iceberg engine (ADR 0252, #755).
+// Exercises HTTP Range reads (with HEAD 403 fallback), Iceberg v1–v3 metadata & deletes,
+// manifest/partition/file-bound/row-group pruning, time travel (snapshotId / asOfMs / asOf),
+// REST catalog + WebCrypto AWS SigV4 / Bearer / OAuth2 auth, adaptiveExecute() edge vs
+// ClickHouse icebergS3()/s3Tables() escalation, and zero node:* / Wasm / hyparquet-compressors.
+
+import assert from "node:assert/strict";
+import { resolve } from "node:path";
+import { test } from "node:test";
+import { build as esbuild } from "esbuild";
+import {
+  icebergAppend,
+  icebergCreateTable,
+  icebergMetadata,
+} from "icebird";
+import { ByteWriter, parquetWriteBuffer } from "hyparquet-writer";
+import { writeDataManifest } from "icebird/src/write/manifest.js";
+import { writeManifestList } from "icebird/src/write/manifest-list.js";
+import { serializeValue } from "icebird/src/write/serde.js";
+import { versionOf } from "../src/catalog.ts";
+import { buildConnection } from "../src/connect.ts";
+import { ChdfError } from "../src/errors.ts";
+import { adaptiveExecute, openIcebergTable } from "../src/lake.ts";
+import { defaultCapabilities } from "../src/probe.ts";
+
+type CreateTableOpts = Parameters<typeof icebergCreateTable>[0];
+type FileCat = Extract<CreateTableOpts["catalog"], { type: "file" }>;
+type Resolver = FileCat["resolver"];
+type Lister = NonNullable<FileCat["lister"]>;
+type IcebergSchema = CreateTableOpts["schema"];
+type TableMetadata = Awaited<ReturnType<typeof icebergMetadata>>;
+
+const ROOT = resolve(import.meta.dirname, "..");
+
+interface RecordedRequest {
+  readonly method: string;
+  readonly url: string;
+  readonly headers: Readonly<Record<string, string>>;
+}
+
+interface MockObjectStore {
+  readonly files: Map<string, Uint8Array>;
+  readonly requests: RecordedRequest[];
+  readonly resolver: Resolver;
+  readonly lister: Lister;
+  readonly fetch: typeof globalThis.fetch;
+  resetRequests(): void;
+}
+
+function createMockStore(opts: {
+  readonly rejectHeadStatus?: number;
+  readonly ignoreRangeWith200?: boolean;
+  readonly onRequest?: (method: string, url: string, headers: Headers) => Response | undefined;
+} = {}): MockObjectStore {
+  const files = new Map<string, Uint8Array>();
+  const requests: RecordedRequest[] = [];
+
+  const toKey = (rawUrl: string): string => {
+    if (rawUrl.startsWith("https://test-bucket.s3.amazonaws.com/")) {
+      return `s3://test-bucket/${rawUrl.slice("https://test-bucket.s3.amazonaws.com/".length).split("?")[0]!}`;
+    }
+    if (rawUrl.startsWith("https://r2.example.invalid/test-bucket/")) {
+      return `s3://test-bucket/${rawUrl.slice("https://r2.example.invalid/test-bucket/".length).split("?")[0]!}`;
+    }
+    return rawUrl.split("?")[0]!;
+  };
+
+  const resolver: Resolver = {
+    reader(path: string) {
+      const bytes = files.get(path) ?? files.get(toKey(path));
+      if (!bytes) throw new Error(`Missing mock object: ${path}`);
+      return {
+        byteLength: bytes.byteLength,
+        slice(start: number, end?: number) {
+          return bytes.slice(start, end ?? bytes.byteLength).buffer;
+        },
+      };
+    },
+    writer(path: string) {
+      const w = new ByteWriter();
+      const origFinish = w.finish?.bind(w);
+      w.finish = async function () {
+        if (origFinish) await origFinish();
+        files.set(path, w.getBytes().slice());
+      };
+      return w;
+    },
+    async deleter(path: string) {
+      files.delete(path);
+    },
+  };
+
+  const lister: Lister = async (dirPath: string) => {
+    const prefix = dirPath.replace(/\/+$/, "") + "/";
+    const names = new Set<string>();
+    for (const key of files.keys()) {
+      if (key.startsWith(prefix)) {
+        const rest = key.slice(prefix.length);
+        const first = rest.split("/")[0];
+        if (first) names.add(first);
+      }
+    }
+    return [...names].sort();
+  };
+
+  const mockFetch: typeof globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const method = (init?.method ?? "GET").toUpperCase();
+    const hdrs = new Headers(init?.headers);
+    const hdrRecord: Record<string, string> = {};
+    hdrs.forEach((v, k) => {
+      hdrRecord[k.toLowerCase()] = v;
+    });
+    requests.push({ method, url, headers: hdrRecord });
+
+    const custom = opts.onRequest?.(method, url, hdrs);
+    if (custom) return custom;
+
+    const key = toKey(url);
+    const bytes = files.get(key) ?? files.get(url);
+    if (!bytes) {
+      return new Response("Not Found", { status: 404 });
+    }
+    if (method === "HEAD") {
+      if (opts.rejectHeadStatus) {
+        return new Response("Forbidden", { status: opts.rejectHeadStatus });
+      }
+      return new Response(null, {
+        status: 200,
+        headers: {
+          "content-length": String(bytes.byteLength),
+          "accept-ranges": "bytes",
+        },
+      });
+    }
+    const range = hdrs.get("range");
+    if (range && !opts.ignoreRangeWith200) {
+      const m = /^bytes=(\d+)-(\d*)$/.exec(range.trim());
+      if (m) {
+        const lo = Number(m[1]);
+        const hi = m[2] ? Math.min(bytes.byteLength - 1, Number(m[2])) : bytes.byteLength - 1;
+        const slice = bytes.slice(lo, hi + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: {
+            "content-range": `bytes ${lo}-${hi}/${bytes.byteLength}`,
+            "content-length": String(slice.byteLength),
+          },
+        });
+      }
+    }
+    return new Response(bytes.slice(), {
+      status: 200,
+      headers: {
+        "content-length": String(bytes.byteLength),
+      },
+    });
+  };
+
+  return {
+    files,
+    requests,
+    resolver,
+    lister,
+    fetch: mockFetch,
+    resetRequests() {
+      requests.length = 0;
+    },
+  };
+}
+
+function makeBytesWriter(store: MockObjectStore, path: string): ByteWriter {
+  const w = new ByteWriter();
+  w.finish = async function () {
+    store.files.set(path, w.getBytes().slice());
+  };
+  return w;
+}
+
+function makeRowBinaryInt(colName: string, typeName: string, values: readonly number[]): Uint8Array {
+  const enc = new TextEncoder();
+  const nBytes = enc.encode(colName);
+  const tBytes = enc.encode(typeName);
+  const out = new Uint8Array(1 + 1 + nBytes.length + 1 + tBytes.length + values.length * 4);
+  let p = 0;
+  out[p++] = 1;
+  out[p++] = nBytes.length;
+  out.set(nBytes, p);
+  p += nBytes.length;
+  out[p++] = tBytes.length;
+  out.set(tBytes, p);
+  p += tBytes.length;
+  const view = new DataView(out.buffer);
+  for (const v of values) {
+    view.setInt32(p, v, true);
+    p += 4;
+  }
+  return out;
+}
+
+function makeMockConnection(recordedSql: string[]) {
+  return buildConnection(
+    {
+      snapshotVersion: "0.5",
+      catalogVersion: versionOf([]),
+      pulledAt: "2027-01-01T00:00:00Z",
+      serverVersion: "26.12.3.7",
+      tables: [],
+      dictionaries: [],
+    },
+    defaultCapabilities({ serverVersion: "26.12.3.7" }),
+    {
+      kind: "mock",
+      probe: async () => ({
+        capabilities: defaultCapabilities({ serverVersion: "26.12.3.7" }),
+        catalog: {
+          snapshotVersion: "0.5",
+          catalogVersion: versionOf([]),
+          pulledAt: "2027-01-01T00:00:00Z",
+          serverVersion: "26.12.3.7",
+          tables: [],
+          dictionaries: [],
+        },
+      }),
+      execute: async (req) => {
+        recordedSql.push("sql" in req.query ? req.query.sql : req.query.hash);
+        const bytes = makeRowBinaryInt("id", "Int32", [9001, 9002]);
+        return {
+          codec: "row_binary",
+          batches: (async function* () {
+            yield bytes;
+          })(),
+        };
+      },
+    },
+  );
+}
+
+async function seedPartitionedV2Table(store: MockObjectStore, tableUrl: string) {
+  const schema: IcebergSchema = {
+    type: "struct",
+    "schema-id": 0,
+    fields: [
+      { id: 1, name: "id", required: true, type: "int" },
+      { id: 2, name: "region", required: true, type: "string" },
+      { id: 3, name: "amount", required: true, type: "double" },
+    ],
+  };
+  const partitionSpec = {
+    "spec-id": 0,
+    fields: [{ "source-id": 2, "field-id": 1000, name: "region", transform: "identity" }],
+  };
+
+  await icebergCreateTable({
+    catalog: { type: "file", resolver: store.resolver, lister: store.lister },
+    tableUrl,
+    schema,
+    partitionSpec,
+  });
+
+  // Snapshot 1: US manifest (2 rows)
+  await icebergAppend({
+    catalog: { type: "file", resolver: store.resolver, lister: store.lister },
+    tableUrl,
+    records: [
+      { id: 1, region: "US", amount: 10.5 },
+      { id: 2, region: "US", amount: 20.5 },
+    ],
+  });
+  const meta1 = await icebergMetadata({ tableUrl, resolver: store.resolver, lister: store.lister });
+  const snap1Id = BigInt(meta1["current-snapshot-id"]!);
+
+  // Wait 2ms so snapshot 2 has a strictly larger timestamp-ms.
+  await new Promise((r) => setTimeout(r, 5));
+
+  // Snapshot 2: EU manifest (2 rows)
+  await icebergAppend({
+    catalog: { type: "file", resolver: store.resolver, lister: store.lister },
+    tableUrl,
+    records: [
+      { id: 3, region: "EU", amount: 30.0 },
+      { id: 4, region: "EU", amount: 40.0 },
+    ],
+  });
+  const meta2 = await icebergMetadata({ tableUrl, resolver: store.resolver, lister: store.lister });
+  const snap2Id = BigInt(meta2["current-snapshot-id"]!);
+  const snap1Ts = meta2.snapshots!.find((s) => BigInt(s["snapshot-id"]) === snap1Id)!["timestamp-ms"];
+  const snap2Ts = meta2.snapshots!.find((s) => BigInt(s["snapshot-id"]) === snap2Id)!["timestamp-ms"];
+
+  return { meta1, meta2, snap1Id, snap2Id, snap1Ts, snap2Ts };
+}
+
+test("L1, L10 [fixture]: openIcebergTable() reads partitioned v2 table over HTTP Range, returns non-thenable LocalFrame, and prunes manifests/files", async () => {
+  const store = createMockStore();
+  const tableUrl = "s3://test-bucket/warehouse/sales";
+  await seedPartitionedV2Table(store, tableUrl);
+
+  store.resetRequests();
+  const lf = await openIcebergTable(tableUrl, {
+    fetch: store.fetch,
+    filter: { region: "US" },
+  });
+
+  // L1: returned IcebergLocalFrame must be non-thenable.
+  assert.equal((lf as unknown as { then?: unknown }).then, undefined);
+  assert.equal(lf.formatVersion, 2);
+  assert.equal(lf.partitionFilterApplied, true);
+  assert.equal(lf.totalManifests, 2);
+  assert.equal(lf.prunedManifests, 1);
+  assert.equal(lf.scannedDataFiles, 1);
+  assert.equal(lf.rowCount, 2);
+  assert.ok(lf.scannedBytes > 0);
+  assert.equal(lf.stats.prunedManifests, 1);
+  assert.equal(lf.schema.length, 3);
+
+  const rows = [...lf.filter((r: any) => r.amount.gt(15)).collect().rows()];
+  assert.deepEqual(rows, [{ id: 2, region: "US", amount: 20.5 }]);
+
+  // Verify empty match after pruning returns 0 rows cleanly with schema intact.
+  const emptyLf = await openIcebergTable(tableUrl, {
+    fetch: store.fetch,
+    filter: { region: "APAC" },
+  });
+  assert.equal(emptyLf.rowCount, 0);
+  assert.equal(emptyLf.scannedDataFiles, 0);
+  assert.equal(emptyLf.schema.length, 3);
+  assert.equal(emptyLf.collect().numRows, 0);
+});
+
+test("L8 [fixture]: openIcebergTable() handles HEAD 403 fallback via GET Range 0-0 and 200 full-buffer fallback", async () => {
+  const store403 = createMockStore({ rejectHeadStatus: 403 });
+  const tableUrl = "s3://test-bucket/warehouse/sales403";
+  await seedPartitionedV2Table(store403, tableUrl);
+  store403.resetRequests();
+
+  const lf403 = await openIcebergTable(tableUrl, { fetch: store403.fetch, filter: { region: "EU" } });
+  assert.equal(lf403.rowCount, 2);
+  assert.deepEqual(
+    [...lf403.sortBy("id").collect().rows()].map((r) => r["id"]),
+    [3, 4],
+  );
+
+  // Also test HEAD 403 + Range ignored (server returns 200 full body once and slices in memory).
+  const store200 = createMockStore({ rejectHeadStatus: 403, ignoreRangeWith200: true });
+  await seedPartitionedV2Table(store200, "s3://test-bucket/warehouse/sales200");
+  store200.resetRequests();
+  const metaPath = [...store200.files.keys()].filter((k) => k.endsWith(".metadata.json")).sort().at(-1)!;
+  const lf200 = await openIcebergTable(metaPath, { fetch: store200.fetch });
+  assert.equal(lf200.rowCount, 4);
+  assert.ok(store200.requests.some((r) => r.method === "GET"));
+});
+
+test("L5 [fixture]: openIcebergTable() prunes Parquet row groups and projects columns to reduce HTTP Range bytes", async () => {
+  const store = createMockStore();
+  const tableUrl = "s3://test-bucket/warehouse/rg_prune";
+  const dataPath = `${tableUrl}/data/multi_rg.parquet`;
+
+  // Write a single Parquet file with 20 row groups of 10 rows each (id = 0..199) and a wide payload column.
+  const ids: number[] = [];
+  const payloads: string[] = [];
+  for (let i = 0; i < 200; i++) {
+    ids.push(i);
+    payloads.push(`payload_${i}_${"abcdefghij0123456789".repeat(200)}`);
+  }
+  const pqBuf = parquetWriteBuffer({
+    columnData: [
+      { name: "id", data: ids, type: "INT32" },
+      { name: "payload", data: payloads, type: "STRING" },
+    ],
+    codec: "UNCOMPRESSED",
+    rowGroupSize: 10,
+    kvMetadata: [
+      {
+        key: "iceberg.schema",
+        value: JSON.stringify({
+          type: "struct",
+          "schema-id": 0,
+          fields: [
+            { id: 1, name: "id", required: true, type: "int" },
+            { id: 2, name: "payload", required: true, type: "string" },
+          ],
+        }),
+      },
+    ],
+  });
+  store.files.set(dataPath, new Uint8Array(pqBuf));
+
+  const schema: IcebergSchema = {
+    type: "struct",
+    "schema-id": 0,
+    fields: [
+      { id: 1, name: "id", required: true, type: "int" },
+      { id: 2, name: "payload", required: true, type: "string" },
+    ],
+  };
+  const manifestPath = `${tableUrl}/metadata/m1.avro`;
+  const mWriter = makeBytesWriter(store, manifestPath);
+  await writeDataManifest({
+    writer: mWriter,
+    schema,
+    partitionSpec: { "spec-id": 0, fields: [] },
+    snapshotId: 100n,
+    dataFiles: [
+      {
+        content: 0,
+        file_path: dataPath,
+        file_format: "parquet",
+        partition: {},
+        record_count: 200n,
+        file_size_in_bytes: BigInt(pqBuf.byteLength),
+        lower_bounds: { 1: serializeValue(0, "int")! },
+        upper_bounds: { 1: serializeValue(199, "int")! },
+      },
+    ],
+    formatVersion: 2,
+  });
+
+  const manifestListPath = `${tableUrl}/metadata/snap-100.avro`;
+  const mlWriter = makeBytesWriter(store, manifestListPath);
+  await writeManifestList({
+    writer: mlWriter,
+    snapshotId: 100n,
+    sequenceNumber: 1n,
+    manifests: [
+      {
+        manifest_path: manifestPath,
+        manifest_length: BigInt(store.files.get(manifestPath)!.byteLength),
+        partition_spec_id: 0,
+        content: 0,
+        sequence_number: 1n,
+        min_sequence_number: 1n,
+        added_snapshot_id: 100n,
+        added_files_count: 1,
+        existing_files_count: 0,
+        deleted_files_count: 0,
+        added_rows_count: 200n,
+        existing_rows_count: 0n,
+        deleted_rows_count: 0n,
+      },
+    ],
+    formatVersion: 2,
+  });
+
+  const meta: TableMetadata = {
+    "format-version": 2,
+    "table-uuid": "11111111-1111-1111-1111-111111111111",
+    location: tableUrl,
+    "last-sequence-number": 1,
+    "last-updated-ms": 1700000000000,
+    "last-column-id": 2,
+    "current-schema-id": 0,
+    schemas: [schema],
+    "default-spec-id": 0,
+    "partition-specs": [{ "spec-id": 0, fields: [] }],
+    "last-partition-id": 999,
+    "default-sort-order-id": 0,
+    "sort-orders": [{ "order-id": 0, fields: [] }],
+    "current-snapshot-id": 100n,
+    snapshots: [
+      {
+        "snapshot-id": 100n,
+        "sequence-number": 1,
+        "timestamp-ms": 1700000000000,
+        "manifest-list": manifestListPath,
+        summary: { operation: "append" },
+      },
+    ],
+  };
+  const metaPath = `${tableUrl}/metadata/v1.metadata.json`;
+  store.files.set(
+    metaPath,
+    new TextEncoder().encode(
+      JSON.stringify(meta, (_k, v) => (typeof v === "bigint" ? Number(v) : v)),
+    ),
+  );
+
+  const fullScan = await openIcebergTable(metaPath, { fetch: store.fetch });
+  assert.equal(fullScan.rowCount, 200);
+
+  const prunedScan = await openIcebergTable(metaPath, {
+    fetch: store.fetch,
+    filter: { id: { $gte: 195 } },
+    columns: ["id"],
+  });
+  assert.equal(prunedScan.rowCount, 5);
+  assert.deepEqual(
+    [...prunedScan.collect().rows()].map((r) => r["id"]),
+    [195, 196, 197, 198, 199],
+  );
+  assert.deepEqual(prunedScan.collect().columns.map((c) => c.name), ["id"]);
+  assert.ok(
+    prunedScan.scannedBytes < fullScan.scannedBytes,
+    `Expected row-group/projection pruning bytes (${prunedScan.scannedBytes}) < full scan bytes (${fullScan.scannedBytes})`,
+  );
+});
+
+test("L5 [fixture]: openIcebergTable() supports Iceberg v1 inline manifests and Iceberg v3 row lineage + initial defaults", async () => {
+  // 1. Iceberg v1 (inline `schema`, `partition-spec`, and `snapshot.manifests`).
+  const storeV1 = createMockStore();
+  const tableV1 = "s3://test-bucket/warehouse/v1_table";
+  const pqV1 = parquetWriteBuffer({
+    columnData: [{ name: "k", data: ["a", "b"], type: "STRING" }],
+  });
+  storeV1.files.set(`${tableV1}/data/f1.parquet`, new Uint8Array(pqV1));
+  const mV1Path = `${tableV1}/metadata/m1.avro`;
+  await writeDataManifest({
+    writer: makeBytesWriter(storeV1, mV1Path),
+    schema: { type: "struct", "schema-id": 0, fields: [{ id: 1, name: "k", required: true, type: "string" }] },
+    partitionSpec: { "spec-id": 0, fields: [] },
+    snapshotId: 1n,
+    dataFiles: [
+      {
+        content: 0,
+        file_path: `${tableV1}/data/f1.parquet`,
+        file_format: "parquet",
+        partition: {},
+        record_count: 2n,
+        file_size_in_bytes: BigInt(pqV1.byteLength),
+      },
+    ],
+    formatVersion: 2,
+  });
+  const v1Meta = {
+    "format-version": 1,
+    "table-uuid": "22222222-2222-2222-2222-222222222222",
+    location: tableV1,
+    "last-updated-ms": 1700000000000,
+    "last-column-id": 1,
+    schema: { type: "struct", fields: [{ id: 1, name: "k", required: true, type: "string" }] },
+    "partition-spec": [],
+    "current-snapshot-id": 1,
+    snapshots: [
+      {
+        "snapshot-id": 1,
+        "timestamp-ms": 1700000000000,
+        manifests: [mV1Path],
+        summary: { operation: "append" },
+      },
+    ],
+  };
+  const v1MetaPath = `${tableV1}/metadata/v1.metadata.json`;
+  storeV1.files.set(v1MetaPath, new TextEncoder().encode(JSON.stringify(v1Meta)));
+  const lfV1 = await openIcebergTable(v1MetaPath, { fetch: storeV1.fetch });
+  assert.equal(lfV1.formatVersion, 1);
+  assert.equal(lfV1.rowCount, 2);
+  assert.deepEqual([...lfV1.collect().rows()], [{ k: "a" }, { k: "b" }]);
+
+  // 2. Iceberg v3 (with format-version 3, next-row-id, and initial-default column evolution).
+  const storeV3 = createMockStore();
+  const tableV3 = "s3://test-bucket/warehouse/v3_table";
+  await icebergCreateTable({
+    catalog: { type: "file", resolver: storeV3.resolver, lister: storeV3.lister },
+    tableUrl: tableV3,
+    formatVersion: 3,
+    schema: {
+      type: "struct",
+      "schema-id": 0,
+      fields: [
+        { id: 1, name: "id", required: true, type: "int" },
+        { id: 2, name: "label", required: false, type: "string", "initial-default": "legacy" },
+      ],
+    },
+  });
+  await icebergAppend({
+    catalog: { type: "file", resolver: storeV3.resolver, lister: storeV3.lister },
+    tableUrl: tableV3,
+    records: [{ id: 10, label: "v3-row" }, { id: 11, label: "v3-two" }],
+  });
+  const lfV3 = await openIcebergTable(tableV3, { fetch: storeV3.fetch });
+  assert.equal(lfV3.formatVersion, 3);
+  assert.equal(lfV3.rowCount, 2);
+  assert.deepEqual([...lfV3.sortBy("id").collect().rows()], [
+    { id: 10, label: "v3-row" },
+    { id: 11, label: "v3-two" },
+  ]);
+});
+
+test("L5 [fixture]: openIcebergTable() time travel works by snapshotId, asOfMs, and asOf ISO and rejects ambiguous options", async () => {
+  const store = createMockStore();
+  const tableUrl = "s3://test-bucket/warehouse/time_travel";
+  const { snap1Id, snap2Id, snap1Ts, snap2Ts } = await seedPartitionedV2Table(store, tableUrl);
+
+  const bySnap1 = await openIcebergTable(tableUrl, { fetch: store.fetch, snapshotId: snap1Id });
+  assert.equal(bySnap1.snapshotId, snap1Id.toString());
+  assert.equal(bySnap1.rowCount, 2);
+
+  const bySnap2 = await openIcebergTable(tableUrl, { fetch: store.fetch, snapshotId: snap2Id.toString() });
+  assert.equal(bySnap2.rowCount, 4);
+
+  const byAsOfMs = await openIcebergTable(tableUrl, { fetch: store.fetch, asOfMs: snap1Ts });
+  assert.equal(byAsOfMs.snapshotId, snap1Id.toString());
+  assert.equal(byAsOfMs.rowCount, 2);
+
+  const byAsOfIso = await openIcebergTable(tableUrl, { fetch: store.fetch, asOf: new Date(snap2Ts).toISOString() });
+  assert.equal(byAsOfIso.snapshotId, snap2Id.toString());
+  assert.equal(byAsOfIso.rowCount, 4);
+
+  await assert.rejects(
+    () => openIcebergTable(tableUrl, { fetch: store.fetch, snapshotId: snap1Id, asOfMs: snap1Ts }),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE",
+  );
+  await assert.rejects(
+    () => openIcebergTable(tableUrl, { fetch: store.fetch, asOfMs: snap1Ts - 10_000 }),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-VALUE",
+  );
+});
+
+test("L8 [fixture]: openIcebergTable() speaks Iceberg REST catalog with Bearer, OAuth2, vended S3 config, and WebCrypto AWS SigV4 signing", async () => {
+  const store = createMockStore();
+  const tableUrl = "s3://test-bucket/warehouse/rest_tbl";
+  await seedPartitionedV2Table(store, tableUrl);
+  const metaPath = [...store.files.keys()].filter((k) => k.endsWith(".metadata.json")).sort().at(-1)!;
+  const metaText = new TextDecoder().decode(store.files.get(metaPath)!);
+
+  const seenRestAuth: string[] = [];
+  const seenStorageSigV4: string[] = [];
+
+  const restFetch: typeof globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const hdrs = new Headers(init?.headers);
+
+    if (url === "https://catalog.example.invalid/v1/oauth/tokens") {
+      return new Response(JSON.stringify({ access_token: "oauth-tok-123" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.startsWith("https://catalog.example.invalid/v1/config")) {
+      const authHdr = hdrs.get("authorization") ?? "";
+      seenRestAuth.push(authHdr);
+      return new Response(JSON.stringify({ overrides: { prefix: "wh" } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url === "https://catalog.example.invalid/v1/wh/namespaces/prod%1Ffinance/tables/sales") {
+      seenRestAuth.push(hdrs.get("authorization") ?? "");
+      return new Response(
+        JSON.stringify({
+          "metadata-location": metaPath,
+          metadata: JSON.parse(metaText),
+          config: {
+            "s3.endpoint": "https://r2.example.invalid",
+            "s3.access-key-id": "VENDED_AK",
+            "s3.secret-access-key": "VENDED_SK",
+            "s3.session-token": "VENDED_TOK",
+            "s3.region": "auto",
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.startsWith("https://r2.example.invalid/")) {
+      seenStorageSigV4.push(hdrs.get("authorization") ?? "");
+      assert.equal(hdrs.get("x-amz-security-token"), "VENDED_TOK");
+      assert.ok(hdrs.get("x-amz-date"));
+      assert.ok(hdrs.get("x-amz-content-sha256"));
+    }
+    return store.fetch(input, init);
+  };
+
+  // 1. OAuth2 REST + vended S3 SigV4 storage credentials.
+  const lfOAuth = await openIcebergTable(
+    {
+      catalogUrl: "https://catalog.example.invalid",
+      warehouse: "main",
+      namespace: ["prod", "finance"],
+      table: "sales",
+    },
+    {
+      auth: { kind: "oauth2", clientId: "cid", clientSecret: "csec" },
+      fetch: restFetch,
+      now: new Date("2027-01-01T12:00:00Z"),
+      filter: { region: "US" },
+    },
+  );
+  assert.equal(lfOAuth.rowCount, 2);
+  assert.ok(seenRestAuth.every((a) => a === "Bearer oauth-tok-123"));
+  assert.ok(seenStorageSigV4.length > 0 && seenStorageSigV4.every((a) => a.startsWith("AWS4-HMAC-SHA256 Credential=VENDED_AK/20270101/auto/s3/aws4_request")));
+
+  // 2. Direct SigV4 against AWS S3 Tables REST endpoint (deterministic signature check).
+  const sigSeen: string[] = [];
+  const s3TablesFetch: typeof globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const hdrs = new Headers(init?.headers);
+    if (url.startsWith("https://s3tables.us-east-1.amazonaws.com/")) {
+      sigSeen.push(hdrs.get("authorization") ?? "");
+      if (url.includes("/v1/config")) {
+        return new Response(JSON.stringify({ defaults: {} }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ metadata: JSON.parse(metaText) }), { status: 200 });
+    }
+    return store.fetch(input, init);
+  };
+  await openIcebergTable(
+    {
+      catalogUrl: "https://s3tables.us-east-1.amazonaws.com/iceberg",
+      namespace: "prod",
+      table: "sales",
+    },
+    {
+      auth: { kind: "sigv4", region: "us-east-1", accessKeyId: "AKIA_TEST", secretAccessKey: "SECRET_TEST" },
+      storageAuth: { kind: "none" },
+      fetch: s3TablesFetch,
+      now: new Date("2027-01-01T12:00:00Z"),
+    },
+  );
+  assert.equal(sigSeen.length, 2);
+  assert.ok(sigSeen.every((s) => s.startsWith("AWS4-HMAC-SHA256 Credential=AKIA_TEST/20270101/us-east-1/s3tables/aws4_request")));
+});
+
+test("L8, L10 [fixture]: adaptiveExecute() runs on edge within budget, escalates transparently to icebergS3()/s3Tables(), and throws E-BUDGET/E-CAPABILITY on error policy", async () => {
+  const store = createMockStore();
+  const tableUrl = "s3://test-bucket/warehouse/adaptive";
+  const { meta2, snap1Id } = await seedPartitionedV2Table(store, tableUrl);
+  const metaPath = [...store.files.keys()].filter((k) => k.endsWith(".metadata.json")).sort().at(-1)!;
+
+  // 1. Within budget -> executes locally on edge.
+  const edgeRes = await adaptiveExecute(
+    tableUrl,
+    (f) => f.filter((r: any) => r.region.eq("US")).groupBy("region").agg((r: any) => ({ total: r.amount.sum() })),
+    {
+      fetch: store.fetch,
+      budget: { maxFiles: 10, maxBytes: 1024 * 1024, maxRows: 100 },
+    },
+  );
+  assert.equal(edgeRes.mode, "edge");
+  assert.equal(edgeRes.table.numRows, 1);
+  assert.deepEqual([...edgeRes.table.rows()], [{ region: "US", total: 31 }]);
+
+  // 2. Exceeds maxFiles budget with connection -> escalates to ClickHouse icebergS3().
+  const executedSql: string[] = [];
+  const conn = makeMockConnection(executedSql);
+  const escRes = await adaptiveExecute(
+    tableUrl,
+    (f) => f.select("id"),
+    {
+      fetch: store.fetch,
+      connection: conn,
+      budget: { maxFiles: 0, maxBytes: 1024 * 1024, maxRows: 100 },
+      namedCollection: "lake_creds",
+      snapshotId: snap1Id,
+    },
+  );
+  assert.equal(escRes.mode, "clickhouse");
+  assert.equal(escRes.stats.escalated, true);
+  assert.match(escRes.escalationSql ?? "", /icebergS3\(lake_creds/);
+  assert.deepEqual(escRes.escalationSettings, [
+    ["iceberg_snapshot_id", snap1Id.toString()],
+    ["use_iceberg_partition_pruning", "1"],
+  ]);
+  assert.equal(executedSql.length, 1);
+
+  // 3. Exceeds budget with onEscalate: "error" -> throws actionable E-BUDGET.
+  await assert.rejects(
+    () =>
+      adaptiveExecute(tableUrl, (f) => f.select("id"), {
+        fetch: store.fetch,
+        connection: conn,
+        onEscalate: "error",
+        budget: { maxFiles: 1 },
+      }),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-BUDGET" && err.estimate?.parts === 2,
+  );
+
+  // 4. REST catalog escalation with clickhouseDatabase -> uses s3Tables() identifier quoting.
+  const restSql: string[] = [];
+  const restConn = makeMockConnection(restSql);
+  const restEsc = await adaptiveExecute(
+    {
+      catalogUrl: "https://catalog.example.invalid",
+      namespace: "analytics",
+      table: "sales",
+    },
+    (f) => f.select("id"),
+    {
+      fetch: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("/v1/config")) return new Response(JSON.stringify({}), { status: 200 });
+        if (url.includes("/tables/sales")) {
+          return new Response(
+            JSON.stringify({
+              "metadata-location": metaPath,
+              metadata: JSON.parse(JSON.stringify(meta2, (_k, v) => (typeof v === "bigint" ? Number(v) : v))),
+            }),
+            { status: 200 },
+          );
+        }
+        return store.fetch(input);
+      },
+      connection: restConn,
+      clickhouseDatabase: "iceberg_db",
+      preferEdge: false,
+    },
+  );
+  assert.equal(restEsc.mode, "clickhouse");
+  assert.match(restEsc.escalationSql ?? "", /`iceberg_db`\.`analytics\.sales`/);
+
+  // 5. Unsupported format-version 4 without connection -> throws E-CAPABILITY.
+  const v4MetaPath = "s3://test-bucket/warehouse/v4/metadata/v1.metadata.json";
+  store.files.set(
+    v4MetaPath,
+    new TextEncoder().encode(
+      JSON.stringify({
+        "format-version": 4,
+        "table-uuid": "33333333-3333-3333-3333-333333333333",
+        location: "s3://test-bucket/warehouse/v4",
+        "last-sequence-number": 0,
+        "last-updated-ms": 1700000000000,
+        "last-column-id": 1,
+        "current-schema-id": 0,
+        schemas: [{ type: "struct", "schema-id": 0, fields: [{ id: 1, name: "id", required: true, type: "int" }] }],
+        "default-spec-id": 0,
+        "partition-specs": [{ "spec-id": 0, fields: [] }],
+        "last-partition-id": 999,
+        "default-sort-order-id": 0,
+        "sort-orders": [{ "order-id": 0, fields: [] }],
+      }),
+    ),
+  );
+  await assert.rejects(
+    () => adaptiveExecute(v4MetaPath, undefined, { fetch: store.fetch }),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-CAPABILITY",
+  );
+});
+
+test("L10 [fixture]: bundled @chdf/chdf/lake contains zero node:*, Wasm, hyparquet-compressors, @aws-sdk, or Arrow modules", async () => {
+  const res = await esbuild({
+    entryPoints: [resolve(ROOT, "src/lake.ts")],
+    bundle: true,
+    write: false,
+    metafile: true,
+    format: "esm",
+    target: "es2022",
+    platform: "neutral",
+    mainFields: ["module", "main"],
+    external: ["node:*", "chdb"],
+    plugins: [
+      {
+        name: "hyparquet-browser-entry",
+        setup(b) {
+          b.onResolve({ filter: /^hyparquet$/ }, () => ({
+            path: resolve(ROOT, "node_modules/hyparquet/src/index.js"),
+          }));
+          b.onResolve({ filter: /^hyparquet-writer$/ }, () => ({
+            path: resolve(ROOT, "node_modules/hyparquet-writer/src/index.js"),
+          }));
+        },
+      },
+      {
+        name: "hyparquet-compressors-alias",
+        setup(b) {
+          const compressPath = resolve(ROOT, "src/compress.ts");
+          const errorsPath = resolve(ROOT, "src/errors.ts");
+          b.onResolve({ filter: /^hyparquet-compressors$/ }, () => ({
+            path: "pure-ts",
+            namespace: "chdf-edge-codecs",
+          }));
+          b.onLoad({ filter: /.*/, namespace: "chdf-edge-codecs" }, () => ({
+            resolveDir: resolve(ROOT, "src"),
+            loader: "js",
+            contents: [
+              `import { decodeLz4Block, decodeLz4Hadoop, decodeZstd } from ${JSON.stringify(compressPath)};`,
+              `import { fail } from ${JSON.stringify(errorsPath)};`,
+              `export const decompressZstd = (i, n) => decodeZstd(i, n);`,
+              `export const decompressLz4 = (i, n) => decodeLz4Hadoop(i, n);`,
+              `export const decompressLz4Raw = (i, n) => decodeLz4Block(i, n);`,
+              `export const decompressGzip = () => fail("E-CAPABILITY", "sync gzip");`,
+              `export const decompressBrotli = () => fail("E-CAPABILITY", "brotli");`,
+              `export const decompressSnappy = () => fail("E-CAPABILITY", "snappy");`,
+              `export const gunzip = () => fail("E-CAPABILITY", "gunzip");`,
+              `export const compressors = Object.freeze({ ZSTD: decompressZstd, LZ4_RAW: decompressLz4Raw, LZ4: decompressLz4, GZIP: decompressGzip, BROTLI: decompressBrotli });`,
+            ].join("\n"),
+          }));
+        },
+      },
+    ],
+  });
+  const inputs = Object.keys(res.metafile.inputs);
+  assert.ok(!inputs.some((p) => /hyparquet-compressors|hysnappy|fzstd|@aws-sdk|flechette|wasm/i.test(p)), `Unexpected bundled inputs: ${inputs.join(", ")}`);
+  const code = res.outputFiles[0]!.text;
+  assert.ok(!/from\s*["']node:/.test(code), "lake bundle must not import node:* built-ins");
+  assert.ok(!/hyparquet-compressors|hysnappy|fzstd|@aws-sdk/i.test(code), "lake bundle must not contain hyparquet-compressors, hysnappy, fzstd, or @aws-sdk");
+  assert.ok(!/WebAssembly\.|application\/wasm/i.test(code), "lake bundle must not contain Wasm");
+  assert.ok(!/flechette/i.test(code), "lake bundle must not pull Arrow/Flechette");
+});

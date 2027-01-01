@@ -2864,10 +2864,11 @@ export declare const createExploreHandler: (
         resolve(ROOT, "src/ossie.ts"),
         resolve(ROOT, "src/contracts-odcs.ts"),
         resolve(ROOT, "src/audience.ts"),
+        resolve(ROOT, "src/lake.ts"),
       ],
       { cwd: ROOT, encoding: "utf8", stdio: "pipe" },
     );
-    for (const modName of ["ossie", "contracts-odcs", "audience"] as const) {
+    for (const modName of ["ossie", "contracts-odcs", "audience", "lake"] as const) {
       const raw = readFileSync(join(tmpSubDts, `src/${modName}.d.ts`), "utf8");
       const rewritten = raw
         .replace(/(from\s+["'])\.\.\/spec\/contracts\.(?:ts|js)(["'])/g, "$1./contracts.js$2")
@@ -2935,6 +2936,7 @@ export async function buildDist(): Promise<{
       ossie: resolve(ROOT, "src/ossie.ts"),
       "contracts-odcs": resolve(ROOT, "src/contracts-odcs.ts"),
       audience: resolve(ROOT, "src/audience.ts"),
+      lake: resolve(ROOT, "src/lake.ts"),
       cli: resolve(ROOT, "src/cli.ts"),
     },
     outdir: DIST,
@@ -2955,6 +2957,36 @@ export async function buildDist(): Promise<{
         setup(b) {
           b.onResolve({ filter: /^hyparquet$/ }, () => ({
             path: resolve(ROOT, "node_modules/hyparquet/src/index.js"),
+          }));
+          b.onResolve({ filter: /^hyparquet-writer$/ }, () => ({
+            path: resolve(ROOT, "node_modules/hyparquet-writer/src/index.js"),
+          }));
+        },
+      },
+      {
+        name: "hyparquet-compressors-alias",
+        setup(b) {
+          const compressPath = resolve(ROOT, "src/compress.ts");
+          const errorsPath = resolve(ROOT, "src/errors.ts");
+          b.onResolve({ filter: /^hyparquet-compressors$/ }, () => ({
+            path: "pure-ts",
+            namespace: "chdf-edge-codecs",
+          }));
+          b.onLoad({ filter: /.*/, namespace: "chdf-edge-codecs" }, () => ({
+            resolveDir: resolve(ROOT, "src"),
+            loader: "js",
+            contents: [
+              `import { decodeLz4Block, decodeLz4Hadoop, decodeZstd } from ${JSON.stringify(compressPath)};`,
+              `import { fail } from ${JSON.stringify(errorsPath)};`,
+              `export const decompressZstd = (input, outputLength) => decodeZstd(input, outputLength);`,
+              `export const decompressLz4 = (input, outputLength) => decodeLz4Hadoop(input, outputLength);`,
+              `export const decompressLz4Raw = (input, outputLength) => decodeLz4Block(input, outputLength);`,
+              `export const decompressGzip = () => fail("E-CAPABILITY", "Sync GZIP decompression is unavailable in the pure-JS edge bundle.");`,
+              `export const decompressBrotli = () => fail("E-CAPABILITY", "BROTLI decompression is unavailable in the pure-JS edge bundle; escalate to ClickHouse via adaptiveExecute().");`,
+              `export const decompressSnappy = () => fail("E-CAPABILITY", "Use hyparquet built-in pure-JS SNAPPY instead of Wasm hysnappy.");`,
+              `export const gunzip = () => fail("E-CAPABILITY", "Avro deflate decompression is unavailable synchronously in the pure-JS edge bundle; escalate to ClickHouse via adaptiveExecute().");`,
+              `export const compressors = Object.freeze({ ZSTD: decompressZstd, LZ4_RAW: decompressLz4Raw, LZ4: decompressLz4, GZIP: decompressGzip, BROTLI: decompressBrotli });`,
+            ].join("\n"),
           }));
         },
       },
@@ -3137,6 +3169,22 @@ export async function buildDist(): Promise<{
     if (badPq.length > 0) throw new Error(`${rel} pulled in hyparquet modules: ${badPq.join(", ")}`);
   }
 
+  const lakeGraph = walkGraph("dist/lake.js");
+  const badLakeNode = [...lakeGraph.externals].filter((p) => p.startsWith("node:") || p === "fs");
+  const badLakeCompressors = [...lakeGraph.inputs].filter((inp) => /hyparquet-compressors|hysnappy|fzstd|wasm/i.test(inp));
+  const badLakeAws = [
+    ...[...lakeGraph.inputs].filter((inp) => /@aws-sdk/i.test(inp)),
+    ...[...lakeGraph.externals].filter((p) => /@aws-sdk/i.test(p)),
+  ];
+  const badLakeArrow = [
+    ...[...lakeGraph.inputs].filter((inp) => inp.endsWith("src/arrow.ts") || /flechette/i.test(inp)),
+    ...[...lakeGraph.externals].filter((p) => p === "./arrow.js" || /arrow|flechette/i.test(p)),
+  ];
+  if (badLakeNode.length > 0) throw new Error(`dist/lake.js pulled in Node built-ins: ${badLakeNode.join(", ")}`);
+  if (badLakeCompressors.length > 0) throw new Error(`dist/lake.js pulled in forbidden compressor/Wasm modules: ${badLakeCompressors.join(", ")}`);
+  if (badLakeAws.length > 0) throw new Error(`dist/lake.js pulled in @aws-sdk modules: ${badLakeAws.join(", ")}`);
+  if (badLakeArrow.length > 0) throw new Error(`dist/lake.js pulled in Arrow/Flechette modules: ${badLakeArrow.join(", ")}`);
+
   return { files: Object.keys(outputs), sealedCompilerFree, sealedArrowFree };
 }
 
@@ -3304,6 +3352,7 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
     const ossieSpecifier = resolve(DIST, "ossie.js").replace(/\\/g, "/");
     const contractsSpecifier = resolve(DIST, "contracts-odcs.js").replace(/\\/g, "/");
     const audienceSpecifier = resolve(DIST, "audience.js").replace(/\\/g, "/");
+    const lakeSpecifier = resolve(DIST, "lake.js").replace(/\\/g, "/");
     const qfSpecifier = resolve(DIST, "packs/qf.js").replace(/\\/g, "/");
     writeFileSync(
       join(tmpDir, "check.ts"),
@@ -3312,6 +3361,7 @@ import type { ChdbModuleLike, ChdbSessionLike, ChdbTransportOptions, ConnectLoca
 import { fromOssie, toOssie, type OssieDocument, type OssieImportResult } from ${JSON.stringify(ossieSpecifier)};
 import { compileDataChecks, fromOdcs, runDataChecks, toOdcs, type DataCheck, type DataCheckReport, type OdcsDocument, type OdcsImportResult } from ${JSON.stringify(contractsSpecifier)};
 import { defineAudienceView, defineChdfExploreElement, renderAudienceHtml, type AudienceView, type AudienceViewSpec, type DefineChdfExploreResult, type RenderAudienceOptions } from ${JSON.stringify(audienceSpecifier)};
+import { adaptiveExecute, openIcebergTable, type AdaptiveExecuteResult, type IcebergLocalFrame, type IcebergScanStats } from ${JSON.stringify(lakeSpecifier)};
 import {
   createSealedClient,
   createSealedHandler,
@@ -3669,7 +3719,10 @@ const audienceCheck = (): readonly [AudienceView, string, DefineChdfExploreResul
   const elRes = defineChdfExploreElement("chdf-explore");
   return [view, html, elRes];
 };
-void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck, jsonSchemaCheck, mcpCheck, ddlCheck, reactCheck, varianceCheck, parquetCheck, ossieContractsCheck, audienceCheck];
+const lakeCheck = async (): Promise<readonly [typeof openIcebergTable, typeof adaptiveExecute, IcebergLocalFrame | undefined, IcebergScanStats | undefined, AdaptiveExecuteResult | undefined]> => {
+  return [openIcebergTable, adaptiveExecute, undefined, undefined, undefined];
+};
+void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck, jsonSchemaCheck, mcpCheck, ddlCheck, reactCheck, varianceCheck, parquetCheck, ossieContractsCheck, audienceCheck, lakeCheck];
 `,
       "utf8",
     );
@@ -3731,6 +3784,7 @@ import { writeParquet } from "@chdf/chdf/parquet";
 import { fromOssie, toOssie } from "@chdf/chdf/ossie";
 import { compileDataChecks, fromOdcs, toOdcs } from "@chdf/chdf/contracts";
 import { defineAudienceView, defineChdfExploreElement, renderAudienceHtml } from "@chdf/chdf/audience";
+import { adaptiveExecute, openIcebergTable } from "@chdf/chdf/lake";
 import type { ChdbModuleLike } from "@chdf/chdf/chdb";
 
 const f = tableRef("d", "t", { k: t.String, x: t.Float64 }).groupBy("k").agg((r) => ({ n: count(), s: r.x.sum() }));
@@ -3745,7 +3799,7 @@ const pq = writeParquet(tbl);
 const doc = help("wavg");
 const expr = fileExpr("a.parquet");
 const mod: ChdbModuleLike | undefined = undefined;
-void [compiled, client, handler, json, ipc, pq, doc, sharpe, expr, mod, fromOssie, toOssie, fromOdcs, toOdcs, compileDataChecks, defineAudienceView, renderAudienceHtml, defineChdfExploreElement];
+void [compiled, client, handler, json, ipc, pq, doc, sharpe, expr, mod, fromOssie, toOssie, fromOdcs, toOdcs, compileDataChecks, defineAudienceView, renderAudienceHtml, defineChdfExploreElement, openIcebergTable, adaptiveExecute];
 `,
       "utf8",
     );
@@ -3764,6 +3818,7 @@ import parquet = require("@chdf/chdf/parquet");
 import ossie = require("@chdf/chdf/ossie");
 import contracts = require("@chdf/chdf/contracts");
 import audience = require("@chdf/chdf/audience");
+import lake = require("@chdf/chdf/lake");
 import chdb = require("@chdf/chdf/chdb");
 
 const f = chdf.tableRef("d", "t", { k: chdf.t.String });
@@ -3773,7 +3828,7 @@ const ipc = arrow.encodeArrowStream(tbl);
 const pq = parquet.writeParquet(tbl);
 const out = sealMod.seal({ q: f }, { target: "endpoints" });
 const client: sealed.SealedClient = sealed.createSealedClient(out.manifest, { url: "https://example.invalid" });
-void [q, ipc, pq, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.createChdbTransport, ossie.fromOssie, contracts.fromOdcs, audience.defineAudienceView];
+void [q, ipc, pq, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.createChdbTransport, ossie.fromOssie, contracts.fromOdcs, audience.defineAudienceView, lake.openIcebergTable];
 `,
       "utf8",
     );
@@ -3794,6 +3849,7 @@ void [q, ipc, pq, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.creat
   const ossie = await import("@chdf/chdf/ossie");
   const contracts = await import("@chdf/chdf/contracts");
   const audience = await import("@chdf/chdf/audience");
+  const lake = await import("@chdf/chdf/lake");
   const chdb = await import("@chdf/chdf/chdb");
 
   const f = chdf.tableRef("d", "t", { k: chdf.t.String });
@@ -3804,7 +3860,7 @@ void [q, ipc, pq, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.creat
   const ipc = arrow.encodeArrowStream(tbl);
   const pq = parquet.writeParquet(tbl);
   const tr = chdb.createChdbTransport({} as Parameters<typeof chdb.createChdbTransport>[0]);
-  return [compiled, client, ipc, pq, guide.help("wavg"), qfMod.sharpe, sources.fileExpr("a.parquet"), tr, ossie.fromOssie, contracts.fromOdcs, audience.defineAudienceView];
+  return [compiled, client, ipc, pq, guide.help("wavg"), qfMod.sharpe, sources.fileExpr("a.parquet"), tr, ossie.fromOssie, contracts.fromOdcs, audience.defineAudienceView, lake.openIcebergTable];
 }
 `,
       "utf8",
@@ -3949,6 +4005,32 @@ try {
   const audEl = audience.defineChdfExploreElement();
   if (audEl.defined !== false || audEl.reason !== "customElements-unavailable") {
     throw new Error("defineChdfExploreElement should gracefully no-op in edge runtime without customElements");
+  }
+  const lake = await import(distBase + "lake.js");
+
+  if (typeof lake.openIcebergTable !== "function" || typeof lake.adaptiveExecute !== "function") {
+    throw new Error("lake.js missing openIcebergTable/adaptiveExecute exports in edge smoke test");
+  }
+  const emptyMeta = {
+    "format-version": 2,
+    "table-uuid": "00000000-0000-0000-0000-000000000001",
+    location: "https://edge.example.invalid/tbl",
+    "last-sequence-number": 0,
+    "last-updated-ms": 1700000000000,
+    "last-column-id": 1,
+    "current-schema-id": 0,
+    schemas: [{ type: "struct", "schema-id": 0, fields: [{ id: 1, name: "id", required: true, type: "int" }] }],
+    "default-spec-id": 0,
+    "partition-specs": [{ "spec-id": 0, fields: [] }],
+    "last-partition-id": 999,
+    "default-sort-order-id": 0,
+    "sort-orders": [{ "order-id": 0, fields: [] }],
+  };
+  const edgeLake = await lake.openIcebergTable("https://edge.example.invalid/tbl/metadata/v1.metadata.json", {
+    fetch: async () => new Response(JSON.stringify(emptyMeta), { status: 200, headers: { "content-type": "application/json" } }),
+  });
+  if (edgeLake.rowCount !== 0 || edgeLake.formatVersion !== 2 || edgeLake.then !== undefined) {
+    throw new Error("openIcebergTable empty v2 table mismatch in edge smoke test");
   }
 
   const ossieDoc = ossie.toOssie([{ database: "edge", table: "events", roles: { eventTime: "ts" } }], { name: "edge" });
