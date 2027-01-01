@@ -107,8 +107,8 @@ export interface McpServerOptions {
   readonly name?: string;
   readonly version?: string;
   readonly protocolVersion?: string;
-  readonly conn?: Connection<any>;
-  readonly catalog?: Catalog<any> | CatalogSnapshot;
+  readonly conn?: Connection<any, any>;
+  readonly catalog?: Catalog<any, any> | CatalogSnapshot;
   readonly model?: SemanticModel<any, any>;
   readonly models?: Readonly<Record<string, SemanticModel<any, any>>>;
   readonly manifest?: SealManifest | SealManifestInput | readonly EndpointSpecInput[];
@@ -309,7 +309,7 @@ function isManifestLike(v: unknown): v is SealManifestInput {
   );
 }
 
-function isCatalogLike(v: unknown): v is Catalog<any> {
+function isCatalogLike(v: unknown): v is Catalog<any, any> {
   return (
     v !== null &&
     typeof v === "object" &&
@@ -898,11 +898,11 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     : undefined;
 
   // Resolve offline catalog when provided.
-  const offlineCatalog: Catalog<any> | undefined = options.catalog
+  const offlineCatalog: Catalog<any, any> | undefined = options.catalog
     ? isCatalogLike(options.catalog)
       ? options.catalog
       : isSnapshotLike(options.catalog)
-        ? (buildCatalog(options.catalog) as Catalog<any>)
+        ? (buildCatalog(options.catalog) as Catalog<any, any>)
         : fail("E-TYPE", "catalog must be a Catalog or CatalogSnapshot.")
     : undefined;
 

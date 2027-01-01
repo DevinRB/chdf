@@ -6729,9 +6729,9 @@ type LookupQualifiedTable<C extends CatalogTypes, Q extends string, Sem = Semant
  */
 export interface Catalog<C extends CatalogTypes = DynamicCatalog, Sem = SemanticCatalogTypes> {
   /** Frozen, null-prototype namespaces: `db.<database>.<table>` is a `Frame`. Its columns are `frame.c.<col>` (L2). */
-  readonly db: {
-    readonly [D in keyof C]: { readonly [Tbl in keyof C[D]]: CatalogTable<C[D][Tbl], TableEntityKeys<Sem, D, Tbl>> };
-  };
+  readonly db: 0 extends 1 & C
+    ? { readonly [D: string]: { readonly [Tbl: string]: CatalogTable<DynamicSchema, string> } }
+    : { readonly [D in keyof C]: { readonly [Tbl in keyof C[D]]: CatalogTable<C[D][Tbl], TableEntityKeys<Sem, D, Tbl>> } };
   readonly catalogVersion: string;
   /** A table by `"database.table"` shorthand or `(database, table)`, preserving static table types for known catalog literals (decision 0191). */
   table<const Q extends QualifiedTableName>(qualified: Q): LookupQualifiedTable<C, Q, Sem>;
@@ -7019,7 +7019,7 @@ export interface Connection<C extends CatalogTypes = DynamicCatalog, Sem = Seman
 }
 
 /** Any connection, whatever its catalog types: what a console or a helper library accepts. */
-export type AnyConnection = Connection<any>;
+export type AnyConnection = Connection<any, any>;
 
 export declare function connect<C extends CatalogTypes = DynamicCatalog, Sem = SemanticCatalogTypes>(options: ConnectOptions): Promise<Connection<C, Sem>>;
 export declare function connect<C extends CatalogTypes = DynamicCatalog, Sem = SemanticCatalogTypes>(url: string, options?: ConnectUrlOptions): Promise<Connection<C, Sem>>;
@@ -7667,7 +7667,7 @@ export interface SealOptions {
   /** Multiple deployment targets to compile in one pass (alternative to `target: [...]`; decision 0170). */
   readonly targets?: readonly SealTarget[];
   readonly snapshot?: CatalogSnapshotInput;
-  readonly catalog?: Catalog<any>;
+  readonly catalog?: Catalog<any, any>;
   readonly parameterOptions?: ParameterOptions;
   /** Parameter names injected server-side by `createSealedHandler({ authorize })` on `"endpoints"` targets (`serverOnly: true`, excluded from client binding and `sealedTypesOf()`; decision 0227). */
   readonly serverParams?: readonly string[];
@@ -7745,7 +7745,7 @@ export interface MvSynthesisOptions {
   /** Optional explicit `ORDER BY` subset/permutation of group keys (incremental) or output columns (refreshable). */
   readonly orderBy?: readonly string[];
   /** Optional catalog for resolving source table schema when the frame carries an untyped `tableRef`. */
-  readonly catalog?: Catalog<any>;
+  readonly catalog?: Catalog<any, any>;
   /** Optional `ON CLUSTER` identifier (L8-quoted). */
   readonly onCluster?: string;
 }
@@ -7835,7 +7835,7 @@ export interface BackfillSynthesisResult {
   readonly script: string;
 }
 
-export type SealableQuery = AnyFrame | ((cat: Catalog<any>) => AnyFrame);
+export type SealableQuery = AnyFrame | ((cat: Catalog<any, any>) => AnyFrame);
 
 /** `chdf/sealed` (§12.4, L11, decision 0142): validate and migrate a legacy `"0.5"` or frozen `"1.0"` manifest to canonical v1.0 shape. */
 export declare function migrateManifest(raw: unknown): SealManifest;
@@ -9790,7 +9790,7 @@ export declare function fromRequest(model: SemanticModel<any, any>, raw: unknown
 
 /** Semantic overlay (§4.3; exported from `chdf`, decisions 0082, 0097, 0098): serialize a TypeScript semantic overlay into snapshot-ready `TableSemanticsOverlay[]`. */
 export declare function semanticOverlay<C extends CatalogTypes, Sem extends SemanticCatalogTypes = SemanticCatalogTypes>(
-  source: Catalog<C>,
+  source: Catalog<C, any>,
   overlay: ModelOverlay<NoInfer<C>, Sem>,
 ): readonly TableSemanticsOverlay[];
 export declare function semanticOverlay<

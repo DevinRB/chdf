@@ -8,8 +8,24 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { runCli } from "../src/cli.ts";
-import { connectLocal } from "../src/chdb.ts";
-import { catalog, count, createModel, param, t, tableRef } from "../src/index.ts";
+import { connectLocal, createChdbTransport } from "../src/chdb.ts";
+import {
+  catalog,
+  connect,
+  count,
+  createModel,
+  param,
+  t,
+  tableRef,
+  type Catalog,
+  type ColType,
+  type Connection,
+  type TEnum,
+  type TFloat,
+  type TInt,
+  type TStr,
+  type TTime,
+} from "../src/index.ts";
 import {
   createMcpHandler,
   createMcpServer,
@@ -701,3 +717,99 @@ test("L8, L10 [fixture]: chdf mcp CLI runs over stdio with --snapshot, --model, 
     rmSync(work, { recursive: true, force: true });
   }
 });
+
+test("L10 [fixture]: createMcpServer accepts typed Catalog<C, Sem> and Connection<C, Sem> with narrowed semantics (#742)", async () => {
+  type TypedTradesDb = {
+    readonly analytics: {
+      readonly trades: {
+        readonly symbol: ColType<TStr, false>;
+        readonly ts: ColType<TTime, false>;
+        readonly side: ColType<TEnum<"BUY" | "SELL">, false>;
+        readonly price: ColType<TFloat, false>;
+        readonly qty: ColType<TInt<32, false>, false>;
+        readonly trader_email: ColType<TStr, false>;
+      };
+      readonly secrets: {
+        readonly id: ColType<TInt<64, false>, false>;
+        readonly token: ColType<TStr, false>;
+      };
+    };
+  };
+  type TypedTradesSem = {
+    readonly analytics: {
+      readonly trades: {
+        readonly entityKeys: "symbol";
+        readonly measures: "trades" | "volume";
+        readonly measureTypes: {
+          readonly trades: ColType<TInt<64, false>, false>;
+          readonly volume: ColType<TInt<64, false>, false>;
+        };
+        readonly dimensions: "symbol" | "side";
+      };
+    };
+  };
+
+  // Offline typed Catalog<C, Sem> passes directly without `.snapshot` or casts.
+  const typedCat: Catalog<TypedTradesDb, TypedTradesSem> = catalog<TypedTradesDb, TypedTradesSem>(tradesSnapshot);
+  const offlineServer = createMcpServer({
+    name: "typed-cat-mcp",
+    catalog: typedCat,
+    policy: { allowTables: ["analytics.trades"] },
+  });
+  const listRes = await offlineServer.callTool("list_tables", {});
+  assert.equal(listRes.isError, undefined);
+  assert.equal((listRes.structuredContent as { count: number }).count, 1);
+
+  const descRes = await offlineServer.callTool("describe_table", { table: "analytics.trades" });
+  assert.equal(descRes.isError, undefined);
+  const desc = descRes.structuredContent as { database: string; table: string };
+  assert.equal(desc.database, "analytics");
+  assert.equal(desc.table, "trades");
+
+  // Live typed Connection<C, Sem> passes directly without casts.
+  const transport = createChdbTransport();
+  const typedConn: Connection<TypedTradesDb, TypedTradesSem> = await connect<TypedTradesDb, TypedTradesSem>({
+    url: "http://chdb.invalid",
+    transport,
+    snapshot: tradesSnapshot,
+  });
+  try {
+    await typedConn.exec({ sql: "CREATE DATABASE IF NOT EXISTS analytics" });
+    await typedConn.exec({
+      sql: `
+        CREATE TABLE analytics.trades (
+          symbol LowCardinality(String),
+          ts DateTime64(3, 'UTC'),
+          side Enum8('BUY' = 1, 'SELL' = 2),
+          price Float64,
+          qty UInt32,
+          trader_email String
+        ) ENGINE = MergeTree ORDER BY (symbol, ts)
+      `,
+    });
+    await typedConn.exec({
+      sql: `
+        INSERT INTO analytics.trades VALUES
+          ('AAPL', '2026-12-01 10:00:00.000', 'BUY', 190.5, 10, 'alice@example.com'),
+          ('MSFT', '2026-12-01 10:01:00.000', 'SELL', 420.0, 5, 'bob@example.com')
+      `,
+    });
+
+    const liveServer = createMcpServer({
+      name: "typed-conn-mcp",
+      conn: typedConn,
+      policy: { allowTables: ["analytics.trades"] },
+    });
+    const sampleRes = await liveServer.callTool("sample_column_values", {
+      table: "analytics.trades",
+      column: "symbol",
+      limit: 5,
+    });
+    assert.equal(sampleRes.isError, undefined);
+    const values = (sampleRes.structuredContent as { values: { value: string }[] }).values.map((v) => v.value).sort();
+    assert.deepEqual(values, ["AAPL", "MSFT"]);
+  } finally {
+    await typedConn.disconnect();
+  }
+});
+
