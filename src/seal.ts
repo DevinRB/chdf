@@ -2,7 +2,6 @@
 // Runs in build tooling and `chdf seal` CLI; never imported by the compiler-free `chdf/sealed` runtime.
 
 import type {
-  AnyFrame,
   BackfillPartitionSpec,
   BackfillStep,
   BackfillSynthesisOptions,
@@ -20,6 +19,7 @@ import type {
   SealedRouteEntry,
   SealedTypesOptions,
   SealedViewEntry,
+  SealableQuery,
   SealManifestInput,
   SealOptions,
   SealOutput,
@@ -51,6 +51,7 @@ export type {
   MvRefreshOptions,
   MvSynthesisOptions,
   MvSynthesisResult,
+  SealableQuery,
   SealedTypesOptions,
   SealManifestInput,
   SealOptions,
@@ -58,8 +59,6 @@ export type {
   SealTarget,
   SealTargetOutput,
 };
-
-export type SealableQuery = AnyFrame | ((cat: Catalog) => AnyFrame);
 
 type SingleSealOptions = Omit<SealOptions, "target" | "targets"> & { readonly target: SealTarget };
 
@@ -256,7 +255,7 @@ type CompileOneResult =
 function compileOne(
   alias: string,
   rawFrame: SealableQuery,
-  cat: Catalog | undefined,
+  cat: Catalog<any, any> | undefined,
   options: SingleSealOptions,
   paramOptionHashes?: ReadonlyMap<string, string>,
   isOptionsQuery = false,
@@ -599,7 +598,7 @@ function sealSingleTarget(
     );
   }
 
-  const cat = options.catalog ?? (options.snapshot ? (catalog(options.snapshot) as Catalog) : undefined);
+  const cat: Catalog<any, any> | undefined = options.catalog ?? (options.snapshot ? (catalog(options.snapshot) as Catalog<any, any>) : undefined);
   const warnings: string[] = [];
 
   if (options.target === "direct" && options.publicOrigin) {

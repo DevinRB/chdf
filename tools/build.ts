@@ -1345,8 +1345,8 @@ export interface McpServerOptions {
   readonly name?: string;
   readonly version?: string;
   readonly protocolVersion?: string;
-  readonly conn?: Connection<any>;
-  readonly catalog?: Catalog<any> | CatalogSnapshot;
+  readonly conn?: Connection<any, any>;
+  readonly catalog?: Catalog<any, any> | CatalogSnapshot;
   readonly model?: SemanticModel<any, any>;
   readonly models?: Readonly<Record<string, SemanticModel<any, any>>>;
   readonly manifest?: SealManifest | SealManifestInput | readonly EndpointSpecInput[];
@@ -2135,7 +2135,7 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
     const qfSpecifier = resolve(DIST, "packs/qf.js").replace(/\\/g, "/");
     writeFileSync(
       join(tmpDir, "check.ts"),
-      `import { now, ChdfError, tableRef, t, count, type ColType, type TArray, type TFloat, type TInt, type TStr, type Table } from ${JSON.stringify(indexSpecifier)};
+      `import { now, ChdfError, tableRef, t, count, semanticOverlay, type AnyConnection, type Catalog, type ColType, type Connection, type TArray, type TFloat, type TInt, type TStr, type Table } from ${JSON.stringify(indexSpecifier)};
 import type { ChdbModuleLike, ChdbSessionLike, ChdbTransportOptions, ConnectLocalOptions, LocalConnection } from ${JSON.stringify(chdbSpecifier)};
 import {
   createSealedClient,
@@ -2152,7 +2152,7 @@ import {
   type SealedClient,
   type SealedHandlerOptions,
 } from ${JSON.stringify(sealedSpecifier)};
-import { seal, sealedTypesOf, synthesizeMv, type MvSynthesisOptions, type MvSynthesisResult, type SealTargetOutput } from ${JSON.stringify(sealSpecifier)};
+import { seal, sealedTypesOf, synthesizeMv, type MvSynthesisOptions, type MvSynthesisResult, type SealableQuery, type SealOptions, type SealTargetOutput } from ${JSON.stringify(sealSpecifier)};
 import {
   catalogTable,
   deltaLake,
@@ -2413,7 +2413,27 @@ const reactCheck = () => {
   const res: SealedResource = createSealedResource(runner, "q");
   return [k, qo, iqo, res];
 };
-void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck, jsonSchemaCheck, mcpCheck, ddlCheck, reactCheck];
+const varianceCheck = (
+  typedCat: Catalog<
+    { readonly shop: { readonly orders: { readonly id: ColType<TInt<32, false>, false>; readonly sym: ColType<TStr, false>; readonly amt: ColType<TFloat, false> } } },
+    { readonly shop: { readonly orders: { readonly entityKeys: "sym"; readonly measures: "rev"; readonly measureTypes: { readonly rev: ColType<TFloat, false> } } } }
+  >,
+  typedConn: Connection<
+    { readonly shop: { readonly orders: { readonly id: ColType<TInt<32, false>, false>; readonly sym: ColType<TStr, false>; readonly amt: ColType<TFloat, false> } } },
+    { readonly shop: { readonly orders: { readonly entityKeys: "sym"; readonly measures: "rev"; readonly measureTypes: { readonly rev: ColType<TFloat, false> } } } }
+  >,
+) => {
+  const anyConn: AnyConnection = typedConn;
+  const mcpFromCat: McpServerOptions = { catalog: typedCat, maxRows: 25 };
+  const mcpFromConn: McpServerOptions = { conn: typedConn, maxRows: 25 };
+  const sealOpts: SealOptions = { target: "endpoints", catalog: typedCat };
+  const mvOpts: MvSynthesisOptions = { catalog: typedCat, orderBy: ["sym"] };
+  const sealFactory: SealableQuery = (c: typeof typedCat) => c.db.shop.orders;
+  const ov = semanticOverlay(typedCat, { shop: { orders: { measures: { total: (r) => r.amt.sum() } } } });
+  const srcPromise = s3(typedConn, "https://bucket.s3.amazonaws.com/a.parquet", { auth: { kind: "nosign" } });
+  return [anyConn, createMcpServer(mcpFromCat), createMcpServer(mcpFromConn), sealOpts, mvOpts, sealFactory, ov, srcPromise];
+};
+void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck, jsonSchemaCheck, mcpCheck, ddlCheck, reactCheck, varianceCheck];
 `,
       "utf8",
     );

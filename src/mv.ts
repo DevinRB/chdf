@@ -436,7 +436,7 @@ function compileBucketExpr(bucket: Bucket, onName: string, onColRt: RType): stri
   return rawExpr.replace(/(?:`_chdf_0`|\b_chdf_0)\./g, "`_mv_s`.");
 }
 
-function resolveCatalogScanCols(cat: Catalog<any> | undefined, database: string, table: string): readonly Col[] | undefined {
+function resolveCatalogScanCols(cat: Catalog<any, any> | undefined, database: string, table: string): readonly Col[] | undefined {
   if (!cat) return undefined;
   try {
     const tbl = (cat as unknown as { table(db: string, name: string): unknown }).table(database, table);

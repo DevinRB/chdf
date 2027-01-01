@@ -1893,7 +1893,7 @@ export const questions: readonly Question[] = [
       const mcp = createMcpServer({
         name: "chdf-dogfood-mcp",
         model: semantic,
-        catalog: snapshot as unknown as CatalogSnapshot,
+        catalog: model,
         maxRows: 50,
       });
       const mcpTools = mcp.listTools();

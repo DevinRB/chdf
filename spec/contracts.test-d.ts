@@ -93,6 +93,7 @@ import {
   type CacheHandle,
   type CacheInvalidationFilter,
   type CacheStats,
+  type Catalog as ContractCatalog,
   type CatalogSnapshot,
   type CatalogTable,
   type CausalCertificate,
@@ -184,8 +185,10 @@ import {
   type SemanticModel,
   type SemanticSelectOptions,
   type TableSemanticsOverlay,
+  type SealableQuery,
   type SealManifest,
   type SealManifestInput,
+  type SealOptions,
   type SealTargetOutput,
   type Simplify,
   type SumCol,
@@ -6211,10 +6214,60 @@ const d233Shown: Table<{ readonly id: ColType<TInt<32, false>, false> }> = d233T
 const d233Html: string = d233Table.toHtml({ maxRows: 5, showTypes: true, maxColWidth: 32 });
 const d233LfTail: Table<{ readonly price: ColType<TFloat, false>; readonly qty: ColType<TFloat, false>; readonly tags: ColType<TArray<TStr, false>, false> }> = d231Local.tail(5);
 
+// ---- ADR 0242 (#742): Accepting Catalog / Connection positions accept narrowed Sem ---------
+type D242Cat = {
+  readonly shop: {
+    readonly orders: {
+      readonly id: ColType<TInt<32, false>, false>;
+      readonly sym: ColType<TStr, false>;
+      readonly amt: ColType<TFloat, false>;
+    };
+  };
+};
+type D242Sem = {
+  readonly shop: {
+    readonly orders: {
+      readonly entityKeys: "sym";
+      readonly measures: "rev";
+      readonly measureTypes: { readonly rev: ColType<TFloat, false> };
+    };
+  };
+};
+interface D242SemIface {
+  readonly shop: {
+    readonly orders: {
+      readonly entityKeys: "sym";
+      readonly measures: "rev";
+    };
+  };
+}
+declare const d242Cat: ContractCatalog<D242Cat, D242Sem>;
+declare const d242CatIface: ContractCatalog<D242Cat, D242SemIface>;
+declare const d242Conn: Connection<D242Cat, D242Sem>;
+declare const d242ConnIface: Connection<D242Cat, D242SemIface>;
+
+const d242AnyConn: AnyConnection = d242Conn;
+const d242AnyConnIface: AnyConnection = d242ConnIface;
+const d242SealOpts: SealOptions = { target: "endpoints", catalog: d242Cat };
+const d242SealOptsIface: SealOptions = { target: "endpoints", catalog: d242CatIface };
+const d242MvOpts: MvSynthesisOptions = { catalog: d242Cat, orderBy: ["sym"] };
+const d242MvOptsIface: MvSynthesisOptions = { catalog: d242CatIface, orderBy: ["sym"] };
+const d242SealFactory: SealableQuery = (cat: ContractCatalog<D242Cat, D242Sem>) => cat.db.shop.orders;
+const d242SealFactoryIface: SealableQuery = (cat: ContractCatalog<D242Cat, D242SemIface>) => cat.db.shop.orders;
+const d242SealFactoryUnannotated: SealableQuery = (cat) => cat.db.shop.orders.filter((r) => r.sym.eq("AAPL"));
+const d242Sealed = seal({ bySym: d242SealFactory, dynamic: d242SealFactoryUnannotated }, { target: "endpoints", catalog: d242Cat });
+const d242Mv = synthesizeMv(d242Cat.db.shop.orders.groupBy("sym").agg((r) => ({ total: r.amt.sum() })), { catalog: d242Cat });
+const d242Overlay = semanticOverlay(d242Cat, { shop: { orders: { measures: { total: (r) => r.amt.sum() } } } });
+const d242OverlayIface = semanticOverlay(d242CatIface, { shop: { orders: { measures: { total: (r) => r.amt.sum() } } } });
+const d242OverlayConn = semanticOverlay(d242Conn, { shop: { orders: { measures: { total: (r) => r.amt.sum() } } } });
+
 export {
   d233FmtOut, d233CompiledFmt, d233CompiledStr, d233FrameStr, d233SpecStr,
   d233Filtered, d233LitS, d233LitB, d233LitI, d233LitF, d233LitD, d233LitDV, d233LitIV, d233LitDec,
   d233Model, d233ModelSel, d233Tail, d233Shown, d233Html, d233LfTail,
+  d242AnyConn, d242AnyConnIface, d242SealOpts, d242SealOptsIface, d242MvOpts, d242MvOptsIface,
+  d242SealFactory, d242SealFactoryIface, d242SealFactoryUnannotated, d242Sealed, d242Mv, d242Overlay, d242OverlayIface, d242OverlayConn,
 };
+
 
 
