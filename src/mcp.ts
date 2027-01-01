@@ -40,11 +40,32 @@ import { guide, lookupDoc, searchDocs } from "./guide.ts";
 import { concatBytes, randomQueryId } from "./http-wire.ts";
 import { semanticModelToJsonSchema } from "./jsonschema.ts";
 import { loadPlan } from "./load.ts";
+import {
+  buildMcpAppExplorerHtml,
+  MCP_APP_CSP_META,
+  MCP_APP_EXPLORER_URI,
+  MCP_APP_EXTENSION_ID,
+  MCP_APP_MIME_TYPE,
+  type McpAppCspMeta,
+  type McpAppExplorerOptions,
+  type McpAppMeasureMeta,
+} from "./mcp-app-ui.ts";
 import { fromRequest, safeValidateRequest } from "./model.ts";
 import { planHash } from "./plan.ts";
 import { NONE } from "./roles.ts";
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
 import { bindSealedParams, createSealedClient, verifyManifest } from "./sealed.ts";
+
+export {
+  buildMcpAppExplorerHtml,
+  MCP_APP_CSP_META,
+  MCP_APP_EXPLORER_URI,
+  MCP_APP_EXTENSION_ID,
+  MCP_APP_MIME_TYPE,
+  type McpAppCspMeta,
+  type McpAppExplorerOptions,
+  type McpAppMeasureMeta,
+};
 
 // ---- Public Types ------------------------------------------------------------------------------
 
@@ -77,11 +98,25 @@ export interface McpToolAnnotations {
   readonly openWorldHint?: boolean;
 }
 
+export interface McpToolUiMeta {
+  readonly resourceUri?: string;
+  readonly visibility?: readonly ("model" | "app")[];
+}
+
+export interface McpResourceUiMeta {
+  readonly csp?: McpAppCspMeta;
+  readonly prefersBorder?: boolean;
+}
+
 export interface McpToolDefinition {
   readonly name: string;
   readonly description: string;
   readonly inputSchema: Record<string, unknown>;
   readonly annotations?: McpToolAnnotations;
+  readonly _meta?: {
+    readonly ui?: McpToolUiMeta;
+    readonly [key: string]: unknown;
+  };
 }
 
 export interface McpToolContent {
@@ -100,12 +135,20 @@ export interface McpResource {
   readonly name: string;
   readonly description?: string;
   readonly mimeType?: string;
+  readonly _meta?: {
+    readonly ui?: McpResourceUiMeta;
+    readonly [key: string]: unknown;
+  };
 }
 
 export interface McpResourceContent {
   readonly uri: string;
   readonly mimeType?: string;
   readonly text: string;
+  readonly _meta?: {
+    readonly ui?: McpResourceUiMeta;
+    readonly [key: string]: unknown;
+  };
 }
 
 export interface McpPromptArgument {
@@ -254,6 +297,8 @@ export interface McpServerOptions {
   readonly maxNodes?: number;
   readonly maxDepth?: number;
   readonly now?: () => string;
+  /** Enable SEP-1865 MCP Apps UI capability, `ui://chdf/explorer`, `_meta.ui` annotations, and `chdf_app_drilldown` (default `true`). */
+  readonly enableMcpApps?: boolean;
   readonly table?: string;
   readonly extraDocs?: CustomDocs;
 }
@@ -426,6 +471,19 @@ const READ_ONLY_TOOL_ANNOTATIONS: McpToolAnnotations = Object.freeze({
   idempotentHint: true,
   openWorldHint: false,
 });
+const MCP_APP_EXPLORER_TOOL_META = Object.freeze({
+  ui: Object.freeze({ resourceUri: MCP_APP_EXPLORER_URI }),
+});
+const MCP_APP_DRILLDOWN_TOOL_META = Object.freeze({
+  ui: Object.freeze({ visibility: Object.freeze(["app"] as const), resourceUri: MCP_APP_EXPLORER_URI }),
+});
+const SAFE_DRILLDOWN_COL_RE = /^[A-Za-z_][A-Za-z0-9_$.]*$/;
+const isModelVisibleTool = (def: McpToolDefinition): boolean => {
+  const vis = def._meta?.ui?.visibility;
+  return !vis || vis.includes("model");
+};
+const isDrilldownScalar = (v: unknown): v is string | number | boolean | null =>
+  v === null || typeof v === "string" || typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v));
 const OAUTH_WELL_KNOWN_PREFIX = "/.well-known/oauth-protected-resource";
 const DEFAULT_MAX_COLUMNS = 50;
 const HARD_MAX_COLUMNS = 200;
@@ -704,6 +762,32 @@ function assertPlanTablesAllowed(plan: { readonly root: unknown }, allowTables: 
       if (v !== null && typeof v === "object") stack.push(v);
     }
   }
+}
+
+function collectPlanTables(plan: { readonly root: unknown }): readonly { readonly database: string; readonly table: string }[] {
+  const out: { readonly database: string; readonly table: string }[] = [];
+  const stack: unknown[] = [plan.root];
+  const seen = new WeakSet<object>();
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (cur === null || typeof cur !== "object") continue;
+    if (seen.has(cur)) continue;
+    seen.add(cur);
+    if (Array.isArray(cur)) {
+      for (let i = cur.length - 1; i >= 0; i--) stack.push(cur[i]);
+      continue;
+    }
+    const node = cur as Record<string, unknown>;
+    if (node.kind === "scan") {
+      out.push({ database: String(node["database"] ?? ""), table: String(node["table"] ?? "") });
+    } else if (node.kind === "view") {
+      out.push({ database: String(node["database"] ?? ""), table: String(node["name"] ?? "") });
+    }
+    for (const v of Object.values(node)) {
+      if (v !== null && typeof v === "object") stack.push(v);
+    }
+  }
+  return out;
 }
 
 function normalizeGeminiSchema(node: unknown): unknown {
@@ -1228,6 +1312,7 @@ function buildToolDefinitions(ctx: {
   readonly hasManifest: boolean;
   readonly sealedAliases: readonly string[];
   readonly hasVerifiedQueries: boolean;
+  readonly enableMcpApps: boolean;
   readonly maxRows: number;
   readonly defaultModelSchema?: JsonSchemaObject;
 }): McpToolDefinition[] {
@@ -1337,6 +1422,7 @@ function buildToolDefinitions(ctx: {
         additionalProperties: false,
       },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
+      ...(ctx.enableMcpApps ? { _meta: MCP_APP_EXPLORER_TOOL_META } : {}),
     });
   }
 
@@ -1355,6 +1441,7 @@ function buildToolDefinitions(ctx: {
         additionalProperties: false,
       },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
+      ...(ctx.enableMcpApps ? { _meta: MCP_APP_EXPLORER_TOOL_META } : {}),
     });
   }
 
@@ -1383,6 +1470,7 @@ function buildToolDefinitions(ctx: {
         additionalProperties: false,
       },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
+      ...(ctx.enableMcpApps ? { _meta: MCP_APP_EXPLORER_TOOL_META } : {}),
     });
   }
 
@@ -1415,6 +1503,36 @@ function buildToolDefinitions(ctx: {
         additionalProperties: false,
       },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
+    });
+  }
+
+  if (ctx.enableMcpApps) {
+    defs.push({
+      name: "chdf_app_drilldown",
+      description:
+        "App-only proof-carrying drilldown for `ui://chdf/explorer`, enforced by the identical per-request tenant RequestPolicy, redaction, causality, and budget circuit breakers.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          source: {
+            type: "string",
+            enum: ["semantic", "sealed", "safe_plan"],
+            description: "Query backend matching the originating tool call.",
+          },
+          model: { type: "string", description: "Optional semantic model name." },
+          request: { type: "object", description: "Originating AnalyticalRequest JSON object for semantic drilldown." },
+          query: { type: "string", description: "Sealed query alias or hash for sealed drilldown." },
+          params: { type: "object", description: "Typed parameters for sealed drilldown.", additionalProperties: true },
+          plan: { type: "object", description: "Canonical chdf IR Plan for safe-mode drilldown." },
+          dimension: { type: "string", description: "Dimension or column name to filter with an L8-parameterized equality predicate." },
+          value: { description: "Scalar filter value (string, number, boolean, or null)." },
+          filter: { type: "object", description: "Optional additional scalar equality filters (`{ col: scalar }`).", additionalProperties: true },
+          limit: { type: "integer", minimum: 1, maximum: ctx.maxRows, description: `Maximum rows to return (capped at ${ctx.maxRows}).` },
+        },
+        additionalProperties: false,
+      },
+      annotations: READ_ONLY_TOOL_ANNOTATIONS,
+      _meta: MCP_APP_DRILLDOWN_TOOL_META,
     });
   }
 
@@ -1522,6 +1640,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
   const allowSafePlans = options.allowSafePlans === true;
   const allowFunctions = options.allowFunctions ?? [];
   const requireCausal = options.requireCausal === true;
+  const enableMcpApps = options.enableMcpApps !== false;
   const effectivePolicy = buildEffectivePolicy(options.policy, maxRows);
 
   const serverParams = options.serverParams;
@@ -1752,6 +1871,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     hasManifest,
     sealedAliases,
     hasVerifiedQueries,
+    enableMcpApps,
     maxRows,
     ...(defaultModelSchema ? { defaultModelSchema } : {}),
   });
@@ -2293,7 +2413,10 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     };
   };
 
-  const handleQuerySafePlan = async (args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+  const handleQuerySafePlan = async (
+    args: Record<string, unknown>,
+    extraFilters?: readonly { readonly col: string; readonly value: string | number | boolean | null }[],
+  ): Promise<Record<string, unknown>> => {
     if (!allowSafePlans) {
       fail("E-CAPABILITY", "query_safe_plan is disabled by default; set allowSafePlans: true to enable safe IR execution (L11).");
     }
@@ -2312,10 +2435,27 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     assertPlanTablesAllowed(plan, effectivePolicy.allowTables);
 
     if (!options.conn) fail("E-OFFLINE", "query_safe_plan requires a live `conn` on the MCP server.");
-    const boundFrame = options.conn.frame(plan as never);
-    const alreadyBounded = plan.root.kind === "limit" && plan.root.n <= effectiveLimit;
+    const planTables = collectPlanTables(plan);
+    let boundFrame = options.conn.frame(plan as never);
+    let alreadyBounded = plan.root.kind === "limit" && plan.root.n <= effectiveLimit;
+    if (extraFilters && extraFilters.length > 0) {
+      if (effectivePolicy.requiredFilters) {
+        fail("E-ROLE", "safe_plan drilldown is not permitted when policy.requiredFilters is active; use semantic or sealed source.");
+      }
+      for (const f of extraFilters) {
+        if (isRedacted(f.col) || planTables.some((pt) => isRedacted(f.col, pt.database, pt.table))) {
+          fail("E-ROLE", `Column ${JSON.stringify(f.col)} is redacted by server policy and cannot be filtered in drilldown.`);
+        }
+      }
+      boundFrame = (boundFrame as unknown as { filter(fn: (r: Record<string, any>) => unknown): Frame<any> }).filter(
+        (r) => extraFilters.map((f) => (f.value === null ? r[f.col].isNull() : r[f.col].eq(f.value))),
+      );
+      alreadyBounded = false;
+    }
+    const singleTable = planTables.length === 1 ? planTables[0] : undefined;
     const res = await runFrameWithGuardrails(boundFrame, {
       ...(alreadyBounded ? {} : { applyLimit: effectiveLimit }),
+      ...(singleTable ? { database: singleTable.database, table: singleTable.table } : {}),
     });
     return {
       rows: res.rows,
@@ -2528,6 +2668,138 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     };
   };
 
+  const handleAppDrilldown = async (args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    if (!enableMcpApps) {
+      fail("E-CAPABILITY", "chdf_app_drilldown is disabled when enableMcpApps is false.");
+    }
+    const rawLimit = args["limit"] !== undefined ? parsePositiveIntOption(args["limit"], "limit") : maxRows;
+    const effectiveLimit = Math.min(rawLimit, maxRows);
+
+    const addedFilters: { readonly col: string; readonly value: string | number | boolean | null }[] = [];
+    if (args["dimension"] !== undefined) {
+      const dim = args["dimension"];
+      if (typeof dim !== "string" || !dim.trim() || FORBIDDEN_KEYS.has(dim) || !SAFE_DRILLDOWN_COL_RE.test(dim)) {
+        fail("E-TYPE", `drilldown dimension must be a safe identifier string, got ${JSON.stringify(dim)}.`);
+      }
+      if (!Object.hasOwn(args, "value") || !isDrilldownScalar(args["value"])) {
+        fail("E-TYPE", "drilldown value must be a scalar (string, finite number, boolean, or null).");
+      }
+      addedFilters.push({ col: dim, value: args["value"] });
+    }
+    if (args["filter"] !== undefined) {
+      if (!isPlain(args["filter"])) fail("E-TYPE", "drilldown `filter` must be a plain object.");
+      assertNoForbiddenKeys(args["filter"], "drilldown filter");
+      for (const [k, v] of Object.entries(args["filter"])) {
+        if (FORBIDDEN_KEYS.has(k) || !SAFE_DRILLDOWN_COL_RE.test(k)) {
+          fail("E-TYPE", `Invalid drilldown filter column ${JSON.stringify(k)}.`);
+        }
+        if (!isDrilldownScalar(v)) {
+          fail("E-TYPE", `Drilldown filter value for ${JSON.stringify(k)} must be a scalar (string, finite number, boolean, or null).`);
+        }
+        addedFilters.push({ col: k, value: v });
+      }
+    }
+
+    const explicitSource = args["source"];
+    let source: "semantic" | "sealed" | "safe_plan";
+    if (explicitSource !== undefined) {
+      if (explicitSource !== "semantic" && explicitSource !== "sealed" && explicitSource !== "safe_plan") {
+        fail("E-TYPE", `Unsupported drilldown source ${JSON.stringify(explicitSource)}; expected "semantic", "sealed", or "safe_plan".`);
+      }
+      source = explicitSource;
+    } else if (args["request"] !== undefined) {
+      source = "semantic";
+    } else if (args["query"] !== undefined) {
+      source = "sealed";
+    } else if (args["plan"] !== undefined) {
+      source = "safe_plan";
+    } else {
+      fail("E-TYPE", "chdf_app_drilldown requires `request` (semantic), `query` (sealed), or `plan` (safe_plan).");
+    }
+
+    const appliedMeta = addedFilters.map((f) => ({ col: f.col, op: f.value === null ? "isNull" : "eq", ...(f.value === null ? {} : { value: f.value }) }));
+
+    if (source === "semantic") {
+      if (!isPlain(args["request"])) fail("E-TYPE", "semantic drilldown requires a plain object `request`.");
+      assertNoForbiddenKeys(args["request"], "request");
+      const rawReq = args["request"];
+      const fromStr = typeof rawReq["from"] === "string" ? rawReq["from"] : "";
+      const dot = fromStr.indexOf(".");
+      const dbPart = dot >= 0 ? fromStr.slice(0, dot) : undefined;
+      const tblPart = dot >= 0 ? fromStr.slice(dot + 1) : fromStr || undefined;
+      for (const f of addedFilters) {
+        if (isRedacted(f.col, dbPart, tblPart)) {
+          fail("E-ROLE", `Column ${JSON.stringify(f.col)} is redacted by server policy and cannot be filtered in drilldown.`);
+        }
+      }
+      const nextWhere =
+        addedFilters.length === 0
+          ? rawReq["where"]
+          : rawReq["where"] === undefined
+            ? appliedMeta
+            : Array.isArray(rawReq["where"])
+              ? [...rawReq["where"], ...appliedMeta]
+              : isPlain(rawReq["where"])
+                ? [rawReq["where"], ...appliedMeta]
+                : rawReq["where"];
+      const reqLimit =
+        typeof rawReq["limit"] === "number" && Number.isSafeInteger(rawReq["limit"]) && rawReq["limit"] >= 1
+          ? Math.min(rawReq["limit"], effectiveLimit)
+          : effectiveLimit;
+      const drilledReq: Record<string, unknown> = {
+        ...rawReq,
+        ...(nextWhere !== undefined ? { where: nextWhere } : {}),
+        limit: reqLimit,
+      };
+      const out = await handleQuerySemanticModel({
+        request: drilledReq,
+        ...(args["model"] !== undefined ? { model: args["model"] } : {}),
+      });
+      return {
+        ...out,
+        complete: out["truncated"] !== true,
+        drilldown: { source, appliedFilters: appliedMeta },
+      };
+    }
+
+    if (source === "sealed") {
+      if (args["params"] !== undefined && !isPlain(args["params"])) {
+        fail("E-TYPE", "sealed drilldown `params` must be a plain object.");
+      }
+      const baseParams = (args["params"] as Record<string, unknown> | undefined) ?? {};
+      assertNoForbiddenKeys(baseParams, "params");
+      const mergedParams: Record<string, unknown> = { ...baseParams };
+      for (const f of addedFilters) {
+        if (isRedacted(f.col)) {
+          fail("E-ROLE", `Column ${JSON.stringify(f.col)} is redacted by server policy and cannot be filtered in drilldown.`);
+        }
+        mergedParams[f.col] = f.value;
+      }
+      const out = await handleRunSealedQuery({
+        query: args["query"],
+        params: mergedParams,
+      });
+      return {
+        ...out,
+        complete: out["truncated"] !== true,
+        drilldown: { source, appliedFilters: appliedMeta },
+      };
+    }
+
+    if (effectivePolicy.requiredFilters) {
+      fail("E-ROLE", "safe_plan drilldown is not permitted when policy.requiredFilters is active; use semantic or sealed source.");
+    }
+    const out = await handleQuerySafePlan(
+      { plan: args["plan"], limit: effectiveLimit },
+      addedFilters,
+    );
+    return {
+      ...out,
+      complete: out["truncated"] !== true,
+      drilldown: { source, appliedFilters: appliedMeta },
+    };
+  };
+
   // ---- Resources -------------------------------------------------------------------------------
 
   const listResources = (): readonly McpResource[] => {
@@ -2539,6 +2811,19 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
         mimeType: "text/plain",
       },
     ];
+    if (enableMcpApps) {
+      out.push({
+        uri: MCP_APP_EXPLORER_URI,
+        name: "chdf Proof-Carrying BI Explorer",
+        description: "Zero-network, CSP-strict Tufte-slate interactive BI panel for proof-carrying chdf query results (SEP-1865).",
+        mimeType: MCP_APP_MIME_TYPE,
+        _meta: {
+          ui: {
+            csp: MCP_APP_CSP_META,
+          },
+        },
+      });
+    }
     if (activeCatalogOrConn()) {
       out.push({
         uri: "chdf://catalog/schema",
@@ -2576,6 +2861,22 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
 
   const readResource = (uri: string): McpResourceContent => {
     if (typeof uri !== "string" || !uri) fail("E-TYPE", "resources/read requires a non-empty string uri.");
+    if (uri === MCP_APP_EXPLORER_URI) {
+      if (!enableMcpApps) fail("E-NAME", `Resource ${JSON.stringify(uri)} is disabled (enableMcpApps: false).`);
+      return {
+        uri,
+        mimeType: MCP_APP_MIME_TYPE,
+        text: buildMcpAppExplorerHtml({
+          title: serverName,
+          maxTableRows: maxRows,
+        }),
+        _meta: {
+          ui: {
+            csp: MCP_APP_CSP_META,
+          },
+        },
+      };
+    }
     if (uri === "chdf://guide/summary") {
       return { uri, mimeType: "text/plain", text: guide(options.extraDocs ? { extra: options.extraDocs } : undefined) };
     }
@@ -2677,6 +2978,8 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
         case "match_verified_query":
           if (!hasVerifiedQueries) fail("E-CAPABILITY", "No verifiedQueries are configured on this MCP server.");
           return makeToolSuccess(handleMatchVerifiedQuery(args));
+        case "chdf_app_drilldown":
+          return makeToolSuccess(await handleAppDrilldown(args));
         default:
           return makeToolError({
             code: "E-NAME",
@@ -2756,12 +3059,20 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
           reqProto && (SUPPORTED_PROTOCOLS as readonly string[]).includes(reqProto)
             ? reqProto
             : defaultProtocol;
+        const capabilities: Record<string, unknown> = { tools: {}, resources: {}, prompts: {} };
+        if (enableMcpApps && protocolVersion !== "2024-11-05") {
+          capabilities["extensions"] = {
+            [MCP_APP_EXTENSION_ID]: {
+              mimeTypes: [MCP_APP_MIME_TYPE],
+            },
+          };
+        }
         return {
           jsonrpc: "2.0",
           id,
           result: {
             protocolVersion,
-            capabilities: { tools: {}, resources: {}, prompts: {} },
+            capabilities,
             serverInfo: { name: serverName, version: serverVersion },
           },
         };
@@ -3712,6 +4023,8 @@ export function toAiTools(
   if (filter) {
     const allow = new Set(filter);
     defs = defs.filter((d) => allow.has(d.name));
+  } else {
+    defs = defs.filter(isModelVisibleTool);
   }
 
   // Build lookup map of registered models for `needsApproval()` dry-run estimates.
@@ -3824,6 +4137,8 @@ export function toLlmTools(
   if (filter) {
     const allow = new Set(filter);
     defs = defs.filter((d) => allow.has(d.name));
+  } else {
+    defs = defs.filter(isModelVisibleTool);
   }
   return Object.freeze(defs.map((d) => Object.freeze(formatToolForProvider(d, provider))));
 }

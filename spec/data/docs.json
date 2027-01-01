@@ -2081,6 +2081,26 @@
       "summary": "Register the SSR-safe `<chdf-explore>` Shadow-DOM element (`@chdf/chdf/audience`).",
       "signature": "defineChdfExploreElement(tagName?)",
       "example": "defineChdfExploreElement()"
+    },
+    "MCP_APP_EXTENSION_ID": {
+      "summary": "SEP-1865 MCP Apps extension ID (`io.modelcontextprotocol/ui`).",
+      "signature": "MCP_APP_EXTENSION_ID: \"io.modelcontextprotocol/ui\""
+    },
+    "MCP_APP_EXPLORER_URI": {
+      "summary": "Resource URI for the proof-carrying BI explorer (`ui://chdf/explorer`).",
+      "signature": "MCP_APP_EXPLORER_URI: \"ui://chdf/explorer\""
+    },
+    "MCP_APP_MIME_TYPE": {
+      "summary": "MIME type for SEP-1865 MCP Apps HTML resources.",
+      "signature": "MCP_APP_MIME_TYPE: \"text/html;profile=mcp-app\""
+    },
+    "MCP_APP_CSP_META": {
+      "summary": "Frozen zero-domain `_meta.ui.csp` declaration for `ui://chdf/explorer`.",
+      "signature": "MCP_APP_CSP_META: { connectDomains: []; resourceDomains: [] }"
+    },
+    "buildMcpAppExplorerHtml": {
+      "summary": "Build the zero-network, CSP-strict Tufte-slate MCP Apps explorer HTML.",
+      "signature": "buildMcpAppExplorerHtml({ title?, resourceUri?, allowedDrilldownTools?, maxTableRows?, theme?, initialPayload? }?)"
     }
   }
 }
