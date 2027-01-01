@@ -39,6 +39,7 @@ import { withTypeStandardSchemas } from "./standard-schema.ts";
 import { takes } from "./takes.ts";
 import { t as tImpl } from "./types.ts";
 import { wireParams } from "./wire.ts";
+import { externalTable as externalTableImpl } from "./external.ts";
 
 export const t = /* @__PURE__ */ withTypeStandardSchemas(tImpl as unknown as Record<string, unknown>) as unknown as C.TypeSpecs;
 export const tableRef = /* @__PURE__ */ takes("tableRef", "4 roles", tableRefImpl) as unknown as typeof C.tableRef;
@@ -147,6 +148,7 @@ export const formatSql = /* @__PURE__ */ takes("formatSql", "2 indent inlinePara
 export const encodeCursor = /* @__PURE__ */ takes("encodeCursor", 1, encodeCursorImpl) as unknown as typeof C.encodeCursor;
 export const decodeCursor = /* @__PURE__ */ takes("decodeCursor", 1, decodeCursorImpl) as unknown as typeof C.decodeCursor;
 export const fromStandardSchema = /* @__PURE__ */ takes("fromStandardSchema", "2 io objectsAsJson", fromStandardSchemaImpl) as unknown as typeof C.fromStandardSchema;
+export const externalTable = /* @__PURE__ */ takes("externalTable", 4, externalTableImpl) as unknown as typeof C.externalTable;
 
 export { ChdfError, wireParams };
 export type * from "../spec/contracts.ts";

@@ -70,7 +70,7 @@ import {
 } from "./mv.ts";
 import { signManifest, verifyManifest } from "./sealed.ts";
 import { sha256Hex } from "./sha256.ts";
-import { containsStaticKeyNode, isSafeSourceNode, quote, type Compiled } from "./sql.ts";
+import { containsExternalTable, containsStaticKeyNode, isSafeSourceNode, quote, type Compiled } from "./sql.ts";
 import { takes } from "./takes.ts";
 
 export { checkMvLatencyGuard, lineageOf, planDiff, planMvVde, synthesizeBackfill, synthesizeMv, tableDiff };
@@ -323,6 +323,9 @@ function compileOne(
   if (!isFrame(resolved)) fail("E-TYPE", `Query ${JSON.stringify(alias)} must be a Frame.`);
 
   const plan = resolved.toIR();
+  if (containsExternalTable(plan.root)) {
+    fail("E-CAPABILITY", `Sealed query ${JSON.stringify(alias)} references an in-memory external table payload, which cannot be sealed into a static manifest. Pass data via a table or bound parameters instead.`);
+  }
   if (containsStaticKeyNode(plan.root) && !options.allowUnsafeStaticKeys) {
     fail("E-IR", `Sealed query ${JSON.stringify(alias)} embeds static object-storage credentials, which seal() refuses by default. Use a ClickHouse namedCollection or host IAM role, or pass allowUnsafeStaticKeys: true for dev-only sealing.`);
   }

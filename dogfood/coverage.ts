@@ -132,7 +132,7 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
 };
 
 /** What the caller supplies, so there is nothing of ours to probe. */
-const supplied = new Set(["AnyFrame", "AnyTable", "Transport", "FixtureLab", "FilterJoinOptions", "LeftJoinOptions", "FullJoinOptions", "CrossJoinOptions", "JoinOptions", "LocalFilterJoinOptions", "LocalLeftJoinOptions", "LocalFullJoinOptions", "LocalCrossJoinOptions", "LocalJoinOptions", "AsofOptions", "ExecOptions", "ConnectOptions", "ConnectUrlOptions", "ConnectFromEnvOptions", "RetryOptions", "SealedHandlerOptions", "SealedQueryRunner", "SealedQueryOptionsExtras", "SealedQueryOptions", "SealedInfiniteQueryConfig", "SealedTypedInfiniteQueryConfig", "SealedInfiniteQueryOptions", "SealedResource", "StandardSchemaV1Issue", "StandardJsonSchemaOptions", "StandardJsonSchemaV1Props", "StandardSchemaV1Props", "StandardSchemaV1", "StandardJSONSchemaV1", "ChdfStandardSchema", "FromStandardSchemaSpecOptions"]);
+const supplied = new Set(["AnyFrame", "AnyTable", "Transport", "FixtureLab", "FilterJoinOptions", "LeftJoinOptions", "FullJoinOptions", "CrossJoinOptions", "JoinOptions", "LocalFilterJoinOptions", "LocalLeftJoinOptions", "LocalFullJoinOptions", "LocalCrossJoinOptions", "LocalJoinOptions", "JoinLocalOptions", "ExternalTablePart", "ExternalTableOptions", "ExternalTable", "AsofOptions", "ExecOptions", "ConnectOptions", "ConnectUrlOptions", "ConnectFromEnvOptions", "RetryOptions", "SealedHandlerOptions", "SealedQueryRunner", "SealedQueryOptionsExtras", "SealedQueryOptions", "SealedInfiniteQueryConfig", "SealedTypedInfiniteQueryConfig", "SealedInfiniteQueryOptions", "SealedResource", "StandardSchemaV1Issue", "StandardJsonSchemaOptions", "StandardJsonSchemaV1Props", "StandardSchemaV1Props", "StandardSchemaV1", "StandardJSONSchemaV1", "ChdfStandardSchema", "FromStandardSchemaSpecOptions"]);
 /**
  * Values that belong to another entry point of the package (spec §3.2, decision 0097).
  * One that is built is probed in its own module and listed under its entry point,
@@ -335,7 +335,9 @@ export function coverage(): Coverage {
             ? chdf.t.Brand("x")
             : full === "CompiledQuery.asOf"
               ? probe.limit(1).sql({ now: PROBE_NOW })
-              : receiver;
+              : full === "CompiledQuery.externalTables"
+                ? probe.joinLocal([{ n: 1, tag: "a" }], "n").sql()
+                : receiver;
       const found = refused ? "specified" : status(memberReceiver, member);
       members.push({ group, name: full, status: found === "built" ? proven(group, full) : found });
     }

@@ -31,6 +31,7 @@ import { ROOT_PLACE, placePath, quote, rawQuerySourceKey, sourceKey, stepPlace, 
 import { atMost, given, isPlainObject, strict, takes } from "./takes.ts";
 import { ANY, castOneSide, comparable, fullKeyType, isNumeric, laterClockType, nullable, outerRt, resolveUnionSchema, t, tzName, unionColType, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical, duration, fixedDuration, parseSample } from "./value.ts";
+import { joinLocalImpl } from "./external.ts";
 
 /** Cross-realm Frame brand guard using `Symbol.for("chdf.frame")` alongside `instanceof Fr`. */
 export const isFrame = (value: unknown): value is Fr => value instanceof Fr || isFrameBrand(value);
@@ -2028,6 +2029,11 @@ export class Fr {
   /** Sugar for `join(right, { ...options, how: "anti" })` (§3.1 rule 7, decision 0080). */
   antiJoin(right: unknown, options: Record<string, unknown>): Fr {
     return this.#atVerb(() => this.join(right, { ...given(options, "antiJoin", "on", "where", "nullsEqual", "expect", "validate"), how: "anti" }));
+  }
+
+  /** Join a remote/local frame with in-memory local data via an external temporary table (ADR 0247). */
+  joinLocal(localData: unknown, on: unknown, options?: Record<string, unknown>): Fr {
+    return this.#atVerb(() => joinLocalImpl(this, localData, on, options));
   }
 
   /**

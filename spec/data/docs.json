@@ -1312,6 +1312,11 @@
       "signature": "toLocal(table, { now? }?) | toLocal(rows, schema?, { now? }?)",
       "example": "toLocal([{ sym: \"AAPL\", px: 190.5 }]).filter((r) => r.px.gt(100)).scalar(\"sym\", { strict: true })"
     },
+    "externalTable": {
+      "summary": "Create a typed in-memory external temporary table `Frame` lowered as HTTP `multipart/form-data` on remote ClickHouse (zero DDL, works with `readonly=1`), zero-IPC `chdb.registerArrowTable` (or temp-table fallback) in `connectLocal()`, and in-memory execution in `toLocal()` (ADR 0247).",
+      "signature": "externalTable(name, data, schemaOrOptions?, options?)",
+      "example": "orders.join(externalTable(\"fx\", [{ cur: \"EUR\", rate: 1.08 }]), { on: \"cur\", how: \"left\" })"
+    },
     "toSource": {
       "summary": "Format a chdf Plan as canonical readable TypeScript chain source code.",
       "signature": "toSource(plan)",

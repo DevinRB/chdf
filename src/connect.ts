@@ -472,12 +472,14 @@ async function runMetadataQueryRaw(
   extras?: TransportRequestExtras,
   queryIdOverride?: string,
   prepareReq?: (req: TransportRequest) => void,
+  externalTables?: CompiledQuery["externalTables"],
 ) {
   const query = {
     planHash: "meta", irVersion: "0.5.0", compilerVersion: "0.0.0", sql,
     wireSql: `${sql} FORMAT RowBinaryWithNamesAndTypes`, codec: "row_binary",
     params: params as CompiledQuery["params"], unbound: [], settings,
     opaque: [], map: [], relative: [], checks: [], ledger: { laws: [], entries: [] },
+    ...(externalTables?.length ? { externalTables } : {}),
   } as unknown as CompiledQuery;
   attachCompiledDisplay(query);
   const req: TransportRequest = { queryId: queryIdOverride ?? makeQueryId(), query, small: true, ...(signal ? { signal } : {}), ...(extras ?? {}) };
@@ -499,8 +501,9 @@ async function runMetadataQuery(
   settings: readonly (readonly [string, string])[] = [],
   extras?: TransportRequestExtras,
   queryIdOverride?: string,
+  externalTables?: CompiledQuery["externalTables"],
 ) {
-  return (await runMetadataQueryRaw(transport, sql, params, signal, settings, extras, queryIdOverride)).decoded;
+  return (await runMetadataQueryRaw(transport, sql, params, signal, settings, extras, queryIdOverride, undefined, externalTables)).decoded;
 }
 
 const autoOmitFrames = new WeakMap<Fr, Fr>();
@@ -558,11 +561,13 @@ async function runChecks(
   signal?: AbortSignal,
   track?: CheckTrackHooks,
   settings: readonly (readonly [string, string])[] = [],
+  externalTables?: CompiledQuery["externalTables"],
 ): Promise<void> {
   for (let i = 0; i < checks.length; i++) {
     const chk = checks[i]!;
+    const usedExt = externalTables?.length ? externalTables.filter((e) => chk.sql.includes(`\`${e.name}\``)) : undefined;
     if (!track) {
-      const res = await runMetadataQuery(transport, chk.sql, chk.params, signal, settings);
+      const res = await runMetadataQuery(transport, chk.sql, chk.params, signal, settings, undefined, undefined, usedExt);
       if ((res.rows > 0 ? BigInt(res.columns[0]!.readValue(0) as bigint | number) : 0n) > 0n) {
         failRuntimeCheck(chk);
       }
@@ -582,6 +587,7 @@ async function runChecks(
         track.reqExtras,
         chkQueryId,
         hooks.prepareReq,
+        usedExt,
       );
       hooks.setCodecAndDecodeMs(raw.response.codec, raw.decodeMs);
       hooks.finish(responseMeta.get(raw.response), raw.bytes.byteLength, raw.decoded.rows);
@@ -1824,7 +1830,7 @@ export function buildConnection(
       const startMs = tracker.startMs;
       try {
         if (runCompiledChecks) {
-          await runChecks(transport, compiled.checks, signal, checkTrackHooks(queryId, compiled.planHash, reqExtras), compiled.settings);
+          await runChecks(transport, compiled.checks, signal, checkTrackHooks(queryId, compiled.planHash, reqExtras), compiled.settings, compiled.externalTables);
         }
         const req: TransportRequest = { queryId, query, small, signal, ...reqExtras };
         attachRequestLimits(req, fetchBudget);
@@ -2108,7 +2114,7 @@ export function buildConnection(
         const tracker = startTracked(queryId, compiled.planHash, "collect", "none");
         try {
           if (shouldWriteCache) cacheMisses++;
-          await runChecks(transport, compiled.checks, signal, checkTrackHooks(queryId, compiled.planHash, reqExtras), compiled.settings);
+          await runChecks(transport, compiled.checks, signal, checkTrackHooks(queryId, compiled.planHash, reqExtras), compiled.settings, compiled.externalTables);
           const { response, bytes } = await execAndRead(queryId, execQuery, true, frame, signal, reqExtras, fetchBudget, tracker);
           const wireInfo = responseMeta.get(response);
           const decStart = nowTimer();
@@ -2196,7 +2202,7 @@ export function buildConnection(
         const tracker = startTracked(queryId, compiled.planHash, "collect", "none");
         try {
           if (shouldWriteCache) cacheMisses++;
-          await runChecks(transport, compiled.checks, signal, checkTrackHooks(queryId, compiled.planHash, reqExtras), compiled.settings);
+          await runChecks(transport, compiled.checks, signal, checkTrackHooks(queryId, compiled.planHash, reqExtras), compiled.settings, compiled.externalTables);
           const { response, bytes } = await execAndRead(queryId, execQuery, true, bound, signal, reqExtras, budget, tracker);
           const wireInfo = responseMeta.get(response);
           const decStart = nowTimer();
@@ -2302,7 +2308,7 @@ export function buildConnection(
       let errored = false;
       try {
         if (shouldWriteCache) cacheMisses++;
-        await runChecks(transport, compiled.checks, lease.signal, checkTrackHooks(queryId, compiled.planHash, reqExtras), compiled.settings);
+        await runChecks(transport, compiled.checks, lease.signal, checkTrackHooks(queryId, compiled.planHash, reqExtras), compiled.settings, compiled.externalTables);
         const req: TransportRequest = { queryId, query: execQuery, small: codec === "row_binary", signal: lease.signal, ...reqExtras };
         attachRequestLimits(req, budget);
         attachTracker(req, tracker);
@@ -2782,7 +2788,7 @@ export function buildConnection(
         const queryId = customQueryId ?? makeQueryId();
         const tracker = startTracked(queryId, compiled.planHash, "values", "none");
         try {
-          await runChecks(transport, compiled.checks, signal, checkTrackHooks(queryId, compiled.planHash, reqExtras), compiled.settings);
+          await runChecks(transport, compiled.checks, signal, checkTrackHooks(queryId, compiled.planHash, reqExtras), compiled.settings, compiled.externalTables);
           const { response, bytes } = await execAndRead(queryId, execQuery, true, frame, signal, reqExtras, isBounded ? undefined : fetchBudget, tracker);
           const wireInfo = responseMeta.get(response);
           const baseMeta = makeMetaShared(queryId, queryFrame, compiled, wireInfo);
@@ -2889,7 +2895,7 @@ export function buildConnection(
         const queryId = customQueryId ?? makeQueryId();
         const tracker = startTracked(queryId, compiled.planHash, "describe", "none");
         try {
-          await runChecks(transport, compiled.checks, signal, checkTrackHooks(queryId, compiled.planHash, reqExtras), compiled.settings);
+          await runChecks(transport, compiled.checks, signal, checkTrackHooks(queryId, compiled.planHash, reqExtras), compiled.settings, compiled.externalTables);
           const { response, bytes } = await execAndRead(queryId, execQuery, true, frame, signal, reqExtras, isBounded ? undefined : budget, tracker);
           const wireInfo = responseMeta.get(response);
           const decStart = nowTimer();
@@ -3046,7 +3052,7 @@ export function buildConnection(
         const tracker = startTracked(queryId, compiled.planHash, "exec", "none");
         try {
           if (shouldWriteCache) cacheMisses++;
-          await runChecks(transport, compiled.checks, signal, checkTrackHooks(queryId, compiled.planHash, reqExtras), compiled.settings);
+          await runChecks(transport, compiled.checks, signal, checkTrackHooks(queryId, compiled.planHash, reqExtras), compiled.settings, compiled.externalTables);
           const { response, bytes } = await execAndRead(queryId, execQuery, codec === "row_binary", bound, signal, reqExtras, budget, tracker);
           const wireInfo = responseMeta.get(response);
           let entry: CachedArrowEntry;
@@ -3889,7 +3895,7 @@ export function frameTransport(frame: unknown): Transport | undefined {
 }
 
 export const CONNECT_URL_OPTS =
-  "auth databases database snapshot transport budget cache roles observe concurrency idleTimeout retry headerTimeout timeout logComment headers settings fetch onEvent traceparent arrowCompression paramsInBody";
+  "auth databases database snapshot transport budget cache roles observe concurrency idleTimeout retry headerTimeout timeout logComment headers settings fetch onEvent traceparent arrowCompression paramsInBody maxExternalBytes maxExternalRows";
 const CONNECT_URL_OPT_KEYS = CONNECT_URL_OPTS.split(" ");
 
 /** Connect to a ClickHouse server, probe its capabilities, and return a `Connection` (§4.1, §9.1). */
@@ -3957,6 +3963,8 @@ export function connectImpl(
       ...(opts.fetch ? { fetch: opts.fetch } : {}),
       ...(opts.paramsInBody ? { paramsInBody: true } : {}),
       ...(opts.arrowCompression !== undefined ? { arrowCompression: validatedArrowComp } : {}),
+      ...(opts.maxExternalBytes !== undefined ? { maxExternalBytes: opts.maxExternalBytes } : {}),
+      ...(opts.maxExternalRows !== undefined ? { maxExternalRows: opts.maxExternalRows } : {}),
     });
 
   return (async () => {

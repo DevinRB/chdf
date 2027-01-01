@@ -142,7 +142,10 @@ export interface Compiled {
   readonly relative: readonly RelativeParam[];
   readonly checks: readonly CompiledCheck[];
   readonly ledger: Ledger;
+  readonly externalTables?: readonly ExternalTablePart[];
 }
+
+export type ExternalTablePart = import("./wire.ts").ExternalTableWirePart;
 
 /** A relative time the printer made a parameter of: bound to now minus `back`, in the type it names (§11.3, decision 0068). */
 export interface RelativeParam {
@@ -217,41 +220,70 @@ export function rollupOmittedOf(node: object): readonly string[] | undefined {
   return ROLLUP_OMITTED.get(node);
 }
 
-export function containsStaticKeyNode(root: unknown): boolean {
+function walkGraphNodes(root: unknown, visit: (obj: object) => boolean | void): void {
   const todo: unknown[] = [root];
   const seen = new WeakSet<object>();
   while (todo.length) {
     const cur = todo.pop();
     if (cur === null || typeof cur !== "object" || seen.has(cur)) continue;
     seen.add(cur);
-    if (UNSAFE_STATIC_KEY_NODES.has(cur)) return true;
+    if (visit(cur)) return;
     for (const v of Array.isArray(cur) ? cur : Object.values(cur)) todo.push(v);
   }
-  return false;
+}
+
+export function containsStaticKeyNode(root: unknown): boolean {
+  let found = false;
+  walkGraphNodes(root, (cur) => {
+    if (UNSAFE_STATIC_KEY_NODES.has(cur)) { found = true; return true; }
+  });
+  return found;
 }
 
 function collectSourceSettings(root: unknown): readonly (readonly [string, string])[] {
   const found = new Map<string, string>();
-  const todo: unknown[] = [root];
-  const seen = new WeakSet<object>();
-  while (todo.length) {
-    const cur = todo.pop();
-    if (cur === null || typeof cur !== "object" || seen.has(cur)) continue;
-    seen.add(cur);
+  walkGraphNodes(root, (cur) => {
     const attached = SOURCE_SETTINGS.get(cur);
-    if (attached) {
-      for (const [k, v] of attached) {
-        const prev = found.get(k);
-        if (prev !== undefined && prev !== v) {
-          fail("E-IR", `Conflicting hoisted source settings for ${JSON.stringify(k)}: ${JSON.stringify(prev)} vs ${JSON.stringify(v)}.`);
-        }
-        found.set(k, v);
+    if (!attached) return;
+    for (const [k, v] of attached) {
+      const prev = found.get(k);
+      if (prev !== undefined && prev !== v) {
+        fail("E-IR", `Conflicting hoisted source settings for ${JSON.stringify(k)}: ${JSON.stringify(prev)} vs ${JSON.stringify(v)}.`);
       }
+      found.set(k, v);
     }
-    for (const v of Array.isArray(cur) ? cur : Object.values(cur)) todo.push(v);
-  }
+  });
   if (found.size === 0) return Object.freeze([]);
   return Object.freeze([...found.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, v]) => Object.freeze([k, v] as const)));
+}
+
+const EXTERNAL_TABLES = new WeakMap<object, ExternalTablePart>();
+const EXTERNAL_PART_TABLES = new WeakMap<object, unknown>();
+
+export const registerExternalTableNode = (node: object, part: ExternalTablePart): void => { EXTERNAL_TABLES.set(node, part); };
+export const getExternalTableNode = (node: object): ExternalTablePart | undefined => EXTERNAL_TABLES.get(node);
+export const registerExternalPartTable = (part: object, table: unknown): void => { EXTERNAL_PART_TABLES.set(part, table); };
+export const getExternalPartTable = (part: object): unknown => EXTERNAL_PART_TABLES.get(part);
+
+export function containsExternalTable(root: unknown): boolean {
+  let found = false;
+  walkGraphNodes(root, (cur) => {
+    if (EXTERNAL_TABLES.has(cur)) { found = true; return true; }
+  });
+  return found;
+}
+
+export function collectExternalTables(root: unknown): readonly ExternalTablePart[] {
+  const found = new Map<string, ExternalTablePart>();
+  walkGraphNodes(root, (cur) => {
+    const ext = EXTERNAL_TABLES.get(cur);
+    if (!ext) return;
+    const prev = found.get(ext.name);
+    if (prev && prev.hash !== ext.hash) fail("E-NAME", `Conflicting external tables named ${JSON.stringify(ext.name)}.`);
+    found.set(ext.name, ext);
+  });
+  if (found.size === 0) return Object.freeze([]);
+  return Object.freeze([...found.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)));
 }
 
 /** The key of a typed rawQuery source in a map of schemas (NUL-prefixed so it cannot collide with any table key). */
@@ -1146,8 +1178,9 @@ class Printer {
       return kept.length ? kept : [allCols[0]!];
     };
     if (node.kind === "scan") {
-      const name = sourceKey(node.database, node.table);
-      const allCols = this.bound.sources.get(name) ?? [];
+      const key = sourceKey(node.database, node.table);
+      const name = EXTERNAL_TABLES.has(node) ? quote(node.table) : key;
+      const allCols = this.bound.sources.get(key) ?? [];
       const opened = this.#open(span(at, name), keepCols(allCols), at);
       if (node.final) opened.final = true;
       if (node.sample) opened.sample = node.sample;
@@ -5557,12 +5590,14 @@ export function print(
     capture.relativeResolved = frozenRelativeResolved!;
   }
   const sourceSettings = collectSourceSettings(root);
-  const hashInput = quantize || sourceSettings.length
+  const externalTables = collectExternalTables(root);
+  const hashInput = quantize || sourceSettings.length || externalTables.length
     ? {
         irVersion: IR_VERSION,
         root,
         ...(quantize ? { quantize } : {}),
         ...(sourceSettings.length ? { settings: sourceSettings } : {}),
+        ...(externalTables.length ? { externalTables: externalTables.map((e) => [e.name, e.hash]) } : {}),
       }
     : { irVersion: IR_VERSION, root };
   const baseBoundParams = (written?.bound ?? bound).params;
@@ -5591,6 +5626,7 @@ export function print(
     relative: Object.freeze(asOf === undefined ? relative : []),
     checks: Object.freeze(checks),
     ledger: ledgerOf((written?.bound ?? bound).proof),
+    ...(externalTables.length ? { externalTables } : {}),
   };
   attachCompiledDisplay(out);
   return Object.freeze(out);
