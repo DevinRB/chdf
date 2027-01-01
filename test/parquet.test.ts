@@ -11,16 +11,25 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { gzipSync, zstdCompressSync } from "node:zlib";
+import { deflateRawSync, gzipSync, zstdCompressSync } from "node:zlib";
 import { ByteWriter, ParquetWriter } from "hyparquet-writer/src/index.js";
+import { parquetRead } from "hyparquet/src/index.js";
 import { runCli } from "../src/cli.ts";
-import { decodeLz4Block, decodeLz4Hadoop, decodeZstd } from "../src/compress.ts";
+import {
+  decodeLz4Block,
+  decodeLz4Hadoop,
+  decodeZstd,
+  gunzipSync,
+  inflateAvroDeflate,
+  inflateRaw,
+} from "../src/compress.ts";
 import { isDateValue, isDecimalValue, isInstantValue } from "../src/dtype.ts";
 import { ChdfError } from "../src/errors.ts";
 import { catalog, count, loadPlan, t, tableRef } from "../src/index.ts";
 import { snapshotOf, table } from "./snapshots.ts";
 import {
   PARQUET_COMPRESSORS,
+  decompressGzipAsync,
   parquetToLocal,
   readParquet,
   readParquetMetadata,
@@ -320,11 +329,268 @@ test("L4, L10 [fixture]: readParquet() decodes ZSTD, LZ4_RAW, LZ4 (Hadoop), and 
     assert.equal(rows[7]!["label"], "item_2_xxxxxxxxxxxx", `${label} row 7 label`);
   }
 
-  // Sync GZIP entry in PARQUET_COMPRESSORS fails loudly with E-CAPABILITY
+  // Sync GZIP entry in PARQUET_COMPRESSORS decodes RFC 1952 GZIP pages synchronously and guards output length
+  const samplePlain = new TextEncoder().encode("sync-gzip-parquet-page-".repeat(16));
+  const sampleGz = new Uint8Array(gzipSync(samplePlain));
+  assert.deepEqual(PARQUET_COMPRESSORS["GZIP"]!(sampleGz, samplePlain.byteLength), samplePlain);
   assert.throws(
-    () => PARQUET_COMPRESSORS["GZIP"]!(new Uint8Array(0), 0),
-    (e: unknown) => e instanceof ChdfError && e.code === "E-CAPABILITY",
+    () => PARQUET_COMPRESSORS["GZIP"]!(sampleGz, 8),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-VALUE",
   );
+
+  // Also verify hyparquet calls PARQUET_COMPRESSORS.GZIP directly when bypassing readParquet's async pre-pass
+  const gzipPq = cases.find(([label]) => label === "GZIP")![1];
+  const directRows = await new Promise<Record<string, unknown>[]>((resolve, reject) => {
+    parquetRead({
+      file: {
+        byteLength: gzipPq.byteLength,
+        slice: (s, e) => gzipPq.slice(s, e ?? gzipPq.byteLength).buffer,
+      },
+      rowFormat: "object",
+      utf8: true,
+      compressors: PARQUET_COMPRESSORS,
+      onComplete: (res) => resolve(res as Record<string, unknown>[]),
+    }).catch(reject);
+  });
+  assert.equal(directRows.length, rowCount);
+  assert.equal(directRows[0]!["id"], 0);
+  assert.equal(directRows[39]!["id"], 39);
+  assert.equal(directRows[7]!["label"], "item_2_xxxxxxxxxxxx");
+});
+
+function testCrc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.byteLength; i++) {
+    crc ^= bytes[i]!;
+    for (let k = 0; k < 8; k++) crc = (crc & 1) !== 0 ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1;
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function buildCustomGzip(
+  plain: Uint8Array,
+  opts: {
+    readonly extra?: Uint8Array;
+    readonly name?: string;
+    readonly comment?: string;
+    readonly headerCrc?: boolean;
+    readonly corruptHeaderCrc?: boolean;
+  } = {},
+): Uint8Array {
+  const flg =
+    (opts.extra ? 0x04 : 0) |
+    (opts.name !== undefined ? 0x08 : 0) |
+    (opts.comment !== undefined ? 0x10 : 0) |
+    (opts.headerCrc ? 0x02 : 0);
+  const enc = new TextEncoder();
+  const parts: number[] = [0x1f, 0x8b, 8, flg, 0, 0, 0, 0, 0, 255];
+  if (opts.extra) {
+    parts.push(opts.extra.byteLength & 0xff, (opts.extra.byteLength >>> 8) & 0xff, ...opts.extra);
+  }
+  if (opts.name !== undefined) parts.push(...enc.encode(opts.name), 0);
+  if (opts.comment !== undefined) parts.push(...enc.encode(opts.comment), 0);
+  if (opts.headerCrc) {
+    const hcrc = (testCrc32(new Uint8Array(parts)) & 0xffff) ^ (opts.corruptHeaderCrc ? 0x0001 : 0);
+    parts.push(hcrc & 0xff, (hcrc >>> 8) & 0xff);
+  }
+  const rawDeflate = deflateRawSync(plain);
+  const crc = testCrc32(plain);
+  const isize = plain.byteLength >>> 0;
+  const trailer = new Uint8Array(8);
+  const tv = new DataView(trailer.buffer);
+  tv.setUint32(0, crc, true);
+  tv.setUint32(4, isize, true);
+  const out = new Uint8Array(parts.length + rawDeflate.byteLength + 8);
+  out.set(parts, 0);
+  out.set(rawDeflate, parts.length);
+  out.set(trailer, parts.length + rawDeflate.byteLength);
+  return out;
+}
+
+/** Encode a single fixed-Huffman block using a raw bit writer for targeted edge-case tests. */
+function packBits(pairs: readonly (readonly [value: number, bits: number])[]): Uint8Array {
+  const bytes: number[] = [];
+  let cur = 0;
+  let bitCount = 0;
+  for (const [val, n] of pairs) {
+    for (let i = 0; i < n; i++) {
+      cur |= ((val >>> i) & 1) << bitCount;
+      bitCount++;
+      if (bitCount === 8) {
+        bytes.push(cur);
+        cur = 0;
+        bitCount = 0;
+      }
+    }
+  }
+  if (bitCount > 0) bytes.push(cur);
+  return new Uint8Array(bytes);
+}
+
+test("L4, L10 [fixture]: pure-JS inflateRaw, gunzipSync, and inflateAvroDeflate decode RFC 1951/1952 streams and reject invalid inputs", async () => {
+  const enc = new TextEncoder();
+  const isValErr = (e: unknown): boolean => e instanceof ChdfError && e.code === "E-VALUE";
+
+  // 1. Empty payload & stored block (level 0)
+  const empty = new Uint8Array(0);
+  assert.deepEqual(inflateRaw(new Uint8Array(deflateRawSync(empty, { level: 0 }))), empty);
+  assert.deepEqual(gunzipSync(new Uint8Array(gzipSync(empty, { level: 0 }))), empty);
+  assert.deepEqual(inflateAvroDeflate(new Uint8Array(deflateRawSync(empty, { level: 0 })), { maxOutputBytes: 0 }), empty);
+
+  const storedInput = enc.encode("stored-block-payload-".repeat(20));
+  const storedRaw = new Uint8Array(deflateRawSync(storedInput, { level: 0 }));
+  assert.deepEqual(inflateRaw(storedRaw), storedInput);
+
+  // 2. Fixed Huffman block (short literal-only + overlapping LZ77 copy built explicitly)
+  const shortFixed = enc.encode("hi");
+  assert.deepEqual(inflateRaw(new Uint8Array(deflateRawSync(shortFixed, { level: 1 }))), shortFixed);
+  // Hand-built fixed Huffman block: BFINAL=1, BTYPE=01, lit 'A'(65 => 0x30+65=0x71, 8b MSB-first),
+  // len=6 (code 260 => 0b0000100, 7b MSB-first), dist=1 (code 0 => 0b00000, 5b), EOB 256 (0b0000000, 7b).
+  const revBits = (v: number, n: number): number => {
+    let r = 0;
+    for (let i = 0; i < n; i++) {
+      r = (r << 1) | (v & 1);
+      v >>>= 1;
+    }
+    return r;
+  };
+  const fixedOverlap = packBits([
+    [1, 1],
+    [1, 2],
+    [revBits(0x30 + 65, 8), 8],
+    [revBits(260 - 256, 7), 7],
+    [0, 5],
+    [0, 7],
+  ]);
+  assert.deepEqual(inflateRaw(fixedOverlap), enc.encode("AAAAAAA"));
+
+  // 3. Dynamic Huffman (level 6 & 9) including overlapping LZ77 copies and mixed literal/match data
+  const overlapData = enc.encode("ABCD".repeat(4000) + "X".repeat(5000));
+  const dynRich = new Uint8Array(
+    Array.from({ length: 65536 }, (_, i) => ((i * 7 + (i >>> 5)) ^ ((i % 13) * 19)) & 0xff),
+  );
+  for (const data of [overlapData, dynRich]) {
+    for (const level of [0, 1, 6, 9] as const) {
+      const rawDef = new Uint8Array(deflateRawSync(data, { level }));
+      assert.deepEqual(inflateRaw(rawDef), data, `inflateRaw level ${level}`);
+      assert.deepEqual(inflateAvroDeflate(rawDef), data, `inflateAvroDeflate raw level ${level}`);
+      const gz = new Uint8Array(gzipSync(data, { level }));
+      assert.deepEqual(gunzipSync(gz), data, `gunzipSync level ${level}`);
+      assert.deepEqual(inflateAvroDeflate(gz), data, `inflateAvroDeflate gzip level ${level}`);
+    }
+  }
+
+  // Non-zero byteOffset subarray views work identically
+  const padded = new Uint8Array(17 + storedRaw.byteLength + 9);
+  padded.set(storedRaw, 17);
+  assert.deepEqual(inflateRaw(padded.subarray(17, 17 + storedRaw.byteLength)), storedInput);
+
+  // 4. Multi-block stream: fixed Huffman followed by byte-aligned stored block
+  // Block 2's 3-bit header (BFINAL=1, BTYPE=00) immediately follows EOB at bit 18 (ending at bit 21 -> 3 padding bits before byte 3).
+  const multiBlock = packBits([
+    [0, 1], // Block 1 BFINAL=0
+    [1, 2], // Block 1 BTYPE=01 (fixed)
+    [revBits(0x30 + 66, 8), 8], // 'B'
+    [0, 7], // EOB (ends at bit 18)
+    [1, 1], // Block 2 BFINAL=1
+    [0, 2], // Block 2 BTYPE=00 (stored; byte-aligns to byte 3)
+  ]);
+  const storedTail = new Uint8Array([0x02, 0x00, 0xfd, 0xff, 0x43, 0x44]); // LEN=2, NLEN=~2, "CD"
+  const combined = new Uint8Array(multiBlock.byteLength + storedTail.byteLength);
+  combined.set(multiBlock, 0);
+  combined.set(storedTail, multiBlock.byteLength);
+  assert.deepEqual(inflateRaw(combined), enc.encode("BCD"));
+
+  // 5. GZIP optional headers (FEXTRA, FNAME, FCOMMENT, FHCRC) & multi-member concatenation
+  const hdrPayload = enc.encode("rfc1952-optional-headers-".repeat(10));
+  const customGz = buildCustomGzip(hdrPayload, {
+    extra: new Uint8Array([0x41, 0x50, 0x02, 0x00, 0xaa, 0xbb]),
+    name: "manifest.avro",
+    comment: "chdf-test-comment",
+    headerCrc: true,
+  });
+  assert.deepEqual(gunzipSync(customGz), hdrPayload);
+
+  const m1 = new Uint8Array(gzipSync(enc.encode("member-one:")));
+  const m2 = new Uint8Array(gzipSync(enc.encode("member-two")));
+  const multiGz = new Uint8Array(m1.byteLength + m2.byteLength);
+  multiGz.set(m1, 0);
+  multiGz.set(m2, m1.byteLength);
+  assert.deepEqual(gunzipSync(multiGz), enc.encode("member-one:member-two"));
+  assert.throws(() => gunzipSync(multiGz, { maxOutputBytes: 15 }), isValErr);
+
+  // 6. Malformed RFC 1951 streams reject with E-VALUE
+  assert.throws(() => inflateRaw(new Uint8Array(0)), isValErr);
+  assert.throws(() => inflateRaw(new Uint8Array([0x07])), isValErr); // BTYPE = 11
+  assert.throws(() => inflateRaw(new Uint8Array([0x01, 0x02, 0x00, 0x00, 0x00])), isValErr); // bad NLEN
+  assert.throws(() => inflateRaw(storedRaw.subarray(0, storedRaw.byteLength - 3)), isValErr); // truncated stored
+  assert.throws(() => inflateRaw(new Uint8Array([0x05])), isValErr); // truncated dynamic header
+  // Dynamic Huffman with oversubscribed code-length tree (2 code lengths of 1 + 1 of 1)
+  const oversubCl = packBits([
+    [1, 1],
+    [2, 2],
+    [0, 5], // numLit = 257
+    [0, 5], // numDist = 1
+    [0, 4], // numCl = 4 (symbols 16, 17, 18, 0)
+    [1, 3],
+    [1, 3],
+    [1, 3],
+    [0, 3],
+  ]);
+  assert.throws(() => inflateRaw(oversubCl), isValErr);
+  // Fixed Huffman bad distance > output size (empty output, len=3, dist=1)
+  const badDist = packBits([
+    [1, 1],
+    [1, 2],
+    [revBits(257 - 256, 7), 7],
+    [0, 5],
+    [0, 7],
+  ]);
+  assert.throws(() => inflateRaw(badDist), isValErr);
+
+  // 7. Malformed RFC 1952 GZIP streams reject with E-VALUE
+  const validGz = new Uint8Array(gzipSync(enc.encode("integrity-check-payload")));
+  assert.throws(() => gunzipSync(validGz.subarray(0, 5)), isValErr); // truncated header
+  assert.throws(() => gunzipSync(validGz.subarray(0, validGz.byteLength - 2)), isValErr); // truncated trailer
+  const badMagic = validGz.slice();
+  badMagic[0] = 0x00;
+  assert.throws(() => gunzipSync(badMagic), isValErr);
+  const badMethod = validGz.slice();
+  badMethod[2] = 9;
+  assert.throws(() => gunzipSync(badMethod), isValErr);
+  const badFlg = validGz.slice();
+  badFlg[3] = 0x20;
+  assert.throws(() => gunzipSync(badFlg), isValErr);
+  const badCrc = validGz.slice();
+  badCrc[badCrc.byteLength - 8] = (badCrc[badCrc.byteLength - 8]! ^ 0xff);
+  assert.throws(() => gunzipSync(badCrc), isValErr);
+  const badIsize = validGz.slice();
+  badIsize[badIsize.byteLength - 1] = (badIsize[badIsize.byteLength - 1]! ^ 0x01);
+  assert.throws(() => gunzipSync(badIsize), isValErr);
+  const badHdrCrc = buildCustomGzip(hdrPayload, { headerCrc: true, corruptHeaderCrc: true });
+  assert.throws(() => gunzipSync(badHdrCrc), isValErr);
+  const trailingGarbage = new Uint8Array(validGz.byteLength + 3);
+  trailingGarbage.set(validGz, 0);
+  trailingGarbage.set([1, 2, 3], validGz.byteLength);
+  assert.throws(() => gunzipSync(trailingGarbage), isValErr);
+
+  // 8. Zip-bomb maxOutputBytes guard
+  const bomb = new Uint8Array(deflateRawSync(new Uint8Array(100_000)));
+  const bombGz = new Uint8Array(gzipSync(new Uint8Array(100_000)));
+  assert.throws(() => inflateRaw(bomb, { maxOutputBytes: 1024 }), isValErr);
+  assert.throws(() => gunzipSync(bombGz, { maxOutputBytes: 1024 }), isValErr);
+  assert.throws(() => inflateAvroDeflate(bomb, { maxOutputBytes: 1024 }), isValErr);
+  assert.throws(() => inflateAvroDeflate(bombGz, { maxOutputBytes: 1024 }), isValErr);
+  assert.throws(() => inflateRaw(bomb, { maxOutputBytes: -1 }), isValErr);
+
+  // 9. decompressGzipAsync falls back to pure-JS gunzipSync when DecompressionStream is absent
+  const prevDS = (globalThis as { DecompressionStream?: unknown }).DecompressionStream;
+  Object.defineProperty(globalThis, "DecompressionStream", { value: undefined, configurable: true, writable: true });
+  try {
+    assert.deepEqual(await decompressGzipAsync(validGz), enc.encode("integrity-check-payload"));
+  } finally {
+    Object.defineProperty(globalThis, "DecompressionStream", { value: prevDS, configurable: true, writable: true });
+  }
 });
 
 test("L10 [fixture]: readParquet() uses HTTP Range requests with column projection, row-group pruning, and HEAD 403 fallback", async () => {

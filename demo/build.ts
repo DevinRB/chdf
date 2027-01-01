@@ -72,15 +72,15 @@ const chdfAliasPlugin: Plugin = {
       resolveDir: resolve(ROOT, "src"),
       loader: "js",
       contents: [
-        `import { decodeLz4Block, decodeLz4Hadoop, decodeZstd } from ${JSON.stringify(compressPath)};`,
+        `import { decodeLz4Block, decodeLz4Hadoop, decodeZstd, gunzipSync, inflateAvroDeflate } from ${JSON.stringify(compressPath)};`,
         `import { fail } from ${JSON.stringify(errorsPath)};`,
         `export const decompressZstd = (input, outputLength) => decodeZstd(input, outputLength);`,
         `export const decompressLz4 = (input, outputLength) => decodeLz4Hadoop(input, outputLength);`,
         `export const decompressLz4Raw = (input, outputLength) => decodeLz4Block(input, outputLength);`,
-        `export const decompressGzip = () => fail("E-CAPABILITY", "Sync GZIP decompression is unavailable in the pure-JS edge bundle.");`,
+        `export const decompressGzip = (input, outputLength) => gunzipSync(input, outputLength !== undefined ? { maxOutputBytes: outputLength } : undefined);`,
         `export const decompressBrotli = () => fail("E-CAPABILITY", "BROTLI decompression is unavailable in the pure-JS edge bundle; escalate to ClickHouse via adaptiveExecute().");`,
         `export const decompressSnappy = () => fail("E-CAPABILITY", "Use hyparquet built-in pure-JS SNAPPY instead of Wasm hysnappy.");`,
-        `export const gunzip = () => fail("E-CAPABILITY", "Avro deflate decompression is unavailable synchronously in the pure-JS edge bundle; escalate to ClickHouse via adaptiveExecute().");`,
+        `export const gunzip = (input) => inflateAvroDeflate(input);`,
         `export const compressors = Object.freeze({ ZSTD: decompressZstd, LZ4_RAW: decompressLz4Raw, LZ4: decompressLz4, GZIP: decompressGzip, BROTLI: decompressBrotli });`,
       ].join("\n"),
     }));

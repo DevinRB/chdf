@@ -21,6 +21,7 @@ import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, re
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { deflateRawSync, gzipSync } from "node:zlib";
 import { build, type Plugin } from "esbuild";
 import ts from "ts-floor";
 import { guideTypesTrimPlugin, verifyPackTreeShaking, wkGeoJsonStubPlugin } from "./budgets.ts";
@@ -2976,15 +2977,15 @@ export async function buildDist(): Promise<{
             resolveDir: resolve(ROOT, "src"),
             loader: "js",
             contents: [
-              `import { decodeLz4Block, decodeLz4Hadoop, decodeZstd } from ${JSON.stringify(compressPath)};`,
+              `import { decodeLz4Block, decodeLz4Hadoop, decodeZstd, gunzipSync, inflateAvroDeflate } from ${JSON.stringify(compressPath)};`,
               `import { fail } from ${JSON.stringify(errorsPath)};`,
               `export const decompressZstd = (input, outputLength) => decodeZstd(input, outputLength);`,
               `export const decompressLz4 = (input, outputLength) => decodeLz4Hadoop(input, outputLength);`,
               `export const decompressLz4Raw = (input, outputLength) => decodeLz4Block(input, outputLength);`,
-              `export const decompressGzip = () => fail("E-CAPABILITY", "Sync GZIP decompression is unavailable in the pure-JS edge bundle.");`,
+              `export const decompressGzip = (input, outputLength) => gunzipSync(input, outputLength !== undefined ? { maxOutputBytes: outputLength } : undefined);`,
               `export const decompressBrotli = () => fail("E-CAPABILITY", "BROTLI decompression is unavailable in the pure-JS edge bundle; escalate to ClickHouse via adaptiveExecute().");`,
               `export const decompressSnappy = () => fail("E-CAPABILITY", "Use hyparquet built-in pure-JS SNAPPY instead of Wasm hysnappy.");`,
-              `export const gunzip = () => fail("E-CAPABILITY", "Avro deflate decompression is unavailable synchronously in the pure-JS edge bundle; escalate to ClickHouse via adaptiveExecute().");`,
+              `export const gunzip = (input) => inflateAvroDeflate(input);`,
               `export const compressors = Object.freeze({ ZSTD: decompressZstd, LZ4_RAW: decompressLz4Raw, LZ4: decompressLz4, GZIP: decompressGzip, BROTLI: decompressBrotli });`,
             ].join("\n"),
           }));
@@ -3930,6 +3931,148 @@ void [q, ipc, pq, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.creat
   }
 
   // 5. Neutral edge/browser runtime smoke test (no Node globals: process, Buffer, global removed).
+  const { ByteWriter: EdgeByteWriter } = await import("hyparquet-writer/src/index.js");
+  const { writeDataManifest: writeEdgeDataManifest } = await import("icebird/src/write/manifest.js");
+  const { writeManifestList: writeEdgeManifestList } = await import("icebird/src/write/manifest-list.js");
+  const reencodeEdgeAvroDeflate = (raw: Uint8Array): Uint8Array => {
+    let pos = 4;
+    const readZZ = (): number => {
+      let r = 0;
+      let s = 0;
+      for (;;) {
+        const b = raw[pos++]!;
+        r |= (b & 0x7f) << s;
+        if ((b & 0x80) === 0) return (r >>> 1) ^ -(r & 1);
+        s += 7;
+      }
+    };
+    const writeZZ = (dst: number[], n: number): void => {
+      let zz = (n << 1) ^ (n >> 31);
+      while ((zz & ~0x7f) !== 0) {
+        dst.push((zz & 0x7f) | 0x80);
+        zz >>>= 7;
+      }
+      dst.push(zz & 0x7f);
+    };
+    const dec = new TextDecoder();
+    const enc = new TextEncoder();
+    const entries: [string, Uint8Array][] = [];
+    for (;;) {
+      const cnt = readZZ();
+      if (cnt === 0) break;
+      if (cnt < 0) readZZ();
+      for (let i = 0; i < Math.abs(cnt); i++) {
+        const kl = readZZ();
+        const k = dec.decode(raw.subarray(pos, pos + kl));
+        pos += kl;
+        const vl = readZZ();
+        const v = raw.subarray(pos, pos + vl);
+        pos += vl;
+        entries.push([k, k === "avro.codec" ? enc.encode("deflate") : v]);
+      }
+    }
+    const sync = raw.subarray(pos, pos + 16);
+    pos += 16;
+    const out: number[] = [0x4f, 0x62, 0x6a, 0x01];
+    writeZZ(out, entries.length);
+    for (const [k, v] of entries) {
+      const kb = enc.encode(k);
+      writeZZ(out, kb.byteLength);
+      for (const b of kb) out.push(b);
+      writeZZ(out, v.byteLength);
+      for (const b of v) out.push(b);
+    }
+    out.push(0);
+    for (const b of sync) out.push(b);
+    while (pos < raw.byteLength) {
+      const rc = readZZ();
+      if (rc === 0) break;
+      const bs = readZZ();
+      const blk = raw.subarray(pos, pos + bs);
+      pos += bs;
+      const bSync = raw.subarray(pos, pos + 16);
+      pos += 16;
+      const comp = deflateRawSync(blk, { level: 6 });
+      writeZZ(out, rc);
+      writeZZ(out, comp.byteLength);
+      for (const b of comp) out.push(b);
+      for (const b of bSync) out.push(b);
+    }
+    return new Uint8Array(out);
+  };
+  const edgeDeflateSchema = {
+    type: "struct" as const,
+    "schema-id": 0,
+    fields: [{ id: 1, name: "id", required: true, type: "int" as const }],
+  };
+  const edgeManifestWriter = new EdgeByteWriter();
+  await writeEdgeDataManifest({
+    writer: edgeManifestWriter,
+    schema: edgeDeflateSchema,
+    partitionSpec: { "spec-id": 0, fields: [] },
+    snapshotId: 9n,
+    dataFiles: [],
+    formatVersion: 2,
+  });
+  const edgeManifestBytes = reencodeEdgeAvroDeflate(edgeManifestWriter.getBytes());
+  const edgeManifestListWriter = new EdgeByteWriter();
+  await writeEdgeManifestList({
+    writer: edgeManifestListWriter,
+    snapshotId: 9n,
+    sequenceNumber: 1n,
+    manifests: [
+      {
+        manifest_path: "https://edge.example.invalid/tbl/metadata/m1.avro",
+        manifest_length: BigInt(edgeManifestBytes.byteLength),
+        partition_spec_id: 0,
+        content: 0,
+        sequence_number: 1n,
+        min_sequence_number: 1n,
+        added_snapshot_id: 9n,
+        added_files_count: 0,
+        existing_files_count: 0,
+        deleted_files_count: 0,
+        added_rows_count: 0n,
+        existing_rows_count: 0n,
+        deleted_rows_count: 0n,
+      },
+    ],
+    formatVersion: 2,
+  });
+  const edgeManifestListBytes = reencodeEdgeAvroDeflate(edgeManifestListWriter.getBytes());
+  const edgeGzPlain = new TextEncoder().encode("neutral-edge-gzip-sync-check-".repeat(8));
+  const edgeGzBytes = new Uint8Array(gzipSync(edgeGzPlain));
+  const edgeMetaGzBytes = new Uint8Array(
+    gzipSync(
+      new TextEncoder().encode(
+        JSON.stringify({
+          "format-version": 2,
+          "table-uuid": "00000000-0000-0000-0000-000000000002",
+          location: "https://edge.example.invalid/tbl",
+          "last-sequence-number": 1,
+          "last-updated-ms": 1700000000000,
+          "last-column-id": 1,
+          "current-schema-id": 0,
+          schemas: [edgeDeflateSchema],
+          "default-spec-id": 0,
+          "partition-specs": [{ "spec-id": 0, fields: [] }],
+          "last-partition-id": 999,
+          "default-sort-order-id": 0,
+          "sort-orders": [{ "order-id": 0, fields: [] }],
+          "current-snapshot-id": "9",
+          snapshots: [
+            {
+              "snapshot-id": "9",
+              "sequence-number": 1,
+              "timestamp-ms": 1700000000000,
+              "manifest-list": "https://edge.example.invalid/tbl/metadata/snap-9.avro",
+              summary: { operation: "append" },
+            },
+          ],
+        }),
+      ),
+    ),
+  );
   const edgeScript = `
 const distBase = ${JSON.stringify(pathToFileURL(DIST).href + "/")};
 const origExit = process.exit.bind(process);
@@ -4031,6 +4174,50 @@ try {
   });
   if (edgeLake.rowCount !== 0 || edgeLake.formatVersion !== 2 || edgeLake.then !== undefined) {
     throw new Error("openIcebergTable empty v2 table mismatch in edge smoke test");
+  }
+  const edgeFiles = new Map([
+    ["https://edge.example.invalid/tbl/metadata/v2.metadata.json.gz", new Uint8Array(${JSON.stringify([...edgeMetaGzBytes])})],
+    ["https://edge.example.invalid/tbl/metadata/snap-9.avro", new Uint8Array(${JSON.stringify([...edgeManifestListBytes])})],
+    ["https://edge.example.invalid/tbl/metadata/m1.avro", new Uint8Array(${JSON.stringify([...edgeManifestBytes])})],
+  ]);
+  const prevEdgeDS = globalThis.DecompressionStream;
+  Object.defineProperty(globalThis, "DecompressionStream", { value: undefined, configurable: true, writable: true });
+  try {
+    const edgeDeflateLake = await lake.openIcebergTable("https://edge.example.invalid/tbl/metadata/v2.metadata.json.gz", {
+      fetch: async (url, init) => {
+        const bytes = edgeFiles.get(String(url));
+        if (!bytes) return new Response("Not Found", { status: 404 });
+        const range = init?.headers ? new Headers(init.headers).get("range") : null;
+        if (range) {
+          const m = /^bytes=(\\d+)-(\\d*)$/.exec(range.trim());
+          if (m) {
+            const lo = Number(m[1]);
+            const hi = m[2] ? Math.min(bytes.byteLength - 1, Number(m[2])) : bytes.byteLength - 1;
+            const slice = bytes.slice(lo, hi + 1);
+            return new Response(slice, {
+              status: 206,
+              headers: { "content-range": "bytes " + lo + "-" + hi + "/" + bytes.byteLength, "content-length": String(slice.byteLength) },
+            });
+          }
+        }
+        return new Response(bytes.slice(), { status: 200, headers: { "content-length": String(bytes.byteLength) } });
+      },
+    });
+    if (edgeDeflateLake.totalManifests !== 1 || edgeDeflateLake.rowCount !== 0 || edgeDeflateLake.formatVersion !== 2) {
+      throw new Error("openIcebergTable deflate Avro manifest decode mismatch in edge smoke test");
+    }
+    const edgeGzPlainBytes = new Uint8Array(${JSON.stringify([...edgeGzPlain])});
+    const edgeGzIn = new Uint8Array(${JSON.stringify([...edgeGzBytes])});
+    const edgeGzOut = parquet.PARQUET_COMPRESSORS.GZIP(edgeGzIn, edgeGzPlainBytes.byteLength);
+    if (edgeGzOut.byteLength !== edgeGzPlainBytes.byteLength || edgeGzOut.some((b, i) => b !== edgeGzPlainBytes[i])) {
+      throw new Error("PARQUET_COMPRESSORS.GZIP sync decode mismatch in edge smoke test");
+    }
+    const edgeGzAsyncOut = await parquet.decompressGzipAsync(edgeGzIn);
+    if (edgeGzAsyncOut.byteLength !== edgeGzPlainBytes.byteLength || edgeGzAsyncOut.some((b, i) => b !== edgeGzPlainBytes[i])) {
+      throw new Error("decompressGzipAsync fallback mismatch in edge smoke test");
+    }
+  } finally {
+    Object.defineProperty(globalThis, "DecompressionStream", { value: prevEdgeDS, configurable: true, writable: true });
   }
 
   const ossieDoc = ossie.toOssie([{ database: "edge", table: "events", roles: { eventTime: "ts" } }], { name: "edge" });

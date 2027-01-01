@@ -1,4 +1,4 @@
-// Pure-TS bounds-checked compression decoders shared by `@chdf/chdf/arrow` and `@chdf/chdf/parquet` (L4, L10).
+// Pure-TS bounds-checked compression decoders shared by `@chdf/chdf/arrow`, `@chdf/chdf/parquet`, and `@chdf/chdf/lake` (L4, L10).
 // Zero external dependencies, zero Wasm, zero `node:*` imports.
 
 import { fail } from "./errors.ts";
@@ -853,4 +853,385 @@ export function decodeLz4Hadoop(src: Uint8Array, uncompressedSize: number): Uint
     }
   }
   return decodeLz4Block(src, uncompressedSize);
+}
+
+// ---- Pure-JS bounds-checked RFC 1951 Deflate & RFC 1952 GZIP decoders -------
+// All lookup tables are lazily initialized so `core.gzip` and `arrow.gzip`
+// (which never import these symbols) retain strictly +0 B tree-shaken overhead.
+
+const DEFLATE_MAX_OUT = 256 * 1024 * 1024;
+const GZIP_MAGIC_0 = 0x1f;
+const GZIP_MAGIC_1 = 0x8b;
+
+/** Options for pure-TS RFC 1951 deflate / RFC 1952 GZIP decompression. */
+export interface InflateOptions {
+  /** Maximum permitted decompressed byte length (default `256 * 1024 * 1024`). */
+  readonly maxOutputBytes?: number;
+}
+
+interface DeflateLut {
+  readonly maxBits: number;
+  readonly lut: Uint16Array;
+}
+
+interface DeflateTables {
+  readonly lenBase: Uint16Array;
+  readonly lenExtra: Uint8Array;
+  readonly distBase: Uint16Array;
+  readonly distExtra: Uint8Array;
+  readonly clOrder: Uint8Array;
+  readonly fixedLit: DeflateLut;
+  readonly fixedDist: DeflateLut;
+}
+
+let deflateTables: DeflateTables | undefined;
+let crc32Table: Uint32Array | undefined;
+
+function resolveMaxOut(options?: InflateOptions): number {
+  const max = options?.maxOutputBytes ?? DEFLATE_MAX_OUT;
+  if (!Number.isSafeInteger(max) || max < 0) {
+    fail("E-VALUE", `Invalid maxOutputBytes: ${String(options?.maxOutputBytes)}.`);
+  }
+  return max;
+}
+
+function reverseBits(code: number, len: number): number {
+  let rev = 0;
+  for (let i = 0; i < len; i++) {
+    rev = (rev << 1) | (code & 1);
+    code >>>= 1;
+  }
+  return rev;
+}
+
+function buildDeflateLut(
+  lengths: Uint8Array,
+  offset: number,
+  numSyms: number,
+  allowEmpty: boolean,
+  allowSingle: boolean,
+): DeflateLut | null {
+  const blCount = new Uint16Array(16);
+  let maxBits = 0;
+  let totalSyms = 0;
+  for (let i = 0; i < numSyms; i++) {
+    const l = lengths[offset + i]!;
+    if (l > 15) fail("E-VALUE", `Invalid deflate Huffman code length ${l}.`);
+    if (l > 0) {
+      blCount[l]!++;
+      totalSyms++;
+      if (l > maxBits) maxBits = l;
+    }
+  }
+  if (maxBits === 0) {
+    if (allowEmpty) return null;
+    fail("E-VALUE", "Empty deflate Huffman tree.");
+  }
+  let left = 1;
+  for (let bits = 1; bits <= maxBits; bits++) {
+    left = (left << 1) - blCount[bits]!;
+    if (left < 0) fail("E-VALUE", "Oversubscribed deflate Huffman tree.");
+  }
+  if (left > 0 && !(allowSingle && totalSyms === 1 && maxBits === 1)) {
+    fail("E-VALUE", "Incomplete deflate Huffman tree.");
+  }
+  const nextCode = new Uint16Array(16);
+  let code = 0;
+  for (let bits = 1; bits <= maxBits; bits++) {
+    code = (code + blCount[bits - 1]!) << 1;
+    nextCode[bits] = code;
+  }
+  const size = 1 << maxBits;
+  const lut = new Uint16Array(size);
+  for (let sym = 0; sym < numSyms; sym++) {
+    const len = lengths[offset + sym]!;
+    if (len === 0) continue;
+    const rev = reverseBits(nextCode[len]!++, len);
+    const step = 1 << len;
+    const entry = (sym << 4) | len;
+    for (let idx = rev; idx < size; idx += step) lut[idx] = entry;
+  }
+  return { maxBits, lut };
+}
+
+function getDeflateTables(): DeflateTables {
+  if (deflateTables) return deflateTables;
+  const litLens = new Uint8Array(288);
+  litLens.fill(8, 0, 144);
+  litLens.fill(9, 144, 256);
+  litLens.fill(7, 256, 280);
+  litLens.fill(8, 280, 288);
+  const distLens = new Uint8Array(32).fill(5);
+  deflateTables = {
+    lenBase: new Uint16Array([3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]),
+    lenExtra: new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]),
+    distBase: new Uint16Array([1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]),
+    distExtra: new Uint8Array([0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]),
+    clOrder: new Uint8Array([16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]),
+    fixedLit: buildDeflateLut(litLens, 0, 288, false, false)!,
+    fixedDist: buildDeflateLut(distLens, 0, 32, false, false)!,
+  };
+  return deflateTables;
+}
+
+function crc32(buf: Uint8Array, start: number, end: number): number {
+  let table = crc32Table;
+  if (!table) {
+    table = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      table[i] = c >>> 0;
+    }
+    crc32Table = table;
+  }
+  let crc = 0xffffffff;
+  for (let i = start; i < end; i++) crc = table[(crc ^ buf[i]!) & 0xff]! ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function inflateRawAt(input: Uint8Array, startOffset: number, maxOut: number): { readonly out: Uint8Array; readonly consumed: number } {
+  const len = input.byteLength;
+  if (startOffset >= len) fail("E-VALUE", "Deflate stream truncated.");
+  const tbl = getDeflateTables();
+  let pos = startOffset;
+  let bitBuf = 0;
+  let bitLen = 0;
+
+  const fill = (): void => {
+    while (bitLen <= 24 && pos < len) {
+      bitBuf |= input[pos++]! << bitLen;
+      bitLen += 8;
+    }
+  };
+  const needBits = (n: number): number => {
+    if (bitLen < n) fill();
+    if (bitLen < n) fail("E-VALUE", "Deflate stream truncated.");
+    const val = bitBuf & ((1 << n) - 1);
+    bitBuf >>>= n;
+    bitLen -= n;
+    return val;
+  };
+  const decodeSym = (tree: DeflateLut): number => {
+    if (bitLen < tree.maxBits) fill();
+    const entry = tree.lut[bitBuf & ((1 << tree.maxBits) - 1)]!;
+    const codeLen = entry & 15;
+    if (codeLen === 0 || codeLen > bitLen) {
+      fail("E-VALUE", codeLen === 0 ? "Invalid deflate Huffman code." : "Deflate stream truncated.");
+    }
+    bitBuf >>>= codeLen;
+    bitLen -= codeLen;
+    return entry >>> 4;
+  };
+
+  let out = new Uint8Array(Math.min(Math.max((len - startOffset) * 2, 256), maxOut, 16 * 1024 * 1024));
+  let o = 0;
+  const grow = (need: number): void => {
+    if (need > maxOut) fail("E-VALUE", `Deflate output exceeds maxOutputBytes (${maxOut}).`);
+    if (need <= out.length) return;
+    let cap = out.length || 256;
+    while (cap < need) cap *= 2;
+    const next = new Uint8Array(Math.min(cap, maxOut));
+    next.set(out.subarray(0, o));
+    out = next;
+  };
+
+  for (;;) {
+    const bfinal = needBits(1);
+    const btype = needBits(2);
+    if (btype === 0) {
+      // Stored block: drop padding bits and push buffered whole bytes back onto `pos`.
+      const discard = bitLen & 7;
+      if (discard > 0) {
+        bitBuf >>>= discard;
+        bitLen -= discard;
+      }
+      pos -= bitLen >>> 3;
+      bitBuf = 0;
+      bitLen = 0;
+      if (pos + 4 > len) fail("E-VALUE", "Deflate stored block header truncated.");
+      const blkLen = input[pos]! | (input[pos + 1]! << 8);
+      const nlen = input[pos + 2]! | (input[pos + 3]! << 8);
+      pos += 4;
+      if (((blkLen ^ nlen) & 0xffff) !== 0xffff) fail("E-VALUE", "Invalid deflate stored block length complement.");
+      if (pos + blkLen > len) fail("E-VALUE", "Deflate stored block truncated.");
+      grow(o + blkLen);
+      out.set(input.subarray(pos, pos + blkLen), o);
+      o += blkLen;
+      pos += blkLen;
+    } else if (btype === 1 || btype === 2) {
+      let litTree: DeflateLut;
+      let distTree: DeflateLut | null;
+      if (btype === 1) {
+        litTree = tbl.fixedLit;
+        distTree = tbl.fixedDist;
+      } else {
+        const numLit = needBits(5) + 257;
+        const numDist = needBits(5) + 1;
+        const numCl = needBits(4) + 4;
+        if (numLit > 286 || numDist > 30) fail("E-VALUE", "Invalid deflate dynamic Huffman symbol counts.");
+        const clLens = new Uint8Array(19);
+        for (let i = 0; i < numCl; i++) clLens[tbl.clOrder[i]!] = needBits(3);
+        const clTree = buildDeflateLut(clLens, 0, 19, false, false)!;
+        const totalCodes = numLit + numDist;
+        const codeLens = new Uint8Array(totalCodes);
+        let i = 0;
+        while (i < totalCodes) {
+          const sym = decodeSym(clTree);
+          if (sym < 16) {
+            codeLens[i++] = sym;
+          } else if (sym === 16) {
+            if (i === 0) fail("E-VALUE", "Deflate repeat code length with no previous symbol.");
+            const rep = 3 + needBits(2);
+            if (i + rep > totalCodes) fail("E-VALUE", "Deflate code-length repeat overflows symbol count.");
+            const prev = codeLens[i - 1]!;
+            codeLens.fill(prev, i, i + rep);
+            i += rep;
+          } else {
+            const rep = sym === 17 ? 3 + needBits(3) : 11 + needBits(7);
+            if (i + rep > totalCodes) fail("E-VALUE", "Deflate zero-length repeat overflows symbol count.");
+            i += rep;
+          }
+        }
+        if (codeLens[256] === 0) fail("E-VALUE", "Deflate literal/length tree missing end-of-block symbol.");
+        litTree = buildDeflateLut(codeLens, 0, numLit, false, true)!;
+        distTree = buildDeflateLut(codeLens, numLit, numDist, true, true);
+      }
+
+      for (;;) {
+        const sym = decodeSym(litTree);
+        if (sym < 256) {
+          grow(o + 1);
+          out[o++] = sym;
+        } else if (sym === 256) {
+          break;
+        } else if (sym <= 285) {
+          const li = sym - 257;
+          const lex = tbl.lenExtra[li]!;
+          const matchLen = tbl.lenBase[li]! + (lex > 0 ? needBits(lex) : 0);
+          if (!distTree) fail("E-VALUE", "Deflate back-reference without distance tree.");
+          const dsym = decodeSym(distTree);
+          if (dsym >= 30) fail("E-VALUE", `Invalid deflate distance code ${dsym}.`);
+          const dex = tbl.distExtra[dsym]!;
+          const dist = tbl.distBase[dsym]! + (dex > 0 ? needBits(dex) : 0);
+          if (dist > o) fail("E-VALUE", `Deflate match distance ${dist} exceeds output size ${o}.`);
+          grow(o + matchLen);
+          if (dist >= matchLen) {
+            out.copyWithin(o, o - dist, o - dist + matchLen);
+            o += matchLen;
+          } else {
+            let m = o - dist;
+            for (let k = 0; k < matchLen; k++) out[o++] = out[m++]!;
+          }
+        } else {
+          fail("E-VALUE", `Invalid deflate length symbol ${sym}.`);
+        }
+      }
+    } else {
+      fail("E-VALUE", "Invalid deflate block type 3.");
+    }
+    if (bfinal === 1) break;
+  }
+
+  return { out: out.subarray(0, o), consumed: pos - (bitLen >>> 3) - startOffset };
+}
+
+/**
+ * Pure-TS bounds-checked RFC 1951 raw DEFLATE decompressor.
+ * Supports stored (`00`), fixed Huffman (`01`), and dynamic Huffman (`10`) blocks with
+ * overlapping LZ77 copies, strict Huffman validation, and `maxOutputBytes` zip-bomb guard.
+ */
+export function inflateRaw(input: Uint8Array, options?: InflateOptions): Uint8Array {
+  return inflateRawAt(input, 0, resolveMaxOut(options)).out;
+}
+
+/**
+ * Pure-TS bounds-checked RFC 1952 GZIP decompressor.
+ * Supports single- and multi-member streams, `FEXTRA`/`FNAME`/`FCOMMENT`/`FHCRC` headers,
+ * IEEE CRC-32 validation, `ISIZE` mod 2^32 validation, and `maxOutputBytes` zip-bomb guard.
+ */
+export function gunzipSync(input: Uint8Array, options?: InflateOptions): Uint8Array {
+  const maxOut = resolveMaxOut(options);
+  const len = input.byteLength;
+  if (len < 10) fail("E-VALUE", "GZIP stream truncated in header.");
+  let p = 0;
+  let totalOut = 0;
+  let firstMember: Uint8Array | undefined;
+  let parts: Uint8Array[] | undefined;
+
+  while (p < len) {
+    const memberStart = p;
+    if (p + 10 > len) fail("E-VALUE", "GZIP member header truncated.");
+    if (input[p] !== GZIP_MAGIC_0 || input[p + 1] !== GZIP_MAGIC_1) fail("E-VALUE", "Invalid GZIP magic bytes.");
+    if (input[p + 2] !== 8) fail("E-VALUE", `Unsupported GZIP compression method ${input[p + 2]}.`);
+    const flg = input[p + 3]!;
+    if ((flg & 0xe0) !== 0) fail("E-VALUE", "Reserved GZIP header flag bit set.");
+    p += 10;
+
+    if ((flg & 0x04) !== 0) {
+      if (p + 2 > len) fail("E-VALUE", "GZIP FEXTRA length truncated.");
+      const xlen = input[p]! | (input[p + 1]! << 8);
+      p += 2;
+      if (p + xlen > len) fail("E-VALUE", "GZIP FEXTRA field truncated.");
+      p += xlen;
+    }
+    if ((flg & 0x08) !== 0) {
+      while (p < len && input[p] !== 0) p++;
+      if (p >= len) fail("E-VALUE", "GZIP FNAME field not null-terminated.");
+      p++;
+    }
+    if ((flg & 0x10) !== 0) {
+      while (p < len && input[p] !== 0) p++;
+      if (p >= len) fail("E-VALUE", "GZIP FCOMMENT field not null-terminated.");
+      p++;
+    }
+    if ((flg & 0x02) !== 0) {
+      if (p + 2 > len) fail("E-VALUE", "GZIP FHCRC truncated.");
+      const expectedHdrCrc = input[p]! | (input[p + 1]! << 8);
+      const actualHdrCrc = crc32(input, memberStart, p) & 0xffff;
+      if (actualHdrCrc !== expectedHdrCrc) fail("E-VALUE", "GZIP header CRC-16 mismatch.");
+      p += 2;
+    }
+
+    const { out, consumed } = inflateRawAt(input, p, maxOut - totalOut);
+    p += consumed;
+    if (p + 8 > len) fail("E-VALUE", "GZIP trailer truncated.");
+    const expectedCrc = (input[p]! | (input[p + 1]! << 8) | (input[p + 2]! << 16) | (input[p + 3]! << 24)) >>> 0;
+    const expectedSize = (input[p + 4]! | (input[p + 5]! << 8) | (input[p + 6]! << 16) | (input[p + 7]! << 24)) >>> 0;
+    p += 8;
+
+    const actualCrc = crc32(out, 0, out.byteLength);
+    if (actualCrc !== expectedCrc) fail("E-VALUE", "GZIP CRC-32 mismatch.");
+    if ((out.byteLength >>> 0) !== expectedSize) fail("E-VALUE", "GZIP ISIZE mismatch.");
+
+    totalOut += out.byteLength;
+    if (firstMember === undefined) {
+      firstMember = out;
+    } else {
+      if (!parts) parts = [firstMember];
+      parts.push(out);
+    }
+  }
+
+  if (!parts) return firstMember!;
+  const merged = new Uint8Array(totalOut);
+  let off = 0;
+  for (const part of parts) {
+    merged.set(part, off);
+    off += part.byteLength;
+  }
+  return merged;
+}
+
+/**
+ * Pure-TS Apache Avro `deflate` block decompressor.
+ * Delegates to `gunzipSync()` if bytes start with RFC 1952 GZIP magic (`0x1f 0x8b`,
+ * which can never begin a valid raw RFC 1951 stream since `BTYPE=11` is reserved),
+ * otherwise delegates to `inflateRaw()`.
+ */
+export function inflateAvroDeflate(input: Uint8Array, options?: InflateOptions): Uint8Array {
+  if (input.byteLength >= 2 && input[0] === GZIP_MAGIC_0 && input[1] === GZIP_MAGIC_1) {
+    return gunzipSync(input, options);
+  }
+  return inflateRaw(input, options);
 }
