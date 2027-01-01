@@ -110,7 +110,13 @@ import {
   windowFunnel,
   wireParams,
 } from "../../src/index.ts";
-import { defineTable } from "../../src/ddl.ts";
+import {
+  defineTable,
+  mapToLocalEngine,
+  planMigration,
+  snapshotFromTables,
+  snapshotToDdl,
+} from "../../src/ddl.ts";
 import {
   fromArrow,
   fromCsv,
@@ -126,6 +132,13 @@ import {
   toSerializableRows,
   toTsv,
 } from "../../src/io.ts";
+import { createMcpServer, toLlmTools } from "../../src/mcp.ts";
+import {
+  createSealedResource,
+  sealedInfiniteQueryOptions,
+  sealedQueryKey,
+  sealedQueryOptions,
+} from "../../src/react.ts";
 import {
   catalogTable,
   deltaLake,
@@ -167,7 +180,7 @@ import { defaultCapabilities } from "../../src/probe.ts";
 import { typesOf } from "../../src/pull.ts";
 import type { PlanNode } from "../../src/plan.ts";
 import { unwrapDtype } from "../../src/result.ts";
-import { seal, synthesizeMv } from "../../src/seal.ts";
+import { seal, synthesizeBackfill, synthesizeMv } from "../../src/seal.ts";
 import { createSealedHandler } from "../../src/sealed.ts";
 import { localFrameData } from "../../src/semantics.ts";
 import { quote as quoteIdent, type Compiled } from "../../src/sql.ts";
@@ -1005,7 +1018,14 @@ function buildSandboxBindings(
     ["semanticOverlay", semanticOverlay],
     ["seal", seal],
     ["synthesizeMv", synthesizeMv],
+    ["synthesizeBackfill", synthesizeBackfill],
     ["createSealedHandler", createSealedHandler],
+    ["createMcpServer", createMcpServer],
+    ["toLlmTools", toLlmTools],
+    ["sealedQueryKey", sealedQueryKey],
+    ["sealedQueryOptions", sealedQueryOptions],
+    ["sealedInfiniteQueryOptions", sealedInfiniteQueryOptions],
+    ["createSealedResource", createSealedResource],
     ["ago", ago],
     ["agoDate", agoDate],
     ["now", now],
@@ -1033,6 +1053,10 @@ function buildSandboxBindings(
     ["decodeCursor", decodeCursor],
     ["tableRef", tableRef],
     ["defineTable", defineTable],
+    ["planMigration", planMigration],
+    ["snapshotToDdl", snapshotToDdl],
+    ["snapshotFromTables", snapshotFromTables],
+    ["mapToLocalEngine", mapToLocalEngine],
     ["fromDdl", fromDdl],
     ["fromStandardSchema", fromStandardSchema],
     ["file", file],
@@ -2201,6 +2225,10 @@ export function createDevToolsRepl(
     decodeCursor,
     tableRef,
     defineTable,
+    planMigration,
+    snapshotToDdl,
+    snapshotFromTables,
+    mapToLocalEngine,
     fromDdl,
     fromStandardSchema,
     file,
@@ -2270,7 +2298,14 @@ export function createDevToolsRepl(
     parseSource,
     seal,
     synthesizeMv,
+    synthesizeBackfill,
     createSealedHandler,
+    createMcpServer,
+    toLlmTools,
+    sealedQueryKey,
+    sealedQueryOptions,
+    sealedInfiniteQueryOptions,
+    createSealedResource,
     help,
     guide,
     functionDocs,

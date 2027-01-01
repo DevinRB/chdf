@@ -19,7 +19,7 @@ Typed data models and analytics over ClickHouse in TypeScript and JavaScript.
   // Or from the shell: npx @chdf/chdf query --file trades.csv "df.filter(r => r.price.gt(10))"
   ```
 
-- **Semantic correctness & sealed production.** Static checks catch look-ahead leakage (`checkCausal()`), unproved join fan-out (`advise()` → `A-FANOUT`), and ratio-averaging bugs (`rollup()`), then `chdf seal` freezes reviewed chains so browser apps import only `@chdf/chdf/sealed` (~49.4 kB gzipped, zero SQL or compiler):
+- **Semantic correctness & sealed production.** Static checks catch look-ahead leakage (`checkCausal()`), unproved join fan-out (`advise()` → `A-FANOUT`), and ratio-averaging bugs (`rollup()`), then `chdf seal` freezes reviewed chains so browser apps import only `@chdf/chdf/sealed` (~57.5 kB gzipped, zero SQL or compiler):
 
   ```ts
   stock.assign((r) => ({ next: r.price.shift(-1, { by: "symbol", orderBy: "date" }) })).checkCausal();
@@ -27,7 +27,7 @@ Typed data models and analytics over ClickHouse in TypeScript and JavaScript.
   byCounty.pipe(rollup({ by: ["type"] })); // recomputes sum(price) / count(), not avg(avgPrice)
   ```
 
-`0.4.0-beta.1` · beta · zero runtime dependencies · Node 22.18+ and browsers · [Documentation](https://devinrb.github.io/chdf/) · [Interactive Playground](https://devinrb.github.io/chdf/play/) · [S3, R2, S3 Tables & Iceberg Guide](docs/object-storage-and-iceberg.md)
+`0.4.0-beta.1` · beta · zero runtime dependencies · Node 22.18+ and browsers · [Documentation](https://devinrb.github.io/chdf/) · [`llms.txt`](https://devinrb.github.io/chdf/llms.txt) · [Interactive Playground](https://devinrb.github.io/chdf/play/) · [S3, R2, S3 Tables & Iceberg Guide](docs/object-storage-and-iceberg.md)
 
 ```bash
 npm install @chdf/chdf
@@ -81,7 +81,7 @@ Go from zero to typed ClickHouse query results against the public [ClickHouse Pl
    node query.ts
    ```
 
-   See [`examples/`](examples/) for complete integrations (Node.js, Next.js sealed gateway, Cloudflare Workers, `chdb` Parquet, Arrow IPC to Python, Grafana, and `dbt`).
+   See [`examples/`](examples/) for complete integrations (Node.js, MCP analytics agent, DDL & writes, React sealed cursors, Next.js sealed gateway, Cloudflare Workers, `chdb` Parquet, Arrow IPC to Python, Grafana, and `dbt`).
 
 ## Example
 
@@ -190,17 +190,19 @@ What the compiler guarantees here:
   const rows = await createSealedClient(manifest, { url: "/api/chdf" }).run("salesByType", { since: "2024-01-01" });
   ```
 
+- **Guardrailed AI & MCP analytics.** Expose catalogs, semantic models, and sealed queries to AI coding agents over MCP JSON-RPC 2.0 (`@chdf/chdf/mcp`, `npx @chdf/chdf mcp`) or emit OpenAI / Anthropic / Gemini tool definitions (`toLlmTools()`) with `RequestPolicy` tenant RLS, `EXPLAIN ESTIMATE` scan budgets, `requireCausal`, column redaction, and disabled-by-default safe-mode IR execution — paired with machine-readable [`llms.txt`](https://devinrb.github.io/chdf/llms.txt) and [`llms-full.txt`](https://devinrb.github.io/chdf/llms-full.txt).
+
 ## Entry points and CLI
 
-All 678 / 678 contract members are built with zero runtime dependencies across the core entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md), [0101](decisions/0101-scoped-npm-package-name.md)) and optional subpath packs/plugins ([0119](decisions/0119-pull-metadata-and-ts-plugin.md)–[0225](decisions/0225-connect-local-table-ergonomics.md)). Gzipped sizes below match [`BUDGETS.md`](BUDGETS.md).
+All 678 / 678 contract members are built with zero runtime dependencies across the core entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md), [0101](decisions/0101-scoped-npm-package-name.md)) and optional subpath packs/plugins ([0119](decisions/0119-pull-metadata-and-ts-plugin.md)–[0241](decisions/0241-declaration-parity-local-seed-and-guide-integration.md)). Gzipped sizes below match [`BUDGETS.md`](BUDGETS.md).
 
 | Entry point | Purpose | Gzipped |
 | :-- | :-- | --: |
 | `@chdf/chdf` | Core typed query DSL, SQL compiler, `connect()`, `ArrowStream` + LZ4/Zstd codec, `createModel`/`summarize`/`rollup`/`safeValidateRequest`/`fromRequest`, `toLocal`, `toSource`/`parseSource`, `ts` & `exact` packs, `dictGet`, causal checks, and query ledger | ~498.5 kB full / ~324.2 kB typical (tree-shaken) |
 | `@chdf/chdf/sealed` | Compiler-free, Arrow-free, Node-free runtime for v1.0/v1.1 sealed manifests, typed `createSealedClient<Manifest>()` (`assumeThrowOverflow`), built-in `cors` & `cacheableGet` (`maxResponseBytes`), HMAC/Ed25519 verification (`verifyKey`/`publicKey`), endpoint transport, and Web-Fetch server gateway (`createSealedHandler`) | ~57.5 kB |
 | `@chdf/chdf/arrow` | Standalone `ArrowStream` codec (`@uwdata/flechette`) with framing checks and pure-TS LZ4 & Zstd decompression for opting `@chdf/chdf/sealed` into Arrow without pulling the compiler | ~43.1 kB |
-| `@chdf/chdf/seal` | Build-time sealing (`seal`, `pruneHashes`, `sealedTypesOf`, `synthesizeMv`) emitting v1.0/v1.1 manifests, single or multi-target artifacts (`handlers`, `endpoints`, `views`, `direct`, `mv`), and detached `signature`/`endpointsSignature` (zero `node:*`) | build-time |
-| `@chdf/chdf/guide` | Optional DSL reference & plain-English function explanations (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs`) covering core docs only, rendered from [`spec/data/`](spec/data/) (0 B in core) | ~54.0 kB |
+| `@chdf/chdf/seal` | Build-time sealing (`seal`, `pruneHashes`, `sealedTypesOf`, `synthesizeMv`, `synthesizeBackfill`) emitting v1.0/v1.1 manifests, single or multi-target artifacts (`handlers`, `endpoints`, `views`, `direct`, `mv`), and detached `signature`/`endpointsSignature` (zero `node:*`) | build-time |
+| `@chdf/chdf/guide` | Optional DSL reference & plain-English function explanations (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs`) covering core docs only, rendered from [`spec/data/`](spec/data/) (0 B in core) | ~55.4 kB |
 | `@chdf/chdf/guide/packs` | Optional pack documentation catalog registering all 7 domain packs (`qf`, `macro`, `futures`, `otel`, `analytics`, `genai`, `ops`) into `@chdf/chdf/guide`'s `guide()`, `help()`, and `searchDocs()` | ~11.3 kB |
 | `@chdf/chdf/packs/qf` | Quantitative finance, fixed-income, credit & portfolio analytics pack (`qf.*`: Black-Scholes, Greeks, IV/YTM/Z-spread solvers, bond duration/convexity, credit triangle/Merton PD & inversion, vol-target & risk-parity weights, portfolio returns, `rollingSharpe`, `exposure`, Brinson attribution, VaR/CVaR/CAGR, stress grids, drawdowns, Sharpe/Sortino/Calmar/IR) | optional subpath |
 | `@chdf/chdf/packs/macro` | Macro-fundamentals, regimes & debt-cycles pack (`macro.*`: dual-clock point-in-time vintage alignment, `periodEndSnapshot`, vintage/balance-sheet roles, macro surprises & 4-quadrant regimes, debt dynamics & BIS DSR, maturity walls, credit fundamentals, Fisher/breakeven inflation, CME FedWatch, FX carry & conversion) | optional subpath |
@@ -210,8 +212,8 @@ All 678 / 678 contract members are built with zero runtime dependencies across t
 | `@chdf/chdf/packs/genai` | OpenTelemetry GenAI / LLM telemetry analytics pack (`genai.*`: `genaiRoles`, `withGenAiAttrs`, `tokenUsage`, causal `costAttribution` via `asofJoin`, `latencyMetrics` TTFT/TPS, `evalSummary`, `agentTraceTree`, `retrievalMetrics`, `conversationSummary`) | optional subpath |
 | `@chdf/chdf/packs/ops` | ClickHouse `system.*` operational diagnostics pack (`ops.*`: `queryLogSummary`, `slowQueries`, `fullScanQueries`, `partHealth`, `columnCompression`, `stuckMutations`, `activeMerges`, `refreshableViewHealth`, `replicaHealth`, `diskCacheHealth`, `dictionaryHealth`) | optional subpath |
 | `@chdf/chdf/ts-plugin` | TypeScript Language Service plugin for VS Code / JetBrains / Neovim / Zed: schema-card `Frame` hovers + `@chdf/chdf/guide` summaries, ``expr``/``where`` completions, hovers, Go-to-Definition, `Cmd+.` Quick Fixes, semantic highlighting, opt-in inlay hints, and reloading `catalog.json` `fn.*`/`aggFn.*` IntelliSense | IDE plugin |
-| `@chdf/chdf/chdb` | Embedded in-process ClickHouse transport (`createChdbTransport`, `connectLocal` with `.loadTable()`, `.file()`, `.url()`, `.s3()`, `.r2()`, `.sqlite()`, `.postgres()`, `.mysql()`, `.iceberg()`, `.icebergS3()`, `.deltaLake()`, `.exec()`, `.refresh()`) via optional peer `chdb` for zero-server local analytics in Node & CLI | Node (optional `chdb`) |
-| `@chdf/chdf/sources` | L8-safe, schema-discovering local file, object-storage & federated DB source builders (`file`, `url`, `s3`, `r2`, `s3Tables`, `icebergS3`, `catalogTable`, `sqlite`, `postgres`, `mysql`, `iceberg`, `deltaLake`, `*Expr`, `openSource`, `describeSource`, `snapshotFromSource`) | optional subpath |
+| `@chdf/chdf/chdb` | Embedded in-process ClickHouse transport (`createChdbTransport`, `connectLocal` with `.loadTable()`, `.seedCatalog()`, `.file()`, `.url()`, `.s3()`, `.r2()`, `.sqlite()`, `.postgres()`, `.mysql()`, `.iceberg()`, `.icebergS3()`, `.deltaLake()`, `.insert()`, `.exec()`, `.refresh()`) via optional peer `chdb` for zero-server local analytics in Node & CLI | Node (optional `chdb`) |
+| `@chdf/chdf/sources` | L8-safe, schema-discovering local file, object-storage & federated DB source builders (`file`, `url`, `s3`, `r2`, `s3Tables`, `icebergS3`, `catalogTable`, `sqlite`, `postgres`, `mysql`, `iceberg`, `deltaLake`, `*Expr`, `openSource`, `describeSource`, `snapshotFromSource`), plus offline schema hydration (`fromDdl`, `fromStandardSchema`, `moduleOf`, `typesOf`, `typesDirOf`) | optional subpath |
 | `@chdf/chdf/io` | Pure client-side & browser Table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`, `toMarkdown`, `toSerializableRows`, `toJsonSchema`) for `toLocal()`, lossless export, and JSON Schema generation | optional subpath |
 | `@chdf/chdf/mcp` | Zero-dependency, runtime-neutral guardrailed MCP JSON-RPC 2.0 server (`createMcpServer`, `serveMcpStdio`, `createMcpHandler`) and OpenAI/Anthropic/Gemini tool adapters (`toLlmTools`, `executeLlmToolCall`) with scan budgets, `requireCausal`, redaction, and disabled-by-default `query_safe_plan` | optional subpath |
 | `@chdf/chdf/ddl` | Zero-dependency, runtime-neutral schema-as-code DDL builders (`defineTable`, `snapshotFromTables`), L8-quoted migration planner (`planMigration`), Cloud-to-local engine mapper (`mapToLocalEngine`, `snapshotToDdl`), and catalog seeder (`seedCatalog`, `executeDdlStatements`) | optional subpath |
@@ -272,7 +274,7 @@ CLI commands (`src/cli.ts`, shipped as `chdf`, or run via `npx @chdf/chdf <comma
 
 ## Interactive Playground
 
-Try the [live interactive Playground](https://devinrb.github.io/chdf/play/) in your browser (with `#code=`/`#lesson=` shareable permalinks, **Share**, **Explain SQL**, and **Download `.sql`**), or run it locally with Monaco TypeScript autocomplete (backed by `chdf pull` declarations), an 11-step walkthrough (**Explore & Research → Declarative → Stamp & Publish → Domain Packs**) plus 23 standalone recipes covering all 7 optional packs (**`@chdf/chdf/packs/qf`**, **`@chdf/chdf/packs/macro`**, **`@chdf/chdf/packs/futures`**, **`@chdf/chdf/packs/otel`**, **`@chdf/chdf/packs/analytics`**, **`@chdf/chdf/packs/genai`**, and **`@chdf/chdf/packs/ops`**), S3/R2/S3 Tables/Iceberg sources, and the bitemporal finance showcase, with live execution against the public [ClickHouse Playground](https://clickhouse.com/docs/get-started/sample-datasets/playground) (`uk_price_paid` 30.2M rows, `github_events` 11.2B rows, `stock` 14.9M rows, `hackernews` 37.2M rows):
+Try the [live interactive Playground](https://devinrb.github.io/chdf/play/) in your browser (with `#code=`/`#lesson=` shareable permalinks, **Share**, **Explain SQL**, and **Download `.sql`**), or run it locally with Monaco TypeScript autocomplete (backed by `chdf pull` declarations), an 11-step walkthrough (**Explore & Research → Declarative → Stamp & Publish → Domain Packs**) plus 30 standalone recipes covering Wave B–E auto-hydration (`fromRows`/`fromCsv` + `toLocal`), keyset cursor pagination (`.after(cursor)` + `encodeCursor`), schema-as-code DDL & migrations (`defineTable`, `planMigration`), guardrailed MCP & LLM tool adapters (`createMcpServer`, `toLlmTools`), all 7 optional packs (**`@chdf/chdf/packs/qf`**, **`@chdf/chdf/packs/macro`**, **`@chdf/chdf/packs/futures`**, **`@chdf/chdf/packs/otel`**, **`@chdf/chdf/packs/analytics`**, **`@chdf/chdf/packs/genai`**, and **`@chdf/chdf/packs/ops`**, including Wave D4 macros), S3/R2/S3 Tables/Iceberg sources, and the bitemporal finance showcase, with live execution against the public [ClickHouse Playground](https://clickhouse.com/docs/get-started/sample-datasets/playground) (`uk_price_paid` 30.2M rows, `github_events` 11.2B rows, `stock` 14.9M rows, `hackernews` 37.2M rows):
 
 ```bash
 npm run build
@@ -280,7 +282,7 @@ npm --prefix demo ci
 npm run demo
 ```
 
-The Playground also supports an offline snapshot mode with zero external network traffic, **client-side local file import** (drag-and-drop or **Open File…** for `.csv`, `.tsv`, `.json`, `.ndjson`, `.jsonl`, and `.arrow` files straight into `toLocal()`, plus **CSV** / **JSON** result export), a local ClickHouse mode routed through `/ch-proxy`, and a live **Browser DevTools Console REPL** (`⌥⌘J` / `F12`) with `db`, `conn`, `qf`, `macro`, `futures`, `otel`, `analytics`, `genai`, `ops`, `help("wavg")`, `searchDocs(...)`, `fromCsv`/`toCsv`, `chdf.lastTable`, and every DSL builder pre-bound on `window` and `window.chdf`. `demo/dist/` uses relative (`./`) asset paths and requires no backend, so the same static output works with `npx serve demo/dist`, on GitHub Pages ([`.github/workflows/pages.yml`](.github/workflows/pages.yml)), or as a single file via `node demo/build.ts --standalone`. See [`demo/README.md`](demo/README.md) for flags, DevTools Console examples, and Playwright end-to-end checks.
+The Playground also supports an offline snapshot mode with zero external network traffic, **client-side local file import** (drag-and-drop or **Open File…** for `.csv`, `.tsv`, `.json`, `.ndjson`, `.jsonl`, and `.arrow` files straight into `toLocal()`, plus **CSV** / **JSON** result export), a local ClickHouse mode routed through `/ch-proxy`, and a live **Browser DevTools Console REPL** (`⌥⌘J` / `F12`) with `db`, `conn`, `qf`, `macro`, `futures`, `otel`, `analytics`, `genai`, `ops`, `help("wavg")`, `searchDocs(...)`, `fromCsv`/`toCsv`, `formatSql`, `encodeCursor`/`decodeCursor`, `fromDdl`, `fromStandardSchema`, `defineTable`, `planMigration`, `createMcpServer`, `toLlmTools`, `chdf.lastTable`, and every DSL builder pre-bound on `window` and `window.chdf`. `demo/dist/` uses relative (`./`) asset paths and requires no backend, so the same static output works with `npx serve demo/dist`, on GitHub Pages ([`.github/workflows/pages.yml`](.github/workflows/pages.yml)), or as a single file via `node demo/build.ts --standalone`. See [`demo/README.md`](demo/README.md) for flags, DevTools Console examples, and Playwright end-to-end checks.
 
 ## Server compatibility
 
@@ -318,8 +320,8 @@ Developed against a locked specification (v0.5) where specification changes requ
 - [`AGENTS.md`](AGENTS.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md) — development loop, rules, and pull-request checks.
 - [`GOVERNANCE.md`](GOVERNANCE.md) and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) — maintainer model, ADR decision process, and community code of conduct.
 - [`CHANGELOG.md`](CHANGELOG.md), [`docs/semver.md`](docs/semver.md), [`docs/ide.md`](docs/ide.md), [Known Limitations](docs/limitations.md), and [`SECURITY.md`](SECURITY.md) — release history, SemVer & deprecation policy, IDE/`ts-plugin`/`tsgo` guide, compile/runtime boundaries (`notYet()` / `E-CAPABILITY`) with workarounds, and deployment security model.
-- `site/` — VitePress documentation site generator (`npm run docs:build`, live at [devinrb.github.io/chdf](https://devinrb.github.io/chdf/)).
-- [`examples/`](examples/) — CI-typechecked integration examples (Node.js, Next.js sealed gateway, Cloudflare Workers, embedded `chdb` Parquet, Arrow IPC to Python, Grafana Infinity, and `dbt`).
+- `site/` — VitePress documentation site generator (`npm run docs:build`, live at [devinrb.github.io/chdf](https://devinrb.github.io/chdf/) with [`llms.txt`](https://devinrb.github.io/chdf/llms.txt) and [`llms-full.txt`](https://devinrb.github.io/chdf/llms-full.txt)).
+- [`examples/`](examples/) — CI-typechecked integration examples (Node.js, MCP analytics agent, DDL & writes, React sealed cursors, Next.js sealed gateway, Cloudflare Workers, embedded `chdb` Parquet, Arrow IPC to Python, Grafana Infinity, and `dbt`).
 - [`dogfood/`](dogfood/) — project tracking tables modeled and queried in `chdf` to generate the `status` report.
 
 ```bash

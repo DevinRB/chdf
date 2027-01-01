@@ -1,6 +1,6 @@
 # chdf Interactive Playground
 
-Static browser playground for `chdf`, pairing Monaco Editor (wired to generated `chdf pull` `.d.ts` declarations for TypeScript autocomplete and diagnostics) with an 11-step lifecycle walkthrough (**Explore & Research → Declarative → Stamp & Publish → Domain Packs**, covering `qf`, `otel`, `macro`, and `futures`) and 23 standalone recipes covering all 7 optional packs (`@chdf/chdf/packs/qf`, `@chdf/chdf/packs/macro`, `@chdf/chdf/packs/futures`, `@chdf/chdf/packs/otel`, `@chdf/chdf/packs/analytics`, `@chdf/chdf/packs/genai`, and `@chdf/chdf/packs/ops`), S3/R2/S3 Tables/Iceberg sources, and bitemporal finance. Includes `#code=`/`#lesson=` shareable permalinks (preserving `#plan=` Safe Mode `L11` isolation), Share/Explain/Download `.sql` actions, and **Test Connection** for local ClickHouse servers.
+Static browser playground for `chdf`, pairing Monaco Editor (wired to generated `chdf pull` `.d.ts` declarations for TypeScript autocomplete and diagnostics) with an 11-step lifecycle walkthrough (**Explore & Research → Declarative → Stamp & Publish → Domain Packs**, covering `qf`, `otel`, `macro`, and `futures`) and 30 standalone recipes covering Wave B–E auto-hydration (`fromRows`/`fromCsv` + `toLocal`), keyset cursor pagination (`.after(cursor)` + `encodeCursor`), schema-as-code DDL & migrations (`defineTable`, `planMigration`), guardrailed MCP & LLM tool adapters (`createMcpServer`, `toLlmTools`), all 7 optional packs (`@chdf/chdf/packs/qf`, `@chdf/chdf/packs/macro`, `@chdf/chdf/packs/futures`, `@chdf/chdf/packs/otel`, `@chdf/chdf/packs/analytics`, `@chdf/chdf/packs/genai`, and `@chdf/chdf/packs/ops`, including Wave D4 macros), S3/R2/S3 Tables/Iceberg sources, and bitemporal finance. Includes `#code=`/`#lesson=` shareable permalinks (preserving `#plan=` Safe Mode `L11` isolation), Share/Explain/Download `.sql` actions, and **Test Connection** for local ClickHouse servers.
 
 ## Running locally
 
@@ -40,7 +40,7 @@ Initial page load makes zero external network requests. Chains compile synchrono
 
 ## Browser DevTools Console
 
-Open your browser's DevTools Console (`⌥⌘J` on Mac, `F12` / `Ctrl+Shift+J` on Windows & Linux) on the Playground page to interact with `chdf` directly. All DSL builders, `db`, `conn`, all 7 domain packs (`qf`, `macro`, `futures`, `otel`, `analytics`, `genai`, and `ops` from `@chdf/chdf/packs/*`), `@chdf/chdf/io` helpers (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`), and `@chdf/chdf/guide` helpers (`help`, `guide`, `searchDocs`, `lookupDoc`, `functionDocs`, with `@chdf/chdf/guide/packs` pre-registered) are pre-bound on `window` and under `window.chdf` (alongside live getters `chdf.lastTable`, `chdf.lastSql`, `chdf.lastPlan`, and `chdf.code`).
+Open your browser's DevTools Console (`⌥⌘J` on Mac, `F12` / `Ctrl+Shift+J` on Windows & Linux) on the Playground page to interact with `chdf` directly. All DSL builders, `db`, `conn`, `formatSql`, `encodeCursor`/`decodeCursor`, `fromDdl`, `fromStandardSchema`, `@chdf/chdf/ddl` (`defineTable`, `planMigration`, `snapshotToDdl`, `snapshotFromTables`, `mapToLocalEngine`), `@chdf/chdf/seal` (`seal`, `synthesizeMv`, `synthesizeBackfill`), `@chdf/chdf/mcp` (`createMcpServer`, `toLlmTools`), `@chdf/chdf/react` (`sealedQueryKey`, `sealedQueryOptions`, `sealedInfiniteQueryOptions`, `createSealedResource`), all 7 domain packs (`qf`, `macro`, `futures`, `otel`, `analytics`, `genai`, and `ops` from `@chdf/chdf/packs/*`), `@chdf/chdf/io` helpers (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`, `toMarkdown`, `toJsonSchema`), and `@chdf/chdf/guide` helpers (`help`, `guide`, `searchDocs`, `lookupDoc`, `functionDocs`, with `@chdf/chdf/guide/packs` pre-registered) are pre-bound on `window` and under `window.chdf` (alongside live getters `chdf.lastTable`, `chdf.lastSql`, `chdf.lastPlan`, and `chdf.code`).
 
 Because `chdf` frames are lazy (`L1` — `await frame` resolves to the frame itself without hitting the server), end any live query with an awaited terminal (while the Playground target dropdown is set to **ClickHouse Playground** or **Local ClickHouse**):
 
@@ -87,7 +87,7 @@ node demo/pull-playground.ts
 
 ## End-to-end verification
 
-The Playwright test suite in [`demo/e2e.py`](e2e.py) verifies Monaco TypeScript autocomplete, zero unexpected diagnostics across all 11 lessons and 23 recipes, live ClickHouse Playground execution, offline behavior, and `/chdf` subpath hosting. Requires Python 3 and Playwright with Chromium:
+The Playwright test suite in [`demo/e2e.py`](e2e.py) verifies Monaco TypeScript autocomplete, zero unexpected diagnostics across all 11 lessons and 30 recipes, live ClickHouse Playground execution, offline behavior, and `/chdf` subpath hosting. Requires Python 3 and Playwright with Chromium:
 
 ```bash
 python3 demo/e2e.py --offline           # deterministic checks with zero external network calls

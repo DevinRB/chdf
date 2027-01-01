@@ -1,18 +1,19 @@
 # IDE Support, `@chdf/chdf/ts-plugin`, and TypeScript 7 (`tsgo`)
 
-`chdf` gives you static schema autocomplete out of the box through `chdf pull --types catalog.d.ts`. Adding [`@chdf/chdf/ts-plugin`](../src/ts-plugin.ts) (directly in `tsconfig.json` or zero-config via [`chdf-vscode`](../editors/vscode/README.md)) layers on:
+`chdf` gives you static schema autocomplete out of the box through `chdf pull --module catalog.ts` (or `chdf pull --types catalog.d.ts`). Adding [`@chdf/chdf/ts-plugin`](../src/ts-plugin.ts) (directly in `tsconfig.json` or zero-config via [`chdf-vscode`](../editors/vscode/README.md)) layers on:
 
 - **Schema-card `Frame` / `LocalFrame` hovers** + plain-English [`@chdf/chdf/guide`](../README.md#entry-points-and-cli) summaries.
 - **Active-frame completions** (columns, built-ins, reductions, keywords) inside ``expr`...` `` and ``where`...` `` templates, plus live-reloading `catalog.json` `fn.*` / `aggFn.*` completions.
 - **Formula diagnostics & `Cmd+.` Quick Fixes** (`98001` syntax, `98002` reduction-in-`where`, `98003` unknown-column typos, `==` → `=`), Go-to-Definition, semantic tokens, and opt-in schema-diff inlay hints.
+- **Live SQL & Result-Row CodeLens (`chdf-vscode`):** **Preview SQL** and **Preview Rows** work on both exported and top-level non-exported `const` chdf chains.
 
 ---
 
 ## Editor & TypeScript server support matrix
 
-| Environment / Language Server | Core `catalog.d.ts` Types | `ts-plugin` (`tsserver` hooks) | Extension Extras (`chdf-vscode`) | Notes |
+| Environment / Language Server | Core `catalog.ts` / `catalog.d.ts` Types | `ts-plugin` (`tsserver` hooks) | Extension Extras (`chdf-vscode`) | Notes |
 | :-- | :-- | :-- | :-- | :-- |
-| **VS Code / Cursor / Windsurf + `chdf-vscode` (`.vsix`)** on VS Code bundled TS (5.x/6.x) | Yes | **Yes (zero-config)** | Yes (TextMate grammar, Preview SQL/Rows CodeLens, offline guide, status bar) | Bundles `chdf-ts-plugin` via `contributes.typescriptServerPlugins`; no `tsconfig.json` edit required. |
+| **VS Code / Cursor / Windsurf + `chdf-vscode` (`.vsix`)** on VS Code bundled TS (5.x/6.x) | Yes | **Yes (zero-config)** | Yes (TextMate grammar, Preview SQL/Rows CodeLens for exported & top-level `const` chains, offline guide, status bar) | Bundles `chdf-ts-plugin` via `contributes.typescriptServerPlugins`; no `tsconfig.json` edit required. |
 | **VS Code / Cursor / Windsurf** with Workspace TS 5.x / 6.x (`tsserver`) | Yes | **Yes** | Yes (if `chdf-vscode` installed) | Works via `chdf-vscode` (`enableForWorkspaceTypeScriptVersions: true`) or `tsconfig.json` `compilerOptions.plugins`. |
 | **TypeScript 7 native (`tsgo` / `@typescript/native-preview` / `typescript@7.x` LSP)** | Yes (`tsc --noEmit`) | **No (not supported by `tsgo`)** | Partial (`chdf-vscode` TextMate grammar, CodeLens previews, offline guide, and status bar still work) | See [TypeScript 7 (`tsgo`) status](#typescript-7-tsgo-status) below. |
 | **JetBrains (WebStorm / IntelliJ IDEA)** on TS 5.x / 6.x `tsserver` | Yes | **Yes** | — | Configure `compilerOptions.plugins` in `tsconfig.json` and ensure the TypeScript service uses TS 5.x / 6.x. |
