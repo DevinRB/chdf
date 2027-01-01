@@ -1916,6 +1916,41 @@
       "summary": "Create a lazy, L10-pure Suspense / React 19 `use()` resource over a `SealedClient` that performs zero I/O until `.read()`, `.preload()`, or `.promise` access (`@chdf/chdf/react`).",
       "signature": "createSealedResource(client, id, params?, { execOptions? }?)",
       "example": "const resource = createSealedResource(client, \"ordersByDay\"); const table = resource.read()"
+    },
+    "lineageOf": {
+      "summary": "Compute exact table dependencies and column-level provenance over a Frame or PlanNode IR (`@chdf/chdf/seal`, decision 0245).",
+      "signature": "lineageOf(frameOrIr)",
+      "example": "lineageOf(frame)"
+    },
+    "planDiff": {
+      "summary": "Structurally diff two Frame or PlanNode IRs, classifying changes as identical, non-breaking, or breaking (`@chdf/chdf/seal`, decision 0245).",
+      "signature": "planDiff(before, after)",
+      "example": "planDiff(oldFrame, newFrame)"
+    },
+    "tableDiff": {
+      "summary": "Run a ClickHouse-native FULL OUTER JOIN + cityHash64(tuple(...)) parity diff between two tables or frames (`@chdf/chdf/seal`, decision 0245).",
+      "signature": "tableDiff(conn, left, right, { keys, columns?, sampleLimit?, signal? })",
+      "example": "await tableDiff(conn, leftTable, rightTable, { keys: [\"id\"] })"
+    },
+    "encodeArrowFile": {
+      "summary": "Encode a Table as an Arrow IPC File (`format: \"file\"`) with footer for zero-copy mmap readers (`@chdf/chdf/arrow`, decision 0245).",
+      "signature": "encodeArrowFile(table)",
+      "example": "const bytes = encodeArrowFile(tbl)"
+    },
+    "decodeArrowFile": {
+      "summary": "Decode an Arrow IPC File (`format: \"file\"`) into a typed Table, preserving clickhouse.opaque metadata (`@chdf/chdf/arrow`, decision 0245).",
+      "signature": "decodeArrowFile(bytes, meta?)",
+      "example": "const tbl = decodeArrowFile(bytes)"
+    },
+    "readArrowFileMeta": {
+      "summary": "Inspect Arrow IPC File schema, row count, and column extension metadata without decoding batch payloads (`@chdf/chdf/arrow`, decision 0245).",
+      "signature": "readArrowFileMeta(bytes)",
+      "example": "const info = readArrowFileMeta(bytes)"
+    },
+    "json": {
+      "summary": "Construct a typed ClickHouse JSON(SHARED ...) column TypeSpec with L8-validated shared subcolumn paths (`@chdf/chdf/ddl`, decision 0245).",
+      "signature": "json({ shared?, maxDynamicPaths?, maxDynamicTypes?, skip? }?)",
+      "example": "json({ shared: { a: t.UInt64 } })"
     }
   }
 }

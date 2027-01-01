@@ -31,11 +31,11 @@ const under = (heading: string): string[] => {
 };
 
 /**
- * Measured guide size baselines for open question O-19 (decisions 0012, 0022, 0037, 0047, 0091, 0100, 0192, 0193, 0225, 0226, 0244).
+ * Measured guide size baselines for open question O-19 (decisions 0012, 0022, 0037, 0047, 0091, 0100, 0192, 0193, 0225, 0226, 0244, 0245).
  * Tracks both the standalone `chdf/guide` bundle and its incremental cost when imported alongside core `chdf`.
  * Re-measure with `npm run guide -- --size` when intentional DSL growth exceeds TOLERANCE.
  */
-const MEASURED = { chars: 137_972, gzip: 41_452, entry: 55_650, besideCore: 55_394 };
+const MEASURED = { chars: 139_319, gzip: 41_876, entry: 56_178, besideCore: 55_904 };
 const TOLERANCE = 0.1;
 
 test("§3.2: guide() documents every verb in verbs.json with schema, order, explanation, and role effects", () => {
