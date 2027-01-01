@@ -321,6 +321,20 @@ const SUBPATH_META: Readonly<
     defaultSize: "optional subpath",
     summary: "Zero-dependency structural `@uwdata/mosaic-core` connector and hybrid pre-aggregated cube (`createHybridPreaggConnector`, honoring `Measure.kind`), pure URL state serialization (`requestToSearchParams`, `searchParamsToRequest`), and zero-CDN CSP-safe Tufte-slate Explore UI handler (`createExploreHandler`).",
   },
+  "./ossie": {
+    stability: "Experimental",
+    runtime: "Browsers, Edge, Node 22.18+",
+    role: "Bidirectional Apache Ossie / OSI semantic model converter",
+    defaultSize: "optional subpath",
+    summary: "Zero-dependency, pure synchronous bidirectional Apache Ossie / Open Semantic Interchange (`fromOssie`, `toOssie`) converter mapping datasets, dimensions, time dimensions, measure roles, relationships, and metadata.",
+  },
+  "./contracts": {
+    stability: "Experimental",
+    runtime: "Browsers, Edge, Node 22.18+",
+    role: "ODCS v3.2 data contracts & single-SELECT vectorized checks",
+    defaultSize: "optional subpath",
+    summary: "Zero-dependency Open Data Contract Standard v3.2 converter (`fromOdcs`, `toOdcs`) and single-`SELECT` vectorized data checks (`compileDataChecks`, `runDataChecks`: null-rate, uniqueness, range, regex, `quantileTDigest`, `welchTTest`, `mannWhitneyUTest`).",
+  },
 };
 
 function parseBudgetBytes(budgetsMd: string): ReadonlyMap<string, number> {

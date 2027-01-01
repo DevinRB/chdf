@@ -2021,6 +2021,36 @@
       "summary": "Create a pure Web-Fetch handler serving a zero-CDN, CSP-safe Tufte-slate explorer UI and JSON API endpoints (`@chdf/chdf/mosaic`, ADR 0249).",
       "signature": "createExploreHandler(source, { title?, initialTab?, basePath?, table?, dimensions?, measures?, ops?, catalog?, cors? })",
       "example": "const handler = createExploreHandler(rows, { title: \"Sales Explorer\" })"
+    },
+    "fromOssie": {
+      "summary": "Import an Apache Ossie / OSI document into validated datasets, relationships, metrics, and `TableSemanticsOverlay[]` (`@chdf/chdf/ossie`, ADR 0251).",
+      "signature": "fromOssie(doc, { modelName?, defaultDatabase?, dialect?, strict? }?)",
+      "example": "const imported = fromOssie(ossieDoc)"
+    },
+    "toOssie": {
+      "summary": "Export a `SemanticModel`, `ModelDescription`, or `TableSemanticsOverlay[]` to an Apache Ossie / OSI document (`@chdf/chdf/ossie`, ADR 0251).",
+      "signature": "toOssie(model, { name?, layout?, version?, dialect?, includeChdfExtensions? }?)",
+      "example": "const doc = toOssie(model, { name: \"sales\" })"
+    },
+    "fromOdcs": {
+      "summary": "Import an ODCS v3.x/v3.2.0 data contract into chdf `TableInfo`, typed column specs, and executable `DataCheck[]` (`@chdf/chdf/contracts`, ADR 0251).",
+      "signature": "fromOdcs(doc, { defaultDatabase?, strict? }?)",
+      "example": "const contract = fromOdcs(odcsDoc)"
+    },
+    "toOdcs": {
+      "summary": "Export a `DefinedTable`, `TableInfo`, `CatalogSnapshot`, `ModelDescription`, or schema spec to ODCS v3.2.0 (`@chdf/chdf/contracts`, ADR 0251).",
+      "signature": "toOdcs(input, { id?, version?, domain?, slaProperties?, checks?, tags?, context? }?)",
+      "example": "const doc = toOdcs(tbl, { domain: \"trading\" })"
+    },
+    "compileDataChecks": {
+      "summary": "Compile null-rate, uniqueness, range, regex, `quantileTDigest`, `welchTTest`, and `mannWhitneyUTest` checks into one parameterized ClickHouse `SELECT` (`@chdf/chdf/contracts`, ADR 0251).",
+      "signature": "compileDataChecks(target, checks, { where? }?)",
+      "example": "const { sql, params } = compileDataChecks(\"db.t\", checks)"
+    },
+    "runDataChecks": {
+      "summary": "Execute Pandera-style vectorized data checks against ClickHouse in a single `SELECT` and return a structured pass/fail report (`@chdf/chdf/contracts`, ADR 0251).",
+      "signature": "runDataChecks(target, checks, { connection?, where?, throwOnFailure?, signal? }?)",
+      "example": "const report = await runDataChecks(frame, checks)"
     }
   }
 }

@@ -97,7 +97,7 @@ const rootPkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as 
   readonly exports: Readonly<Record<string, unknown>>;
 };
 const exportKeys = Object.keys(rootPkg.exports).sort();
-assert.equal(exportKeys.length, 22, `Expected 22 exports in package.json, got ${exportKeys.length}`);
+assert.equal(exportKeys.length, 24, `Expected 24 exports in package.json, got ${exportKeys.length}`);
 
 const work = mkdtempSync(join(realpathSync(tmpdir()), "chdf-smoke-tarball-"));
 try {
@@ -317,6 +317,20 @@ assert.equal(typeof mosaicMod.createHybridPreaggConnector, "function");
 assert.equal(typeof mosaicMod.requestToSearchParams, "function");
 assert.equal(typeof mosaicMod.searchParamsToRequest, "function");
 assert.equal(typeof mosaicMod.createExploreHandler, "function");
+
+// 14. Apache Ossie / OSI converter subpath
+const ossieMod = loaded.get("@chdf/chdf/ossie");
+assert.equal(typeof ossieMod.fromOssie, "function");
+assert.equal(typeof ossieMod.toOssie, "function");
+const ossieDoc = ossieMod.toOssie([{ database: "smoke", table: "orders", roles: { eventTime: "ts" } }]);
+assert.equal(ossieMod.fromOssie(ossieDoc).datasets[0].table, "orders");
+
+// 14. ODCS v3.2 data contracts & vectorized checks subpath
+const contractsMod = loaded.get("@chdf/chdf/contracts");
+assert.equal(typeof contractsMod.fromOdcs, "function");
+assert.equal(typeof contractsMod.toOdcs, "function");
+const odcsDoc = contractsMod.toOdcs(defTbl);
+assert.equal(contractsMod.fromOdcs(odcsDoc).apiVersion, "v3.2.0");
 
 console.log(JSON.stringify({ subpaths: subpaths.length, chdbOutcome, sqlOk: true, tsPluginOk: true }));
 `,

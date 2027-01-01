@@ -2779,6 +2779,49 @@ export declare const createExploreHandler: (
 ) => (req: Request) => Promise<Response>;
 `,
   );
+  // 17. `chdf/ossie` and `chdf/contracts` (auto-generated from src/*.ts with JSDoc preserved)
+  const tmpSubDts = mkdtempSync(join(tmpdir(), "chdf-subpath-dts-"));
+  try {
+    const tscBin = resolve(ROOT, "node_modules/typescript/bin/tsc");
+    execFileSync(
+      process.execPath,
+      [
+        tscBin,
+        "--ignoreConfig",
+        "--declaration",
+        "--emitDeclarationOnly",
+        "--target",
+        "es2023",
+        "--module",
+        "nodenext",
+        "--moduleResolution",
+        "nodenext",
+        "--strict",
+        "--skipLibCheck",
+        "--allowImportingTsExtensions",
+        "--outDir",
+        tmpSubDts,
+        resolve(ROOT, "src/ossie.ts"),
+        resolve(ROOT, "src/contracts-odcs.ts"),
+      ],
+      { cwd: ROOT, encoding: "utf8", stdio: "pipe" },
+    );
+    for (const modName of ["ossie", "contracts-odcs"] as const) {
+      const raw = readFileSync(join(tmpSubDts, `src/${modName}.d.ts`), "utf8");
+      const rewritten = raw
+        .replace(/(from\s+["'])\.\.\/spec\/contracts\.(?:ts|js)(["'])/g, "$1./contracts.js$2")
+        .trim();
+      const finalDts = /(?:^|\n)export\s*\{\s*\};\s*$/.test(rewritten) ? `${rewritten}\n` : `${rewritten}\nexport {};\n`;
+      for (const m of finalDts.matchAll(/\bfrom\s+["']([^"']+)["']/g)) {
+        if (m[1] !== "./contracts.js") {
+          throw new Error(`Unexpected import ${JSON.stringify(m[1])} in emitted dist/${modName}.d.ts`);
+        }
+      }
+      writeFileSync(resolve(DIST, `${modName}.d.ts`), finalDts, "utf8");
+    }
+  } finally {
+    rmSync(tmpSubDts, { recursive: true, force: true });
+  }
 }
 
 const SEALED_FORBIDDEN_COMPILER = [
@@ -2828,6 +2871,8 @@ export async function buildDist(): Promise<{
       react: resolve(ROOT, "src/react.ts"),
       parquet: resolve(ROOT, "src/parquet.ts"),
       mosaic: resolve(ROOT, "src/mosaic.ts"),
+      ossie: resolve(ROOT, "src/ossie.ts"),
+      "contracts-odcs": resolve(ROOT, "src/contracts-odcs.ts"),
       cli: resolve(ROOT, "src/cli.ts"),
     },
     outdir: DIST,
@@ -3017,6 +3062,18 @@ export async function buildDist(): Promise<{
   if (badMosaicArrow.length > 0) {
     throw new Error(`dist/mosaic.js pulled in Arrow/Flechette modules: ${badMosaicArrow.join(", ")}`);
   }
+  for (const rel of ["dist/ossie.js", "dist/contracts-odcs.js"] as const) {
+    const g = walkGraph(rel);
+    const badNode = [...g.externals].filter((p) => p.startsWith("node:") || p === "fs");
+    const badArrow = [
+      ...[...g.inputs].filter((inp) => inp.endsWith("src/arrow.ts") || /flechette/i.test(inp)),
+      ...[...g.externals].filter((p) => p === "./arrow.js" || /arrow|flechette/i.test(p)),
+    ];
+    const badPq = [...g.inputs].filter((inp) => /hyparquet/i.test(inp));
+    if (badNode.length > 0) throw new Error(`${rel} pulled in Node built-ins: ${badNode.join(", ")}`);
+    if (badArrow.length > 0) throw new Error(`${rel} pulled in Arrow/Flechette modules: ${badArrow.join(", ")}`);
+    if (badPq.length > 0) throw new Error(`${rel} pulled in hyparquet modules: ${badPq.join(", ")}`);
+  }
 
   return { files: Object.keys(outputs), sealedCompilerFree, sealedArrowFree };
 }
@@ -3182,11 +3239,15 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
     const ddlSpecifier = resolve(DIST, "ddl.js").replace(/\\/g, "/");
     const reactSpecifier = resolve(DIST, "react.js").replace(/\\/g, "/");
     const parquetSpecifier = resolve(DIST, "parquet.js").replace(/\\/g, "/");
+    const ossieSpecifier = resolve(DIST, "ossie.js").replace(/\\/g, "/");
+    const contractsSpecifier = resolve(DIST, "contracts-odcs.js").replace(/\\/g, "/");
     const qfSpecifier = resolve(DIST, "packs/qf.js").replace(/\\/g, "/");
     writeFileSync(
       join(tmpDir, "check.ts"),
       `import { now, ChdfError, tableRef, t, count, semanticOverlay, type AnyConnection, type Catalog, type ColType, type Connection, type TArray, type TFloat, type TInt, type TStr, type Table } from ${JSON.stringify(indexSpecifier)};
 import type { ChdbModuleLike, ChdbSessionLike, ChdbTransportOptions, ConnectLocalOptions, LocalConnection } from ${JSON.stringify(chdbSpecifier)};
+import { fromOssie, toOssie, type OssieDocument, type OssieImportResult } from ${JSON.stringify(ossieSpecifier)};
+import { compileDataChecks, fromOdcs, runDataChecks, toOdcs, type DataCheck, type DataCheckReport, type OdcsDocument, type OdcsImportResult } from ${JSON.stringify(contractsSpecifier)};
 import {
   createSealedClient,
   createSealedHandler,
@@ -3522,7 +3583,21 @@ const parquetCheck = async (bytes: Uint8Array): Promise<readonly [ParquetFileMet
   void [tbl, lf, basin, basinCatalogDDL, pullIcebergRestCatalog];
   return [meta, rOpts, wOpts];
 };
-void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck, jsonSchemaCheck, mcpCheck, ddlCheck, reactCheck, varianceCheck, parquetCheck];
+const ossieContractsCheck = async (): Promise<readonly [OssieDocument, OssieImportResult, OdcsDocument, OdcsImportResult, DataCheckReport]> => {
+  const ov = semanticOverlay({ d: { t: tableRef("d", "t", { id: t.UInt64, ts: t.DateTime("UTC"), x: t.Float64 }) } }, {
+    d: { t: { measures: { total: (r) => r.x.sum() } } },
+  });
+  const oDoc = toOssie(ov, { name: "m" }) as OssieDocument;
+  const oRes = fromOssie(oDoc);
+  const cDoc = toOdcs({ database: "d", table: "t", columns: { id: t.UInt64, x: t.Float64 }, primaryKey: ["id"] });
+  const cRes = fromOdcs(cDoc);
+  const chks: readonly DataCheck[] = [{ kind: "nullRate", column: "x", maxRate: 0.1 }];
+  const compiled = compileDataChecks("d.t", chks);
+  void compiled;
+  const rep = await runDataChecks("d.t", chks, { connection: { query: async () => ({ data: [] }) } });
+  return [oDoc, oRes, cDoc, cRes, rep];
+};
+void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck, jsonSchemaCheck, mcpCheck, ddlCheck, reactCheck, varianceCheck, parquetCheck, ossieContractsCheck];
 `,
       "utf8",
     );
@@ -3581,6 +3656,8 @@ import "@chdf/chdf/guide/packs";
 import { sharpe } from "@chdf/chdf/packs/qf";
 import { fileExpr } from "@chdf/chdf/sources";
 import { writeParquet } from "@chdf/chdf/parquet";
+import { fromOssie, toOssie } from "@chdf/chdf/ossie";
+import { compileDataChecks, fromOdcs, toOdcs } from "@chdf/chdf/contracts";
 import type { ChdbModuleLike } from "@chdf/chdf/chdb";
 
 const f = tableRef("d", "t", { k: t.String, x: t.Float64 }).groupBy("k").agg((r) => ({ n: count(), s: r.x.sum() }));
@@ -3595,7 +3672,7 @@ const pq = writeParquet(tbl);
 const doc = help("wavg");
 const expr = fileExpr("a.parquet");
 const mod: ChdbModuleLike | undefined = undefined;
-void [compiled, client, handler, json, ipc, pq, doc, sharpe, expr, mod];
+void [compiled, client, handler, json, ipc, pq, doc, sharpe, expr, mod, fromOssie, toOssie, fromOdcs, toOdcs, compileDataChecks];
 `,
       "utf8",
     );
@@ -3611,6 +3688,8 @@ import guide = require("@chdf/chdf/guide");
 import qfMod = require("@chdf/chdf/packs/qf");
 import sources = require("@chdf/chdf/sources");
 import parquet = require("@chdf/chdf/parquet");
+import ossie = require("@chdf/chdf/ossie");
+import contracts = require("@chdf/chdf/contracts");
 import chdb = require("@chdf/chdf/chdb");
 
 const f = chdf.tableRef("d", "t", { k: chdf.t.String });
@@ -3620,7 +3699,7 @@ const ipc = arrow.encodeArrowStream(tbl);
 const pq = parquet.writeParquet(tbl);
 const out = sealMod.seal({ q: f }, { target: "endpoints" });
 const client: sealed.SealedClient = sealed.createSealedClient(out.manifest, { url: "https://example.invalid" });
-void [q, ipc, pq, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.createChdbTransport];
+void [q, ipc, pq, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.createChdbTransport, ossie.fromOssie, contracts.fromOdcs];
 `,
       "utf8",
     );
@@ -3638,6 +3717,8 @@ void [q, ipc, pq, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.creat
   const qfMod = await import("@chdf/chdf/packs/qf");
   const sources = await import("@chdf/chdf/sources");
   const parquet = await import("@chdf/chdf/parquet");
+  const ossie = await import("@chdf/chdf/ossie");
+  const contracts = await import("@chdf/chdf/contracts");
   const chdb = await import("@chdf/chdf/chdb");
 
   const f = chdf.tableRef("d", "t", { k: chdf.t.String });
@@ -3648,7 +3729,7 @@ void [q, ipc, pq, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.creat
   const ipc = arrow.encodeArrowStream(tbl);
   const pq = parquet.writeParquet(tbl);
   const tr = chdb.createChdbTransport({} as Parameters<typeof chdb.createChdbTransport>[0]);
-  return [compiled, client, ipc, pq, guide.help("wavg"), qfMod.sharpe, sources.fileExpr("a.parquet"), tr];
+  return [compiled, client, ipc, pq, guide.help("wavg"), qfMod.sharpe, sources.fileExpr("a.parquet"), tr, ossie.fromOssie, contracts.fromOdcs];
 }
 `,
       "utf8",
@@ -3778,6 +3859,18 @@ try {
   const io = await import(distBase + "io.js");
   const parquet = await import(distBase + "parquet.js");
   const mosaic = await import(distBase + "mosaic.js");
+  const ossie = await import(distBase + "ossie.js");
+  const contracts = await import(distBase + "contracts-odcs.js");
+
+  const ossieDoc = ossie.toOssie([{ database: "edge", table: "events", roles: { eventTime: "ts" } }], { name: "edge" });
+  const ossieBack = ossie.fromOssie(ossieDoc);
+  if (ossieBack.datasets[0].table !== "events") throw new Error("Ossie round-trip mismatch in edge smoke test");
+
+  const odcsDoc = contracts.toOdcs({ database: "edge", table: "events", columns: { id: chdf.t.UInt64, px: chdf.t.Float64 }, primaryKey: ["id"] });
+  const odcsBack = contracts.fromOdcs(odcsDoc);
+  if (odcsBack.apiVersion !== "v3.2.0" || odcsBack.tables[0].table !== "events") throw new Error("ODCS round-trip mismatch in edge smoke test");
+  const dc = contracts.compileDataChecks("edge.events", [{ kind: "regex", column: "id", pattern: "^[0-9]+$" }]);
+  if (!dc.sql.includes("match(") || dc.params.length !== 1) throw new Error("compileDataChecks mismatch in edge smoke test");
 
   const frame = chdf.tableRef("edge", "events", { id: chdf.t.UInt64, px: chdf.t.Float64 })
     .final()

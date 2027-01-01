@@ -155,6 +155,16 @@
       "types": "./dist/mosaic.d.ts",
       "import": "./dist/mosaic.js",
       "default": "./dist/mosaic.js"
+    },
+    "./ossie": {
+      "types": "./dist/ossie.d.ts",
+      "import": "./dist/ossie.js",
+      "default": "./dist/ossie.js"
+    },
+    "./contracts": {
+      "types": "./dist/contracts-odcs.d.ts",
+      "import": "./dist/contracts-odcs.js",
+      "default": "./dist/contracts-odcs.js"
     }
   },
   "peerDependencies": {

@@ -46,6 +46,8 @@ The following entry points remain **`0.x`-style experimental** in `1.0.0`. Minor
 - **Zero-dependency React / TanStack Query / SWR adapters:** `@chdf/chdf/react`
 - **Pure-JS Parquet reader/writer & HTTP Range pruning:** `@chdf/chdf/parquet`
 - **Mosaic hybrid pre-agg connector, URL state & zero-CDN Explore UI:** `@chdf/chdf/mosaic`
+- **Apache Ossie / Open Semantic Interchange (OSI) converter:** `@chdf/chdf/ossie`
+- **ODCS v3.2 data contracts & vectorized statistical checks:** `@chdf/chdf/contracts`
 
 ---
 
