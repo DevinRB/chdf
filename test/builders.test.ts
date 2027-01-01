@@ -192,7 +192,7 @@ function census(): { fields: Map<string, Set<string>>; ops: Set<string>; kernels
     everyNode(JSON.parse(bytes(make())), (node, key) => {
       if (typeof node["kind"] === "string") add(fields, key === "law" ? `law:${node["kind"]}` : node["kind"], Object.keys(node));
       else if (["bucket", "fill", "roles", "knownAt", "labels", "validate"].includes(key)) add(shapes, key, Object.keys(node));
-      if (typeof node["op"] === "string") ops.add(node["op"]);
+      if ((node["kind"] === "unary" || node["kind"] === "bin") && typeof node["op"] === "string") ops.add(node["op"]);
       if (typeof node["kernel"] === "string") add(kernels, node["kernel"], [`${(node["args"] as Json[]).length}`, ...Object.keys(node["options"] as object)]);
       if (node["kind"] === "builtin") {
         // Record post-receiver argument count, argument kinds/types, and option keys.
@@ -1006,6 +1006,52 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "ColsNamespace.exclude": [() => chdf.cols, "n", "s"],
     "ColsNamespace.prefix": [() => chdf.cols, "rev_"],
     "ColsNamespace.suffix": [() => chdf.cols, "_id"],
+    "Column.getBytes": [() => new TableImpl(1, [{ info: { name: "s", typeText: "String", dtype: { kind: "string" } }, length: 1, nullCount: 0, storage: { kind: "utf8", offsets: new Int32Array([0, 1]), bytes: new Uint8Array([97]) }, readValue: () => "a" }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }).col("s"), 0],
+    "Column.toBytes": [() => new TableImpl(1, [{ info: { name: "s", typeText: "String", dtype: { kind: "string" } }, length: 1, nullCount: 0, storage: { kind: "utf8", offsets: new Int32Array([0, 1]), bytes: new Uint8Array([97]) }, readValue: () => "a" }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }).col("s")],
+    "GeoBuilders.point": [() => chdf.geo, -122.4, 37.7],
+    "GeoBuilders.lon": [() => chdf.geo, chdf.geo.point(-122.4, 37.7)],
+    "GeoBuilders.lat": [() => chdf.geo, chdf.geo.point(-122.4, 37.7)],
+    "GeoBuilders.toH3": [() => chdf.geo, -122.4, 37.7, 7],
+    "GeoBuilders.h3IsValid": [() => chdf.geo, chdf.geo.toH3(-122.4, 37.7, 7)],
+    "GeoBuilders.h3Res": [() => chdf.geo, chdf.geo.toH3(-122.4, 37.7, 7)],
+    "GeoBuilders.h3Parent": [() => chdf.geo, chdf.geo.toH3(-122.4, 37.7, 7), 5],
+    "GeoBuilders.h3Children": [() => chdf.geo, chdf.geo.toH3(-122.4, 37.7, 7), 8],
+    "GeoBuilders.h3KRing": [() => chdf.geo, chdf.geo.toH3(-122.4, 37.7, 7), 1],
+    "GeoBuilders.h3Distance": [() => chdf.geo, chdf.geo.toH3(-122.4, 37.7, 7), chdf.geo.toH3(-122.41, 37.71, 7)],
+    "GeoBuilders.h3AreaM2": [() => chdf.geo, chdf.geo.toH3(-122.4, 37.7, 7)],
+    "GeoBuilders.h3ToGeo": [() => chdf.geo, chdf.geo.toH3(-122.4, 37.7, 7)],
+    "GeoBuilders.h3ToBoundary": [() => chdf.geo, chdf.geo.toH3(-122.4, 37.7, 7)],
+    "GeoBuilders.h3IsPentagon": [() => chdf.geo, chdf.geo.toH3(-122.4, 37.7, 7)],
+    "GeoBuilders.h3Line": [() => chdf.geo, chdf.geo.toH3(-122.4, 37.7, 7), chdf.geo.toH3(-122.41, 37.71, 7)],
+    "GeoBuilders.h3PointDistM": [() => chdf.geo, -122.4, 37.7, -122.41, 37.71],
+    "GeoBuilders.h3ToString": [() => chdf.geo, chdf.geo.toH3(-122.4, 37.7, 7)],
+    "GeoBuilders.stringToH3": [() => chdf.geo, "872830828ffffff"],
+    "GeoBuilders.h3PolygonToCells": [() => chdf.geo, chdf.geo.readWktPolygon("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))"), 7, "center"],
+    "GeoBuilders.geohashEncode": [() => chdf.geo, -122.4, 37.7, 7],
+    "GeoBuilders.geohashDecode": [() => chdf.geo, "9q8yyk8"],
+    "GeoBuilders.geohashesInBox": [() => chdf.geo, -122.5, 37.6, -122.3, 37.8, 5],
+    "GeoBuilders.distanceM": [() => chdf.geo, -122.4, 37.7, -122.41, 37.71],
+    "GeoBuilders.greatCircleM": [() => chdf.geo, -122.4, 37.7, -122.41, 37.71],
+    "GeoBuilders.greatCircleAngle": [() => chdf.geo, -122.4, 37.7, -122.41, 37.71],
+    "GeoBuilders.haversineM": [() => chdf.geo, -122.4, 37.7, -122.41, 37.71],
+    "GeoBuilders.pointInPolygon": [() => chdf.geo, chdf.geo.point(0.5, 0.5), chdf.geo.readWktPolygon("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")],
+    "GeoBuilders.polygonAreaCartesian": [() => chdf.geo, chdf.geo.readWktPolygon("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))")],
+    "GeoBuilders.polygonsIntersectionCartesian": [() => chdf.geo, chdf.geo.readWktPolygon("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))"), chdf.geo.readWktPolygon("POLYGON((0.5 0.5, 1.5 0.5, 1.5 1.5, 0.5 1.5, 0.5 0.5))")],
+    "GeoBuilders.polygonsUnionCartesian": [() => chdf.geo, chdf.geo.readWktPolygon("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))"), chdf.geo.readWktPolygon("POLYGON((0.5 0.5, 1.5 0.5, 1.5 1.5, 0.5 1.5, 0.5 0.5))")],
+    "GeoBuilders.wkb": [() => chdf.geo, chdf.geo.point(-122.4, 37.7)],
+    "GeoBuilders.wkt": [() => chdf.geo, chdf.geo.point(-122.4, 37.7)],
+    "GeoBuilders.readWktPoint": [() => chdf.geo, "POINT(-122.4 37.7)"],
+    "GeoBuilders.readWktRing": [() => chdf.geo, "POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))"],
+    "GeoBuilders.readWktLineString": [() => chdf.geo, "LINESTRING(0 0, 1 1)"],
+    "GeoBuilders.readWktPolygon": [() => chdf.geo, "POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))"],
+    "GeoBuilders.readWktMultiPolygon": [() => chdf.geo, "MULTIPOLYGON(((0 0, 1 0, 1 1, 0 1, 0 0)))"],
+    "GeoBuilders.readWkbPoint": [() => chdf.geo, ""],
+    "GeoBuilders.readWkbRing": [() => chdf.geo, ""],
+    "GeoBuilders.readWkbLineString": [() => chdf.geo, ""],
+    "GeoBuilders.readWkbPolygon": [() => chdf.geo, ""],
+    "GeoBuilders.readWkbMultiPolygon": [() => chdf.geo, ""],
+    "GeoBuilders.mvtBbox": [() => chdf.geo, 10, 163, 395],
+    "GeoBuilders.mvtEncodeGeom": [() => chdf.geo, chdf.geo.point(-122.4, 37.7), 10, 163, 395, 4096, 64, true],
   };
   // chdf/guide lives in its own zero-runtime-dependency entry point (decisions 0022, 0100).
   const apart = new Set([

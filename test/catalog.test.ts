@@ -964,7 +964,7 @@ test("pull() excludes internal materialized view storage and parameterized views
   assert.deepEqual(engine.query(`SELECT table, name, type FROM system.columns WHERE database = '${db}' AND table IN ('search', 'venue_names') ORDER BY table, position`), [{ table: "venue_names", name: "id", type: "UInt64" }, { table: "venue_names", name: "name", type: "String" }]);
   const pulled = pull(engine, [db], { pulledAt: "2026-11-27T12:00:00Z", stats: false });
   assert.deepEqual(pulled.tables.map((one) => one.table), ["venues"]);
-  assert.deepEqual(pulled.dictionaries, [{ database: db, name: "venue_names", keys: [["id", "UInt8"]], attributes: [["name", "String"]], comment: "Names of venues" }]);
+  assert.deepEqual(pulled.dictionaries, [{ database: db, name: "venue_names", keys: [["id", "UInt8"]], attributes: [["name", "String"]], layout: "FLAT", comment: "Names of venues" }]);
   assert.deepEqual(Object.keys(load(pulled).db[db]!), ["venues"]);
 });
 

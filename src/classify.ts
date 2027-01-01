@@ -47,13 +47,44 @@ export interface Functions {
   readonly combinators: readonly string[];
 }
 
-/** A parsed catalog dictionary entry used by `dictGet` builder and Pass 1 validation (O-20, decision 0111). */
+/** A parsed ClickHouse server version (`major.minor[.patch[.build]]`), excluding synthetic offline sentinels (decision 0258, #789). */
+export interface ParsedServerVersion {
+  readonly raw: string;
+  readonly major: number;
+  readonly minor: number;
+  readonly patch: number;
+  readonly build?: number;
+}
+
+/** Parse a real ClickHouse server version string (returns `undefined` for synthetic sentinels like `"offline-ddl"` or `"unknown"`). */
+export function parseClickHouseVersion(raw: string | undefined): ParsedServerVersion | undefined {
+  if (typeof raw !== "string") return undefined;
+  const m = /^\s*(\d+)\.(\d+)(?:\.(\d+)(?:\.(\d+))?)?(?:[-+].*)?\s*$/.exec(raw);
+  if (!m) return undefined;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = m[3] !== undefined ? Number(m[3]) : 0;
+  const build = m[4] !== undefined ? Number(m[4]) : undefined;
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) return undefined;
+  return Object.freeze(build !== undefined ? { raw: raw.trim(), major, minor, patch, build } : { raw: raw.trim(), major, minor, patch });
+}
+
+/** True when `v` is at least `major.minor.patch` (semver-style numeric tuple compare). */
+export function versionAtLeast(v: ParsedServerVersion, major: number, minor: number, patch = 0): boolean {
+  if (v.major !== major) return v.major > major;
+  if (v.minor !== minor) return v.minor > minor;
+  return v.patch >= patch;
+}
+
+/** A parsed catalog dictionary entry used by `dictGet` builder and Pass 1 validation (O-20, decision 0111, decision 0258). */
 export interface ResolvedDictionary {
   readonly database: string;
   readonly name: string;
   readonly fullName: string;
   readonly keys: readonly { readonly name: string; readonly typeText: string; readonly rt: RType }[];
   readonly attributes: ReadonlyMap<string, { readonly name: string; readonly typeText: string; readonly rt: RType }>;
+  readonly layout?: string;
+  readonly range?: readonly [min: string, max: string];
 }
 
 /** The calls of a plan that `loadPlan` read in safe mode and found in its allow-list. */
@@ -61,6 +92,9 @@ export const allowedCalls = new WeakSet<object>();
 
 /** The functions of the server a catalog's snapshot was pulled from, kept by the columns a frame's sources hold for each of its tables. */
 export const serverFunctions = new WeakMap<object, Functions>();
+
+/** Parsed ClickHouse server version attached to catalog table columns (L2-safe, zero properties on namespaces; decision 0258, #789). */
+export const catalogServerVersion = /* @__PURE__ */ new WeakMap<object, ParsedServerVersion>();
 
 /** Catalog dictionaries keyed by table source columns (L2-safe, zero properties on namespaces). */
 export const catalogDictionaries = new WeakMap<object, readonly ResolvedDictionary[]>();

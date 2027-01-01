@@ -56,6 +56,7 @@ import {
   concatWs,
   count,
   dictGetImpl,
+  geo,
   isEx,
   law,
   literal,
@@ -360,6 +361,8 @@ function replayNode(
       const opts = node.orNull ? { orNull: true as const } : node.default ? { default: ex(node.default) } : undefined;
       return dictGetImpl(node.dictionary, node.attribute, keys.length === 1 ? keys[0]! : keys, opts);
     }
+    case "geo":
+      return geo[node.op]!(...node.args.map((a) => ex(a)));
     case "builtin": {
       const bName = node.name;
       if (bName === "coalesce" || bName === "greatest" || bName === "least") {

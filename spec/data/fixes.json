@@ -49,5 +49,7 @@
   "A-ROLE-DERIVED": "Aggregate the bare column according to its measure role and group or pin companion columns (such as currencyColumn), or transform after aggregating; clear the role with withRoles({ measures: [[col, { kind: \"none\" }]] }) if intended.",
   "A-FEDERATED-JOIN": "Pre-aggregate or filter the remote side, or use semiJoin/antiJoin before joining across heterogeneous external or local sources.",
   "A-REMOTE-PUSHDOWN": "Replace ClickHouse-specific functions or expressions with simple column comparisons (eq, ne, lt, lte, gt, gte, isIn, isNull) so ClickHouse can push the predicate down to the remote database.",
-  "A-HIVE-PRUNING-MISSED": "Enable hivePartitioning: true (use_hive_partitioning = 1) or partitionPruning: true (use_iceberg_partition_pruning = 1) and add a filter predicate on the partition column."
+  "A-HIVE-PRUNING-MISSED": "Enable hivePartitioning: true (use_hive_partitioning = 1) or partitionPruning: true (use_iceberg_partition_pruning = 1) and add a filter predicate on the partition column.",
+  "A-GEO-COORD-ORDER": "Use the typed canonical (lon, lat) `geo.*` helper (such as geo.toH3, geo.distanceM, geo.h3PointDistM, geo.h3ToGeo, geo.h3ToBoundary, or geo.pointInPolygon) which lowers safely across ClickHouse versions.",
+  "A-GEO-VERSION-BUG": "Upgrade ClickHouse to 26.11+, use geo.h3PolygonToCells() (h3PolygonToCellsWithContainment), or avoid POLYGON layout dictionaries on ClickHouse 26.2–26.10."
 }

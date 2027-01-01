@@ -22,6 +22,7 @@ import { fnName, ident, paramName, typeText, userName } from "./classify.ts";
 import { attachErrorLocation, fail, notYet } from "./errors.ts";
 import { INSTANT, UNKNOWN, absoluteType, arithmeticType, bucketRt, magnitude, negatedType, nodeType, powerType, quotientType, stepPrecision, sumType, widenedType, zoneOf, type Node, type SortKey } from "./expr.ts";
 import { attachCompiledDisplay } from "./format.ts";
+import { GEO_OPS, emitGeoSql } from "./geo-ops.ts";
 import { IR_VERSION, canonicalText, planHash, type PlanNode, type SampleSpec } from "./plan.ts";
 import type { Origin } from "./rewrite.ts";
 import type { Facts } from "./roles.ts";
@@ -336,6 +337,7 @@ const inside = (node: Node): readonly Node[] => {
     case "case": return [...node.branches.flat(), ...(node.otherwise ? [node.otherwise] : [])];
     case "at": return [node.base, node.key];
     case "dictGet": return node.default ? [...node.keys, node.default] : node.keys;
+    case "geo": return node.args;
     case "lambda": return [node.body];
     case "builtin": case "call": case "aggCall": case "raw": case "as": return held(node);
     case "agg": return parts(node);
@@ -388,7 +390,7 @@ const leaves = (node: Node, found: Node[] = []): Node[] => {
     case "in": for (const part of [node.arg, ...node.values]) leaves(part, found); break;
     case "inSubquery": leaves(node.arg, found); break;
     case "case": for (const [when, then] of node.branches) { leaves(when, found); leaves(then, found); } if (node.otherwise) leaves(node.otherwise, found); break;
-    case "at": case "dictGet": case "lambda": for (const part of inside(node)) leaves(part, found); break;
+    case "at": case "dictGet": case "geo": case "lambda": for (const part of inside(node)) leaves(part, found); break;
     case "builtin": case "raw": case "as": for (const part of held(node)) leaves(part, found); break;
     default: break;
   }
@@ -407,7 +409,7 @@ export function mentions(node: Node, among: ReadonlySet<string>, found = new Set
     case "decimalDiv": mentions(node.num, among, found); mentions(node.den, among, found); break;
     case "in": for (const part of [node.arg, ...node.values]) mentions(part, among, found); break;
     case "inSubquery": mentions(node.arg, among, found); break;
-    case "case": case "at": case "dictGet": case "lambda": for (const part of inside(node)) mentions(part, among, found); break;
+    case "case": case "at": case "dictGet": case "geo": case "lambda": for (const part of inside(node)) mentions(part, among, found); break;
     case "agg": for (const part of parts(node)) mentions(part, among, found); break;
     case "window": for (const part of scoped(node)) mentions(part, among, found); break;
     case "builtin": case "call": case "aggCall": case "raw": case "as": for (const part of held(node)) mentions(part, among, found); break;
@@ -854,7 +856,7 @@ function uses(nodes: readonly Node[], times: number, into = new Map<string, numb
         else for (const part of inside(node)) visit(part, n);
         break;
       case "at": visit(node.base, n); visit(node.key, n); break;
-      case "dictGet": for (const part of inside(node)) visit(part, n); break;
+      case "dictGet": case "geo": for (const part of inside(node)) visit(part, n); break;
       case "lambda": visit(node.body, n); break;
       case "builtin": case "call": case "aggCall": case "raw": case "as": for (const part of held(node)) visit(part, n); break;
       case "in": {
@@ -1330,7 +1332,7 @@ class Printer {
               case "lambda":
                 collect(expr.body, below(curAt, "body"));
                 break;
-              case "builtin": case "call":
+              case "builtin": case "call": case "geo":
                 if (expr.kind === "call") expr.params.forEach((p, j) => collect(p, below(curAt, "params", j)));
                 expr.args.forEach((a, j) => collect(a, below(curAt, "args", j)));
                 break;
@@ -2783,7 +2785,7 @@ class Printer {
             node.branches.some(([c, v]) => this.#flags(c.rhs, stage) || this.#flags(v, stage)) ||
             (node.otherwise !== null && this.#flags(node.otherwise, stage))
           : inside(node).some((part) => this.#flags(part, stage));
-      case "at": case "dictGet": case "lambda": case "shift": return inside(node).some((part) => this.#flags(part, stage));
+      case "at": case "dictGet": case "geo": case "lambda": case "shift": return inside(node).some((part) => this.#flags(part, stage));
       case "agg": return parts(node).some((part) => this.#flags(part, stage));
       case "window": return scoped(node).some((part) => this.#flags(part, stage));
       case "builtin": case "call": case "aggCall": case "raw": case "as": return held(node).some((part) => this.#flags(part, stage));
@@ -2833,7 +2835,7 @@ class Printer {
             node.branches.reduce((n, [c, v]) => n + this.#size(c.rhs, stage) + this.#size(v, stage), 0) +
             (node.otherwise !== null ? this.#size(node.otherwise, stage) : 0)
           : inside(node).reduce((n, part) => n + this.#size(part, stage), 1);
-      case "at": case "dictGet": case "lambda": case "shift": return inside(node).reduce((n, part) => n + this.#size(part, stage), 1);
+      case "at": case "dictGet": case "geo": case "lambda": case "shift": return inside(node).reduce((n, part) => n + this.#size(part, stage), 1);
       case "agg": return parts(node).reduce((n, part) => n + this.#size(part, stage), 1);
       case "window": return scoped(node).reduce((n, part) => n + this.#size(part, stage), 1);
       case "builtin": return held(node).reduce((n, part) => n + this.#size(part, stage), isExpensiveBuiltin(node.name) ? REWRITE_MOST : 1);
@@ -3315,6 +3317,16 @@ class Printer {
           unknown: UNKNOWN,
         });
       }
+      case "geo": {
+        const spec = GEO_OPS[node.op];
+        const compiled = node.args.map((a, i) => this.expr(a, below(at, "args", i), stage));
+        const anyNull = compiled.some((c) => c.rt.nullable);
+        const emitted = emitGeoSql(node.op, compiled.map((c) => c.sql));
+        const outRt = /^(bool|int|float|decimal|string|enum|date|time|uuid|ip|h3)$/.test(spec.ret.kind)
+          ? nullable(spec.ret, anyNull)
+          : spec.ret;
+        return emitted.uint8Bool ? { sql: emitted.sql, rt: outRt, uint8Bool: true } : { sql: emitted.sql, rt: outRt };
+      }
       case "cast": {
         // A conversion function keeps Nullable whatever `cast_keep_nullable` says, which CAST does not.
         // Widening keeps `to<Type>` / `toDecimalN`; narrowing integers, string-to-typed, float-to-int, and decimal conversions
@@ -3332,6 +3344,11 @@ class Printer {
           return { sql: [`to${node.to}(`, arg.sql, ")"], rt: nullable((t as unknown as Record<string, { readonly rt: RType }>)[node.to]!.rt, arg.rt.nullable) };
         }
         if (!target) return defect(`cast target ${node.to}`);
+        if (arg.rt.kind === "geo" && target.kind === "geo") {
+          return arg.rt.geo === target.geo
+            ? { sql: arg.sql, rt: target }
+            : { sql: ["CAST(", arg.sql, " AS ", typeText(target.text), ")"], rt: target };
+        }
         const resRt = nullable(target, resNull);
         if (target.text === "String") {
           const base: Frag = /FixedString\(/.test(arg.rt.text)

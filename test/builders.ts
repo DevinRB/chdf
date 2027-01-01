@@ -205,6 +205,13 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
       .groupBy("s", "metric")
       .withCube()
       .agg((r) => ({ total: r.val.sum() })),
+  "Wave G2 native geo and H3 builders": () =>
+    probe.select((r) => ({
+      pt: chdf.geo.point(r.x, r.x),
+      h3: chdf.geo.toH3(r.x, r.x, 7),
+      dist: chdf.geo.haversineM(r.x, r.x, -122.4, 37.8),
+      bbox: chdf.geo.mvtBbox(12, 655, 1583),
+    })),
 };
 
 /**
@@ -237,6 +244,7 @@ const stops = (): Record<string, unknown> => ({
   "a type": t.Nullable(t.String),
   "the law constructors": law,
   "the types": t,
+  "the geo builders": chdf.geo,
 });
 
 /** L1: nothing built is thenable, awaiting it yields it, and no request was made on the way. */

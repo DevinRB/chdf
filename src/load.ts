@@ -17,6 +17,7 @@ import type { RoleOverlay, LoadOptions, Roles } from "../spec/contracts.ts";
 import { allowedCalls, collationName, dictName, fnName, ident, illFormed, jsonPathName } from "./classify.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { BINARY, BUILTINS, KERNELS, ROUNDINGS, SCALAR_LIT, TIME_DIFF_UNITS, UNARY, UNIX_TIMESTAMP_UNITS, WINDOW_FUNNEL_MODES, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, IR_JOINS, LABELS, NULLS, SUPPORTS, checkParamName, isParamConst, misplaced, nodeType, type Node } from "./expr.ts";
+import { GEO_OPS, isGeoOp, type GeoOp } from "./geo-ops.ts";
 import { IR_VERSION, canonicalText, type Plan } from "./plan.ts";
 import { userName } from "./sql.ts";
 import { enumOf, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
@@ -608,6 +609,17 @@ export const TABLES: readonly Record<string, Shape>[] = [
       (made: { keys: unknown[]; orNull?: true; default?: unknown }) => {
         some(made.keys, "dictGet keys");
         if (made.orNull && made.default !== undefined) refuse("dictGet cannot have both orNull and default");
+      },
+    ),
+    // Closed L9-safe geospatial & H3 expression ops (ADR 0258): allowed in safe mode (L11).
+    geo: shape(
+      { op: (value) => { const s = string(value) as string; return isGeoOp(s) ? s : refuse(`unknown geo op ${JSON.stringify(s)}`); }, args: { l: 1 } },
+      undefined,
+      (made: { op: GeoOp; args: unknown[] }) => {
+        const spec = GEO_OPS[made.op];
+        if (made.args.length < spec.minArgs || made.args.length > spec.maxArgs) {
+          refuse(`geo.${made.op} expects ${spec.minArgs === spec.maxArgs ? spec.minArgs : `${spec.minArgs}..${spec.maxArgs}`} argument(s), got ${made.args.length}`);
+        }
       },
     ),
     // A server function (§5.5): its name by the grammar here, by the allow-list in safe mode, by the server's list at plan compile.

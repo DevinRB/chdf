@@ -8,7 +8,7 @@
 // clock. The report passes one fixed timestamp to every query via `sql({ now })`
 // (either the fixture timestamp or the live run's timestamp).
 
-import { aggFn, ago, agoDate, all, any, coalesce, cols, concat, concatWs, count, createModel, decodeCursor, desc, dictGet, encodeCursor, expr, formatSql, fromRequest, fromStandardSchema as fromStandardSchemaSpec, greatest, law, lit, now, ntile, param, rank, rollup, rowNumber, safeValidateRequest, subquery, summarize, t, tableRef, toLocal, validateRequest, when, where, window, windowFunnel, type AnyFrame, type CatalogSnapshot, type TFloat } from "../src/index.ts";
+import { aggFn, ago, agoDate, all, any, coalesce, cols, concat, concatWs, count, createModel, decodeCursor, desc, dictGet, encodeCursor, expr, formatSql, fromRequest, fromStandardSchema as fromStandardSchemaSpec, geo, greatest, law, lit, now, ntile, param, rank, rollup, rowNumber, safeValidateRequest, subquery, summarize, t, tableRef, toLocal, validateRequest, when, where, window, windowFunnel, type AnyFrame, type CatalogSnapshot, type TFloat } from "../src/index.ts";
 import { defineAudienceView, renderAudienceHtml } from "../src/audience.ts";
 import { inflateAvroDeflate } from "../src/compress.ts";
 import { compileDataChecks, fromOdcs, toOdcs } from "../src/contracts-odcs.ts";
@@ -2226,4 +2226,53 @@ export const questions: readonly Question[] = [
       return statefulJoin.sortBy(desc("runs"), "workflow").limit(5);
     },
   },
+  {
+    id: "native-geo-h3-and-version-advisories-wave-g2",
+    asks: "Which open issues are indexed alongside verified native ClickHouse Geo/H3 IR, lossless binary bytes, and server-version catalog metadata?",
+    // Exercises Wave G2 (ADR 0258, #782, #788, #789): TGeo, TH3Index, closed L9-safe geo.*, Column.getBytes(), and Catalog.info().serverVersion + DictionaryInfo.layout.
+    frame: () => {
+      const catInfo = model.info();
+      const rawBin = new Uint8Array([0x01, 0x01, 0x00, 0x00, 0x00, 0xff, 0xfe]);
+      const localBin = fromRows([{ id: 1, wkb: rawBin, pt: [-122.4194, 37.7749] as const }], {
+        columns: { id: t.UInt32, wkb: t.String, pt: t.Point },
+      });
+      const localGeo = toLocal(localBin)
+        .select((r) => ({
+          id: r.id,
+          lon: geo.lon(r.pt),
+          dist_m: geo.haversineM(geo.lon(r.pt), geo.lat(r.pt), -122.2712, 37.8044),
+          wkb: r.wkb,
+        }))
+        .collect();
+      const geoSql = tableRef("geo", "sites", { lon: t.Float64, lat: t.Float64, h3: t.H3Index })
+        .select((r) => ({
+          cell: geo.toH3(r.lon, r.lat, 7),
+          centroid: geo.h3ToGeo(r.h3),
+          bbox: geo.mvtBbox(12, 655, 1583),
+        }))
+        .sql();
+      const roundTripped = localGeo.col("wkb").getBytes(0);
+      if (
+        !catInfo.serverVersion ||
+        catInfo.dictionaries[0]?.layout !== "FLAT" ||
+        !roundTripped ||
+        roundTripped[5] !== 0xff ||
+        !geoSql.sql.includes("geotoh3_argument_order")
+      ) {
+        throw new Error("Expected Wave G2 geo.*, Column.getBytes(), and catalog serverVersion/layout checks to succeed.");
+      }
+      return issues
+        .filter({ state: "open" })
+        .select((r) => ({
+          number: r.number,
+          title: r.title,
+          site_pt: geo.point(lit(-122.4194, t.Float64).add(r.number.cast(t.Float64).mul(0.0001)), lit(37.7749, t.Float64)),
+          site_h3: geo.toH3(lit(-122.4194, t.Float64).add(r.number.cast(t.Float64).mul(0.0001)), lit(37.7749, t.Float64), 7),
+          dist_from_sf_m: geo.haversineM(lit(-122.4194, t.Float64).add(r.number.cast(t.Float64).mul(0.0001)), lit(37.7749, t.Float64), -122.4194, 37.7749),
+        }))
+        .sortBy("number")
+        .limit(5);
+    },
+  },
 ];
+

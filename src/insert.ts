@@ -14,7 +14,7 @@ import type {
   Table as ResultTable,
 } from "../spec/contracts.ts";
 import { typeText as validateTypeText } from "./classify.ts";
-import { civilDate, daysFromCivil, formatDtype, instantWire, parseDtype } from "./dtype.ts";
+import { civilDate, daysFromCivil, formatDtype, geoWireDtype, instantWire, isGeoKind, parseDtype } from "./dtype.ts";
 import { ChdfError, errorDetail, fail, nearest } from "./errors.ts";
 import { Fr, isFrame } from "./frame.ts";
 import type { PlanNode } from "./plan.ts";
@@ -109,6 +109,8 @@ function dtypeToSimpleRt(d: ChDtype, typeTextStr: string): RType {
       return { kind: "ip", text, nullable, bits: 128 };
     case "json":
       return { kind: "json", text, nullable };
+    case "geo":
+      return { kind: "geo", geo: unwrapped.geo, text: unwrapped.geo, nullable: false };
     default:
       return { kind: "any", text, nullable };
   }
@@ -443,8 +445,25 @@ function normalizeInsertCell(
     const rt = dtypeToSimpleRt(base, formatDtype(base));
     return canonical(raw, rt, `insert row ${rowIdx} column ${JSON.stringify(colName)}`) === "true";
   }
+  if (base.kind === "geo") {
+    if (base.geo !== "Geometry") {
+      const wire = geoWireDtype(base.geo);
+      return normalizeInsertCell(raw, wire, formatDtype(wire), colName, rowIdx, mode);
+    }
+    if (raw === null || raw === undefined) return null;
+    if (!isPlainRecord(raw) || typeof raw["type"] !== "string" || !isGeoKind(raw["type"]) || raw["type"] === "Geometry") {
+      fail("E-TYPE", `Row ${rowIdx} column ${JSON.stringify(colName)} (${typeTextStr}) expected { type, coordinates } or null.`);
+    }
+    const wire = geoWireDtype(raw["type"]);
+    return Object.freeze({ type: raw["type"], coordinates: normalizeInsertCell(raw["coordinates"], wire, formatDtype(wire), `${colName}.coordinates`, rowIdx, mode) });
+  }
   if (base.kind === "string") {
-    if (raw instanceof Uint8Array) return new TextDecoder().decode(raw);
+    if (raw instanceof Uint8Array) {
+      if (base.fixed !== undefined && raw.byteLength > base.fixed) {
+        fail("E-TYPE", `Row ${rowIdx} column ${JSON.stringify(colName)} (${typeTextStr}) byte length ${raw.byteLength} exceeds FixedString(${base.fixed}).`);
+      }
+      return raw;
+    }
     if (typeof raw !== "string") fail("E-TYPE", `Row ${rowIdx} column ${JSON.stringify(colName)} (${typeTextStr}) expected a string.`);
     return raw;
   }

@@ -391,6 +391,7 @@ export function catalogInfo(
   tables: readonly Described[],
   dictionaries: CatalogSnapshot["dictionaries"],
   observedAtByTable?: ReadonlyMap<string, string>,
+  serverVersion?: string,
 ): CatalogInfo {
   const summaries = tables.map((table) => {
     const obsAt = observedAtByTable?.get(sourceKey(table.database, table.table));
@@ -440,7 +441,12 @@ export function catalogInfo(
     sections.push(`metadata:\n${metaLines.join("\n")}`);
   }
   const text = sections.join("\n");
-  const info: CatalogInfo = { tables: Object.freeze(summaries), dictionaries: Object.freeze([...dictionaries]), text };
+  const info: CatalogInfo = {
+    tables: Object.freeze(summaries),
+    dictionaries: Object.freeze([...dictionaries]),
+    ...(serverVersion ? { serverVersion } : {}),
+    text,
+  };
   attachInspectHooks(info, () => info.text);
   return Object.freeze(info);
 }

@@ -101,7 +101,7 @@ test("L19 [fixture]: VitePress docs generator and build cover all 27 subpaths, 7
   assert.deepEqual(res.packNames, ["qf", "macro", "futures", "otel", "analytics", "genai", "ops"]);
 
   const allCodes = Object.keys(errorsFile.codes);
-  assert.equal(allCodes.length, 51);
+  assert.equal(allCodes.length, 53);
   assert.deepEqual(res.errorCodes, allCodes);
 
   const indexMd = read("site/generated/index.md");

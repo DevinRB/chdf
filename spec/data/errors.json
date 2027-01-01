@@ -205,6 +205,14 @@
     "A-HIVE-PRUNING-MISSED": {
       "when": "Hive-partitioned S3/R2/URL or Iceberg/Delta Lake source scanned without partition pruning enabled or without a pruning filter (§13)",
       "fix": "Enable hivePartitioning: true (use_hive_partitioning = 1) or partitionPruning: true (use_iceberg_partition_pruning = 1) and add a filter predicate on the partition column."
+    },
+    "A-GEO-COORD-ORDER": {
+      "when": "Raw ClickHouse geo or H3 escape-hatch function (`fn.geoToH3`, `fn.geoDistance`, `fn.greatCircleDistance`, `fn.pointInPolygon`, `fn.h3PointDistM`, `fn.h3ToGeo`, `fn.h3ToGeoBoundary`) has version- or function-dependent (lat, lon) vs (lon, lat) argument/result order (§13)",
+      "fix": "Use the typed canonical (lon, lat) `geo.*` helper (such as geo.toH3, geo.distanceM, geo.h3PointDistM, geo.h3ToGeo, geo.h3ToBoundary, or geo.pointInPolygon) which lowers safely across ClickHouse versions."
+    },
+    "A-GEO-VERSION-BUG": {
+      "when": "Query uses a ClickHouse geo feature affected by a known server version bug (`POLYGON` dictionary Boost rescaling or `h3PolygonToCells` regression on ClickHouse 26.2–26.10, or 26.11+ geo functions on older servers; §13)",
+      "fix": "Upgrade ClickHouse to 26.11+, use geo.h3PolygonToCells() (h3PolygonToCellsWithContainment), or avoid POLYGON layout dictionaries on ClickHouse 26.2–26.10."
     }
   }
 }

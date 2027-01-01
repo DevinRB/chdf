@@ -208,6 +208,7 @@ const show = (value: unknown): string => {
 export function canonical(value: unknown, rt: RType, what = "The column"): Canonical {
   switch (rt.kind) {
     case "int":
+    case "h3":
       return integer(value, rt, what);
     case "decimal":
       return decimal(value, rt, what);
@@ -232,6 +233,24 @@ export function canonical(value: unknown, rt: RType, what = "The column"): Canon
     case "uuid":
     case "ip":
       return text(value, rt, what);
+    case "geo": {
+      const geo = rt.geo ?? rt.text;
+      if (geo === "Geometry") {
+        return fail("E-TYPE", `${what} is Geometry (a ClickHouse Variant) and cannot accept a bare JavaScript literal.`, {
+          suggestion: "Construct a concrete geo literal (for example lit([lon, lat], t.Point)) and cast to t.Geometry, or parse WKT with geo.readWkt(...).",
+        });
+      }
+      const pointRt: RType = { kind: "tuple", nullable: false, text: "Tuple(Float64, Float64)", elements: [{ kind: "float", nullable: false, text: "Float64", bits: 64 }, { kind: "float", nullable: false, text: "Float64", bits: 64 }] };
+      const ringRt: RType = { kind: "array", nullable: false, text: "Array(Tuple(Float64, Float64))", item: pointRt };
+      const polyRt: RType = { kind: "array", nullable: false, text: "Array(Array(Tuple(Float64, Float64)))", item: ringRt };
+      const mpolyRt: RType = { kind: "array", nullable: false, text: "Array(Array(Array(Tuple(Float64, Float64))))", item: polyRt };
+      const target =
+        geo === "Point" ? pointRt
+        : geo === "Ring" || geo === "LineString" || geo === "MultiPoint" ? ringRt
+        : geo === "Polygon" || geo === "MultiLineString" ? polyRt
+        : mpolyRt;
+      return canonical(value, target, what);
+    }
     case "array": {
       if (!Array.isArray(value)) return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not an array.`);
       const item = rt.item;

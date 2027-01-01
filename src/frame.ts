@@ -194,6 +194,7 @@ export function restrictAgg(expr: Ex, pred: Ex): Ex {
         return out;
       }
       case "builtin":
+      case "geo":
         return Object.freeze({ ...node, args: Object.freeze(node.args.map(walk)) });
       case "dictGet":
         return Object.freeze({
@@ -2509,7 +2510,7 @@ export class Fr {
       for (const other of others) {
         const same = (col: Col): boolean => {
           const rt = (other as Fr).c[col.name]?.rt;
-          return rt !== undefined && rt.text === col.rt.text && rt.nullable === col.rt.nullable;
+          return rt !== undefined && rt.kind === col.rt.kind && rt.text === col.rt.text && rt.nullable === col.rt.nullable;
         };
         if (!(other instanceof Fr) || other.cols.length !== this.cols.length || !this.cols.every(same)) fail("E-TYPE", "union() requires frames with matching schemas (same column names, types, and nullability).");
       }

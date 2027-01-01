@@ -547,6 +547,31 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   camelCasePlugin: "Kysely-style ConnectionPlugin for snake_case <-> camelCase mapping (#753, ADR 0250): test/wave-f8a.test.ts holds it",
   tenantRlsPlugin: "Kysely-style ConnectionPlugin enforcing L8-parameterized tenant RLS (#753, ADR 0250): test/wave-f8a.test.ts holds it",
   "Connection.withPlugin": "returns a plugin-scoped Connection sharing transport (#753, ADR 0250): test/wave-f8a.test.ts holds it",
+  "Column.getBytes": "zero-copy raw binary view on String/FixedString result columns (L5, #788, ADR 0258): test/geo-core.test.ts holds it",
+  "Column.toBytes": "materializes zero-copy raw binary views for String/FixedString result columns (L5, #788, ADR 0258): test/geo-core.test.ts holds it",
+  "TypeSpecs.Point": "ClickHouse native Point geospatial type (#782, ADR 0258): test/geo-core.test.ts holds it across RowBinary, ArrowStream, and live ClickHouse",
+  "TypeSpecs.Ring": "ClickHouse native Ring geospatial type (#782, ADR 0258): test/geo-core.test.ts holds it across RowBinary, ArrowStream, and live ClickHouse",
+  "TypeSpecs.LineString": "ClickHouse native LineString geospatial type (#782, ADR 0258): test/geo-core.test.ts holds it across RowBinary, ArrowStream, and live ClickHouse",
+  "TypeSpecs.MultiPoint": "ClickHouse native MultiPoint geospatial type (#782, ADR 0258): test/geo-core.test.ts holds it across RowBinary, ArrowStream, and live ClickHouse",
+  "TypeSpecs.MultiLineString": "ClickHouse native MultiLineString geospatial type (#782, ADR 0258): test/geo-core.test.ts holds it across RowBinary, ArrowStream, and live ClickHouse",
+  "TypeSpecs.Polygon": "ClickHouse native Polygon geospatial type (#782, ADR 0258): test/geo-core.test.ts holds it across RowBinary, ArrowStream, and live ClickHouse",
+  "TypeSpecs.MultiPolygon": "ClickHouse native MultiPolygon geospatial type (#782, ADR 0258): test/geo-core.test.ts holds it across RowBinary, ArrowStream, and live ClickHouse",
+  "TypeSpecs.Geometry": "ClickHouse native Geometry Variant type (#782, ADR 0258): test/geo-core.test.ts holds it across RowBinary, ArrowStream, and live ClickHouse",
+  "TypeSpecs.H3Index": "branded Uber H3 spatial index type stored as UInt64 (#782, ADR 0258): test/geo-core.test.ts holds it",
+  ...Object.fromEntries(
+    [
+      "point", "lon", "lat", "toH3", "h3IsValid", "h3Res", "h3Parent", "h3Children", "h3KRing", "h3Distance",
+      "h3AreaM2", "h3ToGeo", "h3ToBoundary", "h3IsPentagon", "h3Line", "h3PointDistM", "h3ToString", "stringToH3",
+      "h3PolygonToCells", "geohashEncode", "geohashDecode", "geohashesInBox", "distanceM", "greatCircleM",
+      "greatCircleAngle", "haversineM", "pointInPolygon", "polygonAreaCartesian", "polygonsIntersectionCartesian",
+      "polygonsUnionCartesian", "wkb", "wkt", "readWktPoint", "readWktRing", "readWktLineString", "readWktPolygon",
+      "readWktMultiPolygon", "readWkbPoint", "readWkbRing", "readWkbLineString", "readWkbPolygon", "readWkbMultiPolygon",
+      "mvtBbox", "mvtEncodeGeom",
+    ].map((op) => [
+      `GeoBuilders.${op}`,
+      "closed L9-safe ClickHouse geospatial/H3/WKB/MVT builder (#782, ADR 0258): test/geo-core.test.ts holds it across ClickHouse 26.8 & 26.12",
+    ]),
+  ),
 };
 
 /**
@@ -1201,7 +1226,7 @@ test("reference interpreter matches pinned engine output for all dogfood queries
     if (!pinned) continue;
     const frame = question.frame();
     const plan = JSON.parse(JSON.stringify(frame.toIR())) as Plan;
-    if (/"kind":"(call|aggCall|raw|dictGet)"/.test(JSON.stringify(plan))) {
+    if (/"kind":"(call|aggCall|raw|dictGet|geo)"/.test(JSON.stringify(plan))) {
       server.add(question.id);
       continue;
     }
@@ -1242,7 +1267,7 @@ test("reference interpreter matches pinned engine output for all dogfood queries
     assert.deepEqual([...answer.unspecified, ...answer.indeterminate], open[question.id] ?? [], question.id);
     answered++;
   }
-  assert.deepEqual([...server], ["opened-weeks", "pull-issue-labels", "ci-final-parametric"]);
+  assert.deepEqual([...server], ["opened-weeks", "pull-issue-labels", "ci-final-parametric", "native-geo-h3-and-version-advisories-wave-g2"]);
   assert.equal(answered + server.size, questions.filter((q) => pinnedRows(q.id)).length);
   assert.ok(answered >= 13, `${answered} questions answer`);
 });

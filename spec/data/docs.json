@@ -165,6 +165,10 @@
       "summary": "Low-level plan and expression AST constructors for custom packs and compiler extensions.",
       "example": "build.planOf(frame)"
     },
+    "geo.*": {
+      "summary": "Closed L9/safe-mode geospatial, Uber H3, geohash, WKT/WKB, and MVT expression builders standardized on canonical `(lon, lat)` order.",
+      "example": "geo.toH3(r.lon, r.lat, 7)"
+    },
     "fn.* / aggFn.*": {
       "summary": "Explicit escape hatches for calling unlisted ClickHouse scalar (`fn.*`), aggregate (`aggFn.*`), or parametric aggregate (`aggFn.<name>.with(...params)(...args)`) functions.",
       "example": "fn.cityHash64(r.id) // or aggFn.windowFunnel.with(3600)(r.ts, r.step1, r.step2)"

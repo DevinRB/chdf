@@ -13,6 +13,7 @@ import {
   canonicalIpv6,
   civilDate,
   daysFromCivil,
+  geoWireDtype,
   IPV4_RE,
   isDateValue,
   isDecimalValue,
@@ -169,6 +170,25 @@ export function dtypeToStandardJsonSchema(
       }
       return { type: "array", items: {}, minItems: elems.length, maxItems: elems.length };
     }
+    case "geo": {
+      if (cur.geo === "Geometry") {
+        return {
+          anyOf: [
+            {
+              type: "object",
+              properties: {
+                type: { type: "string", enum: ["Point", "Ring", "LineString", "MultiPoint", "MultiLineString", "Polygon", "MultiPolygon"] },
+                coordinates: { type: "array" },
+              },
+              required: ["type", "coordinates"],
+              additionalProperties: false,
+            },
+            { type: "null" },
+          ],
+        };
+      }
+      return dtypeToStandardJsonSchema(geoWireDtype(cur.geo), mode, io, target);
+    }
     case "json":
       return { type: "object" };
     case "opaque":
@@ -184,7 +204,7 @@ export function validateRTypeValue(
   path?: readonly PropertyKey[],
 ): void {
   if (value === null) {
-    if (!rt.nullable && rt.kind !== "any") push(issues, `Expected non-null ${rt.text || rt.kind}.`, path);
+    if (!rt.nullable && rt.kind !== "any" && !(rt.kind === "geo" && rt.geo === "Geometry")) push(issues, `Expected non-null ${rt.text || rt.kind}.`, path);
     return;
   }
   switch (rt.kind) {
@@ -194,7 +214,8 @@ export function validateRTypeValue(
     case "bool":
       if (typeof value !== "boolean") push(issues, `Expected boolean, got ${typeof value}.`, path);
       return;
-    case "int": {
+    case "int":
+    case "h3": {
       let n: bigint;
       if (typeof value === "bigint") n = value;
       else if (typeof value === "number" && Number.isSafeInteger(value)) n = BigInt(value);
@@ -267,6 +288,17 @@ export function validateRTypeValue(
         push(issues, `Invalid ${rt.text} address.`, path);
       }
       return;
+    case "geo": {
+      const geo = rt.geo ?? rt.text;
+      if (geo === "Geometry") {
+        if (!isPlain(value) || typeof value["type"] !== "string" || !Array.isArray(value["coordinates"])) {
+          push(issues, `Expected Geometry object { type, coordinates } or null.`, path);
+        }
+        return;
+      }
+      if (!Array.isArray(value)) push(issues, `Expected array coordinates for ${geo}.`, path);
+      return;
+    }
     case "array":
       if (!Array.isArray(value)) return push(issues, `Expected array for ${rt.text}.`, path);
       if (rt.item) for (let i = 0; i < value.length; i++) validateRTypeValue(rt.item, value[i], issues, childPath(path, i));

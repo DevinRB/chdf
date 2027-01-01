@@ -77,6 +77,7 @@ import {
   isDateValue,
   isDecimalValue,
   isInstantValue,
+  isValidUtf8,
   parseDtype,
   parseIpv4,
   writeIpv6Bytes,
@@ -84,6 +85,7 @@ import {
 } from "./dtype.ts";
 import { advisoryFixFor } from "./advisory-fixes.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
+import { GEO_OPS, evalGeoLocal } from "./geo-ops.ts";
 import {
   NO_PROOF,
   argByNonUnique,
@@ -339,6 +341,9 @@ function checkTemporalCasts(
           }
         }
         return;
+      case "geo":
+        for (const arg of n.args) walk(arg, v);
+        return;
       case "lambda":
         walk(n.body, v);
         return;
@@ -422,6 +427,9 @@ function validateNode(
       for (const arg of node.args) validateNode(arg, allowAgg, allowWindow, windowKind, criterion);
       return;
     }
+    case "geo":
+      for (const arg of node.args) validateNode(arg, allowAgg, allowWindow, windowKind, false);
+      return;
     case "call":
       if (node.fn !== "tuple") unsupported(`Expression node "call" (${JSON.stringify(node.fn)}) is not supported in toLocal().`);
       for (const arg of node.args) validateNode(arg, allowAgg, allowWindow, windowKind, false);
@@ -582,6 +590,7 @@ function specOfDtype(d: ChDtype): TypeSpecImpl | undefined {
       return t.Tuple(...(inner as TypeSpecImpl[]));
     }
     case "json": return d.text ? Object.freeze({ ...t.JSON, text: d.text, rt: Object.freeze({ ...t.JSON.rt, text: d.text }) }) : t.JSON;
+    case "geo": return make[d.geo];
     case "opaque": return d.text === "JSON" || d.text.startsWith("JSON(") ? t.JSON : undefined;
     default: return make[PLAIN[d.kind]];
   }
@@ -1295,6 +1304,14 @@ function makeLazyLocalData(
   };
 }
 
+function hasNonUtf8Bytes(storage: ColumnStorage): boolean {
+  if (storage.kind === "utf8") return storage.bytes.byteLength > 0 && !isValidUtf8(storage.bytes);
+  if (storage.kind === "dictionary" && storage.dictionary.kind === "utf8") {
+    return storage.dictionary.bytes.byteLength > 0 && !isValidUtf8(storage.dictionary.bytes);
+  }
+  return false;
+}
+
 function readTableData(table: Table): LocalData {
   // Touching numRows / columns / col() immediately enforces E-DETACHED.
   const n = table.numRows;
@@ -1310,11 +1327,12 @@ function readTableData(table: Table): LocalData {
       break;
     }
     const validity = (col as { readonly validity?: Uint8Array }).validity;
+    const rawBinary = lc.base.kind === "string" && hasNonUtf8Bytes(storage);
     rawCols[c] = {
       storage,
       ...(validity ? { validity } : {}),
       base: lc.base,
-      getAt: (row: number) => col.get(row),
+      getAt: rawBinary ? (row: number) => col.getBytes(row) : (row: number) => col.get(row),
     };
   }
   if (allHaveStorage) {
@@ -1322,8 +1340,10 @@ function readTableData(table: Table): LocalData {
   }
   const colData: unknown[][] = cols.map((c) => {
     const col = table.col(c.info.name);
+    const storage = (col as { readonly storage?: ColumnStorage }).storage;
+    const rawBinary = c.base.kind === "string" && storage !== undefined && hasNonUtf8Bytes(storage);
     const out = new Array<unknown>(n);
-    for (let i = 0; i < n; i++) out[i] = toInternal(col.get(i), c.base);
+    for (let i = 0; i < n; i++) out[i] = toInternal(rawBinary ? col.getBytes(i) : col.get(i), c.base);
     return out;
   });
   return { cols, colData, numRows: n, order: table.meta.order };
@@ -1987,6 +2007,10 @@ export function buildColumn(info: ResultColumn, values: readonly unknown[]): Col
           offsets[i + 1] = baseOff + stride;
           const raw = values[i];
           if (raw !== null) {
+            if (raw instanceof Uint8Array) {
+              bytes.set(raw.byteLength > stride ? raw.subarray(0, stride) : raw, baseOff);
+              continue;
+            }
             const s = typeof raw === "string" ? raw : String(raw);
             const slen = s.length;
             let ascii = slen <= stride;
@@ -2008,6 +2032,7 @@ export function buildColumn(info: ResultColumn, values: readonly unknown[]): Col
       } else {
         // Single-pass batched UTF-8 encoding: inline ASCII bytes directly into a growing
         // Uint8Array and fall back to TextEncoder.encodeInto() only for non-ASCII tails.
+        // Preserve raw Uint8Array payloads losslessly for Column.getBytes() (ADR 0258).
         const offsets = new Int32Array(n + 1);
         let bytes: Uint8Array<ArrayBuffer> = n === 0 ? new Uint8Array(0) : new Uint8Array(Math.max(64, n * 8));
         let total = 0;
@@ -2016,6 +2041,15 @@ export function buildColumn(info: ResultColumn, values: readonly unknown[]): Col
           offsets[i] = total;
           const raw = values[i];
           if (raw === null) continue;
+          if (raw instanceof Uint8Array) {
+            const blen = raw.byteLength;
+            if (blen > 0) {
+              if (total + blen > bytes.length) bytes = ensureUtf8Capacity(bytes, total + blen);
+              bytes.set(raw, total);
+              total += blen;
+            }
+            continue;
+          }
           const s = typeof raw === "string" ? raw : String(raw);
           const slen = s.length;
           if (slen === 0) continue;
@@ -2251,6 +2285,11 @@ function inferNodeRt(
           return inferNodeRt(sub, cols, next, rightCols);
         },
       });
+    }
+    case "geo": {
+      const spec = GEO_OPS[node.op];
+      const anyNull = node.args.some((a) => inferNodeRt(a, cols, varRts, rightCols).nullable);
+      return SCALAR_LIT.test(spec.ret.kind) ? nullable(spec.ret, anyNull) : spec.ret;
     }
     case "shift":
       return nullable(inferNodeRt(node.arg, cols, varRts, rightCols), true);
@@ -3175,6 +3214,14 @@ function evalRowExpr(
       }
       return { v: miss, base: valBase };
     }
+    case "geo": {
+      const spec = GEO_OPS[node.op];
+      const evArgs = node.args.map((a) => evalRowExpr(a, rowIdx, data, colIndex, env, winCache));
+      const argGeoKinds = evArgs.map((a) => (a.base.kind === "geo" ? a.base.geo : undefined));
+      const res = evalGeoLocal(node.op, evArgs.map((a) => a.v), argGeoKinds);
+      const outBase = rtToBase(spec.ret);
+      return { v: res === null ? null : toInternal(res, outBase), base: outBase };
+    }
     case "builtin": {
       const handler = BUILTIN_LOCAL[node.name as Builtin];
       if (!handler || !handler.supported) {
@@ -3908,7 +3955,9 @@ function evalAggNode(
         case "as": return { ...n, arg: rewrite(n.arg) };
         case "at": return { ...n, base: rewrite(n.base), key: rewrite(n.key) };
         case "case": return { ...n, branches: n.branches.map(([w, th]) => [rewrite(w), rewrite(th)] as const), otherwise: n.otherwise ? rewrite(n.otherwise) : null };
-        case "builtin": return { ...n, args: n.args.map(rewrite) };
+        case "builtin":
+        case "geo":
+          return { ...n, args: n.args.map(rewrite) };
         default: return n;
       }
     };
@@ -4086,7 +4135,8 @@ function normalizeLocalPlan(root: PlanNode): {
         const key = rewriteExpr(n.key);
         return base === n.base && key === n.key ? n : Object.freeze({ ...n, base, key });
       }
-      case "builtin": {
+      case "builtin":
+      case "geo": {
         const args = n.args.map(rewriteExpr);
         return args.every((a, i) => a === n.args[i]) ? n : Object.freeze({ ...n, args: Object.freeze(args) });
       }
@@ -4440,6 +4490,24 @@ function resolveLocalParams(
         const baseRt = inferNodeRt(node.base, cols, varRts, rightCols);
         if (isUntypedParam(node.key)) useParam(node.key, baseRt.key, false, false);
         else walkExprParams(node.key, cols, false, baseRt.key, rightCols, varRts);
+        return;
+      }
+      case "geo": {
+        const spec = GEO_OPS[node.op];
+        for (let i = 0; i < node.args.length; i++) {
+          const a = node.args[i]!;
+          const k = spec.argKinds[i]!;
+          const exp =
+            k === "num" ? t.Float64.rt
+            : k === "int" ? t.Int64.rt
+            : k === "h3" ? t.H3Index.rt
+            : k === "str" ? t.String.rt
+            : k === "bool" ? t.Bool.rt
+            : k === "point" ? t.Point.rt
+            : undefined;
+          if (isUntypedParam(a)) useParam(a, exp, false, false);
+          else walkExprParams(a, cols, false, exp, rightCols, varRts);
+        }
         return;
       }
       case "builtin": {
@@ -4875,6 +4943,7 @@ function adviseLocal(rootFrame: LocalFrameImpl): AdvisoryList {
           if (n.otherwise) walk(n.otherwise, [...curPath, "otherwise"]);
           return;
         case "builtin":
+        case "geo":
           for (let i = 0; i < n.args.length; i++) walk(n.args[i]!, [...curPath, "args", i]);
           return;
         case "lambda":
@@ -5411,7 +5480,7 @@ function joinScalarKey(v: unknown, base: ChDtype, nullsEqual: boolean, fixedNorm
 }
 
 const isCompositeBase = (base: ChDtype): boolean =>
-  base.kind === "array" || base.kind === "map" || base.kind === "tuple";
+  base.kind === "array" || base.kind === "map" || base.kind === "tuple" || base.kind === "geo";
 
 /** ClickHouse default value for non-nullable composite columns on unmatched `leftJoin` rows. */
 function defaultValueForDtype(d: ChDtype): unknown {
@@ -5421,6 +5490,7 @@ function defaultValueForDtype(d: ChDtype): unknown {
     case "array": return [];
     case "map": return new Map();
     case "tuple": return Object.freeze(d.elements.map((e) => defaultValueForDtype(e.dtype)));
+    case "geo": return d.geo === "Geometry" ? null : d.geo === "Point" ? Object.freeze([0, 0]) : Object.freeze([]);
     case "int": return d.bits <= 32 ? 0 : 0n;
     case "float": return 0;
     case "bool": return false;
@@ -5507,7 +5577,8 @@ function rewriteShadowRightRefs(node: Node, map: ReadonlyMap<string, string>, si
         const key = walk(n.key);
         return base === n.base && key === n.key ? n : Object.freeze({ ...n, base, key });
       }
-      case "builtin": {
+      case "builtin":
+      case "geo": {
         const args = n.args.map(walk);
         return args.every((a, i) => a === n.args[i]) ? n : Object.freeze({ ...n, args: Object.freeze(args) });
       }
@@ -5573,6 +5644,7 @@ function collectWindows(node: Node, out: Extract<Node, { kind: "window" | "shift
       if (node.otherwise) collectWindows(node.otherwise, out);
       return;
     case "builtin":
+    case "geo":
       for (const arg of node.args) collectWindows(arg, out);
       return;
     case "lambda":
@@ -5618,6 +5690,7 @@ function collectAggLeaves(node: Node, out: Extract<Node, { kind: "agg" }>[]): vo
       if (node.otherwise) collectAggLeaves(node.otherwise, out);
       return;
     case "builtin":
+    case "geo":
       for (const arg of node.args) collectAggLeaves(arg, out);
       return;
     case "lambda":
@@ -6705,7 +6778,9 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
                 branches: n.branches.map(([w, th]) => [rewriteJoinCol(w), rewriteJoinCol(th)] as const),
                 otherwise: n.otherwise ? rewriteJoinCol(n.otherwise) : null,
               };
-            case "builtin": return { ...n, args: n.args.map(rewriteJoinCol) };
+            case "builtin":
+            case "geo":
+              return { ...n, args: n.args.map(rewriteJoinCol) };
             case "lambda": return { ...n, body: rewriteJoinCol(n.body) };
             default: return n;
           }
@@ -7152,6 +7227,7 @@ function localRestrictAgg(expr: Ex, pred: Ex): Ex {
       case "as":
         return Object.freeze({ ...node, arg: walk(node.arg) });
       case "builtin":
+      case "geo":
         return Object.freeze({ ...node, args: Object.freeze(node.args.map(walk)) });
       case "dictGet":
         return Object.freeze({

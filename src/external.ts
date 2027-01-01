@@ -2,12 +2,14 @@
 import type { ResultColumn, SchemaSpec, Table as ResultTable } from "../spec/contracts.ts";
 import { typeText } from "./classify.ts";
 import { inferInlineSpecs } from "./connect.ts";
-import { parseDtype } from "./dtype.ts";
+import { isValidUtf8, parseDtype } from "./dtype.ts";
 import { fail } from "./errors.ts";
 import { Fr, isFrame, sourceFrame } from "./frame.ts";
 import { encodeJsonEachRow, isResultTable, validateAndPackRows } from "./insert.ts";
 import { typeOf } from "./load.ts";
 import { hash128 } from "./plan.ts";
+import { unwrapDtype } from "./result.ts";
+import { encodeRowBinary } from "./rowbinary.ts";
 import { isTypeSpec, resolveSchemaSpec } from "./rows.ts";
 import { localFrameData, registerLocalFrameData } from "./semantics.ts";
 import { getExternalTableNode, quote, registerExternalPartTable, registerExternalTableNode, userName, type ExternalTablePart } from "./sql.ts";
@@ -18,7 +20,29 @@ const ENC = new TextEncoder();
 export const JOIN_LOCAL_OPTS =
   "how kind schema name suffix nullsEqual where select expect validate knownAt recordedAt time direction allowExact tolerance tieBreak validateMatch maxExternalBytes maxExternalRows";
 
-/** Build an external table `Fr` backed by an encoded `JSONEachRow` payload + local `Table`. */
+function needsRowBinaryExternal(tbl: ResultTable, info: readonly ResultColumn[]): boolean {
+  for (let c = 0; c < info.length; c++) {
+    const base = unwrapDtype(info[c]!.dtype);
+    if (base.kind === "geo") return true;
+    if (base.kind === "string") {
+      const col = tbl.col(info[c]!.name as never);
+      const st = col.storage;
+      if (st.kind === "utf8") {
+        if (st.bytes.byteLength > 0 && !isValidUtf8(st.bytes)) return true;
+      } else if (st.kind === "dictionary" && st.dictionary.kind === "utf8") {
+        if (st.dictionary.bytes.byteLength > 0 && !isValidUtf8(st.dictionary.bytes)) return true;
+      } else {
+        for (let r = 0; r < tbl.numRows; r++) {
+          const b = col.getBytes(r);
+          if (b && b.byteLength > 0 && !isValidUtf8(b)) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/** Build an external table `Fr` backed by an encoded `JSONEachRow` (or lossless `RowBinary`) payload + local `Table`. */
 export function buildExternalTable(name: string | undefined, raw: unknown, schema?: SchemaSpec, rawOpts?: unknown): Fr {
   const o = rawOpts === undefined ? {} : given(rawOpts, "externalTable", "maxExternalBytes", "maxExternalRows");
   const maxB = o["maxExternalBytes"] === undefined ? undefined : validateExternalCap(o["maxExternalBytes"], "maxExternalBytes");
@@ -61,15 +85,17 @@ export function buildExternalTable(name: string | undefined, raw: unknown, schem
     arrs = p.normalizedCols;
   }
 
-  const body = encodeJsonEachRow(names, arrs, rawLen, info.map((c) => c.dtype));
+  const useRowBinary = needsRowBinaryExternal(tbl, info);
+  const format = useRowBinary ? "RowBinary" : "JSONEachRow";
+  const body = useRowBinary ? encodeRowBinary(tbl) : encodeJsonEachRow(names, arrs, rawLen, info.map((c) => c.dtype));
   const structure = info.map((c) => `${quote(c.name)} ${c.typeText}`).join(", ");
-  const hdr = ENC.encode(`${structure}\0`);
+  const hdr = ENC.encode(`${structure}\0${useRowBinary ? "RowBinary\0" : ""}`);
   const buf = new Uint8Array(hdr.byteLength + body.byteLength);
   buf.set(hdr);
   buf.set(body, hdr.byteLength);
   const hash = hash128(buf);
   const extName = name === undefined ? `ext_${hash.slice(0, 12)}` : validateExternalTableName(name);
-  const part: ExternalTablePart = Object.freeze({ name: extName, structure, format: "JSONEachRow", body, rowCount: rawLen, hash });
+  const part: ExternalTablePart = Object.freeze({ name: extName, structure, format, body, rowCount: rawLen, hash });
   checkExternalBudgets([part], maxB, maxR);
   registerExternalPartTable(part, tbl);
 

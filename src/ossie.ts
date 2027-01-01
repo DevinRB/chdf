@@ -338,6 +338,8 @@ function chTypeToOssieDatatype(typeText: string | undefined, dtype?: ChDtype): s
         return "MAP";
       case "json":
         return "JSON";
+      case "geo":
+        return dtype.geo.toUpperCase();
       default:
         break;
     }

@@ -1198,6 +1198,11 @@ function emitExpr(node: Node, env: ColEnv, ctx: EmitterCtx): string {
         "E-CAPABILITY",
         `emitFelderaSql() refuses dictGet(${JSON.stringify(node.dictionary)}, ${JSON.stringify(node.attribute)}): ClickHouse dictionaries have no ANSI/Feldera equivalent.`,
       );
+    case "geo":
+      fail(
+        "E-CAPABILITY",
+        `emitFelderaSql() refuses geo.${node.op}(): ClickHouse geospatial/H3 functions have no ANSI/Feldera SQL equivalent.`,
+      );
     case "call":
     case "aggCall":
       fail(

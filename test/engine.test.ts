@@ -11186,7 +11186,7 @@ test("L4, L5, L8/wire, L9 [fixture]: native JSON & nested Array/Map/Tuple JSON, 
         assert.equal((arrowRes.col("mp").get(1) as Map<string, string>).size, 0);
         assert.deepEqual(arrowRes.col("tup").get(0), [10, '{"t":1}']);
         assert.deepEqual(arrowRes.col("ntup").get(0), [10, '{"t":1}']);
-        assert.equal(arrowRes.col("pt").get(0), "(1.5,2.5)");
+        assert.deepEqual(arrowRes.col("pt").get(0), [1.5, 2.5]);
         assert.equal(arrowRes.col("vr").get(0), "hello");
         assert.equal(arrowRes.col("vr").get(1), "99");
         assert.equal(arrowRes.col("dy").get(0), "dyn1");

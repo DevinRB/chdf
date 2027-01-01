@@ -363,7 +363,7 @@
     "erfc": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [], "result": "FloatOf<T>", "nullable": "receiver"}],
     "coalesce": [
       {
-        "receivers": ["bool", "int", "float", "decimal", "string", "enum", "date", "time", "uuid", "ip", "array", "map", "json", "tuple", "opaque"],
+        "receivers": ["bool", "int", "float", "decimal", "string", "enum", "date", "time", "uuid", "ip", "array", "map", "json", "tuple", "geo", "h3", "opaque"],
         "args": [
           {"name": "first", "type": "First & CoalesceArg<K, T, T1>"},
           {"name": "rest", "type": "Rest & readonly [CoalesceArg<K, T, T2>?, ...CoalesceArg<K, T>[]]", "optional": true}
@@ -375,7 +375,7 @@
     ],
     "greatest": [
       {
-        "receivers": ["int", "float", "decimal", "string", "date", "time"],
+        "receivers": ["int", "float", "decimal", "string", "date", "time", "h3"],
         "args": [{"name": "first", "type": "First & OrderArg<K, T, T1>"}, {"name": "rest", "type": "Rest & readonly [OrderArg<K, T, T2>?, ...OrderArg<K, T>[]]", "optional": true}],
         "options": [],
         "result": "T extends TInt ? CommonNumUnion<T, T1 | T2> : T",
@@ -384,7 +384,7 @@
     ],
     "least": [
       {
-        "receivers": ["int", "float", "decimal", "string", "date", "time"],
+        "receivers": ["int", "float", "decimal", "string", "date", "time", "h3"],
         "args": [{"name": "first", "type": "First & OrderArg<K, T, T1>"}, {"name": "rest", "type": "Rest & readonly [OrderArg<K, T, T2>?, ...OrderArg<K, T>[]]", "optional": true}],
         "options": [],
         "result": "T extends TInt ? CommonNumUnion<T, T1 | T2> : T",
@@ -393,7 +393,7 @@
     ],
     "nullIf": [
       {
-        "receivers": ["bool", "int", "float", "decimal", "string", "enum", "date", "time", "uuid", "ip", "array", "map", "json", "tuple", "opaque"],
+        "receivers": ["bool", "int", "float", "decimal", "string", "enum", "date", "time", "uuid", "ip", "array", "map", "json", "tuple", "geo", "h3", "opaque"],
         "args": [{"name": "sentinel", "type": "NullIfSentinel<T>"}],
         "options": [],
         "result": "T",
@@ -402,7 +402,7 @@
     ],
     "clamp": [
       {
-        "receivers": ["int", "float", "decimal", "string", "date", "time"],
+        "receivers": ["int", "float", "decimal", "string", "date", "time", "h3"],
         "args": [{"name": "lo", "type": "Lit<T> | RequiredPlaceholder"}, {"name": "hi", "type": "Lit<T> | RequiredPlaceholder"}],
         "options": [],
         "result": "T",
@@ -411,7 +411,7 @@
     ],
     "tryCast": [
       {
-        "receivers": ["bool", "int", "float", "decimal", "string", "enum", "date", "time", "uuid", "ip", "array", "map", "json", "tuple", "opaque"],
+        "receivers": ["bool", "int", "float", "decimal", "string", "enum", "date", "time", "uuid", "ip", "array", "map", "json", "tuple", "geo", "h3", "opaque"],
         "args": [],
         "options": [{"name": "type", "type": "TypeSpec<U, boolean>", "positional": true}],
         "result": "U",

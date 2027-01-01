@@ -31,11 +31,11 @@ const under = (heading: string): string[] => {
 };
 
 /**
- * Measured guide size baselines for open question O-19 (decisions 0012, 0022, 0037, 0047, 0091, 0100, 0192, 0193, 0225, 0226, 0244, 0245).
+ * Measured guide size baselines for open question O-19 (decisions 0012, 0022, 0037, 0047, 0091, 0100, 0192, 0193, 0225, 0226, 0244, 0245, 0258).
  * Tracks both the standalone `chdf/guide` bundle and its incremental cost when imported alongside core `chdf`.
  * Re-measure with `npm run guide -- --size` when intentional DSL growth exceeds TOLERANCE.
  */
-const MEASURED = { chars: 139_319, gzip: 41_876, entry: 56_178, besideCore: 55_904 };
+const MEASURED = { chars: 152_645, gzip: 46_289, entry: 61_446, besideCore: 61_192 };
 const TOLERANCE = 0.1;
 
 test("§3.2: guide() documents every verb in verbs.json with schema, order, explanation, and role effects", () => {
@@ -106,7 +106,7 @@ test("§3.2: guide() lists every law and semantic rule verbatim from LAWS.md", (
 
 test("§3.2: guide() documents every error and advisory code in errors.json with trigger and fix", () => {
   const { codes } = file<ErrorsFile>("errors.json");
-  assert.equal(Object.keys(codes).length, 51);
+  assert.equal(Object.keys(codes).length, 53);
   for (const [code, entry] of Object.entries(codes)) {
     const line = under("Codes").find((l) => l.startsWith(`${code}. `));
     assert.ok(line?.includes(entry.when) && line.endsWith(` Fix: ${entry.fix}`), `${code}: ${line}`);
@@ -178,7 +178,7 @@ test("§14: guide() dynamically reflects changes to every spec/data/ JSON file",
       { name: "verbs.json", from: '"name": "distinct"', to: '"name": "unique"', gone: "distinct: same; order none.", there: "unique: same; order none." },
       { name: "errors.json", from: "Use one of the values allowed by the column's type.", to: "Pick a listed value.", gone: "Fix: Use one of the values allowed by the column's type.", there: "E-VALUE. A literal or bound parameter outside a closed domain (S25). Fix: Pick a listed value." },
       { name: "rules.json", from: "NULL is a group key and forms a group", to: "NULL is a group key", gone: "S5. NULL is a group key and forms a group", there: "S5. NULL is a group key, unless" },
-      { name: "types.json", from: '"uuid": ["any", ', to: '"uuid": ["any", "between", ', gone: "uuid, ip: nothing more", there: "uuid: between" },
+      { name: "types.json", from: '"uuid": ["any", ', to: '"uuid": ["any", "between", ', gone: "uuid, ip, geo: nothing more", there: "uuid: between" },
       { name: "signatures.json", from: `"version": "${(JSON.parse(read("package.json")) as { version: string }).version}"`, to: '"version": "9.9.9"', gone: `chdf v${(JSON.parse(read("package.json")) as { version: string }).version}`, there: "chdf v9.9.9" },
       { name: "docs.json", from: "Weighted average `sum(x * w) / sum(w)` over rows where both value and weight are non-NULL.", to: "Custom weighted mean test.", gone: "Weighted average `sum(x * w) / sum(w)`", there: "Custom weighted mean test." },
     ];

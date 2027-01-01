@@ -1382,7 +1382,7 @@ test("L4, L8, S15 [fixture]: connectLocal() executes query.wireSql for Variant/P
     assert.equal((arrowTbl.col("mp").get(0) as Map<string, string>).get("k1"), '{"m":10}');
     assert.deepEqual(arrowTbl.col("tup").get(0), [10, '{"t":1}']);
     assert.deepEqual(arrowTbl.col("ntup").get(0), [10, '{"t":1}']);
-    assert.equal(arrowTbl.col("pt").get(0), "(1.5,2.5)");
+    assert.deepEqual(arrowTbl.col("pt").get(0), [1.5, 2.5]);
     assert.equal(arrowTbl.col("vr").get(0), "hello");
     assert.equal(arrowTbl.col("vr").get(1), "42");
     assert.equal(arrowTbl.col("dy").get(0), "dyn1");

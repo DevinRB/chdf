@@ -3439,7 +3439,16 @@ export function buildConnection(
               const found = pulled.tables.find((tb) => tb.database === dbStr && tb.table === tblStr);
               if (!found) fail("E-NAME", `Table ${dbStr}.${tblStr} was not found on the server.`);
               openedTableInfos.set(`${found.database}.${found.table}`, found);
-              let subSnap: CatalogSnapshot = pulled;
+              let subSnap: CatalogSnapshot = curSnapshot?.dictionaries.length
+                ? {
+                    ...pulled,
+                    dictionaries: [
+                      ...new Map(
+                        [...curSnapshot.dictionaries, ...pulled.dictionaries].map((d) => [`${d.database}.${d.name}`, d] as const),
+                      ).values(),
+                    ],
+                  }
+                : pulled;
               let subCat = buildCatalog(subSnap, roles ? { roles } : undefined) as Catalog;
               let opened = (subCat.db as unknown as Record<string, Record<string, Table>>)[dbStr]![tblStr]!;
               const maxTables = baseBudget.discoveryTables ?? DEFAULT_DISCOVERY_TABLES;
@@ -3448,7 +3457,7 @@ export function buildConnection(
                 try {
                   const obs = await observeOneTable(new Table(opened.database, opened.table, opened.cols, exec), found);
                   if (obs.length) {
-                    subSnap = { ...pulled, observations: obs };
+                    subSnap = { ...subSnap, observations: obs };
                     subCat = buildCatalog(subSnap, roles ? { roles } : undefined) as Catalog;
                     opened = (subCat.db as unknown as Record<string, Record<string, Table>>)[dbStr]![tblStr]!;
                   }

@@ -18,7 +18,7 @@ import type {
   ResultColumn,
   SemanticModel,
 } from "../spec/contracts.ts";
-import { parseDtype } from "./dtype.ts";
+import { geoWireDtype, parseDtype } from "./dtype.ts";
 import { fail } from "./errors.ts";
 
 const SCHEMA_2020_12 = "https://json-schema.org/draft/2020-12/schema";
@@ -129,6 +129,25 @@ function dtypeToJsonSchema(
         return { type: "array", prefixItems: elements, items: false, minItems: elements.length, maxItems: elements.length };
       }
       return { type: "array", items: elements, additionalItems: false, minItems: elements.length, maxItems: elements.length };
+    }
+    case "geo": {
+      if (cur.geo === "Geometry") {
+        return {
+          anyOf: [
+            {
+              type: "object",
+              properties: {
+                type: { type: "string", enum: ["Point", "Ring", "LineString", "MultiPoint", "MultiLineString", "Polygon", "MultiPolygon"] },
+                coordinates: { type: "array" },
+              },
+              required: ["type", "coordinates"],
+              additionalProperties: false,
+            },
+            { type: "null" },
+          ],
+        };
+      }
+      return dtypeToJsonSchema(geoWireDtype(cur.geo), mode, bigintAsString, draft);
     }
     case "json":
       return { type: "object" };

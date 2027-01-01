@@ -11,7 +11,7 @@ import type {
   ResultMeta,
   Table,
 } from "../spec/contracts.ts";
-import { civilDate, formatDecimal, formatIpv4, formatIpv6Bytes, formatUuidBytes, instantWire, parseDtype, splitTopLevel } from "./dtype.ts";
+import { GEO_VARIANT_BRANCHES, civilDate, formatDecimal, formatIpv4, formatIpv6Bytes, formatUuidBytes, geoWireDtype, instantWire, parseDtype, splitTopLevel } from "./dtype.ts";
 import { fail } from "./errors.ts";
 import { failResultRowsBudget } from "./http-wire.ts";
 import {
@@ -561,6 +561,92 @@ function createRowBinaryCore(onUnderflow: (why: string) => never) {
       };
     }
 
+    if (dtype.kind === "geo") {
+      if (dtype.geo !== "Geometry") {
+        return makeReader(geoWireDtype(dtype.geo), typeStr);
+      }
+      const branches = GEO_VARIANT_BRANCHES;
+      const children = branches.map((g) => makeReader(geoWireDtype(g), `${typeStr}<${g}>`));
+      const branchCounts = new Int32Array(branches.length);
+      const savedBranchCounts = new Int32Array(branches.length);
+      let tags = new Uint8Array(256);
+      let branchRows = new Int32Array(256);
+      let n = 0;
+      let savedN = 0;
+      const ensure = () => {
+        if (n >= tags.length) {
+          tags = grow(tags, n + 1);
+          branchRows = grow(branchRows, n + 1);
+        }
+      };
+      return {
+        r() {
+          if (p >= end) onUnderflow(`${typeStr} variant discriminator`);
+          const tag = bytes[p++]!;
+          ensure();
+          if (tag === 255) {
+            tags[n] = 255;
+            branchRows[n] = -1;
+            n++;
+            return;
+          }
+          if (tag >= branches.length) truncated(`invalid Geometry variant discriminator ${tag} in ${typeStr}`);
+          children[tag]!.r();
+          tags[n] = tag;
+          branchRows[n] = branchCounts[tag]!;
+          branchCounts[tag]!++;
+          n++;
+        },
+        z() {
+          ensure();
+          tags[n] = 255;
+          branchRows[n] = -1;
+          n++;
+        },
+        mark() {
+          savedN = n;
+          savedBranchCounts.set(branchCounts);
+          for (const c of children) c.mark();
+        },
+        rollback() {
+          n = savedN;
+          branchCounts.set(savedBranchCounts);
+          for (const c of children) c.rollback();
+        },
+        finish(count) {
+          const fins = children.map((c, i) => c.finish(branchCounts[i]!));
+          const finalTags = tags.slice(0, count);
+          const finalBranchRows = branchRows.slice(0, count);
+          let nullCount = 0;
+          let validity: Uint8Array | undefined;
+          for (let i = 0; i < count; i++) {
+            if (finalTags[i] === 255) nullCount++;
+          }
+          if (nullCount > 0) {
+            validity = new Uint8Array((count + 7) >> 3);
+            for (let i = 0; i < count; i++) {
+              if (finalTags[i] !== 255) validity[i >> 3]! |= 1 << (i & 7);
+            }
+          }
+          const extraBuffers = collectBuffers(fins, [finalTags.buffer as ArrayBuffer, finalBranchRows.buffer as ArrayBuffer]);
+          return {
+            storage: { kind: "nested" },
+            ...(validity ? { validity } : {}),
+            nullCount,
+            extraBuffers,
+            readValue: (row) => {
+              const tag = finalTags[row]!;
+              if (tag === 255) return null;
+              return Object.freeze({
+                type: branches[tag]!,
+                coordinates: fins[tag]!.readValue(finalBranchRows[row]!),
+              });
+            },
+          };
+        },
+      };
+    }
+
     if (dtype.kind === "tuple") {
       const children = dtype.elements.map((el, idx) => makeReader(el.dtype, `${typeStr}[${idx}]`));
       return {
@@ -843,4 +929,222 @@ export function decodeRowBinary(
   const drift = computeSchemaDrift(expected, actualCols);
   const finalMeta: ResultMeta = drift ? { ...meta, schemaDrift: drift } : meta;
   return new TableImpl(decoded.rows, decoded.columns, finalMeta) as unknown as Table;
+}
+
+const RB_GEO_TAG = new Map<string, number>(GEO_VARIANT_BRANCHES.map((g, i) => [g, i]));
+
+/** Encode a `Table` into lossless ClickHouse `RowBinary` (or `RowBinaryWithNamesAndTypes`) payload bytes. */
+export function encodeRowBinary(table: Table, options?: { readonly withNamesAndTypes?: boolean }): Uint8Array {
+  const numRows = table.numRows;
+  const cols = table.columns.map((c) => ({ info: c, col: table.col(c.name as never) as unknown as { get(r: number): unknown; getBytes?(r: number): Uint8Array | null } }));
+  let buf = new Uint8Array(Math.max(256, numRows * cols.length * 8));
+  let pos = 0;
+  let dv = new DataView(buf.buffer);
+  const enc = (utf8Enc ??= new TextEncoder());
+
+  const ensure = (extra: number): void => {
+    if (pos + extra <= buf.length) return;
+    let next = buf.length || 256;
+    while (next < pos + extra) next *= 2;
+    const grown = new Uint8Array(next);
+    grown.set(buf.subarray(0, pos));
+    buf = grown;
+    dv = new DataView(buf.buffer);
+  };
+  const writeU8 = (v: number): void => { ensure(1); buf[pos++] = v & 0xff; };
+  const writeLeb = (n: number): void => {
+    let v = n >>> 0;
+    while (v >= 0x80) { writeU8((v & 0x7f) | 0x80); v >>>= 7; }
+    writeU8(v);
+  };
+  const writeBytes = (b: Uint8Array): void => { ensure(b.byteLength); buf.set(b, pos); pos += b.byteLength; };
+  const writeWide = (val: bigint, bits: 128 | 256): void => {
+    const limbs = bits === 128 ? 2 : 4;
+    ensure(limbs * 8);
+    let u = BigInt.asUintN(bits, val);
+    for (let i = 0; i < limbs; i++) {
+      dv.setBigUint64(pos, BigInt.asUintN(64, u), true);
+      pos += 8;
+      u >>= 64n;
+    }
+  };
+  const writeUuidRb = (uuid: string): void => {
+    const be = new Uint8Array(16);
+    let idx = 0;
+    for (let i = 0; i < uuid.length && idx < 16; i++) {
+      if (uuid.charCodeAt(i) === 45) continue;
+      be[idx++] = parseInt(uuid.slice(i, i + 2), 16);
+      i++;
+    }
+    ensure(16);
+    for (let i = 0; i < 8; i++) buf[pos + i] = be[7 - i]!;
+    for (let i = 0; i < 8; i++) buf[pos + 8 + i] = be[15 - i]!;
+    pos += 16;
+  };
+  const writeIpv4Rb = (ip: string): void => {
+    const p = ip.split(".");
+    const u = (((Number(p[0]) & 255) << 24) | ((Number(p[1]) & 255) << 16) | ((Number(p[2]) & 255) << 8) | (Number(p[3]) & 255)) >>> 0;
+    ensure(4); dv.setUint32(pos, u, true); pos += 4;
+  };
+  const writeIpv6Rb = (raw: string): void => {
+    const [left, right] = raw.split("::");
+    const expand = (s: string | undefined): number[] => {
+      if (!s) return [];
+      const out: number[] = [];
+      for (const part of s.split(":")) {
+        if (part.includes(".")) {
+          const q = part.split(".").map(Number);
+          out.push(((q[0]! & 255) << 8) | (q[1]! & 255), ((q[2]! & 255) << 8) | (q[3]! & 255));
+        } else if (part) out.push(parseInt(part, 16));
+      }
+      return out;
+    };
+    const l = expand(left);
+    const r = right !== undefined ? expand(right) : [];
+    const pad = Math.max(0, 8 - l.length - r.length);
+    ensure(16);
+    let g = 0;
+    for (const v of l) { buf[pos + g * 2] = (v >>> 8) & 255; buf[pos + g * 2 + 1] = v & 255; g++; }
+    for (let k = 0; k < pad && g < 8; k++, g++) { buf[pos + g * 2] = 0; buf[pos + g * 2 + 1] = 0; }
+    for (const v of r) { buf[pos + g * 2] = (v >>> 8) & 255; buf[pos + g * 2 + 1] = v & 255; g++; }
+    pos += 16;
+  };
+
+  const writeVal = (d: ChDtype, v: unknown, rawBytes?: Uint8Array | null): void => {
+    if (d.kind === "lowCardinality" || d.kind === "simpleAggregateFunction") {
+      writeVal(d.inner, v, rawBytes);
+      return;
+    }
+    if (d.kind === "nullable") {
+      if (v === null || v === undefined) { writeU8(1); return; }
+      writeU8(0);
+      writeVal(d.inner, v, rawBytes);
+      return;
+    }
+    switch (d.kind) {
+      case "bool": writeU8(v ? 1 : 0); return;
+      case "int": {
+        if (d.bits === 8) { ensure(1); if (d.signed) dv.setInt8(pos, Number(v)); else dv.setUint8(pos, Number(v)); pos += 1; return; }
+        if (d.bits === 16) { ensure(2); if (d.signed) dv.setInt16(pos, Number(v), true); else dv.setUint16(pos, Number(v), true); pos += 2; return; }
+        if (d.bits === 32) { ensure(4); if (d.signed) dv.setInt32(pos, Number(v), true); else dv.setUint32(pos, Number(v), true); pos += 4; return; }
+        if (d.bits === 64) { ensure(8); if (d.signed) dv.setBigInt64(pos, BigInt(v as bigint | number), true); else dv.setBigUint64(pos, BigInt(v as bigint | number), true); pos += 8; return; }
+        writeWide(BigInt(v as bigint | number), d.bits as 128 | 256);
+        return;
+      }
+      case "float":
+        if (d.bits === 32) { ensure(4); dv.setFloat32(pos, Number(v), true); pos += 4; return; }
+        ensure(8); dv.setFloat64(pos, Number(v), true); pos += 8; return;
+      case "decimal": {
+        const unscaled = (v as { readonly unscaled: bigint }).unscaled;
+        if (d.precision <= 9) { ensure(4); dv.setInt32(pos, Number(unscaled), true); pos += 4; return; }
+        if (d.precision <= 18) { ensure(8); dv.setBigInt64(pos, unscaled, true); pos += 8; return; }
+        writeWide(unscaled, d.precision <= 38 ? 128 : 256);
+        return;
+      }
+      case "date": {
+        const days = typeof v === "number" ? v : (v as { readonly days: number }).days;
+        if (d.wide) { ensure(4); dv.setInt32(pos, days, true); pos += 4; }
+        else { ensure(2); dv.setUint16(pos, days, true); pos += 2; }
+        return;
+      }
+      case "datetime": {
+        const ticks = typeof v === "bigint" ? v : (v as { readonly ticks: bigint }).ticks;
+        ensure(4); dv.setUint32(pos, Number(ticks), true); pos += 4; return;
+      }
+      case "datetime64": {
+        const ticks = typeof v === "bigint" ? v : (v as { readonly ticks: bigint }).ticks;
+        ensure(8); dv.setBigInt64(pos, ticks, true); pos += 8; return;
+      }
+      case "enum": {
+        const found = d.members.find(([l]) => l === v);
+        const code = found ? found[1] : Number(v);
+        if (d.bits === 8) { ensure(1); dv.setInt8(pos, code); pos += 1; }
+        else { ensure(2); dv.setInt16(pos, code, true); pos += 2; }
+        return;
+      }
+      case "uuid": writeUuidRb(String(v)); return;
+      case "ipv4": writeIpv4Rb(String(v)); return;
+      case "ipv6": writeIpv6Rb(String(v)); return;
+      case "string": {
+        const b = rawBytes ?? (v instanceof Uint8Array ? v : enc.encode(String(v ?? "")));
+        if (d.fixed !== undefined) {
+          ensure(d.fixed);
+          const copyLen = Math.min(b.byteLength, d.fixed);
+          buf.set(b.subarray(0, copyLen), pos);
+          if (copyLen < d.fixed) buf.fill(0, pos + copyLen, pos + d.fixed);
+          pos += d.fixed;
+          return;
+        }
+        writeLeb(b.byteLength);
+        writeBytes(b);
+        return;
+      }
+      case "geo": {
+        if (d.geo !== "Geometry") {
+          writeVal(geoWireDtype(d.geo), v);
+          return;
+        }
+        if (v === null || v === undefined) { writeU8(255); return; }
+        const g = v as { readonly type: string; readonly coordinates: unknown };
+        const tag = RB_GEO_TAG.get(g.type);
+        if (tag === undefined) fail("E-TYPE", `Unsupported Geometry tag ${JSON.stringify(g.type)}.`);
+        writeU8(tag);
+        writeVal(geoWireDtype(GEO_VARIANT_BRANCHES[tag]!), g.coordinates);
+        return;
+      }
+      case "array": {
+        const arr = (v ?? []) as readonly unknown[];
+        writeLeb(arr.length);
+        for (let i = 0; i < arr.length; i++) writeVal(d.item, arr[i]);
+        return;
+      }
+      case "map": {
+        const entries = v instanceof Map ? [...v.entries()] : Object.entries((v ?? {}) as Record<string, unknown>);
+        writeLeb(entries.length);
+        for (const [mk, mv] of entries) { writeVal(d.key, mk); writeVal(d.value, mv); }
+        return;
+      }
+      case "tuple": {
+        const items = v as readonly unknown[];
+        for (let i = 0; i < d.elements.length; i++) writeVal(d.elements[i]!.dtype, items[i]);
+        return;
+      }
+      default: {
+        const b = rawBytes ?? enc.encode(typeof v === "string" ? v : JSON.stringify(v ?? ""));
+        writeLeb(b.byteLength);
+        writeBytes(b);
+        return;
+      }
+    }
+  };
+
+  if (options?.withNamesAndTypes) {
+    writeLeb(cols.length);
+    for (const { info } of cols) {
+      const b = enc.encode(info.name);
+      writeLeb(b.byteLength);
+      writeBytes(b);
+    }
+    for (const { info } of cols) {
+      const b = enc.encode(info.typeText);
+      writeLeb(b.byteLength);
+      writeBytes(b);
+    }
+  }
+
+  for (let r = 0; r < numRows; r++) {
+    for (let c = 0; c < cols.length; c++) {
+      const { info, col } = cols[c]!;
+      const base = info.dtype;
+      let inner = base;
+      while (inner.kind === "nullable" || inner.kind === "lowCardinality" || inner.kind === "simpleAggregateFunction") inner = inner.inner;
+      if (inner.kind === "string" && col.getBytes) {
+        const rb = col.getBytes(r);
+        writeVal(base, rb === null ? null : rb, rb);
+      } else {
+        writeVal(base, col.get(r));
+      }
+    }
+  }
+  return buf.slice(0, pos);
 }

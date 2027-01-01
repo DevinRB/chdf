@@ -2,14 +2,14 @@
 // the compiler share. The static types live in spec/contracts.ts; this file is
 // what they mean at run time. It is a first cut of the type table (spec §6.1).
 
-import type { Duration, TJson, TypeSpec, ValidType } from "../spec/contracts.ts";
+import type { Duration, GeoKind, TJson, TypeSpec, ValidType } from "../spec/contracts.ts";
 import { illFormed, typeText } from "./classify.ts";
 import { fail } from "./errors.ts";
 import { strict } from "./takes.ts";
 
 export type Kind =
   | "bool" | "int" | "float" | "decimal" | "string" | "enum" | "date" | "time"
-  | "uuid" | "ip" | "array" | "map" | "json" | "tuple" | "opaque" | "any";
+  | "uuid" | "ip" | "geo" | "h3" | "array" | "map" | "json" | "tuple" | "opaque" | "any";
 
 /** What the builder and the compiler know about a value's type. */
 export interface RType {
@@ -17,13 +17,17 @@ export interface RType {
   readonly nullable: boolean;
   /** The server type with `Nullable` and `LowCardinality` removed: the type of a parameter beside it (S25). */
   readonly text: string;
-  /** Integers. */
+  /** Integers and `H3Index`. */
   readonly bits?: number;
   readonly signed?: boolean;
   /** Decimals. */
   readonly scale?: number;
   /** `DateTime` is 0. */
   readonly precision?: number;
+  /** Native ClickHouse geo type name when `kind === "geo"`. */
+  readonly geo?: GeoKind;
+  /** Nominal scheme brand on branded types (for example `"h3"` on `t.H3Index`). */
+  readonly brand?: string;
   /** A closed domain (spec §4.2): Enum labels. */
   readonly labels?: readonly string[];
   /** A declared list (spec §4.2), in canonical text: suggested values. They complete, they advise, and they never restrict. */
@@ -137,6 +141,16 @@ const specs = {
   UUID: spec("UUID", { kind: "uuid" }),
   IPv4: spec("IPv4", { kind: "ip" }),
   IPv6: spec("IPv6", { kind: "ip" }),
+  Point: spec("Point", { kind: "geo", geo: "Point" }),
+  Ring: spec("Ring", { kind: "geo", geo: "Ring" }),
+  LineString: spec("LineString", { kind: "geo", geo: "LineString" }),
+  MultiPoint: spec("MultiPoint", { kind: "geo", geo: "MultiPoint" }),
+  MultiLineString: spec("MultiLineString", { kind: "geo", geo: "MultiLineString" }),
+  Polygon: spec("Polygon", { kind: "geo", geo: "Polygon" }),
+  MultiPolygon: spec("MultiPolygon", { kind: "geo", geo: "MultiPolygon" }),
+  Geometry: spec("Geometry", { kind: "geo", geo: "Geometry" }),
+  /** Branded 64-bit H3 hexagonal spatial cell index stored as `UInt64` with identifier scheme `"h3"`. */
+  H3Index: spec("UInt64", { kind: "h3", bits: 64, signed: false, brand: "h3" }, undefined, "h3"),
 
   Decimal(precision: number, scale: number): TypeSpecImpl {
     count(precision, "Decimal precision", 1, 76);
@@ -175,7 +189,7 @@ const specs = {
   },
   Nullable(inner: TypeSpecImpl): TypeSpecImpl {
     if (inner.rt.nullable) fail("E-TYPE", "The server has no Nullable(Nullable(T)).");
-    if (inner.rt.kind === "array" || inner.rt.kind === "map" || inner.rt.kind === "tuple" || inner.rt.kind === "json") fail("E-TYPE", `The server has no Nullable(${inner.text}).`);
+    if (inner.rt.kind === "array" || inner.rt.kind === "map" || inner.rt.kind === "tuple" || inner.rt.kind === "json" || inner.rt.kind === "geo") fail("E-TYPE", `The server has no Nullable(${inner.text}).`);
     return freezeSpec({ ...inner, text: `Nullable(${inner.text})`, rt: Object.freeze({ ...inner.rt, nullable: true }) });
   },
   /** Changes storage, not values: the client type is the inner one. */
@@ -303,9 +317,9 @@ export function tupleHasNullable(rt: RType): boolean {
   return rt.elements.some((el) => el.nullable || tupleHasNullable(el));
 }
 
-/** True when `rt` is a float or a composite (`Array`, `Map`, `Tuple`) containing a float anywhere inside. */
+/** True when `rt` is a float or a composite (`Array`, `Map`, `Tuple`, geo) containing a float anywhere inside. */
 export function containsFloat(rt: RType): boolean {
-  if (rt.kind === "float") return true;
+  if (rt.kind === "float" || rt.kind === "geo") return true;
   if (rt.kind === "array") return rt.item !== undefined && containsFloat(rt.item);
   if (rt.kind === "map") return (rt.key !== undefined && containsFloat(rt.key)) || (rt.item !== undefined && containsFloat(rt.item));
   if (rt.kind === "tuple") return rt.elements !== undefined && rt.elements.some(containsFloat);
@@ -322,12 +336,13 @@ export function comparable(a: RType, b: RType): boolean {
   if (a.kind === "array" && b.kind === "array") return !a.item || !b.item || comparable(a.item, b.item);
   if (a.kind === "map" && b.kind === "map") return !a.key || !b.key || !a.item || !b.item || (comparable(a.key, b.key) && comparable(a.item, b.item));
   if (a.kind === "tuple" && b.kind === "tuple") return !a.elements || !b.elements || (a.elements.length === b.elements.length && a.elements.every((el, i) => comparable(el, b.elements![i]!)));
+  if (a.kind === "geo" && b.kind === "geo") return a.geo === b.geo;
   if (a.kind === b.kind) return true;
   return /^(int (float|decimal)|(float|decimal) int|string enum|enum string)$/.test(`${a.kind} ${b.kind}`);
 }
 
 /** The kinds a key of a join may have: those a server compares, as a key, as `eq` does, a float once it is normalized. */
-const KEY_KINDS = /^(bool|int|float|decimal|string|enum|date|time|uuid|ip)$/;
+const KEY_KINDS = /^(bool|int|float|decimal|string|enum|date|time|uuid|ip|h3)$/;
 
 /**
  * The narrowest integer type that holds every value of two integer types, which is exact; nothing for an unsigned integer of 256
@@ -382,9 +397,9 @@ const fixed = (rt: RType): boolean => rt.text.startsWith("FixedString");
 export function joinKeys(a: RType, b: RType): readonly [KeyForm, KeyForm] | string {
   const ONE_TYPE = "Join on keys of one type: bring one side to the other's type before the join.";
   // A server joins an array, a map or a tuple by its bits, where eq compares what it holds: 0 and -0, NaN (S27, decision 0094).
-  if (!KEY_KINDS.test(a.kind) || !KEY_KINDS.test(b.kind)) return a.text === b.text ? "A server joins an array, a map or a tuple by its bits, where eq compares what it holds (S27): join on scalar keys." : ONE_TYPE;
+  if (!KEY_KINDS.test(a.kind) || !KEY_KINDS.test(b.kind)) return a.kind === b.kind && a.text === b.text ? "A server joins an array, a map or a tuple by its bits, where eq compares what it holds (S27): join on scalar keys." : ONE_TYPE;
   if (a.kind === "float" && b.kind === "float") return [{ as: "float" }, { as: "float" }];
-  if (a.text === b.text) return [IT, IT];
+  if (a.kind === b.kind && a.text === b.text) return [IT, IT];
   const flip = (made: readonly [KeyForm, KeyForm] | string): readonly [KeyForm, KeyForm] | string => (typeof made === "string" ? made : [made[1], made[0]]);
   const kinds = `${a.kind} ${b.kind}`;
   switch (kinds) {
@@ -437,7 +452,7 @@ const intDigits = (rt: RType): number => (rt.bits! <= 8 ? 3 : rt.bits! <= 16 ? 5
 /** Lossless common ClickHouse type holding both keys of a full outer join (S9, decisions 0093, 0094), or refusal guidance. */
 export function fullKeyType(a: RType, b: RType): RType | string {
   const nulls = a.nullable || b.nullable;
-  if (a.text === b.text) return nullable(a, nulls);
+  if (a.kind === b.kind && a.text === b.text) return nullable(a, nulls);
   const kinds = `${a.kind} ${b.kind}`;
   const dec = (p: number, s: number): RType => t.Decimal(p <= 9 ? 9 : p <= 18 ? 18 : p <= 38 ? 38 : 76, s).rt;
   switch (kinds) {
@@ -470,9 +485,9 @@ export function fullKeyType(a: RType, b: RType): RType | string {
   }
 }
 
-/** Whether a type is a non-scalar composite (`Array`, `Map`, `Tuple`, `JSON`) that stays non-nullable with an empty/type default on outer joins (S8, decision 0178). */
+/** Whether a type is a non-scalar composite (`Array`, `Map`, `Tuple`, `JSON`, geo) that stays non-nullable with an empty/type default on outer joins (S8, decision 0178). */
 export const isNonScalarOuter = (rt: RType): boolean =>
-  rt.kind === "array" || rt.kind === "map" || rt.kind === "tuple" || rt.kind === "json";
+  rt.kind === "array" || rt.kind === "map" || rt.kind === "tuple" || rt.kind === "json" || rt.kind === "geo";
 
 /** Output runtime type for a column from an unmatched outer-join side or absent `unionByName` branch (S8, decision 0178). */
 export const outerRt = (rt: RType): RType => (isNonScalarOuter(rt) ? rt : nullable(rt, true));
@@ -480,8 +495,8 @@ export const outerRt = (rt: RType): RType => (isNonScalarOuter(rt) ? rt : nullab
 /** Lossless common ClickHouse type uniting two columns by name (`unionByName`, decision 0178), or a refusal message. */
 export function unionColType(a: RType, b: RType): RType | string {
   if (a.kind === "any" || b.kind === "any") return ANY;
-  if (a.text === b.text && a.text) {
-    return a.kind === "array" || a.kind === "map" ? nullable(a, false) : nullable(a, a.nullable || b.nullable);
+  if (a.kind === b.kind && a.text === b.text && a.text) {
+    return a.kind === "array" || a.kind === "map" || a.kind === "geo" ? nullable(a, false) : nullable(a, a.nullable || b.nullable);
   }
   if (a.kind === "array" && b.kind === "array" && a.item && b.item) {
     const elem = unionColType(a.item, b.item);
@@ -634,7 +649,7 @@ export type FixedTimeDiffUnit = (typeof FIXED_TIME_DIFF_UNITS)[number];
 export type TimeDiffUnit = (typeof TIME_DIFF_UNITS)[number];
 export type UnixTimestampUnit = (typeof UNIX_TIMESTAMP_UNITS)[number];
 export const isCalendarDiffUnit = (unit: string): unit is CalendarDiffUnit => unit === "mo" || unit === "q" || unit === "y";
-export const SCALAR_LIT = /^(bool|int|float|decimal|string|enum|date|time|uuid|ip)$/;
+export const SCALAR_LIT = /^(bool|int|float|decimal|string|enum|date|time|uuid|ip|h3)$/;
 export const isBool = (rt: RType): boolean => rt.kind === "bool" || rt.kind === "any";
 
 type Arith = "ADD" | "SUB" | "MUL";

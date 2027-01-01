@@ -113,6 +113,7 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
   WindowSpec: ["Types and constructors", () => chdf.window({ by: "s" })],
   law: ["Types and constructors", () => lib["law"]],
   Builders: ["Types and constructors", () => lib["build"]],
+  GeoBuilders: ["Types and constructors", () => lib["geo"]],
   ts: ["Types and constructors", () => lib["ts"]],
   exact: ["Types and constructors", () => lib["exact"]],
   cols: ["Types and constructors", () => lib["cols"]],
@@ -165,7 +166,7 @@ const elsewhere: Record<string, { readonly entry: string; readonly group: string
   sealedTypesOf: { entry: "chdf/seal", group: "Catalog and connection", exports: sealEntry },
 };
 /** Namespaces whose members are counted one by one, so the namespace itself is not. */
-const namespaces = new Set(["t", "law", "build", "ts", "exact"]);
+const namespaces = new Set(["t", "law", "build", "geo", "ts", "exact"]);
 
 const refuses = (error: unknown): boolean => error instanceof ChdfError && (error.code === "E-CAPABILITY" || error.code === "E-OFFLINE");
 

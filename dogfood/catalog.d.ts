@@ -259,7 +259,7 @@ export type ChdfSemantics = {
 
 export type ChdfDictionaries = {
   chdf: {
-    /** `chdf.issue_labels` · Dictionary · keys: number (UInt64) */
+    /** `chdf.issue_labels` · Dictionary (FLAT) · keys: number (UInt64) */
     issue_labels: {
       readonly keys: {
         readonly number: ColType<TInt<64, false>, false>;
