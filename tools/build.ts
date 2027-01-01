@@ -254,8 +254,9 @@ const preserveArrowSideEffectPlugin: Plugin = {
       "./ddl.ts": "./ddl.js",
       "./mosaic.ts": "./mosaic.js",
       "./sealed.ts": "./sealed.js",
+      "./audience.ts": "./audience.js",
     };
-    b.onResolve({ filter: /^\.\/(?:io|guide|guide-packs|seal|chdb|sources|mcp|ddl|mosaic|sealed|packs\/ops)\.ts$/ }, (args) => {
+    b.onResolve({ filter: /^\.\/(?:io|guide|guide-packs|seal|chdb|sources|mcp|ddl|mosaic|sealed|audience|packs\/ops)\.ts$/ }, (args) => {
       if (args.path === "./ddl.ts" && (args.importer.endsWith("/src/chdb.ts") || args.importer.endsWith("\\src\\chdb.ts"))) {
         return { path: "./ddl.js", external: true };
       }
@@ -265,7 +266,9 @@ const preserveArrowSideEffectPlugin: Plugin = {
         args.importer.endsWith("/src/dev.ts") ||
         args.importer.endsWith("\\src\\dev.ts") ||
         args.importer.endsWith("/src/explore.ts") ||
-        args.importer.endsWith("\\src\\explore.ts");
+        args.importer.endsWith("\\src\\explore.ts") ||
+        args.importer.endsWith("/src/audience-cli.ts") ||
+        args.importer.endsWith("\\src\\audience-cli.ts");
       if (!isCliModule) return null;
       const mapped = CLI_ROOT_SUBPATHS[args.path];
       return mapped ? { path: mapped, external: true } : null;
@@ -2806,10 +2809,11 @@ export declare const createExploreHandler: (
         tmpSubDts,
         resolve(ROOT, "src/ossie.ts"),
         resolve(ROOT, "src/contracts-odcs.ts"),
+        resolve(ROOT, "src/audience.ts"),
       ],
       { cwd: ROOT, encoding: "utf8", stdio: "pipe" },
     );
-    for (const modName of ["ossie", "contracts-odcs"] as const) {
+    for (const modName of ["ossie", "contracts-odcs", "audience"] as const) {
       const raw = readFileSync(join(tmpSubDts, `src/${modName}.d.ts`), "utf8");
       const rewritten = raw
         .replace(/(from\s+["'])\.\.\/spec\/contracts\.(?:ts|js)(["'])/g, "$1./contracts.js$2")
@@ -2876,6 +2880,7 @@ export async function buildDist(): Promise<{
       mosaic: resolve(ROOT, "src/mosaic.ts"),
       ossie: resolve(ROOT, "src/ossie.ts"),
       "contracts-odcs": resolve(ROOT, "src/contracts-odcs.ts"),
+      audience: resolve(ROOT, "src/audience.ts"),
       cli: resolve(ROOT, "src/cli.ts"),
     },
     outdir: DIST,
@@ -3065,7 +3070,7 @@ export async function buildDist(): Promise<{
   if (badMosaicArrow.length > 0) {
     throw new Error(`dist/mosaic.js pulled in Arrow/Flechette modules: ${badMosaicArrow.join(", ")}`);
   }
-  for (const rel of ["dist/ossie.js", "dist/contracts-odcs.js"] as const) {
+  for (const rel of ["dist/ossie.js", "dist/contracts-odcs.js", "dist/audience.js"] as const) {
     const g = walkGraph(rel);
     const badNode = [...g.externals].filter((p) => p.startsWith("node:") || p === "fs");
     const badArrow = [
@@ -3244,6 +3249,7 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
     const parquetSpecifier = resolve(DIST, "parquet.js").replace(/\\/g, "/");
     const ossieSpecifier = resolve(DIST, "ossie.js").replace(/\\/g, "/");
     const contractsSpecifier = resolve(DIST, "contracts-odcs.js").replace(/\\/g, "/");
+    const audienceSpecifier = resolve(DIST, "audience.js").replace(/\\/g, "/");
     const qfSpecifier = resolve(DIST, "packs/qf.js").replace(/\\/g, "/");
     writeFileSync(
       join(tmpDir, "check.ts"),
@@ -3251,6 +3257,7 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
 import type { ChdbModuleLike, ChdbSessionLike, ChdbTransportOptions, ConnectLocalOptions, LocalConnection } from ${JSON.stringify(chdbSpecifier)};
 import { fromOssie, toOssie, type OssieDocument, type OssieImportResult } from ${JSON.stringify(ossieSpecifier)};
 import { compileDataChecks, fromOdcs, runDataChecks, toOdcs, type DataCheck, type DataCheckReport, type OdcsDocument, type OdcsImportResult } from ${JSON.stringify(contractsSpecifier)};
+import { defineAudienceView, defineChdfExploreElement, renderAudienceHtml, type AudienceView, type AudienceViewSpec, type DefineChdfExploreResult, type RenderAudienceOptions } from ${JSON.stringify(audienceSpecifier)};
 import {
   createSealedClient,
   createSealedHandler,
@@ -3600,7 +3607,15 @@ const ossieContractsCheck = async (): Promise<readonly [OssieDocument, OssieImpo
   const rep = await runDataChecks("d.t", chks, { connection: { query: async () => ({ data: [] }) } });
   return [oDoc, oRes, cDoc, cRes, rep];
 };
-void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck, jsonSchemaCheck, mcpCheck, ddlCheck, reactCheck, varianceCheck, parquetCheck, ossieContractsCheck];
+const audienceCheck = (): readonly [AudienceView, string, DefineChdfExploreResult] => {
+  const spec: AudienceViewSpec = { title: "Check", sections: [{ body: "Metric {{metric:q.x}}" }] };
+  const view = defineAudienceView(spec);
+  const opts: RenderAudienceOptions = { strict: true };
+  const html = renderAudienceHtml(view, { q: [{ x: 1 }] }, opts);
+  const elRes = defineChdfExploreElement("chdf-explore");
+  return [view, html, elRes];
+};
+void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck, jsonSchemaCheck, mcpCheck, ddlCheck, reactCheck, varianceCheck, parquetCheck, ossieContractsCheck, audienceCheck];
 `,
       "utf8",
     );
@@ -3661,6 +3676,7 @@ import { fileExpr } from "@chdf/chdf/sources";
 import { writeParquet } from "@chdf/chdf/parquet";
 import { fromOssie, toOssie } from "@chdf/chdf/ossie";
 import { compileDataChecks, fromOdcs, toOdcs } from "@chdf/chdf/contracts";
+import { defineAudienceView, defineChdfExploreElement, renderAudienceHtml } from "@chdf/chdf/audience";
 import type { ChdbModuleLike } from "@chdf/chdf/chdb";
 
 const f = tableRef("d", "t", { k: t.String, x: t.Float64 }).groupBy("k").agg((r) => ({ n: count(), s: r.x.sum() }));
@@ -3675,7 +3691,7 @@ const pq = writeParquet(tbl);
 const doc = help("wavg");
 const expr = fileExpr("a.parquet");
 const mod: ChdbModuleLike | undefined = undefined;
-void [compiled, client, handler, json, ipc, pq, doc, sharpe, expr, mod, fromOssie, toOssie, fromOdcs, toOdcs, compileDataChecks];
+void [compiled, client, handler, json, ipc, pq, doc, sharpe, expr, mod, fromOssie, toOssie, fromOdcs, toOdcs, compileDataChecks, defineAudienceView, renderAudienceHtml, defineChdfExploreElement];
 `,
       "utf8",
     );
@@ -3693,6 +3709,7 @@ import sources = require("@chdf/chdf/sources");
 import parquet = require("@chdf/chdf/parquet");
 import ossie = require("@chdf/chdf/ossie");
 import contracts = require("@chdf/chdf/contracts");
+import audience = require("@chdf/chdf/audience");
 import chdb = require("@chdf/chdf/chdb");
 
 const f = chdf.tableRef("d", "t", { k: chdf.t.String });
@@ -3702,7 +3719,7 @@ const ipc = arrow.encodeArrowStream(tbl);
 const pq = parquet.writeParquet(tbl);
 const out = sealMod.seal({ q: f }, { target: "endpoints" });
 const client: sealed.SealedClient = sealed.createSealedClient(out.manifest, { url: "https://example.invalid" });
-void [q, ipc, pq, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.createChdbTransport, ossie.fromOssie, contracts.fromOdcs];
+void [q, ipc, pq, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.createChdbTransport, ossie.fromOssie, contracts.fromOdcs, audience.defineAudienceView];
 `,
       "utf8",
     );
@@ -3722,6 +3739,7 @@ void [q, ipc, pq, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.creat
   const parquet = await import("@chdf/chdf/parquet");
   const ossie = await import("@chdf/chdf/ossie");
   const contracts = await import("@chdf/chdf/contracts");
+  const audience = await import("@chdf/chdf/audience");
   const chdb = await import("@chdf/chdf/chdb");
 
   const f = chdf.tableRef("d", "t", { k: chdf.t.String });
@@ -3732,7 +3750,7 @@ void [q, ipc, pq, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.creat
   const ipc = arrow.encodeArrowStream(tbl);
   const pq = parquet.writeParquet(tbl);
   const tr = chdb.createChdbTransport({} as Parameters<typeof chdb.createChdbTransport>[0]);
-  return [compiled, client, ipc, pq, guide.help("wavg"), qfMod.sharpe, sources.fileExpr("a.parquet"), tr, ossie.fromOssie, contracts.fromOdcs];
+  return [compiled, client, ipc, pq, guide.help("wavg"), qfMod.sharpe, sources.fileExpr("a.parquet"), tr, ossie.fromOssie, contracts.fromOdcs, audience.defineAudienceView];
 }
 `,
       "utf8",
@@ -3864,6 +3882,20 @@ try {
   const mosaic = await import(distBase + "mosaic.js");
   const ossie = await import(distBase + "ossie.js");
   const contracts = await import(distBase + "contracts-odcs.js");
+  const audience = await import(distBase + "audience.js");
+
+  const audView = audience.defineAudienceView({
+    title: "Edge Report",
+    sections: [{ heading: "KPI", body: "Total {{metric:edge_q.px | format=currency:USD}}\\n\\n{{table:edge_q}}\\n\\n{{chart:edge_q | y=px}}" }],
+  });
+  const audHtml = audience.renderAudienceHtml(audView, { edge_q: [{ sym: "SPY", px: 500 }] });
+  if (!audHtml.includes("chdf-provenance") || !audHtml.includes("Content-Security-Policy") || !audHtml.includes("$500.00")) {
+    throw new Error("renderAudienceHtml mismatch in edge smoke test");
+  }
+  const audEl = audience.defineChdfExploreElement();
+  if (audEl.defined !== false || audEl.reason !== "customElements-unavailable") {
+    throw new Error("defineChdfExploreElement should gracefully no-op in edge runtime without customElements");
+  }
 
   const ossieDoc = ossie.toOssie([{ database: "edge", table: "events", roles: { eventTime: "ts" } }], { name: "edge" });
   const ossieBack = ossie.fromOssie(ossieDoc);

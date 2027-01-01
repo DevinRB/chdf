@@ -2066,6 +2066,21 @@
       "summary": "Execute Pandera-style vectorized data checks against ClickHouse in a single `SELECT` and return a structured pass/fail report (`@chdf/chdf/contracts`, ADR 0251).",
       "signature": "runDataChecks(target, checks, { connection?, where?, throwOnFailure?, signal? }?)",
       "example": "const report = await runDataChecks(frame, checks)"
+    },
+    "defineAudienceView": {
+      "summary": "Validate and freeze a provenance-linked audience report spec (`@chdf/chdf/audience`).",
+      "signature": "defineAudienceView(spec)",
+      "example": "const v = defineAudienceView({ title: \"Q4\", sections: [{ body: \"{{metric:q.rev}}\" }] })"
+    },
+    "renderAudienceHtml": {
+      "summary": "Render a zero-CDN, CSP-strict HTML report with provenance drawer (`@chdf/chdf/audience`).",
+      "signature": "renderAudienceHtml(view, outputs, options?)",
+      "example": "const html = renderAudienceHtml(v, bundle)"
+    },
+    "defineChdfExploreElement": {
+      "summary": "Register the SSR-safe `<chdf-explore>` Shadow-DOM element (`@chdf/chdf/audience`).",
+      "signature": "defineChdfExploreElement(tagName?)",
+      "example": "defineChdfExploreElement()"
     }
   }
 }

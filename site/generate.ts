@@ -335,6 +335,13 @@ const SUBPATH_META: Readonly<
     defaultSize: "optional subpath",
     summary: "Zero-dependency Open Data Contract Standard v3.2 converter (`fromOdcs`, `toOdcs`) and single-`SELECT` vectorized data checks (`compileDataChecks`, `runDataChecks`: null-rate, uniqueness, range, regex, `quantileTDigest`, `welchTTest`, `mannWhitneyUTest`).",
   },
+  "./audience": {
+    stability: "Experimental",
+    runtime: "Browsers, Edge, Node 22.18+",
+    role: "Provenance-linked HTML reports & <chdf-explore> Web Component",
+    defaultSize: "optional subpath",
+    summary: "Zero-dependency audience views (`defineAudienceView`, `renderAudienceHtml`) emitting zero-CDN, CSP-strict Tufte-slate HTML with clickable provenance drawers, plus SSR-safe `<chdf-explore>` Shadow-DOM Custom Element (`defineChdfExploreElement`).",
+  },
 };
 
 function parseBudgetBytes(budgetsMd: string): ReadonlyMap<string, number> {

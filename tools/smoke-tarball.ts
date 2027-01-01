@@ -97,7 +97,7 @@ const rootPkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as 
   readonly exports: Readonly<Record<string, unknown>>;
 };
 const exportKeys = Object.keys(rootPkg.exports).sort();
-assert.equal(exportKeys.length, 24, `Expected 24 exports in package.json, got ${exportKeys.length}`);
+assert.equal(exportKeys.length, 25, `Expected 25 exports in package.json, got ${exportKeys.length}`);
 
 const work = mkdtempSync(join(realpathSync(tmpdir()), "chdf-smoke-tarball-"));
 try {
@@ -331,6 +331,14 @@ assert.equal(typeof contractsMod.fromOdcs, "function");
 assert.equal(typeof contractsMod.toOdcs, "function");
 const odcsDoc = contractsMod.toOdcs(defTbl);
 assert.equal(contractsMod.fromOdcs(odcsDoc).apiVersion, "v3.2.0");
+
+// 15. Provenance-linked audience views & <chdf-explore> Web Component subpath
+const audienceMod = loaded.get("@chdf/chdf/audience");
+assert.equal(typeof audienceMod.defineAudienceView, "function");
+assert.equal(typeof audienceMod.renderAudienceHtml, "function");
+assert.equal(typeof audienceMod.defineChdfExploreElement, "function");
+const audView = audienceMod.defineAudienceView({ title: "Smoke", sections: [{ body: "Rev {{metric:q.rev}}" }] });
+assert.ok(audienceMod.renderAudienceHtml(audView, { q: [{ rev: 42 }] }).includes("chdf-provenance"));
 
 console.log(JSON.stringify({ subpaths: subpaths.length, chdbOutcome, sqlOk: true, tsPluginOk: true }));
 `,

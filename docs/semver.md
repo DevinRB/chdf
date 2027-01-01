@@ -48,6 +48,7 @@ The following entry points remain **`0.x`-style experimental** in `1.0.0`. Minor
 - **Mosaic hybrid pre-agg connector, URL state & zero-CDN Explore UI:** `@chdf/chdf/mosaic`
 - **Apache Ossie / Open Semantic Interchange (OSI) converter:** `@chdf/chdf/ossie`
 - **ODCS v3.2 data contracts & vectorized statistical checks:** `@chdf/chdf/contracts`
+- **Provenance-linked audience views & `<chdf-explore>` Web Component:** `@chdf/chdf/audience`
 
 ---
 

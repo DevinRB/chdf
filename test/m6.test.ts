@@ -27,7 +27,7 @@ test("L17 [fixture]: docs/semver.md is published, linked from README/CHANGELOG/s
   assert.match(spec, /docs\/semver\.md/);
 
   const exportKeys = Object.keys(pkg.exports);
-  assert.equal(exportKeys.length, 24);
+  assert.equal(exportKeys.length, 25);
   for (const key of exportKeys) {
     const pkgSubpath = key === "." ? "@chdf/chdf" : `@chdf/chdf/${key.slice(2)}`;
     assert.ok(semver.includes(`\`${pkgSubpath}\``), `docs/semver.md must classify ${pkgSubpath}`);
@@ -97,7 +97,7 @@ test("L19 [fixture]: VitePress docs generator and build cover all 20 subpaths, 7
 
   const res = await generateDocs();
   assert.equal(res.subpaths.length, Object.keys(pkg.exports).length);
-  assert.equal(res.subpaths.length, 24);
+  assert.equal(res.subpaths.length, 25);
   assert.deepEqual(res.packNames, ["qf", "macro", "futures", "otel", "analytics", "genai", "ops"]);
 
   const allCodes = Object.keys(errorsFile.codes);
