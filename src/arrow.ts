@@ -9,6 +9,7 @@ import {
   Precision,
   TimeUnit,
   Type,
+  UnionMode,
   setCompressionCodec,
   tableFromIPC,
   tableToIPC,
@@ -18,6 +19,7 @@ import type {
   Column,
   ColumnStorage,
   DateTimePrecision,
+  GeoKind,
   ResultColumn,
   ResultMeta,
   Table,
@@ -41,10 +43,14 @@ import {
   type ColumnInit,
 } from "./result.ts";
 import {
+  GEO_VARIANT_BRANCHES,
   formatDtype,
   formatIpv4,
   formatIpv6Bytes,
   formatUuidBigEndian,
+  geoWireDtype,
+  isGeoKind,
+  isValidUtf8,
   parseDtype,
   parseIpv4,
   writeIpv6Bytes,
@@ -207,9 +213,37 @@ interface ResolvedType {
  * Int128..UInt256, Date/Date32, DateTime64 precision, LowCardinality, SimpleAggregateFunction)
  * ONLY when the Arrow wire type is compatible with the expected type, so genuine schema drift is never masked.
  */
+const GEOARROW_EXT_TO_KIND: Readonly<Record<string, Exclude<GeoKind, "Geometry">>> = {
+  "geoarrow.point": "Point",
+  "geoarrow.linestring": "LineString",
+  "geoarrow.polygon": "Polygon",
+  "geoarrow.multipoint": "MultiPoint",
+  "geoarrow.multilinestring": "MultiLineString",
+  "geoarrow.multipolygon": "MultiPolygon",
+};
+
+const GEO_KIND_TO_GEOARROW_EXT: Readonly<Partial<Record<GeoKind, string>>> = {
+  Point: "geoarrow.point",
+  LineString: "geoarrow.linestring",
+  Polygon: "geoarrow.polygon",
+  MultiPoint: "geoarrow.multipoint",
+  MultiLineString: "geoarrow.multilinestring",
+  MultiPolygon: "geoarrow.multipolygon",
+};
+
 function resolveField(field: FlField, expected?: ChDtype): ResolvedType {
   const arrowType = field.type;
   const extName = field.metadata?.get("ARROW:extension:name");
+  if (extName && extName in GEOARROW_EXT_TO_KIND) {
+    const geo = GEOARROW_EXT_TO_KIND[extName]!;
+    const expBase = expected?.kind === "nullable" ? expected.inner : expected;
+    const dtype: ChDtype = { kind: "geo", geo };
+    return {
+      dtype,
+      typeText: geo,
+      matchedExpected: expBase?.kind === "geo" && expBase.geo === geo,
+    };
+  }
   if (extName === "clickhouse.opaque") {
     const extMeta = field.metadata?.get("ARROW:extension:metadata");
     const opaqueText = extMeta && extMeta.length > 0 ? extMeta : "clickhouse.opaque";
@@ -262,7 +296,7 @@ function resolveField(field: FlField, expected?: ChDtype): ResolvedType {
 function resolveNonDict(arrowType: any, nullable: boolean, expected?: ChDtype): ResolvedType {
   const expBase = expected?.kind === "nullable" ? expected.inner : expected;
   const base = resolveBase(arrowType, expBase);
-  if (nullable) {
+  if (nullable && base.dtype.kind !== "geo") {
     const dtype: ChDtype = { kind: "nullable", inner: base.dtype };
     return { dtype, typeText: `Nullable(${base.typeText})`, matchedExpected: base.matchedExpected && expected?.kind === "nullable" };
   }
@@ -368,6 +402,13 @@ function resolveBase(arrowType: any, expBase?: ChDtype): ResolvedType {
 
     case Type.List:
     case Type.LargeList: {
+      if (expBase?.kind === "geo" && expBase.geo !== "Point" && expBase.geo !== "Geometry") {
+        const wire = geoWireDtype(expBase.geo);
+        const wireMatch = resolveBase(arrowType, wire);
+        if (wireMatch.matchedExpected) {
+          return { dtype: expBase, typeText: expBase.geo, matchedExpected: true };
+        }
+      }
       const itemField = arrowType.children[0] as FlField;
       const item = resolveField(itemField, expBase?.kind === "array" ? expBase.item : undefined);
       const dtype: ChDtype = { kind: "array", item: item.dtype };
@@ -384,6 +425,12 @@ function resolveBase(arrowType: any, expBase?: ChDtype): ResolvedType {
     }
 
     case Type.Struct: {
+      if (expBase?.kind === "geo" && expBase.geo === "Point") {
+        const wireMatch = resolveBase(arrowType, geoWireDtype("Point"));
+        if (wireMatch.matchedExpected) {
+          return { dtype: expBase, typeText: "Point", matchedExpected: true };
+        }
+      }
       const fields = arrowType.children as readonly FlField[];
       const expElems = expBase?.kind === "tuple" && expBase.elements.length === fields.length ? expBase.elements : undefined;
       const positional = !expElems && fields.every((f, i) => f.name === String(i + 1));
@@ -394,6 +441,24 @@ function resolveBase(arrowType: any, expBase?: ChDtype): ResolvedType {
       });
       const dtype: ChDtype = { kind: "tuple", elements: elements.map((e) => (e.name !== undefined ? { name: e.name, dtype: e.dtype } : { dtype: e.dtype })) };
       return { dtype, typeText: formatDtype(dtype), matchedExpected: Boolean(expElems) && elements.every((e) => e.matched) };
+    }
+
+    case Type.Union: {
+      const children = (arrowType.children ?? []) as readonly FlField[];
+      const nonNull = children.filter((c) => c.type.typeId !== Type.Null);
+      const isGeomByName =
+        nonNull.length === GEO_VARIANT_BRANCHES.length &&
+        nonNull.every((c) => isGeoKind(c.name) && c.name !== "Geometry");
+      const isGeomByShape =
+        nonNull.length === GEO_VARIANT_BRANCHES.length &&
+        nonNull.every((c, i) => resolveBase(c.type, geoWireDtype(GEO_VARIANT_BRANCHES[i]!)).matchedExpected);
+      if (expBase?.kind === "geo" && expBase.geo === "Geometry") {
+        return { dtype: expBase, typeText: "Geometry", matchedExpected: true };
+      }
+      if (isGeomByName || isGeomByShape) {
+        return { dtype: { kind: "geo", geo: "Geometry" }, typeText: "Geometry", matchedExpected: false };
+      }
+      return { dtype: { kind: "opaque", text: "Variant" }, typeText: "Variant", matchedExpected: expBase?.kind === "opaque" };
     }
 
     case Type.Null:
@@ -999,10 +1064,11 @@ function decodeArrowBatches(
     };
   }
 
-  // List / LargeList (Array)
+  // List / LargeList (Array and concrete geo Ring/LineString/Polygon/Multi*)
   if (tid === Type.List || tid === Type.LargeList) {
+    const structBase = base.kind === "geo" && base.geo !== "Geometry" ? geoWireDtype(base.geo) : base;
     const itemField = arrowType.children[0] as FlField;
-    const itemDtype = base.kind === "array" ? base.item : resolveField(itemField).dtype;
+    const itemDtype = structBase.kind === "array" ? structBase.item : resolveField(itemField).dtype;
     const childBatches: FlBatch[] = [];
     const mergedOffsets = new Int32Array(totalLen + 1);
     let rowPos = 0;
@@ -1128,11 +1194,12 @@ function decodeArrowBatches(
     };
   }
 
-  // Struct (Tuple)
+  // Struct (Tuple and geo Point)
   if (tid === Type.Struct) {
+    const structBase = base.kind === "geo" && base.geo === "Point" ? geoWireDtype("Point") : base;
     const fields = arrowType.children as readonly FlField[];
     const childDecs = fields.map((f, idx) => {
-      const elDtype = base.kind === "tuple" && base.elements[idx] ? base.elements[idx]!.dtype : resolveField(f).dtype;
+      const elDtype = structBase.kind === "tuple" && structBase.elements[idx] ? structBase.elements[idx]!.dtype : resolveField(f).dtype;
       const childBatches = batches.map((b) => b.children![idx]!);
       return decodeArrowBatches(f.type, childBatches, totalLen, elDtype, dictCache);
     });
@@ -1149,6 +1216,113 @@ function decodeArrowBatches(
       ...(extra.size ? { extraBuffers: [...extra] } : {}),
       readValue: (row) =>
         Object.freeze(childDecs.map((c) => (c.validity && !isValidBit(c.validity, row) ? null : c.readValue(row)))),
+    };
+  }
+
+  // Union (Dense / Sparse — ClickHouse Variant / Geometry)
+  if (tid === Type.Union) {
+    const children = (arrowType.children ?? []) as readonly FlField[];
+    const isDense = arrowType.mode === UnionMode.Dense;
+    const typeIds = (arrowType.typeIds as readonly number[] | undefined) ?? children.map((_, i) => i);
+    const typeMap = new Map<number, number>();
+    for (let i = 0; i < typeIds.length; i++) typeMap.set(typeIds[i]!, i);
+
+    const isGeom = base.kind === "geo" && base.geo === "Geometry";
+    const isNullChild = children.map((c) => c.type.typeId === Type.Null);
+    const childGeoTag: (Exclude<GeoKind, "Geometry"> | undefined)[] = new Array(children.length);
+    let nonNullIdx = 0;
+    for (let i = 0; i < children.length; i++) {
+      if (isNullChild[i]) continue;
+      const c = children[i]!;
+      if (isGeoKind(c.name) && c.name !== "Geometry") {
+        childGeoTag[i] = c.name;
+      } else if (isGeom && nonNullIdx < GEO_VARIANT_BRANCHES.length) {
+        childGeoTag[i] = GEO_VARIANT_BRANCHES[nonNullIdx];
+      }
+      nonNullIdx++;
+    }
+
+    const childBatchStarts: number[][] = batches.map(() => new Array<number>(children.length).fill(0));
+    const childDecs: (DecodedArrowColumn | undefined)[] = new Array(children.length);
+    for (let ci = 0; ci < children.length; ci++) {
+      if (isNullChild[ci]) continue;
+      const c = children[ci]!;
+      const cBatches: FlBatch[] = [];
+      let cTotal = 0;
+      for (let bi = 0; bi < batches.length; bi++) {
+        childBatchStarts[bi]![ci] = cTotal;
+        const cb = batches[bi]!.children?.[ci];
+        if (cb && cb.length > 0) {
+          cBatches.push(cb);
+          cTotal += cb.length;
+        }
+      }
+      const cDtype = childGeoTag[ci] ? geoWireDtype(childGeoTag[ci]!) : resolveField(c).dtype;
+      childDecs[ci] = decodeArrowBatches(c.type, cBatches, cTotal, cDtype, dictCache);
+    }
+
+    const rowChild = new Int16Array(totalLen);
+    const rowOff = new Int32Array(totalLen);
+    let uNullCount = 0;
+    let outRow = 0;
+    for (let bi = 0; bi < batches.length; bi++) {
+      const b = batches[bi]!;
+      if (b.length === 0) continue;
+      const bTypeIds = (b as unknown as { readonly typeIds?: Int8Array }).typeIds;
+      if (!bTypeIds || bTypeIds.length < b.length) {
+        fail("E-STREAM-TRUNCATED", `Arrow Union typeIds buffer missing or shorter than batch length ${b.length}.`);
+      }
+      const bOffs = isDense ? (b.offsets as Int32Array | undefined) : undefined;
+      if (isDense && (!bOffs || bOffs.length < b.length)) {
+        fail("E-STREAM-TRUNCATED", `Arrow Dense Union offsets buffer missing or shorter than batch length ${b.length}.`);
+      }
+      for (let r = 0; r < b.length; r++, outRow++) {
+        const rawTid = bTypeIds[r]!;
+        const ci = typeMap.get(rawTid);
+        if (ci === undefined || ci < 0 || ci >= children.length || isNullChild[ci]) {
+          rowChild[outRow] = -1;
+          rowOff[outRow] = 0;
+          uNullCount++;
+        } else {
+          const localIdx = isDense ? Number(bOffs![r]!) : r;
+          rowChild[outRow] = ci;
+          rowOff[outRow] = childBatchStarts[bi]![ci]! + localIdx;
+        }
+      }
+    }
+
+    let uValidity: Uint8Array | undefined;
+    if (uNullCount > 0) {
+      uValidity = new Uint8Array((totalLen + 7) >> 3);
+      for (let r = 0; r < totalLen; r++) {
+        if (rowChild[r]! >= 0) uValidity[r >> 3]! |= 1 << (r & 7);
+      }
+    }
+    const extra = new Set<ArrayBuffer>([rowChild.buffer as ArrayBuffer, rowOff.buffer as ArrayBuffer]);
+    for (const dec of childDecs) {
+      if (!dec) continue;
+      buffersOfStorage(dec.storage, extra);
+      if (dec.validity) extra.add(dec.validity.buffer as ArrayBuffer);
+      if (dec.extraBuffers) for (const buf of dec.extraBuffers) extra.add(buf);
+    }
+
+    return {
+      storage: { kind: "nested" },
+      ...(uValidity ? { validity: uValidity } : {}),
+      nullCount: uNullCount,
+      extraBuffers: [...extra],
+      readValue: (row) => {
+        const ci = rowChild[row]!;
+        if (ci < 0) return null;
+        const dec = childDecs[ci]!;
+        const idx = rowOff[row]!;
+        const val = dec.validity && !isValidBit(dec.validity, idx) ? null : dec.readValue(idx);
+        if (isGeom) {
+          if (val === null) return null;
+          return Object.freeze({ type: childGeoTag[ci]!, coordinates: val });
+        }
+        return val;
+      },
     };
   }
 
@@ -1508,6 +1682,22 @@ function arrowTypeForBase(base: ChDtype, storage?: ColumnStorage): any {
           metadata: null,
         })),
       };
+    case "geo": {
+      if (base.geo !== "Geometry") return arrowTypeForBase(geoWireDtype(base.geo));
+      const children = [
+        { name: "Null", type: { typeId: Type.Null }, nullable: true, metadata: null },
+        ...GEO_VARIANT_BRANCHES.map((g) => ({
+          name: g,
+          type: arrowTypeForBase(geoWireDtype(g)),
+          nullable: false,
+          metadata: null,
+        })),
+      ];
+      const typeIds = children.map((_, i) => i);
+      const typeMap: Record<number, number> = {};
+      for (let i = 0; i < typeIds.length; i++) typeMap[i] = i;
+      return { typeId: Type.Union, mode: UnionMode.Dense, typeIds, typeMap, children, offsets: Int32Array };
+    }
     case "json":
       return { typeId: Type.Utf8 };
     case "opaque":
@@ -1705,9 +1895,11 @@ function encodeStorage(
     return { type, nullable, batch: { type, length, nullCount, validity: valBuf, values: out } };
   }
 
-  // Plain Utf8
+  // Plain Utf8 / Binary (preserve invalid UTF-8 payloads such as WKB/MVT as Arrow Binary)
   if (storage.kind === "utf8") {
     const baseOff = length > 0 ? Number(storage.offsets[0]!) : 0;
+    let outOffsets: Int32Array | BigInt64Array;
+    let outValues: Uint8Array;
     if (baseOff > 0) {
       const endOff = Number(storage.offsets[length]!);
       const isBig = storage.offsets instanceof BigInt64Array;
@@ -1716,16 +1908,22 @@ function encodeStorage(
         if (isBig) (rebased as BigInt64Array)[i] = (storage.offsets[i] as bigint) - BigInt(baseOff);
         else (rebased as Int32Array)[i] = Number(storage.offsets[i]!) - baseOff;
       }
-      return {
-        type,
-        nullable,
-        batch: { type, length, nullCount, validity: valBuf, offsets: rebased, values: storage.bytes.subarray(baseOff, endOff) },
-      };
+      outOffsets = rebased;
+      outValues = storage.bytes.subarray(baseOff, endOff);
+    } else {
+      const endOff = length > 0 ? Number(storage.offsets[length]!) : 0;
+      outOffsets = storage.offsets.length > length + 1 ? storage.offsets.subarray(0, length + 1) : storage.offsets;
+      outValues = endOff < storage.bytes.byteLength ? storage.bytes.subarray(0, endOff) : storage.bytes;
     }
-    const endOff = length > 0 ? Number(storage.offsets[length]!) : 0;
-    const offsets = storage.offsets.length > length + 1 ? storage.offsets.subarray(0, length + 1) : storage.offsets;
-    const values = endOff < storage.bytes.byteLength ? storage.bytes.subarray(0, endOff) : storage.bytes;
-    return { type, nullable, batch: { type, length, nullCount, validity: valBuf, offsets, values } };
+    const wireType =
+      base.kind === "string" && base.fixed === undefined && outValues.byteLength > 0 && !isValidUtf8(outValues)
+        ? { typeId: outOffsets instanceof BigInt64Array ? Type.LargeBinary : Type.Binary }
+        : type;
+    return {
+      type: wireType,
+      nullable,
+      batch: { type: wireType, length, nullCount, validity: valBuf, offsets: outOffsets, values: outValues },
+    };
   }
 
   // Bool
@@ -1754,11 +1952,53 @@ function storageLength(st: ColumnStorage): number {
   }
 }
 
-/** Encode arbitrary JS values (used for nested Array / Map / Tuple columns) into an Arrow batch. */
+const ARROW_GEO_BRANCH_INDEX = new Map<string, number>(GEO_VARIANT_BRANCHES.map((g, i) => [g, i + 1]));
+
+/** Encode arbitrary JS values (used for nested Array / Map / Tuple / geo columns) into an Arrow batch. */
 function encodeFromValues(values: readonly unknown[], dtype: ChDtype): EncodedArrowCol {
   const n = values.length;
   const nullable = isNullableDtype(dtype);
   const base = unwrapDtype(dtype);
+
+  if (base.kind === "geo") {
+    if (base.geo !== "Geometry") {
+      return encodeFromValues(values, geoWireDtype(base.geo));
+    }
+    const buckets: unknown[][] = GEO_VARIANT_BRANCHES.map(() => []);
+    const typeIds = new Int8Array(n);
+    const offsets = new Int32Array(n);
+    let nullRows = 0;
+    for (let i = 0; i < n; i++) {
+      const v = values[i] as { readonly type?: string; readonly coordinates?: unknown } | null | undefined;
+      if (v == null) {
+        typeIds[i] = 0;
+        offsets[i] = nullRows++;
+      } else {
+        const childIdx = ARROW_GEO_BRANCH_INDEX.get(v.type ?? "");
+        if (childIdx === undefined) fail("E-TYPE", `Unsupported Geometry tag ${JSON.stringify(v.type)} in Arrow encoding.`);
+        const b = buckets[childIdx - 1]!;
+        typeIds[i] = childIdx;
+        offsets[i] = b.length;
+        b.push(v.coordinates);
+      }
+    }
+    const nullBatch = { type: { typeId: Type.Null }, length: nullRows, nullCount: nullRows };
+    const branchEncs = GEO_VARIANT_BRANCHES.map((g, idx) => encodeFromValues(buckets[idx]!, geoWireDtype(g)));
+    const unionType = arrowTypeForBase(base);
+    return {
+      type: unionType,
+      nullable: false,
+      batch: {
+        type: unionType,
+        length: n,
+        nullCount: 0,
+        typeIds,
+        offsets,
+        children: [nullBatch, ...branchEncs.map((e) => e.batch)],
+      },
+    };
+  }
+
   let nullCount = 0;
   let validBits: Uint8Array | undefined;
   for (let i = 0; i < n; i++) {
@@ -1990,11 +2230,17 @@ function encodeArrowIpc(table: Table, format: "stream" | "file"): Uint8Array {
       (row) => col.get(row),
       nextDictId,
     );
+    const meta = new Map<string, string>([["chdf:type", colInfo.typeText]]);
+    const baseDtype = unwrapDtype(colInfo.dtype);
+    if (baseDtype.kind === "geo") {
+      const geoExt = GEO_KIND_TO_GEOARROW_EXT[baseDtype.geo];
+      if (geoExt) meta.set("ARROW:extension:name", geoExt);
+    }
     fields.push({
       name: colInfo.name,
       type: enc.type,
       nullable: enc.nullable,
-      metadata: new Map([["chdf:type", colInfo.typeText]]),
+      metadata: meta,
     });
     children.push({
       type: enc.type,

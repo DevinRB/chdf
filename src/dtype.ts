@@ -1,7 +1,93 @@
 // ClickHouse type-text parser and IP/UUID text formatters shared by core (RowBinary) and chdf/arrow.
 // Kept in a leaf module with zero compiler imports so `chdf/arrow` stays lean.
 
-import type { ChDtype, DateTimePrecision, DateValue, DecimalValue, InstantValue } from "../spec/contracts.ts";
+import type { ChDtype, DateTimePrecision, DateValue, DecimalValue, GeoKind, InstantValue } from "../spec/contracts.ts";
+
+/** All eight ClickHouse native geo types recognized as first-class `ChDtype` members (ADR 0258). */
+export const GEO_KINDS: readonly GeoKind[] = /* @__PURE__ */ Object.freeze([
+  "Point",
+  "Ring",
+  "LineString",
+  "MultiPoint",
+  "MultiLineString",
+  "Polygon",
+  "MultiPolygon",
+  "Geometry",
+] as const);
+
+/**
+ * ClickHouse `Geometry` Variant discriminator table (0..6; 255 = NULL in RowBinary).
+ * Verified live against ClickHouse 26.8.51.4 and 26.12.3.7 (note: NOT alphabetical!).
+ */
+export const GEO_VARIANT_BRANCHES: readonly Exclude<GeoKind, "Geometry">[] = /* @__PURE__ */ Object.freeze([
+  "LineString",
+  "MultiLineString",
+  "MultiPolygon",
+  "Point",
+  "Polygon",
+  "Ring",
+  "MultiPoint",
+] as const);
+
+const GEO_KIND_SET = /* @__PURE__ */ new Set<string>(GEO_KINDS);
+
+/** True when `name` is one of the 8 ClickHouse native geo type names. */
+export function isGeoKind(name: string): name is GeoKind {
+  return GEO_KIND_SET.has(name);
+}
+
+const FLOAT64_DTYPE: ChDtype = /* @__PURE__ */ Object.freeze({ kind: "float", bits: 64 });
+const POINT_WIRE_DTYPE: ChDtype = /* @__PURE__ */ Object.freeze({
+  kind: "tuple",
+  elements: /* @__PURE__ */ Object.freeze([/* @__PURE__ */ Object.freeze({ dtype: FLOAT64_DTYPE }), /* @__PURE__ */ Object.freeze({ dtype: FLOAT64_DTYPE })]),
+});
+const RING_WIRE_DTYPE: ChDtype = /* @__PURE__ */ Object.freeze({ kind: "array", item: POINT_WIRE_DTYPE });
+const POLYGON_WIRE_DTYPE: ChDtype = /* @__PURE__ */ Object.freeze({ kind: "array", item: RING_WIRE_DTYPE });
+const MULTIPOLYGON_WIRE_DTYPE: ChDtype = /* @__PURE__ */ Object.freeze({ kind: "array", item: POLYGON_WIRE_DTYPE });
+
+/**
+ * Underlying structural `ChDtype` wire layout for a concrete ClickHouse geo custom type
+ * (`Point`..`MultiPolygon`), matching ClickHouse's `DataTypeCustomSimple` RowBinary & Arrow layout.
+ */
+export function geoWireDtype(geo: Exclude<GeoKind, "Geometry">): ChDtype {
+  switch (geo) {
+    case "Point": return POINT_WIRE_DTYPE;
+    case "Ring":
+    case "LineString":
+    case "MultiPoint": return RING_WIRE_DTYPE;
+    case "Polygon":
+    case "MultiLineString": return POLYGON_WIRE_DTYPE;
+    case "MultiPolygon": return MULTIPOLYGON_WIRE_DTYPE;
+  }
+}
+
+/** Fast pure-JS RFC 3629 UTF-8 validator (L10). Returns false if any invalid byte sequence is present. */
+export function isValidUtf8(bytes: Uint8Array): boolean {
+  const len = bytes.byteLength;
+  let i = 0;
+  while (i < len) {
+    const b0 = bytes[i++]!;
+    if (b0 < 0x80) continue;
+    if (b0 >= 0xc2 && b0 <= 0xdf) {
+      if (i >= len || (bytes[i++]! & 0xc0) !== 0x80) return false;
+    } else if (b0 >= 0xe0 && b0 <= 0xef) {
+      if (i + 1 >= len) return false;
+      const b1 = bytes[i++]!, b2 = bytes[i++]!;
+      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) return false;
+      if (b0 === 0xe0 && b1 < 0xa0) return false;
+      if (b0 === 0xed && b1 >= 0xa0) return false;
+    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+      if (i + 2 >= len) return false;
+      const b1 = bytes[i++]!, b2 = bytes[i++]!, b3 = bytes[i++]!;
+      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) return false;
+      if (b0 === 0xf0 && b1 < 0x90) return false;
+      if (b0 === 0xf4 && b1 >= 0x90) return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
 
 /** Split `a, b(c, d), e` at top-level commas, respecting single quotes and parentheses. */
 export function splitTopLevel(args: string): string[] {
@@ -111,6 +197,7 @@ export function formatDtype(d: ChDtype): string {
     case "uuid": return "UUID";
     case "ipv4": return "IPv4";
     case "ipv6": return "IPv6";
+    case "geo": return d.geo;
     case "nullable": return `Nullable(${formatDtype(d.inner)})`;
     case "lowCardinality": return `LowCardinality(${formatDtype(d.inner)})`;
     case "simpleAggregateFunction": return `SimpleAggregateFunction(${d.fn}, ${formatDtype(d.inner)})`;
@@ -184,6 +271,15 @@ function parseDtypeRaw(text: string): ChDtype {
     case "UUID": return { kind: "uuid" };
     case "IPv4": return { kind: "ipv4" };
     case "IPv6": return { kind: "ipv6" };
+    case "Point":
+    case "Ring":
+    case "LineString":
+    case "MultiPoint":
+    case "MultiLineString":
+    case "Polygon":
+    case "MultiPolygon":
+    case "Geometry":
+      return hasArgs ? { kind: "opaque", text: trimmed } : { kind: "geo", geo: head };
     case "Nullable": return { kind: "nullable", inner: parseDtype(args) };
     case "LowCardinality": return { kind: "lowCardinality", inner: parseDtype(args) };
     case "SimpleAggregateFunction": {

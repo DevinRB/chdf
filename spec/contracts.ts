@@ -146,6 +146,36 @@ export type DateTimePrecision = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
  *
  * A server type never carries observed values. Those live in `Observations`.
  */
+/** ClickHouse native geospatial type names (§6.1, decision 0258). */
+export type GeoKind =
+  | "Point"
+  | "Ring"
+  | "LineString"
+  | "MultiPoint"
+  | "MultiLineString"
+  | "Polygon"
+  | "MultiPolygon"
+  | "Geometry";
+
+/** JavaScript representations of ClickHouse native geospatial types (frozen coordinate tuples/arrays, `(lon, lat)` order; L5, decision 0258). */
+export type GeoPoint = readonly [lon: number, lat: number];
+export type GeoRing = readonly GeoPoint[];
+export type GeoLineString = readonly GeoPoint[];
+export type GeoMultiPoint = readonly GeoPoint[];
+export type GeoMultiLineString = readonly GeoLineString[];
+export type GeoPolygon = readonly GeoRing[];
+export type GeoMultiPolygon = readonly GeoPolygon[];
+
+/** Discriminated JavaScript representation of ClickHouse `Geometry` Variant rows (preserving branch identity across `Ring`/`LineString`/`MultiPoint`; L4, L5, decision 0258). */
+export type GeoGeometryValue =
+  | { readonly type: "Point"; readonly coordinates: GeoPoint }
+  | { readonly type: "Ring"; readonly coordinates: GeoRing }
+  | { readonly type: "LineString"; readonly coordinates: GeoLineString }
+  | { readonly type: "MultiPoint"; readonly coordinates: GeoMultiPoint }
+  | { readonly type: "MultiLineString"; readonly coordinates: GeoMultiLineString }
+  | { readonly type: "Polygon"; readonly coordinates: GeoPolygon }
+  | { readonly type: "MultiPolygon"; readonly coordinates: GeoMultiPolygon };
+
 export type ChDtype =
   | { readonly kind: "bool" }
   | { readonly kind: "int"; readonly bits: IntWidth; readonly signed: boolean }
@@ -160,6 +190,7 @@ export type ChDtype =
   | { readonly kind: "uuid" }
   | { readonly kind: "ipv4" }
   | { readonly kind: "ipv6" }
+  | { readonly kind: "geo"; readonly geo: GeoKind }
   | { readonly kind: "nullable"; readonly inner: ChDtype }
   | { readonly kind: "lowCardinality"; readonly inner: ChDtype }
   | { readonly kind: "simpleAggregateFunction"; readonly fn: string; readonly inner: ChDtype }
@@ -459,6 +490,10 @@ export interface DictionaryInfo {
   readonly name: string;
   readonly keys: readonly (readonly [name: string, typeText: string])[];
   readonly attributes: readonly (readonly [name: string, typeText: string])[];
+  /** Normalized uppercase ClickHouse dictionary layout from `LAYOUT(...)` (e.g. `"FLAT"`, `"HASHED"`, `"POLYGON"`, `"RANGE_HASHED"`; decision 0258). */
+  readonly layout?: string;
+  /** Validity range column names from `RANGE(MIN min MAX max)` when present (decision 0258). */
+  readonly range?: readonly [min: string, max: string];
   readonly elements?: CanonicalText;
   readonly comment?: string;
 }
@@ -545,6 +580,8 @@ export interface CatalogSnapshotLike {
     readonly name: string;
     readonly keys: readonly (readonly string[])[];
     readonly attributes: readonly (readonly string[])[];
+    readonly layout?: string;
+    readonly range?: readonly string[];
   }[];
   readonly functions?: {
     readonly scalar: readonly string[];
@@ -1326,7 +1363,55 @@ export type ExprNode =
   /** An uncorrelated scalar subquery proved to return at most one row (§5.1). */
   | { readonly kind: "subquery"; readonly plan: PlanNode }
   /** An uncorrelated single-column semi-subquery membership test (`col.isIn(frame)`, §5.1, decision 0177). */
-  | { readonly kind: "inSubquery"; readonly arg: ExprNode; readonly plan: PlanNode };
+  | { readonly kind: "inSubquery"; readonly arg: ExprNode; readonly plan: PlanNode }
+  /** Closed L9-safe geospatial, H3, geohash, WKT/WKB, or MVT expression op (`geo.*`, decision 0258). */
+  | { readonly kind: "geo"; readonly op: GeoOp; readonly args: readonly ExprNode[] };
+
+export type GeoOp =
+  | "point"
+  | "lon"
+  | "lat"
+  | "toH3"
+  | "h3IsValid"
+  | "h3Res"
+  | "h3Parent"
+  | "h3Children"
+  | "h3KRing"
+  | "h3Distance"
+  | "h3AreaM2"
+  | "h3ToGeo"
+  | "h3ToBoundary"
+  | "h3IsPentagon"
+  | "h3Line"
+  | "h3PointDistM"
+  | "h3ToString"
+  | "stringToH3"
+  | "h3PolygonToCells"
+  | "geohashEncode"
+  | "geohashDecode"
+  | "geohashesInBox"
+  | "distanceM"
+  | "greatCircleM"
+  | "greatCircleAngle"
+  | "haversineM"
+  | "pointInPolygon"
+  | "polygonAreaCartesian"
+  | "polygonsIntersectionCartesian"
+  | "polygonsUnionCartesian"
+  | "wkb"
+  | "wkt"
+  | "readWktPoint"
+  | "readWktRing"
+  | "readWktLineString"
+  | "readWktPolygon"
+  | "readWktMultiPolygon"
+  | "readWkbPoint"
+  | "readWkbRing"
+  | "readWkbLineString"
+  | "readWkbPolygon"
+  | "readWkbMultiPolygon"
+  | "mvtBbox"
+  | "mvtEncodeGeom";
 
 export interface Bucket {
   readonly on: ExprNode;
@@ -1550,6 +1635,20 @@ export interface TTuple<
   readonly fields?: Fields;
 }
 
+/** ClickHouse native geospatial column (`Point`, `Ring`, `LineString`, `MultiPoint`, `MultiLineString`, `Polygon`, `MultiPolygon`, `Geometry`; decision 0258). */
+export interface TGeo<G extends GeoKind = GeoKind> {
+  readonly t: "geo";
+  readonly geo: G;
+}
+
+/**
+ * Branded Uber H3 spatial cell index stored as ClickHouse `UInt64` (scheme `"h3"`, decision 0258).
+ * Excluded from `NumT` so H3 cell indices cannot be silently added, summed, or mixed with plain integers or counts.
+ */
+export interface TH3Index {
+  readonly t: "h3";
+}
+
 export interface TOpaque { readonly t: "opaque" }
 
 /** The type of a column whose schema is not known statically. Every operator is offered; checks happen at compile. */
@@ -1576,6 +1675,8 @@ export type ValidType =
   | TMap<ValidType, ValidType, boolean>
   | TJson
   | TTuple
+  | TGeo
+  | TH3Index
   | TOpaque
   | TAny;
 
@@ -1732,6 +1833,16 @@ export type Suggest<H extends string> = string extends H ? string : H | (string 
 /** A number type that completes `H` in an editor and accepts any number. Plain `number` when there is no hint (decision 0119). */
 export type SuggestNum<H extends number> = number extends H ? number : H | (number & {});
 
+type GeoJs<G extends GeoKind> =
+  G extends "Point" ? GeoPoint :
+  G extends "Ring" ? GeoRing :
+  G extends "LineString" ? GeoLineString :
+  G extends "MultiPoint" ? GeoMultiPoint :
+  G extends "MultiLineString" ? GeoMultiLineString :
+  G extends "Polygon" ? GeoPolygon :
+  G extends "MultiPolygon" ? GeoMultiPolygon :
+  GeoGeometryValue | null;
+
 export type Js<T extends ValidType> =
   [T] extends [TAny] ? unknown :
   T extends TBool ? boolean :
@@ -1751,6 +1862,8 @@ export type Js<T extends ValidType> =
       ? readonly unknown[]
       : { readonly [K in keyof Items]: Items[K] extends ColType<infer E, infer EN> ? Js<E> | (EN extends true ? null : never) : unknown }
     :
+  T extends TGeo<infer G> ? GeoJs<G> :
+  T extends TH3Index ? bigint :
   T extends TOpaque ? string : never;
 
 export type JsOf<C extends ColType> = Js<C["dtype"]> | (C["nullable"] extends true ? null : never);
@@ -1798,6 +1911,8 @@ export type Lit<T extends ValidType> =
         : { readonly [K in keyof Items]: Items[K] extends ColType<infer E, infer EN> ? LitElem<E, EN> : unknown }
       : | { readonly [K in keyof Fields]: Fields[K] extends ColType<infer E, infer EN> ? LitElem<E, EN> : unknown }
         | readonly unknown[] :
+  T extends TGeo<infer G> ? (G extends "Geometry" ? GeoGeometryValue | null : GeoJs<G>) :
+  T extends TH3Index ? bigint :
   never;
 
 type BrandPeer<B extends string, WithEnum extends ValidType> =
@@ -1823,6 +1938,7 @@ export type Peer<T extends ValidType> =
   T extends TStr<string, infer B> ? BrandPeer<B, TEnum> :
   T extends TEnum ? TStr | TStr<string, "*"> | TEnum | TAny :
   T extends { readonly t: "tuple" } ? TTuple | TAny :
+  T extends TGeo<infer G> ? TGeo<G> | TAny :
   T | TAny;
 
 /** What `lt`, `le`, `gt` and `ge` take beside `T`: its peers, less an Enum, which has no order to compare by (S2). */
@@ -1874,6 +1990,24 @@ export interface TypeSpecs {
   readonly UUID: TypeSpec<TUuid, false>;
   readonly IPv4: TypeSpec<TIp, false>;
   readonly IPv6: TypeSpec<TIp, false>;
+  /** ClickHouse native `Point` (`Tuple(Float64, Float64)`, `(lon, lat)` order; decision 0258). */
+  readonly Point: TypeSpec<TGeo<"Point">, false>;
+  /** ClickHouse native `Ring` (`Array(Point)`; decision 0258). */
+  readonly Ring: TypeSpec<TGeo<"Ring">, false>;
+  /** ClickHouse native `LineString` (`Array(Point)`; decision 0258). */
+  readonly LineString: TypeSpec<TGeo<"LineString">, false>;
+  /** ClickHouse native `MultiPoint` (`Array(Point)`; decision 0258). */
+  readonly MultiPoint: TypeSpec<TGeo<"MultiPoint">, false>;
+  /** ClickHouse native `MultiLineString` (`Array(LineString)`; decision 0258). */
+  readonly MultiLineString: TypeSpec<TGeo<"MultiLineString">, false>;
+  /** ClickHouse native `Polygon` (`Array(Ring)`; decision 0258). */
+  readonly Polygon: TypeSpec<TGeo<"Polygon">, false>;
+  /** ClickHouse native `MultiPolygon` (`Array(Polygon)`; decision 0258). */
+  readonly MultiPolygon: TypeSpec<TGeo<"MultiPolygon">, false>;
+  /** ClickHouse native `Geometry` (`Variant(LineString, MultiLineString, MultiPolygon, Point, Polygon, Ring, MultiPoint)`; decision 0258). */
+  readonly Geometry: TypeSpec<TGeo<"Geometry">, false>;
+  /** Branded Uber H3 spatial index stored as ClickHouse `UInt64` with nominal `"h3"` scheme preventing accidental integer arithmetic/mixing (decision 0258). */
+  readonly H3Index: TypeSpec<TH3Index, false>;
   Decimal(precision: number, scale: number): TypeSpec<TDecimal, false>;
   FixedString(length: number): TypeSpec<TStr, false>;
   DateTime(tz?: string): TypeSpec<TTime, false>;
@@ -1891,8 +2025,8 @@ export interface TypeSpecs {
   Hint<const H extends string>(...values: readonly H[]): TypeSpec<TStr<H>, false>;
   /** A `String` carrying a nominal identifier brand (`scheme`). The server type is still `String` (§8.1). */
   Brand<const B extends string>(scheme: B): TypeSpec<TStr<string, B>, false>;
-  /** The server has no `Nullable(Nullable(T))`, so the inner type is not nullable. */
-  Nullable<T extends ValidType>(inner: TypeSpec<T, false>): TypeSpec<T, true>;
+  /** The server has no `Nullable(Nullable(T))` or `Nullable(Point..Geometry)`, so the inner type is non-nullable and non-geo. */
+  Nullable<T extends Exclude<ValidType, TGeo>>(inner: TypeSpec<T, false>): TypeSpec<T, true>;
   LowCardinality<T extends ValidType, N extends boolean>(inner: TypeSpec<T, N>): TypeSpec<T, N>;
   Array<T extends ValidType, N extends boolean>(item: TypeSpec<T, N>): TypeSpec<TArray<T, N>, false>;
   Map<K extends ValidType, V extends ValidType, VN extends boolean>(key: TypeSpec<K, false>, value: TypeSpec<V, VN>): TypeSpec<TMap<K, V, VN>, false>;
@@ -2284,6 +2418,7 @@ export type ScalarCastType =
   | TTime
   | TUuid
   | TIp
+  | TH3Index
   | TAny;
 
 type NullIfSentinel<T extends ValidType> =
@@ -3245,6 +3380,8 @@ type OpsFor<K extends Kind, T extends ValidType, N extends boolean> =
     ? IfRow<K, JsonAccessors<N>>
   : T extends TTuple<infer Items, infer Fields>
     ? IfRow<K, TupleAccessors<Items, N, Fields>>
+  : T extends TH3Index
+    ? OrderOps<K, TH3Index, N> & IfRow<K, OrderKernels<TH3Index>>
   : T extends TOpaque
     ? IfRow<K, JsonAccessors<N>>
   : unknown;
@@ -4215,6 +4352,160 @@ export declare const aggFn: AggFnNamespace;
 /** A raw SQL fragment (§5.5). Opaque; refused in safe mode and by `seal` unless allow-listed. */
 export type RawFragment = Expr<TOpaque, boolean> & { readonly raw: true };
 export declare function sql(strings: TemplateStringsArray, ...values: readonly Interpolation[]): RawFragment;
+
+/** Numeric coordinate / scalar operand accepted by `geo.*` builders (canonical `(lon, lat)` order; decision 0258). */
+export type GeoNumArg<N extends boolean = boolean> =
+  | number
+  | Placeholder<string>
+  | Typed<"row", TFloat | TInt | TDecimal | TAny, N>;
+
+/** Integer operand accepted by `geo.*` builders (H3 resolution, k-ring distance, tile z/x/y, geohash precision). */
+export type GeoIntArg<N extends boolean = boolean> =
+  | number
+  | bigint
+  | Placeholder<string>
+  | Typed<"row", TInt | TAny, N>;
+
+/** String operand accepted by `geo.*` builders (WKT, WKB, geohash, hex H3 string). */
+export type GeoStrArg<N extends boolean = boolean> =
+  | string
+  | Placeholder<string>
+  | Typed<"row", TStr<string, string> | TAny, N>;
+
+/** H3 cell index operand (`TH3Index`, `bigint` literal, or parameter). */
+export type GeoH3Arg<N extends boolean = boolean> =
+  | bigint
+  | Placeholder<string>
+  | Typed<"row", TH3Index | TAny, N>;
+
+/** ClickHouse `h3PolygonToCellsWithContainment` containment mode. */
+export type H3ContainmentMode = "center" | "full" | "overlap" | "overlap_bbox";
+
+/**
+ * Closed, L9/safe-mode compliant geospatial & Uber H3 expression builders (decision 0258, #782).
+ * Every coordinate helper takes canonical `(lon, lat)` order and lowers safely across ClickHouse
+ * server versions (including `geotoh3_argument_order` and `h3togeo_lon_lat_result_order`).
+ */
+export interface GeoBuilders {
+  /** Construct a ClickHouse `Point` (`(lon, lat)::Point`). */
+  point(lon: GeoNumArg, lat: GeoNumArg): Expr<TGeo<"Point">, false>;
+  /** Extract longitude (`Float64`, element 1) from a `Point`. */
+  lon(point: GeoPoint | Typed<"row", TGeo<"Point"> | TAny, boolean>): Expr<TFloat, false>;
+  /** Extract latitude (`Float64`, element 2) from a `Point`. */
+  lat(point: GeoPoint | Typed<"row", TGeo<"Point"> | TAny, boolean>): Expr<TFloat, false>;
+  /** Index `(lon, lat)` at H3 resolution `res` (`0..15`), returning branded `TH3Index` (version-safe across `geotoh3_argument_order`). */
+  toH3(lon: GeoNumArg, lat: GeoNumArg, res: GeoIntArg): Expr<TH3Index, false>;
+  /** True when `cell` is a valid H3 index (`h3IsValid(cell) = 1`). */
+  h3IsValid(cell: GeoH3Arg): Expr<TBool, false>;
+  /** H3 resolution (`0..15`, `UInt8`) of `cell` (`h3GetResolution`). */
+  h3Res(cell: GeoH3Arg): Expr<TInt<8, false>, false>;
+  /** Ancestor H3 cell at coarser resolution `res` (`h3ToParent`). */
+  h3Parent(cell: GeoH3Arg, res: GeoIntArg): Expr<TH3Index, false>;
+  /** Descendant H3 cells at finer resolution `res` (`h3ToChildren`). */
+  h3Children(cell: GeoH3Arg, res: GeoIntArg): Expr<TArray<TH3Index, false>, false>;
+  /** H3 k-ring neighborhood within grid distance `k` (`h3kRing`). */
+  h3KRing(cell: GeoH3Arg, k: GeoIntArg): Expr<TArray<TH3Index, false>, false>;
+  /** Grid distance (`Int64`, negative if invalid/unreachable) between two H3 cells (`h3Distance`). */
+  h3Distance(a: GeoH3Arg, b: GeoH3Arg): Expr<TInt<64, true>, false>;
+  /** Exact geodesic cell area in square meters (`h3CellAreaM2`). */
+  h3AreaM2(cell: GeoH3Arg): Expr<TFloat, false>;
+  /** Cell centroid as canonical `(lon, lat)` `Point` (version-safe across `h3togeo_lon_lat_result_order`). */
+  h3ToGeo(cell: GeoH3Arg): Expr<TGeo<"Point">, false>;
+  /** Cell boundary polygon as canonical `(lon, lat)` `Ring` (`flipCoordinates(h3ToGeoBoundary(cell)::Ring)`). */
+  h3ToBoundary(cell: GeoH3Arg): Expr<TGeo<"Ring">, false>;
+  /** True when `cell` is one of the 12 H3 pentagons at its resolution (`h3IsPentagon(cell) = 1`). */
+  h3IsPentagon(cell: GeoH3Arg): Expr<TBool, false>;
+  /** Sequence of H3 cells forming a grid line from `a` to `b` (`h3Line`). */
+  h3Line(a: GeoH3Arg, b: GeoH3Arg): Expr<TArray<TH3Index, false>, false>;
+  /** H3 great-circle distance in meters between `(lon1, lat1)` and `(lon2, lat2)` (swaps to ClickHouse `h3PointDistM(lat, lon)`). */
+  h3PointDistM(lon1: GeoNumArg, lat1: GeoNumArg, lon2: GeoNumArg, lat2: GeoNumArg): Expr<TFloat, false>;
+  /** Format `TH3Index` as canonical lowercase 15-hex-character string (`h3ToString`). */
+  h3ToString(cell: GeoH3Arg): Expr<TStr, false>;
+  /** Parse a hex H3 string into branded `TH3Index` (`stringToH3`). */
+  stringToH3(hex: GeoStrArg): Expr<TH3Index, false>;
+  /** Cover a `Polygon` or `MultiPolygon` with H3 cells at resolution `res` (`h3PolygonToCellsWithContainment`, avoiding `26.10` `h3PolygonToCells` regression). */
+  h3PolygonToCells(
+    polygon: Typed<"row", TGeo<"Polygon" | "MultiPolygon"> | TAny, boolean>,
+    res: GeoIntArg,
+    mode?: H3ContainmentMode,
+  ): Expr<TArray<TH3Index, false>, false>;
+  /** Encode `(lon, lat)` as a geohash string of `precision` (default 12; `geohashEncode`). */
+  geohashEncode(lon: GeoNumArg, lat: GeoNumArg, precision?: GeoIntArg): Expr<TStr, false>;
+  /** Decode a geohash string to a canonical `(lon, lat)` `Point` (`geohashDecode(hash)::Point`). */
+  geohashDecode(hash: GeoStrArg): Expr<TGeo<"Point">, false>;
+  /** Enumerate geohashes of `precision` covering `[lonMin, latMin, lonMax, latMax]` (`geohashesInBox`). */
+  geohashesInBox(
+    lonMin: GeoNumArg,
+    latMin: GeoNumArg,
+    lonMax: GeoNumArg,
+    latMax: GeoNumArg,
+    precision: GeoIntArg,
+  ): Expr<TArray<TStr, false>, false>;
+  /** WGS 84 ellipsoidal distance in meters between `(lon1, lat1)` and `(lon2, lat2)` (`geoDistance`). */
+  distanceM(lon1: GeoNumArg, lat1: GeoNumArg, lon2: GeoNumArg, lat2: GeoNumArg): Expr<TFloat, false>;
+  /** ClickHouse `greatCircleDistance` in meters between `(lon1, lat1)` and `(lon2, lat2)`. */
+  greatCircleM(lon1: GeoNumArg, lat1: GeoNumArg, lon2: GeoNumArg, lat2: GeoNumArg): Expr<TFloat, false>;
+  /** ClickHouse `greatCircleAngle` in degrees between `(lon1, lat1)` and `(lon2, lat2)`. */
+  greatCircleAngle(lon1: GeoNumArg, lat1: GeoNumArg, lon2: GeoNumArg, lat2: GeoNumArg): Expr<TFloat, false>;
+  /** Exact spherical WGS 84 authalic haversine distance in meters between `(lon1, lat1)` and `(lon2, lat2)` (avoids `greatCircleDistance`'s ~0.24% tangent-plane approximation). */
+  haversineM(lon1: GeoNumArg, lat1: GeoNumArg, lon2: GeoNumArg, lat2: GeoNumArg): Expr<TFloat, false>;
+  /** True when `point` lies inside `polygon` (`pointInPolygon(point, polygon) = 1`). */
+  pointInPolygon(
+    point: GeoPoint | Typed<"row", TGeo<"Point"> | TAny, boolean>,
+    polygon: Typed<"row", TGeo<"Ring" | "Polygon" | "MultiPolygon"> | TAny, boolean>,
+  ): Expr<TBool, false>;
+  /** Planar Cartesian area of a `Polygon` or `MultiPolygon` (`polygonAreaCartesian`). */
+  polygonAreaCartesian(polygon: Typed<"row", TGeo<"Ring" | "Polygon" | "MultiPolygon"> | TAny, boolean>): Expr<TFloat, false>;
+  /** Planar Cartesian intersection of two polygons (`polygonsIntersectionCartesian`). */
+  polygonsIntersectionCartesian(
+    a: Typed<"row", TGeo<"Polygon" | "MultiPolygon"> | TAny, boolean>,
+    b: Typed<"row", TGeo<"Polygon" | "MultiPolygon"> | TAny, boolean>,
+  ): Expr<TGeo<"MultiPolygon">, false>;
+  /** Planar Cartesian union of two polygons (`polygonsUnionCartesian`). */
+  polygonsUnionCartesian(
+    a: Typed<"row", TGeo<"Polygon" | "MultiPolygon"> | TAny, boolean>,
+    b: Typed<"row", TGeo<"Polygon" | "MultiPolygon"> | TAny, boolean>,
+  ): Expr<TGeo<"MultiPolygon">, false>;
+  /** Encode a geometry as raw ISO WKB bytes in `String` (read losslessly via `Column.getBytes()`). */
+  wkb(geom: Typed<"row", TGeo | TAny, boolean>): Expr<TStr, false>;
+  /** Encode a geometry as WKT text (`wkt`). */
+  wkt(geom: Typed<"row", TGeo | TAny, boolean>): Expr<TStr, false>;
+  /** Parse WKT string into ClickHouse `Point` (`readWKTPoint`). */
+  readWktPoint(text: GeoStrArg): Expr<TGeo<"Point">, false>;
+  /** Parse WKT string into ClickHouse `Ring` (`readWKTRing`). */
+  readWktRing(text: GeoStrArg): Expr<TGeo<"Ring">, false>;
+  /** Parse WKT string into ClickHouse `LineString` (`readWKTLineString`). */
+  readWktLineString(text: GeoStrArg): Expr<TGeo<"LineString">, false>;
+  /** Parse WKT string into ClickHouse `Polygon` (`readWKTPolygon`). */
+  readWktPolygon(text: GeoStrArg): Expr<TGeo<"Polygon">, false>;
+  /** Parse WKT string into ClickHouse `MultiPolygon` (`readWKTMultiPolygon`). */
+  readWktMultiPolygon(text: GeoStrArg): Expr<TGeo<"MultiPolygon">, false>;
+  /** Parse WKB binary `String` into ClickHouse `Point` (`readWKBPoint`). */
+  readWkbPoint(bytes: GeoStrArg): Expr<TGeo<"Point">, false>;
+  /** Parse WKB binary `String` into ClickHouse `Ring` (`readWKBRing`). */
+  readWkbRing(bytes: GeoStrArg): Expr<TGeo<"Ring">, false>;
+  /** Parse WKB binary `String` into ClickHouse `LineString` (`readWKBLineString`). */
+  readWkbLineString(bytes: GeoStrArg): Expr<TGeo<"LineString">, false>;
+  /** Parse WKB binary `String` into ClickHouse `Polygon` (`readWKBPolygon`). */
+  readWkbPolygon(bytes: GeoStrArg): Expr<TGeo<"Polygon">, false>;
+  /** Parse WKB binary `String` into ClickHouse `MultiPolygon` (`readWKBMultiPolygon`). */
+  readWkbMultiPolygon(bytes: GeoStrArg): Expr<TGeo<"MultiPolygon">, false>;
+  /** Slippy-map Web Mercator tile bounding box `Polygon` for `(z, x, y)` (`MVTBoundingBox`). */
+  mvtBbox(z: GeoIntArg, x: GeoIntArg, y: GeoIntArg): Expr<TGeo<"Polygon">, false>;
+  /** Clip and project a geometry into MVT tile coordinates (`MVTEncodeGeom(geom, z, x, y[, extent[, buffer[, clip]]])`). */
+  mvtEncodeGeom(
+    geom: Typed<"row", TGeo | TAny, boolean>,
+    z: GeoIntArg,
+    x: GeoIntArg,
+    y: GeoIntArg,
+    extent?: GeoIntArg,
+    buffer?: GeoIntArg,
+    clip?: boolean | Typed<"row", TBool | TAny, boolean>,
+  ): Expr<TGeo<"Geometry">, false>;
+}
+
+/** Closed L9-safe geospatial & Uber H3 expression builders (canonical `(lon, lat)` order; decision 0258). */
+export declare const geo: GeoBuilders;
 
 // ============================================================================
 // 7. Frame: verbs, terminals, sources
@@ -6120,7 +6411,9 @@ export type AdvisoryCode =
   | "A-ROLE-DERIVED" // reduction over a single-measure derived expression whose bare column would violate E-ROLE (§8.1, §13, decision 0201)
   | "A-FEDERATED-JOIN" // join across heterogeneous remote/external and/or local sources without semi/pre-aggregation (§13, decision 0246)
   | "A-REMOTE-PUSHDOWN" // non-pushdownable predicate/expression over a federated postgres/mysql/sqlite source (§13, decision 0246)
-  | "A-HIVE-PRUNING-MISSED"; // Hive-partitioned S3/R2 or Iceberg/Delta Lake source scanned without pruning filter or setting (§13, decision 0246)
+  | "A-HIVE-PRUNING-MISSED" // Hive-partitioned S3/R2 or Iceberg/Delta Lake source scanned without pruning filter or setting (§13, decision 0246)
+  | "A-GEO-COORD-ORDER" // raw ClickHouse geo/H3 function with version- or function-dependent (lat, lon) vs (lon, lat) argument/result order (§13, decision 0258)
+  | "A-GEO-VERSION-BUG"; // ClickHouse geo feature affected by a known server version bug such as 26.2–26.10 POLYGON dictionary or h3PolygonToCells (§13, decision 0258)
 
 /** Advisories never throw. */
 export interface Advisory {
@@ -6230,6 +6523,14 @@ export interface Column<C extends ColType = ColType> {
   /** Present when the column has NULLs: one bit per row. */
   readonly validity?: Uint8Array;
   get(row: number): JsOf<C>;
+  /**
+   * Zero-copy lossless raw byte view for `String`/`FixedString` columns (such as `wkb()`,
+   * `MVTEncode()`, Parquet `BYTE_ARRAY`, or Iceberg `binary`) without UTF-8 decoding or `U+FFFD`
+   * replacement. Returns `null` for SQL NULL rows; throws `E-TYPE` on non-byte columns (L5, decision 0258).
+   */
+  getBytes(row: number): Uint8Array | null;
+  /** Materializes every row as a lossless zero-copy `Uint8Array | null` view without UTF-8 decoding (L5, decision 0258). */
+  toBytes(): (Uint8Array | null)[];
   /**
    * An explicit, checked conversion for chart libraries. Throws past 2^53
    * unless `allowPrecisionLoss`; throws `E-TYPE` for a non-numeric column.
@@ -6723,6 +7024,8 @@ export interface TableSummary extends TableName {
 export interface CatalogInfo {
   readonly tables: readonly TableSummary[];
   readonly dictionaries: readonly DictionaryInfo[];
+  /** ClickHouse server version recorded in the catalog snapshot when known (decision 0258). */
+  readonly serverVersion?: string;
   /** The same as a table, for a console. */
   readonly text: string;
 }
@@ -9036,7 +9339,7 @@ declare const EXTERNAL_TABLE_BRAND: unique symbol;
 export interface ExternalTablePart {
   readonly name: string;
   readonly structure: string;
-  readonly format: "JSONEachRow";
+  readonly format: "JSONEachRow" | "RowBinary";
   readonly body: Uint8Array;
   readonly rowCount: number;
   readonly hash: string;

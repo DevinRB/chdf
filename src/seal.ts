@@ -1236,6 +1236,7 @@ function sealedColTypeTs(rawType: string, used: Set<string>): string {
       case "uuid": return add("TUuid");
       case "ipv4":
       case "ipv6": return add("TIp");
+      case "geo": return add(`TGeo<${JSON.stringify(d.geo)}>`);
       case "lowCardinality":
       case "simpleAggregateFunction":
       case "nullable":

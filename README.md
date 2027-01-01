@@ -194,7 +194,7 @@ What the compiler guarantees here:
 
 ## Entry points and CLI
 
-All 703 / 703 contract members are built with zero runtime dependencies across the core entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md), [0101](decisions/0101-scoped-npm-package-name.md)) and optional subpath packs/plugins ([0119](decisions/0119-pull-metadata-and-ts-plugin.md)–[0257](decisions/0257-role-aware-incrementalization-and-feldera-dbsp.md)). Gzipped sizes below match [`BUDGETS.md`](BUDGETS.md) (or standalone/chunk build output where noted).
+All 758 / 758 contract members are built with zero runtime dependencies across the core entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md), [0101](decisions/0101-scoped-npm-package-name.md)) and optional subpath packs/plugins ([0119](decisions/0119-pull-metadata-and-ts-plugin.md)–[0258](decisions/0258-native-geo-types-binary-codecs-version-awareness-and-spatial-advisories.md)). Gzipped sizes below match [`BUDGETS.md`](BUDGETS.md) (or standalone/chunk build output where noted).
 
 | Entry point | Purpose | Gzipped |
 | :-- | :-- | --: |

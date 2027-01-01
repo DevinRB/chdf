@@ -402,6 +402,11 @@ export function lineageOf(frameOrIr: LineageInput): PlanLineage {
         if (node.default) parts.push(...resolveExpr(node.default, env, fallbackSourceId, boundVars, kernels, sideEnvs));
         return withTransform(parts, `dictGet:${node.dictionary}.${node.attribute}`);
       }
+      case "geo": {
+        const parts: ColumnProvenance[] = [];
+        for (const a of node.args) parts.push(...resolveExpr(a, env, fallbackSourceId, boundVars, kernels, sideEnvs));
+        return withTransform(parts, `geo.${node.op}`);
+      }
       case "lambda": {
         const nextVars = new Set(boundVars);
         for (const p of node.params) nextVars.add(p);

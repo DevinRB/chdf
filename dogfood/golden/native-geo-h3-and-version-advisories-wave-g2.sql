@@ -1,0 +1,23 @@
+-- native-geo-h3-and-version-advisories-wave-g2: Which open issues are indexed alongside verified native ClickHouse Geo/H3 IR, lossless binary bytes, and server-version catalog metadata?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, issues)
+--     .filter(state.eq('open':Enum8('open' = 1, 'closed' = 2)))
+--     .select(number: number, title: title, site_pt: geo('point', -122.4194:Float64.add(number.cast(Float64).mul(0.0001:Float64)), 37.7749:Float64), site_h3: geo('toH3', -122.4194:Float64.add(number.cast(Float64).mul(0.0001:Float64)), 37.7749:Float64, 7:Int64), dist_from_sf_m: geo('haversineM', -122.4194:Float64.add(number.cast(Float64).mul(0.0001:Float64)), 37.7749:Float64, -122.4194:Float64, 37.7749:Float64))
+--     .sortBy(number.asc())
+--     .limit(5)
+-- plan b07d340024072fafdc40c1cf087c0003
+SELECT _chdf_0.`number` AS `number`, _chdf_0.`title` AS `title`, CAST((toFloat64(({_chdf_p1:Float64} + (toFloat64(_chdf_0.`number`) * {_chdf_p2:Float64}))), toFloat64({_chdf_p3:Float64})) AS Point) AS `site_pt`, geoToH3(if(getSetting('geotoh3_argument_order') = 'lon_lat', toFloat64(({_chdf_p1:Float64} + (toFloat64(_chdf_0.`number`) * {_chdf_p2:Float64}))), toFloat64({_chdf_p3:Float64})), if(getSetting('geotoh3_argument_order') = 'lon_lat', toFloat64({_chdf_p3:Float64}), toFloat64(({_chdf_p1:Float64} + (toFloat64(_chdf_0.`number`) * {_chdf_p2:Float64})))), toUInt8({_chdf_p4:Int64})) AS `site_h3`, (2.0 * 6371007.180918475 * asin(least(1.0, sqrt(pow(sin(radians(toFloat64({_chdf_p3:Float64}) - toFloat64({_chdf_p3:Float64})) / 2.0), 2) + cos(radians(toFloat64({_chdf_p3:Float64}))) * cos(radians(toFloat64({_chdf_p3:Float64}))) * pow(sin(radians(toFloat64({_chdf_p1:Float64}) - toFloat64(({_chdf_p1:Float64} + (toFloat64(_chdf_0.`number`) * {_chdf_p2:Float64})))) / 2.0), 2))))) AS `dist_from_sf_m` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String}) ORDER BY _chdf_0.`number` ASC NULLS LAST LIMIT 5
+-- _chdf_p0 String = "open"
+-- _chdf_p1 Float64 = "-122.4194"
+-- _chdf_p2 Float64 = "0.0001"
+-- _chdf_p3 Float64 = "37.7749"
+-- _chdf_p4 Int64 = "7"
+-- on the fixture:
+--   number	title	site_pt	site_h3	dist_from_sf_m
+--   3	E1: Namespaces and completion	[-122.4191,37.7749]	608692970719281151	26.36735256165415
+--   4	E2: Codecs	[-122.419,37.7749]	608692970719281151	35.156470082610156
+--   5	E7: Plan hash	[-122.4189,37.7749]	608692970719281151	43.9455876035561
+--   6	A1: Canonical values	[-122.41879999999999,37.7749]	608692970719281151	52.734705124489516
+--   7	A2: Plan nodes and loadPlan	[-122.4187,37.7749]	608692970719281151	61.52382264415881

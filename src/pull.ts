@@ -591,7 +591,9 @@ const isWordOf = (token: Token | undefined, words: ReadonlySet<string>): boolean
  * from one and is neither a dictionary nor, here, a table. Anything else it cannot read to the end, as the server
  * prints it, throws, as a table definition does, and so does a type the type grammar refuses: it never guesses.
  */
-export function dictionaryOf(definition: string): { keys: [string, string][]; attributes: [string, string][] } | null {
+export function dictionaryOf(
+  definition: string,
+): { keys: [string, string][]; attributes: [string, string][]; layout?: string; range?: [string, string] } | null {
   const list = tokens(definition);
   if (!(isWord(list[0], "CREATE") || isWord(list[0], "ATTACH"))) throw new Error("not a CREATE statement");
   for (let i = 0; i < list.length; i++) if (list[i]!.kind === "punct" && OPEN[list[i]!.text]) i = closing(list, i);
@@ -633,16 +635,32 @@ export function dictionaryOf(definition: string): { keys: [string, string][]; at
   if (bracketed && !isPunct(list[at++], ")")) throw new Error(`an unclosed PRIMARY KEY at ${list[close + 1]!.from}`);
   if (new Set(keys).size !== keys.length) throw new Error("a dictionary key named twice");
   if (at < list.length && !isWordOf(list[at], CLAUSE_WORDS)) throw new Error(`${JSON.stringify(list[at]!.text)} after PRIMARY KEY`);
-  // `RANGE(MIN a MAX b)`: the columns that bound each key's validity, which the server gives as neither key nor attribute.
+  // `RANGE(MIN a MAX b)` and `LAYOUT(<NAME>(...))`: extract range bounds and normalized layout name (decision 0258).
   const ranged = new Set<string>();
+  let layout: string | undefined;
+  let range: [string, string] | undefined;
   for (; at < list.length; at = after(list, at)) {
+    if (isWord(list[at], "LAYOUT")) {
+      if (isPunct(list[at + 1], "(") && list[at + 2]?.kind === "word") {
+        layout = list[at + 2]!.text.toUpperCase();
+      }
+      continue;
+    }
     if (!isWord(list[at], "RANGE")) continue;
     const [o, min, a, max, b, c] = list.slice(at + 1, at + 7);
     if (!(isPunct(o, "(") && isWord(min, "MIN") && isWord(max, "MAX") && isPunct(c, ")"))) throw new Error(`a RANGE clause that is not RANGE(MIN a MAX b) at ${list[at]!.from}`);
-    ranged.add(column(a, "range bound")).add(column(b, "range bound"));
+    const minCol = column(a, "range bound");
+    const maxCol = column(b, "range bound");
+    ranged.add(minCol).add(maxCol);
+    range = [minCol, maxCol];
   }
   const keyed = (name: string): [string, string] => [name, declared.get(name)!];
-  return { keys: keys.map(keyed), attributes: [...declared.keys()].filter((name) => !keys.includes(name) && !ranged.has(name)).map(keyed) };
+  return {
+    keys: keys.map(keyed),
+    attributes: [...declared.keys()].filter((name) => !keys.includes(name) && !ranged.has(name)).map(keyed),
+    ...(layout ? { layout } : {}),
+    ...(range ? { range } : {}),
+  };
 }
 
 // ---- the four shapes of spec §4.2 -------------------------------------------------
@@ -893,6 +911,14 @@ const BARE: Readonly<Record<string, ChDtype>> = {
   UUID: { kind: "uuid" },
   IPv4: { kind: "ipv4" },
   IPv6: { kind: "ipv6" },
+  Point: { kind: "geo", geo: "Point" },
+  Ring: { kind: "geo", geo: "Ring" },
+  LineString: { kind: "geo", geo: "LineString" },
+  MultiPoint: { kind: "geo", geo: "MultiPoint" },
+  MultiLineString: { kind: "geo", geo: "MultiLineString" },
+  Polygon: { kind: "geo", geo: "Polygon" },
+  MultiPolygon: { kind: "geo", geo: "MultiPolygon" },
+  Geometry: { kind: "geo", geo: "Geometry" },
 };
 
 /** One type from the tokens `list`, or null where it is not a type this file models. */
@@ -1528,6 +1554,9 @@ function staticType(
     switch (d.kind) {
       case "bool": return name("TBool");
       case "int": {
+        if (d === bare(dtype) && d.bits === 64 && !d.signed && idBrand === "h3") {
+          return name("TH3Index");
+        }
         if (d === bare(dtype) && d.bits <= 32) {
           const hints = parseIntHints(hintStrings(), d.bits, d.signed);
           if (hints.length && hints.length <= MAX_SUGGESTIONS) {
@@ -1550,6 +1579,7 @@ function staticType(
       case "enum": return name(`TEnum<${union(d.members.map(([label]) => label))}>`);
       case "uuid": return name("TUuid");
       case "ipv4": case "ipv6": return name("TIp");
+      case "geo": return name(`TGeo<${JSON.stringify(d.geo)}>`);
       case "lowCardinality": case "simpleAggregateFunction": return of(d.inner);
       // The server has no Nullable inside a type's own Nullable, so what is under one is a type.
       case "nullable": return of(d.inner);
@@ -1856,9 +1886,12 @@ export interface EmitTypesOptions extends PullTypesOptions {
 export interface ModuleOfOptions extends EmitTypesOptions {}
 
 function dictionaryJsDoc(dict: DictionaryInfo, indent: string): string {
-  const header = [`\`${escapeJsDocInline(`${dict.database}.${dict.name}`)}\``, "Dictionary"];
+  const header = [`\`${escapeJsDocInline(`${dict.database}.${dict.name}`)}\``, dict.layout ? `Dictionary (${escapeJsDocInline(dict.layout)})` : "Dictionary"];
   if (dict.keys.length) {
     header.push(`keys: ${dict.keys.map(([k, ty]) => escapeJsDocInline(`${k} (${ty})`)).join(", ")}`);
+  }
+  if (dict.range) {
+    header.push(`range: ${escapeJsDocInline(dict.range[0])}..${escapeJsDocInline(dict.range[1])}`);
   }
   const lines = [header.join(" · "), ...splitCommentLines(dict.comment)];
   return formatJsDocBlock(lines, indent);

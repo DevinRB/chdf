@@ -81,6 +81,7 @@ call           = ( "count(" | "rowNumber(" | "rank(" | "denseRank(" | "ntile(" |
                | "now(", ws, [ "date", ws, ":", ws, string, ws ], ")"
                | "case(", ws, [ value, { ws, ",", ws, value }, [ ws, ",", ws, otherwise ] | otherwise ], ws, ")"
                | "dictGet(", ws, string, ws, ",", ws, string, ws, ",", ws, value, { ws, ",", ws, option }, ws, ")"
+               | "geo(", ws, string, { ws, ",", ws, value }, ws, ")"
                | "sql(", ws, [ value, { ws, ",", ws, value } ], ws, ")"
                | "subquery(", ws, plan, ws, ")"
                | ( "fn" | "aggFn" ), ws, ".", ws, word, ws, "(", ws, [ value, { ws, ",", ws, value }, [ ws, ",", ws, given ] | given ], ws, ")" ;

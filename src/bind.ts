@@ -16,8 +16,9 @@ import type { Advisory, Builtin, Codec, ColumnOrigin, Domain, Duration, FixedDur
 import { BUILTIN_BIND, builtinKeyEffect, hasBuiltin } from "./builtins.ts";
 import { advisoryFixFor } from "./advisory-fixes.ts";
 import { attachErrorLocation, ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
-import { allowedCalls, catalogDictionaries, checkFunction, ident, resolveDictionary, serverFunctions, type Functions, type ResolvedDictionary } from "./classify.ts";
+import { allowedCalls, catalogDictionaries, catalogServerVersion, checkFunction, ident, resolveDictionary, serverFunctions, versionAtLeast, type Functions, type ParsedServerVersion, type ResolvedDictionary } from "./classify.ts";
 import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, concat, concatWs, count, noNaN, nodeType, nthValue, ranking, rawFrom, serverCall, stringTest, when, widenedType, windowFunnel, type Grain, type Node } from "./expr.ts";
+import { GEO_OPS, checkGeoArgRt } from "./geo-ops.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { argByNonUnique, asofPicksUnique, atMostOneRow, ledgerOf, limitByTotal, limitTotal, meets, picksUnique, type Proof } from "./evidence.ts";
 import { INSPECT, branchPathOf, dedupeAdvisories, formatCompiledSummary } from "./format.ts";
@@ -43,7 +44,7 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 // and never half of it.
 
 /** The node kinds with a lowering. */
-const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|limitBy|annotate|expect|join|asofJoin|union|latestBy|explode|unpivot|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|inSubquery|case|at|dictGet|subquery|lambda|var|agg|shift|call|aggCall|raw)$/;
+const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|limitBy|annotate|expect|join|asofJoin|union|latestBy|explode|unpivot|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|inSubquery|case|at|dictGet|subquery|lambda|var|agg|shift|call|aggCall|raw|geo)$/;
 const DAY = 86_400_000_000_000n;
 const INT64_MAX = 9_223_372_036_854_775_807n;
 const INT128_MAX = (1n << 127n) - 1n;
@@ -471,19 +472,22 @@ function expressionsOf(node: Node): unknown[] {
 
 /** The method of an expression that makes each operator. */
 const METHOD: Readonly<Record<string, string>> = { NOT: "not", IS_NULL: "isNull", NEG: "neg", ABS: "abs", IS_NAN: "isNaN", NAN_TO_NULL: "nanToNull", IS_FINITE: "isFinite", IS_INFINITE: "isInfinite", FINITE_OR_NULL: "finiteOrNull", ADD: "add", SUB: "sub", MUL: "mul", DIV: "div", INT_DIV_OR_NULL: "floordiv", MOD_OR_NULL: "mod", POW: "pow", EQ: "eq", EQ_NULL_SAFE: "eqNullSafe", NEQ: "ne", LT: "lt", LTE: "le", GT: "gt", GTE: "ge", AND: "and", OR: "or" };
-const SCALAR_KIND = /^(bool|int|float|decimal|string|enum|date|time|uuid|ip)$/;
+const SCALAR_KIND = /^(bool|int|float|decimal|string|enum|date|time|uuid|ip|h3)$/;
 /** Returns undefined when a cast from `from` to `to` has a verified ClickHouse lowering (A18), or a refusal reason. */
 function castRefusal(from: RType, to: RType, rawTo: string): string | undefined {
   if (from.kind === "any" || to.kind === "any") return "both source and target types must be known";
   if (/^(?:Nullable\()?(LowCardinality|SimpleAggregateFunction)\(/.test(rawTo)) return "target wrapper or FixedString width has no checked lowering";
+  if (from.kind === "geo" && to.kind === "geo") {
+    return from.geo === to.geo || to.geo === "Geometry" ? undefined : "unsupported geo conversion";
+  }
   if (from.text === to.text) return SCALAR_KIND.test(to.kind) ? undefined : "non-scalar target";
   if (/^FixedString\(/.test(rawTo) || /^FixedString\(/.test(to.text)) return "target wrapper or FixedString width has no checked lowering";
   if (to.text === "String") return SCALAR_KIND.test(from.kind) ? undefined : "non-scalar source";
   if (from.kind === "string") {
     if (to.kind === "date") return "ClickHouse silently clamps out-of-range calendar strings when casting to Date/Date32";
-    return /^(int|float|decimal|bool|uuid|ip)$/.test(to.kind) ? undefined : "unsupported string conversion";
+    return /^(int|float|decimal|bool|uuid|ip|h3)$/.test(to.kind) ? undefined : "unsupported string conversion";
   }
-  if (/^(int|float|decimal)$/.test(from.kind)) return /^(int|float|decimal|bool)$/.test(to.kind) ? undefined : "unsupported numeric conversion";
+  if (/^(int|float|decimal|h3)$/.test(from.kind)) return /^(int|float|decimal|bool|h3)$/.test(to.kind) ? undefined : "unsupported numeric conversion";
   if (from.kind === "bool") return /^(int|float|decimal)$/.test(to.kind) ? undefined : "unsupported Bool conversion";
   if ((from.kind === "date" || from.kind === "time") && (to.kind === "date" || to.kind === "time")) {
     return temporalCastRefusal(from, to);
@@ -551,6 +555,8 @@ class Binder {
   /** The server's functions, as each catalog the plan's tables come from lists them (§3.1 rule 8). */
   readonly #functions: ReadonlySet<Functions>;
   readonly #dictionaries: readonly (readonly ResolvedDictionary[])[];
+  /** Parsed server versions attached to catalog snapshots for version-aware advisories (#789). */
+  readonly #serverVersions: readonly ParsedServerVersion[];
 
   constructor(
     sources: ReadonlyMap<string, readonly Col[]>,
@@ -567,6 +573,8 @@ class Binder {
     const dicts = [...sources.values()].map((cols) => catalogDictionaries.get(cols)).filter((d): d is readonly ResolvedDictionary[] => Boolean(d?.length));
     if (extraDicts?.length) dicts.push(extraDicts);
     this.#dictionaries = [...new Set(dicts)];
+    const versions = [...sources.values()].map((cols) => catalogServerVersion.get(cols)).filter((v): v is ParsedServerVersion => v !== undefined);
+    this.#serverVersions = [...new Set(versions)];
   }
 
   #emitAdvice(adv: Omit<Advisory, "path">, originNode?: PlanNode, explicitPlace?: Place): void {
@@ -921,16 +929,55 @@ class Binder {
         return new Ex(node, arg.grain, nodeType.get(node)!, false);
       }
       case "call":
-      case "aggCall":
+      case "aggCall": {
         // A server function, held to the server's list that the catalog of the plan's tables has, or to the allow-list it was read
         // under (§3.1 rule 8, §5.5).
         checkFunction(node.fn, node.kind === "aggCall", this.#functions, allowedCalls.has(node));
+        if (node.kind === "call") {
+          const coordOrderFns: Readonly<Record<string, string>> = {
+            geoToH3: "geo.toH3(lon, lat, res)",
+            geoDistance: "geo.distanceM(lon1, lat1, lon2, lat2)",
+            greatCircleDistance: "geo.greatCircleM(lon1, lat1, lon2, lat2)",
+            pointInPolygon: "geo.pointInPolygon(point, polygon)",
+            h3PointDistM: "geo.h3PointDistM(lon1, lat1, lon2, lat2)",
+            h3ToGeo: "geo.h3ToGeo(cell)",
+            h3ToGeoBoundary: "geo.h3ToBoundary(cell)",
+          };
+          if (Object.hasOwn(coordOrderFns, node.fn)) {
+            this.#emitAdvice({
+              code: "A-GEO-COORD-ORDER",
+              message: `Raw fn.${node.fn}() is sensitive to ClickHouse's (lon, lat) vs (lat, lon) coordinate order and server settings (geotoh3_argument_order / h3togeo_lon_lat_result_order).`,
+              suggestion: `Use ${coordOrderFns[node.fn]} which enforces canonical (lon, lat) order across ClickHouse versions.`,
+            });
+          }
+          if (node.fn === "h3PolygonToCells") {
+            const affected = this.#serverVersions.find((v) => versionAtLeast(v, 26, 2) && !versionAtLeast(v, 26, 11));
+            if (affected) {
+              this.#emitAdvice({
+                code: "A-GEO-VERSION-BUG",
+                message: `ClickHouse ${affected.raw} has known h3PolygonToCells() coordinate/polygon regressions in 26.2–26.10.`,
+                suggestion: "Use geo.h3PolygonToCells(polygon, res, mode) which lowers to h3PolygonToCellsWithContainment(), or upgrade ClickHouse to >= 26.11.",
+              });
+            }
+          }
+          if (node.fn === "lengthSpheroid" || node.fn === "exteriorRing" || node.fn === "groupPolygonUnion") {
+            const tooOld = this.#serverVersions.find((v) => !versionAtLeast(v, 26, 11));
+            if (tooOld) {
+              this.#emitAdvice({
+                code: "A-GEO-VERSION-BUG",
+                message: `fn.${node.fn}() requires ClickHouse >= 26.11, but the catalog snapshot reports server version ${tooOld.raw}.`,
+                suggestion: "Upgrade ClickHouse to >= 26.11 or avoid 26.11-only geo functions against older servers.",
+              });
+            }
+          }
+        }
         return serverCall(
           node.fn,
           node.args.map((arg, i) => this.#at(["args", i], () => ex(arg))),
           node.kind === "aggCall",
           node.params.map((p, i) => this.#at(["params", i], () => ex(p))),
         );
+      }
       case "raw":
         return rawFrom(node.parts.map((part, i) => (typeof part === "string" ? part : this.#at(["parts", i], () => ex(part)))));
       case "case": {
@@ -1027,6 +1074,19 @@ class Binder {
         if (node.keys.length !== dict.keys.length) {
           fail("E-TYPE", `Dictionary ${JSON.stringify(dict.fullName)} expects ${dict.keys.length} key(s) (${dict.keys.map((k) => k.name).join(", ")}), got ${node.keys.length}.`);
         }
+        const isPolyDict =
+          Boolean(dict.layout && dict.layout.startsWith("POLYGON")) ||
+          dict.keys.some((k) => k.rt.kind === "geo");
+        if (isPolyDict) {
+          const affected = this.#serverVersions.find((v) => versionAtLeast(v, 26, 2) && !versionAtLeast(v, 26, 11));
+          if (affected) {
+            this.#emitAdvice({
+              code: "A-GEO-VERSION-BUG",
+              message: `Polygon dictionary lookup ${JSON.stringify(dict.fullName)} on ClickHouse ${affected.raw} is affected by 26.2–26.10 polygon dictionary index/coordinate regressions.`,
+              suggestion: "Verify point-in-polygon dictionary results on a known coordinate pair, or upgrade ClickHouse to >= 26.11.",
+            });
+          }
+        }
         const bindArg = (part: Node, target: RType): Ex => {
           if (part.kind === "param" && part.type === undefined) {
             this.#use(part, target, criterion, false);
@@ -1043,6 +1103,42 @@ class Binder {
         const checked = checkDictLookup(node.dictionary, node.attribute, keyExs, defEx, node.orNull === true, [[dict]]);
         this.dicts.set(node, { fullName: checked.fullName, attrRt: checked.attrRt, keyRts: checked.keyRts });
         return checked.ex;
+      }
+      case "geo": {
+        const spec = GEO_OPS[node.op];
+        if (!spec) fail("E-IR", `Unknown geo op ${JSON.stringify(node.op)}.`);
+        if (node.args.length < spec.minArgs || node.args.length > spec.maxArgs) {
+          fail("E-TYPE", `geo.${node.op}() expects ${spec.minArgs === spec.maxArgs ? spec.minArgs : `${spec.minArgs}..${spec.maxArgs}`} argument(s), got ${node.args.length}.`);
+        }
+        let anyNull = false;
+        for (let i = 0; i < node.args.length; i++) {
+          const arg = node.args[i]!;
+          const kind = spec.argKinds[i]!;
+          const peerRt =
+            kind === "num" ? t.Float64.rt
+            : kind === "int" ? t.Int64.rt
+            : kind === "h3" ? t.H3Index.rt
+            : kind === "str" ? t.String.rt
+            : kind === "bool" ? t.Bool.rt
+            : kind === "point" ? t.Point.rt
+            : undefined;
+          const boundArg = this.#at(["args", i], () => {
+            if (arg.kind === "param" && arg.type === undefined && peerRt) {
+              this.#use(arg, peerRt, criterion, false);
+              const { types } = this.seen;
+              if (!types.has(arg)) types.set(arg, peerRt);
+              else if (types.get(arg)?.text !== peerRt.text) types.set(arg, null);
+              return new Ex(arg, "row", peerRt, false);
+            }
+            return this.ex(arg, c, criterion, peerRt);
+          });
+          if (boundArg.grain !== "row") fail("E-COMBO", `geo.${node.op}() argument ${i + 1} must be a row expression.`);
+          const err = checkGeoArgRt(boundArg.rt, kind);
+          if (err) fail("E-TYPE", `geo.${node.op}() argument ${i + 1}: ${err}.`);
+          if (boundArg.rt.nullable) anyNull = true;
+        }
+        const outRt = SCALAR_KIND.test(spec.ret.kind) ? nullable(spec.ret, anyNull) : spec.ret;
+        return new Ex(node, "row", outRt, false);
       }
       case "subquery": {
         const savedSides = this.#sides;
@@ -1065,7 +1161,7 @@ class Binder {
         }
         this.subProofs.push(subProof);
         const col = sub.cols[0]!;
-        if (col.rt.kind !== "any" && !/^(bool|int|float|decimal|string|enum|date|time|uuid|ip)$/.test(col.rt.kind)) {
+        if (col.rt.kind !== "any" && !SCALAR_KIND.test(col.rt.kind)) {
           return notYet(`Compiling subquery() returning non-scalar ${col.rt.text || col.rt.kind}`, "ClickHouse scalar subqueries wrap empty results in Nullable(), which is unsupported for Array, Map, Tuple, JSON, and opaque types; use semiJoin() for multi-column filtering.");
         }
         return new Ex(node, "row", nullable(col.rt, true), false);
@@ -3338,7 +3434,7 @@ function exprHasCol(node: Node): boolean {
   if (node.kind === "bin") return exprHasCol(node.lhs) || exprHasCol(node.rhs);
   if (node.kind === "unary") return exprHasCol(node.arg);
   if (node.kind === "cast") return exprHasCol(node.arg);
-  if (node.kind === "call" || node.kind === "builtin") return node.args.some(exprHasCol);
+  if (node.kind === "call" || node.kind === "builtin" || node.kind === "geo") return node.args.some(exprHasCol);
   return false;
 }
 
@@ -3348,6 +3444,7 @@ function hasNonPushdownExpr(node: Node): boolean {
     case "call":
     case "builtin":
     case "dictGet":
+    case "geo":
     case "at":
     case "inSubquery":
     case "subquery":

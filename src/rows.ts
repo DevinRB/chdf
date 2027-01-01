@@ -15,7 +15,7 @@ import type {
   SchemaSpec,
   Table,
 } from "../spec/contracts.ts";
-import { daysFromCivil, isDateValue, isDecimalValue, isInstantValue, parseDtype } from "./dtype.ts";
+import { daysFromCivil, geoWireDtype, isDateValue, isDecimalValue, isGeoKind, isInstantValue, parseDtype } from "./dtype.ts";
 import { fail } from "./errors.ts";
 import {
   DateValueImpl,
@@ -443,7 +443,11 @@ function coerceNestedValue(raw: unknown, dtype: ChDtype, colName: string): unkno
 }
 
 function isNullableDtype(dtype: ChDtype): boolean {
-  return dtype.kind === "nullable" || ((dtype.kind === "lowCardinality" || dtype.kind === "simpleAggregateFunction") && isNullableDtype(dtype.inner));
+  return (
+    dtype.kind === "nullable" ||
+    (dtype.kind === "geo" && dtype.geo === "Geometry") ||
+    ((dtype.kind === "lowCardinality" || dtype.kind === "simpleAggregateFunction") && isNullableDtype(dtype.inner))
+  );
 }
 
 export function coerceValue(raw: unknown, dtype: ChDtype, colName: string): unknown {
@@ -690,10 +694,33 @@ export function coerceValue(raw: unknown, dtype: ChDtype, colName: string): unkn
       }
       fail("E-TYPE", `Column ${JSON.stringify(colName)}: expected Tuple array${hasAllNames ? " or plain object" : ""}, got ${typeof val}.`);
     }
+    case "geo": {
+      if (base.geo !== "Geometry") {
+        return coerceNestedValue(raw, geoWireDtype(base.geo), colName);
+      }
+      if (raw === null || raw === undefined) return null;
+      if (typeof raw !== "object" || Array.isArray(raw)) {
+        fail("E-TYPE", `Column ${JSON.stringify(colName)}: expected Geometry object { type, coordinates } or null.`);
+      }
+      const g = raw as { readonly type?: unknown; readonly coordinates?: unknown };
+      if (typeof g.type !== "string" || !isGeoKind(g.type) || g.type === "Geometry") {
+        fail("E-TYPE", `Column ${JSON.stringify(colName)}: invalid Geometry type tag ${JSON.stringify(g.type)}.`);
+      }
+      return Object.freeze({ type: g.type, coordinates: coerceNestedValue(g.coordinates, geoWireDtype(g.type), `${colName}.coordinates`) });
+    }
     case "string": {
       if (base.fixed !== undefined) {
+        if (raw instanceof Uint8Array) {
+          if (raw.byteLength > base.fixed) {
+            fail("E-TYPE", `Column ${JSON.stringify(colName)}: value (${raw.byteLength} bytes) exceeds FixedString(${base.fixed}).`);
+          }
+          if (raw.byteLength === base.fixed) return raw;
+          const padded = new Uint8Array(base.fixed);
+          padded.set(raw);
+          return padded;
+        }
         if (typeof raw !== "string") {
-          fail("E-TYPE", `Column ${JSON.stringify(colName)}: expected string for FixedString(${base.fixed}), got ${typeof raw}.`);
+          fail("E-TYPE", `Column ${JSON.stringify(colName)}: expected string or Uint8Array for FixedString(${base.fixed}), got ${typeof raw}.`);
         }
         const byteLen = encodeUtf8(raw).length;
         if (byteLen > base.fixed) {
@@ -701,7 +728,7 @@ export function coerceValue(raw: unknown, dtype: ChDtype, colName: string): unkn
         }
         return byteLen < base.fixed ? raw + "\0".repeat(base.fixed - byteLen) : raw;
       }
-      if (typeof raw === "string") return raw;
+      if (typeof raw === "string" || raw instanceof Uint8Array) return raw;
       if (typeof raw === "object" && raw !== null) {
         if (isDecimalValue(raw)) return raw.toString();
         if (isInstantValue(raw)) return raw.toISOString();
@@ -1063,7 +1090,7 @@ function inferAndCoerceColumn(
       let allStrOrNull = true;
       for (let r = 0; r < numRows; r++) {
         const v = values[r];
-        if (v !== null && typeof v !== "string") {
+        if (v !== null && typeof v !== "string" && !(v instanceof Uint8Array)) {
           allStrOrNull = false;
           break;
         }

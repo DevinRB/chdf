@@ -196,4 +196,15 @@ sealedQueryKey
 sealedQueryOptions
 sealedInfiniteQueryOptions
 createSealedResource
-
+# ClickHouse geo functions and dictionary DDL keywords cited in spec/spec.md (decision 0258).
+POLYGON
+FLAT
+LAYOUT
+RANGE
+RowBinary
+geoToH3
+geoDistance
+greatCircleDistance
+h3ToGeoBoundary
+h3PolygonToCells
+h3PolygonToCellsWithContainment

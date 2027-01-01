@@ -289,6 +289,8 @@ export interface ColumnInit {
   readonly storage: ColumnStorage;
   readonly validity?: Uint8Array;
   readonly readValue: (row: number) => unknown;
+  /** Optional raw-byte reader for binary/string columns without contiguous `utf8` storage. */
+  readonly readBytes?: (row: number) => Uint8Array;
   /** Optional extra buffers (e.g. inside nested children) released on detach(). */
   readonly extraBuffers?: readonly ArrayBuffer[];
 }
@@ -398,6 +400,8 @@ function readNumericStorage(
   }
 }
 
+let fallbackBytesEnc: TextEncoder | undefined;
+
 export class ColumnImpl<C extends ColType = ColType> implements Column<C> {
   readonly #info: ResultColumn;
   readonly #length: number;
@@ -405,6 +409,7 @@ export class ColumnImpl<C extends ColType = ColType> implements Column<C> {
   readonly #storage: ColumnStorage;
   readonly #validity?: Uint8Array;
   readonly #read: (row: number) => unknown;
+  readonly #readBytes?: (row: number) => Uint8Array;
   readonly #state: DetachState;
   readonly #extraBuffers: readonly ArrayBuffer[];
 
@@ -415,6 +420,7 @@ export class ColumnImpl<C extends ColType = ColType> implements Column<C> {
     this.#storage = init.storage;
     this.#validity = init.validity;
     this.#read = init.readValue;
+    this.#readBytes = init.readBytes;
     this.#state = state;
     this.#extraBuffers = init.extraBuffers ?? [];
   }
@@ -432,6 +438,60 @@ export class ColumnImpl<C extends ColType = ColType> implements Column<C> {
     }
     if (!isValidBit(this.#validity, row)) return null as JsOf<C>;
     return this.#read(row) as JsOf<C>;
+  }
+
+  #assertBytesCapable(method: string): void {
+    if (this.#readBytes) return;
+    if (this.#storage.kind === "utf8") return;
+    if (this.#storage.kind === "dictionary" && this.#storage.dictionary.kind === "utf8") return;
+    const base = unwrapDtype(this.#info.dtype);
+    if (base.kind === "string") return;
+    fail("E-TYPE", `${method}() requires a String or FixedString column, not ${this.#info.typeText}.`);
+  }
+
+  #bytesAt(row: number): Uint8Array | null {
+    if (!isValidBit(this.#validity, row)) return null;
+    if (this.#readBytes) {
+      const b = this.#readBytes(row);
+      return b === null || b.constructor === Uint8Array ? b : new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+    }
+    const st = this.#storage;
+    if (st.kind === "utf8") {
+      const start = Number(st.offsets[row]!);
+      const end = Number(st.offsets[row + 1]!);
+      return new Uint8Array(st.bytes.buffer, st.bytes.byteOffset + start, end - start);
+    }
+    if (st.kind === "dictionary" && st.dictionary.kind === "utf8") {
+      const code = st.codes[row]!;
+      if (code < 0) return null;
+      const dict = st.dictionary;
+      const start = Number(dict.offsets[code]!);
+      const end = Number(dict.offsets[code + 1]!);
+      return new Uint8Array(dict.bytes.buffer, dict.bytes.byteOffset + start, end - start);
+    }
+    const v = this.#read(row);
+    if (v === null || v === undefined) return null;
+    if (v instanceof Uint8Array) {
+      return v.constructor === Uint8Array ? v : new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+    }
+    return (fallbackBytesEnc ??= new TextEncoder()).encode(String(v));
+  }
+
+  getBytes(row: number): Uint8Array | null {
+    checkDetached(this.#state);
+    this.#assertBytesCapable("getBytes");
+    if (!Number.isSafeInteger(row) || row < 0 || row >= this.#length) {
+      fail("E-TYPE", `Row index ${String(row)} is out of bounds for column ${JSON.stringify(this.#info.name)} of length ${this.#length}.`);
+    }
+    return this.#bytesAt(row);
+  }
+
+  toBytes(): (Uint8Array | null)[] {
+    checkDetached(this.#state);
+    this.#assertBytesCapable("toBytes");
+    const out = new Array<Uint8Array | null>(this.#length);
+    for (let i = 0; i < this.#length; i++) out[i] = this.#bytesAt(i);
+    return out;
   }
 
   toFloat64Array(options?: { readonly allowPrecisionLoss?: boolean }): Float64Array {
@@ -488,7 +548,7 @@ export class ColumnImpl<C extends ColType = ColType> implements Column<C> {
   }
 }
 
-strict(ColumnImpl.prototype, { get: 1, toFloat64Array: "1 allowPrecisionLoss", toArray: 0 });
+strict(ColumnImpl.prototype, { get: 1, getBytes: 1, toBytes: 0, toFloat64Array: "1 allowPrecisionLoss", toArray: 0 });
 
 export const WITH_META = Symbol("withMeta");
 export const SLICE = Symbol("slice");
@@ -539,11 +599,14 @@ function sliceStorageRange(storage: ColumnStorage, from: number, to: number): Co
         signed: storage.signed,
       };
     case "utf8": {
+      if (count === 0) {
+        return { kind: "utf8", offsets: new Int32Array(1), bytes: new Uint8Array(0) };
+      }
       if (storage.offsets.length <= from) {
         return { kind: "utf8", offsets: storage.offsets, bytes: storage.bytes };
       }
       const slicedOffsets = storage.offsets.subarray(from, to + 1);
-      const endByte = count === 0 ? 0 : slicedOffsets.length > 0 ? Number(slicedOffsets[slicedOffsets.length - 1]!) : 0;
+      const endByte = slicedOffsets.length > 0 ? Number(slicedOffsets[slicedOffsets.length - 1]!) : 0;
       return {
         kind: "utf8",
         offsets: slicedOffsets,
@@ -644,6 +707,7 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
         storage: sliceStorageRange(init.storage, from, to),
         ...(validity ? { validity } : {}),
         readValue: from === 0 ? init.readValue : (row: number) => init.readValue(row + from),
+        ...(init.readBytes ? { readBytes: from === 0 ? init.readBytes : (row: number) => init.readBytes!(row + from) } : {}),
         ...(init.extraBuffers ? { extraBuffers: init.extraBuffers } : {}),
       };
     });

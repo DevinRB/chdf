@@ -370,3 +370,11 @@ TS2345  unknown query alias rejected on paramSchema
 TS2322  missing required non-default column sym
 TS2353  MATERIALIZED column excluded from InsertRowOf
 TS2353  ALIAS column excluded from InsertRowOf
+TS2345  Nullable(Point) is forbidden in ClickHouse
+TS2345  Nullable(Polygon) is forbidden in ClickHouse
+TS2345  Nullable(Geometry) is forbidden in ClickHouse
+TS2339  TH3Index does not expose numeric add()
+TS2339  TH3Index does not expose numeric sum()
+TS2769  TH3Index cannot compare directly with plain UInt64
+TS2345  geo.lon expects Point, not Polygon
+TS2345  geo.h3PolygonToCells expects Polygon | MultiPolygon, not Point

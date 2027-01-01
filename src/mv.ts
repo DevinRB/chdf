@@ -389,7 +389,9 @@ function rewriteMeasureExpr(
           keys: Object.freeze(node.keys.map(walk)),
           ...(node.default ? { default: walk(node.default) } : {}),
         });
-      case "builtin": return Object.freeze({ ...node, args: Object.freeze(node.args.map(walk)) });
+      case "builtin":
+      case "geo":
+        return Object.freeze({ ...node, args: Object.freeze(node.args.map(walk)) });
       case "lambda": return Object.freeze({ ...node, body: walk(node.body) });
       default: return node;
     }

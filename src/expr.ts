@@ -9,6 +9,7 @@ import { decodeCursor } from "./cursor.ts";
 import { civilDate, formatDecimal, instantISO, isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
 import { fail, nearest, notYet } from "./errors.ts";
 import { DENO_INSPECT, INSPECT, JUPYTER_DISPLAY, formatExprSummary, jupyterBundle } from "./format.ts";
+import { GEO_OPS, GEO_OP_NAMES, H3_CONTAINMENT_CODES, checkGeoArgRt, type GeoArgKind, type GeoOp } from "./geo-ops.ts";
 import type { PlanNode } from "./plan.ts";
 import { frameData, localFrameData, registerLocalSubquery, registerSubqueryFrame } from "./semantics.ts";
 import { atMost, given, isPlainObject, strict, takes } from "./takes.ts";
@@ -16,8 +17,8 @@ import { ANY, BOOL, DATE_DIFF_UNITS, DAY, FLOAT, SCALAR_LIT, TIME_DIFF_UNITS, UI
 import { ZERO_FIXED_DURATION, canonical, duration, fixedDuration, nonNegativeFixedDuration, type Canonical } from "./value.ts";
 
 export type Grain = "row" | "agg";
-/** ClickHouse anyOrNull/argMaxOrNull/argMinOrNull keep Array and Map non-nullable; Tuple, JSON, and scalars become Nullable. */
-const aggRt = (rt: RType): RType => (rt.kind === "array" || rt.kind === "map" ? rt : nullable(rt));
+/** ClickHouse anyOrNull/argMaxOrNull/argMinOrNull keep Array, Map, and Geo non-nullable; Tuple, JSON, and scalars become Nullable. */
+const aggRt = (rt: RType): RType => (rt.kind === "array" || rt.kind === "map" || rt.kind === "geo" ? rt : nullable(rt));
 
 // ---- What the builder writes and the loader reads ------------------------------
 //
@@ -155,6 +156,7 @@ export type Node =
   | { readonly kind: "at"; readonly base: Node; readonly key: Node }
   | { readonly kind: "builtin"; readonly name: Builtin; readonly args: readonly Node[]; readonly options: BuiltinOptions }
   | { readonly kind: "dictGet"; readonly dictionary: string; readonly attribute: string; readonly keys: readonly Node[]; readonly default?: Node; readonly orNull?: true }
+  | { readonly kind: "geo"; readonly op: GeoOp; readonly args: readonly Node[] }
   | { readonly kind: "lambda"; readonly params: readonly string[]; readonly body: Node }
   | { readonly kind: "var"; readonly name: string }
   | { readonly kind: "agg"; readonly kernel: Kernel; readonly args: readonly Node[]; readonly options: Options; readonly where: Node | null; readonly distinct: boolean }
@@ -2565,9 +2567,18 @@ const failNotComparable = (a: RType, b: RType): never => {
   return fail("E-TYPE", `${name(a)} is not comparable with ${name(b)}${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
 };
 
-function paramNode(p: Placeholder, type?: "String" | "Int64"): Node {
+function paramNode(p: Placeholder, type?: "String" | "Int64" | "Float64" | "UInt64" | "Bool" | "Point"): Node {
   const node: Node = freeze({ kind: "param", name: p.name, ...(type ? { type } : {}), ...(p.required ? {} : { optional: true as const }) });
-  if (type) nodeType.set(node, type === "String" ? t.String.rt : t.Int64.rt);
+  if (type) {
+    const rt =
+      type === "String" ? t.String.rt
+      : type === "Int64" ? t.Int64.rt
+      : type === "Float64" ? t.Float64.rt
+      : type === "UInt64" ? t.UInt64.rt
+      : type === "Bool" ? t.Bool.rt
+      : t.Point.rt;
+    nodeType.set(node, rt);
+  }
   return node;
 }
 
@@ -3382,6 +3393,15 @@ function checkDictKey(keyEx: Ex, spec: { readonly name: string; readonly typeTex
   }
   // Enum codes can look up String-keyed label dictionaries by their label text.
   if (got.kind === "enum" && exp.kind === "string") return;
+  // POLYGON dictionaries declare Polygon/MultiPolygon/Ring keys and are looked up by Point.
+  if (
+    exp.kind === "geo" &&
+    (exp.geo === "Polygon" || exp.geo === "MultiPolygon" || exp.geo === "Ring") &&
+    got.kind === "geo" &&
+    got.geo === "Point"
+  ) {
+    return;
+  }
   fail("E-TYPE", `Dictionary ${JSON.stringify(fullName)} key ${JSON.stringify(spec.name)} expects ${spec.typeText}, got ${got.text || got.kind}.`);
 }
 
@@ -4466,3 +4486,98 @@ strict(Ex.prototype, {
   roll: 1, cum: 1, over: 1,
 });
 Object.freeze(Ex.prototype);
+
+// ---- Closed L9-safe `geo.*` expression builders (ADR 0258, #782) -------------
+
+function geoArgNode(op: GeoOp, idx: number, raw: unknown, kind: GeoArgKind): { readonly node: Node; readonly nullable: boolean } {
+  if (raw instanceof Placeholder) {
+    const pType =
+      kind === "num" ? "Float64"
+      : kind === "int" ? "Int64"
+      : kind === "h3" ? "UInt64"
+      : kind === "str" ? "String"
+      : kind === "bool" ? "Bool"
+      : kind === "point" ? "Point"
+      : undefined;
+    return { node: paramNode(raw, pType), nullable: false };
+  }
+  if (raw instanceof Ex) {
+    checkBound(raw);
+    if (raw.grain !== "row") fail("E-COMBO", `geo.${op}() argument ${idx + 1} must be a row expression.`);
+    const err = checkGeoArgRt(raw.rt, kind);
+    if (err) fail("E-TYPE", `geo.${op}() argument ${idx + 1}: ${err}.`);
+    return { node: raw.node, nullable: raw.rt.nullable };
+  }
+  switch (kind) {
+    case "num":
+      if (typeof raw !== "number" && typeof raw !== "bigint") {
+        fail("E-TYPE", `geo.${op}() argument ${idx + 1} expects a number or numeric expression, got ${typeof raw}.`);
+      }
+      return { node: lit(typeof raw === "bigint" ? Number(raw) : raw, t.Float64.rt), nullable: false };
+    case "int":
+      if (typeof raw !== "number" && typeof raw !== "bigint") {
+        fail("E-TYPE", `geo.${op}() argument ${idx + 1} expects an integer or integer expression, got ${typeof raw}.`);
+      }
+      return { node: lit(raw, t.Int64.rt), nullable: false };
+    case "h3":
+      if (typeof raw !== "number" && typeof raw !== "bigint") {
+        fail("E-TYPE", `geo.${op}() argument ${idx + 1} expects an H3Index (bigint/number or expression), got ${typeof raw}.`);
+      }
+      return { node: lit(raw, t.H3Index.rt), nullable: false };
+    case "str":
+      if (typeof raw !== "string") {
+        fail("E-TYPE", `geo.${op}() argument ${idx + 1} expects a string or String expression, got ${typeof raw}.`);
+      }
+      return { node: lit(raw, t.String.rt), nullable: false };
+    case "bool":
+      if (typeof raw !== "boolean") {
+        fail("E-TYPE", `geo.${op}() argument ${idx + 1} expects a boolean or Bool expression, got ${typeof raw}.`);
+      }
+      return { node: lit(raw, t.Bool.rt), nullable: false };
+    case "point":
+      return { node: lit(raw, t.Point.rt), nullable: false };
+    default:
+      return fail("E-TYPE", `geo.${op}() argument ${idx + 1} expects a native geo expression.`);
+  }
+}
+
+function makeGeoCall(op: GeoOp, rawArgs: readonly unknown[]): Ex {
+  const spec = GEO_OPS[op];
+  let end = rawArgs.length;
+  while (end > spec.minArgs && rawArgs[end - 1] === undefined) end--;
+  const args = rawArgs.slice(0, end);
+  if (args.length < spec.minArgs || args.length > spec.maxArgs) {
+    const want = spec.minArgs === spec.maxArgs ? `${spec.minArgs}` : `${spec.minArgs}..${spec.maxArgs}`;
+    fail("E-TYPE", `geo.${op}() expects ${want} argument(s), got ${args.length}.`);
+  }
+  if (args.some(isDeferred)) {
+    return defer((scope) => makeGeoCall(op, args.map((a) => resolveDeferred(a, scope))), "row", spec.ret);
+  }
+  const nodes: Node[] = [];
+  let anyNull = false;
+  for (let i = 0; i < args.length; i++) {
+    let val = args[i];
+    if (op === "h3PolygonToCells" && i === 2 && typeof val === "string") {
+      const code = (H3_CONTAINMENT_CODES as Readonly<Record<string, number>>)[val];
+      if (code === undefined) {
+        fail("E-VALUE", `geo.h3PolygonToCells() mode must be "center", "full", "overlap", or "overlap_bbox", got ${JSON.stringify(val)}.`);
+      }
+      val = code;
+    }
+    const arg = geoArgNode(op, i, val, spec.argKinds[i]!);
+    nodes.push(arg.node);
+    if (arg.nullable) anyNull = true;
+  }
+  const outRt = SCALAR_LIT.test(spec.ret.kind) ? nullable(spec.ret, anyNull) : spec.ret;
+  return new Ex(freeze({ kind: "geo", op, args: freeze(nodes) }), "row", outRt, false);
+}
+
+/** Closed L9-safe geospatial & Uber H3 expression builders (canonical `(lon, lat)` order; ADR 0258). */
+export const geo: Readonly<Record<GeoOp, (...args: unknown[]) => Ex>> = /* @__PURE__ */ (() => {
+  const ns = Object.create(null) as Record<GeoOp, (...args: unknown[]) => Ex>;
+  for (const op of GEO_OP_NAMES) {
+    ns[op] = takes(`geo.${op}`, GEO_OPS[op].maxArgs, (...args: unknown[]) => makeGeoCall(op, args));
+  }
+  return Object.freeze(ns);
+})();
+

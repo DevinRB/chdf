@@ -177,6 +177,7 @@ export function rtFromTypeText(text: string): RType {
       case "uuid": return t.UUID.rt;
       case "ipv4": return t.IPv4.rt;
       case "ipv6": return t.IPv6.rt;
+      case "geo": return Object.freeze({ kind: "geo", nullable: false, text: dt.geo, geo: dt.geo });
       case "array": return arrayOf(conv(dt.item, rawText));
       case "map": return Object.freeze({ kind: "map", nullable: false, text: rawText, key: conv(dt.key, rawText), item: conv(dt.value, rawText) });
       case "tuple":

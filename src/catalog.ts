@@ -18,7 +18,15 @@
 // column's `domain`, and becomes the suggestions of its type.
 
 import type { CatalogSnapshot, ChDtype, ColumnInfo, Observations, Roles, TableRoles } from "../spec/contracts.ts";
-import { catalogDictionaries, fnName, serverFunctions, type Functions, type ResolvedDictionary } from "./classify.ts";
+import {
+  catalogDictionaries,
+  catalogServerVersion,
+  fnName,
+  parseClickHouseVersion,
+  serverFunctions,
+  type Functions,
+  type ResolvedDictionary,
+} from "./classify.ts";
 import { formatDtype } from "./dtype.ts";
 import { fail, nearest } from "./errors.ts";
 import { INSPECT } from "./format.ts";
@@ -79,6 +87,7 @@ const DTYPES = nodes({
   uuid: shape({}),
   ipv4: shape({}),
   ipv6: shape({}),
+  geo: shape({ geo: among("Point", "Ring", "LineString", "MultiPoint", "MultiLineString", "Polygon", "MultiPolygon", "Geometry") }),
   nullable: shape({ inner: 5 }),
   lowCardinality: shape({ inner: 5 }),
   simpleAggregateFunction: shape({ fn: fnName, inner: 5 }),
@@ -217,7 +226,12 @@ const SNAPSHOT = shape(
     pulledAt: (value) => (typeof value === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(value) ? value : refuse("pulledAt must be a UTC ISO-8601 timestamp ending in Z")),
     catalogVersion: text,
     tables: many(TABLE),
-    dictionaries: many(shape({ database: text, name: text, keys: PAIRS, attributes: PAIRS }, { elements: text, comment: text })),
+    dictionaries: many(
+      shape(
+        { database: text, name: text, keys: PAIRS, attributes: PAIRS },
+        { layout: text, range: { p: [text, text] }, elements: text, comment: text },
+      ),
+    ),
   },
   {
     // What `fn` and `aggFn` are checked against: each name a function name by its grammar (§3.1 rule 8).
@@ -297,6 +311,8 @@ export function specOf(d: ChDtype): TypeSpecImpl | undefined {
       const jsonText = d.text ?? formatDtype(d);
       return jsonText === "JSON" ? t.JSON : Object.freeze({ ...t.JSON, text: jsonText, rt: Object.freeze({ ...t.JSON.rt, text: jsonText }) });
     }
+    case "geo":
+      return make[d.geo];
     case "opaque":
       return d.text === "JSON" ? t.JSON : undefined;
     default: return make[PLAIN[d.kind]];
@@ -375,12 +391,14 @@ function overlaid(overlays: unknown, tables: readonly Described[]): ReadonlyMap<
 export function catalog(snapshot: unknown, options?: { readonly roles?: unknown }): unknown {
   const tables: Described[] = [];
   let catalogVersion: string;
+  let serverVersion: string | undefined;
   let dictionaries: CatalogSnapshot["dictionaries"];
   let functions: Functions | undefined;
   const obsByTable = new Map<string, Map<string, Observations>>();
   const obsAtByTable = new Map<string, string>();
   try {
     const read = walk<CatalogSnapshot>(snapshot, SNAPSHOT, MAX_ENTRIES, MAX_DEPTH, READ);
+    serverVersion = read.serverVersion;
     const pulled = read.pulledAt.slice(0, 10);
     const seen = new Set<string>();
     const byKey = new Map<string, Described>();
@@ -478,7 +496,7 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
     const size = why.startsWith("more than");
     return fail(size ? "E-CATALOG-SIZE" : "E-IR", `Invalid catalog snapshot: ${why}.`, { suggestion: size ? "Pull fewer databases into the snapshot." : "Regenerate the snapshot with this version of chdf pull." });
   }
-  return model(tables, catalogVersion, dictionaries, functions, obsByTable, obsAtByTable, new Map(), options?.roles);
+  return model(tables, catalogVersion, serverVersion, dictionaries, functions, obsByTable, obsAtByTable, new Map(), options?.roles);
 }
 
 /** Explicit-stack check rejecting raw SQL fragment nodes inside snapshot-stored expressions (L8, L11, L13). */
@@ -519,6 +537,8 @@ export function buildResolvedDictionaries(dictionaries: CatalogSnapshot["diction
         fullName: `${d.database}.${d.name}`,
         keys: Object.freeze(d.keys.map(([name, typeText]) => Object.freeze({ name, typeText, rt: resolveDictType(typeText) }))),
         attributes: attrs,
+        ...(d.layout ? { layout: d.layout.toUpperCase() } : {}),
+        ...(d.range ? { range: Object.freeze([d.range[0], d.range[1]] as const) } : {}),
       });
     }),
   );
@@ -531,6 +551,7 @@ export function buildResolvedDictionaries(dictionaries: CatalogSnapshot["diction
 function model(
   tables: readonly Described[],
   catalogVersion: string,
+  serverVersion: string | undefined,
   dictionaries: CatalogSnapshot["dictionaries"],
   functions: Functions | undefined,
   obsByTable: ReadonlyMap<string, ReadonlyMap<string, Observations>>,
@@ -541,6 +562,7 @@ function model(
   const overlays = new Map(declared);
   if (more !== undefined) for (const [table, roles] of overlaid(more, tables)) overlays.set(table, [...(overlays.get(table) ?? []), ...roles]);
   const resolvedDicts = dictionaries.length ? buildResolvedDictionaries(dictionaries) : undefined;
+  const parsedVersion = parseClickHouseVersion(serverVersion);
   const db = Object.create(null) as Record<string, Record<string, Table>>;
   const sources = new Map<string, readonly Col[]>();
   for (const table of tables) {
@@ -573,6 +595,7 @@ function model(
     if (tableObs) observed.set(cols, tableObs);
     if (functions) serverFunctions.set(cols, functions);
     if (resolvedDicts) catalogDictionaries.set(cols, resolvedDicts);
+    if (parsedVersion) catalogServerVersion.set(cols, parsedVersion);
     (db[table.database] ??= Object.create(null) as Record<string, Table>)[table.table] = new Table(table.database, table.table, cols);
   }
   // Namespaces are frozen objects with no prototype, of own data properties (L2).
@@ -608,9 +631,9 @@ function model(
       return new Fr(root, bound.cols, sources, new Map(), undefined, quantize ? { quantize } : undefined, bound.facts, bound.proof);
     }),
     /** This catalog with more roles declared: a new one, and this one as it was (spec §8). */
-    annotate: takes("annotate", 1, (more: unknown): unknown => model(tables, catalogVersion, dictionaries, functions, obsByTable, obsAtByTable, overlays, more ?? null)),
+    annotate: takes("annotate", 1, (more: unknown): unknown => model(tables, catalogVersion, serverVersion, dictionaries, functions, obsByTable, obsAtByTable, overlays, more ?? null)),
     /** Every table and dictionary the snapshot describes (spec §4.4). No request. */
-    info: takes("info", 0, () => catalogInfo(tables.map((table) => table.read), dictionaries, obsAtByTable)),
+    info: takes("info", 0, () => catalogInfo(tables.map((table) => table.read), dictionaries, obsAtByTable, serverVersion)),
   };
   Object.defineProperty(builtObj, INSPECT, {
     value: () =>

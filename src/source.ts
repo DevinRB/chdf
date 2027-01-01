@@ -237,6 +237,8 @@ function val(value: Json, depth: number, scope: ReadonlySet<string> = new Set())
       const keyText = keys.length === 1 ? ex(keys[0]!) : ex(keys);
       return `dictGet(${args(quote(node["dictionary"] as string), quote(node["attribute"] as string), keyText, node["orNull"] ? "orNull: true" : undefined, node["default"] !== undefined ? `default: ${ex(node["default"]!)}` : undefined)})`;
     }
+    case "geo":
+      return `geo(${args(quote(node["op"] as string), ...(node["args"] as Json[]).map((part) => ex(part)))})`;
     case "builtin": {
       const [receiver, ...rest] = node["args"] as Json[];
       return `${ex(receiver!)}.${node["name"]}(${args(...rest.map((part) => ex(part)), options(node["options"] as Obj, d))})`;
@@ -667,6 +669,13 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
           const opts = record(given.slice(3), "dictGet");
           return { kind: "dictGet", dictionary: given[0]!.value, attribute: given[1]!.value, keys, ...opts };
         }
+        case "geo": {
+          const posArgs = positional(given, "geo");
+          if (posArgs.length < 1 || typeof posArgs[0] !== "string") {
+            return refuse("geo() requires a quoted op name");
+          }
+          return { kind: "geo", op: posArgs[0], args: posArgs.slice(1).map(json) };
+        }
         case "sql": return { kind: "raw", parts: positional(given, "sql").map(json) };
         case "subquery": {
           const args = positional(given, "subquery");
@@ -823,13 +832,11 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
       case "window": return { kind: "window", body: node, scope: one() };
       case "over": {
         const opts = record(given, method);
-        for (const k of Object.keys(opts)) if (k !== "by" && k !== "support") refuse(`over() does not accept ${k}:`);
-        return { kind: "window", body: node, scope: { kind: "over", by: opts["by"] ?? [], support: opts["support"] ?? "joint" } };
+        return { kind: "window", body: node, scope: { ...opts, kind: "over", by: opts["by"] ?? [], support: opts["support"] ?? "joint" } };
       }
       case "cum": {
         const opts = record(given, method);
-        for (const k of Object.keys(opts)) if (k !== "by" && k !== "orderBy" && k !== "support") refuse(`cum() does not accept ${k}:`);
-        return { kind: "window", body: node, scope: { kind: "cum", by: opts["by"] ?? [], orderBy: opts["orderBy"] ?? [], support: opts["support"] ?? "joint" } };
+        return { kind: "window", body: node, scope: { ...opts, kind: "cum", by: opts["by"] ?? [], orderBy: opts["orderBy"] ?? [], support: opts["support"] ?? "joint" } };
       }
       case "roll": {
         const opts = record(given, method);
@@ -837,33 +844,42 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
         const hasRows = "rows" in opts;
         const hasPrec = "preceding" in opts;
         const hasFoll = "following" in opts;
-        if ((hasWin || hasRows) && (hasPrec || hasFoll)) refuse("roll() cannot combine window:/rows: with preceding:/following:");
-        if (hasWin && hasRows) refuse("roll() requires exactly one of window: or rows:");
-        if (!hasWin && !hasRows && !hasPrec && !hasFoll) refuse("roll() requires window:, rows:, or preceding:/following:");
+        const extraOf = (allowed: RegExp): Obj => {
+          const out: Obj = {};
+          for (const k of Object.keys(opts)) if (!allowed.test(k)) out[k] = opts[k]!;
+          return out;
+        };
+        if (((hasWin || hasRows) && (hasPrec || hasFoll)) || (hasWin && hasRows) || (!hasWin && !hasRows && !hasPrec && !hasFoll)) {
+          return { kind: "window", body: node, scope: { kind: "roll", ...opts } };
+        }
         let frame: Obj;
+        let extra: Obj;
         if (hasWin) {
-          for (const k of Object.keys(opts)) if (!/^(window|on|closed|by|minPeriods|support)$/.test(k)) refuse(`roll(window:) does not accept ${k}:`);
+          extra = extraOf(/^(window|on|closed|by|minPeriods|support)$/);
           frame = { kind: "time", on: opts["on"] ?? { kind: "col", name: "" }, length: opts["window"]!, closed: opts["closed"] ?? "right" };
         } else if (hasRows) {
-          for (const k of Object.keys(opts)) if (!/^(rows|orderBy|by|minPeriods|support)$/.test(k)) refuse(`roll(rows:) does not accept ${k}:`);
+          extra = extraOf(/^(rows|orderBy|by|minPeriods|support)$/);
           frame = { kind: "rows", orderBy: opts["orderBy"] ?? [], n: opts["rows"]! };
         } else {
           const prec = opts["preceding"];
           const foll = opts["following"];
           const timed = (isObj(prec) && isDuration(prec)) || (isObj(foll) && isDuration(foll));
           if (timed) {
-            for (const k of Object.keys(opts)) if (!/^(preceding|following|on|closed|by|minPeriods|support)$/.test(k)) refuse(`roll(preceding:/following:) over time does not accept ${k}:`);
+            extra = extraOf(/^(preceding|following|on|closed|by|minPeriods|support)$/);
             const len = prec === undefined || prec === 0 ? { kind: "fixed", ns: "0" } : prec;
             const fwd = foll === undefined || foll === 0 || (isObj(foll) && foll["ns"] === "0") ? undefined : foll;
             frame = { kind: "time", on: opts["on"] ?? { kind: "col", name: "" }, length: len, ...(fwd !== undefined ? { following: fwd } : {}), closed: opts["closed"] ?? "right" };
           } else {
-            for (const k of Object.keys(opts)) if (!/^(preceding|following|orderBy|by|minPeriods|support)$/.test(k)) refuse(`roll(preceding:/following:) over rows does not accept ${k}:`);
-            const p = prec === undefined ? 0 : typeof prec === "number" ? prec : refuse("roll() preceding must be a non-negative integer");
-            const f = foll === undefined ? 0 : typeof foll === "number" ? foll : refuse("roll() following must be a non-negative integer");
+            extra = extraOf(/^(preceding|following|orderBy|by|minPeriods|support)$/);
+            if ((prec !== undefined && typeof prec !== "number") || (foll !== undefined && typeof foll !== "number")) {
+              return { kind: "window", body: node, scope: { kind: "roll", ...opts } };
+            }
+            const p = prec ?? 0;
+            const f = foll ?? 0;
             frame = { kind: "rows", orderBy: opts["orderBy"] ?? [], n: p + 1, ...(f > 0 ? { following: f } : {}) };
           }
         }
-        return { kind: "window", body: node, scope: { kind: "roll", by: opts["by"] ?? [], frame, minPeriods: opts["minPeriods"] ?? 0, support: opts["support"] ?? "joint" } };
+        return { kind: "window", body: node, scope: { ...extra, kind: "roll", by: opts["by"] ?? [], frame, minPeriods: opts["minPeriods"] ?? 0, support: opts["support"] ?? "joint" } };
       }
       case "shift": {
         const [n, extra] = leading();

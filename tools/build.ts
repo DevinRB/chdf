@@ -353,6 +353,7 @@ export declare const concat: typeof C.concat;
 export declare const concatWs: typeof C.concatWs;
 export declare const when: typeof C.when;
 export declare const dictGet: typeof C.dictGet;
+export declare const geo: C.GeoBuilders;
 export declare const law: typeof C.law;
 export declare const rolesOf: typeof C.rolesOf;
 export declare const expr: typeof C.expr;

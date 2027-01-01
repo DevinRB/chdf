@@ -39,6 +39,7 @@ import {
   formatSql,
   fromRequest,
   fromStandardSchema,
+  geo,
   greatest,
   law,
   least,
@@ -208,6 +209,14 @@ import {
   type TEnum,
   type TemporalKey,
   type TFloat,
+  type AdvisoryCode,
+  type CatalogInfo,
+  type DictionaryInfo,
+  type GeoGeometryValue,
+  type GeoPoint,
+  type GeoPolygon,
+  type TGeo,
+  type TH3Index,
   type TInt,
   type TimeDiffUnit,
   type TJson,
@@ -6390,6 +6399,131 @@ export {
   f1Rows, f1FactoryRows, f1ParamStd, f1IntStd, f1ReqStd, f1InsOk, f1InsWithOpt, f1InsBadMissing, f1InsBadMat, f1InsBadAlias,
   f1PlainOk, f1ColMetaOk, f1FromStd, f1FromStdIn, f1BaseStd,
 };
+
+// ---------------------------------------------------------------------------
+// Decision 0258 (#782, #788, #789): Native Geo types, TH3Index, geo.*,
+// Column.getBytes/toBytes, DictionaryInfo.layout/range, CatalogInfo.serverVersion
+// ---------------------------------------------------------------------------
+
+const d258Places = tableRef("geo", "places", {
+  id: t.UInt64,
+  lon: t.Float64,
+  lat: t.Float64,
+  pt: t.Point,
+  ring: t.Ring,
+  line: t.LineString,
+  mpts: t.MultiPoint,
+  mlines: t.MultiLineString,
+  poly: t.Polygon,
+  mpoly: t.MultiPolygon,
+  geom: t.Geometry,
+  h3: t.H3Index,
+  h3Opt: t.Nullable(t.H3Index),
+  wkbCol: t.String,
+});
+
+const d258Zones = tableRef("geo", "zones", {
+  h3: t.H3Index,
+  zoneId: t.UInt64,
+  poly: t.Polygon,
+});
+
+// Geo JS value shapes
+assert<Equal<Js<TGeo<"Point">>, GeoPoint>>();
+assert<Equal<Js<TGeo<"Polygon">>, GeoPolygon>>();
+assert<Equal<Js<TGeo<"Geometry">>, GeoGeometryValue | null>>();
+assert<Equal<Js<TH3Index>, bigint>>();
+
+// ClickHouse forbids Nullable(Point..Geometry)
+// @ts-expect-error Nullable(Point) is forbidden in ClickHouse
+const d258BadNullablePoint = t.Nullable(t.Point);
+// @ts-expect-error Nullable(Polygon) is forbidden in ClickHouse
+const d258BadNullablePoly = t.Nullable(t.Polygon);
+// @ts-expect-error Nullable(Geometry) is forbidden in ClickHouse
+const d258BadNullableGeom = t.Nullable(t.Geometry);
+
+// TH3Index prevents accidental arithmetic, sum/mean, and mixing with plain UInt64
+const d258H3BadAdd = d258Places.select((r) => ({
+  // @ts-expect-error TH3Index does not expose numeric add()
+  bad: r.h3.add(1),
+}));
+const d258H3BadSum = d258Places.agg((r) => ({
+  // @ts-expect-error TH3Index does not expose numeric sum()
+  bad: r.h3.sum(),
+}));
+const d258H3BadEqU64 = d258Places.filter((r) =>
+  // @ts-expect-error TH3Index cannot compare directly with plain UInt64
+  r.h3.eq(r.id),
+);
+
+// TH3Index permits eq/lt/groupBy/join with TH3Index and explicit cast to/from UInt64
+const d258H3Valid = d258Places
+  .join(d258Zones, { on: "h3" })
+  .filter((r) => r.h3.eq(geo.toH3(r.lon, r.lat, 7)))
+  .select((r) => ({
+    h3: r.h3,
+    asU64: r.h3.cast(t.UInt64),
+    fromU64: r.id.cast(t.H3Index),
+    pt: geo.point(r.lon, r.lat),
+    lon: geo.lon(r.pt),
+    lat: geo.lat(r.pt),
+    parent: geo.h3Parent(r.h3, 5),
+    children: geo.h3Children(r.h3, 8),
+    kring: geo.h3KRing(r.h3, 1),
+    centroid: geo.h3ToGeo(r.h3),
+    boundary: geo.h3ToBoundary(r.h3),
+    cells: geo.h3PolygonToCells(r.poly, 7, "overlap"),
+    dist: geo.haversineM(r.lon, r.lat, -122.4, 37.8),
+    inside: geo.pointInPolygon(r.pt, r.poly),
+    rawWkb: geo.wkb(r.pt),
+    tileBox: geo.mvtBbox(12, 655, 1583),
+    tileGeom: geo.mvtEncodeGeom(r.pt, 12, 655, 1583, 4096, 64, true),
+  }));
+
+assert<Equal<typeof d258H3Valid.c.h3, Expr<TH3Index, false>>>();
+assert<Equal<typeof d258H3Valid.c.asU64, Expr<TInt<64, false>, false>>>();
+assert<Equal<typeof d258H3Valid.c.fromU64, Expr<TH3Index, false>>>();
+assert<Equal<typeof d258H3Valid.c.pt, Expr<TGeo<"Point">, false>>>();
+assert<Equal<typeof d258H3Valid.c.lon, Expr<TFloat, false>>>();
+assert<Equal<typeof d258H3Valid.c.centroid, Expr<TGeo<"Point">, false>>>();
+assert<Equal<typeof d258H3Valid.c.boundary, Expr<TGeo<"Ring">, false>>>();
+assert<Equal<typeof d258H3Valid.c.cells, Expr<TArray<TH3Index, false>, false>>>();
+assert<Equal<typeof d258H3Valid.c.tileBox, Expr<TGeo<"Polygon">, false>>>();
+assert<Equal<typeof d258H3Valid.c.tileGeom, Expr<TGeo<"Geometry">, false>>>();
+
+// Mismatched geo geometry kind rejected at compile time
+const d258BadGeoKind = d258Places.select((r) => ({
+  // @ts-expect-error geo.lon expects Point, not Polygon
+  badLon: geo.lon(r.poly),
+  // @ts-expect-error geo.h3PolygonToCells expects Polygon | MultiPolygon, not Point
+  badPoly: geo.h3PolygonToCells(r.pt, 7),
+}));
+
+// Column.getBytes() / toBytes() typing
+declare const d258Col: Column<ColType<TStr, false>>;
+const d258Bytes: Uint8Array | null = d258Col.getBytes(0);
+const d258AllBytes: (Uint8Array | null)[] = d258Col.toBytes();
+
+// DictionaryInfo.layout/range, CatalogInfo.serverVersion, and AdvisoryCode A-GEO-COORD-ORDER / A-GEO-VERSION-BUG
+const d258Dict: DictionaryInfo = {
+  database: "geo",
+  name: "zones_poly",
+  keys: [["area", "Polygon"]],
+  attributes: [["zone_id", "UInt32"]],
+  layout: "POLYGON",
+  range: ["valid_from", "valid_to"],
+};
+declare const d258CatInfo: CatalogInfo;
+const d258ServerVer: string | undefined = d258CatInfo.serverVersion;
+const d258Adv1: AdvisoryCode = "A-GEO-COORD-ORDER";
+const d258Adv2: AdvisoryCode = "A-GEO-VERSION-BUG";
+
+export {
+  d258Places, d258Zones, d258BadNullablePoint, d258BadNullablePoly, d258BadNullableGeom,
+  d258H3BadAdd, d258H3BadSum, d258H3BadEqU64, d258H3Valid, d258BadGeoKind,
+  d258Bytes, d258AllBytes, d258Dict, d258ServerVer, d258Adv1, d258Adv2,
+};
+
 
 
 

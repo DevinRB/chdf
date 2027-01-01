@@ -846,6 +846,11 @@ export function signaturesTable(contracts: string, pkgText: string, surfaceText:
     const bs = interfaceSigs(buildFace, file, taken);
     constructors["build.*"] = [...bs.entries()].map(([k, v]) => `build.${k}${v[0] ?? "()"}`).join(" | ");
   }
+  const geoFace = faces.get("GeoBuilders");
+  if (geoFace) {
+    const names = [...new Set(geoFace.members.flatMap((m) => (m.name && ts.isIdentifier(m.name) ? [m.name.text] : [])))];
+    constructors["geo.*"] = names.join(" ");
+  }
   constructors["fn.* / aggFn.*"] = "fn.<name>(...args) | aggFn.<name>(...args) | aggFn.<name>.with(...params)(...args)";
 
   // Frame verbs, options, inspection & terminals.

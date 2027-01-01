@@ -366,7 +366,10 @@ export function checkCausalPlan(
         n.keys.forEach((k, i) => fn(k, [...p, "keys", i]));
         if (n.default) fn(n.default, [...p, "default"]);
         return;
-      case "builtin": n.args.forEach((a, i) => fn(a, [...p, "args", i])); return;
+      case "builtin":
+      case "geo":
+        n.args.forEach((a, i) => fn(a, [...p, "args", i]));
+        return;
       case "lambda": fn(n.body, [...p, "body"]); return;
       case "agg":
         n.args.forEach((a, i) => fn(a, [...p, "args", i]));

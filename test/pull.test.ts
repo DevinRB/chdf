@@ -168,9 +168,9 @@ test("dictionaries are parsed from CREATE DICTIONARY DDL using declared column t
   // A dictionary is not a table, although the server lists it as one and gives it columns.
   assert.deepEqual(snapshot.tables.map((table) => table.table), ["venues"]);
   assert.deepEqual(snapshot.dictionaries, [
-    { database: "d", name: "rates", keys: [["base", "String"], ["quote", "String"]], attributes: [["rate", "Float64"]] },
+    { database: "d", name: "rates", keys: [["base", "String"], ["quote", "String"]], attributes: [["rate", "Float64"]], layout: "COMPLEX_KEY_HASHED" },
     // UInt8, as declared, where system.columns and system.dictionaries say UInt64. No element count: it is a statistic, and not read.
-    { database: "d", name: "venue_names", keys: [["id", "UInt8"]], attributes: [["name", "String"]], comment: "Names of venues" },
+    { database: "d", name: "venue_names", keys: [["id", "UInt8"]], attributes: [["name", "String"]], layout: "FLAT", comment: "Names of venues" },
   ]);
   catalog(snapshot);
 });
@@ -181,12 +181,13 @@ test("dictionary DDL parser handles defaults, attribute flags, parameterized typ
       "CREATE DICTIONARY `my db`.`odd, name` (`id` UInt64, `parent` UInt64 DEFAULT 0 HIERARCHICAL, `when` DateTime64(3, 'UTC') EXPRESSION now64(3), `price` Decimal(18, 2) DEFAULT 1.5, `odd name` Nullable(String) INJECTIVE) " +
         "PRIMARY KEY (`id`) SOURCE(CLICKHOUSE(QUERY 'SELECT 1 PRIMARY KEY')) LIFETIME(MIN 0 MAX 0) LAYOUT(HASHED()) SETTINGS(format_csv_allow_single_quotes = 0) COMMENT 'it''s (here)'",
     ),
-    { keys: [["id", "UInt64"]], attributes: [["parent", "UInt64"], ["when", "DateTime64(3, 'UTC')"], ["price", "Decimal(18, 2)"], ["odd name", "Nullable(String)"]] },
+    { keys: [["id", "UInt64"]], attributes: [["parent", "UInt64"], ["when", "DateTime64(3, 'UTC')"], ["price", "Decimal(18, 2)"], ["odd name", "Nullable(String)"]], layout: "HASHED" },
   );
   // The keys in the order PRIMARY KEY gives them, wherever they stand in the column list.
   assert.deepEqual(dictionaryOf("CREATE DICTIONARY d.r (`v` Float64, `b` String, `a` String) PRIMARY KEY a, b SOURCE(NULL()) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)"), {
     keys: [["a", "String"], ["b", "String"]],
     attributes: [["v", "Float64"]],
+    layout: "COMPLEX_KEY_HASHED",
   });
 });
 
@@ -250,6 +251,7 @@ test("L8 [fixture]: dictionary DDL validates every column type against the type 
   assert.deepEqual(read("`e` Enum8('a,b' = 1, ')' = 2) DEFAULT 'a,b' INJECTIVE, `t` DateTime64(3, 'UTC') EXPRESSION toDateTime64(concat('2026', '-01-01'), 3)"), {
     keys: [["id", "UInt64"]],
     attributes: [["e", "Enum8('a,b' = 1, ')' = 2)"], ["t", "DateTime64(3, 'UTC')"]],
+    layout: "HASHED",
   });
   for (const columns of [
     // A word after the type that is no option: it was folded into the type before review.
@@ -1754,7 +1756,7 @@ test("§4.1, §4.6, L10 [fixture]: Wave B2 parses ParameterizedView parameters, 
   assert.match(dts, /readonly code: ColType<TInt<8, false>, false>;/);
   assert.match(dts, /readonly name: ColType<TStr, false>;/);
   assert.match(dts, /Parameters: target_kind: String/);
-  assert.match(dts, /`ref\.country_dict` · Dictionary · keys: code \(UInt8\)/);
+  assert.match(dts, /`ref\.country_dict` · Dictionary \(FLAT\) · keys: code \(UInt8\)/);
 
   const dirFiles = typesDirOf(snap1, { typeName: "AppDb", contracts: "@chdf/chdf" });
   assert.ok(dirFiles["ref.d.ts"], "dictionary-only database must emit its own .d.ts module");

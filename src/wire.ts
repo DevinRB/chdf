@@ -4,7 +4,7 @@
 
 import type { Auth, ChDtype } from "../spec/contracts.ts";
 import { typeText } from "./classify.ts";
-import { civilDate, daysFromCivil, instantISO, instantWire as rawInstantWire, parseDtype } from "./dtype.ts";
+import { civilDate, daysFromCivil, geoWireDtype, instantISO, instantWire as rawInstantWire, parseDtype } from "./dtype.ts";
 import { ChdfError, fail, notYet } from "./errors.ts";
 import { validateTraceparent } from "./http-wire.ts";
 import type { BoundParam, ParamInfo } from "./sql.ts";
@@ -55,6 +55,9 @@ function scalarWire(d: ChDtype, value: string): string {
 function compositeWire(d: ChDtype, value: Canonical): string {
   if (value === null) return "NULL";
   const base = unwrapDtype(d);
+  if (base.kind === "geo" && base.geo !== "Geometry") {
+    return compositeWire(geoWireDtype(base.geo), value);
+  }
   if (base.kind === "array") {
     const items = value as readonly Canonical[];
     return `[${items.map((el) => compositeWire(base.item, el)).join(",")}]`;
@@ -77,7 +80,7 @@ function one(type: string, value: Canonical): unknown {
   if (value === null) return null;
   if (/^Array\(Tuple\(/.test(type) && typeof value === "string") return { [RAW_WIRE]: value };
   const d = unwrapDtype(parseDtype(type));
-  if (d.kind === "tuple" || d.kind === "map") return { [RAW_WIRE]: compositeWire(d, value) };
+  if (d.kind === "tuple" || d.kind === "map" || (d.kind === "geo" && d.geo !== "Geometry")) return { [RAW_WIRE]: compositeWire(d, value) };
   const array = /^Array\((.*)\)$/.exec(type);
   if (typeof value !== "string") {
     const item = array ? array[1]! : type;
@@ -88,7 +91,7 @@ function one(type: string, value: Canonical): unknown {
     if (leafD.kind === "int" || leafD.kind === "float" || leafD.kind === "decimal" || leafD.kind === "bool") {
       return compositeWire(d, value);
     }
-    if (leafD.kind === "tuple" || leafD.kind === "map") {
+    if (leafD.kind === "tuple" || leafD.kind === "map" || (leafD.kind === "geo" && leafD.geo !== "Geometry")) {
       return { [RAW_WIRE]: compositeWire(d, value) };
     }
     return value.map((v) => one(item, v));
@@ -98,6 +101,7 @@ function one(type: string, value: Canonical): unknown {
 
 function zeroForDtype(d: ChDtype): Canonical {
   const base = unwrapDtype(d);
+  if (base.kind === "geo") return base.geo === "Geometry" ? null : zeroForDtype(geoWireDtype(base.geo));
   if (base.kind === "array" || base.kind === "map") return [];
   if (base.kind === "tuple") return base.elements.map((el) => zeroForDtype(el.dtype));
   return base.kind === "enum" ? base.members[0]![0] : base.kind === "bool" ? "false" : base.kind === "string" ? "" : base.kind === "uuid" ? "00000000-0000-0000-0000-000000000000" : base.kind === "ipv4" ? "0.0.0.0" : base.kind === "ipv6" ? "::" : "0";
@@ -175,7 +179,7 @@ export const DEFAULT_MAX_EXTERNAL_ROWS = 100_000;
 export interface ExternalTableWirePart {
   readonly name: string;
   readonly structure: string;
-  readonly format: "JSONEachRow";
+  readonly format: "JSONEachRow" | "RowBinary";
   readonly body: Uint8Array;
   readonly rowCount: number;
   readonly hash: string;

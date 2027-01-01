@@ -232,4 +232,7 @@
 + chdf 0.5.0\nscan(market, trades).join(scan(market, quotes), on: ['symbol'], how: 'left', knownAt: ['ts', 'ts'], recordedAt: ['rec_at', 'q_rec'])
 + chdf 0.5.0\nscan(market, trades).asofJoin(scan(market, quotes), on: ['symbol'], time: ['ts', 'ts'], tieBreak: 'unique', recordedAt: { allowExact: false, left: 'rec_at', right: 'q_rec' })
 + chdf 0.5.0\nscan(market, trades).asofJoin(scan(market, quotes), on: ['symbol'], time: ['ts', 'ts'], tieBreak: 'unique', recordedAt: { allowExact: true, cutoff: $cutoff, right: 'q_rec' })
-
++ chdf 0.5.0\nscan(market, trades).select(pt: geo('point', lon, lat), h3: geo('toH3', lon, lat, 7:UInt8), bbox: geo('mvtBbox', 12:UInt8, 655:UInt32, 1583:UInt32))
++ chdf 0.5.0\nscan(market, trades).filter(geo.eq(1:Int64))
+- chdf 0.5.0\nscan(market, trades).select(bad: geo())
+- chdf 0.5.0\nscan(market, trades).select(bad: geo(1))
