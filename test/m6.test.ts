@@ -8,6 +8,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import { generateDocs } from "../site/generate.ts";
+import { checkLinks } from "../tools/check-links.ts";
 import { parseLaws, readLaws, suite } from "../tools/laws.ts";
 
 const root = new URL("../", import.meta.url);
@@ -225,12 +226,65 @@ test("L19 [fixture]: VitePress docs generator and build cover all 20 subpaths, 7
   assert.ok(packsIndexMd.includes("drawdown(bars,"), "packs/index.md should demonstrate direct pack calling");
   assert.ok(packsIndexMd.includes(".pipe(qf.drawdown("), "packs/index.md should demonstrate curried .pipe() calling");
 
+  // AI / LLM discovery hooks (`llms.txt` & `llms-full.txt`)
+  assert.match(indexMd, /\/chdf\/llms\.txt/);
+  assert.match(indexMd, /\/chdf\/llms-full\.txt/);
+  const mcpGuideMd = read("site/generated/guide/mcp-and-ai.md");
+  assert.match(mcpGuideMd, /\/chdf\/llms\.txt/);
+  assert.match(mcpGuideMd, /\/chdf\/llms-full\.txt/);
+
+  const genLlmsPath = resolve(rootDir, "site/generated/public/llms.txt");
+  const genLlmsFullPath = resolve(rootDir, "site/generated/public/llms-full.txt");
+  assert.ok(existsSync(genLlmsPath), "site/generated/public/llms.txt missing");
+  assert.ok(existsSync(genLlmsFullPath), "site/generated/public/llms-full.txt missing");
+  const genLlms = readFileSync(genLlmsPath, "utf8");
+  const genLlmsFull = readFileSync(genLlmsFullPath, "utf8");
+  assert.ok(genLlms.trim().length > 0, "llms.txt must be non-empty");
+  assert.ok(genLlmsFull.trim().length > genLlms.trim().length, "llms-full.txt must expand beyond llms.txt");
+
+  for (const sp of res.subpaths) {
+    assert.ok(genLlms.includes(sp.importPath), `llms.txt missing subpath ${sp.importPath}`);
+    assert.ok(genLlmsFull.includes(sp.importPath), `llms-full.txt missing subpath ${sp.importPath}`);
+    assert.ok(genLlms.includes(`https://devinrb.github.io/chdf/api/${sp.slug}`), `llms.txt missing API URL for ${sp.importPath}`);
+  }
+  for (const slug of exampleSlugs) {
+    assert.ok(genLlms.includes(`https://devinrb.github.io/chdf/examples/${slug}`), `llms.txt missing example URL for ${slug}`);
+  }
+  for (const keyToken of ["mcp", "llms-full.txt", "chdf://guide/summary", "L8", "L10", "L11", "L12", "L15", "https://devinrb.github.io/chdf/play/", "https://devinrb.github.io/chdf/errors/"]) {
+    assert.ok(genLlms.includes(keyToken), `llms.txt missing ${keyToken}`);
+  }
+  for (const cmd of allCliCommands) {
+    assert.ok(genLlmsFull.includes(`### chdf ${cmd}`), `llms-full.txt missing CLI section for ${cmd}`);
+  }
+  for (const ns of res.packNames) {
+    assert.ok(genLlmsFull.includes(`@chdf/chdf/packs/${ns} (`), `llms-full.txt missing registered pack docs for ${ns}`);
+  }
+  assert.ok(genLlmsFull.includes("chdf://guide/summary"), "llms-full.txt missing chdf://guide/summary");
+  assert.ok(genLlmsFull.includes("mcp"), "llms-full.txt missing mcp");
+
   const verifyDist = process.env["CHDF_VERIFY_DOCS_DIST"] === "1" || existsSync(resolve(rootDir, "site/dist/index.html"));
   if (verifyDist) {
     assert.ok(existsSync(resolve(rootDir, "site/dist/index.html")), "site/dist/index.html missing");
     assert.ok(existsSync(resolve(rootDir, "site/dist/errors/index.html")), "site/dist/errors/index.html missing");
     assert.ok(existsSync(resolve(rootDir, "site/dist/api/index.html")), "site/dist/api/index.html missing");
     assert.ok(existsSync(resolve(rootDir, "site/dist/examples/index.html")), "site/dist/examples/index.html missing");
+    const distLlmsPath = resolve(rootDir, "site/dist/llms.txt");
+    const distLlmsFullPath = resolve(rootDir, "site/dist/llms-full.txt");
+    assert.ok(existsSync(distLlmsPath), "site/dist/llms.txt missing");
+    assert.ok(existsSync(distLlmsFullPath), "site/dist/llms-full.txt missing");
+    const distLlms = readFileSync(distLlmsPath, "utf8");
+    const distLlmsFull = readFileSync(distLlmsFullPath, "utf8");
+    assert.ok(distLlms.trim().length > 0, "site/dist/llms.txt must be non-empty");
+    assert.ok(distLlmsFull.trim().length > 0, "site/dist/llms-full.txt must be non-empty");
+    for (const sp of res.subpaths) {
+      assert.ok(distLlms.includes(sp.importPath), `site/dist/llms.txt missing subpath ${sp.importPath}`);
+      assert.ok(distLlmsFull.includes(sp.importPath), `site/dist/llms-full.txt missing subpath ${sp.importPath}`);
+    }
+    for (const keyToken of ["mcp", "llms-full.txt", "chdf://guide/summary"]) {
+      assert.ok(distLlms.includes(keyToken), `site/dist/llms.txt missing ${keyToken}`);
+    }
+    assert.ok(distLlmsFull.includes("mcp"), "site/dist/llms-full.txt missing mcp");
+    assert.ok(distLlmsFull.includes("chdf://guide/summary"), "site/dist/llms-full.txt missing chdf://guide/summary");
     for (const slug of waveGuideSlugs) {
       assert.ok(
         existsSync(resolve(rootDir, `site/dist/guide/${slug}.html`)),
@@ -261,6 +315,8 @@ test("L19 [fixture]: VitePress docs generator and build cover all 20 subpaths, 7
         `built HTML missing for error/advisory code ${code}: site/dist/errors/${code}.html`,
       );
     }
+    const linkCheck = checkLinks();
+    assert.deepEqual(linkCheck.violations, [], `broken links found: ${JSON.stringify(linkCheck.violations)}`);
   }
 });
 

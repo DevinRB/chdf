@@ -20,7 +20,7 @@ When two sources disagree, the higher source governs and the lower source has a 
 ## Engineering constraints
 
 - **Zero runtime dependencies in core.** The `chdf` core entry point has no runtime dependencies (enforced by the `size` gate).
-- **Contracts match exports.** Public runtime exports across the core entry points (`@chdf/chdf`, `@chdf/chdf/sealed`, `@chdf/chdf/arrow`, `@chdf/chdf/seal`, `@chdf/chdf/guide`) must match [`spec/contracts.ts`](spec/contracts.ts), and optional subpaths (`@chdf/chdf/packs/qf`, `@chdf/chdf/packs/otel`, `@chdf/chdf/ts-plugin`, `@chdf/chdf/chdb`, `@chdf/chdf/sources`, `@chdf/chdf/io`) must match their emitted `.d.ts` declarations in [`tools/build.ts`](tools/build.ts). Unimplemented specified behavior must throw `E-CAPABILITY` via `notYet()`.
+- **Contracts match exports.** Public runtime exports across the core entry points (`@chdf/chdf`, `@chdf/chdf/sealed`, `@chdf/chdf/arrow`, `@chdf/chdf/seal`, `@chdf/chdf/guide`) must match [`spec/contracts.ts`](spec/contracts.ts), and all 15 optional subpaths (`@chdf/chdf/guide/packs`, `@chdf/chdf/packs/qf`, `@chdf/chdf/packs/macro`, `@chdf/chdf/packs/futures`, `@chdf/chdf/packs/otel`, `@chdf/chdf/packs/analytics`, `@chdf/chdf/packs/genai`, `@chdf/chdf/packs/ops`, `@chdf/chdf/ts-plugin`, `@chdf/chdf/chdb`, `@chdf/chdf/sources`, `@chdf/chdf/io`, `@chdf/chdf/mcp`, `@chdf/chdf/ddl`, `@chdf/chdf/react`) must match their emitted `.d.ts` declarations in [`tools/build.ts`](tools/build.ts) (20 entry points total). Unimplemented specified behavior must throw `E-CAPABILITY` via `notYet()`.
 - **Pure synchronous APIs (`L10`).** Functions that do not return a `Promise` must not access the network, clock, randomness, or storage.
 - **No SQL splicing (`L8`).** Parameterize every value and quote every identifier.
 - **Verify SQL lowerings against ClickHouse.** Pin every lowering in `test/engine.test.ts` and, when SQL output changes, verify against both ClickHouse 26.8 LTS and latest containers across server settings profiles (see [`AGENTS.md`](AGENTS.md)).
@@ -37,10 +37,12 @@ npm run gates
 
 `npm run gates` runs the spec lock, TypeScript type checks, contract checks against both TypeScript 5.0 (floor) and TypeScript 7.0 (current), rejection message checks, spec cross-references, bundle-size and type-cost budgets, the full test suite (against embedded `chdb`), and the `laws` gate.
 
-When changing `src/`, `spec/contracts.ts`, or `demo/`, also build the release bundles and verify the interactive Playground SPA:
+When changing `src/`, `spec/contracts.ts`, `examples/`, `site/`, or `demo/`, also build the release bundles and verify examples, docs, and the interactive Playground SPA:
 
 ```bash
 npm run build
+npm run check:examples
+npm run docs:build
 npm --prefix demo ci
 npm run check:demo
 ```

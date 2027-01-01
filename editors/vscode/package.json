@@ -40,7 +40,8 @@
     "onLanguage:typescriptreact",
     "onLanguage:javascript",
     "onLanguage:javascriptreact",
-    "workspaceContains:**/catalog.json"
+    "workspaceContains:**/catalog.json",
+    "workspaceContains:**/catalog.ts"
   ],
   "main": "./dist/extension.cjs",
   "scripts": {

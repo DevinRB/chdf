@@ -1050,5 +1050,48 @@ test("L10 [fixture]: (#734, decision 0241) guide(), lookupDoc(), searchDocs(), a
   assert.match(docsFile.helpers["seedCatalog"]!.summary, /localConn\.seedCatalog/);
 });
 
+test("L10 [fixture]: guide() Subpaths & CLI and Interactive Console sections list all 20 subpaths, key CLI commands, and Playground DevTools helpers", () => {
+  const subpathsCli = under("Subpaths & CLI").join("\n");
+  for (const token of [
+    "@chdf/chdf",
+    "@chdf/chdf/sealed",
+    "@chdf/chdf/arrow",
+    "@chdf/chdf/seal",
+    "@chdf/chdf/guide",
+    "@chdf/chdf/guide/packs",
+    "@chdf/chdf/packs/{qf,macro,futures,otel,analytics,genai,ops}",
+    "@chdf/chdf/mcp",
+    "@chdf/chdf/ddl",
+    "@chdf/chdf/react",
+    "@chdf/chdf/chdb",
+    "@chdf/chdf/sources",
+    "@chdf/chdf/io",
+    "@chdf/chdf/ts-plugin",
+    "init",
+    "pull --module catalog.ts",
+    "query",
+    "repl",
+    "mcp",
+    "migrate",
+    "seed",
+    "seal",
+    "guide",
+  ]) {
+    assert.ok(subpathsCli.includes(token), `## Subpaths & CLI missing ${token}`);
+  }
 
-
+  const consoleSection = under("Interactive Console").join("\n");
+  for (const helper of [
+    "formatSql",
+    "encodeCursor",
+    "decodeCursor",
+    "fromDdl",
+    "fromStandardSchema",
+    "defineTable",
+    "planMigration",
+    "createMcpServer",
+    "toLlmTools",
+  ]) {
+    assert.ok(consoleSection.includes(helper), `## Interactive Console missing ${helper}`);
+  }
+});

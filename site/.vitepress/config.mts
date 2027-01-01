@@ -24,7 +24,7 @@ export default defineConfig({
   cleanUrls: true,
   lastUpdated: false,
   appearance: true,
-  ignoreDeadLinks: [/^\/play\/?$/, /^\/chdf\/play\/?$/],
+  ignoreDeadLinks: [/^\/play\/?$/, /^\/chdf\/play\/?$/, /^\/(?:chdf\/)?llms(?:-full)?\.txt$/],
 
   head: [
     [

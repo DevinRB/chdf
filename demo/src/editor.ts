@@ -109,8 +109,28 @@ export const SANDBOX_ENV_DTS = `import type {
   toSource as _toSource,
   parseSource as _parseSource,
 } from "chdf";
-import type { defineTable as _defineTable } from "chdf/ddl";
-import type { seal as _seal, synthesizeMv as _synthesizeMv } from "chdf/seal";
+import type {
+  defineTable as _defineTable,
+  mapToLocalEngine as _mapToLocalEngine,
+  planMigration as _planMigration,
+  snapshotFromTables as _snapshotFromTables,
+  snapshotToDdl as _snapshotToDdl,
+} from "chdf/ddl";
+import type {
+  createMcpServer as _createMcpServer,
+  toLlmTools as _toLlmTools,
+} from "chdf/mcp";
+import type {
+  createSealedResource as _createSealedResource,
+  sealedInfiniteQueryOptions as _sealedInfiniteQueryOptions,
+  sealedQueryKey as _sealedQueryKey,
+  sealedQueryOptions as _sealedQueryOptions,
+} from "chdf/react";
+import type {
+  seal as _seal,
+  synthesizeBackfill as _synthesizeBackfill,
+  synthesizeMv as _synthesizeMv,
+} from "chdf/seal";
 import type { createSealedHandler as _createSealedHandler } from "chdf/sealed";
 import type {
   functionDocs as _functionDocs,
@@ -233,6 +253,14 @@ declare global {
   const tableRef: typeof _tableRef;
   /** Declare a ClickHouse MergeTree table schema as code with typed \`.toDDL()\` and queryable \`Frame\` support (\`chdf/ddl\`). */
   const defineTable: typeof _defineTable;
+  /** Compute an L8-quoted ClickHouse migration plan between two \`CatalogSnapshot\`s or \`DefinedTable[]\` arrays (\`chdf/ddl\`). */
+  const planMigration: typeof _planMigration;
+  /** Emit \`CREATE DATABASE\` / \`CREATE TABLE\` DDL from a \`CatalogSnapshot\` with optional local engine mapping (\`chdf/ddl\`). */
+  const snapshotToDdl: typeof _snapshotToDdl;
+  /** Assemble an offline \`CatalogSnapshot\` from \`DefinedTable[]\` schema-as-code definitions (\`chdf/ddl\`). */
+  const snapshotFromTables: typeof _snapshotFromTables;
+  /** Map ClickHouse Cloud / replicated / distributed engines (\`Shared*\`, \`Replicated*\`, \`Distributed\`) to local equivalents (\`chdf/ddl\`). */
+  const mapToLocalEngine: typeof _mapToLocalEngine;
   /** Parse ClickHouse \`CREATE TABLE\` / \`CREATE DICTIONARY\` DDL offline into a \`CatalogSnapshot\` (\`chdf/sources\`). */
   const fromDdl: typeof _fromDdl;
   /** Hydrate a typed \`Frame\` from a Standard Schema / JSON Schema / Zod / Valibot object schema (\`chdf/sources\`). */
@@ -353,10 +381,24 @@ declare global {
   const semanticOverlay: typeof _semanticOverlay;
   /** Seal named frames into a SHA-256 manifest and server artifact (\`chdf/seal\`). */
   const seal: typeof _seal;
-  /** Synthesize offline \`AggregatingMergeTree\` + \`MATERIALIZED VIEW\` DDL and \`...Merge()\` rollup read SQL from an aggregation frame (\`chdf/seal\`). */
+  /** Synthesize offline incremental (\`AggregatingMergeTree\`) or Refreshable \`MATERIALIZED VIEW\` DDL and read SQL (\`chdf/seal\`). */
   const synthesizeMv: typeof _synthesizeMv;
+  /** Synthesize deterministic partition-chunked \`INSERT\` or atomic \`REPLACE PARTITION\` historical backfill plans (\`chdf/seal\`). */
+  const synthesizeBackfill: typeof _synthesizeBackfill;
   /** Create a zero-dependency Web-Fetch server gateway for \`chdf seal --target endpoints\` (\`chdf/sealed\`). */
   const createSealedHandler: typeof _createSealedHandler;
+  /** Create a guardrailed, zero-dependency MCP JSON-RPC 2.0 server over catalogs, semantic models, and sealed queries (\`chdf/mcp\`). */
+  const createMcpServer: typeof _createMcpServer;
+  /** Generate OpenAI, Anthropic, or Gemini function-calling tool schemas from a \`SemanticModel\`, \`SealManifest\`, or \`McpServerOptions\` (\`chdf/mcp\`). */
+  const toLlmTools: typeof _toLlmTools;
+  /** Produce a deterministic, JSON-safe cache key tuple for TanStack Query v5 and SWR (\`chdf/react\`). */
+  const sealedQueryKey: typeof _sealedQueryKey;
+  /** Build a TanStack Query v5 / SWR compatible descriptor for a sealed query (\`chdf/react\`). */
+  const sealedQueryOptions: typeof _sealedQueryOptions;
+  /** Build a TanStack Query v5 \`useInfiniteQuery\` cursor-pagination descriptor for a sealed query (\`chdf/react\`). */
+  const sealedInfiniteQueryOptions: typeof _sealedInfiniteQueryOptions;
+  /** Create a lazy, L10-pure Suspense / React 19 \`use()\` resource backed by a \`SealedClient\` (\`chdf/react\`). */
+  const createSealedResource: typeof _createSealedResource;
   const toSource: typeof _toSource;
   const parseSource: typeof _parseSource;
   /** Plain-English explanation for any chdf function (e.g. \`help("wavg")\`, \`help("asofJoin")\`), or the full guide when called with no arguments. */
@@ -673,6 +715,10 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "decodeCursor",
   "tableRef",
   "defineTable",
+  "planMigration",
+  "snapshotToDdl",
+  "snapshotFromTables",
+  "mapToLocalEngine",
   "fromDdl",
   "fromStandardSchema",
   "file",
@@ -740,7 +786,14 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "semanticOverlay",
   "seal",
   "synthesizeMv",
+  "synthesizeBackfill",
   "createSealedHandler",
+  "createMcpServer",
+  "toLlmTools",
+  "sealedQueryKey",
+  "sealedQueryOptions",
+  "sealedInfiniteQueryOptions",
+  "createSealedResource",
   "toSource",
   "parseSource",
   "help",

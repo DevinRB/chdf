@@ -46,6 +46,7 @@ const REQUIRED_DIST_DTS = [
   "arrow.d.ts",
   "ddl.d.ts",
   "io.d.ts",
+  "mcp.d.ts",
   "packs/qf.d.ts",
   "packs/otel.d.ts",
   "packs/macro.d.ts",
@@ -53,6 +54,7 @@ const REQUIRED_DIST_DTS = [
   "packs/analytics.d.ts",
   "packs/genai.d.ts",
   "packs/ops.d.ts",
+  "react.d.ts",
   "seal.d.ts",
   "sealed.d.ts",
   "sources.d.ts",
@@ -1473,6 +1475,214 @@ test("L1, L8, L10 [fixture]: Playground exposes formatSql, encodeCursor/decodeCu
       diags.map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n")),
       [],
       "Monaco virtual workspace must type-check Wave E3 globals and auto-hydrated io types with 0 errors",
+    );
+  }
+});
+
+test("L1, L8, L10 [fixture]: Playground exposes Wave D1-D4 ddl/seal/mcp/react helpers, DevTools bindings, 0 node:* bundle imports, and 2 new offline recipes (30 total)", async () => {
+  const editorSrc = readFileSync(resolve(ROOT, "demo/src/editor.ts"), "utf8");
+  const envDts = extractSandboxEnvDts();
+  const { cat } = makeTestCatalog();
+  const repl = createDevToolsRepl(cat, {
+    getLiveConnection: async () => {
+      throw new Error("no live connection in offline test");
+    },
+    getLastTable: () => null,
+    getLastSql: () => null,
+    getLastPlan: () => null,
+    getCode: () => "",
+  });
+
+  const waveDGlobals = [
+    "planMigration",
+    "snapshotToDdl",
+    "snapshotFromTables",
+    "mapToLocalEngine",
+    "synthesizeBackfill",
+    "createMcpServer",
+    "toLlmTools",
+    "sealedQueryKey",
+    "sealedQueryOptions",
+    "sealedInfiniteQueryOptions",
+    "createSealedResource",
+  ] as const;
+
+  for (const name of waveDGlobals) {
+    assert.ok(editorSrc.includes(`"${name}"`), `CHDF_SANDBOX_GLOBALS must include ${name}`);
+    assert.match(envDts, new RegExp(`const\\s+${name}\\s*:\\s*typeof\\s+_${name}`), `SANDBOX_ENV_DTS must declare ${name}`);
+    assert.equal(typeof repl[name], "function", `createDevToolsRepl must expose ${name}`);
+  }
+
+  // Verify offline execution of all 11 newly exposed browser-safe helpers (0 network)
+  const offlineCheck = evaluateOffline(
+    `
+      const t1 = defineTable({ database: "app", name: "t", engine: "MergeTree", orderBy: "id", columns: { id: t.UInt64, day: t.Date, v: t.Float64 } });
+      const t2 = defineTable({ database: "app", name: "t", engine: "MergeTree", orderBy: "id", columns: { id: t.UInt64, day: t.Date, v: t.Float64, tag: t.String } });
+      const mig = planMigration([t1], [t2]);
+      const snap = snapshotFromTables([t2]);
+      const ddlPlan = snapshotToDdl(snap, { localEngines: true });
+      const localEng = mapToLocalEngine("SharedReplacingMergeTree");
+      const bf = synthesizeBackfill(t2.groupBy("day").agg((r) => ({ s: r.v.sum() })), "app.daily", {
+        partitionColumn: "day",
+        partitionBy: "toYYYYMM(day)",
+        partitions: [202601],
+        mode: "insert",
+      });
+      const srv = createMcpServer({ catalog: snap, allowSafePlans: false });
+      const tools = toLlmTools({ catalog: snap }, { provider: "openai" });
+      const qk = sealedQueryKey("daily", { day: "2026-01-01" });
+      const stubClient = { run: async () => fromRows([{ ok: 1 }]) };
+      const qo = sealedQueryOptions(stubClient, "daily");
+      const iqo = sealedInfiniteQueryOptions(stubClient, "daily", {
+        cursorKeys: ["day"],
+        mapCursorParams: () => undefined,
+      });
+      const res = createSealedResource(stubClient, "daily");
+      if (
+        !mig.hasChanges ||
+        !ddlPlan.sql.includes("CREATE TABLE") ||
+        localEng !== "ReplacingMergeTree" ||
+        bf.steps.length !== 1 ||
+        srv.listTools().length === 0 ||
+        tools.length === 0 ||
+        qk[0] !== "chdf" ||
+        typeof qo.queryFn !== "function" ||
+        typeof iqo.getNextPageParam !== "function" ||
+        typeof res.read !== "function"
+      ) {
+        throw new Error("Wave D1-D4 sandbox helpers check failed");
+      }
+      toLocal(fromRows([{ ok: 1, eng: localEng, tools: tools.length }]))
+    `,
+    (s) => s,
+    cat,
+  );
+  assert.equal(offlineCheck.ok, true, offlineCheck.ok ? "" : (offlineCheck.error?.message ?? "offline compile failed"));
+  assert.equal(offlineCheck.action?.kind, "local");
+
+  // Verify the 2 newly appended offline recipes compile & execute cleanly with 0 network (bringing RECIPES to 30)
+  const playgroundSnap = JSON.parse(readFileSync(resolve(ROOT, "demo/catalog/playground.catalog.json"), "utf8"));
+  const playgroundCat = catalog(playgroundSnap);
+  const lessonsSrc = readFileSync(resolve(ROOT, "demo/src/lessons.ts"), "utf8");
+  const recipesIdx = lessonsSrc.indexOf("export const RECIPES:");
+  assert.ok(recipesIdx > 0, "RECIPES export must exist in demo/src/lessons.ts");
+  const recipeIds = [...lessonsSrc.slice(recipesIdx).matchAll(/^\s{4}id:\s*"([^"]+)",/gm)].map((m) => m[1]!);
+  assert.equal(recipeIds.length, 30, `expected 30 standalone recipes, got ${recipeIds.length}`);
+  assert.deepEqual(recipeIds.slice(-2), ["schema-ddl-and-migrations", "guardrailed-mcp-llm-tools"]);
+
+  const extractRecipeCode = (id: string): string => {
+    const re = new RegExp(`id:\\s*"${id}"[\\s\\S]*?code:\\s*\`((?:\\\\.|[^\`\\\\])*)\`,`);
+    const m = re.exec(lessonsSrc);
+    assert.ok(m?.[1], `Recipe ${id} must exist in demo/src/lessons.ts`);
+    return m[1].replace(/\\([`$\\])/g, "$1");
+  };
+
+  for (const id of ["schema-ddl-and-migrations", "guardrailed-mcp-llm-tools"] as const) {
+    const code = extractRecipeCode(id);
+    // Strip `as const` when evaluating raw JS without TS transpiler in Node unit test.
+    const jsCode = code.replace(/\s+as\s+const\b/g, "");
+    const out = evaluateOffline(jsCode, (s) => s, playgroundCat);
+    assert.equal(out.ok, true, `Recipe ${id} failed offline compile: ${out.error?.message}`);
+    assert.equal(out.action?.kind, "local", `Recipe ${id} must return a local Table with 0 network`);
+    if (out.action?.kind === "local") {
+      assert.ok(out.action.table.numRows >= 1, `Recipe ${id} must produce at least 1 row`);
+    }
+  }
+
+  // Verify 0 `node:*` imports in built browser bundle when present
+  const builtAppJsPath = resolve(ROOT, "demo/dist/assets/app.js");
+  if (existsSync(builtAppJsPath)) {
+    const builtJs = readFileSync(builtAppJsPath, "utf8");
+    assert.doesNotMatch(builtJs, /from\s*["']node:|require\(\s*["']node:/, "demo/dist/assets/app.js must contain 0 node:* imports");
+  }
+
+  // Verify Monaco virtual workspace type-checks all 11 new helpers + both new recipes with 0 errors
+  const genLibsPath = resolve(ROOT, "demo/src/generated-libs.ts");
+  if (existsSync(genLibsPath)) {
+    const { EXTRA_LIBS } = (await import(pathToFileURL(genLibsPath).href)) as {
+      readonly EXTRA_LIBS: Readonly<Record<string, string>>;
+    };
+    assert.ok("file:///node_modules/chdf/mcp.d.ts" in EXTRA_LIBS, "EXTRA_LIBS must include chdf/mcp.d.ts");
+    assert.ok("file:///node_modules/chdf/react.d.ts" in EXTRA_LIBS, "EXTRA_LIBS must include chdf/react.d.ts");
+
+    const ddlRecipeCode = extractRecipeCode("schema-ddl-and-migrations");
+    const mcpRecipeCode = extractRecipeCode("guardrailed-mcp-llm-tools");
+    const userCode = `
+      const _runDdlRecipe = () => {\n${ddlRecipeCode}\n};
+      const _runMcpRecipe = () => {\n${mcpRecipeCode}\n};
+      const _t = defineTable({ database: "app", name: "t", orderBy: "id", columns: { id: t.UInt64, day: t.Date, v: t.Float64 } });
+      const _snap = snapshotFromTables([_t]);
+      const _ddl = snapshotToDdl(_snap, { localEngines: true });
+      const _eng: string = mapToLocalEngine("SharedMergeTree");
+      const _bf = synthesizeBackfill(_t.groupBy("day").agg((r) => ({ s: r.v.sum() })), "app.daily", {
+        partitionColumn: "day",
+        partitionBy: "toYYYYMM(day)",
+        partitions: [202601],
+      });
+      const _qk = sealedQueryKey("q", { id: 1n });
+      const _stub = { run: async () => fromRows([{ id: 1 }]) };
+      const _qo = sealedQueryOptions(_stub, "q");
+      const _iqo = sealedInfiniteQueryOptions(_stub, "q", { cursorKeys: ["id"], mapCursorParams: () => undefined });
+      const _res = createSealedResource(_stub, "q");
+      void [_runDdlRecipe, _runMcpRecipe, _ddl, _eng, _bf, _qk, _qo, _iqo, _res];
+    `;
+
+    const files = new Map<string, string>();
+    const dirs = new Set<string>([
+      "/",
+      "/virtual",
+      "/virtual/node_modules",
+      "/virtual/node_modules/chdf",
+      "/virtual/node_modules/chdf/packs",
+      "/virtual/node_modules/chdf/guide",
+    ]);
+    for (const [uri, content] of Object.entries(EXTRA_LIBS)) {
+      files.set(uri.replace(/^file:\/\//, "/virtual"), content);
+    }
+    files.set("/virtual/env.d.ts", envDts);
+    files.set("/virtual/user.ts", userCode);
+
+    const ts = (await import("ts-floor")).default;
+    const parsed = ts.convertCompilerOptionsFromJson(
+      {
+        target: "ES2022",
+        lib: ["ES2022"],
+        module: "ESNext",
+        moduleResolution: "Node",
+        strict: true,
+        noEmit: true,
+        skipLibCheck: true,
+        types: [],
+        baseUrl: "/virtual",
+        paths: {
+          chdf: ["/virtual/node_modules/chdf/index.d.ts"],
+          "chdf/*": ["/virtual/node_modules/chdf/*.d.ts"],
+        },
+      },
+      "/virtual",
+    );
+    assert.deepEqual(parsed.errors, []);
+    const defaultHost = ts.createCompilerHost(parsed.options, true);
+    const host = {
+      ...defaultHost,
+      fileExists: (p: string) => files.has(p) || defaultHost.fileExists(p),
+      directoryExists: (d: string) => dirs.has(d) || defaultHost.directoryExists?.(d) || false,
+      readFile: (p: string) => files.get(p) ?? defaultHost.readFile(p),
+      getSourceFile: (p: string, lang: Parameters<typeof ts.createSourceFile>[2]) => {
+        const text = files.get(p);
+        if (text !== undefined) return ts.createSourceFile(p, text, lang, true);
+        return defaultHost.getSourceFile(p, lang);
+      },
+    };
+    const program = ts.createProgram(["/virtual/env.d.ts", "/virtual/user.ts"], parsed.options, host);
+    const diags = [
+      ...ts.getPreEmitDiagnostics(program, program.getSourceFile("/virtual/env.d.ts")),
+      ...ts.getPreEmitDiagnostics(program, program.getSourceFile("/virtual/user.ts")),
+    ];
+    assert.deepEqual(
+      diags.map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n")),
+      [],
+      "Monaco virtual workspace must type-check Wave D1-D4 globals and both new recipes with 0 errors",
     );
   }
 });

@@ -1,5 +1,5 @@
 // 11 progressive hands-on lessons across 4 phases (Explore & Research -> Declarative -> Stamp & Publish -> Domain Packs)
-// and 14 scratchpad starter recipes (including @chdf/chdf/packs/qf, macro, futures, and otel) for the chdf playground.
+// and 30 scratchpad starter recipes (all 7 packs, S3/R2/Iceberg, bitemporal finance, auto-hydration, cursors, DDL/migrations, and MCP/LLM tools) for the chdf playground.
 // Every snippet is verified against the real ClickHouse Playground catalog schemas:
 // default.uk_price_paid, default.github_events, default.stock, default.hackernews, default.hackernews_history.
 
@@ -2345,5 +2345,115 @@ const events = conn.inline(
 events
   .withRoles({ entityKeys: ["user_id"], eventTime: "ts", uniqueOrder: true })
   .pipe(analytics.userPaths({ maxSteps: 3, topN: 10 }))`,
+  },
+  {
+    id: "schema-ddl-and-migrations",
+    title: "Schema-as-Code DDL & Safe Migrations",
+    table: "analytics.orders",
+    badge: "DDL · Migrate",
+    description:
+      "Define ClickHouse tables as code with `defineTable()`, compute an L8-quoted diff with `planMigration()` (gating destructive drops by default), and inspect planned statements locally with 0 B network.",
+    code: `// Schema-as-code DDL & safe migrations (@chdf/chdf/ddl) — 100% offline, 0 B network
+const ordersV1 = defineTable({
+  database: "analytics",
+  name: "orders",
+  engine: "MergeTree",
+  partitionBy: "toYYYYMM(day)",
+  orderBy: ["day", "region", "order_id"],
+  codecs: { amount: "ZSTD(3)" },
+  columns: {
+    order_id: t.UInt64,
+    day: t.Date,
+    region: t.LowCardinality(t.String),
+    amount: t.Float64,
+    legacy_note: t.String,
+  },
+});
+
+const ordersV2 = defineTable({
+  database: "analytics",
+  name: "orders",
+  engine: "MergeTree",
+  partitionBy: "toYYYYMM(day)",
+  orderBy: ["day", "region", "order_id"],
+  codecs: { amount: "ZSTD(3)" },
+  columns: {
+    order_id: t.UInt64,
+    day: t.Date,
+    region: t.LowCardinality(t.String),
+    channel: t.LowCardinality(t.String),
+    amount: t.Float64,
+  },
+});
+
+const plan = planMigration([ordersV1], [ordersV2]);
+const actions = [
+  ...plan.operations.map((op) => ({
+    status: "planned",
+    kind: String(op.kind),
+    destructive: op.destructive,
+    sql: op.sql,
+  })),
+  ...plan.blocked.map((b) => ({
+    status: "blocked",
+    kind: String(b.kind),
+    destructive: true,
+    sql: b.sql ?? b.reason,
+  })),
+];
+
+toLocal(fromRows(actions)).select("status", "kind", "destructive", "sql")`,
+  },
+  {
+    id: "guardrailed-mcp-llm-tools",
+    title: "Guardrailed MCP Server & OpenAI Tool Schemas",
+    table: "default.uk_price_paid",
+    badge: "MCP · LLM",
+    description:
+      "Wrap a policy-guarded `SemanticModel` in `createMcpServer()` and emit OpenAI function-calling tool schemas via `toLlmTools()` — inspect exposed tools locally with 0 B network.",
+    code: `// Guardrailed MCP server & OpenAI function-calling tools (@chdf/chdf/mcp) — 100% offline
+const housing = createModel(conn, {
+  default: {
+    uk_price_paid: {
+      measures: {
+        sales: count(),
+        volume: expr\`sum(price)\`,
+        avgPrice: expr\`sum(price) / count()\`,
+      },
+      dimensions: (r) => ({
+        saleYear: r.date.dt.year(),
+      }),
+    },
+  },
+});
+
+const gateway = {
+  model: housing,
+  policy: {
+    allowTables: ["default.uk_price_paid"],
+    allowGroupDimensions: ["town", "type", "saleYear"],
+    allowMeasures: ["sales", "volume", "avgPrice"],
+    maxGroupBy: 2,
+    maxLimit: 50,
+    maxWindow: "365d" as const,
+  },
+  maxScanRows: 10_000_000,
+  maxRows: 50,
+  requireCausal: true,
+  allowSafePlans: false,
+};
+
+const server = createMcpServer(gateway);
+const openAiTools = toLlmTools(gateway, { provider: "openai" });
+const mcpToolCount = server.listTools().length;
+
+const rows = openAiTools.map((tool) => ({
+  tool: "function" in tool ? tool.function.name : tool.name,
+  provider: "openai",
+  mcp_tools: mcpToolCount,
+  description: "function" in tool ? tool.function.description : tool.description,
+}));
+
+toLocal(fromRows(rows)).select("tool", "provider", "mcp_tools", "description")`,
   },
 ];

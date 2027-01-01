@@ -45,23 +45,29 @@ Open a `kind:decision` issue (labelled `owner` if it requires owner input) and p
 | `src/` | Library source code (`index.ts` is the core entry point). |
 | `dist/` | Built npm release artifacts (`npm run build`): ESM bundles, `.d.ts` declarations, and executable `dist/cli.js` (gitignored). |
 | `demo/` | Interactive ClickHouse Playground SPA, Monaco TypeScript editor, committed Playground catalog snapshot, build/serve scripts, and Playwright E2E harness. See `demo/README.md`. |
+| `site/` | Deterministic VitePress documentation site generator (`site/generate.ts`), theme, `llms.txt` / `llms-full.txt` agent hooks, and built static output (`site/dist/`, gitignored). |
+| `examples/` | CI-typechecked runnable integration examples (Node.js, MCP agent, DDL & writes, React sealed cursors, Next.js, Cloudflare Workers, `chdb`, Arrow + Python, Grafana, `dbt`, S3/R2/Iceberg). |
+| `editors/vscode/` | Zero-config VS Code / Cursor / Windsurf companion extension bundling `@chdf/chdf/ts-plugin`, TextMate formula grammar, offline guide, and SQL / Result-Row Preview CodeLens. |
+| `docs/` | Long-form documentation guides (object storage & Iceberg, IDE & TypeScript 7 support, SemVer & deprecation policy, known limitations) plus archived history under `docs/history/`. |
 | `fixtures/` | Databases and pinned expected results used to test semantic rules, plus the owner review sheet and review digest. See `fixtures/README.md`. |
 | `test/` | Unit, golden, and engine tests. `fixture.ts` holds the small table used by engine tests; `fixtures.test.ts` validates every execution source against `fixtures/`. `reference.ts` is the reference interpreter, `generate.ts` generates random plans, and `differential.ts` compares the two and tracks known discrepancies. |
 | `dogfood/` | Project tracking tables modeled in chdf, their pulled catalog snapshot, dogfood queries, and the status report generator. See `dogfood/README.md`. |
 | `tools/` | Gate runners and supporting CLI scripts. |
 | `experiments/` | One directory per experiment containing methodology, scripts, and raw results backing decision records. |
-| `docs/history/` | Historical design review and initial planning docs (archived, not maintained). |
 
 ## Commands
 
 | | |
 | :-- | :-- |
-| `npm run gates` | Run all gates (4–6 minutes on a shared machine). Pass gate names to run a subset, e.g. `npm run gates -- tests size`. |
+| `npm run gates` | Run all gates (4–6 minutes on a shared machine). Pass gate names to run a subset, e.g. `npm run gates -- tests size`. On memory-constrained hosts (<= 8 GiB RAM), prefix `NODE_OPTIONS=--max-old-space-size=4096` when running `tsc` or `node tools/gates.ts typecheck`. |
 | `npm test` | Run the test suite alone. Use `CHDF_REFERENCE_CASES=5000 node --test test/reference.test.ts` for the extended differential run. |
 | `npm run build` | Build release ESM bundles, `.d.ts` declarations, and `dist/cli.js` into `dist/`. Pass `node tools/build.ts --verify` to verify sealed isolation and exports. |
 | `npm run demo` | Serve the interactive Playground SPA (`demo/dist/`) locally at `http://127.0.0.1:4173` with `/ch-proxy` for local ClickHouse (pass `-- --open`, `-- --port`, or `-- --base /chdf`). |
 | `npm run demo:build` | Build `demo/dist/` static SPA assets (pass `node demo/build.ts --standalone` to also emit `demo/dist/standalone.html`). |
-| `npm run check:demo` | Build `demo/dist/` and type-check `demo/tsconfig.json`. |
+| `npm run check:demo` | Build `demo/dist/` and type-check `demo/tsconfig.json` (prefix `NODE_OPTIONS=--max-old-space-size=4096` on memory-constrained hosts). |
+| `npm run check:examples` | Type-check all runnable integration examples under `examples/` against built `dist/` declarations. |
+| `npm run docs:build` | Regenerate `site/generated/` (including `llms.txt` / `llms-full.txt`) and build the VitePress site into `site/dist/`. |
+| `npm run docs:check-links` | Verify zero broken `/play` or missing `/chdf/` base-path links across repository sources and built `site/dist/` HTML. |
 | `npm pack --dry-run` | Run `prepack` (`npm run build`) and list the exact tarball contents that would be published. |
 | `npm run golden` | Regenerate `dogfood/golden/` and `spec/rejections.txt` after an intentional change. |
 | `npm run budgets` | Measure every row in `BUDGETS.md` across both TypeScript compilers. Pass `-- --pin` to update measured rows after an intentional change. |

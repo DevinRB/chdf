@@ -395,8 +395,14 @@ function render(options?: GuideOptions): string {
 
   lines.push(
     "",
+    "## Subpaths & CLI",
+    "Core & runtime: @chdf/chdf, @chdf/chdf/sealed, @chdf/chdf/arrow, @chdf/chdf/seal, @chdf/chdf/guide, @chdf/chdf/guide/packs.",
+    "Optional packs (7): @chdf/chdf/packs/{qf,macro,futures,otel,analytics,genai,ops}.",
+    "Integrations & tooling: @chdf/chdf/mcp, @chdf/chdf/ddl, @chdf/chdf/react, @chdf/chdf/chdb, @chdf/chdf/sources, @chdf/chdf/io, @chdf/chdf/ts-plugin.",
+    "CLI (`npx @chdf/chdf <cmd>`): init, pull --module catalog.ts, query, repl, mcp, migrate, seed, seal, check, diff, info, describe, head, run, explain, top, audit, doctor, guide.",
+    "",
     "## Interactive Console",
-    "Tip: Open your browser's DevTools Console on the live Playground (https://devinrb.github.io/chdf/play/) to run chdf directly — `db`, `conn`, `help(\"wavg\")`, `searchDocs(\"rolling\")`, `createModel`, `toLocal(chdf.lastTable)`, `fromCsv`/`toCsv`, and every DSL helper are pre-wired on `window` and `window.chdf`.",
+    "Tip: Open your browser's DevTools Console on the live Playground (https://devinrb.github.io/chdf/play/) to run chdf directly — `db`, `conn`, `help(\"wavg\")`, `searchDocs(\"rolling\")`, `createModel`, `toLocal(chdf.lastTable)`, `fromCsv`/`toCsv`, `formatSql`, `encodeCursor`/`decodeCursor`, `fromDdl`, `fromStandardSchema`, `defineTable`, `planMigration`, `createMcpServer`, `toLlmTools`, and every DSL helper are pre-wired on `window` and `window.chdf`.",
     "Frames are lazy (L1), so end a chain with an awaited terminal to evaluate live against ClickHouse:",
     "  Print an aligned table:   await db.default.uk_price_paid.filter(r => r.type.eq(\"detached\")).select(\"date\", \"town\", \"price\").show(5)",
     "  Get plain JS row objects: const tbl = await db.default.uk_price_paid.limit(5).collect(); console.table([...tbl.rows()])",

@@ -11,6 +11,9 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } 
 import { dirname, relative, resolve } from "node:path";
 import ts from "ts-floor";
 import { runCli } from "../src/cli.ts";
+import { registerPackDocs } from "../src/guide-packs.ts";
+import { getPackDocs, setPackDocs } from "../src/guide-registry.ts";
+import { guide } from "../src/guide.ts";
 import { count, desc, param, t, tableRef } from "../src/index.ts";
 import { buildDist } from "../tools/build.ts";
 
@@ -1141,6 +1144,7 @@ ${readmeQuickstart}
 - Read the [Narrative Guides](/guide/concepts) covering [Auto-Hydration](/guide/auto-hydration), [Guardrailed AI & MCP](/guide/mcp-and-ai), [Writes & Refreshable MVs](/guide/writes-and-materialized-views), [Schema-as-Code DDL](/guide/ddl-and-migrations), and [Sealed REST, Streaming & React](/guide/sealed-rest-streaming-react)
 - Explore runnable [Examples & Integration Guides](/examples/) (Node.js, MCP Agents, DDL & Writes, React Sealed Cursors, Next.js, Cloudflare Workers, \`chdb\`, Arrow + Python, Grafana, \`dbt\`)
 - Explore all [${Object.keys(errorsFile.codes).length} error & advisory codes](/errors/) with stable per-code URLs
+- Give AI coding agents a concise index via [\`llms.txt\`](/chdf/llms.txt){target=_self} or the complete single-read reference [\`llms-full.txt\`](/chdf/llms-full.txt){target=_self}
 - Launch the [Interactive Playground](/chdf/play/){target=_self} directly in your browser (zero install)
 `,
   );
@@ -1590,6 +1594,13 @@ npx @chdf/chdf mcp \\
 \`\`\`
 
 Pass \`--model ./model.ts\`, \`--manifest ./manifest.json\`, \`--local\`, or \`--file ./data.parquet\` as needed.
+
+## 4. Machine-Readable Docs (\`llms.txt\` & \`llms-full.txt\`)
+
+Point coding agents, documentation indexers, or prompt contexts directly at the generated plain-text agent files:
+
+- [\`llms.txt\`](/chdf/llms.txt){target=_self} (\`https://devinrb.github.io/chdf/llms.txt\`) — concise llmstxt.org index covering core guarantees (\`L8\`, \`L10\`, \`L11\`, \`L12\`, \`L15\`), quick CLI commands, all narrative guides, all ${subpaths.length} subpaths, all 10 examples, the error catalog, and the Interactive Playground.
+- [\`llms-full.txt\`](/chdf/llms-full.txt){target=_self} (\`https://devinrb.github.io/chdf/llms-full.txt\`) — complete single-read agent reference combining subpath summaries, all 19 CLI commands, and the full \`guide()\` reference with all 7 domain packs pre-loaded (the same DSL reference surfaced via MCP resource \`chdf://guide/summary\`).
 
 - See the complete runnable offline example: [Guardrailed MCP Analytics Agent](/examples/mcp-analytics-agent).
 - Full API reference: [\`@chdf/chdf/mcp\`](/api/mcp).
@@ -2791,6 +2802,124 @@ Instead of exposing ad-hoc SQL builders in an API route, seal your named queries
     },
   ];
   writePage("sidebar.json", JSON.stringify(sidebar, null, 2));
+
+  // ---- 9. AI / LLM Discovery (`public/llms.txt` & `public/llms-full.txt`) ---
+  const BASE_URL = "https://devinrb.github.io/chdf";
+  const guideItems = sidebar[0]!.items as readonly { readonly text: string; readonly link: string }[];
+  const exampleItems = sidebar[1]!.items as readonly { readonly text: string; readonly link: string }[];
+
+  const llmsOverview = [
+    "# chdf",
+    "",
+    `> Typed data models and analytics over ClickHouse in TypeScript and JavaScript (\`@chdf/chdf@${pkg.version}\`, ${surfaceMembers}/${surfaceMembers} contract members, ${runtimeDeps} runtime dependencies, ${subpaths.length} subpath entry points, ${cliCommands.length} CLI commands, ${packNames.length} optional domain packs). One fluent chain compiles offline to one deterministic ClickHouse \`SELECT\`.`,
+    "",
+    "## Core Guarantees",
+    "",
+    "- **L8 (Parameterized values & quoted identifiers):** User-supplied values travel out-of-band as typed ClickHouse parameters (`{name:Type}`); every identifier is validated and backtick-quoted — never interpolated into SQL.",
+    "- **L10 (Pure synchronous APIs):** Every non-Promise API (builders, `.sql()`, `toLocal()`, `seal()`, `@chdf/chdf/io`, `@chdf/chdf/ddl`, `@chdf/chdf/react`) performs zero network, clock, randomness, or storage I/O; network execution happens only on explicit async terminals (`L1`).",
+    "- **L11 (Safe untrusted plan loading):** `loadPlan(ir, { mode: \"safe\" })` and `parseSource(text, { mode: \"safe\" })` validate closed IR vocabularies without executing raw SQL; `@chdf/chdf/mcp` keeps `allowSafePlans: false` by default.",
+    "- **L12 (Role & causality propagation):** Clock roles (`eventTime`, `knownAt`, `recordedAt`, `entityKeys`), uniqueness proofs, and measure additivity (`additive`, `ratio`, `nonAdditive`) propagate across every verb (`checkCausal()`, `rollup()`, `ledger()`).",
+    "- **L15 (Deterministic offline compilation):** `.sql()` is a pure deterministic function of the plan, catalog snapshot, bindings, capabilities, codec, and compiler version (`compiled.format()`).",
+    "",
+    "## Quick Install & CLI",
+    "",
+    "```bash",
+    "npm install @chdf/chdf",
+    "npx @chdf/chdf init                                                      # scaffold catalog.ts, chdf.example.ts, tsconfig.json",
+    "npx @chdf/chdf pull --url https://play.clickhouse.com --user play --module catalog.ts",
+    "npx @chdf/chdf query --file trades.csv \"df.filter(r => r.price.gt(10))\"   # one-shot query over files, chdb, or ClickHouse",
+    "npx @chdf/chdf repl --local                                              # interactive chdf REPL",
+    "npx @chdf/chdf mcp --url https://play.clickhouse.com --user play         # guardrailed MCP JSON-RPC 2.0 server over stdio",
+    "npx @chdf/chdf migrate --from prev.json --to next.json [--apply]         # L8-quoted DDL migration plan / apply",
+    "npx @chdf/chdf seed --catalog catalog.json --local                       # seed empty local chdb or dev twins",
+    "npx @chdf/chdf seal ./queries.ts --target endpoints --out ./sealed       # freeze SHA-256 content-addressed queries",
+    "npx @chdf/chdf guide [name] [--search <query>]                           # offline DSL & domain-pack documentation",
+    "```",
+    "",
+    "Guardrailed MCP resources (`@chdf/chdf/mcp`, `npx @chdf/chdf mcp`): `chdf://guide/summary`, `chdf://catalog/schema`, `chdf://models/<name>`, and `chdf://manifest/queries`.",
+  ].join("\n");
+
+  const llmsTxt = [
+    llmsOverview,
+    "",
+    "## Full Agent Reference & Playground",
+    "",
+    `- [Complete Single-Read Reference (llms-full.txt)](${BASE_URL}/llms-full.txt): All ${subpaths.length} subpath summaries, all ${cliCommands.length} CLI commands, and the full \`guide()\` reference with all ${packNames.length} domain packs included.`,
+    `- [Interactive Playground](${BASE_URL}/play/): Zero-install browser Playground with Monaco TypeScript autocomplete, 11 lessons, 30 standalone recipes, local file import, and DevTools Console REPL.`,
+    "",
+    "## Narrative Guides",
+    "",
+    ...guideItems.map((item) => `- [${item.text}](${BASE_URL}${item.link})`),
+    "",
+    `## Subpath API Reference (${subpaths.length} Entry Points)`,
+    "",
+    `- [API Reference Overview](${BASE_URL}/api/): All ${subpaths.length} entry points generated from \`dist/*.d.ts\`.`,
+    `- [Core DSL Quick Reference](${BASE_URL}/api/dsl): Every verb, operator, built-in, and terminal.`,
+    ...subpaths.map(
+      (sp) => `- [\`${sp.importPath}\`](${BASE_URL}/api/${sp.slug}): ${sp.role} (${sp.stability}; ${sp.runtime}; ${sp.budgetLabel}).`,
+    ),
+    "",
+    `## Optional Domain Packs (${packNames.length} Subpaths)`,
+    "",
+    `- [Domain Packs Overview](${BASE_URL}/packs/): Dual-mode direct & \`.pipe()\` transforms (0 B core overhead).`,
+    ...packNames.map((ns) => `- [${PACK_META[ns]!.title}](${BASE_URL}/packs/${ns}): ${PACK_META[ns]!.intro}`),
+    "",
+    "## Runnable Examples",
+    "",
+    ...exampleItems.map((item) => `- [${item.text}](${BASE_URL}${item.link})`),
+    "",
+    `## Error & Advisory Catalog (${allCodes.length} Stable Codes)`,
+    "",
+    `- [All Error & Advisory Codes](${BASE_URL}/errors/): ${errorEntries.length} error codes (\`E-*\`) and ${advisoryEntries.length} advisory codes (\`A-*\`) with stable per-code URLs at \`${BASE_URL}/errors/<CODE>\`.`,
+  ].join("\n");
+
+  write("public/llms.txt", llmsTxt);
+
+  const prevPackDocs = getPackDocs();
+  let fullGuideWithPacks: string;
+  try {
+    registerPackDocs();
+    fullGuideWithPacks = guide();
+  } finally {
+    setPackDocs(prevPackDocs);
+  }
+
+  const llmsFullTxt = [
+    llmsOverview,
+    "",
+    `Documentation site: ${BASE_URL}/ · Concise index: ${BASE_URL}/llms.txt · Interactive Playground: ${BASE_URL}/play/ · Error catalog: ${BASE_URL}/errors/`,
+    "",
+    `## All ${subpaths.length} Subpath Entry Points`,
+    "",
+    ...subpaths.flatMap((sp) => [
+      `### ${sp.importPath}`,
+      `- Stability: ${sp.stability} | Runtime: ${sp.runtime} | Footprint: ${sp.budgetLabel}`,
+      `- API Docs: ${BASE_URL}/api/${sp.slug}`,
+      `- Summary: ${sp.summary}`,
+      "",
+    ]),
+    `## All ${cliCommands.length} CLI Commands (\`chdf\` / \`npx @chdf/chdf\`)`,
+    "",
+    "### Global Usage",
+    "",
+    "```text",
+    globalHelp,
+    "```",
+    "",
+    ...cliCommands.flatMap((cmd) => [
+      `### chdf ${cmd}`,
+      "",
+      "```text",
+      getCliHelp([cmd, "--help"]),
+      "```",
+      "",
+    ]),
+    `## Complete DSL & Domain Pack Reference (\`guide()\` with \`@chdf/chdf/guide/packs\`)`,
+    "",
+    fullGuideWithPacks.trimEnd(),
+  ].join("\n");
+
+  write("public/llms-full.txt", llmsFullTxt);
 
   return {
     subpaths,

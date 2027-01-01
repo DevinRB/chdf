@@ -16,7 +16,7 @@ Breaking changes to these surfaces require a major release (`2.0.0`+) after a de
 | :-- | :-- |
 | `@chdf/chdf` | Core typed query DSL (`Frame`, `Expr`, `Agg`), `tableRef`, `catalog`, `connect`, `sql`, `toIR`, `loadPlan`, `canonicalize`, `planHash`, `rolesOf`, `advise`, `checkCausal`, `expr`/`where`, `dictGet`, `law`, `t`, `fn`/`aggFn`, folded helpers (`createModel`, `summarize`, `rollup`, `validateRequest`, `fromRequest`, `semanticOverlay`, `toLocal`, `toSource`, `parseSource`, `ts`, `exact`), and `Table` / `ChdfError` |
 | `@chdf/chdf/sealed` | `verifyManifest`, `migrateManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`, `createSealedHandler`, and manifest signing/verification helpers (`canonicalManifestPayload`, `signManifest`, `verifyManifestSignature`, `signManifestAsync`, `verifyManifestSignatureAsync`) |
-| `@chdf/chdf/seal` | Build-time sealing (`seal`, `pruneHashes`, `synthesizeMv`, `sealedTypesOf`) |
+| `@chdf/chdf/seal` | Build-time sealing (`seal`, `pruneHashes`, `synthesizeMv`, `synthesizeBackfill`, `sealedTypesOf`) |
 | `@chdf/chdf/arrow` | Standalone `ArrowStream` codec registration and LZ4/Zstd decompression |
 | `@chdf/chdf/guide` | Programmatic DSL reference (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs`) |
 | `@chdf/chdf/guide/packs` | Optional pack documentation catalog registration into `@chdf/chdf/guide` |
@@ -39,7 +39,7 @@ The following entry points remain **`0.x`-style experimental** in `1.0.0`. Minor
   - `@chdf/chdf/packs/genai`
   - `@chdf/chdf/packs/ops`
 - **Local embedded driver:** `@chdf/chdf/chdb`
-- **External table-function builders:** `@chdf/chdf/sources`
+- **External table-function builders & offline schema hydration:** `@chdf/chdf/sources` (including `fromDdl`, `fromStandardSchema`, `moduleOf`, `typesOf`, `typesDirOf`)
 - **IDE language service plugin:** `@chdf/chdf/ts-plugin` (and the companion VS Code extension under [`editors/vscode/`](../editors/vscode/README.md))
 - **Guardrailed MCP server & LLM tool adapters:** `@chdf/chdf/mcp`
 - **Schema-as-code DDL, migrations & catalog seeding:** `@chdf/chdf/ddl`
