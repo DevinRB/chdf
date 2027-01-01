@@ -165,6 +165,11 @@
       "types": "./dist/contracts-odcs.d.ts",
       "import": "./dist/contracts-odcs.js",
       "default": "./dist/contracts-odcs.js"
+    },
+    "./audience": {
+      "types": "./dist/audience.d.ts",
+      "import": "./dist/audience.js",
+      "default": "./dist/audience.js"
     }
   },
   "peerDependencies": {

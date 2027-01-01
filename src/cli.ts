@@ -15,6 +15,7 @@ import { ident } from "./classify.ts";
 import { getArrowCodec } from "./codec.ts";
 import { buildConnection, connectImpl as connect, connectionSnapshot, connectionTransport, frameTransport } from "./connect.ts";
 import { executeDdlStatements, planMigration, seedCatalog, snapshotToDdl } from "./ddl.ts";
+import { buildAudienceReportFile } from "./audience-cli.ts";
 import { startDevServer } from "./dev.ts";
 import { startExploreServer } from "./explore.ts";
 import { ChdfError, fail, nearest } from "./errors.ts";
@@ -159,6 +160,7 @@ const BOOLEAN_FLAGS = new Set([
   "apply",
   "allow-destructive",
   "skills",
+  "strict",
 ]);
 
 const OPTIONAL_VALUE_FLAGS = new Set(["watch"]);
@@ -191,6 +193,7 @@ const ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
   dev: ["help", "port", "host", "url", "path", "ddl", "seed", "queries", "snapshot", "mcp", "no-watch", "guard", ...AUTH_FLAGS],
   explore: ["help", "port", "host", "title", "tab", "url", "local", "path", "file", "bundle", "snapshot", "ddl", "table", "limit", ...AUTH_FLAGS],
   studio: ["help", "port", "host", "title", "tab", "url", "local", "path", "file", "bundle", "snapshot", "ddl", "table", "limit", ...AUTH_FLAGS],
+  audience: ["help", "data", "out", "title", "strict", "generated-at", "json"],
 };
 
 const SHORT_FLAGS: Readonly<Record<string, string>> = {
@@ -1989,6 +1992,16 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
     "Alias for `chdf explore --tab ops` opening directly on the Drizzle-Studio catalog and",
     "migrations tab.",
   ].join("\n"),
+  audience: [
+    "Usage: chdf audience build <view.ts|.json> --data <bundle.json> --out <report.html> [--title <text>] [--strict[=false]] [--generated-at <iso>] [--json]",
+    "",
+    "Render a provenance-linked, zero-CDN, CSP-strict single-file Tufte-slate HTML report",
+    "from an audience view definition and a StaticSealBundle or resolved query output JSON.",
+    "",
+    "Examples:",
+    "  chdf audience build ./view.json --data ./static-bundle.json --out ./report.html",
+    "  chdf audience build ./view.ts --data ./outputs.json --out ./report.html --title \"Q4 Review\" --json",
+  ].join("\n"),
 };
 
 const USAGE = [
@@ -2013,6 +2026,7 @@ const USAGE = [
   "  dev      [--port 8124] [--host 127.0.0.1] [--url <remote>] [--ddl <schema.sql>] [--seed <file>] [--queries <queries.ts>] [--mcp] [--no-watch] [--guard]",
   "  explore  [--port 8125] [--host 127.0.0.1] [--url <url> | --local | --file <path> | --bundle <static-bundle.json>] [--table <db.table>] [--snapshot <catalog.json>] [--ddl <schema.sql>] [--tab <tab>]",
   "  studio   [--port 8125] [--host 127.0.0.1] [--url <url> | --local | --file <path> | --bundle <static-bundle.json>] [--table <db.table>] [--snapshot <catalog.json>] [--ddl <schema.sql>]",
+  "  audience build <view.ts|.json> --data <bundle.json> --out <report.html> [--title <text>] [--strict[=false]] [--json]",
   "  mcp      [--url <url> | --local | --file <path>] [--snapshot <catalog.json>] [--model <module>] [--manifest <manifest.json>] [--allow-safe-plans] [--max-scan-rows <n>] [--max-scan-bytes <n>] [--max-rows <n>] [--require-causal]",
   "  explain  <module> [export] [--export <name>] [--mode <plan|pipeline|ast|syntax|estimate>] [--indexes] [--url <url> | --local | --file <path>] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--json]",
   "  top      (--url <url> | --local [--path <dir>]) [--sealed] [--window 1h] [--limit 20] [--by hash|chdf|user] [--chdf-only] [--json]",
@@ -4913,6 +4927,41 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         process.once("SIGTERM", finish);
       });
       await handle.close();
+      return 0;
+    }
+
+    if (cmd === "audience") {
+      const sub = positional[0];
+      if (sub !== "build") {
+        fail("E-TYPE", `chdf audience expects subcommand "build" (got ${JSON.stringify(sub ?? "")}).`, {
+          suggestion: 'Run "chdf audience build <view.ts|.json> --data <bundle.json> --out <report.html>".',
+        });
+      }
+      const viewPath = positional[1];
+      if (!viewPath) {
+        fail("E-TYPE", "chdf audience build requires a view path: chdf audience build <view.ts|.json> --data <bundle.json> --out <report.html>.");
+      }
+      if (positional.length > 2) {
+        fail("E-TYPE", `chdf audience build accepts one view path (got ${positional.length - 1}).`);
+      }
+      const dataPath = strFlag(flags, "data");
+      const outPath = strFlag(flags, "out");
+      if (!dataPath) fail("E-TYPE", "chdf audience build requires --data <bundle.json>.");
+      if (!outPath) fail("E-TYPE", "chdf audience build requires --out <report.html>.");
+      const strict = flags["strict"] !== false;
+      const result = await buildAudienceReportFile({
+        viewPath,
+        dataPath,
+        outPath,
+        ...(strFlag(flags, "title") !== undefined ? { title: strFlag(flags, "title")! } : {}),
+        strict,
+        ...(strFlag(flags, "generated-at") !== undefined ? { generatedAt: strFlag(flags, "generated-at")! } : {}),
+      });
+      if (flags["json"] === true) {
+        io.stdout(JSON.stringify({ ok: true, ...result }, jsonReplacer, 2));
+      } else {
+        io.stdout(`Wrote audience report ${result.outPath} (${result.bytes} bytes, strict=${String(result.strict)}).`);
+      }
       return 0;
     }
 
