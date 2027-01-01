@@ -31,6 +31,7 @@ import type {
   VerifyManifestOptions,
 } from "../spec/contracts.ts";
 import { catalog as buildCatalog } from "./catalog.ts";
+import { checkCausalPlan } from "./causal.ts";
 import { connectionTransport } from "./connect.ts";
 import { parseDtype } from "./dtype.ts";
 import { ChdfError, fail } from "./errors.ts";
@@ -40,6 +41,8 @@ import { concatBytes, randomQueryId } from "./http-wire.ts";
 import { semanticModelToJsonSchema } from "./jsonschema.ts";
 import { loadPlan } from "./load.ts";
 import { fromRequest, safeValidateRequest } from "./model.ts";
+import { planHash } from "./plan.ts";
+import { NONE } from "./roles.ts";
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
 import { bindSealedParams, createSealedClient, verifyManifest } from "./sealed.ts";
 
@@ -67,10 +70,18 @@ export interface JsonRpcResponse {
   readonly error?: JsonRpcError;
 }
 
+export interface McpToolAnnotations {
+  readonly readOnlyHint?: boolean;
+  readonly destructiveHint?: boolean;
+  readonly idempotentHint?: boolean;
+  readonly openWorldHint?: boolean;
+}
+
 export interface McpToolDefinition {
   readonly name: string;
   readonly description: string;
   readonly inputSchema: Record<string, unknown>;
+  readonly annotations?: McpToolAnnotations;
 }
 
 export interface McpToolContent {
@@ -97,6 +108,100 @@ export interface McpResourceContent {
   readonly text: string;
 }
 
+export interface McpPromptArgument {
+  readonly name: string;
+  readonly description?: string;
+  readonly required?: boolean;
+}
+
+export interface McpPromptDefinition {
+  readonly name: string;
+  readonly description?: string;
+  readonly arguments?: readonly McpPromptArgument[];
+}
+
+export interface McpPromptMessage {
+  readonly role: "user" | "assistant";
+  readonly content: McpToolContent;
+}
+
+export interface McpPromptResult {
+  readonly description?: string;
+  readonly messages: readonly McpPromptMessage[];
+}
+
+export interface McpPromptEntry extends McpPromptDefinition {
+  readonly render: (args: Readonly<Record<string, string>>) => McpPromptResult | Promise<McpPromptResult>;
+}
+
+export type McpRedactFn = (
+  rows: readonly Record<string, unknown>[],
+  context: {
+    readonly database?: string;
+    readonly table?: string;
+    readonly tenantId?: string;
+    readonly meta?: Readonly<Record<string, unknown>>;
+  },
+) => readonly Record<string, unknown>[];
+
+export interface McpAuthContext {
+  readonly policy?: RequestPolicy;
+  readonly serverParams?: Readonly<Record<string, BindValue>>;
+  readonly conn?: Connection<any, any>;
+  readonly tenantId?: string;
+  readonly redact?: readonly string[] | McpRedactFn;
+  readonly meta?: Readonly<Record<string, unknown>>;
+}
+
+export interface McpOAuthOptions {
+  /** Protected resource identifier URL (RFC 9728 `resource`, defaults to request origin + handler path). */
+  readonly resource?: string;
+  /** OAuth 2.1 authorization server issuer URL(s) (`authorization_servers`). */
+  readonly authorizationServers: readonly string[];
+  /** Optional supported OAuth scopes (`scopes_supported`). */
+  readonly scopesSupported?: readonly string[];
+  /** Optional bearer token transport methods (defaults to `["header"]`). */
+  readonly bearerMethodsSupported?: readonly ("header" | "body" | "query")[];
+  /** Optional human-readable documentation URL (`resource_documentation`). */
+  readonly resourceDocumentation?: string;
+  /** Optional override for the full metadata URL advertised in `WWW-Authenticate`. */
+  readonly resourceMetadataUrl?: string;
+}
+
+export interface VerifiedQueryEntry {
+  readonly id: string;
+  readonly question: string;
+  readonly model?: string;
+  readonly request?: Record<string, unknown>;
+  readonly ir?: Record<string, unknown>;
+  readonly planHash?: string;
+  readonly causal?: boolean;
+  readonly tags?: readonly string[];
+  readonly description?: string;
+}
+
+export interface EvaluatedVerifiedQuery {
+  readonly id: string;
+  readonly question: string;
+  readonly model?: string;
+  readonly tags: readonly string[];
+  readonly description?: string;
+  readonly planHash: string | null;
+  readonly pinnedPlanHash: string | null;
+  readonly planHashMatch: boolean | null;
+  readonly causal: {
+    readonly ok: boolean;
+    readonly violations: readonly unknown[];
+    readonly opaque: readonly unknown[];
+  } | null;
+  readonly causalRequired: boolean;
+  readonly causalPass: boolean;
+  readonly ok: boolean;
+  readonly errors: readonly string[];
+  readonly hasRequest: boolean;
+  readonly hasIr: boolean;
+}
+
 export type McpSealedExecutor = (
   entry: SealedEntry,
   params: Readonly<Record<string, BindValue>>,
@@ -118,6 +223,14 @@ export interface McpServerOptions {
   readonly sealedFetch?: typeof globalThis.fetch;
   readonly sealedExecutor?: McpSealedExecutor;
   readonly policy?: RequestPolicy;
+  /** Server-owned parameter bindings injected on execution and forbidden in client args. */
+  readonly serverParams?: Readonly<Record<string, BindValue>>;
+  /** Optional tenant identifier attached to scoped execution metadata and outputs. */
+  readonly tenantId?: string;
+  /** Additional column redaction list or row-level redaction callback. */
+  readonly redact?: readonly string[] | McpRedactFn;
+  /** Internal request metadata passed to redaction callbacks (never echoed to clients). */
+  readonly meta?: Readonly<Record<string, unknown>>;
   /** Disabled by default (`false`). Enables `query_safe_plan` executing canonical IR in `mode: "safe"`. */
   readonly allowSafePlans?: boolean;
   /** Server SQL function allow-list passed to `loadPlan(..., { mode: "safe", allowFunctions })` (default `[]`). */
@@ -134,6 +247,10 @@ export interface McpServerOptions {
   readonly maxResultRows?: number;
   /** Column names (`"col"` or `"db.table.col"`) redacted from samples, profiles, and query results. */
   readonly redactColumns?: readonly string[];
+  /** Custom MCP prompts merged alongside built-in prompts (`explore_model`, `check_governance`, `inspect_verified_queries`). */
+  readonly prompts?: readonly McpPromptEntry[];
+  /** Pre-verified query repository (VQR) exposed via `list_verified_queries` and `match_verified_query`. */
+  readonly verifiedQueries?: readonly VerifiedQueryEntry[];
   readonly maxNodes?: number;
   readonly maxDepth?: number;
   readonly now?: () => string;
@@ -147,6 +264,8 @@ export interface McpServer {
   readonly callTool: (name: string, args?: unknown) => Promise<McpToolResult>;
   readonly listResources: () => readonly McpResource[];
   readonly readResource: (uri: string) => McpResourceContent;
+  readonly listPrompts: () => readonly McpPromptDefinition[];
+  readonly getPrompt: (name: string, args?: unknown) => Promise<McpPromptResult>;
 }
 
 export interface McpStdioInputLike {
@@ -175,8 +294,12 @@ export interface McpHandlerOptions extends McpServerOptions {
   readonly cors?: boolean | CorsOptions;
   /** Maximum accepted HTTP request body size in bytes (default `1_048_576`). */
   readonly maxBodyBytes?: number;
-  /** Optional request authorization hook; returning a `Response` short-circuits the request. */
-  readonly authorize?: (request: Request) => Promise<void | Response> | void | Response;
+  /** Optional RFC 9728 OAuth 2.1 protected-resource metadata configuration. */
+  readonly oauth?: McpOAuthOptions;
+  /** Optional request authorization hook; returning a `Response` short-circuits, returning `McpAuthContext` isolates the request. */
+  readonly authorize?: (
+    request: Request,
+  ) => Promise<void | undefined | Response | McpAuthContext> | void | undefined | Response | McpAuthContext;
 }
 
 export type LlmProvider = "openai" | "anthropic" | "gemini";
@@ -187,6 +310,60 @@ export interface LlmToolsOptions {
   readonly table?: string;
   readonly tools?: readonly string[];
   readonly allowSafePlans?: boolean;
+}
+
+export interface StandardSchemaIssue {
+  readonly message: string;
+  readonly path?: readonly (string | number)[];
+}
+
+export type StandardSchemaResult<T> =
+  | { readonly value: T; readonly issues?: undefined }
+  | { readonly issues: readonly StandardSchemaIssue[] };
+
+export interface StandardJsonSchemaV1<T = Record<string, unknown>> {
+  readonly "~standard": {
+    readonly version: 1;
+    readonly vendor: "chdf";
+    readonly validate: (value: unknown) => StandardSchemaResult<T>;
+    readonly jsonSchema: {
+      readonly input: (options?: { readonly target?: string }) => Record<string, unknown>;
+      readonly output: (options?: { readonly target?: string }) => Record<string, unknown>;
+    };
+  };
+}
+
+export interface AiToolModelOutput {
+  readonly type: "json";
+  readonly value: Record<string, unknown>;
+}
+
+export interface AiTool<TInput = Record<string, unknown>, TOutput = Record<string, unknown>> {
+  readonly description: string;
+  readonly inputSchema: StandardJsonSchemaV1<TInput>;
+  readonly execute: (args: TInput, callOptions?: unknown) => Promise<TOutput>;
+  readonly toModelOutput: (output: TOutput) => AiToolModelOutput;
+  readonly needsApproval: (args: TInput) => Promise<boolean>;
+}
+
+export interface AiToolsOptions extends Omit<LlmToolsOptions, "provider"> {
+  /** Soft scan row threshold: `needsApproval(args)` returns `true` when `EXPLAIN ESTIMATE` exceeds this. */
+  readonly softScanRows?: number | bigint;
+  /** Soft scan byte threshold: `needsApproval(args)` returns `true` when `EXPLAIN ESTIMATE` exceeds this. */
+  readonly softScanBytes?: number | bigint;
+  /** Max preview rows kept inside `toModelOutput()` (default `10`). */
+  readonly modelPreviewRows?: number;
+  readonly conn?: Connection<any, any>;
+  readonly catalog?: Catalog<any, any> | CatalogSnapshot;
+  readonly requireCausal?: boolean;
+  readonly maxScanRows?: number | bigint;
+  readonly maxScanBytes?: number | bigint;
+  readonly maxRows?: number;
+  readonly redactColumns?: readonly string[];
+  readonly allowFunctions?: readonly string[];
+  readonly verifiedQueries?: readonly VerifiedQueryEntry[];
+  readonly serverParams?: Readonly<Record<string, BindValue>>;
+  readonly tenantId?: string;
 }
 
 export interface OpenAiToolDefinition {
@@ -238,10 +415,18 @@ export interface LlmToolCallExecutionResult {
 
 const DEFAULT_SERVER_NAME = "chdf-mcp";
 const DEFAULT_SERVER_VERSION = "0.5.0-beta.0";
-const SUPPORTED_PROTOCOLS = ["2025-03-26", "2024-11-05"] as const;
+const SUPPORTED_PROTOCOLS = ["2026-07-28", "2025-11-25", "2025-03-26", "2024-11-05"] as const;
 const DEFAULT_PROTOCOL = SUPPORTED_PROTOCOLS[0];
 const DEFAULT_MAX_ROWS = 100;
 const DEFAULT_SAMPLE_LIMIT = 20;
+const DEFAULT_MODEL_PREVIEW_ROWS = 10;
+const READ_ONLY_TOOL_ANNOTATIONS: McpToolAnnotations = Object.freeze({
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+});
+const OAUTH_WELL_KNOWN_PREFIX = "/.well-known/oauth-protected-resource";
 const DEFAULT_MAX_COLUMNS = 50;
 const HARD_MAX_COLUMNS = 200;
 const DEFAULT_GUIDE_LIMIT = 15;
@@ -658,6 +843,382 @@ function checkScanCircuitBreaker(
   }
 }
 
+// ---- Tenant Isolation & Policy Merging ---------------------------------------------------------
+
+function intersectStringLists(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined,
+): readonly string[] | undefined {
+  if (!a) return b ? [...b] : undefined;
+  if (!b) return [...a];
+  const bSet = new Set(b);
+  return a.filter((item) => bSet.has(item));
+}
+
+function mergeRequiredFilters(
+  base: RequestPolicy["requiredFilters"],
+  override: RequestPolicy["requiredFilters"],
+  knownTables: readonly string[],
+): RequestPolicy["requiredFilters"] {
+  if (!base) return override;
+  if (!override) return base;
+  if (Array.isArray(base) && Array.isArray(override)) {
+    return Object.freeze([...base, ...override]);
+  }
+  const toMap = (
+    filters: NonNullable<RequestPolicy["requiredFilters"]>,
+    otherKeys: readonly string[],
+  ): Map<string, unknown[]> => {
+    const map = new Map<string, unknown[]>();
+    if (Array.isArray(filters)) {
+      for (const tbl of new Set([...knownTables, ...otherKeys])) {
+        map.set(tbl, [...filters]);
+      }
+    } else {
+      for (const [k, v] of Object.entries(filters)) {
+        if (!FORBIDDEN_KEYS.has(k)) map.set(k, [...v]);
+      }
+    }
+    return map;
+  };
+  const overrideKeys = Array.isArray(override) ? [] : Object.keys(override).filter((k) => !FORBIDDEN_KEYS.has(k));
+  const baseKeys = Array.isArray(base) ? [] : Object.keys(base).filter((k) => !FORBIDDEN_KEYS.has(k));
+  const baseMap = toMap(base, overrideKeys);
+  const overrideMap = toMap(override, baseKeys);
+  const out: Record<string, readonly unknown[]> = {};
+  for (const key of new Set([...baseMap.keys(), ...overrideMap.keys()])) {
+    out[key] = Object.freeze([...(baseMap.get(key) ?? []), ...(overrideMap.get(key) ?? [])]);
+  }
+  return Object.freeze(out) as RequestPolicy["requiredFilters"];
+}
+
+function mergeRequestPolicies(
+  base: RequestPolicy | undefined,
+  override: RequestPolicy | undefined,
+  knownTables: readonly string[] = [],
+): RequestPolicy | undefined {
+  if (!base) return override;
+  if (!override) return base;
+  const pickMin = (a: number | undefined, b: number | undefined): number | undefined =>
+    a === undefined ? b : b === undefined ? a : Math.min(a, b);
+  const merged: Record<string, unknown> = {};
+  const setList = (key: keyof RequestPolicy, val: readonly string[] | undefined): void => {
+    if (val !== undefined) merged[key] = Object.freeze(val);
+  };
+  setList("allowTables", intersectStringLists(base.allowTables, override.allowTables));
+  setList("allowMeasures", intersectStringLists(base.allowMeasures, override.allowMeasures));
+  setList("allowDimensions", intersectStringLists(base.allowDimensions, override.allowDimensions));
+  setList("allowFilterDimensions", intersectStringLists(base.allowFilterDimensions, override.allowFilterDimensions));
+  setList("allowGroupDimensions", intersectStringLists(base.allowGroupDimensions, override.allowGroupDimensions));
+  setList("allowRelations", intersectStringLists(base.allowRelations, override.allowRelations));
+  const requiredFilters = mergeRequiredFilters(base.requiredFilters, override.requiredFilters, knownTables);
+  if (requiredFilters !== undefined) merged["requiredFilters"] = requiredFilters;
+  if (base.requireTimeRange || override.requireTimeRange) merged["requireTimeRange"] = true;
+  // Fail closed when both specify maxWindow (cannot widen base without duration comparison).
+  const maxWindow = base.maxWindow ?? override.maxWindow;
+  if (maxWindow !== undefined) merged["maxWindow"] = maxWindow;
+  const maxLimit = pickMin(base.maxLimit, override.maxLimit);
+  if (maxLimit !== undefined) merged["maxLimit"] = maxLimit;
+  const maxGroupBy = pickMin(base.maxGroupBy, override.maxGroupBy);
+  if (maxGroupBy !== undefined) merged["maxGroupBy"] = maxGroupBy;
+  const maxHops = pickMin(base.maxHops, override.maxHops);
+  if (maxHops !== undefined) merged["maxHops"] = maxHops;
+  const maxWhereClauses = pickMin(base.maxWhereClauses, override.maxWhereClauses);
+  if (maxWhereClauses !== undefined) merged["maxWhereClauses"] = maxWhereClauses;
+  return Object.freeze(merged) as RequestPolicy;
+}
+
+function collectKnownModelTables(options: McpServerOptions): readonly string[] {
+  const tables = new Set<string>();
+  const addModel = (m: SemanticModel<any, any> | undefined): void => {
+    if (!m || !isSemanticModelLike(m)) return;
+    for (const td of m.describe().tables) {
+      tables.add(`${td.database}.${td.table}`);
+    }
+  };
+  addModel(options.model);
+  if (options.models && isPlain(options.models)) {
+    for (const m of Object.values(options.models)) addModel(m);
+  }
+  return [...tables];
+}
+
+function hasAuthContextOverrides(ctx: McpAuthContext): boolean {
+  return (
+    ctx.policy !== undefined ||
+    ctx.serverParams !== undefined ||
+    ctx.conn !== undefined ||
+    ctx.tenantId !== undefined ||
+    ctx.redact !== undefined ||
+    ctx.meta !== undefined
+  );
+}
+
+function mergeAuthServerOptions(base: McpServerOptions, authCtx: McpAuthContext): McpServerOptions {
+  if (authCtx.serverParams !== undefined) {
+    if (!isPlain(authCtx.serverParams)) fail("E-TYPE", "McpAuthContext.serverParams must be a plain object.");
+    assertNoForbiddenKeys(authCtx.serverParams, "auth.serverParams");
+  }
+  if (authCtx.tenantId !== undefined && typeof authCtx.tenantId !== "string") {
+    fail("E-TYPE", "McpAuthContext.tenantId must be a string.");
+  }
+  if (authCtx.meta !== undefined && !isPlain(authCtx.meta)) {
+    fail("E-TYPE", "McpAuthContext.meta must be a plain object.");
+  }
+  const knownTables = collectKnownModelTables(base);
+  const mergedPolicy = mergeRequestPolicies(base.policy, authCtx.policy, knownTables);
+  const mergedRedactCols = [
+    ...(base.redactColumns ?? []),
+    ...(Array.isArray(base.redact) ? base.redact : []),
+    ...(Array.isArray(authCtx.redact) ? authCtx.redact : []),
+  ];
+  const baseRedactFn = typeof base.redact === "function" ? base.redact : undefined;
+  const authRedactFn = typeof authCtx.redact === "function" ? authCtx.redact : undefined;
+  const mergedRedactFn: McpRedactFn | undefined =
+    baseRedactFn && authRedactFn
+      ? (rows, ctx) => authRedactFn(baseRedactFn(rows, ctx), ctx)
+      : (authRedactFn ?? baseRedactFn);
+  const mergedServerParams =
+    base.serverParams || authCtx.serverParams
+      ? Object.freeze({ ...(base.serverParams ?? {}), ...(authCtx.serverParams ?? {}) })
+      : undefined;
+  const mergedMeta =
+    base.meta || authCtx.meta
+      ? Object.freeze({ ...(base.meta ?? {}), ...(authCtx.meta ?? {}) })
+      : undefined;
+
+  return {
+    ...base,
+    ...(authCtx.conn !== undefined ? { conn: authCtx.conn } : {}),
+    ...(mergedPolicy !== undefined ? { policy: mergedPolicy } : {}),
+    ...(mergedServerParams !== undefined ? { serverParams: mergedServerParams } : {}),
+    ...(authCtx.tenantId !== undefined ? { tenantId: authCtx.tenantId } : {}),
+    ...(mergedRedactCols.length > 0 ? { redactColumns: [...new Set(mergedRedactCols)] } : {}),
+    ...(mergedRedactFn !== undefined ? { redact: mergedRedactFn } : {}),
+    ...(mergedMeta !== undefined ? { meta: mergedMeta } : {}),
+  };
+}
+
+// ---- Verified Query Repository (VQR) -----------------------------------------------------------
+
+const VQR_STOP_WORDS = new Set([
+  "a", "an", "and", "are", "as", "at", "be", "by", "for", "from",
+  "get", "how", "in", "is", "it", "me", "of", "on", "or", "show",
+  "the", "to", "what", "which", "with",
+]);
+
+function tokenizeVqrText(text: string): string[] {
+  return text
+    .toLowerCase()
+    .split(/[^a-z0-9_]+/)
+    .filter((tok) => tok.length > 1 && !VQR_STOP_WORDS.has(tok));
+}
+
+function scoreVqrEntry(
+  entry: VerifiedQueryEntry,
+  queryText: string,
+  queryTokens: readonly string[],
+): number {
+  const qNorm = queryText.trim().toLowerCase();
+  const eNorm = entry.question.trim().toLowerCase();
+  if (!qNorm) return 1;
+  let score = 0;
+  if (eNorm === qNorm) score += 100;
+  else if (eNorm.includes(qNorm) || qNorm.includes(eNorm)) score += 10;
+  const qFieldTokens = new Set(tokenizeVqrText(entry.question));
+  const idTokens = new Set(tokenizeVqrText(entry.id));
+  const tagTokens = new Set((entry.tags ?? []).flatMap(tokenizeVqrText));
+  const descTokens = new Set(tokenizeVqrText(entry.description ?? ""));
+  for (const tok of queryTokens) {
+    if (qFieldTokens.has(tok)) score += 3;
+    if (tagTokens.has(tok)) score += 4;
+    if (idTokens.has(tok)) score += 2;
+    if (descTokens.has(tok)) score += 1;
+  }
+  return score;
+}
+
+/**
+ * Evaluate a Verified Query Repository (VQR) suite offline or against a catalog/model:
+ * checks canonical safe-IR / SemanticModel compilation, pinned `planHash` equality, and `checkCausal()` invariants.
+ * Never throws on individual query evaluation failures; returns structured pass/fail diagnostics.
+ */
+export function evaluateVerifiedQueries(
+  entries: readonly VerifiedQueryEntry[],
+  options: {
+    readonly catalog?: Catalog<any, any> | CatalogSnapshot;
+    readonly conn?: Connection<any, any>;
+    readonly model?: SemanticModel<any, any>;
+    readonly models?: Readonly<Record<string, SemanticModel<any, any>>>;
+    readonly policy?: RequestPolicy;
+    readonly allowFunctions?: readonly string[];
+    readonly requireCausal?: boolean;
+    readonly maxNodes?: number;
+    readonly maxDepth?: number;
+  } = {},
+): readonly EvaluatedVerifiedQuery[] {
+  if (!Array.isArray(entries)) fail("E-TYPE", "verifiedQueries must be an array of VerifiedQueryEntry objects.");
+  const allowFunctions = options.allowFunctions ?? [];
+  const requireCausal = options.requireCausal === true;
+
+  const modelsMap = new Map<string, SemanticModel<any, any>>();
+  if (options.model) modelsMap.set("default", options.model);
+  if (options.models && isPlain(options.models)) {
+    for (const [name, m] of Object.entries(options.models)) {
+      if (!FORBIDDEN_KEYS.has(name)) modelsMap.set(name, m);
+    }
+  }
+  const modelNames = [...modelsMap.keys()];
+  const defaultModel = modelsMap.get("default") ?? (modelNames.length === 1 ? modelsMap.get(modelNames[0]!) : undefined);
+
+  const catHandle = options.conn
+    ? (options.conn as unknown as { readonly frame?: (plan: unknown) => Frame<any> })
+    : options.catalog
+      ? isCatalogLike(options.catalog)
+        ? (options.catalog as unknown as { readonly frame?: (plan: unknown) => Frame<any> })
+        : isSnapshotLike(options.catalog)
+          ? (buildCatalog(options.catalog) as unknown as { readonly frame?: (plan: unknown) => Frame<any> })
+          : fail("E-TYPE", "catalog must be a Catalog or CatalogSnapshot.")
+      : undefined;
+
+  const seenIds = new Set<string>();
+  const results: EvaluatedVerifiedQuery[] = [];
+
+  for (let i = 0; i < entries.length; i++) {
+    const raw = entries[i];
+    if (!isPlain(raw)) {
+      fail("E-TYPE", `verifiedQueries[${i}] must be a plain VerifiedQueryEntry object.`);
+    }
+    assertNoForbiddenKeys(raw, `verifiedQueries[${i}]`);
+    const id = raw["id"];
+    const question = raw["question"];
+    if (typeof id !== "string" || !id.trim()) fail("E-TYPE", `verifiedQueries[${i}].id must be a non-empty string.`);
+    if (typeof question !== "string" || !question.trim()) fail("E-TYPE", `verifiedQueries[${i}].question must be a non-empty string.`);
+    if (seenIds.has(id)) fail("E-DUPCOL", `Duplicate verified query id ${JSON.stringify(id)}.`);
+    seenIds.add(id);
+
+    const entry = raw as unknown as VerifiedQueryEntry;
+    const tags = Array.isArray(entry.tags)
+      ? entry.tags.filter((tg): tg is string => typeof tg === "string")
+      : [];
+    const pinnedPlanHash = typeof entry.planHash === "string" && entry.planHash.trim() ? entry.planHash.trim() : null;
+    const causalRequired = entry.causal === true || (requireCausal && entry.causal !== false);
+    const hasRequest = entry.request !== undefined;
+    const hasIr = entry.ir !== undefined;
+    const errors: string[] = [];
+
+    let computedHash: string | null = null;
+    let causalOut: EvaluatedVerifiedQuery["causal"] = null;
+
+    if (hasIr && hasRequest) {
+      errors.push("Specify either `ir` or `request`, not both.");
+    } else if (hasIr) {
+      try {
+        const plan = loadPlan(entry.ir, {
+          mode: "safe",
+          allowFunctions,
+          ...(options.maxNodes !== undefined ? { maxNodes: options.maxNodes } : {}),
+          ...(options.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
+        });
+        if (options.policy?.allowTables) assertPlanTablesAllowed(plan, options.policy.allowTables);
+        computedHash = planHash(plan);
+        if (catHandle && typeof catHandle.frame === "function") {
+          const boundFrame = catHandle.frame(plan);
+          if (typeof boundFrame.checkCausal === "function") {
+            const cert = boundFrame.checkCausal();
+            causalOut = {
+              ok: cert.ok,
+              violations: toJsonSafe(cert.violations) as readonly unknown[],
+              opaque: toJsonSafe(cert.opaque) as readonly unknown[],
+            };
+          }
+        } else {
+          const { certificate } = checkCausalPlan(plan.root, () => ({ cols: [], facts: NONE }));
+          causalOut = {
+            ok: certificate.ok,
+            violations: toJsonSafe(certificate.violations) as readonly unknown[],
+            opaque: toJsonSafe(certificate.opaque) as readonly unknown[],
+          };
+        }
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : String(err));
+      }
+    } else if (hasRequest) {
+      try {
+        if (!isPlain(entry.request)) fail("E-TYPE", "request must be a plain object.");
+        const targetModel = entry.model ? modelsMap.get(entry.model) : defaultModel;
+        if (!targetModel) {
+          fail(
+            "E-CAPABILITY",
+            entry.model
+              ? `Unknown semantic model ${JSON.stringify(entry.model)} for verified query ${JSON.stringify(id)}.`
+              : `No semantic model configured to compile verified query ${JSON.stringify(id)}.`,
+          );
+        }
+        const validation = safeValidateRequest(targetModel, entry.request, options.policy);
+        if (!validation.ok) {
+          const details = validation.errors.map((e) => e.message).join("; ");
+          fail("E-IR", `AnalyticalRequest validation failed: ${details}`);
+        }
+        const frame = fromRequest(targetModel, validation.value, options.policy);
+        computedHash = planHash(frame.toIR());
+        if (typeof frame.checkCausal === "function") {
+          const cert = frame.checkCausal();
+          causalOut = {
+            ok: cert.ok,
+            violations: toJsonSafe(cert.violations) as readonly unknown[],
+            opaque: toJsonSafe(cert.opaque) as readonly unknown[],
+          };
+        }
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : String(err));
+      }
+    }
+
+    const planHashMatch =
+      pinnedPlanHash === null
+        ? null
+        : computedHash !== null
+          ? computedHash === pinnedPlanHash
+          : false;
+    if (pinnedPlanHash !== null && computedHash !== null && computedHash !== pinnedPlanHash) {
+      errors.push(`planHash mismatch: expected ${pinnedPlanHash}, got ${computedHash}.`);
+    }
+
+    const causalPass = !causalRequired || (causalOut !== null && causalOut.ok);
+    if (causalRequired && causalOut !== null && !causalOut.ok) {
+      const reasons = (causalOut.violations as { reason?: string }[])
+        .map((v) => v?.reason)
+        .filter((r): r is string => Boolean(r));
+      errors.push(`Causal check failed: ${reasons.join("; ") || "non-causal or opaque node detected"}.`);
+    } else if (causalRequired && causalOut === null && errors.length === 0) {
+      errors.push("Causal check could not be evaluated (no IR or request compiled).");
+    }
+
+    results.push(
+      Object.freeze({
+        id,
+        question,
+        ...(entry.model ? { model: entry.model } : {}),
+        tags: Object.freeze(tags),
+        ...(entry.description ? { description: entry.description } : {}),
+        planHash: computedHash ?? pinnedPlanHash,
+        pinnedPlanHash,
+        planHashMatch,
+        causal: causalOut ? Object.freeze(causalOut) : null,
+        causalRequired,
+        causalPass,
+        ok: errors.length === 0 && (planHashMatch === null || planHashMatch) && causalPass,
+        errors: Object.freeze(errors),
+        hasRequest,
+        hasIr,
+      }),
+    );
+  }
+
+  return Object.freeze(results);
+}
+
 // ---- Tool Schema Definitions -------------------------------------------------------------------
 
 function buildToolDefinitions(ctx: {
@@ -666,6 +1227,7 @@ function buildToolDefinitions(ctx: {
   readonly allowSafePlans: boolean;
   readonly hasManifest: boolean;
   readonly sealedAliases: readonly string[];
+  readonly hasVerifiedQueries: boolean;
   readonly maxRows: number;
   readonly defaultModelSchema?: JsonSchemaObject;
 }): McpToolDefinition[] {
@@ -680,6 +1242,7 @@ function buildToolDefinitions(ctx: {
         },
         additionalProperties: false,
       },
+      annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
     {
       name: "describe_table",
@@ -693,6 +1256,7 @@ function buildToolDefinitions(ctx: {
         required: ["table"],
         additionalProperties: false,
       },
+      annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
     {
       name: "sample_column_values",
@@ -708,6 +1272,7 @@ function buildToolDefinitions(ctx: {
         required: ["table", "column"],
         additionalProperties: false,
       },
+      annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
     {
       name: "profile_table",
@@ -731,6 +1296,7 @@ function buildToolDefinitions(ctx: {
         required: ["table"],
         additionalProperties: false,
       },
+      annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
     {
       name: "search_chdf_guide",
@@ -744,6 +1310,7 @@ function buildToolDefinitions(ctx: {
         },
         additionalProperties: false,
       },
+      annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
   ];
 
@@ -769,6 +1336,7 @@ function buildToolDefinitions(ctx: {
         required: ["request"],
         additionalProperties: false,
       },
+      annotations: READ_ONLY_TOOL_ANNOTATIONS,
     });
   }
 
@@ -786,6 +1354,7 @@ function buildToolDefinitions(ctx: {
         required: ["plan"],
         additionalProperties: false,
       },
+      annotations: READ_ONLY_TOOL_ANNOTATIONS,
     });
   }
 
@@ -813,10 +1382,126 @@ function buildToolDefinitions(ctx: {
         required: ["query"],
         additionalProperties: false,
       },
+      annotations: READ_ONLY_TOOL_ANNOTATIONS,
+    });
+  }
+
+  if (ctx.hasVerifiedQueries) {
+    defs.push({
+      name: "list_verified_queries",
+      description: "List pre-verified golden queries (VQR) with pinned planHash, causal certification status, model, and tags.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          tag: { type: "string", description: "Optional tag filter." },
+          model: { type: "string", description: "Optional semantic model filter." },
+        },
+        additionalProperties: false,
+      },
+      annotations: READ_ONLY_TOOL_ANNOTATIONS,
+    });
+    defs.push({
+      name: "match_verified_query",
+      description: "Find the closest pre-verified query (VQR) matching a natural-language analytical question before writing an ad-hoc query.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          question: { type: "string", description: "Natural-language analytical question." },
+          tag: { type: "string", description: "Optional tag filter." },
+          model: { type: "string", description: "Optional semantic model filter." },
+          limit: { type: "integer", minimum: 1, maximum: 20, description: "Maximum matches to return (default 5)." },
+        },
+        required: ["question"],
+        additionalProperties: false,
+      },
+      annotations: READ_ONLY_TOOL_ANNOTATIONS,
     });
   }
 
   return defs;
+}
+
+function buildBuiltInPrompts(ctx: {
+  readonly modelNames: readonly string[];
+  readonly hasVerifiedQueries: boolean;
+}): McpPromptEntry[] {
+  const modelHint = ctx.modelNames.length > 0 ? ` Registered models: ${ctx.modelNames.join(", ")}.` : "";
+  return [
+    {
+      name: "explore_model",
+      description: "Inspect catalog schema, semantic measures/dimensions, and sample values before writing a query.",
+      arguments: [
+        { name: "table", description: "Optional table name (`db.table`) to inspect.", required: false },
+        { name: "model", description: "Optional semantic model name.", required: false },
+      ],
+      render: (args) => {
+        const target = args["table"] ? ` table \`${args["table"]}\`` : " available tables";
+        const modelClause = args["model"] ? ` using model \`${args["model"]}\`` : "";
+        return {
+          description: "Guided chdf schema & semantic model exploration.",
+          messages: [
+            {
+              role: "user",
+              content: {
+                type: "text",
+                text: `Explore${target}${modelClause}.${modelHint} Call \`list_tables\` and \`describe_table\` first, then sample key categorical columns with \`sample_column_values\` before proposing a query.`,
+              },
+            },
+          ],
+        };
+      },
+    },
+    {
+      name: "check_governance",
+      description: "Review causal look-ahead guarantees (`checkCausal()`), proof ledger (`ledger()`), advisories, and redaction policy.",
+      arguments: [
+        { name: "table", description: "Optional table name (`db.table`) to audit.", required: false },
+        { name: "question", description: "Analytical question or query summary to verify.", required: false },
+      ],
+      render: (args) => {
+        const focus = args["question"] ? ` for: ${args["question"]}` : args["table"] ? ` on \`${args["table"]}\`` : "";
+        return {
+          description: "Governance and causality audit checklist.",
+          messages: [
+            {
+              role: "user",
+              content: {
+                type: "text",
+                text: `Audit governance and causal safety${focus}. Verify \`causal.ok\`, inspect every \`ledger.entries\` verdict (\`assumed\` / \`opaque\`), check \`advisories\` and \`redactedColumns\`, and confirm \`policy.allowTables\` and scan budgets are respected.`,
+              },
+            },
+          ],
+        };
+      },
+    },
+    {
+      name: "inspect_verified_queries",
+      description: "Check the Verified Query Repository (VQR) for an existing pinned query before drafting a new one.",
+      arguments: [
+        { name: "question", description: "Optional natural-language question to match.", required: false },
+        { name: "tag", description: "Optional tag filter.", required: false },
+      ],
+      render: (args) => {
+        const detail = ctx.hasVerifiedQueries
+          ? args["question"]
+            ? `Call \`match_verified_query\` with question=${JSON.stringify(args["question"])}${args["tag"] ? ` and tag=${JSON.stringify(args["tag"])}` : ""}.`
+            : "Call `list_verified_queries` to inspect approved queries, their pinned `planHash`, and causal status."
+          : "No verified queries are registered on this server yet; configure `verifiedQueries` or run `chdf eval` to curate a VQR suite.";
+        return {
+          description: "VQR lookup before ad-hoc query generation.",
+          messages: [
+            {
+              role: "user",
+              content: {
+                type: "text",
+                text: detail,
+              },
+            },
+          ],
+        };
+      },
+    },
+  ];
 }
 
 // ---- Core MCP Server ---------------------------------------------------------------------------
@@ -839,8 +1524,22 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
   const requireCausal = options.requireCausal === true;
   const effectivePolicy = buildEffectivePolicy(options.policy, maxRows);
 
+  const serverParams = options.serverParams;
+  if (serverParams !== undefined) {
+    if (!isPlain(serverParams)) fail("E-TYPE", "serverParams must be a plain object.");
+    assertNoForbiddenKeys(serverParams, "serverParams");
+  }
+  const tenantId = options.tenantId;
+  if (tenantId !== undefined && typeof tenantId !== "string") fail("E-TYPE", "tenantId must be a string.");
+  const tenantMeta = options.meta;
+  const redactFn = typeof options.redact === "function" ? options.redact : undefined;
+  const redactColsInput = [
+    ...(options.redactColumns ?? []),
+    ...(Array.isArray(options.redact) ? options.redact : []),
+  ];
+
   const redactSet = new Set<string>(
-    (options.redactColumns ?? []).map((c) => {
+    redactColsInput.map((c) => {
       if (typeof c !== "string" || !c.trim()) fail("E-TYPE", "redactColumns entries must be non-empty strings.");
       return c.trim();
     }),
@@ -859,23 +1558,35 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     database?: string,
     table?: string,
   ): { readonly rows: Record<string, unknown>[]; readonly redactedColumns: string[] } => {
-    if (redactSet.size === 0 || rows.length === 0) return { rows, redactedColumns: [] };
+    if (rows.length === 0) return { rows, redactedColumns: [] };
+    let curRows = rows;
     const hit = new Set<string>();
-    const out = rows.map((row) => {
-      let changed = false;
-      const copy: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(row)) {
-        if (isRedacted(k, database, table)) {
-          copy[k] = "[REDACTED]";
-          hit.add(k);
-          changed = true;
-        } else {
-          copy[k] = v;
+    if (redactSet.size > 0) {
+      curRows = rows.map((row) => {
+        let changed = false;
+        const copy: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(row)) {
+          if (isRedacted(k, database, table)) {
+            copy[k] = "[REDACTED]";
+            hit.add(k);
+            changed = true;
+          } else {
+            copy[k] = v;
+          }
         }
-      }
-      return changed ? copy : row;
-    });
-    return { rows: out, redactedColumns: [...hit].sort() };
+        return changed ? copy : row;
+      });
+    }
+    if (redactFn) {
+      const customOut = redactFn(curRows, {
+        ...(database !== undefined ? { database } : {}),
+        ...(table !== undefined ? { table } : {}),
+        ...(tenantId !== undefined ? { tenantId } : {}),
+        ...(tenantMeta !== undefined ? { meta: tenantMeta } : {}),
+      });
+      curRows = customOut.map((r) => toJsonSafe(r) as Record<string, unknown>);
+    }
+    return { rows: curRows, redactedColumns: [...hit].sort() };
   };
 
   // Resolve models map.
@@ -933,6 +1644,86 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
   const sealedAliases = [...sealedEntriesByAlias.keys()].sort();
   const hasManifest = verifiedManifest !== undefined || options.sealedClient !== undefined;
 
+  // Validate & evaluate Verified Query Repository (VQR) eagerly (fail closed on pinned hash drift or causal failure).
+  const rawVqrEntries = options.verifiedQueries ?? [];
+  const evaluatedVqr = rawVqrEntries.length > 0
+    ? evaluateVerifiedQueries(rawVqrEntries, {
+        ...(options.conn ? { conn: options.conn } : offlineCatalog ? { catalog: offlineCatalog } : {}),
+        ...(options.model ? { model: options.model } : {}),
+        ...(options.models ? { models: options.models } : {}),
+        allowFunctions,
+        requireCausal,
+        ...(options.maxNodes !== undefined ? { maxNodes: options.maxNodes } : {}),
+        ...(options.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
+      })
+    : [];
+  for (const ev of evaluatedVqr) {
+    if (ev.planHashMatch === false) {
+      fail("E-IR", `Verified query ${JSON.stringify(ev.id)} planHash mismatch: expected ${ev.pinnedPlanHash}, got ${ev.planHash}.`);
+    }
+    if (!ev.causalPass) {
+      fail("E-LAW", `Verified query ${JSON.stringify(ev.id)} failed causal check: ${ev.errors.join("; ")}`);
+    }
+  }
+  const vqrRecords = rawVqrEntries.map((entry, idx) => ({ entry, eval: evaluatedVqr[idx]! }));
+  const isVqrEntryAllowed = (entry: VerifiedQueryEntry): boolean => {
+    if (!effectivePolicy.allowTables) return true;
+    if (entry.request && isPlain(entry.request) && typeof entry.request["from"] === "string") {
+      const fromStr = entry.request["from"];
+      const dot = fromStr.indexOf(".");
+      if (dot >= 0) {
+        return tableAllowed(effectivePolicy.allowTables, fromStr.slice(0, dot), fromStr.slice(dot + 1));
+      }
+      return tableAllowed(effectivePolicy.allowTables, "", fromStr);
+    }
+    if (entry.ir !== undefined) {
+      try {
+        const plan = loadPlan(entry.ir, {
+          mode: "safe",
+          allowFunctions,
+          ...(options.maxNodes !== undefined ? { maxNodes: options.maxNodes } : {}),
+          ...(options.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
+        });
+        assertPlanTablesAllowed(plan, effectivePolicy.allowTables);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  };
+  const hasVerifiedQueries = vqrRecords.length > 0;
+
+  // Register built-in + custom prompts.
+  const promptsMap = new Map<string, McpPromptEntry>();
+  for (const p of buildBuiltInPrompts({ modelNames, hasVerifiedQueries })) {
+    promptsMap.set(p.name, p);
+  }
+  if (options.prompts !== undefined) {
+    if (!Array.isArray(options.prompts)) fail("E-TYPE", "prompts must be an array of McpPromptEntry objects.");
+    for (const p of options.prompts) {
+      if (!isPlain(p as unknown) && (typeof p !== "object" || p === null)) {
+        fail("E-TYPE", "Every prompt entry must be an object.");
+      }
+      if (typeof p.name !== "string" || !p.name.trim() || FORBIDDEN_KEYS.has(p.name)) {
+        fail("E-TYPE", `Invalid prompt name ${JSON.stringify(p.name)}.`);
+      }
+      if (typeof p.render !== "function") {
+        fail("E-TYPE", `Prompt ${JSON.stringify(p.name)} requires a render() function.`);
+      }
+      promptsMap.set(p.name, p);
+    }
+  }
+  const promptDefs: readonly McpPromptDefinition[] = Object.freeze(
+    [...promptsMap.values()].map((p) =>
+      Object.freeze({
+        name: p.name,
+        ...(p.description !== undefined ? { description: p.description } : {}),
+        ...(p.arguments !== undefined ? { arguments: Object.freeze([...p.arguments]) } : {}),
+      }),
+    ),
+  );
+
   let lazySealedClient: SealedClient<any> | undefined = options.sealedClient;
   const getSealedClient = (): SealedClient<any> | undefined => {
     if (lazySealedClient) return lazySealedClient;
@@ -960,6 +1751,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     allowSafePlans,
     hasManifest,
     sealedAliases,
+    hasVerifiedQueries,
     maxRows,
     ...(defaultModelSchema ? { defaultModelSchema } : {}),
   });
@@ -997,12 +1789,24 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     readonly compiled: CompiledQuery;
     readonly advisories: readonly unknown[];
     readonly causal: unknown;
+    readonly ledger: unknown;
     readonly estimate: Estimate | null;
     readonly rowCount: number;
     readonly truncated: boolean;
     readonly redactedColumns: readonly string[];
   }> => {
-    const targetFrame = opts.applyLimit !== undefined ? frame.limit(opts.applyLimit) : frame;
+    let targetFrame = opts.applyLimit !== undefined ? frame.limit(opts.applyLimit) : frame;
+    if (serverParams && typeof targetFrame.sql === "function" && typeof targetFrame.bind === "function") {
+      const preCompiled = targetFrame.sql(options.now ? { now: options.now() } : {});
+      const unboundNames = new Set((preCompiled.unbound ?? []).map((u) => String(u.name)));
+      const matched: Record<string, BindValue> = {};
+      for (const [k, v] of Object.entries(serverParams)) {
+        if (unboundNames.has(k)) matched[k] = v;
+      }
+      if (Object.keys(matched).length > 0) {
+        targetFrame = targetFrame.bind(matched as never);
+      }
+    }
     const causalCert = typeof targetFrame.checkCausal === "function" ? targetFrame.checkCausal() : null;
     if (requireCausal && causalCert && !causalCert.ok) {
       throw new ChdfError(
@@ -1017,6 +1821,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     const attached = options.conn.attach(targetFrame);
     const compiled = attached.sql(options.now ? { now: options.now() } : {});
     const advisories = typeof attached.advise === "function" ? attached.advise() : [];
+    const ledger = toJsonSafe(typeof attached.ledger === "function" ? attached.ledger() : null);
 
     let est: Estimate | null = null;
     let checkedEstimate = false;
@@ -1041,6 +1846,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       compiled,
       advisories,
       causal: causalCert ? toJsonSafe(causalCert) : null,
+      ledger,
       estimate: est,
       rowCount: rows.length,
       truncated,
@@ -1478,9 +2284,11 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       planHash: res.compiled.planHash,
       advisories: toJsonSafe(res.advisories),
       causal: res.causal,
+      ledger: res.ledger,
       estimate: res.estimate ? toJsonSafe(res.estimate) : null,
       rowCount: res.rowCount,
       truncated: res.truncated,
+      ...(tenantId !== undefined ? { tenantId } : {}),
       ...(res.redactedColumns.length > 0 ? { redactedColumns: res.redactedColumns } : {}),
     };
   };
@@ -1517,9 +2325,11 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       planHash: res.compiled.planHash,
       advisories: toJsonSafe(res.advisories),
       causal: res.causal,
+      ledger: res.ledger,
       estimate: res.estimate ? toJsonSafe(res.estimate) : null,
       rowCount: res.rowCount,
       truncated: res.truncated,
+      ...(tenantId !== undefined ? { tenantId } : {}),
       ...(res.redactedColumns.length > 0 ? { redactedColumns: res.redactedColumns } : {}),
     };
   };
@@ -1541,12 +2351,34 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     const rawParams = args["params"] === undefined ? {} : args["params"];
     if (!isPlain(rawParams)) fail("E-TYPE", "run_sealed_query `params` must be a plain object.");
     assertNoForbiddenKeys(rawParams, "params");
-    const sealedCall = bindSealedParams(entry, rawParams as Readonly<Record<string, BindValue>>);
+
+    if (serverParams) {
+      for (const k of Object.keys(rawParams)) {
+        if (Object.hasOwn(serverParams, k)) {
+          fail("E-PARAM", `Parameter ${JSON.stringify(k)} on ${JSON.stringify(entry.alias)} is server-owned and cannot be supplied by clients.`);
+        }
+      }
+    }
+
+    const bindInput: Record<string, BindValue> = { ...(rawParams as Readonly<Record<string, BindValue>>) };
+    const executorParams: Record<string, BindValue> = { ...(rawParams as Readonly<Record<string, BindValue>>) };
+    if (serverParams) {
+      const paramMeta = new Map<string, (typeof entry.parameters)[number]>(
+        entry.parameters.map((p) => [String(p.name), p]),
+      );
+      for (const [k, v] of Object.entries(serverParams)) {
+        const spec = paramMeta.get(k);
+        if (!spec) continue;
+        executorParams[k] = v;
+        if (!spec.serverOnly) bindInput[k] = v;
+      }
+    }
+    const sealedCall = bindSealedParams(entry, bindInput);
 
     let resultData: Table | readonly Record<string, unknown>[];
     let directColumns: readonly { readonly name: string; readonly type: string }[] | undefined;
     if (options.sealedExecutor) {
-      resultData = await options.sealedExecutor(entry, rawParams as Readonly<Record<string, BindValue>>, sealedCall);
+      resultData = await options.sealedExecutor(entry, Object.freeze(executorParams), sealedCall);
     } else if (verifiedManifest?.target === "direct" && "sql" in entry && options.conn) {
       const tr = connectionTransport(options.conn);
       if (!tr) {
@@ -1618,7 +2450,81 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       columns: outCols,
       rowCount: rows.length,
       truncated,
+      ...(tenantId !== undefined ? { tenantId } : {}),
       ...(redactedColumns.length > 0 ? { redactedColumns } : {}),
+    };
+  };
+
+  const formatVqrSummary = (entry: VerifiedQueryEntry, ev: EvaluatedVerifiedQuery, score?: number): Record<string, unknown> => ({
+    id: entry.id,
+    question: entry.question,
+    ...(entry.model ? { model: entry.model } : {}),
+    ...(entry.description ? { description: entry.description } : {}),
+    tags: ev.tags,
+    planHash: ev.planHash,
+    pinnedPlanHash: ev.pinnedPlanHash,
+    planHashMatch: ev.planHashMatch,
+    causal: ev.causal,
+    ok: ev.ok,
+    ...(entry.request ? { request: toJsonSafe(entry.request) } : {}),
+    ...(entry.ir ? { ir: toJsonSafe(entry.ir) } : {}),
+    ...(score !== undefined ? { score } : {}),
+  });
+
+  const handleListVerifiedQueries = (args: Record<string, unknown>): Record<string, unknown> => {
+    const tagFilter = args["tag"] !== undefined
+      ? (typeof args["tag"] === "string" ? args["tag"] : fail("E-TYPE", "tag must be a string."))
+      : undefined;
+    const modelFilter = args["model"] !== undefined
+      ? (typeof args["model"] === "string" ? args["model"] : fail("E-TYPE", "model must be a string."))
+      : undefined;
+    const queries = vqrRecords
+      .filter(({ entry, eval: ev }) => {
+        if (!isVqrEntryAllowed(entry)) return false;
+        if (tagFilter && !ev.tags.includes(tagFilter)) return false;
+        if (modelFilter && entry.model !== modelFilter) return false;
+        return true;
+      })
+      .map(({ entry, eval: ev }) => formatVqrSummary(entry, ev));
+    return { queries, count: queries.length };
+  };
+
+  const handleMatchVerifiedQuery = (args: Record<string, unknown>): Record<string, unknown> => {
+    const question = args["question"];
+    if (typeof question !== "string" || !question.trim()) {
+      fail("E-TYPE", "match_verified_query requires a non-empty string `question`.");
+    }
+    const tagFilter = args["tag"] !== undefined
+      ? (typeof args["tag"] === "string" ? args["tag"] : fail("E-TYPE", "tag must be a string."))
+      : undefined;
+    const modelFilter = args["model"] !== undefined
+      ? (typeof args["model"] === "string" ? args["model"] : fail("E-TYPE", "model must be a string."))
+      : undefined;
+    const limit = args["limit"] !== undefined
+      ? Math.min(parsePositiveIntOption(args["limit"], "limit"), 20)
+      : 5;
+    const qTokens = tokenizeVqrText(question);
+    const ranked = vqrRecords
+      .filter(({ entry, eval: ev }) => {
+        if (!isVqrEntryAllowed(entry)) return false;
+        if (tagFilter && !ev.tags.includes(tagFilter)) return false;
+        if (modelFilter && entry.model !== modelFilter) return false;
+        return true;
+      })
+      .map(({ entry, eval: ev }) => ({
+        entry,
+        ev,
+        score: scoreVqrEntry(entry, question, qTokens),
+      }))
+      .filter((item) => item.score > 0)
+      .sort((a, b) => b.score - a.score || (a.entry.id < b.entry.id ? -1 : a.entry.id > b.entry.id ? 1 : 0))
+      .slice(0, limit)
+      .map(({ entry, ev, score }) => formatVqrSummary(entry, ev, score));
+    return {
+      question,
+      matches: ranked,
+      count: ranked.length,
+      bestMatch: ranked[0] ?? null,
     };
   };
 
@@ -1654,6 +2560,14 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
         uri: "chdf://manifest/queries",
         name: "Sealed Manifest Queries",
         description: "Approved sealed query aliases, parameter specs, columns, and governance metadata (no SQL).",
+        mimeType: "application/json",
+      });
+    }
+    if (hasVerifiedQueries) {
+      out.push({
+        uri: "chdf://vqr/queries",
+        name: "Verified Query Repository",
+        description: "Pre-verified golden queries with pinned planHash and causal status.",
         mimeType: "application/json",
       });
     }
@@ -1694,7 +2608,41 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       }));
       return { uri, mimeType: "application/json", text: JSON.stringify(toJsonSafe({ queries: entries }), null, 2) };
     }
+    if (uri === "chdf://vqr/queries") {
+      if (!hasVerifiedQueries) fail("E-NAME", `Resource ${JSON.stringify(uri)} is not available (no verifiedQueries configured).`);
+      const payload = handleListVerifiedQueries({});
+      return { uri, mimeType: "application/json", text: JSON.stringify(toJsonSafe(payload), null, 2) };
+    }
     fail("E-NAME", `Unknown MCP resource ${JSON.stringify(uri)}.`);
+  };
+
+  // ---- Prompts ---------------------------------------------------------------------------------
+
+  const listPrompts = (): readonly McpPromptDefinition[] => Object.freeze([...promptDefs]);
+
+  const getPrompt = async (name: string, rawArgs: unknown = {}): Promise<McpPromptResult> => {
+    if (typeof name !== "string" || !name) fail("E-TYPE", "prompts/get requires a non-empty string `name`.");
+    const entry = promptsMap.get(name);
+    if (!entry) {
+      fail("E-NAME", `Unknown MCP prompt ${JSON.stringify(name)}.`, {
+        suggestion: `Available prompts: ${[...promptsMap.keys()].join(", ")}.`,
+      });
+    }
+    const argsObj = rawArgs === undefined ? {} : rawArgs;
+    if (!isPlain(argsObj)) fail("E-TYPE", "prompts/get `arguments` must be a plain object.");
+    assertNoForbiddenKeys(argsObj, "prompt arguments");
+    const stringArgs: Record<string, string> = {};
+    for (const [k, v] of Object.entries(argsObj)) {
+      if (v === undefined || v === null) continue;
+      if (typeof v !== "string") fail("E-TYPE", `Prompt argument ${JSON.stringify(k)} must be a string.`);
+      stringArgs[k] = v;
+    }
+    for (const argSpec of entry.arguments ?? []) {
+      if (argSpec.required && !(argSpec.name in stringArgs)) {
+        fail("E-PARAM", `Prompt ${JSON.stringify(name)} requires argument ${JSON.stringify(argSpec.name)}.`);
+      }
+    }
+    return await entry.render(Object.freeze(stringArgs));
   };
 
   // ---- Tool Dispatch ---------------------------------------------------------------------------
@@ -1723,6 +2671,12 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
           return makeToolSuccess(await handleQuerySafePlan(args));
         case "run_sealed_query":
           return makeToolSuccess(await handleRunSealedQuery(args));
+        case "list_verified_queries":
+          if (!hasVerifiedQueries) fail("E-CAPABILITY", "No verifiedQueries are configured on this MCP server.");
+          return makeToolSuccess(handleListVerifiedQueries(args));
+        case "match_verified_query":
+          if (!hasVerifiedQueries) fail("E-CAPABILITY", "No verifiedQueries are configured on this MCP server.");
+          return makeToolSuccess(handleMatchVerifiedQuery(args));
         default:
           return makeToolError({
             code: "E-NAME",
@@ -1807,7 +2761,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
           id,
           result: {
             protocolVersion,
-            capabilities: { tools: {}, resources: {} },
+            capabilities: { tools: {}, resources: {}, prompts: {} },
             serverInfo: { name: serverName, version: serverVersion },
           },
         };
@@ -1852,6 +2806,31 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
           };
         }
       }
+      case "prompts/list":
+        return { jsonrpc: "2.0", id, result: { prompts: listPrompts() } };
+      case "prompts/get": {
+        if (!isPlain(params) || typeof params["name"] !== "string" || !params["name"]) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: "Invalid params: prompts/get requires { name: string, arguments?: object }." },
+          };
+        }
+        try {
+          const promptRes = await getPrompt(params["name"], params["arguments"]);
+          return { jsonrpc: "2.0", id, result: promptRes };
+        } catch (err) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: err instanceof Error ? err.message : String(err),
+              data: formatErrorPayload(err),
+            },
+          };
+        }
+      }
       default:
         return {
           jsonrpc: "2.0",
@@ -1867,6 +2846,8 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     callTool,
     listResources,
     readResource,
+    listPrompts,
+    getPrompt,
   });
 }
 
@@ -2179,10 +3160,109 @@ async function readBoundedText(req: Request, maxBytes: number): Promise<string> 
   return text;
 }
 
-/** Create a WinterCG Web-Fetch Streamable HTTP MCP handler (`(req: Request) => Promise<Response>`, decision 0237). */
+function assertSafeUrlString(value: unknown, label: string): string {
+  if (typeof value !== "string" || !value.trim() || /[\r\n\0"\s]/.test(value)) {
+    fail("E-TYPE", `${label} must be a non-empty URL string without whitespace, quotes, or control characters.`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    fail("E-TYPE", `${label} must be a valid absolute URL, got ${JSON.stringify(value)}.`);
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    fail("E-TYPE", `${label} must use http:// or https://, got ${JSON.stringify(value)}.`);
+  }
+  return value;
+}
+
+function validateOAuthOptions(raw: McpOAuthOptions | undefined): McpOAuthOptions | undefined {
+  if (raw === undefined) return undefined;
+  if (!isPlain(raw)) fail("E-TYPE", "createMcpHandler({ oauth }) must be a plain object.");
+  if (!Array.isArray(raw.authorizationServers) || raw.authorizationServers.length === 0) {
+    fail("E-TYPE", "oauth.authorizationServers must be a non-empty array of issuer URLs.");
+  }
+  const authorizationServers = raw.authorizationServers.map((u, i) =>
+    assertSafeUrlString(u, `oauth.authorizationServers[${i}]`),
+  );
+  const resource = raw.resource !== undefined ? assertSafeUrlString(raw.resource, "oauth.resource") : undefined;
+  const resourceDocumentation =
+    raw.resourceDocumentation !== undefined
+      ? assertSafeUrlString(raw.resourceDocumentation, "oauth.resourceDocumentation")
+      : undefined;
+  const resourceMetadataUrl =
+    raw.resourceMetadataUrl !== undefined
+      ? assertSafeUrlString(raw.resourceMetadataUrl, "oauth.resourceMetadataUrl")
+      : undefined;
+  let scopesSupported: readonly string[] | undefined;
+  if (raw.scopesSupported !== undefined) {
+    if (!Array.isArray(raw.scopesSupported)) fail("E-TYPE", "oauth.scopesSupported must be an array of scope strings.");
+    scopesSupported = raw.scopesSupported.map((s) => {
+      if (typeof s !== "string" || !s.trim() || /[\r\n\0"\s]/.test(s)) {
+        fail("E-TYPE", `Invalid OAuth scope ${JSON.stringify(s)}.`);
+      }
+      return s;
+    });
+  }
+  let bearerMethodsSupported: readonly ("header" | "body" | "query")[] | undefined;
+  if (raw.bearerMethodsSupported !== undefined) {
+    if (!Array.isArray(raw.bearerMethodsSupported) || raw.bearerMethodsSupported.length === 0) {
+      fail("E-TYPE", "oauth.bearerMethodsSupported must be a non-empty array.");
+    }
+    for (const m of raw.bearerMethodsSupported) {
+      if (m !== "header" && m !== "body" && m !== "query") {
+        fail("E-TYPE", `Invalid bearer method ${JSON.stringify(m)} in oauth.bearerMethodsSupported.`);
+      }
+    }
+    bearerMethodsSupported = [...raw.bearerMethodsSupported];
+  }
+  return Object.freeze({
+    authorizationServers: Object.freeze(authorizationServers),
+    ...(resource !== undefined ? { resource } : {}),
+    ...(scopesSupported !== undefined ? { scopesSupported: Object.freeze(scopesSupported) } : {}),
+    ...(bearerMethodsSupported !== undefined ? { bearerMethodsSupported: Object.freeze(bearerMethodsSupported) } : {}),
+    ...(resourceDocumentation !== undefined ? { resourceDocumentation } : {}),
+    ...(resourceMetadataUrl !== undefined ? { resourceMetadataUrl } : {}),
+  });
+}
+
+function buildOAuthMetadataResponse(
+  oauth: McpOAuthOptions,
+  request: Request,
+  matchPath: string | undefined,
+): Record<string, unknown> {
+  const origin = new URL(request.url).origin;
+  const defaultResource = `${origin}${matchPath ?? ""}` || origin;
+  return {
+    resource: oauth.resource ?? defaultResource,
+    authorization_servers: [...oauth.authorizationServers],
+    bearer_methods_supported: [...(oauth.bearerMethodsSupported ?? ["header"])],
+    ...(oauth.scopesSupported ? { scopes_supported: [...oauth.scopesSupported] } : {}),
+    ...(oauth.resourceDocumentation ? { resource_documentation: oauth.resourceDocumentation } : {}),
+  };
+}
+
+function formatOAuthWwwAuthenticate(
+  oauth: McpOAuthOptions,
+  request: Request,
+  matchPath: string | undefined,
+): string {
+  const origin = new URL(request.url).origin;
+  const metadataUrl =
+    oauth.resourceMetadataUrl ??
+    `${origin}${OAUTH_WELL_KNOWN_PREFIX}${matchPath && matchPath !== "/" ? matchPath : ""}`;
+  const parts = [`Bearer resource_metadata="${metadataUrl}"`];
+  if (oauth.scopesSupported && oauth.scopesSupported.length > 0) {
+    parts.push(`scope="${oauth.scopesSupported.join(" ")}"`);
+  }
+  return parts.join(", ");
+}
+
+/** Create a WinterCG Web-Fetch Streamable HTTP MCP handler (`(req: Request) => Promise<Response>`, decisions 0237, 0244). */
 export function createMcpHandler(options: McpHandlerOptions = {}): (request: Request) => Promise<Response> {
   const server = createMcpServer(options);
   const cors = resolveCors(options.cors);
+  const oauth = validateOAuthOptions(options.oauth);
   const maxBodyBytes = options.maxBodyBytes !== undefined
     ? parsePositiveIntOption(options.maxBodyBytes, "maxBodyBytes")
     : DEFAULT_MAX_BODY_BYTES;
@@ -2198,6 +3278,13 @@ export function createMcpHandler(options: McpHandlerOptions = {}): (request: Req
     }
     matchPath = options.path === "/" ? "/" : options.path.replace(/\/+$/, "");
   }
+  const oauthPaths = oauth
+    ? new Set(
+        matchPath && matchPath !== "/"
+          ? [OAUTH_WELL_KNOWN_PREFIX, `${OAUTH_WELL_KNOWN_PREFIX}${matchPath}`]
+          : [OAUTH_WELL_KNOWN_PREFIX],
+      )
+    : undefined;
 
   const resolveAllowOrigin = (req: Request): string | undefined => {
     if (!cors) return undefined;
@@ -2247,16 +3334,33 @@ export function createMcpHandler(options: McpHandlerOptions = {}): (request: Req
 
   return async (request: Request): Promise<Response> => {
     const method = request.method.toUpperCase();
-    if (matchPath !== undefined) {
-      let pathname: string;
-      try {
-        pathname = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
-      } catch {
-        return jsonRes(request, 400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid request URL." } });
+    let pathname: string;
+    try {
+      pathname = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
+    } catch {
+      return jsonRes(request, 400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid request URL." } });
+    }
+
+    // RFC 9728 OAuth 2.1 Protected Resource Metadata discovery endpoint.
+    if (oauth && oauthPaths?.has(pathname)) {
+      if (method === "OPTIONS" && cors) {
+        const h = new Headers();
+        applyCors(request, h, true);
+        return new Response(null, { status: 204, headers: h });
       }
-      if (pathname !== matchPath) {
-        return jsonRes(request, 404, { jsonrpc: "2.0", id: null, error: { code: -32601, message: `Not found: ${pathname}.` } });
+      if (method === "GET") {
+        return jsonRes(request, 200, buildOAuthMetadataResponse(oauth, request, matchPath));
       }
+      return jsonRes(
+        request,
+        405,
+        { jsonrpc: "2.0", id: null, error: { code: -32600, message: `Method ${method} not allowed; use GET.` } },
+        { allow: cors ? "GET, OPTIONS" : "GET" },
+      );
+    }
+
+    if (matchPath !== undefined && pathname !== matchPath) {
+      return jsonRes(request, 404, { jsonrpc: "2.0", id: null, error: { code: -32601, message: `Not found: ${pathname}.` } });
     }
 
     if (method === "OPTIONS") {
@@ -2278,13 +3382,26 @@ export function createMcpHandler(options: McpHandlerOptions = {}): (request: Req
       );
     }
 
+    // Strict per-request tenant isolation: keep shared `server` fast path when authorize returns no overrides.
+    let activeServer: McpServer = server;
     if (authorize) {
       try {
         const authOut = await authorize(request);
         if (authOut instanceof Response) {
           const h = new Headers(authOut.headers);
+          if (authOut.status === 401 && oauth && !h.has("www-authenticate")) {
+            h.set("www-authenticate", formatOAuthWwwAuthenticate(oauth, request, matchPath));
+          }
           applyCors(request, h, false);
           return new Response(authOut.body, { status: authOut.status, statusText: authOut.statusText, headers: h });
+        }
+        if (authOut !== undefined && authOut !== null) {
+          if (!isPlain(authOut)) {
+            throw new Error("authorize() must return void, a Response, or a plain McpAuthContext object.");
+          }
+          if (hasAuthContextOverrides(authOut)) {
+            activeServer = createMcpServer(mergeAuthServerOptions(options, authOut));
+          }
         }
       } catch (err) {
         const rawStatus =
@@ -2293,7 +3410,11 @@ export function createMcpHandler(options: McpHandlerOptions = {}): (request: Req
             : undefined;
         const status = rawStatus === 401 || rawStatus === 403 ? rawStatus : 500;
         const message = status === 401 ? "Unauthorized." : status === 403 ? "Forbidden." : "Authorization failed.";
-        return jsonRes(request, status, { jsonrpc: "2.0", id: null, error: { code: -32001, message } });
+        const extraHeaders: Record<string, string> | undefined =
+          status === 401 && oauth
+            ? { "www-authenticate": formatOAuthWwwAuthenticate(oauth, request, matchPath) }
+            : undefined;
+        return jsonRes(request, status, { jsonrpc: "2.0", id: null, error: { code: -32001, message } }, extraHeaders);
       }
     }
 
@@ -2330,7 +3451,7 @@ export function createMcpHandler(options: McpHandlerOptions = {}): (request: Req
       }
       const responses: JsonRpcResponse[] = [];
       for (const item of parsed) {
-        const res = await server.handleMessage(item);
+        const res = await activeServer.handleMessage(item);
         if (res !== null) responses.push(res);
       }
       if (responses.length === 0) {
@@ -2341,7 +3462,7 @@ export function createMcpHandler(options: McpHandlerOptions = {}): (request: Req
       return jsonRes(request, 200, responses);
     }
 
-    const res = await server.handleMessage(parsed);
+    const res = await activeServer.handleMessage(parsed);
     if (res === null) {
       const h = new Headers();
       applyCors(request, h, false);
@@ -2351,7 +3472,339 @@ export function createMcpHandler(options: McpHandlerOptions = {}): (request: Req
   };
 }
 
-// ---- LLM Function-Calling Adapters -------------------------------------------------------------
+// ---- LLM Function-Calling & AI SDK v5/v6 Adapters ----------------------------------------------
+
+function resolveTargetServerOptions(
+  target: SemanticModel<any, any> | SealManifestInput | readonly EndpointSpecInput[] | McpServerOptions,
+  options: Omit<LlmToolsOptions, "provider"> & Partial<AiToolsOptions>,
+  callerName: string,
+): { readonly serverOpts: McpServerOptions; readonly filter: readonly string[] | undefined } {
+  let serverOpts: McpServerOptions;
+  let filter: readonly string[] | undefined = options.tools;
+
+  if (isSemanticModelLike(target)) {
+    serverOpts = {
+      model: target,
+      ...(options.conn !== undefined ? { conn: options.conn } : {}),
+      ...(options.catalog !== undefined ? { catalog: options.catalog } : {}),
+      ...(options.policy !== undefined ? { policy: options.policy } : {}),
+      ...(options.table !== undefined ? { table: options.table } : {}),
+      ...(options.allowSafePlans !== undefined ? { allowSafePlans: options.allowSafePlans } : {}),
+      ...(options.allowFunctions !== undefined ? { allowFunctions: options.allowFunctions } : {}),
+      ...(options.requireCausal !== undefined ? { requireCausal: options.requireCausal } : {}),
+      ...(options.maxScanRows !== undefined ? { maxScanRows: options.maxScanRows } : {}),
+      ...(options.maxScanBytes !== undefined ? { maxScanBytes: options.maxScanBytes } : {}),
+      ...(options.maxRows !== undefined ? { maxRows: options.maxRows } : {}),
+      ...(options.redactColumns !== undefined ? { redactColumns: options.redactColumns } : {}),
+      ...(options.verifiedQueries !== undefined ? { verifiedQueries: options.verifiedQueries } : {}),
+      ...(options.serverParams !== undefined ? { serverParams: options.serverParams } : {}),
+      ...(options.tenantId !== undefined ? { tenantId: options.tenantId } : {}),
+    };
+    filter ??= ["query_semantic_model"];
+  } else if (isManifestLike(target)) {
+    serverOpts = {
+      manifest: target,
+      ...(options.conn !== undefined ? { conn: options.conn } : {}),
+      ...(options.catalog !== undefined ? { catalog: options.catalog } : {}),
+      ...(options.policy !== undefined ? { policy: options.policy } : {}),
+      ...(options.maxRows !== undefined ? { maxRows: options.maxRows } : {}),
+      ...(options.redactColumns !== undefined ? { redactColumns: options.redactColumns } : {}),
+      ...(options.serverParams !== undefined ? { serverParams: options.serverParams } : {}),
+      ...(options.tenantId !== undefined ? { tenantId: options.tenantId } : {}),
+    };
+    filter ??= ["run_sealed_query"];
+  } else if (isPlain(target)) {
+    serverOpts = {
+      ...(target as McpServerOptions),
+      ...(options.conn !== undefined ? { conn: options.conn } : {}),
+      ...(options.catalog !== undefined ? { catalog: options.catalog } : {}),
+      ...(options.policy !== undefined ? { policy: options.policy } : {}),
+      ...(options.table !== undefined ? { table: options.table } : {}),
+      ...(options.allowSafePlans !== undefined ? { allowSafePlans: options.allowSafePlans } : {}),
+      ...(options.allowFunctions !== undefined ? { allowFunctions: options.allowFunctions } : {}),
+      ...(options.requireCausal !== undefined ? { requireCausal: options.requireCausal } : {}),
+      ...(options.maxScanRows !== undefined ? { maxScanRows: options.maxScanRows } : {}),
+      ...(options.maxScanBytes !== undefined ? { maxScanBytes: options.maxScanBytes } : {}),
+      ...(options.maxRows !== undefined ? { maxRows: options.maxRows } : {}),
+      ...(options.redactColumns !== undefined ? { redactColumns: options.redactColumns } : {}),
+      ...(options.verifiedQueries !== undefined ? { verifiedQueries: options.verifiedQueries } : {}),
+      ...(options.serverParams !== undefined ? { serverParams: options.serverParams } : {}),
+      ...(options.tenantId !== undefined ? { tenantId: options.tenantId } : {}),
+    };
+  } else {
+    fail("E-TYPE", `${callerName}() expects a SemanticModel, SealManifest, or McpServerOptions object.`);
+  }
+  return { serverOpts, filter };
+}
+
+function cloneJsonValue(value: unknown): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(cloneJsonValue);
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (!FORBIDDEN_KEYS.has(k)) out[k] = cloneJsonValue(v);
+  }
+  return out;
+}
+
+function checkJsonSchemaPropValue(val: unknown, schema: Record<string, unknown>, key: string): StandardSchemaIssue[] {
+  const issues: StandardSchemaIssue[] = [];
+  if (Array.isArray(schema["enum"]) && !schema["enum"].includes(val)) {
+    issues.push({ message: `Expected one of ${JSON.stringify(schema["enum"])}.`, path: [key] });
+    return issues;
+  }
+  const typ = schema["type"];
+  if (typ === "string" && typeof val !== "string") {
+    issues.push({ message: `Expected string.`, path: [key] });
+  } else if (typ === "integer") {
+    if (typeof val !== "number" || !Number.isInteger(val)) {
+      issues.push({ message: `Expected integer.`, path: [key] });
+    } else {
+      if (typeof schema["minimum"] === "number" && val < schema["minimum"]) {
+        issues.push({ message: `Must be >= ${schema["minimum"]}.`, path: [key] });
+      }
+      if (typeof schema["maximum"] === "number" && val > schema["maximum"]) {
+        issues.push({ message: `Must be <= ${schema["maximum"]}.`, path: [key] });
+      }
+    }
+  } else if (typ === "number" && (typeof val !== "number" || !Number.isFinite(val))) {
+    issues.push({ message: `Expected finite number.`, path: [key] });
+  } else if (typ === "boolean" && typeof val !== "boolean") {
+    issues.push({ message: `Expected boolean.`, path: [key] });
+  } else if (typ === "array" && !Array.isArray(val)) {
+    issues.push({ message: `Expected array.`, path: [key] });
+  } else if (typ === "object" && !isPlain(val)) {
+    issues.push({ message: `Expected plain object.`, path: [key] });
+  }
+  return issues;
+}
+
+function makeStandardJsonSchema(inputSchema: Record<string, unknown>): StandardJsonSchemaV1<Record<string, unknown>> {
+  const outputSchema: Record<string, unknown> = { type: "object", additionalProperties: true };
+  return Object.freeze({
+    "~standard": Object.freeze({
+      version: 1 as const,
+      vendor: "chdf" as const,
+      validate(value: unknown): StandardSchemaResult<Record<string, unknown>> {
+        if (!isPlain(value)) {
+          return { issues: [{ message: "Expected a plain object." }] };
+        }
+        try {
+          assertNoForbiddenKeys(value, "tool input");
+        } catch (err) {
+          return { issues: [{ message: err instanceof Error ? err.message : String(err) }] };
+        }
+        const issues: StandardSchemaIssue[] = [];
+        const required = Array.isArray(inputSchema["required"]) ? (inputSchema["required"] as string[]) : [];
+        for (const reqKey of required) {
+          if (!Object.hasOwn(value, reqKey) || value[reqKey] === undefined) {
+            issues.push({ message: `Missing required property "${reqKey}".`, path: [reqKey] });
+          }
+        }
+        const props = isPlain(inputSchema["properties"])
+          ? (inputSchema["properties"] as Record<string, unknown>)
+          : undefined;
+        if (inputSchema["additionalProperties"] === false && props) {
+          for (const k of Object.keys(value)) {
+            if (!Object.hasOwn(props, k)) {
+              issues.push({ message: `Unexpected property "${k}".`, path: [k] });
+            }
+          }
+        }
+        if (props) {
+          for (const [k, propSchema] of Object.entries(props)) {
+            if (Object.hasOwn(value, k) && value[k] !== undefined && isPlain(propSchema)) {
+              issues.push(...checkJsonSchemaPropValue(value[k], propSchema, k));
+            }
+          }
+        }
+        if (issues.length > 0) return { issues };
+        return { value };
+      },
+      jsonSchema: Object.freeze({
+        input: () => cloneJsonValue(inputSchema) as Record<string, unknown>,
+        output: () => cloneJsonValue(outputSchema) as Record<string, unknown>,
+      }),
+    }),
+  });
+}
+
+function summarizeForModelOutput(output: Record<string, unknown>, previewRows: number): AiToolModelOutput {
+  if (Array.isArray(output["rows"])) {
+    const rawRows = output["rows"] as unknown[];
+    const compact: Record<string, unknown> = {};
+    for (const k of ["model", "query", "hash", "tenantId", "columns", "rowCount", "truncated", "planHash", "advisories", "estimate", "redactedColumns", "sql"] as const) {
+      if (output[k] !== undefined) compact[k] = output[k];
+    }
+    compact["rowCount"] = typeof output["rowCount"] === "number" ? output["rowCount"] : rawRows.length;
+    compact["previewRows"] = rawRows.slice(0, previewRows);
+    compact["previewTruncated"] = rawRows.length > previewRows;
+    if (isPlain(output["causal"])) {
+      const c = output["causal"];
+      compact["causal"] = {
+        ok: c["ok"] === true,
+        violationCount: Array.isArray(c["violations"]) ? c["violations"].length : 0,
+        opaqueCount: Array.isArray(c["opaque"]) ? c["opaque"].length : 0,
+      };
+    }
+    if (isPlain(output["ledger"])) {
+      const l = output["ledger"];
+      const entries = Array.isArray(l["entries"]) ? (l["entries"] as Record<string, unknown>[]) : [];
+      compact["ledgerSummary"] = {
+        lawCount: Array.isArray(l["laws"]) ? l["laws"].length : 0,
+        entryCount: entries.length,
+        assumedCount: entries.filter((e) => e?.["verdict"] === "assumed").length,
+        opaqueCount: entries.filter((e) => e?.["verdict"] === "opaque").length,
+      };
+    }
+    return { type: "json", value: compact };
+  }
+
+  const compact: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(output)) {
+    if (Array.isArray(v) && v.length > previewRows && (k === "values" || k === "tables" || k === "results" || k === "matches" || k === "queries")) {
+      compact[k] = v.slice(0, previewRows);
+      compact[`${k}Truncated`] = true;
+      compact[`${k}Total`] = v.length;
+    } else {
+      compact[k] = v;
+    }
+  }
+  return { type: "json", value: compact };
+}
+
+function estimateExceedsSoftThreshold(
+  est: Estimate & { readonly bytes?: bigint | number; readonly compressedBytes?: bigint | number },
+  softScanRows: bigint | undefined,
+  softScanBytes: bigint | undefined,
+): boolean {
+  if (softScanRows !== undefined && est.rows > softScanRows) return true;
+  if (softScanBytes !== undefined) {
+    const rawBytes = est.bytes ?? est.compressedBytes;
+    if (rawBytes !== undefined) {
+      const estBytes = typeof rawBytes === "bigint" ? rawBytes : BigInt(Math.ceil(rawBytes));
+      if (estBytes > softScanBytes) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Emit zero-dependency Vercel AI SDK v5/v6 and Mastra-compatible tool objects
+ * (`description`, Standard JSON Schema v1 `inputSchema`, `execute`, `toModelOutput`, and async `needsApproval`)
+ * routed through the identical guardrailed `createMcpServer()` pipeline (`@chdf/chdf/mcp`, decision 0244).
+ */
+export function toAiTools(
+  target: SemanticModel<any, any> | SealManifestInput | readonly EndpointSpecInput[] | McpServerOptions,
+  options: AiToolsOptions = {},
+): Readonly<Record<string, AiTool>> {
+  const { serverOpts, filter } = resolveTargetServerOptions(target, options, "toAiTools");
+  const softScanRows = parseNonNegLimitBigInt(options.softScanRows, "softScanRows");
+  const softScanBytes = parseNonNegLimitBigInt(options.softScanBytes, "softScanBytes");
+  const previewRows = options.modelPreviewRows !== undefined
+    ? parsePositiveIntOption(options.modelPreviewRows, "modelPreviewRows")
+    : DEFAULT_MODEL_PREVIEW_ROWS;
+  const maxRows = serverOpts.maxResultRows ?? serverOpts.maxRows ?? DEFAULT_MAX_ROWS;
+  const effectivePolicy = buildEffectivePolicy(serverOpts.policy, maxRows);
+
+  const server = createMcpServer(serverOpts);
+  let defs = server.listTools();
+  if (filter) {
+    const allow = new Set(filter);
+    defs = defs.filter((d) => allow.has(d.name));
+  }
+
+  // Build lookup map of registered models for `needsApproval()` dry-run estimates.
+  const modelsMap = new Map<string, SemanticModel<any, any>>();
+  if (serverOpts.model) modelsMap.set("default", serverOpts.model);
+  if (serverOpts.models && isPlain(serverOpts.models)) {
+    for (const [k, m] of Object.entries(serverOpts.models)) {
+      if (!FORBIDDEN_KEYS.has(k)) modelsMap.set(k, m);
+    }
+  }
+  const modelNames = [...modelsMap.keys()];
+  const defaultModel = modelsMap.get("default") ?? (modelNames.length === 1 ? modelsMap.get(modelNames[0]!) : undefined);
+
+  const normalizeArgs = (toolName: string, rawArgs: unknown): Record<string, unknown> => {
+    if (!isPlain(rawArgs)) return {};
+    if (toolName === "query_semantic_model" && !Object.hasOwn(rawArgs, "request") && Object.hasOwn(rawArgs, "from")) {
+      return { request: rawArgs };
+    }
+    return rawArgs;
+  };
+
+  const out: Record<string, AiTool> = {};
+  for (const def of defs) {
+    const toolName = def.name;
+    const inputSchema = makeStandardJsonSchema(def.inputSchema);
+    out[toolName] = Object.freeze({
+      description: def.description,
+      inputSchema,
+      async execute(args: Record<string, unknown>, _callOptions?: unknown): Promise<Record<string, unknown>> {
+        const res = await server.callTool(toolName, normalizeArgs(toolName, args));
+        if (res.isError) {
+          const payload = res.structuredContent ?? { code: "E-INTERNAL", message: "Tool execution failed." };
+          const code = typeof payload["code"] === "string" ? payload["code"] : "E-INTERNAL";
+          const message = typeof payload["message"] === "string" ? payload["message"] : "Tool execution failed.";
+          throw new ChdfError(code as ChdfError["code"], message, {
+            ...(typeof payload["suggestion"] === "string" ? { suggestion: payload["suggestion"] } : {}),
+            ...(payload["estimate"] !== undefined ? { estimate: payload["estimate"] as Estimate } : {}),
+          });
+        }
+        return res.structuredContent ?? {};
+      },
+      toModelOutput(output: Record<string, unknown>): AiToolModelOutput {
+        return summarizeForModelOutput(output, previewRows);
+      },
+      async needsApproval(args: Record<string, unknown>): Promise<boolean> {
+        if ((softScanRows === undefined && softScanBytes === undefined) || !serverOpts.conn) return false;
+        const cleanArgs = normalizeArgs(toolName, args);
+        try {
+          let frame: Frame<any> | undefined;
+          if (toolName === "query_semantic_model") {
+            const mName = typeof cleanArgs["model"] === "string" && cleanArgs["model"] ? cleanArgs["model"] : undefined;
+            const model = mName ? modelsMap.get(mName) : defaultModel;
+            const rawReq = cleanArgs["request"];
+            if (!model || !isPlain(rawReq)) return false;
+            const validation = safeValidateRequest(model, rawReq, effectivePolicy);
+            if (!validation.ok) return false;
+            frame = fromRequest(model, validation.value, effectivePolicy);
+          } else if (toolName === "query_safe_plan" && serverOpts.allowSafePlans === true) {
+            if (!("plan" in cleanArgs) || cleanArgs["plan"] === undefined) return false;
+            const plan = loadPlan(cleanArgs["plan"], {
+              mode: "safe",
+              allowFunctions: serverOpts.allowFunctions ?? [],
+              ...(serverOpts.maxNodes !== undefined ? { maxNodes: serverOpts.maxNodes } : {}),
+              ...(serverOpts.maxDepth !== undefined ? { maxDepth: serverOpts.maxDepth } : {}),
+            });
+            assertPlanTablesAllowed(plan, effectivePolicy.allowTables);
+            frame = serverOpts.conn.frame(plan as never);
+          } else if (toolName === "sample_column_values" || toolName === "profile_table") {
+            const rawTable = cleanArgs["table"];
+            if (typeof rawTable !== "string" || !rawTable.trim()) return false;
+            const resolved = resolveCatalogDbTable(
+              serverOpts.conn.db as unknown as Record<string, Record<string, unknown>>,
+              rawTable,
+            );
+            if (!tableAllowed(effectivePolicy.allowTables, resolved.database, resolved.table)) return false;
+            frame = resolved.handle as Frame<any>;
+          }
+          if (!frame) return false;
+          const attached = serverOpts.conn.attach(frame);
+          const est = await attached.estimate();
+          return estimateExceedsSoftThreshold(
+            est as Estimate & { bytes?: bigint | number; compressedBytes?: bigint | number },
+            softScanRows,
+            softScanBytes,
+          );
+        } catch {
+          return false;
+        }
+      },
+    });
+  }
+  return Object.freeze(out);
+}
 
 /**
  * Emit OpenAI, Anthropic, or Gemini tool definitions from a `SemanticModel`, `SealManifest`,
@@ -2365,38 +3818,11 @@ export function toLlmTools(
   if (provider !== "openai" && provider !== "anthropic" && provider !== "gemini") {
     fail("E-TYPE", `Unsupported LLM provider ${JSON.stringify(provider)}; expected "openai", "anthropic", or "gemini".`);
   }
-
-  let serverOpts: McpServerOptions;
-  let defaultFilter: readonly string[] | undefined = options.tools;
-
-  if (isSemanticModelLike(target)) {
-    serverOpts = {
-      model: target,
-      ...(options.policy !== undefined ? { policy: options.policy } : {}),
-      ...(options.table !== undefined ? { table: options.table } : {}),
-    };
-    defaultFilter ??= ["query_semantic_model"];
-  } else if (isManifestLike(target)) {
-    serverOpts = {
-      manifest: target,
-      ...(options.policy !== undefined ? { policy: options.policy } : {}),
-    };
-    defaultFilter ??= ["run_sealed_query"];
-  } else if (isPlain(target)) {
-    serverOpts = {
-      ...(target as McpServerOptions),
-      ...(options.policy !== undefined ? { policy: options.policy } : {}),
-      ...(options.table !== undefined ? { table: options.table } : {}),
-      ...(options.allowSafePlans !== undefined ? { allowSafePlans: options.allowSafePlans } : {}),
-    };
-  } else {
-    fail("E-TYPE", "toLlmTools() expects a SemanticModel, SealManifest, or McpServerOptions object.");
-  }
-
+  const { serverOpts, filter } = resolveTargetServerOptions(target, options, "toLlmTools");
   const server = createMcpServer(serverOpts);
   let defs = server.listTools();
-  if (defaultFilter) {
-    const allow = new Set(defaultFilter);
+  if (filter) {
+    const allow = new Set(filter);
     defs = defs.filter((d) => allow.has(d.name));
   }
   return Object.freeze(defs.map((d) => Object.freeze(formatToolForProvider(d, provider))));

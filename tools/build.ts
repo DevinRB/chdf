@@ -1305,10 +1305,18 @@ export interface JsonRpcResponse {
   readonly error?: JsonRpcError;
 }
 
+export interface McpToolAnnotations {
+  readonly readOnlyHint?: boolean;
+  readonly destructiveHint?: boolean;
+  readonly idempotentHint?: boolean;
+  readonly openWorldHint?: boolean;
+}
+
 export interface McpToolDefinition {
   readonly name: string;
   readonly description: string;
   readonly inputSchema: Record<string, unknown>;
+  readonly annotations?: McpToolAnnotations;
 }
 
 export interface McpToolContent {
@@ -1335,6 +1343,94 @@ export interface McpResourceContent {
   readonly text: string;
 }
 
+export interface McpPromptArgument {
+  readonly name: string;
+  readonly description?: string;
+  readonly required?: boolean;
+}
+
+export interface McpPromptDefinition {
+  readonly name: string;
+  readonly description?: string;
+  readonly arguments?: readonly McpPromptArgument[];
+}
+
+export interface McpPromptMessage {
+  readonly role: "user" | "assistant";
+  readonly content: McpToolContent;
+}
+
+export interface McpPromptResult {
+  readonly description?: string;
+  readonly messages: readonly McpPromptMessage[];
+}
+
+export interface McpPromptEntry extends McpPromptDefinition {
+  readonly render: (args: Readonly<Record<string, string>>) => McpPromptResult | Promise<McpPromptResult>;
+}
+
+export type McpRedactFn = (
+  rows: readonly Record<string, unknown>[],
+  context: {
+    readonly database?: string;
+    readonly table?: string;
+    readonly tenantId?: string;
+    readonly meta?: Readonly<Record<string, unknown>>;
+  },
+) => readonly Record<string, unknown>[];
+
+export interface McpAuthContext {
+  readonly policy?: RequestPolicy;
+  readonly serverParams?: Readonly<Record<string, BindValue>>;
+  readonly conn?: Connection<any, any>;
+  readonly tenantId?: string;
+  readonly redact?: readonly string[] | McpRedactFn;
+  readonly meta?: Readonly<Record<string, unknown>>;
+}
+
+export interface McpOAuthOptions {
+  readonly resource?: string;
+  readonly authorizationServers: readonly string[];
+  readonly scopesSupported?: readonly string[];
+  readonly bearerMethodsSupported?: readonly ("header" | "body" | "query")[];
+  readonly resourceDocumentation?: string;
+  readonly resourceMetadataUrl?: string;
+}
+
+export interface VerifiedQueryEntry {
+  readonly id: string;
+  readonly question: string;
+  readonly model?: string;
+  readonly request?: Record<string, unknown>;
+  readonly ir?: Record<string, unknown>;
+  readonly planHash?: string;
+  readonly causal?: boolean;
+  readonly tags?: readonly string[];
+  readonly description?: string;
+}
+
+export interface EvaluatedVerifiedQuery {
+  readonly id: string;
+  readonly question: string;
+  readonly model?: string;
+  readonly tags: readonly string[];
+  readonly description?: string;
+  readonly planHash: string | null;
+  readonly pinnedPlanHash: string | null;
+  readonly planHashMatch: boolean | null;
+  readonly causal: {
+    readonly ok: boolean;
+    readonly violations: readonly unknown[];
+    readonly opaque: readonly unknown[];
+  } | null;
+  readonly causalRequired: boolean;
+  readonly causalPass: boolean;
+  readonly ok: boolean;
+  readonly errors: readonly string[];
+  readonly hasRequest: boolean;
+  readonly hasIr: boolean;
+}
+
 export type McpSealedExecutor = (
   entry: SealedEntry,
   params: Readonly<Record<string, BindValue>>,
@@ -1356,6 +1452,10 @@ export interface McpServerOptions {
   readonly sealedFetch?: typeof globalThis.fetch;
   readonly sealedExecutor?: McpSealedExecutor;
   readonly policy?: RequestPolicy;
+  readonly serverParams?: Readonly<Record<string, BindValue>>;
+  readonly tenantId?: string;
+  readonly redact?: readonly string[] | McpRedactFn;
+  readonly meta?: Readonly<Record<string, unknown>>;
   readonly allowSafePlans?: boolean;
   readonly allowFunctions?: readonly string[];
   readonly requireCausal?: boolean;
@@ -1364,6 +1464,8 @@ export interface McpServerOptions {
   readonly maxRows?: number;
   readonly maxResultRows?: number;
   readonly redactColumns?: readonly string[];
+  readonly prompts?: readonly McpPromptEntry[];
+  readonly verifiedQueries?: readonly VerifiedQueryEntry[];
   readonly maxNodes?: number;
   readonly maxDepth?: number;
   readonly now?: () => string;
@@ -1377,6 +1479,8 @@ export interface McpServer {
   readonly callTool: (name: string, args?: unknown) => Promise<McpToolResult>;
   readonly listResources: () => readonly McpResource[];
   readonly readResource: (uri: string) => McpResourceContent;
+  readonly listPrompts: () => readonly McpPromptDefinition[];
+  readonly getPrompt: (name: string, args?: unknown) => Promise<McpPromptResult>;
 }
 
 export interface McpStdioInputLike {
@@ -1402,7 +1506,10 @@ export interface McpHandlerOptions extends McpServerOptions {
   readonly path?: string;
   readonly cors?: boolean | CorsOptions;
   readonly maxBodyBytes?: number;
-  readonly authorize?: (request: Request) => Promise<void | Response> | void | Response;
+  readonly oauth?: McpOAuthOptions;
+  readonly authorize?: (
+    request: Request,
+  ) => Promise<void | undefined | Response | McpAuthContext> | void | undefined | Response | McpAuthContext;
 }
 
 export type LlmProvider = "openai" | "anthropic" | "gemini";
@@ -1413,6 +1520,57 @@ export interface LlmToolsOptions {
   readonly table?: string;
   readonly tools?: readonly string[];
   readonly allowSafePlans?: boolean;
+}
+
+export interface StandardSchemaIssue {
+  readonly message: string;
+  readonly path?: readonly (string | number)[];
+}
+
+export type StandardSchemaResult<T> =
+  | { readonly value: T; readonly issues?: undefined }
+  | { readonly issues: readonly StandardSchemaIssue[] };
+
+export interface StandardJsonSchemaV1<T = Record<string, unknown>> {
+  readonly "~standard": {
+    readonly version: 1;
+    readonly vendor: "chdf";
+    readonly validate: (value: unknown) => StandardSchemaResult<T>;
+    readonly jsonSchema: {
+      readonly input: (options?: { readonly target?: string }) => Record<string, unknown>;
+      readonly output: (options?: { readonly target?: string }) => Record<string, unknown>;
+    };
+  };
+}
+
+export interface AiToolModelOutput {
+  readonly type: "json";
+  readonly value: Record<string, unknown>;
+}
+
+export interface AiTool<TInput = Record<string, unknown>, TOutput = Record<string, unknown>> {
+  readonly description: string;
+  readonly inputSchema: StandardJsonSchemaV1<TInput>;
+  readonly execute: (args: TInput, callOptions?: unknown) => Promise<TOutput>;
+  readonly toModelOutput: (output: TOutput) => AiToolModelOutput;
+  readonly needsApproval: (args: TInput) => Promise<boolean>;
+}
+
+export interface AiToolsOptions extends Omit<LlmToolsOptions, "provider"> {
+  readonly softScanRows?: number | bigint;
+  readonly softScanBytes?: number | bigint;
+  readonly modelPreviewRows?: number;
+  readonly conn?: Connection<any, any>;
+  readonly catalog?: Catalog<any, any> | CatalogSnapshot;
+  readonly requireCausal?: boolean;
+  readonly maxScanRows?: number | bigint;
+  readonly maxScanBytes?: number | bigint;
+  readonly maxRows?: number;
+  readonly redactColumns?: readonly string[];
+  readonly allowFunctions?: readonly string[];
+  readonly verifiedQueries?: readonly VerifiedQueryEntry[];
+  readonly serverParams?: Readonly<Record<string, BindValue>>;
+  readonly tenantId?: string;
 }
 
 export interface OpenAiToolDefinition {
@@ -1460,9 +1618,27 @@ export interface LlmToolCallExecutionResult {
   readonly result: McpToolResult;
 }
 
+export declare function evaluateVerifiedQueries(
+  entries: readonly VerifiedQueryEntry[],
+  options?: {
+    readonly catalog?: Catalog<any, any> | CatalogSnapshot;
+    readonly conn?: Connection<any, any>;
+    readonly model?: SemanticModel<any, any>;
+    readonly models?: Readonly<Record<string, SemanticModel<any, any>>>;
+    readonly policy?: RequestPolicy;
+    readonly allowFunctions?: readonly string[];
+    readonly requireCausal?: boolean;
+    readonly maxNodes?: number;
+    readonly maxDepth?: number;
+  },
+): readonly EvaluatedVerifiedQuery[];
 export declare function createMcpServer(options?: McpServerOptions): McpServer;
 export declare function serveMcpStdio(options?: McpStdioOptions): Promise<void>;
 export declare function createMcpHandler(options?: McpHandlerOptions): (request: Request) => Promise<Response>;
+export declare function toAiTools(
+  target: SemanticModel<any, any> | SealManifestInput | readonly EndpointSpecInput[] | McpServerOptions,
+  options?: AiToolsOptions,
+): Readonly<Record<string, AiTool>>;
 export declare function toLlmTools(
   target: SemanticModel<any, any> | SealManifestInput | readonly EndpointSpecInput[] | McpServerOptions,
   options?: LlmToolsOptions,
@@ -2187,14 +2363,21 @@ import {
 import {
   createMcpHandler,
   createMcpServer,
+  evaluateVerifiedQueries,
   executeLlmToolCall,
   serveMcpStdio,
+  toAiTools,
   toLlmTools,
+  type AiTool,
+  type EvaluatedVerifiedQuery,
   type LlmToolCall,
   type LlmToolDefinition,
+  type McpAuthContext,
   type McpHandlerOptions,
+  type McpOAuthOptions,
   type McpServer,
   type McpServerOptions,
+  type VerifiedQueryEntry,
 } from ${JSON.stringify(mcpSpecifier)};
 import {
   defineTable,
@@ -2380,13 +2563,23 @@ const jsonSchemaCheck = (): readonly [QueryJsonSchema, JsonSchemaObject, JsonSch
   return [qSchema, obj, node, compiled, sOpts];
 };
 const mcpCheck = () => {
-  const mOpts: McpServerOptions = { maxRows: 50, maxScanRows: 10000, requireCausal: true, allowSafePlans: false };
+  const vqr: readonly VerifiedQueryEntry[] = [{ id: "q1", question: "total rows", tags: ["ops"] }];
+  const evalOut: readonly EvaluatedVerifiedQuery[] = evaluateVerifiedQueries(vqr);
+  const mOpts: McpServerOptions = { maxRows: 50, maxScanRows: 10000, requireCausal: true, allowSafePlans: false, verifiedQueries: vqr };
   const srv2: McpServer = createMcpServer(mOpts);
-  const hOpts2: McpHandlerOptions = { ...mOpts, path: "/mcp", cors: true };
+  const oauth: McpOAuthOptions = { authorizationServers: ["https://auth.example.com"] };
+  const hOpts2: McpHandlerOptions = {
+    ...mOpts,
+    path: "/mcp",
+    cors: true,
+    oauth,
+    authorize: (): McpAuthContext => ({ tenantId: "t1" }),
+  };
   const httpHandler: (req: Request) => Promise<Response> = createMcpHandler(hOpts2);
   const tools: readonly LlmToolDefinition[] = toLlmTools(mOpts, { provider: "openai" });
+  const aiTools: Readonly<Record<string, AiTool>> = toAiTools(mOpts, { softScanRows: 1000 });
   const call: LlmToolCall = { name: "list_tables", arguments: {} };
-  return [srv2, httpHandler, serveMcpStdio, executeLlmToolCall, tools, call];
+  return [srv2, httpHandler, serveMcpStdio, executeLlmToolCall, tools, aiTools, evalOut, call];
 };
 const ddlCheck = () => {
   const tbl: DefinedTable<{ ts: ReturnType<typeof t.DateTime64>; sym: typeof t.String }> = defineTable({
