@@ -5044,6 +5044,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
               : fail("E-TYPE", `${alias} requires --snapshot (or CHDF_SNAPSHOT / ./catalog.json)`)
             : raw;
         if (!isFrame(frame)) fail("E-TYPE", `${alias} is not a Frame.`);
+        const apiFrame = frame as unknown as Parameters<typeof emitFelderaSql>[0];
         const opts = {
           prefer,
           ...(latenessFlag !== undefined ? { lateness: latenessFlag } : {}),
@@ -5055,16 +5056,16 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           ...(cat ? { catalog: cat } : {}),
         };
         if (rawFormat === "feldera") {
-          const feldera = emitFelderaSql(frame, {
+          const feldera = emitFelderaSql(apiFrame, {
             ...(viewFlag !== undefined ? { viewName: viewFlag } : aliases.length > 1 ? { viewName: alias } : {}),
             ...(latenessFlag !== undefined ? { lateness: latenessFlag } : {}),
             ...(latenessColumnFlag !== undefined ? { latenessColumn: latenessColumnFlag } : {}),
             ...(cat ? { catalog: cat } : {}),
           });
-          const plan = planIncrementalization(frame, { ...opts, prefer: "feldera-dbsp" });
+          const plan = planIncrementalization(apiFrame, { ...opts, prefer: "feldera-dbsp" });
           entries.push({ alias, plan, feldera });
         } else {
-          const plan = planIncrementalization(frame, opts);
+          const plan = planIncrementalization(apiFrame, opts);
           entries.push({ alias, plan });
         }
       }

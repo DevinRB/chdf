@@ -937,7 +937,7 @@ interface EmitterCtx {
   readonly tableNamesByKey: ReadonlyMap<string, string>;
   readonly warnings: string[];
   readonly warnOnce: (msg: string) => void;
-  readonly boundFrames: ReadonlyMap<PlanNode, readonly Col[]>;
+  readonly boundFrames: WeakMap<object, readonly Col[]>;
   readonly nextAlias: (prefix: string) => string;
 }
 
@@ -1790,7 +1790,7 @@ export const emitFelderaSql: (frame: AnyFrame, options?: FelderaSqlOptions) => F
     const sources = buildSourcesMap(frame, scans, options?.catalog);
 
     // Bind plan to resolve concrete column lists where schemas are available.
-    let boundFrames: ReadonlyMap<PlanNode, readonly Col[]> = new Map();
+    let boundFrames: WeakMap<object, readonly Col[]> = new WeakMap();
     if (scans.every((s) => sources.has(sourceKey(s.database, s.table)))) {
       try {
         const bound = bind(plan.root, sources, new Map());
@@ -1951,7 +1951,7 @@ export const planIncrementalization: (
         return undefined;
       }
       try {
-        return synthesizeMv(frame, { mode: "incremental", ...chCommonOpts });
+        return synthesizeMv(rawFrame, { mode: "incremental", ...chCommonOpts });
       } catch (err) {
         if (err instanceof ChdfError) {
           blockers.push({ engine: "clickhouse-incremental-mv", code: err.code, reason: err.message });
@@ -1963,7 +1963,7 @@ export const planIncrementalization: (
 
     const tryChRefreshable = (): MvSynthesisResult | undefined => {
       try {
-        return synthesizeMv(frame, {
+        return synthesizeMv(rawFrame, {
           mode: "refreshable",
           refresh: options?.refresh ?? DEFAULT_REFRESH,
           ...chCommonOpts,
@@ -1979,7 +1979,7 @@ export const planIncrementalization: (
 
     const tryFeldera = (): FelderaSqlProgram | undefined => {
       try {
-        return emitFelderaSql(frame, felderaOpts);
+        return emitFelderaSql(rawFrame, felderaOpts);
       } catch (err) {
         if (err instanceof ChdfError) {
           blockers.push({ engine: "feldera-dbsp", code: err.code, reason: err.message });

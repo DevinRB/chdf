@@ -323,7 +323,7 @@ test("L10 [fixture]: ADR 0257 emitFelderaSql refuses rawSql, dictGet, windowFunn
   const errFn = refusal(() => emitFelderaSql(trades.assign((r) => ({ h: fn.sipHash64(r.sym).as(t.UInt64) }))));
   assert.equal(errFn.code, "E-CAPABILITY");
 
-  const errAggFn = refusal(() => emitFelderaSql(trades.groupBy("sym").agg((r) => ({ b: aggFn.groupBitXor(r.qty).as(t.UInt32) }))));
+  const errAggFn = refusal(() => emitFelderaSql(trades.groupBy("sym").agg((r) => ({ b: aggFn.groupBitXor!(r.qty).as(t.UInt32) }))));
   assert.equal(errAggFn.code, "E-CAPABILITY");
 
   // Unwrapped literal / unsupported float predicate
