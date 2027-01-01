@@ -669,6 +669,64 @@ export interface TableDiffConnection {
   query?(sql: string, format?: string): unknown;
 }
 
+export type MvLatencyGuardSpec =
+  | C.MvSynthesisResult
+  | {
+      readonly viewSelectSql: string;
+      readonly targetTable?: string;
+      readonly settings?: Readonly<Record<string, string | number | boolean>>;
+    };
+
+export type MvLatencyGuardSample =
+  | readonly Readonly<Record<string, unknown>>[]
+  | { readonly sql: string; readonly params?: readonly C.BoundParam[] }
+  | string;
+
+export interface MvLatencyGuardLimits {
+  readonly maxRows?: number;
+  readonly maxElapsedMs?: number;
+  readonly maxThreads?: number;
+  readonly throwOnViolation?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+export interface MvLatencyGuardResult {
+  readonly ok: boolean;
+  readonly elapsedMs: number;
+  readonly rowsEvaluated: number;
+  readonly maxRows: number;
+  readonly maxElapsedMs: number;
+  readonly maxThreads: number;
+  readonly violations: readonly string[];
+}
+
+export interface MvVdeOptions extends Omit<C.MvSynthesisOptions, "tableName" | "viewName"> {
+  readonly name: string;
+  readonly alias?: string;
+  readonly previousHash?: string;
+  readonly retireHashes?: readonly string[];
+}
+
+export interface MvVdePlan {
+  readonly name: string;
+  readonly alias: string;
+  readonly database: string;
+  readonly hash: string;
+  readonly hash8: string;
+  readonly versionedTable: string;
+  readonly versionedView: string;
+  readonly fqVersionedTable: string;
+  readonly fqVersionedView: string;
+  readonly fqAliasView: string;
+  readonly tableDdl: string;
+  readonly viewDdl: string;
+  readonly promoteSql: string;
+  readonly rollbackSql: string | undefined;
+  readonly cleanupSql: readonly string[];
+  readonly statements: readonly string[];
+  readonly mv: C.MvSynthesisResult;
+}
+
 export declare const seal: typeof C.seal;
 export declare const pruneHashes: typeof C.pruneHashes;
 export declare const synthesizeMv: typeof C.synthesizeMv;
@@ -682,6 +740,13 @@ export declare function tableDiff(
   right: TableDiffSide,
   options: TableDiffOptions,
 ): Promise<TableDiffResult>;
+export declare function checkMvLatencyGuard(
+  conn: unknown,
+  mvSpec: MvLatencyGuardSpec,
+  sampleRows: MvLatencyGuardSample,
+  limits?: MvLatencyGuardLimits,
+): Promise<MvLatencyGuardResult>;
+export declare const planMvVde: (mvFrame: C.AnyFrame, options: MvVdeOptions) => MvVdePlan;
 `,
   );
 
@@ -1806,9 +1871,13 @@ export declare function executeLlmToolCall(
   writeFileSync(
     resolve(DIST, "ddl.d.ts"),
     `import type {
+  AnyFrame,
+  BoundParam,
   CatalogSnapshot,
   Frame,
   InsertRowOf,
+  MvSynthesisOptions,
+  MvSynthesisResult,
   Roles,
   RowJs,
   SchemaOfSpec,
@@ -2077,6 +2146,72 @@ export declare function seedCatalog(
   snapshot: CatalogSnapshot,
   options?: SeedCatalogOptions,
 ): Promise<SeedCatalogResult>;
+
+export type MvLatencyGuardSpec =
+  | MvSynthesisResult
+  | {
+      readonly viewSelectSql: string;
+      readonly targetTable?: string;
+      readonly settings?: Readonly<Record<string, string | number | boolean>>;
+    };
+
+export type MvLatencyGuardSample =
+  | readonly Readonly<Record<string, unknown>>[]
+  | { readonly sql: string; readonly params?: readonly BoundParam[] }
+  | string;
+
+export interface MvLatencyGuardLimits {
+  readonly maxRows?: number;
+  readonly maxElapsedMs?: number;
+  readonly maxThreads?: number;
+  readonly throwOnViolation?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+export interface MvLatencyGuardResult {
+  readonly ok: boolean;
+  readonly elapsedMs: number;
+  readonly rowsEvaluated: number;
+  readonly maxRows: number;
+  readonly maxElapsedMs: number;
+  readonly maxThreads: number;
+  readonly violations: readonly string[];
+}
+
+export interface MvVdeOptions extends Omit<MvSynthesisOptions, "tableName" | "viewName"> {
+  readonly name: string;
+  readonly alias?: string;
+  readonly previousHash?: string;
+  readonly retireHashes?: readonly string[];
+}
+
+export interface MvVdePlan {
+  readonly name: string;
+  readonly alias: string;
+  readonly database: string;
+  readonly hash: string;
+  readonly hash8: string;
+  readonly versionedTable: string;
+  readonly versionedView: string;
+  readonly fqVersionedTable: string;
+  readonly fqVersionedView: string;
+  readonly fqAliasView: string;
+  readonly tableDdl: string;
+  readonly viewDdl: string;
+  readonly promoteSql: string;
+  readonly rollbackSql: string | undefined;
+  readonly cleanupSql: readonly string[];
+  readonly statements: readonly string[];
+  readonly mv: MvSynthesisResult;
+}
+
+export declare function checkMvLatencyGuard(
+  conn: unknown,
+  mvSpec: MvLatencyGuardSpec,
+  sampleRows: MvLatencyGuardSample,
+  limits?: MvLatencyGuardLimits,
+): Promise<MvLatencyGuardResult>;
+export declare const planMvVde: (mvFrame: AnyFrame, options: MvVdeOptions) => MvVdePlan;
 `,
   );
 

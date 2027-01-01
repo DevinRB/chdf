@@ -1852,6 +1852,16 @@
       "signature": "seedCatalog(conn, snapshot, { localEngines?, targetDatabase?, dryRun? }?) | localConn.seedCatalog(snapshot, options?)",
       "example": "await localConn.seedCatalog(snapshot)"
     },
+    "checkMvLatencyGuard": {
+      "summary": "Run a non-destructive read-only MV deploy probe enforcing `maxRows`, `maxElapsedMs`, and `max_threads` (`@chdf/chdf/seal`, `@chdf/chdf/ddl`, ADR 0248).",
+      "signature": "checkMvLatencyGuard(conn, mvSpec, sampleRows, { maxRows?, maxElapsedMs?, maxThreads?, throwOnViolation?, signal? }?)",
+      "example": "const res = await checkMvLatencyGuard(conn, mv, sampleRows, { maxElapsedMs: 500, maxThreads: 2 })"
+    },
+    "planMvVde": {
+      "summary": "Synthesize versioned MV storage DDL (`mv_<name>__<hash8>`), atomic view promotion SQL, optional rollback SQL, and cleanup DROPs (L10, `@chdf/chdf/seal`, `@chdf/chdf/ddl`, ADR 0248).",
+      "signature": "planMvVde(mvFrame, { name, alias?, previousHash?, retireHashes?, mode?, refresh?, database?, partitionBy?, orderBy?, catalog?, onCluster?, populateAtomically? })",
+      "example": "const vde = planMvVde(mvFrame, { name: \"hourly_sales\", previousHash })"
+    },
     "insert": {
       "summary": "Insert typed row objects, a `Table`, or an async iterable batch into ClickHouse via `Connection.insert()` (`ArrowStream` or `JSONEachRow` with L8 quoting and column/Enum validation).",
       "signature": "conn.insert(table, data, { batchRows?, columns?, asyncInsert?, waitForAsyncInsert?, format?, settings?, timeout?, signal? }?)",

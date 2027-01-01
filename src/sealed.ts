@@ -3189,8 +3189,13 @@ export const createSealedHandler: (
     const timeoutMs = resolveHandlerTimeout(options.timeout, options.timeoutMs, "timeout", "timeoutMs");
     const headerTimeoutMs = resolveHandlerTimeout(options.headerTimeout, options.headerTimeoutMs, "headerTimeout", "headerTimeoutMs");
     const idleTimeoutMs = resolveHandlerTimeout(options.idleTimeout, options.idleTimeoutMs, "idleTimeout", "idleTimeoutMs");
-    if (options.logComment !== undefined && typeof options.logComment !== "string" && typeof options.logComment !== "function") {
-      fail("E-TYPE", "createSealedHandler({ logComment }) must be a string or function.");
+    if (
+      options.logComment !== undefined &&
+      typeof options.logComment !== "boolean" &&
+      typeof options.logComment !== "string" &&
+      typeof options.logComment !== "function"
+    ) {
+      fail("E-TYPE", "createSealedHandler({ logComment }) must be a boolean, string, or function.");
     }
     const checkAuditCb = <T>(val: T | undefined, name: string): T | undefined => {
       if (val !== undefined && typeof val !== "function") {
@@ -3836,7 +3841,7 @@ export const createSealedHandler: (
       }
 
       let resolvedLogComment: string | undefined;
-      if (!blockedSettings.has("log_comment")) {
+      if (options.logComment !== false && !blockedSettings.has("log_comment")) {
         try {
           const rawTenant = serverParams?.["tenant"] ?? serverParams?.["tenantId"] ?? serverParams?.["orgId"];
           const safeTenant =
@@ -3849,12 +3854,13 @@ export const createSealedHandler: (
             : "";
           const commentObj: Record<string, unknown> = {
             chdf: "sealed",
+            queryId: endpoint.alias,
             endpoint: endpoint.alias,
             hash: endpoint.hash,
             ...(safeTenant !== undefined ? { tenant: safeTenant } : {}),
             ...(safeClientComment ? { clientComment: safeClientComment } : {}),
           };
-          if (options.logComment !== undefined) {
+          if (options.logComment !== undefined && options.logComment !== true) {
             const custom =
               typeof options.logComment === "function" ? options.logComment(request, endpoint, serverParams) : options.logComment;
             if (typeof custom === "string") {
@@ -3862,7 +3868,7 @@ export const createSealedHandler: (
               if (cleaned) commentObj["comment"] = cleaned;
             } else if (custom !== null && typeof custom === "object" && !Array.isArray(custom)) {
               for (const [ck, cv] of Object.entries(custom)) {
-                if (FORBIDDEN_KEYS.has(ck) || ck === "chdf" || ck === "endpoint" || ck === "hash" || /pass|secret|token|auth|cookie|key/i.test(ck)) continue;
+                if (FORBIDDEN_KEYS.has(ck) || ck === "chdf" || ck === "queryId" || ck === "endpoint" || ck === "hash" || /pass|secret|token|auth|cookie|key|email|ssn/i.test(ck)) continue;
                 if (typeof cv === "string" || typeof cv === "number" || typeof cv === "boolean") {
                   commentObj[ck] = typeof cv === "string" ? cv.replace(/[\r\n\0]+/g, " ").slice(0, 256) : cv;
                 }

@@ -55,13 +55,25 @@ import {
   type TableDiffSample,
   type TableDiffSide,
 } from "./lineage.ts";
-import { bakedLiteralSql, synthesizeBackfill, synthesizeMv } from "./mv.ts";
+import {
+  bakedLiteralSql,
+  checkMvLatencyGuard,
+  planMvVde,
+  synthesizeBackfill,
+  synthesizeMv,
+  type MvLatencyGuardLimits,
+  type MvLatencyGuardResult,
+  type MvLatencyGuardSample,
+  type MvLatencyGuardSpec,
+  type MvVdeOptions,
+  type MvVdePlan,
+} from "./mv.ts";
 import { signManifest, verifyManifest } from "./sealed.ts";
 import { sha256Hex } from "./sha256.ts";
 import { containsStaticKeyNode, isSafeSourceNode, quote, type Compiled } from "./sql.ts";
 import { takes } from "./takes.ts";
 
-export { lineageOf, planDiff, synthesizeBackfill, synthesizeMv, tableDiff };
+export { checkMvLatencyGuard, lineageOf, planDiff, planMvVde, synthesizeBackfill, synthesizeMv, tableDiff };
 export type {
   BackfillPartitionSpec,
   BackfillStep,
@@ -77,9 +89,15 @@ export type {
   LineageMeasureRef,
   LineageSource,
   ManifestSignature,
+  MvLatencyGuardLimits,
+  MvLatencyGuardResult,
+  MvLatencyGuardSample,
+  MvLatencyGuardSpec,
   MvRefreshOptions,
   MvSynthesisOptions,
   MvSynthesisResult,
+  MvVdeOptions,
+  MvVdePlan,
   PlanDiffClassification,
   PlanDiffResult,
   PlanLineage,

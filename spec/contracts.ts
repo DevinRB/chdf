@@ -7585,8 +7585,15 @@ export interface SealedHandlerOptions {
   readonly headerTimeoutMs?: number;
   /** @deprecated Use `idleTimeout` (`FixedDurationInput`, e.g. `"15s"`) instead (decisions 0147, 0185). */
   readonly idleTimeoutMs?: number;
-  /** Custom non-secret `log_comment` text or builder merged into structured gateway attribution JSON (decision 0147). */
+  /**
+   * Structured `log_comment` attribution JSON (`{"chdf":"sealed","queryId":...,"endpoint":...,"hash":...}`)
+   * attached to upstream ClickHouse executions by default (decisions 0147, 0248).
+   * - `true` or omitted: emit default structured JSON attribution (preserving any user `endpoint.settings.log_comment`).
+   * - `false`: opt out of handler-injected `log_comment`.
+   * - string or function: merge custom non-secret attribution text or fields into the structured JSON payload.
+   */
   readonly logComment?:
+    | boolean
     | string
     | ((
         request: Request,

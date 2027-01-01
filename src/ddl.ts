@@ -33,13 +33,34 @@ import { Fr, factsOf, tableRef } from "./frame.ts";
 import { randomQueryId } from "./http-wire.ts";
 import { readRoles } from "./load.ts";
 import type { PlanNode } from "./plan.ts";
+import {
+  checkMvLatencyGuard,
+  planMvVde,
+  type MvLatencyGuardLimits,
+  type MvLatencyGuardResult,
+  type MvLatencyGuardSample,
+  type MvLatencyGuardSpec,
+  type MvVdeOptions,
+  type MvVdePlan,
+} from "./mv.ts";
 import { diffCatalogs, fromDdl, tokens, type CatalogDiff } from "./pull.ts";
 import { COMPILER_VERSION, quote, sourceKey, type Col } from "./sql.ts";
 import { attachTypeStandardSchema, tableStandardSchema } from "./standard-schema.ts";
 import { isPlainObject } from "./takes.ts";
 import { json, type JsonTypeOptions, type TypeSpecImpl } from "./types.ts";
 
-export { json, type JsonTypeOptions };
+export {
+  checkMvLatencyGuard,
+  json,
+  planMvVde,
+  type JsonTypeOptions,
+  type MvLatencyGuardLimits,
+  type MvLatencyGuardResult,
+  type MvLatencyGuardSample,
+  type MvLatencyGuardSpec,
+  type MvVdeOptions,
+  type MvVdePlan,
+};
 
 // ---- Public Types ------------------------------------------------------------------------------
 
@@ -1828,6 +1849,7 @@ async function runViaTransport(transport: Transport & { exec?(sql: string): Prom
       ledger: [],
       advisories: [],
       checks: [],
+      map: [],
       sourceMap: [],
       explain: "",
       format: () => trimmed,

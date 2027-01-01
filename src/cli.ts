@@ -12,8 +12,10 @@ import { catalog, versionOf } from "./catalog.ts";
 import { causalCheckOptions } from "./causal.ts";
 import { connectLocal, createChdbTransport } from "./chdb.ts";
 import { ident } from "./classify.ts";
+import { getArrowCodec } from "./codec.ts";
 import { buildConnection, connectImpl as connect, connectionSnapshot, connectionTransport, frameTransport } from "./connect.ts";
 import { executeDdlStatements, planMigration, seedCatalog, snapshotToDdl } from "./ddl.ts";
+import { startDevServer } from "./dev.ts";
 import { ChdfError, fail, nearest } from "./errors.ts";
 import { Ex, ago, agoDate, all, any, ascSpec as asc, coalesce, concat, concatWs, count, descSpec as desc, greatest, least, literal as lit, now, nthValue, param, ranking, when, windowFunnel, windowSpec as window } from "./expr.ts";
 import { INSPECT, attachCompiledDisplay, formatHumanCount, formatSql, formatTablePreview } from "./format.ts";
@@ -24,7 +26,7 @@ import { said } from "./info.ts";
 import { fromArrow, fromCsv, fromJson, fromNdjson, fromRows, fromTsv, toCsv, toJson, toNdjson } from "./io.ts";
 import { toLocal } from "./local.ts";
 import { evaluateVerifiedQueries, serveMcpStdio, type VerifiedQueryEntry } from "./mcp.ts";
-import { partHealth, queryLogSummary, stuckMutations } from "./packs/ops.ts";
+import { partHealth, queryLogSummary, sealedQueryStats, stuckMutations } from "./packs/ops.ts";
 import { buildDoctorReport, defaultCapabilities } from "./probe.ts";
 import { buildPullQueries, compileTableFilter, diffCatalogs, formatCatalogDiff, fromDdl, FUNCTIONS_WITH_SIGNATURE_SQL, globToLikePattern, isValidTsTypeName, mergeSnapshots, moduleOf, parseOverlay, parseTablePatterns, sameSnapshotContent, snapshotOf, STATEMENTS, typesDirOf, typesOf, type Row, type TableFilter } from "./pull.ts";
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
@@ -86,9 +88,11 @@ async function importEd25519PrivateKeyCli(raw: string): Promise<CryptoKey> {
 
 export interface CliIo {
   stdout(text: string): void;
+  /** Optional raw binary stdout sink used by `chdf run --arrow` / `--format arrow` (no trailing newline). */
+  stdoutBytes?(bytes: Uint8Array): void;
   stderr(text: string): void;
   readStdin?: () => Promise<string> | string;
-  /** Optional abort signal used to stop `chdf pull --watch` cleanly in tests or host runners. */
+  /** Optional abort signal used to stop `chdf pull --watch` or `chdf dev` cleanly in tests or host runners. */
   readonly signal?: AbortSignal;
   /** Force pure-TS `--file` fallback without attempting to load optional native `chdb`. */
   readonly disableChdb?: boolean;
@@ -100,6 +104,9 @@ export interface CliIo {
 
 const DEFAULT_IO: CliIo = {
   stdout: (t) => process.stdout.write(`${t}\n`),
+  stdoutBytes: (bytes) => {
+    process.stdout.write(bytes);
+  },
   stderr: (t) => process.stderr.write(`${t}\n`),
   readStdin: async () => {
     const chunks: Buffer[] = [];
@@ -114,6 +121,7 @@ const BOOLEAN_FLAGS = new Set([
   "json",
   "csv",
   "ndjson",
+  "arrow",
   "exact",
   "local",
   "password-stdin",
@@ -138,6 +146,10 @@ const BOOLEAN_FLAGS = new Set([
   "sql",
   "dry-run",
   "chdf-only",
+  "sealed",
+  "mcp",
+  "no-watch",
+  "guard",
   "force",
   "pull",
   "check",
@@ -168,13 +180,14 @@ const ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
   seal: ["help", "target", "snapshot", "out", "types", "type-name", "contracts", "no-docs", "format", "view-db", "view-definer", "reader-role", "mv-db", "server-param", "now", "allow-raw", "allow-unsafe-static-keys", "public-origin", "acknowledge-count-disclosure", "require-causal", "no-assumptions", "fail-on-advisory", "strip-governance", "prune", "sign-key-env", "sign-ed25519-env", "sign-algorithm", "sign-key-id", "json"],
   check: ["help", "snapshot", "now", "require-causal", "no-assumptions", "fail-on-advisory", "json"],
   head: ["help", "url", "local", "path", ...SOURCE_FLAGS, "table", "snapshot", "db", "databases", "columns", "limit", "max-width", "json", "csv", "ndjson", ...AUTH_FLAGS],
-  run: ["help", "export", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "db", "databases", "param", "limit", "max-width", "now", "sql", "dry-run", "json", "csv", "ndjson", ...AUTH_FLAGS],
+  run: ["help", "export", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "db", "databases", "param", "limit", "max-width", "now", "sql", "dry-run", "json", "csv", "ndjson", "arrow", ...AUTH_FLAGS],
   query: ["help", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "catalog", "db", "databases", "param", "limit", "max-width", "now", "sql", "json", "csv", "ndjson", ...AUTH_FLAGS],
   repl: ["help", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "catalog", "db", "databases", ...AUTH_FLAGS],
   mcp: ["help", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "db", "databases", "model", "manifest", "allow-safe-plans", "max-scan-rows", "max-scan-bytes", "max-rows", "require-causal", ...AUTH_FLAGS],
   explain: ["help", "export", "mode", "indexes", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "db", "databases", "param", "now", "json", ...AUTH_FLAGS],
-  top: ["help", "url", "local", "path", "table", "window", "limit", "by", "chdf-only", "max-width", "json", ...AUTH_FLAGS],
+  top: ["help", "url", "local", "path", "table", "window", "limit", "by", "chdf-only", "sealed", "max-width", "json", ...AUTH_FLAGS],
   audit: ["help", "url", "local", "path", "database", "db", "warn-parts", "limit", "max-width", "json", ...AUTH_FLAGS],
+  dev: ["help", "port", "host", "url", "path", "ddl", "seed", "queries", "snapshot", "mcp", "no-watch", "guard", ...AUTH_FLAGS],
 };
 
 const SHORT_FLAGS: Readonly<Record<string, string>> = {
@@ -322,7 +335,7 @@ function validateCommandFlags(
   if (missingValues.length > 0) {
     fail("E-TYPE", `--${missingValues[0]!} requires a value.`);
   }
-  const activeFormats = (["json", "csv", "ndjson"] as const).filter((f) => flags[f] === true);
+  const activeFormats = (["json", "csv", "ndjson", "arrow"] as const).filter((f) => flags[f] === true);
   if (activeFormats.length > 1) {
     fail("E-TYPE", `Cannot combine mutually exclusive output format flags: ${activeFormats.map((f) => `--${f}`).join(", ")}.`);
   }
@@ -1833,15 +1846,17 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
     "  chdf head --url https://play.clickhouse.com --user play --table default.uk_price_paid --limit 5 --json",
   ].join("\n"),
   run: [
-    "Usage: chdf run <module> [export] [--export <name>] [--url <url> | --local [--path <dir>] | --file <path>] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--sql | --dry-run] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson]",
+    "Usage: chdf run <module> [export] [--export <name>] [--url <url> | --local [--path <dir>] | --file <path>] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--sql | --dry-run] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson | --arrow | --format arrow]",
     "",
     "Execute (or inspect with `--sql` / `--dry-run`) an exported `Frame`, `LocalFrame`,",
-    "or `Table` from a TypeScript or JavaScript module.",
+    "or `Table` from a TypeScript or JavaScript module. `--arrow` / `--format arrow` writes",
+    "raw binary ArrowStream bytes directly to stdout with no banner or trailing newline.",
     "",
     "Examples:",
     "  chdf run ./chdf.example.ts topTowns --sql",
     "  chdf run ./chdf.example.ts topTowns --url https://play.clickhouse.com --user play --limit 5",
     "  chdf run ./queries.ts filtered --param minPrice=100 --json",
+    "  chdf run ./queries.ts filtered --local --arrow > data.arrows",
   ].join("\n"),
   explain: [
     "Usage: chdf explain <module> [export] [--export <name>] [--mode <plan|pipeline|ast|syntax|estimate>] [--indexes] [--url <url> | --local [--path <dir>] | --file <path>] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--json]",
@@ -1854,14 +1869,29 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
     "  chdf explain ./queries.ts topTowns --url http://127.0.0.1:8123 --mode estimate --json",
   ].join("\n"),
   top: [
-    "Usage: chdf top (--url <url> | --local [--path <dir>]) [--window 1h] [--limit 20] [--by hash|chdf|user] [--chdf-only] [--table <db.table>] [--max-width <n>] [--json]",
+    "Usage: chdf top (--url <url> | --local [--path <dir>]) [--sealed] [--window 1h] [--limit 20] [--by hash|chdf|user] [--chdf-only] [--table <db.table>] [--max-width <n>] [--json]",
     "",
     "Summarize the heaviest ClickHouse queries from `system.query_log` by duration,",
-    "bytes read, and query frequency via `@chdf/chdf/packs/ops`.",
+    "bytes read, and query frequency via `@chdf/chdf/packs/ops`. Pass `--sealed` to",
+    "aggregate sealed gateway traffic (`JSONExtractString(log_comment, 'chdf') = 'sealed'`)",
+    "per `(queryId, hash)` with RPS, p50/p95/p99 latency, rows/bytes read, and errors.",
     "",
     "Examples:",
     "  chdf top --url http://127.0.0.1:8123 --window 1h --limit 10",
+    "  chdf top --url http://127.0.0.1:8123 --sealed --window 1h --json",
     "  chdf top --url http://127.0.0.1:8123 --chdf-only --by chdf --json",
+  ].join("\n"),
+  dev: [
+    "Usage: chdf dev [--port 8124] [--host 127.0.0.1] [--url <remote>] [--path <dir>] [--ddl <schema.sql>] [--seed <catalog.json|schema.sql>] [--queries <queries.ts>] [--snapshot <catalog.json>] [--mcp] [--no-watch] [--guard]",
+    "",
+    "Run a local watch loop and localhost HTTP proxy backed by embedded `connectLocal()`",
+    "(when `--url` is omitted) or a remote ClickHouse server (`--url`). Applies DDL and",
+    "seed schemas, hot-reloads sealed `/q/*` endpoints, serves `/health` and `/__chdf/status`,",
+    "optionally mounts `/mcp`, and checks MV latency guards with `--guard`.",
+    "",
+    "Examples:",
+    "  chdf dev --ddl ./schema.sql --queries ./queries.ts --guard",
+    "  chdf dev --url http://127.0.0.1:8123 --queries ./queries.ts --mcp --port 8124",
   ].join("\n"),
   audit: [
     "Usage: chdf audit (--url <url> | --local [--path <dir>]) [--database <db>] [--warn-parts 300] [--limit 20] [--max-width <n>] [--json]",
@@ -1960,12 +1990,13 @@ const USAGE = [
   "  info     [--snapshot <catalog.json> | --url <url> | --local | --file <path>] [--db <d1,d2>] [--table <db.table>] [--json]",
   "  describe (--url <url> | --local | --file <path>) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--top <n>] [--exact] [--scan <bounded|full>] [--window <dur>] [--json]",
   "  head     (--url <url> | --local | --file <path>) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson]",
-  "  run      <module> [export] [--export <name>] [--url <url> | --local | --file <path>] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--sql | --dry-run] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson]",
+  "  run      <module> [export] [--export <name>] [--url <url> | --local | --file <path>] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--sql | --dry-run] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson | --arrow]",
   "  query    <expr|module> [--file <path> | --url <url> | --local] [--catalog <catalog.json>] [--format <table|markdown|csv|json|sql>] [--param <k=v> ...] [--limit <n>] [--now <iso>]",
   "  repl     [--file <path> | --url <url> | --local] [--catalog <catalog.json>] [--db <d1,d2>]",
+  "  dev      [--port 8124] [--host 127.0.0.1] [--url <remote>] [--ddl <schema.sql>] [--seed <file>] [--queries <queries.ts>] [--mcp] [--no-watch] [--guard]",
   "  mcp      [--url <url> | --local | --file <path>] [--snapshot <catalog.json>] [--model <module>] [--manifest <manifest.json>] [--allow-safe-plans] [--max-scan-rows <n>] [--max-scan-bytes <n>] [--max-rows <n>] [--require-causal]",
   "  explain  <module> [export] [--export <name>] [--mode <plan|pipeline|ast|syntax|estimate>] [--indexes] [--url <url> | --local | --file <path>] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--json]",
-  "  top      (--url <url> | --local [--path <dir>]) [--window 1h] [--limit 20] [--by hash|chdf|user] [--chdf-only] [--json]",
+  "  top      (--url <url> | --local [--path <dir>]) [--sealed] [--window 1h] [--limit 20] [--by hash|chdf|user] [--chdf-only] [--json]",
   "  audit    (--url <url> | --local [--path <dir>]) [--database <db>] [--warn-parts 300] [--limit 20] [--json]",
   "  guide    [name] [--search <query>] [--json]",
   "",
@@ -3372,12 +3403,31 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const wantedName = strFlag(flags, "export") ?? positional[1];
       const hasExplicitLimit = flags["limit"] !== undefined;
       const limit = parseNonNegIntFlag(flags, "limit", 20, "run");
-      const isStructuredOutput = flags["json"] === true || flags["csv"] === true || flags["ndjson"] === true;
+      const fileFlag = strFlag(flags, "file");
+      const rawFormatFlag = strFlag(flags, "format")?.toLowerCase();
+      const formatIsArrowOutput =
+        (rawFormatFlag === "arrow" || rawFormatFlag === "arrowstream") &&
+        (!fileFlag || !/\.(arrow|ipc|feather|arrows)$/i.test(fileFlag));
+      const isArrowOutput = flags["arrow"] === true || formatIsArrowOutput;
+      if (isArrowOutput && (flags["json"] === true || flags["csv"] === true || flags["ndjson"] === true)) {
+        fail("E-TYPE", "Cannot combine --arrow/--format arrow with --json, --csv, or --ndjson.");
+      }
+      const isStructuredOutput = flags["json"] === true || flags["csv"] === true || flags["ndjson"] === true || isArrowOutput;
       const applyLimit = hasExplicitLimit || !isStructuredOutput;
       const maxColWidth = Math.max(4, parseNonNegIntFlag(flags, "max-width", 48, "run"));
       const nowFlag = strFlag(flags, "now");
       const dryRun = flags["sql"] === true || flags["dry-run"] === true;
-      const fileFlag = strFlag(flags, "file");
+      const emitRunOutput = (table: Table): void => {
+        if (isArrowOutput) {
+          const codec = getArrowCodec();
+          if (!codec) fail("E-CAPABILITY", "ArrowStream encoding requires @chdf/chdf/arrow to be registered.");
+          const bytes = codec.encode(table);
+          if (io.stdoutBytes) io.stdoutBytes(bytes);
+          else process.stdout.write(bytes);
+          return;
+        }
+        io.stdout(formatTableOutput(table, flags, maxColWidth));
+      };
       const mod = await importUserModule(entryPath);
 
       let target: unknown;
@@ -3411,14 +3461,14 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       if (isTableLike(target)) {
         if (dryRun) fail("E-TYPE", `Export ${JSON.stringify(chosenName ?? "value")} is a Table, not a Frame, so --sql/--dry-run cannot compile SQL.`);
         const table = applyLimit && target.numRows > limit ? toLocal(target).head(limit) : target;
-        io.stdout(formatTableOutput(table, flags, maxColWidth));
+        emitRunOutput(table);
         return 0;
       }
 
       if (isLocalFrameLike(target)) {
         if (dryRun) fail("E-TYPE", `Export ${JSON.stringify(chosenName ?? "value")} is a LocalFrame, not a ClickHouse Frame, so --sql/--dry-run cannot compile SQL.`);
         const table = applyLimit ? target.head(limit) : target.collect();
-        io.stdout(formatTableOutput(table, flags, maxColWidth));
+        emitRunOutput(table);
         return 0;
       }
 
@@ -3472,12 +3522,12 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           if (isTableLike(frameObj)) {
             if (dryRun) fail("E-TYPE", `Export ${JSON.stringify(chosenName ?? "value")} produced a Table, not a Frame, so --sql/--dry-run cannot compile SQL.`);
             const table = applyLimit && frameObj.numRows > limit ? toLocal(frameObj).head(limit) : frameObj;
-            io.stdout(formatTableOutput(table, flags, maxColWidth));
+            emitRunOutput(table);
             return 0;
           }
           if (isLocalFrameLike(frameObj)) {
             if (dryRun) fail("E-TYPE", `Export ${JSON.stringify(chosenName ?? "value")} produced a LocalFrame, not a ClickHouse Frame, so --sql/--dry-run cannot compile SQL.`);
-            io.stdout(formatTableOutput(applyLimit ? frameObj.head(limit) : frameObj.collect(), flags, maxColWidth));
+            emitRunOutput(applyLimit ? frameObj.head(limit) : frameObj.collect());
             return 0;
           }
           fail("E-TYPE", `Export ${JSON.stringify(chosenName ?? "query")} did not produce a Frame, LocalFrame, or Table.`);
@@ -3565,7 +3615,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
             }
           }
         }
-        io.stdout(formatTableOutput(table, flags, maxColWidth));
+        emitRunOutput(table);
         return 0;
       } finally {
         if (conn) await conn.disconnect();
@@ -3823,6 +3873,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         fail("E-TYPE", `chdf top --by must be "hash", "chdf", or "user", got ${JSON.stringify(by)}.`);
       }
       const chdfOnly = flags["chdf-only"] === true;
+      const sealedMode = flags["sealed"] === true;
       const maxColWidth = Math.max(4, parseNonNegIntFlag(flags, "max-width", 48, "top"));
       const explicitTable = strFlag(flags, "table");
       const tableArg = explicitTable ?? "system.query_log";
@@ -3831,17 +3882,46 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         : explicitTable
           ? undefined
           : "system";
-      const transform = queryLogSummary({
-        window: windowVal as FixedDurationInput,
-        by,
-        chdfOnly,
-        limit,
-      });
       const auth = await authFromFlags(flags, io);
       const conn = local
         ? await connectLocal({ path: chdbPathFromFlags(flags, url), ...(targetDb ? { databases: [targetDb] } : {}) })
         : await connect({ url: url!, ...(auth ? { auth } : {}), ...(targetDb ? { databases: [targetDb] } : {}) });
       try {
+        if (sealedMode) {
+          const stats = await sealedQueryStats(conn, {
+            window: windowVal as FixedDurationInput,
+            limit,
+            table: tableArg,
+            initialOnly: explicitTable ? false : true,
+          });
+          if (flags["json"] === true) {
+            io.stdout(JSON.stringify(stats, jsonReplacer, 2));
+          } else if (stats.rows.length === 0) {
+            io.stdout(`No sealed queries found in ${tableArg} for window=${windowVal}.`);
+          } else {
+            const headers = ["queryId", "hash", "requests", "rps", "p50_ms", "p95_ms", "p99_ms", "read_rows", "read_bytes", "errors"];
+            const rows = stats.rows.map((r) => [
+              r.queryId.slice(0, maxColWidth),
+              r.hash.slice(0, 12),
+              String(r.requests),
+              r.rps.toFixed(4),
+              r.p50Ms.toFixed(1),
+              r.p95Ms.toFixed(1),
+              r.p99Ms.toFixed(1),
+              String(r.totalReadRows),
+              String(r.totalReadBytes),
+              String(r.errors),
+            ]);
+            io.stdout(formatAlignedTable(headers, rows));
+          }
+          return 0;
+        }
+        const transform = queryLogSummary({
+          window: windowVal as FixedDurationInput,
+          by,
+          chdfOnly,
+          limit,
+        });
         let handle: unknown;
         try {
           handle = resolveTableTarget(conn.db as unknown as Record<string, Record<string, unknown>>, tableArg).handle;
@@ -4614,6 +4694,58 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           for (const s of result.skipped) io.stderr(`  - ${s.name}: ${s.reason}`);
         }
       }
+      return 0;
+    }
+
+    if (cmd === "dev") {
+      if (positional.length > 0) {
+        fail("E-TYPE", `chdf dev does not take positional arguments (got ${JSON.stringify(positional[0])}).`, {
+          suggestion: `Run "chdf dev --help" to see supported options.`,
+        });
+      }
+      const port = parseNonNegIntFlag(flags, "port", 8124, "dev");
+      if (port > 65_535) fail("E-TYPE", `chdf dev --port must be in 0..65535, got ${port}.`);
+      const host = strFlag(flags, "host") ?? "127.0.0.1";
+      const url = strFlag(flags, "url") ?? process.env["CHDF_URL"];
+      const auth = await authFromFlags(flags, io);
+      const pathFlag = strFlag(flags, "path");
+      const ddlFlag = strFlag(flags, "ddl");
+      const seedFlag = strFlag(flags, "seed");
+      const queriesFlag = strFlag(flags, "queries");
+      const snapshotFlag = strFlag(flags, "snapshot");
+      const handle = await startDevServer({
+        port,
+        host,
+        ...(url ? { url } : {}),
+        ...(auth ? { auth } : {}),
+        ...(pathFlag ? { path: pathFlag } : {}),
+        ...(ddlFlag ? { ddl: ddlFlag } : {}),
+        ...(seedFlag ? { seed: seedFlag } : {}),
+        ...(queriesFlag ? { queries: queriesFlag } : {}),
+        ...(snapshotFlag ? { snapshot: snapshotFlag } : {}),
+        mcp: flags["mcp"] === true,
+        watch: flags["no-watch"] !== true,
+        guard: flags["guard"] === true,
+        ...(io.signal ? { signal: io.signal } : {}),
+        log: (m) => io.stdout(m),
+        logError: (m) => io.stderr(m),
+      });
+      if (io.signal?.aborted) {
+        await handle.close();
+        return 0;
+      }
+      await new Promise<void>((resolveStop) => {
+        const finish = (): void => {
+          io.signal?.removeEventListener("abort", finish);
+          process.removeListener("SIGINT", finish);
+          process.removeListener("SIGTERM", finish);
+          resolveStop();
+        };
+        io.signal?.addEventListener("abort", finish, { once: true });
+        process.once("SIGINT", finish);
+        process.once("SIGTERM", finish);
+      });
+      await handle.close();
       return 0;
     }
 
