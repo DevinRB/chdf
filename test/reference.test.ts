@@ -1226,7 +1226,7 @@ test("reference interpreter matches pinned engine output for all dogfood queries
     if (!pinned) continue;
     const frame = question.frame();
     const plan = JSON.parse(JSON.stringify(frame.toIR())) as Plan;
-    if (/"kind":"(call|aggCall|raw|dictGet)"/.test(JSON.stringify(plan))) {
+    if (/"kind":"(call|aggCall|raw|dictGet|geo)"/.test(JSON.stringify(plan))) {
       server.add(question.id);
       continue;
     }
@@ -1267,7 +1267,7 @@ test("reference interpreter matches pinned engine output for all dogfood queries
     assert.deepEqual([...answer.unspecified, ...answer.indeterminate], open[question.id] ?? [], question.id);
     answered++;
   }
-  assert.deepEqual([...server], ["opened-weeks", "pull-issue-labels", "ci-final-parametric"]);
+  assert.deepEqual([...server], ["opened-weeks", "pull-issue-labels", "ci-final-parametric", "native-geo-h3-and-version-advisories-wave-g2"]);
   assert.equal(answered + server.size, questions.filter((q) => pinnedRows(q.id)).length);
   assert.ok(answered >= 13, `${answered} questions answer`);
 });
