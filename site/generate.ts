@@ -938,9 +938,9 @@ export async function generateDocs(): Promise<{
 
   const budgetsMd = readFileSync(resolve(ROOT, "BUDGETS.md"), "utf8");
   const budgetBytes = parseBudgetBytes(budgetsMd);
-  const coreTypicalKb = formatKb(budgetBytes.get("core.typical.gzip"), "305.4 kB");
-  const coreFullKb = formatKb(budgetBytes.get("core.gzip"), "448.6 kB");
-  const sealedKb = formatKb(budgetBytes.get("sealed.gzip"), "49.4 kB");
+  const coreTypicalKb = formatKb(budgetBytes.get("core.typical.gzip"), "324.2 kB");
+  const coreFullKb = formatKb(budgetBytes.get("core.gzip"), "498.5 kB");
+  const sealedKb = formatKb(budgetBytes.get("sealed.gzip"), "57.5 kB");
   const serverVersionsLabel = readServerVersionsLabel();
   const surfaceMembers = readFileSync(resolve(ROOT, "dogfood/golden/surface.txt"), "utf8")
     .split("\n")

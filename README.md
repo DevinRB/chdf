@@ -27,7 +27,7 @@ Typed data models and analytics over ClickHouse in TypeScript and JavaScript.
   byCounty.pipe(rollup({ by: ["type"] })); // recomputes sum(price) / count(), not avg(avgPrice)
   ```
 
-`0.4.0-beta.1` · beta · zero runtime dependencies · Node 22.18+ and browsers · [Documentation](https://devinrb.github.io/chdf/) · [`llms.txt`](https://devinrb.github.io/chdf/llms.txt) · [Interactive Playground](https://devinrb.github.io/chdf/play/) · [S3, R2, S3 Tables & Iceberg Guide](docs/object-storage-and-iceberg.md)
+`0.5.0-beta.0` · beta · zero runtime dependencies · Node 22.18+ and browsers · [Documentation](https://devinrb.github.io/chdf/) · [`llms.txt`](https://devinrb.github.io/chdf/llms.txt) · [Interactive Playground](https://devinrb.github.io/chdf/play/) · [S3, R2, S3 Tables & Iceberg Guide](docs/object-storage-and-iceberg.md)
 
 ```bash
 npm install @chdf/chdf
@@ -289,7 +289,7 @@ The Playground also supports an offline snapshot mode with zero external network
 Engine tests, dogfood queries, the type table, and differential tests comparing the compiler against a reference interpreter run on every commit using embedded ClickHouse, and weekly (plus on-demand branch dispatch) over HTTP against baseline LTS and latest ClickHouse server containers under each settings profile ([`nightly.yml`](.github/workflows/nightly.yml), spec §14). The table below is generated from the recorded matrix and verified by tests; cells report observed results ("not run" means that profile has not been executed yet).
 
 <!-- support: generated from test/support.json by `npm run support`. Do not edit by hand. -->
-| Settings profile | Embedded (chdb)<br>26.11.1.1 | 26.8 LTS (baseline)<br>26.8.75.5 | Newest release<br>26.12.6.9 |
+| Settings profile | Embedded (chdb)<br>26.11.1.1 | 26.8 LTS (baseline)<br>26.8.81.5 | Newest release<br>26.12.13.5 |
 | :-- | :-- | :-- | :-- |
 | server defaults | pass | pass | pass |
 | `aggregate_functions_null_for_empty=0` | not run | pass | pass |
@@ -305,8 +305,8 @@ Engine tests, dogfood queries, the type table, and differential tests comparing 
 | `compatibility=25.5` | not run | pass | pass |
 
 - **Embedded (chdb)**: run on every commit, by `npm run gates`.
-- **26.8 LTS (baseline)**: run on 2026-12-24 [by the nightly workflow](https://github.com/DevinRB/chdf/actions/runs/51687161898).
-- **Newest release**: run on 2026-12-24 [by the nightly workflow](https://github.com/DevinRB/chdf/actions/runs/51687161898).
+- **26.8 LTS (baseline)**: run on 2026-12-31 [by the nightly workflow](https://github.com/DevinRB/chdf/actions/runs/52959885079).
+- **Newest release**: run on 2026-12-31 [by the nightly workflow](https://github.com/DevinRB/chdf/actions/runs/52959885079).
 <!-- /support -->
 
 ## Development
