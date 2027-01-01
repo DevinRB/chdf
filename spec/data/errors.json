@@ -193,6 +193,18 @@
     "A-ROLE-DERIVED": {
       "when": "Reduction over a single-measure expression transformed with constants, negation, abs, rounding, or fillNull whose bare column would violate `E-ROLE` (§8.1)",
       "fix": "Aggregate the bare column according to its measure role and group or pin companion columns (such as currencyColumn), or transform after aggregating; clear the role with withRoles({ measures: [[col, { kind: \"none\" }]] }) if intended."
+    },
+    "A-FEDERATED-JOIN": {
+      "when": "Join combines heterogeneous remote/external sources (or remote + local ClickHouse) without semi-join or pre-aggregation (§13)",
+      "fix": "Pre-aggregate or filter the remote side, or use semiJoin/antiJoin before joining across heterogeneous external or local sources."
+    },
+    "A-REMOTE-PUSHDOWN": {
+      "when": "Filter over a federated `postgresql`, `mysql`, or `sqlite` source uses an expression ClickHouse cannot push down (§13)",
+      "fix": "Replace ClickHouse-specific functions or expressions with simple column comparisons (eq, ne, lt, lte, gt, gte, isIn, isNull) so ClickHouse can push the predicate down to the remote database."
+    },
+    "A-HIVE-PRUNING-MISSED": {
+      "when": "Hive-partitioned S3/R2/URL or Iceberg/Delta Lake source scanned without partition pruning enabled or without a pruning filter (§13)",
+      "fix": "Enable hivePartitioning: true (use_hive_partitioning = 1) or partitionPruning: true (use_iceberg_partition_pruning = 1) and add a filter predicate on the partition column."
     }
   }
 }

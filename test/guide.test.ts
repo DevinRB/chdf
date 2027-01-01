@@ -106,7 +106,7 @@ test("§3.2: guide() lists every law and semantic rule verbatim from LAWS.md", (
 
 test("§3.2: guide() documents every error and advisory code in errors.json with trigger and fix", () => {
   const { codes } = file<ErrorsFile>("errors.json");
-  assert.equal(Object.keys(codes).length, 48);
+  assert.equal(Object.keys(codes).length, 51);
   for (const [code, entry] of Object.entries(codes)) {
     const line = under("Codes").find((l) => l.startsWith(`${code}. `));
     assert.ok(line?.includes(entry.when) && line.endsWith(` Fix: ${entry.fix}`), `${code}: ${line}`);
@@ -328,6 +328,7 @@ test("§3.2: chdf/guide exports are isolated from core chdf", () => {
     "./mcp": { types: "./dist/mcp.d.ts", import: "./dist/mcp.js", default: "./dist/mcp.js" },
     "./ddl": { types: "./dist/ddl.d.ts", import: "./dist/ddl.js", default: "./dist/ddl.js" },
     "./react": { types: "./dist/react.d.ts", import: "./dist/react.js", default: "./dist/react.js" },
+    "./parquet": { types: "./dist/parquet.d.ts", import: "./dist/parquet.js", default: "./dist/parquet.js" },
   });
   assert.deepEqual(Object.keys(entry).sort(), ["functionDocs", "guide", "help", "lookupDoc", "searchDocs"]);
   for (const name of ["guide", "functionDocs", "lookupDoc", "searchDocs", "help"]) {

@@ -32,7 +32,7 @@ import { buildPullQueries, compileTableFilter, diffCatalogs, formatCatalogDiff, 
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
 import { pruneHashes, seal, sealedTypesOf, type SealableQuery } from "./seal.ts";
 import { signManifestAsync } from "./sealed.ts";
-import { deltaLakeExpr, detectFileFormat, fileExpr, icebergExpr, openSource, r2Expr, s3Expr, snapshotFromSource, sqliteExpr, urlExpr, type SourceDescriptor } from "./sources.ts";
+import { deltaLakeExpr, detectFileFormat, fileExpr, icebergExpr, openSource, pullIcebergRestCatalog, r2Expr, s3Expr, snapshotFromSource, sqliteExpr, urlExpr, type SourceDescriptor } from "./sources.ts";
 import { COMPILER_VERSION } from "./sql.ts";
 import { concatBytes, createDirectTransport } from "./transport.ts";
 import { ANY, t } from "./types.ts";
@@ -173,7 +173,7 @@ const ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
   doctor: ["help", "url", "local", "path", "json", ...AUTH_FLAGS],
   info: ["help", "snapshot", "url", "local", "path", ...SOURCE_FLAGS, "db", "databases", "table", "json", ...AUTH_FLAGS],
   describe: ["help", "url", "local", "path", ...SOURCE_FLAGS, "table", "snapshot", "db", "databases", "columns", "top", "exact", "scan", "window", "json", ...AUTH_FLAGS],
-  pull: ["help", "url", "local", "path", ...SOURCE_FLAGS, ...REMOTE_PULL_FLAGS, "ddl", "db", "databases", "table", "exclude", "overlay", "profile", "profile-rows", "out", "types", "no-types", "types-dir", "module", "type-name", "contracts", "now", "no-stats", "no-docs", "merge", "watch", "check", "json", ...AUTH_FLAGS],
+  pull: ["help", "url", "local", "path", ...SOURCE_FLAGS, ...REMOTE_PULL_FLAGS, "iceberg-rest", "warehouse", "env", "namespace", "prefix", "ddl", "db", "databases", "table", "exclude", "overlay", "profile", "profile-rows", "out", "types", "no-types", "types-dir", "module", "type-name", "contracts", "now", "no-stats", "no-docs", "merge", "watch", "check", "json", ...AUTH_FLAGS],
   diff: ["help", "fail-on-diff", "json"],
   migrate: ["help", "from", "to", "url", "local", "path", "db", "databases", "apply", "allow-destructive", "json", ...AUTH_FLAGS],
   seed: ["help", "catalog", "url", "local", "path", "database", "db", "dry-run", "json", ...AUTH_FLAGS],
@@ -1755,7 +1755,7 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
     "  chdf eval ./eval/queries.ts --require-causal --json",
   ].join("\n"),
   pull: [
-    "Usage: chdf pull (--url <url> | --local [--path <dir>] | --ddl <schema.sql> | --file <path> | --s3 <url> | --r2 <url|r2://...> | --gcs <url|gs://...> | --iceberg <url> | --delta-lake <url> | --source-url <url>) [--format <fmt>] [--compression <c>] [--sqlite-table <t>] [--named-collection <name> | --nosign] [--db <d1,d2>] [--table <pat1,pat2>] [--exclude <pat1,pat2>] [--overlay <overlay.json>] [--profile] [--profile-rows <n>] [--out <catalog.json>] [--types <catalog.d.ts> | --no-types | --types-dir <dir>] [--module <catalog.ts>] [--type-name <name>] [--contracts <pkg>] [--now <iso>] [--no-stats] [--no-docs] [--merge] [--watch [ms]] [--check] [--json]",
+    "Usage: chdf pull (--url <url> | --local [--path <dir>] | --ddl <schema.sql> | --file <path> | --iceberg-rest <url> [--warehouse <w>] [--token <t> | --env <VAR>] [--namespace <ns>] [--prefix <p>] | --s3 <url> | --r2 <url|r2://...> | --gcs <url|gs://...> | --iceberg <url> | --delta-lake <url> | --source-url <url>) [--format <fmt>] [--compression <c>] [--sqlite-table <t>] [--named-collection <name> | --nosign] [--db <d1,d2>] [--table <pat1,pat2>] [--exclude <pat1,pat2>] [--overlay <overlay.json>] [--profile] [--profile-rows <n>] [--out <catalog.json>] [--types <catalog.d.ts> | --no-types | --types-dir <dir>] [--module <catalog.ts>] [--type-name <name>] [--contracts <pkg>] [--now <iso>] [--no-stats] [--no-docs] [--merge] [--watch [ms]] [--check] [--json]",
     "",
     "Pull table schemas, domains, constraints, dictionaries, parameterized views, and optional",
     "bounded column observations into a `CatalogSnapshot` (`catalog.json`) and static `.d.ts`",
@@ -2583,10 +2583,11 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
       const fileFlag = strFlag(flags, "file");
       const ddlFlag = strFlag(flags, "ddl");
+      const icebergRestFlag = strFlag(flags, "iceberg-rest");
       const remoteSource = remoteSourceFromFlags(flags);
-      const sourceCount = (fileFlag ? 1 : 0) + (ddlFlag ? 1 : 0) + (remoteSource ? 1 : 0);
+      const sourceCount = (fileFlag ? 1 : 0) + (ddlFlag ? 1 : 0) + (icebergRestFlag ? 1 : 0) + (remoteSource ? 1 : 0);
       if (sourceCount > 1) {
-        fail("E-TYPE", "chdf pull accepts only one source mode (--file, --ddl, or one remote source flag) at a time.");
+        fail("E-TYPE", "chdf pull accepts only one source mode (--file, --ddl, --iceberg-rest, or one remote source flag) at a time.");
       }
       const explicitUrl = strFlag(flags, "url");
       const explicitLocal = flags["local"] === true;
@@ -2601,10 +2602,18 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           fail("E-TYPE", "chdf pull --ddl does not support --format, --compression, --sqlite-table, --named-collection, or --nosign.");
         }
       }
-      const url = explicitUrl ?? (!fileFlag && !ddlFlag && !explicitLocal ? process.env["CHDF_URL"] : undefined);
-      const local = !ddlFlag && (isLocalTarget(flags, url) || (Boolean(fileFlag || remoteSource) && !url));
-      if (!ddlFlag && !local && !url && !fileFlag && !remoteSource) {
-        fail("E-TYPE", "chdf pull requires --url <url> (or CHDF_URL), --local, --ddl <schema.sql>, --file <path>, or a remote source flag (--s3, --r2, --gcs, --iceberg, --delta-lake, --source-url).");
+      if (icebergRestFlag) {
+        if (explicitUrl || explicitLocal || flags["path"] !== undefined) {
+          fail("E-TYPE", "chdf pull --iceberg-rest is serverless and cannot be combined with --url, --local, or --path.");
+        }
+        if (flags["token"] !== undefined && flags["env"] !== undefined) {
+          fail("E-TYPE", "chdf pull --iceberg-rest cannot combine --token and --env.");
+        }
+      }
+      const url = explicitUrl ?? (!fileFlag && !ddlFlag && !icebergRestFlag && !explicitLocal ? process.env["CHDF_URL"] : undefined);
+      const local = !ddlFlag && !icebergRestFlag && (isLocalTarget(flags, url) || (Boolean(fileFlag || remoteSource) && !url));
+      if (!ddlFlag && !icebergRestFlag && !local && !url && !fileFlag && !remoteSource) {
+        fail("E-TYPE", "chdf pull requires --url <url> (or CHDF_URL), --local, --ddl <schema.sql>, --file <path>, --iceberg-rest <url>, or a remote source flag (--s3, --r2, --gcs, --iceberg, --delta-lake, --source-url).");
       }
 
       const asJson = flags["json"] === true;
@@ -2814,6 +2823,40 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
             snapshot,
             [],
             `Parsed DDL ${basename(ddlFlag)} (${snapshot.tables.length} table(s), ${snapshot.dictionaries.length} dictionary(ies))`,
+            "",
+            emitUnchanged,
+          );
+        }
+
+        if (icebergRestFlag) {
+          const envVar = strFlag(flags, "env");
+          let token = strFlag(flags, "token");
+          if (envVar) {
+            const val = process.env[envVar];
+            if (!val) fail("E-UNBOUND", `Environment variable ${JSON.stringify(envVar)} is not set or empty for --iceberg-rest.`);
+            token = val;
+          }
+          const namespaces = multiStrFlag(multiFlags, "namespace")
+            .flatMap((raw) => raw.split(",").map((s) => s.trim()).filter(Boolean));
+          const dbList = dbListFromFlags(multiFlags);
+          if (dbList && dbList.length > 1) {
+            fail("E-TYPE", "chdf pull --iceberg-rest accepts a single --db override, not multiple databases.");
+          }
+          const warehouse = strFlag(flags, "warehouse");
+          const prefix = strFlag(flags, "prefix");
+          const snapshot = await pullIcebergRestCatalog({
+            url: icebergRestFlag,
+            ...(warehouse !== undefined ? { warehouse } : {}),
+            ...(prefix !== undefined ? { prefix } : {}),
+            ...(token !== undefined ? { token } : {}),
+            ...(namespaces.length > 0 ? { namespaces } : {}),
+            ...(dbList?.[0] ? { database: dbList[0] } : {}),
+            pulledAt,
+          });
+          return finishPull(
+            snapshot,
+            [],
+            `Pulled Iceberg REST catalog (${snapshot.tables.length} table(s))`,
             "",
             emitUnchanged,
           );

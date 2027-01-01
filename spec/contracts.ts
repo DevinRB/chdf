@@ -6076,7 +6076,10 @@ export type AdvisoryCode =
   | "A-SAMPLE-NO-KEY" // sample() scans a catalog table whose snapshot records no SAMPLE BY key (§5.2, §13, decision 0193)
   | "A-ROLLUP-DROPPED" // rollup() omitted numeric columns without a measure role (§8.1, §13, decision 0198)
   | "A-DECIMAL-SCALE" // decimal division keeps fewer than 4 decimal places (S13, §13, decision 0199)
-  | "A-ROLE-DERIVED"; // reduction over a single-measure derived expression whose bare column would violate E-ROLE (§8.1, §13, decision 0201)
+  | "A-ROLE-DERIVED" // reduction over a single-measure derived expression whose bare column would violate E-ROLE (§8.1, §13, decision 0201)
+  | "A-FEDERATED-JOIN" // join across heterogeneous remote/external and/or local sources without semi/pre-aggregation (§13, decision 0246)
+  | "A-REMOTE-PUSHDOWN" // non-pushdownable predicate/expression over a federated postgres/mysql/sqlite source (§13, decision 0246)
+  | "A-HIVE-PRUNING-MISSED"; // Hive-partitioned S3/R2 or Iceberg/Delta Lake source scanned without pruning filter or setting (§13, decision 0246)
 
 /** Advisories never throw. */
 export interface Advisory {

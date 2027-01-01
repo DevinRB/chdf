@@ -46,5 +46,8 @@
   "A-VIEW-SCAN": "Query the underlying MergeTree/materialized target table directly, or materialize the view (e.g. via a Refreshable Materialized View) before running recurring scans.",
   "A-ROLLUP-DROPPED": "Declare measure roles with withRoles({ measures }) or catalog annotations, or include them in by or use summarize() with explicit reductions.",
   "A-DECIMAL-SCALE": "Cast the dividend to Float64 or a wider Decimal such as .cast(t.Decimal(18, 6)) before calling div().",
-  "A-ROLE-DERIVED": "Aggregate the bare column according to its measure role and group or pin companion columns (such as currencyColumn), or transform after aggregating; clear the role with withRoles({ measures: [[col, { kind: \"none\" }]] }) if intended."
+  "A-ROLE-DERIVED": "Aggregate the bare column according to its measure role and group or pin companion columns (such as currencyColumn), or transform after aggregating; clear the role with withRoles({ measures: [[col, { kind: \"none\" }]] }) if intended.",
+  "A-FEDERATED-JOIN": "Pre-aggregate or filter the remote side, or use semiJoin/antiJoin before joining across heterogeneous external or local sources.",
+  "A-REMOTE-PUSHDOWN": "Replace ClickHouse-specific functions or expressions with simple column comparisons (eq, ne, lt, lte, gt, gte, isIn, isNull) so ClickHouse can push the predicate down to the remote database.",
+  "A-HIVE-PRUNING-MISSED": "Enable hivePartitioning: true (use_hive_partitioning = 1) or partitionPruning: true (use_iceberg_partition_pruning = 1) and add a filter predicate on the partition column."
 }

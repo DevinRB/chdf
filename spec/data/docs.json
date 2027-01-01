@@ -1961,6 +1961,26 @@
       "summary": "Construct a typed ClickHouse JSON(SHARED ...) column TypeSpec with L8-validated shared subcolumn paths (`@chdf/chdf/ddl`, decision 0245).",
       "signature": "json({ shared?, maxDynamicPaths?, maxDynamicTypes?, skip? }?)",
       "example": "json({ shared: { a: t.UInt64 } })"
+    },
+    "basin": {
+      "summary": "Reference a table in Cloudflare Basin Catalog (formerly R2 Data Catalog) with L8 account/bucket checks (`@chdf/chdf/sources`, decision 0246).",
+      "signature": "basin(conn?, { accountId, bucket, namespace, table, database?, columns? })",
+      "example": "basin({ accountId: \"acc\", bucket: \"lake\", namespace: \"core\", table: \"events\" })"
+    },
+    "basinCatalogEndpoint": {
+      "summary": "Build the canonical Cloudflare Basin Catalog Iceberg REST endpoint URL (`@chdf/chdf/sources`, decision 0246).",
+      "signature": "basinCatalogEndpoint(accountId, bucket)",
+      "example": "basinCatalogEndpoint(\"acc\", \"lake\")"
+    },
+    "basinCatalogDDL": {
+      "summary": "Generate ClickHouse `CREATE DATABASE ... ENGINE = DataLakeCatalog(...)` DDL for Cloudflare Basin Catalog (`@chdf/chdf/sources`, decision 0246).",
+      "signature": "basinCatalogDDL({ database, accountId, bucket, namedCollection?, token?, warehouse? })",
+      "example": "basinCatalogDDL({ database: \"lake\", accountId: \"acc\", bucket: \"b\", namedCollection: \"r2_cat\" })"
+    },
+    "pullIcebergRestCatalog": {
+      "summary": "Pull a validated `CatalogSnapshot` from any Apache Iceberg REST catalog via Bearer, OAuth2, or WebCrypto AWS SigV4 (`@chdf/chdf/sources`, decision 0246).",
+      "signature": "pullIcebergRestCatalog({ url, warehouse?, prefix?, namespaces?, database?, auth?, token?, fetch? })",
+      "example": "await pullIcebergRestCatalog({ url: \"https://catalog.example.com\", token })"
     }
   }
 }

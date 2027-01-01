@@ -41,7 +41,7 @@ import {
   type ModuleOfOptions,
   type PullTypesOptions,
 } from "./pull.ts";
-import { quote, registerSafeSourceNode, registerSourceSettings, registerStaticKeyNode, type Col } from "./sql.ts";
+import { quote, registerSafeSourceNode, registerSourceMeta, registerSourceSettings, registerStaticKeyNode, type Col } from "./sql.ts";
 import {
   convertJsonSchemaField,
   enumSpecFromStrings,
@@ -1118,6 +1118,8 @@ function isConnection(value: unknown): value is AnyConnection {
   );
 }
 
+const HIVE_PATTERN_RE = /\/[A-Za-z_][A-Za-z0-9_]*=(?:\*|\{[^}]+\}|[^/?#'"]+)/;
+
 function buildSourceRawQuery(source: SourceDescriptor, projectedVirtuals: readonly string[]): PlanNode {
   const projection =
     projectedVirtuals.length > 0 ? `*, ${projectedVirtuals.map((name) => quote(name)).join(", ")}` : "*";
@@ -1130,6 +1132,14 @@ function buildSourceRawQuery(source: SourceDescriptor, projectedVirtuals: readon
   if (source.settings && source.settings.length > 0) {
     registerSourceSettings(node, source.settings);
   }
+  const hasHiveSetting = source.settings?.some(([k, v]) => k === "use_hive_partitioning" && v === "1") ?? false;
+  const icebergPruningSetting = source.settings?.find(([k]) => k === "use_iceberg_partition_pruning")?.[1];
+  registerSourceMeta(node, {
+    kind: source.kind,
+    hivePartitioned: HIVE_PATTERN_RE.test(source.sql),
+    useHivePartitioning: hasHiveSetting,
+    ...(source.kind === "icebergS3" ? { useIcebergPruning: icebergPruningSetting !== "0" && icebergPruningSetting !== undefined } : {}),
+  });
   if (source.hasStaticKeys || source.advisory === INLINE_CREDENTIAL_ADVISORY) {
     registerStaticKeyNode(node);
   } else if (SAFE_SEAL_DESCRIPTORS.has(source)) {
@@ -2135,4 +2145,547 @@ export function fromStandardSchema<S extends Schema = DynamicSchema>(
     cols as never,
     opts.roles ? ({ roles: opts.roles } as never) : undefined,
   ) as unknown as Frame<S>;
+}
+
+// ---- Cloudflare Basin Catalog & Serverless Iceberg REST Pull (ADR 0246) -----
+
+export interface BasinCatalogOptions<Spec extends SchemaSpec | undefined = undefined> extends OpenSourceOptions<Spec> {
+  /** Cloudflare account ID (forms `https://catalog.cloudflarestorage.com/<accountId>/<bucket>`). */
+  readonly accountId: string;
+  /** R2 bucket name registered with Cloudflare Basin Catalog (formerly R2 Data Catalog). */
+  readonly bucket: string;
+  /** Iceberg namespace within the catalog. */
+  readonly namespace: string;
+  /** Table name within the namespace. */
+  readonly table: string;
+  /** Optional mounted ClickHouse `DataLakeCatalog` database name (defaults to sanitized `bucket`). */
+  readonly database?: string;
+  /** Emit three-part `` `database`.`namespace`.`table` `` when `enable_table_namespaces = 1`. */
+  readonly enableTableNamespaces?: boolean;
+}
+
+export interface BasinCatalogDDLOptions {
+  /** ClickHouse database name to create. */
+  readonly database: string;
+  /** Cloudflare account ID. */
+  readonly accountId: string;
+  /** R2 bucket name registered with Cloudflare Basin Catalog. */
+  readonly bucket: string;
+  /** ClickHouse named collection holding the REST token (recommended over inline secrets). */
+  readonly namedCollection?: string;
+  /** Optional inline catalog bearer token (triggers redaction advisory; prefer `namedCollection`). */
+  readonly token?: string;
+  /** Optional custom warehouse identifier (defaults to `<accountId>_<bucket>`). */
+  readonly warehouse?: string;
+}
+
+/** Build the canonical Cloudflare Basin Catalog (formerly R2 Data Catalog) Iceberg REST endpoint URL. */
+export function basinCatalogEndpoint(accountId: string, bucket: string): string {
+  const cleanAccount = checkCleanText(accountId, "accountId");
+  if (!SAFE_R2_ACCOUNT.test(cleanAccount)) {
+    fail("E-NAME", `Invalid Cloudflare Basin accountId ${JSON.stringify(cleanAccount)}.`);
+  }
+  const cleanBucket = checkCleanText(bucket, "bucket");
+  if (!SAFE_BUCKET.test(cleanBucket)) {
+    fail("E-NAME", `Invalid Cloudflare Basin bucket ${JSON.stringify(cleanBucket)}.`);
+  }
+  return `https://catalog.cloudflarestorage.com/${cleanAccount}/${cleanBucket}`;
+}
+
+/**
+ * Generate ClickHouse `CREATE DATABASE ... ENGINE = DataLakeCatalog(...)` DDL for
+ * Cloudflare Basin Catalog (formerly R2 Data Catalog).
+ */
+export function basinCatalogDDL(options: BasinCatalogDDLOptions): string {
+  const opts = requireOptionsObject<BasinCatalogDDLOptions>(options, "basinCatalogDDL");
+  const db = quote(checkCleanText(opts.database, "database"));
+  const endpoint = basinCatalogEndpoint(opts.accountId, opts.bucket);
+  const warehouse = opts.warehouse !== undefined ? checkCleanText(opts.warehouse, "warehouse") : `${opts.accountId}_${opts.bucket}`;
+  const args = [sqlQuote(endpoint, "basin endpoint")];
+  if (opts.namedCollection !== undefined && opts.token !== undefined) {
+    fail("E-TYPE", "basinCatalogDDL() cannot combine `namedCollection` and inline `token`.");
+  }
+  if (opts.namedCollection !== undefined) {
+    return [
+      `CREATE DATABASE ${db}`,
+      `ENGINE = DataLakeCatalog(${args[0]}, ${safeIdent(opts.namedCollection, "namedCollection")})`,
+      "SETTINGS",
+      "    catalog_type = 'rest',",
+      `    warehouse = ${sqlQuote(warehouse, "warehouse")};`,
+    ].join("\n");
+  }
+  if (opts.token !== undefined) {
+    args.push(sqlQuote(opts.token, "token"));
+  }
+  return [
+    `CREATE DATABASE ${db}`,
+    `ENGINE = DataLakeCatalog(${args.join(", ")})`,
+    "SETTINGS",
+    "    catalog_type = 'rest',",
+    `    warehouse = ${sqlQuote(warehouse, "warehouse")};`,
+  ].join("\n");
+}
+
+function defaultBasinDbName(bucket: string): string {
+  const clean = bucket.replace(/[^A-Za-z0-9_]+/g, "_").replace(/^_+|_+$/g, "") || "basin";
+  return /^[A-Za-z_]/.test(clean) ? clean : `b_${clean}`;
+}
+
+/**
+ * Reference a table inside Cloudflare Basin Catalog (formerly R2 Data Catalog) mounted via
+ * ClickHouse `DataLakeCatalog`. Validates `accountId` and `bucket` with L8 rules; pure L10 offline
+ * with 1 argument or async connected with `(conn, options)`.
+ */
+export function basin<S extends Schema = DynamicSchema>(
+  options: BasinCatalogOptions<undefined>,
+): Frame<S>;
+export function basin<Spec extends SchemaSpec>(
+  options: BasinCatalogOptions<Spec> & { readonly columns: Spec },
+): Frame<SchemaOfSpec<Spec>>;
+export function basin<S extends Schema = DynamicSchema>(
+  conn: AnyConnection,
+  options: BasinCatalogOptions<undefined>,
+): Promise<Frame<S>>;
+export function basin<Spec extends SchemaSpec>(
+  conn: AnyConnection,
+  options: BasinCatalogOptions<Spec> & { readonly columns: Spec },
+): Promise<Frame<SchemaOfSpec<Spec>>>;
+export function basin(
+  connOrOptions: AnyConnection | BasinCatalogOptions<SchemaSpec | undefined>,
+  maybeOptions?: BasinCatalogOptions<SchemaSpec | undefined>,
+): unknown {
+  const isConn = isConnection(connOrOptions);
+  const rawOpts = requireOptionsObject<BasinCatalogOptions<SchemaSpec | undefined>>(
+    isConn ? maybeOptions : connOrOptions,
+    "basin",
+  );
+  // Validate Cloudflare accountId + bucket eagerly (L8).
+  basinCatalogEndpoint(rawOpts.accountId, rawOpts.bucket);
+  const catalogOpts: CatalogTableOptions<SchemaSpec | undefined> = {
+    database: rawOpts.database ?? defaultBasinDbName(rawOpts.bucket),
+    namespace: rawOpts.namespace,
+    table: rawOpts.table,
+    ...(rawOpts.enableTableNamespaces !== undefined ? { enableTableNamespaces: rawOpts.enableTableNamespaces } : {}),
+    ...(rawOpts.columns !== undefined ? { columns: rawOpts.columns } : {}),
+    ...(rawOpts.signal !== undefined ? { signal: rawOpts.signal } : {}),
+  };
+  return isConn
+    ? openS3TablesFrame(connOrOptions, catalogOpts, "basin")
+    : buildS3TablesFrameOffline(catalogOpts, "basin");
+}
+
+// ---- Serverless Apache Iceberg REST Catalog pull ----------------------------
+
+export type IcebergRestAuth =
+  | { readonly kind: "none" }
+  | { readonly kind: "bearer"; readonly token: string }
+  | {
+      readonly kind: "oauth2";
+      readonly clientId: string;
+      readonly clientSecret: string;
+      readonly tokenUrl?: string;
+      readonly scope?: string;
+    }
+  | {
+      readonly kind: "sigv4";
+      readonly region: string;
+      readonly accessKeyId: string;
+      readonly secretAccessKey: string;
+      readonly sessionToken?: string;
+      readonly service?: string;
+    };
+
+export interface PullIcebergRestOptions {
+  /** Base URL of the Apache Iceberg REST catalog (e.g. `https://catalog.cloudflarestorage.com/<acc>/<bucket>`). */
+  readonly url: string;
+  /** Optional warehouse parameter passed to `/v1/config?warehouse=...`. */
+  readonly warehouse?: string;
+  /** Optional route prefix overriding `/v1/config` `defaults.prefix` / `overrides.prefix`. */
+  readonly prefix?: string;
+  /** Optional namespace allowlist (supports dot-separated multi-level names like `"prod.finance"`). */
+  readonly namespaces?: readonly string[];
+  /** Optional override for `TableInfo.database` (defaults to namespace joined with `"_"`). */
+  readonly database?: string;
+  /** Authentication configuration (`bearer`, `oauth2`, `sigv4`, or `none`). */
+  readonly auth?: IcebergRestAuth;
+  /** Convenience shorthand for `{ kind: "bearer", token }`. */
+  readonly token?: string;
+  /** Optional extra HTTP headers. */
+  readonly headers?: Readonly<Record<string, string>>;
+  /** Custom `fetch` implementation for testing or custom transports. */
+  readonly fetch?: typeof globalThis.fetch;
+  /** Optional AbortSignal. */
+  readonly signal?: AbortSignal;
+  /** Deterministic ISO-8601 `pulledAt` timestamp. */
+  readonly pulledAt?: string;
+  /** Optional deterministic timestamp override for AWS SigV4 signing. */
+  readonly now?: Date;
+}
+
+const utf8Enc = /* @__PURE__ */ new TextEncoder();
+
+function toHex(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let out = "";
+  for (let i = 0; i < bytes.byteLength; i++) out += bytes[i]!.toString(16).padStart(2, "0");
+  return out;
+}
+
+async function webSha256Hex(input: string | Uint8Array): Promise<string> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) fail("E-CAPABILITY", "WebCrypto `crypto.subtle` is required for AWS SigV4 signing.");
+  const data = typeof input === "string" ? utf8Enc.encode(input) : input;
+  const copy = new Uint8Array(data.byteLength);
+  copy.set(data);
+  return toHex(await subtle.digest("SHA-256", copy));
+}
+
+async function webHmacSha256(key: string | ArrayBuffer, message: string): Promise<ArrayBuffer> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) fail("E-CAPABILITY", "WebCrypto `crypto.subtle` is required for AWS SigV4 signing.");
+  const rawKey = typeof key === "string" ? utf8Enc.encode(key) : new Uint8Array(key);
+  const keyCopy = new Uint8Array(rawKey.byteLength);
+  keyCopy.set(rawKey);
+  const cryptoKey = await subtle.importKey("raw", keyCopy, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const msgCopy = utf8Enc.encode(message);
+  return subtle.sign("HMAC", cryptoKey, msgCopy);
+}
+
+function formatAmzDate(now: Date): { readonly amzDate: string; readonly dateStamp: string } {
+  const iso = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
+  return { amzDate: iso, dateStamp: iso.slice(0, 8) };
+}
+
+function encodeRfc3986(str: string): string {
+  return encodeURIComponent(str).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+async function signAwsSigV4(
+  method: string,
+  targetUrl: string,
+  headers: Headers,
+  body: string,
+  auth: Extract<IcebergRestAuth, { readonly kind: "sigv4" }>,
+  now: Date,
+): Promise<void> {
+  const parsed = new URL(targetUrl);
+  const service = auth.service ?? (/(^|\.)s3tables\./i.test(parsed.hostname) ? "s3tables" : "execute-api");
+  const { amzDate, dateStamp } = formatAmzDate(now);
+  const payloadHash = await webSha256Hex(body);
+
+  headers.set("host", parsed.host);
+  headers.set("x-amz-date", amzDate);
+  headers.set("x-amz-content-sha256", payloadHash);
+  if (auth.sessionToken) headers.set("x-amz-security-token", auth.sessionToken);
+
+  const canonicalHeadersList: [string, string][] = [];
+  headers.forEach((val, key) => {
+    canonicalHeadersList.push([key.toLowerCase(), val.trim().replace(/\s+/g, " ")]);
+  });
+  canonicalHeadersList.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const canonicalHeaders = canonicalHeadersList.map(([k, v]) => `${k}:${v}\n`).join("");
+  const signedHeaders = canonicalHeadersList.map(([k]) => k).join(";");
+
+  const canonicalUri = parsed.pathname
+    .split("/")
+    .map((seg) => encodeRfc3986(decodeURIComponent(seg)))
+    .join("/");
+
+  const queryPairs: [string, string][] = [];
+  parsed.searchParams.forEach((v, k) => {
+    queryPairs.push([encodeRfc3986(k), encodeRfc3986(v)]);
+  });
+  queryPairs.sort(([ak, av], [bk, bv]) => (ak !== bk ? (ak < bk ? -1 : 1) : av < bv ? -1 : av > bv ? 1 : 0));
+  const canonicalQuery = queryPairs.map(([k, v]) => `${k}=${v}`).join("&");
+
+  const canonicalRequest = [
+    method.toUpperCase(),
+    canonicalUri || "/",
+    canonicalQuery,
+    canonicalHeaders,
+    signedHeaders,
+    payloadHash,
+  ].join("\n");
+
+  const credentialScope = `${dateStamp}/${auth.region}/${service}/aws4_request`;
+  const stringToSign = [
+    "AWS4-HMAC-SHA256",
+    amzDate,
+    credentialScope,
+    await webSha256Hex(canonicalRequest),
+  ].join("\n");
+
+  const kDate = await webHmacSha256(`AWS4${auth.secretAccessKey}`, dateStamp);
+  const kRegion = await webHmacSha256(kDate, auth.region);
+  const kService = await webHmacSha256(kRegion, service);
+  const kSigning = await webHmacSha256(kService, "aws4_request");
+  const signature = toHex(await webHmacSha256(kSigning, stringToSign));
+
+  headers.set(
+    "Authorization",
+    `AWS4-HMAC-SHA256 Credential=${auth.accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
+  );
+}
+
+interface IcebergField {
+  readonly id?: number;
+  readonly name: string;
+  readonly required?: boolean;
+  readonly type: unknown;
+  readonly doc?: string;
+}
+
+function mapIcebergType(rawType: unknown): { readonly dtype: ChDtype; readonly typeText: string } {
+  if (typeof rawType === "string") {
+    const tLow = rawType.trim().toLowerCase();
+    if (tLow === "boolean") return { dtype: { kind: "bool" }, typeText: "Bool" };
+    if (tLow === "int") return { dtype: { kind: "int", bits: 32, signed: true }, typeText: "Int32" };
+    if (tLow === "long") return { dtype: { kind: "int", bits: 64, signed: true }, typeText: "Int64" };
+    if (tLow === "float") return { dtype: { kind: "float", bits: 32 }, typeText: "Float32" };
+    if (tLow === "double") return { dtype: { kind: "float", bits: 64 }, typeText: "Float64" };
+    if (tLow === "date") return { dtype: { kind: "date", wide: true }, typeText: "Date32" };
+    if (tLow === "time") return { dtype: { kind: "int", bits: 64, signed: true }, typeText: "Int64" };
+    if (tLow === "timestamp") return { dtype: { kind: "datetime64", precision: 6 }, typeText: "DateTime64(6)" };
+    if (tLow === "timestamptz") return { dtype: { kind: "datetime64", precision: 6, timezone: "UTC" }, typeText: "DateTime64(6, 'UTC')" };
+    if (tLow === "timestamp_ns") return { dtype: { kind: "datetime64", precision: 9 }, typeText: "DateTime64(9)" };
+    if (tLow === "timestamptz_ns") return { dtype: { kind: "datetime64", precision: 9, timezone: "UTC" }, typeText: "DateTime64(9, 'UTC')" };
+    if (tLow === "string" || tLow === "binary") return { dtype: { kind: "string" }, typeText: "String" };
+    if (tLow === "uuid") return { dtype: { kind: "uuid" }, typeText: "UUID" };
+    const decMatch = /^decimal\(\s*(\d+)\s*,\s*(\d+)\s*\)$/.exec(tLow);
+    if (decMatch) {
+      const precision = Number(decMatch[1]);
+      const scale = Number(decMatch[2]);
+      return { dtype: { kind: "decimal", precision, scale }, typeText: `Decimal(${precision}, ${scale})` };
+    }
+    const fixedMatch = /^fixed\[\s*(\d+)\s*\]$/.exec(tLow);
+    if (fixedMatch) {
+      const len = Number(fixedMatch[1]);
+      return { dtype: { kind: "string", fixed: len }, typeText: `FixedString(${len})` };
+    }
+    return { dtype: { kind: "string" }, typeText: "String" };
+  }
+  if (rawType && typeof rawType === "object") {
+    const obj = rawType as Record<string, unknown>;
+    if (obj["type"] === "list") {
+      const elem = mapIcebergType(obj["element"]);
+      const elemRequired = obj["element-required"] !== false;
+      const elemDtype: ChDtype = elemRequired ? elem.dtype : { kind: "nullable", inner: elem.dtype };
+      const elemText = elemRequired ? elem.typeText : `Nullable(${elem.typeText})`;
+      return { dtype: { kind: "array", item: elemDtype }, typeText: `Array(${elemText})` };
+    }
+    if (obj["type"] === "map") {
+      const k = mapIcebergType(obj["key"]);
+      const v = mapIcebergType(obj["value"]);
+      const valRequired = obj["value-required"] !== false;
+      const valDtype: ChDtype = valRequired ? v.dtype : { kind: "nullable", inner: v.dtype };
+      const valText = valRequired ? v.typeText : `Nullable(${v.typeText})`;
+      return { dtype: { kind: "map", key: k.dtype, value: valDtype }, typeText: `Map(${k.typeText}, ${valText})` };
+    }
+    if (obj["type"] === "struct" && Array.isArray(obj["fields"])) {
+      const fields = (obj["fields"] as readonly IcebergField[]).map((f) => {
+        const inner = mapIcebergType(f.type);
+        const req = f.required !== false;
+        const dtype: ChDtype = req ? inner.dtype : { kind: "nullable", inner: inner.dtype };
+        const typeText = req ? inner.typeText : `Nullable(${inner.typeText})`;
+        return { name: f.name, dtype, typeText };
+      });
+      return {
+        dtype: { kind: "tuple", elements: fields.map((f) => ({ name: f.name, dtype: f.dtype })) },
+        typeText: `Tuple(${fields.map((f) => `${quote(f.name)} ${f.typeText}`).join(", ")})`,
+      };
+    }
+  }
+  return { dtype: { kind: "string" }, typeText: "String" };
+}
+
+/**
+ * Pull a validated `CatalogSnapshot` (ready for `typesOf()` or `catalog()`) directly from any
+ * Apache Iceberg REST Catalog (Polaris, Lakekeeper, Nessie, Cloudflare Basin, AWS S3 Tables REST)
+ * with zero ClickHouse server or `chdb` required (ADR 0246, #749).
+ *
+ * Speaks the 4 standard Iceberg REST read endpoints:
+ * - `GET /v1/config`
+ * - `GET /v1/{prefix}/namespaces`
+ * - `GET /v1/{prefix}/namespaces/{ns}/tables`
+ * - `GET /v1/{prefix}/namespaces/{ns}/tables/{tbl}`
+ */
+export async function pullIcebergRestCatalog(options: PullIcebergRestOptions): Promise<CatalogSnapshot> {
+  const opts = requireOptionsObject<PullIcebergRestOptions>(options, "pullIcebergRestCatalog");
+  const rawUrl = checkCleanText(opts.url, "url").replace(/\/+$/, "");
+  if (!/^https?:\/\//i.test(rawUrl)) {
+    fail("E-TYPE", `pullIcebergRestCatalog() requires an http:// or https:// URL, got ${JSON.stringify(rawUrl)}.`);
+  }
+  if (opts.auth !== undefined && opts.token !== undefined) {
+    fail("E-TYPE", "pullIcebergRestCatalog() cannot combine `auth` and shorthand `token`.");
+  }
+  const auth: IcebergRestAuth = opts.auth ?? (opts.token ? { kind: "bearer", token: opts.token } : { kind: "none" });
+  const fetchFn = opts.fetch ?? globalThis.fetch;
+  if (typeof fetchFn !== "function") {
+    fail("E-CAPABILITY", "Global `fetch` is unavailable; pass `options.fetch` to pullIcebergRestCatalog().");
+  }
+  const signalOpt = opts.signal ? { signal: opts.signal } : {};
+  const now = opts.now ?? new Date();
+
+  let bearerToken: string | undefined = auth.kind === "bearer" ? auth.token : undefined;
+  if (auth.kind === "oauth2") {
+    const tokenEndpoint = auth.tokenUrl ?? `${rawUrl}/v1/oauth/tokens`;
+    const body = new URLSearchParams({
+      grant_type: "client_credentials",
+      client_id: auth.clientId,
+      client_secret: auth.clientSecret,
+      ...(auth.scope ? { scope: auth.scope } : {}),
+    }).toString();
+    const res = await fetchFn(tokenEndpoint, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+      body,
+      ...signalOpt,
+    });
+    if (!res.ok) {
+      fail("E-NETWORK", `Iceberg REST OAuth2 token exchange failed with HTTP ${res.status}.`, {
+        httpStatus: res.status,
+        retryable: res.status >= 500 || res.status === 429,
+      });
+    }
+    const tokenJson = (await res.json()) as { readonly access_token?: string };
+    if (!tokenJson.access_token) {
+      fail("E-NETWORK", "Iceberg REST OAuth2 response did not include `access_token`.");
+    }
+    bearerToken = tokenJson.access_token;
+  }
+
+  const getJson = async (endpointUrl: string, allow404 = false): Promise<unknown> => {
+    const headers = new Headers(opts.headers);
+    headers.set("accept", "application/json");
+    if (bearerToken) headers.set("authorization", `Bearer ${bearerToken}`);
+    if (auth.kind === "sigv4") {
+      await signAwsSigV4("GET", endpointUrl, headers, "", auth, now);
+    }
+    const res = await fetchFn(endpointUrl, { method: "GET", headers, ...signalOpt });
+    if (allow404 && (res.status === 404 || res.status === 405)) return undefined;
+    if (!res.ok) {
+      fail("E-NETWORK", `Iceberg REST request GET ${endpointUrl} failed with HTTP ${res.status}.`, {
+        httpStatus: res.status,
+        retryable: res.status >= 500 || res.status === 429,
+      });
+    }
+    return res.json();
+  };
+
+  // 1. GET /v1/config (discover optional prefix)
+  const configUrl = opts.warehouse !== undefined
+    ? `${rawUrl}/v1/config?warehouse=${encodeURIComponent(opts.warehouse)}`
+    : `${rawUrl}/v1/config`;
+  const configResp = (await getJson(configUrl, true)) as
+    | { readonly defaults?: Readonly<Record<string, string>>; readonly overrides?: Readonly<Record<string, string>> }
+    | undefined;
+  const rawPrefix = opts.prefix ?? configResp?.overrides?.["prefix"] ?? configResp?.defaults?.["prefix"] ?? "";
+  const cleanPrefix = rawPrefix.replace(/^\/+|\/+$/g, "");
+  const apiBase = cleanPrefix ? `${rawUrl}/v1/${cleanPrefix}` : `${rawUrl}/v1`;
+
+  // 2. GET /v1/{prefix}/namespaces
+  const nsResp = (await getJson(`${apiBase}/namespaces`)) as { readonly namespaces?: readonly (readonly string[])[] } | undefined;
+  const allNamespaces: readonly (readonly string[])[] = Array.isArray(nsResp?.namespaces) ? nsResp.namespaces : [];
+  const filterSet = opts.namespaces && opts.namespaces.length > 0 ? new Set(opts.namespaces) : undefined;
+  const selectedNamespaces = filterSet
+    ? allNamespaces.filter((ns) => filterSet.has(ns.join(".")))
+    : allNamespaces;
+
+  const tables: TableInfo[] = [];
+  for (const nsParts of selectedNamespaces) {
+    const nsKey = encodeURIComponent(nsParts.join("\x1f"));
+    const nsLabel = nsParts.join(".");
+    // 3. GET /v1/{prefix}/namespaces/{ns}/tables
+    const tblListResp = (await getJson(`${apiBase}/namespaces/${nsKey}/tables`)) as
+      | { readonly identifiers?: readonly { readonly namespace?: readonly string[]; readonly name: string }[] }
+      | undefined;
+    const identifiers = Array.isArray(tblListResp?.identifiers) ? tblListResp.identifiers : [];
+    for (const id of identifiers) {
+      // 4. GET /v1/{prefix}/namespaces/{ns}/tables/{tbl}
+      const tblResp = (await getJson(`${apiBase}/namespaces/${nsKey}/tables/${encodeURIComponent(id.name)}`)) as {
+        readonly "metadata-location"?: string;
+        readonly metadata?: {
+          readonly location?: string;
+          readonly "current-schema-id"?: number;
+          readonly schema?: { readonly fields?: readonly IcebergField[] };
+          readonly schemas?: readonly { readonly "schema-id"?: number; readonly fields?: readonly IcebergField[] }[];
+          readonly "default-spec-id"?: number;
+          readonly "partition-specs"?: readonly {
+            readonly "spec-id"?: number;
+            readonly fields?: readonly { readonly "source-id"?: number; readonly name?: string; readonly transform?: string }[];
+          }[];
+          readonly properties?: Readonly<Record<string, string>>;
+        };
+      };
+      const md = tblResp?.metadata ?? {};
+      const currentSchemaId = md["current-schema-id"];
+      const activeSchema =
+        (Array.isArray(md.schemas)
+          ? md.schemas.find((s) => s["schema-id"] === currentSchemaId) ?? md.schemas[md.schemas.length - 1]
+          : undefined) ?? md.schema;
+      const fields: readonly IcebergField[] = Array.isArray(activeSchema?.fields) ? activeSchema.fields : [];
+
+      const defaultSpecId = md["default-spec-id"];
+      const partitionSpecs: readonly {
+        readonly "spec-id"?: number;
+        readonly fields?: readonly { readonly "source-id"?: number; readonly name?: string; readonly transform?: string }[];
+      }[] = Array.isArray(md["partition-specs"]) ? md["partition-specs"] : [];
+      const activeSpec = partitionSpecs.find((p) => p["spec-id"] === defaultSpecId) ?? partitionSpecs[0];
+      const partitionSourceIds = new Set<number>(
+        (activeSpec?.fields ?? [])
+          .map((pf) => pf["source-id"])
+          .filter((sid): sid is number => typeof sid === "number"),
+      );
+
+      const columns: ColumnInfo[] = fields.map((f, idx) => {
+        const mapped = mapIcebergType(f.type);
+        const isNullable = f.required !== true && mapped.dtype.kind !== "array" && mapped.dtype.kind !== "map" && mapped.dtype.kind !== "tuple";
+        const dtype: ChDtype = isNullable ? { kind: "nullable", inner: mapped.dtype } : mapped.dtype;
+        const typeText = isNullable ? `Nullable(${mapped.typeText})` : mapped.typeText;
+        const isPartition = typeof f.id === "number" && partitionSourceIds.has(f.id);
+        let bare: ChDtype = dtype;
+        while (bare.kind === "nullable" || bare.kind === "lowCardinality") bare = bare.inner;
+        return Object.freeze({
+          name: f.name,
+          position: idx + 1,
+          typeText: typeText as ColumnInfo["typeText"],
+          dtype,
+          keys: Object.freeze({ primary: false, sorting: false, partition: isPartition, sampling: false }),
+          domain: Object.freeze(
+            bare.kind === "bool"
+              ? { list: { standing: "closed" as const, sources: ["type" as const], values: [{ value: "true" }, { value: "false" }] } }
+              : {},
+          ),
+          ...(f.doc ? { comment: f.doc } : {}),
+        });
+      });
+
+      const dbName = opts.database ?? nsLabel.replace(/[^A-Za-z0-9_]+/g, "_");
+      const comment = md.properties?.["comment"] ?? md.location ?? tblResp?.["metadata-location"];
+      tables.push(
+        Object.freeze({
+          database: dbName,
+          table: id.name,
+          engine: "Iceberg",
+          sortingKey: Object.freeze([]),
+          primaryKey: Object.freeze([]),
+          columns: Object.freeze(columns),
+          constraints: Object.freeze([]),
+          roles: Object.freeze({ inferred: Object.freeze({}), annotated: Object.freeze({}) }),
+          ...(comment ? { comment } : {}),
+        }),
+      );
+    }
+  }
+
+  tables.sort((a, b) => (a.database !== b.database ? (a.database < b.database ? -1 : 1) : a.table < b.table ? -1 : a.table > b.table ? 1 : 0));
+  const frozenTables = Object.freeze(tables);
+  return Object.freeze({
+    snapshotVersion: "0.5",
+    catalogVersion: versionOf(frozenTables),
+    pulledAt: opts.pulledAt ?? now.toISOString().replace(/\.\d+Z$/, "Z"),
+    serverVersion: "iceberg-rest",
+    tables: frozenTables,
+    dictionaries: Object.freeze([]),
+  });
 }

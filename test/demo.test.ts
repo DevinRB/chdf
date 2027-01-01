@@ -47,6 +47,7 @@ const REQUIRED_DIST_DTS = [
   "ddl.d.ts",
   "io.d.ts",
   "mcp.d.ts",
+  "parquet.d.ts",
   "packs/qf.d.ts",
   "packs/otel.d.ts",
   "packs/macro.d.ts",

@@ -44,6 +44,7 @@ The following entry points remain **`0.x`-style experimental** in `1.0.0`. Minor
 - **Guardrailed MCP server & LLM tool adapters:** `@chdf/chdf/mcp`
 - **Schema-as-code DDL, migrations & catalog seeding:** `@chdf/chdf/ddl`
 - **Zero-dependency React / TanStack Query / SWR adapters:** `@chdf/chdf/react`
+- **Pure-JS Parquet reader/writer & HTTP Range pruning:** `@chdf/chdf/parquet`
 
 ---
 

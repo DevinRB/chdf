@@ -1344,6 +1344,67 @@ export declare function fromStandardSchema<S extends Schema = DynamicSchema>(
   schema: unknown,
   options?: FromStandardSchemaOptions,
 ): Frame<S>;
+
+export interface BasinCatalogOptions<Spec extends SchemaSpec | undefined = undefined> extends OpenSourceOptions<Spec> {
+  readonly accountId: string;
+  readonly bucket: string;
+  readonly namespace: string;
+  readonly table: string;
+  readonly database?: string;
+  readonly enableTableNamespaces?: boolean;
+}
+
+export interface BasinCatalogDDLOptions {
+  readonly database: string;
+  readonly accountId: string;
+  readonly bucket: string;
+  readonly namedCollection?: string;
+  readonly token?: string;
+  readonly warehouse?: string;
+}
+
+export declare function basinCatalogEndpoint(accountId: string, bucket: string): string;
+export declare function basinCatalogDDL(options: BasinCatalogDDLOptions): string;
+export declare function basin<S extends Schema = DynamicSchema>(options: BasinCatalogOptions<undefined>): Frame<S>;
+export declare function basin<Spec extends SchemaSpec>(options: BasinCatalogOptions<Spec> & { readonly columns: Spec }): Frame<SchemaOfSpec<Spec>>;
+export declare function basin<S extends Schema = DynamicSchema>(conn: AnyConnection, options: BasinCatalogOptions<undefined>): Promise<Frame<S>>;
+export declare function basin<Spec extends SchemaSpec>(conn: AnyConnection, options: BasinCatalogOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+
+export type IcebergRestAuth =
+  | { readonly kind: "none" }
+  | { readonly kind: "bearer"; readonly token: string }
+  | {
+      readonly kind: "oauth2";
+      readonly clientId: string;
+      readonly clientSecret: string;
+      readonly tokenUrl?: string;
+      readonly scope?: string;
+    }
+  | {
+      readonly kind: "sigv4";
+      readonly region: string;
+      readonly accessKeyId: string;
+      readonly secretAccessKey: string;
+      readonly sessionToken?: string;
+      readonly service?: string;
+    };
+
+export interface PullIcebergRestOptions {
+  readonly url: string;
+  readonly warehouse?: string;
+  readonly prefix?: string;
+  readonly namespaces?: readonly string[];
+  readonly database?: string;
+  readonly auth?: IcebergRestAuth;
+  readonly token?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly fetch?: typeof globalThis.fetch;
+  readonly signal?: AbortSignal;
+  readonly pulledAt?: string;
+  readonly now?: Date;
+}
+
+export declare function pullIcebergRestCatalog(options: PullIcebergRestOptions): Promise<CatalogSnapshot>;
 `,
   );
 
@@ -2318,6 +2379,86 @@ export declare const createSealedResource: {
 };
 `,
   );
+
+  // 16. `chdf/parquet` (self-contained .d.ts with zero devDependency type imports)
+  writeFileSync(
+    resolve(DIST, "parquet.d.ts"),
+    `import type {
+  ChDtype,
+  DynamicSchema,
+  LocalFrame,
+  LocalFrameOptions,
+  Table,
+} from "./contracts.js";
+
+export interface AsyncBuffer {
+  readonly byteLength: number;
+  slice(start: number, end?: number): ArrayBuffer | Promise<ArrayBuffer>;
+}
+
+export type ParquetSource = Uint8Array | ArrayBuffer | ArrayBufferView | string | AsyncBuffer;
+
+export type ParquetWriteCodec = "UNCOMPRESSED" | "SNAPPY";
+
+export interface ParquetFetchOptions {
+  readonly fetch?: typeof globalThis.fetch;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly signal?: AbortSignal;
+  readonly initialFetchSize?: number;
+}
+
+export interface ParquetReadOptions extends ParquetFetchOptions {
+  readonly columns?: readonly string[];
+  readonly rowStart?: number;
+  readonly rowEnd?: number;
+  readonly metadata?: ParquetFileMetadata;
+}
+
+export interface ParquetColumnMeta {
+  readonly name: string;
+  readonly typeText: string;
+  readonly dtype: ChDtype;
+  readonly nullable: boolean;
+  readonly physicalType: string;
+  readonly logicalType?: string;
+  readonly convertedType?: string;
+  readonly codec?: string;
+}
+
+export interface ParquetRowGroupMeta {
+  readonly numRows: number;
+  readonly totalByteSize: number;
+  readonly codecs: readonly string[];
+}
+
+export interface ParquetFileMetadata {
+  readonly version: number;
+  readonly numRows: number;
+  readonly numRowsBigInt: bigint;
+  readonly numRowGroups: number;
+  readonly createdBy?: string;
+  readonly keyValueMetadata?: Readonly<Record<string, string>>;
+  readonly columns: readonly ParquetColumnMeta[];
+  readonly rowGroups: readonly ParquetRowGroupMeta[];
+  readonly raw: unknown;
+}
+
+export interface ParquetWriteOptions {
+  readonly codec?: ParquetWriteCodec;
+  readonly rowGroupSize?: number;
+  readonly pageSize?: number;
+  readonly kvMetadata?: Readonly<Record<string, string>>;
+  readonly createdBy?: string;
+}
+
+export declare const PARQUET_COMPRESSORS: Readonly<Record<string, (input: Uint8Array, outputLength: number) => Uint8Array>>;
+export declare function decompressGzipAsync(bytes: Uint8Array): Promise<Uint8Array>;
+export declare function readParquetMetadata(source: ParquetSource, options?: ParquetFetchOptions): Promise<ParquetFileMetadata>;
+export declare function readParquet(source: ParquetSource, options?: ParquetReadOptions): Promise<Table<DynamicSchema>>;
+export declare function parquetToLocal(source: ParquetSource, options?: ParquetReadOptions & { readonly local?: LocalFrameOptions }): Promise<LocalFrame<DynamicSchema>>;
+export declare function writeParquet(input: Table | readonly Record<string, unknown>[], options?: ParquetWriteOptions): Uint8Array;
+`,
+  );
 }
 
 const SEALED_FORBIDDEN_COMPILER = [
@@ -2365,6 +2506,7 @@ export async function buildDist(): Promise<{
       mcp: resolve(ROOT, "src/mcp.ts"),
       ddl: resolve(ROOT, "src/ddl.ts"),
       react: resolve(ROOT, "src/react.ts"),
+      parquet: resolve(ROOT, "src/parquet.ts"),
       cli: resolve(ROOT, "src/cli.ts"),
     },
     outdir: DIST,
@@ -2376,7 +2518,19 @@ export async function buildDist(): Promise<{
     platform: "neutral",
     mainFields: ["module", "main"],
     external: ["node:*", "chdb"],
-    plugins: [preserveArrowSideEffectPlugin, guideTypesTrimPlugin, wkGeoJsonStubPlugin],
+    plugins: [
+      preserveArrowSideEffectPlugin,
+      guideTypesTrimPlugin,
+      wkGeoJsonStubPlugin,
+      {
+        name: "hyparquet-browser-entry",
+        setup(b) {
+          b.onResolve({ filter: /^hyparquet$/ }, () => ({
+            path: resolve(ROOT, "node_modules/hyparquet/src/index.js"),
+          }));
+        },
+      },
+    ],
     sourcemap: true,
     metafile: true,
     logLevel: "warning",
@@ -2511,6 +2665,23 @@ export async function buildDist(): Promise<{
   }
   if (badReactArrow.length > 0) {
     throw new Error(`dist/react.js pulled in Arrow/Flechette modules: ${badReactArrow.join(", ")}`);
+  }
+
+  const parquetGraph = walkGraph("dist/parquet.js");
+  const badParquetNode = [...parquetGraph.externals].filter((p) => p.startsWith("node:") || p === "fs");
+  const badParquetCompressors = [...parquetGraph.inputs].filter((inp) => /hyparquet-compressors/i.test(inp));
+  const badParquetArrow = [
+    ...[...parquetGraph.inputs].filter((inp) => inp.endsWith("src/arrow.ts") || /flechette/i.test(inp)),
+    ...[...parquetGraph.externals].filter((p) => p === "./arrow.js" || /arrow|flechette/i.test(p)),
+  ];
+  if (badParquetNode.length > 0) {
+    throw new Error(`dist/parquet.js pulled in Node built-ins: ${badParquetNode.join(", ")}`);
+  }
+  if (badParquetCompressors.length > 0) {
+    throw new Error(`dist/parquet.js pulled in hyparquet-compressors: ${badParquetCompressors.join(", ")}`);
+  }
+  if (badParquetArrow.length > 0) {
+    throw new Error(`dist/parquet.js pulled in Arrow/Flechette modules: ${badParquetArrow.join(", ")}`);
   }
 
   return { files: Object.keys(outputs), sealedCompilerFree, sealedArrowFree };
@@ -2676,6 +2847,7 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
     const mcpSpecifier = resolve(DIST, "mcp.js").replace(/\\/g, "/");
     const ddlSpecifier = resolve(DIST, "ddl.js").replace(/\\/g, "/");
     const reactSpecifier = resolve(DIST, "react.js").replace(/\\/g, "/");
+    const parquetSpecifier = resolve(DIST, "parquet.js").replace(/\\/g, "/");
     const qfSpecifier = resolve(DIST, "packs/qf.js").replace(/\\/g, "/");
     writeFileSync(
       join(tmpDir, "check.ts"),
@@ -2698,18 +2870,30 @@ import {
 } from ${JSON.stringify(sealedSpecifier)};
 import { seal, sealedTypesOf, synthesizeMv, type MvSynthesisOptions, type MvSynthesisResult, type SealableQuery, type SealOptions, type SealTargetOutput } from ${JSON.stringify(sealSpecifier)};
 import {
+  basin,
+  basinCatalogDDL,
   catalogTable,
   deltaLake,
   file,
   iceberg,
   mysql,
   postgres,
+  pullIcebergRestCatalog,
   s3,
   s3Expr,
   s3Tables,
   sqlite,
   url,
 } from ${JSON.stringify(sourcesSpecifier)};
+import {
+  parquetToLocal,
+  readParquet,
+  readParquetMetadata,
+  writeParquet,
+  type ParquetFileMetadata,
+  type ParquetReadOptions,
+  type ParquetWriteOptions,
+} from ${JSON.stringify(parquetSpecifier)};
 import {
   fromArrow,
   fromCsv,
@@ -2994,7 +3178,17 @@ const varianceCheck = (
   const srcPromise = s3(typedConn, "https://bucket.s3.amazonaws.com/a.parquet", { auth: { kind: "nosign" } });
   return [anyConn, createMcpServer(mcpFromCat), createMcpServer(mcpFromConn), sealOpts, mvOpts, sealFactory, ov, srcPromise];
 };
-void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck, jsonSchemaCheck, mcpCheck, ddlCheck, reactCheck, varianceCheck];
+const parquetCheck = async (bytes: Uint8Array): Promise<readonly [ParquetFileMetadata, ParquetReadOptions, ParquetWriteOptions]> => {
+  const wOpts: ParquetWriteOptions = { codec: "SNAPPY" };
+  const rOpts: ParquetReadOptions = { columns: ["id"], rowStart: 0, rowEnd: 10 };
+  const outBytes: Uint8Array = writeParquet([{ id: 1, name: "a" }], wOpts);
+  const meta = await readParquetMetadata(outBytes);
+  const tbl = await readParquet(bytes, rOpts);
+  const lf = await parquetToLocal(bytes, rOpts);
+  void [tbl, lf, basin, basinCatalogDDL, pullIcebergRestCatalog];
+  return [meta, rOpts, wOpts];
+};
+void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck, jsonSchemaCheck, mcpCheck, ddlCheck, reactCheck, varianceCheck, parquetCheck];
 `,
       "utf8",
     );
@@ -3052,6 +3246,7 @@ import { help } from "@chdf/chdf/guide";
 import "@chdf/chdf/guide/packs";
 import { sharpe } from "@chdf/chdf/packs/qf";
 import { fileExpr } from "@chdf/chdf/sources";
+import { writeParquet } from "@chdf/chdf/parquet";
 import type { ChdbModuleLike } from "@chdf/chdf/chdb";
 
 const f = tableRef("d", "t", { k: t.String, x: t.Float64 }).groupBy("k").agg((r) => ({ n: count(), s: r.x.sum() }));
@@ -3062,10 +3257,11 @@ const handler = createSealedHandler(out.serverArtifact, { url: "https://example.
 const tbl = fromCsv("k,x\\na,1\\n");
 const json = toJson(tbl);
 const ipc = encodeArrowStream(tbl);
+const pq = writeParquet(tbl);
 const doc = help("wavg");
 const expr = fileExpr("a.parquet");
 const mod: ChdbModuleLike | undefined = undefined;
-void [compiled, client, handler, json, ipc, doc, sharpe, expr, mod];
+void [compiled, client, handler, json, ipc, pq, doc, sharpe, expr, mod];
 `,
       "utf8",
     );
@@ -3080,15 +3276,17 @@ import arrow = require("@chdf/chdf/arrow");
 import guide = require("@chdf/chdf/guide");
 import qfMod = require("@chdf/chdf/packs/qf");
 import sources = require("@chdf/chdf/sources");
+import parquet = require("@chdf/chdf/parquet");
 import chdb = require("@chdf/chdf/chdb");
 
 const f = chdf.tableRef("d", "t", { k: chdf.t.String });
 const q: chdf.CompiledQuery = f.sql();
 const tbl = io.fromCsv("k\\na\\n");
 const ipc = arrow.encodeArrowStream(tbl);
+const pq = parquet.writeParquet(tbl);
 const out = sealMod.seal({ q: f }, { target: "endpoints" });
 const client: sealed.SealedClient = sealed.createSealedClient(out.manifest, { url: "https://example.invalid" });
-void [q, ipc, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.createChdbTransport];
+void [q, ipc, pq, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.createChdbTransport];
 `,
       "utf8",
     );
@@ -3105,6 +3303,7 @@ void [q, ipc, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.createChd
   await import("@chdf/chdf/guide/packs");
   const qfMod = await import("@chdf/chdf/packs/qf");
   const sources = await import("@chdf/chdf/sources");
+  const parquet = await import("@chdf/chdf/parquet");
   const chdb = await import("@chdf/chdf/chdb");
 
   const f = chdf.tableRef("d", "t", { k: chdf.t.String });
@@ -3113,8 +3312,9 @@ void [q, ipc, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.createChd
   const client = sealed.createSealedClient(out.manifest, { url: "https://example.invalid" });
   const tbl = io.fromCsv("k\\na\\n");
   const ipc = arrow.encodeArrowStream(tbl);
+  const pq = parquet.writeParquet(tbl);
   const tr = chdb.createChdbTransport({} as Parameters<typeof chdb.createChdbTransport>[0]);
-  return [compiled, client, ipc, guide.help("wavg"), qfMod.sharpe, sources.fileExpr("a.parquet"), tr];
+  return [compiled, client, ipc, pq, guide.help("wavg"), qfMod.sharpe, sources.fileExpr("a.parquet"), tr];
 }
 `,
       "utf8",
@@ -3242,6 +3442,7 @@ try {
   const sealed = await import(distBase + "sealed.js");
   const arrow = await import(distBase + "arrow.js");
   const io = await import(distBase + "io.js");
+  const parquet = await import(distBase + "parquet.js");
 
   const frame = chdf.tableRef("edge", "events", { id: chdf.t.UInt64, px: chdf.t.Float64 })
     .final()
@@ -3272,6 +3473,14 @@ try {
   const arrowBytes = arrow.encodeArrowStream(localOut);
   const decoded = arrow.decodeArrowStream(arrowBytes, localOut.meta);
   if (decoded.numRows !== 1) throw new Error("Arrow round-trip mismatch in edge smoke test");
+
+  const pqBytes = parquet.writeParquet(localOut, { codec: "SNAPPY" });
+  const pqMeta = await parquet.readParquetMetadata(pqBytes);
+  if (pqMeta.numRows !== 1 || pqMeta.columns.length !== 2) throw new Error("Parquet metadata mismatch in edge smoke test");
+  const pqTable = await parquet.readParquet(pqBytes);
+  if (pqTable.numRows !== 1 || [...pqTable.rows()][0].sym !== "SPY") throw new Error("Parquet round-trip mismatch in edge smoke test");
+  const pqLocal = (await parquet.parquetToLocal(pqBytes)).collect();
+  if (pqLocal.numRows !== 1) throw new Error("parquetToLocal mismatch in edge smoke test");
 
   const mvFrame = chdf.tableRef("edge", "metrics", { sym: chdf.t.String, px: chdf.t.Float64, qty: chdf.t.UInt32 })
     .groupBy("sym")
