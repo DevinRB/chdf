@@ -375,7 +375,7 @@ function ensureSubpathFixture(): void {
   `);
 }
 
-test("L4, L5, L9 [engine]: (#783) live ClickHouse @chdf/chdf/geo hygiene, H3 spatialJoin, pointInPolygon, nearestNeighbors, geoCrosswalk, hotspotsGetisOrd, and mvtTileQuery protobuf", async () => {
+test("L4, L5, L9 [fixture]: (#783) live ClickHouse @chdf/chdf/geo hygiene, H3 spatialJoin, pointInPolygon, nearestNeighbors, geoCrosswalk, hotspotsGetisOrd, and mvtTileQuery protobuf", async () => {
   ensureSubpathFixture();
   const places = tableRef(GEO_SUB_DB, "places", {
     id: t.UInt32,
