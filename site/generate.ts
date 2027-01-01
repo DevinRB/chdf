@@ -655,6 +655,8 @@ const SITE_DOC_ROUTE: Readonly<Record<string, string>> = {
   "examples/edge-lakehouse-parquet/README.md": "/examples/edge-lakehouse-parquet",
   "examples/audience-and-mcp-apps": "/examples/audience-and-mcp-apps",
   "examples/audience-and-mcp-apps/README.md": "/examples/audience-and-mcp-apps",
+  "examples/receipts-and-incremental": "/examples/receipts-and-incremental",
+  "examples/receipts-and-incremental/README.md": "/examples/receipts-and-incremental",
 };
 
 function mapRepoTarget(rawTarget: string, repoSourceFile: string): string {
@@ -2030,9 +2032,9 @@ Combine pure-JS Parquet and Iceberg v1–v3 edge reads with seamless ClickHouse 
 
 ## 1. Pure-JS Parquet & Edge Iceberg (\`@chdf/chdf/parquet\`, \`@chdf/chdf/lake\`)
 
-Read, inspect, and write Parquet purely in JavaScript with zero \`node:*\` imports and zero Wasm via [\`@chdf/chdf/parquet\`](/api/parquet) (\`writeParquet\`, \`readParquetMetadata\`, \`readParquet\`, \`parquetToLocal\`).
+Read, inspect, and write Parquet purely in JavaScript with zero \`node:*\` imports and zero Wasm via [\`@chdf/chdf/parquet\`](/api/parquet) (\`writeParquet\`, \`readParquetMetadata\`, \`readParquet\`, \`parquetToLocal\`), including pure-TS RFC 1952 \`GZIP\` decoding (\`ADR 0255\`).
 
-For Apache Iceberg v1–v3 tables on object storage or REST catalogs, [\`@chdf/chdf/lake\`](/api/lake) executes manifest, partition, min/max bounds, column projection, and row-group pruning directly over HTTP Range requests with WebCrypto AWS SigV4 / Bearer / OAuth2 auth and lossless \`bigint\` time travel — escalating cleanly to ClickHouse \`icebergS3()\` / \`s3Tables()\` via \`adaptiveExecute()\` whenever edge budgets (\`maxFiles: 16\`, \`maxBytes: 64 MiB\`, \`maxRows: 500k\`) are exceeded.
+For Apache Iceberg v1–v3 tables on object storage or REST catalogs, [\`@chdf/chdf/lake\`](/api/lake) decodes Spark/Trino/Glue/PyIceberg default \`avro.codec = "deflate"\` manifests purely in JS (\`inflateAvroDeflate()\`, \`2.7 kB\` gzip codec-only, \`256 MiB\` zip-bomb guard) and executes manifest, partition, min/max bounds, column projection, and row-group pruning directly over HTTP Range requests with WebCrypto AWS SigV4 / Bearer / OAuth2 auth and lossless \`bigint\` time travel — escalating cleanly to ClickHouse \`icebergS3()\` / \`s3Tables()\` via \`adaptiveExecute()\` whenever edge budgets (\`maxFiles: 16\`, \`maxBytes: 64 MiB\`, \`maxRows: 500k\`) are exceeded.
 
 ## 2. Dual Execution (\`externalTable\`, \`joinLocal\`) & Connection Plugins
 
@@ -2051,7 +2053,15 @@ Select or transform groups of columns cleanly with \`cols.numeric()\`, \`cols.ma
 
 Render self-contained, zero-CDN, SHA-256 CSP-strict (zero \`'unsafe-inline'\`) HTML reports with embedded provenance JSON using \`defineAudienceView()\`, \`renderAudienceHtml()\`, or \`npx @chdf/chdf audience build\`. Embed interactive Shadow-DOM exploration with zero \`innerHTML\` via \`defineChdfExploreElement()\` (\`<chdf-explore>\`).
 
-- See runnable examples: [Edge Lakehouse, Parquet, Dual-Exec & Contracts](/examples/edge-lakehouse-parquet) and [Audience Views, Mosaic & MCP Apps](/examples/audience-and-mcp-apps).
+## 6. Cryptographic Analytical Receipts (\`@chdf/chdf/receipt\`)
+
+Mint and verify immutable, hash-chained \`ALLOW\` / \`REFUSE\` proofs using HMAC-SHA256 (sync, L10-pure with explicit \`issuedAt\`) or WebCrypto Ed25519 (async) via [\`@chdf/chdf/receipt\`](/api/receipt) (\`ADR 0256\`). Enable opt-in \`receipts\` auditing on \`createMcpServer()\` to expose \`chdf://receipts/chain\`, and verify offline files/NDJSON streams with \`npx @chdf/chdf verify-receipt\`.
+
+## 7. Incrementalization Planner & Feldera/DBSP SQL (\`@chdf/chdf/seal\`)
+
+Analyze any frame's IR and event-time clock roles with \`planIncrementalization()\` (\`ADR 0257\`) to route deterministically between ClickHouse incremental MVs, ClickHouse refreshable MVs, and Feldera/DBSP ANSI/Calcite SQL (\`emitFelderaSql()\`, L8 double-quoted DDL with \`LATENESS\`, or \`npx @chdf/chdf incremental\`).
+
+- See runnable examples: [Edge Lakehouse, Parquet, Dual-Exec & Contracts](/examples/edge-lakehouse-parquet), [Audience Views, Mosaic & MCP Apps](/examples/audience-and-mcp-apps), and [Cryptographic Receipts & Feldera/DBSP Incrementalization](/examples/receipts-and-incremental).
 `,
   );
 
@@ -2072,6 +2082,8 @@ Render self-contained, zero-CDN, SHA-256 CSP-strict (zero \`'unsafe-inline'\`) H
     "explore",
     "studio",
     "audience",
+    "incremental",
+    "verify-receipt",
     "mcp",
     "run",
     "explain",
@@ -2729,6 +2741,20 @@ ${readExample("audience-and-mcp-apps/index.ts")}
 `,
   );
 
+  write(
+    "examples/receipts-and-incremental.md",
+    `${adaptRepoMarkdown(readExample("receipts-and-incremental/README.md"), "examples/receipts-and-incremental/README.md")}
+
+## \`examples/receipts-and-incremental/index.ts\`
+
+\`\`\`ts
+${readExample("receipts-and-incremental/index.ts")}
+\`\`\`
+
+- Source directory: [\`examples/receipts-and-incremental/\`](https://github.com/DevinRB/chdf/tree/main/examples/receipts-and-incremental).
+`,
+  );
+
   // ---- 7b. Cookbooks (#540) -------------------------------------------------
   write(
     "guide/cloud-bitemporal-cookbook.md",
@@ -2903,6 +2929,7 @@ Instead of exposing ad-hoc SQL builders in an API route, seal your named queries
         { text: "S3, R2, S3 Tables & Iceberg", link: "/examples/object-storage" },
         { text: "Edge Lakehouse, Parquet & Contracts", link: "/examples/edge-lakehouse-parquet" },
         { text: "Audience Views, Mosaic & MCP Apps", link: "/examples/audience-and-mcp-apps" },
+        { text: "Receipts & Feldera/DBSP", link: "/examples/receipts-and-incremental" },
         { text: "Next.js Sealed Gateway", link: "/examples/nextjs-sealed-gateway" },
         { text: "Cloudflare Worker", link: "/examples/cloudflare-worker" },
         { text: "Embedded chDB & Parquet", link: "/examples/chdb-parquet" },

@@ -1063,7 +1063,7 @@ test("L10 [fixture]: (#734, decision 0241) guide(), lookupDoc(), searchDocs(), a
   assert.match(docsFile.helpers["seedCatalog"]!.summary, /localConn\.seedCatalog/);
 });
 
-test("L10 [fixture]: guide() Subpaths & CLI and Interactive Console sections list all 20 subpaths, key CLI commands, and Playground DevTools helpers", () => {
+test("L10 [fixture]: guide() Subpaths & CLI and Interactive Console sections list all 27 subpaths, all 26 CLI commands, and Playground DevTools helpers", () => {
   const subpathsCli = under("Subpaths & CLI").join("\n");
   for (const token of [
     "@chdf/chdf",
@@ -1077,20 +1077,41 @@ test("L10 [fixture]: guide() Subpaths & CLI and Interactive Console sections lis
     "@chdf/chdf/ddl",
     "@chdf/chdf/react",
     "@chdf/chdf/mosaic",
+    "@chdf/chdf/parquet",
+    "@chdf/chdf/lake",
+    "@chdf/chdf/ossie",
+    "@chdf/chdf/contracts",
+    "@chdf/chdf/audience",
+    "@chdf/chdf/receipt",
     "@chdf/chdf/chdb",
     "@chdf/chdf/sources",
     "@chdf/chdf/io",
     "@chdf/chdf/ts-plugin",
     "init",
+    "eval",
     "pull --module catalog.ts",
     "query",
     "repl",
+    "dev",
     "explore",
     "studio",
+    "audience",
+    "incremental",
+    "verify-receipt",
     "mcp",
     "migrate",
     "seed",
     "seal",
+    "check",
+    "diff",
+    "info",
+    "describe",
+    "head",
+    "run",
+    "explain",
+    "top",
+    "audit",
+    "doctor",
     "guide",
   ]) {
     assert.ok(subpathsCli.includes(token), `## Subpaths & CLI missing ${token}`);
@@ -1107,6 +1128,10 @@ test("L10 [fixture]: guide() Subpaths & CLI and Interactive Console sections lis
     "planMigration",
     "createMcpServer",
     "toLlmTools",
+    "createReceipt",
+    "verifyReceiptChain",
+    "planIncrementalization",
+    "emitFelderaSql",
   ]) {
     assert.ok(consoleSection.includes(helper), `## Interactive Console missing ${helper}`);
   }

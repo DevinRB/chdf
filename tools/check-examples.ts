@@ -41,6 +41,7 @@ function collectOfflineRunnableExamples(): string[] {
     "mcp-analytics-agent/index.ts",
     "node-quickstart/index.ts",
     "react-sealed-cursors/index.ts",
+    "receipts-and-incremental/index.ts",
   ];
   for (const rel of runnableFiles) {
     const full = join(EXAMPLES_DIR, rel);

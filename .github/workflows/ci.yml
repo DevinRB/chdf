@@ -92,7 +92,7 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - name: Packed-tarball smoke (17 subpaths, ts-plugin, chdb, CLI)
+      - name: Packed-tarball smoke (27 subpaths, ts-plugin, chdb, CLI)
         run: node tools/smoke-tarball.ts --pack-out "${RUNNER_TEMP}/smoke-pack"
       - name: Build & verify VS Code extension (.vsix)
         working-directory: editors/vscode

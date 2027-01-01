@@ -1,0 +1,17 @@
+-- ai-lineage-mv-mosaic-cols-waves-f2-f8a: Which completed CI workflows are covered by AI SDK tools, plan lineage/diff, MV VDE planning, Mosaic URL state, cols.*, and nest()?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .groupBy(workflow: workflow).agg(runs: count(), total_s: duration_s.sum())
+--     .sortBy(runs.desc(), workflow.asc())
+--     .limit(5)
+-- plan 81dae4ed533dc8335cf8999f9568eaaf
+SELECT _chdf_0.`workflow` AS `workflow`, count() AS `runs`, ifNull(sum(_chdf_0.`duration_s`), 0) AS `total_s` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) GROUP BY _chdf_0.`workflow` ORDER BY count() DESC NULLS LAST, _chdf_0.`workflow` ASC NULLS LAST LIMIT 5
+-- _chdf_p0 String = "completed"
+-- on the fixture:
+--   workflow	runs	total_s
+--   ci	6	331
+--   dependabot-updates	2	108
+--   dogfood	2	64

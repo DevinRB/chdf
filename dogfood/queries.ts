@@ -8,12 +8,19 @@
 // clock. The report passes one fixed timestamp to every query via `sql({ now })`
 // (either the fixture timestamp or the live run's timestamp).
 
-import { aggFn, ago, agoDate, all, any, coalesce, concat, concatWs, count, createModel, decodeCursor, desc, dictGet, encodeCursor, expr, formatSql, fromRequest, fromStandardSchema as fromStandardSchemaSpec, greatest, law, lit, now, ntile, param, rank, rollup, rowNumber, safeValidateRequest, subquery, summarize, t, tableRef, toLocal, validateRequest, when, where, window, windowFunnel, type AnyFrame, type CatalogSnapshot, type TFloat } from "../src/index.ts";
+import { aggFn, ago, agoDate, all, any, coalesce, cols, concat, concatWs, count, createModel, decodeCursor, desc, dictGet, encodeCursor, expr, formatSql, fromRequest, fromStandardSchema as fromStandardSchemaSpec, greatest, law, lit, now, ntile, param, rank, rollup, rowNumber, safeValidateRequest, subquery, summarize, t, tableRef, toLocal, validateRequest, when, where, window, windowFunnel, type AnyFrame, type CatalogSnapshot, type TFloat } from "../src/index.ts";
+import { defineAudienceView, renderAudienceHtml } from "../src/audience.ts";
+import { inflateAvroDeflate } from "../src/compress.ts";
+import { compileDataChecks, fromOdcs, toOdcs } from "../src/contracts-odcs.ts";
 import { defineTable, planMigration, snapshotToDdl } from "../src/ddl.ts";
 import { fromArrow, fromCsv, fromJson, fromRows } from "../src/io.ts";
-import { createMcpServer, toLlmTools } from "../src/mcp.ts";
+import { createMcpServer, toAiTools, toLlmTools } from "../src/mcp.ts";
+import { requestToSearchParams, searchParamsToRequest } from "../src/mosaic.ts";
+import { fromOssie, toOssie } from "../src/ossie.ts";
+import { PARQUET_COMPRESSORS, writeParquet } from "../src/parquet.ts";
 import { sealedInfiniteQueryOptions, sealedQueryOptions } from "../src/react.ts";
-import { synthesizeBackfill, synthesizeMv } from "../src/seal.ts";
+import { createReceipt, createReceiptLedger, verifyReceiptChain } from "../src/receipt.ts";
+import { emitFelderaSql, lineageOf, planDiff, planIncrementalization, planMvVde, seal, synthesizeBackfill, synthesizeMv } from "../src/seal.ts";
 import { fromDdl, fromStandardSchema, moduleOf, typesOf } from "../src/sources.ts";
 import { analytics } from "../src/packs/analytics.ts";
 import { genai } from "../src/packs/genai.ts";
@@ -2078,6 +2085,145 @@ export const questions: readonly Question[] = [
         throw new Error("Expected Wave F1 Standard Schema v1.1 checks and fromStandardSchema() to succeed.");
       }
       return fromRequest(semantic, reqRes.value, { allowTables: ["chdf.runs"] });
+    },
+  },
+  {
+    id: "ai-lineage-mv-mosaic-cols-waves-f2-f8a",
+    asks: "Which completed CI workflows are covered by AI SDK tools, plan lineage/diff, MV VDE planning, Mosaic URL state, cols.*, and nest()?",
+    // Exercises Waves F2, F3, F6, F7, and F8a (L10-pure, 0 network).
+    frame: () => {
+      const aiTools = toAiTools(semantic, { softScanRows: 100_000, maxRows: 50 });
+      const base = completedRuns().select("workflow", "id", "duration_s");
+      const filtered = base.filter((r) => r.duration_s.gt(0));
+      const lin = lineageOf(filtered);
+      const diff = planDiff(base, filtered);
+      const vde = planMvVde(
+        completedRuns().groupBy("workflow").agg((r) => ({ runs: count(), total_s: r.duration_s.sum() })),
+        { name: "ci_workflow_rollup", database: "chdf" },
+      );
+      const qs = requestToSearchParams({ from: "chdf.runs", by: ["workflow"], limit: 5 });
+      const back = searchParamsToRequest(qs);
+      const localNested = toLocal(
+        fromRows([
+          { workflow: "ci", id: 1, duration_s: 12 },
+          { workflow: "ci", id: 2, duration_s: 18 },
+        ]),
+      )
+        .assignEach(cols.numeric().exclude("id"), (c) => c.mul(2))
+        .nest("entries", { by: ["workflow"], select: ["id", "duration_s"], agg: (r) => ({ total_s: r.duration_s!.sum() }) });
+      if (
+        !Object.keys(aiTools).length ||
+        !lin.tables.length ||
+        diff.classification === "identical" ||
+        !vde.hash8 ||
+        back.from !== "chdf.runs" ||
+        localNested.collect().numRows !== 1
+      ) {
+        throw new Error("Expected Waves F2/F3/F6/F7/F8a pure builders to succeed.");
+      }
+      return completedRuns()
+        .groupBy("workflow")
+        .agg((r) => ({ runs: count(), total_s: r.duration_s.sum() }))
+        .sortBy(desc("runs"), "workflow")
+        .limit(5);
+    },
+  },
+  {
+    id: "lake-parquet-contracts-audience-waves-f4-f13",
+    asks: "Which open issues remain visible alongside pure-JS Parquet, RFC 1952/1951 codecs, ODCS v3.2/Ossie interchange, Audience HTML, and static bundles?",
+    // Exercises Waves F4, F5, F8b, F9–F11, and F13 (L10-pure, zero node:*).
+    frame: () => {
+      const sampleRows = [{ workflow: "ci", duration_s: 12, status: "completed" }];
+      const pq = writeParquet(fromRows(sampleRows), { codec: "SNAPPY" });
+      // Pre-computed RFC 1952 gzip payload for UTF-8 "ok" (avoids node:zlib inside L10-pure dogfood query).
+      const gzOk = new Uint8Array([31, 139, 8, 0, 0, 0, 0, 0, 0, 3, 203, 207, 6, 0, 71, 221, 220, 121, 2, 0, 0, 0]);
+      const decodedGz = new TextDecoder().decode(PARQUET_COMPRESSORS.GZIP!(gzOk, 2));
+      const decodedAvro = new TextDecoder().decode(inflateAvroDeflate(gzOk, { maxOutputBytes: 16 }));
+      const odcs = toOdcs({
+        database: "chdf",
+        table: "runs",
+        columns: { workflow: t.String, duration_s: t.UInt32 },
+        primaryKey: ["workflow"],
+      });
+      const odcsBack = fromOdcs(odcs);
+      const checks = compileDataChecks("chdf.runs", [{ kind: "nullRate", column: "workflow", maxRate: 0.01 }]);
+      const ossie = toOssie([{ database: "chdf", table: "runs", roles: { eventTime: "created_at" } }], { name: "chdf_dogfood" });
+      const ossieBack = fromOssie(ossie);
+      const view = defineAudienceView({
+        title: "CI Digest",
+        sections: [{ heading: "Summary", body: "Runs: {{table:runs}}" }],
+      });
+      const html = renderAudienceHtml(view, { runs: sampleRows });
+      const staticOut = seal(
+        { runs: completedRuns().select("workflow", "duration_s").limit(1) },
+        { target: "static", staticData: { runs: sampleRows } },
+      );
+      if (
+        pq.byteLength <= 0 ||
+        decodedGz !== "ok" ||
+        decodedAvro !== "ok" ||
+        odcsBack.tables.length !== 1 ||
+        !checks.sql.includes("SELECT") ||
+        ossieBack.datasets.length !== 1 ||
+        !html.includes("Content-Security-Policy") ||
+        !staticOut.staticBundle
+      ) {
+        throw new Error("Expected Waves F4/F8b/F10/F13 pure builders to succeed.");
+      }
+      return issues
+        .filter({ state: "open" })
+        .select("number", "title")
+        .sortBy("number")
+        .limit(5);
+    },
+  },
+  {
+    id: "receipts-and-incremental-dbsp-waves-f14-f15",
+    asks: "Which completed workflows route cleanly to ClickHouse incremental MV and Feldera/DBSP SQL while carrying a verified HMAC receipt chain?",
+    // Exercises Waves F14 (ADR 0256) and F15 (ADR 0257) (L10-pure, explicit issuedAt).
+    frame: () => {
+      const simpleAgg = completedRuns()
+        .groupBy("workflow")
+        .agg((r) => ({ runs: count(), total_s: r.duration_s.sum() }));
+      const statefulJoin = completedRuns()
+        .leftJoin(pulls.select("head_sha", { pull_no: "number" }), { on: "head_sha" })
+        .groupBy("workflow")
+        .agg((r) => ({ runs: count(), max_pull: r.pull_no.max() }));
+      const chPlan = planIncrementalization(simpleAgg, { database: "chdf", tableName: "runs_mv_target", viewName: "runs_mv" });
+      const dbspPlan = planIncrementalization(statefulJoin, { viewName: "runs_pull_dbsp", lateness: "5 MINUTE" });
+      const feldera = emitFelderaSql(statefulJoin, { viewName: "runs_pull_dbsp", lateness: "5 MINUTE" });
+      const ledger = createReceiptLedger({ algorithm: "hmac-sha256", key: "dogfood-demo-key", keyId: "dg-1" });
+      ledger.append({
+        decision: "ALLOW",
+        tool: "query_semantic_model",
+        payload: { route: chPlan.route, planHash: chPlan.planHash },
+        issuedAt: "2027-01-01T00:00:00.000Z",
+      });
+      const head = createReceipt({
+        decision: "ALLOW",
+        tool: "query_semantic_model",
+        prevHash: ledger.headHash(),
+        payload: { route: dbspPlan.route, hasView: feldera.viewDdl.includes("CREATE MATERIALIZED VIEW") },
+        issuedAt: "2027-01-01T00:01:00.000Z",
+        algorithm: "hmac-sha256",
+        key: "dogfood-demo-key",
+        keyId: "dg-1",
+      });
+      const chainRes = verifyReceiptChain([...ledger.list(), head], {
+        key: "dogfood-demo-key",
+        keyId: "dg-1",
+        requireSignature: true,
+        requireMonotonicTime: true,
+      });
+      if (
+        chPlan.route !== "clickhouse-incremental-mv" ||
+        dbspPlan.route !== "feldera-dbsp" ||
+        !feldera.sql.includes("CREATE MATERIALIZED VIEW") ||
+        !chainRes.ok
+      ) {
+        throw new Error("Expected Waves F14/F15 receipt chain and incrementalization checks to succeed.");
+      }
+      return simpleAgg.sortBy(desc("runs"), "workflow").limit(5);
     },
   },
 ];
