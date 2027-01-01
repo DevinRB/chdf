@@ -37,7 +37,7 @@ const makeDb = (prefix: string): string => `${prefix}_${process.pid}_${Math.rand
 // 1. MV Deploy Latency Guard (`checkMvLatencyGuard`)
 // ---------------------------------------------------------------------------
 
-test("L8, L10 [unit]: checkMvLatencyGuard re-exports match across seal/ddl, enforces max_threads, and validates limits/SQL", async () => {
+test("L8, L10 [fixture]: checkMvLatencyGuard re-exports match across seal/ddl, enforces max_threads, and validates limits/SQL", async () => {
   assert.equal(checkMvLatencyGuard, ddlCheckMvLatencyGuard);
   assert.equal(planMvVde, ddlPlanMvVde);
 
@@ -128,7 +128,7 @@ test("L8, L10 [unit]: checkMvLatencyGuard re-exports match across seal/ddl, enfo
 // 2. SQLMesh-Style MV Virtual Data Environments (`planMvVde`)
 // ---------------------------------------------------------------------------
 
-test("L8, L10 [unit]: planMvVde emits deterministic mv_<name>__<hash8> DDL, promote view, rollback, and safe cleanup SQL", () => {
+test("L8, L10 [fixture]: planMvVde emits deterministic mv_<name>__<hash8> DDL, promote view, rollback, and safe cleanup SQL", () => {
   const ticks = tableRef("shop", "orders", { region: t.String, amount: t.Float64 });
   const agg = ticks.groupBy("region").agg((r) => ({ n: count(), total: r.amount.sum() }));
   const prevHash = "deadbeef12345678";
@@ -179,7 +179,7 @@ test("L8, L10 [unit]: planMvVde emits deterministic mv_<name>__<hash8> DDL, prom
 // 3. Structured `log_comment` (with boolean opt-out) & `ops.sealedQueryStats()`
 // ---------------------------------------------------------------------------
 
-test("L8, L11 [unit]: createSealedHandler tags queryId/endpoint/hash JSON by default, supports logComment: false opt-out, and strips secrets/PII", async () => {
+test("L8, L11 [fixture]: createSealedHandler tags queryId/endpoint/hash JSON by default, supports logComment: false opt-out, and strips secrets/PII", async () => {
   const f = tableRef("d", "t", { k: t.String }).select("k");
   const sealed = seal({ salesByRegion: f }, { target: "endpoints" });
   const ep = sealed.endpoints![0]!;
@@ -253,7 +253,7 @@ test("L8, L11 [unit]: createSealedHandler tags queryId/endpoint/hash JSON by def
   );
 });
 
-test("L8, L10 [unit]: ops.sealedQueryStats builds safe SQL over system.query_log and normalizes rows", async () => {
+test("L8, L10 [fixture]: ops.sealedQueryStats builds safe SQL over system.query_log and normalizes rows", async () => {
   assert.equal(ops.sealedQueryStats, sealedQueryStats);
   let capturedSql = "";
   const mockSession = {
@@ -305,7 +305,7 @@ test("L8, L10 [unit]: ops.sealedQueryStats builds safe SQL over system.query_log
 // 4. `src/dev.ts` (`startDevServer`, `splitSqlStatements`) & CLI (`dev`, `top --sealed`, `run --arrow`)
 // ---------------------------------------------------------------------------
 
-test("L8, L10 [unit]: splitSqlStatements respects quotes, escaped quotes, backticks, and comments", () => {
+test("L8, L10 [fixture]: splitSqlStatements respects quotes, escaped quotes, backticks, and comments", () => {
   const stmts = splitSqlStatements(`
     -- leading comment; ignored
     CREATE TABLE \`a;b\` (x String DEFAULT 'it''s;fine') ENGINE = Memory;
@@ -318,7 +318,7 @@ test("L8, L10 [unit]: splitSqlStatements respects quotes, escaped quotes, backti
   assert.match(stmts[1]!, /INSERT INTO `a;b`/);
 });
 
-test("L8 [integration]: startDevServer boots embedded connectLocal(), serves sealed /q/*, /health, /__chdf/status, /mcp, MV guards, hot-reloads on edit, and closes cleanly", async () => {
+test("L8 [fixture]: startDevServer boots embedded connectLocal(), serves sealed /q/*, /health, /__chdf/status, /mcp, MV guards, hot-reloads on edit, and closes cleanly", async () => {
   const dir = mkdtempSync(join(tmpdir(), "chdf-dev-test-"));
   try {
     const ddlFile = join(dir, "schema.sql");
@@ -439,7 +439,7 @@ export const rowCount = orders.agg(() => ({ n: count() }));
   }
 });
 
-test("L5, L10 [integration]: chdf run --arrow and --format arrow emit raw binary ArrowStream bytes to stdout with zero extra text", async () => {
+test("L5, L10 [fixture]: chdf run --arrow and --format arrow emit raw binary ArrowStream bytes to stdout with zero extra text", async () => {
   const dir = mkdtempSync(join(tmpdir(), "chdf-arrow-cli-"));
   try {
     const modPath = join(dir, "sample.mjs");
@@ -511,7 +511,7 @@ export const data = fromRows(
 // ---------------------------------------------------------------------------
 
 test(
-  "L8, L10 [engine]: Wave F6 live verification of checkMvLatencyGuard, planMvVde (create/promote/rollback/cleanup), log_comment + sealedQueryStats, chdf top --sealed, and proxy mode",
+  "L8, L10 [fixture]: Wave F6 live verification of checkMvLatencyGuard, planMvVde (create/promote/rollback/cleanup), log_comment + sealedQueryStats, chdf top --sealed, and proxy mode",
   { skip: !ENGINE_URL },
   async () => {
     const db = makeDb("chdf_f6");

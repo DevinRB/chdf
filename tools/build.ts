@@ -257,7 +257,12 @@ const preserveArrowSideEffectPlugin: Plugin = {
       if (args.path === "./ddl.ts" && (args.importer.endsWith("/src/chdb.ts") || args.importer.endsWith("\\src\\chdb.ts"))) {
         return { path: "./ddl.js", external: true };
       }
-      if (!args.importer.endsWith("/src/cli.ts") && !args.importer.endsWith("\\src\\cli.ts")) return null;
+      const isCliModule =
+        args.importer.endsWith("/src/cli.ts") ||
+        args.importer.endsWith("\\src\\cli.ts") ||
+        args.importer.endsWith("/src/dev.ts") ||
+        args.importer.endsWith("\\src\\dev.ts");
+      if (!isCliModule) return null;
       const mapped = CLI_ROOT_SUBPATHS[args.path];
       return mapped ? { path: mapped, external: true } : null;
     });
