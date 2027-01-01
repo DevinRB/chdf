@@ -10,6 +10,7 @@ import type {
   CacheInvalidationFilter,
   CacheStats,
   Capabilities,
+  ChdfStandardSchema,
   ChDtype,
   Codec,
   CorsOptions,
@@ -19,6 +20,7 @@ import type {
   EndpointTransportOptions,
   ExecOptions,
   FixedDurationInput,
+  InferSealedQueries,
   LegacyEndpointSpec,
   LegacySealManifest,
   LiteralValue,
@@ -44,6 +46,9 @@ import type {
   SealTarget,
   SignManifestAsyncOptions,
   SignManifestOptions,
+  StandardJSONSchemaV1,
+  StandardSchemaV1,
+  StandardSchemaV1Issue,
   Table,
   Transport,
   TransportRequest,
@@ -101,6 +106,7 @@ import { decodeCursor as decodeCursorImpl, encodeCursor as encodeCursorImpl } fr
 import { BYTE_SIZE, IS_DETACHED, ON_DETACH, WITH_META, type TableImpl } from "./result.ts";
 import { createRowBinaryDecoder, decodeRowBinary } from "./rowbinary.ts";
 import { constantTimeEqualHex, hmacSha256Hex, sha256Hex } from "./sha256.ts";
+import { checkJsonSchemaTarget, dtypeToStandardJsonSchema, makeStandardProps } from "./standard-schema.ts";
 import { given, takes } from "./takes.ts";
 import {
   authHeaders,
@@ -114,11 +120,13 @@ import {
 } from "./wire.ts";
 
 export type {
+  ChdfStandardSchema,
   CorsOptions,
   DynamicSealedQueries,
   EndpointSpec,
   EndpointSpecInput,
   EndpointTransportOptions,
+  InferSealedQueries,
   LegacyEndpointSpec,
   LegacySealManifest,
   ManifestSignature,
@@ -133,6 +141,8 @@ export type {
   SealManifestInput,
   SignManifestAsyncOptions,
   SignManifestOptions,
+  StandardJSONSchemaV1,
+  StandardSchemaV1,
   VerifyManifestOptions,
   VerifyManifestSignatureAsyncOptions,
   VerifyManifestSignatureOptions,
@@ -2560,6 +2570,90 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
       },
     );
 
+    const paramSchemaCache = new Map<string, ChdfStandardSchema<any, any>>();
+    const paramSchema = takes("paramSchema", 1, (aliasOrHash: string): ChdfStandardSchema<any, any> => {
+      const entry = resolve(aliasOrHash);
+      const cached = paramSchemaCache.get(entry.hash);
+      if (cached) return cached;
+      const clientParams = entry.parameters.filter((p) => !p.serverOnly);
+      const known = new Set<string>(entry.parameters.map((p) => p.name));
+      const serverOnly = new Set<string>(entry.parameters.filter((p) => p.serverOnly).map((p) => p.name));
+      const buildJson = (io: "input" | "output", opts: { readonly target: string }): Record<string, unknown> => {
+        const target = checkJsonSchemaTarget(opts);
+        const properties: Record<string, unknown> = {};
+        const required: string[] = [];
+        for (const p of clientParams) {
+          const parsed = parseDtype(p.type);
+          const many = p.many === true;
+          const itemDtype = many && parsed.kind === "array" ? parsed.item : parsed;
+          const itemSchema = dtypeToStandardJsonSchema(itemDtype, "param", io, target);
+          properties[p.name] = many ? { type: "array", items: itemSchema } : itemSchema;
+          if (p.required) required.push(p.name);
+        }
+        return {
+          type: "object",
+          properties,
+          ...(required.length ? { required } : {}),
+          additionalProperties: false,
+        };
+      };
+      const std = makeStandardProps<any, any>(
+        (raw: unknown) => {
+          const issues: StandardSchemaV1Issue[] = [];
+          if (raw === undefined) {
+            for (const p of clientParams) {
+              if (p.required) issues.push({ message: `Required parameter ${JSON.stringify(p.name)} is missing.`, path: [p.name] });
+            }
+            return issues.length ? { issues } : { value: {} };
+          }
+          if (!isPlain(raw)) return { issues: [{ message: "Sealed query parameters must be a plain object." }] };
+          for (const k of Object.keys(raw)) {
+            if (FORBIDDEN_KEYS.has(k) || !known.has(k)) {
+              issues.push({ message: `Sealed query ${JSON.stringify(entry.alias)} has no parameter ${JSON.stringify(k)}.`, path: [k] });
+            } else if (serverOnly.has(k)) {
+              issues.push({ message: `Parameter ${JSON.stringify(k)} on ${JSON.stringify(entry.alias)} is server-only.`, path: [k] });
+            }
+          }
+          for (const p of clientParams) {
+            const val = Object.prototype.hasOwnProperty.call(raw, p.name) ? raw[p.name] : undefined;
+            if (val === undefined) {
+              if (p.required) issues.push({ message: `Required parameter ${JSON.stringify(p.name)} is missing.`, path: [p.name] });
+              continue;
+            }
+            const dtype = parseDtype(p.type);
+            const what = `Parameter ${JSON.stringify(p.name)}`;
+            if (p.many || dtype.kind === "array") {
+              if (!Array.isArray(val)) {
+                issues.push({ message: `${what} (${p.type}) expects an array.`, path: [p.name] });
+                continue;
+              }
+              const itemDtype = dtype.kind === "array" ? dtype.item : dtype;
+              const itemText = /^Array\((.*)\)$/.exec(p.type)?.[1] ?? p.type;
+              for (let i = 0; i < val.length; i++) {
+                try {
+                  canonicalScalar(val[i], itemDtype, itemText, what);
+                } catch (err) {
+                  issues.push({ message: err instanceof Error ? err.message : String(err), path: [p.name, i] });
+                }
+              }
+            } else {
+              try {
+                canonicalScalar(val, dtype, p.type, what);
+              } catch (err) {
+                issues.push({ message: err instanceof Error ? err.message : String(err), path: [p.name] });
+              }
+            }
+          }
+          return issues.length ? { issues } : { value: raw };
+        },
+        (opts) => buildJson("input", opts),
+        (opts) => buildJson("output", opts),
+      );
+      const schemaObj = Object.freeze({ "~standard": std });
+      paramSchemaCache.set(entry.hash, schemaObj);
+      return schemaObj;
+    });
+
     const clientObj: Record<PropertyKey, unknown> = {
       manifest,
       queries,
@@ -2570,6 +2664,7 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
       scalar,
       stream,
       options: optionsQuery,
+      paramSchema,
       cache: cacheHandle,
     };
     if (typeof Symbol !== "undefined" && "asyncDispose" in Symbol) {

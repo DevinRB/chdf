@@ -38,6 +38,7 @@ import {
   fn,
   formatSql,
   fromRequest,
+  fromStandardSchema,
   greatest,
   law,
   least,
@@ -134,10 +135,16 @@ import {
   type GuardMode,
   type InferredInlineCol,
   type InferredInlineSchema,
+  type InferSealedQueries,
   type InsertIntoOptions,
   type InsertIntoTarget,
+  type InsertRowOf,
   type InstantValue,
   type InvalidVal,
+  type StandardJSONSchemaV1,
+  type StandardSchemaV1,
+  type TypeSpec,
+  type WireRowOf,
   type Js,
   type Ledger,
   type LedgerSource,
@@ -6268,6 +6275,122 @@ export {
   d242AnyConn, d242AnyConnIface, d242SealOpts, d242SealOptsIface, d242MvOpts, d242MvOptsIface,
   d242SealFactory, d242SealFactoryIface, d242SealFactoryUnannotated, d242Sealed, d242Mv, d242Overlay, d242OverlayIface, d242OverlayConn,
 };
+
+// ---- ADR 0243 (#746): InferSealedQueries, paramSchema, InsertRowOf defaults, WireRowOf, Standard Schema v1.1 ----
+
+const f1Orders = tableRef("shop", "orders", {
+  id: t.UInt64,
+  sym: t.String,
+  note: t.Nullable(t.String),
+  created_at: t.DateTime64(3, "UTC"),
+  day: t.Date,
+  total: t.Float64,
+});
+const f1Queries = {
+  ordersBySym: f1Orders.select("id", "sym", "total"),
+  factory: (cat: ContractCatalog<D242Cat, D242Sem>) => cat.db.shop.orders.select("id", "amt"),
+  typedSpec: {
+    params: { tenant: "" as string, limit: 10 as number | undefined },
+    row: { id: null as unknown as ColType<TInt<64, false>, false> },
+  },
+};
+type F1Map = InferSealedQueries<typeof f1Queries>;
+declare const f1Client: ReturnType<typeof createSealedClient<F1Map>>;
+const f1Rows = f1Client.run("ordersBySym");
+type F1RowSchema = typeof f1Rows extends Promise<Table<infer S>> ? S : never;
+assert<Equal<F1RowSchema["id"], ColType<TInt<64, false>, false>>>();
+assert<Equal<F1RowSchema["sym"], ColType<TStr, false>>>();
+const f1FactoryRows = f1Client.run("factory");
+type F1FactorySchema = typeof f1FactoryRows extends Promise<Table<infer S>> ? S : never;
+assert<Equal<F1FactorySchema["amt"], ColType<TFloat, false>>>();
+
+// SealedClient.paramSchema conforms to StandardJSONSchemaV1
+const f1ParamSchema = f1Client.paramSchema("typedSpec");
+const f1ParamStd: StandardJSONSchemaV1<F1Map["typedSpec"]["params"], F1Map["typedSpec"]["params"]> = f1ParamSchema;
+const f1ParamRes = f1ParamSchema["~standard"].validate({ tenant: "acme" });
+if (!f1ParamRes.issues) {
+  const _t: string = f1ParamRes.value.tenant;
+  void _t;
+}
+// @ts-expect-error unknown query alias rejected on paramSchema
+f1Client.paramSchema("missing_query");
+
+// TypeSpec.~standard conforms to StandardSchemaV1 / StandardJSONSchemaV1
+const f1IntStd: StandardJSONSchemaV1 = t.Int32;
+const f1U64Res = t.UInt64["~standard"].validate(42n);
+if (!f1U64Res.issues) {
+  assert<Equal<typeof f1U64Res.value, bigint>>();
+}
+
+// SemanticModel.requestSchema conforms to StandardJSONSchemaV1
+const f1ReqSchema = dx578Model.requestSchema({ allowTables: ["market.orders"] });
+const f1ReqStd: StandardJSONSchemaV1<AnalyticalRequest, any> = f1ReqSchema;
+
+// InsertRowOf default metadata (via second arg D and via per-column defaultKind) + WireRowOf
+type F1BaseSchema = {
+  readonly id: ColType<TInt<64, false>, false>;
+  readonly sym: ColType<TStr, false>;
+  readonly note: ColType<TStr, true>;
+  readonly created_at: ColType<TTime, false>;
+  readonly day: ColType<TDate, false>;
+  readonly tag: ColType<TStr, false>;
+};
+type F1Defaults = {
+  readonly created_at: "now64(3)";
+  readonly day: { readonly kind: "MATERIALIZED"; readonly expression: "toDate(created_at)" };
+  readonly tag: { readonly kind: "ALIAS"; readonly expression: "upper(sym)" };
+};
+type F1Ins = InsertRowOf<F1BaseSchema, F1Defaults>;
+const f1InsOk: F1Ins = { id: 1n, sym: "AAPL" };
+const f1InsWithOpt: F1Ins = { id: 1n, sym: "AAPL", note: null, created_at: null as unknown as InstantValue };
+// @ts-expect-error missing required non-default column sym
+const f1InsBadMissing: F1Ins = { id: 1n };
+// @ts-expect-error MATERIALIZED column excluded from InsertRowOf
+const f1InsBadMat: F1Ins = { id: 1n, sym: "AAPL", day: null as unknown as DateValue };
+// @ts-expect-error ALIAS column excluded from InsertRowOf
+const f1InsBadAlias: F1Ins = { id: 1n, sym: "AAPL", tag: "AAPL" };
+
+// Backwards-compatible 1-arg InsertRowOf<S>
+type F1PlainIns = InsertRowOf<{ readonly id: ColType<TInt<32, false>, false>; readonly opt: ColType<TStr, true> }>;
+const f1PlainOk: F1PlainIns = { id: 1 };
+
+// Per-column defaultKind metadata directly on schema column
+type F1ColMetaIns = InsertRowOf<{
+  readonly id: ColType<TInt<32, false>, false>;
+  readonly ts: ColType<TTime, false> & { readonly defaultKind: "DEFAULT" };
+  readonly calc: ColType<TInt<32, false>, false> & { readonly defaultKind: "ALIAS" };
+}>;
+const f1ColMetaOk: F1ColMetaIns = { id: 7 };
+
+// WireRowOf maps 64-bit ints, dates, and instants to string
+type F1Wire = WireRowOf<F1BaseSchema>;
+assert<Equal<F1Wire["id"], string>>();
+assert<Equal<F1Wire["sym"], string>>();
+assert<Equal<F1Wire["note"], string | null>>();
+assert<Equal<F1Wire["created_at"], string>>();
+assert<Equal<F1Wire["day"], string>>();
+
+// fromStandardSchema(schema) infers typed SchemaSpec from StandardJSONSchemaV1
+declare const f1ExtStd: StandardJSONSchemaV1<
+  { readonly id: string; readonly count: number },
+  { readonly id: string; readonly score: number; readonly status: "ok" | "err"; readonly note?: string | null }
+>;
+const f1FromStd = fromStandardSchema(f1ExtStd);
+assert<Equal<typeof f1FromStd.id, TypeSpec<TStr, false>>>();
+assert<Equal<typeof f1FromStd.score, TypeSpec<TFloat, false>>>();
+assert<Equal<typeof f1FromStd.status, TypeSpec<TEnum<"ok" | "err">, false>>>();
+assert<Equal<typeof f1FromStd.note, TypeSpec<TStr, true>>>();
+const f1FromStdIn = fromStandardSchema(f1ExtStd, { io: "input" });
+assert<Equal<typeof f1FromStdIn.count, TypeSpec<TFloat, false>>>();
+
+// Verify StandardSchemaV1 compatibility
+const f1BaseStd: StandardSchemaV1 = f1ParamSchema;
+
+export {
+  f1Rows, f1FactoryRows, f1ParamStd, f1IntStd, f1ReqStd, f1InsOk, f1InsWithOpt, f1InsBadMissing, f1InsBadMat, f1InsBadAlias,
+  f1PlainOk, f1ColMetaOk, f1FromStd, f1FromStdIn, f1BaseStd,
+};
+
 
 
 

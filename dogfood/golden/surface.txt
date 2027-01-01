@@ -72,6 +72,7 @@ built     fromRequest
 built     semanticOverlay
 built     encodeCursor
 built     decodeCursor
+built     fromStandardSchema
 built     DecimalValue.unscaled
 built     DecimalValue.scale
 built     DecimalValue.toString
@@ -94,6 +95,7 @@ built     TypeSpec.text
 built     TypeSpec.suggested
 built     TypeSpec.brand
 built     TypeSpec.toString
+built     TypeSpec.~standard
 built     TypeSpecs.Bool
 built     TypeSpecs.Int8
 built     TypeSpecs.Int16
@@ -566,6 +568,7 @@ built     SealedClient.maybeOne
 built     SealedClient.scalar
 built     SealedClient.stream
 built     SealedClient.options
+built     SealedClient.paramSchema
 compiles  Builders.planOf
 compiles  Builders.exprOf
 compiles  Builders.frame
@@ -674,5 +677,6 @@ built     SemanticModel.request
 built     SemanticModel.validateRequest
 built     SemanticModel.safeValidateRequest
 built     SemanticModel.toJsonSchema
+built     SemanticModel.requestSchema
 built     SemanticModel.describe
 built     SemanticModel.toOverlay

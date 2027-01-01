@@ -8,16 +8,21 @@ import type {
   CatalogSnapshot,
   ChDtype,
   ColumnInfo,
-  Frame,
+  InsertRowOf,
   ProjectionInfo,
   Roles,
+  RowJs,
   SchemaOfSpec,
   SchemaSpec,
   ScopedRoles,
   SkipIndexInfo,
+  StandardSchemaV1Props,
+  TableDefaultsSpec,
   TableInfo,
   TableRoles,
   Transport,
+  WireRowOf,
+  Frame,
 } from "../spec/contracts.ts";
 import { versionOf } from "./catalog.ts";
 import { userName } from "./classify.ts";
@@ -30,6 +35,7 @@ import { readRoles } from "./load.ts";
 import type { PlanNode } from "./plan.ts";
 import { diffCatalogs, fromDdl, tokens, type CatalogDiff } from "./pull.ts";
 import { COMPILER_VERSION, quote, sourceKey, type Col } from "./sql.ts";
+import { attachTypeStandardSchema, tableStandardSchema } from "./standard-schema.ts";
 import { isPlainObject } from "./takes.ts";
 import type { TypeSpecImpl } from "./types.ts";
 
@@ -78,7 +84,10 @@ export interface TableProjectionSpec {
   readonly orderBy: readonly string[];
 }
 
-export interface DefineTableSpec<S extends SchemaSpec = SchemaSpec> {
+export interface DefineTableSpec<
+  S extends SchemaSpec = SchemaSpec,
+  D = TableDefaultsSpec<S>,
+> {
   readonly database: string;
   readonly name: string;
   readonly columns: S;
@@ -89,7 +98,7 @@ export interface DefineTableSpec<S extends SchemaSpec = SchemaSpec> {
   readonly sampleBy?: string;
   readonly ttl?: string;
   readonly codecs?: Readonly<Partial<Record<keyof S & string, string>>>;
-  readonly defaults?: Readonly<Partial<Record<keyof S & string, string | TableColumnDefault>>>;
+  readonly defaults?: D & TableDefaultsSpec<S>;
   readonly comments?: Readonly<Partial<Record<keyof S & string, string>>>;
   readonly constraints?: readonly TableConstraintSpec[];
   readonly indexes?: readonly TableSkipIndexSpec[];
@@ -128,10 +137,26 @@ export interface ToDdlOptions {
   readonly onCluster?: string;
 }
 
-export interface DefinedTable<S extends SchemaSpec = SchemaSpec> extends Frame<SchemaOfSpec<S>> {
+export interface DefinedTable<
+  S extends SchemaSpec = SchemaSpec,
+  D = {},
+> extends Frame<SchemaOfSpec<S>> {
   readonly database: string;
   readonly table: string;
+  /** Runtime frozen map from column name to `TypeSpec` descriptor (ADR 0243). */
+  readonly columns: S;
   readonly tableDef: NormalizedTableDef;
+  /** Phantom inferred row type matching `Table<SchemaOfSpec<S>>` JS values (ADR 0243). */
+  readonly $inferRow: RowJs<SchemaOfSpec<S>>;
+  /** Phantom inferred insert row shape honoring `DEFAULT`/`MATERIALIZED`/`ALIAS` metadata (ADR 0243). */
+  readonly $inferInsert: InsertRowOf<SchemaOfSpec<S>, D>;
+  /** Phantom inferred JSONEachRow wire row shape (ADR 0243). */
+  readonly $inferWire: WireRowOf<SchemaOfSpec<S>>;
+  /** Zero-dependency Standard Schema v1.1 validator and JSON Schema converter (L10, ADR 0243). */
+  readonly "~standard": StandardSchemaV1Props<
+    InsertRowOf<SchemaOfSpec<S>, D>,
+    RowJs<SchemaOfSpec<S>>
+  >;
   toDDL(options?: ToDdlOptions): string;
   toTableInfo(): TableInfo;
 }
@@ -256,7 +281,7 @@ export interface SeedCatalogResult {
   readonly skipped: readonly { readonly name: string; readonly reason: string }[];
 }
 
-export type MigrationInput = CatalogSnapshot | readonly DefinedTable<any>[];
+export type MigrationInput = CatalogSnapshot | readonly DefinedTable<any, any>[];
 
 // ---- Constants & Internal Metadata Maps --------------------------------------------------------
 
@@ -692,6 +717,7 @@ export function mapToLocalEngine(engine: string): string {
 class DefinedTableFrame extends Fr {
   readonly database: string;
   readonly table: string;
+  readonly columns: Readonly<Record<string, unknown>>;
   readonly tableDef: NormalizedTableDef;
   readonly #toDDL: (options?: ToDdlOptions) => string;
   readonly #toTableInfo: () => TableInfo;
@@ -701,6 +727,7 @@ class DefinedTableFrame extends Fr {
     cols: readonly Col[],
     database: string,
     table: string,
+    columns: Readonly<Record<string, unknown>>,
     facts: ReturnType<typeof factsOf>,
     tableDef: NormalizedTableDef,
     toDDL: (options?: ToDdlOptions) => string,
@@ -709,9 +736,17 @@ class DefinedTableFrame extends Fr {
     super(node, cols, new Map([[sourceKey(database, table), cols]]), new Map(), undefined, undefined, facts);
     this.database = database;
     this.table = table;
+    const wrappedCols: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(columns)) wrappedCols[k] = attachTypeStandardSchema(v);
+    this.columns = F(wrappedCols);
     this.tableDef = tableDef;
     this.#toDDL = toDDL;
     this.#toTableInfo = toTableInfo;
+    let cachedStd: StandardSchemaV1Props<any, any> | undefined;
+    Object.defineProperty(this, "~standard", {
+      get: () => (cachedStd ??= tableStandardSchema(this.columns as Readonly<Record<string, TypeSpecImpl>>, this.tableDef.columns)),
+      configurable: true,
+    });
     F(this);
   }
 
@@ -742,11 +777,14 @@ function validateExprColumnRefs(expr: string, colSet: ReadonlySet<string>, colNa
 }
 
 /**
- * Define a ClickHouse table once as typed schema-as-code (`@chdf/chdf/ddl`, decision 0239).
- * Returns a frozen `DefinedTable<S>` that is a full queryable `Frame<SchemaOfSpec<S>>` (L1, L2)
- * with `.toDDL()`, `.toTableInfo()`, and `.tableDef`.
+ * Define a ClickHouse table once as typed schema-as-code (`@chdf/chdf/ddl`, decision 0239, ADR 0243).
+ * Returns a frozen `DefinedTable<S, D>` that is a full queryable `Frame<SchemaOfSpec<S>>` (L1, L2)
+ * with `.columns`, `.$inferRow`, `.$inferInsert`, `.$inferWire`, `["~standard"]`, `.toDDL()`, `.toTableInfo()`, and `.tableDef`.
  */
-export function defineTable<S extends SchemaSpec>(spec: DefineTableSpec<S>): DefinedTable<S> {
+export function defineTable<
+  const S extends SchemaSpec,
+  const D = {},
+>(spec: DefineTableSpec<S, D>): DefinedTable<S, D> {
   if (!isPlainObject(spec)) fail("E-TYPE", "defineTable() requires a specification object.");
   const database = userName(spec.database, "defineTable() database");
   const name = userName(spec.name, "defineTable() name");
@@ -987,11 +1025,12 @@ export function defineTable<S extends SchemaSpec>(spec: DefineTableSpec<S>): Def
     base.cols,
     database,
     name,
+    spec.columns,
     factsOf(base),
     tableDef,
     toDDL,
     toTableInfo,
-  ) as unknown as DefinedTable<S>;
+  ) as unknown as DefinedTable<S, D>;
 }
 
 /**
@@ -999,7 +1038,7 @@ export function defineTable<S extends SchemaSpec>(spec: DefineTableSpec<S>): Def
  * full physical DDL metadata (engine parameters, defaults, codecs, TTL, settings) for migrations.
  */
 export function snapshotFromTables(
-  tables: readonly DefinedTable<any>[],
+  tables: readonly DefinedTable<any, any>[],
   options: SnapshotFromTablesOptions = {},
 ): CatalogSnapshot {
   if (!Array.isArray(tables)) fail("E-TYPE", "snapshotFromTables() requires an array of DefinedTable values.");
