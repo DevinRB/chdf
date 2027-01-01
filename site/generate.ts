@@ -307,6 +307,13 @@ const SUBPATH_META: Readonly<
     defaultSize: "optional subpath",
     summary: "Pure structural descriptor factories compatible with `@tanstack/react-query` v5, SWR, and React 19 `use()` (`sealedQueryKey`, `sealedQueryOptions`, `sealedInfiniteQueryOptions`, `createSealedResource`) with zero React runtime dependency.",
   },
+  "./parquet": {
+    stability: "Experimental",
+    runtime: "Browsers, Edge, Node 22.18+",
+    role: "Zero-dependency Parquet reader/writer + HTTP Range pruning",
+    defaultSize: "optional (~63 kB gz)",
+    summary: "Pure-JS Parquet reader and writer (`readParquet`, `readParquetMetadata`, `parquetToLocal`, `writeParquet`) supporting HTTP Range pruning with `HEAD` 403 fallback, Web `DecompressionStream(\"gzip\")` async pass, LZ4/Zstd via shared codec, and zero runtime dependencies.",
+  },
 };
 
 function parseBudgetBytes(budgetsMd: string): ReadonlyMap<string, number> {
