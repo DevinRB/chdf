@@ -127,7 +127,7 @@ function encodeZstdFrame(input: Uint8Array): Uint8Array {
   return out;
 }
 
-test("L4, L10 [unit]: src/compress.ts decodeLz4Block, decodeLz4Hadoop, and decodeZstd handle valid streams and reject corruption", () => {
+test("L4, L10 [fixture]: src/compress.ts decodeLz4Block, decodeLz4Hadoop, and decodeZstd handle valid streams and reject corruption", () => {
   const sample = new TextEncoder().encode("ABCD".repeat(40));
   // Raw LZ4 block with match copy (overlapping offset = 4, litLen = 4, matchLen = 156 -> 15 + 137)
   const rawMatch = new Uint8Array([
@@ -163,7 +163,7 @@ test("L4, L10 [unit]: src/compress.ts decodeLz4Block, decodeLz4Hadoop, and decod
   assert.deepEqual(decodeZstd(zstdBytes, longText.byteLength), longText);
 });
 
-test("L5, L10 [unit]: writeParquet -> readParquetMetadata -> readParquet -> parquetToLocal round-trips types and nulls losslessly", async () => {
+test("L5, L10 [fixture]: writeParquet -> readParquetMetadata -> readParquet -> parquetToLocal round-trips types and nulls losslessly", async () => {
   const inputTable = fromRows(
     [
       {
@@ -270,7 +270,7 @@ test("L5, L10 [unit]: writeParquet -> readParquetMetadata -> readParquet -> parq
   );
 });
 
-test("L4, L10 [unit]: readParquet() decodes ZSTD, LZ4_RAW, LZ4 (Hadoop), and GZIP (Web DecompressionStream) pages", async () => {
+test("L4, L10 [fixture]: readParquet() decodes ZSTD, LZ4_RAW, LZ4 (Hadoop), and GZIP (Web DecompressionStream) pages", async () => {
   const rowCount = 40;
   const columnData = [
     { name: "id", data: Array.from({ length: rowCount }, (_, i) => i) },
@@ -295,8 +295,6 @@ test("L4, L10 [unit]: readParquet() decodes ZSTD, LZ4_RAW, LZ4 (Hadoop), and GZI
         SNAPPY: (input) => input,
         [codec]: compress,
       },
-      rowGroupSize: 20,
-      pageSize: 64,
     });
     pw.write({ columnData, rowGroupSize: 20, pageSize: 64 });
     pw.finish();
@@ -329,7 +327,7 @@ test("L4, L10 [unit]: readParquet() decodes ZSTD, LZ4_RAW, LZ4 (Hadoop), and GZI
   );
 });
 
-test("L10 [unit]: readParquet() uses HTTP Range requests with column projection, row-group pruning, and HEAD 403 fallback", async () => {
+test("L10 [fixture]: readParquet() uses HTTP Range requests with column projection, row-group pruning, and HEAD 403 fallback", async () => {
   const rows = Array.from({ length: 120 }, (_, i) => ({
     id: i,
     keep: `k_${i}`,
@@ -359,7 +357,7 @@ test("L10 [unit]: readParquet() uses HTTP Range requests with column projection,
     const end = Math.min(totalBytes - 1, Number(m[2]));
     const slice = pqBytes.subarray(start, end + 1);
     totalFetched += slice.byteLength;
-    return new Response(slice, {
+    return new Response(slice.slice(), {
       status: 206,
       headers: {
         "content-range": `bytes ${start}-${end}/${totalBytes}`,
@@ -386,7 +384,7 @@ test("L10 [unit]: readParquet() uses HTTP Range requests with column projection,
   assert.equal(outRows[19]!["keep"], "k_59");
 });
 
-test("L8, L10 [unit]: basin(), basinCatalogEndpoint(), and basinCatalogDDL() validate identifiers and emit L8-safe SQL/DDL", () => {
+test("L8, L10 [fixture]: basin(), basinCatalogEndpoint(), and basinCatalogDDL() validate identifiers and emit L8-safe SQL/DDL", () => {
   assert.equal(basinCatalogEndpoint("acc123", "my-lake"), "https://catalog.cloudflarestorage.com/acc123/my-lake");
   assert.throws(() => basinCatalogEndpoint("bad/account", "lake"), (e: unknown) => e instanceof ChdfError && e.code === "E-NAME");
   assert.throws(() => basinCatalogEndpoint("acc123", "bad bucket"), (e: unknown) => e instanceof ChdfError && e.code === "E-NAME");
@@ -415,7 +413,7 @@ test("L8, L10 [unit]: basin(), basinCatalogEndpoint(), and basinCatalogDDL() val
   assert.match(frame.sql().sql, /FROM `my_lake`\.`prod\.orders`/);
 });
 
-test("L8, L10 [unit]: pullIcebergRestCatalog() speaks all 4 Iceberg REST endpoints with Bearer, OAuth2, and WebCrypto AWS SigV4", async () => {
+test("L8, L10 [fixture]: pullIcebergRestCatalog() speaks all 4 Iceberg REST endpoints with Bearer, OAuth2, and WebCrypto AWS SigV4", async () => {
   const mkMockFetch = (
     seen: { url: string; method: string; headers: Headers; body?: string }[],
     options: { requirePrefix?: boolean; oauth?: boolean } = {},
@@ -540,7 +538,7 @@ test("L8, L10 [unit]: pullIcebergRestCatalog() speaks all 4 Iceberg REST endpoin
   );
 });
 
-test("L8 [unit]: chdf pull --iceberg-rest runs serverless without ClickHouse server or chdb", async () => {
+test("L8 [fixture]: chdf pull --iceberg-rest runs serverless without ClickHouse server or chdb", async () => {
   const seenAuth: string[] = [];
   const server = createServer((req, res) => {
     seenAuth.push(req.headers.authorization ?? "");
@@ -626,7 +624,7 @@ test("L8 [unit]: chdf pull --iceberg-rest runs serverless without ClickHouse ser
   }
 });
 
-test("§13, L12 [unit]: advise() emits A-FEDERATED-JOIN, A-REMOTE-PUSHDOWN, and A-HIVE-PRUNING-MISSED with negative controls and loadPlan parity", () => {
+test("§13, L12 [fixture]: advise() emits A-FEDERATED-JOIN, A-REMOTE-PUSHDOWN, and A-HIVE-PRUNING-MISSED with negative controls and loadPlan parity", () => {
   const localOrders = tableRef("analytics", "orders", { id: t.UInt64, amt: t.Float64 });
   const pgUsers = postgres({ namedCollection: "pg_ro", table: "users", columns: { id: t.UInt64, email: t.String } });
   const pgOrders = postgres({ namedCollection: "pg_ro", table: "pg_orders", columns: { id: t.UInt64, amt: t.Float64 } });
