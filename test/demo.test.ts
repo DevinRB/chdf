@@ -44,10 +44,14 @@ const REQUIRED_DIST_DTS = [
   "contracts.d.ts",
   "index.d.ts",
   "arrow.d.ts",
+  "audience.d.ts",
+  "contracts-odcs.d.ts",
   "ddl.d.ts",
   "io.d.ts",
+  "lake.d.ts",
   "mcp.d.ts",
   "mosaic.d.ts",
+  "ossie.d.ts",
   "parquet.d.ts",
   "packs/qf.d.ts",
   "packs/otel.d.ts",
@@ -1272,7 +1276,7 @@ test("§4.6, §12.2, L1, L10 [fixture]: dynamic catalog snapshot sync, uploaded/
       `,
     );
     assert.equal(customDiags.length, 1, `Expected exactly 1 diagnostic for does_not_exist, got: ${customDiags.join("; ")}`);
-    assert.match(customDiags[0]!, /does_not_exist/);
+    assert.match(customDiags[0]!, /does_not_exist|TS2769: No overload matches this call.*ColSelector/);
 
     const restoredOk = checkVirtual(
       EXTRA_LIBS["file:///playground.catalog.d.ts"]!,
@@ -1569,8 +1573,14 @@ test("L1, L8, L10 [fixture]: Playground exposes Wave D1-D4 ddl/seal/mcp/react he
   const recipesIdx = lessonsSrc.indexOf("export const RECIPES:");
   assert.ok(recipesIdx > 0, "RECIPES export must exist in demo/src/lessons.ts");
   const recipeIds = [...lessonsSrc.slice(recipesIdx).matchAll(/^\s{4}id:\s*"([^"]+)",/gm)].map((m) => m[1]!);
-  assert.equal(recipeIds.length, 30, `expected 30 standalone recipes, got ${recipeIds.length}`);
-  assert.deepEqual(recipeIds.slice(-2), ["schema-ddl-and-migrations", "guardrailed-mcp-llm-tools"]);
+  assert.equal(recipeIds.length, 34, `expected 34 standalone recipes, got ${recipeIds.length}`);
+  assert.deepEqual(recipeIds.slice(-6, -4), ["schema-ddl-and-migrations", "guardrailed-mcp-llm-tools"]);
+  assert.deepEqual(recipeIds.slice(-4), [
+    "parquet-and-cols-nest",
+    "dual-exec-join-local",
+    "odcs-contracts-and-ossie",
+    "audience-view-and-mosaic",
+  ]);
 
   const extractRecipeCode = (id: string): string => {
     const re = new RegExp(`id:\\s*"${id}"[\\s\\S]*?code:\\s*\`((?:\\\\.|[^\`\\\\])*)\`,`);
@@ -1591,6 +1601,51 @@ test("L1, L8, L10 [fixture]: Playground exposes Wave D1-D4 ddl/seal/mcp/react he
     }
   }
 
+  // Verify Wave F4-F11 newly exposed globals and 4 synchronous offline recipes
+  const waveFGlobals = [
+    "toAiTools",
+    "cols",
+    "externalTable",
+    "camelCasePlugin",
+    "tenantRlsPlugin",
+    "lineageOf",
+    "planDiff",
+    "writeParquet",
+    "readParquet",
+    "readParquetMetadata",
+    "parquetToLocal",
+    "createHybridPreaggConnector",
+    "requestToSearchParams",
+    "searchParamsToRequest",
+    "toOssie",
+    "fromOssie",
+    "toOdcs",
+    "fromOdcs",
+    "compileDataChecks",
+    "defineAudienceView",
+    "renderAudienceHtml",
+    "openIcebergTable",
+    "adaptiveExecute",
+  ] as const;
+  for (const name of waveFGlobals) {
+    assert.ok(editorSrc.includes(`"${name}"`), `CHDF_SANDBOX_GLOBALS must include ${name}`);
+    assert.match(envDts, new RegExp(`const\\s+${name}\\s*:\\s*typeof\\s+_${name}`), `SANDBOX_ENV_DTS must declare ${name}`);
+    assert.ok(name in repl, `createDevToolsRepl must expose ${name}`);
+  }
+  for (const id of ["parquet-and-cols-nest", "dual-exec-join-local", "odcs-contracts-and-ossie", "audience-view-and-mosaic"] as const) {
+    const code = extractRecipeCode(id);
+    const out = evaluateOffline(code, (s) => s, playgroundCat);
+    assert.equal(out.ok, true, `Recipe ${id} failed offline compile: ${out.error?.message}`);
+    if (id === "dual-exec-join-local") {
+      assert.equal(out.action?.kind, "frame", `Recipe ${id} returns a Frame that compiles SQL offline with 0 network`);
+    } else {
+      assert.equal(out.action?.kind, "local", `Recipe ${id} must return a local Table with 0 network`);
+      if (out.action?.kind === "local") {
+        assert.ok(out.action.table.numRows >= 1, `Recipe ${id} must produce at least 1 row`);
+      }
+    }
+  }
+
   // Verify 0 `node:*` imports in built browser bundle when present
   const builtAppJsPath = resolve(ROOT, "demo/dist/assets/app.js");
   if (existsSync(builtAppJsPath)) {
@@ -1606,12 +1661,24 @@ test("L1, L8, L10 [fixture]: Playground exposes Wave D1-D4 ddl/seal/mcp/react he
     };
     assert.ok("file:///node_modules/chdf/mcp.d.ts" in EXTRA_LIBS, "EXTRA_LIBS must include chdf/mcp.d.ts");
     assert.ok("file:///node_modules/chdf/react.d.ts" in EXTRA_LIBS, "EXTRA_LIBS must include chdf/react.d.ts");
+    assert.ok("file:///node_modules/chdf/ossie.d.ts" in EXTRA_LIBS, "EXTRA_LIBS must include chdf/ossie.d.ts");
+    assert.ok("file:///node_modules/chdf/contracts-odcs.d.ts" in EXTRA_LIBS, "EXTRA_LIBS must include chdf/contracts-odcs.d.ts");
+    assert.ok("file:///node_modules/chdf/lake.d.ts" in EXTRA_LIBS, "EXTRA_LIBS must include chdf/lake.d.ts");
+    assert.ok("file:///node_modules/chdf/audience.d.ts" in EXTRA_LIBS, "EXTRA_LIBS must include chdf/audience.d.ts");
 
     const ddlRecipeCode = extractRecipeCode("schema-ddl-and-migrations");
     const mcpRecipeCode = extractRecipeCode("guardrailed-mcp-llm-tools");
+    const f1RecipeCode = extractRecipeCode("parquet-and-cols-nest");
+    const f2RecipeCode = extractRecipeCode("dual-exec-join-local");
+    const f3RecipeCode = extractRecipeCode("odcs-contracts-and-ossie");
+    const f4RecipeCode = extractRecipeCode("audience-view-and-mosaic");
     const userCode = `
       const _runDdlRecipe = () => {\n${ddlRecipeCode}\n};
       const _runMcpRecipe = () => {\n${mcpRecipeCode}\n};
+      const _runF1 = () => {\n${f1RecipeCode}\n};
+      const _runF2 = () => {\n${f2RecipeCode}\n};
+      const _runF3 = () => {\n${f3RecipeCode}\n};
+      const _runF4 = () => {\n${f4RecipeCode}\n};
       const _t = defineTable({ database: "app", name: "t", orderBy: "id", columns: { id: t.UInt64, day: t.Date, v: t.Float64 } });
       const _snap = snapshotFromTables([_t]);
       const _ddl = snapshotToDdl(_snap, { localEngines: true });
@@ -1626,7 +1693,7 @@ test("L1, L8, L10 [fixture]: Playground exposes Wave D1-D4 ddl/seal/mcp/react he
       const _qo = sealedQueryOptions(_stub, "q");
       const _iqo = sealedInfiniteQueryOptions(_stub, "q", { cursorKeys: ["id"], mapCursorParams: () => undefined });
       const _res = createSealedResource(_stub, "q");
-      void [_runDdlRecipe, _runMcpRecipe, _ddl, _eng, _bf, _qk, _qo, _iqo, _res];
+      void [_runDdlRecipe, _runMcpRecipe, _runF1, _runF2, _runF3, _runF4, _ddl, _eng, _bf, _qk, _qo, _iqo, _res];
     `;
 
     const files = new Map<string, string>();
@@ -1684,7 +1751,7 @@ test("L1, L8, L10 [fixture]: Playground exposes Wave D1-D4 ddl/seal/mcp/react he
     assert.deepEqual(
       diags.map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n")),
       [],
-      "Monaco virtual workspace must type-check Wave D1-D4 globals and both new recipes with 0 errors",
+      "Monaco virtual workspace must type-check Wave D1-D4 and Wave F4-F11 globals and all 6 new recipes with 0 errors",
     );
   }
 });

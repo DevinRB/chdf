@@ -33,8 +33,10 @@ function collectOfflineRunnableExamples(): string[] {
   }
   const runnableFiles = [
     "arrow-python/export-arrow.ts",
+    "audience-and-mcp-apps/index.ts",
     "chdb-parquet/index.ts",
     "ddl-and-writes/index.ts",
+    "edge-lakehouse-parquet/index.ts",
     "grafana-and-dbt/mv-synthesis.ts",
     "mcp-analytics-agent/index.ts",
     "node-quickstart/index.ts",
@@ -105,6 +107,17 @@ export function checkExamples(): {
   const tsconfigPath = join(workDir, "tsconfig.json");
   const typeRoots = [join(ROOT, "node_modules/@types")];
 
+  const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as {
+    readonly exports?: Readonly<Record<string, { readonly types?: string } | string>>;
+  };
+  const tsPaths: Record<string, string[]> = {};
+  for (const [subpath, target] of Object.entries(pkg.exports ?? {})) {
+    const typesRel = typeof target === "string" ? undefined : target.types;
+    if (!typesRel) continue;
+    const spec = subpath === "." ? "@chdf/chdf" : `@chdf/chdf/${subpath.slice(2)}`;
+    tsPaths[spec] = [resolve(ROOT, typesRel)];
+  }
+
   const tsconfig = {
     compilerOptions: {
       target: "es2023",
@@ -120,10 +133,7 @@ export function checkExamples(): {
       noUncheckedIndexedAccess: true,
       erasableSyntaxOnly: true,
       verbatimModuleSyntax: true,
-      paths: {
-        "@chdf/chdf": [join(ROOT, "dist/index.d.ts")],
-        "@chdf/chdf/*": [join(ROOT, "dist/*.d.ts")],
-      },
+      paths: tsPaths,
     },
     files,
   };

@@ -102,6 +102,10 @@ import {
   tableRef,
   toLocal,
   toSource,
+  cols,
+  externalTable,
+  camelCasePlugin,
+  tenantRlsPlugin,
   ts,
   validateRequest,
   when,
@@ -132,7 +136,13 @@ import {
   toSerializableRows,
   toTsv,
 } from "../../src/io.ts";
-import { createMcpServer, toLlmTools } from "../../src/mcp.ts";
+import { createMcpServer, toAiTools, toLlmTools } from "../../src/mcp.ts";
+import { parquetToLocal, readParquet, readParquetMetadata, writeParquet } from "../../src/parquet.ts";
+import { createHybridPreaggConnector, requestToSearchParams, searchParamsToRequest } from "../../src/mosaic.ts";
+import { fromOssie, toOssie } from "../../src/ossie.ts";
+import { compileDataChecks, fromOdcs, toOdcs } from "../../src/contracts-odcs.ts";
+import { defineAudienceView, renderAudienceHtml } from "../../src/audience.ts";
+import { adaptiveExecute, openIcebergTable } from "../../src/lake.ts";
 import {
   createSealedResource,
   sealedInfiniteQueryOptions,
@@ -180,7 +190,7 @@ import { defaultCapabilities } from "../../src/probe.ts";
 import { typesOf } from "../../src/pull.ts";
 import type { PlanNode } from "../../src/plan.ts";
 import { unwrapDtype } from "../../src/result.ts";
-import { seal, synthesizeBackfill, synthesizeMv } from "../../src/seal.ts";
+import { lineageOf, planDiff, seal, synthesizeBackfill, synthesizeMv } from "../../src/seal.ts";
 import { createSealedHandler } from "../../src/sealed.ts";
 import { localFrameData } from "../../src/semantics.ts";
 import { quote as quoteIdent, type Compiled } from "../../src/sql.ts";
@@ -1022,6 +1032,29 @@ function buildSandboxBindings(
     ["createSealedHandler", createSealedHandler],
     ["createMcpServer", createMcpServer],
     ["toLlmTools", toLlmTools],
+    ["toAiTools", toAiTools],
+    ["cols", cols],
+    ["externalTable", externalTable],
+    ["camelCasePlugin", camelCasePlugin],
+    ["tenantRlsPlugin", tenantRlsPlugin],
+    ["lineageOf", lineageOf],
+    ["planDiff", planDiff],
+    ["writeParquet", writeParquet],
+    ["readParquet", readParquet],
+    ["readParquetMetadata", readParquetMetadata],
+    ["parquetToLocal", parquetToLocal],
+    ["createHybridPreaggConnector", createHybridPreaggConnector],
+    ["requestToSearchParams", requestToSearchParams],
+    ["searchParamsToRequest", searchParamsToRequest],
+    ["toOssie", toOssie],
+    ["fromOssie", fromOssie],
+    ["toOdcs", toOdcs],
+    ["fromOdcs", fromOdcs],
+    ["compileDataChecks", compileDataChecks],
+    ["defineAudienceView", defineAudienceView],
+    ["renderAudienceHtml", renderAudienceHtml],
+    ["openIcebergTable", openIcebergTable],
+    ["adaptiveExecute", adaptiveExecute],
     ["sealedQueryKey", sealedQueryKey],
     ["sealedQueryOptions", sealedQueryOptions],
     ["sealedInfiniteQueryOptions", sealedInfiniteQueryOptions],
@@ -2302,6 +2335,29 @@ export function createDevToolsRepl(
     createSealedHandler,
     createMcpServer,
     toLlmTools,
+    toAiTools,
+    cols,
+    externalTable,
+    camelCasePlugin,
+    tenantRlsPlugin,
+    lineageOf,
+    planDiff,
+    writeParquet,
+    readParquet,
+    readParquetMetadata,
+    parquetToLocal,
+    createHybridPreaggConnector,
+    requestToSearchParams,
+    searchParamsToRequest,
+    toOssie,
+    fromOssie,
+    toOdcs,
+    fromOdcs,
+    compileDataChecks,
+    defineAudienceView,
+    renderAudienceHtml,
+    openIcebergTable,
+    adaptiveExecute,
     sealedQueryKey,
     sealedQueryOptions,
     sealedInfiniteQueryOptions,

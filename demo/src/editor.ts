@@ -108,6 +108,10 @@ export const SANDBOX_ENV_DTS = `import type {
   semanticOverlay as _semanticOverlay,
   toSource as _toSource,
   parseSource as _parseSource,
+  cols as _cols,
+  externalTable as _externalTable,
+  camelCasePlugin as _camelCasePlugin,
+  tenantRlsPlugin as _tenantRlsPlugin,
 } from "chdf";
 import type {
   defineTable as _defineTable,
@@ -118,8 +122,37 @@ import type {
 } from "chdf/ddl";
 import type {
   createMcpServer as _createMcpServer,
+  toAiTools as _toAiTools,
   toLlmTools as _toLlmTools,
 } from "chdf/mcp";
+import type {
+  parquetToLocal as _parquetToLocal,
+  readParquet as _readParquet,
+  readParquetMetadata as _readParquetMetadata,
+  writeParquet as _writeParquet,
+} from "chdf/parquet";
+import type {
+  createHybridPreaggConnector as _createHybridPreaggConnector,
+  requestToSearchParams as _requestToSearchParams,
+  searchParamsToRequest as _searchParamsToRequest,
+} from "chdf/mosaic";
+import type {
+  fromOssie as _fromOssie,
+  toOssie as _toOssie,
+} from "chdf/ossie";
+import type {
+  compileDataChecks as _compileDataChecks,
+  fromOdcs as _fromOdcs,
+  toOdcs as _toOdcs,
+} from "chdf/contracts-odcs";
+import type {
+  defineAudienceView as _defineAudienceView,
+  renderAudienceHtml as _renderAudienceHtml,
+} from "chdf/audience";
+import type {
+  adaptiveExecute as _adaptiveExecute,
+  openIcebergTable as _openIcebergTable,
+} from "chdf/lake";
 import type {
   createSealedResource as _createSealedResource,
   sealedInfiniteQueryOptions as _sealedInfiniteQueryOptions,
@@ -127,6 +160,8 @@ import type {
   sealedQueryOptions as _sealedQueryOptions,
 } from "chdf/react";
 import type {
+  lineageOf as _lineageOf,
+  planDiff as _planDiff,
   seal as _seal,
   synthesizeBackfill as _synthesizeBackfill,
   synthesizeMv as _synthesizeMv,
@@ -391,6 +426,52 @@ declare global {
   const createMcpServer: typeof _createMcpServer;
   /** Generate OpenAI, Anthropic, or Gemini function-calling tool schemas from a \`SemanticModel\`, \`SealManifest\`, or \`McpServerOptions\` (\`chdf/mcp\`). */
   const toLlmTools: typeof _toLlmTools;
+  /** Generate Vercel AI SDK tool map from a \`SemanticModel\`, \`SealManifest\`, or \`McpServerOptions\` (\`chdf/mcp\`). */
+  const toAiTools: typeof _toAiTools;
+  /** Column-selector helpers (\`cols.numeric()\`, \`cols.match()\`, \`cols.except()\`, etc.). */
+  const cols: typeof _cols;
+  /** Declare an inline/local external table for dual execution and \`joinLocal()\`. */
+  const externalTable: typeof _externalTable;
+  /** Connection plugin mapping snake_case SQL columns to camelCase JS properties. */
+  const camelCasePlugin: typeof _camelCasePlugin;
+  /** Connection plugin enforcing tenant row-level security predicates. */
+  const tenantRlsPlugin: typeof _tenantRlsPlugin;
+  /** Compute column- and table-level lineage for a Frame or IR plan (\`chdf/seal\`). */
+  const lineageOf: typeof _lineageOf;
+  /** Diff two chdf IR plans semantically (\`chdf/seal\`). */
+  const planDiff: typeof _planDiff;
+  /** Encode a Table into pure-JS Apache Parquet bytes (\`chdf/parquet\`). */
+  const writeParquet: typeof _writeParquet;
+  /** Decode pure-JS Apache Parquet bytes into a Table (\`chdf/parquet\`). */
+  const readParquet: typeof _readParquet;
+  /** Inspect Apache Parquet metadata without decoding row groups (\`chdf/parquet\`). */
+  const readParquetMetadata: typeof _readParquetMetadata;
+  /** Read Apache Parquet bytes directly into a pure-JS \`LocalFrame\` (\`chdf/parquet\`). */
+  const parquetToLocal: typeof _parquetToLocal;
+  /** Create a ratio-safe hybrid pre-aggregation connector for cross-filtering (\`chdf/mosaic\`). */
+  const createHybridPreaggConnector: typeof _createHybridPreaggConnector;
+  /** Encode an \`AnalyticalRequest\` into deterministic URL query parameters (\`chdf/mosaic\`). */
+  const requestToSearchParams: typeof _requestToSearchParams;
+  /** Decode URL query parameters back into an \`AnalyticalRequest\` (\`chdf/mosaic\`). */
+  const searchParamsToRequest: typeof _searchParamsToRequest;
+  /** Export a semantic model or dataset array to Apache Ossie / OSI v0.1–v0.2 (\`chdf/ossie\`). */
+  const toOssie: typeof _toOssie;
+  /** Import an Apache Ossie / OSI document into chdf dataset metadata (\`chdf/ossie\`). */
+  const fromOssie: typeof _fromOssie;
+  /** Export table schemas and checks to ODCS v3.2 (\`chdf/contracts\`). */
+  const toOdcs: typeof _toOdcs;
+  /** Import an ODCS v3.2 data contract (\`chdf/contracts\`). */
+  const fromOdcs: typeof _fromOdcs;
+  /** Compile ODCS/statistical data-quality checks into one parameterized SELECT (\`chdf/contracts\`). */
+  const compileDataChecks: typeof _compileDataChecks;
+  /** Validate and freeze a provenance-linked \`AudienceView\` spec (\`chdf/audience\`). */
+  const defineAudienceView: typeof _defineAudienceView;
+  /** Render a CSP-strict, zero-CDN, SHA-256 provenance-linked HTML report (\`chdf/audience\`). */
+  const renderAudienceHtml: typeof _renderAudienceHtml;
+  /** Open an Apache Iceberg v1–v3 table directly on the edge over HTTP Range requests (\`chdf/lake\`). */
+  const openIcebergTable: typeof _openIcebergTable;
+  /** Execute an Iceberg query on edge within budget or escalate transparently to ClickHouse (\`chdf/lake\`). */
+  const adaptiveExecute: typeof _adaptiveExecute;
   /** Produce a deterministic, JSON-safe cache key tuple for TanStack Query v5 and SWR (\`chdf/react\`). */
   const sealedQueryKey: typeof _sealedQueryKey;
   /** Build a TanStack Query v5 / SWR compatible descriptor for a sealed query (\`chdf/react\`). */
@@ -790,6 +871,29 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "createSealedHandler",
   "createMcpServer",
   "toLlmTools",
+  "toAiTools",
+  "cols",
+  "externalTable",
+  "camelCasePlugin",
+  "tenantRlsPlugin",
+  "lineageOf",
+  "planDiff",
+  "writeParquet",
+  "readParquet",
+  "readParquetMetadata",
+  "parquetToLocal",
+  "createHybridPreaggConnector",
+  "requestToSearchParams",
+  "searchParamsToRequest",
+  "toOssie",
+  "fromOssie",
+  "toOdcs",
+  "fromOdcs",
+  "compileDataChecks",
+  "defineAudienceView",
+  "renderAudienceHtml",
+  "openIcebergTable",
+  "adaptiveExecute",
   "sealedQueryKey",
   "sealedQueryOptions",
   "sealedInfiniteQueryOptions",

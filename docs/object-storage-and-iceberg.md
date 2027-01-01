@@ -236,6 +236,66 @@ const events = catalogTable({
 const total = events.agg({ n: count() });
 ```
 
+## 5. Pure-JS Edge & Browser Iceberg Engine (`@chdf/chdf/lake`)
+
+For zero-server analytics in Cloudflare Workers, Deno Deploy, browsers, and Node.js, `@chdf/chdf/lake` reads Apache Iceberg v1–v3 tables directly over HTTP Range requests with manifest, partition, min/max bounds, column projection, and Parquet row-group pruning — using zero runtime dependencies, zero `node:*` imports, and zero Wasm codecs:
+
+```ts
+import { openIcebergTable, adaptiveExecute } from "@chdf/chdf/lake";
+
+// Edge-first Iceberg read with lossless 64-bit time travel:
+const table = await openIcebergTable("https://lake.example.com/warehouse/events/metadata/v3.metadata.json", {
+  timeTravel: { snapshotId: 4938271650123456789n },
+  auth: { kind: "bearer", token: env.ICEBERG_TOKEN }, // or sigv4 / oauth2 / vended REST creds
+  maxFiles: 16,
+  maxBytes: 64 * 1024 * 1024,
+  maxRows: 500_000,
+});
+
+// Adaptive execution: runs locally on edge within budget, or escalates transparently to ClickHouse icebergS3()/s3Tables()
+const res = await adaptiveExecute(
+  {
+    metadataUrl: "https://lake.example.com/warehouse/events/metadata/v3.metadata.json",
+    s3Url: "s3://my-lake/warehouse/events/",
+  },
+  (f) => f.filter((r) => r.event_date.eq("2026-12-01")).limit(100),
+  { connection: ch, onEscalate: "clickhouse" },
+);
+```
+
+- Supports REST catalogs with vended S3 credentials, WebCrypto AWS SigV4 / Bearer / OAuth2 authentication, lossless `bigint` snapshot IDs, and automatic `HEAD` fallback when object stores return `403`/`405`/`501`.
+- Default edge budgets (`maxFiles: 16`, `maxBytes: 64 MiB`, `maxRows: 500k`) raise `E-BUDGET` unless `adaptiveExecute()` escalates cleanly to ClickHouse with hoisted Iceberg settings.
+- Deflate-compressed Avro manifests throw `E-CAPABILITY` in pure-JS mode and escalate cleanly via `adaptiveExecute()`.
+
+## 6. Pure-JS Parquet I/O (`@chdf/chdf/parquet`) & REST Catalog Pull
+
+Read, inspect, and write Apache Parquet files purely in JavaScript with zero server or `chdb` requirement:
+
+```ts
+import { parquetToLocal, readParquet, readParquetMetadata, writeParquet } from "@chdf/chdf/parquet";
+
+const bytes = writeParquet(myTable, { codec: "SNAPPY" });
+const meta = await readParquetMetadata(bytes);
+const local = await parquetToLocal(bytes);
+const roundTripped = await readParquet(bytes);
+```
+
+To pull catalog schemas directly from an Iceberg REST catalog into `catalog.json` / `catalog.ts`:
+
+```bash
+npx @chdf/chdf pull --iceberg-rest https://catalog.example.com/v1 --warehouse analytics --out catalog.json
+```
+
+## 7. Federated Scan Advisories
+
+`advise()` and `chdf check` emit dedicated advisories for object-storage and Iceberg queries:
+
+| Advisory | Trigger | Fix |
+| :-- | :-- | :-- |
+| `A-FEDERATED-JOIN` | Join combines heterogeneous remote/external sources (or remote + local ClickHouse) without semi-join or pre-aggregation | Pre-aggregate or filter the remote side, or use `semiJoin`/`antiJoin` before joining across heterogeneous external or local sources |
+| `A-REMOTE-PUSHDOWN` | Filter over a federated `postgresql`, `mysql`, or `sqlite` source uses an expression ClickHouse cannot push down | Replace ClickHouse-specific functions or expressions with simple column comparisons (`eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `isIn`, `isNull`) |
+| `A-HIVE-PRUNING-MISSED` | Hive-partitioned S3/R2/URL or Iceberg/Delta Lake source scanned without partition pruning enabled or without a pruning filter | Enable `hivePartitioning: true` (`use_hive_partitioning = 1`) or `partitionPruning: true` (`use_iceberg_partition_pruning = 1`) and add a filter predicate on the partition column |
+
 ## Runnable Examples
 
-See the offline CI-typechecked examples in [`examples/object-storage/`](../examples/object-storage) or try all four presets interactively in the [Playground](https://devinrb.github.io/chdf/play/).
+See the offline CI-typechecked examples in [`examples/object-storage/`](../examples/object-storage) and [`examples/edge-lakehouse-parquet/`](../examples/edge-lakehouse-parquet), or try presets interactively in the [Playground](https://devinrb.github.io/chdf/play/).

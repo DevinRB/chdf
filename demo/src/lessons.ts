@@ -2456,4 +2456,157 @@ const rows = openAiTools.map((tool) => ({
 
 toLocal(fromRows(rows)).select("tool", "provider", "mcp_tools", "description")`,
   },
+  {
+    id: "parquet-and-cols-nest",
+    title: "Pure-JS Parquet, cols.* & nest()",
+    table: "inline.orders",
+    badge: "Parquet · nest()",
+    description:
+      "Encode rows to pure-JS Apache Parquet bytes with `writeParquet()` (zero Wasm, zero server), scale numeric columns via `cols.numeric()`, and roll up nested line items with `nest()`.",
+    code: `// Pure-JS Parquet writer + cols.numeric() + Malloy-style nest() — 100% offline, 0 B network
+const lines = [
+  { cust: "acme", sku: "A1", qty: 3, price: 25.5 },
+  { cust: "acme", sku: "B2", qty: 2, price: 40.0 },
+  { cust: "globex", sku: "A1", qty: 5, price: 25.5 },
+];
+const pqBytes = writeParquet(fromRows(lines), { codec: "SNAPPY" });
+const local = toLocal(fromRows(lines));
+const scaled = local.assignEach(cols.numeric().exclude("qty"), (c) => c.mul(1.1));
+const nested = local.nest("items", {
+  by: ["cust"],
+  select: ["sku", "qty", "price"],
+  where: (r) => r.qty.gt(0),
+  agg: (r) => ({ total_qty: r.qty.sum() }),
+});
+const summary = [...nested.collect().rows()].map((row) => ({
+  cust: String(row.cust),
+  total_qty: Number(row.total_qty),
+  parquet_bytes: pqBytes.byteLength,
+  scaled_cols: scaled.info().fields.length,
+}));
+
+toLocal(fromRows(summary)).select("cust", "total_qty", "parquet_bytes", "scaled_cols")`,
+  },
+  {
+    id: "dual-exec-join-local",
+    title: "Dual Execution: externalTable() & joinLocal()",
+    table: "default.uk_price_paid",
+    badge: "joinLocal · Plugin",
+    description:
+      "Join remote ClickHouse tables against inline JavaScript lookup rows via `externalTable()` and `joinLocal()`, and inspect `camelCasePlugin()` / `tenantRlsPlugin()` hooks with 0 B network.",
+    code: `// Dual execution: externalTable() + Frame.joinLocal() + plugin hooks — 100% offline compile
+const ext = externalTable("region_targets", [
+  { town: "LONDON", target_gbp: 750_000 },
+  { town: "OXFORD", target_gbp: 520_000 },
+]);
+const camel = camelCasePlugin();
+const rls = tenantRlsPlugin({ column: "tenant_id", value: "acme" });
+void [ext.info().fields.length, camel.name, rls.name];
+
+db.default.uk_price_paid
+  .filter((r) => r.type.eq("detached"))
+  .joinLocal(
+    [
+      { town: "LONDON", tier: "Tier 1" },
+      { town: "OXFORD", tier: "Tier 2" },
+    ],
+    "town",
+  )
+  .select("town", "price", "tier")
+  .limit(10)`,
+  },
+  {
+    id: "odcs-contracts-and-ossie",
+    title: "ODCS v3.2 Contracts & Apache Ossie Interchange",
+    table: "analytics.orders",
+    badge: "ODCS · Ossie",
+    description:
+      "Round-trip schemas through Open Data Contract Standard v3.2 (`toOdcs`/`fromOdcs`), compile single-SELECT data checks (`compileDataChecks`), and export Apache Ossie/OSI models (`toOssie`/`fromOssie`).",
+    code: `// ODCS v3.2 contracts, single-SELECT checks & Apache Ossie/OSI interchange — 100% offline
+const odcsDoc = toOdcs({
+  database: "analytics",
+  table: "orders",
+  columns: { order_id: t.UInt64, symbol: t.String, amount: t.Float64 },
+  primaryKey: ["order_id"],
+});
+const odcsBack = fromOdcs(odcsDoc);
+const checks = compileDataChecks("analytics.orders", [
+  { kind: "nullRate", column: "symbol", maxRate: 0.01 },
+  { kind: "regex", column: "symbol", pattern: "^[A-Z]{1,5}$" },
+]);
+const ossieDoc = toOssie(
+  [{ database: "analytics", table: "orders", roles: { eventTime: "order_date" } }],
+  { name: "orders_semantic" },
+);
+const ossieBack = fromOssie(ossieDoc);
+
+toLocal(
+  fromRows([
+    {
+      format: "ODCS",
+      version: odcsBack.apiVersion,
+      items: odcsBack.tables.length,
+      detail: "params=" + checks.params.length + " " + checks.sql.slice(0, 48),
+    },
+    {
+      format: "Ossie",
+      version: String(ossieDoc.version),
+      items: ossieBack.datasets.length,
+      detail: ossieBack.datasets[0]?.table ?? "",
+    },
+  ]),
+).select("format", "version", "items", "detail")`,
+  },
+  {
+    id: "audience-view-and-mosaic",
+    title: "Audience Views, Mosaic URL State & Static Bundle",
+    table: "analytics.daily_rev",
+    badge: "Audience · Mosaic",
+    description:
+      "Render a CSP-strict, SHA-256 provenance-linked HTML report (`defineAudienceView`/`renderAudienceHtml`), round-trip Mosaic URL state, and seal a zero-backend static bundle offline.",
+    code: `// Audience View HTML + Mosaic URL state + seal({ target: "static" }) — 100% offline
+const view = defineAudienceView({
+  title: "Q4 Regional Revenue",
+  sections: [
+    {
+      heading: "Highlights",
+      body: "Revenue: {{metric:rev.amount | format=currency:USD}}\\n\\n{{table:rev}}\\n\\n{{chart:rev | y=amount}}",
+    },
+  ],
+});
+const sampleRows = [
+  { region: "US", amount: 48500 },
+  { region: "EU", amount: 31200 },
+];
+const html = renderAudienceHtml(view, { rev: sampleRows });
+const qs = requestToSearchParams({ from: "daily_rev", by: ["region"], limit: 10 });
+const back = searchParamsToRequest(qs);
+const revFrame = tableRef("analytics", "daily_rev", { region: t.String, amount: t.Float64 })
+  .groupBy("region")
+  .agg((r) => ({ amount: r.amount.sum() }));
+const staticOut = seal({ rev: revFrame }, { target: "static", staticData: { rev: sampleRows } });
+
+toLocal(
+  fromRows([
+    {
+      component: "audience-html",
+      bytes: html.length,
+      csp: html.includes("Content-Security-Policy"),
+      detail: "provenance=" + html.includes("chdf-provenance"),
+    },
+    {
+      component: "mosaic-url",
+      bytes: qs.toString().length,
+      csp: back.from === "daily_rev",
+      detail: qs.toString(),
+    },
+    {
+      component: "static-bundle",
+      bytes: JSON.stringify(staticOut.staticBundle).length,
+      csp: Boolean(staticOut.staticBundle),
+      detail: "queries=" + staticOut.manifest.queries.length,
+    },
+  ]),
+).select("component", "bytes", "csp", "detail")`,
+  },
 ];

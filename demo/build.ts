@@ -23,12 +23,17 @@ const MONACO_VS = resolve(DEMO, "node_modules/monaco-editor/esm/vs");
 const CHDF_ENTRY_MAP: Readonly<Record<string, string>> = {
   chdf: resolve(ROOT, "src/index.ts"),
   "chdf/arrow": resolve(ROOT, "src/arrow.ts"),
+  "chdf/audience": resolve(ROOT, "src/audience.ts"),
+  "chdf/contracts": resolve(ROOT, "src/contracts-odcs.ts"),
+  "chdf/contracts-odcs": resolve(ROOT, "src/contracts-odcs.ts"),
   "chdf/ddl": resolve(ROOT, "src/ddl.ts"),
   "chdf/guide": resolve(ROOT, "src/guide.ts"),
   "chdf/guide/packs": resolve(ROOT, "src/guide-packs.ts"),
   "chdf/io": resolve(ROOT, "src/io.ts"),
+  "chdf/lake": resolve(ROOT, "src/lake.ts"),
   "chdf/mcp": resolve(ROOT, "src/mcp.ts"),
   "chdf/mosaic": resolve(ROOT, "src/mosaic.ts"),
+  "chdf/ossie": resolve(ROOT, "src/ossie.ts"),
   "chdf/packs/qf": resolve(ROOT, "src/packs/qf.ts"),
   "chdf/packs/otel": resolve(ROOT, "src/packs/otel.ts"),
   "chdf/packs/macro": resolve(ROOT, "src/packs/macro.ts"),
@@ -47,12 +52,37 @@ const CHDF_ENTRY_MAP: Readonly<Record<string, string>> = {
 const chdfAliasPlugin: Plugin = {
   name: "chdf-src-alias",
   setup(b) {
+    const compressPath = resolve(ROOT, "src/compress.ts");
+    const errorsPath = resolve(ROOT, "src/errors.ts");
     b.onResolve({ filter: /^chdf(?:\/.*)?$/ }, (args) => {
       const target = CHDF_ENTRY_MAP[args.path];
       return target ? { path: target } : null;
     });
     b.onResolve({ filter: /^hyparquet$/ }, () => ({
       path: resolve(ROOT, "node_modules/hyparquet/src/index.js"),
+    }));
+    b.onResolve({ filter: /^hyparquet-writer$/ }, () => ({
+      path: resolve(ROOT, "node_modules/hyparquet-writer/src/index.js"),
+    }));
+    b.onResolve({ filter: /^hyparquet-compressors$/ }, () => ({
+      path: "pure-ts",
+      namespace: "chdf-edge-codecs",
+    }));
+    b.onLoad({ filter: /.*/, namespace: "chdf-edge-codecs" }, () => ({
+      resolveDir: resolve(ROOT, "src"),
+      loader: "js",
+      contents: [
+        `import { decodeLz4Block, decodeLz4Hadoop, decodeZstd } from ${JSON.stringify(compressPath)};`,
+        `import { fail } from ${JSON.stringify(errorsPath)};`,
+        `export const decompressZstd = (input, outputLength) => decodeZstd(input, outputLength);`,
+        `export const decompressLz4 = (input, outputLength) => decodeLz4Hadoop(input, outputLength);`,
+        `export const decompressLz4Raw = (input, outputLength) => decodeLz4Block(input, outputLength);`,
+        `export const decompressGzip = () => fail("E-CAPABILITY", "Sync GZIP decompression is unavailable in the pure-JS edge bundle.");`,
+        `export const decompressBrotli = () => fail("E-CAPABILITY", "BROTLI decompression is unavailable in the pure-JS edge bundle; escalate to ClickHouse via adaptiveExecute().");`,
+        `export const decompressSnappy = () => fail("E-CAPABILITY", "Use hyparquet built-in pure-JS SNAPPY instead of Wasm hysnappy.");`,
+        `export const gunzip = () => fail("E-CAPABILITY", "Avro deflate decompression is unavailable synchronously in the pure-JS edge bundle; escalate to ClickHouse via adaptiveExecute().");`,
+        `export const compressors = Object.freeze({ ZSTD: decompressZstd, LZ4_RAW: decompressLz4Raw, LZ4: decompressLz4, GZIP: decompressGzip, BROTLI: decompressBrotli });`,
+      ].join("\n"),
     }));
   },
 };
@@ -67,10 +97,14 @@ function generateExtraLibs(): { readonly outPath: string; readonly count: number
     ["file:///node_modules/chdf/contracts.d.ts", resolve(DIST, "contracts.d.ts")],
     ["file:///node_modules/chdf/index.d.ts", resolve(DIST, "index.d.ts")],
     ["file:///node_modules/chdf/arrow.d.ts", resolve(DIST, "arrow.d.ts")],
+    ["file:///node_modules/chdf/audience.d.ts", resolve(DIST, "audience.d.ts")],
+    ["file:///node_modules/chdf/contracts-odcs.d.ts", resolve(DIST, "contracts-odcs.d.ts")],
     ["file:///node_modules/chdf/ddl.d.ts", resolve(DIST, "ddl.d.ts")],
     ["file:///node_modules/chdf/io.d.ts", resolve(DIST, "io.d.ts")],
+    ["file:///node_modules/chdf/lake.d.ts", resolve(DIST, "lake.d.ts")],
     ["file:///node_modules/chdf/mcp.d.ts", resolve(DIST, "mcp.d.ts")],
     ["file:///node_modules/chdf/mosaic.d.ts", resolve(DIST, "mosaic.d.ts")],
+    ["file:///node_modules/chdf/ossie.d.ts", resolve(DIST, "ossie.d.ts")],
     ["file:///node_modules/chdf/parquet.d.ts", resolve(DIST, "parquet.d.ts")],
     ["file:///node_modules/chdf/packs/qf.d.ts", resolve(DIST, "packs/qf.d.ts")],
     ["file:///node_modules/chdf/packs/otel.d.ts", resolve(DIST, "packs/otel.d.ts")],
@@ -213,10 +247,14 @@ const REQUIRED_DIST_DTS: readonly string[] = [
   "contracts.d.ts",
   "index.d.ts",
   "arrow.d.ts",
+  "audience.d.ts",
+  "contracts-odcs.d.ts",
   "ddl.d.ts",
   "io.d.ts",
+  "lake.d.ts",
   "mcp.d.ts",
   "mosaic.d.ts",
+  "ossie.d.ts",
   "parquet.d.ts",
   "packs/qf.d.ts",
   "packs/otel.d.ts",
