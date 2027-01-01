@@ -190,7 +190,8 @@ import { defaultCapabilities } from "../../src/probe.ts";
 import { typesOf } from "../../src/pull.ts";
 import type { PlanNode } from "../../src/plan.ts";
 import { unwrapDtype } from "../../src/result.ts";
-import { lineageOf, planDiff, seal, synthesizeBackfill, synthesizeMv } from "../../src/seal.ts";
+import { createReceipt, createReceiptLedger, hashPayload, verifyReceipt, verifyReceiptChain } from "../../src/receipt.ts";
+import { emitFelderaSql, lineageOf, planDiff, planIncrementalization, seal, synthesizeBackfill, synthesizeMv } from "../../src/seal.ts";
 import { createSealedHandler } from "../../src/sealed.ts";
 import { localFrameData } from "../../src/semantics.ts";
 import { quote as quoteIdent, type Compiled } from "../../src/sql.ts";
@@ -1059,6 +1060,13 @@ function buildSandboxBindings(
     ["sealedQueryOptions", sealedQueryOptions],
     ["sealedInfiniteQueryOptions", sealedInfiniteQueryOptions],
     ["createSealedResource", createSealedResource],
+    ["hashPayload", hashPayload],
+    ["createReceipt", createReceipt],
+    ["verifyReceipt", verifyReceipt],
+    ["verifyReceiptChain", verifyReceiptChain],
+    ["createReceiptLedger", createReceiptLedger],
+    ["planIncrementalization", planIncrementalization],
+    ["emitFelderaSql", emitFelderaSql],
     ["ago", ago],
     ["agoDate", agoDate],
     ["now", now],
@@ -2362,6 +2370,13 @@ export function createDevToolsRepl(
     sealedQueryOptions,
     sealedInfiniteQueryOptions,
     createSealedResource,
+    hashPayload,
+    createReceipt,
+    verifyReceipt,
+    verifyReceiptChain,
+    createReceiptLedger,
+    planIncrementalization,
+    emitFelderaSql,
     help,
     guide,
     functionDocs,

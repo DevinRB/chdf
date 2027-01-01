@@ -187,3 +187,14 @@ The remaining `notYet()` branches are defensive completeness guards in the pass-
   - **Site:** <code>src/bind.ts :: Compiling ${node.kind}</code>
   - **Site:** <code>src/bind.ts :: Compiling ${(node as { kind: string }).kind}()</code>
   - **Site:** <code>src/bind.ts :: Compiling ${node.kind}()</code>
+
+---
+
+## Edge Lakehouse, Receipts, and Incrementalization Boundaries (`fail("E-CAPABILITY")`)
+
+The following runtime boundaries throw `ChdfError("E-CAPABILITY")` directly (not `notYet()`):
+
+- **Pure-JS edge codecs (`@chdf/chdf/lake`, `@chdf/chdf/parquet`, ADR `0255`)** — Raw RFC 1951 deflate (`avro.codec = "deflate"`) and RFC 1952 `GZIP` Parquet pages decode synchronously in pure TypeScript with a `256 MiB` default `maxOutputBytes` zip-bomb guard (`E-VALUE`). `BROTLI` Parquet pages and Avro `snappy`-compressed Iceberg manifests remain refused with `E-CAPABILITY` in the pure-JS edge bundle (escalate to ClickHouse via `adaptiveExecute()`).
+- **Cryptographic receipts (`@chdf/chdf/receipt`, ADR `0256`)** — Synchronous `createReceipt()` / `verifyReceipt()` support unsigned and `hmac-sha256` proofs only (L10-pure, explicit `issuedAt`). WebCrypto `ed25519` signing and verification require the async `createReceiptAsync()`, `verifyReceiptAsync()`, or `verifyReceiptChainAsync()` APIs.
+- **Feldera / DBSP ANSI/Calcite emitter (`emitFelderaSql()`, `@chdf/chdf/seal`, ADR `0257`)** — Refuses ClickHouse-specific or non-portable constructs (`rawSql`, `dictGet`, `windowFunnel`, opaque `call`/`aggCall`, unbound `param`, `relativeTime`, `sample`, non-`"none"` `resample` fill, `explode`, `unpivot`, collations, non-finite float literals, and unsupported builtins/float predicates) with `E-CAPABILITY` rather than emitting invalid SQL.
+

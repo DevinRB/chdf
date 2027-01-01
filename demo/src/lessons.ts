@@ -2609,4 +2609,114 @@ toLocal(
   ]),
 ).select("component", "bytes", "csp", "detail")`,
   },
+  {
+    id: "cryptographic-receipts",
+    title: "Cryptographic Analytical Receipts (HMAC-SHA256)",
+    table: "analytics.receipts",
+    badge: "Receipts · ADR 0256",
+    description:
+      "Mint and verify immutable, hash-chained `ALLOW` and `REFUSE` analytical receipts (`createReceiptLedger`, `createReceipt`, `verifyReceiptChain`) synchronously offline with explicit timestamps and tamper detection.",
+    code: `// Cryptographic analytical receipts (@chdf/chdf/receipt, ADR 0256) — 100% offline
+const key = "playground-hmac-secret";
+const ledger = createReceiptLedger({ algorithm: "hmac-sha256", key, keyId: "pg-1" });
+const allow = ledger.append({
+  decision: "ALLOW",
+  tool: "query_semantic_model",
+  issuedAt: "2027-01-01T00:00:00.000Z",
+  payload: { model: "revenue", rowCount: 2 },
+});
+const refuse = createReceipt({
+  decision: "REFUSE",
+  tool: "run_sealed_query",
+  prevHash: ledger.headHash(),
+  issuedAt: "2027-01-01T00:01:00.000Z",
+  algorithm: "hmac-sha256",
+  key,
+  keyId: "pg-1",
+  payload: { reason: "POLICY_MAX_SCAN_ROWS" },
+});
+const okCheck = verifyReceiptChain([allow, refuse], {
+  key,
+  keyId: "pg-1",
+  requireSignature: true,
+  requireMonotonicTime: true,
+});
+const tampered = verifyReceiptChain([allow, { ...refuse, decision: "ALLOW" }], {
+  key,
+  keyId: "pg-1",
+  requireSignature: true,
+});
+
+toLocal(
+  fromRows([
+    {
+      check: "valid-chain",
+      ok: okCheck.ok,
+      count: okCheck.count,
+      hash12: okCheck.headHash.slice(0, 12),
+    },
+    {
+      check: "tampered-rejected",
+      ok: !tampered.ok,
+      count: tampered.failures.length,
+      hash12: hashPayload({ ok: true }).slice(0, 12),
+    },
+  ]),
+).select("check", "ok", "count", "hash12")`,
+  },
+  {
+    id: "incremental-feldera-dbsp",
+    title: "Incrementalization Planner & Feldera/DBSP SQL",
+    table: "trading.trades",
+    badge: "Feldera · ADR 0257",
+    description:
+      "Route simple aggregations to ClickHouse incremental MVs and stateful joins to Feldera/DBSP ANSI/Calcite SQL (`planIncrementalization`, `emitFelderaSql`) with event-time role `LATENESS` inference.",
+    code: `// Role-aware incrementalization & Feldera/DBSP SQL (@chdf/chdf/seal, ADR 0257) — 100% offline
+const trades = tableRef("trading", "trades", {
+  symbol: t.String,
+  ts: t.DateTime64(3, "UTC"),
+  price: t.Float64,
+  qty: t.UInt32,
+}).withRoles({ eventTime: "ts" });
+const refs = tableRef("trading", "ref_prices", {
+  symbol: t.String,
+  ref_price: t.Float64,
+});
+const simpleAgg = trades.groupBy("symbol").agg((r) => ({ qty: r.qty.sum() }));
+const statefulJoin = trades
+  .leftJoin(refs, { on: "symbol" })
+  .groupBy("symbol")
+  .agg((r) => ({ qty: r.qty.sum(), max_ref: r.ref_price.max() }));
+
+const chPlan = planIncrementalization(simpleAgg, {
+  database: "trading",
+  tableName: "qty_state",
+  viewName: "qty_mv",
+});
+const dbspPlan = planIncrementalization(statefulJoin, {
+  viewName: "trades_ref_dbsp",
+  lateness: "5 MINUTE",
+});
+const feldera = emitFelderaSql(statefulJoin, {
+  viewName: "trades_ref_dbsp",
+  lateness: "5 MINUTE",
+});
+
+toLocal(
+  fromRows([
+    {
+      query: "simpleAgg",
+      route: chPlan.route,
+      lateness: chPlan.inferredLateness.intervalSql,
+      sqlPreview: chPlan.clickhouseMv ? chPlan.clickhouseMv.viewDdl.slice(0, 48) : "",
+    },
+    {
+      query: "statefulJoin",
+      route: dbspPlan.route,
+      lateness: dbspPlan.inferredLateness.intervalSql,
+      sqlPreview: feldera.viewDdl.slice(0, 48),
+    },
+  ]),
+).select("query", "route", "lateness", "sqlPreview")`,
+  },
 ];

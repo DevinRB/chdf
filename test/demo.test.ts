@@ -1573,13 +1573,15 @@ test("L1, L8, L10 [fixture]: Playground exposes Wave D1-D4 ddl/seal/mcp/react he
   const recipesIdx = lessonsSrc.indexOf("export const RECIPES:");
   assert.ok(recipesIdx > 0, "RECIPES export must exist in demo/src/lessons.ts");
   const recipeIds = [...lessonsSrc.slice(recipesIdx).matchAll(/^\s{4}id:\s*"([^"]+)",/gm)].map((m) => m[1]!);
-  assert.equal(recipeIds.length, 34, `expected 34 standalone recipes, got ${recipeIds.length}`);
-  assert.deepEqual(recipeIds.slice(-6, -4), ["schema-ddl-and-migrations", "guardrailed-mcp-llm-tools"]);
-  assert.deepEqual(recipeIds.slice(-4), [
+  assert.equal(recipeIds.length, 36, `expected 36 standalone recipes, got ${recipeIds.length}`);
+  assert.deepEqual(recipeIds.slice(-8, -6), ["schema-ddl-and-migrations", "guardrailed-mcp-llm-tools"]);
+  assert.deepEqual(recipeIds.slice(-6), [
     "parquet-and-cols-nest",
     "dual-exec-join-local",
     "odcs-contracts-and-ossie",
     "audience-view-and-mosaic",
+    "cryptographic-receipts",
+    "incremental-feldera-dbsp",
   ]);
 
   const extractRecipeCode = (id: string): string => {
@@ -1626,13 +1628,20 @@ test("L1, L8, L10 [fixture]: Playground exposes Wave D1-D4 ddl/seal/mcp/react he
     "renderAudienceHtml",
     "openIcebergTable",
     "adaptiveExecute",
+    "hashPayload",
+    "createReceipt",
+    "verifyReceipt",
+    "verifyReceiptChain",
+    "createReceiptLedger",
+    "planIncrementalization",
+    "emitFelderaSql",
   ] as const;
   for (const name of waveFGlobals) {
     assert.ok(editorSrc.includes(`"${name}"`), `CHDF_SANDBOX_GLOBALS must include ${name}`);
     assert.match(envDts, new RegExp(`const\\s+${name}\\s*:\\s*typeof\\s+_${name}`), `SANDBOX_ENV_DTS must declare ${name}`);
     assert.ok(name in repl, `createDevToolsRepl must expose ${name}`);
   }
-  for (const id of ["parquet-and-cols-nest", "dual-exec-join-local", "odcs-contracts-and-ossie", "audience-view-and-mosaic"] as const) {
+  for (const id of ["parquet-and-cols-nest", "dual-exec-join-local", "odcs-contracts-and-ossie", "audience-view-and-mosaic", "cryptographic-receipts", "incremental-feldera-dbsp"] as const) {
     const code = extractRecipeCode(id);
     const out = evaluateOffline(code, (s) => s, playgroundCat);
     assert.equal(out.ok, true, `Recipe ${id} failed offline compile: ${out.error?.message}`);
@@ -1653,7 +1662,7 @@ test("L1, L8, L10 [fixture]: Playground exposes Wave D1-D4 ddl/seal/mcp/react he
     assert.doesNotMatch(builtJs, /from\s*["']node:|require\(\s*["']node:/, "demo/dist/assets/app.js must contain 0 node:* imports");
   }
 
-  // Verify Monaco virtual workspace type-checks all 11 new helpers + both new recipes with 0 errors
+  // Verify Monaco virtual workspace type-checks all newly exposed helpers + recipes with 0 errors
   const genLibsPath = resolve(ROOT, "demo/src/generated-libs.ts");
   if (existsSync(genLibsPath)) {
     const { EXTRA_LIBS } = (await import(pathToFileURL(genLibsPath).href)) as {
@@ -1665,6 +1674,7 @@ test("L1, L8, L10 [fixture]: Playground exposes Wave D1-D4 ddl/seal/mcp/react he
     assert.ok("file:///node_modules/chdf/contracts-odcs.d.ts" in EXTRA_LIBS, "EXTRA_LIBS must include chdf/contracts-odcs.d.ts");
     assert.ok("file:///node_modules/chdf/lake.d.ts" in EXTRA_LIBS, "EXTRA_LIBS must include chdf/lake.d.ts");
     assert.ok("file:///node_modules/chdf/audience.d.ts" in EXTRA_LIBS, "EXTRA_LIBS must include chdf/audience.d.ts");
+    assert.ok("file:///node_modules/chdf/receipt.d.ts" in EXTRA_LIBS, "EXTRA_LIBS must include chdf/receipt.d.ts");
 
     const ddlRecipeCode = extractRecipeCode("schema-ddl-and-migrations");
     const mcpRecipeCode = extractRecipeCode("guardrailed-mcp-llm-tools");
@@ -1672,6 +1682,8 @@ test("L1, L8, L10 [fixture]: Playground exposes Wave D1-D4 ddl/seal/mcp/react he
     const f2RecipeCode = extractRecipeCode("dual-exec-join-local");
     const f3RecipeCode = extractRecipeCode("odcs-contracts-and-ossie");
     const f4RecipeCode = extractRecipeCode("audience-view-and-mosaic");
+    const f5RecipeCode = extractRecipeCode("cryptographic-receipts");
+    const f6RecipeCode = extractRecipeCode("incremental-feldera-dbsp");
     const userCode = `
       const _runDdlRecipe = () => {\n${ddlRecipeCode}\n};
       const _runMcpRecipe = () => {\n${mcpRecipeCode}\n};
@@ -1679,6 +1691,8 @@ test("L1, L8, L10 [fixture]: Playground exposes Wave D1-D4 ddl/seal/mcp/react he
       const _runF2 = () => {\n${f2RecipeCode}\n};
       const _runF3 = () => {\n${f3RecipeCode}\n};
       const _runF4 = () => {\n${f4RecipeCode}\n};
+      const _runF5 = () => {\n${f5RecipeCode}\n};
+      const _runF6 = () => {\n${f6RecipeCode}\n};
       const _t = defineTable({ database: "app", name: "t", orderBy: "id", columns: { id: t.UInt64, day: t.Date, v: t.Float64 } });
       const _snap = snapshotFromTables([_t]);
       const _ddl = snapshotToDdl(_snap, { localEngines: true });
@@ -1693,7 +1707,7 @@ test("L1, L8, L10 [fixture]: Playground exposes Wave D1-D4 ddl/seal/mcp/react he
       const _qo = sealedQueryOptions(_stub, "q");
       const _iqo = sealedInfiniteQueryOptions(_stub, "q", { cursorKeys: ["id"], mapCursorParams: () => undefined });
       const _res = createSealedResource(_stub, "q");
-      void [_runDdlRecipe, _runMcpRecipe, _runF1, _runF2, _runF3, _runF4, _ddl, _eng, _bf, _qk, _qo, _iqo, _res];
+      void [_runDdlRecipe, _runMcpRecipe, _runF1, _runF2, _runF3, _runF4, _runF5, _runF6, _ddl, _eng, _bf, _qk, _qo, _iqo, _res];
     `;
 
     const files = new Map<string, string>();
@@ -1751,7 +1765,7 @@ test("L1, L8, L10 [fixture]: Playground exposes Wave D1-D4 ddl/seal/mcp/react he
     assert.deepEqual(
       diags.map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n")),
       [],
-      "Monaco virtual workspace must type-check Wave D1-D4 and Wave F4-F11 globals and all 6 new recipes with 0 errors",
+      "Monaco virtual workspace must type-check Wave D1-D4 and Wave F4-F15 globals and all 8 new recipes with 0 errors",
     );
   }
 });

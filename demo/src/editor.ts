@@ -160,8 +160,17 @@ import type {
   sealedQueryOptions as _sealedQueryOptions,
 } from "chdf/react";
 import type {
+  createReceipt as _createReceipt,
+  createReceiptLedger as _createReceiptLedger,
+  hashPayload as _hashPayload,
+  verifyReceipt as _verifyReceipt,
+  verifyReceiptChain as _verifyReceiptChain,
+} from "chdf/receipt";
+import type {
+  emitFelderaSql as _emitFelderaSql,
   lineageOf as _lineageOf,
   planDiff as _planDiff,
+  planIncrementalization as _planIncrementalization,
   seal as _seal,
   synthesizeBackfill as _synthesizeBackfill,
   synthesizeMv as _synthesizeMv,
@@ -480,6 +489,20 @@ declare global {
   const sealedInfiniteQueryOptions: typeof _sealedInfiniteQueryOptions;
   /** Create a lazy, L10-pure Suspense / React 19 \`use()\` resource backed by a \`SealedClient\` (\`chdf/react\`). */
   const createSealedResource: typeof _createSealedResource;
+  /** Hash canonical JSON payload with SHA-256 hex (\`chdf/receipt\`). */
+  const hashPayload: typeof _hashPayload;
+  /** Create an immutable, hash-chained unsigned or HMAC-SHA256 analytical receipt (\`chdf/receipt\`). */
+  const createReceipt: typeof _createReceipt;
+  /** Verify an unsigned or HMAC-SHA256 analytical receipt (\`chdf/receipt\`). */
+  const verifyReceipt: typeof _verifyReceipt;
+  /** Verify linkage and signatures across a chain of analytical receipts (\`chdf/receipt\`). */
+  const verifyReceiptChain: typeof _verifyReceiptChain;
+  /** Create an append-only cryptographic receipt ledger (\`chdf/receipt\`). */
+  const createReceiptLedger: typeof _createReceiptLedger;
+  /** Route a Frame between ClickHouse incremental MV, refreshable MV, and Feldera/DBSP SQL (\`chdf/seal\`). */
+  const planIncrementalization: typeof _planIncrementalization;
+  /** Emit L8 double-quoted Feldera/DBSP ANSI/Calcite DDL and materialized view SQL (\`chdf/seal\`). */
+  const emitFelderaSql: typeof _emitFelderaSql;
   const toSource: typeof _toSource;
   const parseSource: typeof _parseSource;
   /** Plain-English explanation for any chdf function (e.g. \`help("wavg")\`, \`help("asofJoin")\`), or the full guide when called with no arguments. */
@@ -898,6 +921,13 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "sealedQueryOptions",
   "sealedInfiniteQueryOptions",
   "createSealedResource",
+  "hashPayload",
+  "createReceipt",
+  "verifyReceipt",
+  "verifyReceiptChain",
+  "createReceiptLedger",
+  "planIncrementalization",
+  "emitFelderaSql",
   "toSource",
   "parseSource",
   "help",

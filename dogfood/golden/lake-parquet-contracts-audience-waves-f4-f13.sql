@@ -1,0 +1,19 @@
+-- lake-parquet-contracts-audience-waves-f4-f13: Which open issues remain visible alongside pure-JS Parquet, RFC 1952/1951 codecs, ODCS v3.2/Ossie interchange, Audience HTML, and static bundles?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, issues)
+--     .filter(state.eq('open':Enum8('open' = 1, 'closed' = 2)))
+--     .select(number: number, title: title)
+--     .sortBy(number.asc())
+--     .limit(5)
+-- plan 004e46b3eb0b38b249f1d35b87c41a1f
+SELECT _chdf_0.`number` AS `number`, _chdf_0.`title` AS `title` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String}) ORDER BY _chdf_0.`number` ASC NULLS LAST LIMIT 5
+-- _chdf_p0 String = "open"
+-- on the fixture:
+--   number	title
+--   3	E1: Namespaces and completion
+--   4	E2: Codecs
+--   5	E7: Plan hash
+--   6	A1: Canonical values
+--   7	A2: Plan nodes and loadPlan

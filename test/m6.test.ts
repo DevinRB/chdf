@@ -73,7 +73,7 @@ test("L18 [fixture]: SECURITY.md defines active supported versions, reporting SL
   }
 });
 
-test("L19 [fixture]: VitePress docs generator and build cover all 20 subpaths, 7 packs, and every code in spec/data/errors.json", async () => {
+test("L19 [fixture]: VitePress docs generator and build cover all 27 subpaths, 7 packs, and every code in spec/data/errors.json", async () => {
   const pkg = JSON.parse(read("package.json")) as { exports: Record<string, { types: string }> };
   const errorsFile = JSON.parse(read("spec/data/errors.json")) as {
     codes: Record<string, { when: string; fix: string }>;
