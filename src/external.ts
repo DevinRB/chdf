@@ -26,9 +26,11 @@ export function buildExternalTable(name: string | undefined, raw: unknown, schem
 
   if (isFrame(raw) && getExternalTableNode((raw as Fr).node)) {
     if (name === undefined && !schema && rawOpts === undefined) return raw as Fr;
-    raw = localFrameData(raw)!.run();
+    const extLfd = localFrameData(raw)!;
+    raw = extLfd.collect ? extLfd.collect() : extLfd.run();
   }
-  const src = localFrameData(raw)?.run() ?? raw;
+  const rawLfd = localFrameData(raw);
+  const src = rawLfd ? (rawLfd.collect ? rawLfd.collect() : rawLfd.run()) : raw;
   const isTbl = isResultTable(src);
   if (!isTbl && !Array.isArray(src)) fail("E-TYPE", "externalTable() expects a Table, LocalFrame, or row array.");
   const rawLen = isTbl ? src.numRows : src.length;

@@ -178,6 +178,9 @@ export async function resolveOAuth2Token(
   return tokenJson.access_token;
 }
 
+const isNonNullableComposite = (d: ChDtype): boolean =>
+  d.kind === "array" || d.kind === "map" || d.kind === "tuple" || d.kind === "json";
+
 /** Map an Apache Iceberg v1–v3 type descriptor to ClickHouse `ChDtype` and `typeText`. */
 export function mapIcebergType(rawType: unknown): { readonly dtype: ChDtype; readonly typeText: string } {
   if (typeof rawType === "string") {
@@ -212,25 +215,25 @@ export function mapIcebergType(rawType: unknown): { readonly dtype: ChDtype; rea
     const obj = rawType as Record<string, unknown>;
     if (obj["type"] === "list") {
       const elem = mapIcebergType(obj["element"]);
-      const elemRequired = obj["element-required"] !== false;
-      const elemDtype: ChDtype = elemRequired ? elem.dtype : { kind: "nullable", inner: elem.dtype };
-      const elemText = elemRequired ? elem.typeText : `Nullable(${elem.typeText})`;
+      const elemNullable = obj["element-required"] === false && !isNonNullableComposite(elem.dtype);
+      const elemDtype: ChDtype = elemNullable ? { kind: "nullable", inner: elem.dtype } : elem.dtype;
+      const elemText = elemNullable ? `Nullable(${elem.typeText})` : elem.typeText;
       return { dtype: { kind: "array", item: elemDtype }, typeText: `Array(${elemText})` };
     }
     if (obj["type"] === "map") {
       const k = mapIcebergType(obj["key"]);
       const v = mapIcebergType(obj["value"]);
-      const valRequired = obj["value-required"] !== false;
-      const valDtype: ChDtype = valRequired ? v.dtype : { kind: "nullable", inner: v.dtype };
-      const valText = valRequired ? v.typeText : `Nullable(${v.typeText})`;
+      const valNullable = obj["value-required"] === false && !isNonNullableComposite(v.dtype);
+      const valDtype: ChDtype = valNullable ? { kind: "nullable", inner: v.dtype } : v.dtype;
+      const valText = valNullable ? `Nullable(${v.typeText})` : v.typeText;
       return { dtype: { kind: "map", key: k.dtype, value: valDtype }, typeText: `Map(${k.typeText}, ${valText})` };
     }
     if (obj["type"] === "struct" && Array.isArray(obj["fields"])) {
       const fields = (obj["fields"] as readonly IcebergField[]).map((f) => {
         const inner = mapIcebergType(f.type);
-        const req = f.required !== false;
-        const dtype: ChDtype = req ? inner.dtype : { kind: "nullable", inner: inner.dtype };
-        const typeText = req ? inner.typeText : `Nullable(${inner.typeText})`;
+        const nullable = f.required === false && !isNonNullableComposite(inner.dtype);
+        const dtype: ChDtype = nullable ? { kind: "nullable", inner: inner.dtype } : inner.dtype;
+        const typeText = nullable ? `Nullable(${inner.typeText})` : inner.typeText;
         return { name: f.name, dtype, typeText };
       });
       return {

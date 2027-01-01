@@ -15,20 +15,23 @@ import {
   icebergMetadata,
 } from "icebird";
 import { ByteWriter, parquetWriteBuffer } from "hyparquet-writer";
-import { writeDataManifest } from "icebird/src/write/manifest.js";
+import { writeDataManifest, writeDeleteManifest } from "icebird/src/write/manifest.js";
 import { writeManifestList } from "icebird/src/write/manifest-list.js";
 import { serializeValue } from "icebird/src/write/serde.js";
 import { versionOf } from "../src/catalog.ts";
 import { buildConnection } from "../src/connect.ts";
 import { ChdfError } from "../src/errors.ts";
+import { mapIcebergType } from "../src/iceberg-shared.ts";
+import { externalTable, toLocal } from "../src/index.ts";
 import { adaptiveExecute, openIcebergTable } from "../src/lake.ts";
 import { defaultCapabilities } from "../src/probe.ts";
+import { localFrameData } from "../src/semantics.ts";
 
 type CreateTableOpts = Parameters<typeof icebergCreateTable>[0];
 type FileCat = Extract<CreateTableOpts["catalog"], { type: "file" }>;
 type Resolver = FileCat["resolver"];
 type Lister = NonNullable<FileCat["lister"]>;
-type IcebergSchema = CreateTableOpts["schema"];
+type IcebergSchema = NonNullable<CreateTableOpts["schema"]>;
 type TableMetadata = Awaited<ReturnType<typeof icebergMetadata>>;
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -1307,8 +1310,9 @@ test("L8, L10 [fixture]: #785 adaptiveExecute() forwards timeTravel, partitionPr
     },
   );
   assert.equal(structRes.mode, "clickhouse");
-  assert.match(structRes.escalationSql ?? "", /tupleElement\([^,]+`bbox`, 3\)/);
-  assert.match(structRes.escalationSql ?? "", /tupleElement\([^,]+`bbox`, 1\)/);
+  assert.match(structRes.escalationSql ?? "", /tupleElement\([^,]+`bbox`, 'xmax'\)/);
+  assert.match(structRes.escalationSql ?? "", /tupleElement\([^,]+`bbox`, 'xmin'\)/);
+  assert.match(structRes.escalationSql ?? "", /NOSIGN/);
 });
 
 test("L10 [fixture]: #785 compacted Iceberg edge budget uses manifest column_sizes and Parquet footer row-group pruning before escalating", async () => {
@@ -1536,4 +1540,696 @@ test("L10 [fixture]: #785 compacted Iceberg edge budget uses manifest column_siz
     assert.equal(res.table.numRows, 20);
   }
 });
+
+function encodeBigIntBe16(n: bigint): Uint8Array {
+  const bytes = new Uint8Array(16);
+  let v = BigInt.asUintN(128, n);
+  for (let i = 15; i >= 0; i--) {
+    bytes[i] = Number(v & 0xffn);
+    v >>= 8n;
+  }
+  return bytes;
+}
+
+async function seedSingleFileTable(
+  store: MockObjectStore,
+  tableUrl: string,
+  schema: IcebergSchema,
+  pqBytes: Uint8Array,
+  rowCount: number,
+  extra?: {
+    readonly currentSchemaId?: number;
+    readonly schemas?: readonly IcebergSchema[];
+    readonly snapshotSchemaId?: number;
+    readonly snapshotId?: bigint;
+    readonly partitionSpec?: { readonly "spec-id": number; readonly fields: readonly Record<string, unknown>[] };
+    readonly partition?: Record<string, unknown>;
+    readonly deleteFiles?: readonly Record<string, unknown>[];
+    readonly extraDeleteManifests?: readonly {
+      readonly deleteFiles: readonly Record<string, unknown>[];
+      readonly sequenceNumber: bigint;
+      readonly partitionSpec?: { readonly "spec-id": number; readonly fields: readonly Record<string, unknown>[] };
+    }[];
+  },
+): Promise<{ readonly metaUrl: string; readonly dataPath: string; readonly snapshotId: bigint }> {
+  const snapId = extra?.snapshotId ?? 501n;
+  const dataPath = `${tableUrl}/data/part-000.parquet`;
+  const manifestPath = `${tableUrl}/metadata/m-data.avro`;
+  const mlPath = `${tableUrl}/metadata/snap-${snapId}.avro`;
+  const partSpec = (extra?.partitionSpec ?? { "spec-id": 0, fields: [] }) as any;
+  store.files.set(dataPath, pqBytes);
+
+  const mWriter = new ByteWriter();
+  await writeDataManifest({
+    writer: mWriter,
+    schema,
+    partitionSpec: partSpec,
+    snapshotId: snapId,
+    dataFiles: [
+      {
+        content: 0,
+        file_path: dataPath,
+        file_format: "parquet",
+        partition: extra?.partition ?? {},
+        record_count: BigInt(rowCount),
+        file_size_in_bytes: BigInt(pqBytes.byteLength),
+      },
+    ],
+    formatVersion: 2,
+  });
+  const mBytes = mWriter.getBytes();
+  store.files.set(manifestPath, mBytes);
+
+  const manifestEntries: Record<string, unknown>[] = [
+    {
+      manifest_path: manifestPath,
+      manifest_length: BigInt(mBytes.byteLength),
+      partition_spec_id: partSpec["spec-id"],
+      content: 0,
+      sequence_number: 1n,
+      min_sequence_number: 1n,
+      added_snapshot_id: snapId,
+      added_files_count: 1,
+      existing_files_count: 0,
+      deleted_files_count: 0,
+      added_rows_count: BigInt(rowCount),
+      existing_rows_count: 0n,
+      deleted_rows_count: 0n,
+    },
+  ];
+
+  const deleteGroups = [
+    ...(extra?.deleteFiles?.length
+      ? [{ deleteFiles: extra.deleteFiles, sequenceNumber: 2n, partitionSpec: partSpec }]
+      : []),
+    ...(extra?.extraDeleteManifests ?? []),
+  ];
+  for (let i = 0; i < deleteGroups.length; i++) {
+    const grp = deleteGroups[i]!;
+    const delSpec = (grp.partitionSpec ?? partSpec) as any;
+    const dmPath = `${tableUrl}/metadata/m-del-${i}.avro`;
+    const dmWriter = new ByteWriter();
+    await writeDeleteManifest({
+      writer: dmWriter,
+      schema,
+      partitionSpec: delSpec,
+      snapshotId: snapId,
+      deleteFiles: grp.deleteFiles as any,
+      formatVersion: 2,
+    });
+    const dmBytes = dmWriter.getBytes();
+    store.files.set(dmPath, dmBytes);
+    manifestEntries.push({
+      manifest_path: dmPath,
+      manifest_length: BigInt(dmBytes.byteLength),
+      partition_spec_id: delSpec["spec-id"],
+      content: 1,
+      sequence_number: grp.sequenceNumber,
+      min_sequence_number: grp.sequenceNumber,
+      added_snapshot_id: snapId,
+      added_files_count: grp.deleteFiles.length,
+      existing_files_count: 0,
+      deleted_files_count: 0,
+      added_rows_count: grp.deleteFiles.reduce((s, d) => s + BigInt((d["record_count"] as bigint | number) ?? 0), 0n),
+      existing_rows_count: 0n,
+      deleted_rows_count: 0n,
+    });
+  }
+
+  const mlWriter = new ByteWriter();
+  await writeManifestList({
+    writer: mlWriter,
+    snapshotId: snapId,
+    sequenceNumber: 2n,
+    manifests: manifestEntries as any,
+    formatVersion: 2,
+  });
+  store.files.set(mlPath, mlWriter.getBytes());
+
+  const schemas = extra?.schemas ?? [schema];
+  const metaUrl = `${tableUrl}/metadata/v1.metadata.json`;
+  const maxId = schemas.flatMap((s) => s.fields.map((f) => f.id)).reduce((a, b) => Math.max(a, b), 1);
+  store.files.set(
+    metaUrl,
+    new TextEncoder().encode(
+      JSON.stringify({
+        "format-version": 2,
+        "table-uuid": "88888888-8888-8888-8888-888888888888",
+        location: tableUrl,
+        "last-sequence-number": 2,
+        "last-updated-ms": 1700000000000,
+        "last-column-id": maxId,
+        "current-schema-id": extra?.currentSchemaId ?? schema["schema-id"],
+        schemas,
+        "default-spec-id": partSpec["spec-id"],
+        "partition-specs": [partSpec],
+        "last-partition-id": 1000,
+        "default-sort-order-id": 0,
+        "sort-orders": [{ "order-id": 0, fields: [] }],
+        "current-snapshot-id": snapId.toString(),
+        snapshots: [
+          {
+            "snapshot-id": snapId.toString(),
+            "sequence-number": 2,
+            "timestamp-ms": 1700000000000,
+            "schema-id": extra?.snapshotSchemaId ?? schema["schema-id"],
+            "manifest-list": mlPath,
+            summary: { operation: "append" },
+          },
+        ],
+      }),
+    ),
+  );
+  return { metaUrl, dataPath, snapshotId: snapId };
+}
+
+test("L5 [fixture]: #787 preserves sub-ms DateTime64(6)/(9), >53-bit & scientific-notation Decimals, INT32 Decimals, and forbids Nullable(Array/Map/Tuple)", async () => {
+  // 1. mapIcebergType must never emit ClickHouse-illegal Nullable(Array/Map/Tuple).
+  const nestedOptList = mapIcebergType({
+    type: "list",
+    "element-id": 2,
+    "element-required": false,
+    element: { type: "list", "element-id": 3, "element-required": true, element: "string" },
+  });
+  assert.equal(nestedOptList.typeText, "Array(Array(String))");
+  const nestedOptMap = mapIcebergType({
+    type: "map",
+    "key-id": 4,
+    "value-id": 5,
+    "value-required": false,
+    key: "string",
+    value: { type: "struct", fields: [{ id: 6, name: "k", required: false, type: "int" }] },
+  });
+  assert.equal(nestedOptMap.typeText, "Map(String, Tuple(`k` Nullable(Int32)))");
+
+  // 2. Exact L5 Parquet decode for TIMESTAMP(MICROS), TIMESTAMP(NANOS), >53-bit DECIMAL(38,10), and INT32 DECIMAL(9,2).
+  const store = createMockStore();
+  const tableUrl = "s3://test-bucket/warehouse/l5_exact";
+  const schema: IcebergSchema = {
+    type: "struct",
+    "schema-id": 0,
+    fields: [
+      { id: 1, name: "ts_us", required: true, type: "timestamptz" },
+      { id: 2, name: "ts_ns", required: true, type: "timestamptz_ns" },
+      { id: 3, name: "dec_big", required: true, type: "decimal(38, 10)" },
+      { id: 4, name: "dec_i32", required: true, type: "decimal(9, 2)" },
+      {
+        id: 5,
+        name: "tags",
+        required: false,
+        type: { type: "list", "element-id": 6, "element-required": false, element: "string" },
+      },
+    ],
+  };
+  const bigVal = 1234567890123456789012345678n; // 28 digits (> IEEE-754 float64 53-bit precision)
+  const tinyVal = 1000n; // 0.0000001000 === 1e-7
+  const pqBuf = parquetWriteBuffer({
+    columnData: [
+      { name: "ts_us", data: [1700000000123456n, 1700000000123457n] },
+      { name: "ts_ns", data: [1700000000123456789n, 1700000000123456790n] },
+      { name: "dec_big", data: [encodeBigIntBe16(bigVal), encodeBigIntBe16(tinyVal)] },
+      { name: "dec_i32", data: Int32Array.from([12345, -50]) },
+    ],
+    schema: [
+      { name: "root", num_children: 4 },
+      {
+        name: "ts_us",
+        type: "INT64",
+        repetition_type: "REQUIRED",
+        logical_type: { type: "TIMESTAMP", isAdjustedToUTC: true, unit: "MICROS" as any },
+        field_id: 1,
+      },
+      {
+        name: "ts_ns",
+        type: "INT64",
+        repetition_type: "REQUIRED",
+        logical_type: { type: "TIMESTAMP", isAdjustedToUTC: true, unit: "NANOS" as any },
+        field_id: 2,
+      },
+      {
+        name: "dec_big",
+        type: "FIXED_LEN_BYTE_ARRAY",
+        type_length: 16,
+        repetition_type: "REQUIRED",
+        logical_type: { type: "DECIMAL", precision: 38, scale: 10 },
+        scale: 10,
+        precision: 38,
+        field_id: 3,
+      },
+      {
+        name: "dec_i32",
+        type: "INT32",
+        repetition_type: "REQUIRED",
+        logical_type: { type: "DECIMAL", precision: 9, scale: 2 },
+        scale: 2,
+        precision: 9,
+        field_id: 4,
+      },
+    ],
+    codec: "UNCOMPRESSED",
+  });
+  const { metaUrl } = await seedSingleFileTable(store, tableUrl, schema, new Uint8Array(pqBuf), 2);
+
+  const lf = await openIcebergTable(metaUrl, { fetch: store.fetch });
+  assert.equal(lf.schema.find((f) => f.name === "tags")?.typeText, "Array(Nullable(String))");
+  const rows = [...lf.collect().rows()] as any[];
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].ts_us.ticks, 1700000000123456n);
+  assert.equal(rows[1].ts_us.ticks, 1700000000123457n);
+  assert.equal(rows[0].ts_ns.ticks, 1700000000123456789n);
+  assert.equal(rows[1].ts_ns.ticks, 1700000000123456790n);
+  assert.equal(rows[0].dec_big.unscaled, bigVal);
+  assert.equal(rows[1].dec_big.unscaled, tinyVal);
+  assert.equal(rows[0].dec_i32.unscaled, 12345n);
+  assert.equal(rows[0].dec_i32.toFixed(), "123.45");
+  assert.equal(rows[1].dec_i32.unscaled, -50n);
+
+  // Filter using scientific notation 1e-7 and sub-ms timestamp distinguishes 1us apart without crashing.
+  const sciMatch = await openIcebergTable(metaUrl, { fetch: store.fetch, filter: { dec_big: 1e-7 } });
+  assert.equal(sciMatch.rowCount, 1);
+  assert.equal(([...sciMatch.collect().rows()][0] as any).dec_big.unscaled, tinyVal);
+
+  const subMsMatch = await openIcebergTable(metaUrl, {
+    fetch: store.fetch,
+    filter: { ts_us: { $gt: "2023-11-14T22:13:20.123456Z" } },
+  });
+  assert.equal(subMsMatch.rowCount, 1);
+  assert.equal(([...subMsMatch.collect().rows()][0] as any).ts_us.ticks, 1700000000123457n);
+});
+
+test("L5, L10 [fixture]: #787 prunes and budgets delete files, supports exact equality deletes, and escalates non-Parquet or binary equality deletes", async () => {
+  const store = createMockStore();
+  const tableUrl = "s3://test-bucket/warehouse/deletes_budget";
+  const schema: IcebergSchema = {
+    type: "struct",
+    "schema-id": 0,
+    fields: [
+      { id: 1, name: "id", required: true, type: "int" },
+      { id: 2, name: "ts", required: true, type: "timestamptz" },
+      { id: 3, name: "bin", required: false, type: "binary" },
+    ],
+  };
+  const dataPq = new Uint8Array(
+    parquetWriteBuffer({
+      columnData: [
+        { name: "id", data: Int32Array.from([1, 2, 3]) },
+        { name: "ts", data: [1700000000123456n, 1700000000123457n, 1700000000123458n] },
+      ],
+      schema: [
+        { name: "root", num_children: 2 },
+        { name: "id", type: "INT32", repetition_type: "REQUIRED", field_id: 1 },
+        {
+          name: "ts",
+          type: "INT64",
+          repetition_type: "REQUIRED",
+          logical_type: { type: "TIMESTAMP", isAdjustedToUTC: true, unit: "MICROS" as any },
+          field_id: 2,
+        },
+      ],
+      codec: "UNCOMPRESSED",
+    }),
+  );
+
+  // Equality delete targeting exact sub-ms timestamp 1700000000123457n (row id=2 only, NOT id=1 or id=3!).
+  const eqDelPath = `${tableUrl}/data/eq-del-1.parquet`;
+  const eqDelPq = new Uint8Array(
+    parquetWriteBuffer({
+      columnData: [{ name: "ts", data: [1700000000123457n] }],
+      schema: [
+        { name: "root", num_children: 1 },
+        {
+          name: "ts",
+          type: "INT64",
+          repetition_type: "REQUIRED",
+          logical_type: { type: "TIMESTAMP", isAdjustedToUTC: true, unit: "MICROS" as any },
+          field_id: 2,
+        },
+      ],
+      codec: "UNCOMPRESSED",
+    }),
+  );
+  store.files.set(eqDelPath, eqDelPq);
+
+  // Case A: Applicable equality delete + irrelevant older equality delete (seq=1 <= data seq=1 -> pruned!).
+  const { metaUrl } = await seedSingleFileTable(store, tableUrl, schema, dataPq, 3, {
+    extraDeleteManifests: [
+      {
+        sequenceNumber: 2n,
+        deleteFiles: [
+          {
+            content: 2,
+            file_path: eqDelPath,
+            file_format: "parquet",
+            partition: {},
+            record_count: 1n,
+            file_size_in_bytes: BigInt(eqDelPq.byteLength),
+            equality_ids: [2],
+          },
+        ],
+      },
+      {
+        sequenceNumber: 1n, // Same seq as data file -> equality delete must NOT apply and gets pruned!
+        deleteFiles: [
+          {
+            content: 2,
+            file_path: `${tableUrl}/data/stale-del.parquet`,
+            file_format: "parquet",
+            partition: {},
+            record_count: 100n,
+            file_size_in_bytes: 999999n,
+            equality_ids: [2],
+          },
+        ],
+      },
+    ],
+  });
+
+  // maxFiles: 1 must fail E-BUDGET because 1 data + 1 applicable delete = 2 (stale seq=1 delete was pruned).
+  await assert.rejects(
+    () => adaptiveExecute(metaUrl, undefined, { fetch: store.fetch, onEscalate: "error", budget: { maxFiles: 1 } }),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-BUDGET" && err.estimate?.parts === 2,
+  );
+
+  // With maxFiles: 2, edge reads exact rows [1, 3] (sub-ms equality delete removed ONLY id=2!).
+  const exactRes = await adaptiveExecute(metaUrl, undefined, {
+    fetch: store.fetch,
+    budget: { maxFiles: 2, maxBytes: 1024 * 1024, maxRows: 100 },
+  });
+  assert.equal(exactRes.mode, "edge");
+  assert.deepEqual([...exactRes.table.rows()].map((r) => r["id"]), [1, 3]);
+
+  // Case B: Non-Parquet (AVRO) delete file escalates cleanly to ClickHouse instead of crashing.
+  const storeAvro = createMockStore();
+  const avroUrl = "s3://test-bucket/warehouse/avro_del";
+  const { metaUrl: avroMeta } = await seedSingleFileTable(storeAvro, avroUrl, schema, dataPq, 3, {
+    deleteFiles: [
+      {
+        content: 1,
+        file_path: `${avroUrl}/data/pos-del.avro`,
+        file_format: "AVRO",
+        partition: {},
+        record_count: 1n,
+        file_size_in_bytes: 128n,
+      },
+    ],
+  });
+  const avroSql: string[] = [];
+  const avroRes = await adaptiveExecute(avroMeta, (f) => f.select("id"), {
+    fetch: storeAvro.fetch,
+    connection: makeMockConnection(avroSql),
+  });
+  assert.equal(avroRes.mode, "clickhouse");
+  assert.match(avroRes.escalatedReason ?? "", /delete file format/i);
+
+  // Case C: Binary equality delete escalates cleanly to ClickHouse instead of silently failing to match.
+  const storeBin = createMockStore();
+  const binUrl = "s3://test-bucket/warehouse/bin_del";
+  const { metaUrl: binMeta } = await seedSingleFileTable(storeBin, binUrl, schema, dataPq, 3, {
+    deleteFiles: [
+      {
+        content: 2,
+        file_path: `${binUrl}/data/bin-eq.parquet`,
+        file_format: "parquet",
+        partition: {},
+        record_count: 1n,
+        file_size_in_bytes: 128n,
+        equality_ids: [3],
+      },
+    ],
+  });
+  const binSql: string[] = [];
+  const binRes = await adaptiveExecute(binMeta, (f) => f.select("id"), {
+    fetch: storeBin.fetch,
+    connection: makeMockConnection(binSql),
+  });
+  assert.equal(binRes.mode, "clickhouse");
+  assert.match(binRes.escalatedReason ?? "", /binary\/fixed/i);
+});
+
+test("L5, L10 [fixture]: #787 uses current-schema-id on schema-only commits, prunes renamed columns by field_id, and caches Parquet footers", async () => {
+  const store = createMockStore();
+  const tableUrl = "s3://test-bucket/warehouse/evolved_schema";
+  const schemaV0: IcebergSchema = {
+    type: "struct",
+    "schema-id": 0,
+    fields: [
+      { id: 1, name: "old_id", required: true, type: "int" },
+      { id: 2, name: "payload", required: true, type: "string" },
+    ],
+  };
+  const schemaV1: IcebergSchema = {
+    type: "struct",
+    "schema-id": 1,
+    fields: [
+      { id: 1, name: "event_id", required: true, type: "int" },
+      { id: 2, name: "payload", required: true, type: "string" },
+    ],
+  };
+  const ids = [...Array.from({ length: 20 }, (_, i) => i + 1), ...Array.from({ length: 20 }, (_, i) => i + 101)];
+  const payloads = ids.map((i) => `val-${i}-${"p".repeat(50)}`);
+  const pqBytes = new Uint8Array(
+    parquetWriteBuffer({
+      columnData: [
+        { name: "old_id", data: Int32Array.from(ids) },
+        { name: "payload", data: payloads },
+      ],
+      schema: [
+        { name: "root", num_children: 2 },
+        { name: "old_id", type: "INT32", repetition_type: "REQUIRED", field_id: 1 },
+        { name: "payload", type: "BYTE_ARRAY", converted_type: "UTF8", repetition_type: "REQUIRED", field_id: 2 },
+      ],
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 20,
+    }),
+  );
+
+  // Snapshot records schema-id: 0, while table's current-schema-id evolved to 1 (`old_id` -> `event_id`).
+  const { metaUrl, dataPath, snapshotId } = await seedSingleFileTable(store, tableUrl, schemaV0, pqBytes, 40, {
+    schemas: [schemaV0, schemaV1],
+    currentSchemaId: 1,
+    snapshotSchemaId: 0,
+  });
+
+  // 1. Default open uses `current-schema-id: 1` (`event_id`), NOT stale snapshot schema (`old_id`).
+  store.resetRequests();
+  const res = await adaptiveExecute(metaUrl, undefined, {
+    fetch: store.fetch,
+    columns: ["event_id"],
+    filter: { event_id: { $lte: 20 } },
+    budget: { maxRows: 25, maxBytes: pqBytes.byteLength - 10 },
+    initialFetchSize: 4096,
+  });
+  assert.equal(res.mode, "edge");
+  assert.equal(res.stats.budgetBasis, "parquet-footer");
+  assert.equal(res.table.numRows, 20);
+  assert.equal(res.table.columns[0]?.name, "event_id");
+
+  // Parquet file footer must be cached between refineEdgeBudgetFromParquetFooters and readExactIcebergDataFile.
+  const dataGets = store.requests.filter((r) => r.method === "GET" && r.url.endsWith("/part-000.parquet"));
+  const rangeHeaders = dataGets.map((r) => r.headers["range"] ?? "");
+  const uniqueRanges = new Set(rangeHeaders);
+  assert.equal(rangeHeaders.length, uniqueRanges.size, `Expected cached Range requests without duplicate footer fetch, got: ${JSON.stringify(rangeHeaders)}`);
+
+  // 2. Explicit time-travel (`snapshotId`) uses that snapshot's historical schema (`old_id`).
+  const hist = await openIcebergTable(metaUrl, { fetch: store.fetch, snapshotId });
+  assert.equal(hist.schema[0]?.name, "old_id");
+  assert.equal(hist.rowCount, 40);
+  assert.ok(dataPath.endsWith("/part-000.parquet"));
+});
+
+test("L4, L5 [fixture]: #787 aligns edge and ClickHouse filter semantics (SQL 3VL NULLs, sibling $or keys, and Date/DateValue/DecimalValue literals)", async () => {
+  const store = createMockStore();
+  const tableUrl = "s3://test-bucket/warehouse/filter_3vl";
+  const schema: IcebergSchema = {
+    type: "struct",
+    "schema-id": 0,
+    fields: [
+      { id: 1, name: "id", required: true, type: "int" },
+      { id: 2, name: "score", required: false, type: "int" },
+      { id: 3, name: "tag", required: false, type: "string" },
+      { id: 4, name: "dt", required: true, type: "date" },
+      { id: 5, name: "amt", required: true, type: "decimal(10, 2)" },
+    ],
+  };
+  const d1 = Math.floor(Date.UTC(2025, 2, 1) / 86_400_000); // 2025-03-01
+  const d2 = Math.floor(Date.UTC(2025, 2, 2) / 86_400_000); // 2025-03-02
+  const pqBytes = new Uint8Array(
+    parquetWriteBuffer({
+      columnData: [
+        { name: "id", data: Int32Array.from([1, 2, 3, 4]) },
+        { name: "score", data: [10, 20, null, 30] },
+        { name: "tag", data: ["a", "a", "a", "b"] },
+        { name: "dt", data: Int32Array.from([d1, d2, d1, d2]) },
+        { name: "amt", data: Int32Array.from([1250, 2500, 1250, 3000]) },
+      ],
+      schema: [
+        { name: "root", num_children: 5 },
+        { name: "id", type: "INT32", repetition_type: "REQUIRED", field_id: 1 },
+        { name: "score", type: "INT32", repetition_type: "OPTIONAL", field_id: 2 },
+        { name: "tag", type: "BYTE_ARRAY", converted_type: "UTF8", repetition_type: "OPTIONAL", field_id: 3 },
+        { name: "dt", type: "INT32", converted_type: "DATE", repetition_type: "REQUIRED", field_id: 4 },
+        {
+          name: "amt",
+          type: "INT32",
+          repetition_type: "REQUIRED",
+          logical_type: { type: "DECIMAL", precision: 10, scale: 2 },
+          scale: 2,
+          precision: 10,
+          field_id: 5,
+        },
+      ],
+      codec: "UNCOMPRESSED",
+    }),
+  );
+  const { metaUrl } = await seedSingleFileTable(store, tableUrl, schema, pqBytes, 4);
+
+  // SQL 3VL: $ne, $nin, $not, $nor all exclude NULL rows (id=3 has score=null).
+  const neIds = [...(await openIcebergTable(metaUrl, { fetch: store.fetch, filter: { score: { $ne: 10 } } })).collect().rows()].map((r) => r["id"]);
+  assert.deepEqual(neIds, [2, 4]);
+
+  const ninIds = [...(await openIcebergTable(metaUrl, { fetch: store.fetch, filter: { score: { $nin: [10, 20] } } })).collect().rows()].map((r) => r["id"]);
+  assert.deepEqual(ninIds, [4]);
+
+  const notIds = [...(await openIcebergTable(metaUrl, { fetch: store.fetch, filter: { score: { $not: { $eq: 10 } } } })).collect().rows()].map((r) => r["id"]);
+  assert.deepEqual(notIds, [2, 4]);
+
+  const norIds = [...(await openIcebergTable(metaUrl, { fetch: store.fetch, filter: { $nor: [{ score: 10 }] } })).collect().rows()].map((r) => r["id"]);
+  assert.deepEqual(norIds, [2, 4]);
+
+  // Explicit null checks still match / exclude NULL rows.
+  const isNullIds = [...(await openIcebergTable(metaUrl, { fetch: store.fetch, filter: { score: null } })).collect().rows()].map((r) => r["id"]);
+  assert.deepEqual(isNullIds, [3]);
+  const isNotNullIds = [...(await openIcebergTable(metaUrl, { fetch: store.fetch, filter: { score: { $ne: null } } })).collect().rows()].map((r) => r["id"]);
+  assert.deepEqual(isNotNullIds, [1, 2, 4]);
+
+  // Sibling key alongside $or must NOT be dropped.
+  const sibIds = [
+    ...(
+      await openIcebergTable(metaUrl, {
+        fetch: store.fetch,
+        filter: { tag: "a", $or: [{ score: 20 }, { score: 30 }] },
+      })
+    ).collect().rows(),
+  ].map((r) => r["id"]);
+  assert.deepEqual(sibIds, [2]);
+
+  // Date, DateValue, and DecimalValue literals work identically on edge AND ClickHouse escalation.
+  const full = await openIcebergTable(metaUrl, { fetch: store.fetch });
+  const row0 = [...full.collect().rows()][0] as any;
+  const dateObjIds = [...(await openIcebergTable(metaUrl, { fetch: store.fetch, filter: { dt: new Date("2025-03-01T00:00:00Z") } })).collect().rows()].map((r) => r["id"]);
+  assert.deepEqual(dateObjIds, [1, 3]);
+  const dateValIds = [...(await openIcebergTable(metaUrl, { fetch: store.fetch, filter: { dt: row0.dt, amt: row0.amt } })).collect().rows()].map((r) => r["id"]);
+  assert.deepEqual(dateValIds, [1, 3]);
+
+  const escSql: string[] = [];
+  const escRes = await adaptiveExecute(metaUrl, (f) => f.select("id"), {
+    fetch: store.fetch,
+    connection: makeMockConnection(escSql),
+    preferEdge: false,
+    filter: { dt: new Date("2025-03-01T00:00:00Z"), amt: 12.5 },
+  });
+  assert.equal(escRes.mode, "clickhouse");
+  assert.match(escRes.escalationSql ?? "", /WHERE/i);
+});
+
+test("L8, L10 [fixture]: #787 unifies escalation auth/endpoint/region/snapshot-pinning, escalates raw parser errors, fixes partitionFilterApplied, and registers IcebergLocalFrame in localFrameData", async () => {
+  const store = createMockStore();
+  const tableUrl = "s3://test-bucket/warehouse/esc_unified";
+  const schema: IcebergSchema = {
+    type: "struct",
+    "schema-id": 0,
+    fields: [
+      { id: 1, name: "id", required: true, type: "int" },
+      { id: 2, name: "label", required: true, type: "string" },
+    ],
+  };
+  const pqBytes = new Uint8Array(
+    parquetWriteBuffer({
+      columnData: [
+        { name: "id", data: Int32Array.from([1, 2]) },
+        { name: "label", data: ["x", "y"] },
+      ],
+      schema: [
+        { name: "root", num_children: 2 },
+        { name: "id", type: "INT32", repetition_type: "REQUIRED", field_id: 1 },
+        { name: "label", type: "BYTE_ARRAY", converted_type: "UTF8", repetition_type: "REQUIRED", field_id: 2 },
+      ],
+      codec: "UNCOMPRESSED",
+    }),
+  );
+  const { metaUrl, snapshotId } = await seedSingleFileTable(store, tableUrl, schema, pqBytes, 2);
+
+  // 1. Non-partitioned filter does NOT falsely report partitionFilterApplied = true.
+  const nonPart = await openIcebergTable(metaUrl, { fetch: store.fetch, filter: { id: { $gte: 1 } } });
+  assert.equal(nonPart.partitionFilterApplied, false);
+
+  // 2. IcebergLocalFrame proxy is registered in localFrameData (usable in externalTable & local join/subquery).
+  assert.ok(localFrameData(nonPart) !== undefined, "Expected IcebergLocalFrame proxy to be registered in localFrameData");
+  const right = toLocal([{ id: 1, bonus: 99 }]);
+  const joined = right.join(nonPart as any, { on: "id" }).collect();
+  assert.equal(joined.numRows, 1);
+  assert.equal(([...joined.rows()][0] as any).label, "x");
+  const ext = externalTable("ice_ext", nonPart as any);
+  assert.match(ext.sql().sql, /`ice_ext`/);
+  const inFiltered = right.filter((r: any) => r.id.isIn((nonPart as any).select("id"))).collect();
+  assert.equal(inFiltered.numRows, 1);
+  assert.equal(toLocal(nonPart as any).collect().numRows, 2);
+
+  // 3. Escalation with s3Endpoint translates URL, defaults anonymous auth to NOSIGN, and auto-pins snapshotId!
+  const epUrls: string[] = [];
+  const epSql: string[] = [];
+  const epRes = await adaptiveExecute(metaUrl, (f) => f.select("id"), {
+    fetch: async (input, init) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      epUrls.push(u);
+      return store.fetch(u.replace("https://minio.local:9000/test-bucket/", "https://test-bucket.s3.amazonaws.com/"), init);
+    },
+    s3Endpoint: "https://minio.local:9000",
+    connection: makeMockConnection(epSql),
+    preferEdge: false,
+  });
+  assert.equal(epRes.mode, "clickhouse");
+  assert.ok(epUrls.some((u) => u.startsWith("https://minio.local:9000/test-bucket/")));
+  assert.match(epRes.escalationSql ?? "", /icebergS3\('https:\/\/minio\.local:9000\/test-bucket\/warehouse\/esc_unified', NOSIGN\)/);
+  assert.deepEqual(epRes.escalationSettings, [
+    ["iceberg_snapshot_id", snapshotId.toString()],
+    ["use_iceberg_partition_pruning", "1"],
+  ]);
+
+  // 4. SigV4 without s3Endpoint uses regional S3 endpoint and staticKeys on escalation.
+  const regUrls: string[] = [];
+  const regSql: string[] = [];
+  const regRes = await adaptiveExecute(metaUrl, (f) => f.select("id"), {
+    fetch: async (input, init) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      regUrls.push(u);
+      return store.fetch(u.replace("https://test-bucket.s3.eu-west-1.amazonaws.com/", "https://test-bucket.s3.amazonaws.com/"), init);
+    },
+    auth: { kind: "sigv4", region: "eu-west-1", accessKeyId: "AKIA_KEY", secretAccessKey: "SEC_KEY" },
+    connection: makeMockConnection(regSql),
+    preferEdge: false,
+  });
+  assert.equal(regRes.mode, "clickhouse");
+  assert.ok(regUrls.some((u) => u.startsWith("https://test-bucket.s3.eu-west-1.amazonaws.com/")));
+  assert.match(regRes.escalationSql ?? "", /'AKIA_KEY', 'SEC_KEY'/);
+
+  // 5. Raw hyparquet parser Error during edge read escalates cleanly via adaptiveExecute instead of crashing.
+  const badStore = createMockStore();
+  const badUrl = "s3://test-bucket/warehouse/corrupt_pq";
+  const { metaUrl: badMeta } = await seedSingleFileTable(
+    badStore,
+    badUrl,
+    schema,
+    new TextEncoder().encode("NOT_A_VALID_PARQUET_FILE_HEADER_AND_FOOTER_BYTES"),
+    2,
+  );
+  const badSql: string[] = [];
+  const badRes = await adaptiveExecute(badMeta, (f) => f.select("id"), {
+    fetch: badStore.fetch,
+    connection: makeMockConnection(badSql),
+  });
+  assert.equal(badRes.mode, "clickhouse");
+  assert.match(badRes.escalatedReason ?? "", /could not decode/i);
+});
+
 

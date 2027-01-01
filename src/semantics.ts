@@ -39,11 +39,13 @@ export interface LocalFrameSnapshot {
   readonly cols: readonly { readonly name: string; readonly rt: unknown }[];
   readonly atMostOneRow: boolean;
   readonly run: () => unknown;
+  readonly collect?: () => unknown;
 }
 
 const FRAME_DATA = new WeakMap<object, FrameSnapshot>();
 const SUBQUERY_FRAME = new WeakMap<object, unknown>();
 const LOCAL_FRAME_DATA = new WeakMap<object, LocalFrameSnapshot>();
+const LOCAL_FRAME_ALIAS = new WeakMap<object, object>();
 const LOCAL_SUBQUERY = new WeakMap<object, object>();
 
 export function registerFrameData(frame: object, node: unknown, cols: readonly { readonly name: string; readonly rt: unknown }[]): void {
@@ -66,16 +68,39 @@ export function registerLocalFrameData(frame: object, data: LocalFrameSnapshot):
   LOCAL_FRAME_DATA.set(frame, data);
 }
 
+export function registerLocalFrameAlias(proxy: object, target: object): void {
+  const root = unwrapLocalFrame(target);
+  if (root !== null && typeof root === "object") {
+    LOCAL_FRAME_ALIAS.set(proxy, root);
+    const data = LOCAL_FRAME_DATA.get(root);
+    if (data) LOCAL_FRAME_DATA.set(proxy, data);
+  }
+}
+
+export function unwrapLocalFrame<T>(frame: T): T {
+  let cur: unknown = frame;
+  while (cur !== null && typeof cur === "object") {
+    const next = LOCAL_FRAME_ALIAS.get(cur);
+    if (!next || next === cur) break;
+    cur = next;
+  }
+  return cur as T;
+}
+
 export function localFrameData(frame: unknown): LocalFrameSnapshot | undefined {
-  return frame !== null && typeof frame === "object" ? LOCAL_FRAME_DATA.get(frame) : undefined;
+  if (frame === null || typeof frame !== "object") return undefined;
+  return LOCAL_FRAME_DATA.get(frame) ?? LOCAL_FRAME_DATA.get(unwrapLocalFrame(frame));
 }
 
 export function registerLocalSubquery(node: object, frame: object): void {
-  LOCAL_SUBQUERY.set(node, frame);
+  const root = unwrapLocalFrame(frame);
+  LOCAL_SUBQUERY.set(node, root !== null && typeof root === "object" ? root : frame);
 }
 
 export function localSubquery(node: unknown): object | undefined {
-  return node !== null && typeof node === "object" ? LOCAL_SUBQUERY.get(node) : undefined;
+  if (node === null || typeof node !== "object") return undefined;
+  const sub = LOCAL_SUBQUERY.get(node);
+  return sub ? unwrapLocalFrame(sub) : undefined;
 }
 
 export interface TableSemantics {
