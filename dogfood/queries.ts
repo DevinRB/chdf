@@ -2223,7 +2223,7 @@ export const questions: readonly Question[] = [
       ) {
         throw new Error("Expected Waves F14/F15 receipt chain and incrementalization checks to succeed.");
       }
-      return simpleAgg.sortBy(desc("runs"), "workflow").limit(5);
+      return statefulJoin.sortBy(desc("runs"), "workflow").limit(5);
     },
   },
 ];

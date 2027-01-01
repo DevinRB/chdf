@@ -4,14 +4,15 @@
 --   chdf 0.5.0
 --   scan(chdf, runs)
 --     .filter(status.eq('completed':String))
---     .groupBy(workflow: workflow).agg(runs: count(), total_s: duration_s.sum())
+--     .join(scan(chdf, pulls).select(head_sha: head_sha, pull_no: number), on: ['head_sha'], how: 'left')
+--     .groupBy(workflow: workflow).agg(runs: count(), max_pull: pull_no.max())
 --     .sortBy(runs.desc(), workflow.asc())
 --     .limit(5)
--- plan 81dae4ed533dc8335cf8999f9568eaaf
-SELECT _chdf_0.`workflow` AS `workflow`, count() AS `runs`, ifNull(sum(_chdf_0.`duration_s`), 0) AS `total_s` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) GROUP BY _chdf_0.`workflow` ORDER BY count() DESC NULLS LAST, _chdf_0.`workflow` ASC NULLS LAST LIMIT 5
+-- plan 01a6974cf1c2d1a8cd2362cb659c3b41
+SELECT _chdf_2.`_chdf_l0` AS `workflow`, count() AS `runs`, maxOrNull(if(_chdf_3.`_chdf_seen` = 1, _chdf_3.`_chdf_r1`, NULL)) AS `max_pull` FROM (SELECT _chdf_0.`workflow` AS `_chdf_l0`, _chdf_0.`head_sha` AS `_chdf_l1` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String})) AS _chdf_2 ALL LEFT JOIN (SELECT _chdf_1.`head_sha` AS `_chdf_r0`, _chdf_1.`number` AS `_chdf_r1`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`pulls` AS _chdf_1) AS _chdf_3 ON (_chdf_2.`_chdf_l1` = _chdf_3.`_chdf_r0`) GROUP BY _chdf_2.`_chdf_l0` ORDER BY count() DESC NULLS LAST, _chdf_2.`_chdf_l0` ASC NULLS LAST LIMIT 5
 -- _chdf_p0 String = "completed"
 -- on the fixture:
---   workflow	runs	total_s
---   ci	6	331
---   dependabot-updates	2	108
---   dogfood	2	64
+--   workflow	runs	max_pull
+--   ci	6	23
+--   dependabot-updates	2	\N
+--   dogfood	2	\N
