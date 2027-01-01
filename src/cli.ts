@@ -32,6 +32,7 @@ import { partHealth, queryLogSummary, sealedQueryStats, stuckMutations } from ".
 import { buildDoctorReport, defaultCapabilities } from "./probe.ts";
 import { buildPullQueries, compileTableFilter, diffCatalogs, formatCatalogDiff, fromDdl, FUNCTIONS_WITH_SIGNATURE_SQL, globToLikePattern, isValidTsTypeName, mergeSnapshots, moduleOf, parseOverlay, parseTablePatterns, sameSnapshotContent, snapshotOf, STATEMENTS, typesDirOf, typesOf, type Row, type TableFilter } from "./pull.ts";
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
+import { verifyReceiptChainAsync, type VerifyReceiptChainAsyncOptions } from "./receipt.ts";
 import { emitFelderaSql, planIncrementalization, pruneHashes, seal, sealedTypesOf, type IncrementalizationPreference, type SealableQuery } from "./seal.ts";
 import { signManifestAsync } from "./sealed.ts";
 import { deltaLakeExpr, detectFileFormat, fileExpr, icebergExpr, openSource, pullIcebergRestCatalog, r2Expr, s3Expr, snapshotFromSource, sqliteExpr, urlExpr, type SourceDescriptor } from "./sources.ts";
@@ -161,6 +162,7 @@ const BOOLEAN_FLAGS = new Set([
   "allow-destructive",
   "skills",
   "strict",
+  "require-signature",
 ]);
 
 const OPTIONAL_VALUE_FLAGS = new Set(["watch"]);
@@ -195,6 +197,7 @@ const ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
   studio: ["help", "port", "host", "title", "tab", "url", "local", "path", "file", "bundle", "snapshot", "ddl", "table", "limit", ...AUTH_FLAGS],
   audience: ["help", "data", "out", "title", "strict", "generated-at", "json"],
   incremental: ["help", "export", "format", "prefer", "lateness", "lateness-column", "view", "mv-db", "mv-table", "mv-view", "refresh", "snapshot", "out", "json"],
+  "verify-receipt": ["help", "hmac-key", "hmac-key-env", "public-key", "public-key-file", "expected-genesis", "require-signature", "json"],
 };
 
 const SHORT_FLAGS: Readonly<Record<string, string>> = {
@@ -2014,6 +2017,18 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
     "  chdf incremental ./queries.ts livePnl --format feldera --lateness \"5 MINUTE\" --view live_pnl",
     "  chdf incremental ./queries.ts --json --prefer auto",
   ].join("\n"),
+  "verify-receipt": [
+    "Usage: chdf verify-receipt <file|-> [--hmac-key-env <VAR> | --hmac-key <secret>] [--public-key <pem|jwk|hex|b64> | --public-key-file <path>] [--expected-genesis <hash>] [--require-signature] [--json]",
+    "",
+    "Verify a single analytical receipt JSON, a receipt chain array, a ledger export object,",
+    "or an NDJSON stream of receipts (`-` reads stdin). Exits 0 if valid, 1 otherwise.",
+    "",
+    "Security: prefer --hmac-key-env <VAR> over --hmac-key <secret> to avoid exposing secrets in argv.",
+    "",
+    "Examples:",
+    "  chdf verify-receipt ./chain.ndjson --hmac-key-env CHDF_RECEIPT_KEY",
+    "  cat ./receipt.json | chdf verify-receipt - --public-key-file ./ed25519-pub.pem --require-signature --json",
+  ].join("\n"),
 };
 
 const USAGE = [
@@ -2040,6 +2055,7 @@ const USAGE = [
   "  studio   [--port 8125] [--host 127.0.0.1] [--url <url> | --local | --file <path> | --bundle <static-bundle.json>] [--table <db.table>] [--snapshot <catalog.json>] [--ddl <schema.sql>]",
   "  audience build <view.ts|.json> --data <bundle.json> --out <report.html> [--title <text>] [--strict[=false]] [--json]",
   "  incremental <module> [export] [--format <plan|feldera|json>] [--prefer <auto|clickhouse-incremental|clickhouse-refreshable|feldera-dbsp>] [--lateness <dur>] [--view <name>] [--mv-db <db>] [--json]",
+  "  verify-receipt <file|-> [--hmac-key-env <VAR> | --hmac-key <secret>] [--public-key <key> | --public-key-file <path>] [--expected-genesis <hash>] [--require-signature] [--json]",
   "  mcp      [--url <url> | --local | --file <path>] [--snapshot <catalog.json>] [--model <module>] [--manifest <manifest.json>] [--allow-safe-plans] [--max-scan-rows <n>] [--max-scan-bytes <n>] [--max-rows <n>] [--require-causal]",
   "  explain  <module> [export] [--export <name>] [--mode <plan|pipeline|ast|syntax|estimate>] [--indexes] [--url <url> | --local | --file <path>] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--json]",
   "  top      (--url <url> | --local [--path <dir>]) [--sealed] [--window 1h] [--limit 20] [--by hash|chdf|user] [--chdf-only] [--json]",
@@ -5117,6 +5133,109 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         io.stdout(rendered);
       }
       return 0;
+    }
+
+    if (cmd === "verify-receipt") {
+      const target = positional[0];
+      if (!target) {
+        fail("E-TYPE", "chdf verify-receipt requires a receipt file path or '-' for stdin.");
+      }
+      if (positional.length > 1) {
+        fail("E-TYPE", `chdf verify-receipt accepts one input path or '-' (got ${positional.length}).`);
+      }
+      const hmacKeyArg = strFlag(flags, "hmac-key");
+      const hmacKeyEnv = strFlag(flags, "hmac-key-env");
+      if (hmacKeyArg !== undefined && hmacKeyEnv !== undefined) {
+        fail("E-TYPE", "Cannot combine --hmac-key and --hmac-key-env.");
+      }
+      let hmacKey: string | undefined;
+      if (hmacKeyArg !== undefined) {
+        io.stderr("Warning: --hmac-key on the command line exposes secrets in process listings; prefer --hmac-key-env instead.");
+        hmacKey = hmacKeyArg;
+      } else if (hmacKeyEnv !== undefined) {
+        const envVal = process.env[hmacKeyEnv];
+        if (!envVal) {
+          fail("E-VALUE", `Environment variable ${JSON.stringify(hmacKeyEnv)} for --hmac-key-env is unset or empty.`);
+        }
+        hmacKey = envVal;
+      }
+
+      const publicKeyArg = strFlag(flags, "public-key");
+      const publicKeyFile = strFlag(flags, "public-key-file");
+      if (publicKeyArg !== undefined && publicKeyFile !== undefined) {
+        fail("E-TYPE", "Cannot combine --public-key and --public-key-file.");
+      }
+      const publicKey =
+        publicKeyArg !== undefined
+          ? publicKeyArg
+          : publicKeyFile !== undefined
+            ? readFileSync(resolve(publicKeyFile), "utf8")
+            : undefined;
+
+      const rawText = target === "-" ? (io.readStdin ? await io.readStdin() : "") : readFileSync(resolve(target), "utf8");
+      const trimmed = rawText.trim();
+      if (!trimmed) {
+        fail("E-VALUE", "Receipt input is empty.");
+      }
+
+      let mode: "single" | "chain" = "chain";
+      let receipts: unknown[];
+      let inferredGenesis: string | undefined;
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          receipts = parsed;
+        } else if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const obj = parsed as Record<string, unknown>;
+          if (!Object.hasOwn(obj, "receiptVersion") && Object.hasOwn(obj, "receipts") && Array.isArray(obj["receipts"])) {
+            receipts = obj["receipts"];
+            if (typeof obj["genesisHash"] === "string") inferredGenesis = obj["genesisHash"];
+          } else {
+            mode = "single";
+            receipts = [parsed];
+          }
+        } else {
+          fail("E-VALUE", "Receipt JSON must be a receipt object, an array of receipts, or a ledger export object.");
+        }
+      } catch (jsonErr) {
+        if (jsonErr instanceof ChdfError) throw jsonErr;
+        const lines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        receipts = lines.map((line, i) => {
+          try {
+            return JSON.parse(line) as unknown;
+          } catch {
+            fail("E-VALUE", `Failed to parse NDJSON receipt on line ${i + 1}.`);
+          }
+        });
+      }
+
+      const expectedGenesis = strFlag(flags, "expected-genesis") ?? inferredGenesis;
+      const requireSignature = flags["require-signature"] === true;
+      const verifyOpts: VerifyReceiptChainAsyncOptions = {
+        ...(expectedGenesis !== undefined ? { expectedGenesis } : {}),
+        ...(hmacKey !== undefined ? { key: hmacKey } : {}),
+        ...(publicKey !== undefined ? { publicKey } : {}),
+        ...(requireSignature ? { requireSignature: true } : {}),
+      };
+      const result = await verifyReceiptChainAsync(receipts, verifyOpts);
+      if (flags["json"] === true) {
+        io.stdout(JSON.stringify({ mode, ...result }, jsonReplacer, 2));
+      } else if (result.ok) {
+        io.stdout(
+          mode === "single"
+            ? `VALID receipt (head=${result.headHash}).`
+            : `VALID receipt chain (${result.count} receipt(s), head=${result.headHash}).`,
+        );
+      } else {
+        const lines = [
+          mode === "single"
+            ? `INVALID receipt (${result.failures[0]?.errors.length ?? 0} error(s)):`
+            : `INVALID receipt chain (${result.failures.length} failure(s) of ${result.count}):`,
+          ...result.failures.flatMap((f) => f.errors.map((e) => `  [${f.index}] ${e}`)),
+        ];
+        io.stderr(lines.join("\n"));
+      }
+      return result.ok ? 0 : 1;
     }
 
     if (wantsJsonError) {

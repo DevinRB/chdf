@@ -175,6 +175,11 @@
       "types": "./dist/lake.d.ts",
       "import": "./dist/lake.js",
       "default": "./dist/lake.js"
+    },
+    "./receipt": {
+      "types": "./dist/receipt.d.ts",
+      "import": "./dist/receipt.js",
+      "default": "./dist/receipt.js"
     }
   },
   "peerDependencies": {
