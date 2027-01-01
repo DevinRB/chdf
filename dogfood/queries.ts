@@ -2330,7 +2330,7 @@ export const questions: readonly Question[] = [
           decay_w: distanceDecay(
             geo.haversineM(r.lon, r.lat, -122.4194, 37.7749),
             { kind: "exponential", scale: 5000 },
-          ),
+          ).round(6),
         }))
         .sortBy("number")
         .limit(5);

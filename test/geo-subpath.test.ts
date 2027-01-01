@@ -43,7 +43,7 @@ import {
   weightedCentroid,
   type GeoJsonGeometry,
 } from "../src/geo.ts";
-import { engine } from "./fixture.ts";
+import { Engine } from "../dogfood/engine.ts";
 
 const SF_LON = -122.4194;
 const SF_LAT = 37.7749;
@@ -311,11 +311,11 @@ test("L9, L10 [fixture]: (#783) LocalFrame execution of spatialJoin, nearestNeig
   }
 });
 
-const db = engine();
+const db = new Engine();
 const GEO_SUB_DB = "chdf_geo_sub_test";
 
 function ensureSubpathFixture(): void {
-  db.exec(`CREATE DATABASE IF NOT EXISTS ${GEO_SUB_DB}`);
+  db.create(GEO_SUB_DB);
   db.exec(`DROP TABLE IF EXISTS ${GEO_SUB_DB}.places`);
   db.exec(`DROP TABLE IF EXISTS ${GEO_SUB_DB}.zones`);
   db.exec(`DROP TABLE IF EXISTS ${GEO_SUB_DB}.cells`);

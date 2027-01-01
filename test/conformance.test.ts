@@ -191,7 +191,13 @@ test("nightly: .github/workflows/nightly.yml matrix matches SERVERS, PROFILES, a
   for (const pack of ["qf", "macro", "futures", "otel", "analytics", "genai", "ops"]) {
     assert.ok((FILES as readonly string[]).includes(`test/${pack}.test.ts`), `FILES must include test/${pack}.test.ts`);
   }
-  for (const file of FILES) assert.ok(readFileSync(new URL(`../${file}`, import.meta.url), "utf8").length > 0, file);
+  for (const file of FILES) {
+    const src = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+    assert.ok(src.length > 0, file);
+    if (file !== "test/engine.test.ts") {
+      assert.doesNotMatch(src, /\bengine\(\s*\)/, `${file} must pass a unique database name to engine(db) or use new Engine() so parallel conformance runs never drop market`);
+    }
+  }
   for (const profile of PROFILES) assert.doesNotThrow(() => parseProfile(profile));
 });
 
