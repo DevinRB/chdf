@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { test } from "node:test";
+import { deflateRawSync, gzipSync } from "node:zlib";
 import { build as esbuild } from "esbuild";
 import {
   icebergAppend,
@@ -860,15 +861,15 @@ test("L10 [fixture]: bundled @chdf/chdf/lake contains zero node:*, Wasm, hyparqu
             resolveDir: resolve(ROOT, "src"),
             loader: "js",
             contents: [
-              `import { decodeLz4Block, decodeLz4Hadoop, decodeZstd } from ${JSON.stringify(compressPath)};`,
+              `import { decodeLz4Block, decodeLz4Hadoop, decodeZstd, gunzipSync, inflateAvroDeflate } from ${JSON.stringify(compressPath)};`,
               `import { fail } from ${JSON.stringify(errorsPath)};`,
               `export const decompressZstd = (i, n) => decodeZstd(i, n);`,
               `export const decompressLz4 = (i, n) => decodeLz4Hadoop(i, n);`,
               `export const decompressLz4Raw = (i, n) => decodeLz4Block(i, n);`,
-              `export const decompressGzip = () => fail("E-CAPABILITY", "sync gzip");`,
+              `export const decompressGzip = (i, n) => gunzipSync(i, n !== undefined ? { maxOutputBytes: n } : undefined);`,
               `export const decompressBrotli = () => fail("E-CAPABILITY", "brotli");`,
               `export const decompressSnappy = () => fail("E-CAPABILITY", "snappy");`,
-              `export const gunzip = () => fail("E-CAPABILITY", "gunzip");`,
+              `export const gunzip = (i) => inflateAvroDeflate(i);`,
               `export const compressors = Object.freeze({ ZSTD: decompressZstd, LZ4_RAW: decompressLz4Raw, LZ4: decompressLz4, GZIP: decompressGzip, BROTLI: decompressBrotli });`,
             ].join("\n"),
           }));
@@ -883,4 +884,281 @@ test("L10 [fixture]: bundled @chdf/chdf/lake contains zero node:*, Wasm, hyparqu
   assert.ok(!/hyparquet-compressors|hysnappy|fzstd|@aws-sdk/i.test(code), "lake bundle must not contain hyparquet-compressors, hysnappy, fzstd, or @aws-sdk");
   assert.ok(!/WebAssembly\.|application\/wasm/i.test(code), "lake bundle must not contain Wasm");
   assert.ok(!/flechette/i.test(code), "lake bundle must not pull Arrow/Flechette");
+});
+
+/** Re-encode an uncompressed Avro container written by icebird with a chosen codec and block compressor. */
+function reencodeAvroContainer(
+  raw: Uint8Array,
+  codec: "deflate" | "snappy",
+  compressBlock: (block: Uint8Array) => Uint8Array,
+): Uint8Array {
+  let pos = 0;
+  const readZigZag = (): number => {
+    let result = 0;
+    let shift = 0;
+    for (;;) {
+      const byte = raw[pos++]!;
+      result |= (byte & 0x7f) << shift;
+      if ((byte & 0x80) === 0) return (result >>> 1) ^ -(result & 1);
+      shift += 7;
+    }
+  };
+  const writeZigZag = (out: number[], n: number): void => {
+    let zz = (n << 1) ^ (n >> 31);
+    while ((zz & ~0x7f) !== 0) {
+      out.push((zz & 0x7f) | 0x80);
+      zz >>>= 7;
+    }
+    out.push(zz & 0x7f);
+  };
+  const dec = new TextDecoder();
+  const enc = new TextEncoder();
+  assert.deepEqual(raw.subarray(0, 4), new Uint8Array([0x4f, 0x62, 0x6a, 0x01]), "expected Avro Obj\\x01 magic");
+  pos = 4;
+  const metaEntries: [string, Uint8Array][] = [];
+  for (;;) {
+    const count = readZigZag();
+    if (count === 0) break;
+    const absCount = Math.abs(count);
+    if (count < 0) readZigZag(); // optional byte size
+    for (let i = 0; i < absCount; i++) {
+      const kLen = readZigZag();
+      const key = dec.decode(raw.subarray(pos, pos + kLen));
+      pos += kLen;
+      const vLen = readZigZag();
+      const val = raw.subarray(pos, pos + vLen);
+      pos += vLen;
+      metaEntries.push([key, key === "avro.codec" ? enc.encode(codec) : val]);
+    }
+  }
+  if (!metaEntries.some(([k]) => k === "avro.codec")) {
+    metaEntries.push(["avro.codec", enc.encode(codec)]);
+  }
+  const sync = raw.subarray(pos, pos + 16);
+  pos += 16;
+
+  const out: number[] = [0x4f, 0x62, 0x6a, 0x01];
+  writeZigZag(out, metaEntries.length);
+  for (const [k, v] of metaEntries) {
+    const kb = enc.encode(k);
+    writeZigZag(out, kb.byteLength);
+    for (const b of kb) out.push(b);
+    writeZigZag(out, v.byteLength);
+    for (const b of v) out.push(b);
+  }
+  out.push(0);
+  for (const b of sync) out.push(b);
+
+  while (pos < raw.byteLength) {
+    const recordCount = readZigZag();
+    if (recordCount === 0) break;
+    const blockSize = readZigZag();
+    const block = raw.subarray(pos, pos + blockSize);
+    pos += blockSize;
+    const blockSync = raw.subarray(pos, pos + 16);
+    pos += 16;
+    const comp = compressBlock(block);
+    writeZigZag(out, recordCount);
+    writeZigZag(out, comp.byteLength);
+    for (const b of comp) out.push(b);
+    for (const b of blockSync) out.push(b);
+  }
+  return new Uint8Array(out);
+}
+
+test("L4, L10 [fixture]: openIcebergTable() reads deflate-compressed Avro manifest lists and manifests (raw RFC 1951 & GZIP-wrapped), falls back without DecompressionStream, and keeps snappy E-CAPABILITY", async () => {
+  // Note: Node's built-in `hyparquet-compressors` is used when running source TS directly in Node;
+  // bundle via esbuild with the production `chdf-edge-codecs` alias so we exercise our pure-TS `inflateAvroDeflate` and `gunzipSync` end-to-end!
+  const bundled = await esbuild({
+    entryPoints: [resolve(ROOT, "src/lake.ts")],
+    bundle: true,
+    write: false,
+    format: "esm",
+    target: "es2022",
+    platform: "neutral",
+    mainFields: ["module", "main"],
+    external: ["node:*", "chdb"],
+    plugins: [
+      {
+        name: "hyparquet-browser-entry",
+        setup(b) {
+          b.onResolve({ filter: /^hyparquet$/ }, () => ({
+            path: resolve(ROOT, "node_modules/hyparquet/src/index.js"),
+          }));
+          b.onResolve({ filter: /^hyparquet-writer$/ }, () => ({
+            path: resolve(ROOT, "node_modules/hyparquet-writer/src/index.js"),
+          }));
+        },
+      },
+      {
+        name: "hyparquet-compressors-alias",
+        setup(b) {
+          const compressPath = resolve(ROOT, "src/compress.ts");
+          const errorsPath = resolve(ROOT, "src/errors.ts");
+          b.onResolve({ filter: /^hyparquet-compressors$/ }, () => ({
+            path: "pure-ts",
+            namespace: "chdf-edge-codecs",
+          }));
+          b.onLoad({ filter: /.*/, namespace: "chdf-edge-codecs" }, () => ({
+            resolveDir: resolve(ROOT, "src"),
+            loader: "js",
+            contents: [
+              `import { decodeLz4Block, decodeLz4Hadoop, decodeZstd, gunzipSync, inflateAvroDeflate } from ${JSON.stringify(compressPath)};`,
+              `import { fail } from ${JSON.stringify(errorsPath)};`,
+              `export const decompressZstd = (i, n) => decodeZstd(i, n);`,
+              `export const decompressLz4 = (i, n) => decodeLz4Hadoop(i, n);`,
+              `export const decompressLz4Raw = (i, n) => decodeLz4Block(i, n);`,
+              `export const decompressGzip = (i, n) => gunzipSync(i, n !== undefined ? { maxOutputBytes: n } : undefined);`,
+              `export const decompressBrotli = () => fail("E-CAPABILITY", "brotli");`,
+              `export const decompressSnappy = () => fail("E-CAPABILITY", "snappy");`,
+              `export const gunzip = (i) => inflateAvroDeflate(i);`,
+              `export const compressors = Object.freeze({ ZSTD: decompressZstd, LZ4_RAW: decompressLz4Raw, LZ4: decompressLz4, GZIP: decompressGzip, BROTLI: decompressBrotli });`,
+            ].join("\n"),
+          }));
+        },
+      },
+    ],
+  });
+  const lakeMod = (await import(
+    `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0]!.text, "utf8").toString("base64")}`
+  )) as { openIcebergTable: typeof openIcebergTable };
+
+  const buildDeflateTable = async (
+    tableUrl: string,
+    codec: "deflate" | "snappy",
+    compressBlock: (block: Uint8Array) => Uint8Array,
+    gzipMeta = false,
+  ): Promise<{ store: MockObjectStore; metaUrl: string }> => {
+    const store = createMockStore();
+    const schema: IcebergSchema = {
+      type: "struct",
+      "schema-id": 0,
+      fields: [
+        { id: 1, name: "id", required: true, type: "int" },
+        { id: 2, name: "tag", required: true, type: "string" },
+      ],
+    };
+    const pqBuf = parquetWriteBuffer({
+      columnData: [
+        { name: "id", data: [10, 20, 30], type: "INT32" },
+        { name: "tag", data: ["alpha", "beta", "gamma"], type: "STRING" },
+      ],
+      codec: "UNCOMPRESSED",
+      kvMetadata: [{ key: "iceberg.schema", value: JSON.stringify(schema) }],
+    });
+    const dataPath = `${tableUrl}/data/part-0.parquet`;
+    store.files.set(dataPath, new Uint8Array(pqBuf));
+
+    const manifestPath = `${tableUrl}/metadata/m1.avro`;
+    const mWriter = new ByteWriter();
+    await writeDataManifest({
+      writer: mWriter,
+      schema,
+      partitionSpec: { "spec-id": 0, fields: [] },
+      snapshotId: 77n,
+      dataFiles: [
+        {
+          content: 0,
+          file_path: dataPath,
+          file_format: "parquet",
+          partition: {},
+          record_count: 3n,
+          file_size_in_bytes: BigInt(pqBuf.byteLength),
+          lower_bounds: { 1: serializeValue(10, "int")! },
+          upper_bounds: { 1: serializeValue(30, "int")! },
+        },
+      ],
+      formatVersion: 2,
+    });
+    const compressedManifest = reencodeAvroContainer(mWriter.getBytes(), codec, compressBlock);
+    store.files.set(manifestPath, compressedManifest);
+
+    const manifestListPath = `${tableUrl}/metadata/snap-77.avro`;
+    const mlWriter = new ByteWriter();
+    await writeManifestList({
+      writer: mlWriter,
+      snapshotId: 77n,
+      sequenceNumber: 1n,
+      manifests: [
+        {
+          manifest_path: manifestPath,
+          manifest_length: BigInt(compressedManifest.byteLength),
+          partition_spec_id: 0,
+          content: 0,
+          sequence_number: 1n,
+          min_sequence_number: 1n,
+          added_snapshot_id: 77n,
+          added_files_count: 1,
+          existing_files_count: 0,
+          deleted_files_count: 0,
+          added_rows_count: 3n,
+          existing_rows_count: 0n,
+          deleted_rows_count: 0n,
+        },
+      ],
+      formatVersion: 2,
+    });
+    store.files.set(manifestListPath, reencodeAvroContainer(mlWriter.getBytes(), codec, compressBlock));
+
+    const metaUrl = `${tableUrl}/metadata/v1.metadata.json${gzipMeta ? ".gz" : ""}`;
+    const metaJson = JSON.stringify({
+      "format-version": 2,
+      "table-uuid": "44444444-4444-4444-4444-444444444444",
+      location: tableUrl,
+      "last-sequence-number": 1,
+      "last-updated-ms": 1700000000000,
+      "last-column-id": 2,
+      "current-schema-id": 0,
+      schemas: [schema],
+      "default-spec-id": 0,
+      "partition-specs": [{ "spec-id": 0, fields: [] }],
+      "last-partition-id": 999,
+      "default-sort-order-id": 0,
+      "sort-orders": [{ "order-id": 0, fields: [] }],
+      "current-snapshot-id": "77",
+      snapshots: [
+        {
+          "snapshot-id": "77",
+          "sequence-number": 1,
+          "timestamp-ms": 1700000000000,
+          "manifest-list": manifestListPath,
+          summary: { operation: "append" },
+        },
+      ],
+    });
+    const metaBytes = new TextEncoder().encode(metaJson);
+    store.files.set(metaUrl, gzipMeta ? new Uint8Array(gzipSync(metaBytes)) : metaBytes);
+    return { store, metaUrl };
+  };
+
+  // 1. Raw RFC 1951 deflate manifest list + manifest + gzipped metadata without DecompressionStream
+  const rawTbl = await buildDeflateTable("s3://test-bucket/warehouse/deflate_raw", "deflate", (b) => new Uint8Array(deflateRawSync(b, { level: 6 })), true);
+  const prevDS = (globalThis as { DecompressionStream?: unknown }).DecompressionStream;
+  Object.defineProperty(globalThis, "DecompressionStream", { value: undefined, configurable: true, writable: true });
+  try {
+    const lf = await lakeMod.openIcebergTable(rawTbl.metaUrl, { fetch: rawTbl.store.fetch });
+    assert.equal(lf.rowCount, 3);
+    assert.equal(lf.totalManifests, 1);
+    assert.equal(lf.scannedDataFiles, 1);
+    assert.deepEqual([...lf.sortBy("id").collect().rows()], [
+      { id: 10, tag: "alpha" },
+      { id: 20, tag: "beta" },
+      { id: 30, tag: "gamma" },
+    ]);
+  } finally {
+    Object.defineProperty(globalThis, "DecompressionStream", { value: prevDS, configurable: true, writable: true });
+  }
+
+  // 2. GZIP-wrapped Avro deflate manifest list + manifest
+  const gzTbl = await buildDeflateTable("s3://test-bucket/warehouse/deflate_gz", "deflate", (b) => new Uint8Array(gzipSync(b)));
+  const gzLf = await lakeMod.openIcebergTable(gzTbl.metaUrl, { fetch: gzTbl.store.fetch });
+  assert.equal(gzLf.rowCount, 3);
+  assert.deepEqual([...gzLf.sortBy("id").collect().rows()].map((r) => r["tag"]), ["alpha", "beta", "gamma"]);
+
+  // 3. Unsupported Avro codec ("snappy") still fails loudly with E-CAPABILITY
+  const snappyTbl = await buildDeflateTable("s3://test-bucket/warehouse/snappy_avro", "snappy", (b) => b);
+  await assert.rejects(
+    () => lakeMod.openIcebergTable(snappyTbl.metaUrl, { fetch: snappyTbl.store.fetch }),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-CAPABILITY",
+  );
 });

@@ -1,8 +1,8 @@
 // Pure-JS Apache Parquet reader & writer (`@chdf/chdf/parquet`, ADR 0246, #749).
 // Bundles MIT `hyparquet` + `hyparquet-writer` (devDependencies only; zero runtime deps, zero Wasm,
 // zero `node:*` imports, NO `hyparquet-compressors`).
-// Wires pure-TS RFC 8878 Zstd, raw LZ4 block, and Hadoop LZ4 decoders from `src/compress.ts`
-// plus Web `DecompressionStream("gzip")` (async pre-decompression pass for GZIP pages).
+// Wires pure-TS RFC 8878 Zstd, raw LZ4 block, Hadoop LZ4, and RFC 1952 GZIP decoders from `src/compress.ts`
+// plus Web `DecompressionStream("gzip")` (async pre-decompression fast path with `gunzipSync` fallback).
 
 import {
   parquetMetadataAsync,
@@ -35,7 +35,7 @@ import type {
   ResultMeta,
   Table,
 } from "../spec/contracts.ts";
-import { decodeLz4Block, decodeLz4Hadoop, decodeZstd } from "./compress.ts";
+import { decodeLz4Block, decodeLz4Hadoop, decodeZstd, gunzipSync } from "./compress.ts";
 import { formatDtype, isDateValue, isDecimalValue, isInstantValue, parseDtype } from "./dtype.ts";
 import { fail } from "./errors.ts";
 import { buildColumn, toLocal } from "./local.ts";
@@ -122,25 +122,20 @@ export interface ParquetWriteOptions {
 
 /**
  * Pure-JS Parquet compressor map passed to `hyparquet`.
- * Built-in `UNCOMPRESSED` and `SNAPPY` are supplied by `hyparquet`; `GZIP` is handled
- * asynchronously inside `readParquet()` via Web `DecompressionStream("gzip")`.
+ * Built-in `UNCOMPRESSED` and `SNAPPY` are supplied by `hyparquet`; `ZSTD`, `LZ4_RAW`,
+ * `LZ4`, and `GZIP` (RFC 1952) are decoded synchronously via `src/compress.ts`.
  */
 export const PARQUET_COMPRESSORS: Compressors = Object.freeze({
   ZSTD: (input: Uint8Array, outputLength: number): Uint8Array => decodeZstd(input, outputLength),
   LZ4_RAW: (input: Uint8Array, outputLength: number): Uint8Array => decodeLz4Block(input, outputLength),
   LZ4: (input: Uint8Array, outputLength: number): Uint8Array => decodeLz4Hadoop(input, outputLength),
-  GZIP: (): Uint8Array =>
-    fail(
-      "E-CAPABILITY",
-      "GZIP Parquet pages require async decompression via Web DecompressionStream('gzip').",
-      { suggestion: "Use readParquet() or parquetToLocal() which decompress GZIP pages asynchronously." },
-    ),
+  GZIP: (input: Uint8Array, outputLength: number): Uint8Array => gunzipSync(input, { maxOutputBytes: outputLength }),
 });
 
-/** Decompress a GZIP byte stream using the standard Web `DecompressionStream("gzip")` API. */
+/** Decompress a GZIP byte stream using Web `DecompressionStream("gzip")` with pure-JS `gunzipSync` fallback. */
 export async function decompressGzipAsync(bytes: Uint8Array): Promise<Uint8Array> {
   if (typeof DecompressionStream !== "function") {
-    fail("E-CAPABILITY", "Web DecompressionStream('gzip') is not available in this runtime.");
+    return gunzipSync(bytes);
   }
   const stream = new DecompressionStream("gzip");
   const writer = stream.writable.getWriter();

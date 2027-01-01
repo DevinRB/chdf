@@ -265,7 +265,7 @@ const res = await adaptiveExecute(
 
 - Supports REST catalogs with vended S3 credentials, WebCrypto AWS SigV4 / Bearer / OAuth2 authentication, lossless `bigint` snapshot IDs, and automatic `HEAD` fallback when object stores return `403`/`405`/`501`.
 - Default edge budgets (`maxFiles: 16`, `maxBytes: 64 MiB`, `maxRows: 500k`) raise `E-BUDGET` unless `adaptiveExecute()` escalates cleanly to ClickHouse with hoisted Iceberg settings.
-- Deflate-compressed Avro manifests throw `E-CAPABILITY` in pure-JS mode and escalate cleanly via `adaptiveExecute()`.
+- Deflate-compressed Avro manifests (raw RFC 1951 or GZIP-wrapped RFC 1952) and synchronous GZIP Parquet pages decode purely in JS (`src/compress.ts`, zero Wasm, zero `node:*`, with `maxOutputBytes` zip-bomb bounds checks). Unsupported codecs such as `BROTLI` Parquet pages or `snappy` Avro manifests throw `E-CAPABILITY` and escalate cleanly via `adaptiveExecute()`.
 
 ## 6. Pure-JS Parquet I/O (`@chdf/chdf/parquet`) & REST Catalog Pull
 

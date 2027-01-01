@@ -34,6 +34,7 @@ import type {
   SchemaSpec,
   Table,
 } from "../spec/contracts.ts";
+import { gunzipSync } from "./compress.ts";
 import { isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { wrapNullableSpec } from "./from-standard-schema.ts";
@@ -487,7 +488,8 @@ function isGzipBytes(buf: ArrayBuffer): boolean {
 
 async function decompressGzipBytes(buf: ArrayBuffer): Promise<ArrayBuffer> {
   if (typeof DecompressionStream !== "function") {
-    fail("E-CAPABILITY", "Web DecompressionStream('gzip') is unavailable for gzipped Iceberg metadata.");
+    const inflated = gunzipSync(new Uint8Array(buf));
+    return inflated.buffer.slice(inflated.byteOffset, inflated.byteOffset + inflated.byteLength) as ArrayBuffer;
   }
   const stream = new DecompressionStream("gzip");
   const writer = stream.writable.getWriter();
@@ -1313,42 +1315,77 @@ async function prepareScan(target: IcebergTableTarget, options: OpenIcebergTable
     };
   }
 
-  const { manifests } = await icebergManifestList({ metadata, resolver, snapshotId: snapshotIdBigInt });
-  const totalManifests = manifests.length;
-  const filter = options.filter as ParquetQueryFilter | undefined;
+  let manifests: Manifest[];
+  let loadedManifests: { url: string; entries: ManifestEntry[] }[];
   let prunedManifests = 0;
   let partitionFilterApplied = false;
-  let selectedManifests: Manifest[] = manifests;
+  const filter = options.filter as ParquetQueryFilter | undefined;
 
   const hasNonEmptyPartitionSpec = (specId: number | undefined): boolean => {
     const spec: PartitionSpec | undefined = metadata["partition-specs"].find((s) => s["spec-id"] === (specId ?? 0));
     return Boolean(spec && spec.fields.length > 0);
   };
 
-  if (filter) {
-    const kept: Manifest[] = [];
-    for (const m of manifests) {
-      if (m.content === 1) {
-        kept.push(m);
-        continue;
+  try {
+    ({ manifests } = await icebergManifestList({ metadata, resolver, snapshotId: snapshotIdBigInt }));
+    let selectedManifests: Manifest[] = manifests;
+    if (filter) {
+      const kept: Manifest[] = [];
+      for (const m of manifests) {
+        if (m.content === 1) {
+          kept.push(m);
+          continue;
+        }
+        if (hasNonEmptyPartitionSpec(m.partition_spec_id)) partitionFilterApplied = true;
+        if (manifestMightMatch(filter, m, schema, metadata)) {
+          kept.push(m);
+        } else {
+          prunedManifests++;
+          partitionFilterApplied = true;
+        }
       }
-      if (hasNonEmptyPartitionSpec(m.partition_spec_id)) partitionFilterApplied = true;
-      if (manifestMightMatch(filter, m, schema, metadata)) {
-        kept.push(m);
-      } else {
-        prunedManifests++;
-        partitionFilterApplied = true;
-      }
+      selectedManifests = kept;
     }
-    selectedManifests = kept;
+    loadedManifests = await Promise.all(
+      selectedManifests.map(async (m) => ({
+        url: m.manifest_path,
+        entries: await fetchManifestEntries(m, resolver),
+      })),
+    );
+  } catch (err) {
+    if (err instanceof ChdfError) throw err;
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/unsupported codec/i.test(msg)) {
+      return {
+        metadata,
+        metadataLocation,
+        tableUrl,
+        schema,
+        schemaFields,
+        snapshotIdBigInt,
+        snapshotIdText,
+        timeTravel,
+        totalManifests: 0,
+        prunedManifests: 0,
+        totalDataFiles: 0,
+        prunedDataFiles: 0,
+        retainedDataEntries: [],
+        deleteEntries: [],
+        estimatedBytes: 0,
+        estimatedRows: 0,
+        partitionFilterApplied,
+        warnings,
+        ctx,
+        resolver,
+        unsupported: {
+          code: "E-CAPABILITY",
+          reason: `Edge Iceberg reader does not support this Avro manifest compression codec: ${msg}`,
+        },
+      };
+    }
+    throw err;
   }
-
-  const loadedManifests = await Promise.all(
-    selectedManifests.map(async (m) => ({
-      url: m.manifest_path,
-      entries: await fetchManifestEntries(m, resolver),
-    })),
-  );
+  const totalManifests = manifests.length;
   const { dataEntries, deleteEntries } = splitManifestEntries(loadedManifests);
   const totalDataFiles = dataEntries.length;
 
@@ -1580,10 +1617,10 @@ export async function openIcebergTable(
   } catch (err) {
     if (err instanceof ChdfError) throw err;
     const msg = err instanceof Error ? err.message : String(err);
-    if (/unsupported codec|deflate/i.test(msg)) {
+    if (/unsupported codec/i.test(msg)) {
       fail("E-CAPABILITY", `Edge Iceberg reader does not support this compression codec: ${msg}`, {
         cause: err,
-        suggestion: "Escalate to ClickHouse via adaptiveExecute() or use uncompressed Avro manifests.",
+        suggestion: "Escalate to ClickHouse via adaptiveExecute() or use uncompressed/deflate Avro manifests.",
       });
     }
     throw err;
