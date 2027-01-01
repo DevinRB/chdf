@@ -1308,6 +1308,8 @@ export interface S3TablesOptions<Spec extends SchemaSpec | undefined = undefined
   readonly namespace: string;
   readonly table: string;
   readonly enableTableNamespaces?: boolean;
+  readonly partitionPruning?: boolean;
+  readonly timeTravel?: IcebergTimeTravel;
 }
 
 export interface CatalogTableOptions<Spec extends SchemaSpec | undefined = undefined> extends S3TablesOptions<Spec> {}

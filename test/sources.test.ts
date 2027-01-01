@@ -3,11 +3,13 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { catalog, ChdfError } from "../src/index.ts";
+import { catalog, ChdfError, t } from "../src/index.ts";
 import {
+  catalogTable,
   fromDdl,
   fromStandardSchema,
   moduleOf,
+  s3Tables,
   typesDirOf,
   typesOf,
 } from "../src/sources.ts";
@@ -193,3 +195,59 @@ test("L10 [fixture]: (§4.6) fromStandardSchema converts Standard JSON Schema v1
     (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE" && /jsonSchema/i.test(err.suggestion ?? ""),
   );
 });
+
+test("L8, L10 [fixture]: #785 s3Tables() and catalogTable() hoist timeTravel and partitionPruning settings in both 2-part and 3-part modes", () => {
+  const cols = { id: t.Int32, region: t.String };
+
+  const fSnap = s3Tables({
+    database: "ice_db",
+    namespace: "analytics",
+    table: "sales",
+    columns: cols,
+    partitionPruning: true,
+    timeTravel: { snapshotId: 9007199254740993n },
+  }).select("id");
+  assert.deepEqual(fSnap.sql().settings, [
+    ["iceberg_snapshot_id", "9007199254740993"],
+    ["use_iceberg_partition_pruning", "1"],
+  ]);
+  assert.match(fSnap.sql().sql, /`ice_db`\.`analytics\.sales`/);
+
+  const fTs = catalogTable({
+    database: "ice_db",
+    namespace: "analytics",
+    table: "sales",
+    columns: cols,
+    enableTableNamespaces: true,
+    timeTravel: { timestampMs: new Date("2026-12-01T00:00:00.000Z") },
+  }).select("id");
+  assert.deepEqual(fTs.sql().settings, [["iceberg_timestamp_ms", "1796083200000"]]);
+  assert.match(fTs.sql().sql, /`ice_db`\.`analytics`\.`sales`/);
+
+  // Default s3Tables() without timeTravel/partitionPruning emits no extra settings.
+  const fPlain = s3Tables({ database: "ice_db", namespace: "analytics", table: "sales", columns: cols }).select("id");
+  assert.deepEqual(fPlain.sql().settings, []);
+
+  // Rejects mutually exclusive or invalid timeTravel payloads.
+  assert.throws(
+    () =>
+      s3Tables({
+        database: "ice_db",
+        namespace: "analytics",
+        table: "sales",
+        timeTravel: { snapshotId: "123", timestampMs: 1000 } as never,
+      }),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE",
+  );
+  assert.throws(
+    () =>
+      s3Tables({
+        database: "ice_db",
+        namespace: "analytics",
+        table: "sales",
+        timeTravel: { snapshotId: "123; DROP TABLE x" },
+      }),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE",
+  );
+});
+

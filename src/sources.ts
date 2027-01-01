@@ -237,6 +237,10 @@ export interface S3TablesOptions<Spec extends SchemaSpec | undefined = undefined
    * Set true only when ClickHouse's `enable_table_namespaces = 1` setting is enabled to emit `` `database`.`namespace`.`table` ``.
    */
   readonly enableTableNamespaces?: boolean;
+  /** Enable ClickHouse Iceberg partition pruning (`SETTINGS use_iceberg_partition_pruning = 1`). */
+  readonly partitionPruning?: boolean;
+  /** Time-travel to a pinned Iceberg snapshot ID or timestamp (`SETTINGS iceberg_snapshot_id` / `iceberg_timestamp_ms`). */
+  readonly timeTravel?: IcebergTimeTravel;
 }
 
 export interface CatalogTableOptions<Spec extends SchemaSpec | undefined = undefined> extends S3TablesOptions<Spec> {}
@@ -848,6 +852,44 @@ export function mysqlExpr(options: MysqlSourceOptions<SchemaSpec | undefined>): 
   return hasInlineSecret ? desc : markSealSafe(desc);
 }
 
+function buildIcebergSettings(
+  opts: { readonly partitionPruning?: boolean; readonly timeTravel?: IcebergTimeTravel },
+  fnName: string,
+  defaultPruning: boolean,
+): readonly (readonly [string, string])[] {
+  const settings: (readonly [string, string])[] = [];
+  const prune = checkOptionalBoolean(opts.partitionPruning, fnName, "partitionPruning") ?? defaultPruning;
+  if (prune) {
+    settings.push(Object.freeze(["use_iceberg_partition_pruning", "1"] as const));
+  }
+  if (opts.timeTravel !== undefined) {
+    if (!isPlainObject(opts.timeTravel)) {
+      fail("E-TYPE", `${fnName}() \`timeTravel\` must be a plain object with \`snapshotId\` or \`timestampMs\`.`);
+    }
+    const tt = opts.timeTravel as { readonly snapshotId?: string | bigint; readonly timestampMs?: number | Date };
+    if (tt.snapshotId !== undefined && tt.timestampMs !== undefined) {
+      fail("E-TYPE", `${fnName}() timeTravel cannot specify both \`snapshotId\` and \`timestampMs\`.`);
+    }
+    if (tt.snapshotId === undefined && tt.timestampMs === undefined) {
+      fail("E-TYPE", `${fnName}() \`timeTravel\` requires either \`snapshotId\` or \`timestampMs\`.`);
+    }
+    if (tt.snapshotId !== undefined) {
+      const raw = typeof tt.snapshotId === "bigint" ? tt.snapshotId.toString() : checkCleanText(tt.snapshotId, "snapshotId");
+      if (!/^\d+$/.test(raw)) {
+        fail("E-TYPE", `${fnName}() snapshotId must be a non-negative integer, got ${JSON.stringify(raw)}.`);
+      }
+      settings.push(Object.freeze(["iceberg_snapshot_id", raw] as const));
+    } else if (tt.timestampMs !== undefined) {
+      const ms = tt.timestampMs instanceof Date ? tt.timestampMs.getTime() : tt.timestampMs;
+      if (typeof ms !== "number" || !Number.isFinite(ms) || !Number.isInteger(ms) || ms < 0) {
+        fail("E-TYPE", `${fnName}() timestampMs must be a valid non-negative integer epoch millisecond or Date.`);
+      }
+      settings.push(Object.freeze(["iceberg_timestamp_ms", String(ms)] as const));
+    }
+  }
+  return Object.freeze(settings);
+}
+
 function buildLakeExpr(
   kind: "iceberg" | "icebergS3" | "deltaLake",
   options: LakeSourceOptions<SchemaSpec | undefined> & {
@@ -896,38 +938,7 @@ function buildLakeExpr(
     }
   }
 
-  const settings: (readonly [string, string])[] = [];
-  if (kind === "icebergS3") {
-    const prune = checkOptionalBoolean(opts.partitionPruning, "icebergS3", "partitionPruning") ?? true;
-    if (prune) {
-      settings.push(Object.freeze(["use_iceberg_partition_pruning", "1"] as const));
-    }
-    if (opts.timeTravel !== undefined) {
-      if (!isPlainObject(opts.timeTravel)) {
-        fail("E-TYPE", "icebergS3() `timeTravel` must be a plain object with `snapshotId` or `timestampMs`.");
-      }
-      const tt = opts.timeTravel as { readonly snapshotId?: string | bigint; readonly timestampMs?: number | Date };
-      if (tt.snapshotId !== undefined && tt.timestampMs !== undefined) {
-        fail("E-TYPE", "icebergS3() timeTravel cannot specify both `snapshotId` and `timestampMs`.");
-      }
-      if (tt.snapshotId === undefined && tt.timestampMs === undefined) {
-        fail("E-TYPE", "icebergS3() `timeTravel` requires either `snapshotId` or `timestampMs`.");
-      }
-      if (tt.snapshotId !== undefined) {
-        const raw = typeof tt.snapshotId === "bigint" ? tt.snapshotId.toString() : checkCleanText(tt.snapshotId, "snapshotId");
-        if (!/^\d+$/.test(raw)) {
-          fail("E-TYPE", `icebergS3() snapshotId must be a non-negative integer, got ${JSON.stringify(raw)}.`);
-        }
-        settings.push(Object.freeze(["iceberg_snapshot_id", raw] as const));
-      } else if (tt.timestampMs !== undefined) {
-        const ms = tt.timestampMs instanceof Date ? tt.timestampMs.getTime() : tt.timestampMs;
-        if (typeof ms !== "number" || !Number.isFinite(ms) || !Number.isInteger(ms) || ms < 0) {
-          fail("E-TYPE", `icebergS3() timestampMs must be a valid non-negative integer epoch millisecond or Date.`);
-        }
-        settings.push(Object.freeze(["iceberg_timestamp_ms", String(ms)] as const));
-      }
-    }
-  }
+  const settings = kind === "icebergS3" ? buildIcebergSettings(opts, "icebergS3", true) : Object.freeze([]);
 
   const sql = `${kind}(${args.join(", ")})`;
   const desc: SourceDescriptor = Object.freeze({
@@ -1515,6 +1526,8 @@ function buildS3TablesFrameOffline(options: S3TablesOptions<SchemaSpec | undefin
   const database = checkCleanText(opts.database, "database");
   const namespace = checkCleanText(opts.namespace, "namespace");
   const table = checkCleanText(opts.table, "table");
+  const settings = buildIcebergSettings(opts, fnName, false);
+  const useIcebergPruning = settings.some(([k, v]) => k === "use_iceberg_partition_pruning" && v === "1");
   if (opts.columns !== undefined) {
     colsFromSchemaSpec(opts.columns);
   }
@@ -1526,11 +1539,16 @@ function buildS3TablesFrameOffline(options: S3TablesOptions<SchemaSpec | undefin
       parts: raw.node.kind === "raw" ? raw.node.parts : Object.freeze([`SELECT * FROM ${threePart}`]),
     });
     registerSafeSourceNode(node);
+    if (settings.length > 0) registerSourceSettings(node, settings);
+    if (useIcebergPruning) registerSourceMeta(node, { kind: "icebergS3", useIcebergPruning: true });
     const cols: Col[] = opts.columns ? colsFromSchemaSpec(opts.columns) : [];
     return sourceFrame(node, cols, new Map());
   }
   const dottedTable = `${namespace}.${table}`;
-  return tableRef(database, dottedTable, opts.columns as Record<string, TypeSpecImpl> | undefined);
+  const frame = tableRef(database, dottedTable, opts.columns as Record<string, TypeSpecImpl> | undefined);
+  if (settings.length > 0) registerSourceSettings(frame.node, settings);
+  if (useIcebergPruning) registerSourceMeta(frame.node, { kind: "icebergS3", useIcebergPruning: true });
+  return frame;
 }
 
 async function openS3TablesFrame(
@@ -1544,6 +1562,8 @@ async function openS3TablesFrame(
   const database = checkCleanText(opts.database, "database");
   const namespace = checkCleanText(opts.namespace, "namespace");
   const table = checkCleanText(opts.table, "table");
+  const settings = buildIcebergSettings(opts, fnName, false);
+  const useIcebergPruning = settings.some(([k, v]) => k === "use_iceberg_partition_pruning" && v === "1");
   if (opts.columns !== undefined) {
     const offline = buildS3TablesFrameOffline(opts, fnName);
     return liveConn.attach(offline as unknown as Frame<DynamicSchema>);
@@ -1553,20 +1573,28 @@ async function openS3TablesFrame(
     ? `${quote(database)}.${quote(namespace)}.${quote(table)}`
     : `${quote(database)}.${quote(dottedTable)}`;
   const raw = rawFrom([`SELECT * FROM ${tableSql}`]);
-  const discovered = (await liveConn.query(raw as never).schema(opts.signal ? { signal: opts.signal } : undefined)).map((col) =>
-    Object.freeze({ name: col.name, rt: rtFromResultCol(col) }),
-  );
+  const schemaExecOpts: Record<string, unknown> = {
+    ...(opts.signal ? { signal: opts.signal } : {}),
+    ...(settings.length > 0 ? { settings: Object.fromEntries(settings) } : {}),
+  };
+  const discovered = (
+    await liveConn.query(raw as never).schema(Object.keys(schemaExecOpts).length > 0 ? (schemaExecOpts as never) : undefined)
+  ).map((col) => Object.freeze({ name: col.name, rt: rtFromResultCol(col) }));
   if (opts.enableTableNamespaces) {
     const node = Object.freeze({
       kind: "rawQuery" as const,
       parts: raw.node.kind === "raw" ? raw.node.parts : Object.freeze([`SELECT * FROM ${tableSql}`]),
     });
     registerSafeSourceNode(node);
+    if (settings.length > 0) registerSourceSettings(node, settings);
+    if (useIcebergPruning) registerSourceMeta(node, { kind: "icebergS3", useIcebergPruning: true });
     return liveConn.attach(sourceFrame(node, discovered, new Map()) as unknown as Frame<DynamicSchema>);
   }
   // Validate identifiers identically to tableRef() before constructing the scan node.
   tableRef(database, dottedTable);
   const scanNode = Object.freeze({ kind: "scan" as const, database, table: dottedTable, final: false });
+  if (settings.length > 0) registerSourceSettings(scanNode, settings);
+  if (useIcebergPruning) registerSourceMeta(scanNode, { kind: "icebergS3", useIcebergPruning: true });
   return liveConn.attach(sourceFrame(scanNode, discovered, new Map()) as unknown as Frame<DynamicSchema>);
 }
 
