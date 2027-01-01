@@ -214,7 +214,7 @@ test("L10, L11 [fixture]: MCP JSON-RPC 2.0 initialize, notifications/initialized
   const toolNames = ((listRes?.result as { tools: { name: string }[] }).tools).map((x) => x.name);
   assert.deepEqual(
     toolNames.sort(),
-    ["describe_table", "list_tables", "profile_table", "query_semantic_model", "run_sealed_query", "sample_column_values", "search_chdf_guide"],
+    ["chdf_app_drilldown", "describe_table", "list_tables", "profile_table", "query_semantic_model", "run_sealed_query", "sample_column_values", "search_chdf_guide"],
   );
   assert.ok(!toolNames.includes("query_safe_plan"));
 

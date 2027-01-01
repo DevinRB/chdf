@@ -1604,6 +1604,37 @@ export declare function toJsonSchema(input: JsonSchemaInput, options?: JsonSchem
 
 export type JsonRpcId = string | number | null;
 
+export declare const MCP_APP_EXTENSION_ID = "io.modelcontextprotocol/ui";
+export declare const MCP_APP_EXPLORER_URI = "ui://chdf/explorer";
+export declare const MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
+
+export interface McpAppCspMeta {
+  readonly connectDomains: readonly string[];
+  readonly resourceDomains: readonly string[];
+}
+
+export declare const MCP_APP_CSP_META: McpAppCspMeta;
+
+export interface McpAppMeasureMeta {
+  readonly name: string;
+  readonly kind: "additive" | "ratio" | "snapshot" | "nonAdditive" | "none";
+  readonly numerator?: string;
+  readonly denominator?: string;
+  readonly scale?: number;
+  readonly unit?: string;
+}
+
+export interface McpAppExplorerOptions {
+  readonly title?: string;
+  readonly resourceUri?: string;
+  readonly allowedDrilldownTools?: readonly string[];
+  readonly maxTableRows?: number;
+  readonly theme?: "auto" | "light" | "dark";
+  readonly initialPayload?: Readonly<Record<string, unknown>>;
+}
+
+export declare function buildMcpAppExplorerHtml(options?: McpAppExplorerOptions): string;
+
 export interface JsonRpcRequest {
   readonly jsonrpc: "2.0";
   readonly id?: JsonRpcId;
@@ -1631,11 +1662,25 @@ export interface McpToolAnnotations {
   readonly openWorldHint?: boolean;
 }
 
+export interface McpToolUiMeta {
+  readonly resourceUri?: string;
+  readonly visibility?: readonly ("model" | "app")[];
+}
+
+export interface McpResourceUiMeta {
+  readonly csp?: McpAppCspMeta;
+  readonly prefersBorder?: boolean;
+}
+
 export interface McpToolDefinition {
   readonly name: string;
   readonly description: string;
   readonly inputSchema: Record<string, unknown>;
   readonly annotations?: McpToolAnnotations;
+  readonly _meta?: {
+    readonly ui?: McpToolUiMeta;
+    readonly [key: string]: unknown;
+  };
 }
 
 export interface McpToolContent {
@@ -1654,12 +1699,20 @@ export interface McpResource {
   readonly name: string;
   readonly description?: string;
   readonly mimeType?: string;
+  readonly _meta?: {
+    readonly ui?: McpResourceUiMeta;
+    readonly [key: string]: unknown;
+  };
 }
 
 export interface McpResourceContent {
   readonly uri: string;
   readonly mimeType?: string;
   readonly text: string;
+  readonly _meta?: {
+    readonly ui?: McpResourceUiMeta;
+    readonly [key: string]: unknown;
+  };
 }
 
 export interface McpPromptArgument {
@@ -1788,6 +1841,7 @@ export interface McpServerOptions {
   readonly maxNodes?: number;
   readonly maxDepth?: number;
   readonly now?: () => string;
+  readonly enableMcpApps?: boolean;
   readonly table?: string;
   readonly extraDocs?: CustomDocs;
 }
