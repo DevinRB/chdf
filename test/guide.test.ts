@@ -330,6 +330,8 @@ test("§3.2: chdf/guide exports are isolated from core chdf", () => {
     "./react": { types: "./dist/react.d.ts", import: "./dist/react.js", default: "./dist/react.js" },
     "./parquet": { types: "./dist/parquet.d.ts", import: "./dist/parquet.js", default: "./dist/parquet.js" },
     "./mosaic": { types: "./dist/mosaic.d.ts", import: "./dist/mosaic.js", default: "./dist/mosaic.js" },
+    "./ossie": { types: "./dist/ossie.d.ts", import: "./dist/ossie.js", default: "./dist/ossie.js" },
+    "./contracts": { types: "./dist/contracts-odcs.d.ts", import: "./dist/contracts-odcs.js", default: "./dist/contracts-odcs.js" },
   });
   assert.deepEqual(Object.keys(entry).sort(), ["functionDocs", "guide", "help", "lookupDoc", "searchDocs"]);
   for (const name of ["guide", "functionDocs", "lookupDoc", "searchDocs", "help"]) {
@@ -949,6 +951,8 @@ test("L10 [fixture]: (#622) docs.json fixes head/show/semanticOverlay drift, rem
     ["@chdf/chdf/ddl", "../src/ddl.ts"],
     ["@chdf/chdf/react", "../src/react.ts"],
     ["@chdf/chdf/mosaic", "../src/mosaic.ts"],
+    ["@chdf/chdf/ossie", "../src/ossie.ts"],
+    ["@chdf/chdf/contracts", "../src/contracts-odcs.ts"],
   ] as const;
   for (const [label, specPath] of subpaths) {
     const mod = (await import(specPath)) as Record<string, unknown>;
