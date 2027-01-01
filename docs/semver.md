@@ -51,6 +51,7 @@ The following entry points remain **`0.x`-style experimental** in `1.0.0`. Minor
 - **Provenance-linked audience views & `<chdf-explore>` Web Component:** `@chdf/chdf/audience`
 - **Pure-JS edge/browser Apache Iceberg lakehouse engine:** `@chdf/chdf/lake`
 - **Cryptographic analytical receipts & hash-chained audit ledger:** `@chdf/chdf/receipt`
+- **Spatial analytics, H3/crosswalk workflows, MVT tiles & WKB/EWKB/WKT codecs:** `@chdf/chdf/geo`
 
 ---
 

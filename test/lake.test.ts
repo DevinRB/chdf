@@ -2232,4 +2232,74 @@ test("L8, L10 [fixture]: #787 unifies escalation auth/endpoint/region/snapshot-p
   assert.match(badRes.escalatedReason ?? "", /could not decode/i);
 });
 
+test("L5, L10 [fixture]: (#790) Iceberg v3 geometry/geography and binary preserve raw WKB Uint8Array via Column.getBytes() and prune via geoBboxFilter()", async () => {
+  assert.deepEqual(mapIcebergType("geometry"), { dtype: { kind: "string" }, typeText: "String" });
+  assert.deepEqual(mapIcebergType("geometry(OGC:CRS84)"), { dtype: { kind: "string" }, typeText: "String" });
+  assert.deepEqual(mapIcebergType("geography"), { dtype: { kind: "string" }, typeText: "String" });
+  assert.deepEqual(mapIcebergType("geography('spherical')"), { dtype: { kind: "string" }, typeText: "String" });
 
+  const wkbSf = new Uint8Array(21);
+  const v = new DataView(wkbSf.buffer);
+  v.setUint8(0, 1);
+  v.setUint32(1, 1, true);
+  v.setFloat64(5, -122.4194, true);
+  v.setFloat64(13, 37.7749, true);
+  const rawBin = new Uint8Array([0xff, 0xfe, 0x80, 0x00, 0xc0]);
+
+  const store = createMockStore();
+  const tableUrl = "s3://test-bucket/warehouse/geo_v3";
+  const schema: IcebergSchema = {
+    type: "struct",
+    "schema-id": 0,
+    fields: [
+      { id: 1, name: "id", required: true, type: "int" },
+      { id: 2, name: "lon", required: true, type: "double" },
+      { id: 3, name: "lat", required: true, type: "double" },
+      { id: 4, name: "geom", required: true, type: "binary" },
+      { id: 5, name: "raw_blob", required: true, type: "binary" },
+    ],
+  };
+  const pqBytes = new Uint8Array(
+    parquetWriteBuffer({
+      columnData: [
+        { name: "id", data: Int32Array.from([1, 2]) },
+        { name: "lon", data: Float64Array.from([-122.4194, 175.0]) },
+        { name: "lat", data: Float64Array.from([37.7749, -17.5]) },
+        { name: "geom", data: [wkbSf, rawBin] },
+        { name: "raw_blob", data: [rawBin, wkbSf] },
+      ],
+      schema: [
+        { name: "root", num_children: 5 },
+        { name: "id", type: "INT32", repetition_type: "REQUIRED", field_id: 1 },
+        { name: "lon", type: "DOUBLE", repetition_type: "REQUIRED", field_id: 2 },
+        { name: "lat", type: "DOUBLE", repetition_type: "REQUIRED", field_id: 3 },
+        { name: "geom", type: "BYTE_ARRAY", repetition_type: "REQUIRED", field_id: 4 },
+        { name: "raw_blob", type: "BYTE_ARRAY", repetition_type: "REQUIRED", field_id: 5 },
+      ],
+      codec: "UNCOMPRESSED",
+    }),
+  );
+  const { metaUrl } = await seedSingleFileTable(store, tableUrl, schema, pqBytes, 2);
+  const { geoBboxFilter } = await import("../src/geo.ts");
+
+  const full = await openIcebergTable(metaUrl, { fetch: store.fetch });
+  assert.deepEqual(full.table.col("geom").getBytes(0), wkbSf);
+  assert.deepEqual(full.table.col("raw_blob").getBytes(0), rawBin);
+
+  // Filter using geoBboxFilter (points mode) for SF only
+  const sfOnly = await openIcebergTable(metaUrl, {
+    fetch: store.fetch,
+    filter: geoBboxFilter([-123, 37, -122, 38], { mode: "points", lonColumn: "lon", latColumn: "lat" }) as never,
+  });
+  assert.equal(sfOnly.table.numRows, 1);
+  assert.equal(sfOnly.table.col("id").get(0), 1);
+  assert.deepEqual(sfOnly.table.col("geom").getBytes(0), wkbSf);
+
+  // Antimeridian wrap matches lon=175.0
+  const amOnly = await openIcebergTable(metaUrl, {
+    fetch: store.fetch,
+    filter: geoBboxFilter([170, -20, -170, 20], { mode: "points", lonColumn: "lon", latColumn: "lat" }) as never,
+  });
+  assert.equal(amOnly.table.numRows, 1);
+  assert.equal(amOnly.table.col("id").get(0), 2);
+});

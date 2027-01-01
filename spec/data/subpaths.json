@@ -414,6 +414,21 @@
       "demo": true,
       "isolation": ["no-node", "no-compiler", "no-arrow", "no-lake"],
       "summary": "Pure-TS, zero-dependency cryptographic analytical receipts (`createReceipt`, `verifyReceipt`, `verifyReceiptChain`, `createReceiptLedger`, WebCrypto Ed25519 async variants, and canonical JSON hashing) paired with opt-in MCP audit receipts (`chdf://receipts/chain`) and `chdf verify-receipt`."
+    },
+    {
+      "subpath": "./geo",
+      "importPath": "@chdf/chdf/geo",
+      "src": "src/geo.ts",
+      "distJs": "dist/geo.js",
+      "distDts": "dist/geo.d.ts",
+      "tier": "experimental",
+      "kind": "integration",
+      "runtime": "Browsers, Edge, Node 22.18+",
+      "role": "Spatial joins, H3/crosswalk analytics, MVT tiles & WKB/EWKB/WKT codecs",
+      "defaultSize": "optional subpath",
+      "demo": true,
+      "isolation": ["no-node", "no-arrow", "no-hyparquet"],
+      "summary": "Zero-dependency spatial analytics and GIS interoperability (`guardCoords`, `safeToH3`, `spatialJoin`, `nearestNeighbors`, `geoCrosswalk`, `distanceDecay`, `idwWeight`, `spatialAccessibility`, `weightedCentroid`, `hotspotsGetisOrd`, `mvtTileQuery`, `parseWkb`/`toWkb`, `parseWkt`/`toWkt`, `geoBboxFilter`)."
     }
   ]
 }

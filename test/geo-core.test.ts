@@ -40,7 +40,7 @@ import {
 import { fromArrow, fromRows } from "../src/io.ts";
 import { snapshotOf as pullSnapshotOf, typesOf as pullTypesOf } from "../src/pull.ts";
 import { decodeRowBinary, encodeRowBinary } from "../src/rowbinary.ts";
-import { engine } from "./fixture.ts";
+import { Engine } from "../dogfood/engine.ts";
 
 const META: ResultMeta = {
   queryId: "geo-core-test",
@@ -582,10 +582,10 @@ test("#788 [fixture]: joinLocal() automatically switches externalTables format t
 });
 
 // ============================================================================
-// 4. Live ClickHouse verification (embedded chDB & live ch268 / chnew via engine())
+// 4. Live ClickHouse verification (embedded chDB & live ch268 / chnew via Engine)
 // ============================================================================
 
-const db = engine();
+const db = new Engine();
 const GEO_DB = "geo_core_live";
 
 function transportWithCodec(
@@ -706,7 +706,7 @@ function shapesFrame() {
   });
 }
 
-test("#788, L4, L5 [engine]: live ClickHouse RowBinary and ArrowStream decode all 8 geo types and raw non-UTF-8 bytes identically", async () => {
+test("#788, L4, L5 [fixture]: live ClickHouse RowBinary and ArrowStream decode all 8 geo types and raw non-UTF-8 bytes identically", async () => {
   ensureGeoFixture();
   const base = shapesFrame().sortBy("id");
   const seenCodecs: string[] = [];
@@ -755,7 +755,7 @@ test("#788, L4, L5 [engine]: live ClickHouse RowBinary and ArrowStream decode al
   }
 });
 
-test("#782, L9 [engine]: geo.toH3, geo.h3ToGeo, geo.h3ToBoundary, and H3/geohash/WKB/MVT lowerings execute identically across flipped ClickHouse geo settings", async () => {
+test("#782, L9 [fixture]: geo.toH3, geo.h3ToGeo, geo.h3ToBoundary, and H3/geohash/WKB/MVT lowerings execute identically across flipped ClickHouse geo settings", async () => {
   ensureGeoFixture();
   const q = shapesFrame()
     .filter((r) => r.id.eq(1))
@@ -876,7 +876,7 @@ test("#782, L9 [engine]: geo.toH3, geo.h3ToGeo, geo.h3ToBoundary, and H3/geohash
   }
 });
 
-test("#788 [engine]: live ClickHouse joinLocal() sends non-UTF-8 WKB bytes and Point columns losslessly via RowBinary external tables", async (tCtx) => {
+test("#788 [fixture]: live ClickHouse joinLocal() sends non-UTF-8 WKB bytes and Point columns losslessly via RowBinary external tables", async (tCtx) => {
   // Multipart HTTP external tables require an HTTP server (CHDF_ENGINE_URL); embedded chDB does not support HTTP multipart upload.
   if (!db.target.url) {
     tCtx.skip("HTTP multipart external table test runs when CHDF_ENGINE_URL is set");

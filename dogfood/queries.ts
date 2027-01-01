@@ -17,6 +17,7 @@ import { fromArrow, fromCsv, fromJson, fromRows } from "../src/io.ts";
 import { createMcpServer, toAiTools, toLlmTools } from "../src/mcp.ts";
 import { requestToSearchParams, searchParamsToRequest } from "../src/mosaic.ts";
 import { fromOssie, toOssie } from "../src/ossie.ts";
+import { distanceDecay, geoCrosswalk, guardCoords, parseWkb, parseWkt, toWkb, toWkt } from "../src/geo.ts";
 import { PARQUET_COMPRESSORS, writeParquet } from "../src/parquet.ts";
 import { sealedInfiniteQueryOptions, sealedQueryOptions } from "../src/react.ts";
 import { createReceipt, createReceiptLedger, verifyReceiptChain } from "../src/receipt.ts";
@@ -2269,6 +2270,67 @@ export const questions: readonly Question[] = [
           site_pt: geo.point(lit(-122.4194, t.Float64).add(r.number.cast(t.Float64).mul(0.0001)), lit(37.7749, t.Float64)),
           site_h3: geo.toH3(lit(-122.4194, t.Float64).add(r.number.cast(t.Float64).mul(0.0001)), lit(37.7749, t.Float64), 7),
           dist_from_sf_m: geo.haversineM(lit(-122.4194, t.Float64).add(r.number.cast(t.Float64).mul(0.0001)), lit(37.7749, t.Float64), -122.4194, 37.7749),
+        }))
+        .sortBy("number")
+        .limit(5);
+    },
+  },
+  {
+    id: "geo-subpath-crosswalk-and-wkb-wave-g3",
+    asks: "Which open issues pass coordinate hygiene checks and distance-decay scoring alongside verified @chdf/chdf/geo WKB/WKT codecs, M:N geoCrosswalk, and GeoParquet 1.1 metadata?",
+    // Exercises Wave G3 (ADR 0260, #783, #790): @chdf/chdf/geo codecs (EWKB SRID, WKT), fanout-safe geoCrosswalk,
+    // distanceDecay, guardCoords, and writeParquet() with GeoParquet 1.1 covering.bbox metadata.
+    frame: () => {
+      const pt = { type: "Point" as const, coordinates: [-122.4194, 37.7749] as const };
+      const ewkb = toWkb(pt, { srid: 4326 });
+      const back = parseWkb(ewkb);
+      const wktBack = parseWkt(toWkt(pt));
+      const pq = writeParquet(
+        [{ id: 1, geometry: ewkb, bbox: { ymax: 37.8, xmax: -122.4, ymin: 37.7, xmin: -122.5 } }],
+        {
+          binaryColumns: ["geometry"],
+          geo: {
+            version: "1.1.0",
+            primaryColumn: "geometry",
+            columns: {
+              geometry: {
+                encoding: "WKB",
+                geometryTypes: ["Point"],
+                covering: { bbox: { xmin: ["bbox", "xmin"], ymin: ["bbox", "ymin"], xmax: ["bbox", "xmax"], ymax: ["bbox", "ymax"] } },
+              },
+            },
+          },
+        },
+      );
+      const xw = geoCrosswalk(
+        toLocal([{ tract: "t1", pop: 1000, rate: 0.2 }]),
+        toLocal([{ tract: "t1", zip: "94103", w: 0.6 }, { tract: "t1", zip: "94107", w: 0.4 }]),
+        { sourceKey: "tract", targetKey: "zip", weightCol: "w", additiveCols: ["pop"], ratioCols: ["rate"] },
+      )
+        .sortBy("zip")
+        .collect();
+      if (
+        back.srid !== 4326 ||
+        wktBack.type !== "Point" ||
+        pq.byteLength === 0 ||
+        xw.numRows !== 2
+      ) {
+        throw new Error("Expected Wave G3 geo codecs, geoCrosswalk, and GeoParquet 1.1 writer checks to succeed.");
+      }
+      return issues
+        .filter({ state: "open" })
+        .assign((r) => ({
+          lon: lit(-122.4194, t.Float64).add(r.number.cast(t.Float64).mul(0.0001)),
+          lat: lit(37.7749, t.Float64),
+        }))
+        .filter((r) => guardCoords(r.lon, r.lat))
+        .select((r) => ({
+          number: r.number,
+          title: r.title,
+          decay_w: distanceDecay(
+            geo.haversineM(r.lon, r.lat, -122.4194, 37.7749),
+            { kind: "exponential", scale: 5000 },
+          ).round(6),
         }))
         .sortBy("number")
         .limit(5);

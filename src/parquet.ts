@@ -12,7 +12,9 @@ import {
   type FileMetaData,
   type KeyValue,
   type SchemaElement,
+  type SchemaTree,
 } from "hyparquet/src/index.js";
+import { isListLike, isMapLike } from "hyparquet/src/schema.js";
 import { deserializeTCompactProtocol } from "hyparquet/src/thrift.js";
 import {
   ByteWriter,
@@ -35,7 +37,15 @@ import type {
   Table,
 } from "../spec/contracts.ts";
 import { decodeLz4Block, decodeLz4Hadoop, decodeZstd, gunzipSync } from "./compress.ts";
-import { formatDtype, isDateValue, isDecimalValue, isInstantValue, parseDtype } from "./dtype.ts";
+import {
+  formatDtype,
+  geoWireDtype,
+  isDateValue,
+  isDecimalValue,
+  isInstantValue,
+  isValidUtf8,
+  parseDtype,
+} from "./dtype.ts";
 import { fail } from "./errors.ts";
 import { buildColumn, toLocal } from "./local.ts";
 import {
@@ -70,6 +80,63 @@ export type ParquetSource = Uint8Array | ArrayBuffer | ArrayBufferView | string 
 
 export type ParquetWriteCodec = "UNCOMPRESSED" | "SNAPPY";
 
+/** Bounding box extracted from Parquet `geospatial_statistics` or GeoParquet 1.1 `covering.bbox`. */
+export interface ParquetBoundingBox {
+  readonly xmin: number;
+  readonly xmax: number;
+  readonly ymin: number;
+  readonly ymax: number;
+  readonly zmin?: number;
+  readonly zmax?: number;
+  readonly mmin?: number;
+  readonly mmax?: number;
+}
+
+/** Parsed Parquet `geospatial_statistics` for a row-group column chunk. */
+export interface ParquetGeospatialStatistics {
+  readonly bbox?: ParquetBoundingBox;
+  readonly geospatialTypes?: readonly number[];
+}
+
+/** Parsed Parquet column chunk min/max statistics for a row group. */
+export interface ParquetColumnStatistics {
+  readonly min?: unknown;
+  readonly max?: unknown;
+  readonly minValue?: unknown;
+  readonly maxValue?: unknown;
+  readonly nullCount?: bigint;
+  readonly distinctCount?: bigint;
+  readonly isMinValueExact?: boolean;
+  readonly isMaxValueExact?: boolean;
+}
+
+/** GeoParquet 1.1 `covering.bbox` field paths resolved strictly by name (never struct ordinal). */
+export interface ParquetGeoCoveringBbox {
+  readonly xmin: readonly string[];
+  readonly ymin: readonly string[];
+  readonly xmax: readonly string[];
+  readonly ymax: readonly string[];
+}
+
+/** Parsed GeoParquet 1.0/1.1 per-column descriptor from `key_value_metadata["geo"]`. */
+export interface ParquetGeoColumnMeta {
+  readonly encoding: string;
+  readonly geometryTypes: readonly string[];
+  readonly crs?: unknown;
+  readonly edges?: string;
+  readonly bbox?: readonly number[];
+  readonly covering?: { readonly bbox?: ParquetGeoCoveringBbox };
+  readonly orientation?: string;
+  readonly epoch?: number;
+}
+
+/** Parsed GeoParquet 1.0/1.1 file-level `"geo"` metadata block. */
+export interface ParquetGeoMetadata {
+  readonly version: string;
+  readonly primaryColumn: string;
+  readonly columns: Readonly<Record<string, ParquetGeoColumnMeta>>;
+}
+
 export interface ParquetFetchOptions {
   /** Custom `fetch` implementation for HTTP/HTTPS URL Range reads. */
   readonly fetch?: typeof globalThis.fetch;
@@ -90,6 +157,10 @@ export interface ParquetReadOptions extends ParquetFetchOptions {
   readonly rowEnd?: number;
   /** Pre-fetched metadata from `readParquetMetadata()` to avoid re-reading the footer. */
   readonly metadata?: ParquetFileMetadata;
+  /** Optional spatial bounding-box filter `[minLon, minLat, maxLon, maxLat]` for row-group pruning (supports antimeridian `minLon > maxLon`). */
+  readonly bbox?: readonly [minLon: number, minLat: number, maxLon: number, maxLat: number];
+  /** Geometry column name used for `options.bbox` pruning (defaults to `metadata.geo.primaryColumn`). */
+  readonly geoColumn?: string;
 }
 
 export interface ParquetColumnMeta {
@@ -107,6 +178,10 @@ export interface ParquetRowGroupMeta {
   readonly numRows: number;
   readonly totalByteSize: number;
   readonly codecs: readonly string[];
+  /** Column chunk min/max statistics keyed by dot-joined `path_in_schema` (e.g. `"bbox.xmin"`). */
+  readonly statistics?: Readonly<Record<string, ParquetColumnStatistics>>;
+  /** Parquet `geospatial_statistics` keyed by dot-joined `path_in_schema`. */
+  readonly geospatialStatistics?: Readonly<Record<string, ParquetGeospatialStatistics>>;
 }
 
 export interface ParquetFileMetadata {
@@ -116,6 +191,8 @@ export interface ParquetFileMetadata {
   readonly numRowGroups: number;
   readonly createdBy?: string;
   readonly keyValueMetadata?: Readonly<Record<string, string>>;
+  /** Parsed GeoParquet 1.0/1.1 `"geo"` metadata block when present and valid JSON. */
+  readonly geo?: ParquetGeoMetadata;
   readonly columns: readonly ParquetColumnMeta[];
   readonly rowGroups: readonly ParquetRowGroupMeta[];
   /** Underlying parsed Parquet footer metadata (pass back via `options.metadata` to skip footer re-read). */
@@ -133,6 +210,10 @@ export interface ParquetWriteOptions {
   readonly kvMetadata?: Readonly<Record<string, string>>;
   /** Optional `created_by` metadata string (default `"@chdf/chdf/parquet"`). */
   readonly createdBy?: string;
+  /** Column names explicitly emitted as raw unannotated `BYTE_ARRAY` (e.g. WKB/binary columns). */
+  readonly binaryColumns?: readonly string[];
+  /** Optional GeoParquet 1.0/1.1 metadata serialized into `key_value_metadata["geo"]`. */
+  readonly geo?: ParquetGeoMetadata;
 }
 
 // ---- Pure-JS Compressors map (zero Wasm, zero hyparquet-compressors) --------
@@ -460,7 +541,10 @@ function formatLogicalType(el: SchemaElement): string | undefined {
   return lt.type;
 }
 
-function mapElementDtype(el: SchemaElement): ChDtype {
+const isNonNullableComposite = (d: ChDtype): boolean =>
+  d.kind === "array" || d.kind === "map" || d.kind === "tuple" || d.kind === "json";
+
+function mapLeafDtype(el: SchemaElement): ChDtype {
   const lt = el.logical_type;
   const ct = el.converted_type;
   const phys = el.type;
@@ -512,19 +596,57 @@ function mapElementDtype(el: SchemaElement): ChDtype {
     base = { kind: "float", bits: 32 };
   } else if (phys === "DOUBLE") {
     base = { kind: "float", bits: 64 };
-  } else if (lt?.type === "STRING" || ct === "UTF8" || ct === "ENUM" || ct === "JSON" || phys === "BYTE_ARRAY") {
+  } else if (
+    lt?.type === "GEOMETRY" ||
+    lt?.type === "GEOGRAPHY" ||
+    lt?.type === "STRING" ||
+    ct === "UTF8" ||
+    ct === "ENUM" ||
+    ct === "JSON" ||
+    phys === "BYTE_ARRAY"
+  ) {
     base = { kind: "string" };
   } else if (phys === "FIXED_LEN_BYTE_ARRAY") {
     base = el.type_length ? { kind: "string", fixed: el.type_length } : { kind: "string" };
   } else if (phys === "INT96") {
     base = { kind: "datetime64", precision: 9, timezone: "UTC" };
-  } else if (lt?.type === "LIST" || ct === "LIST") {
-    base = { kind: "string" };
   } else {
     base = { kind: "string" };
   }
 
-  return el.repetition_type === "OPTIONAL" ? { kind: "nullable", inner: base } : base;
+  return el.repetition_type === "OPTIONAL" && !isNonNullableComposite(base) ? { kind: "nullable", inner: base } : base;
+}
+
+/** Recursively map a `hyparquet` `SchemaTree` node to ClickHouse `ChDtype` (`LIST`→`Array`, `MAP`→`Map`, `STRUCT`→named `Tuple`). */
+function mapTreeDtype(node: SchemaTree): ChDtype {
+  const el = node.element;
+  if (isListLike(node)) {
+    const repeated = node.children[0]!;
+    const itemNode = repeated.children.length === 1 ? repeated.children[0]! : repeated;
+    return { kind: "array", item: mapTreeDtype(itemNode) };
+  }
+  if (isMapLike(node)) {
+    const entry = node.children[0]!;
+    const keyNode = entry.children.find((c) => c.element.name === "key") ?? entry.children[0]!;
+    const valNode = entry.children.find((c) => c.element.name === "value") ?? entry.children[1]!;
+    const keyRaw = mapTreeDtype(keyNode);
+    const keyDtype = keyRaw.kind === "nullable" ? keyRaw.inner : keyRaw;
+    return { kind: "map", key: keyDtype, value: mapTreeDtype(valNode) };
+  }
+  if (node.children.length > 0) {
+    return {
+      kind: "tuple",
+      elements: node.children.map((ch) => ({
+        name: ch.element.name,
+        dtype: mapTreeDtype(ch),
+      })),
+    };
+  }
+  const leaf = mapLeafDtype(el);
+  if (el.repetition_type === "REPEATED") {
+    return { kind: "array", item: leaf };
+  }
+  return leaf;
 }
 
 function kvToRecord(kv: readonly KeyValue[] | undefined): Readonly<Record<string, string>> | undefined {
@@ -536,6 +658,130 @@ function kvToRecord(kv: readonly KeyValue[] | undefined): Readonly<Record<string
   return Object.keys(out).length > 0 ? Object.freeze(out) : undefined;
 }
 
+function toStringPath(raw: unknown): readonly string[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  if (!raw.every((s) => typeof s === "string" && s.length > 0)) return undefined;
+  return Object.freeze([...raw]);
+}
+
+function parseGeoMetadata(kv: Readonly<Record<string, string>> | undefined): ParquetGeoMetadata | undefined {
+  const rawJson = kv?.["geo"];
+  if (!rawJson) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const obj = parsed as Record<string, unknown>;
+  const rawCols = obj["columns"];
+  if (!rawCols || typeof rawCols !== "object" || Array.isArray(rawCols)) return undefined;
+  const columns: Record<string, ParquetGeoColumnMeta> = Object.create(null) as Record<string, ParquetGeoColumnMeta>;
+  for (const [colName, rawCol] of Object.entries(rawCols as Record<string, unknown>)) {
+    if (!rawCol || typeof rawCol !== "object" || Array.isArray(rawCol)) continue;
+    const c = rawCol as Record<string, unknown>;
+    const encoding = typeof c["encoding"] === "string" ? c["encoding"] : "WKB";
+    const geometryTypes = Array.isArray(c["geometry_types"])
+      ? Object.freeze(c["geometry_types"].filter((g): g is string => typeof g === "string"))
+      : Object.freeze([]);
+    let covering: { readonly bbox?: ParquetGeoCoveringBbox } | undefined;
+    if (c["covering"] && typeof c["covering"] === "object" && !Array.isArray(c["covering"])) {
+      const covObj = c["covering"] as Record<string, unknown>;
+      if (covObj["bbox"] && typeof covObj["bbox"] === "object" && !Array.isArray(covObj["bbox"])) {
+        const b = covObj["bbox"] as Record<string, unknown>;
+        const xmin = toStringPath(b["xmin"]);
+        const ymin = toStringPath(b["ymin"]);
+        const xmax = toStringPath(b["xmax"]);
+        const ymax = toStringPath(b["ymax"]);
+        if (xmin && ymin && xmax && ymax) {
+          covering = Object.freeze({ bbox: Object.freeze({ xmin, ymin, xmax, ymax }) });
+        }
+      }
+    }
+    const bbox =
+      Array.isArray(c["bbox"]) && c["bbox"].every((n) => typeof n === "number" && Number.isFinite(n))
+        ? Object.freeze([...(c["bbox"] as number[])])
+        : undefined;
+    columns[colName] = Object.freeze({
+      encoding,
+      geometryTypes,
+      ...(c["crs"] !== undefined ? { crs: c["crs"] } : {}),
+      ...(typeof c["edges"] === "string" ? { edges: c["edges"] } : {}),
+      ...(bbox ? { bbox } : {}),
+      ...(covering ? { covering } : {}),
+      ...(typeof c["orientation"] === "string" ? { orientation: c["orientation"] } : {}),
+      ...(typeof c["epoch"] === "number" ? { epoch: c["epoch"] } : {}),
+    });
+  }
+  const colNames = Object.keys(columns);
+  if (colNames.length === 0) return undefined;
+  const primaryColumn = typeof obj["primary_column"] === "string" ? obj["primary_column"] : colNames[0]!;
+  const version = typeof obj["version"] === "string" ? obj["version"] : "1.0.0";
+  return Object.freeze({
+    version,
+    primaryColumn,
+    columns: Object.freeze(columns),
+  });
+}
+
+function serializeGeoMetadata(geo: ParquetGeoMetadata): string {
+  const columns: Record<string, Record<string, unknown>> = {};
+  for (const [colName, col] of Object.entries(geo.columns)) {
+    const entry: Record<string, unknown> = {
+      encoding: col.encoding,
+      geometry_types: [...col.geometryTypes],
+    };
+    if (col.crs !== undefined) entry["crs"] = col.crs;
+    if (col.edges !== undefined) entry["edges"] = col.edges;
+    if (col.bbox !== undefined) entry["bbox"] = [...col.bbox];
+    if (col.covering?.bbox) {
+      entry["covering"] = {
+        bbox: {
+          xmin: [...col.covering.bbox.xmin],
+          ymin: [...col.covering.bbox.ymin],
+          xmax: [...col.covering.bbox.xmax],
+          ymax: [...col.covering.bbox.ymax],
+        },
+      };
+    }
+    if (col.orientation !== undefined) entry["orientation"] = col.orientation;
+    if (col.epoch !== undefined) entry["epoch"] = col.epoch;
+    columns[colName] = entry;
+  }
+  return JSON.stringify({
+    version: geo.version,
+    primary_column: geo.primaryColumn,
+    columns,
+  });
+}
+
+function toPublicBoundingBox(raw: Record<string, unknown> | undefined): ParquetBoundingBox | undefined {
+  if (!raw) return undefined;
+  const xmin = raw["xmin"];
+  const xmax = raw["xmax"];
+  const ymin = raw["ymin"];
+  const ymax = raw["ymax"];
+  if (
+    typeof xmin !== "number" ||
+    typeof xmax !== "number" ||
+    typeof ymin !== "number" ||
+    typeof ymax !== "number"
+  ) {
+    return undefined;
+  }
+  return Object.freeze({
+    xmin,
+    xmax,
+    ymin,
+    ymax,
+    ...(typeof raw["zmin"] === "number" ? { zmin: raw["zmin"] } : {}),
+    ...(typeof raw["zmax"] === "number" ? { zmax: raw["zmax"] } : {}),
+    ...(typeof raw["mmin"] === "number" ? { mmin: raw["mmin"] } : {}),
+    ...(typeof raw["mmax"] === "number" ? { mmax: raw["mmax"] } : {}),
+  });
+}
+
 function toPublicMetadata(raw: FileMetaData): ParquetFileMetadata {
   const tree = parquetSchema(raw);
   const firstRg = raw.row_groups[0];
@@ -543,14 +789,14 @@ function toPublicMetadata(raw: FileMetaData): ParquetFileMetadata {
   if (firstRg) {
     for (const chunk of firstRg.columns) {
       const colName = chunk.meta_data?.path_in_schema[0];
-      if (colName && chunk.meta_data?.codec) {
+      if (colName && chunk.meta_data?.codec && !codecByCol.has(colName)) {
         codecByCol.set(colName, chunk.meta_data.codec);
       }
     }
   }
   const columns: ParquetColumnMeta[] = tree.children.map((child) => {
     const el = child.element;
-    const dtype = mapElementDtype(el);
+    const dtype = mapTreeDtype(child);
     const logicalType = formatLogicalType(el);
     const codec = codecByCol.get(el.name);
     return Object.freeze({
@@ -558,7 +804,7 @@ function toPublicMetadata(raw: FileMetaData): ParquetFileMetadata {
       typeText: formatDtype(dtype),
       dtype,
       nullable: el.repetition_type === "OPTIONAL",
-      physicalType: el.type ?? (el.num_children ? "GROUP" : "UNKNOWN"),
+      physicalType: el.type ?? (el.num_children || child.children.length > 0 ? "GROUP" : "UNKNOWN"),
       ...(logicalType ? { logicalType } : {}),
       ...(el.converted_type ? { convertedType: el.converted_type } : {}),
       ...(codec ? { codec } : {}),
@@ -569,14 +815,57 @@ function toPublicMetadata(raw: FileMetaData): ParquetFileMetadata {
     const codecs = [
       ...new Set(rg.columns.map((c) => c.meta_data?.codec).filter((c): c is NonNullable<typeof c> => Boolean(c))),
     ].sort();
+    const statistics: Record<string, ParquetColumnStatistics> = Object.create(null) as Record<string, ParquetColumnStatistics>;
+    const geospatialStatistics: Record<string, ParquetGeospatialStatistics> = Object.create(null) as Record<
+      string,
+      ParquetGeospatialStatistics
+    >;
+    let hasStats = false;
+    let hasGeoStats = false;
+    for (const chunk of rg.columns) {
+      const md = chunk.meta_data as (NonNullable<typeof chunk.meta_data> & {
+        geospatial_statistics?: { bbox?: Record<string, unknown>; geospatial_types?: number[] };
+      }) | undefined;
+      if (!md) continue;
+      const pathKey = md.path_in_schema.join(".");
+      if (md.statistics) {
+        const s = md.statistics;
+        hasStats = true;
+        statistics[pathKey] = Object.freeze({
+          ...(s.min !== undefined ? { min: s.min } : {}),
+          ...(s.max !== undefined ? { max: s.max } : {}),
+          ...(s.min_value !== undefined ? { minValue: s.min_value } : {}),
+          ...(s.max_value !== undefined ? { maxValue: s.max_value } : {}),
+          ...(s.null_count !== undefined ? { nullCount: s.null_count } : {}),
+          ...(s.distinct_count !== undefined ? { distinctCount: s.distinct_count } : {}),
+          ...(s.is_min_value_exact !== undefined ? { isMinValueExact: s.is_min_value_exact } : {}),
+          ...(s.is_max_value_exact !== undefined ? { isMaxValueExact: s.is_max_value_exact } : {}),
+        });
+      }
+      if (md.geospatial_statistics) {
+        const gs = md.geospatial_statistics;
+        const bbox = toPublicBoundingBox(gs.bbox);
+        const geoTypes = Array.isArray(gs.geospatial_types) ? Object.freeze([...gs.geospatial_types]) : undefined;
+        if (bbox || geoTypes) {
+          hasGeoStats = true;
+          geospatialStatistics[pathKey] = Object.freeze({
+            ...(bbox ? { bbox } : {}),
+            ...(geoTypes ? { geospatialTypes: geoTypes } : {}),
+          });
+        }
+      }
+    }
     return Object.freeze({
       numRows: Number(rg.num_rows),
       totalByteSize: Number(rg.total_byte_size),
       codecs: Object.freeze(codecs),
+      ...(hasStats ? { statistics: Object.freeze(statistics) } : {}),
+      ...(hasGeoStats ? { geospatialStatistics: Object.freeze(geospatialStatistics) } : {}),
     });
   });
 
   const kv = kvToRecord(raw.key_value_metadata);
+  const geo = parseGeoMetadata(kv);
   return Object.freeze({
     version: raw.version,
     numRows: Number(raw.num_rows),
@@ -584,17 +873,109 @@ function toPublicMetadata(raw: FileMetaData): ParquetFileMetadata {
     numRowGroups: raw.row_groups.length,
     ...(raw.created_by ? { createdBy: raw.created_by } : {}),
     ...(kv ? { keyValueMetadata: kv } : {}),
+    ...(geo ? { geo } : {}),
     columns: Object.freeze(columns),
     rowGroups: Object.freeze(rowGroups),
     raw,
   });
 }
 
+// ---- Spatial Row-Group Pruning ----------------------------------------------
+
+function statNum(stat: ParquetColumnStatistics | undefined, prefer: "min" | "max"): number | undefined {
+  if (!stat) return undefined;
+  const raw = prefer === "min" ? (stat.minValue ?? stat.min) : (stat.maxValue ?? stat.max);
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "bigint") {
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  return undefined;
+}
+
+function lonRangesOverlap(aMin: number, aMax: number, bMin: number, bMax: number): boolean {
+  const aRanges: readonly (readonly [number, number])[] =
+    aMin > aMax ? [[aMin, 180], [-180, aMax]] : [[aMin, aMax]];
+  const bRanges: readonly (readonly [number, number])[] =
+    bMin > bMax ? [[bMin, 180], [-180, bMax]] : [[bMin, bMax]];
+  for (const [al, ah] of aRanges) {
+    for (const [bl, bh] of bRanges) {
+      if (ah >= bl && al <= bh) return true;
+    }
+  }
+  return false;
+}
+
+function bboxOverlaps(
+  box: ParquetBoundingBox,
+  query: readonly [number, number, number, number],
+): boolean {
+  const [qMinX, qMinY, qMaxX, qMaxY] = query;
+  if (!Number.isFinite(qMinX) || !Number.isFinite(qMinY) || !Number.isFinite(qMaxX) || !Number.isFinite(qMaxY)) {
+    return true;
+  }
+  if (box.ymax < qMinY || box.ymin > qMaxY) return false;
+  return lonRangesOverlap(box.xmin, box.xmax, qMinX, qMaxX);
+}
+
+function rowGroupBbox(
+  rg: ParquetRowGroupMeta,
+  fileMeta: ParquetFileMetadata,
+  geoColumn: string | undefined,
+): ParquetBoundingBox | undefined {
+  const targetCol = geoColumn ?? fileMeta.geo?.primaryColumn;
+  if (!targetCol) return undefined;
+  // 1. Native Parquet geospatial_statistics takes precedence.
+  const nativeBox = rg.geospatialStatistics?.[targetCol]?.bbox;
+  if (nativeBox) return nativeBox;
+  // 2. GeoParquet 1.1 covering.bbox resolved strictly by named field path (never struct ordinal).
+  const cov = fileMeta.geo?.columns[targetCol]?.covering?.bbox;
+  if (!cov || !rg.statistics) return undefined;
+  const xmin = statNum(rg.statistics[cov.xmin.join(".")], "min");
+  const ymin = statNum(rg.statistics[cov.ymin.join(".")], "min");
+  const xmax = statNum(rg.statistics[cov.xmax.join(".")], "max");
+  const ymax = statNum(rg.statistics[cov.ymax.join(".")], "max");
+  if (xmin === undefined || ymin === undefined || xmax === undefined || ymax === undefined) return undefined;
+  return { xmin, ymin, xmax, ymax };
+}
+
+function selectRowRanges(
+  fileMeta: ParquetFileMetadata,
+  rowStart: number,
+  rowEnd: number,
+  bbox: readonly [number, number, number, number] | undefined,
+  geoColumn: string | undefined,
+): readonly (readonly [start: number, end: number])[] {
+  const limitEnd = Math.min(rowEnd, fileMeta.numRows);
+  if (rowStart >= limitEnd) return [];
+  if (!bbox) return [[rowStart, limitEnd]];
+
+  const runs: [number, number][] = [];
+  let cursor = 0;
+  for (const rg of fileMeta.rowGroups) {
+    const rgStart = cursor;
+    const rgEnd = cursor + rg.numRows;
+    cursor = rgEnd;
+    const lo = Math.max(rgStart, rowStart);
+    const hi = Math.min(rgEnd, limitEnd);
+    if (lo >= hi) continue;
+    const box = rowGroupBbox(rg, fileMeta, geoColumn);
+    if (box && !bboxOverlaps(box, bbox)) continue;
+    const prev = runs[runs.length - 1];
+    if (prev && prev[1] === lo) {
+      prev[1] = hi;
+    } else {
+      runs.push([lo, hi]);
+    }
+  }
+  return runs;
+}
+
 // ---- Public Reader API ------------------------------------------------------
 
 /**
- * Inspect Parquet file metadata, schema, row-group layout, and compression codecs
- * without decoding data pages. HTTP/HTTPS URLs use HTTP Range requests via `fetch`.
+ * Inspect Parquet file metadata, schema, row-group layout, GeoParquet metadata, statistics,
+ * and compression codecs without decoding data pages. HTTP/HTTPS URLs use HTTP Range requests via `fetch`.
  */
 export async function readParquetMetadata(
   source: ParquetSource,
@@ -626,8 +1007,19 @@ function bytesToUuid(bytes: Uint8Array): string {
 
 const utf8Decoder = /* @__PURE__ */ new TextDecoder("utf-8", { ignoreBOM: true });
 
+function safeJsonStringify(v: unknown): string {
+  return JSON.stringify(v, (_k, val) => (typeof val === "bigint" ? val.toString() : val));
+}
+
 function normalizeParquetValue(rawVal: unknown, dtype: ChDtype): unknown {
-  if (rawVal === null || rawVal === undefined) return null;
+  if (rawVal === null || rawVal === undefined) {
+    if (dtype.kind === "array") return Object.freeze([]);
+    if (dtype.kind === "map") return new Map<unknown, unknown>();
+    if (dtype.kind === "tuple") {
+      return Object.freeze(dtype.elements.map((el) => normalizeParquetValue(null, el.dtype)));
+    }
+    return null;
+  }
   const base = dtype.kind === "nullable" ? dtype.inner : dtype;
   switch (base.kind) {
     case "decimal": {
@@ -669,9 +1061,55 @@ function normalizeParquetValue(rawVal: unknown, dtype: ChDtype): unknown {
     }
     case "string": {
       if (typeof rawVal === "string") return rawVal;
-      if (rawVal instanceof Uint8Array) return utf8Decoder.decode(rawVal);
-      if (typeof rawVal === "object") return JSON.stringify(rawVal);
+      // Preserve raw Uint8Array (WKB / arbitrary binary BYTE_ARRAY) losslessly for Column.getBytes() (ADR 0260, #790).
+      if (rawVal instanceof Uint8Array) return rawVal;
+      if (typeof rawVal === "object") return safeJsonStringify(rawVal);
       return String(rawVal);
+    }
+    case "array": {
+      if (!Array.isArray(rawVal)) return Object.freeze([]);
+      return Object.freeze(rawVal.map((item) => normalizeParquetValue(item, base.item)));
+    }
+    case "tuple": {
+      if (Array.isArray(rawVal)) {
+        return Object.freeze(base.elements.map((el, i) => normalizeParquetValue(rawVal[i], el.dtype)));
+      }
+      if (typeof rawVal === "object") {
+        const rec = rawVal as Record<string, unknown>;
+        return Object.freeze(
+          base.elements.map((el, i) =>
+            normalizeParquetValue(el.name !== undefined ? rec[el.name] : rec[String(i)], el.dtype),
+          ),
+        );
+      }
+      return rawVal;
+    }
+    case "map": {
+      const out = new Map<unknown, unknown>();
+      if (rawVal instanceof Map) {
+        for (const [k, v] of rawVal.entries()) {
+          out.set(normalizeParquetValue(k, base.key), normalizeParquetValue(v, base.value));
+        }
+        return out;
+      }
+      if (Array.isArray(rawVal)) {
+        for (const entry of rawVal) {
+          if (Array.isArray(entry) && entry.length >= 2) {
+            out.set(normalizeParquetValue(entry[0], base.key), normalizeParquetValue(entry[1], base.value));
+          } else if (entry && typeof entry === "object" && "key" in (entry as Record<string, unknown>)) {
+            const e = entry as { readonly key: unknown; readonly value: unknown };
+            out.set(normalizeParquetValue(e.key, base.key), normalizeParquetValue(e.value, base.value));
+          }
+        }
+        return out;
+      }
+      if (typeof rawVal === "object") {
+        for (const [k, v] of Object.entries(rawVal as Record<string, unknown>)) {
+          out.set(normalizeParquetValue(k, base.key), normalizeParquetValue(v, base.value));
+        }
+        return out;
+      }
+      return out;
     }
     default:
       return rawVal;
@@ -680,20 +1118,31 @@ function normalizeParquetValue(rawVal: unknown, dtype: ChDtype): unknown {
 
 /**
  * Prepare metadata & virtual `AsyncBuffer` for `parquetRead`:
- * 1. Strips `DECIMAL` logical/converted tags from the shallow schema copy handed to `hyparquet`
- *    so unscaled `INT32`/`INT64`/`Uint8Array` values never pass through IEEE-754 division.
- * 2. Asynchronously pre-decompresses any selected `GZIP` column chunks via Web `DecompressionStream("gzip")`.
+ * 1. Strips `DECIMAL` logical/converted tags recursively across every selected top-level column
+ *    subtree so unscaled `INT32`/`INT64`/`Uint8Array` values never pass through IEEE-754 division.
+ * 2. Asynchronously pre-decompresses any selected `GZIP` column chunks overlapping `runs`
+ *    via Web `DecompressionStream("gzip")`.
  */
 async function prepareReadInputs(
   asyncBuf: AsyncBuffer,
   meta: FileMetaData,
   selectedColumns: readonly string[],
-  rowStart: number,
-  rowEnd: number,
+  runs: readonly (readonly [number, number])[],
 ): Promise<{ readonly readFile: AsyncBuffer; readonly readMetadata: FileMetaData }> {
   const selectedSet = new Set(selectedColumns);
+  const tree = parquetSchema(meta);
+  const stripDecimalSet = new Set<number>();
+  let schemaCursor = 1;
+  for (const child of tree.children) {
+    const start = schemaCursor;
+    const end = schemaCursor + child.count;
+    schemaCursor = end;
+    if (selectedSet.has(child.element.name)) {
+      for (let i = start; i < end; i++) stripDecimalSet.add(i);
+    }
+  }
   const schema = meta.schema.map((el, idx) => {
-    if (idx === 0 || !selectedSet.has(el.name)) return el;
+    if (!stripDecimalSet.has(idx)) return el;
     if (el.converted_type === "DECIMAL" || el.logical_type?.type === "DECIMAL") {
       const { converted_type: _ct, logical_type: _lt, ...rest } = el;
       return rest;
@@ -701,7 +1150,7 @@ async function prepareReadInputs(
     return el;
   });
 
-  // Identify selected GZIP column chunks overlapping [rowStart, rowEnd) and place
+  // Identify selected GZIP column chunks overlapping kept row runs and place
   // their decompressed bytes at contiguous virtual offsets >= asyncBuf.byteLength so
   // `hyparquet`'s coalesced prefetching always reads exact decompressed bytes.
   const baseOffset = asyncBuf.byteLength;
@@ -713,7 +1162,7 @@ async function prepareReadInputs(
   for (const rg of meta.row_groups) {
     const rgRows = Number(rg.num_rows);
     const rgEnd = rgStart + rgRows;
-    const overlaps = rgEnd > rowStart && rgStart < rowEnd;
+    const overlaps = runs.some(([rLo, rHi]) => rgEnd > rLo && rgStart < rHi);
     rgStart = rgEnd;
     if (!overlaps) {
       rowGroups.push(rg);
@@ -798,7 +1247,9 @@ async function prepareReadInputs(
  * Read a Parquet file (bytes, `AsyncBuffer`, or HTTP/HTTPS URL with Range requests)
  * into an immutable, lossless `chdf` `Table` (L5).
  * Supports column projection (`options.columns`), row-group/page pruning (`rowStart`/`rowEnd`),
- * and pure-JS `ZSTD`, `LZ4_RAW`, `LZ4`, `GZIP` (Web `DecompressionStream`), `SNAPPY`, and `UNCOMPRESSED` codecs.
+ * spatial bounding-box row-group pruning (`options.bbox`), lossless raw binary/WKB bytes (`utf8: false`),
+ * native nested `LIST`/`MAP`/`STRUCT` decoding, and pure-JS `ZSTD`, `LZ4_RAW`, `LZ4`, `GZIP`
+ * (Web `DecompressionStream`), `SNAPPY`, and `UNCOMPRESSED` codecs.
  */
 export async function readParquet(
   source: ParquetSource,
@@ -834,39 +1285,47 @@ export async function readParquet(
   const columnValues = new Map<string, unknown[]>();
   for (const name of colNames) columnValues.set(name, []);
 
-  if (colNames.length > 0 && rowStart < Math.min(rowEnd, fileMeta.numRows)) {
+  const runs = colNames.length > 0 ? selectRowRanges(fileMeta, rowStart, rowEnd, opts.bbox, opts.geoColumn) : [];
+  if (runs.length > 0) {
     const { readFile, readMetadata } = await prepareReadInputs(
       asyncBuf,
       fileMeta.raw as unknown as FileMetaData,
       colNames,
-      rowStart,
-      rowEnd,
+      runs,
     );
 
-    const rows: Record<string, unknown>[] = await new Promise((resolve, reject) => {
-      parquetRead({
-        file: readFile,
-        metadata: readMetadata,
-        columns: colNames,
-        rowStart,
-        rowEnd,
-        rowFormat: "object",
-        utf8: true,
-        compressors: PARQUET_COMPRESSORS as Compressors,
-        parsers: {
-          dateFromDays: (days: number): number => days,
-          timestampFromMilliseconds: (millis: bigint): bigint => millis,
-          timestampFromMicroseconds: (micros: bigint): bigint => micros,
-          timestampFromNanoseconds: (nanos: bigint): bigint => nanos,
-          uuidFromBytes: (bytes: Uint8Array): string => bytesToUuid(bytes),
-        },
-        onComplete: (result) => resolve(result as Record<string, unknown>[]),
-      }).catch(reject);
-    });
+    const parsers = {
+      dateFromDays: (days: number): number => days,
+      timestampFromMilliseconds: (millis: bigint): bigint => millis,
+      timestampFromMicroseconds: (micros: bigint): bigint => micros,
+      timestampFromNanoseconds: (nanos: bigint): bigint => nanos,
+      uuidFromBytes: (bytes: Uint8Array): string => bytesToUuid(bytes),
+      stringFromBytes: (bytes: Uint8Array): string => (bytes ? utf8Decoder.decode(bytes) : (bytes as unknown as string)),
+      jsonFromBytes: (bytes: Uint8Array): string => (bytes ? utf8Decoder.decode(bytes) : (bytes as unknown as string)),
+      geometryFromBytes: (bytes: Uint8Array): Uint8Array => bytes,
+      geographyFromBytes: (bytes: Uint8Array): Uint8Array => bytes,
+    };
 
-    for (const row of rows) {
-      for (const col of selectedCols) {
-        columnValues.get(col.name)!.push(normalizeParquetValue(row[col.name], col.dtype));
+    for (const [runStart, runEnd] of runs) {
+      const rows: Record<string, unknown>[] = await new Promise((resolve, reject) => {
+        parquetRead({
+          file: readFile,
+          metadata: readMetadata,
+          columns: colNames,
+          rowStart: runStart,
+          rowEnd: runEnd,
+          rowFormat: "object",
+          utf8: false,
+          compressors: PARQUET_COMPRESSORS as Compressors,
+          parsers,
+          onComplete: (result) => resolve(result as Record<string, unknown>[]),
+        }).catch(reject);
+      });
+
+      for (const row of rows) {
+        for (const col of selectedCols) {
+          columnValues.get(col.name)!.push(normalizeParquetValue(row[col.name], col.dtype));
+        }
       }
     }
   }
@@ -906,16 +1365,24 @@ export async function parquetToLocal(
 
 // ---- Public Writer API (ClickHouse-compatible schema) -----------------------
 
-function inferDtypeFromValues(values: readonly unknown[]): ChDtype {
+function inferDtypeFromValues(values: readonly unknown[]): { readonly dtype: ChDtype; readonly isBinary: boolean } {
   let hasNull = false;
   let sawBool = false;
   let sawInt = false;
   let sawBigInt = false;
   let sawFloat = false;
   let sawString = false;
+  let sawBinary = false;
   let sawDate = false;
   let sawInstant: { precision: DateTimePrecision; tz?: string } | undefined;
   let sawDecimal: { scale: number; maxAbs: bigint } | undefined;
+  let sawArray = false;
+  const arrayItems: unknown[] = [];
+  let sawMap = false;
+  const mapKeys: unknown[] = [];
+  const mapVals: unknown[] = [];
+  let sawObj = false;
+  const objFields = new Map<string, unknown[]>();
 
   for (const v of values) {
     if (v === null || v === undefined) {
@@ -929,6 +1396,8 @@ function inferDtypeFromValues(values: readonly unknown[]): ChDtype {
       else sawFloat = true;
     } else if (typeof v === "string") {
       sawString = true;
+    } else if (v instanceof Uint8Array) {
+      sawBinary = true;
     } else if (isDateValue(v)) {
       sawDate = true;
     } else if (isInstantValue(v)) {
@@ -944,261 +1413,373 @@ function inferDtypeFromValues(values: readonly unknown[]): ChDtype {
         sawDecimal.scale = Math.max(sawDecimal.scale, v.scale);
         if (abs > sawDecimal.maxAbs) sawDecimal.maxAbs = abs;
       }
+    } else if (Array.isArray(v)) {
+      sawArray = true;
+      for (const item of v) arrayItems.push(item);
+    } else if (v instanceof Map) {
+      sawMap = true;
+      for (const [mk, mv] of v.entries()) {
+        mapKeys.push(mk);
+        mapVals.push(mv);
+      }
+    } else if (isPlainObject(v)) {
+      sawObj = true;
+      for (const [fk, fv] of Object.entries(v)) {
+        let bucket = objFields.get(fk);
+        if (!bucket) {
+          bucket = [];
+          objFields.set(fk, bucket);
+        }
+        bucket.push(fv);
+      }
     } else {
       sawString = true;
     }
   }
 
   let base: ChDtype;
-  if (sawDecimal) base = { kind: "decimal", precision: 38, scale: sawDecimal.scale };
-  else if (sawInstant) {
+  let isBinary = false;
+  if (sawArray && !sawString && !sawBinary && !sawMap && !sawObj) {
+    base = { kind: "array", item: inferDtypeFromValues(arrayItems).dtype };
+  } else if (sawMap && !sawString && !sawBinary && !sawArray && !sawObj) {
+    const kInf = inferDtypeFromValues(mapKeys).dtype;
+    const kBare = kInf.kind === "nullable" ? kInf.inner : kInf;
+    base = { kind: "map", key: kBare, value: inferDtypeFromValues(mapVals).dtype };
+  } else if (sawObj && objFields.size > 0 && !sawString && !sawBinary && !sawArray && !sawMap) {
+    const elements = [...objFields.entries()].map(([fk, fvals]) => ({
+      name: fk,
+      dtype: inferDtypeFromValues(fvals).dtype,
+    }));
+    base = { kind: "tuple", elements };
+  } else if (sawDecimal) {
+    base = { kind: "decimal", precision: 38, scale: sawDecimal.scale };
+  } else if (sawInstant) {
     base = sawInstant.tz
       ? { kind: "datetime64", precision: sawInstant.precision, timezone: sawInstant.tz }
       : { kind: "datetime64", precision: sawInstant.precision };
-  } else if (sawDate) base = { kind: "date", wide: true };
-  else if (sawString) base = { kind: "string" };
-  else if (sawFloat) base = { kind: "float", bits: 64 };
-  else if (sawBigInt) base = { kind: "int", bits: 64, signed: true };
-  else if (sawInt) base = { kind: "int", bits: 32, signed: true };
-  else if (sawBool) base = { kind: "bool" };
-  else base = { kind: "string" };
+  } else if (sawDate) {
+    base = { kind: "date", wide: true };
+  } else if (sawBinary && !sawString) {
+    base = { kind: "string" };
+    isBinary = true;
+  } else if (sawString) {
+    base = { kind: "string" };
+  } else if (sawFloat) {
+    base = { kind: "float", bits: 64 };
+  } else if (sawBigInt) {
+    base = { kind: "int", bits: 64, signed: true };
+  } else if (sawInt) {
+    base = { kind: "int", bits: 32, signed: true };
+  } else if (sawBool) {
+    base = { kind: "bool" };
+  } else {
+    base = { kind: "string" };
+  }
 
-  return hasNull ? { kind: "nullable", inner: base } : base;
+  const wrapped = hasNull && !isNonNullableComposite(base) ? { kind: "nullable" as const, inner: base } : base;
+  return { dtype: wrapped, isBinary };
 }
 
-function dtypeToParquetSchema(
+const textEncoder = /* @__PURE__ */ new TextEncoder();
+
+function convertValueForParquet(v: unknown, dtype: ChDtype, isBinary: boolean): unknown {
+  if (v === null || v === undefined) return null;
+  let bare = dtype;
+  while (bare.kind === "nullable" || bare.kind === "lowCardinality") bare = bare.inner;
+  switch (bare.kind) {
+    case "bool":
+      return Boolean(v);
+    case "int": {
+      if (bare.bits === 8 || bare.bits === 16) return Number(v);
+      if (bare.bits === 32) {
+        const n = Number(v);
+        return bare.signed ? n | 0 : n >>> 0;
+      }
+      if (bare.bits === 64) {
+        const bi = typeof v === "bigint" ? v : BigInt(Math.trunc(Number(v)));
+        return bare.signed ? BigInt.asIntN(64, bi) : BigInt.asUintN(64, bi);
+      }
+      return String(v);
+    }
+    case "float":
+      return Number(v);
+    case "decimal": {
+      const { scale } = bare;
+      const factor = 10n ** BigInt(scale);
+      if (isDecimalValue(v)) {
+        if (v.scale === scale) return v.unscaled;
+        if (v.scale < scale) return v.unscaled * 10n ** BigInt(scale - v.scale);
+        return v.unscaled / 10n ** BigInt(v.scale - scale);
+      }
+      if (typeof v === "bigint") return v * factor;
+      const s = String(v);
+      const neg = s.startsWith("-");
+      const body = neg ? s.slice(1) : s;
+      const [intPart = "0", fracPart = ""] = body.split(".");
+      const padded = fracPart.padEnd(scale, "0").slice(0, scale);
+      const mag = BigInt(intPart) * factor + (scale > 0 ? BigInt(padded) : 0n);
+      return neg ? -mag : mag;
+    }
+    case "date":
+      if (isDateValue(v)) return v.days;
+      if (v instanceof Date) return Math.floor(v.getTime() / 86_400_000);
+      return Number(v);
+    case "datetime":
+      if (isInstantValue(v)) return BigInt(v.epochMs);
+      if (v instanceof Date) return BigInt(v.getTime());
+      return BigInt(v as bigint | number) * 1000n;
+    case "datetime64": {
+      const targetPrec = bare.precision <= 3 ? 3 : bare.precision <= 6 ? 6 : 9;
+      if (isInstantValue(v)) {
+        if (v.precision === targetPrec) return v.ticks;
+        if (v.precision < targetPrec) return v.ticks * 10n ** BigInt(targetPrec - v.precision);
+        return v.ticks / 10n ** BigInt(v.precision - targetPrec);
+      }
+      if (v instanceof Date) return BigInt(v.getTime()) * 10n ** BigInt(targetPrec - 3);
+      return BigInt(v as bigint | number);
+    }
+    case "uuid":
+      return v instanceof Uint8Array ? v : String(v);
+    case "geo":
+      if (bare.geo === "Geometry") return safeJsonStringify(v);
+      return convertValueForParquet(v, geoWireDtype(bare.geo), false);
+    case "array":
+      if (!Array.isArray(v)) return [];
+      return v.map((item) => convertValueForParquet(item, bare.item, false));
+    case "tuple": {
+      const out: Record<string, unknown> = {};
+      if (Array.isArray(v)) {
+        bare.elements.forEach((el, idx) => {
+          out[el.name ?? `f${idx}`] = convertValueForParquet(v[idx], el.dtype, false);
+        });
+        return out;
+      }
+      if (typeof v === "object") {
+        const rec = v as Record<string, unknown>;
+        bare.elements.forEach((el, idx) => {
+          const fieldName = el.name ?? `f${idx}`;
+          const rawField = el.name !== undefined && el.name in rec ? rec[el.name] : rec[String(idx)];
+          out[fieldName] = convertValueForParquet(rawField, el.dtype, false);
+        });
+        return out;
+      }
+      return out;
+    }
+    case "map": {
+      const out: { key: unknown; value: unknown }[] = [];
+      if (v instanceof Map) {
+        for (const [mk, mv] of v.entries()) {
+          out.push({
+            key: convertValueForParquet(mk, bare.key, false),
+            value: convertValueForParquet(mv, bare.value, false),
+          });
+        }
+        return out;
+      }
+      if (Array.isArray(v)) {
+        for (const entry of v) {
+          if (Array.isArray(entry) && entry.length >= 2) {
+            out.push({
+              key: convertValueForParquet(entry[0], bare.key, false),
+              value: convertValueForParquet(entry[1], bare.value, false),
+            });
+          } else if (entry && typeof entry === "object" && "key" in (entry as Record<string, unknown>)) {
+            const e = entry as { readonly key: unknown; readonly value: unknown };
+            out.push({
+              key: convertValueForParquet(e.key, bare.key, false),
+              value: convertValueForParquet(e.value, bare.value, false),
+            });
+          }
+        }
+        return out;
+      }
+      if (typeof v === "object") {
+        for (const [mk, mv] of Object.entries(v as Record<string, unknown>)) {
+          out.push({
+            key: convertValueForParquet(mk, bare.key, false),
+            value: convertValueForParquet(mv, bare.value, false),
+          });
+        }
+      }
+      return out;
+    }
+    case "string":
+      if (isBinary) {
+        if (v instanceof Uint8Array) return v;
+        if (typeof v === "string") return textEncoder.encode(v);
+        return textEncoder.encode(safeJsonStringify(v));
+      }
+      if (typeof v === "string") return v;
+      if (v instanceof Uint8Array) return v;
+      if (typeof v === "object") return safeJsonStringify(v);
+      return String(v);
+    default:
+      if (typeof v === "string") return v;
+      if (typeof v === "object") return safeJsonStringify(v);
+      return String(v);
+  }
+}
+
+function buildParquetSchemaElements(
   name: string,
   dtype: ChDtype,
-  values: readonly unknown[],
-): { readonly element: SchemaElement; readonly data: unknown[] } {
+  isBinary: boolean,
+  forceRepetition?: "REQUIRED" | "OPTIONAL",
+): SchemaElement[] {
   const isNullable = dtype.kind === "nullable";
-  const repetition_type = isNullable ? ("OPTIONAL" as const) : ("REQUIRED" as const);
+  const repetition_type = forceRepetition ?? (isNullable ? "OPTIONAL" : "REQUIRED");
   let bare = dtype;
   while (bare.kind === "nullable" || bare.kind === "lowCardinality") bare = bare.inner;
 
   switch (bare.kind) {
     case "bool":
-      return {
-        element: { name, type: "BOOLEAN", repetition_type },
-        data: values.map((v) => (v === null || v === undefined ? null : Boolean(v))),
-      };
-    case "int": {
+      return [{ name, type: "BOOLEAN", repetition_type }];
+    case "int":
       if (bare.bits === 8) {
-        return {
-          element: {
-            name,
-            type: "INT32",
-            converted_type: bare.signed ? "INT_8" : "UINT_8",
-            logical_type: { type: "INTEGER", bitWidth: 8, isSigned: bare.signed },
-            repetition_type,
-          },
-          data: values.map((v) => (v === null || v === undefined ? null : Number(v))),
-        };
+        return [{
+          name,
+          type: "INT32",
+          converted_type: bare.signed ? "INT_8" : "UINT_8",
+          logical_type: { type: "INTEGER", bitWidth: 8, isSigned: bare.signed },
+          repetition_type,
+        }];
       }
       if (bare.bits === 16) {
-        return {
-          element: {
-            name,
-            type: "INT32",
-            converted_type: bare.signed ? "INT_16" : "UINT_16",
-            logical_type: { type: "INTEGER", bitWidth: 16, isSigned: bare.signed },
-            repetition_type,
-          },
-          data: values.map((v) => (v === null || v === undefined ? null : Number(v))),
-        };
+        return [{
+          name,
+          type: "INT32",
+          converted_type: bare.signed ? "INT_16" : "UINT_16",
+          logical_type: { type: "INTEGER", bitWidth: 16, isSigned: bare.signed },
+          repetition_type,
+        }];
       }
       if (bare.bits === 32) {
-        return {
-          element: {
-            name,
-            type: "INT32",
-            ...(bare.signed
-              ? {}
-              : {
-                  converted_type: "UINT_32" as const,
-                  logical_type: { type: "INTEGER" as const, bitWidth: 32, isSigned: false },
-                }),
-            repetition_type,
-          },
-          data: values.map((v) => {
-            if (v === null || v === undefined) return null;
-            const n = Number(v);
-            return bare.signed ? n | 0 : n >>> 0;
-          }),
-        };
+        return [{
+          name,
+          type: "INT32",
+          ...(bare.signed
+            ? {}
+            : {
+                converted_type: "UINT_32" as const,
+                logical_type: { type: "INTEGER" as const, bitWidth: 32, isSigned: false },
+              }),
+          repetition_type,
+        }];
       }
       if (bare.bits === 64) {
-        return {
-          element: {
-            name,
-            type: "INT64",
-            ...(bare.signed
-              ? {}
-              : {
-                  converted_type: "UINT_64" as const,
-                  logical_type: { type: "INTEGER" as const, bitWidth: 64, isSigned: false },
-                }),
-            repetition_type,
-          },
-          data: values.map((v) => {
-            if (v === null || v === undefined) return null;
-            const bi = typeof v === "bigint" ? v : BigInt(Math.trunc(Number(v)));
-            return bare.signed ? BigInt.asIntN(64, bi) : BigInt.asUintN(64, bi);
-          }),
-        };
+        return [{
+          name,
+          type: "INT64",
+          ...(bare.signed
+            ? {}
+            : {
+                converted_type: "UINT_64" as const,
+                logical_type: { type: "INTEGER" as const, bitWidth: 64, isSigned: false },
+              }),
+          repetition_type,
+        }];
       }
-      // 128/256-bit fallback as UTF-8 decimal string for broad ClickHouse compatibility
-      return {
-        element: { name, type: "BYTE_ARRAY", converted_type: "UTF8", logical_type: { type: "STRING" }, repetition_type },
-        data: values.map((v) => (v === null || v === undefined ? null : String(v))),
-      };
-    }
+      return [{ name, type: "BYTE_ARRAY", converted_type: "UTF8", logical_type: { type: "STRING" }, repetition_type }];
     case "float":
-      return {
-        element: { name, type: bare.bits === 32 ? "FLOAT" : "DOUBLE", repetition_type },
-        data: values.map((v) => (v === null || v === undefined ? null : Number(v))),
-      };
+      return [{ name, type: bare.bits === 32 ? "FLOAT" : "DOUBLE", repetition_type }];
     case "decimal": {
       const { precision, scale } = bare;
-      const factor = 10n ** BigInt(scale);
-      const toUnscaled = (v: unknown): bigint => {
-        if (isDecimalValue(v)) {
-          if (v.scale === scale) return v.unscaled;
-          if (v.scale < scale) return v.unscaled * 10n ** BigInt(scale - v.scale);
-          return v.unscaled / 10n ** BigInt(v.scale - scale);
-        }
-        if (typeof v === "bigint") return v * factor;
-        const s = String(v);
-        const neg = s.startsWith("-");
-        const body = neg ? s.slice(1) : s;
-        const [intPart = "0", fracPart = ""] = body.split(".");
-        const padded = fracPart.padEnd(scale, "0").slice(0, scale);
-        const mag = BigInt(intPart) * factor + (scale > 0 ? BigInt(padded) : 0n);
-        return neg ? -mag : mag;
-      };
       if (precision <= 9) {
-        return {
-          element: {
-            name,
-            type: "INT32",
-            converted_type: "DECIMAL",
-            logical_type: { type: "DECIMAL", precision, scale },
-            precision,
-            scale,
-            repetition_type,
-          },
-          data: values.map((v) => (v === null || v === undefined ? null : toUnscaled(v))),
-        };
-      }
-      if (precision <= 18) {
-        return {
-          element: {
-            name,
-            type: "INT64",
-            converted_type: "DECIMAL",
-            logical_type: { type: "DECIMAL", precision, scale },
-            precision,
-            scale,
-            repetition_type,
-          },
-          data: values.map((v) => (v === null || v === undefined ? null : toUnscaled(v))),
-        };
-      }
-      const byteLen = precision <= 38 ? 16 : 32;
-      return {
-        element: {
+        return [{
           name,
-          type: "FIXED_LEN_BYTE_ARRAY",
-          type_length: byteLen,
+          type: "INT32",
           converted_type: "DECIMAL",
           logical_type: { type: "DECIMAL", precision, scale },
           precision,
           scale,
           repetition_type,
-        },
-        data: values.map((v) => (v === null || v === undefined ? null : toUnscaled(v))),
-      };
+        }];
+      }
+      if (precision <= 18) {
+        return [{
+          name,
+          type: "INT64",
+          converted_type: "DECIMAL",
+          logical_type: { type: "DECIMAL", precision, scale },
+          precision,
+          scale,
+          repetition_type,
+        }];
+      }
+      return [{
+        name,
+        type: "FIXED_LEN_BYTE_ARRAY",
+        type_length: precision <= 38 ? 16 : 32,
+        converted_type: "DECIMAL",
+        logical_type: { type: "DECIMAL", precision, scale },
+        precision,
+        scale,
+        repetition_type,
+      }];
     }
     case "date":
-      return {
-        element: { name, type: "INT32", converted_type: "DATE", logical_type: { type: "DATE" }, repetition_type },
-        data: values.map((v) => {
-          if (v === null || v === undefined) return null;
-          if (isDateValue(v)) return v.days;
-          if (v instanceof Date) return Math.floor(v.getTime() / 86_400_000);
-          return Number(v);
-        }),
-      };
+      return [{ name, type: "INT32", converted_type: "DATE", logical_type: { type: "DATE" }, repetition_type }];
     case "datetime":
-      return {
-        element: {
-          name,
-          type: "INT64",
-          converted_type: "TIMESTAMP_MILLIS",
-          logical_type: { type: "TIMESTAMP", isAdjustedToUTC: true, unit: "MILLIS" },
-          repetition_type,
-        },
-        data: values.map((v) => {
-          if (v === null || v === undefined) return null;
-          if (isInstantValue(v)) return BigInt(v.epochMs);
-          if (v instanceof Date) return BigInt(v.getTime());
-          return BigInt(v as bigint | number) * 1000n;
-        }),
-      };
+      return [{
+        name,
+        type: "INT64",
+        converted_type: "TIMESTAMP_MILLIS",
+        logical_type: { type: "TIMESTAMP", isAdjustedToUTC: true, unit: "MILLIS" },
+        repetition_type,
+      }];
     case "datetime64": {
       const unit = bare.precision <= 3 ? "MILLIS" : bare.precision <= 6 ? "MICROS" : "NANOS";
-      const targetPrec = unit === "MILLIS" ? 3 : unit === "MICROS" ? 6 : 9;
-      return {
-        element: {
-          name,
-          type: "INT64",
-          ...(unit === "MILLIS" ? { converted_type: "TIMESTAMP_MILLIS" as const } : unit === "MICROS" ? { converted_type: "TIMESTAMP_MICROS" as const } : {}),
-          logical_type: { type: "TIMESTAMP", isAdjustedToUTC: bare.timezone !== undefined, unit },
-          repetition_type,
-        },
-        data: values.map((v) => {
-          if (v === null || v === undefined) return null;
-          if (isInstantValue(v)) {
-            if (v.precision === targetPrec) return v.ticks;
-            if (v.precision < targetPrec) return v.ticks * 10n ** BigInt(targetPrec - v.precision);
-            return v.ticks / 10n ** BigInt(v.precision - targetPrec);
-          }
-          if (v instanceof Date) return BigInt(v.getTime()) * 10n ** BigInt(targetPrec - 3);
-          return BigInt(v as bigint | number);
-        }),
-      };
+      return [{
+        name,
+        type: "INT64",
+        ...(unit === "MILLIS" ? { converted_type: "TIMESTAMP_MILLIS" as const } : unit === "MICROS" ? { converted_type: "TIMESTAMP_MICROS" as const } : {}),
+        logical_type: { type: "TIMESTAMP", isAdjustedToUTC: bare.timezone !== undefined, unit },
+        repetition_type,
+      }];
     }
     case "uuid":
-      return {
-        element: {
-          name,
-          type: "FIXED_LEN_BYTE_ARRAY",
-          type_length: 16,
-          logical_type: { type: "UUID" },
-          repetition_type,
-        },
-        data: values.map((v) => (v === null || v === undefined ? null : String(v))),
-      };
+      return [{
+        name,
+        type: "FIXED_LEN_BYTE_ARRAY",
+        type_length: 16,
+        logical_type: { type: "UUID" },
+        repetition_type,
+      }];
+    case "geo":
+      if (bare.geo === "Geometry") {
+        return [{ name, type: "BYTE_ARRAY", converted_type: "UTF8", logical_type: { type: "STRING" }, repetition_type }];
+      }
+      return buildParquetSchemaElements(name, geoWireDtype(bare.geo), false, repetition_type);
+    case "array":
+      return [
+        { name, converted_type: "LIST", logical_type: { type: "LIST" }, repetition_type: forceRepetition ?? "OPTIONAL", num_children: 1 },
+        { name: "list", repetition_type: "REPEATED", num_children: 1 },
+        ...buildParquetSchemaElements("element", bare.item, false),
+      ];
+    case "map":
+      return [
+        { name, converted_type: "MAP", logical_type: { type: "MAP" }, repetition_type: forceRepetition ?? "OPTIONAL", num_children: 1 },
+        { name: "key_value", repetition_type: "REPEATED", num_children: 2 },
+        ...buildParquetSchemaElements("key", bare.key, false, "REQUIRED"),
+        ...buildParquetSchemaElements("value", bare.value, false),
+      ];
+    case "tuple": {
+      const children = bare.elements.flatMap((el, idx) =>
+        buildParquetSchemaElements(el.name ?? `f${idx}`, el.dtype, false),
+      );
+      return [
+        { name, repetition_type: forceRepetition ?? "OPTIONAL", num_children: bare.elements.length },
+        ...children,
+      ];
+    }
     case "string":
-    case "enum":
-    case "ipv4":
-    case "ipv6":
+      if (isBinary) {
+        // Plain unannotated BYTE_ARRAY so raw WKB / binary bytes round-trip without UTF-8 or GeoJSON unconversion.
+        return [{ name, type: "BYTE_ARRAY", repetition_type }];
+      }
+      return [{ name, type: "BYTE_ARRAY", converted_type: "UTF8", logical_type: { type: "STRING" }, repetition_type }];
     default:
-      return {
-        element: {
-          name,
-          type: "BYTE_ARRAY",
-          converted_type: "UTF8",
-          logical_type: { type: "STRING" },
-          repetition_type,
-        },
-        data: values.map((v) => {
-          if (v === null || v === undefined) return null;
-          if (typeof v === "string") return v;
-          if (typeof v === "object") return JSON.stringify(v);
-          return String(v);
-        }),
-      };
+      return [{ name, type: "BYTE_ARRAY", converted_type: "UTF8", logical_type: { type: "STRING" }, repetition_type }];
   }
 }
 
@@ -1214,7 +1795,8 @@ function isTableLike(input: unknown): input is Table {
 
 /**
  * Serialize a `chdf` `Table` or array of plain row objects into Apache Parquet bytes (`Uint8Array`)
- * with clean ClickHouse-compatible Parquet physical and logical types.
+ * with clean ClickHouse-compatible Parquet physical/logical types, lossless raw binary/WKB `BYTE_ARRAY`,
+ * native 3-level `LIST`/`MAP` and `STRUCT` encoding, and optional GeoParquet `geo` metadata.
  */
 export function writeParquet(
   input: Table | readonly Record<string, unknown>[],
@@ -1224,15 +1806,42 @@ export function writeParquet(
   if (codec !== "UNCOMPRESSED" && codec !== "SNAPPY") {
     fail("E-CAPABILITY", `Unsupported Parquet write codec ${JSON.stringify(codec)}; expected "UNCOMPRESSED" or "SNAPPY".`);
   }
+  const binarySet = new Set(options.binaryColumns ?? []);
 
-  let colSpecs: readonly { readonly name: string; readonly dtype: ChDtype; readonly values: readonly unknown[] }[];
+  let colSpecs: readonly { readonly name: string; readonly dtype: ChDtype; readonly values: readonly unknown[]; readonly isBinary: boolean }[];
   if (isTableLike(input)) {
     colSpecs = input.columns.map((c) => {
-      const col = input.col(c.name as never) as { readonly length: number; get(i: number): unknown };
-      const values = new Array<unknown>(col.length);
-      for (let i = 0; i < col.length; i++) values[i] = col.get(i);
+      const col = input.col(c.name as never) as {
+        readonly length: number;
+        get(i: number): unknown;
+        getBytes?(i: number): Uint8Array | null;
+      };
       const dtype = c.dtype ?? parseDtype(c.typeText);
-      return { name: c.name, dtype, values };
+      let bare = dtype;
+      while (bare.kind === "nullable" || bare.kind === "lowCardinality") bare = bare.inner;
+      const isStringCol = bare.kind === "string";
+      const forcedBinary = binarySet.has(c.name);
+      let isBinary = forcedBinary;
+      const values = new Array<unknown>(col.length);
+      if (isStringCol && typeof col.getBytes === "function") {
+        if (!forcedBinary) {
+          for (let i = 0; i < col.length; i++) {
+            const b = col.getBytes(i);
+            if (b !== null && !isValidUtf8(b)) {
+              isBinary = true;
+              break;
+            }
+          }
+        }
+        if (isBinary) {
+          for (let i = 0; i < col.length; i++) values[i] = col.getBytes(i);
+        } else {
+          for (let i = 0; i < col.length; i++) values[i] = col.get(i);
+        }
+      } else {
+        for (let i = 0; i < col.length; i++) values[i] = col.get(i);
+      }
+      return { name: c.name, dtype, values, isBinary };
     });
   } else if (Array.isArray(input)) {
     const colOrder: string[] = [];
@@ -1250,7 +1859,8 @@ export function writeParquet(
     }
     colSpecs = colOrder.map((name) => {
       const values = input.map((row) => (name in row ? row[name] : null));
-      return { name, dtype: inferDtypeFromValues(values), values };
+      const inferred = inferDtypeFromValues(values);
+      return { name, dtype: inferred.dtype, values, isBinary: inferred.isBinary || binarySet.has(name) };
     });
   } else {
     fail("E-TYPE", "writeParquet() requires a chdf Table or an array of plain row objects.");
@@ -1263,14 +1873,19 @@ export function writeParquet(
   const schema: SchemaElement[] = [{ name: "root", num_children: colSpecs.length }];
   const columnData: ColumnSource[] = [];
   for (const spec of colSpecs) {
-    const built = dtypeToParquetSchema(spec.name, spec.dtype, spec.values);
-    schema.push(built.element);
-    columnData.push({ name: spec.name, data: built.data });
+    const elements = buildParquetSchemaElements(spec.name, spec.dtype, spec.isBinary);
+    for (const el of elements) schema.push(el);
+    const data = spec.values.map((v) => convertValueForParquet(v, spec.dtype, spec.isBinary));
+    columnData.push({ name: spec.name, data });
   }
 
-  const kvMetadata: KeyValue[] | undefined = options.kvMetadata
+  const kvEntries: KeyValue[] = options.kvMetadata
     ? Object.entries(options.kvMetadata).map(([key, value]) => ({ key, value }))
-    : undefined;
+    : [];
+  if (options.geo && !options.kvMetadata?.["geo"]) {
+    kvEntries.push({ key: "geo", value: serializeGeoMetadata(options.geo) });
+  }
+  const kvMetadata: KeyValue[] | undefined = kvEntries.length > 0 ? kvEntries : undefined;
 
   const buf = parquetWriteBuffer({
     columnData,
