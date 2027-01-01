@@ -329,6 +329,7 @@ test("§3.2: chdf/guide exports are isolated from core chdf", () => {
     "./ddl": { types: "./dist/ddl.d.ts", import: "./dist/ddl.js", default: "./dist/ddl.js" },
     "./react": { types: "./dist/react.d.ts", import: "./dist/react.js", default: "./dist/react.js" },
     "./parquet": { types: "./dist/parquet.d.ts", import: "./dist/parquet.js", default: "./dist/parquet.js" },
+    "./mosaic": { types: "./dist/mosaic.d.ts", import: "./dist/mosaic.js", default: "./dist/mosaic.js" },
   });
   assert.deepEqual(Object.keys(entry).sort(), ["functionDocs", "guide", "help", "lookupDoc", "searchDocs"]);
   for (const name of ["guide", "functionDocs", "lookupDoc", "searchDocs", "help"]) {
@@ -947,6 +948,7 @@ test("L10 [fixture]: (#622) docs.json fixes head/show/semanticOverlay drift, rem
     ["@chdf/chdf/mcp", "../src/mcp.ts"],
     ["@chdf/chdf/ddl", "../src/ddl.ts"],
     ["@chdf/chdf/react", "../src/react.ts"],
+    ["@chdf/chdf/mosaic", "../src/mosaic.ts"],
   ] as const;
   for (const [label, specPath] of subpaths) {
     const mod = (await import(specPath)) as Record<string, unknown>;
@@ -1064,6 +1066,7 @@ test("L10 [fixture]: guide() Subpaths & CLI and Interactive Console sections lis
     "@chdf/chdf/mcp",
     "@chdf/chdf/ddl",
     "@chdf/chdf/react",
+    "@chdf/chdf/mosaic",
     "@chdf/chdf/chdb",
     "@chdf/chdf/sources",
     "@chdf/chdf/io",
@@ -1072,6 +1075,8 @@ test("L10 [fixture]: guide() Subpaths & CLI and Interactive Console sections lis
     "pull --module catalog.ts",
     "query",
     "repl",
+    "explore",
+    "studio",
     "mcp",
     "migrate",
     "seed",

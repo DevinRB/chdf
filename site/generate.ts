@@ -314,6 +314,13 @@ const SUBPATH_META: Readonly<
     defaultSize: "optional (~63 kB gz)",
     summary: "Pure-JS Parquet reader and writer (`readParquet`, `readParquetMetadata`, `parquetToLocal`, `writeParquet`) supporting HTTP Range pruning with `HEAD` 403 fallback, Web `DecompressionStream(\"gzip\")` async pass, LZ4/Zstd via shared codec, and zero runtime dependencies.",
   },
+  "./mosaic": {
+    stability: "Experimental",
+    runtime: "Browsers, Edge, Node 22.18+",
+    role: "Mosaic hybrid pre-agg connector, URL state & zero-CDN Explore UI",
+    defaultSize: "optional subpath",
+    summary: "Zero-dependency structural `@uwdata/mosaic-core` connector and hybrid pre-aggregated cube (`createHybridPreaggConnector`, honoring `Measure.kind`), pure URL state serialization (`requestToSearchParams`, `searchParamsToRequest`), and zero-CDN CSP-safe Tufte-slate Explore UI handler (`createExploreHandler`).",
+  },
 };
 
 function parseBudgetBytes(budgetsMd: string): ReadonlyMap<string, number> {

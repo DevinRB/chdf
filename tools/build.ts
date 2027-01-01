@@ -252,8 +252,10 @@ const preserveArrowSideEffectPlugin: Plugin = {
       "./packs/ops.ts": "./packs/ops.js",
       "./mcp.ts": "./mcp.js",
       "./ddl.ts": "./ddl.js",
+      "./mosaic.ts": "./mosaic.js",
+      "./sealed.ts": "./sealed.js",
     };
-    b.onResolve({ filter: /^\.\/(?:io|guide|guide-packs|seal|chdb|sources|mcp|ddl|packs\/ops)\.ts$/ }, (args) => {
+    b.onResolve({ filter: /^\.\/(?:io|guide|guide-packs|seal|chdb|sources|mcp|ddl|mosaic|sealed|packs\/ops)\.ts$/ }, (args) => {
       if (args.path === "./ddl.ts" && (args.importer.endsWith("/src/chdb.ts") || args.importer.endsWith("\\src\\chdb.ts"))) {
         return { path: "./ddl.js", external: true };
       }
@@ -261,7 +263,9 @@ const preserveArrowSideEffectPlugin: Plugin = {
         args.importer.endsWith("/src/cli.ts") ||
         args.importer.endsWith("\\src\\cli.ts") ||
         args.importer.endsWith("/src/dev.ts") ||
-        args.importer.endsWith("\\src\\dev.ts");
+        args.importer.endsWith("\\src\\dev.ts") ||
+        args.importer.endsWith("/src/explore.ts") ||
+        args.importer.endsWith("\\src\\explore.ts");
       if (!isCliModule) return null;
       const mapped = CLI_ROOT_SUBPATHS[args.path];
       return mapped ? { path: mapped, external: true } : null;
@@ -505,11 +509,15 @@ export type {
   SealedQueriesMap,
   SealedQuerySpec,
   SealedRouteEntry,
+  SealedStaticEntry,
   SealedViewEntry,
   SignManifestAsyncOptions,
   SignManifestOptions,
   StandardJSONSchemaV1,
   StandardSchemaV1,
+  StaticSealBundle,
+  StaticSealedClientOptions,
+  StaticSealedDataset,
   Transport,
   VerifyManifestOptions,
   VerifyManifestSignatureAsyncOptions,
@@ -525,6 +533,10 @@ export declare const verifyManifest: typeof C.verifyManifest;
 export declare const bindSealedParams: typeof C.bindSealedParams;
 export declare const createEndpointTransport: typeof C.createEndpointTransport;
 export declare const createSealedClient: typeof C.createSealedClient;
+export declare const createStaticSealedClient: <M extends C.SealedQueriesMap = C.DynamicSealedQueries>(
+  bundle: C.StaticSealBundle | string,
+  options?: C.StaticSealedClientOptions,
+) => C.SealedClient<M>;
 export declare const createSealedHandler: typeof C.createSealedHandler;
 export declare const encodeCursor: typeof C.encodeCursor;
 export declare const decodeCursor: typeof C.decodeCursor;
@@ -2303,8 +2315,11 @@ export declare const planMvVde: (mvFrame: AnyFrame, options: MvVdeOptions) => Mv
   writeFileSync(
     resolve(DIST, "react.d.ts"),
     `import type {
+  AnalyticalRequest,
   BindValue,
   ExecOptions,
+  ModelDescription,
+  RequestPolicy,
   SealedClient,
   SealedInfiniteQueryConfig,
   SealedInfiniteQueryOptions,
@@ -2395,6 +2410,90 @@ export declare const createSealedResource: {
     opts?: { readonly execOptions?: ExecOptions },
   ): SealedResource<TTable>;
 };
+
+export interface TanStackDbSyncParams<TRow extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>> {
+  readonly begin: () => void;
+  readonly write: (message: { readonly type: "insert" | "update" | "delete"; readonly value: TRow }) => void;
+  readonly commit: () => void;
+  readonly markReady: () => void;
+  readonly truncate?: () => void;
+}
+
+export interface TanStackDbSchemaMeta {
+  readonly source: "sealed" | "semantic";
+  readonly name: string;
+  readonly primaryKey?: readonly string[];
+  readonly columns: readonly {
+    readonly name: string;
+    readonly type?: string;
+    readonly nullable?: boolean;
+  }[];
+  readonly measures?: readonly {
+    readonly name: string;
+    readonly kind?: string;
+    readonly roleKind?: string;
+  }[];
+}
+
+export interface TanStackDbCursorConfig<TTable extends Table = Table> {
+  readonly cursorKeys: readonly string[];
+  readonly initialPageParam: string | null;
+  readonly getNextPageParam: (lastPage: TTable) => string | null;
+}
+
+export interface TanStackDbCollectionOptions<
+  TRow extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>,
+  TTable extends Table = Table,
+> {
+  readonly id: string;
+  readonly queryKey: readonly unknown[];
+  readonly getKey: (item: TRow) => string | number;
+  readonly queryFn: (ctx?: { readonly signal?: AbortSignal }) => Promise<readonly TRow[]>;
+  readonly sync: (params: TanStackDbSyncParams<TRow>) => () => void;
+  readonly cursor?: TanStackDbCursorConfig<TTable>;
+  readonly schema: TanStackDbSchemaMeta;
+  readonly [extra: string]: unknown;
+}
+
+export interface SealedCollectionConfig<TRow extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>> {
+  readonly id?: string;
+  readonly getKey?: ((item: TRow) => string | number) | string | readonly string[];
+  readonly params?: Readonly<Record<string, BindValue>>;
+  readonly cursorKeys?: readonly string[];
+  readonly mapCursorParams?: (cursor: string | null) => Readonly<Record<string, BindValue>> | undefined;
+  readonly initialPageParam?: string | null;
+  readonly maxPages?: number;
+  readonly execOptions?: ExecOptions;
+}
+
+export interface SemanticCollectionSource {
+  describe?(): ModelDescription;
+  request?(req: AnalyticalRequest, policy?: RequestPolicy): { collect(options?: ExecOptions): Promise<Table> };
+  execute?(req: AnalyticalRequest, policy?: RequestPolicy, options?: ExecOptions): Promise<Table>;
+}
+
+export interface SemanticCollectionConfig<TRow extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>> {
+  readonly id?: string;
+  readonly request: AnalyticalRequest;
+  readonly policy?: RequestPolicy;
+  readonly getKey?: ((item: TRow) => string | number) | string | readonly string[];
+  readonly cursorKeys?: readonly string[];
+  readonly maxPages?: number;
+  readonly execOptions?: ExecOptions;
+}
+
+export declare const sealedCollectionOptions: <TRow extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>>(
+  client: SealedQueryRunner,
+  id: string,
+  config?: SealedCollectionConfig<TRow>,
+  opts?: Readonly<Record<string, unknown>>,
+) => TanStackDbCollectionOptions<TRow>;
+
+export declare const semanticCollectionOptions: <TRow extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>>(
+  source: SemanticCollectionSource,
+  config: SemanticCollectionConfig<TRow>,
+  opts?: Readonly<Record<string, unknown>>,
+) => TanStackDbCollectionOptions<TRow>;
 `,
   );
 
@@ -2477,6 +2576,209 @@ export declare function parquetToLocal(source: ParquetSource, options?: ParquetR
 export declare function writeParquet(input: Table | readonly Record<string, unknown>[], options?: ParquetWriteOptions): Uint8Array;
 `,
   );
+
+  // 17. `chdf/mosaic` (self-contained .d.ts with zero external dependencies)
+  writeFileSync(
+    resolve(DIST, "mosaic.d.ts"),
+    `import type {
+  AnalyticalRequest,
+  BindValue,
+  CatalogSnapshot,
+  Connection,
+  Frame,
+  LocalFrame,
+  Measure,
+  RequestPolicy,
+  SealedClient,
+  SemanticModel,
+  Table,
+  ValidatedAnalyticalRequest,
+  WhereExpr,
+} from "./contracts.js";
+
+export interface MosaicArrowTableLike {
+  readonly numRows: number;
+  readonly numCols: number;
+  readonly columns: readonly { readonly name: string; readonly typeText: string }[];
+  getChild?(name: string): unknown;
+  toArray(): readonly Readonly<Record<string, unknown>>[];
+  toIPC?(): Uint8Array;
+}
+
+export type MosaicAggOp = "sum" | "mean" | "avg" | "min" | "max" | "count" | "first" | "last" | "ratio";
+
+export interface MosaicQuery {
+  readonly type?: "arrow" | "json" | "exec";
+  readonly sql?: string;
+  readonly filter?: readonly WhereExpr[] | Readonly<Record<string, unknown>>;
+  readonly groupBy?: readonly string[];
+  readonly measures?: readonly (string | { readonly name: string; readonly agg?: MosaicAggOp; readonly column?: string })[];
+  readonly orderBy?: readonly (string | { readonly by: string; readonly dir?: "asc" | "desc" })[];
+  readonly limit?: number;
+  readonly offset?: number;
+  readonly arrowFormat?: "ipc" | "table";
+  readonly [extra: string]: unknown;
+}
+
+export interface MosaicConnector {
+  query(query: MosaicQuery): Promise<unknown>;
+}
+
+export type HybridMeasureKind = "additive" | "ratio" | "snapshot" | "nonAdditive";
+
+export interface HybridPreaggMeasureSpec {
+  readonly name: string;
+  readonly column?: string;
+  readonly kind: HybridMeasureKind;
+  readonly numerator?: string;
+  readonly denominator?: string;
+  readonly scale?: number;
+  readonly entityKey?: readonly string[];
+  readonly unit?: string;
+  readonly reason?: string;
+}
+
+export interface HybridPreaggBinSpec {
+  readonly column: string;
+  readonly alias?: string;
+  readonly interval?: string;
+  readonly step?: number;
+}
+
+export type HybridPreaggSource =
+  | Connection<any>
+  | SealedClient<any>
+  | LocalFrame<any>
+  | Table<any>
+  | readonly Readonly<Record<string, unknown>>[]
+  | { readonly frame: Frame<any> };
+
+export interface HybridPreaggOptions {
+  readonly table?: string;
+  readonly queryId?: string;
+  readonly params?: Readonly<Record<string, BindValue>>;
+  readonly dimensions?: readonly (string | HybridPreaggBinSpec)[];
+  readonly measures?: readonly HybridPreaggMeasureSpec[] | Readonly<Record<string, HybridMeasureKind | Omit<HybridPreaggMeasureSpec, "name"> | Measure>>;
+  readonly timeColumn?: string;
+  readonly where?: readonly WhereExpr[];
+  readonly maxCubeRows?: number;
+  readonly arrowFormat?: "ipc" | "table";
+}
+
+export interface HybridPreaggStats {
+  readonly remoteQueries: number;
+  readonly localQueries: number;
+  readonly lastLocalMs: number;
+  readonly cubeRows: number;
+  readonly hydrated: boolean;
+}
+
+export interface HybridPreaggCubeMeta {
+  readonly numRows: number;
+  readonly dimensions: readonly string[];
+  readonly measures: Readonly<Record<string, HybridPreaggMeasureSpec>>;
+  readonly timeColumn?: string;
+  readonly hydratedAt: string;
+  readonly sourceSql?: string;
+  readonly queryCount: number;
+}
+
+export interface HybridPreaggConnector extends MosaicConnector {
+  readonly measureMeta: Readonly<Record<string, HybridPreaggMeasureSpec>>;
+  readonly localFrame: () => LocalFrame<any> | undefined;
+  hydrate(): Promise<HybridPreaggCubeMeta>;
+  refresh(): Promise<HybridPreaggCubeMeta>;
+  cube(): HybridPreaggCubeMeta | undefined;
+  stats(): HybridPreaggStats;
+  reset(): void;
+}
+
+export type ExploreTab = "explorer" | "metrics" | "code" | "ops";
+
+export interface ExploreMigrationInfo {
+  readonly statements: readonly string[];
+  readonly blocked?: readonly { readonly target: string; readonly reason: string }[];
+  readonly advisories?: readonly { readonly target: string; readonly reason: string }[];
+  readonly summary?: string;
+}
+
+export interface ExploreOpsInfo {
+  readonly tables?: readonly {
+    readonly database: string;
+    readonly table: string;
+    readonly engine?: string;
+    readonly columns: number;
+    readonly sortingKey?: readonly string[];
+  }[];
+  readonly migrations?: ExploreMigrationInfo;
+  readonly stats?: Readonly<Record<string, unknown>>;
+}
+
+export interface ExploreTableDataset {
+  readonly name: string;
+  readonly rows: readonly Readonly<Record<string, unknown>>[];
+  readonly columns?: readonly { readonly name: string; readonly type?: string }[];
+  readonly dimensions?: readonly string[];
+  readonly measures?: readonly HybridPreaggMeasureSpec[];
+  readonly timeColumn?: string;
+  readonly sql?: string;
+  readonly dsl?: string;
+  readonly sealSnippet?: string;
+}
+
+export type ExploreSource =
+  | HybridPreaggConnector
+  | Connection<any>
+  | SealedClient<any>
+  | LocalFrame<any>
+  | Table<any>
+  | readonly Readonly<Record<string, unknown>>[]
+  | {
+      readonly connector?: HybridPreaggConnector;
+      readonly tables?: readonly ExploreTableDataset[];
+      readonly model?: SemanticModel<any, any>;
+      readonly catalog?: CatalogSnapshot;
+      readonly ops?: ExploreOpsInfo;
+      readonly sealedClient?: SealedClient<any>;
+      readonly queries?: Readonly<Record<string, string>>;
+    };
+
+export interface ExploreHandlerOptions {
+  readonly title?: string;
+  readonly initialTab?: ExploreTab;
+  readonly basePath?: string;
+  readonly table?: string;
+  readonly dimensions?: readonly string[];
+  readonly measures?: readonly HybridPreaggMeasureSpec[];
+  readonly timeColumn?: string;
+  readonly policy?: RequestPolicy;
+  readonly ops?: ExploreOpsInfo;
+  readonly catalog?: CatalogSnapshot;
+  readonly cors?: boolean;
+  readonly maxRows?: number;
+  readonly dslSnippet?: string;
+  readonly sqlSnippet?: string;
+  readonly sealSnippet?: string;
+}
+
+export declare const createHybridPreaggConnector: (
+  source: HybridPreaggSource,
+  options?: HybridPreaggOptions,
+) => HybridPreaggConnector;
+
+export declare const requestToSearchParams: (req: AnalyticalRequest) => URLSearchParams;
+
+export declare const searchParamsToRequest: {
+  (params: URLSearchParams | string | Readonly<Record<string, string | readonly string[]>>, model: SemanticModel<any, any>, policy?: RequestPolicy): ValidatedAnalyticalRequest;
+  (params: URLSearchParams | string | Readonly<Record<string, string | readonly string[]>>, model?: undefined, policy?: RequestPolicy): AnalyticalRequest;
+};
+
+export declare const createExploreHandler: (
+  source: ExploreSource,
+  options?: ExploreHandlerOptions,
+) => (req: Request) => Promise<Response>;
+`,
+  );
 }
 
 const SEALED_FORBIDDEN_COMPILER = [
@@ -2525,6 +2827,7 @@ export async function buildDist(): Promise<{
       ddl: resolve(ROOT, "src/ddl.ts"),
       react: resolve(ROOT, "src/react.ts"),
       parquet: resolve(ROOT, "src/parquet.ts"),
+      mosaic: resolve(ROOT, "src/mosaic.ts"),
       cli: resolve(ROOT, "src/cli.ts"),
     },
     outdir: DIST,
@@ -2700,6 +3003,19 @@ export async function buildDist(): Promise<{
   }
   if (badParquetArrow.length > 0) {
     throw new Error(`dist/parquet.js pulled in Arrow/Flechette modules: ${badParquetArrow.join(", ")}`);
+  }
+
+  const mosaicGraph = walkGraph("dist/mosaic.js");
+  const badMosaicNode = [...mosaicGraph.externals].filter((p) => p.startsWith("node:"));
+  const badMosaicArrow = [
+    ...[...mosaicGraph.inputs].filter((inp) => inp.endsWith("src/arrow.ts") || /flechette/i.test(inp)),
+    ...[...mosaicGraph.externals].filter((p) => p === "./arrow.js" || /arrow|flechette/i.test(p)),
+  ];
+  if (badMosaicNode.length > 0) {
+    throw new Error(`dist/mosaic.js pulled in Node built-ins: ${badMosaicNode.join(", ")}`);
+  }
+  if (badMosaicArrow.length > 0) {
+    throw new Error(`dist/mosaic.js pulled in Arrow/Flechette modules: ${badMosaicArrow.join(", ")}`);
   }
 
   return { files: Object.keys(outputs), sealedCompilerFree, sealedArrowFree };
@@ -3461,6 +3777,7 @@ try {
   const arrow = await import(distBase + "arrow.js");
   const io = await import(distBase + "io.js");
   const parquet = await import(distBase + "parquet.js");
+  const mosaic = await import(distBase + "mosaic.js");
 
   const frame = chdf.tableRef("edge", "events", { id: chdf.t.UInt64, px: chdf.t.Float64 })
     .final()
@@ -3544,6 +3861,31 @@ try {
   if (badRes.status !== 404) throw new Error("Expected 404 from createSealedHandler on unknown route");
   const okRes = await handler(new Request("https://app.example.invalid" + verified.queries[0].route + "?minPx=10", { method: "GET" }));
   if (okRes.status !== 200) throw new Error("Expected 200 from createSealedHandler on valid sealed route, got " + okRes.status);
+
+  const staticOut = sealMod.seal(
+    { edge_static: frame.select("id", "px") },
+    { target: "static", staticData: { edge_static: [{ id: "1", px: 42 }] }, signKey: "edge-static-secret", signKeyId: "sk1" },
+  );
+  const staticCli = sealed.createStaticSealedClient(staticOut.staticBundle, { verifyKey: "edge-static-secret", keyId: "sk1" });
+  const staticTbl = await staticCli.run("edge_static");
+  if (staticTbl.numRows !== 1) throw new Error("Expected 1 row from createStaticSealedClient in edge smoke test");
+
+  const mConn = mosaic.createHybridPreaggConnector([{ sym: "SPY", px: 500, num: 100, den: 2 }], {
+    dimensions: ["sym"],
+    measures: { px: "additive", rate: { kind: "ratio", numerator: "num", denominator: "den" } },
+  });
+  const mRows = await mConn.query({ type: "json", groupBy: ["sym"], measures: ["px", "rate"] });
+  if (!Array.isArray(mRows) || mRows.length !== 1 || mRows[0].rate !== 50) {
+    throw new Error("Mosaic hybrid pre-agg ratio calculation mismatch in edge smoke test");
+  }
+  const sp = mosaic.requestToSearchParams({ from: "events", by: ["sym"], limit: 10 });
+  const reqBack = mosaic.searchParamsToRequest(sp);
+  if (reqBack.from !== "events" || reqBack.limit !== 10) throw new Error("URL state round-trip mismatch in edge smoke test");
+  const exploreHandler = mosaic.createExploreHandler([{ sym: "SPY", px: 500 }], { title: "Edge Explore" });
+  const exploreRes = await exploreHandler(new Request("https://app.example.invalid/"));
+  if (exploreRes.status !== 200 || !(await exploreRes.text()).includes("Edge Explore")) {
+    throw new Error("createExploreHandler HTML response failed in edge smoke test");
+  }
 } catch (err) {
   origStderr(String(err?.stack ?? err) + "\\n");
   origExit(1);

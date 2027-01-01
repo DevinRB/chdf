@@ -16,6 +16,7 @@ import { getArrowCodec } from "./codec.ts";
 import { buildConnection, connectImpl as connect, connectionSnapshot, connectionTransport, frameTransport } from "./connect.ts";
 import { executeDdlStatements, planMigration, seedCatalog, snapshotToDdl } from "./ddl.ts";
 import { startDevServer } from "./dev.ts";
+import { startExploreServer } from "./explore.ts";
 import { ChdfError, fail, nearest } from "./errors.ts";
 import { Ex, ago, agoDate, all, any, ascSpec as asc, coalesce, concat, concatWs, count, descSpec as desc, greatest, least, literal as lit, now, nthValue, param, ranking, when, windowFunnel, windowSpec as window } from "./expr.ts";
 import { INSPECT, attachCompiledDisplay, formatHumanCount, formatSql, formatTablePreview } from "./format.ts";
@@ -177,7 +178,7 @@ const ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
   diff: ["help", "fail-on-diff", "json"],
   migrate: ["help", "from", "to", "url", "local", "path", "db", "databases", "apply", "allow-destructive", "json", ...AUTH_FLAGS],
   seed: ["help", "catalog", "url", "local", "path", "database", "db", "dry-run", "json", ...AUTH_FLAGS],
-  seal: ["help", "target", "snapshot", "out", "types", "type-name", "contracts", "no-docs", "format", "view-db", "view-definer", "reader-role", "mv-db", "server-param", "now", "allow-raw", "allow-unsafe-static-keys", "public-origin", "acknowledge-count-disclosure", "require-causal", "no-assumptions", "fail-on-advisory", "strip-governance", "prune", "sign-key-env", "sign-ed25519-env", "sign-algorithm", "sign-key-id", "json"],
+  seal: ["help", "target", "snapshot", "out", "types", "type-name", "contracts", "no-docs", "format", "static-data", "static-format", "url", "local", "path", "view-db", "view-definer", "reader-role", "mv-db", "server-param", "now", "allow-raw", "allow-unsafe-static-keys", "public-origin", "acknowledge-count-disclosure", "require-causal", "no-assumptions", "fail-on-advisory", "strip-governance", "prune", "sign-key-env", "sign-ed25519-env", "sign-algorithm", "sign-key-id", "json", ...AUTH_FLAGS],
   check: ["help", "snapshot", "now", "require-causal", "no-assumptions", "fail-on-advisory", "json"],
   head: ["help", "url", "local", "path", ...SOURCE_FLAGS, "table", "snapshot", "db", "databases", "columns", "limit", "max-width", "json", "csv", "ndjson", ...AUTH_FLAGS],
   run: ["help", "export", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "db", "databases", "param", "limit", "max-width", "now", "sql", "dry-run", "json", "csv", "ndjson", "arrow", ...AUTH_FLAGS],
@@ -188,6 +189,8 @@ const ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
   top: ["help", "url", "local", "path", "table", "window", "limit", "by", "chdf-only", "sealed", "max-width", "json", ...AUTH_FLAGS],
   audit: ["help", "url", "local", "path", "database", "db", "warn-parts", "limit", "max-width", "json", ...AUTH_FLAGS],
   dev: ["help", "port", "host", "url", "path", "ddl", "seed", "queries", "snapshot", "mcp", "no-watch", "guard", ...AUTH_FLAGS],
+  explore: ["help", "port", "host", "title", "tab", "url", "local", "path", "file", "bundle", "snapshot", "ddl", "table", "limit", ...AUTH_FLAGS],
+  studio: ["help", "port", "host", "title", "tab", "url", "local", "path", "file", "bundle", "snapshot", "ddl", "table", "limit", ...AUTH_FLAGS],
 };
 
 const SHORT_FLAGS: Readonly<Record<string, string>> = {
@@ -1785,14 +1788,15 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
     "  chdf diff ./catalog.prev.json ./catalog.json --fail-on-diff --json",
   ].join("\n"),
   seal: [
-    "Usage: chdf seal <module> --target <t1,t2,...> [--snapshot <catalog.json>] [--out <dir>] [--types <sealed.d.ts>] [--type-name <name>] [--contracts <pkg>] [--no-docs] [--format <row_binary|arrow|negotiated>] [--view-db <db>] [--view-definer <role>] [--reader-role <role>] [--mv-db <db>] [--server-param <name,...>] [--now <iso>] [--strip-governance] [--sign-key-env <VAR> | --sign-ed25519-env <VAR>] [--sign-algorithm <hmac-sha256|ed25519>] [--sign-key-id <id>] [--prune <deployed.json>] [--allow-raw] [--allow-unsafe-static-keys] [--public-origin] [--acknowledge-count-disclosure] [--require-causal] [--no-assumptions] [--fail-on-advisory] [--json]",
+    "Usage: chdf seal <module> --target <t1,t2,...> [--snapshot <catalog.json>] [--out <dir>] [--types <sealed.d.ts>] [--type-name <name>] [--contracts <pkg>] [--no-docs] [--format <row_binary|arrow|negotiated>] [--static-data <data.json>] [--static-format <json|arrow>] [--url <url> | --local [--path <dir>]] [--view-db <db>] [--view-definer <role>] [--reader-role <role>] [--mv-db <db>] [--server-param <name,...>] [--now <iso>] [--strip-governance] [--sign-key-env <VAR> | --sign-ed25519-env <VAR>] [--sign-algorithm <hmac-sha256|ed25519>] [--sign-key-id <id>] [--prune <deployed.json>] [--allow-raw] [--allow-unsafe-static-keys] [--public-origin] [--acknowledge-count-disclosure] [--require-causal] [--no-assumptions] [--fail-on-advisory] [--json]",
     "",
     "Freeze exported query frames into a content-addressed `manifest.json` (plus optional",
     "typed `.d.ts` manifest contracts via `--types`, detached HMAC/Ed25519 signature",
-    "`manifest.sig`, and multi-target server execution artifacts without clobbering `manifest.json`).",
+    "`manifest.sig`, static bundles via `--target static`, and multi-target server execution artifacts without clobbering `manifest.json`).",
     "",
     "Examples:",
     "  chdf seal ./queries.ts --target endpoints --snapshot ./catalog.json --out ./sealed --types ./sealed/queries.d.ts",
+    "  chdf seal ./queries.ts --target static --static-data ./data.json --out ./dist-static",
     "  chdf seal ./queries.ts --target endpoints,mv --snapshot ./catalog.json --mv-db chdf_mv --out ./sealed",
     "  chdf seal ./queries.ts --target endpoints --sign-ed25519-env CHDF_ED25519_KEY --sign-key-id k1 --out ./sealed --json",
   ].join("\n"),
@@ -1972,6 +1976,19 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
     "  chdf seed --catalog ./catalog.json --local --path ./dev.chdb",
     "  chdf seed --catalog ./catalog.json --url http://127.0.0.1:8123 --database local_twin",
   ].join("\n"),
+  explore: [
+    "Usage: chdf explore [--port 8125] [--host 127.0.0.1] [--url <url> | --local [--path <dir>] | --file <path> | --bundle <static-bundle.json>] [--table <db.table>] [--snapshot <catalog.json>] [--ddl <schema.sql>] [--tab <explorer|metrics|code|ops>] [--title <text>] [--limit <n>]",
+    "",
+    "Launch a zero-CDN, CSP-safe Tufte-slate interactive explorer (Datasette facets,",
+    "Rill KPI cards and inline SVG sparklines respecting Measure.kind, Code & Seal drawer,",
+    "and Drizzle-Studio catalog/migrations tab).",
+  ].join("\n"),
+  studio: [
+    "Usage: chdf studio [--port 8125] [--host 127.0.0.1] [--url <url> | --local [--path <dir>] | --file <path> | --bundle <static-bundle.json>] [--table <db.table>] [--snapshot <catalog.json>] [--ddl <schema.sql>] [--tab <ops|explorer|metrics|code>] [--title <text>] [--limit <n>]",
+    "",
+    "Alias for `chdf explore --tab ops` opening directly on the Drizzle-Studio catalog and",
+    "migrations tab.",
+  ].join("\n"),
 };
 
 const USAGE = [
@@ -1984,7 +2001,7 @@ const USAGE = [
   "  diff     <a.json> <b.json> [--fail-on-diff] [--json]",
   "  migrate  --from <prev.json|url|ddl.sql> --to <next.json|url|ddl.sql> [--apply --url <ch> | --local] [--allow-destructive] [--json]",
   "  seed     --catalog <catalog.json|ddl.sql> [--url <ch-url> | --local [--path <dir>]] [--database <db>] [--dry-run] [--json]",
-  "  seal     <module> --target <handlers|endpoints|views|direct|mv> [--snapshot <catalog.json>] [--out <dir>] [--format <row_binary|arrow|negotiated>] [--mv-db <db>] [--strip-governance] [--sign-key-env <VAR>] [--sign-key-id <id>] [--prune <deployed.json>] [--require-causal] [--no-assumptions] [--fail-on-advisory] [--json]",
+  "  seal     <module> --target <handlers|endpoints|views|direct|mv|static> [--snapshot <catalog.json>] [--out <dir>] [--format <row_binary|arrow|negotiated>] [--static-data <data.json>] [--static-format <json|arrow>] [--mv-db <db>] [--strip-governance] [--sign-key-env <VAR>] [--sign-key-id <id>] [--prune <deployed.json>] [--require-causal] [--no-assumptions] [--fail-on-advisory] [--json]",
   "  check    <module> [--snapshot <catalog.json>] [--now <iso>] [--require-causal] [--no-assumptions] [--fail-on-advisory] [--json]",
   "  doctor   (--url <url> | --local [--path <dir>]) [--json]",
   "  info     [--snapshot <catalog.json> | --url <url> | --local | --file <path>] [--db <d1,d2>] [--table <db.table>] [--json]",
@@ -1994,6 +2011,8 @@ const USAGE = [
   "  query    <expr|module> [--file <path> | --url <url> | --local] [--catalog <catalog.json>] [--format <table|markdown|csv|json|sql>] [--param <k=v> ...] [--limit <n>] [--now <iso>]",
   "  repl     [--file <path> | --url <url> | --local] [--catalog <catalog.json>] [--db <d1,d2>]",
   "  dev      [--port 8124] [--host 127.0.0.1] [--url <remote>] [--ddl <schema.sql>] [--seed <file>] [--queries <queries.ts>] [--mcp] [--no-watch] [--guard]",
+  "  explore  [--port 8125] [--host 127.0.0.1] [--url <url> | --local | --file <path> | --bundle <static-bundle.json>] [--table <db.table>] [--snapshot <catalog.json>] [--ddl <schema.sql>] [--tab <tab>]",
+  "  studio   [--port 8125] [--host 127.0.0.1] [--url <url> | --local | --file <path> | --bundle <static-bundle.json>] [--table <db.table>] [--snapshot <catalog.json>] [--ddl <schema.sql>]",
   "  mcp      [--url <url> | --local | --file <path>] [--snapshot <catalog.json>] [--model <module>] [--manifest <manifest.json>] [--allow-safe-plans] [--max-scan-rows <n>] [--max-scan-bytes <n>] [--max-rows <n>] [--require-causal]",
   "  explain  <module> [export] [--export <name>] [--mode <plan|pipeline|ast|syntax|estimate>] [--indexes] [--url <url> | --local | --file <path>] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--json]",
   "  top      (--url <url> | --local [--path <dir>]) [--sealed] [--window 1h] [--limit 20] [--by hash|chdf|user] [--chdf-only] [--json]",
@@ -3072,7 +3091,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           targetList.push(item as SealTarget);
         }
       }
-      if (!targetList.length) fail("E-TYPE", "chdf seal requires --target <handlers|endpoints|views|direct|mv>.");
+      if (!targetList.length) fail("E-TYPE", "chdf seal requires --target <handlers|endpoints|views|direct|mv|static>.");
       const sealTypeName = strFlag(flags, "type-name");
       if (sealTypeName !== undefined && !isValidTsTypeName(sealTypeName)) {
         fail("E-TYPE", `Invalid --type-name ${JSON.stringify(sealTypeName)}; must be a valid non-reserved TypeScript identifier.`);
@@ -3119,6 +3138,40 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const snapshot = resolvedSnap ? loadCliSnapshot(resolvedSnap) : undefined;
       const { queries, parameterOptions } = await loadQueryModule(entryPath);
       const formatFlag = strFlag(flags, "format") as "row_binary" | "arrow" | "negotiated" | undefined;
+      const staticFormatFlag = strFlag(flags, "static-format") as "json" | "arrow" | undefined;
+      if (staticFormatFlag !== undefined && staticFormatFlag !== "json" && staticFormatFlag !== "arrow") {
+        fail("E-TYPE", `chdf seal --static-format must be "json" or "arrow", got ${JSON.stringify(staticFormatFlag)}.`);
+      }
+      const staticDataFlag = strFlag(flags, "static-data");
+      let staticData: Record<string, readonly Readonly<Record<string, unknown>>[] | Table | Uint8Array> | undefined;
+      if (staticDataFlag) {
+        const parsedData = JSON.parse(readFileSync(resolve(staticDataFlag), "utf8")) as unknown;
+        if (!parsedData || typeof parsedData !== "object" || Array.isArray(parsedData)) {
+          fail("E-TYPE", `chdf seal --static-data expects ${JSON.stringify(staticDataFlag)} to be a JSON object keyed by query alias.`);
+        }
+        staticData = parsedData as Record<string, readonly Readonly<Record<string, unknown>>[]>;
+      } else if (targetList.includes("static") && (strFlag(flags, "url") || flags["local"] === true)) {
+        const explicitLocal = flags["local"] === true;
+        const url = strFlag(flags, "url");
+        const auth = await authFromFlags(flags, io);
+        const conn = explicitLocal
+          ? await connectLocal({ path: chdbPathFromFlags(flags, url) })
+          : await connect({ url: url!, ...(auth ? { auth } : {}) });
+        try {
+          const cat = snapshot ? catalog(snapshot) : conn;
+          staticData = {};
+          for (const [alias, qItem] of Object.entries(queries)) {
+            const frame = typeof qItem === "function" ? qItem(cat as never) : qItem;
+            if (!isFrame(frame)) continue;
+            const compiled = frame.sql();
+            if (compiled.unbound.length > 0) continue;
+            const tbl = await (frame instanceof Fr ? conn.attach(frame as never) : conn.frame((frame as { toIR(): unknown }).toIR() as never)).collect();
+            staticData[alias] = staticFormatFlag === "arrow" ? tbl : (tbl.toSerializableRows({ bigintAsString: "always" }) as readonly Readonly<Record<string, unknown>>[]);
+          }
+        } finally {
+          await conn.disconnect().catch(() => {});
+        }
+      }
       const rawServerParams = multiStrFlag(multiFlags, "server-param");
       const serverParams = rawServerParams
         .flatMap((raw) => raw.split(","))
@@ -3146,6 +3199,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         ...(flags["no-assumptions"] === true ? { noAssumptions: true } : {}),
         ...(flags["fail-on-advisory"] === true ? { failOnAdvisory: true } : {}),
         ...(formatFlag ? { format: formatFlag } : {}),
+        ...(staticData !== undefined ? { staticData } : {}),
+        ...(staticFormatFlag !== undefined ? { staticFormat: staticFormatFlag } : {}),
         ...(stripGovernance ? { stripGovernance: true } : {}),
         ...(hmacSignKey !== undefined ? { signKey: hmacSignKey } : {}),
         ...(hmacSignKey !== undefined && signKeyId !== undefined ? { signKeyId } : {}),
@@ -3167,12 +3222,27 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       if (output.artifacts) {
         for (const [fileName, content] of Object.entries(output.artifacts)) {
           const p = resolve(outDir, fileName);
+          mkdirSync(dirname(p), { recursive: true });
           writeFileSync(p, content, "utf8");
           written.push(p);
+          if (fileName.endsWith(".arrow.b64")) {
+            const rawArrowPath = resolve(outDir, fileName.slice(0, -4));
+            writeFileSync(rawArrowPath, Buffer.from(content, "base64"));
+            written.push(rawArrowPath);
+          }
         }
       } else {
         const singleTarget = targetList[0]!;
-        const artifactFile = singleTarget === "handlers" ? "handlers.xml" : singleTarget === "endpoints" ? "endpoints.json" : singleTarget === "views" ? "views.sql" : "direct.sql";
+        const artifactFile =
+          singleTarget === "handlers"
+            ? "handlers.xml"
+            : singleTarget === "endpoints"
+              ? "endpoints.json"
+              : singleTarget === "views"
+                ? "views.sql"
+                : singleTarget === "static"
+                  ? "static-bundle.json"
+                  : "direct.sql";
         const artifactPath = resolve(outDir, artifactFile);
         writeFileSync(artifactPath, output.serverArtifact, "utf8");
         written.push(artifactPath);
@@ -4772,6 +4842,60 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         ...(io.signal ? { signal: io.signal } : {}),
         log: (m) => io.stdout(m),
         logError: (m) => io.stderr(m),
+      });
+      if (io.signal?.aborted) {
+        await handle.close();
+        return 0;
+      }
+      await new Promise<void>((resolveStop) => {
+        const finish = (): void => {
+          io.signal?.removeEventListener("abort", finish);
+          process.removeListener("SIGINT", finish);
+          process.removeListener("SIGTERM", finish);
+          resolveStop();
+        };
+        io.signal?.addEventListener("abort", finish, { once: true });
+        process.once("SIGINT", finish);
+        process.once("SIGTERM", finish);
+      });
+      await handle.close();
+      return 0;
+    }
+
+    if (cmd === "explore" || cmd === "studio") {
+      if (positional.length > 0) {
+        fail("E-TYPE", `chdf ${cmd} does not take positional arguments (got ${JSON.stringify(positional[0])}).`, {
+          suggestion: `Run "chdf ${cmd} --help" to see supported options.`,
+        });
+      }
+      const port = parseNonNegIntFlag(flags, "port", 8125, cmd);
+      if (port > 65_535) fail("E-TYPE", `chdf ${cmd} --port must be in 0..65535, got ${port}.`);
+      const host = strFlag(flags, "host") ?? "127.0.0.1";
+      const url = strFlag(flags, "url") ?? (flags["local"] ? undefined : process.env["CHDF_URL"]);
+      const auth = await authFromFlags(flags, io);
+      const tabFlag = strFlag(flags, "tab");
+      if (tabFlag !== undefined && tabFlag !== "explorer" && tabFlag !== "metrics" && tabFlag !== "code" && tabFlag !== "ops") {
+        fail("E-TYPE", `chdf ${cmd} --tab must be "explorer", "metrics", "code", or "ops", got ${JSON.stringify(tabFlag)}.`);
+      }
+      const limitFlag = flags["limit"] !== undefined ? parseNonNegIntFlag(flags, "limit", 500, cmd) : undefined;
+      const handle = await startExploreServer({
+        port,
+        host,
+        mode: cmd,
+        ...(tabFlag ? { initialTab: tabFlag } : {}),
+        ...(strFlag(flags, "title") ? { title: strFlag(flags, "title")! } : {}),
+        ...(url ? { url } : {}),
+        ...(auth ? { auth } : {}),
+        ...(flags["local"] === true ? { local: true } : {}),
+        ...(strFlag(flags, "path") ? { path: strFlag(flags, "path")! } : {}),
+        ...(strFlag(flags, "file") ? { file: strFlag(flags, "file")! } : {}),
+        ...(strFlag(flags, "bundle") ? { bundle: strFlag(flags, "bundle")! } : {}),
+        ...(strFlag(flags, "snapshot") ? { snapshot: strFlag(flags, "snapshot")! } : {}),
+        ...(strFlag(flags, "ddl") ? { ddl: strFlag(flags, "ddl")! } : {}),
+        ...(strFlag(flags, "table") ? { table: strFlag(flags, "table")! } : {}),
+        ...(limitFlag !== undefined ? { maxRows: limitFlag } : {}),
+        ...(io.signal ? { signal: io.signal } : {}),
+        log: (m) => io.stdout(m),
       });
       if (io.signal?.aborted) {
         await handle.close();

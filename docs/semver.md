@@ -45,6 +45,7 @@ The following entry points remain **`0.x`-style experimental** in `1.0.0`. Minor
 - **Schema-as-code DDL, migrations & catalog seeding:** `@chdf/chdf/ddl`
 - **Zero-dependency React / TanStack Query / SWR adapters:** `@chdf/chdf/react`
 - **Pure-JS Parquet reader/writer & HTTP Range pruning:** `@chdf/chdf/parquet`
+- **Mosaic hybrid pre-agg connector, URL state & zero-CDN Explore UI:** `@chdf/chdf/mosaic`
 
 ---
 

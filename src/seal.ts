@@ -17,19 +17,25 @@ import type {
   SealedDirectEntry,
   SealedGovernance,
   SealedRouteEntry,
+  SealedStaticEntry,
   SealedTypesOptions,
   SealedViewEntry,
   SealableQuery,
+  SealManifest,
   SealManifestInput,
   SealOptions,
   SealOutput,
   SealTarget,
   SealTargetOutput,
+  StaticSealBundle,
+  StaticSealedDataset,
+  Table,
   TableInfo,
 } from "../spec/contracts.ts";
 import { catalog, versionOf } from "./catalog.ts";
 import { causalCheckOptions } from "./causal.ts";
 import { paramName } from "./classify.ts";
+import { getArrowCodec } from "./codec.ts";
 import { parseDtype } from "./dtype.ts";
 import { ChdfError, fail, notYet } from "./errors.ts";
 import { approximateColumns } from "./evidence.ts";
@@ -102,12 +108,15 @@ export type {
   PlanDiffResult,
   PlanLineage,
   SealableQuery,
+  SealedStaticEntry,
   SealedTypesOptions,
   SealManifestInput,
   SealOptions,
   SealOutput,
   SealTarget,
   SealTargetOutput,
+  StaticSealBundle,
+  StaticSealedDataset,
   TableDiffConnection,
   TableDiffOptions,
   TableDiffResult,
@@ -117,7 +126,7 @@ export type {
 
 type SingleSealOptions = Omit<SealOptions, "target" | "targets"> & { readonly target: SealTarget };
 
-const TARGETS: readonly SealTarget[] = ["endpoints", "handlers", "views", "direct", "mv"];
+const TARGETS: readonly SealTarget[] = ["endpoints", "handlers", "views", "direct", "mv", "static"];
 const FORMATS = new Set(["row_binary", "arrow", "negotiated"]);
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const GUARDED_OPTIONAL_RE = /\{_chdf_set_[A-Za-z0-9_]+:UInt8\}\s*=\s*1|\(\(\{_chdf_set_[A-Za-z0-9_]+:UInt8\}\s*=\s*0\s+AND\s+\{_chdf_set_/;
@@ -616,11 +625,127 @@ function renderServerArtifact(
   ].join("\n");
 }
 
+const B64_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+function encodeBase64(bytes: Uint8Array): string {
+  let out = "";
+  const n = bytes.length;
+  for (let i = 0; i < n; i += 3) {
+    const b0 = bytes[i]!;
+    const b1 = i + 1 < n ? bytes[i + 1]! : 0;
+    const b2 = i + 2 < n ? bytes[i + 2]! : 0;
+    out += B64_ALPHA[b0 >>> 2]!;
+    out += B64_ALPHA[((b0 & 3) << 4) | (b1 >>> 4)]!;
+    out += i + 1 < n ? B64_ALPHA[((b1 & 15) << 2) | (b2 >>> 6)]! : "=";
+    out += i + 2 < n ? B64_ALPHA[b2 & 63]! : "=";
+  }
+  return out;
+}
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === null || Object.getPrototypeOf(proto) === null;
+}
+
+function canonicalStaticJson(value: unknown, depth = 0): string {
+  if (depth > 64) fail("E-MANIFEST", "Static bundle payload exceeds maximum nesting depth.");
+  if (value === null || typeof value === "boolean" || typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) fail("E-MANIFEST", "Static bundle payload contains a non-finite number.");
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) return `[${value.map((el) => canonicalStaticJson(el, depth + 1)).join(",")}]`;
+  if (isPlainRecord(value)) {
+    const keys = Object.keys(value).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const parts: string[] = [];
+    for (const k of keys) {
+      if (FORBIDDEN_KEYS.has(k)) fail("E-MANIFEST", `Forbidden key ${JSON.stringify(k)} in static bundle payload.`);
+      const v = value[k];
+      if (v !== undefined) parts.push(`${JSON.stringify(k)}:${canonicalStaticJson(v, depth + 1)}`);
+    }
+    return `{${parts.join(",")}}`;
+  }
+  fail("E-MANIFEST", "Static bundle payload contains an unsupported non-JSON value.");
+}
+
+function serializeStaticDatasets(
+  records: readonly CompiledSealRecord[],
+  options: SingleSealOptions,
+): {
+  readonly datasets: Readonly<Record<string, StaticSealedDataset>>;
+  readonly rowCounts: ReadonlyMap<string, number>;
+  readonly formats: ReadonlyMap<string, "json" | "arrow">;
+  readonly artifacts: Record<string, string>;
+} {
+  const defaultFormat: "json" | "arrow" = options.staticFormat ?? "json";
+  if (defaultFormat !== "json" && defaultFormat !== "arrow") {
+    fail("E-TYPE", `seal({ staticFormat }) must be "json" or "arrow", got ${JSON.stringify(options.staticFormat)}.`);
+  }
+  const rawMap = options.staticData;
+  if (rawMap !== undefined && !isPlainRecord(rawMap)) {
+    fail("E-TYPE", "seal({ staticData }) must be a plain object keyed by query alias.");
+  }
+  const datasets: Record<string, StaticSealedDataset> = {};
+  const rowCounts = new Map<string, number>();
+  const formats = new Map<string, "json" | "arrow">();
+  const artifacts: Record<string, string> = {};
+
+  for (const r of records) {
+    const raw = rawMap && Object.prototype.hasOwnProperty.call(rawMap, r.alias) ? rawMap[r.alias] : undefined;
+    if (raw === undefined) {
+      formats.set(r.hash, defaultFormat);
+      continue;
+    }
+    if (raw instanceof Uint8Array) {
+      const b64 = encodeBase64(raw);
+      datasets[r.hash] = Object.freeze({ format: "arrow" as const, encoding: "base64" as const, data: b64 });
+      formats.set(r.hash, "arrow");
+      artifacts[`data/${r.hash}.arrow.b64`] = b64;
+      continue;
+    }
+    const isTableLike = !Array.isArray(raw) && raw !== null && typeof raw === "object" && typeof (raw as Table).toSerializableRows === "function";
+    if (defaultFormat === "arrow" && isTableLike) {
+      const arrow = getArrowCodec();
+      if (!arrow) {
+        fail("E-CAPABILITY", 'seal({ staticFormat: "arrow" }) with a Table requires @chdf/chdf/arrow to be imported.');
+      }
+      const bytes = arrow.encode(raw as Table);
+      const b64 = encodeBase64(bytes);
+      datasets[r.hash] = Object.freeze({ format: "arrow" as const, encoding: "base64" as const, data: b64 });
+      rowCounts.set(r.hash, (raw as Table).numRows);
+      formats.set(r.hash, "arrow");
+      artifacts[`data/${r.hash}.arrow.b64`] = b64;
+      continue;
+    }
+    let rows: readonly Readonly<Record<string, unknown>>[];
+    if (isTableLike) {
+      rows = (raw as Table).toSerializableRows({ bigintAsString: "always" }) as readonly Readonly<Record<string, unknown>>[];
+    } else if (Array.isArray(raw)) {
+      rows = raw.map((item) => {
+        if (!isPlainRecord(item)) fail("E-TYPE", `staticData[${JSON.stringify(r.alias)}] rows must be plain objects.`);
+        return Object.freeze(
+          JSON.parse(JSON.stringify(item, (_k, v) => (typeof v === "bigint" ? v.toString() : v))) as Record<string, unknown>,
+        );
+      });
+    } else {
+      fail("E-TYPE", `staticData[${JSON.stringify(r.alias)}] must be a row array, Table, or Arrow Uint8Array.`);
+    }
+    const frozenRows = Object.freeze(rows);
+    datasets[r.hash] = Object.freeze({ format: "json" as const, rows: frozenRows });
+    rowCounts.set(r.hash, frozenRows.length);
+    formats.set(r.hash, "json");
+    artifacts[`data/${r.hash}.json`] = `${JSON.stringify(frozenRows, null, 2)}\n`;
+  }
+  return { datasets: Object.freeze(datasets), rowCounts, formats, artifacts };
+}
+
 const DEFAULT_ARTIFACT_FILES: Readonly<Record<Exclude<SealTarget, "mv">, string>> = {
   endpoints: "endpoints.json",
   handlers: "handlers.xml",
   views: "views.sql",
   direct: "direct.sql",
+  static: "static-bundle.json",
 };
 
 function resolveServerParams(raw: unknown): ReadonlySet<string> {
@@ -759,6 +884,7 @@ function sealSingleTarget(
   const stripGov = options.stripGovernance === true;
   const viewDb = options.viewDatabase ?? "chdf_views";
   const hasApprox = orderedRecords.some((r) => (r.approximate?.length ?? 0) > 0);
+  const staticPayload = options.target === "static" ? serializeStaticDatasets(orderedRecords, options) : undefined;
   const manifestEntries = orderedRecords.map((r) => {
     const base = {
       hash: r.hash,
@@ -778,6 +904,17 @@ function sealSingleTarget(
     if (options.target === "views") {
       return { ...base, view: { database: viewDb, name: `q_${r.hash}` } } as SealedViewEntry;
     }
+    if (options.target === "static") {
+      const fmt = staticPayload!.formats.get(r.hash) ?? "json";
+      const rc = staticPayload!.rowCounts.get(r.hash);
+      const ext = fmt === "arrow" ? "arrow" : "json";
+      return {
+        ...base,
+        artifact: `data/${r.hash}.${ext}`,
+        format: fmt,
+        ...(rc !== undefined ? { rowCount: rc } : {}),
+      } as SealedStaticEntry;
+    }
     return { ...base, sql: r.sql, settings: r.settings } as SealedDirectEntry;
   });
 
@@ -787,9 +924,6 @@ function sealSingleTarget(
     queries: manifestEntries,
   });
 
-  const artifacts = options.target === "mv" ? renderMvArtifacts(orderedRecords, options) : undefined;
-  const endpoints = options.target === "endpoints" ? buildEndpointSpecs(orderedRecords, options) : undefined;
-  const serverArtifact = artifacts ? artifacts["mv.sql"]! : renderServerArtifact(orderedRecords, options, endpoints);
   const signature =
     options.signKey !== undefined
       ? signManifest(manifest, {
@@ -797,6 +931,35 @@ function sealSingleTarget(
           ...(options.signKeyId !== undefined ? { keyId: options.signKeyId } : {}),
         })
       : undefined;
+
+  let staticBundle: StaticSealBundle | undefined;
+  let artifacts = options.target === "mv" ? renderMvArtifacts(orderedRecords, options) : undefined;
+  if (options.target === "static" && staticPayload) {
+    const bundleHash = sha256Hex(
+      `chdf-static-bundle-v1\n${canonicalStaticJson({ manifest, datasets: staticPayload.datasets })}`,
+    );
+    staticBundle = Object.freeze({
+      bundleVersion: "1.0" as const,
+      manifest: manifest as Extract<SealManifest, { readonly target: "static" }>,
+      datasets: staticPayload.datasets,
+      bundleHash,
+      ...(signature !== undefined ? { signature } : {}),
+      ...(options.now !== undefined ? { generatedAt: options.now } : {}),
+    });
+    const bundleJson = `${JSON.stringify(staticBundle, null, 2)}\n`;
+    artifacts = Object.freeze({
+      "static-bundle.json": bundleJson,
+      ...staticPayload.artifacts,
+    });
+  }
+
+  const endpoints = options.target === "endpoints" ? buildEndpointSpecs(orderedRecords, options) : undefined;
+  const serverArtifact =
+    options.target === "static"
+      ? artifacts!["static-bundle.json"]!
+      : artifacts
+        ? artifacts["mv.sql"]!
+        : renderServerArtifact(orderedRecords, options, endpoints);
   const endpointsSignature =
     endpoints !== undefined && options.signKey !== undefined
       ? signManifest(endpoints, {
@@ -819,6 +982,7 @@ function sealSingleTarget(
     ...(governance !== undefined ? { governance } : {}),
     ...(signature !== undefined ? { signature } : {}),
     ...(endpointsSignature !== undefined ? { endpointsSignature } : {}),
+    ...(staticBundle !== undefined ? { staticBundle } : {}),
     ...(skipped.length > 0 ? { skipped: Object.freeze(skipped) } : {}),
   });
 }
@@ -857,7 +1021,7 @@ function resolveSealTargets(options: SealOptions): { readonly targets: readonly 
 /** Seal exported frames into a verified `SealManifest`, target server artifact(s), and security warnings (§12.2). */
 export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: SealOptions) => SealOutput = /* @__PURE__ */ takes(
   "seal",
-  "2 target targets snapshot catalog parameterOptions serverParams viewDatabase viewDefiner readerRole allowRaw allowUnsafeStaticKeys now publicOrigin acknowledgeCountDisclosure requireCausal noAssumptions failOnAdvisory format stripGovernance signKey signKeyId mvDatabase",
+  "2 target targets snapshot catalog parameterOptions serverParams viewDatabase viewDefiner readerRole allowRaw allowUnsafeStaticKeys now publicOrigin acknowledgeCountDisclosure requireCausal noAssumptions failOnAdvisory format stripGovernance signKey signKeyId mvDatabase staticData staticFormat",
   (queries: Readonly<Record<string, SealableQuery>>, options: SealOptions): SealOutput => {
     const { targets, multiRequested } = resolveSealTargets(options);
     if (options.format !== undefined && !FORMATS.has(options.format)) {

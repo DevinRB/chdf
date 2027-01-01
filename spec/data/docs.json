@@ -1986,6 +1986,41 @@
       "summary": "Pull a validated `CatalogSnapshot` from any Apache Iceberg REST catalog via Bearer, OAuth2, or WebCrypto AWS SigV4 (`@chdf/chdf/sources`, decision 0246).",
       "signature": "pullIcebergRestCatalog({ url, warehouse?, prefix?, namespaces?, database?, auth?, token?, fetch? })",
       "example": "await pullIcebergRestCatalog({ url: \"https://catalog.example.com\", token })"
+    },
+    "createStaticSealedClient": {
+      "summary": "Create a compiler-free, Arrow-free, Node-free `SealedClient` over a `target: \"static\"` bundle with SHA-256 hash and optional signature verification (`@chdf/chdf/sealed`, ADR 0249).",
+      "signature": "createStaticSealedClient(bundle, { baseUrl?, fetch?, headers?, signature?, verifyKey?, publicKey?, keyId?, cache? })",
+      "example": "await createStaticSealedClient(bundle).run(\"summary\")"
+    },
+    "sealedCollectionOptions": {
+      "summary": "Build a zero-dependency structural TanStack DB collection descriptor backed by a `SealedClient` (`@chdf/chdf/react`, ADR 0249).",
+      "signature": "sealedCollectionOptions(client, id, config?, opts?)",
+      "example": "createCollection(sealedCollectionOptions(client, \"orders\", { getKey: \"id\" }))"
+    },
+    "semanticCollectionOptions": {
+      "summary": "Build a zero-dependency structural TanStack DB collection descriptor backed by a `SemanticModel` request (`@chdf/chdf/react`, ADR 0249).",
+      "signature": "semanticCollectionOptions(source, { request, policy?, getKey?, cursorKeys? }, opts?)",
+      "example": "createCollection(semanticCollectionOptions(model, { request: { from: \"orders\", by: [\"sym\"] } }))"
+    },
+    "createHybridPreaggConnector": {
+      "summary": "Create a structural `@uwdata/mosaic-core` connector hydrating one read-only pre-agg cube for sub-ms local cross-filtering with `Measure.kind` safety (`@chdf/chdf/mosaic`, ADR 0249).",
+      "signature": "createHybridPreaggConnector(source, { table?, queryId?, dimensions?, measures?, timeColumn?, where?, maxCubeRows? })",
+      "example": "const connector = createHybridPreaggConnector(conn, { table: \"trades\", dimensions: [\"sym\"] })"
+    },
+    "requestToSearchParams": {
+      "summary": "Deterministically encode an `AnalyticalRequest` into sorted `URLSearchParams` (pure L10, `@chdf/chdf/mosaic`, ADR 0249).",
+      "signature": "requestToSearchParams(req)",
+      "example": "const sp = requestToSearchParams({ from: \"orders\", by: [\"sym\"], limit: 50 })"
+    },
+    "searchParamsToRequest": {
+      "summary": "Strictly parse URL search params into a validated `AnalyticalRequest`, delegating to `validateRequest()` when a model is passed (`@chdf/chdf/mosaic`, ADR 0249).",
+      "signature": "searchParamsToRequest(params, model?, policy?)",
+      "example": "const req = searchParamsToRequest(location.search, model, policy)"
+    },
+    "createExploreHandler": {
+      "summary": "Create a pure Web-Fetch handler serving a zero-CDN, CSP-safe Tufte-slate explorer UI and JSON API endpoints (`@chdf/chdf/mosaic`, ADR 0249).",
+      "signature": "createExploreHandler(source, { title?, initialTab?, basePath?, table?, dimensions?, measures?, ops?, catalog?, cors? })",
+      "example": "const handler = createExploreHandler(rows, { title: \"Sales Explorer\" })"
     }
   }
 }
