@@ -932,7 +932,14 @@ function parseDecimalString(raw: string, scale: number): bigint {
 }
 
 function normalizeIcebergValue(rawVal: unknown, dtype: ChDtype): unknown {
-  if (rawVal === null || rawVal === undefined) return null;
+  if (rawVal === null || rawVal === undefined) {
+    if (dtype.kind === "array") return Object.freeze([]);
+    if (dtype.kind === "map") return new Map<unknown, unknown>();
+    if (dtype.kind === "tuple") {
+      return Object.freeze(dtype.elements.map((el) => normalizeIcebergValue(null, el.dtype)));
+    }
+    return null;
+  }
   const base = dtype.kind === "nullable" ? dtype.inner : dtype;
   switch (base.kind) {
     case "bool":
@@ -986,8 +993,10 @@ function normalizeIcebergValue(rawVal: unknown, dtype: ChDtype): unknown {
     }
     case "string": {
       if (typeof rawVal === "string") return rawVal;
-      if (rawVal instanceof Uint8Array) return utf8Decoder.decode(rawVal);
-      if (typeof rawVal === "object") return JSON.stringify(rawVal);
+      if (rawVal instanceof Uint8Array) return rawVal;
+      if (typeof rawVal === "object") {
+        return JSON.stringify(rawVal, (_k, v) => (typeof v === "bigint" ? v.toString() : v));
+      }
       return String(rawVal);
     }
     case "array": {

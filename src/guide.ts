@@ -398,7 +398,7 @@ function render(options?: GuideOptions): string {
     "## Subpaths & CLI",
     "Core & runtime: @chdf/chdf, @chdf/chdf/sealed, @chdf/chdf/arrow, @chdf/chdf/seal, @chdf/chdf/guide, @chdf/chdf/guide/packs.",
     "Optional packs (7): @chdf/chdf/packs/{qf,macro,futures,otel,analytics,genai,ops}.",
-    "Integrations & edge: @chdf/chdf/mcp, @chdf/chdf/ddl, @chdf/chdf/react, @chdf/chdf/mosaic, @chdf/chdf/parquet, @chdf/chdf/lake, @chdf/chdf/ossie, @chdf/chdf/contracts, @chdf/chdf/audience, @chdf/chdf/receipt, @chdf/chdf/chdb, @chdf/chdf/sources, @chdf/chdf/io, @chdf/chdf/ts-plugin.",
+    "Integrations & edge: @chdf/chdf/mcp, @chdf/chdf/ddl, @chdf/chdf/react, @chdf/chdf/mosaic, @chdf/chdf/parquet, @chdf/chdf/lake, @chdf/chdf/geo, @chdf/chdf/ossie, @chdf/chdf/contracts, @chdf/chdf/audience, @chdf/chdf/receipt, @chdf/chdf/chdb, @chdf/chdf/sources, @chdf/chdf/io, @chdf/chdf/ts-plugin.",
     "CLI (`npx @chdf/chdf <cmd>`): init, eval, pull --module catalog.ts, query, repl, dev, explore, studio, audience, incremental, verify-receipt, mcp, migrate, seed, seal, check, diff, info, describe, head, run, explain, top, audit, doctor, guide.",
     "",
     "## Interactive Console",

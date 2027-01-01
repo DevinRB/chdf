@@ -74,6 +74,7 @@ const HEAVY_TESTS: readonly string[] = [
   "test/cli.test.ts",
   "test/mcp.test.ts",
   "test/geo-core.test.ts",
+  "test/geo-subpath.test.ts",
 ];
 
 const stripAnsi = (text: string): string => text.replace(/\u001b\[[0-9;]*m/g, "");

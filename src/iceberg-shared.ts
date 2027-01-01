@@ -197,6 +197,16 @@ export function mapIcebergType(rawType: unknown): { readonly dtype: ChDtype; rea
     if (tLow === "timestamp_ns") return { dtype: { kind: "datetime64", precision: 9 }, typeText: "DateTime64(9)" };
     if (tLow === "timestamptz_ns") return { dtype: { kind: "datetime64", precision: 9, timezone: "UTC" }, typeText: "DateTime64(9, 'UTC')" };
     if (tLow === "string" || tLow === "binary") return { dtype: { kind: "string" }, typeText: "String" };
+    // Iceberg v3 geospatial types are stored as ISO WKB bytes (preserved losslessly in Column.getBytes(),
+    // distinct from ClickHouse's Variant-encoded native `Geometry` column layout; ADR 0260, #790).
+    if (
+      tLow === "geometry" ||
+      tLow.startsWith("geometry(") ||
+      tLow === "geography" ||
+      tLow.startsWith("geography(")
+    ) {
+      return { dtype: { kind: "string" }, typeText: "String" };
+    }
     if (tLow === "uuid") return { dtype: { kind: "uuid" }, typeText: "UUID" };
     const decMatch = /^decimal\(\s*(\d+)\s*,\s*(\d+)\s*\)$/.exec(tLow);
     if (decMatch) {

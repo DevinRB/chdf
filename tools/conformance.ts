@@ -67,6 +67,7 @@ export const FILES = [
   "test/genai.test.ts",
   "test/ops.test.ts",
   "test/geo-core.test.ts",
+  "test/geo-subpath.test.ts",
 ] as const;
 
 /** `absent` means the server does not support one or more settings in the profile (spec §14). */

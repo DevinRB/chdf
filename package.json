@@ -180,6 +180,11 @@
       "types": "./dist/receipt.d.ts",
       "import": "./dist/receipt.js",
       "default": "./dist/receipt.js"
+    },
+    "./geo": {
+      "types": "./dist/geo.d.ts",
+      "import": "./dist/geo.js",
+      "default": "./dist/geo.js"
     }
   },
   "peerDependencies": {

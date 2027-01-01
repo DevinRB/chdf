@@ -36,7 +36,7 @@ import {
   writeParquet,
 } from "../src/parquet.ts";
 import { DateValueImpl, DecimalValueImpl, InstantValueImpl } from "../src/result.ts";
-import { fromRows } from "../src/io.ts";
+import { fromArrow, fromRows } from "../src/io.ts";
 import {
   basin,
   basinCatalogDDL,
@@ -956,4 +956,186 @@ test("§13, L12 [fixture]: advise() emits A-FEDERATED-JOIN, A-REMOTE-PUSHDOWN, a
   assert.equal(s3HiveWithSetting.filter((r) => r.year.eq(2026)).advise().some((a) => a.code === "A-HIVE-PRUNING-MISSED"), false);
   assert.equal(s3Plain.advise().some((a) => a.code === "A-HIVE-PRUNING-MISSED"), false);
   assert.equal(iceUnfiltered.filter((r) => r.px.gt(10)).advise().some((a) => a.code === "A-HIVE-PRUNING-MISSED"), false);
+});
+
+test("L5 [fixture]: (#790) raw non-UTF8 binary/WKB BYTE_ARRAY round-trips losslessly through writeParquet -> readParquet -> getBytes() and Table.toArrow()", async () => {
+  const wkbPoint = new Uint8Array(21);
+  const view = new DataView(wkbPoint.buffer);
+  view.setUint8(0, 1);
+  view.setUint32(1, 1, true);
+  view.setFloat64(5, -122.4194, true);
+  view.setFloat64(13, 37.7749, true);
+  const rawBadUtf8 = new Uint8Array([0xff, 0xfe, 0x80, 0x00, 0xc0, 0xaf, 0x42]);
+
+  const bytes = writeParquet([
+    { id: 1, wkb: wkbPoint, payload: rawBadUtf8, label: "sf" },
+    { id: 2, wkb: null, payload: new Uint8Array([0x01, 0x81, 0x02]), label: "oak" },
+  ]);
+
+  const tbl = await readParquet(bytes);
+  assert.equal(tbl.numRows, 2);
+  assert.deepEqual(tbl.col("wkb").getBytes(0), wkbPoint);
+  assert.equal(tbl.col("wkb").getBytes(1), null);
+  assert.deepEqual(tbl.col("payload").getBytes(0), rawBadUtf8);
+  assert.deepEqual(tbl.col("payload").getBytes(1), new Uint8Array([0x01, 0x81, 0x02]));
+  assert.equal(tbl.col("label").get(0), "sf");
+
+  // Re-write directly from Table (detects non-UTF8 via getBytes) + binaryColumns override
+  const rewritten = writeParquet(tbl, { binaryColumns: ["wkb"] });
+  const tbl2 = await readParquet(rewritten);
+  assert.deepEqual(tbl2.col("wkb").getBytes(0), wkbPoint);
+  assert.deepEqual(tbl2.col("payload").getBytes(0), rawBadUtf8);
+  assert.equal(tbl2.col("label").get(1), "oak");
+
+  // Table.toArrow() emits Binary (not Utf8 replacement chars) for non-UTF8 payload columns
+  const arrowBytes = tbl2.toArrow();
+  assert.ok(arrowBytes.byteLength > 0);
+  const decoded = await fromArrow(arrowBytes);
+  assert.deepEqual(decoded.col("wkb").getBytes(0), wkbPoint);
+  assert.deepEqual(decoded.col("payload").getBytes(0), rawBadUtf8);
+});
+
+test("L5 [fixture]: (#790) nested Parquet LIST, MAP, STRUCT (with nested Decimal) round-trip through readParquet, parquetToLocal, and toArrow with null composite safety", async () => {
+  const bytes = writeParquet([
+    {
+      id: 1,
+      tags: ["geo", "parquet"],
+      attrs: new Map<string, bigint>([["pop", 880_000n], ["zip", 94103n]]),
+      detail: { note: "sf", score: new DecimalValueImpl(12345n, 2) },
+    },
+    {
+      id: 2,
+      tags: null,
+      attrs: null,
+      detail: null,
+    },
+  ]);
+
+  const meta = await readParquetMetadata(bytes);
+  assert.match(meta.columns.find((c) => c.name === "tags")!.typeText, /^Array\(/);
+  assert.match(meta.columns.find((c) => c.name === "attrs")!.typeText, /^Map\(/);
+  assert.match(meta.columns.find((c) => c.name === "detail")!.typeText, /^Tuple\(/);
+
+  const tbl = await readParquet(bytes);
+  assert.equal(tbl.numRows, 2);
+  assert.deepEqual(tbl.col("tags").get(0), ["geo", "parquet"]);
+  assert.deepEqual(tbl.col("tags").get(1), []);
+  assert.equal((tbl.col("attrs").get(0) as Map<string, bigint>).get("pop"), 880_000n);
+  assert.equal((tbl.col("attrs").get(1) as Map<string, bigint>).size, 0);
+  const det0 = tbl.col("detail").get(0) as readonly [string, unknown];
+  assert.equal(det0[0], "sf");
+  assert.ok(isDecimalValue(det0[1]) ? det0[1].unscaled === 12345n && det0[1].scale === 2 : det0[1] === 12345n);
+
+  const det1 = tbl.col("detail").get(1) as readonly [unknown, unknown];
+  assert.equal(det1[0], null);
+  assert.equal(det1[1], null);
+
+  // LocalFrame operations over nested Array / Map / Tuple columns
+  const lf = await parquetToLocal(bytes);
+  const projected = lf
+    .select((r) => ({
+      id: r.id!,
+      tag_len: r.tags!.arr.len(),
+      pop: r.attrs!.at("pop"),
+      note: r.detail!.tupleAt(1),
+    }))
+    .collect();
+  assert.equal(projected.col("tag_len").get(0), 2n);
+  assert.equal(projected.col("tag_len").get(1), 0n);
+  assert.equal(projected.col("pop").get(0), 880_000n);
+  assert.equal(projected.col("note").get(0), "sf");
+});
+
+test("L5, L10 [fixture]: (#790) GeoParquet 1.1 metadata, reordered covering.bbox field resolution (Polars #31090), antimeridian wrap, and zero Range fetches for pruned row groups", async () => {
+  const makePtWkb = (lon: number, lat: number): Uint8Array => {
+    const buf = new ArrayBuffer(21);
+    const v = new DataView(buf);
+    v.setUint8(0, 1);
+    v.setUint32(1, 1, true);
+    v.setFloat64(5, lon, true);
+    v.setFloat64(13, lat, true);
+    return new Uint8Array(buf);
+  };
+
+  // Intentionally reorder bbox struct fields to (ymax, xmax, ymin, xmin) to prove name-based lookup!
+  const bytes = writeParquet(
+    [
+      // Row group 0: San Francisco
+      { id: 1, geometry: makePtWkb(-122.4, 37.8), bbox: { ymax: 37.9, xmax: -122.3, ymin: 37.7, xmin: -122.5 } },
+      // Row group 1: Tokyo / Fiji (near antimeridian)
+      { id: 2, geometry: makePtWkb(175.0, -17.5), bbox: { ymax: -17.0, xmax: 176.0, ymin: -18.0, xmin: 174.0 } },
+      // Row group 2: New York
+      { id: 3, geometry: makePtWkb(-74.0, 40.7), bbox: { ymax: 40.8, xmax: -73.9, ymin: 40.6, xmin: -74.1 } },
+    ],
+    {
+      rowGroupSize: 1,
+      binaryColumns: ["geometry"],
+      geo: {
+        version: "1.1.0",
+        primaryColumn: "geometry",
+        columns: {
+          geometry: {
+            encoding: "WKB",
+            geometryTypes: ["Point"],
+            edges: "planar",
+            covering: {
+              bbox: {
+                xmin: ["bbox", "xmin"],
+                ymin: ["bbox", "ymin"],
+                xmax: ["bbox", "xmax"],
+                ymax: ["bbox", "ymax"],
+              },
+            },
+          },
+        },
+      },
+    },
+  );
+
+  const meta = await readParquetMetadata(bytes);
+  assert.equal(meta.geo?.version, "1.1.0");
+  assert.equal(meta.geo?.primaryColumn, "geometry");
+  assert.deepEqual(meta.geo?.columns["geometry"]?.covering?.bbox?.xmin, ["bbox", "xmin"]);
+  assert.equal(meta.rowGroups.length, 3);
+  assert.equal(meta.rowGroups[0]!.statistics?.["bbox.xmin"]?.minValue, -122.5);
+  assert.equal(meta.rowGroups[0]!.statistics?.["bbox.xmax"]?.maxValue, -122.3);
+
+  // Track byte ranges fetched when querying SF bbox only (row groups 1 & 2 must NOT be fetched).
+  const fetchedRanges: [number, number][] = [];
+  const asyncBuf = {
+    byteLength: bytes.byteLength,
+    slice(start: number, end?: number): ArrayBuffer {
+      const hi = end ?? bytes.byteLength;
+      fetchedRanges.push([start, hi]);
+      return bytes.slice(start, hi).buffer;
+    },
+  };
+
+  const sfTable = await readParquet(asyncBuf, {
+    metadata: meta,
+    columns: ["id", "geometry"],
+    bbox: [-123.0, 37.0, -122.0, 38.5],
+  });
+  assert.deepEqual(sfTable.col("id").toArray(), [1]);
+  assert.deepEqual(sfTable.col("geometry").getBytes(0), makePtWkb(-122.4, 37.8));
+
+  // Verify row group 1 and 2 byte ranges were never touched.
+  const rg1Start = Number(meta.raw.row_groups[1]!["columns"][0]["meta_data"]["data_page_offset"]);
+  assert.ok(fetchedRanges.every(([, hi]) => hi <= rg1Start), `expected zero fetches in RG1/RG2, got ${JSON.stringify(fetchedRanges)} vs rg1Start=${rg1Start}`);
+
+  // Antimeridian query [170, -20, -170, 20] must match row group 1 (lon=175.0) and prune RG0 & RG2!
+  const amTable = await readParquet(bytes, {
+    metadata: meta,
+    columns: ["id"],
+    bbox: [170, -20, -170, 20],
+  });
+  assert.deepEqual(amTable.col("id").toArray(), [2]);
+
+  // Empty bbox miss returns 0 rows cleanly.
+  const emptyTable = await readParquet(bytes, {
+    metadata: meta,
+    columns: ["id"],
+    bbox: [0, 0, 10, 10],
+  });
+  assert.equal(emptyTable.numRows, 0);
 });

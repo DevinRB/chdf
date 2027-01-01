@@ -2169,6 +2169,102 @@
     "MCP_RECEIPTS_RESOURCE_URI": {
       "summary": "Resource URI for opt-in MCP audit receipts (`chdf://receipts/chain`).",
       "signature": "MCP_RECEIPTS_RESOURCE_URI: \"chdf://receipts/chain\""
+    },
+    "guardCoords": {
+      "summary": "Check finite WGS 84 `(lon, lat)` bounds (`@chdf/chdf/geo`).",
+      "signature": "guardCoords(lon, lat)"
+    },
+    "guardH3": {
+      "summary": "Check H3 cell validity (`@chdf/chdf/geo`).",
+      "signature": "guardH3(cell)"
+    },
+    "safeToH3": {
+      "summary": "Convert valid `(lon, lat)` to `Nullable(H3Index)` (`@chdf/chdf/geo`).",
+      "signature": "safeToH3(lon, lat, res)"
+    },
+    "h3Index": {
+      "summary": "Cast hex/integer cell to branded `H3Index` (`@chdf/chdf/geo`).",
+      "signature": "h3Index(cell)"
+    },
+    "spatialJoin": {
+      "summary": "Candidate-pruned H3 or grid spatial join (`@chdf/chdf/geo`).",
+      "signature": "spatialJoin(left, right, options)"
+    },
+    "nearestNeighbors": {
+      "summary": "Candidate-pruned k-nearest-neighbors join (`@chdf/chdf/geo`).",
+      "signature": "nearestNeighbors(left, right, options)"
+    },
+    "geoCrosswalk": {
+      "summary": "Fanout-safe M:N weighted geographic crosswalk rollup (`@chdf/chdf/geo`).",
+      "signature": "geoCrosswalk(source, crosswalk, options)"
+    },
+    "distanceDecay": {
+      "summary": "Exponential, gaussian, or power distance-decay weight (`@chdf/chdf/geo`).",
+      "signature": "distanceDecay(distance, options)"
+    },
+    "idwWeight": {
+      "summary": "Inverse-distance weight expression (`@chdf/chdf/geo`).",
+      "signature": "idwWeight(distance, options?)"
+    },
+    "compWeighting": {
+      "summary": "Distance-decay weight with optional quality multiplier (`@chdf/chdf/geo`).",
+      "signature": "compWeighting(distance, options?)"
+    },
+    "spatialAccessibility": {
+      "summary": "Gravity/cumulative accessibility score per origin (`@chdf/chdf/geo`).",
+      "signature": "spatialAccessibility(origins, destinations, options)"
+    },
+    "weightedCentroid": {
+      "summary": "Weighted `(lon, lat)` centroid via `wavg` (`@chdf/chdf/geo`).",
+      "signature": "weightedCentroid(frame, options)"
+    },
+    "spatialDensity": {
+      "summary": "Safe `count / nullIf(areaM2, 0)` density expression (`@chdf/chdf/geo`).",
+      "signature": "spatialDensity(countExpr, areaM2Expr)"
+    },
+    "hotspotsGetisOrd": {
+      "summary": "Getis-Ord `G_i*` hotspot z-scores over H3 `gridDisk` (`@chdf/chdf/geo`).",
+      "signature": "hotspotsGetisOrd(frame, options)"
+    },
+    "lonLatToTile": {
+      "summary": "Convert `(lon, lat, zoom)` to Slippy Map `(z, x, y)` (`@chdf/chdf/geo`).",
+      "signature": "lonLatToTile(lon, lat, zoom)"
+    },
+    "slippyTileBbox": {
+      "summary": "Geographic bounding box for Slippy Map tile `(z, x, y)` (`@chdf/chdf/geo`).",
+      "signature": "slippyTileBbox(z, x, y, margin?)"
+    },
+    "mvtTileQuery": {
+      "summary": "Build ClickHouse `MVTEncode` protobuf tile query (`@chdf/chdf/geo`).",
+      "signature": "mvtTileQuery(frame, options)"
+    },
+    "parseWkb": {
+      "summary": "Decode ISO WKB or PostGIS EWKB bytes to GeoJSON (`@chdf/chdf/geo`).",
+      "signature": "parseWkb(bytes)"
+    },
+    "toWkb": {
+      "summary": "Encode GeoJSON geometry to ISO WKB or EWKB bytes (`@chdf/chdf/geo`).",
+      "signature": "toWkb(geometry, options?)"
+    },
+    "toWkt": {
+      "summary": "Serialize GeoJSON geometry to WKT text (`@chdf/chdf/geo`).",
+      "signature": "toWkt(geom)"
+    },
+    "parseWkt": {
+      "summary": "Parse WKT or EWKT text to GeoJSON geometry (`@chdf/chdf/geo`).",
+      "signature": "parseWkt(input)"
+    },
+    "toGeoJsonGeometry": {
+      "summary": "Convert ClickHouse geo tuple to GeoJSON geometry (`@chdf/chdf/geo`).",
+      "signature": "toGeoJsonGeometry(value, kind?)"
+    },
+    "fromGeoJsonGeometry": {
+      "summary": "Convert GeoJSON geometry to ClickHouse geo tuple (`@chdf/chdf/geo`).",
+      "signature": "fromGeoJsonGeometry(geom)"
+    },
+    "geoBboxFilter": {
+      "summary": "Build Iceberg bbox pushdown filter with antimeridian split (`@chdf/chdf/geo`).",
+      "signature": "geoBboxFilter(bbox, options?)"
     }
   }
 }
