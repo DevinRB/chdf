@@ -333,14 +333,15 @@ export interface NamedDimension {
   readonly description?: string;
 }
 
-/** A declared m:1 / 1:1 equi relation or point-in-time as-of relation from this table to another catalog table (§4.3, decisions 0082, 0131). */
+/** A declared equi relation (1:1, m:1, 1:m, m:n) or point-in-time as-of relation from this table to another catalog table (§4.3, decisions 0082, 0131, 0250). */
 export type TableRelation =
   | {
       readonly kind?: "equi";
       readonly name: string;
       readonly to: { readonly database?: string; readonly table: string };
       readonly on: readonly (readonly [left: string, right: string])[];
-      readonly expect: "1:1" | "m:1";
+      readonly expect?: "1:1" | "m:1";
+      readonly cardinality?: "1:1" | "m:1" | "1:m" | "m:n";
       readonly how?: "left" | "inner";
     }
   | {
@@ -5524,10 +5525,16 @@ export interface Frame<S extends Schema = DynamicSchema, GK extends string = any
   select<const Items extends readonly [SelectItem<S>, SelectItem<S>, ...SelectItem<S>[]]>(
     ...items: Items
   ): Frame<KeepDynamic<S, AsSchema<Simplify<MergeSelectItems<S, Items>>>>>;
+  select<const Sel extends ColSelector<any>>(selector: Sel): Frame<KeepDynamic<S, ColSelectorPick<S, Sel>>>;
+  select<const Items extends readonly [SelectItem<S> | ColSelector<any>, SelectItem<S> | ColSelector<any>, ...(SelectItem<S> | ColSelector<any>)[]]>(
+    ...items: Items
+  ): Frame<DynamicSchema>;
   /** Select every column whose name matches a regex or predicate; desugars to `select()` (throws `E-TYPE` if none match; requires a known schema, decision 0188). */
   selectMatching(pattern: RegExp | ((name: keyof S & string) => boolean)): Frame<DynamicSchema>;
-  /** Remove one or more columns while keeping all remaining columns. */
+  /** Remove one or more columns (or `cols.*` selectors) while keeping all remaining columns. */
   drop<const K extends keyof S & string = never>(...names: readonly K[]): Frame<DynamicOmit<S, K>>;
+  drop<const Sel extends ColSelector<any>>(selector: Sel): Frame<KeepDynamic<S, ColSelectorOmit<S, Sel>>>;
+  drop(...items: readonly ((keyof S & string) | ColSelector<any>)[]): Frame<DynamicSchema>;
   /** Drop every column whose name matches a regex or predicate; desugars to `drop()` (no-op if none match; requires a known schema). */
   dropMatching(pattern: RegExp | ((name: keyof S & string) => boolean)): Frame<DynamicSchema>;
   /** Rename columns in place without changing their values or order. */
@@ -5550,6 +5557,10 @@ export interface Frame<S extends Schema = DynamicSchema, GK extends string = any
     cols: readonly K[],
     fn: (col: RowOf<S>[K], name: K) => Out,
   ): Frame<AssignEachSchema<S, K, Out>, GK, EK>;
+  assignEach<const Sel extends ColSelector<any>, Out extends RowValue = RowValue>(
+    selector: Sel,
+    fn: (col: RowOf<DynamicSchema>[string], name: keyof S & string) => Out,
+  ): Frame<DynamicSchema, GK, EK>;
   assignEach(
     pattern: RegExp | ((name: keyof S & string) => boolean),
     fn: (col: RowOf<DynamicSchema>[string], name: keyof S & string) => RowValue,
@@ -5625,8 +5636,9 @@ export interface Frame<S extends Schema = DynamicSchema, GK extends string = any
    * is `E-TYPE`: an instant has no zone to begin in.
    */
   last(back: FixedDurationInput, options?: { readonly on?: TemporalKey<S>; readonly tz?: string }): Frame<S, GK, EK>;
-  /** Group rows by key columns or expressions (supporting variadic and mixed computed keys), followed by `.agg(...)` or `.count()` (S4, S5, decision 0188). */
+  /** Group rows by key columns, `cols.*` selectors, or expressions (supporting variadic and mixed computed keys), followed by `.agg(...)` or `.count()` (S4, S5, decisions 0188, 0250). */
   groupBy<const K extends keyof S & string>(keys: K | readonly K[], options?: GroupByOptions): Grouped<S, K>;
+  groupBy(selector: ColSelector<any>, options?: GroupByOptions): Grouped<S, Schema>;
   groupBy<K extends ExprRecord>(keys: (r: RowOf<S>) => K, options?: GroupByOptions): Grouped<S, SchemaOf<K>>;
   groupBy<K extends GroupKeyRecord<S>>(keys: K, options?: GroupByOptions): Grouped<S, Simplify<GroupKeyRecordSchema<S, K>>>;
   groupBy<const Items extends readonly [GroupKeyItem<S>, GroupKeyItem<S>, ...GroupKeyItem<S>[]]>(
@@ -5635,8 +5647,19 @@ export interface Frame<S extends Schema = DynamicSchema, GK extends string = any
   groupBy<const Items extends readonly [GroupKeyItem<S>, GroupKeyItem<S>, ...GroupKeyItem<S>[]]>(
     ...args: readonly [...Items, GroupByOptions]
   ): Grouped<S, AsSchema<Simplify<MergeGroupItems<S, Items>>>>;
+  groupBy<const Items extends readonly [GroupKeyItem<S> | ColSelector<any>, GroupKeyItem<S> | ColSelector<any>, ...(GroupKeyItem<S> | ColSelector<any>)[]]>(
+    ...keys: Items
+  ): Grouped<S, DynamicSchema>;
+  groupBy<const Items extends readonly [GroupKeyItem<S> | ColSelector<any>, GroupKeyItem<S> | ColSelector<any>, ...(GroupKeyItem<S> | ColSelector<any>)[]]>(
+    ...args: readonly [...Items, GroupByOptions]
+  ): Grouped<S, DynamicSchema>;
   /** Reduces the whole frame to one row: `groupBy` with no keys (S4). */
   agg<R extends AggRecord>(build: ((r: RowOf<S>) => R) | R): Frame<KeepDynamic<S, Simplify<SchemaOf<R>>>>;
+  /**
+   * Malloy-style `nest(name, spec)` collecting nested child rows per parent group into a typed
+   * `Array(Tuple(...))` column via ClickHouse `groupArray(accurateCast(tuple(...), ...))` in a single `SELECT` (ADR 0250).
+   */
+  nest(name: string, spec: NestSpec<S>): Frame<DynamicSchema>;
   /** Append a ratio-safe grand-total row with NULL scalar group keys to a grouped frame (re-evaluating reductions on the pre-agg input, decision 0188). */
   withTotals(): Frame<KeepDynamic<S, AsSchema<Simplify<WithTotalsSchema<S, GK>>>>>;
   /** Pivot rows into wide columns using conditional `.where(r[on].eq(val))` aggregations (auto-inferring `values` for `TEnum` columns; `agg` defaults to `count()`, decision 0188). */
@@ -6909,7 +6932,42 @@ export interface WriteOptions {
   readonly traceparent?: string;
 }
 
-/** Options for `Connection.insert(table, data, options?)` (decision 0238). */
+/** One validation failure collected during `Connection.insert()` (ADR 0250). */
+export interface InsertCellError {
+  readonly rowIndex: number;
+  readonly column: string;
+  readonly rule: "type" | "value" | "range" | "precision" | "enum" | "null" | "name" | "dupcol" | "check" | "default";
+  readonly message: string;
+  readonly code: ErrorCode;
+  readonly value?: unknown;
+}
+
+/** One invalid row routed to quarantine / dead-letter during `Connection.insert()` (ADR 0250). */
+export interface QuarantinedRow {
+  readonly rowIndex: number;
+  readonly row: Readonly<Record<string, unknown>>;
+  readonly errors: readonly InsertCellError[];
+}
+
+/**
+ * Dead-letter sink for `Connection.insert({ onInvalidRow: "quarantine", deadLetter })` (ADR 0250).
+ * When `table` is provided, rows are inserted as `JSONEachRow` into columns
+ * `(source_table String, row_index UInt64, raw_row String, errors String)` using L8 identifier quoting.
+ */
+export interface DeadLetterSink {
+  readonly table?: string | readonly [string, string] | TableName | AnyFrame;
+  readonly handler?: (rows: readonly QuarantinedRow[]) => void | Promise<void>;
+}
+
+/** Client-side CHECK constraint rule supplied to `Connection.insert({ checks })` (ADR 0250). */
+export interface InsertCheckRule {
+  readonly name: string;
+  readonly kind?: "check" | "assume";
+  readonly expression?: string;
+  readonly test?: (row: Readonly<Record<string, unknown>>) => boolean;
+}
+
+/** Options for `Connection.insert(table, data, options?)` (decisions 0238, 0250). */
 export interface InsertOptions extends WriteOptions {
   /** Maximum rows per batch when inserting rows, a `Table`, or an `AsyncIterable`. Default `10000`. */
   readonly batchRows?: number;
@@ -6921,9 +6979,21 @@ export interface InsertOptions extends WriteOptions {
   readonly waitForAsyncInsert?: boolean;
   /** Override wire format (`"arrow"` default for HTTP when Arrow codec is registered; `"json"` fallback). */
   readonly format?: "arrow" | "json";
+  /** Validation mode: `"strict"` (default, rejects lossy coercions & precision truncation) or `"lax"` (safe documented coercions). */
+  readonly validate?: "strict" | "lax";
+  /** Input key -> target column name mapping applied before schema validation. */
+  readonly aliases?: Readonly<Record<string, string>>;
+  /** Policy when one or more rows fail validation: `"throw"` (default), `"skip"`, or `"quarantine"`. */
+  readonly onInvalidRow?: "throw" | "skip" | "quarantine";
+  /** Dead-letter table and/or async callback invoked with quarantined rows when `onInvalidRow: "quarantine"`. */
+  readonly deadLetter?: DeadLetterSink;
+  /** Additional client-side CHECK rules evaluated against each validated row (zero `eval`, L10/L11 safe). */
+  readonly checks?: readonly InsertCheckRule[];
+  /** Enforce table `CHECK` constraints (from `defineTable().tableDef` or `TableInfo.constraints`). Default `true`. */
+  readonly enforceChecks?: boolean;
 }
 
-/** Summary returned by `Connection.insert()` (decision 0238). */
+/** Summary returned by `Connection.insert()` (decisions 0238, 0250). */
 export interface InsertResult {
   readonly table: string;
   readonly rowsWritten: bigint;
@@ -6932,6 +7002,10 @@ export interface InsertResult {
   readonly format: "arrow" | "json";
   readonly queryIds: readonly string[];
   readonly queryId?: string;
+  readonly rowsSkipped?: bigint;
+  readonly rowsQuarantined?: bigint;
+  readonly quarantined?: readonly QuarantinedRow[];
+  readonly errors?: readonly InsertCellError[];
 }
 
 /** Explicit parameterized SQL statement accepted by `Connection.exec()` (decision 0238). */
@@ -7112,6 +7186,11 @@ export interface Connection<C extends CatalogTypes = DynamicCatalog, Sem = Seman
     tables: readonly TableName[],
     options?: ExecOptions & { readonly columns?: readonly string[] },
   ): Promise<Connection<C, Sem>>;
+  /**
+   * Returns a scoped connection with `plugin` appended to the execution/insert lifecycle chain,
+   * sharing the underlying transport, cache, scheduler, and snapshot without mutating this connection (L2, ADR 0250).
+   */
+  withPlugin(plugin: ConnectionPlugin): Connection<C, Sem>;
   /** Prints the capability table, the reason for each fallback, and the statement that would close it. */
   doctor(): DoctorReport;
   disconnect(): Promise<void>;
@@ -8621,9 +8700,15 @@ export interface LocalFrame<S extends Schema = DynamicSchema, GK extends string 
   select<const Items extends readonly [SelectItem<S>, SelectItem<S>, ...SelectItem<S>[]]>(
     ...items: Items
   ): LocalFrame<KeepDynamic<S, AsSchema<Simplify<MergeSelectItems<S, Items>>>>>;
+  select<const Sel extends ColSelector<any>>(selector: Sel): LocalFrame<KeepDynamic<S, ColSelectorPick<S, Sel>>>;
+  select<const Items extends readonly [SelectItem<S> | ColSelector<any>, SelectItem<S> | ColSelector<any>, ...(SelectItem<S> | ColSelector<any>)[]]>(
+    ...items: Items
+  ): LocalFrame<DynamicSchema>;
   /** Select every column whose name matches a regex or predicate; desugars to `select()` (throws `E-TYPE` if none match, decision 0188). */
   selectMatching(pattern: RegExp | ((name: keyof S & string) => boolean)): LocalFrame<DynamicSchema>;
   drop<const K extends keyof S & string = never>(...names: readonly K[]): LocalFrame<DynamicOmit<S, K>>;
+  drop<const Sel extends ColSelector<any>>(selector: Sel): LocalFrame<KeepDynamic<S, ColSelectorOmit<S, Sel>>>;
+  drop(...items: readonly ((keyof S & string) | ColSelector<any>)[]): LocalFrame<DynamicSchema>;
   /** Drop every column whose name matches a regex or predicate; desugars to `drop()` (no-op if none match). */
   dropMatching(pattern: RegExp | ((name: keyof S & string) => boolean)): LocalFrame<DynamicSchema>;
   rename<const M extends { readonly [K in keyof S]?: string }>(
@@ -8644,6 +8729,10 @@ export interface LocalFrame<S extends Schema = DynamicSchema, GK extends string 
     cols: readonly K[],
     fn: (col: RowOf<S>[K], name: K) => Out,
   ): LocalFrame<AssignEachSchema<S, K, Out>>;
+  assignEach<const Sel extends ColSelector<any>, Out extends RowValue = RowValue>(
+    selector: Sel,
+    fn: (col: RowOf<DynamicSchema>[string], name: keyof S & string) => Out,
+  ): LocalFrame<DynamicSchema>;
   assignEach(
     pattern: RegExp | ((name: keyof S & string) => boolean),
     fn: (col: RowOf<DynamicSchema>[string], name: keyof S & string) => RowValue,
@@ -8708,6 +8797,7 @@ export interface LocalFrame<S extends Schema = DynamicSchema, GK extends string 
   tail(n?: number, options?: LocalFrameOptions): Table<S>;
   show(n?: number, options?: LocalFrameOptions): Table<S>;
   groupBy<const K extends keyof S & string>(keys: K | readonly K[], options?: GroupByOptions): LocalGrouped<S, K>;
+  groupBy(selector: ColSelector<any>, options?: GroupByOptions): LocalGrouped<S, Schema>;
   groupBy<K extends ExprRecord>(keys: (r: RowOf<S>) => K, options?: GroupByOptions): LocalGrouped<S, SchemaOf<K>>;
   groupBy<K extends GroupKeyRecord<S>>(keys: K, options?: GroupByOptions): LocalGrouped<S, Simplify<GroupKeyRecordSchema<S, K>>>;
   groupBy<const Items extends readonly [GroupKeyItem<S>, GroupKeyItem<S>, ...GroupKeyItem<S>[]]>(
@@ -8716,7 +8806,15 @@ export interface LocalFrame<S extends Schema = DynamicSchema, GK extends string 
   groupBy<const Items extends readonly [GroupKeyItem<S>, GroupKeyItem<S>, ...GroupKeyItem<S>[]]>(
     ...args: readonly [...Items, GroupByOptions]
   ): LocalGrouped<S, AsSchema<Simplify<MergeGroupItems<S, Items>>>>;
+  groupBy<const Items extends readonly [GroupKeyItem<S> | ColSelector<any>, GroupKeyItem<S> | ColSelector<any>, ...(GroupKeyItem<S> | ColSelector<any>)[]]>(
+    ...keys: Items
+  ): LocalGrouped<S, DynamicSchema>;
+  groupBy<const Items extends readonly [GroupKeyItem<S> | ColSelector<any>, GroupKeyItem<S> | ColSelector<any>, ...(GroupKeyItem<S> | ColSelector<any>)[]]>(
+    ...args: readonly [...Items, GroupByOptions]
+  ): LocalGrouped<S, DynamicSchema>;
   agg<R extends AggRecord>(build: ((r: RowOf<S>) => R) | R): LocalFrame<KeepDynamic<S, Simplify<SchemaOf<R>>>>;
+  /** Malloy-style `nest(name, spec)` collecting nested child rows per parent group in memory with ClickHouse parity (ADR 0250). */
+  nest(name: string, spec: NestSpec<S>): LocalFrame<DynamicSchema>;
   /** Append a ratio-safe grand-total row with NULL scalar group keys to a grouped local frame (decision 0188). */
   withTotals(): LocalFrame<KeepDynamic<S, AsSchema<Simplify<WithTotalsSchema<S, GK>>>>>;
   /** Pivot rows into wide columns using conditional `.where(r[on].eq(val))` aggregations (auto-inferring `values` for `TEnum` columns; `agg` defaults to `count()`, decision 0188). */
@@ -9149,12 +9247,13 @@ export interface QueryJsonSchema {
   readonly row: JsonSchemaObject;
 }
 
-/** TypeScript-level equi-join relation declaration for `createModel` / `semanticOverlay`. */
+/** TypeScript-level equi-join relation declaration for `createModel` / `semanticOverlay` (decisions 0082, 0250). */
 export interface EquiRelationDef {
   readonly kind?: "equi";
   readonly to: string | { readonly database?: string; readonly table: string };
   readonly on: string | readonly string[] | Readonly<Record<string, string>>;
-  readonly expect: "1:1" | "m:1";
+  readonly expect?: "1:1" | "m:1";
+  readonly cardinality?: "1:1" | "m:1" | "1:m" | "m:n";
   readonly how?: "left" | "inner";
 }
 
@@ -9541,6 +9640,7 @@ export interface ModelDescription {
       readonly to: string;
       readonly kind?: "equi" | "asof";
       readonly expect?: "1:1" | "m:1";
+      readonly cardinality?: "1:1" | "m:1" | "1:m" | "m:n";
     }[];
   }[];
 }
@@ -10353,3 +10453,142 @@ export declare function fromStandardSchema<
   schema: S,
   options?: FromStandardSchemaSpecOptions & { readonly io?: IO },
 ): StandardSchemaSpecOf<S, IO>;
+
+// ---- Wave F8a (ADR 0250): Static cols.*, Malloy nest(), and Kysely-style Connection plugins ----
+
+/** Structural ClickHouse dtype kinds accepted by `cols.byType()`. */
+export type ColTypeKind =
+  | "int" | "float" | "decimal" | "bool" | "string" | "date" | "time"
+  | "enum" | "uuid" | "ip" | "array" | "map" | "tuple" | "json" | "opaque";
+
+/** Input item accepted by `cols.byType()`. */
+export type ColSelectorInput =
+  | ColTypeKind
+  | TypeSpec<any, any>
+  | ((rt: { readonly kind: string; readonly text: string; readonly nullable: boolean }) => boolean);
+
+/** Static key filter tag carried by `ColSelector` for lightweight compile-time schema narrowing. */
+export type ColSelectorTag =
+  | { readonly op: "all" }
+  | { readonly op: "exclude"; readonly keys: string }
+  | { readonly op: "prefix"; readonly value: string }
+  | { readonly op: "suffix"; readonly value: string }
+  | { readonly op: "dynamic" };
+
+type ColSelectorKeys<S extends Schema, Tag> =
+  Tag extends { readonly op: "all" } ? keyof S & string
+  : Tag extends { readonly op: "exclude"; readonly keys: infer K extends string } ? Exclude<keyof S & string, K>
+  : Tag extends { readonly op: "prefix"; readonly value: infer P extends string } ? Extract<keyof S & string, `${P}${string}`>
+  : Tag extends { readonly op: "suffix"; readonly value: infer Suf extends string } ? Extract<keyof S & string, `${string}${Suf}`>
+  : keyof S & string;
+
+export type ColSelectorPick<S extends Schema, Sel> =
+  Sel extends ColSelector<infer Tag>
+    ? (Tag extends { readonly op: "dynamic" } ? DynamicSchema : Pick<S, ColSelectorKeys<S, Tag>>)
+    : DynamicSchema;
+
+export type ColSelectorOmit<S extends Schema, Sel> =
+  Sel extends ColSelector<infer Tag>
+    ? (Tag extends { readonly op: "dynamic" } ? DynamicSchema : Omit<S, ColSelectorKeys<S, Tag>>)
+    : DynamicSchema;
+
+/** Composable static column selector produced by `cols.*` (L1 non-thenable, L2 frozen, ADR 0250). */
+export interface ColSelector<Tag extends ColSelectorTag = { readonly op: "dynamic" }> {
+  readonly then?: never;
+  readonly _tag?: Tag;
+  readonly label: string;
+  exclude<const K extends string>(...names: readonly K[]): ColSelector<Tag extends { readonly op: "all" } ? { readonly op: "exclude"; readonly keys: K } : Tag extends { readonly op: "exclude"; readonly keys: infer Prev extends string } ? { readonly op: "exclude"; readonly keys: Prev | K } : { readonly op: "dynamic" }>;
+  and(other: ColSelector<any>): ColSelector<{ readonly op: "dynamic" }>;
+  intersect(other: ColSelector<any>): ColSelector<{ readonly op: "dynamic" }>;
+  or(other: ColSelector<any>): ColSelector<{ readonly op: "dynamic" }>;
+  union(other: ColSelector<any>): ColSelector<{ readonly op: "dynamic" }>;
+}
+
+/** Static composable column selector builders (`cols.*`, ADR 0250). */
+export interface ColsNamespace {
+  all(): ColSelector<{ readonly op: "all" }>;
+  numeric(): ColSelector<{ readonly op: "dynamic" }>;
+  string(): ColSelector<{ readonly op: "dynamic" }>;
+  temporal(): ColSelector<{ readonly op: "dynamic" }>;
+  measures(): ColSelector<{ readonly op: "dynamic" }>;
+  dimensions(): ColSelector<{ readonly op: "dynamic" }>;
+  byType(...kindsOrSpecs: readonly [ColSelectorInput, ...ColSelectorInput[]]): ColSelector<{ readonly op: "dynamic" }>;
+  matching(pattern: RegExp | ((name: string) => boolean)): ColSelector<{ readonly op: "dynamic" }>;
+  exclude<const K extends string>(...names: readonly K[]): ColSelector<{ readonly op: "exclude"; readonly keys: K }>;
+  prefix<const P extends string>(p: P): ColSelector<{ readonly op: "prefix"; readonly value: P }>;
+  suffix<const Suf extends string>(s: Suf): ColSelector<{ readonly op: "suffix"; readonly value: Suf }>;
+}
+
+/** Static composable column selectors (`cols.*`) accepted by `select()`, `drop()`, `assignEach()`, `groupBy()`, and `nest()` (ADR 0250). */
+export declare const cols: ColsNamespace;
+
+/** Specification for Malloy-style `frame.nest(name, spec)` (ADR 0250). */
+export interface NestSpec<S extends Schema = DynamicSchema> {
+  /** Optional parent group keys (column names, `cols.*` selector, record, or callback). Omit to collect into a single row. */
+  readonly by?:
+    | (keyof S & string)
+    | readonly (keyof S & string)[]
+    | ColSelector<any>
+    | GroupKeyRecord<S>
+    | ((r: RowOf<S>) => ExprRecord);
+  /** Child fields collected into each nested tuple element (`string[]`, `ColSelector`, record, or callback). */
+  readonly select:
+    | readonly (keyof S & string)[]
+    | ColSelector<any>
+    | SelectRecord<S>
+    | ((r: RowOf<S>) => ExprRecord);
+  /** Optional filter predicate restricting which child rows enter the nested array (`groupArrayIf`). */
+  readonly where?: Predicate<S>;
+  /** Deduplicate nested tuples via `groupUniqArray` (default `false`). */
+  readonly distinct?: boolean;
+  /** Optional sibling parent-level aggregate reductions computed in the same `SELECT`. */
+  readonly agg?: AggRecord | ((r: RowOf<S>) => AggRecord);
+}
+
+/** Context handed to `ConnectionPlugin` lifecycle hooks (ADR 0250). */
+export interface PluginContext {
+  readonly snapshot: CatalogSnapshot;
+  readonly database?: string;
+  readonly capabilities: Capabilities;
+}
+
+/** Lifecycle plugin attached via `conn.withPlugin(plugin)` (Kysely-style, L8/L10-preserving, ADR 0250). */
+export interface ConnectionPlugin {
+  readonly name: string;
+  /** Pure synchronous Frame/plan transform run before compilation/execution (L10). */
+  transformFrame?(frame: AnyFrame, ctx: PluginContext): AnyFrame;
+  /** Transform compiled query SQL/params/settings immediately before transport execution. */
+  transformQuery?(query: CompiledQuery, ctx: PluginContext): CompiledQuery;
+  /** Transform decoded result `Table` (sync or async, e.g. renaming snake_case -> camelCase). */
+  transformResult?(table: AnyTable, ctx: PluginContext): AnyTable | Promise<AnyTable>;
+  /** Transform insert row objects and options before `Connection.insert()` validation. */
+  transformInsert?(
+    target: string,
+    rows: readonly Record<string, unknown>[],
+    options: InsertOptions,
+    ctx: PluginContext,
+  ): { readonly rows: readonly Record<string, unknown>[]; readonly options?: InsertOptions };
+  /** Optional post-query observation hook. */
+  afterQuery?(event: { readonly queryId: string; readonly sql: string; readonly rowCount?: number; readonly elapsedMs: number }): void;
+}
+
+/** Options for `camelCasePlugin()` (ADR 0250). */
+export interface CamelCasePluginOptions {
+  readonly toResult?: (name: string) => string;
+  readonly toInput?: (name: string) => string;
+}
+
+/** Options for `tenantRlsPlugin()` (ADR 0250). */
+export interface TenantRlsPluginOptions {
+  readonly column: string;
+  readonly value: BindValue;
+  readonly exemptTables?: readonly string[];
+  readonly allowRawQuery?: boolean;
+}
+
+/** Built-in plugin translating `snake_case` SQL columns <-> `camelCase` TypeScript row keys/inputs (ADR 0250). */
+export declare function camelCasePlugin(options?: CamelCasePluginOptions): ConnectionPlugin;
+
+/** Built-in plugin enforcing a mandatory L8-parameterized tenant predicate on every leaf scan (ADR 0250). */
+export declare function tenantRlsPlugin(options: TenantRlsPluginOptions): ConnectionPlugin;
+

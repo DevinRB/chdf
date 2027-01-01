@@ -907,6 +907,9 @@ class Binder {
         const target = typeOf(node.to);
         nodeType.set(node, target);
         if (arg.rt.kind === "enum" && node.to === "String") return arg.cast(t.String);
+        if (target.kind === "tuple" && !target.nullable && target.elements && ((arg.node.kind === "call" && arg.node.fn === "tuple" && arg.node.args.length === target.elements.length) || (arg.rt.kind === "tuple" && !arg.rt.nullable && arg.rt.elements && target.elements.length === arg.rt.elements.length))) {
+          return arg.cast({ rt: target, text: node.to });
+        }
         if (/int|float|decimal/.test(arg.rt.kind) && widenedType(arg.rt).text === node.to) return arg.widen();
         const reason = castRefusal(arg.rt, target, node.to);
         if (reason) return notYet(`Compiling a cast to ${node.to} from ${arg.rt.text || "an unknown type"}`, reason);

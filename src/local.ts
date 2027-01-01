@@ -132,6 +132,7 @@ import {
   relativeDate,
   resolveDeferred,
   row as assertRow,
+  serverCall,
   sortKey,
   stringTest,
   withOrder,
@@ -139,6 +140,7 @@ import {
   type Node,
   type SortKey,
 } from "./expr.ts";
+import { isColSelector, resolveColSelector } from "./cols.ts";
 import { DENO_INSPECT, INSPECT, JUPYTER_DISPLAY, branchPathOf, dedupeAdvisories, formatAdvisories, formatProfile, formatTablePreview, formatValueList, jupyterBundle } from "./format.ts";
 import { JOINED, within } from "./formula.ts";
 import { describeInferred } from "./infer.ts";
@@ -419,6 +421,10 @@ function validateNode(
       for (const arg of node.args) validateNode(arg, allowAgg, allowWindow, windowKind, criterion);
       return;
     }
+    case "call":
+      if (node.fn !== "tuple") unsupported(`Expression node "call" (${JSON.stringify(node.fn)}) is not supported in toLocal().`);
+      for (const arg of node.args) validateNode(arg, allowAgg, allowWindow, windowKind, false);
+      return;
     case "shift":
       if (!allowWindow) unsupported("shift() is only supported inside row expressions in toLocal().");
       for (const k of node.orderBy) {
@@ -804,6 +810,10 @@ function fromInternal(v: unknown, base: ChDtype): unknown {
       return typeof v === "bigint" ? new InstantValueImpl(v, 0, base.timezone) : v;
     case "datetime64":
       return typeof v === "bigint" ? new InstantValueImpl(v, base.precision as DateTimePrecision, base.timezone) : v;
+    case "nullable":
+      return fromInternal(v, base.inner);
+    case "tuple":
+      return Array.isArray(v) ? v.map((el, i) => (base.elements[i] ? fromInternal(el, base.elements[i]!.dtype) : el)) : v;
     default:
       return v;
   }
@@ -2257,6 +2267,13 @@ function inferNodeRt(
     }
     case "relativeTime":
       return node.date === undefined ? INSTANT : t.Date32.rt;
+    case "call":
+      if (node.fn === "tuple" && node.args.length > 0) {
+        const elems = node.args.map((a) => inferNodeRt(a, cols, varRts, rightCols));
+        const text = `Tuple(${elems.map((e) => (e.nullable ? `Nullable(${e.text})` : e.text)).join(", ")})`;
+        return { kind: "tuple", text, nullable: false, elements: Object.freeze(elems) };
+      }
+      return ANY;
     default:
       return FLOAT;
   }
@@ -3217,6 +3234,22 @@ function evalRowExpr(
         compareSortKey,
         unsupported,
       });
+    }
+    case "call": {
+      if (node.fn === "tuple" && node.params.length === 0) {
+        const items = node.args.map((a) => evalRowExpr(a, rowIdx, data, colIndex, env, winCache));
+        const elems = items.map((it, idx) => {
+          const isNull = it.v === null;
+          const inferred = inferNodeRt(node.args[idx]!, data.cols);
+          const dtype = inferred.nullable || isNull ? ({ kind: "nullable" as const, inner: unwrapDtype(it.base) }) : unwrapDtype(it.base);
+          return Object.freeze({ dtype });
+        });
+        return {
+          v: items.map((it) => it.v),
+          base: { kind: "tuple", elements: Object.freeze(elems) },
+        };
+      }
+      return unsupported(`Server function ${JSON.stringify(node.fn)} is not supported in toLocal().`);
     }
     default:
       return unsupported(`Expression node ${JSON.stringify(node.kind)} is not supported in toLocal().`);
@@ -7749,6 +7782,9 @@ class LocalFrameImpl {
       if (typeof item === "string") {
         const col = this.#has(item);
         rawEntries.push([col.info.name, col.info.name]);
+      } else if (isColSelector(item)) {
+        const matched = resolveColSelector(item, this.#cols.map((c) => ({ name: c.info.name, rt: c.rt })), this.roles().roles, "select()");
+        for (const n of matched) rawEntries.push([n, n]);
       } else if (item !== null && typeof item === "object" && !Array.isArray(item) && !isEx(item) && !(item instanceof Placeholder)) {
         for (const [k, v] of plainEntries(item, "select")) {
           if (typeof v === "function") {
@@ -7762,7 +7798,7 @@ class LocalFrameImpl {
           }
         }
       } else {
-        fail("E-TYPE", 'select() expects column names or { alias: "col" | expr | ((r) => expr) } records.');
+        fail("E-TYPE", 'select() expects column names, cols.* selectors, or { alias: "col" | expr | ((r) => expr) } records.');
       }
     }
     if (rawEntries.length === 0) fail("E-TYPE", "select() needs at least one column.");
@@ -7813,7 +7849,13 @@ class LocalFrameImpl {
     if (names.length === 0) return this as unknown as LocalFrame;
     const dropped = new Set<string>();
     for (const raw of names) {
-      if (typeof raw !== "string") fail("E-TYPE", `drop() takes column names, not ${typeof raw}.`);
+      if (isColSelector(raw)) {
+        for (const n of resolveColSelector(raw, this.#cols.map((c) => ({ name: c.info.name, rt: c.rt })), this.roles().roles, "drop()", true)) {
+          dropped.add(n);
+        }
+        continue;
+      }
+      if (typeof raw !== "string") fail("E-TYPE", `drop() takes column names or cols.* selectors, not ${typeof raw}.`);
       const col = this.#has(raw);
       if (dropped.has(col.info.name)) fail("E-DUPCOL", `drop() names ${JSON.stringify(col.info.name)} twice.`);
       dropped.add(col.info.name);
@@ -7988,6 +8030,8 @@ class LocalFrameImpl {
         seen.add(col.info.name);
         names.push(col.info.name);
       }
+    } else if (isColSelector(cols)) {
+      names = resolveColSelector(cols, this.#cols.map((c) => ({ name: c.info.name, rt: c.rt })), this.roles().roles, "assignEach()", true);
     } else if (cols instanceof RegExp || typeof cols === "function") {
       const matcher = cols instanceof RegExp
         ? (() => {
@@ -8520,6 +8564,13 @@ class LocalFrameImpl {
       const only = rest[0];
       if (typeof only === "function") {
         runLocalCallback(only, "groupBy", [this.#ns], (raw) => this.#pushGroupRecord(raw, seen, keySpecs));
+      } else if (isColSelector(only)) {
+        for (const k of resolveColSelector(only, this.#cols.map((c) => ({ name: c.info.name, rt: c.rt })), this.roles().roles, "groupBy()")) {
+          const col = this.#has(k);
+          if (seen.has(col.info.name)) fail("E-DUPCOL", `groupBy() names ${JSON.stringify(col.info.name)} twice.`);
+          seen.add(col.info.name);
+          keySpecs.push(Object.freeze([col.info.name, Object.freeze({ kind: "col" as const, name: col.info.name }), col] as const));
+        }
       } else if (Array.isArray(only)) {
         for (const k of only) {
           if (typeof k !== "string") fail("E-TYPE", `groupBy() keys must be column names, not ${typeof k}.`);
@@ -8539,7 +8590,7 @@ class LocalFrameImpl {
       } else if (only !== null && typeof only === "object") {
         this.#pushGroupRecord(only, seen, keySpecs);
       } else {
-        fail("E-TYPE", "groupBy() expects column names, a callback, or { name: expr | ((r) => expr) } records.");
+        fail("E-TYPE", "groupBy() expects column names, cols.* selectors, a callback, or { name: expr | ((r) => expr) } records.");
       }
     } else {
       for (const item of rest) {
@@ -8549,10 +8600,17 @@ class LocalFrameImpl {
           seen.add(col.info.name);
           const node = Object.freeze({ kind: "col" as const, name: col.info.name });
           keySpecs.push(Object.freeze([col.info.name, node, col] as const));
+        } else if (isColSelector(item)) {
+          for (const k of resolveColSelector(item, this.#cols.map((c) => ({ name: c.info.name, rt: c.rt })), this.roles().roles, "groupBy()")) {
+            const col = this.#has(k);
+            if (seen.has(col.info.name)) fail("E-DUPCOL", `groupBy() names ${JSON.stringify(col.info.name)} twice.`);
+            seen.add(col.info.name);
+            keySpecs.push(Object.freeze([col.info.name, Object.freeze({ kind: "col" as const, name: col.info.name }), col] as const));
+          }
         } else if (item !== null && typeof item === "object" && !Array.isArray(item) && !isEx(item) && !(item instanceof Placeholder)) {
           this.#pushGroupRecord(item, seen, keySpecs);
         } else {
-          fail("E-TYPE", "groupBy() arguments must be column names or { name: expr | ((r) => expr) } records (with an optional trailing { dropNull } object).");
+          fail("E-TYPE", "groupBy() arguments must be column names, cols.* selectors, or { name: expr | ((r) => expr) } records (with an optional trailing { dropNull } object).");
         }
       }
     }
@@ -8561,6 +8619,99 @@ class LocalFrameImpl {
 
   agg(build: unknown): LocalFrame {
     return this._applyAgg([], build, false);
+  }
+
+  nest(rawName: unknown, rawSpec: unknown): LocalFrame {
+    const nestName = userName(rawName, "nest");
+    if (!isPlainObject(rawSpec)) fail("E-TYPE", "nest() requires an options object { select, by?, where?, distinct?, agg? }.");
+    const allowedKeys = new Set(["by", "select", "where", "distinct", "agg"]);
+    for (const k of Object.keys(rawSpec)) {
+      if (!allowedKeys.has(k)) fail("E-TYPE", `nest() does not recognise option ${JSON.stringify(k)}.`);
+    }
+    const opts = rawSpec as { by?: unknown; select?: unknown; where?: unknown; distinct?: unknown; agg?: unknown };
+    if (opts.select === undefined) fail("E-TYPE", "nest() requires { select } specifying child fields.");
+    if (opts.distinct !== undefined && typeof opts.distinct !== "boolean") fail("E-TYPE", "nest({ distinct }) must be a boolean.");
+    const selectorCols = this.#cols.map((c) => ({ name: c.info.name, rt: c.rt }));
+    const roleMap = this.roles().roles;
+
+    let fieldPairs: [string, Ex][];
+    if (Array.isArray(opts.select)) {
+      fieldPairs = opts.select.map((raw) => {
+        if (typeof raw !== "string") fail("E-TYPE", "nest({ select }) array entries must be column names.");
+        const col = this.#has(raw);
+        return [col.info.name, this.#ns[col.info.name]!];
+      });
+    } else if (isColSelector(opts.select)) {
+      fieldPairs = resolveColSelector(opts.select, selectorCols, roleMap, "nest({ select })").map((n) => [n, this.#ns[n]!]);
+    } else if (typeof opts.select === "function") {
+      fieldPairs = within([this.#ns], () => plainEntries((opts.select as (r: unknown) => unknown)(this.#ns), "nest({ select })")).map(([n, v]) => {
+        const fname = userName(n, "nest({ select })");
+        return [fname, assertRow(resolveDeferred(v, this.#ns), `nest field ${fname}`)];
+      });
+    } else if (opts.select !== null && typeof opts.select === "object") {
+      fieldPairs = plainEntries(opts.select, "nest({ select })").map(([k, v]) => {
+        const fname = userName(k, "nest({ select })");
+        const ex = typeof v === "string"
+          ? this.#ns[this.#has(v).info.name]!
+          : typeof v === "function"
+            ? assertRow(resolveDeferred(within([this.#ns], () => (v as (r: unknown) => unknown)(this.#ns)), this.#ns), `nest field ${fname}`)
+            : assertRow(resolveDeferred(v, this.#ns), `nest field ${fname}`);
+        return [fname, ex];
+      });
+    } else {
+      return fail("E-TYPE", "nest({ select }) expects column names, a cols.* selector, a record, or a callback.");
+    }
+    if (fieldPairs.length === 0) fail("E-TYPE", "nest({ select }) requires at least one field.");
+    const seenFields = new Set<string>();
+    for (const [n] of fieldPairs) {
+      if (seenFields.has(n)) fail("E-DUPCOL", `nest({ select }) names ${JSON.stringify(n)} twice.`);
+      seenFields.add(n);
+    }
+
+    const fieldExprs = fieldPairs.map(([, ex]) => ex);
+    let tupExpr = serverCall("tuple", fieldExprs, false);
+    const allTyped = fieldExprs.every((ex) => ex.rt.kind !== "any" && ex.rt.text.length > 0);
+    if (allTyped) {
+      const allValidNames = fieldPairs.every(([n]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(n));
+      if (allValidNames) {
+        const namedSpec: Record<string, TypeSpecImpl> = Object.create(null);
+        for (const [n, ex] of fieldPairs) namedSpec[n] = localRtSpec(ex.rt, ex.rt.nullable);
+        tupExpr = tupExpr.cast(t.Tuple(namedSpec));
+      } else {
+        tupExpr = tupExpr.cast(t.Tuple(...fieldExprs.map((ex) => localRtSpec(ex.rt, ex.rt.nullable))));
+      }
+    }
+    let nestedAgg = opts.distinct ? tupExpr.groupUniqArray() : tupExpr.groupArray();
+    if (opts.where !== undefined) {
+      const predVal = typeof opts.where === "function"
+        ? within([this.#ns], () => (opts.where as (r: unknown) => unknown)(this.#ns))
+        : opts.where;
+      nestedAgg = nestedAgg.where(assertRow(resolveDeferred(predVal, this.#ns), "nest({ where })"));
+    }
+
+    const aggPairs: [string, Ex][] = [];
+    if (opts.agg !== undefined) {
+      const rawAgg = typeof opts.agg === "function"
+        ? within([this.#ns], () => (opts.agg as (r: unknown) => unknown)(this.#ns))
+        : opts.agg;
+      for (const [k, v] of plainEntries(rawAgg, "nest({ agg })")) {
+        const aName = userName(k, "nest({ agg })");
+        const resolved = resolveDeferred(v, this.#ns);
+        if (!(resolved instanceof Ex) || resolved.grain !== "agg") {
+          fail("E-COMBO", `nest({ agg }) member ${JSON.stringify(aName)} must be an aggregate reduction.`);
+        }
+        aggPairs.push([aName, resolved]);
+      }
+    }
+    if (aggPairs.some(([k]) => k === nestName)) {
+      fail("E-DUPCOL", `nest() column ${JSON.stringify(nestName)} collides with an agg column of the same name.`);
+    }
+    aggPairs.push([nestName, nestedAgg]);
+
+    if (opts.by === undefined) {
+      return this._applyAgg([], () => localListed(aggPairs), false);
+    }
+    return this.groupBy(opts.by as never).agg(() => localListed(aggPairs));
   }
 
   withTotals(): LocalFrame {
@@ -10973,6 +11124,7 @@ function sealLocalPrototypes(): void {
     exists: "1 now",
     count: "1 now",
     agg: 1,
+    nest: 2,
     withTotals: 0,
     pivot: "1 by on values agg total",
     resample: "2 on by tz label fill",

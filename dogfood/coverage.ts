@@ -115,6 +115,8 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
   Builders: ["Types and constructors", () => lib["build"]],
   ts: ["Types and constructors", () => lib["ts"]],
   exact: ["Types and constructors", () => lib["exact"]],
+  cols: ["Types and constructors", () => lib["cols"]],
+  ColsNamespace: ["Types and constructors", () => lib["cols"]],
   Catalog: ["Catalog and connection", () => model],
   Connection: ["Catalog and connection", mockConn],
   CacheHandle: ["Catalog and connection", () => mockConn().cache],
@@ -132,7 +134,7 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
 };
 
 /** What the caller supplies, so there is nothing of ours to probe. */
-const supplied = new Set(["AnyFrame", "AnyTable", "Transport", "FixtureLab", "FilterJoinOptions", "LeftJoinOptions", "FullJoinOptions", "CrossJoinOptions", "JoinOptions", "LocalFilterJoinOptions", "LocalLeftJoinOptions", "LocalFullJoinOptions", "LocalCrossJoinOptions", "LocalJoinOptions", "JoinLocalOptions", "ExternalTablePart", "ExternalTableOptions", "ExternalTable", "AsofOptions", "ExecOptions", "ConnectOptions", "ConnectUrlOptions", "ConnectFromEnvOptions", "RetryOptions", "SealedHandlerOptions", "SealedQueryRunner", "SealedQueryOptionsExtras", "SealedQueryOptions", "SealedInfiniteQueryConfig", "SealedTypedInfiniteQueryConfig", "SealedInfiniteQueryOptions", "SealedResource", "StandardSchemaV1Issue", "StandardJsonSchemaOptions", "StandardJsonSchemaV1Props", "StandardSchemaV1Props", "StandardSchemaV1", "StandardJSONSchemaV1", "ChdfStandardSchema", "FromStandardSchemaSpecOptions"]);
+const supplied = new Set(["AnyFrame", "AnyTable", "Transport", "FixtureLab", "FilterJoinOptions", "LeftJoinOptions", "FullJoinOptions", "CrossJoinOptions", "JoinOptions", "LocalFilterJoinOptions", "LocalLeftJoinOptions", "LocalFullJoinOptions", "LocalCrossJoinOptions", "LocalJoinOptions", "JoinLocalOptions", "ExternalTablePart", "ExternalTableOptions", "ExternalTable", "AsofOptions", "ExecOptions", "ConnectOptions", "ConnectUrlOptions", "ConnectFromEnvOptions", "RetryOptions", "SealedHandlerOptions", "SealedQueryRunner", "SealedQueryOptionsExtras", "SealedQueryOptions", "SealedInfiniteQueryConfig", "SealedTypedInfiniteQueryConfig", "SealedInfiniteQueryOptions", "SealedResource", "StandardSchemaV1Issue", "StandardJsonSchemaOptions", "StandardJsonSchemaV1Props", "StandardSchemaV1Props", "StandardSchemaV1", "StandardJSONSchemaV1", "ChdfStandardSchema", "FromStandardSchemaSpecOptions", "InsertCellError", "QuarantinedRow", "DeadLetterSink", "InsertCheckRule", "ColSelector", "NestSpec", "PluginContext", "ConnectionPlugin", "CamelCasePluginOptions", "TenantRlsPluginOptions"]);
 /**
  * Values that belong to another entry point of the package (spec §3.2, decision 0097).
  * One that is built is probed in its own module and listed under its entry point,

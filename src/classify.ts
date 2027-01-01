@@ -111,6 +111,8 @@ const aggregates = (name: string, functions: Functions, depth = 0): boolean =>
  * aggregate called as a scalar would make the whole query an aggregation, so either way round is `E-TYPE`.
  */
 export function checkFunction(name: string, aggregate: boolean, lists: ReadonlySet<Functions>, allowed = false): void {
+  // Pure ClickHouse tuple() constructor used by nest() desugaring needs no catalog lookup (ADR 0250).
+  if (!aggregate && name === "tuple") return;
   // A plan that arrived from outside names a function its reader allowed, and that is the check where no list is known (L11).
   if (!lists.size && !allowed) fail("E-NAME", `${aggregate ? "aggFn" : "fn"}.${name} requires validation against the server's function list, but this frame has no catalog function list.`, { suggestion: "Create the frame from a catalog snapshot that includes the server's functions (re-run chdf pull)." });
   for (const functions of lists) {

@@ -74,6 +74,9 @@ built     semanticOverlay
 built     encodeCursor
 built     decodeCursor
 built     fromStandardSchema
+built     cols
+built     camelCasePlugin
+built     tenantRlsPlugin
 built     DecimalValue.unscaled
 built     DecimalValue.scale
 built     DecimalValue.toString
@@ -428,6 +431,7 @@ compiles  Frame.nanToNull
 compiles  Frame.last
 compiles  Frame.groupBy
 compiles  Frame.agg
+compiles  Frame.nest
 compiles  Frame.withTotals
 compiles  Frame.pivot
 compiles  Frame.resample
@@ -559,6 +563,7 @@ built     Connection.inline
 built     Connection.insert
 built     Connection.exec
 built     Connection.observe
+built     Connection.withPlugin
 built     Connection.doctor
 built     Connection.disconnect
 built     SealedClient.manifest
@@ -628,6 +633,7 @@ built     LocalFrame.tail
 built     LocalFrame.show
 built     LocalFrame.groupBy
 built     LocalFrame.agg
+built     LocalFrame.nest
 built     LocalFrame.withTotals
 built     LocalFrame.pivot
 built     LocalFrame.resample
@@ -684,3 +690,14 @@ built     SemanticModel.toJsonSchema
 built     SemanticModel.requestSchema
 built     SemanticModel.describe
 built     SemanticModel.toOverlay
+built     ColsNamespace.all
+built     ColsNamespace.numeric
+built     ColsNamespace.string
+built     ColsNamespace.temporal
+built     ColsNamespace.measures
+built     ColsNamespace.dimensions
+built     ColsNamespace.byType
+built     ColsNamespace.matching
+built     ColsNamespace.exclude
+built     ColsNamespace.prefix
+built     ColsNamespace.suffix

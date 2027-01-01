@@ -19,6 +19,7 @@ import type {
   ConnectOptions,
   ConnectUrlOptions,
   Connection,
+  ConnectionPlugin,
   DescribeOptions,
   DoctorReport,
   DomainValue,
@@ -26,12 +27,16 @@ import type {
   ExecOptions,
   ExecResult,
   ExecStatement,
+  InsertCellError,
+  InsertCheckRule,
   InsertOptions,
   InsertResult,
   Ledger,
   Observations,
   OverflowMode,
+  PluginContext,
   Profile,
+  QuarantinedRow,
   QueryBudget,
   QueryEvent,
   QueryOperation,
@@ -90,9 +95,10 @@ import {
 import { Ex, Placeholder, count as countImpl, dictGetImpl, lit, row } from "./expr.ts";
 import { attachCompiledDisplay, attachInspectHooks, formatEstimate, formatProfile, formatTablePreview, formatValueList } from "./format.ts";
 import { catalogSources } from "./info.ts";
-import { EXEC_OPT_KEYS, Fr, Table, UnopenedTable, adviseCapped, attachFrame, boundFrame, boundLimitFrame, cacheOf, compiledInsertTarget, execOf, factsOf, proofOf, sourceColsOf, sourceFrame, type FrameExecutor } from "./frame.ts";
+import { EXEC_OPT_KEYS, Fr, Table, UnopenedTable, adviseCapped, attachFrame, boundFrame, boundLimitFrame, cacheOf, compiledInsertTarget, execOf, factsOf, pluginViewOf, proofOf, sourceColsOf, sourceFrame, type FrameExecutor } from "./frame.ts";
 import {
   bindExecStatement,
+  buildDeadLetterJsonEachRow,
   buildInsertSql,
   columnInfosToSchema,
   encodeJsonEachRow,
@@ -100,7 +106,7 @@ import {
   isResultTable,
   resolveInsertColumns,
   resolveInsertTarget,
-  validateAndPackRows,
+  validateAndPackRowsWithOptions,
   validateTableBatch,
   type ResolvedInsertTarget,
   type TargetSchemaCol,
@@ -1024,11 +1030,19 @@ export function buildConnection(
     readonly onEvent?: (event: QueryEvent) => void;
     readonly traceparent?: string | (() => string | undefined);
     readonly doctorDiagnostics?: readonly DoctorDiagnostic[];
+    readonly plugins?: readonly ConnectionPlugin[];
   } = {},
 ): Connection {
   if (options.onEvent !== undefined && typeof options.onEvent !== "function") {
     fail("E-TYPE", "connect({ onEvent }) must be a function.");
   }
+  const activePlugins: readonly ConnectionPlugin[] = options.plugins ?? [];
+  const makePluginCtx = (snap: CatalogSnapshot, extra?: { readonly sources?: ReadonlyMap<string, readonly Col[]>; readonly bindings?: ReadonlyMap<string, unknown>; readonly rebuildWithPlan?: (plan: PlanNode, extraBindings: Readonly<Record<string, unknown>>) => Fr }): PluginContext => ({
+    snapshot: snap,
+    ...(options.database !== undefined ? { database: options.database } : {}),
+    capabilities,
+    ...(extra ?? {}),
+  }) as PluginContext;
   const onEvent = options.onEvent;
   const emitSafe = (ev: QueryEvent): void => {
     if (onEvent) emitEvent(onEvent, ev);
@@ -1753,13 +1767,55 @@ export function buildConnection(
     return undefined;
   };
 
+  const applyFramePlugins = (input: Fr): Fr => {
+    if (activePlugins.length === 0) return input;
+    let cur = input;
+    for (const plugin of activePlugins) {
+      if (!plugin.transformFrame) continue;
+      const pv = pluginViewOf(cur);
+      const ctx = makePluginCtx(activeSnapshot, {
+        sources: pv.sources,
+        bindings: pv.bindings,
+        rebuildWithPlan: (plan, extra) => pv.rebuild(plan, extra),
+      });
+      cur = plugin.transformFrame(cur as never, ctx) as unknown as Fr;
+    }
+    return cur;
+  };
+
+  const applyQueryPlugins = (q: CompiledQuery): CompiledQuery => {
+    if (activePlugins.length === 0) return q;
+    let cur = q;
+    const ctx = makePluginCtx(activeSnapshot);
+    for (const plugin of activePlugins) {
+      if (plugin.transformQuery) cur = plugin.transformQuery(cur, ctx);
+    }
+    return cur;
+  };
+
+  const applyResultPlugins = async (tbl: ResultTable): Promise<ResultTable> => {
+    if (activePlugins.length === 0) return tbl;
+    let cur: ResultTable = tbl;
+    const ctx = makePluginCtx(activeSnapshot);
+    for (const plugin of activePlugins) {
+      if (plugin.transformResult) cur = (await plugin.transformResult(cur as never, ctx)) as ResultTable;
+    }
+    return cur;
+  };
+
+  const applyAfterQueryPlugins = (ev: { readonly queryId: string; readonly sql: string; readonly rowCount?: number; readonly elapsedMs: number }): void => {
+    for (const plugin of activePlugins) {
+      plugin.afterQuery?.(ev);
+    }
+  };
+
   async function executeCollect(
     frame: Fr,
     execOptions: (ExecOptions & { readonly maxRows?: number }) | undefined,
     smallHint = false,
   ): Promise<ResultTable> {
     checkConnected();
-    frame = bindExecParams(frame, execOptions);
+    frame = applyFramePlugins(bindExecParams(frame, execOptions));
     const maxRows = execOptions?.maxRows !== undefined ? nonNeg(execOptions.maxRows, "maxRows must be a non-negative integer") : undefined;
     const budget = mergeBudget(execOptions?.budget);
     const fetchBudget = probeRowBudget(budget, maxRows);
@@ -1804,7 +1860,7 @@ export function buildConnection(
         operation: "collect",
         customQueryId,
       });
-      if (cached) return attachSem(cached);
+      if (cached) return attachSem(await applyResultPlugins(cached));
     }
 
     const preflightOpts: ExecOptions | undefined = execOptions || resolvedTp !== undefined
@@ -1832,14 +1888,15 @@ export function buildConnection(
         if (runCompiledChecks) {
           await runChecks(transport, compiled.checks, signal, checkTrackHooks(queryId, compiled.planHash, reqExtras), compiled.settings, compiled.externalTables);
         }
-        const req: TransportRequest = { queryId, query, small, signal, ...reqExtras };
+        const execReqQuery = applyQueryPlugins(query);
+        const req: TransportRequest = { queryId, query: execReqQuery, small, signal, ...reqExtras };
         attachRequestLimits(req, fetchBudget);
         attachTracker(req, tracker);
         let response: Awaited<ReturnType<Transport["execute"]>>;
         try {
           response = await transport.execute(req);
         } catch (err) {
-          enrichBudgetError(err, frame, activeSnapshot, query);
+          enrichBudgetError(err, frame, activeSnapshot, execReqQuery);
         }
         tracker.codec = tracker.codec ?? response.codec;
 
@@ -1912,6 +1969,14 @@ export function buildConnection(
           }));
         }
         finishTracked(tracker, wireInfo, bytes.byteLength, result.numRows, "none");
+        if (activePlugins.length > 0) {
+          applyAfterQueryPlugins({
+            queryId: tracker.queryId,
+            sql: execReqQuery.sql,
+            rowCount: result.numRows,
+            elapsedMs: Math.max(0, Math.round(nowTimer() - startMs)),
+          });
+        }
         return result;
       } catch (err) {
         try {
@@ -1967,13 +2032,13 @@ export function buildConnection(
         finishTracked(tracker, undefined, stats?.wireBytes ?? 0, decoded.numRows, "inflight");
       }
       if (WITH_META in (decoded as unknown as Record<symbol, unknown>)) {
-        return attachSem((decoded as unknown as TableImpl)[WITH_META]({ cache: "inflight" }) as unknown as ResultTable);
+        return attachSem(await applyResultPlugins((decoded as unknown as TableImpl)[WITH_META]({ cache: "inflight" }) as unknown as ResultTable));
       }
     }
     if ((shared || shouldWriteCache) && WITH_META in (decoded as unknown as Record<symbol, unknown>)) {
-      return attachSem((decoded as unknown as TableImpl)[WITH_META]({}) as unknown as ResultTable);
+      return attachSem(await applyResultPlugins((decoded as unknown as TableImpl)[WITH_META]({}) as unknown as ResultTable));
     }
-    return attachSem(decoded);
+    return attachSem(await applyResultPlugins(decoded));
   }
 
   async function executeHead(
@@ -3132,21 +3197,29 @@ export function buildConnection(
 
     terminal(name: string, frame: Fr, args: readonly unknown[]): unknown {
       const a0 = args[0], a1 = args[1] as ExecOptions | undefined;
+      let f = frame;
+      if (activePlugins.length > 0 && name !== "head" && name !== "show" && name !== "one" && name !== "maybeOne") {
+        try {
+          f = applyFramePlugins(frame);
+        } catch (err) {
+          return Promise.reject(err);
+        }
+      }
       switch (name) {
-        case "head": return executeHead(frame, a0, a1);
-        case "show": return executeHead(frame, a0, a1, 20, "show() takes a non-negative integer").then((t) => (console.log(formatTableForShow(t)), t));
-        case "one": return executeOne(frame, a0 as ExecOptions | undefined);
-        case "maybeOne": return executeMaybeOne(frame, a0 as ExecOptions | undefined);
-        case "scalar": return executeScalar(frame, a0, a1 as (ExecOptions & { readonly strict?: boolean }) | undefined);
-        case "exists": return executeExists(frame, a0 as ExecOptions | undefined);
-        case "count": return executeCount(frame, a0 as ExecOptions | undefined);
-        case "stream": return executeStream(frame, a0 as ExecOptions | undefined);
-        case "schema": return executeSchema(frame, a0 as ExecOptions | undefined);
-        case "estimate": return executeEstimate(frame, a0 as ExecOptions | undefined);
-        case "explain": return executeExplain(frame, a0 as (ExecOptions & { readonly indexes?: boolean }) | undefined);
-        case "values": return executeValues(frame, a0, a1 as (ValuesOptions & ExecOptions) | undefined);
-        case "describe": return executeDescribe(frame, a0 as (DescribeOptions<Record<string, never>> & ExecOptions) | undefined);
-        case "toArrow": return executeToArrow(frame, a0 as ExecOptions | undefined);
+        case "head": return executeHead(f, a0, a1);
+        case "show": return executeHead(f, a0, a1, 20, "show() takes a non-negative integer").then((t) => (console.log(formatTableForShow(t)), t));
+        case "one": return executeOne(f, a0 as ExecOptions | undefined);
+        case "maybeOne": return executeMaybeOne(f, a0 as ExecOptions | undefined);
+        case "scalar": return executeScalar(f, a0, a1 as (ExecOptions & { readonly strict?: boolean }) | undefined);
+        case "exists": return executeExists(f, a0 as ExecOptions | undefined);
+        case "count": return executeCount(f, a0 as ExecOptions | undefined);
+        case "stream": return executeStream(f, a0 as ExecOptions | undefined);
+        case "schema": return executeSchema(f, a0 as ExecOptions | undefined);
+        case "estimate": return executeEstimate(f, a0 as ExecOptions | undefined);
+        case "explain": return executeExplain(f, a0 as (ExecOptions & { readonly indexes?: boolean }) | undefined);
+        case "values": return executeValues(f, a0, a1 as (ValuesOptions & ExecOptions) | undefined);
+        case "describe": return executeDescribe(f, a0 as (DescribeOptions<Record<string, never>> & ExecOptions) | undefined);
+        case "toArrow": return executeToArrow(f, a0 as ExecOptions | undefined);
         default: return notYet(`Frame.${name}()`);
       }
     },
@@ -3467,13 +3540,13 @@ export function buildConnection(
         );
       }),
 
-      insert: takes("insert", "3 batchRows columns asyncInsert waitForAsyncInsert format signal queryId settings headers headerTimeout timeout logComment traceparent", async (
+      insert: takes("insert", "3 batchRows columns asyncInsert waitForAsyncInsert format validate aliases onInvalidRow deadLetter checks enforceChecks signal queryId settings headers headerTimeout timeout logComment traceparent", async (
         rawTarget: unknown,
         data: unknown,
         rawOptions?: unknown,
       ): Promise<InsertResult> => {
         checkConnected();
-        const opts = (rawOptions === undefined ? {} : given(rawOptions, "insert", "batchRows", "columns", "asyncInsert", "waitForAsyncInsert", "format", "signal", "queryId", "settings", "headers", "headerTimeout", "timeout", "logComment", "traceparent")) as InsertOptions;
+        let opts = (rawOptions === undefined ? {} : given(rawOptions, "insert", "batchRows", "columns", "asyncInsert", "waitForAsyncInsert", "format", "validate", "aliases", "onInvalidRow", "deadLetter", "checks", "enforceChecks", "signal", "queryId", "settings", "headers", "headerTimeout", "timeout", "logComment", "traceparent")) as InsertOptions;
         const writer = transportWriters.get(transport) ?? getDirectWriter(transport);
         if (!writer) {
           return fail("E-CAPABILITY", "This transport does not support Connection.insert().", {
@@ -3486,6 +3559,18 @@ export function buildConnection(
         }
         if (opts.format !== undefined && opts.format !== "arrow" && opts.format !== "json") {
           fail("E-TYPE", 'insert({ format }) must be "arrow" or "json".');
+        }
+        if (opts.validate !== undefined && opts.validate !== "strict" && opts.validate !== "lax") {
+          fail("E-TYPE", 'insert({ validate }) must be "strict" or "lax".');
+        }
+        if (opts.onInvalidRow !== undefined && opts.onInvalidRow !== "throw" && opts.onInvalidRow !== "skip" && opts.onInvalidRow !== "quarantine") {
+          fail("E-TYPE", 'insert({ onInvalidRow }) must be "throw", "skip", or "quarantine".');
+        }
+        if (opts.deadLetter !== undefined && opts.onInvalidRow !== "quarantine") {
+          fail("E-TYPE", 'insert({ deadLetter }) requires onInvalidRow: "quarantine".');
+        }
+        if (opts.enforceChecks !== undefined && typeof opts.enforceChecks !== "boolean") {
+          fail("E-TYPE", "insert({ enforceChecks }) must be a boolean.");
         }
         if (opts.asyncInsert !== undefined && typeof opts.asyncInsert !== "boolean") {
           fail("E-TYPE", "insert({ asyncInsert }) must be a boolean.");
@@ -3503,14 +3588,22 @@ export function buildConnection(
         if (opts.headerTimeout !== undefined) parseOptionalTimeoutMs(opts.headerTimeout);
         if (opts.timeout !== undefined) parseOptionalTimeoutMs(opts.timeout);
 
-        const lookupSnapshotCols = (db: string | undefined, tbl: string): readonly TargetSchemaCol[] | undefined => {
+        const lookupSnapshotInfo = (db: string | undefined, tbl: string): TableInfo | undefined => {
           const fq = db !== undefined ? `${db}.${tbl}` : undefined;
-          const info = (fq ? activeSnapshot.tables.find((tb) => `${tb.database}.${tb.table}` === fq) ?? openedTableInfos.get(fq) : undefined)
+          return (fq ? activeSnapshot.tables.find((tb) => `${tb.database}.${tb.table}` === fq) ?? openedTableInfos.get(fq) : undefined)
             ?? (db === undefined ? activeSnapshot.tables.find((tb) => tb.table === tbl) : undefined);
+        };
+        const lookupSnapshotCols = (db: string | undefined, tbl: string): readonly TargetSchemaCol[] | undefined => {
+          const info = lookupSnapshotInfo(db, tbl);
           return info ? columnInfosToSchema(info.columns) : undefined;
         };
+        const lookupSnapshotConstraints = (db: string | undefined, tbl: string): readonly InsertCheckRule[] | undefined => {
+          const info = lookupSnapshotInfo(db, tbl);
+          const list = info?.constraints?.filter((c) => c.kind === "check");
+          return list?.length ? list : undefined;
+        };
 
-        let target: ResolvedInsertTarget = resolveInsertTarget(rawTarget, defaultDatabase, lookupSnapshotCols);
+        let target: ResolvedInsertTarget = resolveInsertTarget(rawTarget, defaultDatabase, lookupSnapshotCols, lookupSnapshotConstraints);
         if (!target.schemaCols) {
           // Table created after connect(): fetch live column definitions once so E-NAME/nullability/Enum checks always hold.
           const desc = await runMetadataQuery(transport, `DESCRIBE TABLE ${target.sqlName}`, [], opts.signal);
@@ -3552,7 +3645,12 @@ export function buildConnection(
         let rowsWritten = 0n;
         let bytesSent = 0n;
         let batches = 0;
+        let rowsSkipped = 0n;
+        let rowsQuarantined = 0n;
+        const quarantinedAll: QuarantinedRow[] = [];
+        const errorsAll: InsertCellError[] = [];
         const queryIds: string[] = [];
+        let rowOffset = 0;
 
         const nextBatchQueryId = (): string => {
           if (!reqQueryId) return makeQueryId();
@@ -3585,6 +3683,27 @@ export function buildConnection(
           }
         };
 
+        const sendDeadLetter = async (batchQuarantined: readonly QuarantinedRow[]): Promise<void> => {
+          if (batchQuarantined.length === 0 || !opts.deadLetter) return;
+          if (opts.deadLetter.handler) {
+            await opts.deadLetter.handler(batchQuarantined);
+          }
+          if (opts.deadLetter.table !== undefined) {
+            const dlqTarget = resolveInsertTarget(opts.deadLetter.table, defaultDatabase, lookupSnapshotCols);
+            const dlqBody = buildDeadLetterJsonEachRow(target.label, batchQuarantined);
+            const dlqSql = buildInsertSql(dlqTarget.sqlName, ["source_table", "row_index", "raw_row", "errors"], "JSONEachRow");
+            await writer.insert({
+              queryId: makeQueryId(),
+              insertSql: dlqSql,
+              format: "JSONEachRow",
+              body: dlqBody,
+              rowCount: batchQuarantined.length,
+              ...writeMetaBase,
+            });
+            cacheHandle.invalidate({ alias: dlqTarget.label });
+          }
+        };
+
         const sendTable = async (tbl: ResultTable): Promise<void> => {
           if (tbl.numRows === 0) return;
           for (let start = 0; start < tbl.numRows; start += batchRows) {
@@ -3606,15 +3725,44 @@ export function buildConnection(
           if (rows.length === 0) return;
           for (let start = 0; start < rows.length; start += batchRows) {
             const end = Math.min(rows.length, start + batchRows);
-            const slice = start === 0 && end === rows.length ? rows : rows.slice(start, end);
-            const packed = validateAndPackRows(slice, target, opts.columns);
+            let slice: readonly unknown[] = start === 0 && end === rows.length ? rows : rows.slice(start, end);
+            let batchOpts: InsertOptions = opts;
+            if (activePlugins.length > 0) {
+              const pCtx = makePluginCtx(activeSnapshot);
+              for (let i = activePlugins.length - 1; i >= 0; i--) {
+                const plugin = activePlugins[i]!;
+                if (plugin.transformInsert) {
+                  const res = plugin.transformInsert(target.label, slice as readonly Record<string, unknown>[], batchOpts, pCtx);
+                  slice = res.rows;
+                  if (res.options) batchOpts = res.options;
+                }
+              }
+            }
+            const packed = validateAndPackRowsWithOptions(slice, target, {
+              explicitColumns: batchOpts.columns,
+              validate: batchOpts.validate,
+              aliases: batchOpts.aliases,
+              onInvalidRow: batchOpts.onInvalidRow,
+              checks: batchOpts.checks,
+              enforceChecks: batchOpts.enforceChecks,
+              rowOffset,
+            });
+            rowOffset += slice.length;
+            if (packed.skippedCount > 0) rowsSkipped += BigInt(packed.skippedCount);
+            if (packed.errors.length > 0) errorsAll.push(...packed.errors);
+            if (packed.quarantined.length > 0) {
+              rowsQuarantined += BigInt(packed.quarantined.length);
+              quarantinedAll.push(...packed.quarantined);
+              await sendDeadLetter(packed.quarantined);
+            }
+            if (packed.validCount === 0) continue;
             if (wireFormat === "ArrowStream") {
               const bytes = arrowCodec!.encode(packed.table);
-              await sendPayload(packed.columns, bytes, slice.length, "ArrowStream");
+              await sendPayload(packed.columns, bytes, packed.validCount, "ArrowStream");
             } else {
               const dtypes = packed.columns.map((n) => target.schemaCols?.find((c) => c.name === n)?.dtype ?? parseDtype("String"));
-              const bytes = encodeJsonEachRow(packed.columns, packed.normalizedCols, slice.length, dtypes);
-              await sendPayload(packed.columns, bytes, slice.length, "JSONEachRow");
+              const bytes = encodeJsonEachRow(packed.columns, packed.normalizedCols, packed.validCount, dtypes);
+              await sendPayload(packed.columns, bytes, packed.validCount, "JSONEachRow");
             }
           }
         };
@@ -3694,6 +3842,9 @@ export function buildConnection(
           format: chosenFormat,
           queryIds: Object.freeze(queryIds),
           ...(queryIds.length === 1 ? { queryId: queryIds[0]! } : {}),
+          ...(opts.onInvalidRow === "skip" || rowsSkipped > 0n ? { rowsSkipped } : {}),
+          ...(opts.onInvalidRow === "quarantine" || rowsQuarantined > 0n ? { rowsQuarantined, quarantined: Object.freeze(quarantinedAll) } : {}),
+          ...(errorsAll.length > 0 ? { errors: Object.freeze(errorsAll) } : {}),
         });
       }),
 
@@ -3804,6 +3955,18 @@ export function buildConnection(
           : curSnapshot;
         const nextCat = buildCatalog(nextSnapshot, roles ? { roles } : undefined) as Catalog;
         return wrapCatalog(nextSnapshot, nextCat, roles);
+      }),
+
+      withPlugin: takes("withPlugin", 1, (rawPlugin: unknown): Connection => {
+        if (!isPlainObject(rawPlugin) || typeof (rawPlugin as { name?: unknown }).name !== "string" || !(rawPlugin as { name: string }).name.length) {
+          fail("E-TYPE", "withPlugin() requires a plugin object with a non-empty string 'name'.");
+        }
+        const plugin = rawPlugin as unknown as ConnectionPlugin;
+        return buildConnection(curSnapshot, capabilities, transport, {
+          ...options,
+          ...(roles ? { roles } : {}),
+          plugins: Object.freeze([...activePlugins, plugin]),
+        });
       }),
 
       doctor: takes("doctor", 0, (): DoctorReport => buildDoctorReport(capabilities, doctorDiagnostics)),

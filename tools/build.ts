@@ -376,6 +376,9 @@ export declare const encodeCursor: typeof C.encodeCursor;
 export declare const decodeCursor: typeof C.decodeCursor;
 export declare const fromStandardSchema: typeof C.fromStandardSchema;
 export declare const externalTable: typeof C.externalTable;
+export declare const cols: C.ColsNamespace;
+export declare const camelCasePlugin: typeof C.camelCasePlugin;
+export declare const tenantRlsPlugin: typeof C.tenantRlsPlugin;
 export declare function wireParams(compiled: C.CompiledQuery): Readonly<Record<string, unknown>>;
 `,
   );

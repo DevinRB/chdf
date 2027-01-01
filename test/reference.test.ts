@@ -530,6 +530,23 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "Frame.joinLocal": "sugar over externalTable() + join/semiJoin/antiJoin/asofJoin (#750, ADR 0247): test/dual-exec.test.ts holds it",
   "LocalFrame.joinLocal": "in-memory parity sugar over LocalFrame joins (#750, ADR 0247): test/dual-exec.test.ts holds it",
   "CompiledQuery.externalTables": "optional compiled multipart external-table payload metadata (#750, ADR 0247): test/dual-exec.test.ts holds it",
+  cols: "static column selector namespace desugaring to existing IR nodes (#753, ADR 0250): test/wave-f8a.test.ts holds it",
+  "ColsNamespace.all": "static column selector desugaring to existing IR nodes (#753, ADR 0250): test/wave-f8a.test.ts holds it",
+  "ColsNamespace.numeric": "static column selector desugaring to existing IR nodes (#753, ADR 0250): test/wave-f8a.test.ts holds it",
+  "ColsNamespace.string": "static column selector desugaring to existing IR nodes (#753, ADR 0250): test/wave-f8a.test.ts holds it",
+  "ColsNamespace.temporal": "static column selector desugaring to existing IR nodes (#753, ADR 0250): test/wave-f8a.test.ts holds it",
+  "ColsNamespace.measures": "static column selector desugaring to existing IR nodes (#753, ADR 0250): test/wave-f8a.test.ts holds it",
+  "ColsNamespace.dimensions": "static column selector desugaring to existing IR nodes (#753, ADR 0250): test/wave-f8a.test.ts holds it",
+  "ColsNamespace.byType": "static column selector desugaring to existing IR nodes (#753, ADR 0250): test/wave-f8a.test.ts holds it",
+  "ColsNamespace.matching": "static column selector desugaring to existing IR nodes (#753, ADR 0250): test/wave-f8a.test.ts holds it",
+  "ColsNamespace.exclude": "static column selector desugaring to existing IR nodes (#753, ADR 0250): test/wave-f8a.test.ts holds it",
+  "ColsNamespace.prefix": "static column selector desugaring to existing IR nodes (#753, ADR 0250): test/wave-f8a.test.ts holds it",
+  "ColsNamespace.suffix": "static column selector desugaring to existing IR nodes (#753, ADR 0250): test/wave-f8a.test.ts holds it",
+  "Frame.nest": "Malloy-style nest() desugaring to groupBy().agg(groupArray(accurateCast(tuple(...)))) (#753, ADR 0250): test/wave-f8a.test.ts holds it",
+  "LocalFrame.nest": "in-memory Malloy-style nest() parity evaluator (#753, ADR 0250): test/wave-f8a.test.ts holds it",
+  camelCasePlugin: "Kysely-style ConnectionPlugin for snake_case <-> camelCase mapping (#753, ADR 0250): test/wave-f8a.test.ts holds it",
+  tenantRlsPlugin: "Kysely-style ConnectionPlugin enforcing L8-parameterized tenant RLS (#753, ADR 0250): test/wave-f8a.test.ts holds it",
+  "Connection.withPlugin": "returns a plugin-scoped Connection sharing transport (#753, ADR 0250): test/wave-f8a.test.ts holds it",
 };
 
 /**

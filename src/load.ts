@@ -991,7 +991,7 @@ function held(plan: Plan, allowed: ReadonlySet<string>): void {
     const node = value as { kind?: unknown; fn?: string };
     if (node.kind === "raw" || node.kind === "rawQuery") refuse("raw SQL fragments are forbidden in safe mode");
     if (node.kind === "call" || node.kind === "aggCall") {
-      if (!allowed.has(node.fn!)) refuse(`function ${node.fn} is not in allowFunctions`);
+      if (!(node.kind === "call" && node.fn === "tuple") && !allowed.has(node.fn!)) refuse(`function ${node.fn} is not in allowFunctions`);
       allowedCalls.add(value);
     }
     for (const part of Object.values(value)) todo.push(part);
