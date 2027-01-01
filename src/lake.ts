@@ -13,13 +13,18 @@
 //   to ClickHouse `icebergS3()` / `s3Tables()` using L8-safe builders from `src/sources.ts`.
 
 import { parseIcebergJson } from "icebird/src/json.js";
+import { applicablePositionDeletes, deleteFileAppliesToDataEntry, isDeletionVector } from "icebird/src/delete.js";
 import { fetchDeleteMaps, translateS3Url } from "icebird/src/fetch.js";
 import { fetchManifestEntries, icebergManifestList, splitManifestEntries } from "icebird/src/manifest.js";
 import { fileMightMatch, manifestMightMatch, partitionMightMatch } from "icebird/src/prune.js";
-import { readDataFile } from "icebird/src/read.js";
-import { canSkipRowGroup, columnsNeededForFilter } from "hyparquet/src/filter.js";
+import { sanitize } from "icebird/src/utils.js";
+import { canSkipRowGroup } from "hyparquet/src/filter.js";
 import { parquetMetadataAsync, parquetSchema } from "hyparquet/src/metadata.js";
-import type { AsyncBuffer, ParquetQueryFilter, SchemaElement, SchemaTree } from "hyparquet";
+import { parquetReadObjects } from "hyparquet/src/read.js";
+import { parquetScan } from "hyparquet/src/scan.js";
+import { cachedAsyncBuffer } from "hyparquet/src/utils.js";
+import { compressors } from "hyparquet-compressors";
+import type { AsyncBuffer, FileMetaData, ParquetQueryFilter, SchemaElement, SchemaTree } from "hyparquet";
 import type {
   AnyConnection,
   AnyFrame,
@@ -37,7 +42,7 @@ import type {
   Table,
 } from "../spec/contracts.ts";
 import { gunzipSync } from "./compress.ts";
-import { isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
+import { civilDate, daysFromCivil, formatDecimal, isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { literal } from "./expr.ts";
 import { wrapNullableSpec } from "./from-standard-schema.ts";
@@ -49,6 +54,7 @@ import {
 } from "./iceberg-shared.ts";
 import { buildColumn, toLocal } from "./local.ts";
 import { TableImpl, type ColumnInit } from "./result.ts";
+import { registerLocalFrameAlias } from "./semantics.ts";
 import { icebergS3, s3Tables, type ExternalAuth, type IcebergTimeTravel } from "./sources.ts";
 import { isPlainObject } from "./takes.ts";
 import { t, type TypeSpecImpl } from "./types.ts";
@@ -93,7 +99,7 @@ export type IcebergTableTarget =
       readonly catalogUrl?: never;
     }
   | {
-      /** Iceberg table root URL (discovers latest metadata via `metadata/version-hint.text` or S3 listing). */
+      /** Iceberg table root URL (discovers latest metadata via `metadata/version-hint.text`). */
       readonly tableUrl: string;
       readonly metadataLocation?: never;
       readonly catalogUrl?: never;
@@ -324,9 +330,12 @@ interface RequestContext {
   readonly storageAuth: IcebergRestAuth;
   readonly storageBearer?: string;
   readonly s3Endpoint?: string;
+  readonly s3Region?: string;
   readonly signal?: AbortSignal;
   readonly now: Date;
   readonly initialFetchSize?: number;
+  readonly bufferCache: Map<string, Promise<AsyncBuffer>>;
+  readonly metaCache: Map<string, Promise<FileMetaData>>;
   scannedBytes: number;
 }
 
@@ -362,11 +371,15 @@ interface PreparedScan {
   readonly prunedDataFiles: number;
   readonly retainedDataEntries: readonly ManifestEntry[];
   readonly deleteEntries: readonly ManifestEntry[];
+  readonly deleteBytes: number;
+  readonly deleteRows: number;
   readonly wholeFileBytes: number;
   estimatedBytes: number;
   estimatedRows: number;
   budgetBasis: IcebergBudgetBasis;
   readonly partitionFilterApplied: boolean;
+  readonly normalizedFilter?: IcebergFilter;
+  readonly pruningFilter?: ParquetQueryFilter;
   readonly warnings: string[];
   readonly ctx: RequestContext;
   readonly resolver: Resolver;
@@ -380,7 +393,7 @@ function encodeS3Key(key: string): string {
     .join("/");
 }
 
-function translateStorageUrl(rawUrl: string, s3Endpoint?: string): string {
+function translateStorageUrl(rawUrl: string, s3Endpoint?: string, s3Region?: string): string {
   if (/^s3a?:\/\//i.test(rawUrl)) {
     const rest = rawUrl.slice(rawUrl.indexOf("://") + 3);
     const slash = rest.indexOf("/");
@@ -392,6 +405,9 @@ function translateStorageUrl(rawUrl: string, s3Endpoint?: string): string {
     if (s3Endpoint) {
       const base = s3Endpoint.replace(/\/+$/, "");
       return `${base}/${encodeURIComponent(bucket)}/${encodeS3Key(key)}`;
+    }
+    if (s3Region && s3Region !== "us-east-1") {
+      return `https://${bucket}.s3.${s3Region}.amazonaws.com/${encodeS3Key(key)}`;
     }
     return translateS3Url(rawUrl);
   }
@@ -547,7 +563,7 @@ async function createHttpRangeBuffer(
   ctx: RequestContext,
   byteLengthHint?: number,
 ): Promise<AsyncBuffer> {
-  const url = translateStorageUrl(rawUrl, ctx.s3Endpoint);
+  const url = translateStorageUrl(rawUrl, ctx.s3Endpoint, ctx.s3Region);
   const signalOpt = ctx.signal ? { signal: ctx.signal } : {};
 
   let byteLength: number | undefined =
@@ -663,13 +679,37 @@ async function createHttpRangeBuffer(
 function createEdgeResolver(ctx: RequestContext): Resolver {
   return {
     reader(path: string, byteLength?: number): Promise<AsyncBuffer> {
-      return createHttpRangeBuffer(path, ctx, byteLength);
+      const key = `${path}\0${byteLength ?? ""}`;
+      let pending = ctx.bufferCache.get(key);
+      if (!pending) {
+        pending = createHttpRangeBuffer(path, ctx, byteLength).then((buf) => cachedAsyncBuffer(buf));
+        ctx.bufferCache.set(key, pending);
+      }
+      return pending;
     },
   };
 }
 
+async function getCachedParquetMetadata(
+  scan: PreparedScan,
+  filePath: string,
+  fileSize?: number,
+): Promise<{ readonly asyncBuffer: AsyncBuffer; readonly meta: FileMetaData }> {
+  const hint = fileSize !== undefined && fileSize > 0 ? fileSize : undefined;
+  const asyncBuffer = await scan.resolver.reader(filePath, hint);
+  const key = `${filePath}\0${hint ?? ""}`;
+  let pending = scan.ctx.metaCache.get(key);
+  if (!pending) {
+    const fetchSize = scan.ctx.initialFetchSize ?? DEFAULT_FOOTER_FETCH_BYTES;
+    pending = parquetMetadataAsync(asyncBuffer, { initialFetchSize: fetchSize });
+    scan.ctx.metaCache.set(key, pending);
+  }
+  const meta = await pending;
+  return { asyncBuffer, meta };
+}
+
 async function fetchText(rawUrl: string, ctx: RequestContext): Promise<string> {
-  const url = translateStorageUrl(rawUrl, ctx.s3Endpoint);
+  const url = translateStorageUrl(rawUrl, ctx.s3Endpoint, ctx.s3Region);
   const headers = await buildSignedHeaders("GET", url, ctx.baseHeaders, ctx.storageAuth, ctx.storageBearer, ctx.now, "s3");
   const res = await ctx.fetchFn(url, { method: "GET", headers, ...(ctx.signal ? { signal: ctx.signal } : {}) });
   if (!res.ok) {
@@ -867,14 +907,28 @@ function bytesToUuid(bytes: Uint8Array): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
-function parseDecimalString(s: string, scale: number): bigint {
+function parseDecimalString(raw: string, scale: number): bigint {
+  const s = raw.trim();
   const neg = s.startsWith("-");
-  const body = neg ? s.slice(1) : s;
-  const [intPart = "0", fracPart = ""] = body.split(".");
-  const factor = 10n ** BigInt(scale);
-  const padded = fracPart.padEnd(scale, "0").slice(0, scale);
-  const mag = BigInt(intPart || "0") * factor + (scale > 0 ? BigInt(padded) : 0n);
-  return neg ? -mag : mag;
+  const unsigned = neg || s.startsWith("+") ? s.slice(1) : s;
+  const expIdx = unsigned.search(/[eE]/);
+  const mantissa = expIdx >= 0 ? unsigned.slice(0, expIdx) : unsigned;
+  const exp = expIdx >= 0 ? Number(unsigned.slice(expIdx + 1)) : 0;
+  const [intPart = "0", fracPart = ""] = mantissa.split(".");
+  const digits = `${intPart}${fracPart}`.replace(/^0+(?=\d)/, "") || "0";
+  const shift = scale + exp - fracPart.length;
+  let mag: bigint;
+  if (shift >= 0) {
+    mag = BigInt(digits) * 10n ** BigInt(shift);
+  } else {
+    const drop = -shift;
+    if (drop >= digits.length) {
+      mag = 0n;
+    } else {
+      mag = BigInt(digits.slice(0, digits.length - drop));
+    }
+  }
+  return neg && mag !== 0n ? -mag : mag;
 }
 
 function normalizeIcebergValue(rawVal: unknown, dtype: ChDtype): unknown {
@@ -894,7 +948,10 @@ function normalizeIcebergValue(rawVal: unknown, dtype: ChDtype): unknown {
     case "float":
       return typeof rawVal === "bigint" ? Number(rawVal) : Number(rawVal);
     case "decimal": {
-      if (isDecimalValue(rawVal)) return rawVal.unscaled;
+      if (isDecimalValue(rawVal)) {
+        if (rawVal.scale === base.scale) return rawVal.unscaled;
+        return parseDecimalString(formatDecimal(rawVal.unscaled, rawVal.scale), base.scale);
+      }
       if (typeof rawVal === "bigint") return rawVal;
       if (typeof rawVal === "number") return parseDecimalString(String(rawVal), base.scale);
       if (typeof rawVal === "string") return parseDecimalString(rawVal, base.scale);
@@ -932,6 +989,49 @@ function normalizeIcebergValue(rawVal: unknown, dtype: ChDtype): unknown {
       if (rawVal instanceof Uint8Array) return utf8Decoder.decode(rawVal);
       if (typeof rawVal === "object") return JSON.stringify(rawVal);
       return String(rawVal);
+    }
+    case "array": {
+      if (!Array.isArray(rawVal)) return Object.freeze([]);
+      return Object.freeze(rawVal.map((item) => normalizeIcebergValue(item, base.item)));
+    }
+    case "tuple": {
+      if (Array.isArray(rawVal)) {
+        return Object.freeze(base.elements.map((el, i) => normalizeIcebergValue(rawVal[i], el.dtype)));
+      }
+      if (typeof rawVal === "object") {
+        const rec = rawVal as Record<string, unknown>;
+        return Object.freeze(
+          base.elements.map((el, i) => normalizeIcebergValue(el.name !== undefined ? rec[el.name] : rec[String(i)], el.dtype)),
+        );
+      }
+      return rawVal;
+    }
+    case "map": {
+      const out = new Map<unknown, unknown>();
+      if (rawVal instanceof Map) {
+        for (const [k, v] of rawVal.entries()) {
+          out.set(normalizeIcebergValue(k, base.key), normalizeIcebergValue(v, base.value));
+        }
+        return out;
+      }
+      if (Array.isArray(rawVal)) {
+        for (const entry of rawVal) {
+          if (Array.isArray(entry) && entry.length >= 2) {
+            out.set(normalizeIcebergValue(entry[0], base.key), normalizeIcebergValue(entry[1], base.value));
+          } else if (entry && typeof entry === "object" && "key" in (entry as Record<string, unknown>)) {
+            const e = entry as { readonly key: unknown; readonly value: unknown };
+            out.set(normalizeIcebergValue(e.key, base.key), normalizeIcebergValue(e.value, base.value));
+          }
+        }
+        return out;
+      }
+      if (typeof rawVal === "object") {
+        for (const [k, v] of Object.entries(rawVal as Record<string, unknown>)) {
+          out.set(normalizeIcebergValue(k, base.key), normalizeIcebergValue(v, base.value));
+        }
+        return out;
+      }
+      return out;
     }
     default:
       return rawVal;
@@ -1039,7 +1139,7 @@ function wrapIcebergLocalFrame(
     then: undefined,
   });
 
-  return new Proxy(localFrame as unknown as object, {
+  const proxy = new Proxy(localFrame as unknown as object, {
     get(target, prop, receiver) {
       if (prop === "then") return undefined;
       if (typeof prop === "string" && Object.prototype.hasOwnProperty.call(extras, prop)) {
@@ -1063,7 +1163,9 @@ function wrapIcebergLocalFrame(
       }
       return Reflect.getOwnPropertyDescriptor(target, prop);
     },
-  }) as unknown as IcebergLocalFrame<DynamicSchema>;
+  });
+  registerLocalFrameAlias(proxy, localFrame as unknown as object);
+  return proxy as unknown as IcebergLocalFrame<DynamicSchema>;
 }
 
 /** Load Iceberg table metadata via REST catalog, direct metadata location, or `version-hint.text`. */
@@ -1162,15 +1264,23 @@ async function loadIcebergTableMetadata(
       }
     }
 
+    const s3Region =
+      tblResp.config?.["client.region"] ??
+      tblResp.config?.["s3.region"] ??
+      (storageAuth.kind === "sigv4" ? storageAuth.region : undefined);
+
     const ctx: RequestContext = {
       fetchFn,
       baseHeaders,
       storageAuth,
       storageBearer,
       s3Endpoint,
+      ...(s3Region ? { s3Region } : {}),
       signal: options.signal,
       now,
       ...(options.initialFetchSize !== undefined ? { initialFetchSize: options.initialFetchSize } : {}),
+      bufferCache: new Map(),
+      metaCache: new Map(),
       scannedBytes: 0,
     };
 
@@ -1189,15 +1299,19 @@ async function loadIcebergTableMetadata(
     fail("E-IR", `Iceberg REST loadTable response for ${norm.namespaceParts!.join(".")}.${norm.table} omitted both metadata and metadata-location.`);
   }
 
+  const s3Region = storageAuth.kind === "sigv4" ? storageAuth.region : undefined;
   const ctx: RequestContext = {
     fetchFn,
     baseHeaders,
     storageAuth,
     storageBearer,
     s3Endpoint,
+    ...(s3Region ? { s3Region } : {}),
     signal: options.signal,
     now,
     ...(options.initialFetchSize !== undefined ? { initialFetchSize: options.initialFetchSize } : {}),
+    bufferCache: new Map(),
+    metaCache: new Map(),
     scannedBytes: 0,
   };
 
@@ -1244,6 +1358,876 @@ function toScanStats(scan: PreparedScan, rowCount: number, escalated?: boolean):
   });
 }
 
+const EXACT_PARQUET_PARSERS = {
+  dateFromDays: (days: number): number => days,
+  timestampFromMilliseconds: (millis: bigint): bigint => millis,
+  timestampFromMicroseconds: (micros: bigint): bigint => micros,
+  timestampFromNanoseconds: (nanos: bigint): bigint => nanos,
+  uuidFromBytes: (bytes: Uint8Array): string => bytesToUuid(bytes),
+  geometryFromBytes: (bytes: Uint8Array): Uint8Array => bytes,
+  geographyFromBytes: (bytes: Uint8Array): Uint8Array => bytes,
+};
+
+const VALID_FILTER_OPS = /* @__PURE__ */ new Set(["$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin", "$not"]);
+const VALID_COMBINATORS = /* @__PURE__ */ new Set(["$and", "$or", "$nor"]);
+
+function resolveSchemaFieldDtype(
+  fieldPath: string,
+  schemaFields: readonly IcebergSchemaField[],
+): { readonly topField: IcebergSchemaField; readonly dtype: ChDtype; readonly segments: readonly string[] } {
+  const parts = fieldPath.split(".");
+  const topName = parts[0]!;
+  const field = schemaFields.find((f) => f.name === topName);
+  if (!field) {
+    fail("E-NAME", `Iceberg filter references unknown column ${JSON.stringify(fieldPath)}.`, {
+      suggestion: `Available columns: ${schemaFields.map((f) => f.name).join(", ")}`,
+    });
+  }
+  let cur: ChDtype = field.dtype;
+  for (let i = 1; i < parts.length; i++) {
+    const seg = parts[i]!;
+    const base = cur.kind === "nullable" ? cur.inner : cur;
+    if (base.kind !== "tuple") {
+      fail("E-TYPE", `Iceberg filter path ${JSON.stringify(fieldPath)} traverses non-struct column ${JSON.stringify(parts.slice(0, i).join("."))}.`);
+    }
+    const found = base.elements.find((el) => el.name === seg);
+    if (!found) {
+      fail("E-NAME", `Iceberg struct column ${JSON.stringify(parts.slice(0, i).join("."))} has no field ${JSON.stringify(seg)}.`);
+    }
+    cur = found.dtype;
+  }
+  return { topField: field, dtype: cur, segments: parts };
+}
+
+function isScalarFilterLiteral(v: unknown): boolean {
+  return (
+    v === null ||
+    v === undefined ||
+    typeof v !== "object" ||
+    Array.isArray(v) ||
+    v instanceof Date ||
+    v instanceof Uint8Array ||
+    isDateValue(v) ||
+    isDecimalValue(v) ||
+    isInstantValue(v)
+  );
+}
+
+/** Validate filter operators upfront and desugar sibling keys next to `$and`/`$or`/`$nor` into explicit `$and`. */
+function normalizeIcebergFilter(
+  filter: IcebergFilter,
+  schemaFields: readonly IcebergSchemaField[],
+): IcebergFilter {
+  if (!isPlainObject(filter)) {
+    fail("E-TYPE", "Iceberg `filter` must be a plain object.");
+  }
+  const clauses: IcebergFilter[] = [];
+  for (const [key, val] of Object.entries(filter)) {
+    if (key.startsWith("$")) {
+      if (!VALID_COMBINATORS.has(key)) {
+        fail("E-CAPABILITY", `Iceberg filter combinator ${JSON.stringify(key)} is not supported.`);
+      }
+      if (!Array.isArray(val)) {
+        fail("E-TYPE", `Iceberg filter \`${key}\` must be an array.`);
+      }
+      const subs = val.map((sub) => normalizeIcebergFilter(sub as IcebergFilter, schemaFields));
+      clauses.push({ [key]: subs } as IcebergFilter);
+    } else {
+      resolveSchemaFieldDtype(key, schemaFields);
+      const normCond = normalizeFilterCondition(val, key);
+      clauses.push({ [key]: normCond });
+    }
+  }
+  if (clauses.length === 0) return {};
+  if (clauses.length === 1) return clauses[0]!;
+  // If any key is a logical combinator alongside siblings, wrap in `$and` so hyparquet never drops siblings.
+  const hasCombinator = clauses.some((c) => Object.keys(c).some((k) => k.startsWith("$")));
+  if (hasCombinator) {
+    return { $and: clauses };
+  }
+  const merged: Record<string, unknown> = {};
+  for (const c of clauses) Object.assign(merged, c);
+  return merged as IcebergFilter;
+}
+
+function normalizeFilterCondition(condition: unknown, fieldPath: string): unknown {
+  if (isScalarFilterLiteral(condition)) return condition;
+  const rec = condition as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [op, target] of Object.entries(rec)) {
+    if (!VALID_FILTER_OPS.has(op)) {
+      fail("E-CAPABILITY", `Iceberg filter operator ${JSON.stringify(op)} on ${JSON.stringify(fieldPath)} is not supported.`, {
+        suggestion: "Express custom predicates inside the adaptiveExecute() query builder callback.",
+      });
+    }
+    if (op === "$in" || op === "$nin") {
+      if (!Array.isArray(target)) fail("E-TYPE", `Iceberg filter ${op} on ${JSON.stringify(fieldPath)} requires an array.`);
+      out[op] = target;
+    } else if (op === "$not") {
+      out[op] = normalizeFilterCondition(target, fieldPath);
+    } else {
+      out[op] = target;
+    }
+  }
+  return out;
+}
+
+function parseIsoDateDays(text: string): bigint | undefined {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text.trim());
+  if (!m) return undefined;
+  return daysFromCivil(BigInt(m[1]!), BigInt(m[2]!), BigInt(m[3]!));
+}
+
+function parseIsoInstantTicks(text: string, precision: number): bigint | undefined {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(text.trim());
+  if (!m) return undefined;
+  const days = daysFromCivil(BigInt(m[1]!), BigInt(m[2]!), BigInt(m[3]!));
+  const hh = BigInt(m[4]!);
+  const mm = BigInt(m[5]!);
+  const ss = BigInt(m[6] ?? "0");
+  const fracRaw = m[7] ?? "";
+  const zone = m[8] ?? "Z";
+  let offsetSec = 0n;
+  if (zone !== "Z") {
+    const sign = zone.startsWith("-") ? -1n : 1n;
+    const digits = zone.slice(1).replace(":", "");
+    offsetSec = sign * (BigInt(digits.slice(0, 2)) * 3600n + BigInt(digits.slice(2, 4)) * 60n);
+  }
+  const utcSec = days * 86_400n + hh * 3600n + mm * 60n + ss - offsetSec;
+  const scale = 10n ** BigInt(precision);
+  const fracPadded = fracRaw.padEnd(precision, "0").slice(0, precision);
+  return utcSec * scale + (precision > 0 ? BigInt(fracPadded) : 0n);
+}
+
+/** Convert a literal to a Parquet/icebird-compatible pruning value, or `undefined` if not safely prunable. */
+function toPruningScalar(val: unknown, dtype: ChDtype, op: "$eq" | "$gt" | "$gte" | "$lt" | "$lte"): unknown {
+  if (val === null || val === undefined) return undefined;
+  const base = dtype.kind === "nullable" ? dtype.inner : dtype;
+  switch (base.kind) {
+    case "bool":
+      return typeof val === "boolean" ? val : undefined;
+    case "int":
+      if (typeof val === "bigint") return base.bits === 64 ? val : Number(val);
+      if (typeof val === "number" && Number.isFinite(val)) return base.bits === 64 ? BigInt(Math.trunc(val)) : val;
+      return undefined;
+    case "float":
+      return typeof val === "number" && !Number.isNaN(val) ? val : undefined;
+    case "string":
+    case "uuid":
+      return typeof val === "string" ? val : undefined;
+    case "date": {
+      if (val instanceof Date) return Number.isFinite(val.getTime()) ? val : undefined;
+      if (isDateValue(val)) return new Date(val.days * 86_400_000);
+      if (typeof val === "string") {
+        const d = parseIsoDateDays(val);
+        return d !== undefined ? new Date(Number(d) * 86_400_000) : undefined;
+      }
+      if (typeof val === "number" && Number.isFinite(val)) return new Date(Math.trunc(val) * 86_400_000);
+      return undefined;
+    }
+    case "datetime64": {
+      let ms: number | undefined;
+      let hasSubMs = false;
+      if (val instanceof Date) {
+        ms = val.getTime();
+      } else if (isInstantValue(val)) {
+        ms = val.epochMs;
+        if (val.precision > 3) {
+          const div = 10n ** BigInt(val.precision - 3);
+          hasSubMs = val.ticks % div !== 0n;
+        }
+      } else if (typeof val === "string") {
+        const ticks = parseIsoInstantTicks(val, base.precision);
+        if (ticks === undefined) return undefined;
+        const div = base.precision > 3 ? 10n ** BigInt(base.precision - 3) : 1n;
+        const mul = base.precision < 3 ? 10n ** BigInt(3 - base.precision) : 1n;
+        const q = ticks >= 0n ? ticks / div : (ticks - div + 1n) / div;
+        ms = Number(q * mul);
+        hasSubMs = div > 1n && ticks % div !== 0n;
+      }
+      if (ms === undefined || !Number.isFinite(ms)) return undefined;
+      if (hasSubMs) {
+        if (op === "$eq") return undefined;
+        if (op === "$gt" || op === "$gte") return new Date(ms - 1);
+        if (op === "$lt" || op === "$lte") return new Date(ms + 1);
+      }
+      return new Date(ms);
+    }
+    case "decimal":
+      return undefined;
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Build a strictly sound conservative `ParquetQueryFilter` for manifest, partition, file-bound, and
+ * row-group pruning. Omits 3VL-divergent negations (`$ne`/`$nin`/`$not`/`$nor`) and null checks so
+ * pruning never discards a matching row.
+ */
+function buildConservativePruningFilter(
+  filter: IcebergFilter,
+  schemaFields: readonly IcebergSchemaField[],
+): ParquetQueryFilter | undefined {
+  const out: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(filter)) {
+    if (key === "$and") {
+      const subs = (val as readonly IcebergFilter[])
+        .map((sub) => buildConservativePruningFilter(sub, schemaFields))
+        .filter((s): s is ParquetQueryFilter => s !== undefined);
+      if (subs.length === 1) Object.assign(out, subs[0]);
+      else if (subs.length > 1) out["$and"] = subs;
+      continue;
+    }
+    if (key === "$or") {
+      const rawSubs = val as readonly IcebergFilter[];
+      if (rawSubs.length === 0) continue;
+      const mapped = rawSubs.map((sub) => buildConservativePruningFilter(sub, schemaFields));
+      if (mapped.every((s): s is ParquetQueryFilter => s !== undefined)) {
+        out["$or"] = mapped;
+      }
+      continue;
+    }
+    if (key === "$nor") {
+      continue;
+    }
+    const { dtype } = resolveSchemaFieldDtype(key, schemaFields);
+    if (isScalarFilterLiteral(val)) {
+      const pv = toPruningScalar(val, dtype, "$eq");
+      if (pv !== undefined) out[key] = pv;
+      continue;
+    }
+    const condOut: Record<string, unknown> = {};
+    for (const [op, target] of Object.entries(val as Record<string, unknown>)) {
+      if (op === "$eq" || op === "$gt" || op === "$gte" || op === "$lt" || op === "$lte") {
+        const pv = toPruningScalar(target, dtype, op);
+        if (pv !== undefined) condOut[op] = pv;
+      } else if (op === "$in" && Array.isArray(target)) {
+        const converted: unknown[] = [];
+        let allSafe = true;
+        for (const item of target) {
+          if (item === null || item === undefined) {
+            allSafe = false;
+            break;
+          }
+          const pv = toPruningScalar(item, dtype, "$eq");
+          if (pv === undefined) {
+            allSafe = false;
+            break;
+          }
+          converted.push(pv);
+        }
+        if (allSafe && converted.length > 0) condOut["$in"] = converted;
+      }
+    }
+    if (Object.keys(condOut).length > 0) out[key] = condOut;
+  }
+  return Object.keys(out).length > 0 ? (out as ParquetQueryFilter) : undefined;
+}
+
+function collectFilterTopColumns(filter: IcebergFilter, out: Set<string>): void {
+  for (const [key, val] of Object.entries(filter)) {
+    if (key === "$and" || key === "$or" || key === "$nor") {
+      for (const sub of val as readonly IcebergFilter[]) collectFilterTopColumns(sub, out);
+    } else if (!key.startsWith("$")) {
+      out.add(key.split(".")[0]!);
+    }
+  }
+}
+
+function coerceFilterComparable(val: unknown, dtype: ChDtype): unknown {
+  if (val === null || val === undefined) return null;
+  const base = dtype.kind === "nullable" ? dtype.inner : dtype;
+  switch (base.kind) {
+    case "bool":
+      return Boolean(val);
+    case "int":
+      if (typeof val === "bigint") return val;
+      if (typeof val === "number") return BigInt(Math.trunc(val));
+      if (typeof val === "string") return BigInt(val.trim());
+      return val;
+    case "float":
+      return typeof val === "bigint" ? Number(val) : Number(val);
+    case "decimal":
+      return normalizeIcebergValue(val, base);
+    case "date": {
+      if (typeof val === "string") {
+        const d = parseIsoDateDays(val);
+        if (d !== undefined) return d;
+      }
+      return normalizeIcebergValue(val, base);
+    }
+    case "datetime64": {
+      if (typeof val === "string") {
+        const ticks = parseIsoInstantTicks(val, base.precision);
+        if (ticks !== undefined) return ticks;
+      }
+      return normalizeIcebergValue(val, base);
+    }
+    default:
+      return normalizeIcebergValue(val, base);
+  }
+}
+
+function compareComparableValues(a: unknown, b: unknown, dtype: ChDtype): number | null {
+  if (a === null || a === undefined || b === null || b === undefined) return null;
+  const base = dtype.kind === "nullable" ? dtype.inner : dtype;
+  if (base.kind === "float") {
+    const x = Number(a);
+    const y = Number(b);
+    if (Number.isNaN(x) || Number.isNaN(y)) return null;
+    return x < y ? -1 : x > y ? 1 : 0;
+  }
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+  if (typeof a === "number" && typeof b === "number") {
+    if (Number.isNaN(a) || Number.isNaN(b)) return null;
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+  if (typeof a === "boolean" && typeof b === "boolean") {
+    return a === b ? 0 : a ? 1 : -1;
+  }
+  if (typeof a === "string" && typeof b === "string") {
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+  const sa = String(a);
+  const sb = String(b);
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+function readRowFieldValue(
+  row: Record<string, unknown>,
+  fieldPath: string,
+  schemaFields: readonly IcebergSchemaField[],
+): { readonly value: unknown; readonly dtype: ChDtype } {
+  const { dtype, segments, topField } = resolveSchemaFieldDtype(fieldPath, schemaFields);
+  let cur: unknown = row[segments[0]!];
+  let curDtype: ChDtype = topField.dtype;
+  for (let i = 1; i < segments.length; i++) {
+    if (cur === null || cur === undefined) return { value: null, dtype };
+    const seg = segments[i]!;
+    const base = curDtype.kind === "nullable" ? curDtype.inner : curDtype;
+    if (base.kind !== "tuple") return { value: null, dtype };
+    const idx = base.elements.findIndex((el) => el.name === seg);
+    if (idx < 0) return { value: null, dtype };
+    cur = Array.isArray(cur) ? cur[idx] : (cur as Record<string, unknown>)[seg];
+    curDtype = base.elements[idx]!.dtype;
+  }
+  return { value: coerceFilterComparable(cur, dtype), dtype };
+}
+
+type TriBool = true | false | null;
+
+function and3(a: TriBool, b: TriBool): TriBool {
+  if (a === false || b === false) return false;
+  if (a === null || b === null) return null;
+  return true;
+}
+
+function or3(a: TriBool, b: TriBool): TriBool {
+  if (a === true || b === true) return true;
+  if (a === null || b === null) return null;
+  return false;
+}
+
+function not3(a: TriBool): TriBool {
+  return a === null ? null : !a;
+}
+
+function evalCondition3vl(rowVal: unknown, condition: unknown, dtype: ChDtype): TriBool {
+  if (condition === null || condition === undefined) {
+    return rowVal === null || rowVal === undefined;
+  }
+  if (isScalarFilterLiteral(condition)) {
+    if (rowVal === null || rowVal === undefined) return null;
+    const cmp = compareComparableValues(rowVal, coerceFilterComparable(condition, dtype), dtype);
+    return cmp === null ? false : cmp === 0;
+  }
+  let acc: TriBool = true;
+  for (const [op, target] of Object.entries(condition as Record<string, unknown>)) {
+    let step: TriBool;
+    switch (op) {
+      case "$eq":
+        if (target === null || target === undefined) {
+          step = rowVal === null || rowVal === undefined;
+        } else if (rowVal === null || rowVal === undefined) {
+          step = null;
+        } else {
+          const cmp = compareComparableValues(rowVal, coerceFilterComparable(target, dtype), dtype);
+          step = cmp === null ? false : cmp === 0;
+        }
+        break;
+      case "$ne":
+        if (target === null || target === undefined) {
+          step = rowVal !== null && rowVal !== undefined;
+        } else if (rowVal === null || rowVal === undefined) {
+          step = null;
+        } else {
+          const cmp = compareComparableValues(rowVal, coerceFilterComparable(target, dtype), dtype);
+          step = cmp === null ? true : cmp !== 0;
+        }
+        break;
+      case "$gt":
+      case "$gte":
+      case "$lt":
+      case "$lte": {
+        if (rowVal === null || rowVal === undefined || target === null || target === undefined) {
+          step = null;
+        } else {
+          const cmp = compareComparableValues(rowVal, coerceFilterComparable(target, dtype), dtype);
+          if (cmp === null) step = false;
+          else if (op === "$gt") step = cmp > 0;
+          else if (op === "$gte") step = cmp >= 0;
+          else if (op === "$lt") step = cmp < 0;
+          else step = cmp <= 0;
+        }
+        break;
+      }
+      case "$in": {
+        const list = target as readonly unknown[];
+        const nonNull = list.filter((v) => v !== null && v !== undefined);
+        const hasNull = nonNull.length !== list.length;
+        if (nonNull.length === 0) {
+          step = hasNull ? rowVal === null || rowVal === undefined : false;
+        } else if (rowVal === null || rowVal === undefined) {
+          step = hasNull ? true : null;
+        } else {
+          const matched = nonNull.some((v) => compareComparableValues(rowVal, coerceFilterComparable(v, dtype), dtype) === 0);
+          step = matched ? true : hasNull ? null : false;
+        }
+        break;
+      }
+      case "$nin": {
+        const list = target as readonly unknown[];
+        const nonNull = list.filter((v) => v !== null && v !== undefined);
+        const hasNull = nonNull.length !== list.length;
+        if (nonNull.length === 0) {
+          step = hasNull ? rowVal !== null && rowVal !== undefined : true;
+        } else if (rowVal === null || rowVal === undefined) {
+          step = hasNull ? false : null;
+        } else {
+          const matched = nonNull.some((v) => compareComparableValues(rowVal, coerceFilterComparable(v, dtype), dtype) === 0);
+          step = matched ? false : hasNull ? null : true;
+        }
+        break;
+      }
+      case "$not":
+        step = not3(evalCondition3vl(rowVal, target, dtype));
+        break;
+      default:
+        step = false;
+    }
+    acc = and3(acc, step);
+    if (acc === false) return false;
+  }
+  return acc;
+}
+
+function evalFilter3vl(
+  row: Record<string, unknown>,
+  filter: IcebergFilter,
+  schemaFields: readonly IcebergSchemaField[],
+): TriBool {
+  let acc: TriBool = true;
+  for (const [key, val] of Object.entries(filter)) {
+    let step: TriBool;
+    if (key === "$and") {
+      const subs = val as readonly IcebergFilter[];
+      step = subs.reduce<TriBool>((a, sub) => and3(a, evalFilter3vl(row, sub, schemaFields)), true);
+    } else if (key === "$or") {
+      const subs = val as readonly IcebergFilter[];
+      step = subs.reduce<TriBool>((a, sub) => or3(a, evalFilter3vl(row, sub, schemaFields)), false);
+    } else if (key === "$nor") {
+      const subs = val as readonly IcebergFilter[];
+      step = not3(subs.reduce<TriBool>((a, sub) => or3(a, evalFilter3vl(row, sub, schemaFields)), false));
+    } else {
+      const { value, dtype } = readRowFieldValue(row, key, schemaFields);
+      step = evalCondition3vl(value, val, dtype);
+    }
+    acc = and3(acc, step);
+    if (acc === false) return false;
+  }
+  return acc;
+}
+
+function matchesNormalizedFilter(
+  row: Record<string, unknown>,
+  filter: IcebergFilter | undefined,
+  schemaFields: readonly IcebergSchemaField[],
+): boolean {
+  if (!filter) return true;
+  return evalFilter3vl(row, filter, schemaFields) === true;
+}
+
+function isBinaryIcebergType(rawType: unknown): boolean {
+  if (typeof rawType !== "string") return false;
+  const low = rawType.trim().toLowerCase();
+  return low === "binary" || /^fixed\[\s*\d+\s*\]$/.test(low);
+}
+
+function findIcebergFieldById(fields: readonly { readonly id: number; readonly type: unknown }[], id: number): unknown {
+  for (const f of fields) {
+    if (f.id === id) return f.type;
+    if (f.type && typeof f.type === "object") {
+      const obj = f.type as Record<string, unknown>;
+      if (obj["type"] === "struct" && Array.isArray(obj["fields"])) {
+        const nested = findIcebergFieldById(obj["fields"] as readonly { readonly id: number; readonly type: unknown }[], id);
+        if (nested !== undefined) return nested;
+      }
+    }
+  }
+  return undefined;
+}
+
+interface ParquetFieldResolution {
+  readonly logicalToPhysical: ReadonlyMap<string, string>;
+  readonly fieldIdToPhysical: ReadonlyMap<number, string>;
+  readonly physicalNodeByName: ReadonlyMap<string, SchemaTree>;
+  readonly fileFieldById: ReadonlyMap<number, { readonly id: number; readonly name: string; readonly type: unknown }>;
+  readonly lineageRowIdColumn?: string;
+  readonly lineageSeqColumn?: string;
+}
+
+function getParquetTimestampPrecision(el: SchemaElement): 3 | 6 | 9 | undefined {
+  const lt = el.logical_type;
+  if (lt?.type === "TIMESTAMP") {
+    const u: unknown = lt.unit;
+    if (typeof u === "string") {
+      if (u === "MILLIS") return 3;
+      if (u === "NANOS") return 9;
+      return 6;
+    }
+    if (u && typeof u === "object") {
+      if ("MILLIS" in u) return 3;
+      if ("NANOS" in u) return 9;
+    }
+    return 6;
+  }
+  if (el.converted_type === "TIMESTAMP_MILLIS") return 3;
+  if (el.converted_type === "TIMESTAMP_MICROS") return 6;
+  return undefined;
+}
+
+function getParquetDecimalScale(el: SchemaElement): number | undefined {
+  if (el.logical_type?.type === "DECIMAL") {
+    return typeof el.logical_type.scale === "number" ? el.logical_type.scale : 0;
+  }
+  if (el.converted_type === "DECIMAL") {
+    return typeof el.scale === "number" ? el.scale : 0;
+  }
+  return undefined;
+}
+
+function rescaleBigIntDecimal(unscaled: bigint, fromScale: number, toScale: number): bigint {
+  if (fromScale === toScale) return unscaled;
+  if (toScale > fromScale) return unscaled * 10n ** BigInt(toScale - fromScale);
+  return unscaled / 10n ** BigInt(fromScale - toScale);
+}
+
+function rescaleTimestampTicks(ticks: bigint, fromPrec: number, toPrec: number): bigint {
+  if (fromPrec === toPrec) return ticks;
+  if (toPrec > fromPrec) return ticks * 10n ** BigInt(toPrec - fromPrec);
+  const div = 10n ** BigInt(fromPrec - toPrec);
+  // Floor-truncate toward -Infinity for negative epochs to match ClickHouse DateTime64 semantics.
+  return ticks >= 0n ? ticks / div : (ticks - div + 1n) / div;
+}
+
+function resolveParquetFieldMap(
+  meta: FileMetaData,
+  schema: IcebergRawSchema,
+  metadata: TableMetadata,
+): ParquetFieldResolution {
+  const tree = parquetSchema(meta);
+  const byFieldId = new Map<number, string>();
+  const byName = new Map<string, string>();
+  const physicalNodeByName = new Map<string, SchemaTree>();
+  const fileFieldById = new Map<number, { readonly id: number; readonly name: string; readonly type: unknown }>();
+  let lineageRowIdColumn: string | undefined;
+  let lineageSeqColumn: string | undefined;
+
+  for (const child of tree.children) {
+    const el = child.element;
+    byName.set(el.name, el.name);
+    physicalNodeByName.set(el.name, child);
+    if (typeof el.field_id === "number") {
+      byFieldId.set(el.field_id, el.name);
+      if (el.field_id === 2147483540) lineageRowIdColumn = el.name;
+      if (el.field_id === 2147483539) lineageSeqColumn = el.name;
+    }
+  }
+
+  // 1. Honor embedded `iceberg.schema` KV metadata (matches Iceberg spec & icebird precedence).
+  const kv = meta.key_value_metadata?.find((k) => k.key === "iceberg.schema");
+  if (kv?.value) {
+    try {
+      const fileSchema = JSON.parse(kv.value) as { readonly fields?: readonly { readonly id: number; readonly name: string; readonly type: unknown }[] };
+      if (Array.isArray(fileSchema.fields)) {
+        for (const ff of fileSchema.fields) {
+          fileFieldById.set(ff.id, ff);
+          const physName = byName.get(sanitize(ff.name)) ?? byName.get(ff.name);
+          if (physName) {
+            if (!byFieldId.has(ff.id)) byFieldId.set(ff.id, physName);
+            if (ff.id === 2147483540 && !lineageRowIdColumn) lineageRowIdColumn = physName;
+            if (ff.id === 2147483539 && !lineageSeqColumn) lineageSeqColumn = physName;
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed embedded iceberg.schema metadata.
+    }
+  }
+
+  // 2. Parse `schema.name-mapping.default` fallback for id-less Parquet files.
+  const nameMappingById = new Map<number, readonly string[]>();
+  const rawMapping = metadata.properties?.["schema.name-mapping.default"];
+  if (typeof rawMapping === "string" && rawMapping.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(rawMapping) as readonly { readonly "field-id"?: number; readonly names?: readonly string[] }[];
+      if (Array.isArray(parsed)) {
+        for (const entry of parsed) {
+          if (typeof entry["field-id"] === "number" && Array.isArray(entry.names)) {
+            nameMappingById.set(entry["field-id"], entry.names);
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed name mapping JSON.
+    }
+  }
+
+  const logicalToPhysical = new Map<string, string>();
+  const fieldIdToPhysical = new Map<number, string>();
+  const hasAnyIds = byFieldId.size > 0;
+  for (const field of schema.fields) {
+    let phys = byFieldId.get(field.id);
+    if (!phys) {
+      const mappedNames = nameMappingById.get(field.id);
+      if (mappedNames) {
+        for (const candidate of mappedNames) {
+          const hit = byName.get(candidate) ?? byName.get(sanitize(candidate));
+          if (hit) {
+            phys = hit;
+            break;
+          }
+        }
+      }
+    }
+    if (!phys && !hasAnyIds && nameMappingById.size === 0) {
+      phys = byName.get(field.name) ?? byName.get(sanitize(field.name));
+    }
+    if (phys) {
+      logicalToPhysical.set(field.name, phys);
+      fieldIdToPhysical.set(field.id, phys);
+    }
+  }
+  return {
+    logicalToPhysical,
+    fieldIdToPhysical,
+    physicalNodeByName,
+    fileFieldById,
+    ...(lineageRowIdColumn ? { lineageRowIdColumn } : {}),
+    ...(lineageSeqColumn ? { lineageSeqColumn } : {}),
+  };
+}
+
+function remapPruningFilterToPhysical(
+  filter: ParquetQueryFilter,
+  logicalToPhysical: ReadonlyMap<string, string>,
+): ParquetQueryFilter | undefined {
+  const out: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(filter)) {
+    if (key === "$and") {
+      const subs = (val as readonly ParquetQueryFilter[])
+        .map((sub) => remapPruningFilterToPhysical(sub, logicalToPhysical))
+        .filter((s): s is ParquetQueryFilter => s !== undefined);
+      if (subs.length === 1) Object.assign(out, subs[0]);
+      else if (subs.length > 1) out["$and"] = subs;
+    } else if (key === "$or") {
+      const mapped = (val as readonly ParquetQueryFilter[]).map((sub) =>
+        remapPruningFilterToPhysical(sub, logicalToPhysical),
+      );
+      if (mapped.length > 0 && mapped.every((s): s is ParquetQueryFilter => s !== undefined)) {
+        out["$or"] = mapped;
+      }
+    } else if (!key.startsWith("$")) {
+      const dot = key.indexOf(".");
+      const top = dot >= 0 ? key.slice(0, dot) : key;
+      const rest = dot >= 0 ? key.slice(dot) : "";
+      const physTop = logicalToPhysical.get(top);
+      if (physTop) out[`${physTop}${rest}`] = val;
+    }
+  }
+  return Object.keys(out).length > 0 ? (out as ParquetQueryFilter) : undefined;
+}
+
+function stripDecimalTagsFromMeta(meta: FileMetaData): FileMetaData {
+  let changed = false;
+  const schema = meta.schema.map((el, idx) => {
+    if (idx === 0) return el;
+    if (el.converted_type === "DECIMAL" || el.logical_type?.type === "DECIMAL") {
+      changed = true;
+      const { converted_type: _ct, logical_type: _lt, ...rest } = el;
+      return rest;
+    }
+    return el;
+  });
+  return changed ? { ...meta, schema } : meta;
+}
+
+/** Convert a raw value read with `stripDecimalTagsFromMeta` + `EXACT_PARQUET_PARSERS` into an exact L5 chdf value. */
+function convertRawParquetValue(
+  rawVal: unknown,
+  dtype: ChDtype,
+  node: SchemaTree | undefined,
+  icebergType?: unknown,
+  fileFieldType?: unknown,
+): unknown {
+  if (rawVal === null || rawVal === undefined) return null;
+  const base = dtype.kind === "nullable" ? dtype.inner : dtype;
+  switch (base.kind) {
+    case "decimal": {
+      const physScale = node ? getParquetDecimalScale(node.element) : undefined;
+      if (physScale !== undefined) {
+        let unscaled: bigint | undefined;
+        if (typeof rawVal === "bigint") unscaled = rawVal;
+        else if (typeof rawVal === "number" && Number.isFinite(rawVal)) unscaled = BigInt(Math.trunc(rawVal));
+        else if (rawVal instanceof Uint8Array) unscaled = parseSignedBeBigInt(rawVal);
+        if (unscaled !== undefined) {
+          return rescaleBigIntDecimal(unscaled, physScale, base.scale);
+        }
+      }
+      return normalizeIcebergValue(rawVal, base);
+    }
+    case "datetime64": {
+      if (typeof rawVal === "bigint") {
+        const physPrec = node ? getParquetTimestampPrecision(node.element) : undefined;
+        return physPrec !== undefined ? rescaleTimestampTicks(rawVal, physPrec, base.precision) : rawVal;
+      }
+      return normalizeIcebergValue(rawVal, base);
+    }
+    case "array": {
+      if (!Array.isArray(rawVal)) return Object.freeze([]);
+      const elemNode = node?.children[0]?.children[0] ?? node?.children[0];
+      const elemIceberg =
+        icebergType && typeof icebergType === "object" && (icebergType as Record<string, unknown>)["type"] === "list"
+          ? (icebergType as Record<string, unknown>)["element"]
+          : undefined;
+      const elemFile =
+        fileFieldType && typeof fileFieldType === "object" && (fileFieldType as Record<string, unknown>)["type"] === "list"
+          ? (fileFieldType as Record<string, unknown>)["element"]
+          : undefined;
+      return Object.freeze(rawVal.map((item) => convertRawParquetValue(item, base.item, elemNode, elemIceberg, elemFile)));
+    }
+    case "tuple": {
+      const schemaFields =
+        icebergType && typeof icebergType === "object" && (icebergType as Record<string, unknown>)["type"] === "struct"
+          ? ((icebergType as Record<string, unknown>)["fields"] as readonly Record<string, unknown>[] | undefined)
+          : undefined;
+      const fileFields =
+        fileFieldType && typeof fileFieldType === "object" && (fileFieldType as Record<string, unknown>)["type"] === "struct"
+          ? ((fileFieldType as Record<string, unknown>)["fields"] as readonly Record<string, unknown>[] | undefined)
+          : undefined;
+      if (Array.isArray(rawVal)) {
+        return Object.freeze(
+          base.elements.map((el, i) => convertRawParquetValue(rawVal[i], el.dtype, node?.children[i])),
+        );
+      }
+      if (typeof rawVal === "object") {
+        const rec = rawVal as Record<string, unknown>;
+        return Object.freeze(
+          base.elements.map((el, i) => {
+            const sf = schemaFields?.[i];
+            const sfId = typeof sf?.["id"] === "number" ? (sf["id"] as number) : undefined;
+            const ff = sfId !== undefined ? fileFields?.find((f) => f["id"] === sfId) : undefined;
+            const childNode =
+              (sfId !== undefined ? node?.children.find((c) => c.element.field_id === sfId) : undefined) ??
+              (typeof ff?.["name"] === "string"
+                ? node?.children.find((c) => c.element.name === sanitize(ff["name"] as string) || c.element.name === ff["name"])
+                : undefined) ??
+              (el.name !== undefined
+                ? node?.children.find((c) => c.element.name === el.name || c.element.name === sanitize(el.name!))
+                : node?.children[i]);
+            const sourceKey =
+              childNode?.element.name ??
+              (typeof ff?.["name"] === "string" ? sanitize(ff["name"] as string) : undefined) ??
+              el.name ??
+              String(i);
+            const rawChild =
+              Object.prototype.hasOwnProperty.call(rec, sourceKey)
+                ? rec[sourceKey]
+                : sf && sf["initial-default"] !== undefined
+                  ? sf["initial-default"]
+                  : null;
+            return convertRawParquetValue(rawChild, el.dtype, childNode, sf?.["type"], ff?.["type"]);
+          }),
+        );
+      }
+      return normalizeIcebergValue(rawVal, base);
+    }
+    case "map": {
+      const kvGroup = node?.children[0];
+      const keyNode = kvGroup?.children.find((c) => c.element.name === "key");
+      const valNode = kvGroup?.children.find((c) => c.element.name === "value");
+      const valIceberg =
+        icebergType && typeof icebergType === "object" && (icebergType as Record<string, unknown>)["type"] === "map"
+          ? (icebergType as Record<string, unknown>)["value"]
+          : undefined;
+      const valFile =
+        fileFieldType && typeof fileFieldType === "object" && (fileFieldType as Record<string, unknown>)["type"] === "map"
+          ? (fileFieldType as Record<string, unknown>)["value"]
+          : undefined;
+      const out = new Map<unknown, unknown>();
+      if (rawVal instanceof Map) {
+        for (const [k, v] of rawVal.entries()) {
+          out.set(convertRawParquetValue(k, base.key, keyNode), convertRawParquetValue(v, base.value, valNode, valIceberg, valFile));
+        }
+        return out;
+      }
+      if (Array.isArray(rawVal)) {
+        for (const entry of rawVal) {
+          if (Array.isArray(entry) && entry.length >= 2) {
+            out.set(convertRawParquetValue(entry[0], base.key, keyNode), convertRawParquetValue(entry[1], base.value, valNode, valIceberg, valFile));
+          } else if (entry && typeof entry === "object" && "key" in (entry as Record<string, unknown>)) {
+            const e = entry as { readonly key: unknown; readonly value: unknown };
+            out.set(convertRawParquetValue(e.key, base.key, keyNode), convertRawParquetValue(e.value, base.value, valNode, valIceberg, valFile));
+          }
+        }
+        return out;
+      }
+      if (typeof rawVal === "object") {
+        for (const [k, v] of Object.entries(rawVal as Record<string, unknown>)) {
+          out.set(convertRawParquetValue(k, base.key, keyNode), convertRawParquetValue(v, base.value, valNode, valIceberg, valFile));
+        }
+        return out;
+      }
+      return out;
+    }
+    default:
+      return normalizeIcebergValue(rawVal, base);
+  }
+}
+
+function deleteEntryAppliesToAnyData(
+  deleteEntry: ManifestEntry,
+  dataEntries: readonly ManifestEntry[],
+  metadata: TableMetadata,
+): boolean {
+  const isEq = deleteEntry.data_file.content === 2;
+  const refFile = (deleteEntry.data_file as { readonly referenced_data_file?: string }).referenced_data_file;
+  for (const dataEntry of dataEntries) {
+    if (refFile && dataEntry.data_file.file_path !== refFile) continue;
+    try {
+      if (deleteFileAppliesToDataEntry(dataEntry, deleteEntry, metadata, isEq ? "equality" : "position")) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function prepareScan(target: IcebergTableTarget, options: OpenIcebergTableOptions, fnName: string): Promise<PreparedScan> {
   if (
     options.initialFetchSize !== undefined &&
@@ -1266,7 +2250,10 @@ async function prepareScan(target: IcebergTableTarget, options: OpenIcebergTable
   const { snapshotIdBigInt, snapshotIdText, timeTravel } = resolveTimeTravelSnapshot(metadata, options);
   const snapshots = Array.isArray(metadata.snapshots) ? metadata.snapshots : [];
   const activeSnap = snapshotIdBigInt !== undefined ? snapshots.find((s) => BigInt(s["snapshot-id"]) === snapshotIdBigInt) : undefined;
-  const schemaId = activeSnap?.["schema-id"] ?? metadata["current-schema-id"];
+  const explicitTimeTravel = options.snapshotId !== undefined || options.asOfMs !== undefined || options.asOf !== undefined;
+  const schemaId = explicitTimeTravel
+    ? (activeSnap?.["schema-id"] ?? metadata["current-schema-id"])
+    : metadata["current-schema-id"];
   const schema =
     metadata.schemas.find((s) => s["schema-id"] === schemaId) ??
     metadata.schemas[metadata.schemas.length - 1];
@@ -1274,6 +2261,8 @@ async function prepareScan(target: IcebergTableTarget, options: OpenIcebergTable
     fail("E-IR", `Iceberg table metadata has no active schema for schema-id ${String(schemaId)}.`);
   }
   const schemaFields = buildSchemaFields(schema);
+  const normalizedFilter = options.filter ? normalizeIcebergFilter(options.filter, schemaFields) : undefined;
+  const pruningFilter = normalizedFilter ? buildConservativePruningFilter(normalizedFilter, schemaFields) : undefined;
 
   if (formatVersion > 3) {
     return {
@@ -1291,11 +2280,15 @@ async function prepareScan(target: IcebergTableTarget, options: OpenIcebergTable
       prunedDataFiles: 0,
       retainedDataEntries: [],
       deleteEntries: [],
+      deleteBytes: 0,
+      deleteRows: 0,
       wholeFileBytes: 0,
       estimatedBytes: 0,
       estimatedRows: 0,
       budgetBasis: "whole-file",
       partitionFilterApplied: false,
+      normalizedFilter,
+      pruningFilter,
       warnings,
       ctx,
       resolver,
@@ -1322,11 +2315,15 @@ async function prepareScan(target: IcebergTableTarget, options: OpenIcebergTable
       prunedDataFiles: 0,
       retainedDataEntries: [],
       deleteEntries: [],
+      deleteBytes: 0,
+      deleteRows: 0,
       wholeFileBytes: 0,
       estimatedBytes: 0,
       estimatedRows: 0,
       budgetBasis: "whole-file",
       partitionFilterApplied: false,
+      normalizedFilter,
+      pruningFilter,
       warnings,
       ctx,
       resolver,
@@ -1353,11 +2350,15 @@ async function prepareScan(target: IcebergTableTarget, options: OpenIcebergTable
       prunedDataFiles: 0,
       retainedDataEntries: [],
       deleteEntries: [],
+      deleteBytes: 0,
+      deleteRows: 0,
       wholeFileBytes: 0,
       estimatedBytes: 0,
       estimatedRows: 0,
       budgetBasis: "whole-file",
       partitionFilterApplied: false,
+      normalizedFilter,
+      pruningFilter,
       warnings,
       ctx,
       resolver,
@@ -1368,25 +2369,32 @@ async function prepareScan(target: IcebergTableTarget, options: OpenIcebergTable
   let loadedManifests: { url: string; entries: ManifestEntry[] }[];
   let prunedManifests = 0;
   let partitionFilterApplied = false;
-  const filter = options.filter as ParquetQueryFilter | undefined;
 
-  const hasNonEmptyPartitionSpec = (specId: number | undefined): boolean => {
+  const filterTopCols = new Set<string>();
+  if (normalizedFilter) collectFilterTopColumns(normalizedFilter, filterTopCols);
+  const filterTouchesPartitionSpec = (specId: number | undefined): boolean => {
+    if (filterTopCols.size === 0) return false;
     const spec: PartitionSpec | undefined = metadata["partition-specs"].find((s) => s["spec-id"] === (specId ?? 0));
-    return Boolean(spec && spec.fields.length > 0);
+    if (!spec || spec.fields.length === 0) return false;
+    for (const pf of spec.fields) {
+      const srcField = schemaFields.find((f) => f.id === pf["source-id"]);
+      if (srcField && filterTopCols.has(srcField.name)) return true;
+    }
+    return false;
   };
 
   try {
     ({ manifests } = await icebergManifestList({ metadata, resolver, snapshotId: snapshotIdBigInt }));
     let selectedManifests: Manifest[] = manifests;
-    if (filter) {
+    if (pruningFilter) {
       const kept: Manifest[] = [];
       for (const m of manifests) {
         if (m.content === 1) {
           kept.push(m);
           continue;
         }
-        if (hasNonEmptyPartitionSpec(m.partition_spec_id)) partitionFilterApplied = true;
-        if (manifestMightMatch(filter, m, schema, metadata)) {
+        if (filterTouchesPartitionSpec(m.partition_spec_id)) partitionFilterApplied = true;
+        if (manifestMightMatch(pruningFilter, m, schema, metadata)) {
           kept.push(m);
         } else {
           prunedManifests++;
@@ -1420,11 +2428,15 @@ async function prepareScan(target: IcebergTableTarget, options: OpenIcebergTable
         prunedDataFiles: 0,
         retainedDataEntries: [],
         deleteEntries: [],
+        deleteBytes: 0,
+        deleteRows: 0,
         wholeFileBytes: 0,
         estimatedBytes: 0,
         estimatedRows: 0,
         budgetBasis: "whole-file",
         partitionFilterApplied,
+        normalizedFilter,
+        pruningFilter,
         warnings,
         ctx,
         resolver,
@@ -1437,16 +2449,16 @@ async function prepareScan(target: IcebergTableTarget, options: OpenIcebergTable
     throw err;
   }
   const totalManifests = manifests.length;
-  const { dataEntries, deleteEntries } = splitManifestEntries(loadedManifests);
+  const { dataEntries, deleteEntries: rawDeleteEntries } = splitManifestEntries(loadedManifests);
   const totalDataFiles = dataEntries.length;
 
   let prunedDataFiles = 0;
   const retainedDataEntries: ManifestEntry[] = [];
   for (const entry of dataEntries) {
-    if (filter) {
-      if (hasNonEmptyPartitionSpec(entry.partition_spec_id)) partitionFilterApplied = true;
-      const keepPart = partitionMightMatch(filter, entry, schema, metadata);
-      const keepBounds = keepPart && fileMightMatch(filter, entry, schema);
+    if (pruningFilter) {
+      if (filterTouchesPartitionSpec(entry.partition_spec_id)) partitionFilterApplied = true;
+      const keepPart = partitionMightMatch(pruningFilter, entry, schema, metadata);
+      const keepBounds = keepPart && fileMightMatch(pruningFilter, entry, schema);
       if (!keepPart || !keepBounds) {
         prunedDataFiles++;
         partitionFilterApplied = true;
@@ -1456,24 +2468,62 @@ async function prepareScan(target: IcebergTableTarget, options: OpenIcebergTable
     retainedDataEntries.push(entry);
   }
 
-  const nonParquet = retainedDataEntries.find(
+  const deleteEntries =
+    retainedDataEntries.length === 0
+      ? []
+      : rawDeleteEntries.filter((del) => deleteEntryAppliesToAnyData(del, retainedDataEntries, metadata));
+
+  const nonParquetData = retainedDataEntries.find(
     (e) => String(e.data_file.file_format ?? "").toUpperCase() !== "PARQUET",
   );
-  const wholeFileBytes = retainedDataEntries.reduce((sum, e) => sum + Number(e.data_file.file_size_in_bytes ?? 0), 0);
-  const estimatedRows = retainedDataEntries.reduce((sum, e) => sum + Number(e.data_file.record_count ?? 0), 0);
-  const projected = estimateProjectedBytesFromManifest(retainedDataEntries, schemaFields, options);
-  const estimatedBytes = projected.estimatedBytes;
+  const nonParquetDelete = deleteEntries.find(
+    (e) => !isDeletionVector(e) && String(e.data_file.file_format ?? "").toUpperCase() !== "PARQUET",
+  );
+  const binaryEqualityDelete = deleteEntries.find((e) => {
+    if (e.data_file.content !== 2) return false;
+    const eqIds = e.data_file.equality_ids ?? [];
+    return eqIds.some((id) => isBinaryIcebergType(findIcebergFieldById(schema.fields, id)));
+  });
+
+  const dataWholeFileBytes = retainedDataEntries.reduce((sum, e) => sum + Number(e.data_file.file_size_in_bytes ?? 0), 0);
+  const deleteBytes = deleteEntries.reduce((sum, e) => sum + Number(e.data_file.file_size_in_bytes ?? 0), 0);
+  const deleteRows = deleteEntries.reduce((sum, e) => sum + Number(e.data_file.record_count ?? 0), 0);
+  const wholeFileBytes = dataWholeFileBytes + deleteBytes;
+  const dataEstimatedRows = retainedDataEntries.reduce((sum, e) => sum + Number(e.data_file.record_count ?? 0), 0);
+  const estimatedRows = dataEstimatedRows + deleteRows;
+  const projected = estimateProjectedBytesFromManifest(retainedDataEntries, schemaFields, options, normalizedFilter);
+  const estimatedBytes = projected.estimatedBytes + deleteBytes;
   const budgetBasis = projected.basis;
 
-  const unsupported: EscalationInfo | undefined = nonParquet
-    ? {
-        code: "E-CAPABILITY",
-        reason: `Iceberg data file format ${JSON.stringify(nonParquet.data_file.file_format)} is not supported on the pure-JS edge engine (supports Parquet).`,
-        estimate: Object.freeze({ rows: BigInt(Math.trunc(estimatedRows)), marks: 0n, parts: retainedDataEntries.length, unknown: Object.freeze([]) }),
-      }
-    : undefined;
+  const estimateObj: Estimate = Object.freeze({
+    rows: BigInt(Math.trunc(estimatedRows)),
+    marks: 0n,
+    parts: retainedDataEntries.length + deleteEntries.length,
+    unknown: Object.freeze([]),
+  });
 
-  if (filter && !partitionFilterApplied && totalDataFiles > 0) {
+  let unsupported: EscalationInfo | undefined;
+  if (nonParquetData) {
+    unsupported = {
+      code: "E-CAPABILITY",
+      reason: `Iceberg data file format ${JSON.stringify(nonParquetData.data_file.file_format)} is not supported on the pure-JS edge engine (supports Parquet).`,
+      estimate: estimateObj,
+    };
+  } else if (nonParquetDelete) {
+    unsupported = {
+      code: "E-CAPABILITY",
+      reason: `Iceberg delete file format ${JSON.stringify(nonParquetDelete.data_file.file_format)} is not supported on the pure-JS edge engine (supports Parquet and Puffin deletion vectors).`,
+      estimate: estimateObj,
+    };
+  } else if (binaryEqualityDelete) {
+    unsupported = {
+      code: "E-CAPABILITY",
+      reason: "Iceberg equality deletes over binary/fixed columns require ClickHouse execution for exact byte equality.",
+      estimate: estimateObj,
+    };
+  }
+
+  if (normalizedFilter && !partitionFilterApplied && totalDataFiles > 0) {
     warnings.push("Filter did not match a partitioned column; manifest pruning kept all manifests and evaluated file/row-group bounds where available.");
   }
 
@@ -1492,11 +2542,15 @@ async function prepareScan(target: IcebergTableTarget, options: OpenIcebergTable
     prunedDataFiles,
     retainedDataEntries,
     deleteEntries,
+    deleteBytes,
+    deleteRows,
     wholeFileBytes,
     estimatedBytes,
     estimatedRows,
     budgetBasis,
     partitionFilterApplied,
+    normalizedFilter,
+    pruningFilter,
     warnings,
     ctx,
     resolver,
@@ -1553,14 +2607,15 @@ function estimateProjectedBytesFromManifest(
   entries: readonly ManifestEntry[],
   schemaFields: readonly IcebergSchemaField[],
   options: OpenIcebergTableOptions,
+  normalizedFilter?: IcebergFilter,
 ): { readonly estimatedBytes: number; readonly basis: IcebergBudgetBasis } {
   const wholeFileBytes = entries.reduce((sum, e) => sum + Number(e.data_file.file_size_in_bytes ?? 0), 0);
   if (entries.length === 0 || !options.columns || options.columns.length === 0) {
     return { estimatedBytes: wholeFileBytes, basis: "whole-file" };
   }
   const neededTopCols = new Set<string>(options.columns);
-  if (options.filter) {
-    for (const c of columnsNeededForFilter(options.filter as ParquetQueryFilter)) neededTopCols.add(c);
+  if (normalizedFilter) {
+    collectFilterTopColumns(normalizedFilter, neededTopCols);
   }
   const neededIds = new Set<number>();
   for (const name of neededTopCols) {
@@ -1618,40 +2673,49 @@ async function refineEdgeBudgetFromParquetFooters(
   maxRows: number | undefined,
 ): Promise<void> {
   if (scan.unsupported || scan.retainedDataEntries.length === 0) return;
-  if (maxFiles !== undefined && scan.retainedDataEntries.length > maxFiles) return;
+  if (maxFiles !== undefined && scan.retainedDataEntries.length + scan.deleteEntries.length > maxFiles) return;
   const needsBytes = maxBytes !== undefined && scan.estimatedBytes > maxBytes;
   const needsRows = maxRows !== undefined && scan.estimatedRows > maxRows;
   if (!needsBytes && !needsRows) return;
-  if (!options.filter && !options.columns && options.rowEnd === undefined) return;
+  if (!scan.normalizedFilter && !options.columns && options.rowEnd === undefined) return;
 
-  const filter = options.filter as ParquetQueryFilter | undefined;
   const hasDeletes = scan.deleteEntries.length > 0;
   const rowStart = options.rowStart ?? 0;
   const rowEnd = options.rowEnd ?? Infinity;
-  const canSliceRowGroups = !hasDeletes && !filter && Number.isFinite(rowEnd) && rowStart >= 0 && rowEnd >= rowStart;
+  const canSliceRowGroups =
+    !hasDeletes && !scan.normalizedFilter && Number.isFinite(rowEnd) && rowStart >= 0 && rowEnd >= rowStart;
 
-  const neededColSet =
-    options.columns && options.columns.length > 0
-      ? new Set<string>([
-          ...options.columns,
-          ...(filter ? columnsNeededForFilter(filter) : []),
-        ])
-      : undefined;
+  const neededLogicalCols =
+    options.columns && options.columns.length > 0 ? new Set<string>(options.columns) : undefined;
+  if (neededLogicalCols && scan.normalizedFilter) {
+    collectFilterTopColumns(scan.normalizedFilter, neededLogicalCols);
+  }
 
-  let refinedBytes = 0;
-  let refinedRows = 0;
+  let refinedBytes = scan.deleteBytes;
+  let refinedRows = scan.deleteRows;
   let globalRowCursor = 0;
 
   try {
     for (const entry of scan.retainedDataEntries) {
       const fileSize = Number(entry.data_file.file_size_in_bytes ?? 0);
-      const buf = await scan.resolver.reader(entry.data_file.file_path, fileSize > 0 ? fileSize : undefined);
+      const { meta } = await getCachedParquetMetadata(scan, entry.data_file.file_path, fileSize);
       const fetchSize = scan.ctx.initialFetchSize ?? DEFAULT_FOOTER_FETCH_BYTES;
-      const meta = await parquetMetadataAsync(buf, { initialFetchSize: fetchSize });
       const tree = parquetSchema(meta);
       const physicalColumns: string[] = [];
       const elementsByPath: Record<string, SchemaElement> = Object.create(null) as Record<string, SchemaElement>;
       collectParquetLeafPaths(tree, [], physicalColumns, elementsByPath);
+
+      const fieldMap = resolveParquetFieldMap(meta, scan.schema, scan.metadata);
+      const physFilter = scan.pruningFilter
+        ? remapPruningFilterToPhysical(scan.pruningFilter, fieldMap.logicalToPhysical)
+        : undefined;
+      const neededPhysCols = neededLogicalCols
+        ? new Set<string>(
+            [...neededLogicalCols]
+              .map((c) => fieldMap.logicalToPhysical.get(c))
+              .filter((p): p is string => p !== undefined),
+          )
+        : undefined;
 
       let fileBytes = 0;
       let totalCompressedAllRgs = 0;
@@ -1672,7 +2736,16 @@ async function refineEdgeBudgetFromParquetFooters(
         if (canSliceRowGroups && (rgEnd <= rowStart || rgStart >= rowEnd)) {
           continue;
         }
-        if (filter && canSkipRowGroup({ rowGroup: rg, physicalColumns, filter, schemaElements: elementsByPath })) {
+        if (
+          physFilter &&
+          canSkipRowGroup({
+            rowGroup: rg,
+            physicalColumns,
+            filter: physFilter,
+            schemaElements: elementsByPath,
+            strict: false,
+          })
+        ) {
           continue;
         }
         fileRetainedRgs++;
@@ -1683,7 +2756,7 @@ async function refineEdgeBudgetFromParquetFooters(
         }
         for (const chunk of rg.columns) {
           const topCol = chunk.meta_data?.path_in_schema?.[0];
-          if (neededColSet && topCol !== undefined && !neededColSet.has(topCol)) continue;
+          if (neededPhysCols && topCol !== undefined && !neededPhysCols.has(topCol)) continue;
           const compressed = Number(chunk.meta_data?.total_compressed_size ?? 0);
           if (Number.isFinite(compressed) && compressed > 0) fileBytes += compressed;
         }
@@ -1710,26 +2783,30 @@ function checkEdgeBudget(
   maxBytes: number | undefined,
   maxRows: number | undefined,
 ): EscalationInfo | undefined {
+  const totalFiles = scan.retainedDataEntries.length + scan.deleteEntries.length;
   const estimate: Estimate = Object.freeze({
     rows: BigInt(Math.trunc(scan.estimatedRows)),
     marks: 0n,
-    parts: scan.retainedDataEntries.length,
+    parts: totalFiles,
     unknown: Object.freeze([]),
   });
-  if (maxFiles !== undefined && scan.retainedDataEntries.length > maxFiles) {
+  if (maxFiles !== undefined && totalFiles > maxFiles) {
+    const fileLabel =
+      scan.deleteEntries.length > 0
+        ? `Retained Iceberg file count (${scan.retainedDataEntries.length} data + ${scan.deleteEntries.length} delete = ${totalFiles})`
+        : `Retained Iceberg data file count (${totalFiles})`;
     return {
       code: "E-BUDGET",
-      reason: `Retained Iceberg data file count (${scan.retainedDataEntries.length}) exceeds edge maxFiles budget (${maxFiles}).`,
+      reason: `${fileLabel} exceeds edge maxFiles budget (${maxFiles}).`,
       estimate,
     };
   }
   if (maxBytes !== undefined && scan.estimatedBytes > maxBytes) {
-    const fileCount = scan.retainedDataEntries.length;
-    const avgMiB = fileCount > 0 ? (scan.wholeFileBytes / fileCount / (1024 * 1024)).toFixed(1) : "0.0";
+    const avgMiB = totalFiles > 0 ? (scan.wholeFileBytes / totalFiles / (1024 * 1024)).toFixed(1) : "0.0";
     const basisDetail =
       scan.budgetBasis === "whole-file"
-        ? `whole-file across ${fileCount} file(s), avg ${avgMiB} MiB/file`
-        : `${scan.budgetBasis}, whole-file ${scan.wholeFileBytes} B across ${fileCount} file(s)`;
+        ? `whole-file across ${totalFiles} file(s), avg ${avgMiB} MiB/file`
+        : `${scan.budgetBasis}, whole-file ${scan.wholeFileBytes} B across ${totalFiles} file(s)`;
     return {
       code: "E-BUDGET",
       reason: `Estimated Iceberg scan size (${scan.estimatedBytes} B; ${basisDetail}) exceeds edge maxBytes budget (${maxBytes} B).`,
@@ -1744,6 +2821,336 @@ function checkEdgeBudget(
     };
   }
   return undefined;
+}
+
+interface ExactEqualityDeleteGroup {
+  readonly deleteEntry: ManifestEntry;
+  readonly equalityIds: readonly number[];
+  readonly rows: readonly ReadonlyMap<number, unknown>[];
+}
+
+function resolveDeleteColumnNameById(
+  meta: FileMetaData,
+  equalityIds: readonly number[],
+  schema: IcebergRawSchema,
+): ReadonlyMap<number, string> {
+  const tree = parquetSchema(meta);
+  const byId = new Map<number, string>();
+  const byName = new Map<string, string>();
+  for (const child of tree.children) {
+    byName.set(child.element.name, child.element.name);
+    if (typeof child.element.field_id === "number") {
+      byId.set(child.element.field_id, child.element.name);
+    }
+  }
+  const kv = meta.key_value_metadata?.find((k) => k.key === "iceberg.schema");
+  if (kv?.value) {
+    try {
+      const parsed = JSON.parse(kv.value) as { readonly fields?: readonly { readonly id: number; readonly name: string }[] };
+      if (Array.isArray(parsed.fields)) {
+        for (const f of parsed.fields) {
+          const hit = byName.get(sanitize(f.name)) ?? byName.get(f.name);
+          if (hit && !byId.has(f.id)) byId.set(f.id, hit);
+        }
+      }
+    } catch {
+      // Ignore malformed embedded schema.
+    }
+  }
+  const out = new Map<number, string>();
+  for (const id of equalityIds) {
+    const direct = byId.get(id);
+    if (direct) {
+      out.set(id, direct);
+      continue;
+    }
+    const schemaField = schema.fields.find((f) => f.id === id);
+    if (schemaField) {
+      const hit = byName.get(schemaField.name) ?? byName.get(sanitize(schemaField.name));
+      if (hit) out.set(id, hit);
+    }
+  }
+  return out;
+}
+
+async function fetchExactDeleteMaps(
+  scan: PreparedScan,
+  schemaFieldById: ReadonlyMap<number, IcebergSchemaField>,
+): Promise<{
+  readonly positionDeletesMap: Awaited<ReturnType<typeof fetchDeleteMaps>>["positionDeletesMap"];
+  readonly equalityDeleteGroups: readonly ExactEqualityDeleteGroup[];
+}> {
+  const posEntries = scan.deleteEntries.filter((e) => e.data_file.content === 1);
+  const eqEntries = scan.deleteEntries.filter((e) => e.data_file.content === 2);
+
+  const posPromise =
+    posEntries.length > 0
+      ? fetchDeleteMaps(posEntries, scan.resolver).then((r) => r.positionDeletesMap)
+      : Promise.resolve(new Map() as Awaited<ReturnType<typeof fetchDeleteMaps>>["positionDeletesMap"]);
+
+  const eqPromise = Promise.all(
+    eqEntries.map(async (deleteEntry): Promise<ExactEqualityDeleteGroup> => {
+      const eqIds = deleteEntry.data_file.equality_ids ?? [];
+      if (eqIds.length === 0) {
+        fail("E-IR", `Iceberg equality delete file ${deleteEntry.data_file.file_path} is missing equality_ids.`);
+      }
+      const fileSize = Number(deleteEntry.data_file.file_size_in_bytes ?? 0);
+      const { asyncBuffer, meta } = await getCachedParquetMetadata(scan, deleteEntry.data_file.file_path, fileSize);
+      const strippedMeta = stripDecimalTagsFromMeta(meta);
+      const tree = parquetSchema(meta);
+      const nodeByName = new Map<string, SchemaTree>();
+      for (const child of tree.children) nodeByName.set(child.element.name, child);
+      const colById = resolveDeleteColumnNameById(meta, eqIds, scan.schema);
+      const readCols: string[] = [];
+      for (const id of eqIds) {
+        const col = colById.get(id);
+        if (!col) {
+          fail("E-CAPABILITY", `Equality delete file ${deleteEntry.data_file.file_path} does not contain field_id ${id}.`);
+        }
+        if (!readCols.includes(col)) readCols.push(col);
+      }
+      const rawRows = await parquetReadObjects({
+        file: asyncBuffer,
+        metadata: strippedMeta,
+        columns: readCols,
+        compressors,
+        parsers: EXACT_PARQUET_PARSERS,
+        utf8: false,
+      });
+      const rows = rawRows.map((rawRow) => {
+        const pred = new Map<number, unknown>();
+        for (const id of eqIds) {
+          const phys = colById.get(id)!;
+          const sf = schemaFieldById.get(id);
+          const converted = sf
+            ? convertRawParquetValue(rawRow[phys], sf.dtype, nodeByName.get(phys), sf.icebergType)
+            : rawRow[phys];
+          pred.set(id, converted);
+        }
+        return pred;
+      });
+      return { deleteEntry, equalityIds: eqIds, rows };
+    }),
+  );
+
+  const [positionDeletesMap, equalityDeleteGroups] = await Promise.all([posPromise, eqPromise]);
+  return { positionDeletesMap, equalityDeleteGroups };
+}
+
+function exactValuesEqual(a: unknown, b: unknown, dtype: ChDtype | undefined): boolean {
+  if (a === null || a === undefined) return b === null || b === undefined;
+  if (b === null || b === undefined) return false;
+  if (typeof a === "number" && typeof b === "number" && Number.isNaN(a) && Number.isNaN(b)) return true;
+  if (a instanceof Uint8Array && b instanceof Uint8Array) {
+    if (a.byteLength !== b.byteLength) return false;
+    for (let i = 0; i < a.byteLength; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+  if (dtype) {
+    const cmp = compareComparableValues(coerceFilterComparable(a, dtype), coerceFilterComparable(b, dtype), dtype);
+    if (cmp !== null) return cmp === 0;
+  }
+  return a === b;
+}
+
+function matchesExactEqualityPredicate(
+  rowByFieldId: ReadonlyMap<number, unknown>,
+  predicate: ReadonlyMap<number, unknown>,
+  schemaFieldById: ReadonlyMap<number, IcebergSchemaField>,
+): boolean {
+  for (const [fieldId, expected] of predicate.entries()) {
+    const actual = rowByFieldId.get(fieldId);
+    const sf = schemaFieldById.get(fieldId);
+    if (!exactValuesEqual(actual, expected, sf?.dtype)) return false;
+  }
+  return true;
+}
+
+async function readExactIcebergDataFile(opts: {
+  readonly scan: PreparedScan;
+  readonly dataEntry: ManifestEntry;
+  readonly fileRowStart: number;
+  readonly fileRowEnd: number;
+  readonly neededFields: readonly IcebergSchemaField[];
+  readonly schemaFieldById: ReadonlyMap<number, IcebergSchemaField>;
+  readonly positionDeletesMap: Awaited<ReturnType<typeof fetchDeleteMaps>>["positionDeletesMap"];
+  readonly equalityDeleteGroups: readonly ExactEqualityDeleteGroup[];
+  readonly rowGroupConcurrency: number;
+  readonly signal?: AbortSignal;
+}): Promise<Record<string, unknown>[]> {
+  const {
+    scan,
+    dataEntry,
+    fileRowStart,
+    fileRowEnd,
+    neededFields,
+    schemaFieldById,
+    positionDeletesMap,
+    equalityDeleteGroups,
+    rowGroupConcurrency,
+    signal,
+  } = opts;
+  if (fileRowStart >= fileRowEnd) return [];
+
+  const { data_file, partition_spec_id } = dataEntry;
+  const partitionSpec = scan.metadata["partition-specs"].find((s) => s["spec-id"] === partition_spec_id);
+  const fileSize = Number(data_file.file_size_in_bytes ?? 0);
+  const { asyncBuffer, meta } = await getCachedParquetMetadata(scan, data_file.file_path, fileSize);
+  const strippedMeta = stripDecimalTagsFromMeta(meta);
+  const fieldMap = resolveParquetFieldMap(meta, scan.schema, scan.metadata);
+
+  const positionDeletes = applicablePositionDeletes(dataEntry, positionDeletesMap.get(data_file.file_path), scan.metadata);
+  const applicableEqGroups = equalityDeleteGroups.filter((g) =>
+    deleteFileAppliesToDataEntry(dataEntry, g.deleteEntry, scan.metadata, "equality"),
+  );
+
+  // Build union of fields we must decode for output, exact 3VL filter, and equality delete matching.
+  const fieldIdsToDecode = new Map<number, IcebergSchemaField>();
+  for (const f of neededFields) fieldIdsToDecode.set(f.id, f);
+  for (const g of applicableEqGroups) {
+    for (const id of g.equalityIds) {
+      const sf = schemaFieldById.get(id);
+      if (sf) fieldIdsToDecode.set(id, sf);
+    }
+  }
+
+  const readColsSet = new Set<string>();
+  for (const sf of fieldIdsToDecode.values()) {
+    const phys = fieldMap.fieldIdToPhysical.get(sf.id);
+    if (phys) readColsSet.add(phys);
+  }
+  const readColumns =
+    readColsSet.size > 0
+      ? [...readColsSet]
+      : [...fieldMap.logicalToPhysical.values()].slice(0, 1);
+
+  const rawSchemaFieldById = new Map<number, Record<string, unknown>>();
+  for (const rawF of scan.schema.fields) {
+    rawSchemaFieldById.set(rawF.id, rawF as unknown as Record<string, unknown>);
+  }
+
+  const physPruningFilter = scan.pruningFilter
+    ? remapPruningFilterToPhysical(scan.pruningFilter, fieldMap.logicalToPhysical)
+    : undefined;
+
+  const parquetScanResult = await parquetScan({
+    file: asyncBuffer,
+    metadata: meta,
+    columns: readColumns,
+    ...(physPruningFilter ? { pruningFilter: physPruningFilter } : {}),
+    rowStart: fileRowStart,
+    rowEnd: fileRowEnd,
+    compressors,
+    filterStrict: false,
+    useBloomFilters: true,
+    usePageIndex: true,
+    utf8: false,
+  });
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+
+  const ranges = parquetScanResult.ranges;
+  if (ranges.length === 0) return [];
+
+  const resolveFieldFallback = (sf: IcebergSchemaField): unknown => {
+    const partField = partitionSpec?.fields.find(
+      (pf) => pf["source-id"] === sf.id && pf.transform === "identity",
+    );
+    if (partField && Object.prototype.hasOwnProperty.call(data_file.partition, partField.name)) {
+      const rawPart = (data_file.partition as Record<string, unknown>)[partField.name];
+      return rawPart === undefined ? null : normalizeIcebergValue(rawPart, sf.dtype);
+    }
+    const rawField = rawSchemaFieldById.get(sf.id);
+    if (rawField && rawField["initial-default"] !== undefined) {
+      return normalizeIcebergValue(rawField["initial-default"], sf.dtype);
+    }
+    return null;
+  };
+
+  const fallbacks = new Map<number, unknown>();
+  for (const sf of fieldIdsToDecode.values()) {
+    if (!fieldMap.fieldIdToPhysical.has(sf.id)) {
+      fallbacks.set(sf.id, resolveFieldFallback(sf));
+    }
+  }
+
+  const readRange = async (range: { readonly rowStart: number; readonly rowEnd: number }): Promise<Record<string, unknown>[]> => {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    const rawRows = await parquetReadObjects({
+      file: asyncBuffer,
+      metadata: strippedMeta,
+      columns: readColumns,
+      rowStart: range.rowStart,
+      rowEnd: range.rowEnd,
+      compressors,
+      useOffsetIndex: true,
+      parsers: EXACT_PARQUET_PARSERS,
+      utf8: false,
+    });
+    const out: Record<string, unknown>[] = [];
+    for (let idx = 0; idx < rawRows.length; idx++) {
+      const pos = BigInt(range.rowStart + idx);
+      if (positionDeletes.has(pos)) continue;
+      const rawRow = rawRows[idx]!;
+      const rowByFieldId = new Map<number, unknown>();
+      const mapped: Record<string, unknown> = {};
+      for (const sf of fieldIdsToDecode.values()) {
+        const phys = fieldMap.fieldIdToPhysical.get(sf.id);
+        let val: unknown;
+        if (phys !== undefined) {
+          val = convertRawParquetValue(
+            rawRow[phys],
+            sf.dtype,
+            fieldMap.physicalNodeByName.get(phys),
+            sf.icebergType,
+            fieldMap.fileFieldById.get(sf.id)?.type,
+          );
+        } else {
+          val = fallbacks.get(sf.id) ?? null;
+        }
+        rowByFieldId.set(sf.id, val);
+        mapped[sf.name] = val;
+      }
+      if (
+        applicableEqGroups.length > 0 &&
+        applicableEqGroups.some((g) =>
+          g.rows.some((pred) => matchesExactEqualityPredicate(rowByFieldId, pred, schemaFieldById)),
+        )
+      ) {
+        continue;
+      }
+      if (!matchesNormalizedFilter(mapped, scan.normalizedFilter, scan.schemaFields)) {
+        continue;
+      }
+      out.push(mapped);
+    }
+    return out;
+  };
+
+  const concurrency = Math.max(1, Math.trunc(rowGroupConcurrency));
+  if (concurrency === 1 || ranges.length <= 1) {
+    const all: Record<string, unknown>[] = [];
+    for (const r of ranges) {
+      const batch = await readRange(r);
+      for (const row of batch) all.push(row);
+    }
+    return all;
+  }
+
+  const results: Record<string, unknown>[][] = new Array(ranges.length);
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const idx = cursor++;
+      if (idx >= ranges.length) break;
+      results[idx] = await readRange(ranges[idx]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, ranges.length) }, () => worker()));
+  return results.flat();
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === "AbortError";
 }
 
 async function materializePreparedScan(
@@ -1771,73 +3178,92 @@ async function materializePreparedScan(
     fail("E-TYPE", `openIcebergTable() rowEnd must be an integer >= rowStart.`);
   }
 
-  const wantedColumns = options.columns ? [...options.columns] : undefined;
-  const filter = options.filter as ParquetQueryFilter | undefined;
-  const rowLineage = Number(scan.metadata["format-version"]) >= 3;
+  const neededFieldMap = new Map<string, IcebergSchemaField>();
+  for (const f of selectedFields) neededFieldMap.set(f.name, f);
+  if (scan.normalizedFilter) {
+    const filterTopCols = new Set<string>();
+    collectFilterTopColumns(scan.normalizedFilter, filterTopCols);
+    for (const colName of filterTopCols) {
+      const found = scan.schemaFields.find((f) => f.name === colName);
+      if (found) neededFieldMap.set(found.name, found);
+    }
+  }
+  const neededFields = [...neededFieldMap.values()];
+  const schemaFieldById = new Map<number, IcebergSchemaField>();
+  for (const f of scan.schemaFields) schemaFieldById.set(f.id, f);
+
   const rowGroupConcurrency = options.rowGroupConcurrency ?? DEFAULT_ROW_GROUP_CONCURRENCY;
   const allRows: Record<string, unknown>[] = [];
 
   if (scan.retainedDataEntries.length > 0 && rowStart < rowEnd) {
-    const hasDeletes = scan.deleteEntries.length > 0;
-    const { positionDeletesMap, equalityDeleteGroups } = hasDeletes
-      ? await fetchDeleteMaps([...scan.deleteEntries], scan.resolver)
-      : { positionDeletesMap: new Map(), equalityDeleteGroups: [] };
+    try {
+      const hasDeletes = scan.deleteEntries.length > 0;
+      const { positionDeletesMap, equalityDeleteGroups } = hasDeletes
+        ? await fetchExactDeleteMaps(scan, schemaFieldById)
+        : {
+            positionDeletesMap: new Map() as Awaited<ReturnType<typeof fetchDeleteMaps>>["positionDeletesMap"],
+            equalityDeleteGroups: [] as readonly ExactEqualityDeleteGroup[],
+          };
 
-    const useGlobalSlice = hasDeletes || filter !== undefined;
-    const fileReads: { readonly entry: ManifestEntry; readonly fileRowStart: number; readonly fileRowEnd: number }[] = [];
-    if (useGlobalSlice) {
-      for (const entry of scan.retainedDataEntries) {
-        fileReads.push({ entry, fileRowStart: 0, fileRowEnd: Number(entry.data_file.record_count) });
-      }
-    } else {
-      let skipRows = rowStart;
-      let fileIdx = 0;
-      while (fileIdx < scan.retainedDataEntries.length && skipRows >= Number(scan.retainedDataEntries[fileIdx]!.data_file.record_count)) {
-        skipRows -= Number(scan.retainedDataEntries[fileIdx]!.data_file.record_count);
-        fileIdx++;
-      }
-      let remaining = rowEnd === Infinity ? Infinity : rowEnd - rowStart;
-      for (let i = fileIdx; i < scan.retainedDataEntries.length && remaining > 0; i++) {
-        const entry = scan.retainedDataEntries[i]!;
-        const recCount = Number(entry.data_file.record_count);
-        const fStart = i === fileIdx ? skipRows : 0;
-        const avail = recCount - fStart;
-        if (avail <= 0) continue;
-        const take = remaining === Infinity ? avail : Math.min(remaining, avail);
-        fileReads.push({ entry, fileRowStart: fStart, fileRowEnd: fStart + take });
-        if (remaining !== Infinity) remaining -= take;
-      }
-    }
-
-    const perFile = await Promise.all(
-      fileReads.map(async ({ entry, fileRowStart, fileRowEnd }) => {
-        const rows: Record<string, unknown>[] = [];
-        for await (const batch of readDataFile({
-          dataEntry: entry,
-          fileRowStart,
-          fileRowEnd,
-          schema: scan.schema,
-          metadata: scan.metadata,
-          resolver: scan.resolver,
-          rowLineage,
-          positionDeletesMap,
-          equalityDeleteGroups,
-          ...(wantedColumns ? { wantedColumns } : {}),
-          ...(filter ? { filter } : {}),
-          rowGroupConcurrency,
-          ...(options.signal ? { signal: options.signal } : {}),
-        })) {
-          for (const row of batch) rows.push(row);
+      const useGlobalSlice = hasDeletes || scan.normalizedFilter !== undefined;
+      const fileReads: { readonly entry: ManifestEntry; readonly fileRowStart: number; readonly fileRowEnd: number }[] = [];
+      if (useGlobalSlice) {
+        for (const entry of scan.retainedDataEntries) {
+          fileReads.push({ entry, fileRowStart: 0, fileRowEnd: Number(entry.data_file.record_count) });
         }
-        return rows;
-      }),
-    );
+      } else {
+        let skipRows = rowStart;
+        let fileIdx = 0;
+        while (
+          fileIdx < scan.retainedDataEntries.length &&
+          skipRows >= Number(scan.retainedDataEntries[fileIdx]!.data_file.record_count)
+        ) {
+          skipRows -= Number(scan.retainedDataEntries[fileIdx]!.data_file.record_count);
+          fileIdx++;
+        }
+        let remaining = rowEnd === Infinity ? Infinity : rowEnd - rowStart;
+        for (let i = fileIdx; i < scan.retainedDataEntries.length && remaining > 0; i++) {
+          const entry = scan.retainedDataEntries[i]!;
+          const recCount = Number(entry.data_file.record_count);
+          const fStart = i === fileIdx ? skipRows : 0;
+          const avail = recCount - fStart;
+          if (avail <= 0) continue;
+          const take = remaining === Infinity ? avail : Math.min(remaining, avail);
+          fileReads.push({ entry, fileRowStart: fStart, fileRowEnd: fStart + take });
+          if (remaining !== Infinity) remaining -= take;
+        }
+      }
 
-    const flat = perFile.flat();
-    const sliced = useGlobalSlice
-      ? flat.slice(rowStart, rowEnd === Infinity ? undefined : rowEnd)
-      : flat;
-    for (const r of sliced) allRows.push(r);
+      const perFile = await Promise.all(
+        fileReads.map(({ entry, fileRowStart, fileRowEnd }) =>
+          readExactIcebergDataFile({
+            scan,
+            dataEntry: entry,
+            fileRowStart,
+            fileRowEnd,
+            neededFields,
+            schemaFieldById,
+            positionDeletesMap,
+            equalityDeleteGroups,
+            rowGroupConcurrency,
+            ...(options.signal ? { signal: options.signal } : {}),
+          }),
+        ),
+      );
+
+      const flat = perFile.flat();
+      const sliced = useGlobalSlice
+        ? flat.slice(rowStart, rowEnd === Infinity ? undefined : rowEnd)
+        : flat;
+      for (const r of sliced) allRows.push(r);
+    } catch (err) {
+      if (err instanceof ChdfError || isAbortError(err)) throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      fail("E-CAPABILITY", `Edge Iceberg reader could not decode this table file: ${msg}`, {
+        cause: err,
+        suggestion: "Escalate to ClickHouse via adaptiveExecute() with a `connection`.",
+      });
+    }
   }
 
   const table = makeTableFromRows(selectedFields, allRows, `iceberg:${scan.snapshotIdText || "empty"}`);
@@ -1874,27 +3300,15 @@ export async function openIcebergTable(
       suggestion: "Project narrower `columns`, add a selective `filter`, raise the edge budget, or use adaptiveExecute() with a ClickHouse `connection`.",
     });
   }
-  try {
-    const { frame } = await materializePreparedScan(scan, options);
-    return frame;
-  } catch (err) {
-    if (err instanceof ChdfError) throw err;
-    const msg = err instanceof Error ? err.message : String(err);
-    if (/unsupported codec/i.test(msg)) {
-      fail("E-CAPABILITY", `Edge Iceberg reader does not support this compression codec: ${msg}`, {
-        cause: err,
-        suggestion: "Escalate to ClickHouse via adaptiveExecute() or use uncompressed/deflate Avro manifests.",
-      });
-    }
-    throw err;
-  }
+  const { frame } = await materializePreparedScan(scan, options);
+  return frame;
 }
 
 function resolveFilterFieldExpr(
   row: Record<string, any>,
   fieldPath: string,
   schemaFields: readonly IcebergSchemaField[],
-): any {
+): { readonly expr: any; readonly dtype: ChDtype } {
   const parts = fieldPath.split(".");
   const topName = parts[0]!;
   const field = schemaFields.find((f) => f.name === topName);
@@ -1907,29 +3321,80 @@ function resolveFilterFieldExpr(
   if (!expr) {
     fail("E-NAME", `Escalated ClickHouse frame does not expose column ${JSON.stringify(topName)}.`);
   }
-  let curDtype: ChDtype = field.dtype.kind === "nullable" ? field.dtype.inner : field.dtype;
+  let curDtype: ChDtype = field.dtype;
   for (let i = 1; i < parts.length; i++) {
     const seg = parts[i]!;
-    if (curDtype.kind !== "tuple") {
+    const base = curDtype.kind === "nullable" ? curDtype.inner : curDtype;
+    if (base.kind !== "tuple") {
       fail("E-TYPE", `Iceberg filter path ${JSON.stringify(fieldPath)} traverses non-struct column ${JSON.stringify(parts.slice(0, i).join("."))}.`);
     }
-    const idx = curDtype.elements.findIndex((el) => el.name === seg);
+    const idx = base.elements.findIndex((el) => el.name === seg);
     if (idx < 0) {
       fail("E-NAME", `Iceberg struct column ${JSON.stringify(parts.slice(0, i).join("."))} has no field ${JSON.stringify(seg)}.`);
     }
-    expr = expr.tupleAt(idx + 1);
-    const nextDtype = curDtype.elements[idx]!.dtype;
-    curDtype = nextDtype.kind === "nullable" ? nextDtype.inner : nextDtype;
+    const validName = /^[A-Za-z_][A-Za-z0-9_]*$/.test(seg);
+    expr = validName && typeof expr.tupleField === "function" ? expr.tupleField(seg) : expr.tupleAt(idx + 1);
+    curDtype = base.elements[idx]!.dtype;
   }
-  return expr;
+  return { expr, dtype: curDtype };
 }
 
-function buildIcebergConditionExpr(colExpr: any, condition: unknown, fieldPath: string): any {
+function normalizeEscalationLiteral(val: unknown, dtype: ChDtype): unknown {
+  if (val === null || val === undefined) return val;
+  const base = dtype.kind === "nullable" ? dtype.inner : dtype;
+  switch (base.kind) {
+    case "date": {
+      if (val instanceof Date) {
+        if (!Number.isFinite(val.getTime())) fail("E-TYPE", "Iceberg filter Date literal must be valid.");
+        return civilDate(BigInt(Math.floor(val.getTime() / 86_400_000))).text;
+      }
+      if (typeof val === "number" && Number.isFinite(val)) {
+        return civilDate(BigInt(Math.trunc(val))).text;
+      }
+      return val;
+    }
+    case "datetime64": {
+      if (typeof val === "string") {
+        const trimmed = val.trim();
+        if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?$/.test(trimmed)) {
+          return `${trimmed}Z`;
+        }
+        return trimmed;
+      }
+      return val;
+    }
+    case "decimal": {
+      if (isDecimalValue(val)) {
+        return formatDecimal(parseDecimalString(formatDecimal(val.unscaled, val.scale), base.scale), base.scale);
+      }
+      if (typeof val === "number" && Number.isFinite(val)) {
+        return formatDecimal(parseDecimalString(String(val), base.scale), base.scale);
+      }
+      if (typeof val === "bigint") {
+        return formatDecimal(val, base.scale);
+      }
+      if (typeof val === "string") {
+        return formatDecimal(parseDecimalString(val, base.scale), base.scale);
+      }
+      return val;
+    }
+    case "int": {
+      if (base.bits === 64 && typeof val === "number" && Number.isSafeInteger(val)) {
+        return BigInt(val);
+      }
+      return val;
+    }
+    default:
+      return val;
+  }
+}
+
+function buildIcebergConditionExpr(colExpr: any, dtype: ChDtype, condition: unknown, fieldPath: string): any {
   if (condition === null || condition === undefined) {
     return colExpr.isNull();
   }
-  if (typeof condition !== "object" || Array.isArray(condition) || condition instanceof Date || isDateValue(condition) || isDecimalValue(condition) || isInstantValue(condition)) {
-    return colExpr.eq(condition);
+  if (isScalarFilterLiteral(condition)) {
+    return colExpr.eq(normalizeEscalationLiteral(condition, dtype));
   }
   const entries = Object.entries(condition as Record<string, unknown>);
   if (entries.length === 0) return literal(true);
@@ -1937,26 +3402,36 @@ function buildIcebergConditionExpr(colExpr: any, condition: unknown, fieldPath: 
   for (const [op, target] of entries) {
     switch (op) {
       case "$eq":
-        parts.push(target === null || target === undefined ? colExpr.isNull() : colExpr.eq(target));
+        parts.push(
+          target === null || target === undefined
+            ? colExpr.isNull()
+            : colExpr.eq(normalizeEscalationLiteral(target, dtype)),
+        );
         break;
       case "$ne":
-        parts.push(target === null || target === undefined ? colExpr.isNotNull() : colExpr.ne(target));
+        parts.push(
+          target === null || target === undefined
+            ? colExpr.isNotNull()
+            : colExpr.ne(normalizeEscalationLiteral(target, dtype)),
+        );
         break;
       case "$gt":
-        parts.push(colExpr.gt(target));
+        parts.push(colExpr.gt(normalizeEscalationLiteral(target, dtype)));
         break;
       case "$gte":
-        parts.push(colExpr.ge(target));
+        parts.push(colExpr.ge(normalizeEscalationLiteral(target, dtype)));
         break;
       case "$lt":
-        parts.push(colExpr.lt(target));
+        parts.push(colExpr.lt(normalizeEscalationLiteral(target, dtype)));
         break;
       case "$lte":
-        parts.push(colExpr.le(target));
+        parts.push(colExpr.le(normalizeEscalationLiteral(target, dtype)));
         break;
       case "$in": {
         if (!Array.isArray(target)) fail("E-TYPE", `Iceberg filter $in on ${JSON.stringify(fieldPath)} requires an array.`);
-        const nonNull = target.filter((v) => v !== null && v !== undefined);
+        const nonNull = target
+          .filter((v) => v !== null && v !== undefined)
+          .map((v) => normalizeEscalationLiteral(v, dtype));
         const hasNull = nonNull.length !== target.length;
         if (nonNull.length === 0) {
           parts.push(hasNull ? colExpr.isNull() : literal(false));
@@ -1968,7 +3443,9 @@ function buildIcebergConditionExpr(colExpr: any, condition: unknown, fieldPath: 
       }
       case "$nin": {
         if (!Array.isArray(target)) fail("E-TYPE", `Iceberg filter $nin on ${JSON.stringify(fieldPath)} requires an array.`);
-        const nonNull = target.filter((v) => v !== null && v !== undefined);
+        const nonNull = target
+          .filter((v) => v !== null && v !== undefined)
+          .map((v) => normalizeEscalationLiteral(v, dtype));
         const hasNull = nonNull.length !== target.length;
         if (nonNull.length === 0) {
           parts.push(hasNull ? colExpr.isNotNull() : literal(true));
@@ -1979,7 +3456,7 @@ function buildIcebergConditionExpr(colExpr: any, condition: unknown, fieldPath: 
         break;
       }
       case "$not":
-        parts.push(buildIcebergConditionExpr(colExpr, target, fieldPath).not());
+        parts.push(buildIcebergConditionExpr(colExpr, dtype, target, fieldPath).not());
         break;
       default:
         fail("E-CAPABILITY", `Iceberg escalation filter operator ${JSON.stringify(op)} on ${JSON.stringify(fieldPath)} is not supported on ClickHouse escalation.`, {
@@ -2012,8 +3489,8 @@ function buildIcebergFilterExpr(
     } else if (key.startsWith("$")) {
       fail("E-CAPABILITY", `Iceberg escalation filter combinator ${JSON.stringify(key)} is not supported.`);
     } else {
-      const colExpr = resolveFilterFieldExpr(row, key, schemaFields);
-      parts.push(buildIcebergConditionExpr(colExpr, val, key));
+      const { expr, dtype } = resolveFilterFieldExpr(row, key, schemaFields);
+      parts.push(buildIcebergConditionExpr(expr, dtype, val, key));
     }
   }
   return parts.length === 0 ? literal(true) : parts.reduce((a, b) => a.and(b));
@@ -2025,8 +3502,8 @@ function applyEscalationOptions(
   options: AdaptiveExecuteOptions,
 ): Frame<DynamicSchema> {
   let out = frame;
-  if (options.filter) {
-    out = out.filter((r: any) => buildIcebergFilterExpr(r, options.filter!, scan.schemaFields)) as unknown as Frame<DynamicSchema>;
+  if (scan.normalizedFilter && Object.keys(scan.normalizedFilter).length > 0) {
+    out = out.filter((r: any) => buildIcebergFilterExpr(r, scan.normalizedFilter!, scan.schemaFields)) as unknown as Frame<DynamicSchema>;
   }
   if (options.columns) {
     for (const name of options.columns) {
@@ -2056,6 +3533,27 @@ function applyEscalationOptions(
   return out;
 }
 
+function resolveEscalationAuth(options: AdaptiveExecuteOptions, scan: PreparedScan): ExternalAuth {
+  if (options.chAuth !== undefined) {
+    return options.chAuth as ExternalAuth;
+  }
+  if (options.namedCollection !== undefined) {
+    return { kind: "namedCollection", name: options.namedCollection };
+  }
+  const storageAuth = scan.ctx.storageAuth;
+  if (storageAuth.kind === "none") {
+    return { kind: "nosign" };
+  }
+  if (storageAuth.kind === "sigv4" && !storageAuth.sessionToken) {
+    return {
+      kind: "staticKeys",
+      accessKeyId: storageAuth.accessKeyId,
+      secretAccessKey: storageAuth.secretAccessKey,
+    };
+  }
+  return { kind: "hostChain" };
+}
+
 async function escalateToClickHouse(
   target: IcebergTableTarget,
   scan: PreparedScan,
@@ -2066,6 +3564,9 @@ async function escalateToClickHouse(
   const conn = options.connection!;
   const norm = normalizeTarget(target, "adaptiveExecute");
   const columnsSpec = schemaFieldsToSpec(scan.schemaFields);
+  const pinnedTimeTravel: IcebergTimeTravel | undefined =
+    scan.timeTravel ??
+    (scan.snapshotIdBigInt !== undefined ? { snapshotId: scan.snapshotIdBigInt } : undefined);
   let chFrame: Frame<DynamicSchema>;
   if (norm.kind === "rest" && options.clickhouseDatabase) {
     chFrame = (await s3Tables(conn, {
@@ -2073,24 +3574,20 @@ async function escalateToClickHouse(
       namespace: norm.namespaceParts!.join("."),
       table: norm.table!,
       partitionPruning: true,
-      ...(scan.timeTravel ? { timeTravel: scan.timeTravel } : {}),
+      ...(pinnedTimeTravel ? { timeTravel: pinnedTimeTravel } : {}),
       columns: columnsSpec as never,
       ...(options.signal ? { signal: options.signal } : {}),
     })) as unknown as Frame<DynamicSchema>;
   } else {
-    const chAuth: ExternalAuth =
-      options.chAuth !== undefined
-        ? (options.chAuth as ExternalAuth)
-        : options.namedCollection !== undefined
-          ? { kind: "namedCollection", name: options.namedCollection }
-          : options.auth?.kind === "none"
-            ? { kind: "nosign" }
-            : { kind: "hostChain" };
+    const chAuth = resolveEscalationAuth(options, scan);
+    const chUrl = scan.ctx.s3Endpoint
+      ? translateStorageUrl(scan.tableUrl, scan.ctx.s3Endpoint, scan.ctx.s3Region)
+      : scan.tableUrl;
     chFrame = (await icebergS3(conn, {
-      url: scan.tableUrl,
+      url: chUrl,
       auth: chAuth,
       partitionPruning: true,
-      ...(scan.timeTravel ? { timeTravel: scan.timeTravel } : {}),
+      ...(pinnedTimeTravel ? { timeTravel: pinnedTimeTravel } : {}),
       columns: columnsSpec as never,
       ...(options.signal ? { signal: options.signal } : {}),
     })) as unknown as Frame<DynamicSchema>;

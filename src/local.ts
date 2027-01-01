@@ -170,6 +170,7 @@ import {
   registerTableSemantics,
   subqueryFrame,
   tableSemantics,
+  unwrapLocalFrame,
 } from "./semantics.ts";
 import { keep, slotType, sourceKey, type Col } from "./sql.ts";
 import { atMost, given, isPlainObject, strict } from "./takes.ts";
@@ -7395,6 +7396,11 @@ function canonicalLocalValue(v: unknown, base?: ChDtype): CanonicalText | null {
   return String(v) as CanonicalText;
 }
 
+function asLocalFrame(value: unknown): LocalFrameImpl | undefined {
+  const unwrapped = unwrapLocalFrame(value);
+  return unwrapped instanceof LocalFrameImpl ? unwrapped : undefined;
+}
+
 class LocalFrameImpl {
   readonly #source: Table;
   readonly #cols: readonly LocalCol[];
@@ -7439,7 +7445,7 @@ class LocalFrameImpl {
     this.#groupOrigin = groupOrigin;
     this.cols = Object.freeze(this.#cols.map((c) => Object.freeze({ name: c.info.name, rt: c.rt })));
     LOCAL_NODE_STATE.set(plan, { localCols: this.#cols, cols: this.cols, facts, proof });
-    registerLocalFrameData(this, { cols: this.cols, atMostOneRow, run: () => this._run() });
+    registerLocalFrameData(this, { cols: this.cols, atMostOneRow, run: () => this._run(), collect: () => this.collect() });
     Object.freeze(this);
   }
 
@@ -9372,7 +9378,7 @@ class LocalFrameImpl {
   }
 
   #applyJoin(rightArg: unknown, options: unknown, forcedHow?: LocalJoinHow): LocalFrame {
-    const rightFrame = rightArg instanceof LocalFrameImpl ? rightArg : (toLocal(rightArg as Table) as unknown as LocalFrameImpl);
+    const rightFrame = asLocalFrame(rightArg) ?? (toLocal(rightArg as Table) as unknown as LocalFrameImpl);
     const opts = forcedHow === "cross"
       ? (options === undefined ? {} : given(options, "crossJoin", "where", "suffix", "select"))
       : forcedHow === "left"
@@ -9610,17 +9616,18 @@ class LocalFrameImpl {
   }
 
   joinLocal(localData: unknown, on: unknown, options?: unknown): LocalFrame {
-    return dispatchJoinLocal(this, localData, on, options, (data, opts) =>
-      data instanceof LocalFrameImpl
-        ? data
+    return dispatchJoinLocal(this, localData, on, options, (data, opts) => {
+      const existing = asLocalFrame(data);
+      return existing
+        ? existing
         : Array.isArray(data) && opts["schema"] !== undefined
           ? (toLocal(data, opts["schema"] as SchemaSpec) as unknown as LocalFrameImpl)
-          : (toLocal(data as Table) as unknown as LocalFrameImpl),
-    ) as LocalFrame;
+          : (toLocal(data as Table) as unknown as LocalFrameImpl);
+    }) as LocalFrame;
   }
 
   asofJoin(rightArg: unknown, options?: unknown): LocalFrame {
-    const rightFrame = rightArg instanceof LocalFrameImpl ? rightArg : (toLocal(rightArg as Table) as unknown as LocalFrameImpl);
+    const rightFrame = asLocalFrame(rightArg) ?? (toLocal(rightArg as Table) as unknown as LocalFrameImpl);
     const opts = given(options, "asofJoin", "on", "time", "how", "direction", "allowExact", "tolerance", "tieBreak", "validateMatch", "recordedAt", "suffix", "select");
     const how = choice(opts["how"] ?? "left", "how", ...ASOF_JOINS) as "left" | "inner";
     const direction = choice(opts["direction"] ?? "backward", "direction", ...DIRECTIONS) as "backward" | "forward";
@@ -9962,7 +9969,7 @@ class LocalFrameImpl {
     if (others.length === 0) return this as unknown as LocalFrame;
     const frames: LocalFrameImpl[] = [];
     for (const other of others) {
-      const f = other instanceof LocalFrameImpl ? other : (toLocal(other as Table) as unknown as LocalFrameImpl);
+      const f = asLocalFrame(other) ?? (toLocal(other as Table) as unknown as LocalFrameImpl);
       if (f._cols.length !== this.#cols.length) {
         fail("E-TYPE", "union() requires frames with matching schemas (same column names, types, and nullability).");
       }
@@ -9991,7 +9998,7 @@ class LocalFrameImpl {
         last !== null &&
         typeof last === "object" &&
         !Array.isArray(last) &&
-        !(last instanceof LocalFrameImpl) &&
+        !asLocalFrame(last) &&
         !(last instanceof TableImpl) &&
         !(typeof (last as { col?: unknown }).col === "function" && "numRows" in last)
       ) {
@@ -10002,7 +10009,7 @@ class LocalFrameImpl {
     }
     if (rest.length === 0) return this as unknown as LocalFrame;
     const frames: LocalFrameImpl[] = rest.map((other) =>
-      other instanceof LocalFrameImpl ? other : (toLocal(other as Table) as unknown as LocalFrameImpl),
+      asLocalFrame(other) ?? (toLocal(other as Table) as unknown as LocalFrameImpl),
     );
     const resolved = resolveUnionSchema(
       [this, ...frames].map((f) => f._cols.map((c) => ({ name: c.info.name, rt: c.rt }))),
@@ -11249,10 +11256,10 @@ export function toLocal(tableOrRows: unknown, schemaOrOptions?: unknown, maybeOp
   if (
     tableOrRows !== null &&
     typeof tableOrRows === "object" &&
-    !(tableOrRows instanceof LocalFrameImpl)
+    !(unwrapLocalFrame(tableOrRows) instanceof LocalFrameImpl && unwrapLocalFrame(tableOrRows) === tableOrRows)
   ) {
     const lfd = localFrameData(tableOrRows);
-    if (lfd) return toLocal(lfd.run() as Table, schemaOrOptions as LocalFrameOptions);
+    if (lfd) return toLocal((lfd.collect ? lfd.collect() : lfd.run()) as Table, schemaOrOptions as LocalFrameOptions);
   }
 
   const tbl = tableOrRows as unknown as Partial<Table>;
