@@ -772,6 +772,130 @@ export declare function checkMvLatencyGuard(
   limits?: MvLatencyGuardLimits,
 ): Promise<MvLatencyGuardResult>;
 export declare const planMvVde: (mvFrame: C.AnyFrame, options: MvVdeOptions) => MvVdePlan;
+
+export type IncrementalizationEngine =
+  | "clickhouse-incremental-mv"
+  | "clickhouse-refreshable-mv"
+  | "feldera-dbsp";
+
+export type IncrementalizationPreference =
+  | "auto"
+  | "clickhouse-incremental"
+  | "clickhouse-refreshable"
+  | "feldera-dbsp";
+
+export type StatefulFeature =
+  | "join"
+  | "semiJoin"
+  | "antiJoin"
+  | "asofJoin"
+  | "window"
+  | "shift"
+  | "latestBy"
+  | "dedup"
+  | "qualify"
+  | "distinct"
+  | "resample"
+  | "union"
+  | "sort"
+  | "limit"
+  | "limitBy"
+  | "explode"
+  | "unpivot"
+  | "subquery"
+  | "inSubquery"
+  | "rollup"
+  | "cube"
+  | "nestedAggregate";
+
+export interface InferredLateness {
+  readonly column?: string;
+  readonly seconds: number;
+  readonly intervalSql: string;
+  readonly source: "override" | "role.lateness" | "role.eventTime" | "role.recordedAt" | "role.knownAt" | "default";
+  readonly role?: "eventTime" | "knownAt" | "recordedAt";
+}
+
+export interface IncrementalizationBlocker {
+  readonly engine: IncrementalizationEngine;
+  readonly code: string;
+  readonly reason: string;
+}
+
+export type FelderaConnectorSpec =
+  | string
+  | Readonly<Record<string, unknown>>
+  | readonly Readonly<Record<string, unknown>>[];
+
+export interface FelderaSqlOptions {
+  readonly viewName?: string;
+  readonly lateness?: string | number | C.FixedDuration;
+  readonly latenessColumn?: string;
+  readonly connectors?: Readonly<Record<string, FelderaConnectorSpec>>;
+  readonly catalog?: C.Catalog<any, any>;
+  readonly materialize?: boolean;
+}
+
+export interface FelderaTableDdl {
+  readonly sourceKey: string;
+  readonly database: string;
+  readonly table: string;
+  readonly name: string;
+  readonly latenessColumn?: string;
+  readonly latenessInterval?: string;
+  readonly ddl: string;
+}
+
+export interface FelderaSqlProgram {
+  readonly dialect: "feldera-calcite-ansi";
+  readonly planHash: string;
+  readonly viewName: string;
+  readonly tables: readonly FelderaTableDdl[];
+  readonly viewDdl: string;
+  readonly statements: readonly string[];
+  readonly sql: string;
+  readonly inferredLateness: InferredLateness;
+  readonly warnings: readonly string[];
+}
+
+export interface IncrementalizationOptions {
+  readonly prefer?: IncrementalizationPreference;
+  readonly lateness?: string | number | C.FixedDuration;
+  readonly latenessColumn?: string;
+  readonly database?: string;
+  readonly tableName?: string;
+  readonly viewName?: string;
+  readonly refresh?: C.MvRefreshOptions;
+  readonly partitionBy?: string | readonly string[];
+  readonly orderBy?: readonly string[];
+  readonly catalog?: C.Catalog<any, any>;
+  readonly onCluster?: string;
+  readonly populateAtomically?: boolean;
+  readonly connectors?: Readonly<Record<string, FelderaConnectorSpec>>;
+}
+
+export interface IncrementalizationPlan {
+  readonly route: IncrementalizationEngine;
+  readonly planHash: string;
+  readonly preferred: IncrementalizationPreference;
+  readonly detectedFeatures: readonly StatefulFeature[];
+  readonly reasons: readonly string[];
+  readonly blockers: readonly IncrementalizationBlocker[];
+  readonly inferredLateness: InferredLateness;
+  readonly clickhouseMvSql?: string;
+  readonly clickhouseMv?: C.MvSynthesisResult;
+  readonly felderaSql?: string;
+  readonly felderaProgram?: FelderaSqlProgram;
+}
+
+export declare const planIncrementalization: (
+  frame: C.AnyFrame,
+  options?: IncrementalizationOptions,
+) => IncrementalizationPlan;
+export declare const emitFelderaSql: (
+  frame: C.AnyFrame,
+  options?: FelderaSqlOptions,
+) => FelderaSqlProgram;
 `,
   );
 
@@ -4274,6 +4398,14 @@ try {
   const mv = sealMod.synthesizeMv(mvFrame);
   if (!mv.tableDdl.includes("AggregatingMergeTree()") || !mv.viewDdl.includes("CREATE MATERIALIZED VIEW") || !mv.rollupReadSql.includes("sumMerge")) {
     throw new Error("Unexpected synthesizeMv() output in edge smoke test");
+  }
+  const incPlan = sealMod.planIncrementalization(mvFrame);
+  if (incPlan.route !== "clickhouse-incremental-mv" || !incPlan.clickhouseMvSql) {
+    throw new Error("Unexpected planIncrementalization() output in edge smoke test");
+  }
+  const felderaProg = sealMod.emitFelderaSql(mvFrame, { viewName: "edge_mv_v" });
+  if (felderaProg.dialect !== "feldera-calcite-ansi" || !felderaProg.viewDdl.includes('CREATE MATERIALIZED VIEW "edge_mv_v"')) {
+    throw new Error("Unexpected emitFelderaSql() output in edge smoke test");
   }
   const mvSealed = sealMod.seal({ by_sym: mvFrame }, { target: "mv", mvDatabase: "edge_mv" });
   if (!mvSealed.artifacts || !mvSealed.artifacts["mv.sql"] || !mvSealed.artifacts["mv-reads.sql"] || !mvSealed.artifacts["mv-catalog.json"]) {

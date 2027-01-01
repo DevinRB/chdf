@@ -32,7 +32,7 @@ import { partHealth, queryLogSummary, sealedQueryStats, stuckMutations } from ".
 import { buildDoctorReport, defaultCapabilities } from "./probe.ts";
 import { buildPullQueries, compileTableFilter, diffCatalogs, formatCatalogDiff, fromDdl, FUNCTIONS_WITH_SIGNATURE_SQL, globToLikePattern, isValidTsTypeName, mergeSnapshots, moduleOf, parseOverlay, parseTablePatterns, sameSnapshotContent, snapshotOf, STATEMENTS, typesDirOf, typesOf, type Row, type TableFilter } from "./pull.ts";
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
-import { pruneHashes, seal, sealedTypesOf, type SealableQuery } from "./seal.ts";
+import { emitFelderaSql, planIncrementalization, pruneHashes, seal, sealedTypesOf, type IncrementalizationPreference, type SealableQuery } from "./seal.ts";
 import { signManifestAsync } from "./sealed.ts";
 import { deltaLakeExpr, detectFileFormat, fileExpr, icebergExpr, openSource, pullIcebergRestCatalog, r2Expr, s3Expr, snapshotFromSource, sqliteExpr, urlExpr, type SourceDescriptor } from "./sources.ts";
 import { COMPILER_VERSION } from "./sql.ts";
@@ -194,6 +194,7 @@ const ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
   explore: ["help", "port", "host", "title", "tab", "url", "local", "path", "file", "bundle", "snapshot", "ddl", "table", "limit", ...AUTH_FLAGS],
   studio: ["help", "port", "host", "title", "tab", "url", "local", "path", "file", "bundle", "snapshot", "ddl", "table", "limit", ...AUTH_FLAGS],
   audience: ["help", "data", "out", "title", "strict", "generated-at", "json"],
+  incremental: ["help", "export", "format", "prefer", "lateness", "lateness-column", "view", "mv-db", "mv-table", "mv-view", "refresh", "snapshot", "out", "json"],
 };
 
 const SHORT_FLAGS: Readonly<Record<string, string>> = {
@@ -2002,6 +2003,17 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
     "  chdf audience build ./view.json --data ./static-bundle.json --out ./report.html",
     "  chdf audience build ./view.ts --data ./outputs.json --out ./report.html --title \"Q4 Review\" --json",
   ].join("\n"),
+  incremental: [
+    "Usage: chdf incremental <module> [export] [--export <name>] [--format <plan|feldera|json>] [--prefer <auto|clickhouse-incremental|clickhouse-refreshable|feldera-dbsp>] [--lateness <dur>] [--lateness-column <col>] [--view <name>] [--mv-db <db>] [--mv-table <table>] [--mv-view <view>] [--refresh <interval>] [--snapshot <catalog.json>] [--out <file>] [--json]",
+    "",
+    "Analyze exported Frame query(ies) and route each to ClickHouse incremental MV,",
+    "ClickHouse refreshable MV, or Feldera/DBSP ANSI/Calcite SQL with role-inferred lateness.",
+    "",
+    "Examples:",
+    "  chdf incremental ./queries.ts hourlySales --snapshot ./catalog.json",
+    "  chdf incremental ./queries.ts livePnl --format feldera --lateness \"5 MINUTE\" --view live_pnl",
+    "  chdf incremental ./queries.ts --json --prefer auto",
+  ].join("\n"),
 };
 
 const USAGE = [
@@ -2027,6 +2039,7 @@ const USAGE = [
   "  explore  [--port 8125] [--host 127.0.0.1] [--url <url> | --local | --file <path> | --bundle <static-bundle.json>] [--table <db.table>] [--snapshot <catalog.json>] [--ddl <schema.sql>] [--tab <tab>]",
   "  studio   [--port 8125] [--host 127.0.0.1] [--url <url> | --local | --file <path> | --bundle <static-bundle.json>] [--table <db.table>] [--snapshot <catalog.json>] [--ddl <schema.sql>]",
   "  audience build <view.ts|.json> --data <bundle.json> --out <report.html> [--title <text>] [--strict[=false]] [--json]",
+  "  incremental <module> [export] [--format <plan|feldera|json>] [--prefer <auto|clickhouse-incremental|clickhouse-refreshable|feldera-dbsp>] [--lateness <dur>] [--view <name>] [--mv-db <db>] [--json]",
   "  mcp      [--url <url> | --local | --file <path>] [--snapshot <catalog.json>] [--model <module>] [--manifest <manifest.json>] [--allow-safe-plans] [--max-scan-rows <n>] [--max-scan-bytes <n>] [--max-rows <n>] [--require-causal]",
   "  explain  <module> [export] [--export <name>] [--mode <plan|pipeline|ast|syntax|estimate>] [--indexes] [--url <url> | --local | --file <path>] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--json]",
   "  top      (--url <url> | --local [--path <dir>]) [--sealed] [--window 1h] [--limit 20] [--by hash|chdf|user] [--chdf-only] [--json]",
@@ -4961,6 +4974,147 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         io.stdout(JSON.stringify({ ok: true, ...result }, jsonReplacer, 2));
       } else {
         io.stdout(`Wrote audience report ${result.outPath} (${result.bytes} bytes, strict=${String(result.strict)}).`);
+      }
+      return 0;
+    }
+
+    if (cmd === "incremental") {
+      const entryPath = positional[0];
+      if (!entryPath) {
+        fail("E-TYPE", "chdf incremental requires a query module path: chdf incremental <module> [export].");
+      }
+      const exportFlag = strFlag(flags, "export");
+      const posExport = positional[1];
+      if (exportFlag && posExport && exportFlag !== posExport) {
+        fail("E-TYPE", `Conflicting export names: positional ${JSON.stringify(posExport)} and --export ${JSON.stringify(exportFlag)}.`);
+      }
+      if (positional.length > 2) {
+        fail("E-TYPE", `chdf incremental accepts at most 2 positional arguments (<module> [export]), got ${positional.length}.`);
+      }
+      const wantedExport = exportFlag ?? posExport;
+      const rawFormat = flags["json"] === true ? "json" : (strFlag(flags, "format")?.toLowerCase() ?? "plan");
+      if (rawFormat !== "plan" && rawFormat !== "feldera" && rawFormat !== "json") {
+        fail("E-TYPE", `chdf incremental --format must be "plan", "feldera", or "json", got ${JSON.stringify(rawFormat)}.`);
+      }
+      const rawPrefer = strFlag(flags, "prefer") ?? "auto";
+      if (
+        rawPrefer !== "auto" &&
+        rawPrefer !== "clickhouse-incremental" &&
+        rawPrefer !== "clickhouse-refreshable" &&
+        rawPrefer !== "feldera-dbsp"
+      ) {
+        fail(
+          "E-TYPE",
+          `chdf incremental --prefer must be "auto", "clickhouse-incremental", "clickhouse-refreshable", or "feldera-dbsp", got ${JSON.stringify(rawPrefer)}.`,
+        );
+      }
+      const prefer = rawPrefer as IncrementalizationPreference;
+      const latenessFlag = strFlag(flags, "lateness");
+      const latenessColumnFlag = strFlag(flags, "lateness-column");
+      const viewFlag = strFlag(flags, "view");
+      const mvDbFlag = strFlag(flags, "mv-db");
+      const mvTableFlag = strFlag(flags, "mv-table");
+      const mvViewFlag = strFlag(flags, "mv-view");
+      const refreshFlag = strFlag(flags, "refresh");
+      const outPath = strFlag(flags, "out");
+      const resolvedSnap = resolveCliSnapshot(flags);
+      const loadedSnap = resolvedSnap ? loadCliSnapshot(resolvedSnap) : undefined;
+      const cat = loadedSnap ? (catalog(loadedSnap) as Catalog) : undefined;
+
+      const { queries } = await loadQueryModule(entryPath);
+      let aliases = Object.keys(queries).sort();
+      if (wantedExport) {
+        if (!Object.prototype.hasOwnProperty.call(queries, wantedExport)) {
+          const near = nearest(wantedExport, aliases);
+          fail("E-NAME", `Export ${JSON.stringify(wantedExport)} not found in ${entryPath}.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
+        }
+        aliases = [wantedExport];
+      }
+      if (aliases.length > 1 && (viewFlag || mvTableFlag || mvViewFlag)) {
+        fail("E-TYPE", "Specify a single export name when using --view, --mv-table, or --mv-view.");
+      }
+
+      const entries: { readonly alias: string; readonly plan: ReturnType<typeof planIncrementalization>; readonly feldera?: ReturnType<typeof emitFelderaSql> }[] = [];
+      for (const alias of aliases) {
+        const raw = queries[alias]!;
+        const frame =
+          typeof raw === "function"
+            ? cat
+              ? await (raw as (c: Catalog) => unknown)(cat)
+              : fail("E-TYPE", `${alias} requires --snapshot (or CHDF_SNAPSHOT / ./catalog.json)`)
+            : raw;
+        if (!isFrame(frame)) fail("E-TYPE", `${alias} is not a Frame.`);
+        const apiFrame = frame as unknown as Parameters<typeof emitFelderaSql>[0];
+        const opts = {
+          prefer,
+          ...(latenessFlag !== undefined ? { lateness: latenessFlag } : {}),
+          ...(latenessColumnFlag !== undefined ? { latenessColumn: latenessColumnFlag } : {}),
+          ...(mvDbFlag !== undefined ? { database: mvDbFlag } : {}),
+          ...(mvTableFlag !== undefined ? { tableName: mvTableFlag } : {}),
+          ...(viewFlag !== undefined ? { viewName: viewFlag } : mvViewFlag !== undefined ? { viewName: mvViewFlag } : {}),
+          ...(refreshFlag !== undefined ? { refresh: { every: refreshFlag } } : {}),
+          ...(cat ? { catalog: cat } : {}),
+        };
+        if (rawFormat === "feldera") {
+          const feldera = emitFelderaSql(apiFrame, {
+            ...(viewFlag !== undefined ? { viewName: viewFlag } : aliases.length > 1 ? { viewName: alias } : {}),
+            ...(latenessFlag !== undefined ? { lateness: latenessFlag } : {}),
+            ...(latenessColumnFlag !== undefined ? { latenessColumn: latenessColumnFlag } : {}),
+            ...(cat ? { catalog: cat } : {}),
+          });
+          const plan = planIncrementalization(apiFrame, { ...opts, prefer: "feldera-dbsp" });
+          entries.push({ alias, plan, feldera });
+        } else {
+          const plan = planIncrementalization(apiFrame, opts);
+          entries.push({ alias, plan });
+        }
+      }
+
+      let rendered: string;
+      if (rawFormat === "json") {
+        const serializePlan = (e: (typeof entries)[number]) => {
+          const { clickhouseMv, felderaProgram, ...rest } = e.plan;
+          return {
+            alias: e.alias,
+            ...rest,
+            ...(clickhouseMv ? { clickhouseTarget: clickhouseMv.target } : {}),
+            ...(felderaProgram ? { felderaViewName: felderaProgram.viewName, felderaWarnings: felderaProgram.warnings } : {}),
+          };
+        };
+        rendered = JSON.stringify(
+          entries.length === 1 ? serializePlan(entries[0]!) : { count: entries.length, queries: entries.map(serializePlan) },
+          jsonReplacer,
+          2,
+        );
+      } else if (rawFormat === "feldera") {
+        rendered = entries
+          .map((e) => (entries.length > 1 ? `-- query: ${e.alias}\n${e.feldera!.sql.trimEnd()}` : e.feldera!.sql.trimEnd()))
+          .join("\n\n");
+      } else {
+        rendered = entries
+          .map((e) => {
+            const p = e.plan;
+            const lines = [
+              `query:    ${e.alias}`,
+              `route:    ${p.route}`,
+              `planHash: ${p.planHash.slice(0, 12)}`,
+              `features: ${p.detectedFeatures.length ? p.detectedFeatures.join(", ") : "(none)"}`,
+              `lateness: ${p.inferredLateness.column ? `${p.inferredLateness.column} ` : ""}${p.inferredLateness.intervalSql} (${p.inferredLateness.source})`,
+              ...p.reasons.map((r) => `reason:   ${r}`),
+              ...p.blockers.map((b) => `blocker:  [${b.engine}] ${b.code}: ${b.reason}`),
+            ];
+            return lines.join("\n");
+          })
+          .join("\n\n");
+      }
+
+      if (outPath) {
+        const absOut = resolve(outPath);
+        mkdirSync(dirname(absOut), { recursive: true });
+        writeFileSync(absOut, `${rendered}\n`, "utf8");
+        io.stdout(`Wrote incremental output to ${absOut}.`);
+      } else {
+        io.stdout(rendered);
       }
       return 0;
     }
