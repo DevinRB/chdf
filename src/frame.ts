@@ -18,7 +18,8 @@ import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { catalogDictionaries, exprDictionaries, illFormed, scopeDictionaries, type ResolvedDictionary } from "./classify.ts";
 import { civilDate, formatDecimal, instantISO, isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
 import { ChdfError, attachErrorLocation, fail, nearest, notYet } from "./errors.ts";
-import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, RANKED, SCALAR_LIT, ago, bucketRt, buildAfterPredicate, choice, relativeDate, closed, count, isEx, lit, literal, list, natural, nodeType, preserveOmittedOn, resolveDeferred, row, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
+import { isColSelector, resolveColSelector } from "./cols.ts";
+import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, RANKED, SCALAR_LIT, ago, bucketRt, buildAfterPredicate, choice, relativeDate, closed, count, isEx, lit, literal, list, natural, nodeType, preserveOmittedOn, resolveDeferred, row, serverCall, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
 import { JOINED, within } from "./formula.ts";
 import { DENO_INSPECT, FRAME_META, INSPECT, JUPYTER_DISPLAY, attachCompiledDisplay, attachInspectHooks, formatAdvisories, formatFrameSummary, jupyterBundle } from "./format.ts";
 import { catalogSources, described, frameInfo } from "./info.ts";
@@ -445,6 +446,12 @@ export let frameFromNode: (node: unknown, like: Fr) => Fr;
 export let frameFromPlan: (node: unknown, frames: readonly Fr[]) => Fr;
 /** Compute offline advisories for a frame with an optional top-level scan cap (used by capped preview terminals like `head()`). */
 export let adviseCapped: (frame: Fr, capped: boolean) => AdvisoryList;
+/** Read private `#sources`/`#bindings` and rebuild a Frame with a rewritten PlanNode + bindings (plugins, ADR 0250). */
+export let pluginViewOf: (frame: Fr) => {
+  readonly sources: ReadonlyMap<string, readonly Col[]>;
+  readonly bindings: ReadonlyMap<string, unknown>;
+  readonly rebuild: (plan: PlanNode, extraBindings: Readonly<Record<string, unknown>>) => Fr;
+};
 
 const INTERNAL_BOUND_LIMITS = /* @__PURE__ */ new WeakSet<PlanNode>();
 
@@ -554,6 +561,16 @@ export class Fr {
     execOf = (frame) => frame.#exec;
     cacheOf = (frame) => frame.#cache;
     adviseCapped = (frame, capped) => frame.#advise(capped);
+    pluginViewOf = (frame) => ({
+      sources: frame.#sources,
+      bindings: frame.#bindings,
+      rebuild: (plan, extraBindings) => {
+        const nextBindings = Object.keys(extraBindings).length
+          ? new Map([...frame.#bindings, ...Object.entries(extraBindings)])
+          : frame.#bindings;
+        return new Fr(plan, frame.cols, frame.#sources, nextBindings, frame.c, frame.#cache, frame.#facts, frame.#proof, frame.#exec, frame.#dicts, frame.#groupOrigin);
+      },
+    });
     boundFrame = (frame, bound) => new Fr(boundLeaves(frame.node, bound), frame.cols, frame.#sources, frame.#bindings, frame.c, frame.#cache, frame.#facts, frame.#proof, frame.#exec, frame.#dicts);
     boundLimitFrame = (frame, bound) => {
       const next = frame.limit(bound);
@@ -811,6 +828,9 @@ export class Fr {
         if (typeof arg === "string") {
           const col = this.#has(arg);
           made.push([col.name, this.col(col.name)]);
+        } else if (isColSelector(arg)) {
+          const matched = resolveColSelector(arg, this.cols, this.roles().roles, "select()");
+          for (const name of matched) made.push([name, this.col(name)]);
         } else if (arg !== null && typeof arg === "object" && !Array.isArray(arg) && !isEx(arg) && !(arg instanceof Placeholder)) {
           const raw = entries(arg, "select");
           for (const [rawName, value] of raw) {
@@ -823,7 +843,7 @@ export class Fr {
             made.push([name, ex]);
           }
         } else {
-          fail("E-TYPE", 'select() expects column names or { alias: "col" | expr | ((r) => expr) } records.');
+          fail("E-TYPE", 'select() expects column names, cols.* selectors, or { alias: "col" | expr | ((r) => expr) } records.');
         }
       }
       if (made.length === 0) fail("E-TYPE", "select needs at least one column.");
@@ -840,9 +860,16 @@ export class Fr {
     });
   }
 
-  drop(...names: string[]): Fr {
+  drop(...names: unknown[]): Fr {
     return this.#atVerb(() => {
-      const gone = new Set(names.map((name) => this.#has(name).name));
+      const gone = new Set<string>();
+      for (const item of names) {
+        if (isColSelector(item)) {
+          for (const n of resolveColSelector(item, this.cols, this.roles().roles, "drop()", true)) gone.add(n);
+        } else {
+          gone.add(this.#has(item).name);
+        }
+      }
       if (gone.size === 0) return this;
       return this.#make({ kind: "drop", source: this.node, names: Object.freeze([...gone]) }, this.cols.filter((c) => !gone.has(c.name)));
     });
@@ -884,12 +911,14 @@ export class Fr {
       let names: string[];
       if (Array.isArray(cols)) {
         names = this.#names(cols, "assignEach", 0);
+      } else if (isColSelector(cols)) {
+        names = resolveColSelector(cols, this.cols, this.roles().roles, "assignEach()", true);
       } else if (cols instanceof RegExp || typeof cols === "function") {
         if (this.cols.length === 0) fail("E-TYPE", "assignEach() with a regex or predicate requires a known schema.");
         const pred = nameMatcher(cols, "assignEach()");
         names = this.cols.map((c) => c.name).filter((n) => pred(n));
       } else {
-        return fail("E-TYPE", "assignEach() expects an array of column names, a RegExp, or a predicate function (name) => boolean.");
+        return fail("E-TYPE", "assignEach() expects an array of column names, a cols.* selector, a RegExp, or a predicate function (name) => boolean.");
       }
       if (names.length === 0) return this;
       const scope = this.#scope();
@@ -1154,6 +1183,8 @@ export class Fr {
         if (typeof only === "function") {
           const made = this.#record(only, "groupBy");
           keyPairs = made.map(([name, ex]) => [name, row(ex, `The group key ${name}`)]);
+        } else if (isColSelector(only)) {
+          keyPairs = resolveColSelector(only, this.cols, this.roles().roles, "groupBy()").map((name) => [name, this.col(name)]);
         } else if (Array.isArray(only)) {
           keyPairs = this.#names(only, "groupBy", 0).map((name) => [name, this.col(name)]);
         } else if (typeof only === "string") {
@@ -1164,17 +1195,21 @@ export class Fr {
         } else if (only !== null && typeof only === "object") {
           keyPairs = this.#groupRecordPairs(only);
         } else {
-          fail("E-TYPE", "groupBy() expects column names, a callback, or { name: expr | ((r) => expr) } records.");
+          fail("E-TYPE", "groupBy() expects column names, cols.* selectors, a callback, or { name: expr | ((r) => expr) } records.");
         }
       } else {
         for (const item of rest) {
           if (typeof item === "string") {
             const col = this.#has(item);
             keyPairs.push([col.name, this.col(col.name)]);
+          } else if (isColSelector(item)) {
+            for (const name of resolveColSelector(item, this.cols, this.roles().roles, "groupBy()")) {
+              keyPairs.push([name, this.col(name)]);
+            }
           } else if (item !== null && typeof item === "object" && !Array.isArray(item) && !isEx(item) && !(item instanceof Placeholder)) {
             keyPairs.push(...this.#groupRecordPairs(item));
           } else {
-            fail("E-TYPE", "groupBy() arguments must be column names or { name: expr | ((r) => expr) } records (with an optional trailing { dropNull } object).");
+            fail("E-TYPE", "groupBy() arguments must be column names, cols.* selectors, or { name: expr | ((r) => expr) } records (with an optional trailing { dropNull } object).");
           }
         }
       }
@@ -1245,6 +1280,109 @@ export class Fr {
   /** The whole frame as one group (S4). */
   agg(build: unknown): Fr {
     return this.#atVerb(() => this.#aggregate([], build, false));
+  }
+
+  /**
+   * Malloy-style `nest(name, spec)` desugaring to `groupBy(...).agg(...)` with
+   * `groupArray(accurateCast(tuple(...), 'Tuple(...)'))` in a single `SELECT` (ADR 0250).
+   */
+  nest(rawName: unknown, rawSpec: unknown): Fr {
+    return this.#atVerb(() => {
+      const nestName = userName(rawName, "nest");
+      const opts = given(rawSpec, "nest", "by", "select", "where", "distinct", "agg") as {
+        by?: unknown;
+        select?: unknown;
+        where?: unknown;
+        distinct?: unknown;
+        agg?: unknown;
+      };
+      if (opts.select === undefined) fail("E-TYPE", "nest() requires { select } specifying child fields.");
+      if (opts.distinct !== undefined && typeof opts.distinct !== "boolean") {
+        fail("E-TYPE", "nest({ distinct }) must be a boolean.");
+      }
+      const scope = this.#scope();
+      let fieldPairs: [string, Ex][];
+      if (Array.isArray(opts.select)) {
+        fieldPairs = this.#names(opts.select, "nest({ select })", 0).map((n) => [n, this.col(n)]);
+      } else if (isColSelector(opts.select)) {
+        fieldPairs = resolveColSelector(opts.select, this.cols, this.roles().roles, "nest({ select })").map((n) => [n, this.col(n)]);
+      } else if (typeof opts.select === "function") {
+        fieldPairs = this.#record(opts.select, "nest({ select })").map(([n, ex]) => [n, row(ex, `nest field ${n}`)]);
+      } else if (opts.select !== null && typeof opts.select === "object") {
+        fieldPairs = entries(opts.select, "nest({ select })").map(([k, v]) => {
+          const fname = userName(k, "nest({ select })");
+          const ex = typeof v === "string"
+            ? this.col(this.#has(v).name)
+            : typeof v === "function"
+              ? row(resolveDeferred(call(v, "nest", this.c), scope), `nest field ${fname}`)
+              : row(resolveDeferred(v, scope), `nest field ${fname}`);
+          return [fname, ex];
+        });
+      } else {
+        return fail("E-TYPE", "nest({ select }) expects column names, a cols.* selector, a record, or a callback.");
+      }
+      if (fieldPairs.length === 0) fail("E-TYPE", "nest({ select }) requires at least one field.");
+      unique(fieldPairs.map(([n]) => n), "nest({ select })");
+
+      const fieldExprs = fieldPairs.map(([, ex]) => ex);
+      let tupExpr = serverCall("tuple", fieldExprs, false);
+      const allTyped = fieldExprs.every((ex) => ex.rt.kind !== "any" && ex.rt.text.length > 0);
+      if (allTyped) {
+        const allValidNames = fieldPairs.every(([n]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(n));
+        if (allValidNames) {
+          const namedSpec: Record<string, TypeSpecImpl> = Object.create(null);
+          for (const [n, ex] of fieldPairs) namedSpec[n] = rtSpec(ex.rt, ex.rt.nullable);
+          tupExpr = tupExpr.cast(t.Tuple(namedSpec));
+        } else {
+          tupExpr = tupExpr.cast(t.Tuple(...fieldExprs.map((ex) => rtSpec(ex.rt, ex.rt.nullable))));
+        }
+      }
+      let nestedAgg = opts.distinct ? tupExpr.groupUniqArray() : tupExpr.groupArray();
+      if (opts.where !== undefined) {
+        const predVal = typeof opts.where === "function"
+          ? call(opts.where, "nest({ where })", this.c)
+          : opts.where;
+        const predEx = row(resolveDeferred(predVal, scope), "nest({ where })");
+        nestedAgg = nestedAgg.where(predEx);
+      }
+
+      const aggPairs: [string, Ex][] = [];
+      if (opts.agg !== undefined) {
+        const rawAgg = typeof opts.agg === "function" ? call(opts.agg, "nest({ agg })", this.c) : opts.agg;
+        for (const [k, v] of entries(rawAgg, "nest({ agg })")) {
+          const aName = userName(k, "nest({ agg })");
+          const resolved = resolveDeferred(v, scope);
+          if (!(resolved instanceof Ex) || resolved.grain !== "agg") {
+            fail("E-COMBO", `nest({ agg }) member ${JSON.stringify(aName)} must be an aggregate reduction.`);
+          }
+          aggPairs.push([aName, resolved]);
+        }
+      }
+      if (aggPairs.some(([k]) => k === nestName)) {
+        fail("E-DUPCOL", `nest() column ${JSON.stringify(nestName)} collides with an agg column of the same name.`);
+      }
+      aggPairs.push([nestName, nestedAgg]);
+
+      let keyPairs: [string, Ex][] = [];
+      if (opts.by !== undefined) {
+        if (typeof opts.by === "string") {
+          const col = this.#has(opts.by);
+          keyPairs = [[col.name, this.col(col.name)]];
+        } else if (isColSelector(opts.by)) {
+          keyPairs = resolveColSelector(opts.by, this.cols, this.roles().roles, "nest({ by })").map((n) => [n, this.col(n)]);
+        } else if (Array.isArray(opts.by)) {
+          keyPairs = this.#names(opts.by, "nest({ by })", 0).map((n) => [n, this.col(n)]);
+        } else if (typeof opts.by === "function") {
+          keyPairs = this.#record(opts.by, "nest({ by })").map(([n, ex]) => [n, row(ex, `nest group key ${n}`)]);
+        } else if (opts.by !== null && typeof opts.by === "object") {
+          keyPairs = this.#groupRecordPairs(opts.by);
+        } else {
+          fail("E-TYPE", "nest({ by }) expects column names, a cols.* selector, a record, or a callback.");
+        }
+      }
+      unique(keyPairs.map(([n]) => n), "nest({ by })");
+      return this.#aggregate(keyPairs, () => listed(aggPairs), false);
+    });
   }
 
   /** Append a ratio-safe grand-total row with NULL scalar group keys via pure `union()` (decision 0188). */
@@ -3336,7 +3474,7 @@ export class UnopenedTable {
 
 for (const name of [
   "col", "filter", "qualify", "select", "selectMatching", "drop", "dropMatching", "rename", "renameWith", "assign", "assignEach", "fillNull", "dropNull", "cast", "explode", "unpivot", "sortBy", "after", "limit", "limitBy", "topN", "distinct", "distinctValues",
-  "valueCounts", "countBy", "nanToNull", "last", "groupBy", "agg", "withTotals", "pivot", "resample", "join", "leftJoin", "fullJoin", "crossJoin", "semiJoin", "antiJoin",
+  "valueCounts", "countBy", "nanToNull", "last", "groupBy", "agg", "nest", "withTotals", "pivot", "resample", "join", "leftJoin", "fullJoin", "crossJoin", "semiJoin", "antiJoin",
   "asofJoin", "joinLocal", "union", "unionByName", "dedup", "latestBy", "pipe", "final", "sample", "tap", "untyped", "typed", "cached", "bind", "expect", "withRoles",
   "checkCausal", "toString", "sql", "insertInto", "toIR", "advise", "roles", "ledger", "info", "collect", "head", "show", "one", "maybeOne", "scalar", "exists", "count",
   "stream", "toArrow", "schema", "estimate", "explain", "values", "describe",
@@ -3499,7 +3637,7 @@ for (const name of ["collect", "head", "show", "one", "maybeOne", "scalar", "exi
 strict(Fr.prototype, {
   toString: 0, col: 1, selectMatching: 1, dropMatching: 1, rename: 1, renameWith: 2, assign: 1, assignEach: 2, fillNull: 1, cast: 1,
   limit: "2 offset", after: 1, limitBy: "2 by offset", topN: "3 by ties", distinct: 0, distinctValues: "2 search match ignoreCase dropNull",
-  valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on tz", agg: 1, withTotals: 0,
+  valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on tz", agg: 1, nest: 2, withTotals: 0,
   pivot: "1 by on values agg total",
   resample: "2 on by tz label fill", join: "2 on how where suffix nullsEqual expect validate knownAt recordedAt select",
   leftJoin: "2 on where suffix nullsEqual expect validate knownAt recordedAt select",

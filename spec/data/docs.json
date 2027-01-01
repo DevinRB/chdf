@@ -1317,6 +1317,21 @@
       "signature": "externalTable(name, data, schemaOrOptions?, options?)",
       "example": "orders.join(externalTable(\"fx\", [{ cur: \"EUR\", rate: 1.08 }]), { on: \"cur\", how: \"left\" })"
     },
+    "cols": {
+      "summary": "Static composable column selectors (`all`, `numeric`, `string`, `temporal`, `measures`, `dimensions`, `byType`, `matching`, `exclude`, `prefix`, `suffix`) accepted by `select()`, `drop()`, `assignEach()`, `groupBy()`, and `nest()` (ADR 0250).",
+      "signature": "cols.all() | numeric() | string() | temporal() | measures() | dimensions() | byType(...) | matching(pat) | exclude(...names) | prefix(p) | suffix(s)",
+      "example": "orders.select(cols.numeric().exclude(\"internal_id\"))"
+    },
+    "camelCasePlugin": {
+      "summary": "Built-in `ConnectionPlugin` translating `snake_case` SQL columns to `camelCase` result keys (zero-copy) and `camelCase` insert inputs back to `snake_case` (ADR 0250).",
+      "signature": "camelCasePlugin({ toResult?, toInput? }?)",
+      "example": "const api = conn.withPlugin(camelCasePlugin())"
+    },
+    "tenantRlsPlugin": {
+      "summary": "Built-in `ConnectionPlugin` injecting an L8-parameterized tenant predicate on every leaf scan node (refusing missing columns and raw SQL unless exempted, ADR 0250).",
+      "signature": "tenantRlsPlugin({ column, value, exemptTables?, allowRawQuery? })",
+      "example": "const scoped = conn.withPlugin(tenantRlsPlugin({ column: \"tenant_id\", value: \"acme\" }))"
+    },
     "toSource": {
       "summary": "Format a chdf Plan as canonical readable TypeScript chain source code.",
       "signature": "toSource(plan)",

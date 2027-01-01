@@ -40,6 +40,8 @@ import { takes } from "./takes.ts";
 import { t as tImpl } from "./types.ts";
 import { wireParams } from "./wire.ts";
 import { externalTable as externalTableImpl } from "./external.ts";
+import { cols as colsImpl } from "./cols.ts";
+import { camelCasePlugin as camelCasePluginImpl, tenantRlsPlugin as tenantRlsPluginImpl } from "./plugins.ts";
 
 export const t = /* @__PURE__ */ withTypeStandardSchemas(tImpl as unknown as Record<string, unknown>) as unknown as C.TypeSpecs;
 export const tableRef = /* @__PURE__ */ takes("tableRef", "4 roles", tableRefImpl) as unknown as typeof C.tableRef;
@@ -149,6 +151,9 @@ export const encodeCursor = /* @__PURE__ */ takes("encodeCursor", 1, encodeCurso
 export const decodeCursor = /* @__PURE__ */ takes("decodeCursor", 1, decodeCursorImpl) as unknown as typeof C.decodeCursor;
 export const fromStandardSchema = /* @__PURE__ */ takes("fromStandardSchema", "2 io objectsAsJson", fromStandardSchemaImpl) as unknown as typeof C.fromStandardSchema;
 export const externalTable = /* @__PURE__ */ takes("externalTable", 4, externalTableImpl) as unknown as typeof C.externalTable;
+export const cols = colsImpl as unknown as C.ColsNamespace;
+export const camelCasePlugin = /* @__PURE__ */ takes("camelCasePlugin", "1 toResult toInput", camelCasePluginImpl) as unknown as typeof C.camelCasePlugin;
+export const tenantRlsPlugin = /* @__PURE__ */ takes("tenantRlsPlugin", "1 column value exemptTables allowRawQuery", tenantRlsPluginImpl) as unknown as typeof C.tenantRlsPlugin;
 
 export { ChdfError, wireParams };
 export type * from "../spec/contracts.ts";

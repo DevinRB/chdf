@@ -3703,17 +3703,23 @@ class Printer {
         const paramList: Frag[] = node.params.length
           ? ["(", ...joined(node.params.map((part, i) => this.expr(part, below(at, "params", i), stage).sql), ", "), ")"]
           : [];
+        const typedArgs = node.args.map((part, i) => this.expr(part, below(at, "args", i), stage));
+        let outRt: RType = UNKNOWN;
+        if (node.kind === "call" && node.fn === "tuple" && typedArgs.length > 0 && typedArgs.every((a) => a.rt.kind !== "any" && a.rt.text)) {
+          const elemTexts = typedArgs.map((a) => (a.rt.nullable ? `Nullable(${a.rt.text})` : a.rt.text));
+          outRt = { kind: "tuple", text: `Tuple(${elemTexts.join(", ")})`, nullable: false, elements: Object.freeze(typedArgs.map((a) => a.rt)) };
+        }
         return {
           sql: [
             ...(node.kind === "aggCall" ? [CALL] : []),
             fnName(node.fn),
             ...paramList,
             "(",
-            ...joined(node.args.map((part, i) => this.expr(part, below(at, "args", i), stage).sql), ", "),
+            ...joined(typedArgs.map((a) => a.sql), ", "),
             ")",
             ...(node.kind === "aggCall" ? [OVER] : []),
           ],
-          rt: UNKNOWN,
+          rt: outRt,
         };
       }
       // The program's own text as written, each interpolation in parentheses, and the whole in parentheses: a fragment is one operand.

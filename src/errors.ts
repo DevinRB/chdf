@@ -6,7 +6,7 @@
 // errors.json (tools/data.ts), and the `xref` gate fails when the two differ.
 // When each code is raised is the guide's to say, in `chdf/guide` (decision 0022).
 
-import type { ErrorCode, Estimate, NodePath } from "../spec/contracts.ts";
+import type { ErrorCode, Estimate, InsertCellError, NodePath } from "../spec/contracts.ts";
 import fixes from "../spec/data/error-fixes.json" with { type: "json" };
 
 /** The fix `errors.json` gives for an error code (advisory fixes live in `src/advisory-fixes.ts`). */
@@ -21,6 +21,7 @@ export interface ErrorExtra {
   readonly httpStatus?: number;
   readonly retryable?: boolean;
   readonly estimate?: Estimate;
+  readonly issues?: readonly InsertCellError[];
   readonly cause?: unknown;
 }
 
@@ -64,6 +65,7 @@ export class ChdfError extends Error {
   readonly httpStatus?: number;
   readonly retryable?: boolean;
   readonly estimate?: Estimate;
+  readonly issues?: readonly InsertCellError[];
 
   static {
     Object.defineProperty(ChdfError.prototype, CHDF_ERROR_BRAND, { value: true });
@@ -88,6 +90,7 @@ export class ChdfError extends Error {
     if (extra.httpStatus !== undefined) this.httpStatus = extra.httpStatus;
     if (extra.retryable !== undefined) this.retryable = extra.retryable;
     if (extra.estimate !== undefined) this.estimate = extra.estimate;
+    if (extra.issues !== undefined) this.issues = Object.freeze(extra.issues.map((i) => Object.freeze({ ...i })));
   }
 }
 

@@ -194,7 +194,7 @@ What the compiler guarantees here:
 
 ## Entry points and CLI
 
-All 686 / 686 contract members are built with zero runtime dependencies across the core entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md), [0101](decisions/0101-scoped-npm-package-name.md)) and optional subpath packs/plugins ([0119](decisions/0119-pull-metadata-and-ts-plugin.md)–[0243](decisions/0243-typed-react-hooks-infer-sealed-queries-defined-table-and-standard-schema.md)). Gzipped sizes below match [`BUDGETS.md`](BUDGETS.md).
+All 703 / 703 contract members are built with zero runtime dependencies across the core entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md), [0101](decisions/0101-scoped-npm-package-name.md)) and optional subpath packs/plugins ([0119](decisions/0119-pull-metadata-and-ts-plugin.md)–[0250](decisions/0250-ingest-quarantine-cols-nest-multifact-and-plugins.md)). Gzipped sizes below match [`BUDGETS.md`](BUDGETS.md).
 
 | Entry point | Purpose | Gzipped |
 | :-- | :-- | --: |

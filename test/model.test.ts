@@ -4327,7 +4327,7 @@ test("L12 [fixture]: normalizeRelation() rejects unknown keys, createModel()/sem
       assert.ok(err instanceof ChdfError);
       assert.equal(err.code, "E-TYPE");
       assert.match(err.message, /takes no option "typoKey"/);
-      assert.match(err.suggestion, /supported options: kind, to, on, expect, how/i);
+      assert.match(err.suggestion, /supported options: kind, to, on, expect, cardinality, how/i);
       return true;
     },
   );

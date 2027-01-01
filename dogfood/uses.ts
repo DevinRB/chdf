@@ -197,6 +197,7 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "Frame.agg": () => probe.agg((r) => ({ total: r.n.sum() })),
   "Frame.withTotals": () => probe.groupBy("s").agg((r) => ({ total: r.n.sum() })).withTotals(),
   "Frame.pivot": () => probe.pivot({ by: "s", on: "e", total: true }),
+  "Frame.nest": () => probe.nest("items", { by: "s", select: ["n", "x"] }),
   "Frame.resample": () => probe.withRoles({ eventTime: "ts" }).resample("5m").agg(() => ({ rows: count() })),
   "Resampled.agg": () => probe.resample("1mo", { on: "ts", by: ["s"], tz: "Europe/Paris", label: "right", fill: { policy: "locf", stalenessCap: "1d" } }).agg((r) => ({ total: r.n.sum() })),
   "Frame.join": () => probe.join(other, { on: "n", where: (l, r) => l.x.lt(r.x) }),

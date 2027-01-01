@@ -4,14 +4,18 @@
 import type {
   ChDtype,
   ColumnInfo,
+  ErrorCode,
   ExecStatement,
+  InsertCellError,
+  InsertCheckRule,
+  QuarantinedRow,
   ResultColumn,
   ResultMeta,
   Table as ResultTable,
 } from "../spec/contracts.ts";
 import { typeText as validateTypeText } from "./classify.ts";
 import { civilDate, daysFromCivil, formatDtype, instantWire, parseDtype } from "./dtype.ts";
-import { fail, nearest } from "./errors.ts";
+import { ChdfError, errorDetail, fail, nearest } from "./errors.ts";
 import { Fr, isFrame } from "./frame.ts";
 import type { PlanNode } from "./plan.ts";
 import { DateValueImpl, DecimalValueImpl, InstantValueImpl, TableImpl, isValidBit, toJsonFriendly, unwrapDtype, type ColumnInit } from "./result.ts";
@@ -30,6 +34,7 @@ export interface ResolvedInsertTarget {
   readonly label: string;
   readonly sqlName: string;
   readonly schemaCols?: readonly TargetSchemaCol[];
+  readonly constraints?: readonly InsertCheckRule[];
 }
 
 const isDecimalObj = (v: unknown): v is { readonly unscaled: bigint; readonly scale: number } =>
@@ -128,15 +133,33 @@ function frameColsToSchema(frame: Fr): readonly TargetSchemaCol[] {
   });
 }
 
+function extractConstraints(obj: unknown): readonly InsertCheckRule[] | undefined {
+  if (obj === null || typeof obj !== "object") return undefined;
+  const raw = obj as { readonly tableDef?: { readonly constraints?: unknown }; readonly constraints?: unknown };
+  const list = Array.isArray(raw.tableDef?.constraints) ? raw.tableDef!.constraints : Array.isArray(raw.constraints) ? raw.constraints : undefined;
+  if (!list || list.length === 0) return undefined;
+  const out: InsertCheckRule[] = [];
+  for (const item of list) {
+    if (item && typeof item === "object" && typeof (item as { name?: unknown }).name === "string") {
+      const c = item as { name: string; kind?: "check" | "assume"; expression?: string; test?: (row: Readonly<Record<string, unknown>>) => boolean };
+      if (c.kind === "assume") continue;
+      if (typeof c.expression === "string" || typeof c.test === "function") out.push(c);
+    }
+  }
+  return out.length ? out : undefined;
+}
+
 /** Resolve any supported `Connection.insert()` target into validated database/table names and optional schema. */
 export function resolveInsertTarget(
   rawTarget: unknown,
   defaultDatabase: string | undefined,
   lookupSnapshotCols: (db: string | undefined, table: string) => readonly TargetSchemaCol[] | undefined,
+  lookupSnapshotConstraints?: (db: string | undefined, table: string) => readonly InsertCheckRule[] | undefined,
 ): ResolvedInsertTarget {
   let db: string | undefined;
   let tbl: string;
   let schemaCols: readonly TargetSchemaCol[] | undefined;
+  let constraints: readonly InsertCheckRule[] | undefined = extractConstraints(rawTarget);
 
   if (isFrame(rawTarget)) {
     let node: PlanNode | undefined = (rawTarget as Fr).node;
@@ -147,6 +170,7 @@ export function resolveInsertTarget(
     db = node.database;
     tbl = node.table;
     schemaCols = (rawTarget as Fr).cols.length > 0 ? frameColsToSchema(rawTarget as Fr) : lookupSnapshotCols(db, tbl);
+    constraints ??= lookupSnapshotConstraints?.(db, tbl);
   } else if (typeof rawTarget === "string") {
     const dot = rawTarget.indexOf(".");
     if (dot < 0) {
@@ -160,11 +184,13 @@ export function resolveInsertTarget(
       tbl = userName(rawTarget.slice(dot + 1), "insert() target table");
     }
     schemaCols = lookupSnapshotCols(db, tbl);
+    constraints ??= lookupSnapshotConstraints?.(db, tbl);
   } else if (Array.isArray(rawTarget)) {
     if (rawTarget.length !== 2) fail("E-TYPE", "insert() tuple target must be [database, table].");
     db = userName(rawTarget[0], "insert() target database");
     tbl = userName(rawTarget[1], "insert() target table");
     schemaCols = lookupSnapshotCols(db, tbl);
+    constraints ??= lookupSnapshotConstraints?.(db, tbl);
   } else if (isPlainRecord(rawTarget)) {
     if (rawTarget["table"] === undefined) fail("E-TYPE", "insert() target object requires a 'table' property.");
     tbl = userName(rawTarget["table"], "insert() target table");
@@ -174,13 +200,21 @@ export function resolveInsertTarget(
     } else {
       schemaCols = lookupSnapshotCols(db, tbl);
     }
+    constraints ??= lookupSnapshotConstraints?.(db, tbl);
   } else {
     return fail("E-TYPE", 'insert() target must be "database.table", [database, table], TableName/TableInfo, or a base table Frame.');
   }
 
   const label = db !== undefined ? `${db}.${tbl}` : tbl;
   const sqlName = db !== undefined ? `${quote(db)}.${quote(tbl)}` : quote(tbl);
-  return { ...(db !== undefined ? { database: db } : {}), table: tbl, label, sqlName, ...(schemaCols ? { schemaCols } : {}) };
+  return {
+    ...(db !== undefined ? { database: db } : {}),
+    table: tbl,
+    label,
+    sqlName,
+    ...(schemaCols ? { schemaCols } : {}),
+    ...(constraints ? { constraints } : {}),
+  };
 }
 
 /** Validate `Enum8`/`Enum16` value strictly against the target column's member domain (E-VALUE, S25). */
@@ -251,7 +285,14 @@ function parseDecimalUnscaled(raw: unknown, precision: number, scale: number, co
 }
 
 /** Validate and normalize one cell value into the canonical JS representation expected by `encodeFromValues` and `JSONEachRow`. */
-function normalizeInsertCell(raw: unknown, dtype: ChDtype, typeTextStr: string, colName: string, rowIdx: number): unknown {
+function normalizeInsertCell(
+  raw: unknown,
+  dtype: ChDtype,
+  typeTextStr: string,
+  colName: string,
+  rowIdx: number,
+  mode: "strict" | "lax" = "strict",
+): unknown {
   const isNullable = dtype.kind === "nullable";
   if (raw === null || raw === undefined) {
     if (!isNullable) {
@@ -268,7 +309,7 @@ function normalizeInsertCell(raw: unknown, dtype: ChDtype, typeTextStr: string, 
       fail("E-TYPE", `Row ${rowIdx} column ${JSON.stringify(colName)} (${typeTextStr}) expected an array.`);
     }
     const itemText = formatDtype(base.item);
-    return raw.map((el) => normalizeInsertCell(el, base.item, itemText, colName, rowIdx));
+    return raw.map((el) => normalizeInsertCell(el, base.item, itemText, colName, rowIdx, mode));
   }
   if (base.kind === "map") {
     const entries =
@@ -283,8 +324,8 @@ function normalizeInsertCell(raw: unknown, dtype: ChDtype, typeTextStr: string, 
     const out = new Map<unknown, unknown>();
     for (const [k, v] of entries) {
       out.set(
-        normalizeInsertCell(k, base.key, kText, colName, rowIdx),
-        normalizeInsertCell(v, base.value, vText, colName, rowIdx),
+        normalizeInsertCell(k, base.key, kText, colName, rowIdx, mode),
+        normalizeInsertCell(v, base.value, vText, colName, rowIdx, mode),
       );
     }
     return out;
@@ -313,20 +354,25 @@ function normalizeInsertCell(raw: unknown, dtype: ChDtype, typeTextStr: string, 
     } else {
       return fail("E-TYPE", `Row ${rowIdx} column ${JSON.stringify(colName)} (${typeTextStr}) expected a tuple array${hasAllNames ? " or plain object" : ""}.`);
     }
-    return elems.map((el, i) => normalizeInsertCell(rawItems[i], el.dtype, formatDtype(el.dtype), el.name ? `${colName}.${el.name}` : `${colName}[${i}]`, rowIdx));
+    return elems.map((el, i) => normalizeInsertCell(rawItems[i], el.dtype, formatDtype(el.dtype), el.name ? `${colName}.${el.name}` : `${colName}[${i}]`, rowIdx, mode));
   }
   if (base.kind === "json") {
     if (typeof raw === "string") return raw;
     return JSON.stringify(toJsonFriendly(raw, "unsafe"));
   }
   if (base.kind === "decimal") {
-    return parseDecimalUnscaled(raw, base.precision, base.scale, colName, rowIdx);
+    const decInput = mode === "lax" && typeof raw === "number" && Number.isFinite(raw) ? String(raw) : mode === "lax" && typeof raw === "string" ? raw.trim() : raw;
+    return parseDecimalUnscaled(decInput, base.precision, base.scale, colName, rowIdx);
   }
   if (base.kind === "date") {
     if (isDateObj(raw)) return new DateValueImpl(raw.days);
-    if (typeof raw === "string" && /^\d{4}-\d{2}-\d{2}$/.test(raw)) return new DateValueImpl(parseIsoDateDays(raw, colName, rowIdx));
+    if (mode === "lax" && raw instanceof Date && Number.isFinite(raw.getTime())) {
+      return new DateValueImpl(parseIsoDateDays(raw.toISOString().slice(0, 10), colName, rowIdx));
+    }
+    const dateInput = mode === "lax" && typeof raw === "string" ? raw.trim().replace(/^(\d{4}-\d{2}-\d{2})[T ].*$/, "$1") : raw;
+    if (typeof dateInput === "string" && /^\d{4}-\d{2}-\d{2}$/.test(dateInput)) return new DateValueImpl(parseIsoDateDays(dateInput, colName, rowIdx));
     const rt = dtypeToSimpleRt(base, formatDtype(base));
-    const canon = canonical(raw, rt, `insert row ${rowIdx} column ${JSON.stringify(colName)}`);
+    const canon = canonical(dateInput, rt, `insert row ${rowIdx} column ${JSON.stringify(colName)}`);
     return new DateValueImpl(Number(canon));
   }
   if (base.kind === "datetime" || base.kind === "datetime64") {
@@ -335,20 +381,47 @@ function normalizeInsertCell(raw: unknown, dtype: ChDtype, typeTextStr: string, 
     if (isInstantObj(raw)) {
       if (raw.precision === prec) return new InstantValueImpl(raw.ticks, prec, tz);
       if (raw.precision < prec) return new InstantValueImpl(raw.ticks * 10n ** BigInt(prec - raw.precision), prec, tz);
-      return new InstantValueImpl(raw.ticks / 10n ** BigInt(raw.precision - prec), prec, tz);
+      const factor = 10n ** BigInt(raw.precision - prec);
+      if (mode === "strict" && raw.ticks % factor !== 0n) {
+        fail("E-VALUE", `Row ${rowIdx} column ${JSON.stringify(colName)} InstantValue precision ${raw.precision} loses fractional digits in ${typeTextStr}.`, {
+          suggestion: `Truncate to precision ${prec} explicitly, widen the target column to DateTime64(${raw.precision}), or pass validate: "lax".`,
+        });
+      }
+      return new InstantValueImpl(raw.ticks / factor, prec, tz);
+    }
+    let tsInput = raw;
+    if (mode === "lax" && typeof raw === "string") {
+      const trimmed = raw.trim();
+      tsInput = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?$/.test(trimmed) ? `${trimmed}Z` : trimmed;
     }
     const rt = dtypeToSimpleRt(base, formatDtype(base));
-    const canon = canonical(raw, rt, `insert row ${rowIdx} column ${JSON.stringify(colName)}`);
+    const canon = canonical(tsInput, rt, `insert row ${rowIdx} column ${JSON.stringify(colName)}`);
     return new InstantValueImpl(BigInt(String(canon)), prec, tz);
   }
   if (base.kind === "int") {
+    let intInput = raw;
+    if (mode === "lax" && typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (/^-?\d+$/.test(trimmed)) intInput = BigInt(trimmed);
+    }
     const rt = dtypeToSimpleRt(base, formatDtype(base));
-    const canon = canonical(raw, rt, `insert row ${rowIdx} column ${JSON.stringify(colName)}`);
+    const canon = canonical(intInput, rt, `insert row ${rowIdx} column ${JSON.stringify(colName)}`);
     const bi = BigInt(String(canon));
     return base.bits >= 64 ? bi : Number(bi);
   }
   if (base.kind === "float") {
     if (typeof raw === "number") return raw;
+    if (mode === "lax") {
+      if (typeof raw === "string") {
+        const trimmed = raw.trim();
+        if (/^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) {
+          const n = Number(trimmed);
+          if (Number.isFinite(n)) return n;
+        }
+      } else if (typeof raw === "bigint" && raw >= -9_007_199_254_740_991n && raw <= 9_007_199_254_740_991n) {
+        return Number(raw);
+      }
+    }
     const rt = dtypeToSimpleRt(base, formatDtype(base));
     const canon = canonical(raw, rt, `insert row ${rowIdx} column ${JSON.stringify(colName)}`);
     if (canon === "nan") return NaN;
@@ -358,6 +431,15 @@ function normalizeInsertCell(raw: unknown, dtype: ChDtype, typeTextStr: string, 
   }
   if (base.kind === "bool") {
     if (typeof raw === "boolean") return raw;
+    if (mode === "lax") {
+      if (raw === 1 || raw === 1n) return true;
+      if (raw === 0 || raw === 0n) return false;
+      if (typeof raw === "string") {
+        const s = raw.trim().toLowerCase();
+        if (s === "true" || s === "1" || s === "yes" || s === "t" || s === "y") return true;
+        if (s === "false" || s === "0" || s === "no" || s === "f" || s === "n") return false;
+      }
+    }
     const rt = dtypeToSimpleRt(base, formatDtype(base));
     return canonical(raw, rt, `insert row ${rowIdx} column ${JSON.stringify(colName)}`) === "true";
   }
@@ -368,7 +450,7 @@ function normalizeInsertCell(raw: unknown, dtype: ChDtype, typeTextStr: string, 
   }
   if (base.kind === "uuid" || base.kind === "ipv4" || base.kind === "ipv6") {
     const rt = dtypeToSimpleRt(base, formatDtype(base));
-    return String(canonical(raw, rt, `insert row ${rowIdx} column ${JSON.stringify(colName)}`));
+    return String(canonical(mode === "lax" && typeof raw === "string" ? raw.trim() : raw, rt, `insert row ${rowIdx} column ${JSON.stringify(colName)}`));
   }
   return raw;
 }
@@ -428,95 +510,543 @@ const SYNTHETIC_META: ResultMeta = Object.freeze({
   ledger: Object.freeze({ laws: Object.freeze([]), entries: Object.freeze([]) }),
 });
 
-/** Validate a batch of JS row objects against target schema and pack into a `TableImpl` ready for ArrowStream or JSONEachRow encoding. */
-export function validateAndPackRows(
+// ---- Pure-JS CHECK constraint evaluator (zero eval / new Function, L10/L11 safe) --------------
+
+type ChkTok = { readonly k: "id" | "num" | "str" | "op" | "kw"; readonly v: string };
+
+function tokenizeCheck(expr: string): ChkTok[] | undefined {
+  const out: ChkTok[] = [];
+  let i = 0;
+  const n = expr.length;
+  while (i < n) {
+    const ch = expr[i]!;
+    if (/\s/.test(ch)) { i++; continue; }
+    if (ch === "'") {
+      let s = "";
+      i++;
+      while (i < n) {
+        if (expr[i] === "\\" && i + 1 < n) { s += expr[i + 1]!; i += 2; continue; }
+        if (expr[i] === "'") {
+          if (expr[i + 1] === "'") { s += "'"; i += 2; continue; }
+          i++;
+          break;
+        }
+        s += expr[i++]!;
+      }
+      out.push({ k: "str", v: s });
+      continue;
+    }
+    if (ch === "`") {
+      let s = "";
+      i++;
+      while (i < n && expr[i] !== "`") s += expr[i++]!;
+      if (i >= n) return undefined;
+      i++;
+      out.push({ k: "id", v: s });
+      continue;
+    }
+    const two = expr.slice(i, i + 2);
+    if (two === "==" || two === "!=" || two === "<>" || two === "<=" || two === ">=") {
+      out.push({ k: "op", v: two });
+      i += 2;
+      continue;
+    }
+    if ("=<>()+-*,.".includes(ch)) {
+      out.push({ k: "op", v: ch });
+      i++;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let j = i;
+      while (j < n && /[0-9.]/.test(expr[j]!)) j++;
+      out.push({ k: "num", v: expr.slice(i, j) });
+      i = j;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i;
+      while (j < n && /[A-Za-z0-9_]/.test(expr[j]!)) j++;
+      const w = expr.slice(i, j);
+      const up = w.toUpperCase();
+      if (/^(AND|OR|NOT|IS|NULL|TRUE|FALSE|IN|BETWEEN)$/.test(up)) out.push({ k: "kw", v: up });
+      else out.push({ k: "id", v: w });
+      i = j;
+      continue;
+    }
+    return undefined;
+  }
+  return out;
+}
+
+function toCmpNum(v: unknown): number | undefined {
+  if (typeof v === "number") return Number.isNaN(v) ? undefined : v;
+  if (typeof v === "bigint") return Number(v);
+  if (isDecimalObj(v)) return Number(String(v));
+  return undefined;
+}
+
+function cmpCheckVals(a: unknown, b: unknown, op: string): boolean | undefined {
+  if (a === null || a === undefined || b === null || b === undefined) return false;
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (op === "=" || op === "==") return a === b;
+    if (op === "!=" || op === "<>") return a !== b;
+    if (op === "<") return a < b;
+    if (op === "<=") return a <= b;
+    if (op === ">") return a > b;
+    if (op === ">=") return a >= b;
+  }
+  const na = toCmpNum(a);
+  const nb = toCmpNum(b);
+  if (na !== undefined && nb !== undefined) {
+    if (op === "=" || op === "==") return na === nb;
+    if (op === "!=" || op === "<>") return na !== nb;
+    if (op === "<") return na < nb;
+    if (op === "<=") return na <= nb;
+    if (op === ">") return na > nb;
+    if (op === ">=") return na >= nb;
+  }
+  const sa = isDateObj(a) ? civilDate(BigInt(a.days)).text : isInstantObj(a) ? instantWire(a.ticks, a.precision) : String(a);
+  const sb = isDateObj(b) ? civilDate(BigInt(b.days)).text : isInstantObj(b) ? instantWire(b.ticks, b.precision) : String(b);
+  if (op === "=" || op === "==") return sa === sb;
+  if (op === "!=" || op === "<>") return sa !== sb;
+  if (op === "<") return sa < sb;
+  if (op === "<=") return sa <= sb;
+  if (op === ">") return sa > sb;
+  if (op === ">=") return sa >= sb;
+  return undefined;
+}
+
+/**
+ * Evaluate a ClickHouse CHECK expression purely in JS (zero `eval`/`new Function`, L10/L11 safe).
+ * Returns `true`/`false`, or `undefined` if the expression uses syntax outside the pure subset.
+ */
+export function evaluateCheckExpression(expression: string, row: Readonly<Record<string, unknown>>): boolean | undefined {
+  const toks = tokenizeCheck(expression);
+  if (!toks || toks.length === 0) return undefined;
+  let pos = 0;
+  let unsupported = false;
+  const peek = (): ChkTok | undefined => toks[pos];
+  const next = (): ChkTok | undefined => toks[pos++];
+  const eatKw = (kw: string): boolean => { if (peek()?.k === "kw" && peek()!.v === kw) { pos++; return true; } return false; };
+  const eatOp = (op: string): boolean => { if (peek()?.k === "op" && peek()!.v === op) { pos++; return true; } return false; };
+
+  const parsePrimary = (): unknown => {
+    const tk = peek();
+    if (!tk) { unsupported = true; return undefined; }
+    if (tk.k === "num") { next(); return Number(tk.v); }
+    if (tk.k === "str") { next(); return tk.v; }
+    if (tk.k === "kw" && tk.v === "TRUE") { next(); return true; }
+    if (tk.k === "kw" && tk.v === "FALSE") { next(); return false; }
+    if (tk.k === "kw" && tk.v === "NULL") { next(); return null; }
+    if (tk.k === "op" && tk.v === "(") {
+      next();
+      const v = parseOr();
+      if (!eatOp(")")) unsupported = true;
+      return v;
+    }
+    if (tk.k === "op" && tk.v === "-") {
+      next();
+      const v = parsePrimary();
+      const n = toCmpNum(v);
+      if (n === undefined) { unsupported = true; return undefined; }
+      return -n;
+    }
+    if (tk.k === "id") {
+      next();
+      if (eatOp("(")) {
+        const fn = tk.v.toLowerCase();
+        const args: unknown[] = [];
+        if (!eatOp(")")) {
+          do { args.push(parseOr()); } while (eatOp(","));
+          if (!eatOp(")")) { unsupported = true; return undefined; }
+        }
+        if (args.length !== 1) { unsupported = true; return undefined; }
+        const a0 = args[0];
+        if (fn === "length") return typeof a0 === "string" || Array.isArray(a0) ? a0.length : (a0 === null || a0 === undefined ? 0 : (unsupported = true, undefined));
+        if (fn === "empty") return a0 === null || a0 === undefined || a0 === "" || (Array.isArray(a0) && a0.length === 0);
+        if (fn === "notempty") return !(a0 === null || a0 === undefined || a0 === "" || (Array.isArray(a0) && a0.length === 0));
+        if (fn === "lower") return typeof a0 === "string" ? a0.toLowerCase() : (unsupported = true, undefined);
+        if (fn === "upper") return typeof a0 === "string" ? a0.toUpperCase() : (unsupported = true, undefined);
+        if (fn === "abs") { const n = toCmpNum(a0); return n === undefined ? (unsupported = true, undefined) : Math.abs(n); }
+        unsupported = true;
+        return undefined;
+      }
+      if (!Object.hasOwn(row, tk.v)) {
+        unsupported = true;
+        return undefined;
+      }
+      return row[tk.v];
+    }
+    unsupported = true;
+    return undefined;
+  };
+
+  const parseMul = (): unknown => {
+    let left = parsePrimary();
+    while (peek()?.k === "op" && peek()!.v === "*") {
+      next();
+      const right = parsePrimary();
+      const a = toCmpNum(left), b = toCmpNum(right);
+      if (a === undefined || b === undefined) { unsupported = true; return undefined; }
+      left = a * b;
+    }
+    return left;
+  };
+
+  const parseAdd = (): unknown => {
+    let left = parseMul();
+    while (peek()?.k === "op" && (peek()!.v === "+" || peek()!.v === "-")) {
+      const op = next()!.v;
+      const right = parseMul();
+      const a = toCmpNum(left), b = toCmpNum(right);
+      if (a === undefined || b === undefined) { unsupported = true; return undefined; }
+      left = op === "+" ? a + b : a - b;
+    }
+    return left;
+  };
+
+  const parseCmp = (): unknown => {
+    const left = parseAdd();
+    if (eatKw("IS")) {
+      const neg = eatKw("NOT");
+      if (!eatKw("NULL")) { unsupported = true; return undefined; }
+      const isNull = left === null || left === undefined;
+      return neg ? !isNull : isNull;
+    }
+    let neg = false;
+    const saved = pos;
+    if (eatKw("NOT")) {
+      if (peek()?.k === "kw" && (peek()!.v === "IN" || peek()!.v === "BETWEEN")) neg = true;
+      else pos = saved;
+    }
+    if (eatKw("IN")) {
+      if (!eatOp("(")) { unsupported = true; return undefined; }
+      const vals: unknown[] = [];
+      if (!eatOp(")")) {
+        do { vals.push(parseAdd()); } while (eatOp(","));
+        if (!eatOp(")")) { unsupported = true; return undefined; }
+      }
+      const hit = vals.some((v) => cmpCheckVals(left, v, "=") === true);
+      return neg ? !hit : hit;
+    }
+    if (eatKw("BETWEEN")) {
+      const lo = parseAdd();
+      if (!eatKw("AND")) { unsupported = true; return undefined; }
+      const hi = parseAdd();
+      const ok = cmpCheckVals(left, lo, ">=") === true && cmpCheckVals(left, hi, "<=") === true;
+      return neg ? !ok : ok;
+    }
+    const tk = peek();
+    if (tk?.k === "op" && /^(?:=|==|!=|<>|<|<=|>|>=)$/.test(tk.v)) {
+      next();
+      const right = parseAdd();
+      const res = cmpCheckVals(left, right, tk.v);
+      if (res === undefined) unsupported = true;
+      return res;
+    }
+    return left;
+  };
+
+  const parseNot = (): unknown => {
+    if (eatKw("NOT")) return !Boolean(parseNot());
+    return parseCmp();
+  };
+  const parseAnd = (): unknown => {
+    let left = parseNot();
+    if (!eatKw("AND")) return left;
+    let acc = Boolean(left);
+    do {
+      const r = Boolean(parseNot());
+      acc = acc && r;
+    } while (eatKw("AND"));
+    return acc;
+  };
+  const parseOr = (): unknown => {
+    let left = parseAnd();
+    if (!eatKw("OR")) return left;
+    let acc = Boolean(left);
+    do {
+      const r = Boolean(parseAnd());
+      acc = acc || r;
+    } while (eatKw("OR"));
+    return acc;
+  };
+
+  const result = parseOr();
+  if (unsupported || pos !== toks.length) return undefined;
+  return Boolean(result);
+}
+
+function classifyRule(code: ErrorCode, msg: string): InsertCellError["rule"] {
+  if (code === "E-DUPCOL") return "dupcol";
+  if (code === "E-NAME") return "name";
+  if (/precision/i.test(msg)) return "precision";
+  if (/Enum|outside.*Enum/i.test(msg)) return "enum";
+  if (/not Nullable/i.test(msg)) return "null";
+  if (/default/i.test(msg)) return "default";
+  if (/range|fit|exceeds|scale/i.test(msg)) return "range";
+  if (code === "E-VALUE") return "value";
+  return "type";
+}
+
+function validateAliasesMap(aliases: Readonly<Record<string, string>> | undefined): ReadonlyMap<string, string> | undefined {
+  if (aliases === undefined) return undefined;
+  if (!isPlainRecord(aliases)) fail("E-TYPE", "insert({ aliases }) must be a plain object mapping input key -> column name.");
+  const out = new Map<string, string>();
+  for (const [k, v] of Object.entries(aliases)) {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") fail("E-NAME", `insert({ aliases }) contains forbidden key ${JSON.stringify(k)}.`);
+    if (typeof v !== "string" || !v.length) fail("E-TYPE", `insert({ aliases }) target for ${JSON.stringify(k)} must be a non-empty column name string.`);
+    out.set(k, userName(v, "insert({ aliases }) target column"));
+  }
+  return out;
+}
+
+export interface ValidateRowsOptions {
+  readonly explicitColumns?: readonly string[];
+  readonly validate?: "strict" | "lax";
+  readonly aliases?: Readonly<Record<string, string>>;
+  readonly onInvalidRow?: "throw" | "skip" | "quarantine";
+  readonly checks?: readonly InsertCheckRule[];
+  readonly enforceChecks?: boolean;
+  readonly rowOffset?: number;
+}
+
+export interface ValidatedRowsPack {
+  readonly table: TableImpl;
+  readonly columns: readonly string[];
+  readonly normalizedCols: readonly unknown[][];
+  readonly validCount: number;
+  readonly skippedCount: number;
+  readonly quarantined: readonly QuarantinedRow[];
+  readonly errors: readonly InsertCellError[];
+}
+
+/** Validate a batch of JS row objects with multi-cell error collection, aliases, CHECK rules, and skip/quarantine support (ADR 0250). */
+export function validateAndPackRowsWithOptions(
   rows: readonly unknown[],
   target: ResolvedInsertTarget,
-  explicitColumns: readonly string[] | undefined,
-): { readonly table: TableImpl; readonly columns: readonly string[]; readonly normalizedCols: readonly unknown[][] } {
-  const rowObjects: Record<string, unknown>[] = [];
+  opts: ValidateRowsOptions = {},
+): ValidatedRowsPack {
+  const mode = opts.validate ?? "strict";
+  const policy = opts.onInvalidRow ?? "throw";
+  const rowOffset = opts.rowOffset ?? 0;
+  const aliasMap = validateAliasesMap(opts.aliases);
+  const activeChecks: InsertCheckRule[] = [
+    ...(opts.enforceChecks === false ? [] : (target.constraints ?? []).filter((c) => c.kind !== "assume")),
+    ...(opts.checks ?? []).filter((c) => c.kind !== "assume"),
+  ];
+
+  const allErrors: InsertCellError[] = [];
+  const rowErrors = new Map<number, InsertCellError[]>();
+  const addErr = (r: number, err: InsertCellError): void => {
+    allErrors.push(err);
+    let list = rowErrors.get(r);
+    if (!list) { list = []; rowErrors.set(r, list); }
+    list.push(err);
+  };
+
+  const mappedObjects: (Record<string, unknown> | null)[] = new Array(rows.length);
   const presentKeys: string[] = [];
   const seenKeys = new Set<string>();
+  const targetSchemaNames = target.schemaCols ? new Set(target.schemaCols.map((c) => c.name)) : undefined;
+
   for (let r = 0; r < rows.length; r++) {
+    const absRow = rowOffset + r;
     const item = rows[r];
     if (!isPlainRecord(item)) {
-      fail("E-TYPE", `insert() row ${r} must be a plain object.`);
+      mappedObjects[r] = null;
+      addErr(r, { rowIndex: absRow, column: "", rule: "type", code: "E-TYPE", message: `insert() row ${absRow} must be a plain object.`, value: item });
+      continue;
     }
-    rowObjects.push(item);
-    for (const k of Object.keys(item)) {
-      if (!seenKeys.has(k)) {
-        seenKeys.add(k);
-        presentKeys.push(k);
+    const obj: Record<string, unknown> = Object.create(null);
+    for (const rawKey of Object.keys(item)) {
+      const mappedKey = aliasMap?.get(rawKey) ?? rawKey;
+      if (Object.hasOwn(obj, mappedKey)) {
+        addErr(r, {
+          rowIndex: absRow,
+          column: mappedKey,
+          rule: "dupcol",
+          code: "E-DUPCOL",
+          message: `Row ${absRow} supplies duplicate target column ${JSON.stringify(mappedKey)} (via alias ${JSON.stringify(rawKey)}).`,
+          value: item[rawKey],
+        });
+        continue;
+      }
+      obj[mappedKey] = item[rawKey];
+      const validCol = !targetSchemaNames || targetSchemaNames.has(mappedKey);
+      if (!seenKeys.has(mappedKey) && (opts.explicitColumns !== undefined || validCol || policy === "throw")) {
+        seenKeys.add(mappedKey);
+        presentKeys.push(mappedKey);
       }
     }
+    mappedObjects[r] = obj;
   }
 
-  const { names, targetCols } = resolveInsertColumns(explicitColumns, target.schemaCols, presentKeys, target.label);
+  let names: readonly string[];
+  let targetCols: readonly TargetSchemaCol[] | undefined;
+  if (policy === "throw" && presentKeys.length === 0 && opts.explicitColumns === undefined && allErrors.length > 0) {
+    throwValidationErrors(allErrors);
+  }
+  const inferred = presentKeys.length > 0 || opts.explicitColumns !== undefined
+    ? resolveInsertColumns(opts.explicitColumns, target.schemaCols, presentKeys, target.label)
+    : { names: (target.schemaCols ?? []).map((c) => c.name), targetCols: target.schemaCols };
+  names = inferred.names;
+  targetCols = inferred.targetCols;
   const allowed = new Set(names);
+  const validTargetNames = target.schemaCols ? target.schemaCols.map((c) => c.name) : [];
 
-  // Reject any unexpected keys present on any row loudly (E-NAME).
-  if (target.schemaCols && target.schemaCols.length > 0) {
-    const validTargetNames = target.schemaCols.map((c) => c.name);
-    for (let r = 0; r < rowObjects.length; r++) {
-      const obj = rowObjects[r]!;
-      for (const k of Object.keys(obj)) {
-        if (!allowed.has(k)) {
-          const near = nearest(k, explicitColumns ? [...names] : validTargetNames);
-          fail("E-NAME", `Row ${r} has unexpected column ${JSON.stringify(k)} for target ${target.label}.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
-        }
-      }
-    }
-  } else if (explicitColumns !== undefined) {
-    for (let r = 0; r < rowObjects.length; r++) {
-      const obj = rowObjects[r]!;
-      for (const k of Object.keys(obj)) {
-        if (!allowed.has(k)) {
-          fail("E-NAME", `Row ${r} has column ${JSON.stringify(k)} not listed in insert({ columns }).`);
+  // Check unexpected keys per row (collect ALL failing cells, don't abort on first!).
+  for (let r = 0; r < mappedObjects.length; r++) {
+    const obj = mappedObjects[r];
+    if (!obj) continue;
+    const absRow = rowOffset + r;
+    for (const k of Object.keys(obj)) {
+      if (!allowed.has(k)) {
+        if (target.schemaCols && target.schemaCols.length > 0) {
+          const near = nearest(k, opts.explicitColumns ? [...names] : validTargetNames);
+          addErr(r, {
+            rowIndex: absRow,
+            column: k,
+            rule: "name",
+            code: "E-NAME",
+            message: `Row ${absRow} has unexpected column ${JSON.stringify(k)} for target ${target.label}.${near ? ` Did you mean ${JSON.stringify(near)}?` : ""}`,
+            value: obj[k],
+          });
+        } else if (opts.explicitColumns !== undefined) {
+          addErr(r, {
+            rowIndex: absRow,
+            column: k,
+            rule: "name",
+            code: "E-NAME",
+            message: `Row ${absRow} has column ${JSON.stringify(k)} not listed in insert({ columns }).`,
+            value: obj[k],
+          });
         }
       }
     }
   }
 
-  const numRows = rowObjects.length;
-  const colArrays: unknown[][] = names.map(() => new Array<unknown>(numRows));
-  const colInits: ColumnInit[] = [];
+  // Validate every cell of every row and evaluate CHECK rules.
+  const validRowNorms: unknown[][] = [];
+  const quarantined: QuarantinedRow[] = [];
+  let skippedCount = 0;
 
+  for (let r = 0; r < mappedObjects.length; r++) {
+    const obj = mappedObjects[r];
+    const absRow = rowOffset + r;
+    const rowNorm: unknown[] = new Array(names.length);
+    const checkScope: Record<string, unknown> = Object.create(null);
+
+    if (obj) {
+      for (let ci = 0; ci < names.length; ci++) {
+        const name = names[ci]!;
+        const tCol = targetCols?.[ci];
+        const hasKey = Object.hasOwn(obj, name);
+        const raw = hasKey ? obj[name] : undefined;
+        if (tCol) {
+          if (!hasKey && !opts.explicitColumns && tCol.hasDefault && tCol.dtype.kind !== "nullable") {
+            addErr(r, {
+              rowIndex: absRow,
+              column: name,
+              rule: "default",
+              code: "E-TYPE",
+              message: `Row ${absRow} omits column ${JSON.stringify(name)} present in other rows of this batch.`,
+            });
+            continue;
+          }
+          try {
+            const norm = normalizeInsertCell(raw, tCol.dtype, tCol.typeText, name, absRow, mode);
+            rowNorm[ci] = norm;
+            checkScope[name] = norm;
+          } catch (err) {
+            if (err instanceof ChdfError) {
+              const detail = errorDetail(err);
+              addErr(r, {
+                rowIndex: absRow,
+                column: name,
+                rule: classifyRule(err.code, detail),
+                code: err.code,
+                message: detail,
+                value: raw,
+              });
+            } else {
+              throw err;
+            }
+          }
+        } else {
+          const val = raw === undefined ? null : raw;
+          rowNorm[ci] = val;
+          checkScope[name] = val;
+        }
+      }
+
+      // Evaluate CHECK constraints against normalized cells (even when another cell failed, report ALL issues).
+      for (const chk of activeChecks) {
+        let passed: boolean | undefined;
+        if (typeof chk.test === "function") {
+          passed = Boolean(chk.test(checkScope));
+        } else if (typeof chk.expression === "string") {
+          passed = evaluateCheckExpression(chk.expression, checkScope);
+        }
+        if (passed === false) {
+          addErr(r, {
+            rowIndex: absRow,
+            column: chk.name,
+            rule: "check",
+            code: "E-VALUE",
+            message: `Row ${absRow} violated CHECK constraint ${JSON.stringify(chk.name)}${chk.expression ? ` (${chk.expression})` : ""}.`,
+          });
+        }
+      }
+    }
+
+    const errsForRow = rowErrors.get(r);
+    if (errsForRow && errsForRow.length > 0) {
+      if (policy === "skip") {
+        skippedCount++;
+      } else if (policy === "quarantine") {
+        const rawRec = isPlainRecord(rows[r]) ? (rows[r] as Record<string, unknown>) : { _raw: rows[r] };
+        quarantined.push(Object.freeze({
+          rowIndex: absRow,
+          row: Object.freeze({ ...rawRec }),
+          errors: Object.freeze([...errsForRow]),
+        }));
+      }
+    } else {
+      validRowNorms.push(rowNorm);
+    }
+  }
+
+  if (allErrors.length > 0 && policy === "throw") {
+    throwValidationErrors(allErrors);
+  }
+
+  const validCount = validRowNorms.length;
+  const colArrays: unknown[][] = names.map(() => new Array<unknown>(validCount));
+  const colInits: ColumnInit[] = [];
   for (let ci = 0; ci < names.length; ci++) {
     const name = names[ci]!;
     const tCol = targetCols?.[ci];
     const arr = colArrays[ci]!;
     let nullCount = 0;
-    for (let r = 0; r < numRows; r++) {
-      const obj = rowObjects[r]!;
-      const hasKey = Object.hasOwn(obj, name);
-      const raw = hasKey ? obj[name] : undefined;
-      if (tCol) {
-        if (!hasKey && !explicitColumns && tCol.hasDefault && tCol.dtype.kind !== "nullable") {
-          fail("E-TYPE", `Row ${r} omits column ${JSON.stringify(name)} present in other rows of this batch.`, {
-            suggestion: "Pass explicit { columns } omitting defaulted columns, or provide values on every row.",
-          });
-        }
-        const norm = normalizeInsertCell(raw, tCol.dtype, tCol.typeText, name, r);
-        arr[r] = norm;
-        if (norm === null || norm === undefined) nullCount++;
-      } else {
-        arr[r] = raw === undefined ? null : raw;
-        if (arr[r] === null) nullCount++;
-      }
+    for (let r = 0; r < validCount; r++) {
+      const val = validRowNorms[r]![ci];
+      arr[r] = val;
+      if (val === null || val === undefined) nullCount++;
     }
     const colInfo: ResultColumn = tCol
       ? Object.freeze({ name: tCol.name, typeText: tCol.typeText, dtype: tCol.dtype })
       : Object.freeze({ name, typeText: "String", dtype: parseDtype("String") });
     let validity: Uint8Array | undefined;
     if (nullCount > 0) {
-      validity = new Uint8Array((numRows + 7) >> 3);
-      for (let r = 0; r < numRows; r++) {
+      validity = new Uint8Array((validCount + 7) >> 3);
+      for (let r = 0; r < validCount; r++) {
         if (arr[r] !== null && arr[r] !== undefined) validity[r >> 3]! |= 1 << (r & 7);
       }
     }
     colInits.push({
       info: colInfo,
-      length: numRows,
+      length: validCount,
       nullCount,
       storage: { kind: "nested" },
       ...(validity ? { validity } : {}),
@@ -524,7 +1054,48 @@ export function validateAndPackRows(
     });
   }
 
-  return { table: new TableImpl(numRows, colInits, SYNTHETIC_META), columns: names, normalizedCols: colArrays };
+  return {
+    table: new TableImpl(validCount, colInits, SYNTHETIC_META),
+    columns: names,
+    normalizedCols: colArrays,
+    validCount,
+    skippedCount,
+    quarantined,
+    errors: allErrors,
+  };
+}
+
+function throwValidationErrors(errors: readonly InsertCellError[]): never {
+  const first = errors[0]!;
+  const summary =
+    errors.length === 1
+      ? first.message
+      : `insert() validation failed with ${errors.length} error(s): ${errors.map((e) => e.message).join(" | ")}`;
+  return fail(first.code, summary, { issues: errors });
+}
+
+/** Validate a batch of JS row objects against target schema (strict / throw defaults). */
+export function validateAndPackRows(
+  rows: readonly unknown[],
+  target: ResolvedInsertTarget,
+  explicitColumns: readonly string[] | undefined,
+): { readonly table: TableImpl; readonly columns: readonly string[]; readonly normalizedCols: readonly unknown[][] } {
+  const res = validateAndPackRowsWithOptions(rows, target, { explicitColumns, validate: "strict", onInvalidRow: "throw" });
+  return { table: res.table, columns: res.columns, normalizedCols: res.normalizedCols };
+}
+
+/** Encode quarantined rows into canonical L8-safe `JSONEachRow` bytes for a dead-letter table sink. */
+export function buildDeadLetterJsonEachRow(sourceTable: string, rows: readonly QuarantinedRow[]): Uint8Array {
+  if (rows.length === 0) return new Uint8Array(0);
+  const lines = rows.map((q) =>
+    JSON.stringify({
+      source_table: sourceTable,
+      row_index: String(q.rowIndex),
+      raw_row: JSON.stringify(toJsonFriendly(q.row, "unsafe")),
+      errors: JSON.stringify(q.errors),
+    }),
+  );
+  return UTF8_ENC.encode(`${lines.join("\n")}\n`);
 }
 
 /** Validate a `Table` batch against target schema (E-NAME, E-DUPCOL, nullability E-TYPE, Enum E-VALUE). */

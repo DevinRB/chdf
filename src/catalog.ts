@@ -123,6 +123,7 @@ const RELATION = shape(
     kind: among("equi", "asof"),
     on: many({ p: [name, name] }),
     expect: among("1:1", "m:1"),
+    cardinality: among("1:1", "m:1", "1:m", "m:n"),
     how: among("left", "inner"),
     time: { p: [name, name] },
     direction: among("backward", "forward"),
@@ -136,7 +137,7 @@ const RELATION = shape(
       if (!made["time"]) refuse("asof relation requires time: [left, right]");
       if (made["expect"] !== undefined) refuse("asof relation does not accept expect");
     } else {
-      if (!made["on"] || !made["expect"]) refuse("relation requires on and expect");
+      if (!made["on"] || (!made["expect"] && !made["cardinality"])) refuse("relation requires on and expect");
       if (made["time"] !== undefined || made["direction"] !== undefined || made["tolerance"] !== undefined || made["allowExact"] !== undefined || made["tieBreak"] !== undefined || made["recordedAt"] !== undefined) {
         refuse("equi relation does not accept asof fields");
       }

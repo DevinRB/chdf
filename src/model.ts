@@ -781,7 +781,8 @@ type StoredRelation =
       readonly targetDb: string;
       readonly targetTable: string;
       readonly on: readonly (readonly [left: string, right: string])[];
-      readonly expect: "1:1" | "m:1";
+      readonly expect?: "1:1" | "m:1";
+      readonly cardinality?: "1:1" | "m:1" | "1:m" | "m:n";
       readonly how: "left" | "inner";
     }
   | {
@@ -912,9 +913,9 @@ function normalizeRelation(database: string, relName: string, rawDef: unknown, f
       }
     }
     if (fromSnapshot) {
-      given(rawDef, `Relation ${JSON.stringify(relName)}`, "kind", "name", "to", "on", "expect", "how");
+      given(rawDef, `Relation ${JSON.stringify(relName)}`, "kind", "name", "to", "on", "expect", "cardinality", "how");
     } else {
-      given(rawDef, `Relation ${JSON.stringify(relName)}`, "kind", "to", "on", "expect", "how");
+      given(rawDef, `Relation ${JSON.stringify(relName)}`, "kind", "to", "on", "expect", "cardinality", "how");
     }
   }
   const rawTo = rawDef["to"];
@@ -997,19 +998,38 @@ function normalizeRelation(database: string, relName: string, rawDef: unknown, f
     });
   }
 
-  if (def.expect === undefined) {
-    return fail("E-ROLE", `Relation ${JSON.stringify(relName)} is missing required "expect" cardinality: declarative relations must be "m:1" or "1:1" to prevent fan-out.`, {
-      suggestion: 'Pass expect: "m:1" or expect: "1:1" on the relation.',
+  const rawCard = (def as { readonly cardinality?: unknown }).cardinality;
+  if (rawCard !== undefined && rawCard !== "1:1" && rawCard !== "m:1" && rawCard !== "1:m" && rawCard !== "m:n") {
+    return fail("E-ROLE", `Relation ${JSON.stringify(relName)} has invalid cardinality ${JSON.stringify(rawCard)}.`, {
+      suggestion: 'Use cardinality: "1:1" | "m:1" | "1:m" | "m:n".',
     });
   }
-  if (def.expect !== "1:1" && def.expect !== "m:1") {
+  if (def.expect !== undefined && def.expect !== "1:1" && def.expect !== "m:1") {
     return fail("E-ROLE", `Relation ${JSON.stringify(relName)} has expect ${JSON.stringify(def.expect)}: declarative relations must be "m:1" or "1:1" to prevent fan-out.`, {
-      suggestion: 'Use expect: "m:1" or expect: "1:1", or aggregate the target table before joining.',
+      suggestion: 'Use expect: "m:1" or expect: "1:1", or cardinality: "1:m" / "m:n" for pre-aggregated multi-fact lowering.',
+    });
+  }
+  if (def.expect !== undefined && rawCard !== undefined && def.expect !== rawCard) {
+    return fail("E-TYPE", `Relation ${JSON.stringify(relName)} specifies conflicting expect (${def.expect}) and cardinality (${rawCard}).`);
+  }
+  const cardinality = (rawCard ?? def.expect) as "1:1" | "m:1" | "1:m" | "m:n" | undefined;
+  if (cardinality === undefined) {
+    return fail("E-ROLE", `Relation ${JSON.stringify(relName)} is missing required "expect" or "cardinality".`, {
+      suggestion: 'Pass expect: "m:1" | "1:1", or cardinality: "1:1" | "m:1" | "1:m" | "m:n".',
     });
   }
   const on = parseRelationOn(relName, def.on);
   if (!on.length) fail("E-TYPE", `Relation ${JSON.stringify(relName)} must name at least one join key.`);
-  return Object.freeze({ kind: "equi" as const, name: relName, targetDb: to.database, targetTable: to.table, on: Object.freeze(on), expect: def.expect, how });
+  return Object.freeze({
+    kind: "equi" as const,
+    name: relName,
+    targetDb: to.database,
+    targetTable: to.table,
+    on: Object.freeze(on),
+    ...(cardinality === "1:1" || cardinality === "m:1" ? { expect: cardinality } : {}),
+    ...(rawCard !== undefined ? { cardinality: rawCard } : {}),
+    how,
+  });
 }
 
 const MEASURE_ROLE_KINDS = /* @__PURE__ */ new Set(["additive", "ratio", "snapshot", "nonAdditive", "none"]);
@@ -1476,6 +1496,11 @@ function expandRelations(
         suffix,
       });
     } else {
+      if (rel.cardinality === "1:m" || rel.cardinality === "m:n") {
+        return fail("E-ROLE", `Relation ${JSON.stringify(relName)} has cardinality ${JSON.stringify(rel.cardinality)}: row-level expansion is refused to prevent fan-out.`, {
+          suggestion: `Aggregate measures from ${relName} via summarize() so chdf pre-aggregates each fact branch before joining.`,
+        });
+      }
       // §8.4 / #168 Part 4: probe without `expect` so bind.ts checks rightFrame's actual uniqueness evidence;
       // refuse any potential fan-out join with E-LAW instead of advising.
       const probe = current.join(rightFrame, { on: onMap, how: rel.how, suffix });
@@ -1488,7 +1513,7 @@ function expandRelations(
           { suggestion: `Annotate ${target.table} with entityKeys and uniqueKeys: true, declare unique: [${JSON.stringify(rel.on.map(([, rk]) => rk))}] in createModel(), or prove it with law.unique() / latestBy().` },
         );
       }
-      current = current.join(rightFrame, { on: onMap, how: rel.how, expect: rel.expect, suffix });
+      current = current.join(rightFrame, { on: onMap, how: rel.how, expect: rel.expect!, suffix });
     }
     const colMap = new Map<string, string>();
     for (const col of rightColsOut) {
@@ -1839,6 +1864,322 @@ function validateTimeRangeValue(tr: unknown, what: string): TimeRange {
   return Object.freeze({ from, to });
 }
 
+function collectTopRelRefs(node: Node, out: Set<string>): void {
+  const stack: unknown[] = [node];
+  while (stack.length) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== "object") continue;
+    if (Array.isArray(cur)) {
+      for (let i = 0; i < cur.length; i++) stack.push(cur[i]);
+      continue;
+    }
+    const o = cur as { kind?: unknown; name?: unknown };
+    if (o.kind === "col" && typeof o.name === "string" && o.name.includes(".")) {
+      out.add(o.name.slice(0, o.name.indexOf(".")));
+    }
+    for (const v of Object.values(o)) if (v && typeof v === "object") stack.push(v);
+  }
+}
+
+function stripRelPrefix(node: Node, relName: string): Node {
+  const prefix = `${relName}.`;
+  const walk = (cur: unknown): unknown => {
+    if (!cur || typeof cur !== "object") return cur;
+    if (Array.isArray(cur)) return Object.freeze(cur.map(walk));
+    const o = cur as Record<string, unknown>;
+    if (o["kind"] === "col" && typeof o["name"] === "string" && o["name"].startsWith(prefix)) {
+      return Object.freeze({ ...o, name: o["name"].slice(prefix.length) });
+    }
+    const next: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(o)) next[k] = walk(v);
+    const frozen = Object.freeze(next);
+    const savedRt = nodeType.get(cur as Node);
+    if (savedRt) nodeType.set(frozen as Node, savedRt);
+    return frozen;
+  };
+  return walk(node) as Node;
+}
+
+function collectDottedPathsFromAnyNode(node: Node, out: Set<string>): void {
+  const stack: unknown[] = [node];
+  while (stack.length) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== "object") continue;
+    if (Array.isArray(cur)) {
+      for (let i = 0; i < cur.length; i++) stack.push(cur[i]);
+      continue;
+    }
+    const o = cur as { kind?: unknown; name?: unknown };
+    if (o.kind === "col" && typeof o.name === "string" && o.name.includes(".")) {
+      out.add(o.name);
+    }
+    for (const v of Object.values(o)) if (v && typeof v === "object") stack.push(v);
+  }
+}
+
+interface FanoutMeasureSpec {
+  readonly name: string;
+  readonly ex: Ex;
+}
+
+function tryLowerFanoutSafeSummarize(
+  frame: Fr,
+  spec: SummarizeSpec<any, any, any>,
+  internals: ModelInternals,
+  entry: ModelTableEntry,
+  byItems: readonly unknown[],
+  requestedOrder: readonly { readonly name: string; readonly kind: "named" | "inline"; readonly rawVal?: unknown }[],
+  graph: { readonly neededBase: ReadonlySet<string>; readonly derivedOrder: readonly StoredMeasure[] },
+): Fr | undefined {
+  // Detect any first-hop 1:m / m:n relations referenced by requested measures.
+  const fanoutRels = new Map<string, { readonly rel: Extract<StoredRelation, { kind: "equi" }>; readonly target: ModelTableEntry }>();
+  for (const [rName, rel] of entry.relations) {
+    if (rel.kind === "equi" && (rel.cardinality === "1:m" || rel.cardinality === "m:n")) {
+      const target = internals.byKey.get(tableKey(rel.targetDb, rel.targetTable));
+      if (target) fanoutRels.set(rName, { rel, target });
+    }
+  }
+  if (fanoutRels.size === 0) return undefined;
+
+  // Resolve inline/named measure expressions once against a combined namespace (base + dotted fanout cols).
+  const probeNs: Record<string, Ex> = Object.create(null);
+  for (const c of frame.cols) probeNs[c.name] = frame.col(c.name);
+  for (const [rName, { target }] of fanoutRels) {
+    for (const tc of target.frame.cols) {
+      probeNs[`${rName}.${tc.name}`] = new Ex(Object.freeze({ kind: "col", name: `${rName}.${tc.name}` }), "row", tc.rt);
+    }
+  }
+
+  const baseMeasureEntries: [string, Ex][] = [];
+  const factMeasures = new Map<string, FanoutMeasureSpec[]>();
+  const modelFrames = [frame, ...internals.ordered.map((e) => e.frame)];
+  const safeDotted = new Set<string>();
+  const usedFanoutRels = new Set<string>();
+
+  for (const req of requestedOrder) {
+    if (req.kind === "inline") {
+      const resolved = resolveDeferred(req.rawVal, probeNs);
+      if (!isEx(resolved) || resolved.grain !== "agg") {
+        fail("E-COMBO", `The measure ${JSON.stringify(req.name)} is not a reduction.`);
+      }
+      const refs = new Set<string>();
+      collectTopRelRefs(resolved.node, refs);
+      const hitFanout = [...refs].filter((r) => fanoutRels.has(r));
+      const hitOther = [...refs].filter((r) => !fanoutRels.has(r));
+      if (hitFanout.length > 1 || (hitFanout.length === 1 && (hitOther.length > 0 || [...nodeCols(resolved.node)].some((c) => !c.startsWith(`${hitFanout[0]!}.`))))) {
+        return fail("E-ROLE", `Measure ${JSON.stringify(req.name)} mixes columns from multiple tables across a 1:m/m:n relation; split into separate measures so each fact branch pre-aggregates safely.`);
+      }
+      if (hitFanout.length === 1) {
+        const rn = hitFanout[0]!;
+        usedFanoutRels.add(rn);
+        const list = factMeasures.get(rn) ?? [];
+        list.push({ name: req.name, ex: new Ex(stripRelPrefix(resolved.node, rn), "agg", resolved.rt, false) });
+        factMeasures.set(rn, list);
+      } else {
+        collectDottedPathsFromAnyNode(resolved.node, safeDotted);
+        baseMeasureEntries.push([req.name, resolved]);
+      }
+    } else if (req.name.includes(".")) {
+      const dot = req.name.indexOf(".");
+      const rn = req.name.slice(0, dot);
+      const mn = req.name.slice(dot + 1);
+      const info = fanoutRels.get(rn);
+      if (!info) continue;
+      const mDef = info.target.measures.get(mn);
+      if (!mDef || mDef.kind !== "base") {
+        return fail("E-NAME", `Related table ${tableKey(info.target.database, info.target.table)} has no base measure ${JSON.stringify(mn)}.`);
+      }
+      const replayed = replayNode(mDef.node, info.target.frame.c, modelFrames);
+      usedFanoutRels.add(rn);
+      const list = factMeasures.get(rn) ?? [];
+      list.push({ name: req.name, ex: replayed });
+      factMeasures.set(rn, list);
+    } else if (graph.neededBase.has(req.name)) {
+      const mNode = entry.measures.get(req.name)!.node;
+      collectDottedPathsFromAnyNode(mNode, safeDotted);
+      baseMeasureEntries.push([req.name, replayNode(mNode, probeNs, modelFrames)]);
+    }
+  }
+  for (const baseName of graph.neededBase) {
+    if (!baseMeasureEntries.some(([k]) => k === baseName)) {
+      const mNode = entry.measures.get(baseName)!.node;
+      collectDottedPathsFromAnyNode(mNode, safeDotted);
+      baseMeasureEntries.push([baseName, replayNode(mNode, probeNs, modelFrames)]);
+    }
+  }
+
+  if (usedFanoutRels.size === 0) return undefined;
+
+  // Reject non-string computed `by` items on fanout-safe path for now unless they are plain column names.
+  const byKeys: string[] = [];
+  for (const item of byItems) {
+    if (typeof item !== "string") {
+      return fail("E-ROLE", "Fanout-safe 1:m / multi-fact summarize() currently requires string column/dimension names in `by`.");
+    }
+    if (item.includes(".")) safeDotted.add(item);
+    byKeys.push(item);
+  }
+  collectDottedFromWhere(spec.where, frame, entry, safeDotted);
+
+  // Expand safe m:1/1:1/asof relations and apply where/timeRange/last to base frame.
+  const ctx = expandRelations(internals, entry, frame, [...safeDotted], spec.recordedAt);
+  let filteredBase = ctx.frame;
+  if (spec.last !== undefined) {
+    const tCol = spec.on ?? filteredBase.roles().roles.eventTime;
+    const lastOpts: { on?: string; tz?: string } = {};
+    if (spec.on !== undefined) lastOpts.on = spec.on;
+    if (spec.tz !== undefined && tCol && filteredBase.col(tCol).rt.kind === "date") lastOpts.tz = spec.tz;
+    filteredBase = filteredBase.last(spec.last, Object.keys(lastOpts).length ? lastOpts : undefined);
+  }
+  if (spec.timeRange !== undefined) {
+    const tr = validateTimeRangeValue(spec.timeRange, "summarize() timeRange");
+    const tCol = spec.on ?? filteredBase.roles().roles.eventTime;
+    if (!tCol) fail("E-ROLE", "summarize() with timeRange requires a time column.");
+    filteredBase = filteredBase.filter(filteredBase.col(tCol).between(tr.from, tr.to));
+  }
+  if (spec.where !== undefined) {
+    const items = Array.isArray(spec.where) ? spec.where : [spec.where];
+    const preds: unknown[] = [];
+    const hasCol = (k: string): boolean => k in filteredBase.c || Boolean(entry.dimensions.has(k));
+    for (const item of items) {
+      if (isWhereExprObj(item, hasCol)) preds.push(buildWhereExpr(item, (col) => ctx.resolvePath(col, filteredBase)));
+      else preds.push(item);
+    }
+    if (preds.length) filteredBase = filteredBase.filter(...preds);
+  }
+
+  // Decide between Conformed-Dimension Multi-Fact Join vs Key-Aligned 1:m Pre-Aggregated Subquery Join.
+  const allTargetsHaveByKeys = [...usedFanoutRels].every((rn) => {
+    const { target } = fanoutRels.get(rn)!;
+    const tNames = new Set(target.frame.cols.map((c) => c.name));
+    return byKeys.every((k) => tNames.has(k));
+  });
+
+  const outOrder = [...byKeys, ...requestedOrder.map((r) => r.name)];
+  let resultFrame: Fr;
+
+  if (allTargetsHaveByKeys) {
+    // Path 1: Pre-aggregate base AND each fanout fact table independently by conformed `byKeys`, then join 1:1.
+    const baseAggRec: Record<string, Ex> = Object.create(null);
+    if (baseMeasureEntries.length > 0) {
+      const rCols = ctx.replayCols(filteredBase);
+      for (const [mName, ex] of baseMeasureEntries) {
+        baseAggRec[mName] = replayNode(ex.node, rCols, modelFrames);
+      }
+    } else if (byKeys.length > 0) {
+      baseAggRec["__chdf_base_present"] = count();
+    }
+    const baseAgg =
+      byKeys.length > 0
+        ? filteredBase.groupBy(byKeys).agg(baseAggRec)
+        : (baseMeasureEntries.length > 0 ? filteredBase.agg(baseAggRec) : undefined);
+
+    let joined: Fr | undefined = baseAgg;
+    for (const rn of usedFanoutRels) {
+      const { rel, target } = fanoutRels.get(rn)!;
+      const mList = factMeasures.get(rn)!;
+      const factRec: Record<string, Ex> = Object.create(null);
+      for (const fm of mList) factRec[fm.name] = fm.ex;
+      const factAgg = byKeys.length > 0 ? target.frame.groupBy(byKeys).agg(factRec) : target.frame.agg(factRec);
+      if (!joined) {
+        joined = factAgg;
+      } else if (byKeys.length > 0) {
+        const hasNullableKey = byKeys.some((k) => joined!.col(k).rt.nullable || factAgg.col(k).rt.nullable);
+        joined = joined.join(factAgg, {
+          on: byKeys,
+          how: rel.how,
+          expect: "1:1",
+          ...(hasNullableKey ? { nullsEqual: true } : {}),
+        });
+      } else {
+        joined = joined.crossJoin(factAgg);
+      }
+    }
+    resultFrame = joined!;
+  } else {
+    // Path 2: Key-aligned 1:m pre-aggregated subquery join:
+    // Pre-aggregate each child table by its join right-keys BEFORE joining onto filteredBase, preventing fanout!
+    let baseWithFacts = filteredBase;
+    const outerAggRec: Record<string, Ex> = Object.create(null);
+    const rColsBase = ctx.replayCols(filteredBase);
+    for (const [mName, ex] of baseMeasureEntries) {
+      outerAggRec[mName] = replayNode(ex.node, rColsBase, modelFrames);
+    }
+
+    const tempColsToUse: { readonly outName: string; readonly kind: "sum" | "count" | "min" | "max" | "mean"; readonly colA: string; readonly colB?: string }[] = [];
+    let seq = 0;
+
+    for (const rn of usedFanoutRels) {
+      const { rel, target } = fanoutRels.get(rn)!;
+      const mList = factMeasures.get(rn)!;
+      const rKeys = rel.on.map(([, rk]) => rk);
+      const childAggRec: Record<string, Ex> = Object.create(null);
+      for (const fm of mList) {
+        const node = fm.ex.node;
+        if (node.kind !== "agg" || node.distinct || node.where) {
+          return fail("E-ROLE", `Measure ${JSON.stringify(fm.name)} over 1:m relation ${JSON.stringify(rn)} cannot be decomposed across parent group keys [${byKeys.join(", ")}].`, {
+            suggestion: "Group by conformed dimensions present on both tables, or use additive sum()/count()/min()/max()/mean() measures.",
+          });
+        }
+        if (node.kernel === "sum" || node.kernel === "min" || node.kernel === "max" || node.kernel === "count") {
+          const tmp = `__chdf_f${seq++}`;
+          childAggRec[tmp] = fm.ex;
+          tempColsToUse.push({ outName: fm.name, kind: node.kernel, colA: tmp });
+        } else if (node.kernel === "mean") {
+          const argEx = replayNode(node.args[0]!, target.frame.c, modelFrames);
+          const tmpS = `__chdf_f${seq++}`;
+          const tmpC = `__chdf_f${seq++}`;
+          childAggRec[tmpS] = argEx.sum();
+          childAggRec[tmpC] = argEx.count();
+          tempColsToUse.push({ outName: fm.name, kind: "mean", colA: tmpS, colB: tmpC });
+        } else {
+          return fail("E-ROLE", `Non-decomposable aggregate ${node.kernel}() over 1:m relation ${JSON.stringify(rn)} cannot be safely pre-aggregated onto parent group keys [${byKeys.join(", ")}].`, {
+            suggestion: "Group by conformed dimensions present on both tables, or use sum()/count()/min()/max()/mean().",
+          });
+        }
+      }
+      const childAgg = target.frame.groupBy(rKeys).agg(childAggRec);
+      const onMap: Record<string, string> = Object.create(null);
+      for (const [lk, rk] of rel.on) onMap[lk] = rk;
+      baseWithFacts = baseWithFacts.join(childAgg, {
+        on: onMap,
+        how: rel.how,
+        expect: "m:1",
+        suffix: `__chdf_r${seq}`,
+      });
+    }
+
+    for (const tc of tempColsToUse) {
+      if (tc.kind === "sum") outerAggRec[tc.outName] = baseWithFacts.col(tc.colA).sum();
+      else if (tc.kind === "count") outerAggRec[tc.outName] = baseWithFacts.col(tc.colA).sum().fillNull(0);
+      else if (tc.kind === "min") outerAggRec[tc.outName] = baseWithFacts.col(tc.colA).min();
+      else if (tc.kind === "max") outerAggRec[tc.outName] = baseWithFacts.col(tc.colA).max();
+      else outerAggRec[tc.outName] = baseWithFacts.col(tc.colA).sum().div(baseWithFacts.col(tc.colB!).sum());
+    }
+
+    resultFrame = byKeys.length > 0 ? baseWithFacts.groupBy(byKeys).agg(outerAggRec) : baseWithFacts.agg(outerAggRec);
+  }
+
+  for (const dm of graph.derivedOrder) {
+    resultFrame = resultFrame.assign({ [dm.name]: replayNode(dm.node, resultFrame.c, modelFrames) });
+  }
+  resultFrame = resultFrame.select(...outOrder);
+
+  if (spec.having !== undefined) {
+    const hItems = Array.isArray(spec.having) ? spec.having : [spec.having];
+    const hPreds = hItems.map((h) => (isWhereExprObj(h, (k) => k in resultFrame.c) ? buildWhereExpr(h, (col) => resultFrame.col(col)) : h));
+    resultFrame = resultFrame.filter(...hPreds);
+  }
+  if (spec.orderBy !== undefined) {
+    const oItems = Array.isArray(spec.orderBy) ? spec.orderBy : [spec.orderBy];
+    resultFrame = resultFrame.sortBy(...oItems);
+  }
+  if (spec.limit !== undefined) {
+    resultFrame = spec.offset !== undefined ? resultFrame.limit(spec.limit, { offset: spec.offset }) : resultFrame.limit(spec.limit);
+  }
+  return resultFrame;
+}
+
 function summarizeImpl(
   frame: Fr,
   spec: SummarizeSpec<any, any, any>,
@@ -1859,6 +2200,19 @@ function summarizeImpl(
   for (const item of measureItems) {
     if (typeof item === "string") {
       if (!entry) fail("E-NAME", `Named measure ${JSON.stringify(item)} requires a SemanticModel.`);
+      if (item.includes(".")) {
+        const dot = item.indexOf(".");
+        const rn = item.slice(0, dot);
+        const rel = entry!.relations.get(rn);
+        if (!rel || rel.kind !== "equi" || (rel.cardinality !== "1:m" && rel.cardinality !== "m:n")) {
+          const near = nearest(item, [...entry!.measures.keys()]);
+          fail("E-NAME", `Table ${tableKey(entry!.database, entry!.table)} has no declared measure ${JSON.stringify(item)}.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
+        }
+        if (seenRequested.has(item)) fail("E-DUPCOL", `summarize() names measure ${JSON.stringify(item)} twice.`);
+        seenRequested.add(item);
+        requestedOrder.push({ name: item, kind: "named" });
+        continue;
+      }
       if (!entry!.measures.has(item)) {
         const near = nearest(item, [...entry!.measures.keys()]);
         fail("E-NAME", `Table ${tableKey(entry!.database, entry!.table)} has no declared measure ${JSON.stringify(item)}.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
@@ -1881,6 +2235,12 @@ function summarizeImpl(
   if (!requestedOrder.length) fail("E-TYPE", "summarize() requires at least one measure.");
 
   const graph = entry && requestedNamed.length ? resolveMeasureGraph(entry, requestedNamed) : { neededBase: new Set<string>(), derivedOrder: [] as StoredMeasure[] };
+
+  // Fanout-safe multi-fact / 1:m pre-aggregated CTE/subquery lowering (ADR 0250).
+  if (internals && entry && !preExpanded && spec.every === undefined && !spec.totals && spec.compare === undefined) {
+    const lowered = tryLowerFanoutSafeSummarize(frame, spec, internals, entry, byItems, requestedOrder, graph);
+    if (lowered) return lowered;
+  }
 
   // 1. Collect dotted relation paths from `by`, local derived dimensions, `where`, and needed base measures.
   let ctx: JoinedContext;
@@ -4973,7 +5333,8 @@ function serializeInternals(internals: ModelInternals): readonly TableSemanticsO
             name: r.name,
             to: Object.freeze(r.targetDb === entry.database ? { table: r.targetTable } : { database: r.targetDb, table: r.targetTable }),
             on: r.on,
-            expect: r.expect,
+            ...(r.expect ? { expect: r.expect } : {}),
+            ...(r.cardinality === "1:m" || r.cardinality === "m:n" ? { cardinality: r.cardinality } : {}),
             ...(r.how !== "left" ? { how: r.how } : {}),
           }),
     );
@@ -5170,7 +5531,12 @@ function describeInternals(internals: ModelInternals): ModelDescription {
             [...e.relations.values()].map((r) =>
               r.kind === "asof"
                 ? Object.freeze({ name: r.name, to: tableKey(r.targetDb, r.targetTable), kind: "asof" as const })
-                : Object.freeze({ name: r.name, to: tableKey(r.targetDb, r.targetTable), expect: r.expect }),
+                : Object.freeze({
+                    name: r.name,
+                    to: tableKey(r.targetDb, r.targetTable),
+                    ...(r.expect ? { expect: r.expect } : {}),
+                    ...(r.cardinality ? { cardinality: r.cardinality } : {}),
+                  }),
             ),
           ),
         });

@@ -162,7 +162,7 @@ test("L11 [fixture]: every built plan round-trips through loadPlan frozen with i
     // Safe mode allows allowlisted ClickHouse functions and rejects raw SQL fragments (L11).
     const named: string[] = [];
     let raw = false;
-    everyNode(plan, (node) => ((node["kind"] === "call" || node["kind"] === "aggCall") && named.push(node["fn"] as string), (raw ||= node["kind"] === "raw" || node["kind"] === "rawQuery")));
+    everyNode(plan, (node) => ((node["kind"] === "call" || node["kind"] === "aggCall") && node["fn"] !== "tuple" && named.push(node["fn"] as string), (raw ||= node["kind"] === "raw" || node["kind"] === "rawQuery")));
     for (const mode of ["safe", "trusted"] as const) {
       if (mode === "safe" && raw) {
         assert.throws(() => loadPlan(text, { mode, allowFunctions: named }), /^ChdfError: E-IR: Invalid plan: raw SQL fragments are forbidden in safe mode/, name);
@@ -990,6 +990,22 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     externalTable: [() => lib, "meta", [{ n: 1, tag: "a" }], { n: t.Int32, tag: t.String }],
     "Frame.joinLocal": [() => probe, [{ n: 1, tag: "a" }], "n", { how: "left" }],
     "LocalFrame.joinLocal": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), [{ n: 1, tag: "a" }], "n", { how: "left" }],
+    "Frame.nest": [() => probe, "items", { by: "s", select: ["n", "x"] }],
+    "LocalFrame.nest": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "s", typeText: "String", dtype: { kind: "string" } }, length: 1, nullCount: 0, storage: { kind: "nested" }, readValue: () => "a" }, { info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "items", { by: "s", select: ["n"] }],
+    camelCasePlugin: [() => lib, {}],
+    tenantRlsPlugin: [() => lib, { column: "tenant_id", value: "acme" }],
+    "Connection.withPlugin": [() => syncMockConnection(snapshot), chdf.camelCasePlugin()],
+    "ColsNamespace.all": [() => chdf.cols],
+    "ColsNamespace.numeric": [() => chdf.cols],
+    "ColsNamespace.string": [() => chdf.cols],
+    "ColsNamespace.temporal": [() => chdf.cols],
+    "ColsNamespace.measures": [() => chdf.cols],
+    "ColsNamespace.dimensions": [() => chdf.cols],
+    "ColsNamespace.byType": [() => chdf.cols, "int", "float"],
+    "ColsNamespace.matching": [() => chdf.cols, /^n/],
+    "ColsNamespace.exclude": [() => chdf.cols, "n", "s"],
+    "ColsNamespace.prefix": [() => chdf.cols, "rev_"],
+    "ColsNamespace.suffix": [() => chdf.cols, "_id"],
   };
   // chdf/guide lives in its own zero-runtime-dependency entry point (decisions 0022, 0100).
   const apart = new Set([
