@@ -28,7 +28,7 @@ import { typeOf } from "./load.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
 import { RULES, rewrite, testing } from "./rewrite.ts";
 import { derivedRoleAdvisories, isWithTotalsUnion, report, type Facts } from "./roles.ts";
-import { ROOT_PLACE, freezeParam, isApart, keep, mentions, placePath, print, quote, rawQuerySourceKey, rollupOmittedOf, sidesOf, slotType, sourceKey, stepPlace, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Place, type PrintCapture, type ResolvedDict, type Seen, type UserParam } from "./sql.ts";
+import { ROOT_PLACE, freezeParam, isApart, keep, mentions, placePath, print, quote, rawQuerySourceKey, rollupOmittedOf, sidesOf, slotType, sourceKey, sourceMetaOf, stepPlace, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Place, type PrintCapture, type ResolvedDict, type Seen, type SourceMeta, type UserParam } from "./sql.ts";
 import { ANY, BOOL, castOneSide, comparable, fullKeyType, isNumeric, joinKeys, nullable, t, temporalCastRefusal, tupleHasNullable, unionColType, zoneOf, type RType } from "./types.ts";
 import { canonical, compareCanonical, compileSafeRegex, type Canonical } from "./value.ts";
 import cells from "../spec/data/cells.json" with { type: "json" };
@@ -1841,7 +1841,10 @@ class Binder {
         if (node.recordedAt && (saidRec?.[0] !== node.recordedAt[0] || saidRec?.[1] !== node.recordedAt[1])) fail("E-ROLE", `Join recordedAt specifies [${JSON.stringify(node.recordedAt[0])}, ${JSON.stringify(node.recordedAt[1])}], which does not match the input roles [${JSON.stringify(saidRec?.[0])}, ${JSON.stringify(saidRec?.[1])}].`, { suggestion: 'Match the left and right recordedAt columns declared on the input frames (as written by join({ recordedAt: "later" })).' });
         // Keys of two types are compared once each is written as a key both share, which compares as eq does (S27).
         for (const key of node.on) {
-          const [mine, theirs] = [frame.cols.find((col) => col.name === key)!.rt, right.cols.find((col) => col.name === key)!.rt];
+          const mineCol = frame.cols.find((col) => col.name === key);
+          const theirsCol = right.cols.find((col) => col.name === key);
+          if (!mineCol || !theirsCol) continue;
+          const [mine, theirs] = [mineCol.rt, theirsCol.rt];
           const meanwhile = joinKeys(mine, theirs);
           if (typeof meanwhile === "string") notYet(`Compiling a join on the key ${JSON.stringify(key)}, which is ${mine.text === theirs.text ? mine.text : `${mine.text} on the left and ${theirs.text} on the right`}`, meanwhile);
           if (node.how === "full") {
@@ -2838,6 +2841,7 @@ function advisePlan(
 
   const needsPass2Advice = order.some((node) => {
     if (node.kind === "view") return true;
+    if (node.kind === "rawQuery") return classifyPlanSource(node) !== undefined;
     if (node.kind !== "scan") return false;
     const cols = sources.get(sourceKey(node.database, node.table));
     const desc = cols && described.get(cols);
@@ -3270,7 +3274,97 @@ function rightUnfilteredScan(
   return undefined;
 }
 
-/** Check MergeTree sorting-key pruning (`A-KEY-FILTER`, `A-KEY-WRAPPED`), `FINAL` (`A-FINAL-LARGE`), unbounded wide string scans (`A-WIDE-STRING`), and unfiltered right join inputs (`A-RIGHT-UNFILTERED`) on the Pass-2-pushed plan (§13, #395). */
+const FEDERATED_DB_KINDS = new Set(["postgres", "mysql", "sqlite"]);
+const LAKE_KINDS = new Set(["iceberg", "icebergS3", "deltaLake"]);
+const REMOTE_SOURCE_KINDS = new Set(["postgres", "mysql", "sqlite", "s3", "r2", "url", "iceberg", "icebergS3", "deltaLake"]);
+const RAW_FN_RE = /\bFROM\s+(postgresql|postgres|mysql|sqlite|s3|url|icebergS3|iceberg|deltaLake)\s*\(/i;
+const HIVE_PATH_RE = /\/[A-Za-z_][A-Za-z0-9_]*=(?:\*|\{[^}]+\}|[^/?#'"]+)/;
+const NON_PUSHDOWN_BIN_OPS = new Set(["ADD", "SUB", "MUL", "DIV", "FLOORDIV", "MOD", "ILIKE", "MATCH"]);
+
+function classifyPlanSource(node: PlanNode): SourceMeta | undefined {
+  const attached = sourceMetaOf(node);
+  if (attached) return attached;
+  if (node.kind !== "rawQuery") return undefined;
+  const sqlText = node.parts.filter((p): p is string => typeof p === "string").join("");
+  const m = RAW_FN_RE.exec(sqlText);
+  if (!m) return undefined;
+  const rawKind = m[1]!.toLowerCase();
+  const kind = rawKind === "postgresql" ? "postgres" : rawKind === "icebergs3" ? "icebergS3" : rawKind === "deltalake" ? "deltaLake" : rawKind;
+  return {
+    kind,
+    hivePartitioned: HIVE_PATH_RE.test(sqlText),
+    useHivePartitioning: /\buse_hive_partitioning\s*=\s*1\b/i.test(sqlText),
+    ...(kind === "icebergS3" && /\buse_iceberg_partition_pruning\s*=\s*0\b/i.test(sqlText) ? { useIcebergPruning: false } : {}),
+  };
+}
+
+function collectSourceKinds(root: PlanNode): Set<string> {
+  const kinds = new Set<string>();
+  const todo: PlanNode[] = [root];
+  const seen = new WeakSet<PlanNode>();
+  while (todo.length) {
+    const cur = todo.pop()!;
+    if (seen.has(cur)) continue;
+    seen.add(cur);
+    if (cur.kind === "scan" || cur.kind === "view") {
+      kinds.add("local");
+    } else if (cur.kind === "rawQuery") {
+      const meta = classifyPlanSource(cur);
+      if (meta) kinds.add(meta.kind);
+    } else if (cur.kind !== "inline") {
+      for (const child of planChildren(cur)) todo.push(child);
+    }
+  }
+  return kinds;
+}
+
+function isPreAggregated(root: PlanNode): boolean {
+  let cur: PlanNode = root;
+  for (;;) {
+    if (cur.kind === "aggregate" || cur.kind === "distinct") return true;
+    if (cur.kind === "filter" || cur.kind === "project" || cur.kind === "drop" || cur.kind === "rename" || cur.kind === "sort" || cur.kind === "limit" || cur.kind === "annotate" || cur.kind === "expect") {
+      cur = cur.source;
+      continue;
+    }
+    return false;
+  }
+}
+
+function exprHasCol(node: Node): boolean {
+  if (node.kind === "col") return true;
+  if (node.kind === "bin") return exprHasCol(node.lhs) || exprHasCol(node.rhs);
+  if (node.kind === "unary") return exprHasCol(node.arg);
+  if (node.kind === "cast") return exprHasCol(node.arg);
+  if (node.kind === "call" || node.kind === "builtin") return node.args.some(exprHasCol);
+  return false;
+}
+
+function hasNonPushdownExpr(node: Node): boolean {
+  switch (node.kind) {
+    case "raw":
+    case "call":
+    case "builtin":
+    case "dictGet":
+    case "at":
+    case "inSubquery":
+    case "subquery":
+    case "lambda":
+    case "case":
+    case "cast":
+      return true;
+    case "bin":
+      if (NON_PUSHDOWN_BIN_OPS.has(node.op) && (exprHasCol(node.lhs) || exprHasCol(node.rhs))) return true;
+      return hasNonPushdownExpr(node.lhs) || hasNonPushdownExpr(node.rhs);
+    case "unary":
+      return hasNonPushdownExpr(node.arg);
+    case "in":
+      return hasNonPushdownExpr(node.arg);
+    default:
+      return false;
+  }
+}
+
+/** Check MergeTree sorting-key pruning (`A-KEY-FILTER`, `A-KEY-WRAPPED`), `FINAL` (`A-FINAL-LARGE`), unbounded wide string scans (`A-WIDE-STRING`), unfiltered right join inputs (`A-RIGHT-UNFILTERED`), and federated/Hive/Iceberg advisories (§13, #395, ADR 0246). */
 function adviseScansAndJoins(
   root: PlanNode,
   sources: ReadonlyMap<string, readonly Col[]>,
@@ -3475,6 +3569,64 @@ function adviseScansAndJoins(
       const desc: TableInfo | undefined = cols && described.get(cols);
       if (!desc || desc.viewKind === "view" || (desc.isView && desc.viewKind === undefined)) {
         emitViewScan(node.database, node.name, desc, true, path, originKey);
+      }
+      continue;
+    }
+    if (node.kind === "rawQuery") {
+      const src = classifyPlanSource(node);
+      if (src) {
+        if (FEDERATED_DB_KINDS.has(src.kind) && filters.some(hasNonPushdownExpr)) {
+          const dedup = `${bpKey}\0${src.kind}\0RP`;
+          if (!reported.has(dedup)) {
+            reported.add(dedup);
+            pushAdv(
+              {
+                code: "A-REMOTE-PUSHDOWN",
+                message: `Filter over federated ${src.kind} source contains a ClickHouse-specific expression or function that may not push down to the remote database (§13).`,
+                suggestion: advisoryFixFor("A-REMOTE-PUSHDOWN"),
+              },
+              path,
+              originKey,
+            );
+          }
+        }
+        if (
+          (src.kind === "s3" || src.kind === "r2" || src.kind === "url") &&
+          src.hivePartitioned &&
+          (!src.useHivePartitioning || filters.length === 0)
+        ) {
+          const dedup = `${bpKey}\0${src.kind}\0HP`;
+          if (!reported.has(dedup)) {
+            reported.add(dedup);
+            pushAdv(
+              {
+                code: "A-HIVE-PRUNING-MISSED",
+                message: !src.useHivePartitioning
+                  ? `Hive-partitioned ${src.kind} source is scanned without \`use_hive_partitioning = 1\`, preventing partition pruning (§13).`
+                  : `Hive-partitioned ${src.kind} source is scanned without a filter predicate on a partition column (§13).`,
+                suggestion: advisoryFixFor("A-HIVE-PRUNING-MISSED"),
+              },
+              path,
+              originKey,
+            );
+          }
+        } else if (LAKE_KINDS.has(src.kind) && !capped && (src.useIcebergPruning === false || filters.length === 0)) {
+          const dedup = `${bpKey}\0${src.kind}\0LP`;
+          if (!reported.has(dedup)) {
+            reported.add(dedup);
+            pushAdv(
+              {
+                code: "A-HIVE-PRUNING-MISSED",
+                message: src.useIcebergPruning === false
+                  ? `${src.kind} source disables partition pruning (\`use_iceberg_partition_pruning = 0\`) (§13).`
+                  : `${src.kind} table is scanned without a filter predicate for partition/metadata pruning (§13).`,
+                suggestion: advisoryFixFor("A-HIVE-PRUNING-MISSED"),
+              },
+              path,
+              originKey,
+            );
+          }
+        }
       }
       continue;
     }
@@ -3790,6 +3942,28 @@ function adviseScansAndJoins(
             rightPath,
             `${rightBranchId}\0RIGHT`,
           );
+        }
+      }
+      if (node.how !== "semi" && node.how !== "anti" && !isPreAggregated(node.left) && !isPreAggregated(node.right)) {
+        const lKinds = collectSourceKinds(node.left);
+        const rKinds = collectSourceKinds(node.right);
+        const allKinds = new Set([...lKinds, ...rKinds]);
+        const hasRemote = [...allKinds].some((k) => REMOTE_SOURCE_KINDS.has(k));
+        const sameSingle = lKinds.size === 1 && rKinds.size === 1 && [...lKinds][0] === [...rKinds][0];
+        if (hasRemote && allKinds.size > 1 && !sameSingle) {
+          const dedup = `${bpKey}\0FED\0${[...allKinds].sort().join(",")}`;
+          if (!reported.has(dedup)) {
+            reported.add(dedup);
+            pushAdv(
+              {
+                code: "A-FEDERATED-JOIN",
+                message: `Join combines heterogeneous sources (${[...lKinds].join("+") || "unknown"} and ${[...rKinds].join("+") || "unknown"}) without semi-join or pre-aggregation (§13).`,
+                suggestion: advisoryFixFor("A-FEDERATED-JOIN"),
+              },
+              path,
+              originKey,
+            );
+          }
         }
       }
       const lMap = originsRew.get(node.left)!;

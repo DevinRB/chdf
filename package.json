@@ -145,6 +145,11 @@
       "types": "./dist/react.d.ts",
       "import": "./dist/react.js",
       "default": "./dist/react.js"
+    },
+    "./parquet": {
+      "types": "./dist/parquet.d.ts",
+      "import": "./dist/parquet.js",
+      "default": "./dist/parquet.js"
     }
   },
   "peerDependencies": {
@@ -186,6 +191,8 @@
     "@uwdata/flechette": "^2.8.1",
     "chdb": "^3.6.0",
     "esbuild": "^0.28.2",
+    "hyparquet": "^1.35.4",
+    "hyparquet-writer": "^0.18.13",
     "ts-floor": "npm:typescript@5.0.4",
     "typescript": "^7.0.2"
   }

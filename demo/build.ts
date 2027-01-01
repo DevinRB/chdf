@@ -35,6 +35,7 @@ const CHDF_ENTRY_MAP: Readonly<Record<string, string>> = {
   "chdf/packs/analytics": resolve(ROOT, "src/packs/analytics.ts"),
   "chdf/packs/genai": resolve(ROOT, "src/packs/genai.ts"),
   "chdf/packs/ops": resolve(ROOT, "src/packs/ops.ts"),
+  "chdf/parquet": resolve(ROOT, "src/parquet.ts"),
   "chdf/react": resolve(ROOT, "src/react.ts"),
   "chdf/seal": resolve(ROOT, "src/seal.ts"),
   "chdf/sealed": resolve(ROOT, "src/sealed.ts"),
@@ -49,6 +50,9 @@ const chdfAliasPlugin: Plugin = {
       const target = CHDF_ENTRY_MAP[args.path];
       return target ? { path: target } : null;
     });
+    b.onResolve({ filter: /^hyparquet$/ }, () => ({
+      path: resolve(ROOT, "node_modules/hyparquet/src/index.js"),
+    }));
   },
 };
 
@@ -65,6 +69,7 @@ function generateExtraLibs(): { readonly outPath: string; readonly count: number
     ["file:///node_modules/chdf/ddl.d.ts", resolve(DIST, "ddl.d.ts")],
     ["file:///node_modules/chdf/io.d.ts", resolve(DIST, "io.d.ts")],
     ["file:///node_modules/chdf/mcp.d.ts", resolve(DIST, "mcp.d.ts")],
+    ["file:///node_modules/chdf/parquet.d.ts", resolve(DIST, "parquet.d.ts")],
     ["file:///node_modules/chdf/packs/qf.d.ts", resolve(DIST, "packs/qf.d.ts")],
     ["file:///node_modules/chdf/packs/otel.d.ts", resolve(DIST, "packs/otel.d.ts")],
     ["file:///node_modules/chdf/packs/macro.d.ts", resolve(DIST, "packs/macro.d.ts")],
@@ -209,6 +214,7 @@ const REQUIRED_DIST_DTS: readonly string[] = [
   "ddl.d.ts",
   "io.d.ts",
   "mcp.d.ts",
+  "parquet.d.ts",
   "packs/qf.d.ts",
   "packs/otel.d.ts",
   "packs/macro.d.ts",

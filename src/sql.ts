@@ -176,8 +176,25 @@ const SAFE_SOURCE_NODES = new WeakSet<object>();
 /** Numeric columns omitted by `rollup()` (when `columns` is unspecified) because they lacked a measure role (§8.1, decision 0198). */
 const ROLLUP_OMITTED = new WeakMap<object, readonly string[]>();
 
+/** Metadata attached by `@chdf/chdf/sources` for federated & Hive/Iceberg pushdown advisories (`A-FEDERATED-JOIN`, `A-REMOTE-PUSHDOWN`, `A-HIVE-PRUNING-MISSED`). */
+export interface SourceMeta {
+  readonly kind: string;
+  readonly hivePartitioned?: boolean;
+  readonly useHivePartitioning?: boolean;
+  readonly useIcebergPruning?: boolean;
+}
+const SOURCE_META = new WeakMap<object, SourceMeta>();
+
 export function registerSourceSettings(node: object, settings: readonly (readonly [string, string])[]): void {
   if (settings.length > 0) SOURCE_SETTINGS.set(node, Object.freeze(settings.map(([k, v]) => Object.freeze([k, v] as const))));
+}
+
+export function registerSourceMeta(node: object, meta: SourceMeta): void {
+  SOURCE_META.set(node, Object.freeze({ ...meta }));
+}
+
+export function sourceMetaOf(node: object): SourceMeta | undefined {
+  return SOURCE_META.get(node);
 }
 
 export function registerStaticKeyNode(node: object): void {

@@ -36,6 +36,7 @@ import "../../src/guide-packs.ts";
 import { functionDocs, searchDocs } from "../../src/guide.ts";
 import { asc, catalog, connect, desc, t, toLocal, loadPlan, toSource, wireParams } from "../../src/index.ts";
 import { fromArrow, fromCsv, fromJson, fromNdjson, fromTsv, toCsv, toJson } from "../../src/io.ts";
+import { readParquet } from "../../src/parquet.ts";
 import {
   DateValueImpl,
   DecimalValueImpl,
@@ -1191,7 +1192,7 @@ class PlaygroundApp {
   #openLocalFilePicker(): void {
     const input = document.createElement("input");
     input.type = "file";
-    input.accept = ".csv,.tsv,.json,.ndjson,.jsonl,.arrow,.ipc";
+    input.accept = ".csv,.tsv,.json,.ndjson,.jsonl,.arrow,.ipc,.parquet,.pqt";
     input.addEventListener("change", () => {
       const file = input.files?.[0];
       if (file) void this.#importLocalFile(file);
@@ -1204,7 +1205,9 @@ class PlaygroundApp {
     try {
       const lower = file.name.toLowerCase();
       let table: Table;
-      if (lower.endsWith(".arrow") || lower.endsWith(".ipc")) {
+      if (lower.endsWith(".parquet") || lower.endsWith(".pqt")) {
+        table = await readParquet(await file.arrayBuffer());
+      } else if (lower.endsWith(".arrow") || lower.endsWith(".ipc")) {
         table = fromArrow(await file.arrayBuffer());
       } else {
         const text = await file.text();
@@ -2833,10 +2836,10 @@ class PlaygroundApp {
         ${uploadBannerHtml}
         <div class="empty-state">
           <div class="empty-title">Compiled offline with zero network traffic.</div>
-          <div class="empty-sub">Inspect the generated ClickHouse SQL, schema strip, and guardrails right away — press <strong>${escHtml(modeAction)}</strong> to execute against ${this.#target === "playground" ? "play.clickhouse.com" : this.#target === "local" ? escHtml(this.#localUrl) : "the offline snapshot"}, or drop a local <code>.csv</code>, <code>.tsv</code>, <code>.json</code>, <code>.ndjson</code>, or <code>.arrow</code> file here for client-side <code>toLocal()</code> analysis.</div>
+          <div class="empty-sub">Inspect the generated ClickHouse SQL, schema strip, and guardrails right away — press <strong>${escHtml(modeAction)}</strong> to execute against ${this.#target === "playground" ? "play.clickhouse.com" : this.#target === "local" ? escHtml(this.#localUrl) : "the offline snapshot"}, or drop a local <code>.parquet</code>, <code>.csv</code>, <code>.tsv</code>, <code>.json</code>, <code>.ndjson</code>, or <code>.arrow</code> file here for client-side <code>toLocal()</code> analysis.</div>
           <div style="display:flex;gap:8px;align-items:center;justify-content:center;flex-wrap:wrap">
             <button type="button" class="btn btn-primary" id="empty-run-btn">${escHtml(modeAction)}</button>
-            <button type="button" class="btn" id="empty-import-btn" title="Open a local CSV, TSV, JSON, NDJSON, or Arrow file client-side (0 B network)">Open File…</button>
+            <button type="button" class="btn" id="empty-import-btn" title="Open a local Parquet, CSV, TSV, JSON, NDJSON, or Arrow file client-side (0 B network)">Open File…</button>
           </div>
         </div>
       `;
