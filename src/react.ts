@@ -4,14 +4,18 @@
 import type {
   BindValue,
   ExecOptions,
+  SealedClient,
   SealedInfiniteQueryConfig,
   SealedInfiniteQueryOptions,
+  SealedOptionalAliases,
+  SealedQueriesMap,
   SealedQueryKey,
   SealedQueryOptions,
   SealedQueryOptionsExtras,
   SealedQueryRunner,
   SealedResource,
   SealedResourceStatus,
+  SealedTypedInfiniteQueryConfig,
   Table,
 } from "../spec/contracts.ts";
 import { isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
@@ -114,9 +118,11 @@ function extractExtras(opts: unknown, caller: string): { readonly execOptions?: 
  * Produce a deterministic, JSON-safe cache key tuple for TanStack Query v5 and SWR (L10, ADR 0240).
  * Normalizes sorted keys, omits `undefined`, and tags `bigint`, `Date`, `DecimalValue`, `InstantValue`, and `DateValue`.
  */
-export const sealedQueryKey: (
+export const sealedQueryKey: <
+  TParams extends Readonly<Record<string, BindValue>> = Readonly<Record<string, BindValue>>,
+>(
   id: string,
-  params?: Readonly<Record<string, BindValue>>,
+  params?: TParams,
 ) => SealedQueryKey = /* @__PURE__ */ takes(
   "sealedQueryKey",
   2,
@@ -130,14 +136,28 @@ export const sealedQueryKey: (
 );
 
 /**
- * Structural query descriptor compatible with `@tanstack/react-query` v5 `queryOptions()` and SWR (L10, ADR 0240).
+ * Structural query descriptor compatible with `@tanstack/react-query` v5 `queryOptions()` and SWR (L10, ADR 0240, 0243).
  */
-export const sealedQueryOptions: <TTable extends Table = Table>(
-  client: SealedQueryRunner,
-  id: string,
-  params?: Readonly<Record<string, BindValue>>,
-  opts?: SealedQueryOptionsExtras<TTable>,
-) => SealedQueryOptions<TTable> = /* @__PURE__ */ takes(
+export const sealedQueryOptions: {
+  <M extends SealedQueriesMap, K extends SealedOptionalAliases<M>>(
+    client: SealedClient<M>,
+    id: K,
+    params?: M[K]["params"],
+    opts?: SealedQueryOptionsExtras<Table<M[K]["row"]>>,
+  ): SealedQueryOptions<Table<M[K]["row"]>>;
+  <M extends SealedQueriesMap, K extends keyof M & string>(
+    client: SealedClient<M>,
+    id: K,
+    params: M[K]["params"],
+    opts?: SealedQueryOptionsExtras<Table<M[K]["row"]>>,
+  ): SealedQueryOptions<Table<M[K]["row"]>>;
+  <TTable extends Table = Table>(
+    client: SealedQueryRunner & { readonly manifest?: never },
+    id: string,
+    params?: Readonly<Record<string, BindValue>>,
+    opts?: SealedQueryOptionsExtras<TTable>,
+  ): SealedQueryOptions<TTable>;
+} = /* @__PURE__ */ takes(
   "sealedQueryOptions",
   4,
   <TTable extends Table = Table>(
@@ -158,17 +178,44 @@ export const sealedQueryOptions: <TTable extends Table = Table>(
         runner.run(qid, frozenParams, mergeExecOptions(execOptions, ctx?.signal)) as Promise<TTable>,
     }) as SealedQueryOptions<TTable>;
   },
-);
+) as {
+  <M extends SealedQueriesMap, K extends SealedOptionalAliases<M>>(
+    client: SealedClient<M>,
+    id: K,
+    params?: M[K]["params"],
+    opts?: SealedQueryOptionsExtras<Table<M[K]["row"]>>,
+  ): SealedQueryOptions<Table<M[K]["row"]>>;
+  <M extends SealedQueriesMap, K extends keyof M & string>(
+    client: SealedClient<M>,
+    id: K,
+    params: M[K]["params"],
+    opts?: SealedQueryOptionsExtras<Table<M[K]["row"]>>,
+  ): SealedQueryOptions<Table<M[K]["row"]>>;
+  <TTable extends Table = Table>(
+    client: SealedQueryRunner & { readonly manifest?: never },
+    id: string,
+    params?: Readonly<Record<string, BindValue>>,
+    opts?: SealedQueryOptionsExtras<TTable>,
+  ): SealedQueryOptions<TTable>;
+};
 
 /**
- * Structural infinite/cursor pagination descriptor compatible with `@tanstack/react-query` v5 `infiniteQueryOptions()` (L10, ADR 0240).
+ * Structural infinite/cursor pagination descriptor compatible with `@tanstack/react-query` v5 `infiniteQueryOptions()` (L10, ADR 0240, 0243).
  */
-export const sealedInfiniteQueryOptions: <TTable extends Table = Table>(
-  client: SealedQueryRunner,
-  id: string,
-  config: SealedInfiniteQueryConfig,
-  opts?: SealedQueryOptionsExtras<TTable>,
-) => SealedInfiniteQueryOptions<TTable> = /* @__PURE__ */ takes(
+export const sealedInfiniteQueryOptions: {
+  <M extends SealedQueriesMap, K extends keyof M & string>(
+    client: SealedClient<M>,
+    id: K,
+    config: SealedTypedInfiniteQueryConfig<M[K]["params"], M[K]["row"]>,
+    opts?: SealedQueryOptionsExtras<Table<M[K]["row"]>>,
+  ): SealedInfiniteQueryOptions<Table<M[K]["row"]>>;
+  <TTable extends Table = Table>(
+    client: SealedQueryRunner & { readonly manifest?: never },
+    id: string,
+    config: SealedInfiniteQueryConfig,
+    opts?: SealedQueryOptionsExtras<TTable>,
+  ): SealedInfiniteQueryOptions<TTable>;
+} = /* @__PURE__ */ takes(
   "sealedInfiniteQueryOptions",
   4,
   <TTable extends Table = Table>(
@@ -230,18 +277,45 @@ export const sealedInfiniteQueryOptions: <TTable extends Table = Table>(
       },
     }) as SealedInfiniteQueryOptions<TTable>;
   },
-);
+) as {
+  <M extends SealedQueriesMap, K extends keyof M & string>(
+    client: SealedClient<M>,
+    id: K,
+    config: SealedTypedInfiniteQueryConfig<M[K]["params"], M[K]["row"]>,
+    opts?: SealedQueryOptionsExtras<Table<M[K]["row"]>>,
+  ): SealedInfiniteQueryOptions<Table<M[K]["row"]>>;
+  <TTable extends Table = Table>(
+    client: SealedQueryRunner & { readonly manifest?: never },
+    id: string,
+    config: SealedInfiniteQueryConfig,
+    opts?: SealedQueryOptionsExtras<TTable>,
+  ): SealedInfiniteQueryOptions<TTable>;
+};
 
 /**
- * Create a lazy, L10-pure Suspense / React 19 `use()` resource backed by a `SealedClient` (L10, ADR 0240).
+ * Create a lazy, L10-pure Suspense / React 19 `use()` resource backed by a `SealedClient` (L10, ADR 0240, 0243).
  * Performs zero I/O at construction time; starts the request lazily on the first `.read()`, `.preload()`, or `.promise` access.
  */
-export const createSealedResource: <TTable extends Table = Table>(
-  client: SealedQueryRunner,
-  id: string,
-  params?: Readonly<Record<string, BindValue>>,
-  opts?: { readonly execOptions?: ExecOptions },
-) => SealedResource<TTable> = /* @__PURE__ */ takes(
+export const createSealedResource: {
+  <M extends SealedQueriesMap, K extends SealedOptionalAliases<M>>(
+    client: SealedClient<M>,
+    id: K,
+    params?: M[K]["params"],
+    opts?: { readonly execOptions?: ExecOptions },
+  ): SealedResource<Table<M[K]["row"]>>;
+  <M extends SealedQueriesMap, K extends keyof M & string>(
+    client: SealedClient<M>,
+    id: K,
+    params: M[K]["params"],
+    opts?: { readonly execOptions?: ExecOptions },
+  ): SealedResource<Table<M[K]["row"]>>;
+  <TTable extends Table = Table>(
+    client: SealedQueryRunner & { readonly manifest?: never },
+    id: string,
+    params?: Readonly<Record<string, BindValue>>,
+    opts?: { readonly execOptions?: ExecOptions },
+  ): SealedResource<TTable>;
+} = /* @__PURE__ */ takes(
   "createSealedResource",
   4,
   <TTable extends Table = Table>(

@@ -27,6 +27,7 @@ import { Ex, ago as agoImpl, agoDate as agoDateImpl, all as allImpl, any as anyI
 import { formatSql as formatSqlImpl } from "./format.ts";
 import { formula, whereFormula } from "./formula.ts";
 import { Fr, frameFromNode, tableRef as tableRefImpl } from "./frame.ts";
+import { fromStandardSchemaSpec as fromStandardSchemaImpl } from "./from-standard-schema.ts";
 import { loadExpr, loadPlan as loadPlanImpl } from "./load.ts";
 import { toLocal as toLocalImpl } from "./local.ts";
 import { createModel as createModelImpl, fromRequest as fromRequestImpl, rollup as rollupImpl, safeValidateRequest as safeValidateRequestImpl, semanticOverlay as semanticOverlayImpl, summarize as summarizeImpl, validateRequest as validateRequestImpl } from "./model.ts";
@@ -34,11 +35,12 @@ import { exact as exactImpl } from "./packs/exact.ts";
 import { ts as tsImpl } from "./packs/ts.ts";
 import { canonicalize as canonicalizeImpl, planHash as planHashImpl } from "./plan.ts";
 import { parseSource as parseSourceImpl, toSource as toSourceImpl } from "./source.ts";
+import { withTypeStandardSchemas } from "./standard-schema.ts";
 import { takes } from "./takes.ts";
 import { t as tImpl } from "./types.ts";
 import { wireParams } from "./wire.ts";
 
-export const t = tImpl as unknown as C.TypeSpecs;
+export const t = /* @__PURE__ */ withTypeStandardSchemas(tImpl as unknown as Record<string, unknown>) as unknown as C.TypeSpecs;
 export const tableRef = /* @__PURE__ */ takes("tableRef", "4 roles", tableRefImpl) as unknown as typeof C.tableRef;
 export const count = /* @__PURE__ */ takes("count", 0, countImpl) as unknown as typeof C.count;
 export const window = /* @__PURE__ */ takes("window", "1 by orderBy rows window preceding following on closed minPeriods support", windowSpec) as unknown as typeof C.window;
@@ -144,6 +146,7 @@ export const exact = exactImpl as unknown as typeof C.exact;
 export const formatSql = /* @__PURE__ */ takes("formatSql", "2 indent inlineParams params", formatSqlImpl) as unknown as typeof C.formatSql;
 export const encodeCursor = /* @__PURE__ */ takes("encodeCursor", 1, encodeCursorImpl) as unknown as typeof C.encodeCursor;
 export const decodeCursor = /* @__PURE__ */ takes("decodeCursor", 1, decodeCursorImpl) as unknown as typeof C.decodeCursor;
+export const fromStandardSchema = /* @__PURE__ */ takes("fromStandardSchema", "2 io objectsAsJson", fromStandardSchemaImpl) as unknown as typeof C.fromStandardSchema;
 
 export { ChdfError, wireParams };
 export type * from "../spec/contracts.ts";

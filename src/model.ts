@@ -9,6 +9,7 @@ import type {
   AggRecord,
   AnalyticalRequest,
   Builtin as CBuiltin,
+  ChdfStandardSchema,
   CompareSpec,
   ExprNode,
   FixedDuration,
@@ -29,6 +30,7 @@ import type {
   Schema,
   SemanticModel,
   SemanticTable,
+  StandardSchemaV1Issue,
   SummarizeSpec,
   TableRelation,
   TableSemanticDef,
@@ -89,6 +91,7 @@ import { canonicalText, type PlanNode, type SortKey } from "./plan.ts";
 import { roleDropNote } from "./roles.ts";
 import { catalogSemantics, framePinned, isFrame, localSubquery, subqueryFrame } from "./semantics.ts";
 import { registerRollupOmitted } from "./sql.ts";
+import { adaptSchemaForTarget, checkJsonSchemaTarget, makeStandardProps } from "./standard-schema.ts";
 import { atMost, given, takes } from "./takes.ts";
 import { ANY, isNumeric, nullable, sumType, t, tzName, type RType } from "./types.ts";
 import { duration, fixedDuration } from "./value.ts";
@@ -5218,6 +5221,40 @@ function createModelImpl(source: unknown, overlay?: unknown): SemanticModel<any,
       "SemanticModel.toJsonSchema",
       "1 draft bigintAsString additionalProperties policy table",
       (options?: JsonSchemaOptions): QueryJsonSchema => semanticModelToJsonSchema(describeInternals(internals), options),
+    ),
+    requestSchema: takes(
+      "SemanticModel.requestSchema",
+      1,
+      (policy?: RequestPolicy): ChdfStandardSchema<AnalyticalRequest, ValidatedAnalyticalRequest> => {
+        const buildParamsSchema = (opts: { readonly target: string }): Record<string, unknown> => {
+          const target = checkJsonSchemaTarget(opts);
+          const draft = target === "draft-07" ? "draft-07" : "2020-12";
+          const raw = semanticModelToJsonSchema(describeInternals(internals), {
+            draft,
+            ...(policy !== undefined ? { policy } : {}),
+          }).parameters as unknown as Record<string, unknown>;
+          return adaptSchemaForTarget(raw, target);
+        };
+        const std = makeStandardProps<AnalyticalRequest, ValidatedAnalyticalRequest>(
+          (raw: unknown) => {
+            const res = safeValidateRequestImpl(internals, raw, policy);
+            if (res.ok) return { value: res.value };
+            const issues: StandardSchemaV1Issue[] = res.errors.map((err) => {
+              const parts = err.path
+                ? err.path
+                    .split(/\.|\[(\d+)\]/)
+                    .filter((seg): seg is string => Boolean(seg))
+                    .map((seg) => (/^\d+$/.test(seg) ? Number(seg) : seg))
+                : [];
+              return parts.length ? { message: err.message, path: parts } : { message: err.message };
+            });
+            return { issues };
+          },
+          buildParamsSchema,
+          buildParamsSchema,
+        );
+        return Object.freeze({ "~standard": std });
+      },
     ),
     describe: takes("SemanticModel.describe", 0, () => describeInternals(internals)),
     toOverlay: takes("SemanticModel.toOverlay", 0, () => serializeInternals(internals)),

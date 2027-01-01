@@ -1,0 +1,17 @@
+-- types-standard-schema-wave-f1: Which completed CI runs satisfy a Standard Schema v1.1-validated semantic request alongside DefinedTable inference and fromStandardSchema()?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .groupBy(workflow: workflow).agg(runs: count(), failed: count().where(conclusion.eq('failure':String)))
+--     .sortBy(workflow.asc())
+-- plan 61a7b5504f7a3d0dafd4060ebde0a44e
+SELECT _chdf_0.`workflow` AS `workflow`, count() AS `runs`, countIf((_chdf_0.`conclusion` = {_chdf_p1:String})) AS `failed` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) GROUP BY _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 String = "failure"
+-- on the fixture:
+--   workflow	runs	failed
+--   ci	6	2
+--   dependabot-updates	2	0
+--   dogfood	2	0

@@ -1839,6 +1839,11 @@ export interface TypeSpec<T extends ValidType = ValidType, N extends boolean = f
   readonly brand?: string;
   /** Returns canonical ClickHouse type text (`this.text`, decision 0233). */
   toString(): string;
+  /** Zero-dependency Standard Schema v1.1 validator and Standard JSON Schema v1 converter (L10, ADR 0243). */
+  readonly "~standard": StandardSchemaV1Props<
+    InlineInputOf<TypeSpec<T, N>>,
+    JsOf<ColType<T, N>>
+  >;
   readonly [dtypeTag]: T;
   readonly [nullTag]: N;
 }
@@ -6916,12 +6921,80 @@ export interface ExecResult {
   readonly invalidatedTables: readonly string[];
 }
 
-/** Row object shape accepted by `Connection.insert()` for a typed schema `S` (decision 0238). */
-export type InsertRowOf<S extends Schema> =
+/** ClickHouse column default expression kind (ADR 0239, 0243). */
+export type ColumnDefaultKind = "DEFAULT" | "MATERIALIZED" | "ALIAS";
+
+/** Default metadata map passed to `defineTable({ columns, defaults })` (ADR 0243). */
+export type TableDefaultsSpec<S extends SchemaSpec = SchemaSpec> =
+  Readonly<Partial<Record<keyof S & string, string | { readonly kind: ColumnDefaultKind; readonly expression: string } | ColumnDefaultKind>>>;
+
+type ColDefaultFromMap<K, D> =
+  K extends keyof D
+    ? D[K] extends string
+      ? "DEFAULT"
+      : D[K] extends { readonly kind: infer Kind extends ColumnDefaultKind }
+        ? Kind
+        : D[K] extends ColumnDefaultKind
+          ? D[K]
+          : undefined
+    : undefined;
+
+type EffectiveDefaultKind<C, K, D> =
+  [ColDefaultFromMap<K, D>] extends [undefined]
+    ? (C extends { readonly defaultKind: infer DK extends ColumnDefaultKind } ? DK : undefined)
+    : ColDefaultFromMap<K, D>;
+
+type IsExcludedInsertCol<C, K, D> =
+  [EffectiveDefaultKind<C, K, D>] extends ["MATERIALIZED" | "ALIAS"] ? true : false;
+
+type IsOptionalInsertCol<C extends ColType, K, D> =
+  IsExcludedInsertCol<C, K, D> extends true
+    ? false
+    : C["nullable"] extends true
+      ? true
+      : [EffectiveDefaultKind<C, K, D>] extends ["DEFAULT"]
+        ? true
+        : false;
+
+/** JSON-safe ClickHouse wire scalar matching JSONEachRow / `toSerializableRows({ bigintAsString: "always" })` (ADR 0243). */
+export type WireJs<T extends ValidType> =
+  [T] extends [TAny] ? unknown :
+  T extends TBool ? boolean :
+  T extends TInt<infer W, boolean> ? (W extends 8 | 16 | 32 ? number : string) :
+  T extends TFloat ? number :
+  T extends TDecimal ? string :
+  T extends TStr<infer H, string> ? Suggest<H> :
+  T extends TEnum<infer L> ? L :
+  T extends TDate ? string :
+  T extends TTime ? string :
+  T extends TUuid | TIp ? string :
+  T extends TArray<infer E, infer EN> ? readonly WireOf<ColType<E, EN>>[] :
+  T extends TMap<ValidType, infer MV, infer MVN> ? Readonly<Record<string, WireOf<ColType<MV, MVN>>>> :
+  T extends TJson ? Record<string, unknown> :
+  T extends TTuple<infer Items, infer Fields>
+    ? (Record<string, ColType> extends Fields
+        ? (readonly ColType[] extends Items
+            ? readonly unknown[]
+            : { readonly [K in keyof Items]: Items[K] extends ColType<infer E, infer EN> ? WireJs<E> | (EN extends true ? null : never) : unknown })
+        : { readonly [K in keyof Fields]: Fields[K] extends ColType<infer E, infer EN> ? WireJs<E> | (EN extends true ? null : never) : unknown })
+    :
+  T extends TOpaque ? unknown :
+  unknown;
+
+/** Wire representation of a single column type (ADR 0243). */
+export type WireOf<C extends ColType> = WireJs<C["dtype"]> | (C["nullable"] extends true ? null : never);
+
+/** Wire row shape for a typed schema `S` (ADR 0243). */
+export type WireRowOf<S extends Schema> = {
+  readonly [K in keyof S]: WireOf<S[K]>;
+};
+
+/** Row object shape accepted by `Connection.insert()` for a typed schema `S`, honoring optional column default metadata `D` or per-column `defaultKind` (decisions 0238, 0243). */
+export type InsertRowOf<S extends Schema, D = {}> =
   string extends keyof S
     ? Readonly<Record<string, unknown>>
-    : { readonly [K in keyof S as S[K]["nullable"] extends true ? never : K]: JsOf<S[K]> } &
-      { readonly [K in keyof S as S[K]["nullable"] extends true ? K : never]?: JsOf<S[K]> | undefined };
+    : { readonly [K in keyof S as IsExcludedInsertCol<S[K], K, D> extends true ? never : IsOptionalInsertCol<S[K], K, D> extends true ? never : K]: JsOf<S[K]> } &
+      { readonly [K in keyof S as IsExcludedInsertCol<S[K], K, D> extends true ? never : IsOptionalInsertCol<S[K], K, D> extends true ? K : never]?: JsOf<S[K]> | undefined };
 
 /** Payload accepted by `Connection.insert()` (decision 0238). */
 export type InsertData<S extends Schema = DynamicSchema> =
@@ -7549,6 +7622,25 @@ export type SealedQueriesMap = {
   readonly [alias: string]: SealedQuerySpec;
 };
 
+type InferSealedQueryEntry<V> =
+  V extends SealedQuerySpec
+    ? V
+    : V extends Frame<infer S, any, any>
+      ? { readonly params: Readonly<Record<string, BindValue>>; readonly row: 0 extends 1 & S ? DynamicSchema : S }
+      : V extends (...args: any[]) => Frame<infer S, any, any>
+        ? { readonly params: Readonly<Record<string, BindValue>>; readonly row: 0 extends 1 & S ? DynamicSchema : S }
+        : V extends {
+              readonly query: Frame<infer S, any, any> | ((...args: any[]) => Frame<infer S, any, any>);
+              readonly params: infer P extends Readonly<Record<string, BindValue>>;
+            }
+          ? { readonly params: P; readonly row: 0 extends 1 & S ? DynamicSchema : S }
+          : { readonly params: Readonly<Record<string, BindValue>>; readonly row: DynamicSchema };
+
+/** Zero-codegen monorepo helper mapping a record of `Frame`, `SealableQuery` factory functions, or `SealedQuerySpec` entries into a `SealedQueriesMap` (ADR 0243). */
+export type InferSealedQueries<Q extends Readonly<Record<string, unknown>>> = {
+  readonly [K in keyof Q & string]: InferSealedQueryEntry<Q[K]>;
+};
+
 /** Untyped fallback manifest shape preserving dynamic `SealedClient` compatibility when no manifest type argument is supplied. */
 export type DynamicSealedQueries = {
   readonly [alias: string]: {
@@ -7558,7 +7650,8 @@ export type DynamicSealedQueries = {
   };
 };
 
-type SealedOptionalAliases<M extends SealedQueriesMap> = {
+/** Query aliases in `M` whose parameter object has no required properties. */
+export type SealedOptionalAliases<M extends SealedQueriesMap> = {
   [K in keyof M & string]: {} extends M[K]["params"] ? K : never;
 }[keyof M & string];
 
@@ -7588,7 +7681,7 @@ type SealedOptionRow<Q extends SealedQuerySpec, P extends string> =
       : DynamicSchema
     : DynamicSchema;
 
-/** Compiler-free runtime client over a verified `SealManifest` (`chdf/sealed`, decisions 0083, 0170, 0185). */
+/** Compiler-free runtime client over a verified `SealManifest` (`chdf/sealed`, decisions 0083, 0170, 0185, 0243). */
 export interface SealedClient<M extends SealedQueriesMap = DynamicSealedQueries> {
   readonly manifest: SealManifest;
   readonly queries: Readonly<Record<string, SealedEntry>>;
@@ -7657,6 +7750,8 @@ export interface SealedClient<M extends SealedQueriesMap = DynamicSealedQueries>
     params: SealedOptionParams<M[K], P>,
     options?: ExecOptions,
   ): Promise<Table<SealedOptionRow<M[K], P>>>;
+  /** Zero-dependency Standard Schema v1.1 validator and JSON Schema converter for a sealed query's client parameters (L10, ADR 0243). */
+  paramSchema<K extends keyof M & string>(aliasOrHash: K): ChdfStandardSchema<M[K]["params"], M[K]["params"]>;
   /** Async disposal (`await using client = createSealedClient(...)`), clearing cache and closing any closable transport (decision 0186). */
   [Symbol.asyncDispose](): Promise<void>;
 }
@@ -9587,6 +9682,8 @@ export interface SemanticModel<C extends CatalogTypes = CatalogTypes, Sem = Sema
   validateRequest(raw: unknown, policy?: RequestPolicy): ValidatedAnalyticalRequest;
   safeValidateRequest(raw: unknown, policy?: RequestPolicy): SafeValidateResult;
   toJsonSchema(options?: JsonSchemaOptions): QueryJsonSchema;
+  /** Zero-dependency Standard Schema v1.1 validator and JSON Schema converter for `AnalyticalRequest` inputs under optional `policy` (L10, L11, ADR 0243). */
+  requestSchema(policy?: RequestPolicy): ChdfStandardSchema<AnalyticalRequest, ValidatedAnalyticalRequest>;
   describe(): ModelDescription;
   toOverlay(): readonly TableSemanticsOverlay[];
 }
@@ -9879,7 +9976,7 @@ export type SealedQueryKey =
   | readonly ["chdf", "sealed", string, Readonly<Record<string, unknown>>];
 
 /** Additional query options passed through to TanStack Query v5 / SWR descriptors. */
-export interface SealedQueryOptionsExtras<TTable extends Table = Table> {
+export interface SealedQueryOptionsExtras<TTable extends AnyTable = Table> {
   readonly execOptions?: ExecOptions;
   readonly staleTime?: number;
   readonly gcTime?: number;
@@ -9892,13 +9989,13 @@ export interface SealedQueryOptionsExtras<TTable extends Table = Table> {
 }
 
 /** Structural descriptor compatible with `@tanstack/react-query` v5 `queryOptions()` and SWR. */
-export interface SealedQueryOptions<TTable extends Table = Table> {
+export interface SealedQueryOptions<TTable extends AnyTable = Table> {
   readonly queryKey: SealedQueryKey;
   readonly queryFn: (ctx?: { readonly signal?: AbortSignal }) => Promise<TTable>;
   readonly [key: string]: unknown;
 }
 
-/** Configuration for `sealedInfiniteQueryOptions()`. */
+/** Configuration for untyped `sealedInfiniteQueryOptions()`. */
 export interface SealedInfiniteQueryConfig {
   readonly params?: Readonly<Record<string, BindValue>>;
   readonly cursorKeys: readonly [string, ...string[]] | readonly string[];
@@ -9906,8 +10003,19 @@ export interface SealedInfiniteQueryConfig {
   readonly initialPageParam?: string | null;
 }
 
+/** Typed configuration for `sealedInfiniteQueryOptions()` over a `SealedClient<M>` (ADR 0243). */
+export interface SealedTypedInfiniteQueryConfig<
+  TParams extends Readonly<Record<string, BindValue>>,
+  TRow extends Schema,
+> {
+  readonly params?: Partial<TParams>;
+  readonly cursorKeys: readonly [keyof TRow & string, ...(keyof TRow & string)[]] | readonly (keyof TRow & string)[];
+  readonly mapCursorParams: (cursor: string | null) => Partial<TParams> | undefined;
+  readonly initialPageParam?: string | null;
+}
+
 /** Structural descriptor compatible with `@tanstack/react-query` v5 `infiniteQueryOptions()`. */
-export interface SealedInfiniteQueryOptions<TTable extends Table = Table> {
+export interface SealedInfiniteQueryOptions<TTable extends AnyTable = Table> {
   readonly queryKey: readonly ["chdf", "sealed", "infinite", string] | readonly ["chdf", "sealed", "infinite", string, Readonly<Record<string, unknown>>];
   readonly initialPageParam: string | null;
   readonly queryFn: (ctx?: { readonly pageParam?: string | null; readonly signal?: AbortSignal }) => Promise<TTable>;
@@ -9919,7 +10027,7 @@ export interface SealedInfiniteQueryOptions<TTable extends Table = Table> {
 export type SealedResourceStatus = "pending" | "fulfilled" | "rejected";
 
 /** Lazy, L10-pure Suspense / React 19 `use()` resource wrapper over a `SealedClient`. */
-export interface SealedResource<TTable extends Table = Table> {
+export interface SealedResource<TTable extends AnyTable = Table> {
   readonly queryKey: SealedQueryKey;
   readonly promise: Promise<TTable>;
   preload(): Promise<TTable>;
@@ -9927,3 +10035,135 @@ export interface SealedResource<TTable extends Table = Table> {
   status(): SealedResourceStatus;
   reset(): void;
 }
+
+// ============================================================================
+// 12. Standard Schema v1.1 & Standard JSON Schema v1 (ADR 0243)
+// ============================================================================
+
+/** One validation failure returned by a Standard Schema v1.1 `validate()` call. */
+export interface StandardSchemaV1Issue {
+  readonly message: string;
+  readonly path?: readonly (PropertyKey | { readonly key: PropertyKey })[];
+}
+
+/** Result returned by a synchronous Standard Schema v1.1 `validate()` call. */
+export type StandardSchemaV1Result<Output> =
+  | { readonly value: Output; readonly issues?: undefined }
+  | { readonly issues: readonly StandardSchemaV1Issue[] };
+
+/** JSON Schema target identifier understood by Standard JSON Schema v1 (`~standard.jsonSchema`). */
+export type StandardJsonSchemaTarget = "draft-2020-12" | "draft-07" | "openapi-3.0" | (string & {});
+
+/** Options passed to `~standard.jsonSchema.input()` / `.output()`. */
+export interface StandardJsonSchemaOptions {
+  readonly target: StandardJsonSchemaTarget;
+  readonly libraryOptions?: Readonly<Record<string, unknown>>;
+}
+
+/** Standard JSON Schema v1 converter hooks (`~standard.jsonSchema`). */
+export interface StandardJsonSchemaV1Props {
+  readonly input: (options: StandardJsonSchemaOptions) => Record<string, unknown>;
+  readonly output: (options: StandardJsonSchemaOptions) => Record<string, unknown>;
+}
+
+/** Synchronous, L10-pure Standard Schema v1.1 metadata object emitted by chdf. */
+export interface StandardSchemaV1Props<Input = unknown, Output = Input> {
+  readonly version: 1;
+  readonly vendor: "chdf";
+  readonly validate: (value: unknown) => StandardSchemaV1Result<Output>;
+  readonly jsonSchema: StandardJsonSchemaV1Props;
+  readonly types?: {
+    readonly input: Input;
+    readonly output: Output;
+  };
+}
+
+/** Structural Standard Schema v1.1 interface matching external validators (Zod, Valibot, ArkType, etc.). */
+export interface StandardSchemaV1<Input = unknown, Output = Input> {
+  readonly "~standard": {
+    readonly version: 1;
+    readonly vendor: string;
+    readonly validate: (value: unknown) => StandardSchemaV1Result<Output> | Promise<StandardSchemaV1Result<Output>>;
+    readonly jsonSchema?: StandardJsonSchemaV1Props;
+    readonly types?: {
+      readonly input: Input;
+      readonly output: Output;
+    };
+  };
+}
+
+/** Structural Standard Schema v1.1 interface guaranteed to expose `~standard.jsonSchema`. */
+export interface StandardJSONSchemaV1<Input = unknown, Output = Input> extends StandardSchemaV1<Input, Output> {
+  readonly "~standard": {
+    readonly version: 1;
+    readonly vendor: string;
+    readonly validate: (value: unknown) => StandardSchemaV1Result<Output> | Promise<StandardSchemaV1Result<Output>>;
+    readonly jsonSchema: StandardJsonSchemaV1Props;
+    readonly types?: {
+      readonly input: Input;
+      readonly output: Output;
+    };
+  };
+}
+
+/** Wrapper exposing a synchronous chdf Standard Schema v1.1 object (`"~standard"`). */
+export interface ChdfStandardSchema<Input = unknown, Output = Input> {
+  readonly "~standard": StandardSchemaV1Props<Input, Output>;
+}
+
+type StandardFieldDtype<T> =
+  [T] extends [never] ? TAny :
+  0 extends 1 & T ? TAny :
+  unknown extends T ? TAny :
+  [T] extends [boolean] ? TBool :
+  [T] extends [bigint] ? TInt<64, true> :
+  [T] extends [number] ? TFloat :
+  [T] extends [string] ? ([string] extends [T] ? TStr : TEnum<T>) :
+  [T] extends [Date | InstantValue] ? TTime :
+  [T] extends [DateValue] ? TDate :
+  [T] extends [DecimalValue] ? TDecimal :
+  [T] extends [readonly (infer E)[]] ? TArray<StandardFieldDtype<NonNullable<E>>, IsNullableValue<E>> :
+  [T] extends [ReadonlyMap<infer K, infer V>] ? TMap<StandardFieldDtype<NonNullable<K>>, StandardFieldDtype<NonNullable<V>>, IsNullableValue<V>> :
+  [T] extends [Readonly<Record<string, unknown>>] ? TJson :
+  TAny;
+
+/** Infer a chdf `TypeSpec` from a TypeScript property value type extracted from a `StandardJSONSchemaV1` schema. */
+export type StandardSchemaToTypeSpec<T> =
+  [T] extends [never] ? TypeSpec<TAny, boolean> :
+  0 extends 1 & T ? TypeSpec<TAny, boolean> :
+  unknown extends T ? TypeSpec<TAny, boolean> :
+  null extends T ? TypeSpec<StandardFieldDtype<Exclude<T, null | undefined>>, true> :
+  undefined extends T ? TypeSpec<StandardFieldDtype<Exclude<T, null | undefined>>, true> :
+  TypeSpec<StandardFieldDtype<T>, false>;
+
+/** Infer a `SchemaSpec` record from a `StandardJSONSchemaV1` object's `input` or `output` type (ADR 0243). */
+export type StandardSchemaSpecOf<
+  S extends StandardJSONSchemaV1<any, any>,
+  IO extends "input" | "output" = "output",
+> =
+  S["~standard"] extends { readonly types?: infer Types }
+    ? IO extends keyof Types
+      ? [Types[IO]] extends [object]
+        ? string extends keyof Types[IO]
+          ? SchemaSpec
+          : { readonly [K in keyof Types[IO] & string]-?: StandardSchemaToTypeSpec<Types[IO][K]> }
+        : SchemaSpec
+      : SchemaSpec
+    : SchemaSpec;
+
+/** Options for `@chdf/chdf` `fromStandardSchema(schema, options?)` (ADR 0243). */
+export interface FromStandardSchemaSpecOptions {
+  /** Prefer `"output"` (default) or `"input"` schema when `~standard.jsonSchema` exposes both. */
+  readonly io?: "input" | "output";
+  /** Map nested object schemas to `t.JSON` instead of named `t.Tuple(...)`. */
+  readonly objectsAsJson?: boolean;
+}
+
+/** Convert any Standard Schema v1.1 object implementing `StandardJSONSchemaV1` into a typed `SchemaSpec` record (`@chdf/chdf`, L10, ADR 0243). */
+export declare function fromStandardSchema<
+  const S extends StandardJSONSchemaV1<any, any>,
+  const IO extends "input" | "output" = "output",
+>(
+  schema: S,
+  options?: FromStandardSchemaSpecOptions & { readonly io?: IO },
+): StandardSchemaSpecOf<S, IO>;

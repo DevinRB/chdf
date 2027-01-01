@@ -365,6 +365,7 @@ export declare const exact: typeof C.exact;
 export declare const formatSql: typeof C.formatSql;
 export declare const encodeCursor: typeof C.encodeCursor;
 export declare const decodeCursor: typeof C.decodeCursor;
+export declare const fromStandardSchema: typeof C.fromStandardSchema;
 export declare function wireParams(compiled: C.CompiledQuery): Readonly<Record<string, unknown>>;
 `,
   );
@@ -451,11 +452,13 @@ export declare const arrowCodec: ArrowCodec;
     `import type * as C from "./contracts.js";
 export type {
   BindValue,
+  ChdfStandardSchema,
   CorsOptions,
   DynamicSealedQueries,
   EndpointSpec,
   EndpointSpecInput,
   EndpointTransportOptions,
+  InferSealedQueries,
   LegacyEndpointSpec,
   LegacySealManifest,
   ManifestSignature,
@@ -477,6 +480,8 @@ export type {
   SealedViewEntry,
   SignManifestAsyncOptions,
   SignManifestOptions,
+  StandardJSONSchemaV1,
+  StandardSchemaV1,
   Transport,
   VerifyManifestOptions,
   VerifyManifestSignatureAsyncOptions,
@@ -1656,11 +1661,16 @@ export declare function executeLlmToolCall(
     `import type {
   CatalogSnapshot,
   Frame,
+  InsertRowOf,
   Roles,
+  RowJs,
   SchemaOfSpec,
   SchemaSpec,
   ScopedRoles,
+  StandardSchemaV1Props,
+  TableDefaultsSpec,
   TableInfo,
+  WireRowOf,
 } from "./contracts.js";
 
 export type TableEngineName =
@@ -1706,7 +1716,10 @@ export interface TableProjectionSpec {
   readonly orderBy: readonly string[];
 }
 
-export interface DefineTableSpec<S extends SchemaSpec = SchemaSpec> {
+export interface DefineTableSpec<
+  S extends SchemaSpec = SchemaSpec,
+  D = TableDefaultsSpec<S>,
+> {
   readonly database: string;
   readonly name: string;
   readonly columns: S;
@@ -1717,7 +1730,7 @@ export interface DefineTableSpec<S extends SchemaSpec = SchemaSpec> {
   readonly sampleBy?: string;
   readonly ttl?: string;
   readonly codecs?: Readonly<Partial<Record<keyof S & string, string>>>;
-  readonly defaults?: Readonly<Partial<Record<keyof S & string, string | TableColumnDefault>>>;
+  readonly defaults?: D & TableDefaultsSpec<S>;
   readonly comments?: Readonly<Partial<Record<keyof S & string, string>>>;
   readonly constraints?: readonly TableConstraintSpec[];
   readonly indexes?: readonly TableSkipIndexSpec[];
@@ -1756,10 +1769,21 @@ export interface ToDdlOptions {
   readonly onCluster?: string;
 }
 
-export interface DefinedTable<S extends SchemaSpec = SchemaSpec> extends Frame<SchemaOfSpec<S>> {
+export interface DefinedTable<
+  S extends SchemaSpec = SchemaSpec,
+  D = {},
+> extends Frame<SchemaOfSpec<S>> {
   readonly database: string;
   readonly table: string;
+  readonly columns: S;
   readonly tableDef: NormalizedTableDef;
+  readonly $inferRow: RowJs<SchemaOfSpec<S>>;
+  readonly $inferInsert: InsertRowOf<SchemaOfSpec<S>, D>;
+  readonly $inferWire: WireRowOf<SchemaOfSpec<S>>;
+  readonly "~standard": StandardSchemaV1Props<
+    InsertRowOf<SchemaOfSpec<S>, D>,
+    RowJs<SchemaOfSpec<S>>
+  >;
   toDDL(options?: ToDdlOptions): string;
   toTableInfo(): TableInfo;
 }
@@ -1872,12 +1896,15 @@ export interface SeedCatalogResult {
   readonly skipped: readonly { readonly name: string; readonly reason: string }[];
 }
 
-export type MigrationInput = CatalogSnapshot | readonly DefinedTable<any>[];
+export type MigrationInput = CatalogSnapshot | readonly DefinedTable<any, any>[];
 
 export declare function mapToLocalEngine(engine: string): string;
-export declare function defineTable<S extends SchemaSpec>(spec: DefineTableSpec<S>): DefinedTable<S>;
+export declare function defineTable<
+  const S extends SchemaSpec,
+  const D = {},
+>(spec: DefineTableSpec<S, D>): DefinedTable<S, D>;
 export declare function snapshotFromTables(
-  tables: readonly DefinedTable<any>[],
+  tables: readonly DefinedTable<any, any>[],
   options?: SnapshotFromTablesOptions,
 ): CatalogSnapshot;
 export declare function snapshotToDdl(snapshot: CatalogSnapshot, options?: SnapshotToDdlOptions): SnapshotDdlPlan;
@@ -1901,14 +1928,18 @@ export declare function seedCatalog(
     `import type {
   BindValue,
   ExecOptions,
+  SealedClient,
   SealedInfiniteQueryConfig,
   SealedInfiniteQueryOptions,
+  SealedOptionalAliases,
+  SealedQueriesMap,
   SealedQueryKey,
   SealedQueryOptions,
   SealedQueryOptionsExtras,
   SealedQueryRunner,
   SealedResource,
   SealedResourceStatus,
+  SealedTypedInfiniteQueryConfig,
   Table,
 } from "./contracts.js";
 
@@ -1921,33 +1952,72 @@ export type {
   SealedQueryRunner,
   SealedResource,
   SealedResourceStatus,
+  SealedTypedInfiniteQueryConfig,
 };
 
-export declare const sealedQueryKey: (
+export declare const sealedQueryKey: <
+  TParams extends Readonly<Record<string, BindValue>> = Readonly<Record<string, BindValue>>,
+>(
   id: string,
-  params?: Readonly<Record<string, BindValue>>,
+  params?: TParams,
 ) => SealedQueryKey;
 
-export declare const sealedQueryOptions: <TTable extends Table = Table>(
-  client: SealedQueryRunner,
-  id: string,
-  params?: Readonly<Record<string, BindValue>>,
-  opts?: SealedQueryOptionsExtras<TTable>,
-) => SealedQueryOptions<TTable>;
+export declare const sealedQueryOptions: {
+  <M extends SealedQueriesMap, K extends SealedOptionalAliases<M>>(
+    client: SealedClient<M>,
+    id: K,
+    params?: M[K]["params"],
+    opts?: SealedQueryOptionsExtras<Table<M[K]["row"]>>,
+  ): SealedQueryOptions<Table<M[K]["row"]>>;
+  <M extends SealedQueriesMap, K extends keyof M & string>(
+    client: SealedClient<M>,
+    id: K,
+    params: M[K]["params"],
+    opts?: SealedQueryOptionsExtras<Table<M[K]["row"]>>,
+  ): SealedQueryOptions<Table<M[K]["row"]>>;
+  <TTable extends Table = Table>(
+    client: SealedQueryRunner & { readonly manifest?: never },
+    id: string,
+    params?: Readonly<Record<string, BindValue>>,
+    opts?: SealedQueryOptionsExtras<TTable>,
+  ): SealedQueryOptions<TTable>;
+};
 
-export declare const sealedInfiniteQueryOptions: <TTable extends Table = Table>(
-  client: SealedQueryRunner,
-  id: string,
-  config: SealedInfiniteQueryConfig,
-  opts?: SealedQueryOptionsExtras<TTable>,
-) => SealedInfiniteQueryOptions<TTable>;
+export declare const sealedInfiniteQueryOptions: {
+  <M extends SealedQueriesMap, K extends keyof M & string>(
+    client: SealedClient<M>,
+    id: K,
+    config: SealedTypedInfiniteQueryConfig<M[K]["params"], M[K]["row"]>,
+    opts?: SealedQueryOptionsExtras<Table<M[K]["row"]>>,
+  ): SealedInfiniteQueryOptions<Table<M[K]["row"]>>;
+  <TTable extends Table = Table>(
+    client: SealedQueryRunner & { readonly manifest?: never },
+    id: string,
+    config: SealedInfiniteQueryConfig,
+    opts?: SealedQueryOptionsExtras<TTable>,
+  ): SealedInfiniteQueryOptions<TTable>;
+};
 
-export declare const createSealedResource: <TTable extends Table = Table>(
-  client: SealedQueryRunner,
-  id: string,
-  params?: Readonly<Record<string, BindValue>>,
-  opts?: { readonly execOptions?: ExecOptions },
-) => SealedResource<TTable>;
+export declare const createSealedResource: {
+  <M extends SealedQueriesMap, K extends SealedOptionalAliases<M>>(
+    client: SealedClient<M>,
+    id: K,
+    params?: M[K]["params"],
+    opts?: { readonly execOptions?: ExecOptions },
+  ): SealedResource<Table<M[K]["row"]>>;
+  <M extends SealedQueriesMap, K extends keyof M & string>(
+    client: SealedClient<M>,
+    id: K,
+    params: M[K]["params"],
+    opts?: { readonly execOptions?: ExecOptions },
+  ): SealedResource<Table<M[K]["row"]>>;
+  <TTable extends Table = Table>(
+    client: SealedQueryRunner & { readonly manifest?: never },
+    id: string,
+    params?: Readonly<Record<string, BindValue>>,
+    opts?: { readonly execOptions?: ExecOptions },
+  ): SealedResource<TTable>;
+};
 `,
   );
 }

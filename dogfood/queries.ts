@@ -8,7 +8,7 @@
 // clock. The report passes one fixed timestamp to every query via `sql({ now })`
 // (either the fixture timestamp or the live run's timestamp).
 
-import { aggFn, ago, agoDate, all, any, coalesce, concat, concatWs, count, createModel, decodeCursor, desc, dictGet, encodeCursor, expr, formatSql, fromRequest, greatest, law, lit, now, ntile, param, rank, rollup, rowNumber, safeValidateRequest, subquery, summarize, t, tableRef, toLocal, validateRequest, when, where, window, windowFunnel, type AnyFrame, type CatalogSnapshot, type TFloat } from "../src/index.ts";
+import { aggFn, ago, agoDate, all, any, coalesce, concat, concatWs, count, createModel, decodeCursor, desc, dictGet, encodeCursor, expr, formatSql, fromRequest, fromStandardSchema as fromStandardSchemaSpec, greatest, law, lit, now, ntile, param, rank, rollup, rowNumber, safeValidateRequest, subquery, summarize, t, tableRef, toLocal, validateRequest, when, where, window, windowFunnel, type AnyFrame, type CatalogSnapshot, type TFloat } from "../src/index.ts";
 import { defineTable, planMigration, snapshotToDdl } from "../src/ddl.ts";
 import { fromArrow, fromCsv, fromJson, fromRows } from "../src/io.ts";
 import { createMcpServer, toLlmTools } from "../src/mcp.ts";
@@ -2041,6 +2041,43 @@ export const questions: readonly Question[] = [
         .sortBy("workflow", "id")
         .after(cursorToken)
         .limit(5);
+    },
+  },
+  {
+    id: "types-standard-schema-wave-f1",
+    asks: "Which completed CI runs satisfy a Standard Schema v1.1-validated semantic request alongside DefinedTable inference and fromStandardSchema()?",
+    // Exercises Wave F1 (#746, ADR 0243): DefinedTable .columns/~standard/$inferInsert, SemanticModel.requestSchema(),
+    // TypeSpec["~standard"], and fromStandardSchema(schema) -> SchemaSpec (L10-pure).
+    frame: () => {
+      const defTbl = defineTable({
+        database: "chdf",
+        name: "runs_f1",
+        columns: {
+          id: t.UInt64,
+          workflow: t.String,
+          duration_s: t.UInt32,
+          note: t.Nullable(t.String),
+        },
+        orderBy: "id",
+        defaults: {
+          duration_s: "0",
+        },
+      });
+      const colOk = defTbl.columns.id["~standard"].validate(1n);
+      const rowOk = defTbl["~standard"].validate({ id: 1n, workflow: "ci" });
+      const reqStd = semantic.requestSchema({ allowTables: ["chdf.runs"] });
+      const reqRes = reqStd["~standard"].validate({
+        from: "chdf.runs",
+        measures: ["runs", "failed"],
+        by: ["workflow"],
+        where: [{ col: "status", op: "eq", value: "completed" }],
+        orderBy: [{ by: "workflow", dir: "asc" }],
+      });
+      const roundTripped = fromStandardSchemaSpec(defTbl);
+      if (colOk.issues || rowOk.issues || reqRes.issues || !("id" in roundTripped)) {
+        throw new Error("Expected Wave F1 Standard Schema v1.1 checks and fromStandardSchema() to succeed.");
+      }
+      return fromRequest(semantic, reqRes.value, { allowTables: ["chdf.runs"] });
     },
   },
 ];

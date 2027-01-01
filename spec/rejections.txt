@@ -366,3 +366,7 @@ TS2345  named + unnamed Tuple union drops field names
 TS2345  named + unnamed Tuple branches in when() drop field names
 TS2769  1-arg lit(null) rejected statically (ADR 0233, S23)
 TS2769  1-arg lit([1, 2]) rejected statically (ADR 0233, S23)
+TS2345  unknown query alias rejected on paramSchema
+TS2322  missing required non-default column sym
+TS2353  MATERIALIZED column excluded from InsertRowOf
+TS2353  ALIAS column excluded from InsertRowOf
