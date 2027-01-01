@@ -522,6 +522,10 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "Table.toHtml": "HTML-escaped notebook preview formatter on Table (§6.3, #708, decision 0233): test/printers.test.ts holds it",
   "LocalFrame.tail": "in-memory trailing row slice over a LocalFrame (§6.3, #708, decision 0233): test/printers.test.ts holds it",
   "SemanticModel.withDerivedMeasures": "semantic model derived-measure layering helper (§4.3, #708, decision 0233): test/model.test.ts holds it",
+  "SealedClient.paramSchema": "Standard Schema v1.1 validator/JSON-Schema view over sealed query parameters (L10, #746, ADR 0243): test/standard-schema.test.ts holds it",
+  "SemanticModel.requestSchema": "Standard Schema v1.1 validator/JSON-Schema view over AnalyticalRequest (L10, #746, ADR 0243): test/standard-schema.test.ts holds it",
+  "TypeSpec.~standard": "lazy Standard Schema v1.1 descriptor attached to TypeSpec (L10, #746, ADR 0243): test/standard-schema.test.ts holds it",
+  fromStandardSchema: "pure Standard Schema v1.1 to SchemaSpec adapter, not a part of a plan (L10, #746, ADR 0243): test/standard-schema.test.ts holds it",
 };
 
 /**
