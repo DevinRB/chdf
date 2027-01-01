@@ -170,6 +170,11 @@
       "types": "./dist/audience.d.ts",
       "import": "./dist/audience.js",
       "default": "./dist/audience.js"
+    },
+    "./lake": {
+      "types": "./dist/lake.d.ts",
+      "import": "./dist/lake.js",
+      "default": "./dist/lake.js"
     }
   },
   "peerDependencies": {
@@ -213,6 +218,7 @@
     "esbuild": "^0.28.2",
     "hyparquet": "^1.35.4",
     "hyparquet-writer": "^0.18.13",
+    "icebird": "^0.10.10",
     "ts-floor": "npm:typescript@5.0.4",
     "typescript": "^7.0.2"
   }

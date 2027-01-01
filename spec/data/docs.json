@@ -2101,6 +2101,16 @@
     "buildMcpAppExplorerHtml": {
       "summary": "Build the zero-network, CSP-strict Tufte-slate MCP Apps explorer HTML.",
       "signature": "buildMcpAppExplorerHtml({ title?, resourceUri?, allowedDrilldownTools?, maxTableRows?, theme?, initialPayload? }?)"
+    },
+    "openIcebergTable": {
+      "summary": "Open an Iceberg v1–v3 table over HTTP Range into a `LocalFrame` with pruning and time travel (`@chdf/chdf/lake`, ADR 0252).",
+      "signature": "openIcebergTable(target, options?)",
+      "example": "const lf = await openIcebergTable(url, { filter: { region: \"US\" } })"
+    },
+    "adaptiveExecute": {
+      "summary": "Run an Iceberg query on the edge within budget or escalate to ClickHouse (`@chdf/chdf/lake`, ADR 0252).",
+      "signature": "adaptiveExecute(target, planOrBuild?, options?)",
+      "example": "const res = await adaptiveExecute(target, (f) => f.limit(10), { connection })"
     }
   }
 }

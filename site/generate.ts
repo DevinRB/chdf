@@ -342,6 +342,13 @@ const SUBPATH_META: Readonly<
     defaultSize: "optional subpath",
     summary: "Zero-dependency audience views (`defineAudienceView`, `renderAudienceHtml`) emitting zero-CDN, CSP-strict Tufte-slate HTML with clickable provenance drawers, plus SSR-safe `<chdf-explore>` Shadow-DOM Custom Element (`defineChdfExploreElement`).",
   },
+  "./lake": {
+    stability: "Experimental",
+    runtime: "Browsers, Edge, Node 22.18+",
+    role: "Pure-JS Apache Iceberg v1–v3 reader & adaptive ClickHouse escalation",
+    defaultSize: "optional subpath",
+    summary: "Pure-JS edge/browser Apache Iceberg v1–v3 engine (`openIcebergTable`, `adaptiveExecute`) over HTTP Range with REST catalog + WebCrypto SigV4 auth, time travel, manifest/partition/row-group pruning, and transparent ClickHouse `icebergS3()`/`s3Tables()` escalation.",
+  },
 };
 
 function parseBudgetBytes(budgetsMd: string): ReadonlyMap<string, number> {

@@ -97,7 +97,7 @@ const rootPkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as 
   readonly exports: Readonly<Record<string, unknown>>;
 };
 const exportKeys = Object.keys(rootPkg.exports).sort();
-assert.equal(exportKeys.length, 25, `Expected 25 exports in package.json, got ${exportKeys.length}`);
+assert.equal(exportKeys.length, 26, `Expected 26 exports in package.json, got ${exportKeys.length}`);
 
 const work = mkdtempSync(join(realpathSync(tmpdir()), "chdf-smoke-tarball-"));
 try {
@@ -339,6 +339,11 @@ assert.equal(typeof audienceMod.renderAudienceHtml, "function");
 assert.equal(typeof audienceMod.defineChdfExploreElement, "function");
 const audView = audienceMod.defineAudienceView({ title: "Smoke", sections: [{ body: "Rev {{metric:q.rev}}" }] });
 assert.ok(audienceMod.renderAudienceHtml(audView, { q: [{ rev: 42 }] }).includes("chdf-provenance"));
+
+// 16. Pure-JS Apache Iceberg edge lakehouse subpath
+const lakeMod = loaded.get("@chdf/chdf/lake");
+assert.equal(typeof lakeMod.openIcebergTable, "function");
+assert.equal(typeof lakeMod.adaptiveExecute, "function");
 
 console.log(JSON.stringify({ subpaths: subpaths.length, chdbOutcome, sqlOk: true, tsPluginOk: true }));
 `,

@@ -45,9 +45,11 @@ Apache License, Version 2.0.
 ---
 
 `@chdf/chdf/parquet` bundles `hyparquet` and `hyparquet-writer` (no `hyparquet-compressors`).
+`@chdf/chdf/lake` bundles `icebird`, `hyparquet`, and `hyparquet-writer` (no `hyparquet-compressors`, aliased to pure-TS `src/compress.ts`).
 
 hyparquet (https://github.com/hyparam/hyparquet) — MIT License
 hyparquet-writer (https://github.com/hyparam/hyparquet-writer) — MIT License
+icebird (https://github.com/hyparam/icebird) — MIT License
 Copyright (c) Hyperparam
 
 Permission is hereby granted, free of charge, to any person obtaining a copy

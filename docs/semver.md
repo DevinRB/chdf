@@ -49,6 +49,7 @@ The following entry points remain **`0.x`-style experimental** in `1.0.0`. Minor
 - **Apache Ossie / Open Semantic Interchange (OSI) converter:** `@chdf/chdf/ossie`
 - **ODCS v3.2 data contracts & vectorized statistical checks:** `@chdf/chdf/contracts`
 - **Provenance-linked audience views & `<chdf-explore>` Web Component:** `@chdf/chdf/audience`
+- **Pure-JS edge/browser Apache Iceberg lakehouse engine:** `@chdf/chdf/lake`
 
 ---
 

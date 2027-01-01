@@ -333,6 +333,7 @@ test("§3.2: chdf/guide exports are isolated from core chdf", () => {
     "./ossie": { types: "./dist/ossie.d.ts", import: "./dist/ossie.js", default: "./dist/ossie.js" },
     "./contracts": { types: "./dist/contracts-odcs.d.ts", import: "./dist/contracts-odcs.js", default: "./dist/contracts-odcs.js" },
     "./audience": { types: "./dist/audience.d.ts", import: "./dist/audience.js", default: "./dist/audience.js" },
+    "./lake": { types: "./dist/lake.d.ts", import: "./dist/lake.js", default: "./dist/lake.js" },
   });
   assert.deepEqual(Object.keys(entry).sort(), ["functionDocs", "guide", "help", "lookupDoc", "searchDocs"]);
   for (const name of ["guide", "functionDocs", "lookupDoc", "searchDocs", "help"]) {
@@ -955,6 +956,7 @@ test("L10 [fixture]: (#622) docs.json fixes head/show/semanticOverlay drift, rem
     ["@chdf/chdf/ossie", "../src/ossie.ts"],
     ["@chdf/chdf/contracts", "../src/contracts-odcs.ts"],
     ["@chdf/chdf/audience", "../src/audience.ts"],
+    ["@chdf/chdf/lake", "../src/lake.ts"],
   ] as const;
   for (const [label, specPath] of subpaths) {
     const mod = (await import(specPath)) as Record<string, unknown>;
