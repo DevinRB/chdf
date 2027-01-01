@@ -307,35 +307,16 @@ test("§3.2: chdf guide CLI prints full guide, function help, and --search match
 
 test("§3.2: chdf/guide exports are isolated from core chdf", () => {
   const exports = (JSON.parse(read("package.json")) as { exports: Record<string, { types: string; import: string; default?: string; require?: string }> }).exports;
-  assert.deepEqual(exports, {
-    ".": { types: "./dist/index.d.ts", import: "./dist/index.js", default: "./dist/index.js" },
-    "./sealed": { types: "./dist/sealed.d.ts", import: "./dist/sealed.js", default: "./dist/sealed.js" },
-    "./arrow": { types: "./dist/arrow.d.ts", import: "./dist/arrow.js", default: "./dist/arrow.js" },
-    "./seal": { types: "./dist/seal.d.ts", import: "./dist/seal.js", default: "./dist/seal.js" },
-    "./guide": { types: "./dist/guide.d.ts", import: "./dist/guide.js", default: "./dist/guide.js" },
-    "./guide/packs": { types: "./dist/guide/packs.d.ts", import: "./dist/guide/packs.js", default: "./dist/guide/packs.js" },
-    "./packs/qf": { types: "./dist/packs/qf.d.ts", import: "./dist/packs/qf.js", default: "./dist/packs/qf.js" },
-    "./packs/otel": { types: "./dist/packs/otel.d.ts", import: "./dist/packs/otel.js", default: "./dist/packs/otel.js" },
-    "./packs/macro": { types: "./dist/packs/macro.d.ts", import: "./dist/packs/macro.js", default: "./dist/packs/macro.js" },
-    "./packs/futures": { types: "./dist/packs/futures.d.ts", import: "./dist/packs/futures.js", default: "./dist/packs/futures.js" },
-    "./packs/analytics": { types: "./dist/packs/analytics.d.ts", import: "./dist/packs/analytics.js", default: "./dist/packs/analytics.js" },
-    "./packs/genai": { types: "./dist/packs/genai.d.ts", import: "./dist/packs/genai.js", default: "./dist/packs/genai.js" },
-    "./packs/ops": { types: "./dist/packs/ops.d.ts", import: "./dist/packs/ops.js", default: "./dist/packs/ops.js" },
-    "./ts-plugin": { types: "./dist/ts-plugin.d.ts", import: "./dist/ts-plugin.js", require: "./dist/ts-plugin.cjs" },
-    "./chdb": { types: "./dist/chdb.d.ts", import: "./dist/chdb.js", default: "./dist/chdb.js" },
-    "./sources": { types: "./dist/sources.d.ts", import: "./dist/sources.js", default: "./dist/sources.js" },
-    "./io": { types: "./dist/io.d.ts", import: "./dist/io.js", default: "./dist/io.js" },
-    "./mcp": { types: "./dist/mcp.d.ts", import: "./dist/mcp.js", default: "./dist/mcp.js" },
-    "./ddl": { types: "./dist/ddl.d.ts", import: "./dist/ddl.js", default: "./dist/ddl.js" },
-    "./react": { types: "./dist/react.d.ts", import: "./dist/react.js", default: "./dist/react.js" },
-    "./parquet": { types: "./dist/parquet.d.ts", import: "./dist/parquet.js", default: "./dist/parquet.js" },
-    "./mosaic": { types: "./dist/mosaic.d.ts", import: "./dist/mosaic.js", default: "./dist/mosaic.js" },
-    "./ossie": { types: "./dist/ossie.d.ts", import: "./dist/ossie.js", default: "./dist/ossie.js" },
-    "./contracts": { types: "./dist/contracts-odcs.d.ts", import: "./dist/contracts-odcs.js", default: "./dist/contracts-odcs.js" },
-    "./audience": { types: "./dist/audience.d.ts", import: "./dist/audience.js", default: "./dist/audience.js" },
-    "./lake": { types: "./dist/lake.d.ts", import: "./dist/lake.js", default: "./dist/lake.js" },
-    "./receipt": { types: "./dist/receipt.d.ts", import: "./dist/receipt.js", default: "./dist/receipt.js" },
-  });
+  const subpaths = file<{ subpaths: readonly { subpath: string; distJs: string; distDts: string; cjsRequire?: string }[] }>("subpaths.json").subpaths;
+  const expectedExports = Object.fromEntries(
+    subpaths.map((sp) => [
+      sp.subpath,
+      sp.cjsRequire
+        ? { types: `./${sp.distDts}`, import: `./${sp.distJs}`, require: `./${sp.cjsRequire}` }
+        : { types: `./${sp.distDts}`, import: `./${sp.distJs}`, default: `./${sp.distJs}` },
+    ]),
+  );
+  assert.deepEqual(exports, expectedExports);
   assert.deepEqual(Object.keys(entry).sort(), ["functionDocs", "guide", "help", "lookupDoc", "searchDocs"]);
   for (const name of ["guide", "functionDocs", "lookupDoc", "searchDocs", "help"]) {
     assert.equal(typeof (entry as Record<string, unknown>)[name], "function");
@@ -939,27 +920,10 @@ test("L10 [fixture]: (#622) docs.json fixes head/show/semanticOverlay drift, rem
   assert.match(docsFile.helpers["createSealedHandler"]!.signature, /cors\?.*cacheableGet\?.*maxBodyBytes\?.*maxResponseBytes\?/);
   assert.match(docsFile.helpers["connectLocal"]!.summary, /\.loadTable\(\)/);
 
-  // 6. Every public runtime export across core, sealed, seal, arrow, guide, guide/packs, chdb, sources, and io resolves in lookupDoc()
-  const subpaths = [
-    ["@chdf/chdf", "../src/index.ts"],
-    ["@chdf/chdf/sealed", "../src/sealed.ts"],
-    ["@chdf/chdf/seal", "../src/seal.ts"],
-    ["@chdf/chdf/arrow", "../src/arrow.ts"],
-    ["@chdf/chdf/guide", "../src/guide.ts"],
-    ["@chdf/chdf/guide/packs", "../src/guide-packs.ts"],
-    ["@chdf/chdf/chdb", "../src/chdb.ts"],
-    ["@chdf/chdf/sources", "../src/sources.ts"],
-    ["@chdf/chdf/io", "../src/io.ts"],
-    ["@chdf/chdf/mcp", "../src/mcp.ts"],
-    ["@chdf/chdf/ddl", "../src/ddl.ts"],
-    ["@chdf/chdf/react", "../src/react.ts"],
-    ["@chdf/chdf/mosaic", "../src/mosaic.ts"],
-    ["@chdf/chdf/ossie", "../src/ossie.ts"],
-    ["@chdf/chdf/contracts", "../src/contracts-odcs.ts"],
-    ["@chdf/chdf/audience", "../src/audience.ts"],
-    ["@chdf/chdf/lake", "../src/lake.ts"],
-    ["@chdf/chdf/receipt", "../src/receipt.ts"],
-  ] as const;
+  // 6. Every public runtime export across documented core/runtime subpaths resolves in lookupDoc()
+  const subpaths = file<{ subpaths: readonly { subpath: string; importPath: string; src: string; kind: string }[] }>("subpaths.json")
+    .subpaths.filter((sp) => sp.kind !== "pack" && sp.subpath !== "./ts-plugin" && sp.subpath !== "./parquet")
+    .map((sp) => [sp.importPath, `../${sp.src}`] as const);
   for (const [label, specPath] of subpaths) {
     const mod = (await import(specPath)) as Record<string, unknown>;
     const missing = Object.keys(mod).filter((name) => lookupDoc(name).length === 0);
@@ -1063,30 +1027,13 @@ test("L10 [fixture]: (#734, decision 0241) guide(), lookupDoc(), searchDocs(), a
   assert.match(docsFile.helpers["seedCatalog"]!.summary, /localConn\.seedCatalog/);
 });
 
-test("L10 [fixture]: guide() Subpaths & CLI and Interactive Console sections list all 27 subpaths, all 26 CLI commands, and Playground DevTools helpers", () => {
+test("L10 [fixture]: guide() Subpaths & CLI and Interactive Console sections list all subpaths in subpaths.json, all 26 CLI commands, and Playground DevTools helpers", () => {
   const subpathsCli = under("Subpaths & CLI").join("\n");
+  const manifest = file<{ subpaths: readonly { importPath: string; kind: string; pack?: string }[] }>("subpaths.json").subpaths;
+  const packToken = `@chdf/chdf/packs/{${manifest.filter((s) => s.kind === "pack").map((s) => s.pack).join(",")}}`;
   for (const token of [
-    "@chdf/chdf",
-    "@chdf/chdf/sealed",
-    "@chdf/chdf/arrow",
-    "@chdf/chdf/seal",
-    "@chdf/chdf/guide",
-    "@chdf/chdf/guide/packs",
-    "@chdf/chdf/packs/{qf,macro,futures,otel,analytics,genai,ops}",
-    "@chdf/chdf/mcp",
-    "@chdf/chdf/ddl",
-    "@chdf/chdf/react",
-    "@chdf/chdf/mosaic",
-    "@chdf/chdf/parquet",
-    "@chdf/chdf/lake",
-    "@chdf/chdf/ossie",
-    "@chdf/chdf/contracts",
-    "@chdf/chdf/audience",
-    "@chdf/chdf/receipt",
-    "@chdf/chdf/chdb",
-    "@chdf/chdf/sources",
-    "@chdf/chdf/io",
-    "@chdf/chdf/ts-plugin",
+    ...manifest.filter((s) => s.kind !== "pack").map((s) => s.importPath),
+    packToken,
     "init",
     "eval",
     "pull --module catalog.ts",

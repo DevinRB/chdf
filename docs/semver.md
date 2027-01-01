@@ -85,8 +85,8 @@ Because sealed hashes intentionally track exact server SQL (`spec/spec.md` §12.
 
 ### Module formats (ESM & CommonJS)
 
-- **ESM (`import`):** All 20 entry points in [`package.json`](../package.json) expose `"types"` and `"import"` conditions (`"type": "module"`).
-- **CommonJS (`require()` on Node `>= 22.18`):** All 19 ESM entry points have zero top-level `await` and expose a `"default"` condition beside `"import"` (and `@chdf/chdf/ts-plugin` also ships `"require": "./dist/ts-plugin.cjs"`), so `require("@chdf/chdf")`, `require("@chdf/chdf/sealed")`, and all subpath exports load synchronously in CommonJS on Node `>= 22.18` (checked with TypeScript `>= 5.8` `"module": "NodeNext"` and TypeScript 7 `"module": "NodeNext"` or `"CommonJS"`).
+- **ESM (`import`):** Every entry point in [`package.json`](../package.json) (enumerated in [`spec/data/subpaths.json`](../spec/data/subpaths.json)) exposes `"types"` and `"import"` conditions (`"type": "module"`).
+- **CommonJS (`require()` on Node `>= 22.18`):** Every ESM entry point except `@chdf/chdf/ts-plugin` has zero top-level `await` and exposes a `"default"` condition beside `"import"` (and `@chdf/chdf/ts-plugin` also ships `"require": "./dist/ts-plugin.cjs"`), so `require("@chdf/chdf")`, `require("@chdf/chdf/sealed")`, and all subpath exports load synchronously in CommonJS on Node `>= 22.18` (checked with TypeScript `>= 5.8` `"module": "NodeNext"` and TypeScript 7 `"module": "NodeNext"` or `"CommonJS"`).
 - **Universal fallback (`await import(...)`):** Dynamic `await import("@chdf/chdf")` / `await import("@chdf/chdf/sealed")` works across all CommonJS Node environments and older TypeScript configurations (`< 5.8` or `"moduleResolution": "node16"`).
 
 ---
@@ -94,6 +94,6 @@ Because sealed hashes intentionally track exact server SQL (`spec/spec.md` §12.
 ## Deprecation policy
 
 1. **Marking:** Any deprecated API, option, CLI flag, or entry point receives a `@deprecated` JSDoc tag specifying the replacement and earliest removal version, paired with a runtime or static notice where appropriate (for example, a CLI `stderr` warning or compiler advisory).
-2. **Pre-1.0 (`0.x`) and Experimental subpaths:** Deprecated items remain functional for at least **one minor release** (`0.y.0` → `0.(y+1).0`) before removal. Experimental subpaths (`packs/*`, `chdb`, `sources`, `ts-plugin`, `mcp`, `ddl`, `react`) retain this one-minor-release deprecation window during `1.x`.
+2. **Pre-1.0 (`0.x`) and Experimental subpaths:** Deprecated items remain functional for at least **one minor release** (`0.y.0` → `0.(y+1).0`) before removal. Experimental subpaths (listed under **Experimental** above and in [`spec/data/subpaths.json`](../spec/data/subpaths.json)) retain this one-minor-release deprecation window during `1.x`.
 3. **Post-1.0 (`>= 1.0.0`) Stable surfaces:** Deprecated stable APIs, CLI flags, `ErrorCode` values, and contract types remain functional for the remainder of the current major release line and are removed no earlier than the **next major release** (`(X+1).0.0`).
 4. **Security exceptions:** If preserving a deprecated behavior creates an unmitigable security vulnerability (documented in [`SECURITY.md`](../SECURITY.md)), a patch release may restrict or fail-closed that behavior immediately with a security advisory.

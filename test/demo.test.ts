@@ -40,33 +40,15 @@ import { defaultCapabilities } from "../src/probe.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 
-const REQUIRED_DIST_DTS = [
-  "contracts.d.ts",
-  "index.d.ts",
-  "arrow.d.ts",
-  "audience.d.ts",
-  "contracts-odcs.d.ts",
-  "ddl.d.ts",
-  "io.d.ts",
-  "lake.d.ts",
-  "mcp.d.ts",
-  "mosaic.d.ts",
-  "ossie.d.ts",
-  "parquet.d.ts",
-  "packs/qf.d.ts",
-  "packs/otel.d.ts",
-  "packs/macro.d.ts",
-  "packs/futures.d.ts",
-  "packs/analytics.d.ts",
-  "packs/genai.d.ts",
-  "packs/ops.d.ts",
-  "react.d.ts",
-  "seal.d.ts",
-  "sealed.d.ts",
-  "sources.d.ts",
-  "guide.d.ts",
-  "guide/packs.d.ts",
-] as const;
+const SUBPATHS_DEMO_DTS = (
+  JSON.parse(readFileSync(join(import.meta.dirname, "..", "spec", "data", "subpaths.json"), "utf8")) as {
+    readonly subpaths: readonly { readonly distDts: string; readonly demo: boolean }[];
+  }
+).subpaths
+  .filter((sp) => sp.demo)
+  .map((sp) => sp.distDts.replace(/^dist\//, ""));
+
+const REQUIRED_DIST_DTS: readonly string[] = ["contracts.d.ts", ...SUBPATHS_DEMO_DTS];
 
 function makeTestCatalog() {
   const baseCols = [

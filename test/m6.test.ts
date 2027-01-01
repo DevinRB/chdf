@@ -15,6 +15,12 @@ const root = new URL("../", import.meta.url);
 const rootDir = resolve(import.meta.dirname, "..");
 const read = (path: string): string => readFileSync(new URL(path, root), "utf8");
 
+const SUBPATHS_MANIFEST = (
+  JSON.parse(read("spec/data/subpaths.json")) as {
+    readonly subpaths: readonly { readonly subpath: string; readonly importPath: string; readonly pack?: string; readonly kind: string }[];
+  }
+).subpaths;
+
 test("L17 [fixture]: docs/semver.md is published, linked from README/CHANGELOG/spec, and classifies every package.json export", () => {
   const semver = read("docs/semver.md");
   const pkg = JSON.parse(read("package.json")) as { exports: Record<string, unknown>; engines: { node: string } };
@@ -27,7 +33,7 @@ test("L17 [fixture]: docs/semver.md is published, linked from README/CHANGELOG/s
   assert.match(spec, /docs\/semver\.md/);
 
   const exportKeys = Object.keys(pkg.exports);
-  assert.equal(exportKeys.length, 27);
+  assert.deepEqual([...exportKeys].sort(), SUBPATHS_MANIFEST.map((s) => s.subpath).sort());
   for (const key of exportKeys) {
     const pkgSubpath = key === "." ? "@chdf/chdf" : `@chdf/chdf/${key.slice(2)}`;
     assert.ok(semver.includes(`\`${pkgSubpath}\``), `docs/semver.md must classify ${pkgSubpath}`);
@@ -73,7 +79,7 @@ test("L18 [fixture]: SECURITY.md defines active supported versions, reporting SL
   }
 });
 
-test("L19 [fixture]: VitePress docs generator and build cover all 27 subpaths, 7 packs, and every code in spec/data/errors.json", async () => {
+test("L19 [fixture]: VitePress docs generator and build cover all subpaths in subpaths.json, all packs, and every code in spec/data/errors.json", async () => {
   const pkg = JSON.parse(read("package.json")) as { exports: Record<string, { types: string }> };
   const errorsFile = JSON.parse(read("spec/data/errors.json")) as {
     codes: Record<string, { when: string; fix: string }>;
@@ -97,7 +103,7 @@ test("L19 [fixture]: VitePress docs generator and build cover all 27 subpaths, 7
 
   const res = await generateDocs();
   assert.equal(res.subpaths.length, Object.keys(pkg.exports).length);
-  assert.equal(res.subpaths.length, 27);
+  assert.equal(res.subpaths.length, SUBPATHS_MANIFEST.length);
   assert.deepEqual(res.packNames, ["qf", "macro", "futures", "otel", "analytics", "genai", "ops"]);
 
   const allCodes = Object.keys(errorsFile.codes);

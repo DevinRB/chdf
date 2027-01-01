@@ -1003,8 +1003,12 @@ export interface PackDocsFile {
   readonly packs: Readonly<Record<string, HelperDocEntry>>;
 }
 
-/** Verify every optional subpath pack entry in spec/data/pack-docs.json has a sentence summary and signature. */
-export function packDocsProblems(file: PackDocsFile): string[] {
+/** Verify every optional subpath pack entry in spec/data/pack-docs.json has a sentence summary, signature, and 1:1 export parity with src/packs/*.ts. */
+export function packDocsProblems(
+  file: PackDocsFile,
+  subpathsFile?: SubpathsFile,
+  readSrc?: (relPath: string) => string,
+): string[] {
   const problems: string[] = [];
   const bucket = file?.packs;
   if (!bucket || typeof bucket !== "object" || Object.keys(bucket).length === 0) {
@@ -1017,6 +1021,183 @@ export function packDocsProblems(file: PackDocsFile): string[] {
     }
     if (typeof entry.signature !== "string" || !entry.signature.trim()) {
       problems.push(`pack-docs.json: packs.${key} needs a signature`);
+    }
+  }
+  if (subpathsFile && readSrc) {
+    const expected = new Set<string>();
+    const hasMod = (node: ts.HasModifiers, kind: ts.SyntaxKind): boolean =>
+      Boolean(ts.getModifiers(node)?.some((m) => m.kind === kind));
+    for (const sp of subpathsFile.subpaths) {
+      if (sp.kind !== "pack" || !sp.pack) continue;
+      const src = readSrc(sp.src);
+      const sf = ts.createSourceFile(sp.src, src, ts.ScriptTarget.Latest, true);
+      for (const st of sf.statements) {
+        if (ts.isVariableStatement(st) && hasMod(st, ts.SyntaxKind.ExportKeyword)) {
+          for (const d of st.declarationList.declarations) {
+            if (ts.isIdentifier(d.name) && d.name.text !== sp.pack) expected.add(`${sp.pack}.${d.name.text}`);
+          }
+        } else if ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st)) && hasMod(st, ts.SyntaxKind.ExportKeyword) && st.name) {
+          if (st.name.text !== sp.pack) expected.add(`${sp.pack}.${st.name.text}`);
+        } else if (ts.isExportDeclaration(st) && !st.isTypeOnly && st.exportClause && ts.isNamedExports(st.exportClause)) {
+          for (const el of st.exportClause.elements) {
+            if (!el.isTypeOnly && el.name.text !== sp.pack) expected.add(`${sp.pack}.${el.name.text}`);
+          }
+        }
+      }
+    }
+    for (const key of [...expected].sort()) {
+      if (!(key in bucket)) problems.push(`pack-docs.json: missing entry for pack export ${key}`);
+    }
+    for (const key of Object.keys(bucket).sort()) {
+      if (!expected.has(key)) problems.push(`pack-docs.json: unknown entry ${key} not exported by src/packs/*.ts`);
+    }
+  }
+  return problems;
+}
+
+// ---- subpaths.json (single-source package.json exports manifest, ADR 0259) --
+
+export interface SubpathEntry {
+  readonly subpath: string;
+  readonly importPath: string;
+  readonly pack?: string;
+  readonly src: string;
+  readonly distJs: string;
+  readonly distDts: string;
+  readonly cjsRequire?: string;
+  readonly tier: "stable" | "experimental";
+  readonly kind: "core" | "pack" | "integration";
+  readonly runtime: string;
+  readonly role: string;
+  readonly budgetKey?: string;
+  readonly defaultSize?: string;
+  readonly demo: boolean;
+  readonly demoAliases?: readonly string[];
+  readonly isolation: readonly string[];
+  readonly summary: string;
+}
+
+export interface SubpathsFile {
+  readonly source: string;
+  readonly subpaths: readonly SubpathEntry[];
+}
+
+interface PackageExportsShape {
+  readonly exports?: Readonly<Record<string, { readonly types?: string; readonly import?: string; readonly default?: string; readonly require?: string }>>;
+}
+
+function expandGuideSubpathToken(token: string): string[] {
+  const m = /^(.*)\{([^}]+)\}(.*)$/.exec(token);
+  if (!m) return [token];
+  return m[2]!.split(",").map((part) => `${m[1]!}${part.trim()}${m[3]!}`);
+}
+
+/** Verify spec/data/subpaths.json agrees 1:1 with package.json exports, docs/semver.md tiers, and src/guide.ts listings. */
+export function subpathsProblems(
+  subpathsFile: SubpathsFile,
+  pkgText: string,
+  semverMd: string,
+  guideSrc: string,
+): string[] {
+  const problems: string[] = [];
+  if (!subpathsFile || !Array.isArray(subpathsFile.subpaths) || subpathsFile.subpaths.length === 0) {
+    return ["subpaths.json: missing non-empty subpaths array"];
+  }
+  const pkg = JSON.parse(pkgText) as PackageExportsShape;
+  const exportsMap = pkg.exports ?? {};
+  const bySubpath = new Map<string, SubpathEntry>();
+  const importPaths = new Set<string>();
+  let packCount = 0;
+
+  for (const sp of subpathsFile.subpaths) {
+    if (bySubpath.has(sp.subpath)) {
+      problems.push(`subpaths.json: duplicate subpath ${sp.subpath}`);
+      continue;
+    }
+    bySubpath.set(sp.subpath, sp);
+    const expectedImportPath = sp.subpath === "." ? "@chdf/chdf" : `@chdf/chdf/${sp.subpath.slice(2)}`;
+    if (sp.importPath !== expectedImportPath) {
+      problems.push(`subpaths.json: ${sp.subpath} importPath is ${sp.importPath}, expected ${expectedImportPath}`);
+    }
+    importPaths.add(sp.importPath);
+    if (sp.kind === "pack") {
+      packCount++;
+      if (!sp.pack) problems.push(`subpaths.json: pack subpath ${sp.subpath} is missing "pack" name`);
+    }
+    if (sp.tier !== "stable" && sp.tier !== "experimental") {
+      problems.push(`subpaths.json: ${sp.subpath} has invalid tier ${String(sp.tier)}`);
+    }
+    if (sp.kind !== "core" && sp.kind !== "pack" && sp.kind !== "integration") {
+      problems.push(`subpaths.json: ${sp.subpath} has invalid kind ${String(sp.kind)}`);
+    }
+    if (!sp.summary || !/\S.*\.$/.test(sp.summary)) {
+      problems.push(`subpaths.json: ${sp.subpath} summary must end with a period`);
+    }
+    const exp = exportsMap[sp.subpath];
+    if (!exp) {
+      problems.push(`subpaths.json: ${sp.subpath} is missing from package.json exports`);
+    } else {
+      const wantImport = `./${sp.distJs}`;
+      const wantTypes = `./${sp.distDts}`;
+      if (exp.import !== wantImport) problems.push(`subpaths.json: ${sp.subpath} distJs (${wantImport}) != package.json import (${String(exp.import)})`);
+      if (exp.types !== wantTypes) problems.push(`subpaths.json: ${sp.subpath} distDts (${wantTypes}) != package.json types (${String(exp.types)})`);
+      if (sp.cjsRequire) {
+        const wantReq = `./${sp.cjsRequire}`;
+        if (exp.require !== wantReq) problems.push(`subpaths.json: ${sp.subpath} cjsRequire (${wantReq}) != package.json require (${String(exp.require)})`);
+      } else {
+        if (exp.require !== undefined) problems.push(`subpaths.json: ${sp.subpath} has package.json require (${exp.require}) but no cjsRequire in subpaths.json`);
+        if (exp.default !== wantImport) problems.push(`subpaths.json: ${sp.subpath} default (${String(exp.default)}) must equal import (${wantImport})`);
+      }
+    }
+  }
+  for (const key of Object.keys(exportsMap)) {
+    if (!bySubpath.has(key)) problems.push(`package.json: export ${key} is missing from spec/data/subpaths.json`);
+  }
+
+  // docs/semver.md stability tiers
+  const stableStart = semverMd.indexOf("### Stable");
+  const expStart = semverMd.indexOf("### Experimental");
+  const expEnd = expStart >= 0 ? semverMd.indexOf("\n---", expStart) : -1;
+  if (stableStart < 0 || expStart < 0 || expEnd < 0 || expStart <= stableStart) {
+    problems.push("docs/semver.md: could not locate ### Stable and ### Experimental sections");
+  } else {
+    const stableSec = semverMd.slice(stableStart, expStart);
+    const expSec = semverMd.slice(expStart, expEnd);
+    for (const sp of subpathsFile.subpaths) {
+      const needle = `\`${sp.importPath}\``;
+      const inStable = stableSec.includes(needle);
+      const inExp = expSec.includes(needle);
+      if (sp.tier === "stable") {
+        if (!inStable) problems.push(`docs/semver.md: stable subpath ${sp.importPath} missing from ### Stable section`);
+        if (inExp) problems.push(`docs/semver.md: stable subpath ${sp.importPath} must not appear in ### Experimental section`);
+      } else {
+        if (!inExp) problems.push(`docs/semver.md: experimental subpath ${sp.importPath} missing from ### Experimental section`);
+        if (inStable) problems.push(`docs/semver.md: experimental subpath ${sp.importPath} must not appear in ### Stable section`);
+      }
+    }
+  }
+
+  // src/guide.ts Subpaths & CLI listing (zero bytes added to dist/guide.js)
+  const guideLines = guideSrc.split("\n");
+  const relevantLines = guideLines.filter((l) => /"(?:Core & runtime:|Optional packs \(|Integrations & edge:)/.test(l));
+  if (relevantLines.length !== 3) {
+    problems.push(`src/guide.ts: expected 3 subpath listing lines in ## Subpaths & CLI, found ${relevantLines.length}`);
+  } else {
+    const listed = new Set<string>();
+    for (const line of relevantLines) {
+      const packCountMatch = /Optional packs \((\d+)\):/.exec(line);
+      if (packCountMatch && Number(packCountMatch[1]) !== packCount) {
+        problems.push(`src/guide.ts: Optional packs count is ${packCountMatch[1]}, expected ${packCount}`);
+      }
+      for (const m of line.matchAll(/@chdf\/chdf(?:\/(?:[a-z0-9_-]+|\{[^}]+\}))*/g)) {
+        for (const expanded of expandGuideSubpathToken(m[0])) listed.add(expanded);
+      }
+    }
+    for (const ip of [...importPaths].sort()) {
+      if (!listed.has(ip)) problems.push(`src/guide.ts: missing subpath ${ip} in ## Subpaths & CLI`);
+    }
+    for (const ip of [...listed].sort()) {
+      if (!importPaths.has(ip)) problems.push(`src/guide.ts: unknown subpath ${ip} in ## Subpaths & CLI`);
     }
   }
   return problems;
@@ -1039,6 +1220,8 @@ export function dataProblems(baseDir: string | URL = root): string[] {
   const verbsFile = file("verbs.json") as VerbsFile;
   const functionsFile = file("functions.json") as FunctionsFile;
   const signaturesFile = file("signatures.json") as SignaturesFile;
+  const subpathsFile = file("subpaths.json") as SubpathsFile;
+  const pkgText = readAt("package.json");
   return [
     ...errorsProblems(spec, contracts, file("errors.json") as ErrorsFile),
     ...verbsProblems(spec, verbsFile),
@@ -1051,9 +1234,10 @@ export function dataProblems(baseDir: string | URL = root): string[] {
     ...fixesProblems(file("error-fixes.json"), errorFixesTable(file("errors.json") as ErrorsFile), "error-fixes.json"),
     ...fixesProblems(file("advisory-fixes.json"), advisoryFixesTable(file("errors.json") as ErrorsFile), "advisory-fixes.json"),
     ...cellsProblems(file("cells.json"), cellsTable(file("reductions.json") as ReductionsFile)),
-    ...signaturesProblems(signaturesFile, signaturesTable(contracts, readAt("package.json"), readAt("dogfood/golden/surface.txt"), contractsPath)),
+    ...signaturesProblems(signaturesFile, signaturesTable(contracts, pkgText, readAt("dogfood/golden/surface.txt"), contractsPath)),
     ...docsProblems(file("docs.json") as DocsFile, signaturesFile, verbsFile, functionsFile),
-    ...packDocsProblems(file("pack-docs.json") as PackDocsFile),
+    ...packDocsProblems(file("pack-docs.json") as PackDocsFile, subpathsFile, readAt),
+    ...subpathsProblems(subpathsFile, pkgText, readAt("docs/semver.md"), readAt("src/guide.ts")),
   ];
 }
 

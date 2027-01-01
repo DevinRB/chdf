@@ -470,7 +470,7 @@ function templateTagKind(
   return null;
 }
 
-interface TemplateSegments {
+export interface TemplateSegments {
   readonly strings: string[];
   /** Absolute source start offset of each raw string segment inside the TS file. */
   readonly segmentStarts: number[];
@@ -967,7 +967,7 @@ export function getFormulaCompletions(
 
 // ---- Reloading project-relative catalog snapshot cache ----------------------
 
-interface CatalogFunctions {
+export interface CatalogFunctions {
   readonly scalar: readonly string[];
   readonly aggregate: readonly string[];
 }

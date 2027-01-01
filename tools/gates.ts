@@ -67,6 +67,13 @@ const HEAVY_TESTS: readonly string[] = [
   "test/bind.test.ts",
   "test/arrow.test.ts",
   "test/catalog.test.ts",
+  "test/chdb-sources.test.ts",
+  "test/lake.test.ts",
+  "test/sealed.test.ts",
+  "test/source.test.ts",
+  "test/cli.test.ts",
+  "test/mcp.test.ts",
+  "test/geo-core.test.ts",
 ];
 
 const stripAnsi = (text: string): string => text.replace(/\u001b\[[0-9;]*m/g, "");
@@ -310,8 +317,9 @@ const gates: Record<string, () => Promise<Result>> = {
 if (process.argv.includes("--golden")) {
   const pins = await run(["tools/audit-expect.ts", current, "--update"]);
   const golden = await run(["--test", "--test-reporter=dot", "test/dogfood.test.ts"], { UPDATE_GOLDEN: "1" });
-  const code = pins.code || golden.code;
-  console.log(code === 0 ? "dogfood/golden/ and spec/rejections.txt rewritten. Read the diff before you commit it." : pins.output + golden.output);
+  const refDogfood = await run(["--test", "--test-reporter=dot", "--test-name-pattern=dogfood queries without server-only", "test/reference.test.ts"]);
+  const code = pins.code || golden.code || refDogfood.code;
+  console.log(code === 0 ? "dogfood/golden/ and spec/rejections.txt rewritten. Read the diff before you commit it." : pins.output + golden.output + refDogfood.output);
   process.exit(code);
 }
 
@@ -326,16 +334,24 @@ if (names.some((n) => n === "tests" || n === "laws" || n === "typecheck")) {
 }
 
 const width = Math.max(...names.map((name) => name.length));
-const runPhase = async (phase: readonly string[]): Promise<GateRun[]> =>
-  Promise.all(
-    phase.map(async (name) => {
+const maxParallel = Math.max(2, availableParallelism());
+const runPhase = async (phase: readonly string[]): Promise<GateRun[]> => {
+  const queue = [...phase];
+  const out: GateRun[] = [];
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const name = queue.shift();
+      if (!name) return;
       const at = performance.now();
       const result = await gates[name]!().catch((error: unknown): Result => ({ ok: false, note: "", output: String(error) }));
       const entry: GateRun = { name, result, seconds: (performance.now() - at) / 1000 };
       console.log(`${entry.result.ok ? "ok  " : "FAIL"} ${entry.name.padEnd(width)} ${entry.seconds.toFixed(1).padStart(5)}s  ${entry.result.note}`);
-      return entry;
-    }),
-  );
+      out.push(entry);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(maxParallel, phase.length) }, () => worker()));
+  return out;
+};
 
 const phase1 = names.filter((name) => !PHASE2_GATES.has(name));
 const phase2 = names.filter((name) => PHASE2_GATES.has(name));

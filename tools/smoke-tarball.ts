@@ -96,8 +96,12 @@ const rootPkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as 
   readonly version: string;
   readonly exports: Readonly<Record<string, unknown>>;
 };
+const subpathsManifest = JSON.parse(readFileSync(join(ROOT, "spec", "data", "subpaths.json"), "utf8")) as {
+  readonly subpaths: readonly { readonly subpath: string }[];
+};
+const expectedExportKeys = subpathsManifest.subpaths.map((s) => s.subpath).sort();
 const exportKeys = Object.keys(rootPkg.exports).sort();
-assert.equal(exportKeys.length, 27, `Expected 27 exports in package.json, got ${exportKeys.length}`);
+assert.deepEqual(exportKeys, expectedExportKeys, "package.json exports must match spec/data/subpaths.json");
 
 const work = mkdtempSync(join(realpathSync(tmpdir()), "chdf-smoke-tarball-"));
 try {
