@@ -1179,7 +1179,7 @@ class Printer {
     };
     if (node.kind === "scan") {
       const key = sourceKey(node.database, node.table);
-      const name = EXTERNAL_TABLES.has(node) ? quote(node.table) : key;
+      const name = EXTERNAL_TABLES.has(node) || node.database === "_temporary_and_external_tables" ? quote(node.table) : key;
       const allCols = this.bound.sources.get(key) ?? [];
       const opened = this.#open(span(at, name), keepCols(allCols), at);
       if (node.final) opened.final = true;

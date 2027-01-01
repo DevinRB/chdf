@@ -73,6 +73,7 @@ describe("Wave F5: externalTable() & joinLocal() unit / security / seal", () => 
     assert.equal(j1.sql().sql, j2.sql().sql);
     assert.equal(j1.sql().planHash, j2.sql().planHash);
     assert.match(j1.sql().sql, /FROM `analytics`\.`orders`.*FROM `ext_[0-9a-f]{12}`/s);
+    assert.equal(j1.sql().sql.includes("`_temporary_and_external_tables`.`"), false);
     assert.equal(j1.sql().sql.includes("`chdf_ext`.`"), false);
 
     // Same name, different payloads => distinct planHash (no cache collision).

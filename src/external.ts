@@ -72,7 +72,7 @@ export function buildExternalTable(name: string | undefined, raw: unknown, schem
   registerExternalPartTable(part, tbl);
 
   const cols = info.map((c) => Object.freeze({ name: c.name, rt: typeOf(c.typeText) }));
-  const scanNode = Object.freeze({ kind: "scan" as const, database: "chdf_ext", table: extName, final: false });
+  const scanNode = Object.freeze({ kind: "scan" as const, database: "_temporary_and_external_tables", table: extName, final: false });
   registerExternalTableNode(scanNode, part);
   const frame = sourceFrame(scanNode, cols, new Map());
   registerLocalFrameData(frame, { cols, atMostOneRow: false, run: () => tbl });
