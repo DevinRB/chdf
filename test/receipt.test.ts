@@ -228,6 +228,36 @@ test("L10 [fixture]: createReceiptAsync and verifyReceiptAsync support WebCrypto
   assert.equal((await verifyReceiptAsync(receipt, { publicKey: privJwk as any })).ok, false);
   const unsigned = createReceipt({ payload: { a: 1 }, issuedAt: "2027-01-01T02:01:00.000Z" });
   assert.equal((await verifyReceiptAsync(unsigned, { publicKey: kp.publicKey })).ok, false);
+
+  // Async chain verification across multiple Ed25519 receipts + tamper detection
+  const receipt2 = await createReceiptAsync({
+    payload: { query: "weekly_revenue", rowCount: 7 },
+    issuedAt: "2027-01-01T02:02:00.000Z",
+    prevHash: receipt.receiptHash,
+    decision: "ALLOW",
+    tool: "run_sealed_query",
+    algorithm: "ed25519",
+    privateKey: kp.privateKey,
+    keyId: "ed-1",
+  });
+  const okChain = await verifyReceiptChainAsync([receipt, receipt2], {
+    publicKey: pem,
+    keyId: "ed-1",
+    requireSignature: true,
+    requireMonotonicTime: true,
+  });
+  assert.equal(okChain.ok, true, `expected valid Ed25519 chain: ${okChain.failures.map((f) => f.errors.join(";")).join(" | ")}`);
+  assert.equal(okChain.headHash, receipt2.receiptHash);
+  const badLinkChain = await verifyReceiptChainAsync(
+    [receipt, { ...receipt2, prevHash: GENESIS_RECEIPT_HASH }],
+    { publicKey: pem, keyId: "ed-1", requireSignature: true },
+  );
+  assert.equal(badLinkChain.ok, false);
+  const badSigChain = await verifyReceiptChainAsync(
+    [receipt, { ...receipt2, signature: { ...receipt2.signature!, value: "AAAA" } }],
+    { publicKey: pem, keyId: "ed-1", requireSignature: true },
+  );
+  assert.equal(badSigChain.ok, false);
 });
 
 test("L8, L10 [fixture]: tamper detection and createReceiptLedger chaining, monotonicity, and NDJSON export", async () => {

@@ -1680,7 +1680,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
   const effectivePolicy = buildEffectivePolicy(options.policy, maxRows);
 
   const receiptOpts = options.receipts;
-  if (receiptOpts !== undefined && !isPlain(receiptOpts)) {
+  if (receiptOpts !== undefined && !isPlain(receiptOpts as unknown)) {
     fail("E-TYPE", "createMcpServer({ receipts }) must be a plain object.");
   }
   const receiptLedger: ReceiptLedger | undefined = receiptOpts
