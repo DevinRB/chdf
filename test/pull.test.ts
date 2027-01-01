@@ -20,7 +20,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
 import { ChdfError, catalog } from "../src/index.ts";
-import { STATEMENTS, constraintsOf, dictionaryOf, diffCatalogs, domainOf, formatCatalogDiff, fromDdl, mergeSnapshots, moduleOf, projectionsOf, recognise, sameSnapshotContent, shownConstraints, shownProjections, shownSkipIndexes, skipIndexesOf, snapshotOf, typesDirOf, typesOf, viewMetaOf, type Pulled, type Row } from "../src/pull.ts";
+import { FUNCTIONS_WITH_SIGNATURE_SQL, STATEMENTS, constraintsOf, dictionaryOf, diffCatalogs, domainOf, formatCatalogDiff, fromDdl, mergeSnapshots, moduleOf, projectionsOf, recognise, sameSnapshotContent, shownConstraints, shownProjections, shownSkipIndexes, skipIndexesOf, snapshotOf, typesDirOf, typesOf, viewMetaOf, type Pulled, type Row } from "../src/pull.ts";
 
 const column = (name: string, ordinal: number, type: string, key: boolean): Row => ({
   database: "r8", table: "accounts", name, ordinal: String(ordinal), type, comment: "", default_kind: "", sorting: key ? "1" : "0", primary: key ? "1" : "0", partition: "0", sampling: "0", compressed: "0",
@@ -1786,6 +1786,99 @@ test("§4.1, §4.6, L10 [fixture]: Wave B2 parses ParameterizedView parameters, 
   assert.equal(sameSnapshotContent(snap1, merged), false);
   catalog(merged);
 });
+
+test("§4.1, §4.6, L10 [fixture]: snapshotOf(), catalog(), typesOf(), and typesDirOf() support optional ClickHouse 26.11 system.functions.signature (ADR 0245)", () => {
+  assert.match(FUNCTIONS_WITH_SIGNATURE_SQL, /\bsignature\b/);
+  assert.doesNotMatch(STATEMENTS.functions, /\bsignature\b/);
+
+  const baseTables: Row[] = [
+    {
+      database: "app",
+      name: "events",
+      engine: "MergeTree",
+      comment: "",
+      sorting_key: "id",
+      primary_key: "id",
+      partition_key: "",
+      sampling_key: "",
+      rows: "0",
+      bytes: "0",
+      definition: "CREATE TABLE app.events (id UInt64) ENGINE = MergeTree ORDER BY id",
+    },
+  ];
+  const baseCols: Row[] = [
+    {
+      database: "app",
+      table: "events",
+      name: "id",
+      ordinal: "1",
+      type: "UInt64",
+      comment: "",
+      default_kind: "",
+      sorting: "1",
+      primary: "1",
+      partition: "0",
+      sampling: "0",
+      compressed: "0",
+    },
+  ];
+
+  // Without signature column (ClickHouse 26.8 LTS): signatures property omitted entirely
+  const snap268 = snapshotOf({
+    serverVersion: "26.8.51.4",
+    pulledAt: "2027-01-01T00:00:00Z",
+    tables: baseTables,
+    columns: baseCols,
+    functions: [
+      { name: "abs", aggregate: "0" },
+      { name: "sum", aggregate: "1" },
+    ],
+    combinators: [{ name: "If" }],
+  });
+  assert.equal("signatures" in snap268.functions!, false);
+  const dts268 = typesOf(snap268, { typeName: "Db268", contracts: "@chdf/chdf", functions: true });
+  assert.doesNotMatch(dts268, /readonly signatures:/);
+  catalog(snap268);
+
+  // With signature column (ClickHouse 26.11+ / 26.12): non-empty signatures attached & emitted
+  const snap2612 = snapshotOf({
+    serverVersion: "26.12.3.7",
+    pulledAt: "2027-01-01T00:00:00Z",
+    tables: baseTables,
+    columns: baseCols,
+    functions: [
+      { name: "abs", aggregate: "0", signature: "(Number) -> Number" },
+      { name: "noSig", aggregate: "0", signature: "" },
+      { name: "sum", aggregate: "1", signature: "(Number) -> Number" },
+    ],
+    combinators: [{ name: "If" }],
+  });
+  assert.deepEqual(snap2612.functions?.signatures, {
+    abs: "(Number) -> Number",
+    sum: "(Number) -> Number",
+  });
+  catalog(snap2612);
+
+  const dts2612 = typesOf(snap2612, { typeName: "Db2612", contracts: "@chdf/chdf", functions: true });
+  assert.match(dts2612, /readonly signatures: \{/);
+  assert.match(dts2612, /readonly abs: "\(Number\) -> Number";/);
+  assert.match(dts2612, /readonly sum: "\(Number\) -> Number";/);
+
+  const dir2612 = typesDirOf(snap2612, { typeName: "Db2612", contracts: "@chdf/chdf", functions: true });
+  assert.match(dir2612["index.d.ts"]!, /readonly signatures: \{/);
+  assert.match(dir2612["index.d.ts"]!, /readonly abs: "\(Number\) -> Number";/);
+
+  // Malformed signatures entry rejected loudly by catalog()
+  assert.throws(
+    () =>
+      catalog({
+        ...snap2612,
+        functions: { ...snap2612.functions!, signatures: { bad: 123 as unknown as string } },
+      }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-IR",
+  );
+});
+
 
 
 

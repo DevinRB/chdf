@@ -17,6 +17,7 @@ export interface ArrowCodec {
   readonly decode: (bytes: Uint8Array, meta: ResultMeta, expected?: readonly ResultColumn[]) => Table;
   readonly decodeFile?: (bytes: Uint8Array, meta: ResultMeta, expected?: readonly ResultColumn[]) => Table;
   readonly encode: (table: Table) => Uint8Array;
+  readonly encodeFile?: (table: Table) => Uint8Array;
   readonly checkFraming: (bytes: Uint8Array) => string | null;
   readonly supportsCompression?: (kind: "lz4" | "zstd") => boolean;
   readonly createBatchDecoder?: (meta: ResultMeta, expected?: readonly ResultColumn[]) => ArrowBatchDecoder;

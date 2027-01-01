@@ -19,6 +19,7 @@
 
 import type { CatalogSnapshot, ChDtype, ColumnInfo, Observations, Roles, TableRoles } from "../spec/contracts.ts";
 import { catalogDictionaries, fnName, serverFunctions, type Functions, type ResolvedDictionary } from "./classify.ts";
+import { formatDtype } from "./dtype.ts";
 import { fail, nearest } from "./errors.ts";
 import { INSPECT } from "./format.ts";
 import { bind } from "./bind.ts";
@@ -74,7 +75,7 @@ const DTYPES = nodes({
   datetime: shape({}, { timezone: text }),
   datetime64: shape({ precision: natural }, { timezone: text }),
   enum: shape({ bits: among(8, 16), members: many({ p: [text, integer] }) }),
-  json: shape({}, { text: isBalancedJsonParamText }),
+  json: shape({}, { text: isBalancedJsonParamText, shared: many(shape({ path: text, dtype: 5 })) }),
   uuid: shape({}),
   ipv4: shape({}),
   ipv6: shape({}),
@@ -219,7 +220,22 @@ const SNAPSHOT = shape(
   },
   {
     // What `fn` and `aggFn` are checked against: each name a function name by its grammar (§3.1 rule 8).
-    functions: shape({ scalar: many(fnName), aggregate: many(fnName), combinators: many(fnName) }),
+    functions: shape(
+      { scalar: many(fnName), aggregate: many(fnName), combinators: many(fnName) },
+      {
+        signatures: (value) => {
+          if (value === null || typeof value !== "object" || Array.isArray(value)) return refuse("functions.signatures must be a plain object");
+          const proto = Object.getPrototypeOf(value);
+          if (proto !== Object.prototype && proto !== null) return refuse("functions.signatures must be a plain object");
+          const out: Record<string, string> = {};
+          for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+            if (typeof v !== "string") return refuse(`functions.signatures[${JSON.stringify(k)}] must be a string`);
+            out[k] = v;
+          }
+          return out;
+        },
+      },
+    ),
     // Read, and kept beside the model: they are data, and no type is made from them (L14).
     observations: many(
       shape({ database: text, table: text, column: text, observed: STAMP }, { values: many(VALUE), range: shape({}, BOUNDS), distinct: shape({ count: text, exact: flag }), nulls: text, mapKeys: many(text), jsonPaths: PAIRS }),
@@ -276,8 +292,10 @@ export function specOf(d: ChDtype): TypeSpecImpl | undefined {
       const elementNames = Object.freeze(d.elements.map((el) => el.name));
       return Object.freeze({ text, rt: Object.freeze({ ...base.rt, text, elementNames }) });
     }
-    case "json":
-      return d.text ? Object.freeze({ ...t.JSON, text: d.text, rt: Object.freeze({ ...t.JSON.rt, text: d.text }) }) : t.JSON;
+    case "json": {
+      const jsonText = d.text ?? formatDtype(d);
+      return jsonText === "JSON" ? t.JSON : Object.freeze({ ...t.JSON, text: jsonText, rt: Object.freeze({ ...t.JSON.rt, text: jsonText }) });
+    }
     case "opaque":
       return d.text === "JSON" ? t.JSON : undefined;
     default: return make[PLAIN[d.kind]];

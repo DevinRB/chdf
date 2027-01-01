@@ -14,7 +14,7 @@
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import type { CatalogSnapshot, RoleOverlay, TableSemanticsOverlay } from "../spec/contracts.ts";
-import { STATEMENTS, snapshotOf, typesOf, type Row } from "../src/pull.ts";
+import { FUNCTIONS_WITH_SIGNATURE_SQL, STATEMENTS, snapshotOf, typesOf, type Row } from "../src/pull.ts";
 
 /** Anything that answers a statement with rows of text: `Engine` of dogfood/engine.ts is one. */
 export interface Queryable {
@@ -40,7 +40,14 @@ export function pull(engine: Queryable, databases: readonly string[], options: P
       throw err;
     }
   };
-  const functions = optionalRows(STATEMENTS.functions);
+  let functions: Row[] | undefined;
+  try {
+    functions = rows(FUNCTIONS_WITH_SIGNATURE_SQL);
+  } catch (err) {
+    if (err instanceof Error && /\b497\b|ACCESS_DENIED|Not enough privileges/i.test(err.message)) functions = undefined;
+    else if (err instanceof Error && /\b47\b|UNKNOWN_IDENTIFIER|Unknown expression identifier.*signature/i.test(err.message)) functions = optionalRows(STATEMENTS.functions);
+    else throw err;
+  }
   const combinators = functions ? optionalRows(STATEMENTS.combinators) : undefined;
   return snapshotOf({
     serverVersion: engine.version(),

@@ -2423,7 +2423,7 @@ declare const jsonDtypeCheck: ChDtype;
 const jsonDtypeOnly: Extract<ChDtype, { readonly kind: "json" }> = { kind: "json" };
 const jsonDtypeParam: Extract<ChDtype, { readonly kind: "json" }> = { kind: "json", text: "JSON(a Int64)" };
 assert<Equal<typeof jsonDtypeOnly.text, string | undefined>>();
-assert<Equal<typeof jsonDtypeParam, { readonly kind: "json"; readonly text?: string }>>();
+assert<Equal<typeof jsonDtypeParam, { readonly kind: "json"; readonly text?: string; readonly shared?: readonly { readonly path: string; readonly dtype: ChDtype }[] }>>();
 assert<Equal<Extract<typeof jsonDtypeCheck, { readonly kind: "json" }>["kind"], "json">>();
 declare const pullTupleCol: Expr<TTuple<readonly [ColType<TInt<8, false>, false>, ColType<TStr, false>]>, false>;
 const pullTupleFirst = pullTupleCol.tupleAt(1);

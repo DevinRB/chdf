@@ -1545,5 +1545,39 @@ test("L8, L10 [fixture]: #715 synthesizeBackfill() emits deterministic L8-parame
   assert.equal(refusal(() => synthesizeBackfill(src.filter((r) => r.v.gt(param("minV", t.Int64))), "mart.t", { partitionColumn: "d", partitions: ["2026-01-01"] })).code, "E-UNBOUND");
 });
 
+test("§12.5, L8, L10 [fixture]: synthesizeMv({ populateAtomically }) emits materialized_views_populate_atomically = 1 on MV DDL only (ADR 0245)", () => {
+  const src = tableRef("analytics", "events", {
+    d: t.Date,
+    tenant: t.String,
+    v: t.Int64,
+  });
+  const agg = src.groupBy((r) => ({ d: r.d, tenant: r.tenant })).agg((r) => ({ total: r.v.sum() }));
+
+  // Default / false omits setting
+  const plain = synthesizeMv(agg);
+  assert.doesNotMatch(plain.viewDdl, /materialized_views_populate_atomically/);
+  const off = synthesizeMv(agg, { populateAtomically: false });
+  assert.doesNotMatch(off.viewDdl, /materialized_views_populate_atomically/);
+
+  // Incremental MV with populateAtomically: true appends SETTINGS clause on CREATE MATERIALIZED VIEW (not INSERT backfill)
+  const incAtomic = synthesizeMv(agg, { populateAtomically: true });
+  assert.match(incAtomic.viewDdl, /\nSETTINGS materialized_views_populate_atomically = 1;$/);
+  assert.doesNotMatch(incAtomic.backfillSql, /materialized_views_populate_atomically/);
+
+  // Refreshable MV merges materialized_views_populate_atomically = 1 into SETTINGS
+  const rmvAtomic = synthesizeMv(agg, {
+    mode: "refreshable",
+    refresh: { every: "1 HOUR", settings: { refresh_retries: 3 } },
+    populateAtomically: true,
+  });
+  assert.match(rmvAtomic.viewDdl, /SETTINGS .*materialized_views_populate_atomically = 1/);
+  assert.match(rmvAtomic.viewDdl, /SETTINGS .*refresh_retries = 3/);
+  assert.doesNotMatch(rmvAtomic.backfillSql, /materialized_views_populate_atomically/);
+
+  // Reject non-boolean populateAtomically
+  assert.equal(refusal(() => synthesizeMv(agg, { populateAtomically: "yes" as unknown as boolean })).code, "E-TYPE");
+});
+
+
 
 

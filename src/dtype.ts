@@ -64,6 +64,38 @@ const formatTupleMemberName = (name: string): string =>
 
 const quoteEnumLabel = (label: string): string => `'${label.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
 
+const formatJsonSharedPath = (path: string): string =>
+  /^[A-Za-z_][A-Za-z0-9_]*$/.test(path) ? path : `\`${path.replace(/`/g, "``")}\``;
+
+const parseJsonSharedFields = (args: string): readonly { readonly path: string; readonly dtype: ChDtype }[] => {
+  const shared: { readonly path: string; readonly dtype: ChDtype }[] = [];
+  let inShared = false;
+  for (const rawPart of splitTopLevel(args)) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const sharedPrefix = /^SHARED\s+(.+)$/s.exec(part);
+    let specPart: string | undefined;
+    if (sharedPrefix) {
+      inShared = true;
+      specPart = sharedPrefix[1]!.trim();
+    } else if (inShared) {
+      if (/^(?:SKIP\b|[a-z_][a-z0-9_]*\s*=)/i.test(part)) {
+        inShared = false;
+        continue;
+      }
+      specPart = part;
+    }
+    if (!specPart) continue;
+    const fieldMatch = /^(`(?:``|[^`])*`|[A-Za-z_][A-Za-z0-9_.]*)\s+(.+)$/s.exec(specPart);
+    if (!fieldMatch) return [];
+    const rawName = fieldMatch[1]!;
+    const path = rawName.startsWith("`") ? rawName.slice(1, -1).replace(/``/g, "`") : rawName;
+    const dtype = parseDtype(fieldMatch[2]!);
+    shared.push({ path, dtype });
+  }
+  return shared;
+};
+
 /** Format a `ChDtype` as canonical ClickHouse type text. */
 export function formatDtype(d: ChDtype): string {
   switch (d.kind) {
@@ -86,7 +118,12 @@ export function formatDtype(d: ChDtype): string {
     case "map": return `Map(${formatDtype(d.key)}, ${formatDtype(d.value)})`;
     case "tuple":
       return `Tuple(${d.elements.map((el) => (el.name ? `${formatTupleMemberName(el.name)} ${formatDtype(el.dtype)}` : formatDtype(el.dtype))).join(", ")})`;
-    case "json": return d.text ?? "JSON";
+    case "json":
+      if (d.text) return d.text;
+      if (d.shared?.length) {
+        return `JSON(SHARED ${d.shared.map((s) => `${formatJsonSharedPath(s.path)} ${formatDtype(s.dtype)}`).join(", ")})`;
+      }
+      return "JSON";
     case "opaque": return d.text;
   }
 }
@@ -138,9 +175,12 @@ function parseDtypeRaw(text: string): ChDtype {
       });
       return { kind: "enum", bits, members };
     }
-    case "JSON":
+    case "JSON": {
       if (!hasArgs) return { kind: "json" };
-      return hasBalancedParens(args) ? { kind: "json", text: trimmed } : { kind: "opaque", text: trimmed };
+      if (!hasBalancedParens(args)) return { kind: "opaque", text: trimmed };
+      const shared = parseJsonSharedFields(args);
+      return shared.length > 0 ? { kind: "json", text: trimmed, shared } : { kind: "json", text: trimmed };
+    }
     case "UUID": return { kind: "uuid" };
     case "IPv4": return { kind: "ipv4" };
     case "IPv6": return { kind: "ipv6" };

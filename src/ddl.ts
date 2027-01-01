@@ -37,7 +37,9 @@ import { diffCatalogs, fromDdl, tokens, type CatalogDiff } from "./pull.ts";
 import { COMPILER_VERSION, quote, sourceKey, type Col } from "./sql.ts";
 import { attachTypeStandardSchema, tableStandardSchema } from "./standard-schema.ts";
 import { isPlainObject } from "./takes.ts";
-import type { TypeSpecImpl } from "./types.ts";
+import { json, type JsonTypeOptions, type TypeSpecImpl } from "./types.ts";
+
+export { json, type JsonTypeOptions };
 
 // ---- Public Types ------------------------------------------------------------------------------
 

@@ -2,7 +2,7 @@
 // the compiler share. The static types live in spec/contracts.ts; this file is
 // what they mean at run time. It is a first cut of the type table (spec §6.1).
 
-import type { Duration } from "../spec/contracts.ts";
+import type { Duration, TJson, TypeSpec, ValidType } from "../spec/contracts.ts";
 import { illFormed, typeText } from "./classify.ts";
 import { fail } from "./errors.ts";
 import { strict } from "./takes.ts";
@@ -236,6 +236,58 @@ const specs = {
 // What each constructor takes, as the contracts give it. `Enum`, `Hint`, and `Tuple` take many.
 strict(specs, { Decimal: 2, FixedString: 1, DateTime: 1, DateTime64: 2, Brand: 1, Nullable: 1, LowCardinality: 1, Array: 1, Map: 2, opaque: 1 });
 export const t = Object.freeze(specs);
+
+export interface JsonTypeOptions {
+  /** ClickHouse 26.9+ `SHARED` typed JSON paths (e.g. `{ a: t.UInt64, "meta.tag": t.LowCardinality(t.String) }`). */
+  readonly shared?: Readonly<Record<string, TypeSpec<ValidType, boolean>>>;
+  /** Optional `max_dynamic_paths` parameter. */
+  readonly maxDynamicPaths?: number;
+  /** Optional `max_dynamic_types` parameter. */
+  readonly maxDynamicTypes?: number;
+}
+
+const JSON_SHARED_PATH_RE = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/;
+
+/**
+ * Build a typed ClickHouse `JSON(...)` `TypeSpec`, supporting `JSON(SHARED ...)` typed paths
+ * and `max_dynamic_paths` / `max_dynamic_types` options (L8-validated, ADR 0245).
+ */
+export function json(options?: JsonTypeOptions): TypeSpec<TJson, false> {
+  if (options === undefined) return t.JSON as unknown as TypeSpec<TJson, false>;
+  if (typeof options !== "object" || options === null || Array.isArray(options)) {
+    fail("E-TYPE", "json() options must be a plain object.");
+  }
+  const clauses: string[] = [];
+  if (options.maxDynamicPaths !== undefined) {
+    clauses.push(`max_dynamic_paths=${count(options.maxDynamicPaths, "json() maxDynamicPaths", 0, 1_000_000)}`);
+  }
+  if (options.maxDynamicTypes !== undefined) {
+    clauses.push(`max_dynamic_types=${count(options.maxDynamicTypes, "json() maxDynamicTypes", 0, 255)}`);
+  }
+  if (options.shared !== undefined) {
+    if (typeof options.shared !== "object" || options.shared === null || Array.isArray(options.shared)) {
+      fail("E-TYPE", "json() `shared` must be a plain object mapping paths to type specs from t.");
+    }
+    const entries = Object.entries(options.shared);
+    if (entries.length > 0) {
+      const sharedParts: string[] = [];
+      for (const [path, rawVal] of entries) {
+        if (!JSON_SHARED_PATH_RE.test(path)) {
+          fail("E-NAME", `json() shared path ${JSON.stringify(path)} must contain dot-separated identifier segments.`);
+        }
+        const val = rawVal as unknown as TypeSpecImpl;
+        if (typeof val !== "object" || val === null || typeof val.text !== "string" || typeof val.rt !== "object" || val.rt === null) {
+          fail("E-TYPE", `json() shared path ${JSON.stringify(path)} must be a type spec from t.`);
+        }
+        const formattedPath = path.includes(".") ? `\`${path}\`` : path;
+        sharedParts.push(`${formattedPath} ${val.text}`);
+      }
+      clauses.push(`SHARED ${sharedParts.join(", ")}`);
+    }
+  }
+  if (clauses.length === 0) return t.JSON as unknown as TypeSpec<TJson, false>;
+  return spec(`JSON(${clauses.join(", ")})`, { kind: "json" }) as unknown as TypeSpec<TJson, false>;
+}
 
 export const ANY: RType = Object.freeze({ kind: "any", nullable: true, text: "" });
 export const BOOL: RType = t.Bool.rt;

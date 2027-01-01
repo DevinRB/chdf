@@ -13,12 +13,15 @@ import { connectImpl as connect, connectionSnapshot } from "../src/connect.ts";
 import {
   defineTable,
   executeDdlStatements,
+  json,
   mapToLocalEngine,
   planMigration,
   seedCatalog,
   snapshotFromTables,
   snapshotToDdl,
 } from "../src/ddl.ts";
+import { formatDtype, parseDtype } from "../src/dtype.ts";
+import { catalog, specOf } from "../src/catalog.ts";
 import { ChdfError, count, sql, t } from "../src/index.ts";
 import { Fr, isFrame } from "../src/frame.ts";
 import { fromDdl, snapshotOf, type Row } from "../src/pull.ts";
@@ -698,3 +701,73 @@ test("L8, L10 [fixture]: chdf migrate and chdf seed CLI commands handle help, dr
     rmSync(work, { recursive: true, force: true });
   }
 });
+
+test("§6.1, L8, L10 [fixture]: JSON(SHARED ...) parseDtype/formatDtype, json() helper, catalog specOf(), and defineTable().toDDL() (ADR 0245)", () => {
+  // 1. parseDtype & formatDtype round-trip
+  const plain = parseDtype("JSON");
+  assert.deepEqual(plain, { kind: "json" });
+  assert.equal(formatDtype(plain), "JSON");
+
+  const sharedParsed = parseDtype("JSON(max_dynamic_paths=16, SHARED a UInt64, `meta.tag` LowCardinality(String))");
+  assert.equal(sharedParsed.kind, "json");
+  assert.equal(formatDtype(sharedParsed), "JSON(max_dynamic_paths=16, SHARED a UInt64, `meta.tag` LowCardinality(String))");
+  assert.deepEqual(sharedParsed.kind === "json" ? sharedParsed.shared : [], [
+    { path: "a", dtype: { kind: "int", bits: 64, signed: false } },
+    { path: "meta.tag", dtype: { kind: "lowCardinality", inner: { kind: "string" } } },
+  ]);
+
+  // formatDtype emits canonical JSON(SHARED ...) when text is omitted
+  assert.equal(
+    formatDtype({
+      kind: "json",
+      shared: [
+        { path: "a", dtype: { kind: "int", bits: 64, signed: false } },
+        { path: "meta.tag", dtype: { kind: "string" } },
+      ],
+    }),
+    "JSON(SHARED a UInt64, `meta.tag` String)",
+  );
+
+  // specOf handles json.shared without text
+  const s = specOf({ kind: "json", shared: [{ path: "a", dtype: { kind: "int", bits: 64, signed: false } }] });
+  assert.equal(s?.text, "JSON(SHARED a UInt64)");
+
+  // 2. json() helper & defineTable().toDDL()
+  assert.equal(json().text, "JSON");
+  const typedJson = json({
+    maxDynamicPaths: 16,
+    maxDynamicTypes: 8,
+    shared: { a: t.UInt64, "meta.tag": t.LowCardinality(t.String) },
+  });
+  assert.equal(typedJson.text, "JSON(max_dynamic_paths=16, max_dynamic_types=8, SHARED a UInt64, `meta.tag` LowCardinality(String))");
+
+  const tbl = defineTable({
+    database: "app",
+    name: "docs",
+    engine: "MergeTree",
+    orderBy: ["id"],
+    columns: { id: t.UInt64, payload: typedJson },
+  });
+  assert.match(tbl.toDDL(), /`payload` JSON\(max_dynamic_paths=16, max_dynamic_types=8, SHARED a UInt64, `meta\.tag` LowCardinality\(String\)\)/);
+
+  // 3. Catalog validation accepts json.shared and rejects hostile json() paths
+  const snap = snapshotFromTables([tbl], { pulledAt: "2027-01-01T00:00:00Z" });
+  const col = snap.tables[0]!.columns.find((c) => c.name === "payload")!;
+  assert.equal(col.dtype.kind, "json");
+  assert.ok(col.dtype.kind === "json" && col.dtype.shared?.length === 2);
+  catalog(snap);
+
+  assert.throws(
+    () => json({ shared: { "bad; DROP TABLE x": t.String } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-NAME",
+  );
+  assert.throws(
+    () => json({ maxDynamicPaths: -1 }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  assert.throws(
+    () => json({ shared: { a: "String" as unknown as typeof t.String } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+});
+

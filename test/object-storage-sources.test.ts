@@ -84,6 +84,8 @@ test("L8, L10 [fixture]: s3Expr and s3() support all ExternalAuth variants, extr
   assert.deepEqual(detectFileFormat("https://b.s3.amazonaws.com/part-0.parquet.snappy"), { format: "Parquet", compression: "none" });
   assert.deepEqual(detectFileFormat("https://b.s3.amazonaws.com/part-0.parquet.gz"), { format: "Parquet", compression: "none" });
   assert.deepEqual(detectFileFormat("https://b.s3.amazonaws.com/part-0.parquet.lz4"), { format: "Parquet", compression: "none" });
+  assert.deepEqual(detectFileFormat("https://b.s3.amazonaws.com/part-0.vortex?sig=1"), { format: "Vortex" });
+  assert.equal(s3Expr("https://b.s3.amazonaws.com/part-0.vortex", { nosign: true, format: "Vortex" }).format, "Vortex");
   assert.equal(
     s3Expr({ url: "https://b.s3.amazonaws.com/part-0.parquet.zstd", auth: { kind: "nosign" } }).sql,
     "s3('https://b.s3.amazonaws.com/part-0.parquet.zstd', NOSIGN, 'Parquet', 'auto', 'none')",
