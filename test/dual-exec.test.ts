@@ -57,7 +57,7 @@ const ordersRef = tableRef("analytics.orders", {
 });
 
 describe("Wave F5: externalTable() & joinLocal() unit / security / seal", () => {
-  test("L1, L2, L10, L15 [unit]: externalTable is pure, non-thenable, frozen null-proto .c, deterministic", () => {
+  test("L1, L2, L10, L15 [fixture]: externalTable is pure, non-thenable, frozen null-proto .c, deterministic", () => {
     const rows = [
       { sym: "AAPL", rate: 1.25 },
       { sym: "MSFT", rate: 0.9 },
@@ -90,7 +90,7 @@ describe("Wave F5: externalTable() & joinLocal() unit / security / seal", () => 
     assert.equal(selfJoin.externalTables?.length, 1);
   });
 
-  test("L8 [unit]: rejects hostile external table names, reserved HTTP field names, and invalid column names", async () => {
+  test("L8 [fixture]: rejects hostile external table names, reserved HTTP field names, and invalid column names", async () => {
     for (const badName of [
       "",
       "123bad",
@@ -136,7 +136,7 @@ describe("Wave F5: externalTable() & joinLocal() unit / security / seal", () => 
     assert.equal(compiled.externalTables?.[0]?.structure, "`id` Int32, `label` Nullable(String)");
   });
 
-  test("E-BUDGET [unit]: enforces maxExternalRows and maxExternalBytes in externalTable, joinLocal, and wire encoding", async () => {
+  test("E-BUDGET [fixture]: enforces maxExternalRows and maxExternalBytes in externalTable, joinLocal, and wire encoding", async () => {
     const rows = [
       { id: 1, text: "abcdefghij" },
       { id: 2, text: "klmnopqrst" },
@@ -175,7 +175,7 @@ describe("Wave F5: externalTable() & joinLocal() unit / security / seal", () => 
     );
   });
 
-  test("L8/wire [unit]: encodeHttpRequest emits multipart/form-data external table parts with zero content-type override", async () => {
+  test("L8/wire [fixture]: encodeHttpRequest emits multipart/form-data external table parts with zero content-type override", async () => {
     const ext = externalTable("meta", [{ id: 1, note: "a'b\nc" }], { id: t.Int32, note: t.String });
     const compiled = ordersRef.join(ext, { on: "id", how: "inner" }).sql();
     const req = await encodeHttpRequest({
@@ -195,7 +195,7 @@ describe("Wave F5: externalTable() & joinLocal() unit / security / seal", () => 
     assert.equal(await file.text(), '{"id":1,"note":"a\'b\\nc"}\n');
   });
 
-  test("L11 [unit]: seal() refuses plans referencing externalTable payloads with E-CAPABILITY", () => {
+  test("L11 [fixture]: seal() refuses plans referencing externalTable payloads with E-CAPABILITY", () => {
     const joined = ordersRef.joinLocal([{ sym: "AAPL", sector: "Tech" }], "sym");
     assert.throws(
       () => seal({ joined }, { target: "handlers" }),
@@ -203,7 +203,7 @@ describe("Wave F5: externalTable() & joinLocal() unit / security / seal", () => 
     );
   });
 
-  test("L10 [unit]: joinLocal supports how/kind dispatch including semi, anti, full, cross, and asof", () => {
+  test("L10 [fixture]: joinLocal supports how/kind dispatch including semi, anti, full, cross, and asof", () => {
     const quotes = externalTable("quotes", [{ sym: "AAPL", ts: new Date("2026-06-01T00:00:00Z"), bid: 189.5 }], {
       sym: t.String,
       ts: t.DateTime64(3, "UTC"),
@@ -230,7 +230,7 @@ describe("Wave F5: toLocal() parity", () => {
   ];
   const rightSchema = { sym: t.String, sector: t.String, ts: t.DateTime64(3, "UTC"), bid: t.Float64 };
 
-  test("S6, S7, S8, S20 [unit]: toLocal(ext) and LocalFrame join/semi/anti/asof/joinLocal parity", () => {
+  test("S6, S7, S8, S20 [fixture]: toLocal(ext) and LocalFrame join/semi/anti/asof/joinLocal parity", () => {
     const ext = externalTable("r_ext", rightRows, rightSchema);
     const localExt = toLocal(ext);
     assert.equal(localExt.count(), 3n);
@@ -402,7 +402,7 @@ describe("Wave F5: live ClickHouse HTTP multipart external tables", { skip: !ENG
     await adminExec(`DROP DATABASE IF EXISTS ${dbName}`).catch(() => {});
   });
 
-  test("L8, S6, S7, S8, S20 [engine]: join/semiJoin/antiJoin/asofJoin + hostile values + Int64/Decimal/Date32/DateTime64 on readonly=1, readonly=2, and admin", async () => {
+  test("L8, S6, S7, S8, S20 [fixture]: join/semiJoin/antiJoin/asofJoin + hostile values + Int64/Decimal/Date32/DateTime64 on readonly=1, readonly=2, and admin", async () => {
     const richExt = externalTable("fx_rich", [
       {
         sym: "AAPL",
