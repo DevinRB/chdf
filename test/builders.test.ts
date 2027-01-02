@@ -874,6 +874,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "ts.zscore": [() => chdf.ts, probe, { value: "x", window: "1h", on: "ts", by: "s" }],
     "ts.vwap": [() => chdf.ts, probe, { price: "x", size: "n", by: "s", orderBy: "ts" }],
     "ts.lagFeatures": [() => chdf.ts, probe, { value: "x", lags: [1, 2], by: "s", orderBy: "ts" }],
+    "ts.ewma": [() => chdf.ts, probe, { value: "x", rows: 3, by: "s", on: "ts" }],
     "exact.wavg": [() => chdf.exact, r.n, r.n],
     "exact.var": [() => chdf.exact, r.n, { ddof: 0 }],
     "exact.std": [() => chdf.exact, r.n, { ddof: 1 }],

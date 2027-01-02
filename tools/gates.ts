@@ -64,6 +64,7 @@ const HEAVY_TESTS: readonly string[] = [
   "test/data.test.ts",
   "test/pack.test.ts",
   "test/builders.test.ts",
+  "test/guide.test.ts",
   "test/bind.test.ts",
   "test/arrow.test.ts",
   "test/catalog.test.ts",
@@ -79,6 +80,19 @@ const HEAVY_TESTS: readonly string[] = [
 
 const stripAnsi = (text: string): string => text.replace(/\u001b\[[0-9;]*m/g, "");
 
+const shardArg = process.argv.find((arg) => arg.startsWith("--shard="));
+const shardSpec = (() => {
+  if (!shardArg) return undefined;
+  const raw = shardArg.slice("--shard=".length);
+  const m = /^([1-9]\d*)\/([1-9]\d*)$/.exec(raw);
+  const index = m ? Number(m[1]) : 0;
+  const total = m ? Number(m[2]) : 0;
+  if (!m || index > total) {
+    throw new Error(`Invalid --shard=${raw}. Expected --shard=K/N with 1 <= K <= N.`);
+  }
+  return { index, total };
+})();
+
 function discoverTestFiles(): string[] {
   const all = readdirSync("test")
     .filter((name) => name.endsWith(".test.ts"))
@@ -88,7 +102,8 @@ function discoverTestFiles(): string[] {
   const prioritized = HEAVY_TESTS.filter((file) => existing.has(file));
   const prioritizedSet = new Set(prioritized);
   const rest = all.filter((file) => !prioritizedSet.has(file));
-  return [...prioritized, ...rest];
+  const ordered = [...prioritized, ...rest];
+  return shardSpec ? ordered.filter((_, i) => i % shardSpec.total === shardSpec.index - 1) : ordered;
 }
 
 function testConcurrency(): string {
@@ -328,6 +343,9 @@ const wanted = process.argv.slice(2).filter((arg) => !arg.startsWith("--"));
 const unknown = wanted.filter((name) => !(name in gates));
 if (unknown.length) throw new Error(`No gate named ${unknown.join(", ")}. Gates: ${Object.keys(gates).join(", ")}`);
 const names = wanted.length ? wanted : Object.keys(gates);
+if (shardSpec && names.includes("laws")) {
+  throw new Error("laws gate requires an unsharded test run (do not combine `laws` with --shard=).");
+}
 
 const started = performance.now();
 if (names.some((n) => n === "tests" || n === "laws" || n === "typecheck")) {

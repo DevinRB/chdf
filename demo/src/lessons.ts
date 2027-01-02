@@ -2719,4 +2719,54 @@ toLocal(
   ]),
 ).select("query", "route", "lateness", "sqlPreview")`,
   },
+  {
+    id: "geo-h3-and-geoparquet",
+    title: "Spatial Analytics, H3 Indexing & GeoParquet 1.1",
+    table: "trading.trades",
+    badge: "Geo · ADR 0260",
+    description:
+      "Exercise coordinate hygiene (`guardCoords`), H3 indexing (`safeToH3`), M:N `geoCrosswalk`, pure-JS EWKB/WKT codecs (`toWkb`/`parseWkb`, `toWkt`/`parseWkt`), and GeoParquet 1.1 `bbox` metadata (`writeParquet`) 100% offline.",
+    code: `// Spatial analytics, H3 indexing & GeoParquet 1.1 (@chdf/chdf/geo, ADR 0260) — 100% offline
+const pt = { type: "Point" as const, coordinates: [-122.4194, 37.7749] as const };
+const ewkb = toWkb(pt, { srid: 4326 });
+const back = parseWkb(ewkb);
+const wktBack = parseWkt(toWkt(pt));
+const pqBytes = writeParquet(
+  [{ id: 1, geometry: ewkb, bbox: { xmin: -122.5, ymin: 37.7, xmax: -122.4, ymax: 37.8 } }],
+  {
+    binaryColumns: ["geometry"],
+    geo: {
+      version: "1.1.0",
+      primaryColumn: "geometry",
+      columns: {
+        geometry: {
+          encoding: "WKB",
+          geometryTypes: ["Point"],
+          covering: { bbox: { xmin: ["bbox", "xmin"], ymin: ["bbox", "ymin"], xmax: ["bbox", "xmax"], ymax: ["bbox", "ymax"] } },
+        },
+      },
+    },
+  },
+);
+const sites = tableRef("analytics", "sites", { id: t.String, lon: t.Float64, lat: t.Float64 });
+const h3Sql = sites
+  .filter((r) => guardCoords(r.lon, r.lat))
+  .select((r) => ({ id: r.id, h3: safeToH3(r.lon, r.lat, 7), dist_m: geo.haversineM(r.lon, r.lat, -122.4194, 37.7749) }))
+  .sql().sql;
+const xw = geoCrosswalk(
+  toLocal([{ tract: "t1", pop: 1000, rate: 0.2 }]),
+  toLocal([{ tract: "t1", zip: "94103", w: 0.6 }, { tract: "t1", zip: "94107", w: 0.4 }]),
+  { sourceKey: "tract", targetKey: "zip", weightCol: "w", additiveCols: ["pop"], ratioCols: ["rate"] },
+).sortBy("zip").collect();
+
+toLocal(
+  fromRows([
+    { check: "ewkb_srid", value: String(back.srid), ok: back.srid === 4326 },
+    { check: "wkt_roundtrip", value: wktBack.type, ok: wktBack.type === "Point" },
+    { check: "geoparquet_bytes", value: String(pqBytes.byteLength), ok: pqBytes.byteLength > 0 },
+    { check: "crosswalk_rows", value: String(xw.numRows), ok: xw.numRows === 2 },
+    { check: "h3_sql_ready", value: String(h3Sql.includes("geotoh3_argument_order")), ok: h3Sql.includes("geotoh3_argument_order") },
+  ]),
+).select("check", "value", "ok")`,
+  },
 ];

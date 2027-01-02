@@ -5,8 +5,9 @@
 --   scan(chdf, runs)
 --     .filter(status.eq('completed':String))
 --     .resample(every: 1d, fill: { policy: 'none' }, label: 'left', on: created_at).groupBy(workflow: workflow).agg(open: duration_s.first(orderBy: [created_at.asc(), id.asc()]), high: duration_s.max(), low: duration_s.min(), close: duration_s.last(orderBy: [created_at.asc(), id.asc()]), count: count())
+--     .withRoles(measures: [['open', { kind: 'nonAdditive', reason: 'OHLC bar open price cannot be summed across bars.' }], ['high', { kind: 'nonAdditive', reason: 'OHLC bar high price cannot be summed across bars.' }], ['low', { kind: 'nonAdditive', reason: 'OHLC bar low price cannot be summed across bars.' }], ['close', { kind: 'nonAdditive', reason: 'OHLC bar close price cannot be summed across bars.' }], ['count', { kind: 'additive' }]])
 --     .sortBy(workflow.asc(), created_at.asc())
--- plan d03addd7758f0d0f04feeb2144780dc6
+-- plan 334444f60e26177b224120c7016fbad7
 SELECT toStartOfInterval(_chdf_0.`created_at`, toIntervalSecond({_chdf_p1:Int64})) AS `created_at`, _chdf_0.`workflow` AS `workflow`, argMinOrNull(_chdf_0.`duration_s`, tuple(_chdf_0.`created_at`, _chdf_0.`id`)) AS `open`, maxOrNull(_chdf_0.`duration_s`) AS `high`, minOrNull(_chdf_0.`duration_s`) AS `low`, argMaxOrNull(_chdf_0.`duration_s`, tuple(_chdf_0.`created_at`, _chdf_0.`id`)) AS `close`, count() AS `count` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) GROUP BY toStartOfInterval(_chdf_0.`created_at`, toIntervalSecond({_chdf_p1:Int64})), _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST, toStartOfInterval(_chdf_0.`created_at`, toIntervalSecond({_chdf_p1:Int64})) ASC NULLS LAST
 -- _chdf_p0 String = "completed"
 -- _chdf_p1 Int64 = "86400"

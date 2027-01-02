@@ -4,7 +4,7 @@ This file defines the full development process. Keep it concise: if something he
 
 ## The loop
 
-1. **Pick.** Read the issue labelled `status` (or run `npm run status -- --live`). All `758 / 758` contract members are built (`dogfood/golden/surface.txt`); prioritize ergonomics, polish, milestone closure, and release readiness in earliest-milestone order. Never let a Cloud-only refinement block local/self-managed core work: spin Cloud-specific probes out as additive follow-ups (decision 0075). Add the `doing` label to any package or task that requires a branch (including recording an owner ruling).
+1. **Pick.** Read the issue labelled `status` (or run `npm run status -- --live`). All `759 / 759` contract members are built (`dogfood/golden/surface.txt`); prioritize ergonomics, polish, milestone closure, and release readiness in earliest-milestone order. Never let a Cloud-only refinement block local/self-managed core work: spin Cloud-specific probes out as additive follow-ups (decision 0075). Add the `doing` label to any package or task that requires a branch (including recording an owner ruling).
 2. **Read.** Check the issue's "Done when" checklist for acceptance criteria, the referenced sections of `spec/spec.md` for semantics, `spec/contracts.ts` for public types, and `LAWS.md` for invariants. Run `npm run guide` for a concise reference of the DSL before writing chains or tests.
 3. **Build** on a branch using the smallest change that satisfies "Done when". Add tests alongside the implementation; each test name must include the law or rule IDs and evidence level (for example, `L8 [property]: …`, `S3, S11 [fixture]: …`, or `L8/wire [property]: …` for multi-row laws). The `laws` gate parses these names. When a law starts passing, run `npm run laws -- --pin` and commit the updated file.
 4. **Use it.** Any new capability must be exercised by a question in `dogfood/queries.ts` (either an existing waiting question advances automatically, or you add a new one). File a `kind:friction` issue immediately for anything awkward to express.
@@ -59,7 +59,7 @@ Open a `kind:decision` issue (labelled `owner` if it requires owner input) and p
 
 | | |
 | :-- | :-- |
-| `npm run gates` | Run all gates (4–6 minutes on a shared machine). Pass gate names to run a subset, e.g. `npm run gates -- tests size`. On memory-constrained hosts (<= 8 GiB RAM), prefix `NODE_OPTIONS=--max-old-space-size=4096` when running `tsc` or `node tools/gates.ts typecheck`. |
+| `npm run gates` | Run all gates (4–6 minutes on a shared machine). Pass gate names to run a subset, e.g. `npm run gates -- tests size`. On memory-constrained hosts (<= 8 GiB RAM), prefix `NODE_OPTIONS=--max-old-space-size=4096` when running `tsc` or `node tools/gates.ts typecheck`. On <= 2-vCPU hosts with command timeouts, shard Phase 2 via `npm run gates -- tests --shard=1/2` and `--shard=2/2`. |
 | `npm test` | Run the test suite alone. Use `CHDF_REFERENCE_CASES=5000 node --test test/reference.test.ts` for the extended differential run. |
 | `npm run build` | Build release ESM bundles, `.d.ts` declarations, and `dist/cli.js` into `dist/`. Pass `node tools/build.ts --verify` to verify sealed isolation and exports. |
 | `npm run demo` | Serve the interactive Playground SPA (`demo/dist/`) locally at `http://127.0.0.1:4173` with `/ch-proxy` for local ClickHouse (pass `-- --open`, `-- --port`, or `-- --base /chdf`). |

@@ -42,7 +42,7 @@ import type {
 } from "../../spec/contracts.ts";
 import { ident } from "../classify.ts";
 import { fail } from "../errors.ts";
-import { ascSpec, descSpec, literal, ranking, when as whenImpl } from "../expr.ts";
+import { ascSpec, descSpec, law as lawImpl, literal, ranking, when as whenImpl } from "../expr.ts";
 import { takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
 import { dualFrame, requireCol, requireFrame, requirePrefix } from "./_cols.ts";
@@ -51,6 +51,7 @@ import {
   asFloatExpr,
   byListOf,
   byScopeOf,
+  frameColsOf,
   nonAdditiveRole,
   resolveByRole,
   resolveTimeAlias,
@@ -75,6 +76,7 @@ const lit = literal as unknown as typeof C.lit;
 const when = whenImpl as unknown as typeof C.when;
 const asc = ascSpec as unknown as typeof C.asc;
 const desc = descSpec as unknown as typeof C.desc;
+const law = lawImpl as unknown as typeof C.law;
 const rowNumber = ((options?: unknown) => ranking("rowNumber", options)) as unknown as typeof C.rowNumber;
 
 export type FuturesIntExpr = PackIntExpr;
@@ -1484,10 +1486,6 @@ export const cheapestToDeliver: {
     }
 
     const metricCol = criterion === "max_irr" ? "implied_repo_rate" : "net_basis";
-    const rankOrder =
-      criterion === "max_irr"
-        ? [desc("implied_repo_rate"), asc(bondIdCol)]
-        : [asc("net_basis"), asc(bondIdCol)];
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "futures.cheapestToDeliver");
@@ -1526,7 +1524,17 @@ export const cheapestToDeliver: {
         }
       }
       const rankKeys = [...new Set([...partKeys, bondIdCol])];
-      u = withOptionalRoles(u, { entityKeys: rankKeys, uniqueKeys: true });
+      const inColNames = frameColsOf(frame).map((c) => c.name);
+      const extraTieCols = inColNames.filter((c) => !partKeys.includes(c) && c !== bondIdCol);
+      const rankOrder =
+        criterion === "max_irr"
+          ? [desc("implied_repo_rate"), asc(bondIdCol), ...extraTieCols.map((c) => asc(c))]
+          : [asc("net_basis"), asc(bondIdCol), ...extraTieCols.map((c) => asc(c))];
+      u =
+        inColNames.length > 0 || typeof (u as { expect?: unknown }).expect !== "function"
+          ? u.distinct()
+          : u.expect(law.unique(...(rankKeys as [string, ...string[]])), { assume: true });
+      u = withOptionalRoles(u, { entityKeys: rankKeys });
 
       let out: Frame<DynamicSchema> = u
         .assign((r) => {
@@ -1557,6 +1565,7 @@ export const cheapestToDeliver: {
         .qualify(rowNumber({ by: partKeys, orderBy: rankOrder }).eq(1));
 
       const ctdMeasures: (readonly [string, Measure])[] = [
+        Object.freeze(["invoice_price", nonAdditiveRole("Treasury futures invoice price cannot be summed across contracts or dates.")] as const),
         Object.freeze(["dirty_price", nonAdditiveRole("Bond dirty price cannot be summed across contracts or dates.")] as const),
         Object.freeze(["gross_basis", nonAdditiveRole("Treasury futures gross basis cannot be summed or averaged across contracts.")] as const),
         Object.freeze(["implied_repo_rate", nonAdditiveRole("Implied repo rate cannot be summed or averaged across contracts.")] as const),

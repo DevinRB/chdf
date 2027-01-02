@@ -38,7 +38,7 @@ import type {
 } from "../../spec/contracts.ts";
 import { ident } from "../classify.ts";
 import { fail } from "../errors.ts";
-import { ascSpec, count as countImpl, descSpec, literal, ranking, when as whenImpl } from "../expr.ts";
+import { ago as agoImpl, ascSpec, count as countImpl, descSpec, literal, ranking, when as whenImpl } from "../expr.ts";
 import { given, takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
 import { fixedDuration } from "../value.ts";
@@ -62,6 +62,7 @@ import {
   requireTemporalCol,
   requireTz,
   resolveApproxQuantiles,
+  resolveOrderSpec,
   resolveTimeAlias,
   resolveTimeCol,
   scaledMsExpr,
@@ -94,6 +95,7 @@ const lit = literal as unknown as typeof C.lit;
 const when = whenImpl as unknown as typeof C.when;
 const asc = ascSpec as unknown as typeof C.asc;
 const desc = descSpec as unknown as typeof C.desc;
+const ago = agoImpl as unknown as typeof C.ago;
 const rowNumber = ((options?: unknown) => ranking("rowNumber", options)) as unknown as typeof C.rowNumber;
 
 export type OtelDurationUnit = PackDurationUnit;
@@ -440,6 +442,8 @@ export interface CounterRateOptions {
   readonly by?: string | readonly string[];
   /** Rate unit denominator: `"second"` (default), `"minute"`, or `"hour"`. */
   readonly per?: "second" | "minute" | "hour";
+  /** Optional OTel `StartTimeUnixNano` / start-time column; changes trigger reset detection even if `current >= previous`. */
+  readonly startTimeCol?: string;
 }
 
 export interface HistogramQuantilesOptions<
@@ -456,6 +460,8 @@ export interface HistogramQuantilesOptions<
   readonly le?: string;
   /** Long-format count column (default `"count"` when `le` is set). */
   readonly countCol?: string;
+  /** When `true` in long (`le`) mode, treats `countCol` as Prometheus cumulative counts and derives bucket deltas. */
+  readonly cumulative?: boolean;
   /** Lower bound of the first finite bucket (default `0`). */
   readonly minBound?: number;
   /** Interpolation mode within the matching bucket: `"linear"` (default) or `"exponential"`. */
@@ -467,6 +473,49 @@ export interface HistogramQuantilesOptions<
   /** Grouping columns (default `[]` for global summary). */
   readonly by?: By;
 }
+
+export interface BurnRateAlertOptions<
+  By extends string | readonly string[] | undefined = undefined,
+  Service extends string | undefined = undefined,
+> extends Omit<OtelTraceColumns, "service"> {
+  readonly service?: Service;
+  /** Grouping columns (default `["ServiceName"]`). Pass `[]` for a whole-table alert. */
+  readonly by?: By;
+  /** Target SLO ratio in `(0, 1)` (default `0.999`). */
+  readonly objective?: number;
+  /** Long burn-rate window (default `"1h"`). */
+  readonly longWindow?: FixedDurationInput;
+  /** Short burn-rate window (default `"5m"`, must be <= `longWindow`). */
+  readonly shortWindow?: FixedDurationInput;
+  /** Alert burn-rate threshold applied to both long and short windows (default `14.4`). */
+  readonly burnThreshold?: number;
+  /** Optional maximum latency in milliseconds for a span to count as good. */
+  readonly maxLatencyMs?: number;
+  /** Filter by OpenTelemetry `SpanKind` (default entry spans when present; pass `"all"` to disable). */
+  readonly spanKind?: string | readonly string[] | "all";
+  /** Custom `SpanKind` column name (default `"SpanKind"`). */
+  readonly spanKindCol?: string;
+}
+
+export type BurnRateAlertSchema<
+  S extends Schema = DynamicSchema,
+  By extends string | readonly string[] | undefined = undefined,
+  Service extends string | undefined = undefined,
+  SingleEK extends string = never,
+> = PackAggSchema<
+  S,
+  OtelServiceGroupKeys<S, By, Service, SingleEK>,
+  {
+    readonly long_total: CountCol;
+    readonly long_bad: ColType<TInt<64, true>, false>;
+    readonly short_total: CountCol;
+    readonly short_bad: ColType<TInt<64, true>, false>;
+    readonly long_burn_rate: ColType<TFloat, false>;
+    readonly short_burn_rate: ColType<TFloat, false>;
+    readonly is_burning: ColType<TBool, false>;
+  },
+  ColType<TStr, false>
+>;
 
 export type CounterRateSchema<S extends Schema = DynamicSchema> = PackAssign<
   S,
@@ -500,6 +549,7 @@ export interface OtelNamespace {
   readonly redMetrics: typeof redMetrics;
   readonly apdex: typeof apdex;
   readonly sloSummary: typeof sloSummary;
+  readonly burnRateAlert: typeof burnRateAlert;
   readonly traceSummary: typeof traceSummary;
   readonly serviceDependencies: typeof serviceDependencies;
   readonly logSummary: typeof logSummary;
@@ -678,7 +728,9 @@ export const withDurationMs: {
     const unit = opts.durationUnit ?? opts.unit ?? "ns";
     unitScale(unit, "ns", "otel.withDurationMs");
     return ((frame: Frame<S>) => {
-      const assigned = (requireFrame(frame, "otel.withDurationMs") as Frame<S>)
+      const raw = requireFrame(frame, "otel.withDurationMs") as Frame<S>;
+      requireCol(raw, durationCol, { numeric: true, caller: "otel.withDurationMs", label: "duration" });
+      const assigned = raw
         .untyped()
         .assign((r) => ({
           [outCol]: durationMsExpr(r[durationCol]!, unit, "otel.withDurationMs"),
@@ -699,7 +751,7 @@ export const withDurationMs: {
 // 2. Span filters
 // ---------------------------------------------------------------------------
 
-/** Filter to root spans (`ParentSpanId == ''` or `NULL`). */
+/** Filter to root spans (`ParentSpanId` is `NULL`, `""`, or `"0000000000000000"`, including NUL-padded `FixedString`). */
 export const rootSpans: {
   <F extends FrameLike>(frame: F, opts?: RootSpansOptions): SameFrame<F, SchemaOfFrame<F>>;
   <S extends Schema = DynamicSchema>(opts?: RootSpansOptions): FrameFn<S, S>;
@@ -708,14 +760,18 @@ export const rootSpans: {
   "parentSpanId",
   <S extends Schema = DynamicSchema>(opts: RootSpansOptions = {}): FrameFn<S, S> => {
     const parentCol = ident(opts.parentSpanId ?? "ParentSpanId");
-    return ((frame: Frame<S>) =>
-      (requireFrame(frame, "otel.rootSpans") as Frame<S>)
+    return ((frame: Frame<S>) => {
+      const raw = requireFrame(frame, "otel.rootSpans") as Frame<S>;
+      requireCol(raw, parentCol, { caller: "otel.rootSpans", label: "parentSpanId" });
+      return raw
         .untyped()
         .filter((r) => {
           const p = r[parentCol]!;
-          return p.isNull().or(p.cast(t.String).eq(""));
+          const pNorm = p.cast(t.String).str.replace("\0", "");
+          return p.isNull().or(pNorm.eq("")).or(pNorm.eq("0000000000000000"));
         })
-        .typed<S>()) as FrameFn<S, S>;
+        .typed<S>();
+    }) as FrameFn<S, S>;
   },
 );
 
@@ -729,11 +785,14 @@ export const errorSpans: {
   <S extends Schema = DynamicSchema>(opts: ErrorSpansOptions = {}): FrameFn<S, S> => {
     const statusCol = ident(opts.status ?? "StatusCode");
     const errorCodes = requireErrorCode(opts.errorCode, "otel.errorSpans");
-    return ((frame: Frame<S>) =>
-      (requireFrame(frame, "otel.errorSpans") as Frame<S>)
+    return ((frame: Frame<S>) => {
+      const raw = requireFrame(frame, "otel.errorSpans") as Frame<S>;
+      requireCol(raw, statusCol, { caller: "otel.errorSpans", label: "status" });
+      return raw
         .untyped()
         .filter((r) => errorStatusPred(r as unknown as Readonly<Record<string, unknown>>, statusCol, errorCodes))
-        .typed<S>()) as FrameFn<S, S>;
+        .typed<S>();
+    }) as FrameFn<S, S>;
   },
 );
 
@@ -766,6 +825,12 @@ export const slowSpans: {
       const raw = requireFrame(frame, "otel.slowSpans") as Frame<S>;
       const serviceCol = resolveServiceCol(raw, opts.service, "ServiceName");
       const { traceIdCol, spanIdCol } = resolveTraceEntityCols(raw, opts.traceId, opts.spanId);
+      requireCol(raw, durationCol, { numeric: true, caller: "otel.slowSpans", label: "duration" });
+      requireCol(raw, traceIdCol, { caller: "otel.slowSpans", label: "traceId" });
+      requireCol(raw, spanIdCol, { caller: "otel.slowSpans", label: "spanId" });
+      if (opts.perService !== undefined) {
+        requireCol(raw, serviceCol, { caller: "otel.slowSpans", label: "service" });
+      }
 
       let cur = raw
         .untyped()
@@ -1075,13 +1140,140 @@ export const sloSummary: {
 );
 
 // ---------------------------------------------------------------------------
+// 4b. Multi-Window Multi-Burn-Rate SLO Alert (Google SRE)
+// ---------------------------------------------------------------------------
+
+/**
+ * Multi-window multi-burn-rate SLO alert (Google SRE Workbook): computes `long_burn_rate` and
+ * `short_burn_rate` over `(longWindow, shortWindow)` (defaults `"1h"` and `"5m"`, `objective: 0.999`,
+ * `burnThreshold: 14.4`) and sets `is_burning = true` when both windows meet `burnThreshold`.
+ */
+export const burnRateAlert: {
+  <
+    F extends FrameLike,
+    const By extends string | readonly string[] | undefined = undefined,
+    const Service extends string | undefined = undefined,
+  >(
+    frame: F,
+    opts?: BurnRateAlertOptions<By, Service>,
+  ): SameFrame<F, BurnRateAlertSchema<SchemaOfFrame<F>, By, Service, SingleEntityKeyOfFrame<F>>>;
+  <
+    S extends Schema = DynamicSchema,
+    const By extends string | readonly string[] | undefined = undefined,
+    const Service extends string | undefined = undefined,
+  >(
+    opts?: BurnRateAlertOptions<By, Service>,
+  ): FrameFn<S, BurnRateAlertSchema<S, By, Service>>;
+} = /* @__PURE__ */ dualFrame(
+  "otel.burnRateAlert",
+  "on time traceId spanId parentSpanId service spanName duration durationUnit status errorCode by objective longWindow shortWindow burnThreshold maxLatencyMs spanKind spanKindCol",
+  <
+    S extends Schema = DynamicSchema,
+    const By extends string | readonly string[] | undefined = undefined,
+    const Service extends string | undefined = undefined,
+  >(
+    opts: BurnRateAlertOptions<By, Service> = {},
+  ): FrameFn<S, BurnRateAlertSchema<S, By, Service>> => {
+    const objective = opts.objective ?? 0.999;
+    if (typeof objective !== "number" || !Number.isFinite(objective) || objective <= 0 || objective >= 1) {
+      fail("E-TYPE", `otel.burnRateAlert({ objective }) must be strictly between 0 and 1, got ${String(objective)}.`);
+    }
+    const burnThreshold = opts.burnThreshold ?? 14.4;
+    if (typeof burnThreshold !== "number" || !Number.isFinite(burnThreshold) || burnThreshold <= 0) {
+      fail("E-TYPE", `otel.burnRateAlert({ burnThreshold }) must be a positive finite number, got ${String(burnThreshold)}.`);
+    }
+    if (opts.maxLatencyMs !== undefined && (typeof opts.maxLatencyMs !== "number" || !Number.isFinite(opts.maxLatencyMs) || opts.maxLatencyMs <= 0)) {
+      fail("E-TYPE", `otel.burnRateAlert({ maxLatencyMs }) must be a positive finite number, got ${String(opts.maxLatencyMs)}.`);
+    }
+    const longWindow = opts.longWindow ?? "1h";
+    const shortWindow = opts.shortWindow ?? "5m";
+    const longNs = BigInt(fixedDuration(longWindow).ns);
+    const shortNs = BigInt(fixedDuration(shortWindow).ns);
+    if (longNs <= 0n) fail("E-TYPE", "otel.burnRateAlert({ longWindow }) must be a positive duration.");
+    if (shortNs <= 0n) fail("E-TYPE", "otel.burnRateAlert({ shortWindow }) must be a positive duration.");
+    if (shortNs > longNs) fail("E-TYPE", "otel.burnRateAlert({ shortWindow }) must be less than or equal to longWindow.");
+
+    const explicitTime = resolveTimeAlias(opts.on, opts.time, "otel.burnRateAlert", "time");
+    const statusCol = ident(opts.status ?? "StatusCode");
+    const durationCol = ident(opts.duration ?? "Duration");
+    const errorCodes = requireErrorCode(opts.errorCode, "otel.burnRateAlert");
+    const unit = opts.durationUnit ?? "ns";
+    unitScale(unit, "ns", "otel.burnRateAlert");
+    const budget = 1 - objective;
+    const explicitKindCol = opts.spanKindCol !== undefined ? ident(opts.spanKindCol) : undefined;
+    const spanKinds = resolveSpanKinds(opts.spanKind, "otel.burnRateAlert");
+
+    return ((frame: Frame<S>) => {
+      const raw = requireFrame(frame, "otel.burnRateAlert") as Frame<S>;
+      const timeCol = resolveTimeCol(raw, explicitTime, "Timestamp");
+      requireTemporalCol(raw, timeCol, "otel.burnRateAlert", "time");
+      requireCol(raw, statusCol, { caller: "otel.burnRateAlert", label: "status" });
+      if (opts.maxLatencyMs !== undefined) {
+        requireCol(raw, durationCol, { numeric: true, caller: "otel.burnRateAlert", label: "duration" });
+      }
+      const serviceCol = resolveServiceCol(raw, opts.service, "ServiceName");
+      const byCols = byListOf(opts.by, [serviceCol]);
+      const u = filterSpanKindsIfPresent(raw, spanKinds, explicitKindCol, opts.spanKind, "otel.burnRateAlert")
+        .filter((r) => r[timeCol]!.ge(ago(longWindow) as never));
+
+      const grouped = u.groupBy(byCols).agg((r) => {
+        const notErr = notErrorPred(r as unknown as Readonly<Record<string, unknown>>, statusCol, errorCodes);
+        const goodPred =
+          opts.maxLatencyMs !== undefined
+            ? notErr.and(
+                durationMsExpr(r[durationCol] as unknown as { cast(type: unknown): Expr<TFloat, boolean> }, unit, "otel.burnRateAlert")
+                  .le(opts.maxLatencyMs),
+              )
+            : notErr;
+        const inShort = r[timeCol]!.ge(ago(shortWindow) as never);
+        const longTotal = count();
+        const longGood = count().where(goodPred);
+        const shortTotal = count().where(inShort);
+        const shortGood = count().where(inShort.and(goodPred));
+        return {
+          long_total: longTotal,
+          long_bad: longTotal.sub(longGood),
+          short_total: shortTotal,
+          short_bad: shortTotal.sub(shortGood),
+        };
+      });
+
+      const out = grouped.assign((r) => {
+        const longTotal = r["long_total"]!.cast(t.Float64);
+        const longBad = r["long_bad"]!.cast(t.Float64);
+        const shortTotal = r["short_total"]!.cast(t.Float64);
+        const shortBad = r["short_bad"]!.cast(t.Float64);
+        const longBurn = when([[longTotal.gt(0), longBad.div(longTotal).div(budget)]], lit(0, t.Float64));
+        const shortBurn = when([[shortTotal.gt(0), shortBad.div(shortTotal).div(budget)]], lit(0, t.Float64));
+        return {
+          long_burn_rate: longBurn,
+          short_burn_rate: shortBurn,
+          is_burning: longBurn.ge(burnThreshold).and(shortBurn.ge(burnThreshold)).fillNull(false),
+        };
+      });
+
+      return withOptionalRoles(out, {
+        measures: Object.freeze([
+          ["long_total", additiveRole()],
+          ["long_bad", additiveRole()],
+          ["short_total", additiveRole()],
+          ["short_bad", additiveRole()],
+          ["long_burn_rate", nonAdditiveRole("SLO burn rate is a normalized error ratio and cannot be summed across groups.")],
+          ["short_burn_rate", nonAdditiveRole("SLO burn rate is a normalized error ratio and cannot be summed across groups.")],
+        ] as const),
+      });
+    }) as unknown as FrameFn<S, BurnRateAlertSchema<S, By, Service>>;
+  },
+);
+
+// ---------------------------------------------------------------------------
 // 5. Distributed trace & service dependency graph
 // ---------------------------------------------------------------------------
 
 /**
  * Summarize spans per `TraceId`: `span_count`, `error_spans`, `services`, `root_service` (plus `root_span_name` when
- * `SpanName` is present, picked deterministically from the earliest root span via `argMin`), `trace_start`, `trace_end`,
- * `max_span_ms`, `total_span_ms`, and `has_error`.
+ * `SpanName` is present, picked deterministically from the earliest root span via `argMin`), `trace_start`,
+ * `trace_end` (`max(Timestamp + Duration)`), `max_span_ms`, `total_span_ms`, and `has_error`.
  */
 export const traceSummary: {
   <
@@ -1116,13 +1308,18 @@ export const traceSummary: {
     const unit = opts.durationUnit ?? "ns";
     unitScale(unit, "ns", "otel.traceSummary");
     const durCol = "__otel_dur_ms";
+    const durNsCol = "__otel_dur_ns";
+    const endNsCol = "__otel_trace_end_ns";
     const nonRootCol = "__otel_non_root";
 
     return ((frame: Frame<S>) => {
       const raw = requireFrame(frame, "otel.traceSummary") as Frame<S>;
       const timeCol = resolveTimeCol(raw, explicitTime, "Timestamp");
+      const timeRt = requireTemporalCol(raw, timeCol, "otel.traceSummary", "time");
       const { traceIdCol, spanIdCol: resolvedSpanId } = resolveTraceEntityCols(raw, opts.traceId, opts.spanId);
       const serviceCol = resolveServiceCol(raw, opts.service, "ServiceName");
+      requireCol(raw, durationCol, { numeric: true, caller: "otel.traceSummary", label: "duration" });
+      requireCol(raw, statusCol, { caller: "otel.traceSummary", label: "status" });
       const parentSpanIdCol = optionalCol(raw, opts.parentSpanId, "ParentSpanId", {
         caller: "otel.traceSummary",
         label: "parentSpanId",
@@ -1136,18 +1333,43 @@ export const traceSummary: {
         label: "spanName",
       });
 
+      const rawTimeText = timeRt?.text ?? "DateTime64(9, 'UTC')";
+      const baseTimeText =
+        rawTimeText.startsWith("Nullable(") && rawTimeText.endsWith(")")
+          ? rawTimeText.slice(9, -1)
+          : rawTimeText;
+      const dt64m = /^DateTime64\(\s*(\d+)(?:\s*,\s*'([^']*)')?\s*\)$/.exec(baseTimeText);
+      const dtm = /^DateTime(?:\(\s*'([^']*)'\s*\))?$/.exec(baseTimeText);
+      const targetTimeSpec = (
+        dt64m
+          ? (dt64m[2] !== undefined ? t.DateTime64(Number(dt64m[1]) as 3, dt64m[2]) : t.DateTime64(Number(dt64m[1]) as 3))
+          : dtm
+            ? (dtm[1] !== undefined ? t.DateTime(dtm[1]) : t.DateTime())
+            : t.DateTime64(9, "UTC")
+      ) as unknown as C.TypeSpec<TTime, false>;
+
       const staged = raw.untyped().assign((r) => {
+        const dRaw = r[durationCol]!;
+        const durNs =
+          unit === "ns"
+            ? dRaw.cast(t.Int64).fillNull(0n)
+            : unit === "us"
+              ? dRaw.cast(t.Int64).fillNull(0n).mul(1_000n)
+              : unit === "ms"
+                ? dRaw.cast(t.Int64).fillNull(0n).mul(1_000_000n)
+                : dRaw.cast(t.Float64).fillNull(0).mul(1e9).round(0).cast(t.Int64);
         const rec: Record<string, C.RowValue> = {
-          [durCol]: durationMsExpr(r[durationCol]!, unit, "otel.traceSummary"),
+          [durCol]: durationMsExpr(dRaw, unit, "otel.traceSummary"),
+          [durNsCol]: durNs,
         };
         if (parentSpanIdCol !== undefined) {
-          const pStr = r[parentSpanIdCol]!.cast(t.String).fillNull("");
-          rec[nonRootCol] = when([[pStr.eq(""), lit(0, t.UInt8)]], lit(1, t.UInt8));
+          const pStr = r[parentSpanIdCol]!.cast(t.String).fillNull("").str.replace("\0", "");
+          rec[nonRootCol] = when([[pStr.eq("").or(pStr.eq("0000000000000000")), lit(0, t.UInt8)]], lit(1, t.UInt8));
         }
         return rec;
       });
 
-      const out = staged.groupBy(traceIdCol).agg((r) => {
+      const grouped = staged.groupBy(traceIdCol).agg((r) => {
         const isErr = errorStatusPred(r as unknown as Readonly<Record<string, unknown>>, statusCol, errorCodes);
         const d = r[durCol]!.cast(t.Float64);
         const errs = count().where(isErr);
@@ -1156,6 +1378,9 @@ export const traceSummary: {
           parentSpanIdCol !== undefined
             ? [r[nonRootCol]!, r[timeCol]!, tieKey]
             : [r[timeCol]!, tieKey];
+        const endNsExpr = (r[timeCol]! as unknown as { dt: { toUnixTimestamp(u: string): Expr<TInt, boolean> } }).dt
+          .toUnixTimestamp("ns")
+          .add(r[durNsCol]!.cast(t.Int64));
         return {
           span_count: count(),
           error_spans: errs,
@@ -1165,12 +1390,35 @@ export const traceSummary: {
             ? { root_span_name: r[spanNameCol]!.cast(t.String).argMin(rootOrder as never) }
             : {}),
           trace_start: r[timeCol]!.min(),
-          trace_end: r[timeCol]!.max(),
+          [endNsCol]: endNsExpr.max(),
           max_span_ms: d.max(),
           total_span_ms: d.sum(),
-          has_error: errs.gt(0),
+          has_error: errs.gt(0).fillNull(false),
         };
       });
+
+      const out = grouped
+        .assign((r) => {
+          const endNs = r[endNsCol]!.cast(t.Int64);
+          const days = endNs.floordiv(DAY_NS);
+          const rem = endNs.mod(DAY_NS);
+          const dateStr = lit(new Date(0), t.DateTime("UTC"))
+            .addDays(days as never, { tz: "UTC" })
+            .dt.format("%Y-%m-%d", { tz: "UTC" });
+          const p2 = (x: Expr<TInt, boolean>) => x.add(100n).cast(t.String).str.slice(2);
+          const hh = p2(rem.floordiv(3_600_000_000_000n) as never);
+          const mm = p2(rem.mod(3_600_000_000_000n).floordiv(60_000_000_000n) as never);
+          const ss = p2(rem.mod(60_000_000_000n).floordiv(1_000_000_000n) as never);
+          const sub = rem.mod(1_000_000_000n).add(1_000_000_000n).cast(t.String).str.slice(2);
+          const iso = dateStr.str.concat("T", hh, ":", mm, ":", ss, ".", sub, "Z");
+          return {
+            trace_end: when(
+              [[r[endNsCol]!.notNull(), iso.dt.parse({ type: targetTimeSpec })]],
+              lit(null, t.Nullable(targetTimeSpec)),
+            ),
+          };
+        })
+        .drop(endNsCol);
 
       return withOptionalRoles(out, {
         measures: Object.freeze([
@@ -1543,10 +1791,11 @@ export const counterRate: {
   <S extends Schema = DynamicSchema>(opts?: CounterRateOptions): FrameFn<S, CounterRateSchema<S>>;
 } = /* @__PURE__ */ dualFrame(
   "otel.counterRate",
-  "value on time by per",
+  "value on time by per startTimeCol",
   <S extends Schema = DynamicSchema>(opts: CounterRateOptions = {}): FrameFn<S, CounterRateSchema<S>> => {
     const valCol = ident(opts.value ?? "value");
     const explicitTime = resolveTimeAlias(opts.on, opts.time, "otel.counterRate", "time");
+    const startTimeCol = opts.startTimeCol !== undefined ? ident(opts.startTimeCol) : undefined;
     const per = opts.per ?? "second";
     if (!(per in RATE_SCALE)) {
       fail("E-TYPE", `otel.counterRate({ per }) must be "second", "minute", or "hour", got ${JSON.stringify(per)}.`);
@@ -1559,31 +1808,50 @@ export const counterRate: {
       const timeCol = resolveTimeCol(frame, explicitTime, "timestamp");
       requireCol(frame, valCol, { numeric: true, caller: "otel.counterRate", label: "value" });
       requireCol(frame, timeCol, { caller: "otel.counterRate", label: "time" });
+      if (startTimeCol !== undefined) {
+        requireCol(frame, startTimeCol, { caller: "otel.counterRate", label: "startTimeCol" });
+      }
       const byCols = explicitBy ?? nonInferredEntityKeys(frame) ?? [];
       for (const c of byCols) requireCol(frame, c, { caller: "otel.counterRate", label: "by" });
       const timeRt = frameColsOf(frame).find((c) => c.name === timeCol)?.rt;
       const isTime = timeRt?.kind === "time" || timeRt?.kind === "date";
-      const win = { ...(byCols.length ? { by: byCols } : {}), orderBy: [asc(timeCol)] };
+      const win = { ...(byCols.length ? { by: byCols } : {}), orderBy: resolveOrderSpec(frame, timeCol).map((c) => asc(c)) };
 
       const prevValTmp = "__otel_cr_prev_v";
       const prevTsTmp = "__otel_cr_prev_t";
+      const prevStartTmp = "__otel_cr_prev_s";
       const nullF64 = lit(null, t.Nullable(t.Float64));
 
+      const dropCols = [prevValTmp, prevTsTmp];
+      if (startTimeCol !== undefined) dropCols.push(prevStartTmp);
+
       const staged = (frame as Frame<S>).untyped()
-        .assign((r) => ({
-          [prevValTmp]: r[valCol]!.cast(t.Float64).shift(1, win),
-          [prevTsTmp]: r[timeCol]!.shift(1, win),
-        }))
+        .assign((r) => {
+          const rec: Record<string, C.RowValue> = {
+            [prevValTmp]: r[valCol]!.cast(t.Float64).shift(1, win),
+            [prevTsTmp]: r[timeCol]!.shift(1, win),
+          };
+          if (startTimeCol !== undefined) {
+            rec[prevStartTmp] = r[startTimeCol]!.shift(1, win);
+          }
+          return rec;
+        })
         .assign((r) => {
           const cur = r[valCol]!.cast(t.Float64);
           const prev = r[prevValTmp]!.cast(t.Float64);
           const curT = r[timeCol]!;
           const prevT = r[prevTsTmp]!;
-          const isReset = prev.notNull().and(cur.lt(prev));
+          let resetCond = cur.lt(prev);
+          if (startTimeCol !== undefined) {
+            const curS = r[startTimeCol]!;
+            const prevS = r[prevStartTmp]!;
+            resetCond = resetCond.or(prevS.notNull().and(curS.ne(prevS)));
+          }
+          const isReset = prev.notNull().and(resetCond).fillNull(false);
           const increase = when(
             [
               [prev.isNull(), nullF64],
-              [cur.lt(prev), cur],
+              [isReset, cur],
             ],
             cur.sub(prev),
           );
@@ -1591,9 +1859,9 @@ export const counterRate: {
             ? when(
                 [[prevT.isNull(), nullF64]],
                 (curT as unknown as { dt: { diff(o: unknown, u: string): Expr<TFloat, boolean> } }).dt
-                  .diff(prevT, "ms")
+                  .diff(prevT, "ns")
                   .cast(t.Float64)
-                  .div(1000),
+                  .div(1e9),
               )
             : when([[prevT.isNull(), nullF64]], curT.cast(t.Float64).sub(prevT.cast(t.Float64)));
           return {
@@ -1612,7 +1880,7 @@ export const counterRate: {
             ),
           };
         })
-        .drop(prevValTmp, prevTsTmp);
+        .drop(...dropCols);
 
       return withOptionalRoles(staged, {
         measures: Object.freeze([
@@ -1653,21 +1921,22 @@ function interpExpr(
   target: Expr<TFloat, boolean>,
   mode: "linear" | "exponential",
 ): Expr<TFloat, boolean> {
-  const frac = target.sub(prevCum).div(bucketCount);
+  const safeCnt = bucketCount.nullIf(0);
+  const frac = target.sub(prevCum).div(safeCnt);
   const linear = lower.add(upper.sub(lower).mul(frac));
-  if (mode === "exponential") {
-    return when(
-      [[bucketCount.gt(0).and(lower.gt(0)).and(upper.gt(0)), lower.mul(upper.div(lower).pow(frac))]],
-      when([[bucketCount.gt(0), linear]], lower),
-    );
-  }
-  return when([[bucketCount.gt(0), linear]], lower);
+  const finiteVal = mode === "exponential"
+    ? when(
+        [[bucketCount.gt(0).and(lower.gt(0)).and(upper.gt(0)), lower.mul(upper.div(lower).pow(frac))]],
+        when([[bucketCount.gt(0), linear]], lower),
+      )
+    : when([[bucketCount.gt(0), linear]], lower);
+  return when([[upper.isFinite(), finiteVal]], lower);
 }
 
 /**
  * Compute linear or exponential quantile estimates from explicit-bounds OTel histograms.
  * Supports both wide OTel array histograms (`explicit_bounds`, `bucket_counts`, optionally with static `bounds`)
- * and Prometheus-style long row-per-bucket histograms (when `le` is provided).
+ * and Prometheus-style long row-per-bucket histograms (when `le` is provided; set `cumulative: true` for cumulative counts).
  * Zero `fn.*` escape hatches; round-trips through `loadPlan({ mode: "safe" })` with empty `allowFunctions`.
  */
 export const histogramQuantiles: {
@@ -1688,7 +1957,7 @@ export const histogramQuantiles: {
   ): FrameFn<S, HistogramQuantilesSchema<S, Quantiles, By>>;
 } = /* @__PURE__ */ dualFrame(
   "otel.histogramQuantiles",
-  "boundsCol countsCol bounds le countCol minBound mode maxBuckets quantiles by",
+  "boundsCol countsCol bounds le countCol cumulative minBound mode maxBuckets quantiles by",
   <
     S extends Schema = DynamicSchema,
     const Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
@@ -1708,6 +1977,7 @@ export const histogramQuantiles: {
     if (!Number.isSafeInteger(maxBuckets) || maxBuckets < 1 || maxBuckets > 64) {
       fail("E-TYPE", `otel.histogramQuantiles({ maxBuckets }) must be an integer in [1, 64], got ${String(maxBuckets)}.`);
     }
+    const cumulative = requireBool(opts.cumulative, false, "otel.histogramQuantiles", "cumulative");
     const quantiles = parseHistogramQuantiles(opts.quantiles);
     const byCols = byListOf(opts.by);
     const staticBounds = opts.bounds;
@@ -1738,15 +2008,30 @@ export const histogramQuantiles: {
         requireCol(frame, longCountCol, { numeric: true, caller: "otel.histogramQuantiles", label: "countCol" });
         const grpKeys = [...byCols, leCol];
         const win = { ...(byCols.length ? { by: byCols } : {}), orderBy: [asc(leCol)] };
-        const byBucket = (frame as Frame<S>).untyped()
-          .groupBy(grpKeys)
-          .agg((r) => ({ __hq_cnt: r[longCountCol]!.cast(t.Float64).sum() }))
-          .assign((r) => ({
-            __hq_cum: r["__hq_cnt"]!.cast(t.Float64).sum().cum(win),
-            __hq_prev_cum: r["__hq_cnt"]!.cast(t.Float64).sum().cum(win).sub(r["__hq_cnt"]!.cast(t.Float64)),
-            __hq_total: r["__hq_cnt"]!.cast(t.Float64).sum().over(byCols.length ? { by: byCols } : undefined),
-            __hq_prev_le: r[leCol]!.cast(t.Float64).shift(1, win).fillNull(minBound),
-          }));
+        const baseLong = (frame as Frame<S>).untyped().filter((r) => r[leCol]!.notNull());
+        const withBucketCnt = cumulative
+          ? baseLong
+              .groupBy(grpKeys)
+              .agg((r) => ({ __hq_raw_cum: r[longCountCol]!.cast(t.Float64).sum() }))
+              .assign((r) => ({
+                __hq_prev_raw: r["__hq_raw_cum"]!.cast(t.Float64).shift(1, win).fillNull(0),
+              }))
+              .assign((r) => {
+                const rawCum = r["__hq_raw_cum"]!.cast(t.Float64);
+                const prevRaw = r["__hq_prev_raw"]!.cast(t.Float64);
+                return {
+                  __hq_cnt: when([[rawCum.ge(prevRaw), rawCum.sub(prevRaw)]], zeroF64),
+                };
+              })
+          : baseLong
+              .groupBy(grpKeys)
+              .agg((r) => ({ __hq_cnt: r[longCountCol]!.cast(t.Float64).sum() }));
+        const byBucket = withBucketCnt.assign((r) => ({
+          __hq_cum: r["__hq_cnt"]!.cast(t.Float64).sum().cum(win),
+          __hq_prev_cum: r["__hq_cnt"]!.cast(t.Float64).sum().cum(win).sub(r["__hq_cnt"]!.cast(t.Float64)),
+          __hq_total: r["__hq_cnt"]!.cast(t.Float64).sum().over(byCols.length ? { by: byCols } : undefined),
+          __hq_prev_le: r[leCol]!.cast(t.Float64).shift(1, win).fillNull(minBound),
+        }));
         const out = byBucket
           .groupBy(byCols)
           .agg((r) => {
@@ -1794,11 +2079,16 @@ export const histogramQuantiles: {
           rec[`__hc_${i}`] = counts.arr.at(i + 1).cast(t.Float64).fillNull(0).sum();
         }
         if (staticBounds === undefined) {
-          const bounds = r[boundsCol] as unknown as { arr: { at(i: number): Expr<TFloat, boolean>; len(): Expr<TInt, boolean>; max(): Expr<TFloat, boolean> } };
+          const bounds = r[boundsCol] as unknown as {
+            arr: { at(i: number): Expr<TFloat, boolean>; len(): Expr<TInt, boolean>; max(): Expr<TFloat, boolean> };
+          };
           rec["__hb_len"] = bounds.arr.len().cast(t.Float64).max();
+          rec["__hb_len_min"] = bounds.arr.len().cast(t.Float64).min();
           rec["__hb_max"] = bounds.arr.max().cast(t.Float64).max();
           for (let i = 0; i < numBounds; i++) {
-            rec[`__hb_${i}`] = bounds.arr.at(i + 1).cast(t.Float64).max();
+            const bi = bounds.arr.at(i + 1).cast(t.Float64);
+            rec[`__hb_${i}`] = bi.max();
+            rec[`__hb_min_${i}`] = bi.min();
           }
         }
         return rec;
@@ -1808,8 +2098,8 @@ export const histogramQuantiles: {
       const dropNames: string[] = [];
       for (let i = 0; i < numCounts; i++) dropNames.push(`__hc_${i}`);
       if (staticBounds === undefined) {
-        dropNames.push("__hb_len", "__hb_max");
-        for (let i = 0; i < numBounds; i++) dropNames.push(`__hb_${i}`);
+        dropNames.push("__hb_len", "__hb_len_min", "__hb_max");
+        for (let i = 0; i < numBounds; i++) dropNames.push(`__hb_${i}`, `__hb_min_${i}`);
       }
 
       const withQuantiles = grouped.assign((r) => {
@@ -1832,6 +2122,17 @@ export const histogramQuantiles: {
           );
         }
         const bLen = staticBounds === undefined ? r["__hb_len"]!.cast(t.Float64).fillNull(0) : undefined;
+        let boundsInvalid: Expr<TBool, boolean> = lit(false, t.Bool);
+        if (staticBounds === undefined) {
+          const bLenMin = r["__hb_len_min"]!.cast(t.Float64).fillNull(0);
+          boundsInvalid = bLen!.ne(bLenMin).or(bLen!.gt(maxBuckets));
+          for (let i = 0; i < numBounds; i++) {
+            const hi = r[`__hb_${i}`]!.cast(t.Float64);
+            const lo = r[`__hb_min_${i}`]!.cast(t.Float64);
+            boundsInvalid = boundsInvalid.or(bLen!.ge(i + 1).and(hi.ne(lo).fillNull(false)));
+          }
+          boundsInvalid = boundsInvalid.fillNull(true);
+        }
         const rec: Record<string, C.RowValue> = { count: total };
         for (const qc of quantiles) {
           const target = total.mul(qc.q);
@@ -1846,7 +2147,7 @@ export const histogramQuantiles: {
             branches.push([cond, interpExpr(lower, upper, prevCum, cnts[i]!, target, mode)]);
           }
           const lastBound = staticBounds !== undefined ? bnds[numBounds - 1]! : r["__hb_max"]!.cast(t.Float64);
-          rec[qc.label] = when([[total.le(0), nullF64]], when(branches, lastBound));
+          rec[qc.label] = when([[total.le(0).or(boundsInvalid), nullF64]], when(branches, lastBound));
         }
         return rec;
       }).drop(...dropNames);
@@ -1874,6 +2175,7 @@ export const otel: OtelNamespace = /* @__PURE__ */ Object.freeze({
   redMetrics,
   apdex,
   sloSummary,
+  burnRateAlert,
   traceSummary,
   serviceDependencies,
   logSummary,

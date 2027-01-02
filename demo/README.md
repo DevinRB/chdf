@@ -87,7 +87,7 @@ node demo/pull-playground.ts
 
 ## End-to-end verification
 
-The Playwright test suite in [`demo/e2e.py`](e2e.py) verifies Monaco TypeScript autocomplete, zero unexpected diagnostics across all 11 lessons and 36 recipes, live ClickHouse Playground execution, offline behavior, and `/chdf` subpath hosting. Requires Python 3 and Playwright with Chromium:
+The Playwright test suite in [`demo/e2e.py`](e2e.py) verifies Monaco TypeScript autocomplete, zero unexpected diagnostics across all 11 lessons and 37 recipes, live ClickHouse Playground execution, offline behavior, and `/chdf` subpath hosting. Requires Python 3 and Playwright with Chromium:
 
 ```bash
 python3 demo/e2e.py --offline           # deterministic checks with zero external network calls

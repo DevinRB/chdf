@@ -125,7 +125,7 @@ export const solveRoot: {
         .assign((r) => {
           const x = r[scratchX]!.cast(t.Float64) as unknown as QfFloatExpr;
           const residual = r[scratchFx]!.cast(t.Float64) as unknown as QfFloatExpr;
-          const conv = residual.abs().le(tolerance);
+          const conv = residual.abs().le(tolerance).fillNull(false);
           return {
             [outName]: nullOnNonConverged ? when([[conv, x]], null) : x,
             [residualName]: residual,

@@ -1767,8 +1767,8 @@
       "example": ".pipe(ts.ohlcv({ on: \"ts\", every: \"1d\", price: \"px\", size: \"qty\", by: \"symbol\" }))"
     },
     "ts.returns": {
-      "summary": "Compute simple percentage (\"simple\") or difference (\"diff\") period-over-period returns using strictly backward lags (direct or curried `.pipe()`).",
-      "signature": "ts.returns(frame, opts) | ts.returns({ value, orderBy?, by?, periods?, kind?: \"simple\" | \"diff\", as? }) => FrameFn",
+      "summary": "Compute simple percentage (\"simple\"), log (\"log\"), or difference (\"diff\") period-over-period returns using strictly backward lags (direct or curried `.pipe()`).",
+      "signature": "ts.returns(frame, opts) | ts.returns({ value, orderBy?, by?, periods?, kind?: \"simple\" | \"diff\" | \"log\", as? }) => FrameFn",
       "example": ".pipe(ts.returns({ value: \"close\", orderBy: \"date\", by: \"symbol\" }))"
     },
     "ts.zscore": {
@@ -1785,6 +1785,11 @@
       "summary": "Append multiple lagged copies (`<prefix>1`, `<prefix>5`, ...) of a column for causal feature engineering (direct or curried `.pipe()`).",
       "signature": "ts.lagFeatures(frame, opts) | ts.lagFeatures({ value, lags, by?, orderBy?, prefix? }) => FrameFn",
       "example": ".pipe(ts.lagFeatures({ value: \"close\", lags: [1, 5, 20], by: \"symbol\", orderBy: \"date\" }))"
+    },
+    "ts.ewma": {
+      "summary": "Append causal exponentially weighted moving average (`ewm().cum()`) by duration `halflife` or `rows`.",
+      "signature": "ts.ewma(frame, opts) | ts.ewma({ value, halflife | rows, by?, on?, orderBy?, as? }) => FrameFn",
+      "example": ".pipe(ts.ewma({ value: \"px\", rows: 10, by: \"symbol\", on: \"ts\" }))"
     },
     "exact.std": {
       "summary": "Overflow-free standard deviation over integer columns using exact Int256 intermediate sums.",

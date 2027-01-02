@@ -256,9 +256,11 @@ test("L8, L11 [fixture]: createSealedHandler tags queryId/endpoint/hash JSON by 
 test("L8, L10 [fixture]: ops.sealedQueryStats builds safe SQL over system.query_log and normalizes rows", async () => {
   assert.equal(ops.sealedQueryStats, sealedQueryStats);
   let capturedSql = "";
+  let capturedParams: Record<string, unknown> | undefined;
   const mockSession = {
-    async queryAsync(sql: string) {
+    async queryBindAsync(sql: string, params: Record<string, unknown>) {
       capturedSql = sql;
+      capturedParams = params;
       return {
         data: [
           {
@@ -280,7 +282,9 @@ test("L8, L10 [fixture]: ops.sealedQueryStats builds safe SQL over system.query_
   const res = await sealedQueryStats(mockSession, { window: "1h", limit: 15, queryId: "sales'ByRegion" });
   assert.equal(res.windowSeconds, 3600);
   assert.match(capturedSql, /JSONExtractString\(`log_comment`, 'chdf'\) = 'sealed'/);
-  assert.match(capturedSql, /sales\\'ByRegion/);
+  assert.match(capturedSql, /\{chdf_query_id:String\}/);
+  assert.doesNotMatch(capturedSql, /sales/);
+  assert.deepEqual(capturedParams, { chdf_query_id: "sales'ByRegion" });
   assert.match(capturedSql, /LIMIT 15$/);
   assert.deepEqual(res.rows[0], {
     queryId: "salesByRegion",
@@ -295,6 +299,16 @@ test("L8, L10 [fixture]: ops.sealedQueryStats builds safe SQL over system.query_
     errors: 1,
   });
 
+  // Raw session lacking bind methods must refuse string filters (L8).
+  await assert.rejects(
+    () => sealedQueryStats({ async queryAsync() { return { data: [] }; } }, { queryId: "x" }),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-CAPABILITY",
+  );
+  // Lone UTF-16 surrogates are rejected with E-TYPE (L8).
+  await assert.rejects(
+    () => sealedQueryStats(mockSession, { queryId: "\uD800" }),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE",
+  );
   await assert.rejects(
     () => sealedQueryStats({}),
     (err: unknown) => err instanceof ChdfError && err.code === "E-CAPABILITY",

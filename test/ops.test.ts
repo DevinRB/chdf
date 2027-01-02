@@ -13,11 +13,14 @@ import {
   dictionaryHealth,
   diskCacheHealth,
   fullScanQueries,
+  liveQueries,
   ops,
   partHealth,
+  queryErrors,
   queryLogSummary,
   refreshableViewHealth,
   replicaHealth,
+  sealedQueryStats,
   slowQueries,
   stuckMutations,
 } from "../src/packs/ops.ts";
@@ -1347,4 +1350,212 @@ test("L12 [fixture]: (Wave E2, #735) ops queryLogSummary({ by: 'user' }) resolve
   // @ts-expect-error unannotated frame defaults to 'user', not 'actor'
   assert.throws(() => qPlain.sortBy("actor"), /E-NAME/);
   assert.ok(qPlain.sql().sql.includes("user"));
+});
+
+test("§5.6, L8, L10, L12, L15 [fixture]: (#791, ADR 0261) ops health bug fixes, static schemas, liveQueries, queryErrors, live system tables, and parameterized sealedQueryStats", async () => {
+  assert.equal(ops.liveQueries, liveQueries);
+  assert.equal(ops.queryErrors, queryErrors);
+
+  // 1. dictionaryHealth: epoch-0 last_successful_update_time is NOT flagged stale; LOADED_AND_RELOADING is healthy
+  const dicts = toLocal(
+    fromRows(
+      [
+        { database: "d", name: "lazy", status: "LOADED", bytes_allocated: 100, element_count: 10, last_exception: "", last_successful_update_time: "1970-01-01T00:00:00Z" },
+        { database: "d", name: "reloading", status: "LOADED_AND_RELOADING", bytes_allocated: 200, element_count: 20, last_exception: "", last_successful_update_time: "2026-10-15T11:59:30Z" },
+      ],
+      {
+        columns: {
+          database: t.String,
+          name: t.String,
+          status: t.String,
+          bytes_allocated: t.UInt64,
+          element_count: t.UInt64,
+          last_exception: t.String,
+          last_successful_update_time: t.DateTime("UTC"),
+        },
+      },
+    ),
+    { now: FIXED_NOW },
+  );
+  const dctOut = dictionaryHealth(dicts, { staleAfterSeconds: 60 }).sortBy("name").collect().toObjects();
+  assert.equal(dctOut[0]!["name"], "lazy");
+  assert.equal(dctOut[0]!["last_update_age_s"], null);
+  assert.equal(dctOut[0]!["is_stale"], false);
+  assert.equal(dctOut[0]!["is_unhealthy"], false);
+  assert.equal(dctOut[1]!["name"], "reloading");
+  assert.equal(dctOut[1]!["is_loaded"], true);
+  assert.equal(dctOut[1]!["is_stale"], false);
+  assert.equal(dctOut[1]!["is_unhealthy"], false);
+
+  // 2. diskCacheHealth: total_space = 0 emits NULL ratios and is_low_space = false
+  const disks = toLocal(
+    fromRows(
+      [{ name: "virtual", free_space: 0, total_space: 0 }],
+      { columns: { name: t.String, free_space: t.UInt64, total_space: t.UInt64 } },
+    ),
+  );
+  const dskOut = diskCacheHealth(disks).collect().toObjects();
+  assert.equal(dskOut[0]!["free_ratio"], null);
+  assert.equal(dskOut[0]!["used_ratio"], null);
+  assert.equal(dskOut[0]!["is_low_space"], false);
+
+  // 3. replicaHealth: non-empty zookeeper_exception triggers is_unhealthy; non-numeric queue_size fails E-TYPE
+  const reps = toLocal(
+    fromRows(
+      [{ database: "d", table: "zk_bad", is_readonly: 0, is_session_expired: 0, queue_size: 0, absolute_delay: 0, total_replicas: 2, active_replicas: 2, zookeeper_exception: "KeeperException" }],
+      {
+        columns: {
+          database: t.String,
+          table: t.String,
+          is_readonly: t.UInt8,
+          is_session_expired: t.UInt8,
+          queue_size: t.UInt32,
+          absolute_delay: t.UInt32,
+          total_replicas: t.UInt8,
+          active_replicas: t.UInt8,
+          zookeeper_exception: t.String,
+        },
+      },
+    ),
+  );
+  const repOut = replicaHealth(reps).collect().toObjects();
+  assert.equal(repOut[0]!["is_unhealthy"], true);
+  assert.throws(
+    () =>
+      replicaHealth(
+        tableRef("system", "replicas", {
+          database: t.String,
+          table: t.String,
+          is_readonly: t.UInt8,
+          is_session_expired: t.UInt8,
+          queue_size: t.String,
+          absolute_delay: t.UInt32,
+          total_replicas: t.UInt8,
+          active_replicas: t.UInt8,
+        }),
+      ),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+
+  // 4. ops.liveQueries & ops.queryErrors on LocalFrame, safe-mode IR, and live ClickHouse system tables
+  const procsLocal = toLocal(
+    fromRows(
+      [
+        { query_id: "q_fast", user: "default", query: "SELECT 1", elapsed: 0.2, read_rows: 1, read_bytes: 8, memory_usage: 1024, peak_memory_usage: 2048, is_cancelled: 0, is_internal: 0 },
+        { query_id: "q_slow", user: "analyst", query: "SELECT count() FROM big", elapsed: 25.0, read_rows: 1000, read_bytes: 8000, memory_usage: 4096, peak_memory_usage: 8192, is_cancelled: 0, is_internal: 0 },
+        { query_id: "q_int", user: "system", query: "MERGE", elapsed: 99.0, read_rows: 1000, read_bytes: 8000, memory_usage: 4096, peak_memory_usage: 8192, is_cancelled: 0, is_internal: 1 },
+      ],
+      {
+        columns: {
+          query_id: t.String,
+          user: t.String,
+          query: t.String,
+          elapsed: t.Float64,
+          read_rows: t.UInt64,
+          read_bytes: t.UInt64,
+          memory_usage: t.Int64,
+          peak_memory_usage: t.Int64,
+          is_cancelled: t.UInt8,
+          is_internal: t.UInt8,
+        },
+      },
+    ),
+  );
+  const lqOut = liveQueries(procsLocal, { onlyWarnings: true }).collect().toObjects();
+  assert.equal(lqOut.length, 1);
+  assert.equal(lqOut[0]!["query_id"], "q_slow");
+  assert.equal(lqOut[0]!["is_slow"], true);
+  assert.equal(lqOut[0]!["is_warning"], true);
+
+  const errsLocal = toLocal(
+    fromRows(
+      [
+        { name: "UNKNOWN_IDENTIFIER", code: 47, value: 12, last_error_time: "2026-10-15T11:30:00Z", last_error_message: "missing col", remote: 0 },
+        { name: "OLD_ERR", code: 60, value: 5, last_error_time: "2026-10-01T00:00:00Z", last_error_message: "old", remote: 1 },
+      ],
+      {
+        columns: {
+          name: t.String,
+          code: t.Int32,
+          value: t.UInt64,
+          last_error_time: t.DateTime("UTC"),
+          last_error_message: t.String,
+          remote: t.UInt8,
+        },
+      },
+    ),
+    { now: FIXED_NOW },
+  );
+  const qeOut = queryErrors(errsLocal, { window: "2h", includeRemote: false }).collect().toObjects();
+  assert.equal(qeOut.length, 1);
+  assert.equal(qeOut[0]!["name"], "UNKNOWN_IDENTIFIER");
+  assert.equal(qeOut[0]!["is_recent"], true);
+  assert.equal(qeOut[0]!["is_remote"], false);
+
+  // Live ClickHouse system.processes & system.errors (common 26.8/26.12 columns)
+  const liveProcsRef = tableRef("system", "processes", {
+    query_id: t.String,
+    user: t.String,
+    query: t.String,
+    elapsed: t.Float64,
+    read_rows: t.UInt64,
+    read_bytes: t.UInt64,
+    memory_usage: t.Int64,
+    peak_memory_usage: t.Int64,
+    is_cancelled: t.UInt8,
+    is_internal: t.UInt8,
+    current_database: t.String,
+    client_name: t.String,
+    normalized_query_hash: t.UInt64,
+  });
+  const liveErrsRef = tableRef("system", "errors", {
+    name: t.String,
+    code: t.Int32,
+    value: t.UInt64,
+    last_error_time: t.DateTime("UTC"),
+    last_error_message: t.String,
+    remote: t.UInt8,
+  });
+  const liveLq = liveQueries(liveProcsRef);
+  const liveQe = queryErrors(liveErrsRef);
+  assert.equal(planHash(loadPlan(canonicalize(liveLq.toIR()), { mode: "safe", allowFunctions: [] })), planHash(liveLq.toIR()));
+  assert.equal(planHash(loadPlan(canonicalize(liveQe.toIR()), { mode: "safe", allowFunctions: [] })), planHash(liveQe.toIR()));
+  for (const session of RUN_SESSIONS) {
+    assert.ok(Array.isArray(db.run(liveLq, session)));
+    assert.ok(Array.isArray(db.run(liveQe, session, {}, {}, FIXED_NOW)));
+  }
+
+  // 5. sealedQueryStats Connection path uses rawSql parameterized binds (zero literal interpolation)
+  let capturedRaw: { node?: unknown } | undefined;
+  const fakeConn = {
+    db: "default",
+    query(rawExpr: unknown) {
+      capturedRaw = rawExpr as { node?: unknown };
+      return {
+        async collect() {
+          return fromRows([], {
+            columns: {
+              query_id: t.String,
+              hash: t.String,
+              requests: t.UInt64,
+              rps: t.Float64,
+              p50_ms: t.Float64,
+              p95_ms: t.Float64,
+              p99_ms: t.Float64,
+              total_read_rows: t.UInt64,
+              total_read_bytes: t.UInt64,
+              errors: t.UInt64,
+            },
+          });
+        },
+      };
+    },
+  };
+  await sealedQueryStats(fakeConn, { queryId: "q'inject", hash: "h\"123" });
+  const rawJson = JSON.stringify(capturedRaw?.node ?? {});
+  assert.ok(rawJson.includes("q'inject"), "rawSql node must carry value separately");
+  assert.doesNotMatch(rawJson, /'q\\'inject'|'q'inject'/, "must never wrap filter in single quotes");
+  const fakeParts = (capturedRaw?.node as { parts?: readonly unknown[] })?.parts ?? [];
+  const litParts = fakeParts.filter((p) => typeof p === "object" && p !== null && (p as { kind?: string }).kind === "lit");
+  assert.equal(litParts.length, 2, "must emit 2 separate typed lit IR nodes for L8 parameterization");
 });

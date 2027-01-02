@@ -2336,5 +2336,60 @@ export const questions: readonly Question[] = [
         .limit(5);
     },
   },
+  {
+    id: "domain-packs-ewma-log-returns-and-sre-wave-g4",
+    asks: "How do open issues trend under causal ts.ewma and log returns alongside verified otel.burnRateAlert, ops.liveQueries, and ops.queryErrors diagnostics?",
+    // Exercises Wave G4 (ADR 0261, #791): ts.ewma(), ts.returns({ kind: "log" }), otel.burnRateAlert(),
+    // ops.liveQueries(), and ops.queryErrors() with rounded Float64 outputs for chdb vs server parity.
+    frame: () => {
+      const spLoc = toLocal(
+        fromRows(
+          [
+            { Timestamp: "2026-01-01T00:50:00.000Z", ServiceName: "api", SpanKind: "SPAN_KIND_SERVER", StatusCode: "Error" },
+            { Timestamp: "2026-01-01T00:57:00.000Z", ServiceName: "api", SpanKind: "SPAN_KIND_SERVER", StatusCode: "Error" },
+            { Timestamp: "2026-01-01T00:57:00.000Z", ServiceName: "api", SpanKind: "SPAN_KIND_SERVER", StatusCode: "OK" },
+          ],
+          { columns: { Timestamp: t.DateTime64(3, "UTC"), ServiceName: t.String, SpanKind: t.String, StatusCode: t.String } },
+        ),
+        { now: "2026-01-01T01:00:00.000Z" },
+      );
+      const br = otel.burnRateAlert(spLoc, { objective: 0.99, longWindow: "1h", shortWindow: "5m", burnThreshold: 10 }).collect();
+      const lq = ops.liveQueries(
+        toLocal(
+          fromRows(
+            [{ query_id: "q1", user: "default", query: "SELECT 1", elapsed: 15, read_rows: 10, read_bytes: 80, memory_usage: 1024, peak_memory_usage: 2048, is_cancelled: 0, is_internal: 0 }],
+            { columns: { query_id: t.String, user: t.String, query: t.String, elapsed: t.Float64, read_rows: t.UInt64, read_bytes: t.UInt64, memory_usage: t.Int64, peak_memory_usage: t.Int64, is_cancelled: t.UInt8, is_internal: t.UInt8 } },
+          ),
+        ),
+        { onlyWarnings: true },
+      ).collect();
+      const qe = ops.queryErrors(
+        toLocal(
+          fromRows(
+            [{ name: "UNKNOWN_IDENTIFIER", code: 47, value: 3, last_error_time: "2026-01-01T00:55:00Z", last_error_message: "bad col", remote: 0 }],
+            { columns: { name: t.String, code: t.Int32, value: t.UInt64, last_error_time: t.DateTime("UTC"), last_error_message: t.String, remote: t.UInt8 } },
+          ),
+          { now: "2026-01-01T01:00:00.000Z" },
+        ),
+        { window: "1h" },
+      ).collect();
+      if (br.numRows !== 1 || lq.numRows !== 1 || qe.numRows !== 1) {
+        throw new Error("Expected Wave G4 SRE & ops diagnostics checks to produce 1 row each.");
+      }
+      return issues
+        .filter({ state: "open" })
+        .assign((r) => ({ score: r.number.cast(t.Float64).add(10) }))
+        .pipe(ts.returns({ value: "score", orderBy: "number", kind: "log" }))
+        .pipe(ts.ewma({ value: "score", orderBy: "number", rows: 3 }))
+        .select((r) => ({
+          number: r.number,
+          title: r.title,
+          log_ret: r.score_ret.round(6),
+          ewma_score: r.score_ewma.round(6),
+        }))
+        .sortBy("number")
+        .limit(5);
+    },
+  },
 ];
 

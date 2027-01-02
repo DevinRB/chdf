@@ -1,8 +1,10 @@
 // ClickHouse `system.*` operational diagnostics pack (`@chdf/chdf/packs/ops`, §3.2, §5.6; #424, decision 0140).
 //
-// Pure functions expanding eagerly to core chdf Expr, Agg, Roles, and Frame nodes over
+// 14 synchronous pure functions expanding eagerly to core chdf Expr, Agg, Roles, and Frame nodes over
 // standard ClickHouse operational tables (`system.query_log`, `system.parts`, `system.columns`,
-// `system.parts_columns`, `system.mutations`, `system.merges`):
+// `system.parts_columns`, `system.mutations`, `system.merges`, `system.replicas`, `system.disks`,
+// `system.dictionaries`, `system.processes`, `system.errors`), plus the async L8-parameterized
+// `sealedQueryStats()` helper:
 // - Query log hotspot & latency rollups (`queryLogSummary`, grouping by `normalized_query_hash`, extracted `chdf_plan_hash`, or `user`)
 // - Slow / heavy query detection (`slowQueries`)
 // - Low-selectivity full-scan detection (`fullScanQueries`)
@@ -10,13 +12,16 @@
 // - Column storage & compression efficiency with table share via `.over()` (`columnCompression`)
 // - Active / failing / stuck mutations (`stuckMutations`)
 // - Active background merges & mutation merges (`activeMerges`)
+// - Refreshable MV, replica, disk/cache, and dictionary health (`refreshableViewHealth`, `replicaHealth`, `diskCacheHealth`, `dictionaryHealth`)
+// - Live queries & server error rollups (`liveQueries`, `queryErrors`)
 //
 // For multi-node / ClickHouse Cloud deployments, wrap `system.query_log` with `clusterAllReplicas`:
 //   `conn.query(sql\`SELECT * FROM clusterAllReplicas('default', system.query_log)\`).pipe(ops.queryLogSummary({ window: "1h" }))`
 // (`initialOnly` defaults to `true` when `is_initial_query` is present so distributed queries aren't double-counted).
 //
 // Zero runtime dependencies, zero prototype patching, zero custom IR nodes, and zero `fn.*` escape hatches:
-// every plan produced by `@chdf/chdf/packs/ops` round-trips through `loadPlan(..., { mode: "safe" })`.
+// every plan produced by the 14 synchronous `@chdf/chdf/packs/ops` builders round-trips through `loadPlan(..., { mode: "safe" })`,
+// and `sealedQueryStats()` binds string filters via typed L8 parameters.
 
 import type * as C from "../../spec/contracts.ts";
 import type {
@@ -38,7 +43,7 @@ import type {
   TStr,
   TypeSpecs,
 } from "../../spec/contracts.ts";
-import { ident } from "../classify.ts";
+import { ident, illFormed } from "../classify.ts";
 import { fail } from "../errors.ts";
 import { ago as agoImpl, ascSpec, count as countImpl, descSpec, literal, now as nowImpl, rawSql, relativeDate, when as whenImpl, zoneOf } from "../expr.ts";
 import { takes } from "../takes.ts";
@@ -649,54 +654,330 @@ export type RefreshableViewHealthSchema<
       >
   : DynamicSchema;
 
-export interface ReplicaHealthOptions {
+type OpsOptField<
+  S extends Schema,
+  Explicit extends string | undefined,
+  Default extends string,
+  Out extends string,
+  Val,
+> = [Explicit] extends [string]
+  ? { readonly [K in Out]: Val }
+  : Default extends keyof S
+    ? { readonly [K in Out]: Val }
+    : {};
+
+export interface ReplicaHealthOptions<
+  Db extends string = "database",
+  Tbl extends string = "table",
+  FutureParts extends string | undefined = undefined,
+  PartsToCheck extends string | undefined = undefined,
+  InsertsInQueue extends string | undefined = undefined,
+  MergesInQueue extends string | undefined = undefined,
+  ZkExc extends string | undefined = undefined,
+> {
   readonly maxDelaySeconds?: number;
   readonly maxQueueSize?: number;
   readonly onlyUnhealthy?: boolean;
   readonly limit?: number;
-  readonly databaseCol?: string;
-  readonly tableCol?: string;
+  readonly databaseCol?: Db;
+  readonly tableCol?: Tbl;
   readonly isReadonlyCol?: string;
   readonly isSessionExpiredCol?: string;
-  readonly futurePartsCol?: string;
-  readonly partsToCheckCol?: string;
+  readonly futurePartsCol?: FutureParts;
+  readonly partsToCheckCol?: PartsToCheck;
   readonly queueSizeCol?: string;
-  readonly insertsInQueueCol?: string;
-  readonly mergesInQueueCol?: string;
+  readonly insertsInQueueCol?: InsertsInQueue;
+  readonly mergesInQueueCol?: MergesInQueue;
   readonly absoluteDelayCol?: string;
   readonly totalReplicasCol?: string;
   readonly activeReplicasCol?: string;
-  readonly zookeeperExceptionCol?: string;
+  readonly zookeeperExceptionCol?: ZkExc;
 }
 
-export interface DiskCacheHealthOptions {
+export type ReplicaHealthSchema<
+  S extends Schema = DynamicSchema,
+  Db extends string = "database",
+  Tbl extends string = "table",
+  FutureParts extends string | undefined = undefined,
+  PartsToCheck extends string | undefined = undefined,
+  InsertsInQueue extends string | undefined = undefined,
+  MergesInQueue extends string | undefined = undefined,
+  ZkExc extends string | undefined = undefined,
+> = string extends keyof S
+  ? DynamicSchema
+  : AsSchema<
+      Simplify<
+        {
+          readonly database: Db extends keyof S ? S[Db] : ColType<TStr, false>;
+          readonly table: Tbl extends keyof S ? S[Tbl] : ColType<TStr, false>;
+          readonly is_readonly_flag: ColType<TBool, false>;
+          readonly is_expired_flag: ColType<TBool, false>;
+          readonly total_replicas: ColType<TFloat, false>;
+          readonly active_replicas: ColType<TFloat, false>;
+          readonly replica_ratio: ColType<TFloat, false>;
+          readonly queue_size: ColType<TFloat, false>;
+          readonly absolute_delay: ColType<TFloat, false>;
+          readonly is_degraded: ColType<TBool, false>;
+          readonly is_lagging: ColType<TBool, false>;
+          readonly is_queue_high: ColType<TBool, false>;
+          readonly is_unhealthy: ColType<TBool, false>;
+        } &
+          OpsOptField<S, FutureParts, "future_parts", "future_parts", ColType<TFloat, false>> &
+          OpsOptField<S, PartsToCheck, "parts_to_check", "parts_to_check", ColType<TFloat, false>> &
+          OpsOptField<S, InsertsInQueue, "inserts_in_queue", "inserts_in_queue", ColType<TFloat, false>> &
+          OpsOptField<S, MergesInQueue, "merges_in_queue", "merges_in_queue", ColType<TFloat, false>> &
+          OpsOptField<
+            S,
+            ZkExc,
+            "zookeeper_exception",
+            "zookeeper_exception",
+            [ZkExc] extends [string]
+              ? ZkExc extends keyof S ? S[ZkExc] : ColType<TStr, false>
+              : "zookeeper_exception" extends keyof S ? S["zookeeper_exception"] : ColType<TStr, false>
+          >
+      >
+    >;
+
+export interface DiskCacheHealthOptions<
+  Name extends string = "name",
+  Type extends string | undefined = undefined,
+  Unreserved extends string | undefined = undefined,
+  KeepFree extends string | undefined = undefined,
+  CacheHits extends string | undefined = undefined,
+  CacheMisses extends string | undefined = undefined,
+> {
   readonly minFreeRatio?: number;
   readonly onlyUnhealthy?: boolean;
   readonly limit?: number;
-  readonly nameCol?: string;
+  readonly nameCol?: Name;
   readonly freeSpaceCol?: string;
   readonly totalSpaceCol?: string;
-  readonly unreservedSpaceCol?: string;
-  readonly keepFreeSpaceCol?: string;
-  readonly typeCol?: string;
-  readonly cacheHitsCol?: string;
-  readonly cacheMissesCol?: string;
+  readonly unreservedSpaceCol?: Unreserved;
+  readonly keepFreeSpaceCol?: KeepFree;
+  readonly typeCol?: Type;
+  readonly cacheHitsCol?: CacheHits;
+  readonly cacheMissesCol?: CacheMisses;
 }
 
-export interface DictionaryHealthOptions {
+type HasBothCacheCols<
+  S extends Schema,
+  Hits extends string | undefined,
+  Misses extends string | undefined,
+> = ([Hits] extends [string] ? true : "cache_hits" extends keyof S ? true : false) extends true
+  ? [Misses] extends [string] ? true : "cache_misses" extends keyof S ? true : false
+  : false;
+
+export type DiskCacheHealthSchema<
+  S extends Schema = DynamicSchema,
+  Name extends string = "name",
+  Type extends string | undefined = undefined,
+  Unreserved extends string | undefined = undefined,
+  KeepFree extends string | undefined = undefined,
+  CacheHits extends string | undefined = undefined,
+  CacheMisses extends string | undefined = undefined,
+> = string extends keyof S
+  ? DynamicSchema
+  : AsSchema<
+      Simplify<
+        {
+          readonly name: Name extends keyof S ? S[Name] : ColType<TStr, false>;
+          readonly free_space: ColType<TFloat, false>;
+          readonly total_space: ColType<TFloat, false>;
+          readonly used_space: ColType<TFloat, false>;
+          readonly free_ratio: ColType<TFloat, true>;
+          readonly used_ratio: ColType<TFloat, true>;
+          readonly is_low_space: ColType<TBool, false>;
+        } &
+          OpsOptField<
+            S,
+            Type,
+            "type",
+            "type",
+            [Type] extends [string]
+              ? Type extends keyof S ? S[Type] : ColType<TStr, false>
+              : "type" extends keyof S ? S["type"] : ColType<TStr, false>
+          > &
+          OpsOptField<S, Unreserved, "unreserved_space", "unreserved_space", ColType<TFloat, false>> &
+          OpsOptField<S, Unreserved, "unreserved_space", "unreserved_ratio", ColType<TFloat, true>> &
+          OpsOptField<S, KeepFree, "keep_free_space", "keep_free_space", ColType<TFloat, false>> &
+          (HasBothCacheCols<S, CacheHits, CacheMisses> extends true
+            ? {
+                readonly cache_hits: ColType<TFloat, false>;
+                readonly cache_misses: ColType<TFloat, false>;
+                readonly cache_hit_ratio: ColType<TFloat, true>;
+              }
+            : {})
+      >
+    >;
+
+export interface DictionaryHealthOptions<
+  Db extends string = "database",
+  Name extends string = "name",
+  LoadFactor extends string | undefined = undefined,
+  LoadingDuration extends string | undefined = undefined,
+  LastUpdate extends string | undefined = undefined,
+> {
   readonly staleAfterSeconds?: number;
   readonly onlyUnhealthy?: boolean;
   readonly limit?: number;
-  readonly databaseCol?: string;
-  readonly nameCol?: string;
+  readonly databaseCol?: Db;
+  readonly nameCol?: Name;
   readonly statusCol?: string;
   readonly bytesAllocatedCol?: string;
   readonly elementCountCol?: string;
-  readonly loadFactorCol?: string;
-  readonly loadingDurationCol?: string;
-  readonly lastUpdateCol?: string;
+  readonly loadFactorCol?: LoadFactor;
+  readonly loadingDurationCol?: LoadingDuration;
+  readonly lastUpdateCol?: LastUpdate;
   readonly lastExceptionCol?: string;
 }
+
+export type DictionaryHealthSchema<
+  S extends Schema = DynamicSchema,
+  Db extends string = "database",
+  Name extends string = "name",
+  LoadFactor extends string | undefined = undefined,
+  LoadingDuration extends string | undefined = undefined,
+  LastUpdate extends string | undefined = undefined,
+> = string extends keyof S
+  ? DynamicSchema
+  : AsSchema<
+      Simplify<
+        {
+          readonly database: Db extends keyof S ? S[Db] : ColType<TStr, false>;
+          readonly name: Name extends keyof S ? S[Name] : ColType<TStr, false>;
+          readonly status: ColType<TStr, false>;
+          readonly is_loaded: ColType<TBool, false>;
+          readonly has_exception: ColType<TBool, false>;
+          readonly bytes_allocated: ColType<TFloat, false>;
+          readonly allocated_mib: ColType<TFloat, false>;
+          readonly element_count: ColType<TFloat, false>;
+          readonly avg_bytes_per_element: ColType<TFloat, true>;
+          readonly last_exception: ColType<TStr, false>;
+          readonly is_stale: ColType<TBool, false>;
+          readonly is_unhealthy: ColType<TBool, false>;
+        } &
+          OpsOptField<S, LoadFactor, "load_factor", "load_factor", ColType<TFloat, false>> &
+          OpsOptField<S, LoadingDuration, "loading_duration", "loading_duration", ColType<TFloat, false>> &
+          OpsOptField<
+            S,
+            LastUpdate,
+            "last_successful_update_time",
+            "last_successful_update_time",
+            [LastUpdate] extends [string]
+              ? LastUpdate extends keyof S ? S[LastUpdate] : ColType<TStr, true>
+              : "last_successful_update_time" extends keyof S ? S["last_successful_update_time"] : ColType<TStr, true>
+          > &
+          OpsOptField<S, LastUpdate, "last_successful_update_time", "last_update_age_s", ColType<TFloat, true>>
+      >
+    >;
+
+export interface LiveQueriesOptions<
+  QueryId extends string = "query_id",
+  User extends string = "user",
+  Query extends string = "query",
+  CurrentDb extends string | undefined = undefined,
+  ClientName extends string | undefined = undefined,
+  Hash extends string | undefined = undefined,
+> {
+  /** Minimum elapsed seconds filter (`elapsed >= minElapsedSeconds`). */
+  readonly minElapsedSeconds?: number;
+  /** Exclude internal queries (`is_internal = 0`) when `is_internal` is present (default `true`). */
+  readonly excludeInternal?: boolean;
+  /** Elapsed-seconds threshold setting `is_slow = true` (default `10`). */
+  readonly warnElapsedSeconds?: number;
+  /** Memory-bytes threshold setting `is_high_memory = true` (default `1_073_741_824` = 1 GiB). */
+  readonly warnMemoryBytes?: number;
+  /** Return only warning rows (`is_slow || is_high_memory || is_cancelled_flag`, default `false`). */
+  readonly onlyWarnings?: boolean;
+  /** Optional positive integer row limit. */
+  readonly limit?: number;
+  readonly queryIdCol?: QueryId;
+  readonly userCol?: User;
+  readonly queryCol?: Query;
+  readonly elapsedCol?: string;
+  readonly readRowsCol?: string;
+  readonly readBytesCol?: string;
+  readonly memoryUsageCol?: string;
+  readonly peakMemoryUsageCol?: string;
+  readonly isCancelledCol?: string;
+  readonly isInternalCol?: string;
+  readonly currentDatabaseCol?: CurrentDb;
+  readonly clientNameCol?: ClientName;
+  readonly normalizedQueryHashCol?: Hash;
+}
+
+export type LiveQueriesSchema<
+  S extends Schema = DynamicSchema,
+  QueryId extends string = "query_id",
+  User extends string = "user",
+  Query extends string = "query",
+  CurrentDb extends string | undefined = undefined,
+  ClientName extends string | undefined = undefined,
+  Hash extends string | undefined = undefined,
+> = string extends keyof S
+  ? DynamicSchema
+  : AsSchema<
+      Simplify<
+        {
+          readonly query_id: QueryId extends keyof S ? S[QueryId] : ColType<TStr, false>;
+          readonly user: User extends keyof S ? S[User] : ColType<TStr, false>;
+          readonly query: Query extends keyof S ? S[Query] : ColType<TStr, false>;
+          readonly elapsed: ColType<TFloat, false>;
+          readonly read_rows: ColType<TFloat, false>;
+          readonly read_bytes: ColType<TFloat, false>;
+          readonly memory_usage: ColType<TFloat, false>;
+          readonly peak_memory_usage: ColType<TFloat, false>;
+          readonly is_cancelled_flag: ColType<TBool, false>;
+          readonly is_slow: ColType<TBool, false>;
+          readonly is_high_memory: ColType<TBool, false>;
+          readonly is_warning: ColType<TBool, false>;
+        } &
+          OpsOptField<S, CurrentDb, "current_database", "current_database", ColType<TStr, false>> &
+          OpsOptField<S, ClientName, "client_name", "client_name", ColType<TStr, false>> &
+          OpsOptField<S, Hash, "normalized_query_hash", "normalized_query_hash", ColType<TStr, false>>
+      >
+    >;
+
+export interface QueryErrorsOptions<
+  Name extends string = "name",
+  LastErrorTime extends string = "last_error_time",
+  LastErrorMessage extends string = "last_error_message",
+> {
+  /** Optional relative lookback window (e.g. `"1h"`, `"24h"`) filtering `last_error_time >= ago(window)`. */
+  readonly window?: FixedDurationInput;
+  /** Minimum error count filter (`value >= minCount`, default `1`). */
+  readonly minCount?: number;
+  /** Include remote replica errors (`remote != 0`, default `true`). */
+  readonly includeRemote?: boolean;
+  /** Optional positive integer row limit. */
+  readonly limit?: number;
+  readonly nameCol?: Name;
+  readonly codeCol?: string;
+  readonly valueCol?: string;
+  readonly lastErrorTimeCol?: LastErrorTime;
+  readonly lastErrorMessageCol?: LastErrorMessage;
+  readonly remoteCol?: string;
+}
+
+export type QueryErrorsSchema<
+  S extends Schema = DynamicSchema,
+  Name extends string = "name",
+  LastErrorTime extends string = "last_error_time",
+  LastErrorMessage extends string = "last_error_message",
+> = string extends keyof S
+  ? DynamicSchema
+  : AsSchema<
+      Simplify<{
+        readonly name: Name extends keyof S ? S[Name] : ColType<TStr, false>;
+        readonly code: ColType<TInt<64, true>, false>;
+        readonly count: ColType<TFloat, false>;
+        readonly last_error_time: LastErrorTime extends keyof S ? S[LastErrorTime] : ColType<TStr, false>;
+        readonly last_error_message: LastErrorMessage extends keyof S ? S[LastErrorMessage] : ColType<TStr, false>;
+        readonly is_remote: ColType<TBool, false>;
+        readonly age_seconds: ColType<TFloat, true>;
+        readonly is_recent: ColType<TBool, false>;
+      }>
+    >;
 
 export interface SealedQueryStatsOptions {
   /** Relative lookback window (e.g. `"15m"`, `"1h"`, `"24h"`). Default `"1h"`. */
@@ -746,6 +1027,8 @@ export interface OpsNamespace {
   readonly replicaHealth: typeof replicaHealth;
   readonly diskCacheHealth: typeof diskCacheHealth;
   readonly dictionaryHealth: typeof dictionaryHealth;
+  readonly liveQueries: typeof liveQueries;
+  readonly queryErrors: typeof queryErrors;
   readonly sealedQueryStats: typeof sealedQueryStats;
 }
 
@@ -2021,12 +2304,46 @@ export const refreshableViewHealth: {
  * degraded active replica ratios, replication delay lag, and elevated queue sizes.
  */
 export const replicaHealth: {
-  <F extends FrameLike>(frame: F, opts?: ReplicaHealthOptions): SameFrame<F, DynamicSchema>;
-  <S extends Schema = DynamicSchema>(opts?: ReplicaHealthOptions): FrameFn<S, DynamicSchema>;
+  <
+    F extends FrameLike,
+    const Db extends string = "database",
+    const Tbl extends string = "table",
+    const FutureParts extends string | undefined = undefined,
+    const PartsToCheck extends string | undefined = undefined,
+    const InsertsInQueue extends string | undefined = undefined,
+    const MergesInQueue extends string | undefined = undefined,
+    const ZkExc extends string | undefined = undefined,
+  >(
+    frame: F,
+    opts?: ReplicaHealthOptions<Db, Tbl, FutureParts, PartsToCheck, InsertsInQueue, MergesInQueue, ZkExc>,
+  ): SameFrame<F, ReplicaHealthSchema<SchemaOfFrame<F>, Db, Tbl, FutureParts, PartsToCheck, InsertsInQueue, MergesInQueue, ZkExc>>;
+  <
+    S extends Schema = DynamicSchema,
+    const Db extends string = "database",
+    const Tbl extends string = "table",
+    const FutureParts extends string | undefined = undefined,
+    const PartsToCheck extends string | undefined = undefined,
+    const InsertsInQueue extends string | undefined = undefined,
+    const MergesInQueue extends string | undefined = undefined,
+    const ZkExc extends string | undefined = undefined,
+  >(
+    opts?: ReplicaHealthOptions<Db, Tbl, FutureParts, PartsToCheck, InsertsInQueue, MergesInQueue, ZkExc>,
+  ): FrameFn<S, ReplicaHealthSchema<S, Db, Tbl, FutureParts, PartsToCheck, InsertsInQueue, MergesInQueue, ZkExc>>;
 } = /* @__PURE__ */ dualFrame(
   "ops.replicaHealth",
   "maxDelaySeconds maxQueueSize onlyUnhealthy limit databaseCol tableCol isReadonlyCol isSessionExpiredCol futurePartsCol partsToCheckCol queueSizeCol insertsInQueueCol mergesInQueueCol absoluteDelayCol totalReplicasCol activeReplicasCol zookeeperExceptionCol",
-  <S extends Schema = DynamicSchema>(opts: ReplicaHealthOptions = {}): FrameFn<S, DynamicSchema> => {
+  <
+    S extends Schema = DynamicSchema,
+    const Db extends string = "database",
+    const Tbl extends string = "table",
+    const FutureParts extends string | undefined = undefined,
+    const PartsToCheck extends string | undefined = undefined,
+    const InsertsInQueue extends string | undefined = undefined,
+    const MergesInQueue extends string | undefined = undefined,
+    const ZkExc extends string | undefined = undefined,
+  >(
+    opts: ReplicaHealthOptions<Db, Tbl, FutureParts, PartsToCheck, InsertsInQueue, MergesInQueue, ZkExc> = {},
+  ): FrameFn<S, ReplicaHealthSchema<S, Db, Tbl, FutureParts, PartsToCheck, InsertsInQueue, MergesInQueue, ZkExc>> => {
     const maxDelaySeconds = opts.maxDelaySeconds !== undefined
       ? requireNonNegNumber(opts.maxDelaySeconds, "ops.replicaHealth", "maxDelaySeconds")
       : 300;
@@ -2047,8 +2364,11 @@ export const replicaHealth: {
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "ops.replicaHealth");
-      for (const c of [dbCol, tableCol, roCol, expCol, qCol, delayCol, totalCol, activeCol]) {
+      for (const c of [dbCol, tableCol, roCol, expCol]) {
         requireCol(frame, c, { caller: "ops.replicaHealth", label: c });
+      }
+      for (const c of [qCol, delayCol, totalCol, activeCol]) {
+        requireCol(frame, c, { numeric: true, caller: "ops.replicaHealth", label: c });
       }
       const futCol = optionalCol(frame, opts.futurePartsCol, "future_parts", { caller: "ops.replicaHealth", label: "futurePartsCol", numeric: true });
       const checkCol = optionalCol(frame, opts.partsToCheckCol, "parts_to_check", { caller: "ops.replicaHealth", label: "partsToCheckCol", numeric: true });
@@ -2058,15 +2378,18 @@ export const replicaHealth: {
 
       let out = (frame as Frame<S>).untyped()
         .select((r) => {
-          const ro = r[roCol]!.cast(t.Float64).gt(0);
-          const exp = r[expCol]!.cast(t.Float64).gt(0);
+          const ro = r[roCol]!.cast(t.Float64).gt(0).fillNull(false);
+          const exp = r[expCol]!.cast(t.Float64).gt(0).fillNull(false);
           const q = r[qCol]!.cast(t.Float64);
           const delay = r[delayCol]!.cast(t.Float64);
           const tot = r[totalCol]!.cast(t.Float64);
           const act = r[activeCol]!.cast(t.Float64);
-          const isDegraded = act.lt(tot);
-          const isLagging = delay.gt(maxDelaySeconds);
-          const isQueueHigh = q.gt(maxQueueSize);
+          const isDegraded = act.lt(tot).fillNull(false);
+          const isLagging = delay.gt(maxDelaySeconds).fillNull(false);
+          const isQueueHigh = q.gt(maxQueueSize).fillNull(false);
+          const hasZkExc = zkExcCol !== undefined
+            ? r[zkExcCol]!.cast(t.String).fillNull("").ne("").fillNull(false)
+            : (lit(false, t.Bool) as Expr<TBool, boolean>);
           const rec: Record<string, C.RowValue> = {
             database: r[dbCol]!,
             table: r[tableCol]!,
@@ -2080,7 +2403,7 @@ export const replicaHealth: {
             is_degraded: isDegraded,
             is_lagging: isLagging,
             is_queue_high: isQueueHigh,
-            is_unhealthy: ro.or(exp).or(isDegraded).or(isLagging).or(isQueueHigh),
+            is_unhealthy: ro.or(exp).or(isDegraded).or(isLagging).or(isQueueHigh).or(hasZkExc).fillNull(false),
           };
           if (futCol !== undefined) rec["future_parts"] = r[futCol]!.cast(t.Float64);
           if (checkCol !== undefined) rec["parts_to_check"] = r[checkCol]!.cast(t.Float64);
@@ -2103,7 +2426,10 @@ export const replicaHealth: {
       out = sortBySpecs(out, [desc("is_unhealthy"), desc("absolute_delay"), desc("queue_size"), asc("database"), asc("table")]);
       if (limit !== undefined) out = out.limit(limit);
       return out;
-    }) as unknown as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<
+      S,
+      ReplicaHealthSchema<S, Db, Tbl, FutureParts, PartsToCheck, InsertsInQueue, MergesInQueue, ZkExc>
+    >;
   },
 );
 
@@ -2112,12 +2438,43 @@ export const replicaHealth: {
  * computing free/used/unreserved space ratios, low-space alerts, and optional `cache_hit_ratio`.
  */
 export const diskCacheHealth: {
-  <F extends FrameLike>(frame: F, opts?: DiskCacheHealthOptions): SameFrame<F, DynamicSchema>;
-  <S extends Schema = DynamicSchema>(opts?: DiskCacheHealthOptions): FrameFn<S, DynamicSchema>;
+  <
+    F extends FrameLike,
+    const Name extends string = "name",
+    const Type extends string | undefined = undefined,
+    const Unreserved extends string | undefined = undefined,
+    const KeepFree extends string | undefined = undefined,
+    const CacheHits extends string | undefined = undefined,
+    const CacheMisses extends string | undefined = undefined,
+  >(
+    frame: F,
+    opts?: DiskCacheHealthOptions<Name, Type, Unreserved, KeepFree, CacheHits, CacheMisses>,
+  ): SameFrame<F, DiskCacheHealthSchema<SchemaOfFrame<F>, Name, Type, Unreserved, KeepFree, CacheHits, CacheMisses>>;
+  <
+    S extends Schema = DynamicSchema,
+    const Name extends string = "name",
+    const Type extends string | undefined = undefined,
+    const Unreserved extends string | undefined = undefined,
+    const KeepFree extends string | undefined = undefined,
+    const CacheHits extends string | undefined = undefined,
+    const CacheMisses extends string | undefined = undefined,
+  >(
+    opts?: DiskCacheHealthOptions<Name, Type, Unreserved, KeepFree, CacheHits, CacheMisses>,
+  ): FrameFn<S, DiskCacheHealthSchema<S, Name, Type, Unreserved, KeepFree, CacheHits, CacheMisses>>;
 } = /* @__PURE__ */ dualFrame(
   "ops.diskCacheHealth",
   "minFreeRatio onlyUnhealthy limit nameCol freeSpaceCol totalSpaceCol unreservedSpaceCol keepFreeSpaceCol typeCol cacheHitsCol cacheMissesCol",
-  <S extends Schema = DynamicSchema>(opts: DiskCacheHealthOptions = {}): FrameFn<S, DynamicSchema> => {
+  <
+    S extends Schema = DynamicSchema,
+    const Name extends string = "name",
+    const Type extends string | undefined = undefined,
+    const Unreserved extends string | undefined = undefined,
+    const KeepFree extends string | undefined = undefined,
+    const CacheHits extends string | undefined = undefined,
+    const CacheMisses extends string | undefined = undefined,
+  >(
+    opts: DiskCacheHealthOptions<Name, Type, Unreserved, KeepFree, CacheHits, CacheMisses> = {},
+  ): FrameFn<S, DiskCacheHealthSchema<S, Name, Type, Unreserved, KeepFree, CacheHits, CacheMisses>> => {
     const minFreeRatio = opts.minFreeRatio ?? 0.15;
     if (typeof minFreeRatio !== "number" || !Number.isFinite(minFreeRatio) || minFreeRatio < 0 || minFreeRatio > 1) {
       fail("E-TYPE", `ops.diskCacheHealth({ minFreeRatio }) must be in [0, 1], got ${String(minFreeRatio)}.`);
@@ -2131,23 +2488,25 @@ export const diskCacheHealth: {
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "ops.diskCacheHealth");
-      for (const c of [nameCol, freeCol, totalCol]) {
-        requireCol(frame, c, { caller: "ops.diskCacheHealth", label: c });
-      }
+      requireCol(frame, nameCol, { caller: "ops.diskCacheHealth", label: nameCol });
+      requireCol(frame, freeCol, { numeric: true, caller: "ops.diskCacheHealth", label: freeCol });
+      requireCol(frame, totalCol, { numeric: true, caller: "ops.diskCacheHealth", label: totalCol });
       const unresCol = optionalCol(frame, opts.unreservedSpaceCol, "unreserved_space", { caller: "ops.diskCacheHealth", label: "unreservedSpaceCol", numeric: true });
       const keepCol = optionalCol(frame, opts.keepFreeSpaceCol, "keep_free_space", { caller: "ops.diskCacheHealth", label: "keepFreeSpaceCol", numeric: true });
       const typeCol = optionalCol(frame, opts.typeCol, "type", { caller: "ops.diskCacheHealth", label: "typeCol" });
       const hitsCol = optionalCol(frame, opts.cacheHitsCol, "cache_hits", { caller: "ops.diskCacheHealth", label: "cacheHitsCol", numeric: true });
       const missesCol = optionalCol(frame, opts.cacheMissesCol, "cache_misses", { caller: "ops.diskCacheHealth", label: "cacheMissesCol", numeric: true });
       const hasCache = hitsCol !== undefined && missesCol !== undefined;
+      const nullF64 = lit(null, t.Nullable(t.Float64));
 
       let out = (frame as Frame<S>).untyped()
         .select((r) => {
           const free = r[freeCol]!.cast(t.Float64);
           const tot = r[totalCol]!.cast(t.Float64);
           const used = tot.sub(free);
-          const freeRatio = when([[tot.gt(0), free.div(tot)]], lit(0, t.Float64));
-          const usedRatio = when([[tot.gt(0), used.div(tot)]], lit(0, t.Float64));
+          const freeRatio = when([[tot.gt(0), free.div(tot)]], nullF64);
+          const usedRatio = when([[tot.gt(0), used.div(tot)]], nullF64);
+          const isLowSpace = when([[tot.gt(0), free.div(tot).lt(minFreeRatio)]], lit(false, t.Bool)).fillNull(false);
           const rec: Record<string, C.RowValue> = {
             name: r[nameCol]!,
             free_space: free,
@@ -2155,13 +2514,13 @@ export const diskCacheHealth: {
             used_space: used,
             free_ratio: freeRatio,
             used_ratio: usedRatio,
-            is_low_space: freeRatio.lt(minFreeRatio),
+            is_low_space: isLowSpace,
           };
           if (typeCol !== undefined) rec["type"] = r[typeCol]!;
           if (unresCol !== undefined) {
             const unres = r[unresCol]!.cast(t.Float64);
             rec["unreserved_space"] = unres;
-            rec["unreserved_ratio"] = when([[tot.gt(0), unres.div(tot)]], lit(0, t.Float64));
+            rec["unreserved_ratio"] = when([[tot.gt(0), unres.div(tot)]], nullF64);
           }
           if (keepCol !== undefined) rec["keep_free_space"] = r[keepCol]!.cast(t.Float64);
           if (hasCache) {
@@ -2170,7 +2529,7 @@ export const diskCacheHealth: {
             const all = hits.add(misses);
             rec["cache_hits"] = hits;
             rec["cache_misses"] = misses;
-            rec["cache_hit_ratio"] = when([[all.gt(0), hits.div(all)]], lit(null, t.Nullable(t.Float64)));
+            rec["cache_hit_ratio"] = when([[all.gt(0), hits.div(all)]], nullF64);
           }
           return rec;
         });
@@ -2189,7 +2548,10 @@ export const diskCacheHealth: {
       out = sortBySpecs(out, [desc("is_low_space"), asc("free_ratio"), asc("name")]);
       if (limit !== undefined) out = out.limit(limit);
       return out;
-    }) as unknown as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<
+      S,
+      DiskCacheHealthSchema<S, Name, Type, Unreserved, KeepFree, CacheHits, CacheMisses>
+    >;
   },
 );
 
@@ -2198,12 +2560,40 @@ export const diskCacheHealth: {
  * average bytes per element, and optional staleness.
  */
 export const dictionaryHealth: {
-  <F extends FrameLike>(frame: F, opts?: DictionaryHealthOptions): SameFrame<F, DynamicSchema>;
-  <S extends Schema = DynamicSchema>(opts?: DictionaryHealthOptions): FrameFn<S, DynamicSchema>;
+  <
+    F extends FrameLike,
+    const Db extends string = "database",
+    const Name extends string = "name",
+    const LoadFactor extends string | undefined = undefined,
+    const LoadingDuration extends string | undefined = undefined,
+    const LastUpdate extends string | undefined = undefined,
+  >(
+    frame: F,
+    opts?: DictionaryHealthOptions<Db, Name, LoadFactor, LoadingDuration, LastUpdate>,
+  ): SameFrame<F, DictionaryHealthSchema<SchemaOfFrame<F>, Db, Name, LoadFactor, LoadingDuration, LastUpdate>>;
+  <
+    S extends Schema = DynamicSchema,
+    const Db extends string = "database",
+    const Name extends string = "name",
+    const LoadFactor extends string | undefined = undefined,
+    const LoadingDuration extends string | undefined = undefined,
+    const LastUpdate extends string | undefined = undefined,
+  >(
+    opts?: DictionaryHealthOptions<Db, Name, LoadFactor, LoadingDuration, LastUpdate>,
+  ): FrameFn<S, DictionaryHealthSchema<S, Db, Name, LoadFactor, LoadingDuration, LastUpdate>>;
 } = /* @__PURE__ */ dualFrame(
   "ops.dictionaryHealth",
   "staleAfterSeconds onlyUnhealthy limit databaseCol nameCol statusCol bytesAllocatedCol elementCountCol loadFactorCol loadingDurationCol lastUpdateCol lastExceptionCol",
-  <S extends Schema = DynamicSchema>(opts: DictionaryHealthOptions = {}): FrameFn<S, DynamicSchema> => {
+  <
+    S extends Schema = DynamicSchema,
+    const Db extends string = "database",
+    const Name extends string = "name",
+    const LoadFactor extends string | undefined = undefined,
+    const LoadingDuration extends string | undefined = undefined,
+    const LastUpdate extends string | undefined = undefined,
+  >(
+    opts: DictionaryHealthOptions<Db, Name, LoadFactor, LoadingDuration, LastUpdate> = {},
+  ): FrameFn<S, DictionaryHealthSchema<S, Db, Name, LoadFactor, LoadingDuration, LastUpdate>> => {
     const staleAfterSeconds = opts.staleAfterSeconds !== undefined
       ? requireNonNegNumber(opts.staleAfterSeconds, "ops.dictionaryHealth", "staleAfterSeconds")
       : undefined;
@@ -2219,9 +2609,11 @@ export const dictionaryHealth: {
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "ops.dictionaryHealth");
-      for (const c of [dbCol, nameCol, statusCol, bytesCol, elemCol, excCol]) {
+      for (const c of [dbCol, nameCol, statusCol, excCol]) {
         requireCol(frame, c, { caller: "ops.dictionaryHealth", label: c });
       }
+      requireCol(frame, bytesCol, { numeric: true, caller: "ops.dictionaryHealth", label: bytesCol });
+      requireCol(frame, elemCol, { numeric: true, caller: "ops.dictionaryHealth", label: elemCol });
       const lfCol = optionalCol(frame, opts.loadFactorCol, "load_factor", { caller: "ops.dictionaryHealth", label: "loadFactorCol", numeric: true });
       const ldCol = optionalCol(frame, opts.loadingDurationCol, "loading_duration", { caller: "ops.dictionaryHealth", label: "loadingDurationCol", numeric: true });
       const updCol = optionalCol(frame, opts.lastUpdateCol, "last_successful_update_time", { caller: "ops.dictionaryHealth", label: "lastUpdateCol" });
@@ -2232,8 +2624,8 @@ export const dictionaryHealth: {
           const bytes = r[bytesCol]!.cast(t.Float64);
           const elems = r[elemCol]!.cast(t.Float64);
           const exc = r[excCol]!.cast(t.String);
-          const isLoaded = status.str.upper().eq("LOADED");
-          const hasExc = exc.ne("");
+          const isLoaded = status.str.upper().isIn(["LOADED", "LOADED_AND_RELOADING"]).fillNull(false);
+          const hasExc = exc.fillNull("").ne("").fillNull(false);
           let isStale = lit(false, t.Bool) as Expr<TBool, boolean>;
           const rec: Record<string, C.RowValue> = {
             database: r[dbCol]!,
@@ -2251,15 +2643,21 @@ export const dictionaryHealth: {
           if (ldCol !== undefined) rec["loading_duration"] = r[ldCol]!.cast(t.Float64);
           if (updCol !== undefined) {
             const upd = r[updCol]!;
-            const ageS = now().dt.diff(upd as never, "s").cast(t.Float64);
+            const hasLoadedTime = upd.notNull().and(
+              (upd as unknown as { dt: { toUnixTimestamp(): Expr<TInt, boolean> } }).dt.toUnixTimestamp().gt(0),
+            );
+            const ageS = when(
+              [[hasLoadedTime, now().dt.diff(upd as never, "s").cast(t.Float64)]],
+              lit(null, t.Nullable(t.Float64)),
+            );
             rec["last_successful_update_time"] = upd;
             rec["last_update_age_s"] = ageS;
             if (staleAfterSeconds !== undefined) {
-              isStale = ageS.gt(staleAfterSeconds);
+              isStale = hasLoadedTime.and(ageS.gt(staleAfterSeconds)).fillNull(false);
             }
           }
           rec["is_stale"] = isStale;
-          rec["is_unhealthy"] = isLoaded.not().or(hasExc).or(isStale);
+          rec["is_unhealthy"] = isLoaded.not().or(hasExc).or(isStale).fillNull(false);
           return rec;
         });
 
@@ -2276,15 +2674,250 @@ export const dictionaryHealth: {
       out = sortBySpecs(out, [desc("is_unhealthy"), desc("has_exception"), desc("bytes_allocated"), asc("database"), asc("name")]);
       if (limit !== undefined) out = out.limit(limit);
       return out;
-    }) as unknown as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<
+      S,
+      DictionaryHealthSchema<S, Db, Name, LoadFactor, LoadingDuration, LastUpdate>
+    >;
+  },
+);
+
+// ---------------------------------------------------------------------------
+// 9. Live Queries (`system.processes`) & Server Errors (`system.errors`)
+// ---------------------------------------------------------------------------
+
+/**
+ * Inspect currently executing ClickHouse queries from `system.processes` (using only common
+ * ClickHouse 26.8/26.12 columns) for slow, high-memory, or cancelled queries.
+ */
+export const liveQueries: {
+  <
+    F extends FrameLike,
+    const QueryId extends string = "query_id",
+    const User extends string = "user",
+    const Query extends string = "query",
+    const CurrentDb extends string | undefined = undefined,
+    const ClientName extends string | undefined = undefined,
+    const Hash extends string | undefined = undefined,
+  >(
+    frame: F,
+    opts?: LiveQueriesOptions<QueryId, User, Query, CurrentDb, ClientName, Hash>,
+  ): SameFrame<F, LiveQueriesSchema<SchemaOfFrame<F>, QueryId, User, Query, CurrentDb, ClientName, Hash>>;
+  <
+    S extends Schema = DynamicSchema,
+    const QueryId extends string = "query_id",
+    const User extends string = "user",
+    const Query extends string = "query",
+    const CurrentDb extends string | undefined = undefined,
+    const ClientName extends string | undefined = undefined,
+    const Hash extends string | undefined = undefined,
+  >(
+    opts?: LiveQueriesOptions<QueryId, User, Query, CurrentDb, ClientName, Hash>,
+  ): FrameFn<S, LiveQueriesSchema<S, QueryId, User, Query, CurrentDb, ClientName, Hash>>;
+} = /* @__PURE__ */ dualFrame(
+  "ops.liveQueries",
+  "minElapsedSeconds excludeInternal warnElapsedSeconds warnMemoryBytes onlyWarnings limit queryIdCol userCol queryCol elapsedCol readRowsCol readBytesCol memoryUsageCol peakMemoryUsageCol isCancelledCol isInternalCol currentDatabaseCol clientNameCol normalizedQueryHashCol",
+  <
+    S extends Schema = DynamicSchema,
+    const QueryId extends string = "query_id",
+    const User extends string = "user",
+    const Query extends string = "query",
+    const CurrentDb extends string | undefined = undefined,
+    const ClientName extends string | undefined = undefined,
+    const Hash extends string | undefined = undefined,
+  >(
+    opts: LiveQueriesOptions<QueryId, User, Query, CurrentDb, ClientName, Hash> = {},
+  ): FrameFn<S, LiveQueriesSchema<S, QueryId, User, Query, CurrentDb, ClientName, Hash>> => {
+    const minElapsedSeconds = opts.minElapsedSeconds !== undefined
+      ? requireNonNegNumber(opts.minElapsedSeconds, "ops.liveQueries", "minElapsedSeconds")
+      : undefined;
+    const excludeInternal = requireBool(opts.excludeInternal, true, "ops.liveQueries", "excludeInternal");
+    const warnElapsedSeconds = opts.warnElapsedSeconds !== undefined
+      ? requireNonNegNumber(opts.warnElapsedSeconds, "ops.liveQueries", "warnElapsedSeconds")
+      : 10;
+    const warnMemoryBytes = opts.warnMemoryBytes !== undefined
+      ? requireNonNegNumber(opts.warnMemoryBytes, "ops.liveQueries", "warnMemoryBytes")
+      : 1_073_741_824;
+    const onlyWarnings = requireBool(opts.onlyWarnings, false, "ops.liveQueries", "onlyWarnings");
+    const limit = requirePositiveInt(opts.limit, "ops.liveQueries", "limit");
+
+    const qidCol = ident(opts.queryIdCol ?? "query_id");
+    const userCol = ident(opts.userCol ?? "user");
+    const queryCol = ident(opts.queryCol ?? "query");
+    const elapsedCol = ident(opts.elapsedCol ?? "elapsed");
+    const rrCol = ident(opts.readRowsCol ?? "read_rows");
+    const rbCol = ident(opts.readBytesCol ?? "read_bytes");
+    const memCol = ident(opts.memoryUsageCol ?? "memory_usage");
+    const peakMemCol = ident(opts.peakMemoryUsageCol ?? "peak_memory_usage");
+    const cancelCol = ident(opts.isCancelledCol ?? "is_cancelled");
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "ops.liveQueries");
+      for (const c of [qidCol, userCol, queryCol, cancelCol]) {
+        requireCol(frame, c, { caller: "ops.liveQueries", label: c });
+      }
+      for (const c of [elapsedCol, rrCol, rbCol, memCol, peakMemCol]) {
+        requireCol(frame, c, { numeric: true, caller: "ops.liveQueries", label: c });
+      }
+      const internalCol = optionalCol(frame, opts.isInternalCol, "is_internal", { caller: "ops.liveQueries", label: "isInternalCol" });
+      const dbCol = optionalCol(frame, opts.currentDatabaseCol, "current_database", { caller: "ops.liveQueries", label: "currentDatabaseCol" });
+      const clientCol = optionalCol(frame, opts.clientNameCol, "client_name", { caller: "ops.liveQueries", label: "clientNameCol" });
+      const hashCol = optionalCol(frame, opts.normalizedQueryHashCol, "normalized_query_hash", { caller: "ops.liveQueries", label: "normalizedQueryHashCol" });
+
+      let cur = (frame as Frame<S>).untyped();
+      if (excludeInternal && internalCol !== undefined) {
+        cur = cur.filter((r) => r[internalCol]!.cast(t.Float64).eq(0).fillNull(true));
+      }
+      if (minElapsedSeconds !== undefined) {
+        cur = cur.filter((r) => r[elapsedCol]!.cast(t.Float64).ge(minElapsedSeconds));
+      }
+
+      let out = cur.select((r) => {
+        const elapsed = r[elapsedCol]!.cast(t.Float64);
+        const mem = r[memCol]!.cast(t.Float64);
+        const isCancelled = r[cancelCol]!.cast(t.Float64).gt(0).fillNull(false);
+        const isSlow = elapsed.ge(warnElapsedSeconds).fillNull(false);
+        const isHighMem = mem.ge(warnMemoryBytes).fillNull(false);
+        const rec: Record<string, C.RowValue> = {
+          query_id: r[qidCol]!,
+          user: r[userCol]!,
+          query: r[queryCol]!,
+          elapsed,
+          read_rows: r[rrCol]!.cast(t.Float64),
+          read_bytes: r[rbCol]!.cast(t.Float64),
+          memory_usage: mem,
+          peak_memory_usage: r[peakMemCol]!.cast(t.Float64),
+          is_cancelled_flag: isCancelled,
+          is_slow: isSlow,
+          is_high_memory: isHighMem,
+          is_warning: isSlow.or(isHighMem).or(isCancelled).fillNull(false),
+        };
+        if (dbCol !== undefined) rec["current_database"] = r[dbCol]!.cast(t.String);
+        if (clientCol !== undefined) rec["client_name"] = r[clientCol]!.cast(t.String);
+        if (hashCol !== undefined) rec["normalized_query_hash"] = r[hashCol]!.cast(t.String);
+        return rec;
+      });
+
+      if (onlyWarnings) out = out.filter((r) => r["is_warning"]!);
+      out = withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze(["elapsed", nonAdditiveRole("Per-query elapsed seconds cannot be summed across concurrent queries.", "s")] as const),
+          Object.freeze(["read_rows", additiveRole()] as const),
+          Object.freeze(["read_bytes", additiveRole({ unit: "bytes" })] as const),
+          Object.freeze(["memory_usage", additiveRole({ unit: "bytes" })] as const),
+          Object.freeze(["peak_memory_usage", nonAdditiveRole("Per-query peak memory usage cannot be summed across queries.", "bytes")] as const),
+        ]),
+      });
+      out = sortBySpecs(out, [desc("is_warning"), desc("elapsed"), desc("memory_usage"), asc("query_id")]);
+      if (limit !== undefined) out = out.limit(limit);
+      return out;
+    }) as unknown as FrameFn<
+      S,
+      LiveQueriesSchema<S, QueryId, User, Query, CurrentDb, ClientName, Hash>
+    >;
+  },
+);
+
+/**
+ * Inspect ClickHouse server error counters from `system.errors` (using only common ClickHouse
+ * 26.8/26.12 columns) with optional lookback window, minimum count, and recency flags.
+ */
+export const queryErrors: {
+  <
+    F extends FrameLike,
+    const Name extends string = "name",
+    const LastErrorTime extends string = "last_error_time",
+    const LastErrorMessage extends string = "last_error_message",
+  >(
+    frame: F,
+    opts?: QueryErrorsOptions<Name, LastErrorTime, LastErrorMessage>,
+  ): SameFrame<F, QueryErrorsSchema<SchemaOfFrame<F>, Name, LastErrorTime, LastErrorMessage>>;
+  <
+    S extends Schema = DynamicSchema,
+    const Name extends string = "name",
+    const LastErrorTime extends string = "last_error_time",
+    const LastErrorMessage extends string = "last_error_message",
+  >(
+    opts?: QueryErrorsOptions<Name, LastErrorTime, LastErrorMessage>,
+  ): FrameFn<S, QueryErrorsSchema<S, Name, LastErrorTime, LastErrorMessage>>;
+} = /* @__PURE__ */ dualFrame(
+  "ops.queryErrors",
+  "window minCount includeRemote limit nameCol codeCol valueCol lastErrorTimeCol lastErrorMessageCol remoteCol",
+  <
+    S extends Schema = DynamicSchema,
+    const Name extends string = "name",
+    const LastErrorTime extends string = "last_error_time",
+    const LastErrorMessage extends string = "last_error_message",
+  >(
+    opts: QueryErrorsOptions<Name, LastErrorTime, LastErrorMessage> = {},
+  ): FrameFn<S, QueryErrorsSchema<S, Name, LastErrorTime, LastErrorMessage>> => {
+    const windowInput = requirePositiveWindow(opts.window, "ops.queryErrors");
+    const minCount = opts.minCount !== undefined
+      ? requireNonNegNumber(opts.minCount, "ops.queryErrors", "minCount")
+      : 1;
+    const includeRemote = requireBool(opts.includeRemote, true, "ops.queryErrors", "includeRemote");
+    const limit = requirePositiveInt(opts.limit, "ops.queryErrors", "limit");
+
+    const nameCol = ident(opts.nameCol ?? "name");
+    const codeCol = ident(opts.codeCol ?? "code");
+    const valueCol = ident(opts.valueCol ?? "value");
+    const timeCol = ident(opts.lastErrorTimeCol ?? "last_error_time");
+    const msgCol = ident(opts.lastErrorMessageCol ?? "last_error_message");
+    const remoteCol = ident(opts.remoteCol ?? "remote");
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "ops.queryErrors");
+      for (const c of [nameCol, msgCol, remoteCol]) {
+        requireCol(frame, c, { caller: "ops.queryErrors", label: c });
+      }
+      requireCol(frame, codeCol, { numeric: true, caller: "ops.queryErrors", label: codeCol });
+      requireCol(frame, valueCol, { numeric: true, caller: "ops.queryErrors", label: valueCol });
+      requireTemporalCol(frame, timeCol, "ops.queryErrors", "lastErrorTimeCol");
+
+      let cur = (frame as Frame<S>).untyped();
+      cur = cur.filter((r) => r[valueCol]!.cast(t.Float64).ge(minCount));
+      if (!includeRemote) {
+        cur = cur.filter((r) => r[remoteCol]!.cast(t.Float64).eq(0).fillNull(false));
+      }
+      if (windowInput !== undefined) {
+        cur = cur.filter((r) => r[timeCol]!.ge(ago(windowInput) as never));
+      }
+
+      let out = cur.select((r) => {
+        const lastT = r[timeCol]!;
+        const hasTime = lastT.notNull().and(
+          (lastT as unknown as { dt: { toUnixTimestamp(): Expr<TInt, boolean> } }).dt.toUnixTimestamp().gt(0),
+        );
+        const ageS = when(
+          [[hasTime, now().dt.diff(lastT as never, "s").cast(t.Float64)]],
+          lit(null, t.Nullable(t.Float64)),
+        );
+        const isRecent = hasTime.and(ageS.le(3600)).fillNull(false);
+        return {
+          name: r[nameCol]!,
+          code: r[codeCol]!.cast(t.Int64),
+          count: r[valueCol]!.cast(t.Float64),
+          last_error_time: lastT,
+          last_error_message: r[msgCol]!,
+          is_remote: r[remoteCol]!.cast(t.Float64).gt(0).fillNull(false),
+          age_seconds: ageS,
+          is_recent: isRecent,
+        };
+      });
+
+      out = withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze(["count", additiveRole()] as const),
+          Object.freeze(["age_seconds", nonAdditiveRole("Error age seconds cannot be summed across error codes.", "s")] as const),
+        ]),
+      });
+      out = sortBySpecs(out, [desc("count"), asc("age_seconds"), asc("name")]);
+      if (limit !== undefined) out = out.limit(limit);
+      return out;
+    }) as unknown as FrameFn<S, QueryErrorsSchema<S, Name, LastErrorTime, LastErrorMessage>>;
   },
 );
 
 const SEALED_QUERY_TYPES_SQL = "'QueryFinish', 'ExceptionBeforeStart', 'ExceptionWhileProcessing'";
-
-function escapeOpsSqlString(s: string): string {
-  return s.replace(/[\\\t\n\r\0\b\f']/g, (c) => ({ "\\": "\\\\", "\t": "\\t", "\n": "\\n", "\r": "\\r", "\0": "\\0", "\b": "\\b", "\f": "\\f", "'": "\\'" })[c]!);
-}
 
 function quoteOpsTable(raw: string): string {
   const trimmed = raw.trim();
@@ -2328,6 +2961,7 @@ function normalizeStatRows(rawRows: readonly Record<string, unknown>[]): readonl
  * Query ClickHouse `system.query_log` for sealed gateway traffic tagged with
  * `JSONExtractString(log_comment, 'chdf') = 'sealed'`, aggregating per `(queryId, hash)`:
  * request count, RPS, p50/p95/p99 `query_duration_ms`, total `read_rows`, `read_bytes`, and errors (ADR 0248).
+ * String filters (`queryId`, `hash`) are bound as typed L8 parameters (never interpolated into SQL).
  */
 export const sealedQueryStats: (
   connOrCatalog: unknown,
@@ -2347,11 +2981,11 @@ export const sealedQueryStats: (
     const tableSql = quoteOpsTable(rawTable);
     const queryIdFilter = requireOptionalString(options.queryId, "ops.sealedQueryStats", "queryId");
     const hashFilter = requireOptionalString(options.hash, "ops.sealedQueryStats", "hash");
-    if (queryIdFilter !== undefined && /[\0\r\n]/.test(queryIdFilter)) {
-      fail("E-TYPE", "ops.sealedQueryStats({ queryId }) cannot contain control characters.");
+    if (queryIdFilter !== undefined && (/[\0\r\n]/.test(queryIdFilter) || illFormed(queryIdFilter))) {
+      fail("E-TYPE", "ops.sealedQueryStats({ queryId }) cannot contain control characters or lone surrogates.");
     }
-    if (hashFilter !== undefined && /[\0\r\n]/.test(hashFilter)) {
-      fail("E-TYPE", "ops.sealedQueryStats({ hash }) cannot contain control characters.");
+    if (hashFilter !== undefined && (/[\0\r\n]/.test(hashFilter) || illFormed(hashFilter))) {
+      fail("E-TYPE", "ops.sealedQueryStats({ hash }) cannot contain control characters or lone surrogates.");
     }
     const initialOnly = requireBool(options.initialOnly, true, "ops.sealedQueryStats", "initialOnly");
     const approx = requireBool(options.approx, true, "ops.sealedQueryStats", "approx");
@@ -2372,14 +3006,12 @@ export const sealedQueryStats: (
     if (initialOnly) {
       whereParts.push("`is_initial_query` = 1");
     }
-    if (queryIdFilter !== undefined) {
-      whereParts.push(`${qidExpr} = '${escapeOpsSqlString(queryIdFilter)}'`);
-    }
-    if (hashFilter !== undefined) {
-      whereParts.push(`${hashExpr} = '${escapeOpsSqlString(hashFilter)}'`);
-    }
 
-    const sql =
+    const bindParams: Record<string, unknown> = {};
+    const tplParts: string[] = [];
+    const tplValues: unknown[] = [];
+
+    const headSql =
       "SELECT\n" +
       `  ${qidExpr} AS \`query_id\`,\n` +
       `  ${hashExpr} AS \`hash\`,\n` +
@@ -2392,22 +3024,45 @@ export const sealedQueryStats: (
       "  toUInt64(sum(`read_bytes`)) AS `total_read_bytes`,\n" +
       "  toUInt64(countIf(`type` != 'QueryFinish' OR `exception_code` != 0)) AS `errors`\n" +
       `FROM ${tableSql}\n` +
-      `WHERE ${whereParts.join("\n  AND ")}\n` +
-      "GROUP BY `query_id`, `hash`\n" +
+      `WHERE ${whereParts.join("\n  AND ")}`;
+
+    const tailSql =
+      "\nGROUP BY `query_id`, `hash`\n" +
       "ORDER BY `requests` DESC, `p95_ms` DESC, `query_id` ASC, `hash` ASC\n" +
       `LIMIT ${limit}`;
+
+    let sessionSql = headSql;
+    let curTpl = headSql;
+    if (queryIdFilter !== undefined) {
+      sessionSql += `\n  AND ${qidExpr} = {chdf_query_id:String}`;
+      bindParams["chdf_query_id"] = queryIdFilter;
+      tplParts.push(`${curTpl}\n  AND ${qidExpr} = `);
+      tplValues.push(queryIdFilter);
+      curTpl = "";
+    }
+    if (hashFilter !== undefined) {
+      sessionSql += `\n  AND ${hashExpr} = {chdf_hash:String}`;
+      bindParams["chdf_hash"] = hashFilter;
+      tplParts.push(`${curTpl}\n  AND ${hashExpr} = `);
+      tplValues.push(hashFilter);
+      curTpl = "";
+    }
+    sessionSql += tailSql;
+    tplParts.push(`${curTpl}${tailSql}`);
+    const hasParams = tplValues.length > 0;
+    const sql = sessionSql;
 
     const target = connOrCatalog as {
       query?(arg: unknown, format?: string): unknown;
       queryAsync?(sqlText: string, opts?: { readonly format?: string }): Promise<unknown>;
-      execute?(req: unknown): Promise<{ readonly batches: AsyncIterable<Uint8Array> }>;
-      probe?(signal?: AbortSignal): Promise<unknown>;
+      queryBind?(sqlText: string, params: Record<string, unknown>, format?: string): unknown;
+      queryBindAsync?(sqlText: string, params: Record<string, unknown>, opts?: { readonly format?: string }): Promise<unknown>;
     };
 
     // 1. Live `Connection` / `LocalConnection` exposing `conn.query(sql\`...\`).collect()`
     if (typeof target.query === "function" && "db" in target) {
-      const tpl = Object.assign([sql], { raw: [sql] }) as unknown as TemplateStringsArray;
-      const frame = target.query(rawSql(tpl, [])) as { collect(): Promise<C.Table> };
+      const tpl = Object.assign(tplParts, { raw: tplParts }) as unknown as TemplateStringsArray;
+      const frame = target.query(rawSql(tpl, tplValues)) as { collect(): Promise<C.Table> };
       const tbl = await frame.collect();
       const qids = tableColumnArray(tbl, "query_id");
       const hashes = tableColumnArray(tbl, "hash");
@@ -2439,31 +3094,40 @@ export const sealedQueryStats: (
       return Object.freeze({ rows: Object.freeze(rows), windowSeconds, sql });
     }
 
-    // 2. Async/sync session (`chdb.Session` or test fake) returning JSON
-    if (typeof target.queryAsync === "function") {
-      const res = await target.queryAsync(sql, { format: "JSON" });
-      const data =
-        typeof res === "string"
-          ? ((JSON.parse(res) as { data?: Record<string, unknown>[] }).data ?? [])
-          : res && typeof res === "object" && "data" in res
-            ? ((res as { data: Record<string, unknown>[] }).data)
-            : Array.isArray(res)
-              ? (res as Record<string, unknown>[])
-              : [];
-      return Object.freeze({ rows: normalizeStatRows(data), windowSeconds, sql });
-    }
-    if (typeof target.query === "function") {
-      const res = await target.query(sql, "JSON");
-      const data =
-        typeof res === "string"
-          ? ((JSON.parse(res) as { data?: Record<string, unknown>[] }).data ?? [])
+    // 2. Async/sync parameterized session (`chdb.Session` or test fake) returning JSON
+    const parseJsonRows = (res: unknown): Record<string, unknown>[] =>
+      typeof res === "string"
+        ? ((JSON.parse(res) as { data?: Record<string, unknown>[] }).data ?? [])
+        : res && typeof res === "object" && "data" in res
+          ? (res as { data: Record<string, unknown>[] }).data
           : Array.isArray(res)
             ? (res as Record<string, unknown>[])
             : [];
-      return Object.freeze({ rows: normalizeStatRows(data), windowSeconds, sql });
+
+    if (typeof target.queryBindAsync === "function") {
+      const res = await target.queryBindAsync(sessionSql, bindParams, { format: "JSON" });
+      return Object.freeze({ rows: normalizeStatRows(parseJsonRows(res)), windowSeconds, sql });
+    }
+    if (typeof target.queryBind === "function") {
+      const res = await target.queryBind(sessionSql, bindParams, "JSON");
+      return Object.freeze({ rows: normalizeStatRows(parseJsonRows(res)), windowSeconds, sql });
+    }
+    if (hasParams) {
+      return fail(
+        "E-CAPABILITY",
+        "ops.sealedQueryStats() requires queryBindAsync/queryBind (or a chdf Connection/LocalConnection) when queryId or hash filters are supplied (L8).",
+      );
+    }
+    if (typeof target.queryAsync === "function") {
+      const res = await target.queryAsync(sessionSql, { format: "JSON" });
+      return Object.freeze({ rows: normalizeStatRows(parseJsonRows(res)), windowSeconds, sql });
+    }
+    if (typeof target.query === "function") {
+      const res = await target.query(sessionSql, "JSON");
+      return Object.freeze({ rows: normalizeStatRows(parseJsonRows(res)), windowSeconds, sql });
     }
 
-    return fail("E-CAPABILITY", "ops.sealedQueryStats() requires a live Connection, LocalConnection, or queryable session (query/queryAsync).");
+    return fail("E-CAPABILITY", "ops.sealedQueryStats() requires a live Connection, LocalConnection, or queryable session (query/queryAsync/queryBind).");
   },
 );
 
@@ -2480,5 +3144,7 @@ export const ops: OpsNamespace = /* @__PURE__ */ Object.freeze({
   replicaHealth,
   diskCacheHealth,
   dictionaryHealth,
+  liveQueries,
+  queryErrors,
   sealedQueryStats,
 });

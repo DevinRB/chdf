@@ -331,7 +331,7 @@ test("§14, #393: every ts.* entry in docs.json matches runtime takes() option k
   for (const m of tsSrc.matchAll(/(?:takes|dualFrame)\(\s*"(ts\.\w+)",\s*"(?:1 )?([^"]+)"/g)) {
     takesByFn.set(m[1]!, m[2]!.trim().split(/\s+/));
   }
-  assert.equal(takesByFn.size, 6, "expected 6 ts.* option-key definitions");
+  assert.equal(takesByFn.size, 7, "expected 7 ts.* option-key definitions");
   for (const [fnName, runtimeKeys] of takesByFn) {
     const entryDoc = docsFile.helpers[fnName];
     assert.ok(entryDoc, `missing docs.json helpers.${fnName}`);
@@ -353,9 +353,9 @@ test("§14, #393: every ts.* entry in docs.json matches runtime takes() option k
     const method = fnName.slice(3) as keyof typeof core.ts;
     assert.doesNotThrow(() => (core.ts[method] as (o: unknown) => unknown)(optsObj), `docs.json example for ${fnName} threw at runtime`);
   }
-  // Explicitly guard the 4 previously stale fields (#393)
+  // Explicitly guard the 4 previously stale fields (#393) and newly added kind: "log" (#791, ADR 0261)
   assert.ok(!docsFile.helpers["ts.ohlcv"]!.signature.includes("volume"), "ts.ohlcv must document size, not volume");
-  assert.ok(!docsFile.helpers["ts.returns"]!.summary.includes("log"), "ts.returns must not claim kind: log");
+  assert.ok(docsFile.helpers["ts.returns"]!.summary.includes("log"), "ts.returns must document kind: log (#791, ADR 0261)");
   assert.ok(docsFile.helpers["ts.returns"]!.signature.includes("orderBy"), "ts.returns must document orderBy");
   assert.ok(!docsFile.helpers["ts.vwap"]!.signature.includes("volume") && !docsFile.helpers["ts.vwap"]!.signature.includes("every"), "ts.vwap must document size and window|rows");
   assert.ok(docsFile.helpers["ts.lagFeatures"]!.signature.includes("orderBy") && !/\bon\b/.test(docsFile.helpers["ts.lagFeatures"]!.signature), "ts.lagFeatures must document orderBy, not on");
@@ -957,8 +957,8 @@ test("L10 [fixture]: (#671, M-35) guide() Option Shapes, pack-docs.json, and doc
   const cumLine = optionSection.find((l) => l.startsWith("cum(opts?):"));
   assert.ok(cumLine, "guide() Option Shapes must document cum(opts?)");
 
-  // 2. All 6 ts.* helpers + summarize/rollup in docs.json document dual-mode signatures
-  for (const name of ["ts.rollingStats", "ts.ohlcv", "ts.returns", "ts.zscore", "ts.vwap", "ts.lagFeatures"] as const) {
+  // 2. All 7 ts.* helpers + summarize/rollup in docs.json document dual-mode signatures
+  for (const name of ["ts.rollingStats", "ts.ohlcv", "ts.returns", "ts.zscore", "ts.vwap", "ts.lagFeatures", "ts.ewma"] as const) {
     const sig = docsFile.helpers[name]!.signature;
     assert.ok(sig.startsWith(`${name}(frame, opts) | ${name}({`), `${name} signature must document dual-mode: ${sig}`);
     assert.ok(sig.endsWith("=> FrameFn"), `${name} signature must end with => FrameFn: ${sig}`);
@@ -967,9 +967,9 @@ test("L10 [fixture]: (#671, M-35) guide() Option Shapes, pack-docs.json, and doc
   assert.ok(docsFile.helpers["summarize"]!.signature.includes("| summarize(spec) => FrameFn"));
   assert.ok(docsFile.helpers["rollup"]!.signature.includes("| rollup(spec?) => FrameFn"));
 
-  // 3. All 65 single-frame + 7 multi-frame dual-mode transforms in pack-docs.json document both direct and pipe forms
+  // 3. All 68 single-frame + 7 multi-frame dual-mode transforms in pack-docs.json document both direct and pipe forms
   const dualEntries = Object.entries(packDocsFile.packs).filter(([, entry]) => entry.signature.includes("=> FrameFn"));
-  assert.equal(dualEntries.length, 72, `expected 65 single-frame + 7 multi-frame dual-mode entries, got ${dualEntries.length}`);
+  assert.equal(dualEntries.length, 75, `expected 68 single-frame + 7 multi-frame dual-mode entries, got ${dualEntries.length}`);
   for (const [name, entry] of dualEntries) {
     assert.ok(entry.signature.includes(" | ("), `${name} dual-mode signature must include direct | curried forms: ${entry.signature}`);
   }

@@ -8638,7 +8638,7 @@ export interface ReturnsOptions<
   S extends Schema,
   K extends NumericKey<S>,
   As extends string = `${K}_ret`,
-  Kind extends "simple" | "diff" = "simple",
+  Kind extends "simple" | "diff" | "log" = "simple",
 > {
   readonly value: K;
   readonly periods?: number;
@@ -8654,8 +8654,29 @@ export type ReturnsSchema<
   S extends Schema,
   K extends NumericKey<S>,
   As extends string = `${K}_ret`,
-  Kind extends "simple" | "diff" = "simple",
+  Kind extends "simple" | "diff" | "log" = "simple",
 > = AsSchema<Simplify<S & Record<As, Kind extends "diff" ? PreserveCol<S, K, true> : FloatCol<S, K>>>>;
+
+export type EwmaOptions<
+  S extends Schema,
+  K extends NumericKey<S>,
+  As extends string = `${K}_ewma`,
+> = (
+  | { readonly halflife: FixedDurationInput | { readonly rows: number }; readonly rows?: never }
+  | { readonly rows: number; readonly halflife?: never }
+) & {
+  readonly value: K;
+  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
+  readonly orderBy?: OrderSpec;
+  /** Uniform time/order column alias for `orderBy` (defaults to `eventTime` role, decision 0190). */
+  readonly on?: TemporalKey<S>;
+  readonly as?: As;
+};
+
+export type EwmaSchema<
+  S extends Schema,
+  As extends string,
+> = AsSchema<Simplify<S & Record<As, ColType<TFloat, true>>>>;
 
 export type ZScoreOptions<
   S extends Schema,
@@ -8786,14 +8807,25 @@ export declare const ts: {
     F extends FrameLike,
     const K extends NumericKey<FrameSchemaOf<F>>,
     const As extends string = `${K}_ret`,
-    const Kind extends "simple" | "diff" = "simple",
+    const Kind extends "simple" | "diff" | "log" = "simple",
   >(frame: F, options: ReturnsOptions<FrameSchemaOf<F>, K, As, Kind>): SameFrame<F, ReturnsSchema<FrameSchemaOf<F>, K, As, Kind>>;
   returns<
     S extends Schema,
     const K extends NumericKey<S>,
     const As extends string = `${K}_ret`,
-    const Kind extends "simple" | "diff" = "simple",
+    const Kind extends "simple" | "diff" | "log" = "simple",
   >(options: ReturnsOptions<S, K, As, Kind>): FrameFn<S, ReturnsSchema<S, K, As, Kind>>;
+
+  ewma<
+    F extends FrameLike,
+    const K extends NumericKey<FrameSchemaOf<F>>,
+    const As extends string = `${K}_ewma`,
+  >(frame: F, options: EwmaOptions<FrameSchemaOf<F>, K, As>): SameFrame<F, EwmaSchema<FrameSchemaOf<F>, As>>;
+  ewma<
+    S extends Schema,
+    const K extends NumericKey<S>,
+    const As extends string = `${K}_ewma`,
+  >(options: EwmaOptions<S, K, As>): FrameFn<S, EwmaSchema<S, As>>;
 
   zscore<
     F extends FrameLike,

@@ -39,7 +39,7 @@
     "qf.solveRoot": {
       "summary": "Staged safeguarded Newton-Raphson scalar root solver per row.",
       "signature": "(frame, opts) | ({ as, f, df?, initial, target?, iterations?, tolerance?, min?, max?, nullOnNonConverged? }) => FrameFn",
-      "example": "df.pipe(qf.solveRoot({ as: \"x\", f: (x, r) => x.mul(x).sub(r.y), initial: 1 }))"
+      "example": "df.pipe(qf.solveRoot({ as: \"x\", f: (r, x) => x.mul(x).sub(r.y), initial: 1 }))"
     },
     "qf.impliedVol": {
       "summary": "Solve Black-Scholes implied volatility per row via Newton-Raphson.",
@@ -521,8 +521,13 @@
       "signature": "(frame, opts?) | ({ by?, objective?, maxLatencyMs?, spanKind?, quantiles?, approx?, ... }?) => FrameFn",
       "example": "spans.pipe(otel.sloSummary({ objective: 0.999, maxLatencyMs: 250, quantiles: [0.95, 0.99] }))"
     },
+    "otel.burnRateAlert": {
+      "summary": "Multi-window multi-burn-rate Google SRE SLO alert computing long/short burn rates and is_burning flag.",
+      "signature": "(frame, opts?) | ({ by?, objective?, longWindow?, shortWindow?, burnThreshold?, maxLatencyMs?, spanKind?, ... }?) => FrameFn",
+      "example": "spans.pipe(otel.burnRateAlert({ objective: 0.999, longWindow: \"1h\", shortWindow: \"5m\", burnThreshold: 14.4 }))"
+    },
     "otel.traceSummary": {
-      "summary": "Roll up spans by TraceId into span/error/service counts and duration ms.",
+      "summary": "Roll up spans by TraceId into span/error/service counts, root span, trace_start, trace_end (max(Timestamp + Duration)), and duration ms.",
       "signature": "(frame, opts?) | ({ time?, on?, traceId?, service?, duration?, status?, ... }?) => FrameFn",
       "example": "spans.pipe(otel.traceSummary())"
     },
@@ -542,13 +547,13 @@
       "example": "spans.pipe(otel.correlateLogs(logs, { bySpan: true }))"
     },
     "otel.counterRate": {
-      "summary": "Monotonic reset-aware PromQL-style increase, rate, dt_s, and is_reset over cumulative OTel counters.",
-      "signature": "(frame, opts?) | ({ value?, time?, on?, by?, per? }?) => FrameFn",
-      "example": "metrics.pipe(otel.counterRate({ by: \"service\", per: \"second\" }))"
+      "summary": "Monotonic reset-aware PromQL-style increase, rate, dt_s (nanosecond precision), and is_reset over cumulative OTel counters with optional startTimeCol.",
+      "signature": "(frame, opts?) | ({ value?, time?, on?, by?, per?, startTimeCol? }?) => FrameFn",
+      "example": "metrics.pipe(otel.counterRate({ by: \"service\", per: \"second\", startTimeCol: \"start_time\" }))"
     },
     "otel.histogramQuantiles": {
-      "summary": "Explicit-bounds OTel histogram linear or exponential quantile interpolation (wide arrays or long le/count rows).",
-      "signature": "(frame, opts?) | ({ boundsCol?, countsCol?, bounds?, le?, countCol?, minBound?, mode?, maxBuckets?, quantiles?, by? }?) => FrameFn",
+      "summary": "Explicit-bounds OTel histogram linear or exponential quantile interpolation (wide arrays with drift guard, or long le/count rows with +Inf clamping and cumulative mode).",
+      "signature": "(frame, opts?) | ({ boundsCol?, countsCol?, bounds?, le?, countCol?, cumulative?, minBound?, mode?, maxBuckets?, quantiles?, by? }?) => FrameFn",
       "example": "hist.pipe(otel.histogramQuantiles({ bounds: [10, 50, 100, 500], by: \"service\" }))"
     },
     "analytics.eventRoles": {
@@ -696,8 +701,18 @@
       "signature": "(frame, opts?) | ({ staleAfterSeconds?, onlyUnhealthy?, limit?, ... }?) => FrameFn",
       "example": "dicts.pipe(ops.dictionaryHealth({ onlyUnhealthy: true }))"
     },
+    "ops.liveQueries": {
+      "summary": "Inspect active system.processes queries (common 26.8/26.12 columns) with slow, high-memory, and cancelled warning flags.",
+      "signature": "(frame, opts?) | ({ minElapsedSeconds?, excludeInternal?, warnElapsedSeconds?, warnMemoryBytes?, onlyWarnings?, limit?, ... }?) => FrameFn",
+      "example": "procs.pipe(ops.liveQueries({ onlyWarnings: true }))"
+    },
+    "ops.queryErrors": {
+      "summary": "Inspect system.errors counters (common 26.8/26.12 columns) with optional lookback window, minCount, remote toggle, age_seconds, and is_recent.",
+      "signature": "(frame, opts?) | ({ window?, minCount?, includeRemote?, limit?, ... }?) => FrameFn",
+      "example": "errs.pipe(ops.queryErrors({ window: \"1h\", minCount: 5 }))"
+    },
     "ops.sealedQueryStats": {
-      "summary": "Aggregate sealed handler traffic from system.query_log (JSONExtractString(log_comment, 'chdf') = 'sealed') per (queryId, hash) with RPS, p50/p95/p99 latency, bytes/rows read, and error counts.",
+      "summary": "Aggregate sealed handler traffic from system.query_log (JSONExtractString(log_comment, 'chdf') = 'sealed') per (queryId, hash) with RPS, p50/p95/p99 latency, bytes/rows read, and error counts (L8-parameterized filters).",
       "signature": "sealedQueryStats(connOrCatalog, { window?, limit?, table?, queryId?, hash?, initialOnly?, approx? }?)",
       "example": "await ops.sealedQueryStats(conn, { window: \"1h\", limit: 20 })"
     }

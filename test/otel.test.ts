@@ -9,6 +9,7 @@ import { canonicalize, ChdfError, loadPlan, parseSource, planHash, t, tableRef, 
 import { fromRows } from "../src/io.ts";
 import {
   apdex,
+  burnRateAlert,
   correlateLogs,
   counterRate,
   errorSpans,
@@ -1335,5 +1336,138 @@ test("L12 [fixture]: (Wave E2, #735) otel role-defaulted transforms preserve sin
   } finally {
     db.exec(`DROP TABLE IF EXISTS ${DB}.o735_spans`);
     db.exec(`DROP TABLE IF EXISTS ${DB}.o735_logs`);
+  }
+});
+
+test("§5.6, S1, S3, L9, L12 [fixture]: (#791, ADR 0261) otel histogramQuantiles (+Inf/cumulative/drift), counterRate (ns/startTimeCol/tieBreakSeq), traceSummary (trace_end/zero-parent), requireCol, and burnRateAlert", () => {
+  // 1. histogramQuantiles long mode: +Inf clamping (never Infinity/NaN) + cumulative mode
+  const infHist = toLocal(
+    fromRows(
+      [
+        { svc: "api", le: 10, count: 10 },
+        { svc: "api", le: 50, count: 20 },
+        { svc: "api", le: Number.POSITIVE_INFINITY, count: 70 },
+      ],
+      { columns: { svc: t.String, le: t.Float64, count: t.Float64 } },
+    ),
+  );
+  const infOut = histogramQuantiles(infHist, { le: "le", countCol: "count", by: "svc", quantiles: [0.5, 0.95] }).collect().toObjects();
+  assert.ok(Number.isFinite(Number(infOut[0]!["p50"])), `expected finite p50, got ${String(infOut[0]!["p50"])}`);
+  assert.equal(Number(infOut[0]!["p50"]), 50);
+  assert.equal(Number(infOut[0]!["p95"]), 50);
+
+  const cumHist = toLocal(
+    fromRows(
+      [
+        { svc: "api", le: 10, count: 5 },
+        { svc: "api", le: 50, count: 10 },
+        { svc: "api", le: 100, count: 20 },
+      ],
+      { columns: { svc: t.String, le: t.Float64, count: t.Float64 } },
+    ),
+  );
+  const cumOut = histogramQuantiles(cumHist, { le: "le", countCol: "count", cumulative: true, by: "svc", quantiles: [0.5] }).collect().toObjects();
+  assert.equal(Number(cumOut[0]!["count"]), 20);
+  assert.equal(Number(cumOut[0]!["p50"]), 50);
+
+  // 2. histogramQuantiles wide-array mode: drifted explicit_bounds across rows yield NULL instead of silently merging via max()
+  const driftHist = toLocal(
+    fromRows(
+      [
+        { svc: "api", explicit_bounds: [10, 50], bucket_counts: [2, 3, 1] },
+        { svc: "api", explicit_bounds: [10, 100], bucket_counts: [1, 4, 1] },
+      ],
+      { columns: { svc: t.String, explicit_bounds: t.Array(t.Float64), bucket_counts: t.Array(t.Float64) } },
+    ),
+  );
+  const driftOut = histogramQuantiles(driftHist, { by: "svc", quantiles: [0.5] }).collect().toObjects();
+  assert.equal(driftOut[0]!["p50"], null);
+
+  // 3. counterRate: sub-millisecond ns dt_s precision, startTimeCol reset detection when cur >= prev, and tieBreakSeq
+  const crData = toLocal(
+    fromRows(
+      [
+        { svc: "api", ts: "2026-01-01T00:00:00.000000000Z", seq: 1n, start_ts: "2026-01-01T00:00:00Z", value: 100 },
+        { svc: "api", ts: "2026-01-01T00:00:00.000500000Z", seq: 2n, start_ts: "2026-01-01T00:00:00Z", value: 105 },
+        { svc: "api", ts: "2026-01-01T00:00:01.000500000Z", seq: 3n, start_ts: "2026-01-01T00:00:01Z", value: 200 },
+      ],
+      { columns: { svc: t.String, ts: t.DateTime64(9, "UTC"), seq: t.UInt64, start_ts: t.String, value: t.Float64 } },
+    ),
+  ).withRoles({ entityKeys: ["svc"], eventTime: "ts", tieBreakSeq: "seq", uniqueOrder: true });
+  const crOut = counterRate(crData, { startTimeCol: "start_ts" }).sortBy("seq").collect().toObjects();
+  assert.equal(crOut[0]!["is_reset"], false);
+  assert.ok(Math.abs(Number(crOut[1]!["dt_s"]) - 0.0005) < 1e-9, `expected 0.0005s, got ${String(crOut[1]!["dt_s"])}`);
+  assert.equal(crOut[2]!["is_reset"], true, "startTimeCol change must flag reset even when cur >= prev");
+  assert.equal(Number(crOut[2]!["increase"]), 200);
+
+  // 4. traceSummary trace_end = max(Timestamp + Duration) + zero-hex & NUL-padded FixedString ParentSpanId
+  db.exec(`DROP TABLE IF EXISTS ${DB}.o791_spans`);
+  db.exec(`CREATE TABLE ${DB}.o791_spans (
+    Timestamp DateTime64(3, 'UTC'),
+    TraceId String,
+    SpanId String,
+    ParentSpanId FixedString(16),
+    ServiceName String,
+    SpanKind String,
+    Duration Int64,
+    StatusCode String
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.o791_spans VALUES
+    ('2026-01-01 00:00:00.000', 't1', 's1', '0000000000000000', 'api', 'SPAN_KIND_SERVER', 1750000000, 'OK'),
+    ('2026-01-01 00:00:00.200', 't1', 's2', 's1',               'db',  'SPAN_KIND_CLIENT',  500000000, 'OK')`);
+  try {
+    const spRef = tableRef(DB, "o791_spans", {
+      Timestamp: t.DateTime64(3, "UTC"),
+      TraceId: t.String,
+      SpanId: t.String,
+      ParentSpanId: t.FixedString(16),
+      ServiceName: t.String,
+      SpanKind: t.String,
+      Duration: t.Int64,
+      StatusCode: t.String,
+    });
+    assert.equal(db.run(rootSpans(spRef)).length, 1);
+    const tsRows = db.run(traceSummary(spRef));
+    assert.equal(tsRows.length, 1);
+    assert.equal(tsRows[0]!["root_service"], "api");
+    assert.equal(String(tsRows[0]!["trace_end"]), "2026-01-01 00:00:01.750");
+
+    // 5. Upfront E-NAME validation on span helpers
+    assert.throws(() => withDurationMs(spRef, { duration: "missing_dur" }), (e: unknown) => e instanceof ChdfError && e.code === "E-NAME");
+    assert.throws(() => rootSpans(spRef, { parentSpanId: "missing_parent" }), (e: unknown) => e instanceof ChdfError && e.code === "E-NAME");
+    assert.throws(() => errorSpans(spRef, { status: "missing_status" }), (e: unknown) => e instanceof ChdfError && e.code === "E-NAME");
+    assert.throws(() => slowSpans(spRef, { thresholdMs: 10, duration: "missing_dur" }), (e: unknown) => e instanceof ChdfError && e.code === "E-NAME");
+
+    // 6. otel.burnRateAlert: dual-mode, safe-mode IR, static schema, roles, ClickHouse & LocalFrame execution
+    const brPipe = spRef.pipe(burnRateAlert({ objective: 0.99, longWindow: "1h", shortWindow: "5m", burnThreshold: 10 }));
+    const brDirect = burnRateAlert(spRef, { objective: 0.99, longWindow: "1h", shortWindow: "5m", burnThreshold: 10 });
+    assert.equal(planHash(brPipe.toIR()), planHash(brDirect.toIR()));
+    assert.equal(planHash(loadPlan(canonicalize(brPipe.toIR()), { mode: "safe", allowFunctions: [] })), planHash(brPipe.toIR()));
+    assert.equal(otel.burnRateAlert, burnRateAlert);
+    assert.ok((brPipe.roles().roles.measures ?? []).length > 0);
+
+    const locSpans = toLocal(
+      fromRows(
+        [
+          { Timestamp: "2026-01-01T00:50:00.000Z", ServiceName: "hot", SpanKind: "SPAN_KIND_SERVER", StatusCode: "Error" },
+          { Timestamp: "2026-01-01T00:57:00.000Z", ServiceName: "hot", SpanKind: "SPAN_KIND_SERVER", StatusCode: "Error" },
+          { Timestamp: "2026-01-01T00:57:00.000Z", ServiceName: "hot", SpanKind: "SPAN_KIND_SERVER", StatusCode: "OK" },
+          { Timestamp: "2026-01-01T00:50:00.000Z", ServiceName: "ok", SpanKind: "SPAN_KIND_SERVER", StatusCode: "OK" },
+        ],
+        { columns: { Timestamp: t.DateTime64(3, "UTC"), ServiceName: t.String, SpanKind: t.String, StatusCode: t.String } },
+      ),
+      { now: "2026-01-01T01:00:00.000Z" },
+    );
+    const brOut = burnRateAlert(locSpans, { objective: 0.99, longWindow: "1h", shortWindow: "5m", burnThreshold: 10 })
+      .sortBy("ServiceName")
+      .collect()
+      .toObjects();
+    assert.equal(brOut.length, 2);
+    assert.equal(brOut[0]!["ServiceName"], "hot");
+    assert.equal(brOut[0]!["is_burning"], true);
+    assert.equal(brOut[1]!["ServiceName"], "ok");
+    assert.equal(brOut[1]!["is_burning"], false);
+  } finally {
+    db.exec(`DROP TABLE IF EXISTS ${DB}.o791_spans`);
   }
 });
