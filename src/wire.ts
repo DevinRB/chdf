@@ -491,3 +491,15 @@ export async function fetchWithRedirectBlock(
   }
   return res;
 }
+
+const predecodedChdbParams = new WeakMap<object, Readonly<Record<string, string | null>>>();
+
+/** @internal Attach pre-decoded HTTP wire parameters from `chdf dev` onto a `TransportRequest` without `RAW_WIRE` (ADR 0265). */
+export function attachPredecodedChdbParams(req: object, params: Readonly<Record<string, string | null>>): void {
+  predecodedChdbParams.set(req, params);
+}
+
+/** @internal Retrieve pre-decoded HTTP wire parameters attached by `chdf dev` onto a `TransportRequest`. */
+export function getPredecodedChdbParams(req: object): Readonly<Record<string, string | null>> | undefined {
+  return predecodedChdbParams.get(req);
+}

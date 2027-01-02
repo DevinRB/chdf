@@ -84,7 +84,7 @@ import { given, takes } from "./takes.ts";
 import { HTTP_SESSION_PARAMS, mapServerErrorLocation, parseServerException, responseMeta, validateUserSettings, type TransportWriter } from "./transport.ts";
 import { sqlTypeText, t, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical } from "./value.ts";
-import { checkExternalBudgets, civilDate, instantWire, paramText as wireParamText, validateDatabaseName, validateExternalTableName, wireParams } from "./wire.ts";
+import { checkExternalBudgets, civilDate, getPredecodedChdbParams, instantWire, paramText as wireParamText, validateDatabaseName, validateExternalTableName, wireParams } from "./wire.ts";
 import type { SeedCatalogOptions, SeedCatalogResult } from "./ddl.ts";
 
 export interface ChdbStreamChunkLike {
@@ -185,12 +185,6 @@ export interface ChdbTransport extends Transport {
 const ARROW_EOS_BYTES = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
 const EXEC_PARAM_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const FORBIDDEN_PARAM_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const predecodedChdbParams = new WeakMap<object, Readonly<Record<string, string | null>>>();
-
-/** @internal Attach pre-decoded HTTP wire parameters from `chdf dev` onto a `TransportRequest` without `RAW_WIRE` (ADR 0265). */
-export function attachPredecodedChdbParams(req: object, params: Readonly<Record<string, string | null>>): void {
-  predecodedChdbParams.set(req, params);
-}
 
 function stripTrailingArrowEos(chunk: Uint8Array): Uint8Array {
   const n = chunk.byteLength;
@@ -832,7 +826,7 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
         if (!HTTP_ONLY_SETTINGS.has(k) && !HTTP_SESSION_PARAMS.has(k) && SETTING_NAME.test(k)) perQuery[k] = v;
       }
 
-      const predecoded = predecodedChdbParams.get(request);
+      const predecoded = getPredecodedChdbParams(request);
       const rawParams = predecoded ?? wireParams(query as never);
       const params: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(rawParams)) {

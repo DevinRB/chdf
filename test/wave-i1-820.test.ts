@@ -446,7 +446,7 @@ test("L8, L9, L11 [fixture]: tenantRlsPlugin guards seedCatalog, loadTable, tabl
   }
 });
 
-test("L11, S4 [fixture]: SemanticModel propagates RequestPolicy.requiredFilters across m:1/1:1/asof/1:m/m:n relations and honors 1:m how: 'inner' (#820)", async () => {
+test("L11, S4 [fixture]: SemanticModel propagates RequestPolicy.requiredFilters across m:1/1:1/asof/1:m/m:n relations and preserves symmetric-aggregate LEFT JOIN (#820)", async () => {
   const conn = await connectLocal({ databases: ["default"] });
   try {
     // Deliberately include cross-tenant rows with colliding IDs so omitting RLS on related tables would leak or corrupt results!
@@ -605,30 +605,36 @@ test("L11, S4 [fixture]: SemanticModel propagates RequestPolicy.requiredFilters 
       },
     ]);
 
-    // 2. 1:m how: "inner" drops unmatched user_id=20 across ALL 4 paths:
-    // Path 0 (ungrouped)
+    // 2. Symmetric-aggregate LEFT JOIN invariant + RLS enforcement across ALL 4 fanout paths even when `how: "inner"` is declared on 1:m:
+    // Path 0 (ungrouped) — both acme users counted (2n), only paid acme revenue included (100n; victim 9000+5000 & refunded 15 excluded)
     const innerPath0 = await innerModel
       .request({ from: "default.sm_users", measures: ["user_count", "orders.revenue"] }, policy)
       .collect();
-    assert.deepEqual(innerPath0.toObjects(), [{ user_count: 1n, "orders.revenue": 100n }]);
+    assert.deepEqual(innerPath0.toObjects(), [{ user_count: 2n, "orders.revenue": 100n }]);
 
     // Path 1a (grouped by join key user_id)
     const innerPath1a = await innerModel
-      .request({ from: "default.sm_users", by: ["user_id"], measures: ["user_count", "orders.revenue"] }, policy)
+      .request({ from: "default.sm_users", by: ["user_id"], measures: ["user_count", "orders.revenue"], orderBy: ["user_id"] }, policy)
       .collect();
-    assert.deepEqual(innerPath1a.toObjects(), [{ user_id: 10, user_count: 1n, "orders.revenue": 100n }]);
+    assert.deepEqual(innerPath1a.toObjects(), [
+      { user_id: 10, user_count: 1n, "orders.revenue": 100n },
+      { user_id: 20, user_count: 1n, "orders.revenue": 0n },
+    ]);
 
     // Path 1b (conformed dimension `tier` present on both sm_users and sm_orders, with non-additive nunique)
     const innerPath1b = await innerModel
-      .request({ from: "default.sm_users", by: ["tier"], measures: ["user_count", "orders.distinct_orders"] }, policy)
+      .request({ from: "default.sm_users", by: ["tier"], measures: ["user_count", "orders.distinct_orders"], orderBy: ["tier"] }, policy)
       .collect();
-    assert.deepEqual(innerPath1b.toObjects(), [{ tier: "pro", user_count: 1n, "orders.distinct_orders": 1n }]);
+    assert.deepEqual(innerPath1b.toObjects(), [
+      { tier: "free", user_count: 1n, "orders.distinct_orders": 0n },
+      { tier: "pro", user_count: 1n, "orders.distinct_orders": 1n },
+    ]);
 
     // Path 2 (parent-only dimension `org.org_name` not on sm_orders, decomposable measure)
     const innerPath2 = await innerModel
       .request({ from: "default.sm_users", by: ["org.org_name"], measures: ["user_count", "orders.revenue"] }, policy)
       .collect();
-    assert.deepEqual(innerPath2.toObjects(), [{ "org.org_name": "AcmeOrg", user_count: 1n, "orders.revenue": 100n }]);
+    assert.deepEqual(innerPath2.toObjects(), [{ "org.org_name": "AcmeOrg", user_count: 2n, "orders.revenue": 100n }]);
 
     // 3. Explicit per-table requiredFilters referencing missing column on related table fails with E-NAME in validateRequest()
     assert.throws(

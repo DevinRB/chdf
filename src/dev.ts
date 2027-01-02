@@ -14,7 +14,7 @@ import { basename, dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Auth, Catalog, CatalogSnapshot, ParameterOptions, SealManifest } from "../spec/contracts.ts";
 import { catalog } from "./catalog.ts";
-import { attachPredecodedChdbParams, connectLocal } from "./chdb.ts";
+import { connectLocal } from "./chdb.ts";
 import { connectImpl as connect, connectionTransport } from "./connect.ts";
 import { executeDdlStatements, seedCatalog } from "./ddl.ts";
 import { ChdfError, fail } from "./errors.ts";
@@ -28,7 +28,7 @@ import { seal } from "./seal.ts";
 import { createSealedHandler } from "./sealed.ts";
 import { sha256Hex } from "./sha256.ts";
 import { COMPILER_VERSION } from "./sql.ts";
-import { authHeaders, fetchWithRedirectBlock, validateBaseUrl } from "./wire.ts";
+import { attachPredecodedChdbParams, authHeaders, fetchWithRedirectBlock, validateBaseUrl } from "./wire.ts";
 
 export interface DevServerOptions {
   /** Bind port (`0` selects an ephemeral free port; CLI defaults to `8124`). */

@@ -2237,16 +2237,6 @@ function summarizeImpl(
     if (!wholeFrame && overrideBucket && timeCol && work.col(timeCol).rt.nullable) {
       work = work.filter(work.col(timeCol).notNull());
     }
-    if (usedFanoutRels.size > 0) {
-      for (const rn of usedFanoutRels) {
-        const { rel, target } = fanoutRels.get(rn)!;
-        if (rel.how === "inner") {
-          const lToRMap: Record<string, string> = Object.create(null);
-          for (const [lk, rk] of rel.on) lToRMap[lk] = rk;
-          work = work.semiJoin(getTargetFrame(target), { on: lToRMap });
-        }
-      }
-    }
     const rCols = ctx.replayCols(work);
     const { byExprs, hasComputedBy } = wholeFrame ? { byExprs: Object.create(null) as Record<string, Ex>, hasComputedBy: false } : resolveByExprs(work, rCols);
 
@@ -2377,8 +2367,8 @@ function summarizeImpl(
             for (const fm of mList) factRec[fm.name] = fm.ex;
             const factAgg = scoped.groupBy(childGroupRec).agg(factRec);
             const hasNullableKey = outputKeys.some((k) => joined.col(k).rt.nullable || factAgg.col(k).rt.nullable);
-            joined = joined.join(factAgg, { on: outputKeys, how: rel.how, expect: "1:1", ...(hasNullableKey ? { nullsEqual: true } : {}) });
-            if (rel.how === "left") joined = zeroFillS4(joined, mList);
+            joined = joined.join(factAgg, { on: outputKeys, how: "left", expect: "1:1", ...(hasNullableKey ? { nullsEqual: true } : {}) });
+            joined = zeroFillS4(joined, mList);
           }
           aggOut = joined;
         } else if (allTargetsHaveOutputKeys) {
@@ -2434,8 +2424,8 @@ function summarizeImpl(
             for (const fm of mList) factRec[fm.name] = fm.ex;
             const factAgg = joinedTarget.groupBy(childGroupRec).agg(factRec);
             const hasNullableKey = outputKeys.some((k) => joined.col(k).rt.nullable || factAgg.col(k).rt.nullable);
-            joined = joined.join(factAgg, { on: outputKeys, how: rel.how, expect: "1:1", ...(hasNullableKey ? { nullsEqual: true } : {}) });
-            if (rel.how === "left") joined = zeroFillS4(joined, mList);
+            joined = joined.join(factAgg, { on: outputKeys, how: "left", expect: "1:1", ...(hasNullableKey ? { nullsEqual: true } : {}) });
+            joined = zeroFillS4(joined, mList);
           }
           aggOut = joined;
         } else {
@@ -2497,9 +2487,9 @@ function summarizeImpl(
             const childAgg = targetFrame.groupBy(rKeys).agg(childAggRec);
             const onMap: Record<string, string> = Object.create(null);
             for (const [lk, rk] of rel.on) onMap[lk] = rk;
-            const probeJoin = baseWithFacts.join(childAgg, { on: onMap, how: rel.how, expect: "1:m", suffix: `__chdf_r${seq}` });
+            const probeJoin = baseWithFacts.join(childAgg, { on: onMap, how: "left", expect: "1:m", suffix: `__chdf_r${seq}` });
             assertParentUnique(probeJoin, rn, rel);
-            baseWithFacts = baseWithFacts.join(childAgg, { on: onMap, how: rel.how, expect: "1:1", suffix: `__chdf_r${seq}` });
+            baseWithFacts = baseWithFacts.join(childAgg, { on: onMap, how: "left", expect: "1:1", suffix: `__chdf_r${seq}` });
           }
 
           const bwfCols = ctx.replayCols(baseWithFacts);
