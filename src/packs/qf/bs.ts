@@ -20,7 +20,7 @@ import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
 import { takes } from "../../takes.ts";
 import { dualFrame, requireCol, requireColOrConst, requireFrame, requirePrefix } from "../_cols.ts";
-import { INV_SQRT_2, asFloatExpr } from "../_shared.ts";
+import { INV_SQRT_2, asFloatExpr, nonAdditiveRole, withOptionalRoles } from "../_shared.ts";
 import { lit, t, when } from "./helpers.ts";
 
 // Black-Scholes-Merton normal PDF/CDF, European option pricing & analytical Greeks.
@@ -241,7 +241,7 @@ export const withBsGreeks: {
       if (opts.dividend !== undefined) requireColOrConst(frame, opts.dividend, { numeric: true, caller: "qf.withBsGreeks", label: "dividend" });
       if (kindSpec !== "call" && kindSpec !== "put") requireCol(frame, kindSpec, { caller: "qf.withBsGreeks", label: "kind" });
 
-      return frame
+      const out = frame
         .untyped()
         .assign((r) => {
           const rec = r as unknown as Readonly<Record<string, unknown>>;
@@ -373,8 +373,22 @@ export const withBsGreeks: {
             [outSpeed]: when([[ok, speed]], null),
           };
         })
-        .drop(sValid, sS, sK, sR, sQ, sSig, sT, sSqrtT, sDiscR, sDiscQ, sLogSK, sVolSqrtT, sD1, sD2, sPdfD1, sNd1, sNd2)
-        .typed<WithBsGreeksSchema<S, Prefix>>();
+        .drop(sValid, sS, sK, sR, sQ, sSig, sT, sSqrtT, sDiscR, sDiscQ, sLogSK, sVolSqrtT, sD1, sD2, sPdfD1, sNd1, sNd2);
+
+      return withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze([outPrice, nonAdditiveRole("Per-contract option price cannot be summed without position weighting.")] as const),
+          Object.freeze([outDelta, nonAdditiveRole("Per-contract option delta cannot be summed without position weighting.")] as const),
+          Object.freeze([outGamma, nonAdditiveRole("Per-contract option gamma cannot be summed without position weighting.")] as const),
+          Object.freeze([outVega, nonAdditiveRole("Per-contract option vega cannot be summed without position weighting.")] as const),
+          Object.freeze([outTheta, nonAdditiveRole("Per-contract option theta cannot be summed without position weighting.")] as const),
+          Object.freeze([outRho, nonAdditiveRole("Per-contract option rho cannot be summed without position weighting.")] as const),
+          Object.freeze([outVanna, nonAdditiveRole("Per-contract option vanna cannot be summed without position weighting.")] as const),
+          Object.freeze([outVolga, nonAdditiveRole("Per-contract option volga cannot be summed without position weighting.")] as const),
+          Object.freeze([outCharm, nonAdditiveRole("Per-contract option charm cannot be summed without position weighting.")] as const),
+          Object.freeze([outSpeed, nonAdditiveRole("Per-contract option speed cannot be summed without position weighting.")] as const),
+        ]),
+      }).typed<WithBsGreeksSchema<S, Prefix>>();
     }) as FrameFn<S, WithBsGreeksSchema<S, Prefix>>;
   },
 );

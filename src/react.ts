@@ -21,6 +21,7 @@ import type {
   SealedTypedInfiniteQueryConfig,
   Table,
 } from "../spec/contracts.ts";
+import { decodeCursor } from "./cursor.ts";
 import { isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
 import { fail } from "./errors.ts";
 import { takes } from "./takes.ts";
@@ -103,10 +104,39 @@ function normalizeParamsRecord(params: unknown, caller: string): Readonly<Record
   return count === 0 ? undefined : Object.freeze(out);
 }
 
+function combineSignals(a: AbortSignal, b: AbortSignal): AbortSignal {
+  if (a === b) return a;
+  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.any === "function") {
+    return AbortSignal.any([a, b]);
+  }
+  const ctrl = new AbortController();
+  if (a.aborted) {
+    ctrl.abort(a.reason);
+    return ctrl.signal;
+  }
+  if (b.aborted) {
+    ctrl.abort(b.reason);
+    return ctrl.signal;
+  }
+  const onA = (): void => {
+    b.removeEventListener("abort", onB);
+    if (!ctrl.signal.aborted) ctrl.abort(a.reason);
+  };
+  const onB = (): void => {
+    a.removeEventListener("abort", onA);
+    if (!ctrl.signal.aborted) ctrl.abort(b.reason);
+  };
+  a.addEventListener("abort", onA, { once: true });
+  b.addEventListener("abort", onB, { once: true });
+  return ctrl.signal;
+}
+
 function mergeExecOptions(base: ExecOptions | undefined, signal: AbortSignal | undefined): ExecOptions | undefined {
   if (!base && !signal) return undefined;
   if (!signal) return base;
-  return base ? { ...base, signal } : { signal };
+  if (!base) return { signal };
+  if (!base.signal) return { ...base, signal };
+  return { ...base, signal: combineSignals(base.signal, signal) };
 }
 
 function extractExtras(opts: unknown, caller: string): { readonly execOptions?: ExecOptions; readonly passthrough: Record<string, unknown> } {
@@ -353,15 +383,19 @@ export const createSealedResource: {
     let value: TTable | undefined;
     let error: unknown;
     let inflight: Promise<TTable> | undefined;
+    let activeController: AbortController | undefined;
     let generation = 0;
 
     const start = (): Promise<TTable> => {
       if (inflight) return inflight;
       const myGen = generation;
-      inflight = Promise.resolve()
-        .then(() => runner.run(qid, frozenParams, execOptions) as Promise<TTable>)
+      const ctrl = new AbortController();
+      activeController = ctrl;
+      const p = Promise.resolve()
+        .then(() => runner.run(qid, frozenParams, mergeExecOptions(execOptions, ctrl.signal)) as Promise<TTable>)
         .then(
           (res) => {
+            if (activeController === ctrl) activeController = undefined;
             if (myGen === generation) {
               status = "fulfilled";
               value = res;
@@ -369,6 +403,7 @@ export const createSealedResource: {
             return res;
           },
           (err) => {
+            if (activeController === ctrl) activeController = undefined;
             if (myGen === generation) {
               status = "rejected";
               error = err;
@@ -376,7 +411,10 @@ export const createSealedResource: {
             throw err;
           },
         );
-      return inflight;
+      // Prevent fire-and-forget preload()/reset() from triggering unhandledRejection while callers awaiting p or calling read() still see the error.
+      p.catch(() => {});
+      inflight = p;
+      return p;
     };
 
     const resource: SealedResource<TTable> = {
@@ -397,10 +435,15 @@ export const createSealedResource: {
       },
       reset(): void {
         generation++;
+        const prev = activeController;
+        activeController = undefined;
         status = "pending";
         value = undefined;
         error = undefined;
         inflight = undefined;
+        if (prev && !prev.signal.aborted) {
+          prev.abort(new DOMException("Sealed resource reset.", "AbortError"));
+        }
       },
     };
     return Object.freeze(resource);
@@ -416,6 +459,9 @@ export interface TanStackDbSyncParams<TRow extends Readonly<Record<string, unkno
   readonly commit: () => void;
   readonly markReady: () => void;
   readonly truncate?: () => void;
+  readonly rollback?: () => void;
+  readonly abort?: () => void;
+  readonly onError?: (error: unknown) => void;
 }
 
 /** Structural schema metadata attached to a TanStack DB collection descriptor. */
@@ -475,6 +521,8 @@ export interface SealedCollectionConfig<TRow extends Readonly<Record<string, unk
   readonly maxPages?: number;
   /** Optional execution options forwarded to `client.run()`. */
   readonly execOptions?: ExecOptions;
+  /** Optional error callback invoked if background sync fails. */
+  readonly onError?: (error: unknown) => void;
 }
 
 /** Structural semantic model or executor accepted by `semanticCollectionOptions()` (zero compiler import). */
@@ -500,6 +548,8 @@ export interface SemanticCollectionConfig<TRow extends Readonly<Record<string, u
   readonly maxPages?: number;
   /** Optional execution options forwarded to `.collect()`. */
   readonly execOptions?: ExecOptions;
+  /** Optional error callback invoked if background sync fails. */
+  readonly onError?: (error: unknown) => void;
 }
 
 function keyScalarToString(val: unknown): string {
@@ -509,6 +559,80 @@ function keyScalarToString(val: unknown): string {
   if (val instanceof Date) return val.toISOString();
   if (isDecimalValue(val) || isInstantValue(val) || isDateValue(val)) return val.toString();
   return JSON.stringify(val);
+}
+
+function canonicalCompositeSlot(val: unknown, depth = 0): unknown {
+  if (depth > 32) fail("E-TYPE", "Composite row key nesting depth exceeds limit.");
+  if (val === undefined) return { $t: "u" };
+  if (val === null || typeof val === "boolean" || typeof val === "string") return val;
+  if (typeof val === "number") {
+    if (!Number.isFinite(val)) return { $t: "nf", v: String(val) };
+    return Object.is(val, -0) ? 0 : val;
+  }
+  if (typeof val === "bigint") return { $t: "i", v: val.toString() };
+  if (val instanceof Date) {
+    return Number.isNaN(val.getTime()) ? { $t: "d", v: "Invalid" } : { $t: "d", v: val.toISOString() };
+  }
+  if (isDecimalValue(val)) return { $t: "dec", u: val.unscaled.toString(), s: val.scale };
+  if (isInstantValue(val)) {
+    return val.tz !== undefined
+      ? { $t: "inst", t: val.ticks.toString(), p: val.precision, tz: val.tz }
+      : { $t: "inst", t: val.ticks.toString(), p: val.precision };
+  }
+  if (isDateValue(val)) return { $t: "cd", d: val.days };
+  if (Array.isArray(val)) return val.map((el) => canonicalCompositeSlot(el, depth + 1));
+  if (typeof val === "object") {
+    const obj = val as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const k of Object.keys(obj).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+      if (FORBIDDEN_KEYS.has(k)) continue;
+      sorted[k] = canonicalCompositeSlot(obj[k], depth + 1);
+    }
+    return { $o: sorted };
+  }
+  return { $t: typeof val, v: String(val) };
+}
+
+function canonicalizeQueryKeyValue(val: unknown, caller: string, depth = 0): unknown {
+  if (depth > 32) fail("E-TYPE", `${caller} request exceeds maximum key nesting depth.`);
+  if (val === null || typeof val === "boolean" || typeof val === "string") return val;
+  if (typeof val === "number") {
+    if (!Number.isFinite(val)) fail("E-TYPE", `${caller} request cannot contain non-finite number ${String(val)}.`);
+    return Object.is(val, -0) ? 0 : val;
+  }
+  if (typeof val === "bigint") return Object.freeze({ $t: "i", v: val.toString() });
+  if (val instanceof Date) {
+    if (Number.isNaN(val.getTime())) fail("E-TYPE", `${caller} request cannot contain an invalid Date.`);
+    return Object.freeze({ $t: "d", v: val.toISOString() });
+  }
+  if (isDecimalValue(val)) return Object.freeze({ $t: "dec", u: val.unscaled.toString(), s: val.scale });
+  if (isInstantValue(val)) {
+    return Object.freeze(
+      val.tz !== undefined
+        ? { $t: "inst", t: val.ticks.toString(), p: val.precision, tz: val.tz }
+        : { $t: "inst", t: val.ticks.toString(), p: val.precision },
+    );
+  }
+  if (isDateValue(val)) return Object.freeze({ $t: "cd", d: val.days });
+  if (Array.isArray(val)) {
+    return Object.freeze(val.map((el) => canonicalizeQueryKeyValue(el, caller, depth + 1)));
+  }
+  if (isPlainRecord(val)) {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(val).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+      if (FORBIDDEN_KEYS.has(k)) fail("E-TYPE", `${caller} rejects forbidden request key ${JSON.stringify(k)}.`);
+      const v = val[k];
+      if (v === undefined) continue;
+      Object.defineProperty(out, k, {
+        value: canonicalizeQueryKeyValue(v, caller, depth + 1),
+        enumerable: true,
+        writable: false,
+        configurable: false,
+      });
+    }
+    return Object.freeze(out);
+  }
+  fail("E-TYPE", `${caller} request contains unsupported value type in queryKey.`);
 }
 
 function resolveGetKey<TRow extends Readonly<Record<string, unknown>>>(
@@ -552,7 +676,7 @@ function resolveGetKey<TRow extends Readonly<Record<string, unknown>>>(
   }
   return {
     primaryKey: frozenCols,
-    getKey: (item: TRow): string => frozenCols.map((c) => keyScalarToString(item[c])).join("\0"),
+    getKey: (item: TRow): string => JSON.stringify(frozenCols.map((c) => canonicalCompositeSlot(item[c]))),
   };
 }
 
@@ -567,24 +691,45 @@ function tableToPlainRows<TRow extends Readonly<Record<string, unknown>>>(table:
 
 function buildSyncFn<TRow extends Readonly<Record<string, unknown>>>(
   loadPages: (signal: AbortSignal, emit: (rows: readonly TRow[]) => void) => Promise<void>,
+  configOnError?: (error: unknown) => void,
 ): (params: TanStackDbSyncParams<TRow>) => () => void {
   return (syncParams: TanStackDbSyncParams<TRow>): (() => void) => {
     const controller = new AbortController();
     let disposed = false;
     void (async () => {
+      const staged: TRow[] = [];
+      let txOpen = false;
       try {
-        syncParams.begin();
-        syncParams.truncate?.();
         await loadPages(controller.signal, (rows) => {
           if (disposed || controller.signal.aborted) return;
-          for (const row of rows) syncParams.write({ type: "insert", value: row });
+          for (const row of rows) staged.push(row);
         });
+        if (disposed || controller.signal.aborted) return;
+        syncParams.begin();
+        txOpen = true;
+        syncParams.truncate?.();
+        for (const row of staged) {
+          if (disposed || controller.signal.aborted) break;
+          syncParams.write({ type: "insert", value: row });
+        }
         if (!disposed && !controller.signal.aborted) {
           syncParams.commit();
+          txOpen = false;
           syncParams.markReady();
+        } else if (txOpen) {
+          txOpen = false;
+          if (typeof syncParams.rollback === "function") syncParams.rollback();
+          else if (typeof syncParams.abort === "function") syncParams.abort();
         }
-      } catch {
+      } catch (err) {
+        if (txOpen) {
+          txOpen = false;
+          if (typeof syncParams.rollback === "function") syncParams.rollback();
+          else if (typeof syncParams.abort === "function") syncParams.abort();
+        }
         if (!disposed && !controller.signal.aborted) {
+          syncParams.onError?.(err);
+          configOnError?.(err);
           syncParams.markReady();
         }
       }
@@ -716,13 +861,16 @@ export const sealedCollectionOptions: <TRow extends Readonly<Record<string, unkn
       for (let page = 0; page < maxPages; page++) {
         if (signal.aborted) break;
         const table = await runner.run(qid, mergeParams(pageToken), mergeExecOptions(execOptions, signal));
-        emit(tableToPlainRows<TRow>(table));
+        const rows = tableToPlainRows<TRow>(table);
+        emit(rows);
         if (!cursorCfg) break;
+        const rowCount = typeof table.numRows === "number" ? table.numRows : rows.length;
+        if (rowCount === 0) break;
         const next = cursorCfg.getNextPageParam(table);
         if (!next || next === pageToken) break;
         pageToken = next;
       }
-    });
+    }, cfg?.onError);
 
     return Object.freeze({
       ...extras,
@@ -799,10 +947,8 @@ export const semanticCollectionOptions: <TRow extends Readonly<Record<string, un
       ),
     );
 
-    const reqSnapshot = JSON.parse(
-      JSON.stringify(req, (_k, v) => (typeof v === "bigint" ? { $t: "i", v: v.toString() } : v)),
-    ) as Record<string, unknown>;
-    const queryKey: readonly unknown[] = Object.freeze(["chdf", "semantic", "collection", fromName, Object.freeze(reqSnapshot)] as const);
+    const reqSnapshot = canonicalizeQueryKeyValue(req, "semanticCollectionOptions()") as Readonly<Record<string, unknown>>;
+    const queryKey: readonly unknown[] = Object.freeze(["chdf", "semantic", "collection", fromName, reqSnapshot] as const);
 
     const fallbackCols =
       config.cursorKeys ??
@@ -845,19 +991,40 @@ export const semanticCollectionOptions: <TRow extends Readonly<Record<string, un
       return tableToPlainRows<TRow>(table);
     };
 
+    const canUseKeysetCursor =
+      cursorCfg !== undefined &&
+      Array.isArray(req.orderBy) &&
+      req.orderBy.length > 0 &&
+      req.offset === undefined;
+
     const sync = buildSyncFn<TRow>(async (signal, emit) => {
       let pageReq: AnalyticalRequest = req;
-      let prevRows = -1;
+      let lastCursorToken: string | null = null;
+      let currentOffset = req.offset ?? 0;
       for (let page = 0; page < maxPages; page++) {
         if (signal.aborted) break;
         const table = await runReq(pageReq, signal);
-        emit(tableToPlainRows<TRow>(table));
-        if (!cursorCfg || !req.limit || table.numRows < req.limit || table.numRows === 0 || table.numRows === prevRows) break;
-        prevRows = table.numRows;
-        const nextOffset = (pageReq.offset ?? 0) + table.numRows;
-        pageReq = { ...req, offset: nextOffset };
+        const rows = tableToPlainRows<TRow>(table);
+        emit(rows);
+        if (!cursorCfg) break;
+        const rowCount = typeof table.numRows === "number" ? table.numRows : rows.length;
+        if (rowCount === 0) break;
+        if (req.limit !== undefined && rowCount < req.limit) break;
+        if (canUseKeysetCursor && typeof table.nextCursor === "function") {
+          const nextToken = cursorCfg.getNextPageParam(table);
+          if (!nextToken || nextToken === lastCursorToken) break;
+          lastCursorToken = nextToken;
+          const decoded = decodeCursor(nextToken) as Readonly<Record<string, BindValue>>;
+          const { offset: _dropOffset, ...reqWithoutOffset } = req;
+          pageReq = { ...reqWithoutOffset, cursor: decoded };
+        } else {
+          if (req.limit === undefined) break;
+          currentOffset += rowCount;
+          const { cursor: _dropCursor, ...reqWithoutCursor } = req;
+          pageReq = { ...reqWithoutCursor, offset: currentOffset };
+        }
       }
-    });
+    }, config.onError);
 
     return Object.freeze({
       ...extras,

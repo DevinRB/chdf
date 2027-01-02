@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
-import { canonicalize, ChdfError, connect, loadPlan, planHash, rollup, t, tableRef, toLocal, type ColType, type CountCol, type Frame, type LocalFrame, type Table, type TFloat, type TInt, type TStr, type TTime } from "../src/index.ts";
+import { canonicalize, ChdfError, connect, lit, loadPlan, planHash, rollup, t, tableRef, toLocal, type ColType, type CountCol, type Frame, type LocalFrame, type Table, type TFloat, type TInt, type TStr, type TTime } from "../src/index.ts";
 import { fromRows } from "../src/io.ts";
 import {
   agentTraceTree,
@@ -339,9 +339,12 @@ test("§5.6, L8, L9, L11 [fixture]: genai.withGenAiAttrs extracts typed OTel Spa
     closeTo(rows[2]!["temperature"], 0.7, 1e-6);
   }
 
-  // Pass-through when already flattened (no SpanAttributes column)
-  const flat = llmFrame().pipe(withGenAiAttrs());
-  assert.equal(planHash(flat.toIR()), planHash(llmFrame().toIR()), "flat LLM table should pass through with zero extra SQL");
+  // Partial flat table materializes missing default columns as typed NULLs; complete 8-col flat table passes through with zero extra SQL (#810)
+  const partialFlat = llmFrame().pipe(withGenAiAttrs());
+  assert.ok(partialFlat.sql().sql.includes("finish_reasons"), "partial flat table materializes missing finish_reasons");
+  const fullFlatBase = llmFrame().assign(() => ({ finish_reasons: lit(null, t.Nullable(t.String)) }));
+  const fullFlat = fullFlatBase.pipe(withGenAiAttrs());
+  assert.equal(planHash(fullFlat.toIR()), planHash(fullFlatBase.toIR()), "complete flat LLM table should pass through with zero extra SQL");
   assert.equal(genai.withGenAiAttrs, withGenAiAttrs);
 });
 
@@ -437,7 +440,7 @@ test("§5.6, L9, L11, L12 [fixture]: genai.costAttribution uses causal backward 
   });
   verifySafePlan(summarized);
   assert.equal(summarized.checkCausal().ok, true);
-  assert.equal(measureOf(summarized, "cost_per_call")?.kind, "ratio");
+  assert.equal(measureOf(summarized, "cost_per_call")?.kind, "nonAdditive");
   assert.equal(measureOf(summarized, "total_cost")?.currency, "USD");
   const sumRows = db.run(summarized);
   assert.equal(sumRows.length, 2);

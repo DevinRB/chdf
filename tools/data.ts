@@ -1015,12 +1015,58 @@ export function packDocsProblems(
     problems.push("pack-docs.json: packs section must document optional packs");
     return problems;
   }
+  const hasBalancedDelims = (text: string): boolean => {
+    const stack: string[] = [];
+    const pairs: Record<string, string> = { ")": "(", "}": "{", "]": "[" };
+    let quote: string | undefined;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i]!;
+      if (quote) {
+        if (ch === "\\" && i + 1 < text.length) i++;
+        else if (ch === quote) quote = undefined;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        continue;
+      }
+      if (ch === "(" || ch === "{" || ch === "[") stack.push(ch);
+      else if (ch in pairs && stack.pop() !== pairs[ch]) return false;
+    }
+    return quote === undefined && stack.length === 0;
+  };
   for (const [key, entry] of Object.entries(bucket)) {
     if (typeof entry.summary !== "string" || !/\S.*\.$/.test(entry.summary)) {
       problems.push(`pack-docs.json: packs.${key} needs a non-empty sentence summary ending with a period`);
     }
     if (typeof entry.signature !== "string" || !entry.signature.trim()) {
       problems.push(`pack-docs.json: packs.${key} needs a signature`);
+    } else {
+      const sig = entry.signature.trim();
+      if (!sig.startsWith("(")) {
+        problems.push(`pack-docs.json: packs.${key} signature must start with "("`);
+      }
+      if (!hasBalancedDelims(sig)) {
+        problems.push(`pack-docs.json: packs.${key} signature has unbalanced delimiters`);
+      }
+    }
+    if (typeof entry.example !== "string" || !entry.example.trim()) {
+      problems.push(`pack-docs.json: packs.${key} needs a non-empty example`);
+    } else {
+      if (!entry.example.includes(key)) {
+        problems.push(`pack-docs.json: packs.${key} example must call ${key}`);
+      }
+      const sf = ts.createSourceFile(
+        `${key}.ts`,
+        `async () => {\n${entry.example}\n}`,
+        ts.ScriptTarget.ES2022,
+        true,
+      ) as ts.SourceFile & { readonly parseDiagnostics?: readonly ts.Diagnostic[] };
+      const diags = sf.parseDiagnostics ?? [];
+      if (diags.length > 0) {
+        const msg = ts.flattenDiagnosticMessageText(diags[0]!.messageText, " ");
+        problems.push(`pack-docs.json: packs.${key} example has syntax error: ${msg}`);
+      }
     }
   }
   if (subpathsFile && readSrc) {

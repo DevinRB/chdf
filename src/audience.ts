@@ -4,9 +4,11 @@
 // zero runtime dependencies, 0 B delta to `core.gzip`. Arrow-encoded `StaticSealBundle` datasets are decoded
 // lazily via `getArrowCodec()` when `@chdf/chdf/arrow` is loaded.
 
-import type { Measure, ResultMeta, SealManifest, SealManifestInput, StaticSealBundle, Table } from "../spec/contracts.ts";
+import type { ManifestSignature, Measure, ResultMeta, SealManifest, SealManifestInput, StaticSealBundle, Table } from "../spec/contracts.ts";
 import { getArrowCodec } from "./codec.ts";
 import { fail } from "./errors.ts";
+import { verifyReceipt, verifyReceiptAsync } from "./receipt.ts";
+import { verifyManifestSignature, verifyManifestSignatureAsync } from "./sealed.ts";
 import { constantTimeEqualHex, sha256Bytes, sha256Hex } from "./sha256.ts";
 import { isPlainObject, takes } from "./takes.ts";
 
@@ -34,6 +36,11 @@ const TABLE_OPTS = /* @__PURE__ */ new Set(["limit", "cols", "title"]);
 const CHART_OPTS = /* @__PURE__ */ new Set(["kind", "x", "y", "width", "height", "limit", "title", "measure"]);
 const SVG_NS = "http://www.w3.org/2000/svg";
 const MAX_ROWS_HARD = 10_000;
+const IDENTIFIER_COL_RE = /^(?:id|uid|uuid|guid|pk|fk|key|code|zip|zipcode|postal_code|year|port|lat|lng|lon|latitude|longitude)$/i;
+const IDENTIFIER_SUFFIX_RE = /(?:^|_)(?:id|ids|uid|uuid|key|code|zip|postal|port|lat|lng|lon|latitude|longitude)$/i;
+const RATIO_NAME_RE = /(?:^|_)(?:ratio|rate|pct|percent|share|margin|conversion|yield|ctr|cvr|avg|mean|median|p\d\d)(?:$|_)/i;
+const SNAPSHOT_NAME_RE = /(?:^|_)(?:price|balance|equity|nav|level|stock|inventory|snapshot|latest|last)(?:$|_)/i;
+const NON_ADDITIVE_NAME_RE = /(?:^|_)(?:distinct|uniq|unique|rank|index|score|std|stddev|var|variance|corr|cov)(?:$|_)/i;
 
 export type AudienceRow = Readonly<Record<string, unknown>>;
 export type AudienceMeasureKind = "additive" | "ratio" | "snapshot" | "nonAdditive" | "none";
@@ -76,6 +83,7 @@ export interface AudienceProvenanceEntry {
   readonly complete?: boolean | "unknown";
   readonly approximate?: readonly string[];
   readonly source?: string;
+  readonly receiptVerified?: boolean;
 }
 
 export interface AudienceSectionSpec {
@@ -147,8 +155,10 @@ export interface AudienceView extends AudienceViewSpec {
 export interface AudienceQueryOutputEntry {
   readonly rows: readonly AudienceRow[];
   readonly columns?: readonly Readonly<{ readonly name: string; readonly type?: string }>[];
+  readonly measures?: Readonly<Record<string, AudienceMeasureKind | AudienceMeasureRule | Measure>>;
   readonly meta?: Partial<ResultMeta>;
   readonly provenance?: Partial<AudienceProvenanceEntry>;
+  readonly receipt?: unknown;
   readonly sql?: string;
   readonly asOf?: string;
 }
@@ -163,6 +173,13 @@ export interface RenderAudienceOptions {
   readonly manifest?: SealManifest | SealManifestInput;
   readonly provenance?: Readonly<Record<string, Partial<AudienceProvenanceEntry>>>;
   readonly verifyBundle?: boolean;
+  readonly verifyKey?: string | Uint8Array;
+  readonly publicKey?: CryptoKey | string | Uint8Array;
+  readonly keyId?: string;
+  readonly requireSignature?: boolean;
+  readonly receiptHmacKey?: string | Uint8Array;
+  readonly receiptPublicKey?: CryptoKey | string | Uint8Array;
+  readonly requireReceiptSignature?: boolean;
   readonly defaultTableLimit?: number;
   readonly chartWidth?: number;
   readonly chartHeight?: number;
@@ -188,6 +205,7 @@ interface ResolvedDataset {
   readonly rows: readonly AudienceRow[];
   readonly columns: readonly { readonly name: string; readonly type?: string }[];
   readonly provenance: AudienceProvenanceEntry;
+  readonly measures?: Readonly<Record<string, AudienceMeasureRule>>;
 }
 
 interface BindingRecord {
@@ -252,7 +270,11 @@ const B64_REV = /* @__PURE__ */ (() => {
 
 function decodeBase64Strict(text: string): Uint8Array {
   const clean = text.replace(/\s+/g, "");
+  if (clean.length === 0) return new Uint8Array(0);
   if (clean.length % 4 !== 0) fail("E-MANIFEST", "Invalid base64 payload length in static bundle.");
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) {
+    fail("E-MANIFEST", "Invalid base64 character or misplaced padding in static bundle.");
+  }
   const pad = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
   const out = new Uint8Array((clean.length * 3) / 4 - pad);
   let pos = 0;
@@ -263,6 +285,9 @@ function decodeBase64Strict(text: string): Uint8Array {
     const c3 = clean[i + 3] === "=" ? -2 : (B64_REV[clean.charCodeAt(i + 3)] ?? -1);
     if (c0 < 0 || c1 < 0 || c2 === -1 || c3 === -1) {
       fail("E-MANIFEST", "Invalid base64 character in static bundle.");
+    }
+    if (c2 === -2 && c3 !== -2) {
+      fail("E-MANIFEST", "Invalid base64 padding in static bundle.");
     }
     out[pos++] = (c0 << 2) | (c1 >>> 4);
     if (c2 >= 0) out[pos++] = ((c1 & 15) << 4) | (c2 >>> 2);
@@ -297,7 +322,10 @@ function canonicalJson(value: unknown, depth = 0): string {
 }
 
 function assertNoForbiddenKeys(value: unknown, what: string, depth = 0): void {
-  if (depth > 32 || value === null || typeof value !== "object") return;
+  if (depth > 32) {
+    fail("E-VALUE", `Maximum nesting depth (32) exceeded while validating ${what}.`);
+  }
+  if (value === null || typeof value !== "object") return;
   if (Array.isArray(value)) {
     for (const item of value) assertNoForbiddenKeys(item, what, depth + 1);
     return;
@@ -413,10 +441,80 @@ function toSafeScalar(val: unknown): unknown {
   return val;
 }
 
+const MAX_SAFE_BIGINT = 9_007_199_254_740_991n;
+const MIN_SAFE_BIGINT = -9_007_199_254_740_991n;
+
+function extractUnsafeBigInt(val: unknown): bigint | null {
+  if (typeof val === "bigint") {
+    return val > MAX_SAFE_BIGINT || val < MIN_SAFE_BIGINT ? val : null;
+  }
+  if (typeof val === "string") {
+    const t = val.trim();
+    if (/^-?(?:0|[1-9]\d{15,})$/.test(t)) {
+      try {
+        const b = BigInt(t);
+        return b > MAX_SAFE_BIGINT || b < MIN_SAFE_BIGINT ? b : null;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function formatExactIntegerString(raw: string): string {
+  const neg = raw.startsWith("-");
+  const digits = neg ? raw.slice(1) : raw;
+  const grouped = digits.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return neg ? `-${grouped}` : grouped;
+}
+
 function formatAudienceValue(value: unknown, formatSpec?: string, rule?: AudienceMeasureRule): string {
   if (value === null || value === undefined) return "—";
   const spec = (formatSpec ?? rule?.format ?? (rule?.currency ? `currency:${rule.currency}` : undefined))?.trim();
   if (spec === "string") return String(toSafeScalar(value));
+
+  const precision = rule?.precision;
+  const unsafeBig = extractUnsafeBigInt(value);
+  if (unsafeBig !== null) {
+    const exactStr = unsafeBig.toString();
+    if (!spec || spec === "number") {
+      const base = formatExactIntegerString(exactStr);
+      const out = precision !== undefined && precision > 0 ? `${base}.${"0".repeat(precision)}` : base;
+      return rule?.unit ? `${out} ${rule.unit}` : out;
+    }
+    if (spec === "integer" || spec === "int") {
+      const out = formatExactIntegerString(exactStr);
+      return rule?.unit ? `${out} ${rule.unit}` : out;
+    }
+    if (spec.startsWith("decimal:")) {
+      const d = checkIntInRange(spec.slice(8), 0, 10, "decimal precision");
+      const base = formatExactIntegerString(exactStr);
+      return d > 0 ? `${base}.${"0".repeat(d)}` : base;
+    }
+    if (/^0(?:\.0+)?$/.test(spec)) {
+      const d = spec.includes(".") ? spec.split(".")[1]!.length : 0;
+      return d > 0 ? `${exactStr}.${"0".repeat(d)}` : exactStr;
+    }
+    if (spec.startsWith("currency:")) {
+      const code = spec.slice(9).trim().toUpperCase();
+      if (!/^[A-Z]{3}$/.test(code)) {
+        fail("E-VALUE", `Invalid currency code in format ${JSON.stringify(spec)}; expected 3-letter ISO code.`);
+      }
+      const d = precision ?? 2;
+      try {
+        return new Intl.NumberFormat("en-US", {
+          style: "currency",
+          currency: code,
+          minimumFractionDigits: d,
+          maximumFractionDigits: d,
+        }).format(unsafeBig);
+      } catch {
+        const base = formatExactIntegerString(exactStr);
+        return `${code} ${d > 0 ? `${base}.${"0".repeat(d)}` : base}`;
+      }
+    }
+  }
 
   const num = toFiniteNumber(value);
   if (num === null) {
@@ -424,10 +522,10 @@ function formatAudienceValue(value: unknown, formatSpec?: string, rule?: Audienc
     return typeof scalar === "object" ? JSON.stringify(scalar) : String(scalar);
   }
 
-  const precision = rule?.precision;
   if (!spec || spec === "number") {
-    const digits = precision ?? (Number.isInteger(num) ? 0 : 2);
-    const out = num.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: Math.max(digits, 4) });
+    const minDigits = precision ?? (Number.isInteger(num) ? 0 : 2);
+    const maxDigits = precision !== undefined ? precision : Math.max(minDigits, 4);
+    const out = num.toLocaleString("en-US", { minimumFractionDigits: minDigits, maximumFractionDigits: maxDigits });
     return rule?.unit ? `${out} ${rule.unit}` : out;
   }
   if (spec === "integer" || spec === "int") {
@@ -864,17 +962,76 @@ function extractManifestMap(manifest: SealManifest | SealManifestInput | undefin
   return map;
 }
 
-function resolveOutputs(
-  outputsOrBundle: AudienceOutputsInput,
-  options: RenderAudienceOptions,
-  viewProvenance: Readonly<Record<string, Partial<AudienceProvenanceEntry>>>,
-): {
+interface ResolvedOutputsResult {
   readonly datasets: Map<string, ResolvedDataset>;
   readonly bundleHash?: string;
   readonly bundleVerified?: boolean;
   readonly manifestVersion?: string;
   readonly signature?: unknown;
-} {
+  readonly signatureVerified?: boolean;
+  readonly receiptVerified?: boolean;
+}
+
+function normalizeEntryMeasures(raw: unknown): Readonly<Record<string, AudienceMeasureRule>> | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const out: Record<string, AudienceMeasureRule> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    if (FORBIDDEN_KEYS.has(k)) continue;
+    try {
+      out[k] = normalizeMeasureRule(v, `measures.${k}`);
+      count++;
+    } catch {
+      // Ignore malformed ad-hoc measure entries in non-strict exploration contexts.
+    }
+  }
+  return count > 0 ? Object.freeze(out) : undefined;
+}
+
+function validateVerificationOptions(options: RenderAudienceOptions, isAsync: boolean): void {
+  if (options.verifyKey !== undefined && options.publicKey !== undefined) {
+    fail("E-TYPE", "renderAudienceHtml() accepts either verifyKey (HMAC) or publicKey (Ed25519), not both.");
+  }
+  if (options.receiptHmacKey !== undefined && options.receiptPublicKey !== undefined) {
+    fail("E-TYPE", "renderAudienceHtml() accepts either receiptHmacKey or receiptPublicKey, not both.");
+  }
+  if (options.requireSignature && options.verifyKey === undefined && options.publicKey === undefined) {
+    fail("E-MANIFEST", "renderAudienceHtml({ requireSignature: true }) requires verifyKey or publicKey.");
+  }
+  if (!isAsync) {
+    if (options.publicKey !== undefined) {
+      fail("E-MANIFEST", "Ed25519 bundle signature verification requires renderAudienceHtmlAsync().");
+    }
+    if (options.receiptPublicKey !== undefined) {
+      fail("E-MANIFEST", "Ed25519 receipt verification requires renderAudienceHtmlAsync().");
+    }
+  }
+}
+
+function verifyAttachedReceiptSync(receipt: unknown, options: RenderAudienceOptions): boolean {
+  const res = verifyReceipt(receipt, {
+    ...(options.receiptHmacKey !== undefined ? { key: options.receiptHmacKey } : {}),
+    ...(options.requireReceiptSignature ? { requireSignature: true } : {}),
+  });
+  if (!res.ok) {
+    fail("E-MANIFEST", `Attached receipt verification failed: ${res.errors.join("; ")}`);
+  }
+  return true;
+}
+
+async function verifyAttachedReceiptAsync(receipt: unknown, options: RenderAudienceOptions): Promise<boolean> {
+  const res = await verifyReceiptAsync(receipt, {
+    ...(options.receiptHmacKey !== undefined ? { key: options.receiptHmacKey } : {}),
+    ...(options.receiptPublicKey !== undefined ? { publicKey: options.receiptPublicKey } : {}),
+    ...(options.requireReceiptSignature ? { requireSignature: true } : {}),
+  });
+  if (!res.ok) {
+    fail("E-MANIFEST", `Attached receipt verification failed: ${res.errors.join("; ")}`);
+  }
+  return true;
+}
+
+function parseOutputsInput(outputsOrBundle: AudienceOutputsInput): Record<string, unknown> {
   let raw: unknown = outputsOrBundle;
   if (typeof outputsOrBundle === "string") {
     try {
@@ -887,7 +1044,59 @@ function resolveOutputs(
     fail("E-TYPE", "renderAudienceHtml() expects a StaticSealBundle, query output map, or JSON string.");
   }
   assertNoForbiddenKeys(raw, "outputsOrBundle");
+  return raw;
+}
 
+function verifyStaticBundleIntegrity(
+  raw: StaticSealBundle,
+  options: RenderAudienceOptions,
+): { readonly bundleHash?: string; readonly bundleVerified: boolean } {
+  const manifest = raw.manifest as unknown as Record<string, unknown>;
+  const rawDatasets = raw.datasets as unknown as Record<string, unknown>;
+  const bundleHash = typeof raw.bundleHash === "string" ? raw.bundleHash : undefined;
+  if (options.verifyBundle === false) {
+    return { ...(bundleHash !== undefined ? { bundleHash } : {}), bundleVerified: false };
+  }
+  if (bundleHash === undefined || !HASH_RE.test(bundleHash)) {
+    fail("E-MANIFEST", "Static seal bundle is missing a valid 64-character lowercase SHA-256 bundleHash.");
+  }
+  const expected = sha256Hex(`chdf-static-bundle-v1\n${canonicalJson({ manifest, datasets: rawDatasets })}`);
+  if (!constantTimeEqualHex(bundleHash, expected)) {
+    fail("E-MANIFEST", "Static seal bundle hash mismatch (tampered manifest or dataset payload).");
+  }
+  const requireSignedContent =
+    options.verifyKey !== undefined || options.publicKey !== undefined || options.requireSignature === true;
+  const queries = Array.isArray(manifest["queries"]) ? (manifest["queries"] as readonly unknown[]) : [];
+  for (const qItem of queries) {
+    if (!isPlainObject(qItem)) continue;
+    const hash = typeof qItem["hash"] === "string" ? qItem["hash"] : "";
+    const alias = typeof qItem["alias"] === "string" ? qItem["alias"] : hash;
+    const ds = Object.prototype.hasOwnProperty.call(rawDatasets, hash) ? rawDatasets[hash] : undefined;
+    if (ds !== undefined) {
+      if (typeof qItem["contentHash"] === "string") {
+        const actual = sha256Hex(`chdf-static-dataset-v1\n${canonicalJson(ds)}`);
+        if (!constantTimeEqualHex(qItem["contentHash"], actual)) {
+          fail("E-MANIFEST", `Static dataset contentHash mismatch for ${JSON.stringify(alias)} (tampered dataset payload).`);
+        }
+      } else if (requireSignedContent) {
+        fail("E-MANIFEST", `Signed static manifest entry ${JSON.stringify(alias)} is missing contentHash.`);
+      }
+    }
+  }
+  return { bundleHash, bundleVerified: true };
+}
+
+function buildResolvedOutputsFromParsed(
+  raw: Record<string, unknown>,
+  options: RenderAudienceOptions,
+  viewProvenance: Readonly<Record<string, Partial<AudienceProvenanceEntry>>>,
+  bundleCheck: {
+    readonly bundleHash?: string;
+    readonly bundleVerified?: boolean;
+    readonly signatureVerified?: boolean;
+    readonly verifiedReceipts: ReadonlySet<unknown>;
+  },
+): ResolvedOutputsResult {
   const manifestMap = extractManifestMap(options.manifest);
   const datasets = new Map<string, ResolvedDataset>();
 
@@ -921,24 +1130,15 @@ function resolveOutputs(
       ...(base.complete !== undefined ? { complete: base.complete } : {}),
       ...(approx !== undefined ? { approximate: approx } : {}),
       ...(base.source !== undefined ? { source: base.source } : {}),
+      ...(base.receiptVerified ? { receiptVerified: true } : {}),
     };
   };
+
+  const topReceiptVerified = raw["receipt"] !== undefined && bundleCheck.verifiedReceipts.has(raw["receipt"]);
 
   if (isStaticSealBundleLike(raw)) {
     const manifest = raw.manifest as unknown as Record<string, unknown>;
     const rawDatasets = raw.datasets as unknown as Record<string, unknown>;
-    let bundleVerified = false;
-    const bundleHash = typeof raw.bundleHash === "string" ? raw.bundleHash : undefined;
-    if (options.verifyBundle !== false && bundleHash !== undefined) {
-      if (!HASH_RE.test(bundleHash)) {
-        fail("E-MANIFEST", "Static seal bundle bundleHash must be a 64-character lowercase SHA-256 hex digest.");
-      }
-      const expected = sha256Hex(`chdf-static-bundle-v1\n${canonicalJson({ manifest, datasets: rawDatasets })}`);
-      if (!constantTimeEqualHex(bundleHash, expected)) {
-        fail("E-MANIFEST", "Static seal bundle hash mismatch (tampered manifest or dataset payload).");
-      }
-      bundleVerified = true;
-    }
     const queries = Array.isArray(manifest["queries"]) ? (manifest["queries"] as readonly unknown[]) : [];
     for (const qItem of queries) {
       if (!isPlainObject(qItem)) continue;
@@ -983,6 +1183,7 @@ function resolveOutputs(
           rowCount: rows.length,
           complete: true,
           source: "static-bundle",
+          ...(topReceiptVerified ? { receiptVerified: true } : {}),
         },
         qItem,
       );
@@ -990,16 +1191,19 @@ function resolveOutputs(
       datasets.set(alias, entry);
       if (hash) datasets.set(hash, entry);
     }
+    const sigVerified = bundleCheck.signatureVerified === true;
     return {
       datasets,
-      ...(bundleHash ? { bundleHash, bundleVerified } : {}),
+      ...(bundleCheck.bundleHash !== undefined ? { bundleHash: bundleCheck.bundleHash, bundleVerified: bundleCheck.bundleVerified === true } : {}),
       manifestVersion: typeof manifest["sealVersion"] === "string" ? manifest["sealVersion"] : undefined,
-      ...(raw.signature !== undefined ? { signature: raw.signature } : {}),
+      ...(sigVerified && raw.signature !== undefined ? { signature: raw.signature, signatureVerified: true } : {}),
+      ...(!sigVerified && raw.signature !== undefined ? { signatureVerified: false } : {}),
+      ...(topReceiptVerified ? { receiptVerified: true } : {}),
     };
   }
 
   for (const [id, val] of Object.entries(raw)) {
-    if (FORBIDDEN_KEYS.has(id)) continue;
+    if (FORBIDDEN_KEYS.has(id) || id === "receipt") continue;
     const mEntry = manifestMap.get(id);
     if (isTableLike(val)) {
       const rows = rowsFromTable(val);
@@ -1018,6 +1222,7 @@ function resolveOutputs(
           columns: cols,
           rowCount: rows.length,
           source: "table",
+          ...(topReceiptVerified ? { receiptVerified: true } : {}),
         },
         mEntry,
       );
@@ -1025,7 +1230,11 @@ function resolveOutputs(
     } else if (Array.isArray(val)) {
       const rows = val.map(normalizeRow);
       const cols = inferColumns(rows);
-      const prov = mergeProv(id, { queryId: id, alias: id, columns: cols, rowCount: rows.length, source: "rows" }, mEntry);
+      const prov = mergeProv(
+        id,
+        { queryId: id, alias: id, columns: cols, rowCount: rows.length, source: "rows", ...(topReceiptVerified ? { receiptVerified: true } : {}) },
+        mEntry,
+      );
       datasets.set(id, { id, rows, columns: cols, provenance: prov });
     } else if (isPlainObject(val) && Array.isArray(val["rows"])) {
       const rows = (val["rows"] as readonly unknown[]).map(normalizeRow);
@@ -1036,6 +1245,9 @@ function resolveOutputs(
         : inferColumns(rows);
       const meta = isPlainObject(val["meta"]) ? (val["meta"] as Partial<ResultMeta>) : undefined;
       const inlineProv = isPlainObject(val["provenance"]) ? (val["provenance"] as Partial<AudienceProvenanceEntry>) : undefined;
+      const entryMeasures = normalizeEntryMeasures(val["measures"] ?? val["measureMeta"]);
+      const entryReceiptVerified =
+        (val["receipt"] !== undefined && bundleCheck.verifiedReceipts.has(val["receipt"])) || topReceiptVerified;
       const prov = mergeProv(
         id,
         {
@@ -1054,15 +1266,150 @@ function resolveOutputs(
           columns: rawCols,
           rowCount: rows.length,
           source: inlineProv?.source ?? "query-output",
+          ...(entryReceiptVerified ? { receiptVerified: true } : {}),
         },
         mEntry,
       );
-      datasets.set(id, { id, rows, columns: rawCols, provenance: prov });
+      datasets.set(id, { id, rows, columns: rawCols, provenance: prov, ...(entryMeasures ? { measures: entryMeasures } : {}) });
     } else if (options.strict !== false) {
       fail("E-TYPE", `Query output ${JSON.stringify(id)} must be a Table, row array, or { rows, provenance? } object.`);
     }
   }
-  return { datasets };
+  return {
+    datasets,
+    ...(topReceiptVerified || bundleCheck.verifiedReceipts.size > 0 ? { receiptVerified: true } : {}),
+  };
+}
+
+function collectAttachedReceipts(raw: Record<string, unknown>): unknown[] {
+  const out: unknown[] = [];
+  if (raw["receipt"] !== undefined) out.push(raw["receipt"]);
+  if (!isStaticSealBundleLike(raw)) {
+    for (const [id, val] of Object.entries(raw)) {
+      if (FORBIDDEN_KEYS.has(id) || id === "receipt") continue;
+      if (isPlainObject(val) && val["receipt"] !== undefined) {
+        out.push(val["receipt"]);
+      }
+    }
+  }
+  return out;
+}
+
+function resolveOutputs(
+  outputsOrBundle: AudienceOutputsInput,
+  options: RenderAudienceOptions,
+  viewProvenance: Readonly<Record<string, Partial<AudienceProvenanceEntry>>>,
+): ResolvedOutputsResult {
+  validateVerificationOptions(options, false);
+  const raw = parseOutputsInput(outputsOrBundle);
+  const wantsReceiptCheck =
+    options.receiptHmacKey !== undefined || options.receiptPublicKey !== undefined || options.requireReceiptSignature === true;
+  const verifiedReceipts = new Set<unknown>();
+  if (wantsReceiptCheck) {
+    const receipts = collectAttachedReceipts(raw);
+    if (options.requireReceiptSignature && receipts.length === 0) {
+      fail("E-MANIFEST", "renderAudienceHtml({ requireReceiptSignature: true }) requires an attached receipt.");
+    }
+    for (const r of receipts) {
+      verifyAttachedReceiptSync(r, options);
+      verifiedReceipts.add(r);
+    }
+  }
+
+  if (isStaticSealBundleLike(raw)) {
+    const integrity = verifyStaticBundleIntegrity(raw, options);
+    let signatureVerified = false;
+    const needsSig = options.verifyKey !== undefined || options.requireSignature === true;
+    if (needsSig) {
+      if (raw.signature === undefined) {
+        fail("E-MANIFEST", "Static seal bundle is missing required signature.");
+      }
+      const ok = verifyManifestSignature(
+        raw.manifest as unknown as SealManifestInput,
+        raw.signature as ManifestSignature | string,
+        {
+          key: options.verifyKey!,
+          ...(options.keyId !== undefined ? { keyId: options.keyId } : {}),
+        },
+      );
+      if (!ok) {
+        fail("E-MANIFEST", "Static seal bundle signature verification failed.");
+      }
+      signatureVerified = true;
+    }
+    return buildResolvedOutputsFromParsed(raw, options, viewProvenance, {
+      ...integrity,
+      signatureVerified,
+      verifiedReceipts,
+    });
+  }
+
+  if (options.requireSignature === true) {
+    fail("E-MANIFEST", "renderAudienceHtml({ requireSignature: true }) requires a signed StaticSealBundle.");
+  }
+  return buildResolvedOutputsFromParsed(raw, options, viewProvenance, { verifiedReceipts });
+}
+
+async function resolveOutputsAsync(
+  outputsOrBundle: AudienceOutputsInput,
+  options: RenderAudienceOptions,
+  viewProvenance: Readonly<Record<string, Partial<AudienceProvenanceEntry>>>,
+): Promise<ResolvedOutputsResult> {
+  validateVerificationOptions(options, true);
+  const raw = parseOutputsInput(outputsOrBundle);
+  const wantsReceiptCheck =
+    options.receiptHmacKey !== undefined || options.receiptPublicKey !== undefined || options.requireReceiptSignature === true;
+  const verifiedReceipts = new Set<unknown>();
+  if (wantsReceiptCheck) {
+    const receipts = collectAttachedReceipts(raw);
+    if (options.requireReceiptSignature && receipts.length === 0) {
+      fail("E-MANIFEST", "renderAudienceHtmlAsync({ requireReceiptSignature: true }) requires an attached receipt.");
+    }
+    for (const r of receipts) {
+      await verifyAttachedReceiptAsync(r, options);
+      verifiedReceipts.add(r);
+    }
+  }
+
+  if (isStaticSealBundleLike(raw)) {
+    const integrity = verifyStaticBundleIntegrity(raw, options);
+    let signatureVerified = false;
+    const needsSig = options.verifyKey !== undefined || options.publicKey !== undefined || options.requireSignature === true;
+    if (needsSig) {
+      if (raw.signature === undefined) {
+        fail("E-MANIFEST", "Static seal bundle is missing required signature.");
+      }
+      const verifyOpts =
+        options.publicKey !== undefined
+          ? {
+              publicKey: options.publicKey,
+              ...(options.keyId !== undefined ? { keyId: options.keyId } : {}),
+            }
+          : {
+              key: options.verifyKey!,
+              ...(options.keyId !== undefined ? { keyId: options.keyId } : {}),
+            };
+      const ok = await verifyManifestSignatureAsync(
+        raw.manifest as unknown as SealManifestInput,
+        raw.signature as ManifestSignature | string,
+        verifyOpts,
+      );
+      if (!ok) {
+        fail("E-MANIFEST", "Static seal bundle signature verification failed.");
+      }
+      signatureVerified = true;
+    }
+    return buildResolvedOutputsFromParsed(raw, options, viewProvenance, {
+      ...integrity,
+      signatureVerified,
+      verifiedReceipts,
+    });
+  }
+
+  if (options.requireSignature === true) {
+    fail("E-MANIFEST", "renderAudienceHtmlAsync({ requireSignature: true }) requires a signed StaticSealBundle.");
+  }
+  return buildResolvedOutputsFromParsed(raw, options, viewProvenance, { verifiedReceipts });
 }
 
 // ---- Inline SVG Chart Rendering (Measure.kind-safe, Zero External URLs) ----
@@ -1211,12 +1558,23 @@ function renderChartSvg(spec: {
 
 function renderInlineMarkdown(text: string): string {
   // Always escape HTML first so no raw tags or attributes can ever pass through.
-  let s = escHtml(text);
-  // Apply strictly tag-bounded inline tokens on already-escaped content.
-  s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
-  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  s = s.replace(/(^|[^*])\*([^*]+)\*(?!\*)/g, "$1<em>$2</em>");
-  return s;
+  const escaped = escHtml(text);
+  const applyEmphasis = (seg: string): string =>
+    seg
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/(^|[^*])\*([^*]+)\*(?!\*)/g, "$1<em>$2</em>");
+  // Protect backtick code spans before emphasis so `*` inside code is never altered.
+  const parts: string[] = [];
+  let last = 0;
+  const codeRe = /`([^`]+)`/g;
+  let m: RegExpExecArray | null;
+  while ((m = codeRe.exec(escaped)) !== null) {
+    if (m.index > last) parts.push(applyEmphasis(escaped.slice(last, m.index)));
+    parts.push(`<code>${m[1]!}</code>`);
+    last = m.index + m[0].length;
+  }
+  if (last < escaped.length) parts.push(applyEmphasis(escaped.slice(last)));
+  return parts.join("");
 }
 
 function renderProseBlock(
@@ -1368,6 +1726,7 @@ const DRAWER_SCRIPT = `(function(){
   var closeBtn=document.getElementById("chdf-prov-close");
   if(!dataEl||!drawer||!body)return;
   var prov;
+  var lastTrigger=null;
   try{prov=JSON.parse(dataEl.textContent||"{}");}catch{return;}
   function clear(el){while(el.firstChild)el.removeChild(el.firstChild);}
   function row(dl,label,val){
@@ -1375,11 +1734,16 @@ const DRAWER_SCRIPT = `(function(){
     var dt=document.createElement("dt");dt.textContent=label;dl.appendChild(dt);
     var dd=document.createElement("dd");dd.textContent=typeof val==="string"?val:JSON.stringify(val);dl.appendChild(dd);
   }
-  function openProv(id){
+  function closeDrawer(){
+    drawer.hidden=true;
+    if(lastTrigger&&typeof lastTrigger.focus==="function")lastTrigger.focus();
+    lastTrigger=null;
+  }
+  function openProv(id,trigger){
+    lastTrigger=trigger||null;
     var b=(prov.bindings&&prov.bindings[id])||null;
     var q=b&&prov.queries?prov.queries[b.query]:null;
     clear(body);
-    var h=document.createElement("div");h.className="drawer-label";
     var dl=document.createElement("dl");dl.className="prov-dl";
     if(b){
       row(dl,"binding",b.id);
@@ -1400,26 +1764,35 @@ const DRAWER_SCRIPT = `(function(){
       row(dl,"rows",q.rowCount!==undefined?String(q.rowCount):undefined);
       if(q.causal)row(dl,"causal",q.causal.ok?"ok":"violations ("+(q.causal.violations?q.causal.violations.length:0)+")");
       if(q.ledger)row(dl,"ledger",(q.ledger.laws?q.ledger.laws.length:0)+" law(s), "+(q.ledger.entries?q.ledger.entries.length:0)+" entry(s)");
+      if(q.receiptVerified)row(dl,"receipt","verified");
     }
     if(prov.bundleHash)row(dl,"bundleHash",prov.bundleHash+(prov.bundleVerified?" (verified)":""));
+    if(prov.signatureVerified===true)row(dl,"signature","verified");
     body.appendChild(dl);
     if(q&&q.sql){
       var pre=document.createElement("pre");pre.className="prov-sql";pre.textContent=q.sql;body.appendChild(pre);
     }
     drawer.hidden=false;
+    if(closeBtn&&typeof closeBtn.focus==="function")closeBtn.focus();
   }
   document.addEventListener("click",function(ev){
     var target=ev.target;
     while(target&&target!==document){
       if(target.getAttribute&&target.getAttribute("data-prov-id")){
         ev.preventDefault();
-        openProv(target.getAttribute("data-prov-id"));
+        openProv(target.getAttribute("data-prov-id"),target);
         return;
       }
       target=target.parentNode;
     }
   });
-  if(closeBtn)closeBtn.addEventListener("click",function(){drawer.hidden=true;});
+  document.addEventListener("keydown",function(ev){
+    if(ev.key==="Escape"&&!drawer.hidden){
+      ev.preventDefault();
+      closeDrawer();
+    }
+  });
+  if(closeBtn)closeBtn.addEventListener("click",closeDrawer);
 })();`;
 
 function formatLedgerSummary(ledger: AudienceProvenanceEntry["ledger"]): string | undefined {
@@ -1436,23 +1809,14 @@ function formatCausalSummary(causal: AudienceProvenanceEntry["causal"]): { reado
   return { text: `${n} violation(s)`, cls: "badge-err" };
 }
 
-/**
- * Pure synchronous renderer (L10) emitting a zero-CDN, CSP-strict, single-file Tufte-slate HTML report
- * with embedded JSON provenance graph and clickable provenance drawer (ADR 0253).
- */
-export const renderAudienceHtml: (
-  view: AudienceView | AudienceViewSpec,
-  outputsOrBundle: AudienceOutputsInput,
-  options?: RenderAudienceOptions,
-) => string = /* @__PURE__ */ takes(
-  "renderAudienceHtml",
-  "3 title generatedAt strict manifest provenance verifyBundle defaultTableLimit chartWidth chartHeight interactive",
-  (
-    viewInput: AudienceView | AudienceViewSpec,
-    outputsOrBundle: AudienceOutputsInput,
-    options: RenderAudienceOptions = {},
-  ): string => {
-    const view = isAudienceView(viewInput) ? viewInput : defineAudienceView(viewInput);
+const RENDER_AUDIENCE_OPTIONS_SPEC =
+  "3 title generatedAt strict manifest provenance verifyBundle verifyKey publicKey keyId requireSignature receiptHmacKey receiptPublicKey requireReceiptSignature defaultTableLimit chartWidth chartHeight interactive";
+
+function renderResolvedAudienceHtml(
+  view: AudienceView,
+  resolved: ResolvedOutputsResult,
+  options: RenderAudienceOptions,
+): string {
     const strict = options.strict !== false;
     const interactive = options.interactive !== false;
     const defaultTableLimit = options.defaultTableLimit !== undefined
@@ -1465,7 +1829,6 @@ export const renderAudienceHtml: (
       ? checkIntInRange(options.chartHeight, 24, 1000, "chartHeight")
       : 210;
 
-    const resolved = resolveOutputs(outputsOrBundle, options, view.provenance);
     const reportTitle = options.title ?? view.title;
     const generatedAt = options.generatedAt ?? view.updatedAt;
 
@@ -1594,7 +1957,7 @@ export const renderAudienceHtml: (
                       const v = r[c];
                       const mRule = findMeasureRule(ds.id, c);
                       const fmt = view.formats[`${ds.id}.${c}`] ?? view.formats[c] ?? mRule?.format;
-                      const numeric = toFiniteNumber(v) !== null && typeof v !== "string";
+                      const numeric = (toFiniteNumber(v) !== null && typeof v !== "string") || extractUnsafeBigInt(v) !== null;
                       const cellText = v === null || v === undefined ? "∅" : fmt ? formatAudienceValue(v, fmt, mRule) : typeof v === "object" ? JSON.stringify(v) : String(v);
                       return `<td${numeric ? ' class="num"' : ""}>${escHtml(cellText)}</td>`;
                     })
@@ -1699,7 +2062,9 @@ export const renderAudienceHtml: (
       ...(generatedAt ? { generatedAt } : {}),
       ...(resolved.manifestVersion ? { manifestVersion: resolved.manifestVersion } : {}),
       ...(resolved.bundleHash ? { bundleHash: resolved.bundleHash, bundleVerified: resolved.bundleVerified } : {}),
-      ...(resolved.signature !== undefined ? { signature: resolved.signature } : {}),
+      ...(resolved.signatureVerified === true && resolved.signature !== undefined ? { signature: resolved.signature } : {}),
+      ...(resolved.signatureVerified !== undefined ? { signatureVerified: resolved.signatureVerified } : {}),
+      ...(resolved.receiptVerified === true ? { receiptVerified: true } : {}),
       queries: usedQueries,
       bindings,
     };
@@ -1726,6 +2091,7 @@ export const renderAudienceHtml: (
                 ...(q.rowCount !== undefined ? [`<dt>rows</dt><dd>${escHtml(q.rowCount)}</dd>`] : []),
                 ...(causal ? [`<dt>causal</dt><dd><span class="badge ${causal.cls}">${escHtml(causal.text)}</span></dd>`] : []),
                 ...(ledger ? [`<dt>ledger</dt><dd>${escHtml(ledger)}</dd>`] : []),
+                ...(q.receiptVerified ? [`<dt>receipt</dt><dd><span class="badge badge-ok">verified</span></dd>`] : []),
                 ...(q.advisories?.length
                   ? [`<dt>advisories</dt><dd>${q.advisories.map((a) => `${escHtml(a.code)}: ${escHtml(a.message)}`).join("; ")}</dd>`]
                   : []),
@@ -1748,10 +2114,16 @@ export const renderAudienceHtml: (
       resolved.bundleHash
         ? `<span class="badge ${resolved.bundleVerified ? "badge-ok" : "badge-warn"}">bundle ${resolved.bundleVerified ? "verified" : "unverified"}: ${escHtml(resolved.bundleHash.slice(0, 12))}</span>`
         : "",
+      resolved.signatureVerified === true
+        ? `<span class="badge badge-ok">signature verified</span>`
+        : "",
+      resolved.receiptVerified === true
+        ? `<span class="badge badge-ok">receipt verified</span>`
+        : "",
     ].filter(Boolean);
 
     const drawerHtml = interactive
-      ? `<aside id="chdf-prov-drawer" hidden aria-label="Provenance details"><div class="drawer-head"><span>Provenance</span><button type="button" class="prov-btn" id="chdf-prov-close">Close</button></div><div id="chdf-prov-drawer-body"></div></aside>\n<script>${DRAWER_SCRIPT}</script>`
+      ? `<aside id="chdf-prov-drawer" role="dialog" aria-modal="true" hidden aria-label="Provenance details"><div class="drawer-head"><span>Provenance</span><button type="button" class="prov-btn" id="chdf-prov-close">Close</button></div><div id="chdf-prov-drawer-body"></div></aside>\n<script>${DRAWER_SCRIPT}</script>`
       : "";
 
     return `<!doctype html>
@@ -1785,6 +2157,49 @@ ${drawerHtml}
 </body>
 </html>
 `;
+}
+
+/**
+ * Pure synchronous renderer (L10) emitting a zero-CDN, CSP-strict, single-file Tufte-slate HTML report
+ * with embedded JSON provenance graph and clickable provenance drawer (ADR 0253).
+ */
+export const renderAudienceHtml: (
+  view: AudienceView | AudienceViewSpec,
+  outputsOrBundle: AudienceOutputsInput,
+  options?: RenderAudienceOptions,
+) => string = /* @__PURE__ */ takes(
+  "renderAudienceHtml",
+  RENDER_AUDIENCE_OPTIONS_SPEC,
+  (
+    viewInput: AudienceView | AudienceViewSpec,
+    outputsOrBundle: AudienceOutputsInput,
+    options: RenderAudienceOptions = {},
+  ): string => {
+    const view = isAudienceView(viewInput) ? viewInput : defineAudienceView(viewInput);
+    const resolved = resolveOutputs(outputsOrBundle, options, view.provenance);
+    return renderResolvedAudienceHtml(view, resolved, options);
+  },
+);
+
+/**
+ * Async variant of `renderAudienceHtml()` supporting WebCrypto Ed25519 bundle & receipt signature verification
+ * in addition to synchronous HMAC-SHA256 verification (ADR 0253).
+ */
+export const renderAudienceHtmlAsync: (
+  view: AudienceView | AudienceViewSpec,
+  outputsOrBundle: AudienceOutputsInput,
+  options?: RenderAudienceOptions,
+) => Promise<string> = /* @__PURE__ */ takes(
+  "renderAudienceHtmlAsync",
+  RENDER_AUDIENCE_OPTIONS_SPEC,
+  async (
+    viewInput: AudienceView | AudienceViewSpec,
+    outputsOrBundle: AudienceOutputsInput,
+    options: RenderAudienceOptions = {},
+  ): Promise<string> => {
+    const view = isAudienceView(viewInput) ? viewInput : defineAudienceView(viewInput);
+    const resolved = await resolveOutputsAsync(outputsOrBundle, options, view.provenance);
+    return renderResolvedAudienceHtml(view, resolved, options);
   },
 );
 
@@ -1823,8 +2238,9 @@ interface DomNodeLike {
   firstChild?: DomNodeLike | null;
   textContent: string | null;
   setAttribute?(name: string, value: string): void;
-  addEventListener?(event: string, listener: () => void): void;
+  addEventListener?(event: string, listener: (ev?: { readonly key?: string; preventDefault?: () => void }) => void): void;
   className?: string;
+  adoptedStyleSheets?: unknown[];
 }
 
 interface DocumentLike {
@@ -1859,30 +2275,104 @@ function makeSvgEl(doc: DocumentLike, tag: string, attrs: Readonly<Record<string
   return el;
 }
 
+function isIdentifierColumnName(col: string): boolean {
+  return IDENTIFIER_COL_RE.test(col) || IDENTIFIER_SUFFIX_RE.test(col);
+}
+
+function inferExploreMeasureKind(
+  col: string,
+  explicitRule?: AudienceMeasureRule,
+): AudienceMeasureKind | "identifier" {
+  if (explicitRule) return explicitRule.kind;
+  if (isIdentifierColumnName(col)) return "identifier";
+  if (RATIO_NAME_RE.test(col)) return "ratio";
+  if (SNAPSHOT_NAME_RE.test(col)) return "snapshot";
+  if (NON_ADDITIVE_NAME_RE.test(col)) return "nonAdditive";
+  return "additive";
+}
+
+let cachedExploreStyleSheet: unknown | null = null;
+function getExploreStyleSheet(): unknown | undefined {
+  if (cachedExploreStyleSheet !== null) return cachedExploreStyleSheet;
+  const Ctor = (globalThis as { CSSStyleSheet?: new () => { replaceSync?: (css: string) => void } }).CSSStyleSheet;
+  if (typeof Ctor !== "function") return undefined;
+  try {
+    const sheet = new Ctor();
+    if (typeof sheet.replaceSync !== "function") return undefined;
+    sheet.replaceSync(EXPLORE_ELEMENT_CSS);
+    cachedExploreStyleSheet = sheet;
+    return sheet;
+  } catch {
+    return undefined;
+  }
+}
+
 function validateDataSrcUrl(rawUrl: string, allowCrossOrigin: boolean): string {
+  if (typeof rawUrl !== "string" || /[\x00-\x1f\x7f]/.test(rawUrl)) {
+    fail("E-VALUE", "Invalid data-src URL on <chdf-explore> (control characters are forbidden).");
+  }
   const trimmed = rawUrl.trim();
-  if (!trimmed || /[\0\r\n]/.test(trimmed)) {
+  if (!trimmed) {
     fail("E-VALUE", "Invalid data-src URL on <chdf-explore>.");
   }
-  const lower = trimmed.toLowerCase();
-  if (lower.startsWith("javascript:") || lower.startsWith("vbscript:") || lower.startsWith("data:") || lower.startsWith("file:")) {
-    fail("E-VALUE", `Forbidden data-src URL scheme on <chdf-explore>: ${JSON.stringify(trimmed)}.`);
-  }
-  const baseHref = (globalThis as { location?: { href?: string; origin?: string } }).location?.href;
-  const baseOrigin = (globalThis as { location?: { origin?: string } }).location?.origin;
-  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      fail("E-VALUE", `Unsupported data-src protocol ${JSON.stringify(parsed.protocol)} on <chdf-explore>.`);
+  const loc = (globalThis as { location?: { href?: string; origin?: string } }).location;
+  const baseHref = loc?.href;
+  const baseOrigin = loc?.origin;
+
+  if (trimmed.startsWith("//")) {
+    if (!baseHref) {
+      fail("E-VALUE", "Protocol-relative data-src URL blocked without an HTTP(S) base URL on <chdf-explore>.");
     }
-    if (!allowCrossOrigin && baseOrigin && baseOrigin !== "null" && parsed.origin !== baseOrigin) {
+    let baseCheck: URL;
+    try {
+      baseCheck = new URL(baseHref);
+    } catch {
+      fail("E-VALUE", "Protocol-relative data-src URL blocked without a valid HTTP(S) base URL on <chdf-explore>.");
+    }
+    if (baseCheck.protocol !== "http:" && baseCheck.protocol !== "https:") {
+      fail("E-VALUE", "Protocol-relative data-src URL requires an HTTP(S) base origin on <chdf-explore>.");
+    }
+  }
+
+  if (baseHref) {
+    let baseParsed: URL;
+    try {
+      baseParsed = new URL(baseHref);
+    } catch {
+      fail("E-VALUE", "Invalid base location URL on <chdf-explore>.");
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed, baseHref);
+    } catch {
+      fail("E-VALUE", `Invalid data-src URL ${JSON.stringify(trimmed)} on <chdf-explore>.`);
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      fail("E-VALUE", `Forbidden data-src URL scheme ${JSON.stringify(parsed.protocol)} on <chdf-explore>: ${JSON.stringify(trimmed)}.`);
+    }
+    const effectiveOrigin = baseOrigin === "null" ? "null" : (baseOrigin || baseParsed.origin);
+    if (!allowCrossOrigin && (effectiveOrigin === "null" || parsed.origin !== effectiveOrigin)) {
       fail("E-VALUE", `Cross-origin data-src ${JSON.stringify(trimmed)} blocked; add data-allow-cross-origin to opt in.`);
     }
     return parsed.href;
   }
-  if (baseHref) {
-    const parsed = new URL(trimmed, baseHref);
-    if (!allowCrossOrigin && baseOrigin && baseOrigin !== "null" && parsed.origin !== baseOrigin) {
+
+  // No baseHref (SSR/Node without location): still parse with a sentinel HTTP base to catch every scheme/smuggling vector.
+  const SENTINEL_ORIGIN = "https://chdf-sentinel.invalid";
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed, `${SENTINEL_ORIGIN}/`);
+  } catch {
+    fail("E-VALUE", `Invalid data-src URL ${JSON.stringify(trimmed)} on <chdf-explore>.`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    fail("E-VALUE", `Forbidden data-src URL scheme ${JSON.stringify(parsed.protocol)} on <chdf-explore>: ${JSON.stringify(trimmed)}.`);
+  }
+  if (parsed.origin !== SENTINEL_ORIGIN) {
+    if (!allowCrossOrigin && baseOrigin === "null") {
+      fail("E-VALUE", `Cross-origin data-src ${JSON.stringify(trimmed)} blocked; add data-allow-cross-origin to opt in.`);
+    }
+    if (!allowCrossOrigin && baseOrigin && parsed.origin !== baseOrigin) {
       fail("E-VALUE", `Cross-origin data-src ${JSON.stringify(trimmed)} blocked; add data-allow-cross-origin to opt in.`);
     }
     return parsed.href;
@@ -1926,6 +2416,7 @@ export const defineChdfExploreElement: (tagName?: string) => DefineChdfExploreRe
       static observedAttributes = ["title", "query", "limit", "data-src"];
       #data: unknown = undefined;
       #bundle: StaticSealBundle | undefined = undefined;
+      #measures: Readonly<Record<string, AudienceMeasureRule>> | undefined = undefined;
       #query: string | undefined = undefined;
       #limit: number | undefined = undefined;
       #fetcher: typeof globalThis.fetch | undefined = undefined;
@@ -1933,6 +2424,9 @@ export const defineChdfExploreElement: (tagName?: string) => DefineChdfExploreRe
       #sortCol = "";
       #sortDir: "asc" | "desc" = "asc";
       #shadow: DomNodeLike | undefined = undefined;
+      #fetchSeq = 0;
+      #abortController: AbortController | undefined = undefined;
+      #loadedSrc: string | null = null;
 
       constructor() {
         super();
@@ -1941,11 +2435,23 @@ export const defineChdfExploreElement: (tagName?: string) => DefineChdfExploreRe
         }
       }
 
+      #cancelInflightFetch(): void {
+        this.#fetchSeq++;
+        this.#abortController?.abort();
+        this.#abortController = undefined;
+      }
+
       get data(): unknown { return this.#data; }
-      set data(val: unknown) { this.#data = val; this.#error = undefined; this.#render(); }
+      set data(val: unknown) { this.#cancelInflightFetch(); this.#data = val; this.#error = undefined; this.#render(); }
 
       get bundle(): StaticSealBundle | undefined { return this.#bundle; }
-      set bundle(val: StaticSealBundle | undefined) { this.#bundle = val; this.#error = undefined; this.#render(); }
+      set bundle(val: StaticSealBundle | undefined) { this.#cancelInflightFetch(); this.#bundle = val; this.#error = undefined; this.#render(); }
+
+      get measures(): Readonly<Record<string, AudienceMeasureRule>> | undefined { return this.#measures; }
+      set measures(val: Readonly<Record<string, AudienceMeasureKind | AudienceMeasureRule | Measure>> | undefined) {
+        this.#measures = val ? normalizeEntryMeasures(val) : undefined;
+        this.#render();
+      }
 
       get query(): string | undefined { return this.#query; }
       set query(val: string | undefined) { this.#query = val; this.#render(); }
@@ -1990,29 +2496,47 @@ export const defineChdfExploreElement: (tagName?: string) => DefineChdfExploreRe
       }
 
       async #loadFromSrc(rawSrc: string): Promise<void> {
+        this.#cancelInflightFetch();
+        const seq = this.#fetchSeq;
+        this.#loadedSrc = rawSrc;
+        const controller = typeof AbortController === "function" ? new AbortController() : undefined;
+        this.#abortController = controller;
         try {
           const safeUrl = validateDataSrcUrl(rawSrc, this.#hasAttr("data-allow-cross-origin"));
           const doFetch = this.#fetcher ?? g.fetch;
           if (typeof doFetch !== "function") {
+            if (seq !== this.#fetchSeq) return;
             this.#error = "No fetch implementation available for data-src.";
             this.#render();
             return;
           }
-          const res = await doFetch(safeUrl, { method: "GET" });
+          const res = await doFetch(safeUrl, controller ? { method: "GET", signal: controller.signal } : { method: "GET" });
+          if (seq !== this.#fetchSeq || controller?.signal.aborted) return;
           if (!res.ok) {
             this.#error = `Failed to load data-src: HTTP ${res.status}.`;
             this.#render();
             return;
           }
           const parsed = (await res.json()) as unknown;
+          if (seq !== this.#fetchSeq || controller?.signal.aborted) return;
           assertNoForbiddenKeys(parsed, `${tagName} data-src JSON`);
           this.#error = undefined;
-          if (isStaticSealBundleLike(parsed)) this.#bundle = parsed;
-          else this.#data = parsed;
+          if (isStaticSealBundleLike(parsed)) {
+            this.#bundle = parsed;
+            this.#data = undefined;
+          } else {
+            this.#data = parsed;
+            this.#bundle = undefined;
+          }
           this.#render();
         } catch (err) {
+          if (seq !== this.#fetchSeq || controller?.signal.aborted) return;
           this.#error = err instanceof Error ? err.message : String(err);
           this.#render();
+        } finally {
+          if (this.#abortController === controller) {
+            this.#abortController = undefined;
+          }
         }
       }
 
@@ -2022,16 +2546,31 @@ export const defineChdfExploreElement: (tagName?: string) => DefineChdfExploreRe
         }
         const src = this.#getAttr("data-src");
         if (src) {
-          void this.#loadFromSrc(src);
+          if (src !== this.#loadedSrc) {
+            void this.#loadFromSrc(src);
+          }
         } else {
           this.#render();
         }
       }
 
+      disconnectedCallback(): void {
+        this.#cancelInflightFetch();
+        this.#loadedSrc = null;
+      }
+
       attributeChangedCallback(name: string, oldVal: string | null, newVal: string | null): void {
         if (oldVal === newVal) return;
-        if (name === "data-src" && newVal) {
-          void this.#loadFromSrc(newVal);
+        if (name === "data-src") {
+          if (newVal) {
+            if (newVal !== this.#loadedSrc) {
+              void this.#loadFromSrc(newVal);
+            }
+          } else {
+            this.#cancelInflightFetch();
+            this.#loadedSrc = null;
+            this.#render();
+          }
           return;
         }
         this.#render();
@@ -2076,8 +2615,22 @@ export const defineChdfExploreElement: (tagName?: string) => DefineChdfExploreRe
         const root = this.#shadow ?? (this as unknown as DomNodeLike);
         clearDom(root);
 
-        const style = makeEl(doc, "style", undefined, EXPLORE_ELEMENT_CSS);
-        root.appendChild(style);
+        let usedAdopted = false;
+        if (this.#shadow && Array.isArray(this.#shadow.adoptedStyleSheets)) {
+          const sheet = getExploreStyleSheet();
+          if (sheet !== undefined) {
+            try {
+              this.#shadow.adoptedStyleSheets = [sheet];
+              usedAdopted = true;
+            } catch {
+              usedAdopted = false;
+            }
+          }
+        }
+        if (!usedAdopted) {
+          const style = makeEl(doc, "style", undefined, EXPLORE_ELEMENT_CSS);
+          root.appendChild(style);
+        }
 
         const card = makeEl(doc, "div", "card");
         const titleText = this.#getAttr("title") ?? "chdf explore";
@@ -2109,20 +2662,70 @@ export const defineChdfExploreElement: (tagName?: string) => DefineChdfExploreRe
         head.appendChild(makeEl(doc, "div", "sub", `${ds.id} · ${ds.rows.length} row(s)`));
         card.appendChild(head);
 
-        // KPI strip with inline SVG sparklines built purely via `createElementNS`.
+        // Measure-kind-safe KPI strip with inline SVG sparklines built purely via `createElementNS`.
         const cols = ds.columns.length > 0 ? ds.columns.map((c) => c.name) : Object.keys(ds.rows[0] ?? {});
-        const numCols = cols.filter((c) => isNumericColumn(ds.rows, c)).slice(0, 4);
-        if (numCols.length > 0) {
+        const lookupMeasure = (col: string): AudienceMeasureRule | undefined => {
+          const qKey = `${ds.id}.${col}`;
+          if (this.#measures) {
+            if (Object.prototype.hasOwnProperty.call(this.#measures, qKey)) return this.#measures[qKey];
+            if (Object.prototype.hasOwnProperty.call(this.#measures, col)) return this.#measures[col];
+          }
+          if (ds.measures) {
+            if (Object.prototype.hasOwnProperty.call(ds.measures, qKey)) return ds.measures[qKey];
+            if (Object.prototype.hasOwnProperty.call(ds.measures, col)) return ds.measures[col];
+          }
+          return undefined;
+        };
+        const kpiCols = cols
+          .filter((c) => {
+            if (!isNumericColumn(ds.rows, c)) return false;
+            const kind = inferExploreMeasureKind(c, lookupMeasure(c));
+            return kind !== "identifier" && kind !== "none";
+          })
+          .slice(0, 4);
+        if (kpiCols.length > 0) {
           const kpis = makeEl(doc, "div", "kpis");
-          for (const col of numCols) {
+          for (const col of kpiCols) {
+            const rule = lookupMeasure(col);
+            const kind = inferExploreMeasureKind(col, rule);
             const vals = ds.rows.map((r) => toFiniteNumber(r[col])).filter((v): v is number => v !== null);
-            const sum = vals.reduce((a, b) => a + b, 0);
+            let badgeText = "sum";
+            let displayVal = "—";
+            if (kind === "additive") {
+              const sum = vals.reduce((a, b) => a + b, 0);
+              badgeText = "sum";
+              displayVal = vals.length > 0 ? formatAudienceValue(sum, rule?.format ?? "compact", rule) : "—";
+            } else if (kind === "ratio") {
+              if (rule?.numerator && rule?.denominator) {
+                let sumNum = 0;
+                let sumDen = 0;
+                for (const r of ds.rows) {
+                  const nv = toFiniteNumber(r[rule.numerator]);
+                  const dv = toFiniteNumber(r[rule.denominator]);
+                  if (nv !== null && dv !== null) {
+                    sumNum += nv;
+                    sumDen += dv;
+                  }
+                }
+                badgeText = "ratio (num/den)";
+                displayVal = sumDen !== 0 ? formatAudienceValue((sumNum / sumDen) * (rule.scale ?? 1), rule.format, rule) : "—";
+              } else {
+                badgeText = "ratio · non-summable";
+                displayVal = vals.length === 1 ? formatAudienceValue(vals[0], rule?.format, rule) : "—";
+              }
+            } else if (kind === "snapshot") {
+              badgeText = "snapshot · latest";
+              displayVal = vals.length > 0 ? formatAudienceValue(vals[vals.length - 1], rule?.format ?? "compact", rule) : "—";
+            } else {
+              badgeText = "non-additive";
+              displayVal = vals.length === 1 ? formatAudienceValue(vals[0], rule?.format, rule) : "—";
+            }
             const kpi = makeEl(doc, "div", "kpi");
             const kHead = makeEl(doc, "div", "kpi-name");
             kHead.appendChild(makeEl(doc, "span", undefined, col));
-            kHead.appendChild(makeEl(doc, "span", "badge", "sum"));
+            kHead.appendChild(makeEl(doc, "span", "badge", badgeText));
             kpi.appendChild(kHead);
-            kpi.appendChild(makeEl(doc, "div", "kpi-val", formatAudienceValue(sum, "compact")));
+            kpi.appendChild(makeEl(doc, "div", "kpi-val", displayVal));
             const sw = 120;
             const sh = 24;
             const svg = makeSvgEl(doc, "svg", { width: sw, height: sh, viewBox: `0 0 ${sw} ${sh}`, role: "img", "aria-label": `${col} sparkline` });
@@ -2148,7 +2751,7 @@ export const defineChdfExploreElement: (tagName?: string) => DefineChdfExploreRe
           card.appendChild(kpis);
         }
 
-        // Sortable data table via strict DOM nodes.
+        // Sortable data table via strict DOM nodes with accessible aria-sort & keyboard controls.
         const sortedRows = this.#sortCol
           ? [...ds.rows].sort((a, b) => {
               const va = a[this.#sortCol];
@@ -2166,11 +2769,23 @@ export const defineChdfExploreElement: (tagName?: string) => DefineChdfExploreRe
         for (const c of cols) {
           const arrow = this.#sortCol === c ? (this.#sortDir === "asc" ? " ▲" : " ▼") : "";
           const th = makeEl(doc, "th", isNumericColumn(ds.rows, c) ? "num" : undefined, `${c}${arrow}`);
+          if (typeof th.setAttribute === "function") {
+            th.setAttribute("aria-sort", this.#sortCol === c ? (this.#sortDir === "asc" ? "ascending" : "descending") : "none");
+            th.setAttribute("tabindex", "0");
+            th.setAttribute("role", "button");
+          }
+          const toggleSort = (): void => {
+            if (this.#sortCol === c) this.#sortDir = this.#sortDir === "asc" ? "desc" : "asc";
+            else { this.#sortCol = c; this.#sortDir = "asc"; }
+            this.#render();
+          };
           if (typeof th.addEventListener === "function") {
-            th.addEventListener("click", () => {
-              if (this.#sortCol === c) this.#sortDir = this.#sortDir === "asc" ? "desc" : "asc";
-              else { this.#sortCol = c; this.#sortDir = "asc"; }
-              this.#render();
+            th.addEventListener("click", toggleSort);
+            th.addEventListener("keydown", (ev) => {
+              if (ev?.key === "Enter" || ev?.key === " ") {
+                ev.preventDefault?.();
+                toggleSort();
+              }
             });
           }
           htr.appendChild(th);
@@ -2183,7 +2798,7 @@ export const defineChdfExploreElement: (tagName?: string) => DefineChdfExploreRe
           const tr = makeEl(doc, "tr");
           for (const c of cols) {
             const v = r[c];
-            const numeric = toFiniteNumber(v) !== null && typeof v !== "string";
+            const numeric = (toFiniteNumber(v) !== null && typeof v !== "string") || extractUnsafeBigInt(v) !== null;
             const text = v === null || v === undefined ? "∅" : typeof v === "object" ? JSON.stringify(v) : String(v);
             tr.appendChild(makeEl(doc, "td", numeric ? "num" : undefined, text));
           }

@@ -401,8 +401,23 @@ test("L17, L20 [fixture]: subpaths.json and pack-docs.json stay 1:1 with package
   const { "qf.sharpe": _removed, ...restPacks } = packDocs.packs;
   assert.match(packDocsProblems({ ...packDocs, packs: restPacks }, subpaths, read).join("\n"), /pack-docs\.json: missing entry for pack export qf\.sharpe/);
   assert.match(
-    packDocsProblems({ ...packDocs, packs: { ...packDocs.packs, "qf.nonexistent": { summary: "Fake.", signature: "qf.nonexistent()" } } }, subpaths, read).join("\n"),
+    packDocsProblems({ ...packDocs, packs: { ...packDocs.packs, "qf.nonexistent": { summary: "Fake.", signature: "()", example: "qf.nonexistent()" } } }, subpaths, read).join("\n"),
     /pack-docs\.json: unknown entry qf\.nonexistent not exported by src\/packs\/\*\.ts/,
   );
+
+  // Drift: malformed signature or example in pack-docs.json (#810)
+  const withBadEntry = (patch: Partial<{ summary: string; signature: string; example: string }>) =>
+    packDocsProblems({
+      ...packDocs,
+      packs: {
+        ...packDocs.packs,
+        "qf.sharpe": { ...packDocs.packs["qf.sharpe"]!, ...patch },
+      },
+    }).join("\n");
+  assert.match(withBadEntry({ signature: "sharpe({ returns })" }), /signature must start with "\("/);
+  assert.match(withBadEntry({ signature: "({ returns )" }), /signature has unbalanced delimiters/);
+  assert.match(withBadEntry({ example: "" }), /needs a non-empty example/);
+  assert.match(withBadEntry({ example: "rets.agg(() => ({}))" }), /example must call qf\.sharpe/);
+  assert.match(withBadEntry({ example: "qf.sharpe({ returns: )" }), /example has syntax error:/);
 });
 

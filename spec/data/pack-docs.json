@@ -69,7 +69,7 @@
     "qf.forwardVol": {
       "summary": "Implied forward volatility between two option expiries.",
       "signature": "({ nearVol, farVol, nearTime, farTime })",
-      "example": "vol.assign((r) => qf.forwardVol({ nearVol: r.v1, farVol: r.v2, nearTime: 0.25, farTime: 0.5 }))"
+      "example": "vol.assign((r) => ({ fwd_vol: qf.forwardVol({ nearVol: r.v1, farVol: r.v2, nearTime: 0.25, farTime: 0.5 }) }))"
     },
     "qf.eventVol": {
       "summary": "Implied event variance, volatility, and 1-sigma move from term vs base vol.",
@@ -79,7 +79,7 @@
     "qf.cleanVol": {
       "summary": "Strip scheduled event move from term implied volatility.",
       "signature": "({ termVol, eventMovePct, termDays, eventDays?, annualize?, moveIsStd? })",
-      "example": "ev.assign((r) => qf.cleanVol({ termVol: r.iv, eventMovePct: 0.04, termDays: 7 }))"
+      "example": "ev.assign((r) => ({ clean_vol: qf.cleanVol({ termVol: r.iv, eventMovePct: 0.04, termDays: 7 }) }))"
     },
     "qf.weightedVega": {
       "summary": "Time-weighted vega normalized to fulcrum maturity (dayCountBasis default 365).",
@@ -92,14 +92,14 @@
       "example": "opts.assign((r) => ({ px: qf.straddleApprox({ spot: r.spot, vol: r.iv, time: r.t }) }))"
     },
     "qf.impliedDailyMove": {
-      "summary": "Convert annualized implied vol to 1-sigma daily and weekly moves.",
+      "summary": "Convert annualized implied vol to 1-sigma daily std and straddle move pct.",
       "signature": "({ vol, annualize? })",
       "example": "opts.assign((r) => qf.impliedDailyMove({ vol: r.iv }))"
     },
     "qf.normalizedSkew": {
       "summary": "Moneyness-normalized volatility skew slope.",
       "signature": "({ wingVol, atmVol, spot, strike, time })",
-      "example": "opts.assign((r) => ({ skew: qf.normalizedSkew({ wingVol: r.v90, atmVol: r.atm, spot: r.spot, strike: r.k, time: r.t }) }))"
+      "example": "opts.assign((r) => qf.normalizedSkew({ wingVol: r.v90, atmVol: r.atm, spot: r.spot, strike: r.k, time: r.t }))"
     },
     "qf.vrp": {
       "summary": "Volatility risk premium spread, ratio, and variance spread.",
@@ -107,12 +107,12 @@
       "example": "vol.assign((r) => qf.vrp({ impliedVol: r.iv, realizedVol: r.rv }))"
     },
     "qf.optionPnlDecomp": {
-      "summary": "Attribute option P&L into delta, gamma, vega, theta, vanna, volga, residual.",
+      "summary": "Attribute option P&L into delta, gamma, theta, vega, realizedVol, variance, total (+ optional vanna, volga, unexplained).",
       "signature": "({ spot, dSpot, vol, dVol, dt, delta, gamma, vega, theta, vanna?, volga?, actualPnl?, ... })",
       "example": "greeks.assign((r) => qf.optionPnlDecomp({ spot: r.s, dSpot: r.ds, vol: r.v, dVol: r.dv, dt: r.dt, delta: r.delta, gamma: r.gamma, vega: r.vega, theta: r.theta }))"
     },
     "qf.volRegime": {
-      "summary": "Classify causal rolling realized vol into low/normal/high/stress regimes.",
+      "summary": "Causal rolling daily/multi-step realized vol, trend/variance ratios, and VCR.",
       "signature": "(frame, opts) | ({ price, on?, by?, orderBy?, rows?, step?, minPeriods?, annualize?, prefix? }) => FrameFn",
       "example": "bars.pipe(qf.volRegime({ price: \"close\", by: \"sym\", orderBy: \"dt\", rows: 20 }))"
     },
@@ -152,7 +152,7 @@
       "example": "curve.assign((r) => ({ fwd: qf.forwardRate({ nearRate: r.r1, farRate: r.r2, nearTime: 2, farTime: 5 }) }))"
     },
     "qf.yieldButterfly": {
-      "summary": "Yield curve butterfly spread, slope, and wings (belly or wings convention).",
+      "summary": "Yield curve butterfly spread and slope (belly or wings convention).",
       "signature": "({ short, belly, long, shortWeight?, longWeight?, convention? })",
       "example": "curve.assign((r) => qf.yieldButterfly({ short: r.y2, belly: r.y5, long: r.y10 }))"
     },
@@ -162,9 +162,9 @@
       "example": "curve.assign((r) => qf.curveButterfly({ short: r.y2, belly: r.y5, long: r.y10 }))"
     },
     "qf.carryRolldown": {
-      "summary": "Fixed-income carry, rolldown, total return, and breakeven move.",
-      "signature": "({ yield, financingRate, modifiedDuration, rolledYield, dt? })",
-      "example": "bonds.assign((r) => qf.carryRolldown({ yield: r.y, financingRate: r.repo, modifiedDuration: r.md, rolledYield: r.ry }))"
+      "summary": "Fixed-income carry, rolldown, and total return over horizon dt.",
+      "signature": "({ yield, financingRate, modifiedDuration, rolledYield, dt })",
+      "example": "bonds.assign((r) => qf.carryRolldown({ yield: r.y, financingRate: r.repo, modifiedDuration: r.md, rolledYield: r.ry, dt: 0.25 }))"
     },
     "qf.creditTriangle": {
       "summary": "Credit triangle hazard rate, survival prob, riskNeutralPd, risky duration.",
@@ -308,13 +308,13 @@
     },
     "macro.macroSurprise": {
       "summary": "Causal macro release surprise (actual - expected) and standardized z-score.",
-      "signature": "(frame, opts) | ({ actual, expected, on?, by?, orderBy?, rows?, minPeriods?, ddof?, prefix? }) => FrameFn",
+      "signature": "(frame, opts) | ({ actual, expected?, on?, by?, orderBy?, rows?, minPeriods?, ddof?, prefix? }) => FrameFn",
       "example": "rel.pipe(macro.macroSurprise({ actual: \"act\", expected: \"cons\", by: \"ind\", orderBy: \"dt\" }))"
     },
     "macro.macroQuadrant": {
       "summary": "Classify growth/inflation into 4 regimes (goldilocks, reflation, stagflation, deflation).",
       "signature": "({ growth, inflation, growthThreshold?, inflationThreshold? })",
-      "example": "df.assign((r) => macro.macroQuadrant({ growth: r.gdp_yoy, inflation: r.cpi_yoy }))"
+      "example": "df.assign((r) => ({ quadrant: macro.macroQuadrant({ growth: r.gdp_yoy, inflation: r.cpi_yoy }) }))"
     },
     "macro.regimeAttribution": {
       "summary": "Group returns by macro regime: obs, ann_return, cagr, ann_vol, sharpe, hit_rate (minPeriods threshold).",
@@ -389,17 +389,17 @@
     "futures.calendarSpread": {
       "summary": "Absolute or relative calendar spread between near and far contracts.",
       "signature": "({ nearPrice, farPrice, relative? })",
-      "example": "fut.assign((r) => futures.calendarSpread({ nearPrice: r.f1, farPrice: r.f2 }))"
+      "example": "fut.assign((r) => ({ spread: futures.calendarSpread({ nearPrice: r.f1, farPrice: r.f2 }) }))"
     },
     "futures.futuresButterfly": {
       "summary": "Weighted 3-leg futures curve butterfly spread (wings or belly convention).",
       "signature": "({ front, belly, back, frontWeight?, bellyWeight?, backWeight?, convention? })",
-      "example": "fut.assign((r) => futures.futuresButterfly({ front: r.f1, belly: r.f2, back: r.f3 }))"
+      "example": "fut.assign((r) => ({ fly: futures.futuresButterfly({ front: r.f1, belly: r.f2, back: r.f3 }) }))"
     },
     "futures.curveButterfly": {
       "summary": "Futures term-structure curve butterfly spread (alias of futures.futuresButterfly; see qf.curveButterfly for yield curves).",
       "signature": "({ front, belly, back, frontWeight?, bellyWeight?, backWeight?, convention? })",
-      "example": "fut.assign((r) => futures.curveButterfly({ front: r.f1, belly: r.f2, back: r.f3 }))"
+      "example": "fut.assign((r) => ({ fly: futures.curveButterfly({ front: r.f1, belly: r.f2, back: r.f3 }) }))"
     },
     "futures.continuousReturns": {
       "summary": "Causal roll-adjusted continuous futures returns and total-return index.",
@@ -413,18 +413,18 @@
     },
     "futures.panamaAdjust": {
       "summary": "Non-causal backward Panama additive price adjustment for charting.",
-      "signature": "(frame, opts) | ({ close, contract, prevContractClose?, orderBy?, on?, by?, as? }) => FrameFn",
-      "example": "fut.pipe(futures.panamaAdjust({ close: \"px\", contract: \"mmy\", orderBy: \"dt\" }))"
+      "signature": "(frame, opts) | ({ close, contract, prevContractClose, orderBy?, on?, by?, as? }) => FrameFn",
+      "example": "fut.pipe(futures.panamaAdjust({ close: \"px\", contract: \"mmy\", prevContractClose: \"prev_px\", orderBy: \"dt\" }))"
     },
     "futures.crackSpread": {
-      "summary": "Refining crack spread (CME 3:2:1, 2:1:1, 1:1, or custom) in $/bbl.",
+      "summary": "Refining crack spread (CME 3:2:1, 5:3:2, 1:1, or custom) in $/bbl.",
       "signature": "({ preset?, crude, gasoline?, distillate?, product?, crudeRatio?, gasRatio?, distRatio?, ... })",
-      "example": "ref.assign((r) => futures.crackSpread({ preset: \"3:2:1\", crude: r.wti, gasoline: r.rbob, distillate: r.ulsd }))"
+      "example": "ref.assign((r) => ({ crack: futures.crackSpread({ preset: \"3:2:1\", crude: r.wti, gasoline: r.rbob, distillate: r.ulsd }) }))"
     },
     "futures.soybeanCrush": {
       "summary": "CME soybean board crush gross processing margin per bushel.",
       "signature": "({ beans, meal, oil, beanUnits?, oilUnits?, mealYieldLb?, oilYieldLb? })",
-      "example": "ag.assign((r) => futures.soybeanCrush({ beans: r.zs, meal: r.zm, oil: r.zl }))"
+      "example": "ag.assign((r) => ({ crush: futures.soybeanCrush({ beans: r.zs, meal: r.zm, oil: r.zl }) }))"
     },
     "futures.oilshare": {
       "summary": "Soybean oil share of total crushed product value.",
@@ -434,22 +434,22 @@
     "futures.cattleCrush": {
       "summary": "Feedlot cattle crush margin per head from cattle and corn.",
       "signature": "({ liveCattle, feederCattle, corn, cattleUnits?, cornUnits?, ... })",
-      "example": "liv.assign((r) => futures.cattleCrush({ liveCattle: r.le, feederCattle: r.gf, corn: r.zc }))"
+      "example": "liv.assign((r) => ({ crush: futures.cattleCrush({ liveCattle: r.le, feederCattle: r.gf, corn: r.zc }) }))"
     },
     "futures.sparkSpread": {
       "summary": "Gas-fired power generation spark spread (power - heatRate*gas).",
       "signature": "({ power, gas, heatRate? })",
-      "example": "pwr.assign((r) => futures.sparkSpread({ power: r.pjm, gas: r.hh, heatRate: 7 }))"
+      "example": "pwr.assign((r) => ({ spark: futures.sparkSpread({ power: r.pjm, gas: r.hh, heatRate: 7 }) }))"
     },
     "futures.darkSpread": {
-      "summary": "Coal-fired power dark and clean dark spread with carbon cost.",
+      "summary": "Coal-fired power dark (or clean dark with carbon and emissionFactor) spread.",
       "signature": "({ power, coal, heatRate?, carbon?, emissionFactor? })",
-      "example": "pwr.assign((r) => futures.darkSpread({ power: r.de, coal: r.api2, carbon: r.eua }))"
+      "example": "pwr.assign((r) => ({ dark: futures.darkSpread({ power: r.de, coal: r.api2, carbon: r.eua, emissionFactor: 0.9 }) }))"
     },
     "futures.sofrFutures": {
       "summary": "CME 1M/3M SOFR futures implied rate, convexity, forward rate, DV01.",
       "signature": "({ price, contract?, rateVol?, t1?, t2?, compounding? })",
-      "example": "ir.assign((r) => futures.sofrFutures({ price: r.sr3, t1: 0.25, t2: 0.5 }))"
+      "example": "ir.assign((r) => futures.sofrFutures({ price: r.sr3, rateVol: 0.01, t1: 0.25, t2: 0.5 }))"
     },
     "futures.treasuryBasis": {
       "summary": "Treasury futures gross/net basis, exact CME implied repo rate, carry, DV01.",
@@ -459,12 +459,12 @@
     "futures.cheapestToDeliver": {
       "summary": "Deterministic Cheapest-to-Deliver (CTD) Treasury bond selection (1 row/key; date/on default from eventTime).",
       "signature": "(frame, opts) | ({ contract, date?, on?, bondId, cleanPrice, futuresPrice, conversionFactor, daysToDelivery, repoRate, ... }) => FrameFn",
-      "example": "tb.pipe(futures.cheapestToDeliver({ contract: \"ty\", bondId: \"cusip\", cleanPrice: \"px\", futuresPrice: \"f\", conversionFactor: \"cf\", daysToDelivery: 45, repoRate: 0.05 }))"
+      "example": "tb.pipe(futures.cheapestToDeliver({ contract: \"ty\", bondId: \"cusip\", cleanPrice: \"px\", futuresPrice: \"f\", conversionFactor: \"cf\", daysToDelivery: \"d\", repoRate: \"repo\" }))"
     },
     "futures.physicalBasis": {
       "summary": "Spot-to-futures physical commodity basis (spot - future).",
       "signature": "({ spot, future, relative? })",
-      "example": "cmd.assign((r) => futures.physicalBasis({ spot: r.cash, future: r.fut }))"
+      "example": "cmd.assign((r) => ({ basis: futures.physicalBasis({ spot: r.cash, future: r.fut }) }))"
     },
     "futures.seasonalZScore": {
       "summary": "Causal trailing multi-year seasonal z-score and percentile by seasonKey.",
@@ -473,7 +473,7 @@
     },
     "futures.cotIndex": {
       "summary": "CFTC COT net position, pct open interest, and trailing positioning index.",
-      "signature": "(frame, opts) | ({ long, short, openInterest?, orderBy?, on?, by?, rows?, minPeriods?, prefix? }) => FrameFn",
+      "signature": "(frame, opts) | ({ long, short, openInterest, orderBy?, on?, by?, rows?, minPeriods?, prefix? }) => FrameFn",
       "example": "cot.pipe(futures.cotIndex({ long: \"long\", short: \"short\", openInterest: \"oi\", by: \"mkt\", orderBy: \"dt\" }))"
     },
     "otel.traceRoles": {
@@ -713,7 +713,7 @@
     },
     "ops.sealedQueryStats": {
       "summary": "Aggregate sealed handler traffic from system.query_log (JSONExtractString(log_comment, 'chdf') = 'sealed') per (queryId, hash) with RPS, p50/p95/p99 latency, bytes/rows read, and error counts (L8-parameterized filters).",
-      "signature": "sealedQueryStats(connOrCatalog, { window?, limit?, table?, queryId?, hash?, initialOnly?, approx? }?)",
+      "signature": "(connOrCatalog, { window?, limit?, table?, queryId?, hash?, initialOnly?, approx? }?)",
       "example": "await ops.sealedQueryStats(conn, { window: \"1h\", limit: 20 })"
     }
   }

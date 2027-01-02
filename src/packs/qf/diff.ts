@@ -22,7 +22,20 @@ const exprOf = (value: Typed<"row", ValidType, boolean>): ExprNode => {
   if (!(value instanceof Ex) || isDeferred(value)) fail("E-TYPE", "Expected a bound row expression.");
   return value.node as unknown as ExprNode;
 };
-const rowFloat = (node: ExprNode): QfFloatExpr => {
+const hasNullNode = (n: unknown): boolean => {
+  if (!n || typeof n !== "object") return false;
+  const obj = n as Record<string, unknown>;
+  if (obj["kind"] === "lit" && obj["value"] === null) return true;
+  for (const v of Object.values(obj)) {
+    if (Array.isArray(v)) {
+      for (const item of v) if (hasNullNode(item)) return true;
+    } else if (v && typeof v === "object") {
+      if (hasNullNode(v)) return true;
+    }
+  }
+  return false;
+};
+const rowFloat = (node: ExprNode, nullableInput = false): QfFloatExpr => {
   const loaded = loadExpr(node);
   const markCalls = (n: unknown): void => {
     if (!n || typeof n !== "object") return;
@@ -37,12 +50,16 @@ const rowFloat = (node: ExprNode): QfFloatExpr => {
     }
   };
   markCalls(loaded);
-  return new Ex(loaded, "row", typeSpec(t.Float64, "qf.diff").rt) as unknown as QfFloatExpr;
+  const outType = nullableInput || hasNullNode(node) ? t.Nullable(t.Float64) : t.Float64;
+  return new Ex(loaded, "row", typeSpec(outType, "qf.diff").rt) as unknown as QfFloatExpr;
 };
 function f64Lit(n: number): ExprNode {
   if (!Number.isFinite(n)) fail("E-TYPE", `Expected finite numeric constant, got ${String(n)}.`);
   return literal(n, t.Float64).node as unknown as ExprNode;
 }
+
+const NULL_F64: ExprNode = /* @__PURE__ */ Object.freeze({ kind: "lit", type: "Nullable(Float64)" as TypeText, value: null });
+const isNullLit = (node: ExprNode): boolean => node.kind === "lit" && node.value === null;
 
 function constOf(node: ExprNode): number | undefined {
   if (node.kind === "lit" && typeof node.value === "number" && Number.isFinite(node.value)) return node.value;
@@ -64,6 +81,7 @@ const ONE = /* @__PURE__ */ f64Lit(1);
 const TWO = /* @__PURE__ */ f64Lit(2);
 
 function mkNeg(a: ExprNode): ExprNode {
+  if (isNullLit(a)) return NULL_F64;
   const c = constOf(a);
   if (c !== undefined) return f64Lit(c === 0 ? 0 : -c);
   if (a.kind === "unary" && a.op === "NEG") return a.arg;
@@ -71,6 +89,7 @@ function mkNeg(a: ExprNode): ExprNode {
 }
 
 function mkBin(op: "ADD" | "SUB" | "MUL" | "DIV" | "POW" | "GT" | "LT", lhs: ExprNode, rhs: ExprNode): ExprNode {
+  if (isNullLit(lhs) || isNullLit(rhs)) return NULL_F64;
   const lc = constOf(lhs);
   const rc = constOf(rhs);
   if (op === "ADD") {
@@ -107,6 +126,7 @@ function mkBin(op: "ADD" | "SUB" | "MUL" | "DIV" | "POW" | "GT" | "LT", lhs: Exp
 }
 
 function mkBuiltin(name: "ln" | "exp" | "sqrt" | "erf" | "erfc", arg: ExprNode): ExprNode {
+  if (isNullLit(arg)) return NULL_F64;
   const c = constOf(arg);
   if (c !== undefined) {
     if (name === "exp") return f64Lit(Math.exp(c));
@@ -135,6 +155,7 @@ function mkCall(name: string, ...args: ExprNode[]): ExprNode {
 }
 
 function toFloatNode(node: ExprNode): ExprNode {
+  if (isNullLit(node)) return NULL_F64;
   if (node.kind === "lit" && node.type === "Float64") return node;
   if (node.kind === "cast" && node.to === "Float64") return node;
   if (node.kind === "as" && node.type === "Float64") return node;
@@ -144,6 +165,7 @@ function toFloatNode(node: ExprNode): ExprNode {
 function diffNode(node: ExprNode, wrt: string): ExprNode {
   switch (node.kind) {
     case "lit":
+      return node.value === null ? NULL_F64 : ZERO;
     case "param":
     case "relativeTime":
       return ZERO;
@@ -161,6 +183,7 @@ function diffNode(node: ExprNode, wrt: string): ExprNode {
       const du = diffNode(node.arg, wrt);
       if (node.op === "NEG") return mkNeg(du);
       if (node.op === "ABS") {
+        if (isNullLit(du)) return NULL_F64;
         if (constOf(du) === 0) return ZERO;
         const u = toFloatNode(node.arg);
         return Object.freeze({
@@ -191,6 +214,7 @@ function diffNode(node: ExprNode, wrt: string): ExprNode {
         return mkBin("DIV", num, den);
       }
       if (node.op === "POW") {
+        if (isNullLit(u) || isNullLit(v) || isNullLit(du) || isNullLit(dv)) return NULL_F64;
         const du0 = constOf(du) === 0;
         const dv0 = constOf(dv) === 0;
         if (du0 && dv0) return ZERO;
@@ -212,7 +236,7 @@ function diffNode(node: ExprNode, wrt: string): ExprNode {
 
     case "case": {
       const branches = node.branches.map(([cond, thenNode]) => Object.freeze([cond, diffNode(thenNode, wrt)] as const));
-      const otherwise = node.otherwise ? diffNode(node.otherwise, wrt) : ZERO;
+      const otherwise = node.otherwise ? diffNode(node.otherwise, wrt) : NULL_F64;
       return Object.freeze({ kind: "case", branches: Object.freeze(branches), otherwise });
     }
 
@@ -222,6 +246,7 @@ function diffNode(node: ExprNode, wrt: string): ExprNode {
       if (args.length === 1) {
         const u = toFloatNode(args[0]!);
         const du = diffNode(args[0]!, wrt);
+        if (isNullLit(du)) return NULL_F64;
         if (constOf(du) === 0) return ZERO;
         if (name === "exp") return mkBin("MUL", mkBuiltin("exp", u), du);
         if (name === "ln") return mkBin("DIV", du, u);
@@ -246,6 +271,7 @@ function diffNode(node: ExprNode, wrt: string): ExprNode {
       if (args.length === 1) {
         const u = toFloatNode(args[0]!);
         const du = diffNode(args[0]!, wrt);
+        if (isNullLit(du)) return NULL_F64;
         if (constOf(du) === 0) return ZERO;
         if (name === "exp") return mkBin("MUL", mkBuiltin("exp", u), du);
         if (name === "log" || name === "ln") return mkBin("DIV", du, u);
@@ -295,8 +321,9 @@ export const diff: (expr: QfNumExpr, wrt: string | QfNumExpr) => QfFloatExpr = /
   (expr: QfNumExpr, wrt: string | QfNumExpr): QfFloatExpr => {
     const node = exprOf(expr as Typed<"row", ValidType, boolean>);
     const target = wrtName(wrt);
+    const nullableInput = expr instanceof Ex && expr.rt.nullable;
     const deriv = diffNode(node, target);
-    return rowFloat(toFloatNode(deriv));
+    return rowFloat(toFloatNode(deriv), nullableInput);
   },
 );
 
@@ -310,10 +337,11 @@ export const grad: <const K extends readonly string[]>(
   <const K extends readonly string[]>(expr: QfNumExpr, wrt: K): { readonly [P in K[number]]: QfFloatExpr } => {
     if (!Array.isArray(wrt) || wrt.length === 0) fail("E-TYPE", "qf.grad() requires a non-empty array of column names.");
     const node = exprOf(expr as Typed<"row", ValidType, boolean>);
+    const nullableInput = expr instanceof Ex && expr.rt.nullable;
     const out: Record<string, QfFloatExpr> = {};
     for (const name of wrt) {
       const col = ident(name);
-      out[col] = rowFloat(toFloatNode(diffNode(node, col)));
+      out[col] = rowFloat(toFloatNode(diffNode(node, col)), nullableInput);
     }
     return Object.freeze(out) as { readonly [P in K[number]]: QfFloatExpr };
   },

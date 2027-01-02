@@ -53,6 +53,7 @@ import {
   isPlainRecord,
   nonAdditiveRole,
   resolveByRole,
+  resolvePackOrder,
   safeRoles,
   withOptionalRoles,
 } from "../_shared.ts";
@@ -362,7 +363,7 @@ export const maxDrawdownDuration: {
     const uwCol = ident(`${prefix}underwater_bars`);
     const maxUwCol = ident(`${prefix}max_underwater_bars`);
     const byList = opts.by === undefined ? undefined : Array.isArray(opts.by) ? opts.by.map(ident) : [ident(opts.by as string)];
-    const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
+    const onCol = opts.on !== undefined ? ident(opts.on as string) : undefined;
 
     const sV = "__qf_mdd_v";
     const sIdx = "__qf_mdd_idx";
@@ -373,10 +374,11 @@ export const maxDrawdownDuration: {
       requireFrame(frame, "qf.maxDrawdownDuration");
       requireCol(frame, valCol, { numeric: true, caller: "qf.maxDrawdownDuration", label: "value" });
       if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.maxDrawdownDuration", label: "by" });
-      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "qf.maxDrawdownDuration", label: "on" });
+      if (onCol !== undefined) requireCol(frame, onCol, { caller: "qf.maxDrawdownDuration", label: "on" });
+      const orderSpec = resolvePackOrder(frame, opts.orderBy, onCol);
       const cumOpts = {
         ...(byList ? { by: byList } : {}),
-        ...(orderSpec ? { orderBy: orderSpec } : {}),
+        ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
       };
       const out = frame
         .untyped()
@@ -576,11 +578,12 @@ export const portfolioReturns: {
 
     const sqrtAnn = Math.sqrt(annualize);
     const costFactor = costBps / 10_000;
+    const onCol = opts.on !== undefined ? ident(opts.on as string) : undefined;
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "qf.portfolioReturns");
-      const timeCol = orderTimeCol(opts.orderBy, opts.on as string | undefined, "qf.portfolioReturns()", frame);
-      const orderSpec = opts.orderBy ?? (opts.on !== undefined ? [asc(ident(opts.on as string))] : [asc(timeCol)]);
+      const timeCol = orderTimeCol(opts.orderBy, onCol, "qf.portfolioReturns()", frame);
+      const orderSpec = resolvePackOrder(frame, opts.orderBy, onCol, timeCol);
       const byList = resolveByRole(frame, opts.by as string | readonly string[] | undefined, assetList);
       const panelBy = [...new Set([...byList, ...assetList])];
       const groupKeys = [...byList, timeCol];
@@ -1277,7 +1280,16 @@ function buildStressGrid<
     }));
   }
 
-  return grid.typed<StressGridSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, GroupBy, Prefix, RS>>();
+  return withOptionalRoles(grid, {
+    measures: Object.freeze([
+      Object.freeze([ratePnlCol, additiveRole()] as const),
+      Object.freeze([creditPnlCol, additiveRole()] as const),
+      Object.freeze([equityPnlCol, additiveRole()] as const),
+      Object.freeze([volPnlCol, additiveRole()] as const),
+      Object.freeze([fxPnlCol, additiveRole()] as const),
+      Object.freeze([totalPnlCol, additiveRole()] as const),
+    ]),
+  }).typed<StressGridSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, GroupBy, Prefix, RS>>();
 }
 
 export interface StressGridFn {

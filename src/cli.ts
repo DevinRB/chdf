@@ -163,6 +163,8 @@ const BOOLEAN_FLAGS = new Set([
   "skills",
   "strict",
   "require-signature",
+  "verify-bundle",
+  "require-receipt-signature",
 ]);
 
 const OPTIONAL_VALUE_FLAGS = new Set(["watch"]);
@@ -193,9 +195,9 @@ const ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
   top: ["help", "url", "local", "path", "table", "window", "limit", "by", "chdf-only", "sealed", "max-width", "json", ...AUTH_FLAGS],
   audit: ["help", "url", "local", "path", "database", "db", "warn-parts", "limit", "max-width", "json", ...AUTH_FLAGS],
   dev: ["help", "port", "host", "url", "path", "ddl", "seed", "queries", "snapshot", "mcp", "no-watch", "guard", ...AUTH_FLAGS],
-  explore: ["help", "port", "host", "title", "tab", "url", "local", "path", "file", "bundle", "snapshot", "ddl", "table", "limit", ...AUTH_FLAGS],
-  studio: ["help", "port", "host", "title", "tab", "url", "local", "path", "file", "bundle", "snapshot", "ddl", "table", "limit", ...AUTH_FLAGS],
-  audience: ["help", "data", "out", "title", "strict", "generated-at", "json"],
+  explore: ["help", "port", "host", "title", "tab", "url", "local", "path", "file", "bundle", "key-env", "verify-key", "public-key", "public-key-file", "key-id", "snapshot", "ddl", "table", "limit", ...AUTH_FLAGS],
+  studio: ["help", "port", "host", "title", "tab", "url", "local", "path", "file", "bundle", "key-env", "verify-key", "public-key", "public-key-file", "key-id", "snapshot", "ddl", "table", "limit", ...AUTH_FLAGS],
+  audience: ["help", "data", "out", "title", "strict", "generated-at", "verify-bundle", "key", "key-env", "public-key", "public-key-file", "key-id", "require-signature", "receipt-hmac-key", "receipt-hmac-key-env", "receipt-public-key", "receipt-public-key-file", "require-receipt-signature", "json"],
   incremental: ["help", "export", "format", "prefer", "lateness", "lateness-column", "view", "mv-db", "mv-table", "mv-view", "refresh", "snapshot", "out", "json"],
   "verify-receipt": ["help", "hmac-key", "hmac-key-env", "public-key", "public-key-file", "expected-genesis", "require-signature", "json"],
 };
@@ -1984,20 +1986,20 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
     "  chdf seed --catalog ./catalog.json --url http://127.0.0.1:8123 --database local_twin",
   ].join("\n"),
   explore: [
-    "Usage: chdf explore [--port 8125] [--host 127.0.0.1] [--url <url> | --local [--path <dir>] | --file <path> | --bundle <static-bundle.json>] [--table <db.table>] [--snapshot <catalog.json>] [--ddl <schema.sql>] [--tab <explorer|metrics|code|ops>] [--title <text>] [--limit <n>]",
+    "Usage: chdf explore [--port 8125] [--host 127.0.0.1] [--url <url> | --local [--path <dir>] | --file <path> | --bundle <static-bundle.json> [--verify-key <secret> | --key-env <VAR> | --public-key <pem> | --public-key-file <path>] [--key-id <id>]] [--table <db.table>] [--snapshot <catalog.json>] [--ddl <schema.sql>] [--tab <explorer|metrics|code|ops>] [--title <text>] [--limit <n>]",
     "",
     "Launch a zero-CDN, CSP-safe Tufte-slate interactive explorer (Datasette facets,",
     "Rill KPI cards and inline SVG sparklines respecting Measure.kind, Code & Seal drawer,",
     "and Drizzle-Studio catalog/migrations tab).",
   ].join("\n"),
   studio: [
-    "Usage: chdf studio [--port 8125] [--host 127.0.0.1] [--url <url> | --local [--path <dir>] | --file <path> | --bundle <static-bundle.json>] [--table <db.table>] [--snapshot <catalog.json>] [--ddl <schema.sql>] [--tab <ops|explorer|metrics|code>] [--title <text>] [--limit <n>]",
+    "Usage: chdf studio [--port 8125] [--host 127.0.0.1] [--url <url> | --local [--path <dir>] | --file <path> | --bundle <static-bundle.json> [--verify-key <secret> | --key-env <VAR> | --public-key <pem> | --public-key-file <path>] [--key-id <id>]] [--table <db.table>] [--snapshot <catalog.json>] [--ddl <schema.sql>] [--tab <ops|explorer|metrics|code>] [--title <text>] [--limit <n>]",
     "",
     "Alias for `chdf explore --tab ops` opening directly on the Drizzle-Studio catalog and",
     "migrations tab.",
   ].join("\n"),
   audience: [
-    "Usage: chdf audience build <view.ts|.json> --data <bundle.json> --out <report.html> [--title <text>] [--strict[=false]] [--generated-at <iso>] [--json]",
+    "Usage: chdf audience build <view.ts|.json> --data <bundle.json> --out <report.html> [--title <text>] [--strict[=false]] [--generated-at <iso>] [--key <secret> | --key-env <VAR> | --public-key <pem> | --public-key-file <path>] [--key-id <id>] [--require-signature] [--verify-bundle[=false]] [--json]",
     "",
     "Render a provenance-linked, zero-CDN, CSP-strict single-file Tufte-slate HTML report",
     "from an audience view definition and a StaticSealBundle or resolved query output JSON.",
@@ -4914,13 +4916,49 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const port = parseNonNegIntFlag(flags, "port", 8125, cmd);
       if (port > 65_535) fail("E-TYPE", `chdf ${cmd} --port must be in 0..65535, got ${port}.`);
       const host = strFlag(flags, "host") ?? "127.0.0.1";
-      const url = strFlag(flags, "url") ?? (flags["local"] ? undefined : process.env["CHDF_URL"]);
+      const bundlePath = strFlag(flags, "bundle");
+      const url = strFlag(flags, "url") ?? (flags["local"] || bundlePath ? undefined : process.env["CHDF_URL"]);
       const auth = await authFromFlags(flags, io);
       const tabFlag = strFlag(flags, "tab");
       if (tabFlag !== undefined && tabFlag !== "explorer" && tabFlag !== "metrics" && tabFlag !== "code" && tabFlag !== "ops") {
         fail("E-TYPE", `chdf ${cmd} --tab must be "explorer", "metrics", "code", or "ops", got ${JSON.stringify(tabFlag)}.`);
       }
       const limitFlag = flags["limit"] !== undefined ? parseNonNegIntFlag(flags, "limit", 500, cmd) : undefined;
+      const explicitVerifyKey = strFlag(flags, "verify-key");
+      const bundleKeyArg = explicitVerifyKey ?? (bundlePath && !strFlag(flags, "user") ? strFlag(flags, "key") : undefined);
+      const keyEnv = strFlag(flags, "key-env");
+      const publicKeyArg = strFlag(flags, "public-key");
+      const publicKeyFile = strFlag(flags, "public-key-file");
+      const keyId = strFlag(flags, "key-id");
+      if (explicitVerifyKey !== undefined && strFlag(flags, "key") !== undefined && !strFlag(flags, "user")) {
+        fail("E-TYPE", "Cannot combine --verify-key and --key.");
+      }
+      if (bundleKeyArg !== undefined && keyEnv !== undefined) {
+        fail("E-TYPE", "Cannot combine --key/--verify-key and --key-env.");
+      }
+      if (publicKeyArg !== undefined && publicKeyFile !== undefined) {
+        fail("E-TYPE", "Cannot combine --public-key and --public-key-file.");
+      }
+      if ((bundleKeyArg !== undefined || keyEnv !== undefined) && (publicKeyArg !== undefined || publicKeyFile !== undefined)) {
+        fail("E-TYPE", "Cannot combine HMAC (--key/--verify-key/--key-env) and Ed25519 (--public-key/--public-key-file) verification flags.");
+      }
+      let verifyKey: string | undefined;
+      if (bundleKeyArg !== undefined) {
+        io.stderr("Warning: passing a verification key on the command line exposes secrets in process listings; prefer --key-env instead.");
+        verifyKey = bundleKeyArg;
+      } else if (keyEnv !== undefined) {
+        const envVal = process.env[keyEnv];
+        if (!envVal) {
+          fail("E-VALUE", `Environment variable ${JSON.stringify(keyEnv)} for --key-env is unset or empty.`);
+        }
+        verifyKey = envVal;
+      }
+      const publicKey =
+        publicKeyArg !== undefined
+          ? publicKeyArg
+          : publicKeyFile !== undefined
+            ? readFileSync(resolve(publicKeyFile), "utf8")
+            : undefined;
       const handle = await startExploreServer({
         port,
         host,
@@ -4932,7 +4970,10 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         ...(flags["local"] === true ? { local: true } : {}),
         ...(strFlag(flags, "path") ? { path: strFlag(flags, "path")! } : {}),
         ...(strFlag(flags, "file") ? { file: strFlag(flags, "file")! } : {}),
-        ...(strFlag(flags, "bundle") ? { bundle: strFlag(flags, "bundle")! } : {}),
+        ...(bundlePath ? { bundle: bundlePath } : {}),
+        ...(verifyKey !== undefined ? { verifyKey } : {}),
+        ...(publicKey !== undefined ? { publicKey } : {}),
+        ...(keyId !== undefined ? { keyId } : {}),
         ...(strFlag(flags, "snapshot") ? { snapshot: strFlag(flags, "snapshot")! } : {}),
         ...(strFlag(flags, "ddl") ? { ddl: strFlag(flags, "ddl")! } : {}),
         ...(strFlag(flags, "table") ? { table: strFlag(flags, "table")! } : {}),
@@ -4977,7 +5018,59 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const outPath = strFlag(flags, "out");
       if (!dataPath) fail("E-TYPE", "chdf audience build requires --data <bundle.json>.");
       if (!outPath) fail("E-TYPE", "chdf audience build requires --out <report.html>.");
+      const keyArg = strFlag(flags, "key");
+      const keyEnv = strFlag(flags, "key-env");
+      const publicKeyArg = strFlag(flags, "public-key");
+      const publicKeyFile = strFlag(flags, "public-key-file");
+      const keyId = strFlag(flags, "key-id");
+      if (keyArg !== undefined && keyEnv !== undefined) fail("E-TYPE", "Cannot combine --key and --key-env.");
+      if (publicKeyArg !== undefined && publicKeyFile !== undefined) fail("E-TYPE", "Cannot combine --public-key and --public-key-file.");
+      if ((keyArg !== undefined || keyEnv !== undefined) && (publicKeyArg !== undefined || publicKeyFile !== undefined)) {
+        fail("E-TYPE", "Cannot combine HMAC (--key/--key-env) and Ed25519 (--public-key/--public-key-file) verification flags.");
+      }
+      let verifyKey: string | undefined;
+      if (keyArg !== undefined) {
+        io.stderr("Warning: --key on the command line exposes secrets in process listings; prefer --key-env instead.");
+        verifyKey = keyArg;
+      } else if (keyEnv !== undefined) {
+        const envVal = process.env[keyEnv];
+        if (!envVal) fail("E-VALUE", `Environment variable ${JSON.stringify(keyEnv)} for --key-env is unset or empty.`);
+        verifyKey = envVal;
+      }
+      const publicKey =
+        publicKeyArg !== undefined
+          ? publicKeyArg
+          : publicKeyFile !== undefined
+            ? readFileSync(resolve(publicKeyFile), "utf8")
+            : undefined;
+      const rHmacArg = strFlag(flags, "receipt-hmac-key");
+      const rHmacEnv = strFlag(flags, "receipt-hmac-key-env");
+      const rPubArg = strFlag(flags, "receipt-public-key");
+      const rPubFile = strFlag(flags, "receipt-public-key-file");
+      if (rHmacArg !== undefined && rHmacEnv !== undefined) fail("E-TYPE", "Cannot combine --receipt-hmac-key and --receipt-hmac-key-env.");
+      if (rPubArg !== undefined && rPubFile !== undefined) fail("E-TYPE", "Cannot combine --receipt-public-key and --receipt-public-key-file.");
+      if ((rHmacArg !== undefined || rHmacEnv !== undefined) && (rPubArg !== undefined || rPubFile !== undefined)) {
+        fail("E-TYPE", "Cannot combine receipt HMAC and Ed25519 verification flags.");
+      }
+      let receiptHmacKey: string | undefined;
+      if (rHmacArg !== undefined) {
+        io.stderr("Warning: --receipt-hmac-key on the command line exposes secrets in process listings; prefer --receipt-hmac-key-env instead.");
+        receiptHmacKey = rHmacArg;
+      } else if (rHmacEnv !== undefined) {
+        const envVal = process.env[rHmacEnv];
+        if (!envVal) fail("E-VALUE", `Environment variable ${JSON.stringify(rHmacEnv)} for --receipt-hmac-key-env is unset or empty.`);
+        receiptHmacKey = envVal;
+      }
+      const receiptPublicKey =
+        rPubArg !== undefined
+          ? rPubArg
+          : rPubFile !== undefined
+            ? readFileSync(resolve(rPubFile), "utf8")
+            : undefined;
       const strict = flags["strict"] !== false;
+      const verifyBundle = flags["verify-bundle"] === undefined ? undefined : flags["verify-bundle"] !== false;
+      const requireSignature = flags["require-signature"] === true ? true : undefined;
+      const requireReceiptSignature = flags["require-receipt-signature"] === true ? true : undefined;
       const result = await buildAudienceReportFile({
         viewPath,
         dataPath,
@@ -4985,6 +5078,14 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         ...(strFlag(flags, "title") !== undefined ? { title: strFlag(flags, "title")! } : {}),
         strict,
         ...(strFlag(flags, "generated-at") !== undefined ? { generatedAt: strFlag(flags, "generated-at")! } : {}),
+        ...(verifyBundle !== undefined ? { verifyBundle } : {}),
+        ...(verifyKey !== undefined ? { verifyKey } : {}),
+        ...(publicKey !== undefined ? { publicKey } : {}),
+        ...(keyId !== undefined ? { keyId } : {}),
+        ...(requireSignature !== undefined ? { requireSignature } : {}),
+        ...(receiptHmacKey !== undefined ? { receiptHmacKey } : {}),
+        ...(receiptPublicKey !== undefined ? { receiptPublicKey } : {}),
+        ...(requireReceiptSignature !== undefined ? { requireReceiptSignature } : {}),
       });
       if (flags["json"] === true) {
         io.stdout(JSON.stringify({ ok: true, ...result }, jsonReplacer, 2));

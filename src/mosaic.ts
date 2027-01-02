@@ -25,6 +25,8 @@ import type {
 } from "../spec/contracts.ts";
 import { getArrowCodec } from "./codec.ts";
 import { connectionTransport } from "./connect.ts";
+import { DateValueImpl, DecimalValueImpl, InstantValueImpl } from "./cursor.ts";
+import { isDateValue, isDecimalValue, isInstantValue } from "./dtype.ts";
 import { fail } from "./errors.ts";
 import { isFrame } from "./frame.ts";
 import { concatBytes, randomQueryId } from "./http-wire.ts";
@@ -35,6 +37,8 @@ import { decodeRowBinary } from "./rowbinary.ts";
 import { sha256Bytes } from "./sha256.ts";
 import { COMPILER_VERSION, quote } from "./sql.ts";
 import { takes } from "./takes.ts";
+import { fixedDuration } from "./value.ts";
+import { wireParams } from "./wire.ts";
 
 const FORBIDDEN_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
 const SAFE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_$.]*$/;
@@ -48,7 +52,6 @@ const ALLOWED_WHERE_OPS = /* @__PURE__ */ new Set<WhereOp>([
 ]);
 
 const MUTATING_SQL_RE = /^\s*(?:INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|TRUNCATE|RENAME|ATTACH|DETACH|GRANT|REVOKE|OPTIMIZE|SYSTEM|KILL|SET|USE|EXCHANGE)\b/i;
-const FORBIDDEN_SQL_FRAGMENT_RE = /;|--|\/\*|\*\//;
 
 function isPlainRecord(v: unknown): v is Record<string, unknown> {
   if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
@@ -360,7 +363,7 @@ function buildPreaggSql(
   measures: Readonly<Record<string, HybridPreaggMeasureSpec>>,
   maxRows: number,
   where?: readonly WhereExpr[],
-): { readonly sql: string; readonly params: readonly { readonly name: string; readonly type: string; readonly value: string | number | boolean }[] } {
+): { readonly sql: string; readonly params: readonly { readonly name: string; readonly type: string; readonly value: string }[] } {
   const fqTable = assertSafeTableName(tableName);
   const selectParts: string[] = [];
   const groupParts: string[] = [];
@@ -372,10 +375,12 @@ function buildPreaggSql(
     selectParts.push(alias ? `${expr} AS ${quote(alias)}` : expr);
   };
 
+  const srcCol = (col: string): string => `_chdf_s.${quote(col)}`;
+
   for (const d of dims) {
     if (typeof d === "string") {
       const col = assertSafeIdent(d, "Dimension");
-      addSel(quote(col), col);
+      addSel(srcCol(col), col);
       groupParts.push(quote(col));
     } else {
       const col = assertSafeIdent(d.column, "Bin column");
@@ -384,18 +389,18 @@ function buildPreaggSql(
         if (!/^[1-9]\d*\s+(?:SECOND|MINUTE|HOUR|DAY|WEEK|MONTH|QUARTER|YEAR)$/i.test(d.interval.trim())) {
           fail("E-TYPE", `Invalid bin interval ${JSON.stringify(d.interval)}.`);
         }
-        const expr = `toStartOfInterval(${quote(col)}, INTERVAL ${d.interval.trim().toUpperCase()})`;
+        const expr = `toStartOfInterval(${srcCol(col)}, INTERVAL ${d.interval.trim().toUpperCase()})`;
         addSel(expr, alias);
         groupParts.push(quote(alias));
       } else if (d.step !== undefined) {
         if (!Number.isFinite(d.step) || d.step <= 0) {
           fail("E-TYPE", `Bin step must be a positive finite number, got ${String(d.step)}.`);
         }
-        const expr = `floor(${quote(col)} / ${d.step}) * ${d.step}`;
+        const expr = `floor(${srcCol(col)} / ${d.step}) * ${d.step}`;
         addSel(expr, alias);
         groupParts.push(quote(alias));
       } else {
-        addSel(quote(col), alias);
+        addSel(srcCol(col), alias);
         groupParts.push(quote(alias));
       }
     }
@@ -404,21 +409,22 @@ function buildPreaggSql(
   for (const m of Object.values(measures)) {
     const col = assertSafeIdent(m.column ?? m.name, `Measure ${m.name}`);
     if (m.kind === "additive") {
-      addSel(`sum(${quote(col)})`, m.name);
+      addSel(`sum(${srcCol(col)})`, m.name);
     } else if (m.kind === "ratio") {
       if (m.numerator && m.denominator) {
         const numCol = assertSafeIdent(m.numerator, `Ratio numerator for ${m.name}`);
         const denCol = assertSafeIdent(m.denominator, `Ratio denominator for ${m.name}`);
-        addSel(`sum(${quote(numCol)})`, numCol);
-        addSel(`sum(${quote(denCol)})`, denCol);
+        const pairCond = `isNotNull(${srcCol(numCol)}) AND isNotNull(${srcCol(denCol)})`;
+        addSel(`sumIf(${srcCol(numCol)}, ${pairCond})`, numCol);
+        addSel(`sumIf(${srcCol(denCol)}, ${pairCond})`, denCol);
       } else {
         fail("E-ROLE", `Ratio measure ${JSON.stringify(m.name)} requires numerator and denominator columns for safe pre-aggregation.`);
       }
     } else if (m.kind === "snapshot") {
-      addSel(`anyLast(${quote(col)})`, m.name);
+      addSel(`anyLast(${srcCol(col)})`, m.name);
     } else {
-      addSel(`min(${quote(col)})`, `${m.name}__min`);
-      addSel(`max(${quote(col)})`, `${m.name}__max`);
+      addSel(`min(${srcCol(col)})`, `${m.name}__min`);
+      addSel(`max(${srcCol(col)})`, `${m.name}__max`);
     }
   }
 
@@ -426,17 +432,58 @@ function buildPreaggSql(
     addSel("count()", "_chdf_count");
   }
 
-  const params: { readonly name: string; readonly type: string; readonly value: string | number | boolean }[] = [];
+  const params: { readonly name: string; readonly type: string; readonly value: string }[] = [];
   let paramSeq = 0;
   const whereClauses: string[] = [];
   if (where && where.length > 0) {
     const compileLeaf = (c: WhereClause): string => {
-      const colSql = quote(assertSafeIdent(c.col, "Filter column"));
+      const colSql = srcCol(assertSafeIdent(c.col, "Filter column"));
       const bindVal = (v: unknown): string => {
+        if (v === null || v === undefined) return "NULL";
         const pName = `_chdf_mp${paramSeq++}`;
-        const typeHint = typeof v === "boolean" ? "UInt8" : typeof v === "number" ? "Float64" : "String";
-        params.push({ name: pName, type: typeHint, value: v === null || v === undefined ? "" : typeof v === "boolean" ? (v ? 1 : 0) : typeof v === "number" ? v : String(v) });
-        return `{${pName}:${typeHint}}`;
+        if (typeof v === "boolean") {
+          params.push({ name: pName, type: "UInt8", value: v ? "1" : "0" });
+          return `{${pName}:UInt8}`;
+        }
+        if (typeof v === "number") {
+          if (!Number.isFinite(v)) fail("E-TYPE", `Non-finite filter value ${String(v)} in pre-agg WHERE.`);
+          const typeHint = Number.isSafeInteger(v) ? "Int64" : "Float64";
+          params.push({ name: pName, type: typeHint, value: String(v) });
+          return `{${pName}:${typeHint}}`;
+        }
+        if (typeof v === "bigint") {
+          const typeHint =
+            v > 9_223_372_036_854_775_807n && v <= 18_446_744_073_709_551_615n
+              ? "UInt64"
+              : v >= -9_223_372_036_854_775_808n && v <= 9_223_372_036_854_775_807n
+                ? "Int64"
+                : v >= 0n
+                  ? "UInt256"
+                  : "Int256";
+          params.push({ name: pName, type: typeHint, value: v.toString() });
+          return `{${pName}:${typeHint}}`;
+        }
+        if (v instanceof Date) {
+          if (Number.isNaN(v.getTime())) fail("E-TYPE", "Invalid Date filter value in pre-agg WHERE.");
+          params.push({ name: pName, type: "DateTime64(3, 'UTC')", value: String(v.getTime()) });
+          return `{${pName}:DateTime64(3, 'UTC')}`;
+        }
+        if (isDateValue(v)) {
+          params.push({ name: pName, type: "Date32", value: String(v.days) });
+          return `{${pName}:Date32}`;
+        }
+        if (isInstantValue(v)) {
+          const typeHint = `DateTime64(${v.precision}, 'UTC')`;
+          params.push({ name: pName, type: typeHint, value: v.ticks.toString() });
+          return `{${pName}:${typeHint}}`;
+        }
+        if (isDecimalValue(v)) {
+          const typeHint = `Decimal(38, ${v.scale})`;
+          params.push({ name: pName, type: typeHint, value: v.toString() });
+          return `{${pName}:${typeHint}}`;
+        }
+        params.push({ name: pName, type: "String", value: String(v) });
+        return `{${pName}:String}`;
       };
       switch (c.op) {
         case "eq": return `${colSql} = ${bindVal(c.value)}`;
@@ -484,7 +531,7 @@ function buildPreaggSql(
   const colsClause = selectParts.length > 0 ? selectParts.join(", ") : "*";
   const whereClause = whereClauses.length > 0 ? ` WHERE ${whereClauses.join(" AND ")}` : "";
   const groupClause = groupParts.length > 0 ? ` GROUP BY ${groupParts.join(", ")}` : "";
-  const sql = `SELECT ${colsClause} FROM ${fqTable}${whereClause}${groupClause} LIMIT ${maxRows} SETTINGS readonly = 1`;
+  const sql = `SELECT ${colsClause} FROM ${fqTable} AS _chdf_s${whereClause}${groupClause} LIMIT ${maxRows} SETTINGS readonly = 1`;
   return { sql, params };
 }
 
@@ -500,52 +547,226 @@ function compareScalar(a: unknown, b: unknown): number {
   return sa < sb ? -1 : sa > sb ? 1 : 0;
 }
 
-function matchWhereClause(row: Readonly<Record<string, unknown>>, clause: WhereClause): boolean {
+function isRepeatingQuantifierAt(pat: string, pos: number): { readonly repeating: boolean; readonly end: number } {
+  const ch = pat[pos];
+  if (ch === "+" || ch === "*") {
+    const end = pat[pos + 1] === "?" ? pos + 2 : pos + 1;
+    return { repeating: true, end };
+  }
+  if (ch === "?") {
+    const end = pat[pos + 1] === "?" ? pos + 2 : pos + 1;
+    return { repeating: false, end };
+  }
+  if (ch === "{") {
+    const m = /^\{(\d+)(?:,(\d*))?\}\??/.exec(pat.slice(pos));
+    if (m) {
+      const min = Number(m[1]);
+      const hasComma = m[0].includes(",");
+      const maxStr = m[2];
+      const repeating = hasComma ? (maxStr === "" || Number(maxStr) > 1) : min > 1;
+      return { repeating, end: pos + m[0].length };
+    }
+  }
+  return { repeating: false, end: pos };
+}
+
+function compileSafeRegex(pat: string): RegExp {
+  if (pat.length > 256) {
+    fail("E-BUDGET", "Regex pattern exceeds maximum length (256).");
+  }
+  // Reject backreferences and lookarounds which are non-linear or unsupported across engines.
+  let inClass = false;
+  for (let i = 0; i < pat.length; i++) {
+    const ch = pat[i]!;
+    if (ch === "\\") {
+      const next = pat[i + 1];
+      if (!inClass && next !== undefined && next >= "1" && next <= "9") {
+        fail("E-VALUE", "Unsafe regex pattern rejected (backreferences are not allowed).");
+      }
+      i++;
+      continue;
+    }
+    if (ch === "[") { inClass = true; continue; }
+    if (ch === "]") { inClass = false; continue; }
+    if (!inClass && ch === "(" && pat[i + 1] === "?" && (pat[i + 2] === "=" || pat[i + 2] === "!" || pat[i + 2] === "<")) {
+      fail("E-VALUE", "Unsafe regex pattern rejected (lookaround assertions are not allowed).");
+    }
+  }
+  // Structural nested-quantifier and quantified-alternation ReDoS guard.
+  const stack: { hasQuantifier: boolean; hasAlternation: boolean }[] = [];
+  inClass = false;
+  for (let i = 0; i < pat.length; i++) {
+    const ch = pat[i]!;
+    if (ch === "\\") { i++; continue; }
+    if (inClass) {
+      if (ch === "]") inClass = false;
+      continue;
+    }
+    if (ch === "[") { inClass = true; continue; }
+    if (ch === "(") {
+      stack.push({ hasQuantifier: false, hasAlternation: false });
+      continue;
+    }
+    if (ch === "|") {
+      if (stack.length > 0) stack[stack.length - 1]!.hasAlternation = true;
+      continue;
+    }
+    if (ch === ")") {
+      const grp = stack.pop();
+      if (!grp) continue;
+      const q = isRepeatingQuantifierAt(pat, i + 1);
+      if (q.repeating) {
+        if (grp.hasQuantifier || grp.hasAlternation) {
+          fail("E-VALUE", "Unsafe regex pattern rejected (catastrophic backtracking / ReDoS risk).");
+        }
+        if (stack.length > 0) stack[stack.length - 1]!.hasQuantifier = true;
+      } else if (grp.hasQuantifier && stack.length > 0) {
+        stack[stack.length - 1]!.hasQuantifier = true;
+      }
+      if (q.end > i + 1) i = q.end - 1;
+      continue;
+    }
+    if (ch === "+" || ch === "*" || ch === "{") {
+      const q = isRepeatingQuantifierAt(pat, i);
+      if (q.repeating && stack.length > 0) {
+        stack[stack.length - 1]!.hasQuantifier = true;
+      }
+      if (q.end > i) {
+        // Reject stacked quantifiers directly following another quantifier.
+        const nextCh = pat[q.end];
+        if (nextCh === "+" || nextCh === "*" || nextCh === "{") {
+          fail("E-VALUE", "Unsafe regex pattern rejected (chained quantifiers).");
+        }
+        i = q.end - 1;
+      }
+    }
+  }
+  try {
+    return new RegExp(pat);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    fail("E-VALUE", `Invalid regex pattern ${JSON.stringify(pat)}: ${msg}`);
+  }
+}
+
+function evalWhereClause3vl(row: Readonly<Record<string, unknown>>, clause: WhereClause): boolean | null {
   const val = Object.prototype.hasOwnProperty.call(row, clause.col) ? row[clause.col] : undefined;
+  const valNull = val === null || val === undefined;
   switch (clause.op) {
-    case "eq": return compareScalar(val, clause.value) === 0;
-    case "ne": return compareScalar(val, clause.value) !== 0;
-    case "gt": return val !== null && val !== undefined && compareScalar(val, clause.value) > 0;
-    case "gte": return val !== null && val !== undefined && compareScalar(val, clause.value) >= 0;
-    case "lt": return val !== null && val !== undefined && compareScalar(val, clause.value) < 0;
-    case "lte": return val !== null && val !== undefined && compareScalar(val, clause.value) <= 0;
-    case "isNull": return val === null || val === undefined;
-    case "notNull": return val !== null && val !== undefined;
-    case "in": return Array.isArray(clause.values) && clause.values.some((cand) => compareScalar(val, cand) === 0);
-    case "notIn": return !Array.isArray(clause.values) || !clause.values.some((cand) => compareScalar(val, cand) === 0);
+    case "isNull": return valNull;
+    case "notNull": return !valNull;
+    case "eq":
+      if (valNull || clause.value === null || clause.value === undefined) return null;
+      return compareScalar(val, clause.value) === 0;
+    case "ne":
+      if (valNull || clause.value === null || clause.value === undefined) return null;
+      return compareScalar(val, clause.value) !== 0;
+    case "gt":
+      if (valNull || clause.value === null || clause.value === undefined) return null;
+      return compareScalar(val, clause.value) > 0;
+    case "gte":
+      if (valNull || clause.value === null || clause.value === undefined) return null;
+      return compareScalar(val, clause.value) >= 0;
+    case "lt":
+      if (valNull || clause.value === null || clause.value === undefined) return null;
+      return compareScalar(val, clause.value) < 0;
+    case "lte":
+      if (valNull || clause.value === null || clause.value === undefined) return null;
+      return compareScalar(val, clause.value) <= 0;
+    case "in": {
+      if (!Array.isArray(clause.values) || clause.values.length === 0) return false;
+      if (valNull) return null;
+      let sawNull = false;
+      for (const cand of clause.values) {
+        if (cand === null || cand === undefined) { sawNull = true; continue; }
+        if (compareScalar(val, cand) === 0) return true;
+      }
+      return sawNull ? null : false;
+    }
+    case "notIn": {
+      if (!Array.isArray(clause.values) || clause.values.length === 0) return valNull ? null : true;
+      if (valNull) return null;
+      let sawNull = false;
+      for (const cand of clause.values) {
+        if (cand === null || cand === undefined) { sawNull = true; continue; }
+        if (compareScalar(val, cand) === 0) return false;
+      }
+      return sawNull ? null : true;
+    }
     case "between":
-      return val !== null && val !== undefined && compareScalar(val, clause.low) >= 0 && compareScalar(val, clause.high) <= 0;
-    case "contains": return typeof val === "string" && val.includes(String(clause.value ?? ""));
-    case "icontains": return typeof val === "string" && val.toLowerCase().includes(String(clause.value ?? "").toLowerCase());
-    case "startsWith": return typeof val === "string" && val.startsWith(String(clause.value ?? ""));
-    case "endsWith": return typeof val === "string" && val.endsWith(String(clause.value ?? ""));
+      if (valNull || clause.low === null || clause.low === undefined || clause.high === null || clause.high === undefined) return null;
+      return compareScalar(val, clause.low) >= 0 && compareScalar(val, clause.high) <= 0;
+    case "contains":
+      if (valNull || clause.value === null || clause.value === undefined) return null;
+      return typeof val === "string" && val.includes(String(clause.value));
+    case "icontains":
+      if (valNull || clause.value === null || clause.value === undefined) return null;
+      return typeof val === "string" && val.toLowerCase().includes(String(clause.value).toLowerCase());
+    case "startsWith":
+      if (valNull || clause.value === null || clause.value === undefined) return null;
+      return typeof val === "string" && val.startsWith(String(clause.value));
+    case "endsWith":
+      if (valNull || clause.value === null || clause.value === undefined) return null;
+      return typeof val === "string" && val.endsWith(String(clause.value));
     case "like": {
+      const rawPat = String(clause.value ?? "");
+      if (rawPat.length > 256) fail("E-BUDGET", "LIKE pattern exceeds maximum length (256).");
+      if (valNull) return null;
       if (typeof val !== "string") return false;
-      const pattern = String(clause.value ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/%/g, ".*").replace(/_/g, ".");
+      const collapsed = rawPat.replace(/%+/g, "%");
+      const pattern = collapsed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/%/g, ".*").replace(/_/g, ".");
       return new RegExp(`^${pattern}$`, "s").test(val);
     }
     case "ilike": {
+      const rawPat = String(clause.value ?? "");
+      if (rawPat.length > 256) fail("E-BUDGET", "ILIKE pattern exceeds maximum length (256).");
+      if (valNull) return null;
       if (typeof val !== "string") return false;
-      const pattern = String(clause.value ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/%/g, ".*").replace(/_/g, ".");
+      const collapsed = rawPat.replace(/%+/g, "%");
+      const pattern = collapsed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/%/g, ".*").replace(/_/g, ".");
       return new RegExp(`^${pattern}$`, "is").test(val);
     }
     case "matches": {
-      if (typeof val !== "string") return false;
       const pat = String(clause.value ?? "");
-      if (pat.length > 256) fail("E-BUDGET", "Regex pattern exceeds maximum length.");
-      return new RegExp(pat).test(val);
+      const re = compileSafeRegex(pat);
+      if (valNull) return null;
+      if (typeof val !== "string") return false;
+      return re.test(val);
     }
     default:
       return false;
   }
 }
 
-function matchWhereExpr(row: Readonly<Record<string, unknown>>, expr: WhereExpr, depth = 0): boolean {
+function evalWhereExpr3vl(row: Readonly<Record<string, unknown>>, expr: WhereExpr, depth = 0): boolean | null {
   if (depth > MAX_WHERE_DEPTH) fail("E-BUDGET", "Filter nesting depth exceeds limit.");
-  if ("and" in expr) return expr.and.every((sub) => matchWhereExpr(row, sub, depth + 1));
-  if ("or" in expr) return expr.or.some((sub) => matchWhereExpr(row, sub, depth + 1));
-  if ("not" in expr) return !matchWhereExpr(row, expr.not, depth + 1);
-  return matchWhereClause(row, expr);
+  if ("and" in expr) {
+    let sawNull = false;
+    for (const sub of expr.and) {
+      const v = evalWhereExpr3vl(row, sub, depth + 1);
+      if (v === false) return false;
+      if (v === null) sawNull = true;
+    }
+    return sawNull ? null : true;
+  }
+  if ("or" in expr) {
+    let sawNull = false;
+    for (const sub of expr.or) {
+      const v = evalWhereExpr3vl(row, sub, depth + 1);
+      if (v === true) return true;
+      if (v === null) sawNull = true;
+    }
+    return sawNull ? null : false;
+  }
+  if ("not" in expr) {
+    const v = evalWhereExpr3vl(row, expr.not, depth + 1);
+    return v === null ? null : !v;
+  }
+  return evalWhereClause3vl(row, expr);
+}
+
+function matchWhereExpr(row: Readonly<Record<string, unknown>>, expr: WhereExpr, depth = 0): boolean {
+  return evalWhereExpr3vl(row, expr, depth) === true;
 }
 
 function normalizeFilterInput(filter: MosaicQuery["filter"]): readonly WhereExpr[] {
@@ -591,6 +812,101 @@ function splitTopLevelCommas(input: string): string[] {
   return parts;
 }
 
+function hasForbiddenSqlFragmentOutsideQuotes(sql: string): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i]!;
+    if (inSingle) {
+      if (ch === "'" && sql[i + 1] === "'") { i++; continue; }
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"' && sql[i + 1] === '"') { i++; continue; }
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === "`" && sql[i + 1] === "`") { i++; continue; }
+      if (ch === "`") inBacktick = false;
+      continue;
+    }
+    if (ch === "'") { inSingle = true; continue; }
+    if (ch === '"') { inDouble = true; continue; }
+    if (ch === "`") { inBacktick = true; continue; }
+    if (ch === ";") return true;
+    if (ch === "-" && sql[i + 1] === "-") return true;
+    if (ch === "/" && sql[i + 1] === "*") return true;
+    if (ch === "*" && sql[i + 1] === "/") return true;
+  }
+  return inSingle || inDouble || inBacktick;
+}
+
+function splitWhereAnd(input: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
+  let pendingBetweenAnd = false;
+
+  const isIdentChar = (c: string | undefined): boolean => c !== undefined && /[A-Za-z0-9_$]/.test(c);
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (inSingle) {
+      if (ch === "'" && input[i + 1] === "'") { i++; continue; }
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"' && input[i + 1] === '"') { i++; continue; }
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === "`" && input[i + 1] === "`") { i++; continue; }
+      if (ch === "`") inBacktick = false;
+      continue;
+    }
+    if (ch === "'") { inSingle = true; continue; }
+    if (ch === '"') { inDouble = true; continue; }
+    if (ch === "`") { inBacktick = true; continue; }
+    if (ch === "(") { depth++; continue; }
+    if (ch === ")") {
+      depth--;
+      if (depth < 0) fail("E-IR", "Unbalanced closing parenthesis in WHERE clause.");
+      continue;
+    }
+    if (depth === 0 && /[A-Za-z_]/.test(ch) && !isIdentChar(input[i - 1])) {
+      let end = i + 1;
+      while (end < input.length && isIdentChar(input[end])) end++;
+      const word = input.slice(i, end).toUpperCase();
+      if (word === "BETWEEN") {
+        pendingBetweenAnd = true;
+      } else if (word === "AND") {
+        if (pendingBetweenAnd) {
+          pendingBetweenAnd = false;
+        } else {
+          const seg = input.slice(start, i).trim();
+          if (seg) parts.push(seg);
+          start = end;
+        }
+      }
+      i = end - 1;
+    }
+  }
+  if (inSingle || inDouble || inBacktick || depth !== 0) {
+    fail("E-IR", "Unbalanced quote or parenthesis in WHERE clause.");
+  }
+  const tail = input.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
 function unquoteIdent(tok: string): string {
   const t = tok.trim();
   if ((t.startsWith("`") && t.endsWith("`")) || (t.startsWith('"') && t.endsWith('"'))) {
@@ -613,7 +929,8 @@ function parseSimpleMosaicSql(rawSql: string): {
   readonly filters: readonly WhereExpr[];
   readonly groupBy: readonly string[];
   readonly measures: readonly { readonly name: string; readonly agg?: MosaicAggOp; readonly column?: string }[];
-  readonly selectCols: readonly string[];
+  readonly selectCols: readonly { readonly col: string; readonly alias: string }[];
+  readonly selectStar: boolean;
   readonly orderBy: readonly { readonly by: string; readonly dir: "asc" | "desc" }[];
   readonly limit?: number;
   readonly offset?: number;
@@ -623,8 +940,8 @@ function parseSimpleMosaicSql(rawSql: string): {
   if (MUTATING_SQL_RE.test(sql)) {
     fail("E-LAW", "Mosaic connector is strictly read-only and rejects DDL/DML statements (L8).");
   }
-  if (FORBIDDEN_SQL_FRAGMENT_RE.test(sql)) {
-    fail("E-IR", "Mosaic connector rejects multi-statement SQL and SQL comments (L8).");
+  if (hasForbiddenSqlFragmentOutsideQuotes(sql)) {
+    fail("E-IR", "Mosaic connector rejects multi-statement SQL, unclosed quotes, and SQL comments (L8).");
   }
   if (/\(\s*SELECT\b/i.test(sql) || /\bUNION\b/i.test(sql)) {
     fail("E-CAPABILITY", "Mosaic local cube parser supports single-table SELECT without subqueries or UNION.");
@@ -640,13 +957,17 @@ function parseSimpleMosaicSql(rawSql: string): {
   const limit = m[6] !== undefined ? Number(m[6]) : undefined;
   const offset = m[7] !== undefined ? Number(m[7]) : undefined;
 
-  const selectCols: string[] = [];
+  const selectCols: { readonly col: string; readonly alias: string }[] = [];
+  let selectStar = false;
   const measures: { readonly name: string; readonly agg?: MosaicAggOp; readonly column?: string }[] = [];
   for (const item of splitTopLevelCommas(selectRaw)) {
     const aliasMatch = /^([\s\S]+?)\s+AS\s+([`"A-Za-z0-9_$]+)$/i.exec(item);
     const exprText = (aliasMatch ? aliasMatch[1]! : item).trim();
     const alias = aliasMatch ? unquoteIdent(aliasMatch[2]!) : undefined;
-    if (exprText === "*") continue;
+    if (exprText === "*") {
+      selectStar = true;
+      continue;
+    }
     const aggMatch = /^(sum|avg|mean|min|max|count|first|last)\s*\(\s*(\*|[`"A-Za-z0-9_$.]+)\s*\)$/i.exec(exprText);
     if (aggMatch) {
       const op = aggMatch[1]!.toLowerCase() as MosaicAggOp;
@@ -656,28 +977,49 @@ function parseSimpleMosaicSql(rawSql: string): {
     } else {
       const col = unquoteIdent(exprText);
       assertSafeIdent(col, "SELECT column");
-      selectCols.push(alias ?? col);
+      const outName = alias !== undefined ? assertSafeIdent(alias, "SELECT alias") : col;
+      selectCols.push({ col, alias: outName });
     }
   }
 
   const filters: WhereExpr[] = [];
   if (whereRaw) {
-    const parts = whereRaw.split(/\s+AND\s+/i);
+    const parts = splitWhereAnd(whereRaw);
     for (const part of parts) {
-      const p = part.trim();
+      let p = part.trim();
+      while (p.startsWith("(") && p.endsWith(")")) {
+        const inner = p.slice(1, -1).trim();
+        let d = 0;
+        let inS = false;
+        let ok = true;
+        for (let i = 0; i < inner.length; i++) {
+          const ch = inner[i]!;
+          if (inS) {
+            if (ch === "'" && inner[i + 1] === "'") { i++; continue; }
+            if (ch === "'") inS = false;
+            continue;
+          }
+          if (ch === "'") { inS = true; continue; }
+          if (ch === "(") d++;
+          else if (ch === ")") { d--; if (d < 0) { ok = false; break; } }
+        }
+        if (ok && d === 0 && !inS) p = inner;
+        else break;
+      }
       const nullM = /^([`"A-Za-z0-9_$.]+)\s+IS\s+(NOT\s+)?NULL$/i.exec(p);
       if (nullM) {
         filters.push({ col: assertSafeIdent(unquoteIdent(nullM[1]!), "WHERE column"), op: nullM[2] ? "notNull" : "isNull" });
         continue;
       }
-      const btwM = /^([`"A-Za-z0-9_$.]+)\s+BETWEEN\s+('(?:''|[^'])*'|-?\d+(?:\.\d+)?)\s+AND\s+('(?:''|[^'])*'|-?\d+(?:\.\d+)?)$/i.exec(p);
+      const btwM = /^([`"A-Za-z0-9_$.]+)\s+(NOT\s+)?BETWEEN\s+('(?:''|[^'])*'|-?\d+(?:\.\d+)?)\s+AND\s+('(?:''|[^'])*'|-?\d+(?:\.\d+)?)$/i.exec(p);
       if (btwM) {
-        filters.push({
+        const btwClause: WhereClause = {
           col: assertSafeIdent(unquoteIdent(btwM[1]!), "WHERE column"),
           op: "between",
-          low: parseSqlLiteral(btwM[2]!),
-          high: parseSqlLiteral(btwM[3]!),
-        });
+          low: parseSqlLiteral(btwM[3]!),
+          high: parseSqlLiteral(btwM[4]!),
+        };
+        filters.push(btwM[2] ? { not: btwClause } : btwClause);
         continue;
       }
       const inM = /^([`"A-Za-z0-9_$.]+)\s+(NOT\s+)?IN\s*\(([\s\S]+)\)$/i.exec(p);
@@ -724,6 +1066,7 @@ function parseSimpleMosaicSql(rawSql: string): {
     groupBy,
     measures,
     selectCols,
+    selectStar,
     orderBy,
     ...(limit !== undefined ? { limit } : {}),
     ...(offset !== undefined ? { offset } : {}),
@@ -740,7 +1083,7 @@ function aggregateGroup(
   const kind = measureSpec?.kind;
   const col = measureSpec?.column ?? targetCol;
 
-  // Enforce Measure.kind re-aggregation safety (uwdata/mosaic#1452, §8.1).
+  // Enforce Measure.kind re-aggregation safety (uwdata/mosaic#1452, §8.1, S21).
   if (kind === "ratio") {
     if (requestedAgg === "min" || requestedAgg === "max" || requestedAgg === "count") {
       // Non-rollup ops allowed on ratios.
@@ -755,15 +1098,20 @@ function aggregateGroup(
       if (!hasNum || !hasDen) {
         fail("E-ROLE", `Cannot re-aggregate ratio measure ${JSON.stringify(measureSpec?.name ?? targetCol)}: missing ${!hasNum ? numCol : denCol} in pre-aggregated cube.`);
       }
+      // S21: pair numerator and denominator per row so rows with NULL numerator or denominator never skew the ratio.
       let sumNum = 0;
       let sumDen = 0;
+      let pairCount = 0;
       for (const r of rows) {
         const nv = toFiniteNumber(r[numCol]);
         const dv = toFiniteNumber(r[denCol]);
-        if (nv !== null) sumNum += nv;
-        if (dv !== null) sumDen += dv;
+        if (nv !== null && dv !== null) {
+          sumNum += nv;
+          sumDen += dv;
+          pairCount++;
+        }
       }
-      if (sumDen === 0) return null;
+      if (pairCount === 0 || sumDen === 0) return null;
       return (sumNum / sumDen) * (measureSpec?.scale ?? 1);
     }
   }
@@ -869,6 +1217,8 @@ function executeLocalCubeQuery(
   let orderBy = q.orderBy ?? [];
   let limit = q.limit;
   let offset = q.offset ?? 0;
+  let selectCols: readonly { readonly col: string; readonly alias: string }[] = [];
+  let selectStar = false;
 
   if (typeof q.sql === "string" && q.sql.trim() !== "") {
     const parsed = parseSimpleMosaicSql(q.sql);
@@ -878,9 +1228,17 @@ function executeLocalCubeQuery(
     if (!orderBy.length) orderBy = parsed.orderBy;
     if (limit === undefined) limit = parsed.limit;
     if (offset === 0 && parsed.offset !== undefined) offset = parsed.offset;
+    selectCols = parsed.selectCols;
+    selectStar = parsed.selectStar;
   }
 
   const filtered = filters.length > 0 ? rows.filter((r) => filters.every((f) => matchWhereExpr(r, f))) : [...rows];
+  const aliasToSource = new Map<string, string>();
+  const sourceToAlias = new Map<string, string>();
+  for (const sc of selectCols) {
+    aliasToSource.set(sc.alias, sc.col);
+    sourceToAlias.set(sc.col, sc.alias);
+  }
 
   let outRows: Record<string, unknown>[];
   if (groupBy.length > 0 || measures.length > 0) {
@@ -902,7 +1260,10 @@ function executeLocalCubeQuery(
     for (const bucketRows of buckets.values()) {
       const sample = bucketRows[0] ?? {};
       const rec: Record<string, unknown> = {};
-      for (const g of groupBy) rec[g] = sample[g] ?? null;
+      for (const g of groupBy) {
+        const outKey = sourceToAlias.get(g) ?? g;
+        rec[outKey] = sample[g] ?? null;
+      }
       for (const m of measures) {
         if (typeof m === "string") {
           const spec = measuresMap[m];
@@ -924,12 +1285,30 @@ function executeLocalCubeQuery(
         ? { by: o.replace(/^-/, ""), dir: o.startsWith("-") ? ("desc" as const) : ("asc" as const) }
         : { by: o.by, dir: o.dir ?? "asc" },
     );
+    const readSortVal = (row: Readonly<Record<string, unknown>>, by: string): unknown => {
+      if (Object.prototype.hasOwnProperty.call(row, by)) return row[by];
+      const srcCol = aliasToSource.get(by);
+      if (srcCol !== undefined && Object.prototype.hasOwnProperty.call(row, srcCol)) return row[srcCol];
+      const aliased = sourceToAlias.get(by);
+      if (aliased !== undefined && Object.prototype.hasOwnProperty.call(row, aliased)) return row[aliased];
+      return undefined;
+    };
     outRows = [...outRows].sort((a, b) => {
       for (const item of normOrder) {
-        const cmp = compareScalar(a[item.by], b[item.by]);
+        const cmp = compareScalar(readSortVal(a, item.by), readSortVal(b, item.by));
         if (cmp !== 0) return item.dir === "desc" ? -cmp : cmp;
       }
       return 0;
+    });
+  }
+
+  if (groupBy.length === 0 && measures.length === 0 && selectCols.length > 0 && !selectStar) {
+    outRows = outRows.map((r) => {
+      const proj: Record<string, unknown> = {};
+      for (const sc of selectCols) {
+        proj[sc.alias] = Object.prototype.hasOwnProperty.call(r, sc.col) ? r[sc.col] : null;
+      }
+      return proj;
     });
   }
 
@@ -1060,41 +1439,87 @@ export const createHybridPreaggConnector: (
           return { rows: rowsFromTable(tbl), sourceSql: sql, usedRemote: true };
         }
         const connAny = source as {
-          queryAsync?(q: string, opts?: { readonly format?: string }): Promise<unknown>;
-          raw?(q: string, opts?: { readonly format?: string }): Promise<unknown>;
+          queryBindAsync?(q: string, params: Readonly<Record<string, unknown>>, opts?: { readonly format?: string }): Promise<unknown>;
+          queryAsync?(q: string, opts?: { readonly format?: string; readonly params?: Readonly<Record<string, unknown>> }): Promise<unknown>;
+          raw?(q: string, opts?: { readonly format?: string; readonly params?: Readonly<Record<string, unknown>> }): Promise<unknown>;
         };
+        const wiredParams = boundParams.length > 0 ? wireParams({ params: boundParams }) : undefined;
+        const extractRows = (raw: unknown): Record<string, unknown>[] | undefined => {
+          if (Array.isArray(raw)) {
+            return raw.map((r) => normalizeRow(r as Readonly<Record<string, unknown>>));
+          }
+          if (isTableLike(raw)) return rowsFromTable(raw);
+          if (raw && typeof raw === "object" && typeof (raw as { bytes?: unknown }).bytes === "function") {
+            const text = new TextDecoder().decode((raw as { bytes(): Uint8Array }).bytes()).trim();
+            if (!text) return [];
+            return text.split(/\r?\n/).filter(Boolean).map((line) => normalizeRow(JSON.parse(line) as Readonly<Record<string, unknown>>));
+          }
+          if (typeof raw === "string") {
+            const text = raw.trim();
+            if (!text) return [];
+            if (text.startsWith("[")) {
+              const arr = JSON.parse(text) as unknown[];
+              return arr.map((r) => normalizeRow(r as Readonly<Record<string, unknown>>));
+            }
+            return text.split(/\r?\n/).filter(Boolean).map((line) => normalizeRow(JSON.parse(line) as Readonly<Record<string, unknown>>));
+          }
+          return undefined;
+        };
+        if (wiredParams && typeof connAny.queryBindAsync === "function") {
+          const raw = await connAny.queryBindAsync(sql, wiredParams, { format: "JSONEachRow" });
+          const parsedRows = extractRows(raw);
+          if (parsedRows) return { rows: parsedRows, sourceSql: sql, usedRemote: true };
+        }
         if (typeof connAny.raw === "function") {
-          const tbl = (await connAny.raw(sql)) as Table;
-          return { rows: rowsFromTable(tbl), sourceSql: sql, usedRemote: true };
+          const raw = wiredParams ? await connAny.raw(sql, { params: wiredParams }) : await connAny.raw(sql);
+          const parsedRows = extractRows(raw);
+          if (parsedRows) return { rows: parsedRows, sourceSql: sql, usedRemote: true };
         }
         if (typeof connAny.queryAsync === "function") {
-          const raw = await connAny.queryAsync(sql, { format: "JSONEachRow" });
-          if (Array.isArray(raw)) {
-            return { rows: raw.map((r) => normalizeRow(r as Readonly<Record<string, unknown>>)), sourceSql: sql, usedRemote: true };
-          }
-          if (isTableLike(raw)) return { rows: rowsFromTable(raw), sourceSql: sql, usedRemote: true };
+          const raw = await connAny.queryAsync(
+            sql,
+            wiredParams ? { format: "JSONEachRow", params: wiredParams } : { format: "JSONEachRow" },
+          );
+          const parsedRows = extractRows(raw);
+          if (parsedRows) return { rows: parsedRows, sourceSql: sql, usedRemote: true };
         }
         fail("E-CAPABILITY", "Provided connection does not support read-only pre-aggregation queries.");
       }
       fail("E-TYPE", "createHybridPreaggConnector() expects a Connection, SealedClient, LocalFrame, Table, or row array.");
     };
 
+    let inflightHydrate: Promise<HybridPreaggCubeMeta> | undefined;
+    let hydrateGen = 0;
+
     const hydrate = async (force = false): Promise<HybridPreaggCubeMeta> => {
       if (cachedMeta && cachedRows && !force) return cachedMeta;
-      const loaded = await loadRowsFromSource();
-      if (loaded.usedRemote) remoteQueries++;
-      cachedRows = loaded.rows;
-      cachedLocal = cachedRows.length > 0 ? (toLocal(cachedRows) as LocalFrame<any>) : undefined;
-      cachedMeta = Object.freeze({
-        numRows: cachedRows.length,
-        dimensions: dimNames,
-        measures: measureMeta,
-        ...(timeColumn ? { timeColumn } : {}),
-        hydratedAt: new Date().toISOString(),
-        ...(loaded.sourceSql ? { sourceSql: loaded.sourceSql } : {}),
-        queryCount: remoteQueries,
-      });
-      return cachedMeta;
+      if (inflightHydrate && !force) return inflightHydrate;
+      const gen = ++hydrateGen;
+      const p = (async (): Promise<HybridPreaggCubeMeta> => {
+        const loaded = await loadRowsFromSource();
+        if (loaded.usedRemote) remoteQueries++;
+        const meta: HybridPreaggCubeMeta = Object.freeze({
+          numRows: loaded.rows.length,
+          dimensions: dimNames,
+          measures: measureMeta,
+          ...(timeColumn ? { timeColumn } : {}),
+          hydratedAt: new Date().toISOString(),
+          ...(loaded.sourceSql ? { sourceSql: loaded.sourceSql } : {}),
+          queryCount: remoteQueries,
+        });
+        if (gen === hydrateGen) {
+          cachedRows = loaded.rows;
+          cachedLocal = cachedRows.length > 0 ? (toLocal(cachedRows) as LocalFrame<any>) : undefined;
+          cachedMeta = meta;
+        }
+        return meta;
+      })();
+      inflightHydrate = p;
+      try {
+        return await p;
+      } finally {
+        if (inflightHydrate === p) inflightHydrate = undefined;
+      }
     };
 
     return Object.freeze({
@@ -1112,6 +1537,8 @@ export const createHybridPreaggConnector: (
           hydrated: cachedRows !== undefined,
         }),
       reset: (): void => {
+        hydrateGen++;
+        inflightHydrate = undefined;
         cachedRows = undefined;
         cachedLocal = undefined;
         cachedMeta = undefined;
@@ -1122,6 +1549,7 @@ export const createHybridPreaggConnector: (
           fail("E-LAW", "Mosaic connector is strictly read-only and rejects DDL/DML statements (L8).");
         }
         await hydrate(false);
+        if (!cachedRows) await hydrate(false);
         const start = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
         const { result } = executeLocalCubeQuery(cachedRows!, measureMeta, timeColumn, q, defaultArrowFormat);
         const end = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
@@ -1135,9 +1563,127 @@ export const createHybridPreaggConnector: (
 
 // ---- Pure URL State Serialization (L8, L10, L11; ADR 0249) ----
 
+const CHDF_URL_TAG = "$chdf";
+
+function encodeUrlValue(val: unknown, depth = 0): unknown {
+  if (depth > 32) fail("E-TYPE", "URL state JSON exceeds maximum nesting depth.");
+  if (val === null || typeof val === "boolean" || typeof val === "string") return val;
+  if (typeof val === "number") {
+    if (!Number.isFinite(val)) fail("E-TYPE", `URL state cannot contain non-finite number ${String(val)}.`);
+    return val;
+  }
+  if (typeof val === "bigint") {
+    return { [CHDF_URL_TAG]: "bigint", v: val.toString() };
+  }
+  if (val instanceof Date) {
+    if (Number.isNaN(val.getTime())) fail("E-TYPE", "URL state cannot contain invalid Date.");
+    return { [CHDF_URL_TAG]: "date", v: val.toISOString() };
+  }
+  if (isDecimalValue(val)) {
+    return { [CHDF_URL_TAG]: "decimal", u: val.unscaled.toString(), s: val.scale };
+  }
+  if (isInstantValue(val)) {
+    return {
+      [CHDF_URL_TAG]: "instant",
+      t: val.ticks.toString(),
+      p: val.precision,
+      ...(val.tz !== undefined ? { tz: val.tz } : {}),
+    };
+  }
+  if (isDateValue(val)) {
+    return { [CHDF_URL_TAG]: "dateval", d: val.days };
+  }
+  if (Array.isArray(val)) {
+    if (val.length > 512) fail("E-BUDGET", "URL state array exceeds maximum length.");
+    return val.map((el) => encodeUrlValue(el, depth + 1));
+  }
+  if (isPlainRecord(val)) {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(val)) {
+      if (FORBIDDEN_KEYS.has(k)) fail("E-TYPE", `URL state rejects forbidden key ${JSON.stringify(k)}.`);
+      const entry = val[k];
+      if (entry !== undefined) out[k] = encodeUrlValue(entry, depth + 1);
+    }
+    return out;
+  }
+  fail("E-TYPE", "URL state contains unsupported non-JSON value.");
+}
+
+function decodeUrlValue(val: unknown, depth = 0): unknown {
+  if (depth > 32) fail("E-TYPE", "URL state JSON exceeds maximum nesting depth.");
+  if (val === null || typeof val === "boolean" || typeof val === "string") return val;
+  if (typeof val === "number") {
+    if (!Number.isFinite(val)) fail("E-TYPE", `URL state cannot contain non-finite number ${String(val)}.`);
+    return val;
+  }
+  if (Array.isArray(val)) {
+    if (val.length > 512) fail("E-BUDGET", "URL state array exceeds maximum length.");
+    return val.map((el) => decodeUrlValue(el, depth + 1));
+  }
+  if (isPlainRecord(val)) {
+    for (const k of Object.keys(val)) {
+      if (FORBIDDEN_KEYS.has(k)) fail("E-TYPE", `URL state rejects forbidden key ${JSON.stringify(k)}.`);
+    }
+    if (typeof val[CHDF_URL_TAG] === "string") {
+      const tag = val[CHDF_URL_TAG];
+      const keys = Object.keys(val);
+      if (tag === "bigint" && keys.length === 2 && typeof val["v"] === "string" && /^-?\d+$/.test(val["v"])) {
+        return BigInt(val["v"]);
+      }
+      if (tag === "date" && keys.length === 2 && typeof val["v"] === "string") {
+        const d = new Date(val["v"]);
+        if (Number.isNaN(d.getTime())) fail("E-TYPE", `Invalid encoded Date ${JSON.stringify(val["v"])} in URL state.`);
+        return d;
+      }
+      if (
+        tag === "decimal" &&
+        keys.length === 3 &&
+        typeof val["u"] === "string" &&
+        /^-?\d+$/.test(val["u"]) &&
+        typeof val["s"] === "number" &&
+        Number.isSafeInteger(val["s"]) &&
+        val["s"] >= 0 &&
+        val["s"] <= 76
+      ) {
+        return new DecimalValueImpl(BigInt(val["u"]), val["s"]);
+      }
+      if (
+        tag === "instant" &&
+        (keys.length === 3 || keys.length === 4) &&
+        typeof val["t"] === "string" &&
+        /^-?\d+$/.test(val["t"]) &&
+        typeof val["p"] === "number" &&
+        Number.isSafeInteger(val["p"]) &&
+        val["p"] >= 0 &&
+        val["p"] <= 9
+      ) {
+        const tz = val["tz"];
+        if (tz !== undefined && typeof tz !== "string") fail("E-TYPE", "Invalid instant tz in URL state.");
+        if (keys.length === 4 && tz === undefined) fail("E-IR", "Malformed instant tagged value in URL state.");
+        return new InstantValueImpl(BigInt(val["t"]), val["p"] as 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9, tz);
+      }
+      if (tag === "dateval" && keys.length === 2 && typeof val["d"] === "number" && Number.isSafeInteger(val["d"])) {
+        return new DateValueImpl(val["d"]);
+      }
+      fail("E-IR", `Malformed tagged value ${JSON.stringify(tag)} in URL state.`);
+    }
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(val)) {
+      out[k] = decodeUrlValue(val[k], depth + 1);
+    }
+    return out;
+  }
+  fail("E-TYPE", "URL state contains unsupported non-JSON value.");
+}
+
 function assertSafeJsonValue(val: unknown, depth = 0): void {
   if (depth > 32) fail("E-TYPE", "URL state JSON exceeds maximum nesting depth.");
-  if (val === null || typeof val === "boolean" || typeof val === "string") return;
+  if (val === null || typeof val === "boolean" || typeof val === "string" || typeof val === "bigint") return;
+  if (val instanceof Date) {
+    if (Number.isNaN(val.getTime())) fail("E-TYPE", "URL state cannot contain invalid Date.");
+    return;
+  }
+  if (isDecimalValue(val) || isInstantValue(val) || isDateValue(val)) return;
   if (typeof val === "number") {
     if (!Number.isFinite(val)) fail("E-TYPE", `URL state cannot contain non-finite number ${String(val)}.`);
     return;
@@ -1191,7 +1737,87 @@ function validateWhereExprShape(expr: unknown, depth = 0): WhereExpr {
     return { col, op, low: expr["low"], high: expr["high"] };
   }
   assertSafeJsonValue(expr["value"]);
+  if (op === "matches") {
+    if (typeof expr["value"] !== "string") fail("E-IR", "URL filter op matches requires a string pattern.");
+    compileSafeRegex(expr["value"]);
+  } else if ((op === "like" || op === "ilike") && typeof expr["value"] === "string" && expr["value"].length > 256) {
+    fail("E-BUDGET", "LIKE pattern exceeds maximum length (256).");
+  }
   return { col, op: op as WhereOp, value: expr["value"] };
+}
+
+function parseTimestampNs(val: unknown): bigint | undefined {
+  if (val instanceof Date) {
+    const ms = val.getTime();
+    return Number.isNaN(ms) ? undefined : BigInt(ms) * 1_000_000n;
+  }
+  if (isInstantValue(val)) {
+    return val.ticks * (10n ** BigInt(9 - val.precision));
+  }
+  if (isDateValue(val)) {
+    return BigInt(val.days) * 86_400_000_000_000n;
+  }
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!trimmed) return undefined;
+    const iso = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+      ? `${trimmed}T00:00:00.000Z`
+      : /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(trimmed) && !/[zZ]|[+-]\d{2}:?\d{2}$/.test(trimmed)
+        ? `${trimmed.replace(" ", "T")}Z`
+        : trimmed;
+    const ms = Date.parse(iso);
+    return Number.isNaN(ms) ? undefined : BigInt(ms) * 1_000_000n;
+  }
+  return undefined;
+}
+
+function extractStructuralWhereTimeSpan(where: readonly WhereExpr[] | undefined, timeCol?: string): bigint | undefined {
+  if (!where?.length) return undefined;
+  const flat: WhereClause[] = [];
+  const collectTopAnd = (e: WhereExpr): void => {
+    if ("and" in e) {
+      for (const s of e.and) collectTopAnd(s);
+    } else if (!("or" in e) && !("not" in e)) {
+      flat.push(e);
+    }
+  };
+  for (const w of where) collectTopAnd(w);
+  const byCol = new Map<string, { low?: bigint; high?: bigint }>();
+  for (const c of flat) {
+    if (timeCol !== undefined && c.col !== timeCol) continue;
+    if (c.op === "between") {
+      const lo = parseTimestampNs(c.low);
+      const hi = parseTimestampNs(c.high);
+      if (lo !== undefined && hi !== undefined) {
+        const cur = byCol.get(c.col) ?? {};
+        if (cur.low === undefined || lo > cur.low) cur.low = lo;
+        if (cur.high === undefined || hi < cur.high) cur.high = hi;
+        byCol.set(c.col, cur);
+      }
+    } else if (c.op === "gt" || c.op === "gte") {
+      const lo = parseTimestampNs(c.value);
+      if (lo !== undefined) {
+        const cur = byCol.get(c.col) ?? {};
+        if (cur.low === undefined || lo > cur.low) cur.low = lo;
+        byCol.set(c.col, cur);
+      }
+    } else if (c.op === "lt" || c.op === "lte") {
+      const hi = parseTimestampNs(c.value);
+      if (hi !== undefined) {
+        const cur = byCol.get(c.col) ?? {};
+        if (cur.high === undefined || hi < cur.high) cur.high = hi;
+        byCol.set(c.col, cur);
+      }
+    }
+  }
+  let best: bigint | undefined;
+  for (const { low, high } of byCol.values()) {
+    if (low !== undefined && high !== undefined && high >= low) {
+      const span = high - low;
+      if (best === undefined || span < best) best = span;
+    }
+  }
+  return best;
 }
 
 /**
@@ -1214,27 +1840,23 @@ export const requestToSearchParams: (req: AnalyticalRequest) => URLSearchParams 
       params.set("rollup", Array.isArray(req.rollup) ? req.rollup.map((c) => assertSafeIdent(c, "rollup")).join(",") : String(req.rollup));
     }
     if (req.where !== undefined) {
-      assertSafeJsonValue(req.where);
-      params.set("where", JSON.stringify(req.where));
+      params.set("where", JSON.stringify(encodeUrlValue(req.where)));
     }
     if (req.having !== undefined) {
-      assertSafeJsonValue(req.having);
-      params.set("having", JSON.stringify(req.having));
+      params.set("having", JSON.stringify(encodeUrlValue(req.having)));
     }
     if (req.last !== undefined) params.set("last", String(req.last));
     if (req.timeRange !== undefined) {
-      assertSafeJsonValue(req.timeRange);
-      params.set("timeRange", JSON.stringify(req.timeRange));
+      params.set("timeRange", JSON.stringify(encodeUrlValue(req.timeRange)));
     }
     if (req.every !== undefined) params.set("every", String(req.every));
     if (req.on !== undefined) params.set("on", assertSafeIdent(req.on, "on"));
     if (req.tz !== undefined) params.set("tz", String(req.tz));
     if (req.recordedAt !== undefined) {
-      params.set("recordedAt", typeof req.recordedAt === "string" ? req.recordedAt : JSON.stringify(req.recordedAt));
+      params.set("recordedAt", typeof req.recordedAt === "string" ? req.recordedAt : JSON.stringify(encodeUrlValue(req.recordedAt)));
     }
     if (req.orderBy !== undefined) {
-      assertSafeJsonValue(req.orderBy);
-      params.set("orderBy", JSON.stringify(req.orderBy));
+      params.set("orderBy", JSON.stringify(encodeUrlValue(req.orderBy)));
     }
     if (req.limit !== undefined) {
       if (!Number.isSafeInteger(req.limit) || req.limit < 0) fail("E-TYPE", "AnalyticalRequest.limit must be a non-negative integer.");
@@ -1245,13 +1867,11 @@ export const requestToSearchParams: (req: AnalyticalRequest) => URLSearchParams 
       params.set("offset", String(req.offset));
     }
     if (req.cursor !== undefined) {
-      assertSafeJsonValue(req.cursor);
-      params.set("cursor", JSON.stringify(req.cursor));
+      params.set("cursor", JSON.stringify(encodeUrlValue(req.cursor)));
     }
     if (req.totals !== undefined) params.set("totals", String(Boolean(req.totals)));
     if (req.compare !== undefined) {
-      assertSafeJsonValue(req.compare);
-      params.set("compare", JSON.stringify(req.compare));
+      params.set("compare", JSON.stringify(encodeUrlValue(req.compare)));
     }
     params.sort();
     return params;
@@ -1319,8 +1939,7 @@ export const searchParamsToRequest: {
       } catch {
         fail("E-IR", `Malformed JSON in URL param ${JSON.stringify(key)}.`);
       }
-      assertSafeJsonValue(parsed);
-      return parsed;
+      return decodeUrlValue(parsed);
     };
 
     const parseNonNegInt = (key: string): number | undefined => {
@@ -1428,27 +2047,200 @@ export const searchParamsToRequest: {
 
     // Structural policy enforcement when no SemanticModel is supplied (L11).
     if (policy) {
+      const checkNonNegPolicyInt = (val: number | undefined, label: string): void => {
+        if (val !== undefined && (!Number.isSafeInteger(val) || val < 0)) {
+          fail("E-TYPE", `${label} must be a non-negative integer.`);
+        }
+      };
+      checkNonNegPolicyInt(policy.maxLimit, "RequestPolicy.maxLimit");
+      checkNonNegPolicyInt(policy.maxGroupBy, "RequestPolicy.maxGroupBy");
+      checkNonNegPolicyInt(policy.maxHops, "RequestPolicy.maxHops");
+      checkNonNegPolicyInt(policy.maxWhereClauses, "RequestPolicy.maxWhereClauses");
+
       if (policy.allowTables && !policy.allowTables.includes(safeFrom)) {
         fail("E-LAW", `Table ${JSON.stringify(safeFrom)} is not allowed by request policy (L11).`);
       }
-      if (policy.maxLimit !== undefined && limit !== undefined && limit > policy.maxLimit) {
-        fail("E-BUDGET", `Requested limit ${limit} exceeds policy maxLimit ${policy.maxLimit} (L11).`);
+
+      const checkRelationsAndHops = (colPath: string, ctxLabel: string): void => {
+        if (!colPath.includes(".")) return;
+        const parts = colPath.split(".");
+        const hops = parts.slice(0, -1);
+        if (policy.maxHops !== undefined && hops.length > policy.maxHops) {
+          fail("E-BUDGET", `Relation path ${JSON.stringify(colPath)} in ${ctxLabel} has ${hops.length} hops, exceeding policy maxHops ${policy.maxHops} (L11).`);
+        }
+        if (policy.allowRelations) {
+          for (let i = 1; i <= hops.length; i++) {
+            const relPath = hops.slice(0, i).join(".");
+            if (!policy.allowRelations.includes(relPath)) {
+              fail("E-LAW", `Relation ${JSON.stringify(relPath)} in ${ctxLabel} is not allowed by request policy (L11).`);
+            }
+          }
+        }
+      };
+
+      const checkDim = (col: string, role: "select" | "group" | "filter" | "none", ctxLabel: string): void => {
+        checkRelationsAndHops(col, ctxLabel);
+        if (role !== "none" && policy.allowDimensions && !policy.allowDimensions.includes(col)) {
+          fail("E-LAW", `Dimension ${JSON.stringify(col)} in ${ctxLabel} is not allowed by request policy (L11).`);
+        }
+        if (role === "group" && policy.allowGroupDimensions && !policy.allowGroupDimensions.includes(col)) {
+          fail("E-LAW", `Dimension ${JSON.stringify(col)} cannot be used for grouping under request policy (L11).`);
+        }
+        if (role === "filter" && policy.allowFilterDimensions && !policy.allowFilterDimensions.includes(col)) {
+          fail("E-LAW", `Dimension ${JSON.stringify(col)} cannot be used for filtering under request policy (L11).`);
+        }
+      };
+
+      if (policy.maxLimit !== undefined) {
+        if (limit !== undefined && limit > policy.maxLimit) {
+          fail("E-BUDGET", `Requested limit ${limit} exceeds policy maxLimit ${policy.maxLimit} (L11).`);
+        }
+        if (limit === undefined) req["limit"] = policy.maxLimit;
       }
+
       if (policy.maxGroupBy !== undefined && by && by.length > policy.maxGroupBy) {
         fail("E-BUDGET", `Requested ${by.length} group-by columns exceeds policy maxGroupBy ${policy.maxGroupBy} (L11).`);
       }
-      if (policy.allowMeasures && measures) {
+
+      if (select) {
+        for (const sCol of select) checkDim(sCol, "select", "select");
+      }
+      if (by) {
+        for (const dName of by) checkDim(dName, "group", "by");
+      }
+      if (Array.isArray(req["rollup"])) {
+        for (const rCol of req["rollup"] as readonly string[]) checkDim(rCol, "group", "rollup");
+      }
+      if (measures) {
         for (const mName of measures) {
-          if (!policy.allowMeasures.includes(mName)) {
+          checkRelationsAndHops(mName, "measures");
+          if (policy.allowMeasures && !policy.allowMeasures.includes(mName)) {
             fail("E-LAW", `Measure ${JSON.stringify(mName)} is not allowed by request policy (L11).`);
           }
         }
       }
-      if (policy.allowDimensions && by) {
-        for (const dName of by) {
-          if (!policy.allowDimensions.includes(dName)) {
-            fail("E-LAW", `Dimension ${JSON.stringify(dName)} is not allowed by request policy (L11).`);
+      if (typeof req["on"] === "string") {
+        const onCol = req["on"];
+        checkRelationsAndHops(onCol, "on");
+        if (policy.allowDimensions && !policy.allowDimensions.includes(onCol)) {
+          fail("E-LAW", `Dimension ${JSON.stringify(onCol)} in on is not allowed by request policy (L11).`);
+        }
+        if (req["every"] !== undefined && policy.allowGroupDimensions && !policy.allowGroupDimensions.includes(onCol)) {
+          fail("E-LAW", `Dimension ${JSON.stringify(onCol)} cannot be used for grouping under request policy (L11).`);
+        }
+        if ((req["last"] !== undefined || req["timeRange"] !== undefined) && policy.allowFilterDimensions && !policy.allowFilterDimensions.includes(onCol)) {
+          fail("E-LAW", `Dimension ${JSON.stringify(onCol)} cannot be used for filtering under request policy (L11).`);
+        }
+      }
+      if (isPlainRecord(req["recordedAt"])) {
+        for (const rk of Object.keys(req["recordedAt"])) {
+          const hops = rk.split(".");
+          if (policy.maxHops !== undefined && hops.length > policy.maxHops) {
+            fail("E-BUDGET", `Relation path ${JSON.stringify(rk)} in recordedAt has ${hops.length} hops, exceeding policy maxHops ${policy.maxHops} (L11).`);
           }
+          if (policy.allowRelations) {
+            for (let i = 1; i <= hops.length; i++) {
+              const relPath = hops.slice(0, i).join(".");
+              if (!policy.allowRelations.includes(relPath)) {
+                fail("E-LAW", `Relation ${JSON.stringify(relPath)} in recordedAt is not allowed by request policy (L11).`);
+              }
+            }
+          }
+        }
+      }
+
+      let clauseCount = 0;
+      const walkExpr = (expr: WhereExpr, role: "filter" | "having"): void => {
+        if ("and" in expr) { for (const s of expr.and) walkExpr(s, role); return; }
+        if ("or" in expr) { for (const s of expr.or) walkExpr(s, role); return; }
+        if ("not" in expr) { walkExpr(expr.not, role); return; }
+        clauseCount++;
+        if (role === "filter") {
+          checkDim(expr.col, "filter", "where");
+        } else {
+          checkRelationsAndHops(expr.col, "having");
+        }
+      };
+
+      const userWhereList: WhereExpr[] = [];
+      if (Array.isArray(req["where"])) {
+        for (const w of req["where"] as readonly WhereExpr[]) {
+          walkExpr(w, "filter");
+          userWhereList.push(w);
+        }
+      } else if (isPlainRecord(req["where"])) {
+        for (const [col, value] of Object.entries(req["where"])) {
+          clauseCount++;
+          checkDim(col, "filter", "where");
+          userWhereList.push({ col, op: "eq", value });
+        }
+      }
+      if (Array.isArray(req["having"])) {
+        for (const h of req["having"] as readonly WhereExpr[]) {
+          walkExpr(h, "having");
+        }
+      }
+      if (policy.maxWhereClauses !== undefined && clauseCount > policy.maxWhereClauses) {
+        fail("E-BUDGET", `Request has ${clauseCount} where/having clauses, exceeding policy maxWhereClauses ${policy.maxWhereClauses} (L11).`);
+      }
+
+      // Enforce `requireTimeRange` & `maxWindow` across `last`, `timeRange`, and top-level `where` bounds.
+      const maxWindowNs = policy.maxWindow !== undefined ? BigInt(fixedDuration(policy.maxWindow).ns) : undefined;
+      if (policy.requireTimeRange || maxWindowNs !== undefined) {
+        let boundedSpanNs: bigint | undefined;
+        if (typeof req["last"] === "string" && req["last"]) {
+          const lastNs = BigInt(fixedDuration(req["last"]).ns);
+          if (boundedSpanNs === undefined || lastNs < boundedSpanNs) boundedSpanNs = lastNs;
+        }
+        if (req["timeRange"] !== undefined) {
+          if (!isPlainRecord(req["timeRange"])) fail("E-IR", "URL param `timeRange` must be an object with `from` and `to`.");
+          const fNs = parseTimestampNs(req["timeRange"]["from"]);
+          const tNs = parseTimestampNs(req["timeRange"]["to"]);
+          if (fNs !== undefined && tNs !== undefined) {
+            if (tNs < fNs) fail("E-TYPE", "timeRange.to must be greater than or equal to timeRange.from.");
+            const span = tNs - fNs;
+            if (boundedSpanNs === undefined || span < boundedSpanNs) boundedSpanNs = span;
+          }
+        }
+        const whereSpan = extractStructuralWhereTimeSpan(userWhereList, typeof req["on"] === "string" ? req["on"] : undefined);
+        if (whereSpan !== undefined && (boundedSpanNs === undefined || whereSpan < boundedSpanNs)) {
+          boundedSpanNs = whereSpan;
+        }
+        if (policy.requireTimeRange && boundedSpanNs === undefined) {
+          fail("E-BUDGET", "Request policy requires a bounded time range (via last, timeRange, or bounded where predicates) (L11).");
+        }
+        if (maxWindowNs !== undefined && boundedSpanNs !== undefined && boundedSpanNs > maxWindowNs) {
+          fail("E-BUDGET", `Requested time window exceeds policy maxWindow ${JSON.stringify(policy.maxWindow)} (L11).`);
+        }
+      }
+
+      // Inject mandatory server-side RLS `requiredFilters` as top-level AND before user `where`.
+      if (policy.requiredFilters !== undefined) {
+        const injected: WhereExpr[] = [];
+        if (Array.isArray(policy.requiredFilters)) {
+          for (const rf of policy.requiredFilters) injected.push(validateWhereExprShape(rf));
+        } else if (isPlainRecord(policy.requiredFilters)) {
+          const map = policy.requiredFilters as Readonly<Record<string, readonly WhereExpr[]>>;
+          const candidateKeys: string[] = [];
+          if (Object.prototype.hasOwnProperty.call(map, "*")) candidateKeys.push("*");
+          if (Object.prototype.hasOwnProperty.call(map, safeFrom)) candidateKeys.push(safeFrom);
+          const dotIdx = safeFrom.indexOf(".");
+          if (dotIdx !== -1) {
+            const shortName = safeFrom.slice(dotIdx + 1);
+            if (shortName !== safeFrom && Object.prototype.hasOwnProperty.call(map, shortName)) {
+              candidateKeys.push(shortName);
+            }
+          }
+          for (const k of candidateKeys) {
+            const list = map[k];
+            if (!Array.isArray(list)) fail("E-IR", `RequestPolicy.requiredFilters[${JSON.stringify(k)}] must be an array.`);
+            for (const rf of list) injected.push(validateWhereExprShape(rf));
+          }
+        } else {
+          fail("E-IR", "RequestPolicy.requiredFilters must be an array or per-table record.");
+        }
+        if (injected.length > 0) {
+          req["where"] = [...injected, ...userWhereList];
         }
       }
     }
@@ -1677,10 +2469,14 @@ function buildExploreHtml(meta: {
 (function(){
   const INIT = ${safeJsonForScript(meta)};
   const base = INIT.basePath === "/" ? "" : INIT.basePath;
+  const FORBIDDEN = new Set(["__proto__", "constructor", "prototype"]);
+  const emptyFilters = () => Object.create(null);
+  let fetchSeq = 0;
+  let activeController = null;
   let state = {
     tab: INIT.initialTab || "explorer",
     table: (INIT.tables[0] && INIT.tables[0].name) || "",
-    filters: {},
+    filters: emptyFilters(),
     sortBy: "",
     sortDir: "asc",
     search: "",
@@ -1696,7 +2492,12 @@ function buildExploreHtml(meta: {
     if(sp.get("where")){
       try {
         const w = JSON.parse(sp.get("where"));
-        if(Array.isArray(w)){ state.filters = {}; w.forEach(c => { if(c && c.col && c.op === "eq") state.filters[c.col] = c.value; }); }
+        if(Array.isArray(w)){
+          state.filters = emptyFilters();
+          w.forEach(c => {
+            if(c && typeof c.col === "string" && !FORBIDDEN.has(c.col) && c.op === "eq") state.filters[c.col] = c.value;
+          });
+        }
       } catch {}
     }
   }
@@ -1705,7 +2506,7 @@ function buildExploreHtml(meta: {
     if(state.table) sp.set("from", state.table);
     if(state.tab !== "explorer") sp.set("tab", state.tab);
     if(state.search) sp.set("q", state.search);
-    const clauses = Object.entries(state.filters).map(([col,value]) => ({ col, op: "eq", value }));
+    const clauses = Object.entries(state.filters).filter(([col]) => !FORBIDDEN.has(col)).map(([col,value]) => ({ col, op: "eq", value }));
     if(clauses.length) sp.set("where", JSON.stringify(clauses));
     sp.set("limit", String(state.limit));
     history.replaceState(null, "", location.pathname + "?" + sp.toString());
@@ -1723,26 +2524,40 @@ function buildExploreHtml(meta: {
     syncUrl();
   }
   async function loadData(){
-    const sp = new URLSearchParams();
-    if(state.table) sp.set("from", state.table);
-    const clauses = Object.entries(state.filters).map(([col,value]) => ({ col, op: "eq", value }));
-    if(clauses.length) sp.set("where", JSON.stringify(clauses));
-    if(state.sortBy) sp.set("orderBy", JSON.stringify([{ by: state.sortBy, dir: state.sortDir }]));
-    if(state.search) sp.set("q", state.search);
-    sp.set("limit", String(state.limit));
-    sp.set("offset", String(state.offset));
+    const seq = ++fetchSeq;
+    if(activeController){
+      try { activeController.abort(); } catch {}
+    }
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    activeController = ctrl;
+    const fetchOpts = ctrl ? { signal: ctrl.signal } : undefined;
+    const filterSp = new URLSearchParams();
+    if(state.table) filterSp.set("from", state.table);
+    const clauses = Object.entries(state.filters).filter(([col]) => !FORBIDDEN.has(col)).map(([col,value]) => ({ col, op: "eq", value }));
+    if(clauses.length) filterSp.set("where", JSON.stringify(clauses));
+    if(state.search) filterSp.set("q", state.search);
+    const pageSp = new URLSearchParams(filterSp);
+    if(state.sortBy) pageSp.set("orderBy", JSON.stringify([{ by: state.sortBy, dir: state.sortDir }]));
+    pageSp.set("limit", String(state.limit));
+    pageSp.set("offset", String(state.offset));
     syncUrl();
-    const [qRes, fRes, kRes] = await Promise.all([
-      fetch(base + "/api/query?" + sp.toString()),
-      fetch(base + "/api/facets?" + sp.toString()),
-      fetch(base + "/api/kpis?" + sp.toString())
-    ]);
-    const qData = await qRes.json();
-    const fData = await fRes.json();
-    const kData = await kRes.json();
-    renderTable(qData);
-    renderFacets(fData);
-    renderKpis(kData);
+    try {
+      const [qRes, fRes, kRes] = await Promise.all([
+        fetch(base + "/api/query?" + pageSp.toString(), fetchOpts),
+        fetch(base + "/api/facets?" + filterSp.toString(), fetchOpts),
+        fetch(base + "/api/kpis?" + filterSp.toString(), fetchOpts)
+      ]);
+      const [qData, fData, kData] = await Promise.all([qRes.json(), fRes.json(), kRes.json()]);
+      if(seq !== fetchSeq) return;
+      renderTable(qData);
+      renderFacets(fData);
+      renderKpis(kData);
+    } catch (err) {
+      if((err && err.name === "AbortError") || seq !== fetchSeq) return;
+      throw err;
+    } finally {
+      if(activeController === ctrl) activeController = null;
+    }
   }
   function renderFacets(data){
     const el = document.getElementById("facets");
@@ -1750,6 +2565,7 @@ function buildExploreHtml(meta: {
     if(!data || !data.facets || !Object.keys(data.facets).length){ el.innerHTML = '<div class="muted">No dimension facets available.</div>'; return; }
     let html = "";
     for(const [dim, vals] of Object.entries(data.facets)){
+      if(FORBIDDEN.has(dim)) continue;
       html += '<div class="facet-group"><div class="facet-title">' + esc(dim) + '</div>';
       for(const item of vals){
         const active = String(state.filters[dim] ?? "") === String(item.value);
@@ -1762,6 +2578,7 @@ function buildExploreHtml(meta: {
       btn.addEventListener("click", () => {
         const d = btn.getAttribute("data-dim");
         const v = btn.getAttribute("data-val");
+        if(!d || FORBIDDEN.has(d)) return;
         if(String(state.filters[d] ?? "") === v) delete state.filters[d];
         else state.filters[d] = v;
         state.offset = 0;
@@ -1823,7 +2640,7 @@ function buildExploreHtml(meta: {
     const tblSel = document.getElementById("table-select");
     if(tblSel){
       tblSel.value = state.table;
-      tblSel.addEventListener("change", () => { state.table = tblSel.value; state.filters = {}; state.offset = 0; loadData(); });
+      tblSel.addEventListener("change", () => { state.table = tblSel.value; state.filters = emptyFilters(); state.offset = 0; loadData(); });
     }
     const searchEl = document.getElementById("search-input");
     if(searchEl){
@@ -1831,7 +2648,7 @@ function buildExploreHtml(meta: {
       searchEl.addEventListener("input", () => { state.search = searchEl.value; state.offset = 0; loadData(); });
     }
     const clearBtn = document.getElementById("clear-filters");
-    if(clearBtn) clearBtn.addEventListener("click", () => { state.filters = {}; state.search = ""; if(searchEl) searchEl.value = ""; state.offset = 0; loadData(); });
+    if(clearBtn) clearBtn.addEventListener("click", () => { state.filters = emptyFilters(); state.search = ""; if(searchEl) searchEl.value = ""; state.offset = 0; loadData(); });
     showTab(state.tab);
     loadData();
   });
@@ -2188,7 +3005,11 @@ export const createExploreHandler: (
       rows: readonly Readonly<Record<string, unknown>>[],
       url: URL,
       defaultTable: string,
-    ): { readonly rows: readonly Readonly<Record<string, unknown>>[]; readonly total: number } => {
+    ): {
+      readonly rows: readonly Readonly<Record<string, unknown>>[];
+      readonly allFiltered: readonly Readonly<Record<string, unknown>>[];
+      readonly total: number;
+    } => {
       const sp = new URLSearchParams(url.searchParams);
       const searchText = (sp.get("q") ?? "").trim().toLowerCase();
       sp.delete("q");
@@ -2214,7 +3035,7 @@ export const createExploreHandler: (
       }
       const limit = Math.min(req.limit ?? maxRows, maxRows);
       const offset = req.offset ?? 0;
-      return { rows: out.slice(offset, offset + limit), total };
+      return { rows: out.slice(offset, offset + limit), allFiltered: out, total };
     };
 
     return async (request: Request): Promise<Response> => {
@@ -2268,11 +3089,11 @@ export const createExploreHandler: (
         }
         if (pathname === "/api/facets") {
           const ds = await resolveDataset(requestedTable);
-          const { rows } = filterAndSort(ds.rows, url, ds.name);
+          const { allFiltered } = filterAndSort(ds.rows, url, ds.name);
           const facets: Record<string, readonly { readonly value: string; readonly count: number }[]> = {};
           for (const dim of ds.dimensions.slice(0, 8)) {
             const counts = new Map<string, number>();
-            for (const r of rows) {
+            for (const r of allFiltered) {
               const v = r[dim];
               const k = v === null || v === undefined ? "∅" : String(v);
               counts.set(k, (counts.get(k) ?? 0) + 1);
@@ -2286,8 +3107,8 @@ export const createExploreHandler: (
         }
         if (pathname === "/api/kpis") {
           const ds = await resolveDataset(requestedTable);
-          const { rows } = filterAndSort(ds.rows, url, ds.name);
-          const kpis = computeKpis(rows, ds.measures, ds.timeColumn);
+          const { allFiltered } = filterAndSort(ds.rows, url, ds.name);
+          const kpis = computeKpis(allFiltered, ds.measures, ds.timeColumn);
           return jsonResp(200, { ok: true, kpis });
         }
         if (pathname === "/" || pathname === "/index.html") {

@@ -4,14 +4,14 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import type { Auth, CatalogSnapshot, Connection } from "../spec/contracts.ts";
 import { connectLocal } from "./chdb.ts";
 import { connectImpl as connect } from "./connect.ts";
 import { executeDdlStatements } from "./ddl.ts";
 import { fail } from "./errors.ts";
 import { createExploreHandler, createHybridPreaggConnector, type ExploreOpsInfo, type ExploreTab, type ExploreTableDataset } from "./mosaic.ts";
-import { createStaticSealedClient } from "./sealed.ts";
+import { createStaticSealedClient, verifyManifestSignatureAsync } from "./sealed.ts";
 import { fileExpr, openSource } from "./sources.ts";
 import { validateBaseUrl } from "./wire.ts";
 
@@ -38,6 +38,12 @@ export interface ExploreServerOptions {
   readonly file?: string;
   /** Optional path to a `static-bundle.json` emitted by `chdf seal --target static`. */
   readonly bundle?: string;
+  /** Optional HMAC-SHA256 verification key for signed static `--bundle` files. */
+  readonly verifyKey?: string | Uint8Array;
+  /** Optional Ed25519 public key (CryptoKey, SPKI PEM, hex/base64, or bytes) for signed static `--bundle` files. */
+  readonly publicKey?: CryptoKey | string | Uint8Array;
+  /** Optional expected signing `keyId` for signed static `--bundle` files. */
+  readonly keyId?: string;
   /** Optional catalog snapshot JSON file or object for Ops/Migrations metadata. */
   readonly snapshot?: string | CatalogSnapshot;
   /** Optional DDL SQL file executed on embedded `connectLocal()` and surfaced in the Migrations tab. */
@@ -59,6 +65,14 @@ export interface ExploreServerHandle {
   readonly mode: "explore" | "studio";
   readonly initialTab: ExploreTab;
   close(): Promise<void>;
+}
+
+function deriveSafeFileTableName(filePath: string): string {
+  const base = basename(filePath);
+  const stem = base.replace(/(?:\.(?:gz|zst|bz2|xz))?$/i, "").replace(/\.[^.]+$/, "");
+  const cleaned = stem.replace(/[^A-Za-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
+  if (!cleaned) return "_chdf_file";
+  return /^[A-Za-z_]/.test(cleaned) ? cleaned : `f_${cleaned}`;
 }
 
 function splitSqlStatementsSimple(sql: string): string[] {
@@ -156,7 +170,25 @@ export async function startExploreServer(options: ExploreServerOptions = {}): Pr
       const absBundle = resolve(options.bundle);
       if (!existsSync(absBundle)) fail("E-TYPE", `Static bundle file not found: ${absBundle}`);
       const bundleText = readFileSync(absBundle, "utf8");
-      const sealedClient = createStaticSealedClient(bundleText);
+      const staticClientOpts = {
+        ...(options.verifyKey !== undefined ? { verifyKey: options.verifyKey } : {}),
+        ...(options.publicKey !== undefined ? { publicKey: options.publicKey } : {}),
+        ...(options.keyId !== undefined ? { keyId: options.keyId } : {}),
+      };
+      const sealedClient = createStaticSealedClient(bundleText, staticClientOpts);
+      if (options.publicKey !== undefined) {
+        const parsedBundle = JSON.parse(bundleText) as { manifest?: unknown; signature?: unknown };
+        if (parsedBundle.signature === undefined || parsedBundle.signature === null) {
+          fail("E-MANIFEST", "Static seal bundle is missing a detached signature for Ed25519 verification.");
+        }
+        const valid = await verifyManifestSignatureAsync(parsedBundle.manifest as never, parsedBundle.signature as never, {
+          publicKey: options.publicKey,
+          ...(options.keyId !== undefined ? { keyId: options.keyId } : {}),
+        });
+        if (!valid) {
+          fail("E-MANIFEST", "Static seal bundle Ed25519 signature verification failed (invalid signature or wrong public key).");
+        }
+      }
       handler = createExploreHandler(
         { sealedClient, ...(snapshot ? { catalog: snapshot } : {}), ops: opsInfo },
         {
@@ -169,14 +201,17 @@ export async function startExploreServer(options: ExploreServerOptions = {}): Pr
     } else if (options.file) {
       conn = await connectLocal({ path: options.path ?? ":memory:" });
       if (ddlStatements.length > 0) await executeDdlStatements(conn, ddlStatements);
-      const frame = await openSource(conn, fileExpr(resolve(options.file)));
+      const absFile = resolve(options.file);
+      const frame = await openSource(conn, fileExpr(absFile));
       const tbl = await frame.limit(maxRows).collect();
       const rows = tbl.toSerializableRows({ bigintAsString: "unsafe" }) as readonly Readonly<Record<string, unknown>>[];
+      const tableName = options.table ?? deriveSafeFileTableName(absFile);
       const tables: readonly ExploreTableDataset[] = [
         {
-          name: options.table ?? options.file,
+          name: tableName,
           rows,
           columns: tbl.columns.map((c) => ({ name: c.name, type: c.typeText })),
+          sql: `-- Local file source: ${basename(absFile)} (${rows.length} row(s) loaded)`,
         },
       ];
       handler = createExploreHandler(

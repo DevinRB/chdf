@@ -1857,7 +1857,7 @@ test("§5.6, S1, L9 [fixture]: (#791, ADR 0261) analytics.userPaths preserves ge
   const paths = userPaths(events, { maxSteps: 3, topN: 10, minCount: 1 }).collect().toObjects();
   assert.deepEqual(
     paths.map((r) => r["path"]).sort(),
-    ["view", "view -> null -> buy"],
+    ["view", "view -> <null> -> buy"],
   );
 
   const orders = toLocal(
